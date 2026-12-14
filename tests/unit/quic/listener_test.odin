@@ -778,3 +778,241 @@ listener_zero_value_has_no_victim :: proc(t: ^testing.T) {
 	testing.expect_value(t, listener_evict_candidate(&s, newcomer_validated = false), -1)
 	testing.expect_value(t, listener_slot_take(&s), -1)
 }
+
+// What admit_* hooks of a listener under test do.
+Admit_Probe :: struct {
+	conns:         []Server_Conn,
+	next:          int,
+	from:          net.Endpoint,
+	validated:     bool,
+	refuse_admit:  bool,
+	refuse_accept: bool,
+}
+
+@(thread_local)
+admit_probe: ^Admit_Probe
+
+// A minimal Initial for dcid: the header and padding, nothing a test
+// listener decrypts.
+admit_initial :: proc(dst: []u8, dcid: u8) -> []u8 {
+	header := []u8{0xc3, 0, 0, 0, 1, 8, dcid, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9, 9, 9, 9, 9, 0, 0x44, 0x96}
+	n := copy(dst, header)
+
+	for i in n ..< 1200 {
+		dst[i] = 0
+	}
+
+	return dst[:1200]
+}
+
+admit_listener :: proc(s: ^Listener, probe: ^Admit_Probe) {
+	admit_probe = probe
+	s.have_socket = true
+	s.hooks.receive = proc(socket: net.UDP_Socket, batch: []Received_Datagram) -> (int, net.UDP_Recv_Error) {
+		n := copy(batch[0].bytes, fed_datagram)
+		fed_datagram = nil
+		receive_batch_put(&batch[0], n, admit_probe.from, {}, nil)
+		return 1, nil
+	}
+	s.hooks.authenticated = proc(datagram: []u8) -> (Packet_View, bool) {
+		view, _, e := packet_decode_v1(datagram, SERVER_CID_LEN)
+		return view, e == .None
+	}
+	s.hooks.admit_retry = proc(
+		tokens: ^Retry_Tokens,
+		socket: net.UDP_Socket,
+		view: Packet_View,
+		peer: net.Endpoint,
+		datagram_size: int,
+		reset: ^Reset_Secrets,
+		shard: Maybe(u8),
+	) -> (Retry_Admission, bool) {
+		return {validated = admit_probe.validated}, true
+	}
+	s.hooks.may_admit = proc(user: rawptr, reserved: ^bool) -> bool {
+		return !admit_probe.refuse_admit
+	}
+	s.hooks.accept = proc(user: rawptr, admission: Retry_Admission, relaxed, reserved: bool) -> ^Server_Conn {
+		if admit_probe.refuse_accept {
+			return nil
+		}
+
+		c := &admit_probe.conns[admit_probe.next]
+		c.scid[0], c.scid[1] = u8(admit_probe.next), 0xad
+		admit_probe.next += 1
+		return c
+	}
+}
+
+// Admission through listener_step_once: each Initial from an address takes
+// a slot and counts under its address, up to max_per_address; a newcomer
+// refused (by may_admit, or by accept failing to allocate) gives its slot
+// back, and with the allocator refusing every slot still comes back.
+@(test)
+listener_step_admits_by_address_and_gives_slots_back :: proc(t: ^testing.T) {
+	s: Listener
+	s.max_connections = 8
+	s.max_per_address = 2
+	{
+		context.allocator = mem.Allocator{ table_gate, nil }
+		listener_table_init(&s)
+	}
+	defer listener_table_destroy(&s)
+	probe := Admit_Probe { conns = make([]Server_Conn, 8) }
+	defer delete(probe.conns)
+	admit_listener(&s, &probe)
+	here := net.Endpoint{net.IP4_Address{10, 0, 0, 1}, 1000}
+	there := net.Endpoint{net.IP4_Address{10, 0, 0, 2}, 1000}
+	packet: [1200]u8
+
+	step :: proc(s: ^Listener, from: net.Endpoint, dcid: u8, packet: []u8) {
+		admit_probe.from = from
+		fed_datagram = admit_initial(packet, dcid)
+		_, _, _ = listener_step_once(s, true)
+	}
+
+	step(&s, here, 1, packet[:])
+	step(&s, here, 2, packet[:])
+	testing.expect_value(t, listener_occupied(&s), 2)
+	testing.expect_value(t, listener_address_count(&s, here), 2)
+	// The third from the same address is past its limit, and unproven.
+	step(&s, here, 3, packet[:])
+	testing.expect_value(t, listener_occupied(&s), 2)
+	testing.expect_value(t, s.refused_address, u64(1))
+
+	// Refused by may_admit, then by accept, with the allocator refusing: the
+	// slot each took comes back.
+	table_refuse = true
+	defer table_refuse = false
+	made := len(s.peers)
+	probe.refuse_admit = true
+	step(&s, there, 4, packet[:])
+	probe.refuse_admit = false
+	probe.refuse_accept = true
+	step(&s, there, 5, packet[:])
+	probe.refuse_accept = false
+	testing.expect_value(t, listener_occupied(&s), 2)
+	testing.expect_value(t, listener_address_count(&s, there), 0)
+	// One slot was made for them, and is free again.
+	testing.expect_value(t, len(s.peers), made + 1)
+	testing.expect_value(t, len(s.free), 1)
+	step(&s, there, 6, packet[:])
+	testing.expect_value(t, listener_occupied(&s), 3)
+	testing.expect_value(t, len(s.free), 0)
+	testing.expect_value(t, listener_address_count(&s, there), 1)
+}
+
+@(thread_local)
+evicted_probe: ^Server_Conn
+
+// A full table gives a newcomer the slot of a connection in its closing
+// state, before any handshake or idle connection, and tells the owner.
+@(test)
+listener_step_takes_a_closing_connections_slot_first :: proc(t: ^testing.T) {
+	s: Listener
+	s.max_connections = 2
+	listener_table_init(&s)
+	defer listener_table_destroy(&s)
+	probe := Admit_Probe { conns = make([]Server_Conn, 4), validated = true }
+	defer delete(probe.conns)
+	admit_listener(&s, &probe)
+	s.hooks.evict = proc(user: rawptr, conn: ^Server_Conn) {
+		evicted_probe = conn
+	}
+	packet: [1200]u8
+	probe.from = {net.IP4_Address{10, 0, 0, 1}, 1000}
+
+	for dcid in u8(1) ..= 2 {
+		fed_datagram = admit_initial(packet[:], dcid)
+		_, _, _ = listener_step_once(&s, true)
+	}
+
+	testing.expect_value(t, listener_occupied(&s), 2)
+	probe.conns[1].dead = true
+	listener_slot_update(&s, 1)
+	evicted_probe = nil
+	fed_datagram = admit_initial(packet[:], 3)
+	_, _, _ = listener_step_once(&s, true)
+	testing.expect(t, evicted_probe == &probe.conns[1], "the closing connection gave its slot up")
+	testing.expect(t, s.peers[1] == &probe.conns[2], "the newcomer took it")
+	testing.expect(t, s.peers[0] == &probe.conns[0], "the handshake stayed")
+	testing.expect_value(t, s.evicted, u64(0))
+}
+
+// Two addresses whose marks are equal count together, but the handshake a
+// proven newcomer at one of them displaces is one of its own address.
+@(test)
+listener_address_victim_keeps_to_its_address :: proc(t: ^testing.T) {
+	s: Listener
+	listener_table_init(&s)
+	defer listener_table_destroy(&s)
+	here := net.Endpoint{net.IP4_Address{10, 0, 0, 1}, 1000}
+	there := net.Endpoint{net.IP4_Address{10, 0, 0, 2}, 1000}
+	conns: [2]Server_Conn
+	shared := listener_address_mark(here.address)
+
+	for &c, i in conns {
+		c.scid[0] = u8(i + 1)
+		c.have_peer = true
+		c.peer = there if i == 0 else here
+		at := listener_slot_take(&s)
+		// The mark both addresses share, as if they hashed alike.
+		s.slots[at].hashed = c.peer.address
+		s.slots[at].hashed_mark = shared
+		listener_slot_fill(&s, at, &c)
+	}
+
+	testing.expect_value(t, listener_address_marked(&s, shared), 2)
+	// there's handshake is the older at the shared mark; here's is chosen.
+	testing.expect_value(t, listener_address_victim(&s, here), 1)
+	listener_slot_leave(&s, 1)
+	testing.expect_value(t, listener_address_victim(&s, here), -1)
+}
+
+// The index follows the ids an initialised transport issues and retires
+// (NEW_CONNECTION_ID, RETIRE_CONNECTION_ID: migration.local), and the
+// original id of 0-RTT while it is in use.
+@(test)
+listener_index_follows_the_transports_ids :: proc(t: ^testing.T) {
+	s: Listener
+	listener_table_init(&s)
+	defer listener_table_destroy(&s)
+	conn := new(Server_Conn)
+	defer free(conn)
+	conn.scid[0] = 1
+	c := &conn.transport
+	c.initialized = true
+	c.migration.enabled = true
+	c.migration.local[0] = {used = true, n = 8}
+	c.migration.local[0].id[0] = 0x11
+	c.migration.local[1] = {used = true, n = 8}
+	c.migration.local[1].id[0] = 0x22
+	i := listener_test_place(&s, conn)
+	first := c.migration.local[0].id
+	second := c.migration.local[1].id
+
+	found: [INDEX_KEY_SLOTS]u32
+	testing.expect_value(t, index_lookup(&s.index, .Connection_Id, first[:8], found[:]), 1)
+	testing.expect_value(t, index_lookup(&s.index, .Connection_Id, second[:8], found[:]), 1)
+	testing.expect_value(t, int(found[0]), i)
+
+	// The peer retires the first; a third is issued.
+	c.migration.local[0] = {}
+	c.migration.local[2] = {used = true, n = 8}
+	c.migration.local[2].id[0] = 0x33
+	third := c.migration.local[2].id
+	listener_slot_update(&s, i)
+	testing.expect_value(t, index_lookup(&s.index, .Connection_Id, first[:8], found[:]), 0)
+	testing.expect_value(t, index_lookup(&s.index, .Connection_Id, third[:8], found[:]), 1)
+
+	// 0-RTT under the client's original id, while it is in use.
+	c.early_state.active = true
+	c.early_state.original_n = copy(c.early_state.original[:], "early-original")
+	listener_slot_update(&s, i)
+	testing.expect_value(t, index_lookup(&s.index, .Connection_Id, transmute([]u8)string("early-original"), found[:]), 1)
+	c.early_state.active = false
+	listener_slot_update(&s, i)
+	testing.expect_value(t, index_lookup(&s.index, .Connection_Id, transmute([]u8)string("early-original"), found[:]), 0)
+	listener_slot_leave(&s, i)
+	testing.expect_value(t, index_count(&s.index), 0)
+}
