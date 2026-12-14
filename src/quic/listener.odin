@@ -219,6 +219,10 @@ Listener_Hooks :: struct {
 	// mark (listener_address_mark) this is, for max_per_address to count
 	// across the port (Listener.shards).
 	address_count: proc(user: rawptr, mark: u32) -> int,
+	// The table grows to size slots: what the owner keeps for each slot
+	// grows with it, so that nothing of it allocates between grows. False
+	// refuses the grow, as a refused allocation does.
+	grow:          proc(user: rawptr, size: int) -> bool,
 }
 
 // The bound UDP socket, the connection table, and Retry. endpoint and the
@@ -900,7 +904,13 @@ listener_table_grow :: proc(s: ^Listener) -> bool {
 		// waits on the allocator.
 		fe := reserve(&s.free, size)
 
-		if pe != nil || te != nil || se != nil || fe != nil {
+		refused := pe != nil || te != nil || se != nil || fe != nil
+
+		if !refused && s.hooks.grow != nil {
+			refused = !s.hooks.grow(s.hooks.user, size)
+		}
+
+		if refused {
 			delete(peers, s.allocator)
 			delete(touched, s.allocator)
 			delete(slots, s.allocator)

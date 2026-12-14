@@ -1,6 +1,7 @@
 package http3
 
 import "base:intrinsics"
+import "base:runtime"
 import "core:crypto"
 import "shared:async/tls"
 import "core:fmt"
@@ -3145,17 +3146,20 @@ Server :: struct {
 	receive_run: int,
 	hold:        bool,
 	// The ready set: the connections server_service and listener_next_due
-	// look at, a bit per slot of peers. A connection enters it with a
-	// datagram, a mark (listener_mark), its admission or its due time, and
-	// leaves it when a pass finds nothing for it to do until its next due
-	// time (live_service_skips); that time then waits in due, a min-heap, so
-	// a listener holding many quiet connections walks none of them for a
-	// datagram of another.
-	ready:       []u64,
+	// look at, as a queue of slots (ready, each slot at most once: queued).
+	// A connection enters it with a datagram, a mark (listener_mark), its
+	// admission or its due time, and leaves it when a pass finds nothing for
+	// it to do until its next due time (live_service_skips); that time then
+	// waits in due, a min-heap, so a listener holding many quiet connections
+	// walks none of them for a datagram of another. A pass takes the queue
+	// as serving and services it while the next fills.
+	scheduled:   bool,
+	ready:       [dynamic]i32,
+	serving:     [dynamic]i32,
+	queued:      []bool,
 	due:         [dynamic]Server_Due,
 	due_tokens:  u64,
-	// Each connection's slot in peers by its serial (listener_mark), sized
-	// for every slot at listen so it never grows.
+	// Each connection's slot in peers by its serial (listener_mark).
 	by_serial:   map[u64]int,
 	// server_service's passes, and the connections they visited.
 	passes:      u64,
@@ -3377,6 +3381,7 @@ server_install :: proc(s: ^Server) {
 		reset_terminal = server_reset_terminal,
 		receive = udp_receive_many,
 		received = server_received,
+		grow = server_grow,
 	}
 }
 
@@ -3388,7 +3393,7 @@ server_received :: proc(user: rawptr, consumed: bool) {
 	// Only the connections in the ready set have the hold: a datagram or a
 	// pass gives it to each connection it reaches (server_ingest,
 	// server_service), and one leaving the set drops it.
-	if len(s.ready) == 0 {
+	if !s.scheduled {
 		// A Server stepped without listen has no set: every connection has
 		// the hold.
 		for c in s.peers {
@@ -3399,14 +3404,9 @@ server_received :: proc(user: rawptr, consumed: bool) {
 		}
 
 	} else if s.hold != hold {
-		for word, w in s.ready {
-			quic.listener_table_visit()
-			for bits := word; bits != 0; bits &= bits - 1 {
-				i := w * 64 + int(intrinsics.count_trailing_zeros(bits))
-
-				if p := live_of(s.peers[i]); p != nil {
-					live_hold(p, hold)
-				}
+		for i in s.ready {
+			if p := live_of(s.peers[i]); p != nil {
+				live_hold(p, hold)
 			}
 		}
 	}
@@ -3418,14 +3418,20 @@ server_received :: proc(user: rawptr, consumed: bool) {
 server_ready_enter :: proc(p: ^Live) {
 	s := p.server
 
-	if s == nil || len(s.ready) == 0 {
+	if s == nil || !s.scheduled {
 		return
 	}
 
 	i := p.conn.index
 	assert(i >= 0 && i < len(s.peers))
-	s.ready[i >> 6] |= u64(1) << uint(i & 63)
 	p.due_token = 0
+
+	if !s.queued[i] {
+		s.queued[i] = true
+		// Reserved for every slot by server_grow.
+		assert(len(s.ready) < cap(s.ready))
+		append(&s.ready, i32(i))
+	}
 }
 
 // Takes the connection out of the ready set: nothing is due for it before
@@ -3433,36 +3439,31 @@ server_ready_enter :: proc(p: ^Live) {
 server_ready_leave :: proc(s: ^Server, p: ^Live) {
 	// A Server stepped without listen has no set: every connection stays
 	// in it.
-	if len(s.ready) == 0 {
+	if !s.scheduled {
 		return
 	}
 
-	i := p.conn.index
-	s.ready[i >> 6] &~= u64(1) << uint(i & 63)
 	live_hold(p, false)
 	server_due_push(s, p)
 }
 
-// The connection leaves its listener: out of the ready set and the serial
-// map. Its due entry goes stale with it.
+// The connection leaves its listener: out of the serial map. Its slot's
+// place in the ready queue, if it has one, is passed by when the slot is
+// empty, and its due entry goes stale with it.
 server_ready_forget :: proc(s: ^Server, p: ^Live) {
-	server_ready_clear(s, p.conn.index)
 	delete_key(&s.by_serial, p.serial)
 }
 
-// Takes a slot out of the ready set: its connection is gone.
-server_ready_clear :: proc(s: ^Server, i: int) {
-	if len(s.ready) > 0 {
-		s.ready[i >> 6] &~= u64(1) << uint(i & 63)
-	}
-}
-
+// The connection in slot i is in the ready set: queued, or being serviced
+// and not out of it (it has no due entry).
 server_ready_has :: proc(s: ^Server, i: int) -> bool {
-	return len(s.ready) > 0 && s.ready[i >> 6] & (u64(1) << uint(i & 63)) != 0
+	p := live_of(s.peers[i])
+
+	return s.scheduled && p != nil && (s.queued[i] || p.due_token == 0)
 }
 
 // Every connection enters the ready set: something that no datagram or
-// mark tells of may have changed any of them (a drain, a wake).
+// mark tells of may have changed any of them (a drain).
 server_ready_all :: proc(s: ^Server) {
 	for c in s.peers {
 		quic.listener_table_visit()
@@ -3476,21 +3477,67 @@ server_due_push :: proc(s: ^Server, p: ^Live) {
 	// Entries made stale by connections that came back into the set before
 	// they were due are dropped once they fill the heap: at most one entry
 	// per connection is current, so a compaction always leaves room.
-	if len(s.due) == server_due_bound(s) {
+	if len(s.due) == server_due_bound(s.ln.table_size) {
 		server_due_compact(s)
 	}
 
 	s.due_tokens += 1
 	p.due_token = s.due_tokens
+	// Reserved for the table's slots by server_grow.
+	assert(len(s.due) < cap(s.due), "the due heap grows with the table only")
 	append(&s.due, Server_Due{ at = p.next_due_us, index = p.conn.index, token = p.due_token })
-	assert(len(s.due) <= server_due_bound(s), "the due heap was sized at listen and never grows")
 	server_due_up(s, len(s.due) - 1)
 }
 
-// The entries the due heap holds at most, reserved at listen: four for every
-// slot the table may make.
-server_due_bound :: proc(s: ^Server) -> int {
-	return 4 * s.ln.capacity + 64
+// The entries the due heap holds at most for a table of size slots: four
+// for each.
+server_due_bound :: proc(size: int) -> int {
+	return 4 * size + 64
+}
+
+// The bytes the connection table and the schedule that grows with it hold
+// (quic.listener_table_bytes, server_grow). They grow with the most
+// connections the listener held, and stay.
+listener_table_bytes :: proc(s: ^Server) -> int {
+	n := quic.listener_table_bytes(&s.ln) + len(s.queued)
+	n += (cap(s.ready) + cap(s.serving)) * size_of(i32) + cap(s.due) * size_of(Server_Due)
+
+	if cap(s.by_serial) > 0 {
+		n += int(runtime.map_total_allocation_size_from_value(s.by_serial))
+	}
+
+	return n
+}
+
+// The table grows to size slots (quic.Listener_Hooks.grow): the ready
+// queue, its flags, the due heap and the serial map grow with it, so none
+// of them allocates between grows. False when the allocator refused; what
+// grew stays, sized for the larger table.
+server_grow :: proc(user: rawptr, size: int) -> bool {
+	s := cast(^Server)user
+
+	if !s.scheduled {
+		return true
+	}
+
+	if size > len(s.queued) {
+		queued, error := make([]bool, size, s.allocator)
+
+		if error != nil {
+			return false
+		}
+
+		copy(queued, s.queued)
+		delete(s.queued, s.allocator)
+		s.queued = queued
+	}
+
+	if reserve(&s.ready, size) != nil { return false }
+	if reserve(&s.serving, size) != nil { return false }
+	if reserve(&s.due, server_due_bound(size)) != nil { return false }
+	if reserve(&s.by_serial, server_serial_capacity(size)) != nil { return false }
+
+	return true
 }
 
 // The capacity a map needs to hold n entries without growing: the runtime
@@ -3727,22 +3774,13 @@ listener_listen :: proc(s: ^Server) -> (int, bool) {
 		return port, false
 	}
 
-	// The ready set, due heap and serial map are sized for every slot the
-	// table may make, so they never grow while the table does.
-	words := (s.ln.capacity + 63) / 64
-	ready, ready_error := make([]u64, words, s.allocator)
-	due, due_error := make([dynamic]Server_Due, 0, server_due_bound(s), s.allocator)
-	by_serial, serial_error := make(
-		map[u64]int,
-		server_serial_capacity(s.ln.capacity),
-		s.allocator,
-	)
-	s.ready, s.due, s.by_serial = ready, due, by_serial
-
-	if ready_error != nil || due_error != nil || serial_error != nil {
-		listener_close(s)
-		return 0, false
-	}
+	// The ready set, due heap and serial map start empty and grow with the
+	// table (server_grow).
+	s.ready = make([dynamic]i32, s.allocator)
+	s.serving = make([dynamic]i32, s.allocator)
+	s.due = make([dynamic]Server_Due, s.allocator)
+	s.by_serial = make(map[u64]int, s.allocator)
+	s.scheduled = true
 
 	return port, true
 }
@@ -3797,10 +3835,13 @@ listener_close :: proc(s: ^Server) {
 		c = nil
 	}
 
-	delete(s.ready, s.allocator)
+	delete(s.ready)
+	delete(s.serving)
+	delete(s.queued, s.allocator)
 	delete(s.due)
 	delete(s.by_serial)
-	s.ready, s.due, s.by_serial = nil, nil, nil
+	s.ready, s.serving, s.queued, s.due, s.by_serial = nil, nil, nil, nil, nil
+	s.scheduled = false
 	quic.listener_close(&s.ln)
 }
 
@@ -3904,22 +3945,19 @@ listener_next_due :: proc(s: ^Server) -> (due: i64, armed, write: bool) {
 		note(&earliest, at)
 	}
 
-	for word, w in s.ready {
-		quic.listener_table_visit()
-		for bits := word; bits != 0; bits &= bits - 1 {
-			p := live_of(s.peers[w * 64 + int(intrinsics.count_trailing_zeros(bits))])
+	for i in s.ready {
+		p := live_of(s.peers[i])
 
-			if p == nil {
-				continue
-			}
-
-			held = true
-			listener_note_due(p, now, wall, &earliest, &write)
+		if p == nil {
+			continue
 		}
+
+		held = true
+		listener_note_due(p, now, wall, &earliest, &write)
 	}
 
 	// A Server stepped without listen has no set: every connection is in it.
-	if len(s.ready) == 0 {
+	if !s.scheduled {
 		for c in s.peers {
 			quic.listener_table_visit()
 			if p := live_of(c); p != nil {
@@ -4135,7 +4173,7 @@ server_service :: proc(l: ^quic.Listener, complete: bool) {
 	s.passes += 1
 
 	// A Server stepped without listen has no set: every connection is in it.
-	if len(s.ready) == 0 {
+	if !s.scheduled {
 		for i in 0 ..< len(s.peers) {
 			quic.listener_table_visit()
 			s.visits += 1
@@ -4145,16 +4183,25 @@ server_service :: proc(l: ^quic.Listener, complete: bool) {
 		return
 	}
 
-	// A connection that enters the set during the pass (a handler that
-	// marks another) is taken in it when its slot comes later, else at the
-	// next pass.
-	for w in 0 ..< len(s.ready) {
-		for bits := s.ready[w]; bits != 0; bits &= bits - 1 {
-			i := w * 64 + int(intrinsics.count_trailing_zeros(bits))
-			s.visits += 1
-			server_service_one(s, i, now, complete)
+	// The pass takes the queue. A connection that enters the set during it
+	// (a handler that marks another) is taken in it when it is still
+	// queued for it, else at the next pass; one that stays in the set (it
+	// has no due entry) is queued for the next.
+	s.ready, s.serving = s.serving, s.ready
+	clear(&s.ready)
+
+	for slot in s.serving {
+		i := int(slot)
+		s.queued[i] = false
+		s.visits += 1
+		server_service_one(s, i, now, complete)
+
+		if p := live_of(s.peers[i]); p != nil && p.due_token == 0 {
+			server_ready_enter(p)
 		}
 	}
+
+	clear(&s.serving)
 
 	when ODIN_TEST {
 		server_ready_check(s, now)
@@ -4167,7 +4214,6 @@ server_service_one :: proc(s: ^Server, i: int, now: i64, complete: bool) {
 	p := live_of(c^)
 
 	if p == nil {
-		server_ready_clear(s, i)
 		return
 	}
 
@@ -4244,8 +4290,8 @@ server_service_one :: proc(s: ^Server, i: int, now: i64, complete: bool) {
 // Under ODIN_TEST, after each pass: a connection out of the ready set has
 // nothing to do before its due time, and that time waits in the due heap.
 server_ready_check :: proc(s: ^Server, now: i64) {
+	// A check of the tests, not a walk of the server: it counts no visit.
 	for c, i in s.peers {
-		quic.listener_table_visit()
 		p := live_of(c)
 
 		if p == nil || server_ready_has(s, i) {

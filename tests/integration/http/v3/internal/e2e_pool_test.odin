@@ -670,21 +670,44 @@ ready_gate_proc :: proc(
 	return gate.backing.procedure(gate.backing.data, mode, size, alignment, old_memory, old_size, location)
 }
 
-// A listening listener's ready set never allocates: the serial map takes a
-// connection in every slot and the due heap any number of pushes with every
-// allocation refused. Before, the map was sized to the slots and grew at
-// three quarters full (an assert then aborted the server), and the heap grew
-// on push, a refused growth losing the connection's entry for good.
+// A listener's schedule (the ready queue, the due heap and the serial map)
+// grows with its table, never at listen for its capacity: a listener that
+// may hold 1 << 20 connections holds about what one of 32 does. Before, all
+// three were sized for every slot at listen, some 100 MiB for 1 << 20. Once
+// the table grew, they take a connection in every slot and the due heap any
+// number of pushes with every allocation refused: a refused growth would
+// lose a connection's entry for good.
 @(test)
-listener_ready_set_never_allocates_after_listen :: proc(t: ^testing.T) {
+listener_schedule_grows_with_the_table :: proc(t: ^testing.T) {
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	held: [2]i64
+
+	for capacity, i in ([2]int{32, MAX_LISTENER_CONNECTIONS}) {
+		tracker: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&tracker, context.allocator)
+		defer mem.tracking_allocator_destroy(&tracker)
+		s := new(Server)
+		defer free(s)
+		s.config = listener_config_default()
+		s.config.endpoint = {net.IP4_Loopback, 0}
+		s.config.max_connections = capacity
+		s.config.get_certificate = h3_test_get_certificate
+		s.config.get_certificate_user = store
+		_, listening := listener_listen_with(s, mem.tracking_allocator(&tracker))
+		assert(listening)
+		held[i] = tracker.current_memory_allocated
+		listener_close(s)
+	}
+
+	testing.expectf(t, held[1] - held[0] < 64 * 1024, "listening for 1 << 20 holds %d bytes more than for 32", held[1] - held[0])
+
 	gate := Ready_Gate{ backing = context.allocator }
 	s := new(Server)
 	defer free(s)
-	store := retry_test_store(t)
-	defer tls.certificate_destroy(store)
 	s.config = listener_config_default()
 	s.config.endpoint = {net.IP4_Loopback, 0}
-	s.config.max_connections = 32
+	s.config.max_connections = 1000
 	s.config.get_certificate = h3_test_get_certificate
 	s.config.get_certificate_user = store
 	s.config.on_request = e2e_handler
@@ -693,18 +716,32 @@ listener_ready_set_never_allocates_after_listen :: proc(t: ^testing.T) {
 		return
 	}
 
-	p := new(Live)
-	defer free(p)
-	index := quic.listener_slot_take(&s.ln)
-	quic.listener_slot_fill(&s.ln, index, &p.conn)
+	lives: [40]^Live
+	{
+		context.allocator = mem.Allocator{ ready_gate_proc, &gate }
+
+		for &p in lives {
+			p = new(Live)
+			p.conn.user = p
+			p.conn.scid[0] = u8(len(s.peers) + 1)
+			listener_place(s, p)
+		}
+	}
+
+	defer for p in lives {
+		free(p)
+	}
+
 	gate.refuse = true
 
-	for i in 0 ..< s.ln.capacity {
+	for i in 0 ..< s.ln.table_size {
 		_, error := map_insert(&s.by_serial, u64(1000 + i), i)
 		testing.expectf(t, error == nil, "slot %d: %v", i, error)
 	}
 
-	for round in 0 ..< 3 * server_due_bound(s) {
+	p := lives[0]
+
+	for round in 0 ..< 3 * server_due_bound(s.ln.table_size) {
 		p.next_due_us = i64(round)
 		server_due_push(s, p)
 		found := false
@@ -716,9 +753,17 @@ listener_ready_set_never_allocates_after_listen :: proc(t: ^testing.T) {
 		}
 	}
 
+	for q in lives {
+		server_ready_enter(q)
+	}
+
 	testing.expect_value(t, gate.refused, 0)
 	gate.refuse = false
-	quic.listener_slot_leave(&s.ln, index)
+
+	for q in lives {
+		quic.listener_slot_leave(&s.ln, q.conn.index)
+	}
+
 	listener_close(s)
 }
 

@@ -459,7 +459,7 @@ h3_fresh_connection_footprint_is_bounded_and_returned :: proc(t: ^testing.T) {
 	}
 
 	baseline := tracker.current_memory_allocated
-	table := quic.listener_table_bytes(&server.listener.ln)
+	table := listener_table_bytes(&server.listener)
 	worker := thread.create_and_start_with_poly_data(
 		server,
 		proc(s: ^Retry_Server) {for !sync.atomic_load(&s.stop) {listener_step(&s.listener); thread.yield()}},
@@ -499,7 +499,7 @@ h3_fresh_connection_footprint_is_bounded_and_returned :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, listener_occupied(&server.listener), 1)
 	// The table's own slots and index grew for the connection, and stay.
-	footprint := tracker.current_memory_allocated - baseline - i64(quic.listener_table_bytes(&server.listener.ln) - table)
+	footprint := tracker.current_memory_allocated - baseline - i64(listener_table_bytes(&server.listener) - table)
 	testing.expectf(
 		t,
 		footprint <= FOOTPRINT_MAX,
@@ -514,13 +514,13 @@ h3_fresh_connection_footprint_is_bounded_and_returned :: proc(t: ^testing.T) {
 	pool_closed = true
 	started := time.tick_now()
 
-	for tracker.current_memory_allocated > baseline + i64(quic.listener_table_bytes(&server.listener.ln) - table) &&
+	for tracker.current_memory_allocated > baseline + i64(listener_table_bytes(&server.listener) - table) &&
 	    time.tick_since(started) < 5 * time.Second {
 		listener_step(&server.listener)
 	}
 
 	testing.expect_value(t, listener_occupied(&server.listener), 0)
-	testing.expect_value(t, tracker.current_memory_allocated, baseline + i64(quic.listener_table_bytes(&server.listener.ln) - table))
+	testing.expect_value(t, tracker.current_memory_allocated, baseline + i64(listener_table_bytes(&server.listener) - table))
 	listener_close(&server.listener)
 	closed = true
 	testing.expect_value(t, tracker.current_memory_allocated, i64(0))
@@ -766,14 +766,19 @@ Scale_Server :: struct {
 	measure:    bool,
 	max_visits: int,
 	steps:      int,
+	// The most connections one listener_step serviced (Server.visits).
+	max_serviced: int,
 }
 
 scale_server_worker :: proc(s: ^Scale_Server) {
 	for !sync.atomic_load(&s.stop) {
 		quic.listener_table_visits = 0
+		serviced := s.listener.visits
 		listener_step(&s.listener)
+		serviced = s.listener.visits - serviced
 
 		if sync.atomic_load(&s.measure) {
+			sync.atomic_store(&s.max_serviced, max(sync.atomic_load(&s.max_serviced), int(serviced)))
 			sync.atomic_store(&s.max_visits, max(sync.atomic_load(&s.max_visits), quic.listener_table_visits))
 			sync.atomic_add(&s.steps, 1)
 		}
@@ -876,8 +881,9 @@ h3_idle_connection_memory_within_budget :: proc(t: ^testing.T) {
 }
 
 // A turn of the listener costs what its datagrams, marks and due timers ask
-// for, never a walk of its table: requests on one connection among many idle
-// ones visit none of the others.
+// for, never a walk of its table or of what it may hold: requests on one
+// connection among idle ones visit none of the others, on a listener with
+// room for 1 << 20.
 @(test)
 h3_turn_does_not_walk_the_table :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -891,6 +897,8 @@ h3_turn_does_not_walk_the_table :: proc(t: ^testing.T) {
 		get_certificate_user = store,
 		on_request           = retry_test_handler,
 		on_request_user      = &probe,
+		// Room for many, holding few: a walk of what may be held shows.
+		max_connections      = MAX_LISTENER_CONNECTIONS,
 	}
 	port, ok := listener_listen(&server.listener)
 	assert(ok)
@@ -928,11 +936,10 @@ h3_turn_does_not_walk_the_table :: proc(t: ^testing.T) {
 
 	sync.atomic_store(&server.measure, false)
 	visits := sync.atomic_load(&server.max_visits)
-	log.infof("the busiest of %d turns visited %d table slots, with %d connections held", sync.atomic_load(&server.steps), visits, IDLE_TEST_CONNECTIONS)
+	serviced := sync.atomic_load(&server.max_serviced)
+	log.infof("the busiest of %d turns visited %d table slots and serviced %d connections, with %d held", sync.atomic_load(&server.steps), visits, serviced, IDLE_TEST_CONNECTIONS)
 
-	when H3_SCALE_TARGETS {
-		testing.expect_value(t, visits, 0)
-	} else {
-		testing.expectf(t, visits <= 4 * len(server.listener.peers) + 64, "a turn visited %d slots", visits)
-	}
+	testing.expect_value(t, visits, 0)
+	// The connection that asks, and now and then one whose timer came due.
+	testing.expectf(t, serviced <= IDLE_TEST_CONNECTIONS / 2, "a turn serviced %d connections", serviced)
 }
