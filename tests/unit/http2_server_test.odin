@@ -3099,3 +3099,36 @@ h2_driver_remember_ends_the_connection_when_the_reap_list_cannot_grow :: proc(t:
 	testing.expect_value(t, d.error, Error(mem.Allocator_Error.Out_Of_Memory))
 	testing.expect_value(t, d.reap_count, 2)
 }
+
+// A status no section can carry is refused before the scratch grows, and a
+// scratch grown for a large section settles back to its initial size.
+@(test)
+h2_driver_response_fields_refuse_first_and_settle_after :: proc(t: ^testing.T) {
+	d := H2_Driver {
+		allocator  = context.allocator,
+		fields_max = 200,
+		names_max  = 16384,
+	}
+	d.fields = make([]hpack.Field, H2_FIELDS_INITIAL)
+	d.names = make([]u8, H2_NAMES_INITIAL)
+	defer delete(d.fields)
+	defer delete(d.names)
+	headers := make([]http.Header, 150)
+	defer delete(headers)
+	for &h in headers {
+		h = {"x-a-long-header-name-for-the-scratch", "value"}
+	}
+
+	_, refused := h2_driver_response_fields(&d, 42, headers, -1, false)
+	testing.expect(t, !refused, "no section carries status 42")
+	testing.expect_value(t, len(d.fields), H2_FIELDS_INITIAL)
+	testing.expect_value(t, len(d.names), H2_NAMES_INITIAL)
+
+	fields, built := h2_driver_response_fields(&d, 200, headers, -1, false)
+	testing.expect(t, built)
+	testing.expect_value(t, len(fields), 151)
+	testing.expect(t, len(d.fields) > H2_FIELDS_KEEP && len(d.names) > H2_NAMES_KEEP, "grown")
+	h2_driver_response_fields_settle(&d)
+	testing.expect_value(t, len(d.fields), H2_FIELDS_INITIAL)
+	testing.expect_value(t, len(d.names), H2_NAMES_INITIAL)
+}

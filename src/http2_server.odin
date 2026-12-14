@@ -85,6 +85,9 @@ H2_SERVER_DEFAULT_LIMITS :: H2_Limits {
 // request slots (H2_Server). Each grows on demand up to its configured bound.
 H2_FIELDS_INITIAL :: 16
 H2_NAMES_INITIAL :: 512
+// Past these the response scratch settles back after its section is sent.
+H2_FIELDS_KEEP :: 64
+H2_NAMES_KEEP :: 4096
 H2_REAP_INITIAL :: 4
 H2_REQUESTS_INITIAL :: 4
 
@@ -1146,6 +1149,7 @@ h2_tunnel_accept :: proc(
 	}
 
 	d := &s._driver
+	defer h2_driver_response_fields_settle(d)
 	fields, ok := h2_driver_response_fields(d, status, headers, -1, false, date = true)
 
 	if !ok {
@@ -3797,6 +3801,7 @@ h2_server_continue :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> Error {
 		return nil
 	}
 
+	defer h2_driver_response_fields_settle(d)
 	fields, ok := h2_driver_response_fields(d, 100, nil, -1, false)
 
 	if !ok {
@@ -4723,6 +4728,7 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 		// the handler's answer; the branch above then resets with NO_ERROR
 		// while the client still sends.
 		status := st.answer if st.answer != 0 else 413
+		defer h2_driver_response_fields_settle(d)
 		fields, built := h2_driver_response_fields(
 			d,
 			status,
@@ -4782,6 +4788,7 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 			return false
 		}
 
+		defer h2_driver_response_fields_settle(d)
 		fields, built := h2_driver_response_fields(
 			d,
 			head.status,
@@ -4934,6 +4941,7 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 	}
 
 	if len(st.response_trailers) > 0 {
+		defer h2_driver_response_fields_settle(d)
 		fields, built := h2_driver_response_fields(d, 0, st.response_trailers, -1, false)
 
 		if !built {
@@ -5090,6 +5098,11 @@ h2_driver_response_fields :: proc(
 	[]hpack.Field,
 	bool,
 ) {
+	// A status no section can carry is refused before any growth.
+	if status != 0 && (status < 100 || status > 999) {
+		return nil, false
+	}
+
 	for {
 		fields, fits := h2_response_fields(
 			d.fields,
@@ -5118,6 +5131,27 @@ h2_driver_response_fields :: proc(
 
 		if !grown {
 			return nil, false
+		}
+	}
+}
+
+// After a section is sent: scratch that grew past H2_FIELDS_KEEP fields or
+// H2_NAMES_KEEP octets goes back to its initial size, as HPACK's stage does,
+// so a connection between responses holds a small one. A refused allocation
+// keeps the larger scratch.
+h2_driver_response_fields_settle :: proc(d: ^H2_Driver) {
+	if len(d.fields) > H2_FIELDS_KEEP {
+		if fields, allocation := make([]hpack.Field, H2_FIELDS_INITIAL, d.allocator);
+		   allocation == nil {
+			delete(d.fields, d.allocator)
+			d.fields = fields
+		}
+	}
+
+	if len(d.names) > H2_NAMES_KEEP {
+		if names, allocation := make([]u8, H2_NAMES_INITIAL, d.allocator); allocation == nil {
+			delete(d.names, d.allocator)
+			d.names = names
 		}
 	}
 }
