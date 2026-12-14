@@ -506,8 +506,15 @@ stream_tls_staging_give :: proc(t: ^Stream_TLS, allocator: mem.Allocator) {
 		return
 	}
 
-	// What the read that took it wrote, whether read yet or not.
+	// What the read that took it wrote, whether read yet or not. A read still
+	// in flight may have written plaintext it never reported (an abandoned
+	// engine resets its count): all of the buffer is zeroed then.
 	written := max(t.staged_end, clamp(t.read.result.count, 0, len(t.staging)))
+
+	if t.read_started && !t.read_done {
+		written = len(t.staging)
+	}
+
 	buffer := raw_data(t.staging)
 	crypto.zero_explicit(buffer, written)
 	class := t.staging_class

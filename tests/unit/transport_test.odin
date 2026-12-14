@@ -587,3 +587,43 @@ stream_tls_lazy_staging_refused_by_the_scope_takes_nothing :: proc(t: ^testing.T
 	testing.expect_value(t, records.held, 0)
 	testing.expect_value(t, load_gauge_bytes(&gauge), 0)
 }
+
+// A read the engine started and never completed may have copied plaintext
+// into the staging without reporting it (abandon resets its count): the
+// whole buffer goes back zeroed.
+@(test)
+stream_tls_lazy_staging_of_an_unfinished_read_goes_back_zeroed :: proc(t: ^testing.T) {
+	stream: Stream
+	stream._allocator = context.allocator
+	stream._config.staging_bytes = STREAM_DEFAULT_STAGING
+	testing.expect_value(t, stream_tls_new(&stream, lazy_staging = true), nil)
+	defer stream_tls_free(stream._tls, context.allocator)
+	tls := stream._tls
+	pool_gauge: Load_Gauge
+	pool: TLS_Record_Pool
+	testing.expect_value(t, tls_record_pool_init(&pool, &pool_gauge, 1, context.allocator), nil)
+	defer tls_record_pool_destroy(&pool)
+	records: TLS_Record_Source
+	tls.records = tls_record_source_init(&records, &pool, context.allocator)
+	defer tls.records = {}
+	saved := rt._worker_number
+	rt._worker_number = 1
+	defer rt._worker_number = saved
+
+	staging := stream_tls_staging_take(&stream)
+	testing.expect_value(t, len(staging), STREAM_DEFAULT_STAGING)
+	for &b in staging {
+		b = 's'
+	}
+	tls.read_started, tls.read_done = true, false
+	tls.read.result.count = 0
+	buffer := raw_data(staging)
+	stream_tls_staging_give(tls, context.allocator)
+	tls.read_started = false
+	testing.expect_value(t, records.held, 0)
+	zero := 0
+	for i in 0 ..< STREAM_DEFAULT_STAGING {
+		zero += int(buffer[i] == 0)
+	}
+	testing.expect_value(t, zero, STREAM_DEFAULT_STAGING)
+}
