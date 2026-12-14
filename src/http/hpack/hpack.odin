@@ -545,7 +545,10 @@ Block_Result :: struct {
 // The bytes copied while decoding one block (names, values, table entries) are
 // bounded separately by Limits.copied_bytes, discarded blocks included; past it
 // the block fails with Limit_Exceeded and the decoder is poisoned.
-// Input is never retained. No allocation follows successful initialization.
+// Input is never retained. The wire starts at STAGE_INITIAL octets and grows
+// only for a block that spans more, up to Limits.encoded_block_bytes; it goes
+// back to STAGE_INITIAL after such a block (decoder_wire_settle). A refused
+// growth fails the block with the allocator's error and poisons the decoder.
 Decoder :: struct {
 	_self:                                  ^Decoder,
 	_allocator:                             mem.Allocator,

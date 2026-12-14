@@ -3022,3 +3022,33 @@ encoder_block_that_fills_its_bound_exactly_encodes :: proc(t: ^testing.T) {
 	_, refused := encoder_encode(&short, output[:], fields, false, .Without)
 	testing.expect_value(t, refused, Error(HPACK_Error.Limit_Exceeded))
 }
+
+// A block that spans fragments past the initial wire grows it; a refused
+// growth fails the block with the allocator's error, not a wire error.
+@(test)
+decoder_wire_growth_refused_is_an_allocation_failure :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+	defer mem.tracking_allocator_destroy(&track)
+	state := Block_Test_Fail {
+		backing = mem.tracking_allocator(&track),
+	}
+	allocator := mem.Allocator {
+		procedure = block_test_fail_allocator,
+		data      = &state,
+	}
+	d: Decoder
+	s: Field_Section
+	testing.expect_value(t, decoder_init(&d, DEFAULT_LIMITS, 4096, allocator), nil)
+	testing.expect_value(t, section_init(&s, DEFAULT_LIMITS, rt.heap_allocator()), nil)
+	defer section_destroy(&s)
+	testing.expect_value(t, decoder_begin(&d, &s), nil)
+	fragment: [STAGE_INITIAL]u8
+	testing.expect_value(t, decoder_feed(&d, fragment[:], false, u32(len(fragment))).status, .Need_Input)
+	state.fail_at = state.allocations + 1
+	result := decoder_feed(&d, fragment[:1], false, 1)
+	testing.expect_value(t, result.status, Block_Status.Failed)
+	testing.expect_value(t, result.error, Error(mem.Allocator_Error.Out_Of_Memory))
+	decoder_destroy(&d)
+	testing.expect_value(t, track.current_memory_allocated, i64(0))
+}

@@ -1407,10 +1407,16 @@ continuation_hpack_error :: proc(error: hpack.Error) -> (Error, Error_Scope) {
 		return flow_peer_error(.Enhance_Your_Calm, 0)
 	}
 
+	// The decoder could not grow: it is poisoned, so the connection ends,
+	// with this side's cause (INTERNAL_ERROR on the wire), never the peer's.
+	if allocation, failed := error.(mem.Allocator_Error); failed {
+		return allocation, .Connection
+	}
+
 	// A truncated peer integer/string at END_HEADERS is normalized by the
 	// committed HPACK decoder from Need_Input to Invalid_Input. It is a wire
 	// compression failure here, not a local configuration error.
-	if _, allocation := error.(mem.Allocator_Error); allocation || error == .Invalid_Config {
+	if error == .Invalid_Config {
 		return control_internal_error()
 	}
 

@@ -1047,3 +1047,15 @@ h2_continuation_gate_counts_frames_up_to_the_limit :: proc(t: ^testing.T) {
 	error, _ = continuation_frame_gate(&idle, ping)
 	testing.expect_value(t, error, nil)
 }
+
+// An HPACK decoder that could not grow its wire or table ends the connection
+// with this side's cause, Out_Of_Memory, never the peer's COMPRESSION_ERROR.
+@(test)
+continuation_hpack_error_keeps_an_allocation_failure :: proc(t: ^testing.T) {
+	error, scope := continuation_hpack_error(mem.Allocator_Error.Out_Of_Memory)
+	testing.expect_value(t, error, Error(mem.Allocator_Error.Out_Of_Memory))
+	testing.expect_value(t, scope, Error_Scope.Connection)
+	peer, peer_scope := continuation_hpack_error(.Invalid_Input)
+	testing.expect_value(t, peer, Error(Error_Code.Compression_Error))
+	testing.expect_value(t, peer_scope, Error_Scope.Connection)
+}
