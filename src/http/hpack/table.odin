@@ -11,10 +11,14 @@ Table_Entry :: struct {
 // Stable-address, serialized, single owner. Do not copy, relocate or edit fields.
 // _self rejects copied owners; raw aliases to the same address remain a caller
 // obligation. Allocator storage must outlive destroy.
-// Two rings are reserved once: capacity octets and capacity/32 entry slots.
-// Insertion appends at _tail and at the slot after the newest; eviction drops
-// the oldest. Neither moves a live octet nor allocates. Entry octets can wrap,
-// so no procedure hands out a view of the storage: readers copy or compare.
+// Two rings, of at most capacity octets and capacity/32 entry slots, start
+// empty and grow, doubling, when an insertion needs more (table_grow): a
+// connection whose peer indexes little holds little, and none holds more than
+// its table size allows. Insertion appends at _tail and at the slot after the
+// newest; eviction drops the oldest. Only a growth moves live octets: it lays
+// the entries out again from the start of the new rings. Entry octets can
+// wrap, so no procedure hands out a view of the storage: readers copy or
+// compare.
 Table :: struct {
 	_self:                                   ^Table,
 	_allocator:                              mem.Allocator,
@@ -44,42 +48,99 @@ table_init :: proc(table: ^Table, capacity_bytes: u32, allocator: mem.Allocator)
 		return .Invalid_Config
 	}
 
+	table^ = {
+		_self      = table,
+		_allocator = allocator,
+		_capacity  = capacity_bytes,
+		_allowed   = capacity_bytes,
+		_maximum   = capacity_bytes,
+	}
+
+	return {}
+}
+
+// The octets a table's storage ring starts at once it holds anything.
+TABLE_INITIAL_BYTES :: 256
+// The entry slots its entry ring starts at.
+TABLE_INITIAL_ENTRIES :: 8
+
+// Grows the rings that are short of storage_need octets or entries_need
+// slots, doubling, up to capacity octets and capacity/32 slots. A new storage
+// ring takes the live octets from its start, oldest first; a new entry ring
+// takes the live entries from slot 0. A ring that is not replaced keeps its
+// layout. Either both allocations succeed or the table is as it was.
+table_grow :: proc(table: ^Table, storage_need, entries_need: int) -> Error {
+	capacity := int(table._capacity)
 	storage: []u8
 	entries: []Table_Entry
 
-	if capacity_bytes > 0 {
-		allocated, error := table_allocate_exact(allocator, int(capacity_bytes), align_of(u8))
-
-		if error != nil {
-			return error
-		}
-
-		storage = allocated
+	if storage_need > len(table._storage) {
+		size := min(max(2 * len(table._storage), storage_need, TABLE_INITIAL_BYTES), capacity)
+		assert(size >= storage_need, "storage past the table size")
+		storage = table_allocate_exact(table._allocator, size, align_of(u8)) or_return
 	}
 
-	if slots := int(capacity_bytes / 32); slots > 0 {
-		allocated, error := table_allocate_exact(
-			allocator,
+	if entries_need > len(table._entries) {
+		slots := min(
+			max(2 * len(table._entries), entries_need, TABLE_INITIAL_ENTRIES),
+			capacity / 32,
+		)
+		assert(slots >= entries_need, "entries past the table size")
+		grant, error := table_allocate_exact(
+			table._allocator,
 			slots * size_of(Table_Entry),
 			align_of(Table_Entry),
 		)
 
 		if error != nil {
-			delete(storage, allocator)
+			delete(storage, table._allocator)
 			return error
 		}
 
-		entries = (cast([^]Table_Entry)raw_data(allocated))[:slots]
+		entries = (cast([^]Table_Entry)raw_data(grant))[:slots]
 	}
 
-	table^ = {
-		_self      = table,
-		_allocator = allocator,
-		_storage   = storage,
-		_entries   = entries,
-		_capacity  = capacity_bytes,
-		_allowed   = capacity_bytes,
-		_maximum   = capacity_bytes,
+	at := 0
+
+	for position in 0 ..< table._count {
+		slot := table._oldest + position
+
+		if slot >= len(table._entries) {
+			slot -= len(table._entries)
+		}
+
+		entry := table._entries[slot]
+
+		if storage != nil {
+			size := int(entry.name_size + entry.value_size)
+			table_read(table, int(entry.offset), storage[at:at + size])
+			entry.offset = u32(at)
+			at += size
+		}
+
+		if entries != nil {
+			entries[position] = entry
+		} else {
+			table._entries[slot] = entry
+		}
+	}
+
+	if storage != nil {
+		if len(table._storage) > 0 {
+			delete(table._storage, table._allocator)
+		}
+
+		table._storage = storage
+		table._tail = at if at < len(storage) else 0
+	}
+
+	if entries != nil {
+		if len(table._entries) > 0 {
+			delete(table._entries, table._allocator)
+		}
+
+		table._entries = entries
+		table._oldest = 0
 	}
 
 	return {}
@@ -245,6 +306,15 @@ table_insert :: proc(table: ^Table, field: Field) -> Error {
 
 	for table._count > 0 && table._logical > table._maximum - cost {
 		table_evict_last(table)
+	}
+
+	storage_need := table._used + name_size + value_size
+	entries_need := table._count + 1
+
+	if storage_need > len(table._storage) || entries_need > len(table._entries) {
+		if error := table_grow(table, storage_need, entries_need); error != nil {
+			return error
+		}
 	}
 
 	slot := table._oldest + table._count

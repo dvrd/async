@@ -15,10 +15,13 @@ Indexing :: enum {
 	Without,
 }
 
-// Stable-address serialized owner. Two preallocated tables and one output stage
-// provide transactional local failure: no dst/live-table mutation until success.
-// The tables are reused; no per-field allocator call is made. The stage grows
-// only for a block larger than any before it since it settled (STAGE_KEEP).
+// Stable-address serialized owner. Two tables (the live one and a shadow the
+// block is encoded against) and one output stage provide transactional local
+// failure: no dst/live-table mutation until success. The tables start empty
+// and grow, within the table size, only when an insertion needs more
+// (table_grow); a refused growth fails the block with the allocator's error
+// and commits nothing. The stage grows only for a block larger than any
+// before it since it settled (STAGE_KEEP).
 Encoder :: struct {
 	_self:            ^Encoder,
 	_allocator:       mem.Allocator,
@@ -176,7 +179,9 @@ encoder_encode :: proc(
 	}
 
 	if e._shadow_stale {
-		block_table_copy(&e._shadow, &e._table, e._table._count)
+		if error := block_table_copy(&e._shadow, &e._table, e._table._count); error != nil {
+			return 0, error
+		}
 	}
 
 	e._shadow_stale = true
@@ -238,7 +243,11 @@ encoder_encode :: proc(
 		}
 
 		if !field.never_indexed && indexing == .Incremental {
-			_ = table_insert(&e._shadow, field)
+			// Only a growth of the shadow can fail; nothing is committed then.
+			if error := table_insert(&e._shadow, field); error != nil {
+				return 0, error
+			}
+
 			inserted += 1
 		}
 	}
@@ -247,10 +256,15 @@ encoder_encode :: proc(
 		return 0, .Destination_Undersized
 	}
 
-	copy(dst[:at], e._stage[:at])
+	// The live table takes the shadow's entries before anything is written:
+	// a copy that must grow the table and cannot commits nothing.
 	if e._pending || inserted > 0 {
-		block_table_copy(&e._table, &e._shadow, inserted)
+		if error := block_table_copy(&e._table, &e._shadow, inserted); error != nil {
+			return 0, error
+		}
 	}
+
+	copy(dst[:at], e._stage[:at])
 
 	e._shadow_stale = false
 	e._pending = false
@@ -323,9 +337,15 @@ encoder_owns :: proc(e: ^Encoder) -> bool { return e != nil && e._self == e }
 // Makes dst equal to src when they already agree on every live entry older
 // than src's `recent` newest ones: both rings share capacity and layout, so
 // only those entries and their octets are copied, each at its own offset.
-// recent >= src._count copies the whole live content.
-block_table_copy :: proc(dst, src: ^Table, recent: int) {
+// recent >= src._count copies the whole live content. Rings of different
+// sizes (src grew, table_grow, and laid its entries out again) are replaced
+// by copies of src's whole rings; an allocation that fails leaves dst as it was.
+block_table_copy :: proc(dst, src: ^Table, recent: int) -> Error {
 	assert(table_owns(dst) && table_owns(src) && dst._capacity == src._capacity)
+
+	if len(dst._storage) != len(src._storage) || len(dst._entries) != len(src._entries) {
+		return block_table_replace(dst, src)
+	}
 
 	if count := min(recent, src._count); count > 0 {
 		slot := table_slot(src, count - 1)
@@ -355,6 +375,53 @@ block_table_copy :: proc(dst, src: ^Table, recent: int) {
 	dst._oldest = src._oldest
 	dst._used = src._used
 	dst._tail = src._tail
+
+	return {}
+}
+
+// dst becomes a copy of src, rings of src's sizes included.
+block_table_replace :: proc(dst, src: ^Table) -> Error {
+	storage: []u8
+	entries: []Table_Entry
+
+	if len(src._storage) > 0 {
+		storage = table_allocate_exact(dst._allocator, len(src._storage), align_of(u8)) or_return
+	}
+
+	if len(src._entries) > 0 {
+		grant, error := table_allocate_exact(
+			dst._allocator,
+			len(src._entries) * size_of(Table_Entry),
+			align_of(Table_Entry),
+		)
+
+		if error != nil {
+			delete(storage, dst._allocator)
+			return error
+		}
+
+		entries = (cast([^]Table_Entry)raw_data(grant))[:len(src._entries)]
+	}
+
+	if len(dst._entries) > 0 {
+		delete(dst._entries, dst._allocator)
+	}
+
+	if len(dst._storage) > 0 {
+		delete(dst._storage, dst._allocator)
+	}
+
+	copy(storage, src._storage)
+	copy(entries, src._entries)
+	dst._storage, dst._entries = storage, entries
+	dst._allowed = src._allowed
+	dst._maximum = src._maximum
+	dst._logical = src._logical
+	dst._count = src._count
+	dst._oldest = src._oldest
+	dst._used = src._used
+	dst._tail = src._tail
+	return {}
 }
 
 encoder_find :: proc(table: ^Table, field: Field) -> (full, name: u64) {

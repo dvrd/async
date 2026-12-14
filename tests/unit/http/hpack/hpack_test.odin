@@ -1354,9 +1354,11 @@ block_test_ownership :: proc(t: ^testing.T) {
 }
 
 block_test_allocations :: proc(t: ^testing.T) {
-	// Every allocation point of all three independent owner constructors.
+	// Every allocation point of all three independent owner constructors. The
+	// encoder and the decoder allocate their stage or wire only: their tables
+	// start empty (table_grow).
 	for constructor in 0 ..< 3 {
-		points := 5 if constructor == 0 else (3 if constructor == 1 else 2)
+		points := 1 if constructor < 2 else 2
 
 		for failure in 1 ..= points {
 			track: mem.Tracking_Allocator
@@ -1500,14 +1502,11 @@ block_test_grants :: proc(t: ^testing.T) {
 	// Four malformed grants at every allocation point, plus misalignment at
 	// every typed metadata allocation; exact raw Free size is checked by fixture.
 	for constructor in 0 ..< 3 {
-		points := 5 if constructor == 0 else (3 if constructor == 1 else 2)
+		points := 1 if constructor < 2 else 2
 
 		for point in 1 ..= points {
 			for mode in 0 ..< 5 {
-				typed :=
-					(constructor == 0 && (point == 3 || point == 5)) ||
-					(constructor == 1 && point == 3) ||
-					(constructor == 2 && point == 2)
+				typed := constructor == 2 && point == 2
 
 				if mode == 4 && !typed {
 					continue
@@ -3049,6 +3048,36 @@ decoder_wire_growth_refused_is_an_allocation_failure :: proc(t: ^testing.T) {
 	result := decoder_feed(&d, fragment[:1], false, 1)
 	testing.expect_value(t, result.status, Block_Status.Failed)
 	testing.expect_value(t, result.error, Error(mem.Allocator_Error.Out_Of_Memory))
+	decoder_destroy(&d)
+	testing.expect_value(t, track.current_memory_allocated, i64(0))
+}
+
+// A field the decoder must index grows its empty table; a refused growth
+// fails the block with the allocator's error, and the decoder is poisoned.
+@(test)
+decoder_table_growth_refused_is_an_allocation_failure :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+	defer mem.tracking_allocator_destroy(&track)
+	state := Block_Test_Fail {
+		backing = mem.tracking_allocator(&track),
+	}
+	allocator := mem.Allocator {
+		procedure = block_test_fail_allocator,
+		data      = &state,
+	}
+	d: Decoder
+	s: Field_Section
+	testing.expect_value(t, decoder_init(&d, DEFAULT_LIMITS, 4096, allocator), nil)
+	testing.expect_value(t, section_init(&s, DEFAULT_LIMITS, rt.heap_allocator()), nil)
+	defer section_destroy(&s)
+	// Literal with incremental indexing, new name "x-a", value "b".
+	block := []u8{0x40, 3, 'x', '-', 'a', 1, 'b'}
+	state.fail_at = state.allocations + 1
+	result := block_test_decode(&d, &s, block)
+	testing.expect_value(t, result.status, Block_Status.Failed)
+	testing.expect_value(t, result.error, Error(mem.Allocator_Error.Out_Of_Memory))
+	testing.expect_value(t, decoder_begin(&d, &s), Error(HPACK_Error.Poisoned))
 	decoder_destroy(&d)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
