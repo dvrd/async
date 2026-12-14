@@ -2375,3 +2375,81 @@ h2_lifecycle_sweep_walks_only_closed_streams :: proc(t: ^testing.T) {
 	testing.expect_value(t, life.error, nil)
 	testing.expect(t, life.work_used >= 1 && life.work_used < 32, "the closed stream alone")
 }
+
+// A final DATA frame with END_STREAM closes its stream when the parser
+// takes it, before its payload is committed: that waits for room in the
+// event queue. With the queue full the parser stops inside the frame and the
+// stream's buffer is empty; a lifecycle step then must not take the stream's
+// receipts as done, since the payload is still to come and belongs to the
+// application.
+@(test)
+h2_receipts_wait_for_the_rest_of_a_final_data_frame :: proc(t: ^testing.T) {
+	config := crossing_config(.Server)
+	limits, _ := config.limits.?
+	limits.events = 2
+	config.limits = limits
+	c: Connection
+	assert(connection_init(&c, config, {}, rt.heap_allocator()) == nil)
+	capture: Test_Receive_Capture
+	capture.hold_data = true
+	wire: Test_Receive_Wire
+	test_receive_preface(&wire, .Server)
+	test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
+	// POST with END_HEADERS; its body follows the answer.
+	test_receive_frame(&wire, 1, FLAG_END_HEADERS, 1, []u8{0x83, 0x87, 0x84, 0x01, 1, 'h'})
+	head, fed := crossing_feed(&c, &capture, wire.bytes[:wire.n], 20)
+	testing.expect(t, head == wire.n && fed.error == nil)
+	handle, found := stream_map_find(&c._state._streams, 1)
+	assert(found)
+	response := [1]hpack.Field{{name = ":status", value = "200"}}
+	testing.expect_value(t, connection_send_headers(&c, handle, response[:], true), nil)
+	for _ in 0 ..< 4 {
+		_ = connection_flush(&c, 64)
+		_ = test_receive_output(&c, &capture)
+	}
+	_ = test_receive_events(&c, &capture)
+	testing.expect_value(t, c._state._events._count, 0)
+	// Requests on two other streams fill the event queue with their heads,
+	// unpolled; then the body, 200 octets with END_STREAM.
+	wire = {}
+	for id in ([?]u32{3, 5}) {
+		test_receive_frame(&wire, 1, FLAG_END_HEADERS, id, []u8{0x83, 0x87, 0x84, 0x01, 1, 'h'})
+	}
+	payload: [200]u8
+	for &b, i in payload {
+		b = u8('a' + i % 26)
+	}
+	test_receive_frame(&wire, 0, FLAG_END_STREAM, 1, payload[:])
+	consumed := 0
+	for _ in 0 ..< 20 {
+		step := connection_feed(&c, wire.bytes[consumed:wire.n], 64)
+		assert(step.error == nil)
+		consumed += step.consumed
+	}
+	testing.expect_value(t, c._state._events._count, 2)
+	info, _ := stream_map_get(&c._state._streams, handle)
+	testing.expect_value(t, info.state, Stream_State.Closed)
+	testing.expect(t, lifecycle_parser_uses(c._state, handle), "the parser is inside the frame")
+	runtime := receive_runtime(c._state, handle)
+	testing.expect_value(t, runtime._receive_buffer._bytes, 0)
+	for _ in 0 ..< 4 {
+		_ = connection_lifecycle(&c)
+		_ = connection_feed(&c, nil, 64)
+	}
+	testing.expect(t, !runtime._lifecycle.receipts_done, "the receipts wait for the payload")
+	rest, _ := crossing_feed(&c, &capture, wire.bytes[consumed:wire.n], 20)
+	testing.expect_value(t, consumed + rest, wire.n)
+	body: [256]u8
+	n := 0
+	for {
+		read, error := connection_read(&c, handle, body[n:])
+		assert(error == nil)
+		if read == 0 {
+			break
+		}
+		n += read
+	}
+	testing.expect_value(t, n, len(payload))
+	testing.expect(t, string(body[:n]) == string(payload[:]), "every octet arrived in order")
+	_ = connection_destroy(&c)
+}

@@ -489,6 +489,17 @@ lifecycle_receipt_step :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) -
 		return { status = .Backpressure, reason = .Control }
 	}
 
+	// A final DATA frame closes its stream when it begins: a parser that
+	// stopped inside it (the buffer was full) still has payload to commit,
+	// which the application has yet to read.
+	inbound := &s._inbound
+
+	if !s._lifecycle.aborted &&
+	   inbound._selected_handle == runtime._handle &&
+	   inbound._phase == .Data {
+		return {}
+	}
+
 	life.receipts_done = true
 
 	return { work_used = 1 }
