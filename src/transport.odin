@@ -1001,6 +1001,12 @@ stream_connection :: proc(s: ^Stream) -> (net.Async_Connection, Error) {
 		return {}, internal_fault(.Invalid_Connection)
 	}
 
+	// The consumer brings its own buffers: a read it submits without one
+	// completes with nothing, and never takes the Stream's staging.
+	if t := s._tls; t != nil && t.server != nil {
+		tls_api.server_async_read_buffer_clear(t.server)
+	}
+
 	s._handed = true
 
 	return connection, {}

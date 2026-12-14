@@ -1689,6 +1689,7 @@ internal	H2_Exchange_Readiness.trailers	field	bool
 internal	H2_Exchange_Readiness.writable	field	bool
 internal	H2_Exchange_Readiness.closed	field	bool
 internal	H2_FIELDS_INITIAL	const	untyped integer
+internal	H2_FIELDS_KEEP	const	untyped integer
 internal	H2_Failure_Detail	struct	struct
 internal	H2_Failure_Detail.error	field	Error
 internal	H2_Failure_Detail.http	field	http.Error
@@ -1754,6 +1755,7 @@ internal	H2_Limits.stream_receive_window_bytes	field	int
 internal	H2_Limits.stream_receive_window_max_bytes	field	int
 internal	H2_Limits.data_frame_min_bytes	field	int
 internal	H2_NAMES_INITIAL	const	untyped integer
+internal	H2_NAMES_KEEP	const	untyped integer
 internal	H2_Not_Processed_Event	alias	http2_api.Not_Processed_Event
 internal	H2_Not_Processed_Event	target	struct
 internal	H2_Not_Processed_Event.stream	field	Stream_Handle
@@ -3500,6 +3502,7 @@ internal	h2_driver_reap	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_record	proc	proc(d: ^H2_Driver, error: Error)
 internal	h2_driver_remember	proc	proc(d: ^H2_Driver, handle: http2.Stream_Handle)
 internal	h2_driver_response_fields	proc	proc(d: ^H2_Driver, status: int, headers: []http.Header, content_length: i64, with_length: bool, method := "", date := false) -> ([]hpack.Field, bool)
+internal	h2_driver_response_fields_settle	proc	proc(d: ^H2_Driver)
 internal	h2_driver_shutdown	proc	proc(d: ^H2_Driver, barrier := false)
 internal	h2_driver_stall_begin	proc	proc(d: ^H2_Driver)
 internal	h2_driver_stall_end	proc	proc(d: ^H2_Driver)

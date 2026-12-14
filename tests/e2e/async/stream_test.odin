@@ -1135,3 +1135,114 @@ parked_writer_run :: proc(t: ^testing.T, piece: int) {
 	end_runtime(t, &r)
 	testing.expect(t, async.certificate_destroy(store) == nil)
 }
+
+// A TLS server Stream handed out by stream_connection, reading through the
+// returned connection.
+Handed_TLS :: struct {
+	task:      async.Task,
+	socket:    async.Socket,
+	accept:    async.Accept_TLS_Config,
+	stream:    async.Stream,
+	step:      enum { Begin, Handshake, Read, Done },
+	op:        net.Async_Operation,
+	completed: bool,
+	count:     int,
+	held:      bool,
+	finished:  sync.Sema,
+}
+
+handed_tls_read_done :: proc(op: ^net.Async_Operation) {
+	s := cast(^Handed_TLS)op.user_data
+	s.completed, s.count = true, op.result.count
+}
+
+handed_tls_resume :: proc(data: rawptr) -> async.Resume_Result {
+	s := cast(^Handed_TLS)data
+	for {
+		switch s.step {
+		case .Begin:
+			assert(async.accept_tls_begin(&s.stream, &s.task, s.socket, s.accept) == nil)
+			s.step = .Handshake
+		case .Handshake:
+			error := async.accept_tls_finish(&s.stream)
+			if error == .Pending {
+				switch async.accept_tls_wait(&s.stream) {
+				case nil:
+					return .Yield
+				case .Pending:
+					return .Waiting
+				}
+				continue
+			}
+			assert(error == nil)
+			connection, handed := async.stream_connection(&s.stream)
+			assert(handed == nil)
+			s.op = {callback = handed_tls_read_done, user_data = s}
+			assert(net.async_read(connection, &s.op, nil) == nil)
+			s.step = .Read
+		case .Read:
+			_ = async.stream_drive(&s.stream)
+			if !s.completed {
+				return .Waiting
+			}
+			s.held = s.stream._tls.staging != nil
+			async.stream_abort(&s.stream)
+			s.step = .Done
+		case .Done:
+			_ = async.stream_drive(&s.stream)
+			if result := async.stream_teardown(&s.stream); result != .Done {
+				return result
+			}
+			async.stream_destroy(&s.stream)
+			sync.post(&s.finished)
+			return .Done
+		}
+	}
+}
+
+// After stream_connection a read without a buffer completes with nothing, as
+// core:net's contract has it, even with plaintext on the way: it never takes
+// the Stream's lazy staging, which the consumer did not supply.
+@(test)
+handed_tls_stream_reads_into_no_buffer_of_its_own :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	store, store_error := async.certificate_from_pem(CHAIN, KEY, allocator)
+	assert(store_error == nil)
+	defer testing.expect(t, async.certificate_destroy(store) == nil)
+	r: async.Runtime
+	new_runtime(&r)
+	client, accepted := loopback_pair()
+	s := new(Handed_TLS, allocator)
+	defer free(s, allocator)
+	s.accept = {certificates = {store}}
+	s.task = {data = s, resume = handed_tls_resume, on_cancel = proc(_: rawptr) -> async.Resume_Result {return .Done}}
+	assert(async.register(&r, &s.task) == nil)
+	adopted: async.Runtime_Error
+	s.socket, adopted = async.adopt(&r, &s.task, accepted)
+	assert(adopted == nil)
+	assert(async.wake(&r, &s.task))
+
+	roots := new(tls.Cert_Pool, allocator)
+	defer free(roots, allocator)
+	added, roots_error := tls.cert_pool_parse(roots, ROOT, allocator)
+	assert(added && roots_error == nil)
+	defer tls.cert_pool_destroy(roots)
+	assert(net.set_option(client, .Receive_Timeout, 5 * time.Second) == .None)
+	transport := new(net.TCP_Connection, allocator)
+	defer free(transport, allocator)
+	transport.socket = client
+	conn := new(tls.Conn, allocator)
+	defer free(conn, allocator)
+	config := tls.Config{server_name = SERVER_NAME, root_cas = roots.roots[:roots.count]}
+	assert(tls.client(conn, net.tcp_connection(transport), config, allocator) == nil)
+	assert(tls.handshake_until(conn, time.time_add(time.now(), 5 * time.Second)) == nil)
+	time.sleep(100 * time.Millisecond)
+	_, _ = tls.write(conn, transmute([]u8)string("secret"))
+	testing.expect(t, sync.sema_wait_with_timeout(&s.finished, 10 * time.Second))
+	testing.expect(t, s.completed, "the read completed")
+	testing.expect_value(t, s.count, 0)
+	testing.expect(t, !s.held, "no staging taken")
+	tls.conn_close(conn)
+	end_runtime(t, &r)
+}

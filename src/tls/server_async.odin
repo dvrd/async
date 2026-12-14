@@ -2135,6 +2135,15 @@ server_async_read_buffer_ready :: proc(s: ^Server_Async_Conn) -> bool {
 	return len(s._read_buffer) > 0
 }
 
+// Stops taking read buffers (Server_Async_Read_Buffer): from here on a read
+// submitted without a buffer completes at once, with nothing, as with no
+// read_buffer. For a connection handed to code that brings its own buffers.
+server_async_read_buffer_clear :: proc(s: ^Server_Async_Conn) {
+	if server_async_valid(s) {
+		s._config.read_buffer = {}
+	}
+}
+
 // A read with no buffer that waits for plaintext (Server_Async_Read_Buffer).
 server_async_read_waits :: proc(s: ^Server_Async_Conn) -> bool {
 	return len(s._read_buffer) == 0 && s._config.read_buffer.take != nil

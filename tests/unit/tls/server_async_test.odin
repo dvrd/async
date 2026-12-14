@@ -2969,3 +2969,30 @@ server_async_bufferless_read_without_read_buffer_completes_at_once :: proc(t: ^t
 	testing.expect_value(t, r.error, nil)
 	tcp_test_close(t, &s, &stream, &a)
 }
+
+// Once read_buffer is cleared, a read with no buffer completes at once with
+// nothing, as without read_buffer, and takes nothing, plaintext or not.
+@(test)
+server_async_read_buffer_clear_stops_the_takes :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit{backing = context.allocator}
+	s: Server_Async_Conn
+	shim: Read_Buffer_Shim
+	config := tcp_test_try_config(&stream)
+	config.read_buffer = {take = read_buffer_shim_take, user = &shim}
+	peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store, config = config)
+	server_async_read_buffer_clear(&s)
+	tcp_test_record(&stream, &peer, .Application_Data, []u8{1, 2, 3})
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, nil), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, r.count, 0)
+	testing.expect_value(t, r.error, nil)
+	testing.expect_value(t, shim.takes, 0)
+	tcp_test_close(t, &s, &stream, &a)
+}
