@@ -4233,6 +4233,14 @@ server_service_one :: proc(s: ^Server, i: int, now: i64, complete: bool) {
 
 	serviced := !p.dead && ready
 
+	// Once the pass is over, wherever it ends with the connection still
+	// here: it may have changed its class (established, idle, busy,
+	// closing; the timing tick below ends requests too) and its keys (ids
+	// issued, reset tokens in use).
+	defer if serviced && s.peers[i] == &p.conn {
+		quic.listener_slot_update(&s.ln, i)
+	}
+
 	// A mark made while the connection is serviced (a handler that
 	// answers another of its requests, a tunnel written from a step)
 	// stays for the next pass: this one may have passed that request.
@@ -4240,9 +4248,6 @@ server_service_one :: proc(s: ^Server, i: int, now: i64, complete: bool) {
 		p.marked = false
 		live_send(p)
 		p.sent_bytes_in = p.bytes_in
-		// The pass may have changed its class (established, idle, busy,
-		// closing) and its keys (ids issued, reset tokens in use).
-		quic.listener_slot_update(&s.ln, i)
 	}
 
 	if live_closing(p) {
@@ -4300,6 +4305,10 @@ server_ready_check :: proc(s: ^Server, now: i64) {
 
 		assert(live_service_skips(p, now), "a connection with due work is out of the ready set")
 		assert(p.due_token != 0, "a connection out of the ready set has no due entry")
+		// It waits filed as what it is: an idle connection where eviction
+		// looks for one, a busy one where it does not.
+		filed := s.ln.slots[i].class
+		assert(filed == quic.listener_class_of(&s.ln, i), "a connection waits misfiled")
 	}
 }
 
