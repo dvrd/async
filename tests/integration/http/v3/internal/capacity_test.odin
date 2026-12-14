@@ -3,6 +3,7 @@ import "base:runtime"
 import "shared:async/tls"
 import "shared:async/quic"
 import "core:crypto/x509"
+import "core:log"
 import "core:mem"
 import "core:net"
 import "core:sync"
@@ -740,4 +741,195 @@ h3_server_waits_out_a_kernel_short_of_buffers :: proc(t: ^testing.T) {
 	thread.join(client)
 	testing.expect(t, sync.atomic_load(&server.held) > 0, "no datagram was ever held")
 	testing.expect_value(t, sync.atomic_load(&server.write), 0)
+}
+
+// The targets of the scaling work (plans/h3-100k-connections.md): an idle,
+// established connection holds at most IDLE_CONNECTION_BYTES plus five times
+// its QPACK table capacity, and a turn of the listener visits no slot of its
+// table it was not given a datagram, mark or timer for. Until the work that
+// meets them lands, the tests measure and report against them and hold the
+// line where it is now; -define:H3_SCALE_TARGETS=true asserts the targets.
+H3_SCALE_TARGETS :: #config(H3_SCALE_TARGETS, false)
+
+// What an idle, established connection holds today, a ceiling that keeps it
+// from growing until the targets hold.
+IDLE_CONNECTION_NOW :: 640 * 1024
+
+Scale_Server :: struct {
+	listener:   Server,
+	stop:       bool,
+	// The most table slots one listener_step visited (listener_table_visits),
+	// from when measure was set.
+	measure:    bool,
+	max_visits: int,
+	steps:      int,
+}
+
+scale_server_worker :: proc(s: ^Scale_Server) {
+	for !sync.atomic_load(&s.stop) {
+		quic.listener_table_visits = 0
+		listener_step(&s.listener)
+
+		if sync.atomic_load(&s.measure) {
+			sync.atomic_store(&s.max_visits, max(sync.atomic_load(&s.max_visits), quic.listener_table_visits))
+			sync.atomic_add(&s.steps, 1)
+		}
+
+		thread.yield()
+	}
+}
+
+IDLE_TEST_CONNECTIONS :: 16
+
+// Opens IDLE_TEST_CONNECTIONS connections to the server, one pool each, a
+// request on each, and leaves them idle.
+idle_test_connect :: proc(t: ^testing.T, port: int, roots: []^x509.Certificate, pools: []^Pool) {
+	for &pool in pools {
+		pool = new(Pool)
+		result := pool_exchange_request(
+			pool,
+			{net.IP4_Loopback, port},
+			"synthetic.invalid",
+			{method = "GET", target = "/", authority = "synthetic.invalid"},
+			roots,
+			time.time_add(time.now(), E2E_EXCHANGE_WAIT),
+		)
+		testing.expect_value(t, result.error, Client_Error.None)
+	}
+}
+
+idle_test_close :: proc(pools: []^Pool) {
+	for pool in pools {
+		pool_close(pool)
+		free(pool)
+	}
+}
+
+// What an idle, established connection holds: every allocation of the
+// listener goes through a tracking allocator, and the connections, once their
+// requests are done, hold the difference.
+@(test)
+h3_idle_connection_memory_within_budget :: proc(t: ^testing.T) {
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	probe: Retry_Probe
+	server := new(Scale_Server)
+	defer free(server)
+	server.listener.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = store,
+		on_request           = retry_test_handler,
+		on_request_user      = &probe,
+	}
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker, context.allocator)
+	defer mem.tracking_allocator_destroy(&tracker)
+	port := 0
+	ok := false
+	{
+		context.allocator = mem.tracking_allocator(&tracker)
+		port, ok = listener_listen(&server.listener)
+	}
+	assert(ok)
+	defer listener_close(&server.listener)
+	baseline := tracker.current_memory_allocated
+	worker: ^thread.Thread
+	{
+		context.allocator = mem.tracking_allocator(&tracker)
+		worker = thread.create_and_start_with_poly_data(server, scale_server_worker)
+	}
+	defer thread.destroy(worker)
+	joined := false
+	defer if !joined {
+		sync.atomic_store(&server.stop, true)
+		thread.join(worker)
+	}
+
+	roots: tls.Cert_Pool
+	if added, roots_error := tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	defer tls.cert_pool_destroy(&roots)
+	pools: [IDLE_TEST_CONNECTIONS]^Pool
+	idle_test_connect(t, port, roots.roots[:roots.count], pools[:])
+	defer idle_test_close(pools[:])
+	// The acknowledgments of the last responses settle.
+	time.sleep(100 * time.Millisecond)
+	sync.atomic_store(&server.stop, true)
+	thread.join(worker)
+	joined = true
+
+	testing.expect_value(t, listener_occupied(&server.listener), IDLE_TEST_CONNECTIONS)
+	per := int(tracker.current_memory_allocated - baseline) / IDLE_TEST_CONNECTIONS
+	target := IDLE_CONNECTION_BYTES + IDLE_CONNECTION_TABLE_FACTOR * int(server.listener.config.qpack.table_capacity)
+	log.infof("an idle connection holds %d bytes; the target is %d", per, target)
+
+	when H3_SCALE_TARGETS {
+		testing.expectf(t, per <= target, "an idle connection holds %d bytes, past %d", per, target)
+	} else {
+		testing.expectf(t, per <= IDLE_CONNECTION_NOW, "an idle connection holds %d bytes, past %d", per, IDLE_CONNECTION_NOW)
+	}
+}
+
+// A turn of the listener costs what its datagrams, marks and due timers ask
+// for, never a walk of its table: requests on one connection among many idle
+// ones visit none of the others.
+@(test)
+h3_turn_does_not_walk_the_table :: proc(t: ^testing.T) {
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	probe: Retry_Probe
+	server := new(Scale_Server)
+	defer free(server)
+	server.listener.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = store,
+		on_request           = retry_test_handler,
+		on_request_user      = &probe,
+	}
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	worker := thread.create_and_start_with_poly_data(server, scale_server_worker)
+	defer thread.destroy(worker)
+	defer {
+		sync.atomic_store(&server.stop, true)
+		thread.join(worker)
+	}
+
+	roots: tls.Cert_Pool
+	if added, roots_error := tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	defer tls.cert_pool_destroy(&roots)
+	pools: [IDLE_TEST_CONNECTIONS]^Pool
+	idle_test_connect(t, port, roots.roots[:roots.count], pools[:])
+	defer idle_test_close(pools[:])
+	time.sleep(100 * time.Millisecond)
+
+	sync.atomic_store(&server.measure, true)
+
+	for _ in 0 ..< 8 {
+		result := pool_exchange_request(
+			pools[0],
+			{net.IP4_Loopback, port},
+			"synthetic.invalid",
+			{method = "GET", target = "/", authority = "synthetic.invalid"},
+			roots.roots[:roots.count],
+			time.time_add(time.now(), E2E_EXCHANGE_WAIT),
+		)
+		testing.expect_value(t, result.error, Client_Error.None)
+	}
+
+	sync.atomic_store(&server.measure, false)
+	visits := sync.atomic_load(&server.max_visits)
+	log.infof("the busiest of %d turns visited %d table slots, with %d connections held", sync.atomic_load(&server.steps), visits, IDLE_TEST_CONNECTIONS)
+
+	when H3_SCALE_TARGETS {
+		testing.expect_value(t, visits, 0)
+	} else {
+		testing.expectf(t, visits <= 4 * len(server.listener.peers) + 64, "a turn visited %d slots", visits)
+	}
 }

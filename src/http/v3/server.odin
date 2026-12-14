@@ -3112,6 +3112,15 @@ live_level_from_tls :: proc(level: tls.Server_Handshake_Level) -> Live_Level {
 
 // Each peer owns independent TLS, QUIC, QPACK, request and producer state.
 // The fixed admission table refuses excess peers without allocating memory.
+// What an idle, established connection may hold: IDLE_CONNECTION_BYTES plus
+// IDLE_CONNECTION_TABLE_FACTOR times its QPACK table capacity (its two
+// dynamic tables). Derived from the state such a connection cannot give up
+// (keys, connection ids, recovery, its six unidirectional streams and QPACK
+// state, 12,115 bytes) and a quarter for allocator rounding and
+// fragmentation; plans/h3-100k-connections.md has the budget.
+IDLE_CONNECTION_BYTES :: 16 * 1024
+IDLE_CONNECTION_TABLE_FACTOR :: 5
+
 LISTENER_CONNECTIONS :: 32
 MAX_LISTENER_CONNECTIONS :: 256
 // The UDP receive buffer a listener asks for when receive_buffer_bytes is
@@ -3381,6 +3390,7 @@ server_received :: proc(user: rawptr, consumed: bool) {
 		// A Server stepped without listen has no set: every connection has
 		// the hold.
 		for c in s.peers {
+			quic.listener_table_visit()
 			if p := live_of(c); p != nil {
 				live_hold(p, hold)
 			}
@@ -3388,6 +3398,7 @@ server_received :: proc(user: rawptr, consumed: bool) {
 
 	} else if s.hold != hold {
 		for word, w in s.ready {
+			quic.listener_table_visit()
 			for bits := word; bits != 0; bits &= bits - 1 {
 				i := w * 64 + int(intrinsics.count_trailing_zeros(bits))
 
@@ -3452,6 +3463,7 @@ server_ready_has :: proc(s: ^Server, i: int) -> bool {
 // mark tells of may have changed any of them (a drain, a wake).
 server_ready_all :: proc(s: ^Server) {
 	for c in s.peers {
+		quic.listener_table_visit()
 		if p := live_of(c); p != nil {
 			server_ready_enter(p)
 		}
@@ -3744,6 +3756,7 @@ listener_drain :: proc(s: ^Server) {
 	s.draining = true
 
 	for c in s.peers {
+		quic.listener_table_visit()
 		if p := live_of(c); p != nil {
 			_ = live_begin_shutdown(p)
 		}
@@ -3760,6 +3773,7 @@ listener_close :: proc(s: ^Server) {
 	context.allocator = s.allocator
 
 	for &c in s.peers {
+		quic.listener_table_visit()
 		p := live_of(c)
 
 		if p == nil {
@@ -3886,6 +3900,7 @@ listener_next_due :: proc(s: ^Server) -> (due: i64, armed, write: bool) {
 	}
 
 	for word, w in s.ready {
+		quic.listener_table_visit()
 		for bits := word; bits != 0; bits &= bits - 1 {
 			p := live_of(s.peers[w * 64 + int(intrinsics.count_trailing_zeros(bits))])
 
@@ -3901,6 +3916,7 @@ listener_next_due :: proc(s: ^Server) -> (due: i64, armed, write: bool) {
 	// A Server stepped without listen has no set: every connection is in it.
 	if len(s.ready) == 0 {
 		for c in s.peers {
+			quic.listener_table_visit()
 			if p := live_of(c); p != nil {
 				held = true
 				listener_note_due(p, now, wall, &earliest, &write)
@@ -4116,6 +4132,7 @@ server_service :: proc(l: ^quic.Listener, complete: bool) {
 	// A Server stepped without listen has no set: every connection is in it.
 	if len(s.ready) == 0 {
 		for i in 0 ..< len(s.peers) {
+			quic.listener_table_visit()
 			s.visits += 1
 			server_service_one(s, i, now, complete)
 		}
@@ -4222,6 +4239,7 @@ server_service_one :: proc(s: ^Server, i: int, now: i64, complete: bool) {
 // nothing to do before its due time, and that time waits in the due heap.
 server_ready_check :: proc(s: ^Server, now: i64) {
 	for c, i in s.peers {
+		quic.listener_table_visit()
 		p := live_of(c)
 
 		if p == nil || server_ready_has(s, i) {
@@ -4287,6 +4305,7 @@ listener_mark :: proc(s: ^Server, connection: u64) {
 
 	// A listener that does not listen keeps no map.
 	for c in s.peers {
+		quic.listener_table_visit()
 		if p := live_of(c); p != nil && p.serial == connection {
 			p.marked = true
 			return
@@ -4302,6 +4321,7 @@ listener_mark_all :: proc(s: ^Server) {
 	}
 
 	for c in s.peers {
+		quic.listener_table_visit()
 		if p := live_of(c); p != nil {
 			p.marked = true
 			server_ready_enter(p)
@@ -4423,6 +4443,7 @@ listener_pending :: proc(s: ^Server) -> bool {
 	}
 
 	for c in s.peers {
+		quic.listener_table_visit()
 		p := live_of(c)
 
 		if p == nil || p.dead {

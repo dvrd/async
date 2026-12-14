@@ -221,6 +221,22 @@ Listener :: struct {
 	address_marks:         []u32,
 }
 
+when ODIN_TEST {
+	// Slots (and ready-set words) the walks over a whole connection table
+	// visited on this thread. A turn's cost must follow its datagrams, marks
+	// and due timers, never the number of connections: tests bound it.
+	@(thread_local)
+	listener_table_visits: int
+}
+
+// One step of a walk over a listener's whole connection table
+// (listener_table_visits).
+listener_table_visit :: #force_inline proc "contextless" () {
+	when ODIN_TEST {
+		listener_table_visits += 1
+	}
+}
+
 // The index this listener marks its connection ids with; nil for a listener
 // of its own.
 listener_cid_shard :: proc(s: ^Listener) -> Maybe(u8) {
@@ -558,6 +574,7 @@ listener_occupied :: proc(s: ^Listener) -> int {
 	count := 0
 
 	for p in s.peers {
+		listener_table_visit()
 		if p != nil && !p.dead {
 			count += 1
 		}
@@ -570,6 +587,7 @@ listener_address_count :: proc(s: ^Listener, from: net.Endpoint) -> int {
 	count := 0
 
 	for p in s.peers {
+		listener_table_visit()
 		if p != nil && !p.dead && p.have_peer && p.peer.address == from.address {
 			count += 1
 		}
@@ -655,6 +673,7 @@ listener_address_victim :: proc(s: ^Listener, from: net.Endpoint) -> int {
 	victim := -1
 
 	for p, i in s.peers {
+		listener_table_visit()
 		if p == nil || !p.have_peer || p.peer.address != from.address {
 			continue
 		}
@@ -677,6 +696,7 @@ listener_unvalidated :: proc(s: ^Listener) -> int {
 	count := 0
 
 	for p in s.peers {
+		listener_table_visit()
 		if p != nil && !p.complete && !p.adopted && !p.validated && !p.retry.validated {
 			count += 1
 		}
@@ -700,6 +720,7 @@ listener_evict_candidate :: proc(s: ^Listener, newcomer_validated: bool = true) 
 	now := turn_clock_wall()
 
 	for p, i in s.peers {
+		listener_table_visit()
 		if p == nil || p.complete || p.adopted {
 			continue
 		}
@@ -730,6 +751,7 @@ listener_evict_candidate :: proc(s: ^Listener, newcomer_validated: bool = true) 
 	}
 
 	for p, i in s.peers {
+		listener_table_visit()
 		if p == nil || !p.adopted || p.dead {
 			continue
 		}
@@ -1186,6 +1208,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 
 			if index < 0 {
 				for p, i in s.peers {
+					listener_table_visit()
 					if p == nil {
 						continue
 					}
@@ -1360,6 +1383,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 
 					if index < 0 {
 						for p, i in s.peers {
+							listener_table_visit()
 							if p == nil {
 								index = i
 								break
@@ -1370,6 +1394,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 					// A connection in its closing state gives its slot up.
 					if index < 0 {
 						for p, i in s.peers {
+							listener_table_visit()
 							if p != nil && p.dead {
 								index = i
 								evict = true
@@ -1505,6 +1530,7 @@ listener_observe_reset :: proc(s: ^Listener, packet: []u8) -> bool {
 	detected := false
 
 	for p in s.peers {
+		listener_table_visit()
 		if p != nil && p.adopted && observe_unrouted_reset(&p.transport, packet) {
 			if s.hooks.reset_terminal != nil {
 				s.hooks.reset_terminal(p)
@@ -1528,6 +1554,7 @@ listener_reset_reply :: proc(s: ^Listener, packet: []u8, peer: net.Endpoint) {
 
 	if ie == .None {
 		for p in s.peers {
+			listener_table_visit()
 			if p == nil {
 				continue
 			}
