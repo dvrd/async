@@ -6,10 +6,13 @@ package async_e2e
 // quiescent.
 
 import "base:runtime"
+import "core:fmt"
 import "core:net"
 import "core:os"
+import "core:strings"
 import "core:sync"
 import "core:testing"
+import "core:thread"
 import "core:time"
 import async "shared:async"
 import "shared:async/tls"
@@ -405,11 +408,175 @@ new_runtime :: proc(r: ^async.Runtime) {
 	assert(async.start(r) == nil)
 }
 
+// How long end_runtime waits for a runtime to stop. One whose tasks all
+// retired stops in milliseconds, and one whose tasks it cancels waits at most
+// their close timeouts (SERVER_CLOSE_TIMEOUT, 5 s). The waits have no bound
+// of their own: a stop that never finished held its test until the test's
+// fail timeout (15 minutes for h2_reads_one_stream_while_others_stay_unread),
+// and the report showed only that timeout, after every job had passed.
+E2E_STOP_GUARD :: 60 * time.Second
+
+E2E_Stop_Step :: enum {
+	Wait_Idle,
+	Join,
+	Destroy,
+	Stopped,
+}
+
+// One runtime stop on a thread of its own: the step it is at (atomic), what
+// each step returned, and a post once it finished.
+E2E_Stop :: struct {
+	r:         ^async.Runtime,
+	step:      E2E_Stop_Step,
+	idle:      async.Runtime_Error,
+	joined:    async.Runtime_Error,
+	destroyed: async.Runtime_Error,
+	done:      sync.Sema,
+}
+
+// Waits until r is idle, shuts it down, joins and destroys it, on a thread
+// of its own, and waits at most guard for that. When it did not finish, r
+// still runs, and the thread still uses r and the record: both must stay
+// alive.
+end_runtime_within :: proc(r: ^async.Runtime, guard: time.Duration) -> (^E2E_Stop, bool) {
+	stop := new(E2E_Stop, runtime.heap_allocator())
+	stop.r = r
+	thread.create_and_start_with_poly_data(stop, proc(stop: ^E2E_Stop) {
+		stop.idle = async.wait_idle(stop.r)
+		sync.atomic_store(&stop.step, E2E_Stop_Step.Join)
+		async.shutdown(stop.r)
+		stop.joined = async.join(stop.r)
+		sync.atomic_store(&stop.step, E2E_Stop_Step.Destroy)
+		stop.destroyed = async.destroy(stop.r)
+		sync.atomic_store(&stop.step, E2E_Stop_Step.Stopped)
+		sync.post(&stop.done)
+	}, self_cleanup = true)
+
+	return stop, sync.sema_wait_with_timeout(&stop.done, guard)
+}
+
+// What the runtime's own records say about a stop that does not finish:
+// the registry, each worker (its queue, whether a callback runs on it, its
+// poll) and every registered task (its state and worker, and its callbacks
+// by address: a symbolizer or the binary's map names them). Read without the
+// locks, which a stuck callback may hold: a view for a report before the
+// process ends, not a coherent snapshot (runtime_snapshot). wait_idle waits
+// for every worker's count to be zero with no callback active.
+E2E_REPORT_TASKS :: 64
+
+e2e_runtime_report :: proc(b: ^strings.Builder, r: ^async.Runtime) {
+	s := &r.scheduler
+	fmt.sbprintfln(
+		b,
+		"runtime: registered %d, retiring %d, stopping %v, joined %v",
+		s.registered,
+		s.retiring,
+		s.stopping,
+		s.joined,
+	)
+	for &w in s.workers {
+		fmt.sbprintfln(
+			b,
+			"worker %d: queued %d, callback running %v, parked %v, polling %v (blocked %v), stopping %v, tasks %d, in on_done %d",
+			w.number,
+			w.count,
+			w.active,
+			w.parked,
+			w.polling,
+			w.poll_blocked,
+			w.stopping,
+			w.registered,
+			w.retiring,
+		)
+	}
+	listed := 0
+	for task := s.tasks; task != nil && listed < E2E_REPORT_TASKS; task = task.next {
+		fmt.sbprintfln(
+			b,
+			"task %p: %v on worker %d, cancel requested %v, timer %v, waits %d, resume %p, on_cancel %p, on_done %p, data %p",
+			task,
+			task.state,
+			task.affinity_worker,
+			task.cancel_requested,
+			task.timer_active,
+			task.io_waiting,
+			rawptr(task.resume),
+			rawptr(task.on_cancel),
+			rawptr(task.on_done),
+			task.data,
+		)
+		listed += 1
+	}
+}
+
 end_runtime :: proc(t: ^testing.T, r: ^async.Runtime) {
-	testing.expect_value(t, async.wait_idle(r), nil)
-	async.shutdown(r)
-	testing.expect_value(t, async.join(r), nil)
-	testing.expect_value(t, async.destroy(r), nil)
+	stop, stopped := end_runtime_within(r, E2E_STOP_GUARD)
+	if !stopped {
+		// The runtime's threads still use r and what its tasks hold, which
+		// the caller frees once this returns: the process ends instead. The
+		// test runner keeps a test's log until the test ends, so the step
+		// goes to stderr.
+		step := sync.atomic_load(&stop.step)
+		report: strings.Builder
+		strings.builder_init(&report, runtime.heap_allocator())
+		e2e_runtime_report(&report, r)
+		fmt.eprintfln(
+			"end_runtime: the runtime did not stop within %v (stuck in %v)\n%s",
+			E2E_STOP_GUARD,
+			step,
+			strings.to_string(report),
+		)
+		os.exit(1)
+	}
+
+	testing.expect_value(t, stop.idle, nil)
+	testing.expect_value(t, stop.joined, nil)
+	testing.expect_value(t, stop.destroyed, nil)
+	free(stop, runtime.heap_allocator())
+}
+
+// A runtime that does not stop: a task yields until it is let go, so
+// wait_idle cannot return. end_runtime_within reports the step it is stuck
+// in at the guard, instead of waiting with it; once the task is let go, the
+// stop finishes.
+@(test)
+end_runtime_reports_a_runtime_that_does_not_stop :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	r := new(async.Runtime, runtime.heap_allocator())
+	defer free(r, runtime.heap_allocator())
+	new_runtime(r)
+	Spinner :: struct {
+		task: async.Task,
+		go:   bool,
+	}
+	spinner := new(Spinner, runtime.heap_allocator())
+	defer free(spinner, runtime.heap_allocator())
+	spinner.task = {
+		data   = spinner,
+		resume = proc(data: rawptr) -> async.Resume_Result {
+			spinner := cast(^Spinner)data
+			return .Done if sync.atomic_load(&spinner.go) else .Yield
+		},
+	}
+	testing.expect_value(t, async.spawn(r, &spinner.task), nil)
+	stop, stopped := end_runtime_within(r, 200 * time.Millisecond)
+	testing.expect(t, !stopped, "a runtime with a yielding task did not stop")
+	testing.expect_value(t, sync.atomic_load(&stop.step), E2E_Stop_Step.Wait_Idle)
+	// The report names the task that keeps the runtime busy.
+	report: strings.Builder
+	strings.builder_init(&report, runtime.heap_allocator())
+	defer strings.builder_destroy(&report)
+	e2e_runtime_report(&report, r)
+	text := strings.to_string(report)
+	testing.expectf(t, strings.contains(text, "registered 1,"), "the report counts the task: %s", text)
+	testing.expectf(t, strings.contains(text, fmt.tprintf("task %p:", &spinner.task)), "the report names the task: %s", text)
+	sync.atomic_store(&spinner.go, true)
+	testing.expect(t, sync.sema_wait_with_timeout(&stop.done, 20 * time.Second), "the stop finished once the task was done")
+	testing.expect_value(t, sync.atomic_load(&stop.step), E2E_Stop_Step.Stopped)
+	testing.expect_value(t, stop.idle, nil)
+	testing.expect_value(t, stop.joined, nil)
+	testing.expect_value(t, stop.destroyed, nil)
+	free(stop, runtime.heap_allocator())
 }
 
 // A loopback listener and its port.
