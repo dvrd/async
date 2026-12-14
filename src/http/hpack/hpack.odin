@@ -258,14 +258,15 @@ encoder_encode :: proc(
 	return at, {}
 }
 
-// Grows the encoder's stage to hold need octets, keeping its first used,
-// doubling up to the block's bound (Limits.encoded_block_bytes). Past the
-// bound the block is .Limit_Exceeded, as it was with the whole stage.
+// Grows the encoder's stage toward need octets, keeping its first used,
+// doubling, up to the block's bound (Limits.encoded_block_bytes). need is an
+// estimate: past the bound the stage stops at it, and the write that follows
+// decides, as it did with the whole stage.
 encoder_stage_grow :: proc(e: ^Encoder, used, need: int) -> Error {
 	limit := int(e._limits.encoded_block_bytes)
 
-	if need > limit {
-		return .Limit_Exceeded
+	if len(e._stage) >= min(need, limit) {
+		return {}
 	}
 
 	size := min(max(2 * len(e._stage), need), limit)

@@ -2980,3 +2980,45 @@ hpack_one_large_entry_referenced_many_times_is_dropped :: proc(t: ^testing.T) {
 		testing.expect(t, fields[0].value[:3] == "abc")
 	}
 }
+
+// A block whose encoding fills the stage's bound to the octet encodes: the
+// stage grows to the bound even when a string's estimate (its length plus
+// eleven) is past it, and the write decides.
+@(test)
+encoder_block_that_fills_its_bound_exactly_encodes :: proc(t: ^testing.T) {
+	value := make([]u8, 1000)
+	defer delete(value)
+
+	for &b in value {
+		b = 'v'
+	}
+
+	fields := []Field{{name = "x-a", value = string(value)}}
+	exact: int
+	{
+		e: Encoder
+		testing.expect_value(t, encoder_init(&e, DEFAULT_LIMITS, 4096, rt.heap_allocator()), nil)
+		output: [2048]u8
+		n, error := encoder_encode(&e, output[:], fields, false, .Without)
+		testing.expect_value(t, error, nil)
+		exact = n
+		encoder_destroy(&e)
+	}
+
+	limits := DEFAULT_LIMITS
+	limits.encoded_block_bytes = u32(exact)
+	e: Encoder
+	testing.expect_value(t, encoder_init(&e, limits, 4096, rt.heap_allocator()), nil)
+	defer encoder_destroy(&e)
+	output: [2048]u8
+	n, error := encoder_encode(&e, output[:], fields, false, .Without)
+	testing.expect_value(t, error, nil)
+	testing.expect_value(t, n, exact)
+	// One octet less is past the bound.
+	limits.encoded_block_bytes = u32(exact - 1)
+	short: Encoder
+	testing.expect_value(t, encoder_init(&short, limits, 4096, rt.heap_allocator()), nil)
+	defer encoder_destroy(&short)
+	_, refused := encoder_encode(&short, output[:], fields, false, .Without)
+	testing.expect_value(t, refused, Error(HPACK_Error.Limit_Exceeded))
+}
