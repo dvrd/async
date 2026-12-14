@@ -1,0 +1,221 @@
+package quic
+
+import "core:math/rand"
+import "core:testing"
+
+Index_Model_Key :: struct {
+	kind: Index_Kind,
+	len:  int,
+	key:  [INDEX_KEY_BYTES]u8,
+}
+
+// Random insertions, removals and lookups, through many grows, agree with a
+// model of a multiset of slots per key: every slot under a key is found, and
+// only those, while entries move between tables.
+@(test)
+index_agrees_with_a_model_through_its_grows :: proc(t: ^testing.T) {
+	ix: Listener_Index
+	index_init(&ix, context.allocator)
+	defer index_destroy(&ix)
+	model := make(map[Index_Model_Key][dynamic]u32)
+	defer {
+		for _, slots in model {
+			delete(slots)
+		}
+
+		delete(model)
+	}
+
+	keys := make([dynamic]Index_Model_Key)
+	defer delete(keys)
+	state := rand.create(20261214)
+	context.random_generator = rand.default_random_generator(&state)
+	entries := 0
+	found: [64]u32
+
+	for step in 0 ..< 60000 {
+		switch rand.int_max(10) {
+		case 0 ..= 4:
+			// A new key, or another slot under one already held.
+			k: Index_Model_Key
+
+			if len(keys) > 0 && rand.int_max(8) == 0 {
+				k = keys[rand.int_max(len(keys))]
+			} else {
+				k.kind = Index_Kind(rand.int_max(2))
+				k.len = 16 if k.kind == .Reset_Token else 1 + rand.int_max(INDEX_KEY_BYTES)
+
+				for i in 0 ..< k.len {
+					k.key[i] = u8(rand.int_max(256))
+				}
+
+				append(&keys, k)
+			}
+
+			slot := u32(rand.int_max(1 << 20))
+			testing.expect(t, index_insert(&ix, k.kind, k.key[:k.len], slot))
+
+			if k not_in model {
+				model[k] = make([dynamic]u32)
+			}
+
+			append(&model[k], slot)
+			entries += 1
+		case 5 ..= 7:
+			// Remove a slot under a held key, or one never held.
+			if len(keys) == 0 {
+				continue
+			}
+
+			k := keys[rand.int_max(len(keys))]
+			slots := &model[k]
+
+			if len(slots) == 0 {
+				testing.expect(t, !index_remove(&ix, k.kind, k.key[:k.len], 7))
+				continue
+			}
+
+			at := rand.int_max(len(slots))
+			testing.expect(t, index_remove(&ix, k.kind, k.key[:k.len], slots[at]))
+			unordered_remove(slots, at)
+			entries -= 1
+		case 8, 9:
+			if len(keys) == 0 {
+				continue
+			}
+
+			k := keys[rand.int_max(len(keys))]
+			n := index_lookup(&ix, k.kind, k.key[:k.len], found[:])
+			want := model[k][:]
+
+			if n != len(want) {
+				testing.expectf(t, false, "step %d: %d slots under a key, model %d", step, n, len(want))
+				return
+			}
+
+			for slot in want {
+				hit := false
+
+				for s in found[:min(n, len(found))] {
+					hit ||= s == slot
+				}
+
+				testing.expectf(t, hit || n > len(found), "step %d: slot %d not found", step, slot)
+			}
+		}
+
+		testing.expect_value(t, index_count(&ix), entries)
+	}
+
+	// Every key still finds exactly its slots.
+	for k, slots in model {
+		k := k
+		testing.expect_value(t, index_lookup(&ix, k.kind, k.key[:k.len], found[:]), len(slots))
+	}
+}
+
+// A client chooses its Initial's destination id. Ids crafted to collide
+// under any fixed hash (here 50,000 that the old index's hash, h * 33 + b
+// modulo 1024, all sent to one slot) cost a lookup no more than random ones:
+// the hash is keyed with a secret the client does not know.
+@(test)
+index_resists_client_chosen_collisions :: proc(t: ^testing.T) {
+	COUNT :: 50000
+
+	old_hash :: proc(cid: []u8) -> int {
+		hash := 0
+
+		for b in cid {
+			hash = (hash * 33 + int(b)) % 1024
+		}
+
+		return hash
+	}
+
+	ix: Listener_Index
+	index_init(&ix, context.allocator)
+	defer index_destroy(&ix)
+	crafted := make([][8]u8, COUNT)
+	defer delete(crafted)
+
+	// Eight-octet ids whose last two octets are chosen so the old hash lands
+	// on 0.
+	for &cid, i in crafted {
+		for j in 0 ..< 6 {
+			cid[j] = u8(i >> uint(8 * (j % 3)) + j)
+		}
+
+		prefix := old_hash(cid[:6])
+
+		for a in 0 ..< 256 {
+			b := (1024 - (prefix * 33 + a) * 33 % 1024) % 1024
+
+			if b < 256 {
+				cid[6], cid[7] = u8(a), u8(b)
+				break
+			}
+		}
+
+		testing.expect(t, index_insert(&ix, .Connection_Id, cid[:], u32(i)))
+	}
+
+	colliding := 0
+
+	for &cid in crafted {
+		if old_hash(cid[:]) == 0 {
+			colliding += 1
+		}
+	}
+
+	testing.expect_value(t, colliding, COUNT)
+
+	worst := 0
+	total := 0
+	found: [4]u32
+
+	for &cid, i in crafted {
+		index_probes = 0
+		n := index_lookup(&ix, .Connection_Id, cid[:], found[:])
+		testing.expect(t, n >= 1)
+		worst = max(worst, index_probes)
+		total += index_probes
+		_ = i
+	}
+
+	// At half load, linear probing's expected probe count is 1.5 for a hit;
+	// the longest of 50,000 stays within a few dozen.
+	testing.expectf(t, worst <= 64, "a lookup compared %d entries", worst)
+	testing.expectf(t, total <= 3 * COUNT, "lookups compared %d entries in all", total)
+
+	// Another index (another key) places the same ids elsewhere.
+	other: Listener_Index
+	index_init(&other, context.allocator)
+	defer index_destroy(&other)
+	testing.expect(t, index_hash(&ix, .Connection_Id, crafted[0][:]) != index_hash(&other, .Connection_Id, crafted[0][:]))
+}
+
+// A grow moves at most INDEX_MIGRATE_STEP positions per operation, and the
+// old table is empty before the new one needs to grow: no insertion pays
+// for a whole table.
+@(test)
+index_grows_a_few_entries_at_a_time :: proc(t: ^testing.T) {
+	ix: Listener_Index
+	index_init(&ix, context.allocator)
+	defer index_destroy(&ix)
+	key: [8]u8
+
+	for i in 0 ..< 100000 {
+		(^u64)(&key[0])^ = u64(i)
+		old_cursor := ix.cursor
+		was_growing := ix.old.entries != nil
+		testing.expect(t, index_insert(&ix, .Connection_Id, key[:], u32(i)))
+
+		if was_growing && ix.old.entries != nil {
+			testing.expect(t, ix.cursor - old_cursor <= INDEX_MIGRATE_STEP)
+		}
+
+		testing.expect(t, 2 * ix.current.count <= len(ix.current.entries))
+	}
+
+	testing.expect_value(t, index_count(&ix), 100000)
+}
