@@ -2376,11 +2376,12 @@ h2_lifecycle_sweep_walks_only_closed_streams :: proc(t: ^testing.T) {
 	testing.expect(t, life.work_used >= 1 && life.work_used < 32, "the closed stream alone")
 }
 
-// Streams that ended and released their lifetimes wait for their reap, and
-// the sweep no longer visits them: a lifecycle call after that does no work
-// for them, however many wait (each cost a visit on every call before).
+// Streams that ended and released their lifetimes wait for their reap off
+// the sweep's list: the sweep visits none of them. A lifecycle call still
+// counts a unit of work for each (up to its budget), as when it visited
+// them: that work wakes the output and tells the driver to reap.
 @(test)
-h2_lifecycle_skips_settled_streams_awaiting_their_reap :: proc(t: ^testing.T) {
+h2_lifecycle_counts_streams_awaiting_their_reap_without_visiting_them :: proc(t: ^testing.T) {
 	c: Connection
 	assert(connection_init(&c, crossing_config(.Client), {}, rt.heap_allocator()) == nil)
 	test_send_start(t, &c, .Client)
@@ -2400,25 +2401,32 @@ h2_lifecycle_skips_settled_streams_awaiting_their_reap :: proc(t: ^testing.T) {
 	capture: Test_Receive_Capture
 	fed := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
 	assert(fed.error == nil)
-	settled := false
 	for _ in 0 ..< 16 {
 		result := connection_lifecycle(&c, 64)
 		assert(result.error == nil)
 		test_send_output(t, &c, &tape)
-		if result.work_used == 0 && result.status == .Ready {
-			settled = true
-			break
-		}
 	}
-	testing.expect(t, settled, "the lifecycle came to rest")
-	testing.expect_value(t, c._state._streams._closed_count, len(handles))
-	testing.expect_value(t, c._state._streams._sweep_count, 0)
+	s := c._state
+	testing.expect_value(t, s._streams._closed_count, len(handles))
+	testing.expect_value(t, s._streams._sweep_count, 0)
+	testing.expect_value(t, s._streams._off_sweep, len(handles))
+	s._send.wake = false
 	idle := connection_lifecycle(&c, 64)
-	testing.expect_value(t, idle.work_used, 0)
-	for h in handles {
+	testing.expect_value(t, idle.work_used, u32(len(handles)))
+	testing.expect_value(t, idle.status, Status.Ready)
+	testing.expect(t, s._send.wake, "the work wakes the output")
+	testing.expect_value(t, s._lifecycle.cursor_id, u32(0))
+	budgeted := connection_lifecycle(&c, 4)
+	testing.expect_value(t, budgeted.work_used, u32(4))
+	for h in handles[:2] {
 		testing.expect_value(t, connection_reap(&c, h), nil)
 	}
-	testing.expect_value(t, c._state._streams._closed_count, 0)
+	testing.expect_value(t, connection_lifecycle(&c, 64).work_used, u32(len(handles) - 2))
+	for h in handles[2:] {
+		testing.expect_value(t, connection_reap(&c, h), nil)
+	}
+	testing.expect_value(t, s._streams._closed_count, 0)
+	testing.expect_value(t, connection_lifecycle(&c, 64).work_used, u32(0))
 	_ = connection_destroy(&c)
 }
 

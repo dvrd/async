@@ -1469,6 +1469,9 @@ Stream_Map :: struct {
 	// sweep.
 	_fresh:                        []Stream_Handle,
 	_fresh_count:                  int,
+	// The closed streams off the sweep's list (settled or parked), which
+	// wait for their reap: _closed_count - _sweep_count.
+	_off_sweep:                    int,
 	_allocator:                    mem.Allocator,
 	_config:                       Stream_Map_Config,
 	_active, _reserved, _occupied: int,
@@ -2123,6 +2126,8 @@ stream_map_reap :: proc(registry: ^Stream_Map, handle: Stream_Handle) -> Error {
 
 	if !slot.settled && !slot.parked {
 		stream_map_sweep_remove(registry, slot.info.id)
+	} else {
+		registry._off_sweep -= 1
 	}
 
 	slot.occupied = false
@@ -2362,6 +2367,7 @@ stream_map_settle :: proc(registry: ^Stream_Map, handle: Stream_Handle) {
 
 	if !slot.parked {
 		stream_map_sweep_remove(registry, slot.info.id)
+		registry._off_sweep += 1
 	}
 
 	slot.settled, slot.parked = true, false
@@ -2378,6 +2384,7 @@ stream_map_park :: proc(registry: ^Stream_Map, handle: Stream_Handle) {
 	}
 
 	stream_map_sweep_remove(registry, slot.info.id)
+	registry._off_sweep += 1
 	slot.parked = true
 }
 

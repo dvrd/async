@@ -1037,9 +1037,10 @@ LIFECYCLE_RETIRE_STEPS :: 4
 // (the application's reads, the parser, room in the disposal), or is not
 // clean, is the sweep's, as before. The caller holds the busy flag and
 // finishes the disposal after.
-lifecycle_retire_closed :: proc(s: ^Connection_State, recheck: bool) {
+lifecycle_retire_closed :: proc(s: ^Connection_State, recheck: bool) -> u32 {
 	registry := &s._streams
 	kept := 0
+	work: u32
 
 	for handle in registry._fresh[:registry._fresh_count] {
 		slot := stream_map_slot(registry, handle)
@@ -1058,6 +1059,7 @@ lifecycle_retire_closed :: proc(s: ^Connection_State, recheck: bool) {
 			if recheck && stream_retirement_retired(runtime._lifecycle.retirement) {
 				assert(lifecycle_closed_settled(s, handle))
 				stream_map_settle(registry, handle)
+				work += 1
 				continue
 			}
 
@@ -1078,6 +1080,7 @@ lifecycle_retire_closed :: proc(s: ^Connection_State, recheck: bool) {
 		}
 
 		lifecycle_stream_close_pending(s, handle)
+		work += 1
 
 		for _ in 0 ..< LIFECYCLE_RETIRE_STEPS {
 			if lifecycle_disposal_full(s) {
@@ -1085,6 +1088,7 @@ lifecycle_retire_closed :: proc(s: ^Connection_State, recheck: bool) {
 			}
 
 			step := lifecycle_reset_progress(s, handle)
+			work += step.work_used
 
 			if step.error != nil || step.status == .Backpressure || step.work_used == 0 {
 				break
@@ -1104,6 +1108,8 @@ lifecycle_retire_closed :: proc(s: ^Connection_State, recheck: bool) {
 	}
 
 	registry._fresh_count = kept
+
+	return work
 }
 
 // lifecycle_closed_settled but for the stream's retirement, which only its
@@ -1873,14 +1879,18 @@ connection_lifecycle :: proc(c: ^Connection, work: u32 = 0) -> Lifecycle_Result 
 	}
 
 	c._busy = true
-	lifecycle_retire_closed(s, true)
+	retired := lifecycle_retire_closed(s, true)
 	step := lifecycle_step(s, budget)
+	// The closed streams waiting for their reap count a unit each, up to the
+	// budget, as when the sweep visited them: the work wakes the output and
+	// tells the caller to reap.
+	used := min(step.work_used + retired + u32(s._streams._off_sweep), budget)
 
-	if step.work_used > 0 {
+	if used > 0 {
 		s._send.wake = true
 	}
 
-	result := Lifecycle_Result{ step.work_used, step.status, step.reason, step.error }
+	result := Lifecycle_Result{ used, step.status, step.reason, step.error }
 	lifecycle_disposal_finish(c)
 
 	return result
