@@ -2557,3 +2557,148 @@ h2_receipts_wait_for_the_rest_of_a_final_data_frame :: proc(t: ^testing.T) {
 	testing.expect(t, string(body[:n]) == string(payload[:]), "every octet arrived in order")
 	_ = connection_destroy(&c)
 }
+
+// A server connection that received GETs on ids (with END_STREAM) and
+// answered each with HEADERS and a last DATA. written: the flushes' frames
+// are taken from the output, so each stream retires and settles; otherwise
+// they stay queued, and each stream is parked until they are written.
+test_answered_gets :: proc(t: ^testing.T, c: ^Connection, capture: ^Test_Receive_Capture, ids: []u32, written: bool) -> [8]Stream_Handle {
+	assert(len(ids) <= 8)
+	wire: Test_Receive_Wire
+	test_receive_preface(&wire, .Server)
+	test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
+	for id in ids {
+		test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, id, []u8{0x82, 0x87, 0x84, 0x01, 1, 'h'})
+	}
+	consumed, fed := crossing_feed(c, capture, wire.bytes[:wire.n], 50)
+	testing.expect(t, consumed == wire.n && fed.error == nil)
+	handles: [8]Stream_Handle
+	response := [1]hpack.Field{{name = ":status", value = "200"}}
+	for id, i in ids {
+		handle, found := stream_map_find(&c._state._streams, id)
+		assert(found)
+		handles[i] = handle
+		testing.expect_value(t, connection_send_headers(c, handle, response[:], false), nil)
+		body := []u8{'h', 'i'}
+		source, made := owned.copy_bounded(body, len(body), rt.heap_allocator())
+		assert(made == nil)
+		testing.expect_value(t, connection_send_data(c, handle, &source, true), nil)
+		for _ in 0 ..< 4 {
+			_ = connection_flush(c, 64)
+			if written {
+				_ = test_receive_output(c, capture)
+			}
+		}
+	}
+	if written {
+		for _ in 0 ..< 8 {
+			assert(connection_flush(c, 64).error == nil)
+			_ = test_receive_output(c, capture)
+		}
+	}
+	return handles
+}
+
+// Runs the lifecycle until it has nothing left (at most rounds calls),
+// writing the output unless held.
+test_drain_lifecycle :: proc(c: ^Connection, capture: ^Test_Receive_Capture, held: bool, rounds := 64) {
+	for _ in 0 ..< rounds {
+		step := connection_lifecycle(c)
+		assert(step.error == nil)
+		_ = test_receive_events(c, capture)
+		if !held {
+			_ = test_receive_output(c, capture)
+		}
+	}
+}
+
+// A graceful shutdown completes once every stream is quiescent, whether or
+// not the application reaped them yet: here every stream settled inline, so
+// the sweep's list is empty and no visit ever sees them.
+@(test)
+h2_shutdown_completes_with_only_settled_streams :: proc(t: ^testing.T) {
+	c: Connection
+	assert(connection_init(&c, crossing_config(.Server), {}, rt.heap_allocator()) == nil)
+	capture: Test_Receive_Capture
+	ids := [3]u32{1, 3, 5}
+	handles := test_answered_gets(t, &c, &capture, ids[:], true)
+	testing.expect_value(t, c._state._streams._sweep_count, 0)
+	testing.expect_value(t, c._state._streams._off_sweep, len(ids))
+	assert(connection_shutdown_begin(&c, barrier = false) == nil)
+	test_drain_lifecycle(&c, &capture, false)
+	stats, _ := connection_shutdown_status(&c)
+	testing.expect_value(t, stats.phase, Shutdown_Phase.Complete)
+	for h in handles[:len(ids)] {
+		testing.expect_value(t, connection_reap(&c, h), nil)
+	}
+	_ = connection_destroy(&c)
+}
+
+// A parked stream holds the shutdown until its retirement completes (its
+// frames written), and only until then: no reap is needed.
+@(test)
+h2_shutdown_waits_for_a_parked_streams_retirement :: proc(t: ^testing.T) {
+	c: Connection
+	assert(connection_init(&c, crossing_config(.Server), {}, rt.heap_allocator()) == nil)
+	capture: Test_Receive_Capture
+	ids := [1]u32{1}
+	handles := test_answered_gets(t, &c, &capture, ids[:], false)
+	slot := stream_map_slot(&c._state._streams, handles[0])
+	testing.expect(t, slot != nil && slot.parked, "the stream waits for its frames, parked")
+	assert(connection_shutdown_begin(&c, barrier = false) == nil)
+	test_drain_lifecycle(&c, &capture, true)
+	stats, _ := connection_shutdown_status(&c)
+	testing.expect(t, stats.phase != .Complete, "the shutdown waits for the parked stream")
+	test_drain_lifecycle(&c, &capture, false)
+	stats, _ = connection_shutdown_status(&c)
+	testing.expect_value(t, stats.phase, Shutdown_Phase.Complete)
+	testing.expect(t, slot.settled, "the retired stream settled")
+	testing.expect_value(t, connection_reap(&c, handles[0]), nil)
+	_ = connection_destroy(&c)
+}
+
+// Settled, parked and swept streams together: the shutdown completes once
+// the parked one retired and the swept one released what it held.
+@(test)
+h2_shutdown_completes_with_settled_parked_and_swept_streams :: proc(t: ^testing.T) {
+	c: Connection
+	assert(connection_init(&c, crossing_config(.Server), {}, rt.heap_allocator()) == nil)
+	capture: Test_Receive_Capture
+	settled := [2]u32{1, 3}
+	first := test_answered_gets(t, &c, &capture, settled[:], true)
+	// Stream 5: answered, its frames held (parked). Stream 7: reset by the
+	// peer after its request, so the sweep takes it.
+	wire: Test_Receive_Wire
+	test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 5, []u8{0x82, 0x87, 0x84, 0x01, 1, 'h'})
+	test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 7, []u8{0x82, 0x87, 0x84, 0x01, 1, 'h'})
+	test_receive_frame(&wire, 3, 0, 7, []u8{0, 0, 0, 8})
+	consumed, fed := crossing_feed(&c, &capture, wire.bytes[:wire.n], 50)
+	testing.expect(t, consumed == wire.n && fed.error == nil)
+	parked, found := stream_map_find(&c._state._streams, 5)
+	assert(found)
+	response := [1]hpack.Field{{name = ":status", value = "200"}}
+	testing.expect_value(t, connection_send_headers(&c, parked, response[:], false), nil)
+	body := []u8{'h', 'i'}
+	source, made := owned.copy_bounded(body, len(body), rt.heap_allocator())
+	assert(made == nil)
+	testing.expect_value(t, connection_send_data(&c, parked, &source, true), nil)
+	for _ in 0 ..< 4 {
+		_ = connection_flush(&c, 64)
+	}
+	slot := stream_map_slot(&c._state._streams, parked)
+	testing.expect(t, slot != nil && slot.parked, "stream 5 is parked")
+	assert(connection_shutdown_begin(&c, barrier = false) == nil)
+	test_drain_lifecycle(&c, &capture, true)
+	stats, _ := connection_shutdown_status(&c)
+	testing.expect(t, stats.phase != .Complete, "the shutdown waits for the parked stream")
+	test_drain_lifecycle(&c, &capture, false)
+	stats, _ = connection_shutdown_status(&c)
+	testing.expect_value(t, stats.phase, Shutdown_Phase.Complete)
+	for h in first[:len(settled)] {
+		testing.expect_value(t, connection_reap(&c, h), nil)
+	}
+	testing.expect_value(t, connection_reap(&c, parked), nil)
+	reset, _ := stream_map_find(&c._state._streams, 7)
+	testing.expect_value(t, connection_reap(&c, reset), nil)
+	_ = connection_destroy(&c)
+}

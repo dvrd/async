@@ -1124,6 +1124,60 @@ lifecycle_closed_parkable :: proc(s: ^Connection_State, handle: Stream_Handle) -
 	return lifecycle_closed_settled(s, handle, ignore_retirement = true)
 }
 
+// Whether a closed stream holds nothing a graceful shutdown waits for: no
+// lifetime, command or hold, no grace, and its retirement (if any) complete.
+// What the sweep's visit checks on an open connection.
+lifecycle_stream_quiescent :: proc(s: ^Connection_State, handle: Stream_Handle) -> bool {
+	info, found := stream_map_get(&s._streams, handle)
+	runtime := receive_runtime(s, handle)
+
+	if !found || runtime == nil || info.state != .Closed || info.grace {
+		return false
+	}
+
+	life := &runtime._lifecycle
+
+	return(
+		runtime._lifetime == nil &&
+		life.command_lifetime == nil &&
+		!life.active_command &&
+		!life.mandatory_hold &&
+		(life.retirement == nil || stream_retirement_retired(life.retirement)) \
+	)
+}
+
+// The quiescence of an open (not aborted) connection, from the streams'
+// state: no stream open, and every closed stream quiescent. A settled stream
+// is (lifecycle_closed_settled); a parked one once its retirement completed,
+// which only it can still wait for. So the sweep's list and the parked
+// streams (all on the fresh list) are the ones to look at.
+lifecycle_quiescent :: proc(s: ^Connection_State) -> bool {
+	registry := &s._streams
+
+	if registry._occupied > registry._closed_count {
+		return false
+	}
+
+	for index in registry._sweep[:registry._sweep_count] {
+		slot := registry._slots[index]
+		handle := Stream_Handle{ registry._owner_id, index, slot.generation, slot.info.id }
+
+		if !lifecycle_stream_quiescent(s, handle) {
+			return false
+		}
+	}
+
+	for handle in registry._fresh[:registry._fresh_count] {
+		slot := stream_map_slot(registry, handle)
+
+		if slot != nil && slot.parked && !lifecycle_stream_quiescent(s, handle) {
+			return false
+		}
+	}
+
+	return true
+}
+
 // Test builds: every settled closed stream is still settled, at the end of
 // each sweep. A stream whose state changed after the sweep stopped visiting
 // it would otherwise wait for a step nothing takes.
@@ -1692,9 +1746,12 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				s._lifecycle.sweep_quiescent = true
 			}
 
-			// The open streams the sweep did not walk are not quiescent.
-			if !s._lifecycle.aborted && s._streams._occupied > s._streams._closed_count {
-				s._lifecycle.sweep_quiescent = false
+			// An open connection's quiescence is taken from the streams'
+			// state, not from this pass's visits: the settled and parked
+			// streams are off the sweep's list, and a stream may close
+			// behind the cursor while a pass spans several calls.
+			if !s._lifecycle.aborted {
+				s._lifecycle.sweep_quiescent = lifecycle_quiescent(s)
 			}
 
 			if s._lifecycle.aborted {
