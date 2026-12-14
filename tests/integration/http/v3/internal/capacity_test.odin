@@ -937,6 +937,16 @@ h3_turn_does_not_walk_the_table :: proc(t: ^testing.T) {
 	sync.atomic_store(&server.measure, false)
 	visits := sync.atomic_load(&server.max_visits)
 	serviced := sync.atomic_load(&server.max_serviced)
+	ln := &server.listener.ln
+	log.infof(
+		"the index holds %d keys for %d connections in %d entries of %d bytes; the table %d bytes over %d slots",
+		quic.index_count(&ln.index),
+		quic.listener_occupied(ln),
+		len(ln.index.current.entries) + len(ln.index.old.entries),
+		size_of(quic.Index_Entry),
+		listener_table_bytes(&server.listener),
+		ln.table_size,
+	)
 	log.infof("the busiest of %d turns visited %d table slots and serviced %d connections, with %d held", sync.atomic_load(&server.steps), visits, serviced, IDLE_TEST_CONNECTIONS)
 
 	testing.expect_value(t, visits, 0)
