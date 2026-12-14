@@ -3080,3 +3080,22 @@ h2_driver_response_fields_grow_to_their_bounds :: proc(t: ^testing.T) {
 	testing.expect(t, !past, "more fields than the bound")
 	testing.expectf(t, len(d.fields) == d.fields_max, "grew to its bound: %d", len(d.fields))
 }
+
+// A finished stream that the reap list has no room for, and no memory to
+// grow into, ends the connection with Out_Of_Memory: dropping it would leave
+// its metadata unreaped.
+@(test)
+h2_driver_remember_ends_the_connection_when_the_reap_list_cannot_grow :: proc(t: ^testing.T) {
+	d := H2_Driver {
+		allocator = mem.Allocator{coding_test_refusing_allocator, nil},
+		reap_max  = 8,
+	}
+	d.reap = make([]http2.Stream_Handle, 2)
+	defer delete(d.reap)
+	d.reap[0], d.reap[1] = {stream_id = 1}, {stream_id = 3}
+	d.reap_count = 2
+	h2_driver_remember(&d, {stream_id = 5})
+	testing.expect(t, d.failed, "the connection ends")
+	testing.expect_value(t, d.error, Error(mem.Allocator_Error.Out_Of_Memory))
+	testing.expect_value(t, d.reap_count, 2)
+}

@@ -2005,7 +2005,21 @@ h2_driver_remember :: proc(d: ^H2_Driver, handle: http2.Stream_Handle) {
 	}
 
 	if d.reap_count == len(d.reap) && len(d.reap) < d.reap_max {
-		_ = h2_grow(&d.reap, min(2 * len(d.reap), d.reap_max), d.allocator)
+		rejected := budget_rejections(d.allocator)
+
+		// A finished stream that is not remembered is never reaped, and its
+		// metadata would stay: the connection ends instead.
+		if !h2_grow(&d.reap, min(2 * len(d.reap), d.reap_max), d.allocator) {
+			failure, refusal := allocation_failure_budget(d.allocator, .Out_Of_Memory, rejected)
+
+			if refusal != .None && d.budget_failure == .None {
+				d.budget_failure = refusal
+			}
+
+			d.failed = true
+			h2_driver_record(d, failure)
+			return
+		}
 	}
 
 	if d.reap_count < len(d.reap) {
