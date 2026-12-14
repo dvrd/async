@@ -1141,22 +1141,6 @@ h3_response_bodies_mark_their_connection :: proc(t: ^testing.T) {
 	})
 }
 
-// A wake from another thread marks every connection: the facade cannot tell
-// which request the work changed.
-@(test)
-h3_wake_marks_every_connection :: proc(t: ^testing.T) {
-	m: H3_Mark_Probe
-	l: H3_Server
-	h3_mark_probe_open(&l, &m)
-	defer h3_mark_probe_close(&l, &m)
-
-	h3_take_wake(&l)
-	testing.expect(t, !m.live.marked, "no wake")
-	l._wake = true
-	h3_take_wake(&l)
-	testing.expect(t, m.live.marked && !l._wake, "a wake")
-}
-
 // listeners zero is one; more than the runtime has workers, or negative, is
 // refused (zero); the root Server's default is one per worker only on Linux.
 @(test)
@@ -1275,4 +1259,62 @@ h3_thread_buffers_release_frees_the_scratch_and_the_batch :: proc(t: ^testing.T)
 	}
 
 	testing.expect(t, http3.udp_batch == nil)
+}
+
+// A wake marks the connections whose requests work on another thread may
+// have changed, those with a record, and walks no table: an idle
+// connection stays out of the next pass. Before, every connection was
+// marked, a walk of the table for each wake.
+@(test)
+h3_wake_marks_only_connections_with_requests :: proc(t: ^testing.T) {
+	l := new(H3_Server)
+	defer free(l)
+	s := &l._live
+	quic.listener_table_init(&s.ln)
+	defer quic.listener_table_destroy(&s.ln)
+	s.scheduled = true
+	s.ready = make([dynamic]i32)
+	s.serving = make([dynamic]i32)
+	s.due = make([dynamic]http3.Server_Due)
+	s.by_serial = make(map[u64]int)
+	defer {
+		delete(s.ready)
+		delete(s.serving)
+		delete(s.queued)
+		delete(s.due)
+		delete(s.by_serial)
+	}
+	assert(http3.server_grow(s, 16))
+	lives: [3]^http3.Live
+
+	for &p, i in lives {
+		p = new(http3.Live)
+		p.conn.user = p
+		p.conn.scid[0] = u8(i + 1)
+		p.server = s
+		p.serial = u64(100 + i)
+		p.due_token = 1
+		at := quic.listener_slot_take(&s.ln)
+		quic.listener_slot_fill(&s.ln, at, &p.conn)
+		s.by_serial[p.serial] = at
+	}
+
+	defer for p in lives {
+		free(p)
+	}
+
+	rec := new(H3_Record)
+	defer free(rec)
+	rec.listener = l
+	rec.connection = lives[1].serial
+	l._records = make([dynamic]^H3_Record)
+	defer delete(l._records)
+	append(&l._records, rec)
+	l._wake = true
+	quic.listener_table_visits = 0
+	h3_take_wake(l)
+	testing.expect_value(t, quic.listener_table_visits, 0)
+	testing.expect(t, lives[1].marked, "the connection with a request is marked")
+	testing.expect(t, !lives[0].marked && !lives[2].marked, "idle connections are not")
+	testing.expect_value(t, len(s.ready), 1)
 }

@@ -916,11 +916,14 @@ h3_shards_leave :: proc(l: ^H3_Server) {
 }
 
 // Clears a wake from h3_server_wake. Work done on another thread may have
-// changed any request in a way its handler is polled for, so every
-// connection is serviced at the next step.
+// changed any request in a way its handler is polled for, so the
+// connection of every request (every record) is serviced at the next step;
+// one without a request has nothing such work could change.
 h3_take_wake :: proc(l: ^H3_Server) {
 	if intrinsics.atomic_exchange_explicit(&l._wake, false, .Relaxed) {
-		http3.listener_mark_all(&l._live)
+		for rec in l._records {
+			h3_record_mark(rec)
+		}
 	}
 }
 
@@ -941,8 +944,8 @@ h3_server_failure :: proc(l: ^H3_Server) -> Error {
 }
 
 // Wakes the listener task from any thread: its next resume steps the
-// listener, servicing every connection, and runs every handler whose request
-// changed or has not answered.
+// listener, servicing every connection with a request open, and runs every
+// handler whose request changed or has not answered.
 h3_server_wake :: proc(l: ^H3_Server) {
 	if l == nil || !any_thread_enter(&l._gate) {
 		return
