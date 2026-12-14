@@ -644,3 +644,29 @@ listener_slots_come_back_without_the_allocator :: proc(t: ^testing.T) {
 		testing.expect(t, listener_slot_take(&s) >= 0, "a slot came back")
 	}
 }
+
+// A connection's address mark is hashed when its address changes, not on
+// every update: a slot updated after each datagram and pass reuses it.
+@(test)
+listener_slot_update_hashes_an_address_once :: proc(t: ^testing.T) {
+	s: Listener
+	listener_table_init(&s)
+	defer listener_table_destroy(&s)
+	conn: Server_Conn
+	conn.scid[0] = 1
+	conn.have_peer = true
+	conn.peer = {net.IP4_Address{10, 0, 0, 1}, 1000}
+	i := listener_test_place(&s, &conn)
+	address_marks_hashed = 0
+
+	for _ in 0 ..< 100 {
+		listener_slot_update(&s, i, touched = true)
+	}
+
+	testing.expect_value(t, address_marks_hashed, 0)
+	conn.peer = {net.IP4_Address{10, 0, 0, 2}, 1000}
+	listener_slot_update(&s, i)
+	testing.expect_value(t, address_marks_hashed, 1)
+	testing.expect_value(t, listener_address_count(&s, conn.peer), 1)
+	testing.expect_value(t, listener_address_count(&s, {net.IP4_Address{10, 0, 0, 1}, 1000}), 0)
+}

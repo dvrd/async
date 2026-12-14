@@ -99,6 +99,10 @@ Listener_Slot :: struct {
 	// The address mark (listener_address_mark) it counts under; zero when
 	// it counts under none.
 	mark:                       u32,
+	// The last address whose mark was hashed, and that mark: a connection
+	// keeps its address, and the hash is not taken again for each update.
+	hashed:                     net.Address,
+	hashed_mark:                u32,
 }
 
 // What one address holds on this listener.
@@ -594,6 +598,13 @@ listener_port_address_count :: proc(s: ^Listener, from: net.Endpoint) -> int {
 // listeners of a port agree on a mark, and random, so a client choosing its
 // source addresses cannot make them share one.
 listener_address_key: [16]u8
+
+when ODIN_TEST {
+	// listener_address_mark's hashes on this thread.
+	@(thread_local)
+	address_marks_hashed: int
+}
+
 listener_address_key_once: sync.Once
 
 // A nonzero 32-bit keyed hash of an address. Two addresses rarely share one;
@@ -614,6 +625,10 @@ listener_address_mark :: proc(address: net.Address) -> u32 {
 	}
 
 	hash := siphash.sum_bytes_1_3(bytes, listener_address_key[:])
+
+	when ODIN_TEST {
+		address_marks_hashed += 1
+	}
 
 	return max(u32(hash) ~ u32(hash >> 32), 1)
 }
@@ -799,11 +814,17 @@ listener_slot_update :: proc(s: ^Listener, i: int, touched := false) {
 	class := listener_class_of(s, i)
 	mark: u32 = 0
 
+	slot := &s.slots[i]
+
 	if p != nil && !p.dead && p.have_peer {
-		mark = listener_address_mark(p.peer.address)
+		if slot.hashed_mark == 0 || slot.hashed != p.peer.address {
+			slot.hashed = p.peer.address
+			slot.hashed_mark = listener_address_mark(p.peer.address)
+		}
+
+		mark = slot.hashed_mark
 	}
 
-	slot := &s.slots[i]
 	requeue := touched && (class == .Unvalidated || class == .Validated)
 
 	if slot.class != class || slot.mark != mark || requeue {
