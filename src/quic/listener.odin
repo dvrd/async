@@ -90,25 +90,37 @@ Slot_Class :: enum u8 {
 	Dead,
 }
 
-// A doubly linked list of slots, through Listener_Slot.prev and next (or
-// address_prev and address_next): head is the oldest.
+// A doubly linked list of slots, through one chain of their links: head is
+// the oldest. Its head is read through list_front.
 Slot_List :: struct {
 	head, tail: i32,
 	count:      int,
 }
 
+// The lists a slot may be in at once: its class's (Listener.lists), its
+// address's unvalidated handshakes (Listener_Address.unvalidated), and the
+// unvalidated handshakes in the order they were admitted
+// (Listener.admission_order).
+Slot_Chain :: enum u8 {
+	Class,
+	Address,
+	Admitted,
+}
+
+Slot_Links :: struct {
+	prev, next: i32,
+}
+
 Listener_Slot :: struct {
-	class:                      Slot_Class,
-	prev, next:                 i32,
-	// Its place in its address's list of unvalidated handshakes.
-	address_prev, address_next: i32,
+	class:       Slot_Class,
+	links:       [Slot_Chain]Slot_Links,
 	// The address mark (listener_address_mark) it counts under; zero when
 	// it counts under none.
-	mark:                       u32,
+	mark:        u32,
 	// The last address whose mark was hashed, and that mark: a connection
 	// keeps its address, and the hash is not taken again for each update.
-	hashed:                     net.Address,
-	hashed_mark:                u32,
+	hashed:      net.Address,
+	hashed_mark: u32,
 }
 
 // What one address holds on this listener.
@@ -269,6 +281,9 @@ Listener :: struct {
 	// the connections that count as occupying the table (not Empty, not
 	// Dead).
 	lists:                 [Slot_Class]Slot_List,
+	// The unvalidated handshakes in the order they were admitted: its
+	// front began the longest ago (listener_evict_candidate).
+	admission_order:       Slot_List,
 	occupied:              int,
 	// Connection ids of connections here that the index lacks because the
 	// allocator refused it room (listener_index_sync).
@@ -700,7 +715,7 @@ listener_address_victim :: proc(s: ^Listener, from: net.Endpoint) -> int {
 
 	// A mark two addresses share holds both; only one of from's address is
 	// given up.
-	for i := entry.unvalidated.head; i >= 0; i = s.slots[i].address_next {
+	for i := list_front(entry.unvalidated); i >= 0; i = s.slots[i].links[.Address].next {
 		listener_table_visit()
 
 		if p := s.peers[i]; p != nil && p.have_peer && p.peer.address == from.address {
@@ -741,12 +756,19 @@ listener_class_of :: proc(s: ^Listener, i: int) -> Slot_Class {
 	return .Unvalidated
 }
 
-list_push :: proc(s: ^Listener, l: ^Slot_List, i: i32) {
-	s.slots[i].prev = l.tail
-	s.slots[i].next = -1
+// The slot at the front of l, or -1. By its count, so that the lists of a
+// Listener never readied (listener_table_init), whose heads are zero, are
+// empty.
+list_front :: proc(l: Slot_List) -> i32 {
+	return l.head if l.count > 0 else -1
+}
 
-	if l.tail >= 0 {
-		s.slots[l.tail].next = i
+// Adds slot i at the back of l, through its links of chain.
+list_push :: proc(s: ^Listener, l: ^Slot_List, i: i32, chain: Slot_Chain) {
+	s.slots[i].links[chain] = { prev = l.tail if l.count > 0 else -1, next = -1 }
+
+	if l.count > 0 {
+		s.slots[l.tail].links[chain].next = i
 	} else {
 		l.head = i
 	}
@@ -755,56 +777,33 @@ list_push :: proc(s: ^Listener, l: ^Slot_List, i: i32) {
 	l.count += 1
 }
 
-list_unlink :: proc(s: ^Listener, l: ^Slot_List, i: i32) {
-	prev, next := s.slots[i].prev, s.slots[i].next
+// Takes slot i out of l, through its links of chain.
+list_unlink :: proc(s: ^Listener, l: ^Slot_List, i: i32, chain: Slot_Chain) {
+	assert(l.count > 0)
+	links := s.slots[i].links[chain]
 
-	if prev >= 0 {
-		s.slots[prev].next = next
+	if links.prev >= 0 {
+		s.slots[links.prev].links[chain].next = links.next
 	} else {
-		l.head = next
+		l.head = links.next
 	}
 
-	if next >= 0 {
-		s.slots[next].prev = prev
+	if links.next >= 0 {
+		s.slots[links.next].links[chain].prev = links.prev
 	} else {
-		l.tail = prev
+		l.tail = links.prev
 	}
 
-	s.slots[i].prev, s.slots[i].next = -1, -1
+	s.slots[i].links[chain] = { -1, -1 }
 	l.count -= 1
 }
 
-address_list_push :: proc(s: ^Listener, l: ^Slot_List, i: i32) {
-	s.slots[i].address_prev = l.tail
-	s.slots[i].address_next = -1
-
-	if l.tail >= 0 {
-		s.slots[l.tail].address_next = i
-	} else {
-		l.head = i
+// Moves slot i to the back of l.
+list_requeue :: proc(s: ^Listener, l: ^Slot_List, i: i32, chain: Slot_Chain) {
+	if l.tail != i {
+		list_unlink(s, l, i, chain)
+		list_push(s, l, i, chain)
 	}
-
-	l.tail = i
-	l.count += 1
-}
-
-address_list_unlink :: proc(s: ^Listener, l: ^Slot_List, i: i32) {
-	prev, next := s.slots[i].address_prev, s.slots[i].address_next
-
-	if prev >= 0 {
-		s.slots[prev].address_next = next
-	} else {
-		l.head = next
-	}
-
-	if next >= 0 {
-		s.slots[next].address_prev = prev
-	} else {
-		l.tail = prev
-	}
-
-	s.slots[i].address_prev, s.slots[i].address_next = -1, -1
-	l.count -= 1
 }
 
 // Takes slot i out of its class's list, its address's count and list.
@@ -812,7 +811,7 @@ listener_slot_unlink :: proc(s: ^Listener, i: int) {
 	slot := &s.slots[i]
 
 	if slot.class != .Empty {
-		list_unlink(s, &s.lists[slot.class], i32(i))
+		list_unlink(s, &s.lists[slot.class], i32(i), .Class)
 
 		if slot.class != .Dead {
 			s.occupied -= 1
@@ -824,7 +823,7 @@ listener_slot_unlink :: proc(s: ^Listener, i: int) {
 		entry := &s.addresses[slot.mark]
 
 		if slot.class == .Unvalidated {
-			address_list_unlink(s, &entry.unvalidated, i32(i))
+			list_unlink(s, &entry.unvalidated, i32(i), .Address)
 		}
 
 		entry.count -= 1
@@ -870,13 +869,34 @@ listener_slot_update :: proc(s: ^Listener, i: int, touched := false) {
 		mark = slot.hashed_mark
 	}
 
-	requeue := touched && (class == .Unvalidated || class == .Validated)
+	// The order of admission changes only as a handshake enters its first
+	// class or leaves the unvalidated one.
+	was := slot.class
 
-	if slot.class != class || slot.mark != mark || requeue {
+	if was == .Unvalidated && class != .Unvalidated {
+		list_unlink(s, &s.admission_order, i32(i), .Admitted)
+	} else if was == .Empty && class == .Unvalidated {
+		list_push(s, &s.admission_order, i32(i), .Admitted)
+	}
+
+	if slot.class == class && slot.mark == mark {
+		// Touched, a handshake goes to the back of its lists.
+		if touched && (class == .Unvalidated || class == .Validated) {
+			list_requeue(s, &s.lists[class], i32(i), .Class)
+
+			if class == .Unvalidated && mark != 0 {
+				sync.mutex_lock(&s.addresses_lock)
+				entry := &s.addresses[mark]
+				list_requeue(s, &entry.unvalidated, i32(i), .Address)
+				sync.mutex_unlock(&s.addresses_lock)
+			}
+		}
+
+	} else {
 		listener_slot_unlink(s, i)
 
 		if class != .Empty {
-			list_push(s, &s.lists[class], i32(i))
+			list_push(s, &s.lists[class], i32(i), .Class)
 
 			if class != .Dead {
 				s.occupied += 1
@@ -895,7 +915,7 @@ listener_slot_update :: proc(s: ^Listener, i: int, touched := false) {
 				entry.count += 1
 
 				if class == .Unvalidated {
-					address_list_push(s, &entry.unvalidated, i32(i))
+					list_push(s, &entry.unvalidated, i32(i), .Address)
 				}
 
 				slot.mark = mark
@@ -971,7 +991,11 @@ listener_table_grow :: proc(s: ^Listener) -> bool {
 	s.slots = mem.slice_ptr(raw_data(s.slots), n + 1)
 	s.peers[n] = nil
 	s.touched[n] = {}
-	s.slots[n] = { prev = -1, next = -1, address_prev = -1, address_next = -1 }
+	s.slots[n] = {}
+
+	for &links in s.slots[n].links {
+		links = { -1, -1 }
+	}
 
 	return true
 }
@@ -991,6 +1015,7 @@ listener_table_init :: proc(s: ^Listener) {
 	index_init(&s.index, s.allocator)
 	s.occupied = 0
 	s.unindexed = 0
+	s.admission_order = { head = -1, tail = -1 }
 
 	for &l in s.lists {
 		l = { head = -1, tail = -1 }
@@ -1008,6 +1033,7 @@ listener_table_destroy :: proc(s: ^Listener) {
 	index_destroy(&s.index)
 	s.occupied = 0
 	s.unindexed = 0
+	s.admission_order = { head = -1, tail = -1 }
 
 	for &l in s.lists {
 		l = { head = -1, tail = -1 }
@@ -1058,44 +1084,56 @@ listener_slot_leave :: proc(s: ^Listener, i: int) {
 	}
 
 	listener_index_forget(s, i)
+
+	if s.slots[i].class == .Unvalidated {
+		list_unlink(s, &s.admission_order, i32(i), .Admitted)
+	}
+
 	listener_slot_unlink(s, i)
 	s.peers[i] = nil
 	append(&s.free, i32(i))
 }
 
-// The slot a newcomer may take, or -1. newcomer_validated false does not
-// displace a handshake that began less than LISTENER_EVICT_QUIET ago.
-// Nothing is freed here. Handshakes are taken from their lists' fronts (the
-// least recently touched); with none, an established connection with
-// nothing in flight, the one quiet the longest.
+// The slot a newcomer may take, or -1. Nothing is freed here. A handshake
+// that never proved its address goes first, the least recently touched;
+// then a proven one that went quiet; with none, an established connection
+// with nothing in flight, the one quiet the longest. A newcomer that did
+// not prove its address (newcomer_validated false) takes no established
+// connection's slot, and displaces no handshake admitted less than
+// LISTENER_EVICT_QUIET ago: spoofed Initials would otherwise take the slots
+// of real handshakes still under way. Their age is their admission's, which
+// a client cannot renew the way it touches a handshake by sending again.
 listener_evict_candidate :: proc(s: ^Listener, newcomer_validated: bool = true) -> int {
 	now := turn_clock_wall()
 
-	// A newcomer that did not prove its address does not displace one that
-	// began less than LISTENER_EVICT_QUIET ago. Only the front of each list
-	// is weighed: it was touched longest ago, and a handshake begins before
-	// it is touched, so when the front is that young every other handshake
-	// was touched within LISTENER_EVICT_QUIET too, and is left alone.
-	young :: proc(p: ^Server_Conn, newcomer_validated: bool, now: time.Time) -> bool {
-		return !newcomer_validated && time.diff(p.admitted_at, now) < LISTENER_EVICT_QUIET
+	young :: proc(p: ^Server_Conn, now: time.Time) -> bool {
+		return time.diff(p.admitted_at, now) < LISTENER_EVICT_QUIET
 	}
 
-	if i := s.lists[.Unvalidated].head; i >= 0 {
+	if i := list_front(s.lists[.Unvalidated]); i >= 0 {
 		listener_table_visit()
 
-		if !young(s.peers[i], newcomer_validated, now) {
+		if newcomer_validated || !young(s.peers[i], now) {
 			return int(i)
+		}
+
+		// The front of the order of admission began the longest ago: when
+		// it is young, so is every other.
+		listener_table_visit()
+
+		if oldest := list_front(s.admission_order); !young(s.peers[oldest], now) {
+			return int(oldest)
 		}
 	}
 
 	// A handshake whose address is proven and that is still moving is not
 	// given up: with Retry every newcomer is proven, and each would evict
 	// the one before it. Only one that has gone quiet is.
-	if i := s.lists[.Validated].head; i >= 0 {
+	if i := list_front(s.lists[.Validated]); i >= 0 {
 		listener_table_visit()
 		quiet := time.diff(s.touched[i], now) >= LISTENER_EVICT_QUIET
 
-		if quiet && !young(s.peers[i], newcomer_validated, now) {
+		if quiet && (newcomer_validated || !young(s.peers[i], now)) {
 			return int(i)
 		}
 	}
@@ -1108,7 +1146,7 @@ listener_evict_candidate :: proc(s: ^Listener, newcomer_validated: bool = true) 
 	// of service, make an idle connection busy: it is filed as busy here.
 	// Each move is a change of state, so the walk is paid for by the turns
 	// that made them.
-	for i := s.lists[.Idle].head; i >= 0; i = s.lists[.Idle].head {
+	for i := list_front(s.lists[.Idle]); i >= 0; i = list_front(s.lists[.Idle]) {
 		listener_table_visit()
 
 		if s.hooks.in_flight == nil || !s.hooks.in_flight(s.peers[i]) {
@@ -1667,8 +1705,8 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 					}
 
 					// A connection in its closing state gives its slot up.
-					if index < 0 && s.lists[.Dead].head >= 0 {
-						index = int(s.lists[.Dead].head)
+					if index < 0 && list_front(s.lists[.Dead]) >= 0 {
+						index = int(list_front(s.lists[.Dead]))
 						evict = true
 					}
 

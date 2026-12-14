@@ -184,8 +184,8 @@ listener_classes_order_eviction :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, listener_unvalidated(&s), 0)
 	testing.expect_value(t, listener_evict_candidate(&s), -1)
-	s.touched[s.lists[.Validated].head] = old
-	testing.expect_value(t, listener_evict_candidate(&s), int(s.lists[.Validated].head))
+	s.touched[list_front(s.lists[.Validated])] = old
+	testing.expect_value(t, listener_evict_candidate(&s), int(list_front(s.lists[.Validated])))
 
 	// Established: idle ones may go for a proven newcomer, busy ones never.
 	for &c, i in conns {
@@ -208,7 +208,7 @@ listener_classes_order_eviction :: proc(t: ^testing.T) {
 	conns[5].dead = true
 	listener_slot_update(&s, 5)
 	testing.expect_value(t, listener_occupied(&s), 5)
-	testing.expect_value(t, int(s.lists[.Dead].head), 5)
+	testing.expect_value(t, int(list_front(s.lists[.Dead])), 5)
 }
 
 @(test)
@@ -563,7 +563,9 @@ listener_table_holds_many_connections_without_walks :: proc(t: ^testing.T) {
 	// and finds that out from the front alone.
 	testing.expect_value(t, listener_evict_candidate(&s, newcomer_validated = false), -1)
 	testing.expect_value(t, listener_evict_candidate(&s), 0)
-	testing.expect(t, listener_table_visits <= 2, "a choice of victim weighs list fronts only")
+	// Two fronts for the unproven newcomer (touch and admission), one for
+	// the proven.
+	testing.expect(t, listener_table_visits <= 3, "a choice of victim weighs list fronts only")
 }
 
 // An idle connection that took request bytes in since the last pass of
@@ -733,4 +735,46 @@ listener_counts_ids_the_index_lacks :: proc(t: ^testing.T) {
 	testing.expect(t, owned && index == at)
 	listener_slot_leave(&s, at)
 	testing.expect_value(t, s.unindexed, 0)
+}
+
+// An unproven newcomer displaces the handshake admitted longest ago when it
+// began LISTENER_EVICT_QUIET ago or more, whatever the order of touches: B,
+// admitted 5 s ago and sent again 0.1 s ago, is given up, though A, admitted
+// 0.5 s ago and not touched since, was touched less recently. Before, the
+// front of the touch order (A) was young and nobody was displaced. A proven
+// newcomer takes the least recently touched (A).
+@(test)
+listener_eviction_ages_handshakes_by_admission :: proc(t: ^testing.T) {
+	s: Listener
+	listener_table_init(&s)
+	defer listener_table_destroy(&s)
+	now := time.now()
+	conns: [2]Server_Conn
+	b, a := &conns[0], &conns[1]
+	b.scid[0], a.scid[0] = 1, 2
+	b.admitted_at = time.time_add(now, -5 * time.Second)
+	a.admitted_at = time.time_add(now, -500 * time.Millisecond)
+	bi := listener_test_place(&s, b)
+	ai := listener_test_place(&s, a)
+	s.touched[ai] = a.admitted_at
+	s.touched[bi] = time.time_add(now, -100 * time.Millisecond)
+	listener_slot_update(&s, bi, touched = true)
+	testing.expect_value(t, int(list_front(s.lists[.Unvalidated])), ai)
+	testing.expect_value(t, listener_evict_candidate(&s, newcomer_validated = false), bi)
+	testing.expect_value(t, listener_evict_candidate(&s), ai)
+
+	// Both young: nobody.
+	b.admitted_at = time.time_add(now, -200 * time.Millisecond)
+	testing.expect_value(t, listener_evict_candidate(&s, newcomer_validated = false), -1)
+}
+
+// A Listener never readied (listener_table_init) holds nothing to give up:
+// its lists, whose heads are zero, are empty, and no slot 0 is taken as a
+// victim or a closing connection. Before, a head of zero named slot 0.
+@(test)
+listener_zero_value_has_no_victim :: proc(t: ^testing.T) {
+	s: Listener
+	testing.expect_value(t, listener_evict_candidate(&s), -1)
+	testing.expect_value(t, listener_evict_candidate(&s, newcomer_validated = false), -1)
+	testing.expect_value(t, listener_slot_take(&s), -1)
 }
