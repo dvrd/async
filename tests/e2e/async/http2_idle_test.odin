@@ -476,3 +476,63 @@ h2_server_max_connection_duration_without_a_request :: proc(t: ^testing.T) {
 	h2e_app_stop(t, &app)
 	end_runtime(t, &r)
 }
+
+// A header block larger than the decoder's initial wire (hpack.STAGE_INITIAL)
+// that spans HEADERS and CONTINUATION, sent apart so the server reads them in
+// separate passes: the decoder keeps the block's octets across the read
+// boundary while its wire grows, and the request is served. Twice, so the
+// second block finds the wire settled back after the first.
+@(test)
+h2_server_decodes_a_large_header_block_split_across_frames_and_reads :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {idle_timeout = time.Minute})
+	p := h2i_dial(app.port)
+	assert(h2i_send(p, H2I_PREFACE + H2I_SETTINGS))
+	h2i_pump_for(p, 100 * time.Millisecond)
+
+	for id in ([]u32{1, 3}) {
+		// :method GET, :scheme http, :path /hello, :authority localhost, then
+		// 24 literal fields without indexing of 100 octets each: about 2.6 KiB.
+		block := make([dynamic]u8, context.temp_allocator)
+		append(&block, 0x82, 0x86, 0x04, 6)
+		append(&block, ..transmute([]u8)string("/hello"))
+		append(&block, 0x01, 9)
+		append(&block, ..transmute([]u8)string("localhost"))
+		for i in 0 ..< 24 {
+			append(&block, 0x00, 8)
+			append(&block, 'x', '-', 'p', 'a', 'd', '-', u8('a' + i / 10), u8('a' + i % 10))
+			append(&block, 100)
+			for _ in 0 ..< 100 {
+				append(&block, 'v')
+			}
+		}
+		half := len(block) / 2
+		first := make([dynamic]u8, context.temp_allocator)
+		append(&first, u8(half >> 16), u8(half >> 8), u8(half), 0x01, 0x01)
+		append(&first, u8(id >> 24), u8(id >> 16), u8(id >> 8), u8(id))
+		append(&first, ..block[:half])
+		rest := len(block) - half
+		second := make([dynamic]u8, context.temp_allocator)
+		append(&second, u8(rest >> 16), u8(rest >> 8), u8(rest), 0x09, 0x04)
+		append(&second, u8(id >> 24), u8(id >> 16), u8(id >> 8), u8(id))
+		append(&second, ..block[half:])
+		assert(h2i_send(p, string(first[:])))
+		// The server reads and feeds the first half on its own.
+		h2i_pump_for(p, 200 * time.Millisecond)
+		testing.expectf(t, !p.eof && p.frames[7] == 0, "the connection is open mid-block on stream %d", id)
+		assert(h2i_send(p, string(second[:])))
+		began := time.tick_now()
+		for !h2i_ended(p, id) && !p.eof && time.tick_since(began) < H2I_HANG_GUARD {
+			h2i_pump(p)
+		}
+		testing.expectf(t, h2i_ended(p, id) && p.reset == 0, "stream %d answered (reset %d)", id, p.reset)
+	}
+	testing.expect_value(t, p.frames[7], 0)
+	h2i_close(p)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}

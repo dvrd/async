@@ -1564,12 +1564,19 @@ internal	H2_Driver.hooks	field	H2_Driver_Hooks
 internal	H2_Driver.signal	field	Signal
 internal	H2_Driver.ingress	field	[]u8
 internal	H2_Driver.ingress_len	field	int
+internal	H2_Driver.ingress_lazy	field	bool
+internal	H2_Driver.ingress_bytes	field	int
+internal	H2_Driver.ingress_seen	field	int
 internal	H2_Driver.fields	field	[]hpack.Field
 internal	H2_Driver.names	field	[]u8
+internal	H2_Driver.fields_max	field	int
+internal	H2_Driver.names_max	field	int
 internal	H2_Driver.tunnels	field	[]^H2_Tunnel_State
 internal	H2_Driver.tunnels_high	field	int
+internal	H2_Driver.tunnels_max	field	int
 internal	H2_Driver.reap	field	[]http2.Stream_Handle
 internal	H2_Driver.reap_count	field	int
+internal	H2_Driver.reap_max	field	int
 internal	H2_Driver.idle_timeout	field	time.Duration
 internal	H2_Driver.settings_timeout	field	time.Duration
 internal	H2_Driver.close_timeout	field	time.Duration
@@ -1681,6 +1688,7 @@ internal	H2_Exchange_Readiness.head	field	bool
 internal	H2_Exchange_Readiness.trailers	field	bool
 internal	H2_Exchange_Readiness.writable	field	bool
 internal	H2_Exchange_Readiness.closed	field	bool
+internal	H2_FIELDS_INITIAL	const	untyped integer
 internal	H2_Failure_Detail	struct	struct
 internal	H2_Failure_Detail.error	field	Error
 internal	H2_Failure_Detail.http	field	http.Error
@@ -1745,6 +1753,7 @@ internal	H2_Limits.receive_window_bytes	field	int
 internal	H2_Limits.stream_receive_window_bytes	field	int
 internal	H2_Limits.stream_receive_window_max_bytes	field	int
 internal	H2_Limits.data_frame_min_bytes	field	int
+internal	H2_NAMES_INITIAL	const	untyped integer
 internal	H2_Not_Processed_Event	alias	http2_api.Not_Processed_Event
 internal	H2_Not_Processed_Event	target	struct
 internal	H2_Not_Processed_Event.stream	field	Stream_Handle
@@ -1766,8 +1775,10 @@ internal	H2_Promise_Event.parent	field	Stream_Handle
 internal	H2_Promise_Event.wire_stream_id	field	u32
 internal	H2_Promise_Event.promised_stream_id	field	u32
 internal	H2_Promise_Event.summary	field	Header_Summary
+internal	H2_REAP_INITIAL	const	untyped integer
 internal	H2_REAP_ROUNDS	const	untyped integer
 internal	H2_REFILL_TOKENS	const	untyped integer
+internal	H2_REQUESTS_INITIAL	const	untyped integer
 internal	H2_Ready_Event	alias	http2_api.Ready_Event
 internal	H2_Ready_Event	target	struct
 internal	H2_Request	struct	struct
@@ -3470,6 +3481,8 @@ internal	h2_driver_frame_progress	proc	proc(d: ^H2_Driver)
 internal	h2_driver_free	proc	proc(d: ^H2_Driver)
 internal	h2_driver_grow	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_idle	proc	proc(d: ^H2_Driver) -> Deadline
+internal	h2_driver_ingress_give	proc	proc(d: ^H2_Driver)
+internal	h2_driver_ingress_take	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_init	proc	proc(d: ^H2_Driver, task: ^Task, stream: ^Stream, config: H2_Driver_Config, hooks: H2_Driver_Hooks) -> Error
 internal	h2_driver_lost	proc	proc(d: ^H2_Driver, error: Error)
 internal	h2_driver_more	proc	proc(d: ^H2_Driver, progressed: bool, engine_only: ^bool) -> bool
@@ -3486,6 +3499,7 @@ internal	h2_driver_read	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_reap	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_record	proc	proc(d: ^H2_Driver, error: Error)
 internal	h2_driver_remember	proc	proc(d: ^H2_Driver, handle: http2.Stream_Handle)
+internal	h2_driver_response_fields	proc	proc(d: ^H2_Driver, status: int, headers: []http.Header, content_length: i64, with_length: bool, method := "", date := false) -> ([]hpack.Field, bool)
 internal	h2_driver_shutdown	proc	proc(d: ^H2_Driver, barrier := false)
 internal	h2_driver_stall_begin	proc	proc(d: ^H2_Driver)
 internal	h2_driver_stall_end	proc	proc(d: ^H2_Driver)
@@ -3526,6 +3540,7 @@ internal	h2_expects_continue	proc	proc(headers: []http.Header) -> bool
 internal	h2_failure_cause	proc	proc(f: H2_Failure_Detail) -> Error
 internal	h2_fields_clone	proc	proc(fields: []hpack.Field, allocator: mem.Allocator) -> ([]http.Header, []u8, bool)
 internal	h2_fields_error	proc	proc(mapped: http.Error) -> Error
+internal	h2_grow	proc	proc(slice: ^[]$T, n: int, allocator: mem.Allocator) -> bool
 internal	h2_headers_clone	proc	proc(headers: []http.Header, allocator: mem.Allocator) -> ([]http.Header, []u8, bool)
 internal	h2_headers_free	proc	proc(headers: ^[]http.Header, storage: ^[]u8, allocator: mem.Allocator)
 internal	h2_input_bytes	proc	proc(d: ^H2_Driver, input: ^H2_Input) -> int

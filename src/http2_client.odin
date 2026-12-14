@@ -1259,7 +1259,8 @@ h2_tunnel_open :: proc(
 		return General_Error.Invalid_Config
 	}
 
-	room := false
+	// A free slot, or room for the slots to grow (h2_tunnel_create).
+	room := len(d.tunnels) < d.tunnels_max
 
 	for state in d.tunnels {
 		if state == nil {

@@ -23,6 +23,7 @@ package async
 //   task (h2_request_defer, or h2_server_shutdown for the connection).
 
 import "base:intrinsics"
+import "core:crypto"
 import "core:mem"
 import "core:strconv"
 import "core:time"
@@ -78,6 +79,14 @@ H2_SERVER_DEFAULT_LIMITS :: H2_Limits {
 	unproductive_refund  = 4,
 	receive_window_bytes = 1048576,
 }
+
+// What an idle HTTP/2 connection's scratch starts at (H2_Driver): fields and
+// name octets for a response's section, finished streams to reap, and its
+// request slots (H2_Server). Each grows on demand up to its configured bound.
+H2_FIELDS_INITIAL :: 16
+H2_NAMES_INITIAL :: 512
+H2_REAP_INITIAL :: 4
+H2_REQUESTS_INITIAL :: 4
 
 // HTTP/2 defaults: the ingress buffer of either role, the 1xx heads a client
 // skips, and the timeouts of H2_Client_Config and H2_Server_Config.
@@ -251,6 +260,8 @@ H2_Server :: struct {
 	_handler:     H2_Handler,
 	_user:        rawptr,
 	_requests:    []^H2_Server_Stream,
+	// _requests grows on demand up to this: two slots per stream allowed.
+	_requests_max: int,
 	// One past the last slot of _requests in use: the walks over the
 	// requests stop there (h2_server_slots). A request takes the first free
 	// slot, so the slots in use stay at the front.
@@ -429,7 +440,11 @@ h2_server_begin :: proc(
 
 	s^ = {}
 	slots := max(2, 2 * limits.streams)
-	requests, allocation := make([]^H2_Server_Stream, slots, settings.allocator)
+	requests, allocation := make(
+		[]^H2_Server_Stream,
+		min(H2_REQUESTS_INITIAL, slots),
+		settings.allocator,
+	)
 
 	if allocation != nil {
 		return allocation
@@ -480,6 +495,7 @@ h2_server_begin :: proc(
 	s._handler = handler
 	s._user = user
 	s._requests = requests
+	s._requests_max = slots
 	if settings.max_connection_duration > 0 {
 		s._aged_at = deadline_after(task.runtime, settings.max_connection_duration)
 	}
@@ -1013,9 +1029,8 @@ h2_respond :: proc(s: ^H2_Server, id: H2_Stream_Id, x: ^Exchange_Body) -> Error 
 // or a size past d.limits.header_list_bytes. Nothing is kept: the output
 // path builds the section again.
 h2_response_head_check :: proc(d: ^H2_Driver, head: http.Response_Head, method: string) -> Error {
-	fields, fits := h2_response_fields(
-		d.fields,
-		d.names,
+	fields, fits := h2_driver_response_fields(
+		d,
 		head.status,
 		head.headers,
 		head.content_length,
@@ -1131,7 +1146,7 @@ h2_tunnel_accept :: proc(
 	}
 
 	d := &s._driver
-	fields, ok := h2_response_fields(d.fields, d.names, status, headers, -1, false, date = true)
+	fields, ok := h2_driver_response_fields(d, status, headers, -1, false, date = true)
 
 	if !ok {
 		// More headers than the field scratch holds.
@@ -1500,15 +1515,29 @@ H2_Driver :: struct {
 	signal:                                     Signal,
 	ingress:                                    []u8,
 	ingress_len:                                int,
+	// Over a TLS Stream with records, ingress is one of them, taken when a
+	// read may bring octets and given back, with the octets it held zeroed,
+	// once they were fed (h2_driver_ingress_take): a connection waiting for
+	// its peer holds none. ingress_bytes is its length, ingress_seen the most
+	// it held since it was taken. Otherwise ingress is the driver's own.
+	ingress_lazy:                               bool,
+	ingress_bytes:                              int,
+	ingress_seen:                               int,
 	// Scratch for one field section: the engine copies it before returning.
+	// Both start small and grow, up to fields_max and names_max, when a
+	// section needs more (h2_driver_response_fields).
 	fields:                                     []hpack.Field,
 	names:                                      []u8,
+	fields_max, names_max:                      int,
 	tunnels:                                    []^H2_Tunnel_State,
 	// One past the last slot of tunnels in use (h2_driver_tunnel_slots): a
-	// tunnel takes the first free slot.
+	// tunnel takes the first free slot. tunnels grows up to tunnels_max.
 	tunnels_high:                               int,
+	tunnels_max:                                int,
+	// Finished streams for connection_reap; grows up to reap_max.
 	reap:                                       []http2.Stream_Handle,
 	reap_count:                                 int,
+	reap_max:                                   int,
 	idle_timeout, settings_timeout:             time.Duration,
 	close_timeout:                              time.Duration,
 	// Unproductive-frame tokens are refilled from here, per whole second.
@@ -1679,15 +1708,36 @@ h2_driver_init :: proc(
 
 	failed := false
 	allocation: mem.Allocator_Error
-	d.ingress, allocation = make([]u8, config.ingress_bytes, allocator)
+	d.ingress_bytes = config.ingress_bytes
+	d.ingress_lazy =
+		stream._tls != nil &&
+		stream._tls.records.take != nil &&
+		config.ingress_bytes <= TLS_RECORD_BYTES
+	if !d.ingress_lazy {
+		d.ingress, allocation = make([]u8, config.ingress_bytes, allocator)
+		failed = failed || allocation != nil
+	}
+
+	// What an idle server connection holds: room for a small response's
+	// section, a few finished streams and no tunnel. Each grows to its bound
+	// on demand. A client builds its requests' sections in place
+	// (h2_client_fields), so its scratch is whole from the start.
+	d.fields_max = config.limits.header_fields + 3
+	d.names_max = max(config.limits.header_list_bytes, 256)
+	fields_initial, names_initial := d.fields_max, d.names_max
+
+	if config.role == .Server {
+		fields_initial = min(H2_FIELDS_INITIAL, d.fields_max)
+		names_initial = min(H2_NAMES_INITIAL, d.names_max)
+	}
+
+	d.fields, allocation = make([]hpack.Field, fields_initial, allocator)
 	failed = failed || allocation != nil
-	d.fields, allocation = make([]hpack.Field, config.limits.header_fields + 3, allocator)
+	d.names, allocation = make([]u8, names_initial, allocator)
 	failed = failed || allocation != nil
-	d.names, allocation = make([]u8, max(config.limits.header_list_bytes, 256), allocator)
-	failed = failed || allocation != nil
-	d.tunnels, allocation = make([]^H2_Tunnel_State, config.tunnels, allocator)
-	failed = failed || allocation != nil
-	d.reap, allocation = make([]http2.Stream_Handle, max(2, 2 * config.limits.streams), allocator)
+	d.tunnels_max = config.tunnels
+	d.reap_max = max(2, 2 * config.limits.streams)
+	d.reap, allocation = make([]http2.Stream_Handle, min(H2_REAP_INITIAL, d.reap_max), allocator)
 	failed = failed || allocation != nil
 	if failed {
 		h2_driver_free(d)
@@ -1763,7 +1813,13 @@ h2_driver_destroy :: proc(d: ^H2_Driver) {
 
 h2_driver_free :: proc(d: ^H2_Driver) {
 	allocator := d.allocator
-	delete(d.ingress, allocator)
+
+	if d.ingress_lazy {
+		h2_driver_ingress_give(d)
+	} else {
+		delete(d.ingress, allocator)
+	}
+
 	delete(d.fields, allocator)
 	delete(d.names, allocator)
 	delete(d.tunnels, allocator)
@@ -1948,6 +2004,10 @@ h2_driver_remember :: proc(d: ^H2_Driver, handle: http2.Stream_Handle) {
 		}
 	}
 
+	if d.reap_count == len(d.reap) && len(d.reap) < d.reap_max {
+		_ = h2_grow(&d.reap, min(2 * len(d.reap), d.reap_max), d.allocator)
+	}
+
 	if d.reap_count < len(d.reap) {
 		d.reap[d.reap_count] = handle
 		d.reap_count += 1
@@ -2059,9 +2119,53 @@ h2_driver_shutdown :: proc(d: ^H2_Driver, barrier := false) {
 	}
 }
 
+// Takes a lazy driver's ingress from its Stream's records (charged and
+// counted as they are, or allocated when the worker has no spare). False when
+// the records refuse it, which fails the read as a failed allocation would.
+h2_driver_ingress_take :: proc(d: ^H2_Driver) -> bool {
+	if d.ingress != nil {
+		return true
+	}
+
+	t := d.stream._tls
+	buffer := t.records.take(t.records.user, TLS_RECORD_BYTES)
+
+	if buffer == nil {
+		return false
+	}
+
+	d.ingress, d.ingress_seen = buffer[:d.ingress_bytes], 0
+	return true
+}
+
+// Gives a lazy driver's ingress back, the octets it held zeroed, so the next
+// connection to take it sees none of them.
+h2_driver_ingress_give :: proc(d: ^H2_Driver) {
+	if d.ingress == nil {
+		return
+	}
+
+	buffer := raw_data(d.ingress)
+	crypto.zero_explicit(buffer, max(d.ingress_seen, d.ingress_len))
+	d.ingress, d.ingress_len, d.ingress_seen = nil, 0, 0
+	t := d.stream._tls
+	t.records.give(t.records.user, buffer, TLS_RECORD_BYTES)
+}
+
 // Reads once into the free end of the ingress buffer (Saba h2_read 530-573).
 h2_driver_read :: proc(d: ^H2_Driver) -> bool {
-	if d.failed || d.peer_gone || d.closing || d.ingress_len == len(d.ingress) {
+	if d.failed || d.peer_gone || d.closing {
+		return false
+	}
+
+	if d.ingress_lazy && !h2_driver_ingress_take(d) {
+		h2_driver_lost(d, mem.Allocator_Error.Out_Of_Memory)
+		return false
+	}
+
+	room := len(d.ingress) - d.ingress_len
+
+	if room == 0 {
 		return false
 	}
 
@@ -2070,6 +2174,12 @@ h2_driver_read :: proc(d: ^H2_Driver) -> bool {
 	if n > 0 {
 		// Bytes are not a request: the idle timer runs on (h2_driver_idle).
 		d.ingress_len += n
+		d.ingress_seen = max(d.ingress_seen, d.ingress_len)
+	}
+
+	if d.ingress_lazy && d.ingress_len == 0 {
+		// Nothing came: the connection waits for its peer holding no ingress.
+		h2_driver_ingress_give(d)
 	}
 
 	switch error {
@@ -2082,7 +2192,7 @@ h2_driver_read :: proc(d: ^H2_Driver) -> bool {
 		h2_driver_lost(d, error)
 	}
 
-	if error == nil && n == 0 && len(d.ingress) > d.ingress_len {
+	if error == nil && n == 0 && room > 0 {
 		d.peer_gone = true
 		h2_driver_record(d, .EOF)
 	}
@@ -2115,6 +2225,10 @@ h2_driver_feed :: proc(d: ^H2_Driver) -> bool {
 		copy(d.ingress[:], d.ingress[fed.consumed:d.ingress_len])
 		d.ingress_len -= fed.consumed
 		progress = true
+
+		if d.ingress_lazy && d.ingress_len == 0 {
+			h2_driver_ingress_give(d)
+		}
 	}
 
 	if fed.error != nil && h2_driver_fatal(fed.error) {
@@ -2122,6 +2236,9 @@ h2_driver_feed :: proc(d: ^H2_Driver) -> bool {
 		// connection may end before the event is pumped.
 		d.failed = true
 		d.ingress_len = 0
+		if d.ingress_lazy {
+			h2_driver_ingress_give(d)
+		}
 
 		if d.engine_error == nil {
 			d.engine_error = fed.error
@@ -2752,7 +2869,8 @@ h2_driver_wait :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result {
 // A nil without progress (a deadline that passed, a cancelled task's sleep, a
 // requested yield) yields once, so the next resume's checks run.
 h2_driver_wait_step :: proc(d: ^H2_Driver, deadline: Deadline) -> (Resume_Result, bool) {
-	read := d.ingress_len < len(d.ingress) && !d.peer_gone && !d.failed
+	room := d.ingress_len < len(d.ingress) || d.ingress_lazy && d.ingress == nil
+	read := room && !d.peer_gone && !d.failed
 	write := !d.peer_gone && !d.write_failed && h2_driver_output_pending(d)
 
 	if read || write || d.stream._bridge != nil {
@@ -2926,6 +3044,14 @@ h2_tunnel_create :: proc(
 		if state == nil {
 			slot = i
 			break
+		}
+	}
+
+	if slot < 0 && len(d.tunnels) < d.tunnels_max {
+		// The slots grow from none, up to the configured tunnels.
+		slot = len(d.tunnels)
+		if !h2_grow(&d.tunnels, min(max(2, 2 * len(d.tunnels)), d.tunnels_max), d.allocator) {
+			return nil, false
 		}
 	}
 
@@ -3521,6 +3647,14 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 		}
 	}
 
+	if slot < 0 && len(s._requests) < s._requests_max {
+		// The slots grow, up to two per stream the connection allows.
+		slot = len(s._requests)
+		if !h2_grow(&s._requests, min(2 * len(s._requests), s._requests_max), s._config.allocator) {
+			return false
+		}
+	}
+
 	if slot < 0 {
 		return false
 	}
@@ -3649,7 +3783,7 @@ h2_server_continue :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> Error {
 		return nil
 	}
 
-	fields, ok := h2_response_fields(d.fields, d.names, 100, nil, -1, false)
+	fields, ok := h2_driver_response_fields(d, 100, nil, -1, false)
 
 	if !ok {
 		st.expects_continue = false
@@ -4575,9 +4709,8 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 		// the handler's answer; the branch above then resets with NO_ERROR
 		// while the client still sends.
 		status := st.answer if st.answer != 0 else 413
-		fields, built := h2_response_fields(
-			d.fields,
-			d.names,
+		fields, built := h2_driver_response_fields(
+			d,
 			status,
 			nil,
 			0,
@@ -4635,9 +4768,8 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 			return false
 		}
 
-		fields, built := h2_response_fields(
-			d.fields,
-			d.names,
+		fields, built := h2_driver_response_fields(
+			d,
 			head.status,
 			head.headers,
 			head.content_length,
@@ -4788,7 +4920,7 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 	}
 
 	if len(st.response_trailers) > 0 {
-		fields, built := h2_response_fields(d.fields, d.names, 0, st.response_trailers, -1, false)
+		fields, built := h2_driver_response_fields(d, 0, st.response_trailers, -1, false)
 
 		if !built {
 			_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)
@@ -4927,6 +5059,72 @@ h2_response_fields :: proc(
 	}
 
 	return fields[:count], true
+}
+
+// h2_response_fields in d's scratch, which grows, up to d.fields_max fields and
+// d.names_max octets, until the section fits: false only when it does not fit
+// those bounds, or the scratch could not grow.
+h2_driver_response_fields :: proc(
+	d: ^H2_Driver,
+	status: int,
+	headers: []http.Header,
+	content_length: i64,
+	with_length: bool,
+	method := "",
+	date := false,
+) -> (
+	[]hpack.Field,
+	bool,
+) {
+	for {
+		fields, fits := h2_response_fields(
+			d.fields,
+			d.names,
+			status,
+			headers,
+			content_length,
+			with_length,
+			method,
+			date,
+		)
+
+		if fits {
+			return fields, true
+		}
+
+		grown := false
+
+		if len(d.fields) < d.fields_max {
+			grown = h2_grow(&d.fields, min(2 * len(d.fields), d.fields_max), d.allocator)
+		}
+
+		if len(d.names) < d.names_max {
+			grown = h2_grow(&d.names, min(2 * len(d.names), d.names_max), d.allocator) || grown
+		}
+
+		if !grown {
+			return nil, false
+		}
+	}
+}
+
+// Replaces slice with one of length n holding its elements; false when the
+// allocation fails, which leaves slice as it was.
+h2_grow :: proc(slice: ^[]$T, n: int, allocator: mem.Allocator) -> bool {
+	if n <= len(slice) {
+		return false
+	}
+
+	next, allocation := make([]T, n, allocator)
+
+	if allocation != nil {
+		return false
+	}
+
+	copy(next, slice^)
+	delete(slice^, allocator)
+	slice^ = next
+	return true
 }
 
 // One pass of the resume loop, run after the connection has been driven;

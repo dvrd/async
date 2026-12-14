@@ -3,6 +3,13 @@ package hpack
 import "core:bytes"
 import "core:mem"
 
+// The encoder's stage and the decoder's wire start at STAGE_INITIAL octets and
+// grow, doubling, up to Limits.encoded_block_bytes when a block needs more;
+// after a block one that grew past STAGE_KEEP goes back to STAGE_INITIAL, so
+// a connection between messages holds a small one.
+STAGE_INITIAL :: 512
+STAGE_KEEP :: 4096
+
 Indexing :: enum {
 	Incremental,
 	Without,
@@ -10,7 +17,8 @@ Indexing :: enum {
 
 // Stable-address serialized owner. Two preallocated tables and one output stage
 // provide transactional local failure: no dst/live-table mutation until success.
-// All storage is reused; no per-field or per-block allocator call is made.
+// The tables are reused; no per-field allocator call is made. The stage grows
+// only for a block larger than any before it since it settled (STAGE_KEEP).
 Encoder :: struct {
 	_self:            ^Encoder,
 	_allocator:       mem.Allocator,
@@ -48,7 +56,11 @@ encoder_init :: proc(
 		return .Invalid_Config
 	}
 
-	stage, allocation := block_allocate(allocator, int(limits.encoded_block_bytes), align_of(u8))
+	stage, allocation := block_allocate(
+		allocator,
+		min(STAGE_INITIAL, int(limits.encoded_block_bytes)),
+		align_of(u8),
+	)
 
 	if allocation != nil {
 		return allocation
@@ -242,7 +254,48 @@ encoder_encode :: proc(
 
 	e._shadow_stale = false
 	e._pending = false
+	encoder_stage_settle(e)
 	return at, {}
+}
+
+// Grows the encoder's stage to hold need octets, keeping its first used,
+// doubling up to the block's bound (Limits.encoded_block_bytes). Past the
+// bound the block is .Limit_Exceeded, as it was with the whole stage.
+encoder_stage_grow :: proc(e: ^Encoder, used, need: int) -> Error {
+	limit := int(e._limits.encoded_block_bytes)
+
+	if need > limit {
+		return .Limit_Exceeded
+	}
+
+	size := min(max(2 * len(e._stage), need), limit)
+	stage, allocation := block_allocate(e._allocator, size, align_of(u8))
+
+	if allocation != nil {
+		return allocation
+	}
+
+	copy(stage, e._stage[:used])
+	block_free(e._allocator, e._stage)
+	e._stage = stage
+	return {}
+}
+
+// After a block: a stage that grew past STAGE_KEEP goes back to the
+// initial size, so a connection waiting between messages holds a small one.
+encoder_stage_settle :: proc(e: ^Encoder) {
+	if len(e._stage) <= STAGE_KEEP {
+		return
+	}
+
+	stage, allocation := block_allocate(e._allocator, STAGE_INITIAL, align_of(u8))
+
+	if allocation != nil {
+		return
+	}
+
+	block_free(e._allocator, e._stage)
+	e._stage = stage
 }
 
 encoder_destroy :: proc(e: ^Encoder) {
@@ -323,8 +376,14 @@ encoder_find :: proc(table: ^Table, field: Field) -> (full, name: u64) {
 encoder_integer :: proc(e: ^Encoder, at: ^int, value: u64, prefix, leading: u8) -> Error {
 	size, _ := integer_encoded_size(value, prefix)
 
-	if size > int(e._limits.integer_octets) || size > len(e._stage) - at^ {
+	if size > int(e._limits.integer_octets) {
 		return .Limit_Exceeded
+	}
+
+	if size > len(e._stage) - at^ {
+		if error := encoder_stage_grow(e, at^, at^ + size); error != nil {
+			return error
+		}
 	}
 
 	written, error := integer_encode(e._stage[at^:], value, prefix, leading)
@@ -340,6 +399,16 @@ encoder_integer :: proc(e: ^Encoder, at: ^int, value: u64, prefix, leading: u8) 
 
 encoder_string :: proc(e: ^Encoder, at: ^int, value: string, huffman: bool) -> Error {
 	written, error := string_encode_valid(e._stage[at^:], value, huffman, e._limits)
+
+	// The stage grows to the block's bound before a string is refused: a
+	// string's encoding is at most its length plus its length's integer.
+	for error == .Destination_Undersized && len(e._stage) < int(e._limits.encoded_block_bytes) {
+		if grown := encoder_stage_grow(e, at^, at^ + len(value) + 11); grown != nil {
+			return grown
+		}
+
+		written, error = string_encode_valid(e._stage[at^:], value, huffman, e._limits)
+	}
 
 	if error == .Destination_Undersized {
 		return .Limit_Exceeded
@@ -515,7 +584,11 @@ decoder_init :: proc(
 		return .Invalid_Config
 	}
 
-	wire, allocation := block_allocate(allocator, int(limits.encoded_block_bytes), align_of(u8))
+	wire, allocation := block_allocate(
+		allocator,
+		min(STAGE_INITIAL, int(limits.encoded_block_bytes)),
+		align_of(u8),
+	)
 
 	if allocation != nil {
 		return allocation
@@ -639,7 +712,11 @@ decoder_feed :: proc(d: ^Decoder, src: []u8, end: bool, work: u32) -> Block_Resu
 		amount := min(len(src), int(work))
 
 		if amount > len(d._wire) - d._used {
-			return decoder_fail(d, .Limit_Exceeded, 0, 0)
+			// The block's octets so far stay: a block that spans fragments
+			// keeps its wire until it completes (decoder_wire_settle).
+			if error := decoder_wire_grow(d, d._used + amount); error != nil {
+				return decoder_fail(d, error, 0, 0)
+			}
 		}
 
 		copy(d._wire[d._used:d._used + amount], src[:amount])
@@ -685,8 +762,50 @@ decoder_feed :: proc(d: ^Decoder, src: []u8, end: bool, work: u32) -> Block_Resu
 	d._active = false
 	result.status = .Ready
 	result.oversized = d._discard
+	decoder_wire_settle(d)
 
 	return result
+}
+
+// Grows the decoder's wire to hold need octets of the block in progress,
+// keeping the octets it holds, doubling up to the block's bound
+// (Limits.encoded_block_bytes): past it the block is .Limit_Exceeded, as it
+// was with the whole wire.
+decoder_wire_grow :: proc(d: ^Decoder, need: int) -> Error {
+	limit := int(d._limits.encoded_block_bytes)
+
+	if need > limit {
+		return .Limit_Exceeded
+	}
+
+	size := min(max(2 * len(d._wire), need), limit)
+	wire, allocation := block_allocate(d._allocator, size, align_of(u8))
+
+	if allocation != nil {
+		return allocation
+	}
+
+	copy(wire, d._wire[:d._used])
+	block_free(d._allocator, d._wire)
+	d._wire = wire
+	return {}
+}
+
+// After a block: a wire that grew past STAGE_KEEP goes back to the initial
+// size, so a connection waiting between blocks holds a small one.
+decoder_wire_settle :: proc(d: ^Decoder) {
+	if len(d._wire) <= STAGE_KEEP {
+		return
+	}
+
+	wire, allocation := block_allocate(d._allocator, STAGE_INITIAL, align_of(u8))
+
+	if allocation != nil {
+		return
+	}
+
+	block_free(d._allocator, d._wire)
+	d._wire = wire
 }
 
 decoder_abort :: proc(d: ^Decoder) {

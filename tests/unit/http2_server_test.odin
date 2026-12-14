@@ -12,6 +12,7 @@ import http2 "http/v2"
 import "base:runtime"
 import "core:log"
 import owned "owned"
+import rt "runtime"
 
 @(test)
 h2_server_default_limits_are_valid :: proc(t: ^testing.T) {
@@ -2997,4 +2998,85 @@ h2_driver_more_bounds_leftover_engine_work :: proc(t: ^testing.T) {
 	d.output_blocked = true
 	testing.expect(t, !h2_driver_more(&d, false, &engine_only))
 	testing.expect(t, !d.yield && !engine_only)
+}
+
+// A lazy driver's ingress (over a TLS Stream with records) is a record buffer
+// taken when a read may bring octets: a worker's spare, or a new one counted
+// on the records' gauge when the worker has none. Given back once its octets
+// were fed, it is zeroed: the next connection to take the spare finds none
+// of them.
+@(test)
+h2_driver_ingress_is_taken_per_read_and_given_back_zeroed :: proc(t: ^testing.T) {
+	gauge: Load_Gauge
+	pool: TLS_Record_Pool
+	testing.expect_value(t, tls_record_pool_init(&pool, &gauge, 1, context.allocator), nil)
+	defer tls_record_pool_destroy(&pool)
+	records: TLS_Record_Source
+	stream_tls: Stream_TLS
+	stream_tls.records = tls_record_source_init(&records, &pool, context.allocator)
+	stream: Stream
+	stream._tls = &stream_tls
+	d := H2_Driver {
+		stream        = &stream,
+		ingress_lazy  = true,
+		ingress_bytes = H2_DEFAULT_INGRESS,
+	}
+	saved := rt._worker_number
+	rt._worker_number = 1
+	defer rt._worker_number = saved
+
+	// No spare yet: a new buffer, counted on the gauge.
+	testing.expect(t, h2_driver_ingress_take(&d))
+	testing.expect_value(t, len(d.ingress), H2_DEFAULT_INGRESS)
+	testing.expect_value(t, records.held, TLS_RECORD_BYTES)
+	testing.expect(t, load_gauge_bytes(&gauge) >= i64(TLS_RECORD_BYTES), "counted")
+	copy(d.ingress, "GET /secret")
+	d.ingress_len = len("GET /secret")
+	d.ingress_seen = d.ingress_len
+	buffer := raw_data(d.ingress)
+	h2_driver_ingress_give(&d)
+	testing.expect(t, d.ingress == nil && d.ingress_len == 0, "given back")
+	testing.expect_value(t, records.held, 0)
+	for i in 0 ..< len("GET /secret") {
+		testing.expectf(t, buffer[i] == 0, "byte %d not zeroed", i)
+	}
+
+	// Taken again, it is the spare, with nothing of the last connection.
+	testing.expect(t, h2_driver_ingress_take(&d))
+	testing.expect(t, raw_data(d.ingress) == buffer, "the spare is reused")
+	testing.expect(t, d.ingress[0] == 0)
+	h2_driver_ingress_give(&d)
+}
+
+// The response scratch starts small and grows, up to its bounds, until a
+// section fits; one past the bounds is refused as before.
+@(test)
+h2_driver_response_fields_grow_to_their_bounds :: proc(t: ^testing.T) {
+	d := H2_Driver {
+		allocator  = context.allocator,
+		fields_max = 40,
+		names_max  = 4096,
+	}
+	d.fields = make([]hpack.Field, 4)
+	d.names = make([]u8, 32)
+	defer delete(d.fields)
+	defer delete(d.names)
+	headers := make([]http.Header, 30)
+	defer delete(headers)
+	for &h in headers {
+		h = {"x-a-long-header-name", "value"}
+	}
+	fields, ok := h2_driver_response_fields(&d, 200, headers, -1, false)
+	testing.expect(t, ok, "fits once grown")
+	testing.expect_value(t, len(fields), 31)
+	testing.expect(t, len(d.fields) <= d.fields_max && len(d.names) <= d.names_max, "within the bounds")
+
+	more := make([]http.Header, 50)
+	defer delete(more)
+	for &h in more {
+		h = {"x-a-long-header-name", "value"}
+	}
+	_, past := h2_driver_response_fields(&d, 200, more, -1, false)
+	testing.expect(t, !past, "more fields than the bound")
+	testing.expectf(t, len(d.fields) == d.fields_max, "grew to its bound: %d", len(d.fields))
 }
