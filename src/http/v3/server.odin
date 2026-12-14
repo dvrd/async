@@ -3120,8 +3120,11 @@ live_level_from_tls :: proc(level: tls.Server_Handshake_Level) -> Live_Level {
 IDLE_CONNECTION_BYTES :: 16 * 1024
 IDLE_CONNECTION_TABLE_FACTOR :: 5
 
+// The connections a listener holds when max_connections is zero, and the
+// most it may be given. Its table grows as they come, up to the limit, and
+// refuses the rest; a slot is an i32 in its lists.
 LISTENER_CONNECTIONS :: 32
-MAX_LISTENER_CONNECTIONS :: 256
+MAX_LISTENER_CONNECTIONS :: 1 << 20
 // The UDP receive buffer a listener asks for when receive_buffer_bytes is
 // zero, the largest it may ask for, and the value that leaves the system's
 // default. Clients and pool lanes take the same values under the general

@@ -167,7 +167,8 @@ H3_Server_Config :: struct {
 	// connection a stream slot. Zero is H3_DEFAULT_REQUEST_STREAMS (100);
 	// above H3_MAX_REQUEST_STREAMS or negative is .Invalid_Config.
 	max_request_streams:         int,
-	// Connections each listener holds at once (see listeners), at most 256.
+	// Connections each listener holds at once (see listeners), at most
+	// 1,048,576; its table grows as they come.
 	// Zero is H3_DEFAULT_CONNECTIONS.
 	max_connections:             int,
 	// UDP sockets bound to the port, each served by a listener on a worker

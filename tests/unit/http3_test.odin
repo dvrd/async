@@ -85,7 +85,7 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 	for bad in ([]H3_Server_Config {
 			{endpoint = endpoint},
 			{certificates = certs},
-			{endpoint = endpoint, certificates = certs, max_connections = 257},
+			{endpoint = endpoint, certificates = certs, max_connections = 1 << 20 + 1},
 			{endpoint = endpoint, certificates = certs, max_connections = -1},
 			{endpoint = endpoint, certificates = certs, request_timeout = -time.Second},
 			{endpoint = endpoint, certificates = certs, handshake_timeout = -time.Second},
