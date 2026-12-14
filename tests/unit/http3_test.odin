@@ -1201,21 +1201,35 @@ h3_forward_refuses_a_listener_that_is_not_running :: proc(t: ^testing.T) {
 @(test)
 h3_address_count_sums_the_other_listeners :: proc(t: ^testing.T) {
 	listeners: [3]H3_Server
-	marks: [3][2]u32
 	shards: [4]^H3_Server
-	mark := u32(77)
+	here := net.Endpoint{net.IP4_Address{10, 0, 0, 1}, 1000}
+	there := net.Endpoint{net.IP4_Address{10, 0, 0, 2}, 1000}
+	mark := quic.listener_address_mark(here.address)
+	conns := make([]quic.Server_Conn, 6)
+	defer delete(conns)
+	// Each listener's two connections: at here, or one at there for the
+	// second listener.
+	peers := [3][2]net.Endpoint{{here, here}, {here, there}, {here, here}}
 
 	for &l, i in listeners {
 		l._first = &listeners[0]
-		l._live.ln.address_marks = marks[i][:]
 		shards[i] = &l
+		quic.listener_table_init(&l._live.ln)
+
+		for from, j in peers[i] {
+			c := &conns[2 * i + j]
+			c.scid[0] = u8(2 * i + j + 1)
+			c.have_peer = true
+			c.peer = from
+			quic.listener_slot_fill(&l._live.ln, quic.listener_slot_take(&l._live.ln), c)
+		}
+	}
+
+	defer for &l in listeners {
+		quic.listener_table_destroy(&l._live.ln)
 	}
 
 	listeners[0]._shards = shards[:]
-	marks[0] = {mark, mark}
-	marks[1] = {mark, 3}
-	marks[2] = {mark, mark}
-
 	testing.expect_value(t, h3_address_count(&listeners[0], mark), 3)
 	testing.expect_value(t, h3_address_count(&listeners[1], mark), 4)
 	shards[2] = nil

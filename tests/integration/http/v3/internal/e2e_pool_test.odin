@@ -695,15 +695,14 @@ listener_ready_set_never_allocates_after_listen :: proc(t: ^testing.T) {
 
 	p := new(Live)
 	defer free(p)
+	index := quic.listener_slot_take(&s.ln)
+	quic.listener_slot_fill(&s.ln, index, &p.conn)
 	gate.refuse = true
 
-	for i in 0 ..< len(s.peers) {
+	for i in 0 ..< s.ln.capacity {
 		_, error := map_insert(&s.by_serial, u64(1000 + i), i)
 		testing.expectf(t, error == nil, "slot %d: %v", i, error)
 	}
-
-	p.conn.index = 0
-	s.peers[0] = &p.conn
 
 	for round in 0 ..< 3 * server_due_bound(s) {
 		p.next_due_us = i64(round)
@@ -719,7 +718,7 @@ listener_ready_set_never_allocates_after_listen :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, gate.refused, 0)
 	gate.refuse = false
-	s.peers[0] = nil
+	quic.listener_slot_leave(&s.ln, index)
 	listener_close(s)
 }
 

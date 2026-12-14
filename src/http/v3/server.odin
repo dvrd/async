@@ -3111,7 +3111,6 @@ live_level_from_tls :: proc(level: tls.Server_Handshake_Level) -> Live_Level {
 }
 
 // Each peer owns independent TLS, QUIC, QPACK, request and producer state.
-// The fixed admission table refuses excess peers without allocating memory.
 // What an idle, established connection may hold: IDLE_CONNECTION_BYTES plus
 // IDLE_CONNECTION_TABLE_FACTOR times its QPACK table capacity (its two
 // dynamic tables). Derived from the state such a connection cannot give up
@@ -3478,16 +3477,17 @@ server_due_push :: proc(s: ^Server, p: ^Live) {
 		server_due_compact(s)
 	}
 
-	assert(len(s.due) < cap(s.due), "the due heap was sized at listen and never grows")
 	s.due_tokens += 1
 	p.due_token = s.due_tokens
 	append(&s.due, Server_Due{ at = p.next_due_us, index = p.conn.index, token = p.due_token })
+	assert(len(s.due) <= server_due_bound(s), "the due heap was sized at listen and never grows")
 	server_due_up(s, len(s.due) - 1)
 }
 
-// The entries the due heap holds at most, reserved at listen.
+// The entries the due heap holds at most, reserved at listen: four for every
+// slot the table may make.
 server_due_bound :: proc(s: ^Server) -> int {
-	return 4 * len(s.peers) + 64
+	return 4 * s.ln.capacity + 64
 }
 
 // The capacity a map needs to hold n entries without growing: the runtime
@@ -3724,12 +3724,14 @@ listener_listen :: proc(s: ^Server) -> (int, bool) {
 		return port, false
 	}
 
-	words := (len(s.peers) + 63) / 64
+	// The ready set, due heap and serial map are sized for every slot the
+	// table may make, so they never grow while the table does.
+	words := (s.ln.capacity + 63) / 64
 	ready, ready_error := make([]u64, words, s.allocator)
 	due, due_error := make([dynamic]Server_Due, 0, server_due_bound(s), s.allocator)
 	by_serial, serial_error := make(
 		map[u64]int,
-		server_serial_capacity(len(s.peers)),
+		server_serial_capacity(s.ln.capacity),
 		s.allocator,
 	)
 	s.ready, s.due, s.by_serial = ready, due, by_serial
@@ -4189,6 +4191,9 @@ server_service_one :: proc(s: ^Server, i: int, now: i64, complete: bool) {
 		p.marked = false
 		live_send(p)
 		p.sent_bytes_in = p.bytes_in
+		// The pass may have changed its class (established, idle, busy,
+		// closing) and its keys (ids issued, reset tokens in use).
+		quic.listener_slot_update(&s.ln, i)
 	}
 
 	if live_closing(p) {
@@ -4205,11 +4210,9 @@ server_service_one :: proc(s: ^Server, i: int, now: i64, complete: bool) {
 	   p.dead ||
 	   p.adopted && quic.drain_complete(&p.transport, transport_now_us()) {
 		server_ready_forget(s, p)
-		quic.listener_cid_forget(&s.ln, i)
+		quic.listener_slot_leave(&s.ln, i)
 		live_close(p)
 		free(p)
-		c^ = nil
-		quic.listener_peer_gone(&s.ln, i)
 		return
 	}
 

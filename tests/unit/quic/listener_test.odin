@@ -1,5 +1,7 @@
 package quic
 
+import "base:runtime"
+import "core:mem"
 import "core:net"
 import "core:testing"
 import "core:time"
@@ -23,156 +25,192 @@ server_conn_owns_its_source_id :: proc(t: ^testing.T) {
 	testing.expect(t, !admission.validated && !admission.refused)
 }
 
-@(test)
-listener_cid_index_notes_source_and_original_ids :: proc(t: ^testing.T) {
-	peers := [2]^Server_Conn{new(Server_Conn), new(Server_Conn)}
-	defer free(peers[0])
-	defer free(peers[1])
-	s: Listener
-	s.peers = peers[:]
-	copy(peers[0].scid[:], "peer-a-scid-0001")
-	peers[0].odcid_len = copy(peers[0].odcid[:], "peer-a-original")
-	copy(peers[1].scid[:], "peer-b-scid-0001")
-	peers[1].odcid_len = copy(peers[1].odcid[:], "peer-b-original")
-
-	listener_cid_note(&s, 0)
-	listener_cid_note(&s, 1)
-	testing.expect_value(t, listener_cid_lookup(&s, peers[0].scid[:]), 0)
-	testing.expect_value(t, listener_cid_lookup(&s, peers[0].odcid[:peers[0].odcid_len]), 0)
-	testing.expect_value(t, listener_cid_lookup(&s, peers[1].scid[:]), 1)
-	testing.expect_value(t, listener_cid_lookup(&s, peers[1].odcid[:peers[1].odcid_len]), 1)
+// Places conn in a slot of s's table, as admission does.
+listener_test_place :: proc(s: ^Listener, conn: ^Server_Conn) -> int {
+	i := listener_slot_take(s)
+	assert(i >= 0)
+	listener_slot_fill(s, i, conn)
+	return i
 }
 
+// A connection is found by its source id and, for its Initial packets, by
+// the client's original destination id; one that leaves takes its keys with
+// it and leaves the others' in place.
 @(test)
-listener_cid_index_forget_keeps_other_peer :: proc(t: ^testing.T) {
-	peers := [2]^Server_Conn{new(Server_Conn), new(Server_Conn)}
-	defer free(peers[0])
-	defer free(peers[1])
+listener_index_routes_by_source_and_original_ids :: proc(t: ^testing.T) {
 	s: Listener
-	s.peers = peers[:]
-	copy(peers[0].scid[:], "peer-a-scid-0001")
-	peers[0].odcid_len = copy(peers[0].odcid[:], "peer-a-original")
-	copy(peers[1].scid[:], "peer-b-scid-0001")
-	peers[1].odcid_len = copy(peers[1].odcid[:], "peer-b-original")
-	listener_cid_note(&s, 0)
-	listener_cid_note(&s, 1)
+	listener_table_init(&s)
+	defer listener_table_destroy(&s)
+	conns: [2]Server_Conn
+	copy(conns[0].scid[:], "peer-a-scid-0001")
+	conns[0].odcid_len = copy(conns[0].odcid[:], "peer-a-original")
+	copy(conns[1].scid[:], "peer-b-scid-0001")
+	conns[1].odcid_len = copy(conns[1].odcid[:], "peer-b-original")
+	from := net.Endpoint{net.IP4_Loopback, 1}
+	conns[0].peer, conns[1].peer = from, from
+	a := listener_test_place(&s, &conns[0])
+	b := listener_test_place(&s, &conns[1])
 
-	listener_cid_forget(&s, 0)
-	testing.expect_value(t, listener_cid_lookup(&s, peers[0].scid[:]), -1)
-	testing.expect_value(t, listener_cid_lookup(&s, peers[0].odcid[:peers[0].odcid_len]), -1)
-	testing.expect_value(t, listener_cid_lookup(&s, peers[1].scid[:]), 1)
-	testing.expect_value(t, listener_cid_lookup(&s, peers[1].odcid[:peers[1].odcid_len]), 1)
+	for c, i in ([2]int{a, b}) {
+		index, owned := listener_route(&s, conns[i].scid[:], .Handshake, from)
+		testing.expect(t, owned && index == c)
+		index, owned = listener_route(&s, conns[i].odcid[:conns[i].odcid_len], .Initial, from)
+		testing.expect(t, owned && index == c)
+		// The original id is the connection's for its Initial packets only.
+		index, owned = listener_route(&s, conns[i].odcid[:conns[i].odcid_len], .Handshake, from)
+		testing.expect(t, !owned && index == -1)
+	}
+
+	// The right id from another source is owned, not routed.
+	index, owned := listener_route(&s, conns[0].scid[:], .Handshake, {net.IP4_Loopback, 2})
+	testing.expect(t, owned && index == -1)
+
+	listener_slot_leave(&s, a)
+	index, owned = listener_route(&s, conns[0].scid[:], .Handshake, from)
+	testing.expect(t, !owned && index == -1)
+	index, owned = listener_route(&s, conns[1].scid[:], .Handshake, from)
+	testing.expect(t, owned && index == b)
+	testing.expect_value(t, index_count(&s.index), 2)
 }
 
+// The index follows the ids a connection has now: one it changed is found
+// by its new id only.
 @(test)
-listener_cid_index_ignores_cleared_peer :: proc(t: ^testing.T) {
-	peers := [1]^Server_Conn{new(Server_Conn)}
-	peer := peers[0]
-	defer free(peer)
+listener_index_follows_changed_ids :: proc(t: ^testing.T) {
 	s: Listener
-	s.peers = peers[:]
-	copy(peers[0].scid[:], "peer-a-scid-0001")
-	listener_cid_note(&s, 0)
-	cid: [16]u8
-	copy(cid[:], peers[0].scid[:])
-	peers[0] = nil
-	testing.expect_value(t, listener_cid_lookup(&s, cid[:]), -1)
+	listener_table_init(&s)
+	defer listener_table_destroy(&s)
+	conn: Server_Conn
+	copy(conn.scid[:], "peer-a-scid-0001")
+	i := listener_test_place(&s, &conn)
+	old: [SERVER_CID_LEN]u8 = conn.scid
+	copy(conn.scid[:], "peer-z-scid-0001")
+	listener_slot_update(&s, i)
+	index, owned := listener_route(&s, conn.scid[:], .Handshake, {})
+	testing.expect(t, owned && index == i)
+	index, owned = listener_route(&s, old[:], .Handshake, {})
+	testing.expect(t, !owned && index == -1)
+	testing.expect_value(t, index_count(&s.index), 1)
 }
 
+// Connection after connection through one slot leaves the index empty and
+// the table one slot large.
 @(test)
-listener_cid_index_rechecks_current_peer_ids :: proc(t: ^testing.T) {
-	peers := [1]^Server_Conn{new(Server_Conn)}
-	defer free(peers[0])
+listener_index_empties_after_churn :: proc(t: ^testing.T) {
 	s: Listener
-	s.peers = peers[:]
-	copy(peers[0].scid[:], "peer-a-scid-0001")
-	listener_cid_note(&s, 0)
-	old_cid: [16]u8
-	copy(old_cid[:], peers[0].scid[:])
-	copy(peers[0].scid[:], "peer-z-scid-0001")
-	testing.expect_value(t, listener_cid_lookup(&s, peers[0].scid[:]), -1)
-	testing.expect_value(t, listener_cid_lookup(&s, old_cid[:]), -1)
+	listener_table_init(&s)
+	defer listener_table_destroy(&s)
+	conn: Server_Conn
+
+	for serial in 0 ..< 4096 {
+		conn = {}
+		conn.scid[0] = u8(serial)
+		conn.scid[1] = u8(serial >> 8)
+		conn.odcid_len = 8
+		conn.odcid[0] = u8(serial)
+		conn.odcid[1] = u8(serial >> 8)
+		conn.odcid[2] = 0xaa
+		i := listener_test_place(&s, &conn)
+		index, _ := listener_route(&s, conn.scid[:], .Handshake, {})
+		testing.expect_value(t, index, i)
+		listener_slot_leave(&s, i)
+	}
+
+	testing.expect_value(t, index_count(&s.index), 0)
+	testing.expect_value(t, len(s.peers), 1)
+	testing.expect_value(t, listener_occupied(&s), 0)
 }
 
-// A connection that leaves takes its entries with it: a slot that is
-// reused for connection after connection leaves the index empty, so a
-// lookup that misses still ends at the first empty slot.
+// The table makes slots as connections come, up to its capacity, and a slot
+// a connection left is taken again first.
 @(test)
-listener_cid_index_empties_after_churn :: proc(t: ^testing.T) {
-	peers := [1]^Server_Conn{new(Server_Conn)}
-	defer free(peers[0])
+listener_table_grows_to_capacity_and_reuses_slots :: proc(t: ^testing.T) {
 	s: Listener
-	s.peers = peers[:]
+	s.max_connections = 100
+	listener_table_init(&s)
+	defer listener_table_destroy(&s)
+	conns := make([]Server_Conn, 100)
+	defer delete(conns)
+	testing.expect_value(t, len(s.peers), 0)
 
-	for serial in 0 ..< 4 * LISTENER_CID_SLOTS {
-		peers[0]^ = {}
-		peers[0].scid[0] = u8(serial)
-		peers[0].scid[1] = u8(serial >> 8)
-		peers[0].odcid_len = 8
-		peers[0].odcid[0] = u8(serial)
-		peers[0].odcid[1] = u8(serial >> 8)
-		peers[0].odcid[2] = 0xaa
-		listener_cid_note(&s, 0)
-		testing.expect_value(t, listener_cid_lookup(&s, peers[0].scid[:]), 0)
-		listener_cid_forget(&s, 0)
+	for &c, i in conns {
+		c.scid[0], c.scid[1] = u8(i), u8(i >> 8)
+		testing.expect_value(t, listener_test_place(&s, &c), i)
 	}
 
-	for slot in s.cid_index {
-		testing.expect(t, !slot.occupied, "every entry was forgotten")
-	}
+	testing.expect_value(t, listener_slot_take(&s), -1)
+	testing.expect_value(t, listener_occupied(&s), 100)
+	testing.expect_value(t, listener_unvalidated(&s), 100)
+	listener_slot_leave(&s, 37)
+	testing.expect_value(t, listener_occupied(&s), 99)
+	testing.expect_value(t, listener_slot_take(&s), 37)
 }
 
-// Removing an entry from the middle of a probe chain moves the entries after
-// it back, and their peers follow them: each stays reachable and forgettable.
+// Counters and lists follow each connection's class: validated, complete,
+// established idle or busy, closing; a full table gives up the least
+// recently touched handshake that never proved its address first, a quiet
+// validated one next, and an idle established one, quiet the longest, last.
 @(test)
-listener_cid_index_forget_shifts_a_chain_back :: proc(t: ^testing.T) {
-	peers := [4]^Server_Conn{new(Server_Conn), new(Server_Conn), new(Server_Conn), new(Server_Conn)}
-	defer for p in peers { free(p) }
+listener_classes_order_eviction :: proc(t: ^testing.T) {
 	s: Listener
-	s.peers = peers[:]
-
-	// Four source ids with the same home slot.
-	home := -1
-	found := 0
-	for candidate in 0 ..< 1 << 16 {
-		id: [SERVER_CID_LEN]u8
-		id[0] = u8(candidate)
-		id[1] = u8(candidate >> 8)
-		if home < 0 {
-			home = listener_cid_hash(id[:])
-		}
-		if listener_cid_hash(id[:]) == home {
-			peers[found].scid = id
-			found += 1
-			if found == len(peers) {
-				break
-			}
-		}
+	listener_table_init(&s)
+	defer listener_table_destroy(&s)
+	s.hooks.in_flight = proc(c: ^Server_Conn) -> bool {
+		return c.bytes_in > 0
 	}
-	testing.expect_value(t, found, len(peers))
+	conns: [6]Server_Conn
+	old := time.time_add(time.now(), -2 * LISTENER_EVICT_QUIET)
 
-	for i in 0 ..< len(peers) {
-		listener_cid_note(&s, i)
+	for &c, i in conns {
+		c.scid[0] = u8(i + 1)
+		c.admitted_at = old
+		listener_test_place(&s, &c)
+		s.touched[i] = old
 	}
 
-	listener_cid_forget(&s, 1)
-	testing.expect_value(t, listener_cid_lookup(&s, peers[1].scid[:]), -1)
-	for i in ([]int{0, 2, 3}) {
-		testing.expect_value(t, listener_cid_lookup(&s, peers[i].scid[:]), i)
+	testing.expect_value(t, listener_unvalidated(&s), 6)
+	// 0 is touched again: 1 is now the least recently touched.
+	listener_slot_update(&s, 0, touched = true)
+	testing.expect_value(t, listener_evict_candidate(&s), 1)
+	testing.expect_value(t, listener_evict_candidate(&s, newcomer_validated = false), 1)
+
+	// Every handshake proves its address; the validated ones moving lately are
+	// kept, one quiet long enough is not.
+	for &c, i in conns {
+		c.validated = true
+		s.touched[i] = time.now()
+		listener_slot_update(&s, i)
 	}
 
-	listener_cid_forget(&s, 0)
-	listener_cid_forget(&s, 3)
-	testing.expect_value(t, listener_cid_lookup(&s, peers[2].scid[:]), 2)
-	listener_cid_forget(&s, 2)
+	testing.expect_value(t, listener_unvalidated(&s), 0)
+	testing.expect_value(t, listener_evict_candidate(&s), -1)
+	s.touched[s.lists[.Validated].head] = old
+	testing.expect_value(t, listener_evict_candidate(&s), int(s.lists[.Validated].head))
 
-	for slot in s.cid_index {
-		testing.expect(t, !slot.occupied, "every entry was forgotten")
+	// Established: idle ones may go for a proven newcomer, busy ones never.
+	for &c, i in conns {
+		c.adopted = true
+		c.bytes_in = 1 if i < 4 else 0
+		listener_slot_update(&s, i)
 	}
+
+	testing.expect_value(t, s.lists[.Busy].count, 4)
+	testing.expect_value(t, s.lists[.Idle].count, 2)
+	testing.expect_value(t, listener_evict_candidate(&s, newcomer_validated = false), -1)
+	testing.expect_value(t, listener_evict_candidate(&s), 4)
+	conns[4].bytes_in = 1
+	listener_slot_update(&s, 4)
+	conns[4].bytes_in = 0
+	listener_slot_update(&s, 4)
+	// 4 went quiet again after 5: 5 has been quiet the longest.
+	testing.expect_value(t, listener_evict_candidate(&s), 5)
+
+	conns[5].dead = true
+	listener_slot_update(&s, 5)
+	testing.expect_value(t, listener_occupied(&s), 5)
+	testing.expect_value(t, int(s.lists[.Dead].head), 5)
 }
 
-// A listener of its own marks nothing; one of several marks its index at
-// LISTENER_SHARD_BYTE and leaves the reset key id before it alone.
 @(test)
 listener_marks_connection_ids_with_its_shard :: proc(t: ^testing.T) {
 	s: Listener
@@ -356,12 +394,12 @@ listener_matches_a_reset_before_handing_it_on :: proc(t: ^testing.T) {
 	c.hs.have_one_rtt = true
 	c.migration.peer[0] = {used = true, bound = true, has_token = true, token = token}
 
-	peers: [1]^Server_Conn
-	peers[0] = conn
 	probe: Forward_Probe
 	s: Listener
+	listener_table_init(&s)
+	defer listener_table_destroy(&s)
+	listener_test_place(&s, conn)
 	s.have_socket = true
-	s.peers = peers[:]
 	s.shard, s.shards = 0, 2
 	s.hooks.user = &probe
 	s.hooks.forward = forward_probe
@@ -433,10 +471,12 @@ listener_receive_takes_inbox_and_socket_in_turn :: proc(t: ^testing.T) {
 @(thread_local)
 socket_left: int
 
-// A listener publishes the address of each counted peer, so the port's other
-// listeners count it against max_per_address: a peer that came counts, one
-// that died or left does not, and the port's count adds what the others
-// report through hooks.address_count.
+// A listener counts the connections at each address, so the port's other
+// listeners count them against max_per_address: a connection that came
+// counts, one that died or left does not, and the port's count adds what
+// the others report through hooks.address_count. The least recently touched
+// handshake at an address that never proved it is the one a proven
+// newcomer there may replace.
 @(test)
 listener_counts_an_address_across_the_port :: proc(t: ^testing.T) {
 	here := net.Endpoint{net.IP4_Address{10, 0, 0, 1}, 1000}
@@ -448,32 +488,159 @@ listener_counts_an_address_across_the_port :: proc(t: ^testing.T) {
 	testing.expect(t, mark != listener_address_mark(v6.address))
 
 	conns: [3]Server_Conn
-	peers: [3]^Server_Conn
-	marks: [3]u32
 	s: Listener
-	s.peers = peers[:]
-	s.address_marks = marks[:]
+	listener_table_init(&s)
+	defer listener_table_destroy(&s)
 
 	for &c, i in conns {
+		c.scid[0] = u8(i + 1)
 		c.have_peer = true
 		c.peer = here if i < 2 else there
-		peers[i] = &c
-		listener_address_publish(&s, i)
+		listener_test_place(&s, &c)
 	}
 
 	testing.expect_value(t, listener_address_marked(&s, mark), 2)
+	testing.expect_value(t, listener_address_victim(&s, here), 0)
+	listener_slot_update(&s, 0, touched = true)
+	testing.expect_value(t, listener_address_victim(&s, here), 1)
 	conns[0].dead = true
-	listener_address_publish(&s, 0)
+	listener_slot_update(&s, 0)
 	testing.expect_value(t, listener_address_marked(&s, mark), 1)
-	peers[1] = nil
-	listener_peer_gone(&s, 1)
+	listener_slot_leave(&s, 1)
 	testing.expect_value(t, listener_address_marked(&s, mark), 0)
+	testing.expect_value(t, listener_address_victim(&s, here), -1)
 	testing.expect_value(t, listener_address_marked(&s, listener_address_mark(there.address)), 1)
 
 	conns[0] = {have_peer = true, peer = here}
-	listener_address_publish(&s, 0)
+	listener_slot_update(&s, 0)
+	s.shards = 2
 	s.hooks.address_count = proc(user: rawptr, mark: u32) -> int {
 		return 5
 	}
 	testing.expect_value(t, listener_port_address_count(&s, here), 1 + 5)
+}
+
+// A table of 25,000 connections routes each datagram, admits and chooses a
+// victim without walking it: every connection is found by each of its ids
+// in a few probes, though the clients chose their original ids alike, and
+// a choice of victim weighs at most a list's front.
+@(test)
+listener_table_holds_many_connections_without_walks :: proc(t: ^testing.T) {
+	COUNT :: 25_000
+	s: Listener
+	s.max_connections = COUNT
+	listener_table_init(&s)
+	defer listener_table_destroy(&s)
+	conns := make([]Server_Conn, COUNT)
+	defer delete(conns)
+	now := time.now()
+	listener_table_visits = 0
+
+	for &c, i in conns {
+		c.scid[0], c.scid[1], c.scid[2] = u8(i), u8(i >> 8), u8(i >> 16)
+		// Client-chosen original ids: one prefix, a counter at the end.
+		c.odcid_len = copy(c.odcid[:], "aaaaaaaaaaaaaaaaaa")
+		c.odcid[c.odcid_len - 2], c.odcid[c.odcid_len - 1] = u8(i), u8(i >> 8)
+		c.admitted_at = now
+		listener_test_place(&s, &c)
+		s.touched[i] = now
+	}
+
+	testing.expect_value(t, listener_table_visits, 0)
+	testing.expect_value(t, listener_occupied(&s), COUNT)
+	testing.expect_value(t, listener_slot_take(&s), -1)
+	index_probes = 0
+
+	for &c, i in conns {
+		index, _ := listener_route(&s, c.scid[:], .Handshake, {})
+		testing.expect_value(t, index, i)
+		index, _ = listener_route(&s, c.odcid[:c.odcid_len], .Initial, {})
+		testing.expect_value(t, index, i)
+	}
+
+	testing.expectf(t, index_probes <= 3 * 2 * COUNT, "%d probes for %d lookups", index_probes, 2 * COUNT)
+	// Every handshake began just now: an unproven newcomer displaces none,
+	// and finds that out from the front alone.
+	testing.expect_value(t, listener_evict_candidate(&s, newcomer_validated = false), -1)
+	testing.expect_value(t, listener_evict_candidate(&s), 0)
+	testing.expect(t, listener_table_visits <= 2, "a choice of victim weighs list fronts only")
+}
+
+// An idle connection that took request bytes in since the last pass of
+// service is not given up: the walk files it as busy and goes on.
+@(test)
+listener_eviction_files_newly_busy_connections :: proc(t: ^testing.T) {
+	s: Listener
+	listener_table_init(&s)
+	defer listener_table_destroy(&s)
+	s.hooks.in_flight = proc(c: ^Server_Conn) -> bool {
+		return c.bytes_in > 0
+	}
+	conns: [3]Server_Conn
+
+	for &c, i in conns {
+		c.scid[0] = u8(i + 1)
+		c.adopted = true
+		listener_test_place(&s, &c)
+	}
+
+	testing.expect_value(t, s.lists[.Idle].count, 3)
+	conns[0].bytes_in = 1
+	conns[1].bytes_in = 1
+	testing.expect_value(t, listener_evict_candidate(&s), 2)
+	testing.expect_value(t, s.lists[.Busy].count, 2)
+	conns[2].bytes_in = 1
+	testing.expect_value(t, listener_evict_candidate(&s), -1)
+	testing.expect_value(t, s.lists[.Idle].count, 0)
+}
+
+@(thread_local)
+table_refuse: bool
+
+// The table's allocator, refusing while table_refuse is set.
+table_gate :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old: rawptr,
+	old_size: int,
+	location := #caller_location,
+) -> ([]byte, mem.Allocator_Error) {
+	if table_refuse && (mode == .Alloc || mode == .Alloc_Non_Zeroed || mode == .Resize) {
+		return nil, .Out_Of_Memory
+	}
+
+	return runtime.heap_allocator_proc(data, mode, size, alignment, old, old_size, location)
+}
+
+// A connection that leaves gives its slot back without the allocator: when it
+// refuses, every slot the table made is still taken again.
+@(test)
+listener_slots_come_back_without_the_allocator :: proc(t: ^testing.T) {
+	COUNT :: 100
+	s: Listener
+	s.max_connections = 1000
+	{
+		context.allocator = mem.Allocator{ table_gate, nil }
+		listener_table_init(&s)
+	}
+	defer listener_table_destroy(&s)
+	conns := make([]Server_Conn, COUNT)
+	defer delete(conns)
+
+	for &c, i in conns {
+		c.scid[0] = u8(i + 1)
+		listener_test_place(&s, &c)
+	}
+
+	table_refuse = true
+	defer table_refuse = false
+
+	for i in 0 ..< COUNT {
+		listener_slot_leave(&s, i)
+	}
+
+	for _ in 0 ..< COUNT {
+		testing.expect(t, listener_slot_take(&s) >= 0, "a slot came back")
+	}
 }

@@ -77,12 +77,13 @@ h3_server_request_budget_is_not_connection_idle_and_handshake_closes :: proc(t: 
 	assert(se == nil)
 	until := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT)
 
-	for listener.peers[0] == nil && time.tick_diff(time.tick_now(), until) > 0 {
+	for (len(listener.peers) == 0 || listener.peers[0] == nil) &&
+	    time.tick_diff(time.tick_now(), until) > 0 {
 		assert(listener_step(listener))
 		time.sleep(time.Millisecond)
 	}
 
-	assert(listener.peers[0] != nil)
+	assert(len(listener.peers) > 0 && listener.peers[0] != nil)
 	listener.touched[0] = time.time_add(time.now(), -time.Second)
 	assert(listener_step(listener))
 	testing.expect(t, listener.peers[0] != nil && !listener.peers[0].dead)

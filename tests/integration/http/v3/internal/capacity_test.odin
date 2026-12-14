@@ -459,6 +459,7 @@ h3_fresh_connection_footprint_is_bounded_and_returned :: proc(t: ^testing.T) {
 	}
 
 	baseline := tracker.current_memory_allocated
+	table := quic.listener_table_bytes(&server.listener.ln)
 	worker := thread.create_and_start_with_poly_data(
 		server,
 		proc(s: ^Retry_Server) {for !sync.atomic_load(&s.stop) {listener_step(&s.listener); thread.yield()}},
@@ -497,7 +498,8 @@ h3_fresh_connection_footprint_is_bounded_and_returned :: proc(t: ^testing.T) {
 	joined = true
 
 	testing.expect_value(t, listener_occupied(&server.listener), 1)
-	footprint := tracker.current_memory_allocated - baseline
+	// The table's own slots and index grew for the connection, and stay.
+	footprint := tracker.current_memory_allocated - baseline - i64(quic.listener_table_bytes(&server.listener.ln) - table)
 	testing.expectf(
 		t,
 		footprint <= FOOTPRINT_MAX,
@@ -512,12 +514,13 @@ h3_fresh_connection_footprint_is_bounded_and_returned :: proc(t: ^testing.T) {
 	pool_closed = true
 	started := time.tick_now()
 
-	for tracker.current_memory_allocated > baseline && time.tick_since(started) < 5 * time.Second {
+	for tracker.current_memory_allocated > baseline + i64(quic.listener_table_bytes(&server.listener.ln) - table) &&
+	    time.tick_since(started) < 5 * time.Second {
 		listener_step(&server.listener)
 	}
 
 	testing.expect_value(t, listener_occupied(&server.listener), 0)
-	testing.expect_value(t, tracker.current_memory_allocated, baseline)
+	testing.expect_value(t, tracker.current_memory_allocated, baseline + i64(quic.listener_table_bytes(&server.listener.ln) - table))
 	listener_close(&server.listener)
 	closed = true
 	testing.expect_value(t, tracker.current_memory_allocated, i64(0))

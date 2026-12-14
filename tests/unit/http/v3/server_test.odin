@@ -464,20 +464,30 @@ h3_request_stream_limit_is_configured_and_advertised :: proc(t: ^testing.T) {
 h3_full_table_keeps_a_validated_handshake_in_progress :: proc(t: ^testing.T) {
 	s := new(Server)
 	defer free(s)
+	quic.listener_table_init(&s.ln)
+	defer quic.listener_table_destroy(&s.ln)
 	peers := [2]^Live{new(Live), new(Live)}
 	defer free(peers[0])
 	defer free(peers[1])
-	touched := [2]time.Time{time.now(), time.now()}
-	conns := [2]^quic.Server_Conn{&peers[0].conn, &peers[1].conn}
-	s.peers = conns[:]
-	s.touched = touched[:]
+
+	for p, i in peers {
+		p.conn.scid[0] = u8(i + 1)
+		at := quic.listener_slot_take(&s.ln)
+		assert(at == i)
+		quic.listener_slot_fill(&s.ln, at, &p.conn)
+		s.touched[i] = time.now()
+	}
+
 	peers[0].retry.validated = true
 	peers[1].validated = true
+	quic.listener_slot_update(&s.ln, 0)
+	quic.listener_slot_update(&s.ln, 1)
 	testing.expect_value(t, listener_evict_candidate(s), -1)
-	touched[1] = time.time_add(time.now(), -2 * LISTENER_EVICT_QUIET)
-	testing.expect_value(t, listener_evict_candidate(s), 1)
-	peers[0].retry.validated = false
+	s.touched[0] = time.time_add(time.now(), -2 * LISTENER_EVICT_QUIET)
 	testing.expect_value(t, listener_evict_candidate(s), 0)
+	peers[1].validated = false
+	quic.listener_slot_update(&s.ln, 1)
+	testing.expect_value(t, listener_evict_candidate(s), 1)
 }
 
 

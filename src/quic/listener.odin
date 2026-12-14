@@ -11,6 +11,7 @@
 package quic
 
 import "core:crypto"
+import "core:crypto/siphash"
 import async "shared:async/runtime"
 import "core:mem"
 import "core:net"
@@ -22,7 +23,6 @@ import "core:time"
 // HTTP/3 gives every live connection. Short headers are decoded with it.
 SERVER_CID_LEN :: 16
 LISTENER_CONNECTIONS :: 32
-LISTENER_CID_SLOTS :: 1024
 
 // Listeners that share a port, one per worker (Listener.shards), mark every
 // connection id they issue with the issuer's index at this byte, after the
@@ -51,11 +51,60 @@ Listener_Inbox :: struct {
 	count: int,
 }
 
-Listener_CID_Slot :: struct {
-	occupied:   bool,
-	length:     u8,
-	id:         [20]u8,
-	peer_index: u16,
+// The keys a connection is indexed under (Listener.index): its source id,
+// the client's original destination id, the ids it issued, the original id
+// of its 0-RTT packets, and the stateless reset tokens of the ids its peer
+// gave it.
+LISTENER_KEYS :: 3 + 2 * CID_SLOTS
+
+Listener_Key :: struct {
+	kind: Index_Kind,
+	len:  u8,
+	key:  [INDEX_KEY_BYTES]u8,
+}
+
+// What a slot of the table holds, for the lists and counters that keep the
+// listener's choices off a walk of the table (listener_slot_update).
+Slot_Class :: enum u8 {
+	Empty,
+	// A handshake whose address no Retry token and no Handshake packet
+	// proved: what spoofed Initials can fill.
+	Unvalidated,
+	// A handshake whose address is proven.
+	Validated,
+	// A handshake that completed and was not adopted yet.
+	Complete,
+	// An established connection with nothing in flight (hooks.in_flight),
+	// which a full table may give up for a newcomer, least recently quiet
+	// first.
+	Idle,
+	// An established connection with a request in flight.
+	Busy,
+	// A connection in its closing state, whose slot a newcomer takes first.
+	Dead,
+}
+
+// A doubly linked list of slots, through Listener_Slot.prev and next (or
+// address_prev and address_next): head is the oldest.
+Slot_List :: struct {
+	head, tail: i32,
+	count:      int,
+}
+
+Listener_Slot :: struct {
+	class:                      Slot_Class,
+	prev, next:                 i32,
+	// Its place in its address's list of unvalidated handshakes.
+	address_prev, address_next: i32,
+	// The address mark (listener_address_mark) it counts under; zero when
+	// it counts under none.
+	mark:                       u32,
+}
+
+// What one address holds on this listener.
+Listener_Address :: struct {
+	count:       int,
+	unvalidated: Slot_List,
 }
 
 // Datagrams one turn reads before it services senders and yields.
@@ -90,11 +139,9 @@ Server_Conn :: struct {
 	scid:                                          [SERVER_CID_LEN]u8,
 	odcid:                                         [20]u8,
 	odcid_len:                                     int,
-	cid_slot:                                      [2]u16,
-	cid_scid:                                      [20]u8,
-	cid_scid_len:                                  u8,
-	cid_odcid:                                     [20]u8,
-	cid_odcid_len:                                 u8,
+	// The keys the listener indexed it under (listener_index_sync).
+	keys:                                          [LISTENER_KEYS]Listener_Key,
+	keys_n:                                        int,
 	retry:                                         Retry_Admission,
 	admitted_at:                                   time.Time,
 	request_quiet_at:                              i64,
@@ -194,12 +241,30 @@ Listener :: struct {
 	evicted_idle:          u64,
 	// The last Server_Conn.serial given out.
 	serials:               u64,
+	// The connection table: slots are made as connections come, up to
+	// capacity (max_connections), and a slot a connection left is taken
+	// again from free first. peers, touched and slots run parallel.
+	capacity:              int,
+	// The slots the arrays below have room for (len is the slots made).
+	table_size:            int,
 	peers:                 []^Server_Conn,
 	touched:               []time.Time,
+	slots:                 []Listener_Slot,
+	free:                  [dynamic]i32,
+	// The slots by class (Slot_Class), oldest touch (or quiet) first, and
+	// the connections that count as occupying the table (not Empty, not
+	// Dead).
+	lists:                 [Slot_Class]Slot_List,
+	occupied:              int,
+	// The connections at each address (by mark), and the lock other
+	// listeners of the port take to read it (hooks.address_count).
+	addresses:             map[u32]Listener_Address,
+	addresses_lock:        sync.Mutex,
+	// The keys of every connection (Listener_Key) to its slot.
+	index:                 Listener_Index,
 	// The Retry token key of a listener without retry (retry_above).
 	auto_retry:            Retry_Tokens,
 	auto_retry_ready:      bool,
-	cid_index:             [LISTENER_CID_SLOTS]Listener_CID_Slot,
 	hooks:                 Listener_Hooks,
 	// One of shards listeners bound to the same port with SO_REUSEPORT, shard
 	// its index; zero or one shards is a listener of its own. The kernel
@@ -215,10 +280,6 @@ Listener :: struct {
 	// Datagrams read from the socket and not yet handed out
 	// (listener_socket_receive).
 	received:              ^Receive_Batch,
-	// With more than one listener, each peer slot's address mark
-	// (listener_address_mark), zero while the slot holds no counted peer,
-	// written by this listener and read by the others (hooks.address_count).
-	address_marks:         []u32,
 }
 
 when ODIN_TEST {
@@ -347,199 +408,131 @@ listener_forward :: proc(
 	return s.hooks.forward(s.hooks.user, target, packet, from, metadata)
 }
 
-listener_cid_hash :: proc(cid: []u8) -> int {
-	hash := 0
+// The keys connection p is to be indexed under now: its source id, the
+// client's original destination id, the ids it issued and the original id
+// of its 0-RTT packets (Connection_Id), and the stateless reset tokens of
+// the ids its peer gave it that are in use (Reset_Token). Duplicates are
+// left out.
+listener_keys_of :: proc(p: ^Server_Conn, dst: ^[LISTENER_KEYS]Listener_Key) -> int {
+	n := 0
 
-	for b in cid {
-		hash = (hash * 33 + int(b)) % LISTENER_CID_SLOTS
-	}
-
-	return hash
-}
-
-listener_cid_insert :: proc(s: ^Listener, cid: []u8, peer_index: int) -> u16 {
-	if len(cid) == 0 || len(cid) > 20 || peer_index < 0 || peer_index > 0xffff {
-		return 0
-	}
-
-	start := listener_cid_hash(cid)
-
-	for offset in 0 ..< LISTENER_CID_SLOTS {
-		at := (start + offset) & (LISTENER_CID_SLOTS - 1)
-		slot := &s.cid_index[at]
-
-		if slot.occupied {
-			if slot.length == u8(len(cid)) && string(slot.id[:slot.length]) == string(cid) {
-				if slot.peer_index == u16(peer_index) {
-					return u16(at + 1)
-				}
-
-				return 0
-			}
-
-			continue
-		}
-
-		slot^ = Listener_CID_Slot {
-			occupied   = true,
-			length     = u8(len(cid)),
-			peer_index = u16(peer_index),
-		}
-
-		copy(slot.id[:], cid)
-		return u16(at + 1)
-	}
-
-	return 0
-}
-
-// Empties the index's slot at and shifts back the entries after it that
-// probed past it, so every lookup still ends at the first empty slot and the
-// index needs no tombstones (linear probing's backward-shift deletion). A
-// moved entry's peer is told its new slot.
-listener_cid_remove :: proc(s: ^Listener, at: int) {
-	hole := at
-	s.cid_index[hole] = {}
-
-	for offset in 1 ..< LISTENER_CID_SLOTS {
-		next := (at + offset) & (LISTENER_CID_SLOTS - 1)
-		slot := s.cid_index[next]
-
-		if !slot.occupied {
+	add :: proc(dst: ^[LISTENER_KEYS]Listener_Key, n: ^int, kind: Index_Kind, key: []u8) {
+		if len(key) == 0 || len(key) > INDEX_KEY_BYTES {
 			return
 		}
 
-		home := listener_cid_hash(slot.id[:slot.length])
-
-		// The entry stays when its home lies cyclically after the hole and
-		// at or before its slot: a lookup from home still reaches it.
-		if (next - home) & (LISTENER_CID_SLOTS - 1) < (next - hole) & (LISTENER_CID_SLOTS - 1) {
-			continue
-		}
-
-		s.cid_index[hole] = slot
-		s.cid_index[next] = {}
-
-		if int(slot.peer_index) < len(s.peers) {
-			if p := s.peers[slot.peer_index]; p != nil {
-				for &encoded in p.cid_slot {
-					if encoded == u16(next + 1) {
-						encoded = u16(hole + 1)
-					}
-				}
+		for &k in dst[:n^] {
+			if k.kind == kind && string(k.key[:k.len]) == string(key) {
+				return
 			}
 		}
 
-		hole = next
+		assert(n^ < LISTENER_KEYS)
+		dst[n^] = { kind = kind, len = u8(len(key)) }
+		copy(dst[n^].key[:], key)
+		n^ += 1
+	}
+
+	add(dst, &n, .Connection_Id, p.scid[:])
+	add(dst, &n, .Connection_Id, p.odcid[:p.odcid_len])
+	c := &p.transport
+
+	if c.initialized {
+		if c.migration.enabled {
+			for &entry in c.migration.local {
+				if entry.used {
+					add(dst, &n, .Connection_Id, entry.id[:entry.n])
+				}
+			}
+
+		} else {
+			add(dst, &n, .Connection_Id, c.local_cid[:c.local_cid_len])
+		}
+
+		if c.early_state.active {
+			add(dst, &n, .Connection_Id, c.early_state.original[:c.early_state.original_n])
+		}
+
+		tokens: [CID_SLOTS][16]u8
+		count := peer_reset_tokens(c, tokens[:])
+
+		for &token in tokens[:count] {
+			add(dst, &n, .Reset_Token, token[:])
+		}
+
+		crypto.zero_explicit(&tokens, size_of(tokens))
+	}
+
+	return n
+}
+
+// Brings the index up to the keys the connection in slot i has now: those
+// it dropped (retired ids, ended paths) leave it, those it gained join it.
+// A key the index could not take (the allocator refused a grow) is left
+// out: datagrams under it find no connection, as if it was lost.
+listener_index_sync :: proc(s: ^Listener, i: int) {
+	p := s.peers[i]
+	now: [LISTENER_KEYS]Listener_Key
+	n := listener_keys_of(p, &now)
+
+	same := n == p.keys_n
+	same = same && mem.compare(mem.slice_to_bytes(now[:n]), mem.slice_to_bytes(p.keys[:n])) == 0
+
+	if same {
+		return
+	}
+
+	listener_index_forget(s, i)
+
+	for &k in now[:n] {
+		if index_insert(&s.index, k.kind, k.key[:k.len], u32(i)) {
+			p.keys[p.keys_n] = k
+			p.keys_n += 1
+		}
 	}
 }
 
-// Removes the index entries of the connection at peer_index. Called before
-// the connection leaves s.peers, however it leaves.
-listener_cid_forget :: proc(s: ^Listener, peer_index: int) {
-	if peer_index < 0 || peer_index >= len(s.peers) {
-		return
+// Removes the connection in slot i from the index.
+listener_index_forget :: proc(s: ^Listener, i: int) {
+	p := s.peers[i]
+
+	for &k in p.keys[:p.keys_n] {
+		removed := index_remove(&s.index, k.kind, k.key[:k.len], u32(i))
+		assert(removed)
 	}
 
-	p := s.peers[peer_index]
+	p.keys = {}
+	p.keys_n = 0
+}
 
-	if p == nil {
-		return
-	}
+// The slot of the connection a datagram for cid from from belongs to, or
+// -1; owned is true when some connection owns cid, though not for this
+// source (a datagram for it is then never a new connection, nor a stateless
+// reset). The index names the candidates; each is checked as it was.
+listener_route :: proc(
+	s: ^Listener,
+	cid: []u8,
+	kind: Packet_Kind,
+	from: net.Endpoint,
+) -> (index: int, owned: bool) {
+	candidates: [8]u32
+	n := index_lookup(&s.index, .Connection_Id, cid, candidates[:])
 
-	for i in 0 ..< len(p.cid_slot) {
-		encoded := p.cid_slot[i]
+	for slot in candidates[:min(n, len(candidates))] {
+		p := s.peers[slot]
 
-		if encoded == 0 {
+		if !server_conn_owns(p, cid, kind) {
 			continue
 		}
 
-		at := int(encoded - 1)
-		assert(at < LISTENER_CID_SLOTS)
-		slot := &s.cid_index[at]
-		assert(slot.occupied && slot.peer_index == u16(peer_index))
-		p.cid_slot[i] = 0
-		listener_cid_remove(s, at)
+		owned = true
+
+		if p.adopted || from == p.peer {
+			return int(slot), true
+		}
 	}
 
-	p.cid_scid = {}
-	p.cid_scid_len = 0
-	p.cid_odcid = {}
-	p.cid_odcid_len = 0
-}
-
-listener_cid_note :: proc(s: ^Listener, peer_index: int) {
-	if peer_index < 0 || peer_index >= len(s.peers) {
-		return
-	}
-
-	p := s.peers[peer_index]
-
-	if p == nil {
-		return
-	}
-
-	listener_cid_forget(s, peer_index)
-	p.cid_slot[0] = listener_cid_insert(s, p.scid[:], peer_index)
-	p.cid_scid_len = u8(copy(p.cid_scid[:], p.scid[:]))
-	if p.odcid_len > 0 && p.odcid_len <= len(p.odcid) {
-		p.cid_slot[1] = listener_cid_insert(s, p.odcid[:p.odcid_len], peer_index)
-		p.cid_odcid_len = u8(copy(p.cid_odcid[:], p.odcid[:p.odcid_len]))
-	}
-}
-
-listener_cid_lookup :: proc(s: ^Listener, cid: []u8) -> int {
-	if len(cid) == 0 || len(cid) > 20 {
-		return -1
-	}
-
-	start := listener_cid_hash(cid)
-
-	for offset in 0 ..< LISTENER_CID_SLOTS {
-		at := (start + offset) & (LISTENER_CID_SLOTS - 1)
-		slot := &s.cid_index[at]
-
-		if !slot.occupied {
-			return -1
-		}
-
-		if slot.length != u8(len(cid)) || string(slot.id[:slot.length]) != string(cid) {
-			continue
-		}
-
-		peer_index := int(slot.peer_index)
-
-		if peer_index < 0 || peer_index >= len(s.peers) {
-			return -1
-		}
-
-		p := s.peers[peer_index]
-
-		if p == nil {
-			return -1
-		}
-
-		if string(p.scid[:]) == string(cid) {
-			return peer_index
-		}
-
-		if p.odcid_len > 0 && string(p.odcid[:p.odcid_len]) == string(cid) {
-			return peer_index
-		}
-
-		return -1
-	}
-
-	return -1
-}
-
-listener_cid_changed :: proc(p: ^Server_Conn) -> bool {
-	return p.cid_scid_len != u8(len(p.scid)) ||
-	       string(p.cid_scid[:p.cid_scid_len]) != string(p.scid[:]) ||
-	       p.cid_odcid_len != u8(p.odcid_len) ||
-	       (
-		p.odcid_len > 0 && string(p.cid_odcid[:p.cid_odcid_len]) != string(p.odcid[:p.odcid_len])
-	)
+	return -1, owned
 }
 
 // True when p owns cid for a packet of kind. A datagram whose id some
@@ -570,47 +563,46 @@ server_conn_owns :: proc(p: ^Server_Conn, cid: []u8, kind: Packet_Kind) -> bool 
 	return false
 }
 
+// The connections that occupy the table: neither empty nor closing.
 listener_occupied :: proc(s: ^Listener) -> int {
-	count := 0
-
-	for p in s.peers {
-		listener_table_visit()
-		if p != nil && !p.dead {
-			count += 1
-		}
-	}
-
-	return count
+	return s.occupied
 }
 
+// Handshakes whose address was never validated, by Retry or by the client's
+// Handshake packets: what spoofed Initials can fill.
+listener_unvalidated :: proc(s: ^Listener) -> int {
+	return s.lists[.Unvalidated].count
+}
+
+// The connections at from's address on this listener.
 listener_address_count :: proc(s: ^Listener, from: net.Endpoint) -> int {
-	count := 0
-
-	for p in s.peers {
-		listener_table_visit()
-		if p != nil && !p.dead && p.have_peer && p.peer.address == from.address {
-			count += 1
-		}
-	}
-
-	return count
+	return listener_address_marked(s, listener_address_mark(from.address))
 }
 
 // The connections at from's address on every listener of the port.
 listener_port_address_count :: proc(s: ^Listener, from: net.Endpoint) -> int {
 	count := listener_address_count(s, from)
 
-	if s.hooks.address_count != nil && s.address_marks != nil {
+	if s.hooks.address_count != nil && s.shards > 1 {
 		count += s.hooks.address_count(s.hooks.user, listener_address_mark(from.address))
 	}
 
 	return count
 }
 
-// A nonzero 32-bit hash of an address. Two addresses rarely share one; when
-// they do, each counts the other's connections against its limit.
+// The key of every listener's address marks: one for the process, so the
+// listeners of a port agree on a mark, and random, so a client choosing its
+// source addresses cannot make them share one.
+listener_address_key: [16]u8
+listener_address_key_once: sync.Once
+
+// A nonzero 32-bit keyed hash of an address. Two addresses rarely share one;
+// when they do, each counts the other's connections against its limit.
 listener_address_mark :: proc(address: net.Address) -> u32 {
-	hash := u32(2166136261)
+	sync.once_do(&listener_address_key_once, proc() {
+		crypto.rand_bytes(listener_address_key[:])
+	})
+
 	address := address
 	bytes: []u8
 
@@ -621,151 +613,438 @@ listener_address_mark :: proc(address: net.Address) -> u32 {
 		bytes = mem.slice_to_bytes(a[:])
 	}
 
-	for b in bytes {
-		hash = (hash ~ u32(b)) * 16777619
-	}
+	hash := siphash.sum_bytes_1_3(bytes, listener_address_key[:])
 
-	return max(hash, 1)
+	return max(u32(hash) ~ u32(hash >> 32), 1)
 }
 
-// Publishes the address mark of a peer slot after its peer came, changed
-// address, died or left.
-listener_address_publish :: proc(s: ^Listener, index: int) {
-	if s.address_marks == nil {
+// The connections of this listener whose address has mark, from any
+// listener of the port's thread.
+listener_address_marked :: proc(s: ^Listener, mark: u32) -> int {
+	sync.mutex_lock(&s.addresses_lock)
+	defer sync.mutex_unlock(&s.addresses_lock)
+
+	return s.addresses[mark].count
+}
+
+// The slot of the least recently touched handshake at from's address whose
+// address was never validated, or -1.
+listener_address_victim :: proc(s: ^Listener, from: net.Endpoint) -> int {
+	sync.mutex_lock(&s.addresses_lock)
+	defer sync.mutex_unlock(&s.addresses_lock)
+	entry, found := s.addresses[listener_address_mark(from.address)]
+
+	if !found || entry.unvalidated.head < 0 {
+		return -1
+	}
+
+	// A mark two addresses share holds both; only one of from's address is
+	// given up.
+	for i := entry.unvalidated.head; i >= 0; i = s.slots[i].address_next {
+		listener_table_visit()
+
+		if p := s.peers[i]; p != nil && p.have_peer && p.peer.address == from.address {
+			return int(i)
+		}
+	}
+
+	return -1
+}
+
+// Whether a listener without its own Retry store challenges new connections
+// now: its table is full, or unvalidated handshakes hold more than half of it.
+listener_pressed :: proc(s: ^Listener) -> bool {
+	return listener_occupied(s) >= s.capacity || 2 * listener_unvalidated(s) > s.capacity
+}
+
+// The class the connection in slot i belongs in now.
+listener_class_of :: proc(s: ^Listener, i: int) -> Slot_Class {
+	p := s.peers[i]
+
+	switch {
+	case p == nil:
+		return .Empty
+	case p.dead:
+		return .Dead
+	case p.adopted:
+		if s.hooks.in_flight != nil && s.hooks.in_flight(p) {
+			return .Busy
+		}
+
+		return .Idle
+	case p.complete:
+		return .Complete
+	case p.validated || p.retry.validated:
+		return .Validated
+	}
+
+	return .Unvalidated
+}
+
+list_push :: proc(s: ^Listener, l: ^Slot_List, i: i32) {
+	s.slots[i].prev = l.tail
+	s.slots[i].next = -1
+
+	if l.tail >= 0 {
+		s.slots[l.tail].next = i
+	} else {
+		l.head = i
+	}
+
+	l.tail = i
+	l.count += 1
+}
+
+list_unlink :: proc(s: ^Listener, l: ^Slot_List, i: i32) {
+	prev, next := s.slots[i].prev, s.slots[i].next
+
+	if prev >= 0 {
+		s.slots[prev].next = next
+	} else {
+		l.head = next
+	}
+
+	if next >= 0 {
+		s.slots[next].prev = prev
+	} else {
+		l.tail = prev
+	}
+
+	s.slots[i].prev, s.slots[i].next = -1, -1
+	l.count -= 1
+}
+
+address_list_push :: proc(s: ^Listener, l: ^Slot_List, i: i32) {
+	s.slots[i].address_prev = l.tail
+	s.slots[i].address_next = -1
+
+	if l.tail >= 0 {
+		s.slots[l.tail].address_next = i
+	} else {
+		l.head = i
+	}
+
+	l.tail = i
+	l.count += 1
+}
+
+address_list_unlink :: proc(s: ^Listener, l: ^Slot_List, i: i32) {
+	prev, next := s.slots[i].address_prev, s.slots[i].address_next
+
+	if prev >= 0 {
+		s.slots[prev].address_next = next
+	} else {
+		l.head = next
+	}
+
+	if next >= 0 {
+		s.slots[next].address_prev = prev
+	} else {
+		l.tail = prev
+	}
+
+	s.slots[i].address_prev, s.slots[i].address_next = -1, -1
+	l.count -= 1
+}
+
+// Takes slot i out of its class's list, its address's count and list.
+listener_slot_unlink :: proc(s: ^Listener, i: int) {
+	slot := &s.slots[i]
+
+	if slot.class != .Empty {
+		list_unlink(s, &s.lists[slot.class], i32(i))
+
+		if slot.class != .Dead {
+			s.occupied -= 1
+		}
+	}
+
+	if slot.mark != 0 {
+		sync.mutex_lock(&s.addresses_lock)
+		entry := &s.addresses[slot.mark]
+
+		if slot.class == .Unvalidated {
+			address_list_unlink(s, &entry.unvalidated, i32(i))
+		}
+
+		entry.count -= 1
+
+		if entry.count == 0 {
+			delete_key(&s.addresses, slot.mark)
+		}
+
+		sync.mutex_unlock(&s.addresses_lock)
+	}
+
+	slot.class = .Empty
+	slot.mark = 0
+}
+
+// Files the connection in slot i where it belongs now: its class's list, the
+// occupied count, its address's count, and the index under its keys. Called
+// whenever it may have changed: admitted, a datagram taken in (touched), a
+// pass of service. A handshake goes to the back of its lists when touched,
+// so their fronts are the least recently touched; an established
+// connection, when it goes idle, so the idle list's front has been quiet
+// the longest. When the address map cannot grow the slot counts under no
+// address.
+listener_slot_update :: proc(s: ^Listener, i: int, touched := false) {
+	// A table its owner filled itself (a server stepped without listen) has
+	// no slots to file in.
+	if i >= len(s.slots) {
 		return
 	}
 
-	p := s.peers[index]
+	p := s.peers[i]
+	class := listener_class_of(s, i)
 	mark: u32 = 0
 
 	if p != nil && !p.dead && p.have_peer {
 		mark = listener_address_mark(p.peer.address)
 	}
 
-	if s.address_marks[index] != mark {
-		sync.atomic_store(&s.address_marks[index], mark)
+	slot := &s.slots[i]
+	requeue := touched && (class == .Unvalidated || class == .Validated)
+
+	if slot.class != class || slot.mark != mark || requeue {
+		listener_slot_unlink(s, i)
+
+		if class != .Empty {
+			list_push(s, &s.lists[class], i32(i))
+
+			if class != .Dead {
+				s.occupied += 1
+			}
+		}
+
+		if mark != 0 {
+			sync.mutex_lock(&s.addresses_lock)
+			_, entry, inserted, error := map_entry(&s.addresses, mark)
+
+			if error == nil {
+				if inserted {
+					entry^ = { unvalidated = { head = -1, tail = -1 } }
+				}
+
+				entry.count += 1
+
+				if class == .Unvalidated {
+					address_list_push(s, &entry.unvalidated, i32(i))
+				}
+
+				slot.mark = mark
+			}
+
+			sync.mutex_unlock(&s.addresses_lock)
+		}
+
+		slot.class = class
+	}
+
+	if p != nil {
+		listener_index_sync(s, i)
 	}
 }
 
-// The peers of this listener whose address has mark, from any thread.
-listener_address_marked :: proc(s: ^Listener, mark: u32) -> int {
-	count := 0
-
-	for i in 0 ..< len(s.address_marks) {
-		if sync.atomic_load(&s.address_marks[i]) == mark {
-			count += 1
-		}
+// A slot for a newcomer: one a connection left, or a new one while the
+// table is below capacity. -1 when it is full or the allocator refused.
+listener_slot_take :: proc(s: ^Listener) -> int {
+	if n := len(s.free); n > 0 {
+		i := s.free[n - 1]
+		pop(&s.free)
+		return int(i)
 	}
 
-	return count
-}
-
-// A peer slot emptied outside the listener (its connection ended): its
-// address no longer counts.
-listener_peer_gone :: proc(s: ^Listener, index: int) {
-	assert(s.peers[index] == nil)
-	listener_address_publish(s, index)
-}
-
-// The slot of the least recently touched peer at an address whose handshake
-// has not completed and whose address was never validated, or -1.
-listener_address_victim :: proc(s: ^Listener, from: net.Endpoint) -> int {
-	victim := -1
-
-	for p, i in s.peers {
-		listener_table_visit()
-		if p == nil || !p.have_peer || p.peer.address != from.address {
-			continue
-		}
-
-		if p.complete || p.adopted || p.validated || p.retry.validated {
-			continue
-		}
-
-		if victim < 0 || time.diff(s.touched[i], s.touched[victim]) > 0 {
-			victim = i
-		}
+	if len(s.peers) >= s.capacity || !listener_table_grow(s) {
+		return -1
 	}
 
-	return victim
+	i := len(s.peers) - 1
+
+	return i
 }
 
-// Handshakes whose address was never validated, by Retry or by the client's
-// Handshake packets: what spoofed Initials can fill.
-listener_unvalidated :: proc(s: ^Listener) -> int {
-	count := 0
+// Adds one slot to the table, growing its arrays by half again (at least
+// 16) as they fill. False when the allocator refused.
+listener_table_grow :: proc(s: ^Listener) -> bool {
+	n := len(s.peers)
 
-	for p in s.peers {
-		listener_table_visit()
-		if p != nil && !p.complete && !p.adopted && !p.validated && !p.retry.validated {
-			count += 1
+	if n == s.table_size {
+		size := min(s.capacity, max(16, n + n / 2))
+		peers, pe := make([]^Server_Conn, size, s.allocator)
+		touched, te := make([]time.Time, size, s.allocator)
+		slots, se := make([]Listener_Slot, size, s.allocator)
+
+		// The free stack holds every slot at most: a slot given back never
+		// waits on the allocator.
+		fe := reserve(&s.free, size)
+
+		if pe != nil || te != nil || se != nil || fe != nil {
+			delete(peers, s.allocator)
+			delete(touched, s.allocator)
+			delete(slots, s.allocator)
+			return false
 		}
+
+		copy(peers, s.peers)
+		copy(touched, s.touched)
+		copy(slots, s.slots)
+		listener_table_free(s)
+		s.peers, s.touched, s.slots = peers[:n], touched[:n], slots[:n]
+		s.table_size = size
 	}
 
-	return count
+	s.peers = mem.slice_ptr(raw_data(s.peers), n + 1)
+	s.touched = mem.slice_ptr(raw_data(s.touched), n + 1)
+	s.slots = mem.slice_ptr(raw_data(s.slots), n + 1)
+	s.peers[n] = nil
+	s.touched[n] = {}
+	s.slots[n] = { prev = -1, next = -1, address_prev = -1, address_next = -1 }
+
+	return true
 }
 
-// Whether a listener without its own Retry store challenges new connections
-// now: its table is full, or unvalidated handshakes hold more than half of it.
-listener_pressed :: proc(s: ^Listener) -> bool {
-	return listener_occupied(s) >= len(s.peers) || 2 * listener_unvalidated(s) > len(s.peers)
+// Readies an empty table of capacity max_connections (LISTENER_CONNECTIONS
+// for zero) over context.allocator: its slots are made as connections come.
+listener_table_init :: proc(s: ^Listener) {
+	s.capacity = s.max_connections
+
+	if s.capacity == 0 {
+		s.capacity = LISTENER_CONNECTIONS
+	}
+
+	s.allocator = context.allocator
+	s.free = make([dynamic]i32, s.allocator)
+	s.addresses = make(map[u32]Listener_Address, 16, s.allocator)
+	index_init(&s.index, s.allocator)
+	s.occupied = 0
+
+	for &l in s.lists {
+		l = { head = -1, tail = -1 }
+	}
+}
+
+// Frees the table, its lists, address map and index. The connections still
+// in it are the caller's. Idempotent.
+listener_table_destroy :: proc(s: ^Listener) {
+	listener_table_free(s)
+	delete(s.free)
+	s.free = nil
+	delete(s.addresses)
+	s.addresses = nil
+	index_destroy(&s.index)
+	s.occupied = 0
+
+	for &l in s.lists {
+		l = { head = -1, tail = -1 }
+	}
+}
+
+// The bytes the table's own structures hold: its slot arrays, free list and
+// index. They grow with the most connections it held, and stay.
+listener_table_bytes :: proc(s: ^Listener) -> int {
+	per_slot := size_of(^Server_Conn) + size_of(time.Time) + size_of(Listener_Slot)
+	entries := len(s.index.current.entries) + len(s.index.old.entries)
+
+	return s.table_size * per_slot + cap(s.free) * size_of(i32) + entries * size_of(Index_Entry)
+}
+
+// Frees the table's arrays, all table_size of them.
+listener_table_free :: proc(s: ^Listener) {
+	if s.table_size == 0 {
+		return
+	}
+
+	delete(mem.slice_ptr(raw_data(s.peers), s.table_size), s.allocator)
+	delete(mem.slice_ptr(raw_data(s.touched), s.table_size), s.allocator)
+	delete(mem.slice_ptr(raw_data(s.slots), s.table_size), s.allocator)
+	s.peers, s.touched, s.slots = nil, nil, nil
+	s.table_size = 0
+}
+
+// Puts conn in slot i (listener_slot_take) and files it.
+listener_slot_fill :: proc(s: ^Listener, i: int, conn: ^Server_Conn) {
+	assert(s.peers[i] == nil)
+	s.peers[i] = conn
+	conn.index = i
+	listener_slot_update(s, i)
+}
+
+// The connection in slot i leaves the table, however it leaves: out of the
+// index, its list and its address, and the slot is free for a newcomer.
+// The caller frees the connection after.
+listener_slot_leave :: proc(s: ^Listener, i: int) {
+	if s.peers[i] == nil {
+		return
+	}
+
+	if i >= len(s.slots) {
+		s.peers[i] = nil
+		return
+	}
+
+	listener_index_forget(s, i)
+	listener_slot_unlink(s, i)
+	s.peers[i] = nil
+	append(&s.free, i32(i))
 }
 
 // The slot a newcomer may take, or -1. newcomer_validated false does not
 // displace a handshake that began less than LISTENER_EVICT_QUIET ago.
-// Nothing is freed here.
+// Nothing is freed here. Handshakes are taken from their lists' fronts (the
+// least recently touched); with none, an established connection with
+// nothing in flight, the one quiet the longest.
 listener_evict_candidate :: proc(s: ^Listener, newcomer_validated: bool = true) -> int {
-	victim := -1
-	victim_validated := false
 	now := turn_clock_wall()
 
-	for p, i in s.peers {
+	// A newcomer that did not prove its address does not displace one that
+	// began less than LISTENER_EVICT_QUIET ago. Only the front of each list
+	// is weighed: it was touched longest ago, and a handshake begins before
+	// it is touched, so when the front is that young every other handshake
+	// was touched within LISTENER_EVICT_QUIET too, and is left alone.
+	young :: proc(p: ^Server_Conn, newcomer_validated: bool, now: time.Time) -> bool {
+		return !newcomer_validated && time.diff(p.admitted_at, now) < LISTENER_EVICT_QUIET
+	}
+
+	if i := s.lists[.Unvalidated].head; i >= 0 {
 		listener_table_visit()
-		if p == nil || p.complete || p.adopted {
-			continue
-		}
 
-		validated := p.validated || p.retry.validated
-
-		// A handshake whose address is proven and that is still moving is not
-		// given up: with Retry every newcomer is proven, and each would evict
-		// the one before it. Only one that has gone quiet is.
-		if validated && time.diff(s.touched[i], now) < LISTENER_EVICT_QUIET {
-			continue
-		}
-
-		if !newcomer_validated && time.diff(p.admitted_at, now) < LISTENER_EVICT_QUIET {
-			continue
-		}
-
-		if victim < 0 ||
-		   (victim_validated && !validated) ||
-		   (victim_validated == validated && time.diff(s.touched[i], s.touched[victim]) > 0) {
-			victim = i
-			victim_validated = validated
+		if !young(s.peers[i], newcomer_validated, now) {
+			return int(i)
 		}
 	}
 
-	if victim >= 0 || !newcomer_validated {
-		return victim
-	}
-
-	for p, i in s.peers {
+	// A handshake whose address is proven and that is still moving is not
+	// given up: with Retry every newcomer is proven, and each would evict
+	// the one before it. Only one that has gone quiet is.
+	if i := s.lists[.Validated].head; i >= 0 {
 		listener_table_visit()
-		if p == nil || !p.adopted || p.dead {
-			continue
-		}
+		quiet := time.diff(s.touched[i], now) >= LISTENER_EVICT_QUIET
 
-		if s.hooks.in_flight != nil && s.hooks.in_flight(p) {
-			continue
-		}
-
-		if victim < 0 || p.request_quiet_at < s.peers[victim].request_quiet_at {
-			victim = i
+		if quiet && !young(s.peers[i], newcomer_validated, now) {
+			return int(i)
 		}
 	}
 
-	return victim
+	if !newcomer_validated {
+		return -1
+	}
+
+	// Request bytes taken in within this receive turn, before the next pass
+	// of service, make an idle connection busy: it is filed as busy here.
+	// Each move is a change of state, so the walk is paid for by the turns
+	// that made them.
+	for i := s.lists[.Idle].head; i >= 0; i = s.lists[.Idle].head {
+		listener_table_visit()
+
+		if s.hooks.in_flight == nil || !s.hooks.in_flight(s.peers[i]) {
+			return int(i)
+		}
+
+		listener_slot_update(s, int(i))
+	}
+
+	return -1
 }
 
 // Frees a slot listener_evict_candidate or listener_address_victim chose.
@@ -785,14 +1064,14 @@ listener_evict :: proc(s: ^Listener, victim: int) {
 		s.evicted += 1
 	}
 
-	listener_cid_forget(s, victim)
+	listener_slot_leave(s, victim)
+	// The slot goes to the newcomer, not to the free list.
+	assert(s.free[len(s.free) - 1] == i32(victim))
+	pop(&s.free)
 
 	if s.hooks.evict != nil {
 		s.hooks.evict(s.hooks.user, p)
 	}
-
-	s.peers[victim] = nil
-	listener_address_publish(s, victim)
 }
 
 // The Retry token key of a listener without retry: random, the listener's
@@ -871,29 +1150,8 @@ listener_listen :: proc(s: ^Listener) -> (int, bool) {
 		return 0, false
 	}
 
-	capacity := s.max_connections
+	listener_table_init(s)
 
-	if capacity == 0 {
-		capacity = LISTENER_CONNECTIONS
-	}
-
-	s.allocator = context.allocator
-	peers, pe := make([]^Server_Conn, capacity, s.allocator)
-
-	if pe != nil {
-		return 0, false
-	}
-
-	s.peers = peers
-	touched, te := make([]time.Time, capacity, s.allocator)
-
-	if te != nil {
-		delete(s.peers, s.allocator)
-		s.peers = nil
-		return 0, false
-	}
-
-	s.touched = touched
 	family := net.family_from_endpoint(s.endpoint)
 	fd, opened := listener_socket_open(family)
 
@@ -937,14 +1195,6 @@ listener_listen :: proc(s: ^Listener) -> (int, bool) {
 		}
 
 		s.inbox = inbox
-		marks, mark_error := make([]u32, len(s.peers), s.allocator)
-
-		if mark_error != nil {
-			listener_close(s)
-			return 0, false
-		}
-
-		s.address_marks = marks
 	}
 
 	s.ecn_capable = net.udp_enable_ecn(fd, family)
@@ -976,16 +1226,7 @@ listener_close :: proc(s: ^Listener) {
 		return
 	}
 
-	if s.peers != nil {
-		delete(s.peers, s.allocator)
-		s.peers = nil
-		s.cid_index = {}
-	}
-
-	if s.touched != nil {
-		delete(s.touched, s.allocator)
-		s.touched = nil
-	}
+	listener_table_destroy(s)
 
 	s.draining = false
 
@@ -997,11 +1238,6 @@ listener_close :: proc(s: ^Listener) {
 	if s.received != nil {
 		free(s.received, s.allocator)
 		s.received = nil
-	}
-
-	if s.address_marks != nil {
-		delete(s.address_marks, s.allocator)
-		s.address_marks = nil
 	}
 
 	if s.have_socket {
@@ -1192,41 +1428,12 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 		if de == .Unsupported_Version {
 			_ = version_negotiation_reply(s.socket, from, packet[:n])
 		} else if de == .None {
-			index := -1
-			owned := false
+			// A peer that owns the id but refuses the source does not end the
+			// search: another may accept it. A datagram for an id some peer
+			// owns is never a new connection, nor a stateless reset: it is
+			// dropped.
 			cid := view.invariant.destination_id
-			indexed := listener_cid_lookup(s, cid)
-
-			if indexed >= 0 {
-				p := s.peers[indexed]
-
-				if server_conn_owns(p, cid, view.kind) && (p.adopted || from == p.peer) {
-					index = indexed
-					owned = true
-				}
-			}
-
-			if index < 0 {
-				for p, i in s.peers {
-					listener_table_visit()
-					if p == nil {
-						continue
-					}
-
-					if server_conn_owns(p, cid, view.kind) {
-						// A peer that owns the id but refuses the source does not
-						// end the search: another may accept it. A datagram for an
-						// id some peer owns is never a new connection, nor a
-						// stateless reset: it is dropped.
-						owned = true
-
-						if p.adopted || from == p.peer {
-							index = i
-							break
-						}
-					}
-				}
-			}
+			index, owned := listener_route(s, cid, view.kind, from)
 
 			// A stateless reset carries a random id that may name another
 			// listener: it is matched against this listener's connections
@@ -1274,7 +1481,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 					authenticated &&
 					!at_limit &&
 					len(candidate.token) == 0 &&
-					listener_occupied(s) < min(s.retry_above, len(s.peers))
+					listener_occupied(s) < min(s.retry_above, s.capacity)
 
 				// Without retry the listener challenges with a key of its own
 				// while it is under pressure (retry_above), and checks a token it
@@ -1314,7 +1521,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 						if !at_limit && s.retry != nil {
 							unpressed =
 								s.retry_above > 0 &&
-								listener_occupied(s) < min(s.retry_above, len(s.peers))
+								listener_occupied(s) < min(s.retry_above, s.capacity)
 						} else if !at_limit {
 							unpressed = !listener_pressed(s)
 						}
@@ -1382,25 +1589,13 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 					index = address_victim
 
 					if index < 0 {
-						for p, i in s.peers {
-							listener_table_visit()
-							if p == nil {
-								index = i
-								break
-							}
-						}
+						index = listener_slot_take(s)
 					}
 
 					// A connection in its closing state gives its slot up.
-					if index < 0 {
-						for p, i in s.peers {
-							listener_table_visit()
-							if p != nil && p.dead {
-								index = i
-								evict = true
-								break
-							}
-						}
+					if index < 0 && s.lists[.Dead].head >= 0 {
+						index = int(s.lists[.Dead].head)
+						evict = true
 					}
 
 					// A full table gives up its stalest unfinished handshake.
@@ -1424,6 +1619,10 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 							s.hooks.refuse(s.hooks.user, packet[:n], from, metadata, admission)
 						}
 
+						if !evict {
+							append(&s.free, i32(index))
+						}
+
 						index = -1
 					}
 
@@ -1438,6 +1637,11 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 						}
 
 						if conn == nil {
+							// A slot taken for it goes back.
+							if !evict && index >= 0 {
+								append(&s.free, i32(index))
+							}
+
 							index = -1
 						} else {
 							if evict {
@@ -1459,8 +1663,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 								s.hooks.bound(conn)
 							}
 
-							s.peers[index] = conn
-							listener_cid_note(s, index)
+							listener_slot_fill(s, index, conn)
 
 							if s.draining {
 								refused = true
@@ -1487,10 +1690,10 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 					s.hooks.ingest(p, packet[:n])
 				}
 
-				listener_address_publish(s, index)
-
-				if listener_cid_changed(p) {
-					listener_cid_note(s, index)
+				// The datagram may have changed its class, its address and
+				// its keys (ids issued and retired, a reset token in use).
+				if s.peers[index] == p {
+					listener_slot_update(s, index, touched = true)
 				}
 
 				// CONNECTION_CLOSE with CONNECTION_REFUSED (RFC 9000 section
@@ -1527,13 +1730,22 @@ listener_observe_reset :: proc(s: ^Listener, packet: []u8) -> bool {
 		return false
 	}
 
+	// The index names the connections whose peer gave the token the
+	// datagram ends with; each checks it as before, in constant time.
 	detected := false
+	candidates: [8]u32
+	n := index_lookup(&s.index, .Reset_Token, packet[len(packet) - 16:], candidates[:])
 
-	for p in s.peers {
-		listener_table_visit()
+	for slot in candidates[:min(n, len(candidates))] {
+		p := s.peers[slot]
+
 		if p != nil && p.adopted && observe_unrouted_reset(&p.transport, packet) {
 			if s.hooks.reset_terminal != nil {
 				s.hooks.reset_terminal(p)
+			}
+
+			if s.peers[slot] == p {
+				listener_slot_update(s, int(slot))
 			}
 
 			detected = true
@@ -1553,14 +1765,14 @@ listener_reset_reply :: proc(s: ^Listener, packet: []u8, peer: net.Endpoint) {
 	inv, ie := invariant_decode(packet, SERVER_CID_LEN)
 
 	if ie == .None {
-		for p in s.peers {
-			listener_table_visit()
-			if p == nil {
-				continue
-			}
+		cid := inv.destination_id
+		candidates: [8]u32
+		n := index_lookup(&s.index, .Connection_Id, cid, candidates[:])
 
-			cid := inv.destination_id
+		for slot in candidates[:min(n, len(candidates))] {
+			p := s.peers[slot]
 
+			if p == nil { continue }
 			if p.adopted && accepts_destination_id(&p.transport, cid) { return }
 			if string(cid) == string(p.scid[:]) { return }
 		}

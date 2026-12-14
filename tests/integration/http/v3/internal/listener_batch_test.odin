@@ -213,7 +213,7 @@ batch_test_due_peer :: proc(t: ^testing.T, queued: int) {
 	_ = live_in_stream(peer, 0)
 	peer.in_streams[0].dispatched = true
 	peer.conn.user = peer
-	listener_place(listener, 0, peer)
+	listener_place(listener, peer)
 	batch_test_queue(sender, port, queued)
 
 	if queued > 0 {
@@ -352,7 +352,7 @@ h3_server_receive_batch_yields_after_failed_authenticated_setup :: proc(t: ^test
 	_ = live_in_stream(peer, 0)
 	peer.in_streams[0].dispatched = true
 	peer.conn.user = peer
-	listener_place(listener, len(listener.peers) - 1, peer)
+	listener_place(listener, peer)
 
 	for original in ([]string{"original", "another!"}) {
 		id := transmute([]u8)original
@@ -452,11 +452,13 @@ h3_server_survives_a_failed_connection_allocation :: proc(t: ^testing.T) {
 	testing.expect_value(t, listener.admitted, u64(1))
 }
 
-// Puts a Live a test built by hand into slot index of a listening listener,
-// as admission does: the slot, the listener and the ready set know it.
-listener_place :: proc(s: ^Server, index: int, p: ^Live) {
-	s.peers[index] = &p.conn
-	p.conn.index = index
+// Puts a Live a test built by hand into a slot of a listening listener, as
+// admission does: the slot, the listener and the ready set know it.
+listener_place :: proc(s: ^Server, p: ^Live) -> int {
+	index := quic.listener_slot_take(&s.ln)
+	assert(index >= 0)
 	p.server = s
+	quic.listener_slot_fill(&s.ln, index, &p.conn)
 	server_ready_enter(p)
+	return index
 }
