@@ -303,6 +303,7 @@ tls_direct_answers_a_client_key_update :: proc(t: ^testing.T) {
 	defer delete(bodies)
 	_, _ = tls_api.write(&conn, transmute([]u8)td_request("/"))
 	testing.expect(t, td_read_responses(t, &conn, 1, &bodies))
+	td_expect_direct(t, &run.s)
 	testing.expect_value(t, tls_api.application_send_key_update(&conn, .Update_Requested), nil)
 	for _ in 0 ..< 5 {
 		_, _ = tls_api.write(&conn, transmute([]u8)td_request("/"))
@@ -338,6 +339,7 @@ tls_direct_close_notify_and_idle_timeout_end_the_connection :: proc(t: ^testing.
 	}
 	_, _ = tls_api.write(&conn, transmute([]u8)td_request("/"))
 	testing.expect(t, td_read_responses(t, &conn, 1, &bodies))
+	td_expect_direct(t, &run.s)
 	td_close(&conn)
 	for i := 0; i < 200; i += 1 {
 		if _, n := td_stats(&run.s); n == 0 {
@@ -355,6 +357,7 @@ tls_direct_close_notify_and_idle_timeout_end_the_connection :: proc(t: ^testing.
 	defer td_close(&idle)
 	_, _ = tls_api.write(&idle, transmute([]u8)td_request("/"))
 	testing.expect(t, td_read_responses(t, &idle, 1, &bodies))
+	td_expect_direct(t, &run.s)
 	start := time.tick_now()
 	chunk: [64]u8
 	n, error := tls_api.read(&idle, chunk[:])
@@ -385,6 +388,7 @@ tls_direct_shutdown_ends_a_waiting_connection :: proc(t: ^testing.T) {
 	_, _ = tls_api.write(&conn, transmute([]u8)td_request("/"))
 	testing.expect(t, td_read_responses(t, &conn, 1, &bodies))
 	time.sleep(50 * time.Millisecond)
+	td_expect_direct(t, &run.s)
 	sync.lock(&run.s._mutex)
 	parked := false
 	for c in run.s._connections {
@@ -466,6 +470,7 @@ tls_direct_cancel_during_the_wait_tears_down :: proc(t: ^testing.T) {
 	_, _ = tls_api.write(&conn, transmute([]u8)td_request("/"))
 	testing.expect(t, td_read_responses(t, &conn, 1, &bodies))
 	time.sleep(50 * time.Millisecond)
+	td_expect_direct(t, &run.s)
 	start := time.tick_now()
 	shutdown(&run.r)
 	testing.expect(t, join(&run.r) == nil)
@@ -894,4 +899,11 @@ tls_direct_wait_before_any_read_takes_the_asynchronous_path :: proc(t: ^testing.
 	shutdown(&r)
 	testing.expect(t, join(&r) == nil)
 	testing.expect(t, destroy(&r) == nil)
+}
+
+// The connections take the direct path before the event a test is about:
+// what follows happens to a Stream on it.
+td_expect_direct :: proc(t: ^testing.T, s: ^Server, location := #caller_location) {
+	stats, _ := td_stats(s)
+	testing.expectf(t, stats.direct_reads > 0 && stats.direct_writes > 0, "the direct path served: %d reads, %d writes", stats.direct_reads, stats.direct_writes, loc = location)
 }
