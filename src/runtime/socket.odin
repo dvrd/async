@@ -337,6 +337,11 @@ socket_wait :: proc(
 
 	now := operation_now(r) if deadline.at > 0 else 0
 	interrupt := false
+
+	if direction == .Read && _current_task != nil && _current_task.read_dry == u32(socket._token) {
+		_current_task.read_dry = 0
+	}
+
 	sync.lock(&rx.mu)
 	settle_read_locked(rx)
 	slot, _, err := lookup_socket_locked(socket)
@@ -370,6 +375,19 @@ socket_wait :: proc(
 // short read takes the lock once, in operation_socket.
 read_emptied :: proc(socket: Socket) {
 	_current_task.read_emptied = u32(socket._token)
+}
+
+// Whether the running task's last read of socket found it empty (shorter
+// than its buffer, or nothing) and the task has not waited for its input
+// since: a read now would most likely find nothing, and the caller can wait
+// for readiness instead, without the read's lock. A hint, read without a
+// lock or a system call. Input that came since the read is not lost: the
+// wait that follows reports it at once, and the wait ends the hint, so the
+// retry reads.
+read_would_block :: proc(socket: Socket) -> bool {
+	task := _current_task
+
+	return task != nil && task.read_dry != 0 && task.read_dry == u32(socket._token)
 }
 
 // Under the reactor's lock, in a socket call of the running task: applies its
@@ -511,6 +529,9 @@ read :: proc(socket: Socket, dst: []byte, deadline: Deadline = {}) -> (int, Erro
 
 		if n < len(dst) {
 			read_emptied(socket)
+			_current_task.read_dry = u32(socket._token)
+		} else if _current_task.read_dry == u32(socket._token) {
+			_current_task.read_dry = 0
 		}
 
 		return n, {}
@@ -1367,6 +1388,11 @@ wait_directions :: proc(
 	}
 
 	now := operation_now(r) if deadline.epoch != 0 else 0
+
+	if read && _current_task != nil && _current_task.read_dry == u32(socket._token) {
+		_current_task.read_dry = 0
+	}
+
 	sync.lock(&rx.mu)
 	settle_read_locked(rx)
 	// A cancelled task may wait with a deadline: its teardown waits, bounded,

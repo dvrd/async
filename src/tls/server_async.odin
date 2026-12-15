@@ -102,7 +102,32 @@ Server_Async_Try_Read :: struct {
 		done_user: rawptr,
 	) -> net.Network_Error,
 	cancel: proc(user: rawptr),
+	// Optional: true when the transport knows a read would find nothing now
+	// (its last read emptied it and nothing was read since), without a
+	// system call or a lock. A direct read (server_async_read_direct) then
+	// takes no record buffer. A wrong true only delays a read until the
+	// caller's wait for readiness, which reports what came.
+	empty:  proc(user: rawptr) -> bool,
 	user:   rawptr,
+}
+
+// The outcome of a direct read or write (server_async_read_direct,
+// server_async_write_direct).
+Server_Async_Direct :: enum {
+	// Plaintext was read, or the write's plaintext was accepted: sealed and
+	// sent, or left to the connection to send.
+	Done,
+	// Nothing to read now: wait for the transport's readiness, then call
+	// again.
+	Would_Block,
+	// The peer sent close_notify: the read side ended.
+	End,
+	// The connection failed (the returned error); its next drive sends what
+	// the failure calls for, as for any failure.
+	Failed,
+	// The direct path does not apply now: use the asynchronous operations.
+	// The connection queued whatever work it needs.
+	Fallback,
 }
 
 Server_Async_Try_Read_Result :: enum {
@@ -144,6 +169,9 @@ Server_Async_Stats :: struct {
 	read_records, written_records, received_key_updates, sent_key_updates: int,
 	// The writes submitted to the transport: a batch of records is one.
 	writes:                                                                int,
+	// Records read and written by direct calls, and pumps that ran during
+	// one and were put off until it returned (server_async_pump).
+	direct_reads, direct_writes, direct_deferred_pumps:                    int,
 	engine: Server_Handshake_Stats, // Subset of owned bytes, not additional bytes.
 }
 
@@ -193,6 +221,9 @@ Server_Async_Conn :: struct {
 	_queued, _closing, _transport_closing, _transport_closed, _cleaned: bool,
 	// Set by abandon: nothing is scheduled, submitted or called back any more.
 	_abandoned:                                  bool,
+	// A direct read or write is running (server_async_read_direct): a pump
+	// that runs meanwhile touches nothing and runs again after it.
+	_direct:                                     bool,
 	_notify_allowed, _notify_sent, _peer_closed: bool,
 	_fatal_alert_allowed, _fatal_alert_sent:     bool,
 	_fatal_alert:                                u8,
@@ -914,6 +945,15 @@ server_async_pump :: proc(data: rawptr) {
 		return
 	}
 
+	if s._direct {
+		// Only a callback of the direct call itself can run a pump now (the
+		// connection's task runs one callback at a time): it waits for the
+		// call to end, which leaves the connection consistent.
+		s._stats.direct_deferred_pumps += 1
+		server_async_queue(s)
+		return
+	}
+
 	if s._tx_done {
 		s._tx_done = false
 		server_async_send_process(s)
@@ -1528,14 +1568,11 @@ server_async_receive_error :: proc(s: ^Server_Async_Conn) -> bool {
 	return true
 }
 
-server_async_receive_record :: proc(
-	s: ^Server_Async_Conn,
-	deadline: time.Time,
-) -> (Record_Header, bool) {
-	if s._rx.pending || s._rx_waiting {
-		return {}, false
-	}
-
+// The record framing of the octets already read: moves the next header out
+// of the record buffer, checks it, takes the record buffer for its body, and
+// reports whether a whole record is held (ready). framed is false when the
+// header failed the connection.
+server_async_frame :: proc(s: ^Server_Async_Conn) -> (ready: bool, framed: bool) {
 	if s._rx_header_used < 5 && s._rx_used > s._rx_header_used {
 		// The next record's header, among the octets the last read took.
 		n := copy(s._rx_header[s._rx_header_used:], s._rx_wire[s._rx_header_used:s._rx_used])
@@ -1555,7 +1592,7 @@ server_async_receive_record :: proc(
 			}
 
 			server_async_fail(s, net.Connection_Error.Protocol_Failed, e)
-			return {}, false
+			return false, false
 		}
 
 		// legacy_record_version is not checked: RFC 8446 section 5.1 says it
@@ -1565,12 +1602,12 @@ server_async_receive_record :: proc(
 			if !s._read_keys &&
 			   !(s._phase == .Handshaking && s._early_skip && server_retry_active(&s._engine)) {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, .No_Read_Keys)
-				return {}, false
+				return false, false
 			}
 
 			if int(h.length) > MAX_CIPHERTEXT_SIZE {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Ciphertext_Oversized)
-				return {}, false
+				return false, false
 			}
 
 			// Too short for the tag and the content type: it cannot decrypt,
@@ -1578,18 +1615,18 @@ server_async_receive_record :: proc(
 			// skipped as early data either.
 			if int(h.length) < GCM_TAG_SIZE + 1 {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Ciphertext_Too_Short)
-				return {}, false
+				return false, false
 			}
 
 		} else {
 			if error := record_header_validate_plaintext(h); error != nil {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, error)
-				return {}, false
+				return false, false
 			}
 		}
 
 		if !server_async_record_take(s, &s._rx_wire, SERVER_ASYNC_RECORD_BYTES) {
-			return {}, false
+			return false, false
 		}
 
 		copy(s._rx_wire, s._rx_header[:])
@@ -1598,13 +1635,31 @@ server_async_receive_record :: proc(
 	}
 
 	if s._rx_expected != 0 && s._rx_used >= s._rx_expected {
-		h, _ := record_header_decode(s._rx_header)
 		// Complete authenticated records win transient cancellation/deadline
 		// races. Other trailing transport errors stay visible at the next read.
 		if network_error_is(s._rx_error, net.TCP_Recv_Error.Timeout) ||
 		   network_error_is(s._rx_error, net.Connection_Error.Cancelled) {
 			s._rx_error = nil
 		}
+
+		return true, true
+	}
+
+	return false, true
+}
+
+server_async_receive_record :: proc(
+	s: ^Server_Async_Conn,
+	deadline: time.Time,
+) -> (Record_Header, bool) {
+	if s._rx.pending || s._rx_waiting {
+		return {}, false
+	}
+
+	if ready, framed := server_async_frame(s); !framed {
+		return {}, false
+	} else if ready {
+		h, _ := record_header_decode(s._rx_header)
 
 		return h, true
 	}
@@ -2165,12 +2220,56 @@ server_async_read_waits :: proc(s: ^Server_Async_Conn) -> bool {
 // processes it: application data is kept for reads (_plain_at, _plain_size),
 // a post-handshake message, close_notify or user_canceled is handled, and
 // anything else fails the connection. False when the connection failed.
-server_async_record_process :: proc(s: ^Server_Async_Conn) -> (delivered: int, ok: bool) {
+//
+// into, when it has room for the record's inner plaintext, is where the
+// record is opened instead of _rx_plain: delivered is the application data
+// it holds then. Nothing unauthenticated or not application data is left in
+// it: the inner range is zeroed when the open fails and after any other
+// content type.
+server_async_record_process :: proc(
+	s: ^Server_Async_Conn,
+	into: []u8 = nil,
+) -> (
+	delivered: int,
+	ok: bool,
+) {
 	header, _ := record_header_decode(s._rx_header)
 
 	if header.content_type != .Application_Data {
 		server_async_fail(s, net.Connection_Error.Protocol_Failed, .Unexpected_Outer_Content_Type)
 		return 0, false
+	}
+
+	inner := s._rx_expected - RECORD_HEADER_SIZE - GCM_TAG_SIZE
+	direct := into != nil && inner > 0 && len(into) >= inner
+
+	if direct {
+		kind, body, e := engine_record_open(
+			&server_async_keys(s).read,
+			into[:inner],
+			s._rx_wire[:s._rx_expected],
+		)
+
+		if e != nil {
+			crypto.zero_explicit(raw_data(into), inner)
+			server_async_fail(s, net.Connection_Error.Protocol_Failed, e)
+			return 0, false
+		}
+
+		if kind == .Application_Data {
+			// The content type octet and any padding past the body.
+			crypto.zero_explicit(raw_data(into[len(body):]), inner - len(body))
+			delivered = len(body)
+			if delivered > 0 {
+				s._non_application_records = 0
+				server_async_record_consumed(s, release = true)
+				return delivered, true
+			}
+		}
+
+		ok = server_async_record_kind(s, kind, body, false)
+		crypto.zero_explicit(raw_data(into), inner)
+		return 0, ok
 	}
 
 	kind, body, opened := server_async_open(s)
@@ -2179,21 +2278,32 @@ server_async_record_process :: proc(s: ^Server_Async_Conn) -> (delivered: int, o
 		return 0, false
 	}
 
+	return 0, server_async_record_kind(s, kind, body, true)
+}
+
+// What server_async_record_process does with an opened record of kind;
+// keep_data: application data stays in _rx_plain for reads.
+server_async_record_kind :: proc(
+	s: ^Server_Async_Conn,
+	kind: TLS_Content_Type,
+	body: []u8,
+	keep_data: bool,
+) -> bool {
 	if s._post_used > 0 && kind != .Handshake {
 		server_async_fail(s, net.Connection_Error.Protocol_Failed, .Invalid_Post_Handshake)
-		return 0, false
+		return false
 	}
 
 	keep := false
 	#partial switch kind {
 	case .Application_Data:
-		if len(body) > 0 {
+		if keep_data && len(body) > 0 {
 			s._plain_at, s._plain_size = 0, len(body)
 			keep = true
 		}
 	case .Handshake:
 		if !server_async_post_handshake(s, body) {
-			return 0, false
+			return false
 		}
 	case .Alert:
 		if body[1] == 0 {
@@ -2209,11 +2319,11 @@ server_async_record_process :: proc(s: ^Server_Async_Conn) -> (delivered: int, o
 				net.Connection_Error.Protocol_Failed,
 				peer_alert_error(body[0], body[1]),
 			)
-			return 0, false
+			return false
 		}
 	case:
 		server_async_fail(s, net.Connection_Error.Protocol_Failed, .Unexpected_Content_Type)
-		return 0, false
+		return false
 	}
 
 	// An established connection holds a record buffer only while it uses it:
@@ -2224,11 +2334,183 @@ server_async_record_process :: proc(s: ^Server_Async_Conn) -> (delivered: int, o
 		s._non_application_records += 1
 		if s._non_application_records > MAX_NON_APPLICATION_RECORDS {
 			server_async_fail(s, net.Connection_Error.Protocol_Failed, .Limit_Exceeded)
-			return 0, false
+			return false
 		}
 	}
 
-	return 0, true
+	return true
+}
+
+// Whether the connection can be read (write false) or written (write true)
+// directly now: established, nothing of its own in progress or queued (no
+// operation, no send in flight, no pump queued, no KeyUpdate to send, no
+// read or readability wait of its own), not failed, and not inside another
+// direct call. The direct calls check it themselves; a caller asks it to
+// choose its path before it waits.
+server_async_direct_ready :: proc(s: ^Server_Async_Conn, write: bool) -> bool {
+	return(
+		server_async_valid(s) &&
+		!s._abandoned &&
+		!s._direct &&
+		s._phase == .Established &&
+		s._read_op == nil &&
+		s._write_op == nil &&
+		s._handshake_op == nil &&
+		s._close_op == nil &&
+		!s._closing &&
+		!s._transport_closed &&
+		s._failure == nil &&
+		!(write && s._write_failure != nil) &&
+		!s._tx.pending &&
+		!s._tx_done &&
+		!s._queued &&
+		!s._key_update_pending &&
+		!s._rx.pending &&
+		!s._rx_waiting &&
+		s._config.try_read.read != nil
+	)
+}
+
+// Whether a direct read would find something without the transport:
+// plaintext already opened, a whole record already read, or the peer's end.
+// A caller about to wait for the transport's readiness asks this first, so
+// records read ahead are never left waiting for a readiness that already
+// came.
+server_async_direct_pending :: proc(s: ^Server_Async_Conn) -> bool {
+	return(
+		s._plain_at < s._plain_size ||
+		s._peer_closed ||
+		server_async_ahead_complete(s) ||
+		s._rx_expected != 0 && s._rx_used >= s._rx_expected
+	)
+}
+
+// Reads plaintext into dst without an operation: the plaintext already
+// opened, else the records already read, else what the transport holds now
+// (Server_Async_Try_Read), opening one record straight into dst when it has
+// room. Only while server_async_direct_ready(s, false); .Fallback otherwise,
+// and when a record calls for work of the asynchronous path (a KeyUpdate to
+// send, the peer's key at its bound): the connection then queued that work.
+server_async_read_direct :: proc(
+	s: ^Server_Async_Conn,
+	dst: []u8,
+) -> (
+	int,
+	Server_Async_Direct,
+	net.Network_Error,
+) {
+	if len(dst) == 0 || !server_async_direct_ready(s, false) {
+		return 0, .Fallback, nil
+	}
+
+	s._direct = true
+	defer s._direct = false
+
+	for {
+		if s._plain_at < s._plain_size {
+			n := copy(dst, s._rx_plain[s._plain_at:s._plain_size])
+			s._plain_at += n
+			if s._plain_at == s._plain_size {
+				server_async_plain_consumed(s, release = true)
+			}
+
+			s._non_application_records = 0
+			return n, .Done, nil
+		}
+
+		if s._peer_closed {
+			return 0, .End, nil
+		}
+
+		keys := server_async_keys(s)
+
+		if !s._peer_rekey_requested &&
+		   keys.read.initialized &&
+		   keys.read.seq >= record_protection_limit(&keys.read) &&
+		   record_protection_can_rekey(&keys.read) {
+			// The asynchronous drive asks the peer to update its key.
+			server_async_queue(s)
+			return 0, .Fallback, nil
+		}
+
+		ready, framed := server_async_frame(s)
+
+		if !framed {
+			return 0, .Failed, s._failure
+		}
+
+		if !ready {
+			outcome := Server_Async_Try_Outcome.Wait
+			empty := s._config.try_read.empty
+
+			if empty == nil || !empty(s._config.try_read.user) {
+				outcome = server_async_read_more(s)
+			}
+
+			switch outcome {
+			case .Read:
+				continue
+			case .Wait:
+				return 0, .Would_Block, nil
+			case .Fallback:
+				return 0, .Fallback, nil
+			case .Ended:
+				if s._failure != nil {
+					return 0, .Failed, s._failure
+				}
+
+				return 0, .Fallback, nil
+			}
+		}
+
+		delivered, ok := server_async_record_process(s, dst)
+		s._stats.direct_reads += 1
+
+		if !ok {
+			return 0, .Failed, s._failure
+		}
+
+		if delivered > 0 {
+			return delivered, .Done, nil
+		}
+
+		if s._key_update_pending {
+			// A KeyUpdate that asks for ours: the asynchronous drive sends it.
+			server_async_queue(s)
+			return 0, .Fallback, nil
+		}
+	}
+}
+
+// Reads what the transport holds now into the record buffer, after the
+// octets already held: .Read (some came), .Wait (none now), .Fallback (the
+// transport cannot read here), or .Ended (the read failed or the peer ended:
+// server_async_receive_error handled it).
+server_async_read_more :: proc(s: ^Server_Async_Conn) -> Server_Async_Try_Outcome {
+	if len(s._rx_wire) == 0 {
+		return server_async_try_record(s)
+	}
+
+	try_read := s._config.try_read
+	n, result, e := try_read.read(try_read.user, s._rx_wire[s._rx_used:])
+
+	switch result {
+	case .Read:
+		assert(n > 0 && n <= len(s._rx_wire) - s._rx_used)
+		s._rx_used += n
+		return .Read
+	case .Would_Block:
+		return .Wait
+	case .Unavailable:
+		return .Fallback
+	case .End:
+		s._rx_error = net.Connection_Error.Peer_Closed
+	case .Failed:
+		s._rx_error = e if e != nil else net.Connection_Error.Protocol_Failed
+	}
+
+	server_async_receive_error(s)
+	return .Ended
 }
 
 server_async_application_drive :: proc(s: ^Server_Async_Conn) {

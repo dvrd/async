@@ -2930,6 +2930,7 @@ internal	TLS_Try_Read	target	struct
 internal	TLS_Try_Read.read	field	proc(user: rawptr, dst: []u8) -> (int, Server_Async_Try_Read_Result, net.Network_Error)
 internal	TLS_Try_Read.wait	field	proc(user: rawptr, deadline: time.Tick, done: proc(done_user: rawptr, error: net.Network_Error), done_user: rawptr) -> net.Network_Error
 internal	TLS_Try_Read.cancel	field	proc(user: rawptr)
+internal	TLS_Try_Read.empty	field	proc(user: rawptr) -> bool
 internal	TLS_Try_Read.user	field	rawptr
 internal	TLS_Try_Read_Result	alias	tls_api.Server_Async_Try_Read_Result
 internal	TLS_Try_Read_Result	target	enum
@@ -2947,6 +2948,7 @@ internal	Task.affinity_worker	field	u32
 internal	Task.owner	field	^Scheduler
 internal	Task.runtime	field	^Runtime
 internal	Task.cancel_requested	field	bool
+internal	Task.read_dry	field	u32
 internal	Task.io_head	field	int
 internal	Task.io_waiting	field	u32
 internal	Task.timer_active	field	bool

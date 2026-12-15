@@ -984,6 +984,11 @@ Task :: struct {
 	owner:                      ^Scheduler,
 	runtime:                    ^Runtime,
 	cancel_requested:           bool,
+	// Owned by the running task, no lock: the slot (index plus one) of the
+	// stream socket its last read found short, until the task waits for that
+	// socket's input, a read fills its buffer or the slot closes
+	// (read_would_block). In the padding after cancel_requested.
+	read_dry:                   u32,
 	io_head:                    int,
 	// Under the reactor's lock, read without it by reactor_prepare_task: how
 	// many of the task's slots wait (Waiter.waiting), and whether its timer is.

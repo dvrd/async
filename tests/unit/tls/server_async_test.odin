@@ -43,6 +43,11 @@ TCP_Test_Stream :: struct {
 	wait_user:                       rawptr,
 	wait_error:                      net.Network_Error,
 	arrive_on_block:                 [dynamic]u8,
+	// The shim's empty hint (Server_Async_Try_Read.empty), and a connection
+	// whose pump the next try_read runs, as a callback inside a direct call
+	// could.
+	empty_hint:                      bool,
+	pump_on_try:                     ^Server_Async_Conn,
 	// The server's certificates, which the connection borrows.
 	certificates:                    [1]^Certificate,
 }
@@ -248,6 +253,10 @@ tcp_test_try_read :: proc(
 ) -> (int, Server_Async_Try_Read_Result, net.Network_Error) {
 	s := cast(^TCP_Test_Stream)user
 	s.try_calls += 1
+	if conn := s.pump_on_try; conn != nil {
+		s.pump_on_try = nil
+		server_async_pump(conn)
+	}
 	if s.input_at < len(s.input) {
 		n := min(len(dst), len(s.input) - s.input_at)
 		if s.fragment > 0 {
@@ -300,9 +309,14 @@ tcp_test_try_config :: proc(stream: ^TCP_Test_Stream) -> Server_Async_Config {
 			read = tcp_test_try_read,
 			wait = tcp_test_wait_readable,
 			cancel = tcp_test_cancel_readable,
+			empty = tcp_test_empty,
 			user = stream,
 		},
 	}
+}
+
+tcp_test_empty :: proc(user: rawptr) -> bool {
+	return (cast(^TCP_Test_Stream)user).empty_hint
 }
 
 tcp_test_run :: proc(s: ^TCP_Test_Stream) {
@@ -3021,5 +3035,194 @@ server_async_read_buffer_clear_stops_the_takes :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.count, 0)
 	testing.expect_value(t, r.error, nil)
 	testing.expect_value(t, shim.takes, 0)
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+// A direct read opens a record straight into the caller's buffer, makes no
+// operation and leaves no plaintext buffer held.
+@(test)
+server_async_read_direct_opens_into_the_callers_buffer :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store, config = tcp_test_try_config(&stream))
+	tcp_test_record(&stream, &peer, .Application_Data, transmute([]u8)string("GET / HTTP/1.1"))
+	reads := stream.reads
+	buffer: [64]u8
+	n, outcome, e := server_async_read_direct(&s, buffer[:])
+	testing.expect_value(t, outcome, Server_Async_Direct.Done)
+	testing.expect_value(t, e, nil)
+	testing.expect_value(t, string(buffer[:n]), "GET / HTTP/1.1")
+	testing.expect_value(t, stream.reads, reads)
+	testing.expect_value(t, len(s._rx_plain), 0)
+	testing.expect_value(t, len(s._rx_wire), 0)
+	testing.expect_value(t, s._stats.direct_reads, 1)
+	testing.expect(t, buffer[n] == 0, "the content type octet is not left behind")
+
+	stream.empty_hint = true
+	n, outcome, e = server_async_read_direct(&s, buffer[:])
+	testing.expect_value(t, outcome, Server_Async_Direct.Would_Block)
+	testing.expect_value(t, len(s._rx_wire), 0)
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+// Records that came together are all read before the transport, and a
+// buffer too small for a record gets it in parts, the rest kept.
+@(test)
+server_async_read_direct_reads_ahead_and_in_parts :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store, config = tcp_test_try_config(&stream))
+	tcp_test_record(&stream, &peer, .Application_Data, transmute([]u8)string("abc"))
+	tcp_test_record(&stream, &peer, .Application_Data, transmute([]u8)string("defg"))
+	small: [2]u8
+	n, outcome, _ := server_async_read_direct(&s, small[:])
+	testing.expect_value(t, outcome, Server_Async_Direct.Done)
+	testing.expect_value(t, string(small[:n]), "ab")
+	testing.expect(t, server_async_direct_pending(&s), "the rest and the next record are held")
+	tries := stream.try_calls
+	// The transport has nothing more; the hint says so too.
+	stream.empty_hint = true
+	n, outcome, _ = server_async_read_direct(&s, small[:])
+	testing.expect_value(t, string(small[:n]), "c")
+	big: [16]u8
+	n, outcome, _ = server_async_read_direct(&s, big[:])
+	testing.expect_value(t, outcome, Server_Async_Direct.Done)
+	testing.expect_value(t, string(big[:n]), "defg")
+	testing.expect_value(t, stream.try_calls, tries)
+	testing.expect(t, !server_async_direct_pending(&s))
+	n, outcome, _ = server_async_read_direct(&s, big[:])
+	testing.expect_value(t, outcome, Server_Async_Direct.Would_Block)
+
+	// A record that comes in two reads is read whole across them.
+	stream.empty_hint = false
+	stream.fragment = 7
+	tcp_test_record(&stream, &peer, .Application_Data, transmute([]u8)string("split record"))
+	n, outcome, _ = server_async_read_direct(&s, big[:])
+	testing.expect_value(t, outcome, Server_Async_Direct.Done)
+	testing.expect_value(t, string(big[:n]), "split record")
+	stream.fragment = 0
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+// close_notify ends the read side; a record whose tag fails leaves nothing
+// of its plaintext in the caller's buffer and fails the connection.
+@(test)
+server_async_read_direct_end_and_bad_tag :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	for mode in 0 ..< 2 {
+		stream: TCP_Test_Stream
+		defer tcp_test_destroy(&stream)
+		a := TCP_Test_Audit {
+			backing = context.allocator,
+		}
+		s: Server_Async_Conn
+		peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store, config = tcp_test_try_config(&stream))
+		buffer: [64]u8
+		for &b in buffer {
+			b = 0xAA
+		}
+
+		if mode == 0 {
+			tcp_test_record(&stream, &peer, .Alert, []u8{1, 0})
+			n, outcome, _ := server_async_read_direct(&s, buffer[:])
+			testing.expect_value(t, n, 0)
+			testing.expect_value(t, outcome, Server_Async_Direct.End)
+		} else {
+			tcp_test_record(&stream, &peer, .Application_Data, transmute([]u8)string("secret plaintext"))
+			stream.input[len(stream.input) - 1] ~= 1
+			n, outcome, e := server_async_read_direct(&s, buffer[:])
+			testing.expect_value(t, n, 0)
+			testing.expect_value(t, outcome, Server_Async_Direct.Failed)
+			testing.expect(t, e != nil)
+			inner := len("secret plaintext") + 1
+			for b, i in buffer {
+				if i < inner {
+					testing.expectf(t, b == 0, "octet %d of the failed record is %x, not zero", i, b)
+				} else {
+					testing.expectf(t, b == 0xAA, "octet %d past the record changed", i)
+				}
+			}
+			// The failure's alert goes out on the next pump.
+			tcp_test_run(&stream)
+			testing.expect(t, len(stream.output) > 0, "the alert was sent")
+		}
+
+		tcp_test_close(t, &s, &stream, &a)
+	}
+}
+
+// A KeyUpdate that asks for ours is left to the asynchronous drive, which
+// answers it; a connection with an operation in flight is not read directly.
+@(test)
+server_async_read_direct_falls_back :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store, config = tcp_test_try_config(&stream))
+	tcp_test_record(&stream, &peer, .Handshake, []u8{24, 0, 0, 1, 1})
+	buffer: [64]u8
+	n, outcome, _ := server_async_read_direct(&s, buffer[:])
+	testing.expect_value(t, n, 0)
+	testing.expect_value(t, outcome, Server_Async_Direct.Fallback)
+	testing.expect(t, s._queued, "the drive is queued to answer")
+	sent := len(stream.output)
+	tcp_test_run(&stream)
+	testing.expect(t, len(stream.output) > sent, "the asynchronous drive sent our KeyUpdate")
+	testing.expect_value(t, s._stats.sent_key_updates, 1)
+
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	n, outcome, _ = server_async_read_direct(&s, buffer[:])
+	testing.expect_value(t, outcome, Server_Async_Direct.Fallback)
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+// A pump that runs inside a direct call (from one of the call's own
+// callbacks) touches nothing: it runs again after the call, and the call's
+// record and sequence numbers are intact.
+@(test)
+server_async_read_direct_holds_off_a_pump_inside_it :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store, config = tcp_test_try_config(&stream))
+	tcp_test_record(&stream, &peer, .Application_Data, transmute([]u8)string("first"))
+	stream.pump_on_try = &s
+	buffer: [64]u8
+	n, outcome, _ := server_async_read_direct(&s, buffer[:])
+	testing.expect_value(t, outcome, Server_Async_Direct.Done)
+	testing.expect_value(t, string(buffer[:n]), "first")
+	testing.expect_value(t, s._stats.direct_deferred_pumps, 1)
+	testing.expect(t, s._queued, "the pump runs again after the call")
+	tcp_test_run(&stream)
+	testing.expect(t, !s._queued)
+	tcp_test_record(&stream, &peer, .Application_Data, transmute([]u8)string("second"))
+	n, outcome, _ = server_async_read_direct(&s, buffer[:])
+	testing.expect_value(t, outcome, Server_Async_Direct.Done)
+	testing.expect_value(t, string(buffer[:n]), "second")
 	tcp_test_close(t, &s, &stream, &a)
 }

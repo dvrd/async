@@ -1288,3 +1288,94 @@ a_clock_read_overdue_for_a_poll_publishes_the_input_first :: proc(t: ^testing.T)
 	testing.expect_value(t, n.second, nil)
 	testing.expect_value(t, string(n.got[:n.count]), "hello")
 }
+
+Dry_Node :: struct {
+	task:                     Task,
+	socket:                   Socket,
+	calls:                    int,
+	count:                    int,
+	got:                      [8]u8,
+	first, written, waited:   Error,
+	after_read, after_write:  bool,
+	after_wait, after_resume: bool,
+	after_full:               bool,
+	swapped_out:              bool,
+	completed:                sync.Sema,
+}
+
+dry_resume :: proc(data: rawptr) -> Resume_Result {
+	n := cast(^Dry_Node)data
+	n.calls += 1
+
+	if n.calls == 1 {
+		n.count, n.first = read(n.socket, n.got[:])
+		n.after_read = read_would_block(n.socket)
+		_, n.written = write(n.socket, transmute([]u8)string("x"))
+		n.after_write = read_would_block(n.socket)
+		n.waited = wait_stream(n.socket, true, false)
+		n.after_wait = read_would_block(n.socket)
+		intrinsics.atomic_store(&n.swapped_out, true)
+		return .Waiting
+	}
+
+	n.after_resume = read_would_block(n.socket)
+	n.count, n.first = read(n.socket, n.got[:])
+	n.after_full = read_would_block(n.socket)
+
+	return .Done
+}
+
+// read_would_block holds from a read that found the socket short until the
+// task waits for its input: a write in between keeps it, the wait ends it
+// (the wait reports what came), and a read that fills its buffer does not
+// set it.
+@(test)
+read_would_block_lasts_from_a_short_read_to_the_next_wait :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	n := Dry_Node{}
+	n.task = {
+		data = &n,
+		resume = dry_resume,
+		on_done = proc(data: rawptr) {
+			sync.post(&(cast(^Dry_Node)data).completed)
+		},
+	}
+	client, peer := probe_pair()
+	defer net.close(client)
+	_, cause := net.send_tcp(client, transmute([]u8)string("hi"))
+	assert(cause == nil)
+	for {
+		state, _ := socket_probe_once(peer)
+		if state == .Data {
+			break
+		}
+		time.sleep(time.Millisecond)
+	}
+	assert(register(&r, &n.task) == nil)
+	socket, error := adopt(&r, &n.task, peer)
+	assert(error == nil)
+	n.socket = socket
+	assert(wake(&r, &n.task) && start(&r) == nil)
+
+	for !intrinsics.atomic_load(&n.swapped_out) {
+		time.sleep(time.Millisecond)
+	}
+
+	testing.expect_value(t, n.first, nil)
+	testing.expect(t, n.after_read, "a short read sets the hint")
+	testing.expect_value(t, n.written, nil)
+	testing.expect(t, n.after_write, "a write keeps it")
+	testing.expect_value(t, n.waited, General_Error.Pending)
+	testing.expect(t, !n.after_wait, "the wait for input ends it")
+
+	_, cause = net.send_tcp(client, transmute([]u8)string("12345678"))
+	testing.expect_value(t, cause, nil)
+	testing.expect(t, sync.sema_wait_with_timeout(&n.completed, 10 * time.Second), "never woke")
+	testing.expect(t, !n.after_resume)
+	testing.expect_value(t, n.first, nil)
+	testing.expect_value(t, n.count, 8)
+	testing.expect(t, !n.after_full, "a read that fills its buffer does not set it")
+}

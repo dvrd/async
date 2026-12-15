@@ -253,6 +253,7 @@ _scheduler_register_locked :: proc(
 	task.timer_active = false
 	task.timer_heap_index = 0
 	task.read_emptied = 0
+	task.read_dry = 0
 	s.registered += 1
 	w.registered += 1
 
