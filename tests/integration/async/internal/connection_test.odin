@@ -767,6 +767,11 @@ Readable_Probe :: struct {
 	take, took:    bool,
 	// The drives the task's on_cancel made before the wait ended.
 	cancel_drives: int,
+	// With write: set by the test once the peer read the whole write. The
+	// probe never reads the peer's octet, and on Linux a close with unread
+	// input resets the connection and drops what the send buffer still
+	// holds, so the probe closes only after that.
+	drained:       bool,
 	finished:      sync.Sema,
 }
 
@@ -812,7 +817,7 @@ readable_probe_resume :: proc(p: rawptr) -> rt.Resume_Result {
 		s.took = true
 		return connection_suspend(&s.backend)
 	}
-	if s.readable && (!s.write || s.write_done) && !s.closing {
+	if readable_probe_may_close(s) {
 		s.closing = true
 		assert(net.async_close(connection_stream(&s.backend), &s.close_op) == nil)
 	}
@@ -820,11 +825,19 @@ readable_probe_resume :: proc(p: rawptr) -> rt.Resume_Result {
 	if s.closed {
 		return .Done
 	}
-	if s.readable && (!s.write || s.write_done) && !s.closing {
+	if readable_probe_may_close(s) {
 		return .Yield
 	}
 
 	return result
+}
+
+readable_probe_may_close :: proc(s: ^Readable_Probe) -> bool {
+	if !s.readable || s.closing {
+		return false
+	}
+
+	return !s.write || (s.write_done && sync.atomic_load(&s.drained))
 }
 
 readable_fixture :: proc(f: ^Linger_Fixture, s: ^Readable_Probe) {
@@ -894,6 +907,8 @@ a_readable_wait_wakes_on_input_while_a_write_is_held_back :: proc(t: ^testing.T)
 		received += n
 	}
 	testing.expect_value(t, received, READABLE_HELD_BYTES)
+	sync.atomic_store(&s.drained, true)
+	testing.expect(t, rt.wake(&f.r, &s.task), "the probe was woken to close")
 	testing.expect(t, sync.sema_wait_with_timeout(&s.finished, 10 * time.Second), "the probe finished")
 	linger_fixture_end(t, f)
 }
