@@ -517,3 +517,46 @@ index_stops_in_a_full_tail_of_a_move :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// A rehash of a table past a quarter load moves to one twice as large, so
+// the new table stays under half load while the move runs: every operation
+// takes at most INDEX_MIGRATE_STEP old positions. Before, a same-size
+// rehash of a table near half load reached half load before the move
+// ended, and the next insertion finished the move at once.
+@(test)
+index_rehash_stays_incremental_near_half_load :: proc(t: ^testing.T) {
+	ix: Listener_Index
+	index_init(&ix, context.allocator)
+	defer index_destroy(&ix)
+	assert(index_grow(&ix, 1024))
+	known := [16]u8{0 = 3, 15 = 4}
+	ix.current.key = known
+	key: [8]u8
+
+	// Near half load, under the key the test knows.
+	for i := u64(1 << 40); ix.current.count < 400; i += 1 {
+		(^u64)(&key[0])^ = i
+		_ = index_insert(&ix, .Connection_Id, key[:], u32(i))
+	}
+
+	// A run the known key makes long.
+	for i := u64(0); ix.old.entries == nil; i += 1 {
+		(^u64)(&key[0])^ = i
+
+		if index_hash(&ix.current, .Connection_Id, key[:]) & 1023 == 0 {
+			_ = index_insert(&ix, .Connection_Id, key[:], u32(i))
+		}
+	}
+
+	testing.expect_value(t, len(ix.current.entries), 2048)
+
+	for i := u64(1 << 41); ix.old.entries != nil; i += 1 {
+		left := len(ix.old.entries) - ix.cursor
+		(^u64)(&key[0])^ = i
+		testing.expect_value(t, index_insert(&ix, .Connection_Id, key[:], u32(i)), Index_Error.None)
+
+		if ix.old.entries == nil {
+			testing.expectf(t, left <= INDEX_MIGRATE_STEP, "one insertion ended a move with %d positions left", left)
+		}
+	}
+}

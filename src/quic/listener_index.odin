@@ -37,10 +37,13 @@ Index_Kind :: enum u8 {
 // A key is at most a connection id: 20 octets.
 INDEX_KEY_BYTES :: 20
 INDEX_MIN_ENTRIES :: 64
-// Old positions a grow moves per operation: a table of L positions holds at
-// most L / 2 entries when it grows, and is drained in L / 32 operations, which
-// add at most L / 32 entries to the new table of 2L: it stays under half load
-// until the old one is gone. No operation visits more than 32 positions.
+// Old positions a move takes per operation. An old table of L positions is
+// drained in L / 32 operations, which add at most L / 32 entries. Every move
+// starts with at most a quarter of the new table's room in use: a grow at
+// L / 2 entries into 2L, a rehash at L / 4 into L (past it, into 2L), a
+// shrink at L / 8 into L / 2. With the L / 32 added the new table stays
+// under half load until the old one is gone, so no move starts while
+// another runs, and no operation visits more than 32 old positions.
 INDEX_MIGRATE_STEP :: 32
 // The connections one connection id may name, and one reset token.
 INDEX_KEY_SLOTS :: 8
@@ -249,8 +252,11 @@ index_enter :: proc(ix: ^Listener_Index, id: u32) -> Index_Error {
 	e := Index_Entry { hash = index_hash(&ix.current, r.kind, r.key[:r.len]), record = id }
 
 	// A refused rehash leaves the run as it is: still correct, only longer.
+	// Past a quarter load it moves to a table twice as large, so the new one
+	// stays under half load until the move ends (INDEX_MIGRATE_STEP).
 	if table_put(&ix.current, e) > INDEX_PROBE_LIMIT && ix.old.entries == nil {
-		_ = index_grow(ix, len(ix.current.entries))
+		size := len(ix.current.entries)
+		_ = index_grow(ix, size if 4 * ix.current.count <= size else 2 * size)
 	}
 
 	return .None
@@ -349,12 +355,13 @@ index_find :: proc(ix: ^Listener_Index, kind: Index_Kind, key: []u8, dst: []u32)
 }
 
 // Starts moving the entries to a table of size positions (at least
-// INDEX_MIN_ENTRIES) under a new key. A move already under way is finished
-// first. False when the allocator refused.
+// INDEX_MIN_ENTRIES) under a new key. False when the allocator refused.
+// No move is under way: each starts with the new table at most a quarter
+// full (a grow at half load into twice the size, a rehash at a quarter
+// into the same, a shrink at an eighth into half), and the operations
+// that drain the old one add at most an eighth more (INDEX_MIGRATE_STEP).
 index_grow :: proc(ix: ^Listener_Index, size: int) -> bool {
-	for ix.old.entries != nil {
-		index_migrate(ix)
-	}
+	assert(ix.old.entries == nil, "a move ends before the next starts")
 
 	entries, failed := make([]Index_Entry, max(INDEX_MIN_ENTRIES, size), ix.allocator)
 
