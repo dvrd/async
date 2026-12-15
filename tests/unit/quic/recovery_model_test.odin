@@ -209,16 +209,18 @@ migrate_path_starts_a_new_congestion_epoch :: proc(t: ^testing.T) {
 
 @(test)
 ecn_congestion_halves_once_per_epoch :: proc(t: ^testing.T) {
-	recovery_ecn_congestion(nil, 0, 0)
+	testing.expect(t, !recovery_ecn_congestion(nil, 0, 0))
 	h: Unit_Hold
 	unit_boot(t, &h, .Client)
-	recovery_ecn_congestion(&h.m, 100, 50)
+	testing.expect(t, recovery_ecn_congestion(&h.m, 100, 50))
 	testing.expect_value(t, h.m.congestion_window, 6000)
 	testing.expect(t, h.m.in_recovery)
-	recovery_ecn_congestion(&h.m, 120, 90)
-	testing.expect_value(t, h.m.congestion_window, 6000) // sent before recovery started
-	recovery_ecn_congestion(&h.m, 300, 200)
+	// Sent before recovery started: no second event.
+	testing.expect(t, !recovery_ecn_congestion(&h.m, 120, 90))
+	testing.expect_value(t, h.m.congestion_window, 6000)
+	testing.expect(t, recovery_ecn_congestion(&h.m, 300, 200))
 	testing.expect_value(t, h.m.congestion_window, 3000)
+	testing.expect_value(t, h.m.ecn_congestion_events, 2)
 }
 
 @(test)

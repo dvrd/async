@@ -213,6 +213,9 @@ Recovery :: struct {
 	pacer_probe:              bool,
 	ssthresh:                 i64,
 	in_recovery:              bool,
+	// Congestion events the peer's ECN-CE counts started (RFC 9002 section
+	// 7.1). Losses start events too; these are not counted here.
+	ecn_congestion_events:    int,
 	recovery_start:           i64,
 	app_limited:              bool,
 	flow_limited:             bool,
@@ -612,10 +615,14 @@ recovery_migrate_path :: proc(m: ^Recovery, now: i64) {
 }
 
 // Apply only validated ECN feedback attributed to this congestion epoch.
-recovery_ecn_congestion :: proc(m: ^Recovery, now, sent_at: i64) {
-	if m != nil && m.initialized {
-		on_congestion_event(m, now, sent_at)
+// Whether it started a congestion event.
+recovery_ecn_congestion :: proc(m: ^Recovery, now, sent_at: i64) -> bool {
+	if m == nil || !m.initialized || !on_congestion_event(m, now, sent_at) {
+		return false
 	}
+
+	m.ecn_congestion_events += 1
+	return true
 }
 
 // The smallest n with 2^n >= v; 0 for v <= 1.

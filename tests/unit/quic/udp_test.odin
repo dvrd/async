@@ -192,6 +192,7 @@ ecn_ack_validates_marks_and_signals_congestion :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.ecn.sender.state, ECN_State.Capable)
 	testing.expect(t, c.model.in_recovery) // CE reduces the window
 	testing.expect_value(t, c.model.congestion_window, 6000)
+	testing.expect_value(t, c.model.ecn_congestion_events, 1)
 
 	// An ACK without counts for newly acknowledged marked packets fails validation.
 	d := new(Connection)

@@ -536,7 +536,9 @@ recovery_acknowledge_ranges :: proc(
 		if acked[largest_i].number == largest &&
 		   acked[largest_i].path_epoch == m.path_epoch &&
 		   acked[largest_i].path == m.path {
-			on_congestion_event(m, now, acked[largest_i].sent_at)
+			if on_congestion_event(m, now, acked[largest_i].sent_at) {
+				m.ecn_congestion_events += 1
+			}
 		}
 	}
 
@@ -843,9 +845,10 @@ in_recovery_at :: proc(m: ^Recovery, sent_at: i64) -> bool {
 
 // RFC 9002 Appendix B.6. Half the congestion window, not bytes in flight.
 // in_recovery stays set so a later loss of an older packet does not reduce again.
-on_congestion_event :: proc(m: ^Recovery, now, sent_at: i64) {
+// Whether it started an event: false when the recovery period covers sent_at.
+on_congestion_event :: proc(m: ^Recovery, now, sent_at: i64) -> bool {
 	if in_recovery_at(m, sent_at) {
-		return
+		return false
 	}
 
 	m.in_recovery = true
@@ -859,6 +862,8 @@ on_congestion_event :: proc(m: ^Recovery, now, sent_at: i64) {
 	} else {
 		m.congestion_window = half
 	}
+
+	return true
 }
 
 on_packet_acked_cc :: proc(m: ^Recovery, sent_at: i64, sent_bytes: int) {

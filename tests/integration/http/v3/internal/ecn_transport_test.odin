@@ -132,7 +132,18 @@ h3_native_ecn_wire_ce_bleaching_and_unmarked_fallback :: proc(t: ^testing.T) {
 		if mode == 1 {
 			testing.expect(t, client.transport.ecn.received[2].ce > 0)
 			testing.expect_value(t, client.transport.ecn.sender.state, .Capable)
-			testing.expect(t, client.transport.model.in_recovery)
+			// The CE marks the server reported started a congestion event
+			// (RFC 9002 section 7.1). in_recovery is no record of it: losses
+			// start events too, and persistent congestion ends the recovery
+			// period (Appendix B.8).
+			testing.expectf(
+				t,
+				client.transport.model.ecn_congestion_events > 0,
+				"no congestion event for the CE marks: window %d, ssthresh %d, recovery %v",
+				client.transport.model.congestion_window,
+				client.transport.model.ssthresh,
+				client.transport.model.in_recovery,
+			)
 		} else if mode == 2 {
 			testing.expect_value(t, client.transport.ecn.sender.state, .Failed)
 		} else if mode == 3 {

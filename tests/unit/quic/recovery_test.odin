@@ -308,14 +308,14 @@ congestion_event_halves_once_and_respects_the_floor :: proc(t: ^testing.T) {
 	h: Unit_Hold
 	unit_boot(t, &h, .Client)
 	m := &h.m
-	on_congestion_event(m, 100, 90)
+	testing.expect(t, on_congestion_event(m, 100, 90))
 	testing.expect_value(t, m.congestion_window, 6000)
 	testing.expect_value(t, m.ssthresh, i64(6000))
 	testing.expect(t, in_recovery_at(m, 100) && !in_recovery_at(m, 101))
-	on_congestion_event(m, 110, 95)
+	testing.expect(t, !on_congestion_event(m, 110, 95))
 	testing.expect_value(t, m.congestion_window, 6000)
 	m.congestion_window = 3000
-	on_congestion_event(m, 200, 150)
+	testing.expect(t, on_congestion_event(m, 200, 150))
 	testing.expect_value(t, m.congestion_window, 2400) // never below the minimum window
 }
 

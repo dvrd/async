@@ -274,6 +274,7 @@ ecn_and_loss_reduce_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, .None)
 	_, err = quic.recovery_acknowledge(&h.m, 100, .Initial, 0, 0, 0, true, 1, nil)
 	testing.expect(t, err == .None && h.m.congestion_window == 6000 && h.m.in_recovery)
+	testing.expect_value(t, h.m.ecn_congestion_events, 1)
 	both: Hold
 	boot(t, &both, .Client, 1, 2)
 	defer quic.recovery_destroy(&both.m)
@@ -283,6 +284,7 @@ ecn_and_loss_reduce_once :: proc(t: ^testing.T) {
 	}
 	_, err = quic.recovery_acknowledge(&both.m, 1100, .Initial, 3, 3, 0, true, 4, nil)
 	testing.expect(t, err == .None && both.m.congestion_window == 6000 && both.m.in_recovery)
+	testing.expect_value(t, both.m.ecn_congestion_events, 1)
 }
 
 @(test)
