@@ -1083,6 +1083,7 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 		full := c.full_size
 		c.full_size = true
 		sent_before := c.model.path_sent
+		c.model.off_network = path.endpoint.address != m.paths[m.active].endpoint.address
 		n, e := seal_and_emit(
 			c,
 			now,
@@ -1100,6 +1101,7 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 			c.force_probe = false
 		}
 
+		c.model.off_network = false
 		m.peer_override = saved_override
 		c.peer_cid = saved_cid
 		c.peer_cid_len = saved_n

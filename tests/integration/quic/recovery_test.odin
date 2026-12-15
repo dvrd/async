@@ -288,6 +288,145 @@ ecn_and_loss_reduce_once :: proc(t: ^testing.T) {
 }
 
 @(test)
+ecn_counts_reported_with_an_ack_only_largest_reduce :: proc(t: ^testing.T) {
+	// The peer received an ACK-only packet last and reports it as its largest.
+	// The model does not keep that packet, only records it; the CE count
+	// still reduces the window.
+	h: Hold
+	boot(t, &h, .Client, 1, 2)
+	defer quic.recovery_destroy(&h.m)
+	dst: [1200]u8
+	_, err := quic.recovery_emit(&h.m, 0, dst[:], {space = .Initial, ping = true, more_data = true})
+	testing.expect_value(t, err, .None)
+	_, err = quic.recovery_emit(&h.m, 10, dst[:], {space = .Initial, attach_ack = true})
+	testing.expect_value(t, err, .None)
+	testing.expect(t, active(&h.m, .Initial, 0) && !active(&h.m, .Initial, 1))
+	_, err = quic.recovery_acknowledge(&h.m, 100, .Initial, 0, 1, 0, true, 2, nil)
+	testing.expect_value(t, err, .None)
+	testing.expect(t, h.m.congestion_window == 6000 && h.m.in_recovery && h.m.recovery_start == 100)
+	testing.expect_value(t, h.m.ecn_congestion_events, 1)
+}
+
+@(test)
+ecn_counts_on_ack_only_packets_alone_reduce :: proc(t: ^testing.T) {
+	// Nothing is in flight when the peer reports a CE mark on an ACK-only
+	// packet: the ACK newly acknowledges no packet the model keeps.
+	h: Hold
+	boot(t, &h, .Client, 1, 2)
+	defer quic.recovery_destroy(&h.m)
+	dst: [1200]u8
+	_, err := quic.recovery_emit(&h.m, 0, dst[:], {space = .Initial, ping = true, more_data = true})
+	testing.expect_value(t, err, .None)
+	_, err = quic.recovery_acknowledge(&h.m, 20, .Initial, 0, 0, 0, true, 0, nil)
+	testing.expect(t, err == .None && !h.m.in_recovery)
+	_, err = quic.recovery_emit(&h.m, 30, dst[:], {space = .Initial, attach_ack = true})
+	testing.expect_value(t, err, .None)
+	window := h.m.congestion_window
+	_, err = quic.recovery_acknowledge(&h.m, 100, .Initial, 1, 1, 0, true, 1, nil)
+	testing.expect_value(t, err, .None)
+	testing.expect(t, h.m.congestion_window == window / 2 && h.m.in_recovery && h.m.recovery_start == 100)
+	testing.expect_value(t, h.m.ecn_congestion_events, 1)
+}
+
+@(test)
+ecn_counts_on_an_ack_only_largest_long_sent_start_a_new_event :: proc(t: ^testing.T) {
+	// A download in recovery: the client sends many ACK-only packets per
+	// round trip, and the peer's ACK reports one sent a while ago, after the
+	// recovery period began. Its CE mark starts a new event.
+	h: Hold
+	boot(t, &h, .Client, 1, 2)
+	defer quic.recovery_destroy(&h.m)
+	dst: [1200]u8
+	_, err := quic.recovery_emit(&h.m, 0, dst[:], {space = .Initial, ping = true, more_data = true})
+	testing.expect_value(t, err, .None)
+	_, err = quic.recovery_emit(&h.m, 10, dst[:], {space = .Initial, attach_ack = true})
+	testing.expect_value(t, err, .None)
+	_, err = quic.recovery_acknowledge(&h.m, 100, .Initial, 0, 1, 0, true, 1, nil)
+	testing.expect(t, err == .None && h.m.ecn_congestion_events == 1)
+	window := h.m.congestion_window
+
+	for i in 0 ..< 8 {
+		_, err = quic.recovery_emit(&h.m, 110 + i64(i), dst[:], {space = .Initial, attach_ack = true})
+		testing.expect_value(t, err, .None)
+	}
+
+	_, err = quic.recovery_acknowledge(&h.m, 200, .Initial, 2, 3, 0, true, 2, nil)
+	testing.expect_value(t, err, .None)
+	testing.expect(t, h.m.congestion_window == window / 2 && h.m.recovery_start == 200)
+	testing.expect_value(t, h.m.ecn_congestion_events, 2)
+}
+
+@(test)
+ecn_counts_on_an_ack_only_largest_past_an_older_packet_start_a_new_event :: proc(t: ^testing.T) {
+	// Packet 0 is outstanding in a gap, sent before recovery began at 50.
+	// ACK-only packet 2 went out after; the CE mark the peer reports on it
+	// starts a new event, though six more ACK-only packets followed it.
+	h: Hold
+	boot(t, &h, .Client, 1, 2)
+	defer quic.recovery_destroy(&h.m)
+	dst: [1200]u8
+
+	for at in ([2]i64{0, 5}) {
+		_, err := quic.recovery_emit(&h.m, at, dst[:], {space = .Initial, ping = true, more_data = true})
+		testing.expect_value(t, err, .None)
+	}
+
+	_, err := quic.recovery_acknowledge(&h.m, 50, .Initial, 1, 1, 0, true, 1, nil)
+	testing.expect(t, err == .None && h.m.recovery_start == 50 && active(&h.m, .Initial, 0))
+
+	for i in 0 ..< 6 {
+		_, err = quic.recovery_emit(&h.m, 60 + i64(i), dst[:], {space = .Initial, attach_ack = true})
+		testing.expect_value(t, err, .None)
+	}
+
+	_, err = quic.recovery_acknowledge(&h.m, 100, .Initial, 2, 2, 0, true, 2, nil)
+	testing.expect_value(t, err, .None)
+	testing.expect(t, h.m.recovery_start == 100)
+	testing.expect_value(t, h.m.ecn_congestion_events, 2)
+}
+
+@(test)
+ecn_counts_on_a_packet_sent_before_recovery_fold_in :: proc(t: ^testing.T) {
+	h: Hold
+	boot(t, &h, .Client, 1, 2)
+	defer quic.recovery_destroy(&h.m)
+	dst: [1200]u8
+	_, err := quic.recovery_emit(&h.m, 0, dst[:], {space = .Initial, ping = true, more_data = true})
+	testing.expect_value(t, err, .None)
+
+	for at in ([2]i64{10, 20}) {
+		_, err = quic.recovery_emit(&h.m, at, dst[:], {space = .Initial, attach_ack = true})
+		testing.expect_value(t, err, .None)
+	}
+
+	_, err = quic.recovery_acknowledge(&h.m, 50, .Initial, 0, 0, 0, true, 1, nil)
+	testing.expect(t, err == .None && h.m.ecn_congestion_events == 1)
+	window := h.m.congestion_window
+	_, err = quic.recovery_acknowledge(&h.m, 60, .Initial, 1, 2, 0, true, 2, nil)
+	testing.expect_value(t, err, .None)
+	testing.expect(t, h.m.congestion_window == window && h.m.recovery_start == 50)
+	testing.expect_value(t, h.m.ecn_congestion_events, 1)
+}
+
+@(test)
+ecn_counts_on_a_packet_of_the_previous_path_epoch_start_no_event :: proc(t: ^testing.T) {
+	h: Hold
+	boot(t, &h, .Client, 1, 2)
+	defer quic.recovery_destroy(&h.m)
+	testing.expect_value(t, quic.recovery_confirm_handshake(&h.m), .None)
+	dst: [1200]u8
+	_, err := quic.recovery_emit(&h.m, 0, dst[:], {space = .Application, ping = true, more_data = true})
+	testing.expect_value(t, err, .None)
+	_, err = quic.recovery_emit(&h.m, 10, dst[:], {space = .Application, attach_ack = true})
+	testing.expect_value(t, err, .None)
+	quic.recovery_migrate_path(&h.m, 50)
+	_, err = quic.recovery_acknowledge(&h.m, 100, .Application, 1, 1, 0, true, 1, nil)
+	testing.expect_value(t, err, .None)
+	testing.expect(t, !h.m.in_recovery)
+	testing.expect_value(t, h.m.ecn_congestion_events, 0)
+}
+
+@(test)
 persistent_congestion_scaled_replay :: proc(t: ^testing.T) {
 	// RFC 9002 §7.6.3 uses fractional example units where period 7 > duration 6.
 	// This replay scales those units by 10 and seeds a sample at tick 0, because
@@ -704,4 +843,31 @@ sim_hosts_the_model :: proc(t: ^testing.T) {
 	_, ok, se = sim.step(&link, 999, out[:])
 	testing.expect(t, !ok && se == .None && sim.now(&link) == 999)
 	testing.expect(t, quic.recovery_audit(&client.m) && quic.recovery_audit(&server.m))
+}
+
+@(test)
+ecn_counts_on_a_packet_sent_as_recovery_began_fold_in :: proc(t: ^testing.T) {
+	// RFC 9002 Appendix B.6: a packet sent at the instant the recovery period
+	// began is sent during it, whatever its number.
+	h: Hold
+	boot(t, &h, .Client, 1, 2)
+	defer quic.recovery_destroy(&h.m)
+	dst: [1200]u8
+	_, err := quic.recovery_emit(&h.m, 0, dst[:], {space = .Initial, ping = true, more_data = true})
+	testing.expect_value(t, err, .None)
+	_, err = quic.recovery_acknowledge(&h.m, 50, .Initial, 0, 0, 0, true, 1, nil)
+	testing.expect(t, err == .None && h.m.ecn_congestion_events == 1)
+	window := h.m.congestion_window
+	_, err = quic.recovery_emit(&h.m, 50, dst[:], {space = .Initial, attach_ack = true})
+	testing.expect_value(t, err, .None)
+	_, err = quic.recovery_acknowledge(&h.m, 60, .Initial, 1, 1, 0, true, 2, nil)
+	testing.expect_value(t, err, .None)
+	testing.expect(t, h.m.congestion_window == window && h.m.recovery_start == 50)
+	testing.expect_value(t, h.m.ecn_congestion_events, 1)
+	_, err = quic.recovery_emit(&h.m, 61, dst[:], {space = .Initial, attach_ack = true})
+	testing.expect_value(t, err, .None)
+	_, err = quic.recovery_acknowledge(&h.m, 70, .Initial, 2, 2, 0, true, 3, nil)
+	testing.expect_value(t, err, .None)
+	testing.expect(t, h.m.congestion_window == window / 2 && h.m.recovery_start == 70)
+	testing.expect_value(t, h.m.ecn_congestion_events, 2)
 }

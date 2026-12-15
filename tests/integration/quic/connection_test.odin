@@ -1719,6 +1719,35 @@ migration_response_packet :: proc(p: ^Pair, dst: []u8, token: [8]u8, pn: u64, ba
 	return migration_peer_packet(p, dst, plain[:], pn, bad_tag)
 }
 
+// The probe pump_to sends on a candidate path, the largest an ACK reports
+// with a CE mark, and whether the mark is a congestion event of the active
+// path (RFC 9000 sections 9.4 and 13.4.2).
+migration_probe_ce_starts_event :: proc(t: ^testing.T, candidate: net.Endpoint) -> bool {
+	p := migration_pair(t)
+	defer close_pair(p)
+	now := us(p.link.now)
+	testing.expect_value(t, quic.migrate(p.client, now, candidate), .None)
+	before := p.client.model.spaces[2].next_send
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+	n, to, e := quic.pump_to(p.client, now, packet[:])
+	testing.expect(t, e == .None && n > 0 && to == candidate)
+	testing.expect_value(t, p.client.model.spaces[2].next_send, before + 1)
+	events := p.client.model.ecn_congestion_events
+	started := quic.recovery_ecn_congestion(&p.client.model, now + 1, 2, before)
+	testing.expect_value(t, p.client.model.ecn_congestion_events, events + (1 if started else 0))
+	return started
+}
+
+@(test)
+conn_ce_on_a_probe_to_another_address_starts_no_event :: proc(t: ^testing.T) {
+	testing.expect(t, !migration_probe_ce_starts_event(t, {net.IP4_Address{127, 0, 0, 2}, 4001}))
+}
+
+@(test)
+conn_ce_on_a_probe_to_another_port_of_the_address_starts_an_event :: proc(t: ^testing.T) {
+	testing.expect(t, migration_probe_ce_starts_event(t, {net.IP4_Loopback, 5001}))
+}
+
 @(test)
 conn_encrypted_cross_path_response_validates_origin_and_preserves_cid_binding :: proc(t: ^testing.T) {
 	p := migration_pair(t)

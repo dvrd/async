@@ -320,6 +320,43 @@ congestion_event_halves_once_and_respects_the_floor :: proc(t: ^testing.T) {
 }
 
 @(test)
+ecn_congestion_dates_by_the_largest_packet_number :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	m.spaces[2].path_first = 3
+	testing.expect(t, !on_ecn_congestion(m, 100, 2, 2)) // before this path epoch
+	testing.expect(t, on_ecn_congestion(m, 100, 2, 3))
+	// Until a packet goes out after recovery began, every one was sent before.
+	testing.expect(t, m.recovery_first[2] == RECOVERY_FIRST_UNSET)
+	testing.expect(t, !on_ecn_congestion(m, 110, 2, 6))
+	m.recovery_first[2] = 7 // as recovery_emit sets it
+	testing.expect(t, !on_ecn_congestion(m, 110, 2, 6))
+	testing.expect(t, on_ecn_congestion(m, 120, 2, 7))
+	testing.expect_value(t, m.ecn_congestion_events, 2)
+	// A period a loss started is one all the same.
+	testing.expect(t, on_congestion_event(m, 130, 125))
+	m.recovery_first[2] = 10
+	testing.expect(t, !on_ecn_congestion(m, 140, 2, 9))
+	testing.expect(t, on_ecn_congestion(m, 140, 2, 10))
+	testing.expect_value(t, m.ecn_congestion_events, 3)
+}
+
+@(test)
+ecn_congestion_ignores_a_largest_sent_to_another_address :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	h.ap[0] = {active = true, number = 4, sent_at = 40, off_network = true}
+	h.ap[1] = {active = true, number = 5, sent_at = 50, path = 2}
+	testing.expect(t, !on_ecn_congestion(m, 100, 2, 4))
+	testing.expect_value(t, m.ecn_congestion_events, 0)
+	// Another path at the same address, a port-only rebind's, is this one.
+	testing.expect(t, on_ecn_congestion(m, 100, 2, 5))
+	testing.expect_value(t, m.ecn_congestion_events, 1)
+}
+
+@(test)
 packet_acked_grows_slow_start_then_avoidance :: proc(t: ^testing.T) {
 	h: Unit_Hold
 	unit_boot(t, &h, .Client)

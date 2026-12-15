@@ -208,19 +208,27 @@ migrate_path_starts_a_new_congestion_epoch :: proc(t: ^testing.T) {
 }
 
 @(test)
-ecn_congestion_halves_once_per_epoch :: proc(t: ^testing.T) {
-	testing.expect(t, !recovery_ecn_congestion(nil, 0, 0))
+ecn_congestion_halves_once_per_recovery_period :: proc(t: ^testing.T) {
+	testing.expect(t, !recovery_ecn_congestion(nil, 0, 2, 0))
 	h: Unit_Hold
 	unit_boot(t, &h, .Client)
-	testing.expect(t, recovery_ecn_congestion(&h.m, 100, 50))
+	h.m.spaces[2].next_send = 5
+	testing.expect(t, recovery_ecn_congestion(&h.m, 100, 2, 4))
 	testing.expect_value(t, h.m.congestion_window, 6000)
 	testing.expect(t, h.m.in_recovery)
-	// Sent before recovery started: no second event.
-	testing.expect(t, !recovery_ecn_congestion(&h.m, 120, 90))
+	// Packet 4 was sent before the recovery period began: no second event.
+	testing.expect(t, !recovery_ecn_congestion(&h.m, 120, 2, 4))
 	testing.expect_value(t, h.m.congestion_window, 6000)
-	testing.expect(t, recovery_ecn_congestion(&h.m, 300, 200))
+	h.m.recovery_first[2] = 5 // as recovery_emit sets it
+	testing.expect(t, recovery_ecn_congestion(&h.m, 300, 2, 5))
 	testing.expect_value(t, h.m.congestion_window, 3000)
 	testing.expect_value(t, h.m.ecn_congestion_events, 2)
+	// A change of network: what was numbered before it reports nothing.
+	h.m.spaces[2].next_send = 9
+	recovery_migrate_path(&h.m, 400)
+	testing.expect(t, !recovery_ecn_congestion(&h.m, 500, 2, 8))
+	testing.expect(t, recovery_ecn_congestion(&h.m, 500, 2, 9))
+	testing.expect_value(t, h.m.ecn_congestion_events, 3)
 }
 
 @(test)

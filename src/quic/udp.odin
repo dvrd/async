@@ -353,7 +353,6 @@ ecn_ack :: proc(c: ^Connection, now: i64, space: int, p: Parsed) {
 	}
 
 	newly: ECN_Counts
-	largest_sent: i64 = -1
 	epoch := c.model.path_epoch
 
 	for packet in c.model.packets[space] {
@@ -364,18 +363,12 @@ ecn_ack :: proc(c: ^Connection, now: i64, space: int, p: Parsed) {
 		if packet.path_epoch == epoch && packet.path == c.model.path {
 			ecn_receive(&newly, net.ECN_Codepoint(packet.ecn_mark), true)
 		}
-
-		if packet.number == p.ack_largest &&
-		   packet.path_epoch == epoch &&
-		   packet.path == c.model.path {
-			largest_sent = packet.sent_at
-		}
 	}
 
 	feedback := ecn_validate(&c.ecn.sender, space, p.ack_largest, newly, p.ack_ecn, p.ecn_counts)
 
-	if feedback.congestion && largest_sent >= 0 {
-		recovery_ecn_congestion(&c.model, now, largest_sent)
+	if feedback.congestion {
+		recovery_ecn_congestion(&c.model, now, space, p.ack_largest)
 	}
 }
 

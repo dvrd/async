@@ -251,3 +251,21 @@ mtu_probe_is_not_paced_and_empties_the_bucket :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.pacer_tokens, 0)
 	testing.expect(t, !m.pacer_blocked)
 }
+
+@(test)
+emit_numbers_recovery_first_after_the_recovery_start :: proc(t: ^testing.T) {
+	// RFC 9002 Appendix B.6: a packet sent at the instant recovery began is
+	// sent during it. The first one sent later sets recovery_first.
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	buf: [1200]u8
+	testing.expect(t, on_congestion_event(&h.m, 50, 40))
+	_, err := recovery_emit(&h.m, 50, buf[:], {space = .Initial, ping = true, more_data = true})
+	testing.expect_value(t, err, .None)
+	testing.expect(t, h.m.recovery_first[0] == RECOVERY_FIRST_UNSET)
+	testing.expect(t, !on_ecn_congestion(&h.m, 60, 0, 0))
+	_, err = recovery_emit(&h.m, 51, buf[:], {space = .Initial, attach_ack = true})
+	testing.expect_value(t, err, .None)
+	testing.expect_value(t, h.m.recovery_first[0], u64(1))
+	testing.expect(t, on_ecn_congestion(&h.m, 70, 0, 1))
+}

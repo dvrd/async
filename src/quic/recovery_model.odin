@@ -109,6 +109,9 @@ Recovery_Packet :: struct {
 	acked_after_at: i64,
 	// A path MTU probe (pmtu_send): its loss is no congestion signal.
 	mtu_probe:      bool,
+	// Sent to an address other than the active path's (off_network), a path
+	// probe or response: its CE marks say nothing of the active path.
+	off_network:    bool,
 }
 
 Recovery_Stream :: struct {
@@ -152,6 +155,11 @@ Recovery_Space_State :: struct {
 	recv_base:             u64,
 	recv_bits:             u64,
 	has_recv:              bool,
+	// The first packet number of the current path epoch: numbers rise
+	// across migrations, so one below it was sent before the change of
+	// network (recovery_migrate_path). A port-only rebind keeps the epoch and
+	// its congestion state, and so the packets it numbered.
+	path_first:            u64,
 }
 
 // Noncopyable after init: packet and stream slices borrow caller storage.
@@ -217,6 +225,11 @@ Recovery :: struct {
 	// 7.1). Losses start events too; these are not counted here.
 	ecn_congestion_events:    int,
 	recovery_start:           i64,
+	// Each space's first packet number sent after recovery_start (RFC 9002
+	// Appendix B.6: a packet sent at recovery_start itself is sent during the
+	// period). RECOVERY_FIRST_UNSET until recovery_emit numbers one: every
+	// number then counts as sent during the period.
+	recovery_first:           [3]u64,
 	app_limited:              bool,
 	flow_limited:             bool,
 	max_data:                 u64,
@@ -242,9 +255,13 @@ Recovery :: struct {
 	peak_retained:            int,
 	allocation_failures:      int,
 	ecn_ce:                   [3]u64,
-	has_ecn:                  [3]bool,
 	ack_pending:              [3]bool,
+	// Set by a sender while it emits a packet to an address other than the
+	// active path's; recovery_emit marks the packet so (Recovery_Packet).
+	off_network:              bool,
 }
+
+RECOVERY_FIRST_UNSET :: max(u64)
 
 Recovery_Limits :: struct {
 	max_data, max_stream_data, max_streams:                u64,
@@ -600,6 +617,11 @@ recovery_migrate_path :: proc(m: ^Recovery, now: i64) {
 
 	observe_time(m, now)
 	m.path_epoch += 1
+
+	for &sp in m.spaces {
+		sp.path_first = sp.next_send
+	}
+
 	m.bytes_in_flight = 0
 	m.congestion_window = initial_window(m.max_datagram_size)
 	m.ssthresh = -1
@@ -614,15 +636,11 @@ recovery_migrate_path :: proc(m: ^Recovery, now: i64) {
 	m.pto_count = 0
 }
 
-// Apply only validated ECN feedback attributed to this congestion epoch.
-// Whether it started a congestion event.
-recovery_ecn_congestion :: proc(m: ^Recovery, now, sent_at: i64) -> bool {
-	if m == nil || !m.initialized || !on_congestion_event(m, now, sent_at) {
-		return false
-	}
-
-	m.ecn_congestion_events += 1
-	return true
+// Apply an increase of the peer's validated ECN-CE count, reported by an ACK
+// of space whose Largest Acknowledged is largest. Whether it started a
+// congestion event (on_ecn_congestion).
+recovery_ecn_congestion :: proc(m: ^Recovery, now: i64, space: int, largest: u64) -> bool {
+	return m != nil && m.initialized && on_ecn_congestion(m, now, space, largest)
 }
 
 // The smallest n with 2^n >= v; 0 for v <= 1.

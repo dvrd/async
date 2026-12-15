@@ -470,6 +470,14 @@ recovery_acknowledge_ranges :: proc(
 		m.peer_validated_us = true
 	}
 
+	// The count starts at zero: only an increase is a congestion signal.
+	// Applied before the packets this ACK acknowledges are retired, which
+	// on_ecn_congestion reads.
+	if has_ecn && ecn_ce > m.ecn_ce[si] {
+		m.ecn_ce[si] = ecn_ce
+		on_ecn_congestion(m, now, si, largest)
+	}
+
 	acked: [K_MAX_PACKETS_PER_SPACE]Recovery_Packet
 	acked_n := 0
 
@@ -528,18 +536,6 @@ recovery_acknowledge_ranges :: proc(
 	   acked[largest_i].path_epoch == m.path_epoch &&
 	   acked[largest_i].path == m.path {
 		update_rtt(m, now, ack_delay, acked[largest_i].sent_at)
-	}
-
-	if has_ecn && (!m.has_ecn[si] || ecn_ce > m.ecn_ce[si]) {
-		m.has_ecn[si] = true
-		m.ecn_ce[si] = ecn_ce
-		if acked[largest_i].number == largest &&
-		   acked[largest_i].path_epoch == m.path_epoch &&
-		   acked[largest_i].path == m.path {
-			if on_congestion_event(m, now, acked[largest_i].sent_at) {
-				m.ecn_congestion_events += 1
-			}
-		}
 	}
 
 	lost_n, err = detect_lost(m, now, si, lost_out)
@@ -839,6 +835,40 @@ recovery_base_pto :: proc(m: ^Recovery, space: Space = .Application) -> i64 {
 	return max(result, m.granularity)
 }
 
+// RFC 9002 Appendix B.7: an increase of the ECN-CE count an ACK reports is a
+// congestion event unless the recovery period running began after the ACK's
+// largest acknowledged packet was sent. Within a space, packet numbers rise
+// with send time, so the largest's number tells it, whether the model keeps
+// that packet (in flight) or not (ACK-only): it was sent after the period
+// began if it is numbered at or above recovery_first, the first number sent
+// after recovery_start.
+//
+// Congestion control is per path (RFC 9000 sections 9.4 and 13.4.2), and a
+// path is its peer address: a largest sent before the current path epoch
+// began (path_first) or to another address (a kept packet marked off_network,
+// a probe or a PATH_RESPONSE) gives no event. A port-only rebind keeps the
+// address, the epoch and the congestion state, so its packets count.
+// Whether it started an event, counted in ecn_congestion_events.
+on_ecn_congestion :: proc(m: ^Recovery, now: i64, space: int, largest: u64) -> bool {
+	if largest < m.spaces[space].path_first {
+		return false
+	}
+
+	for p in m.packets[space] {
+		if p.active && p.number == largest && p.off_network {
+			return false
+		}
+	}
+
+	if m.in_recovery && largest < m.recovery_first[space] {
+		return false
+	}
+
+	enter_recovery(m, now)
+	m.ecn_congestion_events += 1
+	return true
+}
+
 in_recovery_at :: proc(m: ^Recovery, sent_at: i64) -> bool {
 	return m.in_recovery && sent_at <= m.recovery_start
 }
@@ -851,8 +881,17 @@ on_congestion_event :: proc(m: ^Recovery, now, sent_at: i64) -> bool {
 		return false
 	}
 
+	enter_recovery(m, now)
+	return true
+}
+
+// Starts a recovery period at now and halves the window, to its floor at most.
+enter_recovery :: proc(m: ^Recovery, now: i64) {
 	m.in_recovery = true
 	m.recovery_start = now
+
+	m.recovery_first = { RECOVERY_FIRST_UNSET, RECOVERY_FIRST_UNSET, RECOVERY_FIRST_UNSET }
+
 	half := m.congestion_window / 2
 	m.ssthresh = i64(half)
 	floor := minimum_window(m.max_datagram_size)
@@ -862,8 +901,6 @@ on_congestion_event :: proc(m: ^Recovery, now, sent_at: i64) -> bool {
 	} else {
 		m.congestion_window = half
 	}
-
-	return true
 }
 
 on_packet_acked_cc :: proc(m: ^Recovery, sent_at: i64, sent_bytes: int) {

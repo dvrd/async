@@ -487,6 +487,12 @@ recovery_emit :: proc(
 		m.flow_limited = false
 	}
 
+	if m.in_recovery &&
+	   m.recovery_first[int(req.space)] == RECOVERY_FIRST_UNSET &&
+	   now > m.recovery_start {
+		m.recovery_first[int(req.space)] = sp.next_send
+	}
+
 	if in_flight {
 		p := &m.packets[int(req.space)][packet_index]
 		p^ = {}
@@ -498,6 +504,7 @@ recovery_emit :: proc(
 		p.ack_eliciting = eliciting
 		p.in_flight = true
 		p.zero_rtt = req.zero_rtt
+		p.off_network = m.off_network
 		p.stream_slot = -1
 		p.retires_reset = req.reset
 		if req.reset || req.stream {
