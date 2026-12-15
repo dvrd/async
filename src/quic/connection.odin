@@ -225,40 +225,38 @@ Connection_Timer :: struct {
 }
 
 Buf :: struct {
-	used:                                                           bool,
 	id:                                                             u64,
 	n:                                                              int,
 	// Bytes accepted by the recovery model. A freed stream reports offset 0; this does not.
 	sent:                                                           int,
-	fin:                                                            bool,
-	fin_sent:                                                       bool,
-	reset:                                                          bool,
-	reset_sent:                                                     bool,
 	recv_n:                                                         int,
-	recv_fin:                                                       bool,
-	recv_reset:                                                     bool,
 	reset_final:                                                    u64,
 	reset_error, recv_reset_error, received_stop_error, stop_error: u64,
-	want_stop, stop_sent, stop_retry, stop_acked:                   bool,
-	stop:                                                           bool,
 	send_base:                                                      u64,
 	// Ring positions of the blocks that hold send_base and recv_base.
 	send_head, recv_head:                                           int,
 	// Blocks the record's rings hold, so win_clear stops at the last one.
 	held:                                                           [Direction]int,
-	// Some retained byte may be marked for retransmission.
-	retry_pending:                                                  bool,
 	// Received bytes held at or above recv_base, in order or not.
 	recv_held:                                                      int,
-	fin_acked, fin_retry, reset_retry:                              bool,
-	reset_acked:                                                    bool,
 	recv_base, recv_final:                                          u64,
 	send_limit:                                                     u64,
 	recv_credit:                                                    u64,
-	credit_dirty:                                                   bool,
-	// The stream's send limit at which a write was refused, and whether
+	// The stream's send limit at which a write was refused; blocked and
+	// blocked_dirty below say whether one was and whether
 	// STREAM_DATA_BLOCKED for it is still to be sent (RFC 9000 section 4.1).
 	blocked_at:                                                     u64,
+	// The flags last, together, so that no flag pads a record to the next
+	// word: the records are a large part of a connection.
+	used:                                                           bool,
+	fin, fin_sent, reset, reset_sent:                               bool,
+	recv_fin, recv_reset:                                           bool,
+	want_stop, stop_sent, stop_retry, stop_acked:                   bool,
+	stop:                                                           bool,
+	// Some retained byte may be marked for retransmission.
+	retry_pending:                                                  bool,
+	fin_acked, fin_retry, reset_retry, reset_acked:                 bool,
+	credit_dirty:                                                   bool,
 	blocked, blocked_dirty:                                         bool,
 	// The application has been handed the end of the receive side.
 	fin_read, reset_read:                                           bool,

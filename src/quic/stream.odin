@@ -224,15 +224,16 @@ next_readable :: proc(c: ^Connection, after: Maybe(u64)) -> (u64, bool) {
 }
 
 Tx_Packet :: struct {
-	active:                         bool,
 	pn, id, offset:                 u64,
 	n:                              int,
+	credit_value:                   u64,
+	// The flags last, together, so that none pads the entry to the next word.
+	active:                         bool,
 	fin, reset, credit, done, stop: bool,
 	// Connection limits sent on their own: MAX_DATA for credit that no stream
 	// record carries, and MAX_STREAMS for bidirectional and unidirectional.
 	max_data:                       bool,
 	max_streams:                    [2]bool,
-	credit_value:                   u64,
 	// DATA_BLOCKED, STREAMS_BLOCKED of each kind, or STREAM_DATA_BLOCKED for id.
 	data_blocked, stream_blocked:   bool,
 	streams_blocked:                [2]bool,
