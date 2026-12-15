@@ -237,6 +237,12 @@ Buf :: struct {
 	send_head, recv_head:                                           int,
 	// Blocks the record's rings hold, so win_clear stops at the last one.
 	held:                                                           [Direction]int,
+	// Retained bytes acknowledged out of order: the Acked bits set in
+	// [send_base, send_base + n). The acknowledged prefix is compacted away
+	// as it grows, so send_base is the frontier below which every byte is
+	// acknowledged; while this is zero, an acknowledgment from send_base on
+	// moves the frontier without touching the bitmaps (send_ack).
+	send_acked:                                                     int,
 	// Received bytes held at or above recv_base, in order or not.
 	recv_held:                                                      int,
 	recv_base, recv_final:                                          u64,
@@ -656,7 +662,7 @@ write :: proc(c: ^Connection, id: u64, data: []u8, fin: bool) -> (int, Connectio
 		return 0, .Protocol
 	}
 
-	compact_send(c, buf)
+	assert(send_frontier_open(c, buf))
 	end := buf.send_base + u64(buf.n)
 
 	if len(data) > c.streams.window[.Send] - buf.n ||

@@ -250,13 +250,12 @@ send_direction :: proc(c: ^Connection, id: u64) -> bool {
 }
 
 // Whether the peer acknowledged the first octet of what this end sent on
-// stream id: the acknowledged prefix moved past it, the octet at the
-// unacknowledged base is acknowledged but not yet compacted away
-// (compact_send runs when the stream next writes), or its FIN (or a reset)
-// was acknowledged. A peer that acknowledged none of it cannot be known to
-// have read the first octet. known is false when the connection holds no
-// record of the stream: never opened, or freed once both of its sides ended,
-// so the caller cannot tell.
+// stream id: the acknowledged prefix moved past it (send_ack compacts it
+// away at once, so the octet at the frontier is never acknowledged), or its
+// FIN (or a reset) was acknowledged. A peer that acknowledged none of it
+// cannot be known to have read the first octet. known is false when the
+// connection holds no record of the stream: never opened, or freed once both
+// of its sides ended, so the caller cannot tell.
 send_acknowledged :: proc(c: ^Connection, id: u64) -> (acknowledged: bool, known: bool) {
 	assert(c != nil)
 	buf := find_buf(c, id)
@@ -272,11 +271,8 @@ send_acknowledged :: proc(c: ^Connection, id: u64) -> (acknowledged: bool, known
 		return true, true
 	}
 
-	if buf.n == 0 {
-		return false, true
-	}
-
-	return win_run(c, buf, .Send, .Acked, buf.send_base, 1, true) > 0, true
+	assert(send_frontier_open(c, buf))
+	return false, true
 }
 
 send_limits :: proc(c: ^Connection, id: u64) -> (u64, u64) {
@@ -298,12 +294,28 @@ send_limits :: proc(c: ^Connection, id: u64) -> (u64, u64) {
 	return c.peer_bidi_local, c.peer_bidi_streams
 }
 
+// Moves the frontier past the acknowledged prefix the bitmaps hold, as
+// send_ack does after it marks bits. With no byte acknowledged out of order
+// (send_acked) there is none.
 compact_send :: proc(c: ^Connection, b: ^Buf) {
+	if b.send_acked == 0 {
+		return
+	}
+
 	n := win_run(c, b, .Send, .Acked, b.send_base, b.n, true)
 
 	if n == 0 {
 		return
 	}
+
+	b.send_acked -= n
+	send_advance(c, b, n)
+}
+
+// Moves send_base n bytes on, past bytes every one of which is
+// acknowledged, giving back the blocks wholly below it.
+send_advance :: proc(c: ^Connection, b: ^Buf, n: int) {
+	assert(n > 0 && n <= b.n)
 
 	// An idle stream holds no block.
 	if n == b.n {
@@ -605,65 +617,111 @@ retry_oldest :: proc(c: ^Connection) {
 	}
 }
 
+// Marks acknowledged the journal entries of the packets an ACK names.
 acknowledge_tx :: proc(c: ^Connection, p: Parsed) {
 	if !p.ack {
 		return
 	}
 
 	for &t in journal(c) {
-		if !t.active {
-			continue
-		}
-
-		acked := false
-
-		for ri in 0 ..< p.ack_n {
-			r := p.ack_ranges[ri]
-
-			if t.pn >= r[0] && t.pn <= r[1] {
-				acked = true
-				break
-			}
-		}
-
-		if acked {
-			b := find_buf(c, t.id)
-
-			if b != nil && t.stop {
-				b.stop_acked = true
-				b.stop_retry = false
-			}
-
-			if b != nil && !t.credit && !t.stop && !t.max_data && t.max_streams == {} {
-				n := win_ack(c, b, retained_range(b, t.offset, t.n))
-
-				if t.fin {
-					b.fin_acked = true
-					b.fin_retry = false
-				}
-
-				if t.reset {
-					b.reset_retry = false
-					b.reset_acked = true
-					b.fin_acked = true
-					b.fin_retry = false
-					win_clear(c, b, .Send)
-					b.send_base = b.reset_final
-					b.n = 0
-					b.sent = 0
-					b.retry_pending = false
-				}
-
-				_ = recovery_stream_send_ack(&c.model, b.id, n, t.fin, t.reset)
-				compact_send(c, b)
-				reap_mark(c, b)
-			}
-
-			journal_drop(c, &t)
+		if t.active && acked_number(p, t.pn) {
+			acknowledge_entry(c, &t)
 		}
 	}
 
 	journal_trim(c)
+}
+
+// Takes what an acknowledged journal entry carried as delivered, and drops
+// it.
+acknowledge_entry :: proc(c: ^Connection, t: ^Tx_Packet) {
+	assert(t.active)
+	b := find_buf(c, t.id)
+
+	if b != nil && t.stop {
+		b.stop_acked = true
+		b.stop_retry = false
+	}
+
+	if b != nil && !t.credit && !t.stop && !t.max_data && t.max_streams == {} {
+		lo, n := retained_range(b, t.offset, t.n)
+		fresh := send_ack(c, b, lo, n)
+
+		if t.fin {
+			b.fin_acked = true
+			b.fin_retry = false
+		}
+
+		if t.reset {
+			b.reset_retry = false
+			b.reset_acked = true
+			b.fin_acked = true
+			b.fin_retry = false
+			win_clear(c, b, .Send)
+			b.send_base = b.reset_final
+			b.n = 0
+			b.sent = 0
+			b.send_acked = 0
+			b.retry_pending = false
+		}
+
+		_ = recovery_stream_send_ack(&c.model, b.id, fresh, t.fin, t.reset)
+		reap_mark(c, b)
+	}
+
+	journal_drop(c, t)
+}
+
+// Acknowledges the retained bytes [off, off + n) and returns how many were
+// not acknowledged before. From the frontier (send_base) with nothing
+// acknowledged above it, the in-order case, the frontier moves without a
+// bit touched: bits below send_base are never read. Any other range marks
+// its bits (win_ack), counts them (send_acked), and compacts what became
+// the acknowledged prefix, so the byte at send_base is never acknowledged
+// (send_frontier_open).
+send_ack :: proc(c: ^Connection, b: ^Buf, off: u64, n: int) -> (fresh: int) {
+	assert(n >= 0 && n <= b.n)
+	assert(n == 0 || off >= b.send_base && off + u64(n) <= b.send_base + u64(b.n))
+
+	if n == 0 {
+		return 0
+	}
+
+	if off == b.send_base && b.send_acked == 0 {
+		send_advance(c, b, n)
+		fresh = n
+	} else {
+		fresh = win_ack(c, b, off, n)
+		b.send_acked += fresh
+		compact_send(c, b)
+	}
+
+	assert(fresh >= 0 && fresh <= n)
+	assert(send_frontier_open(c, b))
+
+	when ODIN_TEST {
+		assert(
+			b.send_acked == win_count(c, b, .Send, .Acked, b.send_base, b.n),
+			"send_acked lost count of the bytes acknowledged out of order",
+		)
+	}
+
+	return fresh
+}
+
+// Whether the byte at the frontier, if the stream retains any, is
+// unacknowledged, as send_ack leaves it: an acknowledged one would have been
+// compacted away.
+send_frontier_open :: proc(c: ^Connection, b: ^Buf) -> bool {
+	if b.n == 0 {
+		return b.send_acked == 0
+	}
+
+	if b.send_acked == 0 {
+		return true
+	}
+
+	return !win_bit(c, b, .Send, .Acked, b.send_base)
 }
 
 // Takes the lowest free entry, so that the entries in use stay below tx_end
@@ -1420,8 +1478,10 @@ stream_send_room :: proc(c: ^Connection, id: u64) -> int {
 			return 0
 		}
 
-		acked := win_run(c, b, .Send, .Acked, b.send_base, b.n, true)
-		buffered = b.n - acked
+		// Every retained byte counts: an acknowledged prefix is compacted
+		// away as it is acknowledged (send_ack).
+		assert(send_frontier_open(c, b))
+		buffered = b.n
 		// Room left in the block that already holds the last buffered byte.
 		if buffered > 0 {
 			tail = (p.block - int((b.send_base + u64(b.n)) & u64(p.block - 1))) & (p.block - 1)
@@ -1981,6 +2041,28 @@ win_run :: proc(
 	}
 
 	return limit
+}
+
+// How many of the n bits from off are set. Bytes without a block have none.
+win_count :: proc(c: ^Connection, b: ^Buf, d: Direction, which: Bits, off: u64, n: int) -> int {
+	done, set := 0, 0
+
+	for done < n {
+		block, at, count := win_segment(c, b, d, off + u64(done), n - done)
+
+		if block != nil {
+			bits := win_bitmap(c, block, which)
+			span := bit_bytes(at, count, len(bits))
+
+			for k, mask, width in bit_bytes_next(&span) {
+				set += int(intrinsics.count_ones(bits_load(bits, k, width) & mask))
+			}
+		}
+
+		done += count
+	}
+
+	return set
 }
 
 win_bit :: proc(c: ^Connection, b: ^Buf, d: Direction, which: Bits, off: u64) -> bool {

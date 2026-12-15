@@ -366,16 +366,15 @@ stream_pool_acknowledgment_and_retry_bits_stay_disjoint :: proc(t: ^testing.T) {
 	testing.expect(t, b.retry_pending)
 	testing.expect_value(t, win_run(c, b, .Send, .Retry, 1000, 256, false), 100)
 	// Acknowledging clears the retry mark, and an acknowledged byte is not marked again.
-	testing.expect_value(t, win_ack(c, b, 1090, 30), 30)
-	testing.expect_value(t, win_ack(c, b, 1090, 40), 10)
+	testing.expect_value(t, send_ack(c, b, 1090, 30), 30)
+	testing.expect_value(t, send_ack(c, b, 1090, 40), 10)
 	testing.expect_value(t, win_run(c, b, .Send, .Retry, 1000, 256, false), 130)
 	testing.expect_value(t, win_run(c, b, .Send, .Retry, 1130, 126, true), 20)
 	win_retry(c, b, 1000, 256)
 	testing.expect_value(t, win_run(c, b, .Send, .Retry, 1000, 256, true), 90)
 	testing.expect_value(t, win_run(c, b, .Send, .Retry, 1090, 166, false), 40)
 	// Compaction releases the acknowledged prefix and an idle stream holds nothing.
-	testing.expect_value(t, win_ack(c, b, 1000, 256), 216)
-	compact_send(c, b)
+	testing.expect_value(t, send_ack(c, b, 1000, 256), 216)
 	testing.expect(t, b.n == 0 && b.send_base == 1256 && p.held[.Send] == 0)
 	// Every record can hold a full default window in both directions at once.
 	for &r in c.bufs {
@@ -1255,4 +1254,359 @@ send_blocks_are_one_run_from_the_base :: proc(t: ^testing.T) {
 
 	win_clear(c, b, .Send)
 	testing.expect_value(t, win_missing(c, b, .Send, to, to + block), 2)
+}
+
+// A packet the property test sent: up to three frames, of streams of its
+// own choosing.
+Ack_Model_Packet :: struct {
+	pn:      u64,
+	count:   int,
+	streams: [3]int,
+	offsets: [3]u64,
+	sizes:   [3]int,
+	// Acknowledged, or declared lost: either way gone from the journal.
+	gone:    bool,
+}
+
+ACK_MODEL_STREAMS :: 3
+ACK_MODEL_WINDOW :: 4096
+ACK_MODEL_BYTES :: 1 << 15
+
+// One stream of the model: one bool per byte ever written.
+Ack_Model_Stream :: struct {
+	written:      int,
+	acked, retry: [ACK_MODEL_BYTES]bool,
+	// The first byte not acknowledged: the frontier compaction keeps.
+	base:         int,
+}
+
+// Random writes, sends (fresh bytes and retransmissions), acknowledgments
+// and losses over three streams agree with a model of one bool per byte:
+// the acknowledged frontier (send_base), the bitmaps above it, the count of
+// bytes acknowledged out of order and the bytes marked for retry are what
+// marking every acknowledgment bit by bit, as the bitmaps alone did, gives.
+// ACKs carry random ranges, added in any order, overlapping, repeating
+// packets acknowledged or lost before, and spanning retransmissions;
+// send_ack checks its count against the bitmaps on every call (ODIN_TEST).
+@(test)
+acknowledgment_frontier_agrees_with_a_byte_model :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	windows := Stream_Windows {
+		send      = ACK_MODEL_WINDOW,
+		recv      = 256,
+		send_pool = ACK_MODEL_STREAMS * ACK_MODEL_WINDOW,
+		allocator = context.allocator,
+	}
+	testing.expect_value(t, pool_setup(c, windows, 1 << 20), Connection_Error.None)
+	defer pool_release(c)
+	model := new([ACK_MODEL_STREAMS]Ack_Model_Stream)
+	defer free(model)
+	ids: [ACK_MODEL_STREAMS]u64
+
+	for i in 0 ..< ACK_MODEL_STREAMS {
+		ids[i] = u64(4 * i)
+		testing.expect(t, new_record(c, ids[i]) != nil)
+	}
+
+	packets := make([dynamic]Ack_Model_Packet, 0, 4096)
+	defer delete(packets)
+	next_pn: u64 = 0
+	state := rand.create(20261212)
+	context.random_generator = rand.default_random_generator(&state)
+
+	for step in 0 ..< 20000 {
+		switch rand.int_max(10) {
+		case 0, 1:
+			// Write: the application hands a stream more bytes.
+			s := rand.int_max(ACK_MODEL_STREAMS)
+			b := find_buf(c, ids[s])
+			k := min(1 + rand.int_max(3000), ACK_MODEL_WINDOW - b.n, ACK_MODEL_BYTES - model[s].written)
+
+			if k > 0 && win_reserve(c, b, .Send, b.send_base + u64(b.n), b.send_base + u64(b.n + k)) {
+				b.n += k
+				model[s].written += k
+			}
+		case 2, 3, 4:
+			// Send: a packet takes what streams have due, retries first, as
+			// send_owned_stream does.
+			if c.tx_used + 3 > len(c.tx) {
+				continue
+			}
+
+			pkt := Ack_Model_Packet {
+				pn = next_pn,
+			}
+
+			for s in 0 ..< ACK_MODEL_STREAMS {
+				if rand.int_max(2) == 0 {
+					continue
+				}
+
+				b := find_buf(c, ids[s])
+				off, n, _, _, due := stream_next_frame(c, b)
+
+				if !due || n == 0 {
+					continue
+				}
+
+				n = min(n, 1 + rand.int_max(1400))
+				offset := b.send_base + u64(off)
+				testing.expect(t, record_tx(c, {pn = next_pn, id = b.id, offset = offset, n = n}))
+				win_set(c, b, .Send, .Retry, offset, n, false)
+				b.sent = max(b.sent, off + n)
+
+				for i in int(offset) ..< int(offset) + n {
+					model[s].retry[i] = false
+				}
+
+				pkt.streams[pkt.count] = s
+				pkt.offsets[pkt.count] = offset
+				pkt.sizes[pkt.count] = n
+				pkt.count += 1
+			}
+
+			if pkt.count > 0 {
+				append(&packets, pkt)
+				next_pn += 1
+			}
+		case 5, 6, 7:
+			// Acknowledge: random ranges over the packets sent so far, some
+			// of them acknowledged or lost already.
+			if next_pn == 0 {
+				continue
+			}
+
+			parsed := Parsed {
+				ack = true,
+			}
+
+			for _ in 0 ..< 1 + rand.int_max(6) {
+				lo := u64(rand.int_max(int(next_pn)))
+				hi := min(lo + u64(rand.int_max(8)), next_pn - 1)
+				ack_range_add(&parsed, lo, hi)
+			}
+
+			acknowledge_tx(c, parsed)
+
+			for &pkt in packets {
+				if pkt.gone || !acked_number(parsed, pkt.pn) {
+					continue
+				}
+
+				pkt.gone = true
+
+				for f in 0 ..< pkt.count {
+					m := &model[pkt.streams[f]]
+
+					for i in int(pkt.offsets[f]) ..< int(pkt.offsets[f]) + pkt.sizes[f] {
+						m.acked[i] = true
+						m.retry[i] = false
+					}
+				}
+			}
+		case 8, 9:
+			// Lose: one packet in flight is declared lost, as sync_tx does.
+			alive := 0
+
+			for pkt in packets {
+				alive += 0 if pkt.gone else 1
+			}
+
+			if alive == 0 {
+				continue
+			}
+
+			pick := rand.int_max(alive)
+
+			for &pkt in packets {
+				if pkt.gone {
+					continue
+				}
+
+				if pick > 0 {
+					pick -= 1
+					continue
+				}
+
+				for &entry in journal(c) {
+					if entry.active && entry.pn == pkt.pn {
+						mark_retry(c, entry)
+						journal_drop(c, &entry)
+					}
+				}
+
+				journal_trim(c)
+				pkt.gone = true
+
+				for f in 0 ..< pkt.count {
+					m := &model[pkt.streams[f]]
+
+					for i in max(int(pkt.offsets[f]), m.base) ..< int(pkt.offsets[f]) + pkt.sizes[f] {
+						m.retry[i] = m.retry[i] || !m.acked[i]
+					}
+				}
+
+				break
+			}
+		}
+
+		for s in 0 ..< ACK_MODEL_STREAMS {
+			m := &model[s]
+
+			for m.base < m.written && m.acked[m.base] {
+				m.base += 1
+			}
+
+			b := find_buf(c, ids[s])
+			out_of_order := 0
+
+			for i in m.base ..< m.written {
+				if m.acked[i] {
+					out_of_order += 1
+				}
+			}
+
+			if b.send_base != u64(m.base) || b.n != m.written - m.base || b.send_acked != out_of_order {
+				testing.expectf(
+					t,
+					false,
+					"step %d stream %d: base %d n %d out of order %d, model %d, %d, %d",
+					step,
+					s,
+					b.send_base,
+					b.n,
+					b.send_acked,
+					m.base,
+					m.written - m.base,
+					out_of_order,
+				)
+				return
+			}
+
+			for i in m.base ..< m.written {
+				acked := win_bit(c, b, .Send, .Acked, u64(i))
+				retry := win_bit(c, b, .Send, .Retry, u64(i))
+
+				if acked != m.acked[i] || retry != m.retry[i] {
+					testing.expectf(t, false, "step %d stream %d byte %d: acked %v retry %v, model %v %v", step, s, i, acked, retry, m.acked[i], m.retry[i])
+					return
+				}
+			}
+		}
+	}
+
+	for s in 0 ..< ACK_MODEL_STREAMS {
+		testing.expectf(t, model[s].base > ACK_MODEL_BYTES / 4, "stream %d moved only %d bytes", s, model[s].base)
+	}
+}
+
+// send_ack takes an acknowledgment at the frontier, with nothing
+// acknowledged above it, by moving the frontier alone. One above the
+// frontier marks its bits and counts them (send_acked), and the one that
+// closes the gap compacts the prefix at once, so the byte at the frontier is
+// never acknowledged: send_acknowledged need not look.
+@(test)
+send_ack_moves_the_frontier_and_counts_what_is_acknowledged_above_it :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	pool_small(c, context.allocator)
+	defer pool_release(c)
+	b := new_record(c, 0)
+	testing.expect(t, win_reserve(c, b, .Send, 0, 256))
+	b.n = 256
+	b.sent = 256
+
+	// In order: the frontier moves and the block wholly below it goes back.
+	testing.expect_value(t, send_ack(c, b, 0, 130), 130)
+	testing.expect(t, b.send_base == 130 && b.n == 126 && b.sent == 126 && b.send_acked == 0)
+	testing.expect_value(t, b.held[.Send], 1)
+	testing.expect_value(t, win_count(c, b, .Send, .Acked, 130, 126), 0)
+
+	// Above the frontier: marked and counted once each.
+	testing.expect_value(t, send_ack(c, b, 200, 20), 20)
+	testing.expect_value(t, send_ack(c, b, 210, 20), 10)
+	testing.expect_value(t, send_ack(c, b, 240, 5), 5)
+	testing.expect(t, b.send_base == 130 && b.send_acked == 35)
+	testing.expect(t, send_frontier_open(c, b))
+
+	// Part of the gap: the frontier moves to the next unacknowledged byte.
+	testing.expect_value(t, send_ack(c, b, 130, 70), 70)
+	testing.expect(t, b.send_base == 230 && b.n == 26 && b.send_acked == 5)
+
+	// The rest, overlapping what was acknowledged: the stream holds nothing.
+	testing.expect_value(t, send_ack(c, b, 230, 26), 21)
+	testing.expect(t, b.send_base == 256 && b.n == 0 && b.send_acked == 0 && b.held[.Send] == 0)
+
+	// A stream whose first byte is not acknowledged is not known to be read,
+	// whatever is acknowledged after it.
+	d := new_record(c, 4)
+	testing.expect(t, win_reserve(c, d, .Send, 0, 100))
+	d.n = 100
+	testing.expect_value(t, send_ack(c, d, 10, 10), 10)
+	acknowledged, known := send_acknowledged(c, 4)
+	testing.expect(t, !acknowledged && known)
+	testing.expect_value(t, send_ack(c, d, 0, 10), 10)
+	testing.expect(t, d.send_base == 20 && d.send_acked == 0)
+	acknowledged, known = send_acknowledged(c, 4)
+	testing.expect(t, acknowledged && known)
+}
+
+// win_count counts the set bits of a range across blocks; bytes without a
+// block have none.
+@(test)
+win_count_counts_set_bits_across_blocks :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	pool_small(c, context.allocator)
+	defer pool_release(c)
+	b := new_record(c, 0)
+	testing.expect(t, win_reserve(c, b, .Send, 0, 2 * SMALL_BLOCK))
+	b.n = 2 * SMALL_BLOCK
+	testing.expect_value(t, win_ack(c, b, SMALL_BLOCK - 8, 16), 16)
+	testing.expect_value(t, win_ack(c, b, 3, 1), 1)
+	testing.expect_value(t, win_count(c, b, .Send, .Acked, 0, 2 * SMALL_BLOCK), 17)
+	testing.expect_value(t, win_count(c, b, .Send, .Acked, SMALL_BLOCK, SMALL_BLOCK), 8)
+	testing.expect_value(t, win_count(c, b, .Send, .Acked, 4, SMALL_BLOCK - 12), 0)
+	testing.expect_value(t, win_count(c, b, .Send, .Retry, 0, 2 * SMALL_BLOCK), 0)
+	testing.expect_value(t, win_count(c, b, .Send, .Acked, 2 * SMALL_BLOCK, SMALL_BLOCK), 0)
+}
+
+// An acknowledged RESET_STREAM gives the retained bytes up, the count of
+// those acknowledged out of order with them, and a later acknowledgment of
+// data the reset abandoned changes nothing.
+@(test)
+acknowledged_reset_drops_the_out_of_order_count :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	pool_small(c, context.allocator)
+	defer pool_release(c)
+	b := new_record(c, 0)
+	testing.expect(t, win_reserve(c, b, .Send, 0, 200))
+	b.n = 200
+	b.sent = 200
+	b.reset = true
+	b.reset_final = 200
+	testing.expect(t, record_tx(c, {pn = 0, id = 0, offset = 0, n = 100}))
+	testing.expect(t, record_tx(c, {pn = 1, id = 0, offset = 100, n = 100}))
+	testing.expect(t, record_tx(c, {pn = 2, id = 0, offset = 200, reset = true}))
+
+	ack := Parsed {
+		ack = true,
+	}
+	ack_range_add(&ack, 1, 1)
+	acknowledge_tx(c, ack)
+	testing.expect(t, b.send_base == 0 && b.send_acked == 100)
+
+	ack = { ack = true }
+	ack_range_add(&ack, 2, 2)
+	acknowledge_tx(c, ack)
+	testing.expect(t, b.reset_acked && b.send_base == 200 && b.n == 0 && b.send_acked == 0)
+	testing.expect_value(t, b.held[.Send], 0)
+
+	ack = { ack = true }
+	ack_range_add(&ack, 0, 0)
+	acknowledge_tx(c, ack)
+	testing.expect(t, b.send_base == 200 && b.n == 0 && b.send_acked == 0)
+	testing.expect_value(t, c.tx_used, 0)
 }
