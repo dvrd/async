@@ -13,6 +13,7 @@ import "core:net"
 @(require) import "core:sys/posix"
 import "core:testing"
 import "core:time"
+import "shared:async/quic"
 import "shared:async/tls"
 
 // The receive buffer the system gives socket, as getsockopt reports it.
@@ -95,6 +96,75 @@ listener_asks_for_its_receive_buffer :: proc(t: ^testing.T) {
 
 	// LISTENER_RECEIVE_BUFFER_OFF leaves the system's default.
 	testing.expect_value(t, receive_buffer_of_listener(t, store, LISTENER_RECEIVE_BUFFER_OFF), system)
+}
+
+// The listener reads back the receive buffer the system gave it. No system
+// grants an unprivileged socket 1 GiB (Linux caps it at net.core.rmem_max,
+// macOS caps or refuses it past kern.ipc.maxsockbuf), so that listener records less
+// than it asked for, where a host can see it (h3_server_stats). Before, the
+// shortfall passed in silence: at 25,000 connections a VM capped at 212,992
+// octets dropped 95,196 datagrams on a listener that had asked for 4 MiB.
+@(test)
+listener_reports_the_receive_buffer_it_was_granted :: proc(t: ^testing.T) {
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	listen := proc(
+		t: ^testing.T,
+		store: ^tls.Certificate,
+		wanted: int,
+	) -> (asked, granted, reported: int) {
+		l: Server
+		l.config = listener_config_default()
+		l.config.get_certificate = h3_test_get_certificate
+		l.config.get_certificate_user = store
+		l.config.endpoint = {net.IP4_Loopback, 0}
+		l.config.receive_buffer_bytes = wanted
+		_, listened := listener_listen(&l)
+		defer listener_close(&l)
+		testing.expectf(t, listened, "a listener with receive_buffer_bytes %d", wanted)
+		socket, ok := listener_socket(&l)
+		testing.expect(t, ok, "the listener's socket")
+		raw, read := receive_buffer_of(socket)
+		testing.expect(t, read, "getsockopt SO_RCVBUF on the listener")
+
+		return l.ln.receive_wanted, l.ln.receive_granted, raw
+	}
+
+	plain := proc(t: ^testing.T, wanted: int) -> int {
+		socket, error := net.make_unbound_udp_socket(.IP4)
+		assert(error == nil)
+		defer net.close(socket)
+		if wanted > 0 {
+			_ = net.set_option(socket, .Receive_Buffer_Size, wanted)
+		}
+		size, ok := quic.socket_receive_buffer(socket)
+		testing.expect(t, ok, "getsockopt SO_RCVBUF")
+
+		return size
+	}
+
+	// A size every system grants is recorded as it was asked: Linux reports
+	// it doubled through getsockopt, and the listener halves that.
+	asked_small, small, reported := listen(t, store, 64 * 1024)
+	testing.expect_value(t, asked_small, 64 * 1024)
+	testing.expect_value(t, small, 64 * 1024)
+	when ODIN_OS == .Linux {
+		testing.expect_value(t, reported, 2 * 64 * 1024)
+	} else {
+		testing.expect_value(t, reported, 64 * 1024)
+	}
+
+	asked, huge, _ := listen(t, store, LISTENER_RECEIVE_BUFFER_MAX)
+	testing.expect_value(t, asked, LISTENER_RECEIVE_BUFFER_MAX)
+	testing.expectf(t, huge > 0 && huge < asked, "a listener that asked for 1 GiB records %d", huge)
+
+	// What it records is what a plain socket that asked the same was given.
+	asked_default, by_default, _ := listen(t, store, 0)
+	testing.expect_value(t, asked_default, LISTENER_RECEIVE_BUFFER)
+	testing.expect_value(t, by_default, plain(t, LISTENER_RECEIVE_BUFFER))
+	asked_off, system, _ := listen(t, store, LISTENER_RECEIVE_BUFFER_OFF)
+	testing.expect_value(t, asked_off, 0)
+	testing.expect_value(t, system, plain(t, 0))
 }
 
 @(test)

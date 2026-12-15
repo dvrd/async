@@ -272,6 +272,14 @@ Listener :: struct {
 	max_per_address:       int,
 	retry_above:           int,
 	receive_wanted:        int,
+	// The receive buffer the system gave the socket at listener_listen, as
+	// the request size the kernel's accounting corresponds to
+	// (socket_receive_buffer); less than receive_wanted when the system
+	// capped or refused the request (net.core.rmem_max on Linux,
+	// kern.ipc.maxsockbuf on macOS), and the kernel then drops datagrams a
+	// burst brings past it.
+	// Zero before listener_listen.
+	receive_granted:       int,
 	retry:                 ^Retry_Tokens,
 	reset:                 ^Reset_Secrets,
 	allocator:             mem.Allocator,
@@ -1499,6 +1507,13 @@ listener_listen :: proc(s: ^Listener) -> (int, bool) {
 	if s.receive_wanted > 0 {
 		_ = net.set_option(fd, .Receive_Buffer_Size, s.receive_wanted)
 	}
+
+	// The system caps the request, or refuses it, without failing: what it
+	// granted is read back, so a host can compare it with what was asked
+	// (h3_server_stats).
+	granted, read := socket_receive_buffer(fd)
+	assert(read, "getsockopt SO_RCVBUF on a UDP socket")
+	s.receive_granted = granted
 
 	if net.bind(fd, s.endpoint) != .None {
 		listener_close(s)

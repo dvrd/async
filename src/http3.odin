@@ -273,6 +273,9 @@ H3_Server :: struct {
 	_started:    int,
 	_generation: u64,
 	_port:       int,
+	// The smallest UDP receive buffer the system granted a listener of the
+	// port (h3_server_stats): fixed once h3_server_begin returns.
+	_granted:    int,
 	// h3_server_wake, from any thread.
 	_wake:       bool,
 	// Something changed that the capsule sees only on its next step.
@@ -561,6 +564,7 @@ h3_server_open :: proc(
 
 	l._watch = adopted
 	l._port = port
+	l._granted = l._live.ln.receive_granted
 
 	return {}
 }
@@ -633,6 +637,7 @@ h3_shards_start :: proc(
 		}
 
 		server._first = first
+		first._granted = min(first._granted, server._granted)
 		sync.lock(&first._mutex)
 		first._shards[index] = server
 		first._running += 1
@@ -734,6 +739,35 @@ h3_address_count :: proc(user: rawptr, mark: u32) -> int {
 	}
 
 	return count
+}
+
+// What a listener reports of itself; h3_server_stats and server_h3_stats
+// read it.
+H3_Server_Stats :: struct {
+	// The UDP receive buffer each listener of the port asked the system for
+	// (receive_buffer_bytes; zero when it kept the system's), and the
+	// smallest the system granted one of them, as the request size the
+	// kernel's accounting corresponds to. Every listener asks for the same
+	// size, and the kernel spreads the port's datagrams among their sockets,
+	// so the smallest grant is where a burst is dropped first, and one
+	// number compares with the one asked for. Under the wanted size, the
+	// system capped or refused the request (net.core.rmem_max on Linux,
+	// kern.ipc.maxsockbuf on macOS) and the kernel drops the datagrams a
+	// burst brings past it. Both are fixed once h3_server_begin returns.
+	receive_buffer_wanted:  int,
+	receive_buffer_granted: int,
+}
+
+// The listener's stats. Zero before h3_server_begin binds it.
+h3_server_stats :: proc(l: ^H3_Server) -> H3_Server_Stats {
+	if !h3_server_valid(l) {
+		return {}
+	}
+
+	return {
+		receive_buffer_wanted = l._live.ln.receive_wanted,
+		receive_buffer_granted = l._granted,
+	}
 }
 
 // The UDP port the listener is bound to.

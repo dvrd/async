@@ -2,6 +2,7 @@ package quic
 
 import "core:net"
 @(require) import "core:sys/linux"
+@(require) import "core:sys/posix"
 
 // Datagrams a listener takes from its socket in one system call (on Linux,
 // recvmmsg) and hands out one at a time (listener_socket_receive).
@@ -203,5 +204,43 @@ when ODIN_OS == .Linux {
 		}
 
 		return result
+	}
+}
+
+// The receive buffer the system gives socket, as the request size the
+// kernel's accounting corresponds to: Linux doubles a request for its
+// bookkeeping (socket(7)) and reports the doubled value, so it is halved;
+// other systems report what they grant. Linux reports net.core.rmem_default
+// itself for a socket that asked for nothing, so there it is half that.
+socket_receive_buffer :: proc(socket: net.UDP_Socket) -> (octets: int, ok: bool) {
+	value: i32
+
+	when ODIN_OS == .Linux {
+		length := u32(size_of(value))
+		SOL_SOCKET :: 1
+		SO_RCVBUF :: 8
+
+		got := linux.syscall(
+			linux.SYS_getsockopt,
+			linux.Fd(socket),
+			SOL_SOCKET,
+			SO_RCVBUF,
+			&value,
+			&length,
+		)
+
+		if got < 0 {
+			return 0, false
+		}
+
+		return int(value) / 2, true
+	} else {
+		length := posix.socklen_t(size_of(value))
+
+		if posix.getsockopt(posix.FD(socket), posix.SOL_SOCKET, .RCVBUF, &value, &length) != .OK {
+			return 0, false
+		}
+
+		return int(value), true
 	}
 }

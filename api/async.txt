@@ -2474,6 +2474,9 @@ internal	H3_Server_Response.status	field	int
 internal	H3_Server_Response.headers	field	[]Field
 internal	H3_Server_Response.body	field	[]u8
 internal	H3_Server_Response.stream	field	Response_Stream
+internal	H3_Server_Stats	struct	struct
+internal	H3_Server_Stats.receive_buffer_wanted	field	int
+internal	H3_Server_Stats.receive_buffer_granted	field	int
 internal	H3_Server_Tunnel	struct	struct
 internal	H3_Server_Tunnel_Step	type	#type proc(t: ^H3_Server_Tunnel, user: rawptr) -> Resume_Result
 internal	H3_Shard	struct	struct
@@ -3846,6 +3849,7 @@ internal	h3_server_open_requests	proc	proc(l: ^H3_Server) -> int
 internal	h3_server_port	proc	proc(l: ^H3_Server) -> int
 internal	h3_server_resume	proc	proc(l: ^H3_Server) -> Resume_Result
 internal	h3_server_shutdown	proc	proc(l: ^H3_Server, deadline: Deadline)
+internal	h3_server_stats	proc	proc(l: ^H3_Server) -> H3_Server_Stats
 internal	h3_server_stop	proc	proc(l: ^H3_Server)
 internal	h3_server_tunnel_attach	proc	proc(t: ^H3_Server_Tunnel, step: H3_Server_Tunnel_Step, user: rawptr)
 internal	h3_server_tunnel_finish	proc	proc(t: ^H3_Server_Tunnel) -> Error
@@ -4075,6 +4079,7 @@ internal	server_h2_release_records	proc	proc(conn: ^Server_Connection)
 internal	server_h3_handler	proc	proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result
 internal	server_h3_handshake_admit	proc	proc(user: rawptr) -> bool
 internal	server_h3_handshake_release	proc	proc(user: rawptr)
+internal	server_h3_stats	proc	proc(s: ^Server) -> H3_Server_Stats
 internal	server_handler_run	proc	proc(s: ^Server, rec: ^Server_Request) -> Resume_Result
 internal	server_handshake_evict	proc	proc(s: ^Server, victim: ^Server_Connection)
 internal	server_handshake_release	proc	proc(conn: ^Server_Connection)

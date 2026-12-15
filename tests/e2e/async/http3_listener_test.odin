@@ -77,6 +77,7 @@ H3E_App :: struct {
 	begun:       bool,
 	begin_error: async.Error,
 	port:        int,
+	stats:       async.H3_Server_Stats,
 	stop:        bool,
 	resumes:     int,
 	// The stops h3_server_cancel answered .Waiting.
@@ -224,6 +225,7 @@ h3e_resume :: proc(data: rawptr) -> async.Resume_Result {
 		app.begin_error = async.h3_server_begin(&app.listener, &app.task, app.config, h3e_handler, app)
 		if app.begin_error == nil {
 			app.port = async.h3_server_port(&app.listener)
+			app.stats = async.h3_server_stats(&app.listener)
 		}
 		sync.post(&app.ready)
 		if app.begin_error != nil {
@@ -1013,4 +1015,26 @@ h3_server_tunnels_both_ways :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, app.closed, 2)
 	testing.expect_value(t, app.resets, 0)
+}
+
+// The listener reports the UDP receive buffer it asked for and what the
+// system granted. No system grants an unprivileged socket 1 GiB, so a
+// listener asking for it sees less granted: the shortfall a host checks for,
+// instead of datagrams the kernel dropped in silence.
+@(test)
+h3_server_stats_report_the_receive_buffer :: proc(t: ^testing.T) {
+	app: H3E_App
+	r: async.Runtime
+	if !h3e_start(t, &app, &r, {receive_buffer_bytes = async.H3_MAX_RECEIVE_BUFFER_BYTES}) {
+		return
+	}
+	defer h3e_stop(t, &app)
+	testing.expect_value(t, app.stats.receive_buffer_wanted, async.H3_MAX_RECEIVE_BUFFER_BYTES)
+	testing.expectf(
+		t,
+		app.stats.receive_buffer_granted > 0 && app.stats.receive_buffer_granted < app.stats.receive_buffer_wanted,
+		"granted %d of %d",
+		app.stats.receive_buffer_granted,
+		app.stats.receive_buffer_wanted,
+	)
 }

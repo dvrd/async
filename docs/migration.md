@@ -49,6 +49,12 @@ The unified server gives an upgraded HTTP/1.1 connection's start buffers back on
 
 - **Hosts check:** Saba and surf: a sender that queues more than 256 messages at once without handling `.Pending` must handle it, or raise `max_output_messages`; nothing else to change.
 
+### An HTTP/3 listener reports the receive buffer it was granted (`shared:async/quic`, root `h3_server_stats` and `server_h3_stats`)
+
+`quic.listener_listen` reads back the UDP receive buffer the system gave its socket into the new `quic.Listener.receive_granted`, as the request size the kernel's accounting corresponds to (Linux's doubled `getsockopt` value is halved). The root's new `h3_server_stats` returns an `H3_Server_Stats` with the size asked for and the smallest of the port's listeners' grants (`receive_buffer_wanted`, `receive_buffer_granted`), and the new `server_h3_stats` returns the same for the unified `Server`'s HTTP/3 listener. The request stays best effort: a short grant is no error, and nothing is logged.
+
+- **Hosts check:** compare `receive_buffer_granted` with `receive_buffer_wanted` after `h3_server_begin` or `server_begin`. Below it, the system capped or refused the request: on Linux raise `net.core.rmem_max` to the size asked for (the README's Requirements), or set `receive_buffer_bytes` to what the host grants.
+
 ### An HTTP/3 listener bounds its running handlers across connections, and refuses past it with 503
 
 `H3_Server` counts the handlers started and not finished over every connection, those of closed connections included, and holds at most `max_connections` × `max_request_streams` of them (`h3_handlers_max`, 3,200 by default). A request past that is answered 503 at once, with no record and no handler call. Before, the per-connection cap began again at zero on each new connection, so a client that closed connections while their handlers ran grew the records without bound.

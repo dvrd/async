@@ -93,6 +93,7 @@ US_App :: struct {
 	begin_error: async.Error,
 	port:        int,
 	quic_port:   int,
+	h3_stats:    async.H3_Server_Stats,
 	ready:       sync.Sema,
 	done:        sync.Sema,
 	finished:    bool,
@@ -373,6 +374,7 @@ us_resume :: proc(data: rawptr) -> async.Resume_Result {
 		}
 		app.port = async.server_port(&app.server)
 		app.quic_port = async.server_quic_port(&app.server)
+		app.h3_stats = async.server_h3_stats(&app.server)
 		sync.post(&app.ready)
 	}
 
@@ -1158,6 +1160,41 @@ server_shutdown_resets_what_is_open_at_its_deadline :: proc(t: ^testing.T) {
 	testing.expect(t, intrinsics.atomic_load(&app.hold_reset), "the held request was reset")
 	net.close(client)
 	end_runtime(t, &r)
+}
+
+// The unified server reports what its HTTP/3 listeners asked the system for
+// as their UDP receive buffer, and the smallest buffer one of them was
+// granted. No system grants an unprivileged socket 1 GiB, so a server asking
+// for it sees less granted, as a host checks for.
+@(test)
+server_h3_stats_report_the_receive_buffer :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	config := async.Server_Config {
+		tls       = us_tls(app),
+		protocols = {.HTTP1, .HTTP3},
+		http3     = {listeners = 2, receive_buffer_bytes = async.H3_MAX_RECEIVE_BUFFER_BYTES},
+	}
+	if !us_start(t, app, &r, config) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	stats := app.h3_stats
+	testing.expect_value(t, stats.receive_buffer_wanted, async.H3_MAX_RECEIVE_BUFFER_BYTES)
+	testing.expectf(
+		t,
+		stats.receive_buffer_granted > 0 && stats.receive_buffer_granted < stats.receive_buffer_wanted,
+		"granted %d of %d",
+		stats.receive_buffer_granted,
+		stats.receive_buffer_wanted,
+	)
+	us_stop(t, app)
+	us_end(t, app)
+	testing.expect_value(t, async.server_h3_stats(nil), async.H3_Server_Stats{})
 }
 
 // A cancelled server waits for every HTTP/3 listener of its port before it

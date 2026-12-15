@@ -902,6 +902,15 @@ server_quic_port :: proc(s: ^Server) -> int {
 	return s._quic_port
 }
 
+// The HTTP/3 listener's stats (h3_server_stats); zero without one.
+server_h3_stats :: proc(s: ^Server) -> H3_Server_Stats {
+	if !server_valid(s) {
+		return {}
+	}
+
+	return h3_server_stats(&s._h3)
+}
+
 // The protocol that carries the request.
 request_protocol :: proc(r: ^Server_Request) -> Protocol {
 	if r == nil {
