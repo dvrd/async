@@ -6,6 +6,14 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed after it, so a consumer moving its pin from `v0.13.2` to the next release needs those.
 
+### An HTTP/3 listener holds up to 1,048,576 connections, and grows its table as they come (`shared:async/http/v3`)
+
+`Live_Config.max_connections` (and `H3_Server_Config.max_connections`) may now be up to `MAX_LISTENER_CONNECTIONS`, 1 << 20, where it was 256; the default is still `LISTENER_CONNECTIONS` (32). The table, its connection-id index and the schedule of the listener start empty and grow with the connections held, so a large limit reserves nothing at listen. The `live_prepare` and `listener_listen` refusal below now reads 0 to 1,048,576. Check: a host that relied on a limit above 256 being refused.
+
+### `h3_server_wake` services the connections with a dispatched request, not every connection
+
+A wake from another thread marks the connection of each request the facade holds (one dispatched to a handler), so the next step services those and runs their handlers. It used to service every connection, idle ones included. Check: a host that called `h3_server_wake` to make idle connections send; their timers and datagrams still wake them.
+
 ### HTTP/3 datagrams grow to what the path carries, up to 65527 bytes (`shared:async/quic`)
 
 Path MTU discovery stopped at 4096 bytes (`K_MAX_DATAGRAM`), so over loopback, where nginx sends one datagram per response or less, a 16 KiB response went out in four or five datagrams, and the peer acknowledged every second one. The search now goes up to the largest UDP payload, 65527 (`K_MAX_DATAGRAM`, `CONNECTION_MAX_DATAGRAM`), held to the peer's `max_udp_payload_size` and to what the path and the socket carry. On the bench VM's loopback (h2load, 16 KiB responses, one worker) the server's CPU per request fell from 56 to 30 microseconds and its p99 latency from 165 to 24-42 ms; with four workers from 53 to 29 microseconds. What an endpoint advertises and its receive buffers hold is unchanged: 4096 (`quic.CONNECTION_MAX_RECEIVE`, new, which `http3.RECEIVE_DATAGRAM_CAP` now names). Along with it:
@@ -2698,7 +2706,7 @@ Behaviour to check before switching:
 - The exchange given to `h3_respond` stays the handler's: keep it until `request.closed`, then destroy it. `h3_respond` refuses a status outside 200-599.
 - `h3_tunnel_write` queues into the tunnel's 8 KiB output buffer and returns what it took; `h3_tunnel_writable` is exactly what a write takes now, counting the frame headers. After `h3_tunnel_finish` the tunnel keeps reading until the peer finishes.
 - The listener watches a close-on-exec duplicate of its UDP socket; the capsule still owns and closes the socket itself. `http3.listener_step` is unchanged; `http3.listener_step_drained` also says whether the socket was drained.
-- `live_prepare` and `listener_listen` now refuse `max_connections` outside 0-256 through `live_config_valid`.
+- `live_prepare` and `listener_listen` now refuse `max_connections` outside 0-256 through `live_config_valid` (0 to 1,048,576 since the table grows on demand; see Unreleased).
 
 ### HTTP/3 client (plan 023, phase B)
 
