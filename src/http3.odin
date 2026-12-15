@@ -387,7 +387,7 @@ H3_Server_Tunnel_Step :: #type proc(t: ^H3_Server_Tunnel, user: rawptr) -> Resum
 // thread sends or receives a QUIC datagram: the datagram scratch
 // (quic.scratch_release, up to five of 64 KiB), the UDP batch
 // (http3.udp_batch_release, 131 KiB) and the handshake's CRYPTO preview
-// (http3.handshake_preview_release, 64 KiB). A thread of core:thread, the runtime's
+// (http3.handshake_preview_release, 73 KiB). A thread of core:thread, the runtime's
 // workers included, frees them by itself when it ends; a thread made some
 // other way that ran an HTTP/3 client or listener calls this before it ends,
 // with no HTTP/3 call of its own in progress. Safe to call again.

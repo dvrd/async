@@ -18,6 +18,10 @@ The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed
 
 - **Hosts check:** Saba: a resume that calls `sleep_until` late in a long callback, with a deadline that may pass during that callback, gets `.Pending` and returns `.Waiting` as for any future deadline; one that treated nil as the only outcome for a past deadline must handle `.Pending`. surf: nothing to change.
 
+### A CRYPTO reassembly keeps coverage inline only for windows up to 4 KiB (`shared:async/quic`)
+
+`quic.CRYPTO_INLINE_WINDOW_MAX` is 4096 (inline coverage `CRYPTO_INLINE_COVERAGE_BYTES` 512), where it was 66,560 (8,320): every `quic.Handshake`, the copy an established connection keeps among them, carried coverage for windows its handshake never had. `crypto_reassembly_init` and `quic.handshake_init` return `.Coverage_Required` for a larger window given no `coverage`. Check: a caller with CRYPTO windows over 4 KiB passes coverage of `crypto_reassembly_coverage_size(window)` bytes, as the HTTP/3 server and client now do.
+
 ### An HTTP/3 connection is prepared once (`shared:async/http/v3`)
 
 `live_prepare`, and `live_listen` through it, return false for a connection already prepared (one with its handshake state, a socket, or established), where a second call set up new TLS state and a socket over the first and leaked them. A connection's handshake state now lives apart from it and is freed once it is established. Check: a host that called `live_listen` again on the same `Live`.

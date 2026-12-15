@@ -781,7 +781,7 @@ H3_SCALE_TARGETS :: #config(H3_SCALE_TARGETS, false)
 
 // What an idle, established connection holds today, a ceiling that keeps it
 // from growing until the targets hold.
-IDLE_CONNECTION_NOW :: 560 * 1024
+IDLE_CONNECTION_NOW :: 530 * 1024
 
 Scale_Server :: struct {
 	listener:   Server,

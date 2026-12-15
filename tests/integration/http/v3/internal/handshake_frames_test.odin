@@ -34,6 +34,7 @@ grammar_test_client :: proc() -> ^Client {
 			c.crypto_buf[0][:],
 			c.crypto_buf[1][:],
 			c.crypto_buf[2][:],
+			client_crypto_coverage(c),
 		) ==
 		.None,
 	)

@@ -787,6 +787,8 @@ crypto_owner_unchanged :: proc(a, b: ^Crypto_Reassembly) -> bool {
 @(test)
 crypto_minimum_sparse_bytes_bridge_and_overlap_without_allocation :: proc(t: ^testing.T) {
 	storage: [16384]u8
+	// A window past the inline coverage brings its own.
+	coverage: [16384 / 8]u8
 	r: Crypto_Reassembly
 	one := [1]u8{0xab}
 	prefix: [4096]u8
@@ -794,7 +796,7 @@ crypto_minimum_sparse_bytes_bridge_and_overlap_without_allocation :: proc(t: ^te
 	saved := context.allocator
 	context.allocator = mem.panic_allocator()
 	defer {context.allocator = saved}
-	assert(crypto_reassembly_init(&r, storage[:]) == .None)
+	assert(crypto_reassembly_init(&r, storage[:], coverage[:]) == .None)
 	// An odd permutation visits every one of4096 nonadjacent offsets. The old
 	// span table failed on byte33, although every offset is within this window.
 	for i in 0 ..< 4096 {
@@ -932,7 +934,10 @@ crypto_handshake_larger_explicit_coverage_and_size_accounting :: proc(t: ^testin
 	testing.expect_value(t, h.crypto[0].received_bytes, 1)
 	handshake_fail(&h)
 	testing.expect(t, crypto.is_zero_constant_time(window) == 1 && crypto.is_zero_constant_time(coverage) == 1)
-	testing.expect_value(t, CRYPTO_INLINE_COVERAGE_BYTES, 8320)
+	testing.expect_value(t, CRYPTO_INLINE_COVERAGE_BYTES, 512)
+	// What an established connection keeps of its handshake (the transport's
+	// copy): no coverage for windows it does not have. It was 27,088 bytes.
+	testing.expectf(t, size_of(Handshake) < 4096, "a Handshake is %d bytes", size_of(Handshake))
 	fmt.printf(
 		"CRYPTO bitmap metadata=%d owner=%d Handshake=%d external_74753_window_metadata=%d no-frame-allocation\n",
 		CRYPTO_INLINE_COVERAGE_BYTES,

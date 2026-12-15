@@ -39,6 +39,7 @@ h3_initial_large_hello_max_retry_token :: proc(t: ^testing.T) {
 			c.crypto_buf[0][:],
 			c.crypto_buf[1][:],
 			c.crypto_buf[2][:],
+			client_crypto_coverage(c),
 		) ==
 		.None,
 	)

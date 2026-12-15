@@ -477,6 +477,7 @@ grammar_test_client :: proc() -> ^Client {
 			c.crypto_buf[0][:],
 			c.crypto_buf[1][:],
 			c.crypto_buf[2][:],
+			client_crypto_coverage(c),
 		) ==
 		.None,
 	)
@@ -657,6 +658,7 @@ handshake_initial_rejects_before_cid_and_continues_coalesced_good_initial :: pro
 			c.crypto_buf[0][:],
 			c.crypto_buf[1][:],
 			c.crypto_buf[2][:],
+			client_crypto_coverage(c),
 		) ==
 		.None,
 	)
@@ -821,6 +823,7 @@ h3_coalesced_client_discards_bad_tag_and_different_destination :: proc(t: ^testi
 			c.crypto_buf[0][:],
 			c.crypto_buf[1][:],
 			c.crypto_buf[2][:],
+			client_crypto_coverage(c),
 		) ==
 		.None,
 	)
@@ -883,6 +886,7 @@ negotiation_test_client :: proc() -> ^Client {
 			c.crypto_buf[0][:],
 			c.crypto_buf[1][:],
 			c.crypto_buf[2][:],
+			client_crypto_coverage(c),
 		) ==
 		.None,
 	)
@@ -1104,6 +1108,7 @@ h3_unauthenticated_initial_does_not_poison_client :: proc(t: ^testing.T) {
 			c.crypto_buf[0][:],
 			c.crypto_buf[1][:],
 			c.crypto_buf[2][:],
+			client_crypto_coverage(c),
 		) ==
 		.None,
 	)
@@ -1152,6 +1157,7 @@ h3_reserved_bits_checked_only_after_authentication :: proc(t: ^testing.T) {
 			c.crypto_buf[0][:],
 			c.crypto_buf[1][:],
 			c.crypto_buf[2][:],
+			client_crypto_coverage(c),
 		) ==
 		.None,
 	)

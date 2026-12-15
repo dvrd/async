@@ -123,6 +123,7 @@ h3_parameter_errors_emit_protected_transport_close_before_teardown :: proc(t: ^t
 			c.crypto_buf[0][:],
 			c.crypto_buf[1][:],
 			c.crypto_buf[2][:],
+			client_crypto_coverage(c),
 		) ==
 		.None,
 	)
@@ -268,7 +269,7 @@ h3_tls_failure_closes_with_crypto_error_at_each_level_the_peer_reads :: proc(t: 
 	c.dcid_len = copy(c.dcid[:], "serverid")
 	c.have_dcid = true
 	assert(
-		quic.handshake_init(&c.hs, .Client, []string{"h3"}, c.crypto_buf[0][:], c.crypto_buf[1][:], c.crypto_buf[2][:]) ==
+		quic.handshake_init(&c.hs, .Client, []string{"h3"}, c.crypto_buf[0][:], c.crypto_buf[1][:], c.crypto_buf[2][:], client_crypto_coverage(c)) ==
 		.None,
 	)
 	defer quic.handshake_fail(&c.hs)

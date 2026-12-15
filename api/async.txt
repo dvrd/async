@@ -2064,6 +2064,7 @@ internal	H3_Client.params	field	[256]u8
 internal	H3_Client.params_len	field	int
 internal	H3_Client.private_key	field	[32]u8
 internal	H3_Client.crypto_buf	field	[3][CLIENT_CRYPTO]u8
+internal	H3_Client.crypto_coverage	field	[3][CLIENT_CRYPTO / 8]u8
 internal	H3_Client.flights	field	[CLIENT_FLIGHTS]Client_Flight
 internal	H3_Client.streams	field	[CLIENT_STREAMS]Client_Stream
 internal	H3_Client.ack_win	field	[3]Ack_Window

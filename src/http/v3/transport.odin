@@ -162,8 +162,9 @@ Handshake_Frame_Check :: struct {
 }
 
 // The storage a packet's CRYPTO frames are previewed in
-// (handshake_frames_validate), taken from the thread rather than the stack:
-// on the stack its LIVE_CAP octets made the client's receive path overflow a
+// (handshake_frames_validate), LIVE_CAP octets of data followed by their
+// LIVE_COVERAGE octets of coverage, taken from the thread rather than the
+// stack: on the stack its data made the client's receive path overflow a
 // 512 KiB thread. A thread takes it from the heap the first time a packet
 // carries CRYPTO frames and keeps it; a thread of core:thread frees it when
 // it ends (handshake_preview_release).
@@ -265,7 +266,7 @@ handshake_frames_validate :: proc(
 
 					if handshake_preview == nil {
 						made, failed := mem.alloc_bytes_non_zeroed(
-							LIVE_CAP,
+							LIVE_CAP + LIVE_COVERAGE,
 							allocator = runtime.heap_allocator(),
 						)
 
@@ -278,8 +279,14 @@ handshake_frames_validate :: proc(
 					}
 
 					previewed = true
-					if cloned := quic.crypto_reassembly_clone(&preview, base, handshake_preview);
-					   cloned != .None {
+					cloned := quic.crypto_reassembly_clone(
+						&preview,
+						base,
+						handshake_preview[:LIVE_CAP],
+						handshake_preview[LIVE_CAP:],
+					)
+
+					if cloned != .None {
 						check.error_code = 1
 						return
 					}
@@ -2261,6 +2268,7 @@ client_receive_retry :: proc(c: ^Client, packet: []u8, view: quic.Packet_View) -
 		   c.crypto_buf[0][:],
 		   c.crypto_buf[1][:],
 		   c.crypto_buf[2][:],
+		   client_crypto_coverage(c),
 	   ) !=
 	   .None {
 		return client_fail(c, .Protocol, "retry handshake init")

@@ -23,6 +23,12 @@ CLIENT_BODY :: 64 * 1024
 CLIENT_CID :: 8
 CLIENT_PN :: 2
 CLIENT_CRYPTO :: 16384
+
+// The coverage a client's handshake reassemblies use (quic.handshake_init).
+client_crypto_coverage :: proc(c: ^Client) -> [3][]u8 {
+	return { c.crypto_coverage[0][:], c.crypto_coverage[1][:], c.crypto_coverage[2][:] }
+}
+
 CLIENT_FLIGHTS :: 8
 // Unidirectional streams the server may open in the connection's life (the
 // client never raises the limit), and tunnels a connection carries at once.
@@ -319,6 +325,8 @@ Client :: struct {
 	params_len:        int,
 	private_key:       [32]u8,
 	crypto_buf:        [3][CLIENT_CRYPTO]u8,
+	// The coverage of the handshake's reassemblies (quic.handshake_init).
+	crypto_coverage:   [3][CLIENT_CRYPTO / 8]u8,
 	flights:           [CLIENT_FLIGHTS]Client_Flight,
 	streams:           [CLIENT_STREAMS]Client_Stream,
 	ack_win:           [3]Ack_Window,
@@ -1508,6 +1516,7 @@ client_start_open :: proc(
 		   c.crypto_buf[0][:],
 		   c.crypto_buf[1][:],
 		   c.crypto_buf[2][:],
+		   client_crypto_coverage(c),
 	   ) !=
 	   .None {
 		return client_fail(c, .Protocol, "handshake init")

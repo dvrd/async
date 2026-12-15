@@ -600,14 +600,21 @@ Live_Crypto :: struct {
 // once the transport took the keys over (live_adopt, live_early_confirm),
 // so an established connection does not keep it.
 Live_Handshake :: struct {
-	// Zeroed when claimed; crypto, last, is not (live_handshake_claim).
+	// Zeroed when claimed; crypto and coverage, last, are not
+	// (live_handshake_claim).
 	hs:            quic.Handshake,
 	owner:         tls.Server_Handshake,
 	initial_mem:   [3][64]u8,
 	crypto_in:     [3]quic.Crypto_Reassembly,
 	handshake_ecn: Handshake_ECN,
 	crypto:        Live_Crypto,
+	// The coverage of each level's reassembly (crypto_in), left unzeroed
+	// like crypto: crypto_reassembly_init zeroes what it uses.
+	coverage:      [3][LIVE_COVERAGE]u8,
 }
+
+// The coverage a reassembly of LIVE_CAP octets needs, a bit an octet.
+LIVE_COVERAGE :: (LIVE_CAP + 7) / 8
 
 Live :: struct {
 	// The QUIC connection the listener demuxes. First field, so the table's
@@ -970,7 +977,11 @@ live_handshake_claim :: proc(state: ^Live) -> bool {
 	mem.zero(state.handshake, int(offset_of(Live_Handshake, crypto)))
 
 	for level in 0 ..< 3 {
-		e := quic.crypto_reassembly_init(&state.crypto_in[level], state.crypto.recv[level][:])
+		e := quic.crypto_reassembly_init(
+			&state.crypto_in[level],
+			state.crypto.recv[level][:],
+			state.coverage[level][:],
+		)
 		assert(e == .None)
 	}
 

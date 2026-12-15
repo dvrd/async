@@ -800,7 +800,12 @@ quic_server_resumed :: proc(hello: []u8) -> bool {
 // Legacy symbols remain source compatible; fragment density no longer uses a
 // span table or returns Span_Exhausted. Normal TLS/H3 windows need no allocation.
 CRYPTO_SPAN_CAP :: 32
-CRYPTO_INLINE_WINDOW_MAX :: 64 * 1024 + 1024
+// The largest window whose coverage a reassembly keeps inline (512 bytes):
+// a QUIC connection's own handshake windows (CONNECTION_CRYPTO_BYTES) fit,
+// and a larger window brings its coverage (crypto_reassembly_init), so a
+// handshake an established connection keeps holds no coverage it does not
+// use.
+CRYPTO_INLINE_WINDOW_MAX :: 4096
 CRYPTO_INLINE_COVERAGE_BYTES :: CRYPTO_INLINE_WINDOW_MAX / 8
 
 Crypto_Error :: enum {

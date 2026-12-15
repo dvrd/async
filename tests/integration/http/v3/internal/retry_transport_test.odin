@@ -463,6 +463,7 @@ h3_retry_client_preserves_packet_numbers_and_hello :: proc(t: ^testing.T) {
 			c.crypto_buf[0][:],
 			c.crypto_buf[1][:],
 			c.crypto_buf[2][:],
+			client_crypto_coverage(c),
 		) ==
 		.None,
 	)
