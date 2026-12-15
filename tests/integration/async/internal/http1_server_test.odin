@@ -3131,7 +3131,8 @@ h1_server_idle_connection_holds_no_request_block :: proc(t: ^testing.T) {
 
 // A connection begun without H1_Server_Config.blocks keeps a pool of its own,
 // which no scope or gauge counts: it keeps no spare, so an idle connection
-// holds no block there either, after an ordinary request.
+// holds no block there either, after an ordinary request: neither its
+// arena's nor its start buffers' (h1_head_open), each freed when given back.
 @(test)
 h1_server_standalone_idle_connection_keeps_no_spare_block :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -3144,13 +3145,15 @@ h1_server_standalone_idle_connection_keeps_no_spare_block :: proc(t: ^testing.T)
 		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello")
 		pool := &fixture.conn._own_blocks
 		for _ in 0 ..< 200 {
-			if sync.atomic_load(&pool.stats.freed) > 0 do break
+			if sync.atomic_load(&pool.stats.freed) >= 2 && block_pool_out_for_test(pool) == 0 do break
 			time.sleep(10 * time.Millisecond)
 		}
 		testing.expect(t, fixture.conn._blocks == pool)
 		testing.expect_value(t, sync.atomic_load(&pool.spares), 0)
 		testing.expect_value(t, block_pool_out_for_test(pool), 0)
-		testing.expect_value(t, sync.atomic_load(&pool.stats.freed), 1)
+		freed := sync.atomic_load(&pool.stats.freed)
+		testing.expectf(t, freed >= 2, "%d blocks freed: the arena's and the start buffers'", freed)
+		testing.expect_value(t, freed, sync.atomic_load(&pool.stats.fresh))
 		testing.expect_value(t, sync.atomic_load(&fixture.conn._arena.stats.blocks), 0)
 	})
 	testing.expect_value(t, fixture.requests, 1)

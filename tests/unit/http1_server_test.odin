@@ -479,18 +479,24 @@ h1_respond_grows_the_head_buffer_for_a_long_head :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(c._out), H1_OUT_START_BYTES)
 }
 
-// Between requests the head buffer returns to H1_HEAD_START_BYTES when what
-// it holds of the next request fits, keeping those bytes, and the response
-// head buffer to H1_OUT_START_BYTES.
+// Between requests, with nothing of the next request read, the start
+// buffers go back with their block, zeroed, and a grown buffer is freed: the
+// connection holds none while it waits. With part of the next request read,
+// the head buffer returns to its start region of the block when what it
+// holds fits, keeping those bytes, and the response head buffer to its own.
 @(test)
 h1_buffers_shrink_to_their_start_sizes :: proc(t: ^testing.T) {
+	pool: budget.Block_Pool
+	testing.expect_value(t, budget.block_pool_init(&pool, {block_bytes = REQUEST_BLOCK_BYTES, keep = 4, backing = context.allocator}), budget.Allocator_Error.None)
+	defer budget.block_pool_destroy(&pool)
 	Case :: struct {
 		used, size: int,
 	}
-	for test in ([]Case{{0, H1_HEAD_START_BYTES}, {100, H1_HEAD_START_BYTES}, {H1_HEAD_START_BYTES, H1_HEAD_START_BYTES}, {H1_HEAD_START_BYTES + 1, 8 * 1024}}) {
+	for test in ([]Case{{0, 0}, {100, H1_HEAD_START_BYTES}, {H1_HEAD_START_BYTES, H1_HEAD_START_BYTES}, {H1_HEAD_START_BYTES + 1, 8 * 1024}}) {
 		c := new(H1_Server)
 		defer free(c)
 		c._allocator = context.allocator
+		c._blocks = &pool
 		c._config.max_head_bytes = H1_DEFAULT_HEAD_BYTES
 		c._input = make([]u8, 8 * 1024)
 		for i in 0 ..< test.used {
@@ -500,29 +506,63 @@ h1_buffers_shrink_to_their_start_sizes :: proc(t: ^testing.T) {
 		c._out = make([]u8, H1_OUT_BYTES)
 		h1_buffers_shrink(c)
 		testing.expectf(t, len(c._input) == test.size, "%d held: %d", test.used, len(c._input))
-		testing.expect_value(t, len(c._out), H1_OUT_START_BYTES)
+		testing.expect_value(t, len(c._out), 0 if test.used == 0 else H1_OUT_START_BYTES)
+		testing.expect_value(t, c._head_block != nil, test.used > 0)
 		for i in 0 ..< test.used {
 			if c._input[i] != u8('a' + i % 26) {
 				testing.expectf(t, false, "%d held: octet %d lost", test.used, i)
 				break
 			}
 		}
-		delete(c._input)
-		delete(c._out)
+		c._at, c._used = 0, 0
+		h1_head_close(c, true)
+		testing.expect(t, c._input == nil && c._out == nil && c._head_block == nil, "all given back")
 	}
+	testing.expect_value(t, budget.block_pool_out(&pool), 0)
 
 	// A limit below the start size is the head buffer's size throughout.
 	c := new(H1_Server)
 	defer free(c)
 	c._allocator = context.allocator
+	c._blocks = &pool
 	c._config.max_head_bytes = 1024
-	c._input = make([]u8, 1024)
-	c._out = make([]u8, H1_OUT_START_BYTES)
-	h1_buffers_shrink(c)
+	testing.expect_value(t, h1_head_open(c), nil)
 	testing.expect_value(t, len(c._input), 1024)
 	testing.expect_value(t, len(c._out), H1_OUT_START_BYTES)
-	delete(c._input)
-	delete(c._out)
+	h1_head_close(c, false)
+}
+
+// The start buffers are taken from the pool when a request is about to be
+// read and given back zeroed once its response is written: the octets of a
+// request and of a response never reach the next connection that takes the
+// block.
+@(test)
+h1_head_block_goes_back_zeroed :: proc(t: ^testing.T) {
+	pool: budget.Block_Pool
+	testing.expect_value(t, budget.block_pool_init(&pool, {block_bytes = REQUEST_BLOCK_BYTES, keep = 4, backing = context.allocator}), budget.Allocator_Error.None)
+	defer budget.block_pool_destroy(&pool)
+	c := new(H1_Server)
+	defer free(c)
+	c._allocator = context.allocator
+	c._blocks = &pool
+	c._config.max_head_bytes = H1_DEFAULT_HEAD_BYTES
+	testing.expect_value(t, h1_head_open(c), nil)
+	block := c._head_block
+	testing.expect(t, block != nil, "taken")
+	request := "GET /secret HTTP/1.1\r\nAuthorization: Bearer s3cr3t\r\n\r\n"
+	c._used = copy(c._input, request)
+	c._out_used = copy(c._out, "HTTP/1.1 200 OK\r\nSet-Cookie: session=1\r\n\r\n")
+	c._at, c._out_at = c._used, c._out_used
+	h1_head_close(c, true)
+	testing.expect_value(t, budget.block_pool_out(&pool), 0)
+	zero := 0
+	for i in 0 ..< REQUEST_BLOCK_BYTES {
+		zero += int(block[i] == 0)
+	}
+	testing.expect_value(t, zero, REQUEST_BLOCK_BYTES)
+	testing.expect_value(t, h1_head_open(c), nil)
+	testing.expect(t, c._head_block == block, "the spare is reused")
+	h1_head_close(c, false)
 }
 
 // h1_response_take puts a chunk's size line behind what c._out still holds,

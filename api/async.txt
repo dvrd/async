@@ -3329,6 +3329,7 @@ internal	h1_arena_begin	proc	proc(c: ^H1_Server) -> budget.Error
 internal	h1_arena_end	proc	proc(c: ^H1_Server)
 internal	h1_body_fail	proc	proc(c: ^H1_Server, error: Error, status: http.HTTP_Status, failure: http.Error) -> Error
 internal	h1_body_read	proc	proc(c: ^H1_Server, buffer: []u8) -> (int, Error)
+internal	h1_buffer_drop	proc	proc(c: ^H1_Server, buffer: ^[]u8)
 internal	h1_buffer_resize	proc	proc(c: ^H1_Server, buffer: ^[]u8, size, keep: int) -> (cause: mem.Allocator_Error, failure: Error, refusal: budget.Scope_Error)
 internal	h1_buffers_shrink	proc	proc(c: ^H1_Server)
 internal	h1_client_config	proc	proc(r: ^Runtime, config: H1_Exchange_Config) -> (H1_Exchange_Config, bool)
@@ -3370,11 +3371,15 @@ internal	h1_exchange_wire	proc	proc(x: ^H1_Exchange, buffer: []u8) -> (int, Erro
 internal	h1_exchange_write	proc	proc(x: ^H1_Exchange, data: []u8) -> (int, Error)
 internal	h1_failure_cause	proc	proc(error: Error, failure: http.Error, decode: Coding_Decode_Error, refusal: budget.Scope_Error) -> Error
 internal	h1_final_step	proc	proc(c: ^H1_Server) -> (result: Resume_Result, more: bool)
+internal	h1_head_block_give	proc	proc(c: ^H1_Server, written: bool)
+internal	h1_head_close	proc	proc(c: ^H1_Server, written: bool)
 internal	h1_head_commit	proc	proc(c: ^H1_Server, head: http.Response_Head, n: int, close: bool)
 internal	h1_head_deadline	proc	proc(c: ^H1_Server, idle: bool) -> Deadline
 internal	h1_head_encode	proc	proc(c: ^H1_Server, head: http.Response_Head) -> (n: int, close: bool, error: Error)
 internal	h1_head_not_started	proc	proc(raw: string) -> bool
+internal	h1_head_open	proc	proc(c: ^H1_Server) -> mem.Allocator_Error
 internal	h1_head_step	proc	proc(c: ^H1_Server) -> (result: Resume_Result, more: bool)
+internal	h1_in_head_block	proc	proc(c: ^H1_Server, buffer: []u8) -> bool
 internal	h1_io_failure	proc	proc(error: Error) -> http.Error
 internal	h1_out_bound	proc	proc(fields: []http.Header) -> int
 internal	h1_out_room	proc	proc(c: ^H1_Server, fields: []http.Header) -> Error
