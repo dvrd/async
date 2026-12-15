@@ -474,15 +474,45 @@ packet_active :: proc(c: ^Connection, pn: u64) -> bool {
 	return false
 }
 
+// Whether an ACK frame acknowledges packet pn: a binary search of its
+// ranges, which are descending and disjoint (ack_range_add), for the first
+// whose smallest is at most pn.
 acked_number :: proc(p: Parsed, pn: u64) -> bool {
-	for i in 0 ..< p.ack_n {
+	lo, hi := 0, p.ack_n
+
+	for lo < hi {
 		ack_step()
-		if pn >= p.ack_ranges[i][0] && pn <= p.ack_ranges[i][1] {
-			return true
+		mid := lo + (hi - lo) / 2
+
+		if p.ack_ranges[mid][0] > pn {
+			lo = mid + 1
+		} else {
+			hi = mid
 		}
 	}
 
-	return false
+	acked := lo < p.ack_n && pn <= p.ack_ranges[lo][1]
+	when ODIN_TEST {
+		assert(acked == acked_number_by_scan(p, pn), "the search missed a range")
+	}
+
+	return acked
+}
+
+when ODIN_TEST {
+	// acked_number by the scan of every range that the search replaced.
+	acked_number_by_scan :: proc(p: Parsed, pn: u64) -> bool {
+		for i in 0 ..< p.ack_n {
+			r := p.ack_ranges[i]
+			assert(r[0] <= r[1])
+			assert(i == 0 || r[1] < p.ack_ranges[i - 1][0], "ranges out of order")
+			if pn >= r[0] && pn <= r[1] {
+				return true
+			}
+		}
+
+		return false
+	}
 }
 
 migration_ack :: proc(c: ^Connection, p: Parsed) {
