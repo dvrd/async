@@ -4116,7 +4116,7 @@ live_due :: proc(p: ^Live, now: i64, wall: time.Time) -> i64 {
 				note(&earliest, transport_us(slot.phase_until))
 			}
 
-		} else if slot.opened && !slot.extended {
+		} else if live_deadline_bounds(&slot) {
 			note_time(&earliest, now, wall, slot.request.deadline)
 		}
 
@@ -4323,9 +4323,12 @@ server_ready_check :: proc(s: ^Server, now: i64) {
 		assert(live_service_skips(p, now), "a connection with due work is out of the ready set")
 		assert(p.due_token != 0, "a connection out of the ready set has no due entry")
 		// Its due time is no later than any of its timers, each read again:
-		// a timer its recorded time left out would never wake it.
+		// a timer its recorded time left out would never wake it. A
+		// wall-clock deadline read again may come a few microseconds earlier
+		// (it is converted through a tick and a wall clock read apart); a
+		// millisecond, the timers' grain, covers that.
 		due := live_due(p, now, quic.turn_clock_wall())
-		assert(p.next_due_us <= due, "a timer comes before its due time")
+		assert(p.next_due_us <= due + 1000, "a timer comes before its due time")
 		// It waits filed as what it is: an idle connection where eviction
 		// looks for one, a busy one where it does not.
 		filed := s.ln.slots[i].class
@@ -4491,6 +4494,20 @@ live_next_due :: proc(p: ^Live, now: i64) -> i64 {
 // microsecond, never early. The tick falls on the next whole
 // LISTENER_MAX_WAIT of transport_now_us, so every held connection is due at
 // the same wake of the listener, not each at its own.
+// Whether the request deadline of slot, without request phases, ends
+// something when it passes (live_prepare_response): a request the peer has
+// not finished, or one its handler has not answered.
+live_deadline_bounds :: proc(slot: ^In_Stream) -> bool {
+	if slot.cancel_pending || slot.id & 3 != 0 || !slot.opened {
+		return false
+	}
+
+	unfinished := !slot.dispatched && !slot.discard
+	unanswered := slot.dispatched && !slot.ready && slot.refused == 0 && !slot.extended
+
+	return unfinished || unanswered
+}
+
 live_held_due :: proc(p: ^Live, now: i64) -> i64 {
 	tick := i64(LISTENER_MAX_WAIT / time.Microsecond)
 	due := (now / tick + 1) * tick
@@ -4505,13 +4522,8 @@ live_held_due :: proc(p: ^Live, now: i64) -> i64 {
 		if slot.released { continue }
 		if slot.cancel_pending { continue }
 
-		if !p.config.request_phases.enabled && slot.id & 3 == 0 && slot.opened {
-			unfinished := !slot.dispatched && !slot.discard
-			unanswered := slot.dispatched && !slot.ready && slot.refused == 0 && !slot.extended
-
-			if unfinished || unanswered {
-				due = min(due, at(now, wall, slot.request.deadline))
-			}
+		if !p.config.request_phases.enabled && live_deadline_bounds(&slot) {
+			due = min(due, at(now, wall, slot.request.deadline))
 		}
 
 		if endpoint := slot.connect;
