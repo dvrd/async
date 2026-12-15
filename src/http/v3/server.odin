@@ -4485,15 +4485,6 @@ live_next_due :: proc(p: ^Live, now: i64) -> i64 {
 	return due
 }
 
-// When a connection that holds requests is due besides live_next_due's
-// timers: its response accounts' tick (LISTENER_MAX_WAIT, which is
-// http.RATE_TICK), the request deadline of a request without phases that the
-// peer has not finished or its handler has not answered
-// (live_prepare_response), and the closing deadline of a tunnel whose handler
-// is done (extended_server_step). A wall-clock deadline is rounded up to the
-// microsecond, never early. The tick falls on the next whole
-// LISTENER_MAX_WAIT of transport_now_us, so every held connection is due at
-// the same wake of the listener, not each at its own.
 // Whether the request deadline of slot, without request phases, ends
 // something when it passes (live_prepare_response): a request the peer has
 // not finished, or one its handler has not answered.
@@ -4508,6 +4499,15 @@ live_deadline_bounds :: proc(slot: ^In_Stream) -> bool {
 	return unfinished || unanswered
 }
 
+// When a connection that holds requests is due besides live_next_due's
+// timers: its response accounts' tick (LISTENER_MAX_WAIT, which is
+// http.RATE_TICK), the request deadline of a request without phases that the
+// peer has not finished or its handler has not answered
+// (live_prepare_response), and the closing deadline of a tunnel whose handler
+// is done (extended_server_step). A wall-clock deadline is rounded up to the
+// microsecond, never early. The tick falls on the next whole
+// LISTENER_MAX_WAIT of transport_now_us, so every held connection is due at
+// the same wake of the listener, not each at its own.
 live_held_due :: proc(p: ^Live, now: i64) -> i64 {
 	tick := i64(LISTENER_MAX_WAIT / time.Microsecond)
 	due := (now / tick + 1) * tick
