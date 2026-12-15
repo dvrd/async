@@ -125,9 +125,9 @@ usl_tls_get :: proc(socket: net.TCP_Socket, roots: ^async.Cert_Pool, deadline: t
 	return served, nil
 }
 
-usl_roots :: proc() -> ^async.Cert_Pool {
+usl_roots :: proc(certificate := H3E_CERT) -> ^async.Cert_Pool {
 	roots := new(async.Cert_Pool, runtime.heap_allocator())
-	added, roots_error := async.cert_pool_parse(roots, H3E_CERT)
+	added, roots_error := async.cert_pool_parse(roots, certificate)
 	assert(added && roots_error == nil)
 	return roots
 }
@@ -144,11 +144,6 @@ USL_Burst_Client :: struct {
 	served: bool,
 	shaken: tls.Error,
 }
-
-// The held newcomer's handshake timeout, in handshakes as usl_tls_cost
-// measured one, and its ceiling.
-USL_NEWCOMER_COSTS :: 20
-USL_NEWCOMER_TIMEOUT_MAX :: 20 * time.Second
 
 // How long a client of the burst waits for its handshake and answer: a hang
 // guard. The last client waits in the listen queue for every handshake ahead
@@ -245,20 +240,28 @@ server_evicts_silent_handshakes_holding_the_cap_for_a_held_newcomer :: proc(t: ^
 	us_end(t, app)
 }
 
-// What a TLS handshake and a GET cost on this host now: one, through a
-// server of its own with no cap reached. Zero when that server did not start
-// or did not serve.
-usl_tls_cost :: proc(t: ^testing.T, roots: ^async.Cert_Pool) -> time.Duration {
+// A P-256 certificate for synthetic.invalid and its key: an ECDSA signature
+// costs the server a small part of an RSA-2048 one.
+USL_P256_CERT :: #load("../../testdata/credentials/p256-valid.pem")
+USL_P256_KEY :: #load("../../testdata/credentials/p256.pem")
+
+// What a TLS handshake and a GET cost on this host now: one, within deadline,
+// through a server of its own with the P-256 certificate and no cap reached.
+// Zero when that server did not start or did not serve.
+usl_tls_cost :: proc(t: ^testing.T, roots: ^async.Cert_Pool, deadline: time.Duration) -> time.Duration {
 	allocator := runtime.heap_allocator()
 	r: async.Runtime
 	us_runtime(&r)
 	app := new(US_App, allocator)
 	defer free(app, allocator)
+	store, store_error := async.certificate_from_pem(USL_P256_CERT, USL_P256_KEY, allocator)
+	assert(store_error == nil)
+	app.store = store
 	cost: time.Duration
 
 	if us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1}}) {
 		began := time.tick_now()
-		served, _ := usl_tls_get(usl_dial(app.port), roots, USL_BURST_GUARD)
+		served, _ := usl_tls_get(usl_dial(app.port), roots, deadline)
 
 		if served {
 			cost = time.tick_since(began)
@@ -276,29 +279,44 @@ usl_tls_cost :: proc(t: ^testing.T, roots: ^async.Cert_Pool) -> time.Duration {
 // ends them: the newcomer is served no sooner than that timeout, counted from
 // before the stalled clients dialed, and soon after it, not refused.
 //
-// The newcomer's own handshake has the same timeout, from its admission, so
-// the timeout is set well above what a handshake costs on the host at the
-// time (usl_tls_cost): a fixed 500 ms was outrun by the server's RSA
-// signature under the address sanitizer on a loaded host, and the newcomer
-// was ended mid-handshake (handshake Connection_Closed, nil or Unknown,
-// depending on where the deadline fell).
+// The newcomer's own handshake has the same timeout, from its admission, and
+// the server ends it mid-handshake when it runs out (handshake
+// Connection_Closed, nil or Unknown, by where the deadline falls). The server
+// signs with a P-256 key, and the timeout is set from what a handshake costs
+// on the host at the time (usl_tls_cost), at least 500 ms.
 @(test)
 server_serves_a_held_newcomer_once_stalled_handshakes_time_out :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 3 * USL_NEWCOMER_TIMEOUT_MAX)
+	testing.set_fail_timeout(t, 60 * time.Second)
 	CAP :: 4
-	roots := usl_roots()
+	// The newcomer's deadline, which also bounds the measured handshake.
+	DEADLINE :: 40 * time.Second
+	// The timeout in measured handshakes, and its range.
+	COSTS :: 20
+	TIMEOUT_MIN :: 500 * time.Millisecond
+	TIMEOUT_MAX :: 10 * time.Second
+	allocator := runtime.heap_allocator()
+	roots := usl_roots(USL_P256_CERT)
 	defer usl_roots_destroy(roots)
-	cost := usl_tls_cost(t, roots)
+	cost := usl_tls_cost(t, roots, DEADLINE)
 	if !testing.expect(t, cost > 0, "a handshake was measured") {
 		return
 	}
 
-	timeout := clamp(USL_NEWCOMER_COSTS * cost, 500 * time.Millisecond, USL_NEWCOMER_TIMEOUT_MAX)
-	allocator := runtime.heap_allocator()
+	timeout := clamp(COSTS * cost, TIMEOUT_MIN, TIMEOUT_MAX)
+	// The timeout, the wake its freed slot sends, the newcomer's own
+	// handshake and a loaded host's margin.
+	bound := timeout + async.SERVER_ACCEPT_RETRY + 2 * cost + 3 * time.Second
+	if !testing.expectf(t, bound < DEADLINE, "a handshake costs %v: the bound %v passes the deadline", cost, bound) {
+		return
+	}
+
 	r: async.Runtime
 	us_runtime(&r)
 	app := new(US_App, allocator)
 	defer free(app, allocator)
+	store, store_error := async.certificate_from_pem(USL_P256_CERT, USL_P256_KEY, allocator)
+	assert(store_error == nil)
+	app.store = store
 	accept := us_tls(app)
 	accept.handshake_timeout = timeout
 	if !us_start(t, app, &r, {tls = accept, protocols = {.HTTP1}, max_handshakes = CAP}) {
@@ -319,15 +337,12 @@ server_serves_a_held_newcomer_once_stalled_handshakes_time_out :: proc(t: ^testi
 	defer for c in stalled {
 		e2e_close_tcp(c)
 	}
-	served, shaken := usl_tls_get(usl_dial(app.port), roots, 2 * USL_NEWCOMER_TIMEOUT_MAX)
+	served, shaken := usl_tls_get(usl_dial(app.port), roots, DEADLINE)
 	took := time.tick_since(started)
 	testing.expectf(t, served, "the newcomer was served (handshake %v)", shaken)
 	// Each stalled handshake was accepted after started, so its timeout ends
 	// after started + timeout: a newcomer served sooner bypassed the cap.
 	testing.expectf(t, took >= timeout, "served after %v, before the stalled handshakes timed out", took)
-	// The timeout, the wake its freed slot sends, the newcomer's own
-	// handshake and a loaded host's margin.
-	bound := timeout + async.SERVER_ACCEPT_RETRY + 10 * cost + 3 * time.Second
 	testing.expectf(t, took < bound, "served after %v; bound %v", took, bound)
 	log.infof("a newcomer past %d stalled handshakes (timeout %v, a handshake %v) was served after %v", CAP, timeout, cost, took)
 	us_stop(t, app)
