@@ -192,8 +192,10 @@ accept_tls_begin_records :: proc(
 			read = stream_tls_try_read,
 			wait = stream_tls_wait_readable,
 			cancel = stream_tls_cancel_readable,
+			empty = stream_tls_read_empty,
 			user = s,
 		},
+		try_write = { write = stream_tls_try_write, user = s },
 		read_buffer = { take = stream_tls_staging_take, user = s } if lazy else {},
 	}
 

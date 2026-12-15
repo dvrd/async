@@ -234,6 +234,154 @@ stream_tls_try_read :: proc(
 	return 0, .Failed, connection_translate_kept(&s._bridge.transport, error, false)
 }
 
+// The TLS engine's hint that a read would find nothing
+// (tls_api.Server_Async_Try_Read.empty): the runtime's read_would_block.
+stream_tls_read_empty :: proc(user: rawptr) -> bool {
+	s := cast(^Stream)user
+
+	return rt.read_would_block(s._socket)
+}
+
+// The TLS engine's write at once (tls_api.Server_Async_Try_Write): the
+// runtime's own socket write, which takes what the socket takes now.
+stream_tls_try_write :: proc(
+	user: rawptr,
+	src: []u8,
+) -> (int, TLS_Try_Write_Result, net.Network_Error) {
+	s := cast(^Stream)user
+	n, error := write(s._socket, src)
+
+	if error == nil {
+		return n, .Wrote, nil
+	}
+
+	if general, ok := error.(rt.General_Error); ok {
+		#partial switch general {
+		case .Pending:
+			return 0, .Would_Block, nil
+		case .Wrong_Task, .Handle_Closed:
+			return 0, .Unavailable, nil
+		}
+	}
+
+	return 0, .Failed, connection_translate_kept(&s._bridge.transport, error, true)
+}
+
+// Whether a TLS server Stream may take the direct path now
+// (tls_api.server_async_read_direct, _write_direct): open, not handed, and
+// its bridge idle: no operation in its slots, no readable wait, no job
+// queued, not driving and not faulted. The engine checks its own side. The
+// Stream, the bridge and the engine run only in callbacks of the Stream's
+// task, one at a time, so nothing changes this between the check and the
+// call but the call itself.
+stream_tls_direct_idle :: proc(s: ^Stream) -> bool {
+	t, b := s._tls, s._bridge
+
+	if t == nil || t.server == nil || s._handed || s._phase != .Open || b == nil {
+		return false
+	}
+
+	e, tr := &b.executor, &b.transport
+
+	return(
+		!b.abandoned &&
+		!b.aborted &&
+		!b.close_submitted &&
+		e._count == 0 &&
+		!e._driving &&
+		e._active == tr &&
+		connection_fault(e) == .None &&
+		tr._read.op == nil &&
+		tr._write.op == nil &&
+		tr._close.op == nil &&
+		!tr._readable.active &&
+		!tr._closing &&
+		!tr._closed
+	)
+}
+
+// A direct write of parts (tls_api.server_async_write_direct) when the
+// Stream may take the direct path; handled false otherwise, and when the
+// engine falls back. What the transport did not take stays the engine's
+// send, which a drive starts at once, as stream_tls_flush does for a
+// write's record.
+stream_tls_write_direct :: proc(
+	s: ^Stream,
+	parts: [][]u8,
+) -> (
+	n: int,
+	error: Error,
+	handled: bool,
+) {
+	t := s._tls
+
+	if t.write_started || !stream_tls_direct_idle(s) {
+		return 0, {}, false
+	}
+
+	if e := connection_budget_error(&s._bridge.executor); e != nil {
+		t.write_error = e
+		stream_note_tls(s)
+		return 0, stream_net_error(s, e), true
+	}
+
+	written, outcome, e := tls_api.server_async_write_direct(t.server, parts)
+
+	#partial switch outcome {
+	case .Done:
+		if !tls_api.server_async_direct_ready(t.server, true) {
+			// The rest of the records is the engine's send now.
+			stream_tls_flush(s)
+		}
+
+		return written, {}, true
+	case .Failed:
+		t.write_error = e if e != nil else net.Network_Error(net.TCP_Send_Error.Unknown)
+		stream_note_tls(s)
+		return 0, stream_net_error(s, t.write_error), true
+	}
+
+	return 0, {}, false
+}
+
+// The wait of a TLS server Stream on the direct path for its peer's input:
+// the runtime's wait on the Stream's socket, as a TCP Stream's, with the
+// earlier of deadline and the bridge's budget. Plaintext or a whole record
+// the engine already holds is progress at once, so no record read ahead
+// waits for a readiness that already came. A wait that consumed the
+// socket's readiness may take what the bridge's next read would have waited
+// on: that read makes its recv (_read_parked).
+stream_tls_direct_wait :: proc(s: ^Stream, deadline: Deadline) -> (Error, bool) {
+	t, b := s._tls, s._bridge
+
+	if tls_api.server_async_direct_pending(t.server) {
+		return {}, true
+	}
+
+	wake := deadline
+
+	if budget := connection_effective_budget(&b.executor);
+	   budget.epoch != 0 && (wake == {} || budget.at < wake.at) {
+		wake = budget
+	}
+
+	b.transport._read_parked = false
+	error := wait_stream(s._socket, true, false, wake)
+
+	switch error {
+	case nil:
+		return {}, true
+	case .Pending:
+		return error_from_runtime(error), false
+	case .Deadline_Exceeded, .Host_Cancelled:
+		// As stream_sleep: the caller yields, and its next read reports the
+		// deadline, the budget or the cancellation.
+		return {}, false
+	}
+
+	return error_from_runtime(error), false
+}
+
 // The TLS engine's readability wait (tls_api.Server_Async_Try_Read): the
 // bridge's, on the Stream's socket.
 stream_tls_wait_readable :: proc(
@@ -312,6 +460,36 @@ stream_read :: proc(s: ^Stream, buffer: []u8, deadline: Deadline) -> (int, Error
 			return 0, stream_net_error(s, t.read_error)
 		}
 
+		if !t.read_started &&
+		   stream_tls_direct_idle(s) &&
+		   tls_api.server_async_direct_ready(t.server, false) {
+			n, outcome, e := tls_api.server_async_read_direct(t.server, buffer)
+
+			switch outcome {
+			case .Done:
+				return n, {}
+			case .Would_Block:
+				if deadline_expired(s._runtime, deadline) {
+					return 0, .Deadline_Exceeded
+				}
+
+				if budget := connection_budget_error(&s._bridge.executor); budget != nil {
+					t.read_error = budget
+					continue
+				}
+
+				return 0, .Pending
+			case .End:
+				t.read_error = net.Connection_Error.Peer_Closed
+				continue
+			case .Failed:
+				failed := net.Network_Error(net.Connection_Error.Protocol_Failed)
+				t.read_error = e if e != nil else failed
+				continue
+			case .Fallback:
+			}
+		}
+
 		if deadline_expired(s._runtime, deadline) {
 			return 0, .Deadline_Exceeded
 		}
@@ -349,6 +527,12 @@ stream_write :: proc(s: ^Stream, data: []u8, deadline: Deadline) -> (int, Error)
 
 	if error := stream_tls_write_ready(s, len(data), deadline); error != nil || len(data) == 0 {
 		return 0, error
+	}
+
+	direct := [1][]u8{ data }
+
+	if n, error, handled := stream_tls_write_direct(s, direct[:]); handled {
+		return n, error
 	}
 
 	if error := stream_tls_outgoing_take(s, len(data)); error != nil {
@@ -393,6 +577,10 @@ stream_write_parts :: proc(s: ^Stream, parts: [][]u8, deadline: Deadline) -> (in
 
 	if error := stream_tls_write_ready(s, total, deadline); error != nil || total == 0 {
 		return 0, error
+	}
+
+	if n, error, handled := stream_tls_write_direct(s, parts); handled {
+		return n, error
 	}
 
 	if error := stream_tls_outgoing_take(s, total); error != nil {
@@ -706,6 +894,16 @@ stream_wait_progress :: proc(
 		if read {
 			if t.staged_at < t.staged_end || t.read_done || t.read_error != nil {
 				return {}, true
+			}
+
+			if !t.read_started &&
+			   stream_tls_direct_idle(s) &&
+			   tls_api.server_async_direct_ready(t.server, false) {
+				if write && (!t.write_started || t.write_done) {
+					return {}, true
+				}
+
+				return stream_tls_direct_wait(s, deadline)
 			}
 
 			if error := stream_tls_submit_read(s); error != nil {

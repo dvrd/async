@@ -2939,6 +2939,16 @@ internal	TLS_Try_Read_Result.Would_Block	member	-
 internal	TLS_Try_Read_Result.End	member	-
 internal	TLS_Try_Read_Result.Failed	member	-
 internal	TLS_Try_Read_Result.Unavailable	member	-
+internal	TLS_Try_Write	alias	tls_api.Server_Async_Try_Write
+internal	TLS_Try_Write	target	struct
+internal	TLS_Try_Write.write	field	proc(user: rawptr, src: []u8) -> (int, Server_Async_Try_Write_Result, net.Network_Error)
+internal	TLS_Try_Write.user	field	rawptr
+internal	TLS_Try_Write_Result	alias	tls_api.Server_Async_Try_Write_Result
+internal	TLS_Try_Write_Result	target	enum
+internal	TLS_Try_Write_Result.Wrote	member	-
+internal	TLS_Try_Write_Result.Would_Block	member	-
+internal	TLS_Try_Write_Result.Failed	member	-
+internal	TLS_Try_Write_Result.Unavailable	member	-
 internal	Task.resume	field	proc(data: rawptr) -> Resume_Result
 internal	Task.data	field	rawptr
 internal	Task.on_done	field	proc(data: rawptr)
@@ -4053,6 +4063,8 @@ internal	stream_sleep	proc	proc(s: ^Stream, wake: Deadline) -> Error
 internal	stream_submit_close	proc	proc(s: ^Stream)
 internal	stream_teardown	proc	proc(s: ^Stream) -> Resume_Result
 internal	stream_tls_cancel_readable	proc	proc(user: rawptr)
+internal	stream_tls_direct_idle	proc	proc(s: ^Stream) -> bool
+internal	stream_tls_direct_wait	proc	proc(s: ^Stream, deadline: Deadline) -> (Error, bool)
 internal	stream_tls_error	proc	proc(s: ^Stream, e: TLS_Error) -> Error
 internal	stream_tls_failure	proc	proc(s: ^Stream) -> TLS_Error
 internal	stream_tls_flush	proc	proc(s: ^Stream)
@@ -4061,12 +4073,15 @@ internal	stream_tls_new	proc	proc(s: ^Stream, lazy_staging := false) -> Error
 internal	stream_tls_outgoing_give	proc	proc(t: ^Stream_TLS, allocator: mem.Allocator)
 internal	stream_tls_outgoing_grant	proc	proc(s: ^Stream, class: int) -> ([^]u8, bool)
 internal	stream_tls_outgoing_take	proc	proc(s: ^Stream, size: int) -> Error
+internal	stream_tls_read_empty	proc	proc(user: rawptr) -> bool
 internal	stream_tls_staging_give	proc	proc(t: ^Stream_TLS, allocator: mem.Allocator)
 internal	stream_tls_staging_take	proc	proc(user: rawptr) -> []u8
 internal	stream_tls_submit_read	proc	proc(s: ^Stream) -> Error
 internal	stream_tls_submit_write	proc	proc(s: ^Stream, n: int) -> (int, Error)
 internal	stream_tls_try_read	proc	proc(user: rawptr, dst: []u8) -> (int, tls_api.Server_Async_Try_Read_Result, net.Network_Error)
+internal	stream_tls_try_write	proc	proc(user: rawptr, src: []u8) -> (int, TLS_Try_Write_Result, net.Network_Error)
 internal	stream_tls_wait_readable	proc	proc(user: rawptr, deadline: time.Tick, done: proc(done_user: rawptr, error: net.Network_Error), done_user: rawptr) -> net.Network_Error
+internal	stream_tls_write_direct	proc	proc(s: ^Stream, parts: [][]u8) -> (n: int, error: Error, handled: bool)
 internal	stream_tls_write_ready	proc	proc(s: ^Stream, size: int, deadline: Deadline) -> Error
 internal	stream_unwind	proc	proc(s: ^Stream, error: Error, failure: TLS_Error = nil) -> Error
 internal	stream_valid	proc	proc(s: ^Stream) -> bool
