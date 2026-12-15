@@ -3439,7 +3439,8 @@ h2_server_fires_the_deadline_of_a_stream_off_the_ready_list :: proc(t: ^testing.
 }
 
 // An extended CONNECT whose handler accepts the tunnel only after an output
-// pass measured its body's rate (body_min_rate) leaves no rate tick behind:
+// pass measured its body's rate (body_min_rate) leaves no rate tick, rate
+// account or deadline heap entry behind:
 // a tunnel has no deadline of its own, so the connection has nothing of it
 // to wake for, now or once that tick would have passed.
 @(test)
@@ -3475,6 +3476,10 @@ h2_server_tunnel_accept_drops_the_body_rate_tick :: proc(t: ^testing.T) {
 	s._driver.task = nil
 	testing.expect_value(t, accepted, nil)
 	testing.expect_value(t, st.rate_check, Deadline{})
+	// No account is ticked for it, and the heap holds nothing of it.
+	testing.expect(t, !st.rate_begun, "the tunnel's body rate account is still begun")
+	testing.expect_value(t, s._rated, 0)
+	testing.expect_value(t, st.due_at, 0)
 
 	h2_sched_pass(&f)
 	testing.expect_value(t, h2_server_next_deadline(s), Deadline{})

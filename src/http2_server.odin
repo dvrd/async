@@ -1232,8 +1232,16 @@ h2_tunnel_accept :: proc(
 	st.tunnel = state
 	// A tunnel has neither deadline nor body rate (h2_tunnel_wake_at steps
 	// one by a deadline): a tick an earlier output pass set would otherwise
-	// wake the connection for nothing, again and again once it passed.
+	// wake the connection for nothing, again and again once it passed, and
+	// its account would be ticked on every handler pass for nothing.
 	st.deadline, st.rate_check = {}, {}
+	h2_server_due_remove(s, st)
+	if st.rate_begun {
+		st.rate_begun = false
+		s._rated -= 1
+		assert(s._rated >= 0)
+	}
+
 	out^ = state.view
 
 	return {}
