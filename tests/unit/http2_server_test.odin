@@ -2009,6 +2009,7 @@ h2_server_open_answers_a_plain_connect_501 :: proc(t: ^testing.T) {
 		s._requests = slots[:]
 		s._high = len(s._requests)
 		s._requests_max = 2
+		h2_test_reserve(s)
 		fields := []hpack.Field{{":method", "CONNECT", false}, {":authority", "example.com:443", false}}
 		event := http2.Headers_Event {
 			stream  = {stream_id = 1},
@@ -2053,6 +2054,7 @@ h2_server_answers_oversized_trailers_431_before_the_head :: proc(t: ^testing.T) 
 	s._requests = slots[:]
 	s._high = len(s._requests)
 	s._requests_max = 2
+	h2_test_reserve(s)
 	fields := []hpack.Field{{":method", "POST", false}, {":path", "/", false}}
 	event := http2.Headers_Event {
 		stream  = {stream_id = 1},
@@ -2094,6 +2096,7 @@ h2_server_open_drops_the_length_of_an_oversized_head :: proc(t: ^testing.T) {
 		s._requests = slots[:]
 		s._high = len(s._requests)
 		s._requests_max = 2
+		h2_test_reserve(s)
 		fields := []hpack.Field{{":method", "POST", false}, {":path", "/", false}}
 		event := http2.Headers_Event {
 			stream    = {stream_id = 1},
@@ -2718,27 +2721,34 @@ h2_tunnel_release_lowers_the_slots_in_use :: proc(t: ^testing.T) {
 // the request records it kept for its next requests, then itself.
 h2_test_server_free :: proc(s: ^H2_Server, allocator: mem.Allocator) {
 	h2_server_free_spares(s)
-	delete(s._due, s._config.allocator)
-	delete(s._by_slot, s._config.allocator)
+	delete(s._schedule, s._config.allocator)
 	free(s, allocator)
+}
+
+// Reserves the output schedule of a server a test put together, as
+// h2_server_begin does, for _requests_max requests and at least every
+// engine slot up to 8 (the fixtures' engines hold fewer). The block comes
+// from the configured allocator (the heap when none is), and
+// h2_test_server_free frees it.
+h2_test_reserve :: proc(s: ^H2_Server) {
+	if s._config.allocator.procedure == nil {
+		s._config.allocator = runtime.heap_allocator()
+	}
+	s._requests_max = max(s._requests_max, len(s._requests), 8)
+	assert(h2_server_reserve(s, s._requests_max, s._config.allocator) == nil)
 }
 
 // Puts the requests a test put in s._requests by hand into the output
 // schedule, as h2_server_open does, and on the ready list, and turns on the
-// engine's output watch (h2_server_schedule), as h2_server_begin does. The
-// schedule's arrays come from the configured allocator (the heap when none
-// is), and h2_test_server_free frees them.
+// engine's output watch (h2_server_schedule), as h2_server_begin does.
 h2_test_schedule :: proc(s: ^H2_Server) {
-	if s._config.allocator.procedure == nil {
-		s._config.allocator = runtime.heap_allocator()
-	}
+	h2_test_reserve(s)
 	h2_server_schedule(s)
 	for st in h2_server_slots(s) {
 		if st == nil {
 			continue
 		}
-		s._requests_max = max(s._requests_max, len(s._requests), int(st.handle.slot) + 1)
-		assert(h2_server_slot_set(s, st))
+		h2_server_slot_set(s, st)
 		h2_server_ready(st)
 	}
 }
@@ -3268,6 +3278,7 @@ h2_sched_init :: proc(f: ^H2_Sched, streams: int, body_chunks: int = 0, block: [
 	s._handler, s._user = h2_sched_handler, f
 	s._requests = make([]^H2_Server_Stream, 2 * streams, heap)
 	s._requests_max = 2 * streams
+	assert(h2_server_reserve(s, s._requests_max, heap) == nil)
 	options := http2.Engine_Options {
 		max_stream_capacity = 2 * streams,
 		control_frame_bytes = 256,
@@ -3333,8 +3344,7 @@ h2_sched_destroy :: proc(f: ^H2_Sched) {
 	}
 	h2_server_free_spares(s)
 	delete(s._requests, heap)
-	delete(s._due, heap)
-	delete(s._by_slot, heap)
+	delete(s._schedule, heap)
 	delete(s._driver.reap, heap)
 	delete(s._driver.tunnels, heap)
 	assert(http2.connection_destroy(&s._driver.engine) == nil)

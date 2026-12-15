@@ -296,9 +296,14 @@ H2_Server :: struct {
 	_ready_head:    ^H2_Server_Stream,
 	_ready_tail:    ^H2_Server_Stream,
 	_ready_count:   int,
+	// The deadline heap and the slot index below, reserved together at
+	// h2_server_begin from the stream limit (h2_server_reserve): nothing of
+	// the schedule is allocated after it.
+	_schedule:      []^H2_Server_Stream,
 	// The deadline heap: the requests off the ready list that have a
 	// deadline or a body rate tick ahead (H2_Server_Stream.due), the earliest
-	// first. _due holds a slot for each of _requests, so a push never grows it.
+	// first. It holds a slot for each request the connection may hold
+	// (_requests_max), so a push never needs more.
 	_due:           []^H2_Server_Stream,
 	_due_count:     int,
 	// The clock the last output pass took the heap's due entries on.
@@ -511,6 +516,13 @@ h2_server_begin :: proc(
 		return error
 	}
 
+	if reserved := h2_server_reserve(s, slots, settings.allocator); reserved != nil {
+		delete(requests, settings.allocator)
+		h2_driver_destroy(&s._driver)
+		s^ = {}
+		return reserved
+	}
+
 	s._self = s
 	s._config = settings
 	s._handler = handler
@@ -523,6 +535,27 @@ h2_server_begin :: proc(
 
 	h2_server_schedule(s)
 	return {}
+}
+
+// Reserves the output schedule for slots requests: the deadline heap and the
+// index of the engine's stream slots, one block, so no request's open or
+// visit allocates for it. The engine's stream slots are fewer than slots
+// (its max_stream_capacity).
+h2_server_reserve :: proc(
+	s: ^H2_Server,
+	slots: int,
+	allocator: mem.Allocator,
+) -> mem.Allocator_Error {
+	assert(slots > 0 && s._schedule == nil)
+	schedule, allocation := make([]^H2_Server_Stream, 2 * slots, allocator)
+
+	if allocation != nil {
+		return allocation
+	}
+
+	s._schedule = schedule
+	s._due, s._by_slot = schedule[:slots], schedule[slots:]
+	return nil
 }
 
 // Asks the server's ready engine to tell it of every stream whose output it
@@ -698,8 +731,7 @@ h2_server_destroy :: proc(s: ^H2_Server) {
 	allocator := s._config.allocator
 	h2_driver_destroy(d)
 	delete(s._requests, allocator)
-	delete(s._due, allocator)
-	delete(s._by_slot, allocator)
+	delete(s._schedule, allocator)
 	any_thread_zero(s, offset_of(H2_Server, _gate))
 }
 
@@ -3785,10 +3817,6 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 		return false
 	}
 
-	if !h2_server_schedule_grow(s, int(event.stream.slot)) {
-		return false
-	}
-
 	st := h2_server_stream_new(s)
 
 	if st == nil {
@@ -3843,9 +3871,7 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 	st.slot = slot
 	s._requests[slot] = st
 	s._high = max(s._high, slot + 1)
-	// The schedule grew for its slot before the record was taken.
-	filed := h2_server_slot_set(s, st)
-	assert(filed)
+	h2_server_slot_set(s, st)
 
 	intrinsics.atomic_add_explicit(&s._stats.streams_total, 1, .Relaxed)
 
@@ -4972,41 +4998,12 @@ h2_server_tunnels_poll :: proc(s: ^H2_Server) {
 	}
 }
 
-// Grows the schedule for a request on the engine's stream slot: the
-// deadline heap to a slot for each of _requests, and _by_slot past slot.
-// False when the allocator refused; what grew stays.
-h2_server_schedule_grow :: proc(s: ^H2_Server, slot: int) -> bool {
-	assert(slot >= 0 && slot < s._requests_max)
-	allocator := s._config.allocator
-
-	if len(s._due) < len(s._requests) && !h2_grow(&s._due, len(s._requests), allocator) {
-		return false
-	}
-
-	if slot >= len(s._by_slot) {
-		size := min(max(slot + 1, 2 * len(s._by_slot), H2_REQUESTS_INITIAL), s._requests_max)
-
-		if !h2_grow(&s._by_slot, size, allocator) {
-			return false
-		}
-	}
-
-	assert(len(s._due) >= len(s._requests) && slot < len(s._by_slot))
-	return true
-}
-
-// Files st under its engine stream slot, for the output watch, the schedule
-// grown for it first (h2_server_schedule_grow). False when the allocator
-// refused.
-h2_server_slot_set :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
+// Files st under its engine stream slot, for the output watch. The index was
+// reserved for every slot (h2_server_reserve).
+h2_server_slot_set :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 	slot := int(st.handle.slot)
-
-	if !h2_server_schedule_grow(s, slot) {
-		return false
-	}
-
+	assert(slot >= 0 && slot < len(s._by_slot))
 	s._by_slot[slot] = st
-	return true
 }
 
 // The order of the deadline heap: a deadline of another runtime has passed
@@ -5030,7 +5027,8 @@ h2_server_due_file :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 		return
 	}
 
-	// _due has a slot for each request (h2_server_schedule_grow).
+	// _due has a slot for each request the connection may hold
+	// (h2_server_reserve).
 	assert(s._due_count < len(s._due))
 	st.due = due
 	s._due[s._due_count] = st
