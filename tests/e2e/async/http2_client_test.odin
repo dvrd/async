@@ -1189,11 +1189,15 @@ h2_client_retries_a_tunnel_once_settings_arrive :: proc(t: ^testing.T) {
 // --- a gzip response, decoded ---
 
 H2C_GZIP_BYTES :: 100000
+// A Brotli body whose stream declares the largest window, 24 bits, and the
+// text it decodes to.
+WIDE_BROTLI :: #load("../../testdata/compress/brotli/text.q5.w24.br")
+WIDE_BROTLI_TEXT :: #load("../../testdata/compress/brotli/text.bin", string)
 
 // A one-connection server of this file: /gzip answers with a gzip body and
 // records the request's accept-encoding; /gzip-short leaves out the body's
 // last four octets (ISIZE) and /gzip-corrupt flips an octet of its CRC32,
-// each within its content-length.
+// each within its content-length; /br-wide answers WIDE_BROTLI as br.
 H2C_Server :: struct {
 	task:     async.Task,
 	socket:   async.Socket,
@@ -1304,6 +1308,10 @@ h2c_server_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request,
 			status, body = 206, encoded[:len(encoded) / 2]
 		}
 		headers := []http.Header{{"Content-Encoding", "gzip"}, {"Content-Type", "text/plain"}}
+		if request.path == "/br-wide" {
+			body = WIDE_BROTLI
+			headers = []http.Header{{"Content-Encoding", "br"}, {"Content-Type", "text/plain"}}
+		}
 		if request.path == "/gzip-two" {
 			// Two fields, one coding each: stacked codings.
 			headers = []http.Header{{"Content-Encoding", "gzip"}, {"Content-Encoding", "gzip"}}
@@ -1476,6 +1484,21 @@ h2_client_gzip_failures_and_head :: proc(t: ^testing.T) {
 	testing.expectf(t, f.error == nil, "HEAD: %v %v", f.error, f.failure)
 	testing.expect_value(t, len(f.body), 0)
 	testing.expect_value(t, f.coding, async.Coding.Identity)
+	h2c_fetch_free(&f)
+}
+
+// A response may declare the largest Brotli window, 24 bits, which
+// Body_Decoder refuses at its default: the client takes it
+// (BODY_DECODER_MAX_BROTLI_WINDOW).
+@(test)
+h2_client_decodes_a_brotli_body_of_the_largest_window :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	f: H2C_Fetch
+	_ = h2c_gzip_fetch(t, {decode = {.Brotli}}, &f, nil, "/br-wide")
+	testing.expectf(t, f.done && f.status == 200 && f.coding == .Brotli, "status %d, coding %v", f.status, f.coding)
+	testing.expectf(t, f.error == nil, "%v %v", f.error, f.failure)
+	testing.expect(t, string(f.body[:]) == WIDE_BROTLI_TEXT, "the body decodes to its text")
 	h2c_fetch_free(&f)
 }
 

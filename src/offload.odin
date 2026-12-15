@@ -122,6 +122,8 @@ Offload_Slot :: struct {
 	// submission (offload_bind_resources); the worker takes it out of the
 	// slot for the run. Zero for an unmanaged job.
 	binding:                                 budget.Binding,
+	// The submit's coding_limit, leased until the job's disposal.
+	coding_limit:                            ^Coding_Limit,
 }
 
 Offload_Disposal :: struct {
@@ -131,6 +133,8 @@ Offload_Disposal :: struct {
 	resources:    budget.Lease,
 	// A binding no worker took: a job disposed of before it was dequeued.
 	binding:      budget.Binding,
+	// The lease to drop (offload_submit_scoped's coding_limit).
+	coding_limit: ^Coding_Limit,
 }
 
 @(thread_local)
@@ -270,6 +274,15 @@ offload_free_storage :: proc(p: ^Offload_Pool) {
 // Deadline. Rejection preserves both source owners. Retained completed results
 // consume slots too, so callers cannot create unbounded unclaimed output.
 // A refusal for max_abandoned is temporary: it clears as abandoned jobs return.
+//
+// coding_limit is the limit the job's codecs count against: run sees it as
+// coding_server_limit, so a codec the job creates with a nil limit counts
+// against it, as in a handler. A handler's job that encodes or decodes passes
+// request_coding_limit(r). The pool holds a lease on it (coding_limit_hold)
+// from an accepted submit until it disposes of the job, whether the job ran,
+// was released or cancelled while queued, or expired, so the limit's server
+// does not end before the job; a refused submit takes no lease. Nil: the
+// job's codecs count against nothing.
 offload_submit_scoped :: proc(
 	p: ^Offload_Pool,
 	work: ^Offload_Work,
@@ -277,6 +290,7 @@ offload_submit_scoped :: proc(
 	deadline: time.Tick = {},
 	resources: budget.Scope = {},
 	unmanaged_bytes: u64 = 0,
+	coding_limit: ^Coding_Limit = nil,
 ) -> (
 	Offload_Handle,
 	Error,
@@ -348,6 +362,9 @@ offload_submit_scoped :: proc(
 	slot.work, slot.notification, slot.deadline = work^, notice, deadline
 	slot.resources = lease
 	slot.binding = binding
+	// Under the pool's lock, before a worker can take the job: the lease
+	// covers the run and is dropped at its disposal (offload_dispose).
+	slot.coding_limit = coding_limit_hold(coding_limit)
 	work^ = {}
 
 	if notification != nil {
@@ -528,13 +545,14 @@ offload_worker_loop :: proc(p: ^Offload_Pool) {
 		run := slot.outcome == .Pending
 		slot.running = run
 		work := slot.work
+		slot_limit := slot.coding_limit
 		binding := slot.binding
 		slot.binding = {}
 		sync.unlock(&p._mu)
 		success := false
 
 		if run {
-			success = offload_run_work(p, work, binding, { p, generation, index })
+			success = offload_run_work(p, work, binding, { p, generation, index }, slot_limit)
 		} else {
 			budget.binding_release(&binding)
 		}
@@ -581,6 +599,7 @@ offload_run_work :: proc(
 	work: Offload_Work,
 	binding: budget.Binding,
 	ctx: Offload_Work_Context,
+	coding_limit: ^Coding_Limit = nil,
 ) -> bool {
 	backing := p._allocator
 	binding := binding
@@ -604,6 +623,9 @@ offload_run_work :: proc(
 	context.allocator = backing
 	context.temp_allocator = mem.dynamic_arena_allocator(&temporary)
 	context.user_ptr = nil
+	outer := coding_server_limit
+	coding_server_limit = coding_limit
+	defer coding_server_limit = outer
 
 	return work.run(work.data, ctx)
 }
@@ -796,6 +818,7 @@ offload_take_disposal_locked :: proc(p: ^Offload_Pool, index: int) -> Offload_Di
 		active       = true,
 		resources    = slot.resources,
 		binding      = slot.binding,
+		coding_limit = slot.coding_limit,
 	}
 
 	generation := slot.generation
@@ -836,6 +859,8 @@ offload_dispose :: proc(p: ^Offload_Pool, disposal: Offload_Disposal) {
 	budget.binding_release(&binding)
 	lease := disposal.resources
 	budget.release(&lease)
+	// Last: the job and its drop are done with the limit.
+	coding_limit_drop(disposal.coding_limit)
 	_callback_pool = previous
 	sync.lock(&p._mu)
 	p._callbacks -= 1

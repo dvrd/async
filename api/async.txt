@@ -1015,7 +1015,7 @@ stable	offload_shutdown	proc	proc(p: ^Offload_Pool)
 stable	offload_stats	proc	proc(p: ^Offload_Pool) -> Offload_Stats
 stable	offload_submit	proc	proc(p: ^Offload_Pool, work: ^Offload_Work, notification: ^Offload_Notification = nil, deadline: time.Tick = {}) -> (Offload_Handle, Error)
 stable	offload_submit_deferred	proc	proc(p: ^Offload_Pool, d: ^Deferred, work: ^Offload_Work, scope: Budget_Scope = {}, deadline: Deadline = {}, unmanaged_bytes: u64 = 0) -> (Offload_Handle, Error)
-stable	offload_submit_scoped	proc	proc(p: ^Offload_Pool, work: ^Offload_Work, notification: ^Offload_Notification = nil, deadline: time.Tick = {}, resources: budget.Scope = {}, unmanaged_bytes: u64 = 0) -> (Offload_Handle, Error)
+stable	offload_submit_scoped	proc	proc(p: ^Offload_Pool, work: ^Offload_Work, notification: ^Offload_Notification = nil, deadline: time.Tick = {}, resources: budget.Scope = {}, unmanaged_bytes: u64 = 0, coding_limit: ^Coding_Limit = nil) -> (Offload_Handle, Error)
 stable	request_allocator	proc	proc(r: ^Server_Request) -> mem.Allocator
 stable	request_authority	proc	proc(r: ^Server_Request) -> string
 stable	request_body_min_rate	proc	proc(r: ^Server_Request, rate: int) -> Error
@@ -1110,6 +1110,8 @@ internal	BODY_DECODER_DEFAULT_BROTLI_WINDOW	const	untyped integer
 internal	BODY_DECODER_DEFAULT_LIMIT	const	untyped integer
 internal	BODY_DECODER_GZIP_MEMBERS	alias	compress_api.GZIP_DECODER_MEMBERS_MAX
 internal	BODY_DECODER_GZIP_MEMBERS	target	untyped integer
+internal	BODY_DECODER_MAX_BROTLI_WINDOW	alias	compress_api.BROTLI_DECODER_WINDOW_MAX
+internal	BODY_DECODER_MAX_BROTLI_WINDOW	target	untyped integer
 internal	BUDGET_MAX_DEPTH	alias	budget.MAX_DEPTH
 internal	BUDGET_MAX_DEPTH	target	untyped integer
 internal	Block_Pools	struct	struct
@@ -1123,6 +1125,8 @@ internal	Body_Decoder_Config.max_decoded_bytes	field	i64
 internal	Body_Decoder_Config.brotli_window	field	int
 internal	Body_Decoder_Config.max_table_bytes	field	int
 internal	Body_Decoder_Config.allocator	field	mem.Allocator
+internal	Body_Decoder_Config.limit	field	^Coding_Limit
+internal	Body_Decoder_Config.uncounted	field	bool
 internal	Body_Encoder	struct	struct
 internal	Body_Encoder_Config	struct	struct
 internal	Body_Encoder_Config.coding	field	Coding
@@ -1225,11 +1229,13 @@ internal	CLIENT_DIAL_RETRY_MAX	const	type_of(time.Second)
 internal	CLIENT_H3_TIMEOUT	alias	CLIENT_DEFAULT_TIMEOUT
 internal	CLIENT_NO_DEADLINE	const	Deadline
 internal	CODING_BROTLI_BEST	const	compress_api.Brotli_Level
+internal	CODING_BROTLI_BEST_MAX_INPUT	const	type_of(mem.Kilobyte)
 internal	CODING_BROTLI_QUICK	const	compress_api.Brotli_Level
 internal	CODING_DEFAULT_GZIP_LEVEL	const	untyped integer
 internal	CODING_DEFAULT_MAX_ENCODERS	const	untyped integer
 internal	CODING_GZIP_BEST	const	deflate.Deflate_Level
 internal	CODING_GZIP_QUICK	const	deflate.Deflate_Level
+internal	CODING_MAX_CALL_BYTES	const	type_of(mem.Megabyte)
 internal	CODING_ONE_SHOT_MAX_INPUT	const	untyped integer
 internal	CONNECTION_LINGER_ROUNDS	const	untyped integer
 internal	CONNECTION_WRITE_ROUNDS	const	untyped integer
@@ -2556,6 +2562,7 @@ internal	Offload_Disposal.notification	field	Offload_Notification
 internal	Offload_Disposal.active	field	bool
 internal	Offload_Disposal.resources	field	budget.Lease
 internal	Offload_Disposal.binding	field	budget.Binding
+internal	Offload_Disposal.coding_limit	field	^Coding_Limit
 internal	Offload_Slot	struct	struct
 internal	Offload_Slot.generation	field	u64
 internal	Offload_Slot.live	field	bool
@@ -2572,6 +2579,7 @@ internal	Offload_Slot.work	field	Offload_Work
 internal	Offload_Slot.notification	field	Offload_Notification
 internal	Offload_Slot.resources	field	budget.Lease
 internal	Offload_Slot.binding	field	budget.Binding
+internal	Offload_Slot.coding_limit	field	^Coding_Limit
 internal	Owned_Chunk.data	field	[]u8
 internal	Owned_Chunk.storage	field	[]u8
 internal	Owned_Chunk.allocator	field	mem.Allocator
@@ -2658,6 +2666,7 @@ internal	Runtime_Snapshot.bookkeeping_storage_bytes	field	u64
 internal	SERVER_ACCEPT_BATCH	const	untyped integer
 internal	SERVER_ACCEPT_RETRY	const	type_of(time.Millisecond)
 internal	SERVER_CLOSE_TIMEOUT	const	type_of(time.Second)
+internal	SERVER_CODING_POLL	const	type_of(time.Millisecond)
 internal	SERVER_DEFAULT_BACKLOG	const	untyped integer
 internal	SERVER_DEFAULT_HANDSHAKES	const	untyped integer
 internal	SERVER_HANDSHAKE_EVICT_QUIET	alias	time.Second
@@ -3260,8 +3269,13 @@ internal	close_stream	target	proc(socket: Socket) -> Error
 internal	coding_deflate_error	proc	proc(failure: deflate.Error) -> Error
 internal	coding_limit_acquire	proc	proc(l: ^Coding_Limit) -> Error
 internal	coding_limit_active	proc	proc(l: ^Coding_Limit) -> int
+internal	coding_limit_busy	proc	proc(l: ^Coding_Limit) -> bool
+internal	coding_limit_drop	proc	proc(l: ^Coding_Limit)
+internal	coding_limit_hold	proc	proc(l: ^Coding_Limit) -> ^Coding_Limit
 internal	coding_limit_release	proc	proc(l: ^Coding_Limit)
+internal	coding_limit_resolve	proc	proc(l: ^Coding_Limit) -> ^Coding_Limit
 internal	coding_negotiate	proc	proc(accept_encoding: string, offered := bit_set[Coding]{.Gzip, .Brotli}) -> Coding
+internal	coding_server_limit	var	^Coding_Limit
 internal	connect_bound_endpoint	alias	rt.connect_bound_endpoint
 internal	connect_bound_endpoint	target	proc(connecting: Connecting_Socket) -> (net.Endpoint, Error)
 internal	connection_abort	proc	proc(e: ^Connection_Executor)
@@ -3901,7 +3915,7 @@ internal	offload_free_storage	proc	proc(p: ^Offload_Pool)
 internal	offload_lookup_locked	proc	proc(handle: Offload_Handle) -> (^Offload_Slot, bool)
 internal	offload_prepare_notice_locked	proc	proc(p: ^Offload_Pool, slot: ^Offload_Slot) -> (Offload_Notification, bool)
 internal	offload_resource_phase	proc	proc(slot: ^Offload_Slot, phase: budget.Job_Phase)
-internal	offload_run_work	proc	proc(p: ^Offload_Pool, work: Offload_Work, binding: budget.Binding, ctx: Offload_Work_Context) -> bool
+internal	offload_run_work	proc	proc(p: ^Offload_Pool, work: Offload_Work, binding: budget.Binding, ctx: Offload_Work_Context, coding_limit: ^Coding_Limit = nil) -> bool
 internal	offload_scope_managed	proc	proc(scope: budget.Scope) -> bool
 internal	offload_take_disposal_locked	proc	proc(p: ^Offload_Pool, index: int) -> Offload_Disposal
 internal	offload_worker_loop	proc	proc(p: ^Offload_Pool)
@@ -3983,6 +3997,7 @@ internal	server_answer_release	proc	proc(rec: ^Server_Request)
 internal	server_call	proc	proc(s: ^Server, rec: ^Server_Request) -> Resume_Result
 internal	server_choose	proc	proc(protocols: bit_set[Protocol], secure: bool, negotiated: string) -> Protocol
 internal	server_close_parked	proc	proc(s: ^Server)
+internal	server_codecs_step	proc	proc(s: ^Server) -> Resume_Result
 internal	server_combine	proc	proc(a, b: Resume_Result) -> Resume_Result
 internal	server_config_resolve	proc	proc(r: ^Runtime, config: Server_Config) -> (Server_Config, bool)
 internal	server_connection_cancel	proc	proc(data: rawptr) -> Resume_Result
@@ -4009,6 +4024,7 @@ internal	server_h2_release_records	proc	proc(conn: ^Server_Connection)
 internal	server_h3_handler	proc	proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result
 internal	server_h3_handshake_admit	proc	proc(user: rawptr) -> bool
 internal	server_h3_handshake_release	proc	proc(user: rawptr)
+internal	server_handler_run	proc	proc(s: ^Server, rec: ^Server_Request) -> Resume_Result
 internal	server_handshake_evict	proc	proc(s: ^Server, victim: ^Server_Connection)
 internal	server_handshake_release	proc	proc(conn: ^Server_Connection)
 internal	server_handshake_room	proc	proc(s: ^Server) -> bool

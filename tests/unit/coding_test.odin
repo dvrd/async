@@ -202,6 +202,179 @@ coding_limit_refuses_encoders_past_its_maximum :: proc(t: ^testing.T) {
 	testing.expect_value(t, coding_limit_active(&negative), 0)
 }
 
+// One-shot Brotli at the best level took 119 MiB for 1 MiB of input. The best
+// level now stops at CODING_BROTLI_BEST_MAX_INPUT, so no call at its defaults
+// takes more than CODING_MAX_CALL_BYTES, on incompressible input, its worst
+// case, as on text: at the largest input, at the best level's largest and
+// just past it.
+@(test)
+coding_encode_smaller_stays_within_the_call_cap :: proc(t: ^testing.T) {
+	noise := make([]u8, CODING_ONE_SHOT_MAX_INPUT, runtime.heap_allocator())
+	defer delete(noise, runtime.heap_allocator())
+	x: u32 = 88172645
+	for &b in noise {
+		x ~= x << 13
+		x ~= x >> 17
+		x ~= x << 5
+		b = u8(x)
+	}
+	text := make([]u8, CODING_ONE_SHOT_MAX_INPUT, runtime.heap_allocator())
+	defer delete(text, runtime.heap_allocator())
+	for &b, i in text {
+		b = noise[(i / 7) % 4096] % 26 + 'a'
+	}
+	sizes := [?]int{CODING_BROTLI_BEST_MAX_INPUT, CODING_BROTLI_BEST_MAX_INPUT + 1, CODING_ONE_SHOT_MAX_INPUT}
+	for input in ([][]u8{noise, text}) {
+		for size in sizes {
+			for coding in ([]Coding{.Brotli, .Gzip}) {
+				for best in ([]bool{true, false}) {
+					tracking: mem.Tracking_Allocator
+					mem.tracking_allocator_init(&tracking, runtime.heap_allocator())
+					allocator := mem.tracking_allocator(&tracking)
+					encoded, error := coding_encode_smaller(coding, input[:size], allocator, best)
+					testing.expect_value(t, error, nil)
+					testing.expectf(
+						t,
+						tracking.peak_memory_allocated <= CODING_MAX_CALL_BYTES,
+						"%v best=%v on %d bytes took %d, past %d",
+						coding,
+						best,
+						size,
+						tracking.peak_memory_allocated,
+						CODING_MAX_CALL_BYTES,
+					)
+					delete(encoded, allocator)
+					mem.tracking_allocator_destroy(&tracking)
+				}
+			}
+		}
+	}
+}
+
+// A Brotli Body_Decoder counts against a Coding_Limit as an encoder does:
+// its window and tables are the heaviest codec state. Gzip and identity
+// decoders hold about 46 KiB and are not counted.
+@(test)
+coding_limit_counts_brotli_decoders :: proc(t: ^testing.T) {
+	limit := Coding_Limit {
+		max_encoders = 2,
+	}
+	encoder: Body_Encoder
+	first, second, gzip: Body_Decoder
+	testing.expect_value(t, body_encoder_init(&encoder, {coding = .Gzip, limit = &limit}), nil)
+	testing.expect_value(t, body_decoder_init(&first, {coding = .Brotli, limit = &limit}), nil)
+	testing.expect_value(t, coding_limit_active(&limit), 2)
+	testing.expect_value(t, body_decoder_init(&second, {coding = .Brotli, limit = &limit}), Error(.Capacity))
+	testing.expect(t, second._brotli == nil && !second._initialized)
+	testing.expect_value(t, body_decoder_init(&gzip, {coding = .Gzip, limit = &limit}), nil)
+	testing.expect_value(t, coding_limit_active(&limit), 2)
+	body_decoder_destroy(&first)
+	testing.expect_value(t, coding_limit_active(&limit), 1)
+	testing.expect_value(t, body_decoder_init(&second, {coding = .Brotli, limit = &limit}), nil)
+	body_decoder_destroy(&second)
+	body_decoder_destroy(&gzip)
+	body_encoder_destroy(&encoder)
+	testing.expect_value(t, coding_limit_active(&limit), 0)
+}
+
+// A counted Brotli decoder takes at most CODING_MAX_CALL_BYTES, so a
+// limit's max_encoders x CODING_MAX_CALL_BYTES bounds what its codecs hold
+// whatever their settings: a stream declaring 24 bits under the largest
+// brotli_window, or 22 bits with max_table_bytes past the rest, fails its
+// first step with .Memory_Limit before anything is allocated for it. An
+// uncounted decoder takes both.
+@(test)
+coding_limit_holds_a_counted_decoder_to_the_call_cap :: proc(t: ^testing.T) {
+	allocator := runtime.heap_allocator()
+	text := #load("../tests/testdata/compress/brotli/text.bin")
+	wide := #load("../tests/testdata/compress/brotli/text.q5.w24.br")
+	usual := #load("../tests/testdata/compress/brotli/text.q5.w22.br")
+	limit: Coding_Limit
+	tables := 13 * mem.Megabyte
+	rows := []struct {
+		stream:  []u8,
+		window:  int,
+		tables:  int,
+	} {
+		{wide, BODY_DECODER_MAX_BROTLI_WINDOW, 0},
+		{usual, 0, tables},
+	}
+	for row in rows {
+		d: Body_Decoder
+		testing.expect(t, body_decoder_init(&d, {coding = .Brotli, brotli_window = row.window, max_table_bytes = row.tables, limit = &limit}) == nil)
+		output, result := coding_decode_all(&d, row.stream, allocator)
+		testing.expect_value(t, result.err, Coding_Decode_Error.Memory_Limit)
+		testing.expect(t, d._window == nil, "nothing allocated past the cap")
+		delete(output, allocator)
+		body_decoder_destroy(&d)
+
+		testing.expect(t, body_decoder_init(&d, {coding = .Brotli, brotli_window = row.window, max_table_bytes = row.tables}) == nil)
+		output, result = coding_decode_all(&d, row.stream, allocator)
+		testing.expect(t, result.err == .None && string(output) == string(text), "an uncounted decoder takes it")
+		delete(output, allocator)
+		body_decoder_destroy(&d)
+	}
+	testing.expect_value(t, coding_limit_active(&limit), 0)
+}
+
+// A lease keeps a limit busy, its owner's cue to wait, without taking a place:
+// a borrower between codecs holds no place, and the limit's places stay free
+// for codecs. A nil limit takes no lease.
+@(test)
+coding_limit_lease_keeps_it_busy_without_a_place :: proc(t: ^testing.T) {
+	limit := Coding_Limit {
+		max_encoders = 1,
+	}
+	testing.expect(t, !coding_limit_busy(&limit))
+	held := coding_limit_hold(&limit)
+	testing.expect(t, held == &limit && coding_limit_busy(&limit), "a lease keeps it busy")
+	testing.expect_value(t, coding_limit_active(&limit), 0)
+	e: Body_Encoder
+	testing.expect_value(t, body_encoder_init(&e, {coding = .Gzip, limit = held}), nil)
+	body_encoder_destroy(&e)
+	coding_limit_drop(held)
+	testing.expect(t, !coding_limit_busy(&limit), "free once the lease is dropped")
+	testing.expect(t, coding_limit_hold(nil) == nil)
+	coding_limit_drop(nil)
+}
+
+// A codec created with a nil limit counts against coding_server_limit, which
+// the server sets to its own limit while it runs a handler: a handler that
+// passes no limit is capped all the same. Without it a nil limit is no cap.
+@(test)
+coding_nil_limit_is_the_server_limit :: proc(t: ^testing.T) {
+	text: [4096]u8
+	for &b, i in text {
+		b = u8('a' + i % 8)
+	}
+	server := Coding_Limit {
+		max_encoders = 1,
+	}
+	coding_server_limit = &server
+	defer coding_server_limit = nil
+	held: Body_Encoder
+	testing.expect_value(t, body_encoder_init(&held, {coding = .Gzip}), nil)
+	testing.expect_value(t, coding_limit_active(&server), 1)
+	other: Body_Encoder
+	testing.expect_value(t, body_encoder_init(&other, {coding = .Brotli}), Error(.Capacity))
+	decoder: Body_Decoder
+	testing.expect_value(t, body_decoder_init(&decoder, {coding = .Brotli}), Error(.Capacity))
+	refused, refusal := coding_encode_smaller(.Gzip, text[:], runtime.heap_allocator())
+	testing.expect(t, refused == nil)
+	testing.expect_value(t, refusal, Error(.Capacity))
+	body_encoder_destroy(&held)
+	testing.expect_value(t, coding_limit_active(&server), 0)
+
+	uncounted: Body_Decoder
+	testing.expect_value(t, body_decoder_init(&uncounted, {coding = .Brotli, uncounted = true}), nil)
+	testing.expect_value(t, coding_limit_active(&server), 0)
+	body_decoder_destroy(&uncounted)
+	coding_server_limit = nil
+	testing.expect_value(t, body_decoder_init(&decoder, {coding = .Brotli}), nil)
+	testing.expect_value(t, coding_limit_active(&server), 0)
+	body_decoder_destroy(&decoder)
+}
+
 // An allocator that answers an allocation with no memory and no error.
 coding_test_nil_allocator :: proc(
 	_: rawptr,
@@ -298,6 +471,8 @@ body_decoder_init_checks_its_config :: proc(t: ^testing.T) {
 	d: Body_Decoder
 	testing.expect_value(t, body_decoder_init(&d, {coding = .Brotli, brotli_window = compress_api.BROTLI_DECODER_WINDOW_MIN - 1}), General_Error.Invalid_Config)
 	testing.expect_value(t, body_decoder_init(&d, {coding = .Brotli, brotli_window = compress_api.BROTLI_DECODER_WINDOW_MAX + 1}), General_Error.Invalid_Config)
+	unused: Coding_Limit
+	testing.expect_value(t, body_decoder_init(&d, {coding = .Brotli, limit = &unused, uncounted = true}), General_Error.Invalid_Config)
 	testing.expect_value(t, body_decoder_init(&d, {coding = .Brotli, max_table_bytes = -1}), General_Error.Invalid_Config)
 	testing.expect(t, !d._initialized && d._gzip == nil && d._brotli == nil && d._window == nil)
 	testing.expect_value(t, body_decoder_step(&d, nil, nil, true).err, Coding_Decode_Error.Invalid_State)
@@ -458,22 +633,43 @@ body_decoder_brotli_takes_the_most_trees :: proc(t: ^testing.T) {
 }
 
 // A brotli stream may declare any window up to WBITS 24 (RFC 7932 section
-// 9.1), and a compliant decoder takes it (section 1.4): the default history
-// decodes the lgwin 24 vectors. The decoder allocates only what the stream
-// declares, and a stream declaring more than brotli_window fails with
-// .Invalid_Config before anything is allocated.
+// 9.1), and a compliant decoder takes it (section 1.4): the largest history
+// decodes the lgwin 24 vectors. The default history is the largest whose
+// decoder fits CODING_MAX_CALL_BYTES, 23 bits: it decodes the reference
+// encoder's 22-bit default and refuses 24 bits, which took 19,673,168 bytes
+// per decoder. The decoder allocates only what the stream declares, and a
+// stream declaring more than brotli_window fails with .Invalid_Config before
+// anything is allocated.
 @(test)
 body_decoder_brotli_takes_the_largest_window :: proc(t: ^testing.T) {
 	allocator := runtime.heap_allocator()
 	text := #load("../tests/testdata/compress/brotli/text.bin")
 	wide := #load("../tests/testdata/compress/brotli/text.q5.w24.br")
+	usual := #load("../tests/testdata/compress/brotli/text.q5.w22.br")
 	narrow := #load("../tests/testdata/compress/brotli/text.q5.w16.br")
-	testing.expect_value(t, BODY_DECODER_DEFAULT_BROTLI_WINDOW, compress_api.BROTLI_DECODER_WINDOW_MAX)
+	testing.expect_value(t, BODY_DECODER_MAX_BROTLI_WINDOW, compress_api.BROTLI_DECODER_WINDOW_MAX)
+	testing.expect_value(t, BODY_DECODER_DEFAULT_BROTLI_WINDOW, 1 << 23 - 16)
+	heaviest := BODY_DECODER_DEFAULT_BROTLI_WINDOW + BODY_DECODER_DEFAULT_BROTLI_TABLE_BYTES + size_of(compress_api.Brotli_Decoder)
+	testing.expectf(t, heaviest <= CODING_MAX_CALL_BYTES, "a default decoder takes at most the call cap (%d)", heaviest)
 
 	d: Body_Decoder
 	testing.expect(t, body_decoder_init(&d, {coding = .Brotli}) == nil)
-	testing.expect(t, d._window == nil, "no history before the stream's first byte")
 	output, result := coding_decode_all(&d, wide, allocator)
+	testing.expect_value(t, result.err, Coding_Decode_Error.Invalid_Config)
+	testing.expect(t, d._window == nil, "the default refuses lgwin 24 before allocating it")
+	delete(output, allocator)
+	body_decoder_destroy(&d)
+
+	testing.expect(t, body_decoder_init(&d, {coding = .Brotli}) == nil)
+	output, result = coding_decode_all(&d, usual, allocator)
+	testing.expect(t, result.err == .None && string(output) == string(text), "the default decodes lgwin 22")
+	testing.expect_value(t, len(d._window), 1 << 22 - 16)
+	delete(output, allocator)
+	body_decoder_destroy(&d)
+
+	testing.expect(t, body_decoder_init(&d, {coding = .Brotli, brotli_window = BODY_DECODER_MAX_BROTLI_WINDOW}) == nil)
+	testing.expect(t, d._window == nil, "no history before the stream's first byte")
+	output, result = coding_decode_all(&d, wide, allocator)
 	testing.expect(t, result.err == .None && result.status == .Done, "the lgwin 24 stream decodes")
 	testing.expect(t, string(output) == string(text), "the lgwin 24 stream decodes to its input")
 	testing.expect_value(t, len(d._window), 1 << 24 - 16)

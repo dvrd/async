@@ -1526,6 +1526,11 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 				coding            = coding,
 				max_encoded_bytes = x._config.max_response_body_bytes,
 				max_decoded_bytes = x._config.max_decoded_bytes,
+				// A response may declare any window RFC 7932 defines. Its memory
+				// is the client's, bounded by its own request limits, and never
+				// counts against a server's, even when a handler drives it.
+				brotli_window     = BODY_DECODER_MAX_BROTLI_WINDOW,
+				uncounted         = true,
 				allocator         = x._allocator,
 			}
 

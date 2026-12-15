@@ -70,8 +70,9 @@ US_Route :: enum {
 	// H1_GZIP_TEXT gzip-coded, with Content-Length and Content-Encoding,
 	// under the server's coding limit; unencoded when the limit is full.
 	Gzip,
-	// Holds a gzip encoder in the server's coding limit until the test
-	// destroys it (US_App.coding_held); 503 when the limit refuses it.
+	// Holds a Brotli decoder in the server's coding limit until the test
+	// destroys it (US_App.coding_held); 503 when the limit refuses it. It
+	// passes no limit: in a handler the server's is the default.
 	Coding_Hold,
 	// "ok", with two set-cookie fields: a=1 and b=2.
 	Set_Cookies,
@@ -141,8 +142,8 @@ US_App :: struct {
 	peers:         [async.Protocol][2]async.Peer_Identity,
 	// What response_deadline returned for /poll.
 	deadline_error: async.Error,
-	// /coding-hold: the encoder held in the server's coding limit.
-	coding_held:    async.Body_Encoder,
+	// /coding-hold: the decoder held in the server's coding limit.
+	coding_held:    async.Body_Decoder,
 	// uk_handler, per protocol: the closing calls it saw.
 	closing:        [async.Protocol]int,
 	// uh_handler, per protocol and head (UH_PATHS): what response_send
@@ -635,7 +636,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		assert(async.response_send(w, &q.x) == nil)
 		q.answered = true
 	case .Coding_Hold:
-		if async.body_encoder_init(&app.coding_held, {coding = .Gzip, limit = async.request_coding_limit(r)}) == nil {
+		if async.body_decoder_init(&app.coding_held, {coding = .Brotli}) == nil {
 			us_answer(w, q, 200, transmute([]u8)string("held"))
 		} else {
 			us_answer(w, q, 503, transmute([]u8)string("full"))
@@ -1307,10 +1308,11 @@ us_raw_exchange :: proc(t: ^testing.T, port: int, request: string, received: []u
 	return got
 }
 
-// Server_Config.max_encoders caps the encoders the handlers run at once
-// through request_coding_limit: with one held, a response the handler would
-// compress goes out unencoded, and once it is released the next is encoded
-// again.
+// Server_Config.max_encoders caps the heavy codecs the handlers run at once,
+// through request_coding_limit and by default: with a Brotli decoder held by
+// a handler that passed no limit, a response the handler would compress goes
+// out unencoded, and once it is released the next is encoded again. A
+// handler's codecs with no limit were not counted.
 @(test)
 server_sends_a_response_unencoded_past_its_coding_limit :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1335,7 +1337,7 @@ server_sends_a_response_unencoded_past_its_coding_limit :: proc(t: ^testing.T) {
 	testing.expectf(t, !strings.contains(answer, "Content-Encoding"), "unencoded past the limit: %q", answer)
 	testing.expectf(t, strings.has_suffix(answer, H1_GZIP_TEXT), "the plain body: %q", answer)
 
-	async.body_encoder_destroy(&app.coding_held)
+	async.body_decoder_destroy(&app.coding_held)
 	n = us_raw_exchange(t, app.port, gzip, received[:])
 	testing.expectf(t, strings.contains(string(received[:n]), "Content-Encoding: gzip"), "encoded again: %q", string(received[:n]))
 	us_stop(t, app)

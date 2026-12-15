@@ -570,6 +570,42 @@ h3_client_decodes_gzip :: proc(t: ^testing.T) {
 	testing.expect(t, app.offered, "the request offered gzip")
 }
 
+// A response may declare the largest Brotli window, 24 bits, which
+// Body_Decoder refuses at its default: the pool takes it
+// (BODY_DECODER_MAX_BROTLI_WINDOW).
+@(test)
+h3_client_decodes_a_brotli_body_of_the_largest_window :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	app: H3E_App
+	if !h3e_start(t, &app, &r, {}) {
+		return
+	}
+	roots: async.Cert_Pool
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	pool := new(async.H3_Pool)
+	assert(async.h3_pool_init(pool, {decode = {.Brotli}, allocator = runtime.heap_allocator()}) == nil)
+
+	jobs := []H3C_Job{{path = "/br-wide", method = .GET}}
+	defer h3c_free_jobs(jobs)
+	client := new(H3C_Client)
+	defer free(client)
+	h3c_run(client, &app, pool, &roots, jobs)
+	if testing.expect(t, sync.sema_wait_with_timeout(&client.done, 30 * time.Second), "the client finished") {
+		j := &jobs[0]
+		testing.expectf(t, j.error == nil && j.status == 200, "br: %v %d %v", j.error, j.status, j.failure)
+		testing.expect_value(t, j.coding, async.Coding.Brotli)
+		testing.expect(t, string(j.received[:]) == WIDE_BROTLI_TEXT, "the body decodes to its text")
+	}
+
+	h3e_pool_destroy(t, pool)
+	free(pool)
+	async.cert_pool_destroy(&roots)
+	h3e_stop(t, &app)
+}
+
 // D2-10: Content-Encoding on a body with no octets is an empty body, as Go
 // reads it.
 @(test)

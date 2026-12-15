@@ -1033,6 +1033,11 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 	}
 	half := len(brotli) / 2
 	length_form :: "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\n\r\n%s"
+	// A response may declare the largest Brotli window, 24 bits, which
+	// Body_Decoder refuses at its default: the client takes it
+	// (BODY_DECODER_MAX_BROTLI_WINDOW).
+	wide_text := #load("../tests/testdata/compress/brotli/text.bin", string)
+	wide := #load("../tests/testdata/compress/brotli/text.q5.w24.br", string)
 
 	cases := []struct {
 		name:           string,
@@ -1067,6 +1072,14 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 			decode   = {.Gzip, .Brotli},
 			coding   = .Brotli,
 			body     = text,
+			reusable = true,
+		},
+		{
+			name     = "brotli lgwin 24",
+			response = fmt.aprintf("HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: %d\r\n\r\n%s", len(wide), wide, allocator = allocator),
+			decode   = {.Brotli},
+			coding   = .Brotli,
+			body     = wide_text,
 			reusable = true,
 		},
 		{

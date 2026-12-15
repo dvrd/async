@@ -165,7 +165,7 @@ h3e_route :: proc(path: string) -> H3E_Route {
 		return .Step
 	case "/reset":
 		return .Reset
-	case "/gzip", "/gzip-empty", "/gzip-partial", "/gzip-two":
+	case "/gzip", "/gzip-empty", "/gzip-partial", "/gzip-two", "/br-wide":
 		return .Gzip
 	case "/slow":
 		return .Slow
@@ -447,6 +447,8 @@ h3e_handler :: proc(l: ^async.H3_Server, request: ^async.H3_Request, user: rawpt
 				// A range of the coded representation.
 				status = 206
 				append(&q.body, ..encoded[:len(encoded) / 2])
+			case "/br-wide":
+				append(&q.body, ..WIDE_BROTLI)
 			}
 			delete(encoded, runtime.heap_allocator())
 			if async.exchange_init(&q.x, .GET, {}, runtime.heap_allocator()) != nil {
@@ -456,6 +458,9 @@ h3e_handler :: proc(l: ^async.H3_Server, request: ^async.H3_Request, user: rawpt
 			if request.path == "/gzip-two" {
 				// Two fields, one coding each: stacked codings.
 				headers = []http.Header{{"Content-Encoding", "gzip"}, {"Content-Encoding", "gzip"}}
+			}
+			if request.path == "/br-wide" {
+				headers = []http.Header{{"Content-Encoding", "br"}}
 			}
 			if async.exchange_respond(&q.x, {status = status, headers = headers, content_length = i64(len(q.body))}) != nil {
 				return .Done

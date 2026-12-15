@@ -137,12 +137,16 @@ Server_Config :: struct {
 	// established connection does not hold a slot. HTTP/3's own table still
 	// bounds it.
 	max_handshakes:      int,
-	// Response encoders the handlers run at once, counted through the
-	// limit request_coding_limit gives them: a handler passes it to
-	// coding_encode_smaller (.Capacity past the limit) or Body_Encoder_Config.limit
-	// (.Capacity past it) and sends the body unencoded when refused. Zero is
-	// CODING_DEFAULT_MAX_ENCODERS. SERVER_ENCODERS_OFF turns the cap off; any
-	// other negative value is .Invalid_Config.
+	// Heavy codecs the handlers run at once (Coding_Limit): encoders and
+	// Brotli decoders, counted through the limit request_coding_limit gives
+	// them. A codec a handler creates with a nil limit counts against it too
+	// (coding_server_limit). Past it coding_encode_smaller,
+	// body_encoder_init and body_decoder_init return .Capacity: send the body
+	// unencoded, or refuse a coded request body. Each counted codec takes at
+	// most CODING_MAX_CALL_BYTES, so the default, CODING_DEFAULT_MAX_ENCODERS,
+	// holds at most 16 x 16 MiB = 256 MiB. Destroy every codec before the
+	// server. SERVER_ENCODERS_OFF turns the cap off; any other negative value
+	// is .Invalid_Config.
 	max_encoders:        int,
 	// Bytes the server may hold. The count is the uncharged gauge (TLS, Stream
 	// staging, an unmanaged HTTP/2 connection, HTTP/3) plus the root scope's
@@ -318,6 +322,9 @@ Server :: struct {
 	// The handlers' encoders (max_encoders), handed out by
 	// request_coding_limit.
 	_coding:      Coding_Limit,
+	// When the server first waited for its coding limit's codecs and leases
+	// (server_codecs_step).
+	_codecs_since: time.Tick,
 	// Uncharged bytes. Atomic. Connections and the HTTP/3 listener add to it.
 	_gauge:       Load_Gauge,
 	// The TLS connections' record buffers, counted on _gauge.
@@ -621,8 +628,10 @@ server_begin :: proc(
 // error is handled as Saba does: retried at once, retried after a pause, or
 // fatal for the listener), steps the HTTP/3 listener, and once shut down waits
 // for every connection. .Done after server_shutdown, once every connection
-// and the HTTP/3 listener finished, or when the listener failed and nothing
-// is left; then server_destroy (from on_done).
+// and the HTTP/3 listener finished and no codec holds a place in its coding
+// limit (request_coding_limit) or job a lease on it (coding_limit_hold), or
+// when the listener failed and nothing is left; then server_destroy (from
+// on_done).
 server_resume :: proc(s: ^Server) -> Resume_Result {
 	if !server_valid(s) {
 		return .Done
@@ -678,7 +687,7 @@ server_resume :: proc(s: ^Server) -> Resume_Result {
 	open := len(s._connections)
 	sync.unlock(&s._mutex)
 	if open == 0 && !s._h3_on {
-		return .Done
+		return server_codecs_step(s)
 	}
 
 	if s._stop != {} && !s._stragglers {
@@ -775,7 +784,10 @@ any_thread_zero :: proc(record: rawptr, gate_offset: uintptr) {
 
 // The accept task's on_cancel: closes the listener and the HTTP/3 listener
 // (whose handlers run once more with request_closed), cancels every
-// connection and waits until they all retired. Return its result.
+// connection and waits until they all retired, and then until no codec holds
+// a place in the server's coding limit (request_coding_limit) and no job a
+// lease on it (coding_limit_hold): a job a handler offloaded may still encode
+// with it after its request ended. Return its result.
 server_cancel :: proc(s: ^Server) -> Resume_Result {
 	if !server_valid(s) {
 		return .Done
@@ -811,7 +823,45 @@ server_cancel :: proc(s: ^Server) -> Resume_Result {
 	sync.unlock(&s._mutex)
 
 	// A retiring connection wakes this task through the server's signal.
-	return .Done if open == 0 && !s._h3_on else .Waiting
+	if open > 0 || s._h3_on {
+		return .Waiting
+	}
+
+	return server_codecs_step(s)
+}
+
+// How often a server whose connections ended looks again for codecs and
+// leases on its coding limit: nothing signals their release.
+SERVER_CODING_POLL :: 10 * time.Millisecond
+
+// The last step of a server whose connections ended: .Done once no codec
+// holds a place in its coding limit and no borrower a lease
+// (coding_limit_hold), which point at the server; until then it sleeps
+// SERVER_CODING_POLL. A counted codec or lease that is never given back
+// stops the server's end, and so the runtime's join: a leak, which test builds
+// assert on SERVER_CLOSE_TIMEOUT after the wait began. While the runtime
+// stops, the scheduler resumes a cancelled task that waits at once (as every
+// teardown wait), so the step runs until the borrower ends.
+server_codecs_step :: proc(s: ^Server) -> Resume_Result {
+	if !coding_limit_busy(&s._coding) {
+		return .Done
+	}
+
+	if s._codecs_since == {} {
+		s._codecs_since = time.tick_now()
+	}
+
+	when ODIN_TEST {
+		waited := time.tick_since(s._codecs_since)
+		assert(waited < SERVER_CLOSE_TIMEOUT, "a counted codec or lease outlives its server")
+	}
+
+	if error := sleep_until(s._runtime, deadline_after(s._runtime, SERVER_CODING_POLL));
+	   error == .Pending {
+		return .Waiting
+	}
+
+	return .Yield
 }
 
 // Releases what the server holds. Call it from the accept task's on_done,
@@ -824,6 +874,11 @@ server_destroy :: proc(s: ^Server) {
 
 	if !owner_or_idle(s._task, "server_destroy") {
 		return
+	}
+
+	when ODIN_TEST {
+		// A codec or lease on the server's limit points at it.
+		assert(!coding_limit_busy(&s._coding), "a codec outlives its server")
 	}
 
 	server_release(s)
@@ -1112,9 +1167,16 @@ request_allocator :: proc(r: ^Server_Request) -> mem.Allocator {
 	return {}
 }
 
-// The server's cap on the encoders its handlers run at once
-// (Server_Config.max_encoders), for coding_encode_smaller and
-// Body_Encoder_Config.limit. Nil when the server turned the cap off.
+// The server's cap on the heavy codecs its handlers run at once
+// (Server_Config.max_encoders), for coding_encode_smaller,
+// Body_Encoder_Config.limit and Body_Decoder_Config.limit, which a nil limit
+// in a handler selects. Nil when the server turned the cap off. A job the
+// handler offloads runs on another thread: the handler passes this limit as
+// offload_submit_scoped's coding_limit, and the pool leases it from the
+// submit to the job's disposal, ran or not, while the job's codecs count
+// against it. The server does not finish (server_resume, server_cancel) while
+// a codec holds a place or a job a lease, so the limit stays valid for the
+// job however long it runs.
 request_coding_limit :: proc(r: ^Server_Request) -> ^Coding_Limit {
 	if r == nil || r._server == nil || r._server._config.max_encoders == SERVER_ENCODERS_OFF {
 		return nil
@@ -2938,7 +3000,7 @@ server_call :: proc(s: ^Server, rec: ^Server_Request) -> Resume_Result {
 		return .Done if request_closed(rec) else .Waiting
 	}
 
-	result := s._handler(rec, cast(^Server_Response)rec, s._user)
+	result := server_handler_run(s, rec)
 
 	if result == .Done && rec._owned && !request_closed(rec) {
 		rec._finished = true
@@ -2946,6 +3008,17 @@ server_call :: proc(s: ^Server, rec: ^Server_Request) -> Resume_Result {
 	}
 
 	return result
+}
+
+// Runs the handler with the server's coding limit as this thread's
+// coding_server_limit, so the codecs it creates with a nil limit count
+// against Server_Config.max_encoders.
+server_handler_run :: proc(s: ^Server, rec: ^Server_Request) -> Resume_Result {
+	outer := coding_server_limit
+	coding_server_limit = request_coding_limit(rec)
+	defer coding_server_limit = outer
+
+	return s._handler(rec, cast(^Server_Response)rec, s._user)
 }
 
 // Releases the answer the server owns, if any.
@@ -2995,7 +3068,7 @@ server_ws_end :: proc(conn: ^Server_Connection) {
 		rec._ws._end_copy = nil
 	}
 
-	_ = s._handler(rec, cast(^Server_Response)rec, s._user)
+	_ = server_handler_run(s, rec)
 	server_h1_end(conn)
 }
 

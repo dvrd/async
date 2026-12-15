@@ -19,6 +19,8 @@ Client_Test_Site :: struct {
 	task:     Task,
 	server:   Server,
 	handler:  Handler,
+	// Passed to the handler.
+	user:     rawptr,
 	begun:    bool,
 	port:     int,
 	ready:    sync.Sema,
@@ -40,7 +42,7 @@ client_test_site_spawn :: proc(t: ^testing.T, r: ^Runtime, site: ^Client_Test_Si
 					endpoint  = {net.IP4_Loopback, 0},
 					protocols = {.HTTP1},
 				}
-				assert(server_begin(&site.server, &site.task, config, site.handler, nil) == nil)
+				assert(server_begin(&site.server, &site.task, config, site.handler, site.user) == nil)
 				site.port = server_port(&site.server)
 				sync.post(&site.ready)
 			}
