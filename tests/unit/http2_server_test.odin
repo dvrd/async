@@ -3191,6 +3191,9 @@ H2_Sched :: struct {
 	chunk:     int,
 	// The handler leaves the exchange producing: the test ends it.
 	open:      [4]bool,
+	// The handler abandons the request (.Done before it closed) once it
+	// answered, destroying its exchange first, as the facade does.
+	abandon:   [4]bool,
 	exchanges: [4]^Exchange_Body,
 	ended:     [4]bool,
 	reason:    [4]Error,
@@ -3215,6 +3218,16 @@ h2_sched_handler :: proc(server: ^H2_Server, request: ^H2_Request, user: rawptr)
 		return .Done
 	}
 
+	if f.abandon[i] && f.exchanges[i] != nil {
+		// What is left of the exchange after destroy is the handler's: a
+		// mark in its notify shows whether the server wrote to it after.
+		x := f.exchanges[i]
+		exchange_destroy(x)
+		exchange_notify_set(x, h2_sched_abandoned, nil)
+		f.ended[i] = true
+		return .Done
+	}
+
 	if f.exchanges[i] != nil || f.answer[i] < 0 {
 		return .Waiting
 	}
@@ -3236,6 +3249,11 @@ h2_sched_handler :: proc(server: ^H2_Server, request: ^H2_Request, user: rawptr)
 	}
 	h2_server_answer(server, st, x)
 	return .Waiting
+}
+
+// The notify an abandoned exchange keeps: the server never calls or clears it.
+h2_sched_abandoned :: proc(user: rawptr) {
+	panic("the server notified an exchange its handler abandoned")
 }
 
 // body_chunks: the send pool's chunks, the default when zero. block: each
@@ -3647,4 +3665,30 @@ h2_server_exchange_fed_from_outside_its_handler_readies_the_request :: proc(t: ^
 	assert(exchange_finish(x) == nil)
 	h2_sched_pass(&f)
 	testing.expect(t, st.sent == 5 && st.final_sent, "the fed chunk and the end were not sent")
+}
+
+// A handler that abandons its request (returns .Done before it closed) once
+// it answered may destroy and free its exchange first, as the facade does
+// for response_bytes. The server then forgets the exchange without touching
+// it: the request is reset and released, and the memory the exchange was in
+// is never written. Writing to it would be a use after free.
+@(test)
+h2_server_forgets_an_abandoned_exchange_untouched :: proc(t: ^testing.T) {
+	f: H2_Sched
+	f.answer[0], f.chunk, f.open[0], f.abandon[0] = 1, 2, true, true
+	h2_sched_init(&f, 1)
+	defer h2_sched_destroy(&f)
+	for _ in 0 ..< 4 {
+		h2_sched_pass(&f)
+		if f.ended[0] {
+			break
+		}
+		h2_server_mark(h2_sched_stream(&f, 1))
+	}
+	testing.expect(t, f.ended[0], "the handler did not abandon the request")
+	testing.expect(t, h2_sched_stream(&f, 1) == nil, "the abandoned request was not released")
+	// The handler keeps the destroyed exchange's memory (h2_sched_destroy
+	// frees it), so what the server did to it shows.
+	x := f.exchanges[0]
+	testing.expect(t, x != nil && x._notify == h2_sched_abandoned, "the server wrote to the abandoned exchange")
 }

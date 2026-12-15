@@ -1054,6 +1054,9 @@ h2_request_defer :: proc(s: ^H2_Server, id: H2_Stream_Id) -> (Deferred_Producer,
 // went, else on an empty DATA frame.
 //
 // x stays the caller's: keep it alive until request.closed, then destroy it.
+// A handler that abandons the request (.Done before request.closed) may
+// destroy it first, and must not produce into it after: the server forgets
+// it then, without touching it.
 // A response that ends before the request body did resets the stream with
 // NO_ERROR after it drains (RFC 9113 section 8.1). A cancelled or failed x
 // resets the stream. A second answer, or an x not producing, is .Wrong_Phase.
@@ -4539,7 +4542,11 @@ h2_server_run_handlers :: proc(s: ^H2_Server) -> bool {
 
 			if result == .Done {
 				if !st.request.closed {
-					// Abandoned before the stream ended.
+					// Abandoned before the stream ended. The handler may have
+					// destroyed and freed its exchange (the facade does): the
+					// server forgets it without touching it. A destroyed
+					// exchange keeps no notify (exchange_destroy).
+					st.exchange = nil
 					if s._driver.engine_ready {
 						_ = http2.connection_reset(&s._driver.engine, st.handle, .Cancel)
 					}
