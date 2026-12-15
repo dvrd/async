@@ -5240,11 +5240,19 @@ h2_server_pool_wake :: proc(s: ^H2_Server, reclaim: bool) -> bool {
 		return false
 	}
 
+	// A waiter's engine stream outlives its place among the waiters: a
+	// request leaves them (h2_server_close, h2_server_unschedule) before its
+	// handle is remembered for the reap, and the engine reaps only remembered
+	// handles (h2_driver_reap), never one with an event still queued. A
+	// tunnel's handle is remembered when its stream resets (h2_tunnel_event,
+	// h2_tunnel_reset) while its request still waits, but the request closes
+	// in the next output pass, whose h2_server_tunnels_poll comes before this
+	// and before that pass's reap; a local reset also keeps its metadata
+	// until the peer acknowledges a later checkpoint, which only the next
+	// pass's input can carry. An aborted connection closes every request and
+	// runs no output pass.
 	output, ok := http2.connection_stream_output(&s._driver.engine, head.handle)
-
-	if !ok {
-		return false
-	}
+	assert(ok, "a pool waiter's stream is gone from the engine")
 
 	free := output.pool_free - s._pool_woken
 	count := 0
@@ -5283,13 +5291,15 @@ h2_server_pool_wake :: proc(s: ^H2_Server, reclaim: bool) -> bool {
 	return count > 0
 }
 
-// Whether the engine holds a waiting tunnel's write back (h2_tunnel_blocked),
-// or its stream is gone: a wake would be wasted on it.
+// Whether the engine holds a waiting tunnel's write back (h2_tunnel_blocked):
+// a wake would be wasted on it. Its stream is still there, as every pool
+// waiter's is (h2_server_pool_wake).
 h2_server_pool_held :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 	assert(st.tunnel != nil)
 	output, ok := http2.connection_stream_output(&s._driver.engine, st.handle)
+	assert(ok, "a pool waiter's stream is gone from the engine")
 
-	return !ok || h2_tunnel_blocked(st.tunnel, output)
+	return h2_tunnel_blocked(st.tunnel, output)
 }
 
 // The woken waiter st had its turn: it took its chunk, was refused again, or
