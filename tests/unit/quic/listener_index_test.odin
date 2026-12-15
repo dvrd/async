@@ -436,8 +436,10 @@ index_rehashes_a_long_run_under_a_new_key :: proc(t: ^testing.T) {
 
 // After a burst, the index gives its room back: below an eighth in use it
 // moves, a few positions per operation as a grow does, to a table half as
-// large, until it is no larger than eight times what it holds. Before, a
-// table kept the size of its largest load.
+// large, until it is no larger than eight times what it holds; and below a
+// quarter of its record pages in use it empties and frees the last, a few
+// records a call (index_compact). Before, the table and the records kept
+// the size of their largest load.
 @(test)
 index_shrinks_after_a_burst :: proc(t: ^testing.T) {
 	ix: Listener_Index
