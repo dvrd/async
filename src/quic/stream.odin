@@ -2518,8 +2518,11 @@ Parsed :: struct {
 	ack_largest, ack_smallest:                     u64,
 	// The ACK Delay field as received, before the peer's exponent scales it.
 	ack_delay:                                     u64,
-	ack_ranges:                                    [65][2]u64,
+	ack_ranges:                                    [ACK_RANGES][2]u64,
 	ack_n:                                         int,
+	// The runs ack_range_add placed among the kept ones rather than below
+	// them, at most ACK_RANGES a packet.
+	ack_placed:                                    int,
 	max_stream_data:                               bool,
 	max_stream_id, max_stream_value:               u64,
 	max_streams_bidi, max_streams_uni:             bool,
@@ -2549,47 +2552,86 @@ Parsed :: struct {
 	ping:                                          bool,
 }
 
+// The acknowledged runs a packet's ACK frames keep: the highest, which say
+// the most about the packets in flight.
+ACK_RANGES :: 65
+
 // Adds the acknowledged run low..high to parsed.ack_ranges, which stay in
 // descending order and disjoint: a run that overlaps or touches kept ones is
-// merged with them. The list holds the highest runs when it is full; a run
-// below all of them is validated but not kept, as before.
+// merged with them. The list holds the highest runs when it is full.
+//
+// A frame lists its runs descending with a gap between them, so each run
+// after a packet's first is below every kept one: it is appended, or dropped
+// with the list full, in one step, however many runs the frame carries. Only
+// a later ACK frame of the same packet places runs among the kept ones: a
+// search, then the runs it merges and the ones that move. A packet places at
+// most ACK_RANGES runs that way and drops the others, which leaves their
+// packets for a later ACK to acknowledge: no peer gains by splitting its
+// acknowledgments over that many frames of one packet.
 ack_range_add :: proc(parsed: ^Parsed, low, high: u64) {
-	lo, hi := low, high
-	// The kept runs are in descending order, so those that overlap or touch
-	// the new one are adjacent: first is the highest of them, last one past
-	// the lowest. Packet numbers are below 2^62, so hi + 1 cannot overflow.
-	first := 0
+	assert(low <= high)
+	ack_step()
+	n := parsed.ack_n
 
-	for first < parsed.ack_n && parsed.ack_ranges[first][0] > hi + 1 {
-		first += 1
+	// Packet numbers are below 2^62, so high + 1 cannot overflow.
+	if n == 0 || high + 1 < parsed.ack_ranges[n - 1][0] {
+		if n < len(parsed.ack_ranges) {
+			parsed.ack_ranges[n] = { low, high }
+			parsed.ack_n = n + 1
+		}
+
+		return
 	}
 
+	if parsed.ack_placed == ACK_RANGES {
+		return
+	}
+
+	parsed.ack_placed += 1
+	// The kept runs that overlap or touch the new one are adjacent: first is
+	// the highest of them, found by search, last one past the lowest.
+	first, hi_search := 0, n
+
+	for first < hi_search {
+		ack_step()
+		mid := first + (hi_search - first) / 2
+
+		if parsed.ack_ranges[mid][0] > high + 1 {
+			first = mid + 1
+		} else {
+			hi_search = mid
+		}
+	}
+
+	lo, hi := low, high
 	last := first
 
-	for last < parsed.ack_n && parsed.ack_ranges[last][1] + 1 >= lo {
+	for last < n && parsed.ack_ranges[last][1] + 1 >= lo {
+		ack_step()
 		lo = min(lo, parsed.ack_ranges[last][0])
 		hi = max(hi, parsed.ack_ranges[last][1])
 		last += 1
 	}
 
 	if last == first {
-		if parsed.ack_n == len(parsed.ack_ranges) {
-			if first == parsed.ack_n {
-				return
-			}
-
-			parsed.ack_n -= 1
+		if n == len(parsed.ack_ranges) {
+			// The run is below every kept one only if it touches none, which
+			// the step above took.
+			assert(first < n)
+			n -= 1
 		}
 
-		copy(parsed.ack_ranges[first + 1:parsed.ack_n + 1], parsed.ack_ranges[first:parsed.ack_n])
+		ack_step(n - first)
+		copy(parsed.ack_ranges[first + 1:n + 1], parsed.ack_ranges[first:n])
 		parsed.ack_ranges[first] = { lo, hi }
-		parsed.ack_n += 1
+		parsed.ack_n = n + 1
 		return
 	}
 
+	ack_step(n - last)
 	parsed.ack_ranges[first] = { lo, hi }
-	copy(parsed.ack_ranges[first + 1:], parsed.ack_ranges[last:parsed.ack_n])
-	parsed.ack_n -= last - first - 1
+	copy(parsed.ack_ranges[first + 1:], parsed.ack_ranges[last:n])
+	parsed.ack_n = n - (last - first - 1)
 }
 
 take_varint :: proc(src: []u8, at: int) -> (u64, int, bool) {

@@ -1923,3 +1923,104 @@ journal_clear_after_a_rejected_0rtt_forgets_every_entry :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.tx_order_n, PACKET_STREAM_FRAMES)
 	testing.expect(t, journal_order_valid(c))
 }
+
+// The peer chooses how many runs an ACK frame lists. Whatever it sends, the
+// parse takes a step per run of a frame and keeps the highest ACK_RANGES:
+// here the largest datagram, one ACK frame of runs of a single packet with a
+// single packet between them, two octets each.
+@(test)
+ack_frame_of_tiny_ranges_parses_in_a_step_each :: proc(t: ^testing.T) {
+	datagram := make([]u8, K_MAX_DATAGRAM)
+	defer delete(datagram)
+	count := u64((K_MAX_DATAGRAM - 20) / 2)
+	largest := 2 * count + 10
+	at := 0
+	ok: bool
+	datagram[at] = 0x02
+	at += 1
+
+	for v in ([4]u64{largest, 0, count, 0}) {
+		at, ok = put_varint(datagram, at, v)
+		testing.expect(t, ok)
+	}
+
+	for _ in 0 ..< count {
+		datagram[at] = 0 // gap
+		datagram[at + 1] = 0 // length
+		at += 2
+	}
+
+	ack_steps = 0
+	parsed, pok := parse_frames(datagram[:at])
+	testing.expect(t, pok && parsed.ack)
+	log.infof("an ACK frame of %d ranges parsed in %d steps", count + 1, ack_steps)
+	testing.expect_value(t, parsed.ack_n, ACK_RANGES)
+	testing.expect_value(t, parsed.ack_largest, largest)
+
+	for r, i in parsed.ack_ranges {
+		pn := largest - 2 * u64(i)
+		testing.expect_value(t, r, [2]u64{pn, pn})
+	}
+
+	// A step for each run.
+	testing.expectf(t, ack_steps <= int(count) + 1, "%d steps", ack_steps)
+}
+
+// Runs of later ACK frames of the same packet are placed among the kept ones
+// by search, at most ACK_RANGES of them a packet: here the largest datagram of
+// one-run ACK frames, five octets each, every one between the runs kept.
+@(test)
+ack_frames_of_one_packet_place_a_bounded_number_of_runs :: proc(t: ^testing.T) {
+	datagram := make([]u8, K_MAX_DATAGRAM)
+	defer delete(datagram)
+	at := 0
+	ok: bool
+	// The first frame keeps ACK_RANGES runs, every fourth packet number.
+	top := u64(4 * ACK_RANGES)
+	datagram[at] = 0x02
+	at += 1
+
+	for v in ([4]u64{top, 0, ACK_RANGES - 1, 0}) {
+		at, ok = put_varint(datagram, at, v)
+		testing.expect(t, ok)
+	}
+
+	for _ in 1 ..< ACK_RANGES {
+		at, _ = put_varint(datagram, at, 2) // gap: three packets between
+		at, _ = put_varint(datagram, at, 0)
+	}
+
+	frames := 0
+
+	for at + 5 <= len(datagram) {
+		// One packet between two kept runs.
+		pn := top - 4 * u64(frames % (ACK_RANGES - 1)) - 2
+		datagram[at] = 0x02
+		at += 1
+
+		for v in ([4]u64{pn, 0, 0, 0}) {
+			at, ok = put_varint(datagram, at, v)
+			testing.expect(t, ok)
+		}
+
+		frames += 1
+	}
+
+	ack_steps = 0
+	parsed, pok := parse_frames(datagram[:at])
+	testing.expect(t, pok && parsed.ack)
+	log.infof("%d ACK frames parsed in %d steps", frames + 1, ack_steps)
+	testing.expect_value(t, parsed.ack_n, ACK_RANGES)
+	testing.expect_value(t, parsed.ack_placed, ACK_RANGES)
+	testing.expect_value(t, parsed.ack_ranges[0], [2]u64{top, top})
+
+	for i in 1 ..< ACK_RANGES {
+		testing.expect(t, parsed.ack_ranges[i][0] <= parsed.ack_ranges[i][1])
+		testing.expect(t, parsed.ack_ranges[i][1] + 1 < parsed.ack_ranges[i - 1][0])
+	}
+
+	// A step per run, and for each run placed a search and the runs it moves.
+	search := int(bits.log2(uint(ACK_RANGES))) + 1
+	bound := ACK_RANGES + frames + ACK_RANGES * (search + ACK_RANGES)
+	testing.expectf(t, ack_steps <= bound, "%d steps, bound %d", ack_steps, bound)
+}
