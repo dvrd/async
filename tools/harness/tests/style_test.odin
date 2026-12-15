@@ -554,6 +554,18 @@ DETACHED_CASES := [?]Detached_Case {
 		"package p\n\nf :: proc() {\n\tx := f(.Self_Cleanup inside)\n}\n",
 		true,
 	},
+	{
+		"a ) in a string argument",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(\")\", g, nil, .Normal, true)\n}\n",
+		true,
+	},
+	{
+		"a , in a string argument",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(\",\", g, nil, .Normal, false)\n}\n",
+		false,
+	},
 }
 
 // Under tests/, a self-cleaning thread starts only in a procedure of
