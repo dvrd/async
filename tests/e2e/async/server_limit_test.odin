@@ -95,10 +95,20 @@ server_limits_connections_per_address :: proc(t: ^testing.T) {
 	us_end(t, &open)
 }
 
+// Where usl_tls_get stopped short of its request, and why.
+USL_TLS_Failure :: struct {
+	step:  enum {
+		None,
+		Handshake,
+		Set_Deadline,
+	},
+	error: tls.Error,
+}
+
 // One TLS client's GET /hello on socket, within deadline: whether it was
-// answered 200, and the error of its handshake or of setting the answer's
+// answered 200, and the failure of its handshake or of setting the answer's
 // deadline after it. No testing calls: it runs on the burst's threads too.
-usl_tls_get :: proc(socket: net.TCP_Socket, roots: ^async.Cert_Pool, deadline: time.Duration) -> (served: bool, shaken: tls.Error) {
+usl_tls_get :: proc(socket: net.TCP_Socket, roots: ^async.Cert_Pool, deadline: time.Duration) -> (served: bool, failure: USL_TLS_Failure) {
 	allocator := runtime.heap_allocator()
 	transport := new(net.TCP_Connection, allocator)
 	defer free(transport, allocator)
@@ -113,14 +123,13 @@ usl_tls_get :: proc(socket: net.TCP_Socket, roots: ^async.Cert_Pool, deadline: t
 	assert(tls.client(conn, net.tcp_connection(transport), config, allocator) == nil)
 	// One deadline for the handshake, the request and the answer.
 	until := time.time_add(time.now(), deadline)
-	shaken = tls.handshake_until(conn, until)
-	if shaken != nil {
+	if shaken := tls.handshake_until(conn, until); shaken != nil {
 		_ = tls.abort(conn)
-		return false, shaken
+		return false, {.Handshake, shaken}
 	}
-	if failure := tls.set_deadline(conn, until); failure != nil {
+	if set := tls.set_deadline(conn, until); set != nil {
 		_ = tls.abort(conn)
-		return false, failure
+		return false, {.Set_Deadline, set}
 	}
 	request := "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
 	_, _ = tls.write(conn, transmute([]u8)request)
@@ -128,7 +137,7 @@ usl_tls_get :: proc(socket: net.TCP_Socket, roots: ^async.Cert_Pool, deadline: t
 	n, _ := tls.read(conn, buffer[:])
 	served = strings.has_prefix(string(buffer[:max(n, 0)]), "HTTP/1.1 200")
 	_ = tls.conn_close(conn)
-	return served, nil
+	return served, {}
 }
 
 usl_roots :: proc(certificate := H3E_CERT) -> ^async.Cert_Pool {
@@ -145,10 +154,10 @@ usl_roots_destroy :: proc(roots: ^async.Cert_Pool) {
 
 // One client of the burst, on its own thread.
 USL_Burst_Client :: struct {
-	socket: net.TCP_Socket,
-	roots:  ^async.Cert_Pool,
-	served: bool,
-	shaken: tls.Error,
+	socket:  net.TCP_Socket,
+	roots:   ^async.Cert_Pool,
+	served:  bool,
+	failure: USL_TLS_Failure,
 }
 
 // How long a client of the burst waits for its handshake and answer: a hang
@@ -187,7 +196,7 @@ server_holds_a_tls_burst_past_the_handshake_cap_in_the_listen_queue :: proc(t: ^
 	threads: [BURST]^thread.Thread
 	for &c, i in clients {
 		threads[i] = thread.create_and_start_with_poly_data(&c, proc(c: ^USL_Burst_Client) {
-			c.served, c.shaken = usl_tls_get(c.socket, c.roots, USL_BURST_GUARD)
+			c.served, c.failure = usl_tls_get(c.socket, c.roots, USL_BURST_GUARD)
 		})
 	}
 	served := 0
@@ -195,7 +204,7 @@ server_holds_a_tls_burst_past_the_handshake_cap_in_the_listen_queue :: proc(t: ^
 		thread.join(th)
 		thread.destroy(th)
 		c := clients[i]
-		if testing.expectf(t, c.served, "connection %d of %d: served %v, handshake %v", i + 1, BURST, c.served, c.shaken) {
+		if testing.expectf(t, c.served, "connection %d of %d: served %v, failure %v", i + 1, BURST, c.served, c.failure) {
 			served += 1
 		}
 	}
@@ -234,9 +243,9 @@ server_evicts_silent_handshakes_holding_the_cap_for_a_held_newcomer :: proc(t: ^
 		e2e_close_tcp(c)
 	}
 	started := time.tick_now()
-	served, shaken := usl_tls_get(usl_dial(app.port), roots, 20 * time.Second)
+	served, failure := usl_tls_get(usl_dial(app.port), roots, 20 * time.Second)
 	took := time.tick_since(started)
-	testing.expectf(t, served, "the newcomer was served (handshake %v)", shaken)
+	testing.expectf(t, served, "the newcomer was served (failure %v)", failure)
 	// The quiet window and one look; the rest is a loaded host's margin,
 	// still far below the 30 s handshake timeout.
 	bound := async.SERVER_HANDSHAKE_EVICT_QUIET + async.SERVER_ACCEPT_RETRY + 3 * time.Second
@@ -343,9 +352,9 @@ server_serves_a_held_newcomer_once_stalled_handshakes_time_out :: proc(t: ^testi
 	defer for c in stalled {
 		e2e_close_tcp(c)
 	}
-	served, shaken := usl_tls_get(usl_dial(app.port), roots, DEADLINE)
+	served, failure := usl_tls_get(usl_dial(app.port), roots, DEADLINE)
 	took := time.tick_since(started)
-	testing.expectf(t, served, "the newcomer was served (handshake %v)", shaken)
+	testing.expectf(t, served, "the newcomer was served (failure %v)", failure)
 	// Each stalled handshake was accepted after started, so its timeout ends
 	// after started + timeout: a newcomer served sooner bypassed the cap.
 	testing.expectf(t, took >= timeout, "served after %v, before the stalled handshakes timed out", took)
