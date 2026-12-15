@@ -361,6 +361,17 @@ index_compact :: proc(
 	user: rawptr,
 	moved: proc(user: rawptr, old, new: u32),
 ) {
+	assert(moved != nil, "a moved record's owner is told")
+	compact(ix, user, moved)
+}
+
+// index_compact for an index whose records no one keeps the numbers of (an
+// index used through index_insert and index_remove alone): nobody is told.
+index_compact_unchained :: proc(ix: ^Listener_Index) {
+	compact(ix, nil, nil)
+}
+
+compact :: proc(ix: ^Listener_Index, user: rawptr, moved: proc(user: rawptr, old, new: u32)) {
 	if ix.evacuating == 0 {
 		if !index_compact_due(ix) {
 			return

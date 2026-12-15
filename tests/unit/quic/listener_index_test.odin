@@ -475,7 +475,7 @@ index_shrinks_after_a_burst :: proc(t: ^testing.T) {
 	record_peak := index_record_bytes(&ix)
 
 	for _ in 0 ..< 10_000 {
-		index_compact(&ix, nil, nil)
+		index_compact_unchained(&ix)
 	}
 
 	records := index_record_bytes(&ix)
@@ -599,43 +599,78 @@ index_records_stay_where_they_are_as_it_grows :: proc(t: ^testing.T) {
 	testing.expect_value(t, index_record(&ix, first).slot, u32(1))
 }
 
-// Waves of insertions and removals, with forced rehashes under new keys and
-// record pages emptied as they go, agree with a model at every step: each
-// key finds exactly its slots, the records in use are the model's entries,
-// and freed record numbers are taken again before a page is added, so the
-// pages never pass what the peak needs.
+// Waves of connections coming and going, with forced rehashes under new
+// keys and record pages emptied as they go, agree with a model at every
+// step: each connection has one to three keys whose records are chained
+// from its head, as a listener's are, and the compaction's hook re-links
+// the records it moves; each key finds exactly its connection, the records
+// in use are the model's keys, and freed record numbers are taken again
+// before a page is added, so the pages never pass what the peak needs.
 @(test)
 index_churn_agrees_with_a_model :: proc(t: ^testing.T) {
-	ix: Listener_Index
-	index_init(&ix, context.allocator)
-	defer index_destroy(&ix)
-	Held :: struct {
-		key:  [8]u8,
-		slot: u32,
+	Churn_Conn :: struct {
+		keys: [3][8]u8,
+		n:    int,
+		head: u32,
 	}
-	held := make([dynamic]Held)
-	defer delete(held)
+	Churn :: struct {
+		ix:    Listener_Index,
+		conns: map[u32]Churn_Conn,
+	}
+	c: Churn
+	index_init(&c.ix, context.allocator)
+	defer index_destroy(&c.ix)
+	c.conns = make(map[u32]Churn_Conn)
+	defer delete(c.conns)
+	order := make([dynamic]u32)
+	defer delete(order)
 	state := rand.create(20261215)
 	context.random_generator = rand.default_random_generator(&state)
 	peak := 0
-	found: [INDEX_KEY_SLOTS]u32
+	keys := 0
 
-	check :: proc(t: ^testing.T, ix: ^Listener_Index, held: []Held, step: int) -> bool {
-		if !testing.expectf(t, ix.live == len(held), "step %d: %d records, %d held", step, ix.live, len(held)) {
+	moved :: proc(user: rawptr, old, new: u32) {
+		c := cast(^Churn)user
+		conn := &c.conns[index_record(&c.ix, new).slot]
+
+		if conn.head == old {
+			conn.head = new
+			return
+		}
+
+		for id := conn.head; id != 0; id = index_record(&c.ix, id).next {
+			if r := index_record(&c.ix, id); r.next == old {
+				r.next = new
+				return
+			}
+		}
+
+		panic("a moved record is in its chain")
+	}
+
+	check :: proc(t: ^testing.T, c: ^Churn, keys, step: int) -> bool {
+		if !testing.expectf(t, c.ix.live == keys, "step %d: %d records, %d keys", step, c.ix.live, keys) {
 			return false
 		}
 
-		for &h in held {
-			slots: [INDEX_KEY_SLOTS]u32
-			n := index_lookup(ix, .Connection_Id, h.key[:], slots[:])
-			hit := false
+		for slot, &conn in c.conns {
+			chained := 0
 
-			for s in slots[:min(n, len(slots))] {
-				hit ||= s == h.slot
+			for id := conn.head; id != 0; id = index_record(&c.ix, id).next {
+				chained += 1
 			}
 
-			if !testing.expectf(t, hit, "step %d: a held key lost its slot", step) {
+			if !testing.expectf(t, chained == conn.n, "step %d: a chain of %d for %d keys", step, chained, conn.n) {
 				return false
+			}
+
+			for &k in conn.keys[:conn.n] {
+				found: [INDEX_KEY_SLOTS]u32
+				n := index_lookup(&c.ix, .Connection_Id, k[:], found[:])
+
+				if !testing.expectf(t, n == 1 && found[0] == slot, "step %d: a key lost its connection", step) {
+					return false
+				}
 			}
 		}
 
@@ -643,61 +678,83 @@ index_churn_agrees_with_a_model :: proc(t: ^testing.T) {
 	}
 
 	step := 0
+	next_slot := u32(1)
 
 	for wave in 0 ..< 3 {
-		// Up to some thousands, then down to a few dozen.
-		for len(held) < 6000 {
-			h := Held { slot = u32(step) }
-			(^u64)(&h.key[0])^ = rand.uint64() & 0xffff_ffff
+		// Up to some thousands of keys, then down to a few dozen.
+		for keys < 6000 {
+			conn := Churn_Conn { n = 1 + rand.int_max(3) }
+			slot := next_slot
+			next_slot += 1
+			last: u32 = 0
 
-			if index_insert(&ix, .Connection_Id, h.key[:], h.slot) == .None {
-				append(&held, h)
+			for &k in conn.keys[:conn.n] {
+				(^u64)(&k[0])^ = rand.uint64()
+				id, made := index_record_make(&c.ix, .Connection_Id, k[:], slot)
+				assert(made == .None)
+				assert(index_enter(&c.ix, id) == .None)
+
+				if last == 0 {
+					conn.head = id
+				} else {
+					index_record(&c.ix, last).next = id
+				}
+
+				last = id
 			}
 
-			peak = max(peak, len(held))
+			c.conns[slot] = conn
+			append(&order, slot)
+			keys += conn.n
+			peak = max(peak, keys)
 			step += 1
 
 			if rand.int_max(4) == 0 {
-				index_compact(&ix, nil, nil)
+				index_compact(&c.ix, &c, moved)
 			}
 
-			if rand.int_max(5000) == 0 && ix.old.entries == nil {
-				assert(index_grow(&ix, len(ix.current.entries)))
+			if rand.int_max(2000) == 0 && c.ix.old.entries == nil {
+				assert(index_grow(&c.ix, len(c.ix.current.entries)))
 			}
 
-			if step % 997 == 0 && !check(t, &ix, held[:], step) {
+			if step % 997 == 0 && !check(t, &c, keys, step) {
 				return
 			}
 		}
 
-		for len(held) > 40 {
-			at := rand.int_max(len(held))
-			h := held[at]
-			testing.expect(t, index_remove(&ix, .Connection_Id, h.key[:], h.slot))
-			unordered_remove(&held, at)
-			step += 1
-			index_compact(&ix, nil, nil)
+		for keys > 40 {
+			at := rand.int_max(len(order))
+			slot := order[at]
+			unordered_remove(&order, at)
+			conn := c.conns[slot]
 
-			if rand.int_max(3) == 0 {
-				_ = index_lookup(&ix, .Connection_Id, h.key[:], found[:])
+			for id := conn.head; id != 0; {
+				next := index_record(&c.ix, id).next
+				index_record_free(&c.ix, id)
+				id = next
 			}
 
-			if step % 991 == 0 && !check(t, &ix, held[:], step) {
+			keys -= conn.n
+			delete_key(&c.conns, slot)
+			step += 1
+			index_compact(&c.ix, &c, moved)
+
+			if step % 991 == 0 && !check(t, &c, keys, step) {
 				return
 			}
 		}
 
 		for _ in 0 ..< 2000 {
-			index_compact(&ix, nil, nil)
+			index_compact(&c.ix, &c, moved)
 		}
 
-		if !check(t, &ix, held[:], step) {
+		if !check(t, &c, keys, step) {
 			return
 		}
 
 		most := peak / INDEX_PAGE_RECORDS + 2
-		testing.expectf(t, len(ix.pages) <= most, "wave %d: %d pages at most %d", wave, len(ix.pages), most)
+		testing.expectf(t, len(c.ix.pages) <= most, "wave %d: %d pages at most %d", wave, len(c.ix.pages), most)
 	}
 
-	testing.expectf(t, len(ix.pages) <= 2, "%d pages left for %d records", len(ix.pages), len(held))
+	testing.expectf(t, len(c.ix.pages) <= 2, "%d pages left for %d records", len(c.ix.pages), keys)
 }
