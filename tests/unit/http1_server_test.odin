@@ -1,5 +1,6 @@
 package async
 
+import "base:sanitizer"
 import "core:mem"
 import "core:sync"
 import "core:thread"
@@ -559,6 +560,8 @@ h1_head_block_goes_back_zeroed :: proc(t: ^testing.T) {
 	block[REQUEST_BLOCK_BYTES - 1] = 0x5a
 	h1_head_close(c)
 	testing.expect_value(t, budget.block_pool_out(&pool), 0)
+	// The pool poisons a block given back; the test reads what it left.
+	sanitizer.address_unpoison(block[:REQUEST_BLOCK_BYTES])
 	zero := 0
 	for i in 0 ..< REQUEST_BLOCK_BYTES - 1 {
 		zero += int(block[i] == 0)
@@ -827,6 +830,8 @@ h1_server_release_buffers_gives_the_block_back_after_a_detach :: proc(t: ^testin
 	h1_server_release_buffers(c)
 	testing.expect(t, c._head_block == nil && c._input == nil && c._prefetched == nil, "released")
 	testing.expect_value(t, budget.block_pool_out(&pool), 0)
+	// The pool poisons a block given back; the test reads what it left.
+	sanitizer.address_unpoison(block[:REQUEST_BLOCK_BYTES])
 	left := 0
 	for i in size_of(budget.Block_Link) ..< REQUEST_BLOCK_BYTES {
 		left += int(block[i] != 0)

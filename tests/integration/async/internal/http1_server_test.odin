@@ -1,5 +1,6 @@
 package async
 
+import "base:sanitizer"
 import "base:runtime"
 import "core:fmt"
 import "core:mem"
@@ -3319,6 +3320,8 @@ h1_server_end_gives_its_head_block_back_zeroed :: proc(t: ^testing.T) {
 			testing.expectf(t, budget.block_pool_out(pool) == 0, "%s: every block back", test.name)
 			// The start buffers' regions; the rest of a block from the
 			// backing holds whatever the heap left there, never written here.
+			// The pool poisons a block given back; the test reads what it left.
+			sanitizer.address_unpoison(block[:REQUEST_BLOCK_BYTES])
 			left := 0
 			for i in size_of(budget.Block_Link) ..< H1_HEAD_START_BYTES + H1_OUT_START_BYTES {
 				left += int(block[i] != 0)

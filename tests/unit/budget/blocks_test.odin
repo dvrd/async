@@ -1,6 +1,7 @@
 package budget
 
 import rt "base:runtime"
+import "base:sanitizer"
 import "core:mem"
 import "core:sync"
 import "core:testing"
@@ -183,4 +184,62 @@ block_pool_out_counts_gives_from_any_thread :: proc(t: ^testing.T) {
 	again, _ := block_take(&pool)
 	testing.expect_value(t, block_pool_out(&pool), 1)
 	block_give(&pool, again)
+}
+
+// A block given back is poisoned past the pool's link word, and a block
+// taken, a spare included, is addressable whole: a taker that writes its own
+// regions (HTTP/1.1's start buffers) into a spare an arena gave back writes
+// into memory it owns. Checked under the address sanitizer; a plain build
+// has no poison to see.
+@(test)
+block_pool_hands_out_addressable_blocks_and_poisons_given_ones :: proc(t: ^testing.T) {
+	pool: Block_Pool
+	testing.expect_value(t, block_pool_init(&pool, {block_bytes = 256, keep = 2, backing = context.allocator}), Allocator_Error.None)
+	defer block_pool_destroy(&pool)
+	first, error := block_take(&pool)
+	testing.expect_value(t, error, nil)
+	// What an arena does with its blocks: poisons what no allocation holds.
+	sanitizer.address_poison(first[64:256])
+	block_give(&pool, first)
+	when .Address in ODIN_SANITIZER_FLAGS {
+		testing.expect(t, sanitizer.address_region_is_poisoned(first[size_of(Block_Link):256]) != nil, "poisoned while spare")
+	}
+	again, _ := block_take(&pool)
+	testing.expect(t, again == first, "the spare")
+	testing.expect(t, sanitizer.address_region_is_poisoned(again[:256]) == nil, "addressable whole")
+	for i in 0 ..< 256 {
+		again[i] = u8(i)
+	}
+	block_give(&pool, again)
+}
+
+// Test builds check that a block is given back once: a second give of the
+// same block fails at once, before two takers can own it.
+@(test)
+block_pool_refuses_a_block_given_back_twice :: proc(t: ^testing.T) {
+	when !testing.INLINE {
+		// The assertion ends the test with the pool undestroyed: its block
+		// and its test-build map come from a buffer that leaks nothing.
+		buffer: [4096]u8
+		arena: mem.Arena
+		mem.arena_init(&arena, buffer[:])
+		pool: Block_Pool
+		testing.expect_value(t, block_pool_init(&pool, {block_bytes = 64, keep = 2, backing = mem.arena_allocator(&arena)}), Allocator_Error.None)
+		block, _ := block_take(&pool)
+		block_give(&pool, block)
+		testing.expect_assert(t, "budget: a block given back twice, or never taken from this pool")
+		block_give(&pool, block)
+	}
+}
+
+// Nor can a block the pool never handed out be given to it.
+@(test)
+block_pool_refuses_a_block_it_never_handed_out :: proc(t: ^testing.T) {
+	when !testing.INLINE {
+		pool: Block_Pool
+		testing.expect_value(t, block_pool_init(&pool, {block_bytes = 64, keep = 2, backing = context.allocator}), Allocator_Error.None)
+		stranger: [128]u8
+		testing.expect_assert(t, "budget: a block given back twice, or never taken from this pool")
+		block_give(&pool, raw_data(stranger[:]))
+	}
 }

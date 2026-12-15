@@ -1164,6 +1164,8 @@ internal	Budget_Block_Pool.returned	field	^Block_Link
 internal	Budget_Block_Pool.out	field	int
 internal	Budget_Block_Pool.away	field	int
 internal	Budget_Block_Pool.stats	field	Block_Pool_Stats
+internal	Budget_Block_Pool.held	field	map[uintptr]bool
+internal	Budget_Block_Pool.held_mu	field	sync.Mutex
 internal	Budget_Block_Pool_Stats	alias	budget.Block_Pool_Stats
 internal	Budget_Block_Pool_Stats	target	struct
 internal	Budget_Block_Pool_Stats.fresh	field	int

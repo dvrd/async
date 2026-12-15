@@ -40,6 +40,10 @@ Block_Pool :: struct {
 	out:         int,
 	away:        int,
 	stats:       Block_Pool_Stats,
+	// Test builds only: the blocks out, so a block given back twice, or
+	// handed out while it is still out, fails at once (block_held_check).
+	held:        map[uintptr]bool,
+	held_mu:     sync.Mutex,
 }
 
 // Where a pool's blocks came from and went, since it began. The owner's
@@ -99,11 +103,17 @@ block_pool_destroy :: proc(pool: ^Block_Pool) {
 		block_free(pool, link)
 	}
 
+	when ODIN_TEST {
+		delete(pool.held)
+	}
+
 	pool^ = {}
 }
 
 // A block of block_bytes, not zeroed: a spare, or a new one from backing.
-// On the owner thread only.
+// On the owner thread only. Under the address sanitizer the whole block is
+// addressable: a spare an arena or another taker gave back poisoned
+// (block_give) is unpoisoned for whoever takes it next.
 block_take :: proc(pool: ^Block_Pool) -> ([^]u8, mem.Allocator_Error) {
 	block_claim(pool)
 	if pool.spare == nil do block_pool_drain(pool)
@@ -113,7 +123,10 @@ block_take :: proc(pool: ^Block_Pool) -> ([^]u8, mem.Allocator_Error) {
 		pool.spares -= 1
 		pool.stats.reused += 1
 		pool.out += 1
-		return cast([^]u8)link, nil
+		block := cast([^]u8)link
+		sanitizer.address_unpoison(block[:pool.block_bytes])
+		block_held_check(pool, block, true)
+		return block, nil
 	}
 
 	storage, error := mem.alloc_bytes_non_zeroed(pool.block_bytes, BLOCK_ALIGNMENT, pool.backing)
@@ -127,13 +140,19 @@ block_take :: proc(pool: ^Block_Pool) -> ([^]u8, mem.Allocator_Error) {
 	gauge_add(pool.gauge, i64(pool.block_bytes))
 	pool.stats.fresh += 1
 	pool.out += 1
+	block_held_check(pool, raw_data(storage), true)
 	return raw_data(storage), nil
 }
 
-// Gives back a block block_take returned, from any thread.
+// Gives back a block block_take returned, from any thread. Under the address
+// sanitizer all of it but the pool's link is poisoned until it is taken
+// again, so a pointer kept into it past the give fails.
 block_give :: proc(pool: ^Block_Pool, block: [^]u8) {
 	assert(block != nil)
+	block_held_check(pool, block, false)
 	link := cast(^Block_Link)block
+	sanitizer.address_unpoison(block[:size_of(Block_Link)])
+	sanitizer.address_poison(block[size_of(Block_Link):pool.block_bytes])
 
 	if sync.atomic_load(&pool.owner) == block_thread_identity() {
 		pool.stats.given_home += 1
@@ -161,6 +180,33 @@ block_give :: proc(pool: ^Block_Pool, block: [^]u8) {
 
 		if swapped do return
 		head = previous
+	}
+}
+
+// Test builds only: records a block handed out (taken) or given back, and
+// fails when one is handed out while still out, or given back twice or
+// never taken from this pool: two owners of one block would write into each
+// other's data.
+block_held_check :: proc(pool: ^Block_Pool, block: [^]u8, taken: bool) {
+	when ODIN_TEST {
+		key := uintptr(block)
+		sync.mutex_lock(&pool.held_mu)
+		defer sync.mutex_unlock(&pool.held_mu)
+
+		if taken {
+			ensure(!(key in pool.held), "budget: a block handed out while it is still out")
+			if pool.held == nil {
+				pool.held = make(map[uintptr]bool, pool.backing)
+			}
+
+			pool.held[key] = true
+		} else {
+			ensure(
+				key in pool.held,
+				"budget: a block given back twice, or never taken from this pool",
+			)
+			delete_key(&pool.held, key)
+		}
 	}
 }
 
