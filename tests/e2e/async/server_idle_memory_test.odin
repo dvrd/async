@@ -37,23 +37,18 @@ SIM_TLS_REQUIRED ::
 // taken from the worker's pool at a request's first octet and given back
 // once its response is written (h1_head_open).
 SIM_H1_REQUIRED :: SIM_TLS_REQUIRED + size_of(async.Server_Connection)
-// What an idle HTTP/2 TLS connection holds today:
+// What an idle HTTP/2 TLS connection holds today, besides its engine
+// (sim_h2_engine_bytes):
 // - TLS, the Server_Connection, the H2_Server, its request record and one
 //   spare stream record;
 // - the driver's scratch as it starts: H2_FIELDS_INITIAL fields,
 //   H2_NAMES_INITIAL name octets, H2_REAP_INITIAL handles to reap and
 //   H2_REQUESTS_INITIAL request slots;
-// - HPACK: the encoder's stage and the decoder's wire at STAGE_INITIAL
-//   octets each; the three tables (the decoder's and the encoder's live
-//   table and shadow) at most at their first growth, TABLE_INITIAL_BYTES
-//   octets and TABLE_INITIAL_ENTRIES slots, for the fields one request and
-//   its response indexed;
-// - the engine's request header section (lifecycle's Detached_Pool): the
-//   default header_list_bytes and header_fields;
-// - the engine's receive buffer (header_block_bytes) and its stream
-//   metadata, 30,543 octets as measured
-//   (src/http/v2/connection.odin, next to be made lazy).
-SIM_H2_REQUIRED ::
+// - the three HPACK tables (the decoder's and the encoder's live table and
+//   shadow), empty in a new engine, at most at their first growth:
+//   TABLE_INITIAL_BYTES octets and TABLE_INITIAL_ENTRIES slots, for the
+//   fields one request and its response indexed.
+SIM_H2_REQUIRED_BESIDE_ENGINE ::
 	SIM_TLS_REQUIRED +
 	size_of(async.Server_Connection) + size_of(async.H2_Server) + size_of(async.Server_Request) +
 	size_of(async.H2_Server_Stream) + SIM_BLOCK +
@@ -61,12 +56,32 @@ SIM_H2_REQUIRED ::
 	async.H2_NAMES_INITIAL + SIM_BLOCK +
 	async.H2_REAP_INITIAL * size_of(http2.Stream_Handle) + SIM_BLOCK +
 	async.H2_REQUESTS_INITIAL * size_of(rawptr) + SIM_BLOCK +
-	2 * (hpack.STAGE_INITIAL + SIM_BLOCK) +
 	3 * (hpack.TABLE_INITIAL_BYTES + SIM_BLOCK) +
-	3 * (hpack.TABLE_INITIAL_ENTRIES * size_of(hpack.Table_Entry) + SIM_BLOCK) +
-	16384 + SIM_BLOCK + 128 * size_of(hpack.Field) + SIM_BLOCK +
-	16384 + SIM_BLOCK +
-	30543 + SIM_BLOCK
+	3 * (hpack.TABLE_INITIAL_ENTRIES * size_of(hpack.Table_Entry) + SIM_BLOCK)
+
+// What a new HTTP/2 server engine holds, as the server's driver begins one
+// (h2_driver_init: the default limits, up to 8 streams' metadata): its
+// stream metadata, receive buffer, request header section and HPACK stage
+// and wire, each block through the counting allocator. Measured by
+// beginning one, so the bound follows the engine's layout and defaults.
+sim_h2_engine_bytes :: proc() -> int {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, runtime.heap_allocator())
+	defer mem.tracking_allocator_destroy(&track)
+	limits := async.H2_SERVER_DEFAULT_LIMITS
+	config := http2.Config {
+		role                    = .Server,
+		limits                  = limits,
+		initial_stream_capacity = min(8, max(2, 2 * limits.streams)),
+	}
+	engine := new(http2.Connection, runtime.heap_allocator())
+	defer free(engine, runtime.heap_allocator())
+	assert(http2.connection_init(engine, config, {}, mem.tracking_allocator(&track)) == nil)
+	bytes := int(track.current_memory_allocated) + len(track.allocation_map) * SIM_BLOCK
+	_ = http2.connection_destroy(engine)
+	return bytes
+}
+
 // Margin for the odd larger block: 2 KiB.
 SIM_MARGIN :: 2048
 
@@ -216,10 +231,11 @@ sim_idle_bytes :: proc(t: ^testing.T, h2: bool, count: int) -> int {
 }
 
 // The heap an idle HTTP/1.1 TLS connection holds is what it requires
-// (SIM_H1_REQUIRED, 12,740 octets on 64-bit) and the margin. The TLS
+// (SIM_H1_REQUIRED, about 12.8 KB on 64-bit) and the margin. The TLS
 // staging buffer, 16,439 octets of the 32,181 it held, is taken only while
 // a read has plaintext, and the start buffers, a pooled request block, only
-// from a request's first octet to its response's end.
+// while a request is read and answered, until the connection waits for the
+// next.
 @(test)
 server_idle_http1_tls_connection_holds_what_it_requires :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 300 * time.Second)
@@ -232,10 +248,12 @@ server_idle_http1_tls_connection_holds_what_it_requires :: proc(t: ^testing.T) {
 	testing.expectf(t, per <= SIM_H1_REQUIRED + SIM_MARGIN, "%d bytes per idle HTTP/1.1 connection", per)
 }
 
-// The heap an idle HTTP/2 TLS connection holds (SIM_H2_REQUIRED and the
-// margin): its ingress is taken per read, its response scratch, request
-// slots and reap list start small, and the HPACK encoder's stage and the
-// decoder's wire start at hpack.STAGE_INITIAL octets.
+// The heap an idle HTTP/2 TLS connection holds is what it requires
+// (SIM_H2_REQUIRED_BESIDE_ENGINE and its engine) and the margin: its
+// ingress is taken per read, its response scratch, request slots and reap
+// list start small, the HPACK encoder's stage and the decoder's wire start
+// at hpack.STAGE_INITIAL octets, and its HPACK tables grow only as fields
+// are indexed.
 @(test)
 server_idle_http2_tls_connection_holds_what_it_requires :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 300 * time.Second)
@@ -244,6 +262,7 @@ server_idle_http2_tls_connection_holds_what_it_requires :: proc(t: ^testing.T) {
 		return
 	}
 	per := sim_idle_bytes(t, true, count)
-	log.infof("an idle HTTP/2 TLS connection holds %d bytes (required %d, bound %d)", per, SIM_H2_REQUIRED, SIM_H2_REQUIRED + SIM_MARGIN)
-	testing.expectf(t, per <= SIM_H2_REQUIRED + SIM_MARGIN, "%d bytes per idle HTTP/2 connection", per)
+	required := SIM_H2_REQUIRED_BESIDE_ENGINE + sim_h2_engine_bytes()
+	log.infof("an idle HTTP/2 TLS connection holds %d bytes (required %d, bound %d)", per, required, required + SIM_MARGIN)
+	testing.expectf(t, per <= required + SIM_MARGIN, "%d bytes per idle HTTP/2 connection", per)
 }
