@@ -434,10 +434,18 @@ table_put :: proc(t: ^Index_Table, e: Index_Entry) -> int {
 // positions below cursor moved: empty because their entries left, not
 // because a run ended there. A probe that reaches them goes on at cursor,
 // where the rest of its run still is; it never walks the moved positions.
+// The positions from cursor on may all be held (entries and tombstones
+// late in a move), so a probe stops after one cycle over them
+// (probe_limit).
 old_next :: proc(at, mask, cursor: int) -> int {
 	next := (at + 1) & mask
 
 	return cursor if next < cursor else next
+}
+
+// The positions a probe of t may visit: those not moved.
+probe_limit :: proc(t: ^Index_Table, moved: int) -> int {
+	return len(t.entries) - moved
 }
 
 // Adds the records under key to dst from found on. Positions below moved
@@ -464,7 +472,9 @@ table_find :: proc(
 		at = moved
 	}
 
-	for ; t.entries[at].hash != 0; at = old_next(at, mask, moved) {
+	for probes := 0;
+	    t.entries[at].hash != 0 && probes < probe_limit(t, moved);
+	    at, probes = old_next(at, mask, moved), probes + 1 {
 		when ODIN_TEST {
 			index_probes += 1
 		}
@@ -544,7 +554,9 @@ old_take :: proc(ix: ^Listener_Index, hash: u32, id: u32) -> bool {
 		at = ix.cursor
 	}
 
-	for ; t.entries[at].hash != 0; at = old_next(at, mask, ix.cursor) {
+	for probes := 0;
+	    t.entries[at].hash != 0 && probes < probe_limit(t, ix.cursor);
+	    at, probes = old_next(at, mask, ix.cursor), probes + 1 {
 		when ODIN_TEST {
 			index_probes += 1
 		}

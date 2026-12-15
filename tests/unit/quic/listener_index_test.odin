@@ -475,3 +475,45 @@ index_shrinks_after_a_burst :: proc(t: ^testing.T) {
 		testing.expect_value(t, index_lookup(&ix, .Connection_Id, key[:], found[:]), 1)
 	}
 }
+
+// Late in a move every old position from the cursor on may be held, by
+// entries and tombstones: a lookup or removal there stops after one cycle
+// over them. Before, a probe past the table's end went on at the cursor
+// and found no empty position, ever.
+@(test)
+index_stops_in_a_full_tail_of_a_move :: proc(t: ^testing.T) {
+	ix: Listener_Index
+	index_init(&ix, context.allocator)
+	defer index_destroy(&ix)
+	key: [8]u8
+
+	for i := 0; ix.old.entries == nil; i += 1 {
+		(^u64)(&key[0])^ = u64(i)
+		_ = index_insert(&ix, .Connection_Id, key[:], u32(i))
+	}
+
+	for ix.cursor < len(ix.old.entries) - INDEX_MIGRATE_STEP {
+		index_migrate(&ix)
+	}
+
+	// The tail held whole: tombstones where there is no entry.
+	for &e in ix.old.entries[ix.cursor:] {
+		if e.hash == 0 {
+			e = { hash = 1 }
+		}
+	}
+
+	absent := [8]u8{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+	found: [8]u32
+	index_probes = 0
+	testing.expect_value(t, index_lookup(&ix, .Connection_Id, absent[:], found[:]), 0)
+	testing.expect(t, index_probes <= 2 * INDEX_MIGRATE_STEP + len(ix.current.entries), "one cycle")
+	testing.expect(t, !index_remove(&ix, .Connection_Id, absent[:], 1))
+
+	// The tombstones made up for the test go before the move ends.
+	for &e in ix.old.entries[ix.cursor:] {
+		if e.hash == 1 && e.record == 0 {
+			e = {}
+		}
+	}
+}
