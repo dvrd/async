@@ -112,3 +112,54 @@ tls_record_pool_leaves_a_hosts_allocator_alone :: proc(t: ^testing.T) {
 	testing.expect(t, tls_record_pooled(budget.allocator(binding)), "a budget allocator")
 	testing.expect(t, !tls_record_pooled(mem.tracking_allocator(&track)), "the host's own")
 }
+
+// A standing charge holds its bytes of the scope whether a buffer is held or
+// not, so a take within it needs nothing more of a scope that filled since:
+// a lazy staging is read into under a full scope as the staging held for the
+// Stream's life was. An uncharged take needs nothing of the scope at all.
+// Both count on the gauge, and unstanding leaves only what is held charged.
+@(test)
+tls_record_standing_charge_covers_a_take_under_a_full_scope :: proc(t: ^testing.T) {
+	scope, created := budget.create_root({ bytes = 3 * TLS_RECORD_BYTES })
+	testing.expect_value(t, created, budget.Scope_Error.None)
+	defer budget.release_scope(&scope)
+	binding, bound := budget.create(scope)
+	testing.expect_value(t, bound, nil)
+	defer budget.binding_release(&binding)
+
+	gauge: Load_Gauge
+	pool: TLS_Record_Pool
+	testing.expect_value(t, tls_record_pool_init(&pool, &gauge, 1, context.allocator), nil)
+	defer tls_record_pool_destroy(&pool)
+	source: TLS_Record_Source
+	records := tls_record_source_init(&source, &pool, budget.allocator(binding))
+
+	testing.expect(t, tls_record_stand(records, TLS_RECORD_BYTES), "the standing charge")
+	used, _ := budget.snapshot(scope)
+	testing.expect_value(t, used.used.bytes, u64(TLS_RECORD_BYTES))
+	testing.expect_value(t, load_gauge_bytes(&gauge), 0)
+
+	// The rest of the scope fills: queued output, say.
+	filler, filled := budget.reserve(scope, {bytes = 2 * TLS_RECORD_BYTES})
+	testing.expect_value(t, filled, budget.Scope_Error.None)
+	defer budget.release(&filler)
+	testing.expect(t, !tls_record_stand(records, TLS_RECORD_BYTES), "no room for more standing")
+
+	staging := records.take(records.user, TLS_RECORD_BYTES)
+	testing.expect(t, staging != nil, "a take within the standing charge")
+	ingress := tls_record_take_uncharged(records, TLS_RECORD_BYTES)
+	testing.expect(t, ingress != nil, "an uncharged take")
+	testing.expect(t, records.take(records.user, TLS_RECORD_BYTES) == nil, "past the standing charge")
+	used, _ = budget.snapshot(scope)
+	testing.expect_value(t, used.used.bytes, u64(3 * TLS_RECORD_BYTES))
+	testing.expect_value(t, load_gauge_bytes(&gauge), i64(2 * TLS_RECORD_BYTES))
+
+	tls_record_give_uncharged(records, ingress, TLS_RECORD_BYTES)
+	records.give(records.user, staging, TLS_RECORD_BYTES)
+	used, _ = budget.snapshot(scope)
+	testing.expect_value(t, used.used.bytes, u64(3 * TLS_RECORD_BYTES))
+	tls_record_unstand(records)
+	used, _ = budget.snapshot(scope)
+	testing.expect_value(t, used.used.bytes, u64(2 * TLS_RECORD_BYTES))
+	testing.expect(t, source.lease == {}, "the lease released")
+}

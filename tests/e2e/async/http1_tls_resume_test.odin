@@ -28,6 +28,10 @@ TLS_H1_Counter :: struct {
 	// that read all its plaintext holds none (lazy staging).
 	staging_held:     int,
 	finished: sync.Sema,
+	// Where the Stream's records, and so its lazy staging, come from; nil:
+	// the Stream's own staging.
+	pool:     ^async.TLS_Record_Pool,
+	records:  async.TLS_Record_Source,
 }
 
 tls_h1_counter_handler :: proc(c: ^async.H1_Server, request: ^async.H1_Request, user: rawptr) -> async.Resume_Result {
@@ -58,7 +62,11 @@ tls_h1_counter_resume :: proc(data: rawptr) -> async.Resume_Result {
 	for {
 		switch s.step {
 		case .Begin:
-			assert(async.accept_tls_begin(&s.stream, &s.task, s.socket, s.accept) == nil)
+			records: async.TLS_Records
+			if s.pool != nil {
+				records = async.tls_record_source_init(&s.records, s.pool, {})
+			}
+			assert(async.accept_tls_begin_records(&s.stream, &s.task, s.socket, s.accept, records) == nil)
 			s.step = .Handshake
 		case .Handshake:
 			error := async.accept_tls_finish(&s.stream)
@@ -106,9 +114,14 @@ h1_over_tls_serves_a_pipelined_burst_in_about_one_resume :: proc(t: ^testing.T) 
 	r: async.Runtime
 	new_runtime(&r)
 	client, accepted := loopback_pair()
+	gauge: async.Load_Gauge
+	pool: async.TLS_Record_Pool
+	assert(async.tls_record_pool_init(&pool, &gauge, 4, allocator) == nil)
+	defer async.tls_record_pool_destroy(&pool)
 	s := new(TLS_H1_Counter, allocator)
 	defer free(s, allocator)
 	s.r = &r
+	s.pool = &pool
 	s.accept = {certificates = {store}, next_protos = []string{async.ALPN_HTTP1}}
 	s.task = {data = s, resume = tls_h1_counter_resume, on_cancel = proc(_: rawptr) -> async.Resume_Result {return .Done}}
 	assert(async.register(&r, &s.task) == nil)

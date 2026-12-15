@@ -143,14 +143,21 @@ accept_tls_begin_records :: proc(
 		_resume    = .Yield,
 	}
 
-	// The staging is taken per read from the records when it fits one.
-	lazy := settings.staging_bytes <= TLS_RECORD_BYTES
+	// The staging is taken per read from the records when it fits one. Its
+	// charge stands for the Stream's life, as the buffer it held did, so a
+	// read never needs more of a full scope than before (tls_record_stand).
+	lazy := settings.staging_bytes <= TLS_RECORD_BYTES && records.take != nil
 
 	if error := stream_tls_new(s, lazy); error != nil {
 		return stream_unwind(s, error)
 	}
 
 	s._tls.records = records
+
+	if lazy && !tls_record_stand(records, TLS_RECORD_BYTES) {
+		s._tls.records = {}
+		return stream_unwind(s, mem.Allocator_Error.Out_Of_Memory)
+	}
 
 	if error := stream_bind(s); error != nil {
 		return stream_unwind(s, error)

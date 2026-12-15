@@ -48,12 +48,22 @@ TLS_Record_Pool :: struct {
 
 // One connection's: the user of its tls_api.Server_Async_Records. scope is
 // the connection allocator's budget scope (zero when it has none), charged
-// the held bytes through lease. Do not move it while the connection runs.
+// through lease the larger of the bytes it holds charged and standing. Do
+// not move it while the connection runs.
+//
+// standing is charged for the connection's life whether held or not: a lazy
+// Stream's staging (tls_record_stand), charged once at accept as the
+// buffer it held for its life was, so a read under a full scope never needs
+// more of it than before. uncharged is held bytes no scope pays for: an
+// HTTP/2 driver's ingress, which its own allocator paid for before
+// (tls_record_take_uncharged). The gauge counts both, as every buffer.
 TLS_Record_Source :: struct {
-	pool:  ^TLS_Record_Pool,
-	scope: budget.Scope,
-	lease: budget.Lease,
-	held:  int,
+	pool:      ^TLS_Record_Pool,
+	scope:     budget.Scope,
+	lease:     budget.Lease,
+	held:      int,
+	standing:  int,
+	uncharged: int,
 }
 
 tls_record_pool_init :: proc(
@@ -132,10 +142,22 @@ tls_record_take :: proc(user: rawptr, size: int) -> [^]u8 {
 	assert(size == TLS_RECORD_BYTES || size == TLS_BATCH_BYTES)
 	source := cast(^TLS_Record_Source)user
 
-	if !tls_record_charge(source, source.held + size) {
+	if !tls_record_charge(source, source.held - source.uncharged + size) {
 		return nil
 	}
 
+	buffer := tls_record_grant(source, size)
+
+	if buffer == nil {
+		tls_record_charge(source, source.held - source.uncharged)
+	}
+
+	return buffer
+}
+
+// A buffer of size octets from the pool, counted on the gauge and held by
+// source, charged to nothing; nil when the heap has none.
+tls_record_grant :: proc(source: ^TLS_Record_Source, size: int) -> [^]u8 {
 	pool := source.pool
 
 	if spares := tls_record_spares(pool); spares != nil {
@@ -157,7 +179,6 @@ tls_record_take :: proc(user: rawptr, size: int) -> [^]u8 {
 			runtime.mem_free_bytes(grant, runtime.heap_allocator())
 		}
 
-		tls_record_charge(source, source.held)
 		return nil
 	}
 
@@ -171,9 +192,9 @@ tls_record_give :: proc(user: rawptr, buffer: [^]u8, size: int) {
 	assert(size == TLS_RECORD_BYTES || size == TLS_BATCH_BYTES)
 	source := cast(^TLS_Record_Source)user
 
-	assert(source.held >= size)
+	assert(source.held - source.uncharged >= size)
 	source.held -= size
-	tls_record_charge(source, source.held)
+	tls_record_charge(source, source.held - source.uncharged)
 
 	if spares := tls_record_spares(source.pool); spares != nil {
 		shelf, count := tls_record_shelf(spares, size)
@@ -193,20 +214,23 @@ tls_record_free :: proc(pool: ^TLS_Record_Pool, buffer: [^]u8, size: int) {
 	load_gauge_add(pool.gauge, -i64(size))
 }
 
-// Charges the source's scope for held bytes; true without a scope. Fewer
-// bytes than charged always succeeds.
+// Charges the source's scope for held charged bytes, or its standing bytes
+// when those are more; true without a scope. Fewer bytes than charged
+// always succeeds.
 tls_record_charge :: proc(source: ^TLS_Record_Source, held: int) -> bool {
 	if !budget.managed(source.scope) {
 		return true
 	}
 
-	if held == 0 {
+	bytes := max(held, source.standing)
+
+	if bytes == 0 {
 		budget.release(&source.lease)
 		return true
 	}
 
 	cost := budget.Cost {
-		bytes = u64(held),
+		bytes = u64(bytes),
 	}
 
 	if source.lease == {} {
@@ -221,4 +245,67 @@ tls_record_charge :: proc(source: ^TLS_Record_Source, held: int) -> bool {
 	}
 
 	return budget.replace(&source.lease, cost) == .None
+}
+
+// The source behind records when they are a TLS_Record_Pool's
+// (tls_record_source_init); nil for any other records.
+tls_record_source :: proc(records: TLS_Records) -> ^TLS_Record_Source {
+	if records.take != tls_record_take {
+		return nil
+	}
+
+	return cast(^TLS_Record_Source)records.user
+}
+
+// Charges bytes more of records' scope for the connection's life, held or
+// not (TLS_Record_Source.standing): false, and nothing charged, when the
+// scope refuses. True for records that are not a pool's, which charge as
+// they choose.
+tls_record_stand :: proc(records: TLS_Records, bytes: int) -> bool {
+	source := tls_record_source(records)
+
+	if source == nil {
+		return true
+	}
+
+	source.standing += bytes
+
+	if !tls_record_charge(source, source.held - source.uncharged) {
+		source.standing -= bytes
+		return false
+	}
+
+	return true
+}
+
+// Ends what tls_record_stand charged: the scope keeps only what is held.
+tls_record_unstand :: proc(records: TLS_Records) {
+	if source := tls_record_source(records); source != nil && source.standing > 0 {
+		source.standing = 0
+		tls_record_charge(source, source.held - source.uncharged)
+	}
+}
+
+// A record buffer from records' pool charged to no scope
+// (TLS_Record_Source.uncharged); nil when the heap has none. records must be
+// a pool's (tls_record_source).
+tls_record_take_uncharged :: proc(records: TLS_Records, size: int) -> [^]u8 {
+	assert(size == TLS_RECORD_BYTES || size == TLS_BATCH_BYTES)
+	source := tls_record_source(records)
+	buffer := tls_record_grant(source, size)
+
+	if buffer != nil {
+		source.uncharged += size
+	}
+
+	return buffer
+}
+
+// Gives back a buffer of tls_record_take_uncharged, zeroed where it may hold
+// plaintext.
+tls_record_give_uncharged :: proc(records: TLS_Records, buffer: [^]u8, size: int) {
+	source := tls_record_source(records)
+	assert(source.uncharged >= size)
+	source.uncharged -= size
+	tls_record_give(source, buffer, size)
 }

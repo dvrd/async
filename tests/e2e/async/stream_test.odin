@@ -1149,6 +1149,9 @@ Handed_TLS :: struct {
 	count:     int,
 	held:      bool,
 	finished:  sync.Sema,
+	// The records the Stream's lazy staging is taken from.
+	pool:      ^async.TLS_Record_Pool,
+	records:   async.TLS_Record_Source,
 }
 
 handed_tls_read_done :: proc(op: ^net.Async_Operation) {
@@ -1161,7 +1164,8 @@ handed_tls_resume :: proc(data: rawptr) -> async.Resume_Result {
 	for {
 		switch s.step {
 		case .Begin:
-			assert(async.accept_tls_begin(&s.stream, &s.task, s.socket, s.accept) == nil)
+			records := async.tls_record_source_init(&s.records, s.pool, {})
+			assert(async.accept_tls_begin_records(&s.stream, &s.task, s.socket, s.accept, records) == nil)
 			s.step = .Handshake
 		case .Handshake:
 			error := async.accept_tls_finish(&s.stream)
@@ -1213,9 +1217,14 @@ handed_tls_stream_reads_into_no_buffer_of_its_own :: proc(t: ^testing.T) {
 	r: async.Runtime
 	new_runtime(&r)
 	client, accepted := loopback_pair()
+	gauge: async.Load_Gauge
+	pool: async.TLS_Record_Pool
+	assert(async.tls_record_pool_init(&pool, &gauge, 4, allocator) == nil)
+	defer async.tls_record_pool_destroy(&pool)
 	s := new(Handed_TLS, allocator)
 	defer free(s, allocator)
 	s.accept = {certificates = {store}}
+	s.pool = &pool
 	s.task = {data = s, resume = handed_tls_resume, on_cancel = proc(_: rawptr) -> async.Resume_Result {return .Done}}
 	assert(async.register(&r, &s.task) == nil)
 	adopted: async.Runtime_Error

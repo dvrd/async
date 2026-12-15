@@ -1713,9 +1713,13 @@ h2_driver_init :: proc(
 	failed := false
 	allocation: mem.Allocator_Error
 	d.ingress_bytes = config.ingress_bytes
+	// Lazy only from a pool's records and when no budget pays for the
+	// driver's allocations: the pool's buffer is then charged to no scope,
+	// as the ingress allocated here was not (tls_record_take_uncharged).
 	d.ingress_lazy =
 		stream._tls != nil &&
-		stream._tls.records.take != nil &&
+		tls_record_source(stream._tls.records) != nil &&
+		!budget_charging_allocator(allocator) &&
 		config.ingress_bytes <= TLS_RECORD_BYTES
 	if !d.ingress_lazy {
 		d.ingress, allocation = make([]u8, config.ingress_bytes, allocator)
@@ -2145,8 +2149,7 @@ h2_driver_ingress_take :: proc(d: ^H2_Driver) -> bool {
 		return true
 	}
 
-	t := d.stream._tls
-	buffer := t.records.take(t.records.user, TLS_RECORD_BYTES)
+	buffer := tls_record_take_uncharged(d.stream._tls.records, TLS_RECORD_BYTES)
 
 	if buffer == nil {
 		return false
@@ -2166,8 +2169,7 @@ h2_driver_ingress_give :: proc(d: ^H2_Driver) {
 	buffer := raw_data(d.ingress)
 	crypto.zero_explicit(buffer, max(d.ingress_seen, d.ingress_len))
 	d.ingress, d.ingress_len, d.ingress_seen = nil, 0, 0
-	t := d.stream._tls
-	t.records.give(t.records.user, buffer, TLS_RECORD_BYTES)
+	tls_record_give_uncharged(d.stream._tls.records, buffer, TLS_RECORD_BYTES)
 }
 
 // Reads once into the free end of the ingress buffer (Saba h2_read 530-573).

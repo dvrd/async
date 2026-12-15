@@ -2892,6 +2892,8 @@ internal	TLS_Record_Source.pool	field	^TLS_Record_Pool
 internal	TLS_Record_Source.scope	field	budget.Scope
 internal	TLS_Record_Source.lease	field	budget.Lease
 internal	TLS_Record_Source.held	field	int
+internal	TLS_Record_Source.standing	field	int
+internal	TLS_Record_Source.uncharged	field	int
 internal	TLS_Record_Spares	struct	struct #align (64)
 internal	TLS_Record_Spares.records	field	[TLS_SPARE_RECORDS][^]u8
 internal	TLS_Record_Spares.batches	field	[TLS_SPARE_BATCHES][^]u8
@@ -4059,13 +4061,19 @@ internal	tls_cause	proc	proc(e: TLS_Error) -> Error
 internal	tls_record_charge	proc	proc(source: ^TLS_Record_Source, held: int) -> bool
 internal	tls_record_free	proc	proc(pool: ^TLS_Record_Pool, buffer: [^]u8, size: int)
 internal	tls_record_give	proc	proc(user: rawptr, buffer: [^]u8, size: int)
+internal	tls_record_give_uncharged	proc	proc(records: TLS_Records, buffer: [^]u8, size: int)
+internal	tls_record_grant	proc	proc(source: ^TLS_Record_Source, size: int) -> [^]u8
 internal	tls_record_pool_destroy	proc	proc(pool: ^TLS_Record_Pool)
 internal	tls_record_pool_init	proc	proc(pool: ^TLS_Record_Pool, gauge: ^Load_Gauge, workers: int, allocator: mem.Allocator) -> mem.Allocator_Error
 internal	tls_record_pooled	proc	proc(allocator: mem.Allocator) -> bool
 internal	tls_record_shelf	proc	proc(spares: ^TLS_Record_Spares, size: int) -> ([][^]u8, ^int)
+internal	tls_record_source	proc	proc(records: TLS_Records) -> ^TLS_Record_Source
 internal	tls_record_source_init	proc	proc(source: ^TLS_Record_Source, pool: ^TLS_Record_Pool, allocator: mem.Allocator) -> tls_api.Server_Async_Records
 internal	tls_record_spares	proc	proc(pool: ^TLS_Record_Pool) -> ^TLS_Record_Spares
+internal	tls_record_stand	proc	proc(records: TLS_Records, bytes: int) -> bool
 internal	tls_record_take	proc	proc(user: rawptr, size: int) -> [^]u8
+internal	tls_record_take_uncharged	proc	proc(records: TLS_Records, size: int) -> [^]u8
+internal	tls_record_unstand	proc	proc(records: TLS_Records)
 internal	unregister	alias	rt.unregister
 internal	unregister	target	proc(r: ^Runtime, task: ^Task) -> Error
 internal	wait_datagram	alias	rt.wait_datagram

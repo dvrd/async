@@ -1569,6 +1569,11 @@ stream_tls_free :: proc(t: ^Stream_TLS, allocator: mem.Allocator) {
 
 	stream_tls_staging_give(t, allocator)
 	stream_tls_outgoing_give(t, allocator)
+
+	if t.staging_lazy {
+		tls_record_unstand(t.records)
+	}
+
 	free(t, allocator)
 }
 

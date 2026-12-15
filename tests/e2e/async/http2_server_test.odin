@@ -119,6 +119,9 @@ H2E_App :: struct {
 	config:     async.H2_Server_Config,
 	// Non-nil: connections are TLS with this configuration.
 	tls:        ^async.Accept_TLS_Config,
+	// Non-nil with tls: their record buffers come from this pool, charged to
+	// the scope of tls.stream.allocator, as the unified server's are.
+	records:    ^async.TLS_Record_Pool,
 	// A send buffer size each accepted socket asks for (zero: the system's),
 	// as the unified server asks for async.SERVER_SEND_BUFFER.
 	send_buffer: int,
@@ -224,6 +227,7 @@ H2E_Conn :: struct {
 	// on_cancel calls: a teardown that waits costs a few, one that spins
 	// thousands.
 	cancels:     int,
+	records:     async.TLS_Record_Source,
 }
 
 // One request's handler state, in request.user.
@@ -375,7 +379,12 @@ h2e_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 	if !c.begun {
 		c.begun = true
 		if c.app.tls != nil {
-			if error := async.accept_tls_begin(&c.stream, &c.task, c.socket, c.app.tls^); error != nil {
+			records: async.TLS_Records
+			if c.app.records != nil {
+				records = async.tls_record_source_init(&c.records, c.app.records, c.app.tls.stream.allocator)
+			}
+			if error := async.accept_tls_begin_records(&c.stream, &c.task, c.socket, c.app.tls^, records);
+			   error != nil {
 				c.begin_error = error
 				_ = async.close(c.socket)
 				return .Done
