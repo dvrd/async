@@ -647,8 +647,9 @@ listener_slots_come_back_without_the_allocator :: proc(t: ^testing.T) {
 	}
 }
 
-// A connection's address mark is hashed when its address changes, not on
-// every update: a slot updated after each datagram and pass reuses it.
+// A connection's address mark is hashed once, not on every update: a slot
+// updated after each datagram and pass reuses it, and the next connection
+// in the slot hashes its own.
 @(test)
 listener_slot_update_hashes_an_address_once :: proc(t: ^testing.T) {
 	s: Listener
@@ -666,8 +667,12 @@ listener_slot_update_hashes_an_address_once :: proc(t: ^testing.T) {
 	}
 
 	testing.expect_value(t, address_marks_hashed, 0)
+	listener_slot_leave(&s, i)
+	conn = {}
+	conn.scid[0] = 2
+	conn.have_peer = true
 	conn.peer = {net.IP4_Address{10, 0, 0, 2}, 1000}
-	listener_slot_update(&s, i)
+	testing.expect_value(t, listener_test_place(&s, &conn), i)
 	testing.expect_value(t, address_marks_hashed, 1)
 	testing.expect_value(t, listener_address_count(&s, conn.peer), 1)
 	testing.expect_value(t, listener_address_count(&s, {net.IP4_Address{10, 0, 0, 1}, 1000}), 0)
@@ -957,8 +962,7 @@ listener_address_victim_keeps_to_its_address :: proc(t: ^testing.T) {
 		c.peer = there if i == 0 else here
 		at := listener_slot_take(&s)
 		// The mark both addresses share, as if they hashed alike.
-		s.slots[at].hashed = c.peer.address
-		s.slots[at].hashed_mark = shared
+		s.slots[at].peer_mark = shared
 		listener_slot_fill(&s, at, &c)
 	}
 

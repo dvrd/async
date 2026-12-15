@@ -113,10 +113,9 @@ Listener_Slot :: struct {
 	// The address mark (listener_address_mark) it counts under; zero when
 	// it counts under none.
 	mark:        u32,
-	// The last address whose mark was hashed, and that mark: a connection
-	// keeps its address, and the hash is not taken again for each update.
-	hashed:      net.Address,
-	hashed_mark: u32,
+	// The mark of its connection's address, hashed once: a connection keeps
+	// the address it was admitted from (Server_Conn.peer). Zero until then.
+	peer_mark:   u32,
 }
 
 // What one address holds on this listener.
@@ -152,6 +151,9 @@ Server_Conn :: struct {
 	early_started, early_confirmed:                bool,
 	have_handshake, have_socket, ecn_capable:      bool,
 	handshake_held:                                bool,
+	// The address it was admitted from, kept for its life (the listener
+	// counts it under that address, Listener_Slot.peer_mark), and the
+	// source of the datagram it takes in now.
 	peer, incoming_peer:                           net.Endpoint,
 	incoming_metadata:                             net.UDP_Metadata,
 	scid:                                          [SERVER_CID_LEN]u8,
@@ -897,12 +899,11 @@ listener_slot_update :: proc(s: ^Listener, i: int, touched := false) {
 	slot := &s.slots[i]
 
 	if p != nil && !p.dead && p.have_peer {
-		if slot.hashed_mark == 0 || slot.hashed != p.peer.address {
-			slot.hashed = p.peer.address
-			slot.hashed_mark = listener_address_mark(p.peer.address)
+		if slot.peer_mark == 0 {
+			slot.peer_mark = listener_address_mark(p.peer.address)
 		}
 
-		mark = slot.hashed_mark
+		mark = slot.peer_mark
 	}
 
 	// The order of admission changes only as a handshake enters its first
@@ -1127,6 +1128,7 @@ listener_slot_leave :: proc(s: ^Listener, i: int) {
 	}
 
 	listener_slot_unlink(s, i)
+	s.slots[i].peer_mark = 0
 	s.peers[i] = nil
 	append(&s.free, i32(i))
 }
