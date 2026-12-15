@@ -163,7 +163,9 @@ h3_client_connect_needs_the_server_setting :: proc(t: ^testing.T) {
 			)
 		} else {
 			// The lane is healthy: an ordinary request on it is answered.
-			result := pool_exchange_request(
+			result: Client_Result
+			pool_exchange_request(
+				&result,
 				pool,
 				{net.IP4_Loopback, port},
 				"synthetic.invalid",

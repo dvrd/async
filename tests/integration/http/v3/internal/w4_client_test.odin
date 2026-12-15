@@ -64,7 +64,7 @@ w4_at :: proc(f: ^E2E, pool: ^Pool, request: Client_Request, deadline: time.Time
 		r.authority = "synthetic.invalid"
 	}
 
-	result^ = pool_exchange_request(pool, e2e_endpoint(f), "synthetic.invalid", r, f.roots.roots[:f.roots.count], deadline)
+	pool_exchange_request(result, pool, e2e_endpoint(f), "synthetic.invalid", r, f.roots.roots[:f.roots.count], deadline)
 }
 
 @(test)
@@ -121,7 +121,7 @@ w4_client_pool_lifecycle_misuse :: proc(t: ^testing.T) {
 		testing.expect_value(t, result.error, Client_Error.Invalid_Request)
 		used, _ := e2e_lanes(p)
 		testing.expect_value(t, used, 0)
-		result^ = pool_exchange_request(nil, e2e_endpoint(f), "synthetic.invalid", {method = "GET", target = "/", authority = "a"}, nil, time.time_add(time.now(), time.Second))
+		pool_exchange_request(result, nil, e2e_endpoint(f), "synthetic.invalid", {method = "GET", target = "/", authority = "a"}, nil, time.time_add(time.now(), time.Second))
 		fmt.printfln("W4C nil pool -> %v %q", result.error, e2e_reason(result))
 	}
 
@@ -318,9 +318,9 @@ w4_client_pool_lifecycle_misuse :: proc(t: ^testing.T) {
 
 		used, _ := e2e_lanes(p)
 		testing.expect_value(t, used, 0)
-		result^ = pool_exchange_request(p, {net.IP4_Loopback, 0}, "synthetic.invalid", {method = "GET", target = "/", authority = "a"}, nil, time.time_add(time.now(), time.Second))
+		pool_exchange_request(result, p, {net.IP4_Loopback, 0}, "synthetic.invalid", {method = "GET", target = "/", authority = "a"}, nil, time.time_add(time.now(), time.Second))
 		fmt.printfln("W4C port 0 -> %v %q", result.error, e2e_reason(result))
-		result^ = pool_exchange_request(p, e2e_endpoint(f), "", {method = "GET", target = "/", authority = "a"}, nil, time.time_add(time.now(), time.Second))
+		pool_exchange_request(result, p, e2e_endpoint(f), "", {method = "GET", target = "/", authority = "a"}, nil, time.time_add(time.now(), time.Second))
 		fmt.printfln("W4C empty name -> %v %q", result.error, e2e_reason(result))
 		// Qpack at its ceilings.
 		e2e_exchange(f, p, {method = "GET", target = "/fix/300", qpack = {table_capacity = MAX_TABLE_CAPACITY, blocked_streams = MAX_BLOCKED_STREAMS}}, E2E_EXCHANGE_WAIT, result)

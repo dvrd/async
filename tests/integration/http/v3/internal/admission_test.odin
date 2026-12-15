@@ -46,8 +46,9 @@ admission_retries :: proc(server: ^Server, sender: net.UDP_Socket) -> int {
 	}
 }
 
-admission_request :: proc(pool: ^Pool, port: int, roots: ^tls.Cert_Pool) -> Client_Result {
-	return pool_exchange_request(
+admission_request :: proc(pool: ^Pool, port: int, roots: ^tls.Cert_Pool) -> (result: Client_Result) {
+	pool_exchange_request(
+		&result,
 		pool,
 		{net.IP4_Loopback, port},
 		"synthetic.invalid",
@@ -55,6 +56,8 @@ admission_request :: proc(pool: ^Pool, port: int, roots: ^tls.Cert_Pool) -> Clie
 		roots.roots[:roots.count],
 		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
+
+	return result
 }
 
 // A table filled by handshakes that never finish does not shut out a client

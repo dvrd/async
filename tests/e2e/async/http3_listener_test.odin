@@ -829,7 +829,9 @@ h3_server_serves_from_two_listeners_on_one_port :: proc(t: ^testing.T) {
 	CONNECTIONS :: 6
 	for _ in 0 ..< CONNECTIONS {
 		pool := new(http3.Pool)
-		result := http3.pool_exchange_request(
+		result: http3.Client_Result
+		http3.pool_exchange_request(
+			&result,
 			pool,
 			{net.IP4_Loopback, app.port},
 			"synthetic.invalid",

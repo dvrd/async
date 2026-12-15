@@ -100,7 +100,9 @@ h3_client_closes_the_connection_on_a_control_stream_error :: proc(t: ^testing.T)
 			panic("the trust roots did not load")
 		}
 		pool := new(Pool)
-		result := pool_exchange_request(
+		result: Client_Result
+		pool_exchange_request(
+			&result,
 			pool,
 			{net.IP4_Loopback, port},
 			"synthetic.invalid",

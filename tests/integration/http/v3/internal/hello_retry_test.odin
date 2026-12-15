@@ -63,7 +63,9 @@ h3_client_answers_a_hello_retry_request :: proc(t: ^testing.T) {
 		run := Retry_Run{live = s}
 		worker := thread.create_and_start_with_poly_data(&run, retry_worker)
 		endpoint := net.Endpoint{net.IP4_Loopback, port}
-		result := client_exchange_request(
+		result: Client_Result
+		client_exchange_request(
+			&result,
 			endpoint,
 			"synthetic.invalid",
 			{method = "GET", target = "/", authority = "synthetic.invalid"},

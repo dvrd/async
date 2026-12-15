@@ -52,7 +52,9 @@ h3_pool_rotates_before_lifetime_stream_exhaustion :: proc(t: ^testing.T) {
 	defer pool_close(pool)
 
 	for _ in 0 ..< 64 {
-		result := pool_exchange_request(
+		result: Client_Result
+		pool_exchange_request(
+			&result,
 			pool,
 			{net.IP4_Loopback, port},
 			"synthetic.invalid",
@@ -81,7 +83,8 @@ Capacity_Job :: struct {
 	result:   Client_Result,
 }
 capacity_job :: proc(j: ^Capacity_Job) {
-	j.result = pool_exchange_request(
+	pool_exchange_request(
+		&j.result,
 		&j.pool,
 		j.endpoint,
 		"synthetic.invalid",
@@ -261,7 +264,9 @@ h3_pinned_websocket_lane_serves_requests_past_the_old_stream_lifetime :: proc(t:
 	// the one lane this tunnel pins ran out and further requests were refused
 	// with Capacity. Streams are now reused: the pinned lane keeps serving.
 	for _ in 0 ..< 24 {
-		result := pool_exchange_request(
+		result: Client_Result
+		pool_exchange_request(
+			&result,
 			pool,
 			endpoint,
 			"synthetic.invalid",
@@ -279,7 +284,9 @@ h3_pinned_websocket_lane_serves_requests_past_the_old_stream_lifetime :: proc(t:
 	pool.config.max_lanes = 2
 
 	for _ in 0 ..< 64 {
-		result := pool_exchange_request(
+		result: Client_Result
+		pool_exchange_request(
+			&result,
 			pool,
 			endpoint,
 			"synthetic.invalid",
@@ -357,7 +364,9 @@ h3_server_overload_recovers_after_graceful_lane_retirement :: proc(t: ^testing.T
 		authority = "synthetic.invalid",
 	}
 
-	ready := pool_exchange_request(
+	ready: Client_Result
+	pool_exchange_request(
+		&ready,
 		&first,
 		endpoint,
 		"synthetic.invalid",
@@ -366,7 +375,9 @@ h3_server_overload_recovers_after_graceful_lane_retirement :: proc(t: ^testing.T
 		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	assert(ready.error == .None)
-	denied := pool_exchange_request(
+	denied: Client_Result
+	pool_exchange_request(
+		&denied,
 		&other,
 		endpoint,
 		"synthetic.invalid",
@@ -403,7 +414,9 @@ h3_server_overload_recovers_after_graceful_lane_retirement :: proc(t: ^testing.T
 	}
 
 	testing.expect(t, read, "the server read what first sent")
-	recovered := pool_exchange_request(
+	recovered: Client_Result
+	pool_exchange_request(
+		&recovered,
 		&other,
 		endpoint,
 		"synthetic.invalid",
@@ -483,7 +496,9 @@ h3_fresh_connection_footprint_is_bounded_and_returned :: proc(t: ^testing.T) {
 		pool_close(pool)
 	}
 
-	result := pool_exchange_request(
+	result: Client_Result
+	pool_exchange_request(
+		&result,
 		pool,
 		{net.IP4_Loopback, port},
 		"synthetic.invalid",
@@ -542,8 +557,9 @@ Client_Thread_Job :: struct {
 
 // A request through a pool on a thread with the stack a macOS secondary
 // thread gets by default: the client's send and receive paths take their
-// datagram buffers (64 KiB each) from the thread's scratch, so they fit
-// beside the exchange's own result.
+// datagram buffers (64 KiB each) and the CRYPTO preview from the thread, and
+// the result is written through the caller's pointer, so no frame holds a
+// 64 KiB buffer or a copy of the 210 KiB result.
 @(test)
 h3_client_exchange_fits_a_default_thread_stack :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -596,7 +612,12 @@ h3_client_exchange_fits_a_default_thread_stack :: proc(t: ^testing.T) {
 		proc "c" (data: rawptr) -> rawptr {
 			job := cast(^Client_Thread_Job)data
 			context = job.ctx
-			result := pool_exchange_request(
+			// The result is the caller's to place: on the heap, where its
+			// 210 KiB do not take the thread's stack.
+			result := new(Client_Result)
+			defer free(result)
+			pool_exchange_request(
+				result,
 				job.pool,
 				{net.IP4_Loopback, job.port},
 				"synthetic.invalid",
@@ -708,7 +729,8 @@ h3_server_waits_out_a_kernel_short_of_buffers :: proc(t: ^testing.T) {
 		target    = "/",
 		authority = "synthetic.invalid",
 	}
-	result := pool_exchange_request(pool, {net.IP4_Loopback, port}, "synthetic.invalid", request, roots.roots[:roots.count], time.time_add(time.now(), E2E_EXCHANGE_WAIT))
+	result: Client_Result
+	pool_exchange_request(&result, pool, {net.IP4_Loopback, port}, "synthetic.invalid", request, roots.roots[:roots.count], time.time_add(time.now(), E2E_EXCHANGE_WAIT))
 	testing.expect_value(t, result.error, Client_Error.None)
 	testing.expect_value(t, probe.calls, 1)
 
@@ -731,7 +753,9 @@ h3_server_waits_out_a_kernel_short_of_buffers :: proc(t: ^testing.T) {
 		request = request,
 	}
 	client := thread.create_and_start_with_poly_data(&second, proc(r: ^Second_Request) {
-		_ = pool_exchange_request(r.pool, {net.IP4_Loopback, r.port}, "synthetic.invalid", r.request, r.roots, time.time_add(time.now(), 8 * time.Second))
+		result := new(Client_Result)
+		defer free(result)
+		pool_exchange_request(result, r.pool, {net.IP4_Loopback, r.port}, "synthetic.invalid", r.request, r.roots, time.time_add(time.now(), 8 * time.Second))
 	})
 	defer thread.destroy(client)
 	started := time.tick_now()
@@ -795,7 +819,9 @@ IDLE_TEST_CONNECTIONS :: 16
 idle_test_connect :: proc(t: ^testing.T, port: int, roots: []^x509.Certificate, pools: []^Pool) {
 	for &pool in pools {
 		pool = new(Pool)
-		result := pool_exchange_request(
+		result: Client_Result
+		pool_exchange_request(
+			&result,
 			pool,
 			{net.IP4_Loopback, port},
 			"synthetic.invalid",
@@ -945,7 +971,9 @@ h3_turn_does_not_walk_the_table :: proc(t: ^testing.T) {
 	sync.atomic_store(&server.measure, true)
 
 	for _ in 0 ..< 8 {
-		result := pool_exchange_request(
+		result: Client_Result
+		pool_exchange_request(
+			&result,
 			pools[0],
 			{net.IP4_Loopback, port},
 			"synthetic.invalid",
@@ -1029,7 +1057,10 @@ h3_request_deadline_survives_a_wall_clock_step :: proc(t: ^testing.T) {
 		pool := new(Pool)
 		defer free(pool)
 		defer pool_close(pool)
-		_ = pool_exchange_request(
+		result := new(Client_Result)
+		defer free(result)
+		pool_exchange_request(
+			result,
 			pool,
 			{net.IP4_Loopback, e.port},
 			"synthetic.invalid",

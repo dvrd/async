@@ -909,35 +909,42 @@ pool_admit :: proc(
 	return slot, picked, {}
 }
 
+// Sends request on a lane of pool and writes its outcome to result. The
+// result is the caller's, written through a pointer: a Client_Result is some
+// 210 KiB, and returned by value it was copied into both this frame and the
+// caller's, more than a 512 KiB thread holds beside the QUIC frames below.
 pool_exchange_request :: proc(
+	result: ^Client_Result,
 	pool: ^Pool,
 	address: net.Endpoint,
 	name: string,
 	request: Client_Request,
 	roots: []^x509.Certificate,
 	deadline: time.Time,
-) -> Client_Result {
-	result: Client_Result
+) {
+	assert(result != nil)
+	mem.zero_item(result)
+
 	if !client_request_valid(request) ||
 	   pool != nil && (!idle_config_valid(pool.config.idle) || pool.config.nonblocking) {
 		result.error = .Invalid_Request
-		return result
+		return
 	}
 
 	if request.cancel != nil && request.cancel(request.cancel_data) {
 		result.error = .Cancelled
-		return result
+		return
 	}
 
 	if pool != nil && (pool.config.max_lanes < 0 || pool.config.max_lanes > POOL_CAP) {
 		result.error = .Invalid_Request
-		return result
+		return
 	}
 
 	if pool == nil || len(name) == 0 || len(name) > 256 || address.port <= 0 {
 		result.error = .Protocol
 		result.reason_len = copy(result.reason[:], "bad target")
-		return result
+		return
 	}
 
 	slot, reuse, admit_error := pool_admit(pool, address, name, request, roots, deadline)
@@ -951,7 +958,7 @@ pool_exchange_request :: proc(
 			result.reason_len = copy(result.reason[:], "alloc")
 		}
 
-		return result
+		return
 	}
 
 	context.allocator = pool_allocator(pool)
@@ -964,7 +971,7 @@ pool_exchange_request :: proc(
 	lane_request := request
 	lane_request.receive_buffer_bytes = pool.config.receive_buffer_bytes
 	client_exchange(
-		&result,
+		result,
 		slot.client,
 		reuse,
 		address,
@@ -976,8 +983,8 @@ pool_exchange_request :: proc(
 		pool.config.idle,
 	)
 
-	if !pool_exchange_retry_allowed(slot.client, reuse, request, deadline, &result) {
-		return result
+	if !pool_exchange_retry_allowed(slot.client, reuse, request, deadline, result) {
+		return
 	}
 
 	// The lane is gone and the server never processed the request: it goes
@@ -986,11 +993,11 @@ pool_exchange_request :: proc(
 	slot, reuse, admit_error = pool_admit(pool, address, name, request, roots, deadline)
 
 	if admit_error != .None {
-		return result
+		return
 	}
 
 	client_exchange(
-		&result,
+		result,
 		slot.client,
 		reuse,
 		address,
@@ -1002,8 +1009,6 @@ pool_exchange_request :: proc(
 		pool.config.idle,
 	)
 	result.retried = true
-
-	return result
 }
 
 // Whether pool_exchange_request may send a request once more on another lane

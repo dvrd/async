@@ -638,7 +638,8 @@ e2e_exchange :: proc(
 		r.authority = "synthetic.invalid"
 	}
 
-	result^ = pool_exchange_request(
+	pool_exchange_request(
+		result,
 		pool,
 		e2e_endpoint(f),
 		"synthetic.invalid",

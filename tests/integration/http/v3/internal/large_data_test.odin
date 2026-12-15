@@ -161,7 +161,9 @@ h3_native_wire_streams_single_128k_data_frame_into_pending_sink :: proc(t: ^test
 		write = large_sink_write,
 	}
 
-	result := client_exchange_request(
+	result: Client_Result
+	client_exchange_request(
+		&result,
 		{net.IP4_Loopback, port},
 		"synthetic.invalid",
 		{
@@ -323,7 +325,9 @@ h3_native_wire_accepts_large_single_request_data_frame_incrementally :: proc(t: 
 	defer tls.cert_pool_destroy(&roots)
 	pool: Pool
 	defer pool_close(&pool)
-	first := pool_exchange_request(
+	first: Client_Result
+	pool_exchange_request(
+		&first,
 		&pool,
 		{net.IP4_Loopback, port},
 		"synthetic.invalid",

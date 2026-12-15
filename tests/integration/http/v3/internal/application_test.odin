@@ -174,7 +174,9 @@ application_loopback :: proc(t: ^testing.T, loss: bool, use_dynamic: bool = fals
 	}
 
 	if !loss {
-		untrusted := client_exchange_request(
+		untrusted: Client_Result
+		client_exchange_request(
+			&untrusted,
 			endpoint,
 			"synthetic.invalid",
 			{method = "GET", target = "/", authority = "synthetic.invalid"},
@@ -183,7 +185,9 @@ application_loopback :: proc(t: ^testing.T, loss: bool, use_dynamic: bool = fals
 		)
 		testing.expect_value(t, untrusted.error, .Certificate)
 		testing.expect(t, !untrusted.sent)
-		mismatch := client_exchange_request(
+		mismatch: Client_Result
+		client_exchange_request(
+			&mismatch,
 			endpoint,
 			"wrong.invalid",
 			{method = "GET", target = "/", authority = "wrong.invalid"},
@@ -196,7 +200,9 @@ application_loopback :: proc(t: ^testing.T, loss: bool, use_dynamic: bool = fals
 
 	pool: Pool
 	defer pool_close(&pool)
-	result := pool_exchange_request(
+	result: Client_Result
+	pool_exchange_request(
+		&result,
 		&pool,
 		endpoint,
 		"synthetic.invalid",
@@ -227,7 +233,9 @@ application_loopback :: proc(t: ^testing.T, loss: bool, use_dynamic: bool = fals
 		},
 	}
 
-	uploaded := pool_exchange_request(
+	uploaded: Client_Result
+	pool_exchange_request(
+		&uploaded,
 		&pool,
 		endpoint,
 		"synthetic.invalid",
@@ -241,7 +249,9 @@ application_loopback :: proc(t: ^testing.T, loss: bool, use_dynamic: bool = fals
 		read = proc(_: rawptr, _: []u8) -> (int, bool) {return 0, false},
 	}
 
-	failed := pool_exchange_request(
+	failed: Client_Result
+	pool_exchange_request(
+		&failed,
 		&pool,
 		endpoint,
 		"synthetic.invalid",
@@ -309,7 +319,9 @@ h3_application_rejects_invalid_and_cancelled_before_sending :: proc(t: ^testing.
 	defer pool_close(&pool)
 	target := net.Endpoint{net.IP4_Loopback, 443}
 	deadline := time.time_add(time.now(), time.Second)
-	invalid := pool_exchange_request(
+	invalid: Client_Result
+	pool_exchange_request(
+		&invalid,
 		&pool,
 		target,
 		"synthetic.invalid",
@@ -325,7 +337,8 @@ h3_application_rejects_invalid_and_cancelled_before_sending :: proc(t: ^testing.
 	)
 	testing.expect_value(t, invalid.error, .Invalid_Request)
 	testing.expect(t, !invalid.sent)
-	cancelled := pool_exchange_request(&pool, target, "synthetic.invalid", {
+	cancelled: Client_Result
+	pool_exchange_request(&cancelled, &pool, target, "synthetic.invalid", {
 			method = "GET",
 			target = "/",
 			authority = "synthetic.invalid",

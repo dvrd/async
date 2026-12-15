@@ -166,7 +166,9 @@ h3_forged_initials_on_real_udp_do_not_abort_exchange :: proc(t: ^testing.T) {
 	}
 	defer tls.cert_pool_destroy(&roots)
 	endpoint, _ := net.bound_endpoint(socket)
-	result := client_exchange_request(
+	result: Client_Result
+	client_exchange_request(
+		&result,
 		endpoint,
 		"synthetic.invalid",
 		{method = "GET", target = "/", authority = "synthetic.invalid"},

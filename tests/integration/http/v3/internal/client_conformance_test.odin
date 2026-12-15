@@ -219,7 +219,8 @@ conformance_run :: proc(t: ^testing.T, r: ^Conformance_Relay) -> (result: Client
 	pool := new(Pool)
 	defer free(pool)
 	start := time.tick_now()
-	result = pool_exchange_request(
+	pool_exchange_request(
+		&result,
 		pool,
 		endpoint,
 		"synthetic.invalid",

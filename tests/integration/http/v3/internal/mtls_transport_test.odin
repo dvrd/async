@@ -146,7 +146,9 @@ h3_mutual_tls_full_auth_flight_identity_and_rejections :: proc(t: ^testing.T) {
 		}
 
 		pool: Pool
-		result := pool_exchange_request(
+		result: Client_Result
+		pool_exchange_request(
+			&result,
 			&pool,
 			endpoint,
 			"localhost",
@@ -243,7 +245,9 @@ h3_mutual_tls_pool_does_not_reuse_authenticated_identity_for_anonymous_request :
 	pool: Pool
 
 	for identity in ([]^tls.Certificate{client, nil, client}) {
-		result := pool_exchange_request(
+		result: Client_Result
+		pool_exchange_request(
+			&result,
 			&pool,
 			{net.IP4_Loopback, port},
 			"localhost",
@@ -479,7 +483,9 @@ h3_mutual_tls_missing_identity_is_closed_with_certificate_required :: proc(t: ^t
 	)
 	pool: Pool
 	start := time.tick_now()
-	result := pool_exchange_request(
+	result: Client_Result
+	pool_exchange_request(
+		&result,
 		&pool,
 		{net.IP4_Loopback, port},
 		"localhost",

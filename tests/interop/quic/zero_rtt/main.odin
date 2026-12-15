@@ -243,7 +243,9 @@ main :: proc() {
 			session_cache = &cache,
 			early_data    = i == 1,
 		}
-		result := http3.pool_exchange_request(
+		result: http3.Client_Result
+		http3.pool_exchange_request(
+			&result,
 			&pool,
 			address,
 			"localhost",

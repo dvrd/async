@@ -98,8 +98,9 @@ abuse_roots_free :: proc(roots: ^tls.Cert_Pool) {
 	free(roots)
 }
 
-abuse_request :: proc(pool: ^Pool, port: int, roots: ^tls.Cert_Pool, target: string = "/", budget := 8 * time.Second) -> Client_Result {
-	return pool_exchange_request(
+abuse_request :: proc(pool: ^Pool, port: int, roots: ^tls.Cert_Pool, target: string = "/", budget := 8 * time.Second) -> (result: Client_Result) {
+	pool_exchange_request(
+		&result,
 		pool,
 		{net.IP4_Loopback, port},
 		"synthetic.invalid",
@@ -107,6 +108,8 @@ abuse_request :: proc(pool: ^Pool, port: int, roots: ^tls.Cert_Pool, target: str
 		roots.roots[:roots.count],
 		time.time_add(time.now(), budget),
 	)
+
+	return result
 }
 
 abuse_client :: proc(pool: ^Pool) -> ^Client {
@@ -832,7 +835,9 @@ h3_slow_but_steady_download_completes :: proc(t: ^testing.T) {
 		data  = &slow,
 		write = abuse_slow_write,
 	}
-	r := pool_exchange_request(
+	r: Client_Result
+	pool_exchange_request(
+		&r,
 		pool,
 		{net.IP4_Loopback, port},
 		"synthetic.invalid",
@@ -877,7 +882,9 @@ h3_slow_but_steady_download_completes :: proc(t: ^testing.T) {
 	}
 	sink.data = &slower
 	started := time.now()
-	cut := pool_exchange_request(
+	cut: Client_Result
+	pool_exchange_request(
+		&cut,
 		slower_pool,
 		{net.IP4_Loopback, slow_port},
 		"synthetic.invalid",
@@ -982,7 +989,9 @@ h3_response_rate_spares_a_reader_while_the_listener_is_held :: proc(t: ^testing.
 		data  = &reader,
 		write = abuse_paced_write,
 	}
-	r := pool_exchange_request(
+	r: Client_Result
+	pool_exchange_request(
+		&r,
 		pool,
 		{net.IP4_Loopback, port},
 		"synthetic.invalid",
@@ -1409,7 +1418,9 @@ h3_fast_then_stalled_reader_is_reset_within_a_grace :: proc(t: ^testing.T) {
 		write = abuse_stall_write,
 	}
 	started := time.now()
-	r := pool_exchange_request(
+	r: Client_Result
+	pool_exchange_request(
+		&r,
 		pool,
 		{net.IP4_Loopback, port},
 		"synthetic.invalid",
@@ -1610,7 +1621,9 @@ h3_client_reads_a_buffered_tail_after_a_clean_close :: proc(t: ^testing.T) {
 		data  = &hold,
 		write = tail_hold_write,
 	}
-	r := pool_exchange_request(
+	r: Client_Result
+	pool_exchange_request(
+		&r,
 		pool,
 		{net.IP4_Loopback, port},
 		"synthetic.invalid",
@@ -1702,7 +1715,9 @@ h3_client_reports_a_clean_close_before_the_response :: proc(t: ^testing.T) {
 		assert(ok)
 		worker := thread.create_and_start_with_poly_data(server, close_worker)
 		pool := new(Pool)
-		r := pool_exchange_request(
+		r: Client_Result
+		pool_exchange_request(
+			&r,
 			pool,
 			{net.IP4_Loopback, port},
 			"synthetic.invalid",

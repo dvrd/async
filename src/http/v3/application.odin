@@ -2409,15 +2409,16 @@ client_request_valid :: proc(r: Client_Request) -> bool {
 }
 
 client_exchange_request :: proc(
+	result: ^Client_Result,
 	address: net.Endpoint,
 	name: string,
 	request: Client_Request,
 	roots: []^x509.Certificate,
 	deadline: time.Time,
-) -> Client_Result {
+) {
 	pool: Pool
 	defer pool_close(&pool)
-	return pool_exchange_request(&pool, address, name, request, roots, deadline)
+	pool_exchange_request(result, &pool, address, name, request, roots, deadline)
 }
 
 client_adopt :: proc(c: ^Client) -> bool {

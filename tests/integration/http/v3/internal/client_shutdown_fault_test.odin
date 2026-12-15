@@ -244,7 +244,9 @@ h3_client_goaway_faults :: proc(t: ^testing.T) {
 		}
 
 		start := time.tick_now()
-		result := pool_exchange_request(
+		result: Client_Result
+		pool_exchange_request(
+			&result,
 			pool,
 			endpoint,
 			"synthetic.invalid",
@@ -270,7 +272,9 @@ h3_client_goaway_faults :: proc(t: ^testing.T) {
 			)
 			goaway, have := result.goaway.?
 			testing.expectf(t, have && goaway == 0, "%v: goaway=%v", fault, result.goaway)
-			next := pool_exchange_request(
+			next: Client_Result
+			pool_exchange_request(
+				&next,
 				pool,
 				endpoint,
 				"synthetic.invalid",

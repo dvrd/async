@@ -555,7 +555,8 @@ handshake_fault_run :: proc(
 	defer free(pool)
 	start := time.tick_now()
 	outcome: Fault_Outcome
-	outcome.result = pool_exchange_request(
+	pool_exchange_request(
+		&outcome.result,
 		pool,
 		endpoint,
 		"synthetic.invalid",

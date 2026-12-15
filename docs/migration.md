@@ -6,6 +6,12 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed after it, so a consumer moving its pin from `v0.13.2` to the next release needs those.
 
+### `http3.pool_exchange_request` and `http3.client_exchange_request` write their result through a pointer (`shared:async/http/v3`)
+
+`http3.pool_exchange_request(pool, ...) -> Client_Result` is now `http3.pool_exchange_request(result: ^Client_Result, pool, ...)`, and `http3.client_exchange_request(address, ...) -> Client_Result` is now `http3.client_exchange_request(result: ^Client_Result, address, ...)`. Every field of the result is written. A `Client_Result` is some 210 KiB, and Odin does no return-value optimisation: a result returned by value sat both in the procedure's frame and in its caller's, about 428 KiB of stack before any QUIC frame, so a blocking exchange overflowed a 512 KiB thread (the default for a secondary thread on macOS; Linux faulted on its guard page in CI). The exchange's own frames now take about 0.6 KiB above the client; the result lives where the caller puts it, on the heap for a small thread.
+
+- **Hosts check:** a host that calls either procedure declares the result (or allocates it) and passes its address: `result: http3.Client_Result; http3.pool_exchange_request(&result, pool, ...)`. Saba and surf use the root `Client` and `H3_Pool`, which do not change.
+
 ### `sleep_until` judges a passed deadline by the callback's clock read
 
 `sleep_until` and `sleep_until_earlier` decide whether their deadline has passed by the clock as the callback last read it (the read socket operations already use), not by a new read. That read can only be older than the true time, so a deadline is judged late, never early: one that passed after the callback's last clock read now returns `.Pending` and arms the timer, which fires at the worker's next poll, where it returned nil before. A deadline that read saw pass returns nil at once, as before, and a new clock read in the callback (`deadline_after`) moves the judgment with it. It saves one clock read per idle wait of a TLS connection. The library's own sleeps judge the same way: a deadline that passes during the callback that sleeps on it (a bridge's `connection_suspend`, a closing Stream's linger, a Stream's wait) may cost one more resume, at the next poll, where the old read ended the wait in the same callback.

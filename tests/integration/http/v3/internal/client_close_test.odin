@@ -214,7 +214,9 @@ h3_client_pending_request_past_the_server_deadline_is_reset_alone :: proc(t: ^te
 	}
 
 	started := time.tick_now()
-	result := pool_exchange_request(
+	result: Client_Result
+	pool_exchange_request(
+		&result,
 		pool,
 		{net.IP4_Loopback, port},
 		"synthetic.invalid",
@@ -242,7 +244,8 @@ Peer_Close_Client :: struct {
 }
 peer_close_client_worker :: proc(c: ^Peer_Close_Client) {
 	started := time.tick_now()
-	c.result = pool_exchange_request(
+	pool_exchange_request(
+		&c.result,
 		&c.pool,
 		c.endpoint,
 		"synthetic.invalid",
@@ -398,7 +401,9 @@ closing_ok :: proc(_: rawptr, _: ^Server_Request, response: ^Server_Response) ->
 closing_request :: proc(s: ^Closing_Server, pool: ^Pool, port: int, roots: ^tls.Cert_Pool) -> Client_Result {
 	sync.atomic_store(&s.stop, false)
 	worker := thread.create_and_start_with_poly_data(s, closing_worker)
-	r := pool_exchange_request(
+	r: Client_Result
+	pool_exchange_request(
+		&r,
 		pool,
 		{net.IP4_Loopback, port},
 		"synthetic.invalid",
@@ -637,7 +642,9 @@ h3_standalone_live_resends_its_close_until_drained :: proc(t: ^testing.T) {
 
 	run := Closing_Live_Run{live = s}
 	worker := thread.create_and_start_with_poly_data(&run, closing_live_worker)
-	r := pool_exchange_request(
+	r: Client_Result
+	pool_exchange_request(
+		&r,
 		pool,
 		{net.IP4_Loopback, port},
 		"synthetic.invalid",

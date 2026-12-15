@@ -23,7 +23,9 @@ h3_peer_get :: proc(t: ^testing.T) {
 	}
 	defer h3_roots_free(roots)
 	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
-	result := client_exchange_request(
+	result: Client_Result
+	client_exchange_request(
+		&result,
 		{net.parse_address("127.0.0.1"), port},
 		"127.0.0.1",
 		h3_get_request({net.parse_address("127.0.0.1"), port}, "127.0.0.1", "/"),
@@ -57,7 +59,9 @@ h3_peer_bad_cert :: proc(t: ^testing.T) {
 	}
 	defer h3_roots_free(roots)
 	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
-	result := client_exchange_request(
+	result: Client_Result
+	client_exchange_request(
+		&result,
 		{net.parse_address("127.0.0.1"), port},
 		"127.0.0.1",
 		h3_get_request({net.parse_address("127.0.0.1"), port}, "127.0.0.1", "/"),
@@ -83,7 +87,9 @@ h3_peer_udp_blocked :: proc(t: ^testing.T) {
 	}
 	defer h3_roots_free(roots)
 	deadline := time.time_add(time.now(), 400 * time.Millisecond)
-	result := client_exchange_request(
+	result: Client_Result
+	client_exchange_request(
+		&result,
 		{net.parse_address("127.0.0.1"), 9},
 		"127.0.0.1",
 		h3_get_request({net.parse_address("127.0.0.1"), 9}, "127.0.0.1", "/"),
@@ -113,8 +119,10 @@ h3_peer_pool :: proc(t: ^testing.T) {
 	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 	endpoint := net.Endpoint{net.parse_address("127.0.0.1"), port}
 	view := roots.roots[:roots.count]
-	first := pool_exchange_request(&pool, endpoint, "127.0.0.1", h3_get_request(endpoint, "127.0.0.1", "/"), view, deadline)
-	second := pool_exchange_request(&pool, endpoint, "127.0.0.1", h3_get_request(endpoint, "127.0.0.1", "/second"), view, deadline)
+	first: Client_Result
+	pool_exchange_request(&first, &pool, endpoint, "127.0.0.1", h3_get_request(endpoint, "127.0.0.1", "/"), view, deadline)
+	second: Client_Result
+	pool_exchange_request(&second, &pool, endpoint, "127.0.0.1", h3_get_request(endpoint, "127.0.0.1", "/second"), view, deadline)
 	fmt.printf(
 		"h3-peer pool handshakes %d requests %d status %d/%d error %v/%v body %s\n",
 		second.handshakes,
@@ -228,7 +236,8 @@ H3_Job :: struct {
 }
 
 h3_job_exchange :: proc(job: ^H3_Job) {
-	job.result = client_exchange_request(
+	client_exchange_request(
+		&job.result,
 		job.endpoint,
 		"127.0.0.1",
 		h3_get_request(job.endpoint, "127.0.0.1", "/"),

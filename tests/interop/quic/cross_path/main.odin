@@ -26,7 +26,9 @@ main :: proc() {
 		target    = "/cross-path",
 		authority = "localhost",
 	}
-	first := http3.pool_exchange_request(
+	first: http3.Client_Result
+	http3.pool_exchange_request(
+		&first,
 		&pool,
 		original,
 		"localhost",
@@ -40,7 +42,9 @@ main :: proc() {
 	for entry in c.transport.migration.peer {assert(!entry.used || entry.sequence != 1)}
 	clock := http3.transport_now_us()
 	assert(quic.migrate(&c.transport, clock, candidate) == .None)
-	second := http3.pool_exchange_request(
+	second: http3.Client_Result
+	http3.pool_exchange_request(
+		&second,
 		&pool,
 		original,
 		"localhost",
@@ -67,7 +71,9 @@ main :: proc() {
 			break
 		}
 		time.sleep(20 * time.Millisecond)
-		again := http3.pool_exchange_request(
+		again: http3.Client_Result
+		http3.pool_exchange_request(
+			&again,
 			&pool,
 			original,
 			"localhost",

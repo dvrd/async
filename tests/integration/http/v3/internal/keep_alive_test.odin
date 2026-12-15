@@ -50,7 +50,9 @@ h3_one_connection_serves_a_hundred_sequential_requests :: proc(t: ^testing.T) {
 	handshakes := 0
 
 	for index in 0 ..< 100 {
-		result := pool_exchange_request(
+		result: Client_Result
+		pool_exchange_request(
+			&result,
 			pool,
 			{net.IP4_Loopback, port},
 			"synthetic.invalid",

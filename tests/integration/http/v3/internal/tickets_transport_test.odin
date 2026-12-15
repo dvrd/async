@@ -54,7 +54,9 @@ h3_server_tickets_reach_owned_quic_session_cache :: proc(t: ^testing.T) {
 	defer tls.cert_pool_destroy(&roots)
 	pool: Pool
 	defer pool_close(&pool)
-	result := pool_exchange_request(
+	result: Client_Result
+	pool_exchange_request(
+		&result,
 		&pool,
 		{net.IP4_Loopback, port},
 		"synthetic.invalid",

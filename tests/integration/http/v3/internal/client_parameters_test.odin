@@ -488,7 +488,9 @@ h3_client_rejects_invalid_server_transport_parameters :: proc(t: ^testing.T) {
 		}
 		pool := new(Pool)
 		start := time.tick_now()
-		result := pool_exchange_request(
+		result: Client_Result
+		pool_exchange_request(
+			&result,
 			pool,
 			endpoint,
 			"synthetic.invalid",

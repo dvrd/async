@@ -121,7 +121,9 @@ handshake_loss_exchange :: proc(t: ^testing.T, retry: bool, kind: quic.Packet_Ki
 	})
 	pool := new(Pool)
 	defer free(pool)
-	result := pool_exchange_request(
+	result: Client_Result
+	pool_exchange_request(
+		&result,
 		pool,
 		endpoint,
 		"synthetic.invalid",

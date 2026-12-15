@@ -109,7 +109,9 @@ h3_client_rejects_content_length_in_trailers :: proc(t: ^testing.T) {
 	defer free(pool)
 	endpoint := net.Endpoint{net.IP4_Loopback, port}
 	start := time.tick_now()
-	bad := pool_exchange_request(
+	bad: Client_Result
+	pool_exchange_request(
+		&bad,
 		pool,
 		endpoint,
 		"synthetic.invalid",
@@ -130,7 +132,9 @@ h3_client_rejects_content_length_in_trailers :: proc(t: ^testing.T) {
 	testing.expectf(t, elapsed < E2E_PROMPT, "took %v", elapsed)
 
 	for _ in 0 ..< 2 {
-		good := pool_exchange_request(
+		good: Client_Result
+		pool_exchange_request(
+			&good,
 			pool,
 			endpoint,
 			"synthetic.invalid",

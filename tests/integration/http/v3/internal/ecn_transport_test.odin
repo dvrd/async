@@ -109,7 +109,9 @@ h3_native_ecn_wire_ce_bleaching_and_unmarked_fallback :: proc(t: ^testing.T) {
 		}
 
 		for _ in 0 ..< 2 {
-			result := pool_exchange_request(
+			result: Client_Result
+			pool_exchange_request(
+				&result,
 				&pool,
 				endpoint,
 				"synthetic.invalid",

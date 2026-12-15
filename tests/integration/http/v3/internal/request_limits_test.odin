@@ -79,8 +79,9 @@ limits_stop :: proc(f: ^Limits_Fixture) {
 	tls.certificate_destroy(f.store)
 }
 
-limits_exchange :: proc(f: ^Limits_Fixture, headers: []Field) -> Client_Result {
-	return pool_exchange_request(
+limits_exchange :: proc(f: ^Limits_Fixture, headers: []Field) -> (result: Client_Result) {
+	pool_exchange_request(
+		&result,
 		f.pool,
 		{net.IP4_Loopback, f.port},
 		"synthetic.invalid",
@@ -88,6 +89,8 @@ limits_exchange :: proc(f: ^Limits_Fixture, headers: []Field) -> Client_Result {
 		f.roots.roots[:f.roots.count],
 		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
+
+	return result
 }
 
 limits_connections :: proc(f: ^Limits_Fixture) -> int {

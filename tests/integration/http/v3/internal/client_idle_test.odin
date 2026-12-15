@@ -135,8 +135,9 @@ idle_server_stop :: proc(s: ^Idle_Server, worker: ^thread.Thread, store: ^^tls.C
 	tls.certificate_destroy(store^)
 }
 
-idle_exchange :: proc(pool: ^Pool, port: int, roots: ^tls.Cert_Pool, target: string) -> Client_Result {
-	return pool_exchange_request(
+idle_exchange :: proc(pool: ^Pool, port: int, roots: ^tls.Cert_Pool, target: string) -> (result: Client_Result) {
+	pool_exchange_request(
+		&result,
 		pool,
 		{net.IP4_Loopback, port},
 		"synthetic.invalid",
@@ -144,6 +145,8 @@ idle_exchange :: proc(pool: ^Pool, port: int, roots: ^tls.Cert_Pool, target: str
 		roots.roots[:roots.count],
 		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
+
+	return result
 }
 
 @(test)

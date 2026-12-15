@@ -116,7 +116,9 @@ retry_test_loopback :: proc(t: ^testing.T, loss: bool) {
 
 	pool: Pool
 	defer pool_close(&pool)
-	result := pool_exchange_request(
+	result: Client_Result
+	pool_exchange_request(
+		&result,
 		&pool,
 		endpoint,
 		"synthetic.invalid",
@@ -697,7 +699,9 @@ h3_retry_cancellation_is_observed_before_application_request :: proc(t: ^testing
 		pool = &pool,
 	}
 
-	result := pool_exchange_request(
+	result: Client_Result
+	pool_exchange_request(
+		&result,
 		&pool,
 		{net.IP4_Loopback, port},
 		"synthetic.invalid",
@@ -940,7 +944,9 @@ h3_passed_over_handshake_resends_its_flight :: proc(t: ^testing.T) {
 	pool: Pool
 	defer pool_close(&pool)
 	// The exchange cannot finish: the client is cut off after the flight.
-	_ = pool_exchange_request(
+	result: Client_Result
+	pool_exchange_request(
+		&result,
 		&pool,
 		through,
 		"synthetic.invalid",

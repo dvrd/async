@@ -158,7 +158,9 @@ shard_pair_run :: proc(t: ^testing.T, alternate: bool) {
 		authority = "synthetic.invalid",
 	}
 
-	first := pool_exchange_request(
+	first: Client_Result
+	pool_exchange_request(
+		&first,
 		pool,
 		{net.IP4_Loopback, port},
 		"synthetic.invalid",
@@ -172,7 +174,9 @@ shard_pair_run :: proc(t: ^testing.T, alternate: bool) {
 	// The client's address now hashes to the first listener: it knows
 	// nothing of the connection, whose ids name the second.
 	sync.atomic_store(&pair.steer, 0)
-	second := pool_exchange_request(
+	second: Client_Result
+	pool_exchange_request(
+		&second,
 		pool,
 		{net.IP4_Loopback, port},
 		"synthetic.invalid",
@@ -202,7 +206,9 @@ shard_pair_fresh_connections :: proc(
 ) {
 	for _ in 0 ..< SHARD_CONNECTIONS {
 		pool := new(Pool)
-		result := pool_exchange_request(
+		result: Client_Result
+		pool_exchange_request(
+			&result,
 			pool,
 			{net.IP4_Loopback, port},
 			"synthetic.invalid",

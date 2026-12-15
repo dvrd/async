@@ -158,7 +158,9 @@ h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t
 		certificates       = certificates[:],
 	}
 
-	first := pool_exchange_request(
+	first: Client_Result
+	pool_exchange_request(
+		&first,
 		&pool,
 		endpoint,
 		"synthetic.invalid",
@@ -198,7 +200,9 @@ h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t
 	// the reset ends.
 	posted := request
 	posted.method = "POST"
-	second := pool_exchange_request(
+	second: Client_Result
+	pool_exchange_request(
+		&second,
 		&pool,
 		endpoint,
 		"synthetic.invalid",
@@ -215,7 +219,9 @@ h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t
 	testing.expect_value(t, pe, nil)
 	testing.expect_value(t, pins.active_leases, 0)
 	sync.atomic_store(&server.forget, false)
-	third := pool_exchange_request(
+	third: Client_Result
+	pool_exchange_request(
+		&third,
 		&pool,
 		endpoint,
 		"synthetic.invalid",
@@ -259,7 +265,9 @@ h3_server_detects_unknown_prefix_reset_of_id_in_use_and_releases_request_once ::
 	defer tls.cert_pool_destroy(&roots)
 	pool: Pool
 	defer pool_close(&pool)
-	first := pool_exchange_request(
+	first: Client_Result
+	pool_exchange_request(
+		&first,
 		&pool,
 		{net.IP4_Loopback, port},
 		"synthetic.invalid",

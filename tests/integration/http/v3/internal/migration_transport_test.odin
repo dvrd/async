@@ -75,7 +75,9 @@ migration_pool_test :: proc(t: ^testing.T, ipv6: bool) {
 		authority = "synthetic.invalid",
 	}
 
-	first := pool_exchange_request(
+	first: Client_Result
+	pool_exchange_request(
+		&first,
 		&pool,
 		address,
 		"synthetic.invalid",
@@ -107,7 +109,9 @@ migration_pool_test :: proc(t: ^testing.T, ipv6: bool) {
 		.Configured,
 	)
 	testing.expect(t, current.port != old.port)
-	second := pool_exchange_request(
+	second: Client_Result
+	pool_exchange_request(
+		&second,
 		&pool,
 		address,
 		"synthetic.invalid",

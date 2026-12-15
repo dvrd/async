@@ -227,7 +227,8 @@ client_refuses_an_invalid_receive_buffer :: proc(t: ^testing.T) {
 		pool.config.receive_buffer_bytes = invalid
 		request.receive_buffer_bytes = 0
 		deadline := time.time_add(time.now(), time.Second)
-		result := pool_exchange_request(pool, {net.IP4_Loopback, 9}, "synthetic.invalid", request, nil, deadline)
+		result: Client_Result
+		pool_exchange_request(&result, pool, {net.IP4_Loopback, 9}, "synthetic.invalid", request, nil, deadline)
 		testing.expectf(t, result.error == .Invalid_Request, "a pool with receive_buffer_bytes %d refuses an exchange: %v", invalid, result.error)
 		pool_close(pool)
 		pool^ = {}

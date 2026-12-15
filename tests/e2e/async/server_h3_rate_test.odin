@@ -50,7 +50,9 @@ server_h3_response_min_rate_opt_out :: proc(t: ^testing.T) {
 		budget := 6 * time.Second
 		for target in ([]string{"/stream", "/stream?free"}) {
 			began := time.now()
-			result := http3.pool_exchange_request(
+			result: http3.Client_Result
+			http3.pool_exchange_request(
+				&result,
 				pool,
 				{net.IP4_Loopback, app.quic_port},
 				"synthetic.invalid",
