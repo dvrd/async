@@ -1532,3 +1532,27 @@ string_decode_measured_writes_the_measured_string :: proc(t: ^testing.T) {
 	testing.expect_value(t, decoded, Error(.Destination_Undersized))
 	testing.expect(t, short == {}, "nothing written")
 }
+
+// A QPACK transport holds no scratch and no stream input while nothing
+// needs them: an instruction that straddles two fragments of the decoder
+// stream is kept between them, and given back once read. Before, the
+// scratch and both inputs (some 32 KB each) were taken at init and kept.
+@(test)
+qpack_transport_keeps_input_only_while_an_instruction_straddles :: proc(t: ^testing.T) {
+	q: Qpack_Transport
+	enc: Encoder
+	dec: Decoder
+	assert(qpack_transport_init(&q, &enc, &dec, {}) == nil)
+	defer qpack_transport_destroy(&q)
+	testing.expect(t, q.scratch == nil, "no scratch at init")
+	testing.expect_value(t, cap(q.encoder_input), 0)
+	testing.expect_value(t, cap(q.decoder_input), 0)
+
+	// A Stream Cancellation of stream 68: a prefix the first fragment ends.
+	_, e, _ := qpack_feed_decoder(&q, &enc, []u8{0x7f})
+	testing.expect(t, e == nil)
+	testing.expect_value(t, len(q.decoder_input), 1)
+	_, e, _ = qpack_feed_decoder(&q, &enc, []u8{0x05})
+	testing.expect(t, e == nil)
+	testing.expect_value(t, cap(q.decoder_input), 0)
+}

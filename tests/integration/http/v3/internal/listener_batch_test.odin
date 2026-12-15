@@ -304,8 +304,9 @@ batch_test_fail_setup :: proc(
 			probe.attempts += 1
 		}
 
-		// Scratch allocation follows successful TLS and QUIC owner initialization.
-		if size == QPACK_PENDING_LIMIT {
+		// The QPACK references follow successful TLS and QUIC owner
+		// initialization.
+		if size == 64 * size_of(Section_Ref) {
 			probe.failures += 1
 			return nil, .Out_Of_Memory
 		}

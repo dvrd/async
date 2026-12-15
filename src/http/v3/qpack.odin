@@ -1,6 +1,7 @@
 package http3
 
 import "core:bytes"
+import "core:crypto"
 import "core:mem"
 import "core:strings"
 import "shared:async/http/hpack"
@@ -1899,7 +1900,10 @@ Qpack_Transport :: struct {
 	config:                                Qpack_Config,
 	allocator:                             mem.Allocator,
 	encoder_entries, decoder_entries:      []Entry,
-	encoder_bytes, decoder_bytes, scratch: []u8,
+	encoder_bytes, decoder_bytes:          []u8,
+	// The room an insert is coded or decoded in (pending_limit octets),
+	// taken for it and given back after (qpack_scratch_take).
+	scratch:                               []u8,
 	refs:                                  []Section_Ref,
 	blocked:                               []Blocked_Stream,
 	encoder_input, decoder_input:          [dynamic]u8,
@@ -1916,6 +1920,47 @@ Qpack_Transport :: struct {
 }
 
 QPACK_PENDING_LIMIT :: 2 * int(DEFAULT_LIMITS.max_string_bytes) + 128
+
+// Takes the scratch an insert is coded in. False when the allocator
+// refused.
+qpack_scratch_take :: proc(q: ^Qpack_Transport) -> bool {
+	if q.scratch != nil {
+		return true
+	}
+
+	scratch, error := make([]u8, q.pending_limit, q.allocator)
+
+	if error != nil {
+		return false
+	}
+
+	q.scratch = scratch
+	return true
+}
+
+// Gives the scratch back, wiped: it held a field.
+qpack_scratch_give :: proc(q: ^Qpack_Transport) {
+	if q.scratch == nil {
+		return
+	}
+
+	crypto.zero_explicit(raw_data(q.scratch), len(q.scratch))
+	delete(q.scratch, q.allocator)
+	q.scratch = nil
+}
+
+// Gives an input's memory back once it holds no part of an instruction: an
+// idle connection keeps none.
+qpack_input_settle :: proc(input: ^[dynamic]u8) {
+	if len(input) > 0 || cap(input) == 0 {
+		return
+	}
+
+	allocator := input.allocator
+	crypto.zero_explicit(raw_data(input^), cap(input))
+	delete(input^)
+	input^ = make([dynamic]u8, allocator)
+}
 
 qpack_pending_limit :: proc(max_string_bytes: u32) -> int {
 	return 2 * int(max_string_bytes) + 128
@@ -2006,11 +2051,6 @@ qpack_transport_init :: proc(
 		u32(min(max(max_field_bytes, 0), int(max(u32)))),
 	)
 	q.pending_limit = qpack_pending_limit(string_bytes)
-	q.scratch, error = make([]u8, q.pending_limit, q.allocator)
-
-	if error != nil {
-		return .Limit_Exceeded
-	}
 
 	q.refs, error = make([]Section_Ref, 64, q.allocator)
 
@@ -2024,17 +2064,10 @@ qpack_transport_init :: proc(
 		return .Limit_Exceeded
 	}
 
-	q.encoder_input, error = make([dynamic]u8, 0, q.pending_limit, q.allocator)
-
-	if error != nil {
-		return .Limit_Exceeded
-	}
-
-	q.decoder_input, error = make([dynamic]u8, 0, QPACK_PENDING_LIMIT, q.allocator)
-
-	if error != nil {
-		return .Limit_Exceeded
-	}
+	// Taken while an instruction straddles a datagram and given back once
+	// it is read (qpack_input_settle); scratch while an insert is coded.
+	q.encoder_input = make([dynamic]u8, q.allocator)
+	q.decoder_input = make([dynamic]u8, q.allocator)
 
 	limits := DEFAULT_LIMITS
 	limits.max_table_capacity = config.table_capacity
@@ -2210,7 +2243,12 @@ qpack_prepare_fields :: proc(
 			continue
 		}
 
+		if !qpack_scratch_take(q) {
+			return .Limit_Exceeded
+		}
+
 		n, e := encoder_insert(enc, out.data[out.n:], q.scratch, field.name, field.value)
+		qpack_scratch_give(q)
 
 		if e == .Limit_Exceeded || e == .Destination_Undersized {
 			continue
@@ -2306,6 +2344,13 @@ qpack_drain_encoder :: proc(
 	out: ^Out_Stream,
 ) -> (Error, Error_Scope) {
 	at := 0
+	defer qpack_input_settle(&q.encoder_input)
+
+	if len(q.encoder_input) > 0 && !qpack_scratch_take(q) {
+		return .Limit_Exceeded, .None
+	}
+
+	defer qpack_scratch_give(q)
 
 	for at < len(q.encoder_input) {
 		if !qpack_out_room(out, 32) {
@@ -2377,6 +2422,7 @@ qpack_feed_decoder :: proc(
 	}
 
 	at := 0
+	defer qpack_input_settle(&q.decoder_input)
 
 	for at < len(q.decoder_input) {
 		n, e, e_scope := decoder_instruction(enc, q.decoder_input[at:], false)
