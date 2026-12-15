@@ -71,9 +71,9 @@ grammar_test_live :: proc() -> ^Live {
 // Frees a connection grammar_test_live made: what the library gives back of
 // a connection (live_release_application, its CRYPTO buffers among them),
 // then its handshake. The test owns and closes its socket.
+// live_release_application ends the handshake and frees its state.
 grammar_test_live_free :: proc(s: ^Live) {
 	live_release_application(s)
-	quic.handshake_fail(&s.hs)
 	free(s)
 }
 grammar_test_packet :: proc(h: ^quic.Handshake, dst, source, plain, packet: []u8, pn: u64 = 0) -> int {
