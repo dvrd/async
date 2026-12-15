@@ -1118,7 +1118,8 @@ mtu_probe_waits_for_room_and_a_full_bucket :: proc(t: ^testing.T) {
 }
 
 // A space's order holds exactly the packets the model holds, by number,
-// through random sends, acknowledgments, losses and probes.
+// through random sends, acknowledgments of one to four ranges, losses and
+// probes.
 @(test)
 packet_order_holds_every_packet_held_by_number :: proc(t: ^testing.T) {
 	h: Unit_Hold
@@ -1145,9 +1146,15 @@ packet_order_holds_every_packet_held_by_number :: proc(t: ^testing.T) {
 				continue
 			}
 
-			top := u64(rand.int_max(int(sent)))
-			low := top - min(top, u64(rand.int_max(3)))
-			ranges := [][2]u64{{low, top}}
+			// One to four ranges, as an ACK frame lists them.
+			parsed: Parsed
+
+			for _ in 0 ..< 1 + rand.int_max(4) {
+				top := u64(rand.int_max(int(sent)))
+				ack_range_add(&parsed, top - min(top, u64(rand.int_max(3))), top)
+			}
+
+			ranges := parsed.ack_ranges[:parsed.ack_n]
 			live := m.live_packets
 			_, e := recovery_acknowledge_ranges(m, now, .Application, ranges, 0, false, 0, nil)
 			testing.expect_value(t, e, Recovery_Error.None)

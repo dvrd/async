@@ -1065,9 +1065,10 @@ reset_terminal_clears_the_journal_and_its_order :: proc(t: ^testing.T) {
 }
 
 // A connection whose tables of sent 1-RTT packets are full: CONNECTION_PACKETS
-// packets in the recovery model, numbered three apart, each with
-// PACKET_STREAM_FRAMES journal entries, a post-handshake CRYPTO entry and,
-// for the first ones, a connection ID control frame in flight.
+// packets in the recovery model, numbered three apart, packet i carrying the
+// whole of stream 4i in PACKET_STREAM_FRAMES STREAM frames, the last with
+// FIN, and CRYPTO byte i, and the first ones a connection ID control frame.
+// The caller releases the stream pool.
 ack_work_fixture :: proc(t: ^testing.T, c: ^Connection) {
 	testing.expect_value(
 		t,
@@ -1089,6 +1090,7 @@ ack_work_fixture :: proc(t: ^testing.T, c: ^Connection) {
 	c.model.address_validated = true
 	c.initialized = true
 	c.migration.enabled = true
+	pool_small(c, context.allocator)
 	crypto_bytes: [CONNECTION_PACKETS]u8
 	testing.expect_value(t, queue_post_handshake(c, crypto_bytes[:]), Connection_Error.None)
 	c.post_handshake.send_off = CONNECTION_PACKETS
@@ -1106,8 +1108,23 @@ ack_work_fixture :: proc(t: ^testing.T, c: ^Connection) {
 		)
 		testing.expect_value(t, e, Recovery_Error.None)
 
-		for _ in 0 ..< PACKET_STREAM_FRAMES {
-			testing.expect(t, record_tx(c, {pn = pn, done = true}))
+		b := new_record(c, 4 * u64(i))
+		testing.expect(t, win_reserve(c, b, .Send, 0, u64(CONNECTION_STREAM_BYTES)))
+		b.n = CONNECTION_STREAM_BYTES
+		b.sent = b.n
+		b.fin = true
+		b.fin_sent = true
+		chunk := CONNECTION_STREAM_BYTES / PACKET_STREAM_FRAMES
+
+		for j in 0 ..< PACKET_STREAM_FRAMES {
+			frame := Tx_Packet {
+				pn     = pn,
+				id     = b.id,
+				offset = u64(j * chunk),
+				n      = chunk,
+				fin    = j == PACKET_STREAM_FRAMES - 1,
+			}
+			testing.expect(t, record_tx(c, frame))
 		}
 
 		testing.expect(t, post_handshake_room(&c.post_handshake))
@@ -1126,30 +1143,41 @@ ack_work_fixture :: proc(t: ^testing.T, c: ^Connection) {
 	testing.expect_value(t, c.tx_used, len(c.tx))
 }
 
-// The most steps take_ack takes for an ACK of ranges ranges that shows lost
-// lost packets, whatever the tables hold.
-ack_work_bound :: proc(ranges, lost: int) -> int {
-	search :: proc(n: int) -> int {
-		return int(bits.log2(uint(n))) + 1
-	}
+ack_work_search :: proc(n: int) -> int {
+	return int(bits.log2(uint(n))) + 1
+}
 
+// The steps a journal entry of ack_work_fixture, a STREAM frame of 64 octets,
+// takes when acknowledged or lost: the walk, two lookups of its stream of up
+// to two probes, a segment and up to two words of its bits, and the
+// frontier check or a block given back.
+ACK_WORK_ENTRY_STEPS :: 8
+
+// The most steps take_ack takes for an ACK of ranges ranges over the
+// ack_work_fixture tables that acknowledges or shows lost packets packets,
+// lost of them lost, with their journal entries and one CRYPTO byte each.
+ack_work_bound :: proc(ranges, packets, lost: int) -> int {
+	search :: ack_work_search
 	// A search per range: the model's order for ECN and for recovery, the
 	// post-handshake entries and the journal's order.
-	bound := ranges * 2 * search(K_MAX_PACKETS_PER_SPACE)
-	bound += ranges * (search(CONNECTION_PACKETS) + search(TX_ORDER))
+	bound := ranges * (3 * search(K_MAX_PACKETS_PER_SPACE) + search(TX_ORDER))
 	// A search of the ranges per connection ID entry and the path MTU probe.
 	bound += (CID_SLOTS + CID_CONTROL_SLOTS + 1) * search(ranges)
-	// A search per packet the model retires, acknowledged or lost, to take
-	// it out of its order, and per lost packet in the journal and the
-	// post-handshake entries.
-	bound += K_MAX_PACKETS_PER_SPACE * search(K_MAX_PACKETS_PER_SPACE)
+	// A search for where the acknowledged packets start in the model's
+	// order, and per lost packet in the journal and the post-handshake
+	// entries.
+	bound += search(K_MAX_PACKETS_PER_SPACE)
 	bound += lost * (search(TX_ORDER) + search(CONNECTION_PACKETS))
-	// A step per packet or entry: the model's packets acknowledged, walked
-	// for ECN and for recovery and three times more there, the packets held
-	// below the largest acknowledged and the model's look at its packets for
-	// loss; the post-handshake entries walked and trimmed twice; the
-	// journal's order walked for the acknowledged entries and the lost ones.
-	bound += 7 * K_MAX_PACKETS_PER_SPACE + 3 * CONNECTION_PACKETS + 2 * TX_ORDER
+	// A step per packet of the model: walked for ECN and for recovery, for
+	// acked_after three times, twice more for the acknowledged, for loss,
+	// for persistent congestion, and to take the retired ones out of the
+	// order after the ACK and after the loss.
+	bound += 11 * K_MAX_PACKETS_PER_SPACE
+	// The post-handshake entries walked and trimmed twice, and each CRYPTO
+	// byte marked and passed.
+	bound += 3 * CONNECTION_PACKETS + 2 * packets
+	// The journal entries acknowledged or lost.
+	bound += packets * PACKET_STREAM_FRAMES * ACK_WORK_ENTRY_STEPS
 	return bound
 }
 
@@ -1164,6 +1192,7 @@ ack_work_is_bounded_under_fragmented_ranges :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
 	ack_work_fixture(t, c)
+	defer pool_release(c)
 	parsed := Parsed {
 		ack = true,
 	}
@@ -1186,15 +1215,40 @@ ack_work_is_bounded_under_fragmented_ranges :: proc(t: ^testing.T) {
 	}
 
 	log.infof("an ACK of %d ranges took %d steps", len(parsed.ack_ranges), ack_steps)
-	bound := ack_work_bound(len(parsed.ack_ranges), K_MAX_PACKETS_PER_SPACE)
+	bound := ack_work_bound(len(parsed.ack_ranges), CONNECTION_PACKETS, CONNECTION_PACKETS / 2)
 	testing.expectf(t, ack_steps <= bound, "%d steps, bound %d", ack_steps, bound)
 	testing.expect_value(t, tracker.total_allocation_count, 0)
-	// Half the packets acknowledged, the other half lost.
+	// The odd packets acknowledged, the even ones lost (three numbers below
+	// the largest acknowledged, 189).
 	testing.expect_value(t, c.model.live_packets, 0)
 	testing.expect_value(t, c.tx_used, 0)
 
 	for sent in c.post_handshake.packets {
 		testing.expect(t, !sent.active)
+	}
+
+	// CRYPTO byte 0 was lost: nothing is dropped, and it is sent again from
+	// there; the odd bytes are acknowledged.
+	testing.expect_value(t, c.post_handshake.send_base, u64(0))
+	testing.expect_value(t, c.post_handshake.send_head, 0)
+	testing.expect_value(t, c.post_handshake.send_off, 0)
+
+	for i in 0 ..< CONNECTION_PACKETS {
+		testing.expect_value(t, c.post_handshake.acked[i], i % 2 == 1)
+		b := find_buf(c, 4 * u64(i))
+
+		if i % 2 == 1 {
+			// Its stream wholly acknowledged, FIN with it.
+			testing.expect(t, b.fin_acked && !b.fin_retry && !b.retry_pending)
+			testing.expect_value(t, b.n, 0)
+			testing.expect_value(t, b.send_base, u64(CONNECTION_STREAM_BYTES))
+		} else {
+			// Its stream to be sent again, every byte and the FIN.
+			testing.expect(t, !b.fin_acked && b.fin_retry && b.retry_pending)
+			testing.expect_value(t, b.n, CONNECTION_STREAM_BYTES)
+			n := win_count(c, b, .Send, .Retry, 0, CONNECTION_STREAM_BYTES)
+			testing.expect_value(t, n, CONNECTION_STREAM_BYTES)
+		}
 	}
 }
 
@@ -1206,6 +1260,7 @@ ack_work_of_one_range_walks_only_its_packets :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
 	ack_work_fixture(t, c)
+	defer pool_release(c)
 	parsed := Parsed {
 		ack         = true,
 		ack_largest = 27,
@@ -1217,19 +1272,28 @@ ack_work_of_one_range_walks_only_its_packets :: proc(t: ^testing.T) {
 	log.infof("an ACK of one range of 10 packets took %d steps", ack_steps)
 	testing.expect_value(t, c.model.live_packets, CONNECTION_PACKETS - 10)
 	testing.expect_value(t, c.tx_used, len(c.tx) - 10 * PACKET_STREAM_FRAMES)
-	search :: proc(n: int) -> int {
-		return int(bits.log2(uint(n))) + 1
+	// The ten streams acknowledged, FIN with them, and their CRYPTO bytes.
+	for i in 0 ..< CONNECTION_PACKETS {
+		b := find_buf(c, 4 * u64(i))
+		testing.expect_value(t, b.fin_acked, i < 10)
+		testing.expect_value(t, b.n, 0 if i < 10 else CONNECTION_STREAM_BYTES)
+		testing.expect(t, !b.retry_pending && !b.fin_retry)
 	}
 
-	searches := 2 * search(K_MAX_PACKETS_PER_SPACE)
-	searches += search(CONNECTION_PACKETS) + search(TX_ORDER)
+	testing.expect_value(t, c.post_handshake.send_head, 10)
+	testing.expect_value(t, c.post_handshake.send_off, CONNECTION_PACKETS)
+	search :: ack_work_search
+	// A search per table, of the ranges per connection ID entry and the path
+	// MTU probe, and of where the acknowledged packets start in the model.
+	searches := 4 * search(K_MAX_PACKETS_PER_SPACE) + search(TX_ORDER)
 	searches += CID_SLOTS + CID_CONTROL_SLOTS + 1
-	// Each acknowledged packet: walked for ECN and recovery, taken out of the
-	// model's order by a search, three times more in recovery, in the
-	// post-handshake entries (walked and trimmed) and its CRYPTO byte (marked
-	// and passed), and its journal entries.
-	steps := 10 * (5 + search(K_MAX_PACKETS_PER_SPACE) + 4 + PACKET_STREAM_FRAMES)
-	bound := searches + steps + K_MAX_PACKETS_PER_SPACE
+	// Each acknowledged packet: walked for ECN and recovery, in acked_after,
+	// twice more in recovery, its post-handshake entry walked and trimmed,
+	// its CRYPTO byte marked and passed, and its journal entries.
+	steps := 10 * (9 + PACKET_STREAM_FRAMES * ACK_WORK_ENTRY_STEPS)
+	// The order after them compacted, and the look for loss, which stops at
+	// the first packet above the largest acknowledged.
+	bound := searches + steps + K_MAX_PACKETS_PER_SPACE + 1
 	testing.expectf(t, ack_steps <= bound, "%d steps, bound %d", ack_steps, bound)
 }
 

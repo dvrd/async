@@ -752,6 +752,9 @@ send_ack :: proc(c: ^Connection, b: ^Buf, off: u64, n: int) -> (fresh: int) {
 	assert(send_frontier_open(c, b))
 
 	when ODIN_TEST {
+		// The check is not the ACK's work.
+		steps := ack_steps
+		defer ack_steps = steps
 		assert(
 			b.send_acked == win_count(c, b, .Send, .Acked, b.send_base, b.n),
 			"send_acked lost count of the bytes acknowledged out of order",
@@ -1973,6 +1976,7 @@ win_segment :: proc(
 	off: u64,
 	n: int,
 ) -> (block: []u8, at, count: int) {
+	ack_step()
 	p := &c.streams
 
 	if p.block == 0 {
@@ -2107,6 +2111,7 @@ win_advance :: proc(c: ^Connection, b: ^Buf, d: Direction, to: u64) {
 	}
 
 	for _ in 0 ..< int(steps) {
+		ack_step()
 		if ring[head^] != 0 {
 			pool_give(p, d, ring[head^])
 			ring[head^] = 0
@@ -2125,6 +2130,7 @@ win_clear :: proc(c: ^Connection, b: ^Buf, d: Direction) {
 			break
 		}
 
+		ack_step()
 		if entry != 0 {
 			pool_give(&c.streams, d, entry)
 			entry = 0
@@ -2316,6 +2322,8 @@ bit_bytes_next :: proc(it: ^Bit_Bytes) -> (k: int, mask: u64, width: int, ok: bo
 	if it.at >= it.end {
 		return
 	}
+
+	ack_step()
 
 	k = it.at >> 3
 	low := uint(it.at & 7)

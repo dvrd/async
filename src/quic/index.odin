@@ -25,6 +25,7 @@ id_index_home :: proc(id: u64) -> int {
 // The record slot of id, or -1.
 id_index_find :: proc(x: ^Id_Index, id: u64) -> int {
 	for i := id_index_home(id); x.slots[i] != 0; i = (i + 1) & ID_INDEX_MASK {
+		ack_step()
 		if x.ids[i] == id {
 			return int(x.slots[i]) - 1
 		}
