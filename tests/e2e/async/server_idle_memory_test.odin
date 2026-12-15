@@ -14,54 +14,78 @@ import "core:sync"
 import "core:sys/posix"
 import "core:testing"
 import "core:time"
+import "base:intrinsics"
 import async "shared:async"
+import hpack "shared:async/http/hpack"
+import http2 "shared:async/http/v2"
 import tls "shared:async/tls"
 
 SIM_CONNECTIONS :: 1000
 
-// What an idle HTTP/1.1 TLS connection must hold, from plan 143's heap profile
-// at 1,000 idle connections (each block through the counting allocator
-// carries its header): the Server_Connection (3,128), the HTTP/1.1 input and
-// output buffers (2,048 and 1,024), the TLS keys (4,455), the TLS engine
-// (3,463), the Stream's bridge (1,167) and its TLS state (463).
-SIM_H1_REQUIRED :: 3128 + 2048 + 1024 + 4455 + 3463 + 1167 + 463
-// What an idle HTTP/2 TLS connection holds today, from the same profile:
-// - TLS: keys 4,455, engine 3,463, bridge 1,167, Stream_TLS 463;
-// - the server: Server_Connection 3,128, H2_Server 1,496, its record 552, one
-//   spare request record 735;
-// - the driver's scratch as it starts: fields 695, names 567, reap 183,
-//   request slots 87;
-// - HPACK: the encoder's stage and the decoder's wire at their initial size,
-//   567 each; the three tables, 3 x (4,151 + 1,591);
-// - the engine's request header section (lifecycle's Detached_Pool), 16,439
-//   and 5,175;
-// - the engine's receive buffer 16,439 and stream metadata 30,598
+// What a block through the counting allocator (async.load_alloc) costs past
+// its own bytes: the header and the padding that aligns it.
+SIM_BLOCK :: size_of(async.Load_Header) + align_of(async.Load_Header) - 1
+// What every idle TLS connection holds through the counting allocator: the
+// TLS keys and engine, the Stream's bridge and its TLS state.
+SIM_TLS_REQUIRED ::
+	size_of(tls.Server_Async_Keys) + SIM_BLOCK +
+	size_of(tls.Server_Async_Conn) + SIM_BLOCK +
+	size_of(async.Stream_Bridge) + SIM_BLOCK +
+	size_of(async.Stream_TLS) + SIM_BLOCK
+// What an idle HTTP/1.1 TLS connection must hold: TLS, the Server_Connection
+// and the HTTP/1.1 input and output buffers at their start sizes.
+SIM_H1_REQUIRED ::
+	SIM_TLS_REQUIRED +
+	size_of(async.Server_Connection) +
+	async.H1_HEAD_START_BYTES + async.H1_OUT_START_BYTES
+// What an idle HTTP/2 TLS connection holds today:
+// - TLS, the Server_Connection, the H2_Server, its request record and one
+//   spare stream record;
+// - the driver's scratch as it starts: H2_FIELDS_INITIAL fields,
+//   H2_NAMES_INITIAL name octets, H2_REAP_INITIAL handles to reap and
+//   H2_REQUESTS_INITIAL request slots;
+// - HPACK: the encoder's stage and the decoder's wire at STAGE_INITIAL
+//   octets each; the three tables (the decoder's and the encoder's live
+//   table and shadow), each INITIAL_HEADER_TABLE_SIZE octets and a slot per
+//   32 of them;
+// - the engine's request header section (lifecycle's Detached_Pool): the
+//   default header_list_bytes and header_fields;
+// - the engine's receive buffer (header_block_bytes) and its stream
+//   metadata, 30,543 octets as measured
 //   (src/http/v2/connection.odin, next to be made lazy).
 SIM_H2_REQUIRED ::
-	4455 + 3463 + 1167 + 463 +
-	3128 + 1496 + 552 + 735 +
-	695 + 567 + 183 + 87 +
-	2 * 567 + 3 * (4151 + 1591) +
-	16439 + 5175 +
-	16439 + 30598
-// Margin for allocator headers and the odd larger block: 2 KiB.
+	SIM_TLS_REQUIRED +
+	size_of(async.Server_Connection) + size_of(async.H2_Server) + size_of(async.Server_Request) +
+	size_of(async.H2_Server_Stream) + SIM_BLOCK +
+	async.H2_FIELDS_INITIAL * size_of(hpack.Field) + SIM_BLOCK +
+	async.H2_NAMES_INITIAL + SIM_BLOCK +
+	async.H2_REAP_INITIAL * size_of(http2.Stream_Handle) + SIM_BLOCK +
+	async.H2_REQUESTS_INITIAL * size_of(rawptr) + SIM_BLOCK +
+	2 * (hpack.STAGE_INITIAL + SIM_BLOCK) +
+	3 * (int(http2.INITIAL_HEADER_TABLE_SIZE) + SIM_BLOCK) +
+	3 * (int(http2.INITIAL_HEADER_TABLE_SIZE) / 32 * size_of(hpack.Table_Entry) + SIM_BLOCK) +
+	16384 + SIM_BLOCK + 128 * size_of(hpack.Field) + SIM_BLOCK +
+	16384 + SIM_BLOCK +
+	30543 + SIM_BLOCK
+// Margin for the odd larger block: 2 KiB.
 SIM_MARGIN :: 2048
 
-// The soft limit of open files raised to n, for the server's and the
-// clients' sockets; false when the hard limit is lower.
-sim_raise_files :: proc(n: posix.rlim_t) -> bool {
+// How many connections the test opens: SIM_CONNECTIONS when the open-file
+// limit allows four descriptors for each (the server's and the client's
+// sockets, with room), raised toward that when the hard limit allows, else
+// as many as the limit holds.
+sim_connections :: proc() -> int {
+	want := posix.rlim_t(4 * SIM_CONNECTIONS)
 	limit: posix.rlimit
 	if posix.getrlimit(.NOFILE, &limit) != .OK {
-		return false
+		return 0
 	}
-	if limit.rlim_cur >= n {
-		return true
+	if limit.rlim_cur < want {
+		limit.rlim_cur = min(want, limit.rlim_max)
+		_ = posix.setrlimit(.NOFILE, &limit)
+		_ = posix.getrlimit(.NOFILE, &limit)
 	}
-	if limit.rlim_max < n {
-		return false
-	}
-	limit.rlim_cur = n
-	return posix.setrlimit(.NOFILE, &limit) == .OK
+	return min(SIM_CONNECTIONS, int(limit.rlim_cur) / 4)
 }
 
 // One client: a TLS connection that sent one request, was answered, and stays
@@ -105,17 +129,19 @@ sim_h2_until_end :: proc(conn: ^tls.Conn) -> bool {
 	}
 }
 
-// Opens SIM_CONNECTIONS TLS connections to app, each served one GET (HTTP/1.1,
-// or HTTP/2 when h2), and returns the server's tracked bytes per connection
-// once they are all idle.
-sim_idle_bytes :: proc(t: ^testing.T, h2: bool) -> int {
+// Opens count TLS connections to app, each served one GET (HTTP/1.1, or
+// HTTP/2 when h2), and returns the server's tracked bytes per connection once
+// they are all idle. Each idle connection must hold none of the record pool's
+// buffers, which come from outside the tracked allocator: no staging, no
+// ingress, no record.
+sim_idle_bytes :: proc(t: ^testing.T, h2: bool, count: int) -> int {
 	m := new(H2M_Tracker, runtime.heap_allocator())
 	defer free(m, runtime.heap_allocator())
 	mem.tracking_allocator_init(&m.track, runtime.heap_allocator())
 	defer mem.tracking_allocator_destroy(&m.track)
 
 	r: async.Runtime
-	assert(async.init(&r, {workers = 2, task_capacity = SIM_CONNECTIONS + 64, io_capacity = 2 * SIM_CONNECTIONS + 64}) == nil)
+	assert(async.init(&r, {workers = 2, task_capacity = count + 64, io_capacity = 2 * count + 64}) == nil)
 	assert(async.start(&r) == nil)
 	app := new(US_App, runtime.heap_allocator())
 	defer free(app, runtime.heap_allocator())
@@ -134,7 +160,7 @@ sim_idle_bytes :: proc(t: ^testing.T, h2: bool) -> int {
 		next_protos = alpn[:],
 	}
 	base := h2m_settle_unpumped(m)
-	clients := make([]Sim_Client, SIM_CONNECTIONS, runtime.heap_allocator())
+	clients := make([]Sim_Client, count, runtime.heap_allocator())
 	defer delete(clients, runtime.heap_allocator())
 	served := 0
 	for &c in clients {
@@ -166,9 +192,18 @@ sim_idle_bytes :: proc(t: ^testing.T, h2: bool) -> int {
 		}
 		free_all(context.temp_allocator)
 	}
-	testing.expect_value(t, served, SIM_CONNECTIONS)
+	testing.expect_value(t, served, count)
 	idle := h2m_settle_unpumped(m)
-	per := (idle - base) / SIM_CONNECTIONS
+	per := (idle - base) / count
+	holding, listed := 0, 0
+	sync.lock(&app.server._mutex)
+	for conn in app.server._connections {
+		listed += 1
+		holding += int(intrinsics.atomic_load(&conn._records.held) != 0)
+	}
+	sync.unlock(&app.server._mutex)
+	testing.expect_value(t, listed, count)
+	testing.expectf(t, holding == 0, "%d idle connections hold a pooled buffer", holding)
 	for &c in clients {
 		if c.open {
 			_ = tls.abort(&c.conn)
@@ -181,17 +216,17 @@ sim_idle_bytes :: proc(t: ^testing.T, h2: bool) -> int {
 }
 
 // The heap an idle HTTP/1.1 TLS connection holds is what it requires
-// (SIM_H1_REQUIRED, 15,748 octets) and the margin: the TLS staging buffer,
-// 16,439 octets of the 32,181 it held, is taken only while a read has
-// plaintext.
+// (SIM_H1_REQUIRED, 15,764 octets on 64-bit) and the margin. The TLS
+// staging buffer, 16,439 octets of the 32,181 it held, is taken only while
+// a read has plaintext.
 @(test)
 server_idle_http1_tls_connection_holds_what_it_requires :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 300 * time.Second)
-	if !sim_raise_files(4 * SIM_CONNECTIONS) {
-		log.warnf("the open-file limit is below %d: skipped", 4 * SIM_CONNECTIONS)
+	count := sim_connections()
+	if !testing.expectf(t, count >= 100, "the open-file limit allows %d connections, fewer than 100", count) {
 		return
 	}
-	per := sim_idle_bytes(t, false)
+	per := sim_idle_bytes(t, false, count)
 	log.infof("an idle HTTP/1.1 TLS connection holds %d bytes (required %d, bound %d)", per, SIM_H1_REQUIRED, SIM_H1_REQUIRED + SIM_MARGIN)
 	testing.expectf(t, per <= SIM_H1_REQUIRED + SIM_MARGIN, "%d bytes per idle HTTP/1.1 connection", per)
 }
@@ -203,11 +238,11 @@ server_idle_http1_tls_connection_holds_what_it_requires :: proc(t: ^testing.T) {
 @(test)
 server_idle_http2_tls_connection_holds_what_it_requires :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 300 * time.Second)
-	if !sim_raise_files(4 * SIM_CONNECTIONS) {
-		log.warnf("the open-file limit is below %d: skipped", 4 * SIM_CONNECTIONS)
+	count := sim_connections()
+	if !testing.expectf(t, count >= 100, "the open-file limit allows %d connections, fewer than 100", count) {
 		return
 	}
-	per := sim_idle_bytes(t, true)
+	per := sim_idle_bytes(t, true, count)
 	log.infof("an idle HTTP/2 TLS connection holds %d bytes (required %d, bound %d)", per, SIM_H2_REQUIRED, SIM_H2_REQUIRED + SIM_MARGIN)
 	testing.expectf(t, per <= SIM_H2_REQUIRED + SIM_MARGIN, "%d bytes per idle HTTP/2 connection", per)
 }
