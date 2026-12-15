@@ -2161,6 +2161,76 @@ server_async_read_waits :: proc(s: ^Server_Async_Conn) -> bool {
 	return len(s._read_buffer) == 0 && s._config.read_buffer.take != nil
 }
 
+// Opens the whole record server_async_receive_record reported ready and
+// processes it: application data is kept for reads (_plain_at, _plain_size),
+// a post-handshake message, close_notify or user_canceled is handled, and
+// anything else fails the connection. False when the connection failed.
+server_async_record_process :: proc(s: ^Server_Async_Conn) -> (delivered: int, ok: bool) {
+	header, _ := record_header_decode(s._rx_header)
+
+	if header.content_type != .Application_Data {
+		server_async_fail(s, net.Connection_Error.Protocol_Failed, .Unexpected_Outer_Content_Type)
+		return 0, false
+	}
+
+	kind, body, opened := server_async_open(s)
+
+	if !opened {
+		return 0, false
+	}
+
+	if s._post_used > 0 && kind != .Handshake {
+		server_async_fail(s, net.Connection_Error.Protocol_Failed, .Invalid_Post_Handshake)
+		return 0, false
+	}
+
+	keep := false
+	#partial switch kind {
+	case .Application_Data:
+		if len(body) > 0 {
+			s._plain_at, s._plain_size = 0, len(body)
+			keep = true
+		}
+	case .Handshake:
+		if !server_async_post_handshake(s, body) {
+			return 0, false
+		}
+	case .Alert:
+		if body[1] == 0 {
+			s._peer_closed = true
+			record_protection_clear(&server_async_keys(s).read)
+			crypto.zero_explicit(
+				&server_async_keys(s).application.client_secret,
+				size_of(server_async_keys(s).application.client_secret),
+			)
+		} else if body[1] != 90 {
+			server_async_fail(
+				s,
+				net.Connection_Error.Protocol_Failed,
+				peer_alert_error(body[0], body[1]),
+			)
+			return 0, false
+		}
+	case:
+		server_async_fail(s, net.Connection_Error.Protocol_Failed, .Unexpected_Content_Type)
+		return 0, false
+	}
+
+	// An established connection holds a record buffer only while it uses it:
+	// an idle one holds none (the next record takes them again), so a
+	// connection that waits costs its keys and little more.
+	server_async_record_consumed(s, keep, release = true)
+	if !keep && !s._peer_closed {
+		s._non_application_records += 1
+		if s._non_application_records > MAX_NON_APPLICATION_RECORDS {
+			server_async_fail(s, net.Connection_Error.Protocol_Failed, .Limit_Exceeded)
+			return 0, false
+		}
+	}
+
+	return 0, true
+}
+
 server_async_application_drive :: proc(s: ^Server_Async_Conn) {
 	if s._read_op != nil {
 		if len(s._read_buffer) == 0 && !server_async_read_waits(s) {
@@ -2192,77 +2262,11 @@ server_async_application_drive :: proc(s: ^Server_Async_Conn) {
 		} else if s._peer_closed {
 			server_async_emit(s, .Read, net.Connection_Error.Peer_Closed)
 		} else {
-			header, ready := server_async_receive_record(s, s._read_deadline)
+			_, ready := server_async_receive_record(s, s._read_deadline)
 
 			if ready {
-				if header.content_type != .Application_Data {
-					server_async_fail(
-						s,
-						net.Connection_Error.Protocol_Failed,
-						.Unexpected_Outer_Content_Type,
-					); return
-				}
-
-				kind, body, ok := server_async_open(s)
-
-				if !ok {
+				if _, ok := server_async_record_process(s); !ok {
 					return
-				}
-
-				if s._post_used > 0 && kind != .Handshake {
-					server_async_fail(
-						s,
-						net.Connection_Error.Protocol_Failed,
-						.Invalid_Post_Handshake,
-					)
-					return
-				}
-
-				keep := false
-				#partial switch kind {
-				case .Application_Data:
-					if len(body) > 0 {
-						s._plain_at, s._plain_size = 0, len(body)
-						keep = true
-					}
-				case .Handshake:
-					if !server_async_post_handshake(s, body) {
-						return
-					}
-				case .Alert:
-					if body[1] == 0 {
-						s._peer_closed = true
-						record_protection_clear(&server_async_keys(s).read)
-						crypto.zero_explicit(
-							&server_async_keys(s).application.client_secret,
-							size_of(server_async_keys(s).application.client_secret),
-						)
-					} else if body[1] != 90 {
-						server_async_fail(
-							s,
-							net.Connection_Error.Protocol_Failed,
-							peer_alert_error(body[0], body[1]),
-						); return
-					}
-				case:
-					server_async_fail(
-						s,
-						net.Connection_Error.Protocol_Failed,
-						.Unexpected_Content_Type,
-					); return
-				}
-
-				// An established connection holds a record buffer only while
-				// it uses it: an idle one holds none (the next record takes
-				// them again), so a connection that waits costs its keys and
-				// little more.
-				server_async_record_consumed(s, keep, release = true)
-				if !keep && !s._peer_closed {
-					s._non_application_records += 1
-					if s._non_application_records > MAX_NON_APPLICATION_RECORDS {
-						server_async_fail(s, net.Connection_Error.Protocol_Failed, .Limit_Exceeded)
-						return
-					}
 				}
 
 				server_async_queue(s)
