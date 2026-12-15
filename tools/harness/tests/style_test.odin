@@ -230,6 +230,20 @@ style_private_covers_tests_and_tools :: proc(t: ^testing.T) {
 
 // A line of 100 columns passes, 101 fails, and a tab counts to the next
 // multiple of 4.
+// A self-cleaning thread under tests/ is made with the heap allocator.
+@(test)
+style_detached_threads_use_the_heap :: proc(t: ^testing.T) {
+	bare := "package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n}\n"
+	heap := "package p\n\nf :: proc() {\n\tcontext.allocator = runtime.heap_allocator()\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n}\n"
+	findings: [dynamic]tool.Style_Finding
+	defer delete(findings)
+	tool.style_detached(strings.split_lines(bare, context.temp_allocator), &findings)
+	testing.expect(t, style_has_rule(findings[:], tool.STYLE_RULE_DETACHED), "a thread made under the caller's allocator is reported")
+	clear(&findings)
+	tool.style_detached(strings.split_lines(heap, context.temp_allocator), &findings)
+	testing.expect_value(t, len(findings), 0)
+}
+
 @(test)
 style_columns_limit :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator

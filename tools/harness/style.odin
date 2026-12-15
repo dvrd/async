@@ -9,8 +9,13 @@ import "core:strings"
 // and applied by `task style`. Each rule is a pass over a file's lines:
 //
 // - private: no @(private) or #+private; every name stays public (AGENTS.md).
-//   This is the only rule that also covers tests/ and tools/; the others apply
-//   to src/ alone.
+//   This rule also covers tests/ and tools/; the others below apply to src/
+//   alone.
+// - detached: under tests/, a thread that frees itself (self_cleanup) is
+//   made with the heap allocator (e2e_detach): it is freed by the allocator
+//   it was made with, and a test or a handler runs with a tracked one, which
+//   counts a thread that ends after its check as a leak. Reported, never
+//   rewritten.
 // - guard: an if whose condition is wrapped at a top-level || and whose body
 //   is one return, break or continue becomes one guard per clause, in the
 //   same order, so a nil check still returns before the next field is read.
@@ -46,6 +51,7 @@ STYLE_RULE_AFTER_OPEN :: "a blank line after an opening brace"
 STYLE_RULE_BEFORE_CLOSE :: "a blank line before a closing brace"
 STYLE_RULE_BEFORE_CASE :: "a blank line before a case"
 STYLE_RULE_COLUMNS :: "a line is wider than 100 columns"
+STYLE_RULE_DETACHED :: "a self-cleaning thread is made under context.allocator = runtime.heap_allocator(): start it with e2e_detach"
 
 style_main :: proc(fix: bool) {
 	paths: [dynamic]string
@@ -76,6 +82,10 @@ style_main :: proc(fix: bool) {
 			}
 		} else {
 			found := style_check_text(text, root) if full else style_check_private(text)
+
+			if strings.has_prefix(path, "tests/") {
+				style_detached(style_lines(text), &found)
+			}
 
 			for finding in found {
 				fmt.eprintfln("%s:%d: %s", path, finding.line, finding.rule)
@@ -145,6 +155,26 @@ style_check_private :: proc(text: string) -> [dynamic]Style_Finding {
 	style_private(style_lines(text), &findings)
 
 	return findings
+}
+
+// Reports each self_cleanup thread whose line is not preceded by
+// context.allocator = runtime.heap_allocator(), as in e2e_detach.
+style_detached :: proc(lines: []string, findings: ^[dynamic]Style_Finding) {
+	previous := ""
+
+	for line, i in lines {
+		code, _ := style_code(line)
+		trimmed := strings.trim_space(code)
+		heap := previous == "context.allocator = runtime.heap_allocator()"
+
+		if strings.contains(trimmed, "self_cleanup = true") && !heap {
+			append(findings, Style_Finding{line = i + 1, rule = STYLE_RULE_DETACHED})
+		}
+
+		if trimmed != "" {
+			previous = trimmed
+		}
+	}
 }
 
 // text with every private attribute removed and nothing else touched.

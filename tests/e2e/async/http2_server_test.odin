@@ -815,7 +815,7 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			q.deferring = true
 			job := new(H2E_Job, runtime.heap_allocator())
 			job^ = {producer = producer, worked = &q.worked}
-			thread.create_and_start_with_poly_data(job, h2e_worker, self_cleanup = true)
+			e2e_detach(job, h2e_worker)
 			return .Waiting
 		}
 		if !intrinsics.atomic_load(&q.worked) {
@@ -841,7 +841,7 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			q.resumes_at = async.h2_server_stats(server).resumes
 			job := new(H2E_Job, runtime.heap_allocator())
 			job^ = {producer = producer, worked = &q.worked, pause = app.slow_pause if app.slow_pause > 0 else 200 * time.Millisecond}
-			thread.create_and_start_with_poly_data(job, h2e_worker, self_cleanup = true)
+			e2e_detach(job, h2e_worker)
 			return .Waiting
 		}
 		if !intrinsics.atomic_load(&q.worked) {
@@ -877,7 +877,7 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			q.deferring = true
 			job := new(H2E_Job, runtime.heap_allocator())
 			job^ = {producer = producer, worked = &app.quiet_worked, pause = app.quiet}
-			thread.create_and_start_with_poly_data(job, h2e_worker, self_cleanup = true)
+			e2e_detach(job, h2e_worker)
 			return .Waiting
 		}
 		if !intrinsics.atomic_load(&app.quiet_worked) || q.finished {

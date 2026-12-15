@@ -523,6 +523,22 @@ e2e_runtime_report :: proc(b: ^strings.Builder, r: ^async.Runtime) {
 	}
 }
 
+// Starts a thread that frees itself when fn returns, made with the heap
+// allocator. A thread is freed by the allocator it was made with, and a test
+// or a handler runs with a tracked one (the test runner's, a listener's): a
+// thread that ends after the memory check would be counted as that
+// allocator's leak. tools/harness/style.odin checks that every self-cleaning
+// thread under tests/ is made this way.
+e2e_detach :: proc(data: $T, fn: proc(data: T)) {
+	context.allocator = runtime.heap_allocator()
+	thread.create_and_start_with_poly_data(data, fn, self_cleanup = true)
+}
+
+// How long a worker a handler started lives on after it completed its
+// Deferred: the server may answer, end and be destroyed, and the test check
+// its memory, meanwhile, as with any thread a handler starts.
+E2E_WORKER_LINGER :: 100 * time.Millisecond
+
 end_runtime :: proc(t: ^testing.T, r: ^async.Runtime) {
 	stop, stopped := end_runtime_within(r, E2E_STOP_GUARD)
 	if !stopped {
