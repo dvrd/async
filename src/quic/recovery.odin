@@ -474,13 +474,18 @@ detect_lost :: proc(
 
 	delay := loss_delay(m)
 	lost_before := now - delay
-	lost: [K_MAX_PACKETS_PER_SPACE]int
+	lost: [K_MAX_PACKETS_PER_SPACE]u8
 	count := 0
 
-	for p, i in m.packets[space] {
+	// The packets up to the largest acknowledged, in send order: retired
+	// after the walk, so lost holds them in that order (note_persistent).
+	for k in 0 ..< m.order_n[space] {
 		ack_step()
-		if !p.active || p.number > sp.largest_acked {
-			continue
+		i := int(m.order_slot[space][k])
+		p := m.packets[space][i]
+
+		if p.number > sp.largest_acked {
+			break
 		}
 
 		by_pn :=
@@ -489,7 +494,7 @@ detect_lost :: proc(
 		by_time := p.sent_at <= lost_before
 
 		if by_pn || by_time {
-			lost[count] = i
+			lost[count] = u8(i)
 			count += 1
 			continue
 		}
@@ -504,7 +509,7 @@ detect_lost :: proc(
 
 	copies: [K_MAX_PACKETS_PER_SPACE]Recovery_Packet
 	for i in 0 ..< count {
-		copies[i] = retire_packet(m, space, lost[i])
+		copies[i] = retire_packet(m, space, int(lost[i]))
 		if lost_out != nil {
 			lost_out[i] = copies[i].number
 		}
@@ -1150,61 +1155,40 @@ persistent_duration :: proc(m: ^Recovery) -> i64 {
 
 // RFC 9002 section 7.6.2: persistent congestion is two lost ack-eliciting
 // packets, sent after the first RTT sample, more than the persistent-congestion
-// duration apart, with no packet sent between them acknowledged. The lost
-// packets are walked in send order; an acknowledged packet between two of
-// them starts a new period at the later one.
+// duration apart, with no packet sent between them acknowledged. lost is in
+// send order, as detect_lost walks the packets; an acknowledged packet
+// between two of them starts a new period at the later one.
 note_persistent :: proc(m: ^Recovery, lost: []Recovery_Packet) {
-	if !m.has_first_rtt || len(lost) == 0 {
+	if !m.has_first_rtt {
 		return
 	}
 
-	order: [K_MAX_PACKETS_PER_SPACE]Recovery_Packet
-	count := 0
+	duration := persistent_duration(m)
+	// The first and the last packet of the period that counts.
+	start, prev := -1, -1
 
-	for p in lost {
+	for p, i in lost {
+		ack_step()
 		if p.path_epoch != m.path_epoch { continue }
 		if p.path != m.path { continue }
 		if !p.ack_eliciting { continue }
 		if p.mtu_probe { continue }
 		if p.sent_at <= m.first_rtt_sample { continue }
 
-		if count == len(order) {
-			break
-		}
-
-		at := count
-
-		for at > 0 && order[at - 1].sent_at > p.sent_at {
-			order[at] = order[at - 1]
-			at -= 1
-		}
-
-		order[at] = p
-		count += 1
-	}
-
-	if count < 2 {
-		return
-	}
-
-	duration := persistent_duration(m)
-	start := 0
-
-	for i in 1 ..< count {
-		prev := order[i - 1]
-
-		if prev.acked_after && prev.acked_after_at < order[i].sent_at {
-			start = i
+		if prev < 0 || lost[prev].acked_after && lost[prev].acked_after_at < p.sent_at {
+			start, prev = i, i
 			continue
 		}
 
-		if order[i].sent_at - order[start].sent_at > duration {
+		if p.sent_at - lost[start].sent_at > duration {
 			m.congestion_window = minimum_window(m.max_datagram_size)
 			m.in_recovery = false
 			// RFC 9002 section 5.2: min_rtt restarts from the newest sample.
 			m.min_rtt = m.latest_rtt
 			return
 		}
+
+		prev = i
 	}
 }
 
