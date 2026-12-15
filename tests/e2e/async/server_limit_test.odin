@@ -96,8 +96,8 @@ server_limits_connections_per_address :: proc(t: ^testing.T) {
 }
 
 // One TLS client's GET /hello on socket, within deadline: whether it was
-// answered 200, and the handshake's error. No testing calls: it runs on the
-// burst's threads too.
+// answered 200, and the error of its handshake or of setting the answer's
+// deadline after it. No testing calls: it runs on the burst's threads too.
 usl_tls_get :: proc(socket: net.TCP_Socket, roots: ^async.Cert_Pool, deadline: time.Duration) -> (served: bool, shaken: tls.Error) {
 	allocator := runtime.heap_allocator()
 	transport := new(net.TCP_Connection, allocator)
@@ -111,10 +111,16 @@ usl_tls_get :: proc(socket: net.TCP_Socket, roots: ^async.Cert_Pool, deadline: t
 		next_protos = []string{"http/1.1"},
 	}
 	assert(tls.client(conn, net.tcp_connection(transport), config, allocator) == nil)
-	shaken = tls.handshake_until(conn, time.time_add(time.now(), deadline))
+	// One deadline for the handshake, the request and the answer.
+	until := time.time_add(time.now(), deadline)
+	shaken = tls.handshake_until(conn, until)
 	if shaken != nil {
 		_ = tls.abort(conn)
 		return false, shaken
+	}
+	if failure := tls.set_deadline(conn, until); failure != nil {
+		_ = tls.abort(conn)
+		return false, failure
 	}
 	request := "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
 	_, _ = tls.write(conn, transmute([]u8)request)

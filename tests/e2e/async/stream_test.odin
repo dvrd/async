@@ -534,9 +534,10 @@ e2e_detach :: proc(data: $T, fn: proc(data: T)) {
 	thread.create_and_start_with_poly_data(data, fn, self_cleanup = true)
 }
 
-// How long a worker a handler started lives on after it completed its
-// Deferred: the server may answer, end and be destroyed, and the test check
-// its memory, meanwhile, as with any thread a handler starts.
+// How long h3e_worker lives on after it completed its Deferred: the listener
+// may answer, end and be destroyed, and h3_server_shutdown_finishes_open_requests
+// check its allocator, meanwhile, as with any thread a handler starts. Without
+// e2e_detach that check counted the worker's thread as the listener's leak.
 E2E_WORKER_LINGER :: 100 * time.Millisecond
 
 end_runtime :: proc(t: ^testing.T, r: ^async.Runtime) {

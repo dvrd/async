@@ -634,7 +634,6 @@ h3e_worker :: proc(job: ^H3E_Job) {
 	time.sleep(E2E_WORKER_LINGER)
 }
 
-
 // Echoes what the tunnel reads, prefixed with "echo:", and finishes after the
 // peer did.
 h3e_tunnel_echo :: proc(q: ^H3E_Req, seen: ^H3E_Tunnel_Seen) {
