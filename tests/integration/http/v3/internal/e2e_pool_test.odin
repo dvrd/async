@@ -532,10 +532,9 @@ Small_Stack_Run :: struct {
 }
 
 // A thread stack of 1 MiB, twice macOS's default for a secondary thread.
-// An exchange needs some 720 KiB at the default optimisation level: the
-// caller's copy of the result and pool_exchange_request's own (about 210 KiB
-// each, the result is returned by value) and some 300 KiB for the QUIC and
-// TLS frames below client_exchange.
+// The result lives on the heap and the exchange's own frames take about
+// 0.6 KiB; the QUIC and TLS frames below client_exchange touched some
+// 105 KiB on Linux x86_64 and macOS arm64.
 SMALL_STACK_BYTES :: 1024 * 1024
 
 // pool_exchange_request runs on a thread with a 1 MiB stack, a new lane and
