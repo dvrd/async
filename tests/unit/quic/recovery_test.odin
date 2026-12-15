@@ -199,7 +199,12 @@ pto_frees_a_slot_for_its_probe_only_when_the_space_is_full :: proc(t: ^testing.T
 	f := &full.m
 	f.handshake_confirmed = true
 	fill(f, len(full.ap))
-	_, kind, err = recovery_on_timeout(f, 10_000 * MICROS, nil)
+	lost: [8]u64
+	n: int
+	n, kind, err = recovery_on_timeout(f, 10_000 * MICROS, lost[:])
+	// The oldest packet, numbered 20 - 7, is given up as lost.
+	testing.expect_value(t, n, 1)
+	testing.expect_value(t, lost[0], u64(13))
 	testing.expect(t, err == .None && kind == .Probe)
 	testing.expect_value(t, f.live_packets, len(full.ap) - 1)
 	testing.expect_value(t, f.bytes_in_flight, (len(full.ap) - 1) * 1200)

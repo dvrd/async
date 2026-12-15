@@ -812,9 +812,15 @@ recovery_on_timeout :: proc(
 	}
 
 	m.pto_count += 1
-	probe_room(m, int(timer.space))
+	if number, retired := probe_room(m, int(timer.space)); retired {
+		lost_n = 1
+		if lost_out != nil {
+			lost_out[0] = number
+		}
+	}
+
 	rearm_timer(m)
-	return 0, timer.kind, .None
+	return lost_n, timer.kind, .None
 }
 
 // A PTO sends an ack-eliciting probe (RFC 9002 section 6.2.4), which needs a
@@ -823,22 +829,16 @@ recovery_on_timeout :: proc(
 // packet does, and its frames are sent again: otherwise no probe could go
 // out, the peer, which acknowledged those packets already, would have
 // nothing to answer, and the connection would wait out its idle timeout.
-probe_room :: proc(m: ^Recovery, space: int) {
-	if free_packet(m, space) >= 0 {
-		return
+// The packet given up is reported as lost (recovery_on_timeout's lost_out).
+// The oldest is the first of the space's order.
+probe_room :: proc(m: ^Recovery, space: int) -> (number: u64, retired: bool) {
+	if m.order_n[space] < len(m.packets[space]) {
+		return 0, false
 	}
 
-	oldest := -1
+	oldest := retire_packet(m, space, int(m.order_slot[space][0]))
 
-	for p, i in m.packets[space] {
-		if p.active && (oldest < 0 || p.number < m.packets[space][oldest].number) {
-			oldest = i
-		}
-	}
-
-	if oldest >= 0 {
-		_ = retire_packet(m, space, oldest)
-	}
+	return oldest.number, true
 }
 
 recovery_discard_space :: proc(m: ^Recovery, space: Space) -> Recovery_Error {

@@ -1048,7 +1048,7 @@ connection_on_timeout :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Conn
 	}
 
 	lost: [CONNECTION_PACKETS]u64
-	_, _, err := recovery_on_timeout(&c.model, now, lost[:], connection_confirmed(c))
+	lost_n, _, err := recovery_on_timeout(&c.model, now, lost[:], connection_confirmed(c))
 
 	if err == .Invalid_Input || err == .Invalid_State {
 		return 0, .Not_Ready
@@ -1058,8 +1058,11 @@ connection_on_timeout :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Conn
 		return 0, map_recovery(err)
 	}
 
-	sync_tx(c)
-	post_handshake_sync(c)
+	// The timer's packets declared lost, or the one a probe took the slot
+	// of: their entries are sent again, as an ACK's losses are.
+	app_lost := lost[:lost_n] if due.space == .Application else nil
+	journal_lost(c, app_lost)
+	post_handshake_lost(c, app_lost)
 	if due.space == .Application {
 		retry_oldest(c)
 		if c.role == .Client && !c.seen_done {
