@@ -110,6 +110,10 @@ US_App :: struct {
 	ws_refused:  int,
 	// The open websocket session, per protocol, while its handler holds it.
 	ws_session:  [async.Protocol]^async.WS_Session,
+	// The path and upgrade a websocket request's handler read on its closing
+	// call, per protocol.
+	ws_end_head:   [async.Protocol][64]u8,
+	ws_end_head_n: [async.Protocol]int,
 	// What response_trailers returned for /trailers, per protocol.
 	trailer_error: [async.Protocol]async.Error,
 	// What ws_accept returned for a config without on_message, per protocol.
@@ -438,6 +442,10 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 				intrinsics.atomic_add(&app.closed[protocol], 1)
 			}
 			if q.ws {
+				// The request's strings stay valid until .Done, after the
+				// session ended too.
+				head := fmt.bprintf(app.ws_end_head[protocol][:], "%s %s", async.request_path(r), async.request_upgrade(r))
+				app.ws_end_head_n[protocol] = len(head)
 				// The session's own view: HTTP/2 may see the stream reset after
 				// a clean close, when the client drops its exchange.
 				if closing, ended := async.ws_session_closed(&q.session); ended && closing.clean {
@@ -1685,6 +1693,10 @@ server_accepts_websockets_over_each_protocol :: proc(t: ^testing.T) {
 		testing.expectf(t, us_count(&app.ws_closed, p) == 1, "%v: the server's session closed cleanly (%d)", p, us_count(&app.ws_closed, p))
 	}
 	testing.expect_value(t, intrinsics.atomic_load(&app.ws_refused), 1)
+	for p in async.Protocol {
+		head := string(app.ws_end_head[p][:app.ws_end_head_n[p]])
+		testing.expectf(t, head == "/ws websocket", "%v: the closing call read the request's path and upgrade: %q", p, head)
+	}
 	// HTTP/1.1 reports the end of its session itself: clean, so not reset.
 	testing.expect_value(t, us_count(&app.ws_resets, .HTTP1), 0)
 	log.infof("websocket requests reset per protocol: %v", app.ws_resets)

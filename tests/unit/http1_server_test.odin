@@ -791,6 +791,51 @@ h1_request_allocator_refuses_once_the_gate_is_closed :: proc(t: ^testing.T) {
 	h1_server_free(&c)
 }
 
+// A copy of the request's strings that the allocator refuses keeps the start
+// buffers and the block, so the strings stay valid; the error says why. A
+// later release that can copy gives them back.
+@(test)
+h1_server_release_buffers_keeps_the_block_when_the_copy_is_refused :: proc(t: ^testing.T) {
+	pool: budget.Block_Pool
+	testing.expect_value(t, budget.block_pool_init(&pool, {block_bytes = REQUEST_BLOCK_BYTES, keep = 4, backing = context.allocator}), budget.Allocator_Error.None)
+	defer budget.block_pool_destroy(&pool)
+	c := new(H1_Server)
+	defer free(c)
+	c._self = c
+	c._allocator = context.allocator
+	c._blocks = &pool
+	c._config.max_head_bytes = H1_DEFAULT_HEAD_BYTES
+	testing.expect_value(t, h1_head_open(c), nil)
+	block := c._head_block
+	c._used = copy(c._input, "GET /chat HTTP/1.1\r\nUpgrade: websocket\r\n\r\n")
+	c._at = c._used
+	head := string(c._input[:c._at])
+	headers := []http.Header{{name = head[20:27], value = head[29:38]}}
+	c._request = {
+		method  = head[:3],
+		path    = head[4:9],
+		version = head[10:18],
+		upgrade = head[29:38],
+		headers = headers,
+	}
+	c._upgraded, c._taken = true, true
+	c._allocator = h1_refusing_allocator()
+	testing.expect_value(t, h1_server_release_buffers(c), Error(mem.Allocator_Error.Out_Of_Memory))
+	testing.expect(t, c._head_block == block && c._input != nil, "the block is kept")
+	testing.expect(t, c._kept == nil, "nothing was copied")
+	testing.expect_value(t, c._request.path, "/chat")
+	testing.expect_value(t, c._request.upgrade, "websocket")
+	testing.expect_value(t, c._request.headers[0].name, "Upgrade")
+
+	c._allocator = context.allocator
+	testing.expect_value(t, h1_server_release_buffers(c), nil)
+	testing.expect(t, c._head_block == nil && c._input == nil, "released once the copy succeeds")
+	testing.expect_value(t, c._request.path, "/chat")
+	testing.expect_value(t, c._request.upgrade, "websocket")
+	testing.expect_value(t, budget.block_pool_out(&pool), 0)
+	delete(c._kept, c._allocator)
+}
+
 // The refusing allocator gave nothing: freeing anything but nil through it
 // is an error, not a silent leak.
 @(test)
@@ -806,7 +851,10 @@ h1_refusing_allocator_reports_a_foreign_free :: proc(t: ^testing.T) {
 
 // After an upgrade was detached and its prefetched bytes copied, the start
 // buffers and their block go back zeroed: the new protocol's session does
-// not keep them. Before the detach nothing is released.
+// not keep them. Before the detach nothing is released. The request's
+// strings, which pointed into the block, are copied out first: the unified
+// server's handler reads them until the session ended, and read the zeroed
+// block (a later request's bytes once the block was taken again).
 @(test)
 h1_server_release_buffers_gives_the_block_back_after_a_detach :: proc(t: ^testing.T) {
 	pool: budget.Block_Pool
@@ -824,11 +872,27 @@ h1_server_release_buffers_gives_the_block_back_after_a_detach :: proc(t: ^testin
 	c._used = copy(c._input, "GET /chat HTTP/1.1\r\nAuthorization: Bearer s3cr3t\r\n\r\nframe")
 	c._at = c._used - len("frame")
 	c._prefetched = c._input[c._at:c._used]
-	h1_server_release_buffers(c)
+	head := string(c._input[:c._at])
+	headers := []http.Header{{name = head[20:33], value = head[35:48]}}
+	c._request = {
+		method    = head[:3],
+		path      = head[4:9],
+		version   = head[10:18],
+		scheme    = "http",
+		headers   = headers,
+	}
+	testing.expect_value(t, h1_server_release_buffers(c), nil)
 	testing.expect(t, c._head_block == block, "nothing released before the detach")
 	c._upgraded, c._taken = true, true
-	h1_server_release_buffers(c)
+	testing.expect_value(t, h1_server_release_buffers(c), nil)
 	testing.expect(t, c._head_block == nil && c._input == nil && c._prefetched == nil, "released")
+	testing.expect_value(t, c._request.method, "GET")
+	testing.expect_value(t, c._request.path, "/chat")
+	testing.expect_value(t, c._request.version, "HTTP/1.1")
+	testing.expect_value(t, c._request.headers[0].name, "Authorization")
+	testing.expect_value(t, c._request.headers[0].value, "Bearer s3cr3t")
+	testing.expect_value(t, len(c._kept), len("GET/chatHTTP/1.1AuthorizationBearer s3cr3t"))
+	defer delete(c._kept, c._allocator)
 	testing.expect_value(t, budget.block_pool_out(&pool), 0)
 	// The pool poisons a block given back; the test reads what it left.
 	sanitizer.address_unpoison(block[:REQUEST_BLOCK_BYTES])

@@ -2665,8 +2665,11 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 			if conn.active && conn.request._ws != nil {
 				if up, upgraded := h1_server_detach(&conn.h1); upgraded {
 					if ws_session_bind(conn.request._ws, up) == nil {
-						// The session copied the prefetched bytes.
-						h1_server_release_buffers(&conn.h1)
+						// The session copied the prefetched bytes and the
+						// request copies its strings, which the handler reads
+						// until the session ended (server_ws_end). A copy the
+						// allocator refused keeps the buffers instead.
+						_ = h1_server_release_buffers(&conn.h1)
 						conn.phase = .Serve_WS
 						continue
 					}
