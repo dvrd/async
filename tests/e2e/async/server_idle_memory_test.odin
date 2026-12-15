@@ -90,12 +90,19 @@ sim_h2_engine_bytes :: proc() -> int {
 // Margin for the odd larger block: 2 KiB.
 SIM_MARGIN :: 2048
 
-// How many connections the test opens: SIM_CONNECTIONS when the open-file
-// limit allows four descriptors for each (the server's and the client's
-// sockets, with room), raised toward that when the hard limit allows, else
-// as many as the limit holds.
+// The connections the test opens under the address sanitizer, where each
+// handshake costs several times as much: enough for the per-connection
+// figure, in a minute rather than five.
+SIM_CONNECTIONS_ASAN :: 200
+
+// How many connections the test opens. Both tests of this file may run at
+// once in one process, and each connection takes two descriptors (the
+// server's socket and the client's): each test takes at most an eighth of
+// the open-file limit, so the two together leave half of it to the rest of
+// the process. The soft limit is raised toward 8 * SIM_CONNECTIONS when the
+// hard limit allows.
 sim_connections :: proc() -> int {
-	want := posix.rlim_t(4 * SIM_CONNECTIONS)
+	want := posix.rlim_t(8 * SIM_CONNECTIONS)
 	limit: posix.rlimit
 	if posix.getrlimit(.NOFILE, &limit) != .OK {
 		return 0
@@ -105,7 +112,11 @@ sim_connections :: proc() -> int {
 		_ = posix.setrlimit(.NOFILE, &limit)
 		_ = posix.getrlimit(.NOFILE, &limit)
 	}
-	return min(SIM_CONNECTIONS, int(limit.rlim_cur) / 4)
+	count := min(SIM_CONNECTIONS, int(limit.rlim_cur) / 8)
+	when .Address in ODIN_SANITIZER_FLAGS {
+		count = min(count, SIM_CONNECTIONS_ASAN)
+	}
+	return count
 }
 
 // One client: a TLS connection that sent one request, was answered, and stays
@@ -183,8 +194,15 @@ sim_idle_bytes :: proc(t: ^testing.T, h2: bool, count: int) -> int {
 	clients := make([]Sim_Client, count, runtime.heap_allocator())
 	defer delete(clients, runtime.heap_allocator())
 	served := 0
-	for &c in clients {
-		socket := usl_dial(app.port)
+	for &c, i in clients {
+		socket, dialed := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
+		if dialed != nil {
+			// The cause, and no more dials: the connections so far are
+			// closed below and the test fails on served.
+			testing.expectf(t, false, "dial %d of %d failed: %v", i + 1, count, dialed)
+			break
+		}
+		_ = net.set_option(socket, .Receive_Timeout, 2 * time.Second)
 		c.transport.socket = socket
 		if tls.client(&c.conn, net.tcp_connection(&c.transport), config, runtime.heap_allocator()) != nil {
 			e2e_close_tcp(socket)
