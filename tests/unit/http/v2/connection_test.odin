@@ -1981,6 +1981,54 @@ h2_stream_map_lists_its_closed_streams :: proc(t: ^testing.T) {
 	testing.expect_value(t, registry._closed_count, 2)
 }
 
+// A stream both sides ended goes to the fresh list, not the sweep's, and
+// leaves it settled, parked or for the sweep; a reset one goes to the sweep's
+// list at once. A fresh stream reaped before its retirement leaves its entry
+// behind, which no longer matches the slot.
+@(test)
+h2_stream_map_places_closed_streams :: proc(t: ^testing.T) {
+	registry: Stream_Map
+	testing.expect_value(t, stream_map_init(&registry, {.Server, 8, 8, 0}, rt.heap_allocator()), nil)
+	defer stream_map_destroy(&registry)
+	handles: [5]Stream_Handle
+	for &h, i in handles {
+		opened, error, _ := stream_map_remote(&registry, u32(2 * i + 1), end_stream = true)
+		assert(error == nil)
+		h = opened
+		testing.expect_value(t, registry._slots[h.slot].place, Stream_Place.Open)
+	}
+	for h in handles[:4] {
+		_, error, _ := stream_map_step(&registry, h, .Send_Headers, true)
+		assert(error == nil)
+		testing.expect_value(t, registry._slots[h.slot].place, Stream_Place.Fresh)
+	}
+	_, reset, _ := stream_map_step(&registry, handles[4], .Receive_Reset)
+	assert(reset == nil)
+	testing.expect_value(t, registry._slots[handles[4].slot].place, Stream_Place.Sweep)
+	testing.expect_value(t, registry._fresh_count, 4)
+	testing.expect_value(t, registry._sweep_count, 1)
+	testing.expect_value(t, registry._closed_count, 5)
+
+	stream_map_settle(&registry, handles[0])
+	stream_map_park(&registry, handles[1])
+	stream_map_sweep_join(&registry, handles[2])
+	testing.expect_value(t, registry._slots[handles[0].slot].place, Stream_Place.Settled)
+	testing.expect_value(t, registry._slots[handles[1].slot].place, Stream_Place.Parked)
+	testing.expect_value(t, registry._slots[handles[2].slot].place, Stream_Place.Sweep)
+	testing.expect_value(t, registry._sweep_count, 2)
+	testing.expect_value(t, registry._off_sweep, 2)
+	first, found := stream_map_sweep_after(&registry, 0)
+	testing.expect(t, found && first == handles[2], "5 is the first on the sweep's list")
+
+	for h in handles {
+		testing.expect_value(t, stream_map_reap(&registry, h), nil)
+	}
+	testing.expect_value(t, registry._sweep_count, 0)
+	testing.expect_value(t, registry._off_sweep, 0)
+	testing.expect_value(t, registry._closed_count, 0)
+	testing.expect(t, stream_map_slot(&registry, handles[3]) == nil, "the fresh entry is stale")
+}
+
 // A closed stream is on the sweep's list (stream_map_sweep_after) until it is
 // settled or reaped: settling takes it off that list but leaves it closed and
 // reapable, through a reserve that moves the storage.

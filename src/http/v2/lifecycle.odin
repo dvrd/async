@@ -90,6 +90,10 @@ Lifecycle_State :: struct {
 	// sweep first. credit_waived: set only while that offer is made; the
 	// credit that waits behind it has written nothing yet and holds nobody back.
 	credit_served, credit_waived:                        bool,
+	// Fresh-list entries the inline retirement looked at, ever: one per
+	// stream that closed by END_STREAM, whatever the number of calls
+	// (lifecycle_retire_closed).
+	retire_visits:                                       u64,
 }
 
 lifecycle_disposal_pending :: proc(s: ^Connection_State) -> bool {
@@ -1021,102 +1025,129 @@ lifecycle_closed_settled :: proc(
 	return !lifecycle_parser_uses(s, handle)
 }
 
-// The steps of a cleanly ended stream that lifecycle_retire_closed takes at
-// most at once: its lifetimes' release, then its settling.
-LIFECYCLE_RETIRE_STEPS :: 4
+// Retires inline the streams that closed by END_STREAM since the last call
+// (the stream map's fresh list), each once, in the public call that closed
+// it (the feed, the flush, the lifecycle). A clean stream (no reset, grace,
+// outcome or command, its receipts done, the parser done with it) takes in
+// one step what the sweep's visits would (lifecycle_stream_close_pending,
+// lifecycle_reset_progress): its lifetimes go to the disposal, and it leaves
+// the fresh list settled, or parked while its last frames are still to be
+// written. Nothing visits a parked stream again: its reap checks the
+// retirement (connection_reap), and so does the quiescence of a draining
+// connection (lifecycle_quiescent). A stream that waits for anything else
+// (the application's reads, the parser), or is not clean, joins the sweep.
+// One that finds the disposal full waits on the fresh list for the next
+// call. The caller holds the busy flag and finishes the disposal after.
+lifecycle_retire_closed :: proc(s: ^Connection_State) -> u32 {
+	registry := &s._streams
 
-// Retires inline the streams that closed cleanly (the stream map's fresh
-// list): a stream that both sides ended with END_STREAM, with no reset, grace
-// or outcome, takes the steps the sweep's visits would take
-// (lifecycle_stream_close_pending, lifecycle_reset_progress) in the public
-// call that closed it (the feed, the flush, the lifecycle), and once settled
-// (lifecycle_closed_settled) the sweep never visits it. One done but for its
-// retirement (its last frames still to be written) is parked: off the sweep's
-// list and kept on the fresh list, where the lifecycle (recheck) settles it
-// once retired, at the cost of one check. One that waits for anything else
-// (the application's reads, the parser, room in the disposal), or is not
-// clean, is the sweep's, as before. The caller holds the busy flag and
-// finishes the disposal after.
-lifecycle_retire_closed :: proc(s: ^Connection_State, recheck: bool) -> u32 {
-	// The sweep's own guards: it takes no step during a SETTINGS
-	// transaction, and an aborted connection's streams are
-	// lifecycle_abort_stream's. The fresh list waits for the next call.
-	if control_settings_active(s) || s._lifecycle.aborted {
+	if registry._fresh_count == 0 {
 		return 0
 	}
 
-	registry := &s._streams
-	kept := 0
+	// The sweep's own guards: it takes no step during a SETTINGS
+	// transaction (the fresh list waits for the next call), and an aborted
+	// connection's streams are lifecycle_abort_stream's.
+	if control_settings_active(s) {
+		return 0
+	}
+
+	if s._lifecycle.aborted {
+		for handle in registry._fresh[:registry._fresh_count] {
+			if slot := stream_map_slot(registry, handle); slot != nil && slot.place == .Fresh {
+				stream_map_sweep_join(registry, handle)
+			}
+		}
+
+		registry._fresh_count = 0
+		return 0
+	}
+
+	taken := 0
 	work: u32
 
 	for handle in registry._fresh[:registry._fresh_count] {
 		slot := stream_map_slot(registry, handle)
 
-		if slot == nil || slot.settled || slot.info.state != .Closed {
+		// Reaped since it closed.
+		if slot == nil {
+			taken += 1
+			s._lifecycle.retire_visits += 1
 			continue
 		}
 
+		assert(slot.place == .Fresh)
+
+		if lifecycle_disposal_full(s) {
+			break
+		}
+
+		taken += 1
+		s._lifecycle.retire_visits += 1
+		work += 1
 		runtime := receive_runtime(s, handle)
 
-		if runtime == nil {
+		if runtime == nil || !lifecycle_retire_clean(s, handle, runtime) {
+			stream_map_sweep_join(registry, handle)
 			continue
 		}
 
-		if slot.parked {
-			if recheck && stream_retirement_retired(runtime._lifecycle.retirement) {
-				assert(lifecycle_closed_settled(s, handle))
-				stream_map_settle(registry, handle)
-				work += 1
-				continue
-			}
-
-			registry._fresh[kept] = handle
-			kept += 1
-			continue
-		}
-
-		info := slot.info
-		life := &runtime._lifecycle
-
-		if info.close_reason != .End_Stream || info.grace {
-			continue
-		}
-
-		if life.reset.accepted || life.outcome.pending || life.active_command {
-			continue
-		}
-
-		lifecycle_stream_close_pending(s, handle)
-		work += 1
-
-		for _ in 0 ..< LIFECYCLE_RETIRE_STEPS {
-			if lifecycle_disposal_full(s) {
-				break
-			}
-
-			step := lifecycle_reset_progress(s, handle)
-			work += step.work_used
-
-			if step.error != nil || step.status == .Backpressure || step.work_used == 0 {
-				break
-			}
-		}
-
-		if lifecycle_closed_settled(s, handle) {
+		if runtime._lifecycle.retirement == nil {
 			stream_map_settle(registry, handle)
-			continue
-		}
-
-		if lifecycle_closed_parkable(s, handle) {
+		} else {
 			stream_map_park(registry, handle)
-			registry._fresh[kept] = handle
-			kept += 1
 		}
 	}
 
-	registry._fresh_count = kept
+	remaining := registry._fresh_count - taken
+	copy(registry._fresh[:remaining], registry._fresh[taken:registry._fresh_count])
+	registry._fresh_count = remaining
 
 	return work
+}
+
+// The steps of a fresh stream that closed cleanly, taken at once: false, with
+// nothing taken but its receipts, when it is not clean or still waits for the
+// application or the parser, and is the sweep's.
+lifecycle_retire_clean :: proc(
+	s: ^Connection_State,
+	handle: Stream_Handle,
+	runtime: ^Stream_Runtime,
+) -> bool {
+	life := &runtime._lifecycle
+
+	if life.reset.accepted || life.outcome.pending || life.active_command || life.mandatory_hold {
+		return false
+	}
+
+	// Received DATA the application has not read waits, and an empty buffer
+	// still allocated is dropped, after which the receipts are done.
+	for _ in 0 ..< 2 {
+		if life.receipts_done {
+			break
+		}
+
+		step := lifecycle_receipt_step(s, runtime)
+
+		if step.error != nil || step.status == .Backpressure {
+			return false
+		}
+	}
+
+	if !life.receipts_done || lifecycle_parser_uses(s, handle) {
+		return false
+	}
+
+	life.close_pending = true
+
+	if life.close_wire_watermark == 0 {
+		life.close_wire_watermark = s._output._group
+	}
+
+	lifecycle_defer_lifetime(s, &runtime._lifetime)
+	lifecycle_defer_lifetime(s, &life.command_lifetime)
+
+	return true
 }
 
 // lifecycle_closed_settled but for the stream's retirement, which only its
@@ -1155,9 +1186,9 @@ lifecycle_stream_quiescent :: proc(s: ^Connection_State, handle: Stream_Handle) 
 
 // The quiescence of an open (not aborted) connection, from the streams'
 // state: no stream open, and every closed stream quiescent. A settled stream
-// is (lifecycle_closed_settled); a parked one once its retirement completed,
-// which only it can still wait for. So the sweep's list and the parked
-// streams (all on the fresh list) are the ones to look at.
+// is (lifecycle_closed_settled), a parked one once its retirement completed,
+// and a fresh one is not yet. Only a draining connection asks
+// (lifecycle_step), so the walk over the streams costs nothing per request.
 lifecycle_quiescent :: proc(s: ^Connection_State) -> bool {
 	registry := &s._streams
 
@@ -1165,20 +1196,18 @@ lifecycle_quiescent :: proc(s: ^Connection_State) -> bool {
 		return false
 	}
 
-	for index in registry._sweep[:registry._sweep_count] {
+	for index in registry._index[:registry._occupied] {
 		slot := registry._slots[index]
 		handle := Stream_Handle{ registry._owner_id, index, slot.generation, slot.info.id }
 
-		if !lifecycle_stream_quiescent(s, handle) {
+		switch slot.place {
+		case .Open, .Fresh:
 			return false
-		}
-	}
-
-	for handle in registry._fresh[:registry._fresh_count] {
-		slot := stream_map_slot(registry, handle)
-
-		if slot != nil && slot.parked && !lifecycle_stream_quiescent(s, handle) {
-			return false
+		case .Settled:
+		case .Sweep, .Parked:
+			if !lifecycle_stream_quiescent(s, handle) {
+				return false
+			}
 		}
 	}
 
@@ -1186,34 +1215,30 @@ lifecycle_quiescent :: proc(s: ^Connection_State) -> bool {
 }
 
 // Test builds, at the end of every public call that takes lifecycle steps:
-// every settled closed stream is still settled and every parked one still
-// parkable (a stream whose state changed after the sweep stopped visiting it
-// would wait for a step nothing takes); the sweep's list holds exactly the
-// closed streams neither settled nor parked, in id order; every parked
-// stream is on the fresh list (where the lifecycle looks for its
-// retirement); and the quiescence of an open connection, taken from the
-// sweep's list and the parked streams, is that of every stream.
+// every closed stream has a place and every open one none; every settled
+// stream is still settled and every parked one still parkable (a stream
+// whose state changed after the sweep stopped visiting it would wait for a
+// step nothing takes); the sweep's list holds exactly the streams placed on
+// it, in id order; every fresh stream is on the fresh list; and the
+// quiescence of an open connection is that of every stream.
 lifecycle_check_settled :: proc(s: ^Connection_State) {
 	registry := &s._streams
+	closed := 0
 	on_sweep := 0
 	off_sweep := 0
 
-	for index in registry._closed[:registry._closed_count] {
+	for index in registry._index[:registry._occupied] {
 		slot := registry._slots[index]
 		handle := Stream_Handle{ registry._owner_id, index, slot.generation, slot.info.id }
-		assert(!(slot.settled && slot.parked))
+		assert((slot.info.state == .Closed) == (slot.place != .Open), "a stream out of place")
 
-		// An aborted connection's sweep visits every stream again
-		// (lifecycle_abort_stream), whatever it is marked.
-		if slot.settled && !s._lifecycle.aborted {
-			assert(lifecycle_closed_settled(s, handle), "a settled stream has a step again")
+		if slot.info.state == .Closed {
+			closed += 1
 		}
 
-		if slot.parked && !s._lifecycle.aborted {
-			assert(lifecycle_closed_parkable(s, handle), "a parked stream has a step again")
-		}
-
-		if slot.parked {
+		switch slot.place {
+		case .Open:
+		case .Fresh:
 			listed := false
 
 			for fresh in registry._fresh[:registry._fresh_count] {
@@ -1223,18 +1248,29 @@ lifecycle_check_settled :: proc(s: ^Connection_State) {
 				}
 			}
 
-			assert(listed, "a parked stream is not on the fresh list")
-		}
-
-		if slot.settled || slot.parked {
-			off_sweep += 1
-		} else {
+			assert(listed, "a fresh stream is not on the fresh list")
+		case .Sweep:
 			_, found := stream_map_sweep_position(registry, slot.info.id)
-			assert(found, "a closed stream neither settled nor parked is off the sweep's list")
+			assert(found, "a stream placed on the sweep's list is not on it")
 			on_sweep += 1
+		case .Parked:
+			// An aborted connection's sweep visits every stream again
+			// (lifecycle_abort_stream), whatever its place.
+			if !s._lifecycle.aborted {
+				assert(lifecycle_closed_parkable(s, handle), "a parked stream has a step again")
+			}
+
+			off_sweep += 1
+		case .Settled:
+			if !s._lifecycle.aborted {
+				assert(lifecycle_closed_settled(s, handle), "a settled stream has a step again")
+			}
+
+			off_sweep += 1
 		}
 	}
 
+	assert(closed == registry._closed_count)
 	assert(on_sweep == registry._sweep_count, "the sweep's list holds other streams")
 	assert(off_sweep == registry._off_sweep)
 
@@ -1247,11 +1283,11 @@ lifecycle_check_settled :: proc(s: ^Connection_State) {
 	if !s._lifecycle.aborted {
 		every := registry._occupied == registry._closed_count
 
-		for index in registry._closed[:registry._closed_count] {
+		for index in registry._index[:registry._occupied] {
 			slot := registry._slots[index]
 			handle := Stream_Handle{ registry._owner_id, index, slot.generation, slot.info.id }
 
-			if !lifecycle_stream_quiescent(s, handle) {
+			if slot.place == .Fresh || !lifecycle_stream_quiescent(s, handle) {
 				every = false
 			}
 		}
@@ -1807,9 +1843,11 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			// An open connection's quiescence is taken from the streams'
 			// state, not from this pass's visits: the settled and parked
 			// streams are off the sweep's list, and a stream may close
-			// behind the cursor while a pass spans several calls.
+			// behind the cursor while a pass spans several calls. Only a
+			// draining connection reads it.
 			if !s._lifecycle.aborted {
-				s._lifecycle.sweep_quiescent = lifecycle_quiescent(s)
+				s._lifecycle.sweep_quiescent =
+					s._lifecycle.shutdown.phase == .Draining && lifecycle_quiescent(s)
 			}
 
 			if s._lifecycle.aborted {
@@ -1994,7 +2032,7 @@ connection_lifecycle :: proc(c: ^Connection, work: u32 = 0) -> Lifecycle_Result 
 	}
 
 	c._busy = true
-	retired := lifecycle_retire_closed(s, true)
+	retired := lifecycle_retire_closed(s)
 	step := lifecycle_step(s, budget)
 	// The closed streams waiting for their reap count a unit each, up to the
 	// budget, as when the sweep visited them: the work wakes the output and

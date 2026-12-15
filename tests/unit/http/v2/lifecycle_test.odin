@@ -2558,6 +2558,54 @@ h2_receipts_wait_for_the_rest_of_a_final_data_frame :: proc(t: ^testing.T) {
 	_ = connection_destroy(&c)
 }
 
+// Each cleanly ended stream costs inline retirement one visit, from its close
+// to its reap, however many calls run while it waits for its frames to be
+// written: eight answered streams parked for their frames, then many flushes,
+// lifecycles and feeds, then the frames written and every stream reaped.
+@(test)
+h2_inline_retirement_visits_each_stream_once :: proc(t: ^testing.T) {
+	c: Connection
+	// A body chunk held for each stream's last DATA.
+	config := crossing_config(.Server)
+	limits := config.limits.?
+	limits.body_chunks = 8
+	config.limits = limits
+	assert(connection_init(&c, config, {}, rt.heap_allocator()) == nil)
+	capture: Test_Receive_Capture
+	ids := [8]u32{1, 3, 5, 7, 9, 11, 13, 15}
+	handles := test_answered_gets(t, &c, &capture, ids[:], false)
+	s := c._state
+	for h in handles[:len(ids)] {
+		slot := stream_map_slot(&s._streams, h)
+		testing.expect(t, slot != nil && slot.place == .Parked, "each stream waits for its frames")
+	}
+	testing.expect_value(t, s._lifecycle.retire_visits, u64(len(ids)))
+	for _ in 0 ..< 32 {
+		assert(connection_flush(&c, 64).error == nil)
+		assert(connection_lifecycle(&c, 64).error == nil)
+		assert(connection_feed(&c, nil, 64).error == nil)
+	}
+	testing.expectf(
+		t,
+		s._lifecycle.retire_visits == u64(len(ids)),
+		"%d visits for %d streams while they waited",
+		s._lifecycle.retire_visits,
+		len(ids),
+	)
+	test_drain_lifecycle(&c, &capture, false)
+	for h in handles[:len(ids)] {
+		testing.expect_value(t, connection_reap(&c, h), nil)
+	}
+	testing.expectf(
+		t,
+		s._lifecycle.retire_visits == u64(len(ids)),
+		"%d visits for %d streams from close to reap",
+		s._lifecycle.retire_visits,
+		len(ids),
+	)
+	_ = connection_destroy(&c)
+}
+
 // A server connection that received GETs on ids (with END_STREAM) and
 // answered each with HEADERS and a last DATA. written: the flushes' frames
 // are taken from the output, so each stream retires and settles; otherwise
@@ -2644,7 +2692,7 @@ h2_shutdown_waits_for_a_parked_streams_retirement :: proc(t: ^testing.T) {
 	ids := [1]u32{1}
 	handles := test_answered_gets(t, &c, &capture, ids[:], false)
 	slot := stream_map_slot(&c._state._streams, handles[0])
-	testing.expect(t, slot != nil && slot.parked, "the stream waits for its frames, parked")
+	testing.expect(t, slot != nil && slot.place == .Parked, "the stream waits for its frames, parked")
 	assert(connection_shutdown_begin(&c, barrier = false) == nil)
 	test_drain_lifecycle(&c, &capture, true)
 	stats, _ := connection_shutdown_status(&c)
@@ -2652,7 +2700,7 @@ h2_shutdown_waits_for_a_parked_streams_retirement :: proc(t: ^testing.T) {
 	test_drain_lifecycle(&c, &capture, false)
 	stats, _ = connection_shutdown_status(&c)
 	testing.expect_value(t, stats.phase, Shutdown_Phase.Complete)
-	testing.expect(t, slot.settled, "the retired stream settled")
+	testing.expect(t, slot.place == .Parked, "nothing visits the parked stream")
 	testing.expect_value(t, connection_reap(&c, handles[0]), nil)
 	_ = connection_destroy(&c)
 }
@@ -2686,7 +2734,7 @@ h2_shutdown_completes_with_settled_parked_and_swept_streams :: proc(t: ^testing.
 		_ = connection_flush(&c, 64)
 	}
 	slot := stream_map_slot(&c._state._streams, parked)
-	testing.expect(t, slot != nil && slot.parked, "stream 5 is parked")
+	testing.expect(t, slot != nil && slot.place == .Parked, "stream 5 is parked")
 	assert(connection_shutdown_begin(&c, barrier = false) == nil)
 	test_drain_lifecycle(&c, &capture, true)
 	stats, _ := connection_shutdown_status(&c)
@@ -2704,28 +2752,40 @@ h2_shutdown_completes_with_settled_parked_and_swept_streams :: proc(t: ^testing.
 }
 
 // Inline retirement keeps the sweep's guards: during a peer SETTINGS
-// transaction it takes no step (a parked stream whose frames were written
-// stays parked, a stream that closed stays fresh), and it takes them once the
-// transaction ended.
+// transaction it takes no step (a stream that closed stays fresh), and it
+// takes it once the transaction ended.
 @(test)
 h2_inline_retirement_waits_for_a_settings_transaction :: proc(t: ^testing.T) {
 	c: Connection
 	assert(connection_init(&c, crossing_config(.Server), {}, rt.heap_allocator()) == nil)
 	capture: Test_Receive_Capture
-	ids := [1]u32{1}
-	handles := test_answered_gets(t, &c, &capture, ids[:], false)
+	wire: Test_Receive_Wire
+	test_receive_preface(&wire, .Server)
+	test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
+	test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 1, []u8{0x82, 0x87, 0x84, 0x01, 1, 'h'})
+	consumed, fed := crossing_feed(&c, &capture, wire.bytes[:wire.n], 50)
+	testing.expect(t, consumed == wire.n && fed.error == nil)
 	s := c._state
-	slot := stream_map_slot(&s._streams, handles[0])
-	testing.expect(t, slot != nil && slot.parked, "the stream waits for its frames, parked")
-	_ = test_receive_output(&c, &capture)
+	handle, found := stream_map_find(&s._streams, 1)
+	assert(found)
+	// A HEADERS with END_STREAM ends the stream when it is queued.
+	response := [1]hpack.Field{{name = ":status", value = "204"}}
+	testing.expect_value(t, connection_send_headers(&c, handle, response[:], true), nil)
+	slot := stream_map_slot(&s._streams, handle)
+	testing.expect(t, slot != nil && slot.place == .Fresh, "closed, and fresh")
 	error, _ := control_settings_begin(s, {})
 	testing.expect_value(t, error, nil)
-	testing.expect_value(t, lifecycle_retire_closed(s, true), u32(0))
-	testing.expect(t, slot.parked && !slot.settled, "no step while the transaction is open")
+	for _ in 0 ..< 4 {
+		_ = connection_flush(&c, 64)
+	}
+	testing.expect_value(t, lifecycle_retire_closed(s), u32(0))
+	testing.expect(t, slot.place == .Fresh, "no step while the transaction is open")
 	control_settings_cancel(s)
-	testing.expect(t, lifecycle_retire_closed(s, true) > 0, "the step once it ended")
-	testing.expect(t, slot.settled, "the retired stream settled")
-	testing.expect_value(t, connection_reap(&c, handles[0]), nil)
+	testing.expect_value(t, lifecycle_retire_closed(s), u32(1))
+	testing.expect(t, slot.place == .Parked, "retired once it ended, parked for its frames")
+	lifecycle_disposal_finish(&c)
+	_ = test_receive_output(&c, &capture)
+	testing.expect_value(t, connection_reap(&c, handle), nil)
 	_ = connection_destroy(&c)
 }
 
@@ -2741,10 +2801,10 @@ h2_inline_retirement_leaves_an_aborted_connection_to_its_sweep :: proc(t: ^testi
 	handles := test_answered_gets(t, &c, &capture, ids[:], false)
 	s := c._state
 	slot := stream_map_slot(&s._streams, handles[0])
-	testing.expect(t, slot != nil && slot.parked, "the stream waits for its frames, parked")
+	testing.expect(t, slot != nil && slot.place == .Parked, "the stream waits for its frames, parked")
 	testing.expect_value(t, connection_abort(&c), nil)
-	testing.expect_value(t, lifecycle_retire_closed(s, true), u32(0))
-	testing.expect(t, slot.parked && !slot.settled, "no inline step after the abort")
+	testing.expect_value(t, lifecycle_retire_closed(s), u32(0))
+	testing.expect(t, slot.place == .Parked, "no inline step after the abort")
 	test_drain_lifecycle(&c, &capture, false)
 	testing.expect(t, s._lifecycle.abort_done, "the abort finished")
 	testing.expect_value(t, connection_reap(&c, handles[0]), nil)

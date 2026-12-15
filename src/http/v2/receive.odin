@@ -203,7 +203,7 @@ connection_feed :: proc(c: ^Connection, src: []u8, work: u32 = 0) -> Feed_Result
 
 	// A stream retired here released what it held: the output may have
 	// room or frames to write again.
-	if lifecycle_retire_closed(s, false) > 0 {
+	if lifecycle_retire_closed(s) > 0 {
 		s._send.wake = true
 	}
 
