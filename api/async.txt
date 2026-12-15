@@ -3796,7 +3796,7 @@ internal	h3_exchange_write	proc	proc(x: ^H3_Exchange, data: []u8) -> (int, Error
 internal	h3_failure_cause	proc	proc(f: H3_Failure_Detail) -> Error
 internal	h3_forward	proc	proc(user: rawptr, shard: int, packet: []u8, from: net.Endpoint, metadata: net.UDP_Metadata) -> bool
 internal	h3_handler_finished	proc	proc(l: ^H3_Server, rec: ^H3_Record)
-internal	h3_handler_started	proc	proc(l: ^H3_Server, rec: ^H3_Record)
+internal	h3_handler_started	proc	proc(l: ^H3_Server, rec: ^H3_Record) -> bool
 internal	h3_keeper_arm	proc	proc(p: ^H3_Pool, r: ^Runtime)
 internal	h3_keeper_cancel	proc	proc(data: rawptr) -> Resume_Result
 internal	h3_keeper_contended	proc	proc(k: ^H3_Keeper) -> Resume_Result

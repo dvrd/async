@@ -1323,3 +1323,34 @@ h3_wake_marks_only_connections_with_requests :: proc(t: ^testing.T) {
 	testing.expect(t, !lives[0].marked && !lives[2].marked, "idle connections are not")
 	testing.expect_value(t, len(s.ready), 1)
 }
+
+// Refuses every allocation, as an exhausted allocator does.
+refusing_allocator :: proc() -> mem.Allocator {
+	return {
+		procedure = proc(
+			_: rawptr,
+			mode: mem.Allocator_Mode,
+			_, _: int,
+			_: rawptr,
+			_: int,
+			_ := #caller_location,
+		) -> ([]byte, mem.Allocator_Error) {
+			return nil, .Out_Of_Memory if mode != .Free && mode != .Free_All else .None
+		},
+	}
+}
+
+// A handler the listener cannot count, because its allocator refused the
+// count's room, does not start: the record is refused, so the per-connection
+// handler cap (the Rapid Reset defense) stays closed under memory pressure.
+// Before, the failed insert was dropped, the record was marked counted, and
+// no handler on that connection was counted again.
+@(test)
+h3_handler_cap_fails_closed_when_the_count_cannot_be_kept :: proc(t: ^testing.T) {
+	l: H3_Server
+	l._config.allocator = refusing_allocator()
+	rec := H3_Record { connection = 7 }
+	testing.expect(t, !h3_handler_started(&l, &rec), "a handler started that the cap did not count")
+	testing.expect(t, !rec.counted)
+	testing.expect_value(t, h3_connection_handlers(&l, 7), 0)
+}

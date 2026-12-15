@@ -1959,7 +1959,15 @@ h3_record_open :: proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record {
 	rec.listener = l
 	rec.generation = l._generation
 	rec.connection = r.connection
-	h3_handler_started(l, rec)
+
+	if !h3_handler_started(l, rec) {
+		delete(storage, allocator)
+		delete(headers, allocator)
+		delete(trailers, allocator)
+		free(rec, allocator)
+		return nil
+	}
+
 	rec.capsule = r
 	rec.connect = r.connect
 	rec.storage, rec.headers, rec.trailers = storage, headers, trailers
@@ -2361,18 +2369,31 @@ h3_connection_handlers_scan :: proc(l: ^H3_Server, connection: u64) -> int {
 	return count
 }
 
-// A record's handler started: it counts for its connection.
-h3_handler_started :: proc(l: ^H3_Server, rec: ^H3_Record) {
+// A record's handler started: it counts for its connection. False when the
+// count could not be kept (the allocator refused the map's room): the
+// record must not open, or the handler cap would stop counting under memory
+// pressure and a client resetting its requests (Rapid Reset) could start
+// handlers past it.
+h3_handler_started :: proc(l: ^H3_Server, rec: ^H3_Record) -> bool {
 	if rec.connection == 0 || rec.counted {
-		return
+		return true
 	}
 
+	// The map takes its room at its first entry, which reports a refusal.
 	if l._handlers == nil {
 		l._handlers = make(map[u64]int, l._config.allocator)
 	}
 
-	l._handlers[rec.connection] += 1
+	_, count, _, entered := map_entry(&l._handlers, rec.connection)
+
+	if entered != nil {
+		return false
+	}
+
+	count^ += 1
 	rec.counted = true
+
+	return true
 }
 
 // A record's handler finished, or the record goes: it counts no more. Every
