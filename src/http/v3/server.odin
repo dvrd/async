@@ -997,7 +997,7 @@ live_close :: proc(state: ^Live) {
 		state.have_socket = false
 	}
 
-	if state.adopted || state.early_started {
+	if state.transport.initialized || state.adopted || state.early_started {
 		quic.connection_destroy(&state.transport)
 		state.adopted = false
 		state.early_started = false
@@ -1066,8 +1066,10 @@ live_handshake_free :: proc(state: ^Live) {
 	}
 
 	// The transport took the handshake, its reassemblies pointing into this
-	// state: they let it go before it is freed.
-	if state.adopted || state.early_started {
+	// state: they let it go before it is freed. It took it whenever it was
+	// initialized (quic.adopt_established, early adoption), even when the
+	// adoption failed after and left adopted false.
+	if state.transport.initialized {
 		quic.connection_release_crypto(&state.transport)
 	}
 

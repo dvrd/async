@@ -1207,3 +1207,78 @@ h3_established_transport_holds_no_handshake_storage :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, held, 1)
 }
+
+// A connection whose adoption fails after the transport took the handshake
+// over (the session ticket's queue refused it) still has the transport let
+// go of the handshake state before that state is freed, and destroyed when
+// the connection closes. Before, both keyed on adopted, which the failure
+// left false: the transport's reassemblies kept pointing into the freed
+// state, and its stream pool and keys leaked.
+@(test)
+h3_failed_adoption_releases_and_destroys_the_transport :: proc(t: ^testing.T) {
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	roots: tls.Cert_Pool
+	added, roots_error := tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem"))
+	assert(added && roots_error == nil)
+	defer tls.cert_pool_destroy(&roots)
+	// A session ticket is what the server queues after the handshake.
+	keys: tls.Server_Ticket_Keys
+	assert(tls.server_ticket_keys_init(&keys) == nil)
+	defer tls.server_ticket_keys_close(&keys)
+	tickets := tls.Server_Ticket_Config {
+		keys         = &keys,
+		lifetime     = time.Hour,
+		policy_epoch = 1,
+	}
+	probe: Retry_Probe
+	s := new(Live)
+	defer free(s)
+	defer live_slots_free(s)
+	s.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = store,
+		on_request           = retry_test_handler,
+		on_request_user      = &probe,
+		tickets              = &tickets,
+	}
+	port, ok := live_listen(s)
+	assert(ok)
+	closed := false
+	defer if !closed {
+		live_close(s)
+	}
+	pool := new(Pool)
+	defer free(pool)
+	assert(pool_init(pool, {nonblocking = true}, context.allocator) == .None)
+	defer pool_close(pool)
+	holder := new(int)
+	defer free(holder)
+	request := Client_Request { method = "GET", target = "/", authority = "synthetic.invalid" }
+	x: Pool_Exchange
+	begun := pool_exchange_begin(pool, &x, {net.IP4_Loopback, port}, "synthetic.invalid", request, roots.roots[:roots.count], time.time_add(time.now(), 5 * time.Second), false, holder)
+	assert(begun == .None)
+	defer pool_exchange_end(&x)
+	adopt_ticket_fault = true
+	defer adopt_ticket_fault = false
+	started := time.tick_now()
+
+	for !s.dead && time.tick_since(started) < 5 * time.Second {
+		_, _, _ = pool_exchange_step(&x)
+		_ = live_step(s)
+	}
+
+	testing.expectf(t, s.dead && s.reason == "ticket queue", "dead %v, %q, ticket octets %d", s.dead, s.reason, s.send_n[2])
+	testing.expect(t, s.transport.initialized && !s.adopted, "the transport took the handshake, unadopted")
+	live_release_application(s)
+	testing.expect(t, s.handshake == nil, "the handshake state is freed")
+
+	for &r in s.transport.hs.crypto {
+		testing.expect(t, r.buf == nil, "a reassembly points into the freed state")
+	}
+
+	live_close(s)
+	closed = true
+	testing.expect(t, !s.transport.initialized, "the transport was destroyed")
+}

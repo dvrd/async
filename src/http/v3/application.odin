@@ -420,6 +420,13 @@ pending_timers_serve :: proc(c: ^quic.Connection) -> bool {
 	return e == .None || transport_output_wait(e)
 }
 
+when ODIN_TEST {
+	// Set on a test's own thread: live_adopt finds the session ticket's
+	// queue refused, after the transport took the handshake over.
+	@(thread_local)
+	adopt_ticket_fault: bool
+}
+
 live_adopt :: proc(s: ^Live) -> bool {
 	if s.early_started && s.complete {
 		return live_early_confirm(s)
@@ -443,10 +450,15 @@ live_adopt :: proc(s: ^Live) -> bool {
 	live_stream_limits(s)
 
 	if s.send_n[2] > 0 {
-		if ticket_error := quic.queue_post_handshake(
-			&s.transport,
-			s.crypto.send[2][:s.send_n[2]],
-		); ticket_error != .None {
+		ticket_error := quic.queue_post_handshake(&s.transport, s.crypto.send[2][:s.send_n[2]])
+
+		when ODIN_TEST {
+			if adopt_ticket_fault {
+				ticket_error = .Capacity
+			}
+		}
+
+		if ticket_error != .None {
 			die(s, "ticket queue")
 			return false
 		}
