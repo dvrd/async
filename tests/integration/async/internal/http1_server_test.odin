@@ -122,6 +122,8 @@ Fixture :: struct {
 	ended_budget: Budget_Scope_Error,
 	stats:       H1_Server_Stats,
 	upgraded:    bool,
+	// The last block the connection held its start buffers in.
+	head_block:  [^]u8,
 	prefetched:  [64]u8,
 	prefetched_n: int,
 	holding:     bool,
@@ -390,6 +392,9 @@ fixture_resume :: proc(data: rawptr) -> Resume_Result {
 	case .Serve:
 		sync.atomic_add(&f.resumes, 1)
 		result := h1_server_resume(&f.conn)
+		if f.conn._head_block != nil {
+			f.head_block = f.conn._head_block
+		}
 		if result != .Done {
 			return result
 		}
@@ -3252,4 +3257,67 @@ h1_server_cancelled_with_a_held_request_finishes_without_spinning :: proc(t: ^te
 	testing.expect(t, fixture.closed_seen)
 	testing.expectf(t, fixture.resumes - resumes_at_cancel <= 4, "%d resumes after the cancel", fixture.resumes - resumes_at_cancel)
 	testing.expect(t, fixture.hold_calls <= 3)
+}
+
+// However the connection ends, the block its start buffers came from goes
+// back to the pool zeroed: after a closing response, a head cut short by
+// the peer, a held request the peer abandoned and a 101 upgrade. Each case
+// carries a credential in its head; past the pool's link word nothing of it
+// may remain.
+@(test)
+h1_server_end_gives_its_head_block_back_zeroed :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	Case :: struct {
+		name:              string,
+		hold, upgrade:     bool,
+		send:              string,
+		answer:            string,
+	}
+	cases := []Case {
+		{name = "closing", send = "GET /a HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer s3cr3t\r\nConnection: close\r\n\r\n", answer = "HTTP/1.1 200 OK\r\n"},
+		{name = "cut short", send = "GET /a HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer s3cr3t\r\n"},
+		{name = "abandoned", hold = true, send = "GET /a HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer s3cr3t\r\n\r\n"},
+		{name = "upgrade", upgrade = true, send = "GET /chat HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer s3cr3t\r\nConnection: Upgrade\r\nUpgrade: example/1\r\n\r\nframe", answer = "HTTP/1.1 101 Switching Protocols\r\n"},
+	}
+	for test in cases {
+		pool := new(budget.Block_Pool, runtime.heap_allocator())
+		defer free(pool, runtime.heap_allocator())
+		assert(budget.block_pool_init(pool, {block_bytes = REQUEST_BLOCK_BYTES, keep = 16, backing = runtime.heap_allocator()}) == .None)
+		@(static) current: Case
+		@(static) current_fixture: ^Fixture
+		current = test
+		f := new(Fixture, runtime.heap_allocator())
+		defer free(f, runtime.heap_allocator())
+		current_fixture = f
+		f.status, f.length, f.body = 200, -2, "hello"
+		f.hold, f.upgrade = test.hold, test.upgrade
+		f.config.blocks = pool
+		with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+			send_all(client, current.send)
+			if current.hold {
+				// Wait until the request is held, then reset: the peer
+				// abandons it.
+				for i := 0; i < 5000 && !sync.atomic_load(&current_fixture.holding); i += 1 {
+					time.sleep(time.Millisecond)
+				}
+				_ = net.set_option(client, .Linger, time.Duration(0))
+			} else if current.answer != "" {
+				buffer: [256]u8
+				n, _ := net.recv_tcp(client, buffer[:])
+				testing.expectf(t, n >= len(current.answer) && string(buffer[:len(current.answer)]) == current.answer, "%s: answered", current.name)
+			} else {
+				time.sleep(100 * time.Millisecond)
+			}
+		})
+		block := f.head_block
+		if testing.expectf(t, block != nil, "%s: a head block was taken", test.name) {
+			testing.expectf(t, budget.block_pool_out(pool) == 0, "%s: every block back", test.name)
+			left := 0
+			for i in size_of(budget.Block_Link) ..< REQUEST_BLOCK_BYTES {
+				left += int(block[i] != 0)
+			}
+			testing.expectf(t, left == 0, "%s: %d octets left in the block", test.name, left)
+		}
+		budget.block_pool_destroy(pool)
+	}
 }

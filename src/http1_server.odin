@@ -2422,14 +2422,19 @@ h1_server_aged :: proc(c: ^H1_Server) -> bool {
 }
 
 h1_server_free :: proc(c: ^H1_Server) {
+	// Whatever ended the connection (a closing response, a head cut short,
+	// an abort, an upgrade), its block goes back with both regions zeroed
+	// whole: once per connection, and no path's marks to trust.
+	if c._head_block != nil {
+		c._head_in_seen, c._head_out_seen = H1_HEAD_START_BYTES, H1_OUT_START_BYTES
+	}
+
 	if c._allocator.procedure != nil {
 		h1_buffer_drop(c, &c._input)
 		h1_buffer_drop(c, &c._staging)
 		h1_buffer_drop(c, &c._out)
 	}
 
-	h1_in_mark(c)
-	h1_out_mark(c)
 	h1_head_block_give(c)
 	budget.release(&c._head_lease)
 	c._input, c._staging, c._out, c._prefetched = nil, nil, nil, nil
