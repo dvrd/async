@@ -188,6 +188,9 @@ w4_live_listen_config :: proc(t: ^testing.T) {
 			fmt.printfln("W4L %-28s    second live_listen -> ok %v port %d dead %v reason %q", c.name, ok2, port2, s.dead, s.reason)
 		}
 
+		// A connection is prepared once (live_prepare): the second is refused.
+		testing.expectf(t, !ok2, "%s: a second live_listen on the same state succeeded", c.name)
+
 		_ = live_step(s)
 		live_close(s)
 		live_close(s)

@@ -511,6 +511,24 @@ w4_client_early_flags_per_exchange :: proc(t: ^testing.T) {
 	later := f.early_calls - early_calls
 	sync.unlock(&f.lock)
 	testing.expectf(t, !result.early_sent, "request 2 of the connection, sent after the handshake (server saw %d early): early_sent %v early_accepted %v", later, result.early_sent, result.early_accepted)
+	// The connection that took 0-RTT confirmed it (live_early_confirm) and
+	// let its handshake state go, the transport's reassemblies first.
+	confirmed := 0
+	sync.lock(&f.lock)
+
+	for c in f.listener.peers {
+		if peer := live_of(c); peer != nil && peer.early_confirmed {
+			confirmed += 1
+			testing.expect(t, peer.handshake == nil, "an early-confirmed connection freed its handshake state")
+
+			for &r in peer.transport.hs.crypto {
+				testing.expect(t, r.released && r.buf == nil, "a reassembly still points into the handshake state")
+			}
+		}
+	}
+
+	sync.unlock(&f.lock)
+	testing.expect_value(t, confirmed, 1)
 	pool_close(pool)
 }
 

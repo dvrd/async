@@ -868,6 +868,30 @@ idle_test_connect :: proc(t: ^testing.T, port: int, roots: []^x509.Certificate, 
 	}
 }
 
+// Steps the listener on this thread until each connection it holds has been
+// passed by as quiet, out of the ready set, or until wait is out. False when
+// one never was.
+idle_test_settle :: proc(s: ^Server, wait: time.Duration) -> bool {
+	until := time.tick_add(time.tick_now(), wait)
+
+	for time.tick_diff(time.tick_now(), until) > 0 {
+		listener_step(s)
+		settled := len(s.ready) == 0
+
+		for c in s.peers {
+			if p := live_of(c); p != nil && (!p.quiet || p.due_at == 0) {
+				settled = false
+			}
+		}
+
+		if settled {
+			return true
+		}
+	}
+
+	return false
+}
+
 idle_test_close :: proc(pools: []^Pool) {
 	for pool in pools {
 		pool_close(pool)
@@ -924,11 +948,14 @@ h3_idle_connection_memory_within_budget :: proc(t: ^testing.T) {
 	pools: [IDLE_TEST_CONNECTIONS]^Pool
 	idle_test_connect(t, port, roots.roots[:roots.count], pools[:])
 	defer idle_test_close(pools[:])
-	// The acknowledgments of the last responses settle.
-	time.sleep(100 * time.Millisecond)
 	sync.atomic_store(&server.stop, true)
 	thread.join(worker)
 	joined = true
+	// Settled: the listener is stepped here until every connection has been
+	// passed by as quiet (out of the ready set, the storage it kept for its
+	// requests given back), the last acknowledgments taken in on the way.
+	settled := idle_test_settle(&server.listener, E2E_EXCHANGE_WAIT)
+	testing.expect(t, settled, "every connection was passed by as quiet")
 
 	testing.expect_value(t, listener_occupied(&server.listener), IDLE_TEST_CONNECTIONS)
 	per := int(tracker.current_memory_allocated - baseline) / IDLE_TEST_CONNECTIONS
