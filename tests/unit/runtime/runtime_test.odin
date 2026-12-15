@@ -861,6 +861,52 @@ operation_clock_is_one_read_that_judges_late_never_early :: proc(t: ^testing.T) 
 	testing.expect_value(t, from_old, from_new)
 }
 
+// In a callback sleep_until judges its deadline by the callback's clock read,
+// as a socket operation does: a deadline that read saw pass returns nil at
+// once; one that passed only since is judged late, never early, and arms the
+// timer for that deadline, which the reactor's next poll fires (its read is
+// fresh). A fresh read in the callback moves the judgment with it.
+@(test)
+sleep_until_judges_by_the_callbacks_clock_read_late_never_early :: proc(t: ^testing.T) {
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	task := Task {
+		owner           = &r.scheduler,
+		affinity_worker = 1,
+		io_head         = -1,
+	}
+	previous_task, previous_runtime := _current_task, _worker_runtime
+	_current_task, _worker_runtime = &task, &r
+	_worker_clock = {}
+	rx := &r.reactors[0]
+	defer {
+		sync.lock(&rx.mu)
+		if task.timer_heap_index != 0 {
+			remove_timer_locked(rx, &task)
+		}
+		sync.unlock(&rx.mu)
+		_current_task, _worker_runtime = previous_task, previous_runtime
+		_worker_clock = {}
+	}
+
+	at := operation_now(&r)
+	testing.expect_value(t, sleep_until(&r, { at = at, epoch = r.epoch }), nil)
+	testing.expect(t, !task.timer_active, "a deadline the read saw pass arms no timer")
+
+	soon := Deadline{ at = at + i64(time.Millisecond), epoch = r.epoch }
+	time.sleep(5 * time.Millisecond)
+	testing.expect_value(t, sleep_until(&r, soon), General_Error.Pending)
+	testing.expect(t, task.timer_active, "the deadline that passed since the read arms the timer")
+	testing.expect_value(t, task.timer_deadline, soon.at)
+	testing.expect_value(t, operation_now(&r), at)
+
+	// The poll's own read sees the deadline passed, so the timer is due.
+	fresh := runtime_now(&r)
+	testing.expect(t, fresh >= soon.at, "a fresh read sees the deadline passed")
+	testing.expect_value(t, sleep_until(&r, soon), nil)
+}
+
 // operation_clock's first read in a callback pairs the time with the tick of
 // that same read, though runtime_now polls the worker's reactor first when it
 // is overdue (worker_catch_up) and the poll reads the clock again.

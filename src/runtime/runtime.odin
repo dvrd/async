@@ -836,7 +836,10 @@ deadline_after :: proc(r: ^Runtime, duration: time.Duration) -> Deadline {
 // The deadline must be this runtime's: the zero Deadline (none) is
 // .Invalid_Config, like one of another runtime, since a timer without a time
 // would hold the task through the runtime's stop (docs/errors.md, section
-// 5); a passed one returns nil at once. A cancelled task may sleep too, so
+// 5); a passed one returns nil at once. Passed means by the clock as the
+// callback last read it (operation_now): a deadline that passed since that
+// read is judged late, never early, and the timer wakes the task at the
+// worker's next poll. A cancelled task may sleep too, so
 // its on_cancel can wait for teardown instead of yielding; its .Waiting is
 // kept while the runtime is not stopping. A zero deadline is .Host_Cancelled
 // for it.
@@ -866,7 +869,10 @@ sleep_current_task :: proc(r: ^Runtime, deadline: Deadline, preserve_earlier: bo
 		return .Invalid_Config
 	}
 
-	if deadline.at <= runtime_now(r) {
+	// The callback's clock read, as a socket operation judges its deadline:
+	// a stale read only makes the deadline later, and the reactor's poll,
+	// which reads the clock after the callback returns, fires the timer.
+	if deadline.at <= operation_now(r) {
 		return {}
 	}
 

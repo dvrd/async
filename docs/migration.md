@@ -6,6 +6,12 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed after it, so a consumer moving its pin from `v0.13.2` to the next release needs those.
 
+### `sleep_until` judges a passed deadline by the callback's clock read
+
+`sleep_until` and `sleep_until_earlier` decide whether their deadline has passed by the clock as the callback last read it (the read socket operations already use), not by a new read. That read can only be older than the true time, so a deadline is judged late, never early: one that passed after the callback's last clock read now returns `.Pending` and arms the timer, which fires at the worker's next poll, where it returned nil before. A deadline that read saw pass returns nil at once, as before, and a new clock read in the callback (`deadline_after`) moves the judgment with it. It saves one clock read per idle wait of a TLS connection. The library's own sleeps judge the same way: a deadline that passes during the callback that sleeps on it (a bridge's `connection_suspend`, a closing Stream's linger, a Stream's wait) may cost one more resume, at the next poll, where the old read ended the wait in the same callback.
+
+- **Hosts check:** Saba: a resume that calls `sleep_until` late in a long callback, with a deadline that may pass during that callback, gets `.Pending` and returns `.Waiting` as for any future deadline; one that treated nil as the only outcome for a past deadline must handle `.Pending`. surf: nothing to change.
+
 ### An HTTP/3 request's deadline is kept on the monotonic clock (`shared:async/http/v3`)
 
 The capsule enforces a request's deadline, a done tunnel's closing deadline and `max_connection_duration` on its monotonic clock, so a step of the wall clock (NTP, a resumed VM) no longer moves them. `Server_Request.deadline` stays, the handler's view on the wall clock, but a handler that writes it no longer moves the deadline. Check: a handler that extended or shortened its request's deadline by writing that field.
