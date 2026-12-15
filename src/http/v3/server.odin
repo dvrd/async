@@ -3489,10 +3489,12 @@ server_due_push :: proc(s: ^Server, p: ^Live) {
 	server_due_up(s, len(s.due) - 1)
 }
 
-// The entries the due heap holds at most for a table of size slots: four
-// for each.
+// The entries the due heap holds at most for a table of size slots: two
+// for each. At most one entry per connection is current, so a compaction
+// at the bound leaves room for size more pushes, and its cost is spread
+// over them.
 server_due_bound :: proc(size: int) -> int {
-	return 4 * size + 64
+	return 2 * size + 64
 }
 
 // The bytes the connection table and the schedule that grows with it hold
