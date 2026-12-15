@@ -4032,6 +4032,12 @@ live_due :: proc(p: ^Live, now: i64, wall: time.Time) -> i64 {
 
 	established := p.adopted || p.early_started
 
+	// Before adoption the transport is not set up, so its timer is never
+	// armed: the handshake's own timers below are all there is.
+	when ODIN_TEST {
+		assert(established || !p.transport.initialized, "a transport before adoption")
+	}
+
 	if p.timeout_closing && !p.adopted {
 		note(&earliest, transport_us(p.timeout_until))
 		if p.timeout_sent {
