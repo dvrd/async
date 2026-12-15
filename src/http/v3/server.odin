@@ -619,10 +619,11 @@ Live :: struct {
 	marked:                                                    bool,
 	next_due_us:                                               i64,
 	// The listener that holds it (nil for one stepped alone, live_step), and
-	// while it is out of the listener's ready set the token of its entry in
-	// the listener's due heap (Server.due); zero while it is in the set.
+	// while it is out of the listener's ready set the place of its entry in
+	// the listener's due heap (Server.due), counted from one; zero while it
+	// is in the set.
 	server:                                                    ^Server,
-	due_token:                                                 u64,
+	due_at:                                                    int,
 	// The glitch budget (unproductive_frames): tokens left, when it was last
 	// refilled (transport_now), and whether it was filled.
 	unproductive_left:                                         int,
@@ -3158,7 +3159,6 @@ Server :: struct {
 	serving:     [dynamic]i32,
 	queued:      []bool,
 	due:         [dynamic]Server_Due,
-	due_tokens:  u64,
 	// Each connection's slot in peers by its serial (listener_mark).
 	by_serial:   map[u64]int,
 	// server_service's passes, and the connections they visited.
@@ -3166,12 +3166,12 @@ Server :: struct {
 	visits:      u64,
 }
 
-// When a connection out of the ready set is due again. Stale once its
-// connection entered the set or left the listener (Live.due_token differs).
+// When the connection in slot index, out of the ready set, is due again.
+// Each such connection has one entry, and knows where (Live.due_at): it is
+// taken out when the connection enters the set or leaves the listener.
 Server_Due :: struct {
 	at:    i64,
 	index: int,
-	token: u64,
 }
 
 // The Live an accepted connection belongs to. The listener stores the QUIC
@@ -3414,7 +3414,8 @@ server_received :: proc(user: rawptr, consumed: bool) {
 	s.hold = hold
 }
 
-// Puts the connection in its listener's ready set; its due entry goes stale.
+// Puts the connection in its listener's ready set, its due entry out of the
+// due heap.
 server_ready_enter :: proc(p: ^Live) {
 	s := p.server
 
@@ -3424,7 +3425,7 @@ server_ready_enter :: proc(p: ^Live) {
 
 	i := p.conn.index
 	assert(i >= 0 && i < len(s.peers))
-	p.due_token = 0
+	server_due_remove(s, p)
 
 	if !s.queued[i] {
 		s.queued[i] = true
@@ -3447,11 +3448,21 @@ server_ready_leave :: proc(s: ^Server, p: ^Live) {
 	server_due_push(s, p)
 }
 
-// The connection leaves its listener: out of the serial map. Its slot's
-// place in the ready queue, if it has one, is passed by when the slot is
-// empty, and its due entry goes stale with it.
+// The connection leaves its listener: out of the serial map and the due
+// heap. Its slot's place in the ready queue, if it has one, is passed by
+// when the slot is empty.
 server_ready_forget :: proc(s: ^Server, p: ^Live) {
 	delete_key(&s.by_serial, p.serial)
+
+	if s.scheduled {
+		server_due_remove(s, p)
+	}
+}
+
+when ODIN_TEST {
+	// Entries the due heap moved on this thread: tests bound a push's cost.
+	@(thread_local)
+	due_moves: int
 }
 
 // The connection in slot i is in the ready set: queued, or being serviced
@@ -3459,7 +3470,7 @@ server_ready_forget :: proc(s: ^Server, p: ^Live) {
 server_ready_has :: proc(s: ^Server, i: int) -> bool {
 	p := live_of(s.peers[i])
 
-	return s.scheduled && p != nil && (s.queued[i] || p.due_token == 0)
+	return s.scheduled && p != nil && (s.queued[i] || p.due_at == 0)
 }
 
 // Every connection enters the ready set: something that no datagram or
@@ -3474,27 +3485,36 @@ server_ready_all :: proc(s: ^Server) {
 }
 
 server_due_push :: proc(s: ^Server, p: ^Live) {
-	// Entries made stale by connections that came back into the set before
-	// they were due are dropped once they fill the heap: at most one entry
-	// per connection is current, so a compaction always leaves room.
-	if len(s.due) == server_due_bound(s.ln.table_size) {
-		server_due_compact(s)
-	}
-
-	s.due_tokens += 1
-	p.due_token = s.due_tokens
+	assert(p.due_at == 0, "a connection has one due entry")
 	// Reserved for the table's slots by server_grow.
 	assert(len(s.due) < cap(s.due), "the due heap grows with the table only")
-	append(&s.due, Server_Due{ at = p.next_due_us, index = p.conn.index, token = p.due_token })
+	append(&s.due, Server_Due{ at = p.next_due_us, index = p.conn.index })
+	p.due_at = len(s.due)
 	server_due_up(s, len(s.due) - 1)
 }
 
-// The entries the due heap holds at most for a table of size slots: two
-// for each. At most one entry per connection is current, so a compaction
-// at the bound leaves room for size more pushes, and its cost is spread
-// over them.
+// Takes the connection's entry out of the due heap, if it has one: the last
+// entry takes its place and moves up or down to where it belongs.
+server_due_remove :: proc(s: ^Server, p: ^Live) {
+	if p.due_at == 0 {
+		return
+	}
+
+	i := p.due_at - 1
+	p.due_at = 0
+	last := pop(&s.due)
+
+	if i < len(s.due) {
+		server_due_set(s, i, last)
+		server_due_up(s, i)
+		server_due_down(s, i)
+	}
+}
+
+// The entries the due heap holds at most for a table of size slots: one for
+// each connection out of the ready set.
 server_due_bound :: proc(size: int) -> int {
-	return 2 * size + 64
+	return size
 }
 
 // The bytes the connection table and the schedule that grows with it hold
@@ -3548,63 +3568,29 @@ server_serial_capacity :: proc(n: int) -> int {
 	return n * 4 / 3 + 2
 }
 
-// The due entry is its connection's current one.
-server_due_valid :: proc(s: ^Server, entry: Server_Due) -> bool {
-	p := live_of(s.peers[entry.index])
-
-	return p != nil && p.due_token == entry.token
-}
-
 // Moves every connection whose due time came back into the ready set.
 server_due_take :: proc(s: ^Server, now: i64) {
 	for len(s.due) > 0 && s.due[0].at <= now {
-		entry := server_due_pop(s)
-
-		if server_due_valid(s, entry) {
-			server_ready_enter(live_of(s.peers[entry.index]))
-		}
+		server_ready_enter(live_of(s.peers[s.due[0].index]))
 	}
 }
 
-// The earliest due time out of the ready set, dropping stale entries.
+// The earliest due time out of the ready set.
 server_due_earliest :: proc(s: ^Server) -> (at: i64, ok: bool) {
-	for len(s.due) > 0 {
-		if server_due_valid(s, s.due[0]) {
-			return s.due[0].at, true
-		}
-
-		_ = server_due_pop(s)
+	if len(s.due) == 0 {
+		return 0, false
 	}
 
-	return 0, false
+	return s.due[0].at, true
 }
 
-server_due_pop :: proc(s: ^Server) -> Server_Due {
-	top := s.due[0]
-	last := pop(&s.due)
+// Puts entry at place i of the due heap, and tells its connection.
+server_due_set :: proc(s: ^Server, i: int, entry: Server_Due) {
+	s.due[i] = entry
+	live_of(s.peers[entry.index]).due_at = i + 1
 
-	if len(s.due) > 0 {
-		s.due[0] = last
-		server_due_down(s, 0)
-	}
-
-	return top
-}
-
-server_due_compact :: proc(s: ^Server) {
-	kept := 0
-
-	for entry in s.due {
-		if server_due_valid(s, entry) {
-			s.due[kept] = entry
-			kept += 1
-		}
-	}
-
-	resize(&s.due, kept)
-
-	for i := kept / 2 - 1; i >= 0; i -= 1 {
-		server_due_down(s, i)
+	when ODIN_TEST {
+		due_moves += 1
 	}
 }
 
@@ -3618,7 +3604,9 @@ server_due_up :: proc(s: ^Server, at: int) {
 			break
 		}
 
-		s.due[parent], s.due[i] = s.due[i], s.due[parent]
+		child := s.due[i]
+		server_due_set(s, i, s.due[parent])
+		server_due_set(s, parent, child)
 		i = parent
 	}
 }
@@ -3634,7 +3622,9 @@ server_due_down :: proc(s: ^Server, at: int) {
 		if right < len(s.due) && s.due[right].at < s.due[least].at { least = right }
 		if least == i { break }
 
-		s.due[least], s.due[i] = s.due[i], s.due[least]
+		entry := s.due[i]
+		server_due_set(s, i, s.due[least])
+		server_due_set(s, least, entry)
 		i = least
 	}
 }
@@ -4211,7 +4201,7 @@ server_service :: proc(l: ^quic.Listener, complete: bool) {
 		s.visits += 1
 		server_service_one(s, i, now, complete)
 
-		if p := live_of(s.peers[i]); p != nil && p.due_token == 0 {
+		if p := live_of(s.peers[i]); p != nil && p.due_at == 0 {
 			server_ready_enter(p)
 		}
 	}
@@ -4321,7 +4311,7 @@ server_ready_check :: proc(s: ^Server, now: i64) {
 		}
 
 		assert(live_service_skips(p, now), "a connection with due work is out of the ready set")
-		assert(p.due_token != 0, "a connection out of the ready set has no due entry")
+		assert(p.due_at != 0, "a connection out of the ready set has no due entry")
 		// Its due time is no later than any of its timers, each read again:
 		// a timer its recorded time left out would never wake it. A
 		// wall-clock deadline read again may come a few microseconds earlier

@@ -1293,10 +1293,12 @@ h3_wake_marks_only_connections_with_requests :: proc(t: ^testing.T) {
 		p.conn.scid[0] = u8(i + 1)
 		p.server = s
 		p.serial = u64(100 + i)
-		p.due_token = 1
 		at := quic.listener_slot_take(&s.ln)
 		quic.listener_slot_fill(&s.ln, at, &p.conn)
 		s.by_serial[p.serial] = at
+		// Out of the ready set, due later.
+		p.next_due_us = max(i64)
+		http3.server_due_push(s, p)
 	}
 
 	defer for p in lives {

@@ -1517,3 +1517,49 @@ listener_pending_ends_when_the_connection_closed :: proc(t: ^testing.T) {
 	state.transport.fail_close_pending = false
 	testing.expect(t, !listener_pending(&listener), "a failed connection that sent its CONNECTION_CLOSE")
 }
+
+// A connection that leaves the ready set and comes back, again and again,
+// holds one entry in the due heap while out and none while in: the heap
+// never holds more entries than connections out of the set, and needs no
+// compaction. Before, each return left a stale entry, and a full heap
+// was compacted in one pass over all of it.
+@(test)
+h3_due_heap_holds_one_entry_per_waiting_connection :: proc(t: ^testing.T) {
+	s := new(Server)
+	defer free(s)
+	quic.listener_table_init(&s.ln)
+	defer quic.listener_table_destroy(&s.ln)
+	s.scheduled = true
+	s.ready = make([dynamic]i32)
+	s.serving = make([dynamic]i32)
+	s.due = make([dynamic]Server_Due)
+	s.by_serial = make(map[u64]int)
+	defer {
+		delete(s.ready)
+		delete(s.serving)
+		delete(s.queued)
+		delete(s.due)
+		delete(s.by_serial)
+	}
+	assert(server_grow(s, 16))
+	p := new(Live)
+	defer free(p)
+	p.conn.user = p
+	p.server = s
+	at := quic.listener_slot_take(&s.ln)
+	quic.listener_slot_fill(&s.ln, at, &p.conn)
+	defer quic.listener_slot_leave(&s.ln, at)
+
+	for round in 0 ..< 1000 {
+		p.next_due_us = i64(round)
+		server_ready_leave(s, p)
+
+		if !testing.expectf(t, len(s.due) == 1, "round %d: %d entries for one connection", round, len(s.due)) {
+			break
+		}
+
+		server_ready_enter(p)
+	}
+
+	testing.expect_value(t, len(s.due), 0)
+}

@@ -35,13 +35,16 @@ reset_test_release :: proc(user: rawptr, r: ^Server_Request) {
 reset_test_worker :: proc(s: ^Reset_Server) {
 	for !sync.atomic_load(&s.stop) {
 		if sync.atomic_load(&s.forget) && !sync.atomic_load(&s.forgotten) {
-			for &c in s.listener.peers {
+			// Each connection is let go as the listener lets one go: out of
+			// its schedule and its table, then closed.
+			for c, i in s.listener.peers {
 				p := live_of(c)
 
 				if p != nil {
+					server_ready_forget(&s.listener, p)
+					quic.listener_slot_leave(&s.listener.ln, i)
 					live_close(p)
 					free(p, s.listener.allocator)
-					c = nil
 				}
 			}
 

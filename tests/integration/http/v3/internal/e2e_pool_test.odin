@@ -739,16 +739,19 @@ listener_schedule_grows_with_the_table :: proc(t: ^testing.T) {
 		testing.expectf(t, error == nil, "slot %d: %v", i, error)
 	}
 
-	p := lives[0]
-
+	// Every connection out of the ready set and back, again and again: each
+	// keeps one entry, at its place.
 	for round in 0 ..< 3 * server_due_bound(s.ln.table_size) {
-		p.next_due_us = i64(round)
-		server_due_push(s, p)
-		found := false
-		for entry in s.due {
-			found = found || entry.token == p.due_token
+		p := lives[round % len(lives)]
+		p.next_due_us = i64((round * 7919) % 1000)
+
+		if p.due_at != 0 {
+			server_ready_enter(p)
 		}
-		if !testing.expectf(t, found, "push %d kept its entry", round) {
+
+		server_due_push(s, p)
+
+		if !testing.expectf(t, s.due[p.due_at - 1].index == p.conn.index, "push %d kept its entry", round) {
 			break
 		}
 	}
@@ -756,6 +759,8 @@ listener_schedule_grows_with_the_table :: proc(t: ^testing.T) {
 	for q in lives {
 		server_ready_enter(q)
 	}
+
+	testing.expect_value(t, len(s.due), 0)
 
 	testing.expect_value(t, gate.refused, 0)
 	gate.refuse = false
