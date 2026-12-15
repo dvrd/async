@@ -1,5 +1,6 @@
 package async
 
+import "base:runtime"
 import "core:mem"
 import "core:net"
 import "core:strings"
@@ -1243,10 +1244,11 @@ h3_due_again_sleeps_only_on_a_timer_left_due :: proc(t: ^testing.T) {
 }
 
 // h3_thread_buffers_release frees what the calling thread took for HTTP/3:
-// its datagram scratch and its UDP batch, which a thread not of core:thread
-// keeps until then.
+// its datagram scratch, its UDP batch and its handshake preview, which a
+// thread not of core:thread keeps until then.
 @(test)
 h3_thread_buffers_release_frees_the_scratch_and_the_batch :: proc(t: ^testing.T) {
+	http3.handshake_preview = make([]u8, 16, runtime.heap_allocator())
 	buffer := quic.scratch_take()
 	testing.expect(t, buffer != nil)
 	quic.scratch_give(buffer)
@@ -1259,6 +1261,7 @@ h3_thread_buffers_release_frees_the_scratch_and_the_batch :: proc(t: ^testing.T)
 	}
 
 	testing.expect(t, http3.udp_batch == nil)
+	testing.expect(t, http3.handshake_preview == nil)
 }
 
 // A wake marks the connections whose requests work on another thread may
