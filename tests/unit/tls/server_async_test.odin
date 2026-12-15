@@ -45,10 +45,12 @@ TCP_Test_Stream :: struct {
 	wait_error:                      net.Network_Error,
 	arrive_on_block:                 [dynamic]u8,
 	// The shim's empty hint (Server_Async_Try_Read.empty), and a connection
-	// whose pump the next try_read runs, as a callback inside a direct call
-	// could.
+	// the next try_read looks at from inside a direct call: whether it is
+	// claimed (_direct), and what a nested direct read of it gets.
 	empty_hint:                      bool,
-	pump_on_try:                     ^Server_Async_Conn,
+	nested_on_try:                   ^Server_Async_Conn,
+	nested_claimed:                  bool,
+	nested_outcome:                  Server_Async_Direct,
 	// The try_write shim: the most it takes a call (zero: all), whether it
 	// takes nothing, the error it fails with, and its calls.
 	try_write_max, try_writes:       int,
@@ -259,9 +261,11 @@ tcp_test_try_read :: proc(
 ) -> (int, Server_Async_Try_Read_Result, net.Network_Error) {
 	s := cast(^TCP_Test_Stream)user
 	s.try_calls += 1
-	if conn := s.pump_on_try; conn != nil {
-		s.pump_on_try = nil
-		server_async_pump(conn)
+	if conn := s.nested_on_try; conn != nil {
+		s.nested_on_try = nil
+		s.nested_claimed = conn._direct
+		nested: [8]u8
+		_, s.nested_outcome, _ = server_async_read_direct(conn, nested[:])
 	}
 	if s.input_at < len(s.input) {
 		n := min(len(dst), len(s.input) - s.input_at)
@@ -3223,11 +3227,12 @@ server_async_read_direct_falls_back :: proc(t: ^testing.T) {
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// A pump that runs inside a direct call (from one of the call's own
-// callbacks) touches nothing: it runs again after the call, and the call's
-// record and sequence numbers are intact.
+// A direct call claims the connection for its whole length: from inside it
+// (one of its own callbacks) the connection is claimed and a nested direct
+// read is refused, and the call's record and sequence numbers are intact.
+// A pump inside it is a broken contract: server_async_pump asserts.
 @(test)
-server_async_read_direct_holds_off_a_pump_inside_it :: proc(t: ^testing.T) {
+server_async_read_direct_claims_the_connection :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
 	defer certificate_destroy(store)
 	stream: TCP_Test_Stream
@@ -3238,19 +3243,58 @@ server_async_read_direct_holds_off_a_pump_inside_it :: proc(t: ^testing.T) {
 	s: Server_Async_Conn
 	peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store, config = tcp_test_try_config(&stream))
 	tcp_test_record(&stream, &peer, .Application_Data, transmute([]u8)string("first"))
-	stream.pump_on_try = &s
+	stream.nested_on_try = &s
+	stream.nested_outcome = .Done
 	buffer: [64]u8
 	n, outcome, _ := server_async_read_direct(&s, buffer[:])
 	testing.expect_value(t, outcome, Server_Async_Direct.Done)
 	testing.expect_value(t, string(buffer[:n]), "first")
-	testing.expect_value(t, s._stats.direct_deferred_pumps, 1)
-	testing.expect(t, s._queued, "the pump runs again after the call")
-	tcp_test_run(&stream)
-	testing.expect(t, !s._queued)
+	testing.expect(t, stream.nested_claimed, "the connection is claimed inside the call")
+	testing.expect_value(t, stream.nested_outcome, Server_Async_Direct.Fallback)
+	testing.expect(t, !s._direct, "the claim ends with the call")
 	tcp_test_record(&stream, &peer, .Application_Data, transmute([]u8)string("second"))
 	n, outcome, _ = server_async_read_direct(&s, buffer[:])
 	testing.expect_value(t, outcome, Server_Async_Direct.Done)
 	testing.expect_value(t, string(buffer[:n]), "second")
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+// A batch whose buffer the records source refuses is written as its first
+// record only: a short write, full, and the rest goes with the next call.
+@(test)
+server_async_write_direct_short_when_the_batch_is_refused :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	records := new(Records_Test)
+	defer free(records)
+	records.refuse_batch = true
+	config := tcp_test_try_config(&stream)
+	config.records = { take = records_test_take, give = records_test_give, user = records }
+	s: Server_Async_Conn
+	_, receiver, _ := tcp_test_establish(t, &s, &stream, &a, store, config = config)
+	at := len(stream.output)
+	big := make([]u8, 2 * MAX_PLAINTEXT_SIZE)
+	defer delete(big)
+	for &b, i in big {
+		b = u8(i * 7)
+	}
+	one := [1][]u8{ big }
+	n, outcome, _ := server_async_write_direct(&s, one[:])
+	testing.expect_value(t, outcome, Server_Async_Direct.Done)
+	testing.expect_value(t, n, MAX_PLAINTEXT_SIZE)
+	rest := [1][]u8{ big[n:] }
+	n, outcome, _ = server_async_write_direct(&s, rest[:])
+	testing.expect_value(t, outcome, Server_Async_Direct.Done)
+	testing.expect_value(t, n, MAX_PLAINTEXT_SIZE)
+	plain: [dynamic]u8
+	defer delete(plain)
+	testing.expect_value(t, tcp_test_open_all(t, &receiver, stream.output[:], at, &plain), 2)
+	testing.expect(t, bytes.equal(plain[:], big))
 	tcp_test_close(t, &s, &stream, &a)
 }
 

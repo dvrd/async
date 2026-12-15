@@ -160,6 +160,10 @@ Stream_TLS :: struct {
 	// The staging held is paid for by the standing charge
 	// (tls_record_take_standing).
 	staging_standing: bool,
+	// The last direct read found nothing (.Would_Block), so the socket was
+	// read until empty and a wait for its readiness cannot miss input
+	// (stream_tls_direct_wait).
+	direct_dry:       bool,
 	outgoing:         []u8,
 	outgoing_class:   int,
 	// Where outgoing comes from: a server's pool (accept_tls_begin_records),
@@ -293,6 +297,10 @@ stream_tls_direct_idle :: proc(s: ^Stream) -> bool {
 
 	e, tr := &b.executor, &b.transport
 
+	when ODIN_TEST {
+		assert(rt.is_current_task(e._task), "the direct path is the Stream's task's only")
+	}
+
 	return(
 		!b.abandoned &&
 		!b.aborted &&
@@ -373,12 +381,21 @@ stream_tls_write_direct :: proc(
 // waits for a readiness that already came. A wait that consumed the
 // socket's readiness may take what the bridge's next read would have waited
 // on: that read makes its recv (_read_parked).
+//
+// Only after the Stream's last direct read found nothing (direct_dry, which
+// stream_wait_progress checks): readiness that came before that read was
+// spent on it, so only an edge after it, which the wait reports, means more
+// input. A caller may wait for input without reading first; that wait takes
+// the asynchronous path, whose read arms the wait itself.
 stream_tls_direct_wait :: proc(s: ^Stream, deadline: Deadline) -> (Error, bool) {
 	t, b := s._tls, s._bridge
+	assert(t.direct_dry)
 
 	if tls_api.server_async_direct_pending(t.server) {
 		return {}, true
 	}
+
+	t.direct_dry = false
 
 	wake := deadline
 
@@ -486,6 +503,7 @@ stream_read :: proc(s: ^Stream, buffer: []u8, deadline: Deadline) -> (int, Error
 		   stream_tls_direct_idle(s) &&
 		   tls_api.server_async_direct_ready(t.server, false) {
 			n, outcome, e := tls_api.server_async_read_direct(t.server, buffer)
+			t.direct_dry = outcome == .Would_Block
 
 			switch outcome {
 			case .Done:
@@ -919,6 +937,7 @@ stream_wait_progress :: proc(
 			}
 
 			if !t.read_started &&
+			   t.direct_dry &&
 			   stream_tls_direct_idle(s) &&
 			   tls_api.server_async_direct_ready(t.server, false) {
 				if write && (!t.write_started || t.write_done) {

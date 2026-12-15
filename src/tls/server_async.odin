@@ -192,9 +192,8 @@ Server_Async_Stats :: struct {
 	read_records, written_records, received_key_updates, sent_key_updates: int,
 	// The writes submitted to the transport: a batch of records is one.
 	writes:                                                                int,
-	// Records read and written by direct calls, and pumps that ran during
-	// one and were put off until it returned (server_async_pump).
-	direct_reads, direct_writes, direct_deferred_pumps:                    int,
+	// Records read and written by direct calls.
+	direct_reads, direct_writes:                                           int,
 	engine: Server_Handshake_Stats, // Subset of owned bytes, not additional bytes.
 }
 
@@ -244,8 +243,8 @@ Server_Async_Conn :: struct {
 	_queued, _closing, _transport_closing, _transport_closed, _cleaned: bool,
 	// Set by abandon: nothing is scheduled, submitted or called back any more.
 	_abandoned:                                  bool,
-	// A direct read or write is running (server_async_read_direct): a pump
-	// that runs meanwhile touches nothing and runs again after it.
+	// A direct read or write is running (server_async_read_direct): no
+	// pump, and no other direct call, may run meanwhile.
 	_direct:                                     bool,
 	_notify_allowed, _notify_sent, _peer_closed: bool,
 	_fatal_alert_allowed, _fatal_alert_sent:     bool,
@@ -974,14 +973,10 @@ server_async_pump :: proc(data: rawptr) {
 		return
 	}
 
-	if s._direct {
-		// Only a callback of the direct call itself can run a pump now (the
-		// connection's task runs one callback at a time): it waits for the
-		// call to end, which leaves the connection consistent.
-		s._stats.direct_deferred_pumps += 1
-		server_async_queue(s)
-		return
-	}
+	// Only a callback of a direct call could run a pump during one (the
+	// connection's task runs one callback at a time), and none does: the
+	// transport's try_read and try_write never drive the connection.
+	assert(!s._direct, "a pump ran inside a direct call")
 
 	if s._tx_done {
 		s._tx_done = false
@@ -2529,7 +2524,8 @@ server_async_read_direct :: proc(
 // records and writes them to the transport at once (Server_Async_Try_Write),
 // without an operation, when that is all of it: less than one record, or
 // whole records up to SERVER_ASYNC_BATCH_RECORDS (one batch). A write with
-// more, or with a part record past whole ones, falls back. Returns the
+// more, or with a part record past whole ones, falls back. When the batch's
+// buffer is refused it takes the first record only: a short write. Returns the
 // plaintext taken. The records go to _tx_wire, taken as an asynchronous
 // write's are and charged alike, and
 // what the transport does not take now stays there as the connection's
@@ -2593,7 +2589,10 @@ server_async_write_direct :: proc(
 	}
 
 	if records > 1 && !server_async_record_try(s, &s._tx_wire, size) {
-		// No room for a batch: one record, as a write always could.
+		// No room for a batch (max_owned_bytes, the records source's scope):
+		// the write's first record only, a short write the caller completes
+		// with its next call, as an asynchronous write falls back to one
+		// record. The record is full, so records stay full.
 		count, records, size = MAX_PLAINTEXT_SIZE, 1, SERVER_ASYNC_RECORD_BYTES
 	}
 

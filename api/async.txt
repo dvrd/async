@@ -2810,6 +2810,7 @@ internal	Stream_TLS.staging	field	[]u8
 internal	Stream_TLS.staging_class	field	int
 internal	Stream_TLS.staging_lazy	field	bool
 internal	Stream_TLS.staging_standing	field	bool
+internal	Stream_TLS.direct_dry	field	bool
 internal	Stream_TLS.outgoing	field	[]u8
 internal	Stream_TLS.outgoing_class	field	int
 internal	Stream_TLS.records	field	TLS_Records
