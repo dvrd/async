@@ -100,6 +100,8 @@ audit_catches_inconsistent_counters :: proc(t: ^testing.T) {
 	h.m.peak_packets = 1
 	testing.expect(t, !recovery_audit(&h.m), "no active packet backs the count")
 	h.ip[0].active = true
+	testing.expect(t, !recovery_audit(&h.m), "the packet is not in the order")
+	order_injected(&h.m, 0)
 	testing.expect(t, recovery_audit(&h.m))
 	h.m.bytes_in_flight = -1
 	testing.expect(t, !recovery_audit(&h.m))
@@ -239,6 +241,8 @@ reject_early_packets_retires_only_application_packets :: proc(t: ^testing.T) {
 	m := &h.m
 	h.ip[0] = {active = true, number = 0, in_flight = true, ack_eliciting = true, sent_bytes = 100, stream_slot = -1}
 	h.ap[0] = {active = true, number = 0, in_flight = true, ack_eliciting = true, sent_bytes = 200, stream_slot = -1}
+	order_injected(m, 0)
+	order_injected(m, 2)
 	m.live_packets = 2
 	m.peak_packets = 2
 	m.bytes_in_flight = 300

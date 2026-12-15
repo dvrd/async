@@ -33,6 +33,7 @@ K_INITIAL_WINDOW_PACKETS :: 10
 K_MINIMUM_WINDOW_PACKETS :: 2
 K_INITIAL_WINDOW_BYTE_CAP :: 14720
 K_MAX_PACKETS_PER_SPACE :: 64
+#assert(K_MAX_PACKETS_PER_SPACE <= 1 << 8)
 K_MAX_STREAMS :: CONNECTION_STREAMS
 // The largest UDP payload (RFC 9000 section 18.2, max_udp_payload_size): the
 // most a datagram may carry, sent or received. Path MTU discovery (pmtu.odin)
@@ -176,6 +177,12 @@ Recovery :: struct {
 	// The peer's ack_delay_exponent, which scales the ACK Delay it sends.
 	peer_ack_delay_exponent:  u64,
 	packets:                  [3][]Recovery_Packet,
+	// The slots of each space's packets held, by number: recovery_emit
+	// appends, since every packet is numbered after the last, and
+	// retire_packet removes. An ACK range finds its packets by search, not by
+	// a scan of the table (Packet_Walk).
+	order_slot:               [3][K_MAX_PACKETS_PER_SPACE]u8,
+	order_n:                  [3]int,
 	streams:                  []Recovery_Stream,
 	// Each active stream's slot in streams by id (find_stream).
 	stream_index:             Id_Index,
@@ -486,7 +493,7 @@ recovery_audit :: proc(m: ^Recovery) -> bool {
 	live, retained, streams := 0, 0, 0
 
 	for space in 0 ..< 3 {
-		if len(m.packets[space]) > K_MAX_PACKETS_PER_SPACE {
+		if len(m.packets[space]) > K_MAX_PACKETS_PER_SPACE || !packet_order_valid(m, space) {
 			return false
 		}
 

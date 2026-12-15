@@ -1,6 +1,36 @@
 package quic
 
+import "core:math/rand"
 import "core:testing"
+
+// Puts the packets a test wrote into a space's table, rather than sent with
+// recovery_emit, into the space's order, by number.
+order_injected :: proc(m: ^Recovery, space: int) {
+	m.order_n[space] = 0
+
+	for {
+		next := -1
+
+		for p, i in m.packets[space] {
+			if !p.active {
+				continue
+			}
+
+			n := m.order_n[space]
+			above := n == 0 || p.number > packet_order_number(m, space, n - 1)
+
+			if above && (next < 0 || p.number < m.packets[space][next].number) {
+				next = i
+			}
+		}
+
+		if next < 0 {
+			return
+		}
+
+		packet_order_add(m, space, next)
+	}
+}
 
 @(test)
 amplification_budget_is_three_times_received :: proc(t: ^testing.T) {
@@ -152,6 +182,7 @@ pto_frees_a_slot_for_its_probe_only_when_the_space_is_full :: proc(t: ^testing.T
 			// Out of order in the table: the oldest is not the first slot.
 			m.packets[2][i] = {active = true, ack_eliciting = true, in_flight = true, number = u64(20 - i), sent_bytes = 1200, path = m.path, path_epoch = m.path_epoch, stream_slot = -1}
 		}
+		order_injected(m, 2)
 		m.spaces[2].ack_eliciting_flight = n
 		m.spaces[2].last_ack_eliciting_at = 0
 		m.bytes_in_flight = n * 1200
@@ -189,6 +220,7 @@ anti_deadlock_timer_runs_from_the_event_that_armed_it :: proc(t: ^testing.T) {
 	unit_boot(t, &h, .Client)
 	m := &h.m
 	h.ip[0] = {active = true, in_flight = true, ack_eliciting = true, sent_at = 0, sent_bytes = 1200, stream_slot = -1}
+	order_injected(m, 0)
 	m.live_packets = 1
 	m.peak_packets = 1
 	m.bytes_in_flight = 1200
@@ -420,6 +452,7 @@ discard_space_retires_packets_and_is_idempotent :: proc(t: ^testing.T) {
 	m := &h.m
 	testing.expect_value(t, recovery_discard_space(m, .Application), Recovery_Error.Invalid_Input)
 	h.ip[0] = {active = true, in_flight = true, ack_eliciting = true, sent_bytes = 1200, stream_slot = -1}
+	order_injected(m, 0)
 	m.live_packets = 1
 	m.peak_packets = 1
 	m.bytes_in_flight = 1200
@@ -455,6 +488,7 @@ reject_zero_rtt_retires_only_zero_rtt_packets :: proc(t: ^testing.T) {
 	m := &h.m
 	h.ap[0] = {active = true, zero_rtt = true, in_flight = true, sent_bytes = 100, stream_slot = -1}
 	h.ap[1] = {active = true, number = 1, in_flight = true, sent_bytes = 100, stream_slot = -1}
+	order_injected(m, 2)
 	m.live_packets = 2
 	m.peak_packets = 2
 	m.bytes_in_flight = 200
@@ -541,6 +575,7 @@ ack_frame_takes_one_rtt_sample_from_its_largest_packet :: proc(t: ^testing.T) {
 				h.m.spaces[0].ack_eliciting_flight += 1
 			}
 		}
+		order_injected(&h.m, 0)
 		h.m.live_packets = 5
 		h.m.bytes_in_flight = 500
 		h.m.spaces[0].next_send = 5
@@ -571,6 +606,7 @@ ack_frame_takes_one_rtt_sample_from_its_largest_packet :: proc(t: ^testing.T) {
 	again: Unit_Hold
 	boot(t, &again, true)
 	again.ip[4] = {stream_slot = -1}
+	order_injected(&again.m, 0)
 	again.m.live_packets = 4
 	again.m.bytes_in_flight = 400
 	again.m.spaces[0].ack_eliciting_flight -= 1
@@ -591,6 +627,13 @@ ack_frame_takes_one_rtt_sample_from_its_largest_packet :: proc(t: ^testing.T) {
 	bad := [][2]u64{{4, 3}}
 	_, err = recovery_acknowledge_ranges(&again.m, 400, .Initial, bad, 0, false, 0, nil)
 	testing.expect_value(t, err, Recovery_Error.Invalid_Input)
+	// The ranges come as a frame lists them: descending and disjoint.
+	rising := [][2]u64{{0, 1}, {3, 4}}
+	_, err = recovery_acknowledge_ranges(&again.m, 400, .Initial, rising, 0, false, 0, nil)
+	testing.expect_value(t, err, Recovery_Error.Invalid_Input)
+	overlapping := [][2]u64{{3, 4}, {1, 3}}
+	_, err = recovery_acknowledge_ranges(&again.m, 400, .Initial, overlapping, 0, false, 0, nil)
+	testing.expect_value(t, err, Recovery_Error.Invalid_Input)
 }
 
 // RFC 9002 section 6.2.1 resets the PTO backoff when an acknowledgment is
@@ -604,6 +647,7 @@ stale_ack_does_not_reset_pto_backoff :: proc(t: ^testing.T) {
 	m := &h.m
 	m.handshake_confirmed = true
 	h.ip[1] = {active = true, number = 1, in_flight = true, ack_eliciting = true, sent_at = 10, sent_bytes = 100, stream_slot = -1}
+	order_injected(m, 0)
 	m.live_packets = 1
 	m.bytes_in_flight = 100
 	m.spaces[0].ack_eliciting_flight = 1
@@ -666,6 +710,7 @@ persistent_boot :: proc(t: ^testing.T, h: ^Unit_Hold) {
 			stream_slot   = -1,
 		}
 	}
+	order_injected(m, 2)
 	m.live_packets = 8
 	m.bytes_in_flight = 8 * 1200
 	m.spaces[2].ack_eliciting_flight = 8
@@ -1064,4 +1109,57 @@ mtu_probe_waits_for_room_and_a_full_bucket :: proc(t: ^testing.T) {
 	// A window without room for the probe holds it.
 	m.bytes_in_flight = m.congestion_window - 29999
 	testing.expect(t, !recovery_mtu_probe_ready(m, 1000 + 10 * MICROS, 30000))
+}
+
+// A space's order holds exactly the packets the model holds, by number,
+// through random sends, acknowledgments, losses and probes.
+@(test)
+packet_order_holds_every_packet_held_by_number :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	testing.expect_value(t, recovery_confirm_handshake(m), Recovery_Error.None)
+	state := rand.create(20261215)
+	context.random_generator = rand.default_random_generator(&state)
+	dst: [K_MIN_INITIAL_DATAGRAM]u8
+	now: i64 = 0
+	full, acked := 0, 0
+
+	for _ in 0 ..< 20000 {
+		now += 10
+
+		switch rand.int_max(4) {
+		case 0, 1:
+			_, e := recovery_emit(m, now, dst[:], {space = .Application, ping = true, probe = true})
+			testing.expect(t, e == .None || e == .Capacity)
+			full += 1 if e == .Capacity else 0
+		case 2:
+			sent := m.spaces[2].next_send
+			if sent == 0 {
+				continue
+			}
+
+			top := u64(rand.int_max(int(sent)))
+			low := top - min(top, u64(rand.int_max(3)))
+			ranges := [][2]u64{{low, top}}
+			live := m.live_packets
+			_, e := recovery_acknowledge_ranges(m, now, .Application, ranges, 0, false, 0, nil)
+			testing.expect_value(t, e, Recovery_Error.None)
+			acked += 1 if m.live_packets < live else 0
+		case 3:
+			timer := recovery_loss_detection_timer(m, now)
+			if timer.armed && now >= timer.at {
+				_, _, e := recovery_on_timeout(m, now, nil)
+				testing.expect_value(t, e, Recovery_Error.None)
+			}
+		}
+
+		if !packet_order_valid(m, 2) {
+			testing.expectf(t, false, "%d packets held, order of %d", m.live_packets, m.order_n[2])
+			return
+		}
+	}
+
+	testing.expect(t, full > 0 && acked > 0)
+	testing.expect(t, recovery_audit(m))
 }

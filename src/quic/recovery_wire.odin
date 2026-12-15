@@ -515,6 +515,7 @@ recovery_emit :: proc(
 			p.stream_bytes = req.stream_len
 		}
 
+		packet_order_add(m, int(req.space), packet_index)
 		m.live_packets += 1
 		m.bytes_in_flight += target
 		m.pacer_tokens = max(m.pacer_tokens - target, 0)

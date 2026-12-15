@@ -164,6 +164,7 @@ emit_waits_for_the_pacer_but_not_probes_or_close :: proc(t: ^testing.T) {
 	h.ip[0].active = false
 	h.ip[1].active = false
 	h.ip[2].active = false
+	order_injected(m, 0)
 	m.live_packets -= 3
 	_, err := recovery_emit(m, 50, buf[:], {space = .Initial, ping = true, more_data = true})
 	testing.expect_value(t, err, Recovery_Error.None)
@@ -183,6 +184,7 @@ emit_waits_for_the_pacer_but_not_probes_or_close :: proc(t: ^testing.T) {
 	testing.expect(t, perr == .None && n == 1200)
 	// One millisecond later the held packet may go.
 	h.ip[3].active = false
+	order_injected(m, 0)
 	m.live_packets -= 1
 	n, perr = recovery_emit(m, 51, buf[:], {space = .Initial, ping = true, more_data = true})
 	testing.expect(t, perr == .None && n == 1200)

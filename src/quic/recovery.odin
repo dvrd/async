@@ -252,6 +252,8 @@ loss_delay :: proc(m: ^Recovery) -> i64 {
 
 retire_packet :: proc(m: ^Recovery, space, index: int) -> Recovery_Packet {
 	p := &m.packets[space][index]
+	assert(p.active)
+	packet_order_remove(m, space, index)
 	copy := p^
 
 	if p.in_flight && p.path_epoch == m.path_epoch && p.path == m.path {
@@ -274,6 +276,126 @@ retire_packet :: proc(m: ^Recovery, space, index: int) -> Recovery_Packet {
 	p^ = {}
 	p.stream_slot = -1
 	return copy
+}
+
+// Adds the packet in slot to the end of its space's order: every packet is
+// numbered after the last (recovery_emit), so the order stays sorted.
+packet_order_add :: proc(m: ^Recovery, space, slot: int) {
+	n := m.order_n[space]
+	assert(slot >= 0 && slot < len(m.packets[space]) && m.packets[space][slot].active)
+	assert(n < len(m.packets[space]), "the order holds a packet no longer held")
+	assert(
+		n == 0 || packet_order_number(m, space, n - 1) < m.packets[space][slot].number,
+		"a packet numbered out of order",
+	)
+	m.order_slot[space][n] = u8(slot)
+	m.order_n[space] = n + 1
+}
+
+// Takes the packet in slot, which is being retired, out of its space's
+// order: a search, then the slots after it move down one.
+packet_order_remove :: proc(m: ^Recovery, space, slot: int) {
+	n := m.order_n[space]
+	k := packet_order_search(m, space, 0, m.packets[space][slot].number)
+	assert(k < n && int(m.order_slot[space][k]) == slot, "a packet held is not in the order")
+	copy(m.order_slot[space][k:n - 1], m.order_slot[space][k + 1:n])
+	m.order_n[space] = n - 1
+}
+
+// The number of the packet at entry k of a space's order.
+packet_order_number :: proc(m: ^Recovery, space, k: int) -> u64 {
+	return m.packets[space][m.order_slot[space][k]].number
+}
+
+// The first entry of a space's order from at on whose number is at least
+// number, or order_n.
+packet_order_search :: proc(m: ^Recovery, space, at: int, number: u64) -> int {
+	assert(at >= 0 && at <= m.order_n[space])
+	lo, hi := at, m.order_n[space]
+
+	for lo < hi {
+		ack_step()
+		mid := lo + (hi - lo) / 2
+
+		if packet_order_number(m, space, mid) < number {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+
+	assert(lo == m.order_n[space] || packet_order_number(m, space, lo) >= number)
+	return lo
+}
+
+// Whether a space's order holds exactly the packets held, by number.
+packet_order_valid :: proc(m: ^Recovery, space: int) -> bool {
+	held := 0
+
+	for p in m.packets[space] {
+		held += 1 if p.active else 0
+	}
+
+	ok := m.order_n[space] == held
+
+	for k in 0 ..< m.order_n[space] {
+		ok = ok && m.packets[space][m.order_slot[space][k]].active
+		if k > 0 {
+			ok = ok && packet_order_number(m, space, k - 1) < packet_order_number(m, space, k)
+		}
+	}
+
+	return ok
+}
+
+// Walks the packets of a space that an ACK frame's ranges acknowledge,
+// lowest number first. The ranges are descending and disjoint, as the frame
+// lists them, so they are taken from the lowest up and each one's packets are
+// found in the space's order by a search from where the last range ended: the
+// work is a search per range and a step per packet acknowledged, however the
+// peer splits its ranges. The walk reads the order: a caller retires the
+// packets it found after the walk.
+Packet_Walk :: struct {
+	space:  int,
+	ranges: [][2]u64,
+	// The next range to search, counted down from the lowest, the last.
+	next:   int,
+	at:     int,
+	// The top of the range being walked, while open.
+	high:   u64,
+	open:   bool,
+}
+
+packet_walk_start :: proc(space: int, ranges: [][2]u64) -> Packet_Walk {
+	return { space = space, ranges = ranges, next = len(ranges) - 1 }
+}
+
+// The slot of the next packet held that the walk's ranges acknowledge,
+// lowest number first.
+packet_walk_next :: proc(m: ^Recovery, w: ^Packet_Walk) -> (slot: int, ok: bool) {
+	for {
+		if !w.open {
+			if w.next < 0 {
+				return -1, false
+			}
+
+			r := w.ranges[w.next]
+			assert(r[0] <= r[1])
+			assert(w.next == len(w.ranges) - 1 || r[0] > w.ranges[w.next + 1][1])
+			w.at = packet_order_search(m, w.space, w.at, r[0])
+			w.high = r[1]
+			w.open = true
+			w.next -= 1
+		}
+
+		if w.at < m.order_n[w.space] && packet_order_number(m, w.space, w.at) <= w.high {
+			ack_step()
+			w.at += 1
+			return int(m.order_slot[w.space][w.at - 1]), true
+		}
+
+		w.open = false
+	}
 }
 
 update_rtt :: proc(m: ^Recovery, now, ack_delay: i64, sent_at: i64) {
@@ -441,12 +563,14 @@ recovery_acknowledge_ranges :: proc(
 
 	largest := ranges[0][1]
 
-	for r in ranges {
+	for r, i in ranges {
 		if r[1] < r[0] {
 			return 0, .Invalid_Input
 		}
 
-		largest = max(largest, r[1])
+		if i > 0 && r[1] >= ranges[i - 1][0] {
+			return 0, .Invalid_Input
+		}
 	}
 
 	si := int(space)
@@ -479,24 +603,28 @@ recovery_acknowledge_ranges :: proc(
 		on_ecn_congestion(m, now, si, largest)
 	}
 
+	when ODIN_TEST {
+		expected := acked_by_scan(m, si, ranges)
+	}
+
+	// Found lowest number first, so acked is in number order, then retired.
 	acked: [K_MAX_PACKETS_PER_SPACE]Recovery_Packet
+	slots: [K_MAX_PACKETS_PER_SPACE]u8
 	acked_n := 0
+	walk := packet_walk_start(si, ranges)
 
-	for p, i in m.packets[si] {
-		ack_step()
-		if !p.active {
-			continue
-		}
+	for slot in packet_walk_next(m, &walk) {
+		assert(acked_n < len(acked))
+		slots[acked_n] = u8(slot)
+		acked_n += 1
+	}
 
-		for r in ranges {
-			ack_step()
-			if p.number >= r[0] && p.number <= r[1] {
-				acked[acked_n] = p
-				acked_n += 1
-				retire_packet(m, si, i)
-				break
-			}
-		}
+	for i in 0 ..< acked_n {
+		acked[i] = retire_packet(m, si, int(slots[i]))
+	}
+
+	when ODIN_TEST {
+		assert(acked_n == expected, "the order missed an acknowledged packet")
 	}
 
 	if acked_n == 0 {
@@ -506,35 +634,13 @@ recovery_acknowledge_ranges :: proc(
 		return detect_lost(m, now, si, lost_out)
 	}
 
-	for &p in m.packets[si] {
-		ack_step()
-		if !p.active {
-			continue
-		}
-
-		for i in 0 ..< acked_n {
-			ack_step()
-			a := acked[i]
-
-			if a.number > p.number && (!p.acked_after || a.sent_at < p.acked_after_at) {
-				p.acked_after = true
-				p.acked_after_at = a.sent_at
-			}
-		}
-	}
-
-	largest_i := 0
+	note_acked_after(m, si, acked[:acked_n])
+	largest_i := acked_n - 1
 	eliciting := false
 
 	for i in 0 ..< acked_n {
 		ack_step()
-		if acked[i].number >= acked[largest_i].number {
-			largest_i = i
-		}
-
-		if acked[i].ack_eliciting {
-			eliciting = true
-		}
+		eliciting ||= acked[i].ack_eliciting
 	}
 
 	if eliciting &&
@@ -570,6 +676,76 @@ recovery_acknowledge_ranges :: proc(
 
 	rearm_timer(m)
 	return lost_n, .None
+}
+
+// Marks each packet still held that is numbered below one of acked, which
+// is in number order and retired, as acknowledged after, at the earliest
+// send time of the acknowledged packets above it (Recovery_Packet.acked_after).
+// The earliest from each acknowledged packet up is taken from the top down,
+// then the packets below the largest acknowledged are walked in number
+// order: a step per acknowledged packet and per packet held below the largest.
+note_acked_after :: proc(m: ^Recovery, space: int, acked: []Recovery_Packet) {
+	earliest: [K_MAX_PACKETS_PER_SPACE]i64
+	n := len(acked)
+	assert(n > 0 && n <= len(earliest))
+	earliest[n - 1] = acked[n - 1].sent_at
+
+	for i := n - 2; i >= 0; i -= 1 {
+		ack_step()
+		assert(acked[i].number < acked[i + 1].number)
+		earliest[i] = min(acked[i].sent_at, earliest[i + 1])
+	}
+
+	top := acked[n - 1].number
+	j := 0
+
+	for k in 0 ..< m.order_n[space] {
+		number := packet_order_number(m, space, k)
+
+		if number >= top {
+			break
+		}
+
+		ack_step()
+		for acked[j].number < number {
+			j += 1
+		}
+
+		p := &m.packets[space][m.order_slot[space][k]]
+
+		if !p.acked_after || earliest[j] < p.acked_after_at {
+			p.acked_after = true
+			p.acked_after_at = earliest[j]
+		}
+	}
+
+	when ODIN_TEST {
+		for p in m.packets[space] {
+			for a in acked {
+				if p.active && a.number > p.number {
+					assert(p.acked_after && p.acked_after_at <= a.sent_at)
+				}
+			}
+		}
+	}
+}
+
+when ODIN_TEST {
+	// The packets of a space that ranges acknowledge, found by the scan of
+	// every packet against every range that Packet_Walk replaced.
+	acked_by_scan :: proc(m: ^Recovery, space: int, ranges: [][2]u64) -> int {
+		count := 0
+
+		for p in m.packets[space] {
+			for r in ranges {
+				if p.active && p.number >= r[0] && p.number <= r[1] {
+					count += 1
+				}
+			}
+		}
+
+		return count
+	}
 }
 
 recovery_on_timeout :: proc(
@@ -658,6 +834,7 @@ recovery_discard_space :: proc(m: ^Recovery, space: Space) -> Recovery_Error {
 		}
 	}
 
+	assert(m.order_n[si] == 0)
 	sp.discarded = true
 	sp.has_loss_at = false
 	sp.ack_eliciting_flight = 0
@@ -1196,6 +1373,8 @@ release_all :: proc(m: ^Recovery) {
 			p = {}
 			p.stream_slot = -1
 		}
+
+		m.order_n[space] = 0
 
 		m.spaces[space].ack_eliciting_flight = 0
 		m.spaces[space].has_loss_at = false
