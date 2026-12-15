@@ -1558,7 +1558,7 @@ acknowledgment_work_is_bounded_under_fragmented_ranges :: proc(t: ^testing.T) {
 	mem.tracking_allocator_init(&tracker, context.allocator)
 	defer mem.tracking_allocator_destroy(&tracker)
 	before := c.tx_used
-	journal_ack_steps = 0
+	ack_steps = 0
 	{
 		context.allocator = mem.tracking_allocator(&tracker)
 		acknowledge_tx(c, parsed)
@@ -1566,8 +1566,8 @@ acknowledgment_work_is_bounded_under_fragmented_ranges :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, before - c.tx_used, len(parsed.ack_ranges))
 	searches := len(parsed.ack_ranges) * (int(bits.log2(uint(TX_ORDER))) + 1)
-	log.infof("an ACK of %d ranges took %d steps", len(parsed.ack_ranges), journal_ack_steps)
-	testing.expectf(t, journal_ack_steps <= TX_ORDER + searches, "%d steps", journal_ack_steps)
+	log.infof("an ACK of %d ranges took %d steps", len(parsed.ack_ranges), ack_steps)
+	testing.expectf(t, ack_steps <= TX_ORDER + searches, "%d steps", ack_steps)
 	testing.expect_value(t, tracker.total_allocation_count, 0)
 }
 
@@ -1587,11 +1587,11 @@ acknowledgment_of_one_range_walks_only_its_entries :: proc(t: ^testing.T) {
 		ack = true,
 	}
 	ack_range_add(&parsed, 100, 109)
-	journal_ack_steps = 0
+	ack_steps = 0
 	acknowledge_tx(c, parsed)
 	testing.expect_value(t, c.tx_used, TX_FRAMES - 10)
 	search := int(bits.log2(uint(TX_ORDER))) + 1
-	testing.expectf(t, journal_ack_steps <= search + 10, "%d steps", journal_ack_steps)
+	testing.expectf(t, ack_steps <= search + 10, "%d steps", ack_steps)
 
 	for k in 0 ..< TX_FRAMES {
 		testing.expect_value(t, c.tx[k].active, k < 100 || k >= 110)

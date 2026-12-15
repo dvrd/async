@@ -1,5 +1,7 @@
 package quic
 
+import "core:log"
+import "core:mem"
 import "core:testing"
 
 // A stream of the peer past the advertised MAX_STREAMS closes the connection
@@ -1056,4 +1058,108 @@ reset_terminal_clears_the_journal_and_its_order :: proc(t: ^testing.T) {
 	// A number below the ones recorded before is in order again.
 	testing.expect(t, record_tx(c, {pn = 0, done = true}))
 	testing.expect(t, c.tx_order_n == 1 && journal_order_live(c, 0))
+}
+
+// A connection whose tables of sent 1-RTT packets are full: CONNECTION_PACKETS
+// packets in the recovery model, numbered three apart, each with
+// PACKET_STREAM_FRAMES journal entries, a post-handshake CRYPTO entry and,
+// for the first ones, a connection ID control frame in flight.
+ack_work_fixture :: proc(t: ^testing.T, c: ^Connection) {
+	testing.expect_value(
+		t,
+		recovery_init(
+			&c.model,
+			.Server,
+			[]u8{1},
+			[]u8{2},
+			c.initial_pkts[:],
+			c.handshake_pkts[:],
+			c.app_pkts[:],
+			c.model_streams[:],
+			1200,
+		),
+		Recovery_Error.None,
+	)
+	testing.expect_value(t, recovery_discard_space(&c.model, .Initial), Recovery_Error.None)
+	testing.expect_value(t, recovery_confirm_handshake(&c.model), Recovery_Error.None)
+	c.model.address_validated = true
+	c.initialized = true
+	c.migration.enabled = true
+	crypto_bytes: [CONNECTION_PACKETS]u8
+	testing.expect_value(t, queue_post_handshake(c, crypto_bytes[:]), Connection_Error.None)
+	c.post_handshake.send_off = CONNECTION_PACKETS
+	sp := &c.model.spaces[int(Space.Application)]
+	dst: [K_MIN_INITIAL_DATAGRAM]u8
+
+	for i in 0 ..< CONNECTION_PACKETS {
+		pn := 3 * u64(i)
+		sp.next_send = pn
+		_, e := recovery_emit(
+			&c.model,
+			1000 + i64(i),
+			dst[:],
+			{space = .Application, ping = true, probe = true},
+		)
+		testing.expect_value(t, e, Recovery_Error.None)
+
+		for _ in 0 ..< PACKET_STREAM_FRAMES {
+			testing.expect(t, record_tx(c, {pn = pn, done = true}))
+		}
+
+		c.post_handshake.packets[i] = {active = true, pn = pn, offset = u64(i), n = 1}
+		if i < len(c.migration.local) {
+			c.migration.local[i] = {used = true, in_flight = true, pn = pn}
+		}
+
+		if i < len(c.migration.retire) {
+			c.migration.retire[i] = {used = true, in_flight = true, pn = pn}
+		}
+	}
+
+	sp.next_send = 3 * CONNECTION_PACKETS + 2
+	testing.expect_value(t, c.model.live_packets, CONNECTION_PACKETS)
+	testing.expect_value(t, c.tx_used, len(c.tx))
+}
+
+// The peer chooses an ACK's ranges. However it splits them, taking an ACK
+// costs a search per range and a step per packet or entry it acknowledges or
+// shows lost, in every table that holds sent packets, and takes no memory:
+// here an ACK of the largest number of ranges, every other one acknowledging
+// one of the packets and the others none, over full tables; the packets
+// between are declared lost.
+@(test)
+ack_work_is_bounded_under_fragmented_ranges :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	ack_work_fixture(t, c)
+	parsed := Parsed {
+		ack = true,
+	}
+
+	for k in 0 ..< u64(len(parsed.ack_ranges)) {
+		pn := 3 * k + (0 if k % 2 == 1 else 1)
+		ack_range_add(&parsed, pn, pn)
+		parsed.ack_largest = pn
+	}
+
+	testing.expect_value(t, parsed.ack_n, len(parsed.ack_ranges))
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker, context.allocator)
+	defer mem.tracking_allocator_destroy(&tracker)
+	ack_steps = 0
+	{
+		context.allocator = mem.tracking_allocator(&tracker)
+		e := take_ack(c, 1_000_000, .One_RTT, .Application, &parsed)
+		testing.expect_value(t, e, Connection_Error.None)
+	}
+
+	log.infof("an ACK of %d ranges took %d steps", len(parsed.ack_ranges), ack_steps)
+	testing.expect_value(t, tracker.total_allocation_count, 0)
+	// Half the packets acknowledged, the other half lost.
+	testing.expect_value(t, c.model.live_packets, 0)
+	testing.expect_value(t, c.tx_used, 0)
+
+	for sent in c.post_handshake.packets {
+		testing.expect(t, !sent.active)
+	}
 }

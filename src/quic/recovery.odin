@@ -344,6 +344,7 @@ detect_lost :: proc(
 	count := 0
 
 	for p, i in m.packets[space] {
+		ack_step()
 		if !p.active || p.number > sp.largest_acked {
 			continue
 		}
@@ -482,11 +483,13 @@ recovery_acknowledge_ranges :: proc(
 	acked_n := 0
 
 	for p, i in m.packets[si] {
+		ack_step()
 		if !p.active {
 			continue
 		}
 
 		for r in ranges {
+			ack_step()
 			if p.number >= r[0] && p.number <= r[1] {
 				acked[acked_n] = p
 				acked_n += 1
@@ -504,11 +507,13 @@ recovery_acknowledge_ranges :: proc(
 	}
 
 	for &p in m.packets[si] {
+		ack_step()
 		if !p.active {
 			continue
 		}
 
 		for i in 0 ..< acked_n {
+			ack_step()
 			a := acked[i]
 
 			if a.number > p.number && (!p.acked_after || a.sent_at < p.acked_after_at) {
@@ -522,6 +527,7 @@ recovery_acknowledge_ranges :: proc(
 	eliciting := false
 
 	for i in 0 ..< acked_n {
+		ack_step()
 		if acked[i].number >= acked[largest_i].number {
 			largest_i = i
 		}
@@ -544,6 +550,7 @@ recovery_acknowledge_ranges :: proc(
 	}
 
 	for i in 0 ..< acked_n {
+		ack_step()
 		// The path carries datagrams of this size: losses counted before
 		// it, this ACK's among them, say nothing of the path MTU.
 		if acked[i].sent_bytes > K_MIN_INITIAL_DATAGRAM {

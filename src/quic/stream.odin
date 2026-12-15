@@ -550,12 +550,14 @@ sync_tx :: proc(c: ^Connection) {
 	held: Packet_Set
 
 	for p in c.app_pkts {
+		ack_step()
 		if p.active {
 			packet_set_add(&held, p.number)
 		}
 	}
 
 	for &t in journal(c) {
+		ack_step()
 		if t.active && !packet_set_has(&held, t.pn) {
 			mark_retry(c, t)
 			journal_drop(c, &t)
@@ -644,10 +646,7 @@ acknowledge_tx :: proc(c: ^Connection, p: Parsed) {
 		at = journal_order_search(c, at, r[0])
 
 		for ; at < c.tx_order_n && c.tx_order_pn[at] <= r[1]; at += 1 {
-			when ODIN_TEST {
-				journal_ack_steps += 1
-			}
-
+			ack_step()
 			if journal_order_live(c, at) {
 				acknowledge_entry(c, &c.tx[c.tx_order_slot[at]])
 			}
@@ -760,10 +759,7 @@ journal_order_search :: proc(c: ^Connection, at: int, pn: u64) -> int {
 	lo, hi := at, c.tx_order_n
 
 	for lo < hi {
-		when ODIN_TEST {
-			journal_ack_steps += 1
-		}
-
+		ack_step()
 		mid := lo + (hi - lo) / 2
 
 		if c.tx_order_pn[mid] < pn {
@@ -822,14 +818,11 @@ journal_order_add :: proc(c: ^Connection, slot: int) {
 }
 
 when ODIN_TEST {
-	// Steps acknowledge_tx took on this thread: a search's probes and the
-	// order entries it walked. Tests bound the work an ACK can cause.
-	@(thread_local)
-	journal_ack_steps: int
-
 	// What acknowledge_tx found by its search, found by the scan of every
 	// entry against every range that it replaced.
 	journal_acked_by_scan :: proc(c: ^Connection, p: Parsed) -> int {
+		steps := ack_steps
+		defer ack_steps = steps
 		count := 0
 
 		for t in journal(c) {

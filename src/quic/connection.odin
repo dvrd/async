@@ -1072,6 +1072,73 @@ connection_on_timeout :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Conn
 	return pump(c, now, dst)
 }
 
+// Takes what a packet's ACK frame acknowledges, or the packets it shows
+// lost, in every table that holds sent packets: ECN, post-handshake CRYPTO,
+// path migration, the path MTU probe, the journal and the recovery model.
+// The peer chooses the ranges; ack_steps counts the work in test builds.
+take_ack :: proc(
+	c: ^Connection,
+	now: i64,
+	level: Encryption_Level,
+	space: Space,
+	parsed: ^Parsed,
+) -> Connection_Error {
+	ecn_ack(c, now, int(space), parsed^)
+	if level == .One_RTT {
+		post_handshake_ack(c, parsed^)
+		migration_ack(c, parsed^)
+		pmtu_ack(c, parsed)
+	}
+
+	// The journal holds application packets (0-RTT and 1-RTT) by
+	// number; an Initial or Handshake ACK numbers other packets.
+	if space == .Application {
+		acknowledge_tx(c, parsed^)
+	}
+
+	peer_delay := ack_sample_delay(c, space, parsed^)
+
+	if parsed.ack_n > 0 {
+		_, ae := recovery_acknowledge_ranges(
+			&c.model,
+			now,
+			space,
+			parsed.ack_ranges[:parsed.ack_n],
+			peer_delay,
+			false,
+			0,
+			nil,
+		)
+
+		if ae == .Discarded {
+			return .Discarded
+		}
+
+		if ae != .None && !(ae == .Closed && c.model.closed) {
+			fail(c, "ACK range accounting", 0x1)
+			return map_recovery(ae)
+		}
+	}
+
+	sync_tx(c)
+	post_handshake_lost(c)
+	return .None
+}
+
+when ODIN_TEST {
+	// The steps the ACKs on this thread took: a search's probes, an entry
+	// or packet visited, a range compared. Tests bound what an ACK, whose
+	// ranges the peer chooses, can cost.
+	@(thread_local)
+	ack_steps: int
+}
+
+ack_step :: #force_inline proc(n := 1) {
+	when ODIN_TEST {
+		ack_steps += n
+	}
+}
+
 // The peer's ACK Delay, which comes out of the frame's one RTT sample (RFC
 // 9002 sections 5.1 and 5.3). The Initial space's is ignored: those
 // acknowledgements are not delayed and the peer may not have read our
@@ -1457,45 +1524,10 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 	if !dup {
 		idle_received(&c.idle, now)
 		ecn_received(c, int(space))
-		ecn_ack(c, now, int(space), parsed)
-		if level == .One_RTT {
-			post_handshake_ack(c, parsed)
-			migration_ack(c, parsed)
-			pmtu_ack(c, &parsed)
+		if e := take_ack(c, now, level, space, &parsed); e != .None {
+			return e
 		}
 
-		// The journal holds application packets (0-RTT and 1-RTT) by
-		// number; an Initial or Handshake ACK numbers other packets.
-		if space == .Application {
-			acknowledge_tx(c, parsed)
-		}
-
-		peer_delay := ack_sample_delay(c, space, parsed)
-
-		if parsed.ack_n > 0 {
-			_, ae := recovery_acknowledge_ranges(
-				&c.model,
-				now,
-				space,
-				parsed.ack_ranges[:parsed.ack_n],
-				peer_delay,
-				false,
-				0,
-				nil,
-			)
-
-			if ae == .Discarded {
-				return .Discarded
-			}
-
-			if ae != .None && !(ae == .Closed && c.model.closed) {
-				fail(c, "ACK range accounting", 0x1)
-				return map_recovery(ae)
-			}
-		}
-
-		sync_tx(c)
-		post_handshake_lost(c)
 		if e := apply_parsed(c, level, &parsed); e != .None {
 			return e
 		}
@@ -4431,6 +4463,7 @@ post_handshake_ack :: proc(c: ^Connection, p: Parsed) {
 	state := &c.post_handshake
 
 	for &sent in state.packets {
+		ack_step()
 		if !sent.active {
 			continue
 		}
@@ -4438,6 +4471,7 @@ post_handshake_ack :: proc(c: ^Connection, p: Parsed) {
 		matched := false
 
 		for ri in 0 ..< p.ack_n {
+			ack_step()
 			interval := p.ack_ranges[ri]
 
 			if sent.pn >= interval[0] && sent.pn <= interval[1] {
@@ -4486,6 +4520,7 @@ post_handshake_lost :: proc(c: ^Connection) {
 	state := &c.post_handshake
 
 	for &sent in state.packets {
+		ack_step()
 		if !sent.active {
 			continue
 		}
@@ -4493,6 +4528,7 @@ post_handshake_lost :: proc(c: ^Connection) {
 		live := false
 
 		for packet in c.model.packets[int(Space.Application)] {
+			ack_step()
 			if packet.active && packet.number == sent.pn {
 				live = true
 				break

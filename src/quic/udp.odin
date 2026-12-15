@@ -356,6 +356,7 @@ ecn_ack :: proc(c: ^Connection, now: i64, space: int, p: Parsed) {
 	epoch := c.model.path_epoch
 
 	for packet in c.model.packets[space] {
+		ack_step()
 		if !packet.active || !acked_number(p, packet.number) {
 			continue
 		}

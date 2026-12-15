@@ -476,6 +476,7 @@ packet_active :: proc(c: ^Connection, pn: u64) -> bool {
 
 acked_number :: proc(p: Parsed, pn: u64) -> bool {
 	for i in 0 ..< p.ack_n {
+		ack_step()
 		if pn >= p.ack_ranges[i][0] && pn <= p.ack_ranges[i][1] {
 			return true
 		}
