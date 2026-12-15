@@ -50,6 +50,11 @@ LIVE_STREAM_BUF :: 8192
 // full.
 LIVE_SLOT_INDEX :: 2 * LIVE_STREAMS
 LIVE_OUT :: 1024
+// The most octets of transport parameters this server takes from a client
+// (RFC 9000 section 18): more is refused with TRANSPORT_PARAMETER_ERROR
+// (.Limit). They are parsed where TLS delivers them, and only integers and
+// flags are kept, so none is copied.
+PEER_TRANSPORT_PARAMETERS_MAX :: 1024
 
 Live_Level :: enum {
 	Initial,
@@ -790,8 +795,6 @@ Live :: struct {
 	peer_uni:                                                  u64,
 	peer_uni_streams:                                          u64,
 	peer_active_cid:                                           u64,
-	peer_raw:                                                  [1024]u8,
-	peer_raw_n:                                                int,
 	enc:                                                       Encoder,
 	dec:                                                       Decoder,
 	refs:                                                      [4]Section_Ref,
@@ -799,7 +802,6 @@ Live :: struct {
 	control:                                                   Out_Stream,
 	encoder:                                                   Out_Stream,
 	decoder:                                                   Out_Stream,
-	response:                                                  Out_Stream,
 	// The slots of its streams, LIVE_SLOT_PAGE to a page: the first page in
 	// place (in_first, enough for the peer's control and QPACK streams and a
 	// few requests), the others taken when a stream needs a slot and given
@@ -1197,7 +1199,6 @@ live_prepare :: proc(state: ^Live) -> bool {
 	state.control.id = 3
 	state.encoder.id = 7
 	state.decoder.id = 11
-	state.response.id = 0
 
 	// The decoder takes every section the advertised size and the configured
 	// field octets allow; a smaller built-in ceiling would answer 431 to

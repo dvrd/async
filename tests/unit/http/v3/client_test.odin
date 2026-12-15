@@ -872,7 +872,40 @@ h3_transport_parameter_admission_is_atomic :: proc(t: ^testing.T) {
 	n = client_transport_parameters(parameters[:], s.client_scid[:s.client_scid_len])
 	live_put_param_int(parameters[:], &n, 0x04, 1234)
 	testing.expect(t, !live_accept_peer_parameters(s, parameters[:n]) && s.dead)
-	testing.expect(t, s.peer_max_data == 0 && !s.limits_set && s.peer_raw_n == 0)
+	testing.expect(t, s.peer_max_data == 0 && !s.limits_set)
+}
+
+// A client's transport parameters are taken up to
+// PEER_TRANSPORT_PARAMETERS_MAX octets and refused past it (.Limit,
+// TRANSPORT_PARAMETER_ERROR): the bound is a constant of the parse, which
+// reads them where TLS delivers them and keeps no copy.
+@(test)
+live_takes_transport_parameters_up_to_their_bound :: proc(t: ^testing.T) {
+	block :: proc(dst: []u8, scid: []u8, total: int) -> int {
+		n := client_transport_parameters(dst, scid)
+		// A reserved parameter (RFC 9000 section 18.1: 31 * N + 27) that a
+		// peer ignores, its value sized so the block is total octets: one
+		// octet of ID and two of length.
+		value := total - n - 3
+		assert(value >= 0 && value < 1 << 14)
+		dst[n] = 27
+		dst[n + 1] = 0x40 | u8(value >> 8)
+		dst[n + 2] = u8(value)
+		return n + 3 + value
+	}
+
+	for total in ([]int{PEER_TRANSPORT_PARAMETERS_MAX, PEER_TRANSPORT_PARAMETERS_MAX + 1}) {
+		s := new(Live)
+		defer free(s)
+		defer live_slots_free(s)
+		s.client_scid_len = copy(s.client_scid[:], "clientid")
+		parameters: [PEER_TRANSPORT_PARAMETERS_MAX + 1]u8
+		n := block(parameters[:], s.client_scid[:s.client_scid_len], total)
+		testing.expect_value(t, n, total)
+		taken := live_accept_peer_parameters(s, parameters[:n])
+		testing.expectf(t, taken == (total <= PEER_TRANSPORT_PARAMETERS_MAX), "%d octets taken %v", total, taken)
+		testing.expect_value(t, s.dead, total > PEER_TRANSPORT_PARAMETERS_MAX)
+	}
 }
 
 negotiation_test_client :: proc() -> ^Client {

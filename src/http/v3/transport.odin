@@ -1131,7 +1131,7 @@ live_accept_peer_parameters :: proc(s: ^Live, src: []u8) -> bool {
 
 	validation := quic.transport_parameters_validate(src, params_context)
 
-	if validation == .None && len(src) > len(s.peer_raw) {
+	if validation == .None && len(src) > PEER_TRANSPORT_PARAMETERS_MAX {
 		validation = .Limit
 	}
 
@@ -1140,8 +1140,7 @@ live_accept_peer_parameters :: proc(s: ^Live, src: []u8) -> bool {
 		return false
 	}
 
-	s.peer_raw_n = copy(s.peer_raw[:], src)
-	live_parse_params(s, s.peer_raw[:s.peer_raw_n])
+	live_parse_params(s, src)
 
 	return !s.dead
 }
