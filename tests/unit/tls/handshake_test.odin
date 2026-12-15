@@ -532,6 +532,27 @@ handshake_configured_limit_still_caps_absolute_budget :: proc(t: ^testing.T) {
 	testing.expect(t,time.diff(start,state.first) < 100*time.Millisecond)
 }
 
+// An explicit deadline past ten seconds governs alone when handshake_timeout
+// is zero: the transport gets that deadline, not ten seconds from now.
+@(test)
+handshake_explicit_deadline_is_not_cut_at_ten_seconds :: proc(t: ^testing.T) {
+	state: Deadline_Test_Transport
+	conn := deadline_test_conn(&state)
+	deadline := time.time_add(time.now(), time.Minute)
+	_ = engine_handshake_until(&conn, deadline)
+	testing.expect_value(t, state.first, deadline)
+}
+
+@(test)
+handshake_cutoff_takes_the_deadline_unless_a_timeout_ends_sooner :: proc(t: ^testing.T) {
+	now := time.now()
+	deadline := time.time_add(now, time.Minute)
+	testing.expect_value(t, handshake_cutoff(0, deadline, now), deadline)
+	testing.expect_value(t, handshake_cutoff(time.Second, deadline, now), time.time_add(now, time.Second))
+	testing.expect_value(t, handshake_cutoff(2 * time.Minute, deadline, now), deadline)
+	testing.expect_value(t, handshake_cutoff(time.Second, {}, now), time.Time{})
+}
+
 @(test)
 handshake_slow_deadline_callback_cannot_start_io_after_expiry :: proc(t: ^testing.T) {
 	state := Deadline_Test_Transport{delay=20*time.Millisecond}

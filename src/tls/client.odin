@@ -19,7 +19,11 @@ Config :: struct {
 	// The roots the server's chain must reach (Go's RootCAs). A non-nil empty
 	// slice loads the platform's roots; nil is refused.
 	root_cas:          []^x509.Certificate,
-	// Zero uses ten seconds. Negative durations are invalid.
+	// The longest the handshake may take. A handshake given an explicit
+	// deadline (dial_until, handshake_until, async_handshake) ends at that
+	// deadline, or this long after it starts when that is earlier; zero
+	// leaves the deadline alone. Without a deadline, zero uses ten seconds.
+	// Negative durations are invalid.
 	// On wrapped transports this temporarily replaces, then clears deadlines.
 	// A custom transport without deadline callbacks must bound its own I/O;
 	// explicitly requesting a nonzero timeout requires callback support.
@@ -518,7 +522,8 @@ engine_abort :: proc(conn: ^Conn) -> Error {
 // Asynchronous connection operations
 
 // Caller-owned until callback, which is always deferred. A zero deadline in
-// async_handshake uses Config.handshake_timeout (ten seconds by default).
+// async_handshake uses Config.handshake_timeout (ten seconds by default); an
+// explicit one governs alone unless handshake_timeout is set and ends sooner.
 Async_Handshake_Operation :: struct {
 	callback:  proc(op: ^Async_Handshake_Operation),
 	user_data: rawptr,
@@ -673,12 +678,13 @@ engine_async_handshake :: proc(
 	op.pending, op.err, op.result = true, {}, {}
 	conn.handshake_op = op
 	timeout := conn.protocol.config.handshake_timeout
+	now := time.now()
 
-	if timeout == 0 do timeout = 10 * time.Second
-	conn.handshake_deadline = time.time_add(time.now(), timeout)
-	if deadline != (time.Time{}) &&
-	   time.diff(deadline, conn.handshake_deadline) > 0 {
-		conn.handshake_deadline = deadline
+	if deadline == (time.Time{}) {
+		if timeout == 0 do timeout = 10 * time.Second
+		conn.handshake_deadline = time.time_add(now, timeout)
+	} else {
+		conn.handshake_deadline = handshake_cutoff(timeout, deadline, now)
 	}
 
 	async_queue(conn)

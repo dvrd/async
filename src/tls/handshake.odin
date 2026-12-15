@@ -35,13 +35,8 @@ engine_handshake_until :: proc(conn: ^Conn, deadline: time.Time) -> Error {
 	effective := deadline
 	// Preserve one effective absolute cutoff, including for callbacks which
 	// return success after the earlier configured handshake budget elapsed.
-	if deadline != (time.Time{}) && conn != nil {
-		timeout := conn.config.handshake_timeout
-
-		if timeout == 0 { timeout = 10 * time.Second }
-		now := time.now()
-
-		if time.diff(now, deadline) > timeout { effective = time.time_add(now, timeout) }
+	if conn != nil {
+		effective = handshake_cutoff(conn.config.handshake_timeout, deadline, time.now())
 	}
 
 	error := handshake_until_internal(conn, effective)
@@ -135,6 +130,20 @@ handshake_until_internal :: proc(conn: ^Conn, deadline: time.Time) -> Error {
 	}
 
 	return activation_error
+}
+
+// The cutoff of a handshake that starts at now: the deadline, or now +
+// timeout when timeout is set and ends sooner. Zero when deadline is zero.
+handshake_cutoff :: proc(timeout: time.Duration, deadline, now: time.Time) -> time.Time {
+	if deadline == (time.Time{}) {
+		return deadline
+	}
+
+	if timeout > 0 && time.diff(now, deadline) > timeout {
+		return time.time_add(now, timeout)
+	}
+
+	return deadline
 }
 
 handshake_deadline_start_until :: proc(conn: ^Conn, deadline: time.Time) -> (bool, Error) {

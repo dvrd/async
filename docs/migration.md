@@ -6,6 +6,12 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed after it, so a consumer moving its pin from `v0.13.2` to the next release needs those.
 
+### A TLS handshake's explicit deadline is no longer cut at ten seconds (`shared:async/tls`)
+
+`tls.dial_until`, `tls.handshake_until` and `tls.async_handshake` with a deadline document one absolute deadline for the handshake, but with `Config.handshake_timeout` left zero they ended it ten seconds after it started whatever the deadline said. The zero timeout now leaves an explicit deadline alone; a `handshake_timeout` that is set still ends the handshake when it runs out first, and without a deadline zero is still ten seconds. The root dial (`dial_begin` over TLS) passed its remaining time as the timeout to get the same effect, and no longer needs to.
+
+- **Hosts check:** a host that gave a handshake a deadline further than ten seconds away and relied on the ten-second cut sets `Config.handshake_timeout` to keep it. Saba and surf dial through the root, whose behaviour does not change.
+
 ### `quic.exchange_udp` takes the caller's `Udp_Hold` (`shared:async/quic`)
 
 The datagram `exchange_udp` holds while its send is pending (up to `UDP_HOLD_BYTES`, 4,096) was a field of every `quic.Connection`, including those the HTTP/3 server drives, which send through their own pending datagram and never used it. It is now a `quic.Udp_Hold` the caller owns, one per connection it drives: `exchange_udp(c, &hold, socket, peer, recv_buf, send_buf, now, deadline)`. A cancelled or closed connection's hold is wiped by the next call. The `Connection.udp_hold*` fields are gone.

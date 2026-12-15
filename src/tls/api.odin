@@ -727,7 +727,9 @@ Address_Policy :: proc(host: string, addresses: []net.Endpoint, user: rawptr) ->
 // connect and the handshake, and an address policy that sees the resolved
 // addresses before any connect. A nil policy allows all; a refusal is
 // General_Error.Address_Refused. The zero time is no deadline. Reaching the
-// deadline before the handshake starts is net.Dial_Error.Timeout.
+// deadline before the handshake starts is net.Dial_Error.Timeout. A zero
+// Config.handshake_timeout leaves the handshake to the deadline; a set one
+// ends it sooner when it runs out first.
 @(require_results)
 dial_until :: proc(
 	conn: ^Conn,
@@ -826,7 +828,10 @@ handshake :: proc(conn: ^Conn) -> Error {
 }
 
 // handshake_until is `handshake` with an absolute deadline for the whole of it.
-// On an established Conn it returns nil and does nothing.
+// A zero Config.handshake_timeout leaves the handshake to the deadline; a set
+// one ends it sooner when it runs out first. The zero time is no deadline:
+// handshake_timeout applies, ten seconds when zero. On an established Conn it
+// returns nil and does nothing.
 @(require_results)
 handshake_until :: proc(conn: ^Conn, deadline: time.Time) -> Error {
 	return handshake_error(engine_handshake_until(conn, deadline))
@@ -1014,7 +1019,8 @@ async_client :: proc(
 	return client_error(engine_async_client(conn, underlying, executor, config, allocator))
 }
 
-// async_handshake starts the handshake; `op` completes on the executor.
+// async_handshake starts the handshake; `op` completes on the executor. An
+// explicit deadline bounds it as handshake_until's does.
 @(require_results)
 async_handshake :: proc(
 	conn: ^Async_Conn,

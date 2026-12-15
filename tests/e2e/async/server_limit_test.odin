@@ -105,14 +105,10 @@ usl_tls_get :: proc(socket: net.TCP_Socket, roots: ^async.Cert_Pool, deadline: t
 	transport.socket = socket
 	conn := new(tls.Conn, allocator)
 	defer free(conn, allocator)
-	// The handshake is bounded by deadline alone: Config.handshake_timeout,
-	// left zero, would cap it at 10 s, and a client of a burst may wait in
-	// the listen queue that long on a loaded host.
 	config := tls.Config {
-		server_name       = "synthetic.invalid",
-		root_cas          = roots.roots[:roots.count],
-		next_protos       = []string{"http/1.1"},
-		handshake_timeout = deadline,
+		server_name = "synthetic.invalid",
+		root_cas    = roots.roots[:roots.count],
+		next_protos = []string{"http/1.1"},
 	}
 	assert(tls.client(conn, net.tcp_connection(transport), config, allocator) == nil)
 	shaken = tls.handshake_until(conn, time.time_add(time.now(), deadline))

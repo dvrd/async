@@ -969,6 +969,62 @@ async_handshake_alert_before_server_hello_keeps_its_meaning :: proc(t: ^testing.
 	}
 }
 
+// async_handshake with an explicit deadline: with handshake_timeout zero the
+// deadline governs, though it is past ten seconds; a set timeout that ends
+// sooner caps it; without a deadline ten seconds apply.
+@(test)
+async_handshake_explicit_deadline_governs :: proc(t: ^testing.T) {
+	roots: Cert_Pool
+	matrix_roots(&roots, false)
+	defer cert_pool_destroy(&roots)
+	// The handshake ends at the deadline itself, or a span after the
+	// engine's own read of the clock, which falls between the test's reads
+	// before and after the call.
+	Case :: struct {
+		timeout: time.Duration,
+		after:   time.Duration,
+		at_deadline: bool,
+		span:    time.Duration,
+	}
+	cases := [?]Case {
+		{0, time.Minute, true, 0},
+		{time.Second, time.Minute, false, time.Second},
+		{0, 0, false, 10 * time.Second},
+	}
+	for c in cases {
+		stream: TCP_Test_Stream
+		defer tcp_test_destroy(&stream)
+		conn := new(Async_Conn)
+		defer free(conn)
+		transport := net.Async_Connection{data = &stream, submit = tcp_test_submit, cancel = tcp_test_cancel}
+		executor := net.Async_Executor{data = &stream, schedule = tcp_test_schedule}
+		config := Config {
+			server_name       = "fixture.invalid",
+			root_cas          = roots.roots[:roots.count],
+			handshake_timeout = c.timeout,
+		}
+		testing.expect_value(t, engine_async_client(conn, transport, executor, config), Client_Error.None)
+		result: Matrix_Async_Result
+		op := Async_Handshake_Operation {
+			callback  = matrix_async_handshake_done,
+			user_data = &result,
+		}
+		before := time.now()
+		deadline := time.time_add(before, c.after) if c.after > 0 else time.Time{}
+		testing.expect_value(t, engine_async_handshake(conn, &op, deadline), nil)
+		after := time.now()
+		ends := conn.handshake_deadline
+		if c.at_deadline {
+			testing.expectf(t, ends == deadline, "timeout %v, deadline in %v: the handshake ends at %v, not %v", c.timeout, c.after, ends, deadline)
+		} else {
+			earliest, latest := time.time_add(before, c.span), time.time_add(after, c.span)
+			testing.expectf(t, time.diff(earliest, ends) >= 0 && time.diff(ends, latest) >= 0, "timeout %v, deadline in %v: the handshake ends at %v, outside [%v, %v]", c.timeout, c.after, ends, earliest, latest)
+		}
+		engine_async_abandon(conn)
+		tcp_test_run(&stream)
+	}
+}
+
 // Client connections that ask for platform roots borrow the one process
 // pool instead of loading their own, and closing one leaves it intact.
 @(test)

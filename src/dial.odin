@@ -411,8 +411,7 @@ stream_dial_tls :: proc(s: ^Stream) -> Error {
 	}
 
 	config := tls_api.Config {
-		server_name        = string(d.server_name[:d.name_size]),
-		handshake_timeout  = left,
+		server_name                 = string(d.server_name[:d.name_size]),
 		next_protos                 = options.next_protos,
 		session                     = options.session,
 		client_session_cache        = options.client_session_cache,
