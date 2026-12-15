@@ -3983,6 +3983,29 @@ listener_next_due :: proc(s: ^Server) -> (due: i64, armed, write: bool) {
 // listener_next_due for one connection of the ready set: lowers earliest to
 // its earliest timer and sets write when it holds a datagram.
 listener_note_due :: proc(p: ^Live, now: i64, wall: time.Time, earliest: ^i64, write: ^bool) {
+	if p.pending_output.n > 0 && p.pending_output.retry_at == 0 {
+		write^ = true
+	}
+
+	// A connection server_service passes by changed nothing since it last
+	// serviced it whole, so the due time it recorded then still stands. A
+	// listener holding many quiet connections pays one check for each
+	// instead of a walk of its stream slots.
+	if !p.transport.idle_expired && live_service_skips(p, now) {
+		earliest^ = min(earliest^, p.next_due_us)
+		return
+	}
+
+	earliest^ = min(earliest^, live_due(p, now, wall))
+}
+
+// When the earliest of the connection's timers is due (transport_now_us;
+// max(i64) when none is armed): every timer its passes enforce. A
+// connection server_service passes by records it (Live.next_due_us), and
+// the wait reads it (listener_note_due).
+live_due :: proc(p: ^Live, now: i64, wall: time.Time) -> i64 {
+	earliest := max(i64)
+
 	note :: proc(earliest: ^i64, at: i64) {
 		if at < earliest^ {
 			earliest^ = at
@@ -3998,46 +4021,31 @@ listener_note_due :: proc(p: ^Live, now: i64, wall: time.Time, earliest: ^i64, w
 		note(earliest, now + left)
 	}
 
-	if p.pending_output.n > 0 && p.pending_output.retry_at == 0 {
-		write^ = true
-	}
-
 	// Its transport ended at its idle timeout while its timers were read:
 	// the next pass retires it.
 	if p.transport.idle_expired {
-		note(earliest, now)
-		return
-	}
-
-	// A connection server_service passes by changed nothing since it last
-	// serviced it whole, so the due time it recorded then still stands. A
-	// listener holding many quiet connections pays one check for each
-	// instead of a walk of its stream slots.
-	if live_service_skips(p, now) {
-		note(earliest, p.next_due_us)
-		return
+		return now
 	}
 
 	// A connection in its closing state wakes the listener when that ends.
 	if live_closing(p) {
 		if at, timer_armed := transport_timer_us(&p.transport); timer_armed {
-			note(earliest, at)
+			return at
 		}
 
-		return
+		return max(i64)
 	}
 
 	if p.dead {
-		note(earliest, now)
-		return
+		return now
 	}
 
 	established := p.adopted || p.early_started
 
 	if p.timeout_closing && !p.adopted {
-		note(earliest, transport_us(p.timeout_until))
+		note(&earliest, transport_us(p.timeout_until))
 		if p.timeout_sent {
-			note(earliest, transport_us(p.timeout_last_sent + 1000))
+			note(&earliest, transport_us(p.timeout_last_sent + 1000))
 		}
 	}
 
@@ -4047,43 +4055,43 @@ listener_note_due :: proc(p: ^Live, now: i64, wall: time.Time, earliest: ^i64, w
 	// which waits for the socket (live_send_application).
 	if established && p.pending_output.n == 0 {
 		if at, timer_armed := transport_timer_us(&p.transport); timer_armed {
-			note(earliest, at)
+			note(&earliest, at)
 		}
 
 	} else if established {
 		if at, due := pending_due_us(&p.transport, &p.pending_output); due {
-			note(earliest, at)
+			note(&earliest, at)
 		}
 
 	} else if !established && p.idle.initialized {
 		if at, idle_armed := quic.idle_deadline(&p.idle, 1000); idle_armed {
-			note(earliest, transport_us(at))
+			note(&earliest, transport_us(at))
 		}
 	}
 
 	// Past it, the connection is closing (timeout_until above).
 	if !p.complete && p.idle.initialized && !p.timeout_closing {
-		note(earliest, transport_us(p.handshake_deadline))
+		note(&earliest, transport_us(p.handshake_deadline))
 	}
 
 	if !p.adopted && p.validated && p.flight_at != 0 {
-		note(earliest, transport_us(p.flight_at + p.flight_pto))
+		note(&earliest, transport_us(p.flight_at + p.flight_pto))
 	}
 
 	if limit := request_idle_ms(p.config); p.adopted && limit > 0 && p.request_quiet_at != 0 {
 		quiet_until := p.request_quiet_at + (2 * limit if p.request_idle_closing else limit)
-		note(earliest, transport_us(quiet_until))
+		note(&earliest, transport_us(quiet_until))
 	}
 
 	// The second GOAWAY of a graceful shutdown (live_goaway_tick).
 	if p.shutdown.local_draining && !p.draining {
-		note(earliest, transport_us(p.shutdown.final_at))
+		note(&earliest, transport_us(p.shutdown.final_at))
 	}
 
 	// The close after it, when the peer has not acknowledged it
 	// (live_close_due).
 	if p.draining && !p.shutdown.close_started {
-		note(earliest, transport_us(p.shutdown.close_at))
+		note(&earliest, transport_us(p.shutdown.close_at))
 	}
 
 	if p.adopted &&
@@ -4091,7 +4099,7 @@ listener_note_due :: proc(p: ^Live, now: i64, wall: time.Time, earliest: ^i64, w
 	   p.config.max_connection_duration > 0 &&
 	   p.admitted_at != (time.Time{}) {
 		note_time(
-			earliest,
+			&earliest,
 			now,
 			wall,
 			time.time_add(p.admitted_at, p.config.max_connection_duration),
@@ -4105,17 +4113,19 @@ listener_note_due :: proc(p: ^Live, now: i64, wall: time.Time, earliest: ^i64, w
 
 		if p.config.request_phases.enabled {
 			if slot.phase != .None && slot.phase != .Tunnel && slot.phase != .Terminal {
-				note(earliest, transport_us(slot.phase_until))
+				note(&earliest, transport_us(slot.phase_until))
 			}
 
 		} else if slot.opened && !slot.extended {
-			note_time(earliest, now, wall, slot.request.deadline)
+			note_time(&earliest, now, wall, slot.request.deadline)
 		}
 
 		if slot.connect != nil {
-			note_time(earliest, now, wall, slot.connect.closing_deadline)
+			note_time(&earliest, now, wall, slot.connect.closing_deadline)
 		}
 	}
+
+	return earliest
 }
 
 // True when a new connection may be allocated. Nil admit allows it and
@@ -4309,6 +4319,10 @@ server_ready_check :: proc(s: ^Server, now: i64) {
 
 		assert(live_service_skips(p, now), "a connection with due work is out of the ready set")
 		assert(p.due_token != 0, "a connection out of the ready set has no due entry")
+		// Its due time is no later than any of its timers, each read again:
+		// a timer its recorded time left out would never wake it.
+		due := live_due(p, now, quic.turn_clock_wall())
+		assert(p.next_due_us <= due, "a timer comes before its due time")
 		// It waits filed as what it is: an idle connection where eviction
 		// looks for one, a busy one where it does not.
 		filed := s.ln.slots[i].class
@@ -4414,19 +4428,13 @@ live_streams_sent :: proc(p: ^Live) -> bool {
 }
 
 // When a connection still in its handshake (not adopted, no 0-RTT request)
-// has something to do without a datagram: its timers (live_next_due, the
-// handshake deadline among them) and, once its address is proven, the
-// resend of its flight (live_send's flight_pto). An unproven one sends
-// what its anti-amplification budget allows, which only bytes from the
-// client renew.
+// has something to do without a datagram: each of its timers (live_due),
+// its idle timer, the handshake deadline and, once its address is proven,
+// the resend of its flight among them. An unproven one sends what its
+// anti-amplification budget allows, which only bytes from the client
+// renew.
 live_handshake_due :: proc(p: ^Live, now: i64) -> i64 {
-	due := live_next_due(p, now)
-
-	if p.validated && p.flight_at != 0 {
-		due = min(due, transport_us(p.flight_at + p.flight_pto))
-	}
-
-	return due
+	return live_due(p, now, quic.turn_clock_wall())
 }
 
 // When the connection's earliest timer is due (transport_now_us; max(i64) when

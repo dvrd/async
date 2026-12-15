@@ -142,3 +142,60 @@ h3_server_request_budget_is_not_connection_idle_and_handshake_closes :: proc(t: 
 	assert(listener_step(listener))
 	testing.expect(t, listener.peers[0] == nil)
 }
+
+// A handshake whose client went silent ends at its idle timeout, though the
+// listener passes it by until it is due: the idle timer is one of its due
+// times, which the listener wakes for on its own. Before, a handshake passed
+// by waited for its handshake deadline (here 20 s) instead.
+@(test)
+h3_silent_handshake_ends_at_its_idle_timeout :: proc(t: ^testing.T) {
+	identity := retry_test_store(t)
+	defer assert(tls.certificate_destroy(identity) == nil)
+	listener := new(Server)
+	defer free(listener)
+	listener.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = identity,
+		idle                 = {timeout = 300 * time.Millisecond},
+		handshake_timeout    = 20 * time.Second,
+	}
+
+	port, ready := listener_listen(listener)
+	assert(ready)
+	defer listener_close(listener)
+	peer, pe := net.make_bound_udp_socket(net.IP4_Loopback, 0)
+	assert(pe == nil)
+	defer net.close(peer)
+	original := transmute([]u8)string("silently")
+	packet := auth_test_initial(t, .Client, original, transmute([]u8)string("clientid"), original)
+	_, se := net.send_udp(peer, packet[:], {net.IP4_Loopback, port})
+	assert(se == nil)
+	until := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT)
+
+	for listener.admitted == 0 && time.tick_diff(time.tick_now(), until) > 0 {
+		assert(listener_step(listener))
+		time.sleep(time.Millisecond)
+	}
+
+	assert(listener.admitted == 1)
+	started := time.tick_now()
+
+	// The listener runs as a host runs it: a step, then a wait until its
+	// next due time.
+	for listener_occupied(listener) > 0 && time.tick_since(started) < 8 * time.Second {
+		assert(listener_step(listener))
+		due, armed, _ := listener_next_due(listener)
+		wait := 10 * time.Millisecond
+
+		if armed {
+			wait = min(wait, time.Duration(max(due - transport_now_us(), 0)) * time.Microsecond)
+		}
+
+		time.sleep(wait)
+	}
+
+	// The idle period is at least three probe timeouts (RFC 9000 section
+	// 10.1): about 3 s before the first RTT sample.
+	testing.expectf(t, listener_occupied(listener) == 0, "the handshake held its slot %v", time.tick_since(started))
+}

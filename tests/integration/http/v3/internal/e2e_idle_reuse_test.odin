@@ -42,6 +42,10 @@ e2e_idle_server_forget :: proc(t: ^testing.T, f: ^E2E) -> bool {
 				expired := quic.idle_tick(&peer.transport, transport_now_us())
 				assert(expired)
 			}
+
+			// Its idle deadline moved by hand: it is due now, as it would be
+			// had the deadline come.
+			server_ready_enter(peer)
 		}
 	}
 	sync.unlock(&f.lock)
