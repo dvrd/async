@@ -34,12 +34,12 @@ Adopt_Config :: struct {
 // Ends the connection's hold on the storage of its handshake's CRYPTO
 // reassemblies, which adoption moved in with the handshake: wiped while it
 // is still the caller's, then forgotten. For a caller that frees that
-// storage once the connection is established (the HTTP/3 server); the
-// connection takes no Initial or Handshake CRYPTO after.
+// storage once the connection is established (the HTTP/3 server). Initial
+// or Handshake CRYPTO the peer retransmits after is dropped (apply_parsed).
 connection_release_crypto :: proc(c: ^Connection) {
 	for &r in c.hs.crypto {
 		crypto_reassembly_discard(&r)
-		r = { discarded = true }
+		r = { discarded = true, released = true }
 	}
 }
 

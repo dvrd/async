@@ -1010,3 +1010,30 @@ scratch_takes_buffers_only_as_needed :: proc(t: ^testing.T) {
 		testing.expect(t, buffer == nil)
 	}
 }
+
+// After connection_release_crypto the handshake's CRYPTO storage is the
+// caller's: a peer that retransmits Handshake CRYPTO the handshake already
+// took (its Finished, until it sees HANDSHAKE_DONE) has the octets dropped,
+// its packet still processed. Before, the released reassembly refused them
+// and the connection failed with "crypto". A reassembly discarded by an
+// error still fails the connection.
+@(test)
+handshake_crypto_after_release_is_dropped :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	cid_fixture(c)
+	connection_release_crypto(c)
+	finished := [4]u8{0x14, 0, 0, 0}
+	p: Parsed
+	p.crypto_n = 1
+	p.cryptos[0] = {off = 0, data = finished[:]}
+	testing.expect_value(t, apply_parsed(c, .Handshake, &p), Connection_Error.None)
+	testing.expect(t, c.phase != .Failed, c.reason)
+
+	broken := new(Connection)
+	defer free(broken)
+	cid_fixture(broken)
+	broken.hs.crypto[int(Encryption_Level.Handshake)].discarded = true
+	testing.expect_value(t, apply_parsed(broken, .Handshake, &p), Connection_Error.Handshake)
+	testing.expect_value(t, broken.reason, "crypto")
+}

@@ -825,6 +825,9 @@ Crypto_Reassembly :: struct {
 	buf:                                    []u8,
 	span_count, contiguous, received_bytes: int,
 	discarded:                              bool,
+	// Its storage went back to its owner (connection_release_crypto): what
+	// the peer sends at its level is dropped, not refused.
+	released:                               bool,
 	_external_coverage:                     []u8,
 	_inline_coverage:                       [CRYPTO_INLINE_COVERAGE_BYTES]u8,
 }

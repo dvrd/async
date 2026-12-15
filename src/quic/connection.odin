@@ -2626,6 +2626,12 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: ^Parsed) -
 				return e
 			}
 
+		} else if c.hs.crypto[int(level)].released {
+			// The handshake took this level's octets and its storage is the
+			// caller's again: a peer retransmitting them (its Finished,
+			// until HANDSHAKE_DONE reaches it) has them dropped, the packet
+			// still acknowledged.
+			continue
 		} else {
 			if handshake_ingest_crypto(&c.hs, level, f.off, f.data) != .None {
 				fail(c, "crypto")
