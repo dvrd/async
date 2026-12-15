@@ -859,8 +859,8 @@ flight_relay_run :: proc(r: ^Flight_Relay) {
 		if from == r.server {
 			if !r.cut {
 				if de == .None && view.kind != .Retry {
-					r.cut = true
 					r.cut_at = time.tick_now()
+					sync.atomic_store(&r.cut, true)
 				}
 
 				_, _ = net.send_udp(r.socket, buf[:n], r.client)
@@ -941,7 +941,17 @@ h3_passed_over_handshake_resends_its_flight :: proc(t: ^testing.T) {
 		time.time_add(time.now(), 2500 * time.Millisecond),
 	)
 
-	testing.expect(t, relay.cut, "the server sent a flight after its Retry")
+	cut := sync.atomic_load(&relay.cut)
+	testing.expect(t, cut, "the server sent a flight after its Retry")
+
+	// The server is heard for 2.5 s from the cut, however long the handshake
+	// took to get there.
+	if cut {
+		for time.tick_since(relay.cut_at) < 2500 * time.Millisecond {
+			time.sleep(10 * time.Millisecond)
+		}
+	}
+
 	resent := sync.atomic_load(&relay.resent_after)
 	testing.expectf(t, resent >= 900 * time.Millisecond, "the last datagram after the cut came %v after it", resent)
 }
