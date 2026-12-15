@@ -278,6 +278,8 @@ handshake_frames_validate :: proc(
 						handshake_preview = made
 					}
 
+					// The storage, then the coverage bits of a LIVE_CAP buffer.
+					assert(len(handshake_preview) == LIVE_CAP + LIVE_COVERAGE)
 					previewed = true
 					cloned := quic.crypto_reassembly_clone(
 						&preview,
