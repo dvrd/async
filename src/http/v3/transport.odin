@@ -4,6 +4,7 @@ import "shared:async/quic"
 import "core:crypto"
 import "core:mem"
 import "core:net"
+import "base:runtime"
 import "shared:async/tls"
 import "core:time"
 
@@ -160,6 +161,26 @@ Handshake_Frame_Check :: struct {
 	close_payload:          []u8,
 }
 
+// The storage a packet's CRYPTO frames are previewed in
+// (handshake_frames_validate), taken from the thread rather than the stack:
+// on the stack its LIVE_CAP octets made the client's receive path overflow a
+// 512 KiB thread. A thread takes it from the heap the first time a packet
+// carries CRYPTO frames and keeps it; a thread of core:thread frees it when
+// it ends (handshake_preview_release).
+@(thread_local)
+handshake_preview: []u8
+
+@(init)
+handshake_preview_init :: proc "contextless" () {
+	runtime.add_thread_local_cleaner(handshake_preview_release)
+}
+
+// Frees the thread's preview storage.
+handshake_preview_release :: proc() {
+	delete(handshake_preview, runtime.heap_allocator())
+	handshake_preview = nil
+}
+
 // Validate a complete authenticated Initial/Handshake packet before publishing
 // CID/PN/ACK/ECN, reassembly or TLS effects. Reassembly preview owns its bytes,
 // including consistency between several CRYPTO frames in this same packet.
@@ -181,10 +202,12 @@ handshake_frames_validate :: proc(
 		return
 	}
 
-	scratch: [LIVE_CAP]u8
-	defer crypto.zero_explicit(&scratch, size_of(scratch))
 	preview: quic.Crypto_Reassembly
-	preview_ready := false
+	preview_ready, previewed := false, false
+	defer if previewed {
+		crypto.zero_explicit(raw_data(handshake_preview), len(handshake_preview))
+	}
+
 	at := 0
 
 	for at < len(plain) {
@@ -235,12 +258,27 @@ handshake_frames_validate :: proc(
 						return
 					}
 
-					if len(base.buf) > len(scratch) {
+					if len(base.buf) > LIVE_CAP {
 						check.error_code = 0x0d
 						return
 					}
 
-					if cloned := quic.crypto_reassembly_clone(&preview, base, scratch[:]);
+					if handshake_preview == nil {
+						made, failed := mem.alloc_bytes_non_zeroed(
+							LIVE_CAP,
+							allocator = runtime.heap_allocator(),
+						)
+
+						if failed != nil {
+							check.error_code = 1
+							return
+						}
+
+						handshake_preview = made
+					}
+
+					previewed = true
+					if cloned := quic.crypto_reassembly_clone(&preview, base, handshake_preview);
 					   cloned != .None {
 						check.error_code = 1
 						return

@@ -607,6 +607,7 @@ h3_client_exchange_fits_a_default_thread_stack :: proc(t: ^testing.T) {
 			job.result = result.error
 			// Not a thread of core:thread: its scratch is freed here.
 			quic.scratch_release()
+			handshake_preview_release()
 			job.done = true
 			return nil
 		},
