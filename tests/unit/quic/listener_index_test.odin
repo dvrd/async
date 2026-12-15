@@ -342,17 +342,36 @@ index_zero_check :: proc(
 	old_size: int,
 	location := #caller_location,
 ) -> ([]byte, mem.Allocator_Error) {
-	if mode == .Free && old != nil {
-		for b in ([^]u8)(old)[:old_size] {
+	count :: proc(old: rawptr, size: int) {
+		for b in ([^]u8)(old)[:size] {
 			index_freed_secrets += int(b != 0)
 		}
+	}
+
+	if mode == .Free && old != nil {
+		count(old, old_size)
+	}
+
+	// A resize moves the block: the old one is freed as it is.
+	if (mode == .Resize || mode == .Resize_Non_Zeroed) && old != nil {
+		block, error := runtime.heap_allocator_proc(data, .Alloc, size, alignment, nil, 0, location)
+
+		if error != nil {
+			return nil, error
+		}
+
+		copy(block, ([^]u8)(old)[:min(old_size, size)])
+		count(old, old_size)
+		_, _ = runtime.heap_allocator_proc(data, .Free, 0, 0, old, old_size, location)
+		return block, nil
 	}
 
 	return runtime.heap_allocator_proc(data, mode, size, alignment, old, old_size, location)
 }
 
-// Reset tokens leave the index's memory zeroed: the tables a grow drains
-// and those freed at the end. Before, both went back as they were.
+// Reset tokens leave the index's memory zeroed: the tables a grow drains,
+// the records as they grow, and all of it freed at the end. Before, the
+// tables went back as they were.
 @(test)
 index_frees_its_tables_zeroed :: proc(t: ^testing.T) {
 	ix: Listener_Index
@@ -413,4 +432,46 @@ index_rehashes_a_long_run_under_a_new_key :: proc(t: ^testing.T) {
 	}
 
 	testing.expectf(t, worst <= 16, "a lookup compared %d entries", worst)
+}
+
+// After a burst, the index gives its room back: below an eighth in use it
+// moves, a few positions per operation as a grow does, to a table half as
+// large, until it is no larger than eight times what it holds. Before, a
+// table kept the size of its largest load.
+@(test)
+index_shrinks_after_a_burst :: proc(t: ^testing.T) {
+	ix: Listener_Index
+	index_init(&ix, context.allocator)
+	defer index_destroy(&ix)
+	key: [8]u8
+	BURST :: 8192
+	KEPT :: 100
+
+	for i in 0 ..< BURST {
+		(^u64)(&key[0])^ = u64(i)
+		_ = index_insert(&ix, .Connection_Id, key[:], u32(i))
+	}
+
+	peak := len(ix.current.entries)
+	testing.expect(t, peak >= 2 * BURST)
+
+	for i in KEPT ..< BURST {
+		(^u64)(&key[0])^ = u64(i)
+		old_cursor := ix.cursor
+		was_moving := ix.old.entries != nil
+		testing.expect(t, index_remove(&ix, .Connection_Id, key[:], u32(i)))
+
+		if was_moving && ix.old.entries != nil {
+			testing.expect(t, ix.cursor - old_cursor <= INDEX_MIGRATE_STEP)
+		}
+	}
+
+	size := len(ix.current.entries) + len(ix.old.entries)
+	testing.expectf(t, size <= 2 * 8 * KEPT, "%d positions for %d keys, %d at the peak", size, KEPT, peak)
+	found: [1]u32
+
+	for i in 0 ..< KEPT {
+		(^u64)(&key[0])^ = u64(i)
+		testing.expect_value(t, index_lookup(&ix, .Connection_Id, key[:], found[:]), 1)
+	}
 }

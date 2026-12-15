@@ -22,7 +22,13 @@ import "core:mem"
 // tables and insertions go to the new one. An insertion that probes past
 // INDEX_PROBE_LIMIT starts the same move into a table of the same size under
 // a new key: a run that long is chance, which a new key undoes, never a
-// client's choice.
+// client's choice. Below an eighth of its positions in use the table moves,
+// the same way, to one half as large.
+//
+// The keys live in records that keep their place (Index_Record): an entry
+// of the table is a hash and a record's number, and a connection keeps the
+// numbers of its records, chained through Index_Record.next, to remove them
+// by.
 Index_Kind :: enum u8 {
 	Connection_Id,
 	Reset_Token,
@@ -44,26 +50,38 @@ INDEX_TOKEN_SLOTS :: 1
 // insertions); 128 is past it.
 INDEX_PROBE_LIMIT :: 128
 
-// Why index_insert added nothing.
+// Why index_enter or index_insert added nothing.
 Index_Error :: enum u8 {
 	None,
 	// The key already names its most connections (INDEX_KEY_SLOTS,
 	// INDEX_TOKEN_SLOTS).
 	Crowded,
-	// The allocator refused a grow.
+	// The allocator refused a grow, or a record.
 	Out_Of_Memory,
+}
+
+// A key the index holds for a slot. Records are numbered from 1 and keep
+// their number while they live; zero names none.
+Index_Record :: struct {
+	key:     [INDEX_KEY_BYTES]u8,
+	len:     u8,
+	kind:    Index_Kind,
+	// In the table (index_enter).
+	indexed: bool,
+	// Left out of the table because the allocator refused (the listener's
+	// count of connection ids it lacks, Listener.unindexed).
+	missing: bool,
+	slot:    u32,
+	// The next record of the same connection, or of the free list.
+	next:    u32,
 }
 
 Index_Entry :: struct {
 	// The key's hash, never zero; zero marks an empty entry.
-	hash: u32,
-	slot: u32,
-	len:  u8,
-	kind: Index_Kind,
-	// Removed from the old table of a grow under way (index_remove): kept
-	// as a tombstone until the grow moves past it.
-	dead: bool,
-	key:  [INDEX_KEY_BYTES]u8,
+	hash:   u32,
+	// The record; zero, with a hash, marks an entry removed from the old
+	// table of a move under way (a tombstone, until the move passes it).
+	record: u32,
 }
 
 Index_Table :: struct {
@@ -75,23 +93,36 @@ Index_Table :: struct {
 
 Listener_Index :: struct {
 	allocator: mem.Allocator,
-	// current takes insertions; old, while not nil, holds the entries a grow
+	// current takes insertions; old, while not nil, holds the entries a move
 	// has not moved yet, from cursor on.
 	current:   Index_Table,
 	old:       Index_Table,
 	cursor:    int,
+	// Record 0 is never used; free chains the records given back.
+	records:   [dynamic]Index_Record,
+	free:      u32,
 }
 
 index_init :: proc(ix: ^Listener_Index, allocator: mem.Allocator) {
 	ix^ = { allocator = allocator }
+	ix.records = make([dynamic]Index_Record, ix.allocator)
 	crypto.rand_bytes(ix.current.key[:])
 }
 
-// Frees the tables, zeroed first: they hold the reset tokens peers gave.
+// Frees the tables and the records, zeroed first: records hold the reset
+// tokens peers gave.
 index_destroy :: proc(ix: ^Listener_Index) {
 	table_free(ix, &ix.current)
 	table_free(ix, &ix.old)
 	ix.cursor = 0
+
+	if cap(ix.records) > 0 {
+		crypto.zero_explicit(raw_data(ix.records), cap(ix.records) * size_of(Index_Record))
+	}
+
+	delete(ix.records)
+	ix.records = nil
+	ix.free = 0
 }
 
 table_free :: proc(ix: ^Listener_Index, t: ^Index_Table) {
@@ -103,7 +134,7 @@ table_free :: proc(ix: ^Listener_Index, t: ^Index_Table) {
 	crypto.zero_explicit(t, size_of(t^))
 }
 
-// The entries the index holds.
+// The entries the tables hold.
 index_count :: proc(ix: ^Listener_Index) -> int {
 	return ix.current.count + ix.old.count
 }
@@ -119,23 +150,92 @@ index_hash :: proc(t: ^Index_Table, kind: Index_Kind, key: []u8) -> u32 {
 	return max(hash, 1)
 }
 
-index_matches :: proc(e: ^Index_Entry, hash: u32, kind: Index_Kind, key: []u8) -> bool {
-	if e.hash != hash || e.kind != kind || int(e.len) != len(key) {
+index_record :: proc(ix: ^Listener_Index, id: u32) -> ^Index_Record {
+	assert(id > 0 && int(id) < len(ix.records))
+	return &ix.records[id]
+}
+
+// A record of key for slot, not yet in the table. Zero and .Out_Of_Memory
+// when the allocator refused.
+index_record_make :: proc(
+	ix: ^Listener_Index,
+	kind: Index_Kind,
+	key: []u8,
+	slot: u32,
+) -> (
+	u32,
+	Index_Error,
+) {
+	assert(len(key) > 0 && len(key) <= INDEX_KEY_BYTES)
+	id := ix.free
+
+	if id != 0 {
+		ix.free = ix.records[id].next
+	} else {
+		// Record 0 is never used.
+		n := max(len(ix.records), 1)
+
+		if n + 1 > cap(ix.records) && !records_grow(ix) {
+			return 0, .Out_Of_Memory
+		}
+
+		resize(&ix.records, n + 1)
+		id = u32(n)
+	}
+
+	r := &ix.records[id]
+	r^ = { len = u8(len(key)), kind = kind, slot = slot }
+	copy(r.key[:], key)
+
+	return id, .None
+}
+
+// Doubles the room for records (at least 16). The old block is zeroed
+// before it goes back: records hold reset tokens. False when the allocator
+// refused.
+records_grow :: proc(ix: ^Listener_Index) -> bool {
+	size := max(16, 2 * cap(ix.records))
+	grown, error := make([dynamic]Index_Record, len(ix.records), size, ix.allocator)
+
+	if error != nil {
 		return false
 	}
 
-	return string(e.key[:e.len]) == string(key)
+	copy(grown[:], ix.records[:])
+
+	if cap(ix.records) > 0 {
+		crypto.zero_explicit(raw_data(ix.records), cap(ix.records) * size_of(Index_Record))
+	}
+
+	delete(ix.records)
+	ix.records = grown
+
+	return true
 }
 
-// Adds key → slot, unless the key names its most connections already
-// (.Crowded) or the allocator refused a grow (.Out_Of_Memory); the index is
-// then unchanged.
-index_insert :: proc(ix: ^Listener_Index, kind: Index_Kind, key: []u8, slot: u32) -> Index_Error {
-	assert(len(key) > 0 && len(key) <= INDEX_KEY_BYTES)
-	index_migrate(ix)
-	most := INDEX_TOKEN_SLOTS if kind == .Reset_Token else INDEX_KEY_SLOTS
+// Gives a record back, out of the table first, zeroed.
+index_record_free :: proc(ix: ^Listener_Index, id: u32) {
+	index_leave(ix, id)
+	r := index_record(ix, id)
+	crypto.zero_explicit(r, size_of(r^))
+	r.next = ix.free
+	ix.free = id
+}
 
-	if index_lookup(ix, kind, key, nil) >= most {
+record_matches :: proc(r: ^Index_Record, kind: Index_Kind, key: []u8) -> bool {
+	return r.kind == kind && string(r.key[:r.len]) == string(key)
+}
+
+// Puts record id in the table, unless its key names its most connections
+// already (.Crowded) or the allocator refused a grow (.Out_Of_Memory); the
+// table is then unchanged.
+index_enter :: proc(ix: ^Listener_Index, id: u32) -> Index_Error {
+	r := index_record(ix, id)
+	assert(!r.indexed)
+	index_migrate(ix)
+	most := INDEX_TOKEN_SLOTS if r.kind == .Reset_Token else INDEX_KEY_SLOTS
+
+	if index_lookup(ix, r.kind, r.key[:r.len], nil) >= most {
 		return .Crowded
 	}
 
@@ -145,14 +245,8 @@ index_insert :: proc(ix: ^Listener_Index, kind: Index_Kind, key: []u8, slot: u32
 		}
 	}
 
-	e := Index_Entry {
-		hash = index_hash(&ix.current, kind, key),
-		slot = slot,
-		len  = u8(len(key)),
-		kind = kind,
-	}
-
-	copy(e.key[:], key)
+	r.indexed = true
+	e := Index_Entry { hash = index_hash(&ix.current, r.kind, r.key[:r.len]), record = id }
 
 	// A refused rehash leaves the run as it is: still correct, only longer.
 	if table_put(&ix.current, e) > INDEX_PROBE_LIMIT && ix.old.entries == nil {
@@ -162,34 +256,93 @@ index_insert :: proc(ix: ^Listener_Index, kind: Index_Kind, key: []u8, slot: u32
 	return .None
 }
 
-// Removes key → slot. False when the index does not hold it.
+// Takes record id out of the table, if it is there. A table an eighth used
+// starts moving to one half as large.
+index_leave :: proc(ix: ^Listener_Index, id: u32) {
+	r := index_record(ix, id)
+
+	if !r.indexed {
+		return
+	}
+
+	index_migrate(ix)
+	r.indexed = false
+	key := r.key[:r.len]
+	taken := table_take(ix, &ix.current, index_hash(&ix.current, r.kind, key), id)
+
+	if !taken {
+		taken = ix.old.entries != nil && old_take(ix, index_hash(&ix.old, r.kind, key), id)
+	}
+
+	assert(taken, "an indexed record is in a table")
+	size := len(ix.current.entries)
+
+	if ix.old.entries == nil && size > INDEX_MIN_ENTRIES && 8 * ix.current.count < size {
+		// Refused, the table stays as large: correct, only less used.
+		_ = index_grow(ix, size / 2)
+	}
+}
+
+// Adds key → slot: a record, in the table. On .Crowded or .Out_Of_Memory
+// nothing is added.
+index_insert :: proc(ix: ^Listener_Index, kind: Index_Kind, key: []u8, slot: u32) -> Index_Error {
+	id, made := index_record_make(ix, kind, key, slot)
+
+	if made != nil {
+		return made
+	}
+
+	if error := index_enter(ix, id); error != nil {
+		index_record_free(ix, id)
+		return error
+	}
+
+	return .None
+}
+
+// Removes key → slot and its record. False when the index does not hold it.
 index_remove :: proc(ix: ^Listener_Index, kind: Index_Kind, key: []u8, slot: u32) -> bool {
 	if len(key) == 0 || len(key) > INDEX_KEY_BYTES {
 		return false
 	}
 
-	index_migrate(ix)
+	ids: [INDEX_KEY_SLOTS]u32
+	n := index_find(ix, kind, key, ids[:])
 
-	if table_take(&ix.current, index_hash(&ix.current, kind, key), kind, key, slot) {
-		return true
+	for id in ids[:min(n, len(ids))] {
+		if ix.records[id].slot == slot {
+			index_record_free(ix, id)
+			return true
+		}
 	}
 
-	return ix.old.entries != nil && old_take(ix, index_hash(&ix.old, kind, key), kind, key, slot)
+	return false
 }
 
 // The slots under key, at most len(dst) of them. Their number, which may be
 // larger than len(dst).
 index_lookup :: proc(ix: ^Listener_Index, kind: Index_Kind, key: []u8, dst: []u32) -> int {
+	ids: [INDEX_KEY_SLOTS]u32
+	n := index_find(ix, kind, key, ids[:])
+
+	for id, i in ids[:min(n, len(ids), len(dst))] {
+		dst[i] = ix.records[id].slot
+	}
+
+	return n
+}
+
+// The records under key, at most len(dst) of them, and their number.
+index_find :: proc(ix: ^Listener_Index, kind: Index_Kind, key: []u8, dst: []u32) -> int {
 	if len(key) == 0 || len(key) > INDEX_KEY_BYTES {
 		return 0
 	}
 
-	hash := index_hash(&ix.current, kind, key)
-	found := table_find(&ix.current, hash, kind, key, dst, 0, 0)
+	found := table_find(ix, &ix.current, index_hash(&ix.current, kind, key), kind, key, dst, 0, 0)
 
 	if ix.old.entries != nil {
-		hash = index_hash(&ix.old, kind, key)
-		found = table_find(&ix.old, hash, kind, key, dst, found, ix.cursor)
+		hash := index_hash(&ix.old, kind, key)
+		found = table_find(ix, &ix.old, hash, kind, key, dst, found, ix.cursor)
 	}
 
 	return found
@@ -225,10 +378,10 @@ index_grow :: proc(ix: ^Listener_Index, size: int) -> bool {
 	return true
 }
 
-// Moves the entries of up to INDEX_MIGRATE_STEP positions of a grow under
+// Moves the entries of up to INDEX_MIGRATE_STEP positions of a move under
 // way. The old table's positions below cursor are empty because their
-// entries moved, not because a probe may end there: lookups in it go on past
-// them (table_find's moved), and removals there leave tombstones instead of
+// entries moved, not because a probe may end there: lookups in it go on at
+// cursor (old_next), and removals there leave tombstones instead of
 // shifting entries back (old_take).
 index_migrate :: proc(ix: ^Listener_Index) {
 	if ix.old.entries == nil {
@@ -241,10 +394,10 @@ index_migrate :: proc(ix: ^Listener_Index) {
 		e := &ix.old.entries[ix.cursor]
 
 		if e.hash != 0 {
-			if !e.dead {
-				moved := e^
-				moved.hash = index_hash(&ix.current, e.kind, e.key[:e.len])
-				table_put(&ix.current, moved)
+			if e.record != 0 {
+				r := &ix.records[e.record]
+				hash := index_hash(&ix.current, r.kind, r.key[:r.len])
+				table_put(&ix.current, { hash = hash, record = e.record })
 				ix.old.count -= 1
 			}
 
@@ -287,10 +440,11 @@ old_next :: proc(at, mask, cursor: int) -> int {
 	return cursor if next < cursor else next
 }
 
-// Adds the slots under key to dst from found on. Positions below moved are
-// empty only because a grow moved their entries (index_migrate): a probe goes
-// on past them.
+// Adds the records under key to dst from found on. Positions below moved
+// are empty only because a move took their entries (index_migrate): a probe
+// goes on at moved.
 table_find :: proc(
+	ix: ^Listener_Index,
 	t: ^Index_Table,
 	hash: u32,
 	kind: Index_Kind,
@@ -315,9 +469,11 @@ table_find :: proc(
 			index_probes += 1
 		}
 
-		if !t.entries[at].dead && index_matches(&t.entries[at], hash, kind, key) {
+		e := t.entries[at]
+
+		if e.hash == hash && e.record != 0 && record_matches(&ix.records[e.record], kind, key) {
 			if found < len(dst) {
-				dst[found] = t.entries[at].slot
+				dst[found] = e.record
 			}
 
 			found += 1
@@ -327,10 +483,10 @@ table_find :: proc(
 	return found
 }
 
-// Empties the entry key → slot and shifts back the entries after it that
+// Empties the entry of record id and shifts back the entries after it that
 // probed past it, so every lookup still ends at the first empty entry and
 // the table needs no tombstones (backward-shift deletion).
-table_take :: proc(t: ^Index_Table, hash: u32, kind: Index_Kind, key: []u8, slot: u32) -> bool {
+table_take :: proc(ix: ^Listener_Index, t: ^Index_Table, hash: u32, id: u32) -> bool {
 	if t.count == 0 {
 		return false
 	}
@@ -343,9 +499,7 @@ table_take :: proc(t: ^Index_Table, hash: u32, kind: Index_Kind, key: []u8, slot
 			index_probes += 1
 		}
 
-		e := &t.entries[at]
-
-		if e.slot == slot && index_matches(e, hash, kind, key) {
+		if t.entries[at].record == id {
 			break
 		}
 
@@ -378,10 +532,10 @@ table_take :: proc(t: ^Index_Table, hash: u32, kind: Index_Kind, key: []u8, slot
 	return true
 }
 
-// Removes key → slot from the old table of a grow under way: a tombstone,
+// Removes record id from the old table of a move under way: a tombstone,
 // since shifting entries back across the moved positions would cut the
 // probes that pass them.
-old_take :: proc(ix: ^Listener_Index, hash: u32, kind: Index_Kind, key: []u8, slot: u32) -> bool {
+old_take :: proc(ix: ^Listener_Index, hash: u32, id: u32) -> bool {
 	t := &ix.old
 	mask := len(t.entries) - 1
 	at := int(hash) & mask
@@ -395,10 +549,8 @@ old_take :: proc(ix: ^Listener_Index, hash: u32, kind: Index_Kind, key: []u8, sl
 			index_probes += 1
 		}
 
-		e := &t.entries[at]
-
-		if !e.dead && e.slot == slot && index_matches(e, hash, kind, key) {
-			e.dead = true
+		if t.entries[at].record == id {
+			t.entries[at].record = 0
 			t.count -= 1
 			return true
 		}

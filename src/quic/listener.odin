@@ -57,16 +57,12 @@ Listener_Inbox :: struct {
 // gave it.
 LISTENER_KEYS :: 3 + 2 * CID_SLOTS
 
+// A key gathered for the index (listener_keys_of), while it is compared with
+// the connection's records.
 Listener_Key :: struct {
-	kind:    Index_Kind,
-	len:     u8,
-	key:     [INDEX_KEY_BYTES]u8,
-	// In the index. A key it would not take (.Crowded, .Out_Of_Memory) is
-	// tried again at each listener_index_sync.
-	indexed: bool,
-	// A connection id left out because the allocator refused: counted in
-	// Listener.unindexed.
-	missing: bool,
+	kind: Index_Kind,
+	len:  u8,
+	key:  [INDEX_KEY_BYTES]u8,
 }
 
 // What a slot of the table holds, for the lists and counters that keep the
@@ -161,9 +157,11 @@ Server_Conn :: struct {
 	scid:                                          [SERVER_CID_LEN]u8,
 	odcid:                                         [20]u8,
 	odcid_len:                                     int,
-	// The keys the listener indexed it under (listener_index_sync).
-	keys:                                          [LISTENER_KEYS]Listener_Key,
-	keys_n:                                        int,
+	// The first of its records in the listener's index (Index_Record, the
+	// rest chained through next), and the connection ids it has no record
+	// for because the allocator refused one (listener_index_sync).
+	keys:                                          u32,
+	keys_unrecorded:                               u8,
 	retry:                                         Retry_Admission,
 	admitted_at:                                   time.Time,
 	request_quiet_at:                              i64,
@@ -501,7 +499,7 @@ listener_keys_of :: proc(p: ^Server_Conn, dst: ^[LISTENER_KEYS]Listener_Key) -> 
 // Brings the index up to the keys the connection in slot i has now: those
 // it dropped (retired ids, ended paths) leave it, those it gained join it,
 // and those the index would not take before are tried again. A connection
-// id the index would not take (the allocator refused a grow) counts in
+// id the index has no room for (the allocator refused) counts in
 // Listener.unindexed: while any does, an unknown short header is answered
 // with no stateless reset (listener_reset_reply), since it may be one of
 // that connection's. A reset token it would not take (another connection
@@ -512,61 +510,99 @@ listener_index_sync :: proc(s: ^Listener, i: int) {
 	defer crypto.zero_explicit(&now, size_of(now))
 	n := listener_keys_of(p, &now)
 
-	if !listener_keys_same(now[:n], p.keys[:p.keys_n]) {
+	if !listener_keys_same(s, now[:n], p.keys) {
 		listener_index_forget(s, i)
-		copy(p.keys[:], now[:n])
-		p.keys_n = n
+		listener_index_record(s, i, now[:n])
 	}
 
-	for &k in p.keys[:p.keys_n] {
-		if k.indexed {
+	for id := p.keys; id != 0; id = index_record(&s.index, id).next {
+		r := index_record(&s.index, id)
+
+		if r.indexed {
 			continue
 		}
 
-		error := index_insert(&s.index, k.kind, k.key[:k.len], u32(i))
-		k.indexed = error == nil
-		missing := k.kind == .Connection_Id && error == .Out_Of_Memory
+		error := index_enter(&s.index, id)
+		missing := r.kind == .Connection_Id && error == .Out_Of_Memory
 
-		if missing != k.missing {
+		if missing != r.missing {
 			s.unindexed += 1 if missing else -1
-			k.missing = missing
+			r.missing = missing
 		}
 	}
 }
 
-// Whether two lists of keys name the same keys in the same order, indexed
-// or not.
-listener_keys_same :: proc(a, b: []Listener_Key) -> bool {
-	if len(a) != len(b) {
-		return false
-	}
+// Whether the records chained from first name keys, in that order.
+listener_keys_same :: proc(s: ^Listener, keys: []Listener_Key, first: u32) -> bool {
+	id := first
 
-	for &k, i in a {
-		if k.kind != b[i].kind || string(k.key[:k.len]) != string(b[i].key[:b[i].len]) {
+	for &k in keys {
+		if id == 0 {
 			return false
 		}
+
+		r := index_record(&s.index, id)
+
+		if !record_matches(r, k.kind, k.key[:k.len]) {
+			return false
+		}
+
+		id = r.next
 	}
 
-	return true
+	return id == 0
 }
 
-// Removes the connection in slot i from the index.
+// Makes the records of keys for the connection in slot i, in order, not yet
+// in the table. A connection id the allocator gives no record counts in
+// Listener.unindexed; the keys then differ from the records, and the next
+// update makes them again.
+listener_index_record :: proc(s: ^Listener, i: int, keys: []Listener_Key) {
+	p := s.peers[i]
+	assert(p.keys == 0 && p.keys_unrecorded == 0)
+	last: u32 = 0
+
+	for &k in keys {
+		id, error := index_record_make(&s.index, k.kind, k.key[:k.len], u32(i))
+
+		if error != nil {
+			if k.kind == .Connection_Id {
+				p.keys_unrecorded += 1
+				s.unindexed += 1
+			}
+
+			continue
+		}
+
+		if last == 0 {
+			p.keys = id
+		} else {
+			index_record(&s.index, last).next = id
+		}
+
+		last = id
+	}
+}
+
+// Removes the connection in slot i from the index, its records with it.
 listener_index_forget :: proc(s: ^Listener, i: int) {
 	p := s.peers[i]
 
-	for &k in p.keys[:p.keys_n] {
-		if k.indexed {
-			removed := index_remove(&s.index, k.kind, k.key[:k.len], u32(i))
-			assert(removed)
-		}
+	for id := p.keys; id != 0; {
+		r := index_record(&s.index, id)
+		next := r.next
 
-		if k.missing {
+		if r.missing {
 			s.unindexed -= 1
 		}
+
+		index_record_free(&s.index, id)
+		id = next
 	}
 
-	crypto.zero_explicit(&p.keys, size_of(p.keys))
-	p.keys_n = 0
+	s.unindexed -= int(p.keys_unrecorded)
+	p.keys = 0
+	p.keys_unrecorded = 0
 }
 
 // The slot of the connection a datagram for cid from from belongs to, or
@@ -1045,8 +1081,9 @@ listener_table_destroy :: proc(s: ^Listener) {
 listener_table_bytes :: proc(s: ^Listener) -> int {
 	per_slot := size_of(^Server_Conn) + size_of(time.Time) + size_of(Listener_Slot)
 	entries := len(s.index.current.entries) + len(s.index.old.entries)
+	index := entries * size_of(Index_Entry) + cap(s.index.records) * size_of(Index_Record)
 
-	return s.table_size * per_slot + cap(s.free) * size_of(i32) + entries * size_of(Index_Entry)
+	return s.table_size * per_slot + cap(s.free) * size_of(i32) + index
 }
 
 // Frees the table's arrays, all table_size of them.
