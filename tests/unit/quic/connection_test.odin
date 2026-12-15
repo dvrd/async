@@ -1,6 +1,7 @@
 package quic
 
 import "core:log"
+import "core:math/bits"
 import "core:mem"
 import "core:testing"
 
@@ -1125,6 +1126,33 @@ ack_work_fixture :: proc(t: ^testing.T, c: ^Connection) {
 	testing.expect_value(t, c.tx_used, len(c.tx))
 }
 
+// The most steps take_ack takes for an ACK of ranges ranges that shows lost
+// lost packets, whatever the tables hold.
+ack_work_bound :: proc(ranges, lost: int) -> int {
+	search :: proc(n: int) -> int {
+		return int(bits.log2(uint(n))) + 1
+	}
+
+	// A search per range: the model's order for ECN and for recovery, the
+	// post-handshake entries and the journal's order.
+	bound := ranges * 2 * search(K_MAX_PACKETS_PER_SPACE)
+	bound += ranges * (search(CONNECTION_PACKETS) + search(TX_ORDER))
+	// A search of the ranges per connection ID entry and the path MTU probe.
+	bound += (CID_SLOTS + CID_CONTROL_SLOTS + 1) * search(ranges)
+	// A search per packet the model retires, acknowledged or lost, to take
+	// it out of its order, and per lost packet in the journal and the
+	// post-handshake entries.
+	bound += K_MAX_PACKETS_PER_SPACE * search(K_MAX_PACKETS_PER_SPACE)
+	bound += lost * (search(TX_ORDER) + search(CONNECTION_PACKETS))
+	// A step per packet or entry: the model's packets acknowledged, walked
+	// for ECN and for recovery and three times more there, the packets held
+	// below the largest acknowledged and the model's look at its packets for
+	// loss; the post-handshake entries walked and trimmed twice; the
+	// journal's order walked for the acknowledged entries and the lost ones.
+	bound += 7 * K_MAX_PACKETS_PER_SPACE + 3 * CONNECTION_PACKETS + 2 * TX_ORDER
+	return bound
+}
+
 // The peer chooses an ACK's ranges. However it splits them, taking an ACK
 // costs a search per range and a step per packet or entry it acknowledges or
 // shows lost, in every table that holds sent packets, and takes no memory:
@@ -1158,6 +1186,8 @@ ack_work_is_bounded_under_fragmented_ranges :: proc(t: ^testing.T) {
 	}
 
 	log.infof("an ACK of %d ranges took %d steps", len(parsed.ack_ranges), ack_steps)
+	bound := ack_work_bound(len(parsed.ack_ranges), K_MAX_PACKETS_PER_SPACE)
+	testing.expectf(t, ack_steps <= bound, "%d steps, bound %d", ack_steps, bound)
 	testing.expect_value(t, tracker.total_allocation_count, 0)
 	// Half the packets acknowledged, the other half lost.
 	testing.expect_value(t, c.model.live_packets, 0)
@@ -1166,4 +1196,38 @@ ack_work_is_bounded_under_fragmented_ranges :: proc(t: ^testing.T) {
 	for sent in c.post_handshake.packets {
 		testing.expect(t, !sent.active)
 	}
+}
+
+// An ACK of one range costs a search per table and a step per packet the
+// range holds, however full the tables, plus the model's look at its
+// packets for loss: here ten packets over full tables, nothing lost.
+@(test)
+ack_work_of_one_range_walks_only_its_packets :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	ack_work_fixture(t, c)
+	parsed := Parsed {
+		ack         = true,
+		ack_largest = 27,
+	}
+	ack_range_add(&parsed, 0, 27)
+	ack_steps = 0
+	e := take_ack(c, 2000, .One_RTT, .Application, &parsed)
+	testing.expect_value(t, e, Connection_Error.None)
+	log.infof("an ACK of one range of 10 packets took %d steps", ack_steps)
+	testing.expect_value(t, c.model.live_packets, CONNECTION_PACKETS - 10)
+	testing.expect_value(t, c.tx_used, len(c.tx) - 10 * PACKET_STREAM_FRAMES)
+	search :: proc(n: int) -> int {
+		return int(bits.log2(uint(n))) + 1
+	}
+
+	searches := 2 * search(K_MAX_PACKETS_PER_SPACE)
+	searches += search(CONNECTION_PACKETS) + search(TX_ORDER)
+	searches += CID_SLOTS + CID_CONTROL_SLOTS + 1
+	// Each acknowledged packet: walked for ECN and recovery, taken out of the
+	// model's order by a search, three times more in recovery, in the
+	// post-handshake entries (walked and trimmed) and its journal entries.
+	steps := 10 * (5 + search(K_MAX_PACKETS_PER_SPACE) + 2 + PACKET_STREAM_FRAMES)
+	bound := searches + steps + K_MAX_PACKETS_PER_SPACE
+	testing.expectf(t, ack_steps <= bound, "%d steps, bound %d", ack_steps, bound)
 }

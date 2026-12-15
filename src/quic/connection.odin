@@ -1075,7 +1075,11 @@ connection_on_timeout :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Conn
 // Takes what a packet's ACK frame acknowledges, or the packets it shows
 // lost, in every table that holds sent packets: ECN, post-handshake CRYPTO,
 // path migration, the path MTU probe, the journal and the recovery model.
-// The peer chooses the ranges; ack_steps counts the work in test builds.
+// The peer chooses the ranges, so no table compares its entries with each
+// of them: a table in packet-number order takes a search per range and a
+// step per entry a range holds, the others a search of the ranges per entry,
+// and the packets the model declares lost a search each. ack_steps counts
+// the work in test builds.
 take_ack :: proc(
 	c: ^Connection,
 	now: i64,
