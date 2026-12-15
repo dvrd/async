@@ -67,6 +67,29 @@ Server_Async_Config :: struct {
 	// Where a read submitted without a buffer gets one (Server_Async_Read_Buffer).
 	// Zero: a read with a zero-length buffer completes at once, with nothing.
 	read_buffer: Server_Async_Read_Buffer,
+	// A write the transport makes at once (Server_Async_Try_Write), for
+	// direct writes (server_async_write_direct). Zero: writes take the
+	// asynchronous path.
+	try_write:   Server_Async_Try_Write,
+}
+
+// A non-blocking write of the transport the connection runs over, for the
+// connection's task: it writes what the transport takes now and reports how
+// much, without waiting.
+Server_Async_Try_Write :: struct {
+	write: proc(user: rawptr, src: []u8) -> (int, Server_Async_Try_Write_Result, net.Network_Error),
+	user:  rawptr,
+}
+
+Server_Async_Try_Write_Result :: enum {
+	// Octets were written (count > 0, possibly fewer than asked).
+	Wrote,
+	// The transport takes nothing now.
+	Would_Block,
+	// The transport failed; the error says how.
+	Failed,
+	// The transport cannot write now (not on its task).
+	Unavailable,
 }
 
 // The buffer of a read submitted with none. Such a read waits for plaintext
@@ -2480,6 +2503,132 @@ server_async_read_direct :: proc(
 			return 0, .Fallback, nil
 		}
 	}
+}
+
+// Seals the plaintext of parts (their concatenation) into application data
+// records and writes them to the transport at once (Server_Async_Try_Write),
+// without an operation, when that is all of it: less than one record, or
+// whole records up to SERVER_ASYNC_BATCH_RECORDS (one batch). A write with
+// more, or with a part record past whole ones, falls back. Returns the
+// plaintext taken. The records go to _tx_wire, taken as an asynchronous
+// write's are and charged alike, and
+// what the transport does not take now stays there as the connection's
+// send (_tx), which goes out through the asynchronous path before anything
+// else: the connection is then not ready for another direct write until it
+// went. Only while server_async_direct_ready(s, true) and try_write is set;
+// .Fallback otherwise, and when the batch would reach the write key's bound
+// (the asynchronous drive sends the KeyUpdate first). A transport failure
+// fails the write direction (server_async_write_fail): .Failed.
+server_async_write_direct :: proc(
+	s: ^Server_Async_Conn,
+	parts: [][]u8,
+) -> (
+	int,
+	Server_Async_Direct,
+	net.Network_Error,
+) {
+	total := 0
+
+	for part in parts {
+		total += len(part)
+	}
+
+	try_write := s._config.try_write
+
+	if total == 0 || try_write.write == nil || !server_async_direct_ready(s, true) {
+		return 0, .Fallback, nil
+	}
+
+	// Nothing sealed before may still be on its way: this one would pass it.
+	assert(!s._tx.pending && !s._tx_done && s._write_op == nil && s._tx_kind == .None)
+	keys := server_async_keys(s)
+	count := min(total, SERVER_ASYNC_BATCH_RECORDS * MAX_PLAINTEXT_SIZE)
+
+	if count > MAX_PLAINTEXT_SIZE {
+		count -= count % MAX_PLAINTEXT_SIZE
+	}
+
+	if count < total {
+		// The rest would be a record of its own on the next call. The
+		// asynchronous path takes whole records and keeps the write in
+		// flight, so the caller's next write joins the rest (an HTTP/2
+		// driver queues its frames behind it) and records stay full.
+		return 0, .Fallback, nil
+	}
+
+	records := (count + MAX_PLAINTEXT_SIZE - 1) / MAX_PLAINTEXT_SIZE
+
+	if limit := record_protection_limit(&keys.write); limit != 0 &&
+	   keys.write.seq + u64(records) >= limit - 1 {
+		return 0, .Fallback, nil
+	}
+
+	s._direct = true
+	defer s._direct = false
+	size := records * SERVER_ASYNC_RECORD_BYTES
+
+	if len(s._tx_wire) != 0 && len(s._tx_wire) < size {
+		// A handshake record's buffer, zeroed when it was sent.
+		server_async_record_give(s, &s._tx_wire, 0)
+	}
+
+	if records > 1 && !server_async_record_try(s, &s._tx_wire, size) {
+		// No room for a batch: one record, as a write always could.
+		count, records, size = MAX_PLAINTEXT_SIZE, 1, SERVER_ASYNC_RECORD_BYTES
+	}
+
+	if !server_async_record_take(s, &s._tx_wire, size) {
+		return 0, .Failed, s._failure
+	}
+
+	n := 0
+
+	for at := 0; at < count; at += MAX_PLAINTEXT_SIZE {
+		sealed, e := engine_record_seal_parts(
+			&keys.write,
+			s._tx_wire[n:n + SERVER_ASYNC_RECORD_BYTES],
+			.Application_Data,
+			parts,
+			at,
+			min(MAX_PLAINTEXT_SIZE, count - at),
+		)
+
+		if e != nil {
+			server_async_fail(s, net.Connection_Error.Protocol_Failed, .Seal_Failed)
+			return 0, .Failed, s._failure
+		}
+
+		n += sealed
+	}
+
+	s._stats.direct_writes += records
+	sent, result, e := try_write.write(try_write.user, s._tx_wire[:n])
+
+	switch result {
+	case .Wrote:
+		assert(sent > 0 && sent <= n)
+	case .Would_Block, .Unavailable:
+		sent = 0
+	case .Failed:
+		failure := e if e != nil else net.Network_Error(net.TCP_Send_Error.Unknown)
+		server_async_record_give(s, &s._tx_wire, 0)
+		server_async_write_fail(s, failure, failure)
+		return 0, .Failed, failure
+	}
+
+	if sent == n {
+		s._stats.writes += 1
+		s._stats.written_records += records
+		server_async_record_give(s, &s._tx_wire, 0)
+		return count, .Done, nil
+	}
+
+	// The rest is the connection's send now, as an asynchronous write's
+	// would be: the transport takes it as it can, and nothing passes it.
+	copy(s._tx_wire, s._tx_wire[sent:n])
+	s._tx_plain_count, s._tx_records = 0, records
+	server_async_send_wire(s, n - sent, .Data, {})
+	return count, .Done, nil
 }
 
 // Reads what the transport holds now into the record buffer, after the

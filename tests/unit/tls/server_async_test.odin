@@ -1,5 +1,6 @@
 package tls
 
+import "core:bytes"
 import "core:crypto/aead"
 import "core:crypto/x25519"
 import "core:crypto/x509"
@@ -48,6 +49,11 @@ TCP_Test_Stream :: struct {
 	// could.
 	empty_hint:                      bool,
 	pump_on_try:                     ^Server_Async_Conn,
+	// The try_write shim: the most it takes a call (zero: all), whether it
+	// takes nothing, the error it fails with, and its calls.
+	try_write_max, try_writes:       int,
+	try_write_block:                 bool,
+	try_write_error:                 net.Network_Error,
 	// The server's certificates, which the connection borrows.
 	certificates:                    [1]^Certificate,
 }
@@ -312,7 +318,28 @@ tcp_test_try_config :: proc(stream: ^TCP_Test_Stream) -> Server_Async_Config {
 			empty = tcp_test_empty,
 			user = stream,
 		},
+		try_write = { write = tcp_test_try_write, user = stream },
 	}
+}
+
+tcp_test_try_write :: proc(
+	user: rawptr,
+	src: []u8,
+) -> (int, Server_Async_Try_Write_Result, net.Network_Error) {
+	s := cast(^TCP_Test_Stream)user
+	s.try_writes += 1
+	if s.try_write_error != nil {
+		return 0, .Failed, s.try_write_error
+	}
+	if s.try_write_block {
+		return 0, .Would_Block, nil
+	}
+	n := len(src)
+	if s.try_write_max > 0 {
+		n = min(n, s.try_write_max)
+	}
+	append(&s.output, ..src[:n])
+	return n, .Wrote, nil
 }
 
 tcp_test_empty :: proc(user: rawptr) -> bool {
@@ -3224,5 +3251,157 @@ server_async_read_direct_holds_off_a_pump_inside_it :: proc(t: ^testing.T) {
 	n, outcome, _ = server_async_read_direct(&s, buffer[:])
 	testing.expect_value(t, outcome, Server_Async_Direct.Done)
 	testing.expect_value(t, string(buffer[:n]), "second")
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+// A direct write seals the concatenation of its parts into a record and
+// sends it at once, with no operation; whole records go as one batch, and a
+// write that would leave a part record behind falls back.
+@(test)
+server_async_write_direct_seals_parts_and_sends_at_once :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	_, receiver, _ := tcp_test_establish(t, &s, &stream, &a, store, config = tcp_test_try_config(&stream))
+	at := len(stream.output)
+	parts := [3][]u8{ transmute([]u8)string("ab"), nil, transmute([]u8)string("cdef") }
+	n, outcome, e := server_async_write_direct(&s, parts[:])
+	testing.expect_value(t, outcome, Server_Async_Direct.Done)
+	testing.expect_value(t, e, nil)
+	testing.expect_value(t, n, 6)
+	testing.expect(t, stream.write == nil, "no operation went to the transport")
+	testing.expect_value(t, stream.try_writes, 1)
+	testing.expect_value(t, len(s._tx_wire), 0)
+
+	big := make([]u8, 2 * MAX_PLAINTEXT_SIZE)
+	defer delete(big)
+	for &b, i in big {
+		b = u8(i)
+	}
+	// Whole records go as one batch in one send.
+	one := [1][]u8{ big }
+	n, outcome, _ = server_async_write_direct(&s, one[:])
+	testing.expect_value(t, outcome, Server_Async_Direct.Done)
+	testing.expect_value(t, n, len(big))
+	testing.expect_value(t, stream.try_writes, 2)
+	// A part record past whole ones, or more than a batch, falls back: the
+	// asynchronous path keeps records full.
+	ragged := [2][]u8{ big, transmute([]u8)string("x") }
+	n, outcome, _ = server_async_write_direct(&s, ragged[:])
+	testing.expect_value(t, outcome, Server_Async_Direct.Fallback)
+	testing.expect_value(t, n, 0)
+	testing.expect_value(t, stream.try_writes, 2)
+
+	plain: [dynamic]u8
+	defer delete(plain)
+	testing.expect_value(t, tcp_test_open_all(t, &receiver, stream.output[:], at, &plain), 3)
+	testing.expect_value(t, string(plain[:6]), "abcdef")
+	testing.expect(t, bytes.equal(plain[6:], big))
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+// What the transport does not take of a direct write stays the
+// connection's send: the next direct write falls back instead of passing
+// it, the asynchronous path sends the rest first, and the records reach the
+// peer in order.
+@(test)
+server_async_write_direct_keeps_order_under_backpressure :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	for mode in 0 ..< 2 {
+		stream: TCP_Test_Stream
+		defer tcp_test_destroy(&stream)
+		a := TCP_Test_Audit {
+			backing = context.allocator,
+		}
+		s: Server_Async_Conn
+		_, receiver, _ := tcp_test_establish(t, &s, &stream, &a, store, config = tcp_test_try_config(&stream))
+		at := len(stream.output)
+		if mode == 0 {
+			stream.try_write_max = 10
+		} else {
+			stream.try_write_block = true
+		}
+		stream.hold_write = true
+		first := [1][]u8{ transmute([]u8)string("first response") }
+		n, outcome, _ := server_async_write_direct(&s, first[:])
+		testing.expect_value(t, outcome, Server_Async_Direct.Done)
+		testing.expect_value(t, n, len("first response"))
+		testing.expect(t, s._tx.pending, "the rest is the connection's send")
+
+		second := [1][]u8{ transmute([]u8)string("second") }
+		n, outcome, _ = server_async_write_direct(&s, second[:])
+		testing.expect_value(t, outcome, Server_Async_Direct.Fallback)
+		testing.expect_value(t, n, 0)
+
+		r: TCP_Test_Result
+		op := tcp_test_op(&r)
+		testing.expect_value(t, net.async_write(server_async_connection(&s), &op, second[0]), nil)
+		stream.hold_write = false
+		stream.try_write_max, stream.try_write_block = 0, false
+		tcp_test_send(&stream)
+		tcp_test_run(&stream)
+		for stream.write != nil {
+			tcp_test_send(&stream)
+			tcp_test_run(&stream)
+		}
+		testing.expect_value(t, r.calls, 1)
+		testing.expect_value(t, r.error, nil)
+
+		third := [1][]u8{ transmute([]u8)string("third") }
+		n, outcome, _ = server_async_write_direct(&s, third[:])
+		testing.expect_value(t, outcome, Server_Async_Direct.Done)
+
+		plain: [dynamic]u8
+		defer delete(plain)
+		testing.expect_value(t, tcp_test_open_all(t, &receiver, stream.output[:], at, &plain), 3)
+		testing.expect_value(t, string(plain[:]), "first responsesecondthird")
+		tcp_test_close(t, &s, &stream, &a)
+	}
+}
+
+// A transport that fails a direct write fails the write direction only:
+// later writes fail, and reads go on directly. A batch that would reach the
+// write key's bound falls back, for the KeyUpdate to go first.
+@(test)
+server_async_write_direct_failure_and_key_bound :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store, config = tcp_test_try_config(&stream))
+	limit := record_protection_limit(&server_async_keys(&s).write)
+	saved := server_async_keys(&s).write.seq
+	server_async_keys(&s).write.seq = limit - 2
+	data := [1][]u8{ transmute([]u8)string("x") }
+	_, outcome, _ := server_async_write_direct(&s, data[:])
+	testing.expect_value(t, outcome, Server_Async_Direct.Fallback)
+	server_async_keys(&s).write.seq = saved
+
+	stream.try_write_error = net.TCP_Send_Error.Connection_Closed
+	n, outcome2, e := server_async_write_direct(&s, data[:])
+	testing.expect_value(t, n, 0)
+	testing.expect_value(t, outcome2, Server_Async_Direct.Failed)
+	testing.expect_value(t, e, net.Network_Error(net.TCP_Send_Error.Connection_Closed))
+	tcp_test_run(&stream)
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	testing.expect(t, net.async_write(server_async_connection(&s), &op, data[0]) != nil)
+	stream.try_write_error = nil
+
+	tcp_test_record(&stream, &peer, .Application_Data, transmute([]u8)string("still read"))
+	buffer: [32]u8
+	got, read_outcome, _ := server_async_read_direct(&s, buffer[:])
+	testing.expect_value(t, read_outcome, Server_Async_Direct.Done)
+	testing.expect_value(t, string(buffer[:got]), "still read")
 	tcp_test_close(t, &s, &stream, &a)
 }

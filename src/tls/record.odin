@@ -342,15 +342,33 @@ engine_record_seal :: proc(
 	written: int,
 	error: Error,
 ) {
+	parts := [1][]u8{ body }
+
+	return engine_record_seal_parts(state, dst, content_type, parts[:], 0, len(body))
+}
+
+// engine_record_seal of a body gathered from parts: the size octets of their
+// concatenation from offset, copied into the record as it is sealed, so the
+// caller needs no buffer of its own for the body. No part may overlap dst.
+engine_record_seal_parts :: proc(
+	state: ^Record_Protection,
+	dst: []u8,
+	content_type: TLS_Content_Type,
+	parts: [][]u8,
+	offset, size: int,
+) -> (
+	written: int,
+	error: Error,
+) {
 	if err := protection_state_validate(state, false); err != nil {
 		return 0, err
 	}
 
-	if err := protection_content_validate(content_type, len(body)); err != nil {
+	if err := protection_content_validate(content_type, size); err != nil {
 		return 0, err
 	}
 
-	inner_size := len(body) + 1
+	inner_size := size + 1
 	encrypted_size := inner_size + GCM_TAG_SIZE
 	wire_size := RECORD_HEADER_SIZE + encrypted_size
 
@@ -358,8 +376,10 @@ engine_record_seal :: proc(
 		return 0, .Destination_Undersized
 	}
 
-	if bytes.alias(dst[:wire_size], body) {
-		return 0, .Overlapping_Buffers
+	for part in parts {
+		if bytes.alias(dst[:wire_size], part) {
+			return 0, .Overlapping_Buffers
+		}
 	}
 
 	header := record_header_encode(
@@ -371,8 +391,24 @@ engine_record_seal :: proc(
 	)
 	copy(dst[:RECORD_HEADER_SIZE], header[:])
 	inner := dst[RECORD_HEADER_SIZE:][:inner_size]
-	copy(inner, body)
-	inner[len(body)] = cast(u8)content_type
+	skip, filled := offset, 0
+
+	for part in parts {
+		if filled == size {
+			break
+		}
+
+		if skip >= len(part) {
+			skip -= len(part)
+			continue
+		}
+
+		filled += copy(inner[filled:size], part[skip:])
+		skip = 0
+	}
+
+	assert(filled == size, "the parts hold the body")
+	inner[size] = cast(u8)content_type
 	nonce := protection_nonce(state)
 	aead.seal_ctx(
 		&state.ctx,
