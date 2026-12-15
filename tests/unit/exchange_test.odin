@@ -1215,3 +1215,95 @@ exchange_notify_hears_the_producer :: proc(t: ^testing.T) {
 		exchange_destroy(&y)
 	}
 }
+
+exchange_test_count :: proc(user: rawptr) {
+	(cast(^int)user)^ += 1
+}
+
+// The ways a producer's call can end with the exchange torn down under it:
+// the old scope of a submitted chunk released last (submit), or the
+// exchange's own storage released last after the test let go of its scope
+// (cancel, fail, and finish through fail).
+Exchange_Teardown :: enum {
+	Submit,
+	Cancel,
+	Fail,
+	Finish,
+}
+
+// The producer's notify runs while the exchange is still whole, before any
+// release whose callbacks may destroy it: a teardown that destroys the
+// exchange in place (exchange_destroy zeroes it, the memory stays) leaves the
+// notify cleared, so a notify that ran after it would never be heard. Fails
+// without the order whether or not the sanitizer runs.
+@(test)
+exchange_notify_runs_before_a_release_that_destroys_the_exchange :: proc(t: ^testing.T) {
+	for teardown in Exchange_Teardown {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+		allocator := mem.tracking_allocator(&track)
+		callback := Metadata_Reentry {
+			backing = allocator,
+		}
+		root, e := budget.create_root({bytes = 100_000, streams = 1}, {metadata_reentry, &callback})
+		assert(e == .None)
+		destination, d := budget.create_child(root, {bytes = 100_000, streams = 1})
+		assert(d == .None)
+		binding, created := budget.create(root, {backing = allocator, metadata_allocator = allocator})
+		assert(created == nil)
+		item := new(Exchange_Body, allocator)
+		empty: owned.Chunk
+		calls := 0
+
+		if teardown == .Submit {
+			old, o := budget.create_child(root, {bytes = 100_000})
+			assert(o == .None)
+			bytes, allocated := budget.allocate(binding, 64)
+			assert(allocated == nil)
+			assert(budget.rebind_allocation(budget.allocator(binding), raw_data(bytes), old) == nil)
+			budget.release_scope(&old)
+			chunk, adopted := owned.take_slice(&bytes, budget.allocator(binding))
+			assert(adopted == nil)
+			managed_exchange(item, destination, allocator)
+			exchange_notify_set(item, exchange_test_count, &calls)
+			callback.item, callback.input, callback.armed = item, &chunk, true
+			testing.expect_value(t, exchange_submit(item, &chunk), Exchange_Submit_Result.Accepted)
+		} else {
+			config := Exchange_Config {
+				chunk_capacity     = 1,
+				max_retained_bytes = 256,
+				scope              = destination,
+			}
+			assert(exchange_init(item, .GET, config, allocator) == nil)
+			length := i64(-1) if teardown != .Finish else 8
+			assert(exchange_respond(item, {status = 200, content_length = length}) == nil)
+			chunk := plain_chunk(16)
+			assert(exchange_submit(item, &chunk) == .Accepted)
+			exchange_notify_set(item, exchange_test_count, &calls)
+			// The exchange holds the last reference to its scope now.
+			budget.release_scope(&destination)
+			callback.item, callback.input, callback.armed = item, &empty, true
+			switch teardown {
+			case .Cancel:
+				testing.expect(t, exchange_cancel(item))
+			case .Fail:
+				testing.expect(t, exchange_fail(item, .Capacity))
+			case .Finish:
+				// One octet of eight: the finish fails the exchange.
+				testing.expect(t, exchange_finish(item) != nil)
+			case .Submit:
+			}
+		}
+
+		testing.expectf(t, callback.calls == 1, "%v: the release did not destroy the exchange", teardown)
+		testing.expectf(t, calls == 1, "%v: the notify ran after the exchange was destroyed (%d calls)", teardown, calls)
+		exchange_destroy(item)
+		free(item, allocator)
+		budget.binding_release(&binding)
+		if teardown == .Submit {
+			budget.release_scope(&destination)
+		}
+		budget.release_scope(&root)
+		mem.tracking_allocator_destroy(&track)
+	}
+}

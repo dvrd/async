@@ -529,8 +529,9 @@ exchange_cancel :: proc(exchange: ^Exchange_Body) -> bool {
 	}
 
 	exchange.state = .Cancelled
-	exchange_release_storage(exchange)
+	// Before the release, whose callbacks may destroy the exchange.
 	exchange_notify(exchange)
+	exchange_release_storage(exchange)
 
 	return true
 }
@@ -542,8 +543,9 @@ exchange_fail :: proc(exchange: ^Exchange_Body, reason: Error) -> bool {
 
 	exchange.failure = reason
 	exchange.state = .Failed
-	exchange_release_storage(exchange)
+	// Before the release, whose callbacks may destroy the exchange.
 	exchange_notify(exchange)
+	exchange_release_storage(exchange)
 
 	return true
 }
