@@ -944,8 +944,9 @@ h3_server_failure :: proc(l: ^H3_Server) -> Error {
 }
 
 // Wakes the listener task from any thread: its next resume steps the
-// listener, servicing every connection with a request open, and runs every
-// handler whose request changed or has not answered.
+// listener, servicing every connection that has a request dispatched to a
+// handler (one the facade holds a record of), and runs every handler whose
+// request changed or has not answered.
 h3_server_wake :: proc(l: ^H3_Server) {
 	if l == nil || !any_thread_enter(&l._gate) {
 		return
