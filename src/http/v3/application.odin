@@ -19,6 +19,10 @@ Server_Request :: struct {
 	id:                        u64,
 	completed:                 bool,
 	peer:                      net.Endpoint,
+	// When the request's deadline (request_timeout) passes, on the wall
+	// clock: the handler's view of it, set by the capsule. The capsule
+	// keeps the deadline on its monotonic clock (In_Stream.deadline_us),
+	// so a write here changes nothing.
 	deadline:                  time.Time,
 	method, target, authority: string,
 	// :scheme as the client sent it; empty for a CONNECT without :protocol.

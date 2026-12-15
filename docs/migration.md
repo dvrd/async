@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed after it, so a consumer moving its pin from `v0.13.2` to the next release needs those.
 
+### An HTTP/3 request's deadline is kept on the monotonic clock (`shared:async/http/v3`)
+
+The capsule enforces a request's deadline, a done tunnel's closing deadline and `max_connection_duration` on its monotonic clock, so a step of the wall clock (NTP, a resumed VM) no longer moves them. `Server_Request.deadline` stays, the handler's view on the wall clock, but a handler that writes it no longer moves the deadline. Check: a handler that extended or shortened its request's deadline by writing that field.
+
 ### An HTTP/3 listener holds up to 1,048,576 connections, and grows its table as they come (`shared:async/http/v3`)
 
 `Live_Config.max_connections` (and `H3_Server_Config.max_connections`) may now be up to `MAX_LISTENER_CONNECTIONS`, 1 << 20, where it was 256; the default is still `LISTENER_CONNECTIONS` (32). The table, its connection-id index and the schedule of the listener start empty and grow with the connections held, so a large limit reserves nothing at listen. The `live_prepare` and `listener_listen` refusal below now reads 0 to 1,048,576. Check: a host that relied on a limit above 256 being refused.
