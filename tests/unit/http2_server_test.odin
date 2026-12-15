@@ -3277,6 +3277,7 @@ h2_sched_init :: proc(f: ^H2_Sched, streams: int, body_chunks: int = 0, block: [
 		streams = h2_server_has_streams,
 		rated   = h2_server_rated,
 		busy    = h2_server_busy,
+		pool_waiting = h2_server_pool_waiting,
 	}
 	d.reap = make([]http2.Stream_Handle, 2 * streams, heap)
 	d.reap_max = 2 * streams
@@ -3501,6 +3502,12 @@ h2_server_tunnel_accept_drops_the_body_rate_tick :: proc(t: ^testing.T) {
 	s._driver.task = nil
 	testing.expect_value(t, accepted, nil)
 	testing.expect_value(t, st.rate_check, Deadline{})
+	// The tunnel may write a frame, unless streams wait for a send pool
+	// chunk, which its frame would take ahead of them.
+	testing.expect_value(t, h2_tunnel_room(tunnel._state), s._driver.limits.frame_payload_bytes)
+	s._pool_count = 1
+	testing.expect_value(t, h2_tunnel_room(tunnel._state), 0)
+	s._pool_count = 0
 	// No account is ticked for it, and the heap holds nothing of it.
 	testing.expect(t, !st.rate_begun, "the tunnel's body rate account is still begun")
 	testing.expect_value(t, s._rated, 0)
@@ -3737,4 +3744,118 @@ h2_server_pool_waiters_cost_nothing_and_go_in_order :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expectf(t, len(order) >= 4 && order[0] == 3 && order[1] == 5 && order[2] == 7 && order[3] == 1, "the chunks went to streams %v", order[:])
+}
+
+// Writes everything the engine has queued but its last octet: the frame at
+// the tail of the queue stays queued, the frames before it leave.
+h2_test_write_all_but_one :: proc(c: ^http2.Connection) {
+	parts: [64][]u8
+	token, count := http2.connection_output_gather(c, parts[:])
+	assert(count > 0 && count < len(parts))
+	lent := 0
+	for part in parts[:count] {
+		lent += len(part)
+	}
+	assert(http2.connection_output_advance(c, token, lent - 1) == nil)
+}
+
+// A send pool of three chunks and two streams. Stream 1 answers with one
+// chunk and keeps its response open; the chunk's DATA frame holds a chunk of
+// the pool. Stream 3 is answered after it, and its head queued behind that
+// frame. With a chunk held and two streams active, the pool's lookahead (a
+// chunk for every active stream and one more) holds stream 3's first chunk
+// back, though the pool has two chunks free. A write then takes everything
+// but stream 3's head: stream 1's chunk comes back, which lifts the
+// lookahead while stream 3's own frame is still queued. Stream 3 is never left off the ready list while the
+// engine has room for it and no move of its own output is coming: it is
+// visited, or waits for its queued head's write, which the engine's watch
+// reports (the stranding check after each pass says which), and its body goes
+// out whole.
+@(test)
+h2_server_lookahead_lifted_by_another_stream_strands_nothing :: proc(t: ^testing.T) {
+	CHUNK :: 16384
+	f: H2_Sched
+	f.answer = {1, -1, 0, 0}
+	f.chunk, f.open[0] = CHUNK, true
+	h2_sched_init(&f, 2, 3)
+	defer h2_sched_destroy(&f)
+	s := f.s
+	first, second := h2_sched_stream(&f, 1), h2_sched_stream(&f, 3)
+	h2_sched_pass(&f)
+	testing.expect(t, first.sent == CHUNK, "stream 1's chunk was queued")
+
+	heap := runtime.heap_allocator()
+	x := new(Exchange_Body, heap)
+	f.exchanges[1] = x
+	assert(exchange_init(x, .GET, {max_retained_bytes = 1 << 20}, heap) == nil)
+	assert(exchange_respond(x, {status = 200, content_length = 2 * CHUNK}) == nil)
+	body := make([]u8, CHUNK, heap)
+	defer delete(body, heap)
+	for _ in 0 ..< 2 {
+		chunk, made := owned.copy_bounded(body, CHUNK, heap)
+		assert(made == nil)
+		assert(exchange_submit(x, &chunk) == .Accepted)
+	}
+	assert(exchange_finish(x) == nil)
+	h2_server_answer(s, second, x)
+	for _ in 0 ..< 3 {
+		h2_sched_pass(&f)
+	}
+	testing.expect(t, second.head_sent && second.sent == 0, "stream 3's head is queued and its body held back")
+
+	h2_test_write_all_but_one(&s._driver.engine)
+	for _ in 0 ..< 3 {
+		h2_sched_pass(&f)
+	}
+	for _ in 0 ..< 16 {
+		if second.final_sent {
+			break
+		}
+		h2_pool_drain(&s._driver.engine, &f.peer, 1 << 30)
+		h2_sched_pass(&f)
+	}
+	testing.expect(t, second.final_sent && second.sent == 2 * CHUNK, "stream 3's body did not go out whole")
+}
+
+// Pool waiters keep the order they first waited in: a waiter woken for a
+// free chunk and refused again goes back ahead of every later waiter, and
+// several woken ones refused again go back in their own order, not reversed.
+@(test)
+h2_server_pool_waiters_keep_their_order_when_refused_again :: proc(t: ^testing.T) {
+	s := new(H2_Server)
+	defer free(s)
+	records: [4]H2_Server_Stream
+	for &st in records {
+		st.server = s
+	}
+	for &st in records {
+		h2_server_pool_park(s, &st)
+	}
+	order :: proc(s: ^H2_Server, records: []H2_Server_Stream) -> [4]int {
+		out: [4]int
+		i := 0
+		for at := s._pool_head; at != nil && i < len(out); at = at.pool_next {
+			out[i] = int((uintptr(at) - uintptr(&records[0])) / size_of(H2_Server_Stream))
+			i += 1
+		}
+		return out
+	}
+	testing.expect_value(t, order(s, records[:]), [4]int{0, 1, 2, 3})
+
+	// The first three are woken; the pool refuses them again, in the order
+	// they are visited.
+	for i in 0 ..< 3 {
+		st := &records[i]
+		h2_server_pool_leave(s, st)
+		st.pool_woken = true
+	}
+	for i in 0 ..< 3 {
+		h2_server_pool_park(s, &records[i])
+	}
+	testing.expect_value(t, order(s, records[:]), [4]int{0, 1, 2, 3})
+	testing.expect_value(t, s._pool_count, 4)
+	for &st in records {
+		h2_server_pool_leave(s, &st)
+	}
+	testing.expect_value(t, s._pool_count, 0)
 }

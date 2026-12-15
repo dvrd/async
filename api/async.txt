@@ -1654,6 +1654,7 @@ internal	H2_Driver_Hooks.tunnel	field	proc(owner: rawptr, state: ^H2_Tunnel_Stat
 internal	H2_Driver_Hooks.streams	field	proc(owner: rawptr) -> bool
 internal	H2_Driver_Hooks.rated	field	proc(owner: rawptr) -> bool
 internal	H2_Driver_Hooks.busy	field	proc(owner: rawptr) -> bool
+internal	H2_Driver_Hooks.pool_waiting	field	proc(owner: rawptr) -> bool
 internal	H2_Engine_Options	alias	http2_api.Engine_Options
 internal	H2_Engine_Options	target	struct
 internal	H2_Engine_Options.bootstrap_hpack_bytes	field	Maybe(u32)
@@ -1897,6 +1898,7 @@ internal	H2_Server_Stream.pool_wait	field	bool
 internal	H2_Server_Stream.pool_woken	field	bool
 internal	H2_Server_Stream.pool_prev	field	^H2_Server_Stream
 internal	H2_Server_Stream.pool_next	field	^H2_Server_Stream
+internal	H2_Server_Stream.pool_ticket	field	u64
 internal	H2_Server_Stream.due_at	field	int
 internal	H2_Server_Stream.due	field	Deadline
 internal	H2_Server_Stream.expects_continue	field	bool
@@ -3679,14 +3681,15 @@ internal	h2_server_peer_code	proc	proc(s: ^H2_Server) -> u32
 internal	h2_server_pool_check	proc	proc(s: ^H2_Server)
 internal	h2_server_pool_leave	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_pool_park	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
+internal	h2_server_pool_waiting	proc	proc(owner: rawptr) -> bool
 internal	h2_server_pool_wake	proc	proc(s: ^H2_Server) -> bool
 internal	h2_server_publish_stats	proc	proc(s: ^H2_Server)
 internal	h2_server_rate_accounts	proc	proc(s: ^H2_Server, skip: bool)
 internal	h2_server_rated	proc	proc(owner: rawptr) -> bool
 internal	h2_server_ready	proc	proc(st: ^H2_Server_Stream)
 internal	h2_server_ready_check	proc	proc(s: ^H2_Server)
-internal	h2_server_ready_front	proc	proc(st: ^H2_Server_Stream)
 internal	h2_server_ready_take	proc	proc(s: ^H2_Server) -> ^H2_Server_Stream
+internal	h2_server_ready_woken	proc	proc(st: ^H2_Server_Stream)
 internal	h2_server_release	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_reserve	proc	proc(s: ^H2_Server, slots: int, allocator: mem.Allocator) -> mem.Allocator_Error
 internal	h2_server_resources	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool
