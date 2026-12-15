@@ -1226,8 +1226,51 @@ ack_work_of_one_range_walks_only_its_packets :: proc(t: ^testing.T) {
 	searches += CID_SLOTS + CID_CONTROL_SLOTS + 1
 	// Each acknowledged packet: walked for ECN and recovery, taken out of the
 	// model's order by a search, three times more in recovery, in the
-	// post-handshake entries (walked and trimmed) and its journal entries.
-	steps := 10 * (5 + search(K_MAX_PACKETS_PER_SPACE) + 2 + PACKET_STREAM_FRAMES)
+	// post-handshake entries (walked and trimmed) and its CRYPTO byte (marked
+	// and passed), and its journal entries.
+	steps := 10 * (5 + search(K_MAX_PACKETS_PER_SPACE) + 4 + PACKET_STREAM_FRAMES)
 	bound := searches + steps + K_MAX_PACKETS_PER_SPACE
 	testing.expectf(t, ack_steps <= bound, "%d steps, bound %d", ack_steps, bound)
+}
+
+// An ACK of the first post-handshake bytes leaves the bytes still in flight
+// where they are: the acknowledged ones are dropped once all are, or when a
+// queue needs their room.
+@(test)
+post_handshake_acknowledged_bytes_move_only_when_needed :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	c.initialized = true
+	bytes := [?]u8{1, 2, 3, 4, 5, 6}
+	testing.expect_value(t, queue_post_handshake(c, bytes[:]), .None)
+	state := &c.post_handshake
+	state.send_off = 6
+	post_handshake_add(state, {active = true, pn = 7, offset = 0, n = 3})
+	post_handshake_add(state, {active = true, pn = 8, offset = 3, n = 3})
+	ack := Parsed {
+		ack = true,
+	}
+	ack_range_add(&ack, 7, 7)
+	post_handshake_ack(c, &ack)
+	testing.expect_value(t, state.send_head, 3)
+	testing.expect_value(t, state.send_n, 6)
+	testing.expect_value(t, state.send_base, u64(0))
+	// Room for all but the bytes in flight: the acknowledged ones go.
+	more: [POST_HANDSHAKE_CAP - 3]u8
+	more[0] = 9
+	testing.expect_value(t, queue_post_handshake(c, more[:]), .None)
+	testing.expect_value(t, state.send_head, 0)
+	testing.expect_value(t, state.send_n, POST_HANDSHAKE_CAP)
+	testing.expect_value(t, state.send_base, u64(3))
+	testing.expect_value(t, state.send_off, 3)
+	testing.expect_value(t, state.send[0], u8(4))
+	testing.expect_value(t, state.send[3], u8(9))
+	testing.expect_value(t, queue_post_handshake(c, bytes[:1]), .Capacity)
+	// The rest of the first bytes acknowledged: the head grows, and the bytes
+	// queued after stay where they are.
+	ack = {ack = true}
+	ack_range_add(&ack, 8, 8)
+	post_handshake_ack(c, &ack)
+	testing.expect_value(t, state.send_head, 3)
+	testing.expect_value(t, state.send_n, POST_HANDSHAKE_CAP)
 }

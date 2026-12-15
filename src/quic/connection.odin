@@ -4325,6 +4325,10 @@ Post_Handshake_State :: struct {
 	acked, present:          [POST_HANDSHAKE_CAP]bool,
 	send_base, receive_base: u64,
 	send_n, send_off:        int,
+	// send[:send_head] is acknowledged, and dropped once the rest is or when
+	// queue_post_handshake needs its room (post_handshake_drop_head), so an
+	// ACK does not move the bytes still in flight.
+	send_head:               int,
 	// The packets that carry these bytes, by packet number: entries
 	// [packets_lo, packets_n) in the order post_handshake_pump sent them, so
 	// an ACK range or a lost packet finds its entry by search. A retired
@@ -4350,8 +4354,12 @@ queue_post_handshake :: proc(c: ^Connection, bytes: []u8) -> Connection_Error {
 
 	state := &c.post_handshake
 
-	if len(bytes) > POST_HANDSHAKE_CAP - state.send_n { return .Capacity }
+	if len(bytes) > POST_HANDSHAKE_CAP - (state.send_n - state.send_head) { return .Capacity }
 	if u64(len(bytes)) > max(u64) - state.send_base - u64(state.send_n) { return .Capacity }
+
+	if len(bytes) > POST_HANDSHAKE_CAP - state.send_n {
+		post_handshake_drop_head(state)
+	}
 
 	copy(state.send[state.send_n:], bytes)
 	state.send_n += len(bytes)
@@ -4513,12 +4521,13 @@ post_handshake_ack :: proc(c: ^Connection, p: ^Parsed) {
 				continue
 			}
 
-			for i in 0 ..< sent.n {
-				off := sent.offset + u64(i)
+			// The entry's bytes still held: a resent entry may overlap others.
+			lo := max(sent.offset, state.send_base)
+			hi := min(sent.offset + u64(sent.n), state.send_base + u64(state.send_n))
 
-				if off >= state.send_base && off < state.send_base + u64(state.send_n) {
-					state.acked[int(off - state.send_base)] = true
-				}
+			for off := lo; off < hi; off += 1 {
+				ack_step()
+				state.acked[int(off - state.send_base)] = true
 			}
 
 			sent.active = false
@@ -4531,20 +4540,30 @@ post_handshake_ack :: proc(c: ^Connection, p: ^Parsed) {
 	}
 
 	post_handshake_trim(state)
-	prefix := 0
-
-	for prefix < state.send_n && state.acked[prefix] { prefix += 1 }
-	if prefix > 0 {
-		copy(state.send[:], state.send[prefix:])
-		copy(state.acked[:], state.acked[prefix:])
-		for i in state.send_n - prefix ..< state.send_n {
-			state.send[i] = 0; state.acked[i] = false
-		}
-
-		state.send_n -= prefix
-		state.send_off = max(0, state.send_off - prefix)
-		state.send_base += u64(prefix)
+	for state.send_head < state.send_n && state.acked[state.send_head] {
+		ack_step()
+		state.send_head += 1
 	}
+
+	if state.send_head > 0 && state.send_head == state.send_n {
+		post_handshake_drop_head(state)
+	}
+}
+
+// Drops the acknowledged bytes send[:send_head]: the bytes after them move
+// to the front, and the room they leave is wiped.
+post_handshake_drop_head :: proc(state: ^Post_Handshake_State) {
+	head, n := state.send_head, state.send_n
+	assert(head > 0 && head <= n)
+	ack_step(n)
+	copy(state.send[:n - head], state.send[head:n])
+	copy(state.acked[:n - head], state.acked[head:n])
+	crypto.zero_explicit(&state.send[n - head], head)
+	mem.zero_slice(state.acked[n - head:n])
+	state.send_n = n - head
+	state.send_off = max(0, state.send_off - head)
+	state.send_base += u64(head)
+	state.send_head = 0
 }
 
 // Sends again the post-handshake CRYPTO bytes of the packets the recovery
