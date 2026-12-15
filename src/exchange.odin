@@ -358,8 +358,10 @@ exchange_submit_backing :: proc(
 	}
 
 	exchange.produced_bytes += bytes
-	budget.release_scope(&admission.previous)
+	// Before the old scope's release, whose callbacks may destroy the
+	// exchange: nothing touches it after that.
 	exchange_notify(exchange)
+	budget.release_scope(&admission.previous)
 
 	return .Accepted
 }
