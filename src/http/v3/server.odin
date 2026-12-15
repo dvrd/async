@@ -3920,7 +3920,6 @@ listener_next_due :: proc(s: ^Server) -> (due: i64, armed, write: bool) {
 	}
 
 	now := transport_now_us()
-	wall := quic.turn_clock_wall()
 	earliest := i64(max(i64))
 	held := false
 
@@ -3928,15 +3927,6 @@ listener_next_due :: proc(s: ^Server) -> (due: i64, armed, write: bool) {
 		if at < earliest^ {
 			earliest^ = at
 		}
-	}
-
-	note_time :: proc(earliest: ^i64, now: i64, wall, at: time.Time) {
-		if at == (time.Time{}) {
-			return
-		}
-
-		left := duration_us(time.diff(wall, at))
-		note(earliest, now + left)
 	}
 
 	// A connection out of the ready set is due at its entry in the due
@@ -3954,7 +3944,7 @@ listener_next_due :: proc(s: ^Server) -> (due: i64, armed, write: bool) {
 		}
 
 		held = true
-		listener_note_due(p, now, wall, &earliest, &write)
+		listener_note_due(p, now, &earliest, &write)
 	}
 
 	// A Server stepped without listen has no set: every connection is in it.
@@ -3963,7 +3953,7 @@ listener_next_due :: proc(s: ^Server) -> (due: i64, armed, write: bool) {
 			quic.listener_table_visit()
 			if p := live_of(c); p != nil {
 				held = true
-				listener_note_due(p, now, wall, &earliest, &write)
+				listener_note_due(p, now, &earliest, &write)
 			}
 		}
 	}
@@ -3981,7 +3971,7 @@ listener_next_due :: proc(s: ^Server) -> (due: i64, armed, write: bool) {
 
 // listener_next_due for one connection of the ready set: lowers earliest to
 // its earliest timer and sets write when it holds a datagram.
-listener_note_due :: proc(p: ^Live, now: i64, wall: time.Time, earliest: ^i64, write: ^bool) {
+listener_note_due :: proc(p: ^Live, now: i64, earliest: ^i64, write: ^bool) {
 	if p.pending_output.n > 0 && p.pending_output.retry_at == 0 {
 		write^ = true
 	}
@@ -3995,14 +3985,14 @@ listener_note_due :: proc(p: ^Live, now: i64, wall: time.Time, earliest: ^i64, w
 		return
 	}
 
-	earliest^ = min(earliest^, live_due(p, now, wall))
+	earliest^ = min(earliest^, live_due(p, now))
 }
 
 // When the earliest of the connection's timers is due (transport_now_us;
 // max(i64) when none is armed): every timer its passes enforce. A
 // connection server_service passes by records it (Live.next_due_us), and
 // the wait reads it (listener_note_due).
-live_due :: proc(p: ^Live, now: i64, wall: time.Time) -> i64 {
+live_due :: proc(p: ^Live, now: i64) -> i64 {
 	earliest := max(i64)
 
 	note :: proc(earliest: ^i64, at: i64) {
@@ -4315,7 +4305,7 @@ server_ready_check :: proc(s: ^Server, now: i64) {
 		assert(p.due_at != 0, "a connection out of the ready set has no due entry")
 		// Its due time is no later than any of its timers, each read again:
 		// a timer its recorded time left out would never wake it.
-		due := live_due(p, now, quic.turn_clock_wall())
+		due := live_due(p, now)
 		assert(p.next_due_us <= due, "a timer comes before its due time")
 		// It waits filed as what it is: an idle connection where eviction
 		// looks for one, a busy one where it does not.
@@ -4428,7 +4418,7 @@ live_streams_sent :: proc(p: ^Live) -> bool {
 // anti-amplification budget allows, which only bytes from the client
 // renew.
 live_handshake_due :: proc(p: ^Live, now: i64) -> i64 {
-	return live_due(p, now, quic.turn_clock_wall())
+	return live_due(p, now)
 }
 
 // When the connection's earliest timer is due (transport_now_us; max(i64) when
@@ -4489,9 +4479,9 @@ live_deadline_bounds :: proc(slot: ^In_Stream) -> bool {
 // http.RATE_TICK), the request deadline of a request without phases that the
 // peer has not finished or its handler has not answered
 // (live_prepare_response), and the closing deadline of a tunnel whose handler
-// is done (extended_server_step), all on the monotonic clock. The tick falls on the next whole
-// LISTENER_MAX_WAIT of transport_now_us, so every held connection is due at
-// the same wake of the listener, not each at its own.
+// is done (extended_server_step), all on the monotonic clock. The tick falls
+// on the next whole LISTENER_MAX_WAIT of transport_now_us, so every held
+// connection is due at the same wake of the listener, not each at its own.
 live_held_due :: proc(p: ^Live, now: i64) -> i64 {
 	tick := i64(LISTENER_MAX_WAIT / time.Microsecond)
 	due := (now / tick + 1) * tick
