@@ -3513,3 +3513,50 @@ h2_server_keeps_a_refused_stream_at_the_head :: proc(t: ^testing.T) {
 	testing.expectf(t, second.sent == CHUNK, "stream 3 sent %d octets", second.sent)
 	testing.expectf(t, first.sent == CHUNK, "stream 1 sent %d octets before stream 3's first", first.sent)
 }
+
+// Calls proc with the server's task current, as the handler API wants.
+h2_sched_on_task :: proc(f: ^H2_Sched, call: proc(f: ^H2_Sched)) {
+	task: Task
+	f.s._driver.task = &task
+	previous := rt._current_task
+	rt._current_task = &task
+	call(f)
+	rt._current_task = previous
+	f.s._driver.task = nil
+}
+
+// A POST whose body never comes, the server's body rate rule off: the rule
+// turned on for it by a call outside its own handler (another stream's, say)
+// puts it on the ready list, and its client, which sends nothing, is cut
+// once the grace has passed. Left off the list, the rule would never be
+// ticked.
+@(test)
+h2_server_body_min_rate_from_outside_its_handler_measures_the_body :: proc(t: ^testing.T) {
+	// :method POST, :scheme https, :path /, :authority a; END_HEADERS alone.
+	block := [6]u8{0x83, 0x87, 0x84, 0x41, 0x01, 'a'}
+	f: H2_Sched
+	f.answer[0] = -1
+	h2_sched_init(&f, 1, 0, block[:])
+	defer h2_sched_destroy(&f)
+	s := f.s
+	s._config.body_rate_grace = time.Second
+	st := h2_sched_stream(&f, 1)
+	for _ in 0 ..< 3 {
+		h2_sched_pass(&f)
+	}
+	testing.expect(t, !st.ready, "the quiet request left the ready list")
+
+	h2_sched_on_task(&f, proc(f: ^H2_Sched) {
+		st := h2_sched_stream(f, 1)
+		assert(h2_request_body_min_rate(f.s, st.request.id, 500) == nil)
+	})
+	for _ in 0 ..< 8 {
+		h2_sched_pass(&f)
+		if f.ended[0] {
+			break
+		}
+		h2_sched_advance(&f, time.Second)
+	}
+	testing.expect(t, f.ended[0], "the body that never came was not cut")
+	testing.expect_value(t, f.reason[0], Error(.Deadline_Exceeded))
+}

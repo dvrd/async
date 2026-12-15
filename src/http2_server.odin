@@ -924,6 +924,9 @@ h2_request_body_min_rate :: proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> 
 	}
 
 	st.rate_override = rate
+	// Another stream's handler may turn the rule on: a measured body is
+	// ticked on every pass.
+	h2_server_ready(st)
 	return {}
 }
 
