@@ -638,7 +638,11 @@ h3_connection_with_a_request_in_flight_is_not_given_up :: proc(t: ^testing.T) {
 }
 
 // A connection that makes a request now and then, less than the no-request
-// limit apart, stays open: one connection serves them all.
+// limit apart, stays open: one connection serves them all. The idle timeout
+// is well above the limit: with both at 3 s, a host that held either side
+// for a second raised the client's PTO (RFC 9002 section 6.2.1) toward the
+// timeout, and the client rightly took the lane for one its peer may drop
+// (client_idle_stale) and opened another.
 @(test)
 h3_connection_with_periodic_requests_stays_open :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -646,12 +650,13 @@ h3_connection_with_periodic_requests_stays_open :: proc(t: ^testing.T) {
 	server := new(Abuse_Server)
 	defer free(server)
 	server.listener.config = {
-		endpoint        = {net.IP4_Loopback, 0},
-		get_certificate     = h3_test_get_certificate,
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
 		get_certificate_user = store,
-		on_request      = abuse_handler,
-		on_request_user = server,
-		idle            = {timeout = 3 * time.Second},
+		on_request           = abuse_handler,
+		on_request_user      = server,
+		idle                 = {timeout = 10 * time.Second},
+		request_idle_timeout = 3 * time.Second,
 	}
 	port, ok := listener_listen(&server.listener)
 	assert(ok)
