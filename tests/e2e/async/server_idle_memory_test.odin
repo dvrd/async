@@ -32,12 +32,11 @@ SIM_TLS_REQUIRED ::
 	size_of(tls.Server_Async_Conn) + SIM_BLOCK +
 	size_of(async.Stream_Bridge) + SIM_BLOCK +
 	size_of(async.Stream_TLS) + SIM_BLOCK
-// What an idle HTTP/1.1 TLS connection must hold: TLS, the Server_Connection
-// and the HTTP/1.1 input and output buffers at their start sizes.
-SIM_H1_REQUIRED ::
-	SIM_TLS_REQUIRED +
-	size_of(async.Server_Connection) +
-	async.H1_HEAD_START_BYTES + async.H1_OUT_START_BYTES
+// What an idle HTTP/1.1 TLS connection must hold: TLS and the
+// Server_Connection. Its input and output buffers are a request block's,
+// taken from the worker's pool at a request's first octet and given back
+// once its response is written (h1_head_open).
+SIM_H1_REQUIRED :: SIM_TLS_REQUIRED + size_of(async.Server_Connection)
 // What an idle HTTP/2 TLS connection holds today:
 // - TLS, the Server_Connection, the H2_Server, its request record and one
 //   spare stream record;
@@ -46,8 +45,9 @@ SIM_H1_REQUIRED ::
 //   H2_REQUESTS_INITIAL request slots;
 // - HPACK: the encoder's stage and the decoder's wire at STAGE_INITIAL
 //   octets each; the three tables (the decoder's and the encoder's live
-//   table and shadow), each INITIAL_HEADER_TABLE_SIZE octets and a slot per
-//   32 of them;
+//   table and shadow) at most at their first growth, TABLE_INITIAL_BYTES
+//   octets and TABLE_INITIAL_ENTRIES slots, for the fields one request and
+//   its response indexed;
 // - the engine's request header section (lifecycle's Detached_Pool): the
 //   default header_list_bytes and header_fields;
 // - the engine's receive buffer (header_block_bytes) and its stream
@@ -62,8 +62,8 @@ SIM_H2_REQUIRED ::
 	async.H2_REAP_INITIAL * size_of(http2.Stream_Handle) + SIM_BLOCK +
 	async.H2_REQUESTS_INITIAL * size_of(rawptr) + SIM_BLOCK +
 	2 * (hpack.STAGE_INITIAL + SIM_BLOCK) +
-	3 * (int(http2.INITIAL_HEADER_TABLE_SIZE) + SIM_BLOCK) +
-	3 * (int(http2.INITIAL_HEADER_TABLE_SIZE) / 32 * size_of(hpack.Table_Entry) + SIM_BLOCK) +
+	3 * (hpack.TABLE_INITIAL_BYTES + SIM_BLOCK) +
+	3 * (hpack.TABLE_INITIAL_ENTRIES * size_of(hpack.Table_Entry) + SIM_BLOCK) +
 	16384 + SIM_BLOCK + 128 * size_of(hpack.Field) + SIM_BLOCK +
 	16384 + SIM_BLOCK +
 	30543 + SIM_BLOCK
@@ -216,9 +216,10 @@ sim_idle_bytes :: proc(t: ^testing.T, h2: bool, count: int) -> int {
 }
 
 // The heap an idle HTTP/1.1 TLS connection holds is what it requires
-// (SIM_H1_REQUIRED, 15,764 octets on 64-bit) and the margin. The TLS
+// (SIM_H1_REQUIRED, 12,740 octets on 64-bit) and the margin. The TLS
 // staging buffer, 16,439 octets of the 32,181 it held, is taken only while
-// a read has plaintext.
+// a read has plaintext, and the start buffers, a pooled request block, only
+// from a request's first octet to its response's end.
 @(test)
 server_idle_http1_tls_connection_holds_what_it_requires :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 300 * time.Second)
