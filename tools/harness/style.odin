@@ -14,11 +14,12 @@ import "core:strings"
 // - detached: under tests/ only, a thread made to free itself (thread.run
 //   and its variants, a self_cleanup argument that is not false, named or
 //   positional, or any .Self_Cleanup but an in or not_in read) starts only
-//   in a procedure of
-//   STYLE_DETACH_HELPERS, such as e2e_detach, which makes it with the heap
-//   allocator: a thread is freed by the allocator it was made with, and a
-//   test or a handler runs with a tracked one, which counts a thread that
-//   ends after its check as a leak. Reported, never rewritten.
+//   in a procedure of STYLE_DETACH_HELPERS, such as e2e_detach, which makes
+//   it with the heap allocator: a thread is freed by the allocator it was
+//   made with, and a test or a handler runs with a tracked one, which counts
+//   a thread that ends after its check as a leak. core:thread is imported as
+//   thread there, so thread.run is the only spelling of its run procedures.
+//   Reported, never rewritten.
 // - guard: an if whose condition is wrapped at a top-level || and whose body
 //   is one return, break or continue becomes one guard per clause, in the
 //   same order, so a nil check still returns before the next field is read.
@@ -55,6 +56,7 @@ STYLE_RULE_BEFORE_CLOSE :: "a blank line before a closing brace"
 STYLE_RULE_BEFORE_CASE :: "a blank line before a case"
 STYLE_RULE_COLUMNS :: "a line is wider than 100 columns"
 STYLE_RULE_DETACHED :: "a self-cleaning thread starts only in a helper of STYLE_DETACH_HELPERS (async_e2e: e2e_detach); a new helper is added to that list"
+STYLE_RULE_THREAD_ALIAS :: "core:thread is imported under another name: import it as thread, by which the detached rule knows thread.run"
 
 style_main :: proc(fix: bool) {
 	paths: [dynamic]string
@@ -199,6 +201,11 @@ style_detached :: proc(path: string, lines: []string, findings: ^[dynamic]Style_
 			continue
 		}
 
+		if style_thread_aliased(trimmed) {
+			append(findings, Style_Finding{line = i + 1, rule = STYLE_RULE_THREAD_ALIAS})
+			continue
+		}
+
 		if !style_self_cleaning(trimmed) && !style_positional_self_cleanup(lines, i) {
 			continue
 		}
@@ -216,6 +223,18 @@ style_detached :: proc(path: string, lines: []string, findings: ^[dynamic]Style_
 			append(findings, Style_Finding{line = i + 1, rule = STYLE_RULE_DETACHED})
 		}
 	}
+}
+
+// Whether code imports core:thread under another name than thread, which
+// would hide its run procedures from style_self_cleaning.
+style_thread_aliased :: proc(code: string) -> bool {
+	if !style_starts_word(code, "import") || !strings.contains(code, "\"core:thread\"") {
+		return false
+	}
+
+	name := strings.trim_space(code[len("import"):strings.index(code, "\"core:thread\"")])
+
+	return name != "" && name != "thread"
 }
 
 // The name of the top-level procedure the line at index is in: the nearest

@@ -572,6 +572,32 @@ style_detached_threads_start_only_in_the_helpers :: proc(t: ^testing.T) {
 	testing.expect(t, !style_has_rule(tool.style_check_file("src/x.odin", bare)[:], tool.STYLE_RULE_DETACHED), "src/ is not checked")
 }
 
+// Under tests/, core:thread is imported as thread, so thread.run is the only
+// spelling of its run procedures; src/ and tools/ are not checked for it.
+@(test)
+style_thread_imported_as_thread :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	Case :: struct {
+		source:   string,
+		reported: bool,
+	}
+	cases := [?]Case {
+		{"package p\n\nimport th \"core:thread\"\n\nf :: proc() {\n\tth.run(g)\n}\n", true},
+		{"package p\n\nimport \"core:thread\"\n", false},
+		{"package p\n\nimport thread \"core:thread\"\n", false},
+		{"package p\n\nimport threads \"core:thread\"\n", true},
+		{"package p\n\n// import th \"core:thread\"\n", false},
+	}
+	for c in cases {
+		findings := tool.style_check_file("tests/e2e/x_test.odin", c.source)
+		reported := style_has_rule(findings[:], tool.STYLE_RULE_THREAD_ALIAS)
+		testing.expectf(t, reported == c.reported, "%q: reported %v", c.source, reported)
+	}
+	aliased := cases[0].source
+	testing.expect(t, !style_has_rule(tool.style_check_file("tools/harness/x.odin", aliased)[:], tool.STYLE_RULE_THREAD_ALIAS), "tools/ is not checked")
+	testing.expect(t, !style_has_rule(tool.style_check_file("src/x.odin", aliased)[:], tool.STYLE_RULE_THREAD_ALIAS), "src/ is not checked")
+}
+
 // A line of 100 columns passes, 101 fails, and a tab counts to the next
 // multiple of 4.
 @(test)
