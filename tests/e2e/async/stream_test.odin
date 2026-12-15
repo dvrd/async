@@ -7,6 +7,7 @@ package async_e2e
 
 import "base:runtime"
 import "core:fmt"
+import "core:mem"
 import "core:net"
 import "core:os"
 import "core:strings"
@@ -432,16 +433,20 @@ E2E_Stop :: struct {
 	joined:    async.Runtime_Error,
 	destroyed: async.Runtime_Error,
 	done:      sync.Sema,
+	// The thread that stops the runtime: joined and freed once the stop
+	// finished (end_runtime_join), on the caller's allocator.
+	worker:    ^thread.Thread,
 }
 
 // Waits until r is idle, shuts it down, joins and destroys it, on a thread
-// of its own, and waits at most guard for that. When it did not finish, r
-// still runs, and the thread still uses r and the record: both must stay
+// of its own, and waits at most guard for that. When it finished, the caller
+// joins the thread and frees the record (end_runtime_join). When it did not,
+// r still runs, and the thread still uses r and the record: both must stay
 // alive.
 end_runtime_within :: proc(r: ^async.Runtime, guard: time.Duration) -> (^E2E_Stop, bool) {
 	stop := new(E2E_Stop, runtime.heap_allocator())
 	stop.r = r
-	thread.create_and_start_with_poly_data(stop, proc(stop: ^E2E_Stop) {
+	stop.worker = thread.create_and_start_with_poly_data(stop, proc(stop: ^E2E_Stop) {
 		stop.idle = async.wait_idle(stop.r)
 		sync.atomic_store(&stop.step, E2E_Stop_Step.Join)
 		async.shutdown(stop.r)
@@ -450,9 +455,18 @@ end_runtime_within :: proc(r: ^async.Runtime, guard: time.Duration) -> (^E2E_Sto
 		stop.destroyed = async.destroy(stop.r)
 		sync.atomic_store(&stop.step, E2E_Stop_Step.Stopped)
 		sync.post(&stop.done)
-	}, self_cleanup = true)
+	})
 
 	return stop, sync.sema_wait_with_timeout(&stop.done, guard)
+}
+
+// After a stop that finished: joins its thread and frees it and the record.
+// The thread object comes from the caller's allocator (a test's tracked
+// one): a thread that freed itself on exit (self_cleanup) could do so after
+// the test's memory check, which then counted it as a leak.
+end_runtime_join :: proc(stop: ^E2E_Stop) {
+	thread.destroy(stop.worker)
+	free(stop, runtime.heap_allocator())
 }
 
 // What the runtime's own records say about a stop that does not finish:
@@ -532,7 +546,30 @@ end_runtime :: proc(t: ^testing.T, r: ^async.Runtime) {
 	testing.expect_value(t, stop.idle, nil)
 	testing.expect_value(t, stop.joined, nil)
 	testing.expect_value(t, stop.destroyed, nil)
-	free(stop, runtime.heap_allocator())
+	end_runtime_join(stop)
+}
+
+// end_runtime leaves nothing allocated once it returns, its stop thread
+// included: a test's memory check follows at once. A thread that freed
+// itself on exit raced that check, and lost for a few tests of each
+// sanitized run of this suite ("1 leak", a different set each run). Fifty
+// rounds, each checked at once.
+@(test)
+end_runtime_frees_its_stop_before_it_returns :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	for _ in 0 ..< 50 {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, runtime.heap_allocator())
+		defer mem.tracking_allocator_destroy(&track)
+		context.allocator = mem.tracking_allocator(&track)
+		r := new(async.Runtime, runtime.heap_allocator())
+		new_runtime(r)
+		end_runtime(t, r)
+		free(r, runtime.heap_allocator())
+		if !testing.expectf(t, len(track.allocation_map) == 0, "%d allocations left after end_runtime", len(track.allocation_map)) {
+			return
+		}
+	}
 }
 
 // A runtime that does not stop: a task yields until it is let go, so
@@ -576,7 +613,7 @@ end_runtime_reports_a_runtime_that_does_not_stop :: proc(t: ^testing.T) {
 	testing.expect_value(t, stop.idle, nil)
 	testing.expect_value(t, stop.joined, nil)
 	testing.expect_value(t, stop.destroyed, nil)
-	free(stop, runtime.heap_allocator())
+	end_runtime_join(stop)
 }
 
 // A loopback listener and its port.
