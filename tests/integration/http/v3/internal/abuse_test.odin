@@ -7,6 +7,7 @@ package http3
 
 import "shared:async/tls"
 import "core:fmt"
+import "core:mem"
 import "core:net"
 import "shared:async/quic"
 import "core:sync"
@@ -2219,4 +2220,71 @@ h3_response_rate_does_not_charge_another_requests_handler :: proc(t: ^testing.T)
 	fmt.eprintfln("handlers ran %v in %d calls; /big was charged %v meanwhile", server.slow_ran, server.slow_calls, charged)
 	testing.expect_value(t, server.slow_calls, ABUSE_SLOW_CALLS)
 	testing.expectf(t, charged < server.slow_ran / 2, "/big was charged %v of the %v the other handler ran", charged, server.slow_ran)
+}
+
+// Refusing a client that proved its address (at a full table, or the
+// handshake cap) allocates nothing: CONNECTION_REFUSED goes out in an Initial
+// sealed with the keys of the client's Destination Connection ID, from a
+// buffer on the stack. Before, each refusal built and freed a connection's
+// whole state (about 870 KB), with no limit on how often. The refusals a
+// listener sends are rate limited too.
+@(test)
+h3_refusal_allocates_nothing :: proc(t: ^testing.T) {
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	server := new(Server)
+	defer free(server)
+	server.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = store,
+	}
+	_, ok := listener_listen(server)
+	assert(ok)
+	defer listener_close(server)
+	client := batch_test_socket()
+	defer net.close(client)
+	client_endpoint, ee := net.bound_endpoint(client)
+	assert(ee == .None)
+	destination := []u8{0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08}
+	source := []u8{1, 2, 3, 4, 5, 6, 7, 8}
+	initial := auth_test_initial(t, .Client, destination, source, destination)
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker, context.allocator)
+	defer mem.tracking_allocator_destroy(&tracker)
+	{
+		context.allocator = mem.tracking_allocator(&tracker)
+		server_refuse(server, initial[:], client_endpoint, {}, {})
+	}
+	testing.expectf(t, tracker.total_allocation_count == 0, "a refusal allocated %d times, %d octets", tracker.total_allocation_count, tracker.total_memory_allocated)
+	testing.expect_value(t, server.ln.refusals_sent, u64(1))
+
+	// The client opens it with the keys of the ID it chose, and reads
+	// CONNECTION_REFUSED (0x02).
+	batch_test_ready(client)
+	reply: [256]u8
+	n, _, re := net.recv_udp(client, reply[:])
+	assert(re == nil)
+	view, _, de := quic.packet_decode_v1(reply[:n])
+	testing.expect(t, de == .None && view.kind == .Initial)
+	testing.expect_value(t, string(view.invariant.destination_id), string(source))
+	pair, ke := quic.initial_keys_derive_v1(destination)
+	defer quic.initial_key_pair_clear(&pair)
+	assert(ke == .None)
+	testing.expect_value(t, quic.initial_header_protection_remove(reply[:n], &pair.server), quic.Protection_Error.None)
+	header_end := view.packet_number_offset + int(reply[0] & 3) + 1
+	plain: [64]u8
+	pn, oe := quic.initial_payload_open(plain[:], reply[:header_end], reply[header_end:n], &pair.server, 0)
+	testing.expect_value(t, oe, quic.Protection_Error.None)
+	parsed, parsed_ok := quic.parse_frames(plain[:pn])
+	testing.expect(t, parsed_ok && parsed.close && !parsed.close_application)
+	testing.expect_value(t, parsed.close_error, u64(0x02))
+
+	// Past the burst, a refusal is counted and not sent.
+	for _ in 0 ..< quic.LISTENER_REFUSAL_BURST {
+		server_refuse(server, initial[:], client_endpoint, {}, {})
+	}
+
+	testing.expect(t, server.ln.refusals_limited >= 1, "the refusal budget never ran out")
+	testing.expect(t, server.ln.refusals_sent <= u64(quic.LISTENER_REFUSAL_BURST) + 1)
 }

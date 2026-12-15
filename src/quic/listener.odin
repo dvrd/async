@@ -130,6 +130,10 @@ Listener_Address :: struct {
 
 // Datagrams one turn reads before it services senders and yields.
 LISTENER_RECEIVE_STEPS :: 32
+// How many refusals of a new connection a listener sends at once, and a
+// second after (listener_refuse_stateless).
+LISTENER_REFUSAL_BURST :: 64
+LISTENER_REFUSAL_PER_SECOND :: 64
 // How long a handshake with a proven address must have been quiet before a
 // full table gives it up for a newcomer.
 LISTENER_EVICT_QUIET :: time.Second
@@ -271,6 +275,12 @@ Listener :: struct {
 	// Established connections with nothing in flight given up for a newcomer
 	// that proved its address.
 	evicted_idle:          u64,
+	// Address-validated Initials refused without state
+	// (listener_refuse_stateless): CONNECTION_REFUSED sent, or not sent
+	// because the refusal budget was spent, and the budget itself.
+	refusals_sent:         u64,
+	refusals_limited:      u64,
+	refusals:              Reset_Rate,
 	// The last Server_Conn.serial given out.
 	serials:               u64,
 	// The connection table: slots are made as connections come, up to
@@ -2056,4 +2066,48 @@ version_negotiation_reply :: proc(
 	written, se := net.send_udp(socket, packet[:n], peer)
 
 	return se == nil && written == n
+}
+
+// Refuses the connection an address-validated client Initial asks for,
+// keeping nothing: CONNECTION_REFUSED (RFC 9000 section 20.1) in an Initial
+// sealed with the keys of the client's Destination Connection ID, from a
+// buffer on the stack. The client stops at once instead of waiting out its
+// handshake timeout. Refusals are limited to LISTENER_REFUSAL_BURST, then
+// LISTENER_REFUSAL_PER_SECOND; past that nothing is sent and the client's
+// own timeout ends it. True when the refusal went out.
+listener_refuse_stateless :: proc(s: ^Listener, packet: []u8, from: net.Endpoint) -> bool {
+	view, _, de := packet_decode_v1(packet, SERVER_CID_LEN)
+
+	if de != .None || view.kind != .Initial {
+		return false
+	}
+
+	now_ms := i64(turn_clock_tick()._nsec / i64(time.Millisecond))
+
+	if !reset_rate_take(
+		&s.refusals,
+		LISTENER_REFUSAL_PER_SECOND,
+		LISTENER_REFUSAL_BURST,
+		now_ms,
+	) {
+		s.refusals_limited += 1
+		return false
+	}
+
+	reply: [128]u8
+	destination := view.invariant.destination_id
+	source := view.invariant.source_id
+	n, e := initial_close_seal(reply[:], destination, source, 0x02)
+	// The decoder takes IDs of at most 20 octets, and 128 octets hold the
+	// largest reply (initial_close_size, at most 70).
+	assert(e == .None)
+	_, se := net.send_udp(s.socket, reply[:n], from)
+
+	if se != nil {
+		return false
+	}
+
+	s.refusals_sent += 1
+
+	return true
 }

@@ -3488,54 +3488,12 @@ listener_evict_candidate :: proc(s: ^Server, newcomer_validated: bool = true) ->
 
 // Tells a newcomer that proved its address (a Retry token) that it is refused,
 // with CONNECTION_CLOSE at the Initial level, so it need not wait for its
-// deadline. The state this takes is built and freed here; unproven senders
-// are refused in silence, so this work cannot be had for a spoofed datagram.
-listener_refuse :: proc(
-	s: ^Server,
-	packet: []u8,
-	from: net.Endpoint,
-	metadata: net.UDP_Metadata,
-	admission: quic.Retry_Admission,
-) {
-	p, allocation := new(Live)
-
-	if allocation != nil {
-		return
-	}
-
-	defer {
-		live_close(p)
-		free(p)
-	}
-
-	p.conn.user = p
-	p.config = s.config
-	p.release_reason = .Connection
-	p.config.endpoint.port = 0
-
-	if admission.validated && s.config.retry == nil && s.auto_retry_ready {
-		p.config.retry = &s.auto_retry
-	}
-
-	if !live_prepare(p) {
-		return
-	}
-
-	p.socket = s.socket
-	p.have_socket = false
-	p.ecn_capable = s.ecn_capable
-	handshake_ecn_init(&p.handshake_ecn, p.config.ecn, p.ecn_capable)
-	p.peer = from
-	p.have_peer = true
-	p.retry = admission
-	p.bytes_in += len(packet)
-	p.incoming_peer = from
-	p.incoming_metadata = metadata
-	live_ingest(p, packet)
-	// CONNECTION_REFUSED (RFC 9000 section 20.1).
-	frames := [4]u8{ 0x1c, 0x02, 0, 0 }
-	p.have_handshake = false
-	_ = live_send_close(p, frames[:])
+// deadline. Nothing is allocated (quic.listener_refuse_stateless), and the
+// refusals a listener sends are rate limited; unproven senders are refused in
+// silence. Before, a connection's whole state (about 870 KB) was built and
+// freed to send each refusal, at the table's or the handshake cap's limit.
+listener_refuse :: proc(s: ^Server, packet: []u8, from: net.Endpoint) {
+	_ = quic.listener_refuse_stateless(&s.ln, packet, from)
 }
 
 // The listener counted the eviction and nils the slot. An established
@@ -3953,7 +3911,7 @@ server_refuse :: proc(
 	metadata: net.UDP_Metadata,
 	admission: quic.Retry_Admission,
 ) {
-	listener_refuse(cast(^Server)user, packet, from, metadata, admission)
+	listener_refuse(cast(^Server)user, packet, from)
 }
 
 server_close_refused :: proc(conn: ^quic.Server_Conn) {

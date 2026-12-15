@@ -414,25 +414,7 @@ retry_token_refuse :: proc(
 		return 0, .Invalid
 	}
 
-	// CONNECTION_CLOSE of type 0x1c: INVALID_TOKEN (0x0b), no frame type, no
-	// reason. Not ack-eliciting, so the datagram needs no padding (section 14.1).
-	frame := [4]u8{ 0x1c, 0x0b, 0x00, 0x00 }
-	header: [64]u8
-	hn, _, he := long_header_encode_v1(
-		header[:],
-		{
-			kind = .Initial,
-			destination_id = client_source_id,
-			source_id = client_destination_id,
-			packet_number_length = 1,
-			ciphertext_length = u64(len(frame) + 16),
-		},
-	)
-	if he != .None {
-		return 0, .Invalid
-	}
-
-	if len(dst) < hn + len(frame) + 16 {
+	if len(dst) < initial_close_size(client_destination_id, client_source_id) {
 		return 0, .Destination_Undersized
 	}
 
@@ -458,6 +440,67 @@ retry_token_refuse :: proc(
 		) {
 			return 0, .Limited
 		}
+	}
+
+	return initial_close_seal(dst, client_destination_id, client_source_id, 0x0b)
+}
+
+// The octets initial_close_seal writes for these connection IDs.
+initial_close_size :: proc(client_destination_id, client_source_id: []u8) -> int {
+	header: [64]u8
+	hn, _, he := long_header_encode_v1(
+		header[:],
+		{
+			kind = .Initial,
+			destination_id = client_source_id,
+			source_id = client_destination_id,
+			packet_number_length = 1,
+			ciphertext_length = 4 + 16,
+		},
+	)
+	assert(he == .None, "a long header of IDs within 20 octets")
+
+	return hn + 4 + 16
+}
+
+// An Initial packet carrying CONNECTION_CLOSE of type 0x1c with the
+// transport error code (one octet, under 64: INVALID_TOKEN 0x0b,
+// CONNECTION_REFUSED 0x02), no frame type and no reason, protected with the
+// Initial keys of the client's Destination Connection ID and addressed back
+// to its Source Connection ID: a server's answer to a handshake it keeps no
+// state for. Not ack-eliciting, so the datagram needs no padding (RFC 9000
+// section 14.1). Written into dst, which it neither keeps nor grows.
+initial_close_seal :: proc(
+	dst, client_destination_id, client_source_id: []u8,
+	code: u8,
+) -> (
+	int,
+	Retry_Token_Error,
+) {
+	assert(code < 64, "a one-octet varint")
+
+	if len(client_destination_id) > 20 || len(client_source_id) > 20 {
+		return 0, .Invalid
+	}
+
+	frame := [4]u8{ 0x1c, code, 0x00, 0x00 }
+	header: [64]u8
+	hn, _, he := long_header_encode_v1(
+		header[:],
+		{
+			kind = .Initial,
+			destination_id = client_source_id,
+			source_id = client_destination_id,
+			packet_number_length = 1,
+			ciphertext_length = u64(len(frame) + 16),
+		},
+	)
+	if he != .None {
+		return 0, .Invalid
+	}
+
+	if len(dst) < hn + len(frame) + 16 {
+		return 0, .Destination_Undersized
 	}
 
 	pair, ke := initial_keys_derive_v1(client_destination_id)
