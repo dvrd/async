@@ -837,27 +837,56 @@ h3_slow_but_steady_download_completes :: proc(t: ^testing.T) {
 	)
 	testing.expectf(t, r.error == .None && r.status == 200, "the slow download failed: %v", r.error)
 	testing.expect_value(t, slow.accepted, 1024 * 1024)
-	// The same download read below the minimum rate is reset.
+	pool_close(pool)
+	sync.atomic_store(&server.stop, true)
+	thread.join(worker)
+	thread.destroy(worker)
+
+	// The same download read below the minimum rate is reset, by a listener
+	// of its own. Once the client's window is sent the server waits on it
+	// and nothing crosses the connection, so the reset must come before
+	// either side's idle timeout. It is due once the account was charged
+	// its banked credit (up to a grace) and a grace, and a host that steps
+	// the server late is charged at most a tick a step (live_response_rate),
+	// so the reset comes later than that in wall time. With the steady
+	// reader's 10 s grace, up to 20 s charged against the default 30 s idle
+	// timeout was outlasted under load: the client gave up on an idle
+	// connection (Deadline after 34 s). Here the grace is 2 s, at most 4 s
+	// charged, and both idle timeouts are 120 s: a stalled host only delays
+	// the reset.
+	slow_server := new(Abuse_Server)
+	defer free(slow_server)
+	slow_server.listener.config = server.listener.config
+	slow_server.listener.config.on_request_user = slow_server
+	slow_server.listener.config.response_rate_grace = 2 * time.Second
+	slow_server.listener.config.idle = {timeout = 120 * time.Second}
+	slow_port, slow_ok := listener_listen(&slow_server.listener)
+	assert(slow_ok)
+	defer listener_close(&slow_server.listener)
+	slow_worker := thread.create_and_start_with_poly_data(slow_server, abuse_worker)
+	slower_pool := new(Pool)
+	defer free(slower_pool)
+	assert(pool_init(slower_pool, {idle = {timeout = 120 * time.Second}}, context.allocator) == .None)
 	slower := Abuse_Slow_Sink {
 		rate = 256,
 	}
 	sink.data = &slower
 	started := time.now()
 	cut := pool_exchange_request(
-		pool,
-		{net.IP4_Loopback, port},
+		slower_pool,
+		{net.IP4_Loopback, slow_port},
 		"synthetic.invalid",
 		{method = "GET", target = "/mid", authority = "synthetic.invalid", body_sink = &sink},
 		roots.roots[:roots.count],
 		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
-	pool_close(pool)
-	sync.atomic_store(&server.stop, true)
-	thread.join(worker)
-	thread.destroy(worker)
+	pool_close(slower_pool)
+	sync.atomic_store(&slow_server.stop, true)
+	thread.join(slow_worker)
+	thread.destroy(slow_worker)
 	took := time.since(started)
 	// Before the client's own deadline: the server reset it.
-	testing.expectf(t, cut.error != .None && cut.error != .Deadline, "a download below the minimum rate: %v after %v", cut.error, took)
+	testing.expectf(t, cut.error == .Peer_Reset, "a download below the minimum rate: %v after %v", cut.error, took)
 	testing.expect(t, slower.accepted < 1024 * 1024)
 }
 
