@@ -553,6 +553,10 @@ e2e_close_watch :: proc(f: ^E2E) {
 				m := &peer.transport.model
 				w.streams = m.live_streams
 				m.live_streams = len(m.streams) - 4
+				// No datagram tells the listener of the change: marked, the
+				// connection is serviced whole in the next step, not passed
+				// by as quiet (live_service_skips).
+				listener_mark(&f.listener, peer.serial)
 			}
 
 			continue
@@ -600,6 +604,14 @@ e2e_close_run :: proc(t: ^testing.T, begin: E2E_Close_Begin, pumped: bool) -> (w
 	e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, result = result)
 
 	if !testing.expectf(t, result.error == .None, "warm-up: %v", result.error) {
+		return
+	}
+
+	// The hook of .Records sets the connection's live stream count, so the
+	// warm-up's request stream must be released first: released after it,
+	// on the client's acknowledgment of the response, it leaves five free
+	// records, and the connection does not begin its shutdown itself.
+	if !e2e_expect_idle(t, f, pool, "after the warm-up") {
 		return
 	}
 
