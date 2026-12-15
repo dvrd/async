@@ -3316,6 +3316,7 @@ internal	error_from_dns	proc	proc(e: DNS_Error) -> Error
 internal	error_from_net	proc	proc(e: net.Network_Error) -> Error
 internal	error_from_runtime	proc	proc(e: Runtime_Error) -> Error
 internal	error_from_tls	proc	proc(e: TLS_Error) -> Error
+internal	error_is	proc	#force_inline proc "contextless" (e: Error, value: General_Error) -> bool
 internal	exchange_active	proc	proc(exchange: ^Exchange_Body) -> bool
 internal	exchange_admission_error	proc	proc(item: ^Exchange_Body) -> budget.Scope_Error
 internal	exchange_admit_backing	proc	proc(item: ^Exchange_Body, chunk: ^owned.Chunk, backing: Exchange_Backing) -> (Exchange_Chunk_Admission, Exchange_Submit_Result)

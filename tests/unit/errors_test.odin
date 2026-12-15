@@ -206,3 +206,16 @@ task_bound_procs_refuse_another_task :: proc(t: ^testing.T) {
 	testing.expect_value(t, seen.calls, 1)
 	testing.expect_value(t, seen.name, "h1_exchange_cancel")
 }
+
+// error_is matches a General_Error value only: nil, another value and the
+// same ordinal in another variant (a send's Timeout) do not.
+@(test)
+error_is_matches_a_general_error_value :: proc(t: ^testing.T) {
+	testing.expect(t, error_is(General_Error.Pending, .Pending))
+	testing.expect(t, error_is(General_Error.EOF, .EOF))
+	testing.expect(t, !error_is(General_Error.EOF, .Pending))
+	testing.expect(t, !error_is(nil, .Pending))
+	testing.expect(t, !error_is(net.TCP_Send_Error.Timeout, .Deadline_Exceeded))
+	pending := General_Error.Pending
+	testing.expect(t, !error_is(net.TCP_Recv_Error(pending), .Pending), "another variant with the same ordinal")
+}

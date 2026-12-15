@@ -1393,12 +1393,12 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 	deadline := h1_head_deadline(c, idle)
 	n, error := stream_read(c._stream, c._input[c._used:], deadline)
 
-	switch error {
-	case nil:
+	switch {
+	case error == nil:
 		c._used += n
 		intrinsics.atomic_add_explicit(&c._stats.bytes_received, u64(n), .Relaxed)
 		return .Yield, true
-	case .Pending:
+	case error_is(error, .Pending):
 		// Nothing of a request yet: the start buffers go back while the
 		// connection waits.
 		if c._used == 0 && c._out_at == c._out_used {
@@ -1415,7 +1415,7 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 		}
 
 		return h1_server_wait_step(c, true, false, h1_head_deadline(c, idle))
-	case .Deadline_Exceeded:
+	case error_is(error, .Deadline_Exceeded):
 		if idle {
 			// An idle connection that times out has no request to answer.
 			return h1_server_close(c), false
@@ -1423,7 +1423,7 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 
 		h1_answer(c, .Request_Timeout, .Deadline_Exceeded, .Deadline_Failed)
 		return .Yield, true
-	case .EOF:
+	case error_is(error, .EOF):
 		if !idle {
 			// A head cut off by the peer's close is invalid peer data.
 			h1_server_record(c, protocol_failed(), .Header_Incomplete)
@@ -1632,7 +1632,7 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 
 	if h1_peer_watched(c) {
 		if gone, error := h1_peer_left(c); gone {
-			if error == .EOF {
+			if error_is(error, .EOF) {
 				// The client ended its side after a complete request (a
 				// half-close): it may still read. The watch is over, the
 				// response is written once the handler answers, with
@@ -1652,7 +1652,7 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 
 	progress, error := h1_response_pump(c)
 
-	if error != nil && error != .Pending {
+	if error != nil && !error_is(error, .Pending) {
 		return h1_server_fail(c, error), false
 	}
 
@@ -1677,7 +1677,7 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 
 		more_progress: bool
 		more_progress, error = h1_response_pump(c)
-		if error != nil && error != .Pending {
+		if error != nil && !error_is(error, .Pending) {
 			return h1_server_fail(c, error), false
 		}
 
@@ -1723,7 +1723,7 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 		return .Yield, true
 	}
 
-	write := error == .Pending
+	write := error_is(error, .Pending)
 	deadline: Deadline
 	if write {
 		deadline = h1_transfer_wait(c, &c._write, h1_transfer_rate(c, c._write_rate))
@@ -1780,8 +1780,8 @@ h1_peer_left :: proc(c: ^H1_Server) -> (bool, Error) {
 		intrinsics.atomic_add_explicit(&c._stats.bytes_received, u64(n), .Relaxed)
 	}
 
-	switch error {
-	case nil, .Pending:
+	switch {
+	case error == nil || error_is(error, .Pending):
 		return false, nil
 	}
 
@@ -1820,10 +1820,10 @@ h1_final_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 			h1_written(c, n)
 		}
 
-		switch error {
-		case nil:
+		switch {
+		case error == nil:
 			continue
-		case .Pending:
+		case error_is(error, .Pending):
 			if h1_transfer_expired(&c._write, h1_transfer_rate(c, c._write_rate)) {
 				return h1_server_fail(c, .Deadline_Exceeded), false
 			}
@@ -2037,8 +2037,8 @@ h1_drain_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 	error, failure := c._error, c._failure
 	n, read := h1_request_read(c, scratch[:])
 
-	switch read {
-	case nil:
+	switch {
+	case read == nil:
 		c._drained += i64(n)
 		if c._drained > c._config.max_drain_bytes {
 			c._close_after = true
@@ -2050,9 +2050,9 @@ h1_drain_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 		}
 
 		return .Yield, true
-	case .EOF:
+	case error_is(read, .EOF):
 		return h1_request_end(c)
-	case .Pending:
+	case error_is(read, .Pending):
 		deadline := h1_transfer_wait(c, &c._read, h1_transfer_rate(c, c._read_rate))
 
 		return h1_server_wait_step(c, true, false, deadline)
@@ -2240,10 +2240,10 @@ h1_continue_write :: proc(c: ^H1_Server) -> Error {
 			h1_transfer_progress(&c._continue_wait, n, 0)
 		}
 
-		switch error {
-		case nil:
+		switch {
+		case error == nil:
 			continue
-		case .Pending:
+		case error_is(error, .Pending):
 			// The client does not read its 100 Continue: write_timeout bounds
 			// the wait (h1_request_step arms it).
 			if h1_transfer_expired(&c._continue_wait, 0) {
@@ -2252,7 +2252,7 @@ h1_continue_write :: proc(c: ^H1_Server) -> Error {
 
 			c._continue_blocked = true
 			return error
-		case .Deadline_Exceeded:
+		case error_is(error, .Deadline_Exceeded):
 			return h1_body_fail(c, error, .Request_Timeout, .Deadline_Failed)
 		}
 
@@ -2274,14 +2274,14 @@ h1_body_read :: proc(c: ^H1_Server, buffer: []u8) -> (int, Error) {
 		h1_transfer_progress(&c._read, n, h1_transfer_rate(c, c._read_rate))
 	}
 
-	switch error {
-	case nil:
+	switch {
+	case error == nil:
 		return n, {}
-	case .Pending:
+	case error_is(error, .Pending):
 		return 0, h1_read_pending(c)
-	case .Deadline_Exceeded:
+	case error_is(error, .Deadline_Exceeded):
 		return 0, h1_body_fail(c, error, .Request_Timeout, .Deadline_Failed)
-	case .EOF:
+	case error_is(error, .EOF):
 		// The peer ended the stream inside the body: a truncated message.
 		return 0, h1_body_fail(c, protocol_failed(), .Bad_Request, .Unexpected_EOF)
 	}
@@ -2345,10 +2345,10 @@ h1_server_wait_step :: proc(
 
 	error, progressed := stream_wait_progress(c._stream, read, write, deadline)
 
-	switch error {
-	case nil:
+	switch {
+	case error == nil:
 		return .Yield, progressed
-	case .Pending:
+	case error_is(error, .Pending):
 		return .Waiting, false
 	}
 
@@ -2975,7 +2975,8 @@ h1_read_pending :: proc(c: ^H1_Server) -> Error {
 // A response write the Stream refused: past the stall window or the rate the
 // response fails with .Deadline_Exceeded, else error (.Pending) stands.
 h1_write_refused :: proc(c: ^H1_Server, error: Error) -> Error {
-	if error == .Pending && h1_transfer_expired(&c._write, h1_transfer_rate(c, c._write_rate)) {
+	if error_is(error, .Pending) &&
+	   h1_transfer_expired(&c._write, h1_transfer_rate(c, c._write_rate)) {
 		return .Deadline_Exceeded
 	}
 

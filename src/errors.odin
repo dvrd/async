@@ -128,6 +128,16 @@ error_from_runtime :: proc(e: Runtime_Error) -> Error {
 	return nil
 }
 
+// Whether e is General_Error value, which must not be .None (that is the
+// nil Error). A tag check and one compare, where e == value compares the
+// whole union through a generated procedure: the HTTP/1.1 server asks this
+// of every read and write result.
+error_is :: #force_inline proc "contextless" (e: Error, value: General_Error) -> bool {
+	general, ok := e.(General_Error)
+
+	return ok && general == value
+}
+
 // True for any timeout, as Go's net.Error.Timeout() is: this library's
 // deadline (.Deadline_Exceeded), every Timeout core:net reports
 // (dial, accept, TCP and UDP send and receive), the HTTP-level
