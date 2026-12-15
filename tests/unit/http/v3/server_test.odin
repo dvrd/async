@@ -1565,3 +1565,64 @@ h3_due_heap_holds_one_entry_per_waiting_connection :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, len(s.due), 0)
 }
+
+// Taking an entry out of the middle of the due heap keeps it a heap, and
+// every other connection's recorded place (Live.due_at) its entry's.
+@(test)
+h3_due_heap_keeps_order_and_places_after_a_removal :: proc(t: ^testing.T) {
+	COUNT :: 15
+	s := new(Server)
+	defer free(s)
+	quic.listener_table_init(&s.ln)
+	defer quic.listener_table_destroy(&s.ln)
+	s.scheduled = true
+	s.ready = make([dynamic]i32)
+	s.serving = make([dynamic]i32)
+	s.due = make([dynamic]Server_Due)
+	s.by_serial = make(map[u64]int)
+	defer {
+		delete(s.ready)
+		delete(s.serving)
+		delete(s.queued)
+		delete(s.due)
+		delete(s.by_serial)
+	}
+	assert(server_grow(s, 16))
+	lives: [COUNT]^Live
+
+	for &p, i in lives {
+		p = new(Live)
+		p.conn.user = p
+		p.conn.scid[0] = u8(i + 1)
+		p.server = s
+		at := quic.listener_slot_take(&s.ln)
+		quic.listener_slot_fill(&s.ln, at, &p.conn)
+		p.next_due_us = i64((i * 7) % COUNT)
+		server_due_push(s, p)
+	}
+
+	defer for p in lives {
+		quic.listener_slot_leave(&s.ln, p.conn.index)
+		free(p)
+	}
+
+	check :: proc(t: ^testing.T, s: ^Server) {
+		for e, i in s.due {
+			if i > 0 {
+				testing.expectf(t, s.due[(i - 1) / 2].at <= e.at, "entry %d is earlier than its parent", i)
+			}
+
+			testing.expect_value(t, live_of(s.peers[e.index]).due_at, i + 1)
+		}
+	}
+
+	check(t, s)
+
+	// From the middle, then the root, then the last.
+	for place in ([3]int{COUNT / 2, 0, len(s.due) - 3}) {
+		server_ready_enter(live_of(s.peers[s.due[place].index]))
+		check(t, s)
+	}
+
+	testing.expect_value(t, len(s.due), COUNT - 3)
+}

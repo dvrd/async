@@ -598,6 +598,9 @@ listener_eviction_files_newly_busy_connections :: proc(t: ^testing.T) {
 
 @(thread_local)
 table_refuse: bool
+// Allocations table_gate refused.
+@(thread_local)
+table_refusals: int
 
 // The table's allocator, refusing while table_refuse is set.
 table_gate :: proc(
@@ -609,6 +612,7 @@ table_gate :: proc(
 	location := #caller_location,
 ) -> ([]byte, mem.Allocator_Error) {
 	if table_refuse && (mode == .Alloc || mode == .Alloc_Non_Zeroed || mode == .Resize) {
+		table_refusals += 1
 		return nil, .Out_Of_Memory
 	}
 
@@ -1089,8 +1093,12 @@ listener_step_indexes_every_connection_lacking_an_id :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, s.unindexed, COUNT)
 
+	// While the allocator refuses, a step tries one connection: the 40 cost
+	// it no more than one's attempts.
 	for _ in 0 ..< 3 {
+		table_refusals = 0
 		_, _, _ = listener_step_once(&s, true)
+		testing.expectf(t, table_refusals <= 2, "a step under refusal tried %d allocations", table_refusals)
 	}
 
 	testing.expect_value(t, s.unindexed, COUNT)

@@ -813,3 +813,50 @@ index_compact_gives_up_when_the_lower_pages_fill :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, len(ix.pages), 2)
 }
+
+// A freed record's number is taken again before a page is added: records
+// freed on the first page are what the next records get, and the pages stay
+// as many.
+@(test)
+index_reuses_freed_records_before_adding_a_page :: proc(t: ^testing.T) {
+	ix: Listener_Index
+	index_init(&ix, context.allocator)
+	defer index_destroy(&ix)
+	key: [8]u8
+	ids := make([dynamic]u32)
+	defer delete(ids)
+
+	for len(ids) < INDEX_PAGE_RECORDS + 40 {
+		(^u64)(&key[0])^ += 1
+		id, made := index_record_make(&ix, .Connection_Id, key[:], 1)
+		assert(made == .None)
+		append(&ids, id)
+	}
+
+	pages := len(ix.pages)
+	freed := make(map[u32]bool)
+	defer delete(freed)
+
+	for id in ids[10:60] {
+		index_record_free(&ix, id)
+		freed[id] = true
+	}
+
+	// The second page's free places and the fifty freed ones, before any
+	// page more.
+	room := pages * INDEX_PAGE_RECORDS - 1 - ix.live
+	reused := 0
+
+	for _ in 0 ..< room {
+		(^u64)(&key[0])^ += 1
+		id, made := index_record_make(&ix, .Connection_Id, key[:], 2)
+		assert(made == .None)
+		reused += int(id in freed)
+	}
+
+	testing.expect_value(t, len(ix.pages), pages)
+	testing.expect_value(t, reused, 50)
+	(^u64)(&key[0])^ += 1
+	_, _ = index_record_make(&ix, .Connection_Id, key[:], 3)
+	testing.expect_value(t, len(ix.pages), pages + 1)
+}
