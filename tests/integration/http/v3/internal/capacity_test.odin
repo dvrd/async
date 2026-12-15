@@ -781,7 +781,7 @@ H3_SCALE_TARGETS :: #config(H3_SCALE_TARGETS, false)
 
 // What an idle, established connection holds today, a ceiling that keeps it
 // from growing until the targets hold.
-IDLE_CONNECTION_NOW :: 640 * 1024
+IDLE_CONNECTION_NOW :: 560 * 1024
 
 Scale_Server :: struct {
 	listener:   Server,
@@ -1151,4 +1151,58 @@ h3_request_deadline_survives_a_wall_clock_step :: proc(t: ^testing.T) {
 	after := live_held_due(held, now)
 	quic.turn_end(tick, wall)
 	testing.expect_value(t, after, before)
+}
+// An established connection's transport holds nothing of the handshake
+// state its server frees: its CRYPTO reassemblies point at no storage.
+// Before, they pointed into the freed state, and the transport's end (its
+// idle timer) wiped them there.
+@(test)
+h3_established_transport_holds_no_handshake_storage :: proc(t: ^testing.T) {
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	probe: Retry_Probe
+	server := new(Scale_Server)
+	defer free(server)
+	server.listener.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = store,
+		on_request           = retry_test_handler,
+		on_request_user      = &probe,
+	}
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	worker := thread.create_and_start_with_poly_data(server, scale_server_worker)
+	defer thread.destroy(worker)
+	stopped := false
+	defer if !stopped {
+		sync.atomic_store(&server.stop, true)
+		thread.join(worker)
+	}
+	roots: tls.Cert_Pool
+	if added, roots_error := tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	defer tls.cert_pool_destroy(&roots)
+	pools: [1]^Pool
+	idle_test_connect(t, port, roots.roots[:roots.count], pools[:])
+	defer idle_test_close(pools[:])
+	sync.atomic_store(&server.stop, true)
+	thread.join(worker)
+	stopped = true
+	held := 0
+
+	for c in server.listener.peers {
+		if p := live_of(c); p != nil && p.adopted {
+			held += 1
+			testing.expect(t, p.handshake == nil, "the handshake state is freed")
+
+			for &r in p.transport.hs.crypto {
+				testing.expect(t, r.buf == nil, "a reassembly points at storage")
+			}
+		}
+	}
+
+	testing.expect_value(t, held, 1)
 }

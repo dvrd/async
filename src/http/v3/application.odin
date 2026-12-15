@@ -455,7 +455,6 @@ live_adopt :: proc(s: ^Live) -> bool {
 	}
 
 	s.adopted = true
-	live_crypto_release(s)
 
 	if !live_timing_adopt(s) {
 		die(s, "timing adoption")
@@ -478,6 +477,7 @@ live_adopt :: proc(s: ^Live) -> bool {
 	s.migration_ready = true
 	quic.ecn_enable(&s.transport, s.config.ecn && s.ecn_capable, transport_now_us())
 	handshake_ecn_adopt(&s.handshake_ecn, &s.transport)
+	live_handshake_free(s)
 
 	return true
 }
@@ -3556,8 +3556,6 @@ live_early_confirm :: proc(s: ^Live) -> bool {
 		}; s.send_at[2] = s.send_n[2]
 	}
 
-	live_crypto_release(s)
-
 	if e := quic.migration_enable(
 		&s.transport,
 		s.peer,
@@ -3571,6 +3569,7 @@ live_early_confirm :: proc(s: ^Live) -> bool {
 	}; s.migration_ready = true
 	quic.ecn_enable(&s.transport, s.config.ecn && s.ecn_capable, transport_now_us())
 	handshake_ecn_adopt(&s.handshake_ecn, &s.transport)
+	live_handshake_free(s)
 
 	return true
 }

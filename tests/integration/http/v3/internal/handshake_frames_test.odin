@@ -46,6 +46,7 @@ grammar_test_client :: proc() -> ^Client {
 }
 grammar_test_live :: proc() -> ^Live {
 	s := new(Live)
+	assert(live_handshake_claim(s))
 	copy(s.scid[:], "serverid")
 	s.client_scid_len = copy(s.client_scid[:], "clientid")
 	s.installed = true
@@ -63,8 +64,6 @@ grammar_test_live :: proc() -> ^Live {
 		.None,
 	)
 	grammar_test_keys(&s.hs)
-
-	assert(live_crypto_claim(s))
 
 	return s
 }

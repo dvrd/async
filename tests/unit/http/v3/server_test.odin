@@ -297,7 +297,9 @@ h3_coalesced_bad_initial_does_not_hide_later_packet :: proc(t: ^testing.T) {
 	testing.expect(t, admitted)
 	testing.expect_value(t, string(view.invariant.destination_id), "original")
 	s := new(Live)
+	assert(live_handshake_claim(s))
 	defer free(s)
+	defer live_handshake_free(s)
 	assert(
 		quic.handshake_init(
 			&s.hs,
@@ -330,7 +332,9 @@ h3_coalesced_bad_initial_does_not_hide_later_packet :: proc(t: ^testing.T) {
 @(test)
 h3_server_discards_changed_initial_source_before_frame_effects :: proc(t: ^testing.T) {
 	s := new(Live)
+	assert(live_handshake_claim(s))
 	defer free(s)
+	defer live_handshake_free(s)
 	assert(
 		quic.handshake_init(
 			&s.hs,
@@ -365,7 +369,9 @@ h3_server_discards_changed_initial_source_before_frame_effects :: proc(t: ^testi
 @(test)
 h3_unauthenticated_initial_does_not_install_server_keys :: proc(t: ^testing.T) {
 	s := new(Live)
+	assert(live_handshake_claim(s))
 	defer free(s)
+	defer live_handshake_free(s)
 	assert(
 		quic.handshake_init(
 			&s.hs,

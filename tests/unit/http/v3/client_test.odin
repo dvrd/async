@@ -489,6 +489,7 @@ grammar_test_client :: proc() -> ^Client {
 }
 grammar_test_live :: proc() -> ^Live {
 	s := new(Live)
+	assert(live_handshake_claim(s))
 	copy(s.scid[:], "serverid")
 	s.client_scid_len = copy(s.client_scid[:], "clientid")
 	s.installed = true
@@ -506,8 +507,6 @@ grammar_test_live :: proc() -> ^Live {
 		.None,
 	)
 	grammar_test_keys(&s.hs)
-
-	assert(live_crypto_claim(s))
 
 	return s
 }
@@ -568,7 +567,7 @@ handshake_protected_packet_rejection_is_atomic_and_bad_tag_allows_next_packet ::
 	s := grammar_test_live()
 	defer {
 		quic.handshake_fail(&s.hs)
-		live_crypto_release(s)
+		live_handshake_free(s)
 		free(s)
 	}
 
@@ -629,7 +628,7 @@ handshake_wide_ack_streaming_and_noneliciting_packets_do_not_schedule_ack :: pro
 	s := grammar_test_live()
 	defer {
 		quic.handshake_fail(&s.hs)
-		live_crypto_release(s)
+		live_handshake_free(s)
 		free(s)
 	}
 
@@ -679,9 +678,10 @@ handshake_initial_rejects_before_cid_and_continues_coalesced_good_initial :: pro
 	testing.expect(t, client_ingest(c, coalesced[:]) && !c.dead && c.have_dcid)
 	testing.expect_value(t, string(c.dcid[:c.dcid_len]), "serverid")
 	s := new(Live)
+	assert(live_handshake_claim(s))
 	defer {
 		quic.handshake_fail(&s.hs)
-		live_crypto_release(s)
+		live_handshake_free(s)
 		free(s)
 	}
 

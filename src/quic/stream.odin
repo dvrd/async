@@ -31,6 +31,18 @@ Adopt_Config :: struct {
 	cid_shard:                                                        Maybe(u8),
 }
 
+// Ends the connection's hold on the storage of its handshake's CRYPTO
+// reassemblies, which adoption moved in with the handshake: wiped while it
+// is still the caller's, then forgotten. For a caller that frees that
+// storage once the connection is established (the HTTP/3 server); the
+// connection takes no Initial or Handshake CRYPTO after.
+connection_release_crypto :: proc(c: ^Connection) {
+	for &r in c.hs.crypto {
+		crypto_reassembly_discard(&r)
+		r = { discarded = true }
+	}
+}
+
 adopt_established :: proc(
 	c: ^Connection,
 	owner: ^Handshake,

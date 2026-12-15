@@ -594,6 +594,21 @@ Live_Crypto :: struct {
 	send: [3][LIVE_CAP]u8,
 }
 
+// What a connection holds only while its handshake runs: TLS, the QUIC
+// handshake keys and CRYPTO reassembly, and the handshake's ECN
+// validation. Allocated with the connection (live_prepare) and freed, wiped,
+// once the transport took the keys over (live_adopt, live_early_confirm),
+// so an established connection does not keep it.
+Live_Handshake :: struct {
+	// Zeroed when claimed; crypto, last, is not (live_handshake_claim).
+	hs:            quic.Handshake,
+	owner:         tls.Server_Handshake,
+	initial_mem:   [3][64]u8,
+	crypto_in:     [3]quic.Crypto_Reassembly,
+	handshake_ecn: Handshake_ECN,
+	crypto:        Live_Crypto,
+}
+
 Live :: struct {
 	// The QUIC connection the listener demuxes. First field, so the table's
 	// ^quic.Server_Conn is this allocation. serial is the listener's number
@@ -654,7 +669,6 @@ Live :: struct {
 	ticket_policy:                                             tls.Server_Ticket_Config,
 	early_profile:                                             [EARLY_PROFILE_SIZE]u8,
 	reset_lease:                                               quic.Reset_CID_Lease,
-	handshake_ecn:                                             Handshake_ECN,
 	migration_ready:                                           bool,
 	pending_output:                                            Pending_Datagram,
 	peer_disables_migration:                                   bool,
@@ -665,9 +679,9 @@ Live :: struct {
 	on_request_user:                                           rawptr,
 	on_request_release:                                        Request_Release,
 	allocator:                                                 mem.Allocator,
-	hs:                                                        quic.Handshake,
-	owner:                                                     tls.Server_Handshake,
-	initial_mem:                                               [3][64]u8,
+	// Its handshake state (Live_Handshake), nil once established: hs,
+	// owner, crypto_in, handshake_ecn and crypto are read through it.
+	using handshake:                                           ^Live_Handshake,
 	client_scid:                                               [20]u8,
 	client_scid_len:                                           int,
 	extra_cid:                                                 [LIVE_SCID_LEN]u8,
@@ -689,10 +703,7 @@ Live :: struct {
 	// it; reason says why that connection ended. The integration suites read
 	// it to tell a peer's graceful end from a failure.
 	graceful:                                                  bool,
-	// The handshake's CRYPTO bytes (live_crypto_claim), nil once adopted.
-	crypto:                                                    ^Live_Crypto,
 	recv_n:                                                    [3]int,
-	crypto_in:                                                 [3]quic.Crypto_Reassembly,
 	fed:                                                       [3]int,
 	send_n:                                                    [3]int,
 	send_at:                                                   [3]int,
@@ -927,18 +938,7 @@ live_close :: proc(state: ^Live) {
 // more; live_close does the rest. Safe to call again.
 live_release_application :: proc(state: ^Live) {
 	live_handshake_release(state)
-
-	if state.tls_ready {
-		tls.server_handshake_destroy(&state.owner)
-		state.tls_ready = false
-	}
-
-	if state.hs_ready {
-		quic.handshake_fail(&state.hs)
-		state.hs_ready = false
-	}
-
-	live_crypto_release(state)
+	live_handshake_free(state)
 
 	for &slot in state.in_streams {
 		live_release(state, &slot, state.release_reason)
@@ -950,15 +950,15 @@ live_release_application :: proc(state: ^Live) {
 	qpack_transport_destroy(&state.qpack)
 }
 
-// Allocates the handshake's CRYPTO buffers and sets each level's reassembly
-// on them. They are left unzeroed: a reassembly reads only the bytes it was
-// given, and live_queue_send writes before a send reads.
-live_crypto_claim :: proc(state: ^Live) -> bool {
-	assert(state.crypto == nil)
-
+// Allocates the connection's handshake state (Live_Handshake) and sets each
+// level's CRYPTO reassembly on its buffers. The buffers, last and most of
+// it, are left unzeroed: a reassembly reads only the bytes it was given, and
+// live_queue_send writes before a send reads.
+live_handshake_claim :: proc(state: ^Live) -> bool {
+	assert(state.handshake == nil)
 	memory, failed := mem.alloc_bytes_non_zeroed(
-		size_of(Live_Crypto),
-		align_of(Live_Crypto),
+		size_of(Live_Handshake),
+		align_of(Live_Handshake),
 		live_allocator(state),
 	)
 
@@ -966,7 +966,8 @@ live_crypto_claim :: proc(state: ^Live) -> bool {
 		return false
 	}
 
-	state.crypto = cast(^Live_Crypto)raw_data(memory)
+	state.handshake = cast(^Live_Handshake)raw_data(memory)
+	mem.zero(state.handshake, int(offset_of(Live_Handshake, crypto)))
 
 	for level in 0 ..< 3 {
 		e := quic.crypto_reassembly_init(&state.crypto_in[level], state.crypto.recv[level][:])
@@ -976,19 +977,32 @@ live_crypto_claim :: proc(state: ^Live) -> bool {
 	return true
 }
 
-// Wipes and frees the handshake's CRYPTO buffers. Safe to call again.
-live_crypto_release :: proc(state: ^Live) {
-	if state.crypto == nil {
+// Ends TLS and the QUIC handshake keys, and wipes and frees the handshake
+// state: the transport holds the keys once adopted. Safe to call again.
+live_handshake_free :: proc(state: ^Live) {
+	if state.handshake == nil {
 		return
 	}
 
-	for &reassembly in state.crypto_in {
-		reassembly = {}
+	// The transport took the handshake, its reassemblies pointing into this
+	// state: they let it go before it is freed.
+	if state.adopted || state.early_started {
+		quic.connection_release_crypto(&state.transport)
 	}
 
-	crypto.zero_explicit(state.crypto, size_of(Live_Crypto))
-	free(state.crypto, live_allocator(state))
-	state.crypto = nil
+	if state.tls_ready {
+		tls.server_handshake_destroy(&state.owner)
+		state.tls_ready = false
+	}
+
+	if state.hs_ready {
+		quic.handshake_fail(&state.hs)
+		state.hs_ready = false
+	}
+
+	crypto.zero_explicit(state.handshake, size_of(Live_Handshake))
+	free(state.handshake, live_allocator(state))
+	state.handshake = nil
 }
 
 // Binds the explicit caller endpoint. Zero port requests an ephemeral port.
@@ -1047,6 +1061,11 @@ live_prepare :: proc(state: ^Live) -> bool {
 		return false
 	}
 
+	// Once: a second would put new TLS state and a socket over the first.
+	if state.handshake != nil || state.installed || state.have_socket || state.adopted {
+		return false
+	}
+
 	state.peer_ack_delay_ms = 25
 	// RFC 9000's default, for a peer that does not advertise one.
 	state.peer_ack_delay_exponent = 3
@@ -1057,6 +1076,11 @@ live_prepare :: proc(state: ^Live) -> bool {
 		state.on_request = state.config.on_request
 		state.on_request_user = state.config.on_request_user
 		state.on_request_release = state.config.on_request_release
+	}
+
+	if !live_handshake_claim(state) {
+		die(state, "handshake state")
+		return false
 	}
 
 	handshake_config := tls.SERVER_HANDSHAKE_DEFAULT_CONFIG
@@ -1083,11 +1107,6 @@ live_prepare :: proc(state: ^Live) -> bool {
 	}
 
 	state.hs_ready = true
-
-	if !live_crypto_claim(state) {
-		die(state, "crypto buffer")
-		return false
-	}
 
 	crypto.rand_bytes(state.scid[:])
 	quic.cid_mark(state.scid[:], state.cid_shard)
@@ -1889,7 +1908,7 @@ live_take_crypto :: proc(
 }
 
 live_write_recv :: proc(state: ^Live, level: Live_Level, offset: int, data: []u8) -> bool {
-	assert(state.crypto != nil)
+	assert(state.handshake != nil)
 	i := int(level)
 	// A later CRYPTO offset is a hole, not a failure. The contiguous prefix
 	// is the only byte range fed to TLS.
@@ -2141,7 +2160,7 @@ live_install_secret :: proc(state: ^Live, event: tls.Server_Handshake_Event) -> 
 }
 
 live_queue_send :: proc(state: ^Live, level: Live_Level, bytes: []u8) -> bool {
-	assert(state.crypto != nil)
+	assert(state.handshake != nil)
 	i := int(level)
 
 	if state.send_n[i] > LIVE_CAP - len(bytes) {
@@ -2169,12 +2188,12 @@ live_send :: proc(state: ^Live) {
 		return
 	}
 
-	handshake_ecn_tick(&state.handshake_ecn, transport_now(), 1000)
-
 	if state.adopted {
 		live_send_application(state)
 		return
 	}
+
+	handshake_ecn_tick(&state.handshake_ecn, transport_now(), 1000)
 
 	if !state.validated {
 		state.send_at[0] = 0

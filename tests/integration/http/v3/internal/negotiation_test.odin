@@ -141,7 +141,9 @@ h3_parameter_errors_emit_protected_transport_close_before_teardown :: proc(t: ^t
 	assert(error == nil && rn == 1200)
 	parameter_test_close(t, packet[:rn], &c.hs.initial.client)
 	s := new(Live)
+	assert(live_handshake_claim(s))
 	defer free(s)
+	defer live_handshake_free(s)
 	s.client_scid_len = copy(s.client_scid[:], "clientid")
 	copy(s.scid[:], "server-id-16byte!")
 	assert(
@@ -227,7 +229,7 @@ h3_tls_failure_closes_with_crypto_error_at_each_level_the_peer_reads :: proc(t: 
 	for seen in ([2]bool{false, true}) {
 		s := grammar_test_live()
 		defer free(s)
-		defer live_crypto_release(s)
+		defer live_handshake_free(s)
 		defer quic.handshake_fail(&s.hs)
 		pe, qe := quic.handshake_install_initial(&s.hs, transmute([]u8)odcid)
 		assert(pe == .None && qe == .None)

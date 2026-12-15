@@ -15,13 +15,20 @@ import "core:time"
 import "shared:async/tls"
 
 Retry_Run :: struct {
-	live: ^Live,
-	stop: bool,
+	live:    ^Live,
+	stop:    bool,
+	// The server sent a HelloRetryRequest: read while its TLS state lasts,
+	// which is freed once the connection is established.
+	retried: bool,
 }
 
 retry_worker :: proc(r: ^Retry_Run) {
 	for !sync.atomic_load(&r.stop) && !r.live.dead {
 		_ = live_step(r.live)
+
+		if r.live.handshake != nil && r.live.owner._retried {
+			r.retried = true
+		}
 	}
 }
 
@@ -79,6 +86,6 @@ h3_client_answers_a_hello_retry_request :: proc(t: ^testing.T) {
 		testing.expectf(t, result.error == .None, "%v: %v %s", curve, result.error, string(result.reason[:result.reason_len]))
 		testing.expectf(t, result.status == 200, "%v: status %d", curve, result.status)
 		testing.expectf(t, string(result.body[:result.body_len]) == "ok", "%v: body %q", curve, string(result.body[:result.body_len]))
-		testing.expectf(t, s.owner._retried, "%v: the server sent no HelloRetryRequest", curve)
+		testing.expectf(t, run.retried, "%v: the server sent no HelloRetryRequest", curve)
 	}
 }

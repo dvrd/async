@@ -328,7 +328,7 @@ handshake_protected_sparse_crypto_accepts_minimum_and_preview_is_independent :: 
 		defer {
 			quic.handshake_fail(&c.hs)
 			quic.handshake_fail(&s.hs)
-			live_crypto_release(s)
+			live_handshake_free(s)
 			free(c)
 			free(s)
 		}

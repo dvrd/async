@@ -18,6 +18,10 @@ The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed
 
 - **Hosts check:** Saba: a resume that calls `sleep_until` late in a long callback, with a deadline that may pass during that callback, gets `.Pending` and returns `.Waiting` as for any future deadline; one that treated nil as the only outcome for a past deadline must handle `.Pending`. surf: nothing to change.
 
+### An HTTP/3 connection is prepared once (`shared:async/http/v3`)
+
+`live_prepare`, and `live_listen` through it, return false for a connection already prepared (one with its handshake state, a socket, or established), where a second call set up new TLS state and a socket over the first and leaked them. A connection's handshake state now lives apart from it and is freed once it is established. Check: a host that called `live_listen` again on the same `Live`.
+
 ### An HTTP/3 request's deadline is kept on the monotonic clock (`shared:async/http/v3`)
 
 The capsule enforces a request's deadline, a done tunnel's closing deadline and `max_connection_duration` on its monotonic clock, so a step of the wall clock (NTP, a resumed VM) no longer moves them. `Server_Request.deadline` stays, the handler's view on the wall clock, but a handler that writes it no longer moves the deadline. Check: a handler that extended or shortened its request's deadline by writing that field.
