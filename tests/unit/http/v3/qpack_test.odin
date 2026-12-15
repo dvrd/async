@@ -1556,3 +1556,46 @@ qpack_transport_keeps_input_only_while_an_instruction_straddles :: proc(t: ^test
 	testing.expect(t, e == nil)
 	testing.expect_value(t, cap(q.decoder_input), 0)
 }
+
+// What the QPACK transport frees is wiped: an instruction that straddles
+// fragments makes its input grow, and a growth leaves no copy of the field
+// behind; the tables, inputs and scratch are wiped when it ends. Before, the
+// input grew by append's reallocation, leaving each block it moved from
+// holding the start of an authorization value.
+@(test)
+qpack_transport_wipes_what_it_frees :: proc(t: ^testing.T) {
+	value := strings.repeat("S", 200)
+	defer delete(value)
+	// Set Dynamic Table Capacity 4096, then Insert with Literal Name
+	// (RFC 9204 section 4.3.3): "authorization", a 200-octet value.
+	instructions := make([dynamic]u8)
+	defer delete(instructions)
+	append(&instructions, 0x3f, 0xe1, 0x1f)
+	append(&instructions, 0x40 | 13)
+	append(&instructions, "authorization")
+	append(&instructions, 0x7f, u8(200 - 127))
+	append(&instructions, value)
+	check := Wipe_Check { backing = context.allocator }
+	q: Qpack_Transport
+	enc: Encoder
+	dec: Decoder
+	{
+		context.allocator = wipe_check_allocator(&check)
+		assert(qpack_transport_init(&q, &enc, &dec, {table_capacity = 4096, blocked_streams = 1}) == nil)
+	}
+	feedback: Out_Stream
+	grown := 0
+
+	for at := 0; at < len(instructions); at += 10 {
+		before := cap(q.encoder_input)
+		used, e, _ := qpack_feed_encoder(&q, &dec, &feedback, instructions[at:min(at + 10, len(instructions))])
+		testing.expect(t, e == nil && used == min(10, len(instructions) - at))
+		grown += int(cap(q.encoder_input) > before && before > 0)
+	}
+
+	testing.expect(t, grown > 0, "the input grew while the insert straddled")
+	testing.expect_value(t, dec.table.insert_count, 1)
+	testing.expect_value(t, cap(q.encoder_input), 0)
+	qpack_transport_destroy(&q)
+	testing.expectf(t, check.unwiped == 0, "%d of %d blocks went back holding octets", check.unwiped, check.given)
+}

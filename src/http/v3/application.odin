@@ -798,11 +798,7 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 					return live_refuse_request(s, slot, 413)
 				}
 
-				if _, ae := append(
-					&slot.request_body,
-					..slot.buf[slot.parsed:slot.parsed + amount],
-				);
-				   ae != nil {
+				if !wiped_append(&slot.request_body, slot.buf[slot.parsed:slot.parsed + amount]) {
 					return live_stream_error(s, slot, .H3_Internal_Error, .Local)
 				}
 			}
@@ -1183,8 +1179,7 @@ live_refuse_request :: proc(s: ^Live, slot: ^In_Stream, status: int) -> bool {
 	slot.qpack_waiting = false
 	slot.frame_active = false
 	slot.parsed = slot.contig
-	delete(slot.request_body)
-	slot.request_body = nil
+	wiped_delete_dynamic(&slot.request_body)
 
 	return true
 }
@@ -1224,8 +1219,7 @@ live_release :: proc(s: ^Live, slot: ^In_Stream, reason: Release_Reason) {
 		quic.turn_refresh()
 	}
 
-	delete(slot.request_body)
-	slot.request_body = nil
+	wiped_delete_dynamic(&slot.request_body)
 	// Nothing more is written for a released stream. The request storage stays
 	// until the slot is reused: the application's views borrowed it.
 	spare_keep(s, &s.spares.wires, &s.spares.wires_n, slot.response_wire)

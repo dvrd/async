@@ -458,7 +458,7 @@ spare_keep :: proc(state: ^Live, stack: ^[SLOT_SPARES]$T, n: ^int, value: T) {
 		return
 	}
 
-	delete(value, live_allocator(state))
+	wiped_delete(value, live_allocator(state))
 }
 
 live_spares_free :: proc(state: ^Live) {
@@ -466,22 +466,83 @@ live_spares_free :: proc(state: ^Live) {
 	spares := &state.spares
 
 	for i in 0 ..< spares.bufs_n {
-		delete(spares.bufs[i], allocator)
+		wiped_delete(spares.bufs[i], allocator)
 	}
 
 	for i in 0 ..< spares.storages_n {
-		delete(spares.storages[i], allocator)
+		wiped_delete(spares.storages[i], allocator)
 	}
 
 	for i in 0 ..< spares.wires_n {
-		delete(spares.wires[i], allocator)
+		wiped_delete(spares.wires[i], allocator)
 	}
 
 	for i in 0 ..< spares.fields_n {
-		delete(spares.fields[i], allocator)
+		wiped_delete(spares.fields[i], allocator)
 	}
 
 	spares^ = {}
+}
+
+// Frees storage that held a request, a response or a QPACK instruction,
+// wiped first: freed memory keeps none of a peer's or an application's
+// octets. Every give-back of such storage goes through these.
+wiped_delete :: proc(s: $T/[]$E, allocator: mem.Allocator) {
+	if len(s) > 0 {
+		crypto.zero_explicit(raw_data(s), len(s) * size_of(E))
+	}
+
+	delete(s, allocator)
+}
+
+// wiped_delete for a growable buffer: every octet of its capacity.
+wiped_delete_dynamic :: proc(d: ^[dynamic]$E) {
+	if cap(d^) > 0 {
+		crypto.zero_explicit(raw_data(d^), cap(d^) * size_of(E))
+	}
+
+	delete(d^)
+	d^ = nil
+}
+
+// wiped_delete for one allocation.
+wiped_free :: proc(p: ^$T, allocator: mem.Allocator) {
+	if p == nil {
+		return
+	}
+
+	crypto.zero_explicit(p, size_of(T))
+	free(p, allocator)
+}
+
+// Appends octets to a buffer that holds a peer's data. A growth moves the
+// buffer to a new block and wipes the old before freeing it, as append's
+// reallocation would not. False when the allocator refused.
+wiped_append :: proc(d: ^[dynamic]u8, octets: []u8) -> bool {
+	need := len(d^) + len(octets)
+
+	if need > cap(d^) {
+		allocator := d.allocator
+
+		if allocator.procedure == nil {
+			allocator = context.allocator
+		}
+
+		grown, error := make([dynamic]u8, len(d^), max(need, 2 * cap(d^), 64), allocator)
+
+		if error != nil {
+			return false
+		}
+
+		copy(grown[:], d[:])
+		wiped_delete_dynamic(d)
+		d^ = grown
+	}
+
+	_, error := append(d, ..octets)
+	assert(error == nil && cap(d^) >= need)
+
+	return true
 }
 
 // Gives a finished request's storage back for the next request
@@ -573,13 +634,13 @@ live_slot_response_wire :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 // the application borrow this storage, so the slot is released first.
 live_slot_free :: proc(state: ^Live, slot: ^In_Stream) {
 	allocator := live_allocator(state)
-	delete(slot.buf, allocator)
-	delete(slot.request_fields, allocator)
-	delete(slot.request_storage, allocator)
-	delete(slot.request_trailers, allocator)
-	delete(slot.trailer_storage, allocator)
-	delete(slot.response_wire, allocator)
-	free(slot.connect, allocator)
+	wiped_delete(slot.buf, allocator)
+	wiped_delete(slot.request_fields, allocator)
+	wiped_delete(slot.request_storage, allocator)
+	wiped_delete(slot.request_trailers, allocator)
+	wiped_delete(slot.trailer_storage, allocator)
+	wiped_delete(slot.response_wire, allocator)
+	wiped_free(slot.connect, allocator)
 	slot.connect = nil
 	slot.buf, slot.request_storage, slot.trailer_storage, slot.response_wire = nil, nil, nil, nil
 	slot.request_fields, slot.request_trailers = nil, nil
@@ -2793,7 +2854,7 @@ live_slots_free :: proc(state: ^Live) {
 			live_slot_free(state, &slot)
 		}
 
-		free(page, live_allocator(state))
+		wiped_free(page, live_allocator(state))
 		page = nil
 	}
 }
@@ -2817,8 +2878,7 @@ live_slot_buffers_settle :: proc(state: ^Live) {
 			continue
 		}
 
-		crypto.zero_explicit(raw_data(slot.buf), len(slot.buf))
-		delete(slot.buf, live_allocator(state))
+		wiped_delete(slot.buf, live_allocator(state))
 		slot.buf = nil
 		slot.parsed, slot.contig = 0, 0
 	}
@@ -2847,7 +2907,7 @@ live_slot_pages_settle :: proc(state: ^Live) {
 			live_slot_free(state, &slot)
 		}
 
-		free(page, live_allocator(state))
+		wiped_free(page, live_allocator(state))
 		page = nil
 	}
 }

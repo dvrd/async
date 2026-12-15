@@ -1,6 +1,7 @@
 package http3
 
 import "core:bytes"
+import "core:mem"
 import "core:net"
 import "core:strings"
 import "core:testing"
@@ -1696,4 +1697,107 @@ h3_idle_peer_streams_give_their_buffers_back :: proc(t: ^testing.T) {
 	testing.expect(t, request.buf != nil, "a request stream keeps its buffer")
 	assert(live_slot_buffer(p, control))
 	testing.expect(t, control.buf != nil, "the next octets take a buffer again")
+}
+
+// An allocator that counts each block it gives back, freed or moved by a
+// reallocation, that still holds a nonzero octet: storage that held a
+// request, a response or a QPACK instruction must be wiped before it goes.
+Wipe_Check :: struct {
+	backing:  mem.Allocator,
+	given:    int,
+	unwiped:  int,
+}
+
+wipe_check_allocator :: proc(check: ^Wipe_Check) -> mem.Allocator {
+	return { procedure = wipe_check_proc, data = check }
+}
+
+wipe_check_proc :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	location := #caller_location,
+) -> ([]byte, mem.Allocator_Error) {
+	check := cast(^Wipe_Check)data
+	gives := mode == .Free || mode == .Resize || mode == .Resize_Non_Zeroed
+
+	if gives && old_memory != nil && old_size > 0 {
+		check.given += 1
+
+		for b in (cast([^]u8)old_memory)[:old_size] {
+			if b != 0 {
+				check.unwiped += 1
+				break
+			}
+		}
+	}
+
+	return check.backing.procedure(check.backing.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+// A connection's request storage is wiped whenever it is given back: a
+// finished request's storage the spares do not keep, the spares, a request
+// body that grew, an idle stream's receive buffer, a page of slots, and
+// every slot when the connection ends. Before, each went back to the heap
+// with the request's octets in it (the body's growth left them in the block
+// append moved from).
+@(test)
+h3_request_storage_is_wiped_when_given_back :: proc(t: ^testing.T) {
+	check := Wipe_Check { backing = context.allocator }
+	p := new(Live)
+	defer free(p)
+	p.allocator = wipe_check_allocator(&check)
+	slots: [LIVE_SLOT_PAGE + 4]^In_Stream
+
+	for &slot, i in slots {
+		slot = live_in_stream(p, u64(4 * i))
+		assert(slot != nil && live_slot_buffer(p, slot))
+		mem.set(raw_data(slot.buf), 0xa5, len(slot.buf))
+		slot.request_storage = make([]u8, 64, p.allocator)
+		mem.set(raw_data(slot.request_storage), 0xb6, 64)
+		slot.response_wire = make([]u8, 64, p.allocator)
+		mem.set(raw_data(slot.response_wire), 0xc7, 64)
+		slot.request_fields = make([]Field, 2, p.allocator)
+		slot.request_fields[0] = { name = "authorization", value = "Bearer synthetic" }
+	}
+
+	body: [300]u8
+	mem.set(&body, 0xd8, len(body))
+	slot := slots[0]
+	slot.request_body = make([dynamic]u8, p.allocator)
+
+	for at := 0; at < len(body); at += 30 {
+		testing.expect(t, wiped_append(&slot.request_body, body[at:at + 30]))
+	}
+
+	testing.expect_value(t, len(slot.request_body), len(body))
+	wiped_delete_dynamic(&slot.request_body)
+
+	// Five finished requests: the spares keep four and free the fifth.
+	for slot in slots[1:6] {
+		live_slot_recycle(p, slot)
+	}
+
+	control := live_in_stream(p, 2)
+	assert(live_slot_buffer(p, control))
+	mem.set(raw_data(control.buf), 0xe9, len(control.buf))
+	live_slot_buffers_settle(p)
+	testing.expect(t, control.buf == nil)
+	live_slot_clear(p, control)
+
+	// The second page's streams end as application.odin ends a stream: its
+	// storage recycled (the spares are full, so it is freed), then the slot.
+	for slot in slots[LIVE_SLOT_PAGE:] {
+		live_slot_recycle(p, slot)
+		live_slot_clear(p, slot)
+	}
+
+	live_slot_pages_settle(p)
+	testing.expect(t, p.in_pages[1] == nil, "the second page given back")
+	live_spares_free(p)
+	live_slots_free(p)
+	testing.expect(t, check.given > SLOT_SPARES + LIVE_SLOT_PAGE, "storage was given back")
+	testing.expectf(t, check.unwiped == 0, "%d of %d blocks went back holding octets", check.unwiped, check.given)
 }

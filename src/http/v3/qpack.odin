@@ -1,7 +1,6 @@
 package http3
 
 import "core:bytes"
-import "core:crypto"
 import "core:mem"
 import "core:strings"
 import "shared:async/http/hpack"
@@ -1944,8 +1943,7 @@ qpack_scratch_give :: proc(q: ^Qpack_Transport) {
 		return
 	}
 
-	crypto.zero_explicit(raw_data(q.scratch), len(q.scratch))
-	delete(q.scratch, q.allocator)
+	wiped_delete(q.scratch, q.allocator)
 	q.scratch = nil
 }
 
@@ -1957,8 +1955,7 @@ qpack_input_settle :: proc(input: ^[dynamic]u8) {
 	}
 
 	allocator := input.allocator
-	crypto.zero_explicit(raw_data(input^), cap(input))
-	delete(input^)
+	wiped_delete_dynamic(input)
 	input^ = make([dynamic]u8, allocator)
 }
 
@@ -1979,16 +1976,18 @@ qpack_transport_destroy :: proc(q: ^Qpack_Transport) {
 		return
 	}
 
+	// The tables and inputs held fields, and what tells them apart is
+	// theirs too: all of it is wiped.
 	if q.allocator.procedure != nil {
-		delete(q.encoder_entries, q.allocator)
-		delete(q.decoder_entries, q.allocator)
-		delete(q.encoder_bytes, q.allocator)
-		delete(q.decoder_bytes, q.allocator)
-		delete(q.scratch, q.allocator)
-		delete(q.refs, q.allocator)
-		delete(q.blocked, q.allocator)
-		delete(q.encoder_input)
-		delete(q.decoder_input)
+		wiped_delete(q.encoder_entries, q.allocator)
+		wiped_delete(q.decoder_entries, q.allocator)
+		wiped_delete(q.encoder_bytes, q.allocator)
+		wiped_delete(q.decoder_bytes, q.allocator)
+		qpack_scratch_give(q)
+		wiped_delete(q.refs, q.allocator)
+		wiped_delete(q.blocked, q.allocator)
+		wiped_delete_dynamic(&q.encoder_input)
+		wiped_delete_dynamic(&q.decoder_input)
 	}
 
 	q^ = {}
@@ -2327,12 +2326,8 @@ qpack_feed_encoder :: proc(
 		return 0, connection_error(.H3_Excessive_Load)
 	}
 
-	if amount > 0 {
-		_, e := append(&q.encoder_input, ..fragment[:amount])
-
-		if e != nil {
-			return 0, .Limit_Exceeded, .None
-		}
+	if amount > 0 && !wiped_append(&q.encoder_input, fragment[:amount]) {
+		return 0, .Limit_Exceeded, .None
 	}
 
 	return amount, qpack_drain_encoder(q, dec, out)
@@ -2413,12 +2408,8 @@ qpack_feed_decoder :: proc(
 		return 0, connection_error(.H3_Excessive_Load)
 	}
 
-	if len(fragment) > 0 {
-		_, e := append(&q.decoder_input, ..fragment)
-
-		if e != nil {
-			return 0, .Limit_Exceeded, .None
-		}
+	if len(fragment) > 0 && !wiped_append(&q.decoder_input, fragment) {
+		return 0, .Limit_Exceeded, .None
 	}
 
 	at := 0
