@@ -4755,7 +4755,14 @@ h2_server_visit :: proc(
 	}
 
 	if refused^ != nil {
-		h2_server_ready(st)
+		// The refusal holds back only a stream with a step to take: its
+		// answer or body, the server's own answer, or the end of a response
+		// sent whole. One with nothing to send leaves the list, so an
+		// exhausted pool does not keep every stream behind it there.
+		if st.final_sent || st.oversized || h2_server_exchange_ready(st) {
+			h2_server_ready(st)
+		}
+
 		return progress
 	}
 

@@ -3565,3 +3565,40 @@ h2_server_body_min_rate_from_outside_its_handler_measures_the_body :: proc(t: ^t
 	testing.expect(t, f.ended[0], "the body that never came was not cut")
 	testing.expect_value(t, f.reason[0], Error(.Deadline_Exceeded))
 }
+
+// A send pool of one chunk: stream 1 holds it and stream 3 is refused.
+// Streams 5 and 7, whose handlers never answer, join the ready list on an
+// event (a mark) and are visited behind the refusal with nothing to send.
+// The refusal keeps on the list only the streams it held back from a step:
+// 5 and 7 leave it, so the passes that wait for the pool's chunk visit the
+// two that wait for it, not every stream that ever came behind it.
+@(test)
+h2_server_refusal_keeps_only_held_back_streams :: proc(t: ^testing.T) {
+	CHUNK :: 16384
+	f: H2_Sched
+	f.answer = {2, 1, -1, -1}
+	f.chunk = CHUNK
+	h2_sched_init(&f, 4, 1)
+	defer h2_sched_destroy(&f)
+	s := f.s
+	first, second := h2_sched_stream(&f, 1), h2_sched_stream(&f, 3)
+	quiet := [2]^H2_Server_Stream{h2_sched_stream(&f, 5), h2_sched_stream(&f, 7)}
+	h2_sched_pass(&f)
+	h2_pool_drain(&s._driver.engine, &f.peer, 1 << 30)
+	h2_sched_pass(&f)
+	testing.expect(t, first.sent == CHUNK && second.sent == 0, "stream 1 holds the pool's chunk")
+	testing.expect(t, s._ready_head == second, "the refused stream leads the ready list")
+	for st in quiet {
+		h2_server_mark(st)
+	}
+	h2_sched_pass(&f)
+	for st in quiet {
+		testing.expectf(t, !st.ready, "stream %d, which has nothing to send, stayed on the ready list", st.handle.stream_id)
+	}
+
+	visits := s._visits
+	for _ in 0 ..< 4 {
+		h2_sched_pass(&f)
+	}
+	testing.expectf(t, s._visits - visits <= 4 * 2, "%d visits in 4 passes waiting for the pool", s._visits - visits)
+}
