@@ -381,6 +381,15 @@ Connection :: struct {
 	// model holds. Entries past tx_end are all free; tx_used are in use.
 	tx:                                          [TX_FRAMES]Tx_Packet,
 	tx_end, tx_used:                             int,
+	// The journal's entries by packet number, in the order record_tx made
+	// them, so an ACK range finds its entries by search, not by a scan of
+	// the journal (acknowledge_tx): entry k is tx[tx_order_slot[k]], made for
+	// packet tx_order_pn[k]. Entries [tx_order_lo, tx_order_n) are kept; one
+	// whose journal entry was dropped or reused is skipped and squeezed out
+	// when the arrays fill (journal_order_add).
+	tx_order_pn:                                 [TX_ORDER]u64,
+	tx_order_slot:                               [TX_ORDER]u16,
+	tx_order_lo, tx_order_n:                     int,
 	path_response_pending:                       bool,
 	path_response_token:                         [8]u8,
 	path_response_queue:                         [PATH_RESPONSE_SLOTS][8]u8,
@@ -3835,6 +3844,8 @@ reset_terminal :: proc(c: ^Connection) {
 	crypto.zero_explicit(&c.tx, size_of(c.tx))
 	c.tx_end = 0
 	c.tx_used = 0
+	c.tx_order_lo = 0
+	c.tx_order_n = 0
 	crypto.zero_explicit(&c.material.shared, size_of(c.material.shared))
 	c.stateless_reset = true
 }

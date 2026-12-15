@@ -1037,3 +1037,23 @@ handshake_crypto_after_release_is_dropped :: proc(t: ^testing.T) {
 	testing.expect_value(t, apply_parsed(broken, .Handshake, &p), Connection_Error.Handshake)
 	testing.expect_value(t, broken.reason, "crypto")
 }
+
+// A stateless reset ends the connection with its journal: the entries and
+// their order are gone, so nothing an ACK could name is left.
+@(test)
+reset_terminal_clears_the_journal_and_its_order :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+
+	for pn in 10 ..< u64(13) {
+		testing.expect(t, record_tx(c, {pn = pn, done = true}))
+	}
+
+	reset_terminal(c)
+	testing.expect(t, c.stateless_reset)
+	testing.expect(t, c.tx_used == 0 && c.tx_end == 0 && len(journal(c)) == 0)
+	testing.expect(t, c.tx_order_lo == 0 && c.tx_order_n == 0)
+	// A number below the ones recorded before is in order again.
+	testing.expect(t, record_tx(c, {pn = 0, done = true}))
+	testing.expect(t, c.tx_order_n == 1 && journal_order_live(c, 0))
+}

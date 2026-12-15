@@ -617,19 +617,48 @@ retry_oldest :: proc(c: ^Connection) {
 	}
 }
 
-// Marks acknowledged the journal entries of the packets an ACK names.
+// Marks acknowledged what each ACK range acknowledges. The ranges are
+// descending and disjoint (ack_range_add), so they are taken from the lowest
+// up and each one's entries are found in the journal's packet-number order
+// by a search from where the last range ended: the work is a search per
+// range and one step per entry, at most TX_ORDER, however the peer splits
+// its ranges.
 acknowledge_tx :: proc(c: ^Connection, p: Parsed) {
 	if !p.ack {
 		return
 	}
 
-	for &t in journal(c) {
-		if t.active && acked_number(p, t.pn) {
-			acknowledge_entry(c, &t)
+	assert(p.ack_n >= 0 && p.ack_n <= len(p.ack_ranges))
+
+	when ODIN_TEST {
+		expected := journal_acked_by_scan(c, p)
+		before := c.tx_used
+	}
+
+	at := c.tx_order_lo
+
+	for ri := p.ack_n - 1; ri >= 0; ri -= 1 {
+		r := p.ack_ranges[ri]
+		assert(r[0] <= r[1])
+		assert(ri == p.ack_n - 1 || r[0] > p.ack_ranges[ri + 1][1])
+		at = journal_order_search(c, at, r[0])
+
+		for ; at < c.tx_order_n && c.tx_order_pn[at] <= r[1]; at += 1 {
+			when ODIN_TEST {
+				journal_ack_steps += 1
+			}
+
+			if journal_order_live(c, at) {
+				acknowledge_entry(c, &c.tx[c.tx_order_slot[at]])
+			}
 		}
 	}
 
 	journal_trim(c)
+
+	when ODIN_TEST {
+		assert(before - c.tx_used == expected, "the order missed an acknowledged entry")
+	}
 }
 
 // Takes what an acknowledged journal entry carried as delivered, and drops
@@ -724,6 +753,95 @@ send_frontier_open :: proc(c: ^Connection, b: ^Buf) -> bool {
 	return !win_bit(c, b, .Send, .Acked, b.send_base)
 }
 
+// The first entry of the journal's order from at on whose packet number is
+// at least pn, or tx_order_n.
+journal_order_search :: proc(c: ^Connection, at: int, pn: u64) -> int {
+	assert(at >= c.tx_order_lo && at <= c.tx_order_n)
+	lo, hi := at, c.tx_order_n
+
+	for lo < hi {
+		when ODIN_TEST {
+			journal_ack_steps += 1
+		}
+
+		mid := lo + (hi - lo) / 2
+
+		if c.tx_order_pn[mid] < pn {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+
+	assert(lo == c.tx_order_n || c.tx_order_pn[lo] >= pn)
+	return lo
+}
+
+// Whether order entry k still names the journal entry it was made for. A
+// slot and a packet number name one entry at most: each packet is numbered
+// after the last (journal_order_add asserts it) and no entry is dropped
+// while a packet's frames are recorded, so a slot reused holds a later
+// number.
+journal_order_live :: proc(c: ^Connection, k: int) -> bool {
+	t := &c.tx[c.tx_order_slot[k]]
+
+	return t.active && t.pn == c.tx_order_pn[k]
+}
+
+// Adds the entry in slot to the end of the order: every packet is numbered
+// after the last (seal_and_emit), so the order stays sorted. A full order
+// first squeezes out the entries no longer live, at most TX_FRAMES of
+// TX_ORDER, so there is always room.
+journal_order_add :: proc(c: ^Connection, slot: int) {
+	assert(slot >= 0 && slot < len(c.tx))
+	assert(c.tx[slot].active)
+	pn := c.tx[slot].pn
+
+	if c.tx_order_n == len(c.tx_order_pn) {
+		kept := 0
+
+		for k in c.tx_order_lo ..< c.tx_order_n {
+			if journal_order_live(c, k) {
+				c.tx_order_pn[kept] = c.tx_order_pn[k]
+				c.tx_order_slot[kept] = c.tx_order_slot[k]
+				kept += 1
+			}
+		}
+
+		// The entry being added is live but not yet in the order.
+		assert(kept == c.tx_used - 1)
+		c.tx_order_lo = 0
+		c.tx_order_n = kept
+	}
+
+	n := c.tx_order_n
+	assert(n == c.tx_order_lo || c.tx_order_pn[n - 1] <= pn, "a packet numbered out of order")
+	c.tx_order_pn[n] = pn
+	c.tx_order_slot[n] = u16(slot)
+	c.tx_order_n = n + 1
+}
+
+when ODIN_TEST {
+	// Steps acknowledge_tx took on this thread: a search's probes and the
+	// order entries it walked. Tests bound the work an ACK can cause.
+	@(thread_local)
+	journal_ack_steps: int
+
+	// What acknowledge_tx found by its search, found by the scan of every
+	// entry against every range that it replaced.
+	journal_acked_by_scan :: proc(c: ^Connection, p: Parsed) -> int {
+		count := 0
+
+		for t in journal(c) {
+			if t.active && acked_number(p, t.pn) {
+				count += 1
+			}
+		}
+
+		return count
+	}
+}
+
 // Takes the lowest free entry, so that the entries in use stay below tx_end
 // and the walks over journal stay short.
 record_tx :: proc(c: ^Connection, t: Tx_Packet) -> bool {
@@ -737,6 +855,7 @@ record_tx :: proc(c: ^Connection, t: Tx_Packet) -> bool {
 			slot.active = true
 			c.tx_used += 1
 			c.tx_end = max(c.tx_end, i + 1)
+			journal_order_add(c, i)
 			return true
 		}
 	}
@@ -748,6 +867,11 @@ record_tx :: proc(c: ^Connection, t: Tx_Packet) -> bool {
 // for every packet in flight.
 PACKET_STREAM_FRAMES :: 4
 TX_FRAMES :: CONNECTION_PACKETS * PACKET_STREAM_FRAMES
+// The journal's order holds twice the journal, so squeezing out the entries
+// no longer live always frees half of it.
+TX_ORDER :: 2 * TX_FRAMES
+
+#assert(TX_FRAMES <= 1 << 16)
 
 // The journal's entries that may be in use.
 journal :: proc(c: ^Connection) -> []Tx_Packet {
@@ -760,10 +884,20 @@ journal_drop :: proc(c: ^Connection, t: ^Tx_Packet) {
 	c.tx_used -= 1
 }
 
-// Lowers tx_end past the free entries at its top.
+// Lowers tx_end past the free entries at its top, and starts the order at
+// its first live entry.
 journal_trim :: proc(c: ^Connection) {
 	for c.tx_end > 0 && !c.tx[c.tx_end - 1].active {
 		c.tx_end -= 1
+	}
+
+	for c.tx_order_lo < c.tx_order_n && !journal_order_live(c, c.tx_order_lo) {
+		c.tx_order_lo += 1
+	}
+
+	if c.tx_order_lo == c.tx_order_n {
+		c.tx_order_lo = 0
+		c.tx_order_n = 0
 	}
 }
 
@@ -774,6 +908,8 @@ journal_clear :: proc(c: ^Connection) {
 
 	c.tx_end = 0
 	c.tx_used = 0
+	c.tx_order_lo = 0
+	c.tx_order_n = 0
 }
 
 send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error, bool) {

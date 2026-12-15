@@ -1,6 +1,8 @@
 package quic
 
 import "core:log"
+import "core:math/bits"
+import "core:mem"
 import "core:math/rand"
 import "core:testing"
 
@@ -604,9 +606,15 @@ retry_oldest_marks_every_frame_of_the_oldest_packet :: proc(t: ^testing.T) {
 	c.peer_bidi_streams = 2
 	c.streams_blocked[0] = true
 	c.streams_blocked_at[0] = streams_limit(c, 0)
-	testing.expect(t, record_tx(c, {pn = 9, done = true}))
+	// Packets are numbered in the order they are sent, but the journal
+	// reuses its lowest free entry: the oldest packet is not the first entry.
+	testing.expect(t, record_tx(c, {pn = 3}))
 	testing.expect(t, record_tx(c, {pn = 5, data_blocked = true}))
 	testing.expect(t, record_tx(c, {pn = 5, streams_blocked = {true, false}}))
+	journal_drop(c, &c.tx[0])
+	journal_trim(c)
+	testing.expect(t, record_tx(c, {pn = 9, done = true}))
+	testing.expect_value(t, c.tx[0].pn, 9)
 	c.done_sent = true
 
 	retry_oldest(c)
@@ -1287,7 +1295,8 @@ Ack_Model_Stream :: struct {
 // marking every acknowledgment bit by bit, as the bitmaps alone did, gives.
 // ACKs carry random ranges, added in any order, overlapping, repeating
 // packets acknowledged or lost before, and spanning retransmissions;
-// send_ack checks its count against the bitmaps on every call (ODIN_TEST).
+// acknowledge_tx checks its journal search against a full scan and send_ack
+// its count against the bitmaps on every call (ODIN_TEST).
 @(test)
 acknowledgment_frontier_agrees_with_a_byte_model :: proc(t: ^testing.T) {
 	c := new(Connection)
@@ -1499,6 +1508,158 @@ acknowledgment_frontier_agrees_with_a_byte_model :: proc(t: ^testing.T) {
 	for s in 0 ..< ACK_MODEL_STREAMS {
 		testing.expectf(t, model[s].base > ACK_MODEL_BYTES / 4, "stream %d moved only %d bytes", s, model[s].base)
 	}
+}
+
+// The peer chooses an ACK's ranges. However it splits them, an ACK costs a
+// search per range and a step per journal entry it walks, within TX_ORDER
+// plus a search per range, and takes no memory: here a journal full of
+// one-frame packets, half of them lost out of order, and an ACK of the
+// largest number of ranges, every other packet.
+@(test)
+acknowledgment_work_is_bounded_under_fragmented_ranges :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	pool_small(c, context.allocator)
+	defer pool_release(c)
+	b := new_record(c, 0)
+	testing.expect(t, win_reserve(c, b, .Send, 0, u64(CONNECTION_STREAM_BYTES)))
+	b.n = CONNECTION_STREAM_BYTES
+	pn: u64 = 0
+
+	// Many rounds of sends and losses leave the order full of entries that
+	// are no longer live, which it squeezes out as it goes.
+	for round in 0 ..< 8 {
+		for c.tx_used < len(c.tx) {
+			testing.expect(t, record_tx(c, {pn = pn, id = 0, offset = 0, n = 1}))
+			pn += 1
+		}
+
+		if round < 7 {
+			for &entry in journal(c) {
+				if entry.active && entry.pn % 2 == u64(round % 2) {
+					journal_drop(c, &entry)
+				}
+			}
+
+			journal_trim(c)
+		}
+	}
+
+	parsed := Parsed {
+		ack = true,
+	}
+
+	for k := pn - 1; parsed.ack_n < len(parsed.ack_ranges) && k >= 2; k -= 2 {
+		ack_range_add(&parsed, k, k)
+	}
+
+	testing.expect_value(t, parsed.ack_n, len(parsed.ack_ranges))
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker, context.allocator)
+	defer mem.tracking_allocator_destroy(&tracker)
+	before := c.tx_used
+	journal_ack_steps = 0
+	{
+		context.allocator = mem.tracking_allocator(&tracker)
+		acknowledge_tx(c, parsed)
+	}
+
+	testing.expect_value(t, before - c.tx_used, len(parsed.ack_ranges))
+	searches := len(parsed.ack_ranges) * (int(bits.log2(uint(TX_ORDER))) + 1)
+	log.infof("an ACK of %d ranges took %d steps", len(parsed.ack_ranges), journal_ack_steps)
+	testing.expectf(t, journal_ack_steps <= TX_ORDER + searches, "%d steps", journal_ack_steps)
+	testing.expect_value(t, tracker.total_allocation_count, 0)
+}
+
+// An ACK of one range costs a search and a step per entry the range holds,
+// however full the journal: here ten of TX_FRAMES one-frame packets, where
+// the scan it replaced compared every entry.
+@(test)
+acknowledgment_of_one_range_walks_only_its_entries :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+
+	for pn in 0 ..< u64(TX_FRAMES) {
+		testing.expect(t, record_tx(c, {pn = pn, done = true}))
+	}
+
+	parsed := Parsed {
+		ack = true,
+	}
+	ack_range_add(&parsed, 100, 109)
+	journal_ack_steps = 0
+	acknowledge_tx(c, parsed)
+	testing.expect_value(t, c.tx_used, TX_FRAMES - 10)
+	search := int(bits.log2(uint(TX_ORDER))) + 1
+	testing.expectf(t, journal_ack_steps <= search + 10, "%d steps", journal_ack_steps)
+
+	for k in 0 ..< TX_FRAMES {
+		testing.expect_value(t, c.tx[k].active, k < 100 || k >= 110)
+	}
+}
+
+// The journal's order holds every entry in use exactly once, by packet
+// number, through random sends of one to PACKET_STREAM_FRAMES frames,
+// acknowledgments and losses in any order: it stays within TX_ORDER by
+// squeezing out the entries no longer live, starts at a live entry after
+// every trim, and empties with the journal.
+@(test)
+journal_order_holds_every_entry_in_use_by_number :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	state := rand.create(20261215)
+	context.random_generator = rand.default_random_generator(&state)
+	pn: u64 = 0
+	squeezed := 0
+
+	for step in 0 ..< 20000 {
+		n_before := c.tx_order_n
+
+		if rand.int_max(2) == 0 {
+			frames := 1 + rand.int_max(PACKET_STREAM_FRAMES)
+
+			if journal_free(c) < frames {
+				continue
+			}
+
+			for _ in 0 ..< frames {
+				testing.expect(t, record_tx(c, {pn = pn, done = true}))
+			}
+
+			pn += 1
+		} else {
+			for &entry in journal(c) {
+				if entry.active && rand.int_max(4) == 0 {
+					journal_drop(c, &entry)
+				}
+			}
+
+			journal_trim(c)
+		}
+
+		if c.tx_order_n < n_before && c.tx_used > 0 {
+			squeezed += 1
+		}
+
+		lo, n := c.tx_order_lo, c.tx_order_n
+		ok := lo <= n && n <= TX_ORDER
+		ok = ok && (lo == n || journal_order_live(c, lo))
+		live := 0
+
+		for k in lo ..< n {
+			ok = ok && (k == lo || c.tx_order_pn[k - 1] <= c.tx_order_pn[k])
+			live += 1 if journal_order_live(c, k) else 0
+		}
+
+		if !ok || live != c.tx_used {
+			testing.expectf(t, false, "step %d: order [%d, %d), %d live of %d", step, lo, n, live, c.tx_used)
+			return
+		}
+	}
+
+	testing.expect(t, squeezed > 0, "the order never filled")
+	journal_clear(c)
+	testing.expect(t, c.tx_order_lo == 0 && c.tx_order_n == 0)
 }
 
 // send_ack takes an acknowledgment at the frontier, with nothing
