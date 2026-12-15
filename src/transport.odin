@@ -234,6 +234,16 @@ stream_tls_try_read :: proc(
 	return 0, .Failed, connection_translate_kept(&s._bridge.transport, error, false)
 }
 
+// Whether the engine still sends what a direct write reported as written
+// (tls_api.server_async_sending): the Stream's write in flight, as an
+// asynchronous one is while write_started. Writes wait for it, and so does
+// a close, so close_notify follows the whole response.
+stream_tls_sending :: proc(s: ^Stream) -> bool {
+	t := s._tls
+
+	return t != nil && t.server != nil && tls_api.server_async_sending(t.server)
+}
+
 // The TLS engine's hint that a read would find nothing
 // (tls_api.Server_Async_Try_Read.empty): the runtime's read_would_block.
 stream_tls_read_empty :: proc(user: rawptr) -> bool {
@@ -622,7 +632,7 @@ stream_tls_write_ready :: proc(s: ^Stream, size: int, deadline: Deadline) -> Err
 		return {}
 	}
 
-	if t.write_started {
+	if t.write_started || stream_tls_sending(s) {
 		if deadline_expired(s._runtime, deadline) {
 			return .Deadline_Exceeded
 		}
@@ -911,7 +921,7 @@ stream_wait_progress :: proc(
 			}
 		}
 
-		if write && (!t.write_started || t.write_done) {
+		if write && (!t.write_started || t.write_done) && !stream_tls_sending(s) {
 			return {}, true
 		}
 	}
@@ -988,7 +998,9 @@ stream_close :: proc(s: ^Stream, deadline: Deadline) -> Error {
 		if deadline_expired(s._runtime, deadline) {
 			stream_abort(s)
 		} else if t := s._tls;
-		          t != nil && t.write_started && !t.write_done && t.write_error == nil {
+		          t != nil &&
+		          t.write_error == nil &&
+		          (t.write_started && !t.write_done || stream_tls_sending(s)) {
 			// close_notify goes out only after the record in flight.
 			return .Pending
 		} else {

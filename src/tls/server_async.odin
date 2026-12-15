@@ -283,6 +283,11 @@ Server_Async_Conn :: struct {
 	// The send in flight: its octets, the plaintext and the records it holds.
 	_tx_size, _tx_plain_count, _tx_records:                             int,
 	_tx_done:                                                           bool,
+	// The send in flight is application data a direct write already
+	// reported as taken (server_async_write_direct): the caller sees it as
+	// written, so it goes out whole before anything else, close_notify
+	// included, and a graceful close never cancels it.
+	_tx_accepted:                                                       bool,
 	_engine_event:                                                      u64,
 	_plain_at, _plain_size:                                             int,
 	_handshake_records, _non_application_records:                       int,
@@ -909,12 +914,13 @@ server_async_submit :: proc(
 
 		s._close_op, s._closing = op, true
 		s._close_deadline = time.time_add(time.now(), s._config.close_timeout)
+		// close_notify follows the send in flight when the caller was told it
+		// was written; any other send in flight is cancelled instead.
 		s._notify_allowed =
 			s._phase == .Established &&
 				s._failure == nil &&
 				s._write_failure == nil &&
-				!s._tx.pending &&
-				!s._tx_done
+				(!s._tx.pending && !s._tx_done || s._tx_accepted)
 	}
 
 	op.kind, op.pending, op.result, op._owner = kind, true, {}, s
@@ -1097,7 +1103,11 @@ server_async_shutdown_drive :: proc(s: ^Server_Async_Conn) {
 
 	server_async_cancel_wait(s)
 	if s._tx.pending {
-		if s._tx_kind != .Notify && s._tx_kind != .Fatal_Alert {
+		// Data a direct write reported as taken goes out whole on a graceful
+		// close, as a write the caller waited for would have.
+		keep := s._tx_accepted && s._failure == nil
+
+		if s._tx_kind != .Notify && s._tx_kind != .Fatal_Alert && !keep {
 			_ = net.async_cancel(s._transport, &s._tx)
 		}
 
@@ -2027,6 +2037,7 @@ server_async_send_done :: proc(op: ^net.Async_Operation) {
 server_async_send_process :: proc(s: ^Server_Async_Conn) {
 	kind := s._tx_kind
 	s._tx_kind = .None
+	s._tx_accepted = false
 	n, e := s._tx.result.count, s._tx.result.err
 
 	if n < 0 || n > s._tx_size {
@@ -2627,8 +2638,16 @@ server_async_write_direct :: proc(
 	// would be: the transport takes it as it can, and nothing passes it.
 	copy(s._tx_wire, s._tx_wire[sent:n])
 	s._tx_plain_count, s._tx_records = 0, records
+	s._tx_accepted = true
 	server_async_send_wire(s, n - sent, .Data, {})
 	return count, .Done, nil
+}
+
+// Whether application data a direct write reported as taken is still on
+// its way (sent in part, or sent and not yet processed): the caller treats
+// it as its write in flight, and closes only after it went.
+server_async_sending :: proc(s: ^Server_Async_Conn) -> bool {
+	return server_async_valid(s) && s._tx_accepted && (s._tx.pending || s._tx_done)
 }
 
 // Reads what the transport holds now into the record buffer, after the

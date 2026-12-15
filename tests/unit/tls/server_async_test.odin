@@ -3405,3 +3405,64 @@ server_async_write_direct_failure_and_key_bound :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(buffer[:got]), "still read")
 	tcp_test_close(t, &s, &stream, &a)
 }
+
+// A close after a direct write the transport took only in part waits for
+// the rest: the data the caller was told was written goes out whole, never
+// cancelled, and close_notify follows it.
+@(test)
+server_async_close_after_a_partial_direct_write_sends_it_whole_then_close_notify :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	_, receiver, _ := tcp_test_establish(t, &s, &stream, &a, store, config = tcp_test_try_config(&stream))
+	at := len(stream.output)
+	stream.try_write_max = 10
+	stream.hold_write = true
+	body := [1][]u8{ transmute([]u8)string("the last response of the connection") }
+	n, outcome, _ := server_async_write_direct(&s, body[:])
+	testing.expect_value(t, outcome, Server_Async_Direct.Done)
+	testing.expect_value(t, n, len(body[0]))
+	testing.expect(t, server_async_sending(&s), "the rest is still on its way")
+
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	testing.expect_value(t, net.async_close(server_async_connection(&s), &op), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 0)
+	stream.hold_write = false
+	for stream.write != nil {
+		tcp_test_send(&stream)
+		tcp_test_run(&stream)
+	}
+	testing.expect_value(t, r.calls, 1)
+	testing.expect(t, !server_async_sending(&s))
+
+	kinds: [dynamic]TLS_Content_Type
+	defer delete(kinds)
+	plain: [dynamic]u8
+	defer delete(plain)
+	for i := at; i < len(stream.output); {
+		size := 5 + (int(stream.output[i + 3]) << 8 | int(stream.output[i + 4]))
+		buffer: [MAX_CIPHERTEXT_SIZE]u8
+		kind, opened, e := engine_record_open(&receiver, buffer[:], stream.output[i:i + size])
+		if !testing.expect_value(t, e, nil) {
+			break
+		}
+		append(&kinds, kind)
+		append(&plain, ..opened)
+		i += size
+	}
+	testing.expect_value(t, len(kinds), 2)
+	if len(kinds) == 2 {
+		testing.expect_value(t, kinds[0], TLS_Content_Type.Application_Data)
+		testing.expect_value(t, kinds[1], TLS_Content_Type.Alert)
+		testing.expect_value(t, string(plain[:len(body[0])]), string(body[0]))
+		testing.expect_value(t, string(plain[len(body[0]):]), "\x01\x00")
+	}
+	tcp_test_clean(t, &s, &a)
+}

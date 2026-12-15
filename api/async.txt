@@ -4075,6 +4075,7 @@ internal	stream_tls_outgoing_give	proc	proc(t: ^Stream_TLS, allocator: mem.Alloc
 internal	stream_tls_outgoing_grant	proc	proc(s: ^Stream, class: int) -> ([^]u8, bool)
 internal	stream_tls_outgoing_take	proc	proc(s: ^Stream, size: int) -> Error
 internal	stream_tls_read_empty	proc	proc(user: rawptr) -> bool
+internal	stream_tls_sending	proc	proc(s: ^Stream) -> bool
 internal	stream_tls_staging_give	proc	proc(t: ^Stream_TLS, allocator: mem.Allocator)
 internal	stream_tls_staging_take	proc	proc(user: rawptr) -> []u8
 internal	stream_tls_submit_read	proc	proc(s: ^Stream) -> Error
