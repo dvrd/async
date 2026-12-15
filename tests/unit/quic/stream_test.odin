@@ -1771,3 +1771,155 @@ acknowledged_reset_drops_the_out_of_order_count :: proc(t: ^testing.T) {
 	testing.expect(t, b.send_base == 200 && b.n == 0 && b.send_acked == 0)
 	testing.expect_value(t, c.tx_used, 0)
 }
+
+// The journal's order holds every entry in use exactly once, by number:
+// [lo, n) sorted, starting at a live entry, as many live entries as in use.
+journal_order_valid :: proc(c: ^Connection) -> bool {
+	lo, n := c.tx_order_lo, c.tx_order_n
+	ok := lo <= n && n <= TX_ORDER
+	ok = ok && (lo == n || journal_order_live(c, lo))
+	live := 0
+
+	for k in lo ..< n {
+		ok = ok && (k == lo || c.tx_order_pn[k - 1] <= c.tx_order_pn[k])
+		live += 1 if journal_order_live(c, k) else 0
+	}
+
+	return ok && live == c.tx_used
+}
+
+// Sends one packet of PACKET_STREAM_FRAMES journal entries, held by the
+// model in app_pkts slot.
+journal_send_held :: proc(t: ^testing.T, c: ^Connection, slot: int, pn: u64) {
+	for _ in 0 ..< PACKET_STREAM_FRAMES {
+		testing.expect(t, record_tx(c, {pn = pn, done = true}))
+	}
+
+	c.app_pkts[slot] = {active = true, number = pn, stream_slot = -1}
+}
+
+// Drops the entries of every other packet in app_pkts, as an ACK does.
+journal_acknowledge_every_other :: proc(c: ^Connection) {
+	for &p, slot in c.app_pkts {
+		if !p.active || slot % 2 == 0 {
+			continue
+		}
+
+		for &entry in journal(c) {
+			if entry.active && entry.pn == p.number {
+				journal_drop(c, &entry)
+			}
+		}
+
+		p = {}
+	}
+
+	journal_trim(c)
+}
+
+// A journal whose order is full, TX_ORDER entries of which half are no
+// longer live, with CONNECTION_PACKETS packets of PACKET_STREAM_FRAMES
+// entries each in flight, held by the model in app_pkts.
+journal_order_full_fixture :: proc(t: ^testing.T, c: ^Connection) -> (next: u64) {
+	for slot in 0 ..< CONNECTION_PACKETS {
+		journal_send_held(t, c, slot, next)
+		next += 1
+	}
+
+	for _ in 0 ..< 2 {
+		journal_acknowledge_every_other(c)
+
+		for slot in 0 ..< CONNECTION_PACKETS {
+			if !c.app_pkts[slot].active {
+				journal_send_held(t, c, slot, next)
+				next += 1
+			}
+		}
+	}
+
+	testing.expect_value(t, c.tx_order_n, TX_ORDER)
+	testing.expect_value(t, c.tx_used, len(c.tx))
+	testing.expect(t, journal_order_valid(c))
+	return next
+}
+
+// With the journal's order full, the packets an ACK shows lost
+// (journal_lost) and those a sweep finds gone from the model (sync_tx) have
+// their entries retried and dropped; the order stays valid without a
+// squeeze, and squeezes once the next packet is recorded.
+@(test)
+journal_retry_finds_lost_entries_with_the_order_full :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	next := journal_order_full_fixture(t, c)
+	lost: [8]u64
+	n := 0
+
+	for &p in c.app_pkts {
+		if n == len(lost) {
+			break
+		}
+
+		lost[n] = p.number
+		n += 1
+		p = {}
+	}
+
+	c.done_sent = true
+	journal_lost(c, lost[:])
+	testing.expect(t, !c.done_sent)
+	testing.expect_value(t, c.tx_used, len(c.tx) - len(lost) * PACKET_STREAM_FRAMES)
+	testing.expect_value(t, c.tx_order_n, TX_ORDER)
+	testing.expect(t, journal_order_valid(c))
+
+	for &p in c.app_pkts[CONNECTION_PACKETS - 8:] {
+		p = {}
+	}
+
+	sync_tx(c)
+	testing.expect_value(t, c.tx_used, len(c.tx) - 16 * PACKET_STREAM_FRAMES)
+	testing.expect_value(t, c.tx_order_n, TX_ORDER)
+	testing.expect(t, journal_order_valid(c))
+	testing.expect_value(t, journal_unheld(c), 0)
+	// A lost packet already retried, or never in the journal, changes nothing.
+	journal_lost(c, []u64{lost[0], next + 10})
+	testing.expect_value(t, c.tx_used, len(c.tx) - 16 * PACKET_STREAM_FRAMES)
+	journal_send_held(t, c, 0, next)
+	testing.expect_value(t, c.tx_order_lo, 0)
+	testing.expect_value(t, c.tx_order_n, c.tx_used)
+	testing.expect(t, journal_order_valid(c))
+}
+
+// A rejected 0-RTT attempt (confirm_early) retires every early packet in
+// the model and clears the journal and its order, full as it may be: the
+// rejected packets' numbers then find nothing, by ACK or by loss, and the
+// numbers after them go on in a fresh order.
+@(test)
+journal_clear_after_a_rejected_0rtt_forgets_every_entry :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	c.model.initialized = true
+	c.model.packets[int(Space.Application)] = c.app_pkts[:]
+	next := journal_order_full_fixture(t, c)
+	order_injected(&c.model, int(Space.Application))
+	testing.expect_value(t, recovery_reject_early_packets(&c.model), Recovery_Error.None)
+	journal_clear(c)
+	testing.expect(t, c.tx_used == 0 && c.tx_end == 0 && len(journal(c)) == 0)
+	testing.expect(t, c.tx_order_lo == 0 && c.tx_order_n == 0)
+
+	for p in c.app_pkts {
+		testing.expect(t, !p.active)
+	}
+
+	testing.expect_value(t, c.model.order_n[int(Space.Application)], 0)
+	parsed := Parsed {
+		ack = true,
+	}
+	ack_range_add(&parsed, 0, next - 1)
+	acknowledge_tx(c, parsed)
+	journal_lost(c, []u64{0, next - 1})
+	testing.expect_value(t, c.tx_used, 0)
+	journal_send_held(t, c, 0, next)
+	testing.expect_value(t, c.tx_order_n, PACKET_STREAM_FRAMES)
+	testing.expect(t, journal_order_valid(c))
+}
