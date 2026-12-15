@@ -3268,7 +3268,7 @@ h1_server_cancelled_with_a_held_request_finishes_without_spinning :: proc(t: ^te
 // back to the pool zeroed: after a closing response, a head cut short by
 // the peer, a held request the peer abandoned and a 101 upgrade. Each case
 // carries a credential in its head; past the pool's link word nothing of it
-// may remain.
+// may remain in the start buffers' regions.
 @(test)
 h1_server_end_gives_its_head_block_back_zeroed :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -3317,11 +3317,13 @@ h1_server_end_gives_its_head_block_back_zeroed :: proc(t: ^testing.T) {
 		block := f.head_block
 		if testing.expectf(t, block != nil, "%s: a head block was taken", test.name) {
 			testing.expectf(t, budget.block_pool_out(pool) == 0, "%s: every block back", test.name)
+			// The start buffers' regions; the rest of a block from the
+			// backing holds whatever the heap left there, never written here.
 			left := 0
-			for i in size_of(budget.Block_Link) ..< REQUEST_BLOCK_BYTES {
+			for i in size_of(budget.Block_Link) ..< H1_HEAD_START_BYTES + H1_OUT_START_BYTES {
 				left += int(block[i] != 0)
 			}
-			testing.expectf(t, left == 0, "%s: %d octets left in the block", test.name, left)
+			testing.expectf(t, left == 0, "%s: %d octets left in the start buffers", test.name, left)
 		}
 		budget.block_pool_destroy(pool)
 	}
