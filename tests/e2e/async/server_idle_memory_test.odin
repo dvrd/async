@@ -44,6 +44,9 @@ SIM_H1_REQUIRED :: SIM_TLS_REQUIRED + size_of(async.Server_Connection)
 // - the driver's scratch as it starts: H2_FIELDS_INITIAL fields,
 //   H2_NAMES_INITIAL name octets, H2_REAP_INITIAL handles to reap and
 //   H2_REQUESTS_INITIAL request slots;
+// - the output schedule's deadline heap, a slot for each request slot, and
+//   its index of the engine's stream slots, H2_REQUESTS_INITIAL entries for
+//   the first request's stream (h2_server_schedule_grow);
 // - the three HPACK tables (the decoder's and the encoder's live table and
 //   shadow), empty in a new engine, at most at their first growth:
 //   TABLE_INITIAL_BYTES octets and TABLE_INITIAL_ENTRIES slots, for the
@@ -56,6 +59,7 @@ SIM_H2_REQUIRED_BESIDE_ENGINE ::
 	async.H2_NAMES_INITIAL + SIM_BLOCK +
 	async.H2_REAP_INITIAL * size_of(http2.Stream_Handle) + SIM_BLOCK +
 	async.H2_REQUESTS_INITIAL * size_of(rawptr) + SIM_BLOCK +
+	2 * (async.H2_REQUESTS_INITIAL * size_of(rawptr) + SIM_BLOCK) +
 	3 * (hpack.TABLE_INITIAL_BYTES + SIM_BLOCK) +
 	3 * (hpack.TABLE_INITIAL_ENTRIES * size_of(hpack.Table_Entry) + SIM_BLOCK)
 

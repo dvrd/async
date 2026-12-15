@@ -284,12 +284,34 @@ H2_Server :: struct {
 	// Requests with a Deferred (h2_request_defer), which each handler pass
 	// polls.
 	_deferred:    int,
-	// Where the next output pass starts. A stream whose DATA the send pool
-	// refused keeps it: the chunk a written frame gives back is offered there,
-	// not to the slots at the front, which would take it again. With more
-	// streams sending than body_chunks, those later streams would otherwise
-	// wait out response_idle_timeout without a first DATA frame.
-	_output_cursor: int,
+	// The output schedule: the output pass visits the requests on the ready
+	// list, in its order, and no other. A request joins it when it may have
+	// output to frame or a deadline to judge (its handler was marked or ran,
+	// the engine moved its output (h2_server_schedule), its entry in the
+	// deadline heap came due) and leaves it when a visit finds nothing to do.
+	// The stream the send pool refused leads it: the chunk a written frame
+	// gives back is offered there, not to the streams that would take it
+	// again, so that with more streams sending than body_chunks the later
+	// ones do not wait out response_idle_timeout without a first DATA frame.
+	_ready_head:    ^H2_Server_Stream,
+	_ready_tail:    ^H2_Server_Stream,
+	_ready_count:   int,
+	// The deadline heap: the requests off the ready list that have a
+	// deadline or a body rate tick ahead (H2_Server_Stream.due), the earliest
+	// first. _due holds a slot for each of _requests, so a push never grows it.
+	_due:           []^H2_Server_Stream,
+	_due_count:     int,
+	// The clock the last output pass took the heap's due entries on.
+	_due_clock:     Deadline,
+	// The request on each of the engine's stream slots (Stream_Handle.slot),
+	// for the engine's output watch (h2_server_output_watch).
+	_by_slot:       []^H2_Server_Stream,
+	// Requests off the ready list whose exchange had nothing to send
+	// (H2_Server_Stream.drained): each output pass looks at their exchange,
+	// which another handler may have fed.
+	_drained:       int,
+	// Visits of the output pass (h2_server_visit), for the tests.
+	_visits:        u64,
 	// h2_server_shutdown, from any thread: the call that claims _stopping
 	// stores the deadline, then raises the flag.
 	_stopping:       bool,
@@ -503,7 +525,18 @@ h2_server_begin :: proc(
 		s._aged_at = deadline_after(task.runtime, settings.max_connection_duration)
 	}
 
+	h2_server_schedule(s)
 	return {}
+}
+
+// Asks the server's ready engine to tell it of every stream whose output it
+// moved (h2_server_output_watch), which puts the stream's request on the
+// ready list. h2_server_begin calls it; without it a request whose frames
+// wait for a write is never visited again.
+h2_server_schedule :: proc(s: ^H2_Server) {
+	assert(s._driver.engine_ready)
+	watched := http2.connection_output_watch(&s._driver.engine, h2_server_output_watch, s)
+	assert(watched == nil)
 }
 
 // One resume of the connection task: drives the Stream, reads and feeds the
@@ -650,6 +683,11 @@ h2_server_destroy :: proc(s: ^H2_Server) {
 	any_thread_close(&s._gate)
 	d := &s._driver
 
+	if d.engine_ready {
+		// The engine drops what it holds of the requests freed below.
+		_ = http2.connection_output_watch(&d.engine, nil, nil)
+	}
+
 	for &st in s._requests {
 		if st != nil {
 			h2_server_free_stream(s, st)
@@ -658,10 +696,14 @@ h2_server_destroy :: proc(s: ^H2_Server) {
 	}
 
 	s._dirty_head, s._dirty_tail = nil, nil
+	s._ready_head, s._ready_tail, s._ready_count = nil, nil, 0
+	s._due_count, s._drained = 0, 0
 	h2_server_free_spares(s)
 	allocator := s._config.allocator
 	h2_driver_destroy(d)
 	delete(s._requests, allocator)
+	delete(s._due, allocator)
+	delete(s._by_slot, allocator)
 	any_thread_zero(s, offset_of(H2_Server, _gate))
 }
 
@@ -936,6 +978,8 @@ h2_response_deadline :: proc(s: ^H2_Server, id: H2_Stream_Id, deadline: Deadline
 
 	st.deadline_set, st.deadline_fixed = true, deadline
 	st.deadline = h2_server_stream_deadline(s, st)
+	// An earlier deadline than the one the heap holds for it.
+	h2_server_ready(st)
 	return {}
 }
 
@@ -1022,6 +1066,8 @@ h2_respond :: proc(s: ^H2_Server, id: H2_Stream_Id, x: ^Exchange_Body) -> Error 
 	st.exchange = x
 	st.offset, st.sent = 0, 0
 	st.deadline = h2_server_stream_deadline(s, st)
+	// Another stream's handler may answer it: the output pass visits it.
+	h2_server_ready(st)
 
 	return {}
 }
@@ -1113,6 +1159,7 @@ h2_respond_trailers :: proc(s: ^H2_Server, id: H2_Stream_Id, trailers: []http.He
 
 	h2_headers_free(&st.response_trailers, &st.response_trailer_storage, st.request.allocator)
 	st.response_trailers, st.response_trailer_storage = copied, storage
+	h2_server_ready(st)
 
 	return {}
 }
@@ -1180,7 +1227,10 @@ h2_tunnel_accept :: proc(
 	state.input = st.input
 	st.input = {}
 	st.tunnel = state
-	st.deadline = {}
+	// A tunnel has neither deadline nor body rate (h2_tunnel_wake_at steps
+	// one by a deadline): a tick an earlier output pass set would otherwise
+	// wake the connection for nothing, again and again once it passed.
+	st.deadline, st.rate_check = {}, {}
 	out^ = state.view
 
 	return {}
@@ -3315,6 +3365,17 @@ H2_Server_Stream :: struct {
 	slot:                     int,
 	visited:                  u64,
 	server:                   ^H2_Server,
+	// On the server's ready list (h2_server_ready), and its neighbours there.
+	ready:                    bool,
+	ready_prev, ready_next:   ^H2_Server_Stream,
+	// Its place in the deadline heap plus one, zero when it has none, and
+	// the earliest of deadline and rate_check when it was filed there
+	// (h2_server_due_file).
+	due_at:                   int,
+	due:                      Deadline,
+	// It left the ready list with an exchange that had nothing to send: the
+	// output pass looks at the exchange until it has (h2_server_drained_poll).
+	drained:                  bool,
 	// The request carries expect: 100-continue and its body has not begun:
 	// the first h2_request_read sends a 100 (Continue) head.
 	expects_continue:         bool,
@@ -3695,6 +3756,10 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 		return false
 	}
 
+	if !h2_server_schedule_grow(s, int(event.stream.slot)) {
+		return false
+	}
+
 	st := h2_server_stream_new(s)
 
 	if st == nil {
@@ -3749,6 +3814,10 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 	st.slot = slot
 	s._requests[slot] = st
 	s._high = max(s._high, slot + 1)
+	// The schedule grew for its slot before the record was taken.
+	filed := h2_server_slot_set(s, st)
+	assert(filed)
+
 	intrinsics.atomic_add_explicit(&s._stats.streams_total, 1, .Relaxed)
 
 	return true
@@ -4136,6 +4205,7 @@ h2_server_close :: proc(s: ^H2_Server, st: ^H2_Server_Stream, reset: bool) {
 	d := &s._driver
 	st.request.closed, st.request.reset = true, reset
 	h2_server_mark(st)
+	h2_server_unschedule(s, st)
 	st.exchange = nil
 	st.deadline = {}
 	h2_input_discard(d, &st.input)
@@ -4210,6 +4280,10 @@ h2_server_release :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 
 h2_server_free_stream :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 	d := &s._driver
+	h2_server_unschedule(s, st)
+	if slot := int(st.handle.slot); slot < len(s._by_slot) && s._by_slot[slot] == st {
+		s._by_slot[slot] = nil
+	}
 
 	if st.rate_begun {
 		s._rated -= 1
@@ -4279,9 +4353,19 @@ h2_server_stream_new :: proc(s: ^H2_Server) -> ^H2_Server_Stream {
 	return st
 }
 
-// Asks for the stream's handler at the next handler pass: the stream joins
-// the end of the server's dirty list unless it waits there already.
+// Asks for the stream's handler at the next handler pass, and for its visit
+// at the next output pass: what changed (an event, a close, the server's own
+// answer) may be output to frame or a moved deadline.
 h2_server_mark :: proc(st: ^H2_Server_Stream) {
+	h2_server_ready(st)
+	h2_server_wake(st)
+}
+
+// Asks for the stream's handler at the next handler pass: the stream joins
+// the end of the server's dirty list unless it waits there already. The
+// output pass visits it after the handler ran if the handler gave it
+// something to send (h2_server_run_handlers).
+h2_server_wake :: proc(st: ^H2_Server_Stream) {
 	st.dirty = true
 
 	if st.queued {
@@ -4388,6 +4472,8 @@ h2_server_run_handlers :: proc(s: ^H2_Server) -> bool {
 			h2_server_tunnel_closed_step(s, st)
 		}
 
+		released := false
+
 		for call in 0 ..< H2_HANDLER_YIELDS {
 			// A deadline the handler sets (a read's, a response's) counts
 			// from its call, never from the pass's start: the handlers
@@ -4409,6 +4495,7 @@ h2_server_run_handlers :: proc(s: ^H2_Server) -> bool {
 				// h2_server_close marked it again: it leaves the list first.
 				h2_server_dirty_remove(s, st)
 				h2_server_release(s, st)
+				released = true
 				break
 			}
 
@@ -4417,9 +4504,17 @@ h2_server_run_handlers :: proc(s: ^H2_Server) -> bool {
 			}
 
 			if call == H2_HANDLER_YIELDS - 1 {
-				h2_server_mark(st)
+				h2_server_wake(st)
 				s._driver.yield = true
 			}
+		}
+
+		// An answer or a chunk the handler gave its exchange, or a body
+		// rate it turned on, the next output pass sees. The handler API
+		// that moves a deadline earlier or answers puts the stream on the
+		// list itself (h2_respond, h2_response_deadline).
+		if !released && (h2_server_exchange_ready(st) || h2_server_body_rated(s, st)) {
+			h2_server_ready(st)
 		}
 	}
 
@@ -4490,133 +4585,632 @@ h2_server_tunnel_closed_step :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 // stream at a time (Saba h2_request_output 1866-2023), and retires streams
 // whose deadline passed or whose response completed.
 //
-// The pass starts at _output_cursor. A DATA frame the send pool refuses
-// (Limit_Exceeded) ends scheduling for this pass and leaves the cursor on
-// that stream; deadlines are still checked for the rest. The next pass
-// offers that stream the chunk a written frame gives back. Starting over at
-// slot 0 lets the streams already queued refill it, and a stream past
-// body_chunks never gets its first DATA frame.
+// The pass visits the requests on the ready list, in its order, and no
+// other: a request off it has nothing to frame and no deadline due
+// (h2_server_ready_check). Entries of the deadline heap that came due, the
+// exchanges another handler fed and the tunnels that closed join it first.
+//
+// A DATA frame the send pool refuses (Limit_Exceeded) ends scheduling for
+// this pass and keeps that stream at the head of the list; deadlines are still
+// checked for the rest, which stay on it. The next pass offers that stream
+// the chunk a written frame gives back. Starting over with the others lets
+// the streams already queued refill it, and a stream past body_chunks never
+// gets its first DATA frame.
 h2_server_outputs :: proc(s: ^H2_Server) -> bool {
-	d := &s._driver
-	progress := false
-	count := s._high
-
-	if count == 0 {
+	if s._high == 0 {
 		return false
 	}
 
-	start := s._output_cursor % count
-	blocked := -1
+	h2_server_due_take(s)
+	h2_server_drained_poll(s)
+	h2_server_tunnels_poll(s)
 
-	for i in 0 ..< count {
-		index := (start + i) % count
-		st := s._requests[index]
+	progress := false
+	refused: ^H2_Server_Stream
+	// The streams on the list as the pass begins, each once: a stream that
+	// joins it during the pass, or stays on it, waits for the next pass.
+	count := s._ready_count
 
-		if st == nil || st.request.closed {
-			continue
+	for _ in 0 ..< count {
+		st := h2_server_ready_take(s)
+
+		if st == nil {
+			break
 		}
 
-		if st.tunnel != nil {
-			if st.tunnel.closed {
-				h2_server_tunnel_reason(st)
-				h2_server_close(s, st, st.tunnel.remote_reset || st.tunnel.reset_sent)
-				progress = true
-			}
-
-			continue
-		}
-
-		if !st.answered && !st.head_sent && st.exchange != nil {
-			if _, have := exchange_head(st.exchange); have {
-				// The handler answered: what is left of the wait for the
-				// head is the server's (its output and send pool serve the
-				// streams in turn), bounded by response_idle_timeout as the
-				// rest of the response is, not the handler's
-				// response_timeout.
-				st.answered = true
-				st.deadline = h2_server_stream_deadline(s, st)
-			}
-		}
-
-		h2_server_output_moved(s, st)
-		fixed := st.deadline_set && st.deadline == st.deadline_fixed
-		rechecked := false
-
-		if st.deadline != {} &&
-		   st.deadline != st.deadline_checked &&
-		   !fixed &&
-		   h2_driver_expired(d, st.deadline) {
-			// Input before timers, as nginx orders them: a deadline that
-			// passed while the task was not running, when the client's
-			// credit or body may already have come, is judged once more on
-			// the next pass, after this one read that input and wrote what
-			// the credit let out (h2_driver_write), which restarts the timer.
-			// On the next pass, not on a clock a little on: a task the host
-			// held between the two would be judged at once, before its write.
-			// Once only: a stream that did not move by then is reset, so
-			// input of the connection's other frames does not keep it. A
-			// deadline the handler fixed (h2_response_deadline) is not
-			// checked again: nothing the stream does moves it, and each
-			// frame queued sets it back, which would re-grant it on every
-			// pass that queues one.
-			st.deadline_checked = st.deadline
-			rechecked = true
+		if h2_server_visit(s, st, &refused) {
 			progress = true
 		}
 
-		if !rechecked &&
-		   st.deadline != {} &&
-		   h2_driver_expired(d, st.deadline) &&
-		   !st.input.end &&
-		   st.exchange == nil &&
-		   !st.head_sent &&
-		   !st.oversized {
-			// body_timeout: the body stalled and nothing was answered yet.
-			// RFC 9110 section 15.5.9: 408, as Envoy and Cowboy answer, with
-			// END_STREAM and then a reset with NO_ERROR while the client
-			// still sends (h2_server_output); the handler reads
-			// .Deadline_Exceeded.
-			st.answer = 408
-			h2_server_oversized(s, st)
-			st.reason = .Deadline_Exceeded
-			st.deadline = h2_server_stream_deadline(s, st)
-			progress = true
-		}
-
-		if !rechecked && st.deadline != {} && h2_driver_expired(d, st.deadline) ||
-		   !h2_server_body_rate(s, st) {
-			_ = http2.connection_reset(&d.engine, st.handle, .Cancel)
-			st.reason = .Deadline_Exceeded
-			h2_server_close(s, st, true)
-			progress = true
-			continue
-		}
-
-		if blocked >= 0 {
-			continue
-		}
-
-		// A response's steps (its head, a DATA frame, its end) follow one
-		// another in the pass while the stream has room, so a small response
-		// goes out whole in one write.
-		for _ in 0 ..< H2_OUTPUT_STEPS {
-			refused := false
-			stepped := h2_server_output(s, st, &refused)
-			progress ||= stepped
-
-			if refused {
-				blocked = index
-			}
-
-			if !stepped || refused || st.request.closed {
-				break
-			}
+		if !st.ready && !st.request.closed {
+			h2_server_due_file(s, st)
+			h2_server_drained_note(s, st)
 		}
 	}
 
-	s._output_cursor = blocked if blocked >= 0 else (start + 1) % count
+	if refused != nil {
+		h2_server_ready_front(refused)
+	}
+
+	when ODIN_TEST {
+		h2_server_ready_check(s)
+	}
 
 	return progress
+}
+
+// One request's turn in the output pass: its tunnel's end, the answer seen,
+// its deadlines judged, then up to H2_OUTPUT_STEPS steps of its response
+// unless an earlier stream was refused (refused). True on progress. A stream
+// with more to do at once (an expired deadline to judge again, steps left, a
+// body whose rate is measured, a refusal) stays on the ready list.
+h2_server_visit :: proc(
+	s: ^H2_Server,
+	st: ^H2_Server_Stream,
+	refused: ^^H2_Server_Stream,
+) -> bool {
+	assert(!st.ready)
+	d := &s._driver
+	s._visits += 1
+
+	if st.request.closed {
+		return false
+	}
+
+	if st.tunnel != nil {
+		if !st.tunnel.closed {
+			return false
+		}
+
+		h2_server_tunnel_reason(st)
+		h2_server_close(s, st, st.tunnel.remote_reset || st.tunnel.reset_sent)
+		return true
+	}
+
+	progress := false
+
+	if !st.answered && !st.head_sent && st.exchange != nil {
+		if _, have := exchange_head(st.exchange); have {
+			// The handler answered: what is left of the wait for the
+			// head is the server's (its output and send pool serve the
+			// streams in turn), bounded by response_idle_timeout as the
+			// rest of the response is, not the handler's
+			// response_timeout.
+			st.answered = true
+			st.deadline = h2_server_stream_deadline(s, st)
+		}
+	}
+
+	output, read := h2_server_output_moved(s, st)
+	fixed := st.deadline_set && st.deadline == st.deadline_fixed
+	rechecked := false
+
+	if st.deadline != {} &&
+	   st.deadline != st.deadline_checked &&
+	   !fixed &&
+	   h2_driver_expired(d, st.deadline) {
+		// Input before timers, as nginx orders them: a deadline that
+		// passed while the task was not running, when the client's
+		// credit or body may already have come, is judged once more on
+		// the next pass, after this one read that input and wrote what
+		// the credit let out (h2_driver_write), which restarts the timer.
+		// On the next pass, not on a clock a little on: a task the host
+		// held between the two would be judged at once, before its write.
+		// Once only: a stream that did not move by then is reset, so
+		// input of the connection's other frames does not keep it. A
+		// deadline the handler fixed (h2_response_deadline) is not
+		// checked again: nothing the stream does moves it, and each
+		// frame queued sets it back, which would re-grant it on every
+		// pass that queues one. The stream stays on the ready list for
+		// that next pass.
+		st.deadline_checked = st.deadline
+		rechecked = true
+		progress = true
+		h2_server_ready(st)
+	}
+
+	if !rechecked &&
+	   st.deadline != {} &&
+	   h2_driver_expired(d, st.deadline) &&
+	   !st.input.end &&
+	   st.exchange == nil &&
+	   !st.head_sent &&
+	   !st.oversized {
+		// body_timeout: the body stalled and nothing was answered yet.
+		// RFC 9110 section 15.5.9: 408, as Envoy and Cowboy answer, with
+		// END_STREAM and then a reset with NO_ERROR while the client
+		// still sends (h2_server_output); the handler reads
+		// .Deadline_Exceeded.
+		st.answer = 408
+		h2_server_oversized(s, st)
+		st.reason = .Deadline_Exceeded
+		st.deadline = h2_server_stream_deadline(s, st)
+		progress = true
+	}
+
+	if !rechecked && st.deadline != {} && h2_driver_expired(d, st.deadline) ||
+	   !h2_server_body_rate(s, st) {
+		_ = http2.connection_reset(&d.engine, st.handle, .Cancel)
+		st.reason = .Deadline_Exceeded
+		h2_server_close(s, st, true)
+		return true
+	}
+
+	if h2_server_body_rated(s, st) {
+		// The body's rate is ticked on every pass, as the client's room
+		// to send it (the connection's window, which other streams'
+		// reads and DATA move) stands then.
+		h2_server_ready(st)
+	}
+
+	if refused^ != nil {
+		h2_server_ready(st)
+		return progress
+	}
+
+	// A response's steps (its head, a DATA frame, its end) follow one
+	// another in the pass while the stream has room, so a small response
+	// goes out whole in one write.
+	// The output the move check read is the first step's: judging the
+	// deadlines queued nothing (a reset ended the visit above).
+	known := &output if read else nil
+
+	for step in 0 ..< H2_OUTPUT_STEPS {
+		was_refused := false
+		stepped := h2_server_output(s, st, &was_refused, known)
+		known = nil
+
+		if stepped {
+			progress = true
+		}
+
+		if was_refused {
+			refused^ = st
+			h2_server_ready(st)
+		}
+
+		// A response just ended has its last frame or chunk queued: no
+		// step of it is due before the engine moves that.
+		if !stepped || was_refused || st.request.closed || st.final_sent {
+			break
+		}
+
+		if step == H2_OUTPUT_STEPS - 1 {
+			// Steps may be left: the next pass takes them.
+			h2_server_ready(st)
+		}
+	}
+
+	return progress
+}
+
+// Whether the request body's minimum rate is measured
+// (h2_server_body_rate): the rule is on for it and the body is open.
+h2_server_body_rated :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
+	rate := s._config.body_min_rate if st.rate_override == 0 else st.rate_override
+
+	return rate >= 0 && !st.input.end && st.tunnel == nil && !st.oversized
+}
+
+// Whether the request's exchange has what h2_server_output acts on: the
+// head while none was sent, a body chunk, its end, or its cancellation or
+// failure.
+h2_server_exchange_ready :: proc(st: ^H2_Server_Stream) -> bool {
+	x := st.exchange
+
+	if x == nil {
+		return false
+	}
+
+	if x.state != .Producing && x.state != .Finishing {
+		return true
+	}
+
+	if !st.head_sent {
+		_, have := exchange_head(x)
+
+		return have
+	}
+
+	if _, have := exchange_body(x); have {
+		return true
+	}
+
+	return x.state == .Finishing
+}
+
+// Puts st at the end of the ready list, its deadline heap entry out, unless
+// it is closed or on the list already.
+h2_server_ready :: proc(st: ^H2_Server_Stream) {
+	if st.request.closed || st.ready {
+		return
+	}
+
+	s := st.server
+	h2_server_due_remove(s, st)
+
+	if st.drained {
+		st.drained = false
+		s._drained -= 1
+		assert(s._drained >= 0)
+	}
+
+	st.ready = true
+	st.ready_prev, st.ready_next = s._ready_tail, nil
+
+	if s._ready_tail == nil {
+		s._ready_head = st
+	} else {
+		s._ready_tail.ready_next = st
+	}
+
+	s._ready_tail = st
+	s._ready_count += 1
+}
+
+// Takes st off the ready list wherever it is on it.
+h2_server_unready :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
+	if !st.ready {
+		return
+	}
+
+	assert(s._ready_count > 0)
+
+	if st.ready_prev == nil {
+		s._ready_head = st.ready_next
+	} else {
+		st.ready_prev.ready_next = st.ready_next
+	}
+
+	if st.ready_next == nil {
+		s._ready_tail = st.ready_prev
+	} else {
+		st.ready_next.ready_prev = st.ready_prev
+	}
+
+	st.ready, st.ready_prev, st.ready_next = false, nil, nil
+	s._ready_count -= 1
+}
+
+// Takes the first stream off the ready list; nil when it is empty.
+h2_server_ready_take :: proc(s: ^H2_Server) -> ^H2_Server_Stream {
+	st := s._ready_head
+
+	if st != nil {
+		h2_server_unready(s, st)
+	}
+
+	return st
+}
+
+// Moves st to the head of the ready list: the stream the send pool refused
+// is offered the next chunk the pool gives back.
+h2_server_ready_front :: proc(st: ^H2_Server_Stream) {
+	s := st.server
+	h2_server_unready(s, st)
+
+	if st.request.closed {
+		return
+	}
+
+	h2_server_due_remove(s, st)
+	st.ready = true
+	st.ready_prev, st.ready_next = nil, s._ready_head
+
+	if s._ready_head == nil {
+		s._ready_tail = st
+	} else {
+		s._ready_head.ready_prev = st
+	}
+
+	s._ready_head = st
+	s._ready_count += 1
+}
+
+// Takes st out of the schedule: off the ready list and the deadline heap,
+// and no longer drained. A closed or freed request has no output to frame.
+h2_server_unschedule :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
+	h2_server_unready(s, st)
+	h2_server_due_remove(s, st)
+
+	if st.drained {
+		st.drained = false
+		s._drained -= 1
+		assert(s._drained >= 0)
+	}
+}
+
+// The engine moved stream's output (http2.connection_output_watch): a frame
+// of it was cut or written. Its request joins the ready list, so the next
+// output pass sees the move (h2_server_output_moved) and the room it made.
+h2_server_output_watch :: proc(user: rawptr, stream: http2.Stream_Handle) {
+	s := cast(^H2_Server)user
+	slot := int(stream.slot)
+
+	if slot >= len(s._by_slot) {
+		return
+	}
+
+	if st := s._by_slot[slot]; st != nil && st.handle == stream {
+		h2_server_ready(st)
+	}
+}
+
+// A request leaving the ready list with an exchange that has nothing to
+// send waits for that exchange: its own handler's run puts it back on the
+// list, and h2_server_drained_poll looks at the exchange for the rest.
+h2_server_drained_note :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
+	if st.drained || st.exchange == nil || h2_server_exchange_ready(st) {
+		return
+	}
+
+	st.drained = true
+	s._drained += 1
+}
+
+// The drained requests whose exchange went on without their handler
+// (another handler fed or ended it) join the ready list.
+h2_server_drained_poll :: proc(s: ^H2_Server) {
+	if s._drained == 0 {
+		return
+	}
+
+	for st in h2_server_slots(s) {
+		if st != nil && st.drained && h2_server_exchange_ready(st) {
+			h2_server_ready(st)
+		}
+	}
+}
+
+// The requests whose tunnel closed join the ready list, which closes them in
+// this pass.
+h2_server_tunnels_poll :: proc(s: ^H2_Server) {
+	for state in h2_driver_tunnel_slots(&s._driver) {
+		if state == nil || !state.closed {
+			continue
+		}
+
+		if st := cast(^H2_Server_Stream)state.owner; st != nil && st.tunnel == state {
+			h2_server_ready(st)
+		}
+	}
+}
+
+// Grows the schedule for a request on the engine's stream slot: the
+// deadline heap to a slot for each of _requests, and _by_slot past slot.
+// False when the allocator refused; what grew stays.
+h2_server_schedule_grow :: proc(s: ^H2_Server, slot: int) -> bool {
+	assert(slot >= 0 && slot < s._requests_max)
+	allocator := s._config.allocator
+
+	if len(s._due) < len(s._requests) && !h2_grow(&s._due, len(s._requests), allocator) {
+		return false
+	}
+
+	if slot >= len(s._by_slot) {
+		size := min(max(slot + 1, 2 * len(s._by_slot), H2_REQUESTS_INITIAL), s._requests_max)
+
+		if !h2_grow(&s._by_slot, size, allocator) {
+			return false
+		}
+	}
+
+	assert(len(s._due) >= len(s._requests) && slot < len(s._by_slot))
+	return true
+}
+
+// Files st under its engine stream slot, for the output watch, the schedule
+// grown for it first (h2_server_schedule_grow). False when the allocator
+// refused.
+h2_server_slot_set :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
+	slot := int(st.handle.slot)
+
+	if !h2_server_schedule_grow(s, slot) {
+		return false
+	}
+
+	s._by_slot[slot] = st
+	return true
+}
+
+// The order of the deadline heap: a deadline of another runtime has passed
+// (h2_driver_expired), so it comes first.
+h2_server_due_key :: proc(s: ^H2_Server, deadline: Deadline) -> i64 {
+	if s._driver.runtime == nil || deadline.epoch != s._driver.runtime.epoch {
+		return min(i64)
+	}
+
+	return deadline.at
+}
+
+// Files a request leaving the ready list in the deadline heap at the
+// earliest of its deadline and its body rate tick, if it has either.
+h2_server_due_file :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
+	assert(!st.ready && !st.request.closed)
+	h2_server_due_remove(s, st)
+	due := h2_earlier(st.deadline, st.rate_check)
+
+	if due == {} {
+		return
+	}
+
+	// _due has a slot for each request (h2_server_schedule_grow).
+	assert(s._due_count < len(s._due))
+	st.due = due
+	s._due[s._due_count] = st
+	s._due_count += 1
+	st.due_at = s._due_count
+	h2_server_due_up(s, s._due_count - 1)
+}
+
+// Takes st's entry out of the deadline heap, if it has one: the last entry
+// takes its place and moves up or down to where it belongs.
+h2_server_due_remove :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
+	if st.due_at == 0 {
+		return
+	}
+
+	i := st.due_at - 1
+	assert(s._due[i] == st)
+	st.due_at, st.due = 0, {}
+	s._due_count -= 1
+	last := s._due[s._due_count]
+	s._due[s._due_count] = nil
+
+	if i < s._due_count {
+		h2_server_due_set(s, i, last)
+		h2_server_due_up(s, i)
+		h2_server_due_down(s, i)
+	}
+}
+
+// Puts st at place i of the deadline heap.
+h2_server_due_set :: proc(s: ^H2_Server, i: int, st: ^H2_Server_Stream) {
+	s._due[i] = st
+	st.due_at = i + 1
+}
+
+h2_server_due_less :: proc(s: ^H2_Server, a, b: ^H2_Server_Stream) -> bool {
+	return h2_server_due_key(s, a.due) < h2_server_due_key(s, b.due)
+}
+
+h2_server_due_up :: proc(s: ^H2_Server, at: int) {
+	i := at
+
+	for i > 0 {
+		parent := (i - 1) / 2
+
+		if !h2_server_due_less(s, s._due[i], s._due[parent]) {
+			break
+		}
+
+		child := s._due[i]
+		h2_server_due_set(s, i, s._due[parent])
+		h2_server_due_set(s, parent, child)
+		i = parent
+	}
+}
+
+h2_server_due_down :: proc(s: ^H2_Server, at: int) {
+	i := at
+
+	for {
+		least := i
+		left, right := 2 * i + 1, 2 * i + 2
+
+		if left < s._due_count && h2_server_due_less(s, s._due[left], s._due[least]) {
+			least = left
+		}
+
+		if right < s._due_count && h2_server_due_less(s, s._due[right], s._due[least]) {
+			least = right
+		}
+
+		if least == i {
+			break
+		}
+
+		parent := s._due[i]
+		h2_server_due_set(s, i, s._due[least])
+		h2_server_due_set(s, least, parent)
+		i = least
+	}
+}
+
+// The requests whose entry in the deadline heap came due by the pass's
+// clock join the ready list, which judges them. The clock is kept
+// (_due_clock).
+h2_server_due_take :: proc(s: ^H2_Server) {
+	d := &s._driver
+	s._due_clock = h2_driver_now(d) if d.runtime != nil else {}
+
+	for s._due_count > 0 && h2_driver_expired(d, s._due[0].due) {
+		h2_server_ready(s._due[0])
+	}
+}
+
+// Under ODIN_TEST, after each output pass: a request off the ready list has
+// nothing to do before its entry in the deadline heap comes due. No
+// deadline of it had passed by the clock the pass took the heap's due
+// entries on, its exchange has nothing the engine has room for, the engine
+// did not move its output since its last visit, its body's rate is not
+// measured and its tunnel is open; its entry's time is no later than its
+// deadline and its rate tick, each read again. A request the pass would
+// strand is never visited again.
+h2_server_ready_check :: proc(s: ^H2_Server) {
+	d := &s._driver
+	taken := s._due_clock
+	on_list := 0
+
+	for at := s._ready_head; at != nil; at = at.ready_next {
+		assert(at.ready && !at.request.closed, "the ready list holds an open request")
+		assert(at.due_at == 0, "a request on the ready list has no deadline entry")
+		on_list += 1
+	}
+
+	assert(on_list == s._ready_count, "the ready list counts what it holds")
+	drained := 0
+
+	for st in h2_server_slots(s) {
+		if st == nil {
+			continue
+		}
+
+		if st.drained {
+			drained += 1
+		}
+
+		if st.ready || st.request.closed {
+			continue
+		}
+
+		due := h2_earlier(st.deadline, st.rate_check)
+
+		if due != {} {
+			assert(st.due_at != 0, "a request with a deadline is off the ready list and the heap")
+			assert(
+				h2_server_due_key(s, st.due) <= h2_server_due_key(s, due),
+				"a deadline comes before its entry in the heap",
+			)
+			// By the clock the pass took the heap's due entries on: a later
+			// read may find a deadline the pass set from it passed already.
+			assert(
+				taken == {} || h2_server_due_key(s, st.due) > taken.at,
+				"a request off the ready list is due",
+			)
+		}
+
+		assert(!h2_server_body_rated(s, st), "a measured body is off the ready list")
+		assert(st.tunnel == nil || !st.tunnel.closed, "a closed tunnel is off the ready list")
+		assert(
+			!st.drained || st.exchange != nil && !h2_server_exchange_ready(st),
+			"a drained request's exchange has something to send",
+		)
+
+		output, ok := http2.connection_stream_output(&d.engine, st.handle)
+
+		if !ok {
+			continue
+		}
+
+		if st.head_sent && !st.deadline_set {
+			held := output.chunks + output.frames
+			assert(
+				held >= st.output_held && output.data_sent <= st.output_sent,
+				"a request whose output moved is off the ready list",
+			)
+		}
+
+		if h2_output_room(output) {
+			assert(!st.final_sent || output.frames > 0, "a sent response's end is off the list")
+			assert(
+				!output.room || st.final_sent || !st.oversized && !h2_server_exchange_ready(st),
+				"a request with output the engine has room for is off the ready list",
+			)
+		}
+	}
+
+	assert(drained == s._drained, "the drained requests are counted")
 }
 
 // Restarts the response idle timeout of a stream whose head was sent when its
@@ -4627,15 +5221,24 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 // WINDOW_UPDATE alone is not progress: credit below the engine's minimum DATA
 // frame (H2_Limits.data_frame_min_bytes) moves no octet, so a client that
 // dribbles credit is reset like one that grants none.
-h2_server_output_moved :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
+// The output it read, if it read one, is the output's state for the visit's
+// first step (h2_server_output).
+h2_server_output_moved :: proc(
+	s: ^H2_Server,
+	st: ^H2_Server_Stream,
+) -> (
+	output: http2.Stream_Output,
+	read: bool,
+) {
 	if !st.head_sent || st.deadline_set {
-		return
+		return {}, false
 	}
 
-	output, ok := http2.connection_stream_output(&s._driver.engine, st.handle)
+	ok: bool
+	output, ok = http2.connection_stream_output(&s._driver.engine, st.handle)
 
 	if !ok {
-		return
+		return {}, false
 	}
 
 	held := output.chunks + output.frames
@@ -4646,6 +5249,7 @@ h2_server_output_moved :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 
 	st.output_held = held
 	st.output_sent = output.data_sent
+	return output, true
 }
 
 // The engine refused a response's HEADERS for good: the stream is reset with
@@ -4710,9 +5314,23 @@ h2_server_body_movable :: proc(s: ^H2_Server, chunk: ^owned.Chunk) -> bool {
 // pool has no chunk free for anyone, so trying later slots in this pass
 // would only refuse them too, and the next pass would start at slot 0 and
 // hand the freed chunk back to a stream that already has one.
-h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -> bool {
+//
+// known: the stream's output as the caller read it, with nothing queued or
+// written since (h2_server_output_moved); nil reads it.
+h2_server_output :: proc(
+	s: ^H2_Server,
+	st: ^H2_Server_Stream,
+	refused: ^bool,
+	known: ^http2.Stream_Output = nil,
+) -> bool {
 	d := &s._driver
-	output, ok := http2.connection_stream_output(&d.engine, st.handle)
+	output, ok := http2.Stream_Output{}, true
+
+	if known != nil {
+		output = known^
+	} else {
+		output, ok = http2.connection_stream_output(&d.engine, st.handle)
+	}
 
 	if !ok {
 		h2_server_close(s, st, true)
@@ -4720,6 +5338,18 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 	}
 
 	if !h2_output_room(output) {
+		if !st.final_sent &&
+		   output.chunks == 0 &&
+		   !output.end &&
+		   output.frames == 1 &&
+		   h2_server_exchange_ready(st) {
+			// Only the send pool's lookahead holds the next chunk back,
+			// which room another stream's written frame gives back, not a
+			// move of this stream's own output: it is looked at again on
+			// the next pass.
+			h2_server_ready(st)
+		}
+
 		return false
 	}
 
@@ -4762,7 +5392,9 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 		}
 
 		if sent == http2.HTTP2_Error.Limit_Exceeded {
+			// The output queue is full: tried again on the next pass.
 			d.yield = true
+			h2_server_ready(st)
 			return false
 		}
 
@@ -4826,7 +5458,9 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 		sent := http2.connection_send_headers(&d.engine, st.handle, fields, false)
 
 		if sent == http2.HTTP2_Error.Limit_Exceeded {
+			// The output queue is full: tried again on the next pass.
 			d.yield = true
+			h2_server_ready(st)
 			return false
 		}
 
@@ -4850,7 +5484,7 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 			// reset the stream (this library's own does).
 			st.offset = 0
 			_ = exchange_release_body(x)
-			h2_server_mark(st)
+			h2_server_wake(st)
 			return true
 		}
 
@@ -4929,12 +5563,12 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 		st.sent += i64(amount)
 		if taken {
 			st.offset = 0
-			h2_server_mark(st)
+			h2_server_wake(st)
 		} else if st.offset == len(body) {
 			st.offset = 0
 			_ = exchange_release_body(x)
 			// Room in the exchange: the handler may submit more.
-			h2_server_mark(st)
+			h2_server_wake(st)
 		}
 
 		if last {
@@ -4950,7 +5584,7 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 	} else if have && len(body) == 0 {
 		// An empty chunk carries nothing.
 		_ = exchange_release_body(x)
-		h2_server_mark(st)
+		h2_server_wake(st)
 		return true
 	}
 
@@ -4971,7 +5605,9 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 		sent := http2.connection_send_trailers(&d.engine, st.handle, fields)
 
 		if sent == http2.HTTP2_Error.Limit_Exceeded {
+			// The output queue is full: tried again on the next pass.
 			d.yield = true
+			h2_server_ready(st)
 			return false
 		}
 
@@ -5379,7 +6015,9 @@ h2_server_close_step :: proc(s: ^H2_Server) -> (result: Resume_Result, finished:
 	return .Waiting, false
 }
 
-// The earliest per-request deadline and the drain deadline.
+// The earliest per-request deadline and the drain deadline. The requests off
+// the ready list have theirs in the deadline heap, whose first entry is the
+// earliest; those on it are looked at one by one.
 h2_server_next_deadline :: proc(s: ^H2_Server) -> Deadline {
 	wake := s._drain
 
@@ -5387,11 +6025,13 @@ h2_server_next_deadline :: proc(s: ^H2_Server) -> Deadline {
 		wake = h2_earlier(wake, s._aged_at)
 	}
 
-	for st in h2_server_slots(s) {
-		if st != nil && !st.request.closed {
-			wake = h2_earlier(wake, st.deadline)
-			wake = h2_earlier(wake, st.rate_check)
-		}
+	if s._due_count > 0 {
+		wake = h2_earlier(wake, s._due[0].due)
+	}
+
+	for st := s._ready_head; st != nil; st = st.ready_next {
+		wake = h2_earlier(wake, st.deadline)
+		wake = h2_earlier(wake, st.rate_check)
 	}
 
 	return wake
