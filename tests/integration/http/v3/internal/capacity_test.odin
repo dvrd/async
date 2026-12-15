@@ -918,8 +918,29 @@ h3_turn_does_not_walk_the_table :: proc(t: ^testing.T) {
 	pools: [IDLE_TEST_CONNECTIONS]^Pool
 	idle_test_connect(t, port, roots.roots[:roots.count], pools[:])
 	defer idle_test_close(pools[:])
-	time.sleep(100 * time.Millisecond)
 
+	// As many handshakes under way, each a client's first Initial and
+	// nothing after: a datagram for another connection services none.
+	client, ce := net.make_bound_udp_socket(net.IP4_Loopback, 0)
+	assert(ce == nil)
+	defer net.close(client)
+
+	for k in 0 ..< IDLE_TEST_CONNECTIONS {
+		original := [8]u8{'h', 'a', 'n', 'd', 's', 'h', 'k', u8(k)}
+		packet := auth_test_initial(t, .Client, original[:], transmute([]u8)string("clientid"), original[:])
+		_, se := net.send_udp(client, packet[:], {net.IP4_Loopback, port})
+		assert(se == nil)
+	}
+
+	until := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT)
+
+	for quic.listener_occupied(&server.listener.ln) < 2 * IDLE_TEST_CONNECTIONS &&
+	    time.tick_diff(time.tick_now(), until) > 0 {
+		time.sleep(time.Millisecond)
+	}
+
+	testing.expect_value(t, quic.listener_occupied(&server.listener.ln), 2 * IDLE_TEST_CONNECTIONS)
+	time.sleep(100 * time.Millisecond)
 	sync.atomic_store(&server.measure, true)
 
 	for _ in 0 ..< 8 {
@@ -947,9 +968,10 @@ h3_turn_does_not_walk_the_table :: proc(t: ^testing.T) {
 		listener_table_bytes(&server.listener),
 		ln.table_size,
 	)
-	log.infof("the busiest of %d turns visited %d table slots and serviced %d connections, with %d held", sync.atomic_load(&server.steps), visits, serviced, IDLE_TEST_CONNECTIONS)
+	log.infof("the busiest of %d turns visited %d table slots and serviced %d connections, with %d held", sync.atomic_load(&server.steps), visits, serviced, quic.listener_occupied(ln))
 
 	testing.expect_value(t, visits, 0)
-	// The connection that asks, and now and then one whose timer came due.
+	// The connection that asks, and now and then one whose timer came due:
+	// neither the idle connections nor the handshakes under way.
 	testing.expectf(t, serviced <= IDLE_TEST_CONNECTIONS / 2, "a turn serviced %d connections", serviced)
 }

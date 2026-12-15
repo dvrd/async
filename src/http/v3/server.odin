@@ -4278,6 +4278,8 @@ server_service_one :: proc(s: ^Server, i: int, now: i64, complete: bool) {
 
 	if p.quiet {
 		p.next_due_us = live_next_due(p, transport_now_us())
+	} else if serviced && !p.adopted && !p.early_started {
+		p.next_due_us = live_handshake_due(p, transport_now_us())
 	} else if serviced && p.config.marks_changes {
 		at := transport_now_us()
 		p.next_due_us = min(live_next_due(p, at), live_held_due(p, at))
@@ -4312,26 +4314,29 @@ server_ready_check :: proc(s: ^Server, now: i64) {
 	}
 }
 
-// Whether server_service may pass the connection by: it is established, took
-// no datagram since it last sent, no timer of it is due, and nothing that
-// does not come with a datagram or a timer asks it to send (a datagram the
-// socket held back, control or QPACK stream octets, a GOAWAY either way). It
-// is quiet, or it holds requests and the application marks every change it
-// makes to them (Live_Config.marks_changes) and none is marked; such
-// a connection waits for its handshake to complete. The requests it admitted
+// Whether server_service may pass the connection by: it took no datagram
+// since it last sent, no timer of it is due, and nothing that does not come
+// with a datagram or a timer asks it to send (a datagram the socket held
+// back, control or QPACK stream octets, a GOAWAY either way). It is still in
+// its handshake, with no 0-RTT request (its next due time is then
+// live_handshake_due's), or it is established and quiet, or it holds
+// requests and the application marks every change it makes to them
+// (Live_Config.marks_changes) and none is marked; such a connection waits
+// for its handshake to complete. The requests it admitted
 // (shutdown.have_admitted) do not count.
 live_service_skips :: proc(p: ^Live, now: i64) -> bool {
+	established := p.quiet || p.config.marks_changes && p.complete && !p.early_started
+	handshake := !p.adopted && !p.early_started
+
 	return(
-		(p.quiet || p.config.marks_changes && p.complete && !p.early_started) &&
+		(p.adopted && established || handshake) &&
 		!p.marked &&
-		p.adopted &&
 		!p.dead &&
 		p.bytes_in == p.sent_bytes_in &&
 		now < p.next_due_us &&
 		p.pending_output.n == 0 &&
-		p.control.sent >= p.control.n &&
-		p.encoder.sent >= p.encoder.n &&
-		p.decoder.sent >= p.decoder.n &&
+		// Stream octets prepared before adoption go with it.
+		(handshake || live_streams_sent(p)) &&
 		!p.shutdown.local_draining &&
 		!p.shutdown.pending &&
 		!p.shutdown.sent &&
@@ -4395,6 +4400,31 @@ listener_mark_all :: proc(s: ^Server) {
 // makes it send.
 live_quiet :: proc(p: ^Live) -> bool {
 	return p.adopted && !p.early_started && !p.dead && !live_requests_in_flight(p)
+}
+
+// The control and QPACK stream octets of the connection are all sent.
+live_streams_sent :: proc(p: ^Live) -> bool {
+	return(
+		p.control.sent >= p.control.n &&
+		p.encoder.sent >= p.encoder.n &&
+		p.decoder.sent >= p.decoder.n \
+	)
+}
+
+// When a connection still in its handshake (not adopted, no 0-RTT request)
+// has something to do without a datagram: its timers (live_next_due, the
+// handshake deadline among them) and, once its address is proven, the
+// resend of its flight (live_send's flight_pto). An unproven one sends
+// what its anti-amplification budget allows, which only bytes from the
+// client renew.
+live_handshake_due :: proc(p: ^Live, now: i64) -> i64 {
+	due := live_next_due(p, now)
+
+	if p.validated && p.flight_at != 0 {
+		due = min(due, transport_us(p.flight_at + p.flight_pto))
+	}
+
+	return due
 }
 
 // When the connection's earliest timer is due (transport_now_us; max(i64) when

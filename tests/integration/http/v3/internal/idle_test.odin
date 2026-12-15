@@ -88,7 +88,11 @@ h3_server_request_budget_is_not_connection_idle_and_handshake_closes :: proc(t: 
 	assert(listener_step(listener))
 	testing.expect(t, listener.peers[0] != nil && !listener.peers[0].dead)
 	s := live_of(listener.peers[0])
+	// The deadline moved by hand: the connection is due now, as its due
+	// time and entry would make it when the real deadline came.
 	s.handshake_deadline = transport_now() - 1
+	s.next_due_us = transport_us(s.handshake_deadline)
+	server_ready_enter(s)
 	assert(listener_step(listener))
 	testing.expect(t, s.timeout_closing && s.timeout_sent && !s.dead && live_of(listener.peers[0]) == s)
 	// The local handshake deadline emits protected Initial CONNECTION_CLOSE,
