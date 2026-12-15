@@ -105,10 +105,14 @@ usl_tls_get :: proc(socket: net.TCP_Socket, roots: ^async.Cert_Pool, deadline: t
 	transport.socket = socket
 	conn := new(tls.Conn, allocator)
 	defer free(conn, allocator)
+	// The handshake is bounded by deadline alone: Config.handshake_timeout,
+	// left zero, would cap it at 10 s, and a client of a burst may wait in
+	// the listen queue that long on a loaded host.
 	config := tls.Config {
-		server_name = "synthetic.invalid",
-		root_cas    = roots.roots[:roots.count],
-		next_protos = []string{"http/1.1"},
+		server_name       = "synthetic.invalid",
+		root_cas          = roots.roots[:roots.count],
+		next_protos       = []string{"http/1.1"},
+		handshake_timeout = deadline,
 	}
 	assert(tls.client(conn, net.tcp_connection(transport), config, allocator) == nil)
 	shaken = tls.handshake_until(conn, time.time_add(time.now(), deadline))
@@ -145,6 +149,12 @@ USL_Burst_Client :: struct {
 	shaken: tls.Error,
 }
 
+// How long a client of the burst waits for its handshake and answer: a hang
+// guard. The last client waits in the listen queue for every handshake ahead
+// of it, CAP at a time: the whole burst took up to 47 s with ten sanitized
+// runs at once on a host at load 80, 1 s on an idle one.
+USL_BURST_GUARD :: 90 * time.Second
+
 // At max_handshakes the server stops accepting instead of closing newcomers:
 // a burst of TLS connections eight times the cap, all dialed before any of
 // them speaks, waits in the listen queue, and every one completes its
@@ -153,7 +163,7 @@ USL_Burst_Client :: struct {
 // evicted (SERVER_HANDSHAKE_EVICT_QUIET) while another is served.
 @(test)
 server_holds_a_tls_burst_past_the_handshake_cap_in_the_listen_queue :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 2 * USL_BURST_GUARD)
 	CAP :: 2
 	BURST :: 8 * CAP
 	allocator := runtime.heap_allocator()
@@ -175,7 +185,7 @@ server_holds_a_tls_burst_past_the_handshake_cap_in_the_listen_queue :: proc(t: ^
 	threads: [BURST]^thread.Thread
 	for &c, i in clients {
 		threads[i] = thread.create_and_start_with_poly_data(&c, proc(c: ^USL_Burst_Client) {
-			c.served, c.shaken = usl_tls_get(c.socket, c.roots, 20 * time.Second)
+			c.served, c.shaken = usl_tls_get(c.socket, c.roots, USL_BURST_GUARD)
 		})
 	}
 	served := 0
