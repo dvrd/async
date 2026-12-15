@@ -1654,7 +1654,8 @@ internal	H2_Driver_Hooks.tunnel	field	proc(owner: rawptr, state: ^H2_Tunnel_Stat
 internal	H2_Driver_Hooks.streams	field	proc(owner: rawptr) -> bool
 internal	H2_Driver_Hooks.rated	field	proc(owner: rawptr) -> bool
 internal	H2_Driver_Hooks.busy	field	proc(owner: rawptr) -> bool
-internal	H2_Driver_Hooks.pool_waiting	field	proc(owner: rawptr) -> bool
+internal	H2_Driver_Hooks.pool_admit	field	proc(owner: rawptr, state: ^H2_Tunnel_State, room, wants: bool) -> bool
+internal	H2_Driver_Hooks.pool_took	field	proc(owner: rawptr, state: ^H2_Tunnel_State)
 internal	H2_Engine_Options	alias	http2_api.Engine_Options
 internal	H2_Engine_Options	target	struct
 internal	H2_Engine_Options.bootstrap_hpack_bytes	field	Maybe(u32)
@@ -3678,11 +3679,14 @@ internal	h2_server_outputs	proc	proc(s: ^H2_Server) -> bool
 internal	h2_server_oversized	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_pass	proc	proc(s: ^H2_Server, last: bool) -> bool
 internal	h2_server_peer_code	proc	proc(s: ^H2_Server) -> u32
+internal	h2_server_pool_admit	proc	proc(owner: rawptr, state: ^H2_Tunnel_State, room, wants: bool) -> bool
+internal	h2_server_pool_barrier	proc	proc(s: ^H2_Server) -> bool
 internal	h2_server_pool_check	proc	proc(s: ^H2_Server)
 internal	h2_server_pool_leave	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_pool_park	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
-internal	h2_server_pool_waiting	proc	proc(owner: rawptr) -> bool
-internal	h2_server_pool_wake	proc	proc(s: ^H2_Server) -> bool
+internal	h2_server_pool_took	proc	proc(owner: rawptr, state: ^H2_Tunnel_State)
+internal	h2_server_pool_unwake	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
+internal	h2_server_pool_wake	proc	proc(s: ^H2_Server, reclaim: bool) -> bool
 internal	h2_server_publish_stats	proc	proc(s: ^H2_Server)
 internal	h2_server_rate_accounts	proc	proc(s: ^H2_Server, skip: bool)
 internal	h2_server_rated	proc	proc(owner: rawptr) -> bool
@@ -3735,7 +3739,7 @@ internal	h2_tunnel_readable	proc	proc(t: ^H2_Tunnel) -> (bytes: int, remote_fin:
 internal	h2_tunnel_readiness	proc	proc(state: ^H2_Tunnel_State) -> H2_Tunnel_Readiness
 internal	h2_tunnel_release	proc	proc(d: ^H2_Driver, state: ^H2_Tunnel_State)
 internal	h2_tunnel_reset	proc	proc(t: ^H2_Tunnel, code: u32)
-internal	h2_tunnel_room	proc	proc(state: ^H2_Tunnel_State) -> int
+internal	h2_tunnel_room	proc	proc(state: ^H2_Tunnel_State, wants := false) -> int
 internal	h2_tunnel_server_draining	proc	proc(t: ^H2_Tunnel) -> bool
 internal	h2_tunnel_wake_at	proc	proc(t: ^H2_Tunnel, deadline: Deadline)
 internal	h2_tunnel_wake_set	proc	proc(state: ^H2_Tunnel_State, deadline: Deadline)
