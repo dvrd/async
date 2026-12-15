@@ -981,10 +981,10 @@ async_handshake_explicit_deadline_governs :: proc(t: ^testing.T) {
 	// engine's own read of the clock, which falls between the test's reads
 	// before and after the call.
 	Case :: struct {
-		timeout: time.Duration,
-		after:   time.Duration,
+		timeout:     time.Duration,
+		after:       time.Duration,
 		at_deadline: bool,
-		span:    time.Duration,
+		span:        time.Duration,
 	}
 	cases := [?]Case {
 		{0, time.Minute, true, 0},
