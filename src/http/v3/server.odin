@@ -4316,6 +4316,13 @@ server_service_one :: proc(s: ^Server, i: int, now: i64, complete: bool) {
 	// (quic.connection_timer ends it there): the connection stays for the
 	// next pass, which retires it.
 	if live_service_skips(p, transport_now_us()) && !p.transport.idle_expired {
+		// A quiet connection gives back the storage it kept for its next
+		// request (Live_Spares): one serving requests back to back keeps it,
+		// an idle one holds none.
+		if p.quiet {
+			live_spares_free(p)
+		}
+
 		server_ready_leave(s, p)
 	}
 }
