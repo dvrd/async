@@ -5129,10 +5129,13 @@ h2_server_due_take :: proc(s: ^H2_Server) {
 // nothing to do before its entry in the deadline heap comes due. No
 // deadline of it had passed by the clock the pass took the heap's due
 // entries on, its exchange has nothing the engine has room for, the engine
-// did not move its output since its last visit, its body's rate is not
-// measured and its tunnel is open; its entry's time is no later than its
-// deadline and its rate tick, each read again. A request the pass would
-// strand is never visited again.
+// did not move its output since its last visit (under a deadline the handler
+// fixed too), the send pool's lookahead alone does not hold its next chunk
+// back, its body's rate is not measured and its tunnel is open; its entry's
+// time is no later than its deadline and its rate tick, each read again, and
+// the heap is in order with every entry where its request says. Only a
+// request no engine opened may have no output to read. A request the pass
+// would strand is never visited again.
 h2_server_ready_check :: proc(s: ^H2_Server) {
 	d := &s._driver
 	taken := s._due_clock
@@ -5145,9 +5148,34 @@ h2_server_ready_check :: proc(s: ^H2_Server) {
 	}
 
 	assert(on_list == s._ready_count, "the ready list counts what it holds")
+	assert(s._due_count <= len(s._due), "the deadline heap holds what fits")
+
+	for i in 0 ..< s._due_count {
+		st := s._due[i]
+		assert(st != nil && st.due_at == i + 1, "a heap entry knows its place")
+		assert(st.due != {}, "a heap entry has a time")
+		assert(!st.ready && !st.request.closed, "a heap entry is an open request off the list")
+		if i > 0 {
+			parent := s._due[(i - 1) / 2]
+			assert(
+				h2_server_due_key(s, parent.due) <= h2_server_due_key(s, st.due),
+				"the deadline heap is in order",
+			)
+		}
+	}
+
 	for st in h2_server_slots(s) {
 		if st == nil {
 			continue
+		}
+
+		if st.due_at != 0 {
+			assert(
+				st.due_at <= s._due_count && s._due[st.due_at - 1] == st,
+				"a request's heap place holds it",
+			)
+		} else {
+			assert(st.due == {}, "a request without a heap entry keeps no time")
 		}
 
 		if st.ready || st.request.closed {
@@ -5176,14 +5204,28 @@ h2_server_ready_check :: proc(s: ^H2_Server) {
 		output, ok := http2.connection_stream_output(&d.engine, st.handle)
 
 		if !ok {
+			// Only a request no engine ever opened (one a test built by
+			// hand) has no output to read.
+			assert(st.handle.owner_id == 0, "an open request's stream is gone from the engine")
 			continue
 		}
 
-		if st.head_sent && !st.deadline_set {
+		if st.head_sent {
 			held := output.chunks + output.frames
 			assert(
 				held >= st.output_held && output.data_sent <= st.output_sent,
 				"a request whose output moved is off the ready list",
+			)
+		}
+
+		if !st.final_sent &&
+		   output.chunks == 0 &&
+		   !output.end &&
+		   output.frames == 1 &&
+		   !output.lookahead {
+			assert(
+				!h2_server_exchange_ready(st),
+				"a request only the pool's lookahead holds back is off the ready list",
 			)
 		}
 
@@ -5204,7 +5246,9 @@ h2_server_ready_check :: proc(s: ^H2_Server) {
 // less than a chunk and each grant lets part of one chunk out). A
 // WINDOW_UPDATE alone is not progress: credit below the engine's minimum DATA
 // frame (H2_Limits.data_frame_min_bytes) moves no octet, so a client that
-// dribbles credit is reset like one that grants none.
+// dribbles credit is reset like one that grants none. A deadline the handler
+// fixed (h2_response_deadline) is not restarted, but the output's state is
+// kept all the same, so a move of it is always seen (h2_server_ready_check).
 // The output it read, if it read one, is the output's state for the visit's
 // first step (h2_server_output).
 h2_server_output_moved :: proc(
@@ -5214,7 +5258,7 @@ h2_server_output_moved :: proc(
 	output: http2.Stream_Output,
 	read: bool,
 ) {
-	if !st.head_sent || st.deadline_set {
+	if !st.head_sent {
 		return {}, false
 	}
 
@@ -5226,8 +5270,9 @@ h2_server_output_moved :: proc(
 	}
 
 	held := output.chunks + output.frames
+	moved := held < st.output_held || output.data_sent > st.output_sent
 
-	if held < st.output_held || output.data_sent > st.output_sent {
+	if moved && !st.deadline_set {
 		st.deadline = h2_server_stream_deadline(s, st)
 	}
 
