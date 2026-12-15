@@ -1055,10 +1055,12 @@ on_ecn_congestion :: proc(m: ^Recovery, now: i64, space: int, largest: u64) -> b
 		return false
 	}
 
-	for p in m.packets[space] {
-		if p.active && p.number == largest && p.off_network {
-			return false
-		}
+	// The largest acknowledged went to another address: its CE marks say
+	// nothing of the active path.
+	slot := recovery_find_packet(m, space, largest)
+
+	if slot >= 0 && m.packets[space][slot].off_network {
+		return false
 	}
 
 	if m.in_recovery && largest < m.recovery_first[space] {

@@ -381,6 +381,7 @@ ecn_congestion_ignores_a_largest_sent_to_another_address :: proc(t: ^testing.T) 
 	m := &h.m
 	h.ap[0] = {active = true, number = 4, sent_at = 40, off_network = true}
 	h.ap[1] = {active = true, number = 5, sent_at = 50, path = 2}
+	order_injected(m, 2)
 	testing.expect(t, !on_ecn_congestion(m, 100, 2, 4))
 	testing.expect_value(t, m.ecn_congestion_events, 0)
 	// Another path at the same address, a port-only rebind's, is this one.
