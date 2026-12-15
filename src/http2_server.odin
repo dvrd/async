@@ -1525,6 +1525,8 @@ H2_Driver :: struct {
 	// its peer holds none. ingress_bytes is its length, ingress_seen the most
 	// it held since it was taken. Otherwise ingress is the driver's own.
 	ingress_lazy:                               bool,
+	// The standing charge of a lazy ingress on its allocator's scope.
+	ingress_lease:                              budget.Lease,
 	ingress_bytes:                              int,
 	ingress_seen:                               int,
 	// Scratch for one field section: the engine copies it before returning.
@@ -1719,8 +1721,21 @@ h2_driver_init :: proc(
 	d.ingress_lazy =
 		stream._tls != nil &&
 		tls_record_source(stream._tls.records) != nil &&
-		!budget_charging_allocator(allocator) &&
 		config.ingress_bytes <= TLS_RECORD_BYTES
+	// A budget's allocator paid for the ingress allocated here for the
+	// connection's life: that charge stands as a lease on its scope, so the
+	// pooled ingress, taken per read, needs nothing more of a full scope.
+	if d.ingress_lazy && budget_charging_allocator(allocator) {
+		scope, _ := budget.allocator_scope(allocator)
+		refused: budget.Scope_Error
+		cost := budget.Cost {
+			bytes = u64(config.ingress_bytes),
+		}
+
+		d.ingress_lease, refused = budget.reserve(scope, cost)
+		failed = failed || refused != .None
+	}
+
 	if !d.ingress_lazy {
 		d.ingress, allocation = make([]u8, config.ingress_bytes, allocator)
 		failed = failed || allocation != nil
@@ -1824,6 +1839,7 @@ h2_driver_free :: proc(d: ^H2_Driver) {
 
 	if d.ingress_lazy {
 		h2_driver_ingress_give(d)
+		budget.release(&d.ingress_lease)
 	} else {
 		delete(d.ingress, allocator)
 	}

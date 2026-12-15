@@ -368,3 +368,64 @@ h2_server_reads_under_a_full_scope_with_a_write_in_flight :: proc(t: ^testing.T)
 	end_runtime(t, &r)
 	async.tls_record_pool_destroy(&pool)
 }
+
+// A server whose HTTP/2 allocator is a budget's takes its ingress per read
+// too: the charge its allocation stood for stands as a lease on that scope,
+// and an idle connection holds no ingress.
+@(test)
+h2_server_takes_its_ingress_per_read_under_a_budget_allocator :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	allocator := runtime.heap_allocator()
+	scope, created := budget.create_root({bytes = 64 << 20})
+	assert(created == .None)
+	defer budget.release_scope(&scope)
+	binding, bound := budget.create(scope)
+	assert(bound == nil)
+	defer budget.binding_release(&binding)
+	store, store_error := async.certificate_from_pem(CHAIN, KEY, allocator)
+	assert(store_error == nil)
+	defer testing.expect(t, async.certificate_destroy(store) == nil)
+	config := async.Accept_TLS_Config {
+		certificates = {store},
+		next_protos  = []string{async.ALPN_H2},
+	}
+	r: async.Runtime
+	h2e_runtime(&r)
+	gauge: async.Load_Gauge
+	pool: async.TLS_Record_Pool
+	assert(async.tls_record_pool_init(&pool, &gauge, 2, allocator) == nil)
+	app: H2E_App
+	app.tls = &config
+	app.records = &pool
+	h2e_app_start(&app, &r, {idle_timeout = time.Minute, allocator = budget.allocator(binding)})
+	roots := new(tls.Cert_Pool, allocator)
+	defer free(roots, allocator)
+	added, roots_error := tls.cert_pool_parse(roots, ROOT, allocator)
+	assert(added && roots_error == nil)
+	defer tls.cert_pool_destroy(roots)
+	transport := new(net.TCP_Connection, allocator)
+	defer free(transport, allocator)
+	conn := new(tls.Conn, allocator)
+	defer free(conn, allocator)
+	c := H2S_Client {
+		conn  = conn,
+		input = make([dynamic]u8, allocator),
+	}
+	defer delete(c.input)
+	assert(h2s_dial(t, app.port, roots, &c, transport))
+	_, _ = tls.write(conn, transmute([]u8)string(H2I_PREFACE + H2I_SETTINGS))
+	_, _ = tls.write(conn, transmute([]u8)h2i_get(1, "/hello"))
+	h2s_read_until(&c, proc(c: ^H2S_Client) -> bool {return c.ended}, time.tick_add(time.tick_now(), 10 * time.Second))
+	testing.expect(t, c.ended, "served")
+	time.sleep(100 * time.Millisecond)
+	server := h2e_first_server(&app, 5 * time.Second)
+	if testing.expect(t, server != nil, "the connection serves") {
+		testing.expect(t, server._driver.ingress_lazy, "the ingress is taken per read")
+		testing.expect(t, server._driver.ingress == nil, "an idle connection holds none")
+	}
+	tls.conn_close(conn)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+	async.tls_record_pool_destroy(&pool)
+}

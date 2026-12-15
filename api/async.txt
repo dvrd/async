@@ -1565,6 +1565,7 @@ internal	H2_Driver.signal	field	Signal
 internal	H2_Driver.ingress	field	[]u8
 internal	H2_Driver.ingress_len	field	int
 internal	H2_Driver.ingress_lazy	field	bool
+internal	H2_Driver.ingress_lease	field	budget.Lease
 internal	H2_Driver.ingress_bytes	field	int
 internal	H2_Driver.ingress_seen	field	int
 internal	H2_Driver.fields	field	[]hpack.Field
