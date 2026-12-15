@@ -468,6 +468,17 @@ index_shrinks_after_a_burst :: proc(t: ^testing.T) {
 
 	size := len(ix.current.entries) + len(ix.old.entries)
 	testing.expectf(t, size <= 2 * 8 * KEPT, "%d positions for %d keys, %d at the peak", size, KEPT, peak)
+
+	// The record pages go too, the last emptied a few records at a time.
+	record_peak := index_record_bytes(&ix)
+
+	for _ in 0 ..< 10_000 {
+		index_compact(&ix, nil, nil)
+	}
+
+	records := index_record_bytes(&ix)
+	most := (4 * KEPT / INDEX_PAGE_RECORDS + 2) * size_of(Index_Page) + 64 * size_of(^Index_Page)
+	testing.expectf(t, records <= most, "%d bytes of records for %d keys, %d at the peak", records, KEPT, record_peak)
 	found: [1]u32
 
 	for i in 0 ..< KEPT {
@@ -559,4 +570,132 @@ index_rehash_stays_incremental_near_half_load :: proc(t: ^testing.T) {
 			testing.expectf(t, left <= INDEX_MIGRATE_STEP, "one insertion ended a move with %d positions left", left)
 		}
 	}
+}
+
+// Records never move as the index takes more: a new record costs no copy of
+// the others, whatever their number. Before, the records were one block
+// that doubled, each doubling copying every record (some 128 MB at a
+// million connections) inside the operation that needed one more.
+@(test)
+index_records_stay_where_they_are_as_it_grows :: proc(t: ^testing.T) {
+	ix: Listener_Index
+	index_init(&ix, context.allocator)
+	defer index_destroy(&ix)
+	key: [8]u8
+	key[0] = 1
+	first, made := index_record_make(&ix, .Connection_Id, key[:], 1)
+	assert(made == .None)
+	at := index_record(&ix, first)
+
+	for i in 0 ..< 100_000 {
+		(^u64)(&key[0])^ = u64(i) + 2
+		_, made = index_record_make(&ix, .Connection_Id, key[:], u32(i))
+		assert(made == .None)
+	}
+
+	testing.expect(t, index_record(&ix, first) == at, "the first record moved")
+	testing.expect_value(t, index_record(&ix, first).slot, u32(1))
+}
+
+// Waves of insertions and removals, with forced rehashes under new keys and
+// record pages emptied as they go, agree with a model at every step: each
+// key finds exactly its slots, the records in use are the model's entries,
+// and freed record numbers are taken again before a page is added, so the
+// pages never pass what the peak needs.
+@(test)
+index_churn_agrees_with_a_model :: proc(t: ^testing.T) {
+	ix: Listener_Index
+	index_init(&ix, context.allocator)
+	defer index_destroy(&ix)
+	Held :: struct {
+		key:  [8]u8,
+		slot: u32,
+	}
+	held := make([dynamic]Held)
+	defer delete(held)
+	state := rand.create(20261215)
+	context.random_generator = rand.default_random_generator(&state)
+	peak := 0
+	found: [INDEX_KEY_SLOTS]u32
+
+	check :: proc(t: ^testing.T, ix: ^Listener_Index, held: []Held, step: int) -> bool {
+		if !testing.expectf(t, ix.live == len(held), "step %d: %d records, %d held", step, ix.live, len(held)) {
+			return false
+		}
+
+		for &h in held {
+			slots: [INDEX_KEY_SLOTS]u32
+			n := index_lookup(ix, .Connection_Id, h.key[:], slots[:])
+			hit := false
+
+			for s in slots[:min(n, len(slots))] {
+				hit ||= s == h.slot
+			}
+
+			if !testing.expectf(t, hit, "step %d: a held key lost its slot", step) {
+				return false
+			}
+		}
+
+		return true
+	}
+
+	step := 0
+
+	for wave in 0 ..< 3 {
+		// Up to some thousands, then down to a few dozen.
+		for len(held) < 6000 {
+			h := Held { slot = u32(step) }
+			(^u64)(&h.key[0])^ = rand.uint64() & 0xffff_ffff
+
+			if index_insert(&ix, .Connection_Id, h.key[:], h.slot) == .None {
+				append(&held, h)
+			}
+
+			peak = max(peak, len(held))
+			step += 1
+
+			if rand.int_max(4) == 0 {
+				index_compact(&ix, nil, nil)
+			}
+
+			if rand.int_max(5000) == 0 && ix.old.entries == nil {
+				assert(index_grow(&ix, len(ix.current.entries)))
+			}
+
+			if step % 997 == 0 && !check(t, &ix, held[:], step) {
+				return
+			}
+		}
+
+		for len(held) > 40 {
+			at := rand.int_max(len(held))
+			h := held[at]
+			testing.expect(t, index_remove(&ix, .Connection_Id, h.key[:], h.slot))
+			unordered_remove(&held, at)
+			step += 1
+			index_compact(&ix, nil, nil)
+
+			if rand.int_max(3) == 0 {
+				_ = index_lookup(&ix, .Connection_Id, h.key[:], found[:])
+			}
+
+			if step % 991 == 0 && !check(t, &ix, held[:], step) {
+				return
+			}
+		}
+
+		for _ in 0 ..< 2000 {
+			index_compact(&ix, nil, nil)
+		}
+
+		if !check(t, &ix, held[:], step) {
+			return
+		}
+
+		most := peak / INDEX_PAGE_RECORDS + 2
+		testing.expectf(t, len(ix.pages) <= most, "wave %d: %d pages at most %d", wave, len(ix.pages), most)
+	}
+
+	testing.expectf(t, len(ix.pages) <= 2, "%d pages left for %d records", len(ix.pages), len(held))
 }

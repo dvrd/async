@@ -25,10 +25,13 @@ import "core:mem"
 // client's choice. Below an eighth of its positions in use the table moves,
 // the same way, to one half as large.
 //
-// The keys live in records that keep their place (Index_Record): an entry
+// The keys live in records that keep their number (Index_Record): an entry
 // of the table is a hash and a record's number, and a connection keeps the
 // numbers of its records, chained through Index_Record.next, to remove them
-// by.
+// by. Records are kept in pages that never move (Index_Page), so a new one
+// costs no copy; below a quarter in use the last page is emptied a few
+// records at a time (index_compact), each moved to a free record of a lower
+// page, and freed.
 Index_Kind :: enum u8 {
 	Connection_Id,
 	Reset_Token,
@@ -87,6 +90,22 @@ Index_Entry :: struct {
 	record: u32,
 }
 
+// Records a page holds: 8 KiB of them.
+INDEX_PAGE_RECORDS :: 256
+// Records index_compact moves at most per call.
+INDEX_COMPACT_STEP :: 8
+
+// A page of records, numbered page * INDEX_PAGE_RECORDS + place. Its free
+// records are chained through Index_Record.next by place, plus one (zero
+// ends the chain); the pages with a free record are chained through
+// free_prev and free_next by page, plus one.
+Index_Page :: struct {
+	records:              [INDEX_PAGE_RECORDS]Index_Record,
+	free:                 u32,
+	free_count:           int,
+	free_prev, free_next: int,
+}
+
 Index_Table :: struct {
 	entries: []Index_Entry,
 	count:   int,
@@ -101,14 +120,20 @@ Listener_Index :: struct {
 	current:   Index_Table,
 	old:       Index_Table,
 	cursor:    int,
-	// Record 0 is never used; free chains the records given back.
-	records:   [dynamic]Index_Record,
-	free:      u32,
+	// The record pages. Record 0 is never given out. with_free chains the
+	// pages that have a free record, plus one; evacuating is the page,
+	// plus one, index_compact is emptying, which takes no new record.
+	pages:      [dynamic]^Index_Page,
+	with_free:  int,
+	evacuating: int,
+	evacuated:  int,
+	// Records given out.
+	live:       int,
 }
 
 index_init :: proc(ix: ^Listener_Index, allocator: mem.Allocator) {
 	ix^ = { allocator = allocator }
-	ix.records = make([dynamic]Index_Record, ix.allocator)
+	ix.pages = make([dynamic]^Index_Page, ix.allocator)
 	crypto.rand_bytes(ix.current.key[:])
 }
 
@@ -119,13 +144,22 @@ index_destroy :: proc(ix: ^Listener_Index) {
 	table_free(ix, &ix.old)
 	ix.cursor = 0
 
-	if cap(ix.records) > 0 {
-		crypto.zero_explicit(raw_data(ix.records), cap(ix.records) * size_of(Index_Record))
+	for page in ix.pages {
+		page_free(ix, page)
 	}
 
-	delete(ix.records)
-	ix.records = nil
-	ix.free = 0
+	if cap(ix.pages) > 0 {
+		crypto.zero_explicit(raw_data(ix.pages), cap(ix.pages) * size_of(^Index_Page))
+	}
+
+	delete(ix.pages)
+	ix.pages = nil
+	ix.with_free, ix.evacuating, ix.evacuated, ix.live = 0, 0, 0, 0
+}
+
+page_free :: proc(ix: ^Listener_Index, page: ^Index_Page) {
+	crypto.zero_explicit(page, size_of(Index_Page))
+	free(page, ix.allocator)
 }
 
 table_free :: proc(ix: ^Listener_Index, t: ^Index_Table) {
@@ -154,8 +188,112 @@ index_hash :: proc(t: ^Index_Table, kind: Index_Kind, key: []u8) -> u32 {
 }
 
 index_record :: proc(ix: ^Listener_Index, id: u32) -> ^Index_Record {
-	assert(id > 0 && int(id) < len(ix.records))
-	return &ix.records[id]
+	page := int(id) / INDEX_PAGE_RECORDS
+	assert(id > 0 && page < len(ix.pages))
+	return &ix.pages[page].records[int(id) % INDEX_PAGE_RECORDS]
+}
+
+// The bytes the record pages hold.
+index_record_bytes :: proc(ix: ^Listener_Index) -> int {
+	return len(ix.pages) * size_of(Index_Page) + cap(ix.pages) * size_of(^Index_Page)
+}
+
+// Puts page p (by number) in the chain of pages with a free record.
+pages_free_link :: proc(ix: ^Listener_Index, p: int) {
+	page := ix.pages[p]
+	page.free_prev = 0
+	page.free_next = ix.with_free
+
+	if ix.with_free != 0 {
+		ix.pages[ix.with_free - 1].free_prev = p + 1
+	}
+
+	ix.with_free = p + 1
+}
+
+// Takes page p out of the chain of pages with a free record.
+pages_free_unlink :: proc(ix: ^Listener_Index, p: int) {
+	page := ix.pages[p]
+
+	if page.free_prev != 0 {
+		ix.pages[page.free_prev - 1].free_next = page.free_next
+	} else {
+		ix.with_free = page.free_next
+	}
+
+	if page.free_next != 0 {
+		ix.pages[page.free_next - 1].free_prev = page.free_prev
+	}
+
+	page.free_prev, page.free_next = 0, 0
+}
+
+// Adds a page of free records. False when the allocator refused.
+pages_grow :: proc(ix: ^Listener_Index) -> bool {
+	page_size, page_align := size_of(Index_Page), align_of(Index_Page)
+	memory, failed := mem.alloc_bytes_non_zeroed(page_size, page_align, ix.allocator)
+
+	if failed != nil {
+		return false
+	}
+
+	// The array of pages grows by hand, its old block zeroed as every block
+	// the index gives back is.
+	if len(ix.pages) == cap(ix.pages) {
+		size := max(8, 2 * cap(ix.pages))
+		grown, error := make([dynamic]^Index_Page, len(ix.pages), size, ix.allocator)
+
+		if error != nil {
+			free(raw_data(memory), ix.allocator)
+			return false
+		}
+
+		copy(grown[:], ix.pages[:])
+
+		if cap(ix.pages) > 0 {
+			crypto.zero_explicit(raw_data(ix.pages), cap(ix.pages) * size_of(^Index_Page))
+		}
+
+		delete(ix.pages)
+		ix.pages = grown
+	}
+
+	append(&ix.pages, cast(^Index_Page)raw_data(memory))
+
+	p := len(ix.pages) - 1
+	page := ix.pages[p]
+	page.free, page.free_count = 0, 0
+
+	// Record 0 of the first page is never given out.
+	for place := INDEX_PAGE_RECORDS - 1; place >= (1 if p == 0 else 0); place -= 1 {
+		page.records[place] = { next = page.free }
+		page.free = u32(place + 1)
+		page.free_count += 1
+	}
+
+	pages_free_link(ix, p)
+	return true
+}
+
+// A free record's number, taken out of its page's chain, or zero when no
+// page has one.
+record_take :: proc(ix: ^Listener_Index) -> u32 {
+	if ix.with_free == 0 {
+		return 0
+	}
+
+	p := ix.with_free - 1
+	page := ix.pages[p]
+	place := int(page.free) - 1
+	page.free = page.records[place].next
+	page.free_count -= 1
+
+	if page.free_count == 0 {
+		pages_free_unlink(ix, p)
+	}
+
+	ix.live += 1
+	return u32(p * INDEX_PAGE_RECORDS + place)
 }
 
 // A record of key for slot, not yet in the table. Zero and .Out_Of_Memory
@@ -170,50 +308,22 @@ index_record_make :: proc(
 	Index_Error,
 ) {
 	assert(len(key) > 0 && len(key) <= INDEX_KEY_BYTES)
-	id := ix.free
 
-	if id != 0 {
-		ix.free = ix.records[id].next
-	} else {
-		// Record 0 is never used.
-		n := max(len(ix.records), 1)
-
-		if n + 1 > cap(ix.records) && !records_grow(ix) {
-			return 0, .Out_Of_Memory
-		}
-
-		resize(&ix.records, n + 1)
-		id = u32(n)
+	// The page being emptied takes records again rather than grow the pages.
+	if ix.with_free == 0 && ix.evacuating != 0 {
+		index_compact_cancel(ix)
 	}
 
-	r := &ix.records[id]
+	if ix.with_free == 0 && !pages_grow(ix) {
+		return 0, .Out_Of_Memory
+	}
+
+	id := record_take(ix)
+	r := index_record(ix, id)
 	r^ = { len = u8(len(key)), kind = kind, slot = slot }
 	copy(r.key[:], key)
 
 	return id, .None
-}
-
-// Doubles the room for records (at least 16). The old block is zeroed
-// before it goes back: records hold reset tokens. False when the allocator
-// refused.
-records_grow :: proc(ix: ^Listener_Index) -> bool {
-	size := max(16, 2 * cap(ix.records))
-	grown, error := make([dynamic]Index_Record, len(ix.records), size, ix.allocator)
-
-	if error != nil {
-		return false
-	}
-
-	copy(grown[:], ix.records[:])
-
-	if cap(ix.records) > 0 {
-		crypto.zero_explicit(raw_data(ix.records), cap(ix.records) * size_of(Index_Record))
-	}
-
-	delete(ix.records)
-	ix.records = grown
-
-	return true
 }
 
 // Gives a record back, out of the table first, zeroed.
@@ -221,8 +331,156 @@ index_record_free :: proc(ix: ^Listener_Index, id: u32) {
 	index_leave(ix, id)
 	r := index_record(ix, id)
 	crypto.zero_explicit(r, size_of(r^))
-	r.next = ix.free
-	ix.free = id
+	p := int(id) / INDEX_PAGE_RECORDS
+	page := ix.pages[p]
+	r.next = page.free
+	page.free = u32(int(id) % INDEX_PAGE_RECORDS + 1)
+	page.free_count += 1
+	ix.live -= 1
+
+	// The page being emptied takes no record back into use.
+	if page.free_count == 1 && p + 1 != ix.evacuating {
+		pages_free_link(ix, p)
+	}
+}
+
+// Whether the record pages are used so little that the last should go:
+// under a quarter of them in use.
+index_compact_due :: proc(ix: ^Listener_Index) -> bool {
+	return len(ix.pages) > 1 && 4 * ix.live < len(ix.pages) * INDEX_PAGE_RECORDS
+}
+
+// Empties the last record page a few records at a time (INDEX_COMPACT_STEP)
+// while the pages are used under a quarter, and frees it once empty: each
+// live record on it moves to a free record of a lower page, its table entry
+// follows it, and moved tells the record's owner its new number (old, new)
+// so its chain follows too. Moves happen only here, at a point the caller
+// chooses, never under an operation that walks a chain.
+index_compact :: proc(
+	ix: ^Listener_Index,
+	user: rawptr,
+	moved: proc(user: rawptr, old, new: u32),
+) {
+	if ix.evacuating == 0 {
+		if !index_compact_due(ix) {
+			return
+		}
+
+		ix.evacuating = len(ix.pages)
+		ix.evacuated = 0
+
+		if ix.pages[ix.evacuating - 1].free_count > 0 {
+			pages_free_unlink(ix, ix.evacuating - 1)
+		}
+	}
+
+	p := ix.evacuating - 1
+	page := ix.pages[p]
+
+	for moves := 0;
+	    ix.evacuated < INDEX_PAGE_RECORDS && moves < INDEX_COMPACT_STEP;
+	    ix.evacuated += 1 {
+		place := ix.evacuated
+
+		if p == 0 && place == 0 {
+			continue
+		}
+
+		if !record_live(page, place) {
+			continue
+		}
+
+		// A lower page has room: under a quarter of the records are in use.
+		new := record_take(ix)
+		assert(new != 0 && int(new) / INDEX_PAGE_RECORDS < p)
+		ix.live -= 1
+		old := u32(p * INDEX_PAGE_RECORDS + place)
+		record_move(ix, old, new)
+
+		if moved != nil {
+			moved(user, old, new)
+		}
+
+		crypto.zero_explicit(&page.records[place], size_of(Index_Record))
+		moves += 1
+	}
+
+	if ix.evacuated < INDEX_PAGE_RECORDS {
+		return
+	}
+
+	assert(p == len(ix.pages) - 1)
+	page_free(ix, page)
+	pop(&ix.pages)
+	ix.evacuating, ix.evacuated = 0, 0
+}
+
+// Gives up emptying the last page: it takes records again.
+index_compact_cancel :: proc(ix: ^Listener_Index) {
+	p := ix.evacuating - 1
+	ix.evacuating, ix.evacuated = 0, 0
+
+	if ix.pages[p].free_count > 0 {
+		pages_free_link(ix, p)
+	}
+}
+
+// Whether the record at place of page is given out: a free one is in the
+// page's chain. A page's chain is walked once, when it is emptied; the
+// marks of the records are the cheaper test, so a free record is marked by
+// a zero length (a record in use has a key).
+record_live :: proc(page: ^Index_Page, place: int) -> bool {
+	return page.records[place].len != 0
+}
+
+// Copies record old to new and points its table entry at new.
+record_move :: proc(ix: ^Listener_Index, old, new: u32) {
+	r := index_record(ix, old)
+	index_record(ix, new)^ = r^
+
+	if !r.indexed {
+		return
+	}
+
+	key := r.key[:r.len]
+	moved := table_relink(ix, &ix.current, index_hash(&ix.current, r.kind, key), old, new, 0)
+
+	if !moved && ix.old.entries != nil {
+		moved = table_relink(ix, &ix.old, index_hash(&ix.old, r.kind, key), old, new, ix.cursor)
+	}
+
+	assert(moved, "an indexed record is in a table")
+}
+
+// Points the entry of record old at new. False when t has none.
+table_relink :: proc(
+	ix: ^Listener_Index,
+	t: ^Index_Table,
+	hash: u32,
+	old, new: u32,
+	moved: int,
+) -> bool {
+	if t.count == 0 {
+		return false
+	}
+
+	mask := len(t.entries) - 1
+	at := int(hash) & mask
+
+	if at < moved {
+		at = moved
+	}
+
+	for probes := 0;
+	    t.entries[at].hash != 0 && probes < probe_limit(t, moved);
+	    at, probes = old_next(at, mask, moved), probes + 1 {
+		if t.entries[at].record == old {
+			t.entries[at].record = new
+			return true
+		}
+	}
+
+	return false
 }
 
 record_matches :: proc(r: ^Index_Record, kind: Index_Kind, key: []u8) -> bool {
@@ -316,7 +574,7 @@ index_remove :: proc(ix: ^Listener_Index, kind: Index_Kind, key: []u8, slot: u32
 	n := index_find(ix, kind, key, ids[:])
 
 	for id in ids[:min(n, len(ids))] {
-		if ix.records[id].slot == slot {
+		if index_record(ix, id).slot == slot {
 			index_record_free(ix, id)
 			return true
 		}
@@ -332,7 +590,7 @@ index_lookup :: proc(ix: ^Listener_Index, kind: Index_Kind, key: []u8, dst: []u3
 	n := index_find(ix, kind, key, ids[:])
 
 	for id, i in ids[:min(n, len(ids), len(dst))] {
-		dst[i] = ix.records[id].slot
+		dst[i] = index_record(ix, id).slot
 	}
 
 	return n
@@ -402,7 +660,7 @@ index_migrate :: proc(ix: ^Listener_Index) {
 
 		if e.hash != 0 {
 			if e.record != 0 {
-				r := &ix.records[e.record]
+				r := index_record(ix, e.record)
 				hash := index_hash(&ix.current, r.kind, r.key[:r.len])
 				table_put(&ix.current, { hash = hash, record = e.record })
 				ix.old.count -= 1
@@ -488,7 +746,11 @@ table_find :: proc(
 
 		e := t.entries[at]
 
-		if e.hash == hash && e.record != 0 && record_matches(&ix.records[e.record], kind, key) {
+		if e.hash != hash || e.record == 0 {
+			continue
+		}
+
+		if record_matches(index_record(ix, e.record), kind, key) {
 			if found < len(dst) {
 				dst[found] = e.record
 			}

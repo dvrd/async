@@ -960,11 +960,12 @@ h3_turn_does_not_walk_the_table :: proc(t: ^testing.T) {
 	serviced := sync.atomic_load(&server.max_serviced)
 	ln := &server.listener.ln
 	log.infof(
-		"the index holds %d keys for %d connections: %d records of %d bytes, %d entries of %d bytes; the table and schedule %d bytes over %d slots",
+		"the index holds %d keys for %d connections: %d records of %d bytes in %d bytes of pages, %d entries of %d bytes; the table and schedule %d bytes over %d slots",
 		quic.index_count(&ln.index),
 		quic.listener_occupied(ln),
-		cap(ln.index.records),
+		ln.index.live,
 		size_of(quic.Index_Record),
+		quic.index_record_bytes(&ln.index),
 		len(ln.index.current.entries) + len(ln.index.old.entries),
 		size_of(quic.Index_Entry),
 		listener_table_bytes(&server.listener),

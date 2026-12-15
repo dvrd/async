@@ -632,6 +632,27 @@ listener_index_record :: proc(s: ^Listener, i: int, keys: []Listener_Key) {
 	}
 }
 
+// Follows a record the index moved (index_compact) in its connection's
+// chain: the head, or the link before it.
+listener_record_moved :: proc(user: rawptr, old, new: u32) {
+	s := cast(^Listener)user
+	p := s.peers[index_record(&s.index, new).slot]
+
+	if p.keys == old {
+		p.keys = new
+		return
+	}
+
+	for id := p.keys; id != 0; id = index_record(&s.index, id).next {
+		if r := index_record(&s.index, id); r.next == old {
+			r.next = new
+			return
+		}
+	}
+
+	panic("a moved record is in its connection's chain")
+}
+
 // Removes the connection in slot i from the index, its records with it.
 listener_index_forget :: proc(s: ^Listener, i: int) {
 	p := s.peers[i]
@@ -1130,7 +1151,7 @@ listener_table_destroy :: proc(s: ^Listener) {
 listener_table_bytes :: proc(s: ^Listener) -> int {
 	per_slot := size_of(^Server_Conn) + size_of(time.Time) + size_of(Listener_Slot)
 	entries := len(s.index.current.entries) + len(s.index.old.entries)
-	index := entries * size_of(Index_Entry) + cap(s.index.records) * size_of(Index_Record)
+	index := entries * size_of(Index_Entry) + index_record_bytes(&s.index)
 
 	return s.table_size * per_slot + cap(s.free) * size_of(i32) + index
 }
@@ -1615,6 +1636,10 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 	if s.unindexed > 0 {
 		listener_index_retry(s)
 	}
+
+	// Record pages used under a quarter give the last back, a few records a
+	// step, outside any walk of a connection's chain.
+	index_compact(&s.index, s, listener_record_moved)
 
 	packet: [CONNECTION_MAX_RECEIVE]u8 = ---
 	n, from, metadata, e := listener_receive(s, packet[:])

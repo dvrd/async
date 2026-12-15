@@ -1107,3 +1107,58 @@ listener_step_indexes_every_connection_lacking_an_id :: proc(t: ^testing.T) {
 		listener_slot_leave(&s, i)
 	}
 }
+
+// After most connections left, the listener's steps give the index's record
+// pages back, moving the records left on the last ones: each connection's
+// chain follows its moved records, so it is still found by each of its ids
+// and leaves the index whole.
+@(test)
+listener_steps_give_record_pages_back :: proc(t: ^testing.T) {
+	COUNT :: 4000
+	KEPT :: 50
+	s: Listener
+	s.max_connections = COUNT
+	listener_table_init(&s)
+	defer listener_table_destroy(&s)
+	s.have_socket = true
+	s.hooks.receive = proc(socket: net.UDP_Socket, batch: []Received_Datagram) -> (int, net.UDP_Recv_Error) {
+		return 0, .Would_Block
+	}
+	conns := make([]Server_Conn, COUNT)
+	defer delete(conns)
+	slots := make([]int, COUNT)
+	defer delete(slots)
+
+	for &c, i in conns {
+		c.scid[0], c.scid[1], c.scid[2] = u8(i), u8(i >> 8), 0x77
+		c.odcid_len = 8
+		c.odcid[0], c.odcid[1], c.odcid[2] = u8(i), u8(i >> 8), 0x55
+		slots[i] = listener_test_place(&s, &c)
+	}
+
+	peak := index_record_bytes(&s.index)
+
+	// The last ones stay: their records sit on the last pages.
+	for i in 0 ..< COUNT - KEPT {
+		listener_slot_leave(&s, slots[i])
+	}
+
+	for _ in 0 ..< 2000 {
+		_, _, _ = listener_step_once(&s, true)
+	}
+
+	records := index_record_bytes(&s.index)
+	testing.expectf(t, records < peak / 10, "%d bytes of records for %d connections, %d at the peak", records, KEPT, peak)
+
+	for i in COUNT - KEPT ..< COUNT {
+		c := &conns[i]
+		index, owned := listener_route(&s, c.scid[:], .Handshake, {})
+		testing.expect(t, owned && index == slots[i])
+		index, owned = listener_route(&s, c.odcid[:c.odcid_len], .Initial, {})
+		testing.expect(t, owned && index == slots[i])
+		listener_slot_leave(&s, slots[i])
+	}
+
+	testing.expect_value(t, index_count(&s.index), 0)
+	testing.expect_value(t, s.index.live, 0)
+}
