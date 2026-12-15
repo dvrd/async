@@ -125,6 +125,10 @@ Listener_Slot :: struct {
 // What one address holds on this listener.
 Listener_Address :: struct {
 	count:       int,
+	// Connections being admitted from this address, whose entry was taken
+	// before they were filed (listener_address_reserve): the entry stays
+	// while any is pending, even at a count of zero.
+	reserved:    int,
 	unvalidated: Slot_List,
 }
 
@@ -810,6 +814,43 @@ listener_address_mark :: proc(address: net.Address) -> u32 {
 	return max(u32(hash) ~ u32(hash >> 32), 1)
 }
 
+// Takes the entry for mark in the address map for a connection about to be
+// admitted from that address, so that it counts under its address
+// (max_connections_per_address, listener_address_victim) from its first
+// filing. False when the map has no room: the newcomer is refused, as at a
+// full table, rather than admitted and counted under no address.
+listener_address_reserve :: proc(s: ^Listener, mark: u32) -> bool {
+	sync.mutex_lock(&s.addresses_lock)
+	defer sync.mutex_unlock(&s.addresses_lock)
+	_, entry, inserted, error := map_entry(&s.addresses, mark)
+
+	if error != nil {
+		return false
+	}
+
+	if inserted {
+		entry^ = { unvalidated = { head = -1, tail = -1 } }
+	}
+
+	entry.reserved += 1
+
+	return true
+}
+
+// Gives back a reservation: the connection it was taken for was filed, or
+// was not admitted. The entry goes once nothing counts under it or holds it.
+listener_address_unreserve :: proc(s: ^Listener, mark: u32) {
+	sync.mutex_lock(&s.addresses_lock)
+	defer sync.mutex_unlock(&s.addresses_lock)
+	entry := &s.addresses[mark]
+	assert(entry.reserved > 0)
+	entry.reserved -= 1
+
+	if entry.count == 0 && entry.reserved == 0 {
+		delete_key(&s.addresses, mark)
+	}
+}
+
 // The connections of this listener whose address has mark, from any
 // listener of the port's thread.
 listener_address_marked :: proc(s: ^Listener, mark: u32) -> int {
@@ -924,7 +965,7 @@ list_requeue :: proc(s: ^Listener, l: ^Slot_List, i: i32, chain: Slot_Chain) {
 }
 
 // Takes slot i out of its class's list, its address's count and list.
-listener_slot_unlink :: proc(s: ^Listener, i: int) {
+listener_slot_unlink :: proc(s: ^Listener, i: int, keep_entry := false) {
 	slot := &s.slots[i]
 
 	if slot.class != .Empty {
@@ -945,7 +986,9 @@ listener_slot_unlink :: proc(s: ^Listener, i: int) {
 
 		entry.count -= 1
 
-		if entry.count == 0 {
+		// A connection filed again under the same address keeps the entry it
+		// is about to rejoin: taking it again could fail for want of room.
+		if entry.count == 0 && entry.reserved == 0 && !keep_entry {
 			delete_key(&s.addresses, slot.mark)
 		}
 
@@ -962,8 +1005,7 @@ listener_slot_unlink :: proc(s: ^Listener, i: int) {
 // pass of service. A handshake goes to the back of its lists when touched,
 // so their fronts are the least recently touched; an established
 // connection, when it goes idle, so the idle list's front has been quiet
-// the longest. When the address map cannot grow the slot counts under no
-// address.
+// the longest.
 listener_slot_update :: proc(s: ^Listener, i: int, touched := false) {
 	// A table its owner filled itself (a server stepped without listen) has
 	// no slots to file in.
@@ -1009,7 +1051,7 @@ listener_slot_update :: proc(s: ^Listener, i: int, touched := false) {
 		}
 
 	} else {
-		listener_slot_unlink(s, i)
+		listener_slot_unlink(s, i, keep_entry = mark != 0 && mark == slot.mark)
 
 		if class != .Empty {
 			list_push(s, &s.lists[class], i32(i), .Class)
@@ -1022,21 +1064,22 @@ listener_slot_update :: proc(s: ^Listener, i: int, touched := false) {
 		if mark != 0 {
 			sync.mutex_lock(&s.addresses_lock)
 			_, entry, inserted, error := map_entry(&s.addresses, mark)
+			// The listener admits a connection only once its address has an
+			// entry (listener_address_reserve), and a connection filed again
+			// keeps it: the entry is there, and taking it allocates nothing.
+			assert(error == nil, "an admitted connection's address has no entry")
 
-			if error == nil {
-				if inserted {
-					entry^ = { unvalidated = { head = -1, tail = -1 } }
-				}
-
-				entry.count += 1
-
-				if class == .Unvalidated {
-					list_push(s, &entry.unvalidated, i32(i), .Address)
-				}
-
-				slot.mark = mark
+			if inserted {
+				entry^ = { unvalidated = { head = -1, tail = -1 } }
 			}
 
+			entry.count += 1
+
+			if class == .Unvalidated {
+				list_push(s, &entry.unvalidated, i32(i), .Address)
+			}
+
+			slot.mark = mark
 			sync.mutex_unlock(&s.addresses_lock)
 		}
 
@@ -1182,11 +1225,20 @@ listener_table_free :: proc(s: ^Listener) {
 }
 
 // Puts conn in slot i (listener_slot_take) and files it.
-listener_slot_fill :: proc(s: ^Listener, i: int, conn: ^Server_Conn) {
+// reserved_mark is the address entry admission reserved for the connection
+// (listener_address_reserve), zero for none: the filing counts it under that
+// address, and the reservation is given back whether or not it did (a table
+// without slots, a connection already dead), so an entry never outlives
+// what it holds.
+listener_slot_fill :: proc(s: ^Listener, i: int, conn: ^Server_Conn, reserved_mark: u32 = 0) {
 	assert(s.peers[i] == nil)
 	s.peers[i] = conn
 	conn.index = i
 	listener_slot_update(s, i)
+
+	if reserved_mark != 0 {
+		listener_address_unreserve(s, reserved_mark)
+	}
 }
 
 // The connection in slot i leaves the table, however it leaves: out of the
@@ -1870,6 +1922,26 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 						index = -1
 					}
 
+					// It counts under its address from admission: an address
+					// map with no room for it refuses it, as a full table does.
+					address_mark := listener_address_mark(from.address)
+
+					if index >= 0 && !listener_address_reserve(s, address_mark) {
+						if reserved && s.hooks.release_reservation != nil {
+							s.hooks.release_reservation(s.hooks.user, reserved)
+						}
+
+						if admission.validated && s.hooks.refuse != nil {
+							s.hooks.refuse(s.hooks.user, packet[:n], from, metadata, admission)
+						}
+
+						if !evict {
+							append(&s.free, i32(index))
+						}
+
+						index = -1
+					}
+
 					if index >= 0 {
 						attempted = true
 						conn: ^Server_Conn
@@ -1881,6 +1953,8 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 						}
 
 						if conn == nil {
+							listener_address_unreserve(s, address_mark)
+
 							// A slot taken for it goes back.
 							if !evict && index >= 0 {
 								append(&s.free, i32(index))
@@ -1907,7 +1981,13 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 								s.hooks.bound(conn)
 							}
 
-							listener_slot_fill(s, index, conn)
+							// Its address's mark, hashed once, for the entry
+							// reserved under it.
+							if index < len(s.slots) {
+								s.slots[index].peer_mark = address_mark
+							}
+
+							listener_slot_fill(s, index, conn, address_mark)
 
 							if s.draining {
 								refused = true

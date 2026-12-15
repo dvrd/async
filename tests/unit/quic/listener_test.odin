@@ -1200,3 +1200,78 @@ listener_eviction_ages_survive_a_wall_clock_step :: proc(t: ^testing.T) {
 	turn_end(time.tick_add(tick, 2 * LISTENER_EVICT_QUIET), wall)
 	testing.expect_value(t, listener_evict_candidate(&s, newcomer_validated = false), i)
 }
+
+// A newcomer whose address the listener cannot count (the address map has no
+// room for it) is refused, as at a full table, and its slot comes back: it is
+// never admitted under no address, where max_per_address could not bound it.
+// Once the map has room the next one is admitted and counted. Before, a
+// failed insert left the connection admitted and counted under no address.
+@(test)
+listener_step_refuses_a_newcomer_whose_address_cannot_be_counted :: proc(t: ^testing.T) {
+	s: Listener
+	s.max_connections = 8
+	s.max_per_address = 2
+	listener_table_init(&s)
+	defer listener_table_destroy(&s)
+	// The address map takes its room from the gate, the rest from the heap.
+	delete(s.addresses)
+	s.addresses = make(map[u32]Listener_Address, mem.Allocator{ table_gate, nil })
+	probe := Admit_Probe { conns = make([]Server_Conn, 8) }
+	defer delete(probe.conns)
+	admit_listener(&s, &probe)
+	here := net.Endpoint{net.IP4_Address{10, 0, 0, 1}, 1000}
+	packet: [1200]u8
+
+	step :: proc(s: ^Listener, from: net.Endpoint, dcid: u8, packet: []u8) {
+		admit_probe.from = from
+		fed_datagram = admit_initial(packet, dcid)
+		_, _, _ = listener_step_once(s, true)
+	}
+
+	table_refuse = true
+	step(&s, here, 1, packet[:])
+	table_refuse = false
+	testing.expect_value(t, listener_occupied(&s), 0)
+	testing.expect_value(t, listener_address_count(&s, here), 0)
+	testing.expect_value(t, len(s.addresses), 0)
+
+	step(&s, here, 2, packet[:])
+	testing.expect_value(t, listener_occupied(&s), 1)
+	testing.expect_value(t, listener_address_count(&s, here), 1)
+}
+
+// The address entry admission reserved for a connection is given back when
+// the connection is filed, whether or not it was filed under its address (a
+// connection that is dead or has no peer yet counts under none): no entry
+// outlives what it holds. Before, the reservation was given back only on a
+// first filing under the address, and these entries stayed for good.
+@(test)
+listener_fill_gives_its_address_reservation_back :: proc(t: ^testing.T) {
+	s: Listener
+	s.max_connections = 8
+	listener_table_init(&s)
+	defer listener_table_destroy(&s)
+	here := net.Endpoint{net.IP4_Address{10, 0, 0, 1}, 1000}
+	mark := listener_address_mark(here.address)
+
+	// Filed under its address: the reservation becomes its count.
+	alive: Server_Conn
+	alive.peer, alive.have_peer = here, true
+	copy(alive.scid[:], "peer-a-scid-0001")
+	testing.expect(t, listener_address_reserve(&s, mark))
+	at := listener_slot_take(&s)
+	listener_slot_fill(&s, at, &alive, mark)
+	testing.expect_value(t, listener_address_count(&s, here), 1)
+	testing.expect_value(t, s.addresses[mark].reserved, 0)
+	listener_slot_leave(&s, at)
+	testing.expect_value(t, len(s.addresses), 0)
+
+	// Filed with no peer: under no address, and the entry goes.
+	lost: Server_Conn
+	copy(lost.scid[:], "peer-b-scid-0002")
+	testing.expect(t, listener_address_reserve(&s, mark))
+	at = listener_slot_take(&s)
+	listener_slot_fill(&s, at, &lost, mark)
+	testing.expect_value(t, len(s.addresses), 0)
+	listener_slot_leave(&s, at)
+}
