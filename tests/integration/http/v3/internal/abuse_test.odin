@@ -2249,6 +2249,10 @@ h3_refusal_allocates_nothing :: proc(t: ^testing.T) {
 	destination := []u8{0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08}
 	source := []u8{1, 2, 3, 4, 5, 6, 7, 8}
 	initial := auth_test_initial(t, .Client, destination, source, destination)
+	// Every refusal is made within one turn, whose clock does not move, so
+	// the budget does not refill between them.
+	tick, wall := quic.turn_begin()
+	defer quic.turn_end(tick, wall)
 	tracker: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&tracker, context.allocator)
 	defer mem.tracking_allocator_destroy(&tracker)
@@ -2280,11 +2284,14 @@ h3_refusal_allocates_nothing :: proc(t: ^testing.T) {
 	testing.expect(t, parsed_ok && parsed.close && !parsed.close_application)
 	testing.expect_value(t, parsed.close_error, u64(0x02))
 
-	// Past the burst, a refusal is counted and not sent.
-	for _ in 0 ..< quic.LISTENER_REFUSAL_BURST {
-		server_refuse(server, initial[:], client_endpoint, {}, {})
+	// Past the listener's burst, a refusal is counted and not sent. Each
+	// address has a budget of its own besides, so the burst is spent by one
+	// refusal each from as many addresses.
+	for i in 0 ..< quic.LISTENER_REFUSAL_BURST {
+		other := net.Endpoint{net.IP4_Address{127, 0, 1, u8(i + 1)}, client_endpoint.port}
+		server_refuse(server, initial[:], other, {}, {})
 	}
 
-	testing.expect(t, server.ln.refusals_limited >= 1, "the refusal budget never ran out")
-	testing.expect(t, server.ln.refusals_sent <= u64(quic.LISTENER_REFUSAL_BURST) + 1)
+	testing.expect_value(t, server.ln.refusals_sent, u64(quic.LISTENER_REFUSAL_BURST))
+	testing.expect_value(t, server.ln.refusals_limited, u64(1))
 }

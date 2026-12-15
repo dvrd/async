@@ -138,6 +138,13 @@ LISTENER_RECEIVE_STEPS :: 32
 // second after (listener_refuse_stateless).
 LISTENER_REFUSAL_BURST :: 64
 LISTENER_REFUSAL_PER_SECOND :: 64
+// The same for each address, from a budget of its own that a refusal spends
+// before the listener's: one client cannot spend the refusals every other
+// client is owed (listener_refusal_take).
+LISTENER_ADDRESS_REFUSAL_BURST :: 4
+LISTENER_ADDRESS_REFUSAL_PER_SECOND :: 1
+// The addresses whose refusal budgets a listener keeps (Listener.refusal_addresses).
+LISTENER_REFUSAL_ADDRESSES :: 64
 // How long a handshake with a proven address must have been quiet before a
 // full table gives it up for a newcomer.
 LISTENER_EVICT_QUIET :: time.Second
@@ -281,10 +288,12 @@ Listener :: struct {
 	evicted_idle:          u64,
 	// Address-validated Initials refused without state
 	// (listener_refuse_stateless): CONNECTION_REFUSED sent, or not sent
-	// because the refusal budget was spent, and the budget itself.
+	// because a refusal budget was spent, the listener's budget, and the
+	// budgets of the addresses refused lately (listener_refusal_address).
 	refusals_sent:         u64,
 	refusals_limited:      u64,
 	refusals:              Reset_Rate,
+	refusal_addresses:     [LISTENER_REFUSAL_ADDRESSES]Reset_Rate,
 	// The last Server_Conn.serial given out.
 	serials:               u64,
 	// The connection table: slots are made as connections come, up to
@@ -2148,13 +2157,88 @@ version_negotiation_reply :: proc(
 	return se == nil && written == n
 }
 
+// Spends a refusal for the address-validated client at from: one from its
+// address's budget, then one from the listener's. An address spends from its
+// own budget whatever it is refused for (its max_per_address, a full table,
+// the handshake cap, the memory stop line), so a client that keeps sending
+// Initials spends at most LISTENER_ADDRESS_REFUSAL_BURST, then
+// LISTENER_ADDRESS_REFUSAL_PER_SECOND, of the listener's budget and leaves
+// the rest to every other client. Both budgets are this listener's: a client
+// that the kernel spreads over the listeners of a port (Listener.shards) has
+// one on each, as each listener has its own LISTENER_REFUSAL_BURST, so its
+// share of each listener's budget is the same.
+listener_refusal_take :: proc(s: ^Listener, from: net.Endpoint, now_ms: i64) -> bool {
+	address := listener_refusal_address(s, from.address, now_ms)
+
+	if !reset_rate_take(
+		address,
+		LISTENER_ADDRESS_REFUSAL_PER_SECOND,
+		LISTENER_ADDRESS_REFUSAL_BURST,
+		now_ms,
+	) {
+		return false
+	}
+
+	if !reset_rate_take(
+		&s.refusals,
+		LISTENER_REFUSAL_PER_SECOND,
+		LISTENER_REFUSAL_BURST,
+		now_ms,
+	) {
+		// Nothing is sent, so the address gets back what it spent.
+		address.tokens += 1000
+		assert(address.tokens <= u64(LISTENER_ADDRESS_REFUSAL_BURST) * 1000)
+		return false
+	}
+
+	return true
+}
+
+// The refusal budget of address, from a table of LISTENER_REFUSAL_ADDRESSES
+// that never grows. Entries are taken in order and never given back, so the
+// used ones come first. An address not in a full table takes the entry spent
+// from the longest ago, with a full budget; the address that held it starts
+// again from a full budget when it is next refused. A full table so never
+// silences a client: at worst an address gets its burst again, from the
+// listener's budget, which still bounds what is sent.
+listener_refusal_address :: proc(s: ^Listener, address: net.Address, now_ms: i64) -> ^Reset_Rate {
+	assert(address != nil)
+	oldest := 0
+
+	for &entry, i in s.refusal_addresses {
+		if !entry.used {
+			oldest = i
+			break
+		}
+
+		if entry.peer.address == address {
+			return &entry
+		}
+
+		if entry.at < s.refusal_addresses[oldest].at {
+			oldest = i
+		}
+	}
+
+	entry := &s.refusal_addresses[oldest]
+	entry^ = {
+		used   = true,
+		peer   = { address = address },
+		tokens = u64(LISTENER_ADDRESS_REFUSAL_BURST) * 1000,
+		at     = now_ms,
+	}
+
+	return entry
+}
+
 // Refuses the connection an address-validated client Initial asks for,
 // keeping nothing: CONNECTION_REFUSED (RFC 9000 section 20.1) in an Initial
 // sealed with the keys of the client's Destination Connection ID, from a
 // buffer on the stack. The client stops at once instead of waiting out its
 // handshake timeout. Refusals are limited to LISTENER_REFUSAL_BURST, then
-// LISTENER_REFUSAL_PER_SECOND; past that nothing is sent and the client's
-// own timeout ends it. True when the refusal went out.
+// LISTENER_REFUSAL_PER_SECOND, and each address to a budget of its own
+// (listener_refusal_take); past that nothing is sent and the client's own
+// timeout ends it. True when the refusal went out.
 listener_refuse_stateless :: proc(s: ^Listener, packet: []u8, from: net.Endpoint) -> bool {
 	view, _, de := packet_decode_v1(packet, SERVER_CID_LEN)
 
@@ -2164,12 +2248,7 @@ listener_refuse_stateless :: proc(s: ^Listener, packet: []u8, from: net.Endpoint
 
 	now_ms := i64(turn_clock_tick()._nsec / i64(time.Millisecond))
 
-	if !reset_rate_take(
-		&s.refusals,
-		LISTENER_REFUSAL_PER_SECOND,
-		LISTENER_REFUSAL_BURST,
-		now_ms,
-	) {
+	if !listener_refusal_take(s, from, now_ms) {
 		s.refusals_limited += 1
 		return false
 	}

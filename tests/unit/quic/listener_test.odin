@@ -1275,3 +1275,69 @@ listener_fill_gives_its_address_reservation_back :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(s.addresses), 0)
 	listener_slot_leave(&s, at)
 }
+
+// Each address spends its own refusal budget before the listener's. A full
+// table of LISTENER_REFUSAL_ADDRESSES gives the entry spent from the longest
+// ago to a newcomer, and its address starts again from a full budget: the
+// table never grows, and never leaves an address without one.
+@(test)
+listener_refusal_budgets_by_address_in_a_fixed_table :: proc(t: ^testing.T) {
+	s: Listener
+	// Milliseconds of the monotonic clock, far from its zero.
+	start :: i64(1_000_000)
+	busy := net.Endpoint{net.IP4_Address{10, 0, 0, 1}, 1000}
+
+	for _ in 0 ..< LISTENER_ADDRESS_REFUSAL_BURST {
+		testing.expect(t, listener_refusal_take(&s, busy, start))
+	}
+
+	testing.expect(t, !listener_refusal_take(&s, busy, start))
+	// A refill is a second for one: the listener's budget refills faster
+	// (LISTENER_REFUSAL_PER_SECOND), so 20 ms between the others keeps it.
+	for i in 1 ..< LISTENER_REFUSAL_ADDRESSES {
+		other := net.Endpoint{net.IP4_Address{10, 0, 1, u8(i)}, 1000}
+		testing.expect(t, listener_refusal_take(&s, other, start + i64(i) * 20))
+	}
+
+	for entry in s.refusal_addresses {
+		testing.expect(t, entry.used)
+	}
+
+	// busy's entry, spent from at start, is the one a newcomer takes.
+	now := start + i64(LISTENER_REFUSAL_ADDRESSES) * 20
+	newcomer := net.Endpoint{net.IP4_Address{10, 0, 2, 1}, 1000}
+	testing.expect(t, listener_refusal_take(&s, newcomer, now))
+	testing.expect_value(t, s.refusal_addresses[0].peer.address, newcomer.address)
+	// busy takes the next oldest, the first other's, with its whole burst.
+	for _ in 0 ..< LISTENER_ADDRESS_REFUSAL_BURST {
+		testing.expect(t, listener_refusal_take(&s, busy, now))
+	}
+
+	testing.expect(t, !listener_refusal_take(&s, busy, now))
+	testing.expect_value(t, s.refusal_addresses[1].peer.address, busy.address)
+}
+
+// A refusal the listener's budget cannot pay for is not sent, and the
+// address keeps what it would have spent.
+@(test)
+listener_refusal_spent_budget_costs_an_address_nothing :: proc(t: ^testing.T) {
+	s: Listener
+	start :: i64(1_000_000)
+	per_address :: LISTENER_ADDRESS_REFUSAL_BURST
+	addresses :: LISTENER_REFUSAL_BURST / per_address
+	#assert(addresses * per_address == LISTENER_REFUSAL_BURST)
+	#assert(addresses < LISTENER_REFUSAL_ADDRESSES)
+
+	for i in 0 ..< addresses {
+		from := net.Endpoint{net.IP4_Address{10, 0, 0, u8(i)}, 1000}
+
+		for _ in 0 ..< per_address {
+			testing.expect(t, listener_refusal_take(&s, from, start))
+		}
+	}
+
+	late := net.Endpoint{net.IP4_Address{10, 0, 1, 1}, 1000}
+	testing.expect(t, !listener_refusal_take(&s, late, start))
+	testing.expect_value(t, s.refusal_addresses[addresses].peer.address, late.address)
+	testing.expect_value(t, s.refusal_addresses[addresses].tokens, u64(per_address) * 1000)
+}
