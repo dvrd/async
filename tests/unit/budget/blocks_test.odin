@@ -147,3 +147,40 @@ each_thread_has_its_own_block_identity :: proc(t: ^testing.T) {
 	thread.destroy(worker)
 	testing.expect(t, other != 0 && other != mine)
 }
+
+// The owner counts its takes and its own gives plainly, and gives from
+// another thread apart, atomically: what is out is their difference,
+// whichever thread gave a block back.
+@(test)
+block_pool_out_counts_gives_from_any_thread :: proc(t: ^testing.T) {
+	pool: Block_Pool
+	testing.expect_value(t, block_pool_init(&pool, {block_bytes = 64, keep = 4, backing = context.allocator}), Allocator_Error.None)
+	defer block_pool_destroy(&pool)
+	blocks: [3][^]u8
+	for &block in blocks {
+		taken, error := block_take(&pool)
+		testing.expect_value(t, error, nil)
+		block = taken
+	}
+	testing.expect_value(t, block_pool_out(&pool), 3)
+	block_give(&pool, blocks[0])
+	testing.expect_value(t, block_pool_out(&pool), 2)
+	Away :: struct {
+		pool:  ^Block_Pool,
+		block: [^]u8,
+	}
+	away := Away{&pool, blocks[1]}
+	worker := thread.create_and_start_with_poly_data(&away, proc(away: ^Away) {
+		block_give(away.pool, away.block)
+	})
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expect_value(t, block_pool_out(&pool), 1)
+	testing.expect_value(t, sync.atomic_load(&pool.stats.given_away), 1)
+	block_give(&pool, blocks[2])
+	testing.expect_value(t, block_pool_out(&pool), 0)
+	// A take drains what came back from away.
+	again, _ := block_take(&pool)
+	testing.expect_value(t, block_pool_out(&pool), 1)
+	block_give(&pool, again)
+}

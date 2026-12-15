@@ -33,8 +33,12 @@ Block_Pool :: struct {
 	spares:      int,
 	// Pushed by other threads, drained by the owner. Atomic.
 	returned:    ^Block_Link,
-	// Blocks taken and not given back. Atomic.
+	// Blocks taken, less those given back on the owner: the owner's alone,
+	// so its takes and gives lock nothing. away counts the blocks given back
+	// on other threads, atomically; out - away is what is out
+	// (block_pool_out).
 	out:         int,
+	away:        int,
 	stats:       Block_Pool_Stats,
 }
 
@@ -87,7 +91,7 @@ block_pool_init :: proc(pool: ^Block_Pool, config: Block_Pool_Config) -> Allocat
 
 // Frees every spare and returned block. No block may be out.
 block_pool_destroy :: proc(pool: ^Block_Pool) {
-	ensure(sync.atomic_load(&pool.out) == 0, "budget: a block pool destroyed with blocks out")
+	ensure(block_pool_out(pool) == 0, "budget: a block pool destroyed with blocks out")
 	block_pool_drain(pool)
 	for pool.spare != nil {
 		link := pool.spare
@@ -108,7 +112,7 @@ block_take :: proc(pool: ^Block_Pool) -> ([^]u8, mem.Allocator_Error) {
 		pool.spare = link.next
 		pool.spares -= 1
 		pool.stats.reused += 1
-		sync.atomic_add(&pool.out, 1)
+		pool.out += 1
 		return cast([^]u8)link, nil
 	}
 
@@ -122,7 +126,7 @@ block_take :: proc(pool: ^Block_Pool) -> ([^]u8, mem.Allocator_Error) {
 
 	gauge_add(pool.gauge, i64(pool.block_bytes))
 	pool.stats.fresh += 1
-	sync.atomic_add(&pool.out, 1)
+	pool.out += 1
 	return raw_data(storage), nil
 }
 
@@ -131,11 +135,9 @@ block_give :: proc(pool: ^Block_Pool, block: [^]u8) {
 	assert(block != nil)
 	link := cast(^Block_Link)block
 
-	// out drops only once the block is back, so a pool that reads zero out
-	// holds every block it took.
-	defer sync.atomic_sub(&pool.out, 1)
 	if sync.atomic_load(&pool.owner) == block_thread_identity() {
 		pool.stats.given_home += 1
+		pool.out -= 1
 		if pool.spares < pool.keep {
 			link.next = pool.spare
 			pool.spare = link
@@ -147,6 +149,9 @@ block_give :: proc(pool: ^Block_Pool, block: [^]u8) {
 		return
 	}
 
+	// away grows only once the block is back, so a pool that reads zero out
+	// holds every block it took.
+	defer sync.atomic_add(&pool.away, 1)
 	sync.atomic_add(&pool.stats.given_away, 1)
 	head := sync.atomic_load(&pool.returned)
 
@@ -159,9 +164,10 @@ block_give :: proc(pool: ^Block_Pool, block: [^]u8) {
 	}
 }
 
-// Blocks taken and not given back.
+// Blocks taken and not given back. Exact on the owner thread, or on any
+// thread once the owner no longer takes or gives.
 block_pool_out :: proc(pool: ^Block_Pool) -> int {
-	return sync.atomic_load(&pool.out)
+	return pool.out - sync.atomic_load(&pool.away)
 }
 
 block_claim :: proc(pool: ^Block_Pool) {
