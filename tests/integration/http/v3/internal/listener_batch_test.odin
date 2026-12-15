@@ -37,27 +37,24 @@ batch_test_ready :: proc(socket: net.UDP_Socket) {
 // Sends count copies of datagram from sender to socket and returns once every
 // one is queued on socket. Readability promises one datagram, and loopback
 // may deliver the rest late on a loaded machine; a receive turn that finds the
-// socket empty ends, so a datagram still in flight splits the turn. One copy
-// sent and read first gives what a datagram adds to the buffer
-// (batch_test_queued_units).
+// socket empty ends, so a datagram still in flight splits the turn. Each copy
+// is sent once the one before it is queued: what a datagram adds to the
+// buffer's count (batch_test_queued_units) is not a fixed unit. On macOS the
+// first on an empty socket adds 33 bytes and each after it 49 (its address
+// and control data are counted too), so a wait for count times the first's
+// share returned with 27 of 40 queued.
 batch_test_queue_settled :: proc(sender, socket: net.UDP_Socket, port: int, datagram: []u8, count: int) {
-	sent, error := net.send_udp(sender, datagram, {net.IP4_Loopback, port})
-	assert(error == nil && sent == len(datagram))
-	batch_test_ready(socket)
-	unit := batch_test_queued_units(socket)
-	assert(unit > 0)
-	assert(batch_test_remaining(socket) == 1)
-	base := batch_test_queued_units(socket)
+	until := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT)
 
 	for _ in 0 ..< count {
-		sent, error = net.send_udp(sender, datagram, {net.IP4_Loopback, port})
+		before := batch_test_queued_units(socket)
+		sent, error := net.send_udp(sender, datagram, {net.IP4_Loopback, port})
 		assert(error == nil && sent == len(datagram))
-	}
 
-	until := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT)
-	for batch_test_queued_units(socket) - base < count * unit {
-		assert(time.tick_diff(time.tick_now(), until) > 0, "the queued datagrams did not all arrive")
-		time.sleep(time.Millisecond)
+		for batch_test_queued_units(socket) == before {
+			assert(time.tick_diff(time.tick_now(), until) > 0, "a queued datagram did not arrive")
+			time.sleep(50 * time.Microsecond)
+		}
 	}
 }
 

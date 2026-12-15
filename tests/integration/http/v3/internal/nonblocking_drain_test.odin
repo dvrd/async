@@ -165,8 +165,11 @@ nonblocking_lane_takes_in_waiting_datagrams_together :: proc(t: ^testing.T) {
 	// datagram to the receiving socket from its own input thread, which a
 	// loaded host runs late, so the pump below found nothing (0 taken, 1 of
 	// 100 at load 300, on develop too). The socket's queue is waited for as
-	// well: the kernel counts at least a datagram's octets for each, so it
-	// holds everything the server sent since once it counts as much.
+	// well, until it counts as many octets as the server has in flight. The
+	// kernel counts each datagram's address and control data with its octets
+	// (batch_test_queue_settled), so that does not prove every datagram
+	// arrived; it proves more than one did once the flight is two datagrams
+	// of hundreds of octets, which is all the pump below needs.
 	for time.diff(time.now(), until) > 0 {
 		sent, octets := server_sent(f)
 		if sent >= sent_before + 2 && batch_test_queued_units(c.socket) >= octets - octets_before {
