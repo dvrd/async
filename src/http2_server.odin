@@ -5338,11 +5338,13 @@ h2_server_body_movable :: proc(s: ^H2_Server, chunk: ^owned.Chunk) -> bool {
 }
 
 // One step of one stream's response. True on progress. refused is set when
-// DATA was not queued because the send pool is full: the caller stops
-// scheduling and resumes at this stream. A HEADERS refusal is not that. The
-// pool has no chunk free for anyone, so trying later slots in this pass
-// would only refuse them too, and the next pass would start at slot 0 and
-// hand the freed chunk back to a stream that already has one.
+// DATA was not queued because the send pool is full: the output pass takes
+// no step of any later stream and keeps this one at the head of the ready
+// list, so the chunk a written frame gives back is offered to it first,
+// not to a stream that already has one. The pool has no chunk free for
+// anyone, so later streams' steps would only be refused too. A HEADERS
+// refusal (the output queue full) is not that: the stream stays on the list
+// for the next pass and the others go on.
 //
 // known: the stream's output as the caller read it, with nothing queued or
 // written since (h2_server_output_moved); nil reads it.

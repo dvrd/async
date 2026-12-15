@@ -63,6 +63,14 @@ The unified server gives an upgraded HTTP/1.1 connection's start buffers back on
 
 `live_prepare`, and `live_listen` through it, return false for a connection already prepared (one with its handshake state, a socket, or established), where a second call set up new TLS state and a socket over the first and leaked them. A connection's handshake state now lives apart from it and is freed once it is established. Check: a host that called `live_listen` again on the same `Live`.
 
+### The HTTP/2 server visits only the streams that have work; the engine and the exchange tell it which (`shared:async/http/v2`)
+
+The HTTP/2 server's output pass walked every open request on every pass, asking the engine twice for each stream's output and judging each one's deadlines: at 100 streams a connection, about 18 `connection_stream_output` calls per request event. It now visits only the requests on a ready list. A request joins the list when something it waits on changes: an event or close marks it, its handler or another gives its exchange something to send, the engine moves its output, a tunnel closes, or its deadline or body-rate tick comes due in a per-connection deadline heap. Deadlines are judged as before, so timeouts, the 408 for a stalled body and every reset come at the same moments. About 2 calls per request event remain, and the server's CPU per request at c16m100 fell by about 0.35 µs.
+
+- New in `shared:async/http/v2`: `connection_output_watch(c, watch, user)` and `Output_Watch`. The connection calls `watch(user, stream)` whenever it moves a stream's output by itself: it cut a DATA frame for it (flow control let one through), one of its frames left the output queue (written, or dropped with the stream), or its queued body was dropped. The connection is busy while the watch runs, so a call back into it is refused with `.Invalid_State`. A `Connection` must not move while a watch is set; nil turns it off.
+- New in the root: `exchange_notify_set` and `Exchange_Notify`. An `Exchange_Body` calls its notify when its producer commits the head, has a chunk accepted, finishes, cancels or fails it, not for the consumer's own release, take or complete. The HTTP/2 server sets it on the exchange it is given and clears it when it lets the exchange go; `exchange_destroy` clears it too.
+- **Hosts check:** nothing. A handler that feeds another request's exchange (from another stream's handler or a tunnel step) is served at once, as before.
+
 ### An HTTP/3 request's deadline is kept on the monotonic clock (`shared:async/http/v3`)
 
 The capsule enforces a request's deadline, a done tunnel's closing deadline and `max_connection_duration` on its monotonic clock, so a step of the wall clock (NTP, a resumed VM) no longer moves them. `Server_Request.deadline` stays, the handler's view on the wall clock, but a handler that writes it no longer moves the deadline. Check: a handler that extended or shortened its request's deadline by writing that field.
