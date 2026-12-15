@@ -3428,6 +3428,7 @@ internal	h1_server_free	proc	proc(c: ^H1_Server)
 internal	h1_server_more_requests	proc	proc(max_requests, served: int) -> bool
 internal	h1_server_open_connection	proc	proc(tree: ^budget.Scope_Tree, server: Budget_Scope, limits: Budget_Limits) -> Budget_Scope_Error
 internal	h1_server_record	proc	proc(c: ^H1_Server, error: Error, failure: http.Error)
+internal	h1_server_release_buffers	proc	proc(c: ^H1_Server)
 internal	h1_server_resume	proc	proc(c: ^H1_Server) -> Resume_Result
 internal	h1_server_reusable	proc	proc(c: ^H1_Server) -> bool
 internal	h1_server_shutdown	proc	proc(c: ^H1_Server, deadline: Deadline)

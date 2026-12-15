@@ -2652,6 +2652,8 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 			if conn.active && conn.request._ws != nil {
 				if up, upgraded := h1_server_detach(&conn.h1); upgraded {
 					if ws_session_bind(conn.request._ws, up) == nil {
+						// The session copied the prefetched bytes.
+						h1_server_release_buffers(&conn.h1)
 						conn.phase = .Serve_WS
 						continue
 					}

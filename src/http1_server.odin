@@ -2448,6 +2448,27 @@ h1_server_free :: proc(c: ^H1_Server) {
 	budget.scope_tree_close(&c._tree)
 }
 
+// After h1_server_detach, once the bytes read past the upgrade were copied
+// (ws_session_bind): the start buffers and their block go back, zeroed, so
+// an upgraded connection does not hold them for the new protocol's life.
+// prefetched is no longer valid.
+h1_server_release_buffers :: proc(c: ^H1_Server) {
+	if !h1_server_valid(c) || !c._taken {
+		return
+	}
+
+	if c._head_block != nil {
+		c._head_in_seen, c._head_out_seen = H1_HEAD_START_BYTES, H1_OUT_START_BYTES
+	}
+
+	h1_buffer_drop(c, &c._input)
+	h1_buffer_drop(c, &c._staging)
+	h1_buffer_drop(c, &c._out)
+	h1_head_block_give(c)
+	c._at, c._used, c._out_at, c._out_used, c._prefetched = 0, 0, 0, 0, nil
+	c._staged_at, c._staged_used = 0, 0
+}
+
 // Chooses the requests' pool and, for zero request_limits, opens the arena
 // they share on the connection's scope.
 h1_arena_begin :: proc(c: ^H1_Server) -> budget.Error {

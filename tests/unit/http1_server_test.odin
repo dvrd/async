@@ -800,3 +800,36 @@ h1_refusing_allocator_reports_a_foreign_free :: proc(t: ^testing.T) {
 	defer mem.free(other)
 	testing.expect_value(t, mem.free(other, refusing), mem.Allocator_Error.Invalid_Pointer)
 }
+
+// After an upgrade was detached and its prefetched bytes copied, the start
+// buffers and their block go back zeroed: the new protocol's session does
+// not keep them. Before the detach nothing is released.
+@(test)
+h1_server_release_buffers_gives_the_block_back_after_a_detach :: proc(t: ^testing.T) {
+	pool: budget.Block_Pool
+	testing.expect_value(t, budget.block_pool_init(&pool, {block_bytes = REQUEST_BLOCK_BYTES, keep = 4, backing = context.allocator}), budget.Allocator_Error.None)
+	defer budget.block_pool_destroy(&pool)
+	c := new(H1_Server)
+	defer free(c)
+	c._self = c
+	c._allocator = context.allocator
+	c._blocks = &pool
+	c._config.max_head_bytes = H1_DEFAULT_HEAD_BYTES
+	testing.expect_value(t, h1_head_open(c), nil)
+	block := c._head_block
+	mem.zero(block, REQUEST_BLOCK_BYTES)
+	c._used = copy(c._input, "GET /chat HTTP/1.1\r\nAuthorization: Bearer s3cr3t\r\n\r\nframe")
+	c._at = c._used - len("frame")
+	c._prefetched = c._input[c._at:c._used]
+	h1_server_release_buffers(c)
+	testing.expect(t, c._head_block == block, "nothing released before the detach")
+	c._upgraded, c._taken = true, true
+	h1_server_release_buffers(c)
+	testing.expect(t, c._head_block == nil && c._input == nil && c._prefetched == nil, "released")
+	testing.expect_value(t, budget.block_pool_out(&pool), 0)
+	left := 0
+	for i in size_of(budget.Block_Link) ..< REQUEST_BLOCK_BYTES {
+		left += int(block[i] != 0)
+	}
+	testing.expect_value(t, left, 0)
+}
