@@ -269,3 +269,102 @@ h2_server_serves_over_tls_with_its_ingress_taken_per_read :: proc(t: ^testing.T)
 	end_runtime(t, &r)
 	async.tls_record_pool_destroy(&pool)
 }
+
+// What the scope keeps free for the test with a write in flight. Measured
+// as H2S_ROOM was: develop, the charge that only floored the staging at its
+// standing bytes, and the reservation all answered with 40 KiB free and not
+// 32 KiB. Measured from what the scope holds when it fills, the room hides
+// the difference the reservation makes to how much the scope lent out
+// before (tls_record_standing_charge_covers_a_take_under_a_full_scope shows
+// it); the test holds a connection that streams and reads to the room
+// develop needed, with a margin short of one more record.
+H2S_FLIGHT_ROOM :: 48 * 1024
+
+// As h2_server_reads_a_window_update_under_a_full_scope, with a write in
+// flight: the response streams to a client that does not read, so the
+// server holds an outgoing buffer its socket cannot take, when the scope
+// fills and a PING arrives. The server still reads it, and serves the rest
+// once the client reads: the room the staging's charge reserved is not lent
+// to the write.
+@(test)
+h2_server_reads_under_a_full_scope_with_a_write_in_flight :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	allocator := runtime.heap_allocator()
+	scope, created := budget.create_root({bytes = 8 << 20})
+	assert(created == .None)
+	defer budget.release_scope(&scope)
+	binding, bound := budget.create(scope)
+	assert(bound == nil)
+	defer budget.binding_release(&binding)
+	store, store_error := async.certificate_from_pem(CHAIN, KEY, allocator)
+	assert(store_error == nil)
+	defer testing.expect(t, async.certificate_destroy(store) == nil)
+	config := async.Accept_TLS_Config {
+		certificates = {store},
+		next_protos  = []string{async.ALPN_H2},
+		stream       = {allocator = budget.allocator(binding)},
+	}
+	r: async.Runtime
+	h2e_runtime(&r)
+	gauge: async.Load_Gauge
+	pool: async.TLS_Record_Pool
+	assert(async.tls_record_pool_init(&pool, &gauge, 2, allocator) == nil)
+	app: H2E_App
+	app.tls = &config
+	app.records = &pool
+	app.send_buffer = 16 * 1024
+	h2e_app_start(&app, &r, {idle_timeout = time.Minute, response_timeout = time.Minute, response_rate_grace = time.Minute})
+
+	roots := new(tls.Cert_Pool, allocator)
+	defer free(roots, allocator)
+	added, roots_error := tls.cert_pool_parse(roots, ROOT, allocator)
+	assert(added && roots_error == nil)
+	defer tls.cert_pool_destroy(roots)
+	raw := h2b_dial(app.port, 16 * 1024)
+	defer free(raw, allocator)
+	assert(net.set_option(raw.socket, .Receive_Timeout, 5 * time.Second) == .None)
+	transport := new(net.TCP_Connection, allocator)
+	defer free(transport, allocator)
+	transport.socket = raw.socket
+	conn := new(tls.Conn, allocator)
+	defer free(conn, allocator)
+	client_config := tls.Config {
+		server_name = SERVER_NAME,
+		root_cas    = roots.roots[:roots.count],
+		next_protos = H2S_ALPN[:],
+	}
+	assert(tls.client(conn, net.tcp_connection(transport), client_config, allocator) == nil)
+	assert(tls.handshake_until(conn, time.time_add(time.now(), 5 * time.Second)) == nil)
+	c := H2S_Client {
+		conn  = conn,
+		input = make([dynamic]u8, allocator),
+	}
+	defer delete(c.input)
+
+	// Windows wide open: only the socket holds the response back.
+	window := [6]u8{0, 4, 0x7f, 0xff, 0xff, 0xff}
+	increment := [4]u8{0x3f, 0xff, 0, 0}
+	_, _ = tls.write(conn, transmute([]u8)string(H2I_PREFACE))
+	_, _ = tls.write(conn, h2s_frame(0x4, 0, 0, window[:]))
+	_, _ = tls.write(conn, h2s_frame(0x8, 0, 0, increment[:]))
+	_, _ = tls.write(conn, transmute([]u8)h2i_get(1, "/big"))
+	// The server writes until its socket and the client's are full.
+	time.sleep(500 * time.Millisecond)
+
+	view, _ := budget.snapshot(scope)
+	filler, filled := budget.reserve(scope, {bytes = view.limits.bytes - view.used.bytes - H2S_FLIGHT_ROOM})
+	testing.expect_value(t, filled, budget.Scope_Error.None)
+	_, _ = tls.write(conn, transmute([]u8)string(H2I_PING))
+	time.sleep(100 * time.Millisecond)
+	h2s_read_until(&c, proc(c: ^H2S_Client) -> bool {return c.ended}, time.tick_add(time.tick_now(), 30 * time.Second))
+	testing.expect(t, c.ended, "the response ended")
+	testing.expect_value(t, c.body, H2E_BIG)
+	testing.expect(t, !c.goaway && !c.eof, "the connection lives")
+	budget.release(&filler)
+
+	tls.conn_close(conn)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+	async.tls_record_pool_destroy(&pool)
+}

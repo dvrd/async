@@ -2805,6 +2805,7 @@ internal	Stream_TLS.write	field	net.Async_Operation
 internal	Stream_TLS.staging	field	[]u8
 internal	Stream_TLS.staging_class	field	int
 internal	Stream_TLS.staging_lazy	field	bool
+internal	Stream_TLS.staging_standing	field	bool
 internal	Stream_TLS.outgoing	field	[]u8
 internal	Stream_TLS.outgoing_class	field	int
 internal	Stream_TLS.records	field	TLS_Records
@@ -2894,6 +2895,7 @@ internal	TLS_Record_Source.lease	field	budget.Lease
 internal	TLS_Record_Source.held	field	int
 internal	TLS_Record_Source.standing	field	int
 internal	TLS_Record_Source.uncharged	field	int
+internal	TLS_Record_Source.standing_held	field	int
 internal	TLS_Record_Spares	struct	struct #align (64)
 internal	TLS_Record_Spares.records	field	[TLS_SPARE_RECORDS][^]u8
 internal	TLS_Record_Spares.batches	field	[TLS_SPARE_BATCHES][^]u8
@@ -3372,10 +3374,13 @@ internal	h1_exchange_write	proc	proc(x: ^H1_Exchange, data: []u8) -> (int, Error
 internal	h1_failure_cause	proc	proc(error: Error, failure: http.Error, decode: Coding_Decode_Error, refusal: budget.Scope_Error) -> Error
 internal	h1_final_step	proc	proc(c: ^H1_Server) -> (result: Resume_Result, more: bool)
 internal	h1_head_block_give	proc	proc(c: ^H1_Server)
+internal	h1_head_charge	proc	proc(c: ^H1_Server, bytes: int) -> budget.Scope_Error
 internal	h1_head_close	proc	proc(c: ^H1_Server)
 internal	h1_head_commit	proc	proc(c: ^H1_Server, head: http.Response_Head, n: int, close: bool)
 internal	h1_head_deadline	proc	proc(c: ^H1_Server, idle: bool) -> Deadline
 internal	h1_head_encode	proc	proc(c: ^H1_Server, head: http.Response_Head) -> (n: int, close: bool, error: Error)
+internal	h1_head_gauge	proc	proc(c: ^H1_Server)
+internal	h1_head_need	proc	proc(c: ^H1_Server) -> int
 internal	h1_head_not_started	proc	proc(raw: string) -> bool
 internal	h1_head_open	proc	proc(c: ^H1_Server) -> mem.Allocator_Error
 internal	h1_head_step	proc	proc(c: ^H1_Server) -> (result: Resume_Result, more: bool)
@@ -4066,20 +4071,24 @@ internal	task_check	proc	proc(task: ^Task) -> Error
 internal	task_state	alias	rt.task_state
 internal	task_state	target	proc(r: ^Runtime, task: ^Task) -> (Task_State, Error)
 internal	tls_cause	proc	proc(e: TLS_Error) -> Error
-internal	tls_record_charge	proc	proc(source: ^TLS_Record_Source, held: int) -> bool
+internal	tls_record_charge	proc	proc(source: ^TLS_Record_Source, charged: int) -> bool
+internal	tls_record_charged	proc	proc(source: ^TLS_Record_Source) -> int
 internal	tls_record_free	proc	proc(pool: ^TLS_Record_Pool, buffer: [^]u8, size: int)
 internal	tls_record_give	proc	proc(user: rawptr, buffer: [^]u8, size: int)
+internal	tls_record_give_standing	proc	proc(records: TLS_Records, buffer: [^]u8, size: int)
 internal	tls_record_give_uncharged	proc	proc(records: TLS_Records, buffer: [^]u8, size: int)
 internal	tls_record_grant	proc	proc(source: ^TLS_Record_Source, size: int) -> [^]u8
 internal	tls_record_pool_destroy	proc	proc(pool: ^TLS_Record_Pool)
 internal	tls_record_pool_init	proc	proc(pool: ^TLS_Record_Pool, gauge: ^Load_Gauge, workers: int, allocator: mem.Allocator) -> mem.Allocator_Error
 internal	tls_record_pooled	proc	proc(allocator: mem.Allocator) -> bool
 internal	tls_record_shelf	proc	proc(spares: ^TLS_Record_Spares, size: int) -> ([][^]u8, ^int)
+internal	tls_record_shelve	proc	proc(source: ^TLS_Record_Source, buffer: [^]u8, size: int)
 internal	tls_record_source	proc	proc(records: TLS_Records) -> ^TLS_Record_Source
 internal	tls_record_source_init	proc	proc(source: ^TLS_Record_Source, pool: ^TLS_Record_Pool, allocator: mem.Allocator) -> tls_api.Server_Async_Records
 internal	tls_record_spares	proc	proc(pool: ^TLS_Record_Pool) -> ^TLS_Record_Spares
 internal	tls_record_stand	proc	proc(records: TLS_Records, bytes: int) -> bool
 internal	tls_record_take	proc	proc(user: rawptr, size: int) -> [^]u8
+internal	tls_record_take_standing	proc	proc(records: TLS_Records, size: int) -> [^]u8
 internal	tls_record_take_uncharged	proc	proc(records: TLS_Records, size: int) -> [^]u8
 internal	tls_record_unstand	proc	proc(records: TLS_Records)
 internal	unregister	alias	rt.unregister

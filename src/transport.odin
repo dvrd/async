@@ -157,6 +157,9 @@ Stream_TLS :: struct {
 	staging:          []u8,
 	staging_class:    int,
 	staging_lazy:     bool,
+	// The staging held is paid for by the standing charge
+	// (tls_record_take_standing).
+	staging_standing: bool,
 	outgoing:         []u8,
 	outgoing_class:   int,
 	// Where outgoing comes from: a server's pool (accept_tls_begin_records),
@@ -482,6 +485,14 @@ stream_tls_staging_take :: proc(user: rawptr) -> []u8 {
 	s := cast(^Stream)user
 	t := s._tls
 	assert(t.staging == nil, "a lazy Stream's staging is taken once per read")
+
+	// Paid for by the standing charge (tls_record_stand): no charge moves.
+	if buffer := tls_record_take_standing(t.records, TLS_RECORD_BYTES); buffer != nil {
+		t.staging, t.staging_class = buffer[:s._config.staging_bytes], TLS_RECORD_BYTES
+		t.staging_standing = true
+		return t.staging
+	}
+
 	buffer, ok := stream_tls_outgoing_grant(s, TLS_RECORD_BYTES)
 
 	if !ok {
@@ -521,7 +532,10 @@ stream_tls_staging_give :: proc(t: ^Stream_TLS, allocator: mem.Allocator) {
 	t.staging, t.staging_class = nil, 0
 	t.staged_at, t.staged_end = 0, 0
 
-	if t.records.give != nil {
+	if t.staging_standing {
+		t.staging_standing = false
+		tls_record_give_standing(t.records, buffer, class)
+	} else if t.records.give != nil {
 		t.records.give(t.records.user, buffer, class)
 	} else {
 		mem.free_bytes(buffer[:class], allocator)
