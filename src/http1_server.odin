@@ -279,6 +279,11 @@ H1_Server :: struct {
 	// needs nothing of a full scope.
 	_head_block:    [^]u8,
 	_head_lease:    budget.Lease,
+	// How far into the block's input and output regions anything was
+	// written since it was taken (h1_in_mark, h1_out_mark): what its give
+	// back zeroes.
+	_head_in_seen:  int,
+	_head_out_seen: int,
 	_request:       H1_Request,
 	_headers:       []http.Header,
 	// h1_request_allocator's state, under _request_mu: from any thread, so
@@ -906,6 +911,7 @@ h1_head_commit :: proc(c: ^H1_Server, head: http.Response_Head, n: int, close: b
 	c._body_allowed = http.response_body_allowed(head.status, request.method)
 	c._chunked = c._body_allowed && head.content_length < 0 && !legacy
 	c._close_after = close
+	h1_out_mark(c)
 	c._out_at, c._out_used = 0, length
 	c._responded = true
 	h1_transfer_begin(&c._write, c._config.write_timeout)
@@ -931,6 +937,7 @@ h1_respond_abandon :: proc(c: ^H1_Server) -> Error {
 	c._exchange = nil
 	// The view borrows the exchange's chunk.
 	c._view, c._view_at = nil, 0
+	h1_out_mark(c)
 	c._out_at, c._out_used = 0, 0
 
 	return {}
@@ -1056,6 +1063,7 @@ h1_respond_upgrade :: proc(c: ^H1_Server, headers: []http.Header) -> Error {
 	}
 
 	n += h1_continue_settle(c, interim)
+	h1_out_mark(c)
 	c._out_at, c._out_used = 0, n
 	c._responded = true
 	c._phase = .Upgrade
@@ -1316,9 +1324,6 @@ h1_server_config :: proc(config: H1_Server_Config) -> (H1_Server_Config, bool) {
 
 // One step of reading a request head. more: the loop goes on.
 h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
-	// A block taken by this step and given back by it held nothing.
-	taken := c._head_block == nil
-
 	if cause := h1_head_open(c); cause != nil {
 		return h1_server_fail(c, cause), false
 	}
@@ -1397,7 +1402,7 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 		// Nothing of a request yet: the start buffers go back while the
 		// connection waits.
 		if c._used == 0 && c._out_at == c._out_used {
-			h1_head_close(c, !taken)
+			h1_head_close(c)
 		}
 
 		// The idle and head timeouts start when the connection first waits
@@ -1866,6 +1871,7 @@ h1_response_pump :: proc(c: ^H1_Server) -> (progress: bool, error: Error) {
 	for {
 		if c._view == nil && x != nil {
 			if c._out_at == c._out_used {
+				h1_out_mark(c)
 				c._out_at, c._out_used = 0, 0
 			}
 
@@ -1937,6 +1943,7 @@ h1_response_pump :: proc(c: ^H1_Server) -> (progress: bool, error: Error) {
 			c._view, c._view_at = nil, 0
 			_ = exchange_release_body(x)
 			if c._chunked {
+				h1_out_mark(c)
 				c._out_at, c._out_used = 0, copy(c._out, v1.CRLF)
 			}
 		}
@@ -2076,6 +2083,8 @@ h1_request_end :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 		return h1_server_close(c), false
 	}
 
+	h1_in_mark(c)
+
 	if c._at < c._used {
 		// A chunked body reads the head buffer to its end before the Stream.
 		assert(c._staged_at == c._staged_used)
@@ -2155,6 +2164,7 @@ h1_request_release :: proc(c: ^H1_Server) {
 	c._view, c._view_at = nil, 0
 	c._write = {}
 	c._deadline, c._watch_off = {}, false
+	h1_out_mark(c)
 	c._out_at, c._out_used = 0, 0
 }
 
@@ -2164,6 +2174,7 @@ h1_answer :: proc(c: ^H1_Server, status: http.HTTP_Status, error: Error, failure
 	h1_server_record(c, error, failure)
 	if c._responded {
 		c._phase = .Answer
+		h1_out_mark(c)
 		c._out_at, c._out_used = 0, 0
 		return
 	}
@@ -2183,6 +2194,7 @@ h1_answer :: proc(c: ^H1_Server, status: http.HTTP_Status, error: Error, failure
 	}
 
 	n += h1_continue_settle(c, interim)
+	h1_out_mark(c)
 	c._out_at, c._out_used = 0, n
 	c._responded = true
 	c._phase = .Answer
@@ -2416,7 +2428,9 @@ h1_server_free :: proc(c: ^H1_Server) {
 		h1_buffer_drop(c, &c._out)
 	}
 
-	h1_head_block_give(c, true)
+	h1_in_mark(c)
+	h1_out_mark(c)
+	h1_head_block_give(c)
 	budget.release(&c._head_lease)
 	c._input, c._staging, c._out, c._prefetched = nil, nil, nil, nil
 	budget.arena_destroy(&c._arena)
@@ -2614,6 +2628,10 @@ h1_buffer_resize :: proc(
 	}
 
 	copy(next, buffer[:keep])
+	if buffer == &c._input {
+		h1_in_mark(c)
+	}
+
 	h1_buffer_drop(c, buffer)
 	buffer^ = next
 
@@ -2659,27 +2677,45 @@ h1_head_open :: proc(c: ^H1_Server) -> mem.Allocator_Error {
 	return nil
 }
 
-// Between requests, with nothing unread and nothing to write: the start
-// buffers go back, and their block to the pool, zeroed when it was written
-// (a request's octets or a response's). A buffer that grew past its start
-// size is freed.
-h1_head_close :: proc(c: ^H1_Server, written: bool) {
+// When the connection is about to wait with nothing unread and nothing to
+// write: the start buffers go back, and their block to the pool, with what
+// was written of it zeroed (a request's octets, a response's). A buffer that
+// grew past its start size is freed.
+h1_head_close :: proc(c: ^H1_Server) {
 	assert(c._at == c._used && c._out_at == c._out_used && c._staging == nil)
+	h1_in_mark(c)
+	h1_out_mark(c)
 	h1_buffer_drop(c, &c._input)
 	h1_buffer_drop(c, &c._out)
 	c._at, c._used, c._out_at, c._out_used = 0, 0, 0, 0
-	h1_head_block_give(c, written)
+	h1_head_block_give(c)
 }
 
-h1_head_block_give :: proc(c: ^H1_Server, written: bool) {
+// Records how far the input region of the block holds octets, before
+// c._used goes back.
+h1_in_mark :: proc(c: ^H1_Server) {
+	if h1_in_head_block(c, c._input) {
+		c._head_in_seen = max(c._head_in_seen, c._used)
+	}
+}
+
+// Records how far the output region of the block holds octets, before
+// c._out_used goes back.
+h1_out_mark :: proc(c: ^H1_Server) {
+	if h1_in_head_block(c, c._out) {
+		c._head_out_seen = max(c._head_out_seen, c._out_used)
+	}
+}
+
+// Gives the block back with what was written of it zeroed.
+h1_head_block_give :: proc(c: ^H1_Server) {
 	if c._head_block == nil {
 		return
 	}
 
-	if written {
-		mem.zero_explicit(c._head_block, REQUEST_BLOCK_BYTES)
-	}
-
+	mem.zero_explicit(c._head_block, c._head_in_seen)
+	mem.zero_explicit(c._head_block[H1_HEAD_START_BYTES:], c._head_out_seen)
+	c._head_in_seen, c._head_out_seen = 0, 0
 	budget.block_give(c._blocks, c._head_block)
 	c._head_block = nil
 }
@@ -2703,19 +2739,16 @@ h1_staging_open :: proc(c: ^H1_Server) -> Error {
 	return h1_body_fail(c, failure, .Service_Unavailable, cause)
 }
 
-// Between requests: with nothing of the next request read and the response
-// written, gives the start buffers back (h1_head_close). Otherwise returns
-// a head buffer that grew to its start region when what it holds of the
-// next request fits, and the response head buffer to its own. A shrink
-// that finds no block keeps the larger buffer, which serves as well.
+// Between requests: returns a head buffer that grew to its start region
+// of the block when what it holds of the next request fits, keeping those
+// octets, and the response head buffer to its own. The block stays for the
+// next request: the connection gives it back only when it is about to wait
+// for one (h1_head_step), so a request already buffered, or one that
+// arrives before the next read, takes no block. A shrink that finds no
+// block keeps the larger buffer, which serves as well.
 h1_buffers_shrink :: proc(c: ^H1_Server) {
 	assert(c._at == 0)
 	assert(c._staging == nil)
-
-	if c._used == 0 && c._out_at == c._out_used {
-		h1_head_close(c, true)
-		return
-	}
 
 	start := min(H1_HEAD_START_BYTES, c._config.max_head_bytes)
 
