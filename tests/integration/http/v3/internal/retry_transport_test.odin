@@ -832,3 +832,116 @@ h3_short_original_destination_is_dropped_without_state :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// Forwards a client's datagrams to a server until the server's first flight
+// after its Retry, then hears the server alone: what it sends after is
+// sent on its own timers.
+Flight_Relay :: struct {
+	socket:         net.UDP_Socket,
+	server, client: net.Endpoint,
+	stop, cut:      bool,
+	cut_at:         time.Tick,
+	// The latest server datagram after the cut, from the cut.
+	resent_after:   time.Duration,
+}
+
+flight_relay_run :: proc(r: ^Flight_Relay) {
+	for !sync.atomic_load(&r.stop) {
+		buf: [4096]u8
+		n, from, e := net.recv_udp(r.socket, buf[:])
+
+		if e != nil || n == 0 {
+			continue
+		}
+
+		view, _, de := quic.packet_decode_v1(buf[:n], CLIENT_CID)
+
+		if from == r.server {
+			if !r.cut {
+				if de == .None && view.kind != .Retry {
+					r.cut = true
+					r.cut_at = time.tick_now()
+				}
+
+				_, _ = net.send_udp(r.socket, buf[:n], r.client)
+			} else {
+				sync.atomic_store(&r.resent_after, time.tick_since(r.cut_at))
+			}
+		} else if !r.cut {
+			r.client = from
+			_, _ = net.send_udp(r.socket, buf[:n], r.server)
+		}
+	}
+}
+
+// A handshake whose address a Retry proved sends its flight again when its
+// client says nothing (live_send's flight_pto, 1 s at first), though the
+// listener passes it by: the resend is one of its due times. Without it the
+// handshake waited for its idle timer.
+@(test)
+h3_passed_over_handshake_resends_its_flight :: proc(t: ^testing.T) {
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	tokens: quic.Retry_Tokens
+	retry_test_tokens(&tokens)
+	defer quic.retry_tokens_destroy(&tokens)
+	server := new(Retry_Server)
+	defer free(server)
+	server.listener.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = store,
+		retry                = &tokens,
+	}
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	worker := thread.create_and_start_with_poly_data(server, proc(s: ^Retry_Server) {
+		for !sync.atomic_load(&s.stop) {
+			listener_step(&s.listener)
+			thread.yield()
+		}
+	})
+	defer thread.destroy(worker)
+	defer {
+		sync.atomic_store(&server.stop, true)
+		thread.join(worker)
+	}
+
+	relay: Flight_Relay
+	socket, se := net.make_unbound_udp_socket(.IP4)
+	assert(se == nil)
+	assert(net.bind(socket, {net.IP4_Loopback, 0}) == .None)
+	assert(net.set_option(socket, .Receive_Timeout, 10 * time.Millisecond) == nil)
+	defer net.close(socket)
+	relay.socket = socket
+	relay.server = {net.IP4_Loopback, port}
+	through, _ := net.bound_endpoint(socket)
+	relay_worker := thread.create_and_start_with_poly_data(&relay, flight_relay_run)
+	defer thread.destroy(relay_worker)
+	defer {
+		sync.atomic_store(&relay.stop, true)
+		thread.join(relay_worker)
+	}
+
+	roots: tls.Cert_Pool
+	if added, roots_error := tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	defer tls.cert_pool_destroy(&roots)
+	pool: Pool
+	defer pool_close(&pool)
+	// The exchange cannot finish: the client is cut off after the flight.
+	_ = pool_exchange_request(
+		&pool,
+		through,
+		"synthetic.invalid",
+		{method = "GET", target = "/", authority = "synthetic.invalid"},
+		roots.roots[:roots.count],
+		time.time_add(time.now(), 2500 * time.Millisecond),
+	)
+
+	testing.expect(t, relay.cut, "the server sent a flight after its Retry")
+	resent := sync.atomic_load(&relay.resent_after)
+	testing.expectf(t, resent >= 900 * time.Millisecond, "the last datagram after the cut came %v after it", resent)
+}

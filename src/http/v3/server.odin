@@ -4172,11 +4172,14 @@ listener_release_reservation :: proc(s: ^Server, reserved: bool) {
 	}
 }
 
-// Sends what each connection has. An established connection that took a
-// datagram waits for the turn's last step (complete: the socket is empty, or
-// the turn ends), so one ACK covers every packet the turn took in for it, where
-// a send per datagram would acknowledge each alone. A connection still in its
-// handshake is served on every step, and any whose timer is due.
+// Sends what each connection of the ready set has. An established
+// connection that took a datagram waits for the turn's last step (complete:
+// the socket is empty, or the turn ends), so one ACK covers every packet the
+// turn took in for it, where a send per datagram would acknowledge each
+// alone. A connection still in its handshake is served on every step while
+// it is in the set, and any whose timer is due. One with nothing to do
+// until its due time leaves the set (live_service_skips), a handshake
+// included, and comes back with a datagram, a mark or that time.
 server_service :: proc(l: ^quic.Listener, complete: bool) {
 	context.allocator = l.allocator
 	s := cast(^Server)l
