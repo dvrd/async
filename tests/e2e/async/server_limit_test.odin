@@ -149,6 +149,11 @@ USL_Burst_Client :: struct {
 	shaken: tls.Error,
 }
 
+// The held newcomer's handshake timeout, in handshakes as usl_tls_cost
+// measured one, and its ceiling.
+USL_NEWCOMER_COSTS :: 20
+USL_NEWCOMER_TIMEOUT_MAX :: 20 * time.Second
+
 // How long a client of the burst waits for its handshake and answer: a hang
 // guard. The last client waits in the listen queue for every handshake ahead
 // of it, CAP at a time: the whole burst took up to 47 s with ten sanitized
@@ -244,29 +249,67 @@ server_evicts_silent_handshakes_holding_the_cap_for_a_held_newcomer :: proc(t: ^
 	us_end(t, app)
 }
 
+// What a TLS handshake and a GET cost on this host now: one, through a
+// server of its own with no cap reached. Zero when that server did not start
+// or did not serve.
+usl_tls_cost :: proc(t: ^testing.T, roots: ^async.Cert_Pool) -> time.Duration {
+	allocator := runtime.heap_allocator()
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, allocator)
+	defer free(app, allocator)
+	cost: time.Duration
+
+	if us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1}}) {
+		began := time.tick_now()
+		served, _ := usl_tls_get(usl_dial(app.port), roots, USL_BURST_GUARD)
+
+		if served {
+			cost = time.tick_since(began)
+		}
+	}
+
+	us_stop(t, app)
+	us_end(t, app)
+
+	return cost
+}
+
 // A cap filled by clients that sent a complete TLS record and then stalled,
 // which eviction never chooses, holds the accept until the handshake timeout
 // ends them: the newcomer is served no sooner than that timeout, counted from
 // before the stalled clients dialed, and soon after it, not refused.
+//
+// The newcomer's own handshake has the same timeout, from its admission, so
+// the timeout is set well above what a handshake costs on the host at the
+// time (usl_tls_cost): a fixed 500 ms was outrun by the server's RSA
+// signature under the address sanitizer on a loaded host, and the newcomer
+// was ended mid-handshake (handshake Connection_Closed, nil or Unknown,
+// depending on where the deadline fell).
 @(test)
 server_serves_a_held_newcomer_once_stalled_handshakes_time_out :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 3 * USL_NEWCOMER_TIMEOUT_MAX)
 	CAP :: 4
-	TIMEOUT :: 500 * time.Millisecond
+	roots := usl_roots()
+	defer usl_roots_destroy(roots)
+	cost := usl_tls_cost(t, roots)
+	if !testing.expect(t, cost > 0, "a handshake was measured") {
+		return
+	}
+
+	timeout := clamp(USL_NEWCOMER_COSTS * cost, 500 * time.Millisecond, USL_NEWCOMER_TIMEOUT_MAX)
 	allocator := runtime.heap_allocator()
 	r: async.Runtime
 	us_runtime(&r)
 	app := new(US_App, allocator)
 	defer free(app, allocator)
 	accept := us_tls(app)
-	accept.handshake_timeout = TIMEOUT
+	accept.handshake_timeout = timeout
 	if !us_start(t, app, &r, {tls = accept, protocols = {.HTTP1}, max_handshakes = CAP}) {
 		us_stop(t, app)
 		us_end(t, app)
 		return
 	}
-	roots := usl_roots()
-	defer usl_roots_destroy(roots)
 	// One complete handshake record holding the start of a ClientHello that
 	// announces 256 bytes: the server waits for the rest.
 	stall := []u8{0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x00, 0x01, 0x00}
@@ -280,16 +323,17 @@ server_serves_a_held_newcomer_once_stalled_handshakes_time_out :: proc(t: ^testi
 	defer for c in stalled {
 		e2e_close_tcp(c)
 	}
-	served, shaken := usl_tls_get(usl_dial(app.port), roots, 20 * time.Second)
+	served, shaken := usl_tls_get(usl_dial(app.port), roots, 2 * USL_NEWCOMER_TIMEOUT_MAX)
 	took := time.tick_since(started)
 	testing.expectf(t, served, "the newcomer was served (handshake %v)", shaken)
 	// Each stalled handshake was accepted after started, so its timeout ends
-	// after started + TIMEOUT: a newcomer served sooner bypassed the cap.
-	testing.expectf(t, took >= TIMEOUT, "served after %v, before the stalled handshakes timed out", took)
-	// The timeout, the wake its freed slot sends, and a loaded host's margin.
-	bound := TIMEOUT + async.SERVER_ACCEPT_RETRY + 3 * time.Second
+	// after started + timeout: a newcomer served sooner bypassed the cap.
+	testing.expectf(t, took >= timeout, "served after %v, before the stalled handshakes timed out", took)
+	// The timeout, the wake its freed slot sends, the newcomer's own
+	// handshake and a loaded host's margin.
+	bound := timeout + async.SERVER_ACCEPT_RETRY + 10 * cost + 3 * time.Second
 	testing.expectf(t, took < bound, "served after %v; bound %v", took, bound)
-	log.infof("a newcomer past %d stalled handshakes (timeout %v) was served after %v", CAP, TIMEOUT, took)
+	log.infof("a newcomer past %d stalled handshakes (timeout %v, a handshake %v) was served after %v", CAP, timeout, cost, took)
 	us_stop(t, app)
 	us_end(t, app)
 }
