@@ -251,9 +251,18 @@ loss_delay :: proc(m: ^Recovery) -> i64 {
 }
 
 retire_packet :: proc(m: ^Recovery, space, index: int) -> Recovery_Packet {
+	assert(m.packets[space][index].active)
+	packet_order_remove(m, space, index)
+
+	return retire_held(m, space, index)
+}
+
+// retire_packet for a caller that retires several packets of a space and
+// then takes them out of its order in one pass (packet_order_compact): until
+// then the order still names them.
+retire_held :: proc(m: ^Recovery, space, index: int) -> Recovery_Packet {
 	p := &m.packets[space][index]
 	assert(p.active)
-	packet_order_remove(m, space, index)
 	copy := p^
 
 	if p.stream_slot >= 0 {
@@ -304,8 +313,27 @@ packet_order_remove :: proc(m: ^Recovery, space, slot: int) {
 	n := m.order_n[space]
 	k := packet_order_search(m, space, 0, m.packets[space][slot].number)
 	assert(k < n && int(m.order_slot[space][k]) == slot, "a packet held is not in the order")
+	ack_step(n - 1 - k)
 	copy(m.order_slot[space][k:n - 1], m.order_slot[space][k + 1:n])
 	m.order_n[space] = n - 1
+}
+
+// Takes the packets retire_held retired out of a space's order, from entry
+// from on, which is below every one of them: a step per entry.
+packet_order_compact :: proc(m: ^Recovery, space, from: int) {
+	kept := from
+
+	for k in from ..< m.order_n[space] {
+		ack_step()
+		slot := m.order_slot[space][k]
+
+		if m.packets[space][slot].active {
+			m.order_slot[space][kept] = slot
+			kept += 1
+		}
+	}
+
+	m.order_n[space] = kept
 }
 
 // The number of the packet at entry k of a space's order.
@@ -495,6 +523,8 @@ detect_lost :: proc(
 	lost_before := now - delay
 	lost: [K_MAX_PACKETS_PER_SPACE]u8
 	count := 0
+	// The order entry of the first packet lost.
+	from := 0
 
 	// The packets up to the largest acknowledged, in send order: retired
 	// after the walk, so lost holds them in that order (note_persistent).
@@ -513,6 +543,7 @@ detect_lost :: proc(
 		by_time := p.sent_at <= lost_before
 
 		if by_pn || by_time {
+			from = k if count == 0 else from
 			lost[count] = u8(i)
 			count += 1
 			continue
@@ -528,10 +559,14 @@ detect_lost :: proc(
 
 	copies: [K_MAX_PACKETS_PER_SPACE]Recovery_Packet
 	for i in 0 ..< count {
-		copies[i] = retire_packet(m, space, int(lost[i]))
+		copies[i] = retire_held(m, space, int(lost[i]))
 		if lost_out != nil {
 			lost_out[i] = copies[i].number
 		}
+	}
+
+	if count > 0 {
+		packet_order_compact(m, space, from)
 	}
 
 	on_packets_lost_cc(m, now, copies[:count])
@@ -655,8 +690,14 @@ recovery_acknowledge_ranges :: proc(
 		acked_n += 1
 	}
 
-	for i in 0 ..< acked_n {
-		acked[i] = retire_packet(m, si, int(slots[i]))
+	if acked_n > 0 {
+		from := packet_order_search(m, si, 0, m.packets[si][slots[0]].number)
+
+		for i in 0 ..< acked_n {
+			acked[i] = retire_held(m, si, int(slots[i]))
+		}
+
+		packet_order_compact(m, si, from)
 	}
 
 	when ODIN_TEST {
@@ -744,6 +785,7 @@ note_acked_after :: proc(m: ^Recovery, space: int, acked: []Recovery_Packet) {
 
 		ack_step()
 		for acked[j].number < number {
+			ack_step()
 			j += 1
 		}
 
