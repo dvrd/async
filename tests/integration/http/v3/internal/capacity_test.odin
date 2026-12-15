@@ -791,19 +791,54 @@ Scale_Server :: struct {
 	measure:    bool,
 	max_visits: int,
 	steps:      int,
-	// The most connections one listener_step serviced (Server.visits).
+	// The most connections one service pass serviced (Server.visits), and
+	// the most it serviced past what called for them: the connections queued
+	// in the ready set (a datagram, a mark, one that stays in the set) and
+	// those whose due time had come. The first depends on timing: a
+	// listener whose thread runs late finds more due timers at once (an idle
+	// connection's probe of what its silent client never acknowledged). The
+	// second is zero unless a pass walks connections nothing named.
 	max_serviced: int,
+	max_uncalled: int,
+}
+
+// The listener's service hook, measured. Due times are read before the pass
+// and judged by the clock after it, so a connection the pass found due counts
+// as called for.
+scale_server_service :: proc(l: ^quic.Listener, complete: bool) {
+	s := cast(^Scale_Server)l
+
+	if !sync.atomic_load(&s.measure) {
+		server_service(l, complete)
+		return
+	}
+
+	queued := len(s.listener.ready)
+	due := make([]i64, len(s.listener.due), runtime.heap_allocator())
+	defer delete(due, runtime.heap_allocator())
+	for entry, i in s.listener.due do due[i] = entry.at
+	before := s.listener.visits
+	server_service(l, complete)
+	serviced := int(s.listener.visits - before)
+	now := transport_now_us()
+	called := queued
+
+	for at in due {
+		if at <= now do called += 1
+	}
+
+	sync.atomic_store(&s.max_serviced, max(sync.atomic_load(&s.max_serviced), serviced))
+	sync.atomic_store(&s.max_uncalled, max(sync.atomic_load(&s.max_uncalled), serviced - called))
 }
 
 scale_server_worker :: proc(s: ^Scale_Server) {
+	s.listener.hooks.service = scale_server_service
+
 	for !sync.atomic_load(&s.stop) {
 		quic.listener_table_visits = 0
-		serviced := s.listener.visits
 		listener_step(&s.listener)
-		serviced = s.listener.visits - serviced
 
 		if sync.atomic_load(&s.measure) {
-			sync.atomic_store(&s.max_serviced, max(sync.atomic_load(&s.max_serviced), int(serviced)))
 			sync.atomic_store(&s.max_visits, max(sync.atomic_load(&s.max_visits), quic.listener_table_visits))
 			sync.atomic_add(&s.steps, 1)
 		}
@@ -987,6 +1022,7 @@ h3_turn_does_not_walk_the_table :: proc(t: ^testing.T) {
 	sync.atomic_store(&server.measure, false)
 	visits := sync.atomic_load(&server.max_visits)
 	serviced := sync.atomic_load(&server.max_serviced)
+	uncalled := sync.atomic_load(&server.max_uncalled)
 	ln := &server.listener.ln
 	log.infof(
 		"the index holds %d keys for %d connections: %d records of %d bytes in %d bytes of pages, %d entries of %d bytes; the table and schedule %d bytes over %d slots",
@@ -1000,12 +1036,12 @@ h3_turn_does_not_walk_the_table :: proc(t: ^testing.T) {
 		listener_table_bytes(&server.listener),
 		ln.table_size,
 	)
-	log.infof("the busiest of %d turns visited %d table slots and serviced %d connections, with %d held", sync.atomic_load(&server.steps), visits, serviced, quic.listener_occupied(ln))
+	log.infof("the busiest of %d steps visited %d table slots; the busiest pass serviced %d connections, at most %d past what called for them, with %d held", sync.atomic_load(&server.steps), visits, serviced, uncalled, quic.listener_occupied(ln))
 
 	testing.expect_value(t, visits, 0)
-	// The connection that asks, and now and then one whose timer came due:
-	// neither the idle connections nor the handshakes under way.
-	testing.expectf(t, serviced <= IDLE_TEST_CONNECTIONS / 2, "a turn serviced %d connections", serviced)
+	// The connection that asks, and those whose timers came due: neither
+	// the other idle connections nor the handshakes under way.
+	testing.expectf(t, uncalled <= 0, "a pass serviced %d connections nothing called for", uncalled)
 }
 
 // A request's deadline wakes the listener at the same time whatever the
