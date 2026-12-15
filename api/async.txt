@@ -882,6 +882,7 @@ stable	WS_Session_Config	struct	struct
 stable	WS_Session_Config.max_frame_bytes	field	int
 stable	WS_Session_Config.max_message_bytes	field	int
 stable	WS_Session_Config.max_output_bytes	field	int
+stable	WS_Session_Config.max_output_messages	field	int
 stable	WS_Session_Config.max_fragments	field	int
 stable	WS_Session_Config.idle_timeout	field	time.Duration
 stable	WS_Session_Config.frame_timeout	field	time.Duration
@@ -2989,6 +2990,7 @@ internal	WS_DEFAULT_IDLE_TIMEOUT	const	type_of(time.Second)
 internal	WS_DEFAULT_MESSAGE_BYTES	const	type_of(mem.Megabyte)
 internal	WS_DEFAULT_MESSAGE_TIMEOUT	const	type_of(time.Second)
 internal	WS_DEFAULT_OUTPUT_BYTES	alias	WS_DEFAULT_MESSAGE_BYTES
+internal	WS_DEFAULT_OUTPUT_MESSAGES	const	untyped integer
 internal	WS_DEFAULT_WRITE_TIMEOUT	const	type_of(time.Second)
 internal	WS_Dial_Phase	enum	enum u8
 internal	WS_Dial_Phase.Dialing	member	-
@@ -3010,6 +3012,7 @@ internal	WS_H3_CANCEL	const	untyped integer
 internal	WS_H3_CLIENT_OPS	const	WS_Ops
 internal	WS_H3_SERVER_OPS	const	WS_Ops
 internal	WS_MAX_MESSAGE_BYTES	const	type_of(mem.Megabyte)
+internal	WS_MAX_OUTPUT_MESSAGES	const	untyped integer
 internal	WS_MAX_TIMEOUT	const	type_of(time.Hour)
 internal	WS_Opcode	alias	websocket_api.Opcode
 internal	WS_Opcode	target	enum u8

@@ -327,6 +327,8 @@ Server :: struct {
 	_blocks:      Block_Pools,
 	// The HTTP/3 listener's counting allocator. A connection keeps its own.
 	_load:        Load_Source,
+	// The websocket sessions' counting allocator (ws_accept), over allocator.
+	_ws_load:     Load_Source,
 	_accepted:    bool,
 	_retry:       Deadline,
 	// server_shutdown, from any thread: the deadline, then the flag.
@@ -510,6 +512,7 @@ server_begin :: proc(
 		_coding    = { max_encoders = max(settings.max_encoders, 0) },
 	}
 
+	s._ws_load = { gauge = &s._gauge, backing = settings.allocator }
 	s._alpn, s._alpn_count = server_alpn(settings.protocols)
 	s._connections = make([dynamic]^Server_Connection, settings.allocator)
 	workers := rt.worker_count(r)
@@ -1629,6 +1632,10 @@ response_trailers :: proc(w: ^Server_Response, trailers: []HTTP_Header) -> Error
 // .Done at once.
 // .Pending (HTTP/2): the tunnel's head could not be queued yet; call again
 // from the handler's next run.
+//
+// A zero config.allocator is Server_Config.allocator, counted on the
+// server's memory_limit gauge: the session's buffers and the messages it
+// queues are the server's memory, not the handler's heap.
 ws_accept :: proc(
 	r: ^Server_Request,
 	w: ^Server_Response,
@@ -1651,19 +1658,25 @@ ws_accept :: proc(
 		return request_failure(r) if request_reset(r) else .Handle_Closed
 	}
 
+	session := config
+
+	if session.allocator.procedure == nil && r._server != nil {
+		session.allocator = load_allocator(&r._server._ws_load)
+	}
+
 	refusal: WS_Refusal
 	error: Error
 	switch via in r._via {
 	case Server_H1:
-		refusal, error = ws_accept_h1(via.connection, via.request, policy, out, config)
+		refusal, error = ws_accept_h1(via.connection, via.request, policy, out, session)
 		if error == nil && refusal.status == 0 {
 			r._ws = out
 			out._end_copy = &r._ws_end
 		}
 	case Server_H2:
-		refusal, error = ws_accept_h2(via.server, via.request, policy, out, config)
+		refusal, error = ws_accept_h2(via.server, via.request, policy, out, session)
 	case Server_H3:
-		refusal, error = ws_accept_h3(via.listener, via.request, policy, out, config)
+		refusal, error = ws_accept_h3(via.listener, via.request, policy, out, session)
 	case:
 		return .Not_Initialized
 	}

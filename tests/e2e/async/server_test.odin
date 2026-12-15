@@ -108,6 +108,8 @@ US_App :: struct {
 	ws_closed:   [async.Protocol]int,
 	ws_resets:   [async.Protocol]int,
 	ws_refused:  int,
+	// The open websocket session, per protocol, while its handler holds it.
+	ws_session:  [async.Protocol]^async.WS_Session,
 	// What response_trailers returned for /trailers, per protocol.
 	trailer_error: [async.Protocol]async.Error,
 	// What ws_accept returned for a config without on_message, per protocol.
@@ -444,6 +446,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 				if async.request_reset(r) {
 					intrinsics.atomic_add(&app.ws_resets[protocol], 1)
 				}
+				intrinsics.atomic_store(&app.ws_session[protocol], nil)
 				async.ws_session_destroy(&q.session)
 			}
 			us_release(r, q)
@@ -547,6 +550,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		case nil:
 			q.ws = true
 			q.answered = true
+			intrinsics.atomic_store(&app.ws_session[protocol], &q.session)
 		case .Pending:
 		case .Policy_Refused:
 			intrinsics.atomic_add(&app.ws_refused, 1)
@@ -1771,6 +1775,96 @@ server_shutdown_closes_open_websocket_sessions :: proc(t: ^testing.T) {
 	h3e_pool_destroy(t, pool)
 	async.cert_pool_destroy(roots)
 	us_end(t, app)
+}
+
+// Whether p lies in a block tracking holds.
+us_tracked :: proc(tracking: ^mem.Tracking_Allocator, p: rawptr) -> bool {
+	sync.mutex_lock(&tracking.mutex)
+	defer sync.mutex_unlock(&tracking.mutex)
+	for _, entry in tracking.allocation_map {
+		if uintptr(entry.memory) <= uintptr(p) && uintptr(p) < uintptr(entry.memory) + uintptr(entry.size) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// A server session's buffers and queued messages are the server's memory: a
+// zero WS_Session_Config.allocator is Server_Config.allocator, counted on the
+// memory_limit gauge, over HTTP/1.1, HTTP/2 and HTTP/3. They came from the
+// handler's heap, which no server limit saw.
+@(test)
+server_websocket_sessions_allocate_from_the_server :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	tracking: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracking, runtime.heap_allocator(), runtime.heap_allocator())
+	defer mem.tracking_allocator_destroy(&tracking)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	config := async.Server_Config {
+		tls       = us_tls(app),
+		protocols = {.HTTP1, .HTTP2, .HTTP3},
+		websocket = true,
+		allocator = mem.tracking_allocator(&tracking),
+	}
+	if !us_start_shared(t, app, &r, config) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	roots := new(async.Cert_Pool, runtime.heap_allocator())
+	defer free(roots, runtime.heap_allocator())
+	if added, roots_error := async.cert_pool_parse(roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	pool := new(async.H3_Pool, runtime.heap_allocator())
+	defer free(pool, runtime.heap_allocator())
+	assert(async.h3_pool_init(pool, {}) == nil)
+	clients := new([async.Protocol]USW_Client, runtime.heap_allocator())
+	defer free(clients, runtime.heap_allocator())
+	for &c, p in clients {
+		c.protocol, c.port, c.roots, c.pool, c.path, c.hold = p, app.port, roots, pool, "/ws", true
+		usw_start(&c, &r)
+	}
+	start := time.tick_now()
+	open := false
+	for !open && time.tick_since(start) < 15 * time.Second {
+		open = true
+		for &c in clients {
+			open = open && intrinsics.atomic_load(&c.echoed)
+		}
+		time.sleep(time.Millisecond)
+	}
+	for &c, p in clients {
+		if !testing.expectf(t, intrinsics.atomic_load(&c.echoed), "%v: the session is open", p) {
+			continue
+		}
+		session := intrinsics.atomic_load(&app.ws_session[p])
+		if !testing.expectf(t, session != nil, "%v: the handler holds its session", p) {
+			continue
+		}
+		testing.expectf(t, us_tracked(&tracking, raw_data(session._in)), "%v: the input buffer is the server's", p)
+		testing.expectf(t, us_tracked(&tracking, raw_data(session._wire)), "%v: the frame buffer is the server's", p)
+		testing.expectf(t, us_tracked(&tracking, raw_data(session._outputs)), "%v: the output queue is the server's", p)
+	}
+
+	async.server_shutdown(&app.server, {})
+	retired := sync.sema_wait_with_timeout(&app.done, UC_GUARD)
+	testing.expect(t, retired, "the server retired after a shutdown with a zero deadline")
+	if !retired {
+		_ = async.cancel(&r, &app.task)
+		_ = sync.sema_wait_with_timeout(&app.done, 10 * time.Second)
+	}
+	for &c in clients {
+		usw_wait(t, &c)
+	}
+	h3e_pool_destroy(t, pool)
+	async.cert_pool_destroy(roots)
+	us_end(t, app)
+	us_expect_no_leaks(t, &tracking)
 }
 
 // /big's body where curl gives up once the head announced it: anything over

@@ -172,6 +172,7 @@ ws_config_defaults_and_bounds :: proc(t: ^testing.T) {
 	testing.expect_value(t, config.max_frame_bytes, WS_DEFAULT_FRAME_BYTES)
 	testing.expect_value(t, config.max_message_bytes, WS_DEFAULT_MESSAGE_BYTES)
 	testing.expect_value(t, config.max_output_bytes, WS_DEFAULT_MESSAGE_BYTES)
+	testing.expect_value(t, config.max_output_messages, WS_DEFAULT_OUTPUT_MESSAGES)
 	testing.expect_value(t, config.max_fragments, 1024)
 	testing.expect_value(t, config.idle_timeout, 60 * time.Second)
 	testing.expect_value(t, config.frame_timeout, 5 * time.Second)
@@ -185,6 +186,8 @@ ws_config_defaults_and_bounds :: proc(t: ^testing.T) {
 			{max_frame_bytes = WS_MAX_MESSAGE_BYTES + 1},
 			{max_message_bytes = -1},
 			{max_output_bytes = WS_MAX_MESSAGE_BYTES + 1},
+			{max_output_messages = -1},
+			{max_output_messages = WS_MAX_OUTPUT_MESSAGES + 1},
 			{max_message_bytes = 16, max_fragments = 65537},
 			{max_fragments = WS_DEFAULT_MESSAGE_BYTES + 1},
 			{max_message_bytes = 16 * 1024 * 1024, max_fragments = 16 * 1024 * 1024 + 1},
@@ -871,9 +874,65 @@ ws_on_writable_send_outside_a_step_joins_the_running_pump :: proc(t: ^testing.T)
 	testing.expect(t, ok && header.opcode == .Text && header.fin && string(payload) == "second", "the second message, whole")
 	_, _, ok = ws_memory_next(&m)
 	testing.expect(t, !ok, "nothing follows the second message")
-	testing.expect_value(t, len(s._outputs), 0)
+	testing.expect_value(t, s._output_count, 0)
 	testing.expect_value(t, s._queued, 0)
 	testing.expect_value(t, s._stats.messages_out, 2)
+}
+
+// Empty messages cost no queued byte, so max_output_bytes alone let a sender
+// grow the queue without bound while the tunnel took nothing (an echo handler
+// answering a flood of empty frames). max_output_messages bounds its entries:
+// past it the send is .Pending, as for a full byte queue, and on_writable
+// fires once one was written. The queue is a ring: it keeps the order across
+// its wrap and writes every message once.
+@(test)
+ws_output_queue_bounds_its_messages :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	events := ws_memory_events(&m)
+	events.on_writable = proc(s: ^WS_Session, user: rawptr) {
+		m := cast(^WS_Memory)user
+		m.writable += 1
+	}
+	ws_memory_session(t, &s, &r, &m, .Server, {max_output_messages = 3, events = events})
+	defer ws_session_destroy(&s)
+	testing.expect_value(t, len(s._outputs), 3)
+
+	m.blocked = true
+	for _ in 0 ..< 3 {
+		testing.expect_value(t, ws_session_message_send(&s, .Text, nil), nil)
+	}
+	testing.expect_value(t, ws_session_message_send(&s, .Text, nil), .Pending)
+	testing.expect_value(t, ws_session_message_send(&s, .Binary, []u8{1}), .Pending)
+	testing.expect_value(t, s._output_count, 3)
+	testing.expect_value(t, s._queued, 0)
+
+	// The tunnel takes the first two empty frames (2 bytes each): room for
+	// two more, which wrap around the ring's end.
+	m.blocked = false
+	m.write_budget = 2 * 2
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	testing.expect_value(t, m.writable, 1)
+	testing.expect_value(t, s._output_count, 1)
+	testing.expect_value(t, ws_session_message_send(&s, .Text, transmute([]u8)string("a")), nil)
+	testing.expect_value(t, ws_session_message_send(&s, .Text, transmute([]u8)string("b")), nil)
+	testing.expect_value(t, ws_session_message_send(&s, .Text, nil), .Pending)
+
+	m.write_budget = 0
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	want := [?]string{"", "", "", "a", "b"}
+	for text, i in want {
+		header, payload, ok := ws_memory_next(&m)
+		testing.expectf(t, ok && header.opcode == .Text && header.fin && string(payload) == text, "message %d is %q: %q", i, text, string(payload))
+	}
+	_, _, ok := ws_memory_next(&m)
+	testing.expect(t, !ok, "nothing follows")
+	testing.expect_value(t, s._output_count, 0)
+	testing.expect_value(t, s._stats.messages_out, 5)
 }
 
 // The same with a close from on_writable: a nested pump framed the Close, the

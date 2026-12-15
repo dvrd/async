@@ -38,6 +38,13 @@ WS_DEFAULT_FRAME_BYTES :: 64 * mem.Kilobyte
 WS_DEFAULT_MESSAGE_BYTES :: 1 * mem.Megabyte
 WS_MAX_MESSAGE_BYTES :: 64 * mem.Megabyte
 WS_DEFAULT_OUTPUT_BYTES :: WS_DEFAULT_MESSAGE_BYTES
+// Messages queued and not yet written. The ring is reserved at
+// ws_session_init: 256 entries of size_of(WS_Output) (32 bytes) are 8 KiB per
+// session. At 256 a message under 4 KiB (WS_DEFAULT_OUTPUT_BYTES / 256)
+// reaches this bound before the byte bound, and an empty one, which costs no
+// queued byte, is bounded at all.
+WS_DEFAULT_OUTPUT_MESSAGES :: 256
+WS_MAX_OUTPUT_MESSAGES :: 65536
 WS_DEFAULT_FRAGMENTS :: 1024
 // The timeouts of WS_Session_Config, as Saba's config_normalize sets them.
 WS_DEFAULT_IDLE_TIMEOUT :: 60 * time.Second
@@ -156,17 +163,23 @@ WS_Session_Config :: struct {
 	// WS_MAX_MESSAGE_BYTES. Above either the session closes with 1009.
 	// max_frame_bytes also bounds the frames this side writes. Zero is
 	// WS_DEFAULT_FRAME_BYTES and WS_DEFAULT_MESSAGE_BYTES.
-	max_frame_bytes:   int,
-	max_message_bytes: int,
+	max_frame_bytes:     int,
+	max_message_bytes:   int,
 	// Message bytes queued and not yet written, at most WS_MAX_MESSAGE_BYTES.
 	// Above it ws_session_message_send returns .Capacity. Zero is
 	// WS_DEFAULT_OUTPUT_BYTES.
-	max_output_bytes:  int,
+	max_output_bytes:    int,
+	// Messages queued and not yet written, at most WS_MAX_OUTPUT_MESSAGES:
+	// an empty message counts no byte, so this bounds the queue's entries.
+	// ws_session_init reserves the ring. Past it ws_session_message_send
+	// returns .Pending, as for max_output_bytes. Zero is
+	// WS_DEFAULT_OUTPUT_MESSAGES.
+	max_output_messages: int,
 	// Fragments of one received message, a guard against a flood of tiny
 	// or empty fragments. At most 65536 or max_message_bytes, whichever is
 	// larger: past one fragment per message byte the bound no longer guards
 	// anything max_message_bytes does not. Zero is WS_DEFAULT_FRAGMENTS.
-	max_fragments:     int,
+	max_fragments:       int,
 	// Without any received byte; one frame from its first byte; one
 	// fragmented message from its first fragment; one written frame without
 	// progress; the peer's Close after ours, and each step of the transport's
@@ -174,20 +187,20 @@ WS_Session_Config :: struct {
 	// for ws_session_message_next. Each at most 24 hours. Zero is WS_DEFAULT_IDLE_TIMEOUT,
 	// WS_DEFAULT_FRAME_TIMEOUT, WS_DEFAULT_MESSAGE_TIMEOUT,
 	// WS_DEFAULT_WRITE_TIMEOUT and WS_DEFAULT_CLOSE_TIMEOUT.
-	idle_timeout:      time.Duration,
-	frame_timeout:     time.Duration,
-	message_timeout:   time.Duration,
-	write_timeout:     time.Duration,
-	close_timeout:     time.Duration,
+	idle_timeout:        time.Duration,
+	frame_timeout:       time.Duration,
+	message_timeout:     time.Duration,
+	write_timeout:       time.Duration,
+	close_timeout:       time.Duration,
 	// A Ping after this long without a received frame, so a peer that only
 	// listens keeps the session alive with its Pong. WS_PING_OFF sends none;
 	// any other negative value is refused. Zero is idle_timeout / 2.
-	ping_interval:     time.Duration,
-	events:            WS_Events,
+	ping_interval:       time.Duration,
+	events:              WS_Events,
 	// Charges the session's buffers and messages. Zero is unmanaged.
-	scope:             Budget_Scope,
+	scope:               Budget_Scope,
 	// The session's buffers. Zero is context.allocator at ws_session_init.
-	allocator:         mem.Allocator,
+	allocator:           mem.Allocator,
 }
 
 // What a session runs over. Copies of a tunnel are aliases.
@@ -247,8 +260,11 @@ WS_Session :: struct {
 	_read_end:         bool,
 	// A protocol violation: nothing more is parsed.
 	_read_stop:        bool,
-	// Output: whole messages, framed one frame at a time into _wire.
-	_outputs:          [dynamic]WS_Output,
+	// Output: whole messages, framed one frame at a time into _wire. A ring
+	// of max_output_messages entries: _output_count from _output_head on.
+	_outputs:          []WS_Output,
+	_output_head:      int,
+	_output_count:     int,
 	_queued:           int,
 	_writable_wanted:  bool,
 	_wire:             []u8,
@@ -390,9 +406,18 @@ ws_session_init :: proc(s: ^WS_Session, role: WS_Role, config: WS_Session_Config
 		candidate._allocator = budget.allocator(binding)
 	}
 
+	rejected := budget_rejections(candidate._allocator)
+	outputs, allocation := make([]WS_Output, resolved.max_output_messages, candidate._allocator)
+
+	if allocation != nil {
+		error := allocation_failure(candidate._allocator, allocation, rejected)
+		budget.binding_release(&candidate._binding)
+		return error
+	}
+
 	s^ = candidate
 	s._self = s
-	s._outputs = make([dynamic]WS_Output, s._allocator)
+	s._outputs = outputs
 
 	return {}
 }
@@ -600,8 +625,9 @@ ws_session_cancel :: proc(s: ^WS_Session) -> Resume_Result {
 }
 
 // Queues a message whole; it is written in frames of at most max_frame_bytes.
-// .Pending: the queue would pass max_output_bytes (on_writable tells when it
-// fell below). .Handle_Closed: the session is closing. .Capacity: a message above
+// .Pending: the queue would pass max_output_bytes or hold more than
+// max_output_messages (on_writable tells when it fell below).
+// .Handle_Closed: the session is closing. .Capacity: a message above
 // max_message_bytes, or one the session's budget refused. .Invalid_Config: a
 // text message that is not UTF-8. .Wrong_Phase before ws_session_bind.
 // payload is copied.
@@ -634,7 +660,8 @@ ws_session_message_send :: proc(s: ^WS_Session, kind: WS_Message_Kind, payload: 
 		return General_Error.Invalid_Config
 	}
 
-	if len(payload) > s._config.max_output_bytes - s._queued {
+	if len(payload) > s._config.max_output_bytes - s._queued ||
+	   s._output_count == len(s._outputs) {
 		// No room now: on_writable fires once the queue drains.
 		s._writable_wanted = true
 		return .Pending
@@ -648,12 +675,9 @@ ws_session_message_send :: proc(s: ^WS_Session, kind: WS_Message_Kind, payload: 
 	}
 
 	copy(copied, payload)
-	if _, appended := append(&s._outputs, WS_Output{ kind = kind, payload = copied });
-	   appended != nil {
-		delete(copied, s._allocator)
-		return ws_allocation_failure(s, appended, rejected)
-	}
-
+	tail := (s._output_head + s._output_count) % len(s._outputs)
+	s._outputs[tail] = { kind = kind, payload = copied }
+	s._output_count += 1
 	s._queued += len(payload)
 	ws_flush_outside(s)
 
@@ -883,12 +907,8 @@ ws_session_destroy :: proc(s: ^WS_Session) {
 	}
 
 	allocator := s._allocator
-
-	for output in s._outputs {
-		delete(output.payload, allocator)
-	}
-
-	delete(s._outputs)
+	ws_outputs_clear(s)
+	delete(s._outputs, allocator)
 	websocket.message_release(&s._message)
 	delete(s._in, allocator)
 	delete(s._wire, allocator)
@@ -925,6 +945,10 @@ ws_session_config_resolve :: proc(config: WS_Session_Config) -> (WS_Session_Conf
 
 	if result.max_output_bytes == 0 {
 		result.max_output_bytes = WS_DEFAULT_OUTPUT_BYTES
+	}
+
+	if result.max_output_messages == 0 {
+		result.max_output_messages = WS_DEFAULT_OUTPUT_MESSAGES
 	}
 
 	if result.max_fragments == 0 {
@@ -966,6 +990,8 @@ ws_session_config_resolve :: proc(config: WS_Session_Config) -> (WS_Session_Conf
 		result.max_message_bytes <= WS_MAX_MESSAGE_BYTES &&
 		result.max_output_bytes > 0 &&
 		result.max_output_bytes <= WS_MAX_MESSAGE_BYTES &&
+		result.max_output_messages > 0 &&
+		result.max_output_messages <= WS_MAX_OUTPUT_MESSAGES &&
 		result.max_fragments > 0 &&
 		result.max_fragments <= max(65536, result.max_message_bytes) &&
 		(result.ping_interval >= 0 || result.ping_interval == WS_PING_OFF) &&
@@ -1604,7 +1630,7 @@ ws_next_frame :: proc(s: ^WS_Session) -> bool {
 		return true
 	}
 
-	if s._close_queued && (s._drop_outputs || len(s._outputs) == 0) {
+	if s._close_queued && (s._drop_outputs || s._output_count == 0) {
 		ws_outputs_clear(s)
 		ws_encode(s, true, .Close, s._close_payload[:s._close_n], .Close)
 		return true
@@ -1622,11 +1648,11 @@ ws_next_frame :: proc(s: ^WS_Session) -> bool {
 		return true
 	}
 
-	if len(s._outputs) == 0 {
+	if s._output_count == 0 {
 		return false
 	}
 
-	output := &s._outputs[0]
+	output := &s._outputs[s._output_head]
 	count := min(s._config.max_frame_bytes, len(output.payload) - output.offset)
 	opcode := websocket.Opcode.Continuation
 
@@ -1671,12 +1697,14 @@ ws_encode :: proc(
 
 // The first queued message is written.
 ws_output_done :: proc(s: ^WS_Session) {
-	if len(s._outputs) == 0 {
+	if s._output_count == 0 {
 		return
 	}
 
-	output := s._outputs[0]
-	ordered_remove(&s._outputs, 0)
+	output := s._outputs[s._output_head]
+	s._outputs[s._output_head] = {}
+	s._output_head = (s._output_head + 1) % len(s._outputs)
+	s._output_count -= 1
 	s._queued -= len(output.payload)
 	delete(output.payload, s._allocator)
 	s._stats.messages_out += 1
@@ -1689,11 +1717,14 @@ ws_output_done :: proc(s: ^WS_Session) {
 }
 
 ws_outputs_clear :: proc(s: ^WS_Session) {
-	for output in s._outputs {
+	for i in 0 ..< s._output_count {
+		output := &s._outputs[(s._output_head + i) % len(s._outputs)]
 		delete(output.payload, s._allocator)
+		output^ = {}
 	}
 
-	clear(&s._outputs)
+	s._output_head = 0
+	s._output_count = 0
 	s._queued = 0
 }
 
