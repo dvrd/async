@@ -32,6 +32,9 @@ h2s_frame :: proc(kind, flags: u8, stream: u32, payload: []u8) -> []u8 {
 	return frame[:]
 }
 
+// The client's ALPN list: the Conn keeps a reference to it for its life.
+H2S_ALPN := [1]string{"h2"}
+
 H2S_Client :: struct {
 	conn:     ^tls.Conn,
 	input:    [dynamic]u8,
@@ -125,7 +128,7 @@ h2_server_reads_a_window_update_under_a_full_scope :: proc(t: ^testing.T) {
 	client_config := tls.Config {
 		server_name = SERVER_NAME,
 		root_cas    = roots.roots[:roots.count],
-		next_protos = []string{"h2"},
+		next_protos = H2S_ALPN[:],
 	}
 	assert(tls.client(conn, net.tcp_connection(transport), client_config, allocator) == nil)
 	assert(tls.handshake_until(conn, time.time_add(time.now(), 5 * time.Second)) == nil)
@@ -172,7 +175,7 @@ h2s_dial :: proc(t: ^testing.T, port: int, roots: ^tls.Cert_Pool, c: ^H2S_Client
 	config := tls.Config {
 		server_name = SERVER_NAME,
 		root_cas    = roots.roots[:roots.count],
-		next_protos = []string{"h2"},
+		next_protos = H2S_ALPN[:],
 	}
 	return tls.client(c.conn, net.tcp_connection(transport), config, runtime.heap_allocator()) == nil &&
 		tls.handshake_until(c.conn, time.time_add(time.now(), 5 * time.Second)) == nil
