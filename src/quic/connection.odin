@@ -1059,7 +1059,7 @@ connection_on_timeout :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Conn
 	}
 
 	sync_tx(c)
-	post_handshake_lost(c)
+	post_handshake_sync(c)
 	if due.space == .Application {
 		retry_oldest(c)
 		if c.role == .Client && !c.seen_done {
@@ -1085,7 +1085,7 @@ take_ack :: proc(
 ) -> Connection_Error {
 	ecn_ack(c, now, int(space), parsed)
 	if level == .One_RTT {
-		post_handshake_ack(c, parsed^)
+		post_handshake_ack(c, parsed)
 		migration_ack(c, parsed^)
 		pmtu_ack(c, parsed)
 	}
@@ -1097,9 +1097,14 @@ take_ack :: proc(
 	}
 
 	peer_delay := ack_sample_delay(c, space, parsed^)
+	// The packets this ACK shows lost, when the model took it. A closed
+	// model released every packet, neither acknowledged nor lost.
+	lost: [K_MAX_PACKETS_PER_SPACE]u64
+	lost_n := 0
+	known := !c.model.closed
 
 	if parsed.ack_n > 0 {
-		_, ae := recovery_acknowledge_ranges(
+		n, ae := recovery_acknowledge_ranges(
 			&c.model,
 			now,
 			space,
@@ -1107,7 +1112,7 @@ take_ack :: proc(
 			peer_delay,
 			false,
 			0,
-			nil,
+			lost[:],
 		)
 
 		if ae == .Discarded {
@@ -1118,10 +1123,18 @@ take_ack :: proc(
 			fail(c, "ACK range accounting", 0x1)
 			return map_recovery(ae)
 		}
+
+		lost_n = n
+		known = ae == .None
 	}
 
 	sync_tx(c)
-	post_handshake_lost(c)
+	if !known {
+		post_handshake_sync(c)
+	} else if space == .Application {
+		post_handshake_lost(c, lost[:lost_n])
+	}
+
 	return .None
 }
 
@@ -4306,7 +4319,13 @@ Post_Handshake_State :: struct {
 	acked, present:          [POST_HANDSHAKE_CAP]bool,
 	send_base, receive_base: u64,
 	send_n, send_off:        int,
+	// The packets that carry these bytes, by packet number: entries
+	// [packets_lo, packets_n) in the order post_handshake_pump sent them, so
+	// an ACK range or a lost packet finds its entry by search. A retired
+	// entry stays, inactive, until it is trimmed from the start or squeezed
+	// out when the table fills.
 	packets:                 [CONNECTION_PACKETS]Post_Handshake_Packet,
+	packets_lo, packets_n:   int,
 	// The stream offset of the next received message whose type is not
 	// checked yet.
 	checked:                 u64,
@@ -4455,46 +4474,57 @@ post_handshake_check :: proc(c: ^Connection) -> Connection_Error {
 	return .None
 }
 
-post_handshake_ack :: proc(c: ^Connection, p: Parsed) {
-	if !p.ack {
+// Takes the post-handshake CRYPTO bytes each ACK range acknowledges as
+// delivered. The ranges are descending and disjoint (ack_range_add), so they
+// are taken from the lowest up and each one's entries are found by a search
+// from where the last range ended: a search per range and a step per entry,
+// at most CONNECTION_PACKETS, however the peer splits its ranges.
+post_handshake_ack :: proc(c: ^Connection, p: ^Parsed) {
+	state := &c.post_handshake
+
+	if !p.ack || state.packets_lo == state.packets_n {
 		return
 	}
 
-	state := &c.post_handshake
-
-	for &sent in state.packets {
-		ack_step()
-		if !sent.active {
-			continue
-		}
-
-		matched := false
-
-		for ri in 0 ..< p.ack_n {
-			ack_step()
-			interval := p.ack_ranges[ri]
-
-			if sent.pn >= interval[0] && sent.pn <= interval[1] {
-				matched = true
-				break
-			}
-		}
-
-		if !matched {
-			continue
-		}
-
-		for i in 0 ..< sent.n {
-			off := sent.offset + u64(i)
-
-			if off >= state.send_base && off < state.send_base + u64(state.send_n) {
-				state.acked[int(off - state.send_base)] = true
-			}
-		}
-
-		sent = {}
+	when ODIN_TEST {
+		expected := post_handshake_acked_by_scan(state, p)
 	}
 
+	acked := 0
+	at := state.packets_lo
+
+	for ri := p.ack_n - 1; ri >= 0; ri -= 1 {
+		r := p.ack_ranges[ri]
+		assert(r[0] <= r[1])
+		assert(ri == p.ack_n - 1 || r[0] > p.ack_ranges[ri + 1][1])
+		at = post_handshake_search(state, at, r[0])
+
+		for ; at < state.packets_n && state.packets[at].pn <= r[1]; at += 1 {
+			ack_step()
+			sent := &state.packets[at]
+
+			if !sent.active {
+				continue
+			}
+
+			for i in 0 ..< sent.n {
+				off := sent.offset + u64(i)
+
+				if off >= state.send_base && off < state.send_base + u64(state.send_n) {
+					state.acked[int(off - state.send_base)] = true
+				}
+			}
+
+			sent.active = false
+			acked += 1
+		}
+	}
+
+	when ODIN_TEST {
+		assert(acked == expected, "the search missed an acknowledged entry")
+	}
+
+	post_handshake_trim(state)
 	prefix := 0
 
 	for prefix < state.send_n && state.acked[prefix] { prefix += 1 }
@@ -4511,42 +4541,160 @@ post_handshake_ack :: proc(c: ^Connection, p: Parsed) {
 	}
 }
 
-// Sends again the post-handshake CRYPTO bytes of every packet the recovery
-// model declared lost. post_handshake_ack already dropped the acknowledged
-// packets from the journal, so a journal entry whose packet the model no
-// longer holds was lost (RFC 9000 section 13.3). Without this only a PTO
-// would resend them.
-post_handshake_lost :: proc(c: ^Connection) {
+// Sends again the post-handshake CRYPTO bytes of the packets the recovery
+// model declared lost, lost: a search per packet (RFC 9000 section 13.3).
+// Without this only a PTO would resend them.
+post_handshake_lost :: proc(c: ^Connection, lost: []u64) {
 	state := &c.post_handshake
 
-	for &sent in state.packets {
-		ack_step()
-		if !sent.active {
-			continue
+	for pn in lost {
+		k := post_handshake_search(state, state.packets_lo, pn)
+
+		if k < state.packets_n && state.packets[k].pn == pn && state.packets[k].active {
+			post_handshake_resend(state, &state.packets[k])
 		}
+	}
 
-		live := false
+	post_handshake_trim(state)
+	when ODIN_TEST {
+		assert(post_handshake_unheld(c) == 0, "an entry of a lost packet was kept")
+	}
+}
 
-		for packet in c.model.packets[int(Space.Application)] {
-			ack_step()
-			if packet.active && packet.number == sent.pn {
-				live = true
-				break
+// post_handshake_lost for every entry whose packet the model no longer
+// holds, for when the lost packets are not known: post_handshake_ack
+// already dropped the acknowledged ones, so such an entry's packet was lost.
+post_handshake_sync :: proc(c: ^Connection) {
+	state := &c.post_handshake
+
+	for k in state.packets_lo ..< state.packets_n {
+		sent := &state.packets[k]
+
+		if sent.active && recovery_find_packet(&c.model, int(Space.Application), sent.pn) < 0 {
+			post_handshake_resend(state, sent)
+		}
+	}
+
+	post_handshake_trim(state)
+}
+
+// Moves the send position back to a lost entry's bytes and retires it.
+post_handshake_resend :: proc(state: ^Post_Handshake_State, sent: ^Post_Handshake_Packet) {
+	assert(sent.active)
+	at := 0
+
+	if sent.offset > state.send_base {
+		at = int(min(sent.offset - state.send_base, u64(state.send_n)))
+	}
+
+	state.send_off = min(state.send_off, at)
+	sent.active = false
+}
+
+// The first entry from at on whose packet number is at least pn, or
+// packets_n.
+post_handshake_search :: proc(state: ^Post_Handshake_State, at: int, pn: u64) -> int {
+	assert(at >= state.packets_lo && at <= state.packets_n)
+	lo, hi := at, state.packets_n
+
+	for lo < hi {
+		ack_step()
+		mid := lo + (hi - lo) / 2
+
+		if state.packets[mid].pn < pn {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+
+	assert(lo == state.packets_n || state.packets[lo].pn >= pn)
+	return lo
+}
+
+// Starts the entries at the first active one.
+post_handshake_trim :: proc(state: ^Post_Handshake_State) {
+	for state.packets_lo < state.packets_n && !state.packets[state.packets_lo].active {
+		ack_step()
+		state.packets_lo += 1
+	}
+
+	if state.packets_lo == state.packets_n {
+		state.packets_lo = 0
+		state.packets_n = 0
+	}
+}
+
+// Whether an entry can be added: a full table squeezes out its inactive
+// entries first.
+post_handshake_room :: proc(state: ^Post_Handshake_State) -> bool {
+	if state.packets_n == len(state.packets) {
+		kept := 0
+
+		for k in state.packets_lo ..< state.packets_n {
+			if state.packets[k].active {
+				state.packets[kept] = state.packets[k]
+				kept += 1
 			}
 		}
 
-		if live {
-			continue
+		for k in kept ..< state.packets_n {
+			state.packets[k] = {}
 		}
 
-		at := 0
+		state.packets_lo = 0
+		state.packets_n = kept
+	}
 
-		if sent.offset > state.send_base {
-			at = int(min(sent.offset - state.send_base, u64(state.send_n)))
+	return state.packets_n < len(state.packets)
+}
+
+// Adds an entry after the others, for a packet numbered after theirs, where
+// post_handshake_room found room.
+post_handshake_add :: proc(state: ^Post_Handshake_State, sent: Post_Handshake_Packet) {
+	n := state.packets_n
+	assert(sent.active && n < len(state.packets))
+	assert(
+		n == state.packets_lo || state.packets[n - 1].pn < sent.pn,
+		"a packet numbered out of order",
+	)
+	state.packets[n] = sent
+	state.packets_n = n + 1
+}
+
+when ODIN_TEST {
+	// What post_handshake_ack found by its search, found by the scan of
+	// every entry against every range that it replaced.
+	post_handshake_acked_by_scan :: proc(state: ^Post_Handshake_State, p: ^Parsed) -> int {
+		count := 0
+
+		for sent in state.packets {
+			for r in p.ack_ranges[:p.ack_n] {
+				if sent.active && sent.pn >= r[0] && sent.pn <= r[1] {
+					count += 1
+				}
+			}
 		}
 
-		state.send_off = min(state.send_off, at)
-		sent = {}
+		return count
+	}
+
+	// The active entries whose packet the model no longer holds, found by a
+	// scan of the model: post_handshake_lost leaves none.
+	post_handshake_unheld :: proc(c: ^Connection) -> int {
+		count := 0
+
+		for sent in c.post_handshake.packets {
+			held := false
+
+			for packet in c.model.packets[int(Space.Application)] {
+				held ||= packet.active && packet.number == sent.pn
+			}
+
+			count += 1 if sent.active && !held else 0
+		}
+
+		return count
 	}
 }
 
@@ -4559,32 +4707,16 @@ post_handshake_pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connec
 	}
 
 	// Retire lost journal entries; their bytes remain queued for PTO replay.
-	for &sent in state.packets {
-		if sent.active {
-			live := false
+	for k in state.packets_lo ..< state.packets_n {
+		sent := &state.packets[k]
 
-			for packet in c.model.packets[int(Space.Application)] {
-				if packet.active && packet.number == sent.pn {
-					live = true
-					break
-				}
-			}
-
-			if !live {
-				sent = {}
-			}
+		if sent.active && recovery_find_packet(&c.model, int(Space.Application), sent.pn) < 0 {
+			sent.active = false
 		}
 	}
 
-	slot: ^Post_Handshake_Packet
-	for &sent in state.packets {
-		if !sent.active {
-			slot = &sent
-			break
-		}
-	}
-
-	if slot == nil {
+	post_handshake_trim(state)
+	if !post_handshake_room(state) {
 		return 0, .Capacity, true
 	}
 
@@ -4631,13 +4763,7 @@ post_handshake_pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connec
 		return 0, e, true
 	}
 
-	slot^ = {
-		active = true,
-		pn     = pn,
-		offset = offset,
-		n      = n,
-	}
-
+	post_handshake_add(state, { active = true, pn = pn, offset = offset, n = n })
 	state.send_off += n
 	c.force_probe = false
 	return written, .None, true

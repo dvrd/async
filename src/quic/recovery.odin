@@ -348,6 +348,18 @@ packet_order_valid :: proc(m: ^Recovery, space: int) -> bool {
 	return ok
 }
 
+// The slot of a space's packet numbered number, or -1 when the model no
+// longer holds it: one search of the order.
+recovery_find_packet :: proc(m: ^Recovery, space: int, number: u64) -> int {
+	k := packet_order_search(m, space, 0, number)
+
+	if k == m.order_n[space] || packet_order_number(m, space, k) != number {
+		return -1
+	}
+
+	return int(m.order_slot[space][k])
+}
+
 // Walks the packets of a space that an ACK frame's ranges acknowledge,
 // lowest number first. The ranges are descending and disjoint, as the frame
 // lists them, so they are taken from the lowest up and each one's packets are

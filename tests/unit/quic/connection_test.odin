@@ -398,29 +398,42 @@ stream_table_holds_the_streams_http3_allows :: proc(t: ^testing.T) {
 }
 
 // A packet carrying post-handshake CRYPTO bytes that recovery declared lost
-// sends its bytes again, without waiting for a PTO (RFC 9000 section 13.3).
+// sends its bytes again, without waiting for a PTO (RFC 9000 section 13.3),
+// whether the ACK named it lost or a sweep finds the model no longer holds it.
 @(test)
 post_handshake_bytes_of_a_lost_packet_are_sent_again :: proc(t: ^testing.T) {
-	c := new(Connection)
-	defer free(c)
-	c.initialized = true
-	c.model.packets[int(Space.Application)] = c.app_pkts[:]
-	bytes := [?]u8{1, 2, 3, 4, 5, 6, 7, 8, 9}
-	testing.expect_value(t, queue_post_handshake(c, bytes[:]), .None)
-	c.post_handshake.send_off = 9
-	c.post_handshake.packets[0] = {active = true, pn = 7, offset = 0, n = 3}
-	c.post_handshake.packets[1] = {active = true, pn = 8, offset = 3, n = 3}
-	c.post_handshake.packets[2] = {active = true, pn = 9, offset = 6, n = 3}
-	c.app_pkts[0] = {active = true, number = 7, stream_slot = -1}
-	c.app_pkts[1] = {active = true, number = 9, stream_slot = -1}
-	// Packet 8 is gone from recovery and was not acknowledged: lost.
-	post_handshake_lost(c)
-	testing.expect_value(t, c.post_handshake.send_off, 3)
-	testing.expect(t, !c.post_handshake.packets[1].active)
-	testing.expect(t, c.post_handshake.packets[0].active && c.post_handshake.packets[2].active)
-	// Nothing more is lost: the position stays.
-	post_handshake_lost(c)
-	testing.expect_value(t, c.post_handshake.send_off, 3)
+	for named in ([2]bool{true, false}) {
+		c := new(Connection)
+		defer free(c)
+		c.initialized = true
+		c.model.packets[int(Space.Application)] = c.app_pkts[:]
+		bytes := [?]u8{1, 2, 3, 4, 5, 6, 7, 8, 9}
+		testing.expect_value(t, queue_post_handshake(c, bytes[:]), .None)
+		c.post_handshake.send_off = 9
+
+		for pn, i in ([3]u64{7, 8, 9}) {
+			testing.expect(t, post_handshake_room(&c.post_handshake))
+			post_handshake_add(&c.post_handshake, {active = true, pn = pn, offset = 3 * u64(i), n = 3})
+		}
+
+		c.app_pkts[0] = {active = true, number = 7, stream_slot = -1}
+		c.app_pkts[1] = {active = true, number = 9, stream_slot = -1}
+		order_injected(&c.model, int(Space.Application))
+		// Packet 8 is gone from recovery and was not acknowledged: lost.
+		if named {
+			post_handshake_lost(c, []u64{8})
+		} else {
+			post_handshake_sync(c)
+		}
+
+		testing.expect_value(t, c.post_handshake.send_off, 3)
+		testing.expect(t, !c.post_handshake.packets[1].active)
+		testing.expect(t, c.post_handshake.packets[0].active && c.post_handshake.packets[2].active)
+		// Nothing more is lost: the position stays.
+		post_handshake_sync(c)
+		post_handshake_lost(c, nil)
+		testing.expect_value(t, c.post_handshake.send_off, 3)
+	}
 }
 
 aead_fixture :: proc(t: ^testing.T, c: ^Connection, aead: Aead) {
@@ -625,29 +638,19 @@ post_handshake_owned_ack_retirement_and_replay_window :: proc(t: ^testing.T) {
 	bytes[0] = 99
 	testing.expect_value(t, c.post_handshake.send[0], u8(1))
 	c.post_handshake.send_off = 6
-	c.post_handshake.packets[0] = {
-		active = true,
-		pn     = 7,
-		offset = 0,
-		n      = 3,
-	}
-	c.post_handshake.packets[1] = {
-		active = true,
-		pn     = 8,
-		offset = 3,
-		n      = 3,
-	}
+	post_handshake_add(&c.post_handshake, {active = true, pn = 7, offset = 0, n = 3})
+	post_handshake_add(&c.post_handshake, {active = true, pn = 8, offset = 3, n = 3})
 	ack := Parsed {
 		ack   = true,
 		ack_n = 1,
 	}
 	ack.ack_ranges[0] = {8, 8}
-	post_handshake_ack(c, ack)
+	post_handshake_ack(c, &ack)
 	testing.expect_value(t, c.post_handshake.send_n, 6)
 	post_handshake_rewind(c)
 	testing.expect_value(t, c.post_handshake.send_off, 0)
 	ack.ack_ranges[0] = {7, 7}
-	post_handshake_ack(c, ack)
+	post_handshake_ack(c, &ack)
 	testing.expect_value(t, c.post_handshake.send_n, 0)
 	testing.expect_value(t, c.post_handshake.send_base, u64(6))
 	testing.expect_value(t, queue_post_handshake(c, bytes[:]), .None)
@@ -1106,7 +1109,8 @@ ack_work_fixture :: proc(t: ^testing.T, c: ^Connection) {
 			testing.expect(t, record_tx(c, {pn = pn, done = true}))
 		}
 
-		c.post_handshake.packets[i] = {active = true, pn = pn, offset = u64(i), n = 1}
+		testing.expect(t, post_handshake_room(&c.post_handshake))
+		post_handshake_add(&c.post_handshake, {active = true, pn = pn, offset = u64(i), n = 1})
 		if i < len(c.migration.local) {
 			c.migration.local[i] = {used = true, in_flight = true, pn = pn}
 		}
