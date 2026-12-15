@@ -289,13 +289,22 @@ H2_Server :: struct {
 	// output to frame or a deadline to judge (its handler was marked or ran,
 	// the engine moved its output (h2_server_schedule), its entry in the
 	// deadline heap came due) and leaves it when a visit finds nothing to do.
-	// The stream the send pool refused leads it: the chunk a written frame
-	// gives back is offered there, not to the streams that would take it
-	// again, so that with more streams sending than body_chunks the later
-	// ones do not wait out response_idle_timeout without a first DATA frame.
+	// A stream that needs a send pool chunk and finds none leaves it for the
+	// pool waiters below.
 	_ready_head:    ^H2_Server_Stream,
 	_ready_tail:    ^H2_Server_Stream,
 	_ready_count:   int,
+	// The pool waiters: requests whose next step needs a send pool chunk
+	// the pool had none of, first refused first (h2_server_pool_park). Each
+	// output pass wakes as many as the pool has chunks free, in this order,
+	// and while any waits no other request takes a chunk, so the chunks a
+	// written frame gives back go to the requests that waited longest and
+	// with more streams sending than body_chunks none waits out
+	// response_idle_timeout without a first DATA frame. A waiter is off the
+	// ready list; its deadlines stay in the heap.
+	_pool_head:     ^H2_Server_Stream,
+	_pool_tail:     ^H2_Server_Stream,
+	_pool_count:    int,
 	// The deadline heap and the slot index below, reserved together at
 	// h2_server_begin from the stream limit (h2_server_reserve): nothing of
 	// the schedule is allocated after it.
@@ -3435,6 +3444,11 @@ H2_Server_Stream :: struct {
 	// On the server's ready list (h2_server_ready), and its neighbours there.
 	ready:                    bool,
 	ready_prev, ready_next:   ^H2_Server_Stream,
+	// Among the pool waiters (h2_server_pool_park), and its neighbours there;
+	// woken: taken off them for a chunk the pool had free, which it may take
+	// ahead of the waiters left.
+	pool_wait, pool_woken:    bool,
+	pool_prev, pool_next:     ^H2_Server_Stream,
 	// Its place in the deadline heap plus one, zero when it has none, and
 	// the earliest of deadline and rate_check when it was filed there
 	// (h2_server_due_file).
@@ -4653,12 +4667,11 @@ h2_server_tunnel_closed_step :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 // the tunnels that closed join it first; an exchange a producer fed joined it
 // when it was fed (h2_server_exchange_moved).
 //
-// A DATA frame the send pool refuses (Limit_Exceeded) ends scheduling for
-// this pass and keeps that stream at the head of the list; deadlines are still
-// checked for the rest, which stay on it. The next pass offers that stream
-// the chunk a written frame gives back. Starting over with the others lets
-// the streams already queued refill it, and a stream past body_chunks never
-// gets its first DATA frame.
+// A stream whose next step needs a send pool chunk the pool has none of
+// joins the pool waiters and leaves the list (h2_server_pool_park); the pass
+// wakes as many waiters as the pool has chunks free, first refused first,
+// and no other stream takes a chunk while any waits. A waiter costs no visit
+// until a chunk is free for it, however long the pool stays full.
 h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 	if s._high == 0 {
 		return false
@@ -4666,9 +4679,9 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 
 	h2_server_due_take(s)
 	h2_server_tunnels_poll(s)
+	h2_server_pool_wake(s)
 
 	progress := false
-	refused: ^H2_Server_Stream
 	// The streams on the list as the pass begins, each once: a stream that
 	// joins it during the pass, or stays on it, waits for the next pass.
 	count := s._ready_count
@@ -4680,17 +4693,22 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 			break
 		}
 
-		if h2_server_visit(s, st, &refused) {
+		if h2_server_visit(s, st) {
 			progress = true
 		}
+
+		// A woken waiter had this visit to take its chunk.
+		st.pool_woken = false
 
 		if !st.ready && !st.request.closed {
 			h2_server_due_file(s, st)
 		}
 	}
 
-	if refused != nil {
-		h2_server_ready_front(refused)
+	// Chunks a woken waiter did not take (it closed, or needed none after
+	// all) go to the next waiters, on the next pass.
+	if h2_server_pool_wake(s) {
+		progress = true
 	}
 
 	when ODIN_TEST {
@@ -4701,15 +4719,12 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 }
 
 // One request's turn in the output pass: its tunnel's end, the answer seen,
-// its deadlines judged, then up to H2_OUTPUT_STEPS steps of its response
-// unless an earlier stream was refused (refused). True on progress. A stream
-// with more to do at once (an expired deadline to judge again, steps left, a
-// body whose rate is measured, a refusal) stays on the ready list.
-h2_server_visit :: proc(
-	s: ^H2_Server,
-	st: ^H2_Server_Stream,
-	refused: ^^H2_Server_Stream,
-) -> bool {
+// its deadlines judged, then up to H2_OUTPUT_STEPS steps of its response.
+// True on progress. A stream with more to do at once (an expired deadline to
+// judge again, steps left, a body whose rate is measured) stays on the ready
+// list; one whose next step needs a send pool chunk the pool has none of
+// waits among the pool waiters.
+h2_server_visit :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 	assert(!st.ready)
 	d := &s._driver
 	s._visits += 1
@@ -4804,18 +4819,6 @@ h2_server_visit :: proc(
 		h2_server_ready(st)
 	}
 
-	if refused^ != nil {
-		// The refusal holds back only a stream with a step to take: its
-		// answer or body, the server's own answer, or the end of a response
-		// sent whole. One with nothing to send leaves the list, so an
-		// exhausted pool does not keep every stream behind it there.
-		if st.final_sent || st.oversized || h2_server_exchange_ready(st) {
-			h2_server_ready(st)
-		}
-
-		return progress
-	}
-
 	// A response's steps (its head, a DATA frame, its end) follow one
 	// another in the pass while the stream has room, so a small response
 	// goes out whole in one write.
@@ -4833,8 +4836,7 @@ h2_server_visit :: proc(
 		}
 
 		if was_refused {
-			refused^ = st
-			h2_server_ready(st)
+			h2_server_pool_park(s, st)
 		}
 
 		// A response just ended has its last frame or chunk queued: no
@@ -4973,6 +4975,123 @@ h2_server_ready_front :: proc(st: ^H2_Server_Stream) {
 h2_server_unschedule :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 	h2_server_unready(s, st)
 	h2_server_due_remove(s, st)
+	h2_server_pool_leave(s, st)
+	st.pool_woken = false
+}
+
+// Puts st among the pool waiters: its next step needs a send pool chunk the
+// pool has none of, or that the waiters before it come first for. A woken
+// waiter that was refused again goes back to the head, where it was; one
+// already waiting keeps its place (an event put it on the ready list, and
+// its visit found it still waiting). The visit that parks it does not put it
+// on the ready list for its output; something else in the visit may (a
+// deadline judged once more, a measured body), and it stays there for that.
+h2_server_pool_park :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
+	assert(!st.request.closed)
+	woken := st.pool_woken
+	st.pool_woken = false
+
+	if st.pool_wait {
+		return
+	}
+
+	st.pool_wait = true
+	s._pool_count += 1
+
+	if woken {
+		st.pool_prev, st.pool_next = nil, s._pool_head
+		if s._pool_head == nil {
+			s._pool_tail = st
+		} else {
+			s._pool_head.pool_prev = st
+		}
+
+		s._pool_head = st
+		return
+	}
+
+	st.pool_prev, st.pool_next = s._pool_tail, nil
+	if s._pool_tail == nil {
+		s._pool_head = st
+	} else {
+		s._pool_tail.pool_next = st
+	}
+
+	s._pool_tail = st
+}
+
+// Takes st off the pool waiters wherever it is among them.
+h2_server_pool_leave :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
+	if !st.pool_wait {
+		return
+	}
+
+	assert(s._pool_count > 0)
+
+	if st.pool_prev == nil {
+		s._pool_head = st.pool_next
+	} else {
+		st.pool_prev.pool_next = st.pool_next
+	}
+
+	if st.pool_next == nil {
+		s._pool_tail = st.pool_prev
+	} else {
+		st.pool_next.pool_prev = st.pool_prev
+	}
+
+	st.pool_wait, st.pool_prev, st.pool_next = false, nil, nil
+	s._pool_count -= 1
+}
+
+// Wakes as many pool waiters as the send pool has chunks free, first refused
+// first, to the head of the ready list in that order, less those woken and
+// not yet visited (they are owed a chunk already). One read of the pool, and
+// none while nobody waits. True when it woke any.
+h2_server_pool_wake :: proc(s: ^H2_Server) -> bool {
+	head := s._pool_head
+
+	if head == nil {
+		return false
+	}
+
+	output, ok := http2.connection_stream_output(&s._driver.engine, head.handle)
+
+	if !ok {
+		return false
+	}
+
+	free := output.pool_free
+
+	for at := s._ready_head; at != nil && free > 0; at = at.ready_next {
+		if at.pool_woken {
+			free -= 1
+		}
+	}
+
+	woken: ^H2_Server_Stream
+	count := 0
+
+	for free > 0 && s._pool_head != nil {
+		st := s._pool_head
+		h2_server_pool_leave(s, st)
+		st.pool_woken = true
+		// Linked through pool_next while it is off both lists.
+		st.pool_next = woken
+		woken = st
+		free -= 1
+		count += 1
+	}
+
+	// The last woken goes to the front first, so the first woken leads.
+	for woken != nil {
+		st := woken
+		woken = st.pool_next
+		st.pool_next = nil
+		h2_server_ready_front(st)
+	}
+
+	return count > 0
 }
 
 // The engine moved stream's output (http2.connection_output_watch): a frame
@@ -5223,25 +5342,76 @@ h2_server_ready_check :: proc(s: ^H2_Server) {
 			)
 		}
 
-		if !st.final_sent &&
-		   output.chunks == 0 &&
-		   !output.end &&
-		   output.frames == 1 &&
-		   !output.lookahead {
+		if st.pool_wait {
+			// A waiter waits for a chunk for its body: its head is sent and
+			// its exchange has more.
 			assert(
-				!h2_server_exchange_ready(st),
-				"a request only the pool's lookahead holds back is off the ready list",
+				st.head_sent && !st.final_sent && h2_server_exchange_ready(st),
+				"a pool waiter has no body chunk to send",
 			)
 		}
 
 		if h2_output_room(output) {
 			assert(!st.final_sent || output.frames > 0, "a sent response's end is off the list")
+			steps := !st.final_sent && (st.oversized || h2_server_exchange_ready(st))
+			// Only a body chunk waits for the pool: the stream is among its
+			// waiters, which no free chunk is left for.
 			assert(
-				!output.room || st.final_sent || !st.oversized && !h2_server_exchange_ready(st),
+				!steps || st.pool_wait && st.head_sent && !st.oversized,
 				"a request with output the engine has room for is off the ready list",
 			)
 		}
+
+		// Held back by the pool's lookahead alone, a request waits among the
+		// pool waiters, or (woken and still held back) for the write of its
+		// own queued frame, which the engine's watch reports.
+		lookahead_held :=
+			!st.final_sent &&
+			output.chunks == 0 &&
+			!output.end &&
+			output.frames == 1 &&
+			!output.lookahead &&
+			h2_server_exchange_ready(st)
+		assert(
+			!lookahead_held || st.pool_wait || d.engine._state._send.watch != nil,
+			"a request only the pool's lookahead holds back is stranded",
+		)
 	}
+
+	h2_server_pool_check(s)
+}
+
+// Under ODIN_TEST: the pool waiters are linked and counted as they are, each
+// an open request marked waiting, and the pool has no chunk free for them
+// past the woken waiters on the ready list, which take the chunks first.
+h2_server_pool_check :: proc(s: ^H2_Server) {
+	waiting := 0
+	prior: ^H2_Server_Stream
+
+	for at := s._pool_head; at != nil; at = at.pool_next {
+		assert(at.pool_wait && !at.request.closed, "a pool waiter is an open request")
+		assert(at.pool_prev == prior, "the pool waiters are linked both ways")
+		prior = at
+		waiting += 1
+	}
+
+	assert(prior == s._pool_tail && waiting == s._pool_count, "the pool waiters are counted")
+
+	if waiting == 0 {
+		return
+	}
+
+	output, ok := http2.connection_stream_output(&s._driver.engine, s._pool_head.handle)
+	assert(ok, "a pool waiter's stream is gone from the engine")
+	woken := 0
+
+	for at := s._ready_head; at != nil; at = at.ready_next {
+		if at.pool_woken {
+			woken += 1
+		}
+	}
+
+	assert(output.pool_free <= woken, "a free pool chunk is left while requests wait for one")
 }
 
 // Restarts the response idle timeout of a stream whose head was sent when its
@@ -5378,12 +5548,14 @@ h2_server_output :: proc(
 		   output.chunks == 0 &&
 		   !output.end &&
 		   output.frames == 1 &&
-		   h2_server_exchange_ready(st) {
+		   h2_server_exchange_ready(st) &&
+		   !st.pool_woken {
 			// Only the send pool's lookahead holds the next chunk back,
 			// which room another stream's written frame gives back, not a
-			// move of this stream's own output: it is looked at again on
-			// the next pass.
-			h2_server_ready(st)
+			// move of this stream's own output: it waits among the pool
+			// waiters. Woken and still held back, it waits for its own
+			// frame to be written, which the engine's watch reports.
+			refused^ = true
 		}
 
 		return false
@@ -5524,13 +5696,14 @@ h2_server_output :: proc(
 			return true
 		}
 
-		if !output.room {
-			// The send pool holds every chunk it may: other streams' DATA
-			// waits to be framed or written. Asking the engine would only be
-			// refused, and yielding for that would resume the task at once
-			// to be refused again; the pool's room comes back with the
-			// progress (a write, a WINDOW_UPDATE, a stream's deadline) that
-			// resumes the task anyway.
+		if !output.room || s._pool_count > 0 && !st.pool_woken {
+			// The send pool holds every chunk it may (other streams' DATA
+			// waits to be framed or written), or streams refused before
+			// this one wait for its next chunks: the stream waits among the
+			// pool waiters (h2_server_pool_park). Asking the engine would
+			// only be refused, and yielding for that would resume the task
+			// at once to be refused again; the pool's room comes back with
+			// a write, which runs the next pass, which wakes the waiters.
 			refused^ = true
 			return false
 		}
@@ -5593,7 +5766,9 @@ h2_server_output :: proc(
 			return true
 		}
 
-		// The engine charged the chunk it took to its own send pool.
+		// The engine charged the chunk it took to its own send pool. A
+		// woken waiter took the chunk it was woken for.
+		st.pool_woken = false
 		budget.release(&charge)
 		st.offset += amount
 		st.sent += i64(amount)
@@ -5661,8 +5836,10 @@ h2_server_output :: proc(
 		if sent != nil {
 			owned.destroy(&empty)
 			if sent == http2.HTTP2_Error.Limit_Exceeded {
+				// An empty chunk takes nothing from the send pool: tried
+				// again on the next pass, as a refused HEADERS is.
 				d.yield = true
-				refused^ = true
+				h2_server_ready(st)
 				return false
 			}
 

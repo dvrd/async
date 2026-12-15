@@ -1893,6 +1893,10 @@ internal	H2_Server_Stream.server	field	^H2_Server
 internal	H2_Server_Stream.ready	field	bool
 internal	H2_Server_Stream.ready_prev	field	^H2_Server_Stream
 internal	H2_Server_Stream.ready_next	field	^H2_Server_Stream
+internal	H2_Server_Stream.pool_wait	field	bool
+internal	H2_Server_Stream.pool_woken	field	bool
+internal	H2_Server_Stream.pool_prev	field	^H2_Server_Stream
+internal	H2_Server_Stream.pool_next	field	^H2_Server_Stream
 internal	H2_Server_Stream.due_at	field	int
 internal	H2_Server_Stream.due	field	Deadline
 internal	H2_Server_Stream.expects_continue	field	bool
@@ -1922,6 +1926,7 @@ internal	H2_Stream_Output.frames	field	int
 internal	H2_Stream_Output.data_sent	field	i64
 internal	H2_Stream_Output.lookahead	field	bool
 internal	H2_Stream_Output.room	field	bool
+internal	H2_Stream_Output.pool_free	field	int
 internal	H2_Terminal_Event	alias	http2_api.Terminal_Event
 internal	H2_Terminal_Event	target	struct
 internal	H2_Terminal_Event.error	field	Error
@@ -3671,6 +3676,10 @@ internal	h2_server_outputs	proc	proc(s: ^H2_Server) -> bool
 internal	h2_server_oversized	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_pass	proc	proc(s: ^H2_Server, last: bool) -> bool
 internal	h2_server_peer_code	proc	proc(s: ^H2_Server) -> u32
+internal	h2_server_pool_check	proc	proc(s: ^H2_Server)
+internal	h2_server_pool_leave	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
+internal	h2_server_pool_park	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
+internal	h2_server_pool_wake	proc	proc(s: ^H2_Server) -> bool
 internal	h2_server_publish_stats	proc	proc(s: ^H2_Server)
 internal	h2_server_rate_accounts	proc	proc(s: ^H2_Server, skip: bool)
 internal	h2_server_rated	proc	proc(owner: rawptr) -> bool
@@ -3703,7 +3712,7 @@ internal	h2_server_unmark	proc	proc(s: ^H2_Server) -> ^H2_Server_Stream
 internal	h2_server_unready	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_unschedule	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_valid	proc	proc(s: ^H2_Server) -> bool
-internal	h2_server_visit	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^^H2_Server_Stream) -> bool
+internal	h2_server_visit	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool
 internal	h2_server_wake	proc	proc(st: ^H2_Server_Stream)
 internal	h2_terminal_error	proc	proc(error: http2.Error) -> Error
 internal	h2_tunnel_accept	proc	proc(s: ^H2_Server, id: H2_Stream_Id, status: int, headers: []http.Header, out: ^H2_Tunnel) -> Error

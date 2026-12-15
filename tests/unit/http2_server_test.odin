@@ -1340,15 +1340,16 @@ h2_queued_init :: proc(q: ^H2_Queued) {
 		st := new(H2_Server_Stream, heap)
 		st.server = s
 		st.handle = handles[i]
-		st.exchange = x
 		st.input.end = true
 		st.request.method = "GET"
 		q.streams[i], q.exchanges[i] = st, x
 		if i == len(q.streams) - 1 {
-			// The request ended: response_timeout runs for its handler.
+			// The request ended and its handler has not answered:
+			// response_timeout runs for it. The test answers with x.
 			st.deadline = h2_server_stream_deadline(s, st)
 			continue
 		}
+		st.exchange = x
 		assert(exchange_respond(x, {status = 200, content_length = -1}) == nil)
 		chunk, made := owned.copy_bounded(body, CHUNK, heap)
 		assert(made == nil)
@@ -1391,12 +1392,13 @@ h2_queued_advance :: proc(q: ^H2_Queued, d: time.Duration) {
 }
 
 // response_timeout is the wait for the handler's answer, not for the server
-// to queue its head (3e8a1db1): a stream whose handler answered while its
-// head waits behind the send pool for the other streams' output is bounded by
-// response_idle_timeout from the pass that saw the answer, and its head goes
-// out once the peer reads, past response_timeout. A handler that never answers
-// is still reset after response_timeout. No load is needed: the peer reading
-// nothing holds the head, and the test moves the runtime's clock.
+// to queue its head (3e8a1db1). With the send pool full (stream 1 holds its
+// one chunk, stream 3 waits for it) and the peer reading nothing, a stream
+// whose handler answers has its head queued at once: a head takes no pool
+// chunk, so it never waits behind the pool's waiters. From then on
+// response_idle_timeout bounds it, so it is not reset past response_timeout.
+// A handler that never answers is still reset after response_timeout. The
+// test moves the runtime's clock.
 @(test)
 h2_server_response_timeout_ends_when_the_handler_answers :: proc(t: ^testing.T) {
 	for answers in ([]bool{true, false}) {
@@ -1410,14 +1412,16 @@ h2_server_response_timeout_ends_when_the_handler_answers :: proc(t: ^testing.T) 
 			h2_server_outputs(s)
 		}
 		testing.expectf(t, q.streams[0].sent > 0 && q.streams[1].sent == 0, "answers %v: stream 1 holds the pool's chunk and stream 3 waits for it", answers)
-		testing.expect(t, s._ready_head == q.streams[1], "the refused stream leads the ready list")
+		testing.expect(t, s._pool_head == q.streams[1], "the refused stream leads the pool waiters")
 
 		if answers {
 			assert(exchange_respond(q.exchanges[2], {status = 204, content_length = 0}) == nil)
 			assert(exchange_finish(q.exchanges[2]) == nil)
+			h2_server_answer(s, waiting, q.exchanges[2])
 		}
 		h2_server_outputs(s)
-		testing.expectf(t, !waiting.head_sent && !waiting.request.closed, "answers %v: the head waits behind the pool", answers)
+		testing.expectf(t, waiting.head_sent == answers && !waiting.request.closed, "answers %v: head sent %v", answers, waiting.head_sent)
+		testing.expectf(t, q.streams[1].sent == 0 && q.streams[1].pool_wait, "answers %v: stream 3 no longer waits for the pool", answers)
 
 		// Past response_timeout, short of response_idle_timeout. Two passes:
 		// an expired deadline is judged once more on the next pass.
@@ -1425,24 +1429,13 @@ h2_server_response_timeout_ends_when_the_handler_answers :: proc(t: ^testing.T) 
 		for _ in 0 ..< 4 {
 			h2_server_outputs(s)
 		}
-		testing.expect_value(t, waiting.head_sent, false)
 		if !answers {
 			testing.expectf(t, waiting.request.closed && waiting.request.reset, "the unanswered stream was not reset after response_timeout")
 			testing.expect_value(t, waiting.reason, Error(.Deadline_Exceeded))
 			continue
 		}
-		testing.expectf(t, !waiting.request.closed, "the answered stream was reset (%v) while its head waited for the pool", waiting.reason)
-
-		// The peer reads: the pool's chunk comes back and the head leaves.
-		for _ in 0 ..< 8 {
-			if waiting.head_sent {
-				break
-			}
-			h2_pool_drain(&s._driver.engine, &q.peer, 1 << 30)
-			h2_server_outputs(s)
-		}
+		testing.expectf(t, waiting.reason == nil, "the answered stream was reset (%v) past response_timeout", waiting.reason)
 		h2_pool_drain(&s._driver.engine, &q.peer, 1 << 30)
-		testing.expectf(t, waiting.head_sent && waiting.reason == nil, "answered: head sent %v, reason %v", waiting.head_sent, waiting.reason)
 
 		heap := runtime.heap_allocator()
 		frames := h2_wire_frames(q.peer.out[:], heap)
@@ -3522,10 +3515,10 @@ h2_server_tunnel_accept_drops_the_body_rate_tick :: proc(t: ^testing.T) {
 
 // A send pool of one chunk, stream 1 answering with two chunks and stream 3
 // with one, their heads written. Stream 1's first DATA takes the pool's chunk
-// and stream 3 is refused: stream 3 stays at the head of the ready list,
-// ahead of stream 1, which sending put back on it, so the chunk the peer's
-// read gives back goes to stream 3's first DATA frame, not to stream 1's
-// second.
+// and stream 3 is refused: stream 3 waits at the head of the pool waiters,
+// off the ready list, and stream 1, whose second chunk comes after it, waits
+// behind it, so the chunk the peer's read gives back goes to stream 3's
+// first DATA frame, not to stream 1's second.
 @(test)
 h2_server_keeps_a_refused_stream_at_the_head :: proc(t: ^testing.T) {
 	CHUNK :: 16384
@@ -3541,9 +3534,9 @@ h2_server_keeps_a_refused_stream_at_the_head :: proc(t: ^testing.T) {
 
 	h2_sched_pass(&f)
 	testing.expect(t, first.sent == CHUNK && second.sent == 0, "stream 1 holds the pool's chunk")
-	testing.expect(t, s._ready_head == second, "the refused stream leads the ready list")
+	testing.expect(t, s._pool_head == second && !second.ready, "the refused stream leads the pool waiters")
 	h2_sched_pass(&f)
-	testing.expect(t, s._ready_head == second, "the refused stream still leads the ready list")
+	testing.expect(t, s._pool_head == second && !second.ready, "the refused stream still leads the pool waiters")
 
 	h2_pool_drain(&s._driver.engine, &f.peer, 1 << 30)
 	h2_sched_pass(&f)
@@ -3619,7 +3612,7 @@ h2_server_refusal_keeps_only_held_back_streams :: proc(t: ^testing.T) {
 	h2_pool_drain(&s._driver.engine, &f.peer, 1 << 30)
 	h2_sched_pass(&f)
 	testing.expect(t, first.sent == CHUNK && second.sent == 0, "stream 1 holds the pool's chunk")
-	testing.expect(t, s._ready_head == second, "the refused stream leads the ready list")
+	testing.expect(t, s._pool_head == second, "the refused stream leads the pool waiters")
 	for st in quiet {
 		h2_server_mark(st)
 	}
@@ -3691,4 +3684,57 @@ h2_server_forgets_an_abandoned_exchange_untouched :: proc(t: ^testing.T) {
 	// frees it), so what the server did to it shows.
 	x := f.exchanges[0]
 	testing.expect(t, x != nil && x._notify == h2_sched_abandoned, "the server wrote to the abandoned exchange")
+}
+
+// A send pool of one chunk and four streams with a chunk each to send (stream
+// 1 two): stream 1 takes the chunk and the other three wait for it. While the
+// peer reads nothing, the passes visit no stream: a stream waiting for a pool
+// chunk costs nothing until one is free. Each read frees the one chunk, which
+// goes to the stream that waited longest: streams 3, 5 and 7 get their first
+// DATA frame in the order they were refused, all before stream 1's second.
+@(test)
+h2_server_pool_waiters_cost_nothing_and_go_in_order :: proc(t: ^testing.T) {
+	CHUNK :: 16384
+	f: H2_Sched
+	f.answer = {2, 1, 1, 1}
+	f.chunk = CHUNK
+	h2_sched_init(&f, 4, 1)
+	defer h2_sched_destroy(&f)
+	s := f.s
+	streams := [4]^H2_Server_Stream{
+		h2_sched_stream(&f, 1),
+		h2_sched_stream(&f, 3),
+		h2_sched_stream(&f, 5),
+		h2_sched_stream(&f, 7),
+	}
+	h2_sched_pass(&f)
+	h2_pool_drain(&s._driver.engine, &f.peer, 1 << 30)
+	h2_sched_pass(&f)
+	h2_sched_pass(&f)
+	testing.expect(t, streams[0].sent == CHUNK, "stream 1 took the pool's chunk")
+	visits := s._visits
+	for _ in 0 ..< 8 {
+		h2_sched_pass(&f)
+	}
+	testing.expectf(t, s._visits == visits, "%d visits in 8 passes while the pool stayed full", s._visits - visits)
+
+	order: [dynamic]u32
+	defer delete(order)
+	for _ in 0 ..< 16 {
+		h2_pool_drain(&s._driver.engine, &f.peer, 1 << 30)
+		before: [4]i64
+		for st, i in streams {
+			before[i] = st.sent
+		}
+		h2_sched_pass(&f)
+		for st, i in streams {
+			if st.sent > before[i] {
+				append(&order, st.handle.stream_id)
+			}
+		}
+		if len(order) >= 4 {
+			break
+		}
+	}
+	testing.expectf(t, len(order) >= 4 && order[0] == 3 && order[1] == 5 && order[2] == 7 && order[3] == 1, "the chunks went to streams %v", order[:])
 }

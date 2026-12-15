@@ -1634,6 +1634,11 @@ Stream_Output :: struct {
 	// chunk that size queued now is not refused with Limit_Exceeded for the
 	// pool's limits.
 	room:      bool,
+	// How many chunks of frame_payload_bytes the send pool takes now, one
+	// after another (room is pool_free > 0): a producer that parked streams
+	// waiting for a chunk wakes that many. A connection without a pool
+	// takes any number (max(int)).
+	pool_free: int,
 }
 
 // Owner-serialized, read-only: the stream's output in detail, the parts
@@ -1673,6 +1678,11 @@ connection_stream_output :: proc(c: ^Connection, handle: Stream_Handle) -> (Stre
 		result.lookahead =
 			chunks + wanted <= chunk_limit && bytes <= pool.byte_limit - wanted * chunk
 		result.room = chunks < chunk_limit && bytes <= pool.byte_limit - chunk
+		bytes_free := (pool.byte_limit - bytes) / max(chunk, 1)
+		result.pool_free = max(0, min(chunk_limit - chunks, bytes_free))
+		assert(result.room == (result.pool_free > 0))
+	} else {
+		result.pool_free = max(int)
 	}
 
 	result.frames = runtime._output_frames
