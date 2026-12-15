@@ -94,13 +94,15 @@ Slot_List :: struct {
 }
 
 // The lists a slot may be in at once: its class's (Listener.lists), its
-// address's unvalidated handshakes (Listener_Address.unvalidated), and the
+// address's unvalidated handshakes (Listener_Address.unvalidated), the
 // unvalidated handshakes in the order they were admitted
-// (Listener.admission_order).
+// (Listener.admission_order), and the connections lacking a connection id
+// in the index (Listener.retrying).
 Slot_Chain :: enum u8 {
 	Class,
 	Address,
 	Admitted,
+	Retry,
 }
 
 Slot_Links :: struct {
@@ -116,6 +118,8 @@ Listener_Slot :: struct {
 	// The mark of its connection's address, hashed once: a connection keeps
 	// the address it was admitted from (Server_Conn.peer). Zero until then.
 	peer_mark:   u32,
+	// In Listener.retrying.
+	retrying:    bool,
 }
 
 // What one address holds on this listener.
@@ -123,10 +127,6 @@ Listener_Address :: struct {
 	count:       int,
 	unvalidated: Slot_List,
 }
-
-// The connections whose missing ids a listener tries to index again at
-// every step (Listener.retry_slots).
-LISTENER_RETRY_SLOTS :: 16
 
 // Datagrams one turn reads before it services senders and yields.
 LISTENER_RECEIVE_STEPS :: 32
@@ -292,11 +292,9 @@ Listener :: struct {
 	// Connection ids of connections here that the index lacks because the
 	// allocator refused it room (listener_index_sync).
 	unindexed:             int,
-	// Slots of connections with such ids, tried again at every step
-	// (listener_index_retry) so that resets come back soon; past
-	// LISTENER_RETRY_SLOTS a connection is tried at its own updates.
-	retry_slots:           [LISTENER_RETRY_SLOTS]i32,
-	retry_count:           int,
+	// The connections with such ids, tried again at every step
+	// (listener_index_retry) so that resets come back soon.
+	retrying:              Slot_List,
 	// The connections at each address (by mark), and the lock other
 	// listeners of the port take to read it (hooks.address_count).
 	addresses:             map[u32]Listener_Address,
@@ -549,36 +547,35 @@ listener_index_sync :: proc(s: ^Listener, i: int) {
 }
 
 // Keeps slot i in the listener's retry list while its connection lacks a
-// connection id in the index, and out of it otherwise. A full list leaves
-// the connection to its own updates.
+// connection id in the index, and out of it otherwise.
 listener_retry_note :: proc(s: ^Listener, i: int, lacking: bool) {
-	for k in 0 ..< s.retry_count {
-		if int(s.retry_slots[k]) != i {
-			continue
-		}
-
-		if !lacking {
-			s.retry_count -= 1
-			s.retry_slots[k] = s.retry_slots[s.retry_count]
-		}
-
+	if i >= len(s.slots) || s.slots[i].retrying == lacking {
 		return
 	}
 
-	if lacking && s.retry_count < len(s.retry_slots) {
-		s.retry_slots[s.retry_count] = i32(i)
-		s.retry_count += 1
+	if lacking {
+		list_push(s, &s.retrying, i32(i), .Retry)
+	} else {
+		list_unlink(s, &s.retrying, i32(i), .Retry)
 	}
+
+	s.slots[i].retrying = lacking
 }
 
 // Tries again to index the connection ids the allocator kept out of the
-// index, for the connections in the retry list: while any is missing no
-// stateless reset is sent (listener_reset_reply), so they come back at the
-// next step rather than at their connections' next updates.
+// index: while any is missing no stateless reset is sent
+// (listener_reset_reply), so they come back at the next step rather than at
+// their connections' next updates. The front of the list is tried first;
+// while the allocator still refuses, it goes to the back and the step
+// tries no more, so a sustained refusal costs one attempt a step. Once it
+// succeeds the rest follow.
 listener_index_retry :: proc(s: ^Listener) {
-	for k := s.retry_count - 1; k >= 0; k -= 1 {
-		if k < s.retry_count {
-			listener_index_sync(s, int(s.retry_slots[k]))
+	for i := list_front(s.retrying); i >= 0; i = list_front(s.retrying) {
+		listener_index_sync(s, int(i))
+
+		if s.slots[i].retrying {
+			list_requeue(s, &s.retrying, i, .Retry)
+			return
 		}
 	}
 }
@@ -1101,7 +1098,7 @@ listener_table_init :: proc(s: ^Listener) {
 	index_init(&s.index, s.allocator)
 	s.occupied = 0
 	s.unindexed = 0
-	s.retry_count = 0
+	s.retrying = { head = -1, tail = -1 }
 	s.admission_order = { head = -1, tail = -1 }
 
 	for &l in s.lists {
@@ -1120,7 +1117,7 @@ listener_table_destroy :: proc(s: ^Listener) {
 	index_destroy(&s.index)
 	s.occupied = 0
 	s.unindexed = 0
-	s.retry_count = 0
+	s.retrying = { head = -1, tail = -1 }
 	s.admission_order = { head = -1, tail = -1 }
 
 	for &l in s.lists {

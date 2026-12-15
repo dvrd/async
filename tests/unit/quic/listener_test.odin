@@ -1047,8 +1047,63 @@ listener_step_indexes_missing_ids_again :: proc(t: ^testing.T) {
 	table_refuse = false
 	_, _, _ = listener_step_once(&s, true)
 	testing.expect_value(t, s.unindexed, 0)
-	testing.expect_value(t, s.retry_count, 0)
+	testing.expect_value(t, s.retrying.count, 0)
 	index, owned := listener_route(&s, conn.scid[:], .Handshake, {})
 	testing.expect(t, owned && index == at)
 	listener_slot_leave(&s, at)
+}
+
+// Any number of connections lacking an id are tried again at the steps:
+// with the allocator refusing, a step tries only the first; once it gives,
+// one step indexes all of them, and stateless resets come back. Before,
+// a list of 16 left the rest to their own updates, and resets stayed off
+// until those came.
+@(test)
+listener_step_indexes_every_connection_lacking_an_id :: proc(t: ^testing.T) {
+	COUNT :: 40
+	s: Listener
+	s.max_connections = COUNT
+	{
+		context.allocator = mem.Allocator{ table_gate, nil }
+		listener_table_init(&s)
+	}
+	defer listener_table_destroy(&s)
+	s.have_socket = true
+	s.hooks.receive = proc(socket: net.UDP_Socket, batch: []Received_Datagram) -> (int, net.UDP_Recv_Error) {
+		return 0, .Would_Block
+	}
+	conns := make([]Server_Conn, COUNT)
+	defer delete(conns)
+	slots: [COUNT]int
+
+	for &c, i in conns {
+		c.scid[0], c.scid[1] = u8(i), 0x51
+		slots[i] = listener_slot_take(&s)
+	}
+
+	table_refuse = true
+
+	for &c, i in conns {
+		listener_slot_fill(&s, slots[i], &c)
+	}
+
+	testing.expect_value(t, s.unindexed, COUNT)
+
+	for _ in 0 ..< 3 {
+		_, _, _ = listener_step_once(&s, true)
+	}
+
+	testing.expect_value(t, s.unindexed, COUNT)
+	table_refuse = false
+	_, _, _ = listener_step_once(&s, true)
+	testing.expect_value(t, s.unindexed, 0)
+
+	for &c, i in conns {
+		index, owned := listener_route(&s, c.scid[:], .Handshake, {})
+		testing.expect(t, owned && index == slots[i])
+	}
+
+	for i in slots {
+		listener_slot_leave(&s, i)
+	}
 }
