@@ -159,11 +159,11 @@ listener_classes_order_eviction :: proc(t: ^testing.T) {
 		return c.bytes_in > 0
 	}
 	conns: [6]Server_Conn
-	old := time.time_add(time.now(), -2 * LISTENER_EVICT_QUIET)
+	old := time.tick_add(time.tick_now(), -2 * LISTENER_EVICT_QUIET)
 
 	for &c, i in conns {
 		c.scid[0] = u8(i + 1)
-		c.admitted_at = old
+		c.admitted = old
 		listener_test_place(&s, &c)
 		s.touched[i] = old
 	}
@@ -178,7 +178,7 @@ listener_classes_order_eviction :: proc(t: ^testing.T) {
 	// kept, one quiet long enough is not.
 	for &c, i in conns {
 		c.validated = true
-		s.touched[i] = time.now()
+		s.touched[i] = time.tick_now()
 		listener_slot_update(&s, i)
 	}
 
@@ -533,7 +533,7 @@ listener_table_holds_many_connections_without_walks :: proc(t: ^testing.T) {
 	defer listener_table_destroy(&s)
 	conns := make([]Server_Conn, COUNT)
 	defer delete(conns)
-	now := time.now()
+	now := time.tick_now()
 	listener_table_visits = 0
 
 	for &c, i in conns {
@@ -541,7 +541,7 @@ listener_table_holds_many_connections_without_walks :: proc(t: ^testing.T) {
 		// Client-chosen original ids: one prefix, a counter at the end.
 		c.odcid_len = copy(c.odcid[:], "aaaaaaaaaaaaaaaaaa")
 		c.odcid[c.odcid_len - 2], c.odcid[c.odcid_len - 1] = u8(i), u8(i >> 8)
-		c.admitted_at = now
+		c.admitted = now
 		listener_test_place(&s, &c)
 		s.touched[i] = now
 	}
@@ -753,23 +753,23 @@ listener_eviction_ages_handshakes_by_admission :: proc(t: ^testing.T) {
 	s: Listener
 	listener_table_init(&s)
 	defer listener_table_destroy(&s)
-	now := time.now()
+	now := time.tick_now()
 	conns: [2]Server_Conn
 	b, a := &conns[0], &conns[1]
 	b.scid[0], a.scid[0] = 1, 2
-	b.admitted_at = time.time_add(now, -5 * time.Second)
-	a.admitted_at = time.time_add(now, -500 * time.Millisecond)
+	b.admitted = time.tick_add(now, -5 * time.Second)
+	a.admitted = time.tick_add(now, -500 * time.Millisecond)
 	bi := listener_test_place(&s, b)
 	ai := listener_test_place(&s, a)
-	s.touched[ai] = a.admitted_at
-	s.touched[bi] = time.time_add(now, -100 * time.Millisecond)
+	s.touched[ai] = a.admitted
+	s.touched[bi] = time.tick_add(now, -100 * time.Millisecond)
 	listener_slot_update(&s, bi, touched = true)
 	testing.expect_value(t, int(list_front(s.lists[.Unvalidated])), ai)
 	testing.expect_value(t, listener_evict_candidate(&s, newcomer_validated = false), bi)
 	testing.expect_value(t, listener_evict_candidate(&s), ai)
 
 	// Both young: nobody.
-	b.admitted_at = time.time_add(now, -200 * time.Millisecond)
+	b.admitted = time.tick_add(now, -200 * time.Millisecond)
 	testing.expect_value(t, listener_evict_candidate(&s, newcomer_validated = false), -1)
 }
 
@@ -1161,4 +1161,28 @@ listener_steps_give_record_pages_back :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, index_count(&s.index), 0)
 	testing.expect_value(t, s.index.live, 0)
+}
+
+// A handshake's age is on the monotonic clock: a step of the wall clock an
+// hour on does not make a handshake admitted just now old enough for an
+// unproven newcomer to displace. Before, its admission was a wall-clock
+// time, and the step aged it an hour.
+@(test)
+listener_eviction_ages_survive_a_wall_clock_step :: proc(t: ^testing.T) {
+	s: Listener
+	listener_table_init(&s)
+	defer listener_table_destroy(&s)
+	outer_tick, outer_wall := turn_begin()
+	defer turn_end(outer_tick, outer_wall)
+	tick, wall := turn_clock_tick(), turn_clock_wall()
+	conn: Server_Conn
+	conn.scid[0] = 1
+	conn.admitted = tick
+	i := listener_test_place(&s, &conn)
+	s.touched[i] = tick
+	testing.expect_value(t, listener_evict_candidate(&s, newcomer_validated = false), -1)
+	turn_end(tick, time.time_add(wall, time.Hour))
+	testing.expect_value(t, listener_evict_candidate(&s, newcomer_validated = false), -1)
+	turn_end(time.tick_add(tick, 2 * LISTENER_EVICT_QUIET), wall)
+	testing.expect_value(t, listener_evict_candidate(&s, newcomer_validated = false), i)
 }

@@ -84,7 +84,7 @@ h3_server_request_budget_is_not_connection_idle_and_handshake_closes :: proc(t: 
 	}
 
 	assert(len(listener.peers) > 0 && listener.peers[0] != nil)
-	listener.touched[0] = time.time_add(time.now(), -time.Second)
+	listener.touched[0] = time.tick_add(time.tick_now(), -time.Second)
 	assert(listener_step(listener))
 	testing.expect(t, listener.peers[0] != nil && !listener.peers[0].dead)
 	s := live_of(listener.peers[0])

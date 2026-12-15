@@ -475,7 +475,7 @@ h3_full_table_keeps_a_validated_handshake_in_progress :: proc(t: ^testing.T) {
 		at := quic.listener_slot_take(&s.ln)
 		assert(at == i)
 		quic.listener_slot_fill(&s.ln, at, &p.conn)
-		s.touched[i] = time.now()
+		s.touched[i] = time.tick_now()
 	}
 
 	peers[0].retry.validated = true
@@ -483,7 +483,7 @@ h3_full_table_keeps_a_validated_handshake_in_progress :: proc(t: ^testing.T) {
 	quic.listener_slot_update(&s.ln, 0)
 	quic.listener_slot_update(&s.ln, 1)
 	testing.expect_value(t, listener_evict_candidate(s), -1)
-	s.touched[0] = time.time_add(time.now(), -2 * LISTENER_EVICT_QUIET)
+	s.touched[0] = time.tick_add(time.tick_now(), -2 * LISTENER_EVICT_QUIET)
 	testing.expect_value(t, listener_evict_candidate(s), 0)
 	peers[1].validated = false
 	quic.listener_slot_update(&s.ln, 1)

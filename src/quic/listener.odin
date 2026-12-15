@@ -169,7 +169,9 @@ Server_Conn :: struct {
 	keys:                                          u32,
 	keys_unrecorded:                               u8,
 	retry:                                         Retry_Admission,
-	admitted_at:                                   time.Time,
+	// When the listener admitted it, on the monotonic clock of the turn
+	// (turn_clock_tick): the age eviction weighs (listener_evict_candidate).
+	admitted:                                      time.Tick,
 	request_quiet_at:                              i64,
 	bytes_in:                                      int,
 	socket:                                        net.UDP_Socket,
@@ -278,7 +280,7 @@ Listener :: struct {
 	// The slots the arrays below have room for (len is the slots made).
 	table_size:            int,
 	peers:                 []^Server_Conn,
-	touched:               []time.Time,
+	touched:               []time.Tick,
 	slots:                 []Listener_Slot,
 	free:                  [dynamic]i32,
 	// The slots by class (Slot_Class), oldest touch (or quiet) first, and
@@ -1062,7 +1064,7 @@ listener_table_grow :: proc(s: ^Listener) -> bool {
 	if n == s.table_size {
 		size := min(s.capacity, max(16, n + n / 2))
 		peers, pe := make([]^Server_Conn, size, s.allocator)
-		touched, te := make([]time.Time, size, s.allocator)
+		touched, te := make([]time.Tick, size, s.allocator)
 		slots, se := make([]Listener_Slot, size, s.allocator)
 
 		// The free stack holds every slot at most: a slot given back never
@@ -1149,7 +1151,7 @@ listener_table_destroy :: proc(s: ^Listener) {
 // The bytes the table's own structures hold: its slot arrays, free list and
 // index. They grow with the most connections it held, and stay.
 listener_table_bytes :: proc(s: ^Listener) -> int {
-	per_slot := size_of(^Server_Conn) + size_of(time.Time) + size_of(Listener_Slot)
+	per_slot := size_of(^Server_Conn) + size_of(time.Tick) + size_of(Listener_Slot)
 	entries := len(s.index.current.entries) + len(s.index.old.entries)
 	index := entries * size_of(Index_Entry) + index_record_bytes(&s.index)
 
@@ -1213,10 +1215,12 @@ listener_slot_leave :: proc(s: ^Listener, i: int) {
 // of real handshakes still under way. Their age is their admission's, which
 // a client cannot renew the way it touches a handshake by sending again.
 listener_evict_candidate :: proc(s: ^Listener, newcomer_validated: bool = true) -> int {
-	now := turn_clock_wall()
+	// Ages on the monotonic clock: a step of the wall clock makes no
+	// handshake young or old.
+	now := turn_clock_tick()
 
-	young :: proc(p: ^Server_Conn, now: time.Time) -> bool {
-		return time.diff(p.admitted_at, now) < LISTENER_EVICT_QUIET
+	young :: proc(p: ^Server_Conn, now: time.Tick) -> bool {
+		return time.tick_diff(p.admitted, now) < LISTENER_EVICT_QUIET
 	}
 
 	if i := list_front(s.lists[.Unvalidated]); i >= 0 {
@@ -1240,7 +1244,7 @@ listener_evict_candidate :: proc(s: ^Listener, newcomer_validated: bool = true) 
 	// the one before it. Only one that has gone quiet is.
 	if i := list_front(s.lists[.Validated]); i >= 0 {
 		listener_table_visit()
-		quiet := time.diff(s.touched[i], now) >= LISTENER_EVICT_QUIET
+		quiet := time.tick_diff(s.touched[i], now) >= LISTENER_EVICT_QUIET
 
 		if quiet && (newcomer_validated || !young(s.peers[i], now)) {
 			return int(i)
@@ -1645,7 +1649,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 	n, from, metadata, e := listener_receive(s, packet[:])
 	outer_tick, outer_wall := turn_begin()
 	defer turn_end(outer_tick, outer_wall)
-	now := turn_clock_wall()
+	now := turn_clock_tick()
 	consumed = e == nil || n > 0
 
 	if received := s.hooks.received; received != nil {
@@ -1884,7 +1888,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 							conn.peer = from
 							conn.have_peer = true
 							conn.retry = admission
-							conn.admitted_at = now
+							conn.admitted = now
 							s.serials += 1
 							conn.serial = s.serials
 							conn.index = index
