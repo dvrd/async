@@ -2290,6 +2290,15 @@ server_async_record_process :: proc(
 			return 0, false
 		}
 
+		// A post-handshake message in pieces allows nothing else between
+		// them (RFC 8446 section 5.1), as server_async_record_kind holds
+		// for the asynchronous path: checked before anything is delivered.
+		if s._post_used > 0 && kind != .Handshake {
+			crypto.zero_explicit(raw_data(into), inner)
+			server_async_fail(s, net.Connection_Error.Protocol_Failed, .Invalid_Post_Handshake)
+			return 0, false
+		}
+
 		if kind == .Application_Data {
 			// The content type octet and any padding past the body.
 			crypto.zero_explicit(raw_data(into[len(body):]), inner - len(body))

@@ -3466,3 +3466,45 @@ server_async_close_after_a_partial_direct_write_sends_it_whole_then_close_notify
 	}
 	tcp_test_clean(t, &s, &a)
 }
+
+// Application data between the pieces of a post-handshake message (a
+// KeyUpdate split across records) fails the connection with
+// Invalid_Post_Handshake on the direct path as on the asynchronous one,
+// and none of it is delivered.
+@(test)
+server_async_application_data_inside_a_split_key_update_fails_both_paths :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	for direct in ([]bool{true, false}) {
+		stream: TCP_Test_Stream
+		defer tcp_test_destroy(&stream)
+		a := TCP_Test_Audit {
+			backing = context.allocator,
+		}
+		s: Server_Async_Conn
+		peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store, config = tcp_test_try_config(&stream))
+		tcp_test_record(&stream, &peer, .Handshake, []u8{24, 0})
+		tcp_test_record(&stream, &peer, .Application_Data, transmute([]u8)string("smuggled"))
+		buffer: [64]u8
+		if direct {
+			n, outcome, e := server_async_read_direct(&s, buffer[:])
+			testing.expect_value(t, n, 0)
+			testing.expect_value(t, outcome, Server_Async_Direct.Failed)
+			testing.expect(t, e != nil)
+			for b in buffer {
+				testing.expect_value(t, b, 0)
+			}
+		} else {
+			r: TCP_Test_Result
+			op := tcp_test_op(&r)
+			testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+			tcp_test_run(&stream)
+			testing.expect_value(t, r.calls, 1)
+			testing.expect_value(t, r.count, 0)
+			testing.expect(t, r.error != nil)
+		}
+		testing.expectf(t, engine_server_async_failure(&s) == Error(IO_Error.Invalid_Post_Handshake), "direct %v: %v", direct, engine_server_async_failure(&s))
+		tcp_test_run(&stream)
+		tcp_test_close(t, &s, &stream, &a)
+	}
+}
