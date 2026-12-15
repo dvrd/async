@@ -1336,8 +1336,14 @@ journal_free :: proc(c: ^Connection) -> int {
 	return len(c.tx) - c.tx_used
 }
 
+// Whether the journal has an entry free. Every path that retires a packet
+// without its acknowledgment retries its entries at once (journal_lost, a
+// timeout's, a closed model's sweep, journal_clear), so none is left to
+// sweep here; test builds check it.
 journal_room :: proc(c: ^Connection) -> bool {
-	sync_tx(c)
+	when ODIN_TEST {
+		assert(c.model.closed || journal_unheld(c) == 0, "an entry of a lost packet was kept")
+	}
 
 	return c.tx_used < len(c.tx)
 }
