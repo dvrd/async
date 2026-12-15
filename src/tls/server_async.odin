@@ -253,6 +253,15 @@ Server_Async_Conn :: struct {
 
 server_async_valid :: proc(s: ^Server_Async_Conn) -> bool { return s != nil && s._self == s }
 
+// Whether e holds value, in value's own variant: a tag check and one compare,
+// where e == value compares the whole union through a generated procedure.
+// The engine asks this of every record it reads and every write it sends.
+network_error_is :: #force_inline proc "contextless" (e: net.Network_Error, value: $T) -> bool {
+	cause, ok := e.(T)
+
+	return ok && cause == value
+}
+
 engine_server_async_server :: proc(
 	s: ^Server_Async_Conn,
 	transport: net.Async_Connection,
@@ -717,7 +726,7 @@ server_async_fail :: proc(s: ^Server_Async_Conn, e: net.Network_Error, detail: E
 		_, alerted := detail.(Protocol_Error)
 
 		if s._write_failure == nil &&
-		   e == net.Connection_Error.Protocol_Failed &&
+		   network_error_is(e, net.Connection_Error.Protocol_Failed) &&
 		   !lost &&
 		   !alerted &&
 		   !s._tx.pending &&
@@ -1494,7 +1503,8 @@ server_async_receive_error :: proc(s: ^Server_Async_Conn) -> bool {
 	}
 
 	if s._phase == .Established &&
-	   (e == net.TCP_Recv_Error.Timeout || e == net.Connection_Error.Cancelled) {
+	   (network_error_is(e, net.TCP_Recv_Error.Timeout) ||
+			   network_error_is(e, net.Connection_Error.Cancelled)) {
 		s._rx_error = nil
 		if s._read_cancel {
 			e = net.Connection_Error.Cancelled
@@ -1503,11 +1513,11 @@ server_async_receive_error :: proc(s: ^Server_Async_Conn) -> bool {
 		server_async_emit(s, .Read, e)
 	} else {
 		// An end of stream without close_notify: the detail keeps Peer_Closed.
-		if e == net.Connection_Error.Peer_Closed {
+		if network_error_is(e, net.Connection_Error.Peer_Closed) {
 			e = net.Connection_Error.Protocol_Failed
 		}
 
-		if s._phase != .Established && e == net.TCP_Recv_Error.Timeout {
+		if s._phase != .Established && network_error_is(e, net.TCP_Recv_Error.Timeout) {
 			// The handshake read found nothing past the deadline.
 			server_async_fail(s, e, .Handshake_Timeout)
 		} else {
@@ -1591,8 +1601,8 @@ server_async_receive_record :: proc(
 		h, _ := record_header_decode(s._rx_header)
 		// Complete authenticated records win transient cancellation/deadline
 		// races. Other trailing transport errors stay visible at the next read.
-		if s._rx_error == net.TCP_Recv_Error.Timeout ||
-		   s._rx_error == net.Connection_Error.Cancelled {
+		if network_error_is(s._rx_error, net.TCP_Recv_Error.Timeout) ||
+		   network_error_is(s._rx_error, net.Connection_Error.Cancelled) {
 			s._rx_error = nil
 		}
 
@@ -1945,7 +1955,9 @@ server_async_send_process :: proc(s: ^Server_Async_Conn) {
 		e = net.Connection_Error.Invalid_Count
 	}
 
-	if n == s._tx_size && (e == net.Connection_Error.Cancelled || e == net.TCP_Send_Error.Timeout) {
+	if n == s._tx_size &&
+	   (network_error_is(e, net.Connection_Error.Cancelled) ||
+			   network_error_is(e, net.TCP_Send_Error.Timeout)) {
 		e = {}
 	}
 
@@ -1963,7 +1975,7 @@ server_async_send_process :: proc(s: ^Server_Async_Conn) {
 		// How much of the record went out stays in s._tx.result.count.
 		if kind == .Data && s._phase == .Established {
 			server_async_write_fail(s, e, e)
-		} else if s._phase == .Handshaking && e == net.TCP_Send_Error.Timeout {
+		} else if s._phase == .Handshaking && network_error_is(e, net.TCP_Send_Error.Timeout) {
 			// A handshake write the client did not take by the deadline: the
 			// handshake timed out, as a read that found nothing does.
 			server_async_fail(s, e, .Handshake_Timeout)

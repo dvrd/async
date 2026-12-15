@@ -713,11 +713,30 @@ server_async_partial_record_cancel_timeout_and_resume :: proc(t: ^testing.T) {
 	}
 }
 
+// network_error_is matches the variant and the value: the same name in
+// another variant (a send's Timeout against a receive's) is not a match, and
+// nil matches nothing.
+@(test)
+network_error_is_matches_variant_and_value :: proc(t: ^testing.T) {
+	e: net.Network_Error = net.TCP_Send_Error.Timeout
+	testing.expect(t, network_error_is(e, net.TCP_Send_Error.Timeout))
+	testing.expect(t, !network_error_is(e, net.TCP_Recv_Error.Timeout))
+	testing.expect(t, !network_error_is(e, net.TCP_Send_Error.Connection_Closed))
+	testing.expect(t, !network_error_is(net.Network_Error(nil), net.TCP_Send_Error.Timeout))
+	e = net.Connection_Error.Cancelled
+	testing.expect(t, network_error_is(e, net.Connection_Error.Cancelled))
+	testing.expect(t, !network_error_is(e, net.Connection_Error.Peer_Closed))
+}
+
+// A write the transport took only in part is terminal for the write
+// direction (modes 0 and 1). A whole record that reports the cancellation or
+// the send timeout it raced is sent (modes 2 and 3); any other error, a
+// receive timeout included, is not (mode 4).
 @(test)
 server_async_partial_write_is_terminal_and_full_record_wins :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
 	defer certificate_destroy(store)
-	for mode in 0 ..< 3 {
+	for mode in 0 ..< 5 {
 		stream: TCP_Test_Stream
 		defer tcp_test_destroy(&stream)
 		a := TCP_Test_Audit {
@@ -729,15 +748,23 @@ server_async_partial_write_is_terminal_and_full_record_wins :: proc(t: ^testing.
 		if mode < 2 {
 			stream.max_write = 3
 		}
-		if mode == 1 {
+		switch mode {
+		case 1:
 			stream.write_error = {}
+		case 3:
+			stream.write_error = net.TCP_Send_Error.Timeout
+		case 4:
+			stream.write_error = net.TCP_Recv_Error.Timeout
 		}
 		r: TCP_Test_Result
 		op := tcp_test_op(&r)
 		net.async_write(server_async_connection(&s), &op, []u8{1, 2, 3})
 		tcp_test_run(&stream)
 		testing.expect_value(t, r.calls, 1)
-		if mode < 2 {
+		if mode == 4 {
+			testing.expect_value(t, r.error, net.Network_Error(net.TCP_Recv_Error.Timeout))
+			testing.expect(t, !stream.closed)
+		} else if mode < 2 {
 			// Terminal for the write direction only: the transport stays
 			// open for reads and later writes fail at once.
 			testing.expect(t, r.error != nil)
