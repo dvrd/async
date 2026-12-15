@@ -1670,3 +1670,30 @@ h3_stream_slot_pages_come_and_go_with_streams :: proc(t: ^testing.T) {
 	testing.expect(t, live_slot(p, LIVE_SLOT_PAGE) == nil, "no slot without its page")
 	testing.expect(t, size_of(Live) < 200 * 1024, "a Live holds one page of slots in place")
 }
+
+// A peer's unidirectional stream gives its receive buffer back once it holds
+// no part of a frame, and keeps it while it holds one; a request stream
+// keeps its own. Before, the peer's control and QPACK streams held theirs
+// (18 KB each) for the connection's life.
+@(test)
+h3_idle_peer_streams_give_their_buffers_back :: proc(t: ^testing.T) {
+	p := new(Live)
+	defer free(p)
+	defer live_slots_free(p)
+	control := live_in_stream(p, 2)
+	encoder := live_in_stream(p, 6)
+	request := live_in_stream(p, 0)
+
+	for slot in ([3]^In_Stream{control, encoder, request}) {
+		assert(live_slot_buffer(p, slot))
+	}
+
+	// The encoder stream holds the start of an instruction.
+	encoder.contig = 3
+	live_slot_buffers_settle(p)
+	testing.expect(t, control.buf == nil, "the drained control stream gave its buffer back")
+	testing.expect(t, encoder.buf != nil, "a stream holding a partial frame keeps its buffer")
+	testing.expect(t, request.buf != nil, "a request stream keeps its buffer")
+	assert(live_slot_buffer(p, control))
+	testing.expect(t, control.buf != nil, "the next octets take a buffer again")
+}

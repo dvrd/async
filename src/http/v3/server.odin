@@ -2805,6 +2805,25 @@ live_slot :: proc(state: ^Live, index: int) -> ^In_Stream {
 	return slot
 }
 
+// Gives back the receive buffers of the peer's unidirectional streams that
+// hold no part of a frame (their control and QPACK streams, idle most of a
+// connection's life): the next octets on one take a buffer again
+// (live_slot_buffer). Called where a quiet connection is passed by.
+live_slot_buffers_settle :: proc(state: ^Live) {
+	for slot_at in 0 ..< LIVE_STREAMS {
+		slot := live_slot_at(state, slot_at) or_continue
+
+		if !slot.used || slot.id & 2 == 0 || slot.buf == nil || slot.parsed != slot.contig {
+			continue
+		}
+
+		crypto.zero_explicit(raw_data(slot.buf), len(slot.buf))
+		delete(slot.buf, live_allocator(state))
+		slot.buf = nil
+		slot.parsed, slot.contig = 0, 0
+	}
+}
+
 // Gives back the pages none of whose slots is in use, their slots' storage
 // first. Called where nothing holds a slot: a connection passed by as
 // quiet, and its close.
@@ -4444,6 +4463,7 @@ server_service_one :: proc(s: ^Server, i: int, now: i64, complete: bool) {
 		if p.quiet {
 			live_spares_free(p)
 			live_slot_pages_settle(p)
+			live_slot_buffers_settle(p)
 		}
 
 		server_ready_leave(s, p)
