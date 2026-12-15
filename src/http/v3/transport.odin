@@ -1682,14 +1682,16 @@ live_timing_tick :: proc(s: ^Live) -> bool {
 	}
 
 	// While the socket still gives the peer's datagrams (phase_hold), the
-	// handshake deadline and the idle timeout wait for them: a deadline that
-	// passed while this side was not scheduled is not charged to a peer whose
-	// input is already there. An established connection's idle timer is the
-	// transport's, which every quic entry point judges first; live_hold holds
-	// it too (quic.Connection.idle_hold).
+	// handshake deadline, the idle timeout and the no-request limit wait for
+	// them: a deadline that passed while this side was not scheduled is not
+	// charged to a peer whose input is already there, such as a request
+	// queued behind the datagram just taken. An established connection's
+	// idle timer is the transport's, which every quic entry point judges
+	// first; live_hold holds it too (quic.Connection.idle_hold). The age
+	// limit runs from admission, whatever the peer sends.
 	if s.phase_hold {
 		live_duration_tick(s)
-		return live_request_idle_tick(s, now)
+		return true
 	}
 
 	if idle_expired(&s.transport, &s.idle, s.adopted || s.early_started, now) {

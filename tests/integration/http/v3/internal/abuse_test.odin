@@ -1105,6 +1105,59 @@ h3_quick_requests_refresh_the_quiet_clock :: proc(t: ^testing.T) {
 	testing.expect_value(t, server.listener.admitted, u64(1))
 }
 
+// A request that waits in the server's socket while the server is not
+// scheduled is taken in before the no-request limit is judged: the
+// connection stays. The server is held 2.5 s, past the 1.5 s limit, while the
+// client's third request waits. Before, the limit was judged on the first
+// datagram the server took after the hold, with the request still queued
+// behind it ("quiet 3184 ms, in flight false"): GOAWAY went out, and the
+// client opened a second connection for its next request. A loaded host
+// did the same in full runs (h3_quick_requests_refresh_the_quiet_clock,
+// h3_connection_with_periodic_requests_stays_open).
+@(test)
+h3_quiet_clock_waits_for_a_request_held_in_the_socket :: proc(t: ^testing.T) {
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	server := new(Abuse_Server)
+	defer free(server)
+	server.listener.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = store,
+		on_request           = abuse_handler,
+		on_request_user      = server,
+		idle                 = {timeout = 10 * time.Second},
+		request_idle_timeout = 1500 * time.Millisecond,
+	}
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	held := Abuse_Held {
+		server = server,
+		at     = 1200 * time.Millisecond,
+		hold   = 2500 * time.Millisecond,
+	}
+	worker := thread.create_and_start_with_poly_data(&held, abuse_held_worker)
+	pool := new(Pool)
+	defer free(pool)
+
+	for index in 0 ..< 4 {
+		r := abuse_request(pool, port, roots)
+		if !testing.expectf(t, r.error == .None && r.status == 200, "request %d: %v", index, r.error) {
+			break
+		}
+		time.sleep(900 * time.Millisecond)
+	}
+
+	pool_close(pool)
+	sync.atomic_store(&server.stop, true)
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expect_value(t, server.listener.admitted, u64(1))
+}
+
 // Review (F2): an Initial whose token the listener cannot open (a NEW_TOKEN
 // token of other software, a Retry token of an earlier process) is taken as
 // one without a token (RFC 9000 section 8.1.3): an idle listener admits it,
