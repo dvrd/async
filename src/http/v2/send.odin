@@ -50,7 +50,11 @@ Send_Stream_State :: struct {
 // Calls watch(user, stream) whenever the connection moves a stream's output
 // by itself, after its producer queued it: a DATA frame is cut for it (as
 // flow control lets the flush cut one), one of its frames leaves the output
-// queue (written, or dropped with the stream), or its queued body is dropped.
+// queue (written, or dropped with the stream), or its queued body is dropped;
+// and whenever the peer's credit grows the stream's send window (a
+// WINDOW_UPDATE for it, or SETTINGS raising the initial window), so a
+// producer that waits for credit before it queues anything is told it came
+// (send_window_credited).
 // Its Stream_Output differs then from what it was before. A producer that
 // waits for its stream's output to move is told so, instead of asking every
 // stream after every flush and write. watch runs inside the connection's own
@@ -69,6 +73,17 @@ connection_output_watch :: proc(c: ^Connection, watch: Output_Watch, user: rawpt
 	}
 
 	return nil
+}
+
+// Tells the watch that the peer's credit grew stream's send window from
+// before to after (connection_output_watch). A SETTINGS that lowers the
+// initial window moves nothing a producer waits for.
+send_window_credited :: proc(s: ^Connection_State, stream: Stream_Handle, before, after: i64) {
+	assert(stream.stream_id != 0)
+
+	if after > before {
+		send_watch_note(s, stream)
+	}
 }
 
 // Tells the watch (connection_output_watch) that stream's output moved.
@@ -1639,6 +1654,17 @@ Stream_Output :: struct {
 	// waiting for a chunk wakes that many. A connection without a pool
 	// takes any number (max(int)).
 	pool_free: int,
+	// The stream's send window and the connection's, in octets: a chunk
+	// queued past the smaller of the two waits in the engine, holding its
+	// place in the send pool, until the peer grants credit (a WINDOW_UPDATE,
+	// or SETTINGS raising the initial window). A producer that shares the
+	// pool queues no more than the window lets out, and nothing while the
+	// window is short of a frame (output_window_short), so a peer that grants
+	// no credit pins no chunk. Credit to the stream is a move of its output
+	// (connection_output_watch); the connection's is not, since it belongs to
+	// no stream.
+	window:            i64,
+	connection_window: i64,
 }
 
 // Owner-serialized, read-only: the stream's output in detail, the parts
@@ -1665,8 +1691,10 @@ connection_stream_output :: proc(c: ^Connection, handle: Stream_Handle) -> (Stre
 
 	result := Stream_Output {
 		chunks    = runtime._send_queue._count,
-		end       = runtime._send.final_queued && runtime._handle == handle,
-		data_sent = runtime._send.framed,
+		end               = runtime._send.final_queued && runtime._handle == handle,
+		data_sent         = runtime._send.framed,
+		window            = runtime._send_window,
+		connection_window = s._inbound._send_window,
 	}
 
 	if pool := s._send._pool; pool != nil {

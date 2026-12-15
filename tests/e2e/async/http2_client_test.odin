@@ -989,11 +989,15 @@ h2_client_talks_to_the_server_facade :: proc(t: ^testing.T) {
 	free(client, runtime.heap_allocator())
 }
 
-// An allocator that refuses the next allocation of one size, once, and passes
-// everything else to the heap.
+// An allocator that refuses one allocation, once, and passes everything else
+// to the heap. The allocation is named by its site, not its size alone: the
+// procedure that asks for it (the caller location new passes on) and the
+// size. Another allocation of the same size elsewhere (an engine's stream
+// table once matched H2_Tunnel_State's) is not refused in its place.
 H2C_Refuse_Once :: struct {
-	size:     int,
-	refusals: int,
+	procedure: string,
+	size:      int,
+	refusals:  int,
 }
 
 h2c_refuse_once :: proc(
@@ -1009,7 +1013,7 @@ h2c_refuse_once :: proc(
 ) {
 	state := cast(^H2C_Refuse_Once)data
 	if mode == .Alloc || mode == .Alloc_Non_Zeroed {
-		if size == state.size && state.refusals > 0 {
+		if size == state.size && loc.procedure == state.procedure && state.refusals > 0 {
 			state.refusals -= 1
 			return nil, .Out_Of_Memory
 		}
@@ -1061,8 +1065,9 @@ h2_tunnel_open_that_fails_after_its_stream_opened_releases_the_exchange :: proc(
 	app: H2E_App
 	h2e_app_start(&app, &r, {enable_connect_protocol = true})
 	refuse := H2C_Refuse_Once {
-		size     = size_of(async.H2_Tunnel_State),
-		refusals = 1,
+		procedure = "h2_tunnel_create",
+		size      = size_of(async.H2_Tunnel_State),
+		refusals  = 1,
 	}
 	s: H2C_Tunnel_Oom
 	client := new(H2C, runtime.heap_allocator())

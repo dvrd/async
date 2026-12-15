@@ -1649,7 +1649,9 @@ receive_control :: proc(s: ^Connection_State) -> Receive_Step {
 				return { work_used = 1, error = window_error, scope = window_error_scope }
 			}
 
+			before := runtime._send_window
 			runtime._send_window = next
+			send_window_credited(s, handle, before, next)
 		}
 	case:
 		return { work_used = 1, error = .Internal_Error, scope = .Connection }
@@ -2771,7 +2773,9 @@ control_settings_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 					}
 
 				} else {
+					before := runtime._send_window
 					runtime._send_window += tx.preview.initial_window_delta
+					send_window_credited(s, runtime._handle, before, runtime._send_window)
 				}
 			}
 		case .Commit:

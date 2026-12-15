@@ -849,6 +849,79 @@ h2_output_watch_hears_each_move :: proc(t: ^testing.T) {
 	assert(connection_destroy(&c) == nil)
 }
 
+// Stream_Output carries the stream's send window and the connection's, and
+// the watch hears each credit the peer grants the stream: a WINDOW_UPDATE for
+// it, or SETTINGS raising the initial window. A producer that waits for
+// credit before it queues anything (the server keeps a stream whose window is
+// short of a frame off its send pool) learns of it so, at no cost per pass. A
+// SETTINGS lowering the window, and the connection's credit, which belongs to
+// no stream, are not heard.
+@(test)
+h2_output_watch_hears_credit_to_a_stream :: proc(t: ^testing.T) {
+	c: Connection
+	stream := test_gather_start(t, &c, 15, rt.heap_allocator())
+	output, ok := connection_stream_output(&c, stream)
+	testing.expect(t, ok)
+	testing.expect_value(t, output.window, i64(0x7fffffff))
+	testing.expect_value(t, output.connection_window, i64(65535 + 0x100000))
+	w := Test_Watch{stream = stream}
+	testing.expect_value(t, connection_output_watch(&c, test_watch_note, &w), nil)
+	id := stream.stream_id
+	capture: Test_Receive_Capture
+
+	// SETTINGS_INITIAL_WINDOW_SIZE 0 closes the window: no credit.
+	wire: Test_Receive_Wire
+	test_receive_frame(&wire, 4, 0, 0, []u8{0, 4, 0, 0, 0, 0})
+	assert(test_receive_drive(t, &c, &capture, wire.bytes[:wire.n]).error == nil)
+	output, _ = connection_stream_output(&c, stream)
+	testing.expect_value(t, output.window, i64(0))
+	testing.expect_value(t, w.calls, 0)
+
+	// A WINDOW_UPDATE opens it, and one more grows it.
+	wire = {}
+	test_receive_frame(&wire, 8, 0, id, []u8{0, 0, 0, 10})
+	assert(test_receive_drive(t, &c, &capture, wire.bytes[:wire.n]).error == nil)
+	output, _ = connection_stream_output(&c, stream)
+	testing.expect_value(t, output.window, i64(10))
+	testing.expect_value(t, w.calls, 1)
+	wire = {}
+	test_receive_frame(&wire, 8, 0, id, []u8{0, 0, 0, 5})
+	assert(test_receive_drive(t, &c, &capture, wire.bytes[:wire.n]).error == nil)
+	output, _ = connection_stream_output(&c, stream)
+	testing.expect_value(t, output.window, i64(15))
+	testing.expect_value(t, w.calls, 2)
+
+	// The body spends the window; the frame cut for it, and its write, are
+	// moves of their own.
+	source, allocation := owned_send_fixture(15)
+	assert(allocation)
+	assert(connection_send_data(&c, stream, &source, false) == nil)
+	assert(connection_flush(&c, 1 << 20).error == nil)
+	_ = test_receive_output(&c, &capture)
+	output, _ = connection_stream_output(&c, stream)
+	testing.expect_value(t, output.window, i64(0))
+	testing.expect_value(t, output.connection_window, i64(65535 + 0x100000 - 15))
+	w.calls = 0
+
+	// The connection's credit is no stream's.
+	wire = {}
+	test_receive_frame(&wire, 8, 0, 0, []u8{0, 0, 0, 20})
+	assert(test_receive_drive(t, &c, &capture, wire.bytes[:wire.n]).error == nil)
+	output, _ = connection_stream_output(&c, stream)
+	testing.expect_value(t, output.connection_window, i64(65535 + 0x100000 + 5))
+	testing.expect_value(t, w.calls, 0)
+
+	// SETTINGS raising the initial window opens the spent one.
+	wire = {}
+	test_receive_frame(&wire, 4, 0, 0, []u8{0, 4, 0, 0, 0, 100})
+	assert(test_receive_drive(t, &c, &capture, wire.bytes[:wire.n]).error == nil)
+	output, _ = connection_stream_output(&c, stream)
+	testing.expect_value(t, output.window, i64(100))
+	testing.expect_value(t, w.calls, 1)
+	testing.expect_value(t, w.other, 0)
+	assert(connection_destroy(&c) == nil)
+}
+
 owned_send_fixture :: proc(n: int) -> (owned.Chunk, bool) {
 	chunk, error := owned.allocate(n, rt.heap_allocator())
 

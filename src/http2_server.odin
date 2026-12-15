@@ -318,6 +318,26 @@ H2_Server :: struct {
 	// tunnel not woken takes no chunk (h2_server_pool_barrier).
 	_pool_woken:    int,
 	_pool_tunnels:  ^H2_Server_Stream,
+	// The credit waiters for the connection's window: requests whose next
+	// DATA frame has no room in the connection's send window, in the order
+	// they began to wait (h2_server_credit_park). A request whose send window
+	// is short of a frame takes no send pool chunk: the engine would hold the
+	// chunk until credit came, and a client that grants none would pin the
+	// pool for response_idle_timeout while every other stream waits for a
+	// chunk. The connection's credit belongs to no stream, so each output
+	// pass reads the connection's window once while any waits here, and wakes
+	// them all to the ready list once it reaches what one of them waits for
+	// (h2_server_credit_wake). A
+	// request that waits for its own stream's window is on no list: the
+	// engine's watch reports each credit to it (h2_server_output_watch).
+	_credit_head:   ^H2_Server_Stream,
+	_credit_tail:   ^H2_Server_Stream,
+	_credit_count:  int,
+	// No more than the smallest window a waiter here waits for
+	// (H2_Server_Stream.credit_least): the pass wakes them once the
+	// connection's window reaches it, which only a WINDOW_UPDATE for the
+	// connection does, so a window that stays short wakes nobody again.
+	_credit_least:  i64,
 	// The deadline heap and the slot index below, reserved together at
 	// h2_server_begin from the stream limit (h2_server_reserve): nothing of
 	// the schedule is allocated after it.
@@ -1405,12 +1425,17 @@ h2_tunnel_write :: proc(t: ^H2_Tunnel, data: []u8) -> (int, Error) {
 	}
 
 	d := state.driver
+	// What the window must hold before the write goes, until a write goes:
+	// readiness judges by it too, so the credit that lets it go wakes the
+	// step that waits for it.
+	state.write_need = len(data)
+	room := h2_tunnel_room(state, true)
 
-	if h2_tunnel_room(state, true) == 0 {
+	if room == 0 {
 		return 0, .Pending
 	}
 
-	amount := min(len(data), d.limits.frame_payload_bytes)
+	amount := min(len(data), room)
 	chunk, copied := owned.copy_bounded(data[:amount], amount, d.allocator)
 
 	if copied != nil {
@@ -1430,6 +1455,8 @@ h2_tunnel_write :: proc(t: ^H2_Tunnel, data: []u8) -> (int, Error) {
 
 		return 0, h2_engine_error(sent)
 	}
+
+	state.write_need = 0
 
 	if d.hooks.pool_took != nil {
 		d.hooks.pool_took(d.hooks.owner, state)
@@ -1522,15 +1549,15 @@ h2_tunnel_readable :: proc(t: ^H2_Tunnel) -> (bytes: int, remote_fin: bool) {
 	return h2_input_bytes(state.driver, &state.input), state.input.end
 }
 
-// The bytes a write would hand the engine now: the frame payload size when
-// the stream has no frame waiting to leave and the send pool takes a chunk
-// for it now, 0 otherwise or once the output ended. It is "the engine takes a
-// frame of this size now", not the peer's flow-control window: a frame the
-// window holds back stays waiting and the next write is .Pending until it
-// left. 0 may also mean "not this tunnel's turn": requests or tunnels wait
-// for the pool's chunks before it. Only a write joins that queue (its
-// .Pending); asking here does not, and the tunnel's readiness changes when
-// its turn comes.
+// The bytes a write would hand the engine now: the frame payload size, or the
+// peer's open flow-control window (the stream's or the connection's, the
+// smaller) when that is smaller, when the stream has no frame waiting to
+// leave and the send pool takes a chunk for it now; 0 otherwise, without a
+// window, or once the output ended. A frame still waiting makes the next
+// write .Pending until it left. 0 may also mean "not this tunnel's turn":
+// requests or tunnels wait for the pool's chunks before it. Only a write
+// joins that queue (its .Pending); asking here does not, and the tunnel's
+// readiness changes when its turn comes.
 h2_tunnel_writable :: proc(t: ^H2_Tunnel) -> int {
 	if !h2_tunnel_owner_or_idle(t, "h2_tunnel_writable") {
 		return 0
@@ -1635,9 +1662,12 @@ H2_Driver_Hooks :: struct {
 	busy:    proc(owner: rawptr) -> bool,
 	// Whether a tunnel may take a send pool chunk now (h2_tunnel_room):
 	// room says the pool has one; wants says a write asks for it, and a
-	// refused one waits its turn. pool_took: the tunnel took the chunk. nil:
-	// a tunnel takes a chunk whenever the pool has one.
-	pool_admit:   proc(owner: rawptr, state: ^H2_Tunnel_State, room, wants: bool) -> bool,
+	// refused one waits its turn; blocked says the engine holds its write
+	// back whatever the pool's room (h2_tunnel_blocked), so it may not take
+	// one, and keeps its turn for when it is free. pool_took: the tunnel took
+	// the chunk. nil: a tunnel takes a chunk whenever the pool has one and it
+	// is not blocked.
+	pool_admit:   proc(owner: rawptr, state: ^H2_Tunnel_State, room, wants, blocked: bool) -> bool,
 	pool_took:    proc(owner: rawptr, state: ^H2_Tunnel_State),
 }
 
@@ -1829,6 +1859,9 @@ H2_Tunnel_State :: struct {
 	readiness:                                  H2_Tunnel_Readiness,
 	// h2_tunnel_wake_at: step the attached step once this passed.
 	wake_at:                                    Deadline,
+	// The octets of the last write asked for, until a write goes: the send
+	// window it waits for is no more than this (h2_tunnel_window_least).
+	write_need:                                 int,
 }
 
 h2_driver_init :: proc(
@@ -3373,7 +3406,13 @@ h2_tunnel_event :: proc(
 
 // wants: a write asks for the room. A write the send pool, or the streams
 // waiting for its chunks, refuse waits its turn among them (H2_Driver_Hooks
-// .pool_admit); its readiness changes when its turn comes.
+// .pool_admit); its readiness changes when its turn comes. A tunnel held back
+// by the engine (h2_tunnel_blocked: its own frame still queued, or a send
+// window short of its write) has no room either, and does not wait among the
+// pool's waiters: the role keeps its turn for when it is free again. The room
+// is no more than the send window lets out. h2_driver_tunnels reads every
+// tunnel's readiness on each pass, so the credit or the frame's write makes
+// it writable, or puts it back among the waiters where its turn was.
 h2_tunnel_room :: proc(state: ^H2_Tunnel_State, wants := false) -> int {
 	if state.closed { return 0 }
 	if state.fin_sent { return 0 }
@@ -3384,20 +3423,53 @@ h2_tunnel_room :: proc(state: ^H2_Tunnel_State, wants := false) -> int {
 	d := state.driver
 	output, ok := http2.connection_stream_output(&d.engine, state.handle)
 
-	if !ok || !h2_output_room(output) {
+	if !ok {
 		return 0
 	}
 
+	blocked := h2_tunnel_blocked(state, output)
+
 	if d.hooks.pool_admit != nil {
-		if !d.hooks.pool_admit(d.hooks.owner, state, output.room, wants) {
+		if !d.hooks.pool_admit(d.hooks.owner, state, output.room, wants, blocked) {
 			return 0
 		}
 
-	} else if !output.room {
+	} else if blocked || !output.room {
 		return 0
 	}
 
-	return d.limits.frame_payload_bytes
+	assert(!blocked)
+	open := min(output.window, output.connection_window)
+	assert(open > 0)
+	return int(min(i64(d.limits.frame_payload_bytes), open))
+}
+
+// Whether the engine holds the tunnel's next write back, whatever the send
+// pool's room: a frame or chunk of its own is still queued (h2_output_room),
+// or the open send window, the stream's or the connection's, is short of the
+// write (h2_tunnel_window_least).
+h2_tunnel_blocked :: proc(state: ^H2_Tunnel_State, output: http2.Stream_Output) -> bool {
+	if !h2_output_room(output) {
+		return true
+	}
+
+	return min(output.window, output.connection_window) < h2_tunnel_window_least(state)
+}
+
+// The send window the tunnel's next write waits for, as the engine's rule
+// against a data dribble has it (CVE-2019-9511, output_window_short): its
+// smallest DATA frame (H2_Limits.data_frame_min_bytes), or the whole of the
+// last write asked for (write_need) when that is smaller. A client that keeps
+// the window below it gets no octet, rather than a frame per octet of credit.
+h2_tunnel_window_least :: proc(state: ^H2_Tunnel_State) -> i64 {
+	least := i64(http2.data_frame_min_effective(state.driver.limits))
+	assert(least > 0)
+
+	if state.write_need > 0 {
+		least = min(least, i64(state.write_need))
+	}
+
+	return least
 }
 
 h2_tunnel_readiness :: proc(state: ^H2_Tunnel_State) -> H2_Tunnel_Readiness {
@@ -3493,8 +3565,18 @@ H2_Server_Stream :: struct {
 	pool_wait, pool_woken:    bool,
 	pool_prev, pool_next:     ^H2_Server_Stream,
 	// Its place in the waiters' order, from when it first parked: a woken
-	// waiter refused again keeps it.
+	// waiter refused again keeps it, and so does a waiter that left the pool
+	// to wait for credit (pool_kept) until it takes a chunk.
 	pool_ticket:              u64,
+	pool_kept:                bool,
+	// What credit the request waits for before its next DATA frame takes a
+	// send pool chunk (h2_server_credit_park), and its neighbours among the
+	// connection's credit waiters (_credit_head).
+	credit:                   H2_Server_Credit,
+	credit_prev, credit_next: ^H2_Server_Stream,
+	// The window its next DATA frame waits for, in octets: the engine's
+	// smallest frame, or the rest of the chunk when that is smaller.
+	credit_least:             i64,
 	// Its place in the deadline heap plus one, zero when it has none, and
 	// the earliest of deadline and rate_check when it was filed there
 	// (h2_server_due_file).
@@ -3521,6 +3603,24 @@ H2_Server_Stream :: struct {
 	// CONNECT.
 	oversized, unhandled:     bool,
 	answer:                   int,
+}
+
+// The send window a request waits for (H2_Server_Stream.credit): its own
+// stream's, whose credit the engine's watch reports, or the connection's,
+// which the output pass reads while any request waits for it.
+H2_Server_Credit :: enum u8 {
+	None,
+	Stream,
+	Connection,
+}
+
+// Why a step of a response (h2_server_output) took nothing: it waits for a
+// send pool chunk (Pool), or for flow-control credit before it takes one
+// (Credit).
+H2_Server_Wait :: enum u8 {
+	None,
+	Pool,
+	Credit,
 }
 
 // Resolves a configuration: defaults, validity and the limits.
@@ -4723,6 +4823,12 @@ h2_server_tunnel_closed_step :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 // any waits or is woken, a request or tunnel not woken queues behind them
 // (h2_server_pool_barrier). A waiter costs no visit until a chunk is free for
 // it, however long the pool stays full.
+//
+// A request whose send window, its stream's or the connection's, is short of
+// its next DATA frame takes no chunk: it waits for credit
+// (h2_server_credit_park), off the ready list and the pool waiters, and the
+// credit brings it back (the engine's watch for its stream's, the pass's
+// h2_server_credit_wake for the connection's), keeping its ticket.
 h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 	if s._high == 0 {
 		return false
@@ -4730,9 +4836,8 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 
 	h2_server_due_take(s)
 	h2_server_tunnels_poll(s)
+	progress := h2_server_credit_wake(s)
 	h2_server_pool_wake(s, true)
-
-	progress := false
 	// The streams on the list as the pass begins, each once: a stream that
 	// joins it during the pass, or stays on it, waits for the next pass.
 	count := s._ready_count
@@ -4786,6 +4891,10 @@ h2_server_visit :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 	if st.request.closed {
 		return false
 	}
+
+	// The credit it waited for came, or something else brought it here: its
+	// steps below find whether it still waits.
+	h2_server_credit_leave(s, st)
 
 	if st.tunnel != nil {
 		if !st.tunnel.closed {
@@ -4881,21 +4990,25 @@ h2_server_visit :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 	known := &output if read else nil
 
 	for step in 0 ..< H2_OUTPUT_STEPS {
-		was_refused := false
-		stepped := h2_server_output(s, st, &was_refused, known)
+		wait := H2_Server_Wait.None
+		stepped := h2_server_output(s, st, &wait, known)
 		known = nil
 
 		if stepped {
 			progress = true
 		}
 
-		if was_refused {
+		switch wait {
+		case .None:
+		case .Pool:
 			h2_server_pool_park(s, st)
+		case .Credit:
+			h2_server_credit_park(s, st)
 		}
 
 		// A response just ended has its last frame or chunk queued: no
 		// step of it is due before the engine moves that.
-		if !stepped || was_refused || st.request.closed || st.final_sent {
+		if !stepped || wait != .None || st.request.closed || st.final_sent {
 			break
 		}
 
@@ -5007,31 +5120,36 @@ h2_server_unschedule :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 	h2_server_due_remove(s, st)
 	h2_server_pool_leave(s, st)
 	h2_server_pool_unwake(s, st)
+	h2_server_credit_leave(s, st)
 }
 
 // Puts st among the pool waiters: its next DATA frame, or its tunnel's next
 // write, needs a send pool chunk the pool has none of, or that the waiters
 // before it come first for. A new waiter takes the next ticket and goes
-// last; a woken waiter refused again goes back where its ticket puts it,
-// ahead of every later waiter, so the woken that are refused again keep their
-// order. One already waiting keeps its place (an event put it on the ready
-// list, and its visit found it still waiting). The visit that parks it does
-// not put it on the ready list for its output; something else in the visit
-// may (a deadline judged once more, a measured body), and it stays there for
-// that.
+// last; a woken waiter refused again, or one that left the waiters to wait
+// for credit (pool_kept), goes back where its ticket puts it, ahead of every
+// later waiter, so the woken that are refused again keep their order, and a
+// credit wait does not send a waiter to the back. One already waiting keeps
+// its place (an event put it on the ready list, and its visit found it still
+// waiting). The visit that parks it does not put it on the ready list for its
+// output; something else in the visit may (a deadline judged once more, a
+// measured body), and it stays there for that.
 h2_server_pool_park :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 	assert(!st.request.closed)
-	woken := st.pool_woken
+	assert(st.credit == .None)
+	kept := st.pool_woken || st.pool_kept
 	h2_server_pool_unwake(s, st)
 
 	if st.pool_wait {
+		assert(!st.pool_kept)
 		return
 	}
 
 	st.pool_wait = true
+	st.pool_kept = false
 	s._pool_count += 1
 
-	if !woken {
+	if !kept {
 		// A new ticket is the largest: the waiter goes last.
 		s._pool_tickets += 1
 		st.pool_ticket = s._pool_tickets
@@ -5098,13 +5216,15 @@ h2_server_pool_leave :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 // Wakes as many pool waiters as the send pool has chunks free, first refused
 // first, less those woken that have not had their turn (they are owed a
 // chunk already): a request to the ready list among the woken at its head, a
-// tunnel to its turn in this pass's tunnel step. reclaim (at the pass's
-// start): the tunnels woken before had that turn. One read of the pool, and
-// none while nobody waits. pool_free counts chunks of frame_payload_bytes,
-// and no DATA frame's chunk is larger (a chunk moved whole is no larger than
-// a frame's payload, h2_server_body_movable; a copy is a frame's payload at
-// most), so each woken waiter finds the room it was woken for. True when it
-// woke any.
+// tunnel to its turn in this pass's tunnel step, unless the engine holds its
+// write back (h2_server_pool_held): that one keeps its ticket and leaves the
+// waiters (h2_server_pool_hold), and the chunk goes to the next. reclaim (at
+// the pass's start): the tunnels woken before had that turn. One read of the
+// pool and one of each tunnel it would wake, and none while nobody waits.
+// pool_free counts chunks of frame_payload_bytes, and no DATA frame's chunk
+// is larger (a chunk moved whole is no larger than a frame's payload,
+// h2_server_body_movable; a copy is a frame's payload at most), so each
+// woken waiter finds the room it was woken for. True when it woke any.
 h2_server_pool_wake :: proc(s: ^H2_Server, reclaim: bool) -> bool {
 	if reclaim {
 		// The tunnels woken before had their turn in the tunnel step: one
@@ -5131,6 +5251,14 @@ h2_server_pool_wake :: proc(s: ^H2_Server, reclaim: bool) -> bool {
 
 	for free > 0 && s._pool_head != nil {
 		st := s._pool_head
+
+		if st.tunnel != nil && h2_server_pool_held(s, st) {
+			// The chunk goes to the next waiter: one woken for it could not
+			// take it. The tunnel keeps its turn for when it can.
+			h2_server_pool_hold(s, st, false)
+			continue
+		}
+
 		h2_server_pool_leave(s, st)
 		st.pool_woken = true
 		s._pool_woken += 1
@@ -5153,6 +5281,15 @@ h2_server_pool_wake :: proc(s: ^H2_Server, reclaim: bool) -> bool {
 	}
 
 	return count > 0
+}
+
+// Whether the engine holds a waiting tunnel's write back (h2_tunnel_blocked),
+// or its stream is gone: a wake would be wasted on it.
+h2_server_pool_held :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
+	assert(st.tunnel != nil)
+	output, ok := http2.connection_stream_output(&s._driver.engine, st.handle)
+
+	return !ok || h2_tunnel_blocked(st.tunnel, output)
 }
 
 // The woken waiter st had its turn: it took its chunk, was refused again, or
@@ -5187,6 +5324,118 @@ h2_server_pool_unwake :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 // waiters: some wait, or were woken and have not had their turn.
 h2_server_pool_barrier :: proc(s: ^H2_Server) -> bool {
 	return s._pool_count > 0 || s._pool_woken > 0
+}
+
+// Puts st among the credit waiters: its stream's send window or the
+// connection's is short of its next DATA frame (credit_least), so it takes
+// no send pool chunk until the client grants credit. A pool waiter, or a
+// woken one, leaves the pool waiters and gives the chunk it was woken for to
+// the next (the pass's last h2_server_pool_wake), but keeps its ticket
+// (pool_kept): once the credit comes, it waits for a chunk where it waited
+// before. Waiting costs no visit: a request that waits for its own stream's
+// window is woken by the engine's watch on each credit to it
+// (h2_server_output_watch), and one that waits for the connection's by the
+// pass that finds the connection's window grown (h2_server_credit_wake). Its
+// deadlines stay in the heap, so a client that never grants credit still has
+// the stream reset after response_idle_timeout.
+h2_server_credit_park :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
+	assert(!st.request.closed)
+	assert(st.tunnel == nil)
+	assert(st.credit == .None)
+	assert(st.credit_least > 0)
+	output, ok := http2.connection_stream_output(&s._driver.engine, st.handle)
+	assert(ok)
+	assert(min(output.window, output.connection_window) < st.credit_least)
+
+	if st.pool_wait || st.pool_woken {
+		st.pool_kept = true
+	}
+
+	h2_server_pool_leave(s, st)
+	h2_server_pool_unwake(s, st)
+
+	if output.window < st.credit_least {
+		st.credit = .Stream
+		return
+	}
+
+	if s._credit_count == 0 || st.credit_least < s._credit_least {
+		s._credit_least = st.credit_least
+	}
+
+	st.credit = .Connection
+	st.credit_prev, st.credit_next = s._credit_tail, nil
+
+	if s._credit_tail == nil {
+		s._credit_head = st
+	} else {
+		s._credit_tail.credit_next = st
+	}
+
+	s._credit_tail = st
+	s._credit_count += 1
+}
+
+// Takes st off the credit waiters, whatever credit it waited for.
+h2_server_credit_leave :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
+	credit := st.credit
+	st.credit = .None
+
+	if credit != .Connection {
+		assert(st.credit_prev == nil && st.credit_next == nil)
+		return
+	}
+
+	assert(s._credit_count > 0)
+
+	if st.credit_prev == nil {
+		s._credit_head = st.credit_next
+	} else {
+		st.credit_prev.credit_next = st.credit_next
+	}
+
+	if st.credit_next == nil {
+		s._credit_tail = st.credit_prev
+	} else {
+		st.credit_next.credit_prev = st.credit_prev
+	}
+
+	st.credit_prev, st.credit_next = nil, nil
+	s._credit_count -= 1
+}
+
+// Wakes the requests that wait for the connection's send window, in the order
+// they began to wait, once a WINDOW_UPDATE grew it to the smallest window one
+// of them waits for (_credit_least): each joins the ready list, and its visit
+// takes its chunk, waits for one where its ticket puts it, or waits for more
+// credit, by then for a window past the one the connection has. One read of
+// the engine, and none while nobody waits. True when it woke any.
+h2_server_credit_wake :: proc(s: ^H2_Server) -> bool {
+	head := s._credit_head
+
+	if head == nil {
+		return false
+	}
+
+	output, ok := http2.connection_stream_output(&s._driver.engine, head.handle)
+	assert(ok)
+
+	if output.connection_window < s._credit_least {
+		return false
+	}
+
+	count := 0
+
+	for s._credit_head != nil {
+		st := s._credit_head
+		assert(st.credit == .Connection)
+		h2_server_credit_leave(s, st)
+		h2_server_ready(st)
+		count += 1
+	}
+
+	assert(s._credit_count == 0)
+	return count > 0
 }
 
 // Puts a woken waiter on the ready list among the woken at its head, in
@@ -5226,33 +5475,73 @@ h2_server_ready_woken :: proc(st: ^H2_Server_Stream) {
 // Whether the request's tunnel may take a send pool chunk now
 // (H2_Driver_Hooks.pool_admit): its turn came (woken), or the pool has room
 // and no waiter comes first. A write refused waits its turn.
-h2_server_pool_admit :: proc(owner: rawptr, state: ^H2_Tunnel_State, room, wants: bool) -> bool {
+h2_server_pool_admit :: proc(
+	owner: rawptr,
+	state: ^H2_Tunnel_State,
+	room, wants, blocked: bool,
+) -> bool {
 	s := cast(^H2_Server)owner
 	st := cast(^H2_Server_Stream)state.owner
 
 	if st.request.closed {
-		return room
+		return room && !blocked
+	}
+
+	if blocked {
+		h2_server_pool_hold(s, st, wants)
+		return false
 	}
 
 	if room && (st.pool_woken || !h2_server_pool_barrier(s)) {
 		return true
 	}
 
-	if wants {
+	// A write refused waits its turn, and so does a tunnel whose turn was
+	// kept while the engine held it back: nothing else would ask for it.
+	if wants || st.pool_kept {
 		h2_server_pool_park(s, st)
 	}
 
 	return false
 }
 
-// The request's tunnel took a send pool chunk (H2_Driver_Hooks.pool_took).
+// The engine holds the tunnel's write back (h2_tunnel_blocked): a chunk it
+// took would wait there, pinning the pool. It leaves the pool waiters, or
+// gives up the chunk it was woken for (the next pass wakes the next waiter
+// for it), but keeps its ticket (pool_kept), as a request that waits for
+// credit does; a write refused so before it ever waited takes a ticket now.
+// Once the engine lets it go, its readiness puts it back among the waiters
+// where the ticket says (h2_server_pool_admit), so neither the credit nor
+// its own frame's write sends it behind the waiters that came after it.
+h2_server_pool_hold :: proc(s: ^H2_Server, st: ^H2_Server_Stream, wants: bool) {
+	assert(st.tunnel != nil)
+	assert(st.credit == .None)
+
+	if st.pool_wait || st.pool_woken {
+		st.pool_kept = true
+	} else if wants && !st.pool_kept {
+		s._pool_tickets += 1
+		st.pool_ticket = s._pool_tickets
+		st.pool_kept = true
+	}
+
+	h2_server_pool_leave(s, st)
+	h2_server_pool_unwake(s, st)
+}
+
+// The request's tunnel took a send pool chunk (H2_Driver_Hooks.pool_took):
+// its turn is spent.
 h2_server_pool_took :: proc(owner: rawptr, state: ^H2_Tunnel_State) {
-	h2_server_pool_unwake(cast(^H2_Server)owner, cast(^H2_Server_Stream)state.owner)
+	st := cast(^H2_Server_Stream)state.owner
+	h2_server_pool_unwake(cast(^H2_Server)owner, st)
+	st.pool_kept = false
 }
 
 // The engine moved stream's output (http2.connection_output_watch): a frame
-// of it was cut or written. Its request joins the ready list, so the next
-// output pass sees the move (h2_server_output_moved) and the room it made.
+// of it was cut or written, or the client's credit grew its send window.
+// Its request joins the ready list, so the next output pass sees the move
+// (h2_server_output_moved) and the room it made, or the credit a request
+// waiting for it (H2_Server_Credit.Stream) waited for.
 h2_server_output_watch :: proc(user: rawptr, stream: http2.Stream_Handle) {
 	s := cast(^H2_Server)user
 	slot := int(stream.slot)
@@ -5509,23 +5798,80 @@ h2_server_ready_check :: proc(s: ^H2_Server) {
 
 		assert(st.tunnel == nil || !st.pool_wait || !st.tunnel.closed, "a closed tunnel waits")
 
+		// A request waiting for credit has a body chunk to send and no
+		// window for it, which the credit's arrival brings it back for: the
+		// engine's watch when it is its own stream's, the pass's read of the
+		// connection's window when it is the connection's.
+		switch st.credit {
+		case .None:
+		case .Stream:
+			assert(output.window < st.credit_least, "a request waits for a stream window it has")
+		case .Connection:
+			assert(
+				output.connection_window < st.credit_least,
+				"a request waits for a connection window it has",
+			)
+		}
+
+		if st.credit != .None {
+			assert(st.tunnel == nil, "a tunnel waits for credit on the server's lists")
+			assert(!st.pool_wait && !st.pool_woken, "a credit waiter waits for a chunk")
+			assert(
+				st.head_sent && !st.final_sent && h2_server_exchange_ready(st),
+				"a credit waiter has no body chunk to send",
+			)
+		}
+
 		// What brings a request off the list back: a move of output of its
 		// own the engine still holds (a frame, a chunk, an end not yet
-		// framed), which the engine's watch reports, or a free pool chunk,
-		// which wakes the waiters. A request with a step to take (the end of
-		// a response sent whole, the server's own answer, its exchange's
-		// answer or body) and neither is never visited again. One whose own
-		// output is queued may have room now (a write of another stream's
-		// frame lifted the pool's lookahead): its own write brings it back.
+		// framed), which the engine's watch reports, a free pool chunk,
+		// which wakes the waiters, or the credit a credit waiter waits for.
+		// A request with a step to take (the end of a response sent whole,
+		// the server's own answer, its exchange's answer or body) and none of
+		// these is never visited again. One whose own output is queued may
+		// have room now (a write of another stream's frame lifted the pool's
+		// lookahead): its own write brings it back.
 		own := output.frames > 0 || output.chunks > 0 || output.end
 		steps := st.final_sent || st.oversized || h2_server_exchange_ready(st)
 		assert(
-			!steps || own || st.pool_wait,
+			!steps || own || st.pool_wait || st.credit != .None,
 			"a request with a step to take is off the ready list with nothing to bring it back",
 		)
 	}
 
 	h2_server_pool_check(s)
+	h2_server_credit_check(s)
+}
+
+// Under ODIN_TEST: the connection's credit waiters are linked and counted as
+// they are, each an open request waiting for the connection's window, and
+// the smallest window any waits for is no less than _credit_least, which
+// the connection's has not reached (the pass that found it reached woke them
+// all).
+h2_server_credit_check :: proc(s: ^H2_Server) {
+	waiting := 0
+	prior: ^H2_Server_Stream
+
+	for at := s._credit_head; at != nil; at = at.credit_next {
+		assert(at.credit == .Connection && !at.request.closed, "a credit waiter is an open request")
+		assert(at.credit_prev == prior, "the credit waiters are linked both ways")
+		assert(at.credit_least >= s._credit_least, "a credit waiter waits for less than counted")
+		prior = at
+		waiting += 1
+	}
+
+	assert(prior == s._credit_tail && waiting == s._credit_count, "the credit waiters are counted")
+
+	if waiting == 0 {
+		return
+	}
+
+	output, ok := http2.connection_stream_output(&s._driver.engine, s._credit_head.handle)
+	assert(ok, "a credit waiter's stream is gone from the engine")
+	assert(
+		output.connection_window < s._credit_least,
+		"the connection's window reached what requests wait for",
+	)
 }
 
 // Under ODIN_TEST: the pool waiters are linked and counted as they are, each
@@ -5666,21 +6012,22 @@ h2_server_body_movable :: proc(s: ^H2_Server, chunk: ^owned.Chunk) -> bool {
 	)
 }
 
-// One step of one stream's response. True on progress. refused is set when
-// DATA was not queued because the send pool is full: the output pass takes
-// no step of any later stream and keeps this one at the head of the ready
-// list, so the chunk a written frame gives back is offered to it first,
-// not to a stream that already has one. The pool has no chunk free for
-// anyone, so later streams' steps would only be refused too. A HEADERS
-// refusal (the output queue full) is not that: the stream stays on the list
-// for the next pass and the others go on.
+// One step of one stream's response. True on progress. wait is .Credit when
+// DATA was not queued because the stream's or the connection's send window is
+// short of a frame (h2_server_credit_park), and .Pool when the send pool is
+// full: the output pass takes no step of any later stream and keeps this one
+// at the head of the ready list, so the chunk a written frame gives back is
+// offered to it first, not to a stream that already has one. The pool has
+// no chunk free for anyone, so later streams' steps would only be refused
+// too. A HEADERS refusal (the output queue full) is not that: the stream
+// stays on the list for the next pass and the others go on.
 //
 // known: the stream's output as the caller read it, with nothing queued or
 // written since (h2_server_output_moved); nil reads it.
 h2_server_output :: proc(
 	s: ^H2_Server,
 	st: ^H2_Server_Stream,
-	refused: ^bool,
+	wait: ^H2_Server_Wait,
 	known: ^http2.Stream_Output = nil,
 ) -> bool {
 	d := &s._driver
@@ -5843,6 +6190,23 @@ h2_server_output :: proc(
 			return true
 		}
 
+		source := body[st.offset:]
+		open := min(output.window, output.connection_window)
+		least := min(i64(http2.data_frame_min_effective(d.limits)), i64(len(source)))
+
+		if open < least {
+			// Flow control lets none of a frame out (output_window_short):
+			// the engine would hold the chunk, and the send pool with it,
+			// until the client grants credit, which one that never does
+			// would make every other stream wait for a chunk until
+			// response_idle_timeout. The stream takes none until the credit
+			// comes (h2_server_credit_park). A head, a trailer section and
+			// an empty end carry no flow-controlled octet and do not wait.
+			st.credit_least = least
+			wait^ = .Credit
+			return false
+		}
+
 		if !output.room || h2_server_pool_barrier(s) && !st.pool_woken {
 			// The send pool holds every chunk it may (other streams' DATA
 			// waits to be framed or written), or streams refused before
@@ -5851,12 +6215,16 @@ h2_server_output :: proc(
 			// only be refused, and yielding for that would resume the task
 			// at once to be refused again; the pool's room comes back with
 			// a write, which runs the next pass, which wakes the waiters.
-			refused^ = true
+			wait^ = .Pool
 			return false
 		}
 
-		source := body[st.offset:]
-		amount := min(len(source), d.limits.frame_payload_bytes)
+		// No more than the window lets out, so the engine frames the whole
+		// chunk at its next flush and none of it is held for credit. Two
+		// streams may each take the connection's window before either is
+		// framed: the second's rest then waits for the connection's credit,
+		// which every stream waits for alike.
+		amount := min(len(source), d.limits.frame_payload_bytes, int(open))
 		chunk: owned.Chunk
 		charge: budget.Lease
 		taken := false
@@ -5904,7 +6272,7 @@ h2_server_output :: proc(
 
 			if sent == http2.HTTP2_Error.Limit_Exceeded {
 				d.yield = true
-				refused^ = true
+				wait^ = .Pool
 				return false
 			}
 
@@ -5914,8 +6282,10 @@ h2_server_output :: proc(
 		}
 
 		// The engine charged the chunk it took to its own send pool. A
-		// woken waiter took the chunk it was woken for.
+		// woken waiter took the chunk it was woken for, and a waiter that
+		// left for credit took its turn.
 		h2_server_pool_unwake(s, st)
+		st.pool_kept = false
 		budget.release(&charge)
 		st.offset += amount
 		st.sent += i64(amount)

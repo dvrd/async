@@ -4194,3 +4194,573 @@ h2_server_a_tunnel_takes_no_chunk_promised_to_a_woken_waiter :: proc(t: ^testing
 	h2_sched_pass(&f)
 	testing.expectf(t, waiter.sent == 16384, "stream 7 did not get the chunk (sent %d)", waiter.sent)
 }
+
+// A server with requests open on streams 1, 3 and 5 behind a send pool of
+// chunks chunks (body_chunks, two unless the test says), fed through a peer
+// in memory (H2_Pool_Peer) that the test drains. Each request was answered
+// with a body of bodies[i] octets (one chunk unless the test says) and its
+// end, and its head is sent. The client's SETTINGS_INITIAL_WINDOW_SIZE is
+// initial_window, its connection window is wide, and the streams open marks
+// get a WINDOW_UPDATE of 1 MiB right after their HEADERS. response_idle_timeout
+// is a minute, and the clock moves only when the test moves it.
+H2_Credit :: struct {
+	r:         Runtime,
+	s:         ^H2_Server,
+	peer:      H2_Pool_Peer,
+	wire:      [dynamic]u8,
+	at:        int,
+	fields:    []hpack.Field,
+	names:     []u8,
+	reap:      [8]http2.Stream_Handle,
+	streams:   [3]^H2_Server_Stream,
+	exchanges: [3]^Exchange_Body,
+}
+
+H2_CREDIT_CHUNK :: 16384
+
+h2_credit_init :: proc(
+	q: ^H2_Credit,
+	initial_window: u32,
+	open: [3]bool,
+	bodies := [3]int{H2_CREDIT_CHUNK, H2_CREDIT_CHUNK, H2_CREDIT_CHUNK},
+	chunks := 2,
+) {
+	heap := runtime.heap_allocator()
+	assert(init(&q.r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	s := new(H2_Server, heap)
+	q.s = s
+	s._self = s
+	s._driver.runtime = &q.r
+	s._driver.allocator = heap
+	s._driver.engine_ready = true
+	s._driver.role = .Server
+	s._driver.reap = q.reap[:]
+	limits := H2_SERVER_DEFAULT_LIMITS
+	limits.body_chunks = chunks
+	limits.streams = len(q.streams)
+	s._driver.limits = limits
+	s._config.allocator = heap
+	s._config.body_timeout = time.Hour
+	s._config.response_timeout = time.Hour
+	s._config.response_idle_timeout = time.Minute
+	s._config.body_min_rate = -1
+	options := http2.Engine_Options {
+		max_stream_capacity = 2 * len(q.streams),
+		control_frame_bytes = 256,
+		header_sections     = 4,
+		enable_push         = false,
+		promise_policy      = .Decline,
+	}
+	config := http2.Config {
+		role                    = .Server,
+		limits                  = limits,
+		initial_stream_capacity = 2 * len(q.streams),
+	}
+	assert(http2.connection_init(&s._driver.engine, config, options, heap) == nil)
+	q.fields = make([]hpack.Field, 32, heap)
+	q.names = make([]u8, 4096, heap)
+	s._driver.fields, s._driver.names = q.fields, q.names
+
+	q.wire = make([dynamic]u8, heap)
+	q.peer.out.allocator, q.peer.inbox.allocator = heap, heap
+	append(&q.wire, http2.CLIENT_PREFACE)
+	w := initial_window
+	settings := [6]u8{0, 4, u8(w >> 24), u8(w >> 16), u8(w >> 8), u8(w)}
+	h2_pool_frame(&q.wire, 4, 0, 0, settings[:])
+	h2_pool_frame(&q.wire, 8, 0, 0, []u8{0x7f, 0xff, 0, 0})
+	block := H2_ONE_GET
+	for i in 0 ..< len(q.streams) {
+		id := u32(1 + 2 * i)
+		h2_pool_frame(&q.wire, 1, 5, id, block[:])
+		if open[i] {
+			h2_pool_frame(&q.wire, 8, 0, id, []u8{0, 0x10, 0, 0})
+		}
+	}
+	handles: [len(q.streams)]http2.Stream_Handle
+	opened := 0
+	for _ in 0 ..< 1000 {
+		fed := http2.connection_feed(&s._driver.engine, q.wire[q.at:], 1 << 20)
+		assert(fed.error == nil)
+		q.at += fed.consumed
+		for {
+			view, ok := http2.connection_poll(&s._driver.engine)
+			if !ok {
+				break
+			}
+			if event, is_headers := view.payload.(http2.Headers_Event); is_headers {
+				handles[(event.wire_stream_id - 1) / 2] = event.stream
+				opened += 1
+			}
+			assert(http2.connection_event_release(&s._driver.engine, view.token) == nil)
+		}
+		h2_pool_drain(&s._driver.engine, &q.peer, 1 << 30)
+		if q.at == len(q.wire) && opened == len(q.streams) && fed.status != .Yield {
+			break
+		}
+	}
+	assert(opened == len(q.streams))
+
+	status := [1]hpack.Field{{":status", "200", false}}
+	for i in 0 ..< len(q.streams) {
+		body := make([]u8, bodies[i], heap)
+		defer delete(body, heap)
+		x := new(Exchange_Body, heap)
+		assert(exchange_init(x, .GET, {}, heap) == nil)
+		assert(exchange_respond(x, {status = 200, content_length = i64(bodies[i])}) == nil)
+		chunk, made := owned.copy_bounded(body, bodies[i], heap)
+		assert(made == nil)
+		assert(exchange_submit(x, &chunk) == .Accepted)
+		assert(exchange_finish(x) == nil)
+		st := new(H2_Server_Stream, heap)
+		st.server = s
+		st.handle = handles[i]
+		st.input.end = true
+		st.request.method = "GET"
+		st.exchange = x
+		assert(http2.connection_send_headers(&s._driver.engine, st.handle, status[:], false) == nil)
+		st.head_sent, st.answered = true, true
+		st.deadline = h2_server_stream_deadline(s, st)
+		q.streams[i], q.exchanges[i] = st, x
+	}
+	h2_pool_drain(&s._driver.engine, &q.peer, 1 << 30)
+	clear(&q.peer.out)
+	q.peer.parsed = 0
+	s._requests = make([]^H2_Server_Stream, len(q.streams), heap)
+	copy(s._requests, q.streams[:])
+	s._high = len(s._requests)
+	h2_test_schedule(s)
+}
+
+h2_credit_destroy :: proc(q: ^H2_Credit) {
+	heap := runtime.heap_allocator()
+	for x in q.exchanges {
+		exchange_destroy(x)
+		free(x, heap)
+	}
+	for st in q.streams {
+		free(st, heap)
+	}
+	delete(q.s._requests, heap)
+	assert(http2.connection_destroy(&q.s._driver.engine) == nil)
+	h2_test_server_free(q.s, heap)
+	delete(q.fields, heap)
+	delete(q.names, heap)
+	delete(q.wire)
+	delete(q.peer.out)
+	delete(q.peer.inbox)
+	assert(destroy(&q.r) == nil)
+}
+
+// The client sends one frame: the engine reads it, and the server's event
+// branch takes what it raises, as the driver's pump hands it over.
+h2_credit_send :: proc(q: ^H2_Credit, kind, flags: u8, stream: u32, payload: []u8) {
+	s := q.s
+	h2_pool_frame(&q.wire, kind, flags, stream, payload)
+	for _ in 0 ..< 100 {
+		fed := http2.connection_feed(&s._driver.engine, q.wire[q.at:], 1 << 20)
+		assert(fed.error == nil)
+		q.at += fed.consumed
+		for {
+			view, ok := http2.connection_poll(&s._driver.engine)
+			if !ok {
+				break
+			}
+			if _, is_reset := view.payload.(http2.Reset_Event); is_reset {
+				assert(h2_server_event(s, view) == .Release)
+			}
+			assert(http2.connection_event_release(&s._driver.engine, view.token) == nil)
+		}
+		if q.at == len(q.wire) && fed.status != .Yield {
+			return
+		}
+	}
+	assert(false, "the frame was not read")
+}
+
+// Output passes, each followed by a write of all the engine queued.
+h2_credit_passes :: proc(q: ^H2_Credit, passes: int) {
+	for _ in 0 ..< passes {
+		h2_server_outputs(q.s)
+		h2_pool_drain(&q.s._driver.engine, &q.peer, 1 << 30)
+	}
+}
+
+// The DATA octets, and whether an END_STREAM, the client received on stream.
+h2_credit_received :: proc(q: ^H2_Credit, stream: u32) -> (octets: int, ended: bool) {
+	frames := h2_wire_frames(q.peer.out[:], context.temp_allocator)
+	for frame in frames {
+		if frame.stream == stream && frame.kind == 0 {
+			octets += frame.length
+			ended = ended || frame.flags & 1 != 0
+		}
+	}
+	return
+}
+
+// Plan 150: a stream whose send window is zero took a send pool chunk the
+// engine then held until credit came, so a client that set
+// SETTINGS_INITIAL_WINDOW_SIZE to 0 on body_chunks streams pinned the whole
+// pool until response_idle_timeout, and a stream the client did grant a
+// window waited for a chunk all that time. Streams 1 and 3 have no window,
+// stream 5 a wide one: stream 5's response goes out at once, with the clock
+// standing still, and streams 1 and 3 hold no chunk.
+@(test)
+h2_server_serves_a_stream_beside_streams_without_window :: proc(t: ^testing.T) {
+	q: H2_Credit
+	h2_credit_init(&q, 0, {false, false, true})
+	defer h2_credit_destroy(&q)
+
+	h2_credit_passes(&q, 4)
+	octets, ended := h2_credit_received(&q, 5)
+	testing.expectf(t, octets == H2_CREDIT_CHUNK && ended, "stream 5 received %v octets, end %v", octets, ended)
+	testing.expect(t, q.streams[2].request.closed && !q.streams[2].request.reset, "stream 5 did not complete")
+	for st in q.streams[:2] {
+		output, ok := http2.connection_stream_output(&q.s._driver.engine, st.handle)
+		testing.expect(t, ok)
+		testing.expectf(t, output.chunks == 0, "stream %v holds %v chunks without a window", st.handle.stream_id, output.chunks)
+		testing.expectf(t, st.sent == 0 && !st.request.closed, "stream %v moved without a window", st.handle.stream_id)
+	}
+}
+
+// A stream that waits for its own window costs no visit while it waits, and
+// the client's WINDOW_UPDATE for it brings it back through the engine's
+// watch: its response goes out on the next pass, and the stream still
+// without credit keeps waiting.
+@(test)
+h2_server_wakes_a_stream_when_credit_arrives :: proc(t: ^testing.T) {
+	q: H2_Credit
+	h2_credit_init(&q, 0, {false, false, true})
+	defer h2_credit_destroy(&q)
+	s := q.s
+
+	h2_credit_passes(&q, 4)
+	testing.expect_value(t, q.streams[0].credit, H2_Server_Credit.Stream)
+	testing.expect_value(t, q.streams[1].credit, H2_Server_Credit.Stream)
+	testing.expect(t, !q.streams[0].ready && !q.streams[1].ready, "a credit waiter is on the ready list")
+	visits := s._visits
+	h2_credit_passes(&q, 4)
+	testing.expect_value(t, s._visits, visits)
+
+	h2_credit_send(&q, 8, 0, 1, []u8{0, 0x10, 0, 0})
+	testing.expect(t, q.streams[0].ready, "the credit did not wake stream 1")
+	h2_credit_passes(&q, 4)
+	octets, ended := h2_credit_received(&q, 1)
+	testing.expectf(t, octets == H2_CREDIT_CHUNK && ended, "stream 1 received %v octets, end %v", octets, ended)
+	testing.expect(t, q.streams[0].request.closed && !q.streams[0].request.reset, "stream 1 did not complete")
+	testing.expect_value(t, q.streams[1].credit, H2_Server_Credit.Stream)
+	testing.expect_value(t, q.streams[1].sent, i64(0))
+}
+
+// With the connection's window spent (the engine's count set to zero here,
+// as responses that used it up would leave it), every stream waits for the
+// connection's credit on the server's list, at no visit per pass, and takes
+// no chunk. The client's WINDOW_UPDATE for the connection wakes them all, in
+// the order they began to wait, and each response goes out.
+@(test)
+h2_server_waits_for_the_connections_window :: proc(t: ^testing.T) {
+	q: H2_Credit
+	h2_credit_init(&q, 65535, {false, false, false})
+	defer h2_credit_destroy(&q)
+	s := q.s
+	s._driver.engine._state._inbound._send_window = 0
+
+	h2_credit_passes(&q, 2)
+	testing.expect_value(t, s._credit_count, 3)
+	order := 0
+	for at := s._credit_head; at != nil; at = at.credit_next {
+		testing.expect_value(t, at, q.streams[order])
+		testing.expect_value(t, at.credit, H2_Server_Credit.Connection)
+		output, _ := http2.connection_stream_output(&s._driver.engine, at.handle)
+		testing.expect_value(t, output.chunks, 0)
+		order += 1
+	}
+	visits := s._visits
+	h2_credit_passes(&q, 4)
+	testing.expect_value(t, s._visits, visits)
+
+	// A stream's own credit does not open the connection's window: the
+	// stream it woke waits for the connection's again.
+	h2_credit_send(&q, 8, 0, 3, []u8{0, 0, 0, 1})
+	h2_credit_passes(&q, 2)
+	testing.expect_value(t, s._credit_count, 3)
+	testing.expect_value(t, q.streams[1].credit, H2_Server_Credit.Connection)
+
+	h2_credit_send(&q, 8, 0, 0, []u8{0, 0x10, 0, 0})
+	h2_credit_passes(&q, 8)
+	testing.expect_value(t, s._credit_count, 0)
+	for st in q.streams {
+		octets, ended := h2_credit_received(&q, st.handle.stream_id)
+		testing.expectf(t, octets == H2_CREDIT_CHUNK && ended, "stream %v received %v octets, end %v", st.handle.stream_id, octets, ended)
+	}
+}
+
+// A client that resets a stream waiting for credit, for its own window or the
+// connection's, ends it there: it leaves the waiters, and the output pass's
+// checks (h2_server_ready_check) find no waiter left behind. The stream still
+// waiting goes on once it has credit.
+@(test)
+h2_server_resets_a_stream_waiting_for_credit :: proc(t: ^testing.T) {
+	q: H2_Credit
+	h2_credit_init(&q, 0, {false, false, true})
+	defer h2_credit_destroy(&q)
+	s := q.s
+	s._driver.engine._state._inbound._send_window = 0
+
+	h2_credit_passes(&q, 2)
+	testing.expect_value(t, q.streams[0].credit, H2_Server_Credit.Stream)
+	testing.expect_value(t, q.streams[1].credit, H2_Server_Credit.Stream)
+	testing.expect_value(t, q.streams[2].credit, H2_Server_Credit.Connection)
+	testing.expect_value(t, s._credit_count, 1)
+
+	h2_credit_send(&q, 3, 0, 1, []u8{0, 0, 0, 8})
+	h2_credit_send(&q, 3, 0, 5, []u8{0, 0, 0, 8})
+	for i in ([]int{0, 2}) {
+		st := q.streams[i]
+		testing.expect(t, st.request.closed && st.request.reset, "the reset stream did not close")
+		testing.expect_value(t, st.reason, Error(.Peer_Reset))
+		testing.expect_value(t, st.credit, H2_Server_Credit.None)
+	}
+	testing.expect_value(t, s._credit_count, 0)
+	testing.expect(t, s._credit_head == nil && s._credit_tail == nil, "the credit waiters are not empty")
+	h2_credit_passes(&q, 2)
+
+	h2_credit_send(&q, 8, 0, 3, []u8{0, 0x10, 0, 0})
+	h2_credit_send(&q, 8, 0, 0, []u8{0, 0x10, 0, 0})
+	h2_credit_passes(&q, 4)
+	octets, ended := h2_credit_received(&q, 3)
+	testing.expectf(t, octets == H2_CREDIT_CHUNK && ended, "stream 3 received %v octets, end %v", octets, ended)
+}
+
+// SETTINGS raising SETTINGS_INITIAL_WINDOW_SIZE gives every open stream the
+// difference (RFC 9113 section 6.9.2): the streams that waited for their
+// window at zero are woken by it and send their responses.
+@(test)
+h2_server_wakes_streams_when_settings_raise_the_window :: proc(t: ^testing.T) {
+	q: H2_Credit
+	h2_credit_init(&q, 0, {false, false, true})
+	defer h2_credit_destroy(&q)
+
+	h2_credit_passes(&q, 4)
+	testing.expect_value(t, q.streams[0].credit, H2_Server_Credit.Stream)
+	testing.expect_value(t, q.streams[1].credit, H2_Server_Credit.Stream)
+
+	h2_credit_send(&q, 4, 0, 0, []u8{0, 4, 0, 1, 0, 0})
+	testing.expect(t, q.streams[0].ready && q.streams[1].ready, "the raised window did not wake the streams")
+	h2_credit_passes(&q, 6)
+	for st in q.streams[:2] {
+		octets, ended := h2_credit_received(&q, st.handle.stream_id)
+		testing.expectf(t, octets == H2_CREDIT_CHUNK && ended, "stream %v received %v octets, end %v", st.handle.stream_id, octets, ended)
+	}
+}
+
+// A request that waited for a send pool chunk and then found its window
+// closed (SETTINGS lowered it) leaves the pool waiters, giving its claim to
+// the next, but keeps its ticket: once its credit comes it waits for a chunk
+// where it waited before, ahead of a stream that began to wait after it.
+@(test)
+h2_server_keeps_a_pool_waiters_turn_across_a_credit_wait :: proc(t: ^testing.T) {
+	q: H2_Credit
+	h2_credit_init(&q, 65535, {false, false, false})
+	defer h2_credit_destroy(&q)
+	s := q.s
+	first, later := q.streams[1], q.streams[2]
+
+	// Stream 1's chunk and stream 3's fill the pool, framed as the pass's
+	// flush frames them, and the peer reads none; stream 5 waits for a chunk.
+	h2_server_outputs(s)
+	assert(http2.connection_flush(&s._driver.engine, 1 << 20).error == nil)
+	testing.expect(t, q.streams[0].sent > 0 && first.sent > 0, "streams 1 and 3 took no chunk")
+	testing.expect(t, later.pool_wait, "stream 5 does not wait for a chunk")
+
+	// Stream 5's window closes while it waits; a visit finds it so.
+	h2_credit_send(&q, 4, 0, 0, []u8{0, 4, 0, 0, 0, 0})
+	h2_server_ready(later)
+	h2_server_outputs(s)
+	testing.expect_value(t, later.credit, H2_Server_Credit.Stream)
+	testing.expect(t, !later.pool_wait && later.pool_kept, "stream 5 did not keep its turn")
+	ticket := later.pool_ticket
+
+	// Its credit comes while the pool is still full: it waits for a chunk
+	// again, with the ticket it had.
+	h2_credit_send(&q, 8, 0, 5, []u8{0, 0x10, 0, 0})
+	h2_server_outputs(s)
+	testing.expect(t, later.pool_wait && !later.pool_kept, "stream 5 does not wait for a chunk again")
+	testing.expect_value(t, later.pool_ticket, ticket)
+	h2_credit_passes(&q, 6)
+	octets, ended := h2_credit_received(&q, 5)
+	testing.expectf(t, octets == H2_CREDIT_CHUNK && ended, "stream 5 received %v octets, end %v", octets, ended)
+}
+
+// A tunnel whose stream has no send window has no room to write, and its
+// write does not wait among the send pool's waiters: the chunk would only be
+// held until credit came. Credit short of the engine's smallest DATA frame
+// gives it no room either (the dribble rule, h2_tunnel_window_least); a
+// window that holds the frame does.
+@(test)
+h2_tunnel_has_no_room_without_a_window :: proc(t: ^testing.T) {
+	q: H2_Credit
+	h2_credit_init(&q, 0, {false, false, true})
+	defer h2_credit_destroy(&q)
+	s := q.s
+	d := &s._driver
+	d.hooks.owner, d.hooks.pool_admit = s, h2_server_pool_admit
+	st := q.streams[0]
+	state := H2_Tunnel_State {
+		driver = d,
+		handle = st.handle,
+		owner  = st,
+	}
+	st.tunnel = &state
+	defer st.tunnel = nil
+
+	testing.expect_value(t, h2_tunnel_room(&state, true), 0)
+	testing.expect(t, !st.pool_wait && !st.pool_woken, "the tunnel waits for a chunk without a window")
+	h2_credit_send(&q, 8, 0, 1, []u8{0, 0, 0, 100})
+	testing.expect_value(t, h2_tunnel_room(&state, true), 0)
+	h2_credit_send(&q, 8, 0, 1, []u8{0, 0x10, 0, 0})
+	testing.expect_value(t, h2_tunnel_room(&state, true), d.limits.frame_payload_bytes)
+}
+
+// CVE-2019-9511 (data dribble): a client that grants credit an octet at a
+// time must not get a DATA frame per octet. A tunnel's write goes only when
+// it fits whole in the window or the window holds the engine's smallest DATA
+// frame (data_frame_min_bytes, 1 KiB), as a response's does: a 4 KiB write
+// waits through a window of 1 and of 1023 octets and goes once the window
+// holds 1024, and a 10-octet write goes whole in a window of 100.
+@(test)
+h2_tunnel_waits_out_a_dribbled_window :: proc(t: ^testing.T) {
+	q: H2_Credit
+	h2_credit_init(&q, 1, {false, false, true})
+	defer h2_credit_destroy(&q)
+	d := &q.s._driver
+	state := H2_Tunnel_State {
+		driver = d,
+		handle = q.streams[0].handle,
+	}
+
+	state.write_need = 4096
+	testing.expect_value(t, h2_tunnel_room(&state, true), 0)
+	h2_credit_send(&q, 8, 0, 1, []u8{0, 0, 0x03, 0xfe})
+	testing.expect_value(t, h2_tunnel_room(&state, true), 0)
+	h2_credit_send(&q, 8, 0, 1, []u8{0, 0, 0, 1})
+	testing.expect_value(t, h2_tunnel_room(&state, true), 1024)
+
+	// A small write goes once it fits whole, as a response's last frame does.
+	other := H2_Tunnel_State {
+		driver     = d,
+		handle     = q.streams[1].handle,
+		write_need = 10,
+	}
+	testing.expect_value(t, h2_tunnel_room(&other, true), 0)
+	h2_credit_send(&q, 8, 0, 3, []u8{0, 0, 0, 99})
+	testing.expect_value(t, h2_tunnel_room(&other, true), 100)
+}
+
+// A tunnel waiting for a send pool chunk whose window then closes keeps its
+// turn: the wake it would get goes to the next waiter, and once the credit
+// comes its readiness puts it back among the waiters by its ticket, ahead
+// of a response that began to wait after it, while response demand keeps
+// the waiters' barrier up all along.
+@(test)
+h2_tunnel_keeps_its_pool_turn_across_a_credit_wait :: proc(t: ^testing.T) {
+	q: H2_Credit
+	h2_credit_init(&q, 65535, {false, true, true}, {H2_CREDIT_CHUNK, 2 * H2_CREDIT_CHUNK, H2_CREDIT_CHUNK}, 1)
+	defer h2_credit_destroy(&q)
+	s := q.s
+	d := &s._driver
+	d.hooks.owner, d.hooks.pool_admit = s, h2_server_pool_admit
+	tunneled, first, second := q.streams[0], q.streams[1], q.streams[2]
+	tunneled.exchange = nil
+	state := H2_Tunnel_State {
+		driver = d,
+		handle = tunneled.handle,
+		owner  = tunneled,
+	}
+	tunneled.tunnel = &state
+
+	// Stream 3's first frame takes the pool's one chunk; the tunnel's write
+	// waits for it, then stream 5's response, given to it only now, behind
+	// the tunnel.
+	second.exchange = nil
+	h2_server_outputs(s)
+	assert(http2.connection_flush(&d.engine, 1 << 20).error == nil)
+	testing.expect(t, first.sent > 0, "stream 3 took no chunk")
+	state.write_need = 100
+	testing.expect_value(t, h2_tunnel_room(&state, true), 0)
+	testing.expect(t, tunneled.pool_wait, "the tunnel does not wait for a chunk")
+	ticket := tunneled.pool_ticket
+	second.exchange = q.exchanges[2]
+	h2_server_ready(second)
+	h2_server_outputs(s)
+	testing.expect(t, second.pool_wait && second.pool_ticket > ticket, "stream 5 does not wait behind the tunnel")
+
+	// The tunnel's window closes; stream 3's frame is written. The wake
+	// skips the tunnel, which keeps its ticket, and stream 5 takes the chunk.
+	h2_credit_send(&q, 4, 0, 0, []u8{0, 4, 0, 0, 0, 0})
+	h2_pool_drain(&d.engine, &q.peer, 1 << 30)
+	h2_server_outputs(s)
+	assert(http2.connection_flush(&d.engine, 1 << 20).error == nil)
+	testing.expect(t, !tunneled.pool_wait && !tunneled.pool_woken && tunneled.pool_kept, "the tunnel lost its turn")
+	testing.expect(t, second.sent > 0, "stream 5 did not get the chunk the tunnel could not take")
+	testing.expect(t, first.pool_wait, "stream 3's second chunk does not wait")
+	testing.expect_value(t, h2_tunnel_room(&state), 0)
+
+	// The credit: readiness puts the tunnel back by its ticket, ahead of
+	// stream 3, and the next free chunk is the tunnel's.
+	h2_credit_send(&q, 8, 0, 1, []u8{0, 0x10, 0, 0})
+	testing.expect_value(t, h2_tunnel_room(&state), 0)
+	testing.expect(t, tunneled.pool_wait && s._pool_head == tunneled, "the tunnel does not lead the waiters")
+	testing.expect_value(t, tunneled.pool_ticket, ticket)
+	h2_pool_drain(&d.engine, &q.peer, 1 << 30)
+	h2_server_outputs(s)
+	testing.expect(t, tunneled.pool_woken, "the tunnel was not woken first")
+	testing.expect(t, first.pool_wait, "stream 3 was woken ahead of the tunnel")
+	testing.expect_value(t, h2_tunnel_room(&state, true), d.limits.frame_payload_bytes)
+	tunneled.tunnel = nil
+}
+
+// A window short of the engine's smallest DATA frame (1 octet here) pins the
+// pool as a zero window does: the engine holds a chunk past it
+// (output_window_short). Streams 1 and 3 take none, and stream 5's response
+// goes out at once.
+@(test)
+h2_server_takes_no_chunk_for_a_window_short_of_a_frame :: proc(t: ^testing.T) {
+	q: H2_Credit
+	h2_credit_init(&q, 1, {false, false, true})
+	defer h2_credit_destroy(&q)
+
+	h2_credit_passes(&q, 4)
+	octets, ended := h2_credit_received(&q, 5)
+	testing.expectf(t, octets == H2_CREDIT_CHUNK && ended, "stream 5 received %v octets, end %v", octets, ended)
+	for st in q.streams[:2] {
+		output, _ := http2.connection_stream_output(&q.s._driver.engine, st.handle)
+		testing.expectf(t, output.chunks == 0, "stream %v holds %v chunks", st.handle.stream_id, output.chunks)
+		testing.expect_value(t, st.credit, H2_Server_Credit.Stream)
+		testing.expect_value(t, st.sent, i64(0))
+	}
+}
+
+// A chunk is no larger than the window lets out: with 2000 octets of window,
+// each stream sends 2000 octets of its body, holds no chunk for the rest, and
+// waits for credit, which sends the rest.
+@(test)
+h2_server_bounds_a_chunk_by_the_window :: proc(t: ^testing.T) {
+	q: H2_Credit
+	h2_credit_init(&q, 2000, {false, false, false})
+	defer h2_credit_destroy(&q)
+
+	h2_credit_passes(&q, 4)
+	for st in q.streams {
+		octets, ended := h2_credit_received(&q, st.handle.stream_id)
+		testing.expectf(t, octets == 2000 && !ended, "stream %v received %v octets, end %v", st.handle.stream_id, octets, ended)
+		output, _ := http2.connection_stream_output(&q.s._driver.engine, st.handle)
+		testing.expectf(t, output.chunks == 0 && output.frames == 0, "stream %v holds %v", st.handle.stream_id, output)
+		testing.expect_value(t, st.credit, H2_Server_Credit.Stream)
+	}
+
+	rest := u32(H2_CREDIT_CHUNK - 2000)
+	h2_credit_send(&q, 8, 0, 1, []u8{0, 0, u8(rest >> 8), u8(rest)})
+	h2_credit_passes(&q, 4)
+	octets, ended := h2_credit_received(&q, 1)
+	testing.expectf(t, octets == H2_CREDIT_CHUNK && ended, "stream 1 received %v octets, end %v", octets, ended)
+}
