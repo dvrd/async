@@ -28,13 +28,45 @@ Send_State :: struct {
 	// 16384 octets it carries: the WINDOW_UPDATEs they earn the peer
 	// (receive_window_update_free).
 	data_frames:               u64,
+	// Told of each stream whose output moved (connection_output_watch); nil
+	// tells nobody.
+	watch:                     Output_Watch,
+	watch_user:                rawptr,
 }
+
+// Called with a stream whose output moved on the connection's side
+// (connection_output_watch).
+Output_Watch :: #type proc(user: rawptr, stream: Stream_Handle)
 
 Send_Stream_State :: struct {
 	offset:       int,
 	final_queued: bool,
 	// DATA payload octets cut into frames for the stream (Stream_Output.data_sent).
 	framed:       i64,
+}
+
+// Calls watch(user, stream) whenever the connection moves a stream's output
+// by itself, after its producer queued it: a DATA frame is cut for it (as
+// flow control lets the flush cut one), one of its frames leaves the output
+// queue (written, or dropped with the stream), or its queued body is dropped.
+// Its Stream_Output differs then from what it was before. A producer that
+// waits for its stream's output to move is told so, instead of asking every
+// stream after every flush and write. watch runs inside the connection's own
+// calls and must not call the connection. nil stops it. Owner-serialized.
+connection_output_watch :: proc(c: ^Connection, watch: Output_Watch, user: rawptr) -> Error {
+	if !connection_valid(c) || c._busy {
+		return .Invalid_State
+	}
+
+	c._state._send.watch, c._state._send.watch_user = watch, user
+	return nil
+}
+
+// Tells the watch (connection_output_watch) that stream's output moved.
+send_watch_note :: proc(s: ^Connection_State, stream: Stream_Handle) {
+	if s._send.watch != nil && stream.stream_id != 0 {
+		s._send.watch(s._send.watch_user, stream)
+	}
 }
 
 connection_send_stats :: proc(c: ^Connection) -> (Send_Stats, bool) {
@@ -1307,6 +1339,7 @@ output_sweep_dispose :: proc(
 	s._send.sweep_pending = false
 	result.work_used += 1
 	result.status = .Yield
+	send_watch_note(s, handle)
 	// Frames already cut from it still point into it: they keep it.
 	_ = output_hold_body(&s._output, handle, &dispose)
 	return dispose
@@ -1535,6 +1568,7 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 			runtime._send.final_queued = false
 		}
 
+		send_watch_note(s, handle)
 		send.cursor_id = handle.stream_id
 		send.sweep_left = s._streams._occupied
 		send.sweep_pending = false
@@ -1627,12 +1661,18 @@ connection_stream_output :: proc(c: ^Connection, handle: Stream_Handle) -> (Stre
 }
 
 // Counts an output entry's frame for the streams it belongs to: delta 1 when
-// it is queued, -1 when it leaves the queue. A stream keeps its runtime while
-// a frame of it is queued (connection_reap), so the counts never go negative.
+// it is queued, -1 when it leaves the queue, which the watch is told of. A
+// stream keeps its runtime while a frame of it is queued (connection_reap), so
+// the counts never go negative.
 output_entry_note :: proc(s: ^Connection_State, entry: ^Output_Entry, delta: int) {
+	assert(delta == 1 || delta == -1)
+
 	if runtime := receive_runtime(s, entry.stream); runtime != nil {
 		runtime._output_frames += delta
 		assert(runtime._output_frames >= 0)
+		if delta < 0 {
+			send_watch_note(s, entry.stream)
+		}
 	}
 
 	if entry.related_stream == entry.stream {
@@ -1642,6 +1682,9 @@ output_entry_note :: proc(s: ^Connection_State, entry: ^Output_Entry, delta: int
 	if runtime := receive_runtime(s, entry.related_stream); runtime != nil {
 		runtime._output_frames += delta
 		assert(runtime._output_frames >= 0)
+		if delta < 0 {
+			send_watch_note(s, entry.related_stream)
+		}
 	}
 }
 

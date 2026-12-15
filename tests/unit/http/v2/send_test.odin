@@ -792,6 +792,63 @@ h2_stream_output_frames_follow_the_queue :: proc(t: ^testing.T) {
 	assert(connection_destroy(&c) == nil)
 }
 
+// What connection_output_watch heard: each call's stream.
+Test_Watch :: struct {
+	calls:  int,
+	stream: Stream_Handle,
+	other:  int,
+}
+
+test_watch_note :: proc(user: rawptr, stream: Stream_Handle) {
+	w := cast(^Test_Watch)user
+	if stream == w.stream {
+		w.calls += 1
+	} else {
+		w.other += 1
+	}
+}
+
+// The watch hears each move of a stream's output the connection makes by
+// itself, and nothing else: not the chunk the producer queues, but each DATA
+// frame the flush cuts from it and each frame that leaves the queue. A write
+// that takes part of a frame moves nothing. nil stops it.
+@(test)
+h2_output_watch_hears_each_move :: proc(t: ^testing.T) {
+	c: Connection
+	stream := test_gather_start(t, &c, 80000, rt.heap_allocator())
+	w := Test_Watch{stream = stream}
+	testing.expect_value(t, connection_output_watch(&c, test_watch_note, &w), nil)
+	source, allocation := owned_send_fixture(40000)
+	assert(allocation)
+	assert(connection_send_data(&c, stream, &source, false) == nil)
+	testing.expect_value(t, w.calls, 0)
+	assert(connection_flush(&c, 1 << 20).error == nil)
+	output, _ := connection_stream_output(&c, stream)
+	testing.expect_value(t, output.frames, 3)
+	testing.expect_value(t, w.calls, 3)
+
+	// Five octets of the first frame alone, then the rest of the queue.
+	tape := new(Test_Send_Tape, rt.heap_allocator())
+	defer free(tape, rt.heap_allocator())
+	parts: [8][]u8
+	token, count := connection_output_gather(&c, parts[:])
+	assert(count > 0)
+	assert(connection_output_advance(&c, token, 5) == nil)
+	testing.expect_value(t, w.calls, 3)
+	test_gather_output(t, &c, tape, {0})
+	testing.expect_value(t, w.calls, 6)
+	testing.expect_value(t, w.other, 0)
+
+	testing.expect_value(t, connection_output_watch(&c, nil, nil), nil)
+	source, allocation = owned_send_fixture(40000)
+	assert(allocation)
+	assert(connection_send_data(&c, stream, &source, true) == nil)
+	assert(connection_flush(&c, 1 << 20).error == nil)
+	test_gather_output(t, &c, tape, {0})
+	testing.expect_value(t, w.calls, 6)
+	assert(connection_destroy(&c) == nil)
+}
+
 owned_send_fixture :: proc(n: int) -> (owned.Chunk, bool) {
 	chunk, error := owned.allocate(n, rt.heap_allocator())
 
