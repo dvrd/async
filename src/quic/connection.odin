@@ -1083,7 +1083,7 @@ take_ack :: proc(
 	space: Space,
 	parsed: ^Parsed,
 ) -> Connection_Error {
-	ecn_ack(c, now, int(space), parsed^)
+	ecn_ack(c, now, int(space), parsed)
 	if level == .One_RTT {
 		post_handshake_ack(c, parsed^)
 		migration_ack(c, parsed^)

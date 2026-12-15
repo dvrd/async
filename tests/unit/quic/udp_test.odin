@@ -174,10 +174,12 @@ ecn_ack_validates_marks_and_signals_congestion :: proc(t: ^testing.T) {
 	ecn_enable(c, true)
 	packets[0] = {active = true, number = 1, sent_at = 10, ecn_mark = u8(net.ECN_Codepoint.ECT_0)}
 	packets[1] = {active = true, number = 2, sent_at = 20, ecn_mark = u8(net.ECN_Codepoint.ECT_0)}
+	order_injected(&c.model, 2)
 	ecn_sent(&c.ecn.sender, 2, .ECT_0)
 	ecn_sent(&c.ecn.sender, 2, .ECT_0)
 
-	ecn_ack(c, 30, 2, Parsed{}) // not an ACK: nothing happens
+	none := Parsed{}
+	ecn_ack(c, 30, 2, &none) // not an ACK: nothing happens
 	testing.expect_value(t, c.ecn.sender.state, ECN_State.Testing)
 
 	p := Parsed {
@@ -188,7 +190,7 @@ ecn_ack_validates_marks_and_signals_congestion :: proc(t: ^testing.T) {
 		ecn_counts  = {ect0 = 1, ce = 1},
 	}
 	p.ack_ranges[0] = {1, 2}
-	ecn_ack(c, 30, 2, p)
+	ecn_ack(c, 30, 2, &p)
 	testing.expect_value(t, c.ecn.sender.state, ECN_State.Capable)
 	testing.expect(t, c.model.in_recovery) // CE reduces the window
 	testing.expect_value(t, c.model.congestion_window, 6000)
@@ -198,11 +200,12 @@ ecn_ack_validates_marks_and_signals_congestion :: proc(t: ^testing.T) {
 	d := new(Connection)
 	defer free(d)
 	d.model.packets[2] = packets[:]
+	order_injected(&d.model, 2)
 	ecn_enable(d, true)
 	ecn_sent(&d.ecn.sender, 2, .ECT_0)
 	q := p
 	q.ack_ecn = false
-	ecn_ack(d, 30, 2, q)
+	ecn_ack(d, 30, 2, &q)
 	testing.expect_value(t, d.ecn.sender.state, ECN_State.Failed)
 }
 
@@ -244,14 +247,16 @@ ecn_ack_dates_an_ack_only_largest_by_its_number :: proc(t: ^testing.T) {
 	c := ecn_test_connection(packets[:], 12)
 	defer free(c)
 	c.model.spaces[2].next_send = 3
-	ecn_ack(c, 50, 2, ecn_test_ack(0, 0, 0, 1))
+	ack := ecn_test_ack(0, 0, 0, 1)
+	ecn_ack(c, 50, 2, &ack)
 	testing.expect(t, c.model.in_recovery && c.model.recovery_start == 50)
 	testing.expect_value(t, c.model.congestion_window, 6000)
 	testing.expect_value(t, c.model.ecn_congestion_events, 1)
 
 	// Packet 2 was sent before that recovery period began: its CE mark is
 	// part of the same event.
-	ecn_ack(c, 60, 2, ecn_test_ack(2, 1, 0, 3))
+	ack = ecn_test_ack(2, 1, 0, 3)
+	ecn_ack(c, 60, 2, &ack)
 	testing.expect_value(t, c.model.congestion_window, 6000)
 	testing.expect_value(t, c.model.ecn_congestion_events, 1)
 
@@ -259,7 +264,8 @@ ecn_ack_dates_an_ack_only_largest_by_its_number :: proc(t: ^testing.T) {
 	// event. recovery_emit set recovery_first when packet 3 went out.
 	c.model.recovery_first[2] = 3
 	c.model.spaces[2].next_send = 12
-	ecn_ack(c, 70, 2, ecn_test_ack(4, 3, 0, 5))
+	ack = ecn_test_ack(4, 3, 0, 5)
+	ecn_ack(c, 70, 2, &ack)
 	testing.expect_value(t, c.model.congestion_window, 3000)
 	testing.expect_value(t, c.model.ecn_congestion_events, 2)
 }
@@ -274,11 +280,13 @@ ecn_ack_dates_an_ack_only_largest_past_an_older_packet_in_flight :: proc(t: ^tes
 	c := ecn_test_connection(packets[:], 2)
 	defer free(c)
 	packets[0] = {active = true, number = 1, sent_at = 10, ecn_mark = u8(net.ECN_Codepoint.ECT_0)}
+	order_injected(&c.model, 2)
 	c.model.spaces[2].next_send = 2
 	testing.expect(t, on_congestion_event(&c.model, 50, 10))
 	c.model.recovery_first[2] = 2 // packet 2 went out after recovery began
 	c.model.spaces[2].next_send = 3
-	ecn_ack(c, 70, 2, ecn_test_ack(2, 2, 0, 1))
+	ack := ecn_test_ack(2, 2, 0, 1)
+	ecn_ack(c, 70, 2, &ack)
 	testing.expect(t, c.model.recovery_start == 70)
 	testing.expect_value(t, c.model.congestion_window, 3000)
 	testing.expect_value(t, c.model.ecn_congestion_events, 1)
@@ -291,7 +299,8 @@ ecn_ack_ignores_a_largest_from_before_the_path_epoch :: proc(t: ^testing.T) {
 	defer free(c)
 	c.model.spaces[2].next_send = 4
 	recovery_migrate_path(&c.model, 10)
-	ecn_ack(c, 50, 2, ecn_test_ack(3, 3, 0, 1))
+	ack := ecn_test_ack(3, 3, 0, 1)
+	ecn_ack(c, 50, 2, &ack)
 	testing.expect(t, !c.model.in_recovery)
 	testing.expect_value(t, c.model.ecn_congestion_events, 0)
 }

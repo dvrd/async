@@ -347,23 +347,30 @@ ecn_received :: proc(c: ^Connection, space: int) {
 	}
 }
 
-ecn_ack :: proc(c: ^Connection, now: i64, space: int, p: Parsed) {
+// Counts the ECN marks of the packets an ACK newly acknowledges, found by
+// number (Packet_Walk), and validates the peer's counts against them.
+ecn_ack :: proc(c: ^Connection, now: i64, space: int, p: ^Parsed) {
 	if !p.ack {
 		return
 	}
 
 	newly: ECN_Counts
 	epoch := c.model.path_epoch
+	ranges := p.ack_ranges[:p.ack_n]
+	walk := packet_walk_start(space, ranges)
+	acked := 0
 
-	for packet in c.model.packets[space] {
-		ack_step()
-		if !packet.active || !acked_number(p, packet.number) {
-			continue
-		}
+	for slot in packet_walk_next(&c.model, &walk) {
+		packet := &c.model.packets[space][slot]
+		acked += 1
 
 		if packet.path_epoch == epoch && packet.path == c.model.path {
 			ecn_receive(&newly, net.ECN_Codepoint(packet.ecn_mark), true)
 		}
+	}
+
+	when ODIN_TEST {
+		assert(acked == acked_by_scan(&c.model, space, ranges), "the order missed a packet")
 	}
 
 	feedback := ecn_validate(&c.ecn.sender, space, p.ack_largest, newly, p.ack_ecn, p.ecn_counts)
