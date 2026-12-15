@@ -29,9 +29,11 @@ Send_State :: struct {
 	// (receive_window_update_free).
 	data_frames:               u64,
 	// Told of each stream whose output moved (connection_output_watch); nil
-	// tells nobody.
+	// tells nobody. watched is the Connection it was set on, which is busy
+	// while the watch runs.
 	watch:                     Output_Watch,
 	watch_user:                rawptr,
+	watched:                   ^Connection,
 }
 
 // Called with a stream whose output moved on the connection's side
@@ -52,21 +54,39 @@ Send_Stream_State :: struct {
 // Its Stream_Output differs then from what it was before. A producer that
 // waits for its stream's output to move is told so, instead of asking every
 // stream after every flush and write. watch runs inside the connection's own
-// calls and must not call the connection. nil stops it. Owner-serialized.
+// calls, with the connection busy: a call back into it is refused with
+// .Invalid_State, from every path. nil stops it. Owner-serialized; c must not
+// move while it is set.
 connection_output_watch :: proc(c: ^Connection, watch: Output_Watch, user: rawptr) -> Error {
 	if !connection_valid(c) || c._busy {
 		return .Invalid_State
 	}
 
-	c._state._send.watch, c._state._send.watch_user = watch, user
+	send := &c._state._send
+	send.watch, send.watch_user, send.watched = watch, user, c
+	if watch == nil {
+		send.watched = nil
+	}
+
 	return nil
 }
 
 // Tells the watch (connection_output_watch) that stream's output moved.
+// The connection is busy while the watch runs, whichever call moved the
+// output: a write's advance runs this outside the busy guard the flush holds.
 send_watch_note :: proc(s: ^Connection_State, stream: Stream_Handle) {
-	if s._send.watch != nil && stream.stream_id != 0 {
-		s._send.watch(s._send.watch_user, stream)
+	send := &s._send
+
+	if send.watch == nil || stream.stream_id == 0 {
+		return
 	}
+
+	c := send.watched
+	assert(c != nil && c._state == s)
+	busy := c._busy
+	c._busy = true
+	send.watch(send.watch_user, stream)
+	c._busy = busy
 }
 
 connection_send_stats :: proc(c: ^Connection) -> (Send_Stats, bool) {

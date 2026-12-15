@@ -2427,3 +2427,43 @@ h2_send_header_block_takes_what_its_fields_need :: proc(t: ^testing.T) {
 		assert(connection_destroy(c) == nil)
 	}
 }
+
+// What a watch that calls the connection back saw: each call's flush result.
+Test_Reentry :: struct {
+	c:       ^Connection,
+	calls:   int,
+	refused: int,
+}
+
+test_watch_reenter :: proc(user: rawptr, stream: Stream_Handle) {
+	w := cast(^Test_Reentry)user
+	w.calls += 1
+	if connection_flush(w.c, 1 << 20).error == .Invalid_State {
+		w.refused += 1
+	}
+}
+
+// The watch runs inside the connection's own calls on every path that moves
+// a stream's output, the flush that cuts a frame and the write that takes it
+// alike: a watch that calls the connection back is refused with
+// .Invalid_State each time, never let into the connection mid-step.
+@(test)
+h2_output_watch_cannot_reenter_the_connection :: proc(t: ^testing.T) {
+	c: Connection
+	stream := test_gather_start(t, &c, 40000, rt.heap_allocator())
+	w := Test_Reentry{c = &c}
+	testing.expect_value(t, connection_output_watch(&c, test_watch_reenter, &w), nil)
+	source, allocation := owned_send_fixture(40000)
+	assert(allocation)
+	assert(connection_send_data(&c, stream, &source, true) == nil)
+	assert(connection_flush(&c, 1 << 20).error == nil)
+	cut := w.calls
+	testing.expect_value(t, cut, 3)
+	tape := new(Test_Send_Tape, rt.heap_allocator())
+	defer free(tape, rt.heap_allocator())
+	test_gather_output(t, &c, tape, {0})
+	testing.expectf(t, w.calls > cut, "the write told the watch nothing (%d calls)", w.calls)
+	testing.expect_value(t, w.refused, w.calls)
+	testing.expect_value(t, connection_output_watch(&c, nil, nil), nil)
+	assert(connection_destroy(&c) == nil)
+}
