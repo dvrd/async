@@ -230,89 +230,344 @@ style_private_covers_tests_and_tools :: proc(t: ^testing.T) {
 
 Detached_Case :: struct {
 	name:     string,
+	path:     string,
 	source:   string,
 	reported: bool,
 }
 
 DETACHED_CASES := [?]Detached_Case {
-	{"bare", "package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n}\n", true},
-	{"no spaces", "package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup=true)\n}\n", true},
-	{"a variable", "package p\n\nf :: proc(d: bool) {\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = d)\n}\n", true},
-	{"flags", "package p\n\nf :: proc() {\n\tth := thread.create(g)\n\tth.flags += {.Self_Cleanup}\n}\n", true},
-	{"false", "package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = false)\n}\n", false},
-	{"a comment", "package p\n\n// self_cleanup = true frees the thread\nf :: proc() {\n\tg() // .Self_Cleanup\n}\n", false},
-	{"heap first", "package p\n\nf :: proc() {\n\tcontext.allocator = runtime.heap_allocator()\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n}\n", false},
 	{
-		"heap before a multi-line call",
-		"package p\n\nf :: proc() {\n\tcontext.allocator = runtime.heap_allocator()\n\tthread.create_and_start_with_poly_data(\n\t\t1,\n\t\tg,\n\t\tself_cleanup = true,\n\t)\n}\n",
+		"named, in the helper",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\ne2e_detach :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n}\n",
 		false,
 	},
 	{
-		"heap in a block that ended",
-		"package p\n\nf :: proc(a: bool) {\n\tif a {\n\t\tcontext.allocator = runtime.heap_allocator()\n\t}\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n}\n",
+		"named, outside it",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n}\n",
 		true,
 	},
 	{
-		"heap in another procedure",
-		"package p\n\nf :: proc() {\n\tcontext.allocator = runtime.heap_allocator()\n}\n\nh :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n}\n",
-		true,
-	},
-	{
-		"the whole context restored",
-		"package p\n\nf :: proc(saved: runtime.Context) {\n\tcontext.allocator = runtime.heap_allocator()\n\tcontext = saved\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n}\n",
-		true,
-	},
-	{
-		"in a proc literal of a heap block",
-		"package p\n\nf :: proc() {\n\tcontext.allocator = runtime.heap_allocator()\n\tdo(proc() {\n\t\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n\t})\n}\n",
-		true,
-	},
-	{
-		"after a proc literal of a heap block",
-		"package p\n\nf :: proc() {\n\tcontext.allocator = runtime.heap_allocator()\n\tthread.create_and_start_with_poly_data(1, proc(n: int) {\n\t\tg(n)\n\t}, self_cleanup = true)\n}\n",
+		"named without spaces, in the helper",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\ne2e_detach :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup=true)\n}\n",
 		false,
 	},
-	{"heap without spaces", "package p\n\nf :: proc() {\n\tcontext.allocator=runtime.heap_allocator()\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n}\n", false},
 	{
-		"in a nested block with another allocator",
-		"package p\n\nf :: proc(a: mem.Allocator, b: bool) {\n\tcontext.allocator = runtime.heap_allocator()\n\tif b {\n\t\tcontext.allocator = a\n\t\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n\t}\n}\n",
+		"named without spaces, outside it",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup=true)\n}\n",
 		true,
 	},
 	{
-		"after a nested block with another allocator",
-		"package p\n\nf :: proc(a: mem.Allocator, b: bool) {\n\tcontext.allocator = runtime.heap_allocator()\n\tif b {\n\t\tcontext.allocator = a\n\t}\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n}\n",
+		"named variable, in the helper",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\ne2e_detach :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = d)\n}\n",
 		false,
 	},
-	{"a read of the flags", "package p\n\nf :: proc(th: ^thread.Thread) -> bool {\n\tif .Self_Cleanup in th.flags {\n\t\treturn true\n\t}\n\treturn false\n}\n", false},
-	{"positional", "package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, nil, .Normal, true)\n}\n", true},
-	{"positional false", "package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, nil, .Normal, false)\n}\n", false},
-	{"positional, create_and_start", "package p\n\nf :: proc() {\n\tthread.create_and_start(g, nil, .Normal, true)\n}\n", true},
-	{"positional, two data", "package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data2(1, 2, g, nil, .Normal, true)\n}\n", true},
-	{"two data, no self_cleanup", "package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data2(1, 2, g, nil, .Normal)\n}\n", false},
 	{
-		"positional over lines",
+		"named variable, outside it",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = d)\n}\n",
+		true,
+	},
+	{
+		"flags, in the helper",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\ne2e_detach :: proc() {\n\tth.flags += {.Self_Cleanup}\n}\n",
+		false,
+	},
+	{
+		"flags, outside it",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tth.flags += {.Self_Cleanup}\n}\n",
+		true,
+	},
+	{
+		"positional, in the helper",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\ne2e_detach :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, nil, .Normal, true)\n}\n",
+		false,
+	},
+	{
+		"positional, outside it",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, nil, .Normal, true)\n}\n",
+		true,
+	},
+	{
+		"positional over lines, in the helper",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\ne2e_detach :: proc() {\n\tthread.create_and_start_with_poly_data(\n\t\t1,\n\t\tproc(n: int) { g(n, \"a, b\") },\n\t\tnil,\n\t\t.Normal,\n\t\ttrue,\n\t)\n}\n",
+		false,
+	},
+	{
+		"positional over lines, outside it",
+		"tests/e2e/async/stream_test.odin",
 		"package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(\n\t\t1,\n\t\tproc(n: int) { g(n, \"a, b\") },\n\t\tnil,\n\t\t.Normal,\n\t\ttrue,\n\t)\n}\n",
 		true,
 	},
-	{"positional under the heap", "package p\n\nf :: proc() {\n\tcontext.allocator = runtime.heap_allocator()\n\tthread.create_and_start_with_poly_data(1, g, nil, .Normal, true)\n}\n", false},
 	{
-		"another allocator after the heap",
-		"package p\n\nf :: proc(a: mem.Allocator) {\n\tcontext.allocator = runtime.heap_allocator()\n\tcontext.allocator = a\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n}\n",
+		"a same-named procedure in another file",
+		"tests/e2e/async/other_test.odin",
+		"package p\n\ne2e_detach :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n}\n",
+		true,
+	},
+	{
+		"at file scope",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nT := thread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n",
+		true,
+	},
+	{
+		"after the helper ended",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\ne2e_detach :: proc() {\n\tg()\n}\n\nTOP :: 1\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n}\n",
+		true,
+	},
+	{
+		"an in read of the flags",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc(th: ^thread.Thread) -> bool {\n\treturn .Self_Cleanup in th.flags\n}\n",
+		false,
+	},
+	{
+		"a not_in read of the flags",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc(th: ^thread.Thread) -> bool {\n\treturn .Self_Cleanup not_in th.flags\n}\n",
+		false,
+	},
+	{
+		"a comment",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\n// self_cleanup = true frees the thread\nf :: proc() {\n\tg() // .Self_Cleanup\n}\n",
+		false,
+	},
+	{
+		"a string, reported to be safe",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tlog(\".Self_Cleanup\")\n}\n",
+		true,
+	},
+	{
+		"false",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = false)\n}\n",
+		false,
+	},
+	{
+		"positional false",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, nil, .Normal, false)\n}\n",
+		false,
+	},
+	{
+		"named arguments end the positional ones",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, nil, priority = .High, name = \"x\")\n}\n",
+		false,
+	},
+	{
+		"create_and_start, self_cleanup in its place",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.create_and_start(g, nil, .Normal, true)\n}\n",
+		true,
+	},
+	{
+		"create_and_start, one short of it",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.create_and_start(g, nil, .Normal)\n}\n",
+		false,
+	},
+	{
+		"create_and_start_with_data, self_cleanup in its place",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.create_and_start_with_data(d, g, nil, .Normal, true)\n}\n",
+		true,
+	},
+	{
+		"create_and_start_with_data, one short of it",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.create_and_start_with_data(d, g, nil, .Normal)\n}\n",
+		false,
+	},
+	{
+		"create_and_start_with_poly_data, self_cleanup in its place",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, nil, .Normal, true)\n}\n",
+		true,
+	},
+	{
+		"create_and_start_with_poly_data, one short of it",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, nil, .Normal)\n}\n",
+		false,
+	},
+	{
+		"create_and_start_with_poly_data2, self_cleanup in its place",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data2(1, 2, g, nil, .Normal, true)\n}\n",
+		true,
+	},
+	{
+		"create_and_start_with_poly_data2, one short of it",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data2(1, 2, g, nil, .Normal)\n}\n",
+		false,
+	},
+	{
+		"create_and_start_with_poly_data3, self_cleanup in its place",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data3(1, 2, 3, g, nil, .Normal, true)\n}\n",
+		true,
+	},
+	{
+		"create_and_start_with_poly_data3, one short of it",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data3(1, 2, 3, g, nil, .Normal)\n}\n",
+		false,
+	},
+	{
+		"create_and_start_with_poly_data4, self_cleanup in its place",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data4(1, 2, 3, 4, g, nil, .Normal, true)\n}\n",
+		true,
+	},
+	{
+		"create_and_start_with_poly_data4, one short of it",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data4(1, 2, 3, 4, g, nil, .Normal)\n}\n",
+		false,
+	},
+	{
+		"a correct thread, all its optional arguments named",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, init_context = c, priority = .High, name = \"x\")\n}\n",
+		false,
+	},
+	{
+		"thread.run, outside the helper",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.run(g)\n}\n",
+		true,
+	},
+	{
+		"thread.run, in the helper",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\ne2e_detach :: proc() {\n\tthread.run(g)\n}\n",
+		false,
+	},
+	{
+		"thread.run_with_data, outside the helper",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.run_with_data(d, g)\n}\n",
+		true,
+	},
+	{
+		"thread.run_with_data, in the helper",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\ne2e_detach :: proc() {\n\tthread.run_with_data(d, g)\n}\n",
+		false,
+	},
+	{
+		"thread.run_with_poly_data, outside the helper",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.run_with_poly_data(1, g)\n}\n",
+		true,
+	},
+	{
+		"thread.run_with_poly_data, in the helper",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\ne2e_detach :: proc() {\n\tthread.run_with_poly_data(1, g)\n}\n",
+		false,
+	},
+	{
+		"thread.run_with_poly_data2, outside the helper",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.run_with_poly_data2(1, 2, g)\n}\n",
+		true,
+	},
+	{
+		"thread.run_with_poly_data2, in the helper",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\ne2e_detach :: proc() {\n\tthread.run_with_poly_data2(1, 2, g)\n}\n",
+		false,
+	},
+	{
+		"thread.run_with_poly_data3, outside the helper",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.run_with_poly_data3(1, 2, 3, g)\n}\n",
+		true,
+	},
+	{
+		"thread.run_with_poly_data3, in the helper",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\ne2e_detach :: proc() {\n\tthread.run_with_poly_data3(1, 2, 3, g)\n}\n",
+		false,
+	},
+	{
+		"thread.run_with_poly_data4, outside the helper",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.run_with_poly_data4(1, 2, 3, 4, g)\n}\n",
+		true,
+	},
+	{
+		"thread.run_with_poly_data4, in the helper",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\ne2e_detach :: proc() {\n\tthread.run_with_poly_data4(1, 2, 3, 4, g)\n}\n",
+		false,
+	},
+	{
+		"at file scope right after the helper",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\ne2e_detach :: proc() {\n\tg()\n}\nT := thread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n",
+		true,
+	},
+	{
+		"in the helper, its signature wrapped",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\ne2e_detach :: proc(\n\tdata: int,\n) {\n\tthread.create_and_start_with_poly_data(data, g, self_cleanup = true)\n}\n",
+		false,
+	},
+	{
+		"a comparison of self_cleanup",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc(self_cleanup: bool) {\n\tif self_cleanup == true {\n\t\tg()\n\t}\n}\n",
+		false,
+	},
+	{
+		"a value that only starts with false",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = false_alarm)\n}\n",
+		true,
+	},
+	{
+		"a positional value that only starts with false",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, nil, .Normal, falsy)\n}\n",
+		true,
+	},
+	{
+		"a word after .Self_Cleanup that only starts with in",
+		"tests/e2e/async/stream_test.odin",
+		"package p\n\nf :: proc() {\n\tx := f(.Self_Cleanup inside)\n}\n",
 		true,
 	},
 }
 
-// A self-cleaning thread under tests/ is made with the heap allocator, set
-// before it in its block; tools/ and src/ are not checked for it.
+// Under tests/, a self-cleaning thread starts only in a procedure of
+// STYLE_DETACH_HELPERS, in its own file; tools/ and src/ are not checked for
+// it.
 @(test)
-style_detached_threads_use_the_heap :: proc(t: ^testing.T) {
+style_detached_threads_start_only_in_the_helpers :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	for c in DETACHED_CASES {
-		findings := tool.style_check_file("tests/e2e/x_test.odin", c.source)
+		findings := tool.style_check_file(c.path, c.source)
 		reported := style_has_rule(findings[:], tool.STYLE_RULE_DETACHED)
 		testing.expectf(t, reported == c.reported, "%s: reported %v", c.name, reported)
 	}
-	bare := DETACHED_CASES[0].source
+	bare := DETACHED_CASES[1].source
 	testing.expect(t, !style_has_rule(tool.style_check_file("tools/harness/x.odin", bare)[:], tool.STYLE_RULE_DETACHED), "tools/ is not checked")
 	testing.expect(t, !style_has_rule(tool.style_check_file("src/x.odin", bare)[:], tool.STYLE_RULE_DETACHED), "src/ is not checked")
 }

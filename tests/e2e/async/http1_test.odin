@@ -13,7 +13,6 @@ import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:testing"
-import "core:thread"
 import "core:time"
 import async "shared:async"
 import "shared:async/http"
@@ -460,7 +459,7 @@ h1_site_deferred :: proc(
 		assert(produced == nil)
 		job := new(H1_Deferred_Job, runtime.heap_allocator())
 		job^ = {producer, c, async.h1_server_task(conn), pause}
-		thread.run_with_poly_data(job, proc(job: ^H1_Deferred_Job) {
+		e2e_detach(job, proc(job: ^H1_Deferred_Job) {
 			time.sleep(job.pause)
 			c := job.conn
 			if !async.is_current_task(job.task) {

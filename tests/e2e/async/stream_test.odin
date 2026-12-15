@@ -527,11 +527,48 @@ e2e_runtime_report :: proc(b: ^strings.Builder, r: ^async.Runtime) {
 // allocator. A thread is freed by the allocator it was made with, and a test
 // or a handler runs with a tracked one (the test runner's, a listener's): a
 // thread that ends after the memory check would be counted as that
-// allocator's leak. tools/harness/style.odin checks that every self-cleaning
-// thread under tests/ is made this way.
-e2e_detach :: proc(data: $T, fn: proc(data: T)) {
+// allocator's leak. tools/harness/style.odin's detached rule allows a
+// self-cleaning thread under tests/ only in the procedures it lists
+// (STYLE_DETACH_HELPERS), this one among them;
+// e2e_detach_makes_its_thread_with_the_heap proves it. The thread it returns
+// is valid only until fn returns: then it frees itself.
+e2e_detach :: proc(data: $T, fn: proc(data: T)) -> ^thread.Thread {
 	context.allocator = runtime.heap_allocator()
-	thread.create_and_start_with_poly_data(data, fn, self_cleanup = true)
+	return thread.create_and_start_with_poly_data(data, fn, self_cleanup = true)
+}
+
+// The thread of e2e_detach_makes_its_thread_with_the_heap: it says it runs,
+// then waits to be let go. Kept for the process's life: the thread may still
+// be leaving the semaphores when the test ends.
+E2E_Detach_Probe :: struct {
+	running, release, ending: sync.Sema,
+}
+
+e2e_detach_probe: E2E_Detach_Probe
+
+// While a thread e2e_detach started runs, it was made with the heap
+// allocator, and the caller's allocator holds nothing of it.
+@(test)
+e2e_detach_makes_its_thread_with_the_heap :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, runtime.heap_allocator())
+	defer mem.tracking_allocator_destroy(&track)
+	started: ^thread.Thread
+	{
+		context.allocator = mem.tracking_allocator(&track)
+		started = e2e_detach(&e2e_detach_probe, proc(probe: ^E2E_Detach_Probe) {
+			sync.post(&probe.running)
+			sync.wait(&probe.release)
+			sync.post(&probe.ending)
+		})
+	}
+	testing.expect(t, sync.sema_wait_with_timeout(&e2e_detach_probe.running, 10 * time.Second), "the thread ran")
+	// The thread waits for release, so it is still there.
+	testing.expect(t, started.creation_allocator.procedure == runtime.heap_allocator_proc, "made with the heap allocator")
+	testing.expect_value(t, len(track.allocation_map), 0)
+	sync.post(&e2e_detach_probe.release)
+	testing.expect(t, sync.sema_wait_with_timeout(&e2e_detach_probe.ending, 10 * time.Second), "the thread ended")
 }
 
 // How long h3e_worker lives on after it completed its Deferred: the listener

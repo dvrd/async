@@ -257,7 +257,7 @@ us_complete_after :: proc(producer: async.Deferred_Producer, started: time.Tick,
 	}
 	job := new(US_Completion, runtime.heap_allocator())
 	job^ = {producer, started, delay}
-	thread.run_with_poly_data(job, proc(job: ^US_Completion) {
+	e2e_detach(job, proc(job: ^US_Completion) {
 		for elapsed := time.tick_since(job.started); elapsed < job.delay; elapsed = time.tick_since(job.started) {
 			time.sleep(job.delay - elapsed)
 		}

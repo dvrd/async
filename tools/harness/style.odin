@@ -11,13 +11,14 @@ import "core:strings"
 // - private: no @(private) or #+private; every name stays public (AGENTS.md).
 //   This rule also covers tests/ and tools/; the others below apply to src/
 //   alone.
-// - detached: under tests/ only, a thread made to free itself (a
-//   self_cleanup argument that is not false, or .Self_Cleanup in its flags)
-//   is made after context.allocator = runtime.heap_allocator() in its block
-//   or one enclosing it, as e2e_detach does in async_e2e: it is freed by
-//   the allocator it was made with, and a test or a handler runs with a
-//   tracked one, which counts a thread that ends after its check as a leak.
-//   Reported, never rewritten.
+// - detached: under tests/ only, a thread made to free itself (thread.run
+//   and its variants, a self_cleanup argument that is not false, named or
+//   positional, or any .Self_Cleanup but an in or not_in read) starts only
+//   in a procedure of
+//   STYLE_DETACH_HELPERS, such as e2e_detach, which makes it with the heap
+//   allocator: a thread is freed by the allocator it was made with, and a
+//   test or a handler runs with a tracked one, which counts a thread that
+//   ends after its check as a leak. Reported, never rewritten.
 // - guard: an if whose condition is wrapped at a top-level || and whose body
 //   is one return, break or continue becomes one guard per clause, in the
 //   same order, so a nil check still returns before the next field is read.
@@ -53,7 +54,7 @@ STYLE_RULE_AFTER_OPEN :: "a blank line after an opening brace"
 STYLE_RULE_BEFORE_CLOSE :: "a blank line before a closing brace"
 STYLE_RULE_BEFORE_CASE :: "a blank line before a case"
 STYLE_RULE_COLUMNS :: "a line is wider than 100 columns"
-STYLE_RULE_DETACHED :: "a self-cleaning thread is made under context.allocator = runtime.heap_allocator(), set before it in its block or one enclosing it (async_e2e: e2e_detach)"
+STYLE_RULE_DETACHED :: "a self-cleaning thread starts only in a helper of STYLE_DETACH_HELPERS (async_e2e: e2e_detach); a new helper is added to that list"
 
 style_main :: proc(fix: bool) {
 	paths: [dynamic]string
@@ -168,31 +169,28 @@ style_check_file :: proc(path, text: string) -> [dynamic]Style_Finding {
 	}
 
 	if strings.has_prefix(path, "tests/") {
-		style_detached(style_lines(text), &found)
+		style_detached(path, style_lines(text), &found)
 	}
 
 	return found
 }
 
-STYLE_HEAP_CONTEXT :: "context.allocator=runtime.heap_allocator()"
-
-// A block's context.allocator as the detached rule follows it: set at indent
-// to the heap allocator or to something else. A proc literal's body starts
-// one with heap false: it runs with the context its caller gives it.
-Style_Context :: struct {
-	indent: int,
-	heap:   bool,
+// The procedures under tests/ that may start a thread that frees itself,
+// each by its file and name. Each makes the thread with the heap allocator,
+// and a test of its own proves it (e2e_detach_makes_its_thread_with_the_heap).
+// Adding one is a reviewed change to this list.
+STYLE_DETACH_HELPERS := [?]struct {
+	path: string,
+	name: string,
+} {
+	{"tests/e2e/async/stream_test.odin", "e2e_detach"},
 }
 
 // Reports each thread made to free itself (style_self_cleaning, or a
-// positional self_cleanup argument: style_positional_self_cleanup) while the
-// context in force is not the heap allocator. An assignment of
-// context.allocator, or of the whole context, holds for the rest of its block
-// and the blocks inside it; a multi-line call is in the block of its first
-// line.
-style_detached :: proc(lines: []string, findings: ^[dynamic]Style_Finding) {
-	stack := make([dynamic]Style_Context, context.temp_allocator)
-
+// positional self_cleanup argument: style_positional_self_cleanup) outside
+// the procedures of STYLE_DETACH_HELPERS. A mention in a string counts: the
+// rule reports rather than misses.
+style_detached :: proc(path: string, lines: []string, findings: ^[dynamic]Style_Finding) {
 	for line, i in lines {
 		code, _ := style_code(line)
 		trimmed := strings.trim_space(code)
@@ -201,52 +199,59 @@ style_detached :: proc(lines: []string, findings: ^[dynamic]Style_Finding) {
 			continue
 		}
 
-		indent := len(style_indent(code))
-
-		for len(stack) > 0 && stack[len(stack) - 1].indent > indent {
-			pop(&stack)
-		}
-
-		squeezed, _ := strings.remove_all(trimmed, " ", context.temp_allocator)
-
-		if strings.has_prefix(squeezed, "context.allocator=") || strings.has_prefix(squeezed, "context=") {
-			heap := squeezed == STYLE_HEAP_CONTEXT
-
-			if len(stack) > 0 && stack[len(stack) - 1].indent == indent {
-				stack[len(stack) - 1].heap = heap
-			} else {
-				append(&stack, Style_Context{indent = indent, heap = heap})
-			}
-
+		if !style_self_cleaning(trimmed) && !style_positional_self_cleanup(lines, i) {
 			continue
 		}
 
-		heap := len(stack) > 0 && stack[len(stack) - 1].heap
-		cleaning := style_self_cleaning(trimmed) || style_positional_self_cleanup(lines, i)
+		name := style_enclosing_procedure(lines, i)
+		allowed := false
 
-		if cleaning && !heap {
+		for helper in STYLE_DETACH_HELPERS {
+			if path == helper.path && name == helper.name {
+				allowed = true
+			}
+		}
+
+		if !allowed {
 			append(findings, Style_Finding{line = i + 1, rule = STYLE_RULE_DETACHED})
 		}
+	}
+}
 
-		if style_opens_proc_literal(trimmed) {
-			append(&stack, Style_Context{indent = indent + 1, heap = false})
+// The name of the top-level procedure the line at index is in: the nearest
+// line above it that starts at the left margin, past the closing line of a
+// wrapped signature, when that line declares a procedure. Empty otherwise,
+// as for code at file scope or after a procedure's closing }.
+style_enclosing_procedure :: proc(lines: []string, index: int) -> string {
+	for row := index; row >= 0; row -= 1 {
+		code, _ := style_code(lines[row])
+
+		if len(code) == 0 || style_is_space(code[0]) || code[0] == ')' {
+			continue
 		}
+
+		at := strings.index(code, ":: proc")
+
+		if at < 0 {
+			return ""
+		}
+
+		return strings.trim_space(code[:at])
 	}
+
+	return ""
 }
 
-// Whether a line opens the body of a proc literal on the lines below it.
-style_opens_proc_literal :: proc(code: string) -> bool {
-	if !strings.has_suffix(code, "{") || strings.contains(code, "::") {
-		return false
-	}
-
-	return strings.contains(code, "proc(") || strings.contains(code, "proc \"")
-}
-
-// Whether code makes a thread that frees itself: a self_cleanup argument
-// other than false, or .Self_Cleanup named other than in an in or not_in
-// test of a thread's flags.
+// Whether code makes a thread that frees itself: a call of core:thread's
+// thread.run procedures, a self_cleanup argument other than false, or
+// .Self_Cleanup named other than in an in or not_in test of a thread's
+// flags.
 style_self_cleaning :: proc(code: string) -> bool {
+	// core:thread's run procedures make every thread they start free itself.
+	if strings.contains(code, "thread.run(") || strings.contains(code, "thread.run_with_") {
+		return true
+	}
+
 	if at := strings.index(code, ".Self_Cleanup"); at >= 0 {
 		rest := strings.trim_left_space(code[at + len(".Self_Cleanup"):])
 

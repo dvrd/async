@@ -60,7 +60,7 @@ tasks:
       - '{{.TOOLS}} style'
 
   style:check:
-    desc: Check that src/ follows the style, that src/, tests/ and tools/ declare nothing private, and that tests/ make self-cleaning threads with the heap allocator; task style fixes what it can
+    desc: Check that src/ follows the style, that src/, tests/ and tools/ declare nothing private, and that tests/ start self-cleaning threads only in a helper of STYLE_DETACH_HELPERS; task style fixes what it can
     deps: [tools:build]
     cmds:
       - '{{.TOOLS}} style-check'
