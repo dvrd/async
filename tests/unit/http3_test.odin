@@ -1354,3 +1354,63 @@ h3_handler_cap_fails_closed_when_the_count_cannot_be_kept :: proc(t: ^testing.T)
 	testing.expect(t, !rec.counted)
 	testing.expect_value(t, h3_connection_handlers(&l, 7), 0)
 }
+
+// A client that closes connections while their handlers still run, and
+// opens new ones, cannot grow the listener's records past what a full table
+// holds: the handlers started and not finished count over every connection,
+// closed ones included, and a request past h3_handlers_max is answered 503
+// without a record. Before, each connection's cap began again at zero, and
+// every closed connection left its handlers' records behind.
+@(test)
+h3_handlers_are_bounded_across_closed_connections :: proc(t: ^testing.T) {
+	l: H3_Server
+	l._self = &l
+	l._config.allocator = context.allocator
+	l._config.max_connections = 2
+	l._config.max_request_streams = 3
+	testing.expect_value(t, h3_handlers_max(l._config), 6)
+	l._handler = proc(_: ^H3_Server, request: ^H3_Request, _: rawptr) -> Resume_Result {
+		// Backend work that outlives its request.
+		return .Waiting
+	}
+	l._records = make([dynamic]^H3_Record)
+	defer {
+		for len(l._records) > 0 {
+			h3_record_free(&l, l._records[0])
+		}
+		testing.expect_value(t, l._started, 0)
+		delete(l._records)
+		delete(l._handlers)
+	}
+	requests: [7]http3.Server_Request
+	response: http3.Server_Response
+
+	// Two connections, each at its own cap, each closed: their requests are
+	// released while the handlers run on.
+	for &r, i in requests[:6] {
+		r.connection = u64(1 + i / 3)
+		r.method, r.target, r.authority, r.scheme = "GET", "/x", "synthetic.invalid", "https"
+		testing.expect_value(t, h3_on_request(&l, &r, &response), http3.Response_Status.Pending)
+		h3_on_release(&l, &r)
+	}
+
+	testing.expect_value(t, len(l._records), 6)
+	// A third connection's first request finds the listener full.
+	third := &requests[6]
+	third.connection = 3
+	third.method, third.target, third.authority, third.scheme = "GET", "/x", "synthetic.invalid", "https"
+	response = {}
+	testing.expect_value(t, h3_on_request(&l, third, &response), http3.Response_Status.Ready)
+	testing.expect_value(t, response.status, 503)
+	testing.expect(t, third.user_data == nil, "the refused request has a record")
+	testing.expect_value(t, len(l._records), 6)
+
+	// A handler that finishes makes room again.
+	l._handler = proc(_: ^H3_Server, request: ^H3_Request, _: rawptr) -> Resume_Result {
+		return .Done if request.closed else .Waiting
+	}
+	l._records[0].dirty = true
+	testing.expect(t, h3_run_changed(&l))
+	testing.expect_value(t, h3_on_request(&l, third, &response), http3.Response_Status.Pending)
+	testing.expect(t, third.user_data != nil, "the request started once a handler finished")
+}

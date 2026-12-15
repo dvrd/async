@@ -49,6 +49,12 @@ The unified server gives an upgraded HTTP/1.1 connection's start buffers back on
 
 - **Hosts check:** Saba and surf: a sender that queues more than 256 messages at once without handling `.Pending` must handle it, or raise `max_output_messages`; nothing else to change.
 
+### An HTTP/3 listener bounds its running handlers across connections, and refuses past it with 503
+
+`H3_Server` counts the handlers started and not finished over every connection, those of closed connections included, and holds at most `max_connections` × `max_request_streams` of them (`h3_handlers_max`, 3,200 by default). A request past that is answered 503 at once, with no record and no handler call. Before, the per-connection cap began again at zero on each new connection, so a client that closed connections while their handlers ran grew the records without bound.
+
+- **Hosts check:** a host whose handlers outlive their requests (backend work that ignores `request_closed`) sees 503s once that many are running. Raise `max_connections` or `max_request_streams`, or let handlers return `.Done` when `request_closed` is set.
+
 ### `sleep_until` judges a passed deadline by the callback's clock read
 
 `sleep_until` and `sleep_until_earlier` decide whether their deadline has passed by the clock as the callback last read it (the read socket operations already use), not by a new read. That read can only be older than the true time, so a deadline is judged late, never early: one that passed after the callback's last clock read now returns `.Pending` and arms the timer, which fires at the worker's next poll, where it returned nil before. A deadline that read saw pass returns nil at once, as before, and a new clock read in the callback (`deadline_after`) moves the judgment with it. It saves one clock read per idle wait of a TLS connection. The library's own sleeps judge the same way: a deadline that passes during the callback that sleeps on it (a bridge's `connection_suspend`, a closing Stream's linger, a Stream's wait) may cost one more resume, at the next poll, where the old read ended the wait in the same callback.

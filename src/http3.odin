@@ -165,7 +165,10 @@ H3_Server_Config :: struct {
 	// (initial_max_streams_bidi, raised as they close), and the handlers one
 	// connection may have started and not finished. Each costs the
 	// connection a stream slot. Zero is H3_DEFAULT_REQUEST_STREAMS (100);
-	// above H3_MAX_REQUEST_STREAMS or negative is .Invalid_Config.
+	// above H3_MAX_REQUEST_STREAMS or negative is .Invalid_Config. The
+	// listener holds at most max_connections times as many handlers started
+	// and not finished, those of closed connections included; a request past
+	// that is answered 503 without starting one.
 	max_request_streams:         int,
 	// Connections each listener holds at once (see listeners), at most
 	// 1,048,576; its table grows as they come.
@@ -265,6 +268,9 @@ H3_Server :: struct {
 	// Handlers started and not finished, by the capsule's connection number
 	// (max_request_streams); allocated at the first record.
 	_handlers:   map[u64]int,
+	// The same, over every connection, closed ones included: at most
+	// h3_handlers_max.
+	_started:    int,
 	_generation: u64,
 	_port:       int,
 	// h3_server_wake, from any thread.
@@ -1747,6 +1753,18 @@ h3_request_streams :: proc(config: H3_Server_Config) -> int {
 		H3_DEFAULT_REQUEST_STREAMS
 }
 
+// The handlers a listener may have started and not finished: as many as a
+// full table of connections may each have (max_connections times
+// max_request_streams). A handler that outlives its connection still counts,
+// so a client that closes and reopens connections against a slow handler
+// cannot grow the records past what a full table holds.
+h3_handlers_max :: proc(config: H3_Server_Config) -> int {
+	connections :=
+		config.max_connections if config.max_connections != 0 else H3_DEFAULT_CONNECTIONS
+
+	return connections * h3_request_streams(config)
+}
+
 h3_server_valid :: proc(l: ^H3_Server) -> bool {
 	return l != nil && l._self == l
 }
@@ -2391,6 +2409,7 @@ h3_handler_started :: proc(l: ^H3_Server, rec: ^H3_Record) -> bool {
 	}
 
 	count^ += 1
+	l._started += 1
 	rec.counted = true
 
 	return true
@@ -2404,6 +2423,8 @@ h3_handler_finished :: proc(l: ^H3_Server, rec: ^H3_Record) {
 	}
 
 	rec.counted = false
+	l._started -= 1
+	assert(l._started >= 0)
 	left := l._handlers[rec.connection] - 1
 
 	if left > 0 {
@@ -2431,6 +2452,13 @@ h3_on_request :: proc(
 		if r.connection != 0 &&
 		   h3_connection_handlers(l, r.connection) >= h3_request_streams(l._config) {
 			return .Pending
+		}
+
+		// The listener holds all the handlers it may: the request is refused
+		// with 503 (RFC 9110 section 15.6.4), and no record is opened.
+		if l._started >= h3_handlers_max(l._config) {
+			response^ = { status = 503 }
+			return .Ready
 		}
 
 		rec = h3_record_open(l, r)
