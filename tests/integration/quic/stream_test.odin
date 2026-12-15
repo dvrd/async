@@ -876,6 +876,7 @@ conn_http3_windows_hold_every_stream_full_at_unaligned_offsets :: proc(t: ^testi
 	testing.set_fail_timeout(t, 120 * time.Second)
 	live := new(http3.Live)
 	defer free(live)
+	defer http3.live_slots_free(live)
 	adopt := http3.live_adopt_config(live)
 	client := new(http3.Client)
 	defer free(client)

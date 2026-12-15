@@ -1853,8 +1853,9 @@ live_deadline_close :: proc(s: ^Live) {
 	s.timeout_closing = true
 	s.draining = true
 
-	for &slot in s.in_streams {
-		live_release(s, &slot, .Deadline)
+	for slot_at in 0 ..< LIVE_STREAMS {
+		slot := live_slot_at(s, slot_at) or_continue
+		live_release(s, slot, .Deadline)
 	}
 
 	if s.adopted {

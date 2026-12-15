@@ -42,7 +42,8 @@ raw_body_worker :: proc(s: ^Raw_Body_Server) {
 				continue
 			}
 
-			for &slot in p.in_streams {
+			for slot_at in 0 ..< LIVE_STREAMS {
+				slot := live_slot_at(p, slot_at) or_continue
 				if !slot.ready || slot.released || slot.response_at < slot.response_n {
 					continue
 				}
@@ -78,7 +79,7 @@ raw_body_worker :: proc(s: ^Raw_Body_Server) {
 				_, e := quic.write(&p.transport, slot.id, nil, true)
 
 				if e == .None {
-					slot.request.completed = true; slot.sent = true; live_release(p, &slot, .Completed)
+					slot.request.completed = true; slot.sent = true; live_release(p, slot, .Completed)
 				}
 			}
 		}

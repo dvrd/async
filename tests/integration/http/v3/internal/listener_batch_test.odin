@@ -208,7 +208,7 @@ batch_test_due_peer :: proc(t: ^testing.T, queued: int) {
 	}
 
 	_ = live_in_stream(peer, 0)
-	peer.in_streams[0].dispatched = true
+	live_slot(peer, 0).dispatched = true
 	peer.conn.user = peer
 	listener_place(listener, peer)
 	batch_test_queue(sender, port, queued)
@@ -348,7 +348,7 @@ h3_server_receive_batch_yields_after_failed_authenticated_setup :: proc(t: ^test
 	}
 
 	_ = live_in_stream(peer, 0)
-	peer.in_streams[0].dispatched = true
+	live_slot(peer, 0).dispatched = true
 	peer.conn.user = peer
 	listener_place(listener, peer)
 

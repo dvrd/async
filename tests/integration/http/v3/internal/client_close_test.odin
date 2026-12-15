@@ -131,7 +131,8 @@ peer_close_worker :: proc(s: ^Peer_Close_Server) {
 					p := live_of(c)
 
 					if p != nil && p.adopted {
-						for slot in p.in_streams {
+						for slot_at in 0 ..< LIVE_STREAMS {
+							slot := live_slot_at(p, slot_at) or_continue
 							if slot.dispatched && !slot.released {
 								peer_close_packet(s, p, slot.id)
 								break
@@ -621,6 +622,7 @@ h3_standalone_live_resends_its_close_until_drained :: proc(t: ^testing.T) {
 	defer tls.certificate_destroy(store)
 	s := new(Live)
 	defer free(s)
+	defer live_slots_free(s)
 	s.config = {
 		endpoint             = {net.IP4_Loopback, 0},
 		get_certificate      = h3_test_get_certificate,

@@ -867,6 +867,7 @@ h3_transport_parameter_admission_is_atomic :: proc(t: ^testing.T) {
 	testing.expect(t, c.peer_data == 0 && !c.saw_odcid)
 	s := new(Live)
 	defer free(s)
+	defer live_slots_free(s)
 	s.client_scid_len = copy(s.client_scid[:], "clientid")
 	n = client_transport_parameters(parameters[:], s.client_scid[:s.client_scid_len])
 	live_put_param_int(parameters[:], &n, 0x04, 1234)
@@ -1422,6 +1423,7 @@ h3_tunnel_frame_header_at_the_end_of_input_is_not_backpressure :: proc(t: ^testi
 h3_tunnel_write_without_room_for_content_waits :: proc(t: ^testing.T) {
 	s := new(Live)
 	defer free(s)
+	defer live_slots_free(s)
 	c := Connect_Stream {
 		transport = &s.transport,
 	}

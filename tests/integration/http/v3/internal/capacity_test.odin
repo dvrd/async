@@ -781,7 +781,7 @@ H3_SCALE_TARGETS :: #config(H3_SCALE_TARGETS, false)
 
 // What an idle, established connection holds today, a ceiling that keeps it
 // from growing until the targets hold.
-IDLE_CONNECTION_NOW :: 390 * 1024
+IDLE_CONNECTION_NOW :: 280 * 1024
 
 Scale_Server :: struct {
 	listener:   Server,
@@ -1127,7 +1127,8 @@ h3_request_deadline_survives_a_wall_clock_step :: proc(t: ^testing.T) {
 			continue
 		}
 
-		for &slot in p.in_streams {
+		for slot_at in 0 ..< LIVE_STREAMS {
+			slot := live_slot_at(p, slot_at) or_continue
 			if slot.used && slot.id & 3 == 0 && slot.dispatched && !slot.ready && !slot.released {
 				held = p
 			}

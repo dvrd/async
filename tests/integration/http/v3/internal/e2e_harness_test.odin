@@ -735,7 +735,8 @@ e2e_snapshot :: proc(f: ^E2E, pool: ^Pool) -> E2E_Idle {
 			continue
 		}
 
-		for slot in peer.in_streams {
+		for slot_at in 0 ..< LIVE_STREAMS {
+			slot := live_slot_at(peer, slot_at) or_continue
 			if !slot.used {
 				continue
 			}

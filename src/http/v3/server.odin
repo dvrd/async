@@ -73,7 +73,7 @@ Out_Stream :: struct {
 	max_off:  u64,
 }
 
-// A stream in use and its slot in Live.in_streams, counted from one; zero is
+// A stream in use and its slot in Live.in_pages, counted from one; zero is
 // an empty entry.
 Live_Slot_Entry :: struct {
 	id:   u64,
@@ -739,7 +739,14 @@ Live :: struct {
 	encoder:                                                   Out_Stream,
 	decoder:                                                   Out_Stream,
 	response:                                                  Out_Stream,
-	in_streams:                                                [LIVE_STREAMS]In_Stream,
+	// The slots of its streams, LIVE_SLOT_PAGE to a page: the first page in
+	// place (in_first, enough for the peer's control and QPACK streams and a
+	// few requests), the others taken when a stream needs a slot and given
+	// back once none of their slots is in use (live_slot_pages_settle). A
+	// slot keeps its place while in use: the application holds requests that
+	// point into it.
+	in_first:                                                  Live_Slot_Page,
+	in_pages:                                                  [LIVE_SLOT_PAGES]^Live_Slot_Page,
 	// Where each stream in use has its slot (live_slot_find). Only
 	// live_in_stream claims a slot and live_slot_clear gives it back, so it
 	// stays exact.
@@ -947,10 +954,12 @@ live_release_application :: proc(state: ^Live) {
 	live_handshake_release(state)
 	live_handshake_free(state)
 
-	for &slot in state.in_streams {
-		live_release(state, &slot, state.release_reason)
-		live_slot_free(state, &slot)
+	for slot_at in 0 ..< LIVE_STREAMS {
+		slot := live_slot_at(state, slot_at) or_continue
+		live_release(state, slot, state.release_reason)
 	}
+
+	live_slots_free(state)
 
 	live_spares_free(state)
 
@@ -2699,30 +2708,139 @@ live_in_stream :: proc(state: ^Live, id: u64) -> ^In_Stream {
 		return slot
 	}
 
-	for &slot, index in state.in_streams {
-		if !slot.used {
-			slot = {}
-			slot.used = true
-			slot.id = id
-			live_slot_index(state, id, index)
+	// A free slot of a page held, else of a new page; nil when the
+	// connection has its most streams or the allocator refused.
+	index := -1
 
-			if live_slot_open(&slot) {
-				state.open_requests += 1
+	for at in 0 ..< LIVE_STREAMS {
+		page := live_slot_page(state, at / LIVE_SLOT_PAGE)
+
+		if page == nil {
+			if index < 0 {
+				index = at
 			}
 
-			return &slot
+			continue
+		}
+
+		if !page[at % LIVE_SLOT_PAGE].used {
+			index = at
+			break
 		}
 	}
 
-	return nil
+	if index < 0 {
+		return nil
+	}
+
+	if live_slot_page(state, index / LIVE_SLOT_PAGE) == nil {
+		page, failed := new(Live_Slot_Page, live_allocator(state))
+
+		if failed != nil {
+			return nil
+		}
+
+		state.in_pages[index / LIVE_SLOT_PAGE] = page
+	}
+
+	slot, _ := live_slot_at(state, index)
+	slot^ = { used = true, id = id }
+	live_slot_index(state, id, index)
+
+	if live_slot_open(slot) {
+		state.open_requests += 1
+	}
+
+	return slot
+}
+
+// Slots a page of a connection's streams holds, and its pages.
+LIVE_SLOT_PAGE :: 8
+LIVE_SLOT_PAGES :: LIVE_STREAMS / LIVE_SLOT_PAGE
+#assert(LIVE_STREAMS % LIVE_SLOT_PAGE == 0)
+
+Live_Slot_Page :: [LIVE_SLOT_PAGE]In_Stream
+
+// Page p of the connection's slots, nil when it is not held.
+live_slot_page :: proc(state: ^Live, p: int) -> ^Live_Slot_Page {
+	return &state.in_first if p == 0 else state.in_pages[p]
+}
+
+// The slot at index, and whether its page is held.
+live_slot_at :: proc(state: ^Live, index: int) -> (^In_Stream, bool) {
+	page := live_slot_page(state, index / LIVE_SLOT_PAGE)
+
+	if page == nil {
+		return nil, false
+	}
+
+	return &page[index % LIVE_SLOT_PAGE], true
+}
+
+// Frees every slot's storage and every page of slots, in use or not: the
+// connection ends, or a test is done with it.
+live_slots_free :: proc(state: ^Live) {
+	for &slot in state.in_first {
+		live_slot_free(state, &slot)
+	}
+
+	for &page in state.in_pages[1:] {
+		if page == nil {
+			continue
+		}
+
+		for &slot in page {
+			live_slot_free(state, &slot)
+		}
+
+		free(page, live_allocator(state))
+		page = nil
+	}
+}
+
+// The slot at index, nil when its page is not held.
+live_slot :: proc(state: ^Live, index: int) -> ^In_Stream {
+	slot, _ := live_slot_at(state, index)
+
+	return slot
+}
+
+// Gives back the pages none of whose slots is in use, their slots' storage
+// first. Called where nothing holds a slot: a connection passed by as
+// quiet, and its close.
+live_slot_pages_settle :: proc(state: ^Live) {
+	for &page in state.in_pages[1:] {
+		if page == nil {
+			continue
+		}
+
+		in_use := false
+
+		for &slot in page {
+			in_use ||= slot.used
+		}
+
+		if in_use {
+			continue
+		}
+
+		for &slot in page {
+			live_slot_free(state, &slot)
+		}
+
+		free(page, live_allocator(state))
+		page = nil
+	}
 }
 
 // The slot of stream id by a scan, claiming none: what live_slot_find must
 // find (tests).
 live_in_stream_scan :: proc(state: ^Live, id: u64) -> ^In_Stream {
-	for &slot in state.in_streams {
+	for slot_at in 0 ..< LIVE_STREAMS {
+		slot := live_slot_at(state, slot_at) or_continue
+
 		if slot.used && slot.id == id {
-			return &slot
+			return slot
 		}
 	}
 
@@ -2765,7 +2883,9 @@ live_slot_find :: proc(state: ^Live, id: u64) -> ^In_Stream {
 		}
 
 		if entry.id == id {
-			return &state.in_streams[entry.slot - 1]
+			slot, _ := live_slot_at(state, int(entry.slot) - 1)
+
+			return slot
 		}
 
 		at = (at + 1) % LIVE_SLOT_INDEX
@@ -4117,7 +4237,9 @@ live_due :: proc(p: ^Live, now: i64) -> i64 {
 		note(&earliest, p.admitted_us + duration_us(p.config.max_connection_duration))
 	}
 
-	for &slot in p.in_streams {
+	for slot_at in 0 ..< LIVE_STREAMS {
+		slot := live_slot_at(p, slot_at) or_continue
+
 		if !slot.used || slot.released {
 			continue
 		}
@@ -4127,7 +4249,7 @@ live_due :: proc(p: ^Live, now: i64) -> i64 {
 				note(&earliest, transport_us(slot.phase_until))
 			}
 
-		} else if live_deadline_bounds(&slot) {
+		} else if live_deadline_bounds(slot) {
 			note(&earliest, slot.deadline_us)
 		}
 
@@ -4321,6 +4443,7 @@ server_service_one :: proc(s: ^Server, i: int, now: i64, complete: bool) {
 		// an idle one holds none.
 		if p.quiet {
 			live_spares_free(p)
+			live_slot_pages_settle(p)
 		}
 
 		server_ready_leave(s, p)
@@ -4483,7 +4606,9 @@ live_next_due :: proc(p: ^Live, now: i64) -> i64 {
 	}
 
 	if p.config.request_phases.enabled {
-		for &slot in p.in_streams {
+		for slot_at in 0 ..< LIVE_STREAMS {
+			slot := live_slot_at(p, slot_at) or_continue
+
 			if !slot.used { continue }
 			if slot.released { continue }
 			if slot.phase == .None { continue }
@@ -4523,12 +4648,14 @@ live_held_due :: proc(p: ^Live, now: i64) -> i64 {
 	tick := i64(LISTENER_MAX_WAIT / time.Microsecond)
 	due := (now / tick + 1) * tick
 
-	for &slot in p.in_streams {
+	for slot_at in 0 ..< LIVE_STREAMS {
+		slot := live_slot_at(p, slot_at) or_continue
+
 		if !slot.used { continue }
 		if slot.released { continue }
 		if slot.cancel_pending { continue }
 
-		if !p.config.request_phases.enabled && live_deadline_bounds(&slot) {
+		if !p.config.request_phases.enabled && live_deadline_bounds(slot) {
 			due = min(due, slot.deadline_us)
 		}
 
@@ -4546,7 +4673,9 @@ live_held_due :: proc(p: ^Live, now: i64) -> i64 {
 // for room on the decoder stream, a request waiting for the encoder stream,
 // a unidirectional stream with octets not yet parsed.
 live_service_unfinished :: proc(p: ^Live) -> bool {
-	for &slot in p.in_streams {
+	for slot_at in 0 ..< LIVE_STREAMS {
+		slot := live_slot_at(p, slot_at) or_continue
+
 		if !slot.used { continue }
 		if slot.cancel_pending { return true }
 		if slot.released { continue }
@@ -4596,7 +4725,9 @@ listener_pending :: proc(s: ^Server) -> bool {
 		if p.encoder.sent < p.encoder.n { return true }
 		if p.decoder.sent < p.decoder.n { return true }
 
-		for &slot in p.in_streams {
+		for slot_at in 0 ..< LIVE_STREAMS {
+			slot := live_slot_at(p, slot_at) or_continue
+
 			if slot.cancel_pending {
 				return true
 			}

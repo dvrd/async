@@ -268,6 +268,7 @@ live_close_releases_a_handshake_once :: proc(t: ^testing.T) {
 	calls := 0
 	state := new(Live)
 	defer free(state)
+	defer live_slots_free(state)
 	state.handshake_held = true
 	state.config.handshake_release = handshake_release_count
 	state.config.handshake_user = &calls
@@ -504,6 +505,7 @@ h3_full_table_keeps_a_validated_handshake_in_progress :: proc(t: ^testing.T) {
 h3_server_control_stream_skips_large_unknown_frames :: proc(t: ^testing.T) {
 	s := new(Live)
 	defer free(s)
+	defer live_slots_free(s)
 	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
 	defer qpack_transport_destroy(&s.qpack)
 	slot := live_in_stream(s, 2)
@@ -647,6 +649,7 @@ h3_server_ignores_retry_and_version_negotiation :: proc(t: ^testing.T) {
 	for adopted in ([2]bool{false, true}) {
 		s := new(Live)
 		defer free(s)
+		defer live_slots_free(s)
 		copy(s.scid[:], scid)
 		s.client_scid_len = copy(s.client_scid[:], client)
 		s.installed = true
@@ -667,6 +670,7 @@ h3_server_ignores_retry_and_version_negotiation :: proc(t: ^testing.T) {
 h3_live_server_refuses_a_client_push_stream :: proc(t: ^testing.T) {
 	s := new(Live)
 	defer free(s)
+	defer live_slots_free(s)
 	slot := live_in_stream(s, 2)
 	assert(live_slot_buffer(s, slot))
 	defer live_slot_free(s, slot)
@@ -684,6 +688,7 @@ h3_deadline_closed_connection_answers_datagrams_with_its_close :: proc(t: ^testi
 	testing.set_fail_timeout(t, 20 * time.Second)
 	s := new(Live)
 	defer free(s)
+	defer live_slots_free(s)
 	p := open_live_pair(t, s)
 	defer close_live_pair(p)
 	live_deadline_close(s)
@@ -740,6 +745,7 @@ test_server_close :: proc(ts: ^Test_Server) {
 h3_live_slot_index_agrees_with_the_scan :: proc(t: ^testing.T) {
 	s := new(Live)
 	defer free(s)
+	defer live_slots_free(s)
 	ids: [4 * 100]u64
 
 	for &id, i in ids {
@@ -778,8 +784,9 @@ h3_live_slot_index_agrees_with_the_scan :: proc(t: ^testing.T) {
 		testing.expect(t, live_slot_find(s, id) == live_in_stream_scan(s, id), "the index and the scan disagree")
 		open := 0
 
-		for &slot in s.in_streams {
-			open += int(live_slot_open(&slot))
+		for slot_at in 0 ..< LIVE_STREAMS {
+			slot := live_slot_at(s, slot_at) or_continue
+			open += int(live_slot_open(slot))
 		}
 
 		testing.expectf(t, s.open_requests == open, "step %d: %d open, counted %d", step, open, s.open_requests)
@@ -816,6 +823,7 @@ h3_live_next_due_is_the_earliest_timer :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
 	s := new(Live)
 	defer free(s)
+	defer live_slots_free(s)
 	p := open_live_pair(t, s)
 	defer close_live_pair(p)
 	s.adopted = true
@@ -891,6 +899,7 @@ h3_server_service_passes_by_a_quiet_connection :: proc(t: ^testing.T) {
 	s := &ts.server
 	p := new(Live)
 	defer free(p)
+	defer live_slots_free(p)
 	pair := open_live_pair(t, p)
 	defer close_live_pair(pair)
 	p.adopted = true
@@ -957,6 +966,7 @@ h3_listener_next_wait_reads_a_quiet_connection_from_its_due_time :: proc(t: ^tes
 	s.have_socket = true
 	p := new(Live)
 	defer free(p)
+	defer live_slots_free(p)
 	pair := open_live_pair(t, p)
 	defer close_live_pair(pair)
 	p.adopted = true
@@ -1083,11 +1093,8 @@ h3_live_held_due_counts_every_held_timer :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
 	p := new(Live)
 	defer free(p)
-	defer {
-		for &slot in p.in_streams {
-			live_slot_free(p, &slot)
-		}
-	}
+	defer live_slots_free(p)
+	defer live_slots_free(p)
 	p.config = listener_config_default()
 	now := i64(1_000_000_250)
 	tick := i64(1_001_000_000)
@@ -1140,6 +1147,7 @@ h3_live_held_due_counts_every_held_timer :: proc(t: ^testing.T) {
 h3_live_service_unfinished_names_the_work_left :: proc(t: ^testing.T) {
 	p := new(Live)
 	defer free(p)
+	defer live_slots_free(p)
 	testing.expect(t, !live_service_unfinished(p))
 
 	slot := live_in_stream(p, 0)
@@ -1229,6 +1237,7 @@ h3_server_service_within_a_burst_takes_only_what_is_due :: proc(t: ^testing.T) {
 	s := &ts.server
 	established := new(Live)
 	defer free(established)
+	defer live_slots_free(established)
 	pair := open_live_pair(t, established)
 	defer close_live_pair(pair)
 	established.adopted = true
@@ -1255,6 +1264,7 @@ h3_server_service_within_a_burst_takes_only_what_is_due :: proc(t: ^testing.T) {
 h3_open_requests_count_follows_the_slots :: proc(t: ^testing.T) {
 	s := new(Live)
 	defer free(s)
+	defer live_slots_free(s)
 	a := live_in_stream(s, 0)
 	b := live_in_stream(s, 4)
 	control := live_in_stream(s, 2)
@@ -1279,6 +1289,7 @@ h3_open_requests_count_follows_the_slots :: proc(t: ^testing.T) {
 h3_finished_request_storage_serves_the_next_request :: proc(t: ^testing.T) {
 	s := new(Live)
 	defer free(s)
+	defer live_slots_free(s)
 	first := live_in_stream(s, 0)
 	assert(live_slot_buffer(s, first) && live_slot_fields(s, first, false))
 	assert(live_slot_response_wire(s, first))
@@ -1374,6 +1385,7 @@ h3_listener_wakes_a_paced_connection_within_the_millisecond :: proc(t: ^testing.
 	s.have_socket = true
 	p := new(Live)
 	defer free(p)
+	defer live_slots_free(p)
 	pair := open_live_pair(t, p)
 	defer close_live_pair(pair)
 	p.adopted = true
@@ -1412,11 +1424,8 @@ h3_deadlines_are_rounded_up_to_the_microsecond :: proc(t: ^testing.T) {
 	s.have_socket = true
 	p := new(Live)
 	defer free(p)
-	defer {
-		for &slot in p.in_streams {
-			live_slot_free(p, &slot)
-		}
-	}
+	defer live_slots_free(p)
+	defer live_slots_free(p)
 	p.config = s.config
 	p.config.request_idle_timeout = -1
 	p.adopted = true
@@ -1461,11 +1470,8 @@ h3_passed_deadline_keeps_its_due_time :: proc(t: ^testing.T) {
 	s.have_socket = true
 	p := new(Live)
 	defer free(p)
-	defer {
-		for &slot in p.in_streams {
-			live_slot_free(p, &slot)
-		}
-	}
+	defer live_slots_free(p)
+	defer live_slots_free(p)
 	p.config = s.config
 	p.config.request_idle_timeout = -1
 	p.adopted = true
@@ -1499,6 +1505,7 @@ h3_passed_deadline_keeps_its_due_time :: proc(t: ^testing.T) {
 listener_pending_ends_when_the_connection_closed :: proc(t: ^testing.T) {
 	state := new(Live)
 	defer free(state)
+	defer live_slots_free(state)
 	state.adopted = true
 	state.shutdown.local_draining = true
 	state.shutdown.sent = true
@@ -1552,6 +1559,7 @@ h3_due_heap_holds_one_entry_per_waiting_connection :: proc(t: ^testing.T) {
 	assert(server_grow(s, 16))
 	p := new(Live)
 	defer free(p)
+	defer live_slots_free(p)
 	p.conn.user = p
 	p.server = s
 	at := quic.listener_slot_take(&s.ln)
@@ -1631,4 +1639,34 @@ h3_due_heap_keeps_order_and_places_after_a_removal :: proc(t: ^testing.T) {
 	}
 
 	testing.expect_value(t, len(s.due), COUNT - 3)
+}
+
+// A connection's stream slots past the first page are taken a page at a
+// time when streams need them, and the page is given back once none of its
+// slots is in use: an idle connection holds the first page only. Before,
+// every connection held all LIVE_STREAMS slots, 120,960 bytes.
+@(test)
+h3_stream_slot_pages_come_and_go_with_streams :: proc(t: ^testing.T) {
+	p := new(Live)
+	defer free(p)
+	defer live_slots_free(p)
+	slots: [LIVE_SLOT_PAGE + 4]^In_Stream
+
+	for &slot, i in slots {
+		slot = live_in_stream(p, u64(4 * i))
+		testing.expect(t, slot != nil)
+	}
+
+	testing.expect(t, p.in_pages[1] != nil, "a second page for the ninth stream")
+
+	// The streams on the second page end; the first page's stay.
+	for slot in slots[LIVE_SLOT_PAGE:] {
+		live_slot_clear(p, slot)
+	}
+
+	live_slot_pages_settle(p)
+	testing.expect(t, p.in_pages[1] == nil, "the second page given back")
+	testing.expect(t, live_slot(p, 0).used, "the first page's streams kept")
+	testing.expect(t, live_slot(p, LIVE_SLOT_PAGE) == nil, "no slot without its page")
+	testing.expect(t, size_of(Live) < 200 * 1024, "a Live holds one page of slots in place")
 }

@@ -498,7 +498,9 @@ live_recycle_streams :: proc(s: ^Live) {
 		return
 	}
 
-	for &slot in s.in_streams {
+	for slot_at in 0 ..< LIVE_STREAMS {
+		slot := live_slot_at(s, slot_at) or_continue
+
 		if !slot.used || slot.cancel_pending {
 			continue
 		}
@@ -523,8 +525,8 @@ live_recycle_streams :: proc(s: ^Live) {
 			continue
 		}
 
-		live_slot_recycle(s, &slot)
-		live_slot_clear(s, &slot)
+		live_slot_recycle(s, slot)
+		live_slot_clear(s, slot)
 	}
 }
 
@@ -1762,13 +1764,15 @@ live_send_application :: proc(s: ^Live) {
 		return
 	}
 
-	for &slot in s.in_streams {
+	for slot_at in 0 ..< LIVE_STREAMS {
+		slot := live_slot_at(s, slot_at) or_continue
+
 		if !slot.used {
 			continue
 		}
 
 		if slot.cancel_pending {
-			if !live_cancel_request(s, &slot, .Local) {
+			if !live_cancel_request(s, slot, .Local) {
 				return
 			}
 		}
@@ -1778,7 +1782,7 @@ live_send_application :: proc(s: ^Live) {
 		}
 
 		if slot.qpack_waiting {
-			if !live_request_frames(s, &slot) {
+			if !live_request_frames(s, slot) {
 				return
 			}
 		}
@@ -1786,13 +1790,13 @@ live_send_application :: proc(s: ^Live) {
 		// Octets a full tunnel queue left in the slot are parsed once the
 		// handler has made room; no further arrival would bring them up.
 		if slot.connect_backpressure {
-			if !live_h3_stream(s, &slot) {
+			if !live_h3_stream(s, slot) {
 				return
 			}
 		}
 
 		if slot.opened && slot.id & 2 != 0 && slot.parsed < slot.contig {
-			if !live_h3_stream(s, &slot) {
+			if !live_h3_stream(s, slot) {
 				return
 			}
 		}
@@ -1813,14 +1817,16 @@ live_send_application :: proc(s: ^Live) {
 	count := 0
 
 	for i in 0 ..< LIVE_STREAMS {
-		if !s.in_streams[i].used {
+		slot := live_slot_at(s, i) or_continue
+
+		if !slot.used {
 			continue
 		}
 
 		at := count
 		count += 1
 
-		for at > 0 && s.in_streams[order[at - 1]].id > s.in_streams[i].id {
+		for at > 0 && slot_id(s, order[at - 1]) > slot.id {
 			order[at] = order[at - 1]
 			at -= 1
 		}
@@ -1828,8 +1834,14 @@ live_send_application :: proc(s: ^Live) {
 		order[at] = i
 	}
 
+	slot_id :: proc(s: ^Live, index: int) -> u64 {
+		slot, _ := live_slot_at(s, index)
+
+		return slot.id
+	}
+
 	for index in order[:count] {
-		slot := &s.in_streams[index]
+		slot, _ := live_slot_at(s, index)
 		// The handler's time is the server's, never the client's: the
 		// response accounts are ticked up to its start and skip its run.
 		handler :=
@@ -2052,7 +2064,9 @@ live_pump_application :: proc(s: ^Live) {
 live_rate_accounts :: proc(s: ^Live, now: i64, skip: bool) {
 	at := now * i64(time.Millisecond)
 
-	for &slot in s.in_streams {
+	for slot_at in 0 ..< LIVE_STREAMS {
+		slot := live_slot_at(s, slot_at) or_continue
+
 		if !slot.used || !slot.rate_started {
 			continue
 		}
@@ -3512,9 +3526,11 @@ live_early_ingest :: proc(s: ^Live, packet: []u8) -> bool {
 		return false
 	}
 
-	for &slot in s.in_streams {
+	for slot_at in 0 ..< LIVE_STREAMS {
+		slot := live_slot_at(s, slot_at) or_continue
+
 		if slot.used && slot.dispatched && !slot.ready && !slot.released {
-			if !live_prepare_response(s, &slot) {
+			if !live_prepare_response(s, slot) {
 				return false
 			}
 		}
@@ -3707,8 +3723,10 @@ request_phase_tick_at :: proc(s: ^Live, now: i64) -> bool {
 		return false
 	}
 
-	for &slot in s.in_streams {
-		if !request_phase_tick_slot_at(s, &slot, now) {
+	for slot_at in 0 ..< LIVE_STREAMS {
+		slot := live_slot_at(s, slot_at) or_continue
+
+		if !request_phase_tick_slot_at(s, slot, now) {
 			return false
 		}
 	}
@@ -4505,7 +4523,9 @@ live_close_due :: proc(s: ^Live) -> bool {
 	if s.shutdown.close_started { return false }
 	if s.control.sent < s.control.n { return false }
 
-	for &slot in s.in_streams {
+	for slot_at in 0 ..< LIVE_STREAMS {
+		slot := live_slot_at(s, slot_at) or_continue
+
 		if slot.used &&
 		   !slot.released &&
 		   (

@@ -692,7 +692,8 @@ abuse_slot_held :: proc(s: ^Server, id: u64) -> (held, alive: bool) {
 			continue
 		}
 		alive = true
-		for &slot in p.in_streams {
+		for slot_at in 0 ..< LIVE_STREAMS {
+			slot := live_slot_at(p, slot_at) or_continue
 			if slot.used && slot.id == id && !slot.released {
 				held = true
 			}
@@ -2151,7 +2152,8 @@ abuse_response_rate :: proc(s: ^Server, id: u64) -> (charged: time.Duration, sta
 		if p == nil || !p.adopted || p.dead {
 			continue
 		}
-		for &slot in p.in_streams {
+		for slot_at in 0 ..< LIVE_STREAMS {
+			slot := live_slot_at(p, slot_at) or_continue
 			if slot.used && slot.id == id {
 				return slot.rate.charged, slot.rate_started
 			}

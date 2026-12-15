@@ -38,6 +38,7 @@ curl_get_fixture :: proc(t: ^testing.T, use_qpack: bool) {
 	_ = os.make_directory(curl_log_dir())
 	server := new(Live)
 	defer free(server)
+	defer live_slots_free(server)
 	defer live_close(server)
 	store, se := tls.certificate_from_pem(
 		#load("../../../tests/testdata/credentials/rsa2048-valid.pem"),

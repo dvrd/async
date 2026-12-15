@@ -731,7 +731,8 @@ e2e_close_under_upload_hook :: proc(f: ^E2E) {
 	// The handler runs only once the whole body arrived: the connection's
 	// stream slot tells that the request began.
 	began := false
-	for &slot in live.in_streams {
+	for slot_at in 0 ..< LIVE_STREAMS {
+		slot := live_slot_at(live, slot_at) or_continue
 		began ||= slot.used && slot.id == 0
 	}
 	if !began {

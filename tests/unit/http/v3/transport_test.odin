@@ -485,6 +485,7 @@ h3_peer_ack_delay_exponent_scales_its_ack_delay :: proc(t: ^testing.T) {
 
 	s := new(Live)
 	defer free(s)
+	defer live_slots_free(s)
 	s.peer_ack_delay_ms = 25
 	s.peer_ack_delay_exponent = 3
 	client_parameters: [512]u8
@@ -519,6 +520,7 @@ h3_timing_adopt_keeps_last_activity_in_microseconds :: proc(t: ^testing.T) {
 
 	s := new(Live)
 	defer free(s)
+	defer live_slots_free(s)
 	_ = quic.idle_configure(&s.idle, 30_000, 30_000, 4_000)
 	s.transport.initialized = true
 	s.transport.idle = s.idle
@@ -641,6 +643,7 @@ early_choose_clears_a_session_out_of_scope :: proc(t: ^testing.T) {
 live_duration_tick_drains_an_old_connection :: proc(t: ^testing.T) {
 	s := new(Live)
 	defer free(s)
+	defer live_slots_free(s)
 	s.adopted = true
 	s.config.max_connection_duration = 50 * time.Millisecond
 	s.admitted_us = transport_now_us()

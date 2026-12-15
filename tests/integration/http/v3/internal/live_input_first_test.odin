@@ -38,6 +38,7 @@ live_stall_run :: proc(t: ^testing.T, finish: bool) -> (server_complete, server_
 
 	s := new(Live)
 	defer free(s)
+	defer live_slots_free(s)
 	s.config = {
 		endpoint             = {net.IP4_Loopback, 0},
 		get_certificate      = h3_test_get_certificate,
@@ -168,6 +169,7 @@ live_idle_stall_run :: proc(t: ^testing.T, ask: bool) -> (answered, server_close
 
 	s := new(Live)
 	defer free(s)
+	defer live_slots_free(s)
 	s.config = {
 		endpoint             = {net.IP4_Loopback, 0},
 		get_certificate      = h3_test_get_certificate,

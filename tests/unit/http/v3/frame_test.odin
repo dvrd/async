@@ -574,6 +574,7 @@ fuzz_mutate :: proc(state: ^u64, wire: []u8, storage: []u8) -> []u8 {
 h3_stream_reset_accepts_terminal_state_and_preserves_core_failure :: proc(t: ^testing.T) {
 	s := new(Live)
 	defer free(s)
+	defer live_slots_free(s)
 	s.adopted = true
 	s.transport.initialized = true
 	s.transport.phase = .Established
