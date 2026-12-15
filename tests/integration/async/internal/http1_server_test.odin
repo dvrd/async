@@ -3135,33 +3135,38 @@ h1_server_idle_connection_holds_no_request_block :: proc(t: ^testing.T) {
 }
 
 // A connection begun without H1_Server_Config.blocks keeps a pool of its own,
-// which no scope or gauge counts: it keeps no spare, so an idle connection
-// holds no block there either, after an ordinary request: neither its
-// arena's nor its start buffers' (h1_head_open), each freed when given back.
+// which no scope or gauge counts. It keeps one spare, so the start buffers'
+// block, given back each time the connection waits for a request, costs no
+// allocation of its own: over three requests with pauses between them the
+// pool takes from its backing one block a request (the arena's, as before
+// the start buffers came from it) and one more, and an idle connection holds
+// no block out of it.
 @(test)
-h1_server_standalone_idle_connection_keeps_no_spare_block :: proc(t: ^testing.T) {
+h1_server_standalone_pool_keeps_one_spare :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	@(static) fixture: ^Fixture
 	fixture = new(Fixture, runtime.heap_allocator())
 	defer free(fixture, runtime.heap_allocator())
 	fixture.status, fixture.length, fixture.body = 200, -2, "hello"
 	with_server(t, fixture, proc(t: ^testing.T, client: net.TCP_Socket) {
-		send_all(client, "GET /a HTTP/1.1\r\nHost: a\r\nAccept: */*\r\n\r\n")
-		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello")
+		for _ in 0 ..< 3 {
+			send_all(client, "GET /a HTTP/1.1\r\nHost: a\r\nAccept: */*\r\n\r\n")
+			expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello")
+			time.sleep(20 * time.Millisecond)
+		}
 		pool := &fixture.conn._own_blocks
 		for _ in 0 ..< 200 {
-			if sync.atomic_load(&pool.stats.freed) >= 2 && block_pool_out_for_test(pool) == 0 do break
+			if block_pool_out_for_test(pool) == 0 do break
 			time.sleep(10 * time.Millisecond)
 		}
 		testing.expect(t, fixture.conn._blocks == pool)
-		testing.expect_value(t, sync.atomic_load(&pool.spares), 0)
 		testing.expect_value(t, block_pool_out_for_test(pool), 0)
-		freed := sync.atomic_load(&pool.stats.freed)
-		testing.expectf(t, freed >= 2, "%d blocks freed: the arena's and the start buffers'", freed)
-		testing.expect_value(t, freed, sync.atomic_load(&pool.stats.fresh))
+		testing.expect(t, sync.atomic_load(&pool.spares) <= 1, "one spare at most")
+		fresh := sync.atomic_load(&pool.stats.fresh)
+		testing.expectf(t, fresh <= 3 + 1, "%d blocks from the backing", fresh)
 		testing.expect_value(t, sync.atomic_load(&fixture.conn._arena.stats.blocks), 0)
 	})
-	testing.expect_value(t, fixture.requests, 1)
+	testing.expect_value(t, fixture.requests, 3)
 }
 
 block_pool_out_for_test :: proc(pool: ^budget.Block_Pool) -> int {

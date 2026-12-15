@@ -2474,9 +2474,12 @@ h1_server_release_buffers :: proc(c: ^H1_Server) {
 h1_arena_begin :: proc(c: ^H1_Server) -> budget.Error {
 	c._blocks = c._config.blocks
 	if c._blocks == nil {
+		// One spare: the start buffers' block, given back each time the
+		// connection waits for a request, is taken again without the
+		// allocator.
 		config := budget.Block_Pool_Config {
 			block_bytes = REQUEST_BLOCK_BYTES,
-			keep        = 0,
+			keep        = 1,
 			backing     = c._backing,
 		}
 
