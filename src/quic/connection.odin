@@ -3498,12 +3498,10 @@ seal_and_emit :: proc(
 	c.ecn.output = ecn_mark(&c.ecn.sender)
 	ecn_sent(&c.ecn.sender, int(req.space), c.ecn.output)
 	c.output_eliciting = false
-	for &p in c.model.packets[int(req.space)] {
-		if p.active && p.number == full {
-			p.ecn_mark = u8(c.ecn.output)
-			c.output_eliciting = p.ack_eliciting
-			break
-		}
+	if slot := recovery_last_packet(&c.model, int(req.space), full); slot >= 0 {
+		p := &c.model.packets[int(req.space)][slot]
+		p.ecn_mark = u8(c.ecn.output)
+		c.output_eliciting = p.ack_eliciting
 	}
 
 	// After recovery_emit, so a key update this starts counts from the next

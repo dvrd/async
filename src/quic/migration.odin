@@ -465,13 +465,7 @@ apply_ids :: proc(c: ^Connection, p: ^Parsed, destination_id: []u8) -> Connectio
 }
 
 packet_active :: proc(c: ^Connection, pn: u64) -> bool {
-	for packet in c.model.packets[2] {
-		if packet.active && packet.number == pn {
-			return true
-		}
-	}
-
-	return false
+	return recovery_find_packet(&c.model, 2, pn) >= 0
 }
 
 // Whether an ACK frame acknowledges packet pn: a binary search of its

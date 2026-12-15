@@ -366,6 +366,19 @@ recovery_find_packet :: proc(m: ^Recovery, space: int, number: u64) -> int {
 	return int(m.order_slot[space][k])
 }
 
+// The slot of the packet recovery_emit last put in a space's table, if it
+// is numbered number and still held, or -1: a packet sent but not in
+// flight (an ACK alone) is not held.
+recovery_last_packet :: proc(m: ^Recovery, space: int, number: u64) -> int {
+	n := m.order_n[space]
+
+	if n == 0 || packet_order_number(m, space, n - 1) != number {
+		return -1
+	}
+
+	return int(m.order_slot[space][n - 1])
+}
+
 // Walks the packets of a space that an ACK frame's ranges acknowledge,
 // lowest number first. The ranges are descending and disjoint, as the frame
 // lists them, so they are taken from the lowest up and each one's packets are

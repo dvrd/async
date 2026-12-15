@@ -102,9 +102,11 @@ pmtu_settle_counts_a_probe_gone_unacknowledged :: proc(t: ^testing.T) {
 	packets: [1]Recovery_Packet
 	c.model.packets[2] = packets[:]
 	c.model.packets[2][0] = {active = true, number = 3, mtu_probe = true}
+	order_injected(&c.model, 2)
 	pmtu_settle(c)
 	testing.expect_value(t, c.pmtu.probe, 1500)
 	c.model.packets[2][0] = {}
+	order_injected(&c.model, 2)
 	pmtu_settle(c)
 	testing.expect_value(t, c.pmtu.probe, 0)
 	testing.expect_value(t, c.pmtu.lost, 1)

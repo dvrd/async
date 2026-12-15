@@ -324,11 +324,8 @@ early_seal_and_emit :: proc(
 	}
 
 	c.output_eliciting = false
-	for p in c.model.packets[2] {
-		if p.active && p.number == space.next_send {
-			c.output_eliciting = p.ack_eliciting
-			break
-		}
+	if slot := recovery_last_packet(&c.model, 2, space.next_send); slot >= 0 {
+		c.output_eliciting = c.model.packets[2][slot].ack_eliciting
 	}
 
 	return total, .None

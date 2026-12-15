@@ -174,11 +174,8 @@ pmtu_send :: proc(
 
 	assert(n == size)
 
-	for &packet in c.model.packets[2] {
-		if packet.active && packet.number == pn {
-			packet.mtu_probe = true
-			break
-		}
+	if slot := recovery_last_packet(&c.model, 2, pn); slot >= 0 {
+		c.model.packets[2][slot].mtu_probe = true
 	}
 
 	c.pmtu.probe = size
@@ -208,10 +205,8 @@ pmtu_settle :: proc(c: ^Connection) {
 		return
 	}
 
-	for packet in c.model.packets[2] {
-		if packet.active && packet.number == p.probe_pn {
-			return
-		}
+	if recovery_find_packet(&c.model, 2, p.probe_pn) >= 0 {
+		return
 	}
 
 	pmtu_lost(c)
