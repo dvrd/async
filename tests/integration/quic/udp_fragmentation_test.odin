@@ -27,12 +27,13 @@ conn_udp_facade_configures_each_borrowed_socket_generation :: proc(t: ^testing.T
 		testing.expect(t, before.status == .Not_Configured)
 		// A zero-buffer exchange performs no UDP read/write, but validates the socket
 		// policy before the facade is permitted to emit future protected datagrams.
-		sent, received, cause := quic.exchange_udp(p.client, socket, endpoint, nil, nil, 0)
+		hold: quic.Udp_Hold
+		sent, received, cause := quic.exchange_udp(p.client, &hold, socket, endpoint, nil, nil, 0)
 		testing.expect(t, cause == .None && sent == 0 && received == 0)
 		after, ae := rt.udp_fragmentation_policy(socket, family)
 		testing.expect(t, ae == nil && after.status == .Configured)
 		assert(async.close(socket) == nil)
-		_, _, closed := quic.exchange_udp(p.client, socket, endpoint, nil, nil, 0)
+		_, _, closed := quic.exchange_udp(p.client, &hold, socket, endpoint, nil, nil, 0)
 		testing.expect(t, closed == .Closed)
 	}
 	assert(async.unregister(&r, &owner) == nil)
@@ -68,9 +69,10 @@ conn_udp_exchange_holds_datagrams_to_its_hold :: proc(t: ^testing.T) {
 	defer delete(send_buf)
 	// Outside a task the send itself does not complete; what matters is the
 	// datagram the hold took.
-	_, _, cause := quic.exchange_udp(p.client, socket, peer_endpoint, nil, send_buf, us(p.link.now))
+	hold: quic.Udp_Hold
+	_, _, cause := quic.exchange_udp(p.client, &hold, socket, peer_endpoint, nil, send_buf, us(p.link.now))
 	testing.expect(t, cause != .Capacity, "an admitted packet the hold refused")
-	testing.expectf(t, p.client.udp_hold_len > 0 && p.client.udp_hold_len <= quic.UDP_HOLD_BYTES, "a hold of %d bytes", p.client.udp_hold_len)
+	testing.expectf(t, hold.len > 0 && hold.len <= quic.UDP_HOLD_BYTES, "a hold of %d bytes", hold.len)
 	testing.expect_value(t, p.client.max_datagram, quic.UDP_HOLD_BYTES)
 	assert(async.close(socket) == nil)
 	assert(async.close(peer) == nil)

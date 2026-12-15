@@ -26,7 +26,6 @@ import "core:bytes"
 import "core:crypto"
 import "core:crypto/x509"
 import "core:mem"
-import "core:net"
 import "core:time"
 import "shared:async/tls"
 
@@ -373,11 +372,6 @@ Connection :: struct {
 	aead_sealed:                                 u64,
 	aead_sealed_phase:                           u8,
 	aead_failed:                                 u64,
-	udp_hold:                                    [UDP_HOLD_BYTES]u8,
-	udp_hold_len:                                int,
-	udp_hold_eliciting:                          bool,
-	udp_hold_peer:                               net.Endpoint,
-	udp_hold_ecn:                                net.ECN_Codepoint,
 	// The frames of the application packets in flight, an entry each
 	// (record_tx): up to PACKET_STREAM_FRAMES for every packet the recovery
 	// model holds. Entries past tx_end are all free; tx_used are in use.
@@ -899,7 +893,6 @@ cancel :: proc(c: ^Connection) {
 	c.cancelled = true
 	c.phase = .Closed
 	c.model.closed = true
-	c.udp_hold_len = 0
 	closing_end(c)
 	handshake_fail(&c.hs)
 	crypto.zero_explicit(&c.shared, size_of(c.shared))
@@ -3835,7 +3828,6 @@ reset_terminal :: proc(c: ^Connection) {
 	recovery_destroy(&c.model)
 	crypto.zero_explicit(&c.migration, size_of(c.migration))
 	crypto.zero_explicit(&c.crypto_mem, size_of(c.crypto_mem))
-	crypto.zero_explicit(&c.udp_hold, size_of(c.udp_hold))
 	crypto.zero_explicit(&c.tx, size_of(c.tx))
 	c.tx_end = 0
 	c.tx_used = 0

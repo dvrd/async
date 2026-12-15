@@ -1530,6 +1530,7 @@ conn_idle_output_preparation_is_not_successful_transmission :: proc(t: ^testing.
 
 Idle_UDP_Node :: struct {
 	connection: ^quic.Connection,
+	hold:       ^quic.Udp_Hold,
 	socket:     async.Datagram_Socket,
 	peer:       net.Endpoint,
 	sent:       int,
@@ -1559,21 +1560,23 @@ conn_idle_expired_pending_datagram_is_not_emitted_or_revived :: proc(t: ^testing
 	assert(net.set_option(receiver, .Receive_Timeout, 50 * time.Millisecond) == nil)
 	target, te := net.bound_endpoint(receiver)
 	assert(te == .None)
-	copy(c.udp_hold[:], packet[:n])
-	c.udp_hold_len = n
-	c.udp_hold_peer = target
-	c.udp_hold_eliciting = quic.output_ack_eliciting(c)
+	hold: quic.Udp_Hold
+	copy(hold.bytes[:], packet[:n])
+	hold.len = n
+	hold.peer = target
+	hold.eliciting = quic.output_ack_eliciting(c)
 	r: async.Runtime
 	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 	node := Idle_UDP_Node {
 		connection = c,
+		hold       = &hold,
 		peer       = target,
 	}
 	owner := async.Task {
 		data = &node,
 		resume = proc(data: rawptr) -> async.Resume_Result {
 			node := cast(^Idle_UDP_Node)data
-			node.sent, _, node.cause = quic.exchange_udp(node.connection, node.socket, node.peer, nil, nil, 1110 * quic.MICROS)
+			node.sent, _, node.cause = quic.exchange_udp(node.connection, node.hold, node.socket, node.peer, nil, nil, 1110 * quic.MICROS)
 			return .Done
 		},
 	}
@@ -1587,10 +1590,10 @@ conn_idle_expired_pending_datagram_is_not_emitted_or_revived :: proc(t: ^testing
 		node.sent,
 		node.cause,
 		c.idle_expired,
-		c.udp_hold_len,
+		hold.len,
 		c.idle.last_activity,
 	)
-	testing.expect(t, node.sent == 0 && node.cause == .Closed && c.idle_expired && c.udp_hold_len == 0)
+	testing.expect(t, node.sent == 0 && node.cause == .Closed && c.idle_expired && hold.len == 0)
 	buffer: [1200]u8
 	got, _, cause := net.recv_udp(receiver, buffer[:])
 	testing.expect(

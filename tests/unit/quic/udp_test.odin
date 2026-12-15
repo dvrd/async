@@ -19,20 +19,26 @@ path_of_is_stable_and_separates_addresses_and_ports :: proc(t: ^testing.T) {
 exchange_udp_refuses_bad_arguments_before_touching_the_socket :: proc(t: ^testing.T) {
 	peer := net.Endpoint{net.IP4_Loopback, 4000}
 	buf: [16]u8
-	s, r, e := exchange_udp(nil, {}, peer, buf[:], buf[:], 0)
+	hold: Udp_Hold
+	s, r, e := exchange_udp(nil, &hold, {}, peer, buf[:], buf[:], 0)
 	testing.expect(t, s == 0 && r == 0 && e == .Invalid)
 	c := new(Connection)
 	defer free(c)
-	_, _, e = exchange_udp(c, {}, peer, buf[:], buf[:], 0)
+	_, _, e = exchange_udp(c, &hold, {}, peer, buf[:], buf[:], 0)
 	testing.expect_value(t, e, Connection_Error.Invalid) // not initialized
 	c.initialized = true
-	_, _, e = exchange_udp(c, {}, peer, buf[:], buf[:], -1)
+	_, _, e = exchange_udp(c, nil, {}, peer, buf[:], buf[:], 0)
+	testing.expect_value(t, e, Connection_Error.Invalid) // no hold
+	_, _, e = exchange_udp(c, &hold, {}, peer, buf[:], buf[:], -1)
 	testing.expect_value(t, e, Connection_Error.Invalid) // negative time
-	_, _, e = exchange_udp(c, {}, {}, buf[:], buf[:], 0)
+	_, _, e = exchange_udp(c, &hold, {}, {}, buf[:], buf[:], 0)
 	testing.expect_value(t, e, Connection_Error.Invalid) // no peer address
+	// A cancelled connection sends nothing it held, and the hold is wiped.
+	hold.bytes[0], hold.len = 0x40, 1
 	c.cancelled = true
-	_, _, e = exchange_udp(c, {}, peer, buf[:], buf[:], 0)
+	_, _, e = exchange_udp(c, &hold, {}, peer, buf[:], buf[:], 0)
 	testing.expect_value(t, e, Connection_Error.Cancelled)
+	testing.expect(t, hold.len == 0 && hold.bytes[0] == 0, "a cancelled connection's hold was kept")
 }
 
 @(test)

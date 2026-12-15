@@ -6,6 +6,12 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed after it, so a consumer moving its pin from `v0.13.2` to the next release needs those.
 
+### `quic.exchange_udp` takes the caller's `Udp_Hold` (`shared:async/quic`)
+
+The datagram `exchange_udp` holds while its send is pending (up to `UDP_HOLD_BYTES`, 4,096) was a field of every `quic.Connection`, including those the HTTP/3 server drives, which send through their own pending datagram and never used it. It is now a `quic.Udp_Hold` the caller owns, one per connection it drives: `exchange_udp(c, &hold, socket, peer, recv_buf, send_buf, now, deadline)`. A cancelled or closed connection's hold is wiped by the next call. The `Connection.udp_hold*` fields are gone.
+
+- **Hosts check:** a host that drives a bare QUIC connection with `exchange_udp` keeps a `Udp_Hold` beside it and passes it to every call. Saba and surf use the HTTP/3 server and client, which are unaffected.
+
 ### `http3.pool_exchange_request` and `http3.client_exchange_request` write their result through a pointer (`shared:async/http/v3`)
 
 `http3.pool_exchange_request(pool, ...) -> Client_Result` is now `http3.pool_exchange_request(result: ^Client_Result, pool, ...)`, and `http3.client_exchange_request(address, ...) -> Client_Result` is now `http3.client_exchange_request(result: ^Client_Result, address, ...)`. Every field of the result is written. A `Client_Result` is some 210 KiB, and Odin does no return-value optimisation: a result returned by value sat both in the procedure's frame and in its caller's, about 428 KiB of stack before any QUIC frame, so a blocking exchange overflowed a 512 KiB thread (the default for a secondary thread on macOS; Linux faulted on its guard page in CI). The exchange's own frames now take about 0.6 KiB above the client; the result lives where the caller puts it, on the heap for a small thread.

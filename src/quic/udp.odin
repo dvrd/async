@@ -1,10 +1,11 @@
 package quic
 
+import "core:crypto"
 import "core:net"
 import async "shared:async/runtime"
 
 // One call admits at most one datagram and receives at most one. A pending or
-// partial send retries udp_hold and does not admit another packet. send_udp
+// partial send retries the Udp_Hold and does not admit another packet. send_udp
 // success is not a peer acknowledgment. Truncation consumes the message and
 // does not decode it. Caller owns recv_buf and send_buf for the call.
 // A different peer endpoint is a new path and restarts anti-amplification.
@@ -14,8 +15,22 @@ import async "shared:async/runtime"
 // connection it drives keeps its datagrams this small (pmtu_cap).
 UDP_HOLD_BYTES :: 4096
 
+// The datagram exchange_udp holds while its send is pending, the caller's:
+// one for each connection it drives. A host that sends a connection's
+// datagrams itself (the HTTP/3 server keeps its own pending datagram) has
+// none, so the connection carries none. Wiped when its connection is found
+// cancelled or closed.
+Udp_Hold :: struct {
+	bytes:     [UDP_HOLD_BYTES]u8,
+	len:       int,
+	eliciting: bool,
+	peer:      net.Endpoint,
+	ecn:       net.ECN_Codepoint,
+}
+
 exchange_udp :: proc(
 	c: ^Connection,
+	hold: ^Udp_Hold,
 	socket: async.Datagram_Socket,
 	peer: net.Endpoint,
 	recv_buf, send_buf: []u8,
@@ -26,23 +41,30 @@ exchange_udp :: proc(
 	int,
 	Connection_Error,
 ) {
-	if c == nil || !c.initialized || now < 0 || peer.address == nil {
+	if c == nil || hold == nil || !c.initialized || now < 0 || peer.address == nil {
 		return 0, 0, .Invalid
 	}
 
+	// A connection that ended sends nothing it held.
 	if c.cancelled {
+		crypto.zero_explicit(hold, size_of(hold^))
 		return 0, 0, .Cancelled
 	}
 
 	if idle_tick(c, now) {
+		crypto.zero_explicit(hold, size_of(hold^))
 		return 0, 0, .Closed
+	}
+
+	if c.phase == .Closed {
+		crypto.zero_explicit(hold, size_of(hold^))
 	}
 
 	if _, policy_error := configure_udp(socket); policy_error != .None {
 		return 0, 0, policy_error
 	}
 
-	sent, blocked, serr := flush_udp(c, socket, peer, send_buf, now, deadline)
+	sent, blocked, serr := flush_udp(c, hold, socket, peer, send_buf, now, deadline)
 
 	if blocked {
 		return sent, 0, serr
@@ -96,6 +118,7 @@ exchange_udp :: proc(
 
 flush_udp :: proc(
 	c: ^Connection,
+	hold: ^Udp_Hold,
 	socket: async.Datagram_Socket,
 	peer: net.Endpoint,
 	send_buf: []u8,
@@ -106,8 +129,8 @@ flush_udp :: proc(
 	bool,
 	Connection_Error,
 ) {
-	if c.udp_hold_len > 0 {
-		n, err := send_hold(c, socket, peer, deadline, now)
+	if hold.len > 0 {
+		n, err := send_hold(c, hold, socket, peer, deadline, now)
 
 		return n, err != .None, err
 	}
@@ -143,19 +166,20 @@ flush_udp :: proc(
 		return 0, !soft, err
 	}
 
-	assert(n <= len(c.udp_hold))
-	copy(c.udp_hold[:n], send_buf[:n])
-	c.udp_hold_len = n
-	c.udp_hold_peer = target
-	c.udp_hold_ecn = output_ecn(c)
-	c.udp_hold_eliciting = output_ack_eliciting(c)
-	sent, serr := send_hold(c, socket, peer, deadline, now)
+	assert(n <= len(hold.bytes))
+	copy(hold.bytes[:n], send_buf[:n])
+	hold.len = n
+	hold.peer = target
+	hold.ecn = output_ecn(c)
+	hold.eliciting = output_ack_eliciting(c)
+	sent, serr := send_hold(c, hold, socket, peer, deadline, now)
 
 	return sent, serr != .None, serr
 }
 
 send_hold :: proc(
 	c: ^Connection,
+	hold: ^Udp_Hold,
 	socket: async.Datagram_Socket,
 	peer: net.Endpoint,
 	deadline: async.Deadline,
@@ -166,22 +190,16 @@ send_hold :: proc(
 ) {
 	target := peer
 
-	if c.udp_hold_peer.address != nil {
-		target = c.udp_hold_peer
+	if hold.peer.address != nil {
+		target = hold.peer
 	}
 
-	n, err := async.send_udp_ecn(
-		socket,
-		target,
-		c.udp_hold[:c.udp_hold_len],
-		c.udp_hold_ecn,
-		deadline,
-	)
+	n, err := async.send_udp_ecn(socket, target, hold.bytes[:hold.len], hold.ecn, deadline)
 
 	switch err {
 	case nil:
-		output_sent(c, now, c.udp_hold_eliciting)
-		c.udp_hold_len = 0
+		output_sent(c, now, hold.eliciting)
+		hold.len = 0
 		return n, .None
 	case .Pending:
 		return 0, .Pending
