@@ -166,8 +166,8 @@ WS_Session_Config :: struct {
 	max_frame_bytes:     int,
 	max_message_bytes:   int,
 	// Message bytes queued and not yet written, at most WS_MAX_MESSAGE_BYTES.
-	// Above it ws_session_message_send returns .Capacity. Zero is
-	// WS_DEFAULT_OUTPUT_BYTES.
+	// Past it ws_session_message_send returns .Pending, and on_writable fires
+	// once the queue fell below. Zero is WS_DEFAULT_OUTPUT_BYTES.
 	max_output_bytes:    int,
 	// Messages queued and not yet written, at most WS_MAX_OUTPUT_MESSAGES:
 	// an empty message counts no byte, so this bounds the queue's entries.
