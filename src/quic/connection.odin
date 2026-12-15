@@ -1097,11 +1097,9 @@ take_ack :: proc(
 	}
 
 	peer_delay := ack_sample_delay(c, space, parsed^)
-	// The packets this ACK shows lost, when the model took it. A closed
-	// model released every packet, neither acknowledged nor lost.
+	// The packets this ACK shows lost.
 	lost: [K_MAX_PACKETS_PER_SPACE]u64
 	lost_n := 0
-	known := !c.model.closed
 
 	if parsed.ack_n > 0 {
 		n, ae := recovery_acknowledge_ranges(
@@ -1125,16 +1123,20 @@ take_ack :: proc(
 		}
 
 		lost_n = n
-		known = ae == .None
 	}
 
-	sync_tx(c)
-	if !known {
+	// A closed model let every packet go, neither acknowledged nor lost: the
+	// sweeps find their entries.
+	if c.model.closed {
+		sync_tx(c)
 		post_handshake_sync(c)
-	} else if space == .Application {
-		post_handshake_lost(c, lost[:lost_n])
+		return .None
 	}
 
+	// Another space's ACK shows no application packet lost.
+	app_lost := lost[:lost_n] if space == .Application else nil
+	journal_lost(c, app_lost)
+	post_handshake_lost(c, app_lost)
 	return .None
 }
 

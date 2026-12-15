@@ -543,21 +543,45 @@ mark_retry :: proc(c: ^Connection, t: Tx_Packet) {
 	}
 }
 
+// Marks for retry what the packets the recovery model declared lost, lost,
+// carried: each one's entries are found in the journal's order by a search,
+// then a step per entry. Every other path that retires a packet without its
+// acknowledgment sweeps the journal after itself (sync_tx), so in test builds
+// this checks that no other entry's packet is gone from the model.
+journal_lost :: proc(c: ^Connection, lost: []u64) {
+	for pn in lost {
+		k := journal_order_search(c, c.tx_order_lo, pn)
+
+		for ; k < c.tx_order_n && c.tx_order_pn[k] == pn; k += 1 {
+			ack_step()
+			if journal_order_live(c, k) {
+				t := &c.tx[c.tx_order_slot[k]]
+				mark_retry(c, t^)
+				journal_drop(c, t)
+			}
+		}
+	}
+
+	journal_trim(c)
+	when ODIN_TEST {
+		assert(journal_unheld(c) == 0, "an entry of a lost packet was kept")
+	}
+}
+
 // Marks for retry each sent packet the recovery model no longer holds: it
-// was declared lost. The model's packet numbers go into a set first, so the
-// pass is linear rather than tx by packets.
+// was declared lost. The sweep, for when the lost packets are not known (a
+// timeout, the room for a send): the model's packet numbers go into a set
+// first, so the pass is linear rather than tx by packets.
 sync_tx :: proc(c: ^Connection) {
 	held: Packet_Set
 
 	for p in c.app_pkts {
-		ack_step()
 		if p.active {
 			packet_set_add(&held, p.number)
 		}
 	}
 
 	for &t in journal(c) {
-		ack_step()
 		if t.active && !packet_set_has(&held, t.pn) {
 			mark_retry(c, t)
 			journal_drop(c, &t)
@@ -820,6 +844,26 @@ journal_order_add :: proc(c: ^Connection, slot: int) {
 when ODIN_TEST {
 	// What acknowledge_tx found by its search, found by the scan of every
 	// entry against every range that it replaced.
+	// The journal entries in use whose packet the model no longer holds:
+	// journal_lost leaves none.
+	journal_unheld :: proc(c: ^Connection) -> int {
+		held: Packet_Set
+
+		for p in c.app_pkts {
+			if p.active {
+				packet_set_add(&held, p.number)
+			}
+		}
+
+		count := 0
+
+		for t in journal(c) {
+			count += 1 if t.active && !packet_set_has(&held, t.pn) else 0
+		}
+
+		return count
+	}
+
 	journal_acked_by_scan :: proc(c: ^Connection, p: Parsed) -> int {
 		steps := ack_steps
 		defer ack_steps = steps
