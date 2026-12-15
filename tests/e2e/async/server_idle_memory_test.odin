@@ -59,11 +59,15 @@ SIM_H2_REQUIRED_BESIDE_ENGINE ::
 	3 * (hpack.TABLE_INITIAL_BYTES + SIM_BLOCK) +
 	3 * (hpack.TABLE_INITIAL_ENTRIES * size_of(hpack.Table_Entry) + SIM_BLOCK)
 
-// What a new HTTP/2 server engine holds, as the server's driver begins one
-// (h2_driver_init: the default limits, up to 8 streams' metadata): its
-// stream metadata, receive buffer, request header section and HPACK stage
-// and wire, each block through the counting allocator. Measured by
-// beginning one, so the bound follows the engine's layout and defaults.
+// What an idle HTTP/2 server engine holds once it served a request: what a
+// new one holds, as the server's driver begins it (h2_driver_init: the
+// default limits, up to 8 streams' metadata), its stream metadata, receive
+// buffer and HPACK stage and wire, measured by beginning one; and the
+// request header section the first request made and the engine keeps for
+// the next (lifecycle's Detached_Pool, empty in a new engine):
+// header_list_bytes octets and header_fields fields. Each block goes
+// through the counting allocator. The bound so follows the engine's layout
+// and defaults.
 sim_h2_engine_bytes :: proc() -> int {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, runtime.heap_allocator())
@@ -79,7 +83,8 @@ sim_h2_engine_bytes :: proc() -> int {
 	assert(http2.connection_init(engine, config, {}, mem.tracking_allocator(&track)) == nil)
 	bytes := int(track.current_memory_allocated) + len(track.allocation_map) * SIM_BLOCK
 	_ = http2.connection_destroy(engine)
-	return bytes
+	section := limits.header_list_bytes + SIM_BLOCK + limits.header_fields * size_of(hpack.Field) + SIM_BLOCK
+	return bytes + section
 }
 
 // Margin for the odd larger block: 2 KiB.
