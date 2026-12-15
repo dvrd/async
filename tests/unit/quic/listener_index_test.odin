@@ -758,3 +758,58 @@ index_churn_agrees_with_a_model :: proc(t: ^testing.T) {
 
 	testing.expectf(t, len(c.ix.pages) <= 2, "%d pages left for %d records", len(c.ix.pages), keys)
 }
+
+// Records made while the last page is being emptied may fill the pages
+// below: the emptying then gives up, and the last page takes records again,
+// the places already moved out of it among them. Before, the next move took
+// a record no page had and failed an assertion (record 0, with assertions
+// off), and the moved-out places were never taken again.
+@(test)
+index_compact_gives_up_when_the_lower_pages_fill :: proc(t: ^testing.T) {
+	ix: Listener_Index
+	index_init(&ix, context.allocator)
+	defer index_destroy(&ix)
+	key: [8]u8
+	ids := make([dynamic]u32)
+	defer delete(ids)
+
+	make_one :: proc(ix: ^Listener_Index, key: ^[8]u8, ids: ^[dynamic]u32) {
+		(^u64)(&key[0])^ += 1
+		id, made := index_record_make(ix, .Connection_Id, key[:], 1)
+		assert(made == .None)
+		append(ids, id)
+	}
+
+	// The first page full, a hundred on the second.
+	for len(ids) < INDEX_PAGE_RECORDS - 1 + 100 {
+		make_one(&ix, &key, &ids)
+	}
+
+	testing.expect_value(t, len(ix.pages), 2)
+
+	// Twenty kept on the first page: 120 in use, under a quarter of 512.
+	for id in ids[20:INDEX_PAGE_RECORDS - 1] {
+		index_record_free(&ix, id)
+	}
+
+	index_compact_unchained(&ix)
+	testing.expect(t, ix.evacuating != 0, "the last page is being emptied")
+
+	// A wave of records fills the first page.
+	for ix.with_free != 0 {
+		make_one(&ix, &key, &ids)
+	}
+
+	// The page's own free places and the ones moved out of it.
+	moved := INDEX_PAGE_RECORDS - 100 + INDEX_COMPACT_STEP
+	index_compact_unchained(&ix)
+	testing.expect_value(t, ix.evacuating, 0)
+	testing.expect_value(t, ix.pages[1].free_count, moved)
+
+	// Every free place of the last page is taken before a page is added.
+	for _ in 0 ..< moved {
+		make_one(&ix, &key, &ids)
+	}
+
+	testing.expect_value(t, len(ix.pages), 2)
+}

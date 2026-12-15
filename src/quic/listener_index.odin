@@ -401,7 +401,14 @@ compact :: proc(ix: ^Listener_Index, user: rawptr, moved: proc(user: rawptr, old
 			continue
 		}
 
-		// A lower page has room: under a quarter of the records are in use.
+		// Records made since the emptying began may have filled the lower
+		// pages: the last page takes records again, and emptying waits until
+		// they are used under a quarter once more.
+		if ix.with_free == 0 {
+			index_compact_cancel(ix)
+			return
+		}
+
 		new := record_take(ix)
 		assert(new != 0 && int(new) / INDEX_PAGE_RECORDS < p)
 		ix.live -= 1
@@ -412,7 +419,12 @@ compact :: proc(ix: ^Listener_Index, user: rawptr, moved: proc(user: rawptr, old
 			moved(user, old, new)
 		}
 
+		// The place is free on its page: freed with it, or taken again if the
+		// emptying is given up.
 		crypto.zero_explicit(&page.records[place], size_of(Index_Record))
+		page.records[place].next = page.free
+		page.free = u32(place + 1)
+		page.free_count += 1
 		moves += 1
 	}
 
