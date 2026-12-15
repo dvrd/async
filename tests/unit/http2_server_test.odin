@@ -3184,6 +3184,11 @@ H2_Sched :: struct {
 	chunk:     int,
 	// The handler leaves the exchange producing: the test ends it.
 	open:      [4]bool,
+	// The tunnel the test accepted on stream 1, and its last write's result:
+	// per test, since tests run on threads of their own.
+	tunnel:      H2_Tunnel,
+	wrote:       int,
+	write_error: Error,
 	// The handler abandons the request (.Done before it closed) once it
 	// answered, destroying its exchange first, as the facade does.
 	abandon:   [4]bool,
@@ -4015,11 +4020,11 @@ h2_server_tunnel_takes_its_turn_among_pool_waiters :: proc(t: ^testing.T) {
 	}
 
 	// The tunnel accepted and every head written; stream 3 holds the chunk.
-	@(static) tunnel: H2_Tunnel
 	h2_sched_on_task(&f, proc(f: ^H2_Sched) {
 		st := h2_sched_stream(f, 1)
-		assert(h2_tunnel_accept(f.s, st.request.id, 200, nil, &tunnel) == nil)
+		assert(h2_tunnel_accept(f.s, st.request.id, 200, nil, &f.tunnel) == nil)
 	})
+	tunnel := &f.tunnel
 	h2_sched_pass(&f)
 	h2_pool_drain(&s._driver.engine, &f.peer, 1 << 30)
 	h2_sched_pass(&f)
@@ -4036,14 +4041,12 @@ h2_server_tunnel_takes_its_turn_among_pool_waiters :: proc(t: ^testing.T) {
 		h2_sched_pass(&f)
 		testing.expectf(t, streams[i].pool_wait, "stream %d waits", streams[i].handle.stream_id)
 	}
-	@(static) wrote: int
-	@(static) write_error: Error
 	write :: proc(f: ^H2_Sched) {
 		data := [4]u8{'t', 'u', 'n', 'l'}
-		wrote, write_error = h2_tunnel_write(&tunnel, data[:])
+		f.wrote, f.write_error = h2_tunnel_write(&f.tunnel, data[:])
 	}
 	h2_sched_on_task(&f, write)
-	testing.expect_value(t, write_error, Error(.Pending))
+	testing.expect_value(t, f.write_error, Error(.Pending))
 	testing.expect(t, streams[0].pool_wait, "the refused tunnel waits its turn")
 
 	// The peer reads one frame at a time; record who takes each chunk.
@@ -4064,7 +4067,7 @@ h2_server_tunnel_takes_its_turn_among_pool_waiters :: proc(t: ^testing.T) {
 		}
 		if !tunneled && h2_tunnel_room(tunnel._state) > 0 {
 			h2_sched_on_task(&f, write)
-			if write_error == nil && wrote > 0 {
+			if f.write_error == nil && f.wrote > 0 {
 				tunneled = true
 				append(&order, 1)
 			}
@@ -4079,4 +4082,115 @@ h2_server_tunnel_takes_its_turn_among_pool_waiters :: proc(t: ^testing.T) {
 		same = same && order[i] == id
 	}
 	testing.expectf(t, same, "the chunks went to streams %v", order[:])
+}
+
+// :method CONNECT, :scheme https, :path /, :authority a, :protocol
+// websocket; END_HEADERS alone.
+H2_CONNECT_WEBSOCKET :: [?]u8{
+	0x02, 7, 'C', 'O', 'N', 'N', 'E', 'C', 'T', 0x87, 0x84, 0x41, 0x01, 'a',
+	0x00, 9, ':', 'p', 'r', 'o', 't', 'o', 'c', 'o', 'l',
+	9, 'w', 'e', 'b', 's', 'o', 'c', 'k', 'e', 't',
+}
+
+// A tunnel on stream 1 and requests on the streams after it, every head
+// written; the handlers of streams 3, 5 and 7 answer with an open response
+// and send what the test submits. The send pool holds body_chunks; the
+// tunnel is f.tunnel.
+h2_tunnel_sched_init :: proc(f: ^H2_Sched, streams, body_chunks: int) {
+	block := H2_CONNECT_WEBSOCKET
+	f.answer = {-1, 0, 0, 0}
+	f.chunk = 16384
+	f.open = {false, true, true, true}
+	h2_sched_init(f, streams, body_chunks, block[:], first_only = true)
+	f.s._driver.tunnels_max = 2
+	h2_sched_on_task(f, proc(f: ^H2_Sched) {
+		st := h2_sched_stream(f, 1)
+		assert(h2_tunnel_accept(f.s, st.request.id, 200, nil, &f.tunnel) == nil)
+	})
+	h2_sched_pass(f)
+	h2_pool_drain(&f.s._driver.engine, &f.peer, 1 << 30)
+	h2_sched_pass(f)
+}
+
+// Submits one chunk of f.chunk octets to stream index i's open response.
+h2_sched_submit :: proc(f: ^H2_Sched, i: int) {
+	heap := runtime.heap_allocator()
+	body := make([]u8, f.chunk, heap)
+	defer delete(body, heap)
+	chunk, made := owned.copy_bounded(body, f.chunk, heap)
+	assert(made == nil)
+	assert(exchange_submit(f.exchanges[i], &chunk) == .Accepted)
+}
+
+// One write of four octets to the test's tunnel on the server's task.
+h2_tunnel_try :: proc(f: ^H2_Sched) -> (int, Error) {
+	h2_sched_on_task(f, proc(f: ^H2_Sched) {
+		data := [4]u8{'t', 'u', 'n', 'l'}
+		f.wrote, f.write_error = h2_tunnel_write(&f.tunnel, data[:])
+	})
+	return f.wrote, f.write_error
+}
+
+// A tunnel woken for a free chunk that writes nothing in its turn lets the
+// turn go at the next pass: the woken count falls back to zero and the
+// chunk goes to the next waiter. Kept, the turn would hold the barrier up and
+// every later write on the connection would wait for a chunk no one takes.
+@(test)
+h2_server_a_woken_tunnel_that_writes_nothing_lets_its_turn_go :: proc(t: ^testing.T) {
+	f: H2_Sched
+	h2_tunnel_sched_init(&f, 3, 1)
+	defer h2_sched_destroy(&f)
+	s := f.s
+	holder, waiter := h2_sched_stream(&f, 3), h2_sched_stream(&f, 5)
+	tunnel_stream := h2_sched_stream(&f, 1)
+	h2_sched_submit(&f, 1)
+	h2_sched_pass(&f)
+	testing.expect(t, holder.sent == 16384, "stream 3 took the pool's chunk")
+	_, refused := h2_tunnel_try(&f)
+	testing.expect_value(t, refused, Error(.Pending))
+	h2_sched_submit(&f, 2)
+	h2_sched_pass(&f)
+	testing.expect(t, tunnel_stream.pool_wait && waiter.pool_wait, "the tunnel, then stream 5, wait")
+
+	// The chunk comes back: the tunnel's turn, which it does not use.
+	h2_pool_drain(&s._driver.engine, &f.peer, 1 << 30)
+	h2_sched_pass(&f)
+	testing.expect(t, tunnel_stream.pool_woken && waiter.sent == 0, "the tunnel's turn came first")
+	h2_sched_pass(&f)
+	testing.expect_value(t, s._pool_woken, 0)
+	testing.expectf(t, waiter.sent == 16384, "stream 5 did not get the chunk (sent %d)", waiter.sent)
+}
+
+// A chunk an end-of-pass wake promised to a waiter is not the tunnel's.
+// Streams 5 and 7 wait for the pool's one chunk, which stream 3 holds;
+// stream 5's handler then cancels its response. When the chunk comes back,
+// the pass wakes stream 5, whose visit resets it without taking the chunk,
+// and the wake at the pass's end wakes stream 7: no waiter is left, one is
+// woken. A tunnel's write after that pass's output, as its tunnel step
+// writes, waits for its turn, and stream 7 sends.
+@(test)
+h2_server_a_tunnel_takes_no_chunk_promised_to_a_woken_waiter :: proc(t: ^testing.T) {
+	f: H2_Sched
+	h2_tunnel_sched_init(&f, 4, 1)
+	defer h2_sched_destroy(&f)
+	s := f.s
+	holder := h2_sched_stream(&f, 3)
+	cancelled, waiter := h2_sched_stream(&f, 5), h2_sched_stream(&f, 7)
+	for i in 1 ..< 4 {
+		h2_sched_submit(&f, i)
+	}
+	h2_sched_pass(&f)
+	testing.expect(t, holder.sent == 16384, "stream 3 took the pool's chunk")
+	testing.expect(t, cancelled.pool_wait && waiter.pool_wait, "streams 5 and 7 wait")
+
+	assert(exchange_cancel(f.exchanges[2]))
+	h2_pool_drain(&s._driver.engine, &f.peer, 1 << 30)
+	h2_sched_pass(&f)
+	testing.expect(t, f.ended[2], "stream 5's cancelled response was not reset")
+	testing.expect(t, s._pool_count == 0 && s._pool_woken == 1, "stream 7 alone was woken")
+
+	wrote, result := h2_tunnel_try(&f)
+	testing.expectf(t, result == .Pending, "the tunnel wrote %d octets ahead of stream 7 (%v)", wrote, result)
+	h2_sched_pass(&f)
+	testing.expectf(t, waiter.sent == 16384, "stream 7 did not get the chunk (sent %d)", waiter.sent)
 }

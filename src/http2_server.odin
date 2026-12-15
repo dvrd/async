@@ -1523,10 +1523,14 @@ h2_tunnel_readable :: proc(t: ^H2_Tunnel) -> (bytes: int, remote_fin: bool) {
 }
 
 // The bytes a write would hand the engine now: the frame payload size when
-// the stream has no frame waiting to leave, 0 otherwise or once the output
-// ended. It is "the engine takes a frame of this size now", not the peer's
-// flow-control window: a frame the window holds back stays waiting and the
-// next write is .Pending until it left.
+// the stream has no frame waiting to leave and the send pool takes a chunk
+// for it now, 0 otherwise or once the output ended. It is "the engine takes a
+// frame of this size now", not the peer's flow-control window: a frame the
+// window holds back stays waiting and the next write is .Pending until it
+// left. 0 may also mean "not this tunnel's turn": requests or tunnels wait
+// for the pool's chunks before it. Only a write joins that queue (its
+// .Pending); asking here does not, and the tunnel's readiness changes when
+// its turn comes.
 h2_tunnel_writable :: proc(t: ^H2_Tunnel) -> int {
 	if !h2_tunnel_owner_or_idle(t, "h2_tunnel_writable") {
 		return 0
@@ -3482,9 +3486,10 @@ H2_Server_Stream :: struct {
 	// On the server's ready list (h2_server_ready), and its neighbours there.
 	ready:                    bool,
 	ready_prev, ready_next:   ^H2_Server_Stream,
-	// Among the pool waiters (h2_server_pool_park), and its neighbours there;
-	// woken: taken off them for a chunk the pool had free, which it may take
-	// ahead of the waiters left.
+	// Among the pool waiters (h2_server_pool_park); woken: taken off them for
+	// a chunk the pool had free, which it may take ahead of the waiters left.
+	// pool_prev and pool_next link it among the waiters, and, while its
+	// woken tunnel waits for its turn, on the server's _pool_tunnels.
 	pool_wait, pool_woken:    bool,
 	pool_prev, pool_next:     ^H2_Server_Stream,
 	// Its place in the waiters' order, from when it first parked: a woken
@@ -4708,12 +4713,16 @@ h2_server_tunnel_closed_step :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 // the tunnels that closed join it first; an exchange a producer fed joined it
 // when it was fed (h2_server_exchange_moved).
 //
-// A stream whose next DATA frame needs a send pool chunk the pool has none of
-// joins the pool waiters and leaves the list (h2_server_pool_park); the pass
-// wakes as many waiters as the pool has chunks free, first refused first.
-// While any waits, a stream not woken queues behind them and a tunnel's
-// write waits too (h2_tunnel_room). A waiter costs no visit until a chunk is
-// free for it, however long the pool stays full.
+// A request whose next DATA frame, or a tunnel whose write, needs a send pool
+// chunk the pool has none of joins the pool waiters, one queue ordered by
+// the ticket each takes when it first waits (h2_server_pool_park); a request
+// leaves the list. The pass wakes as many waiters as the pool has chunks
+// free, less those woken that have not had their turn, first refused first:
+// a request to the head of the ready list, a tunnel to its turn in the pass's
+// tunnel step, which it gives up at the next pass if it took no chunk. While
+// any waits or is woken, a request or tunnel not woken queues behind them
+// (h2_server_pool_barrier). A waiter costs no visit until a chunk is free for
+// it, however long the pool stays full.
 h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 	if s._high == 0 {
 		return false
