@@ -833,3 +833,62 @@ h1_server_release_buffers_gives_the_block_back_after_a_detach :: proc(t: ^testin
 	}
 	testing.expect_value(t, left, 0)
 }
+
+// Under a managed scope the start buffers are charged once: the lease
+// charges them, min(H1_HEAD_START_BYTES, max_head_bytes) and
+// H1_OUT_START_BYTES, and the pool's gauge leaves out what of the held
+// block the lease charges. A head that outgrows its start buffer is charged
+// by its allocation alone, the lease dropping that buffer's share, and
+// takes it back when the head returns to the block.
+@(test)
+h1_head_buffers_are_charged_once :: proc(t: ^testing.T) {
+	scope, created := budget.create_root({bytes = 1 << 20})
+	testing.expect_value(t, created, budget.Scope_Error.None)
+	defer budget.release_scope(&scope)
+	gauge: i64
+	pool: budget.Block_Pool
+	testing.expect_value(t, budget.block_pool_init(&pool, {block_bytes = REQUEST_BLOCK_BYTES, keep = 4, backing = context.allocator, gauge = &gauge}), budget.Allocator_Error.None)
+	defer budget.block_pool_destroy(&pool)
+	used :: proc(scope: budget.Scope) -> int {
+		view, _ := budget.snapshot(scope)
+		return int(view.used.bytes)
+	}
+
+	c := new(H1_Server)
+	defer free(c)
+	c._self = c
+	// The grown buffers come from an allocator no scope charges: the scope
+	// then holds the lease alone.
+	c._allocator = context.allocator
+	c._blocks = &pool
+	c._tree.connection = scope
+	c._head_managed = true
+	c._config.max_head_bytes = 1024
+	testing.expect_value(t, h1_head_charge(c, h1_head_need(c)), budget.Scope_Error.None)
+	testing.expect_value(t, used(scope), 1024 + H1_OUT_START_BYTES)
+
+	c._config.max_head_bytes = H1_DEFAULT_HEAD_BYTES
+	testing.expect_value(t, h1_head_charge(c, h1_head_need(c)), budget.Scope_Error.None)
+	start := H1_HEAD_START_BYTES + H1_OUT_START_BYTES
+	testing.expect_value(t, used(scope), start)
+	testing.expect_value(t, h1_head_open(c), nil)
+	testing.expect_value(t, int(gauge), REQUEST_BLOCK_BYTES - start)
+
+	c._used = len(c._input)
+	cause, _, _ := h1_buffer_resize(c, &c._input, 4096, c._used)
+	testing.expect_value(t, cause, nil)
+	testing.expect_value(t, used(scope), H1_OUT_START_BYTES)
+	testing.expect_value(t, int(gauge), REQUEST_BLOCK_BYTES - H1_OUT_START_BYTES)
+
+	c._at, c._used = 0, 10
+	h1_buffers_shrink(c)
+	testing.expect(t, h1_in_head_block(c, c._input), "back in the block")
+	testing.expect_value(t, used(scope), start)
+	testing.expect_value(t, int(gauge), REQUEST_BLOCK_BYTES - start)
+
+	c._used = 0
+	h1_head_close(c)
+	testing.expect_value(t, used(scope), start)
+	testing.expect_value(t, int(gauge), REQUEST_BLOCK_BYTES)
+	budget.release(&c._head_lease)
+}

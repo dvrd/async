@@ -272,13 +272,21 @@ H1_Server :: struct {
 	_out_at:        int,
 	_out_used:      int,
 	// The request block both start buffers come from, from _blocks: taken
-	// when a request's first octet is read, given back zeroed once its
-	// response is written and nothing of the next is unread. _head_lease
-	// charges the connection's scope for the two start buffers for the
-	// connection's life, as their allocation at begin did, so taking them
-	// needs nothing of a full scope.
+	// when a request is about to be read, given back zeroed when the
+	// connection waits for the next one with nothing unread.
 	_head_block:    [^]u8,
+	// When the connection's scope is managed (_head_managed), _head_lease
+	// charges it _head_charged octets: the start buffers that are the
+	// block's or will be (h1_head_need), for the connection's life, as their
+	// allocation at begin did, so taking the block needs nothing of a full
+	// scope. A start buffer that grew past its start size is charged by its
+	// allocation instead, never both. _head_uncounted is what of the held
+	// block the lease charges and the pool's gauge therefore leaves out, so
+	// memory_limit sees each octet once (server_connection_h2's rule).
+	_head_managed:  bool,
 	_head_lease:    budget.Lease,
+	_head_charged:  int,
+	_head_uncounted: int,
 	// How far into the block's input and output regions anything was
 	// written since it was taken (h1_in_mark, h1_out_mark): what its give
 	// back zeroes.
@@ -486,20 +494,12 @@ h1_server_begin :: proc(
 
 	candidate._allocator = allocator
 
-	if budget.managed(candidate._tree.connection) {
-		cost := budget.Cost {
-			bytes = H1_HEAD_START_BYTES + H1_OUT_START_BYTES,
-		}
+	candidate._head_managed = budget.managed(candidate._tree.connection)
 
-		lease, refused := budget.reserve(candidate._tree.connection, cost)
-
-		if refused != .None {
-			h1_server_free(&candidate)
-			c^ = { _error = budget_failure(refused), _budget_failure = refused }
-			return c._error
-		}
-
-		candidate._head_lease = lease
+	if refused := h1_head_charge(&candidate, h1_head_need(&candidate)); refused != .None {
+		h1_server_free(&candidate)
+		c^ = { _error = budget_failure(refused), _budget_failure = refused }
+		return c._error
 	}
 
 	c^ = candidate
@@ -2437,6 +2437,7 @@ h1_server_free :: proc(c: ^H1_Server) {
 
 	h1_head_block_give(c)
 	budget.release(&c._head_lease)
+	c._head_charged = 0
 	c._input, c._staging, c._out, c._prefetched = nil, nil, nil, nil
 	budget.arena_destroy(&c._arena)
 	c._arena_per_request = false
@@ -2663,6 +2664,8 @@ h1_buffer_resize :: proc(
 
 	h1_buffer_drop(c, buffer)
 	buffer^ = next
+	// A start buffer that left the block is charged by its allocation now.
+	_ = h1_head_charge(c, h1_head_need(c))
 
 	return
 }
@@ -2692,7 +2695,12 @@ h1_head_open :: proc(c: ^H1_Server) -> mem.Allocator_Error {
 	}
 
 	if c._head_block == nil {
+		if h1_head_charge(c, h1_head_need(c)) != .None {
+			return .Out_Of_Memory
+		}
+
 		c._head_block = budget.block_take(c._blocks) or_return
+		h1_head_gauge(c)
 	}
 
 	if c._input == nil {
@@ -2718,6 +2726,66 @@ h1_head_close :: proc(c: ^H1_Server) {
 	h1_buffer_drop(c, &c._out)
 	c._at, c._used, c._out_at, c._out_used = 0, 0, 0, 0
 	h1_head_block_give(c)
+	// The grown buffers just freed leave room for the start buffers' charge
+	// again; a refusal is retried when the block is next taken.
+	_ = h1_head_charge(c, h1_head_need(c))
+}
+
+// What the lease must charge: each start buffer that is the block's, or
+// that the block will give (none held).
+h1_head_need :: proc(c: ^H1_Server) -> int {
+	need := 0
+
+	if c._input == nil || h1_in_head_block(c, c._input) {
+		need += min(H1_HEAD_START_BYTES, c._config.max_head_bytes)
+	}
+
+	if c._out == nil || h1_in_head_block(c, c._out) {
+		need += H1_OUT_START_BYTES
+	}
+
+	return need
+}
+
+// Charges the lease bytes when the scope is managed: .None, or the scope's
+// refusal of more, which leaves the lease as it was.
+h1_head_charge :: proc(c: ^H1_Server, bytes: int) -> budget.Scope_Error {
+	if !c._head_managed || bytes == c._head_charged {
+		return .None
+	}
+
+	if bytes == 0 {
+		budget.release(&c._head_lease)
+	} else if c._head_lease == {} {
+		lease, refused := budget.reserve(c._tree.connection, { bytes = u64(bytes) })
+
+		if refused != .None {
+			return refused
+		}
+
+		c._head_lease = lease
+	} else if refused := budget.replace(&c._head_lease, { bytes = u64(bytes) }); refused != .None {
+		return refused
+	}
+
+	c._head_charged = bytes
+	h1_head_gauge(c)
+	return .None
+}
+
+// Leaves out of the pool's gauge what of the held block the lease charges.
+h1_head_gauge :: proc(c: ^H1_Server) {
+	want := 0
+
+	if c._head_block != nil {
+		want = c._head_charged
+	}
+
+	if c._blocks != nil {
+		budget.gauge_add(c._blocks.gauge, i64(c._head_uncounted - want))
+	}
+
+	c._head_uncounted = want
 }
 
 // Records how far the input region of the block holds octets, before
@@ -2747,6 +2815,7 @@ h1_head_block_give :: proc(c: ^H1_Server) {
 	c._head_in_seen, c._head_out_seen = 0, 0
 	budget.block_give(c._blocks, c._head_block)
 	c._head_block = nil
+	h1_head_gauge(c)
 }
 
 // Allocates the staging buffer for a chunked body's reads from the Stream. A
@@ -2784,9 +2853,10 @@ h1_buffers_shrink :: proc(c: ^H1_Server) {
 	if len(c._input) > start && c._used <= start && !h1_in_head_block(c, c._input) {
 		if c._head_block == nil {
 			c._head_block, _ = budget.block_take(c._blocks)
+			h1_head_gauge(c)
 		}
 
-		if c._head_block != nil {
+		if c._head_block != nil && h1_head_charge(c, h1_head_need(c) + start) == .None {
 			region := c._head_block[:start]
 			copy(region, c._input[:c._used])
 			h1_buffer_drop(c, &c._input)
@@ -2797,9 +2867,11 @@ h1_buffers_shrink :: proc(c: ^H1_Server) {
 	if len(c._out) > H1_OUT_START_BYTES && c._out_at == c._out_used {
 		if c._head_block == nil {
 			c._head_block, _ = budget.block_take(c._blocks)
+			h1_head_gauge(c)
 		}
 
-		if c._head_block != nil {
+		if c._head_block != nil &&
+		   h1_head_charge(c, h1_head_need(c) + H1_OUT_START_BYTES) == .None {
 			h1_buffer_drop(c, &c._out)
 			c._out = c._head_block[H1_HEAD_START_BYTES:][:H1_OUT_START_BYTES]
 		}
