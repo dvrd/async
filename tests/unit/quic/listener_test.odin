@@ -559,6 +559,12 @@ listener_table_holds_many_connections_without_walks :: proc(t: ^testing.T) {
 	}
 
 	testing.expectf(t, index_probes <= 3 * 2 * COUNT, "%d probes for %d lookups", index_probes, 2 * COUNT)
+	// The choice is judged in a turn whose clock reads when the handshakes
+	// began: placing and routing them all can take longer than
+	// LISTENER_EVICT_QUIET on a busy machine.
+	tick, wall := turn_begin()
+	defer turn_end(tick, wall)
+	turn_tick = now
 	// Every handshake began just now: an unproven newcomer displaces none,
 	// and finds that out from the front alone.
 	testing.expect_value(t, listener_evict_candidate(&s, newcomer_validated = false), -1)
