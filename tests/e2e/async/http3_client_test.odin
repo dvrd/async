@@ -1214,6 +1214,9 @@ h3_server_shutdown_finishes_open_requests :: proc(t: ^testing.T) {
 	testing.expect(t, app.allocator, "the request carries the listener's allocator")
 	if ended {
 		testing.expectf(t, len(track.allocation_map) == 0, "the listener left %d allocations", len(track.allocation_map))
+		for _, entry in track.allocation_map {
+			log.errorf("%d bytes allocated at %v outlived the listener", entry.size, entry.location)
+		}
 	}
 
 	h3e_pool_destroy(t, first_pool)

@@ -478,7 +478,7 @@ h3e_handler :: proc(l: ^async.H3_Server, request: ^async.H3_Request, user: rawpt
 			q.deferring = true
 			job := new(H3E_Job, runtime.heap_allocator())
 			job^ = {producer = producer, worked = &q.worked, pause = app.slow_pause if app.slow_pause > 0 else 600 * time.Millisecond}
-			thread.create_and_start_with_poly_data(job, h3e_worker, self_cleanup = true)
+			h3e_worker_start(job)
 			return .Waiting
 		}
 		if !intrinsics.atomic_load(&q.worked) {
@@ -513,7 +513,7 @@ h3e_handler :: proc(l: ^async.H3_Server, request: ^async.H3_Request, user: rawpt
 			q.deferring = true
 			job := new(H3E_Job, runtime.heap_allocator())
 			job^ = {producer = producer, worked = &q.worked}
-			thread.create_and_start_with_poly_data(job, h3e_worker, self_cleanup = true)
+			h3e_worker_start(job)
 			return .Waiting
 		}
 		if !intrinsics.atomic_load(&q.worked) {
@@ -625,6 +625,11 @@ h3e_timer_step :: proc(t: ^async.H3_Server_Tunnel, user: rawptr) -> async.Resume
 	return .Waiting
 }
 
+// How long a worker thread lives on after it completed its Deferred: the
+// listener may answer, end and be destroyed meanwhile, as with any thread a
+// handler starts.
+H3E_WORKER_LINGER :: 100 * time.Millisecond
+
 // Runs off the listener task: marks the work done and completes the Deferred.
 h3e_worker :: proc(job: ^H3E_Job) {
 	time.sleep(job.pause if job.pause > 0 else 20 * time.Millisecond)
@@ -632,6 +637,16 @@ h3e_worker :: proc(job: ^H3E_Job) {
 	_ = async.deferred_producer_complete(&job.producer)
 	async.deferred_producer_release(&job.producer)
 	free(job, runtime.heap_allocator())
+	time.sleep(H3E_WORKER_LINGER)
+}
+
+// Starts the job's worker thread. A handler runs with the listener's
+// allocator as context.allocator, and a thread keeps the allocator it was
+// made with until it frees itself on exit: the worker is the test's, so it
+// is made with the heap allocator, not counted as the listener's.
+h3e_worker_start :: proc(job: ^H3E_Job) {
+	context.allocator = runtime.heap_allocator()
+	thread.create_and_start_with_poly_data(job, h3e_worker, self_cleanup = true)
 }
 
 // Echoes what the tunnel reads, prefixed with "echo:", and finishes after the
