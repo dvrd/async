@@ -318,6 +318,7 @@ stream_tls_direct_idle :: proc(s: ^Stream) -> bool {
 stream_tls_write_direct :: proc(
 	s: ^Stream,
 	parts: [][]u8,
+	deadline: Deadline,
 ) -> (
 	n: int,
 	error: Error,
@@ -329,7 +330,18 @@ stream_tls_write_direct :: proc(
 		return 0, {}, false
 	}
 
+	// As a TCP write: nothing is written past the caller's deadline.
+	if deadline_expired(s._runtime, deadline) {
+		return 0, .Deadline_Exceeded, true
+	}
+
 	if e := connection_budget_error(&s._bridge.executor); e != nil {
+		// The budget ran out for a write: a send's timeout, as the
+		// asynchronous path's write reports it.
+		if tls_api.network_error_is(e, net.TCP_Recv_Error.Timeout) {
+			e = net.TCP_Send_Error.Timeout
+		}
+
 		t.write_error = e
 		stream_note_tls(s)
 		return 0, stream_net_error(s, e), true
@@ -541,7 +553,7 @@ stream_write :: proc(s: ^Stream, data: []u8, deadline: Deadline) -> (int, Error)
 
 	direct := [1][]u8{ data }
 
-	if n, error, handled := stream_tls_write_direct(s, direct[:]); handled {
+	if n, error, handled := stream_tls_write_direct(s, direct[:], deadline); handled {
 		return n, error
 	}
 
@@ -589,7 +601,7 @@ stream_write_parts :: proc(s: ^Stream, parts: [][]u8, deadline: Deadline) -> (in
 		return 0, error
 	}
 
-	if n, error, handled := stream_tls_write_direct(s, parts); handled {
+	if n, error, handled := stream_tls_write_direct(s, parts, deadline); handled {
 		return n, error
 	}
 

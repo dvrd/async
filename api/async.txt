@@ -4083,7 +4083,7 @@ internal	stream_tls_submit_write	proc	proc(s: ^Stream, n: int) -> (int, Error)
 internal	stream_tls_try_read	proc	proc(user: rawptr, dst: []u8) -> (int, tls_api.Server_Async_Try_Read_Result, net.Network_Error)
 internal	stream_tls_try_write	proc	proc(user: rawptr, src: []u8) -> (int, TLS_Try_Write_Result, net.Network_Error)
 internal	stream_tls_wait_readable	proc	proc(user: rawptr, deadline: time.Tick, done: proc(done_user: rawptr, error: net.Network_Error), done_user: rawptr) -> net.Network_Error
-internal	stream_tls_write_direct	proc	proc(s: ^Stream, parts: [][]u8) -> (n: int, error: Error, handled: bool)
+internal	stream_tls_write_direct	proc	proc(s: ^Stream, parts: [][]u8, deadline: Deadline) -> (n: int, error: Error, handled: bool)
 internal	stream_tls_write_ready	proc	proc(s: ^Stream, size: int, deadline: Deadline) -> Error
 internal	stream_unwind	proc	proc(s: ^Stream, error: Error, failure: TLS_Error = nil) -> Error
 internal	stream_valid	proc	proc(s: ^Stream) -> bool

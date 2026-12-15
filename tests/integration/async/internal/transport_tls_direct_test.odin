@@ -496,6 +496,12 @@ TD_Filler :: struct {
 		Finished,
 	},
 	batch:     []u8,
+	// Deadlines: a write past its deadline, then one past the bridge's
+	// request budget, instead of filling the socket.
+	deadlines:      bool,
+	deadline_error: Error,
+	budget_error:   Error,
+	write_error:    net.Network_Error,
 	// Plaintext the Stream reported as written, and how the close went.
 	written:   int,
 	direct:    int,
@@ -537,6 +543,24 @@ td_filler_resume :: proc(data: rawptr) -> Resume_Result {
 			f.step = .Fill
 		case .Fill:
 			_ = stream_drive(&f.stream)
+			if f.deadlines {
+				past := deadline_after(f.task.runtime, 0)
+				time.sleep(time.Millisecond)
+				_, f.deadline_error = stream_write(&f.stream, f.batch[:100], past)
+				budget := deadline_after(f.task.runtime, 20 * time.Millisecond)
+				assert(connection_set_request_budget(&f.stream._bridge.executor, budget) == nil)
+				time.sleep(40 * time.Millisecond)
+				// A fresh clock read, as the next callback's would be: the
+				// sleep above is inside this one.
+				_ = deadline_after(f.task.runtime, 0)
+				_, f.budget_error = stream_write(&f.stream, f.batch[:100], {})
+				f.write_error = f.stream._tls.write_error
+				f.direct = tls_api_direct_writes(&f.stream)
+				sync.post(&f.filled)
+				stream_abort(&f.stream)
+				f.step = .Quiesce
+				continue
+			}
 			n, error := stream_write(&f.stream, f.batch, {})
 			if error != nil {
 				f.first = error
@@ -686,6 +710,88 @@ tls_direct_close_after_a_partial_write_sends_it_whole_then_close_notify :: proc(
 	testing.expect_value(t, received, f.written)
 	testing.expect(t, !mismatch, "the octets arrived in order")
 	testing.expectf(t, last == tls_api.Error(tls_api.Protocol_Error.Close_Notify), "the end is close_notify: %v", last)
+	tls_api.conn_close(&conn)
+	shutdown(&r)
+	testing.expect(t, join(&r) == nil)
+	testing.expect(t, destroy(&r) == nil)
+}
+
+// A direct write honours the caller's deadline, as a TCP write does, and a
+// write past the bridge's budget fails as a send's timeout, as the
+// asynchronous path's write does: nothing is written either time.
+@(test)
+tls_direct_write_honours_its_deadline_and_the_budget :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	roots: Cert_Pool
+	chain := #load("../tests/testdata/credentials/pss-ec-chain.pem")
+	store, loaded := certificate_from_pem(chain, #load("../tests/testdata/credentials/p256.pem"), context.allocator)
+	if !testing.expectf(t, loaded == nil, "credentials: %v", loaded) {
+		return
+	}
+	defer testing.expect(t, certificate_destroy(store) == nil)
+	if added, roots_error := cert_pool_parse(&roots, #load("../tests/testdata/credentials/pss-root.pem")); !added || roots_error != nil {
+		testing.expectf(t, false, "roots: %v", roots_error)
+		return
+	}
+	defer cert_pool_destroy(&roots)
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 4, io_capacity = 8}) == nil)
+	assert(start(&r) == nil)
+	listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
+	assert(listen_error == nil)
+	endpoint, _ := net.bound_endpoint(listener)
+	client, dial_error := net.dial_tcp(endpoint)
+	assert(dial_error == nil)
+	peer, _, accept_error := net.accept_tcp(listener)
+	assert(accept_error == .None)
+	net.close(listener)
+
+	f := new(TD_Filler)
+	defer free(f)
+	certs := [1]^Certificate{ store }
+	f.config = {certificates = certs[:]}
+	f.deadlines = true
+	f.batch = make([]u8, 4 * TLS_MAX_PLAINTEXT)
+	defer delete(f.batch)
+	for &b, i in f.batch {
+		b = u8('a' + i % 26)
+	}
+	f.task = {
+		data      = f,
+		resume    = td_filler_resume,
+		on_cancel = proc(data: rawptr) -> Resume_Result {
+			f := cast(^TD_Filler)data
+			stream_abort(&f.stream)
+			return stream_teardown(&f.stream)
+		},
+		on_done   = proc(data: rawptr) {sync.post(&(cast(^TD_Filler)data).finished)},
+	}
+	assert(register(&r, &f.task) == nil)
+	adopted: Runtime_Error
+	f.socket, adopted = adopt(&r, &f.task, peer)
+	assert(adopted == nil)
+	assert(wake(&r, &f.task))
+
+	assert(net.set_option(client, .Receive_Timeout, 10 * time.Second) == .None)
+	transport := new(net.TCP_Connection)
+	defer free(transport)
+	transport.socket = client
+	conn: tls_api.Conn
+	config := tls_api.Config {
+		server_name = "synthetic.invalid",
+		root_cas    = roots.roots[:roots.count],
+		next_protos = []string{"http/1.1"},
+	}
+	testing.expect(t, tls_api.client(&conn, net.tcp_connection(transport), config) == nil)
+	handshake := tls_api.handshake_until(&conn, time.time_add(time.now(), 5 * time.Second))
+	testing.expectf(t, handshake == nil, "handshake: %v", handshake)
+
+	testing.expect(t, sync.sema_wait_with_timeout(&f.filled, 20 * time.Second), "the server wrote")
+	testing.expect(t, sync.sema_wait_with_timeout(&f.finished, 20 * time.Second), "the server finished")
+	testing.expect_value(t, f.deadline_error, General_Error.Deadline_Exceeded)
+	testing.expect_value(t, f.budget_error, General_Error.Deadline_Exceeded)
+	testing.expect_value(t, f.write_error, net.Network_Error(net.TCP_Send_Error.Timeout))
+	testing.expect_value(t, f.direct, 0)
 	tls_api.conn_close(&conn)
 	shutdown(&r)
 	testing.expect(t, join(&r) == nil)
