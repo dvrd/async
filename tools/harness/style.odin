@@ -11,11 +11,13 @@ import "core:strings"
 // - private: no @(private) or #+private; every name stays public (AGENTS.md).
 //   This rule also covers tests/ and tools/; the others below apply to src/
 //   alone.
-// - detached: under tests/, a thread that frees itself (self_cleanup) is
-//   made with the heap allocator (e2e_detach): it is freed by the allocator
-//   it was made with, and a test or a handler runs with a tracked one, which
-//   counts a thread that ends after its check as a leak. Reported, never
-//   rewritten.
+// - detached: under tests/ only, a thread made to free itself (a
+//   self_cleanup argument that is not false, or .Self_Cleanup in its flags)
+//   is made after context.allocator = runtime.heap_allocator() in its block
+//   or one enclosing it, as e2e_detach does in async_e2e: it is freed by
+//   the allocator it was made with, and a test or a handler runs with a
+//   tracked one, which counts a thread that ends after its check as a leak.
+//   Reported, never rewritten.
 // - guard: an if whose condition is wrapped at a top-level || and whose body
 //   is one return, break or continue becomes one guard per clause, in the
 //   same order, so a nil check still returns before the next field is read.
@@ -51,7 +53,7 @@ STYLE_RULE_AFTER_OPEN :: "a blank line after an opening brace"
 STYLE_RULE_BEFORE_CLOSE :: "a blank line before a closing brace"
 STYLE_RULE_BEFORE_CASE :: "a blank line before a case"
 STYLE_RULE_COLUMNS :: "a line is wider than 100 columns"
-STYLE_RULE_DETACHED :: "a self-cleaning thread is made under context.allocator = runtime.heap_allocator(): start it with e2e_detach"
+STYLE_RULE_DETACHED :: "a self-cleaning thread is made under context.allocator = runtime.heap_allocator(), set before it in its block or one enclosing it (async_e2e: e2e_detach)"
 
 style_main :: proc(fix: bool) {
 	paths: [dynamic]string
@@ -81,11 +83,7 @@ style_main :: proc(fix: bool) {
 				changed += 1
 			}
 		} else {
-			found := style_check_text(text, root) if full else style_check_private(text)
-
-			if strings.has_prefix(path, "tests/") {
-				style_detached(style_lines(text), &found)
-			}
+			found := style_check_file(path, text)
 
 			for finding in found {
 				fmt.eprintfln("%s:%d: %s", path, finding.line, finding.rule)
@@ -157,24 +155,247 @@ style_check_private :: proc(text: string) -> [dynamic]Style_Finding {
 	return findings
 }
 
-// Reports each self_cleanup thread whose line is not preceded by
-// context.allocator = runtime.heap_allocator(), as in e2e_detach.
+// The findings of path's rules: every rule under src/ (style_root_file
+// marks the root package), the private rule elsewhere, and under tests/ the
+// detached rule too.
+style_check_file :: proc(path, text: string) -> [dynamic]Style_Finding {
+	found: [dynamic]Style_Finding
+
+	if strings.has_prefix(path, "src/") {
+		found = style_check_text(text, style_root_file(path))
+	} else {
+		found = style_check_private(text)
+	}
+
+	if strings.has_prefix(path, "tests/") {
+		style_detached(style_lines(text), &found)
+	}
+
+	return found
+}
+
+STYLE_HEAP_CONTEXT :: "context.allocator=runtime.heap_allocator()"
+
+// A block's context.allocator as the detached rule follows it: set at indent
+// to the heap allocator or to something else. A proc literal's body starts
+// one with heap false: it runs with the context its caller gives it.
+Style_Context :: struct {
+	indent: int,
+	heap:   bool,
+}
+
+// Reports each thread made to free itself (style_self_cleaning, or a
+// positional self_cleanup argument: style_positional_self_cleanup) while the
+// context in force is not the heap allocator. An assignment of
+// context.allocator, or of the whole context, holds for the rest of its block
+// and the blocks inside it; a multi-line call is in the block of its first
+// line.
 style_detached :: proc(lines: []string, findings: ^[dynamic]Style_Finding) {
-	previous := ""
+	stack := make([dynamic]Style_Context, context.temp_allocator)
 
 	for line, i in lines {
 		code, _ := style_code(line)
 		trimmed := strings.trim_space(code)
-		heap := previous == "context.allocator = runtime.heap_allocator()"
 
-		if strings.contains(trimmed, "self_cleanup = true") && !heap {
+		if trimmed == "" {
+			continue
+		}
+
+		indent := len(style_indent(code))
+
+		for len(stack) > 0 && stack[len(stack) - 1].indent > indent {
+			pop(&stack)
+		}
+
+		squeezed, _ := strings.remove_all(trimmed, " ", context.temp_allocator)
+
+		if strings.has_prefix(squeezed, "context.allocator=") || strings.has_prefix(squeezed, "context=") {
+			heap := squeezed == STYLE_HEAP_CONTEXT
+
+			if len(stack) > 0 && stack[len(stack) - 1].indent == indent {
+				stack[len(stack) - 1].heap = heap
+			} else {
+				append(&stack, Style_Context{indent = indent, heap = heap})
+			}
+
+			continue
+		}
+
+		heap := len(stack) > 0 && stack[len(stack) - 1].heap
+		cleaning := style_self_cleaning(trimmed) || style_positional_self_cleanup(lines, i)
+
+		if cleaning && !heap {
 			append(findings, Style_Finding{line = i + 1, rule = STYLE_RULE_DETACHED})
 		}
 
-		if trimmed != "" {
-			previous = trimmed
+		if style_opens_proc_literal(trimmed) {
+			append(&stack, Style_Context{indent = indent + 1, heap = false})
 		}
 	}
+}
+
+// Whether a line opens the body of a proc literal on the lines below it.
+style_opens_proc_literal :: proc(code: string) -> bool {
+	if !strings.has_suffix(code, "{") || strings.contains(code, "::") {
+		return false
+	}
+
+	return strings.contains(code, "proc(") || strings.contains(code, "proc \"")
+}
+
+// Whether code makes a thread that frees itself: a self_cleanup argument
+// other than false, or .Self_Cleanup named other than in an in or not_in
+// test of a thread's flags.
+style_self_cleaning :: proc(code: string) -> bool {
+	if at := strings.index(code, ".Self_Cleanup"); at >= 0 {
+		rest := strings.trim_left_space(code[at + len(".Self_Cleanup"):])
+
+		if !style_starts_word(rest, "in") && !style_starts_word(rest, "not_in") {
+			return true
+		}
+	}
+
+	at := strings.index(code, "self_cleanup")
+
+	if at < 0 {
+		return false
+	}
+
+	rest := strings.trim_left_space(code[at + len("self_cleanup"):])
+
+	if !strings.has_prefix(rest, "=") || strings.has_prefix(rest, "==") {
+		return false
+	}
+
+	value := strings.trim_left_space(rest[1:])
+
+	return !style_starts_word(value, "false")
+}
+
+// core:thread's procedures that start a thread, and the place of their
+// self_cleanup parameter, longest name first so none matches a shorter one.
+STYLE_THREAD_STARTS := [?]struct {
+	name:  string,
+	place: int,
+} {
+	{"create_and_start_with_poly_data4(", 7},
+	{"create_and_start_with_poly_data3(", 6},
+	{"create_and_start_with_poly_data2(", 5},
+	{"create_and_start_with_poly_data(", 4},
+	{"create_and_start_with_data(", 4},
+	{"create_and_start(", 3},
+}
+
+// Whether the line at index starts a thread with a positional self_cleanup
+// argument other than false. The call's arguments may span lines.
+style_positional_self_cleanup :: proc(lines: []string, index: int) -> bool {
+	first, _ := style_code(lines[index])
+	place := -1
+	at := -1
+
+	for start in STYLE_THREAD_STARTS {
+		if found := strings.index(first, start.name); found >= 0 {
+			place, at = start.place, found + len(start.name)
+			break
+		}
+	}
+
+	if place < 0 {
+		return false
+	}
+
+	args := style_call_arguments(lines, index, at)
+
+	if len(args) <= place {
+		return false
+	}
+
+	// A named argument ends the positional ones.
+	for arg in args[:place + 1] {
+		if style_named_argument(arg) {
+			return false
+		}
+	}
+
+	return !style_starts_word(strings.trim_space(args[place]), "false")
+}
+
+// The top-level arguments of the call whose parenthesis opens just before
+// column at of the line at index, read on until it closes.
+style_call_arguments :: proc(lines: []string, index, at: int) -> []string {
+	args := make([dynamic]string, context.temp_allocator)
+	current := strings.builder_make(context.temp_allocator)
+	depth := 1
+
+	for row := index; row < len(lines) && depth > 0; row += 1 {
+		code, _ := style_code(lines[row])
+		text := code[at:] if row == index else code
+		quote: u8
+
+		for j := 0; j < len(text) && depth > 0; j += 1 {
+			c := text[j]
+
+			if quote != 0 {
+				strings.write_byte(&current, c)
+
+				if c == '\\' && j + 1 < len(text) {
+					j += 1
+					strings.write_byte(&current, text[j])
+				} else if c == quote {
+					quote = 0
+				}
+
+				continue
+			}
+
+			switch c {
+			case '"', '\'', '`':
+				quote = c
+			case '(', '[', '{':
+				depth += 1
+			case ')', ']', '}':
+				depth -= 1
+			case ',':
+				if depth == 1 {
+					append(&args, strings.clone(strings.to_string(current), context.temp_allocator))
+					strings.builder_reset(&current)
+					continue
+				}
+			}
+
+			if depth > 0 {
+				strings.write_byte(&current, c)
+			}
+		}
+
+		strings.write_byte(&current, ' ')
+	}
+
+	if last := strings.trim_space(strings.to_string(current)); last != "" {
+		append(&args, strings.clone(last, context.temp_allocator))
+	}
+
+	return args[:]
+}
+
+// Whether a call argument is named: name = value at its top level.
+style_named_argument :: proc(arg: string) -> bool {
+	trimmed := strings.trim_space(arg)
+	equals := strings.index(trimmed, "=")
+
+	if equals <= 0 || strings.has_prefix(trimmed[equals:], "==") {
+		return false
+	}
+
+	name := strings.trim_space(trimmed[:equals])
+
+	for c in transmute([]u8)name {
+		if !style_is_word(c) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // text with every private attribute removed and nothing else touched.

@@ -228,22 +228,97 @@ style_private_covers_tests_and_tools :: proc(t: ^testing.T) {
 	testing.expect(t, len(tool.style_check_private("package p\n\n@(rodata, private)\nTABLE := [1]int{1}\n")) == 1, "a list with private is not reported")
 }
 
-// A line of 100 columns passes, 101 fails, and a tab counts to the next
-// multiple of 4.
-// A self-cleaning thread under tests/ is made with the heap allocator.
-@(test)
-style_detached_threads_use_the_heap :: proc(t: ^testing.T) {
-	bare := "package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n}\n"
-	heap := "package p\n\nf :: proc() {\n\tcontext.allocator = runtime.heap_allocator()\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n}\n"
-	findings: [dynamic]tool.Style_Finding
-	defer delete(findings)
-	tool.style_detached(strings.split_lines(bare, context.temp_allocator), &findings)
-	testing.expect(t, style_has_rule(findings[:], tool.STYLE_RULE_DETACHED), "a thread made under the caller's allocator is reported")
-	clear(&findings)
-	tool.style_detached(strings.split_lines(heap, context.temp_allocator), &findings)
-	testing.expect_value(t, len(findings), 0)
+Detached_Case :: struct {
+	name:     string,
+	source:   string,
+	reported: bool,
 }
 
+DETACHED_CASES := [?]Detached_Case {
+	{"bare", "package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n}\n", true},
+	{"no spaces", "package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup=true)\n}\n", true},
+	{"a variable", "package p\n\nf :: proc(d: bool) {\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = d)\n}\n", true},
+	{"flags", "package p\n\nf :: proc() {\n\tth := thread.create(g)\n\tth.flags += {.Self_Cleanup}\n}\n", true},
+	{"false", "package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = false)\n}\n", false},
+	{"a comment", "package p\n\n// self_cleanup = true frees the thread\nf :: proc() {\n\tg() // .Self_Cleanup\n}\n", false},
+	{"heap first", "package p\n\nf :: proc() {\n\tcontext.allocator = runtime.heap_allocator()\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n}\n", false},
+	{
+		"heap before a multi-line call",
+		"package p\n\nf :: proc() {\n\tcontext.allocator = runtime.heap_allocator()\n\tthread.create_and_start_with_poly_data(\n\t\t1,\n\t\tg,\n\t\tself_cleanup = true,\n\t)\n}\n",
+		false,
+	},
+	{
+		"heap in a block that ended",
+		"package p\n\nf :: proc(a: bool) {\n\tif a {\n\t\tcontext.allocator = runtime.heap_allocator()\n\t}\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n}\n",
+		true,
+	},
+	{
+		"heap in another procedure",
+		"package p\n\nf :: proc() {\n\tcontext.allocator = runtime.heap_allocator()\n}\n\nh :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n}\n",
+		true,
+	},
+	{
+		"the whole context restored",
+		"package p\n\nf :: proc(saved: runtime.Context) {\n\tcontext.allocator = runtime.heap_allocator()\n\tcontext = saved\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n}\n",
+		true,
+	},
+	{
+		"in a proc literal of a heap block",
+		"package p\n\nf :: proc() {\n\tcontext.allocator = runtime.heap_allocator()\n\tdo(proc() {\n\t\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n\t})\n}\n",
+		true,
+	},
+	{
+		"after a proc literal of a heap block",
+		"package p\n\nf :: proc() {\n\tcontext.allocator = runtime.heap_allocator()\n\tthread.create_and_start_with_poly_data(1, proc(n: int) {\n\t\tg(n)\n\t}, self_cleanup = true)\n}\n",
+		false,
+	},
+	{"heap without spaces", "package p\n\nf :: proc() {\n\tcontext.allocator=runtime.heap_allocator()\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n}\n", false},
+	{
+		"in a nested block with another allocator",
+		"package p\n\nf :: proc(a: mem.Allocator, b: bool) {\n\tcontext.allocator = runtime.heap_allocator()\n\tif b {\n\t\tcontext.allocator = a\n\t\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n\t}\n}\n",
+		true,
+	},
+	{
+		"after a nested block with another allocator",
+		"package p\n\nf :: proc(a: mem.Allocator, b: bool) {\n\tcontext.allocator = runtime.heap_allocator()\n\tif b {\n\t\tcontext.allocator = a\n\t}\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n}\n",
+		false,
+	},
+	{"a read of the flags", "package p\n\nf :: proc(th: ^thread.Thread) -> bool {\n\tif .Self_Cleanup in th.flags {\n\t\treturn true\n\t}\n\treturn false\n}\n", false},
+	{"positional", "package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, nil, .Normal, true)\n}\n", true},
+	{"positional false", "package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(1, g, nil, .Normal, false)\n}\n", false},
+	{"positional, create_and_start", "package p\n\nf :: proc() {\n\tthread.create_and_start(g, nil, .Normal, true)\n}\n", true},
+	{"positional, two data", "package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data2(1, 2, g, nil, .Normal, true)\n}\n", true},
+	{"two data, no self_cleanup", "package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data2(1, 2, g, nil, .Normal)\n}\n", false},
+	{
+		"positional over lines",
+		"package p\n\nf :: proc() {\n\tthread.create_and_start_with_poly_data(\n\t\t1,\n\t\tproc(n: int) { g(n, \"a, b\") },\n\t\tnil,\n\t\t.Normal,\n\t\ttrue,\n\t)\n}\n",
+		true,
+	},
+	{"positional under the heap", "package p\n\nf :: proc() {\n\tcontext.allocator = runtime.heap_allocator()\n\tthread.create_and_start_with_poly_data(1, g, nil, .Normal, true)\n}\n", false},
+	{
+		"another allocator after the heap",
+		"package p\n\nf :: proc(a: mem.Allocator) {\n\tcontext.allocator = runtime.heap_allocator()\n\tcontext.allocator = a\n\tthread.create_and_start_with_poly_data(1, g, self_cleanup = true)\n}\n",
+		true,
+	},
+}
+
+// A self-cleaning thread under tests/ is made with the heap allocator, set
+// before it in its block; tools/ and src/ are not checked for it.
+@(test)
+style_detached_threads_use_the_heap :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	for c in DETACHED_CASES {
+		findings := tool.style_check_file("tests/e2e/x_test.odin", c.source)
+		reported := style_has_rule(findings[:], tool.STYLE_RULE_DETACHED)
+		testing.expectf(t, reported == c.reported, "%s: reported %v", c.name, reported)
+	}
+	bare := DETACHED_CASES[0].source
+	testing.expect(t, !style_has_rule(tool.style_check_file("tools/harness/x.odin", bare)[:], tool.STYLE_RULE_DETACHED), "tools/ is not checked")
+	testing.expect(t, !style_has_rule(tool.style_check_file("src/x.odin", bare)[:], tool.STYLE_RULE_DETACHED), "src/ is not checked")
+}
+
+// A line of 100 columns passes, 101 fails, and a tab counts to the next
+// multiple of 4.
 @(test)
 style_columns_limit :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
