@@ -298,6 +298,9 @@ Server :: struct {
 	_h3:          H3_Server,
 	_h3_on:       bool,
 	_quic_port:   int,
+	// The HTTP/3 listener's stats, taken once it began: they stay readable
+	// after the listener ends while the server goes on.
+	_h3_stats:    H3_Server_Stats,
 	// Wakes the accept task; each connection holds a retained copy, so a
 	// connection that retires after the server is gone wakes nothing.
 	_signal:      Signal,
@@ -619,6 +622,7 @@ server_begin :: proc(
 
 		s._h3_on = true
 		s._quic_port = h3_server_port(&s._h3)
+		s._h3_stats = h3_server_stats(&s._h3)
 	}
 
 	return {}
@@ -902,13 +906,15 @@ server_quic_port :: proc(s: ^Server) -> int {
 	return s._quic_port
 }
 
-// The HTTP/3 listener's stats (h3_server_stats); zero without one.
+// The HTTP/3 listener's stats (h3_server_stats), as they were when it
+// began, so they stay readable after it ended; zero only when the server has
+// no HTTP/3 listener.
 server_h3_stats :: proc(s: ^Server) -> H3_Server_Stats {
 	if !server_valid(s) {
 		return {}
 	}
 
-	return h3_server_stats(&s._h3)
+	return s._h3_stats
 }
 
 // The protocol that carries the request.

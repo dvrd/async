@@ -971,3 +971,15 @@ server_h2_keeps_freed_request_records :: proc(t: ^testing.T) {
 	server_h2_release_records(&conn)
 	testing.expect_value(t, conn.h2_spares, 0)
 }
+
+// server_h3_stats reports what the HTTP/3 listener had when it began, so a
+// listener that ended while the server goes on (its record zeroed) reads as
+// the stats it had, not as no HTTP/3 at all.
+@(test)
+server_h3_stats_outlive_the_listener :: proc(t: ^testing.T) {
+	s: Server
+	s._self = &s
+	s._h3_stats = {receive_buffer_wanted = 1 << 20, receive_buffer_granted = 1 << 19}
+	testing.expect_value(t, server_h3_stats(&s), s._h3_stats)
+	testing.expect_value(t, server_h3_stats(nil), H3_Server_Stats{})
+}
