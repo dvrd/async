@@ -507,8 +507,9 @@ recovery_emit :: proc(
 		p.off_network = m.off_network
 		p.stream_slot = -1
 		p.retires_reset = req.reset
-		if req.reset || req.stream {
+		if (req.reset || req.stream) && stream_slot >= 0 {
 			p.stream_slot = stream_slot
+			m.streams[stream_slot].packets += 1
 		}
 
 		if req.stream && !req.reset {

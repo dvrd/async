@@ -34,6 +34,7 @@ K_MINIMUM_WINDOW_PACKETS :: 2
 K_INITIAL_WINDOW_BYTE_CAP :: 14720
 K_MAX_PACKETS_PER_SPACE :: 64
 #assert(K_MAX_PACKETS_PER_SPACE <= 1 << 8)
+#assert(3 * K_MAX_PACKETS_PER_SPACE < 1 << 8)
 K_MAX_STREAMS :: CONNECTION_STREAMS
 // The largest UDP payload (RFC 9000 section 18.2, max_udp_payload_size): the
 // most a datagram may carry, sent or received. Path MTU discovery (pmtu.odin)
@@ -133,6 +134,10 @@ Recovery_Stream :: struct {
 	recv_highest:                 u64,
 	fin_acked:                    bool,
 	externally_owned:             bool,
+	// The packets held whose stream_slot is this stream's: it is not
+	// released while one is in flight (maybe_free_stream). At most the three
+	// spaces' tables, in the padding after the flags.
+	packets:                      u8,
 	// Absolute receive bytes released by the local application. Directional
 	// retention stays separate when both halves of a bidi stream are live.
 	consumed:                     u64,

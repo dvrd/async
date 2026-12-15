@@ -256,6 +256,12 @@ retire_packet :: proc(m: ^Recovery, space, index: int) -> Recovery_Packet {
 	packet_order_remove(m, space, index)
 	copy := p^
 
+	if p.stream_slot >= 0 {
+		s := &m.streams[p.stream_slot]
+		assert(s.active && s.packets > 0, "a stream released with a packet in flight")
+		s.packets -= 1
+	}
+
 	if p.in_flight && p.path_epoch == m.path_epoch && p.path == m.path {
 		m.bytes_in_flight -= p.sent_bytes
 		if m.bytes_in_flight < 0 {
@@ -1339,15 +1345,20 @@ alloc_stream :: proc(m: ^Recovery, id: u64) -> int {
 }
 
 stream_in_flight :: proc(m: ^Recovery, index: int) -> bool {
-	for space in 0 ..< 3 {
-		for p in m.packets[space] {
-			if p.active && p.stream_slot == index {
-				return true
+	ack_step()
+	when ODIN_TEST {
+		held := 0
+
+		for space in 0 ..< 3 {
+			for p in m.packets[space] {
+				held += 1 if p.active && p.stream_slot == index else 0
 			}
 		}
+
+		assert(held == int(m.streams[index].packets), "a stream lost count of its packets")
 	}
 
-	return false
+	return m.streams[index].packets > 0
 }
 
 maybe_free_stream :: proc(m: ^Recovery, index: int) {
