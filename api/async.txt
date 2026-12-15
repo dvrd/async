@@ -1435,6 +1435,7 @@ internal	Exchange_Backing.release_frees_storage	field	bool
 internal	Exchange_Chunk_Admission	struct	struct
 internal	Exchange_Chunk_Admission.lease	field	budget.Lease
 internal	Exchange_Chunk_Admission.previous	field	budget.Scope
+internal	Exchange_Notify	type	#type proc(user: rawptr)
 internal	H1_Body_Framing	enum	enum u8
 internal	H1_Body_Framing.None	member	-
 internal	H1_Body_Framing.Length	member	-
@@ -1894,7 +1895,6 @@ internal	H2_Server_Stream.ready_prev	field	^H2_Server_Stream
 internal	H2_Server_Stream.ready_next	field	^H2_Server_Stream
 internal	H2_Server_Stream.due_at	field	int
 internal	H2_Server_Stream.due	field	Deadline
-internal	H2_Server_Stream.drained	field	bool
 internal	H2_Server_Stream.expects_continue	field	bool
 internal	H2_Server_Stream.deferred	field	Deferred
 internal	H2_Server_Stream.deferred_begun	field	bool
@@ -3353,6 +3353,8 @@ internal	exchange_complete	proc	proc(exchange: ^Exchange_Body) -> Error
 internal	exchange_fail	proc	proc(exchange: ^Exchange_Body, reason: Error) -> bool
 internal	exchange_head	proc	proc(exchange: ^Exchange_Body) -> (http.Response_Head, bool)
 internal	exchange_init	proc	proc(exchange: ^Exchange_Body, method: http.Method, config: Exchange_Config = {}, allocator := context.allocator) -> Error
+internal	exchange_notify	proc	proc(exchange: ^Exchange_Body)
+internal	exchange_notify_set	proc	proc(exchange: ^Exchange_Body, notify: Exchange_Notify, user: rawptr)
 internal	exchange_prepare_resources	proc	proc(item: ^Exchange_Body) -> Error
 internal	exchange_release_body	proc	proc(exchange: ^Exchange_Body) -> bool
 internal	exchange_release_storage	proc	proc(exchange: ^Exchange_Body)
@@ -3624,6 +3626,7 @@ internal	h2_response_fields	proc	proc(fields: []hpack.Field, names: []u8, status
 internal	h2_response_head_check	proc	proc(d: ^H2_Driver, head: http.Response_Head, method: string) -> Error
 internal	h2_response_min_rate	proc	proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> Error
 internal	h2_scope_streams	proc	proc(scope: Budget_Scope, limits: Budget_Limits) -> (streams: u64, managed: bool, ok: bool)
+internal	h2_server_answer	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, x: ^Exchange_Body)
 internal	h2_server_any_request	proc	proc(s: ^H2_Server) -> bool
 internal	h2_server_begin	proc	proc(s: ^H2_Server, task: ^Task, stream: ^Stream, config: H2_Server_Config, handler: H2_Handler, user: rawptr) -> Error
 internal	h2_server_body_movable	proc	proc(s: ^H2_Server, chunk: ^owned.Chunk) -> bool
@@ -3641,8 +3644,6 @@ internal	h2_server_continue	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> E
 internal	h2_server_copy_request	proc	proc(st: ^H2_Server_Stream, summary: http2.Header_Summary) -> bool
 internal	h2_server_destroy	proc	proc(s: ^H2_Server)
 internal	h2_server_dirty_remove	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
-internal	h2_server_drained_note	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
-internal	h2_server_drained_poll	proc	proc(s: ^H2_Server)
 internal	h2_server_due_down	proc	proc(s: ^H2_Server, at: int)
 internal	h2_server_due_file	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_due_key	proc	proc(s: ^H2_Server, deadline: Deadline) -> i64
@@ -3652,6 +3653,7 @@ internal	h2_server_due_set	proc	proc(s: ^H2_Server, i: int, st: ^H2_Server_Strea
 internal	h2_server_due_take	proc	proc(s: ^H2_Server)
 internal	h2_server_due_up	proc	proc(s: ^H2_Server, at: int)
 internal	h2_server_event	proc	proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outcome
+internal	h2_server_exchange_moved	proc	proc(user: rawptr)
 internal	h2_server_exchange_ready	proc	proc(st: ^H2_Server_Stream) -> bool
 internal	h2_server_failure	proc	proc(s: ^H2_Server) -> Error
 internal	h2_server_find	proc	proc(s: ^H2_Server, handle: http2.Stream_Handle) -> ^H2_Server_Stream
@@ -3696,6 +3698,7 @@ internal	h2_server_tunnel_changed	proc	proc(owner: rawptr, state: ^H2_Tunnel_Sta
 internal	h2_server_tunnel_closed_step	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_tunnel_reason	proc	proc(st: ^H2_Server_Stream)
 internal	h2_server_tunnels_poll	proc	proc(s: ^H2_Server)
+internal	h2_server_unanswer	proc	proc(st: ^H2_Server_Stream)
 internal	h2_server_unmark	proc	proc(s: ^H2_Server) -> ^H2_Server_Stream
 internal	h2_server_unready	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_unschedule	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)

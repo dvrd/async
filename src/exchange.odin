@@ -80,6 +80,31 @@ Exchange_Body :: struct {
 	_stream:          budget.Lease,
 	_charges:         []budget.Lease,
 	_admission_error: budget.Scope_Error,
+	// Told when the producer gives the consumer something to act on
+	// (exchange_notify_set); nil tells nobody.
+	_notify:          Exchange_Notify,
+	_notify_user:     rawptr,
+}
+
+// Called when an exchange's producer committed its head, submitted a chunk,
+// finished, cancelled or failed it.
+Exchange_Notify :: #type proc(user: rawptr)
+
+// Asks for notify(user) whenever the producer gives the consumer something to
+// act on: exchange_respond, an accepted exchange_submit, exchange_finish,
+// exchange_cancel or exchange_fail. A consumer that serves many exchanges
+// learns which ones moved, wherever the producer ran, instead of looking at
+// every one. The consumer's own calls (release, take, complete) tell nobody.
+// nil stops it; exchange_destroy clears it.
+exchange_notify_set :: proc(exchange: ^Exchange_Body, notify: Exchange_Notify, user: rawptr) {
+	exchange._notify, exchange._notify_user = notify, user
+}
+
+// Tells the consumer (exchange_notify_set) the exchange moved.
+exchange_notify :: proc(exchange: ^Exchange_Body) {
+	if exchange._notify != nil {
+		exchange._notify(exchange._notify_user)
+	}
 }
 
 exchange_init :: proc(
@@ -252,6 +277,7 @@ exchange_respond :: proc(exchange: ^Exchange_Body, head: http.Response_Head) -> 
 	exchange._body_allowed = body_allowed
 	exchange.response_status = head.status
 	exchange.state = .Producing
+	exchange_notify(exchange)
 
 	return {}
 }
@@ -333,6 +359,7 @@ exchange_submit_backing :: proc(
 
 	exchange.produced_bytes += bytes
 	budget.release_scope(&admission.previous)
+	exchange_notify(exchange)
 
 	return .Accepted
 }
@@ -360,6 +387,7 @@ exchange_finish :: proc(exchange: ^Exchange_Body) -> Error {
 	}
 
 	exchange.state = .Finishing
+	exchange_notify(exchange)
 
 	return {}
 }
@@ -500,6 +528,7 @@ exchange_cancel :: proc(exchange: ^Exchange_Body) -> bool {
 
 	exchange.state = .Cancelled
 	exchange_release_storage(exchange)
+	exchange_notify(exchange)
 
 	return true
 }
@@ -512,6 +541,7 @@ exchange_fail :: proc(exchange: ^Exchange_Body, reason: Error) -> bool {
 	exchange.failure = reason
 	exchange.state = .Failed
 	exchange_release_storage(exchange)
+	exchange_notify(exchange)
 
 	return true
 }

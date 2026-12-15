@@ -3179,6 +3179,8 @@ H2_Sched :: struct {
 	names:     []u8,
 	answer:    [4]int,
 	chunk:     int,
+	// The handler leaves the exchange producing: the test ends it.
+	open:      [4]bool,
 	exchanges: [4]^Exchange_Body,
 	ended:     [4]bool,
 	reason:    [4]Error,
@@ -3190,7 +3192,7 @@ h2_sched_handler :: proc(server: ^H2_Server, request: ^H2_Request, user: rawptr)
 	i := int(request.id._handle.stream_id - 1) / 2
 
 	// The handler API wants the connection's task, which this server has
-	// none of: the request's record is set as h2_respond sets it.
+	// none of: the request is answered as h2_respond answers it.
 	st := h2_server_find(server, request.id._handle)
 	if request.closed {
 		f.reason[i] = h2_server_closed(st)
@@ -3210,7 +3212,8 @@ h2_sched_handler :: proc(server: ^H2_Server, request: ^H2_Request, user: rawptr)
 	x := new(Exchange_Body, heap)
 	f.exchanges[i] = x
 	assert(exchange_init(x, .GET, {max_retained_bytes = 1 << 20}, heap) == nil)
-	assert(exchange_respond(x, {status = 200, content_length = i64(f.answer[i] * f.chunk)}) == nil)
+	length := i64(-1) if f.open[i] else i64(f.answer[i] * f.chunk)
+	assert(exchange_respond(x, {status = 200, content_length = length}) == nil)
 	body := make([]u8, f.chunk, heap)
 	defer delete(body, heap)
 	for _ in 0 ..< f.answer[i] {
@@ -3218,9 +3221,10 @@ h2_sched_handler :: proc(server: ^H2_Server, request: ^H2_Request, user: rawptr)
 		assert(made == nil)
 		assert(exchange_submit(x, &chunk) == .Accepted)
 	}
-	assert(exchange_finish(x) == nil)
-	st.exchange = x
-	st.deadline = h2_server_stream_deadline(server, st)
+	if !f.open[i] {
+		assert(exchange_finish(x) == nil)
+	}
+	h2_server_answer(server, st, x)
 	return .Waiting
 }
 
@@ -3601,4 +3605,36 @@ h2_server_refusal_keeps_only_held_back_streams :: proc(t: ^testing.T) {
 		h2_sched_pass(&f)
 	}
 	testing.expectf(t, s._visits - visits <= 4 * 2, "%d visits in 4 passes waiting for the pool", s._visits - visits)
+}
+
+// A response whose handler left its exchange producing and went quiet is
+// off the ready list once its first chunk went out. A chunk and the end fed
+// to that exchange from outside its handler (another stream's handler, a
+// tunnel step) put the request back on the list at once, through the
+// exchange's notify, with no scan of the requests, and the next pass sends
+// them.
+@(test)
+h2_server_exchange_fed_from_outside_its_handler_readies_the_request :: proc(t: ^testing.T) {
+	f: H2_Sched
+	f.answer[0], f.chunk, f.open[0] = 1, 2, true
+	h2_sched_init(&f, 1)
+	defer h2_sched_destroy(&f)
+	s := f.s
+	st := h2_sched_stream(&f, 1)
+	for _ in 0 ..< 3 {
+		h2_sched_pass(&f)
+		h2_pool_drain(&s._driver.engine, &f.peer, 1 << 30)
+	}
+	testing.expect(t, st.head_sent && st.sent == 2 && !st.ready, "the first chunk went out and the request went quiet")
+
+	x := f.exchanges[0]
+	heap := runtime.heap_allocator()
+	body := [3]u8{'a', 'b', 'c'}
+	chunk, made := owned.copy_bounded(body[:], len(body), heap)
+	assert(made == nil)
+	assert(exchange_submit(x, &chunk) == .Accepted)
+	testing.expect(t, st.ready, "the fed exchange did not put the request on the ready list")
+	assert(exchange_finish(x) == nil)
+	h2_sched_pass(&f)
+	testing.expect(t, st.sent == 5 && st.final_sent, "the fed chunk and the end were not sent")
 }

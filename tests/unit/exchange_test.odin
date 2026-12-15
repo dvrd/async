@@ -1155,3 +1155,63 @@ take_body_moves_the_front_chunk_and_return_body_puts_it_back :: proc(t: ^testing
 	owned.destroy(&taken)
 	testing.expect_value(t, a.releases, 1)
 }
+
+exchange_test_note :: proc(user: rawptr) {
+	(cast(^int)user)^ += 1
+}
+
+// The notify hears each move the producer makes (its head, an accepted
+// chunk, its finish, a cancel or a failure) and none of the consumer's own
+// (releasing or taking a chunk, completing). A refused chunk is no move; nil
+// stops it, and exchange_destroy clears it.
+@(test)
+exchange_notify_hears_the_producer :: proc(t: ^testing.T) {
+	heap := rt.heap_allocator()
+	calls := 0
+	x: Exchange_Body
+	testing.expect_value(t, exchange_init(&x, .GET, {}, heap), nil)
+	exchange_notify_set(&x, exchange_test_note, &calls)
+	testing.expect_value(t, exchange_respond(&x, {status = 200, content_length = 4}), nil)
+	testing.expect_value(t, calls, 1)
+	body := [2]u8{'o', 'k'}
+	chunk, made := owned.copy_bounded(body[:], 2, heap)
+	assert(made == nil)
+	testing.expect_value(t, exchange_submit(&x, &chunk), Exchange_Submit_Result.Accepted)
+	testing.expect_value(t, calls, 2)
+	large := [8]u8{}
+	refused, copied := owned.copy_bounded(large[:], len(large), heap)
+	assert(copied == nil)
+	testing.expect_value(t, exchange_submit(&x, &refused), Exchange_Submit_Result.Length_Exceeded)
+	owned.destroy(&refused)
+	testing.expect_value(t, calls, 2)
+	testing.expect(t, exchange_release_body(&x))
+	testing.expect_value(t, calls, 2)
+	chunk, made = owned.copy_bounded(body[:], 2, heap)
+	assert(made == nil)
+	testing.expect_value(t, exchange_submit(&x, &chunk), Exchange_Submit_Result.Accepted)
+	testing.expect_value(t, exchange_finish(&x), nil)
+	testing.expect_value(t, calls, 4)
+	for exchange_release_body(&x) {}
+	testing.expect_value(t, exchange_complete(&x), nil)
+	testing.expect_value(t, calls, 4)
+	exchange_destroy(&x)
+	testing.expect(t, x._notify == nil, "destroy left the notify set")
+
+	for fail in ([]bool{false, true}) {
+		calls = 0
+		y: Exchange_Body
+		testing.expect_value(t, exchange_init(&y, .GET, {}, heap), nil)
+		exchange_notify_set(&y, exchange_test_note, &calls)
+		testing.expect_value(t, exchange_respond(&y, {status = 200, content_length = -1}), nil)
+		if fail {
+			testing.expect(t, exchange_fail(&y, .Capacity))
+		} else {
+			testing.expect(t, exchange_cancel(&y))
+		}
+		testing.expect_value(t, calls, 2)
+		exchange_notify_set(&y, nil, nil)
+		testing.expect(t, !exchange_cancel(&y))
+		testing.expect_value(t, calls, 2)
+		exchange_destroy(&y)
+	}
+}
