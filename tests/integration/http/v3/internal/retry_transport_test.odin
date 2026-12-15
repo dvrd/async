@@ -840,9 +840,11 @@ Flight_Relay :: struct {
 	socket:         net.UDP_Socket,
 	server, client: net.Endpoint,
 	stop, cut:      bool,
+	// When the server last sent; whether it sent again after half a second
+	// of silence, after the cut.
+	last_at:        time.Tick,
+	resent:         bool,
 	cut_at:         time.Tick,
-	// The latest server datagram after the cut, from the cut.
-	resent_after:   time.Duration,
 }
 
 flight_relay_run :: proc(r: ^Flight_Relay) {
@@ -860,12 +862,17 @@ flight_relay_run :: proc(r: ^Flight_Relay) {
 			if !r.cut {
 				if de == .None && view.kind != .Retry {
 					r.cut_at = time.tick_now()
+					r.last_at = r.cut_at
 					sync.atomic_store(&r.cut, true)
 				}
 
 				_, _ = net.send_udp(r.socket, buf[:n], r.client)
 			} else {
-				sync.atomic_store(&r.resent_after, time.tick_since(r.cut_at))
+				if time.tick_since(r.last_at) >= 500 * time.Millisecond {
+					sync.atomic_store(&r.resent, true)
+				}
+
+				r.last_at = time.tick_now()
 			}
 		} else if !r.cut {
 			r.client = from
@@ -876,8 +883,9 @@ flight_relay_run :: proc(r: ^Flight_Relay) {
 
 // A handshake whose address a Retry proved sends its flight again when its
 // client says nothing (live_send's flight_pto, 1 s at first), though the
-// listener passes it by: the resend is one of its due times. Without it the
-// handshake waited for its idle timer.
+// listener passes it by: the resend is one of its due times, and the server
+// is heard again after its flight and a silence. Without it the handshake
+// waited for its idle timer, and the server stayed silent.
 @(test)
 h3_passed_over_handshake_resends_its_flight :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -952,6 +960,5 @@ h3_passed_over_handshake_resends_its_flight :: proc(t: ^testing.T) {
 		}
 	}
 
-	resent := sync.atomic_load(&relay.resent_after)
-	testing.expectf(t, resent >= 900 * time.Millisecond, "the last datagram after the cut came %v after it", resent)
+	testing.expect(t, sync.atomic_load(&relay.resent), "the server sent again after half a second of silence")
 }
