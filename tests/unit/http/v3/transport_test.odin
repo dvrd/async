@@ -643,10 +643,10 @@ live_duration_tick_drains_an_old_connection :: proc(t: ^testing.T) {
 	defer free(s)
 	s.adopted = true
 	s.config.max_connection_duration = 50 * time.Millisecond
-	s.admitted_at = time.now()
+	s.admitted_us = transport_now_us()
 	live_duration_tick(s)
 	testing.expect(t, !s.duration_closing && !s.draining, "a young connection keeps taking requests")
-	s.admitted_at = time.time_add(time.now(), -time.Second)
+	s.admitted_us = transport_now_us() - 1_000_000
 	s.adopted = false
 	live_duration_tick(s)
 	testing.expect(t, !s.duration_closing, "not before the connection is adopted")

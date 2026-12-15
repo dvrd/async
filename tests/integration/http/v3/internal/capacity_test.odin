@@ -977,3 +977,109 @@ h3_turn_does_not_walk_the_table :: proc(t: ^testing.T) {
 	// neither the idle connections nor the handshakes under way.
 	testing.expectf(t, serviced <= IDLE_TEST_CONNECTIONS / 2, "a turn serviced %d connections", serviced)
 }
+
+// A request's deadline wakes the listener at the same time whatever the
+// wall clock does: a step of the wall clock (NTP, a resumed VM) does not
+// move it. Before, the deadline was a wall-clock time converted to the
+// monotonic clock at each reading, and an hour's step moved it an hour.
+@(test)
+h3_request_deadline_survives_a_wall_clock_step :: proc(t: ^testing.T) {
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	server := new(Scale_Server)
+	defer free(server)
+	called: int
+	server.listener.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = store,
+		request_timeout      = 5 * time.Second,
+		on_request           = proc(user: rawptr, _: ^Server_Request, _: ^Server_Response) -> Response_Status {
+			sync.atomic_add(cast(^int)user, 1)
+			return .Pending
+		},
+		on_request_user      = &called,
+	}
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	worker := thread.create_and_start_with_poly_data(server, scale_server_worker)
+	defer thread.destroy(worker)
+	worker_stopped := false
+	defer if !worker_stopped {
+		sync.atomic_store(&server.stop, true)
+		thread.join(worker)
+	}
+
+	roots: tls.Cert_Pool
+	if added, roots_error := tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	defer tls.cert_pool_destroy(&roots)
+	// The handler never answers: the exchange, on a thread of its own,
+	// waits while the server is read, then gives up.
+	Deadline_Exchange :: struct {
+		port:  int,
+		roots: []^x509.Certificate,
+	}
+	exchange := Deadline_Exchange{port = port, roots = roots.roots[:roots.count]}
+	client := thread.create_and_start_with_poly_data(&exchange, proc(e: ^Deadline_Exchange) {
+		pool := new(Pool)
+		defer free(pool)
+		defer pool_close(pool)
+		_ = pool_exchange_request(
+			pool,
+			{net.IP4_Loopback, e.port},
+			"synthetic.invalid",
+			{method = "GET", target = "/", authority = "synthetic.invalid"},
+			e.roots,
+			time.time_add(time.now(), 3 * time.Second),
+		)
+	})
+	defer thread.destroy(client)
+	defer thread.join(client)
+	until := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT)
+
+	for sync.atomic_load(&called) == 0 && time.tick_diff(time.tick_now(), until) > 0 {
+		time.sleep(time.Millisecond)
+	}
+
+	testing.expect(t, sync.atomic_load(&called) > 0, "the handler holds the request")
+	sync.atomic_store(&server.stop, true)
+	thread.join(worker)
+	worker_stopped = true
+
+	held: ^Live
+
+	for c in server.listener.peers {
+		p := live_of(c)
+
+		if p == nil || !p.adopted {
+			continue
+		}
+
+		for &slot in p.in_streams {
+			if slot.used && slot.id & 3 == 0 && slot.dispatched && !slot.ready && !slot.released {
+				held = p
+			}
+		}
+	}
+
+	if !testing.expect(t, held != nil, "a connection holds the request") {
+		return
+	}
+
+	// Read on this thread: once at the wall clock's time, once with the
+	// wall clock an hour on and the monotonic clock where it was.
+	tick := quic.turn_clock_tick()
+	wall := quic.turn_clock_wall()
+	outer_tick, outer_wall := quic.turn_begin()
+	defer quic.turn_end(outer_tick, outer_wall)
+	quic.turn_end(tick, wall)
+	now := transport_now_us()
+	before := live_held_due(held, now)
+	quic.turn_end(tick, time.time_add(wall, time.Hour))
+	after := live_held_due(held, now)
+	quic.turn_end(tick, wall)
+	testing.expect_value(t, after, before)
+}

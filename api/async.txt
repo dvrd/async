@@ -2175,7 +2175,7 @@ internal	H3_Connect_Stream.reset_code	field	Maybe(u64)
 internal	H3_Connect_Stream.peer_known	field	bool
 internal	H3_Connect_Stream.frame_remaining	field	u64
 internal	H3_Connect_Stream.frame_type	field	u64
-internal	H3_Connect_Stream.closing_deadline	field	time.Time
+internal	H3_Connect_Stream.closing_us	field	i64
 internal	H3_DEFAULT_CONNECTIONS	alias	http3.LISTENER_CONNECTIONS
 internal	H3_DEFAULT_CONNECTIONS	target	untyped integer
 internal	H3_DEFAULT_INFORMATIONAL	alias	http3.MAX_INFORMATIONAL

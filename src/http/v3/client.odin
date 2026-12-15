@@ -4314,7 +4314,9 @@ Connect_Stream :: struct {
 	// The peer opened this stream or has sent on it.
 	peer_known:                                                   bool,
 	frame_remaining, frame_type:                                  u64,
-	closing_deadline:                                             time.Time,
+	// When a tunnel whose handler is done is closed, on the monotonic clock
+	// of transport_now_us; zero while none is set.
+	closing_us:                                                   i64,
 }
 
 connect_read :: proc(s: ^Connect_Stream, dst: []u8) -> (int, Connect_IO_Status) {
@@ -4568,7 +4570,7 @@ extended_server_step :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 					duration = 30 * time.Second
 				}
 
-				endpoint.closing_deadline = time.time_add(async.clock_wall(), duration)
+				endpoint.closing_us = transport_now_us() + duration_us(duration)
 			}
 		case .Failed:
 			// The handler is done with the tunnel: release does not resume it.
@@ -4594,8 +4596,8 @@ extended_server_step :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 		slot.sent = true
 		live_release(s, slot, .Completed)
 	} else if endpoint.app_done &&
-	   endpoint.closing_deadline != (time.Time{}) &&
-	   time.diff(async.clock_wall(), endpoint.closing_deadline) <= 0 {
+	   endpoint.closing_us != 0 &&
+	   transport_now_us() >= endpoint.closing_us {
 		connect_reset(endpoint)
 		live_release(s, slot, .Deadline)
 	}

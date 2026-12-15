@@ -992,6 +992,7 @@ qpack_cancel_feedback_backpressure_releases_application_and_preserves_other_requ
 		opened = true,
 		dispatched = true,
 		request = {id = 4, method = "GET", target = "/unrelated", deadline = time.time_add(time.now(), time.Second)},
+		deadline_us = transport_now_us() + duration_us(time.Second),
 	}
 
 	testing.expect(t, live_prepare_response(server, unrelated))
@@ -1138,6 +1139,7 @@ h3_phase_partial_receive_is_released_without_dispatch :: proc(t: ^testing.T) {
 	slot := live_in_stream(s, 0)
 	slot.opened = true
 	slot.request.deadline = time.time_add(time.now(), -time.Second)
+	slot.deadline_us = transport_now_us() + duration_us(-time.Second)
 	slot.phase = .Header
 	slot.phase_until = 10
 	assert(request_phase_tick_at(s, 10))
@@ -1156,6 +1158,7 @@ h3_phase_ready_blocked_response_releases_without_connection_close :: proc(t: ^te
 	slot.dispatched = true
 	slot.ready = true
 	slot.request.deadline = time.time_add(time.now(), -time.Second)
+	slot.deadline_us = transport_now_us() + duration_us(-time.Second)
 	slot.phase = .Response
 	slot.phase_until = 10
 	assert(request_phase_tick_at(s, 10))
@@ -1447,9 +1450,11 @@ h3_phase_disabled_resets_only_the_pending_request_at_its_deadline :: proc(t: ^te
 	late := live_in_stream(s, 0)
 	late.dispatched = true
 	late.request.deadline = time.time_add(time.now(), -time.Second)
+	late.deadline_us = transport_now_us() + duration_us(-time.Second)
 	other := live_in_stream(s, 4)
 	other.dispatched = true
 	other.request.deadline = time.time_add(time.now(), time.Hour)
+	other.deadline_us = transport_now_us() + duration_us(time.Hour)
 	testing.expect(t, live_prepare_response(s, late), "the connection goes on")
 	testing.expect(t, late.released && late.discard, "the late request is released")
 	testing.expect(t, !s.timeout_closing && !s.draining && !s.dead, "no connection close")
@@ -1780,6 +1785,7 @@ h3_phase_explicit_response_budget_is_finite_total_and_invalid_releases_once :: p
 	legacy.dispatched = true
 	legacy.request.id = 16
 	legacy.request.deadline = time.time_add(time.now(), 30 * time.Second)
+	legacy.deadline_us = transport_now_us() + duration_us(30 * time.Second)
 	assert(live_prepare_response(s, legacy))
 	assert(request_phase_tick_at(s, max(i64)))
 	testing.expect(t, !legacy.released && legacy.phase == .None)
@@ -1827,6 +1833,7 @@ producer_failure_case :: proc(t: ^testing.T, phases: bool) {
 	healthy.phase = .Handler
 	healthy.phase_until = transport_now() + 10000
 	healthy.request.deadline = time.time_add(time.now(), 10 * time.Second)
+	healthy.deadline_us = transport_now_us() + duration_us(10 * time.Second)
 	assert(live_prepare_response(s, healthy))
 	testing.expect(t, healthy.ready && !healthy.released)
 	live_release(s, failed, .Connection)
@@ -1877,6 +1884,7 @@ handler_failure_case :: proc(t: ^testing.T, phases: bool) {
 	failed.phase = .Handler
 	failed.phase_until = transport_now() + 10000
 	failed.request.deadline = time.time_add(time.now(), 10 * time.Second)
+	failed.deadline_us = transport_now_us() + duration_us(10 * time.Second)
 	defer live_release(s, failed, .Connection)
 	alive := live_prepare_response(s, failed)
 	testing.expect(
@@ -1894,6 +1902,7 @@ handler_failure_case :: proc(t: ^testing.T, phases: bool) {
 	healthy.phase = .Handler
 	healthy.phase_until = transport_now() + 10000
 	healthy.request.deadline = time.time_add(time.now(), 10 * time.Second)
+	healthy.deadline_us = transport_now_us() + duration_us(10 * time.Second)
 	assert(live_prepare_response(s, healthy))
 	testing.expect(t, healthy.ready && !s.dead)
 	live_release(s, failed, .Connection)
@@ -2010,6 +2019,7 @@ h3_invalid_response_fails_only_its_stream :: proc(t: ^testing.T) {
 		slot.dispatched = true
 		slot.request.id = id
 		slot.request.deadline = time.time_add(time.now(), 30 * time.Second)
+		slot.deadline_us = transport_now_us() + duration_us(30 * time.Second)
 		testing.expectf(t, live_prepare_response(s, slot), "stream %d ended the connection", id)
 
 		if id == 24 {
@@ -2038,11 +2048,13 @@ h3_unfinished_request_is_cancelled_at_its_deadline :: proc(t: ^testing.T) {
 	stalled := live_in_stream(s, 0)
 	stalled.opened = true
 	stalled.request.deadline = time.time_add(now, -time.Second)
+	stalled.deadline_us = transport_now_us() + duration_us(-time.Second)
 	append(&stalled.request_body, 1, 2, 3)
 
 	waiting := live_in_stream(s, 4)
 	waiting.opened = true
 	waiting.request.deadline = time.time_add(now, 30 * time.Second)
+	waiting.deadline_us = transport_now_us() + duration_us(30 * time.Second)
 
 	// Never a request stream: a unidirectional stream carries no deadline.
 	control := live_in_stream(s, 2)
@@ -2066,6 +2078,7 @@ h3_unfinished_request_is_cancelled_at_its_deadline :: proc(t: ^testing.T) {
 	slot := live_in_stream(phased, 0)
 	slot.opened = true
 	slot.request.deadline = time.time_add(now, -time.Second)
+	slot.deadline_us = transport_now_us() + duration_us(-time.Second)
 	testing.expect(t, live_prepare_response(phased, slot) && !slot.released)
 }
 
@@ -2310,6 +2323,7 @@ w4_release_without_on_request :: proc(t: ^testing.T) {
 	a.request.method = "GET"
 	a.request.target = "/a"
 	a.request.deadline = time.time_add(time.now(), time.Second)
+	a.deadline_us = transport_now_us() + duration_us(time.Second)
 	live_send_application(s)
 	testing.expect_value(t, probe.calls[0], 1)
 	b := live_in_stream(s, 4)
@@ -2322,7 +2336,9 @@ w4_release_without_on_request :: proc(t: ^testing.T) {
 	b.request.method = "GET"
 	b.request.target = "/b"
 	b.request.deadline = time.time_add(time.now(), 30 * time.Second)
+	b.deadline_us = transport_now_us() + duration_us(30 * time.Second)
 	a.request.deadline = time.time_add(time.now(), -time.Second)
+	a.deadline_us = transport_now_us() + duration_us(-time.Second)
 	live_send_application(s)
 	live_close(s)
 	testing.expect_value(t, probe.releases[0], 1)

@@ -1721,11 +1721,9 @@ live_duration_tick :: proc(s: ^Live) {
 	if !s.adopted { return }
 	if s.dead { return }
 	if s.config.max_connection_duration <= 0 { return }
-	if s.admitted_at == (time.Time{}) { return }
+	if s.admitted_us == 0 { return }
 
-	lived := time.diff(s.admitted_at, quic.turn_clock_wall())
-
-	if lived < s.config.max_connection_duration {
+	if transport_now_us() < s.admitted_us + duration_us(s.config.max_connection_duration) {
 		return
 	}
 

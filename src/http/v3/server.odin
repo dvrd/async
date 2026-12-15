@@ -81,6 +81,10 @@ Live_Slot_Entry :: struct {
 }
 
 In_Stream :: struct {
+	// The request's deadline (request.deadline, the handler's view of it) on
+	// the monotonic clock of transport_now_us, which the passes and the due
+	// times read: a step of the wall clock does not move it.
+	deadline_us:                                    i64,
 	phase:                                          Request_Phase,
 	phase_until, handler_until:                     i64,
 	frame_kind, frame_remaining:                    u64,
@@ -624,6 +628,10 @@ Live :: struct {
 	// is in the set.
 	server:                                                    ^Server,
 	due_at:                                                    int,
+	// When the listener admitted it (Server_Conn.admitted_at) on the
+	// monotonic clock of transport_now_us, which max_connection_duration
+	// counts from; zero for a connection no listener admitted.
+	admitted_us:                                               i64,
 	// The glitch budget (unproductive_frames): tokens left, when it was last
 	// refilled (transport_now), and whether it was filled.
 	unproductive_left:                                         int,
@@ -3684,6 +3692,7 @@ server_accept :: proc(
 
 server_bound :: proc(conn: ^quic.Server_Conn) {
 	p := live_of(conn)
+	p.admitted_us = transport_now_us()
 	handshake_ecn_init(&p.handshake_ecn, p.config.ecn, p.ecn_capable)
 
 	if s := p.server; s != nil && s.by_serial != nil {
@@ -4002,15 +4011,6 @@ live_due :: proc(p: ^Live, now: i64, wall: time.Time) -> i64 {
 		}
 	}
 
-	note_time :: proc(earliest: ^i64, now: i64, wall, at: time.Time) {
-		if at == (time.Time{}) {
-			return
-		}
-
-		left := duration_us(time.diff(wall, at))
-		note(earliest, now + left)
-	}
-
 	// Its transport ended at its idle timeout while its timers were read:
 	// the next pass retires it.
 	if p.transport.idle_expired {
@@ -4093,13 +4093,8 @@ live_due :: proc(p: ^Live, now: i64, wall: time.Time) -> i64 {
 	if p.adopted &&
 	   !p.duration_closing &&
 	   p.config.max_connection_duration > 0 &&
-	   p.admitted_at != (time.Time{}) {
-		note_time(
-			&earliest,
-			now,
-			wall,
-			time.time_add(p.admitted_at, p.config.max_connection_duration),
-		)
+	   p.admitted_us != 0 {
+		note(&earliest, p.admitted_us + duration_us(p.config.max_connection_duration))
 	}
 
 	for &slot in p.in_streams {
@@ -4113,11 +4108,11 @@ live_due :: proc(p: ^Live, now: i64, wall: time.Time) -> i64 {
 			}
 
 		} else if live_deadline_bounds(&slot) {
-			note_time(&earliest, now, wall, slot.request.deadline)
+			note(&earliest, slot.deadline_us)
 		}
 
-		if slot.connect != nil {
-			note_time(&earliest, now, wall, slot.connect.closing_deadline)
+		if slot.connect != nil && slot.connect.closing_us != 0 {
+			note(&earliest, slot.connect.closing_us)
 		}
 	}
 
@@ -4319,12 +4314,9 @@ server_ready_check :: proc(s: ^Server, now: i64) {
 		assert(live_service_skips(p, now), "a connection with due work is out of the ready set")
 		assert(p.due_at != 0, "a connection out of the ready set has no due entry")
 		// Its due time is no later than any of its timers, each read again:
-		// a timer its recorded time left out would never wake it. A
-		// wall-clock deadline read again may come a few microseconds earlier
-		// (it is converted through a tick and a wall clock read apart); a
-		// millisecond, the timers' grain, covers that.
+		// a timer its recorded time left out would never wake it.
 		due := live_due(p, now, quic.turn_clock_wall())
-		assert(p.next_due_us <= due + 1000, "a timer comes before its due time")
+		assert(p.next_due_us <= due, "a timer comes before its due time")
 		// It waits filed as what it is: an idle connection where eviction
 		// looks for one, a busy one where it does not.
 		filed := s.ln.slots[i].class
@@ -4459,11 +4451,8 @@ live_next_due :: proc(p: ^Live, now: i64) -> i64 {
 		due = min(due, transport_us(quiet_until))
 	}
 
-	if !p.duration_closing &&
-	   p.config.max_connection_duration > 0 &&
-	   p.admitted_at != (time.Time{}) {
-		left := p.config.max_connection_duration - time.diff(p.admitted_at, quic.turn_clock_wall())
-		due = min(due, now + duration_us(left))
+	if !p.duration_closing && p.config.max_connection_duration > 0 && p.admitted_us != 0 {
+		due = min(due, p.admitted_us + duration_us(p.config.max_connection_duration))
 	}
 
 	if p.config.request_phases.enabled {
@@ -4500,18 +4489,12 @@ live_deadline_bounds :: proc(slot: ^In_Stream) -> bool {
 // http.RATE_TICK), the request deadline of a request without phases that the
 // peer has not finished or its handler has not answered
 // (live_prepare_response), and the closing deadline of a tunnel whose handler
-// is done (extended_server_step). A wall-clock deadline is rounded up to the
-// microsecond, never early. The tick falls on the next whole
+// is done (extended_server_step), all on the monotonic clock. The tick falls on the next whole
 // LISTENER_MAX_WAIT of transport_now_us, so every held connection is due at
 // the same wake of the listener, not each at its own.
 live_held_due :: proc(p: ^Live, now: i64) -> i64 {
 	tick := i64(LISTENER_MAX_WAIT / time.Microsecond)
 	due := (now / tick + 1) * tick
-	wall := quic.turn_clock_wall()
-
-	at :: proc(now: i64, wall, deadline: time.Time) -> i64 {
-		return now + duration_us(time.diff(wall, deadline))
-	}
 
 	for &slot in p.in_streams {
 		if !slot.used { continue }
@@ -4519,12 +4502,12 @@ live_held_due :: proc(p: ^Live, now: i64) -> i64 {
 		if slot.cancel_pending { continue }
 
 		if !p.config.request_phases.enabled && live_deadline_bounds(&slot) {
-			due = min(due, at(now, wall, slot.request.deadline))
+			due = min(due, slot.deadline_us)
 		}
 
 		if endpoint := slot.connect;
-		   endpoint != nil && endpoint.app_done && endpoint.closing_deadline != (time.Time{}) {
-			due = min(due, at(now, wall, endpoint.closing_deadline))
+		   endpoint != nil && endpoint.app_done && endpoint.closing_us != 0 {
+			due = min(due, endpoint.closing_us)
 		}
 	}
 

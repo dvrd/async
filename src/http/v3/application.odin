@@ -779,6 +779,7 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 		}
 
 		slot.request.deadline = time.time_add(quic.turn_clock_wall(), duration)
+		slot.deadline_us = transport_now_us() + duration_us(duration)
 		request_phase_handler_start(s, slot, duration, transport_now())
 	}
 
@@ -1135,6 +1136,7 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 			}
 
 			slot.request.deadline = time.time_add(quic.turn_clock_wall(), duration)
+			slot.deadline_us = transport_now_us() + duration_us(duration)
 			request_phase_handler_start(s, slot, duration, transport_now())
 			slot.phase = .Handler
 			slot.phase_until = slot.handler_until
@@ -1246,7 +1248,7 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	   !slot.released &&
 	   !slot.cancel_pending &&
 	   !slot.discard &&
-	   time.diff(quic.turn_clock_wall(), slot.request.deadline) <= 0 {
+	   transport_now_us() >= slot.deadline_us {
 		if !live_stream_reset(s, slot, .H3_Request_Cancelled) {
 			return false
 		}
@@ -1266,7 +1268,7 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	if slot.refused == 0 &&
 	   !s.config.request_phases.enabled &&
 	   !slot.extended &&
-	   time.diff(quic.turn_clock_wall(), slot.request.deadline) <= 0 {
+	   transport_now_us() >= slot.deadline_us {
 		if !live_stream_reset(s, slot, .H3_Request_Cancelled) {
 			return false
 		}

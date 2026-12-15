@@ -66,6 +66,7 @@ round_test_nonselected :: proc(t: ^testing.T, queued: int, admission: bool, faul
 	_ = live_in_stream(peer, 0)
 	peer.in_streams[0].dispatched = true
 	peer.in_streams[0].request.deadline = time.time_add(time.now(), 5 * time.Second)
+	peer.in_streams[0].deadline_us = transport_now_us() + duration_us(5 * time.Second)
 	peer.on_request_user = &probe
 	peer.on_request = proc(data: rawptr, _: ^Server_Request, _: ^Server_Response) -> Response_Status {
 		probe := cast(^Round_Probe)data
@@ -244,6 +245,7 @@ h3_server_serves_an_established_peer_after_its_datagrams :: proc(t: ^testing.T) 
 	_ = live_in_stream(peer, 0)
 	peer.in_streams[0].dispatched = true
 	peer.in_streams[0].request.deadline = time.time_add(time.now(), 5 * time.Second)
+	peer.in_streams[0].deadline_us = transport_now_us() + duration_us(5 * time.Second)
 	peer.on_request_user = &probe
 	peer.on_request = proc(data: rawptr, _: ^Server_Request, _: ^Server_Response) -> Response_Status {
 		probe := cast(^Round_Batch_Probe)data

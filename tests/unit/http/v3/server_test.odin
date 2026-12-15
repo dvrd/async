@@ -844,7 +844,7 @@ h3_live_next_due_is_the_earliest_timer :: proc(t: ^testing.T) {
 	s.config.request_idle_timeout = -1
 
 	s.config.max_connection_duration = 40 * time.Millisecond
-	s.admitted_at = time.now()
+	s.admitted_us = now
 	due := live_next_due(s, now)
 	testing.expectf(t, due > now && due <= now + 40 * U, "the duration limit: %d after now", due - now)
 	s.duration_closing = true
@@ -990,6 +990,7 @@ held_live_open :: proc(t: ^testing.T, s: ^Server, ts: ^Test_Server) -> (^Live, ^
 	slot := live_in_stream(p, 0)
 	slot.opened = true
 	slot.request.deadline = time.time_add(time.now(), time.Hour)
+	slot.deadline_us = transport_now_us() + duration_us(time.Hour)
 	ts.peers[0] = &p.conn
 
 	return p, pair
@@ -1088,7 +1089,7 @@ h3_live_held_due_counts_every_held_timer :: proc(t: ^testing.T) {
 
 	slot := live_in_stream(p, 0)
 	slot.opened = true
-	slot.request.deadline = time.time_add(time.now(), 300 * time.Millisecond)
+	slot.deadline_us = now + 300_000
 	testing.expectf(t, live_held_due(p, now) <= now + 300_000, "a request not finished: %d", live_held_due(p, now) - now)
 	slot.discard = true
 	testing.expect_value(t, live_held_due(p, now), tick)
@@ -1106,7 +1107,7 @@ h3_live_held_due_counts_every_held_timer :: proc(t: ^testing.T) {
 	testing.expect_value(t, live_held_due(p, now), tick)
 	slot.cancel_pending = false
 
-	slot.request.deadline = time.time_add(time.now(), -time.Second)
+	slot.deadline_us = now - 1_000_000
 	testing.expectf(t, live_held_due(p, now) <= now - 999_000, "a passed deadline keeps its time: %d", live_held_due(p, now) - now)
 	p.config.request_phases.enabled = true
 	testing.expect_value(t, live_held_due(p, now), tick)
@@ -1120,7 +1121,7 @@ h3_live_held_due_counts_every_held_timer :: proc(t: ^testing.T) {
 	tunnel.dispatched = true
 	tunnel.ready = true
 	tunnel.connect = new(Connect_Stream)
-	tunnel.connect.closing_deadline = time.time_add(time.now(), 300 * time.Millisecond)
+	tunnel.connect.closing_us = now + 300_000
 	testing.expect_value(t, live_held_due(p, now), tick)
 	tunnel.connect.app_done = true
 	testing.expect(t, live_held_due(p, now) <= now + 300_000, "a done tunnel closing")
@@ -1385,11 +1386,12 @@ h3_listener_wakes_a_paced_connection_within_the_millisecond :: proc(t: ^testing.
 	testing.expectf(t, sent >= 12, "sent %d datagrams in 1 ms, want 12", sent)
 }
 
-// A wall-clock deadline 300 ms and 500 ns away is due at 300.001 ms, never at
-// 300 ms: live_held_due, live_next_due's duration limit and listener_next_wait
-// round it up to the microsecond.
+// A deadline 300 ms and 500 ns away is due at 300.001 ms, never at 300 ms: a
+// request's deadline and the duration limit are rounded up to the
+// microsecond when they are set (duration_us), and live_held_due,
+// live_next_due and listener_next_wait report them so.
 @(test)
-h3_wall_clock_deadlines_are_rounded_up_to_the_microsecond :: proc(t: ^testing.T) {
+h3_deadlines_are_rounded_up_to_the_microsecond :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
 	outer_tick, outer_wall := quic.turn_begin()
 	defer quic.turn_end(outer_tick, outer_wall)
@@ -1418,7 +1420,7 @@ h3_wall_clock_deadlines_are_rounded_up_to_the_microsecond :: proc(t: ^testing.T)
 
 	slot := live_in_stream(p, 0)
 	slot.opened = true
-	slot.request.deadline = time.time_add(wall, away)
+	slot.deadline_us = now + duration_us(away)
 	testing.expect_value(t, live_held_due(p, now), now + 300_001)
 
 	ts.peers[0] = &p.conn
@@ -1429,16 +1431,16 @@ h3_wall_clock_deadlines_are_rounded_up_to_the_microsecond :: proc(t: ^testing.T)
 	live_release(p, slot, .Completed)
 
 	p.config.max_connection_duration = away
-	p.admitted_at = wall
+	p.admitted_us = now
 	testing.expect_value(t, live_next_due(p, now), now + 300_001)
 }
 
-// A wall-clock deadline already passed is due at its own time, not at the
-// moment it is asked about: asked again a millisecond later, the listener
+// A deadline already passed is due at its own time, not at the moment it is
+// asked about: asked again a millisecond later, the listener
 // reports the same due time, so h3_server_resume sees a timer left due rather
 // than one that moves on each resume.
 @(test)
-h3_passed_wall_clock_deadline_keeps_its_due_time :: proc(t: ^testing.T) {
+h3_passed_deadline_keeps_its_due_time :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
 	outer_tick, outer_wall := quic.turn_begin()
 	defer quic.turn_end(outer_tick, outer_wall)
@@ -1466,7 +1468,7 @@ h3_passed_wall_clock_deadline_keeps_its_due_time :: proc(t: ^testing.T) {
 	p.transport.phase = .Established
 	slot := live_in_stream(p, 0)
 	slot.opened = true
-	slot.request.deadline = time.time_add(wall, -300 * time.Millisecond)
+	slot.deadline_us = now - 300_000
 	testing.expect_value(t, live_held_due(p, now), now - 300_000)
 
 	ts.peers[0] = &p.conn
