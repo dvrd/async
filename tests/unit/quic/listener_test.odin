@@ -1020,3 +1020,35 @@ listener_index_follows_the_transports_ids :: proc(t: ^testing.T) {
 	listener_slot_leave(&s, i)
 	testing.expect_value(t, index_count(&s.index), 0)
 }
+
+// A connection id the allocator kept out of the index is tried again at the
+// listener's next step, though no datagram or pass reaches its connection:
+// while one is missing no stateless reset goes out, so the listener does
+// not wait for that connection's next update. Before, it did.
+@(test)
+listener_step_indexes_missing_ids_again :: proc(t: ^testing.T) {
+	s: Listener
+	{
+		context.allocator = mem.Allocator{ table_gate, nil }
+		listener_table_init(&s)
+	}
+	defer listener_table_destroy(&s)
+	s.have_socket = true
+	s.hooks.receive = proc(socket: net.UDP_Socket, batch: []Received_Datagram) -> (int, net.UDP_Recv_Error) {
+		return 0, .Would_Block
+	}
+	conn: Server_Conn
+	copy(conn.scid[:], "peer-a-scid-0001")
+	at := listener_slot_take(&s)
+	table_refuse = true
+	listener_slot_fill(&s, at, &conn)
+	_, _, _ = listener_step_once(&s, true)
+	testing.expect_value(t, s.unindexed, 1)
+	table_refuse = false
+	_, _, _ = listener_step_once(&s, true)
+	testing.expect_value(t, s.unindexed, 0)
+	testing.expect_value(t, s.retry_count, 0)
+	index, owned := listener_route(&s, conn.scid[:], .Handshake, {})
+	testing.expect(t, owned && index == at)
+	listener_slot_leave(&s, at)
+}

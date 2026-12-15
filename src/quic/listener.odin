@@ -124,6 +124,10 @@ Listener_Address :: struct {
 	unvalidated: Slot_List,
 }
 
+// The connections whose missing ids a listener tries to index again at
+// every step (Listener.retry_slots).
+LISTENER_RETRY_SLOTS :: 16
+
 // Datagrams one turn reads before it services senders and yields.
 LISTENER_RECEIVE_STEPS :: 32
 // How long a handshake with a proven address must have been quiet before a
@@ -288,6 +292,11 @@ Listener :: struct {
 	// Connection ids of connections here that the index lacks because the
 	// allocator refused it room (listener_index_sync).
 	unindexed:             int,
+	// Slots of connections with such ids, tried again at every step
+	// (listener_index_retry) so that resets come back soon; past
+	// LISTENER_RETRY_SLOTS a connection is tried at its own updates.
+	retry_slots:           [LISTENER_RETRY_SLOTS]i32,
+	retry_count:           int,
 	// The connections at each address (by mark), and the lock other
 	// listeners of the port take to read it (hooks.address_count).
 	addresses:             map[u32]Listener_Address,
@@ -517,6 +526,8 @@ listener_index_sync :: proc(s: ^Listener, i: int) {
 		listener_index_record(s, i, now[:n])
 	}
 
+	lacking := p.keys_unrecorded > 0
+
 	for id := p.keys; id != 0; id = index_record(&s.index, id).next {
 		r := index_record(&s.index, id)
 
@@ -526,10 +537,48 @@ listener_index_sync :: proc(s: ^Listener, i: int) {
 
 		error := index_enter(&s.index, id)
 		missing := r.kind == .Connection_Id && error == .Out_Of_Memory
+		lacking ||= missing
 
 		if missing != r.missing {
 			s.unindexed += 1 if missing else -1
 			r.missing = missing
+		}
+	}
+
+	listener_retry_note(s, i, lacking)
+}
+
+// Keeps slot i in the listener's retry list while its connection lacks a
+// connection id in the index, and out of it otherwise. A full list leaves
+// the connection to its own updates.
+listener_retry_note :: proc(s: ^Listener, i: int, lacking: bool) {
+	for k in 0 ..< s.retry_count {
+		if int(s.retry_slots[k]) != i {
+			continue
+		}
+
+		if !lacking {
+			s.retry_count -= 1
+			s.retry_slots[k] = s.retry_slots[s.retry_count]
+		}
+
+		return
+	}
+
+	if lacking && s.retry_count < len(s.retry_slots) {
+		s.retry_slots[s.retry_count] = i32(i)
+		s.retry_count += 1
+	}
+}
+
+// Tries again to index the connection ids the allocator kept out of the
+// index, for the connections in the retry list: while any is missing no
+// stateless reset is sent (listener_reset_reply), so they come back at the
+// next step rather than at their connections' next updates.
+listener_index_retry :: proc(s: ^Listener) {
+	for k := s.retry_count - 1; k >= 0; k -= 1 {
+		if k < s.retry_count {
+			listener_index_sync(s, int(s.retry_slots[k]))
 		}
 	}
 }
@@ -1052,6 +1101,7 @@ listener_table_init :: proc(s: ^Listener) {
 	index_init(&s.index, s.allocator)
 	s.occupied = 0
 	s.unindexed = 0
+	s.retry_count = 0
 	s.admission_order = { head = -1, tail = -1 }
 
 	for &l in s.lists {
@@ -1070,6 +1120,7 @@ listener_table_destroy :: proc(s: ^Listener) {
 	index_destroy(&s.index)
 	s.occupied = 0
 	s.unindexed = 0
+	s.retry_count = 0
 	s.admission_order = { head = -1, tail = -1 }
 
 	for &l in s.lists {
@@ -1122,6 +1173,7 @@ listener_slot_leave :: proc(s: ^Listener, i: int) {
 	}
 
 	listener_index_forget(s, i)
+	listener_retry_note(s, i, false)
 
 	if s.slots[i].class == .Unvalidated {
 		list_unlink(s, &s.admission_order, i32(i), .Admitted)
@@ -1562,6 +1614,11 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 	}
 
 	context.allocator = s.allocator
+
+	if s.unindexed > 0 {
+		listener_index_retry(s)
+	}
+
 	packet: [CONNECTION_MAX_RECEIVE]u8 = ---
 	n, from, metadata, e := listener_receive(s, packet[:])
 	outer_tick, outer_wall := turn_begin()
