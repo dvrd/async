@@ -873,25 +873,50 @@ Write_Wait_Node :: struct {
 	socket:            Socket,
 	chunk:             []u8,
 	sent, pendings:    int,
+	total:             int,
+	overran:           bool,
 	failure:           Error,
+	filled:            sync.Sema,
 	completed:         sync.Sema,
 }
 
+// What the writer sends after the socket first refuses a write.
 WRITE_WAIT_TOTAL :: 4 << 20
+// A bound on what the kernel buffers before refusing one, past any
+// autotuned send and receive buffer.
+WRITE_WAIT_FILL_MAX :: 256 << 20
 
 write_wait_resume :: proc(data: rawptr) -> Resume_Result {
 	n := cast(^Write_Wait_Node)data
 
-	for n.sent < WRITE_WAIT_TOTAL {
-		count, error := write(n.socket, n.chunk[:min(len(n.chunk), WRITE_WAIT_TOTAL - n.sent)])
+	for n.total == 0 || n.sent < n.total {
+		left := len(n.chunk) if n.total == 0 else n.total - n.sent
+		count, error := write(n.socket, n.chunk[:min(len(n.chunk), left)])
 
 		if error == .Pending {
 			n.pendings += 1
+
+			// The peer reads nothing until the socket first fills: then the
+			// writer has its total, and the reader is told what to expect.
+			if n.total == 0 {
+				n.total = n.sent + WRITE_WAIT_TOTAL
+				sync.post(&n.filled)
+			}
+
 			return .Waiting
+		}
+
+		if n.total == 0 && n.sent >= WRITE_WAIT_FILL_MAX {
+			n.overran = true
+			sync.post(&n.filled)
+			return .Done
 		}
 
 		if error != nil {
 			n.failure = error
+			if n.total == 0 {
+				sync.post(&n.filled)
+			}
 			return .Done
 		}
 
@@ -902,7 +927,7 @@ write_wait_resume :: proc(data: rawptr) -> Resume_Result {
 }
 
 // A write the full socket refused arms write readiness: the task wakes once
-// the peer reads, as many times as the buffer fills.
+// the peer reads.
 @(test)
 write_pending_wakes_its_task_when_the_peer_reads :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -933,8 +958,14 @@ write_pending_wakes_its_task_when_the_peer_reads :: proc(t: ^testing.T) {
 	assert(wake(&r, &n.task) && start(&r) == nil)
 	got := 0
 	buffer: [16 << 10]u8
+	// Reading only once the socket refused a write makes it fill however fast
+	// the reader would drain it.
+	filled := sync.sema_wait_with_timeout(&n.filled, 5 * time.Second)
+	testing.expect(t, filled, "the socket never filled")
+	testing.expect(t, !filled || !n.overran, "the socket took 256 MiB without refusing a write")
+	total := n.total if filled else 0
 
-	for got < WRITE_WAIT_TOTAL {
+	for got < total {
 		count, cause := net.recv_tcp(client, buffer[:])
 		if !testing.expect_value(t, cause, nil) || !testing.expect(t, count > 0) {
 			break
@@ -942,11 +973,13 @@ write_pending_wakes_its_task_when_the_peer_reads :: proc(t: ^testing.T) {
 		got += count
 	}
 
-	testing.expect(t, sync.sema_wait_with_timeout(&n.completed, 10 * time.Second), "the writer never finished")
-	testing.expect_value(t, got, WRITE_WAIT_TOTAL)
-	testing.expect_value(t, n.sent, WRITE_WAIT_TOTAL)
+	if !testing.expect(t, sync.sema_wait_with_timeout(&n.completed, 5 * time.Second), "the writer never finished") {
+		return
+	}
+
 	testing.expect_value(t, n.failure, nil)
-	testing.expect(t, n.pendings > 0, "the socket never filled")
+	testing.expect_value(t, got, total)
+	testing.expect_value(t, n.sent, total)
 }
 
 Write_Arm_Node :: struct {
