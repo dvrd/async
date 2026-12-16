@@ -55,8 +55,6 @@ style_has_rule :: proc(findings: []tool.Style_Finding, rule: string) -> bool {
 	return false
 }
 
-// Each rule flags its violation, and the fixer's output passes the checker
-// and is a fixed point of the fixer.
 @(test)
 style_rules_flag_and_fix :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
@@ -72,7 +70,6 @@ style_rules_flag_and_fix :: proc(t: ^testing.T) {
 	}
 }
 
-// A file in the style passes and the fixer leaves it as it is.
 @(test)
 style_correct_file_passes :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
@@ -116,8 +113,6 @@ f :: proc(a, b: ^int, c: int) -> int {
 	testing.expect(t, tool.style_fix_text(source, false) == source, "the fixer changed a file in the style")
 }
 
-// The guards keep the clauses' order, and a guard too wide for one line takes
-// the block form.
 @(test)
 style_guard_split_keeps_order :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
@@ -153,8 +148,6 @@ f :: proc(a: ^S) -> Error {
 	testing.expectf(t, fixed == want, "split:\n%s", fixed)
 }
 
-// A guard whose body does more than exit, or whose condition has an init
-// statement, stays as it is.
 @(test)
 style_guard_split_leaves_other_ifs :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
@@ -181,8 +174,6 @@ f :: proc(a, b: bool) -> bool {
 	testing.expect(t, strings.contains(tool.style_fix_text(source, false), "if a ||\n"), "split an if that is not a guard")
 }
 
-// The root package's top-level declarations keep their braces: the API
-// snapshot records them as written.
 @(test)
 style_root_declarations_keep_braces :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
@@ -194,8 +185,6 @@ style_root_declarations_keep_braces :: proc(t: ^testing.T) {
 	testing.expect(t, tool.style_fix_text(source, true) == source, "a root declaration was rewritten")
 }
 
-// A field of a single-line literal is written name = value, a string keeps
-// its braces, and the fixed text keeps every token.
 @(test)
 style_braces_space_fields_not_strings :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
@@ -207,8 +196,6 @@ style_braces_space_fields_not_strings :: proc(t: ^testing.T) {
 	testing.expectf(t, fixed == want, "spaced:\n%s", fixed)
 }
 
-// A file of tests/ or tools/ answers to the private rule alone: a file-private
-// helper is reported and removed, and the formatting rules never apply to it.
 @(test)
 style_private_covers_tests_and_tools :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
@@ -568,9 +555,6 @@ DETACHED_CASES := [?]Detached_Case {
 	},
 }
 
-// Under tests/, a self-cleaning thread starts only in a procedure of
-// STYLE_DETACH_HELPERS, in its own file; tools/ and src/ are not checked for
-// it.
 @(test)
 style_detached_threads_start_only_in_the_helpers :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
@@ -584,8 +568,6 @@ style_detached_threads_start_only_in_the_helpers :: proc(t: ^testing.T) {
 	testing.expect(t, !style_has_rule(tool.style_check_file("src/x.odin", bare)[:], tool.STYLE_RULE_DETACHED), "src/ is not checked")
 }
 
-// Under tests/, core:thread is imported as thread, so thread.run is the only
-// spelling of its run procedures; src/ and tools/ are not checked for it.
 @(test)
 style_thread_imported_as_thread :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
@@ -610,8 +592,6 @@ style_thread_imported_as_thread :: proc(t: ^testing.T) {
 	testing.expect(t, !style_has_rule(tool.style_check_file("src/x.odin", aliased)[:], tool.STYLE_RULE_THREAD_ALIAS), "src/ is not checked")
 }
 
-// A line of 100 columns passes, 101 fails, and a tab counts to the next
-// multiple of 4.
 @(test)
 style_columns_limit :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
@@ -626,4 +606,20 @@ style_columns_limit :: proc(t: ^testing.T) {
 	testing.expect(t, style_has_rule(tool.style_check_text(wide, false)[:], tool.STYLE_RULE_COLUMNS), "101 columns not flagged")
 	testing.expect(t, !style_has_rule(tool.style_check_text(tab_fits, false)[:], tool.STYLE_RULE_COLUMNS), "tab then 96 flagged")
 	testing.expect(t, style_has_rule(tool.style_check_text(tab_wide, false)[:], tool.STYLE_RULE_COLUMNS), "tab then 97 not flagged")
+}
+
+@(test)
+style_comments_are_flagged_and_removed :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	defer free_all(context.temp_allocator)
+
+	source := "package p\n\n// gone\nx := \"a // kept\" // gone\ny := '/'\n/* gone\n   /* nested */ */\nz :: `raw // kept`\n"
+	want := "package p\n\nx := \"a // kept\"\ny := '/'\nz :: `raw // kept`\n"
+	stripped, lines := tool.style_comments(source)
+	testing.expectf(t, stripped == want, "stripped:\n%s", stripped)
+	testing.expect_value(t, len(lines), 4)
+	found := tool.style_check_file("tests/x_test.odin", source)
+	testing.expect(t, style_has_rule(found[:], tool.STYLE_RULE_COMMENT))
+	clean := tool.style_check_file("tests/x_test.odin", want)
+	testing.expect(t, !style_has_rule(clean[:], tool.STYLE_RULE_COMMENT))
 }

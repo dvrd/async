@@ -117,8 +117,8 @@ Code](https://spinroot.com/gerard/pdf/P10.pdf) will change the way you code fore
     assertion can be added. For example, assert validity of data right before writing it to disk,
     and also immediately after reading from disk.
 
-  - On occasion, you may use a blatantly true assertion instead of a comment as stronger
-    documentation where the assertion condition is critical and surprising.
+  - Use a blatantly true assertion as documentation where the condition is critical and
+    surprising: the code carries no comments.
 
   - Split compound assertions: prefer `assert(a); assert(b);` over `assert(a and b);`.
     The former is simpler to read, and provides more precise information if the condition fails.
@@ -144,7 +144,7 @@ Code](https://spinroot.com/gerard/pdf/P10.pdf) will change the way you code fore
     not their absence. Therefore:
     - Build a precise mental model of the code first,
     - encode your understanding in the form of assertions,
-    - write the code and comments to explain and justify the mental model to your reviewer,
+    - write the code so that its names and structure explain the mental model to your reviewer,
     - and use VOPR as the final line of defense, to find bugs in your and reviewer's understanding
       of code.
 
@@ -357,17 +357,10 @@ Beyond these rules:
   messages are being read. Note that a pull request description is not stored in the git repository
   and is invisible in `git blame`, and therefore is not a replacement for a commit message.
 
-- Don't forget to say why. Code alone is not documentation. Use comments to explain why you wrote
-  the code the way you did. Show your workings.
-
-- Don't forget to say how. For example, when writing a test, think of writing a description at the
-  top to explain the goal and methodology of the test, to help your reader get up to speed, or to
-  skip over sections, without forcing them to dive in.
-
-- Comments are sentences, with a space after the slash, with a capital letter and a full stop, or a
-  colon if they relate to something that follows. Comments are well-written prose describing the
-  code, not just scribblings in the margin. Comments after the end of a line _can_ be phrases, with
-  no punctuation.
+- No comments. This repository departs from TigerBeetle here: code carries no comments of any kind
+  in `src/`, `tests/` or `tools/`, and `task style:check` fails on one. Names, structure and
+  assertions explain the code; a test's name states its goal. The why goes in the commit message,
+  and anything longer goes in `docs/`.
 
 ### Cache Invalidation
 

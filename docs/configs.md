@@ -110,7 +110,8 @@ names and values). Interim (1xx) responses: each client skips at most
 `H2_DEFAULT_INFORMATIONAL`), `H3_Pool_Config` to 16
 (`H3_DEFAULT_INFORMATIONAL`, the capsule's `http3.MAX_INFORMATIONAL`).
 
-**R3. Doc wording.** Every field's comment ends its default with
+**R3. Doc wording.** The code carries no comments (AGENTS.md), so each
+field's default is stated in this document and in the README, ending with
 "Zero is X." (not "Zero uses", "zero selects", "zero:" or an inline default
 without the word zero). X is a named constant, another field ("Zero is
 `head_timeout`."), or a fixed phrase for allocators (R4). A struct's comment
