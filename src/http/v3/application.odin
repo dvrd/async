@@ -27,6 +27,7 @@ Server_Request :: struct {
 	response_min_rate:         int,
 	release_reason:            Release_Reason,
 	hold:                      ^Held_Block,
+	live:                      ^Live,
 }
 
 Release_Reason :: enum u8 {
@@ -636,6 +637,7 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 		slot.msg.class = .Request
 		slot.request.id = slot.id
 		slot.request.connection = s.serial
+		slot.request.live = s
 		server_request_admitted(s, slot.id)
 		slot.request.peer = s.peer
 		slot.request.early = s.early_started && !s.complete

@@ -4055,6 +4055,14 @@ live_service_skips :: proc(p: ^Live, now: i64) -> bool {
 	)
 }
 
+request_mark :: proc(r: ^Server_Request) {
+	p := r.live
+	assert(p != nil)
+	assert(p.serial == r.connection)
+	p.marked = true
+	server_ready_enter(p)
+}
+
 listener_mark :: proc(s: ^Server, connection: u64) {
 	if s == nil || connection == 0 {
 		return

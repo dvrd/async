@@ -2617,6 +2617,7 @@ internal	H3_Server_Request.connection	field	u64
 internal	H3_Server_Request.response_min_rate	field	int
 internal	H3_Server_Request.release_reason	field	Release_Reason
 internal	H3_Server_Request.hold	field	^Held_Block
+internal	H3_Server_Request.live	field	^Live
 internal	H3_Server_Response	alias	http3_api.Server_Response
 internal	H3_Server_Response	target	struct
 internal	H3_Server_Response.response_timeout	field	time.Duration

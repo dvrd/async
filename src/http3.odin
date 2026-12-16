@@ -2141,6 +2141,12 @@ h3_record_run :: proc(l: ^H3_Server, rec: ^H3_Record) {
 
 h3_record_mark :: proc(rec: ^H3_Record) {
 	rec.listener._again = true
+
+	if rec.capsule != nil && rec.capsule.live != nil {
+		http3.request_mark(rec.capsule)
+		return
+	}
+
 	http3.listener_mark(&rec.listener._live, rec.connection)
 }
 

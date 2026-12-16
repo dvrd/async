@@ -1704,3 +1704,42 @@ h3_respond_bytes_holds_the_answer_in_the_record :: proc(t: ^testing.T) {
 		testing.expect(t, raw_data(response.body) != raw_data(short), "the body not copied")
 	})
 }
+
+@(test)
+h3_record_marks_its_connection_through_the_request :: proc(t: ^testing.T) {
+	run_on_task(t, proc(p: ^Wait_Probe) {
+		t := p.t
+		probe := new(H3_Lookup_Probe)
+		defer free(probe)
+		l := new(H3_Server)
+		defer free(l)
+		h3_bare_listener(l, p, probe, h3_lookup_handler)
+		defer h3_bare_listener_free(l)
+
+		live := new(http3.Live)
+		defer free(live)
+		live.serial = 7
+		r := http3.Server_Request {
+			method     = "GET",
+			target     = "/x",
+			authority  = "synthetic.invalid",
+			scheme     = "https",
+			connection = 7,
+			live       = live,
+		}
+		response: http3.Server_Response
+		_ = h3_on_request(l, &r, &response)
+		rec := cast(^H3_Record)r.user_data
+		if !testing.expect(t, rec != nil, "the request has a record") {
+			return
+		}
+		live.marked = false
+		h3_record_mark(rec)
+		testing.expect(t, live.marked, "the connection was not marked through its request")
+
+		h3_record_closed(rec, false)
+		live.marked = false
+		h3_record_mark(rec)
+		testing.expect(t, !live.marked, "a released request reached its connection")
+	})
+}
