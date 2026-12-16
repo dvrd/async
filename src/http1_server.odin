@@ -342,7 +342,8 @@ H1_Server :: struct {
 	// The request's strings, copied out of the start buffers when an
 	// upgraded connection gave them back (h1_server_release_buffers).
 	_kept:          []u8,
-	// h1_request_allocator's state, under _request_mu: from any thread, so
+	// h1_request_storage_allocator's state, under _request_mu: from any
+	// thread, so
 	// the first callers race to open it. _request_live while a request is
 	// in progress; the allocator once opened; why opening it was refused.
 	_request_mu:        sync.Mutex,
@@ -1745,7 +1746,8 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 	}
 
 	c._at = length
-	// The request is set: from here h1_request_allocator may open its Binding.
+	// The request is set: from here the handler may allocate from the arena,
+	// and h1_request_storage_allocator open its Binding.
 	sync.lock(&c._request_mu)
 	c._request_live = true
 	sync.unlock(&c._request_mu)
@@ -2813,24 +2815,78 @@ h1_request_arena :: proc(c: ^H1_Server) -> budget.Scope_Error {
 }
 
 // The request's allocator, for the handler's per-request memory: the
-// request's Binding on its operation scope (the connection's scope for zero
-// request_limits), or the connection's backing allocator when unmanaged.
+// request's arena (plan 148, 4.5), whose blocks come from the request pools
+// and whose scope, with request_limits, is the request's own.
+// - Allocate through it only on the connection's task, while the request is
+//   in progress (before the handler's final .Done); another thread is a
+//   programming error, stopped with ensure.
+// - What it gave stays valid until the request ends, and goes with the
+//   arena then: a free gives back only the latest allocation's bytes, and
+//   nothing is to be freed after.
+// - It holds at most request_bytes with the head's own storage: past them,
+//   or with the pool empty, an allocation is .Out_Of_Memory, for the
+//   handler to answer 503 or 413, or stream instead of buffering.
+// - After the request ended, the allocator refuses every allocation and a
+//   free of anything is ignored: an allocator kept from one request is not
+//   the next request's.
+h1_request_allocator :: proc(c: ^H1_Server) -> mem.Allocator {
+	return { h1_handler_allocator_proc, c }
+}
+
+h1_handler_allocator_proc :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	location := #caller_location,
+) -> (
+	[]u8,
+	mem.Allocator_Error,
+) {
+	c := cast(^H1_Server)data
+
+	assert(c != nil)
+	if mode == .Query_Features || mode == .Query_Info {
+		return budget.arena_allocator_proc(nil, mode, size, alignment, old_memory, old_size)
+	}
+
+	// The arena is the connection task's: another thread would race it.
+	ensure(is_current_task(c._task), "async: request_allocator used off the request's task")
+	if c._self != c || !c._request_live {
+		if mode == .Free || mode == .Free_All do return nil, nil
+		return nil, .Out_Of_Memory
+	}
+
+	assert(c._arena.pool != nil)
+	if mode == .Free_All {
+		// The head's table and path share the arena: only the request's end
+		// clears it.
+		return nil, .Mode_Not_Implemented
+	}
+
+	return budget.arena_allocator_proc(&c._arena, mode, size, alignment, old_memory, old_size)
+}
+
+// The library's own per-request storage beside the handler's arena: what
+// response_bytes copies and an exchange's slots, which an exchange may hold
+// past the arena's clear. The request's Binding on its operation scope (the
+// connection's scope for zero request_limits), or the connection's backing
+// allocator when unmanaged.
 // - Allocate through it only while the request is in progress, before the
 //   handler's final .Done; from any thread. The first call opens the Binding
-//   once, so a request whose handler never asks costs none, and every caller
-//   gets the same allocator.
+//   once, so a request that never asks costs none, and every caller gets the
+//   same allocator.
 // - Memory it gave stays valid until freed, and may be freed through it from
 //   any thread at any time, after the request too: each allocation holds its
 //   Binding.
-// - Allocating through it after the request ended breaks that rule: the
-//   Binding is closed (test and debug builds stop it with ensure), and an
-//   allocator kept from one request is not the next request's. A call after
-//   the request ended, or after h1_server_destroy, returns an allocator
-//   that refuses every allocation and leaves the connection's scopes alone.
+// - A call after the request ended, or after h1_server_destroy, returns an
+//   allocator that refuses every allocation and leaves the connection's
+//   scopes alone.
 // When the budget refuses to open the Binding, the allocator refuses every
 // allocation and the refusal is the connection's budget failure
 // (h1_server_failure).
-h1_request_allocator :: proc(c: ^H1_Server) -> mem.Allocator {
+h1_request_storage_allocator :: proc(c: ^H1_Server) -> mem.Allocator {
 	if c == nil || !any_thread_enter(&c._gate) {
 		return h1_refusing_allocator()
 	}

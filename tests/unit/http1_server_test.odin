@@ -677,9 +677,9 @@ h1_request_arenas_follow_the_request_limits :: proc(t: ^testing.T) {
 			c._request_live = true
 			// The handler's Binding opens on its first request for it.
 			testing.expect_value(t, c._tree.binding._state, nil)
-			request := h1_request_allocator(&c)
+			request := h1_request_storage_allocator(&c)
 			testing.expect(t, budget.is_managed_allocator(request))
-			testing.expect(t, h1_request_allocator(&c) == request)
+			testing.expect(t, h1_request_storage_allocator(&c) == request)
 			bound, _ := budget.allocator_scope(request)
 			testing.expect_value(t, budget.same_scope(bound, root), shared)
 			charged, is_arena := budget.arena_allocator_scope(budget.arena_allocator(&c._arena))
@@ -711,11 +711,11 @@ H1_Allocator_Racer :: struct {
 	result: mem.Allocator,
 }
 
-// Threads racing the first h1_request_allocator call of a request open one
+// Threads racing the first h1_request_storage_allocator call of a request open one
 // Binding between them and all get its allocator, with request_limits or
 // without.
 @(test)
-h1_request_allocator_opens_once_for_racing_threads :: proc(t: ^testing.T) {
+h1_request_storage_allocator_opens_once_for_racing_threads :: proc(t: ^testing.T) {
 	root, created := budget.create_root({bytes = 1 << 20, streams = 64, jobs = 64})
 	assert(created == .None)
 	defer budget.release_scope(&root)
@@ -736,7 +736,7 @@ h1_request_allocator_opens_once_for_racing_threads :: proc(t: ^testing.T) {
 				racer = {c = &c, start = &start}
 				threads[i] = thread.create_and_start_with_poly_data(&racer, proc(racer: ^H1_Allocator_Racer) {
 					sync.wait(racer.start)
-					racer.result = h1_request_allocator(racer.c)
+					racer.result = h1_request_storage_allocator(racer.c)
 				})
 			}
 			for _ in threads do sync.post(&start)
@@ -762,7 +762,7 @@ h1_request_allocator_opens_once_for_racing_threads :: proc(t: ^testing.T) {
 // A call that comes after its request ended leaves the connection's scopes
 // alone, so the next request opens its own, and refuses every allocation.
 @(test)
-h1_request_allocator_after_the_request_refuses_and_opens_nothing :: proc(t: ^testing.T) {
+h1_request_storage_allocator_after_the_request_refuses_and_opens_nothing :: proc(t: ^testing.T) {
 	root, created := budget.create_root({bytes = 1 << 20, streams = 64, jobs = 64})
 	assert(created == .None)
 	defer budget.release_scope(&root)
@@ -772,7 +772,7 @@ h1_request_allocator_after_the_request_refuses_and_opens_nothing :: proc(t: ^tes
 	assert(h1_server_open_connection(&c._tree, root, {}) == .None)
 	assert(h1_arena_begin(&c) == nil)
 	// No request in progress: the stale caller of a request that ended.
-	stale := h1_request_allocator(&c)
+	stale := h1_request_storage_allocator(&c)
 	testing.expect(t, !budget.managed(c._tree.operation))
 	testing.expect_value(t, c._tree.binding._state, nil)
 	_, refused := mem.alloc(16, allocator = stale)
@@ -780,7 +780,7 @@ h1_request_allocator_after_the_request_refuses_and_opens_nothing :: proc(t: ^tes
 	// The next request opens its Binding as usual.
 	assert(h1_request_arena(&c) == .None)
 	c._request_live = true
-	testing.expect(t, budget.is_managed_allocator(h1_request_allocator(&c)))
+	testing.expect(t, budget.is_managed_allocator(h1_request_storage_allocator(&c)))
 	h1_arena_end(&c)
 	c._request_live, c._request_allocator = false, {}
 	budget.scope_tree_close_operation(&c._tree)
@@ -790,7 +790,7 @@ h1_request_allocator_after_the_request_refuses_and_opens_nothing :: proc(t: ^tes
 // A call racing h1_server_destroy goes through the gate: once it is closed,
 // the call opens nothing, even for a request that was in progress.
 @(test)
-h1_request_allocator_refuses_once_the_gate_is_closed :: proc(t: ^testing.T) {
+h1_request_storage_allocator_refuses_once_the_gate_is_closed :: proc(t: ^testing.T) {
 	root, created := budget.create_root({bytes = 1 << 20, streams = 64, jobs = 64})
 	assert(created == .None)
 	defer budget.release_scope(&root)
@@ -802,7 +802,7 @@ h1_request_allocator_refuses_once_the_gate_is_closed :: proc(t: ^testing.T) {
 	assert(h1_request_arena(&c) == .None)
 	c._request_live = true
 	any_thread_close(&c._gate)
-	allocator := h1_request_allocator(&c)
+	allocator := h1_request_storage_allocator(&c)
 	testing.expect(t, !budget.is_managed_allocator(allocator))
 	testing.expect_value(t, c._tree.binding._state, nil)
 	h1_arena_end(&c)

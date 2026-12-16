@@ -617,7 +617,9 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		assert(async.response_send(w, &q.x) == nil)
 		q.answered = true
 	case .Gzip:
-		allocator := async.request_allocator(r)
+		// An encoder's state (about 800 KB for gzip) is past a request's
+		// arena: the handler's own allocator.
+		allocator := runtime.heap_allocator()
 		encoded, _ := async.coding_encode_smaller(.Gzip, transmute([]u8)string(H1_GZIP_TEXT), allocator, limit = async.request_coding_limit(r))
 		defer delete(encoded, allocator)
 		body := encoded

@@ -1204,14 +1204,17 @@ request_body_read :: proc(r: ^Server_Request, buffer: []u8) -> (int, Error) {
 	return 0, .Not_Initialized
 }
 
-// Allocates the handler's per-request memory: HTTP/1.1's request scope
-// (h1_request_allocator), HTTP/2's stream scope, HTTP/3's listener allocator
-// (uncharged). Allocate through it only while the request is in progress,
-// before the handler's final .Done, from any thread; what it gave stays valid
-// until freed, and may be freed through it from any thread at any time. An
-// allocator kept past its request is not the next request's: allocating
-// through it then breaks the rule (test and debug builds stop it). The
-// handler frees what it allocates before it returns .Done.
+// Allocates the handler's per-request memory. Allocate through it only on
+// the request's task, while the request is in progress (before the
+// handler's final .Done); what it gave is valid until the request ends and
+// goes with it, so the handler need not free it, and nothing may be freed
+// through it after. An allocation past the request's room is
+// .Out_Of_Memory: the handler answers 503 or 413 (response_bytes allocates
+// nothing of it), streams instead, or allocates large memory from its own
+// allocator. HTTP/1.1's is the request's arena (h1_request_allocator), on
+// the request pools and held to request_bytes; HTTP/2's is still its stream
+// scope and HTTP/3's the listener's allocator until their round of plan 148,
+// which this contract already allows.
 request_allocator :: proc(r: ^Server_Request) -> mem.Allocator {
 	if r == nil {
 		return {}
@@ -1220,6 +1223,26 @@ request_allocator :: proc(r: ^Server_Request) -> mem.Allocator {
 	switch via in r._via {
 	case Server_H1:
 		return h1_request_allocator(via.connection)
+	case Server_H2:
+		return via.request.allocator
+	case Server_H3:
+		return via.request.allocator
+	}
+
+	return {}
+}
+
+// The library's own per-request storage, which an exchange may hold past the
+// handler's arena (h1_request_storage_allocator): the response_bytes copy
+// and the exchange's slots. HTTP/2 and HTTP/3: request_allocator's.
+request_storage_allocator :: proc(r: ^Server_Request) -> mem.Allocator {
+	if r == nil {
+		return {}
+	}
+
+	switch via in r._via {
+	case Server_H1:
+		return h1_request_storage_allocator(via.connection)
 	case Server_H2:
 		return via.request.allocator
 	case Server_H3:
@@ -1492,7 +1515,7 @@ response_exchange_init :: proc(
 	r := &w._request
 	method := HTTP_Method.HEAD if request_method(r) == "HEAD" else .GET
 
-	return server_exchange_error(exchange_init(x, method, config, request_allocator(r)))
+	return server_exchange_error(exchange_init(x, method, config, request_storage_allocator(r)))
 }
 
 // An exchange_* error as the facade's (docs/errors.md, section 3): a budget's
@@ -1679,7 +1702,7 @@ server_answer_fill :: proc(
 	method := "HEAD" if request_method(r) == "HEAD" else "GET"
 
 	if len(body) > 0 && http_api.response_body_allowed(status, method) {
-		allocator := request_allocator(r)
+		allocator := request_storage_allocator(r)
 		storage, allocation := budget.allocate_pinned(allocator, len(body))
 
 		if allocation != nil {

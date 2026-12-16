@@ -62,7 +62,7 @@ heap_count_end :: proc() -> int {
 // pools, and the TLS records and batches (a 40 KiB body is sealed in
 // batches) from the TLS record pools, all on the region reserved at
 // server_begin. What the handler's response_bytes copies is
-// request_allocator's.
+// request_storage_allocator's.
 @(test)
 heap_count_h1_over_tls_keep_alive_allocates_nothing :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -99,8 +99,8 @@ heap_count_h1_over_tls_keep_alive_allocates_nothing :: proc(t: ^testing.T) {
 			allocations := heap_count_end()
 			testing.expect(t, served, "200 requests served")
 			// A body past the response buffer is copied by response_bytes
-			// through request_allocator, still the heap: the copy and its
-			// chunk record, two a request.
+			// through request_storage_allocator, still the heap: the copy
+			// and its chunk record, two a request.
 			want := 0 if body_bytes <= H1_OUT_START_BYTES else 2 * 200
 			testing.expectf(t, allocations == want, "%d heap allocations on the worker for 200 requests of %d octets", allocations, body_bytes)
 			pool_client_close(&client)

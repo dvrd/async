@@ -135,9 +135,12 @@ Fixture :: struct {
 	deferred:    bool,
 	defer_error: Error,
 	user_kept:   bool,
-	// Per request: 64 bytes the handler took from h1_request_allocator, filled
-	// with the request's number, and kept past the request.
+	// Per request: 64 bytes the handler took from
+	// h1_request_storage_allocator, filled with the request's number, and
+	// kept past the request.
 	keep_alloc:  bool,
+	// Called once per request, first, on the connection's task.
+	on_request:  proc(c: ^H1_Server),
 	// Calls in which the request had a Binding open for the handler.
 	bound:       int,
 	kept:        [4][]u8,
@@ -168,8 +171,11 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 
 	if !f.in_request {
 		f.in_request = true
+		if f.on_request != nil {
+			f.on_request(c)
+		}
 		if f.keep_alloc && f.requests < len(f.kept) {
-			allocator := h1_request_allocator(c)
+			allocator := h1_request_storage_allocator(c)
 			bytes, error := make([]u8, 64, allocator)
 			assert(error == nil)
 			for &b in bytes do b = u8(f.requests + 1)
@@ -3036,8 +3042,8 @@ counting_proc :: proc(
 }
 
 // A kept-alive connection takes its requests' heads from its worker's pool
-// of blocks and opens no Binding for a handler that never asks for
-// h1_request_allocator: no allocation per request, managed or not.
+// of blocks and opens no Binding for a request that never asks for
+// h1_request_storage_allocator: no allocation per request, managed or not.
 @(test)
 h1_server_requests_allocate_nothing_in_the_steady_state :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -3093,12 +3099,12 @@ h1_server_requests_allocate_nothing_in_the_steady_state :: proc(t: ^testing.T) {
 	}
 }
 
-// Memory a handler takes from h1_request_allocator stays valid until the
+// Memory taken from h1_request_storage_allocator stays valid until the
 // handler frees it, from any thread, after its request ended and while
 // later requests of the connection run: it is the request's Binding, or the
 // backing when unmanaged, never storage the connection reuses.
 @(test)
-h1_request_allocator_memory_outlives_the_request_until_freed :: proc(t: ^testing.T) {
+h1_request_storage_allocator_memory_outlives_the_request_until_freed :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	for managed in ([2]bool{false, true}) {
 		scope: budget.Scope
@@ -3467,4 +3473,39 @@ h1_server_waits_for_its_request_blocks :: proc(t: ^testing.T) {
 	budget.block_pool_drain(&starving.pool)
 	testing.expect_value(t, starving.pool.spares + starving.overflow.spares, 2)
 	budget.block_pool_destroy(&starving.pool)
+}
+
+// The handler's request_allocator is the request's arena (plan 148, 4.5):
+// what it gives comes from the request pools and stays valid until the
+// request ends; past request_bytes it is refused (.Out_Of_Memory).
+Arena_Handler :: struct {
+	small_ok, large_refused: bool,
+	in_arena:                bool,
+}
+
+@(test)
+h1_request_allocator_is_the_requests_arena :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	@(static) seen: Arena_Handler
+	seen = {}
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "hello"
+	f.config = {request_bytes = 2 * REQUEST_BLOCK_BYTES}
+	f.on_request = proc(c: ^H1_Server) {
+		allocator := h1_request_allocator(c)
+		small, error := make([]u8, 1000, allocator)
+		seen.small_ok = error == nil && len(small) == 1000
+		block := c._arena.current
+		seen.in_arena = block != nil && uintptr(raw_data(small)) >= uintptr(block) && uintptr(raw_data(small)) < uintptr(block) + REQUEST_BLOCK_BYTES
+		_, refused := make([]u8, 3 * REQUEST_BLOCK_BYTES, allocator)
+		seen.large_refused = refused == .Out_Of_Memory
+	}
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET /a HTTP/1.1\r\nHost: a\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello")
+	})
+	testing.expect(t, seen.small_ok, "a small allocation served")
+	testing.expect(t, seen.in_arena, "from the arena's block")
+	testing.expect(t, seen.large_refused, "past request_bytes refused")
 }
