@@ -4175,46 +4175,47 @@ request_cookies_join :: proc(storage: []u8, at: ^int, fields: []$T) -> string {
 	return string(storage[start:at^])
 }
 
-// Copies the pseudo-headers and regular fields of a request into one block.
-// Its cookie fields become one, at the place of the first (RFC 9113 section
-// 8.2.3). A request without :authority that carries Host, as a translated
-// request may (RFC 9113 section 8.3.1), takes its authority from Host, which
-// the engine has already validated as one: request_authority then gives what
-// HTTP/1.1 gives for the same request.
+// Copies the pseudo-headers and regular fields of a request into one block,
+// in one pass over the fields: validation counted what the copy needs
+// (Header_Summary.regular_fields and the rest). Its cookie fields become one,
+// at the place of the first (RFC 9113 section 8.2.3). A request without
+// :authority that carries Host, as a translated request may (RFC 9113 section
+// 8.3.1), takes its authority from Host, which the engine has already
+// validated as one: request_authority then gives what HTTP/1.1 gives for the
+// same request.
 h2_server_copy_request :: proc(st: ^H2_Server_Stream, summary: http2.Header_Summary) -> bool {
-	summary := summary
+	authority := summary.authority
 
-	if len(summary.authority) == 0 {
+	if len(authority) == 0 {
 		for field in summary.fields {
 			if field.name == "host" {
-				summary.authority = field.value
+				authority = field.value
 				break
 			}
 		}
 	}
 
-	count, bytes := 0, 0
+	// A summary validation did not fill (a host's own) is counted here: its
+	// counts are not trusted to size the copy.
+	regular_fields, regular_bytes := int(summary.regular_fields), int(summary.regular_bytes)
+	cookies, cookie_bytes := int(summary.cookies), int(summary.cookie_bytes)
 
-	for field in summary.fields {
-		if len(field.name) == 0 || field.name[0] == ':' || field.name == "cookie" {
-			continue
-		}
-
-		count += 1
-		bytes += len(field.name) + len(field.value)
+	if !summary.counted {
+		regular_fields, regular_bytes = h2_request_regular_size(summary.fields)
+		cookies, cookie_bytes = request_cookies_size(summary.fields)
 	}
 
-	cookies, joined := request_cookies_size(summary.fields)
+	count, bytes := regular_fields, regular_bytes
 
 	if cookies > 0 {
 		count += 1
-		bytes += len("cookie") + joined
+		bytes += len("cookie") + cookie_bytes
 	}
 
 	pseudo := [5]string{
 		summary.method,
 		summary.scheme,
-		summary.authority,
+		authority,
 		summary.path,
 		summary.protocol,
 	}
@@ -4252,22 +4253,50 @@ h2_server_copy_request :: proc(st: ^H2_Server_Stream, summary: http2.Header_Summ
 
 	index := 0
 	cookie := false
+	// Counts that do not match the fields (a host's summary marked counted)
+	// are refused, never written past or cut short.
+	refused := false
 
-	for field in summary.fields {
+	for field, i in summary.fields {
 		if len(field.name) == 0 || field.name[0] == ':' {
 			continue
 		}
 
-		if field.name == "cookie" {
+		token: u8
+
+		if len(summary.tokens) == len(summary.fields) {
+			token = summary.tokens[i]
+		} else {
+			token = hpack.field_token(field.name)
+		}
+
+		if token == http2.HEADERS_TOKEN_COOKIE {
 			if cookie || cookies == 0 {
 				continue
 			}
 
+			if index == count || len("cookie") + cookie_bytes > bytes - at {
+				refused = true
+				break
+			}
+
 			cookie = true
 			name := clone(storage, &at, field.name)
-			headers[index] = { name, request_cookies_join(storage, &at, summary.fields) }
+			joined := request_cookies_join(storage, &at, summary.fields)
+
+			if len(joined) != cookie_bytes {
+				refused = true
+				break
+			}
+
+			headers[index] = { name, joined }
 			index += 1
 			continue
+		}
+
+		if index == count || len(field.name) + len(field.value) > bytes - at {
+			refused = true
+			break
 		}
 
 		name := clone(storage, &at, field.name)
@@ -4276,11 +4305,34 @@ h2_server_copy_request :: proc(st: ^H2_Server_Stream, summary: http2.Header_Summ
 		index += 1
 	}
 
+	if refused || index != count || at != bytes {
+		st.storage = nil
+		delete(headers, allocator)
+		delete(storage, allocator)
+		return false
+	}
+
 	st.request.method, st.request.scheme, st.request.authority = copies[0], copies[1], copies[2]
 	st.request.path, st.request.protocol = copies[3], copies[4]
 	st.request.headers = headers
 
 	return true
+}
+
+// The regular fields of a request that are no cookie, and their name and
+// value octets: what validation counts (Header_Summary.regular_fields), for a
+// summary it did not fill.
+h2_request_regular_size :: proc(fields: []hpack.Field) -> (count, bytes: int) {
+	for field in fields {
+		if len(field.name) == 0 || field.name[0] == ':' || field.name == "cookie" {
+			continue
+		}
+
+		count += 1
+		bytes += len(field.name) + len(field.value)
+	}
+
+	return
 }
 
 // Copies the request's trailers (Saba h2_request_trailers 1723-1746).

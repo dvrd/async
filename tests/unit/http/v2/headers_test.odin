@@ -1233,8 +1233,8 @@ h2_headers_name_and_value_octets :: proc(t: ^testing.T) {
 		octet := u8(c)
 		name_ok := http.is_token_char(rune(octet)) && !(octet >= 'A' && octet <= 'Z')
 		value_ok := octet >= 32 && octet != 127 || octet == '\t'
-		testing.expectf(t, headers_name_octets[octet] == name_ok, "name octet %d", c)
-		testing.expectf(t, headers_value_refused[octet] == !value_ok, "value octet %d", c)
+		testing.expectf(t, hpack.FIELD_NAME_OCTETS[octet] == name_ok, "name octet %d", c)
+		testing.expectf(t, hpack.FIELD_VALUE_REFUSED[octet] == !value_ok, "value octet %d", c)
 
 		name := [3]u8{'x', octet, 'y'}
 		value := [3]u8{'v', octet, 'w'}
@@ -1332,8 +1332,8 @@ h2_headers_tokens_validate_as_names :: proc(t: ^testing.T) {
 		for field, i in c.fields {
 			tokens[i] = hpack.field_token(field.name)
 		}
-		looked, looked_error := headers_validate_internal(c.fields, nil, c.kind, options, false)
-		read, read_error := headers_validate_internal(c.fields, tokens, c.kind, options, false)
+		looked, looked_error := headers_validate_internal(c.fields, {}, c.kind, options, false)
+		read, read_error := headers_validate_internal(c.fields, {tokens = tokens}, c.kind, options, false)
 		testing.expectf(t, looked_error == read_error, "case %d: %v against %v", n, looked_error, read_error)
 		same :=
 			len(looked.fields) == len(read.fields) &&
@@ -1348,4 +1348,77 @@ h2_headers_tokens_validate_as_names :: proc(t: ^testing.T) {
 			looked.list_bytes == read.list_bytes
 		testing.expectf(t, same, "case %d: the summaries differ", n)
 	}
+}
+
+// A section the decoder vouched for (Header_Decoded.well_formed) is not looked
+// at octet by octet again, and gives the verdict and summary the full check
+// gives. One it did not vouch for is checked here: the decoder never vouches
+// for a field HTTP/2 refuses, so no malformed field passes either way.
+@(test)
+h2_headers_decoded_sections_validate_once :: proc(t: ^testing.T) {
+	d: hpack.Decoder
+	s: hpack.Field_Section
+	testing.expect_value(t, hpack.decoder_init(&d, hpack.DEFAULT_LIMITS, 4096, rt.heap_allocator()), nil)
+	defer hpack.decoder_destroy(&d)
+	testing.expect_value(t, hpack.section_init(&s, hpack.DEFAULT_LIMITS, rt.heap_allocator()), nil)
+	defer hpack.section_destroy(&s)
+	Case :: struct {
+		block: []u8,
+		valid: bool,
+	}
+	// :method GET, :scheme https, :path /, then :authority a.b and more.
+	cases := []Case {
+		{{0x82, 0x87, 0x84, 0x01, 3, 'a', '.', 'b'}, true},
+		{{0x82, 0x87, 0x84, 0x01, 3, 'a', '.', 'b', 0x00, 1, 'x', 2, 'a', 0x01}, false},
+		{{0x82, 0x87, 0x84, 0x01, 3, 'a', '.', 'b', 0x00, 1, 'X', 1, 'a'}, false},
+		{{0x82, 0x87, 0x84, 0x01, 4, 'a', '.', 'b', ' '}, false},
+		{{0x82, 0x87, 0x84, 0x01, 3, 'a', '.', 'b', 0x00, 6, 'c', 'o', 'o', 'k', 'i', 'e', 3, 'a', '=', '1'}, true},
+	}
+	for c, n in cases {
+		begun := hpack.decoder_begin(&d, &s)
+		testing.expect_value(t, begun, nil)
+		result := hpack.decoder_feed(&d, c.block, true, 64)
+		testing.expectf(t, result.status == .Ready, "case %d: %v", n, result.status)
+		fields, _ := hpack.section_fields(&s)
+		tokens, _ := hpack.section_tokens(&s)
+		decoded := Header_Decoded {
+			tokens      = tokens,
+			well_formed = hpack.section_well_formed(&s),
+		}
+		testing.expectf(t, decoded.well_formed == c.valid, "case %d: vouched %v", n, decoded.well_formed)
+		read, read_error := headers_validate_internal(fields, decoded, .Request, DEFAULT_HEADER_OPTIONS, false)
+		looked, looked_error := headers_validate(fields, .Request)
+		testing.expectf(t, (read_error == nil) == c.valid, "case %d: %v", n, read_error)
+		testing.expectf(t, read_error == looked_error, "case %d: %v against %v", n, read_error, looked_error)
+		same :=
+			read.method == looked.method &&
+			read.authority == looked.authority &&
+			read.regular_fields == looked.regular_fields &&
+			read.cookies == looked.cookies
+		testing.expectf(t, same, "case %d: the summaries differ", n)
+		testing.expect_value(t, hpack.section_reset(&s), nil)
+	}
+}
+
+// Validation counts what a copy of a request's regular fields needs: the
+// fields that are no cookie and their octets, the cookie fields with a value
+// and their octets joined with "; ".
+@(test)
+h2_headers_summary_counts_the_regular_fields :: proc(t: ^testing.T) {
+	fields := []hpack.Field {
+		{name = ":method", value = "GET"},
+		{name = ":scheme", value = "https"},
+		{name = ":path", value = "/"},
+		{name = "host", value = "a.example"},
+		{name = "cookie", value = "a=1"},
+		{name = "accept", value = "*/*"},
+		{name = "cookie", value = ""},
+		{name = "cookie", value = "b=2"},
+	}
+	summary, error := headers_validate(fields, .Request)
+	testing.expect_value(t, error, nil)
+	testing.expect_value(t, summary.regular_fields, 2)
+	testing.expect_value(t, summary.regular_bytes, len("hosta.exampleaccept*/*"))
+	testing.expect_value(t, summary.cookies, 2)
+	testing.expect_value(t, summary.cookie_bytes, len("a=1; b=2"))
 }

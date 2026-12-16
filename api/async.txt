@@ -1774,9 +1774,14 @@ internal	H2_Header_Summary.authority	field	string
 internal	H2_Header_Summary.path	field	string
 internal	H2_Header_Summary.protocol	field	string
 internal	H2_Header_Summary.authority_present	field	bool
+internal	H2_Header_Summary.counted	field	bool
 internal	H2_Header_Summary.status	field	u16
 internal	H2_Header_Summary.content_length	field	Maybe(u64)
 internal	H2_Header_Summary.list_bytes	field	int
+internal	H2_Header_Summary.regular_fields	field	u32
+internal	H2_Header_Summary.regular_bytes	field	u32
+internal	H2_Header_Summary.cookies	field	u32
+internal	H2_Header_Summary.cookie_bytes	field	u32
 internal	H2_Headers_Event	alias	http2_api.Headers_Event
 internal	H2_Headers_Event	target	struct
 internal	H2_Headers_Event.stream	field	Stream_Handle
@@ -3722,6 +3727,7 @@ internal	h2_request_accept	proc	proc(ranged: bool, accept: string) -> string
 internal	h2_request_body_min_rate	proc	proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> Error
 internal	h2_request_defer	proc	proc(s: ^H2_Server, id: H2_Stream_Id) -> (Deferred_Producer, Error)
 internal	h2_request_read	proc	proc(s: ^H2_Server, id: H2_Stream_Id, buffer: []u8) -> (int, Error)
+internal	h2_request_regular_size	proc	proc(fields: []hpack.Field) -> (count, bytes: int)
 internal	h2_respond	proc	proc(s: ^H2_Server, id: H2_Stream_Id, x: ^Exchange_Body) -> Error
 internal	h2_respond_trailers	proc	proc(s: ^H2_Server, id: H2_Stream_Id, trailers: []http.Header) -> Error
 internal	h2_response_deadline	proc	proc(s: ^H2_Server, id: H2_Stream_Id, deadline: Deadline) -> Error

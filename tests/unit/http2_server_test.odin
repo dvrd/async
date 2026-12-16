@@ -1523,6 +1523,14 @@ h2_respond_trailers_names_a_budget_refusal :: proc(t: ^testing.T) {
 	testing.expect(t, flag, "h2_server_failure names the budget's refusal")
 }
 
+// A request's summary as the engine hands it over: validated, which counts
+// what the copy needs.
+h2_server_test_summary :: proc(t: ^testing.T, fields: []hpack.Field) -> http2.Header_Summary {
+	summary, error := http2.headers_validate(fields, .Request)
+	testing.expect_value(t, error, nil)
+	return summary
+}
+
 // An empty cookie crumb is no cookie-pair (RFC 6265 section 4.2.1): the join
 // skips it instead of leaving "a=1; " with a trailing separator, and a request
 // whose cookie fields are all empty reaches the handler with none, as Envoy
@@ -1531,6 +1539,9 @@ h2_respond_trailers_names_a_budget_refusal :: proc(t: ^testing.T) {
 h2_server_copy_request_skips_empty_cookie_crumbs :: proc(t: ^testing.T) {
 	fields := []hpack.Field {
 		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "a.example", false},
+		{":path", "/", false},
 		{"cookie", "", true},
 		{"cookie", "a=1", true},
 		{"accept", "*/*", false},
@@ -1542,7 +1553,7 @@ h2_server_copy_request_skips_empty_cookie_crumbs :: proc(t: ^testing.T) {
 	testing.expect_value(t, joined, len("a=1; b=2"))
 	st: H2_Server_Stream
 	st.request.allocator = context.allocator
-	testing.expect(t, h2_server_copy_request(&st, {fields = fields, method = "GET", path = "/"}), "copied")
+	testing.expect(t, h2_server_copy_request(&st, h2_server_test_summary(t, fields)), "copied")
 	defer {
 		delete(st.storage)
 		delete(st.request.headers)
@@ -1556,10 +1567,18 @@ h2_server_copy_request_skips_empty_cookie_crumbs :: proc(t: ^testing.T) {
 	}
 
 	// Only empty crumbs: no cookie field at all.
-	empty := []hpack.Field{{":method", "GET", false}, {"cookie", "", true}, {"accept", "*/*", false}, {"cookie", "", true}}
+	empty := []hpack.Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "a.example", false},
+		{":path", "/", false},
+		{"cookie", "", true},
+		{"accept", "*/*", false},
+		{"cookie", "", true},
+	}
 	none: H2_Server_Stream
 	none.request.allocator = context.allocator
-	testing.expect(t, h2_server_copy_request(&none, {fields = empty, method = "GET", path = "/"}), "copied")
+	testing.expect(t, h2_server_copy_request(&none, h2_server_test_summary(t, empty)), "copied")
 	defer {
 		delete(none.storage)
 		delete(none.request.headers)
@@ -1577,6 +1596,9 @@ h2_server_copy_request_skips_empty_cookie_crumbs :: proc(t: ^testing.T) {
 h2_server_copy_request_joins_cookie_fields :: proc(t: ^testing.T) {
 	fields := []hpack.Field {
 		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "a.example", false},
+		{":path", "/", false},
 		{"accept", "*/*", false},
 		{"cookie", "a=1", true},
 		{"x-trace", "7", false},
@@ -1585,7 +1607,7 @@ h2_server_copy_request_joins_cookie_fields :: proc(t: ^testing.T) {
 	}
 	st: H2_Server_Stream
 	st.request.allocator = context.allocator
-	testing.expect(t, h2_server_copy_request(&st, {fields = fields, method = "GET", path = "/"}), "copied")
+	testing.expect(t, h2_server_copy_request(&st, h2_server_test_summary(t, fields)), "copied")
 	defer {
 		delete(st.storage)
 		delete(st.request.headers)
@@ -1597,12 +1619,16 @@ h2_server_copy_request_joins_cookie_fields :: proc(t: ^testing.T) {
 			testing.expect_value(t, header, want[i])
 		}
 	}
-	testing.expect_value(t, len(st.storage), len("GET/") + len("accept*/*cookiea=1; b=2; c=3x-trace7"))
+	testing.expect_value(
+		t,
+		len(st.storage),
+		len("GEThttpsa.example/") + len("accept*/*cookiea=1; b=2; c=3x-trace7"),
+	)
 
 	// One cookie field stays as it is.
 	single: H2_Server_Stream
 	single.request.allocator = context.allocator
-	testing.expect(t, h2_server_copy_request(&single, {fields = fields[:3]}), "copied")
+	testing.expect(t, h2_server_copy_request(&single, h2_server_test_summary(t, fields[:6])), "copied")
 	defer {
 		delete(single.storage)
 		delete(single.request.headers)
@@ -1611,6 +1637,64 @@ h2_server_copy_request_joins_cookie_fields :: proc(t: ^testing.T) {
 	if len(single.request.headers) == 2 {
 		testing.expect_value(t, single.request.headers[1], http.Header{"cookie", "a=1"})
 	}
+}
+
+// Header_Summary is public: a summary a host builds itself has no counts
+// from validation, so the copy counts its fields; one whose counts do not
+// match its fields is refused, never written past.
+@(test)
+h2_server_copy_request_counts_a_built_summary :: proc(t: ^testing.T) {
+	fields := []hpack.Field {
+		{":method", "GET", false},
+		{"accept", "*/*", false},
+		{"cookie", "a=1", true},
+		{"x-trace", "7", false},
+		{"cookie", "b=2", true},
+	}
+	built := http2.Header_Summary{fields = fields, method = "GET", path = "/"}
+	st: H2_Server_Stream
+	st.request.allocator = context.allocator
+	testing.expect(t, h2_server_copy_request(&st, built), "copied")
+	defer {
+		delete(st.storage)
+		delete(st.request.headers)
+	}
+	want := []http.Header{{"accept", "*/*"}, {"cookie", "a=1; b=2"}, {"x-trace", "7"}}
+	testing.expect_value(t, len(st.request.headers), len(want))
+	for header, i in st.request.headers {
+		if i < len(want) {
+			testing.expect_value(t, header, want[i])
+		}
+	}
+
+	Forged :: struct {
+		regular_fields, regular_bytes, cookies, cookie_bytes: u32,
+	}
+	// Too few fields, too few octets, a cookie too short, too many fields.
+	forgeries := []Forged{{1, 9, 1, 8}, {2, 4, 1, 8}, {2, 17, 1, 3}, {3, 17, 1, 8}}
+	for forgery, n in forgeries {
+		forged := built
+		forged.counted = true
+		forged.regular_fields, forged.regular_bytes = forgery.regular_fields, forgery.regular_bytes
+		forged.cookies, forged.cookie_bytes = forgery.cookies, forgery.cookie_bytes
+		refused: H2_Server_Stream
+		refused.request.allocator = context.allocator
+		testing.expectf(t, !h2_server_copy_request(&refused, forged), "forgery %d copied", n)
+		testing.expectf(t, refused.storage == nil && refused.request.headers == nil, "forgery %d", n)
+	}
+
+	// The true counts, marked counted, copy as validation's would.
+	honest := built
+	honest.counted = true
+	honest.regular_fields, honest.regular_bytes, honest.cookies, honest.cookie_bytes = 2, 17, 1, 8
+	same: H2_Server_Stream
+	same.request.allocator = context.allocator
+	testing.expect(t, h2_server_copy_request(&same, honest), "copied")
+	defer {
+		delete(same.storage)
+		delete(same.request.headers)
+	}
+	testing.expect_value(t, len(same.request.headers), len(want))
 }
 
 // A request may carry Host instead of :authority (RFC 9113 section 8.3.1);
@@ -1629,8 +1713,7 @@ h2_server_copy_request_takes_the_authority_from_host :: proc(t: ^testing.T) {
 	}
 	st: H2_Server_Stream
 	st.request.allocator = context.allocator
-	summary := http2.Header_Summary{fields = fields, method = "GET", scheme = "https", path = "//foo/../bar"}
-	testing.expect(t, h2_server_copy_request(&st, summary), "copied")
+	testing.expect(t, h2_server_copy_request(&st, h2_server_test_summary(t, fields)), "copied")
 	defer {
 		delete(st.storage)
 		delete(st.request.headers)
@@ -1642,19 +1725,27 @@ h2_server_copy_request_takes_the_authority_from_host :: proc(t: ^testing.T) {
 		testing.expect_value(t, st.request.headers[0], http.Header{"host", "example.org:8443"})
 	}
 
+	with_authority := []hpack.Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "example.org:8443", false},
+		{":path", "//foo/../bar", false},
+		{"host", "example.org:8443", false},
+	}
 	both: H2_Server_Stream
 	both.request.allocator = context.allocator
-	summary.authority = "example.org:8443"
-	testing.expect(t, h2_server_copy_request(&both, summary), "copied")
+	testing.expect(t, h2_server_copy_request(&both, h2_server_test_summary(t, with_authority)), "copied")
 	defer {
 		delete(both.storage)
 		delete(both.request.headers)
 	}
 	testing.expect_value(t, both.request.authority, "example.org:8443")
 
+	// A scheme that is not http or https may come with no authority.
+	other := []hpack.Field{{":method", "GET", false}, {":scheme", "x-other", false}, {":path", "/", false}}
 	none: H2_Server_Stream
 	none.request.allocator = context.allocator
-	testing.expect(t, h2_server_copy_request(&none, {fields = fields[:3], method = "GET", scheme = "https", path = "/"}), "copied")
+	testing.expect(t, h2_server_copy_request(&none, h2_server_test_summary(t, other)), "copied")
 	defer {
 		delete(none.storage)
 		delete(none.request.headers)

@@ -2749,10 +2749,10 @@ headers_owner_fields :: proc(owner: ^Headers_Owner) -> ([]hpack.Field, bool) {
 	return hpack.section_fields(&slot.section)
 }
 
-// headers_owner_fields and the fields' name tokens (hpack.section_tokens).
-headers_owner_section :: proc(owner: ^Headers_Owner) -> ([]hpack.Field, []u8, bool) {
+// headers_owner_fields and what the decoder learnt of them (Header_Decoded).
+headers_owner_section :: proc(owner: ^Headers_Owner) -> ([]hpack.Field, Header_Decoded, bool) {
 	if owner == nil || owner._pool == nil {
-		return nil, nil, false
+		return nil, {}, false
 	}
 
 	pool := owner._pool
@@ -2761,13 +2761,17 @@ headers_owner_section :: proc(owner: ^Headers_Owner) -> ([]hpack.Field, []u8, bo
 	slot := pool_header_slot(pool, owner^)
 
 	if slot == nil {
-		return nil, nil, false
+		return nil, {}, false
 	}
 
 	fields, ready := hpack.section_fields(&slot.section)
 	tokens, _ := hpack.section_tokens(&slot.section)
+	decoded := Header_Decoded {
+		tokens      = tokens,
+		well_formed = hpack.section_well_formed(&slot.section),
+	}
 
-	return fields, tokens, ready
+	return fields, decoded, ready
 }
 
 // An internal decoder borrow must be aborted/completed first. Rejection keeps

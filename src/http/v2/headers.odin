@@ -34,9 +34,27 @@ Header_Summary :: struct {
 	method, scheme, authority, path, protocol: string,
 	// Presence is independent of a possibly empty generic URI authority.
 	authority_present:                         bool,
+	// Validation filled the counts below. A summary built any other way
+	// has them zero and unset (h2_server_copy_request counts them then).
+	counted:                                   bool,
 	status:                                    u16,
 	content_length:                            Maybe(u64),
 	list_bytes:                                int,
+	// What a copy of the regular fields needs, counted as they were
+	// validated: the fields that are no cookie and their name and value
+	// octets, and the cookie fields with a value and those values' octets
+	// joined with "; ". Each is at most max_list_bytes.
+	regular_fields, regular_bytes:             u32,
+	cookies, cookie_bytes:                     u32,
+}
+
+// What the HPACK decoder learnt of a field section as it read it: each
+// field's name token (hpack.section_tokens), and whether every name and
+// value holds only the octets HTTP/2 allows (hpack.section_well_formed).
+// The zero value knows nothing: validation then looks at every field.
+Header_Decoded :: struct {
+	tokens:      []u8,
+	well_formed: bool,
 }
 
 // A malformed field section fails with Error_Code.Protocol_Error. It is always
@@ -50,7 +68,7 @@ headers_validate :: proc(
 	Header_Summary,
 	Error,
 ) {
-	return headers_validate_internal(fields, nil, kind, options, false)
+	return headers_validate_internal(fields, {}, kind, options, false)
 }
 
 headers_protocol_error :: proc() -> Error {
@@ -70,38 +88,6 @@ violation_scope :: proc(error: Error, scope: Error_Scope) -> Error_Scope {
 
 headers_token :: proc(s: string) -> bool {
 	return http.header_name_valid(s)
-}
-
-// A field name's octets after an optional leading ':': RFC 9110 tchar
-// without the upper case letters RFC 9113 section 8.2.1 refuses.
-@(rodata)
-headers_name_octets := [256]bool {
-	'0' ..= '9' = true,
-	'a' ..= 'z' = true,
-	'!'         = true,
-	'#'         = true,
-	'$'         = true,
-	'%'         = true,
-	'&'         = true,
-	'\''        = true,
-	'*'         = true,
-	'+'         = true,
-	'-'         = true,
-	'.'         = true,
-	'^'         = true,
-	'_'         = true,
-	'`'         = true,
-	'|'         = true,
-	'~'         = true,
-}
-
-// The octets a field value may not hold (RFC 9113 section 8.2.1): the
-// controls but HTAB, and DEL.
-@(rodata)
-headers_value_refused := [256]bool {
-	0x00 ..= 0x08 = true,
-	0x0a ..= 0x1f = true,
-	0x7f          = true,
 }
 
 // One Content-Length value: decimal digits, optionally between blanks. A
@@ -157,25 +143,9 @@ HEADERS_TOKEN_PATH :: u8(4)
 HEADERS_TOKEN_SCHEME :: u8(6)
 HEADERS_TOKEN_STATUS :: u8(8)
 HEADERS_TOKEN_CONTENT_LENGTH :: u8(28)
+HEADERS_TOKEN_COOKIE :: u8(32)
 HEADERS_TOKEN_HOST :: u8(38)
 HEADERS_TOKEN_TRANSFER_ENCODING :: u8(57)
-
-// A name no static entry has: its octets after an optional leading ':'.
-headers_name_valid :: proc(name: string, pseudo: bool) -> bool {
-	token := name[1:] if pseudo else name
-
-	if len(token) == 0 {
-		return false
-	}
-
-	for i in 0 ..< len(token) {
-		if !headers_name_octets[token[i]] {
-			return false
-		}
-	}
-
-	return true
-}
 
 // A :status value (RFC 9113 section 8.3.2): three digits. RFC 9110 section
 // 15 processes a status outside 100..599 like a 5xx, so any three digits
@@ -192,11 +162,11 @@ headers_status :: proc(value: string) -> (u16, bool) {
 	return status, status != 101
 }
 
-// tokens: the fields' name tokens (hpack.field_token), or empty to look
-// each name up.
+// decoded: what the decoder learnt of the fields, or zero to look at each
+// name and value here.
 headers_validate_internal :: proc(
 	fields: []hpack.Field,
-	tokens: []u8,
+	decoded: Header_Decoded,
 	kind: Header_Kind,
 	options: Header_Options,
 	ignore_connect_framing: bool,
@@ -210,11 +180,13 @@ headers_validate_internal :: proc(
 		return {}, error
 	}
 
+	tokens := decoded.tokens
 	assert(len(tokens) == 0 || len(tokens) == len(fields))
 	summary := Header_Summary {
 		fields     = fields,
 		tokens     = tokens,
 		list_bytes = list_bytes,
+		counted    = true,
 	}
 
 	seen: u8
@@ -229,21 +201,19 @@ headers_validate_internal :: proc(
 			return {}, headers_protocol_error()
 		}
 
-		// A name the static table has is valid as it is, and its token
-		// says which it is; any other is checked octet by octet.
 		token := tokens[at] if len(tokens) > 0 else hpack.field_token(name)
 		pseudo := name[0] == ':'
 
-		if token == hpack.FIELD_TOKEN_NONE && !headers_name_valid(name, pseudo) {
-			return {}, headers_protocol_error()
-		}
+		// The decoder checked every name and value as it read them, and
+		// the facts of a table entry went with it to every field that
+		// indexes it. Otherwise each is checked here, but a name the
+		// static table has, which is valid as it is.
+		if !decoded.well_formed {
+			if token == hpack.FIELD_TOKEN_NONE && !hpack.field_name_valid(name) {
+				return {}, headers_protocol_error()
+			}
 
-		if len(value) > 0 && (http.is_blank(value[0]) || http.is_blank(value[len(value) - 1])) {
-			return {}, headers_protocol_error()
-		}
-
-		for i in 0 ..< len(value) {
-			if headers_value_refused[value[i]] {
+			if !hpack.field_value_valid(value) {
 				return {}, headers_protocol_error()
 			}
 		}
@@ -298,6 +268,19 @@ headers_validate_internal :: proc(
 		}
 
 		regular = true
+
+		if token != HEADERS_TOKEN_COOKIE {
+			summary.regular_fields += 1
+			summary.regular_bytes += u32(len(name) + len(value))
+		} else if len(value) > 0 {
+			// Joined with "; ", as request_cookies_size counts them.
+			if summary.cookies > 0 {
+				summary.cookie_bytes += 2
+			}
+
+			summary.cookies += 1
+			summary.cookie_bytes += u32(len(value))
+		}
 
 		// RFC 9110 section 6.5.1: no field that frames, routes,
 		// authenticates or carries cookies, in either direction (the
@@ -1208,13 +1191,14 @@ message_init :: proc(
 // owning section. On every rejection both state and input remain unchanged.
 // Resource failure does not imply HPACK synchronization: finish decoding or
 // close the connection before discarding an oversized compressed field block.
-// tokens: the fields' name tokens, as headers_validate_internal takes them.
+// decoded: what the decoder learnt of the fields, as headers_validate_internal
+// takes it.
 message_headers :: proc(
 	state: ^Message_State,
 	fields: []hpack.Field,
 	end_stream: bool,
 	options := DEFAULT_HEADER_OPTIONS,
-	tokens: []u8 = nil,
+	decoded := Header_Decoded{},
 ) -> (
 	Header_Summary,
 	Error,
@@ -1258,7 +1242,7 @@ message_headers :: proc(
 
 	summary, error := headers_validate_internal(
 		fields,
-		tokens,
+		decoded,
 		kind,
 		options,
 		ignore_connect_framing,

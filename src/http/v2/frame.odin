@@ -1003,7 +1003,7 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				return result
 			}
 
-			fields, tokens, ready := headers_owner_section(&block._owner)
+			fields, decoded, ready := headers_owner_section(&block._owner)
 
 			if !ready {
 				result.error, result.scope = control_internal_error()
@@ -1060,7 +1060,7 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 					extended_connect_enabled = s._config.role == .Server &&
 					s._local_settings._advertised.enable_connect_protocol,
 				},
-				tokens,
+				decoded,
 			)
 
 			if error != nil {
