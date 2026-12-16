@@ -1788,10 +1788,10 @@ journal_order_valid :: proc(c: ^Connection) -> bool {
 	return ok && live == c.tx_used
 }
 
-// Sends one packet of PACKET_STREAM_FRAMES journal entries, held by the
+// Sends one packet of JOURNAL_PACKET_FRAMES journal entries, held by the
 // model in app_pkts slot.
 journal_send_held :: proc(t: ^testing.T, c: ^Connection, slot: int, pn: u64) {
-	for _ in 0 ..< PACKET_STREAM_FRAMES {
+	for _ in 0 ..< JOURNAL_PACKET_FRAMES {
 		testing.expect(t, record_tx(c, {pn = pn, done = true}))
 	}
 
@@ -1818,7 +1818,7 @@ journal_acknowledge_every_other :: proc(c: ^Connection) {
 }
 
 // A journal whose order is full, TX_ORDER entries of which half are no
-// longer live, with CONNECTION_PACKETS packets of PACKET_STREAM_FRAMES
+// longer live, with CONNECTION_PACKETS packets of JOURNAL_PACKET_FRAMES
 // entries each in flight, held by the model in app_pkts.
 journal_order_full_fixture :: proc(t: ^testing.T, c: ^Connection) -> (next: u64) {
 	for slot in 0 ..< CONNECTION_PACKETS {
@@ -1868,7 +1868,7 @@ journal_retry_finds_lost_entries_with_the_order_full :: proc(t: ^testing.T) {
 	c.done_sent = true
 	journal_lost(c, lost[:])
 	testing.expect(t, !c.done_sent)
-	testing.expect_value(t, c.tx_used, len(c.tx) - len(lost) * PACKET_STREAM_FRAMES)
+	testing.expect_value(t, c.tx_used, len(c.tx) - len(lost) * JOURNAL_PACKET_FRAMES)
 	testing.expect_value(t, c.tx_order_n, TX_ORDER)
 	testing.expect(t, journal_order_valid(c))
 
@@ -1877,13 +1877,13 @@ journal_retry_finds_lost_entries_with_the_order_full :: proc(t: ^testing.T) {
 	}
 
 	sync_tx(c)
-	testing.expect_value(t, c.tx_used, len(c.tx) - 16 * PACKET_STREAM_FRAMES)
+	testing.expect_value(t, c.tx_used, len(c.tx) - 16 * JOURNAL_PACKET_FRAMES)
 	testing.expect_value(t, c.tx_order_n, TX_ORDER)
 	testing.expect(t, journal_order_valid(c))
 	testing.expect_value(t, journal_unheld(c), 0)
 	// A lost packet already retried, or never in the journal, changes nothing.
 	journal_lost(c, []u64{lost[0], next + 10})
-	testing.expect_value(t, c.tx_used, len(c.tx) - 16 * PACKET_STREAM_FRAMES)
+	testing.expect_value(t, c.tx_used, len(c.tx) - 16 * JOURNAL_PACKET_FRAMES)
 	journal_send_held(t, c, 0, next)
 	testing.expect_value(t, c.tx_order_lo, 0)
 	testing.expect_value(t, c.tx_order_n, c.tx_used)
@@ -1920,7 +1920,7 @@ journal_clear_after_a_rejected_0rtt_forgets_every_entry :: proc(t: ^testing.T) {
 	journal_lost(c, []u64{0, next - 1})
 	testing.expect_value(t, c.tx_used, 0)
 	journal_send_held(t, c, 0, next)
-	testing.expect_value(t, c.tx_order_n, PACKET_STREAM_FRAMES)
+	testing.expect_value(t, c.tx_order_n, JOURNAL_PACKET_FRAMES)
 	testing.expect(t, journal_order_valid(c))
 }
 

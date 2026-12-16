@@ -907,15 +907,21 @@ record_tx :: proc(c: ^Connection, t: Tx_Packet) -> bool {
 	unreachable()
 }
 
-// At most this many frames share a packet, and the journal holds this many
-// for every packet in flight.
-PACKET_STREAM_FRAMES :: 4
-TX_FRAMES :: CONNECTION_PACKETS * PACKET_STREAM_FRAMES
+// At most this many frames share a packet: tiny responses, many to a
+// packet, each take a frame.
+PACKET_STREAM_FRAMES :: 8
+// The journal holds this many frames for every packet in flight on average,
+// not PACKET_STREAM_FRAMES for each: a packet takes no more frames than the
+// journal has free (send_owned_stream), so a full journal holds back stream
+// data until an ACK or a loss frees entries, while ACKs and probes still go.
+JOURNAL_PACKET_FRAMES :: 4
+TX_FRAMES :: CONNECTION_PACKETS * JOURNAL_PACKET_FRAMES
 // The journal's order holds twice the journal, so squeezing out the entries
 // no longer live always frees half of it.
 TX_ORDER :: 2 * TX_FRAMES
 
 #assert(TX_FRAMES <= 1 << 16)
+#assert(PACKET_STREAM_FRAMES >= JOURNAL_PACKET_FRAMES)
 #assert(K_MAX_DATAGRAM < 1 << 16)
 #assert(size_of(Tx_Packet) == 40)
 
@@ -1199,6 +1205,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 
 		for f in frames[:count] {
 			sent := &c.bufs[f.slot]
+			assert(f.n >= 0 && f.n <= int(max(u16)))
 
 			if !record_tx(
 				c,

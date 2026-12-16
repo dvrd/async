@@ -380,8 +380,10 @@ Connection :: struct {
 	aead_sealed_phase:                           u8,
 	aead_failed:                                 u64,
 	// The frames of the application packets in flight, an entry each
-	// (record_tx): up to PACKET_STREAM_FRAMES for every packet the recovery
-	// model holds. Entries past tx_end are all free; tx_used are in use.
+	// (record_tx): JOURNAL_PACKET_FRAMES per packet the recovery model holds
+	// on average, up to PACKET_STREAM_FRAMES for one packet, which takes no
+	// more than are free. Entries past tx_end are all free; tx_used are in
+	// use.
 	tx:                                          [TX_FRAMES]Tx_Packet,
 	tx_end, tx_used:                             int,
 	// The journal's entries by packet number, in the order record_tx made

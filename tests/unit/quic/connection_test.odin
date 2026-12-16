@@ -1066,11 +1066,26 @@ reset_terminal_clears_the_journal_and_its_order :: proc(t: ^testing.T) {
 	testing.expect(t, c.tx_order_n == 1 && journal_order_live(c, 0))
 }
 
+// The STREAM frames packet i of ack_work_fixture carries: the first
+// ACK_WORK_FULL_PACKETS as many as a packet may (8), the next as many four,
+// the others two: 256 journal entries in all, the whole journal.
+ACK_WORK_FULL_PACKETS :: 16
+
+ack_work_fixture_frames :: proc(i: int) -> int {
+	if i < ACK_WORK_FULL_PACKETS {
+		return PACKET_STREAM_FRAMES
+	}
+
+	return 4 if i < 2 * ACK_WORK_FULL_PACKETS else 2
+}
+
+#assert(PACKET_STREAM_FRAMES == 8 && CONNECTION_PACKETS == 64 && TX_FRAMES == 256)
+
 // A connection whose tables of sent 1-RTT packets are full: CONNECTION_PACKETS
 // packets in the recovery model, numbered three apart, packet i carrying the
-// whole of stream 4i in PACKET_STREAM_FRAMES STREAM frames, the last with
-// FIN, and CRYPTO byte i, and the first ones a connection ID control frame.
-// The caller releases the stream pool.
+// whole of stream 4i in ack_work_fixture_frames(i) STREAM frames, the last
+// with FIN, and CRYPTO byte i, and the first ones a connection ID control
+// frame. The caller releases the stream pool.
 ack_work_fixture :: proc(t: ^testing.T, c: ^Connection) {
 	testing.expect_value(
 		t,
@@ -1116,15 +1131,16 @@ ack_work_fixture :: proc(t: ^testing.T, c: ^Connection) {
 		b.sent = b.n
 		b.fin = true
 		b.fin_sent = true
-		chunk := CONNECTION_STREAM_BYTES / PACKET_STREAM_FRAMES
+		frames := ack_work_fixture_frames(i)
+		chunk := CONNECTION_STREAM_BYTES / frames
 
-		for j in 0 ..< PACKET_STREAM_FRAMES {
+		for j in 0 ..< frames {
 			frame := Tx_Packet {
 				pn     = pn,
 				id     = b.id,
 				offset = u64(j * chunk),
 				n      = u16(chunk),
-				fin    = j == PACKET_STREAM_FRAMES - 1,
+				fin    = j == frames - 1,
 			}
 			testing.expect(t, record_tx(c, frame))
 		}
@@ -1149,7 +1165,7 @@ ack_work_search :: proc(n: int) -> int {
 	return int(bits.log2(uint(n))) + 1
 }
 
-// The steps a journal entry of ack_work_fixture, a STREAM frame of 64 octets,
+// The steps a journal entry of ack_work_fixture, a STREAM frame of up to 128 octets,
 // takes when acknowledged or lost: the walk, two lookups of its stream of up
 // to two probes, a segment and up to two words of its bits, and the
 // frontier check or a block given back.
@@ -1179,7 +1195,7 @@ ack_work_bound :: proc(ranges, packets, lost: int) -> int {
 	// byte marked and passed.
 	bound += 3 * CONNECTION_PACKETS + 2 * packets
 	// The journal entries acknowledged or lost.
-	bound += packets * PACKET_STREAM_FRAMES * ACK_WORK_ENTRY_STEPS
+	bound += min(packets * PACKET_STREAM_FRAMES, TX_FRAMES) * ACK_WORK_ENTRY_STEPS
 	return bound
 }
 

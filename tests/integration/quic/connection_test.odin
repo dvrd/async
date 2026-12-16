@@ -4010,8 +4010,9 @@ conn_multi_stream_fins_survive_loss :: proc(t: ^testing.T) {
 }
 
 // Small responses of many streams fill packets with several frames each: the
-// journal, one entry per frame, holds as many as the packets in flight can
-// carry, so the window, not the journal, decides what goes out before an ACK.
+// journal, one entry per frame, holds JOURNAL_PACKET_FRAMES per packet in
+// flight on average, more than a hundred responses take, so the window, not
+// the journal, decides what goes out before an ACK.
 @(test)
 conn_journal_holds_the_frames_of_every_packet_in_flight :: proc(t: ^testing.T) {
 	limits := wide_limits()
@@ -4049,6 +4050,128 @@ conn_journal_holds_the_frames_of_every_packet_in_flight :: proc(t: ^testing.T) {
 	}
 
 	testing.expectf(t, waiting == 0, "%d streams wait for an ACK", waiting)
+}
+
+// A packet carries the frames of eight small responses, and a ninth waits
+// for the next packet (PACKET_STREAM_FRAMES, chosen by measurement: plans,
+// h3frames).
+@(test)
+conn_packet_carries_eight_streams :: proc(t: ^testing.T) {
+	limits := wide_limits()
+	limits.max_streams = 128
+	limits.recv_max_streams = 128
+	p := open_pair(t, limits, false, bulk_windows())
+	defer close_pair(p)
+	settle(t, p)
+	STREAMS :: 9
+	body: [8]u8
+
+	for s in 0 ..< STREAMS {
+		n, e := quic.write(p.client, u64(4 * s), body[:], true)
+		testing.expect(t, n == len(body) && e == .None)
+	}
+
+	used := p.client.tx_used
+	sent, e := post(p, p.client, {drop = true})
+	testing.expect(t, sent > 0 && e == .None)
+	testing.expect_value(t, p.client.tx_used - used, 8)
+	waiting := 0
+
+	for s in 0 ..< STREAMS {
+		if b := quic.find_buf(p.client, u64(4 * s)); b != nil && !b.fin_sent {
+			waiting += 1
+		}
+	}
+
+	testing.expect_value(t, waiting, 1)
+}
+
+// The journal is sized for JOURNAL_PACKET_FRAMES frames per packet in
+// flight, not PACKET_STREAM_FRAMES: when packets of many small frames fill
+// it, a packet takes only as many frames as it has free, the stream data
+// after waits, and the connection goes on. Rounds of 99 streams leave the
+// journal's free entries off the multiples of a full packet, so the packet
+// that fills it has fewer entries free (2) than streams due. Once the peer's
+// ACKs free the entries, every byte arrives.
+@(test)
+conn_full_journal_holds_stream_data_back :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	limits := wide_limits()
+	limits.max_streams = 128
+	limits.recv_max_streams = 128
+	p := open_pair(t, limits, false, bulk_windows())
+	defer close_pair(p)
+	settle(t, p)
+	STREAMS :: 99
+	ROUNDS :: 2 * quic.TX_FRAMES / STREAMS + 1
+	body: [4]u8
+	full := false
+	capped := false
+
+	for round in 0 ..< ROUNDS {
+		for s in 0 ..< STREAMS {
+			for &b, i in body {
+				b = u8(round * 7 + s + i)
+			}
+
+			n, e := quic.write(p.client, u64(4 * s), body[:], round == ROUNDS - 1)
+			testing.expect(t, n == len(body) && e == .None)
+		}
+
+		for _ in 0 ..< 64 {
+			free := len(p.client.tx) - p.client.tx_used
+			used := p.client.tx_used
+			sent, e := post(p, p.client, {drop = true})
+			testing.expect(t, e == .None || e == .Congestion)
+			recorded := p.client.tx_used - used
+			testing.expectf(t, recorded <= free, "%d entries recorded, %d free", recorded, free)
+			full = full || p.client.tx_used == len(p.client.tx)
+			capped = capped || recorded > 0 && recorded == free && free % 8 != 0
+
+			if sent == 0 {
+				break
+			}
+		}
+	}
+
+	testing.expect(t, full, "the journal never filled")
+	testing.expect(t, capped, "no packet was held to the entries free")
+	testing.expect_value(t, p.client.phase, quic.Connection_Phase.Established)
+
+	for _ in 0 ..< 64 {
+		settle(t, p)
+		timer := quic.connection_timer(p.client, us(p.link.now))
+
+		if !timer.armed || timer.kind == .None {
+			break
+		}
+
+		p.link.now = max(p.link.now, tick_of(timer.at))
+		packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+		n, err := quic.connection_on_timeout(p.client, timer.at, packet[:])
+		testing.expect_value(t, err, quic.Connection_Error.None)
+
+		if n > 0 {
+			src, dst := endpoint(p.client, p)
+			testing.expect(t, sim.send(&p.link, src, dst, packet[:n], {}) == .None)
+		}
+
+		testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+	}
+
+	settle(t, p)
+
+	for s in 0 ..< STREAMS {
+		got: [ROUNDS * len(body) + 1]u8
+		n, fin, e := quic.read(p.server, u64(4 * s), got[:])
+		testing.expectf(t, e == .None && fin && n == ROUNDS * len(body), "stream %d: %d bytes", s, n)
+
+		for round in 0 ..< ROUNDS {
+			for i in 0 ..< len(body) {
+				testing.expect_value(t, got[round * len(body) + i], u8(round * 7 + s + i))
+			}
+		}
+	}
 }
 
 // A packet that took the last frames of every stream with data leaves the
