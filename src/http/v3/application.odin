@@ -1562,12 +1562,43 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 	}
 
 	slot.rate_blocked = false
+	// A response to HEAD, and a 204 or 304, carries no content (RFC 9110
+	// section 6.4.1): none is written, whatever the handler supplied.
+	if slot.request.method == "HEAD" ||
+	   slot.response.status == 204 ||
+	   slot.response.status == 304 {
+		slot.body_at = len(slot.response.body)
+		slot.stream_done = true
+	}
+
+	// Only a 2xx answer opens the tunnel: a duplex handler set on a refusal
+	// is never resumed (it is dropped with the request).
+	duplex := slot.extended && slot.response.duplex.resume != nil && slot.response.status < 300
 
 	for _ in 0 ..< STREAM_WRITE_STEPS {
+		// The wire takes the body's frames behind the head while it has room,
+		// so a head, a short body and the stream's end leave in one write, as
+		// nginx sends a response's header and body as one chain.
+		if !duplex {
+			switch live_response_fill(s, slot) {
+			case .Failed:
+				return
+			case .More:
+				continue
+			case .Held, .Full:
+			}
+		}
+
 		if slot.response_at < slot.response_n {
-			piece := slot.response_wire[slot.response_at:min(slot.response_n, slot.response_at +
-				quic.CONNECTION_STREAM_BYTES)]
-			n, e := bounded_stream_write(&s.transport, slot.id, piece, false)
+			to := min(slot.response_n, slot.response_at + quic.CONNECTION_STREAM_BYTES)
+			// The end goes with the last octets when nothing else is to come.
+			fin := to == slot.response_n && live_response_ended(slot) && !duplex
+			n, e := bounded_stream_write(
+				&s.transport,
+				slot.id,
+				slot.response_wire[slot.response_at:to],
+				fin,
+			)
 
 			if slot.rate_started {
 				slot.rate_octets += i64(n)
@@ -1589,7 +1620,7 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 
 			// The stream took less than offered: it is full until the peer
 			// acknowledges or grants more.
-			if n < len(piece) {
+			if slot.response_at < to {
 				slot.rate_blocked = true
 				slot.rate_started = true
 				return
@@ -1598,153 +1629,213 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 			if slot.response_at < slot.response_n {
 				continue
 			}
+
+			slot.response_at = 0
+			slot.response_n = 0
+
+			if fin && n > 0 {
+				live_response_sent(s, slot)
+				return
+			}
 		}
 
-		// Only a 2xx answer opens the tunnel: a duplex handler set on a refusal
-		// is never resumed (it is dropped with the request).
-		if slot.extended && slot.response.duplex.resume != nil && slot.response.status < 300 {
+		if duplex {
 			if s.config.request_phases.enabled && slot.phase == .Connect_Accept {
 				slot.phase = .Tunnel
 				slot.phase_until = 0
 			}
 
-			if !extended_server_step(s, slot) {
-				return
-			}
-
+			_ = extended_server_step(s, slot)
 			return
 		}
 
-		slot.response_at = 0
-		slot.response_n = 0
-		chunk: [1024]u8
-		count := 0
-
-		// A response to HEAD, and a 204 or 304, carries no content (RFC 9110
-		// section 6.4.1): none is written, whatever the handler supplied.
-		if slot.request.method == "HEAD" ||
-		   slot.response.status == 204 ||
-		   slot.response.status == 304 {
-			slot.body_at = len(slot.response.body)
-			slot.stream_done = true
-		}
-
-		if slot.body_at < len(slot.response.body) {
-			count = copy(chunk[:], slot.response.body[slot.body_at:])
-			slot.body_at += count
-		} else if slot.response.stream.next != nil && !slot.stream_done {
-			status: Stream_Status
-			count, status = slot.response.stream.next(slot.response.stream.data, chunk[:])
-
-			// A producer that breaks its contract is a fault of its own
-			// response, like one that reports failure.
-			if count < 0 || count > len(chunk) {
-				_ = live_stream_error(s, slot, .H3_Internal_Error, .Handler)
+		if !live_response_ended(slot) {
+			// The wire went out whole and the response goes on: the next
+			// frame, unless the producer has nothing now.
+			switch live_response_fill(s, slot) {
+			case .Held, .Failed:
 				return
+			case .More, .Full:
 			}
 
-			switch status {
-			case .Pending:
-				if count != 0 {
-					_ = live_stream_error(s, slot, .H3_Internal_Error, .Handler)
-				}
-
-				return
-			case .Failed:
-				_ = live_stream_error(s, slot, .H3_Internal_Error, .Handler)
-				return
-			case .Done:
-				slot.stream_done = true
-			case .Chunk:
-				if count == 0 {
-					_ = live_stream_error(s, slot, .H3_Internal_Error, .Handler)
-					return
-				}
-			}
-
-		} else {
-			slot.stream_done = true
-		}
-
-		if count > 0 {
-			n, e := frame_encode(slot.response_wire[:], FRAME_DATA, chunk[:count])
-
-			if e != nil {
-				die_h3(s, "response data", e, .None)
-				return
-			}
-
-			slot.response_n = n
-			used_mark(&slot.wire_used, n)
 			continue
 		}
 
-		if slot.stream_done {
-			if !slot.response_trailers_sent && len(slot.response.trailers) > 0 {
-				frame_n, trailer_error, trailer_error_scope := trailer_frame(
-					&s.qpack,
-					&s.enc,
-					&s.encoder,
-					slot.id,
-					slot.response_wire[:],
-					slot.response.trailers,
-				)
+		_, e := bounded_stream_write(&s.transport, slot.id, nil, true)
 
-				// A trailer section that failed may have written part of
-				// itself: the whole wire is wiped with the block.
-				used_mark(
-					&slot.wire_used,
-					frame_n if trailer_error == nil else len(slot.response_wire),
-				)
-
-				// Trailers the peer's field section limit does not admit are
-				// the handler's to answer for, on its stream.
-				if trailer_error == .Limit_Exceeded || trailer_error == .Destination_Undersized {
-					_ = live_stream_error(s, slot, .H3_Internal_Error, .Handler)
-					return
-				}
-
-				if trailer_error != nil {
-					die_h3(s, "response trailers", trailer_error, trailer_error_scope)
-					return
-				}
-
-				slot.response_n = frame_n
-				slot.response_trailers_sent = true
-				continue
-			}
-
-			_, e := bounded_stream_write(&s.transport, slot.id, nil, true)
-
-			if stream_write_wait(e) {
-				slot.rate_blocked = true
-				slot.rate_started = true
-				return
-			}
-
-			if e != .None {
-				if _, stopped := quic.receive_stop_error(&s.transport, slot.id); stopped {
-					_ = live_cancel_request(s, slot, .Peer_Reset)
-					return
-				}
-
-				die(s, "response fin")
-				return
-			}
-
-			// A refused request was answered without reading the rest of it:
-			// with the response complete, the client is asked to stop
-			// sending what is left (RFC 9114 section 4.1, H3_NO_ERROR).
-			if slot.refused != 0 && !slot.fin {
-				_ = quic.stop_sending_with_error(&s.transport, slot.id, u64(Error_Code.H3_No_Error))
-			}
-
-			slot.request.completed = true
-			slot.sent = true
-			live_release(s, slot, .Completed)
+		if stream_write_wait(e) {
+			slot.rate_blocked = true
+			slot.rate_started = true
 			return
 		}
+
+		if e != .None {
+			if _, stopped := quic.receive_stop_error(&s.transport, slot.id); stopped {
+				_ = live_cancel_request(s, slot, .Peer_Reset)
+				return
+			}
+
+			die(s, "response fin")
+			return
+		}
+
+		live_response_sent(s, slot)
+		return
 	}
+}
+
+// What live_response_fill did: put a frame on the wire (More), found no room
+// for the next (Full), found nothing to put now or the response complete
+// (Held), or failed the stream or the connection (Failed).
+Response_Fill :: enum u8 {
+	More,
+	Full,
+	Held,
+	Failed,
+}
+
+// Whether every frame of the response is on the wire, so the stream's end
+// may follow its last octets.
+live_response_ended :: proc(slot: ^In_Stream) -> bool {
+	if !slot.stream_done {
+		return false
+	}
+
+	return slot.response_trailers_sent || len(slot.response.trailers) == 0
+}
+
+// Puts the response's next frame behind what the wire holds: a DATA frame of
+// the next body chunk (at most 1 KiB) when the wire has room for it, the
+// trailers once the body is done and the wire is empty.
+live_response_fill :: proc(s: ^Live, slot: ^In_Stream) -> Response_Fill {
+	DATA_HEADER :: 3
+	#assert(DATA_HEADER >= 1 + 2)
+	CHUNK :: 1024
+
+	if live_response_ended(slot) {
+		return .Held
+	}
+
+	if slot.stream_done {
+		// The trailers' frame takes the whole wire.
+		if slot.response_n > 0 {
+			return .Full
+		}
+
+		frame_n, trailer_error, trailer_error_scope := trailer_frame(
+			&s.qpack,
+			&s.enc,
+			&s.encoder,
+			slot.id,
+			slot.response_wire[:],
+			slot.response.trailers,
+		)
+
+		// A trailer section that failed may have written part of itself: the
+		// whole wire is wiped with the block.
+		used_mark(&slot.wire_used, frame_n if trailer_error == nil else len(slot.response_wire))
+
+		// Trailers the peer's field section limit does not admit are the
+		// handler's to answer for, on its stream.
+		if trailer_error == .Limit_Exceeded || trailer_error == .Destination_Undersized {
+			_ = live_stream_error(s, slot, .H3_Internal_Error, .Handler)
+			return .Failed
+		}
+
+		if trailer_error != nil {
+			die_h3(s, "response trailers", trailer_error, trailer_error_scope)
+			return .Failed
+		}
+
+		slot.response_n = frame_n
+		slot.response_trailers_sent = true
+		return .More
+	}
+
+	if len(slot.response_wire) - slot.response_n < DATA_HEADER + CHUNK {
+		return .Full
+	}
+
+	// The chunk is placed past the frame header's room, then the header is
+	// written before it: one copy of the body into the wire.
+	payload := slot.response_wire[slot.response_n + DATA_HEADER:][:CHUNK]
+	count := 0
+
+	if slot.body_at < len(slot.response.body) {
+		count = copy(payload, slot.response.body[slot.body_at:])
+		slot.body_at += count
+	} else if slot.response.stream.next != nil {
+		status: Stream_Status
+		count, status = slot.response.stream.next(slot.response.stream.data, payload)
+
+		// A producer that breaks its contract is a fault of its own response,
+		// like one that reports failure.
+		if count < 0 || count > len(payload) {
+			_ = live_stream_error(s, slot, .H3_Internal_Error, .Handler)
+			return .Failed
+		}
+
+		switch status {
+		case .Pending:
+			if count != 0 {
+				_ = live_stream_error(s, slot, .H3_Internal_Error, .Handler)
+				return .Failed
+			}
+
+			return .Held
+		case .Failed:
+			_ = live_stream_error(s, slot, .H3_Internal_Error, .Handler)
+			return .Failed
+		case .Done:
+			slot.stream_done = true
+		case .Chunk:
+			if count == 0 {
+				_ = live_stream_error(s, slot, .H3_Internal_Error, .Handler)
+				return .Failed
+			}
+		}
+
+	} else {
+		slot.stream_done = true
+	}
+
+	if count == 0 {
+		return .More
+	}
+
+	header: [DATA_HEADER]u8
+	header_n, e := frame_header_encode(header[:], FRAME_DATA, u64(count))
+
+	if e != nil {
+		die_h3(s, "response data", e, .None)
+		return .Failed
+	}
+
+	at := slot.response_n + DATA_HEADER - header_n
+	copy(slot.response_wire[at:], header[:header_n])
+
+	if at > slot.response_n {
+		// A shorter header: the frame moves down to follow what the wire holds.
+		copy(slot.response_wire[slot.response_n:], slot.response_wire[at:][:header_n + count])
+	}
+
+	slot.response_n += header_n + count
+	used_mark(&slot.wire_used, slot.response_n + DATA_HEADER - header_n)
+	return .More
+}
+
+// The response's last octets and its end were taken: the request is done.
+live_response_sent :: proc(s: ^Live, slot: ^In_Stream) {
+	// A refused request was answered without reading the rest of it: with the
+	// response complete, the client is asked to stop sending what is left
+	// (RFC 9114 section 4.1, H3_NO_ERROR).
+	if slot.refused != 0 && !slot.fin {
+		_ = quic.stop_sending_with_error(&s.transport, slot.id, u64(Error_Code.H3_No_Error))
+	}
+
+	slot.request.completed = true
+	slot.sent = true
+	live_release(s, slot, .Completed)
 }
 
 live_send_application :: proc(s: ^Live) {
@@ -3771,6 +3862,9 @@ stream_write_wait :: proc(error: quic.Connection_Error) -> bool {
 
 // quic.write admits all bytes or none. A peer can advertise less than one
 // HTTP output chunk; probe bounded prefixes without inspecting private credit.
+// The stream's end (fin) goes only with the whole of data: a prefix taken
+// alone leaves it for a later write, so fewer octets than data were taken
+// means the end was not.
 bounded_stream_write :: proc(
 	transport: ^quic.Connection,
 	id: u64,
@@ -3781,14 +3875,21 @@ bounded_stream_write :: proc(
 		return quic.write(transport, id, data, fin)
 	}
 
-	assert(!fin && len(data) <= quic.CONNECTION_STREAM_BYTES)
+	assert(len(data) <= quic.CONNECTION_STREAM_BYTES)
 	#assert(quic.CONNECTION_STREAM_BYTES <= 256)
-	amount := len(data)
+	n, error := quic.write(transport, id, data, fin)
 
-	for _ in 0 ..< 9 {
-		n, error := quic.write(transport, id, data[:amount], false)
+	if error != .Flow_Control || n != 0 || len(data) == 1 {
+		return n, error
+	}
+
+	amount := max(1, len(data) / 2)
+
+	for _ in 0 ..< 8 {
+		n, error = quic.write(transport, id, data[:amount], false)
 
 		if error != .Flow_Control || n != 0 || amount == 1 {
+			assert(n < len(data))
 			return n, error
 		}
 

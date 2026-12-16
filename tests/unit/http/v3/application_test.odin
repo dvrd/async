@@ -3497,3 +3497,85 @@ h3_rate_walk_at_the_same_millisecond_changes_nothing :: proc(t: ^testing.T) {
 
 	testing.expect(t, skipped > 1000, "the run never repeated a millisecond")
 }
+
+// A response's head, its body's DATA frames and the stream's end go to the
+// transport together: live_response_fill puts each frame behind the head on
+// the wire (the body copied once, behind a header of its minimal length), and
+// the write that takes the last octets carries the end, as nginx sends a
+// response's header and body as one chain. Bodies of 13 octets (a one-octet
+// DATA length) and 100 (two octets) are checked.
+@(test)
+h3_response_head_body_and_end_leave_in_one_write :: proc(t: ^testing.T) {
+	for size in ([]int{13, 100}) {
+		p := open_pair(t)
+		s := new(Live)
+		original := p.server
+		p.server = &s.transport
+		assert(
+			quic.connection_init(
+				&s.transport,
+				{
+					role = .Server,
+					local_cid = []u8{8, 7, 6, 5, 4, 3, 2, 1},
+					peer_cid = []u8{1, 2, 3, 4, 5, 6, 7, 8},
+					material = material_of(p.flight),
+					limits = wide_limits(),
+					windows = {send = 1 << 20, recv = 1 << 20, allocator = context.allocator},
+					max_datagram = 1200,
+				},
+			) ==
+			.None,
+		)
+		pair_settle(t, p)
+		n, e := quic.write(p.client, 0, []u8{1}, true)
+		assert(n == 1 && e == .None)
+		pair_settle(t, p)
+		s.adopted = true
+		assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+
+		body := make([]u8, size)
+		for &b, i in body {
+			b = u8('a' + i % 26)
+		}
+		slot := live_in_stream(s, 0)
+		slot.ready = true
+		slot.dispatched = true
+		slot.response.status = 200
+		slot.response.body = body
+		assert(live_slot_response_wire(s, slot))
+		head := []u8{0x01, 0x02, 0x00, 0x00}
+		copy(slot.response_wire, head)
+		slot.response_n = len(head)
+
+		testing.expect_value(t, live_response_fill(s, slot), Response_Fill.More)
+		length := 1 if size < 64 else 2
+		frame := len(head) + 1 + length + size
+		testing.expect_value(t, slot.response_n, frame)
+		testing.expect_value(t, u64(slot.response_wire[len(head)]), FRAME_DATA)
+		testing.expect(
+			t,
+			string(slot.response_wire[len(head) + 1 + length:frame]) == string(body),
+			"the body follows its DATA header",
+		)
+		testing.expect_value(t, live_response_fill(s, slot), Response_Fill.More)
+		testing.expect(t, slot.stream_done && live_response_ended(slot), "the body is done")
+		testing.expect_value(t, live_response_fill(s, slot), Response_Fill.Held)
+
+		live_write_response(s, slot)
+		testing.expect(t, !s.dead && slot.released && slot.sent, "the response went out whole")
+		buffer := quic.find_buf(&s.transport, 0)
+		testing.expect(t, buffer != nil && buffer.fin, "the end went with the octets")
+		if buffer != nil {
+			testing.expect_value(t, buffer.n, frame)
+		}
+
+		live_slot_free(s, slot)
+		qpack_transport_destroy(&s.qpack)
+		live_slots_free(s)
+		quic.connection_destroy(&s.transport)
+		free(s)
+		delete(body)
+		p.server = original
+		close_pair(p)
+	}
+}

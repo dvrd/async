@@ -94,23 +94,43 @@ frame_encode :: proc(dst: []u8, type: u64, payload: []u8) -> (int, Error) {
 		return 0, .Overlapping_Buffers
 	}
 
+	header, header_error := frame_header_encode(dst, type, u64(len(payload)))
+
+	if header_error != nil {
+		return 0, header_error
+	}
+
+	if len(payload) > 0 {
+		copy(dst[header:], payload)
+	}
+
+	return total, {}
+}
+
+// A frame's type and length, the payload left to the caller: a writer that
+// places the payload itself (live_response_fill) copies it once.
+frame_header_encode :: proc(dst: []u8, type: u64, length: u64) -> (int, Error) {
+	if frame_reserved(type) {
+		return 0, .Invalid_Input
+	}
+
+	if length > MAX_FRAME_PAYLOAD {
+		return 0, .Invalid_Input
+	}
+
 	wrote, encoded := varint_encode(dst, type)
 
 	if encoded != nil {
 		return 0, encoded
 	}
 
-	wrote_len, encoded_len := varint_encode(dst[wrote:], u64(len(payload)))
+	wrote_length, encoded_length := varint_encode(dst[wrote:], length)
 
-	if encoded_len != nil {
-		return 0, encoded_len
+	if encoded_length != nil {
+		return 0, encoded_length
 	}
 
-	if len(payload) > 0 {
-		copy(dst[wrote + wrote_len:], payload)
-	}
-
-	return total, {}
+	return wrote + wrote_length, {}
 }
 
 // Fixed-size control payloads must be exactly one varint. PUSH_PROMISE is a
