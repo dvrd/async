@@ -1197,3 +1197,29 @@ listener_refusal_spent_budget_costs_an_address_nothing :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.refusal_addresses[addresses].peer.address, late.address)
 	testing.expect_value(t, s.refusal_addresses[addresses].tokens, u64(per_address) * 1000)
 }
+
+@(test)
+turn_clocks_read_lazily_and_anchor_the_wall :: proc(t: ^testing.T) {
+	outer_tick, outer_wall := turn_begin()
+	defer turn_end(outer_tick, outer_wall)
+	tick, wall := turn_clock_tick(), turn_clock_wall()
+
+	turn_refresh()
+	testing.expect(t, turn_stale, "the refresh did not leave the read to the next use")
+	testing.expect(t, turn_tick == tick, "the refresh read the clock")
+	time.sleep(time.Millisecond)
+	testing.expect(t, time.tick_diff(tick, turn_clock_tick()) > 0, "the next use read anew")
+	testing.expect(t, !turn_stale, "a stale read left")
+	testing.expect(t, turn_clock_wall() == wall, "the wall clock moved within the turn")
+
+	anchor_tick, anchor_wall := turn_anchor_tick, turn_anchor_wall
+	_, _ = turn_begin()
+	since := time.tick_diff(anchor_tick, turn_tick)
+	testing.expect(t, since < TURN_WALL_ANCHOR)
+	testing.expect_value(t, turn_wall, time.time_add(anchor_wall, since))
+
+	turn_anchor_tick = time.tick_add(turn_anchor_tick, -2 * TURN_WALL_ANCHOR)
+	_, _ = turn_begin()
+	testing.expect(t, turn_anchor_tick == turn_tick, "the wall clock was not read again")
+	testing.expect(t, turn_wall == turn_anchor_wall)
+}

@@ -3307,14 +3307,14 @@ h3_rate_walk_at_the_same_millisecond_changes_nothing :: proc(t: ^testing.T) {
 			if blocked { slots[i].rate_started = true }
 			slots[i].rate.rate, shadow[i].rate = 1000, 1000
 			slots[i].rate.grace, shadow[i].grace = time.Second, time.Second
-			http.rate_tick(&slots[i].rate, now * i64(time.Millisecond), blocked)
+			live_rate_tick(s, slots[i], now * i64(time.Millisecond), blocked)
 			http.rate_tick(&shadow[i], now * i64(time.Millisecond), blocked)
 			octets := i64(next(&seed) % 3000)
 			http.rate_pay(&slots[i].rate, octets)
 			http.rate_pay(&shadow[i], octets)
 		case 4:
 			i := int(next(&seed) % LIVE_SLOT_PAGE)
-			slots[i].rate = {}
+			live_rate_clear(s, slots[i])
 			shadow[i] = {}
 		case 5:
 			i := int(next(&seed) % LIVE_SLOT_PAGE)
@@ -3325,8 +3325,16 @@ h3_rate_walk_at_the_same_millisecond_changes_nothing :: proc(t: ^testing.T) {
 			shadow[i] = {}
 		case 6:
 			i := int(next(&seed) % LIVE_SLOT_PAGE)
-			http.rate_tick(&slots[i].rate, now * i64(time.Millisecond), slots[i].rate_blocked)
+			live_rate_tick(s, slots[i], now * i64(time.Millisecond), slots[i].rate_blocked)
 			http.rate_tick(&shadow[i], now * i64(time.Millisecond), slots[i].rate_blocked)
+		}
+
+		waiting := 0
+		for slot in slots {
+			waiting += int(slot.rate.waiting)
+		}
+		if !testing.expect_value(t, s.rate_waiting, waiting) {
+			return
 		}
 
 		for slot, i in slots {
@@ -3424,4 +3432,39 @@ h3_response_head_body_and_end_leave_in_one_write :: proc(t: ^testing.T) {
 		p.server = original
 		close_pair(p)
 	}
+}
+
+clock_probe_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
+	(cast(^int)user)^ += 1
+	return .Pending
+}
+
+@(test)
+h3_handler_refreshes_the_clock_only_for_a_waiting_account :: proc(t: ^testing.T) {
+	outer_tick, outer_wall := quic.turn_begin()
+	defer quic.turn_end(outer_tick, outer_wall)
+	s := new(Live)
+	defer free(s)
+	defer live_slots_free(s)
+	calls := 0
+	s.on_request = clock_probe_handler
+	s.on_request_user = &calls
+	slot := live_in_stream(s, 0)
+	slot.opened = true
+	slot.dispatched = true
+	slot.deadline_us = max(i64)
+
+	testing.expect(t, live_prepare_response(s, slot))
+	testing.expect_value(t, calls, 1)
+	testing.expect(t, !quic.turn_stale, "the clock was to be read again with no account waiting")
+
+	other := live_in_stream(s, 4)
+	live_rate_tick(s, other, transport_now() * i64(time.Millisecond), true)
+	testing.expect_value(t, s.rate_waiting, 1)
+	testing.expect(t, live_prepare_response(s, slot))
+	testing.expect_value(t, calls, 2)
+	testing.expect(t, quic.turn_stale, "the clock was not to be read again with an account waiting")
+
+	live_slot_clear(s, other)
+	testing.expect_value(t, s.rate_waiting, 0)
 }

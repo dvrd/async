@@ -1014,7 +1014,6 @@ live_release :: proc(s: ^Live, slot: ^In_Stream, reason: Release_Reason) {
 
 	if slot.dispatched && !slot.unhandled && s.on_request_release != nil {
 		s.on_request_release(s.on_request_user, &slot.request)
-		quic.turn_refresh()
 	}
 
 	wiped_delete_dynamic(&slot.request_body)
@@ -1088,7 +1087,10 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 		slot.unhandled = false
 
 		verdict := s.on_request(s.on_request_user, &slot.request, &slot.response)
-		quic.turn_refresh()
+
+		if s.rate_waiting > 0 {
+			quic.turn_refresh()
+		}
 
 		switch verdict {
 		case .Pending:
@@ -1661,13 +1663,13 @@ live_send_application :: proc(s: ^Live) {
 			!slot.cancel_pending
 
 		if handler {
-			live_rate_accounts(s, transport_now(), false)
+			live_rate_accounts(s, LIVE_NOW_LAZY, false)
 		}
 
 		prepared := live_prepare_response(s, slot)
 
 		if handler {
-			live_rate_accounts(s, transport_now(), true)
+			live_rate_accounts(s, LIVE_NOW_LAZY, true)
 		}
 
 		if !prepared {
@@ -1680,7 +1682,7 @@ live_send_application :: proc(s: ^Live) {
 			return
 		}
 
-		if !live_response_rate(s, slot, transport_now()) {
+		if !live_response_rate(s, slot, LIVE_NOW_LAZY) {
 			return
 		}
 	}
@@ -1848,7 +1850,36 @@ live_pump_application :: proc(s: ^Live) {
 	}
 }
 
+LIVE_NOW_LAZY :: min(i64)
+
+live_rate_tick :: proc(s: ^Live, slot: ^In_Stream, at: i64, waiting: bool) {
+	before := slot.rate.waiting
+	http.rate_tick(&slot.rate, at, waiting)
+	live_rate_counted(s, before, waiting)
+}
+
+live_rate_clear :: proc(s: ^Live, slot: ^In_Stream) {
+	live_rate_counted(s, slot.rate.waiting, false)
+	slot.rate = {}
+}
+
+live_rate_counted :: proc(s: ^Live, before, after: bool) {
+	if before && !after {
+		assert(s.rate_waiting > 0)
+		s.rate_waiting -= 1
+	}
+
+	if after && !before {
+		s.rate_waiting += 1
+	}
+}
+
 live_rate_accounts :: proc(s: ^Live, now: i64, skip: bool) {
+	if s.rate_waiting == 0 {
+		return
+	}
+
+	now := transport_now() if now == LIVE_NOW_LAZY else now
 	assert(!s.rate_walked || now >= s.rate_walked_ms)
 
 	if s.rate_walked && now == s.rate_walked_ms {
@@ -1916,7 +1947,7 @@ live_response_rate :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
 	}
 
 	if rate < 0 {
-		slot.rate = {}
+		live_rate_clear(s, slot)
 		slot.rate_octets = 0
 		return true
 	}
@@ -1924,7 +1955,11 @@ live_response_rate :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
 	slot.rate.rate = rate
 	slot.rate.grace =
 		s.config.response_rate_grace if s.config.response_rate_grace > 0 else RESPONSE_RATE_GRACE
-	http.rate_tick(&slot.rate, now * i64(time.Millisecond), slot.rate_blocked)
+	if slot.rate_blocked || slot.rate.waiting {
+		at := transport_now() if now == LIVE_NOW_LAZY else now
+		live_rate_tick(s, slot, at * i64(time.Millisecond), slot.rate_blocked)
+	}
+
 	http.rate_pay(&slot.rate, slot.rate_octets)
 	slot.rate_octets = 0
 

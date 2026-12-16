@@ -591,6 +591,7 @@ Live :: struct {
 	unproductive_ready:                                        bool,
 	rate_walked_ms:                                            i64,
 	rate_walked:                                               bool,
+	rate_waiting:                                              int,
 	request_idle_closing:                                      bool,
 	duration_closing:                                          bool,
 	idle:                                                      quic.Idle_State,
@@ -2677,6 +2678,8 @@ live_slot_clear :: proc(state: ^Live, slot: ^In_Stream) {
 		state.open_requests -= 1
 		assert(state.open_requests >= 0)
 	}
+
+	live_rate_counted(state, slot.rate.waiting, false)
 
 	if slot.used {
 		index := live_slot_unindex(state, slot.id)

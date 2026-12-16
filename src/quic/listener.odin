@@ -1356,10 +1356,23 @@ listener_receive_many :: proc(
 turn_tick: time.Tick
 @(thread_local)
 turn_wall: time.Time
+@(thread_local)
+turn_stale: bool
+@(thread_local)
+turn_anchor_tick: time.Tick
+@(thread_local)
+turn_anchor_wall: time.Time
+
+TURN_WALL_ANCHOR :: time.Second
 
 turn_clock_tick :: proc() -> time.Tick {
 	if turn_tick == {} {
 		return async.clock_tick()
+	}
+
+	if turn_stale {
+		turn_stale = false
+		turn_tick = async.clock_tick()
 	}
 
 	return turn_tick
@@ -1373,23 +1386,36 @@ turn_clock_wall :: proc() -> time.Time {
 	return turn_wall
 }
 
+turn_wall_at :: proc(tick: time.Tick) -> time.Time {
+	since := time.tick_diff(turn_anchor_tick, tick)
+
+	if turn_anchor_tick == {} || since < 0 || since >= TURN_WALL_ANCHOR {
+		turn_anchor_tick = tick
+		turn_anchor_wall = async.clock_wall()
+		return turn_anchor_wall
+	}
+
+	return time.time_add(turn_anchor_wall, since)
+}
+
 turn_begin :: proc() -> (time.Tick, time.Time) {
 	tick, wall := turn_tick, turn_wall
 	turn_tick = async.clock_tick()
-	turn_wall = async.clock_wall()
+	turn_stale = false
+	turn_wall = turn_wall_at(turn_tick)
 
 	return tick, wall
 }
 
 turn_refresh :: proc() {
 	if turn_tick != {} {
-		turn_tick = async.clock_tick()
-		turn_wall = async.clock_wall()
+		turn_stale = true
 	}
 }
 
 turn_end :: proc(tick: time.Tick, wall: time.Time) {
 	turn_tick, turn_wall = tick, wall
+	turn_stale = false
 }
 
 listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, attempted: bool) {
