@@ -4267,7 +4267,7 @@ h2_server_copy_request :: proc(st: ^H2_Server_Stream, summary: http2.Header_Summ
 		if len(summary.tokens) == len(summary.fields) {
 			token = summary.tokens[i]
 		} else {
-			token = hpack.field_token(field.name)
+			token = http2.headers_name_token(field.name)
 		}
 
 		if token == http2.HEADERS_TOKEN_COOKIE {

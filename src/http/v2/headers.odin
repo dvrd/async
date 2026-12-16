@@ -147,6 +147,35 @@ HEADERS_TOKEN_COOKIE :: u8(32)
 HEADERS_TOKEN_HOST :: u8(38)
 HEADERS_TOKEN_TRANSFER_ENCODING :: u8(57)
 
+// The token of a name validation was given none for (the send side,
+// headers_validate): hpack.field_token's for the names validation looks for,
+// and FIELD_TOKEN_NONE for every other, which the static table may have
+// too. A switch on the few names, not a lookup in the whole static table.
+headers_name_token :: proc(name: string) -> u8 {
+	switch name {
+	case ":authority":
+		return HEADERS_TOKEN_AUTHORITY
+	case ":method":
+		return HEADERS_TOKEN_METHOD
+	case ":path":
+		return HEADERS_TOKEN_PATH
+	case ":scheme":
+		return HEADERS_TOKEN_SCHEME
+	case ":status":
+		return HEADERS_TOKEN_STATUS
+	case "content-length":
+		return HEADERS_TOKEN_CONTENT_LENGTH
+	case "cookie":
+		return HEADERS_TOKEN_COOKIE
+	case "host":
+		return HEADERS_TOKEN_HOST
+	case "transfer-encoding":
+		return HEADERS_TOKEN_TRANSFER_ENCODING
+	}
+
+	return hpack.FIELD_TOKEN_NONE
+}
+
 // A :status value (RFC 9113 section 8.3.2): three digits. RFC 9110 section
 // 15 processes a status outside 100..599 like a 5xx, so any three digits
 // from 100 to 999 pass; 101 does not, as HTTP/2 has no upgrade.
@@ -201,19 +230,14 @@ headers_validate_internal :: proc(
 			return {}, headers_protocol_error()
 		}
 
-		token := tokens[at] if len(tokens) > 0 else hpack.field_token(name)
+		token := tokens[at] if len(tokens) > 0 else headers_name_token(name)
 		pseudo := name[0] == ':'
 
 		// The decoder checked every name and value as it read them, and
 		// the facts of a table entry went with it to every field that
-		// indexes it. Otherwise each is checked here, but a name the
-		// static table has, which is valid as it is.
+		// indexes it. Otherwise each is checked here.
 		if !decoded.well_formed {
-			if token == hpack.FIELD_TOKEN_NONE && !hpack.field_name_valid(name) {
-				return {}, headers_protocol_error()
-			}
-
-			if !hpack.field_value_valid(value) {
+			if !hpack.field_name_valid(name) || !hpack.field_value_valid(value) {
 				return {}, headers_protocol_error()
 			}
 		}
