@@ -1357,7 +1357,9 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 		return live_stream_error(s, slot, .H3_Internal_Error, .Handler)
 	}
 
-	fields: [RESPONSE_FIELDS + 1]Field
+	// Left unset: only fields[:count] and block[:bn] are read, and setting
+	// the rest to zero cost about 9.5 KB of memset a response.
+	fields: [RESPONSE_FIELDS + 1]Field = ---
 	status: [3]u8
 	fields[0] = { ":status", fmt.bprintf(status[:], "%d", slot.response.status), false }
 	copy(fields[1:], slot.response.headers)
@@ -1379,7 +1381,7 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 		count += 1
 	}
 
-	block: [RESPONSE_BLOCK_BYTES]u8
+	block: [RESPONSE_BLOCK_BYTES]u8 = ---
 
 	if e, _ := section_check(fields[:count], .Response); e != nil {
 		return live_stream_error(s, slot, .H3_Internal_Error, .Handler)
