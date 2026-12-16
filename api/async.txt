@@ -2080,6 +2080,7 @@ internal	H2_Tunnel_State.readiness	field	H2_Tunnel_Readiness
 internal	H2_Tunnel_State.wake_at	field	Deadline
 internal	H2_Tunnel_State.write_need	field	int
 internal	H2_Tunnel_Step	type	#type proc(t: ^H2_Tunnel, user: rawptr) -> Resume_Result
+internal	H3_BODY_PIECE	const	untyped integer
 internal	H3_Body_Status	alias	http3_api.Body_Status
 internal	H3_Body_Status	target	enum
 internal	H3_Body_Status.Ready	member	-
@@ -2479,6 +2480,10 @@ internal	H3_Record.storage	field	[]u8
 internal	H3_Record.headers	field	[]http.Header
 internal	H3_Record.trailers	field	[]http.Header
 internal	H3_Record.body_at	field	int
+internal	H3_Record.whole	field	bool
+internal	H3_Record.inline	field	[]u8
+internal	H3_Record.pieces	field	[][]u8
+internal	H3_Record.pieces_at	field	int
 internal	H3_Record.fields	field	[]http3.Field
 internal	H3_Record.names	field	[]u8
 internal	H3_Record.status	field	int
@@ -4057,6 +4062,7 @@ internal	h2_tunnel_window_least	proc	proc(state: ^H2_Tunnel_State) -> i64
 internal	h2_tunnel_writable	proc	proc(t: ^H2_Tunnel) -> int
 internal	h2_tunnel_write	proc	proc(t: ^H2_Tunnel, data: []u8) -> (int, Error)
 internal	h3_address_count	proc	proc(user: rawptr, mark: u32) -> int
+internal	h3_arena_wipe	proc	proc(rec: ^H3_Record, body: bool)
 internal	h3_client_error	proc	proc(e: http3.Client_Error) -> Error
 internal	h3_client_tunnel_attach	proc	proc(t: ^H3_Client_Tunnel, step: H3_Client_Tunnel_Step, user: rawptr)
 internal	h3_client_tunnel_error	proc	proc(t: ^H3_Client_Tunnel, status: http3.Connect_IO_Status) -> Error
@@ -4127,9 +4133,11 @@ internal	h3_on_early	proc	proc(data: rawptr, r: ^http3.Server_Request) -> bool
 internal	h3_on_release	proc	proc(user: rawptr, r: ^http3.Server_Request)
 internal	h3_on_request	proc	proc(user: rawptr, r: ^http3.Server_Request, response: ^http3.Server_Response) -> http3.Response_Status
 internal	h3_only_cookie	proc	proc(fields: []http3.Field) -> string
+internal	h3_pieces_next	proc	proc(data: rawptr, dst: []u8) -> (int, http3.Stream_Status)
 internal	h3_pool_config_resolve	proc	proc(config: H3_Pool_Config) -> (H3_Pool_Config, bool)
 internal	h3_pool_unlock	proc	proc(p: ^H3_Pool)
 internal	h3_record_arena_free	proc	proc(rec: ^H3_Record)
+internal	h3_record_body_free	proc	proc(rec: ^H3_Record)
 internal	h3_record_closed	proc	proc(rec: ^H3_Record, reset: bool)
 internal	h3_record_closed_error	proc	proc(rec: ^H3_Record) -> Error
 internal	h3_record_fields	proc	proc(rec: ^H3_Record, headers: []http.Header, content_length: i64, status: int, method: string, with_length: bool) -> Error
@@ -4153,6 +4161,7 @@ internal	h3_request_read	proc	proc(l: ^H3_Server, id: H3_Stream_Id, buffer: []u8
 internal	h3_request_streams	proc	proc(config: H3_Server_Config) -> int
 internal	h3_request_trailers	proc	proc(l: ^H3_Server, id: H3_Stream_Id) -> []http.Header
 internal	h3_respond	proc	proc(l: ^H3_Server, id: H3_Stream_Id, x: ^Exchange_Body) -> Error
+internal	h3_respond_bytes	proc	proc(l: ^H3_Server, id: H3_Stream_Id, status: int, body: []u8, headers: []http.Header) -> Error
 internal	h3_response_block_bound	proc	proc(fields: []http3.Field) -> int
 internal	h3_response_fields	proc	proc(fields: []http3.Field, names: []u8, headers: []http.Header, content_length: i64, status: int, method: string, with_length: bool) -> (int, bool)
 internal	h3_response_min_rate	proc	proc(l: ^H3_Server, id: H3_Stream_Id, rate: int) -> Error

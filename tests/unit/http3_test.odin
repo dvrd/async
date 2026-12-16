@@ -1612,3 +1612,95 @@ h3_record_borrows_the_request_head :: proc(t: ^testing.T) {
 		testing.expect(t, r.hold == nil, "the hold outlived the record")
 	})
 }
+
+H3_Bytes_Probe :: struct {
+	body:   []u8,
+	error:  Error,
+	before: int,
+	during: int,
+}
+
+h3_bytes_handler :: proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result {
+	p := cast(^H3_Bytes_Probe)user
+	tracking := cast(^mem.Tracking_Allocator)l._config.allocator.data
+	p.before = int(tracking.total_allocation_count)
+	headers := []http.Header{{ name = "X-Answer", value = "whole" }}
+	p.error = h3_respond_bytes(l, request.id, 200, p.body, headers)
+	p.during = int(tracking.total_allocation_count) - p.before
+	return .Done
+}
+
+@(test)
+h3_respond_bytes_holds_the_answer_in_the_record :: proc(t: ^testing.T) {
+	run_on_task(t, proc(p: ^Wait_Probe) {
+		t := p.t
+		probe := new(H3_Bytes_Probe)
+		defer free(probe)
+		long := make([]u8, 3 * H3_BODY_PIECE + 7)
+		defer delete(long)
+		probe.body = long
+		for &b, i in probe.body {
+			b = u8('a' + i % 26)
+		}
+		tracking: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&tracking, context.allocator, context.allocator)
+		defer mem.tracking_allocator_destroy(&tracking)
+		l := new(H3_Server)
+		defer free(l)
+		h3_bare_listener(l, p, probe, h3_bytes_handler)
+		l._config.allocator = mem.tracking_allocator(&tracking)
+		defer h3_bare_listener_free(l)
+
+		r := http3.Server_Request {
+			method    = "GET",
+			target    = "/x",
+			authority = "synthetic.invalid",
+			scheme    = "https",
+		}
+		response: http3.Server_Response
+		status := h3_on_request(l, &r, &response)
+		testing.expect_value(t, probe.error, nil)
+		testing.expect_value(t, probe.during, 0)
+		testing.expect_value(t, status, http3.Response_Status.Ready)
+		testing.expect_value(t, response.status, 200)
+		rec := cast(^H3_Record)r.user_data
+		if !testing.expect(t, rec != nil && rec.whole && !rec.abandoned, "the answer is the record's") {
+			return
+		}
+		testing.expect(t, rec.exchange == nil, "an exchange was made")
+		names: [dynamic]string
+		defer delete(names)
+		for field in response.headers {
+			append(&names, field.name)
+		}
+		testing.expect_value(t, len(names), 2)
+		testing.expect(t, len(names) == 2 && names[0] == "x-answer" && names[1] == "content-length")
+
+		got: [dynamic]u8
+		defer delete(got)
+		chunk: [1024]u8
+		for _ in 0 ..< 16 {
+			n, step := response.stream.next(response.stream.data, chunk[:])
+			append(&got, ..chunk[:n])
+			if step == .Done do break
+			testing.expect_value(t, step, http3.Stream_Status.Chunk)
+		}
+		testing.expect(t, string(got[:]) == string(probe.body), "the body as given")
+
+		short := "Hello, World!"
+		probe.body = transmute([]u8)short
+		r2 := http3.Server_Request {
+			method    = "GET",
+			target    = "/y",
+			authority = "synthetic.invalid",
+			scheme    = "https",
+		}
+		response = {}
+		status = h3_on_request(l, &r2, &response)
+		testing.expect_value(t, probe.during, 0)
+		testing.expect_value(t, status, http3.Response_Status.Ready)
+		testing.expect(t, response.stream.next == nil, "a stream for one frame")
+		testing.expect(t, string(response.body) == short, "the body as given")
+		testing.expect(t, raw_data(response.body) != raw_data(short), "the body not copied")
+	})
+}

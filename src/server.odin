@@ -1172,6 +1172,16 @@ response_bytes :: proc(
 		}
 	}
 
+	if via, h3 := r._via.(Server_H3); h3 {
+		if error := h3_respond_bytes(via.listener, via.request.id, status, body, headers);
+		   error != nil {
+			return error
+		}
+
+		r._answered, r._inline = true, true
+		return {}
+	}
+
 	config: Exchange_Config
 	if len(body) > 0 {
 		config.chunk_capacity = 1
