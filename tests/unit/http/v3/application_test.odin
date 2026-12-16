@@ -3280,11 +3280,14 @@ Wipe_Block_Answer :: enum {
 	Head,
 	Body,
 	Trailers,
+	// A producer that writes all of its destination and reports less.
+	Streamed,
 }
 
 Wipe_Block_Probe :: struct {
-	calls:  int,
-	answer: Wipe_Block_Answer,
+	calls:    int,
+	answer:   Wipe_Block_Answer,
+	streamed: int,
 }
 
 wipe_block_body: [300]u8
@@ -3298,9 +3301,48 @@ wipe_block_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_R
 	trailers[0] = {"x-digest", string(wipe_block_trailer[:]), false}
 	response.status = 200
 	response.headers = headers[:]
-	if probe.answer != .Head do response.body = wipe_block_body[:]
+	if probe.answer == .Body || probe.answer == .Trailers do response.body = wipe_block_body[:]
 	if probe.answer == .Trailers do response.trailers = trailers[:]
+	if probe.answer == .Streamed do response.stream = { data = probe, next = wipe_block_scribble }
 	return .Ready
+}
+
+// Writes all of dst, then reports one octet a call, three calls, then Done.
+wipe_block_scribble :: proc(data: rawptr, dst: []u8) -> (int, Stream_Status) {
+	probe := cast(^Wipe_Block_Probe)data
+	mem.set(raw_data(dst), 'S', len(dst))
+	probe.streamed += 1
+	if probe.streamed > 3 do return 0, .Done
+	return 1, .Chunk
+}
+
+// Writes all of dst and reports nothing yet.
+wipe_block_scribble_pending :: proc(data: rawptr, dst: []u8) -> (int, Stream_Status) {
+	mem.set(raw_data(dst), 'S', len(dst))
+	return 0, .Pending
+}
+
+// A producer may write anywhere in the destination it is given, whatever it
+// reports: what it wrote past its count, here all of it with .Pending and a
+// count of 0, is wiped when the block goes back.
+@(test)
+h3_producer_scratch_in_the_wire_is_wiped :: proc(t: ^testing.T) {
+	pool := request_test_pool(1)
+	defer request_test_pool_destroy(&pool)
+	s := new(Live)
+	defer free(s)
+	defer live_slots_free(s)
+	s.config = listener_config_default()
+	s.config.request_pool = &pool.pool
+	slot, _ := live_slot_claim(s, 0)
+	assert(live_slot_response_wire(s, slot))
+	slot.response.stream = { next = wipe_block_scribble_pending }
+	testing.expect_value(t, live_response_fill(s, slot), Response_Fill.Held)
+	live_slot_free(s, slot)
+	live_slot_clear(s, slot)
+	sanitizer.address_unpoison(pool.region)
+	link := size_of(budget.Block_Link)
+	testing.expect(t, mem.check_zero(pool.region[link:]), "the producer's octets went back with the block")
 }
 
 // A request served on the real paths (its stream read into the buffer, its

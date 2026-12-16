@@ -1765,6 +1765,10 @@ live_response_fill :: proc(s: ^Live, slot: ^In_Stream) -> Response_Fill {
 		count = copy(payload, slot.response.body[slot.body_at:])
 		slot.body_at += count
 	} else if slot.response.stream.next != nil {
+		// The producer may write anywhere in payload, whatever it reports
+		// (Pending, Failed, a contract fault): all of payload is marked
+		// written, so the block's give-back wipes it.
+		used_mark(&slot.wire_used, slot.response_n + DATA_HEADER + CHUNK)
 		status: Stream_Status
 		count, status = slot.response.stream.next(slot.response.stream.data, payload)
 
