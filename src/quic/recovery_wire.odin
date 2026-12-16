@@ -60,8 +60,6 @@ ack_eliciting_emit :: proc(req: Recovery_Emit) -> bool {
 		req.handshake_confirmed
 }
 
-// The lowest free packet entry of space, by its bits (packet_active), not by
-// a look at each entry.
 free_packet :: proc(m: ^Recovery, space: int) -> int {
 	free := ~m.packet_active[space]
 
@@ -113,6 +111,66 @@ long_header_size :: proc(m: ^Recovery, space: Space, pn_len, body: int) -> (int,
 	}
 
 	return 7 + m.peer_cid_len + m.local_cid_len + token + lw + pn_len, .None
+}
+
+recovery_emit_wire :: proc(
+	m: ^Recovery,
+	wire: []u8,
+	req: Recovery_Emit,
+	header: int,
+	trunc: u64,
+	pn_len: int,
+	body: []u8,
+	target, body_len: int,
+) -> bool {
+	structured := len(body)
+	dcid := m.peer_cid[:m.peer_cid_len]
+	scid := m.local_cid[:m.local_cid_len]
+
+	if req.space == .Application && (m.handshake_confirmed||req.connection_close) {
+		n, _, err := short_header_encode_v1(wire[:], {
+			destination_id = dcid,
+			packet_number = u32(trunc),
+			packet_number_length = pn_len,
+		})
+		if err != .None || n != header {
+			return false
+		}
+
+		copy(wire[n:], body[:structured])
+		for i in n + structured ..< target {
+			wire[i] = 0
+		}
+
+	} else {
+		kind := Packet_Kind.Initial
+
+		if req.space == .Handshake {
+			kind = .Handshake
+		} else if req.zero_rtt {
+			kind = .Zero_RTT
+		}
+
+		pad := body_len - structured
+		n, _, err := long_header_encode_v1(wire[:], {
+			kind = kind,
+			destination_id = dcid,
+			source_id = scid,
+			packet_number = u32(trunc),
+			packet_number_length = pn_len,
+			ciphertext_length = u64(body_len),
+		})
+		if err != .None || n != header {
+			return false
+		}
+
+		copy(wire[n:], body[:structured])
+		for i in n + structured ..< n + structured + pad {
+			wire[i] = 0
+		}
+	}
+
+	return true
 }
 
 recovery_emit :: proc(
@@ -420,57 +478,35 @@ recovery_emit :: proc(
 		}
 	}
 
-	wire := scratch_take()
+	wire: []u8
 
-	if wire == nil {
-		return 0, .Allocation
+	if !req.caller_writes {
+		wire = scratch_take()
+
+		if wire == nil {
+			return 0, .Allocation
+		}
+
+		written := recovery_emit_wire(
+			m,
+			wire,
+			req,
+			header,
+			trunc,
+			pn_len,
+			body[:structured],
+			target,
+			body_len,
+		)
+
+		if !written {
+			scratch_give(wire)
+			return 0, .Protocol
+		}
 	}
 
-	defer scratch_give(wire)
-	dcid := m.peer_cid[:m.peer_cid_len]
-	scid := m.local_cid[:m.local_cid_len]
-
-	if req.space == .Application && (m.handshake_confirmed||req.connection_close) {
-		n, _, err := short_header_encode_v1(wire[:], {
-			destination_id = dcid,
-			packet_number = u32(trunc),
-			packet_number_length = pn_len,
-		})
-		if err != .None || n != header {
-			return 0, .Protocol
-		}
-
-		copy(wire[n:], body[:structured])
-		for i in n + structured ..< target {
-			wire[i] = 0
-		}
-
-	} else {
-		kind := Packet_Kind.Initial
-
-		if req.space == .Handshake {
-			kind = .Handshake
-		} else if req.zero_rtt {
-			kind = .Zero_RTT
-		}
-
-		pad := body_len - structured
-		n, _, err := long_header_encode_v1(wire[:], {
-			kind = kind,
-			destination_id = dcid,
-			source_id = scid,
-			packet_number = u32(trunc),
-			packet_number_length = pn_len,
-			ciphertext_length = u64(body_len),
-		})
-		if err != .None || n != header {
-			return 0, .Protocol
-		}
-
-		copy(wire[n:], body[:structured])
-		for i in n + structured ..< n + structured + pad {
-			wire[i] = 0
-		}
+	defer if wire != nil {
+		scratch_give(wire)
 	}
 
 	if req.stream || req.reset {
@@ -546,7 +582,10 @@ recovery_emit :: proc(
 		m.ack_pending[int(req.space)] = false
 	}
 
-	copy(dst[:target], wire[:target])
+	if wire != nil {
+		copy(dst[:target], wire[:target])
+	}
+
 	if req.connection_close {
 		release_all(m)
 	}

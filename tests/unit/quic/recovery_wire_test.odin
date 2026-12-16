@@ -277,3 +277,32 @@ stream_release_detaches_its_packets_in_flight :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.live_packets, 0)
 	testing.expect(t, recovery_audit(m))
 }
+
+@(test)
+emit_for_a_caller_that_writes_leaves_dst_alone :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	for i in 0 ..< len(h.ip) {
+		h.ip[i] = {stream_slot = -1}
+	}
+	written: [1200]u8
+	n, err := recovery_emit(m, 50, written[:], {space = .Initial, ping = true, more_data = true})
+	testing.expect_value(t, err, Recovery_Error.None)
+
+	left: [1200]u8
+	for &b in left {
+		b = 0xaa
+	}
+	k, kerr := recovery_emit(m, 60, left[:], {space = .Initial, ping = true, more_data = true, caller_writes = true})
+	testing.expect_value(t, kerr, Recovery_Error.None)
+	testing.expect_value(t, k, n)
+	for b in left {
+		if b != 0xaa {
+			testing.expect(t, false, "the model wrote into dst")
+			break
+		}
+	}
+	testing.expect_value(t, m.live_packets, 2)
+	testing.expect_value(t, m.packets[0][1].sent_bytes, k)
+}

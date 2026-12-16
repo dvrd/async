@@ -1948,9 +1948,6 @@ used_step_walks_the_used_records_in_round_robin_order :: proc(t: ^testing.T) {
 	}
 }
 
-// The journal's bits (tx_active) follow its entries through random records
-// and drops, and record_tx takes the lowest free entry, as a scan of the
-// entries finds it.
 @(test)
 journal_bits_follow_the_entries :: proc(t: ^testing.T) {
 	c := new(Connection)

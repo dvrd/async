@@ -785,8 +785,6 @@ record_tx :: proc(c: ^Connection, t: Tx_Packet) -> bool {
 		return false
 	}
 
-	// The lowest free entry, by the journal's bits (tx_active) rather than a
-	// look at each entry, as nginx takes a frame from a free list.
 	for w in 0 ..< len(c.tx_active) {
 		free := ~c.tx_active[w]
 
@@ -815,7 +813,6 @@ TX_FRAMES :: CONNECTION_PACKETS * JOURNAL_PACKET_FRAMES
 TX_ORDER :: 2 * TX_FRAMES
 
 #assert(TX_FRAMES <= 1 << 16)
-// Connection.tx_active holds a bit an entry.
 #assert(TX_FRAMES % 64 == 0)
 #assert(PACKET_STREAM_FRAMES >= JOURNAL_PACKET_FRAMES)
 #assert(K_MAX_DATAGRAM < 1 << 16)

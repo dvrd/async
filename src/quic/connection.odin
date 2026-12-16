@@ -270,7 +270,6 @@ Connection :: struct {
 	aead_sealed_phase:                           u8,
 	aead_failed:                                 u64,
 	tx:                                          [TX_FRAMES]Tx_Packet,
-	// A bit for each active entry of tx (record_tx, journal_drop).
 	tx_active:                                   [TX_FRAMES / 64]u64,
 	tx_end, tx_used:                             int,
 	tx_order_pn:                                 [TX_ORDER]u64,
@@ -3083,6 +3082,7 @@ seal_and_emit :: proc(
 
 	sent := req
 	sent.bytes = total
+	sent.caller_writes = true
 	n, err := recovery_emit(&c.model, now, dst, sent)
 
 	if err != .None {
