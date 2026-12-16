@@ -2712,6 +2712,56 @@ h2_server_handler_deadlines_count_from_the_call :: proc(t: ^testing.T) {
 	testing.expectf(t, probe.deadline.at >= called.at, "the deadline came %v early", time.Duration(called.at - probe.deadline.at))
 }
 
+// A handler that answers within its call reads no clock for the answer's
+// deadline: the deadline is set at the request's visit after the handlers,
+// on the clock read then, so it counts from no earlier than the answer.
+// Here the pass began a second before the handler ran, as after slow
+// handlers before it.
+@(test)
+h2_server_answer_in_a_handler_sets_its_deadline_at_the_visit :: proc(t: ^testing.T) {
+	o: H2_One
+	block := H2_ONE_GET
+	h2_one_init(&o, block[:], true)
+	defer h2_one_destroy(&o)
+	H2_Answer_Probe :: struct {
+		o:        ^H2_One,
+		clock:    Deadline,
+		pending:  bool,
+		deadline: Deadline,
+	}
+	probe := H2_Answer_Probe{o = &o}
+	o.s._user = &probe
+	o.s._handler = proc(s: ^H2_Server, request: ^H2_Request, user: rawptr) -> Resume_Result {
+		probe := cast(^H2_Answer_Probe)user
+		st := probe.o.st
+		before := st.deadline
+		h2_server_answer(s, st, probe.o.x)
+		probe.clock, probe.pending = s._driver.clock, st.deadline_pending
+		probe.deadline = st.deadline
+		assert(st.deadline == before)
+		return .Waiting
+	}
+	o.st.exchange = nil
+	assert(exchange_respond(o.x, {status = 200, content_length = 0}) == nil)
+	d := &o.s._driver
+	d.passing = true
+	testing.expect(t, h2_driver_now(d) != {}, "the pass's clock")
+	defer d.passing, d.clock = false, {}
+	h2_one_advance(&o, time.Second)
+	called := deadline_after(&o.r, o.s._config.response_idle_timeout)
+
+	h2_server_mark(o.st)
+	h2_server_run_handlers(o.s)
+	testing.expect_value(t, probe.clock, Deadline{})
+	testing.expect(t, probe.pending, "the deadline waits for the visit")
+
+	h2_server_outputs(o.s)
+	testing.expect(t, !o.st.deadline_pending, "set at the visit")
+	testing.expect(t, !o.st.request.closed, "the answer stands")
+	testing.expectf(t, o.st.deadline.at >= called.at, "the deadline came %v early", time.Duration(called.at - o.st.deadline.at))
+	testing.expect_value(t, o.st.deadline.epoch, called.epoch)
+}
+
 // request_cookies_join writes the cookie values in field order, joined with
 // "; ", as many octets as request_cookies_size counted, and moves the cursor.
 @(test)

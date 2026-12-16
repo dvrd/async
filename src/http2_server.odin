@@ -281,6 +281,8 @@ H2_Server :: struct {
 	_dirty_head:  ^H2_Server_Stream,
 	_dirty_tail:  ^H2_Server_Stream,
 	_passes:      u64,
+	// A handler's call is under way (h2_server_run_handlers).
+	_handling:    bool,
 	// Requests with a Deferred (h2_request_defer), which each handler pass
 	// polls.
 	_deferred:    int,
@@ -1149,11 +1151,22 @@ h2_respond :: proc(s: ^H2_Server, id: H2_Stream_Id, x: ^Exchange_Body) -> Error 
 // Makes x the request's response: its deadline moves to the answer's, the
 // exchange tells the request of every move its producer makes, wherever the
 // producer runs (h2_server_exchange_moved), and the output pass visits it.
+// Within a handler's call the deadline waits for that visit, which comes
+// after the handlers and reads the clock once for every request they
+// answered, as h2o's loop reads it once for every request it serves: the
+// deadline counts from a time no earlier than the answer, so it is judged
+// late by at most the handlers' time, never early.
 h2_server_answer :: proc(s: ^H2_Server, st: ^H2_Server_Stream, x: ^Exchange_Body) {
 	assert(st.exchange == nil && x != nil)
 	st.exchange = x
 	st.offset, st.sent = 0, 0
-	st.deadline = h2_server_stream_deadline(s, st)
+
+	if s._handling {
+		st.deadline_pending = true
+	} else {
+		st.deadline = h2_server_stream_deadline(s, st)
+	}
+
 	exchange_notify_set(x, h2_server_exchange_moved, st)
 	h2_server_ready(st)
 }
@@ -3566,6 +3579,9 @@ H2_Server_Stream :: struct {
 	// timeouts (zero: none), and nothing the stream does moves it.
 	deadline_set:             bool,
 	deadline_fixed:           Deadline,
+	// Answered within a handler's call (h2_server_answer): the deadline is
+	// set at the request's next visit, on the clock read after the handlers.
+	deadline_pending:         bool,
 	// The response's chunks and frames the engine held, and the DATA octets
 	// it had framed, at the last output pass: fewer held or more framed now
 	// means the response moved (response_idle_timeout).
@@ -4790,7 +4806,9 @@ h2_server_run_handlers :: proc(s: ^H2_Server) -> bool {
 			// before it may have taken any time.
 			h2_driver_forget_clock(&s._driver)
 
+			s._handling = true
 			result := s._handler(s, &st.request, s._user)
+			s._handling = false
 
 			if result == .Done {
 				if !st.request.closed {
@@ -5008,8 +5026,14 @@ h2_server_visit :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 			// rest of the response is, not the handler's
 			// response_timeout.
 			st.answered = true
+			st.deadline_pending = false
 			st.deadline = h2_server_stream_deadline(s, st)
 		}
+	}
+
+	if st.deadline_pending {
+		st.deadline_pending = false
+		st.deadline = h2_server_stream_deadline(s, st)
 	}
 
 	output, read := h2_server_output_moved(s, st)

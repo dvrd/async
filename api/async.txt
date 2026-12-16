@@ -1934,6 +1934,7 @@ internal	H2_Server_Stream.deadline	field	Deadline
 internal	H2_Server_Stream.deadline_checked	field	Deadline
 internal	H2_Server_Stream.deadline_set	field	bool
 internal	H2_Server_Stream.deadline_fixed	field	Deadline
+internal	H2_Server_Stream.deadline_pending	field	bool
 internal	H2_Server_Stream.output_held	field	int
 internal	H2_Server_Stream.output_sent	field	i64
 internal	H2_Server_Stream.rate	field	http.Rate_Account
