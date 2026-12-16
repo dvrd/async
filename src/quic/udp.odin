@@ -323,6 +323,15 @@ ecn_ack :: proc(c: ^Connection, now: i64, space: int, p: ^Parsed) {
 		return
 	}
 
+	// A sender that does not validate ECN (disabled or failed) and an ACK
+	// that validation passes over (reordered: its largest no newer) need no
+	// count of the packets it acknowledges: ecn_validate reads none, so the
+	// acknowledged packets are not walked for it (the recovery model walks
+	// them once).
+	if !ecn_validate_counts(&c.ecn.sender, space, p.ack_largest) {
+		return
+	}
+
 	newly: ECN_Counts
 	epoch := c.model.path_epoch
 	ranges := p.ack_ranges[:p.ack_n]
