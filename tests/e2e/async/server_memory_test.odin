@@ -149,13 +149,78 @@ sm_used_reaches :: proc(app: ^US_App, want: int) -> bool {
 	return false
 }
 
+// A client transport that, while split is on, sends each write in two
+// halves with a pause between: a TLS record the client writes reaches the
+// server partial, and the server holds it, with its record unit, across the
+// pause.
+SMD_Split :: struct {
+	inner: net.Connection,
+	split: bool,
+}
+
+smd_split_connection :: proc(s: ^SMD_Split) -> net.Connection {
+	return {
+		data = s,
+		read = proc(data: rawptr, dst: []u8) -> (int, net.Network_Error) {
+			s := cast(^SMD_Split)data
+			return s.inner.read(s.inner.data, dst)
+		},
+		write = proc(data: rawptr, src: []u8) -> (int, net.Network_Error) {
+			s := cast(^SMD_Split)data
+			if !s.split || len(src) < 2 {
+				return s.inner.write(s.inner.data, src)
+			}
+			half := len(src) / 2
+			for part, index in ([2][]u8{src[:half], src[half:]}) {
+				if index == 1 {
+					time.sleep(SMD_PAUSE)
+				}
+				for at := 0; at < len(part); {
+					n, error := s.inner.write(s.inner.data, part[at:])
+					if error != nil {
+						return 0, error
+					}
+					at += n
+				}
+			}
+			return len(src), nil
+		},
+		close = proc(data: rawptr) -> net.Network_Error {
+			s := cast(^SMD_Split)data
+			return s.inner.close(s.inner.data)
+		},
+		set_read_deadline = proc(data: rawptr, deadline: time.Time) -> net.Network_Error {
+			s := cast(^SMD_Split)data
+			return s.inner.set_read_deadline(s.inner.data, deadline)
+		},
+		set_write_deadline = proc(data: rawptr, deadline: time.Time) -> net.Network_Error {
+			s := cast(^SMD_Split)data
+			return s.inner.set_write_deadline(s.inner.data, deadline)
+		},
+	}
+}
+
+// A client's pauses inside a request: short of SERVER_RECORD_EVICT_QUIET
+// in all, so no connection is cut to free its unit, long enough that
+// connections holding units overlap.
+SMD_PAUSE :: 50 * time.Millisecond
+
 // One TLS client of the deadlock test: an HTTP/1.1 or HTTP/2 request sent in
-// two parts with a pause between, so its connection holds a partial frame
-// or head (and with it its record unit) while others wait for theirs.
+// two parts with a pause between, each part a TLS record that itself
+// arrives in two halves, so its connection holds a partial record and a
+// partial frame or head (and with them its record unit) while others wait
+// for theirs. An HTTP/2 client first asks for a body (/big) and sends the
+// second request while the server writes it: a read and a write in flight
+// together.
 SMD_Client :: struct {
 	port:   int,
 	h2:     bool,
 	roots:  ^async.Cert_Pool,
+	// The clients that finished their handshakes, shared: each waits for all
+	// before it sends, so more connections hold partial records at once than
+	// there are units.
+	ready:  ^int,
+	count:  int,
 	served: bool,
 	stage:  int,
 	done:   sync.Sema,
@@ -171,36 +236,49 @@ smd_client_run :: proc(data: rawptr) {
 	_ = net.set_option(socket, .Receive_Timeout, 150 * time.Second)
 	client: Sim_Client
 	client.transport.socket = socket
+	split := SMD_Split{inner = net.tcp_connection(&client.transport)}
 	alpn := [1]string{"h2" if c.h2 else "http/1.1"}
 	config := tls.Config {
 		server_name = "synthetic.invalid",
 		root_cas    = c.roots.roots[:c.roots.count],
 		next_protos = alpn[:],
 	}
-	if tls.client(&client.conn, net.tcp_connection(&client.transport), config, runtime.heap_allocator()) != nil {
+	if tls.client(&client.conn, smd_split_connection(&split), config, runtime.heap_allocator()) != nil {
 		e2e_close_tcp(socket)
 		return
 	}
 	defer tls.abort(&client.conn)
 	c.stage = 1
 	if tls.handshake_until(&client.conn, time.time_add(time.now(), 150 * time.Second)) != nil {
+		sync.atomic_add(c.ready, 1)
 		return
 	}
 	c.stage = 2
+	sync.atomic_add(c.ready, 1)
+	for _ in 0 ..< 3000 {
+		if sync.atomic_load(c.ready) >= c.count do break
+		time.sleep(10 * time.Millisecond)
+	}
+	c.stage = 3
 	request: string
 	if c.h2 {
-		request = strings.concatenate({H2I_PREFACE, H2I_SETTINGS, h2i_get(1, "/hello")}, context.temp_allocator)
+		first := strings.concatenate({H2I_PREFACE, H2I_SETTINGS, h2i_get(1, "/big")}, context.temp_allocator)
+		_, _ = tls.write(&client.conn, transmute([]u8)first)
+		request = h2i_get(3, "/hello")
 	} else {
 		request = "GET /hello HTTP/1.1\r\nHost: x\r\nAccept: */*\r\n\r\n"
 	}
 	// The first part ends inside the request's frame (or head): the server
-	// holds it, and its records, until the rest comes.
+	// holds it, and its records, until the rest comes. Each part arrives as
+	// a partial record first.
+	split.split = true
 	cut := len(request) - 5
 	_, _ = tls.write(&client.conn, transmute([]u8)request[:cut])
-	time.sleep(100 * time.Millisecond)
+	time.sleep(SMD_PAUSE)
 	_, _ = tls.write(&client.conn, transmute([]u8)request[cut:])
+	split.split = false
 	if c.h2 {
-		c.served = sim_h2_until_end(&client.conn)
+		c.served = smd_h2_until_ends(&client.conn, {1, 3})
 	} else {
 		buffer: [512]u8
 		n, _ := tls.read(&client.conn, buffer[:])
@@ -209,21 +287,66 @@ smd_client_run :: proc(data: rawptr) {
 	free_all(context.temp_allocator)
 }
 
+// Reads HTTP/2 frames from conn until every stream of streams ended: SETTINGS
+// are acked, everything else is skipped. False on a reset, a GOAWAY, an end
+// or a failure.
+smd_h2_until_ends :: proc(conn: ^tls.Conn, streams: [2]u32) -> bool {
+	buffer: [32768]u8
+	have := 0
+	ended: [2]bool
+	for {
+		for have >= 9 {
+			length := int(buffer[0]) << 16 | int(buffer[1]) << 8 | int(buffer[2])
+			if have < 9 + length {
+				break
+			}
+			kind, flags := buffer[3], buffer[4]
+			stream := (u32(buffer[5]) & 0x7f) << 24 | u32(buffer[6]) << 16 | u32(buffer[7]) << 8 | u32(buffer[8])
+			if kind == 4 && flags & 1 == 0 {
+				_, _ = tls.write(conn, transmute([]u8)string(H2I_SETTINGS_ACK))
+			}
+			if kind == 3 || kind == 7 {
+				return false
+			}
+			for id, index in streams {
+				if stream == id && (kind == 0 || kind == 1) && flags & 1 != 0 {
+					ended[index] = true
+				}
+			}
+			if ended[0] && ended[1] {
+				return true
+			}
+			copy(buffer[:], buffer[9 + length:have])
+			have -= 9 + length
+		}
+		n, error := tls.read(conn, buffer[have:])
+		if error != nil || n <= 0 {
+			return false
+		}
+		have += n
+	}
+}
+
 // Plan 148, 4.4: TLS connections take their records as a unit and never wait
-// while they hold one, so connections that hold a partial frame or head
-// cannot stall the others for good. Many HTTP/1.1 and HTTP/2 clients against
-// record pools that hold far fewer units than connections each send a
-// request in two parts: every one is served.
+// while they hold one, so connections that hold a partial record and a
+// partial frame or head cannot stall the others for good. Many HTTP/1.1 and
+// HTTP/2 clients on two workers, against record pools that hold far fewer
+// units than connections, finish their handshakes, then each send a request
+// in two parts at once (an HTTP/2 client while its first response is being
+// written): every one is served, and connections did wait for units.
 @(test)
 server_tls_record_units_cannot_deadlock_on_partial_frames :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 280 * time.Second)
 	r: async.Runtime
-	assert(async.init(&r, {workers = 1, task_capacity = 256, io_capacity = 512}) == nil)
+	assert(async.init(&r, {workers = 2, task_capacity = 256, io_capacity = 512}) == nil)
 	assert(async.start(&r) == nil)
 	app := new(US_App, runtime.heap_allocator())
 	defer free(app, runtime.heap_allocator())
+	// Under one HTTP/2 window, so the client needs no WINDOW_UPDATE.
+	app.big = make([]u8, 48 * 1024, runtime.heap_allocator())
+	defer delete(app.big, runtime.heap_allocator())
 	shape := async.Server_Memory_Shape {
-		workers        = 1,
+		workers        = 2,
 		request_bytes  = async.SERVER_DEFAULT_REQUEST_BYTES,
 		h3_block_bytes = async.h3_request_block_bytes({}),
 		protocols      = {.HTTP1, .HTTP2},
@@ -232,9 +355,9 @@ server_tls_record_units_cannot_deadlock_on_partial_frames :: proc(t: ^testing.T)
 		connections    = 64,
 	}
 	// Timeouts far past the test's run: a client waits for a unit behind
-	// others (one worker does every handshake, slowly under the address
-	// sanitizer), which the default 5 s head and idle timeouts would cut
-	// short; the test is about every client being served, not how fast.
+	// others (slowly under the address sanitizer), which the default 5 s
+	// head and idle timeouts would cut short; the test is about every client
+	// being served, not how fast.
 	tls_config := us_tls(app)
 	tls_config.handshake_timeout = 120 * time.Second
 	config := async.Server_Config {
@@ -260,9 +383,10 @@ server_tls_record_units_cannot_deadlock_on_partial_frames :: proc(t: ^testing.T)
 	defer delete(clients, runtime.heap_allocator())
 	threads := make([]^thread.Thread, CLIENTS, runtime.heap_allocator())
 	defer delete(threads, runtime.heap_allocator())
+	ready := 0
 	started := time.tick_now()
 	for &c, i in clients {
-		c.port, c.h2, c.roots = app.port, i % 2 == 1, roots
+		c.port, c.h2, c.roots, c.ready, c.count = app.port, i % 2 == 1, roots, &ready, CLIENTS
 		threads[i] = thread.create_and_start_with_data(&c, smd_client_run)
 	}
 	served := 0
@@ -275,8 +399,17 @@ server_tls_record_units_cannot_deadlock_on_partial_frames :: proc(t: ^testing.T)
 			log.infof("client %d (h2 %v) failed at stage %d", i, c.h2, c.stage)
 		}
 	}
-	log.infof("%d of %d clients served in %v", served, CLIENTS, time.tick_since(started))
+	memory = async.server_memory(&app.server)
+	log.infof(
+		"%d of %d clients served in %v; %d waits for a unit, %d holders cut",
+		served,
+		CLIENTS,
+		time.tick_since(started),
+		memory.record_waits,
+		memory.record_evictions,
+	)
 	testing.expect_value(t, served, CLIENTS)
+	testing.expect(t, memory.record_waits > 0, "no connection waited for a unit")
 	us_stop(t, app)
 	us_end(t, app)
 }
