@@ -488,3 +488,61 @@ early_ack_valid_bounds_of_the_rejected_numbers :: proc(t: ^testing.T) {
 		testing.expectf(t, early_ack_valid(c, plain) == item.valid, "%v without", item.run)
 	}
 }
+
+// A 0-RTT stream packet carries no connection limits: a rejected 0-RTT
+// flight is dropped from the journal without a retry (journal_clear), so a
+// MAX_DATA or BLOCKED frame in it would be lost. The limits wait for 1-RTT.
+@(test)
+early_stream_packets_carry_no_limits :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	h := Handshake {
+		role          = .Client,
+		have_zero_rtt = true,
+	}
+	secret: [32]u8
+	secret[0] = 42
+	keys, e := tls.quic_packet_keys_derive(secret, .Application)
+	assert(e == nil)
+	assert(
+		packet_keys_set_aes(&h.zero_rtt_write, keys.key[:], keys.iv[:], keys.hp[:], keys.secret[:], false) ==
+		.None,
+	)
+	h.zero_rtt_write.zero_rtt = true
+	tls.quic_direction_keys_clear(&keys)
+	assert(
+		adopt_early(
+			c,
+			&h,
+			{
+				role = .Client,
+				local_cid = []u8{1, 2, 3, 4, 5, 6, 7, 8},
+				peer_cid = []u8{8, 7, 6, 5, 4, 3, 2, 1},
+				max_datagram = 1200,
+				limits = {
+					max_data = 8192,
+					max_stream_data = 8192,
+					max_streams = 16,
+					recv_max_data = 8192,
+					recv_max_stream_data = 256,
+					recv_max_streams = 16,
+				},
+			},
+		) ==
+		.None,
+	)
+	handshake_fail(&h)
+	defer connection_destroy(c)
+	testing.expect(t, early(c), "the client sends 0-RTT")
+
+	body := [8]u8{1, 2, 3, 4, 5, 6, 7, 8}
+	n, we := write(c, 0, body[:], true)
+	testing.expect(t, n == len(body) && we == .None)
+	c.max_data_dirty = true
+	tx := c.tx_used
+	packet: [CONNECTION_MAX_DATAGRAM]u8
+	sent, pe := early_pump(c, 1, packet[:])
+	testing.expect(t, sent > 0 && pe == .None, "the stream went in 0-RTT")
+	testing.expect(t, c.max_data_dirty, "MAX_DATA rode in a 0-RTT packet")
+	testing.expect_value(t, c.tx_used - tx, 1)
+}

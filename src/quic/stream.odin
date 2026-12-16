@@ -1103,8 +1103,10 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 		// The connection's limits ride in the stream packet, as nginx queues
 		// MAX_STREAMS with the STREAM frames, rather than in a packet (and a
 		// datagram) of their own before it. They take a journal entry of
-		// their own, so one more must be free.
-		limits := ok && limits_due(c) && journal_free(c) >= 2
+		// their own, so one more must be free. Never in a 0-RTT packet: a
+		// rejection drops its journal entries without a retry (journal_clear),
+		// and the limits were never sent in 0-RTT before.
+		limits := ok && !early(c) && limits_due(c) && journal_free(c) >= 2
 
 		if limits {
 			at, ok = encode_limits(c, frame[:], at)
