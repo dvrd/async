@@ -2048,6 +2048,8 @@ ws_drain :: proc(s: ^WS_Session) -> bool {
 
 	for _ in 0 ..< WS_PUMP_ROUNDS {
 		n, error := s._ops.read(s, s._in[:])
+		// The peer's octets land in the input: its wipe must reach them.
+		s._in_high = max(s._in_high, n)
 
 		switch error {
 		case nil:

@@ -165,6 +165,28 @@ ws_test_runtime :: proc(t: ^testing.T, r: ^Runtime) {
 	testing.expect(t, init(r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 }
 
+// What the peer sends while the session drains its side lands in the
+// input as any read does: the input's high-water mark covers it, so the
+// destroy's wipe reaches those octets too.
+@(test)
+ws_drain_raises_the_inputs_high_water_mark :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer testing.expect(t, destroy(&r) == nil)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	ws_memory_session(t, &s, &r, &m, .Server, {})
+	defer ws_session_destroy(&s)
+	for i in 0 ..< 300 {
+		append(&m.inbound, u8(i))
+	}
+	m.inbound_end = true
+	testing.expect_value(t, s._in_high, 0)
+	testing.expect(t, ws_drain(&s), "the drain read the peer's octets")
+	testing.expect_value(t, s._in_high, min(300, len(s._in)))
+}
+
 @(test)
 ws_config_defaults_and_bounds :: proc(t: ^testing.T) {
 	config, valid := ws_session_config_resolve({})
