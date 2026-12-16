@@ -2743,56 +2743,37 @@ h1_request_arena :: proc(c: ^H1_Server) -> budget.Scope_Error {
 
 // The request's allocator, for the handler's per-request memory: the
 // request's arena (plan 148, 4.5), whose blocks come from the request pools
-// and whose scope, with request_limits, is the request's own.
-// - Allocate through it only on the connection's task, while the request is
-//   in progress (before the handler's final .Done); another thread is a
-//   programming error, stopped with ensure.
-// - What it gave stays valid until the request ends, and goes with the
-//   arena then: a free gives back only the latest allocation's bytes, and
-//   nothing is to be freed after.
+// and whose scope, with request_limits, is the request's own. It is an
+// arena allocator (budget.is_arena_allocator), so an exchange refuses its
+// storage as a chunk.
+// - Allocate and free through it only on the connection's task: any call
+//   from another thread is a programming error, stopped with ensure (the
+//   arena is the task's, and the connection may be gone).
+// - Allocate only while the request is in progress (before the handler's
+//   final .Done). What it gave stays valid until the request ends and goes
+//   with the arena then: a free gives back only the latest allocation's
+//   bytes, and nothing need be freed.
 // - It holds at most request_bytes with the head's own storage: past them,
 //   or with the pool empty, an allocation is .Out_Of_Memory, for the
 //   handler to answer 503 or 413, or stream instead of buffering.
-// - After the request ended, the allocator refuses every allocation and a
-//   free of anything is ignored: an allocator kept from one request is not
-//   the next request's.
+// - On the connection's task after the request ended, the allocator
+//   refuses every allocation and ignores a free: an allocator kept from one
+//   request is not the next request's.
 h1_request_allocator :: proc(c: ^H1_Server) -> mem.Allocator {
-	return { h1_handler_allocator_proc, c }
+	c._arena.guard, c._arena.guard_user = h1_handler_allocator_guard, c
+
+	return budget.arena_guarded_allocator(&c._arena)
 }
 
-h1_handler_allocator_proc :: proc(
-	data: rawptr,
-	mode: mem.Allocator_Mode,
-	size, alignment: int,
-	old_memory: rawptr,
-	old_size: int,
-	location := #caller_location,
-) -> (
-	[]u8,
-	mem.Allocator_Error,
-) {
-	c := cast(^H1_Server)data
+// The handler's arena allocator's guard: on the connection's task, while a
+// request is in progress.
+h1_handler_allocator_guard :: proc(user: rawptr) -> bool {
+	c := cast(^H1_Server)user
 
 	assert(c != nil)
-	if mode == .Query_Features || mode == .Query_Info {
-		return budget.arena_allocator_proc(nil, mode, size, alignment, old_memory, old_size)
-	}
-
 	// The arena is the connection task's: another thread would race it.
 	ensure(is_current_task(c._task), "async: request_allocator used off the request's task")
-	if c._self != c || !c._request_live {
-		if mode == .Free || mode == .Free_All do return nil, nil
-		return nil, .Out_Of_Memory
-	}
-
-	assert(c._arena.pool != nil)
-	if mode == .Free_All {
-		// The head's table and path share the arena: only the request's end
-		// clears it.
-		return nil, .Mode_Not_Implemented
-	}
-
-	return budget.arena_allocator_proc(&c._arena, mode, size, alignment, old_memory, old_size)
+	return c._self == c && c._request_live && c._arena.pool != nil
 }
 
 // The library's own per-request storage beside the handler's arena: what
@@ -2978,14 +2959,17 @@ h1_buffer_resize :: proc(
 	return
 }
 
-// Gives buffer's slot back unless it is a region of the head block, and
-// empties it.
+// Gives buffer's slot back, zeroed, unless it is a region of the head
+// block, and empties it.
 h1_buffer_drop :: proc(c: ^H1_Server, buffer: ^[]u8) {
 	if buffer^ != nil && !h1_in_head_block(c, buffer^) {
 		if c._buffers.fixed && c._head_managed {
 			h1_buffer_charge(c, c._buffer_charged - len(buffer^))
 		}
 
+		// A head, a response head or a body's bytes: none goes to the next
+		// connection that takes the slot, as a head block's do not.
+		mem.zero_explicit(raw_data(buffer^), len(buffer^))
 		budget.block_give(c._buffers, raw_data(buffer^))
 	}
 

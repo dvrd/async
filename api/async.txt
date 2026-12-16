@@ -3594,7 +3594,7 @@ internal	h1_exchange_wire	proc	proc(x: ^H1_Exchange, buffer: []u8) -> (int, Erro
 internal	h1_exchange_write	proc	proc(x: ^H1_Exchange, data: []u8) -> (int, Error)
 internal	h1_failure_cause	proc	proc(error: Error, failure: http.Error, decode: Coding_Decode_Error, refusal: budget.Scope_Error) -> Error
 internal	h1_final_step	proc	proc(c: ^H1_Server) -> (result: Resume_Result, more: bool)
-internal	h1_handler_allocator_proc	proc	proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, location := #caller_location) -> ([]u8, mem.Allocator_Error)
+internal	h1_handler_allocator_guard	proc	proc(user: rawptr) -> bool
 internal	h1_head_acquire	proc	proc(c: ^H1_Server) -> budget.Error
 internal	h1_head_block_give	proc	proc(c: ^H1_Server)
 internal	h1_head_block_wanted	proc	proc(c: ^H1_Server) -> bool

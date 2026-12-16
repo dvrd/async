@@ -391,3 +391,36 @@ an_arena_is_seeded_with_a_block_taken_beforehand :: proc(t: ^testing.T) {
 	arena_destroy(&capped)
 	block_pool_destroy(&pool)
 }
+
+// The guarded allocator is an arena allocator for every check (an exchange
+// refuses its storage as a chunk), and its guard refuses an allocation and
+// ignores a free when false.
+@(test)
+arena_guarded_allocator_is_an_arena_allocator_behind_its_guard :: proc(t: ^testing.T) {
+	region, error := mem.alloc_bytes(4 * 4096, BLOCK_ALIGNMENT)
+	testing.expect_value(t, error, nil)
+	defer {
+		sanitizer.address_unpoison(region)
+		mem.free_bytes(region)
+	}
+	pool: Block_Pool
+	testing.expect_value(t, block_pool_init_fixed(&pool, region, 4096, 4, nil), Allocator_Error.None)
+	defer block_pool_destroy(&pool)
+	arena: Arena
+	testing.expect_value(t, arena_init(&arena, &pool, {}, 4 * 4096), Scope_Error.None)
+	defer arena_destroy(&arena)
+	@(static) allowed: bool
+	allowed = true
+	arena.guard = proc(user: rawptr) -> bool { return allowed }
+	allocator := arena_guarded_allocator(&arena)
+	testing.expect(t, is_arena_allocator(allocator), "an arena allocator")
+	bytes, made := mem.alloc_bytes(100, allocator = allocator)
+	testing.expect_value(t, made, nil)
+	testing.expect_value(t, len(bytes), 100)
+	_, _, admitted, _ := admit_chunk({}, bytes, allocator, false, {})
+	testing.expect_value(t, admitted, Admission_Error.Invalid)
+	allowed = false
+	_, refused := mem.alloc_bytes(100, allocator = allocator)
+	testing.expect_value(t, refused, mem.Allocator_Error.Out_Of_Memory)
+	testing.expect_value(t, mem.free_bytes(bytes, allocator), nil)
+}
