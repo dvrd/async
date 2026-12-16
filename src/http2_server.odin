@@ -2462,7 +2462,11 @@ h2_driver_ingress_wait :: proc(d: ^H2_Driver) -> bool {
 		return false
 	}
 
-	for _ in 0 ..< 2 {
+	// .Retry found the unit at hand; the take after it can still miss it
+	// when the turn moved to an older waiter meanwhile. Then the wait goes
+	// on: each round queues the connection or finds the unit, and it
+	// queues once a waiter is ahead of it.
+	for _ in 0 ..< H2_INGRESS_WAIT_ROUNDS {
 		switch records.wait(records.user, TLS_RECORD_BYTES, 1) {
 		case .Waiting:
 			d.ingress_waits = true
@@ -2476,11 +2480,14 @@ h2_driver_ingress_wait :: proc(d: ^H2_Driver) -> bool {
 		}
 	}
 
-	// .Retry found the unit at hand on the connection's own shard, which no
-	// other thread takes from, so the take after it succeeds; one the scope
-	// refuses makes the next wait .Refused. A third round never comes.
-	panic("async: an HTTP/2 ingress take refused twice after its wait found the unit")
+	// A take refused this often with the unit at hand each time: no wait
+	// helps it.
+	return false
 }
+
+// The rounds of wait and take an HTTP/2 ingress tries before it gives up
+// (h2_driver_ingress_wait).
+H2_INGRESS_WAIT_ROUNDS :: 16
 
 // Reads once into the free end of the ingress buffer (Saba h2_read 530-573).
 h2_driver_read :: proc(d: ^H2_Driver) -> bool {

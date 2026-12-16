@@ -1838,6 +1838,7 @@ internal	H2_Headers_Event.kind	field	Header_Kind
 internal	H2_Headers_Event.summary	field	Header_Summary
 internal	H2_Headers_Event.end_stream	field	bool
 internal	H2_Headers_Event.oversized	field	bool
+internal	H2_INGRESS_WAIT_ROUNDS	const	untyped integer
 internal	H2_Input	struct	struct
 internal	H2_Input.handle	field	http2.Stream_Handle
 internal	H2_Input.end	field	bool
