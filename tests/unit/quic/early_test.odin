@@ -451,3 +451,40 @@ early_ack_valid_sees_a_rejected_0rtt_run_the_parse_gave_up :: proc(t: ^testing.T
 	plain, pok = parse_frames(payload[:at])
 	testing.expect(t, pok && early_ack_valid(c, plain))
 }
+
+// The rejected 0-RTT numbers are [first_pn, rejected_end): a run that ends
+// at first_pn, one that ends at rejected_end - 1 and one that straddles
+// rejected_end touch them; one that ends just below first_pn and one that
+// starts at rejected_end do not. Each is checked with and without the
+// packets held.
+@(test)
+early_ack_valid_bounds_of_the_rejected_numbers :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	ack_drop_fixture(t, c, []u64{12, 13, 14}, 15)
+	c.early_state.confirmed = true
+	c.early_state.first_pn = 3
+	c.early_state.rejected_end = 8
+	refuse := early_refused(c)
+	cases := [?]struct {
+		run:   [2]u64,
+		valid: bool,
+	} {
+		{{0, 2}, true},
+		{{1, 3}, false},
+		{{6, 7}, false},
+		{{7, 9}, false},
+		{{8, 10}, true},
+	}
+
+	for item in cases {
+		payload: [64]u8
+		at := ack_frame_put(payload[:], 0, [][2]u64{{14, 14}, item.run})
+		held, ok := parse_frames(payload[:at], &c.model, int(Space.Application), refuse)
+		testing.expect(t, ok)
+		testing.expectf(t, early_ack_valid(c, held) == item.valid, "%v with the packets held", item.run)
+		plain, pok := parse_frames(payload[:at])
+		testing.expect(t, pok)
+		testing.expectf(t, early_ack_valid(c, plain) == item.valid, "%v without", item.run)
+	}
+}
