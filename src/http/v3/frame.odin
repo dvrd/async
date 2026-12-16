@@ -1056,12 +1056,9 @@ live_stream_reset :: proc(s: ^Live, slot: ^In_Stream, code: Error_Code) -> bool 
 	// A stream already reset, finished or asked to stop (a tunnel handler may
 	// have done so with another code) is where this call wanted it.
 	if reset == .Protocol || stopped == .Protocol {
-		for buffer in s.transport.bufs {
-			if buffer.used && buffer.id == slot.id {
-				terminal = buffer.reset || buffer.fin_sent
-				stop_requested = buffer.want_stop
-				break
-			}
+		if buffer := quic.find_buf(&s.transport, slot.id); buffer != nil {
+			terminal = buffer.reset || buffer.fin_sent
+			stop_requested = buffer.want_stop
 		}
 	}
 

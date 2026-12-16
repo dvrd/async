@@ -521,19 +521,11 @@ live_recycle_streams :: proc(s: ^Live) {
 			continue
 		}
 
-		open := false
-
-		for &buffer in s.transport.bufs {
-			if buffer.used && buffer.id == slot.id {
-				// A unidirectional stream this endpoint asked to stop (an
-				// unknown type) is read no further: its slot goes back now,
-				// and what still arrives is dropped (live_stream_abandoned).
-				open = slot.id & 2 == 0 || !buffer.want_stop
-				break
-			}
-		}
-
-		if open {
+		// A unidirectional stream this endpoint asked to stop (an unknown
+		// type) is read no further: its slot goes back now, and what still
+		// arrives is dropped (live_stream_abandoned).
+		if buffer := quic.find_buf(&s.transport, slot.id);
+		   buffer != nil && (slot.id & 2 == 0 || !buffer.want_stop) {
 			continue
 		}
 
@@ -550,17 +542,17 @@ live_stream_abandoned :: proc(s: ^Live, id: u64) -> bool {
 		return false
 	}
 
-	for &buffer in s.transport.bufs {
-		if buffer.used && buffer.id == id {
-			if id & 2 != 0 {
-				return buffer.want_stop
-			}
+	buffer := quic.find_buf(&s.transport, id)
 
-			return buffer.reset && buffer.want_stop
-		}
+	if buffer == nil {
+		return false
 	}
 
-	return false
+	if id & 2 != 0 {
+		return buffer.want_stop
+	}
+
+	return buffer.reset && buffer.want_stop
 }
 
 // Reads and discards what the transport holds for a stream without a slot.
@@ -2108,12 +2100,7 @@ live_response_rate :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
 			return true
 		}
 
-		for &b in s.transport.bufs {
-			if b.used && b.id == slot.id {
-				tail = &b
-				break
-			}
-		}
+		tail = quic.find_buf(&s.transport, slot.id)
 
 		if tail == nil { return true }
 
