@@ -34,7 +34,7 @@ server_memory_holds_connections_back_while_its_pool_is_empty :: proc(t: ^testing
 		request_bytes = request_bytes,
 		h3_block_bytes = async.h3_request_block_bytes({}),
 		protocols = {.HTTP1},
-		ws_session = async.ws_session_slot_bytes(sessions),
+		ws_session = async.ws_session_slot_bytes(sessions) or_else 0,
 	})
 	config := async.Server_Config {
 		protocols        = {.HTTP1},
@@ -228,7 +228,7 @@ server_tls_record_units_cannot_deadlock_on_partial_frames :: proc(t: ^testing.T)
 		h3_block_bytes = async.h3_request_block_bytes({}),
 		protocols      = {.HTTP1, .HTTP2},
 		tls            = true,
-		ws_session     = async.ws_session_slot_bytes({}),
+		ws_session     = async.ws_session_slot_bytes({}) or_else 0,
 		connections    = 64,
 	}
 	config := async.Server_Config {

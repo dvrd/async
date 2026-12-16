@@ -257,12 +257,12 @@ server_memory_plan_holds_every_connection_record :: proc(t: ^testing.T) {
 
 // Websocket sessions take their share in slots of ws_session_slot_bytes of
 // the server's websocket_limits, planned with HTTP/1.1 (or websocket on);
-// the least plan holds one a share.
+// the least plan holds one in all.
 @(test)
 server_memory_plan_shares_ws_sessions :: proc(t: ^testing.T) {
 	limit := i64(1 << 30)
 	rest := limit - 4 * SERVER_WORKER_FIXED_BYTES
-	slot := ws_session_slot_bytes({})
+	slot := ws_session_slot_bytes({}) or_else 0
 	needs := memory_shape(4, H1_ONLY)
 	needs.ws_session = slot
 	plan := server_memory_plan(limit, needs)
@@ -272,7 +272,11 @@ server_memory_plan_shares_ws_sessions :: proc(t: ^testing.T) {
 	testing.expect_value(t, sessions.count, int(rest / 100 * SERVER_WS_SESSION_SHARE_PERCENT / i64(slot)))
 	testing.expect(t, sessions.sharded, "sharded")
 	least := server_memory_plan(server_memory_required(needs), needs)
-	testing.expect(t, least.specs[SERVER_POOL_WS_SESSION].count >= 5, "one a share")
+	testing.expect(t, least.specs[SERVER_POOL_WS_SESSION].count >= 1, "one in all")
+	// One in all, not one a share: many workers need little more memory.
+	many := memory_shape(32, H1_ONLY)
+	many.ws_session = slot
+	testing.expect(t, server_memory_required(many) < 128 << 20, "32 workers under 128 MiB")
 	// The slot holds every part at the defaults: 256 KiB of message and of
 	// output, a 64 KiB frame, the input and the output ring.
 	layout := ws_session_slot_layout(ws_session_config_resolve({}) or_else {})

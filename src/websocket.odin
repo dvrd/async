@@ -200,6 +200,8 @@ WS_Session_Config :: struct {
 	ping_interval:       time.Duration,
 	events:              WS_Events,
 	// Charges the session's buffers and messages. Zero is unmanaged.
+	// Ignored with a slot (_slots): the slot is the server's reserved
+	// memory, which no scope charges.
 	scope:               Budget_Scope,
 	// The session's buffers. Zero is context.allocator at ws_session_init.
 	// Unused with slots.
@@ -261,6 +263,10 @@ WS_Session :: struct {
 	_ring_end:         int,
 	_ring_wrap:        int,
 	_ring_live:        int,
+	// With a slot: how far each part was ever written (its input, wire,
+	// payload ring and message buffer), which ws_session_destroy wipes
+	// before the slot goes back.
+	_in_high, _wire_high, _ring_high, _message_high: int,
 	_tunnel:           WS_Tunnel,
 	// The HTTP/2 and HTTP/3 tunnels, addressable for the tunnel calls.
 	_h2:               H2_Tunnel,
@@ -480,12 +486,16 @@ ws_session_slot_layout :: proc(config: WS_Session_Config) -> WS_Slot_Layout {
 }
 
 // The bytes of a session's slot for config, its zero fields the defaults:
-// what a pool's blocks must hold for ws_session_init to take one.
-ws_session_slot_bytes :: proc(config: WS_Session_Config) -> int {
+// what a pool's blocks must hold for ws_session_init to take one. false for
+// a config ws_session_config_resolve refuses.
+ws_session_slot_bytes :: proc(config: WS_Session_Config) -> (int, bool) {
 	resolved, valid := ws_session_config_resolve(config)
 
-	assert(valid)
-	return ws_session_slot_layout(resolved).bytes
+	if !valid {
+		return 0, false
+	}
+
+	return ws_session_slot_layout(resolved).bytes, true
 }
 
 // ws_session_init over one slot of candidate's config._slots: .Invalid_Config
@@ -556,6 +566,7 @@ ws_ring_take :: proc(s: ^WS_Session, n: int) -> (room: []u8, ok: bool) {
 	}
 
 	s._ring_end = at + n
+	s._ring_high = max(s._ring_high, s._ring_end)
 	s._ring_live += 1
 	return s._ring[at:][:n], true
 }
@@ -1095,9 +1106,17 @@ ws_session_destroy :: proc(s: ^WS_Session) {
 	allocator := s._allocator
 	ws_outputs_clear(s)
 	if s._slot != nil {
-		// Every part is the slot's: it goes back whole.
+		// Every part is the slot's: it goes back whole, with what any part
+		// held of the session's traffic wiped.
 		assert(s._ring_live == 0)
-		budget.block_give(s._slot_pool, s._slot)
+		layout := s._layout
+		slot := s._slot
+		mem.zero_explicit(slot, layout.input)
+		mem.zero_explicit(slot[layout.input:], s._in_high)
+		mem.zero_explicit(slot[layout.wire:], s._wire_high)
+		mem.zero_explicit(slot[layout.payloads:], s._ring_high)
+		mem.zero_explicit(slot[layout.message:], s._message_high)
+		budget.block_give(s._slot_pool, slot)
 		s^ = {}
 		return
 	}
@@ -1184,6 +1203,8 @@ ws_session_config_resolve :: proc(config: WS_Session_Config) -> (WS_Session_Conf
 		result.max_message_bytes <= WS_MAX_MESSAGE_BYTES &&
 		result.max_output_bytes > 0 &&
 		result.max_output_bytes <= WS_MAX_MESSAGE_BYTES &&
+		// A message the queue can never hold would wait for room forever.
+		result.max_output_bytes >= result.max_message_bytes &&
 		result.max_output_messages > 0 &&
 		result.max_output_messages <= WS_MAX_OUTPUT_MESSAGES &&
 		result.max_fragments > 0 &&
@@ -1252,6 +1273,7 @@ ws_session_bind_ops :: proc(
 
 	s._in, s._wire = input, wire
 	s._in_at, s._in_used = 0, copy(input, prefetched)
+	s._in_high = s._in_used
 	s._ops, s._ops_user = ops, user
 	s._runtime = r
 	s._transport = transport
@@ -1506,6 +1528,7 @@ ws_fill :: proc(s: ^WS_Session) -> bool {
 
 	if n > 0 {
 		s._in_used += n
+		s._in_high = max(s._in_high, s._in_used)
 		ws_activity(s)
 	}
 
@@ -1575,6 +1598,7 @@ ws_frame_begin :: proc(s: ^WS_Session, header: websocket.Frame_Header) -> bool {
 		}
 
 		rejected := budget_rejections(s._allocator)
+		defer s._message_high = max(s._message_high, len(s._message.message))
 		dst, failure := websocket.message_prepare(
 			&s._message,
 			header,
@@ -1900,6 +1924,7 @@ ws_encode :: proc(
 	n, failure := websocket.frame_encode(s._wire, fin, opcode, payload, mask, masked, s._version)
 	assert(failure == .None)
 	s._wire_at, s._wire_used = 0, n
+	s._wire_high = max(s._wire_high, n)
 	s._wire_what = what
 	s._write_deadline = deadline_after(s._runtime, s._config.write_timeout)
 }

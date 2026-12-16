@@ -114,7 +114,7 @@ SERVER_MIN_H3_PER_SHARE :: 1
 SERVER_MIN_TLS_PER_SHARE :: 1
 SERVER_MIN_H1_BUFFERS_PER_SHARE :: 3
 SERVER_MIN_REQUEST_RECORDS_PER_SHARE :: 1
-SERVER_MIN_WS_SESSIONS_PER_SHARE :: 1
+SERVER_MIN_WS_SESSIONS :: 1
 
 // The largest memory_limit server_memory_required searches: 2^62 bytes.
 SERVER_MEMORY_SEARCH_MAX :: i64(1) << 62
@@ -169,6 +169,8 @@ server_memory_shape :: proc(settings: Server_Config, workers: int) -> Server_Mem
 	_, secure := settings.tls.?
 	// HTTP/1.1 upgrades always; HTTP/2 and HTTP/3 only with websocket on.
 	sessions := .HTTP1 in settings.protocols || settings.websocket
+	// server_config_resolve checked websocket_limits.
+	ws_slot, _ := ws_session_slot_bytes(settings.websocket_limits)
 
 	return {
 		workers = workers,
@@ -178,7 +180,7 @@ server_memory_shape :: proc(settings: Server_Config, workers: int) -> Server_Mem
 		tls = secure,
 		head_bytes = settings.http1.max_head_bytes,
 		connections = settings.max_connections,
-		ws_session = ws_session_slot_bytes(settings.websocket_limits) if sessions else 0,
+		ws_session = ws_slot if sessions else 0,
 	}
 }
 
@@ -440,7 +442,9 @@ server_memory_plan_enough :: proc(plan: Server_Memory_Plan, needs: Server_Memory
 	if needs.ws_session > 0 {
 		sessions := plan.specs[SERVER_POOL_WS_SESSION].count
 
-		if sessions / shares < SERVER_MIN_WS_SESSIONS_PER_SHARE do return false
+		// One in all, not one a share: a server that serves websockets
+		// rarely plans few, and a share without one takes from the overflow.
+		if sessions < SERVER_MIN_WS_SESSIONS do return false
 	}
 
 	// The connection records are max_connections whatever the limit: the
@@ -671,11 +675,28 @@ server_memory_begin :: proc(s: ^Server, workers: int) -> Error {
 server_memory_end :: proc(s: ^Server) {
 	sync.atomic_sub(&s._gauge.shards[0].bytes, s._padding)
 	s._padding = 0
+	leaked := sync.atomic_load(&server_ws_sessions_leaked)
 	server_record_pools_destroy(s)
 	tls_record_pool_destroy(&s._records)
 	h3_request_pools_destroy(&s._h3_requests)
 	block_pools_destroy(&s._blocks)
-	budget.region_release(&s._region)
+
+	// A websocket session kept past the server keeps the region mapped.
+	if sync.atomic_load(&server_ws_sessions_leaked) == leaked {
+		budget.region_release(&s._region)
+	}
+}
+
+// Websocket sessions whose handlers never destroyed them before their
+// server was destroyed, across every server of the process: each kept its
+// server's region mapped (a leak the host fixes in its handler) instead of
+// aborting the process.
+server_ws_sessions_leaked: int
+
+// How many websocket sessions handlers left undestroyed at a server's
+// destroy (server_ws_sessions_leaked); zero for a host that destroys each.
+server_leaked_ws_sessions :: proc() -> int {
+	return sync.atomic_load(&server_ws_sessions_leaked)
 }
 
 // A server's connection and request records (plan 148, stage 2):
@@ -761,11 +782,24 @@ server_record_pools_destroy :: proc(s: ^Server) {
 		budget.sharded_pool_destroy(&p.requests)
 	}
 
+	kept := false
+
 	if p.sessions.pools != nil {
-		budget.sharded_pool_destroy(&p.sessions)
+		leaked := budget.sharded_pool_view(&p.sessions, "").used
+
+		if leaked > 0 {
+			// A handler kept a session past the server (it never called
+			// ws_session_destroy): its slot, and so the region, stay mapped,
+			// so the handler's session does not point into unmapped memory;
+			// the count says how many (server_leaked_ws_sessions).
+			sync.atomic_add(&server_ws_sessions_leaked, leaked)
+			kept = true
+		} else {
+			budget.sharded_pool_destroy(&p.sessions)
+		}
 	}
 
-	delete(p.storage, p.allocator)
+	if !kept do delete(p.storage, p.allocator)
 	sync.atomic_sub(&s._gauge.shards[0].bytes, p.counted)
 	p^ = {}
 }

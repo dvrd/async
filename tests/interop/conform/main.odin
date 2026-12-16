@@ -171,6 +171,18 @@ resume :: proc(data: rawptr) -> async.Resume_Result {
 			// A test server: the pools prefault at startup, so a small
 			// explicit limit, not three quarters of the machine.
 			memory_limit = 64 * 1024 * 1024,
+			// The sessions Autobahn needs (16 MiB messages, one session at
+			// a time): each is one reserved slot of about 48 MiB, which the
+			// websocket share (5%) of 1 GiB holds.
+			websocket_limits = {
+				max_frame_bytes   = WS_BYTES,
+				max_message_bytes = WS_BYTES,
+				max_output_bytes  = WS_BYTES,
+				max_fragments     = WS_FRAGMENTS,
+			},
+		}
+		if site.mode != .H2 {
+			config.memory_limit = 1024 * 1024 * 1024
 		}
 		handler: async.Handler = handle_ws
 		if site.mode == .H2 {

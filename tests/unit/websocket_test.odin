@@ -186,6 +186,8 @@ ws_config_defaults_and_bounds :: proc(t: ^testing.T) {
 			{max_frame_bytes = WS_MAX_MESSAGE_BYTES + 1},
 			{max_message_bytes = -1},
 			{max_output_bytes = WS_MAX_MESSAGE_BYTES + 1},
+			// A message the queue could never hold.
+			{max_message_bytes = 4096, max_output_bytes = 1024},
 			{max_output_messages = -1},
 			{max_output_messages = WS_MAX_OUTPUT_MESSAGES + 1},
 			{max_message_bytes = 16, max_fragments = 65537},
@@ -208,8 +210,8 @@ ws_config_defaults_and_bounds :: proc(t: ^testing.T) {
 			{max_fragments = 65537},
 			{max_fragments = WS_DEFAULT_MESSAGE_BYTES},
 			{max_message_bytes = 16, max_fragments = 65536},
-			{max_message_bytes = 16 * 1024 * 1024, max_fragments = 70_000},
-			{max_message_bytes = 16 * 1024 * 1024, max_fragments = 16 * 1024 * 1024},
+			{max_message_bytes = 16 * 1024 * 1024, max_output_bytes = 16 * 1024 * 1024, max_fragments = 70_000},
+			{max_message_bytes = 16 * 1024 * 1024, max_output_bytes = 16 * 1024 * 1024, max_fragments = 16 * 1024 * 1024},
 		}) {
 		_, fine_ok := ws_session_config_resolve(fine)
 		testing.expectf(t, fine_ok, "%v is valid", fine)
@@ -232,7 +234,7 @@ ws_session_many_fragments :: proc(t: ^testing.T) {
 		b = u8(i)
 	}
 	for raised in ([]bool{true, false}) {
-		config := WS_Session_Config{max_message_bytes = 16 * 1024 * 1024}
+		config := WS_Session_Config{max_message_bytes = 16 * 1024 * 1024, max_output_bytes = 16 * 1024 * 1024}
 		if raised {
 			config.max_fragments = 70_000
 		}
@@ -848,7 +850,7 @@ ws_on_writable_send_outside_a_step_joins_the_running_pump :: proc(t: ^testing.T)
 		m.writable += 1
 		_ = ws_session_message_send(s, .Text, transmute([]u8)string("second"))
 	}
-	ws_memory_session(t, &s, &r, &m, .Server, {max_output_bytes = 8, events = events})
+	ws_memory_session(t, &s, &r, &m, .Server, {max_output_bytes = 8, max_message_bytes = 8, events = events})
 	defer ws_session_destroy(&s)
 
 	// The first message is framed but the tunnel takes nothing yet; the
@@ -950,7 +952,7 @@ ws_on_writable_close_outside_a_step_sends_one_close :: proc(t: ^testing.T) {
 	events.on_writable = proc(s: ^WS_Session, user: rawptr) {
 		_ = ws_session_close(s, 1000, "")
 	}
-	ws_memory_session(t, &s, &r, &m, .Server, {max_output_bytes = 8, events = events})
+	ws_memory_session(t, &s, &r, &m, .Server, {max_output_bytes = 8, max_message_bytes = 8, events = events})
 	defer ws_session_destroy(&s)
 
 	m.blocked = true
@@ -1256,7 +1258,7 @@ ws_session_waits_for_write_room :: proc(t: ^testing.T) {
 	m: WS_Memory
 	defer ws_memory_free(&m)
 	s: WS_Session
-	ws_memory_session(t, &s, &r, &m, .Server, {max_output_bytes = 8})
+	ws_memory_session(t, &s, &r, &m, .Server, {max_output_bytes = 8, max_message_bytes = 8})
 	defer ws_session_destroy(&s)
 
 	m.blocked = true

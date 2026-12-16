@@ -2645,7 +2645,8 @@ h1_server_free :: proc(c: ^H1_Server) {
 // staging and a grown response head's slot. The request's strings borrow
 // the head buffer, which the connection keeps, with its block, until
 // h1_server_destroy, so they stay valid with nothing copied or allocated
-// (plan 148). prefetched is no longer valid.
+// (plan 148): a head that outgrew its start region keeps its h1.buffer slot
+// for the session's life. prefetched is no longer valid.
 h1_server_release_buffers :: proc(c: ^H1_Server) -> Error {
 	if !h1_server_valid(c) || !c._taken {
 		return nil

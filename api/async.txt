@@ -2814,7 +2814,7 @@ internal	SERVER_MIN_H3_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_LARGE_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_REQUEST_RECORDS_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_TLS_PER_SHARE	const	untyped integer
-internal	SERVER_MIN_WS_SESSIONS_PER_SHARE	const	untyped integer
+internal	SERVER_MIN_WS_SESSIONS	const	untyped integer
 internal	SERVER_POOLS	const	untyped integer
 internal	SERVER_POOL_CONNECTION	const	untyped integer
 internal	SERVER_POOL_H1_BUFFER	const	untyped integer
@@ -4325,6 +4325,7 @@ internal	server_handshake_release	proc	proc(conn: ^Server_Connection)
 internal	server_handshake_room	proc	proc(s: ^Server) -> bool
 internal	server_handshake_victim	proc	proc(s: ^Server, now: time.Tick) -> ^Server_Connection
 internal	server_handshake_waits	proc	proc(conn: ^Server_Connection)
+internal	server_leaked_ws_sessions	proc	proc() -> int
 internal	server_limit_send_buffer	proc	proc(socket: net.TCP_Socket)
 internal	server_load_admit	proc	proc(s: ^Server) -> bool
 internal	server_load_reached	proc	proc(used, limit: i64, percent: int) -> bool
@@ -4359,6 +4360,7 @@ internal	server_ticket_keys_rotate	target	proc(keys: ^Server_Ticket_Keys, now: t
 internal	server_valid	proc	proc(s: ^Server) -> bool
 internal	server_ws_end	proc	proc(conn: ^Server_Connection)
 internal	server_ws_refuse	proc	proc(w: ^Server_Response, answer: WS_Refusal) -> Error
+internal	server_ws_sessions_leaked	var	int
 internal	server_ws_slots	proc	proc(s: ^Server) -> ^budget.Block_Pool
 internal	set_close_on_exec	alias	rt.set_close_on_exec
 internal	set_close_on_exec	target	proc(_: net.TCP_Socket) -> Error
@@ -4547,7 +4549,7 @@ internal	ws_session_end_error	proc	proc(s: ^WS_Session) -> Error
 internal	ws_session_init	proc	proc(s: ^WS_Session, role: WS_Role, config: WS_Session_Config) -> Error
 internal	ws_session_init_slot	proc	proc(s: ^WS_Session, candidate: WS_Session) -> Error
 internal	ws_session_run	proc	proc(s: ^WS_Session) -> Resume_Result
-internal	ws_session_slot_bytes	proc	proc(config: WS_Session_Config) -> int
+internal	ws_session_slot_bytes	proc	proc(config: WS_Session_Config) -> (int, bool)
 internal	ws_session_slot_layout	proc	proc(config: WS_Session_Config) -> WS_Slot_Layout
 internal	ws_session_valid	proc	proc(s: ^WS_Session) -> bool
 internal	ws_stream	proc	proc(s: ^WS_Session) -> ^Stream
