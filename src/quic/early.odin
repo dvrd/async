@@ -481,11 +481,8 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 	walk_start(&streams_walk, &parsed)
 
 	for stream in walk_streams(&streams_walk) {
-		fits, beyond_credit := stream_fits_recv(
-			c,
-			{ stream_id = stream.id, stream_off = stream.offset, stream_data = stream.data },
-			&recv_blocks,
-		)
+		fits, beyond_credit := stream_fits_recv(c, stream, &recv_blocks)
+
 		if beyond_credit {
 			fail(c, "early stream flow control", 0x3)
 			return .Flow_Control

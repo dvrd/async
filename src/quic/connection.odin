@@ -1459,13 +1459,7 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 	walk_start(&streams_walk, &parsed)
 
 	for f in walk_streams(&streams_walk) {
-		p := Parsed {
-			stream_id   = f.id,
-			stream_off  = f.offset,
-			stream_data = f.data,
-		}
-
-		fits, beyond_credit := stream_fits_recv(c, p, &recv_blocks)
+		fits, beyond_credit := stream_fits_recv(c, f, &recv_blocks)
 
 		if beyond_credit {
 			// Bytes past the MAX_STREAM_DATA this endpoint granted (RFC 9000
@@ -2581,28 +2575,28 @@ shadow_from_parsed :: proc(parsed: Parsed) -> Recovery_Emit {
 // granted, which no retransmission can do.
 stream_fits_recv :: proc(
 	c: ^Connection,
-	p: Parsed,
+	f: Stream_Frame,
 	need: ^int,
 ) -> (fits: bool, beyond_credit: bool) {
-	if u64(len(p.stream_data)) > max(u64) - p.stream_off {
+	if u64(len(f.data)) > max(u64) - f.offset {
 		return false, false
 	}
 
-	buf := find_buf(c, p.stream_id)
+	buf := find_buf(c, f.id)
 	base: u64
 	if buf != nil {
 		base = buf.recv_base
 	}
 
-	end := p.stream_off + u64(len(p.stream_data))
+	end := f.offset + u64(len(f.data))
 
-	if end <= base || buf != nil && buf.recv_reset || stream_closed(c, p.stream_id) {
+	if end <= base || buf != nil && buf.recv_reset || stream_closed(c, f.id) {
 		return true, false
 	}
 
 	// A send-only stream of this endpoint has no receive credit; receive_stream
 	// refuses the frame as a stream state error.
-	if !(p.stream_id % 2 == u64(c.role) && p.stream_id & 2 != 0) {
+	if !(f.id % 2 == u64(c.role) && f.id & 2 != 0) {
 		// recv_credit is what read has released so far; MAX_STREAM_DATA
 		// advertises it later, so the peer's limit is never above it.
 		credit := c.model.max_stream_data_recv
@@ -2620,7 +2614,7 @@ stream_fits_recv :: proc(
 		return false, false
 	}
 
-	need^ += win_missing(c, buf, .Recv, max(p.stream_off, base), end)
+	need^ += win_missing(c, buf, .Recv, max(f.offset, base), end)
 	return need^ <= pool_room(c, .Recv), false
 }
 
@@ -2629,14 +2623,7 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: ^Parsed) -
 	walk_start(&streams_walk, parsed)
 
 	for f in walk_streams(&streams_walk) {
-		p := Parsed {
-			stream_id   = f.id,
-			stream_off  = f.offset,
-			stream_data = f.data,
-			fin         = f.fin,
-		}
-
-		if e := receive_stream(c, p); e != .None {
+		if e := receive_stream(c, f); e != .None {
 			if c.reason == "" {
 				c.reason = "receive stream"
 			}

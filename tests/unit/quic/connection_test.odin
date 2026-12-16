@@ -351,30 +351,30 @@ stream_fits_recv_reports_bytes_past_the_granted_credit :: proc(t: ^testing.T) {
 	c.model.max_stream_data_recv = 100
 	data: [CONNECTION_STREAM_BYTES + 1]u8
 	need := 0
-	fits, beyond := stream_fits_recv(c, {stream_id = 1, stream_data = data[:100]}, &need)
+	fits, beyond := stream_fits_recv(c, {id = 1, data = data[:100]}, &need)
 	testing.expect(t, fits && !beyond)
 	need = 0
-	fits, beyond = stream_fits_recv(c, {stream_id = 1, stream_data = data[:101]}, &need)
+	fits, beyond = stream_fits_recv(c, {id = 1, data = data[:101]}, &need)
 	testing.expect(t, !fits && beyond)
 	// A record whose reads raised the credit to 150 from recv_base 50.
 	buf, _, _ := peer_record(c, 1)
 	buf.recv_base = 50
 	buf.recv_credit = 150
 	need = 0
-	fits, beyond = stream_fits_recv(c, {stream_id = 1, stream_off = 50, stream_data = data[:100]}, &need)
+	fits, beyond = stream_fits_recv(c, {id = 1, offset = 50, data = data[:100]}, &need)
 	testing.expect(t, fits && !beyond)
 	need = 0
-	fits, beyond = stream_fits_recv(c, {stream_id = 1, stream_off = 50, stream_data = data[:101]}, &need)
+	fits, beyond = stream_fits_recv(c, {id = 1, offset = 50, data = data[:101]}, &need)
 	testing.expect(t, !fits && beyond)
 	// Within a larger credit, past the receive window: dropped, not an error.
 	c.model.max_stream_data_recv = 1000
 	buf.recv_credit = 1000
 	need = 0
-	fits, beyond = stream_fits_recv(c, {stream_id = 1, stream_off = 50, stream_data = data[:]}, &need)
+	fits, beyond = stream_fits_recv(c, {id = 1, offset = 50, data = data[:]}, &need)
 	testing.expect(t, !fits && !beyond)
 	// Already delivered bytes are a harmless retransmission.
 	need = 0
-	fits, beyond = stream_fits_recv(c, {stream_id = 1, stream_data = data[:50]}, &need)
+	fits, beyond = stream_fits_recv(c, {id = 1, data = data[:50]}, &need)
 	testing.expect(t, fits && !beyond)
 }
 

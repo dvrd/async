@@ -410,7 +410,7 @@ receive_stream_fails_final_size_and_state_violations :: proc(t: ^testing.T) {
 		b.recv_fin = !reset
 		b.recv_reset = reset
 		b.recv_final = 3
-		testing.expect_value(t, receive_stream(c, {stream_id = 1, stream_data = data[:]}), Connection_Error.Protocol)
+		testing.expect_value(t, receive_stream(c, {id = 1, data = data[:]}), Connection_Error.Protocol)
 		testing.expect_value(t, c.phase, Connection_Phase.Failed)
 		testing.expect_value(t, c.fail_code, u64(0x6))
 	}
@@ -422,7 +422,7 @@ receive_stream_fails_final_size_and_state_violations :: proc(t: ^testing.T) {
 	// The fixture is a client: 2 is its own unidirectional stream.
 	_, oe := open_local(c, 2)
 	testing.expect_value(t, oe, Connection_Error.None)
-	testing.expect_value(t, receive_stream(c, {stream_id = 2, stream_data = data[:]}), Connection_Error.Protocol)
+	testing.expect_value(t, receive_stream(c, {id = 2, data = data[:]}), Connection_Error.Protocol)
 	testing.expect_value(t, c.fail_code, u64(0x5))
 	// A stream of this endpoint it has not opened yet.
 	d := new(Connection)
@@ -430,7 +430,7 @@ receive_stream_fails_final_size_and_state_violations :: proc(t: ^testing.T) {
 	cid_fixture(d)
 	pool_small(d, context.allocator)
 	defer pool_release(d)
-	testing.expect_value(t, receive_stream(d, {stream_id = 4, stream_data = data[:]}), Connection_Error.Protocol)
+	testing.expect_value(t, receive_stream(d, {id = 4, data = data[:]}), Connection_Error.Protocol)
 	testing.expect_value(t, d.fail_code, u64(0x5))
 }
 

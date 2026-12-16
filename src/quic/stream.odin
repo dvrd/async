@@ -332,29 +332,29 @@ send_advance :: proc(c: ^Connection, b: ^Buf, n: int) {
 	reap_mark(c, b)
 }
 
-receive_stream :: proc(c: ^Connection, p: Parsed) -> Connection_Error {
+receive_stream :: proc(c: ^Connection, f: Stream_Frame) -> Connection_Error {
 	// A stream this endpoint only sends on (RFC 9000 section 19.8).
-	if p.stream_id % 2 == u64(c.role) && p.stream_id & 2 != 0 {
+	if f.id % 2 == u64(c.role) && f.id & 2 != 0 {
 		fail(c, "STREAM on a send-only stream", 0x5)
 		return .Protocol
 	}
 
-	b, closed, e := peer_record(c, p.stream_id)
+	b, closed, e := peer_record(c, f.id)
 
 	if e != .None || closed {
 		return e
 	}
 
-	end := p.stream_off + u64(len(p.stream_data))
+	end := f.offset + u64(len(f.data))
 
-	if end < p.stream_off {
+	if end < f.offset {
 		return .Protocol
 	}
 
 	// Data past a known final size, or a different final size, is a
 	// FINAL_SIZE_ERROR (RFC 9000 section 4.5).
 	if b.recv_reset {
-		if end > b.recv_final || p.fin && end != b.recv_final {
+		if end > b.recv_final || f.fin && end != b.recv_final {
 			fail(c, "final size", 0x6)
 			return .Protocol
 		}
@@ -362,7 +362,7 @@ receive_stream :: proc(c: ^Connection, p: Parsed) -> Connection_Error {
 		return .None
 	}
 
-	if b.recv_fin && (end > b.recv_final || p.fin && end != b.recv_final) {
+	if b.recv_fin && (end > b.recv_final || f.fin && end != b.recv_final) {
 		fail(c, "final size", 0x6)
 		return .Protocol
 	}
@@ -374,10 +374,10 @@ receive_stream :: proc(c: ^Connection, p: Parsed) -> Connection_Error {
 	}
 
 	// Bytes below recv_base were delivered. The rest must agree with what is held.
-	lo := max(p.stream_off, b.recv_base)
+	lo := max(f.offset, b.recv_base)
 	data: []u8
 	if lo < end {
-		data = p.stream_data[int(lo - p.stream_off):]
+		data = f.data[int(lo - f.offset):]
 	}
 
 	unique := 0
@@ -420,12 +420,12 @@ receive_stream :: proc(c: ^Connection, p: Parsed) -> Connection_Error {
 
 	if e := recovery_stream_receive_admit(
 		&c.model,
-		p.stream_id,
-		p.stream_off,
-		len(p.stream_data),
+		f.id,
+		f.offset,
+		len(f.data),
 		unique,
 		contiguous,
-		p.fin,
+		f.fin,
 	); e != .None {
 		// A CONNECTION_CLOSE in this packet already dropped the accounting.
 		// The bytes are still in an authenticated packet, and read keeps them.
@@ -435,7 +435,7 @@ receive_stream :: proc(c: ^Connection, p: Parsed) -> Connection_Error {
 			}
 
 			c.reason = "stream receive accounting"
-			if e == .Protocol && p.fin {
+			if e == .Protocol && f.fin {
 				// A FIN below bytes already received.
 				fail(c, "final size", 0x6)
 			}
@@ -452,7 +452,7 @@ receive_stream :: proc(c: ^Connection, p: Parsed) -> Connection_Error {
 		b.recv_credit = c.model.max_stream_data_recv
 	}
 
-	if p.fin {
+	if f.fin {
 		b.recv_fin = true
 		b.recv_final = end
 	}
