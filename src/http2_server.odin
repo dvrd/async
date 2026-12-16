@@ -315,7 +315,7 @@ h2_server_resume :: proc(s: ^H2_Server) -> Resume_Result {
 	}
 
 	d.passing = true
-	defer d.passing, d.clock = false, {}
+	defer d.passing, d.clock, d.clock_last = false, {}, {}
 
 	for _ in 0 ..< H2_STEPS {
 		result, more, finished := h2_server_step(s)
@@ -342,7 +342,7 @@ h2_server_step :: proc(s: ^H2_Server) -> (result: Resume_Result, more: bool, fin
 	engine_only := false
 
 	for pass in 0 ..< H2_PASSES {
-		d.clock = {}
+		d.clock, d.clock_last = {}, {}
 		d.fed_yield, d.engine_more = false, false
 		progressed = h2_server_pass(s, pass == H2_PASSES - 1)
 		progressed = h2_driver_more(d, progressed, &engine_only)
@@ -693,14 +693,47 @@ h2_respond :: proc(s: ^H2_Server, id: H2_Stream_Id, x: ^Exchange_Body) -> Error 
 	}
 
 	if head, have := exchange_head(x); have {
-		if checked := h2_response_head_check(&s._driver, head, st.request.method); checked != nil {
-			return checked
+		if !h2_server_send_head(s, st, head) {
+			if checked := h2_response_head_check(&s._driver, head, st.request.method);
+			   checked != nil {
+				return checked
+			}
 		}
 	}
 
 	h2_server_answer(s, st, x)
 
 	return {}
+}
+
+h2_server_send_head :: proc(
+	s: ^H2_Server,
+	st: ^H2_Server_Stream,
+	head: http.Response_Head,
+) -> bool {
+	d := &s._driver
+
+	if !d.engine_ready || st.head_sent || st.answered {
+		return false
+	}
+
+	defer h2_driver_response_fields_settle(d)
+	fields, built := h2_driver_response_fields(
+		d,
+		head.status,
+		head.headers,
+		head.content_length,
+		true,
+		st.request.method,
+		h2_driver_date(d),
+	)
+
+	if !built || http2.connection_send_headers(&d.engine, st.handle, fields, false) != nil {
+		return false
+	}
+
+	st.head_sent, st.answered = true, true
+	return true
 }
 
 h2_server_answer :: proc(s: ^H2_Server, st: ^H2_Server_Stream, x: ^Exchange_Body) {
@@ -1214,6 +1247,7 @@ H2_Driver :: struct {
 	peer_goaway:                                bool,
 	bytes_sent, writes:                         u64,
 	clock:                                      Deadline,
+	clock_last:                                 Deadline,
 	passing:                                    bool,
 	date:                                       HTTP_Date_Cache,
 	date_until:                                 Deadline,
@@ -1513,6 +1547,7 @@ h2_driver_now :: proc(d: ^H2_Driver) -> Deadline {
 
 	if d.clock == {} {
 		d.clock = deadline_after(d.runtime, 0)
+		d.clock_last = d.clock
 	}
 
 	return d.clock
@@ -1548,7 +1583,7 @@ h2_driver_expired :: proc(d: ^H2_Driver, deadline: Deadline) -> bool {
 }
 
 h2_driver_date :: proc(d: ^H2_Driver) -> string {
-	now := h2_driver_now(d)
+	now := d.clock_last if d.passing && d.clock == {} && d.clock_last != {} else h2_driver_now(d)
 
 	if d.date_until.epoch != now.epoch || now.at >= d.date_until.at {
 		wall := server_date_clock()

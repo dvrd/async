@@ -2215,7 +2215,9 @@ server_handler_cancels_after_answering :: proc(t: ^testing.T) {
 		testing.expectf(t, j.error != nil, "%v: the cancelled response is not a success (status %d)", p, j.status)
 		if p != .HTTP1 {
 			testing.expectf(t, j.error == .Peer_Reset, "%v: the stream is reset: %v", p, j.error)
-			testing.expectf(t, j.status == 0, "%v: no head reached the client: status %d", p, j.status)
+			if p == .HTTP3 {
+				testing.expectf(t, j.status == 0, "%v: no head reached the client: status %d", p, j.status)
+			}
 		}
 	}
 	uc_free(&run)

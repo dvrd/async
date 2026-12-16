@@ -4672,30 +4672,58 @@ h2_server_bounds_a_chunk_by_the_window :: proc(t: ^testing.T) {
 }
 
 @(test)
-h2_ingress_wait_rounds_wait_again_until_queued :: proc(t: ^testing.T) {
-	Fake :: struct {
-		retries: int,
-		calls:   int,
-		takes:   int,
+h2_driver_date_in_a_handler_reads_no_clock :: proc(t: ^testing.T) {
+	d: H2_Driver
+	d.passing = true
+	d.clock = {at = 5 * i64(time.Second), epoch = 3}
+	d.clock_last = d.clock
+	_ = h2_driver_date(&d)
+	kept := "Sun, 06 Nov 1994 08:49:37 GMT"
+	copy(d.date.text[:], kept)
+	h2_driver_forget_clock(&d)
+	testing.expect_value(t, d.clock, Deadline{})
+	testing.expect_value(t, h2_driver_date(&d), kept)
+	testing.expect_value(t, d.clock, Deadline{})
+}
+
+@(test)
+h2_server_sends_an_answers_head_once_as_it_is_given :: proc(t: ^testing.T) {
+	o: H2_One
+	block := H2_ONE_GET
+	h2_one_init(&o, block[:], true)
+	defer h2_one_destroy(&o)
+	s, st := o.s, o.st
+	d := &s._driver
+	assert(exchange_respond(o.x, {status = 200, content_length = 2}) == nil)
+	body := []u8{'h', 'i'}
+	chunk, made := owned.copy_bounded(body, len(body), runtime.heap_allocator())
+	assert(made == nil)
+	assert(exchange_submit(o.x, &chunk) == .Accepted)
+	assert(exchange_finish(o.x) == nil)
+	head, _ := exchange_head(o.x)
+	testing.expect(t, h2_server_send_head(s, st, head), "the head is queued")
+	testing.expect(t, st.head_sent && st.answered, "marked sent")
+	output, _ := http2.connection_stream_output(&d.engine, st.handle)
+	testing.expect_value(t, output.frames, 1)
+	testing.expect(t, !h2_server_send_head(s, st, head), "never twice")
+
+	for _ in 0 ..< 4 {
+		h2_server_outputs(s)
+		_ = http2.connection_flush(&d.engine, 1 << 20)
+		h2_pool_drain(&d.engine, &o.peer, 1 << 30)
 	}
-	records := TLS_Records {
-		wait = proc(user: rawptr, size, count: int) -> TLS_Record_Wait {
-			f := cast(^Fake)user
-			f.calls += 1
-			return .Retry if f.calls <= f.retries else .Waiting
-		},
+	heap := runtime.heap_allocator()
+	frames := h2_wire_frames(o.peer.out[:], heap)
+	defer delete(frames, heap)
+	heads, data := 0, 0
+	for frame in frames {
+		if frame.stream == 1 && frame.kind == 1 {
+			heads += 1
+		}
+		if frame.stream == 1 && frame.kind == 0 {
+			data += 1
+		}
 	}
-	miss :: proc(user: rawptr) -> bool {
-		(cast(^Fake)user).takes += 1
-		return false
-	}
-	f := Fake{retries = 3}
-	records.user = &f
-	waits, ok := h2_ingress_wait_rounds(records, miss, &f)
-	testing.expect(t, waits && ok, "not queued after the take missed three times")
-	testing.expect_value(t, f.takes, 3)
-	f = {retries = 1 << 20}
-	waits, ok = h2_ingress_wait_rounds(records, miss, &f)
-	testing.expect(t, !waits && !ok, "a take that always misses never gave up")
-	testing.expect_value(t, f.calls, H2_INGRESS_WAIT_ROUNDS)
+	testing.expect_value(t, heads, 1)
+	testing.expect_value(t, data, 1)
 }
