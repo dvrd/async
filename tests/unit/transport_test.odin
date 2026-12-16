@@ -357,7 +357,7 @@ stream_tls_outgoing_is_taken_per_write :: proc(t: ^testing.T) {
 
 	pool_gauge: Load_Gauge
 	pool: TLS_Record_Pool
-	region := tls_records_test_pool(t, &pool, &pool_gauge, 1, 1)
+	region := tls_records_test_pool(t, &pool, &pool_gauge, TLS_UNIT_RECORDS, 1)
 	defer pool_region_free(region)
 	defer tls_record_pool_destroy(&pool)
 	records: TLS_Record_Source
@@ -398,7 +398,7 @@ stream_tls_outgoing_falls_back_to_one_record :: proc(t: ^testing.T) {
 
 	gauge: Load_Gauge
 	pool: TLS_Record_Pool
-	region := tls_records_test_pool(t, &pool, &gauge, 2, 1)
+	region := tls_records_test_pool(t, &pool, &gauge, TLS_UNIT_RECORDS, 1)
 	defer pool_region_free(region)
 	defer tls_record_pool_destroy(&pool)
 	saved := rt._worker_number
@@ -427,13 +427,13 @@ stream_tls_outgoing_falls_back_to_one_record :: proc(t: ^testing.T) {
 }
 
 // With the batch pool empty (plan 148: an empty pool refuses as a full
-// scope does), a write's outgoing buffer falls back to one record; with the
-// record pool empty too, the write fails.
+// scope does), a write's outgoing buffer falls back to one record of the
+// connection's unit.
 @(test)
 stream_tls_outgoing_falls_back_to_a_record_when_the_batches_run_out :: proc(t: ^testing.T) {
 	gauge: Load_Gauge
 	pool: TLS_Record_Pool
-	region := tls_records_test_pool(t, &pool, &gauge, 1, 1)
+	region := tls_records_test_pool(t, &pool, &gauge, TLS_UNIT_RECORDS, 1)
 	defer pool_region_free(region)
 	defer tls_record_pool_destroy(&pool)
 	saved := rt._worker_number
@@ -453,14 +453,10 @@ stream_tls_outgoing_falls_back_to_a_record_when_the_batches_run_out :: proc(t: ^
 	testing.expect(t, batch != nil, "the only batch")
 	testing.expect_value(t, stream_tls_outgoing_take(&stream, 1 << 20), nil)
 	testing.expect_value(t, tls.outgoing_class, TLS_RECORD_BYTES)
-	held := tls.outgoing
-	tls.outgoing = nil
-	error := stream_tls_outgoing_take(&stream, 1 << 20)
-	testing.expect(t, error == Error(mem.Allocator_Error.Out_Of_Memory), "no record either")
-	tls.outgoing = held
 	stream_tls_outgoing_give(tls, context.allocator)
 	tls.records.give(tls.records.user, batch, TLS_BATCH_BYTES)
 	testing.expect_value(t, records.held, 0)
+	tls_record_source_end(&records)
 }
 
 // A read the TLS engine refuses because its transport closed is the Stream's
@@ -574,7 +570,7 @@ stream_tls_lazy_staging_is_held_only_while_unread :: proc(t: ^testing.T) {
 	// From the records, on a worker, so the buffer stays a spare to look at.
 	pool_gauge: Load_Gauge
 	pool: TLS_Record_Pool
-	region := tls_records_test_pool(t, &pool, &pool_gauge, 2, 1)
+	region := tls_records_test_pool(t, &pool, &pool_gauge, TLS_UNIT_RECORDS, 1)
 	defer pool_region_free(region)
 	defer tls_record_pool_destroy(&pool)
 	records: TLS_Record_Source
@@ -600,10 +596,9 @@ stream_tls_lazy_staging_is_held_only_while_unread :: proc(t: ^testing.T) {
 		testing.expectf(t, buffer[i] == 0, "byte %d not zeroed", i)
 	}
 
-	// Taken again, it is the same slot, zero past the pool's link.
+	// Taken again: a record of a new unit.
 	again := stream_tls_staging_take(&stream)
-	testing.expect(t, raw_data(again) == buffer, "the slot is reused")
-	testing.expect(t, again[size_of(budget.Block_Link)] == 0, "nothing of the last read")
+	testing.expect(t, len(again) > 0, "taken again")
 	tls.read.result.count = 0
 	stream_tls_staging_give(tls, allocator)
 }
@@ -621,7 +616,7 @@ stream_tls_lazy_staging_refused_by_the_scope_takes_nothing :: proc(t: ^testing.T
 	defer budget.binding_release(&binding)
 	gauge: Load_Gauge
 	pool: TLS_Record_Pool
-	region := tls_records_test_pool(t, &pool, &gauge, 2, 1)
+	region := tls_records_test_pool(t, &pool, &gauge, TLS_UNIT_RECORDS, 1)
 	defer pool_region_free(region)
 	defer tls_record_pool_destroy(&pool)
 	saved := rt._worker_number
@@ -655,7 +650,7 @@ stream_tls_lazy_staging_of_an_unfinished_read_goes_back_zeroed :: proc(t: ^testi
 	tls := stream._tls
 	pool_gauge: Load_Gauge
 	pool: TLS_Record_Pool
-	region := tls_records_test_pool(t, &pool, &pool_gauge, 2, 1)
+	region := tls_records_test_pool(t, &pool, &pool_gauge, TLS_UNIT_RECORDS, 1)
 	defer pool_region_free(region)
 	defer tls_record_pool_destroy(&pool)
 	records: TLS_Record_Source

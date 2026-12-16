@@ -6,12 +6,15 @@ package async_e2e
 // empty.
 
 import "base:runtime"
+import "core:log"
 import "core:net"
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import "core:thread"
 import "core:time"
 import async "shared:async"
+import tls "shared:async/tls"
 
 // The least plan of a one-worker server whose arenas hold one block: a few
 // request blocks, so a handful of connections empties them.
@@ -144,4 +147,126 @@ sm_used_reaches :: proc(app: ^US_App, want: int) -> bool {
 	}
 
 	return false
+}
+
+// One TLS client of the deadlock test: an HTTP/1.1 or HTTP/2 request sent in
+// two parts with a pause between, so its connection holds a partial frame
+// or head (and with it its record unit) while others wait for theirs.
+SMD_Client :: struct {
+	port:   int,
+	h2:     bool,
+	roots:  ^async.Cert_Pool,
+	served: bool,
+	stage:  int,
+	done:   sync.Sema,
+}
+
+smd_client_run :: proc(data: rawptr) {
+	c := cast(^SMD_Client)data
+	defer sync.post(&c.done)
+	socket, dialed := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, c.port})
+	if dialed != nil {
+		return
+	}
+	_ = net.set_option(socket, .Receive_Timeout, 60 * time.Second)
+	client: Sim_Client
+	client.transport.socket = socket
+	alpn := [1]string{"h2" if c.h2 else "http/1.1"}
+	config := tls.Config {
+		server_name = "synthetic.invalid",
+		root_cas    = c.roots.roots[:c.roots.count],
+		next_protos = alpn[:],
+	}
+	if tls.client(&client.conn, net.tcp_connection(&client.transport), config, runtime.heap_allocator()) != nil {
+		e2e_close_tcp(socket)
+		return
+	}
+	defer tls.abort(&client.conn)
+	c.stage = 1
+	if tls.handshake_until(&client.conn, time.time_add(time.now(), 60 * time.Second)) != nil {
+		return
+	}
+	c.stage = 2
+	request: string
+	if c.h2 {
+		request = strings.concatenate({H2I_PREFACE, H2I_SETTINGS, h2i_get(1, "/hello")}, context.temp_allocator)
+	} else {
+		request = "GET /hello HTTP/1.1\r\nHost: x\r\nAccept: */*\r\n\r\n"
+	}
+	// The first part ends inside the request's frame (or head): the server
+	// holds it, and its records, until the rest comes.
+	cut := len(request) - 5
+	_, _ = tls.write(&client.conn, transmute([]u8)request[:cut])
+	time.sleep(100 * time.Millisecond)
+	_, _ = tls.write(&client.conn, transmute([]u8)request[cut:])
+	if c.h2 {
+		c.served = sim_h2_until_end(&client.conn)
+	} else {
+		buffer: [512]u8
+		n, _ := tls.read(&client.conn, buffer[:])
+		c.served = n > 0 && string(buffer[:min(n, 12)]) == "HTTP/1.1 200"
+	}
+	free_all(context.temp_allocator)
+}
+
+// Plan 148, 4.4: TLS connections take their records as a unit and never wait
+// while they hold one, so connections that hold a partial frame or head
+// cannot stall the others for good. Many HTTP/1.1 and HTTP/2 clients against
+// record pools that hold far fewer units than connections each send a
+// request in two parts: every one is served.
+@(test)
+server_tls_record_units_cannot_deadlock_on_partial_frames :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 180 * time.Second)
+	r: async.Runtime
+	assert(async.init(&r, {workers = 1, task_capacity = 256, io_capacity = 512}) == nil)
+	assert(async.start(&r) == nil)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	shape := async.Server_Memory_Shape {
+		workers        = 1,
+		request_bytes  = async.SERVER_DEFAULT_REQUEST_BYTES,
+		h3_block_bytes = async.h3_request_block_bytes({}),
+		protocols      = {.HTTP1, .HTTP2},
+		tls            = true,
+		ws_session     = async.ws_session_slot_bytes({}),
+		connections    = 64,
+	}
+	config := async.Server_Config {
+		tls             = us_tls(app),
+		protocols       = {.HTTP1, .HTTP2},
+		memory_limit    = async.server_memory_required(shape),
+		max_connections = 64,
+	}
+	if !us_start(t, app, &r, config) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	memory := async.server_memory(&app.server)
+	units := memory.pools[async.SERVER_POOL_TLS_RECORD].count / async.TLS_UNIT_RECORDS
+	CLIENTS :: 48
+	testing.expectf(t, units < CLIENTS / 2, "%d record units for %d clients", units, CLIENTS)
+	roots := usl_roots()
+	defer usl_roots_destroy(roots)
+	clients := make([]SMD_Client, CLIENTS, runtime.heap_allocator())
+	defer delete(clients, runtime.heap_allocator())
+	threads := make([]^thread.Thread, CLIENTS, runtime.heap_allocator())
+	defer delete(threads, runtime.heap_allocator())
+	for &c, i in clients {
+		c.port, c.h2, c.roots = app.port, i % 2 == 1, roots
+		threads[i] = thread.create_and_start_with_data(&c, smd_client_run)
+	}
+	served := 0
+	for &c, i in clients {
+		testing.expect(t, sync.sema_wait_with_timeout(&c.done, 150 * time.Second), "a client ended")
+		thread.join(threads[i])
+		thread.destroy(threads[i])
+		served += int(c.served)
+		if !c.served {
+			log.infof("client %d (h2 %v) failed at stage %d", i, c.h2, c.stage)
+		}
+	}
+	testing.expect_value(t, served, CLIENTS)
+	us_stop(t, app)
+	us_end(t, app)
 }

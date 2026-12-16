@@ -283,10 +283,9 @@ pool_handshake_start :: proc(h: ^Pool_Handshake) -> ^thread.Thread {
 
 // With every TLS record and batch taken (plan 148, 4.4: backpressure), a new
 // connection stalls: it reads nothing, is not failed and its client waits.
-// One record coming back wakes it (the pool's waiter FIFO) and is enough
-// for the whole connection: the wire of each record it reads, given back
-// after it; its plaintext, staging, outgoing records and the records it
-// seals are its own reserve, so a handshake and three requests complete.
+// One unit's records coming back wake it (the pool's waiter FIFO) and are
+// enough for the whole connection, which takes them at once and gives them
+// back whole when it is idle: a handshake and three requests complete.
 @(test)
 pool_tls_records_at_exhaustion_stall_a_connection_until_one_comes_back :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -327,15 +326,15 @@ pool_tls_records_at_exhaustion_stall_a_connection_until_one_comes_back :: proc(t
 	time.sleep(300 * time.Millisecond)
 	testing.expect(t, !sync.atomic_load(&h.ended), "the handshake waits for a record, not failed")
 
-	// One record: the wire of each record it reads, in turn.
-	if !pool_drain_run(t, &r, &drain, true, 1) {
+	// One unit's records: the connection takes them at once.
+	if !pool_drain_run(t, &r, &drain, true, TLS_UNIT_RECORDS) {
 		return
 	}
 	testing.expect(t, sync.sema_wait_with_timeout(&h.done, 30 * time.Second), "the handshake ended")
 	thread.join(worker)
 	thread.destroy(worker)
 	if testing.expectf(t, h.error == nil, "handshake: %v", h.error) {
-		testing.expect(t, pool_client_get(&h.client, 3, len(run.body)), "served with one record")
+		testing.expect(t, pool_client_get(&h.client, 3, len(run.body)), "served with one unit")
 	}
 	pool_client_close(&h.client)
 

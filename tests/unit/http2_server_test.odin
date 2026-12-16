@@ -3368,7 +3368,7 @@ h2_driver_more_bounds_leftover_engine_work :: proc(t: ^testing.T) {
 h2_driver_ingress_is_taken_per_read_and_given_back_zeroed :: proc(t: ^testing.T) {
 	gauge: Load_Gauge
 	pool: TLS_Record_Pool
-	region := tls_records_test_pool(t, &pool, &gauge, 2, 1)
+	region := tls_records_test_pool(t, &pool, &gauge, TLS_UNIT_RECORDS, 1)
 	defer pool_region_free(region)
 	defer tls_record_pool_destroy(&pool)
 	records: TLS_Record_Source
@@ -3404,11 +3404,10 @@ h2_driver_ingress_is_taken_per_read_and_given_back_zeroed :: proc(t: ^testing.T)
 		testing.expectf(t, buffer[i] == 0, "byte %d not zeroed", i)
 	}
 
-	// Taken again, it is the spare, with nothing of the last connection.
+	// Taken again: a record of a new unit.
 	testing.expect(t, h2_driver_ingress_take(&d))
-	testing.expect(t, raw_data(d.ingress) == buffer, "the spare is reused")
-	testing.expect(t, d.ingress[0] == 0)
 	h2_driver_ingress_give(&d)
+	tls_record_source_end(&records)
 }
 
 // The response scratch starts small and grows, up to its bounds, until a

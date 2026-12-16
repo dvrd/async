@@ -163,7 +163,7 @@ server_memory_plan_shares_tls_records_by_connection :: proc(t: ^testing.T) {
 	for protocols in ([]bit_set[Protocol]{{.HTTP1}, {.HTTP2}, {.HTTP1, .HTTP2}}) {
 		plan := server_memory_plan(limit, {h3_block_bytes = h3_request_block_bytes({}), workers = 4, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = protocols, tls = true})
 		testing.expect_value(t, plan.shortfall_bytes, i64(0))
-		each := SERVER_TLS_CONNECTION_RECORDS + (1 if .HTTP2 in protocols else 0)
+		each := TLS_UNIT_RECORDS
 		unit := i64(each * TLS_RECORD_STRIDE + SERVER_TLS_CONNECTION_BATCHES * TLS_BATCH_STRIDE)
 		connections := int(share / unit)
 		records := plan.specs[SERVER_POOL_TLS_RECORD]
@@ -290,7 +290,7 @@ server_memory_connections_fit_the_connection_share :: proc(t: ^testing.T) {
 	needs := Server_Memory_Shape{h3_block_bytes = h3_request_block_bytes({}), workers = 2, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = {.HTTP1, .HTTP2}, tls = true}
 	rest := limit - 2 * SERVER_WORKER_FIXED_BYTES
 	stride := server_connection_stride(needs.protocols, true)
-	testing.expect_value(t, stride, server_connection_stride(needs.protocols, false) + SERVER_TLS_CONNECTION_RESERVE * TLS_RECORD_STRIDE)
+	testing.expect_value(t, stride, server_connection_stride(needs.protocols, false) + SERVER_TLS_CONTROL_BYTES)
 	fit := server_memory_connections(limit, needs)
 	testing.expect_value(t, fit, int(rest / 100 * SERVER_CONNECTION_SHARE_PERCENT / i64(stride)))
 	needs.connections = fit

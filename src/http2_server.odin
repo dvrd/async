@@ -1738,6 +1738,9 @@ H2_Driver :: struct {
 	// its peer holds none. ingress_bytes is its length, ingress_seen the most
 	// it held since it was taken. Otherwise ingress is the driver's own.
 	ingress_lazy:                               bool,
+	// A lazy ingress the records' pool had no unit for: the driver reads
+	// nothing until the pool's wake (plan 148, 4.4), holding no record.
+	ingress_waits:                              bool,
 	// The standing charge of a lazy ingress on its allocator's scope.
 	ingress_lease:                              budget.Lease,
 	ingress_bytes:                              int,
@@ -2424,6 +2427,13 @@ h2_driver_ingress_take :: proc(d: ^H2_Driver) -> bool {
 		return false
 	}
 
+	if d.ingress_waits {
+		// The socket's readiness came while the driver read nothing: the
+		// next read asks the socket rather than wait for one already past.
+		d.ingress_waits = false
+		d.stream._tls.direct_dry = false
+	}
+
 	d.ingress, d.ingress_seen = buffer[:d.ingress_bytes], 0
 	return true
 }
@@ -2441,6 +2451,35 @@ h2_driver_ingress_give :: proc(d: ^H2_Driver) {
 	tls_record_give_uncharged(d.stream._tls.records, buffer, TLS_RECORD_BYTES)
 }
 
+// A lazy ingress the records refused: when their pool had no unit for the
+// connection, it waits for one (the pool's wake resumes its task) and reads
+// nothing meanwhile, holding no record; true. False for any other refusal,
+// which loses the connection.
+h2_driver_ingress_wait :: proc(d: ^H2_Driver) -> bool {
+	records := d.stream._tls.records
+
+	if records.wait == nil {
+		return false
+	}
+
+	for _ in 0 ..< 2 {
+		switch records.wait(records.user, TLS_RECORD_BYTES, 1) {
+		case .Waiting:
+			d.ingress_waits = true
+			return true
+		case .Retry:
+			if h2_driver_ingress_take(d) {
+				return true
+			}
+		case .Refused:
+			return false
+		}
+	}
+
+	d.ingress_waits = true
+	return true
+}
+
 // Reads once into the free end of the ingress buffer (Saba h2_read 530-573).
 h2_driver_read :: proc(d: ^H2_Driver) -> bool {
 	if d.failed || d.peer_gone || d.closing {
@@ -2448,7 +2487,10 @@ h2_driver_read :: proc(d: ^H2_Driver) -> bool {
 	}
 
 	if d.ingress_lazy && !h2_driver_ingress_take(d) {
-		h2_driver_lost(d, mem.Allocator_Error.Out_Of_Memory)
+		if !h2_driver_ingress_wait(d) {
+			h2_driver_lost(d, mem.Allocator_Error.Out_Of_Memory)
+		}
+
 		return false
 	}
 
@@ -3165,7 +3207,7 @@ h2_driver_wait :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result {
 // A nil without progress (a deadline that passed, a cancelled task's sleep, a
 // requested yield) yields once, so the next resume's checks run.
 h2_driver_wait_step :: proc(d: ^H2_Driver, deadline: Deadline) -> (Resume_Result, bool) {
-	room := d.ingress_len < len(d.ingress) || d.ingress_lazy && d.ingress == nil
+	room := d.ingress_len < len(d.ingress) || d.ingress_lazy && d.ingress == nil && !d.ingress_waits
 	read := room && !d.peer_gone && !d.failed
 	write := !d.peer_gone && !d.write_failed && h2_driver_output_pending(d)
 

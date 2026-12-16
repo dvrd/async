@@ -2782,11 +2782,7 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 						&records,
 						s._runtime,
 						&conn.task,
-						server_connection_tls_reserve(
-							conn,
-							0,
-							tls_api.SERVER_ASYNC_RESERVE_RECORDS,
-						),
+						server_connection_tls_control(conn),
 					)
 				}
 
@@ -2802,9 +2798,6 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 					conn.phase = .Finished
 					return .Done
 				}
-
-				conn.stream._tls.staging_reserve = server_connection_tls_reserve(conn, 2)
-				conn.stream._tls.outgoing_reserve = server_connection_tls_reserve(conn, 3)
 
 				conn.phase = .Handshake
 				continue
@@ -3090,7 +3083,7 @@ server_connection_done :: proc(data: rawptr) {
 	}
 
 	stream_destroy(&conn.stream)
-	tls_record_wait_end(&conn._records)
+	tls_record_source_end(&conn._records)
 	signal := conn.signal
 	server_handshake_release(conn)
 

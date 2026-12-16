@@ -37,18 +37,22 @@ tls_records_test_pool :: proc(
 }
 
 // The pools' slots count on the gauge from init to destroy, held or free. A
-// take on a worker pops its shard, then the overflow; with both empty it is
-// refused (nil), and a buffer given back is taken again. Off the workers no
+// connection's first record takes its whole unit (TLS_UNIT_RECORDS) from the
+// pool, and its next records come from the unit: a second connection finds
+// the pool short of a unit and is refused, while the first can take every
+// record of its unit. Once all of them are back the unit goes back whole and
+// the second takes it. Batches are taken one at a time. Off the workers no
 // take is served.
 @(test)
 tls_record_pool_refuses_at_exhaustion :: proc(t: ^testing.T) {
 	gauge: Load_Gauge
 	pool: TLS_Record_Pool
-	region := tls_records_test_pool(t, &pool, &gauge, 4, 2)
+	region := tls_records_test_pool(t, &pool, &gauge, TLS_UNIT_RECORDS, 2)
 	defer pool_region_free(region)
 	testing.expect_value(t, load_gauge_bytes(&gauge), i64(len(region)))
-	source: TLS_Record_Source
-	records := tls_record_source_init(&source, &pool, context.allocator)
+	first, second: TLS_Record_Source
+	records := tls_record_source_init(&first, &pool, context.allocator)
+	other := tls_record_source_init(&second, &pool, context.allocator)
 	saved := rt._worker_number
 	defer rt._worker_number = saved
 
@@ -56,30 +60,41 @@ tls_record_pool_refuses_at_exhaustion :: proc(t: ^testing.T) {
 	testing.expect(t, records.take(records.user, TLS_RECORD_BYTES) == nil, "no take off the workers")
 	rt._worker_number = 1
 
-	held: [4][^]u8
-	for &buffer in held {
-		buffer = records.take(records.user, TLS_RECORD_BYTES)
-		testing.expect(t, buffer != nil, "a record")
+	held: [TLS_UNIT_RECORDS][^]u8
+	held[0] = records.take(records.user, TLS_RECORD_BYTES)
+	testing.expect(t, held[0] != nil, "the unit taken")
+	testing.expect(t, first.unit_held, "a unit")
+	testing.expect_value(t, budget.sharded_pool_view(&pool.records, "").used, TLS_UNIT_RECORDS)
+	testing.expect(t, other.take(other.user, TLS_RECORD_BYTES) == nil, "no unit left")
+	testing.expect(t, second.exhausted && !second.unit_held, "exhausted, holding none")
+	for i in 1 ..< TLS_UNIT_RECORDS {
+		held[i] = records.take(records.user, TLS_RECORD_BYTES)
+		testing.expect(t, held[i] != nil, "from the unit")
 	}
-	testing.expect(t, records.take(records.user, TLS_RECORD_BYTES) == nil, "every record out")
-	testing.expect_value(t, source.held, 4 * TLS_RECORD_BYTES)
-	first := records.take(records.user, TLS_BATCH_BYTES)
-	second := records.take(records.user, TLS_BATCH_BYTES)
-	testing.expect(t, first != nil && second != nil && first != second, "two batches")
+	testing.expect_value(t, first.held, TLS_UNIT_RECORDS * TLS_RECORD_BYTES)
+	batch_a := records.take(records.user, TLS_BATCH_BYTES)
+	batch_b := records.take(records.user, TLS_BATCH_BYTES)
+	testing.expect(t, batch_a != nil && batch_b != nil && batch_a != batch_b, "two batches")
 	testing.expect(t, records.take(records.user, TLS_BATCH_BYTES) == nil, "every batch out")
-	view := budget.sharded_pool_view(&pool.records, "tls.record")
-	testing.expect_value(t, view.used, 4)
+	testing.expect(t, !first.exhausted, "a batch refused is not waited for")
 	testing.expect_value(t, load_gauge_bytes(&gauge), i64(len(region)))
 
 	records.give(records.user, held[2], TLS_RECORD_BYTES)
+	testing.expect(t, first.unit_held, "the unit stays while records are out")
 	testing.expect(t, records.take(records.user, TLS_RECORD_BYTES) == held[2], "the record given back")
 	for buffer in held {
 		records.give(records.user, buffer, TLS_RECORD_BYTES)
 	}
-	records.give(records.user, first, TLS_BATCH_BYTES)
-	records.give(records.user, second, TLS_BATCH_BYTES)
-	testing.expect_value(t, source.held, 0)
+	testing.expect(t, !first.unit_held, "every record home: the unit went back")
+	records.give(records.user, batch_a, TLS_BATCH_BYTES)
+	records.give(records.user, batch_b, TLS_BATCH_BYTES)
+	testing.expect_value(t, first.held, 0)
 	testing.expect_value(t, budget.sharded_pool_view(&pool.records, "").used, 0)
+	taken := other.take(other.user, TLS_RECORD_BYTES)
+	testing.expect(t, taken != nil && second.unit_held, "the second connection's unit")
+	other.give(other.user, taken, TLS_RECORD_BYTES)
+	tls_record_source_end(&first)
+	tls_record_source_end(&second)
 
 	tls_record_pool_destroy(&pool)
 	testing.expect_value(t, load_gauge_bytes(&gauge), 0)
@@ -116,7 +131,7 @@ tls_record_take_charges_the_connections_scope :: proc(t: ^testing.T) {
 
 	gauge: Load_Gauge
 	pool: TLS_Record_Pool
-	region := tls_records_test_pool(t, &pool, &gauge, 4, 2)
+	region := tls_records_test_pool(t, &pool, &gauge, TLS_UNIT_RECORDS, 2)
 	defer pool_region_free(region)
 	defer tls_record_pool_destroy(&pool)
 	source: TLS_Record_Source
@@ -179,7 +194,7 @@ tls_record_standing_charge_covers_a_take_under_a_full_scope :: proc(t: ^testing.
 
 	gauge: Load_Gauge
 	pool: TLS_Record_Pool
-	region := tls_records_test_pool(t, &pool, &gauge, 4, 2)
+	region := tls_records_test_pool(t, &pool, &gauge, TLS_UNIT_RECORDS, 2)
 	defer pool_region_free(region)
 	defer tls_record_pool_destroy(&pool)
 	source: TLS_Record_Source
@@ -239,7 +254,7 @@ tls_record_charged_bytes_leave_the_gauge :: proc(t: ^testing.T) {
 	defer budget.binding_release(&binding)
 	gauge: Load_Gauge
 	pool: TLS_Record_Pool
-	region := tls_records_test_pool(t, &pool, &gauge, 4, 2)
+	region := tls_records_test_pool(t, &pool, &gauge, 2 * TLS_UNIT_RECORDS, 2)
 	defer pool_region_free(region)
 	defer tls_record_pool_destroy(&pool)
 	saved := rt._worker_number
@@ -265,33 +280,34 @@ tls_record_charged_bytes_leave_the_gauge :: proc(t: ^testing.T) {
 	unmanaged.give(unmanaged.user, held, TLS_RECORD_BYTES)
 }
 
-// A take that found the pool empty may wait: .Refused for a source that
-// cannot wake its task, or after a scope's refusal; .Retry when a buffer
-// came back since.
+// A take that found the pool short of a unit may wait: .Refused for a
+// source that cannot wake its task, or after a refusal no wait helps (a
+// batch's); .Retry when a unit's records came back since.
 @(test)
 tls_record_wait_waits_only_for_an_empty_pool :: proc(t: ^testing.T) {
 	gauge: Load_Gauge
 	pool: TLS_Record_Pool
-	region := tls_records_test_pool(t, &pool, &gauge, 2, 1)
+	region := tls_records_test_pool(t, &pool, &gauge, TLS_UNIT_RECORDS, 1)
 	defer pool_region_free(region)
 	defer tls_record_pool_destroy(&pool)
 	saved := rt._worker_number
 	rt._worker_number = 1
 	defer rt._worker_number = saved
-	source: TLS_Record_Source
-	records := tls_record_source_init(&source, &pool, context.allocator)
+	holder, waiter: TLS_Record_Source
+	records := tls_record_source_init(&holder, &pool, context.allocator)
+	other := tls_record_source_init(&waiter, &pool, context.allocator)
 	first := records.take(records.user, TLS_RECORD_BYTES)
-	second := records.take(records.user, TLS_RECORD_BYTES)
-	testing.expect(t, first != nil && second != nil, "both records")
-	testing.expect(t, records.take(records.user, TLS_RECORD_BYTES) == nil, "none left")
-	testing.expect(t, source.exhausted, "the pool was empty")
-	testing.expect_value(t, records.wait(records.user, TLS_RECORD_BYTES, 1), TLS_Record_Wait.Refused)
-	source.task = cast(^Task)uintptr(1)
+	testing.expect(t, first != nil, "the only unit")
+	testing.expect(t, other.take(other.user, TLS_RECORD_BYTES) == nil, "none left")
+	testing.expect(t, waiter.exhausted, "the pool was short")
+	testing.expect_value(t, other.wait(other.user, TLS_RECORD_BYTES, 1), TLS_Record_Wait.Refused)
+	waiter.task = cast(^Task)uintptr(1)
 	records.give(records.user, first, TLS_RECORD_BYTES)
-	testing.expect_value(t, records.wait(records.user, TLS_RECORD_BYTES, 1), TLS_Record_Wait.Retry)
-	again := records.take(records.user, TLS_RECORD_BYTES)
-	testing.expect(t, again == first, "taken again")
-	testing.expect(t, source.wait_pool == nil, "the wait ended with the take")
-	records.give(records.user, again, TLS_RECORD_BYTES)
-	records.give(records.user, second, TLS_RECORD_BYTES)
+	testing.expect_value(t, other.wait(other.user, TLS_RECORD_BYTES, 1), TLS_Record_Wait.Retry)
+	again := other.take(other.user, TLS_RECORD_BYTES)
+	testing.expect(t, again != nil, "the unit taken")
+	testing.expect(t, waiter.wait_pool == nil, "the wait ended with the take")
+	other.give(other.user, again, TLS_RECORD_BYTES)
+	tls_record_source_end(&holder)
+	tls_record_source_end(&waiter)
 }

@@ -25,9 +25,9 @@ SIM_CONNECTIONS :: 1000
 // the heap, about 93 MB for SIM_CONNECTIONS idle HTTP/2 connections, past
 // the stop line of the suites' 64 MiB default, beside the prefaulted pools
 // (about two thirds of the limit). The connection share, a fifth of it,
-// holds SIM_CONNECTIONS TLS connection slots (about 72 KB each, with their
-// four reserve records). Both stay under the 95% shed line.
-SIM_MEMORY_LIMIT :: 512 * 1024 * 1024
+// holds SIM_CONNECTIONS TLS connection slots (about 5.8 KB each). Both stay
+// under the 95% shed line.
+SIM_MEMORY_LIMIT :: 256 * 1024 * 1024
 
 // What a block through the counting allocator (async.load_alloc) costs past
 // its own bytes: the header and the padding that aligns it.

@@ -182,24 +182,23 @@ Server_Async_Try_Read_Result :: enum {
 // .Refused: a refusal no wait helps (a scope's), which fails the
 // connection as before.
 //
-// reserve, when set, is SERVER_ASYNC_RESERVE_RECORDS records the connection
-// owns: the first for its sends (a record to seal: an alert, close_notify,
-// a handshake flight, application data a record at a time), the second
-// for the plaintext of the record it reads. They are used before take, so
-// the only record a connection waits for is the wire of the next record it
-// reads, and then it holds none: no connection waits while holding one,
-// and a connection can always send, so always fail cleanly. A batch still
-// comes from take, and falls back to a record when it is refused.
+// control, when set, is a small buffer the connection owns for its control
+// records: a fatal alert, close_notify, a KeyUpdate (SERVER_ASYNC_CONTROL_BYTES
+// holds any of them sealed). They are sealed there rather than in a buffer
+// take gives, so a connection can always send them, and so always fail
+// cleanly, whatever its source holds.
 Server_Async_Records :: struct {
 	take:    proc(user: rawptr, size: int) -> [^]u8,
 	give:    proc(user: rawptr, buffer: [^]u8, size: int),
 	wait:    proc(user: rawptr, size, count: int) -> Server_Async_Record_Wait,
 	user:    rawptr,
-	reserve: []u8,
+	control: []u8,
 }
 
-// The records of Server_Async_Records.reserve: sends, then plaintext.
-SERVER_ASYNC_RESERVE_RECORDS :: 2
+// A control record sealed: its header, an alert's two octets or a KeyUpdate's
+// five, the content type and the tag, with room to spare.
+SERVER_ASYNC_CONTROL_BYTES :: 64
+#assert(SERVER_ASYNC_CONTROL_BYTES >= RECORD_HEADER_SIZE + 5 + 1 + GCM_TAG_SIZE)
 
 Server_Async_Record_Wait :: enum u8 {
 	Refused,
@@ -302,10 +301,9 @@ Server_Async_Conn :: struct {
 	_rx_wire, _rx_plain, _tx_wire, _key_grant:                          []u8,
 	// The records source refused the last take (Server_Async_Records.take);
 	// the connection waits for its wake (Server_Async_Records.wait) and
-	// reads nothing until server_async_records_ready; _tx_wire and
-	// _rx_plain are the connection's reserve records
-	// (Server_Async_Records.reserve).
-	_source_refused, _records_stalled, _tx_reserved, _plain_reserved: bool,
+	// reads nothing until server_async_records_ready; _tx_wire is the
+	// connection's control buffer (Server_Async_Records.control).
+	_source_refused, _records_stalled, _tx_control: bool,
 	// The octets of _rx_plain a record was opened into since it was taken:
 	// what may hold plaintext when it is given back.
 	_plain_dirty:                                                       int,
@@ -714,56 +712,51 @@ server_async_record_class :: proc(size: int) -> int {
 server_async_record_take :: proc(s: ^Server_Async_Conn, slot: ^[]u8, size: int) -> bool {
 	records := s._config.records
 
-	for _ in 0 ..< 2 {
+	// .Retry means a buffer came back meanwhile: take again, until the take
+	// succeeds or the source waits or refuses. Bounded: past it the
+	// connection waits as for an empty pool.
+	for _ in 0 ..< SERVER_ASYNC_TAKE_RETRIES {
 		if server_async_record_try(s, slot, size) {
 			return true
 		}
 
 		if !s._source_refused || records.wait == nil {
-			break
+			server_async_fail(s, net.Connection_Error.Protocol_Failed, .Limit_Exceeded)
+			return false
 		}
 
 		switch records.wait(records.user, server_async_record_class(size), 1) {
 		case .Retry:
-			continue
 		case .Waiting:
 			s._records_stalled = true
 			return false
 		case .Refused:
+			server_async_fail(s, net.Connection_Error.Protocol_Failed, .Limit_Exceeded)
+			return false
 		}
-
-		break
 	}
 
-	server_async_fail(s, net.Connection_Error.Protocol_Failed, .Limit_Exceeded)
+	s._records_stalled = true
+	server_async_queue(s)
 	return false
 }
 
-// slot as its reserve record (Server_Async_Records.reserve), when slot is
-// _tx_wire or _rx_plain, the connection has one, and size fits a record.
+// The most takes server_async_record_take makes while the source answers
+// .Retry before it waits for the next pass.
+SERVER_ASYNC_TAKE_RETRIES :: 8
+
+// _tx_wire as the control buffer (Server_Async_Records.control), when the
+// record fits it (size: a control record sealed) and it is free.
 server_async_record_reserve :: proc(s: ^Server_Async_Conn, slot: ^[]u8, size: int) -> bool {
-	reserve := s._config.records.reserve
+	control := s._config.records.control
 
-	if len(reserve) < SERVER_ASYNC_RESERVE_RECORDS * SERVER_ASYNC_RECORD_BYTES {
-		return false
-	}
-
-	if size > SERVER_ASYNC_RECORD_BYTES {
+	if slot != &s._tx_wire || size > len(control) || s._tx_control {
 		return false
 	}
 
 	assert(len(slot^) == 0)
-	switch slot {
-	case &s._tx_wire:
-		s._tx_wire = reserve[:size]
-		s._tx_reserved = true
-	case &s._rx_plain:
-		s._rx_plain = reserve[SERVER_ASYNC_RECORD_BYTES:][:size]
-		s._plain_reserved = true
-	case:
-		return false
-	}
-
+	s._tx_wire = control[:size]
+	s._tx_control = true
 	return true
 }
 
@@ -789,6 +782,14 @@ server_async_records_ready :: proc(s: ^Server_Async_Conn) {
 // octets. False, the connection untouched, when max_owned_bytes has no room
 // for it or the source or the allocator refuses it.
 server_async_record_try :: proc(s: ^Server_Async_Conn, slot: ^[]u8, size: int) -> bool {
+	if slot == &s._tx_wire && s._tx_control && len(slot^) < size {
+		// The control buffer held for a control record sent before: a larger
+		// record takes a buffer of its own. No send is in flight from it
+		// (one send at a time).
+		assert(!s._tx.pending)
+		server_async_record_give(s, slot, len(slot^))
+	}
+
 	if len(slot^) != 0 {
 		assert(len(slot^) >= size)
 		return true
@@ -797,10 +798,6 @@ server_async_record_try :: proc(s: ^Server_Async_Conn, slot: ^[]u8, size: int) -
 	s._source_refused = false
 	class := server_async_record_class(size)
 	records := s._config.records
-
-	if server_async_record_reserve(s, slot, size) {
-		return true
-	}
 
 	if records.take == nil {
 		grant, e := server_async_allocator(s, .Alloc, class, 1, nil, 0)
@@ -843,18 +840,11 @@ server_async_record_give :: proc(s: ^Server_Async_Conn, slot: ^[]u8, dirty: int)
 	class := server_async_record_class(len(slot^))
 	records := s._config.records
 
-	reserved := slot == &s._tx_wire && s._tx_reserved || slot == &s._rx_plain && s._plain_reserved
-
-	if reserved {
-		// A reserve record stays the connection's: only what it held is
-		// zeroed.
-		if dirty > 0 {
-			crypto.zero_explicit(raw_data(slot^), min(dirty, SERVER_ASYNC_RECORD_BYTES))
-		}
-
+	if slot == &s._tx_wire && s._tx_control {
+		// The control buffer stays the connection's: it is zeroed whole.
+		crypto.zero_explicit(raw_data(slot^), len(slot^))
 		slot^ = nil
-		if slot == &s._tx_wire do s._tx_reserved = false
-		if slot == &s._rx_plain do s._plain_reserved = false
+		s._tx_control = false
 		return
 	}
 
@@ -2074,7 +2064,14 @@ server_async_send_record :: proc(
 	kind: Server_Async_Send,
 	deadline: time.Time,
 ) -> bool {
-	if !server_async_record_take(s, &s._tx_wire, SERVER_ASYNC_RECORD_BYTES) {
+	// The record's own size: a control record fits the control buffer.
+	sealed := RECORD_HEADER_SIZE + len(body) + 1 + GCM_TAG_SIZE
+
+	// A control record goes into the control buffer, so it never waits.
+	control := len(s._tx_wire) == 0 && server_async_record_reserve(s, &s._tx_wire, sealed)
+	control = control || s._tx_control && len(s._tx_wire) >= sealed
+
+	if !control && !server_async_record_take(s, &s._tx_wire, SERVER_ASYNC_RECORD_BYTES) {
 		return false
 	}
 
@@ -2757,6 +2754,11 @@ server_async_write_direct :: proc(
 	}
 
 	if !server_async_record_take(s, &s._tx_wire, size) {
+		if s._records_stalled {
+			// No record for it now: the asynchronous path waits for one.
+			return 0, .Fallback, nil
+		}
+
 		return 0, .Failed, s._failure
 	}
 

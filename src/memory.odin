@@ -22,6 +22,7 @@ import "core:time"
 import "budget"
 import http3 "http/v3"
 import rt "runtime"
+import tls_api "tls"
 
 // Built with -define:ASYNC_MEMORY_LIMIT=<bytes>, a zero
 // Server_Config.memory_limit is that many bytes instead of the machine's
@@ -77,18 +78,16 @@ SERVER_REQUEST_RECORD_SHARE_PERCENT :: 2
 // session slot, 5%).
 SERVER_WS_SESSION_SHARE_PERCENT :: 5
 
-// What one TLS connection takes from the pools at once at most: the wire of
-// the record it reads (its plaintext, staging and single records are its
-// own, SERVER_TLS_CONNECTION_RESERVE), and the engine's sealed batch and
-// its Stream's outgoing plaintext, a batch each. HTTP/2 reads its frames
-// into one record more (its ingress).
-SERVER_TLS_CONNECTION_RECORDS :: 1
+// What one active TLS connection takes from the pools: its unit of records
+// (TLS_UNIT_RECORDS, taken and given back whole, so the TLS share bounds the
+// connections that read or write at once, not the connections), and a batch
+// for each of its engine's sealed records and its Stream's outgoing
+// plaintext. An idle connection takes none.
 SERVER_TLS_CONNECTION_BATCHES :: 2
-SERVER_TLS_HTTP2_RECORDS :: 1
-// The records each TLS connection keeps in its own slot, outside the
-// pools, used before them (server_connection_tls_reserve): its engine's
-// sends and plaintext, its Stream's staging and outgoing record.
-SERVER_TLS_CONNECTION_RESERVE :: 4
+// The control buffer in each TLS connection's slot, for the control records
+// it always must be able to send (tls_api.SERVER_ASYNC_CONTROL_BYTES).
+SERVER_TLS_CONTROL_BYTES :: 64
+#assert(SERVER_TLS_CONTROL_BYTES >= tls_api.SERVER_ASYNC_CONTROL_BYTES)
 
 // The pools of a server, in their order in its plan and region.
 SERVER_POOL_REQUEST_BLOCK :: 0
@@ -261,7 +260,7 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 	}
 
 	connections := 0
-	records := server_tls_connection_records(needs.protocols)
+	records := TLS_UNIT_RECORDS
 
 	if needs.tls && needs.protocols & { .HTTP1, .HTTP2 } != {} {
 		share := rest / 100 * SERVER_TLS_SHARE_PERCENT
@@ -353,11 +352,10 @@ server_block_round :: proc(size: int) -> int {
 }
 
 // A connection's slot: its Server_Connection; with HTTP/2, the H2_Server it
-// serves HTTP/2 with (server_connection_h2_record); over TLS, four records
-// of its own (server_connection_tls_reserve): its engine's sends (so it can
-// always send an alert and fail cleanly) and the plaintext it opens, and its
-// Stream's staging and outgoing record. The pools then serve only each
-// read's wire, which a connection waits for holding none, and the batches.
+// serves HTTP/2 with (server_connection_h2_record); over TLS, the control
+// buffer its engine seals its control records in
+// (server_connection_tls_control), so it can always send an alert and fail
+// cleanly. Every record buffer comes from the pools, while it is active.
 server_connection_stride :: proc(protocols: bit_set[Protocol], tls: bool) -> int {
 	stride := server_block_round(size_of(Server_Connection))
 
@@ -366,18 +364,15 @@ server_connection_stride :: proc(protocols: bit_set[Protocol], tls: bool) -> int
 	}
 
 	if tls {
-		stride += SERVER_TLS_CONNECTION_RESERVE * TLS_RECORD_STRIDE
+		stride += SERVER_TLS_CONTROL_BYTES
 	}
 
 	return stride
 }
 
-// The reserve records in conn's slot (server_connection_stride), count of
-// them from index: 0 and 1 the engine's (tls_api.SERVER_ASYNC_RESERVE_RECORDS),
-// 2 the staging, 3 the outgoing record. nil for a server built by hand
-// without the pool, or in cleartext.
-server_connection_tls_reserve :: proc(conn: ^Server_Connection, index: int, count := 1) -> []u8 {
-	assert(index >= 0 && index + count <= SERVER_TLS_CONNECTION_RESERVE)
+// The control buffer in conn's slot (server_connection_stride); nil for a
+// server built by hand without the pool, or in cleartext.
+server_connection_tls_control :: proc(conn: ^Server_Connection) -> []u8 {
 	s := conn.server
 	spec := s._plan.specs[SERVER_POOL_CONNECTION]
 	_, secure := s._config.tls.?
@@ -386,10 +381,10 @@ server_connection_tls_reserve :: proc(conn: ^Server_Connection, index: int, coun
 		return nil
 	}
 
-	at := spec.stride - (SERVER_TLS_CONNECTION_RESERVE - index) * TLS_RECORD_STRIDE
+	at := spec.stride - SERVER_TLS_CONTROL_BYTES
 
 	assert(at >= server_block_round(size_of(Server_Connection)))
-	return (cast([^]u8)conn)[at:][:(count - 1) * TLS_RECORD_STRIDE + TLS_RECORD_BYTES]
+	return (cast([^]u8)conn)[at:][:SERVER_TLS_CONTROL_BYTES]
 }
 
 // The slot of h1.buffer for needs' head bytes.
@@ -409,15 +404,6 @@ server_memory_connections :: proc(limit: i64, needs: Server_Memory_Shape) -> int
 	stride := i64(server_connection_stride(needs.protocols, needs.tls))
 
 	return int(max(share / stride, 1))
-}
-
-// The records one TLS connection holds at most at once.
-server_tls_connection_records :: proc(protocols: bit_set[Protocol]) -> int {
-	if .HTTP2 in protocols {
-		return SERVER_TLS_CONNECTION_RECORDS + SERVER_TLS_HTTP2_RECORDS
-	}
-
-	return SERVER_TLS_CONNECTION_RECORDS
 }
 
 // Each share of each pool the server uses holds the least a worker needs to
@@ -466,8 +452,7 @@ server_memory_plan_enough :: proc(plan: Server_Memory_Plan, needs: Server_Memory
 	if i64(connection.count) * i64(connection.stride) > share do return false
 
 	if needs.tls && needs.protocols & { .HTTP1, .HTTP2 } != {} {
-		records := server_tls_connection_records(needs.protocols)
-		connections := plan.specs[SERVER_POOL_TLS_RECORD].count / records
+		connections := plan.specs[SERVER_POOL_TLS_RECORD].count / TLS_UNIT_RECORDS
 
 		batches := plan.specs[SERVER_POOL_TLS_BATCH].count
 
