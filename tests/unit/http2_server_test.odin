@@ -2712,6 +2712,44 @@ h2_server_handler_deadlines_count_from_the_call :: proc(t: ^testing.T) {
 	testing.expectf(t, probe.deadline.at >= called.at, "the deadline came %v early", time.Duration(called.at - probe.deadline.at))
 }
 
+// The output rule reads the clock only while the client is waited on (the
+// account's gate was open since its last tick, or is now): a busy connection
+// whose writes all went out ticks nothing and sets no check.
+@(test)
+h2_driver_output_rate_reads_the_clock_only_while_waiting :: proc(t: ^testing.T) {
+	o: H2_One
+	block := H2_ONE_GET
+	h2_one_init(&o, block[:], false)
+	defer h2_one_destroy(&o)
+	d := &o.s._driver
+	d.output_rate, d.output_grace = 1000, time.Hour
+	d.hooks = {
+		owner = o.s,
+		busy = proc(owner: rawptr) -> bool { return true },
+		rated = proc(owner: rawptr) -> bool { return true },
+	}
+	d.passing = true
+	defer d.passing, d.clock = false, {}
+	http.rate_begin(&d.output, d.output_rate, d.output_grace)
+
+	testing.expect(t, !h2_driver_output_rate(d), "nothing failed")
+	testing.expect_value(t, d.clock, Deadline{})
+	testing.expect_value(t, d.output_check, Deadline{})
+
+	d.output_blocked = true
+	testing.expect(t, !h2_driver_output_rate(d), "nothing failed")
+	testing.expect(t, d.clock != {}, "a refused write: the clock is read")
+	testing.expect_value(t, d.output.last, d.clock.at)
+	testing.expect(t, d.output.waiting, "the client is waited on")
+	testing.expect(t, d.output_check != {}, "the next tick is set")
+
+	d.output_blocked, d.output_charged = false, false
+	d.clock = {}
+	testing.expect(t, !h2_driver_output_rate(d), "nothing failed")
+	testing.expect(t, d.clock != {}, "the wait since the last tick is charged")
+	testing.expect(t, !d.output.waiting, "no longer waited on")
+}
+
 // A handler that answers within its call reads no clock for the answer's
 // deadline: the deadline is set at the request's visit after the handlers,
 // on the clock read then, so it counts from no earlier than the answer.

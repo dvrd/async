@@ -2897,6 +2897,13 @@ h2_driver_output_rate :: proc(d: ^H2_Driver) -> bool {
 		d.output_charged = true
 	}
 
+	if !d.output.waiting && !(d.output_blocked && d.output_charged) {
+		// The client was not waited on since the last tick and is not now:
+		// a tick would charge nothing and leave nothing to wake for
+		// (http.rate_tick, http.rate_next), so the clock is not read.
+		return false
+	}
+
 	now := h2_driver_output_tick(d)
 
 	if http.rate_failed(d.output) {
