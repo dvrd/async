@@ -70,6 +70,7 @@ H2_Server_Config :: struct {
 	max_connection_duration: time.Duration,
 	request_bytes:           int,
 	blocks:                  ^budget.Block_Pool,
+	lifetime_pairs:          ^budget.Block_Pool,
 	allocator:               mem.Allocator,
 }
 
@@ -220,6 +221,7 @@ h2_server_begin :: proc(
 		enable_push             = false,
 		promise_policy          = .Decline,
 		enable_connect_protocol = settings.enable_connect_protocol,
+		lifetime_pairs          = settings.lifetime_pairs,
 	}
 
 	driver := H2_Driver_Config {

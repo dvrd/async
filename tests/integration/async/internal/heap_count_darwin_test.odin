@@ -300,7 +300,7 @@ heap_count_h2c_requests :: proc(c: ^Heap_Count_H2c, count, batch: int, block: []
 }
 
 @(test)
-heap_count_h2c_requests_allocate_only_the_engines_stream_cells :: proc(t: ^testing.T) {
+heap_count_h2c_requests_allocate_nothing_once_warm :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
 	r: Runtime
 	if !testing.expect(t, init(&r, {workers = 1, task_capacity = 64, io_capacity = 128}) == nil) {
@@ -326,12 +326,5 @@ heap_count_h2c_requests_allocate_only_the_engines_stream_cells :: proc(t: ^testi
 	served := heap_count_h2c_requests(&c, 320, 16, block)
 	allocations := heap_count_end()
 	testing.expect(t, served, "320 requests served")
-	want := 2 * 320
-	testing.expectf(
-		t,
-		allocations == want,
-		"%d heap allocations on the worker for 320 requests: want the engine's Stream_Lifetime and Stream_Retirement, %d",
-		allocations,
-		want,
-	)
+	testing.expectf(t, allocations == 0, "%d heap allocations on the worker for 320 requests", allocations)
 }

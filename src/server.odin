@@ -2638,6 +2638,7 @@ server_connection_h2 :: proc(conn: ^Server_Connection) -> bool {
 
 	config.request_bytes = s._config.request_bytes
 	config.blocks = block_pools_current(&s._blocks)
+	config.lifetime_pairs = block_pools_pairs(&s._blocks)
 
 	conn.h2 = server_connection_h2_record(conn)
 	if conn.h2 == nil {

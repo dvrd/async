@@ -134,7 +134,11 @@ block_pools_count_their_region_on_the_gauge :: proc(t: ^testing.T) {
 	blocks_bytes, large_bytes := 8 * REQUEST_BLOCK_BYTES, 4 * 2 * REQUEST_BLOCK_BYTES
 	buffer := h1_buffer_bytes(H1_DEFAULT_HEAD_BYTES)
 	buffers_bytes := 4 * buffer
-	region, allocated := mem.alloc_bytes(blocks_bytes + large_bytes + buffers_bytes, budget.BLOCK_ALIGNMENT)
+	pairs_bytes := 16 * http2.LIFETIME_PAIR_BYTES
+	region, allocated := mem.alloc_bytes(
+		blocks_bytes + large_bytes + buffers_bytes + pairs_bytes,
+		budget.BLOCK_ALIGNMENT,
+	)
 	assert(allocated == nil)
 	defer {
 		sanitizer.address_unpoison(region)
@@ -143,7 +147,8 @@ block_pools_count_their_region_on_the_gauge :: proc(t: ^testing.T) {
 	regions := Block_Pools_Regions {
 		blocks        = region[:blocks_bytes],
 		large         = region[blocks_bytes:][:large_bytes],
-		buffers       = region[blocks_bytes + large_bytes:],
+		buffers       = region[blocks_bytes + large_bytes:][:buffers_bytes],
+		pairs         = region[blocks_bytes + large_bytes + buffers_bytes:],
 		request_bytes = 2 * REQUEST_BLOCK_BYTES,
 		buffer_bytes  = buffer,
 	}
@@ -152,6 +157,10 @@ block_pools_count_their_region_on_the_gauge :: proc(t: ^testing.T) {
 	testing.expect_value(t, pools.buffers.count, 4)
 	testing.expect_value(t, pools.buffers.pools[2].block_bytes, buffer)
 	testing.expect(t, block_pools_buffers(&pools) == nil, "no worker, no buffer pool")
+	testing.expect(t, block_pools_pairs(&pools) == nil, "no worker, no pair pool")
+	testing.expect_value(t, pools.pairs.count, 16)
+	testing.expect_value(t, pools.pairs.pools[0].keep, 16 / 4)
+	testing.expect_value(t, pools.pairs.pools[0].spares, 16 / 4)
 	testing.expect_value(t, len(pools.blocks.pools), 3)
 	testing.expect_value(t, load_gauge_bytes(&gauge), i64(len(region)))
 	testing.expect(t, block_pools_current(&pools) == nil)

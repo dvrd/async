@@ -564,7 +564,7 @@ promise_receive_input :: proc(
 	runtime._receive_grown = 0
 	input.stream = child
 	input.runtime = runtime
-	cell, witness, created := stream_lifetime_create_tracked(&s._resources, false)
+	cell, witness, created := connection_lifetime_create(s, false)
 
 	if created != nil {
 		input.disposition = .Decode_And_Discard
@@ -1010,7 +1010,7 @@ promise_send :: proc(
 	}
 
 	cleanup.parent = parent_life
-	cell, witness, created := stream_lifetime_create_tracked(&s._resources, false)
+	cell, witness, created := connection_lifetime_create(s, false)
 
 	if created != nil {
 		return {}, created, cleanup

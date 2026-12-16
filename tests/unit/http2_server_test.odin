@@ -2,6 +2,7 @@ package async
 
 import "base:sanitizer"
 import "core:mem"
+import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:thread"
@@ -2625,6 +2626,8 @@ h2_server_stream_records_come_from_blocks_wiped_on_return :: proc(t: ^testing.T)
 	testing.expect_value(t, last.request.headers[0].value, "Bearer secret")
 	last.dirty, last.offset = true, 7
 	block := cast([^]u8)last.arena.first
+	testing.expect(t, last.arena.current == last.arena.first, "the head fits the record's block")
+	used := last.arena.offset
 	for st in records {
 		h2_server_free_stream(s, st)
 	}
@@ -2634,10 +2637,12 @@ h2_server_stream_records_come_from_blocks_wiped_on_return :: proc(t: ^testing.T)
 	testing.expect_value(t, taken, nil)
 	testing.expect(t, raw == block, "the block given back last is taken first")
 	written := 0
-	for b in raw[budget.ARENA_BLOCK_HEADER:s._blocks.block_bytes] {
+	for b in raw[budget.ARENA_BLOCK_HEADER:used] {
 		if b != 0 do written += 1
 	}
 	testing.expect_value(t, written, 0)
+	view := string(raw[:s._blocks.block_bytes])
+	testing.expect(t, !strings.contains(view, "secret"), "no byte of the request is left")
 	budget.block_give(s._blocks, raw)
 
 	again := h2_server_stream_new(s)

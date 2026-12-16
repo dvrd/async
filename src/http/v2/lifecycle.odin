@@ -1963,6 +1963,156 @@ Stream_Retirement :: struct {
 	_references: u64,
 	_retired:    bool,
 	_allocator:  mem.Allocator,
+	_pairs:      ^budget.Block_Pool,
+	_pool:       ^Lifetime_Pool,
+}
+
+Lifetime_Pair :: struct {
+	lifetime:   Stream_Lifetime,
+	retirement: Stream_Retirement,
+}
+
+Lifetime_Pool :: struct {
+	_mu:         sync.Mutex,
+	_references: u64,
+	_resources:  Resources,
+	_own:        budget.Block_Pool,
+	_taken:      int,
+}
+
+LIFETIME_PAIR_BYTES ::
+	(size_of(Lifetime_Pair) + budget.BLOCK_ALIGNMENT - 1) &~ (budget.BLOCK_ALIGNMENT - 1)
+LIFETIME_SPARE_PAIRS :: 8
+
+#assert(LIFETIME_PAIR_BYTES >= size_of(Lifetime_Pair))
+#assert(align_of(Lifetime_Pair) <= budget.BLOCK_ALIGNMENT)
+
+lifetime_pool_create :: proc(
+	scope: budget.Scope,
+	allocator: mem.Allocator,
+) -> (
+	^Lifetime_Pool,
+	Error,
+) {
+	temporary: Resources
+	if error := resources_init(&temporary, scope, allocator); error != nil {
+		return nil, error
+	}
+
+	selected := resources_allocator(&temporary)
+	storage, allocation := stream_metadata_allocate(Lifetime_Pool, 1, selected)
+
+	if allocation != nil {
+		resources_destroy(&temporary)
+		return nil, allocation
+	}
+
+	pool := &storage[0]
+	error := resources_init(&pool._resources, scope, selected)
+	resources_destroy(&temporary)
+
+	if error != nil {
+		free(pool, selected)
+		return nil, error
+	}
+
+	config := budget.Block_Pool_Config {
+		block_bytes = LIFETIME_PAIR_BYTES,
+		keep        = LIFETIME_SPARE_PAIRS,
+		backing     = selected,
+	}
+
+	if budget.block_pool_init(&pool._own, config) != .None {
+		resources_destroy(&pool._resources)
+		free(pool, selected)
+		return nil, HTTP2_Error.Invalid_Config
+	}
+
+	pool._references = 1
+	return pool, {}
+}
+
+lifetime_pair_take :: proc(pairs: ^budget.Block_Pool, pool: ^Lifetime_Pool) -> ^Lifetime_Pair {
+	assert(pairs != nil)
+	assert(pairs.block_bytes >= size_of(Lifetime_Pair))
+	if pool != nil do assert(pairs == &pool._own)
+	block, taken := budget.block_take(pairs)
+
+	if taken != nil {
+		return nil
+	}
+
+	pair := cast(^Lifetime_Pair)block
+	pair^ = {}
+	pair.retirement._pairs, pair.retirement._pool = pairs, pool
+
+	if pool != nil {
+		sync.mutex_lock(&pool._mu)
+		assert(pool._references > 0)
+		pool._taken += 1
+		pool._references += 1
+		sync.mutex_unlock(&pool._mu)
+	}
+
+	return pair
+}
+
+lifetime_pair_give :: proc(pair: ^Lifetime_Pair) {
+	pairs, pool := pair.retirement._pairs, pair.retirement._pool
+	assert(pairs != nil)
+	pair^ = {}
+	budget.block_give(pairs, cast([^]u8)pair)
+
+	if pool == nil {
+		return
+	}
+
+	sync.mutex_lock(&pool._mu)
+	assert(pool._taken > 0)
+	assert(pool._references > u64(0))
+	pool._taken -= 1
+	pool._references -= 1
+	final := pool._references == 0
+	sync.mutex_unlock(&pool._mu)
+
+	if final {
+		lifetime_pool_destroy_final(pool)
+	}
+}
+
+lifetime_pool_release :: proc(owner: ^^Lifetime_Pool) {
+	if owner == nil || owner^ == nil {
+		return
+	}
+
+	pool := owner^
+	owner^ = nil
+	sync.mutex_lock(&pool._mu)
+	assert(pool._references > 0)
+	pool._references -= 1
+	final := pool._references == 0
+	sync.mutex_unlock(&pool._mu)
+
+	if final {
+		lifetime_pool_destroy_final(pool)
+	}
+}
+
+lifetime_pool_taken :: proc(pool: ^Lifetime_Pool) -> int {
+	sync.mutex_lock(&pool._mu)
+	defer sync.mutex_unlock(&pool._mu)
+	return pool._taken
+}
+
+lifetime_pool_destroy_final :: proc(pool: ^Lifetime_Pool) {
+	assert(pool._taken == 0)
+	budget.block_pool_destroy(&pool._own)
+	allocator, binding, scope := pool._resources._allocator, pool._resources._binding,
+		pool._resources._scope
+	pool^ = {}
+	budget.binding_release(&binding)
+	budget.release_scope(&scope)
+	free(pool, allocator)
 }
 
 stream_lifetime_storage :: proc(
@@ -1989,9 +2139,23 @@ stream_lifetime_storage :: proc(
 	return &storage[0], {}
 }
 
+connection_lifetime_create :: proc(
+	s: ^Connection_State,
+	admitted: bool,
+) -> (
+	^Stream_Lifetime,
+	^Stream_Retirement,
+	Error,
+) {
+	assert(s._pairs != nil)
+	return stream_lifetime_create_tracked(&s._resources, admitted, s._pairs, s._cells)
+}
+
 stream_lifetime_create_tracked :: proc(
 	resources: ^Resources,
 	admitted: bool,
+	pairs: ^budget.Block_Pool = nil,
+	pool: ^Lifetime_Pool = nil,
 ) -> (
 	^Stream_Lifetime,
 	^Stream_Retirement,
@@ -2027,23 +2191,39 @@ stream_lifetime_create_tracked :: proc(
 		lease = acquired
 	}
 
-	witness, error := stream_lifetime_storage(Stream_Retirement, allocator, binding)
+	witness: ^Stream_Retirement
+	cell: ^Stream_Lifetime
 
-	if error != nil {
-		budget.release(&lease)
-		budget.release_scope(&scope)
-		return nil, nil, error
-	}
+	if pairs != nil {
+		pair := lifetime_pair_take(pairs, pool)
 
-	witness._references = 1
-	witness._allocator = allocator
-	cell, cell_error := stream_lifetime_storage(Stream_Lifetime, allocator, binding)
+		if pair == nil {
+			budget.release(&lease)
+			budget.release_scope(&scope)
+			return nil, nil, HTTP2_Error.Limit_Exceeded
+		}
 
-	if cell_error != nil {
-		stream_retirement_release(&witness)
-		budget.release(&lease)
-		budget.release_scope(&scope)
-		return nil, nil, cell_error
+		witness, cell = &pair.retirement, &pair.lifetime
+	} else {
+		error: Error
+		witness, error = stream_lifetime_storage(Stream_Retirement, allocator, binding)
+
+		if error != nil {
+			budget.release(&lease)
+			budget.release_scope(&scope)
+			return nil, nil, error
+		}
+
+		witness._references = 1
+		witness._allocator = allocator
+		cell, error = stream_lifetime_storage(Stream_Lifetime, allocator, binding)
+
+		if error != nil {
+			stream_retirement_release(&witness)
+			budget.release(&lease)
+			budget.release_scope(&scope)
+			return nil, nil, error
+		}
 	}
 
 	witness._references = 2
@@ -2166,10 +2346,14 @@ stream_lifetime_release :: proc(owner: ^^Stream_Lifetime) {
 	cell._references -= 1
 	final := cell._references == 0
 	allocator, lease, scope, witness := cell._allocator, cell._lease, cell._scope, cell._retirement
+	pooled := witness != nil && witness._pairs != nil
 	sync.mutex_unlock(&cell._mu)
 
 	if final {
-		free(cell, allocator)
+		if !pooled {
+			free(cell, allocator)
+		}
+
 		budget.release(&lease)
 		budget.release_scope(&scope)
 
@@ -2193,12 +2377,19 @@ stream_retirement_release :: proc(owner: ^^Stream_Retirement) {
 	assert(source._references > 0)
 	source._references -= 1
 	final := source._references == 0
-	allocator := source._allocator
+	allocator, pooled := source._allocator, source._pairs != nil
 	sync.mutex_unlock(&source._mu)
 
-	if final {
-		free(source, allocator)
+	if !final {
+		return
 	}
+
+	if pooled {
+		lifetime_pair_give(container_of(source, Lifetime_Pair, "retirement"))
+		return
+	}
+
+	free(source, allocator)
 }
 
 stream_retirement_retired :: proc(source: ^Stream_Retirement) -> bool {

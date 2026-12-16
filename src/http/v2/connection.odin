@@ -14,6 +14,7 @@ Engine_Options :: struct {
 	enable_push:             Maybe(bool),
 	promise_policy:          Maybe(Promise_Policy),
 	enable_connect_protocol: bool,
+	lifetime_pairs:          ^budget.Block_Pool,
 }
 
 Resolved_Engine_Options :: struct {
@@ -22,6 +23,7 @@ Resolved_Engine_Options :: struct {
 	enable_push:                                               bool,
 	promise_policy:                                            Promise_Policy,
 	enable_connect_protocol:                                   bool,
+	lifetime_pairs:                                            ^budget.Block_Pool,
 }
 
 Connection :: struct {
@@ -43,6 +45,8 @@ Connection_State :: struct {
 	_local_settings: Settings_Pending,
 	_peer:           Peer_Settings,
 	_pool:           ^Detached_Pool,
+	_cells:          ^Lifetime_Pool,
+	_pairs:          ^budget.Block_Pool,
 	_sink:           Sink_State,
 	_output:         Output_State,
 	_inbound:        Receive_State,
@@ -160,6 +164,7 @@ connection_options_resolve :: proc(
 		push,
 		policy,
 		options.enable_connect_protocol,
+		options.lifetime_pairs,
 	}, {}
 }
 
@@ -296,6 +301,18 @@ connection_state_init :: proc(s: ^Connection_State) -> Error {
 	}
 
 	s._pool = pool
+	s._pairs = options.lifetime_pairs
+
+	if s._pairs == nil {
+		s._cells, error = lifetime_pool_create(config.scope, allocator)
+
+		if error != nil {
+			return error
+		}
+
+		s._pairs = &s._cells._own
+	}
+
 	if error = control_init(
 		&s._output,
 		config.limits.control_frames,
@@ -510,6 +527,8 @@ connection_state_destroy :: proc(s: ^Connection_State) {
 
 	delete(s._runtime, allocator)
 	send_pool_release(&s._send._pool)
+	s._pairs = nil
+	lifetime_pool_release(&s._cells)
 	settings_pending_destroy(&s._local_settings)
 	hpack.decoder_destroy(&s._decoder)
 	hpack.encoder_destroy(&s._encoder)

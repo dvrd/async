@@ -1130,6 +1130,7 @@ internal	Block_Pools	struct	struct
 internal	Block_Pools.blocks	field	budget.Sharded_Pool
 internal	Block_Pools.large	field	budget.Sharded_Pool
 internal	Block_Pools.buffers	field	budget.Sharded_Pool
+internal	Block_Pools.pairs	field	budget.Sharded_Pool
 internal	Block_Pools.storage	field	[]budget.Block_Pool
 internal	Block_Pools.allocator	field	mem.Allocator
 internal	Block_Pools.gauge	field	^Load_Gauge
@@ -1138,6 +1139,7 @@ internal	Block_Pools_Regions	struct	struct
 internal	Block_Pools_Regions.blocks	field	[]u8
 internal	Block_Pools_Regions.large	field	[]u8
 internal	Block_Pools_Regions.buffers	field	[]u8
+internal	Block_Pools_Regions.pairs	field	[]u8
 internal	Block_Pools_Regions.request_bytes	field	int
 internal	Block_Pools_Regions.buffer_bytes	field	int
 internal	Body_Decoder	struct	struct
@@ -1775,6 +1777,7 @@ internal	H2_Engine_Options.header_sections	field	Maybe(int)
 internal	H2_Engine_Options.enable_push	field	Maybe(bool)
 internal	H2_Engine_Options.promise_policy	field	Maybe(Promise_Policy)
 internal	H2_Engine_Options.enable_connect_protocol	field	bool
+internal	H2_Engine_Options.lifetime_pairs	field	^budget.Block_Pool
 internal	H2_Error	alias	http2_api.Error
 internal	H2_Error	target	union #shared_nil
 internal	H2_Error	variant	HTTP2_Error
@@ -1962,6 +1965,7 @@ internal	H2_Server_Config.response_idle_timeout	field	time.Duration
 internal	H2_Server_Config.max_connection_duration	field	time.Duration
 internal	H2_Server_Config.request_bytes	field	int
 internal	H2_Server_Config.blocks	field	^budget.Block_Pool
+internal	H2_Server_Config.lifetime_pairs	field	^budget.Block_Pool
 internal	H2_Server_Config.allocator	field	mem.Allocator
 internal	H2_Server_Credit	enum	enum u8
 internal	H2_Server_Credit.None	member	-
@@ -2884,6 +2888,7 @@ internal	SERVER_DEFAULT_RECORD_MIN_RATE	const	untyped integer
 internal	SERVER_DEFAULT_RECORD_WAIT_TIMEOUT	const	type_of(time.Second)
 internal	SERVER_DEFAULT_REQUEST_BYTES	alias	H1_DEFAULT_REQUEST_BYTES
 internal	SERVER_H1_BUFFER_SHARE_PERCENT	const	untyped integer
+internal	SERVER_H2_PAIR_SHARE_PERCENT	const	untyped integer
 internal	SERVER_H3_SHARE_PERCENT	const	untyped integer
 internal	SERVER_HANDSHAKE_EVICT_QUIET	alias	time.Second
 internal	SERVER_LARGE_SHARE_PERCENT	const	untyped integer
@@ -2892,6 +2897,7 @@ internal	SERVER_LOAD_STOP	const	untyped integer
 internal	SERVER_MEMORY_SEARCH_MAX	const	type_of(i64)
 internal	SERVER_MIN_BLOCKS_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_H1_BUFFERS_PER_SHARE	const	untyped integer
+internal	SERVER_MIN_H2_PAIRS_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_H3_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_LARGE_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_QUIC_RINGS_PER_SHARE	const	untyped integer
@@ -2901,6 +2907,7 @@ internal	SERVER_MIN_WS_SESSIONS	const	untyped integer
 internal	SERVER_POOLS	const	untyped integer
 internal	SERVER_POOL_CONNECTION	const	untyped integer
 internal	SERVER_POOL_H1_BUFFER	const	untyped integer
+internal	SERVER_POOL_H2_PAIR	const	untyped integer
 internal	SERVER_POOL_H3_PAGE	const	untyped integer
 internal	SERVER_POOL_H3_REQUEST	const	untyped integer
 internal	SERVER_POOL_QUIC_RING	const	untyped integer
@@ -3446,6 +3453,7 @@ internal	block_pools_buffers	proc	proc(p: ^Block_Pools) -> ^budget.Block_Pool
 internal	block_pools_current	proc	proc(p: ^Block_Pools) -> ^budget.Block_Pool
 internal	block_pools_destroy	proc	proc(p: ^Block_Pools)
 internal	block_pools_init	proc	proc(p: ^Block_Pools, gauge: ^Load_Gauge, workers: int, regions: Block_Pools_Regions, allocator: mem.Allocator) -> budget.Error
+internal	block_pools_pairs	proc	proc(p: ^Block_Pools) -> ^budget.Block_Pool
 internal	body_decoder_brotli_begin	proc	proc(d: ^Body_Decoder, input: []u8) -> Coding_Decode_Error
 internal	body_decoder_destroy	proc	proc(d: ^Body_Decoder)
 internal	body_decoder_identity	proc	proc(d: ^Body_Decoder, input, output: []u8, final_input: bool, work_limit: int) -> (r: Coding_Decode_Result)

@@ -132,7 +132,7 @@ connection_open :: proc(
 	}
 
 	c._busy = true
-	lifetime, witness, admission := stream_lifetime_create_tracked(&s._resources, true)
+	lifetime, witness, admission := connection_lifetime_create(s, true)
 
 	if admission != nil {
 		c._busy = false

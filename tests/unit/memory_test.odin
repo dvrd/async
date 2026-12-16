@@ -7,6 +7,7 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import "budget"
+import http2 "http/v2"
 import http3 "http/v3"
 
 H1_ONLY :: bit_set[Protocol]{.HTTP1}
@@ -98,6 +99,14 @@ server_memory_plan_gives_every_protocol_request_blocks :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2.shortfall_bytes, i64(0))
 	testing.expect_value(t, h2.specs[SERVER_POOL_H3_REQUEST].count, 0)
 	testing.expect_value(t, h2.specs[SERVER_POOL_H3_PAGE].count, 0)
+	pairs := h2.specs[SERVER_POOL_H2_PAIR]
+	rest := i64(1 << 30) - 4 * SERVER_WORKER_FIXED_BYTES
+	testing.expect_value(t, pairs.name, "h2.lifetime_pair")
+	testing.expect_value(t, pairs.stride, http2.LIFETIME_PAIR_BYTES)
+	testing.expect_value(t, pairs.count, int(rest / 100 * SERVER_H2_PAIR_SHARE_PERCENT / i64(pairs.stride)))
+	testing.expect(t, pairs.sharded, "a shard a worker")
+	h1 := server_memory_plan(1 << 30, memory_shape(4, {.HTTP1}))
+	testing.expect_value(t, h1.specs[SERVER_POOL_H2_PAIR].count, 0)
 
 	for protocols in ([]bit_set[Protocol]{{.HTTP2}, {.HTTP1, .HTTP2}, {.HTTP3}, {.HTTP2, .HTTP3}}) {
 		plan := server_memory_plan(1 << 30, memory_shape(4, protocols))

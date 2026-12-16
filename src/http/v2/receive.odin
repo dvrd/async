@@ -1078,7 +1078,7 @@ receive_headers_input :: proc(
 		runtime._receive_held = 0
 		runtime._receive_grown = 0
 		runtime._receive_message, _ = message_init(.Request, "", .Receive)
-		lifetime, witness, admission := stream_lifetime_create_tracked(&s._resources, true)
+		lifetime, witness, admission := connection_lifetime_create(s, true)
 
 		if admission != nil {
 			if admission == budget.Scope_Error.Closed {

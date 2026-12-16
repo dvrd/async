@@ -48,7 +48,11 @@ sim_h2_engine_bytes :: proc() -> int {
 	}
 	engine := new(http2.Connection, runtime.heap_allocator())
 	defer free(engine, runtime.heap_allocator())
-	assert(http2.connection_init(engine, config, {}, mem.tracking_allocator(&track)) == nil)
+	options := http2.Engine_Options {
+		max_stream_capacity = max(2, 2 * limits.streams),
+		header_sections     = 4,
+	}
+	assert(http2.connection_init(engine, config, options, mem.tracking_allocator(&track)) == nil)
 	bytes := int(track.current_memory_allocated) + len(track.allocation_map) * SIM_BLOCK
 	_ = http2.connection_destroy(engine)
 	section := limits.header_list_bytes + SIM_BLOCK + limits.header_fields * size_of(hpack.Field) + SIM_BLOCK

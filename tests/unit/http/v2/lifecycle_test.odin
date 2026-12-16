@@ -2774,3 +2774,97 @@ h2_inline_retirement_leaves_an_aborted_connection_to_its_sweep :: proc(t: ^testi
 	testing.expect_value(t, connection_reap(&c, handles[0]), nil)
 	_ = connection_destroy(&c)
 }
+
+@(test)
+h2_lifetime_pairs_come_from_a_block_pool_and_go_back_at_the_last_release :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+	defer mem.tracking_allocator_destroy(&track)
+	a := mem.tracking_allocator(&track)
+	region, carved := mem.alloc_bytes(2 * LIFETIME_PAIR_BYTES, budget.BLOCK_ALIGNMENT, a)
+	assert(carved == nil)
+	pairs: budget.Block_Pool
+	testing.expect_value(
+		t,
+		budget.block_pool_init_fixed(&pairs, region, LIFETIME_PAIR_BYTES, 2, nil),
+		budget.Allocator_Error.None,
+	)
+	resources: Resources
+	assert(resources_init(&resources, {}, a) == nil)
+	allocated := track.current_memory_allocated
+
+	first, first_witness, first_error := stream_lifetime_create_tracked(&resources, false, &pairs)
+	testing.expect_value(t, first_error, nil)
+	second, second_witness, second_error := stream_lifetime_create_tracked(&resources, false, &pairs)
+	testing.expect_value(t, second_error, nil)
+	testing.expect_value(t, track.current_memory_allocated, allocated)
+	testing.expect_value(t, budget.block_pool_out(&pairs), 2)
+	pair := container_of(first, Lifetime_Pair, "lifetime")
+	testing.expect(t, &pair.retirement == first_witness, "the cell and its witness are one pair")
+
+	_, _, refused := stream_lifetime_create_tracked(&resources, false, &pairs)
+	testing.expect_value(t, refused, Error(HTTP2_Error.Limit_Exceeded))
+
+	lent, retained := stream_lifetime_retain(second)
+	testing.expect_value(t, retained, nil)
+	stream_lifetime_release(&first)
+	testing.expect_value(t, budget.block_pool_out(&pairs), 2)
+	stream_retirement_release(&first_witness)
+	testing.expect_value(t, budget.block_pool_out(&pairs), 1)
+
+	again, again_witness, again_error := stream_lifetime_create_tracked(&resources, false, &pairs)
+	testing.expect_value(t, again_error, nil)
+	testing.expect(t, again == &pair.lifetime, "the pair given back is lent again")
+	testing.expect(t, !stream_retirement_retired(again_witness), "a fresh witness")
+	stream_lifetime_release(&again)
+	stream_retirement_release(&again_witness)
+
+	stream_lifetime_release(&second)
+	stream_retirement_release(&second_witness)
+	testing.expect_value(t, budget.block_pool_out(&pairs), 1)
+	stream_lifetime_release(&lent)
+	testing.expect_value(t, budget.block_pool_out(&pairs), 0)
+	budget.block_pool_destroy(&pairs)
+	mem.free_bytes(region, a)
+	resources_destroy(&resources)
+	testing.expect_value(t, track.current_memory_allocated, 0)
+}
+
+@(test)
+h2_lifetime_pool_on_its_own_takes_pairs_as_it_needs_them_and_outlives_its_connection :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+	defer mem.tracking_allocator_destroy(&track)
+	a := mem.tracking_allocator(&track)
+	resources: Resources
+	assert(resources_init(&resources, {}, a) == nil)
+	pool, created := lifetime_pool_create({}, a)
+	testing.expect_value(t, created, nil)
+	testing.expect_value(t, len(track.allocation_map), 1)
+	cells: [LIFETIME_SPARE_PAIRS + 1]^Stream_Lifetime
+	witnesses: [LIFETIME_SPARE_PAIRS + 1]^Stream_Retirement
+	for i in 0 ..< len(cells) {
+		error: Error
+		cells[i], witnesses[i], error = stream_lifetime_create_tracked(
+			&resources,
+			false,
+			&pool._own,
+			pool,
+		)
+		testing.expect_value(t, error, nil)
+	}
+	testing.expect_value(t, lifetime_pool_taken(pool), len(cells))
+	held := pool
+	lifetime_pool_release(&pool)
+	testing.expect(t, pool == nil, "the connection's reference is gone")
+	for i in 0 ..< len(cells) {
+		stream_lifetime_release(&cells[i])
+		stream_retirement_release(&witnesses[i])
+		if i == len(cells) - 2 {
+			testing.expect_value(t, lifetime_pool_taken(held), 1)
+			testing.expect_value(t, held._own.spares, LIFETIME_SPARE_PAIRS)
+		}
+	}
+	resources_destroy(&resources)
+	testing.expect_value(t, track.current_memory_allocated, 0)
+}
