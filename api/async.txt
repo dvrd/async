@@ -4426,6 +4426,7 @@ internal	stream_tls_write_ready	proc	proc(s: ^Stream, size: int, deadline: Deadl
 internal	stream_unwind	proc	proc(s: ^Stream, error: Error, failure: TLS_Error = nil) -> Error
 internal	stream_valid	proc	proc(s: ^Stream) -> bool
 internal	stream_wait_progress	proc	proc(s: ^Stream, read, write: bool, deadline: Deadline) -> (Error, bool)
+internal	stream_waits_for_records	proc	proc(s: ^Stream) -> bool
 internal	stream_write_done	proc	proc(op: ^net.Async_Operation)
 internal	stream_write_parts	proc	proc(s: ^Stream, parts: [][]u8, deadline: Deadline) -> (int, Error)
 internal	task_check	proc	proc(task: ^Task) -> Error

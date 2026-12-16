@@ -2838,6 +2838,18 @@ h2_driver_write :: proc(d: ^H2_Driver) -> bool {
 
 		if error == .Pending || (error == nil && n == 0) {
 			_ = http2.connection_output_advance(&d.engine, token, 0)
+			if stream_waits_for_records(d.stream) {
+				// The server waits for its own memory, not the client: no
+				// write stall and no rate charge, as nothing is held back.
+				h2_driver_stall_end(d)
+				if d.output_blocked {
+					d.output_blocked = false
+					h2_driver_output_tick(d)
+				}
+
+				break
+			}
+
 			h2_driver_stall_begin(d)
 			if !d.output_blocked {
 				// The client holds the output back from now, when a frame of

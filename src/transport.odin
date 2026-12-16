@@ -253,6 +253,19 @@ stream_tls_sending :: proc(s: ^Stream) -> bool {
 	return t != nil && t.server != nil && tls_api.server_async_sending(t.server)
 }
 
+// True while the Stream's refused write waits for the server's own record
+// pool (plan 148, 4.4), not for the peer: the connection then holds no
+// record, so nothing of it sits unread at the peer.
+stream_waits_for_records :: proc(s: ^Stream) -> bool {
+	t := s._tls
+
+	if t == nil {
+		return false
+	}
+
+	return t.outgoing_waits || t.server != nil && tls_api.server_async_records_stalled(t.server)
+}
+
 // The TLS engine's hint that a read would find nothing
 // (tls_api.Server_Async_Try_Read.empty): the runtime's read_would_block.
 stream_tls_read_empty :: proc(user: rawptr) -> bool {

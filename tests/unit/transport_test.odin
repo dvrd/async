@@ -459,6 +459,23 @@ stream_tls_outgoing_falls_back_to_a_record_when_the_batches_run_out :: proc(t: ^
 	tls_record_source_end(&records)
 }
 
+// A Stream waits for records only over TLS, and only while its outgoing
+// take queued for a unit (or its engine stalled for one): never a cleartext
+// Stream.
+@(test)
+stream_waits_for_records_only_while_a_take_waits :: proc(t: ^testing.T) {
+	plain: Stream
+	testing.expect(t, !stream_waits_for_records(&plain), "a cleartext Stream waits for records")
+	stream: Stream
+	stream._allocator = context.allocator
+	stream._config.staging_bytes = 16
+	testing.expect_value(t, stream_tls_new(&stream), nil)
+	defer stream_tls_free(stream._tls, context.allocator)
+	testing.expect(t, !stream_waits_for_records(&stream), "a TLS Stream waits before any take")
+	stream._tls.outgoing_waits = true
+	testing.expect(t, stream_waits_for_records(&stream), "a queued outgoing take")
+}
+
 // A read the TLS engine refuses because its transport closed is the Stream's
 // .Handle_Closed, as for a refused write, not core:net's raw Closed.
 @(test)

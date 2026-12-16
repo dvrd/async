@@ -192,6 +192,43 @@ h1_transfer_neither_overflows_nor_banks_more_than_a_grace :: proc(t: ^testing.T)
 	testing.expect(t, !h1_transfer_expired(&transfer, rate), "a transfer past 9.2e9 octets is not expired")
 }
 
+// A write that waits for the server's own TLS records (plan 148, 4.4) is not
+// the peer's: however long it lasts, the write's stall window is not
+// charged. Once the Stream waits on the peer again, the window runs out as
+// before. The runtime's clock moves only when the test moves it.
+@(test)
+h1_transfer_never_charges_a_wait_for_records :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	stream: Stream
+	stream._allocator = context.allocator
+	stream._config.staging_bytes = 16
+	testing.expect_value(t, stream_tls_new(&stream), nil)
+	defer stream_tls_free(stream._tls, context.allocator)
+	c: H1_Server
+	c._runtime, c._stream = &r, &stream
+	h1_transfer_begin(&c._write, 3 * time.Second)
+
+	stream._tls.outgoing_waits = true
+	for _ in 0 ..< 60 {
+		_ = h1_transfer_wait(&c, &c._write, 0)
+		r.started._nsec -= i64(time.Second)
+		h1_transfer_resume(&c, &c._write)
+	}
+	testing.expect(t, !h1_transfer_expired(&c._write, 0), "a minute's wait for records expired the write")
+
+	stream._tls.outgoing_waits = false
+	ticks := 0
+	for ticks < 10 && !h1_transfer_expired(&c._write, 0) {
+		_ = h1_transfer_wait(&c, &c._write, 0)
+		r.started._nsec -= i64(time.Second)
+		h1_transfer_resume(&c, &c._write)
+		ticks += 1
+	}
+	testing.expect_value(t, ticks, 3)
+}
+
 // h1_server_stats is safe from another thread: it reads the counters the
 // task adds to atomically, and h1_server_destroy waits for a read in progress
 // before it zeroes them. After the destroy it returns zero.

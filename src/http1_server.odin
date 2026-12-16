@@ -3426,11 +3426,14 @@ h1_write_refused :: proc(c: ^H1_Server, error: Error) -> Error {
 
 // The connection yields now to wait on the peer: the wait is measured from
 // here, not from the refused read or write before it, so what the handler did
-// in between is never the peer's. Returns when the wait ends: the next tick
-// (http.RATE_TICK on), or the moment it fails if nothing moves, if sooner.
+// in between is never the peer's. A wait for the server's own TLS records
+// (plan 148, 4.4) is not the peer's either and is not measured. Returns when
+// the wait ends: the next tick (http.RATE_TICK on), or the moment it fails if
+// nothing moves, if sooner.
 h1_transfer_wait :: proc(c: ^H1_Server, t: ^H1_Transfer, rate: i64) -> Deadline {
 	t.account.rate = rate
-	http.rate_tick(&t.account, deadline_after(c._runtime, 0).at, true)
+	peer := !stream_waits_for_records(c._stream)
+	http.rate_tick(&t.account, deadline_after(c._runtime, 0).at, peer)
 	wait := min(h1_transfer_left(t, rate), http.RATE_TICK)
 	t.deadline = deadline_after(c._runtime, max(wait, time.Millisecond))
 	return t.deadline
