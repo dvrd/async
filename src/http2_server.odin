@@ -2476,8 +2476,10 @@ h2_driver_ingress_wait :: proc(d: ^H2_Driver) -> bool {
 		}
 	}
 
-	d.ingress_waits = true
-	return true
+	// .Retry found the unit at hand on the connection's own shard, which no
+	// other thread takes from, so the take after it succeeds; one the scope
+	// refuses makes the next wait .Refused. A third round never comes.
+	panic("async: an HTTP/2 ingress take refused twice after its wait found the unit")
 }
 
 // Reads once into the free end of the ingress buffer (Saba h2_read 530-573).
