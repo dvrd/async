@@ -3230,6 +3230,11 @@ server_websocket_kept_past_the_server_is_destroyed_late :: proc(t: ^testing.T) {
 		q := intrinsics.atomic_load(&app.kept[p])
 		if !testing.expectf(t, q != nil, "%v: no session kept", p) do continue
 		testing.expectf(t, async.ws_session_valid(&q.session), "%v: the kept session is gone", p)
+		// Orphaned as its request ended: finished, over no transport, and
+		// referenced by no record.
+		testing.expectf(t, q.session._phase == .Finished, "%v: the kept session is %v", p, q.session._phase)
+		testing.expectf(t, q.session._transport == .None, "%v: the kept session is over %v", p, q.session._transport)
+		testing.expectf(t, q.session._owner_ref == nil, "%v: a record still refers to the kept session", p)
 		async.ws_session_destroy(&q.session)
 		testing.expectf(t, !async.ws_session_valid(&q.session), "%v: the late destroy did nothing", p)
 		async.exchange_destroy(&q.x)
