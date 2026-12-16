@@ -3415,6 +3415,8 @@ server_h1_abandon :: proc(conn: ^Server_Connection) {
 		rec._ws._end_copy = nil
 	}
 
+	server_ws_orphan(rec)
+
 	if rec._reason == nil {
 		// The connection ended under the request: its Error, else a cancel.
 		ended := conn.h1._error
@@ -3422,7 +3424,6 @@ server_h1_abandon :: proc(conn: ^Server_Connection) {
 	}
 
 	_ = server_call(s, rec)
-	server_ws_orphan(rec)
 	server_h1_end(conn)
 }
 
@@ -3440,14 +3441,16 @@ server_ws_end :: proc(conn: ^Server_Connection) {
 		rec._ws._end_copy = nil
 	}
 
-	_ = server_handler_run(s, rec)
 	server_ws_orphan(rec)
+	_ = server_handler_run(s, rec)
 	server_h1_end(conn)
 }
 
-// The handler's last run is over: a session it kept (it never called
-// ws_session_destroy) forgets the connection, whose slot goes back to the
-// pool, so its late destroy touches only its own storage.
+// Before the handler's last run, its connection over: the session forgets
+// the connection, whose slot goes back to the pool once the handler
+// returns, so a session the handler keeps (it never calls
+// ws_session_destroy) touches only its own storage when destroyed late.
+// After that run the session may be gone, freed by the handler.
 server_ws_orphan :: proc(rec: ^Server_Request) {
 	if ws_session_valid(rec._ws) {
 		ws_session_orphan(rec._ws)
