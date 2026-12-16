@@ -367,6 +367,8 @@ h2_server_reports_a_reset_tunnel_as_peer_reset :: proc(t: ^testing.T) {
 	requests := [1]^H2_Server_Stream{st}
 	s._requests = requests[:]
 	s._high = len(s._requests)
+	by_slot: [1]^H2_Server_Stream
+	h2_test_index(s, by_slot[:])
 	state := new(H2_Tunnel_State)
 	defer free(state)
 	state.driver, state.handle, state.owner = d, st.handle, st
@@ -408,6 +410,8 @@ h2_server_reports_the_engines_own_reset_by_its_cause :: proc(t: ^testing.T) {
 		requests := [1]^H2_Server_Stream{st}
 		s._requests = requests[:]
 		s._high = len(s._requests)
+		by_slot: [1]^H2_Server_Stream
+		h2_test_index(s, by_slot[:])
 		view := http2.Event_View {
 			payload = http2.Reset_Event{stream = st.handle, wire_stream_id = 1, code = sample.code, remote = sample.remote},
 		}
@@ -1547,6 +1551,8 @@ h2_respond_trailers_names_a_budget_refusal :: proc(t: ^testing.T) {
 		requests := [1]^H2_Server_Stream{st}
 		s._requests = requests[:]
 		s._high = len(s._requests)
+		by_slot: [1]^H2_Server_Stream
+		h2_test_index(&s, by_slot[:])
 
 		trailers := []http.Header{{"x-checksum", "a value longer than the sixteen bytes the scope allows"}}
 		p.error = h2_respond_trailers(&s, {_handle = st.handle}, trailers)
@@ -2869,6 +2875,32 @@ h2_server_release_lowers_the_slots_in_use :: proc(t: ^testing.T) {
 	testing.expect_value(t, s._spares, 3)
 }
 
+// A request is found by its stream's engine slot, without a walk over the
+// requests: the handle must match whole, so a stream that used the slot
+// before, or one on another slot, finds nothing.
+@(test)
+h2_server_find_looks_up_the_engine_slot :: proc(t: ^testing.T) {
+	s := new(H2_Server)
+	defer h2_test_server_free(s, context.allocator)
+	a, b: H2_Server_Stream
+	a.handle = {owner_id = 1, slot = 2, generation = 5, stream_id = 7}
+	b.handle = {owner_id = 1, slot = 0, generation = 1, stream_id = 9}
+	requests := [2]^H2_Server_Stream{&a, &b}
+	s._requests = requests[:]
+	s._high = len(s._requests)
+	by_slot: [4]^H2_Server_Stream
+	h2_test_index(s, by_slot[:])
+
+	testing.expect(t, h2_server_find(s, a.handle) == &a, "found by slot 2")
+	testing.expect(t, h2_server_find(s, b.handle) == &b, "found by slot 0")
+	stale := a.handle
+	stale.generation, stale.stream_id = 4, 5
+	testing.expect(t, h2_server_find(s, stale) == nil, "an earlier stream of the slot")
+	testing.expect(t, h2_server_find(s, {owner_id = 1, slot = 3, stream_id = 11}) == nil, "an empty slot")
+	testing.expect(t, h2_server_find(s, {owner_id = 1, slot = 9, stream_id = 13}) == nil, "past the index")
+	testing.expect(t, h2_server_find(s, {}) == nil, "no stream")
+}
+
 // A request takes the first free slot, searched from the slot after the last
 // one taken, or the one last freed when it lies lower: every slot below that
 // point is in use.
@@ -2998,6 +3030,17 @@ h2_test_server_free :: proc(s: ^H2_Server, allocator: mem.Allocator) {
 	h2_server_free_spares(s)
 	delete(s._schedule, s._config.allocator)
 	free(s, allocator)
+}
+
+// Indexes the requests a test put in s._requests by hand under their engine
+// slots, in by_slot, as h2_server_open does: h2_server_find finds them there.
+h2_test_index :: proc(s: ^H2_Server, by_slot: []^H2_Server_Stream) {
+	s._by_slot = by_slot
+	for st in h2_server_slots(s) {
+		if st != nil {
+			h2_server_slot_set(s, st)
+		}
+	}
 }
 
 // Reserves the output schedule of a server a test put together, as

@@ -3812,15 +3812,22 @@ h2_server_closed :: proc(st: ^H2_Server_Stream) -> Error {
 	return .Handle_Closed
 }
 
+// The request on the engine stream of handle, by the engine's slot
+// (_by_slot), as h2o finds a stream in its hash: an event costs no walk over
+// the open requests. nil for a stream no request holds.
 h2_server_find :: proc(s: ^H2_Server, handle: http2.Stream_Handle) -> ^H2_Server_Stream {
 	if handle.stream_id == 0 {
 		return nil
 	}
 
-	for st in h2_server_slots(s) {
-		if st != nil && st.handle == handle {
-			return st
-		}
+	slot := int(handle.slot)
+
+	if slot >= len(s._by_slot) {
+		return nil
+	}
+
+	if st := s._by_slot[slot]; st != nil && st.handle == handle {
+		return st
 	}
 
 	return nil
@@ -5891,6 +5898,12 @@ h2_server_ready_check :: proc(s: ^H2_Server) {
 
 	for st in s._requests[:min(s._slot_from, len(s._requests))] {
 		assert(st != nil, "every slot below _slot_from is in use")
+	}
+
+	for st in h2_server_slots(s) {
+		if st != nil && st.handle.stream_id != 0 {
+			assert(h2_server_find(s, st.handle) == st, "a request is found by its stream")
+		}
 	}
 
 	for at := s._ready_head; at != nil; at = at.ready_next {
