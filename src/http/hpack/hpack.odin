@@ -131,7 +131,9 @@ encoder_set_allowed :: proc(e: ^Encoder, size: u32) -> Error {
 
 // Incremental uses full indexed matches, then literal insertion. Without forces
 // literal-without-indexing. never_indexed always overrides both modes, even on
-// exact table matches, and is never inserted. Raw ordered fields are unchanged.
+// exact table matches, and is never inserted. content-length is always a
+// literal without indexing on its static name, as h2o sends it, and never
+// looked up in the dynamic table. Raw ordered fields are unchanged.
 // Caller source fields/strings must remain immutable for this serialized call.
 encoder_encode :: proc(
 	e: ^Encoder,
@@ -208,6 +210,22 @@ encoder_encode :: proc(
 	}
 
 	for field in fields {
+		if !field.never_indexed && field.name == "content-length" {
+			// As h2o encodes it (encode_content_length): a literal without
+			// indexing on the static name. A length differs from response
+			// to response, so an indexed one fills the table with entries no
+			// later field matches, and a search of the table finds none.
+			if error := encoder_integer(e, &at, STATIC_CONTENT_LENGTH, 4, 0); error != nil {
+				return 0, error
+			}
+
+			if error := encoder_string(e, &at, field.value, use_huffman); error != nil {
+				return 0, error
+			}
+
+			continue
+		}
+
 		full, name := encoder_find(&e._shadow, field)
 
 		if !field.never_indexed && indexing == .Incremental && full != 0 {

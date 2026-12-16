@@ -3082,6 +3082,46 @@ decoder_table_growth_refused_is_an_allocation_failure :: proc(t: ^testing.T) {
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
 
+// content-length goes out as h2o sends it: a literal without indexing on the
+// static name (index 28), the same in every block, and the dynamic table
+// never takes it, so no later block searches for it; :status 200 is the static
+// entry. A never-indexed content-length stays never indexed.
+@(test)
+hpack_encoder_sends_content_length_without_indexing :: proc(t: ^testing.T) {
+	e: Encoder
+	testing.expect_value(t, encoder_init(&e, DEFAULT_LIMITS, 4096, context.allocator), nil)
+	defer encoder_destroy(&e)
+	fields := []Field{{":status", "200", false}, {"content-length", "13", false}}
+	want := []u8{0x88, 0x0f, 0x0d, 2, '1', '3'}
+	out: [64]u8
+	for block in 0 ..< 2 {
+		n, error := encoder_encode(&e, out[:], fields, false)
+		testing.expect_value(t, error, nil)
+		testing.expectf(t, string(out[:n]) == string(want), "block %d: %x", block, out[:n])
+		testing.expect_value(t, e._table._count, 0)
+	}
+
+	never := []Field{{"content-length", "7", true}}
+	n, error := encoder_encode(&e, out[:], never, false)
+	testing.expect_value(t, error, nil)
+	never_want := []u8{0x1f, 0x0d, 1, '7'}
+	testing.expectf(t, string(out[:n]) == string(never_want), "never indexed: %x", out[:n])
+
+	d: Decoder
+	sec: Field_Section
+	testing.expect_value(t, decoder_init(&d, DEFAULT_LIMITS, 4096, context.allocator), nil)
+	defer decoder_destroy(&d)
+	testing.expect_value(t, section_init(&sec, DEFAULT_LIMITS, context.allocator), nil)
+	defer section_destroy(&sec)
+	testing.expect_value(t, block_test_decode(&d, &sec, want).status, Block_Status.Ready)
+	decoded, ok := section_fields(&sec)
+	testing.expect(t, ok && len(decoded) == 2, "decoded")
+	if len(decoded) == 2 {
+		testing.expect_value(t, decoded[1].name, "content-length")
+		testing.expect_value(t, decoded[1].value, "13")
+	}
+}
+
 // Every decoded field carries its name's token (field_token): an indexed
 // field and a literal with an indexed name take it from the table, a literal
 // name is looked up once, and the entry it makes keeps the token, so a later

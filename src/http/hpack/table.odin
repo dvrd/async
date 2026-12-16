@@ -547,6 +547,8 @@ table_empty :: proc(table: ^Table) {
 
 // RFC7541 AppendixA protocol constants, not a mutable compression context.
 STATIC_TABLE_SIZE :: u64(61)
+// The static entry of content-length (RFC 7541 Appendix A).
+STATIC_CONTENT_LENGTH :: u64(28)
 @(rodata)
 HPACK_STATIC_TABLE := [?]Field {
 	{ ":authority", "", false },
