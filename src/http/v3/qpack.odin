@@ -2,7 +2,7 @@ package http3
 
 import "core:bytes"
 import "core:mem"
-import "core:strings"
+import "shared:async/http"
 import "shared:async/http/hpack"
 
 // QPACK block and instruction codec, RFC 9204. Dynamic table storage, blocked
@@ -2202,13 +2202,21 @@ qpack_peer_settings :: proc(
 	return {}, .None
 }
 
+// Whether a field's value must never be indexed: credentials and cookies,
+// whatever the case. One comparison, chosen by the name's length.
 qpack_sensitive :: proc(name: string) -> bool {
-	return(
-		strings.equal_fold(name, "authorization") ||
-		strings.equal_fold(name, "proxy-authorization") ||
-		strings.equal_fold(name, "cookie") ||
-		strings.equal_fold(name, "set-cookie") \
-	)
+	switch len(name) {
+	case 6:
+		return http.ascii_equal_fold(name, "cookie")
+	case 10:
+		return http.ascii_equal_fold(name, "set-cookie")
+	case 13:
+		return http.ascii_equal_fold(name, "authorization")
+	case 19:
+		return http.ascii_equal_fold(name, "proxy-authorization")
+	}
+
+	return false
 }
 
 qpack_prepare_fields :: proc(
@@ -3432,23 +3440,207 @@ static_get :: proc(index: u64) -> (Field, bool) {
 	return STATIC_TABLE[index], true
 }
 
+// The next static entry with the same name as each entry, or -1.
+@(rodata)
+STATIC_NEXT := [STATIC_COUNT]i8 {
+	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 16, 17, 18, 19, 20, 21, -1, 23,
+	-1, 25, 26, 27, 28, 63, 30, -1, -1, -1, 34, 75, -1, 37, 38, 39, 40, 41, -1, 43, -1, 45, 46,
+	47, 48, 49, 50, 51, 52, 53, 54, -1, -1, 57, 58, -1, 60, -1, -1, -1, 64, 65, 66, 67, 68, 69,
+	70, 71, -1, -1, 74, -1, -1, 77, 78, -1, -1, -1, 82, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+	-1, -1, -1, -1, -1, 98, -1,
+}
+
+// The first static entry with name, or -1: a switch on the length, then on
+// the few names of that length, not a scan of the table.
+static_name_first :: proc(name: string) -> int {
+	switch len(name) {
+	case 3:
+		switch name {
+		case "age":
+			return 2
+		}
+	case 4:
+		switch name {
+		case "date":
+			return 6
+		case "etag":
+			return 7
+		case "link":
+			return 11
+		case "vary":
+			return 59
+		}
+	case 5:
+		switch name {
+		case ":path":
+			return 1
+		case "range":
+			return 55
+		}
+	case 6:
+		switch name {
+		case "cookie":
+			return 5
+		case "accept":
+			return 29
+		case "origin":
+			return 90
+		case "server":
+			return 92
+		}
+	case 7:
+		switch name {
+		case "referer":
+			return 13
+		case ":method":
+			return 15
+		case ":scheme":
+			return 22
+		case ":status":
+			return 24
+		case "alt-svc":
+			return 83
+		case "purpose":
+			return 91
+		}
+	case 8:
+		switch name {
+		case "location":
+			return 12
+		case "if-range":
+			return 89
+		}
+	case 9:
+		switch name {
+		case "expect-ct":
+			return 87
+		case "forwarded":
+			return 88
+		}
+	case 10:
+		switch name {
+		case ":authority":
+			return 0
+		case "set-cookie":
+			return 14
+		case "early-data":
+			return 86
+		case "user-agent":
+			return 95
+		}
+	case 12:
+		switch name {
+		case "content-type":
+			return 44
+		}
+	case 13:
+		switch name {
+		case "if-none-match":
+			return 9
+		case "last-modified":
+			return 10
+		case "accept-ranges":
+			return 32
+		case "cache-control":
+			return 36
+		case "authorization":
+			return 84
+		}
+	case 14:
+		switch name {
+		case "content-length":
+			return 4
+		}
+	case 15:
+		switch name {
+		case "accept-encoding":
+			return 31
+		case "accept-language":
+			return 72
+		case "x-forwarded-for":
+			return 96
+		case "x-frame-options":
+			return 97
+		}
+	case 16:
+		switch name {
+		case "content-encoding":
+			return 42
+		case "x-xss-protection":
+			return 62
+		}
+	case 17:
+		switch name {
+		case "if-modified-since":
+			return 8
+		}
+	case 19:
+		switch name {
+		case "content-disposition":
+			return 3
+		case "timing-allow-origin":
+			return 93
+		}
+	case 22:
+		switch name {
+		case "x-content-type-options":
+			return 61
+		}
+	case 23:
+		switch name {
+		case "content-security-policy":
+			return 85
+		}
+	case 25:
+		switch name {
+		case "strict-transport-security":
+			return 56
+		case "upgrade-insecure-requests":
+			return 94
+		}
+	case 27:
+		switch name {
+		case "access-control-allow-origin":
+			return 35
+		}
+	case 28:
+		switch name {
+		case "access-control-allow-headers":
+			return 33
+		case "access-control-allow-methods":
+			return 76
+		}
+	case 29:
+		switch name {
+		case "access-control-expose-headers":
+			return 79
+		case "access-control-request-method":
+			return 81
+		}
+	case 30:
+		switch name {
+		case "access-control-request-headers":
+			return 80
+		}
+	case 32:
+		switch name {
+		case "access-control-allow-credentials":
+			return 73
+		}
+	}
+
+	return -1
+}
+
 // full and name_only are -1 when absent. The first static name match is kept.
 static_find :: proc(name, value: string) -> (full, name_only: int) {
-	full, name_only = -1, -1
+	name_only = static_name_first(name)
 
-	for entry, index in STATIC_TABLE {
-		if entry.name != name {
-			continue
-		}
-
-		if name_only < 0 {
-			name_only = index
-		}
-
-		if entry.value == value {
+	for index := name_only; index >= 0; index = int(STATIC_NEXT[index]) {
+		if STATIC_TABLE[index].value == value {
 			return index, name_only
 		}
 	}
 
-	return full, name_only
+	return -1, name_only
 }

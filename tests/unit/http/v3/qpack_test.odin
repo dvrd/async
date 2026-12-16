@@ -1599,3 +1599,48 @@ qpack_transport_wipes_what_it_frees :: proc(t: ^testing.T) {
 	qpack_transport_destroy(&q)
 	testing.expectf(t, check.unwiped == 0, "%d of %d blocks went back holding octets", check.unwiped, check.given)
 }
+
+// static_find answers as a scan of the whole table does.
+@(test)
+qpack_static_lookups_match_a_scan_of_the_table :: proc(t: ^testing.T) {
+	scan :: proc(name, value: string) -> (full, name_only: int) {
+		full, name_only = -1, -1
+		for entry, index in STATIC_TABLE {
+			if entry.name != name {
+				continue
+			}
+			if name_only < 0 {
+				name_only = index
+			}
+			if entry.value == value {
+				return index, name_only
+			}
+		}
+		return
+	}
+
+	for entry in STATIC_TABLE {
+		for value in ([]string{entry.value, "", "zz", "200"}) {
+			full, name_only := static_find(entry.name, value)
+			want_full, want_name := scan(entry.name, value)
+			testing.expectf(t, full == want_full && name_only == want_name, "%q %q", entry.name, value)
+		}
+	}
+
+	for name in ([]string{"", ":", ":Status", "Content-Type", "x-unknown", "content-type ", "dat", "etag2"}) {
+		full, name_only := static_find(name, "")
+		testing.expectf(t, full == -1 && name_only == -1, "%q", name)
+	}
+}
+
+// Credentials and cookies are never indexed, whatever the case of their
+// names; no other name is.
+@(test)
+qpack_sensitive_names_whatever_their_case :: proc(t: ^testing.T) {
+	for name in ([]string{"cookie", "Cookie", "SET-COOKIE", "authorization", "Proxy-Authorization"}) {
+		testing.expectf(t, qpack_sensitive(name), "%q", name)
+	}
+	for name in ([]string{"", "cookies", "set-cookie2", "authorisation", "proxy-authorization ", "date"}) {
+		testing.expectf(t, !qpack_sensitive(name), "%q", name)
+	}
+}
