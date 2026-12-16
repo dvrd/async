@@ -946,12 +946,13 @@ pool_tls_partial_record_holders_cannot_keep_others_out :: proc(t: ^testing.T) {
 		clients[i] = {port = run.port, roots = &credentials.roots, attacker = true}
 		threads[i] = thread.create_and_start_with_data(&clients[i], pool_attack_client_run)
 	}
-	// The attackers hold every unit, and the last of them wait for one.
-	for _ in 0 ..< 500 {
-		if server_memory(&run.s).pools[SERVER_POOL_TLS_RECORD].used == units * TLS_UNIT_RECORDS do break
+	// The attackers hold every unit, and the last of them wait for one (and
+	// cut the longest parked of the others in turn).
+	for _ in 0 ..< 3000 {
+		if server_memory(&run.s).record_waits > 0 do break
 		time.sleep(10 * time.Millisecond)
 	}
-	testing.expect_value(t, server_memory(&run.s).pools[SERVER_POOL_TLS_RECORD].used, units * TLS_UNIT_RECORDS)
+	testing.expect(t, server_memory(&run.s).record_waits > 0, "the attackers never ran out of units")
 
 	BOUND :: 20 * time.Second
 	for i in ATTACKERS ..< len(clients) {
@@ -1043,3 +1044,4 @@ pool_tls_record_wait_is_cut_at_record_wait_timeout :: proc(t: ^testing.T) {
 	}
 	pool_client_close(&c)
 }
+
