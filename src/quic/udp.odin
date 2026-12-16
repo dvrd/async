@@ -348,7 +348,10 @@ ecn_received :: proc(c: ^Connection, space: int) {
 }
 
 // Counts the ECN marks of the packets an ACK newly acknowledges, found by
-// number (Packet_Walk), and validates the peer's counts against them.
+// number (Packet_Walk), and validates the peer's counts against them. The
+// packets of runs the ACK gave up may be in the peer's counts already, so
+// their marks are forgotten: a later ACK that acknowledges them does not
+// count them again.
 ecn_ack :: proc(c: ^Connection, now: i64, space: int, p: ^Parsed) {
 	if !p.ack {
 		return
@@ -371,6 +374,17 @@ ecn_ack :: proc(c: ^Connection, now: i64, space: int, p: ^Parsed) {
 
 	when ODIN_TEST {
 		assert(acked == acked_by_scan(&c.model, space, ranges), "the order missed a packet")
+	}
+
+	for k := 0; p.ack_dropped && k < c.model.order_n[space]; k += 1 {
+		ack_step()
+		packet := &c.model.packets[space][c.model.order_slot[space][k]]
+
+		if packet.number > p.ack_dropped_high {
+			break
+		}
+
+		packet.ecn_mark = u8(net.ECN_Codepoint.Not_ECT)
 	}
 
 	feedback := ecn_validate(&c.ecn.sender, space, p.ack_largest, newly, p.ack_ecn, p.ecn_counts)

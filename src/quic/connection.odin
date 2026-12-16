@@ -1107,6 +1107,12 @@ take_ack :: proc(
 	// The packets this ACK shows lost.
 	lost: [K_MAX_PACKETS_PER_SPACE]u64
 	lost_n := 0
+	// The runs the list gave up: what the peer acknowledged there is not
+	// known, so none of those packets is declared lost by number.
+	unknown: Maybe(u64)
+	if parsed.ack_dropped {
+		unknown = parsed.ack_dropped_high
+	}
 
 	if parsed.ack_n > 0 {
 		n, ae := recovery_acknowledge_ranges(
@@ -1118,6 +1124,7 @@ take_ack :: proc(
 			false,
 			0,
 			lost[:],
+			unknown,
 		)
 
 		if ae == .Discarded {

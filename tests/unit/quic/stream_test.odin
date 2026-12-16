@@ -1962,13 +1962,23 @@ ack_frame_of_tiny_ranges_parses_in_a_step_each :: proc(t: ^testing.T) {
 		testing.expect_value(t, r, [2]u64{pn, pn})
 	}
 
+	// The runs below were given up, the highest just under the last kept.
+	testing.expect(t, parsed.ack_dropped)
+	testing.expect_value(t, parsed.ack_dropped_high, largest - 2 * ACK_RANGES)
 	// A step for each run.
 	testing.expectf(t, ack_steps <= int(count) + 1, "%d steps", ack_steps)
 }
 
 // Runs of later ACK frames of the same packet are placed among the kept ones
-// by search, at most ACK_RANGES of them a packet: here the largest datagram of
+// by search, moving the runs below, ACK_RANGES of them a packet; past that a
+// run placed gives up every run below it: here the largest datagram of
 // one-run ACK frames, five octets each, every one between the runs kept.
+//
+// The first frame keeps 260, 256, ..., 4. The next 64 place 258, 254, ...,
+// 6, each giving up the lowest kept run, and the 65th, 258 again, merges.
+// Then 254 merges and gives up every run below it, the runs that follow at
+// or below 252 are given up, and 258, when it comes round, gives up 256: the
+// list ends as 260 and 258, everything up to 256 given up.
 @(test)
 ack_frames_of_one_packet_place_a_bounded_number_of_runs :: proc(t: ^testing.T) {
 	datagram := make([]u8, K_MAX_DATAGRAM)
@@ -2010,15 +2020,12 @@ ack_frames_of_one_packet_place_a_bounded_number_of_runs :: proc(t: ^testing.T) {
 	parsed, pok := parse_frames(datagram[:at])
 	testing.expect(t, pok && parsed.ack)
 	log.infof("%d ACK frames parsed in %d steps", frames + 1, ack_steps)
-	testing.expect_value(t, parsed.ack_n, ACK_RANGES)
 	testing.expect_value(t, parsed.ack_placed, ACK_RANGES)
+	testing.expect_value(t, parsed.ack_n, 2)
 	testing.expect_value(t, parsed.ack_ranges[0], [2]u64{top, top})
-
-	for i in 1 ..< ACK_RANGES {
-		testing.expect(t, parsed.ack_ranges[i][0] <= parsed.ack_ranges[i][1])
-		testing.expect(t, parsed.ack_ranges[i][1] + 1 < parsed.ack_ranges[i - 1][0])
-	}
-
+	testing.expect_value(t, parsed.ack_ranges[1], [2]u64{top - 2, top - 2})
+	testing.expect(t, parsed.ack_dropped)
+	testing.expect_value(t, parsed.ack_dropped_high, top - 4)
 	// A step per run, and for each run placed a search and the runs it moves.
 	search := int(bits.log2(uint(ACK_RANGES))) + 1
 	bound := ACK_RANGES + frames + ACK_RANGES * (search + ACK_RANGES)
