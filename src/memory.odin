@@ -162,6 +162,10 @@ Server_Memory :: struct {
 	// root scope's used bytes when it is managed.
 	used_bytes:        i64,
 	pools:             [SERVER_POOLS]budget.Pool_View,
+	// TLS record units (plan 148, 4.4): the waits for one begun, the
+	// connections cut to free one for the waiters (held parked for
+	// SERVER_RECORD_EVICT_QUIET), and those cut at record_wait_timeout.
+	record_waits, record_evictions, record_wait_cuts: int,
 }
 
 // The needs of a server with resolved settings and workers workers.
@@ -537,6 +541,9 @@ server_memory :: proc(s: ^Server) -> Server_Memory {
 		prefaulted_bytes  = s._region.prefaulted_bytes,
 		prefault_duration = s._region.prefault_duration,
 		used_bytes        = server_accounted_bytes(s),
+		record_waits      = sync.atomic_load(&s._record_waits),
+		record_evictions  = sync.atomic_load(&s._record_evictions),
+		record_wait_cuts  = sync.atomic_load(&s._record_wait_cuts),
 	}
 
 	sharded := [SERVER_POOLS]^budget.Sharded_Pool {

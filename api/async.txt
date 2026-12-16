@@ -534,6 +534,7 @@ stable	Server_Config.max_connections	field	int
 stable	Server_Config.max_connections_per_address	field	int
 stable	Server_Config.max_handshakes	field	int
 stable	Server_Config.max_encoders	field	int
+stable	Server_Config.record_wait_timeout	field	time.Duration
 stable	Server_Config.memory_limit	field	i64
 stable	Server_Config.request_bytes	field	int
 stable	Server_Config.max_connection_duration	field	time.Duration
@@ -2803,6 +2804,7 @@ internal	SERVER_CODING_POLL	const	type_of(time.Millisecond)
 internal	SERVER_CONNECTION_SHARE_PERCENT	const	untyped integer
 internal	SERVER_DEFAULT_BACKLOG	const	untyped integer
 internal	SERVER_DEFAULT_HANDSHAKES	const	untyped integer
+internal	SERVER_DEFAULT_RECORD_WAIT_TIMEOUT	const	type_of(time.Second)
 internal	SERVER_DEFAULT_REQUEST_BYTES	alias	H1_DEFAULT_REQUEST_BYTES
 internal	SERVER_H1_BUFFER_SHARE_PERCENT	const	untyped integer
 internal	SERVER_H3_SHARE_PERCENT	const	untyped integer
@@ -2829,6 +2831,9 @@ internal	SERVER_POOL_REQUEST_RECORD	const	untyped integer
 internal	SERVER_POOL_TLS_BATCH	const	untyped integer
 internal	SERVER_POOL_TLS_RECORD	const	untyped integer
 internal	SERVER_POOL_WS_SESSION	const	untyped integer
+internal	SERVER_RECORD_EVICT_BATCH	const	untyped integer
+internal	SERVER_RECORD_EVICT_QUIET	alias	time.Second
+internal	SERVER_RECORD_TEND	const	type_of(time.Millisecond)
 internal	SERVER_REQUEST_RECORD_SHARE_PERCENT	const	untyped integer
 internal	SERVER_REQUEST_SHARE_PERCENT	const	untyped integer
 internal	SERVER_SEND_BUFFER	const	untyped integer
@@ -2866,6 +2871,8 @@ internal	Server_Connection.handshake	field	bool
 internal	Server_Connection.waited	field	bool
 internal	Server_Connection.waited_since	field	time.Tick
 internal	Server_Connection.hello	field	bool
+internal	Server_Connection.unit_parked_at	field	i64
+internal	Server_Connection.unit_parked_for	field	i64
 internal	Server_Connection.serving	field	bool
 internal	Server_Connection.aborted	field	bool
 internal	Server_Connection.closing	field	Deadline
@@ -2902,6 +2909,9 @@ internal	Server_Memory.prefaulted_bytes	field	i64
 internal	Server_Memory.prefault_duration	field	time.Duration
 internal	Server_Memory.used_bytes	field	i64
 internal	Server_Memory.pools	field	[SERVER_POOLS]budget.Pool_View
+internal	Server_Memory.record_waits	field	int
+internal	Server_Memory.record_evictions	field	int
+internal	Server_Memory.record_wait_cuts	field	int
 internal	Server_Memory_Plan	struct	struct
 internal	Server_Memory_Plan.specs	field	[SERVER_POOLS]budget.Pool_Spec
 internal	Server_Memory_Plan.limit_bytes	field	i64
@@ -3121,6 +3131,9 @@ internal	TLS_Record_Source.wait_pool	field	^budget.Block_Pool
 internal	TLS_Record_Source.runtime	field	^Runtime
 internal	TLS_Record_Source.task	field	^Task
 internal	TLS_Record_Source.ungauged	field	int
+internal	TLS_Record_Source.wait_since	field	i64
+internal	TLS_Record_Source.wait_begun	field	proc(user: rawptr)
+internal	TLS_Record_Source.wait_begun_user	field	rawptr
 internal	TLS_Record_Wait	alias	tls_api.Server_Async_Record_Wait
 internal	TLS_Record_Wait	target	enum u8
 internal	TLS_Record_Wait.Refused	member	-
@@ -4302,6 +4315,7 @@ internal	server_connection_give	proc	proc(s: ^Server, conn: ^Server_Connection)
 internal	server_connection_h2	proc	proc(conn: ^Server_Connection) -> bool
 internal	server_connection_h2_record	proc	proc(conn: ^Server_Connection) -> ^H2_Server
 internal	server_connection_idle	proc	proc(conn: ^Server_Connection) -> bool
+internal	server_connection_parked	proc	proc(conn: ^Server_Connection, result: Resume_Result)
 internal	server_connection_resume	proc	proc(data: rawptr) -> Resume_Result
 internal	server_connection_serve	proc	proc(conn: ^Server_Connection) -> Resume_Result
 internal	server_connection_shed	proc	proc(conn: ^Server_Connection)
@@ -4309,6 +4323,7 @@ internal	server_connection_shutdown	proc	proc(conn: ^Server_Connection)
 internal	server_connection_stride	proc	proc(protocols: bit_set[Protocol], tls: bool) -> int
 internal	server_connection_take	proc	proc(s: ^Server) -> (^Server_Connection, budget.Error)
 internal	server_connection_tls_control	proc	proc(conn: ^Server_Connection) -> []u8
+internal	server_connection_unparked	proc	proc(conn: ^Server_Connection)
 internal	server_date	proc	proc(dst: []u8) -> string
 internal	server_date_cache	var	HTTP_Date_Cache
 internal	server_date_clock	proc	proc "contextless" () -> time.Time
@@ -4349,6 +4364,8 @@ internal	server_memory_required	proc	proc(needs: Server_Memory_Shape) -> i64
 internal	server_memory_shape	proc	proc(settings: Server_Config, workers: int) -> Server_Memory_Shape
 internal	server_record_pools_destroy	proc	proc(s: ^Server)
 internal	server_record_pools_init	proc	proc(s: ^Server, plan: Budget_Memory_Plan, workers: int) -> budget.Error
+internal	server_record_wait_begun	proc	proc(user: rawptr)
+internal	server_records_tend	proc	proc(s: ^Server)
 internal	server_release	proc	proc(s: ^Server)
 internal	server_request_bytes	proc	proc(request_bytes: int) -> int
 internal	server_request_give	proc	proc(s: ^Server, rec: ^Server_Request)

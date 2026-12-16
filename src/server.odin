@@ -89,6 +89,18 @@ SERVER_ENCODERS_OFF :: -1
 // slot.
 SERVER_HANDSHAKE_EVICT_QUIET :: time.Second
 
+// TLS record units (plan 148, 4.4) while connections wait for one: a
+// connection that has held its unit parked (its task waiting, not running)
+// for SERVER_RECORD_EVICT_QUIET in all is cut so its unit goes to them, the
+// longest parked first, at most SERVER_RECORD_EVICT_BATCH at a time, every
+// SERVER_RECORD_TEND while any connection waits.
+SERVER_RECORD_EVICT_QUIET :: time.Second
+SERVER_RECORD_EVICT_BATCH :: 16
+SERVER_RECORD_TEND :: 50 * time.Millisecond
+
+// Server_Config.record_wait_timeout's default.
+SERVER_DEFAULT_RECORD_WAIT_TIMEOUT :: 10 * time.Second
+
 // Settings of a Server. Zero values select the defaults named.
 Server_Config :: struct {
 	// The TCP endpoint to listen on; port 0 picks one (server_port). Its
@@ -152,6 +164,14 @@ Server_Config :: struct {
 	// server. SERVER_ENCODERS_OFF turns the cap off; any other negative value
 	// is .Invalid_Config.
 	max_encoders:        int,
+	// How long a TLS connection may wait for a unit of the record pool
+	// (plan 148, 4.4) in one wait: past it the connection is cut, so the
+	// exhaustion of the record pool does not spread into the request
+	// blocks, buffers and connection slots its waiters hold. Nothing is sent
+	// first: a 503 or a GOAWAY needs the records the connection waits for.
+	// The wait is the server's, never charged to the peer's timeouts. Zero
+	// is SERVER_DEFAULT_RECORD_WAIT_TIMEOUT; negative is .Invalid_Config.
+	record_wait_timeout: time.Duration,
 	// Bytes the server may hold (plan 148). server_begin carves the pools of
 	// its plan from it (server_memory_plan), reserving and prefaulting them
 	// at once: a machine without the memory refuses the server at startup.
@@ -367,6 +387,12 @@ Server :: struct {
 	// When the server first waited for its coding limit's codecs and leases
 	// (server_codecs_step).
 	_codecs_since: time.Tick,
+	// TLS record units (server_records_tend): the waits for one begun, the
+	// connections cut to free one, and those cut at record_wait_timeout.
+	// Atomic.
+	_record_waits:     int,
+	_record_evictions: int,
+	_record_wait_cuts: int,
 	// Uncharged bytes. Atomic. Connections and the HTTP/3 listener add to it.
 	_gauge:       Load_Gauge,
 	// The TLS connections' record buffers, counted on _gauge.
@@ -476,6 +502,12 @@ Server_Connection :: struct {
 	_load:     Load_Source,
 	// The TLS stream's record buffers, from the server's _records.
 	_records:  TLS_Record_Source,
+	// While the connection holds a unit of records: when its task last
+	// parked (a clock tick in nanoseconds; zero while it runs or holds no
+	// unit), and how long it was parked before, in all, since it took the
+	// unit (server_records_tend). Atomic; written by its task.
+	unit_parked_at:  i64,
+	unit_parked_for: i64,
 	serving:  bool,
 	aborted:  bool,
 	closing:  Deadline,
@@ -717,6 +749,8 @@ server_resume :: proc(s: ^Server) -> Resume_Result {
 	if sync.atomic_load(&s._shutdown) && !sync.atomic_load(&s._draining) {
 		server_drain(s)
 	}
+
+	server_records_tend(s)
 
 	if !sync.atomic_load(&s._draining) && s._listening {
 		result = server_combine(result, server_accept(s))
@@ -1974,6 +2008,14 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 		return result, false
 	}
 
+	if result.record_wait_timeout == 0 {
+		result.record_wait_timeout = SERVER_DEFAULT_RECORD_WAIT_TIMEOUT
+	}
+
+	if result.record_wait_timeout < 0 {
+		return result, false
+	}
+
 	if result.http1.max_connection_duration == 0 {
 		result.http1.max_connection_duration = result.max_connection_duration
 	}
@@ -2403,6 +2445,108 @@ server_h3_handshake_release :: proc(user: rawptr) {
 	}
 }
 
+// A connection began to wait for a unit of TLS records: counted, and the
+// accept task wakes to look for a unit to free (server_records_tend). On the
+// connection's task.
+server_record_wait_begun :: proc(user: rawptr) {
+	conn := cast(^Server_Connection)user
+	s := conn.server
+	sync.atomic_add(&s._record_waits, 1)
+	_ = signal_wake(conn.signal)
+}
+
+// While connections wait for a unit of TLS records (plan 148, 4.4), frees
+// units for them and bounds their waits; on the accept task, again every
+// SERVER_RECORD_TEND until none waits.
+//
+// A unit goes back only once its connection has every record home, so a
+// connection that holds one while it waits on its peer, such as a record
+// the peer left partial, keeps it from the waiters for as long as the peer
+// likes (record_timeout bounds one record, not a peer that finishes each
+// just in time). The connections that held their unit parked for
+// SERVER_RECORD_EVICT_QUIET in all are cut, the longest parked first, as
+// many as connections wait (SERVER_RECORD_EVICT_BATCH at most per pass):
+// their units go to the waiters in turn. A connection that waited longer
+// than record_wait_timeout is cut too, so the pool's exhaustion does not
+// hold what its waiters hold for longer.
+server_records_tend :: proc(s: ^Server) {
+	if s._records.storage == nil {
+		return
+	}
+
+	waiting := sync.atomic_load(&s._records.records.overflow.waiting)
+
+	if waiting == 0 {
+		return
+	}
+
+	now := i64(rt.clock_tick()._nsec)
+	quiet := i64(SERVER_RECORD_EVICT_QUIET)
+	limit := i64(s._config.record_wait_timeout)
+	victims: [SERVER_RECORD_EVICT_BATCH]^Server_Connection
+	parked: [SERVER_RECORD_EVICT_BATCH]i64
+	found := 0
+	want := min(waiting, SERVER_RECORD_EVICT_BATCH)
+	sync.lock(&s._mutex)
+
+	for conn in s._connections {
+		since := sync.atomic_load(&conn._records.wait_since)
+
+		if since != 0 && now - since > limit {
+			if cancel(s._runtime, &conn.task) == nil {
+				sync.atomic_add(&s._record_wait_cuts, 1)
+			}
+
+			continue
+		}
+
+		at := sync.atomic_load(&conn.unit_parked_at)
+
+		if at == 0 {
+			continue
+		}
+
+		total := sync.atomic_load(&conn.unit_parked_for) + max(now - at, 0)
+
+		if total < quiet {
+			continue
+		}
+
+		if state, error := task_state(s._runtime, &conn.task); error != nil || state != .Waiting {
+			continue
+		}
+
+		// The longest parked, kept longest first.
+		at_index := found
+
+		if found < want {
+			found += 1
+		} else if total > parked[want - 1] {
+			at_index = want - 1
+		} else {
+			continue
+		}
+
+		for at_index > 0 && parked[at_index - 1] < total {
+			victims[at_index], parked[at_index] = victims[at_index - 1], parked[at_index - 1]
+			at_index -= 1
+		}
+
+		victims[at_index], parked[at_index] = conn, total
+	}
+
+	for victim in victims[:found] {
+		// Parked a moment ago: a cancel of a task that ran meanwhile still
+		// cuts it, as the peer kept the unit that long.
+		if cancel(s._runtime, &victim.task) == nil {
+			sync.atomic_add(&s._record_evictions, 1)
+		}
+	}
+
+	sync.unlock(&s._mutex)
+	_ = sleep_until_earlier(s._runtime, deadline_after(s._runtime, SERVER_RECORD_TEND))
+}
+
 // Whether the accept task may take one more connection under max_handshakes:
 // a slot is free, or a handshake waiting on its client can be evicted
 // (server_handshake_victim). Without either the accept task stops accepting
@@ -2744,13 +2888,43 @@ server_connection_shutdown :: proc(conn: ^Server_Connection) {
 server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 	conn := cast(^Server_Connection)data
 	sync.atomic_store(&conn.idle, false)
+	server_connection_unparked(conn)
 	result := server_connection_serve(conn)
 
 	if result != .Done {
 		sync.atomic_store(&conn.idle, server_connection_idle(conn))
+		server_connection_parked(conn, result)
 	}
 
 	return result
+}
+
+// The connection runs: a park while it held its unit of records ends, its
+// time added to the unit's (server_records_tend).
+server_connection_unparked :: proc(conn: ^Server_Connection) {
+	at := sync.atomic_load(&conn.unit_parked_at)
+
+	if at == 0 {
+		return
+	}
+
+	now := i64(rt.clock_tick()._nsec)
+	sync.atomic_add(&conn.unit_parked_for, max(now - at, 0))
+	sync.atomic_store(&conn.unit_parked_at, 0)
+}
+
+// The connection's resume returned result: holding its unit of records and
+// waiting, it parks with them from now; holding none, its unit's park time
+// starts over.
+server_connection_parked :: proc(conn: ^Server_Connection, result: Resume_Result) {
+	if !conn._records.unit_held {
+		sync.atomic_store(&conn.unit_parked_for, 0)
+		return
+	}
+
+	if result == .Waiting {
+		sync.atomic_store(&conn.unit_parked_at, i64(rt.clock_tick()._nsec))
+	}
 }
 
 server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
@@ -2784,6 +2958,8 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 						&conn.task,
 						server_connection_tls_control(conn),
 					)
+					conn._records.wait_begun = server_record_wait_begun
+					conn._records.wait_begun_user = conn
 				}
 
 				if error := accept_tls_begin_records(

@@ -833,3 +833,213 @@ pool_tls_partial_record_is_cut_at_record_timeout :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, server_memory(&run.s).pools[SERVER_POOL_TLS_RECORD].used, 0)
 }
+
+// One client of the attack test: a peer that pins a unit with a partial
+// record (attacker), or one that wants a response (honest).
+Pool_Attack_Client :: struct {
+	port:     int,
+	roots:    ^Cert_Pool,
+	attacker: bool,
+	// Attacker: its partial record went out. Honest: served, and how long
+	// it took from its start.
+	sent:     bool,
+	served:   bool,
+	took:     time.Duration,
+	done:     sync.Sema,
+}
+
+pool_attack_client_run :: proc(data: rawptr) {
+	c := cast(^Pool_Attack_Client)data
+	defer sync.post(&c.done)
+	started := time.tick_now()
+	client := new(Pool_Client)
+	defer free(client)
+	socket, dialed := net.dial_tcp_from_endpoint({net.IP4_Loopback, c.port})
+	if dialed != nil {
+		return
+	}
+	_ = net.set_option(socket, .Receive_Timeout, 60 * time.Second)
+	client.transport.socket = socket
+	config := tls_api.Config {
+		server_name = "synthetic.invalid",
+		root_cas    = c.roots.roots[:c.roots.count],
+		next_protos = []string{ALPN_HTTP1},
+	}
+	if tls_api.client(&client.conn, net.tcp_connection(&client.transport), config) != nil {
+		net.close(socket)
+		return
+	}
+	defer pool_client_close(client)
+	if tls_api.handshake_until(&client.conn, time.time_add(time.now(), 60 * time.Second)) != nil {
+		return
+	}
+	if c.attacker {
+		c.sent = pool_partial_record(client, 64)
+		// Holds on until the server cuts it.
+		_ = pool_closed_within(client, 60 * time.Second)
+		return
+	}
+	c.served = pool_client_get(client, 1, 5)
+	c.took = time.tick_since(started)
+}
+
+// Plan 148, 4.4: peers that pin the record units with partial records, more
+// of them than units, cannot keep the others out. Each such peer holds its
+// unit parked on its peer; once honest connections wait for a unit, the
+// longest parked holders are cut (server_records_tend) and their units go
+// to the waiters in turn, well before any record or wait timeout. Every
+// honest client is served within a bound, the waits and the evictions were
+// counted, and once all is over no record is out.
+@(test)
+pool_tls_partial_record_holders_cannot_keep_others_out :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 180 * time.Second)
+	credentials: Pool_Credentials
+	if !pool_credentials_load(t, &credentials) {
+		return
+	}
+	defer pool_credentials_destroy(t, &credentials)
+	r: Runtime
+	if !testing.expect(t, init(&r, {workers = 2, task_capacity = 256, io_capacity = 512}) == nil) {
+		return
+	}
+	testing.expect(t, start(&r) == nil)
+	shape := Server_Memory_Shape {
+		workers        = 2,
+		request_bytes  = SERVER_DEFAULT_REQUEST_BYTES,
+		h3_block_bytes = h3_request_block_bytes({}),
+		protocols      = {.HTTP1},
+		tls            = true,
+		ws_session     = ws_session_slot_bytes({}) or_else 0,
+		connections    = 64,
+	}
+	run := new(Pool_Server)
+	defer free(run)
+	run.body = transmute([]u8)string("hello")
+	// The record and wait timeouts are far past the test: only the
+	// evictions can serve the honest clients in time.
+	run.config = {
+		tls                 = Accept_TLS_Config {
+			certificates      = {credentials.store},
+			record_timeout    = 5 * time.Minute,
+			handshake_timeout = time.Minute,
+		},
+		protocols           = {.HTTP1},
+		memory_limit        = server_memory_required(shape),
+		max_connections     = 64,
+		record_wait_timeout = 5 * time.Minute,
+		http1               = {head_timeout = time.Minute, idle_timeout = time.Minute},
+	}
+	if !pool_server_start(t, &r, run) {
+		return
+	}
+	defer pool_server_stop(t, &r, run)
+	units := server_memory(&run.s).pools[SERVER_POOL_TLS_RECORD].count / TLS_UNIT_RECORDS
+	ATTACKERS :: 24
+	HONEST :: 8
+	testing.expectf(t, units < ATTACKERS, "%d units for %d attackers", units, ATTACKERS)
+
+	clients := make([]Pool_Attack_Client, ATTACKERS + HONEST)
+	defer delete(clients)
+	threads := make([]^thread.Thread, len(clients))
+	defer delete(threads)
+	for i in 0 ..< ATTACKERS {
+		clients[i] = {port = run.port, roots = &credentials.roots, attacker = true}
+		threads[i] = thread.create_and_start_with_data(&clients[i], pool_attack_client_run)
+	}
+	// The attackers hold every unit, and the last of them wait for one.
+	for _ in 0 ..< 500 {
+		if server_memory(&run.s).pools[SERVER_POOL_TLS_RECORD].used == units * TLS_UNIT_RECORDS do break
+		time.sleep(10 * time.Millisecond)
+	}
+	testing.expect_value(t, server_memory(&run.s).pools[SERVER_POOL_TLS_RECORD].used, units * TLS_UNIT_RECORDS)
+
+	BOUND :: 20 * time.Second
+	for i in ATTACKERS ..< len(clients) {
+		clients[i] = {port = run.port, roots = &credentials.roots}
+		threads[i] = thread.create_and_start_with_data(&clients[i], pool_attack_client_run)
+	}
+	for i in ATTACKERS ..< len(clients) {
+		c := &clients[i]
+		testing.expect(t, sync.sema_wait_with_timeout(&c.done, 60 * time.Second), "an honest client ended")
+		thread.join(threads[i])
+		thread.destroy(threads[i])
+		testing.expectf(t, c.served, "honest client %d served", i)
+		testing.expectf(t, c.took < BOUND, "honest client %d took %v", i, c.took)
+	}
+	memory := server_memory(&run.s)
+	testing.expect(t, memory.record_waits > 0, "no connection waited for a unit")
+	testing.expect(t, memory.record_evictions > 0, "no holder was cut")
+	testing.expect_value(t, memory.record_wait_cuts, 0)
+
+	// The attackers left are cut at shutdown.
+	server_shutdown(&run.s, deadline_after(&r, time.Second))
+	for i in 0 ..< ATTACKERS {
+		testing.expect(t, sync.sema_wait_with_timeout(&clients[i].done, 60 * time.Second), "an attacker ended")
+		thread.join(threads[i])
+		thread.destroy(threads[i])
+	}
+}
+
+// A connection waits for a unit of records at most record_wait_timeout: with
+// every record taken by no connection (nothing to evict), a newcomer's
+// handshake waits, is cut at the bound and counted, and a newcomer once the
+// records are back is served.
+@(test)
+pool_tls_record_wait_is_cut_at_record_wait_timeout :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	credentials: Pool_Credentials
+	if !pool_credentials_load(t, &credentials) {
+		return
+	}
+	defer pool_credentials_destroy(t, &credentials)
+	r: Runtime
+	if !testing.expect(t, init(&r, {workers = 1, task_capacity = 64, io_capacity = 128}) == nil) {
+		return
+	}
+	testing.expect(t, start(&r) == nil)
+	run := new(Pool_Server)
+	defer free(run)
+	run.body = transmute([]u8)string("hello")
+	run.config = {
+		tls                 = Accept_TLS_Config{certificates = {credentials.store}},
+		protocols           = {.HTTP1},
+		record_wait_timeout = 300 * time.Millisecond,
+	}
+	if !pool_server_start(t, &r, run) {
+		return
+	}
+	defer pool_server_stop(t, &r, run)
+
+	drain: Pool_Drain
+	pools := []^budget.Sharded_Pool{&run.s._records.records, &run.s._records.batches}
+	drain.pools = pools
+	defer pool_drain_destroy(&drain)
+	if !pool_drain_run(t, &r, &drain, false) {
+		return
+	}
+
+	h := new(Pool_Handshake)
+	defer free(h)
+	h.port, h.roots = run.port, &credentials.roots
+	started := time.tick_now()
+	worker := pool_handshake_start(h)
+	testing.expect(t, sync.sema_wait_with_timeout(&h.done, 30 * time.Second), "the handshake ended")
+	took := time.tick_since(started)
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expect(t, h.error != nil, "the handshake went through with no record")
+	testing.expectf(t, took >= 250 * time.Millisecond && took < 10 * time.Second, "cut after %v", took)
+	pool_client_close(&h.client)
+	memory := server_memory(&run.s)
+	testing.expect_value(t, memory.record_wait_cuts, 1)
+	testing.expect(t, memory.record_waits >= 1, "the wait was counted")
+
+	if !pool_drain_run(t, &r, &drain, true) {
+		return
+	}
+	c: Pool_Client
+	if pool_client_open(t, &c, run.port, &credentials.roots) {
+		testing.expect(t, pool_client_get(&c, 1, len(run.body)), "served once the records are back")
+	}
+	pool_client_close(&c)
+}

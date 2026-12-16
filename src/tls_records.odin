@@ -109,6 +109,14 @@ TLS_Record_Source :: struct {
 	task:      ^Task,
 	// Budget-charged bytes the gauge leaves out (tls_record_gauge).
 	ungauged:  int,
+	// When its current wait for a unit began, by the runtime's clock tick
+	// (nanoseconds); zero while it does not wait. Written by the
+	// connection's task, read by others (the server's tend). Atomic.
+	wait_since: i64,
+	// Called on the connection's task when a wait for a unit begins: the
+	// server looks for a unit to free (server_records_tend).
+	wait_begun:      proc(user: rawptr),
+	wait_begun_user: rawptr,
 }
 
 // Carves the pools: records and batches are the region's tls.record and
@@ -231,11 +239,17 @@ tls_record_wait :: proc(user: rawptr, size, count: int) -> TLS_Record_Wait {
 		budget.block_pool_wait_end(source.wait_pool, &source.waiter)
 	}
 
+	begins := source.wait_since == 0
 	source.wait_pool = pool
 	source.waiter.wake, source.waiter.user = tls_record_source_wake, source
 
 	if !budget.block_pool_wait(pool, &source.waiter, TLS_UNIT_RECORDS) {
 		return .Retry
+	}
+
+	if begins {
+		sync.atomic_store(&source.wait_since, i64(rt.clock_tick()._nsec))
+		if source.wait_begun != nil do source.wait_begun(source.wait_begun_user)
 	}
 
 	return .Waiting
@@ -259,6 +273,7 @@ tls_record_wait_end :: proc(source: ^TLS_Record_Source) {
 
 	budget.block_pool_wait_end(source.wait_pool, &source.waiter)
 	source.wait_pool = nil
+	sync.atomic_store(&source.wait_since, 0)
 }
 
 // Ends the source: its wait, and its unit, which must be home whole.
