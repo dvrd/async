@@ -7,9 +7,13 @@ package async
 // each a fixed pool on the server's region (plan 148): tls.record and
 // tls.batch, sharded by worker, so a take or a give on the connection's
 // worker is a pointer pop or push, and nothing is allocated after startup.
-// An empty pool refuses the take, as a full scope does: the engine then fails
-// the connection with .Limit_Exceeded, and a Stream's write falls back from a
-// batch to a record.
+// An empty pool refuses the take, and the connection waits for a buffer
+// (plan 148, 4.4: backpressure): the source queues it on the pool's waiters
+// (tls_record_wait), in ticket order across the workers, and wakes its task
+// when a buffer comes back. Meanwhile the engine reads nothing more and a
+// Stream's write is .Pending; the engine's own sends take the connection's
+// reserve record instead (tls_api.Server_Async_Records.reserve), so they
+// never wait. A scope's refusal still fails the connection.
 //
 // The pools' bytes count on the server's load gauge from startup, since the
 // region holds them all along. One a connection holds is also charged to the
@@ -75,6 +79,16 @@ TLS_Record_Source :: struct {
 	// take on: a connection's task stays on its worker, and each buffer goes
 	// back to the shard it came from. Zero before the first take.
 	worker: int,
+	// The last take found its shard and the overflow empty; the connection
+	// may wait (tls_record_wait). waiter is queued on wait_pool while it
+	// waits; its wake wakes task on runtime (tls_record_source_wake).
+	exhausted: bool,
+	waiter:    Budget_Block_Waiter,
+	wait_pool: ^budget.Block_Pool,
+	runtime:   ^Runtime,
+	task:      ^Task,
+	// Budget-charged bytes the gauge leaves out (tls_record_gauge).
+	ungauged:  int,
 }
 
 // Carves the pools: records and batches are the region's tls.record and
@@ -157,7 +171,71 @@ tls_record_source_init :: proc(
 ) -> tls_api.Server_Async_Records {
 	scope, _ := budget.allocator_scope(allocator)
 	source^ = { pool = pool, scope = scope }
-	return { take = tls_record_take, give = tls_record_give, user = source }
+	return { take = tls_record_take, give = tls_record_give, wait = tls_record_wait, user = source }
+}
+
+// Lets source wait for buffers (tls_record_wait): its wake wakes task, the
+// connection's, on runtime. reserve is the connection's own record for its
+// engine's sends (tls_api.Server_Async_Records.reserve).
+tls_record_source_waits :: proc(
+	source: ^TLS_Record_Source,
+	records: ^tls_api.Server_Async_Records,
+	runtime: ^Runtime,
+	task: ^Task,
+	reserve: []u8,
+) {
+	assert(records.user == source)
+	source.runtime, source.task = runtime, task
+	records.reserve = reserve
+}
+
+// After take refused size octets (tls_api.Server_Async_Records.wait): when
+// the calling worker's shard and the overflow were empty, queues the
+// connection until count buffers of that size are free and returns
+// .Waiting, or .Retry when they came back meanwhile (take again). .Refused for a refusal
+// no wait helps (the scope's), or a source that cannot wake its task. On
+// the connection's task.
+tls_record_wait :: proc(user: rawptr, size, count: int) -> TLS_Record_Wait {
+	source := cast(^TLS_Record_Source)user
+
+	if !source.exhausted || source.task == nil || source.worker == 0 {
+		return .Refused
+	}
+
+	pool := tls_record_shard(source.pool, source.worker, size)
+
+	if source.wait_pool != nil && source.wait_pool != pool {
+		budget.block_pool_wait_end(source.wait_pool, &source.waiter)
+	}
+
+	source.wait_pool = pool
+	source.waiter.wake, source.waiter.user = tls_record_source_wake, source
+
+	if !budget.block_pool_wait(pool, &source.waiter, count) {
+		return .Retry
+	}
+
+	return .Waiting
+}
+
+// A buffer came back to the pool the connection waits on: its task runs
+// again. false when the task cannot run, so the buffer goes to the next
+// waiter. Any thread, under the pool's lock.
+tls_record_source_wake :: proc(user: rawptr) -> bool {
+	source := cast(^TLS_Record_Source)user
+
+	return wake(source.runtime, source.task)
+}
+
+// Ends the connection's wait for a buffer, if it waits: on its task, before
+// the source goes.
+tls_record_wait_end :: proc(source: ^TLS_Record_Source) {
+	if source.wait_pool == nil {
+		return
+	}
+
+	budget.block_pool_wait_end(source.wait_pool, &source.waiter)
+	source.wait_pool = nil
 }
 
 // The shard of size octets' pool that worker (from 1) takes from.
@@ -213,13 +291,36 @@ tls_record_grant :: proc(source: ^TLS_Record_Source, size: int) -> [^]u8 {
 	// A connection's task never leaves its worker.
 	assert(source.worker == worker)
 	buffer, error := budget.block_take(tls_record_shard(pool, worker, size))
+	source.exhausted = error == budget.Error(budget.Allocator_Error.Exhausted)
 
 	if error != nil {
 		return nil
 	}
 
+	// A wait ends as soon as the connection has its buffer.
+	tls_record_wait_end(source)
 	source.held += size
+	tls_record_gauge(source)
 	return buffer
+}
+
+// Under a managed scope, the held bytes the scope is charged for are left out
+// of the gauge, which counts the pools' region whole, so memory_limit sees
+// each octet once (as h1_buffer_charge does).
+tls_record_gauge :: proc(source: ^TLS_Record_Source) {
+	want := 0
+
+	if budget.managed(source.scope) {
+		want = source.held - source.uncharged
+	}
+
+	if want == source.ungauged {
+		return
+	}
+
+	shard := &source.pool.gauge.shards[source.worker % LOAD_GAUGE_SHARDS].bytes
+	budget.gauge_add(shard, i64(source.ungauged - want))
+	source.ungauged = want
 }
 
 // The connection zeroed what of buffer may hold plaintext.
@@ -237,6 +338,7 @@ tls_record_give :: proc(user: rawptr, buffer: [^]u8, size: int) {
 tls_record_shelve :: proc(source: ^TLS_Record_Source, buffer: [^]u8, size: int) {
 	assert(buffer != nil)
 	assert(source.worker >= 1)
+	tls_record_gauge(source)
 	budget.block_give(tls_record_shard(source.pool, source.worker, size), buffer)
 }
 
@@ -321,6 +423,7 @@ tls_record_take_uncharged :: proc(records: TLS_Records, size: int) -> [^]u8 {
 
 	if buffer != nil {
 		source.uncharged += size
+		tls_record_gauge(source)
 	}
 
 	return buffer

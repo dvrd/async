@@ -280,3 +280,21 @@ server_memory_plan_shares_ws_sessions :: proc(t: ^testing.T) {
 	testing.expect(t, slot >= 2 * WS_DEFAULT_MESSAGE_BYTES + WS_DEFAULT_FRAME_BYTES + WS_READ_BYTES, "every part")
 	testing.expect_value(t, WS_DEFAULT_MESSAGE_BYTES, 256 * 1024)
 }
+
+// A zero max_connections becomes what the limit's connection share holds
+// (server_memory_connections), each TLS slot with its four reserve
+// records; an explicit count past it is short.
+@(test)
+server_memory_connections_fit_the_connection_share :: proc(t: ^testing.T) {
+	limit := i64(256 << 20)
+	needs := Server_Memory_Shape{h3_block_bytes = h3_request_block_bytes({}), workers = 2, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = {.HTTP1, .HTTP2}, tls = true}
+	rest := limit - 2 * SERVER_WORKER_FIXED_BYTES
+	stride := server_connection_stride(needs.protocols, true)
+	testing.expect_value(t, stride, server_connection_stride(needs.protocols, false) + SERVER_TLS_CONNECTION_RESERVE * TLS_RECORD_STRIDE)
+	fit := server_memory_connections(limit, needs)
+	testing.expect_value(t, fit, int(rest / 100 * SERVER_CONNECTION_SHARE_PERCENT / i64(stride)))
+	needs.connections = fit
+	testing.expect_value(t, server_memory_plan(limit, needs).shortfall_bytes, i64(0))
+	needs.connections = fit + 1
+	testing.expect(t, server_memory_plan(limit, needs).shortfall_bytes > 0, "one more is short")
+}

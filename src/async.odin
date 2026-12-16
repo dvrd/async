@@ -165,6 +165,7 @@ Client_Auth_Type :: tls_api.Client_Auth_Type
 Client_Auth_Config :: tls_api.Client_Auth_Config
 Server_Ticket_Config :: tls_api.Server_Ticket_Config
 TLS_Records :: tls_api.Server_Async_Records
+TLS_Record_Wait :: tls_api.Server_Async_Record_Wait
 TLS_Try_Read :: tls_api.Server_Async_Try_Read
 TLS_Try_Read_Result :: tls_api.Server_Async_Try_Read_Result
 TLS_Try_Write :: tls_api.Server_Async_Try_Write
@@ -242,6 +243,7 @@ Budget_Binding_Config :: budget.Config
 Budget_Block_Pool :: budget.Block_Pool
 Budget_Block_Pool_Stats :: budget.Block_Pool_Stats
 BUDGET_BLOCK_ALIGNMENT :: budget.BLOCK_ALIGNMENT
+Budget_Block_Waiter :: budget.Block_Waiter
 Budget_Stats :: budget.Stats
 Budget_Allocation_Info :: budget.Allocation_Info
 budget_allocate :: budget.allocate

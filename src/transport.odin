@@ -160,12 +160,25 @@ Stream_TLS :: struct {
 	// The staging held is paid for by the standing charge
 	// (tls_record_take_standing).
 	staging_standing: bool,
+	// A server connection's own records for its staging and its outgoing
+	// record (plan 148, 4.4), used before its records' pool: neither ever
+	// waits on the pool, and the pool serves the reads' wires and the
+	// batches (staging_reserved, outgoing_reserved: the one held).
+	staging_reserve:   []u8,
+	staging_reserved:  bool,
+	outgoing_reserve:  []u8,
+	outgoing_reserved: bool,
 	// The last direct read found nothing (.Would_Block), so the socket was
 	// read until empty and a wait for its readiness cannot miss input
 	// (stream_tls_direct_wait).
 	direct_dry:       bool,
 	outgoing:         []u8,
 	outgoing_class:   int,
+	// The last write found the records' pool empty and waits for a record
+	// (tls_api.Server_Async_Records.wait): the write is .Pending, and
+	// stream_wait sleeps until the pool's wake instead of reporting the
+	// write ready.
+	outgoing_waits:   bool,
 	// Where outgoing comes from: a server's pool (accept_tls_begin_records),
 	// else the Stream's allocator.
 	records:          TLS_Records,
@@ -696,7 +709,28 @@ stream_tls_outgoing_take :: proc(s: ^Stream, size: int) -> Error {
 		n = TLS_MAX_PLAINTEXT
 	}
 
+	t.outgoing_waits = false
+
+	if len(t.outgoing_reserve) >= TLS_MAX_PLAINTEXT && !t.outgoing_reserved {
+		t.outgoing, t.outgoing_class = t.outgoing_reserve[:n], TLS_RECORD_BYTES
+		t.outgoing_reserved = true
+		return nil
+	}
+
 	buffer, ok := stream_tls_outgoing_grant(s, TLS_RECORD_BYTES)
+
+	if !ok && t.records.wait != nil {
+		// The pool was empty: wait for a record, or take the one that came
+		// back meanwhile (plan 148, 4.4).
+		switch t.records.wait(t.records.user, TLS_RECORD_BYTES, 1) {
+		case .Retry:
+			buffer, ok = stream_tls_outgoing_grant(s, TLS_RECORD_BYTES)
+		case .Waiting:
+			t.outgoing_waits = true
+			return .Pending
+		case .Refused:
+		}
+	}
 
 	if !ok {
 		return mem.Allocator_Error.Out_Of_Memory
@@ -713,6 +747,12 @@ stream_tls_staging_take :: proc(user: rawptr) -> []u8 {
 	s := cast(^Stream)user
 	t := s._tls
 	assert(t.staging == nil, "a lazy Stream's staging is taken once per read")
+
+	if len(t.staging_reserve) >= s._config.staging_bytes {
+		t.staging, t.staging_class = t.staging_reserve[:s._config.staging_bytes], TLS_RECORD_BYTES
+		t.staging_reserved = true
+		return t.staging
+	}
 
 	// Paid for by the standing charge (tls_record_stand): no charge moves.
 	if buffer := tls_record_take_standing(t.records, TLS_RECORD_BYTES); buffer != nil {
@@ -760,7 +800,10 @@ stream_tls_staging_give :: proc(t: ^Stream_TLS, allocator: mem.Allocator) {
 	t.staging, t.staging_class = nil, 0
 	t.staged_at, t.staged_end = 0, 0
 
-	if t.staging_standing {
+	if t.staging_reserved {
+		// The connection's own: it stays.
+		t.staging_reserved = false
+	} else if t.staging_standing {
 		t.staging_standing = false
 		tls_record_give_standing(t.records, buffer, class)
 	} else if t.records.give != nil {
@@ -796,7 +839,10 @@ stream_tls_outgoing_give :: proc(t: ^Stream_TLS, allocator: mem.Allocator) {
 	crypto.zero_explicit(buffer, len(t.outgoing))
 	t.outgoing, t.outgoing_class = nil, 0
 
-	if t.records.give != nil {
+	if t.outgoing_reserved {
+		// The connection's own: it stays.
+		t.outgoing_reserved = false
+	} else if t.records.give != nil {
 		t.records.give(t.records.user, buffer, class)
 	} else {
 		mem.free_bytes(buffer[:class], allocator)
@@ -952,7 +998,10 @@ stream_wait_progress :: proc(
 			}
 		}
 
-		if write && (!t.write_started || t.write_done) && !stream_tls_sending(s) {
+		if write &&
+		   (!t.write_started || t.write_done) &&
+		   !stream_tls_sending(s) &&
+		   !t.outgoing_waits {
 			return {}, true
 		}
 	}
@@ -1904,6 +1953,13 @@ stream_pump :: proc(s: ^Stream) -> (Resume_Result, Error) {
 
 	if b.abandoned {
 		return .Done, s._error if s._error != nil else .Handle_Closed
+	}
+
+	if t := s._tls; t != nil && t.server != nil {
+		// An engine that stalled for a record runs its steps again: the
+		// pool's wake is what resumed the task, or another wake was, and
+		// the engine waits again if the pool is still empty.
+		tls_api.server_async_records_ready(t.server)
 	}
 
 	result := connection_drive(&b.executor)

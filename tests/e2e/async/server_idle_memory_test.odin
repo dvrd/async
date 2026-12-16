@@ -23,10 +23,11 @@ import tls "shared:async/tls"
 SIM_CONNECTIONS :: 1000
 // The servers' memory_limit. The gauge counts what the connections hold on
 // the heap, about 93 MB for SIM_CONNECTIONS idle HTTP/2 connections, past
-// the stop line of the suites' 64 MiB default; the HTTP/1.1 server adds its
-// prefaulted request pools, a quarter of the limit. Both stay under the 95%
-// shed line.
-SIM_MEMORY_LIMIT :: 256 * 1024 * 1024
+// the stop line of the suites' 64 MiB default, beside the prefaulted pools
+// (about two thirds of the limit). The connection share, a fifth of it,
+// holds SIM_CONNECTIONS TLS connection slots (about 72 KB each, with their
+// four reserve records). Both stay under the 95% shed line.
+SIM_MEMORY_LIMIT :: 512 * 1024 * 1024
 
 // What a block through the counting allocator (async.load_alloc) costs past
 // its own bytes: the header and the padding that aligns it.
@@ -193,6 +194,7 @@ sim_idle_bytes :: proc(t: ^testing.T, h2: bool, count: int) -> int {
 		protocols    = {protocol},
 		allocator    = h2m_allocator(m),
 		memory_limit = SIM_MEMORY_LIMIT,
+		max_connections = count,
 		http1        = {idle_timeout = 5 * time.Minute},
 		http2        = {idle_timeout = 5 * time.Minute},
 	}

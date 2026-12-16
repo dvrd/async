@@ -1208,6 +1208,13 @@ internal	Budget_Block_Pool_Stats.freed	field	int
 internal	Budget_Block_Pool_Stats.stolen	field	int
 internal	Budget_Block_Pool_Stats.spilled	field	int
 internal	Budget_Block_Pool_Stats.exhausted	field	int
+internal	Budget_Block_Waiter	alias	budget.Block_Waiter
+internal	Budget_Block_Waiter	target	struct
+internal	Budget_Block_Waiter.next	field	^Block_Waiter
+internal	Budget_Block_Waiter.wake	field	proc(user: rawptr) -> bool
+internal	Budget_Block_Waiter.user	field	rawptr
+internal	Budget_Block_Waiter.ticket	field	u64
+internal	Budget_Block_Waiter.queued	field	bool
 internal	Budget_Cost	alias	budget.Cost
 internal	Budget_Cost	target	struct
 internal	Budget_Cost.bytes	field	u64
@@ -2817,6 +2824,7 @@ internal	SERVER_REQUEST_SHARE_PERCENT	const	untyped integer
 internal	SERVER_SEND_BUFFER	const	untyped integer
 internal	SERVER_TLS_CONNECTION_BATCHES	const	untyped integer
 internal	SERVER_TLS_CONNECTION_RECORDS	const	untyped integer
+internal	SERVER_TLS_CONNECTION_RESERVE	const	untyped integer
 internal	SERVER_TLS_HTTP2_RECORDS	const	untyped integer
 internal	SERVER_TLS_SHARE_PERCENT	const	untyped integer
 internal	SERVER_WORKER_FIXED_BYTES	const	untyped integer
@@ -2995,9 +3003,14 @@ internal	Stream_TLS.staging	field	[]u8
 internal	Stream_TLS.staging_class	field	int
 internal	Stream_TLS.staging_lazy	field	bool
 internal	Stream_TLS.staging_standing	field	bool
+internal	Stream_TLS.staging_reserve	field	[]u8
+internal	Stream_TLS.staging_reserved	field	bool
+internal	Stream_TLS.outgoing_reserve	field	[]u8
+internal	Stream_TLS.outgoing_reserved	field	bool
 internal	Stream_TLS.direct_dry	field	bool
 internal	Stream_TLS.outgoing	field	[]u8
 internal	Stream_TLS.outgoing_class	field	int
+internal	Stream_TLS.outgoing_waits	field	bool
 internal	Stream_TLS.records	field	TLS_Records
 internal	Stream_TLS.staged_at	field	int
 internal	Stream_TLS.staged_end	field	int
@@ -3092,11 +3105,24 @@ internal	TLS_Record_Source.standing	field	int
 internal	TLS_Record_Source.uncharged	field	int
 internal	TLS_Record_Source.standing_held	field	int
 internal	TLS_Record_Source.worker	field	int
+internal	TLS_Record_Source.exhausted	field	bool
+internal	TLS_Record_Source.waiter	field	Budget_Block_Waiter
+internal	TLS_Record_Source.wait_pool	field	^budget.Block_Pool
+internal	TLS_Record_Source.runtime	field	^Runtime
+internal	TLS_Record_Source.task	field	^Task
+internal	TLS_Record_Source.ungauged	field	int
+internal	TLS_Record_Wait	alias	tls_api.Server_Async_Record_Wait
+internal	TLS_Record_Wait	target	enum u8
+internal	TLS_Record_Wait.Refused	member	-
+internal	TLS_Record_Wait.Retry	member	-
+internal	TLS_Record_Wait.Waiting	member	-
 internal	TLS_Records	alias	tls_api.Server_Async_Records
 internal	TLS_Records	target	struct
 internal	TLS_Records.take	field	proc(user: rawptr, size: int) -> [^]u8
 internal	TLS_Records.give	field	proc(user: rawptr, buffer: [^]u8, size: int)
+internal	TLS_Records.wait	field	proc(user: rawptr, size, count: int) -> Server_Async_Record_Wait
 internal	TLS_Records.user	field	rawptr
+internal	TLS_Records.reserve	field	[]u8
 internal	TLS_Server_Async_Conn	alias	tls_api.Server_Async_Conn
 internal	TLS_Server_Async_Conn	target	struct
 internal	TLS_Server_Async_Handshake_Operation	alias	tls_api.Server_Async_Handshake_Operation
@@ -4268,8 +4294,9 @@ internal	server_connection_resume	proc	proc(data: rawptr) -> Resume_Result
 internal	server_connection_serve	proc	proc(conn: ^Server_Connection) -> Resume_Result
 internal	server_connection_shed	proc	proc(conn: ^Server_Connection)
 internal	server_connection_shutdown	proc	proc(conn: ^Server_Connection)
-internal	server_connection_stride	proc	proc(protocols: bit_set[Protocol]) -> int
+internal	server_connection_stride	proc	proc(protocols: bit_set[Protocol], tls: bool) -> int
 internal	server_connection_take	proc	proc(s: ^Server) -> (^Server_Connection, budget.Error)
+internal	server_connection_tls_reserve	proc	proc(conn: ^Server_Connection, index: int, count := 1) -> []u8
 internal	server_date	proc	proc(dst: []u8) -> string
 internal	server_date_cache	var	HTTP_Date_Cache
 internal	server_date_clock	proc	proc "contextless" () -> time.Time
@@ -4297,6 +4324,7 @@ internal	server_load_admit	proc	proc(s: ^Server) -> bool
 internal	server_load_reached	proc	proc(used, limit: i64, percent: int) -> bool
 internal	server_memory	proc	proc(s: ^Server) -> Server_Memory
 internal	server_memory_begin	proc	proc(s: ^Server, workers: int) -> Error
+internal	server_memory_connections	proc	proc(limit: i64, needs: Server_Memory_Shape) -> int
 internal	server_memory_end	proc	proc(s: ^Server)
 internal	server_memory_enough_at	proc	proc(limit: i64, needs: Server_Memory_Shape) -> bool
 internal	server_memory_limit_allowed	proc	proc(limit: i64) -> bool
@@ -4399,6 +4427,7 @@ internal	task_state	target	proc(r: ^Runtime, task: ^Task) -> (Task_State, Error)
 internal	tls_cause	proc	proc(e: TLS_Error) -> Error
 internal	tls_record_charge	proc	proc(source: ^TLS_Record_Source, charged: int) -> bool
 internal	tls_record_charged	proc	proc(source: ^TLS_Record_Source) -> int
+internal	tls_record_gauge	proc	proc(source: ^TLS_Record_Source)
 internal	tls_record_give	proc	proc(user: rawptr, buffer: [^]u8, size: int)
 internal	tls_record_give_standing	proc	proc(records: TLS_Records, buffer: [^]u8, size: int)
 internal	tls_record_give_uncharged	proc	proc(records: TLS_Records, buffer: [^]u8, size: int)
@@ -4410,11 +4439,15 @@ internal	tls_record_shard	proc	proc(pool: ^TLS_Record_Pool, worker, size: int) -
 internal	tls_record_shelve	proc	proc(source: ^TLS_Record_Source, buffer: [^]u8, size: int)
 internal	tls_record_source	proc	proc(records: TLS_Records) -> ^TLS_Record_Source
 internal	tls_record_source_init	proc	proc(source: ^TLS_Record_Source, pool: ^TLS_Record_Pool, allocator: mem.Allocator) -> tls_api.Server_Async_Records
+internal	tls_record_source_waits	proc	proc(source: ^TLS_Record_Source, records: ^tls_api.Server_Async_Records, runtime: ^Runtime, task: ^Task, reserve: []u8)
+internal	tls_record_source_wake	proc	proc(user: rawptr) -> bool
 internal	tls_record_stand	proc	proc(records: TLS_Records, bytes: int) -> bool
 internal	tls_record_take	proc	proc(user: rawptr, size: int) -> [^]u8
 internal	tls_record_take_standing	proc	proc(records: TLS_Records, size: int) -> [^]u8
 internal	tls_record_take_uncharged	proc	proc(records: TLS_Records, size: int) -> [^]u8
 internal	tls_record_unstand	proc	proc(records: TLS_Records)
+internal	tls_record_wait	proc	proc(user: rawptr, size, count: int) -> TLS_Record_Wait
+internal	tls_record_wait_end	proc	proc(source: ^TLS_Record_Source)
 internal	unregister	alias	rt.unregister
 internal	unregister	target	proc(r: ^Runtime, task: ^Task) -> Error
 internal	wait_datagram	alias	rt.wait_datagram

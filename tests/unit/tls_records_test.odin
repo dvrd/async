@@ -225,3 +225,73 @@ tls_record_standing_charge_covers_a_take_under_a_full_scope :: proc(t: ^testing.
 	testing.expect_value(t, used.used.bytes, u64(TLS_RECORD_BYTES))
 	testing.expect(t, source.lease == {}, "the lease released")
 }
+
+// Under a managed scope a held buffer is charged to the scope and left out
+// of the gauge, which counts the pools' region whole: memory_limit sees each
+// octet once, as for h1.buffer. Unmanaged, the gauge alone counts it.
+@(test)
+tls_record_charged_bytes_leave_the_gauge :: proc(t: ^testing.T) {
+	scope, created := budget.create_root({ bytes = 4 * TLS_RECORD_BYTES })
+	testing.expect_value(t, created, budget.Scope_Error.None)
+	defer budget.release_scope(&scope)
+	binding, bound := budget.create(scope)
+	testing.expect_value(t, bound, nil)
+	defer budget.binding_release(&binding)
+	gauge: Load_Gauge
+	pool: TLS_Record_Pool
+	region := tls_records_test_pool(t, &pool, &gauge, 4, 2)
+	defer pool_region_free(region)
+	defer tls_record_pool_destroy(&pool)
+	saved := rt._worker_number
+	rt._worker_number = 1
+	defer rt._worker_number = saved
+	whole := i64(len(region))
+
+	source: TLS_Record_Source
+	records := tls_record_source_init(&source, &pool, budget.allocator(binding))
+	buffer := records.take(records.user, TLS_RECORD_BYTES)
+	testing.expect(t, buffer != nil, "taken")
+	testing.expect_value(t, load_gauge_bytes(&gauge), whole - TLS_RECORD_BYTES)
+	ingress := tls_record_take_uncharged(records, TLS_RECORD_BYTES)
+	testing.expect_value(t, load_gauge_bytes(&gauge), whole - TLS_RECORD_BYTES)
+	tls_record_give_uncharged(records, ingress, TLS_RECORD_BYTES)
+	records.give(records.user, buffer, TLS_RECORD_BYTES)
+	testing.expect_value(t, load_gauge_bytes(&gauge), whole)
+
+	plain: TLS_Record_Source
+	unmanaged := tls_record_source_init(&plain, &pool, context.allocator)
+	held := unmanaged.take(unmanaged.user, TLS_RECORD_BYTES)
+	testing.expect_value(t, load_gauge_bytes(&gauge), whole)
+	unmanaged.give(unmanaged.user, held, TLS_RECORD_BYTES)
+}
+
+// A take that found the pool empty may wait: .Refused for a source that
+// cannot wake its task, or after a scope's refusal; .Retry when a buffer
+// came back since.
+@(test)
+tls_record_wait_waits_only_for_an_empty_pool :: proc(t: ^testing.T) {
+	gauge: Load_Gauge
+	pool: TLS_Record_Pool
+	region := tls_records_test_pool(t, &pool, &gauge, 2, 1)
+	defer pool_region_free(region)
+	defer tls_record_pool_destroy(&pool)
+	saved := rt._worker_number
+	rt._worker_number = 1
+	defer rt._worker_number = saved
+	source: TLS_Record_Source
+	records := tls_record_source_init(&source, &pool, context.allocator)
+	first := records.take(records.user, TLS_RECORD_BYTES)
+	second := records.take(records.user, TLS_RECORD_BYTES)
+	testing.expect(t, first != nil && second != nil, "both records")
+	testing.expect(t, records.take(records.user, TLS_RECORD_BYTES) == nil, "none left")
+	testing.expect(t, source.exhausted, "the pool was empty")
+	testing.expect_value(t, records.wait(records.user, TLS_RECORD_BYTES, 1), TLS_Record_Wait.Refused)
+	source.task = cast(^Task)uintptr(1)
+	records.give(records.user, first, TLS_RECORD_BYTES)
+	testing.expect_value(t, records.wait(records.user, TLS_RECORD_BYTES, 1), TLS_Record_Wait.Retry)
+	again := records.take(records.user, TLS_RECORD_BYTES)
+	testing.expect(t, again == first, "taken again")
+	testing.expect(t, source.wait_pool == nil, "the wait ended with the take")
+	records.give(records.user, again, TLS_RECORD_BYTES)
+	records.give(records.user, second, TLS_RECORD_BYTES)
+}

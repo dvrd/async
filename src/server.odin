@@ -110,7 +110,9 @@ Server_Config :: struct {
 	// TCP connections served at once, each a slot reserved at server_begin
 	// (server.connection): with every slot held the server stops accepting,
 	// and newcomers wait in the listen queue until a connection retires.
-	// Zero is the runtime's task capacity.
+	// Zero is the runtime's task capacity, or fewer when memory_limit's
+	// connection share holds fewer; an explicit count the share cannot hold
+	// is .Invalid_Config.
 	max_connections:   int,
 	// TCP connections served at once from one peer address, the whole IPv4
 	// or IPv6 address as the HTTP/3 listener's max_connections_per_address
@@ -583,6 +585,17 @@ server_begin :: proc(
 	if s._config.memory_limit <= 0 {
 		s^ = {}
 		return General_Error.Invalid_Config
+	}
+
+	if config.max_connections == 0 {
+		// No explicit count: as many as the limit's connection share holds,
+		// at most the task capacity (plan 148). An explicit one the share
+		// cannot hold is refused below.
+		needs := server_memory_shape(settings, workers)
+		fit := server_memory_connections(s._config.memory_limit, needs)
+		settings.max_connections = min(settings.max_connections, fit)
+		s._config.max_connections = settings.max_connections
+		s._max = settings.max_connections
 	}
 
 	s._plan = server_memory_plan(s._config.memory_limit, server_memory_shape(settings, workers))
@@ -2764,6 +2777,17 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 						&s._records,
 						conn._load.backing,
 					)
+					tls_record_source_waits(
+						&conn._records,
+						&records,
+						s._runtime,
+						&conn.task,
+						server_connection_tls_reserve(
+							conn,
+							0,
+							tls_api.SERVER_ASYNC_RESERVE_RECORDS,
+						),
+					)
 				}
 
 				if error := accept_tls_begin_records(
@@ -2778,6 +2802,9 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 					conn.phase = .Finished
 					return .Done
 				}
+
+				conn.stream._tls.staging_reserve = server_connection_tls_reserve(conn, 2)
+				conn.stream._tls.outgoing_reserve = server_connection_tls_reserve(conn, 3)
 
 				conn.phase = .Handshake
 				continue
@@ -3063,6 +3090,7 @@ server_connection_done :: proc(data: rawptr) {
 	}
 
 	stream_destroy(&conn.stream)
+	tls_record_wait_end(&conn._records)
 	signal := conn.signal
 	server_handshake_release(conn)
 

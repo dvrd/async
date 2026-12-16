@@ -173,10 +173,38 @@ Server_Async_Try_Read_Result :: enum {
 // would; give takes one back with the size it was taken with. The connection
 // zeroes what may hold plaintext before it gives a buffer back. Both are set,
 // or neither.
+//
+// wait, when set, is asked after take refused: .Waiting when the source's
+// pool was empty and it queued the connection until count buffers of size
+// are free (plan 148, 4.4: backpressure); the connection then stalls,
+// reading nothing more, until server_async_records_ready after the
+// source's wake. .Retry: a buffer came back meanwhile, take again.
+// .Refused: a refusal no wait helps (a scope's), which fails the
+// connection as before.
+//
+// reserve, when set, is SERVER_ASYNC_RESERVE_RECORDS records the connection
+// owns: the first for its sends (a record to seal: an alert, close_notify,
+// a handshake flight, application data a record at a time), the second
+// for the plaintext of the record it reads. They are used before take, so
+// the only record a connection waits for is the wire of the next record it
+// reads, and then it holds none: no connection waits while holding one,
+// and a connection can always send, so always fail cleanly. A batch still
+// comes from take, and falls back to a record when it is refused.
 Server_Async_Records :: struct {
-	take: proc(user: rawptr, size: int) -> [^]u8,
-	give: proc(user: rawptr, buffer: [^]u8, size: int),
-	user: rawptr,
+	take:    proc(user: rawptr, size: int) -> [^]u8,
+	give:    proc(user: rawptr, buffer: [^]u8, size: int),
+	wait:    proc(user: rawptr, size, count: int) -> Server_Async_Record_Wait,
+	user:    rawptr,
+	reserve: []u8,
+}
+
+// The records of Server_Async_Records.reserve: sends, then plaintext.
+SERVER_ASYNC_RESERVE_RECORDS :: 2
+
+Server_Async_Record_Wait :: enum u8 {
+	Refused,
+	Retry,
+	Waiting,
 }
 
 Server_Async_Handshake_Operation :: struct {
@@ -272,6 +300,12 @@ Server_Async_Conn :: struct {
 	_rx_dry:                                                            bool,
 	_rx_error:                                                          net.Network_Error,
 	_rx_wire, _rx_plain, _tx_wire, _key_grant:                          []u8,
+	// The records source refused the last take (Server_Async_Records.take);
+	// the connection waits for its wake (Server_Async_Records.wait) and
+	// reads nothing until server_async_records_ready; _tx_wire and
+	// _rx_plain are the connection's reserve records
+	// (Server_Async_Records.reserve).
+	_source_refused, _records_stalled, _tx_reserved, _plain_reserved: bool,
 	// The octets of _rx_plain a record was opened into since it was taken:
 	// what may hold plaintext when it is given back.
 	_plain_dirty:                                                       int,
@@ -671,15 +705,82 @@ server_async_record_class :: proc(size: int) -> int {
 	return SERVER_ASYNC_BATCH_BYTES
 }
 
-// Takes a record buffer of size octets into slot, unless slot holds one, or
-// fails the connection as a failed allocation does (server_async_record_try).
+// Takes a record buffer of size octets into slot, unless slot holds one
+// (server_async_record_try). When the source's pool was empty, the
+// connection stalls until a buffer comes back
+// (server_async_records_stalled: false, the connection untouched, the
+// caller returns and the step runs again after the wake). Any other
+// refusal fails the connection as a failed allocation does.
 server_async_record_take :: proc(s: ^Server_Async_Conn, slot: ^[]u8, size: int) -> bool {
-	if !server_async_record_try(s, slot, size) {
-		server_async_fail(s, net.Connection_Error.Protocol_Failed, .Limit_Exceeded)
+	records := s._config.records
+
+	for _ in 0 ..< 2 {
+		if server_async_record_try(s, slot, size) {
+			return true
+		}
+
+		if !s._source_refused || records.wait == nil {
+			break
+		}
+
+		switch records.wait(records.user, server_async_record_class(size), 1) {
+		case .Retry:
+			continue
+		case .Waiting:
+			s._records_stalled = true
+			return false
+		case .Refused:
+		}
+
+		break
+	}
+
+	server_async_fail(s, net.Connection_Error.Protocol_Failed, .Limit_Exceeded)
+	return false
+}
+
+// slot as its reserve record (Server_Async_Records.reserve), when slot is
+// _tx_wire or _rx_plain, the connection has one, and size fits a record.
+server_async_record_reserve :: proc(s: ^Server_Async_Conn, slot: ^[]u8, size: int) -> bool {
+	reserve := s._config.records.reserve
+
+	if len(reserve) < SERVER_ASYNC_RESERVE_RECORDS * SERVER_ASYNC_RECORD_BYTES {
+		return false
+	}
+
+	if size > SERVER_ASYNC_RECORD_BYTES {
+		return false
+	}
+
+	assert(len(slot^) == 0)
+	switch slot {
+	case &s._tx_wire:
+		s._tx_wire = reserve[:size]
+		s._tx_reserved = true
+	case &s._rx_plain:
+		s._rx_plain = reserve[SERVER_ASYNC_RECORD_BYTES:][:size]
+		s._plain_reserved = true
+	case:
 		return false
 	}
 
 	return true
+}
+
+// Whether the connection stalls for a record (server_async_record_take).
+server_async_records_stalled :: proc(s: ^Server_Async_Conn) -> bool {
+	return s._records_stalled
+}
+
+// The records source woke the connection: a buffer came back. A stalled
+// connection runs its steps again. On the connection's task.
+server_async_records_ready :: proc(s: ^Server_Async_Conn) {
+	if !server_async_valid(s) || !s._records_stalled {
+		return
+	}
+
+	s._records_stalled = false
+	server_async_queue(s)
 }
 
 // Takes a record buffer of size octets into slot, unless slot holds one:
@@ -693,8 +794,13 @@ server_async_record_try :: proc(s: ^Server_Async_Conn, slot: ^[]u8, size: int) -
 		return true
 	}
 
+	s._source_refused = false
 	class := server_async_record_class(size)
 	records := s._config.records
+
+	if server_async_record_reserve(s, slot, size) {
+		return true
+	}
 
 	if records.take == nil {
 		grant, e := server_async_allocator(s, .Alloc, class, 1, nil, 0)
@@ -716,6 +822,7 @@ server_async_record_try :: proc(s: ^Server_Async_Conn, slot: ^[]u8, size: int) -
 	buffer := records.take(records.user, class)
 
 	if buffer == nil {
+		s._source_refused = true
 		return false
 	}
 
@@ -735,6 +842,21 @@ server_async_record_give :: proc(s: ^Server_Async_Conn, slot: ^[]u8, dirty: int)
 
 	class := server_async_record_class(len(slot^))
 	records := s._config.records
+
+	reserved := slot == &s._tx_wire && s._tx_reserved || slot == &s._rx_plain && s._plain_reserved
+
+	if reserved {
+		// A reserve record stays the connection's: only what it held is
+		// zeroed.
+		if dirty > 0 {
+			crypto.zero_explicit(raw_data(slot^), min(dirty, SERVER_ASYNC_RECORD_BYTES))
+		}
+
+		slot^ = nil
+		if slot == &s._tx_wire do s._tx_reserved = false
+		if slot == &s._rx_plain do s._plain_reserved = false
+		return
+	}
 
 	if records.give == nil {
 		slot^ = raw_data(slot^)[:class]
@@ -1427,6 +1549,8 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 				// Records that fail under the handshake key are 0-RTT data;
 				// the first one that decrypts starts the client's flight.
 				if !server_async_record_take(s, &s._rx_plain, MAX_CIPHERTEXT_SIZE) {
+					// A stall reads this record again after the wake.
+					if s._records_stalled do s._handshake_records -= 1
 					return
 				}
 
@@ -1456,6 +1580,7 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 				k, b, ok := server_async_open(s)
 
 				if !ok {
+					if s._records_stalled do s._handshake_records -= 1
 					return
 				}
 
@@ -1653,6 +1778,8 @@ server_async_frame :: proc(s: ^Server_Async_Conn) -> (ready: bool, framed: bool)
 			}
 		}
 
+		// The only record a connection waits for: it holds none of the
+		// read meanwhile (the plaintext's is its reserve).
 		if !server_async_record_take(s, &s._rx_wire, SERVER_ASYNC_RECORD_BYTES) {
 			return false, false
 		}
@@ -2231,6 +2358,30 @@ server_async_read_buffer_ready :: proc(s: ^Server_Async_Conn) -> bool {
 	return len(s._read_buffer) > 0
 }
 
+// A read buffer refused because the records source's pool was empty: the
+// connection stalls for the next record (server_async_records_ready), or
+// queues itself again when one came back meanwhile. False for any other
+// refusal.
+server_async_read_buffer_wait :: proc(s: ^Server_Async_Conn) -> bool {
+	records := s._config.records
+
+	if records.wait == nil {
+		return false
+	}
+
+	switch records.wait(records.user, SERVER_ASYNC_RECORD_BYTES, 1) {
+	case .Retry:
+		server_async_queue(s)
+		return true
+	case .Waiting:
+		s._records_stalled = true
+		return true
+	case .Refused:
+	}
+
+	return false
+}
+
 // Stops taking read buffers (Server_Async_Read_Buffer): from here on a read
 // submitted without a buffer completes at once, with nothing, as with no
 // read_buffer. For a connection handed to code that brings its own buffers.
@@ -2473,6 +2624,11 @@ server_async_read_direct :: proc(
 
 		ready, framed := server_async_frame(s)
 
+		if !framed && s._records_stalled {
+			// No record buffer: the asynchronous path waits for one.
+			return 0, .Fallback, nil
+		}
+
 		if !framed {
 			return 0, .Failed, s._failure
 		}
@@ -2503,6 +2659,10 @@ server_async_read_direct :: proc(
 
 		delivered, ok := server_async_record_process(s, dst)
 		s._stats.direct_reads += 1
+
+		if !ok && s._records_stalled {
+			return 0, .Fallback, nil
+		}
 
 		if !ok {
 			return 0, .Failed, s._failure
@@ -2694,7 +2854,10 @@ server_async_application_drive :: proc(s: ^Server_Async_Conn) {
 		if len(s._read_buffer) == 0 && !server_async_read_waits(s) {
 			server_async_emit(s, .Read, {})
 		} else if s._plain_at < s._plain_size && !server_async_read_buffer_ready(s) {
-			server_async_fail(s, net.Connection_Error.Protocol_Failed, .Limit_Exceeded)
+			if !server_async_read_buffer_wait(s) {
+				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Limit_Exceeded)
+			}
+
 			return
 		} else if s._plain_at < s._plain_size {
 			count := s._read_op.result.count
