@@ -1939,9 +1939,29 @@ h2_peer_settings_closed_send_window :: proc(t: ^testing.T) {
 	assert(connection_destroy(&c) == nil)
 }
 
-// The map lists its closed streams in id order, whatever order they closed
-// in, through a reserve that moves its storage, and drops a stream from the
-// list when it is reaped; stream_map_closed_after walks that list.
+// The closed stream with the lowest id above cursor, as lifecycle_next finds
+// any stream: a walk of the index from there.
+stream_map_closed_after :: proc(registry: ^Stream_Map, cursor: u32) -> (Stream_Handle, bool) {
+	if cursor == max(u32) {
+		return {}, false
+	}
+
+	position, _ := stream_map_index(registry, cursor + 1)
+
+	for index in registry._index[position:registry._occupied] {
+		slot := registry._slots[index]
+
+		if slot.info.state == .Closed {
+			return { registry._owner_id, index, slot.generation, slot.info.id }, true
+		}
+	}
+
+	return {}, false
+}
+
+// The map finds its closed streams in id order, whatever order they closed
+// in, through a reserve that moves its storage, and no longer once one is
+// reaped; it counts them (_closed_count).
 @(test)
 h2_stream_map_lists_its_closed_streams :: proc(t: ^testing.T) {
 	registry: Stream_Map

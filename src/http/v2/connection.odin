@@ -2241,29 +2241,6 @@ stream_map_slot_usable :: proc(registry: ^Stream_Map) -> bool {
 	return false
 }
 
-// Sorted occupied-slot index: lookups depend on live/retained records rather
-// than reserved capacity. Insert/remove shifts only occupied entries; free-slot
-// admission is a stack. No per-stream allocation or ever-growing tombstone map.
-// The closed stream with the lowest id above cursor, as lifecycle_next finds
-// any stream: a walk of the index from there, for tests and diagnostics.
-stream_map_closed_after :: proc(registry: ^Stream_Map, cursor: u32) -> (Stream_Handle, bool) {
-	if cursor == max(u32) {
-		return {}, false
-	}
-
-	position, _ := stream_map_index(registry, cursor + 1)
-
-	for index in registry._index[position:registry._occupied] {
-		slot := registry._slots[index]
-
-		if slot.info.state == .Closed {
-			return { registry._owner_id, index, slot.generation, slot.info.id }, true
-		}
-	}
-
-	return {}, false
-}
-
 // Where id is, or would go, in the sweep's list (_sweep).
 stream_map_sweep_position :: proc(registry: ^Stream_Map, id: u32) -> (int, bool) {
 	low, high := 0, registry._sweep_count
@@ -2301,8 +2278,8 @@ stream_map_sweep_remove :: proc(registry: ^Stream_Map, id: u32) {
 	registry._sweep_count -= 1
 }
 
-// The closed stream the sweep still visits with the lowest id above cursor:
-// stream_map_closed_after over the streams not settled.
+// The stream on the sweep's list with the lowest id above cursor, as
+// lifecycle_next finds any stream.
 stream_map_sweep_after :: proc(registry: ^Stream_Map, cursor: u32) -> (Stream_Handle, bool) {
 	if cursor == max(u32) {
 		return {}, false
@@ -2368,6 +2345,9 @@ stream_map_sweep_join :: proc(registry: ^Stream_Map, handle: Stream_Handle) {
 	stream_map_sweep_insert(registry, handle.slot)
 }
 
+// Sorted occupied-slot index: lookups depend on live/retained records rather
+// than reserved capacity. Insert/remove shifts only occupied entries; free-slot
+// admission is a stack. No per-stream allocation or ever-growing tombstone map.
 stream_map_index :: proc(registry: ^Stream_Map, id: u32) -> (int, bool) {
 	low, high := 0, registry._occupied
 

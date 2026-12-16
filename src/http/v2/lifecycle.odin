@@ -1047,19 +1047,9 @@ lifecycle_retire_closed :: proc(s: ^Connection_State) -> u32 {
 
 	// The sweep's own guards: it takes no step during a SETTINGS
 	// transaction (the fresh list waits for the next call), and an aborted
-	// connection's streams are lifecycle_abort_stream's.
-	if control_settings_active(s) {
-		return 0
-	}
-
-	if s._lifecycle.aborted {
-		for handle in registry._fresh[:registry._fresh_count] {
-			if slot := stream_map_slot(registry, handle); slot != nil && slot.place == .Fresh {
-				stream_map_sweep_join(registry, handle)
-			}
-		}
-
-		registry._fresh_count = 0
+	// connection's streams are lifecycle_abort_stream's, which visits every
+	// stream whatever its place: a fresh one stays fresh until its reap.
+	if control_settings_active(s) || s._lifecycle.aborted {
 		return 0
 	}
 

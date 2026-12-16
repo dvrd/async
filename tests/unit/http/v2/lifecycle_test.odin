@@ -2606,6 +2606,101 @@ h2_inline_retirement_visits_each_stream_once :: proc(t: ^testing.T) {
 	_ = connection_destroy(&c)
 }
 
+// Server streams that received a GET and answered it with a HEADERS that
+// ends them (a 204), which closes each when it is queued, its frame written:
+// none is retired before the next call that retires.
+test_fresh_streams :: proc(t: ^testing.T, c: ^Connection, capture: ^Test_Receive_Capture, count: int) {
+	wire: Test_Receive_Wire
+	test_receive_preface(&wire, .Server)
+	test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
+	for i in 0 ..< count {
+		test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, u32(2 * i + 1), []u8{0x82, 0x87, 0x84, 0x01, 1, 'h'})
+	}
+	consumed, fed := crossing_feed(c, capture, wire.bytes[:wire.n], 400)
+	testing.expect(t, consumed == wire.n && fed.error == nil)
+	response := [1]hpack.Field{{name = ":status", value = "204"}}
+	for i in 0 ..< count {
+		handle, found := stream_map_find(&c._state._streams, u32(2 * i + 1))
+		assert(found)
+		testing.expect_value(t, connection_send_headers(c, handle, response[:], true), nil)
+		// Writing the frame takes no lifecycle step: the stream stays fresh.
+		capture.output_n = 0
+		_ = test_receive_output(c, capture)
+	}
+}
+
+// The places of a connection's streams, counted.
+test_places :: proc(c: ^Connection) -> [Stream_Place]int {
+	registry := &c._state._streams
+	places: [Stream_Place]int
+	for index in registry._index[:registry._occupied] {
+		places[registry._slots[index].place] += 1
+	}
+	return places
+}
+
+// More clean streams close at once than the disposal takes in one call: the
+// call retires what fits and leaves the rest fresh, and the next lifecycle
+// retires them. The test build's check (lifecycle_check_settled) runs at the
+// end of every call.
+@(test)
+h2_inline_retirement_leaves_what_the_disposal_cannot_take_fresh :: proc(t: ^testing.T) {
+	COUNT :: 96
+	c: Connection
+	config := crossing_config(.Server)
+	limits := config.limits.?
+	limits.streams, limits.events = COUNT, 2 * COUNT
+	limits.header_fields, limits.header_list_bytes = 8, 4096
+	config.limits = limits
+	config.initial_stream_capacity = COUNT
+	assert(connection_init(&c, config, {}, rt.heap_allocator()) == nil)
+	capture: Test_Receive_Capture
+	test_fresh_streams(t, &c, &capture, COUNT)
+	testing.expect_value(t, test_places(&c)[.Fresh], COUNT)
+	assert(connection_flush(&c, 64).error == nil)
+	first := test_places(&c)
+	testing.expectf(t, first[.Fresh] > 0 && first[.Fresh] < COUNT, "%d of %d stay fresh", first[.Fresh], COUNT)
+	testing.expect_value(t, first[.Parked] + first[.Settled], COUNT - first[.Fresh])
+	testing.expect_value(t, first[.Sweep], 0)
+	life := connection_lifecycle(&c, 64)
+	assert(life.error == nil)
+	testing.expect_value(t, test_places(&c)[.Fresh], 0)
+	testing.expect_value(t, test_places(&c)[.Sweep], 0)
+	test_drain_lifecycle(&c, &capture, false)
+	for i in 0 ..< COUNT {
+		handle, found := stream_map_find(&c._state._streams, u32(2 * i + 1))
+		assert(found)
+		testing.expect_value(t, connection_reap(&c, handle), nil)
+	}
+	testing.expect_value(t, c._state._streams._closed_count, 0)
+	_ = connection_destroy(&c)
+}
+
+// An abort leaves a fresh stream fresh: inline retirement takes no step on
+// an aborted connection, the abort's sweep visits it with every other
+// stream, the abort finishes, and the stream reaps.
+@(test)
+h2_an_abort_ends_a_fresh_stream :: proc(t: ^testing.T) {
+	c: Connection
+	assert(connection_init(&c, crossing_config(.Server), {}, rt.heap_allocator()) == nil)
+	capture: Test_Receive_Capture
+	test_fresh_streams(t, &c, &capture, 2)
+	s := c._state
+	testing.expect_value(t, test_places(&c)[.Fresh], 2)
+	testing.expect_value(t, connection_abort(&c), nil)
+	testing.expect_value(t, lifecycle_retire_closed(s), u32(0))
+	test_drain_lifecycle(&c, &capture, false)
+	testing.expect(t, s._lifecycle.abort_done, "the abort finished")
+	testing.expect_value(t, test_places(&c)[.Fresh], 2)
+	for id in ([]u32{1, 3}) {
+		handle, found := stream_map_find(&s._streams, id)
+		assert(found)
+		testing.expect_value(t, connection_reap(&c, handle), nil)
+	}
+	testing.expect_value(t, s._streams._closed_count, 0)
+	_ = connection_destroy(&c)
+}
+
 // A server connection that received GETs on ids (with END_STREAM) and
 // answered each with HEADERS and a last DATA. written: the flushes' frames
 // are taken from the output, so each stream retires and settles; otherwise
