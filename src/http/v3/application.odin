@@ -26,6 +26,7 @@ Server_Request :: struct {
 	connection:                u64,
 	response_min_rate:         int,
 	release_reason:            Release_Reason,
+	hold:                      ^Held_Block,
 }
 
 Release_Reason :: enum u8 {

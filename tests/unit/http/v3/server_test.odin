@@ -1850,3 +1850,49 @@ h3_slot_claim_takes_the_lowest_free_slot_by_the_pages_bits :: proc(t: ^testing.T
 		}
 	}
 }
+
+@(test)
+h3_held_request_block_outlives_its_slot :: proc(t: ^testing.T) {
+	pool := request_test_pool(1)
+	defer request_test_pool_destroy(&pool)
+	s := new(Live)
+	defer free(s)
+	defer live_slots_free(s)
+	s.config = listener_config_default()
+	s.config.request_pool = &pool.pool
+
+	slot := live_in_stream(s, 0)
+	assert(live_slot_buffer(s, slot))
+	request_block_write(slot)
+	block := slot.block
+	storage := slot.request_storage
+	hold: Held_Block
+	held_block_take(&hold, &slot.request)
+	live_slot_free(s, slot)
+	live_slot_clear(s, slot)
+	testing.expect(t, hold.request == nil && hold.block == block, "the block went to its holder")
+	testing.expect_value(t, budget.block_pool_out(&pool.pool), 1)
+	testing.expect_value(t, storage[0], u8(0xb6))
+	testing.expect_value(t, storage[63], u8(0xb6))
+	held_block_give(&hold)
+	testing.expect_value(t, budget.block_pool_out(&pool.pool), 0)
+	testing.expect(t, hold == Held_Block{}, "the hold is over")
+
+	next := live_in_stream(s, 4)
+	assert(live_slot_buffer(s, next))
+	testing.expect(t, next.block == block, "the one block, reused")
+	testing.expect(t, mem.check_zero(next.buf[:REQUEST_TEST_OCTETS]), "the stream's octets wiped")
+	testing.expect(t, mem.check_zero(next.request_storage[:64]), "the head's octets wiped")
+	testing.expect(t, mem.check_zero(next.response_wire[:64]), "the response's octets wiped")
+	testing.expect_value(t, next.request_fields[0], Field{})
+	testing.expect_value(t, next.request_fields[1], Field{})
+	request_block_write(next)
+
+	held_block_take(&hold, &next.request)
+	held_block_give(&hold)
+	testing.expect(t, next.request.hold == nil, "the slot no longer names the hold")
+	testing.expect_value(t, budget.block_pool_out(&pool.pool), 1)
+	live_slot_free(s, next)
+	live_slot_clear(s, next)
+	testing.expect_value(t, budget.block_pool_out(&pool.pool), 0)
+}

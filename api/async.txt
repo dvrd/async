@@ -2384,6 +2384,17 @@ internal	H3_Field.value	field	string
 internal	H3_Field.never_indexed	field	bool
 internal	H3_HANDLER_YIELDS	const	untyped integer
 internal	H3_Handler	type	#type proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result
+internal	H3_Held_Block	alias	http3_api.Held_Block
+internal	H3_Held_Block	target	struct
+internal	H3_Held_Block.request	field	^Server_Request
+internal	H3_Held_Block.block	field	[^]u8
+internal	H3_Held_Block.layout	field	Request_Block_Layout
+internal	H3_Held_Block.pool	field	^budget.Block_Pool
+internal	H3_Held_Block.allocator	field	mem.Allocator
+internal	H3_Held_Block.buf_used	field	int
+internal	H3_Held_Block.fields_used	field	int
+internal	H3_Held_Block.storage_used	field	int
+internal	H3_Held_Block.wire_used	field	int
 internal	H3_Idle_Config.timeout	field	time.Duration
 internal	H3_Idle_Config.disable	field	bool
 internal	H3_Keeper	struct	struct
@@ -2463,6 +2474,7 @@ internal	H3_Record.generation	field	u64
 internal	H3_Record.request	field	H3_Request
 internal	H3_Record.capsule	field	^http3.Server_Request
 internal	H3_Record.connect	field	^http3.Connect_Stream
+internal	H3_Record.held	field	http3.Held_Block
 internal	H3_Record.storage	field	[]u8
 internal	H3_Record.headers	field	[]http.Header
 internal	H3_Record.trailers	field	[]http.Header
@@ -2599,6 +2611,7 @@ internal	H3_Server_Request.user_data	field	rawptr
 internal	H3_Server_Request.connection	field	u64
 internal	H3_Server_Request.response_min_rate	field	int
 internal	H3_Server_Request.release_reason	field	Release_Reason
+internal	H3_Server_Request.hold	field	^Held_Block
 internal	H3_Server_Response	alias	http3_api.Server_Response
 internal	H3_Server_Response	target	struct
 internal	H3_Server_Response.response_timeout	field	time.Duration
@@ -4113,6 +4126,7 @@ internal	h3_listener_count	proc	proc(settings: H3_Server_Config, runtime: ^Runti
 internal	h3_on_early	proc	proc(data: rawptr, r: ^http3.Server_Request) -> bool
 internal	h3_on_release	proc	proc(user: rawptr, r: ^http3.Server_Request)
 internal	h3_on_request	proc	proc(user: rawptr, r: ^http3.Server_Request, response: ^http3.Server_Response) -> http3.Response_Status
+internal	h3_only_cookie	proc	proc(fields: []http3.Field) -> string
 internal	h3_pool_config_resolve	proc	proc(config: H3_Pool_Config) -> (H3_Pool_Config, bool)
 internal	h3_pool_unlock	proc	proc(p: ^H3_Pool)
 internal	h3_record_arena_free	proc	proc(rec: ^H3_Record)

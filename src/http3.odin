@@ -1300,6 +1300,7 @@ H3_Record :: struct {
 	request:             H3_Request,
 	capsule:             ^http3.Server_Request,
 	connect:             ^http3.Connect_Stream,
+	held:                http3.Held_Block,
 	storage:             []u8,
 	headers:             []http.Header,
 	trailers:            []http.Header,
@@ -1614,13 +1615,11 @@ h3_record_open :: proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record {
 
 	allocator := budget.arena_allocator(&rec._arena)
 
-	bytes := len(r.method) + len(r.target) + len(r.authority) + len(r.scheme) + len(r.protocol)
 	count := 0
 
 	for field in r.headers {
 		if field.name != "cookie" {
 			count += 1
-			bytes += len(field.name) + len(field.value)
 		}
 	}
 
@@ -1628,8 +1627,9 @@ h3_record_open :: proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record {
 
 	if cookies > 0 {
 		count += 1
-		bytes += len("cookie") + joined
 	}
+
+	bytes := joined if cookies > 1 else 0
 
 	for field in r.trailers {
 		bytes += len(field.name) + len(field.value)
@@ -1666,11 +1666,11 @@ h3_record_open :: proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record {
 	rec.storage, rec.headers, rec.trailers = storage, headers, trailers
 	rec.request = {
 		id             = { rec, rec.generation },
-		method         = clone(storage, &at, r.method),
-		path           = clone(storage, &at, r.target),
-		authority      = clone(storage, &at, r.authority),
-		scheme         = clone(storage, &at, r.scheme),
-		protocol       = clone(storage, &at, r.protocol),
+		method         = r.method,
+		path           = r.target,
+		authority      = r.authority,
+		scheme         = r.scheme,
+		protocol       = r.protocol,
 		content_length = -1,
 		peer           = r.peer,
 		peer_identity  = r.peer_identity,
@@ -1685,18 +1685,22 @@ h3_record_open :: proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record {
 		if field.name == "cookie" {
 			if !cookie && cookies > 0 {
 				cookie = true
-				headers[index] = {
-					clone(storage, &at, field.name),
-					request_cookies_join(storage, &at, r.headers),
+				value := field.value
+
+				if cookies > 1 {
+					value = request_cookies_join(storage, &at, r.headers)
+				} else if len(value) == 0 {
+					value = h3_only_cookie(r.headers)
 				}
 
+				headers[index] = { field.name, value }
 				index += 1
 			}
 
 			continue
 		}
 
-		headers[index] = { clone(storage, &at, field.name), clone(storage, &at, field.value) }
+		headers[index] = { field.name, field.value }
 		index += 1
 		if field.name == "content-length" {
 			if value, ok := strconv.parse_i64_of_base(field.value, 10); ok && value >= 0 {
@@ -1720,7 +1724,18 @@ h3_record_open :: proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record {
 		return nil
 	}
 
+	http3.held_block_take(&rec.held, r)
 	return rec
+}
+
+h3_only_cookie :: proc(fields: []http3.Field) -> string {
+	for field in fields {
+		if field.name == "cookie" && len(field.value) > 0 {
+			return field.value
+		}
+	}
+
+	unreachable()
 }
 
 h3_record_new :: proc(l: ^H3_Server) -> ^H3_Record {
@@ -1795,6 +1810,7 @@ h3_record_free :: proc(l: ^H3_Server, rec: ^H3_Record) {
 		deferred_destroy(&rec.deferred)
 	}
 
+	http3.held_block_give(&rec.held)
 	h3_record_arena_free(rec)
 }
 

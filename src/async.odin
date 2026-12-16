@@ -301,6 +301,7 @@ H3_Connect_IO_Status :: http3_api.Connect_IO_Status
 H3_Connect_Stream :: http3_api.Connect_Stream
 H3_Duplex_Status :: http3_api.Duplex_Status
 H3_Field :: http3_api.Field
+H3_Held_Block :: http3_api.Held_Block
 H3_Live_Config :: http3_api.Live_Config
 H3_Response_Status :: http3_api.Response_Status
 H3_Server_Request :: http3_api.Server_Request

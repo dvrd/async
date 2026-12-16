@@ -346,21 +346,85 @@ live_request_block_give :: proc(state: ^Live, slot: ^In_Stream) {
 
 	assert(slot.buf_used <= len(slot.buf))
 	assert(slot.wire_used <= len(slot.response_wire))
-	wipe_prefix(slot.buf, slot.buf_used)
-	wipe_prefix(slot.request_fields, slot.fields_used)
-	wipe_prefix(slot.request_storage, slot.storage_used)
-	wipe_prefix(slot.response_wire, slot.wire_used)
+	held := Held_Block {
+		block        = slot.block,
+		layout       = request_block_layout(state.config),
+		pool         = state.config.request_pool,
+		allocator    = live_allocator(state),
+		buf_used     = slot.buf_used * size_of(u8),
+		fields_used  = slot.fields_used * size_of(Field),
+		storage_used = slot.storage_used * size_of(u8),
+		wire_used    = slot.wire_used * size_of(u8),
+	}
 
-	if pool := state.config.request_pool; pool != nil {
-		budget.block_give(pool, slot.block)
+	if hold := slot.request.hold; hold != nil {
+		assert(hold.request == &slot.request)
+		hold^ = held
+		slot.request.hold = nil
 	} else {
-		bytes := request_block_bytes(state.config)
-		_ = mem.free_bytes(slot.block[:bytes], live_allocator(state))
+		held_block_wipe_give(&held)
 	}
 
 	slot.block = nil
 	slot.buf, slot.request_fields, slot.request_storage, slot.response_wire = nil, nil, nil, nil
 	slot.buf_used, slot.fields_used, slot.storage_used, slot.wire_used = 0, 0, 0, 0
+}
+
+Held_Block :: struct {
+	request:                 ^Server_Request,
+	block:                   [^]u8,
+	layout:                  Request_Block_Layout,
+	pool:                    ^budget.Block_Pool,
+	allocator:               mem.Allocator,
+	buf_used, fields_used:   int,
+	storage_used, wire_used: int,
+}
+
+held_block_take :: proc(hold: ^Held_Block, r: ^Server_Request) {
+	assert(r.hold == nil)
+	assert(hold.request == nil)
+	assert(hold.block == nil)
+	hold^ = { request = r }
+	r.hold = hold
+}
+
+held_block_give :: proc(hold: ^Held_Block) {
+	if hold.request != nil {
+		assert(hold.request.hold == hold)
+		hold.request.hold = nil
+		hold^ = {}
+		return
+	}
+
+	if hold.block != nil {
+		held_block_wipe_give(hold)
+	}
+
+	hold^ = {}
+}
+
+held_block_wipe_give :: proc(held: ^Held_Block) {
+	assert(held.block != nil)
+	layout := held.layout
+	parts := [4][2]int {
+		{ layout.buf, held.buf_used },
+		{ layout.fields, held.fields_used },
+		{ layout.storage, held.storage_used },
+		{ layout.wire, held.wire_used },
+	}
+
+	for part in parts {
+		assert(part[0] + part[1] <= layout.bytes)
+		if part[1] > 0 {
+			crypto.zero_explicit(&held.block[part[0]], part[1])
+		}
+	}
+
+	if held.pool != nil {
+		budget.block_give(held.pool, held.block)
+	} else {
+		_ = mem.free_bytes(held.block[:layout.bytes], held.allocator)
+	}
 }
 
 wipe_prefix :: proc(s: $T/[]$E, used: int) {

@@ -1562,3 +1562,53 @@ h3_nested_record_run_restores_the_running_record :: proc(t: ^testing.T) {
 		}
 	})
 }
+
+@(test)
+h3_record_borrows_the_request_head :: proc(t: ^testing.T) {
+	run_on_task(t, proc(p: ^Wait_Probe) {
+		t := p.t
+		probe := new(H3_Lookup_Probe)
+		defer free(probe)
+		l := new(H3_Server)
+		defer free(l)
+		h3_bare_listener(l, p, probe, h3_lookup_handler)
+		defer h3_bare_listener_free(l)
+
+		fields := []http3.Field {
+			{ name = "user-agent", value = "synthetic/1" },
+			{ name = "cookie", value = "a=1" },
+			{ name = "accept", value = "*/*" },
+			{ name = "cookie", value = "b=2" },
+		}
+		r := http3.Server_Request {
+			method    = "GET",
+			target    = "/x",
+			authority = "synthetic.invalid",
+			scheme    = "https",
+			headers   = fields,
+		}
+		response: http3.Server_Response
+		_ = h3_on_request(l, &r, &response)
+		rec := cast(^H3_Record)r.user_data
+		if !testing.expect(t, rec != nil, "the request has a record") {
+			return
+		}
+
+		testing.expect(t, r.hold == &rec.held, "the record holds the request's block")
+		testing.expect(t, raw_data(rec.request.method) == raw_data(r.method), "the method copied")
+		testing.expect(t, raw_data(rec.request.path) == raw_data(r.target), "the path copied")
+		testing.expect(t, raw_data(rec.request.authority) == raw_data(r.authority), "the authority copied")
+		if testing.expect_value(t, len(rec.request.headers), 3) {
+			agent := rec.request.headers[0]
+			testing.expect(t, raw_data(agent.value) == raw_data(fields[0].value), "a value copied")
+			testing.expect(t, raw_data(agent.name) == raw_data(fields[0].name), "a name copied")
+			testing.expect_value(t, rec.request.headers[1].value, "a=1; b=2")
+			testing.expect(t, raw_data(rec.request.headers[2].value) == raw_data(fields[2].value))
+		}
+
+		for len(l._records) > 0 {
+			h3_record_free(l, l._records[0])
+		}
+		testing.expect(t, r.hold == nil, "the hold outlived the record")
+	})
+}
