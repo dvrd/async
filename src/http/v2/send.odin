@@ -509,6 +509,17 @@ send_header_group :: proc(
 		}
 	}
 
+	if wire_size, inline := send_header_inline(s, reservation, id, fields, end_stream, options);
+	   inline != .Destination_Undersized {
+		if inline != nil {
+			return {}, send_encoding_error(inline)
+		}
+
+		slot := s._output._storage[reservation.index * s._output._slot_bytes:]
+		cleanup.backing = { chunk = { data = slot[:wire_size] } }
+		return send_header_commit(s, handle, id, end_stream, reservation, wire_size, cleanup)
+	}
+
 	storage, allocation := connection_bytes(s, capacity, align_of(u8))
 
 	if allocation != nil {
@@ -541,7 +552,64 @@ send_header_group :: proc(
 	}
 
 	wire_size := output_headers_frame(storage, encoded, id, s._peer.max_frame_size, end_stream)
+	cleanup.backing.chunk.data = storage[:wire_size]
 
+	return send_header_commit(s, handle, id, end_stream, reservation, wire_size, cleanup)
+}
+
+send_header_inline :: proc(
+	s: ^Connection_State,
+	reservation: Output_Reservation,
+	id: u32,
+	fields: []hpack.Field,
+	end_stream: bool,
+	options: Send_Header_Options,
+) -> (
+	int,
+	hpack.Error,
+) {
+	output := &s._output
+	slot := output._storage[reservation.index * output._slot_bytes:][:output._slot_bytes]
+	room := min(
+		len(slot) - FRAME_HEADER_SIZE,
+		int(s._peer.max_frame_size),
+		s._config.limits.header_block_bytes,
+	)
+	assert(room > 0)
+	encoded, error := hpack.encoder_encode(
+		&s._encoder,
+		slot[FRAME_HEADER_SIZE:][:room],
+		fields,
+		options.use_huffman,
+		options.indexing,
+	)
+
+	if error != nil {
+		return 0, error
+	}
+
+	flags := FLAG_END_HEADERS
+
+	if end_stream {
+		flags |= FLAG_END_STREAM
+	}
+
+	output_header_write(slot, u32(encoded), .Headers, flags, id)
+	return FRAME_HEADER_SIZE + encoded, nil
+}
+
+send_header_commit :: proc(
+	s: ^Connection_State,
+	handle: Stream_Handle,
+	id: u32,
+	end_stream: bool,
+	reservation: Output_Reservation,
+	wire_size: int,
+	cleanup: ^Send_Header_Cleanup,
+) -> (
+	Stream_Handle,
+	Error,
+) {
 	if cleanup.activation.active {
 		promise_activation_commit(s, handle, &cleanup.activation)
 	}
@@ -557,7 +625,7 @@ send_header_group :: proc(
 		assert(transition == nil)
 	}
 
-	cleanup.backing.chunk.data = storage[:wire_size]
+	reservation := reservation
 	reservation.stream = result
 	output_group_publish(s, reservation, &cleanup.backing, wire_size, &cleanup.wire_lifetime, true)
 	return result, {}

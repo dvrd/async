@@ -2350,3 +2350,60 @@ h2_output_watch_cannot_reenter_the_connection :: proc(t: ^testing.T) {
 	testing.expect_value(t, connection_output_watch(&c, nil, nil), nil)
 	assert(connection_destroy(&c) == nil)
 }
+
+@(test)
+h2_small_head_is_encoded_in_its_entry_slot :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+	defer mem.tracking_allocator_destroy(&track)
+	c: Connection
+	assert(connection_init(&c, crossing_config(.Server), {}, mem.tracking_allocator(&track)) == nil)
+	defer connection_destroy(&c)
+	capture: Test_Receive_Capture
+	wire: Test_Receive_Wire
+	test_receive_preface(&wire, .Server)
+	test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
+	get := [6]u8{0x82, 0x87, 0x84, 0x01, 1, 'h'}
+	test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 1, get[:])
+	test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 3, get[:])
+	consumed, fed := crossing_feed(&c, &capture, wire.bytes[:wire.n], 20)
+	assert(consumed == wire.n && fed.error == nil)
+	capture.output_n = 0
+
+	small, _ := stream_map_find(&c._state._streams, 1)
+	head := [1]hpack.Field{{name = ":status", value = "200"}}
+	before := track.total_allocation_count
+	testing.expect_value(t, connection_send_headers(&c, small, head[:], true), nil)
+	testing.expect_value(t, track.total_allocation_count, before)
+	output := &c._state._output
+	entry := output._entries[(output._head + output._count - 1) % len(output._entries)]
+	testing.expect(t, entry.backing.chunk.allocator.procedure == nil, "no storage of its own")
+	testing.expect_value(t, entry.wire[3], u8(Frame_Type.Headers))
+	testing.expect_value(t, entry.wire[4], FLAG_END_HEADERS | FLAG_END_STREAM)
+
+	large, _ := stream_map_find(&c._state._streams, 3)
+	value: [400]u8
+	for &octet in value {
+		octet = 'v'
+	}
+	big := [2]hpack.Field{{name = ":status", value = "200"}, {name = "x-big", value = string(value[:])}}
+	testing.expect_value(t, connection_send_headers(&c, large, big[:], true), nil)
+	entry = output._entries[(output._head + output._count - 1) % len(output._entries)]
+	testing.expect(t, entry.backing.chunk.allocator.procedure != nil, "storage sized to its bound")
+
+	for _ in 0 ..< 4 {
+		_ = connection_flush(&c, 64)
+		_ = test_receive_output(&c, &capture)
+	}
+	frames, at := 0, 0
+	for at < capture.output_n {
+		b := capture.output[at:capture.output_n]
+		n := int(b[0]) << 16 | int(b[1]) << 8 | int(b[2])
+		if b[3] == 1 {
+			frames += 1
+		}
+		at += 9 + n
+	}
+	testing.expect_value(t, frames, 2)
+	testing.expect_value(t, at, capture.output_n)
+}
