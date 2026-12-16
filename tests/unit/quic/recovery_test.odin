@@ -201,6 +201,11 @@ pto_frees_a_slot_for_its_probe_only_when_the_space_is_full :: proc(t: ^testing.T
 	fill(f, len(full.ap))
 	lost: [8]u64
 	n: int
+	// Too short a lost_out for the space is refused before anything changes.
+	_, _, err = recovery_on_timeout(f, 10_000 * MICROS, lost[:1])
+	testing.expect_value(t, err, Recovery_Error.Destination_Undersized)
+	testing.expect_value(t, f.pto_count, 0)
+	testing.expect_value(t, f.live_packets, len(full.ap))
 	n, kind, err = recovery_on_timeout(f, 10_000 * MICROS, lost[:])
 	// The oldest packet, numbered 20 - 7, is given up as lost.
 	testing.expect_value(t, n, 1)

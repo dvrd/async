@@ -863,6 +863,12 @@ recovery_on_timeout :: proc(
 		return lost_n, .Loss, err
 	}
 
+	// The packet a probe takes the slot of is reported in lost_out, as the
+	// loss path's are.
+	if lost_out != nil && len(lost_out) < len(m.packets[int(timer.space)]) {
+		return 0, timer.kind, .Destination_Undersized
+	}
+
 	m.pto_count += 1
 	if number, retired := probe_room(m, int(timer.space)); retired {
 		lost_n = 1
