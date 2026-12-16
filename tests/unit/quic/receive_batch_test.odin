@@ -48,6 +48,29 @@ listener_hands_out_a_batch_before_reading_again :: proc(t: ^testing.T) {
 }
 
 @(test)
+listener_hands_out_a_datagram_in_place :: proc(t: ^testing.T) {
+	received := new(Receive_Batch)
+	defer free(received)
+	receive_batch_init(received)
+	s: Listener
+	s.received = received
+	s.hooks.receive = proc(
+		socket: net.UDP_Socket,
+		batch: []Received_Datagram,
+	) -> (int, net.UDP_Recv_Error) {
+		batch[0].bytes[0] = 42
+		receive_batch_put(&batch[0], 5, {}, {}, nil)
+		return 1, nil
+	}
+
+	buf: [8]u8
+	data, _, _, e := listener_socket_datagram(&s, buf[:])
+	testing.expect(t, e == nil && len(data) == 5 && data[0] == 42)
+	testing.expect(t, raw_data(data) == &received.storage[0][0], "the datagram was copied")
+	testing.expect_value(t, buf[0], u8(0))
+}
+
+@(test)
 listener_without_a_batch_reads_one :: proc(t: ^testing.T) {
 	s: Listener
 	s.hooks.receive = proc(

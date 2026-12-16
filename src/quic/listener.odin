@@ -1289,30 +1289,56 @@ listener_receive :: proc(
 	s: ^Listener,
 	buf: []u8,
 ) -> (int, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error) {
+	data, from, metadata, e := listener_receive_datagram(s, buf)
+
+	if raw_data(data) != raw_data(buf) {
+		copy(buf, data)
+	}
+
+	return len(data), from, metadata, e
+}
+
+listener_receive_datagram :: proc(
+	s: ^Listener,
+	buf: []u8,
+) -> ([]u8, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error) {
 	inbox_first := s.inbox_next
 	s.inbox_next = !s.inbox_next
 
 	if inbox_first {
 		if n, from, metadata, taken := listener_inbox_take(s, buf); taken {
-			return n, from, metadata, nil
+			return buf[:n], from, metadata, nil
 		}
 	}
 
-	n, from, metadata, e := listener_socket_receive(s, buf)
+	data, from, metadata, e := listener_socket_datagram(s, buf)
 
 	if e != nil && !inbox_first {
 		if held, sender, held_metadata, taken := listener_inbox_take(s, buf); taken {
-			return held, sender, held_metadata, nil
+			return buf[:held], sender, held_metadata, nil
 		}
 	}
 
-	return n, from, metadata, e
+	return data, from, metadata, e
 }
 
 listener_socket_receive :: proc(
 	s: ^Listener,
 	buf: []u8,
 ) -> (int, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error) {
+	data, from, metadata, e := listener_socket_datagram(s, buf)
+
+	if raw_data(data) != raw_data(buf) {
+		copy(buf, data)
+	}
+
+	return len(data), from, metadata, e
+}
+
+listener_socket_datagram :: proc(
+	s: ^Listener,
+	buf: []u8,
+) -> ([]u8, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error) {
 	b := s.received
 
 	if b == nil {
@@ -1320,10 +1346,10 @@ listener_socket_receive :: proc(
 		count, e := listener_receive_many(s, one[:])
 
 		if count == 0 {
-			return 0, {}, {}, e
+			return nil, {}, {}, e
 		}
 
-		return one[0].n, one[0].from, one[0].metadata, one[0].error
+		return buf[:one[0].n], one[0].from, one[0].metadata, one[0].error
 	}
 
 	if b.next == b.count {
@@ -1331,14 +1357,14 @@ listener_socket_receive :: proc(
 		count, e := listener_receive_many(s, b.slots[:])
 
 		if count == 0 {
-			return 0, {}, {}, e
+			return nil, {}, {}, e
 		}
 
 		assert(count <= len(b.slots))
 		b.count = count
 	}
 
-	return receive_batch_take(b, buf)
+	return receive_batch_view(b)
 }
 
 listener_receive_many :: proc(
@@ -1431,8 +1457,9 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 
 	index_compact(&s.index, s, listener_record_moved)
 
-	packet: [CONNECTION_MAX_RECEIVE]u8 = ---
-	n, from, metadata, e := listener_receive(s, packet[:])
+	buffer: [CONNECTION_MAX_RECEIVE]u8 = ---
+	packet, from, metadata, e := listener_receive_datagram(s, buffer[:])
+	n := len(packet)
 	outer_tick, outer_wall := turn_begin()
 	defer turn_end(outer_tick, outer_wall)
 	now := turn_clock_tick()

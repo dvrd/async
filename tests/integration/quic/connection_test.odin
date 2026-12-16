@@ -4019,3 +4019,27 @@ conn_limits_go_alone_when_the_window_refuses_the_stream_packet :: proc(t: ^testi
 	b := quic.find_buf(p.server, 1)
 	testing.expect(t, b != nil && b.sent == 0, "the stream packet went past the window")
 }
+
+@(test)
+conn_one_rtt_datagram_opens_in_place_and_stays_as_it_came :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false, bulk_windows())
+	defer close_pair(p)
+	settle(t, p)
+	body := [?]u8{1, 2, 3, 4, 5, 6, 7, 8}
+	n, e := quic.write(p.client, 0, body[:], true)
+	testing.expect(t, n == len(body) && e == .None)
+	datagram := make([]u8, quic.CONNECTION_MAX_DATAGRAM)
+	defer delete(datagram)
+	sent, pe := quic.pump(p.client, us(p.link.now), datagram)
+	testing.expect(t, sent > 0 && pe == .None)
+	before := make([]u8, sent)
+	defer delete(before)
+	copy(before, datagram[:sent])
+	ie := quic.ingest(p.server, us(p.link.now), 0, datagram[:sent])
+	testing.expect_value(t, ie, quic.Connection_Error.None)
+	testing.expect(t, string(datagram[:sent]) == string(before), "the datagram changed")
+	got: [16]u8
+	r, fin, re := quic.read(p.server, 0, got[:])
+	testing.expect(t, r == len(body) && fin && re == .None, "the frames did not arrive")
+	testing.expect(t, string(got[:r]) == string(body[:]))
+}

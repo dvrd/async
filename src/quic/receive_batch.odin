@@ -28,6 +28,16 @@ receive_batch_init :: proc(b: ^Receive_Batch) {
 	b.count, b.next = 0, 0
 }
 
+receive_batch_view :: proc(
+	b: ^Receive_Batch,
+) -> ([]u8, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error) {
+	assert(b.next < b.count)
+	slot := &b.slots[b.next]
+	b.next += 1
+
+	return slot.bytes[:slot.n], slot.from, slot.metadata, slot.error
+}
+
 receive_batch_take :: proc(
 	b: ^Receive_Batch,
 	buf: []u8,

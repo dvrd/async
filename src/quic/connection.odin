@@ -1121,10 +1121,16 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 	}
 
 	defer scratch_give(packet)
-	copy(packet, datagram)
+	unprotected := consumed
+
+	if level == .One_RTT {
+		unprotected = min(consumed, 1 + c.local_cid_len + 4 + 16)
+	}
+
+	copy(packet[:unprotected], datagram[:unprotected])
 	if handshake_header_protection_remove(
 		&c.hs,
-		packet[:consumed],
+		packet[:unprotected],
 		level,
 		c.local_cid_len,
 		ciphers = &c.ciphers,
@@ -1135,8 +1141,8 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 	}
 
 	fields, ferr := unprotected_fields_decode(
-		view_from(packet[:consumed], c.local_cid_len),
-		packet[:consumed],
+		view_from(packet[:unprotected], c.local_cid_len),
+		packet[:unprotected],
 	)
 
 	if ferr != .None {
@@ -1165,7 +1171,7 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 		return discard_reset(c, datagram)
 	}
 
-	header_end := fields_header_end(packet[:consumed], c.local_cid_len)
+	header_end := fields_header_end(packet[:unprotected], c.local_cid_len)
 
 	if header_end <= 0 || header_end >= consumed {
 		return discard_reset(c, datagram)
@@ -1183,7 +1189,7 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 		&c.hs,
 		plain,
 		packet[:header_end],
-		packet[header_end:consumed],
+		datagram[header_end:consumed],
 		level,
 		full,
 		ciphers = &c.ciphers,
