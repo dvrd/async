@@ -1,5 +1,6 @@
 package async
 
+import "base:sanitizer"
 import "core:io"
 import "core:mem"
 import "core:net"
@@ -357,7 +358,7 @@ stream_tls_outgoing_is_taken_per_write :: proc(t: ^testing.T) {
 	pool_gauge: Load_Gauge
 	pool: TLS_Record_Pool
 	region := tls_records_test_pool(t, &pool, &pool_gauge, 1, 1)
-	defer mem.free_bytes(region)
+	defer pool_region_free(region)
 	defer tls_record_pool_destroy(&pool)
 	records: TLS_Record_Source
 	tls.records = tls_record_source_init(&records, &pool, context.allocator)
@@ -375,7 +376,10 @@ stream_tls_outgoing_is_taken_per_write :: proc(t: ^testing.T) {
 	buffer := raw_data(tls.outgoing)
 	stream_tls_outgoing_give(tls, allocator)
 	testing.expect_value(t, records.held, 0)
-	testing.expect(t, buffer[0] == 0 && buffer[2 * TLS_MAX_PLAINTEXT - 1] == 0, "zeroed")
+	// A peek into the given slot, past the pool's link.
+	sanitizer.address_unpoison(buffer[:2 * TLS_MAX_PLAINTEXT])
+	last := 2 * TLS_MAX_PLAINTEXT - 1
+	testing.expect(t, buffer[size_of(budget.Block_Link)] == 0 && buffer[last] == 0, "zeroed")
 	tls.records = {}
 }
 
@@ -395,7 +399,7 @@ stream_tls_outgoing_falls_back_to_one_record :: proc(t: ^testing.T) {
 	gauge: Load_Gauge
 	pool: TLS_Record_Pool
 	region := tls_records_test_pool(t, &pool, &gauge, 2, 1)
-	defer mem.free_bytes(region)
+	defer pool_region_free(region)
 	defer tls_record_pool_destroy(&pool)
 	saved := rt._worker_number
 	rt._worker_number = 1
@@ -430,7 +434,7 @@ stream_tls_outgoing_falls_back_to_a_record_when_the_batches_run_out :: proc(t: ^
 	gauge: Load_Gauge
 	pool: TLS_Record_Pool
 	region := tls_records_test_pool(t, &pool, &gauge, 1, 1)
-	defer mem.free_bytes(region)
+	defer pool_region_free(region)
 	defer tls_record_pool_destroy(&pool)
 	saved := rt._worker_number
 	rt._worker_number = 1
@@ -571,7 +575,7 @@ stream_tls_lazy_staging_is_held_only_while_unread :: proc(t: ^testing.T) {
 	pool_gauge: Load_Gauge
 	pool: TLS_Record_Pool
 	region := tls_records_test_pool(t, &pool, &pool_gauge, 2, 1)
-	defer mem.free_bytes(region)
+	defer pool_region_free(region)
 	defer tls_record_pool_destroy(&pool)
 	records: TLS_Record_Source
 	tls.records = tls_record_source_init(&records, &pool, context.allocator)
@@ -589,14 +593,17 @@ stream_tls_lazy_staging_is_held_only_while_unread :: proc(t: ^testing.T) {
 	buffer := raw_data(staging)
 	stream_tls_staging_give(tls, allocator)
 	testing.expect_value(t, records.held, 0)
-	for i in 0 ..< len("secret request") {
+	// A peek into the given slot: the pool poisoned it and keeps its link
+	// in the first octets.
+	sanitizer.address_unpoison(buffer[:len("secret request")])
+	for i in size_of(budget.Block_Link) ..< len("secret request") {
 		testing.expectf(t, buffer[i] == 0, "byte %d not zeroed", i)
 	}
 
-	// Taken again, it is the spare, still zero.
+	// Taken again, it is the same slot, zero past the pool's link.
 	again := stream_tls_staging_take(&stream)
-	testing.expect(t, raw_data(again) == buffer, "the spare is reused")
-	testing.expect(t, again[0] == 0, "nothing of the last read")
+	testing.expect(t, raw_data(again) == buffer, "the slot is reused")
+	testing.expect(t, again[size_of(budget.Block_Link)] == 0, "nothing of the last read")
 	tls.read.result.count = 0
 	stream_tls_staging_give(tls, allocator)
 }
@@ -615,7 +622,7 @@ stream_tls_lazy_staging_refused_by_the_scope_takes_nothing :: proc(t: ^testing.T
 	gauge: Load_Gauge
 	pool: TLS_Record_Pool
 	region := tls_records_test_pool(t, &pool, &gauge, 2, 1)
-	defer mem.free_bytes(region)
+	defer pool_region_free(region)
 	defer tls_record_pool_destroy(&pool)
 	saved := rt._worker_number
 	rt._worker_number = 1
@@ -649,7 +656,7 @@ stream_tls_lazy_staging_of_an_unfinished_read_goes_back_zeroed :: proc(t: ^testi
 	pool_gauge: Load_Gauge
 	pool: TLS_Record_Pool
 	region := tls_records_test_pool(t, &pool, &pool_gauge, 2, 1)
-	defer mem.free_bytes(region)
+	defer pool_region_free(region)
 	defer tls_record_pool_destroy(&pool)
 	records: TLS_Record_Source
 	tls.records = tls_record_source_init(&records, &pool, context.allocator)
@@ -669,9 +676,11 @@ stream_tls_lazy_staging_of_an_unfinished_read_goes_back_zeroed :: proc(t: ^testi
 	stream_tls_staging_give(tls, context.allocator)
 	tls.read_started = false
 	testing.expect_value(t, records.held, 0)
+	// A peek into the given slot, past the pool's link.
+	sanitizer.address_unpoison(buffer[:STREAM_DEFAULT_STAGING])
 	zero := 0
-	for i in 0 ..< STREAM_DEFAULT_STAGING {
+	for i in size_of(budget.Block_Link) ..< STREAM_DEFAULT_STAGING {
 		zero += int(buffer[i] == 0)
 	}
-	testing.expect_value(t, zero, STREAM_DEFAULT_STAGING)
+	testing.expect_value(t, zero, STREAM_DEFAULT_STAGING - size_of(budget.Block_Link))
 }

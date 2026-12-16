@@ -1,5 +1,6 @@
 package async
 
+import "base:sanitizer"
 import "core:mem"
 import "core:sync"
 import "core:testing"
@@ -3368,7 +3369,7 @@ h2_driver_ingress_is_taken_per_read_and_given_back_zeroed :: proc(t: ^testing.T)
 	gauge: Load_Gauge
 	pool: TLS_Record_Pool
 	region := tls_records_test_pool(t, &pool, &gauge, 2, 1)
-	defer mem.free_bytes(region)
+	defer pool_region_free(region)
 	defer tls_record_pool_destroy(&pool)
 	records: TLS_Record_Source
 	stream_tls: Stream_TLS
@@ -3396,7 +3397,10 @@ h2_driver_ingress_is_taken_per_read_and_given_back_zeroed :: proc(t: ^testing.T)
 	h2_driver_ingress_give(&d)
 	testing.expect(t, d.ingress == nil && d.ingress_len == 0, "given back")
 	testing.expect_value(t, records.held, 0)
-	for i in 0 ..< len("GET /secret") {
+	// A peek into the given slot: the pool poisoned it and keeps its link
+	// in the first octets.
+	sanitizer.address_unpoison(buffer[:len("GET /secret")])
+	for i in size_of(budget.Block_Link) ..< len("GET /secret") {
 		testing.expectf(t, buffer[i] == 0, "byte %d not zeroed", i)
 	}
 

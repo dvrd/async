@@ -972,7 +972,7 @@ server_request_records_come_from_the_worker_shard :: proc(t: ^testing.T) {
 	stride := server_block_round(size_of(Server_Request))
 	region, allocated := mem.alloc_bytes(4 * stride, budget.BLOCK_ALIGNMENT)
 	assert(allocated == nil)
-	defer mem.free_bytes(region)
+	defer pool_region_free(region)
 	storage: [1]budget.Block_Pool
 	s := Server {
 		_allocator = context.allocator,

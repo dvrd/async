@@ -1,3 +1,4 @@
+#+build darwin
 package async
 
 // The test builds' heap counter (plan 148: nothing is allocated after init).

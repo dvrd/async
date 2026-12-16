@@ -6,6 +6,7 @@ package async_e2e
 // quiescent.
 
 import "base:runtime"
+import "base:sanitizer"
 import "core:fmt"
 import "core:mem"
 import "core:net"
@@ -1280,6 +1281,8 @@ tls_pool_test_begin :: proc(pool: ^async.TLS_Record_Pool, gauge: ^async.Load_Gau
 }
 
 free_pool_region :: proc(region: []u8) {
+	// The pools poisoned their free slots: the allocator gets it back whole.
+	sanitizer.address_unpoison(region)
 	mem.free_bytes(region, runtime.heap_allocator())
 }
 

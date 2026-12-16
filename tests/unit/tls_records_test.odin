@@ -1,9 +1,17 @@
 package async
 
+import "base:sanitizer"
 import "core:mem"
 import "core:testing"
 import "budget"
 import rt "runtime"
+
+// Frees a test's pool region: the pools poisoned its free slots, and the
+// test allocator gets it back whole (it reuses the memory).
+pool_region_free :: proc(region: []u8) {
+	sanitizer.address_unpoison(region)
+	mem.free_bytes(region)
+}
 
 // A pool of records and batches slots over a region of its own, for one
 // worker; free region after tls_record_pool_destroy.
@@ -37,7 +45,7 @@ tls_record_pool_refuses_at_exhaustion :: proc(t: ^testing.T) {
 	gauge: Load_Gauge
 	pool: TLS_Record_Pool
 	region := tls_records_test_pool(t, &pool, &gauge, 4, 2)
-	defer mem.free_bytes(region)
+	defer pool_region_free(region)
 	testing.expect_value(t, load_gauge_bytes(&gauge), i64(len(region)))
 	source: TLS_Record_Source
 	records := tls_record_source_init(&source, &pool, context.allocator)
@@ -109,7 +117,7 @@ tls_record_take_charges_the_connections_scope :: proc(t: ^testing.T) {
 	gauge: Load_Gauge
 	pool: TLS_Record_Pool
 	region := tls_records_test_pool(t, &pool, &gauge, 4, 2)
-	defer mem.free_bytes(region)
+	defer pool_region_free(region)
 	defer tls_record_pool_destroy(&pool)
 	source: TLS_Record_Source
 	records := tls_record_source_init(&source, &pool, budget.allocator(binding))
@@ -172,7 +180,7 @@ tls_record_standing_charge_covers_a_take_under_a_full_scope :: proc(t: ^testing.
 	gauge: Load_Gauge
 	pool: TLS_Record_Pool
 	region := tls_records_test_pool(t, &pool, &gauge, 4, 2)
-	defer mem.free_bytes(region)
+	defer pool_region_free(region)
 	defer tls_record_pool_destroy(&pool)
 	source: TLS_Record_Source
 	records := tls_record_source_init(&source, &pool, budget.allocator(binding))

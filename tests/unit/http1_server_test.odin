@@ -1168,7 +1168,7 @@ h1_grown_buffers_from_a_fixed_pool_are_charged_and_refused_at_exhaustion :: proc
 	stride := h1_buffer_bytes(H1_DEFAULT_HEAD_BYTES)
 	region, allocated := mem.alloc_bytes(stride, budget.BLOCK_ALIGNMENT)
 	assert(allocated == nil)
-	defer mem.free_bytes(region)
+	defer pool_region_free(region)
 	gauge: i64
 	buffers: budget.Block_Pool
 	testing.expect_value(t, budget.block_pool_init_fixed(&buffers, region, stride, 1, nil), budget.Allocator_Error.None)
