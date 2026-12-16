@@ -1116,8 +1116,10 @@ ws_session_destroy :: proc(s: ^WS_Session) {
 		mem.zero_explicit(slot[layout.wire:], s._wire_high)
 		mem.zero_explicit(slot[layout.payloads:], s._ring_high)
 		mem.zero_explicit(slot[layout.message:], s._message_high)
-		budget.block_give(s._slot_pool, slot)
+		pool := s._slot_pool
+		budget.block_give(pool, slot)
 		s^ = {}
+		server_ws_keep_give(pool)
 		return
 	}
 

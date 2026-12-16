@@ -695,7 +695,8 @@ pool_ws_sessions_refuse_at_exhaustion_and_above_the_planned_slot :: proc(t: ^tes
 // A handler that never destroys its session keeps its slot, and the region,
 // past the server's release (server_leaked_ws_sessions). Destroyed late, on a
 // worker as a handler's task would, the session gives its slot back into the
-// pool's own storage: the released Server's pools stay untouched.
+// pool's own storage, the released Server's pools untouched, and, as the
+// last such session, releases that storage and the region.
 @(test)
 pool_ws_session_destroyed_after_the_server_leaves_the_server_alone :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -748,6 +749,11 @@ pool_ws_session_destroyed_after_the_server_leaves_the_server_alone :: proc(t: ^t
 	pools := run.s._records_pools
 	testing.expect_value(t, pools.sessions.overflow.spares, 0)
 	testing.expect(t, pools.sessions.overflow.spare == nil, "the slot went into the released Server")
+	// The last kept session gave back what the server kept for it, region
+	// and all: no other test keeps one.
+	sync.mutex_lock(&server_ws_keeps_mu)
+	testing.expect(t, server_ws_keeps == nil, "the kept sessions' pool outlived its last session")
+	sync.mutex_unlock(&server_ws_keeps_mu)
 	testing.expect(t, wait_idle(&r) == nil)
 	shutdown(&r)
 	testing.expect(t, join(&r) == nil)

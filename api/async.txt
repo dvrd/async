@@ -1264,6 +1264,12 @@ internal	Budget_Pool_View.stride	field	int
 internal	Budget_Pool_View.count	field	int
 internal	Budget_Pool_View.used	field	int
 internal	Budget_Pool_View.peak	field	int
+internal	Budget_Region	alias	budget.Region
+internal	Budget_Region	target	struct
+internal	Budget_Region.base	field	[^]u8
+internal	Budget_Region.reserved_bytes	field	i64
+internal	Budget_Region.prefaulted_bytes	field	i64
+internal	Budget_Region.prefault_duration	field	time.Duration
 internal	Budget_Sharded_Pool	alias	budget.Sharded_Pool
 internal	Budget_Sharded_Pool	target	struct
 internal	Budget_Sharded_Pool.pools	field	[]Block_Pool
@@ -2935,6 +2941,13 @@ internal	Server_Record_Pools.sessions	field	budget.Sharded_Pool
 internal	Server_Record_Pools.storage	field	[]budget.Block_Pool
 internal	Server_Record_Pools.allocator	field	mem.Allocator
 internal	Server_Record_Pools.counted	field	i64
+internal	Server_WS_Keep	struct	struct
+internal	Server_WS_Keep.sharded	field	budget.Sharded_Pool
+internal	Server_WS_Keep.storage	field	[]budget.Block_Pool
+internal	Server_WS_Keep.allocator	field	mem.Allocator
+internal	Server_WS_Keep.region	field	Budget_Region
+internal	Server_WS_Keep.left	field	int
+internal	Server_WS_Keep.next	field	^Server_WS_Keep
 internal	Session.usable	field	bool
 internal	Session.alpn	field	[255]u8
 internal	Session.alpn_len	field	int
@@ -4365,7 +4378,7 @@ internal	server_memory_plan_counts	proc	proc(limit: i64, needs: Server_Memory_Sh
 internal	server_memory_plan_enough	proc	proc(plan: Server_Memory_Plan, needs: Server_Memory_Shape) -> bool
 internal	server_memory_required	proc	proc(needs: Server_Memory_Shape) -> i64
 internal	server_memory_shape	proc	proc(settings: Server_Config, workers: int) -> Server_Memory_Shape
-internal	server_record_pools_destroy	proc	proc(s: ^Server)
+internal	server_record_pools_destroy	proc	proc(s: ^Server) -> ^Server_WS_Keep
 internal	server_record_pools_init	proc	proc(s: ^Server, plan: Budget_Memory_Plan, workers: int) -> budget.Error
 internal	server_record_wait_begun	proc	proc(user: rawptr, begins: bool)
 internal	server_records_tend	proc	proc(s: ^Server)
@@ -4385,9 +4398,13 @@ internal	server_ticket_keys_rotate	alias	tls_api.server_ticket_keys_rotate
 internal	server_ticket_keys_rotate	target	proc(keys: ^Server_Ticket_Keys, now: time.Time) -> Error
 internal	server_valid	proc	proc(s: ^Server) -> bool
 internal	server_ws_end	proc	proc(conn: ^Server_Connection)
+internal	server_ws_keep_give	proc	proc(pool: ^budget.Block_Pool)
+internal	server_ws_keep_has	proc	proc(keep: ^Server_WS_Keep, pool: ^budget.Block_Pool) -> bool
+internal	server_ws_keeps	var	^Server_WS_Keep
+internal	server_ws_keeps_mu	var	sync.Mutex
 internal	server_ws_orphan	proc	proc(rec: ^Server_Request)
 internal	server_ws_refuse	proc	proc(w: ^Server_Response, answer: WS_Refusal) -> Error
-internal	server_ws_sessions_keep	proc	proc(p: ^Server_Record_Pools)
+internal	server_ws_sessions_keep	proc	proc(p: ^Server_Record_Pools, leaked: int) -> ^Server_WS_Keep
 internal	server_ws_sessions_leaked	var	int
 internal	server_ws_slots	proc	proc(s: ^Server) -> ^budget.Block_Pool
 internal	set_close_on_exec	alias	rt.set_close_on_exec
