@@ -3215,3 +3215,40 @@ hpack_encoder_writes_straight_into_dst :: proc(t: ^testing.T) {
 	_, past := encoder_encode(&small, out[:], fields, false, .Without)
 	testing.expect_value(t, past, HPACK_Error.Limit_Exceeded)
 }
+
+@(test)
+hpack_encoder_keeps_its_newest_entries :: proc(t: ^testing.T) {
+	e: Encoder
+	d: Decoder
+	s: Field_Section
+	testing.expect_value(t, encoder_init(&e, DEFAULT_LIMITS, 4096, context.allocator), nil)
+	defer encoder_destroy(&e)
+	testing.expect_value(t, decoder_init(&d, DEFAULT_LIMITS, 4096, context.allocator), nil)
+	defer decoder_destroy(&d)
+	testing.expect_value(t, section_init(&s, DEFAULT_LIMITS, context.allocator), nil)
+	defer section_destroy(&s)
+	names: [40][8]u8
+	out: [256]u8
+	for round in 0 ..< 2 {
+		for i in (8 if round == 1 else 0) ..< 40 {
+			names[i] = {'x', '-', u8('a' + i / 26), u8('a' + i % 26), 0, 0, 0, 0}
+			name := string(names[i][:4])
+			n, error := encoder_encode(&e, out[:], []Field{{name = name, value = "1"}}, false)
+			testing.expect_value(t, error, nil)
+			testing.expect(t, e._table._count <= ENCODER_MAX_ENTRIES, "the table keeps its bound")
+			testing.expect_value(t, block_test_decode(&d, &s, out[:n]).status, Block_Status.Ready)
+			fields, ok := section_fields(&s)
+			testing.expect(t, ok && len(fields) == 1, "decoded")
+			if len(fields) == 1 {
+				testing.expect_value(t, fields[0].name, name)
+				testing.expect_value(t, fields[0].value, "1")
+			}
+			testing.expect_value(t, section_reset(&s), nil)
+			if round == 1 {
+				testing.expect_value(t, n, 1)
+			}
+		}
+	}
+	testing.expect_value(t, e._table._count, ENCODER_MAX_ENTRIES)
+	testing.expect(t, d._table._count > ENCODER_MAX_ENTRIES, "the decoder keeps more")
+}

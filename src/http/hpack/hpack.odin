@@ -6,6 +6,8 @@ import "core:mem"
 STAGE_INITIAL :: 512
 STAGE_KEEP :: 4096
 
+ENCODER_MAX_ENTRIES :: 32
+
 Indexing :: enum {
 	Incremental,
 	Without,
@@ -219,6 +221,10 @@ encoder_encode :: proc(
 		}
 
 		if !field.never_indexed && indexing == .Incremental {
+			for e._shadow._count >= ENCODER_MAX_ENTRIES {
+				table_evict_last(&e._shadow)
+			}
+
 			if error := table_insert(&e._shadow, field); error != nil {
 				return 0, error
 			}
