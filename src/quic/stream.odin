@@ -2544,6 +2544,11 @@ Parsed :: struct {
 	ack_held:                                      ^Recovery,
 	ack_space:                                     int,
 	ack_below:                                     int,
+	// Packet numbers [ack_refuse[0], ack_refuse[1]) the peer must not
+	// acknowledge (0-RTT packets it rejected, early_refused); ack_refused
+	// is set when any run of the packet's ACK frames does, kept or not.
+	ack_refuse:                                    [2]u64,
+	ack_refused:                                   bool,
 	// Without the packets held, the runs ack_range_add placed among the
 	// kept ones rather than below them, at most ACK_RANGES a packet.
 	ack_placed:                                    int,
@@ -2605,6 +2610,11 @@ ACK_RANGES :: 65
 ack_range_add :: proc(parsed: ^Parsed, low, high: u64) {
 	assert(low <= high)
 	ack_step()
+	// Checked before the run can be given up.
+	if low < parsed.ack_refuse[1] && high >= parsed.ack_refuse[0] {
+		parsed.ack_refused = true
+	}
+
 	n := parsed.ack_n
 	held := parsed.ack_held != nil
 
@@ -2964,11 +2974,21 @@ encode_ping :: proc(dst: []u8, at: int) -> (int, bool) {
 // allocation.
 // Parses a packet's frames. Given held, the recovery model, and the space the
 // packet came in, its ACK frames keep only the runs that acknowledge a
-// packet held, and the highest (ack_range_add).
-parse_frames :: proc(src: []u8, held: ^Recovery = nil, space := 0) -> (parsed: Parsed, ok: bool) {
+// packet held, and the highest (ack_range_add). An ACK of any number in
+// refuse is noted (Parsed.ack_refused) whether its run is kept or not.
+parse_frames :: proc(
+	src: []u8,
+	held: ^Recovery = nil,
+	space := 0,
+	refuse: [2]u64 = {},
+) -> (
+	parsed: Parsed,
+	ok: bool,
+) {
 	parsed.payload = src
 	parsed.ack_held = held
 	parsed.ack_space = space
+	parsed.ack_refuse = refuse
 	at := 0
 
 	for at < len(src) {

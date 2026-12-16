@@ -191,17 +191,37 @@ early_tick :: proc(c: ^Connection, now: i64) {
 	}
 }
 
-early_ack_valid :: proc(c: ^Connection, p: Parsed) -> bool {
+// The packet numbers [from, end) of the 0-RTT packets the server rejected,
+// which a 1-RTT ACK must not acknowledge, or none.
+early_refused :: proc(c: ^Connection) -> [2]u64 {
 	state := c.early_state
 
-	if !state.confirmed || state.accepted || state.rejected_end <= state.first_pn || !p.ack {
+	if !state.confirmed || state.accepted || state.rejected_end <= state.first_pn {
+		return {}
+	}
+
+	return { state.first_pn, state.rejected_end }
+}
+
+// Whether a 1-RTT ACK leaves the rejected 0-RTT packets alone. A parse given
+// early_refused noted any run that touched them, kept or not
+// (Parsed.ack_refused); the runs kept are checked too, for a parse that was
+// not.
+early_ack_valid :: proc(c: ^Connection, p: Parsed) -> bool {
+	refused := early_refused(c)
+
+	if !p.ack || refused[1] <= refused[0] {
 		return true
+	}
+
+	if p.ack_refused {
+		return false
 	}
 
 	for i in 0 ..< p.ack_n {
 		interval := p.ack_ranges[i]
 
-		if interval[0] < state.rejected_end && interval[1] >= state.first_pn {
+		if interval[0] < refused[1] && interval[1] >= refused[0] {
 			return false
 		}
 	}

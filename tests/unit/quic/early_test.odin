@@ -413,3 +413,41 @@ early_protocol_application_packet :: proc(c: ^Connection, dst, plain: []u8, pn: 
 	assert(header_protection_apply(dst[:hn + n], &c.hs.one_rtt_read, .One_RTT, c.local_cid_len) == .None)
 	return hn + n
 }
+
+// A 1-RTT ACK of a rejected 0-RTT packet is a protocol violation. Those
+// packets are no longer held, so a parse against the packets held keeps no
+// run that holds only them, unless it is the highest; the parse notes such a
+// run before giving it up, and the check sees it, as it does in a parse
+// without the packets held, which keeps every run.
+@(test)
+early_ack_valid_sees_a_rejected_0rtt_run_the_parse_gave_up :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	// 0-RTT packets 0 to 4 rejected; 1-RTT packets 10 to 12 in flight.
+	ack_drop_fixture(t, c, []u64{10, 11, 12}, 13)
+	c.early_state.confirmed = true
+	c.early_state.first_pn = 0
+	c.early_state.rejected_end = 5
+	payload: [64]u8
+	at := ack_frame_put(payload[:], 0, [][2]u64{{12, 12}, {0, 3}})
+	refuse := early_refused(c)
+	testing.expect_value(t, refuse, [2]u64{0, 5})
+
+	held, ok := parse_frames(payload[:at], &c.model, int(Space.Application), refuse)
+	testing.expect(t, ok)
+	testing.expect_value(t, held.ack_n, 1)
+	testing.expect(t, held.ack_refused)
+	testing.expect(t, !early_ack_valid(c, held))
+
+	plain, pok := parse_frames(payload[:at])
+	testing.expect(t, pok)
+	testing.expect_value(t, plain.ack_n, 2)
+	testing.expect(t, !early_ack_valid(c, plain))
+
+	// An ACK of the 1-RTT packets alone is valid either way.
+	at = ack_frame_put(payload[:], 0, [][2]u64{{10, 12}})
+	held, ok = parse_frames(payload[:at], &c.model, int(Space.Application), refuse)
+	testing.expect(t, ok && early_ack_valid(c, held))
+	plain, pok = parse_frames(payload[:at])
+	testing.expect(t, pok && early_ack_valid(c, plain))
+}

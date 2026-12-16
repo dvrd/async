@@ -1405,7 +1405,11 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 		return .Protocol
 	}
 
-	parsed, ok := parse_frames(plain[:pn], &c.model, int(space))
+	// A 1-RTT ACK must not acknowledge a rejected 0-RTT packet; its runs
+	// are checked as they are parsed, since those packets are no longer
+	// held and their runs not kept.
+	refuse := early_refused(c) if level == .One_RTT else {}
+	parsed, ok := parse_frames(plain[:pn], &c.model, int(space), refuse)
 
 	if !ok {
 		fail(c, "frame", 0xa if parsed.datagram else 0x7)
