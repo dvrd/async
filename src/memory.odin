@@ -163,8 +163,8 @@ Server_Memory :: struct {
 	used_bytes:        i64,
 	pools:             [SERVER_POOLS]budget.Pool_View,
 	// TLS record units (plan 148, 4.4): the waits for one begun, the
-	// connections cut to free one for the waiters (held parked for
-	// SERVER_RECORD_EVICT_QUIET), and those cut at record_wait_timeout.
+	// connections cut to free one for the waiters (parked on their peer
+	// below record_min_rate), and those cut at record_wait_timeout.
 	record_waits, record_evictions, record_wait_cuts: int,
 }
 

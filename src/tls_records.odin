@@ -249,6 +249,7 @@ tls_record_wait :: proc(user: rawptr, size, count: int) -> TLS_Record_Wait {
 	}
 
 	begins := source.wait_since == 0
+
 	source.wait_pool = pool
 	source.waiter.wake, source.waiter.user = tls_record_source_wake, source
 

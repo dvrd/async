@@ -535,6 +535,7 @@ stable	Server_Config.max_connections_per_address	field	int
 stable	Server_Config.max_handshakes	field	int
 stable	Server_Config.max_encoders	field	int
 stable	Server_Config.record_wait_timeout	field	time.Duration
+stable	Server_Config.record_min_rate	field	int
 stable	Server_Config.memory_limit	field	i64
 stable	Server_Config.request_bytes	field	int
 stable	Server_Config.max_connection_duration	field	time.Duration
@@ -2813,6 +2814,7 @@ internal	SERVER_CODING_POLL	const	type_of(time.Millisecond)
 internal	SERVER_CONNECTION_SHARE_PERCENT	const	untyped integer
 internal	SERVER_DEFAULT_BACKLOG	const	untyped integer
 internal	SERVER_DEFAULT_HANDSHAKES	const	untyped integer
+internal	SERVER_DEFAULT_RECORD_MIN_RATE	const	untyped integer
 internal	SERVER_DEFAULT_RECORD_WAIT_TIMEOUT	const	type_of(time.Second)
 internal	SERVER_DEFAULT_REQUEST_BYTES	alias	H1_DEFAULT_REQUEST_BYTES
 internal	SERVER_H1_BUFFER_SHARE_PERCENT	const	untyped integer
@@ -2882,6 +2884,8 @@ internal	Server_Connection.waited_since	field	time.Tick
 internal	Server_Connection.hello	field	bool
 internal	Server_Connection.unit_parked_at	field	i64
 internal	Server_Connection.unit_parked_for	field	i64
+internal	Server_Connection.unit_moved	field	i64
+internal	Server_Connection.unit_moved_from	field	int
 internal	Server_Connection.serving	field	bool
 internal	Server_Connection.aborted	field	bool
 internal	Server_Connection.closing	field	Deadline
@@ -4332,6 +4336,8 @@ internal	server_connection_give	proc	proc(s: ^Server, conn: ^Server_Connection)
 internal	server_connection_h2	proc	proc(conn: ^Server_Connection) -> bool
 internal	server_connection_h2_record	proc	proc(conn: ^Server_Connection) -> ^H2_Server
 internal	server_connection_idle	proc	proc(conn: ^Server_Connection) -> bool
+internal	server_connection_moved	proc	proc(conn: ^Server_Connection) -> int
+internal	server_connection_on_peer	proc	proc(conn: ^Server_Connection) -> bool
 internal	server_connection_parked	proc	proc(conn: ^Server_Connection, result: Resume_Result)
 internal	server_connection_resume	proc	proc(data: rawptr) -> Resume_Result
 internal	server_connection_serve	proc	proc(conn: ^Server_Connection) -> Resume_Result

@@ -90,11 +90,16 @@ SERVER_ENCODERS_OFF :: -1
 SERVER_HANDSHAKE_EVICT_QUIET :: time.Second
 
 // TLS record units (plan 148, 4.4) while connections wait for one: a
-// connection that has held its unit parked (its task waiting, not running)
-// for SERVER_RECORD_EVICT_QUIET in all is cut so its unit goes to them, the
-// longest parked first, at most SERVER_RECORD_EVICT_BATCH at a time, every
-// SERVER_RECORD_TEND while any connection waits.
+// connection that has held its unit parked on its peer for
+// SERVER_RECORD_EVICT_QUIET in all, and moved less than record_min_rate in
+// that time, is cut so its unit goes to them, the least progress first, at
+// most SERVER_RECORD_EVICT_BATCH at a time, every SERVER_RECORD_TEND while
+// any connection waits.
 SERVER_RECORD_EVICT_QUIET :: time.Second
+
+// Server_Config.record_min_rate's default: the HTTP/1.1 and HTTP/2 transfer
+// floors' (H1_DEFAULT_MIN_TRANSFER_RATE, H2_DEFAULT_BODY_MIN_RATE).
+SERVER_DEFAULT_RECORD_MIN_RATE :: 500
 SERVER_RECORD_EVICT_BATCH :: 16
 SERVER_RECORD_TEND :: 50 * time.Millisecond
 
@@ -172,6 +177,13 @@ Server_Config :: struct {
 	// The wait is the server's, never charged to the peer's timeouts. Zero
 	// is SERVER_DEFAULT_RECORD_WAIT_TIMEOUT; negative is .Invalid_Config.
 	record_wait_timeout: time.Duration,
+	// The octets a second a TLS connection must move, in record octets
+	// both ways, while it holds a unit of records waiting on its peer: when
+	// others wait for a unit, only a holder below it is cut to free one
+	// (server_records_tend), the least progress first, so a slow but steady
+	// transfer keeps its unit and a peer that dribbles loses it. Zero is
+	// SERVER_DEFAULT_RECORD_MIN_RATE; negative is .Invalid_Config.
+	record_min_rate:     int,
 	// Bytes the server may hold (plan 148). server_begin carves the pools of
 	// its plan from it (server_memory_plan), reserving and prefaulting them
 	// at once: a machine without the memory refuses the server at startup.
@@ -506,11 +518,16 @@ Server_Connection :: struct {
 	// The TLS stream's record buffers, from the server's _records.
 	_records:  TLS_Record_Source,
 	// While the connection holds a unit of records: when its task last
-	// parked (a clock tick in nanoseconds; zero while it runs or holds no
-	// unit), and how long it was parked before, in all, since it took the
-	// unit (server_records_tend). Atomic; written by its task.
+	// parked waiting on its peer (a clock tick in nanoseconds; zero while it
+	// runs, waits on something else or holds no unit), how long it was
+	// parked so before, in all, and the record octets it moved, since it took
+	// the unit (server_records_tend). Atomic; written by its task.
 	unit_parked_at:  i64,
 	unit_parked_for: i64,
+	unit_moved:      i64,
+	// The connection's moved octets when it last held no unit: the base of
+	// unit_moved. Its task only.
+	unit_moved_from: int,
 	serving:  bool,
 	aborted:  bool,
 	closing:  Deadline,
@@ -2019,6 +2036,14 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 		return result, false
 	}
 
+	if result.record_min_rate == 0 {
+		result.record_min_rate = SERVER_DEFAULT_RECORD_MIN_RATE
+	}
+
+	if result.record_min_rate < 0 {
+		return result, false
+	}
+
 	if result.http1.max_connection_duration == 0 {
 		result.http1.max_connection_duration = result.max_connection_duration
 	}
@@ -2470,10 +2495,12 @@ server_record_wait_begun :: proc(user: rawptr, begins: bool) {
 // connection that holds one while it waits on its peer, such as a record
 // the peer left partial, keeps it from the waiters for as long as the peer
 // likes (record_timeout bounds one record, not a peer that finishes each
-// just in time). The connections that held their unit parked for
-// SERVER_RECORD_EVICT_QUIET in all are cut, the longest parked first, as
-// many as connections wait (SERVER_RECORD_EVICT_BATCH at most per pass):
-// their units go to the waiters in turn. A connection that waited longer
+// just in time). The connections that held their unit parked on their peer
+// for SERVER_RECORD_EVICT_QUIET in all, and moved less than record_min_rate
+// in that time, are cut, the least progress first, as many as connections
+// wait for units not on their way back already (SERVER_RECORD_EVICT_BATCH
+// at most per pass): their units go to the waiters in turn. A transfer
+// above the floor, however slow, keeps its unit. A connection that waited longer
 // than record_wait_timeout is cut too, so the pool's exhaustion does not
 // hold what its waiters hold for longer.
 server_records_tend :: proc(s: ^Server) {
@@ -2508,8 +2535,9 @@ server_records_tend :: proc(s: ^Server) {
 	now := i64(tick._nsec)
 	quiet := i64(SERVER_RECORD_EVICT_QUIET)
 	limit := i64(s._config.record_wait_timeout)
+	rate := f64(s._config.record_min_rate)
 	victims: [SERVER_RECORD_EVICT_BATCH]^Server_Connection
-	parked: [SERVER_RECORD_EVICT_BATCH]i64
+	least: [SERVER_RECORD_EVICT_BATCH]f64
 	found := 0
 	// Units on their way back (in the overflow) serve waiters already.
 	coming := sync.atomic_load(&records.overflow.spares) / TLS_UNIT_RECORDS
@@ -2532,15 +2560,20 @@ server_records_tend :: proc(s: ^Server) {
 			continue
 		}
 
+		// Parked on its peer while holding a unit: evictable once it parked so
+		// SERVER_RECORD_EVICT_QUIET in all and moved less than the floor in
+		// that time. Ranked by progress, octets per parked second, least
+		// first.
 		at := sync.atomic_load(&conn.unit_parked_at)
 
-		if at == 0 {
+		if at == 0 || want == 0 {
 			continue
 		}
 
 		total := sync.atomic_load(&conn.unit_parked_for) + max(now - at, 0)
+		moved := sync.atomic_load(&conn.unit_moved)
 
-		if total < quiet || want == 0 {
+		if total < quiet || f64(moved) >= rate * f64(total) / f64(time.Second) {
 			continue
 		}
 
@@ -2548,23 +2581,23 @@ server_records_tend :: proc(s: ^Server) {
 			continue
 		}
 
-		// The longest parked, kept longest first.
+		progress := f64(moved) * f64(time.Second) / f64(total)
 		at_index := found
 
 		if found < want {
 			found += 1
-		} else if total > parked[want - 1] {
+		} else if progress < least[want - 1] {
 			at_index = want - 1
 		} else {
 			continue
 		}
 
-		for at_index > 0 && parked[at_index - 1] < total {
-			victims[at_index], parked[at_index] = victims[at_index - 1], parked[at_index - 1]
+		for at_index > 0 && least[at_index - 1] > progress {
+			victims[at_index], least[at_index] = victims[at_index - 1], least[at_index - 1]
 			at_index -= 1
 		}
 
-		victims[at_index], parked[at_index] = conn, total
+		victims[at_index], least[at_index] = conn, progress
 	}
 
 	for victim in victims[:found] {
@@ -2946,19 +2979,72 @@ server_connection_unparked :: proc(conn: ^Server_Connection) {
 }
 
 // The connection's resume returned result: its unit goes back if every
-// record of it is home; holding it still and waiting, it parks with it from
-// now; holding none, its unit's park time starts over.
+// record of it is home; holding it still and waiting on its peer, it parks
+// with it from now; holding none, its unit's park time and progress start
+// over.
 server_connection_parked :: proc(conn: ^Server_Connection, result: Resume_Result) {
 	tls_record_source_settle(&conn._records)
 
+	moved := server_connection_moved(conn)
+
 	if !conn._records.unit_held {
+		conn.unit_moved_from = moved
 		sync.atomic_store(&conn.unit_parked_for, 0)
+		sync.atomic_store(&conn.unit_moved, 0)
 		return
 	}
 
-	if result == .Waiting {
+	sync.atomic_store(&conn.unit_moved, i64(moved - conn.unit_moved_from))
+	if result == .Waiting && server_connection_on_peer(conn) {
 		sync.atomic_store(&conn.unit_parked_at, i64(rt.clock_tick()._nsec))
 	}
+}
+
+// The record octets the connection's TLS stream moved so far.
+server_connection_moved :: proc(conn: ^Server_Connection) -> int {
+	t := conn.stream._tls
+
+	if t == nil || t.server == nil {
+		return 0
+	}
+
+	return tls_api.server_async_moved(t.server)
+}
+
+// Whether the connection waits on its peer: the rest of a record the peer
+// began, octets the peer has yet to read, or, over HTTP/1.1, a request's
+// head or body, over HTTP/2, the rest of a frame. Not a wait for the
+// server's own records, nor for a handler.
+server_connection_on_peer :: proc(conn: ^Server_Connection) -> bool {
+	stream := &conn.stream
+	t := stream._tls
+
+	if t == nil || t.server == nil || stream_waits_for_records(stream) {
+		return false
+	}
+
+	if tls_api.server_async_record_partial(t.server) || stream_tls_sending(stream) {
+		return true
+	}
+
+	if t.write_started && !t.write_done {
+		return true
+	}
+
+	#partial switch conn.phase {
+	case .Serve_H1:
+		return conn.h1._want_read || conn.h1._out_at < conn.h1._out_used
+	case .Serve_H2:
+		if conn.h2 == nil {
+			return false
+		}
+
+		d := &conn.h2._driver
+
+		return d.ingress_len > 0 || h2_driver_output_pending(d)
+	}
+
+	return false
 }
 
 server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {

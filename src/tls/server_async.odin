@@ -217,6 +217,9 @@ Server_Async_Handshake_Operation :: struct {
 Server_Async_Stats :: struct {
 	live_bytes, peak_bytes, requested_bytes, allocation_attempts:          int,
 	read_records, written_records, received_key_updates, sent_key_updates: int,
+	// The record octets read whole and written, both ways together: what
+	// the connection moved (server_async_moved).
+	moved_bytes:                                                           int,
 	// The writes submitted to the transport: a batch of records is one.
 	writes:                                                                int,
 	// Records read and written by direct calls.
@@ -774,6 +777,12 @@ server_async_record_partial :: proc(s: ^Server_Async_Conn) -> bool {
 	}
 
 	return s._rx_used >= 5 && !server_async_ahead_complete(s)
+}
+
+// The record octets the connection read whole and wrote since the handshake
+// began: how far its peer moved.
+server_async_moved :: proc(s: ^Server_Async_Conn) -> int {
+	return s._stats.moved_bytes
 }
 
 // The records read whole since the handshake began: one more each time a
@@ -2013,6 +2022,7 @@ server_async_ahead_complete :: proc(s: ^Server_Async_Conn) -> bool {
 server_async_record_consumed :: proc(s: ^Server_Async_Conn, keep_plain := false, release := false) {
 	if s._stats.read_records < max(int) {
 		s._stats.read_records += 1
+		s._stats.moved_bytes += s._rx_expected
 	}
 
 	// What the read took past the record: the next records' octets. A whole
@@ -2218,6 +2228,7 @@ server_async_send_process :: proc(s: ^Server_Async_Conn) {
 
 	if s._stats.written_records < max(int) - SERVER_ASYNC_BATCH_RECORDS {
 		s._stats.written_records += max(s._tx_records, 1)
+		s._stats.moved_bytes += n
 	}
 
 	if kind == .Data {
@@ -2818,6 +2829,8 @@ server_async_write_direct :: proc(
 		server_async_write_fail(s, failure, failure)
 		return 0, .Failed, failure
 	}
+
+	s._stats.moved_bytes += sent
 
 	if sent == n {
 		s._stats.writes += 1

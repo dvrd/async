@@ -4,6 +4,7 @@ package async
 // exhaustion refuses as plan 148, 4.4 says, and the server goes on serving
 // once its slots come back.
 
+import "core:fmt"
 import "core:net"
 import "core:strconv"
 import "core:strings"
@@ -31,6 +32,11 @@ Pool_Server :: struct {
 	ws_open:   bool,
 	// The handler keeps the session past its request (a leak).
 	ws_leak:   bool,
+	// The handler reads the whole request body before it answers, and keeps
+	// the longest pause between two of its reads that brought octets.
+	read_body: bool,
+	read_last:    time.Tick,
+	read_longest: time.Duration,
 	session:   WS_Session,
 	begun:  bool,
 	begin:  Error,
@@ -49,6 +55,21 @@ pool_server_resume :: proc(data: rawptr) -> Resume_Result {
 			run.worker = posix.pthread_self()
 			if run.ws {
 				return pool_server_ws(run, request, response)
+			}
+			if run.read_body {
+				buffer: [4096]u8
+				for {
+					n, error := request_body_read(request, buffer[:])
+					if n > 0 {
+						now := time.tick_now()
+						if run.read_last != {} {
+							run.read_longest = max(run.read_longest, time.tick_diff(run.read_last, now))
+						}
+						run.read_last = now
+					}
+					if error == .Pending do return .Waiting
+					if error != nil do break
+				}
 			}
 			_ = response_bytes(response, 200, run.body)
 			return .Done
@@ -1051,3 +1072,202 @@ pool_tls_record_wait_is_cut_at_record_wait_timeout :: proc(t: ^testing.T) {
 	pool_client_close(&c)
 }
 
+
+// A client transport whose writes go out a few octets at a time, a pause
+// between: a TLS record reaches the server in pieces, so the server holds a
+// partial record most of the time, at a rate the test chooses.
+Pool_Trickle :: struct {
+	inner: net.Connection,
+	chunk: int,
+	gap:   time.Duration,
+	on:    bool,
+}
+
+pool_trickle_connection :: proc(p: ^Pool_Trickle) -> net.Connection {
+	return {
+		data = p,
+		read = proc(data: rawptr, dst: []u8) -> (int, net.Network_Error) {
+			p := cast(^Pool_Trickle)data
+			return p.inner.read(p.inner.data, dst)
+		},
+		write = proc(data: rawptr, src: []u8) -> (int, net.Network_Error) {
+			p := cast(^Pool_Trickle)data
+			if !p.on {
+				return p.inner.write(p.inner.data, src)
+			}
+			for at := 0; at < len(src); at += p.chunk {
+				part := src[at:min(at + p.chunk, len(src))]
+				for sent := 0; sent < len(part); {
+					n, error := p.inner.write(p.inner.data, part[sent:])
+					if error != nil do return at + sent, error
+					sent += n
+				}
+				time.sleep(p.gap)
+			}
+			return len(src), nil
+		},
+		close = proc(data: rawptr) -> net.Network_Error {
+			p := cast(^Pool_Trickle)data
+			return p.inner.close(p.inner.data)
+		},
+		set_read_deadline = proc(data: rawptr, deadline: time.Time) -> net.Network_Error {
+			p := cast(^Pool_Trickle)data
+			return p.inner.set_read_deadline(p.inner.data, deadline)
+		},
+		set_write_deadline = proc(data: rawptr, deadline: time.Time) -> net.Network_Error {
+			p := cast(^Pool_Trickle)data
+			return p.inner.set_write_deadline(p.inner.data, deadline)
+		},
+	}
+}
+
+// An uploader of the progress test: its POST body goes out chunk octets
+// every gap; served is the 200 that answers it whole, cut that the server
+// closed the connection first.
+Pool_Uploader :: struct {
+	port:    int,
+	roots:   ^Cert_Pool,
+	chunk:   int,
+	gap:     time.Duration,
+	body:    int,
+	// The octets of each write, a record each; zero is 200.
+	piece:   int,
+	served:  bool,
+	cut:     bool,
+	done:    sync.Sema,
+}
+
+pool_uploader_run :: proc(data: rawptr) {
+	u := cast(^Pool_Uploader)data
+	defer sync.post(&u.done)
+	socket, dialed := net.dial_tcp_from_endpoint({net.IP4_Loopback, u.port})
+	if dialed != nil do return
+	_ = net.set_option(socket, .Receive_Timeout, 60 * time.Second)
+	transport := net.TCP_Connection{socket = socket}
+	trickle := Pool_Trickle{inner = net.tcp_connection(&transport), chunk = u.chunk, gap = u.gap}
+	conn: tls_api.Conn
+	config := tls_api.Config {
+		server_name = "synthetic.invalid",
+		root_cas    = u.roots.roots[:u.roots.count],
+		next_protos = []string{ALPN_HTTP1},
+	}
+	if tls_api.client(&conn, pool_trickle_connection(&trickle), config) != nil {
+		net.close(socket)
+		return
+	}
+	defer tls_api.conn_close(&conn)
+	if tls_api.handshake_until(&conn, time.time_add(time.now(), 60 * time.Second)) != nil do return
+	head := fmt.tprintf("POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n", u.body)
+	trickle.on = true
+	if _, error := tls_api.write(&conn, transmute([]u8)head); error != nil {
+		u.cut = true
+		return
+	}
+	storage: [16384]u8
+	piece := storage[:u.piece if u.piece > 0 else 200]
+	for sent := 0; sent < u.body; sent += len(piece) {
+		if _, error := tls_api.write(&conn, piece[:min(len(piece), u.body - sent)]); error != nil {
+			u.cut = true
+			return
+		}
+	}
+	trickle.on = false
+	buffer: [512]u8
+	n, error := tls_api.read(&conn, buffer[:])
+	u.served = error == nil && n > 12 && string(buffer[:12]) == "HTTP/1.1 200"
+	u.cut = !u.served
+}
+
+// Plan 148, 4.4: the record units go, under pressure, to the waiters from
+// the holders that make the least progress on their peer, and only from
+// those below record_min_rate (500 octets a second). With every unit held
+// (attackers with a partial record and no progress, a dribbler uploading
+// at about 5 octets a second, and a slow but steady uploader at about
+// 2 KB/s) and more attackers waiting, the dribbler is cut among the
+// attackers; the slow uploader keeps its unit and its whole upload is
+// answered.
+@(test)
+pool_tls_record_eviction_spares_a_slow_transfer_above_the_floor :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 180 * time.Second)
+	credentials: Pool_Credentials
+	if !pool_credentials_load(t, &credentials) {
+		return
+	}
+	defer pool_credentials_destroy(t, &credentials)
+	r: Runtime
+	if !testing.expect(t, init(&r, {workers = 1, task_capacity = 256, io_capacity = 512}) == nil) {
+		return
+	}
+	testing.expect(t, start(&r) == nil)
+	shape := Server_Memory_Shape {
+		workers        = 1,
+		request_bytes  = SERVER_DEFAULT_REQUEST_BYTES,
+		h3_block_bytes = h3_request_block_bytes({}),
+		protocols      = {.HTTP1},
+		tls            = true,
+		ws_session     = ws_session_slot_bytes({}) or_else 0,
+		connections    = 64,
+	}
+	run := new(Pool_Server)
+	defer free(run)
+	run.body = transmute([]u8)string("hello")
+	run.read_body = true
+	run.config = {
+		tls                 = Accept_TLS_Config {
+			certificates      = {credentials.store},
+			record_timeout    = 5 * time.Minute,
+			handshake_timeout = time.Minute,
+		},
+		protocols           = {.HTTP1},
+		memory_limit        = server_memory_required(shape),
+		max_connections     = 64,
+		record_wait_timeout = 5 * time.Minute,
+		http1               = {head_timeout = time.Minute, idle_timeout = time.Minute, body_timeout = time.Minute, min_transfer_rate = 1},
+	}
+	if !pool_server_start(t, &r, run) {
+		return
+	}
+	defer pool_server_stop(t, &r, run)
+	units := server_memory(&run.s).pools[SERVER_POOL_TLS_RECORD].count / TLS_UNIT_RECORDS
+	testing.expectf(t, units >= 3, "%d units", units)
+
+	steady := new(Pool_Uploader)
+	defer free(steady)
+	steady^ = {port = run.port, roots = &credentials.roots, chunk = 100, gap = 50 * time.Millisecond, body = 8 * 1024}
+	dribbler := new(Pool_Uploader)
+	defer free(dribbler)
+	dribbler^ = {port = run.port, roots = &credentials.roots, chunk = 1, gap = 200 * time.Millisecond, body = 8 * 1024}
+	uploaders := [2]^Pool_Uploader{steady, dribbler}
+	threads: [2]^thread.Thread
+	for u, i in uploaders {
+		threads[i] = thread.create_and_start_with_data(u, pool_uploader_run)
+	}
+	time.sleep(500 * time.Millisecond)
+
+	// More peers that never move than units: those past the units wait, and
+	// each cut one's unit goes to another, so the pressure stays.
+	attackers := make([]Pool_Attack_Client, 8 * units)
+	defer delete(attackers)
+	attack_threads := make([]^thread.Thread, len(attackers))
+	defer delete(attack_threads)
+	for i in 0 ..< len(attackers) {
+		attackers[i] = {port = run.port, roots = &credentials.roots, attacker = true}
+		attack_threads[i] = thread.create_and_start_with_data(&attackers[i], pool_attack_client_run)
+	}
+
+	testing.expect(t, sync.sema_wait_with_timeout(&dribbler.done, 60 * time.Second), "the dribbler ended")
+	testing.expect(t, dribbler.cut && !dribbler.served, "the dribbler below the floor kept its unit")
+	testing.expect(t, sync.sema_wait_with_timeout(&steady.done, 60 * time.Second), "the steady uploader ended")
+	testing.expect(t, steady.served, "the steady uploader above the floor was cut")
+	for th in threads {
+		thread.join(th)
+		thread.destroy(th)
+	}
+	testing.expect(t, server_memory(&run.s).record_evictions > 0, "no holder was cut")
+	server_shutdown(&run.s, deadline_after(&r, time.Second))
+	for i in 0 ..< len(attackers) {
+		testing.expect(t, sync.sema_wait_with_timeout(&attackers[i].done, 60 * time.Second), "a client ended")
+		thread.join(attack_threads[i])
+		thread.destroy(attack_threads[i])
+	}
+}
