@@ -247,6 +247,7 @@ HTTP_MAX_REDIRECTS :: http_api.MAX_REDIRECTS
 HTTP_Status :: http_api.HTTP_Status
 http_status_text :: http_api.status_text
 http_method_text :: http_api.method_text
+http_method_parse :: http_api.method_parse
 http_header_name_valid :: http_api.header_name_valid
 http_header_value_valid :: http_api.header_value_valid
 http_request_body_allowed :: http_api.request_body_allowed

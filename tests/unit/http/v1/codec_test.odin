@@ -181,7 +181,7 @@ request_head_reports_version_expectation_and_length :: proc(t: ^testing.T) {
 
 @(test)
 native_methods_encode_with_explicit_body_policy :: proc(t: ^testing.T) {
-	for method in ([]http.Method{.GET, .POST, .PATCH, .HEAD, .PUT, .DELETE, .OPTIONS}) {
+	for method in ([]http.Method{.GET, .POST, .PATCH, .HEAD, .PUT, .DELETE, .OPTIONS, .TRACE}) {
 		request := http.Request {
 			method = method,
 			url    = "https://example.com/resource",
@@ -202,14 +202,16 @@ native_methods_encode_with_explicit_body_policy :: proc(t: ^testing.T) {
 		testing.expect_value(t, err, http.request_body_allowed(method) ? http.HTTP_Error.None : .Invalid_Method)
 	}
 
-	request := http.Request {
-		method = cast(http.Method)999,
-		url    = "https://example.com/",
-	}
+	for method in ([]http.Method{.CONNECT, .Other, cast(http.Method)999}) {
+		request := http.Request {
+			method = method,
+			url    = "https://example.com/",
+		}
 
-	storage: [http.MAX_HEADER_SIZE]u8
-	_, err := request_encode(storage[:], request)
-	testing.expect_value(t, err, .Invalid_Method)
+		storage: [http.MAX_HEADER_SIZE]u8
+		_, err := request_encode(storage[:], request)
+		testing.expectf(t, err == .Invalid_Method, "%v: %v", method, err)
+	}
 }
 
 @(test)

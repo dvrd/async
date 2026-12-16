@@ -378,6 +378,9 @@ stable	HTTP_Method.HEAD	member	-
 stable	HTTP_Method.PUT	member	-
 stable	HTTP_Method.DELETE	member	-
 stable	HTTP_Method.OPTIONS	member	-
+stable	HTTP_Method.CONNECT	member	-
+stable	HTTP_Method.TRACE	member	-
+stable	HTTP_Method.Other	member	-
 stable	HTTP_Parse_Error	alias	http_api.Error
 stable	HTTP_Parse_Error	target	union #shared_nil
 stable	HTTP_Parse_Error	variant	HTTP_Error
@@ -4217,6 +4220,8 @@ internal	http_header_name_valid	alias	http_api.header_name_valid
 internal	http_header_name_valid	target	proc(s: string) -> bool
 internal	http_header_value_valid	alias	http_api.header_value_valid
 internal	http_header_value_valid	target	proc(s: string) -> bool
+internal	http_method_parse	alias	http_api.method_parse
+internal	http_method_parse	target	proc(text: string) -> (method: Method, error: Error)
 internal	http_method_text	alias	http_api.method_text
 internal	http_method_text	target	proc(method: Method) -> string
 internal	http_request_body_allowed	alias	http_api.request_body_allowed

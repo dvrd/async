@@ -6,6 +6,15 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed after it, so a consumer moving its pin from `v0.13.2` to the next release needs those.
 
+### Shared HTTP types: every method, `http.Response` and `http.Received_Request` (`shared:async/http`)
+
+surf, Saba and auth/http each kept their own copies of the method, header, request and response types, and a server could receive a method that `http.Method` had no member for. `shared:async/http` now carries the types all of them share.
+
+- **`http.Method` covers every method a server can receive (breaking).** It gains `CONNECT`, `TRACE` and `Other`, the member for any other token (`PROPFIND`, `M-SEARCH`). `http.method_parse(text) -> (Method, http.Error)` (root `http_method_parse`) maps a token exactly and case-sensitively (RFC 9110 section 9.1: `get` is `.Other`, not `.GET`); a text that is no token is `.Invalid_Method`. `method_text` names `CONNECT` and `TRACE`; `.Other` has no fixed text, so `method_text(.Other)` is `""` and the caller keeps the token. The client refuses `.Other` (no token to send) and a plain `.CONNECT` (a tunnel needs an authority-form target and no client opens one; an extended CONNECT still goes through `h2_tunnel_open` and `h3_tunnel_open`) with `.Invalid_Method`, as it refused an out-of-range member. `.TRACE` is sent, retried as idempotent (RFC 9110 section 9.2.2), and `request_body_allowed(.TRACE)` is false (section 9.3.8: a client must not send content in a TRACE request). `request_method(r)` still returns the token.
+- **Hosts check:**
+  - surf: an exhaustive `switch` on `http.Method` (or `async.HTTP_Method`) needs cases for `.CONNECT`, `.TRACE` and `.Other`, or `#partial`. Drop surf's own copies of `Method`, `Header` and `Request` for `http.Method`, `http.Header` and `http.Request` (root `HTTP_Method`, `HTTP_Header`, `HTTP_Request`).
+  - Saba and auth/http: a handler that maps the request's method string by hand calls `http.method_parse` instead and keeps the string for `.Other`.
+
 ### HTTP/3 requests take their storage from the memory plan (plan 148)
 
 An HTTP/3 request allocated and zeroed its stream buffer, field table and octets and response wire (about 48 KB at the default field limits), and wiped and freed them after, whenever its connection had more than four requests open; the facade allocated its record, its header copies, its answer's fields and the unified server's `Server_Request` on top. A `Server` that speaks HTTP/3 now plans two more pools, `h3.request` (one request block per request stream, `http3.request_block_bytes` of the listeners' configuration) and `h3.slot_page` (as many pages of stream slots), which share 10% of what the workers leave of `memory_limit` (about 1,900 requests at 1 GiB), and plans `request.block` and `request.large` for HTTP/3 too: each request's record lives in an arena on its worker's `request.block` pool. A request block is wiped only where its request wrote, when it is given back.

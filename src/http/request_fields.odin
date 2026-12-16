@@ -22,7 +22,7 @@ request_fields :: proc(
 
 	if protocol == "" {
 		method = method_text(request.method)
-		if method == "" {
+		if method == "" || request.method == .CONNECT {
 			return 0, .Invalid_Method
 		}
 

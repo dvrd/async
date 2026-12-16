@@ -215,6 +215,8 @@ root_aliases_the_http_vocabulary_and_tls_errors :: proc(t: ^testing.T) {
 	testing.expect(t, http_status_text(.OK) != "")
 	testing.expect_value(t, http_method_text(.GET), "GET")
 	testing.expect_value(t, http_method_text(.OPTIONS), "OPTIONS")
+	parsed, parse_error := http_method_parse("PROPFIND")
+	testing.expect(t, parse_error == nil && parsed == .Other)
 
 	testing.expect(t, http_header_name_valid("content-type"))
 	testing.expect(t, !http_header_name_valid("bad name") && !http_header_name_valid(""))

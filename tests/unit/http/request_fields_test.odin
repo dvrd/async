@@ -128,6 +128,11 @@ request_fields_content_length_rules :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, HTTP_Error.Invalid_Content_Length)
 	_, error = request_fields({method = .PUT, url = "https://h/"}, scratch[:], out[:], -2)
 	testing.expect_value(t, error, HTTP_Error.Invalid_Content_Length)
+	count, error = request_fields({method = .TRACE, url = "https://h/"}, scratch[:], out[:], 0)
+	testing.expect(t, error == nil && count == 4)
+	testing.expect_value(t, out[0], Header{":method", "TRACE"})
+	_, error = request_fields({method = .TRACE, url = "https://h/"}, scratch[:], out[:], 1)
+	testing.expect_value(t, error, HTTP_Error.Invalid_Content_Length)
 }
 
 @(test)
@@ -140,6 +145,8 @@ request_fields_extended_connect :: proc(t: ^testing.T) {
 	testing.expect_value(t, out[0], Header{":method", "CONNECT"})
 	testing.expect_value(t, out[3], Header{":path", "/chat"})
 	testing.expect_value(t, out[4], Header{":protocol", "websocket"})
+	count, error = request_fields({method = .CONNECT, url = "https://h/"}, scratch[:], out[:], -1, "websocket")
+	testing.expect(t, error == nil && count == 5)
 	_, error = request_fields({url = "https://h/"}, scratch[:], out[:], -1, "web socket")
 	testing.expect_value(t, error, HTTP_Error.Invalid_Header)
 	_, error = request_fields({url = "https://h/"}, scratch[:], out[:], 0, "websocket")
@@ -152,8 +159,10 @@ request_fields_reports_each_error :: proc(t: ^testing.T) {
 	out: [8]Header
 	_, error := request_fields({method = .GET, url = "ftp://h/"}, scratch[:], out[:])
 	testing.expect_value(t, error, HTTP_Error.Invalid_URL)
-	_, error = request_fields({method = Method(99), url = "https://h/"}, scratch[:], out[:])
-	testing.expect_value(t, error, HTTP_Error.Invalid_Method)
+	for method in ([]Method{.CONNECT, .Other, Method(99)}) {
+		_, error = request_fields({method = method, url = "https://h/"}, scratch[:], out[:])
+		testing.expectf(t, error == .Invalid_Method, "%v: %v", method, error)
+	}
 	_, error = request_fields({method = .GET, url = "https://h/", headers = {{"bad name", "x"}}}, scratch[:], out[:])
 	testing.expect_value(t, error, HTTP_Error.Invalid_Header)
 	_, error = request_fields({method = .GET, url = "https://h/", headers = {{"x", "a\r\nb"}}}, scratch[:], out[:])

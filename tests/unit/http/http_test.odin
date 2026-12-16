@@ -241,6 +241,46 @@ url_parse_refuses_malformed_urls :: proc(t: ^testing.T) {
 }
 
 @(test)
+method_parse_maps_exact_tokens :: proc(t: ^testing.T) {
+	for method in Method {
+		if method == .Other {
+			continue
+		}
+
+		parsed, error := method_parse(method_text(method))
+		testing.expectf(t, error == nil && parsed == method, "%v: %v %v", method, parsed, error)
+	}
+
+	for text in ([]string{"CONNECT", "TRACE"}) {
+		parsed, error := method_parse(text)
+		testing.expectf(t, error == nil && method_text(parsed) == text, "%q: %v", text, parsed)
+	}
+
+	for text in ([]string{"get", "Get", "connect", "trace", "PROPFIND", "M-SEARCH", "!#$%&'*+-.^_`|~"}) {
+		parsed, error := method_parse(text)
+		testing.expectf(t, error == nil && parsed == .Other, "%q: %v %v", text, parsed, error)
+	}
+
+	testing.expect_value(t, method_text(.Other), "")
+}
+
+@(test)
+method_parse_refuses_invalid_tokens :: proc(t: ^testing.T) {
+	for text in ([]string{"", " GET", "GET ", "G ET", "GET\r", "GE\x00T", "(GET)", "GÉT", "GET/1"}) {
+		parsed, error := method_parse(text)
+		testing.expectf(t, error == .Invalid_Method && parsed == .Other, "%q: %v %v", text, parsed, error)
+	}
+}
+
+@(test)
+request_body_allowed_refuses_get_head_and_trace :: proc(t: ^testing.T) {
+	for method in Method {
+		expected := method != .GET && method != .HEAD && method != .TRACE
+		testing.expectf(t, request_body_allowed(method) == expected, "%v", method)
+	}
+}
+
+@(test)
 response_body_allowed_keys_on_exact_head :: proc(t: ^testing.T) {
 	testing.expect(t, !response_body_allowed(200, "HEAD"))
 	for method in ([]string{"head", "Head", "GET", "get", "PURGE", ""}) {

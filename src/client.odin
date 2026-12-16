@@ -1310,7 +1310,7 @@ client_tcp_deadline :: proc(c: ^Client, deadline: Deadline) -> Deadline {
 
 client_method_idempotent :: proc(method: http.Method) -> bool {
 	#partial switch method {
-	case .GET, .HEAD, .OPTIONS, .PUT, .DELETE:
+	case .GET, .HEAD, .OPTIONS, .PUT, .DELETE, .TRACE:
 		return true
 	}
 

@@ -21,6 +21,9 @@ Method :: enum {
 	PUT,
 	DELETE,
 	OPTIONS,
+	CONNECT,
+	TRACE,
+	Other,
 }
 
 Header :: struct {
@@ -223,13 +226,33 @@ method_text :: proc(method: Method) -> string {
 		return "DELETE"
 	case .OPTIONS:
 		return "OPTIONS"
+	case .CONNECT:
+		return "CONNECT"
+	case .TRACE:
+		return "TRACE"
+	case .Other:
+		return ""
 	}
 
 	return ""
 }
 
+method_parse :: proc(text: string) -> (method: Method, error: Error) {
+	if !header_name_valid(text) {
+		return .Other, .Invalid_Method
+	}
+
+	for known in Method {
+		if known != .Other && method_text(known) == text {
+			return known, nil
+		}
+	}
+
+	return .Other, nil
+}
+
 request_body_allowed :: proc(method: Method) -> bool {
-	return method != .GET && method != .HEAD
+	return method != .GET && method != .HEAD && method != .TRACE
 }
 
 response_body_allowed :: proc(status: int, request_method: string = "") -> bool {

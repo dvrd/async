@@ -206,7 +206,7 @@ request_validate_profile :: proc(request: http.Request, upgrade: bool) -> http.E
 		return .Invalid_Config
 	}
 
-	if http.method_text(request.method) == "" {
+	if http.method_text(request.method) == "" || request.method == .CONNECT {
 		return .Invalid_Method
 	}
 

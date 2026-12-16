@@ -154,15 +154,20 @@ client_retry_follows_gos_rule :: proc(t: ^testing.T) {
 	testing.expect(t, client_retry_allowed(&c, x), "a GET on a reused connection that ended before its head")
 	x._h1._failure = .IO_Failed
 	testing.expect(t, client_retry_allowed(&c, x), "a write or read error")
-	for method in ([]HTTP_Method{.HEAD, .OPTIONS, .PUT, .DELETE}) {
+	for method in ([]HTTP_Method{.HEAD, .OPTIONS, .PUT, .DELETE, .TRACE}) {
 		request := HTTP_Request {
 			method = method,
 		}
 		h1(x, &request)
 		testing.expectf(t, client_retry_allowed(&c, x), "%v is idempotent", method)
 	}
-	h1(x, &post)
-	testing.expect(t, !client_retry_allowed(&c, x), "not a POST")
+	for method in ([]HTTP_Method{.POST, .PATCH, .CONNECT, .Other}) {
+		request := HTTP_Request {
+			method = method,
+		}
+		h1(x, &request)
+		testing.expectf(t, !client_retry_allowed(&c, x), "%v is not idempotent", method)
+	}
 	h1(x, &get)
 	x._reused = false
 	testing.expect(t, !client_retry_allowed(&c, x), "not on a fresh connection")
