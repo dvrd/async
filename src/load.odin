@@ -299,6 +299,7 @@ block_pools_init :: proc(
 		regions.blocks,
 		REQUEST_BLOCK_BYTES,
 		storage[:workers],
+		len(regions.blocks) / REQUEST_BLOCK_BYTES,
 	)
 
 	if initialized == .None {
