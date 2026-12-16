@@ -1165,6 +1165,12 @@ internal	Budget_Allocator_Error.Invalid_Argument	member	-
 internal	Budget_Allocator_Error.Overflow	member	-
 internal	Budget_Allocator_Error.Unsupported_Mode	member	-
 internal	Budget_Allocator_Error.Exhausted	member	-
+internal	Budget_Arena_Guard	alias	budget.Arena_Guard
+internal	Budget_Arena_Guard	target	struct
+internal	Budget_Arena_Guard.arena	field	^Arena
+internal	Budget_Arena_Guard.check	field	proc(guard: ^Arena_Guard) -> bool
+internal	Budget_Arena_Guard.user	field	rawptr
+internal	Budget_Arena_Guard.serial	field	u64
 internal	Budget_Binding	alias	budget.Binding
 internal	Budget_Binding	target	struct
 internal	Budget_Binding_Config	alias	budget.Config
@@ -3620,7 +3626,7 @@ internal	h1_exchange_wire	proc	proc(x: ^H1_Exchange, buffer: []u8) -> (int, Erro
 internal	h1_exchange_write	proc	proc(x: ^H1_Exchange, data: []u8) -> (int, Error)
 internal	h1_failure_cause	proc	proc(error: Error, failure: http.Error, decode: Coding_Decode_Error, refusal: budget.Scope_Error) -> Error
 internal	h1_final_step	proc	proc(c: ^H1_Server) -> (result: Resume_Result, more: bool)
-internal	h1_handler_allocator_guard	proc	proc(user: rawptr) -> bool
+internal	h1_handler_allocator_check	proc	proc(guard: ^Budget_Arena_Guard) -> bool
 internal	h1_head_acquire	proc	proc(c: ^H1_Server) -> budget.Error
 internal	h1_head_block_give	proc	proc(c: ^H1_Server)
 internal	h1_head_block_wanted	proc	proc(c: ^H1_Server) -> bool

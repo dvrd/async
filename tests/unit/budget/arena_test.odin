@@ -393,8 +393,10 @@ an_arena_is_seeded_with_a_block_taken_beforehand :: proc(t: ^testing.T) {
 }
 
 // The guarded allocator is an arena allocator for every check (an exchange
-// refuses its storage as a chunk), and its guard refuses an allocation and
-// ignores a free when false.
+// refuses its storage as a chunk). Its guard refuses an allocation and
+// ignores a free when its check is false; free_all is refused always (the
+// arena holds its owner's storage too), and an arena destroyed since
+// refuses every allocation.
 @(test)
 arena_guarded_allocator_is_an_arena_allocator_behind_its_guard :: proc(t: ^testing.T) {
 	region, error := mem.alloc_bytes(4 * 4096, BLOCK_ALIGNMENT)
@@ -408,19 +410,27 @@ arena_guarded_allocator_is_an_arena_allocator_behind_its_guard :: proc(t: ^testi
 	defer block_pool_destroy(&pool)
 	arena: Arena
 	testing.expect_value(t, arena_init(&arena, &pool, {}, 4 * 4096), Scope_Error.None)
-	defer arena_destroy(&arena)
 	@(static) allowed: bool
 	allowed = true
-	arena.guard = proc(user: rawptr) -> bool { return allowed }
-	allocator := arena_guarded_allocator(&arena)
+	guard := Arena_Guard {
+		arena = &arena,
+		check = proc(guard: ^Arena_Guard) -> bool { return allowed },
+	}
+	allocator := arena_guarded_allocator(&guard)
 	testing.expect(t, is_arena_allocator(allocator), "an arena allocator")
 	bytes, made := mem.alloc_bytes(100, allocator = allocator)
 	testing.expect_value(t, made, nil)
 	testing.expect_value(t, len(bytes), 100)
 	_, _, admitted, _ := admit_chunk({}, bytes, allocator, false, {})
 	testing.expect_value(t, admitted, Admission_Error.Invalid)
+	testing.expect_value(t, mem.free_all(allocator), mem.Allocator_Error.Mode_Not_Implemented)
+	testing.expect(t, arena.first != nil, "free_all left the arena as it was")
 	allowed = false
 	_, refused := mem.alloc_bytes(100, allocator = allocator)
 	testing.expect_value(t, refused, mem.Allocator_Error.Out_Of_Memory)
 	testing.expect_value(t, mem.free_bytes(bytes, allocator), nil)
+	allowed = true
+	arena_destroy(&arena)
+	_, gone := mem.alloc_bytes(100, allocator = allocator)
+	testing.expect_value(t, gone, mem.Allocator_Error.Out_Of_Memory)
 }

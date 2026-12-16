@@ -44,10 +44,17 @@ Arena :: struct {
 	limit_bytes: int,
 	// The arena's refusals and allocation failures.
 	stats:   Arena_Stats,
-	// arena_guarded_allocator's check, run before each of its calls: false
-	// refuses an allocation and ignores a free. nil: always allowed.
-	guard:      proc(user: rawptr) -> bool,
-	guard_user: rawptr,
+}
+
+// What arena_guarded_allocator checks before each call: check(guard) false
+// refuses an allocation and ignores a free. serial and user are the
+// owner's, for check to tell one use of the arena from another (a request
+// from the next), since an allocator kept past its use still points here.
+Arena_Guard :: struct {
+	arena:  ^Arena,
+	check:  proc(guard: ^Arena_Guard) -> bool,
+	user:   rawptr,
+	serial: u64,
 }
 
 Arena_Stats :: struct {
@@ -454,13 +461,17 @@ arena_poison :: proc(block: ^Arena_Block, offset: int) {
 	sanitizer.address_poison((cast([^]u8)block)[offset:block.bytes])
 }
 
-// The arena's allocator behind its guard (Arena.guard): for storage handed
+// guard's arena's allocator behind guard (Arena_Guard): for storage handed
 // to code whose lifetime the arena's owner does not control, such as a
 // request handler. It is an arena allocator for every check
-// (is_arena_allocator), so admit_chunk refuses its storage too.
-arena_guarded_allocator :: proc(arena: ^Arena) -> mem.Allocator {
-	assert(arena != nil)
-	return { arena_guarded_allocator_proc, arena }
+// (is_arena_allocator), so admit_chunk refuses its storage too. Free_All is
+// refused: the arena holds its owner's storage too. An arena destroyed since
+// (no pool) refuses every allocation.
+arena_guarded_allocator :: proc(guard: ^Arena_Guard) -> mem.Allocator {
+	assert(guard != nil)
+	assert(guard.arena != nil)
+	assert(guard.check != nil)
+	return { arena_guarded_allocator_proc, guard }
 }
 
 arena_guarded_allocator_proc :: proc(
@@ -474,18 +485,21 @@ arena_guarded_allocator_proc :: proc(
 	[]u8,
 	mem.Allocator_Error,
 ) {
-	arena := cast(^Arena)data
+	guard := cast(^Arena_Guard)data
+	arena := guard.arena
 
-	if mode == .Query_Features || mode == .Query_Info {
-		return arena_allocator_proc(data, mode, size, alignment, old_memory, old_size, location)
+	switch mode {
+	case .Query_Features, .Query_Info:
+		return arena_allocator_proc(arena, mode, size, alignment, old_memory, old_size, location)
+	case .Free_All:
+		return nil, .Mode_Not_Implemented
+	case .Free:
+		if !guard.check(guard) || arena.pool == nil do return nil, nil
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if !guard.check(guard) || arena.pool == nil do return nil, .Out_Of_Memory
 	}
 
-	if arena.guard != nil && !arena.guard(arena.guard_user) {
-		if mode == .Free || mode == .Free_All do return nil, nil
-		return nil, .Out_Of_Memory
-	}
-
-	return arena_allocator_proc(data, mode, size, alignment, old_memory, old_size, location)
+	return arena_allocator_proc(arena, mode, size, alignment, old_memory, old_size, location)
 }
 
 is_arena_allocator :: proc(allocator: mem.Allocator) -> bool {

@@ -346,6 +346,9 @@ H1_Server :: struct {
 	_request_mu:        sync.Mutex,
 	_request_live:      bool,
 	_request_allocator: mem.Allocator,
+	// The guards of the handlers' arena allocators (h1_request_allocator),
+	// the current request's and the last one's.
+	_handler_guards:    [2]Budget_Arena_Guard,
 	_request_refusal:   budget.Scope_Error,
 	// The requests' storage: cleared when a request ends, its blocks back in
 	// the pool, or, with request_limits, opened on each request's scope and
@@ -2757,23 +2760,34 @@ h1_request_arena :: proc(c: ^H1_Server) -> budget.Scope_Error {
 //   or with the pool empty, an allocation is .Out_Of_Memory, for the
 //   handler to answer 503 or 413, or stream instead of buffering.
 // - On the connection's task after the request ended, the allocator
-//   refuses every allocation and ignores a free: an allocator kept from one
-//   request is not the next request's.
+//   refuses every allocation and ignores a free, and in the next request
+//   too: an allocator kept from one request is not the next request's (it
+//   cannot tell two requests later, which the handler must not reach).
+//   free_all is refused: the arena holds the request's head too.
 h1_request_allocator :: proc(c: ^H1_Server) -> mem.Allocator {
-	c._arena.guard, c._arena.guard_user = h1_handler_allocator_guard, c
+	// One guard per request, alternating: an allocator kept from the last
+	// request points at the other guard, whose serial is that request's.
+	guard := &c._handler_guards[c._requests % len(c._handler_guards)]
+	guard^ = {
+		arena  = &c._arena,
+		check  = h1_handler_allocator_check,
+		user   = c,
+		serial = u64(c._requests),
+	}
 
-	return budget.arena_guarded_allocator(&c._arena)
+	return budget.arena_guarded_allocator(guard)
 }
 
-// The handler's arena allocator's guard: on the connection's task, while a
-// request is in progress.
-h1_handler_allocator_guard :: proc(user: rawptr) -> bool {
-	c := cast(^H1_Server)user
+// The handler's arena allocator's check: on the connection's task, while
+// the request it was taken for is in progress.
+h1_handler_allocator_check :: proc(guard: ^Budget_Arena_Guard) -> bool {
+	c := cast(^H1_Server)guard.user
 
 	assert(c != nil)
 	// The arena is the connection task's: another thread would race it.
 	ensure(is_current_task(c._task), "async: request_allocator used off the request's task")
-	return c._self == c && c._request_live && c._arena.pool != nil
+	if c._self != c || !c._request_live do return false
+	return guard.serial == u64(c._requests)
 }
 
 // The library's own per-request storage beside the handler's arena: what

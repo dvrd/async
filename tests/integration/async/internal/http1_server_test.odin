@@ -3509,3 +3509,44 @@ h1_request_allocator_is_the_requests_arena :: proc(t: ^testing.T) {
 	testing.expect(t, seen.in_arena, "from the arena's block")
 	testing.expect(t, seen.large_refused, "past request_bytes refused")
 }
+
+// An allocator a handler kept from one request refuses in the next, and
+// free_all on the current one is refused, so neither reaches another
+// request's storage nor the head's (S2, S3).
+Arena_Stale :: struct {
+	kept:           mem.Allocator,
+	stale_refused:  bool,
+	free_all_error: mem.Allocator_Error,
+	path_after:     [16]u8,
+	path_n:         int,
+}
+
+@(test)
+h1_request_allocator_kept_past_its_request_is_refused :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	@(static) seen: Arena_Stale
+	seen = {}
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "hello"
+	f.config = {request_limits = {}}
+	f.on_request = proc(c: ^H1_Server) {
+		if seen.kept.procedure == nil {
+			seen.kept = h1_request_allocator(c)
+			return
+		}
+		_, error := mem.alloc_bytes(64, allocator = seen.kept)
+		seen.stale_refused = error == .Out_Of_Memory
+		seen.free_all_error = mem.free_all(h1_request_allocator(c))
+		seen.path_n = copy(seen.path_after[:], c._request.path)
+	}
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		for path in ([]string{"/first", "/second"}) {
+			send_all(client, fmt.tprintf("GET %s HTTP/1.1\r\nHost: a\r\n\r\n", path))
+			expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello")
+		}
+	})
+	testing.expect(t, seen.stale_refused, "the last request's allocator refused")
+	testing.expect_value(t, seen.free_all_error, mem.Allocator_Error.Mode_Not_Implemented)
+	testing.expect_value(t, string(seen.path_after[:seen.path_n]), "/second")
+}
