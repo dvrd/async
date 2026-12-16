@@ -22,7 +22,6 @@ H2_SERVER_DEFAULT_LIMITS :: H2_Limits {
 	hpack_table_bytes    = 4096,
 	retained_body_bytes  = 1048576,
 	body_chunks          = 64,
-	events               = 16,
 	control_frames       = 64,
 	pending_settings     = 4,
 	pending_pings        = 4,
@@ -1157,12 +1156,11 @@ H2_REAP_ROUNDS :: 8
 H2_Event_Outcome :: enum {
 	Release,
 	Taken,
-	Deferred,
 }
 
 H2_Driver_Hooks :: struct {
 	owner:   rawptr,
-	event:   proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outcome,
+	event:   proc(owner: rawptr, event: ^http2.Event_Payload) -> H2_Event_Outcome,
 	tunnel:  proc(owner: rawptr, state: ^H2_Tunnel_State),
 	streams: proc(owner: rawptr) -> bool,
 	rated:   proc(owner: rawptr) -> bool,
@@ -1239,7 +1237,6 @@ H2_Driver :: struct {
 	engine_more:                                bool,
 	fed_yield:                                  bool,
 	held_resumes:                               int,
-	deferred:                                   bool,
 	scope:                                      budget.Scope,
 	scope_owned:                                bool,
 	fed:                                        bool,
@@ -1375,6 +1372,8 @@ h2_driver_init :: proc(
 		return h2_engine_error(error)
 	}
 
+	sunk := http2.connection_sink(&d.engine, h2_driver_sink, d)
+	assert(sunk == nil)
 	d.engine_ready = true
 	signal_error: Error
 	d.signal, signal_error = signal_create(d.runtime, task)
@@ -1402,16 +1401,6 @@ h2_driver_destroy :: proc(d: ^H2_Driver) {
 	if d.engine_ready {
 		if view, borrowed := http2.connection_output_front(&d.engine); borrowed {
 			_ = http2.connection_output_advance(&d.engine, view.token, 0)
-		}
-
-		for _ in 0 ..< max(1, d.limits.events) {
-			event, ok := http2.connection_poll(&d.engine)
-
-			if !ok {
-				break
-			}
-
-			_ = http2.connection_event_release(&d.engine, event.token)
 		}
 
 		_ = http2.connection_destroy(&d.engine)
@@ -1915,57 +1904,24 @@ h2_driver_grow :: proc(d: ^H2_Driver) -> bool {
 	return http2.connection_reserve_streams(&d.engine, capacity) == nil
 }
 
-h2_driver_pump :: proc(d: ^H2_Driver) -> bool {
-	if !d.engine_ready {
-		return false
+h2_driver_sink :: proc(user: rawptr, event: ^http2.Event_Payload) {
+	d := cast(^H2_Driver)user
+	outcome := H2_Event_Outcome.Release
+
+	if state := h2_driver_event_tunnel(d, event); state != nil {
+		outcome = h2_tunnel_event(d, state, event)
+	} else {
+		outcome = d.hooks.event(d.hooks.owner, event)
 	}
 
-	progress := false
-	d.deferred = false
-
-	for _ in 0 ..< max(1, d.limits.events) {
-		event, ok := http2.connection_poll(&d.engine)
-
-		if !ok {
-			break
-		}
-
-		outcome := H2_Event_Outcome.Release
-
-		if state := h2_driver_event_tunnel(d, event.payload); state != nil {
-			outcome = h2_tunnel_event(d, state, event)
-		} else {
-			outcome = d.hooks.event(d.hooks.owner, event)
-		}
-
-		if outcome == .Deferred {
-			if deferred := http2.connection_event_defer(&d.engine, event.token); deferred != nil {
-				d.failed = true
-				h2_driver_record(d, h2_terminal_error(deferred))
-			}
-
-			d.deferred = true
-			break
-		}
-
-		progress = true
-		if data, is_data := event.payload.(http2.Data_Event); is_data {
-			if outcome == .Release {
-				_ = http2.connection_read_drop(&d.engine, data.stream)
-			}
-
-			_ = http2.connection_event_release(&d.engine, event.token)
-		} else if outcome == .Release {
-			_ = http2.connection_event_release(&d.engine, event.token)
-		}
+	if data, is_data := event.(http2.Data_Event); is_data && outcome == .Release {
+		_ = http2.connection_read_drop(&d.engine, data.stream)
 	}
-
-	return progress
 }
 
-h2_driver_event_tunnel :: proc(d: ^H2_Driver, payload: http2.Event_Payload) -> ^H2_Tunnel_State {
+h2_driver_event_tunnel :: proc(d: ^H2_Driver, event: ^http2.Event_Payload) -> ^H2_Tunnel_State {
 	handle: http2.Stream_Handle
-	#partial switch value in payload {
+	#partial switch value in event {
 	case http2.Data_Event:
 		handle = value.stream
 	case http2.Stream_End_Event:
@@ -2628,9 +2584,9 @@ h2_tunnel_server_draining :: proc(t: ^H2_Tunnel) -> bool {
 h2_tunnel_event :: proc(
 	d: ^H2_Driver,
 	state: ^H2_Tunnel_State,
-	view: http2.Event_View,
+	event: ^http2.Event_Payload,
 ) -> H2_Event_Outcome {
-	#partial switch value in view.payload {
+	#partial switch value in event {
 	case http2.Data_Event:
 		if state.closed {
 			return .Release
@@ -3000,11 +2956,11 @@ h2_server_tunnel_changed :: proc(owner: rawptr, state: ^H2_Tunnel_State) {
 	h2_server_mark(st)
 }
 
-h2_server_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outcome {
+h2_server_event :: proc(owner: rawptr, event: ^http2.Event_Payload) -> H2_Event_Outcome {
 	s := cast(^H2_Server)owner
 	d := &s._driver
 
-	#partial switch value in view.payload {
+	#partial switch value in event {
 	case http2.Headers_Event:
 		switch value.kind {
 		case .Request:
@@ -5380,10 +5336,6 @@ h2_server_pass :: proc(s: ^H2_Server, last: bool) -> bool {
 		if h2_driver_deadlines(d) {
 			progress = true
 		}
-
-		if h2_driver_pump(d) {
-			progress = true
-		}
 	}
 
 	if h2_server_run_handlers(s) {
@@ -5408,10 +5360,6 @@ h2_server_pass :: proc(s: ^H2_Server, last: bool) -> bool {
 		}
 
 		if h2_driver_engine(d) {
-			progress = true
-		}
-
-		if h2_driver_pump(d) {
 			progress = true
 		}
 

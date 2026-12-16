@@ -282,7 +282,6 @@ H2_Ping_Ack_Event :: http2_api.Ping_Ack_Event
 H2_Goaway_Event :: http2_api.Goaway_Event
 H2_Terminal_Event :: http2_api.Terminal_Event
 H2_Not_Processed_Event :: http2_api.Not_Processed_Event
-H2_Event_View :: http2_api.Event_View
 H2_Header_Summary :: http2_api.Header_Summary
 H2_Headers_Event :: http2_api.Headers_Event
 H2_Role :: http2_api.Role

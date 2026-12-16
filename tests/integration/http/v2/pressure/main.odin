@@ -77,7 +77,6 @@ config_for :: proc(role: h2.Role, scope: budget.Scope) -> h2.Config {
 	limits := h2.DEFAULT_LIMITS
 	limits.streams = 2
 	limits.reserved_streams = 0
-	limits.events = 1
 	limits.control_frames = 1
 	limits.body_chunks = 2
 	limits.retained_body_bytes = 64
@@ -188,48 +187,37 @@ Pair :: struct {
 	steps:          int,
 }
 
-poll :: proc(h: ^Host) {
-	for {
-		event, available := h2.connection_poll(&h.connection)
+host_sink :: proc(user: rawptr, event: ^h2.Event_Payload) {
+	h := cast(^Host)user
 
-		if !available {
-			return
-		}
-
-		taken := false
-		#partial switch value in event.payload {
-		case h2.Ready_Event:
-			h.ready = true
-		case h2.Peer_Settings_Event:
-			h.peer_window = value.settings.initial_window_size
-		case h2.Headers_Event:
-			if h.role == .Server {
-				if value.wire_stream_id == 1 {
-					h.slow = value.stream
-				} else {
-					h.cheap = value.stream; h.reply = value.stream
-				}
+	#partial switch value in event {
+	case h2.Ready_Event:
+		h.ready = true
+	case h2.Peer_Settings_Event:
+		h.peer_window = value.settings.initial_window_size
+	case h2.Headers_Event:
+		if h.role == .Server {
+			if value.wire_stream_id == 1 {
+				h.slow = value.stream
 			} else {
-				if value.wire_stream_id == 1 {
-					h.slow_responses += 1
-				} else {
-					h.cheap_responses += 1
-				}
+				h.cheap = value.stream; h.reply = value.stream
 			}
-		case h2.Data_Event:
-			assert(h.role == .Server && value.wire_stream_id == 1 && h.body_bytes == 0)
-			h.body_bytes += int(value.octets)
-		case h2.Stream_End_Event:
-			if h.role == .Server && value.wire_stream_id == 1 {
-				h.reply = value.stream
+		} else {
+			if value.wire_stream_id == 1 {
+				h.slow_responses += 1
+			} else {
+				h.cheap_responses += 1
 			}
-		case h2.Reset_Event, h2.Terminal_Event, h2.Not_Processed_Event:
-			assert(false, "unexpected pressure terminal/reset")
 		}
-
-		if !taken {
-			assert(h2.connection_event_release(&h.connection, event.token) == nil)
+	case h2.Data_Event:
+		assert(h.role == .Server && value.wire_stream_id == 1 && h.body_bytes == 0)
+		h.body_bytes += int(value.octets)
+	case h2.Stream_End_Event:
+		if h.role == .Server && value.wire_stream_id == 1 {
+			h.reply = value.stream
 		}
+	case h2.Reset_Event, h2.Terminal_Event, h2.Not_Processed_Event:
+		assert(false, "unexpected pressure terminal/reset")
 	}
 }
 
@@ -271,8 +259,6 @@ transfer :: proc(from, to: ^Host, tap: ^Tap) {
 step :: proc(p: ^Pair) {
 	p.steps += 1
 	assert(p.steps < 1_000_000, "bounded pressure executor stalled")
-	poll(&p.client)
-	poll(&p.server)
 	reply(&p.server)
 	cf := h2.connection_flush(&p.client.connection, 8)
 	sf := h2.connection_flush(&p.server.connection, 1)
@@ -282,8 +268,6 @@ step :: proc(p: ^Pair) {
 	assert(cl.error == nil && sl.error == nil && cl.work_used <= 1 && sl.work_used <= 1)
 	transfer(&p.client, &p.server, &p.up)
 	transfer(&p.server, &p.client, &p.down)
-	poll(&p.client)
-	poll(&p.server)
 }
 
 settings_idle :: proc(h: ^Host) -> bool {
@@ -333,6 +317,8 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 		h2.connection_init(&p.server.connection, config_for(.Server, server_scope), {header_sections = 1}, a) ==
 		nil,
 	)
+	assert(h2.connection_sink(&p.client.connection, host_sink, &p.client) == nil)
+	assert(h2.connection_sink(&p.server.connection, host_sink, &p.server) == nil)
 
 	for {
 		step(&p)

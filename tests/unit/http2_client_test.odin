@@ -15,7 +15,6 @@ h2_client_default_limits_are_surfs :: proc(t: ^testing.T) {
 	testing.expect_value(t, H2_CLIENT_DEFAULT_LIMITS.streams, 8)
 	testing.expect_value(t, H2_CLIENT_DEFAULT_LIMITS.reserved_streams, 0)
 	testing.expect_value(t, H2_CLIENT_DEFAULT_LIMITS.work_per_feed, 8192)
-	testing.expect_value(t, H2_CLIENT_DEFAULT_LIMITS.events, 32)
 	testing.expect_value(t, http2.receive_window_effective(H2_CLIENT_DEFAULT_LIMITS), i64(16 << 20))
 	testing.expect_value(t, http2.stream_receive_window_effective(H2_CLIENT_DEFAULT_LIMITS), i64(65536))
 	testing.expect_value(t, http2.stream_receive_window_max_effective(H2_CLIENT_DEFAULT_LIMITS), i64(4 << 20))
@@ -314,18 +313,18 @@ h2_client_failure_after_a_head_is_not_unprocessed :: proc(t: ^testing.T) {
 				h2_client_head(c, x, http2.Headers_Event{stream = x._handle, kind = .Response, summary = {status = status}})
 				testing.expect(t, x._started, "a head did not start the response")
 			}
-			view: http2.Event_View
+			view: http2.Event_Payload
 			switch event {
 			case .Refused:
-				view.payload = http2.Reset_Event{stream = x._handle, wire_stream_id = 3, code = .Refused_Stream, remote = true}
+				view = http2.Reset_Event{stream = x._handle, wire_stream_id = 3, code = .Refused_Stream, remote = true}
 			case .Not_Processed:
-				view.payload = http2.Not_Processed_Event{stream = x._handle, code = .Refused_Stream, reason = .Peer_Refused}
+				view = http2.Not_Processed_Event{stream = x._handle, code = .Refused_Stream, reason = .Peer_Refused}
 			case .Closed:
 				c._goaway, c._goaway_last = true, 1
 				h2_client_close_all(c)
 			}
 			if event != .Closed {
-				_ = h2_client_event(c, view)
+				_ = h2_client_event(c, &view)
 			}
 			testing.expectf(t, x._error != nil, "status %d, %v: the exchange did not fail", status, event)
 			testing.expectf(
@@ -394,10 +393,8 @@ h2_client_keeps_a_complete_response_reset_with_a_code :: proc(t: ^testing.T) {
 		x._response.status = 413
 		exchanges := []^H2_Exchange{x}
 		c._exchanges = exchanges
-		view := http2.Event_View {
-			payload = http2.Reset_Event{stream = x._handle, wire_stream_id = 1, code = .Cancel, remote = true},
-		}
-		_ = h2_client_event(c, view)
+		view: http2.Event_Payload = http2.Reset_Event{stream = x._handle, wire_stream_id = 1, code = .Cancel, remote = true}
+		_ = h2_client_event(c, &view)
 		if ended {
 			testing.expectf(t, x._error == nil, "a complete response was failed: %v", x._error)
 			testing.expect(t, x._finished && x._closed, "the exchange did not end as complete")
@@ -424,10 +421,8 @@ h2_client_reports_its_own_reset_as_a_bound_or_invalid_data :: proc(t: ^testing.T
 			x._method = "GET"
 			exchanges := []^H2_Exchange{x}
 			c._exchanges = exchanges
-			view := http2.Event_View {
-				payload = http2.Reset_Event{stream = x._handle, wire_stream_id = 1, code = code, remote = remote},
-			}
-			_ = h2_client_event(c, view)
+			view: http2.Event_Payload = http2.Reset_Event{stream = x._handle, wire_stream_id = 1, code = code, remote = remote}
+			_ = h2_client_event(c, &view)
 			switch {
 			case remote:
 				testing.expectf(t, x._error == .Peer_Reset, "%v from the peer: %v", code, x._error)
@@ -454,10 +449,8 @@ h2_client_sent_code_is_the_code_of_its_own_goaway :: proc(t: ^testing.T) {
 		testing.expect_value(t, h2_client_sent_code(c), u32(0))
 		failure_before := h2_client_failure(c)
 		testing.expect_value(t, failure_before, nil)
-		view := http2.Event_View {
-			payload = http2.Terminal_Event{error = code, code = code},
-		}
-		_ = h2_client_event(c, view)
+		view: http2.Event_Payload = http2.Terminal_Event{error = code, code = code}
+		_ = h2_client_event(c, &view)
 		testing.expect_value(t, h2_client_sent_code(c), u32(code))
 		testing.expect_value(t, h2_client_peer_code(c), u32(0))
 		testing.expect(t, c._driver.failed, "the engine's end failed the connection")
@@ -501,18 +494,13 @@ h2_client_open_fails_a_head_over_the_servers_list_size :: proc(t: ^testing.T) {
 	}
 	assert(http2.connection_init(&d.engine, config, options, heap) == nil)
 	defer assert(http2.connection_destroy(&d.engine) == nil)
+	sink: H2_Test_Sink
+	h2_test_sink_attach(&d.engine, &sink)
 	wire := make([dynamic]u8, heap)
 	defer delete(wire)
 	h2_pool_frame(&wire, 4, 0, 0, []u8{0, 6, 0, 0, 0x04, 0})
 	fed := http2.connection_feed(&d.engine, wire[:], 1 << 20)
 	assert(fed.error == nil && fed.consumed == len(wire))
-	for {
-		view, ok := http2.connection_poll(&d.engine)
-		if !ok {
-			break
-		}
-		assert(http2.connection_event_release(&d.engine, view.token) == nil)
-	}
 
 	occupant: H2_Exchange
 	exchanges := []^H2_Exchange{&occupant, nil}

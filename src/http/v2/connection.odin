@@ -25,9 +25,10 @@ Resolved_Engine_Options :: struct {
 }
 
 Connection :: struct {
-	_self:  ^Connection,
-	_state: ^Connection_State,
-	_busy:  bool,
+	_self:    ^Connection,
+	_state:   ^Connection_State,
+	_busy:    bool,
+	_sinking: bool,
 }
 
 Connection_State :: struct {
@@ -42,7 +43,7 @@ Connection_State :: struct {
 	_local_settings: Settings_Pending,
 	_peer:           Peer_Settings,
 	_pool:           ^Detached_Pool,
-	_events:         Event_State,
+	_sink:           Sink_State,
 	_output:         Output_State,
 	_inbound:        Receive_State,
 	_send:           Send_State,
@@ -70,7 +71,7 @@ Connection_Stats :: struct {
 	metadata_capacity, max_stream_capacity, header_sections, data_slots: int,
 	hpack_table_target, protocol_table_capacity:                         u32,
 	control_frame_bytes, output_capacity, output_count, output_bytes:    int,
-	output_borrowed, event_borrowed:                                     bool,
+	output_borrowed:                                                     bool,
 	output_generation_exhausted:                                         bool,
 	local_settings_pending:                                              int,
 	unproductive_left:                                                   int,
@@ -295,15 +296,6 @@ connection_state_init :: proc(s: ^Connection_State) -> Error {
 	}
 
 	s._pool = pool
-	if error = events_init(
-		&s._events,
-		s._streams._owner_id,
-		config.limits.events,
-		allocator,
-	); error != nil {
-		return error
-	}
-
 	if error = control_init(
 		&s._output,
 		config.limits.control_frames,
@@ -466,7 +458,6 @@ connection_stats :: proc(c: ^Connection) -> (Connection_Stats, bool) {
 			output_count = s._output._count,
 			output_bytes = output_bytes,
 			output_borrowed = s._output._borrowed,
-			event_borrowed = events_borrowed(&s._events),
 			output_generation_exhausted = s._output._generation_exhausted,
 			local_settings_pending = pending.count,
 			unproductive_left = s._inbound._unproductive_left,
@@ -481,7 +472,7 @@ connection_destroy :: proc(c: ^Connection) -> Error {
 		return {}
 	}
 
-	if c._busy {
+	if c._busy || c._sinking {
 		return .Invalid_State
 	}
 
@@ -495,7 +486,7 @@ connection_destroy :: proc(c: ^Connection) -> Error {
 
 	s := c._state
 
-	if s._output._borrowed || events_borrowed(&s._events) {
+	if s._output._borrowed {
 		return .Invalid_State
 	}
 
@@ -510,7 +501,7 @@ connection_state_destroy :: proc(s: ^Connection_State) {
 	inbound_destroy(s)
 	lifecycle_state_destroy(s)
 	control_destroy(&s._output)
-	_ = events_destroy(&s._events)
+	sink_destroy(&s._sink)
 	detached_pool_release(&s._pool)
 
 	for runtime in s._runtime {

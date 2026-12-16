@@ -129,7 +129,7 @@ inbound_destroy :: proc(s: ^Connection_State) {
 }
 
 connection_feed :: proc(c: ^Connection, src: []u8, work: u32 = 0) -> Feed_Result {
-	if !connection_valid(c) || c._busy {
+	if !connection_valid(c) || c._busy || !sink_ready(c) {
 		return { error = .Invalid_State }
 	}
 
@@ -169,6 +169,21 @@ connection_feed :: proc(c: ^Connection, src: []u8, work: u32 = 0) -> Feed_Result
 
 	c._busy = true
 	result := receive_feed(s, src, budget)
+
+	for s._sink._pending != nil {
+		lifecycle_disposal_finish(c)
+		sink_deliver(c)
+		c._busy = true
+
+		if result.error != nil { break }
+		if result.work_used >= budget { break }
+		if result.status == .Backpressure && result.reason != .Events { break }
+
+		more := receive_feed(s, src[result.consumed:], budget - result.work_used)
+		more.consumed += result.consumed
+		more.work_used += result.work_used
+		result = more
+	}
 
 	if result.consumed > 0 || result.work_used > 0 || result.error != nil {
 		s._send.wake = true
@@ -413,7 +428,7 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 	credit_blocked := false
 
 	for result.work_used < work {
-		if lifecycle_disposal_pending(s) {
+		if lifecycle_disposal_pending(s) || s._sink._pending != nil {
 			return result
 		}
 
@@ -1296,7 +1311,7 @@ receive_data_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 		return receive_data_end(s)
 	}
 
-	if !events_data_room(&s._events, r._selected_handle, u32(len(r._body_data))) {
+	if s._sink._pending != nil {
 		return { status = .Backpressure, reason = .Events }
 	}
 
@@ -1314,15 +1329,14 @@ receive_data_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 		r._held_sweep = true
 	}
 
-	error := events_enqueue_data(
-		&s._events,
-		{
+	error := sink_publish(
+		s,
+		Data_Event{
 			stream = r._selected_handle,
 			wire_stream_id = r._header.stream_id,
 			octets = u32(len(r._body_data)),
 			end_stream = r._body_end,
 		},
-		runtime._lifetime,
 	)
 	if error != nil {
 		return { work_used = 1, error = .Internal_Error, scope = .Connection }
@@ -1338,10 +1352,9 @@ receive_data_end :: proc(s: ^Connection_State) -> Receive_Step {
 	reset := valid && info.state == .Closed && info.close_reason != .End_Stream
 
 	if r._body_end && !reset {
-		if error := events_enqueue(
-			&s._events,
+		if error := sink_publish(
+			s,
 			Stream_End_Event{ stream = r._selected_handle, wire_stream_id = r._header.stream_id },
-			r._selected_runtime._lifetime,
 		); error != nil {
 			return { status = .Backpressure, reason = .Events }
 		}
@@ -1388,7 +1401,7 @@ receive_control :: proc(s: ^Connection_State) -> Receive_Step {
 		r._peer_goaway_debug_len = copy(r._peer_goaway_debug[:], payload.debug)
 		debug := r._peer_goaway_debug[:r._peer_goaway_debug_len]
 
-		if error := events_enqueue(&s._events, Goaway_Event{ cutoff, payload.code, debug });
+		if error := sink_publish(s, Goaway_Event{ cutoff, payload.code, debug });
 		   error != nil {
 			return { status = .Backpressure, reason = .Events }
 		}
@@ -1745,7 +1758,7 @@ receive_terminal_step :: proc(s: ^Connection_State) -> Receive_Step {
 	}
 
 	if r._terminal_event_pending {
-		if error := events_enqueue(&s._events, Terminal_Event{ r._terminal, r._terminal_code });
+		if error := sink_publish(s, Terminal_Event{ r._terminal, r._terminal_code });
 		   error != nil {
 			return { status = .Backpressure, reason = .Events }
 		}
@@ -2551,17 +2564,14 @@ control_settings_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			failure: Error
 
 			if tx.notify_at == 0 {
-				failure = events_enqueue(
-					&s._events,
-					Peer_Settings_Event{ settings = tx.preview.next },
-				)
+				failure = sink_publish(s, Peer_Settings_Event{ settings = tx.preview.next })
 
 				if failure == nil {
 					tx.notify_at = 1
 				}
 
 			} else if tx.startup && tx.notify_at == 1 {
-				failure = events_enqueue(&s._events, Ready_Event{})
+				failure = sink_publish(s, Ready_Event{})
 
 				if failure == nil {
 					s._inbound._ready = true
@@ -3163,12 +3173,8 @@ control_ping_ack :: proc(s: ^Connection_State, opaque: [8]u8) -> Receive_Step {
 		return { work_used = 1 }
 	}
 
-	if _, error := events_enqueue_index(&s._events); error != nil {
-		if error == HTTP2_Error.Limit_Exceeded {
-			return { status = .Backpressure, reason = .Events }
-		}
-
-		return { work_used = 1, error = .Internal_Error, scope = .Connection }
+	if s._sink._pending != nil {
+		return { status = .Backpressure, reason = .Events }
 	}
 
 	if error, scope := control_ping_begin_guard(s); error != nil {
@@ -3206,7 +3212,7 @@ control_ping_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			continue
 		}
 
-		error := events_enqueue(&s._events, Ping_Ack_Event{ p._ack_opaque })
+		error := sink_publish(s, Ping_Ack_Event{ p._ack_opaque })
 		assert(error == nil)
 
 		if p._ack_matched {

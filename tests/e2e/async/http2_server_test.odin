@@ -1053,6 +1053,7 @@ H2E_Client_Stream :: struct {
 }
 
 H2E_Client :: struct {
+	delivered, counted: int,
 	c:       http2.Connection,
 	socket:  net.TCP_Socket,
 	input:   [16384]u8,
@@ -1083,6 +1084,7 @@ h2e_client_init :: proc(cl: ^H2E_Client, port: int, window := 0) {
 	limits.reserved_streams = 0
 	limits.unproductive_frames = 0
 	assert(http2.connection_init(&cl.c, {role = .Client, limits = limits}, {enable_push = false}, context.allocator) == nil)
+	assert(http2.connection_sink(&cl.c, h2e_client_sink, cl) == nil)
 }
 
 h2e_client_destroy :: proc(cl: ^H2E_Client) {
@@ -1104,67 +1106,65 @@ h2e_client_find :: proc(cl: ^H2E_Client, handle: http2.Stream_Handle) -> ^H2E_Cl
 }
 
 h2e_client_events :: proc(cl: ^H2E_Client) -> bool {
-	progress := false
-	for {
-		event, ok := http2.connection_poll(&cl.c)
-		if !ok {
-			break
-		}
-		progress = true
-		#partial switch value in event.payload {
-		case http2.Headers_Event:
-			if st := h2e_client_find(cl, value.stream); st != nil {
-				if value.kind == .Response && value.summary.status < 200 {
-					st.interims += 1
-					st.interim = int(value.summary.status)
-				} else if value.kind == .Response {
-					st.status = int(value.summary.status)
-				} else if value.kind == .Trailers {
-					st.trailers += 1
-				}
-				st.ended = st.ended || value.end_stream
-			}
-		case http2.Data_Event:
-			if st := h2e_client_find(cl, value.stream); st != nil {
-				chunk: [16384]u8
-				for {
-					n, _ := http2.connection_read(&cl.c, value.stream, chunk[:])
-					if n == 0 {
-						break
-					}
-					append(&st.data, ..chunk[:n])
-				}
-				st.data_end = st.data_end || value.end_stream
-				st.ended = st.ended || value.end_stream
-			} else {
-				_ = http2.connection_read_drop(&cl.c, value.stream)
-			}
-		case http2.Stream_End_Event:
-			if st := h2e_client_find(cl, value.stream); st != nil {
-				st.ended = true
-			}
-		case http2.Reset_Event:
-			if st := h2e_client_find(cl, value.stream); st != nil {
-				st.reset, st.reset_code = true, value.code
-			}
-		case http2.Goaway_Event:
-			cl.goaway = true
-			cl.goaways += 1
-			cl.goaway_last, cl.goaway_code = value.last_stream_id, value.code
-			if cl.goaways == 1 {
-				cl.goaway_first = value.last_stream_id
-			}
-		case http2.Not_Processed_Event:
-			if st := h2e_client_find(cl, value.stream); st != nil {
-				st.not_processed = true
-			}
-		case http2.Terminal_Event:
-			cl.failed = true
-		}
-		_ = http2.connection_event_release(&cl.c, event.token)
-	}
-
+	progress := cl.delivered != cl.counted
+	cl.counted = cl.delivered
 	return progress
+}
+
+h2e_client_sink :: proc(user: rawptr, event: ^http2.Event_Payload) {
+	cl := cast(^H2E_Client)user
+	cl.delivered += 1
+
+	#partial switch value in event {
+	case http2.Headers_Event:
+		if st := h2e_client_find(cl, value.stream); st != nil {
+			if value.kind == .Response && value.summary.status < 200 {
+				st.interims += 1
+				st.interim = int(value.summary.status)
+			} else if value.kind == .Response {
+				st.status = int(value.summary.status)
+			} else if value.kind == .Trailers {
+				st.trailers += 1
+			}
+			st.ended = st.ended || value.end_stream
+		}
+	case http2.Data_Event:
+		if st := h2e_client_find(cl, value.stream); st != nil {
+			chunk: [16384]u8
+			for {
+				n, _ := http2.connection_read(&cl.c, value.stream, chunk[:])
+				if n == 0 {
+					break
+				}
+				append(&st.data, ..chunk[:n])
+			}
+			st.data_end = st.data_end || value.end_stream
+			st.ended = st.ended || value.end_stream
+		} else {
+			_ = http2.connection_read_drop(&cl.c, value.stream)
+		}
+	case http2.Stream_End_Event:
+		if st := h2e_client_find(cl, value.stream); st != nil {
+			st.ended = true
+		}
+	case http2.Reset_Event:
+		if st := h2e_client_find(cl, value.stream); st != nil {
+			st.reset, st.reset_code = true, value.code
+		}
+	case http2.Goaway_Event:
+		cl.goaway = true
+		cl.goaways += 1
+		cl.goaway_last, cl.goaway_code = value.last_stream_id, value.code
+		if cl.goaways == 1 {
+			cl.goaway_first = value.last_stream_id
+		}
+	case http2.Not_Processed_Event:
+		if st := h2e_client_find(cl, value.stream); st != nil {
+			st.not_processed = true
+		}
+	case http2.Terminal_Event:
+		cl.failed = true
+	}
 }
 
 h2e_client_pump :: proc(cl: ^H2E_Client) {

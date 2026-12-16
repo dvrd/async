@@ -346,11 +346,9 @@ h2_server_reports_a_reset_tunnel_as_peer_reset :: proc(t: ^testing.T) {
 	tunnels[0] = state
 	st.tunnel = state
 
-	event := http2.Event_View {
-		payload = http2.Reset_Event{stream = st.handle, code = .Cancel},
-	}
-	testing.expect(t, h2_driver_event_tunnel(d, event.payload) == state, "the tunnel takes its RST_STREAM")
-	h2_tunnel_event(d, state, event)
+	event: http2.Event_Payload = http2.Reset_Event{stream = st.handle, code = .Cancel}
+	testing.expect(t, h2_driver_event_tunnel(d, &event) == state, "the tunnel takes its RST_STREAM")
+	h2_tunnel_event(d, state, &event)
 	h2_server_outputs(s)
 	testing.expect(t, st.request.closed && st.request.reset, "the request closed with a reset")
 	testing.expect_value(t, h2_server_closed(st), Error(.Peer_Reset))
@@ -377,10 +375,8 @@ h2_server_reports_the_engines_own_reset_by_its_cause :: proc(t: ^testing.T) {
 		s._high = len(s._requests)
 		by_slot: [1]^H2_Server_Stream
 		h2_test_index(s, by_slot[:])
-		view := http2.Event_View {
-			payload = http2.Reset_Event{stream = st.handle, wire_stream_id = 1, code = sample.code, remote = sample.remote},
-		}
-		_ = h2_server_event(s, view)
+		view: http2.Event_Payload = http2.Reset_Event{stream = st.handle, wire_stream_id = 1, code = sample.code, remote = sample.remote}
+		_ = h2_server_event(s, &view)
 		testing.expectf(t, st.request.closed && st.request.reset, "%v (remote %v): the request did not close", sample.code, sample.remote)
 		testing.expectf(t, st.reason == sample.reason, "%v (remote %v): reason %v, want %v", sample.code, sample.remote, st.reason, sample.reason)
 	}
@@ -508,6 +504,8 @@ h2_driver_feed_keeps_the_engine_error_it_failed_with :: proc(t: ^testing.T) {
 	d.runtime, d.limits = &r, H2_SERVER_DEFAULT_LIMITS
 	engine := http2.Config{role = .Server, limits = d.limits, initial_stream_capacity = 8}
 	testing.expect_value(t, http2.connection_init(&d.engine, engine, {}, context.allocator), nil)
+	sink: H2_Test_Sink
+	h2_test_sink_attach(&d.engine, &sink)
 	defer _ = http2.connection_destroy(&d.engine)
 	d.engine_ready = true
 	d.refill_at = deadline_after(&r, 0)
@@ -558,6 +556,8 @@ h2_driver_output_full_at_a_short_queue_limit :: proc(t: ^testing.T) {
 	d.limits.control_frames = 4
 	engine := http2.Config{role = .Server, limits = d.limits, initial_stream_capacity = 8}
 	testing.expect_value(t, http2.connection_init(&d.engine, engine, {}, context.allocator), nil)
+	sink: H2_Test_Sink
+	h2_test_sink_attach(&d.engine, &sink)
 	defer _ = http2.connection_destroy(&d.engine)
 	d.engine_ready = true
 	d.refill_at = deadline_after(&r, 0)
@@ -763,16 +763,7 @@ h2_pool_drain :: proc(c: ^http2.Connection, p: ^H2_Pool_Peer, budget: int) {
 			fed := http2.connection_feed(c, p.inbox[p.at:], 1 << 20)
 			assert(fed.error == nil)
 			p.at += fed.consumed
-			released := 0
-			for {
-				view, ok := http2.connection_poll(c)
-				if !ok {
-					break
-				}
-				assert(http2.connection_event_release(c, view.token) == nil)
-				released += 1
-			}
-			if fed.consumed == 0 && released == 0 {
+			if fed.consumed == 0 && fed.work_used == 0 {
 				break
 			}
 		}
@@ -828,6 +819,8 @@ h2_pool_simulate :: proc(rule: H2_Pool_Rule, $STREAMS: int) -> (result: H2_Pool_
 		initial_stream_capacity = 2 * STREAMS,
 	}
 	assert(http2.connection_init(&c, config, options, heap) == nil)
+	sink: H2_Test_Sink
+	h2_test_sink_attach(&c, &sink)
 	defer assert(http2.connection_destroy(&c) == nil)
 	wire := make([dynamic]u8, heap)
 	defer delete(wire)
@@ -851,17 +844,8 @@ h2_pool_simulate :: proc(rule: H2_Pool_Rule, $STREAMS: int) -> (result: H2_Pool_
 		fed := http2.connection_feed(&c, wire[at:], 1 << 20)
 		assert(fed.error == nil)
 		at += fed.consumed
-		for {
-			view, ok := http2.connection_poll(&c)
-			if !ok {
-				break
-			}
-			if event, is_headers := view.payload.(http2.Headers_Event); is_headers {
-				handles[(event.wire_stream_id - 1) / 2] = event.stream
-				opened += 1
-			}
-			assert(http2.connection_event_release(&c, view.token) == nil)
-		}
+		opened = sink.opened
+		copy(handles[:], sink.handles[:])
 		h2_pool_drain(&c, &peer, 1 << 30)
 		if at == len(wire) && opened == STREAMS && fed.status != .Yield {
 			break
@@ -1023,6 +1007,8 @@ h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
 		initial_stream_capacity = 2 * STREAMS,
 	}
 	assert(http2.connection_init(&s._driver.engine, config, options, heap) == nil)
+	sink: H2_Test_Sink
+	h2_test_sink_attach(&s._driver.engine, &sink)
 	defer assert(http2.connection_destroy(&s._driver.engine) == nil)
 
 	wire := make([dynamic]u8, heap)
@@ -1047,17 +1033,8 @@ h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
 		fed := http2.connection_feed(&s._driver.engine, wire[at:], 1 << 20)
 		assert(fed.error == nil)
 		at += fed.consumed
-		for {
-			view, ok := http2.connection_poll(&s._driver.engine)
-			if !ok {
-				break
-			}
-			if event, is_headers := view.payload.(http2.Headers_Event); is_headers {
-				handles[(event.wire_stream_id - 1) / 2] = event.stream
-				opened += 1
-			}
-			assert(http2.connection_event_release(&s._driver.engine, view.token) == nil)
-		}
+		opened = sink.opened
+		copy(handles[:], sink.handles[:])
 		h2_pool_drain(&s._driver.engine, &peer, 1 << 30)
 		if at == len(wire) && opened == STREAMS && fed.status != .Yield {
 			break
@@ -1156,6 +1133,7 @@ h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
 }
 
 H2_Queued :: struct {
+	sink: H2_Test_Sink,
 	r:         Runtime,
 	s:         ^H2_Server,
 	peer:      H2_Pool_Peer,
@@ -1199,6 +1177,7 @@ h2_queued_init :: proc(q: ^H2_Queued) {
 		initial_stream_capacity = 2 * len(q.streams),
 	}
 	assert(http2.connection_init(&s._driver.engine, config, options, heap) == nil)
+	h2_test_sink_attach(&s._driver.engine, &q.sink)
 	q.fields = make([]hpack.Field, 32, heap)
 	q.names = make([]u8, 4096, heap)
 	s._driver.fields, s._driver.names = q.fields, q.names
@@ -1219,17 +1198,8 @@ h2_queued_init :: proc(q: ^H2_Queued) {
 		fed := http2.connection_feed(&s._driver.engine, q.wire[at:], 1 << 20)
 		assert(fed.error == nil)
 		at += fed.consumed
-		for {
-			view, ok := http2.connection_poll(&s._driver.engine)
-			if !ok {
-				break
-			}
-			if event, is_headers := view.payload.(http2.Headers_Event); is_headers {
-				handles[(event.wire_stream_id - 1) / 2] = event.stream
-				opened += 1
-			}
-			assert(http2.connection_event_release(&s._driver.engine, view.token) == nil)
-		}
+		opened = q.sink.opened
+		copy(handles[:], q.sink.handles[:])
 		h2_pool_drain(&s._driver.engine, &q.peer, 1 << 30)
 		if at == len(q.wire) && opened == len(q.streams) && fed.status != .Yield {
 			break
@@ -1699,6 +1669,8 @@ h2_server_sends_no_data_on_a_head_response :: proc(t: ^testing.T) {
 		initial_stream_capacity = 2,
 	}
 	assert(http2.connection_init(&s._driver.engine, config, options, heap) == nil)
+	sink: H2_Test_Sink
+	h2_test_sink_attach(&s._driver.engine, &sink)
 	defer assert(http2.connection_destroy(&s._driver.engine) == nil)
 	fields := make([]hpack.Field, 32, heap)
 	names := make([]u8, 4096, heap)
@@ -1725,16 +1697,7 @@ h2_server_sends_no_data_on_a_head_response :: proc(t: ^testing.T) {
 		fed := http2.connection_feed(&s._driver.engine, wire[at:], 1 << 20)
 		assert(fed.error == nil)
 		at += fed.consumed
-		for {
-			view, ok := http2.connection_poll(&s._driver.engine)
-			if !ok {
-				break
-			}
-			if event, is_headers := view.payload.(http2.Headers_Event); is_headers {
-				handle, opened = event.stream, true
-			}
-			assert(http2.connection_event_release(&s._driver.engine, view.token) == nil)
-		}
+		handle, opened = sink.handle, sink.opened > 0
 		h2_pool_drain(&s._driver.engine, &peer, 1 << 30)
 		if at == len(wire) && opened && fed.status != .Yield {
 			break
@@ -1835,6 +1798,8 @@ h2_host_cancelled_case :: proc(t: ^testing.T, failed: bool) {
 		initial_stream_capacity = 2,
 	}
 	assert(http2.connection_init(&s._driver.engine, config, options, heap) == nil)
+	sink: H2_Test_Sink
+	h2_test_sink_attach(&s._driver.engine, &sink)
 	defer assert(http2.connection_destroy(&s._driver.engine) == nil)
 	fields := make([]hpack.Field, 32, heap)
 	names := make([]u8, 4096, heap)
@@ -1861,16 +1826,7 @@ h2_host_cancelled_case :: proc(t: ^testing.T, failed: bool) {
 		fed := http2.connection_feed(&s._driver.engine, wire[at:], 1 << 20)
 		assert(fed.error == nil)
 		at += fed.consumed
-		for {
-			view, ok := http2.connection_poll(&s._driver.engine)
-			if !ok {
-				break
-			}
-			if event, is_headers := view.payload.(http2.Headers_Event); is_headers {
-				handle, opened = event.stream, true
-			}
-			assert(http2.connection_event_release(&s._driver.engine, view.token) == nil)
-		}
+		handle, opened = sink.handle, sink.opened > 0
 		h2_pool_drain(&s._driver.engine, &peer, 1 << 30)
 		if at == len(wire) && opened && fed.status != .Yield {
 			break
@@ -2035,6 +1991,7 @@ h2_server_open_drops_the_length_of_an_oversized_head :: proc(t: ^testing.T) {
 }
 
 H2_One :: struct {
+	sink: H2_Test_Sink,
 	r:      Runtime,
 	s:      ^H2_Server,
 	st:     ^H2_Server_Stream,
@@ -2083,6 +2040,7 @@ h2_one_init :: proc(
 	}
 	s._driver.scope = scope
 	assert(http2.connection_init(&s._driver.engine, config, options, heap) == nil)
+	h2_test_sink_attach(&s._driver.engine, &o.sink)
 	o.fields = make([]hpack.Field, 32, heap)
 	o.names = make([]u8, 4096, heap)
 	s._driver.fields, s._driver.names = o.fields, o.names
@@ -2103,16 +2061,7 @@ h2_one_init :: proc(
 		fed := http2.connection_feed(&s._driver.engine, o.wire[at:], 1 << 20)
 		assert(fed.error == nil)
 		at += fed.consumed
-		for {
-			view, ok := http2.connection_poll(&s._driver.engine)
-			if !ok {
-				break
-			}
-			if event, is_headers := view.payload.(http2.Headers_Event); is_headers {
-				handle, opened = event.stream, true
-			}
-			assert(http2.connection_event_release(&s._driver.engine, view.token) == nil)
-		}
+		handle, opened = o.sink.handle, o.sink.opened > 0
 		h2_pool_drain(&s._driver.engine, &o.peer, 1 << 30)
 		if at == len(o.wire) && opened && fed.status != .Yield {
 			break
@@ -3260,6 +3209,7 @@ h2_sched_init :: proc(
 		initial_stream_capacity = 2 * streams,
 	}
 	assert(http2.connection_init(&d.engine, config, options, heap) == nil)
+	assert(http2.connection_sink(&d.engine, h2_driver_sink, d) == nil)
 	f.fields = make([]hpack.Field, 32, heap)
 	f.names = make([]u8, 4096, heap)
 	d.fields, d.names = f.fields, f.names
@@ -3283,7 +3233,6 @@ h2_sched_init :: proc(
 		fed := http2.connection_feed(&d.engine, f.wire[at:], 1 << 20)
 		assert(fed.error == nil)
 		at += fed.consumed
-		_ = h2_driver_pump(d)
 		h2_pool_drain(&d.engine, &f.peer, 1 << 30)
 		if at == len(f.wire) && len(h2_server_slots(s)) == streams && fed.status != .Yield {
 			break
@@ -3327,7 +3276,6 @@ h2_sched_destroy :: proc(f: ^H2_Sched) {
 h2_sched_pass :: proc(f: ^H2_Sched) {
 	s := f.s
 	d := &s._driver
-	_ = h2_driver_pump(d)
 	_ = h2_server_run_handlers(s)
 	_ = h2_server_outputs(s)
 	_ = h2_server_run_handlers(s)
@@ -4179,6 +4127,7 @@ h2_server_a_tunnel_takes_no_chunk_promised_to_a_woken_waiter :: proc(t: ^testing
 }
 
 H2_Credit :: struct {
+	sink: H2_Test_Sink,
 	r:         Runtime,
 	s:         ^H2_Server,
 	peer:      H2_Pool_Peer,
@@ -4232,6 +4181,8 @@ h2_credit_init :: proc(
 		initial_stream_capacity = 2 * len(q.streams),
 	}
 	assert(http2.connection_init(&s._driver.engine, config, options, heap) == nil)
+	h2_test_sink_attach(&s._driver.engine, &q.sink)
+	q.sink.server = s
 	q.fields = make([]hpack.Field, 32, heap)
 	q.names = make([]u8, 4096, heap)
 	s._driver.fields, s._driver.names = q.fields, q.names
@@ -4257,17 +4208,8 @@ h2_credit_init :: proc(
 		fed := http2.connection_feed(&s._driver.engine, q.wire[q.at:], 1 << 20)
 		assert(fed.error == nil)
 		q.at += fed.consumed
-		for {
-			view, ok := http2.connection_poll(&s._driver.engine)
-			if !ok {
-				break
-			}
-			if event, is_headers := view.payload.(http2.Headers_Event); is_headers {
-				handles[(event.wire_stream_id - 1) / 2] = event.stream
-				opened += 1
-			}
-			assert(http2.connection_event_release(&s._driver.engine, view.token) == nil)
-		}
+		opened = q.sink.opened
+		copy(handles[:], q.sink.handles[:])
 		h2_pool_drain(&s._driver.engine, &q.peer, 1 << 30)
 		if q.at == len(q.wire) && opened == len(q.streams) && fed.status != .Yield {
 			break
@@ -4333,16 +4275,6 @@ h2_credit_send :: proc(q: ^H2_Credit, kind, flags: u8, stream: u32, payload: []u
 		fed := http2.connection_feed(&s._driver.engine, q.wire[q.at:], 1 << 20)
 		assert(fed.error == nil)
 		q.at += fed.consumed
-		for {
-			view, ok := http2.connection_poll(&s._driver.engine)
-			if !ok {
-				break
-			}
-			if _, is_reset := view.payload.(http2.Reset_Event); is_reset {
-				assert(h2_server_event(s, view) == .Release)
-			}
-			assert(http2.connection_event_release(&s._driver.engine, view.token) == nil)
-		}
 		if q.at == len(q.wire) && fed.status != .Yield {
 			return
 		}
@@ -4726,4 +4658,33 @@ h2_server_sends_an_answers_head_once_as_it_is_given :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, heads, 1)
 	testing.expect_value(t, data, 1)
+}
+
+H2_Test_Sink :: struct {
+	handles: [128]http2.Stream_Handle,
+	handle:  http2.Stream_Handle,
+	opened:  int,
+	server:  ^H2_Server,
+}
+
+h2_test_sink :: proc(user: rawptr, event: ^http2.Event_Payload) {
+	k := cast(^H2_Test_Sink)user
+
+	#partial switch value in event {
+	case http2.Headers_Event:
+		if at := (value.wire_stream_id - 1) / 2; at < len(k.handles) {
+			k.handles[at] = value.stream
+		}
+
+		k.handle = value.stream
+		k.opened += 1
+	case http2.Reset_Event:
+		if k.server != nil {
+			assert(h2_server_event(k.server, event) == .Release)
+		}
+	}
+}
+
+h2_test_sink_attach :: proc(c: ^http2.Connection, k: ^H2_Test_Sink) {
+	assert(http2.connection_sink(c, h2_test_sink, k) == nil)
 }

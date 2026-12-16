@@ -717,6 +717,32 @@ h2_promise_with_an_unsafe_method_is_refused :: proc(t: ^testing.T) {
 	}
 }
 
+Push_Offer_Sink :: struct {
+	recorder:                   ^Event_Recorder,
+	c:                          ^Connection,
+	parent, accepted:           Stream_Handle,
+	offers:                     int,
+	matches:                    bool,
+	denied, decision, repeated: Error,
+}
+
+push_offer_sink :: proc(user: rawptr, event: ^Event_Payload) {
+	s := cast(^Push_Offer_Sink)user
+	recorder_sink(s.recorder, event)
+	offer, offered := event^.(Promise_Event)
+
+	if !offered {
+		return
+	}
+
+	s.offers += 1
+	s.matches = offer.parent == s.parent && offer.promised_stream_id == 2
+	verified := Promise_Attestation{ true, true, true }
+	_, s.denied = connection_promise_decide(s.c, s.parent, 2, .Accept, {})
+	s.accepted, s.decision = connection_promise_decide(s.c, s.parent, 2, .Accept, verified)
+	_, s.repeated = connection_promise_decide(s.c, s.parent, 2, .Accept, verified)
+}
+
 @(test)
 h2_push_state :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
@@ -728,6 +754,9 @@ h2_push_state :: proc(t: ^testing.T) {
 	config.scope = root
 	c: Connection
 	assert(connection_init(&c, config, {header_sections = 2}, a) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
 	test_send_start(t, &c, .Server)
 	test_local_ack(t, &c)
 	request := []u8{0x82, 0x87, 0x84, 0x41, 12, 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 't', 'e', 's', 't'}
@@ -783,6 +812,9 @@ h2_push_state :: proc(t: ^testing.T) {
 
 	client_config := test_receive_config(.Client)
 	assert(connection_init(&c, client_config, {promise_policy = .Offer, header_sections = 2}, a) == nil)
+	recorder_2: Event_Recorder
+	recorder_attach(&c, &recorder_2)
+	defer recorder_destroy(&recorder_2)
 	test_send_start(t, &c, .Client)
 	test_local_ack(t, &c)
 	local_fields := test_send_fields()
@@ -794,33 +826,44 @@ h2_push_state :: proc(t: ^testing.T) {
 	n := copy(payload[4:], request)
 	coalesced: Test_Receive_Wire
 	test_receive_frame(&coalesced, 5, 4, 1, payload[:4 + n])
-	boundary := coalesced.n
 	test_receive_frame(&coalesced, 1, 5, 2, []u8{0x88})
-	result := connection_feed(&c, coalesced.bytes[:coalesced.n], 1024)
-	testing.expect(t, result.error == nil && result.status == .Yield && result.consumed == boundary)
-	event, offered := connection_poll(&c)
-	assert(offered)
-	#partial switch offer in event.payload {case Promise_Event:
-		testing.expect(t, offer.parent == local && offer.promised_stream_id == 2); case:
-		assert(false)
+	offer := Push_Offer_Sink{ recorder = &recorder_2, c = &c, parent = local }
+	assert(connection_sink(&c, push_offer_sink, &offer) == nil)
+	consumed := 0
+	for _ in 0 ..< 64 {
+		result := connection_feed(&c, coalesced.bytes[consumed:coalesced.n], 1024)
+		assert(result.error == nil)
+		consumed += result.consumed
+		if consumed == coalesced.n && result.status == .Need_Input {
+			break
+		}
 	}
-
-	owner: Headers_Owner
-	assert(connection_headers_take(&c, event.token, &owner) == nil)
-	_, denied := connection_promise_decide(&c, local, 2, .Accept, {})
-	testing.expect(t, denied != nil)
-	accepted, decision := connection_promise_decide(&c, local, 2, .Accept, {true, true, true})
-	assert(decision == nil && accepted.stream_id == 2)
-	_, repeated := connection_promise_decide(&c, local, 2, .Accept, {true, true, true})
-	testing.expect(t, repeated != nil)
-	assert(headers_owner_destroy(&owner) == nil)
-	response_capture: Test_Receive_Capture
-	rest := test_receive_drive(t, &c, &response_capture, coalesced.bytes[result.consumed:coalesced.n])
-	assert(rest.error == nil)
-	testing.expect(t, response_capture.headers == 1 && response_capture.ends == 1)
+	testing.expect_value(t, consumed, coalesced.n)
+	testing.expect_value(t, offer.offers, 1)
+	testing.expect(t, offer.matches)
+	testing.expect(t, offer.denied != nil)
+	assert(offer.decision == nil && offer.accepted.stream_id == 2)
+	testing.expect(t, offer.repeated != nil)
+	response_heads, response_ends := 0, 0
+	for {
+		event, more := recorder_next(&recorder_2)
+		if !more {
+			break
+		}
+		#partial switch value in event {
+		case Headers_Event:
+			response_heads += 1
+		case Stream_End_Event:
+			response_ends += 1
+		}
+	}
+	testing.expect(t, response_heads == 1 && response_ends == 1)
 	assert(connection_destroy(&c) == nil)
 	for mode in 0 ..< 3 {
 		assert(connection_init(&c, client_config, {promise_policy = .Offer, header_sections = 2}, a) == nil)
+		recorder_3: Event_Recorder
+		recorder_attach(&c, &recorder_3)
+		defer recorder_destroy(&recorder_3)
 		test_send_start(t, &c, .Client)
 		test_local_ack(t, &c)
 		pending_parent, po := connection_open(&c, local_fields[:], true)
@@ -830,9 +873,8 @@ h2_push_state :: proc(t: ^testing.T) {
 		test_receive_frame(&offer_wire, 5, 4, pending_parent.stream_id, payload[:4 + n])
 		offered_input := connection_feed(&c, offer_wire.bytes[:offer_wire.n], 1024)
 		assert(offered_input.error == nil && offered_input.consumed == offer_wire.n)
-		pending_event, pe := connection_poll(&c)
+		_, pe := recorder_next(&recorder_3)
 		assert(pe)
-		assert(connection_event_release(&c, pending_event.token) == nil)
 		pending_child, pc := stream_map_find(&c._state._streams, 2)
 		assert(pc)
 
@@ -881,6 +923,9 @@ h2_push_state :: proc(t: ^testing.T) {
 h2_reserved_stream_takes_initial_window_changes :: proc(t: ^testing.T) {
 	c: Connection
 	assert(connection_init(&c, test_receive_config(.Server), {header_sections = 2}, rt.heap_allocator()) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
 	test_send_start(t, &c, .Server)
 	test_local_ack(t, &c)
 	request := []u8{0x82, 0x87, 0x84, 0x41, 12, 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 't', 'e', 's', 't'}
@@ -1087,6 +1132,9 @@ h2_message_content_length_without_data :: proc(t: ^testing.T) {
 h2_push_refused_when_the_client_disabled_it :: proc(t: ^testing.T) {
 	c: Connection
 	assert(connection_init(&c, test_receive_config(.Server), {header_sections = 2}, rt.heap_allocator()) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
 	defer assert(connection_destroy(&c) == nil)
 	test_send_start(t, &c, .Server, []u8{0x00, 0x02, 0, 0, 0, 0})
 	test_local_ack(t, &c)
@@ -1193,6 +1241,9 @@ h2_promise_block_takes_what_its_fields_need :: proc(t: ^testing.T) {
 	c := new(Connection, a)
 	defer free(c, a)
 	assert(connection_init(c, config, {header_sections = 2}, a) == nil)
+	recorder: Event_Recorder
+	recorder_attach(c, &recorder)
+	defer recorder_destroy(&recorder)
 	test_send_start(t, c, .Server)
 	test_local_ack(t, c)
 	request := []u8{0x82, 0x87, 0x84, 0x41, 12, 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 't', 'e', 's', 't'}

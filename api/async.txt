@@ -1716,7 +1716,6 @@ internal	H2_Driver.yield	field	bool
 internal	H2_Driver.engine_more	field	bool
 internal	H2_Driver.fed_yield	field	bool
 internal	H2_Driver.held_resumes	field	int
-internal	H2_Driver.deferred	field	bool
 internal	H2_Driver.scope	field	budget.Scope
 internal	H2_Driver.scope_owned	field	bool
 internal	H2_Driver.fed	field	bool
@@ -1745,7 +1744,7 @@ internal	H2_Driver_Config.tunnels	field	int
 internal	H2_Driver_Config.allocator	field	mem.Allocator
 internal	H2_Driver_Hooks	struct	struct
 internal	H2_Driver_Hooks.owner	field	rawptr
-internal	H2_Driver_Hooks.event	field	proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outcome
+internal	H2_Driver_Hooks.event	field	proc(owner: rawptr, event: ^http2.Event_Payload) -> H2_Event_Outcome
 internal	H2_Driver_Hooks.tunnel	field	proc(owner: rawptr, state: ^H2_Tunnel_State)
 internal	H2_Driver_Hooks.streams	field	proc(owner: rawptr) -> bool
 internal	H2_Driver_Hooks.rated	field	proc(owner: rawptr) -> bool
@@ -1770,7 +1769,6 @@ internal	H2_Error	variant	budget.Scope_Error
 internal	H2_Event_Outcome	enum	enum
 internal	H2_Event_Outcome.Release	member	-
 internal	H2_Event_Outcome.Taken	member	-
-internal	H2_Event_Outcome.Deferred	member	-
 internal	H2_Event_Payload	alias	http2_api.Event_Payload
 internal	H2_Event_Payload	target	union
 internal	H2_Event_Payload	variant	Ready_Event
@@ -1784,10 +1782,6 @@ internal	H2_Event_Payload	variant	Ping_Ack_Event
 internal	H2_Event_Payload	variant	Goaway_Event
 internal	H2_Event_Payload	variant	Terminal_Event
 internal	H2_Event_Payload	variant	Not_Processed_Event
-internal	H2_Event_View	alias	http2_api.Event_View
-internal	H2_Event_View	target	struct
-internal	H2_Event_View.token	field	Event_Token
-internal	H2_Event_View.payload	field	Event_Payload
 internal	H2_Exchange	struct	struct
 internal	H2_Exchange_Readiness	struct	struct
 internal	H2_Exchange_Readiness.bytes	field	int
@@ -1859,7 +1853,6 @@ internal	H2_Limits.header_fields	field	int
 internal	H2_Limits.hpack_table_bytes	field	int
 internal	H2_Limits.retained_body_bytes	field	int
 internal	H2_Limits.body_chunks	field	int
-internal	H2_Limits.events	field	int
 internal	H2_Limits.control_frames	field	int
 internal	H2_Limits.pending_settings	field	int
 internal	H2_Limits.pending_pings	field	int
@@ -3818,7 +3811,7 @@ internal	h2_client_closed_error	proc	proc(c: ^H2_Client) -> Error
 internal	h2_client_config_resolve	proc	proc(config: H2_Client_Config) -> (H2_Client_Config, H2_Limits, bool)
 internal	h2_client_destroy	proc	proc(c: ^H2_Client)
 internal	h2_client_enter	proc	proc(c: ^H2_Client)
-internal	h2_client_event	proc	proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outcome
+internal	h2_client_event	proc	proc(owner: rawptr, event: ^http2.Event_Payload) -> H2_Event_Outcome
 internal	h2_client_exchanges	proc	proc(c: ^H2_Client) -> bool
 internal	h2_client_failure	proc	proc(c: ^H2_Client) -> Error
 internal	h2_client_fields	proc	proc(fields: []hpack.Field, names: []u8, headers: []http.Header, request: http.Request, content_length: i64, protocol: string, accept: string) -> (int, http.Error)
@@ -3843,7 +3836,7 @@ internal	h2_driver_date	proc	proc(d: ^H2_Driver) -> string
 internal	h2_driver_deadlines	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_destroy	proc	proc(d: ^H2_Driver)
 internal	h2_driver_engine	proc	proc(d: ^H2_Driver) -> bool
-internal	h2_driver_event_tunnel	proc	proc(d: ^H2_Driver, payload: http2.Event_Payload) -> ^H2_Tunnel_State
+internal	h2_driver_event_tunnel	proc	proc(d: ^H2_Driver, event: ^http2.Event_Payload) -> ^H2_Tunnel_State
 internal	h2_driver_expired	proc	proc(d: ^H2_Driver, deadline: Deadline) -> bool
 internal	h2_driver_fatal	proc	proc(error: http2.Error) -> bool
 internal	h2_driver_feed	proc	proc(d: ^H2_Driver) -> bool
@@ -3868,7 +3861,6 @@ internal	h2_driver_output_held	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_output_pending	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_output_rate	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_output_tick	proc	proc(d: ^H2_Driver) -> i64
-internal	h2_driver_pump	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_read	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_reap	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_record	proc	proc(d: ^H2_Driver, error: Error)
@@ -3876,6 +3868,7 @@ internal	h2_driver_remember	proc	proc(d: ^H2_Driver, handle: http2.Stream_Handle
 internal	h2_driver_response_fields	proc	proc(d: ^H2_Driver, status: int, headers: []http.Header, content_length: i64, with_length: bool, method := "", date := "") -> ([]hpack.Field, bool)
 internal	h2_driver_response_fields_settle	proc	proc(d: ^H2_Driver)
 internal	h2_driver_shutdown	proc	proc(d: ^H2_Driver, barrier := false)
+internal	h2_driver_sink	proc	proc(user: rawptr, event: ^http2.Event_Payload)
 internal	h2_driver_stall_begin	proc	proc(d: ^H2_Driver)
 internal	h2_driver_stall_end	proc	proc(d: ^H2_Driver)
 internal	h2_driver_tunnel_slots	proc	proc(d: ^H2_Driver) -> []^H2_Tunnel_State
@@ -3970,7 +3963,7 @@ internal	h2_server_due_remove	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_due_set	proc	proc(s: ^H2_Server, i: int, st: ^H2_Server_Stream)
 internal	h2_server_due_take	proc	proc(s: ^H2_Server)
 internal	h2_server_due_up	proc	proc(s: ^H2_Server, at: int)
-internal	h2_server_event	proc	proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outcome
+internal	h2_server_event	proc	proc(owner: rawptr, event: ^http2.Event_Payload) -> H2_Event_Outcome
 internal	h2_server_exchange_moved	proc	proc(user: rawptr)
 internal	h2_server_exchange_ready	proc	proc(st: ^H2_Server_Stream) -> bool
 internal	h2_server_failure	proc	proc(s: ^H2_Server) -> Error
@@ -4041,7 +4034,7 @@ internal	h2_tunnel_accept	proc	proc(s: ^H2_Server, id: H2_Stream_Id, status: int
 internal	h2_tunnel_attach	proc	proc(t: ^H2_Tunnel, step: H2_Tunnel_Step, user: rawptr)
 internal	h2_tunnel_blocked	proc	proc(state: ^H2_Tunnel_State, output: http2.Stream_Output) -> bool
 internal	h2_tunnel_create	proc	proc(d: ^H2_Driver, handle: http2.Stream_Handle, owner: rawptr) -> (^H2_Tunnel_State, bool)
-internal	h2_tunnel_event	proc	proc(d: ^H2_Driver, state: ^H2_Tunnel_State, view: http2.Event_View) -> H2_Event_Outcome
+internal	h2_tunnel_event	proc	proc(d: ^H2_Driver, state: ^H2_Tunnel_State, event: ^http2.Event_Payload) -> H2_Event_Outcome
 internal	h2_tunnel_failure	proc	proc(t: ^H2_Tunnel) -> Error
 internal	h2_tunnel_find	proc	proc(d: ^H2_Driver, handle: http2.Stream_Handle) -> ^H2_Tunnel_State
 internal	h2_tunnel_finish	proc	proc(t: ^H2_Tunnel) -> Error

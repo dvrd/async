@@ -137,8 +137,6 @@ Adversarial_Capture :: struct {
 	terminal:                                               Error,
 	failure_scope:                                          Error_Scope,
 	replies:                                                Adversarial_Wire,
-	hold_headers:                                           bool,
-	held:                                                   Headers_Owner,
 }
 
 ADVERSARIAL_SEEDS :: [3]u64{0x91137541c0ffee01, 0x7627000012345678, 0x4f4b414d49393314}
@@ -161,15 +159,16 @@ adversarial_frame :: proc(w: ^Adversarial_Wire, kind, flags: u8, id: u32, payloa
 }
 
 adversarial_events :: proc(c: ^Connection, capture: ^Adversarial_Capture) {
+	recorder := test_receive_recorder(c)
+
 	for {
-		view, present := connection_poll(c)
+		payload, present := recorder_next(recorder)
 
 		if !present {
 			return
 		}
 
-		taken := false
-		#partial switch event in view.payload {
+		#partial switch event in payload {
 		case Headers_Event:
 			capture.headers += 1
 			capture.last_handle = event.stream
@@ -178,22 +177,12 @@ adversarial_events :: proc(c: ^Connection, capture: ^Adversarial_Capture) {
 					capture.sync_seen += 1
 				}
 			}
-			if capture.hold_headers {
-				_, occupied := headers_owner_fields(&capture.held)
-				assert(!occupied)
-				assert(connection_headers_take(c, view.token, &capture.held) == nil)
-				taken = true
-			}
 		case Stream_End_Event:
 			capture.ends += 1
 		case Reset_Event:
 			capture.resets += 1; capture.last_reset = event.code; capture.last_reset_remote = event.remote
 		case Terminal_Event:
 			capture.terminals += 1; capture.terminal = event.error
-		}
-
-		if !taken {
-			assert(connection_event_release(c, view.token) == nil)
 		}
 	}
 }
@@ -331,7 +320,7 @@ adversarial_config :: proc(role: Role, scope: budget.Scope, capacity: int) -> Co
 	limits := DEFAULT_LIMITS
 	limits.streams = 4
 	limits.reserved_streams = 2
-	limits.events, limits.control_frames = capacity, capacity
+	limits.control_frames = capacity
 	limits.body_chunks = 1
 	limits.retained_body_bytes = 128
 	limits.pending_settings = 4
@@ -470,6 +459,9 @@ h2_adversarial_resources :: proc(t: ^testing.T) {
 						connection_init(&c, adversarial_config(role, scope, capacity), {header_sections = 2}, a) ==
 						nil,
 					)
+					recorder: Event_Recorder
+					recorder_attach(&c, &recorder)
+					defer recorder_destroy(&recorder)
 					capture: Adversarial_Capture
 					adversarial_start(&c, role, &seed, &capture)
 
@@ -526,6 +518,9 @@ h2_adversarial_resources :: proc(t: ^testing.T) {
 			assert(se == .None)
 			c: Connection
 			assert(connection_init(&c, adversarial_config(role, scope, 1), {header_sections = 2}, a) == nil)
+			recorder_2: Event_Recorder
+			recorder_attach(&c, &recorder_2)
+			defer recorder_destroy(&recorder_2)
 			capture: Adversarial_Capture
 			adversarial_start(&c, role, &seed, &capture)
 
@@ -612,6 +607,9 @@ h2_adversarial_resources :: proc(t: ^testing.T) {
 				config.limits = limits
 				c: Connection
 				assert(connection_init(&c, config, {header_sections = 1}, a) == nil)
+				recorder_3: Event_Recorder
+				recorder_attach(&c, &recorder_3)
+				defer recorder_destroy(&recorder_3)
 				capture: Adversarial_Capture
 				adversarial_start(&c, role, &seed, &capture)
 
@@ -709,6 +707,9 @@ h2_adversarial_resources :: proc(t: ^testing.T) {
 			config.limits = limits
 			c: Connection
 			assert(connection_init(&c, config, {header_sections = 1}, a) == nil)
+			recorder_4: Event_Recorder
+			recorder_attach(&c, &recorder_4)
+			defer recorder_destroy(&recorder_4)
 			capture: Adversarial_Capture
 			adversarial_start(&c, role, &seed, &capture)
 
@@ -791,6 +792,9 @@ h2_unholdable_final_data_is_reported :: proc(t: ^testing.T) {
 	config.limits = limits
 	c: Connection
 	assert(connection_init(&c, config, {}, rt.heap_allocator()) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
 	test_send_start(t, &c, .Client)
 	test_local_ack(t, &c)
 	fields := test_send_fields()
@@ -819,6 +823,9 @@ h2_unholdable_final_data_is_reported :: proc(t: ^testing.T) {
 h2_stream_ended_inside_a_field_block_leaves_the_idle_feed_quiet :: proc(t: ^testing.T) {
 	c: Connection
 	assert(connection_init(&c, crossing_config(.Server), {}, rt.heap_allocator()) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
 	capture: Test_Receive_Capture
 	wire: Test_Receive_Wire
 	test_receive_preface(&wire, .Server)
@@ -865,6 +872,9 @@ connect_test_server :: proc(t: ^testing.T, initial: bool) {
 		connection_init(&c, test_receive_config(.Server), {enable_connect_protocol = initial}, rt.heap_allocator()) ==
 		nil,
 	)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
 	defer assert(connection_destroy(&c) == nil)
 	send, receive, valid := connection_connect_protocol(&c)
 	testing.expect(t, valid && !send && receive == initial)
@@ -975,6 +985,7 @@ Fb :: struct {
 	settings:     int,
 	piece:        int,
 	reads:        int,
+	recorder:     Event_Recorder,
 }
 
 fb_frame :: proc(f: ^Fb, kind: u8, flags: u8, stream: u32, payload: []u8) {
@@ -1084,12 +1095,12 @@ fb_round :: proc(f: ^Fb) -> bool {
 		}
 	}
 	for {
-		view, ok := connection_poll(&f.c)
+		payload, ok := recorder_next(&f.recorder)
 		if !ok {
 			break
 		}
 		progress = true
-		#partial switch event in view.payload {
+		#partial switch event in payload {
 		case Headers_Event:
 			if int(event.wire_stream_id) < len(f.headers) {
 				f.headers[event.wire_stream_id] += 1
@@ -1099,9 +1110,8 @@ fb_round :: proc(f: ^Fb) -> bool {
 				f.resets[event.wire_stream_id] += 1
 			}
 		}
-		if event, is_data := view.payload.(Data_Event); is_data {
+		if event, is_data := payload.(Data_Event); is_data {
 			f.got += int(event.octets)
-			assert(connection_event_release(&f.c, view.token) == nil)
 			if f.pause || int(event.wire_stream_id) < len(f.unread) && f.unread[event.wire_stream_id] {
 				f.held[event.wire_stream_id] += int(event.octets)
 				continue
@@ -1116,9 +1126,7 @@ fb_round :: proc(f: ^Fb) -> bool {
 					fb_serve(f)
 				}
 			}
-			continue
 		}
-		assert(connection_event_release(&f.c, view.token) == nil)
 	}
 	idle := connection_feed(&f.c, nil, 1 << 20)
 	assert(idle.error == nil)
@@ -1151,6 +1159,7 @@ fb_start :: proc(f: ^Fb, window: int, stream_window := -1, scope: budget.Scope =
 	limits.body_chunks = 256
 	limits.control_frames = 8
 	assert(connection_init(&f.c, {role = .Server, limits = limits, scope = scope}, {}, heap) == nil)
+	recorder_attach(&f.c, &f.recorder)
 	f.conn_avail, f.peer_iw = INITIAL_WINDOW_SIZE, INITIAL_WINDOW_SIZE
 	for &avail in f.stream_avail {
 		avail = INITIAL_WINDOW_SIZE
@@ -1221,16 +1230,10 @@ fb_finish :: proc(f: ^Fb) {
 	_ = connection_abort(&f.c)
 	for _ in 0 ..< 200 {
 		_ = connection_lifecycle(&f.c, 1000)
-		for {
-			view, ok := connection_poll(&f.c)
-			if !ok {
-				break
-			}
-			_ = connection_event_release(&f.c, view.token)
-		}
 		fb_take(f)
 	}
 	assert(connection_destroy(&f.c) == nil)
+	recorder_destroy(&f.recorder)
 	delete(f.inbox)
 	delete(f.out)
 }
@@ -1701,12 +1704,19 @@ test_gather_release :: proc(storage: []u8, user_data: rawptr) {
 	probe.advanced = probe.last_n
 }
 
-test_gather_start :: proc(t: ^testing.T, c: ^Connection, body: int, allocator: mem.Allocator) -> Stream_Handle {
+test_gather_start :: proc(
+	t: ^testing.T,
+	c: ^Connection,
+	recorder: ^Event_Recorder,
+	body: int,
+	allocator: mem.Allocator,
+) -> Stream_Handle {
 	config := test_receive_config(.Client)
 	limits, _ := config.limits.?
 	limits.retained_body_bytes, limits.control_frames = 1 << 20, 16
 	config.limits = limits
 	assert(connection_init(c, config, {}, allocator) == nil)
+	recorder_attach(c, recorder)
 	test_send_start(t, c, .Client, TEST_SEND_WIDE)
 	wire: Test_Receive_Wire
 	test_receive_frame(&wire, 8, 0, 0, []u8{0, 0x10, 0, 0})
@@ -1729,7 +1739,9 @@ test_gather_transfer :: proc(t: ^testing.T, body: int, schedule: []int, tape: ^T
 	defer mem.tracking_allocator_destroy(&track)
 	allocator := mem.tracking_allocator(&track)
 	c: Connection
-	stream := test_gather_start(t, &c, body, allocator)
+	recorder: Event_Recorder
+	defer recorder_destroy(&recorder)
+	stream := test_gather_start(t, &c, &recorder, body, allocator)
 
 	probe.tape = tape
 	storage := make([]u8, body, allocator)
@@ -1807,7 +1819,9 @@ h2_output_gather_writes_what_the_single_view_writes :: proc(t: ^testing.T) {
 @(test)
 h2_output_gather_lends_headers_and_payloads :: proc(t: ^testing.T) {
 	c: Connection
-	stream := test_gather_start(t, &c, 40000, rt.heap_allocator())
+	recorder: Event_Recorder
+	defer recorder_destroy(&recorder)
+	stream := test_gather_start(t, &c, &recorder, 40000, rt.heap_allocator())
 	source, allocation := owned_send_fixture(40000)
 	assert(allocation)
 	assert(connection_send_data(&c, stream, &source, true) == nil)
@@ -1863,6 +1877,9 @@ h2_output_gather_release_may_destroy_the_connection :: proc(t: ^testing.T) {
 	config.limits = limits
 	c := new(Connection, allocator)
 	assert(connection_init(c, config, {}, allocator) == nil)
+	recorder: Event_Recorder
+	recorder_attach(c, &recorder)
+	defer recorder_destroy(&recorder)
 	test_send_start(t, c, .Client, TEST_SEND_WIDE)
 	fields := test_send_fields("CUSTOM", "3")
 	first, opened := connection_open(c, fields[:], false)
@@ -1914,7 +1931,9 @@ h2_output_gather_reset_and_abort_while_lent :: proc(t: ^testing.T) {
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	allocator := mem.tracking_allocator(&track)
 	c: Connection
-	stream := test_gather_start(t, &c, 40000, allocator)
+	recorder: Event_Recorder
+	defer recorder_destroy(&recorder)
+	stream := test_gather_start(t, &c, &recorder, 40000, allocator)
 	releases := 0
 	storage := make([]u8, 40000, allocator)
 	whole := storage
@@ -1960,7 +1979,9 @@ h2_output_gather_reset_and_abort_while_lent :: proc(t: ^testing.T) {
 @(test)
 h2_output_front_after_a_gather_bounds_the_advance :: proc(t: ^testing.T) {
 	c: Connection
-	stream := test_gather_start(t, &c, 40000, rt.heap_allocator())
+	recorder: Event_Recorder
+	defer recorder_destroy(&recorder)
+	stream := test_gather_start(t, &c, &recorder, 40000, rt.heap_allocator())
 	source, allocation := owned_send_fixture(40000)
 	assert(allocation)
 	assert(connection_send_data(&c, stream, &source, true) == nil)
@@ -1992,6 +2013,9 @@ h2_partial_output :: proc(t: ^testing.T) {
 	config.limits = limits
 	c: Connection
 	assert(connection_init(&c, config, {}, rt.heap_allocator()) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
 	test_send_start(t, &c, .Client)
 	large := make([]u8, 20_000, rt.heap_allocator())
 	defer delete(large, rt.heap_allocator())
@@ -2120,7 +2144,7 @@ oversized_config :: proc(role: Role) -> Config {
 	config := connection_fixture_config(role)
 	limits, _ := config.limits.?
 	limits.header_block_bytes, limits.header_list_bytes, limits.header_fields = 32768, 8192, 16
-	limits.events, limits.control_frames = 8, 8
+	limits.control_frames = 8
 	limits.streams = 32
 	config.limits = limits
 	config.initial_stream_capacity = 32
@@ -2133,6 +2157,9 @@ h2_oversized_request_section_is_delivered_for_a_431_and_keeps_hpack :: proc(t: ^
 	c: Connection
 	capture: Test_Receive_Capture
 	assert(connection_init(&c, oversized_config(.Server), {}, heap) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
 	wire := make([dynamic]u8, heap)
 	defer delete(wire)
 	big := make([]u8, 9000, heap)
@@ -2172,21 +2199,19 @@ h2_oversized_request_section_is_delivered_for_a_431_and_keeps_hpack :: proc(t: ^
 	append(&block, "example.com")
 	append(&block, 0xbe, 0xbf)
 	oversized_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 3, block[:])
-	capture.hold_headers = true
 	result = test_receive_drive(t, &c, &capture, wire[:], 64)
 	testing.expect_value(t, result.error, nil)
 	testing.expect_value(t, capture.headers, 2)
 	testing.expect_value(t, capture.oversized_heads, 1)
 	testing.expect_value(t, capture.terminals, 0)
-	fields, ready := headers_owner_fields(&capture.header_owner)
-	testing.expect(t, ready)
+	fields := capture.header_fields
+	testing.expect(t, len(fields) > 0)
 	after, keep := false, false
 	for field in fields {
 		after |= field.name == "x-after" && field.value == "two"
 		keep |= field.name == "x-keep" && field.value == "one"
 	}
 	testing.expect(t, after && keep)
-	_ = headers_owner_destroy(&capture.header_owner)
 	_, _, _, goaways = oversized_rst(&capture, .Server)
 	testing.expect_value(t, goaways, 0)
 	testing.expect_value(t, connection_destroy(&c), nil)
@@ -2198,6 +2223,9 @@ h2_oversized_request_trailers_are_delivered_for_a_431_and_keep_hpack :: proc(t: 
 	c: Connection
 	capture: Test_Receive_Capture
 	assert(connection_init(&c, oversized_config(.Server), {}, heap) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
 	wire := make([dynamic]u8, heap)
 	defer delete(wire)
 	big := make([]u8, 9000, heap)
@@ -2260,20 +2288,19 @@ h2_oversized_request_trailers_are_delivered_for_a_431_and_keep_hpack :: proc(t: 
 	append(&block, "example.com")
 	append(&block, 0xbe, 0xbf)
 	oversized_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 5, block[:])
-	capture = {hold_headers = true}
+	capture = {}
 	result = test_receive_drive(t, &c, &capture, wire[:], 64)
 	testing.expect_value(t, result.error, nil)
 	testing.expect_value(t, capture.headers, 1)
 	testing.expect_value(t, capture.terminals, 0)
-	fields, ready := headers_owner_fields(&capture.header_owner)
-	testing.expect(t, ready)
+	fields := capture.header_fields
+	testing.expect(t, len(fields) > 0)
 	after, keep := false, false
 	for field in fields {
 		after |= field.name == "x-after" && field.value == "two"
 		keep |= field.name == "x-keep" && field.value == "one"
 	}
 	testing.expect(t, after && keep)
-	_ = headers_owner_destroy(&capture.header_owner)
 	testing.expect_value(t, connection_destroy(&c), nil)
 }
 
@@ -2286,6 +2313,9 @@ h2_request_sections_at_the_limit_are_served :: proc(t: ^testing.T) {
 	limits, _ := config.limits.?
 	testing.expect(t, limits.header_list_bytes == 8192 && limits.header_fields == 16)
 	assert(connection_init(&c, config, {}, heap) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
 	wire := make([dynamic]u8, heap)
 	defer delete(wire)
 	append(&wire, CLIENT_PREFACE)
@@ -2351,6 +2381,9 @@ h2_oversized_section_in_continuation_and_too_many_fields :: proc(t: ^testing.T) 
 	c: Connection
 	capture: Test_Receive_Capture
 	assert(connection_init(&c, oversized_config(.Server), {}, heap) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
 	wire := make([dynamic]u8, heap)
 	defer delete(wire)
 	append(&wire, CLIENT_PREFACE)
@@ -2394,6 +2427,9 @@ h2_goaway_event_keeps_the_head_of_the_debug_data :: proc(t: ^testing.T) {
 	c: Connection
 	capture: Test_Receive_Capture
 	assert(connection_init(&c, oversized_config(.Client), {}, heap) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
 	wire := make([dynamic]u8, heap)
 	defer delete(wire)
 	oversized_frame(&wire, 4, 0, 0, nil)
@@ -2426,6 +2462,9 @@ h2_oversized_response_section_resets_its_stream :: proc(t: ^testing.T) {
 	c: Connection
 	capture: Test_Receive_Capture
 	assert(connection_init(&c, oversized_config(.Client), {}, heap) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
 	wire := make([dynamic]u8, heap)
 	defer delete(wire)
 	big := make([]u8, 9000, heap)
@@ -2485,6 +2524,9 @@ h2_oversized_sections_spend_the_unproductive_budget :: proc(t: ^testing.T) {
 	limits.unproductive_frames = 6
 	config.limits = limits
 	assert(connection_init(&c, config, {}, heap) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
 	wire := make([dynamic]u8, heap)
 	defer delete(wire)
 	big := make([]u8, 9000, heap)
@@ -2531,13 +2573,6 @@ rp_feed :: proc(c: ^Connection, bytes: []u8) {
 	assert(result.error == nil)
 	assert(result.consumed == len(bytes))
 	for {
-		view, ok := connection_poll(c)
-		if !ok {
-			break
-		}
-		assert(connection_event_release(c, view.token) == nil)
-	}
-	for {
 		parts: [8][]u8
 		token, count := connection_output_gather(c, parts[:])
 		if count == 0 {
@@ -2563,6 +2598,9 @@ receive_progress_tracks_partial_frames_and_header_blocks :: proc(t: ^testing.T) 
 	heap := rt.heap_allocator()
 	c: Connection
 	assert(connection_init(&c, {role = .Server, limits = DEFAULT_LIMITS}, {}, heap) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
 	rp_expect(t, &c, false, 0)
 
 	preface := transmute([]u8)string(CLIENT_PREFACE)
@@ -2617,13 +2655,6 @@ receive_progress_tracks_partial_frames_and_header_blocks :: proc(t: ^testing.T) 
 	for _ in 0 ..< 100 {
 		_ = connection_lifecycle(&c, 1000)
 		for {
-			view, ok := connection_poll(&c)
-			if !ok {
-				break
-			}
-			_ = connection_event_release(&c, view.token)
-		}
-		for {
 			parts: [8][]u8
 			token, count := connection_output_gather(&c, parts[:])
 			if count == 0 {
@@ -2668,6 +2699,7 @@ Rz :: struct {
 	checks:       int,
 	max_iw:       i64,
 	seed:         u64,
+	recorder:     Event_Recorder,
 }
 
 rz_rand :: proc(f: ^Rz, n: int) -> int {
@@ -2782,12 +2814,12 @@ rz_round :: proc(f: ^Rz) -> bool {
 		}
 	}
 	for {
-		view, ok := connection_poll(&f.c)
+		payload, ok := recorder_next(&f.recorder)
 		if !ok {
 			break
 		}
 		progress = true
-		#partial switch event in view.payload {
+		#partial switch event in payload {
 		case Headers_Event:
 			if int(event.wire_stream_id) < NS {
 				f.handles[event.wire_stream_id] = event.stream
@@ -2807,7 +2839,6 @@ rz_round :: proc(f: ^Rz) -> bool {
 		case Terminal_Event:
 			f.terminal = true
 		}
-		assert(connection_event_release(&f.c, view.token) == nil)
 	}
 	idle := connection_feed(&f.c, nil, 1 << 20)
 	if idle.error != nil {
@@ -3021,6 +3052,8 @@ rz_run :: proc(t: ^testing.T, seed: u64, limits: Limits, steps: int) {
 	defer delete(f.out)
 	f.budget = receive_window_effective(limits)
 	assert(connection_init(&f.c, {role = .Server, limits = limits}, {}, allocator) == nil)
+	recorder_attach(&f.c, &f.recorder)
+	defer recorder_destroy(&f.recorder)
 	f.conn_avail, f.peer_iw = INITIAL_WINDOW_SIZE, INITIAL_WINDOW_SIZE
 	for &a in f.stream_avail {
 		a = INITIAL_WINDOW_SIZE
@@ -3129,7 +3162,6 @@ RZ_SEEDS :: 8
 h2_receive_random_default_limits :: proc(t: ^testing.T) {
 	for seed in u64(1) ..= RZ_SEEDS {
 		limits := DEFAULT_LIMITS
-		limits.events = 4 + int(seed % 5)
 		rz_run(t, seed * 7919, limits, 4000)
 	}
 }
@@ -3142,7 +3174,6 @@ h2_receive_random_small_limits :: proc(t: ^testing.T) {
 		limits.retained_body_bytes = 200000
 		limits.stream_receive_window_bytes = 20000
 		limits.stream_receive_window_max_bytes = 90000
-		limits.events = 2
 		rz_run(t, seed * 104729, limits, 4000)
 	}
 }
@@ -3240,8 +3271,8 @@ Test_Receive_Capture :: struct {
 	last_reset_remote:                                                                          bool,
 	terminal:                                                                                   Error,
 	terminal_code:                                                                              Error_Code,
-	hold_headers, hold_data:                                                                    bool,
-	header_owner:                                                                               Headers_Owner,
+	hold_data:                                                                                  bool,
+	header_fields:                                                                              []hpack.Field,
 	data_stream:                                                                                Stream_Handle,
 }
 
@@ -3368,6 +3399,9 @@ h2_receive_engine :: proc(t: ^testing.T) {
 				connection_init(&connection, test_receive_config(role), {header_sections = 1}, rt.heap_allocator()) ==
 				nil,
 			)
+			recorder: Event_Recorder
+			recorder_attach(&connection, &recorder)
+			defer recorder_destroy(&recorder)
 			capture: Test_Receive_Capture
 			wire: Test_Receive_Wire
 			test_receive_preface(&wire, role)
@@ -3410,6 +3444,9 @@ h2_receive_data_credit :: proc(t: ^testing.T) {
 	config.scope = root
 	connection: Connection
 	assert(connection_init(&connection, config, {header_sections = 1}, allocator) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&connection, &recorder)
+	defer recorder_destroy(&recorder)
 	capture := Test_Receive_Capture {
 		hold_data = true,
 	}
@@ -3461,6 +3498,9 @@ h2_receive_padding_without_body_slots :: proc(t: ^testing.T) {
 	config.limits = limits
 	connection: Connection
 	assert(connection_init(&connection, config, {header_sections = 1}, rt.heap_allocator()) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&connection, &recorder)
+	defer recorder_destroy(&recorder)
 	capture: Test_Receive_Capture
 	wire: Test_Receive_Wire
 	test_receive_preface(&wire, .Server)
@@ -3492,6 +3532,9 @@ h2_receive_continuation_and_errors :: proc(t: ^testing.T) {
 			connection_init(&connection, test_receive_config(.Server), {header_sections = 1}, rt.heap_allocator()) ==
 			nil,
 		)
+		recorder: Event_Recorder
+		recorder_attach(&connection, &recorder)
+		defer recorder_destroy(&recorder)
 		capture: Test_Receive_Capture
 		wire: Test_Receive_Wire
 		test_receive_preface(&wire, .Server)
@@ -3544,9 +3587,10 @@ h2_receive_metadata_and_header_pressure :: proc(t: ^testing.T) {
 		connection_init(&connection, config, {max_stream_capacity = 2, header_sections = 1}, rt.heap_allocator()) ==
 		nil,
 	)
-	capture := Test_Receive_Capture {
-		hold_headers = true,
-	}
+	recorder: Event_Recorder
+	recorder_attach(&connection, &recorder)
+	defer recorder_destroy(&recorder)
+	capture: Test_Receive_Capture
 
 	wire: Test_Receive_Wire
 	test_receive_preface(&wire, .Server)
@@ -3561,16 +3605,12 @@ h2_receive_metadata_and_header_pressure :: proc(t: ^testing.T) {
 	testing.expect_value(t, capture.headers, 1)
 	second: Test_Receive_Wire
 	test_receive_frame(&second, 1, 4, 3, block[:n])
-	result = test_receive_drive(t, &connection, &capture, second.bytes[:second.n], 1, true)
-	testing.expect(t, result.error == nil && result.status == .Backpressure)
-	assert(headers_owner_destroy(&capture.header_owner) == nil)
-	result = test_receive_drive(t, &connection, &capture, second.bytes[result.consumed:second.n])
+	result = test_receive_drive(t, &connection, &capture, second.bytes[:second.n])
 	testing.expect_value(t, result.error, nil)
 	testing.expect_value(t, capture.headers, 2)
+	fields := capture.header_fields
+	testing.expect(t, len(fields) > 0 && fields[0].value == "CUSTOM")
 	assert(connection_destroy(&connection) == nil)
-	fields, ready := headers_owner_fields(&capture.header_owner)
-	testing.expect(t, ready && fields[0].value == "CUSTOM")
-	assert(headers_owner_destroy(&capture.header_owner) == nil)
 }
 
 @(test)
@@ -3583,6 +3623,9 @@ h2_receive_active_teardown :: proc(t: ^testing.T) {
 		assert(
 			connection_init(&connection, test_receive_config(.Server), {header_sections = 1}, allocator) == nil,
 		)
+		recorder: Event_Recorder
+		recorder_attach(&connection, &recorder)
+		defer recorder_destroy(&recorder)
 		capture: Test_Receive_Capture
 		wire: Test_Receive_Wire
 		test_receive_preface(&wire, .Server)
@@ -3606,6 +3649,9 @@ h2_receive_local_preflight :: proc(t: ^testing.T) {
 		connection_init(&connection, test_receive_config(.Client), {header_sections = 1}, rt.heap_allocator()) ==
 		nil,
 	)
+	recorder: Event_Recorder
+	recorder_attach(&connection, &recorder)
+	defer recorder_destroy(&recorder)
 	view, ok := connection_output_front(&connection)
 	assert(ok)
 	result := connection_feed(&connection, view.bytes, 1)
@@ -3630,6 +3676,9 @@ h2_receive_parity_before_metadata :: proc(t: ^testing.T) {
 		connection_init(&connection, config, {max_stream_capacity = 2, header_sections = 1}, rt.heap_allocator()) ==
 		nil,
 	)
+	recorder: Event_Recorder
+	recorder_attach(&connection, &recorder)
+	defer recorder_destroy(&recorder)
 	capture: Test_Receive_Capture
 	wire: Test_Receive_Wire
 	test_receive_preface(&wire, .Server)
@@ -3654,6 +3703,9 @@ h2_receive_semantic_hpack_sync :: proc(t: ^testing.T) {
 	config.limits = limits
 	connection: Connection
 	assert(connection_init(&connection, config, {header_sections = 1}, rt.heap_allocator()) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&connection, &recorder)
+	defer recorder_destroy(&recorder)
 	capture: Test_Receive_Capture
 	wire: Test_Receive_Wire
 	test_receive_preface(&wire, .Server)
@@ -3690,6 +3742,9 @@ h2_receive_budget_retry_and_close :: proc(t: ^testing.T) {
 		config.scope = root
 		connection: Connection
 		assert(connection_init(&connection, config, {header_sections = 1}, allocator) == nil)
+		recorder: Event_Recorder
+		recorder_attach(&connection, &recorder)
+		defer recorder_destroy(&recorder)
 		capture: Test_Receive_Capture
 		wire: Test_Receive_Wire
 		test_receive_preface(&wire, .Server)
@@ -3751,6 +3806,9 @@ h2_receive_refused_stream_hpack_sync :: proc(t: ^testing.T) {
 		connection_init(&connection, config, {max_stream_capacity = 0, header_sections = 1}, rt.heap_allocator()) ==
 		nil,
 	)
+	recorder: Event_Recorder
+	recorder_attach(&connection, &recorder)
+	defer recorder_destroy(&recorder)
 	capture: Test_Receive_Capture
 	wire: Test_Receive_Wire
 	test_receive_preface(&wire, .Server)
@@ -3788,6 +3846,9 @@ h2_receive_refused_stream_data :: proc(t: ^testing.T) {
 		connection_init(&connection, config, {max_stream_capacity = 0, header_sections = 1}, rt.heap_allocator()) ==
 		nil,
 	)
+	recorder: Event_Recorder
+	recorder_attach(&connection, &recorder)
+	defer recorder_destroy(&recorder)
 	capture: Test_Receive_Capture
 	wire: Test_Receive_Wire
 	test_receive_preface(&wire, .Server)
@@ -3813,6 +3874,9 @@ h2_receive_impossible_body_admission :: proc(t: ^testing.T) {
 		config.limits = limits
 		connection: Connection
 		assert(connection_init(&connection, config, {header_sections = 1}, rt.heap_allocator()) == nil)
+		recorder: Event_Recorder
+		recorder_attach(&connection, &recorder)
+		defer recorder_destroy(&recorder)
 		capture: Test_Receive_Capture
 		wire: Test_Receive_Wire
 		test_receive_preface(&wire, .Server)
@@ -3861,6 +3925,9 @@ test_receive_initial_window_setting :: proc(capture: ^Test_Receive_Capture) -> i
 h2_receive_default_window_is_advertised :: proc(t: ^testing.T) {
 	connection: Connection
 	assert(connection_init(&connection, {role = .Server, limits = DEFAULT_LIMITS}, {}, rt.heap_allocator()) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&connection, &recorder)
+	defer recorder_destroy(&recorder)
 	capture: Test_Receive_Capture
 	wire: Test_Receive_Wire
 	test_receive_preface(&wire, .Server)
@@ -3909,7 +3976,9 @@ test_ping_ack :: proc(t: ^testing.T, c: ^Connection, payload: [8]u8) -> int {
 @(test)
 h2_local_ping :: proc(t: ^testing.T) {
 	c: Connection
-	test_control_start(t, &c, .Client, test_receive_config(.Client))
+	recorder: Event_Recorder
+	defer recorder_destroy(&recorder)
+	test_control_start(t, &c, &recorder, .Client, test_receive_config(.Client))
 	first, error := connection_submit_ping(&c)
 	assert(error == nil)
 	tape: Test_Send_Tape
@@ -3962,7 +4031,9 @@ h2_local_ping_out_of_order :: proc(t: ^testing.T) {
 	limits.pending_pings = 2
 	config.limits = limits
 	c: Connection
-	test_control_start(t, &c, .Client, config)
+	recorder: Event_Recorder
+	defer recorder_destroy(&recorder)
+	test_control_start(t, &c, &recorder, .Client, config)
 	first, error := connection_submit_ping(&c)
 	assert(error == nil)
 	tape: Test_Send_Tape
@@ -3992,7 +4063,9 @@ h2_local_ping_disabled :: proc(t: ^testing.T) {
 	limits.pending_pings = 0
 	config.limits = limits
 	c: Connection
-	test_control_start(t, &c, .Server, config)
+	recorder: Event_Recorder
+	defer recorder_destroy(&recorder)
+	test_control_start(t, &c, &recorder, .Server, config)
 	before, _ := connection_control_stats(&c)
 	_, denied := connection_submit_ping(&c)
 	testing.expect(t, denied != nil)
@@ -4008,73 +4081,6 @@ h2_local_ping_disabled :: proc(t: ^testing.T) {
 	at := 0
 	reply, ok := test_send_frame(&tape, &at)
 	testing.expect(t, ok && reply.kind == 6 && reply.flags == 1 && len(reply.payload) == 8 && reply.payload[7] == 7)
-	assert(connection_destroy(&c) == nil)
-}
-
-@(test)
-h2_local_ping_event_pressure :: proc(t: ^testing.T) {
-	c: Connection
-	test_control_start(t, &c, .Client, test_receive_config(.Client))
-	fields := test_send_fields()
-	stream, opened := connection_open(&c, fields[:], true)
-	assert(opened == nil)
-	tape: Test_Send_Tape
-	test_send_output(t, &c, &tape)
-	ping, issued := connection_submit_ping(&c)
-	assert(issued == nil)
-	test_send_output(t, &c, &tape)
-	wire: Test_Receive_Wire
-	test_receive_frame(&wire, 1, 4, stream.stream_id, []u8{0x88})
-	at := 0
-	held: Event_View
-	has_held := false
-
-	for _ in 0 ..< 512 {
-		result := connection_feed(&c, wire.bytes[at:wire.n], 1)
-		assert(result.error == nil)
-		at += result.consumed
-		view, ready := connection_poll(&c)
-
-		if ready {
-			assert(at == wire.n)
-			held = view
-			has_held = true
-			break
-		}
-	}
-
-	assert(has_held)
-	ack: Test_Receive_Wire
-	opaque := ping.opaque
-	test_receive_frame(&ack, 6, 1, 0, opaque[:])
-	at = 0
-	pressured := false
-
-	for _ in 0 ..< 512 {
-		result := connection_feed(&c, ack.bytes[at:ack.n], 1)
-		assert(result.error == nil)
-		at += result.consumed
-
-		if result.status == .Backpressure && result.reason == .Events {
-			pressured = true
-			break
-		}
-	}
-
-	testing.expect(t, pressured && at == ack.n)
-	status, valid := connection_ping_status(&c, ping)
-	testing.expect(t, valid == nil && status == .Pending)
-	observed, check := connection_barrier_observed(&c, ping.barrier)
-	testing.expect(t, check == nil && !observed)
-	assert(connection_event_release(&c, held.token) == nil)
-	capture: Test_Receive_Capture
-	finished := test_receive_drive(t, &c, &capture, ack.bytes[at:ack.n])
-	testing.expect(t, finished.error == nil && capture.ping_acks == 1)
-	status, valid = connection_ping_status(&c, ping)
-	testing.expect(t, valid == nil && status == .Acknowledged)
-	capture = {}
-	test_receive_drive(t, &c, &capture, nil)
-	testing.expect_value(t, capture.ping_acks, 0)
 	assert(connection_destroy(&c) == nil)
 }
 
@@ -4118,12 +4124,19 @@ test_rst_code :: proc(capture: ^Test_Receive_Capture, id: u32) -> (code: int) {
 	return
 }
 
-test_unproductive_server :: proc(t: ^testing.T, c: ^Connection, capture: ^Test_Receive_Capture, budget: int) {
+test_unproductive_server :: proc(
+	t: ^testing.T,
+	c: ^Connection,
+	recorder: ^Event_Recorder,
+	capture: ^Test_Receive_Capture,
+	budget: int,
+) {
 	config := test_receive_config(.Server)
 	limits, _ := config.limits.?
 	limits.unproductive_frames = budget
 	config.limits = limits
 	assert(connection_init(c, config, {}, rt.heap_allocator()) == nil)
+	recorder_attach(c, recorder)
 	wire: Test_Receive_Wire
 	test_receive_preface(&wire, .Server)
 	assert(test_receive_drive(t, c, capture, wire.bytes[:wire.n]).error == nil)
@@ -4133,7 +4146,9 @@ test_unproductive_server :: proc(t: ^testing.T, c: ^Connection, capture: ^Test_R
 h2_unproductive_frames_spend_a_refillable_budget :: proc(t: ^testing.T) {
 	c: Connection
 	capture: Test_Receive_Capture
-	test_unproductive_server(t, &c, &capture, 3)
+	recorder: Event_Recorder
+	defer recorder_destroy(&recorder)
+	test_unproductive_server(t, &c, &recorder, &capture, 3)
 	stats, _ := connection_stats(&c)
 	testing.expect_value(t, stats.unproductive_left, 3)
 
@@ -4183,7 +4198,9 @@ h2_unproductive_frames_spend_a_refillable_budget :: proc(t: ^testing.T) {
 h2_provoked_stream_errors_and_resets_spend_the_budget :: proc(t: ^testing.T) {
 	c: Connection
 	capture: Test_Receive_Capture
-	test_unproductive_server(t, &c, &capture, 2)
+	recorder: Event_Recorder
+	defer recorder_destroy(&recorder)
+	test_unproductive_server(t, &c, &recorder, &capture, 2)
 	block: [64]u8
 	n := test_receive_request(block[:])
 
@@ -4207,7 +4224,9 @@ h2_provoked_stream_errors_and_resets_spend_the_budget :: proc(t: ^testing.T) {
 
 	off: Connection
 	quiet: Test_Receive_Capture
-	test_unproductive_server(t, &off, &quiet, 0)
+	recorder_2: Event_Recorder
+	defer recorder_destroy(&recorder_2)
+	test_unproductive_server(t, &off, &recorder_2, &quiet, 0)
 	many: Test_Receive_Wire
 
 	for _ in 0 ..< 64 {
@@ -4223,7 +4242,9 @@ h2_provoked_stream_errors_and_resets_spend_the_budget :: proc(t: ^testing.T) {
 h2_window_update_flood_without_data_spends_the_budget :: proc(t: ^testing.T) {
 	c: Connection
 	capture: Test_Receive_Capture
-	test_unproductive_server(t, &c, &capture, 3)
+	recorder: Event_Recorder
+	defer recorder_destroy(&recorder)
+	test_unproductive_server(t, &c, &recorder, &capture, 3)
 	block: [64]u8
 	n := test_receive_request(block[:])
 	wire: Test_Receive_Wire
@@ -4259,6 +4280,9 @@ h2_window_updates_that_return_sent_data_are_free :: proc(t: ^testing.T) {
 	config.limits = limits
 	c: Connection
 	assert(connection_init(&c, config, {}, rt.heap_allocator()) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
 	defer assert(connection_destroy(&c) == nil)
 	test_send_start(t, &c, .Client)
 	fields := test_send_fields("CUSTOM", "327680")
@@ -4296,6 +4320,9 @@ h2_pushes_do_not_take_the_advertised_request_slots :: proc(t: ^testing.T) {
 	config.initial_stream_capacity = 4
 	c: Connection
 	assert(connection_init(&c, config, {header_sections = 2}, rt.heap_allocator()) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
 	defer _ = connection_destroy(&c)
 	test_send_start(t, &c, .Server)
 	test_local_ack(t, &c)
@@ -4339,7 +4366,9 @@ h2_pushes_do_not_take_the_advertised_request_slots :: proc(t: ^testing.T) {
 h2_refused_streams_spend_the_budget :: proc(t: ^testing.T) {
 	c: Connection
 	capture: Test_Receive_Capture
-	test_unproductive_server(t, &c, &capture, 3)
+	recorder: Event_Recorder
+	defer recorder_destroy(&recorder)
+	test_unproductive_server(t, &c, &recorder, &capture, 3)
 	block: [64]u8
 	n := test_receive_request(block[:])
 	wire: Test_Receive_Wire
@@ -4374,7 +4403,9 @@ h2_frames_on_a_closed_stream_spend_the_budget :: proc(t: ^testing.T) {
 	for kind in ([]u8{0, 1}) {
 		c: Connection
 		capture: Test_Receive_Capture
-		test_unproductive_server(t, &c, &capture, 3)
+		recorder: Event_Recorder
+		defer recorder_destroy(&recorder)
+		test_unproductive_server(t, &c, &recorder, &capture, 3)
 		block: [64]u8
 		n := test_receive_request(block[:])
 		wire: Test_Receive_Wire
@@ -4408,7 +4439,9 @@ h2_unsolicited_acks_and_closed_stream_credit_spend_the_budget :: proc(t: ^testin
 	for kind in 0 ..< 3 {
 		c: Connection
 		capture: Test_Receive_Capture
-		test_unproductive_server(t, &c, &capture, 3)
+		recorder: Event_Recorder
+		defer recorder_destroy(&recorder)
+		test_unproductive_server(t, &c, &recorder, &capture, 3)
 		block: [64]u8
 		n := test_receive_request(block[:])
 		wire: Test_Receive_Wire
@@ -4496,7 +4529,9 @@ test_priority_session :: proc(t: ^testing.T, c: ^Connection, requests: int, sign
 h2_priority_signals_with_requests_are_not_charged :: proc(t: ^testing.T) {
 	c: Connection
 	capture: Test_Receive_Capture
-	test_unproductive_server(t, &c, &capture, 1)
+	recorder: Event_Recorder
+	defer recorder_destroy(&recorder)
+	test_unproductive_server(t, &c, &recorder, &capture, 1)
 	ack: Test_Receive_Wire
 	test_receive_frame(&ack, 4, FLAG_ACK, 0, nil)
 	assert(test_receive_drive(t, &c, &capture, ack.bytes[:ack.n]).error == nil)
@@ -4510,7 +4545,9 @@ h2_priority_signals_with_requests_are_not_charged :: proc(t: ^testing.T) {
 h2_priority_signals_alone_exhaust_their_allowance :: proc(t: ^testing.T) {
 	c: Connection
 	capture: Test_Receive_Capture
-	test_unproductive_server(t, &c, &capture, 2)
+	recorder: Event_Recorder
+	defer recorder_destroy(&recorder)
+	test_unproductive_server(t, &c, &recorder, &capture, 2)
 
 	for sent in 0 ..< PRIORITY_UPDATE_INITIAL + 2 {
 		wire: Test_Receive_Wire
@@ -4532,7 +4569,9 @@ h2_priority_signals_alone_exhaust_their_allowance :: proc(t: ^testing.T) {
 h2_malformed_priority_spends_one_token :: proc(t: ^testing.T) {
 	c: Connection
 	capture: Test_Receive_Capture
-	test_unproductive_server(t, &c, &capture, 3)
+	recorder: Event_Recorder
+	defer recorder_destroy(&recorder)
+	test_unproductive_server(t, &c, &recorder, &capture, 3)
 	block: [64]u8
 	n := test_receive_request(block[:])
 	wire: Test_Receive_Wire
@@ -4549,7 +4588,9 @@ h2_malformed_priority_spends_one_token :: proc(t: ^testing.T) {
 h2_stream_error_on_a_finished_stream_keeps_the_connection :: proc(t: ^testing.T) {
 	c: Connection
 	capture: Test_Receive_Capture
-	test_unproductive_server(t, &c, &capture, 8)
+	recorder: Event_Recorder
+	defer recorder_destroy(&recorder)
+	test_unproductive_server(t, &c, &recorder, &capture, 8)
 	block: [64]u8
 	n := test_receive_request(block[:], '0')
 	wire: Test_Receive_Wire
@@ -4578,7 +4619,9 @@ h2_stream_error_on_a_finished_stream_keeps_the_connection :: proc(t: ^testing.T)
 h2_malformed_priority_on_a_finished_stream_ends_the_connection :: proc(t: ^testing.T) {
 	c: Connection
 	capture: Test_Receive_Capture
-	test_unproductive_server(t, &c, &capture, 8)
+	recorder: Event_Recorder
+	defer recorder_destroy(&recorder)
+	test_unproductive_server(t, &c, &recorder, &capture, 8)
 	block: [64]u8
 	n := test_receive_request(block[:], '0')
 	wire: Test_Receive_Wire
@@ -4605,7 +4648,9 @@ h2_malformed_priority_on_a_finished_stream_ends_the_connection :: proc(t: ^testi
 h2_stream_error_on_an_idle_stream_ends_the_connection :: proc(t: ^testing.T) {
 	c: Connection
 	capture: Test_Receive_Capture
-	test_unproductive_server(t, &c, &capture, 8)
+	recorder: Event_Recorder
+	defer recorder_destroy(&recorder)
+	test_unproductive_server(t, &c, &recorder, &capture, 8)
 	wire: Test_Receive_Wire
 	test_receive_frame(&wire, 8, 0, 7, []u8{0, 0, 0, 0})
 	result := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
@@ -4627,7 +4672,9 @@ h2_frames_after_the_peers_reset_are_stream_closed :: proc(t: ^testing.T) {
 	for late in Late {
 		c: Connection
 		capture: Test_Receive_Capture
-		test_unproductive_server(t, &c, &capture, 8)
+		recorder: Event_Recorder
+		defer recorder_destroy(&recorder)
+		test_unproductive_server(t, &c, &recorder, &capture, 8)
 		wire: Test_Receive_Wire
 		test_receive_frame(&wire, 1, FLAG_END_HEADERS, 1, block[:n])
 		test_receive_frame(&wire, 3, 0, 1, []u8{0, 0, 0, 8})
@@ -4673,7 +4720,9 @@ h2_a_skipped_lower_stream_is_a_protocol_error :: proc(t: ^testing.T) {
 	for data in ([2]bool{false, true}) {
 		c: Connection
 		capture: Test_Receive_Capture
-		test_unproductive_server(t, &c, &capture, 8)
+		recorder: Event_Recorder
+		defer recorder_destroy(&recorder)
+		test_unproductive_server(t, &c, &recorder, &capture, 8)
 		wire: Test_Receive_Wire
 		test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
 		test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 5, block[:n])
@@ -4705,7 +4754,9 @@ h2_frames_on_a_reaped_stream_are_stream_closed :: proc(t: ^testing.T) {
 	for data in ([2]bool{false, true}) {
 		c: Connection
 		capture: Test_Receive_Capture
-		test_unproductive_server(t, &c, &capture, 8)
+		recorder: Event_Recorder
+		defer recorder_destroy(&recorder)
+		test_unproductive_server(t, &c, &recorder, &capture, 8)
 		wire: Test_Receive_Wire
 		test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
 		test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 1, block[:n])
@@ -4744,7 +4795,9 @@ h2_frames_on_a_reaped_stream_are_stream_closed :: proc(t: ^testing.T) {
 h2_padding_only_data_spends_the_budget :: proc(t: ^testing.T) {
 	c: Connection
 	capture: Test_Receive_Capture
-	test_unproductive_server(t, &c, &capture, 2)
+	recorder: Event_Recorder
+	defer recorder_destroy(&recorder)
+	test_unproductive_server(t, &c, &recorder, &capture, 2)
 	block: [64]u8
 	n := test_receive_request(block[:])
 	wire: Test_Receive_Wire
@@ -4772,6 +4825,9 @@ h2_default_limits_stop_a_reset_flood :: proc(t: ^testing.T) {
 		initial_stream_capacity = 128,
 	}
 	assert(connection_init(&c, config, {}, rt.heap_allocator()) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
 	wire: Test_Receive_Wire
 	test_receive_preface(&wire, .Server)
 	assert(test_receive_drive(t, &c, &capture, wire.bytes[:wire.n]).error == nil)
@@ -4820,7 +4876,9 @@ h2_default_limits_stop_a_reset_flood :: proc(t: ^testing.T) {
 h2_completed_streams_refund_the_budget :: proc(t: ^testing.T) {
 	c: Connection
 	capture: Test_Receive_Capture
-	test_unproductive_server(t, &c, &capture, 4)
+	recorder: Event_Recorder
+	defer recorder_destroy(&recorder)
+	test_unproductive_server(t, &c, &recorder, &capture, 4)
 	c._state._config.limits.unproductive_refund = 2
 	c._state._inbound._unproductive_left = 0
 	c._state._streams._completed += 3
@@ -4846,10 +4904,16 @@ untracked_count :: proc(capture: ^Test_Receive_Capture, kind: u8) -> (count: int
 	return
 }
 
-untracked_server :: proc(t: ^testing.T, c: ^Connection, capture: ^Test_Receive_Capture) {
+untracked_server :: proc(
+	t: ^testing.T,
+	c: ^Connection,
+	recorder: ^Event_Recorder,
+	capture: ^Test_Receive_Capture,
+) {
 	limits := DEFAULT_LIMITS
 	limits.streams = 1
 	assert(connection_init(c, {role = .Server, limits = limits}, {}, rt.heap_allocator()) == nil)
+	recorder_attach(c, recorder)
 	wire: Test_Receive_Wire
 	test_receive_preface(&wire, .Server)
 	test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
@@ -4860,7 +4924,9 @@ untracked_server :: proc(t: ^testing.T, c: ^Connection, capture: ^Test_Receive_C
 h2_malformed_priority_on_an_idle_stream_is_a_connection_error :: proc(t: ^testing.T) {
 	c: Connection
 	capture: Test_Receive_Capture
-	untracked_server(t, &c, &capture)
+	recorder: Event_Recorder
+	defer recorder_destroy(&recorder)
+	untracked_server(t, &c, &recorder, &capture)
 	wire: Test_Receive_Wire
 	test_receive_frame(&wire, 2, 0, 5, []u8{0, 0, 0, 0})
 	result := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n], 64)
@@ -4877,7 +4943,9 @@ h2_malformed_priority_on_an_idle_stream_is_a_connection_error :: proc(t: ^testin
 h2_malformed_priority_on_an_untracked_stream_ends_the_connection :: proc(t: ^testing.T) {
 	c: Connection
 	capture: Test_Receive_Capture
-	untracked_server(t, &c, &capture)
+	recorder: Event_Recorder
+	defer recorder_destroy(&recorder)
+	untracked_server(t, &c, &recorder, &capture)
 	wire: Test_Receive_Wire
 	test_receive_frame(&wire, 1, FLAG_END_HEADERS, 1, []u8{0x83, 0x87, 0x84, 0x01, 1, 'h'})
 	test_receive_frame(&wire, 1, FLAG_END_HEADERS, 3, []u8{0x83, 0x87, 0x84, 0x01, 1, 'h'})
@@ -4902,7 +4970,9 @@ h2_malformed_priority_on_an_untracked_stream_ends_the_connection :: proc(t: ^tes
 h2_malformed_priority_on_an_open_stream_resets_it :: proc(t: ^testing.T) {
 	c: Connection
 	capture: Test_Receive_Capture
-	untracked_server(t, &c, &capture)
+	recorder: Event_Recorder
+	defer recorder_destroy(&recorder)
+	untracked_server(t, &c, &recorder, &capture)
 	wire: Test_Receive_Wire
 	test_receive_frame(&wire, 1, FLAG_END_HEADERS, 1, []u8{0x83, 0x87, 0x84, 0x01, 1, 'h'})
 	test_receive_frame(&wire, 2, 0, 1, []u8{0, 0, 0, 0})
@@ -4920,7 +4990,9 @@ h2_malformed_priority_on_an_open_stream_resets_it :: proc(t: ^testing.T) {
 h2_faulty_frames_on_a_refused_stream_are_not_reset_again :: proc(t: ^testing.T) {
 	c: Connection
 	capture: Test_Receive_Capture
-	untracked_server(t, &c, &capture)
+	recorder: Event_Recorder
+	defer recorder_destroy(&recorder)
+	untracked_server(t, &c, &recorder, &capture)
 	wire: Test_Receive_Wire
 	test_receive_frame(&wire, 1, FLAG_END_HEADERS, 1, []u8{0x83, 0x87, 0x84, 0x01, 1, 'h'})
 	test_receive_frame(&wire, 1, FLAG_END_HEADERS, 3, []u8{0x83, 0x87, 0x84, 0x01, 1, 'h'})
@@ -4958,6 +5030,9 @@ h2_continuation_flood_past_the_limit_ends_the_connection :: proc(t: ^testing.T) 
 	for flood in ([2]bool{false, true}) {
 		c: Connection
 		assert(connection_init(&c, config, {header_sections = 1}, rt.heap_allocator()) == nil)
+		recorder: Event_Recorder
+		recorder_attach(&c, &recorder)
+		defer recorder_destroy(&recorder)
 		capture: Test_Receive_Capture
 		wire: Test_Receive_Wire
 		test_receive_preface(&wire, .Server)
@@ -4996,6 +5071,9 @@ h2_continuation_flood_past_the_limit_ends_the_connection :: proc(t: ^testing.T) 
 h2_self_dependent_priority_is_not_a_fault :: proc(t: ^testing.T) {
 	c: Connection
 	assert(connection_init(&c, test_receive_config(.Server), {header_sections = 1}, rt.heap_allocator()) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
 	capture: Test_Receive_Capture
 	block: [64]u8
 	n := test_receive_request(block[:], '0')
@@ -5033,6 +5111,9 @@ h2_unsolicited_settings_ack_is_a_connection_error :: proc(t: ^testing.T) {
 	for role in Role {
 		c: Connection
 		assert(connection_init(&c, test_receive_config(role), {header_sections = 1}, rt.heap_allocator()) == nil)
+		recorder: Event_Recorder
+		recorder_attach(&c, &recorder)
+		defer recorder_destroy(&recorder)
 		capture: Test_Receive_Capture
 		wire: Test_Receive_Wire
 		test_receive_preface(&wire, role)
@@ -5066,7 +5147,9 @@ h2_empty_headers_flood_spends_the_unproductive_budget :: proc(t: ^testing.T) {
 	for split in ([2]bool{false, true}) {
 		c: Connection
 		capture: Test_Receive_Capture
-		test_unproductive_server(t, &c, &capture, 3)
+		recorder: Event_Recorder
+		defer recorder_destroy(&recorder)
+		test_unproductive_server(t, &c, &recorder, &capture, 3)
 		ack: Test_Receive_Wire
 		test_receive_frame(&ack, 4, FLAG_ACK, 0, nil)
 		assert(test_receive_drive(t, &c, &capture, ack.bytes[:ack.n]).error == nil)
@@ -5111,7 +5194,9 @@ h2_empty_headers_flood_spends_the_unproductive_budget :: proc(t: ^testing.T) {
 h2_empty_data_spends_the_budget :: proc(t: ^testing.T) {
 	c: Connection
 	capture: Test_Receive_Capture
-	test_unproductive_server(t, &c, &capture, 2)
+	recorder: Event_Recorder
+	defer recorder_destroy(&recorder)
+	test_unproductive_server(t, &c, &recorder, &capture, 2)
 	defer assert(connection_destroy(&c) == nil)
 	block: [64]u8
 	n := test_receive_request(block[:], '0')
@@ -5144,6 +5229,7 @@ h2_empty_data_spends_the_budget :: proc(t: ^testing.T) {
 test_unproductive_client :: proc(
 	t: ^testing.T,
 	c: ^Connection,
+	recorder: ^Event_Recorder,
 	budget: int,
 	end_request: bool = true,
 	head: bool = true,
@@ -5153,6 +5239,7 @@ test_unproductive_client :: proc(
 	limits.unproductive_frames = budget
 	config.limits = limits
 	assert(connection_init(c, config, {header_sections = 2}, rt.heap_allocator()) == nil)
+	recorder_attach(c, recorder)
 	test_send_start(t, c, .Client)
 	test_local_ack(t, c)
 	fields := test_send_fields("GET", "0" if end_request else "5")
@@ -5180,7 +5267,9 @@ h2_client_flood_budgets :: proc(t: ^testing.T) {
 	for kind in Flood {
 		for frames in ([2]int{BUDGET, BUDGET + 1}) {
 			c: Connection
-			test_unproductive_client(t, &c, BUDGET)
+			recorder: Event_Recorder
+			defer recorder_destroy(&recorder)
+			test_unproductive_client(t, &c, &recorder, BUDGET)
 			wire: Test_Receive_Wire
 			for i in 0 ..< frames {
 				switch kind {
@@ -5225,7 +5314,9 @@ h2_client_continuation_flood_past_the_limit_ends_the_connection :: proc(t: ^test
 	limits, _ := config.limits.?
 	for flood in ([2]bool{false, true}) {
 		c: Connection
-		test_unproductive_client(t, &c, 0, head = false)
+		recorder: Event_Recorder
+		defer recorder_destroy(&recorder)
+		test_unproductive_client(t, &c, &recorder, 0, head = false)
 		wire: Test_Receive_Wire
 		test_receive_frame(&wire, 1, FLAG_END_STREAM, 1, nil)
 		if flood {
@@ -5262,7 +5353,9 @@ h2_client_frames_after_the_response_ended_are_stream_closed :: proc(t: ^testing.
 	}
 	for extra in Extra {
 		c: Connection
-		stream := test_unproductive_client(t, &c, 0, end_request = false, head = false)
+		recorder: Event_Recorder
+		defer recorder_destroy(&recorder)
+		stream := test_unproductive_client(t, &c, &recorder, 0, end_request = false, head = false)
 		wire: Test_Receive_Wire
 		test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 1, []u8{0x88, 0x0f, 0x0d, 1, '0'})
 		capture: Test_Receive_Capture
@@ -5295,6 +5388,9 @@ h2_first_frame_must_be_settings :: proc(t: ^testing.T) {
 		for first in 0 ..< 4 {
 			c: Connection
 			assert(connection_init(&c, test_receive_config(role), {header_sections = 1}, rt.heap_allocator()) == nil)
+			recorder: Event_Recorder
+			recorder_attach(&c, &recorder)
+			defer recorder_destroy(&recorder)
 			wire: Test_Receive_Wire
 			if role == .Server {
 				magic := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
@@ -5331,6 +5427,9 @@ h2_first_frame_must_be_settings :: proc(t: ^testing.T) {
 h2_continuation_reserved_flags_do_not_end_the_stream :: proc(t: ^testing.T) {
 	c: Connection
 	assert(connection_init(&c, test_receive_config(.Server), {header_sections = 2}, rt.heap_allocator()) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
 	defer assert(connection_destroy(&c) == nil)
 	test_send_start(t, &c, .Server)
 	test_local_ack(t, &c)
@@ -5366,6 +5465,9 @@ h2_small_window_updates_for_large_frames_are_free :: proc(t: ^testing.T) {
 	config.limits = limits
 	c: Connection
 	assert(connection_init(&c, config, {}, rt.heap_allocator()) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
 	defer assert(connection_destroy(&c) == nil)
 	test_send_start(t, &c, .Client, []u8{0, 5, 0, 0x10, 0, 0, 0, 4, 0x7f, 0xff, 0xff, 0xff})
 	window: Test_Receive_Wire
@@ -5445,6 +5547,9 @@ h2_long_method_round_trips_within_raised_limits :: proc(t: ^testing.T) {
 	}
 	client: Connection
 	assert(connection_init(&client, raise(.Client), {}, heap) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&client, &recorder)
+	defer recorder_destroy(&recorder)
 	defer assert(connection_destroy(&client) == nil)
 	test_send_start(t, &client, .Client)
 	method := make([]u8, 65536, heap)
@@ -5479,19 +5584,21 @@ h2_long_method_round_trips_within_raised_limits :: proc(t: ^testing.T) {
 
 	server: Connection
 	assert(connection_init(&server, raise(.Server), {}, heap) == nil)
+	recorder_2: Event_Recorder
+	recorder_attach(&server, &recorder_2)
+	defer recorder_destroy(&recorder_2)
 	defer assert(connection_destroy(&server) == nil)
-	capture := Test_Receive_Capture{hold_headers = true}
+	capture: Test_Receive_Capture
 	result := test_receive_drive(t, &server, &capture, wire[:], 1 << 16)
 	testing.expectf(t, result.error == nil, "%v %v", result.error, result.scope)
 	testing.expect_value(t, capture.headers, 1)
 	if capture.headers == 1 {
-		owned, ready := headers_owner_fields(&capture.header_owner)
-		testing.expect(t, ready && len(owned) == 4, "the request's fields")
-		if ready && len(owned) == 4 {
+		owned := capture.header_fields
+		testing.expect(t, len(owned) == 4, "the request's fields")
+		if len(owned) == 4 {
 			testing.expect_value(t, owned[0].name, ":method")
 			testing.expect_value(t, len(owned[0].value), 65536)
 		}
-		_ = headers_owner_destroy(&capture.header_owner)
 	}
 }
 

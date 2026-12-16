@@ -644,12 +644,12 @@ promise_receive_publish :: proc(
 		return lifecycle_stream_failure(s, input.stream, input.promised_stream_id, .Cancel)
 	}
 
-	if _, error := events_enqueue_index(&s._events); error != nil {
+	if s._sink._pending != nil {
 		return { status = .Backpressure, reason = .Events }
 	}
 
-	error := events_enqueue_headers(
-		&s._events,
+	error := sink_publish_headers(
+		s,
 		Promise_Event {
 			parent = input.related_stream,
 			wire_stream_id = input.wire_stream_id,
@@ -657,7 +657,6 @@ promise_receive_publish :: proc(
 			summary = summary,
 		},
 		owner,
-		input.related_lifetime,
 	)
 	if error != nil {
 		if error == HTTP2_Error.Limit_Exceeded {

@@ -11,7 +11,7 @@ import "core:bytes"
 connection_fixture_config :: proc(role: Role) -> Config {
 	limits := DEFAULT_LIMITS
 	limits.streams, limits.reserved_streams = 2, 2
-	limits.events, limits.control_frames = 2, 2
+	limits.control_frames = 2
 	limits.pending_settings, limits.pending_pings = 2, 1
 	limits.header_block_bytes, limits.header_list_bytes, limits.header_fields = 128, 128, 4
 	limits.retained_body_bytes, limits.body_chunks = 128, 2
@@ -963,6 +963,9 @@ h2_state_model :: proc(t: ^testing.T) {
 				connection_init(&c, adversarial_config(role, scope, 1), {header_sections = 2, max_stream_capacity = 16}, a) ==
 				nil,
 			)
+			recorder: Event_Recorder
+			recorder_attach(&c, &recorder)
+			defer recorder_destroy(&recorder)
 			capture: Adversarial_Capture
 			adversarial_start(&c, role, &seed, &capture)
 			records: [4]State_Model_Record
@@ -1101,11 +1104,6 @@ h2_state_model :: proc(t: ^testing.T) {
 				case 7:
 					testing.expect(
 						t,
-						connection_event_release(&c, {owner_id = 0xdead, generation = 1, slot = 0}) ==
-						.Invalid_State,
-					)
-					testing.expect(
-						t,
 						connection_output_advance(&c, {owner_id = 0xdead, generation = 1, slot = 0}, 0) ==
 						.Invalid_State,
 					)
@@ -1151,61 +1149,8 @@ h2_state_model :: proc(t: ^testing.T) {
 		}
 	}
 
-	late_headers := 0
-
-	for role in ([2]Role{.Client, .Server}) {
-		seed := ADVERSARIAL_SEEDS[0]
-		track: mem.Tracking_Allocator
-		mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
-		a := mem.tracking_allocator(&track)
-		scope, se := budget.create_root({bytes = 4_000_000, streams = 4}, a)
-		assert(se == .None)
-		c: Connection
-		assert(connection_init(&c, adversarial_config(role, scope, 1), {header_sections = 1}, a) == nil)
-		capture: Adversarial_Capture
-		adversarial_start(&c, role, &seed, &capture)
-		capture.hold_headers = true
-		wire: Adversarial_Wire
-
-		if role == .Client {
-			fields := adversarial_fields()
-			h, e := connection_open(&c, fields[:], true)
-			assert(e == nil)
-			adversarial_output(&c, &seed, &capture)
-			adversarial_frame(&wire, 1, 5, h.stream_id, []u8{0x88, 0x0f, 0x0d, 1, '0'})
-		} else {
-			block: [128]u8
-			n := adversarial_request(block[:])
-			adversarial_frame(&wire, 1, 5, 1, block[:n])
-		}
-
-		assert(adversarial_drive(&c, wire.data[:wire.n], &seed, &capture) == nil)
-		fields, valid := headers_owner_fields(&capture.held)
-		assert(valid && len(fields) > 0)
-		expected_name, expected_value: [64]u8
-		name_n := copy(expected_name[:], transmute([]u8)fields[0].name)
-		value_n := copy(expected_value[:], transmute([]u8)fields[0].value)
-		assert(connection_destroy(&c) == nil)
-		fields, valid = headers_owner_fields(&capture.held)
-		testing.expect(
-			t,
-			valid &&
-			bytes.equal(transmute([]u8)fields[0].name, expected_name[:name_n]) &&
-			bytes.equal(transmute([]u8)fields[0].value, expected_value[:value_n]),
-		)
-		usage, _ := budget.snapshot(scope)
-		testing.expect_value(t, usage.used.streams, u64(1))
-		assert(headers_owner_destroy(&capture.held) == nil)
-		usage, _ = budget.snapshot(scope)
-		testing.expect_value(t, usage.used, budget.Usage{})
-		budget.release_scope(&scope)
-		testing.expect(t, track.current_memory_allocated == 0 && len(track.bad_free_array) == 0)
-		mem.tracking_allocator_destroy(&track)
-		late_headers += 1
-	}
-
 	fmt.printf(
-		"h2_state_model seeds=%d,%d,%d sessions=6 transitions=%d opens=%d finishes=%d cancels=%d rejects=%d reserves=%d late_headers=%d heap0=true\n",
+		"h2_state_model seeds=%d,%d,%d sessions=6 transitions=%d opens=%d finishes=%d cancels=%d rejects=%d reserves=%d heap0=true\n",
 		ADVERSARIAL_SEEDS[0],
 		ADVERSARIAL_SEEDS[1],
 		ADVERSARIAL_SEEDS[2],
@@ -1215,7 +1160,6 @@ h2_state_model :: proc(t: ^testing.T) {
 		cancels,
 		rejections,
 		reserves,
-		late_headers,
 	)
 }
 
@@ -1859,6 +1803,9 @@ h2_stream_directional :: proc(t: ^testing.T) {
 h2_peer_settings_closed_send_window :: proc(t: ^testing.T) {
 	c: Connection
 	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
 	test_send_start(t, &c, .Client)
 	fields := test_send_fields()
 	stream, error := connection_open(&c, fields[:], true)

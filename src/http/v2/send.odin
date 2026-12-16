@@ -1557,11 +1557,12 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 			dispose, found := owned_queue_take(&runtime._send_queue)
 			assert(found)
 			runtime._send.offset = 0
-			result.status = .Yield
+
 			if output_hold_body(output, handle, &dispose) {
-				return result, {}, false
+				continue
 			}
 
+			result.status = .Yield
 			return result, dispose, true
 		}
 	}

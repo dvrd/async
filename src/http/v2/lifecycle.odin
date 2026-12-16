@@ -667,11 +667,7 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 	}
 
 	if reset.accepted && !reset.event_queued {
-		error := events_enqueue(
-			&s._events,
-			Reset_Event{ handle, handle.stream_id, reset.code, reset.remote },
-			lifecycle_command_lifetime(runtime),
-		)
+		error := sink_publish(s, Reset_Event{ handle, handle.stream_id, reset.code, reset.remote })
 
 		if error != nil {
 			return { status = .Backpressure, reason = .Events }
@@ -683,8 +679,8 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 
 	if life.outcome.pending && !life.outcome.emitted {
 		outcome := life.outcome
-		error := events_enqueue(
-			&s._events,
+		error := sink_publish(
+			s,
 			Not_Processed_Event{
 				handle,
 				handle.stream_id,
@@ -692,7 +688,6 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 				outcome.code,
 				outcome.cutoff,
 			},
-			lifecycle_command_lifetime(runtime),
 		)
 
 		if error != nil {
@@ -1682,7 +1677,7 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			   s._streams._active == 0 &&
 			   s._streams._reserved == 0 &&
 			   s._output._count == 0 &&
-			   s._events._count == 0 &&
+			   s._sink._pending == nil &&
 			   !lifecycle_unread_any(s) &&
 			   !s._inbound._block._active {
 				s._lifecycle.shutdown.phase = .Complete
@@ -1814,7 +1809,7 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 }
 
 connection_lifecycle :: proc(c: ^Connection, work: u32 = 0) -> Lifecycle_Result {
-	if !connection_valid(c) || c._busy {
+	if !connection_valid(c) || c._busy || !sink_ready(c) {
 		return { error = .Invalid_State }
 	}
 
@@ -1832,6 +1827,21 @@ connection_lifecycle :: proc(c: ^Connection, work: u32 = 0) -> Lifecycle_Result 
 	c._busy = true
 	retired := lifecycle_retire_closed(s)
 	step := lifecycle_step(s, budget)
+
+	for s._sink._pending != nil {
+		lifecycle_disposal_finish(c)
+		sink_deliver(c)
+		c._busy = true
+
+		if step.error != nil { break }
+		if step.work_used >= budget { break }
+		if step.status == .Backpressure && step.reason != .Events { break }
+
+		more := lifecycle_step(s, budget - step.work_used)
+		more.work_used += step.work_used
+		step = more
+	}
+
 	used := min(step.work_used + retired + u32(s._streams._off_sweep), budget)
 
 	if used > 0 {
@@ -1905,34 +1915,8 @@ connection_reap :: proc(c: ^Connection, handle: Stream_Handle) -> Error {
 		if entry.header.stream_id == handle.stream_id { return .Invalid_State }
 	}
 
-	for i in 0 ..< s._events._count {
-		event := &s._events._slots[(s._events._head + i) % len(s._events._slots)]
-		#partial switch value in event.payload {
-		case Reset_Event:
-			if value.stream == handle {
-				return .Invalid_State
-			}
-		case Stream_End_Event:
-			if value.stream == handle {
-				return .Invalid_State
-			}
-		case Not_Processed_Event:
-			if value.stream == handle {
-				return .Invalid_State
-			}
-		case Headers_Event:
-			if value.stream == handle {
-				return .Invalid_State
-			}
-		case Data_Event:
-			if value.stream == handle {
-				return .Invalid_State
-			}
-		case Promise_Event:
-			if value.parent == handle || value.promised_stream_id == handle.stream_id {
-				return .Invalid_State
-			}
-		}
+	if sink_names(s._sink._pending, handle) {
+		return .Invalid_State
 	}
 
 	c._busy = true

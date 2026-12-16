@@ -3,7 +3,6 @@ package http2
 import "core:mem"
 import "shared:async/http/hpack"
 import "shared:async/budget"
-import "core:bytes"
 
 FRAME_HEADER_SIZE :: 9
 CLIENT_PREFACE :: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
@@ -179,7 +178,7 @@ Limits :: struct {
 	header_block_bytes, header_list_bytes, header_fields:    int,
 	hpack_table_bytes:                                       int,
 	retained_body_bytes, body_chunks:                        int,
-	events, control_frames, pending_settings, pending_pings: int,
+	control_frames, pending_settings, pending_pings:         int,
 	continuation_frames, work_per_feed:                      int,
 	unproductive_frames:                                     int,
 	unproductive_refund:                                     int,
@@ -199,7 +198,6 @@ DEFAULT_LIMITS :: Limits {
 	hpack_table_bytes   = 4096,
 	retained_body_bytes = 1048576,
 	body_chunks         = 64,
-	events              = 128,
 	control_frames      = 32,
 	pending_settings    = 16,
 	pending_pings       = 16,
@@ -217,13 +215,12 @@ limits_validate :: proc(limits: Limits) -> Error {
 
 	if limits.frame_payload_bytes > int(MAX_FRAME_SIZE) { return HTTP2_Error.Invalid_Config }
 
-	for count in ([7]int {
+	for count in ([6]int {
 			limits.streams,
 			limits.reserved_streams,
 			limits.header_fields,
 			limits.body_chunks,
 			limits.pending_pings,
-			limits.events,
 			limits.control_frames,
 		}) {
 		if count < 0 || count > MAX_LOCAL_ITEMS {
@@ -269,7 +266,7 @@ limits_validate :: proc(limits: Limits) -> Error {
 		}
 	}
 
-	if limits.events < 1 || limits.control_frames < 1 {
+	if limits.control_frames < 1 {
 		return HTTP2_Error.Invalid_Config
 	}
 
@@ -393,11 +390,6 @@ config_resolve :: proc(config: Config) -> (Resolved_Config, Error) {
 	return { config.role, limits, capacity, config.scope }, {}
 }
 
-Event_Token :: struct {
-	owner_id, generation: u64,
-	slot:                 u32,
-}
-
 Ready_Event :: struct {}
 Headers_Event :: struct {
 	stream:         Stream_Handle,
@@ -485,148 +477,64 @@ Header_Event_Payload :: union {
 	Promise_Event,
 }
 
-Event_View :: struct {
-	token:   Event_Token,
-	payload: Event_Payload,
+Stream_Sink :: #type proc(user: rawptr, event: ^Event_Payload)
+
+Sink_State :: struct {
+	_sink:    Stream_Sink,
+	_user:    rawptr,
+	_pending: Event_Payload,
+	_headers: Headers_Owner,
 }
 
-Queued_Event :: struct {
-	payload:    Event_Payload,
-	headers:    Headers_Owner,
-	generation: u64,
-	_lifetime:  ^Stream_Lifetime,
-}
-
-Event_State :: struct {
-	_self:                                        ^Event_State,
-	_owner_id:                                    u64,
-	_allocator:                                   mem.Allocator,
-	_slots:                                       []Queued_Event,
-	_head, _count:                                int,
-	_borrowed:                                    bool,
-}
-
-Event_Stats :: struct {
-	capacity, count: int,
-	borrowed:        bool,
-}
-
-events_init :: proc(
-	state: ^Event_State,
-	owner_id: u64,
-	capacity: int,
-	allocator: mem.Allocator,
-) -> Error {
-	if state == nil || state._self != nil {
+connection_sink :: proc(c: ^Connection, sink: Stream_Sink, user: rawptr) -> Error {
+	if !connection_valid(c) || c._busy || c._sinking {
 		return .Invalid_State
 	}
 
-	if owner_id == 0 || capacity < 1 || capacity > MAX_LOCAL_ITEMS || allocator.procedure == nil {
-		return HTTP2_Error.Invalid_Config
-	}
-
-	slots, allocation := stream_metadata_allocate(Queued_Event, capacity, allocator)
-
-	if allocation != nil {
-		return allocation
-	}
-
-	state^ = {
-		_self      = state,
-		_owner_id  = owner_id,
-		_allocator = allocator,
-		_slots     = slots,
-	}
-
+	c._state._sink._sink, c._state._sink._user = sink, user
 	return {}
 }
 
-events_borrowed :: proc(state: ^Event_State) -> bool {
-	return events_valid(state) && state._borrowed
+sink_ready :: proc(c: ^Connection) -> bool {
+	return c._state._sink._sink != nil && !c._sinking
 }
 
-events_stats :: proc(state: ^Event_State) -> (Event_Stats, bool) {
-	if !events_valid(state) {
-		return {}, false
-	}
-
-	return { len(state._slots), state._count, state._borrowed }, true
-}
-
-events_valid :: proc(state: ^Event_State) -> bool {
-	return state != nil && state._self == state && state._owner_id != 0
-}
-
-events_enqueue_index :: proc(state: ^Event_State) -> (int, Error) {
-	if !events_valid(state) {
-		return 0, .Invalid_State
-	}
-
-	if state._count == len(state._slots) {
-		return 0, HTTP2_Error.Limit_Exceeded
-	}
-
-	index := (state._head + state._count) % len(state._slots)
-
-	if state._slots[index].generation == max(u64) {
-		return 0, HTTP2_Error.Limit_Exceeded
-	}
-
-	return index, {}
-}
-
-events_enqueue :: proc(
-	state: ^Event_State,
-	payload: Event_Payload,
-	lifetime: ^Stream_Lifetime = nil,
-) -> Error {
-	index, error := events_enqueue_index(state)
-
-	if error != nil {
-		return error
+sink_publish :: proc(s: ^Connection_State, payload: Event_Payload) -> Error {
+	if s._sink._pending != nil {
+		return HTTP2_Error.Limit_Exceeded
 	}
 
 	switch value in payload {
 	case Ready_Event, Stream_End_Event, Reset_Event, Peer_Settings_Event, Ping_Ack_Event,
 		Goaway_Event, Terminal_Event:
-	case Not_Processed_Event:
-		if !events_not_processed_valid(state, value) {
+	case Data_Event:
+		if value.wire_stream_id == 0 || value.wire_stream_id > MAX_STREAM_ID {
 			return .Invalid_Input
 		}
-	case Headers_Event, Data_Event, Promise_Event:
+	case Not_Processed_Event:
+		if !sink_not_processed_valid(s, value) {
+			return .Invalid_Input
+		}
+	case Headers_Event, Promise_Event:
 		return .Invalid_Input
 	case:
 		return .Invalid_Input
 	}
 
-	retained, failure := stream_lifetime_retain(lifetime)
-
-	if failure != nil {
-		return failure
-	}
-
-	slot := &state._slots[index]
-	slot.generation += 1
-	slot.payload = payload
-	slot._lifetime = retained
-	state._count += 1
-
+	s._sink._pending = payload
 	return {}
 }
 
-events_enqueue_headers :: proc(
-	state: ^Event_State,
+sink_publish_headers :: proc(
+	s: ^Connection_State,
 	payload: Header_Event_Payload,
 	owner: ^Headers_Owner,
-	related_lifetime: ^Stream_Lifetime = nil,
 ) -> Error {
-	index, error := events_enqueue_index(state)
-
-	if error != nil {
-		return error
+	if s._sink._pending != nil {
+		return HTTP2_Error.Limit_Exceeded
 	}
 
-	if owner == nil || events_owner_alias(state, owner, size_of(Headers_Owner)) {
+	if owner == nil {
 		return .Invalid_Input
 	}
 
@@ -643,7 +551,7 @@ events_enqueue_headers :: proc(
 			return .Invalid_Input
 		}
 
-		if !events_summary_borrows(value.summary, fields) {
+		if !sink_summary_borrows(value.summary, fields) {
 			return .Invalid_Input
 		}
 
@@ -654,7 +562,7 @@ events_enqueue_headers :: proc(
 		if value.promised_stream_id == 0 { return .Invalid_Input }
 		if value.promised_stream_id > MAX_STREAM_ID { return .Invalid_Input }
 
-		if !events_summary_borrows(value.summary, fields) {
+		if !sink_summary_borrows(value.summary, fields) {
 			return .Invalid_Input
 		}
 
@@ -663,249 +571,54 @@ events_enqueue_headers :: proc(
 		return .Invalid_Input
 	}
 
-	retained, failure := stream_lifetime_retain(related_lifetime)
-
-	if failure != nil {
-		return failure
-	}
-
-	slot := &state._slots[index]
-	slot.generation += 1
-	slot.payload = view
-	slot.headers = owner^
-	slot._lifetime = retained
+	s._sink._pending = view
+	s._sink._headers = owner^
 	owner^ = {}
-	state._count += 1
 	return {}
 }
 
-events_enqueue_data :: proc(
-	state: ^Event_State,
-	payload: Data_Event,
-	lifetime: ^Stream_Lifetime = nil,
-) -> Error {
-	if !events_valid(state) {
-		return .Invalid_State
-	}
-
-	if payload.wire_stream_id == 0 || payload.wire_stream_id > MAX_STREAM_ID {
-		return .Invalid_Input
-	}
-
-	if state._count > 0 {
-		tail := (state._head + state._count - 1) % len(state._slots)
-		borrowed := state._borrowed && tail == state._head
-
-		if queued, is_data := &state._slots[tail].payload.(Data_Event); is_data && !borrowed {
-			if queued.stream == payload.stream &&
-			   !queued.end_stream &&
-			   u64(queued.octets) + u64(payload.octets) <= u64(max(u32)) {
-				queued.octets += payload.octets
-				queued.end_stream = payload.end_stream
-				return {}
-			}
-		}
-	}
-
-	index, error := events_enqueue_index(state)
-
-	if error != nil {
-		return error
-	}
-
-	retained, failure := stream_lifetime_retain(lifetime)
-
-	if failure != nil {
-		return failure
-	}
-
-	slot := &state._slots[index]
-	slot.generation += 1
-	slot.payload = payload
-	slot._lifetime = retained
-	state._count += 1
-
-	return {}
+sink_deliver :: proc(c: ^Connection) {
+	s := c._state
+	assert(s._sink._pending != nil)
+	c._busy, c._sinking = false, true
+	s._sink._sink(s._sink._user, &s._sink._pending)
+	c._sinking = false
+	s._sink._pending = nil
+	headers := s._sink._headers
+	s._sink._headers = {}
+	_ = headers_owner_destroy(&headers)
 }
 
-events_data_room :: proc(state: ^Event_State, stream: Stream_Handle, octets: u32) -> bool {
-	if !events_valid(state) {
-		return false
-	}
-
-	if state._count > 0 {
-		tail := (state._head + state._count - 1) % len(state._slots)
-		borrowed := state._borrowed && tail == state._head
-
-		if queued, is_data := state._slots[tail].payload.(Data_Event); is_data && !borrowed {
-			if queued.stream == stream &&
-			   !queued.end_stream &&
-			   u64(queued.octets) + u64(octets) <= u64(max(u32)) {
-				return true
-			}
-		}
-	}
-
-	_, error := events_enqueue_index(state)
-
-	return error == nil
-}
-
-events_poll :: proc(state: ^Event_State) -> (Event_View, bool) {
-	if !events_valid(state) || state._borrowed || state._count == 0 {
-		return {}, false
-	}
-
-	state._borrowed = true
-	slot := &state._slots[state._head]
-
-	return {{ state._owner_id, slot.generation, u32(state._head) }, slot.payload}, true
-}
-
-events_front_matches :: proc(state: ^Event_State, token: Event_Token) -> bool {
-	return(
-		events_valid(state) &&
-		state._borrowed &&
-		state._count > 0 &&
-		token.owner_id == state._owner_id &&
-		token.slot == u32(state._head) &&
-		token.generation == state._slots[state._head].generation \
-	)
-}
-
-events_pop :: proc(state: ^Event_State) -> Queued_Event {
-	slot := &state._slots[state._head]
-	result := slot^
-	generation := slot.generation
-	slot^ = {
-		generation = generation,
-	}
-
-	state._head = (state._head + 1) % len(state._slots)
-	state._count -= 1
-	state._borrowed = false
-
-	return result
-}
-
-events_headers_take :: proc(
-	state: ^Event_State,
-	token: Event_Token,
-	destination: ^Headers_Owner,
-) -> Error {
-	if !events_front_matches(state, token) {
-		return .Invalid_State
-	}
-
-	if destination == nil || destination._pool != nil {
-		return .Invalid_Input
-	}
-
-	if events_owner_alias(state, destination, size_of(Headers_Owner)) {
-		return .Overlapping_Buffers
-	}
-
-	slot := &state._slots[state._head]
-
-	if slot.headers._pool == nil {
-		return .Invalid_State
-	}
-
-	event := events_pop(state)
-	destination^ = event.headers
-	stream_lifetime_release(&event._lifetime)
-
-	return {}
-}
-
-events_defer :: proc(state: ^Event_State, token: Event_Token) -> Error {
-	if !events_front_matches(state, token) {
-		return .Invalid_State
-	}
-
-	state._borrowed = false
-
-	return {}
-}
-
-events_release :: proc(state: ^Event_State, token: Event_Token) -> Error {
-	if !events_front_matches(state, token) {
-		return .Invalid_State
-	}
-
-	event := events_pop(state)
-	_ = headers_owner_destroy(&event.headers)
-	stream_lifetime_release(&event._lifetime)
-
-	return {}
-}
-
-events_destroy :: proc(state: ^Event_State) -> Error {
-	if !events_valid(state) {
-		return {}
-	}
-
-	if state._borrowed {
-		return .Invalid_State
-	}
-
-	slots, head, count, allocator := state._slots, state._head, state._count, state._allocator
+sink_destroy :: proc(state: ^Sink_State) {
+	_ = headers_owner_destroy(&state._headers)
 	state^ = {}
-
-	for offset in 0 ..< count {
-		index := (head + offset) % len(slots)
-		event := &slots[index]
-		_ = headers_owner_destroy(&event.headers)
-		stream_lifetime_release(&event._lifetime)
-	}
-
-	delete(slots, allocator)
-
-	return {}
 }
 
-connection_poll :: proc(c: ^Connection) -> (Event_View, bool) {
-	if !connection_valid(c) || c._busy {
-		return {}, false
+sink_names :: proc(payload: Event_Payload, handle: Stream_Handle) -> bool {
+	#partial switch value in payload {
+	case Headers_Event:
+		return value.stream == handle
+	case Data_Event:
+		return value.stream == handle
+	case Stream_End_Event:
+		return value.stream == handle
+	case Reset_Event:
+		return value.stream == handle
+	case Not_Processed_Event:
+		return value.stream == handle
+	case Promise_Event:
+		return value.parent == handle || value.promised_stream_id == handle.stream_id
 	}
 
-	return events_poll(&c._state._events)
+	return false
 }
 
-connection_event_release :: proc(c: ^Connection, token: Event_Token) -> Error {
-	if !connection_valid(c) || c._busy {
-		return .Invalid_State
-	}
-
-	return events_release(&c._state._events, token)
-}
-
-connection_event_defer :: proc(c: ^Connection, token: Event_Token) -> Error {
-	if !connection_valid(c) || c._busy {
-		return .Invalid_State
-	}
-
-	return events_defer(&c._state._events, token)
-}
-
-connection_headers_take :: proc(
-	c: ^Connection,
-	token: Event_Token,
-	destination: ^Headers_Owner,
-) -> Error {
-	if !connection_valid(c) || c._busy {
-		return .Invalid_State
-	}
-
-	return events_headers_take(&c._state._events, token, destination)
-}
-
-events_not_processed_valid :: proc(state: ^Event_State, event: Not_Processed_Event) -> bool {
+sink_not_processed_valid :: proc(s: ^Connection_State, event: Not_Processed_Event) -> bool {
 	handle := event.stream
 
 	if event.wire_stream_id == 0 { return false }
 	if event.wire_stream_id > MAX_STREAM_ID { return false }
-	if handle.owner_id != state._owner_id { return false }
+	if handle.owner_id != s._streams._owner_id { return false }
 	if handle.generation == 0 { return false }
 	if handle.stream_id != event.wire_stream_id { return false }
 	if u64(handle.slot) >= u64(MAX_LOCAL_ITEMS) { return false }
@@ -920,19 +633,7 @@ events_not_processed_valid :: proc(state: ^Event_State, event: Not_Processed_Eve
 	return false
 }
 
-events_owner_alias :: proc(state: ^Event_State, pointer: rawptr, size: int) -> bool {
-	source := mem.byte_slice(pointer, size)
-
-	return(
-		bytes.alias(source, mem.byte_slice(state, size_of(Event_State))) ||
-		bytes.alias(
-			source,
-			mem.byte_slice(raw_data(state._slots), len(state._slots) * size_of(Queued_Event)),
-		) \
-	)
-}
-
-events_summary_borrows :: proc(summary: Header_Summary, fields: []hpack.Field) -> bool {
+sink_summary_borrows :: proc(summary: Header_Summary, fields: []hpack.Field) -> bool {
 	if raw_data(summary.fields) != raw_data(fields) || len(summary.fields) != len(fields) {
 		return false
 	}

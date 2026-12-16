@@ -1162,8 +1162,8 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 
 		if !block._headers_enqueued {
 			result.work_used += 1
-			error := events_enqueue_headers(
-				&s._events,
+			error := sink_publish_headers(
+				s,
 				Headers_Event {
 					stream = block._input.stream,
 					wire_stream_id = block._input.wire_stream_id,
@@ -1192,13 +1192,12 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 
 		if block._input.end_stream && !block._end_enqueued {
 			result.work_used += 1
-			error := events_enqueue(
-				&s._events,
+			error := sink_publish(
+				s,
 				Stream_End_Event{
 					stream = block._input.stream,
 					wire_stream_id = block._input.wire_stream_id,
 				},
-				block._input.primary_lifetime,
 			)
 
 			if error != nil {

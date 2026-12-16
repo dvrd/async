@@ -44,6 +44,7 @@ Record :: struct {
 	done_ms:      i64,
 }
 State :: struct {
+	delivered, counted: int,
 	c:                                                                   h2.Connection,
 	socket:                                                              net.TCP_Socket,
 	allocator:                                                           mem.Allocator,
@@ -144,160 +145,150 @@ end_record :: proc(s: ^State, r: ^Record) {
 	}
 }
 poll_events :: proc(s: ^State) -> bool {
-	progress := false
+	progress := s.delivered != s.counted
+	s.counted = s.delivered
+	return progress
+}
 
-	for {
-		event, ok := h2.connection_poll(&s.c)
+endpoint_sink :: proc(user: rawptr, event: ^h2.Event_Payload) {
+	s := cast(^State)user
+	s.delivered += 1
 
-		if !ok {
-			break
+	switch value in event {
+	case h2.Ready_Event:
+		s.ready = true
+	case h2.Peer_Settings_Event:
+		s.settings_updates += 1
+	case h2.Ping_Ack_Event:
+		s.ping_acks += 1
+	case h2.Headers_Event:
+		r := lookup(s, value.stream)
+
+		when ROLE == .Server {
+			if value.kind != .Trailers && r == nil {
+				assert(s.count < len(s.records))
+				r = &s.records[s.count]
+				s.count += 1
+				s.headers_started += 1
+				r.handle = value.stream
+				r.opened = true
+				set_request(r, value.summary.method, value.summary.path, 0, 0)
+				p := path(r)
+
+				if strings.starts_with(p, "/stream") {
+					r.target = query_bytes(p, 262144)
+				}
+
+				if strings.starts_with(p, "/cancel") {
+					r.target = 8 * 1024 * 1024
+					r.cancel = true
+				}
+
+				if strings.starts_with(p, "/headers") {
+					r.large = 50000
+				}
+
+				if method(r) == "HEAD" {
+					r.target = 0
+				}
+
+				fmt.printf(
+					"{{\"event\":\"request\",\"stream\":%d,\"method\":\"%s\",\"path\":\"%s\"}}\n",
+					value.wire_stream_id,
+					method(r),
+					path(r),
+				)
+			}
 		}
 
-		progress = true
-		taken := false
+		assert(r != nil)
 
-		switch value in event.payload {
-		case h2.Ready_Event:
-			s.ready = true
-		case h2.Peer_Settings_Event:
-			s.settings_updates += 1
-		case h2.Ping_Ack_Event:
-			s.ping_acks += 1
-		case h2.Headers_Event:
-			r := lookup(s, value.stream)
+		if value.kind == .Trailers {
+			r.trailer_seen = true
+		} else {
+			when ROLE == .Client {
+				assert(value.summary.status == 200)
+				r.headers_sent = true
+			}
+		}
 
-			when ROLE == .Server {
-				if value.kind != .Trailers && r == nil {
-					assert(s.count < len(s.records))
-					r = &s.records[s.count]
-					s.count += 1
-					s.headers_started += 1
-					r.handle = value.stream
-					r.opened = true
-					set_request(r, value.summary.method, value.summary.path, 0, 0)
-					p := path(r)
-
-					if strings.starts_with(p, "/stream") {
-						r.target = query_bytes(p, 262144)
-					}
-
-					if strings.starts_with(p, "/cancel") {
-						r.target = 8 * 1024 * 1024
-						r.cancel = true
-					}
-
-					if strings.starts_with(p, "/headers") {
-						r.large = 50000
-					}
-
-					if method(r) == "HEAD" {
-						r.target = 0
-					}
-
-					fmt.printf(
-						"{{\"event\":\"request\",\"stream\":%d,\"method\":\"%s\",\"path\":\"%s\"}}\n",
-						value.wire_stream_id,
-						method(r),
-						path(r),
-					)
-				}
+		for field in value.summary.fields {
+			if field.name == "x-peer-large" {
+				r.large = len(field.value)
 			}
 
-			assert(r != nil)
-
-			if value.kind == .Trailers {
-				r.trailer_seen = true
-			} else {
-				when ROLE == .Client {
-					assert(value.summary.status == 200)
-					r.headers_sent = true
-				}
+			if field.name == "x-native-trailer" && field.value == "done" {
+				r.request_trailer = true
 			}
 
-			for field in value.summary.fields {
-				if field.name == "x-peer-large" {
-					r.large = len(field.value)
+			when ROLE == .Client {
+				if field.name == "x-peer-trailer" && field.value == "done" {
+					r.trailer_seen = true
 				}
 
-				if field.name == "x-native-trailer" && field.value == "done" {
+				if field.name == "x-seen-trailer" && field.value == "done" {
 					r.request_trailer = true
 				}
-
-				when ROLE == .Client {
-					if field.name == "x-peer-trailer" && field.value == "done" {
-						r.trailer_seen = true
-					}
-
-					if field.name == "x-seen-trailer" && field.value == "done" {
-						r.request_trailer = true
-					}
-				}
 			}
-		case h2.Data_Event:
-			r := lookup(s, value.stream)
-			assert(r != nil)
+		}
+	case h2.Data_Event:
+		r := lookup(s, value.stream)
+		assert(r != nil)
 
-			when ROLE == .Client {
-				r.arrived += int(value.octets)
+		when ROLE == .Client {
+			r.arrived += int(value.octets)
 
-				if r.handle.stream_id == 1 && !r.hold_once {
-					r.hold_once = true
-					r.held = true
-					r.hold_started = time.tick_now()
-					r.held_amount = value.octets
-					fmt.printf(
-						"{{\"event\":\"window_hold\",\"stream\":1,\"bytes\":%d,\"ms\":%d}}\n",
-						r.held_amount,
-						elapsed(s),
-					)
-				}
-				read_record(s, r)
-
-				if r.cancel && !r.reset_sent {
-					error := h2.connection_reset(&s.c, r.handle, .Cancel)
-					assert(error == nil)
-					r.reset_sent = true
-				}
-			} else {
-				r.unread += int(value.octets)
-				r.received += int(value.octets)
+			if r.handle.stream_id == 1 && !r.hold_once {
+				r.hold_once = true
+				r.held = true
+				r.hold_started = time.tick_now()
+				r.held_amount = value.octets
+				fmt.printf(
+					"{{\"event\":\"window_hold\",\"stream\":1,\"bytes\":%d,\"ms\":%d}}\n",
+					r.held_amount,
+					elapsed(s),
+				)
 			}
-		case h2.Stream_End_Event:
-			r := lookup(s, value.stream)
-			assert(r != nil)
+			read_record(s, r)
 
-			when ROLE == .Client {
-				r.ended = true
-				end_record(s, r)
-			} else {
-				r.request_done = true
-			}
-		case h2.Reset_Event:
-			s.resets += 1
-			r := lookup(s, value.stream)
-
-			if r != nil {
+			if r.cancel && !r.reset_sent {
+				error := h2.connection_reset(&s.c, r.handle, .Cancel)
+				assert(error == nil)
 				r.reset_sent = true
-				owned.destroy(&r.chunk)
-				r.unread = 0
-				finish_record(s, r)
 			}
-		case h2.Goaway_Event:
-			s.goaways += 1
-		case h2.Not_Processed_Event:
-			assert(false, "independent peer did not process request")
-		case h2.Promise_Event:
-			assert(false, "push not requested by this transport fixture")
-		case h2.Terminal_Event:
-			fmt.eprintf("terminal %v\n", value.error); assert(false)
+		} else {
+			r.unread += int(value.octets)
+			r.received += int(value.octets)
 		}
+	case h2.Stream_End_Event:
+		r := lookup(s, value.stream)
+		assert(r != nil)
 
-		if !taken {
-			assert(h2.connection_event_release(&s.c, event.token) == nil)
+		when ROLE == .Client {
+			r.ended = true
+			end_record(s, r)
+		} else {
+			r.request_done = true
 		}
+	case h2.Reset_Event:
+		s.resets += 1
+		r := lookup(s, value.stream)
+
+		if r != nil {
+			r.reset_sent = true
+			owned.destroy(&r.chunk)
+			r.unread = 0
+			finish_record(s, r)
+		}
+	case h2.Goaway_Event:
+		s.goaways += 1
+	case h2.Not_Processed_Event:
+		assert(false, "independent peer did not process request")
+	case h2.Promise_Event:
+		assert(false, "push not requested by this transport fixture")
+	case h2.Terminal_Event:
+		fmt.eprintf("terminal %v\n", value.error); assert(false)
 	}
-
-	return progress
 }
 client_open :: proc(s: ^State, r: ^Record) -> bool {
 	number: [32]u8
@@ -552,7 +543,6 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 	limits := h2.DEFAULT_LIMITS
 	limits.streams = 32
 	limits.reserved_streams = 0
-	limits.events = 16
 	limits.control_frames = 8
 	limits.pending_settings = 4
 	limits.pending_pings = 4
@@ -567,6 +557,7 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 		h2.connection_init(&s.c, {role = ROLE, scope = scope, limits = limits, initial_stream_capacity = 32}, {header_sections = 8, control_frame_bytes = 16384, enable_push = false}, allocator) ==
 		nil,
 	)
+	assert(h2.connection_sink(&s.c, endpoint_sink, s) == nil)
 	assert(net.set_blocking(socket, false) == .None)
 
 	when ROLE == .Client {
@@ -687,9 +678,8 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 
 		if elapsed(s) - s.diagnostic_ms >= 1000 {
 			s.diagnostic_ms = elapsed(s)
-			stats, _ := h2.connection_stats(&s.c)
 			fmt.eprintf(
-				"diag role=%v ms=%d count=%d done=%d input=%d/%d pendingSettings=%d eventBorrow=%v r0_pending=%v r0_headers=%v r0_rx=%d r0_tx=%d flush=%v/%v life=%v/%v\n",
+				"diag role=%v ms=%d count=%d done=%d input=%d/%d pendingSettings=%d r0_pending=%v r0_headers=%v r0_rx=%d r0_tx=%d flush=%v/%v life=%v/%v\n",
 				ROLE,
 				s.diagnostic_ms,
 				s.count,
@@ -697,7 +687,6 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 				s.input_at,
 				s.input_n,
 				control.settings_pending,
-				stats.event_borrowed,
 				s.records[0].unread > 0,
 				s.records[0].headers_sent,
 				s.records[0].received,

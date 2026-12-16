@@ -17,7 +17,6 @@ H2_CLIENT_DEFAULT_LIMITS :: H2_Limits {
 	hpack_table_bytes    = 4096,
 	retained_body_bytes  = 16777216,
 	body_chunks          = 64,
-	events               = 32,
 	control_frames       = 32,
 	pending_settings     = 16,
 	pending_pings        = 16,
@@ -1410,11 +1409,11 @@ h2_exchange_readiness :: proc(c: ^H2_Client, x: ^H2_Exchange) -> H2_Exchange_Rea
 	return r
 }
 
-h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outcome {
+h2_client_event :: proc(owner: rawptr, event: ^http2.Event_Payload) -> H2_Event_Outcome {
 	c := cast(^H2_Client)owner
 	d := &c._driver
 
-	#partial switch value in view.payload {
+	#partial switch value in event {
 	case http2.Ready_Event:
 		c._ready = true
 	case http2.Peer_Settings_Event:
@@ -1965,10 +1964,6 @@ h2_client_pass :: proc(c: ^H2_Client) -> bool {
 		progress = true
 	}
 
-	if h2_driver_pump(d) {
-		progress = true
-	}
-
 	if h2_client_exchanges(c) {
 		progress = true
 	}
@@ -1982,10 +1977,6 @@ h2_client_pass :: proc(c: ^H2_Client) -> bool {
 	}
 
 	if h2_driver_engine(d) {
-		progress = true
-	}
-
-	if h2_driver_pump(d) {
 		progress = true
 	}
 
