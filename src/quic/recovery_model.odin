@@ -36,6 +36,7 @@ K_MAX_PACKETS_PER_SPACE :: 64
 #assert(K_MAX_PACKETS_PER_SPACE <= 1 << 8)
 #assert(3 * K_MAX_PACKETS_PER_SPACE < 1 << 8)
 K_MAX_STREAMS :: CONNECTION_STREAMS
+STREAM_ACTIVE_WORDS :: (K_MAX_STREAMS + 63) / 64
 // The largest UDP payload (RFC 9000 section 18.2, max_udp_payload_size): the
 // most a datagram may carry, sent or received. Path MTU discovery (pmtu.odin)
 // finds how much of it a path carries; on loopback that is nearly all of it.
@@ -191,6 +192,10 @@ Recovery :: struct {
 	streams:                  []Recovery_Stream,
 	// Each active stream's slot in streams by id (find_stream).
 	stream_index:             Id_Index,
+	// A bit for each active stream of streams, which alloc_stream takes the
+	// first free one by (nginx pops a free list; a scan of the streams looked
+	// at each in turn).
+	stream_active:            [STREAM_ACTIVE_WORDS]u64,
 	spaces:                   [3]Recovery_Space_State,
 	latest_rtt:               i64,
 	smoothed_rtt:             i64,

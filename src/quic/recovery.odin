@@ -1,5 +1,7 @@
 package quic
 
+import "base:intrinsics"
+
 peer_completed :: proc(m: ^Recovery) -> bool {
 	if m.role == .Server {
 		return true
@@ -1385,8 +1387,11 @@ find_stream :: proc(m: ^Recovery, id: u64) -> int {
 release_stream :: proc(m: ^Recovery, s: ^Recovery_Stream) {
 	assert(s.active)
 	assert(s.packets == 0, "a stream released with a packet in flight")
+	index := intrinsics.ptr_sub(s, &m.streams[0])
+	assert(index >= 0 && index < len(m.streams))
 	id_index_remove(&m.stream_index, s.id)
 	s^ = {}
+	m.stream_active[index / 64] &~= u64(1) << uint(index % 64)
 	m.live_streams -= 1
 }
 
@@ -1395,16 +1400,28 @@ free_stream_slots :: proc(m: ^Recovery) -> int {
 }
 
 alloc_stream :: proc(m: ^Recovery, id: u64) -> int {
-	for &s, i in m.streams {
-		if !s.active {
-			s = {}
-			s.active = true
-			s.id = id
-			id_index_insert(&m.stream_index, id, i)
-			m.live_streams += 1
-			note_peaks(m)
-			return i
+	for w in 0 ..< STREAM_ACTIVE_WORDS {
+		free := ~m.stream_active[w]
+
+		if free == 0 {
+			continue
 		}
+
+		i := w * 64 + int(intrinsics.count_trailing_zeros(free))
+
+		if i >= len(m.streams) {
+			break
+		}
+
+		s := &m.streams[i]
+		// A stream not active is all zero (release_stream, release_all).
+		assert(!s.active)
+		s^ = { active = true, id = id }
+		m.stream_active[w] |= u64(1) << uint(i % 64)
+		id_index_insert(&m.stream_index, id, i)
+		m.live_streams += 1
+		note_peaks(m)
+		return i
 	}
 
 	return -1
@@ -1415,6 +1432,10 @@ alloc_stream :: proc(m: ^Recovery, id: u64) -> int {
 // fate then concerns no stream, and the slot may be reused.
 stream_detach_packets :: proc(m: ^Recovery, index: int) {
 	s := &m.streams[index]
+
+	if s.packets == 0 {
+		return
+	}
 
 	for space in 0 ..< 3 {
 		for &p in m.packets[space] {
@@ -1477,6 +1498,7 @@ release_all :: proc(m: ^Recovery) {
 		s = {}
 	}
 
+	m.stream_active = {}
 	id_index_clear(&m.stream_index)
 	m.live_packets = 0
 	m.live_streams = 0

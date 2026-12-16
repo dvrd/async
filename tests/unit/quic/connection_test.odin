@@ -1956,3 +1956,36 @@ ack_work_per_octet_is_bounded :: proc(t: ^testing.T) {
 		ACK_WORK_PER_OCTET,
 	)
 }
+
+// new_record takes the lowest free record, as a scan of the records finds it,
+// through a random run of claims and releases that fills and thins the table.
+@(test)
+new_record_takes_the_lowest_free_record :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	seed := u64(0x9e3779b97f4a7c15)
+	next_id := u64(0)
+
+	for step in 0 ..< 5_000 {
+		seed = seed * 6364136223846793005 + 1442695040888963407
+		roll := seed >> 33
+
+		if roll % 3 != 0 && c.used_count < len(c.bufs) {
+			expected := -1
+			for &b, i in c.bufs {
+				if !b.used {
+					expected = i
+					break
+				}
+			}
+			b := new_record(c, next_id)
+			next_id += 4
+			if !testing.expectf(t, b == &c.bufs[expected], "step %d: not record %d", step, expected) {
+				return
+			}
+		} else if c.used_count > 0 {
+			slot := used_records(c)[int(roll / 3) % c.used_count]
+			release_record(c, &c.bufs[slot])
+		}
+	}
+}

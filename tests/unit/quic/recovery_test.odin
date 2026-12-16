@@ -1181,3 +1181,45 @@ packet_order_holds_every_packet_held_by_number :: proc(t: ^testing.T) {
 	testing.expect(t, full > 0 && acked > 0)
 	testing.expect(t, recovery_audit(m))
 }
+
+// alloc_stream takes the lowest inactive stream, as a scan of the streams
+// finds it (stream_active), through a random run of allocations and
+// releases; a full table refuses.
+@(test)
+alloc_stream_takes_the_lowest_inactive_stream :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	seed := u64(0x2545f4914f6cdd1d)
+	next_id := u64(0)
+	full := false
+
+	for step in 0 ..< 5_000 {
+		seed = seed * 6364136223846793005 + 1442695040888963407
+		roll := seed >> 33
+
+		if roll % 3 != 0 {
+			expected := -1
+			for s, i in h.st {
+				if !s.active {
+					expected = i
+					break
+				}
+			}
+			got := alloc_stream(m, next_id)
+			next_id += 4
+			full ||= expected < 0
+			if !testing.expectf(t, got == expected, "step %d: %d, not %d", step, got, expected) {
+				return
+			}
+		} else if m.live_streams > 0 {
+			at := int(roll / 3) % len(h.st)
+			for !h.st[at].active {
+				at = (at + 1) % len(h.st)
+			}
+			release_stream(m, &h.st[at])
+		}
+	}
+
+	testing.expect(t, full, "the table never filled")
+}

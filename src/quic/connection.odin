@@ -21,6 +21,7 @@
 
 package quic
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:bytes"
 import "core:crypto"
@@ -1914,18 +1915,31 @@ free_records :: proc(c: ^Connection) -> int {
 }
 
 new_record :: proc(c: ^Connection, id: u64) -> ^Buf {
-	for &buf, i in c.bufs {
-		if !buf.used {
-			buf = {}
-			buf.used = true
-			buf.id = id
-			id_index_insert(&c.buf_index, id, i)
-			c.used_at[i] = u8(c.used_count)
-			c.used_slots[c.used_count] = u8(i)
-			c.used_count += 1
-			used_mark(c, i, true)
-			return &buf
+	// The first free record by the used bits (used_mark), not by a look at
+	// each record.
+	for w in 0 ..< len(c.used_mask) {
+		free := ~c.used_mask[w]
+
+		if free == 0 {
+			continue
 		}
+
+		i := w * 64 + int(intrinsics.count_trailing_zeros(free))
+
+		if i >= len(c.bufs) {
+			break
+		}
+
+		buf := &c.bufs[i]
+		// A record not in use is all zero (release_record).
+		assert(!buf.used)
+		buf^ = { used = true, id = id }
+		id_index_insert(&c.buf_index, id, i)
+		c.used_at[i] = u8(c.used_count)
+		c.used_slots[c.used_count] = u8(i)
+		c.used_count += 1
+		used_mark(c, i, true)
+		return buf
 	}
 
 	return nil
