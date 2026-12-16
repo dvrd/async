@@ -1,11 +1,13 @@
 package http3
 
+import "base:sanitizer"
 import "core:bytes"
 import "core:mem"
 import "core:net"
 import "core:strings"
 import "core:testing"
 import "core:time"
+import "shared:async/budget"
 import "shared:async/quic"
 import "shared:async/tls"
 
@@ -1283,51 +1285,178 @@ h3_open_requests_count_follows_the_slots :: proc(t: ^testing.T) {
 	testing.expect(t, !live_requests_in_flight(s))
 }
 
-// A finished request's storage goes to the connection's next request rather
-// than back to the allocator, up to SLOT_SPARES of each kind; the rest is
-// freed, and the connection frees what it keeps.
+// A request stream takes one block of its listener's request pool for its
+// buffer, field table and octets and response wire at once, and gives it
+// back when its slot is reused, for the next request; nothing is allocated.
+// A request that finds the pool empty gets no block, and the pool counts it.
 @(test)
-h3_finished_request_storage_serves_the_next_request :: proc(t: ^testing.T) {
+h3_finished_request_block_serves_the_next_request :: proc(t: ^testing.T) {
+	pool := request_test_pool(2)
+	defer request_test_pool_destroy(&pool)
 	s := new(Live)
 	defer free(s)
 	defer live_slots_free(s)
+	s.config = listener_config_default()
+	s.config.request_pool = &pool.pool
+	s.allocator = mem.panic_allocator()
 	first := live_in_stream(s, 0)
-	assert(live_slot_buffer(s, first) && live_slot_fields(s, first, false))
-	assert(live_slot_response_wire(s, first))
-	buf, fields, wire := raw_data(first.buf), raw_data(first.request_fields), raw_data(first.response_wire)
+	assert(live_slot_buffer(s, first))
+	testing.expect(t, first.block != nil, "a block taken")
+	testing.expect_value(t, len(first.buf), stream_buffer_size(s.config))
+	testing.expect_value(t, len(first.request_fields), request_field_limit(s.config))
+	testing.expect_value(t, len(first.request_storage), request_field_bytes(s.config))
+	testing.expect_value(t, len(first.response_wire), RESPONSE_WIRE)
+	assert(live_slot_fields(s, first, false) && live_slot_response_wire(s, first))
+	testing.expect_value(t, budget.block_pool_out(&pool.pool), 1)
+	block := first.block
 	live_release(s, first, .Completed)
-	testing.expect(t, first.response_wire == nil && s.spares.wires_n == 1)
-	live_slot_recycle(s, first)
+	testing.expect(t, first.response_wire != nil, "the block stays until the slot is reused")
+	live_slot_free(s, first)
 	live_slot_clear(s, first)
-	testing.expect(t, s.spares.bufs_n == 1 && s.spares.fields_n == 1 && s.spares.storages_n == 1)
+	testing.expect_value(t, budget.block_pool_out(&pool.pool), 0)
 
 	next := live_in_stream(s, 4)
-	assert(live_slot_buffer(s, next) && live_slot_fields(s, next, false))
-	assert(live_slot_response_wire(s, next))
-	testing.expect(t, raw_data(next.buf) == buf && raw_data(next.request_fields) == fields)
-	testing.expect(t, raw_data(next.response_wire) == wire)
-	testing.expect(t, s.spares.bufs_n == 0 && s.spares.wires_n == 0)
+	assert(live_slot_buffer(s, next))
+	testing.expect(t, next.block == block, "the last block given back is the next taken")
+	other := live_in_stream(s, 8)
+	assert(live_slot_buffer(s, other))
+	refused := live_in_stream(s, 12)
+	testing.expect(t, !live_slot_buffer(s, refused), "the pool is empty")
+	testing.expect(t, refused.buf == nil && refused.block == nil)
+	testing.expect_value(t, pool.pool.stats.exhausted, 1)
 
-	// More finished at once than the connection keeps: the rest is freed.
-	slots: [SLOT_SPARES + 2]^In_Stream
-
-	for &slot, i in slots {
-		slot = live_in_stream(s, u64(8 + 4 * i))
-		assert(live_slot_buffer(s, slot))
-	}
-
-	for slot in slots {
-		live_release(s, slot, .Completed)
-		live_slot_recycle(s, slot)
+	for slot in ([3]^In_Stream{next, other, refused}) {
+		live_slot_free(s, slot)
 		live_slot_clear(s, slot)
 	}
 
-	testing.expect_value(t, s.spares.bufs_n, SLOT_SPARES)
-	live_release(s, next, .Completed)
-	live_slot_recycle(s, next)
-	live_slot_clear(s, next)
-	live_spares_free(s)
-	testing.expect(t, s.spares.bufs_n == 0 && s.spares.bufs[0] == nil)
+	testing.expect_value(t, budget.block_pool_out(&pool.pool), 0)
+}
+
+// A request block reused by the next request, on any connection, holds none
+// of the octets or fields the last one wrote into it.
+@(test)
+h3_reused_request_block_holds_none_of_the_last_request :: proc(t: ^testing.T) {
+	pool := request_test_pool(1)
+	defer request_test_pool_destroy(&pool)
+	peers := [2]^Live{new(Live), new(Live)}
+	defer for p in peers do free(p)
+
+	for p in peers {
+		p.config = listener_config_default()
+		p.config.request_pool = &pool.pool
+	}
+
+	first := live_in_stream(peers[0], 0)
+	assert(live_slot_buffer(peers[0], first))
+	request_block_write(first)
+	block := first.block
+	live_slot_free(peers[0], first)
+	live_slot_clear(peers[0], first)
+
+	next := live_in_stream(peers[1], 0)
+	assert(live_slot_buffer(peers[1], next))
+	testing.expect(t, next.block == block, "the one block, reused")
+	testing.expect(t, mem.check_zero(next.buf[:REQUEST_TEST_OCTETS]), "the stream's octets wiped")
+	testing.expect(t, mem.check_zero(next.request_storage[:64]), "the head's octets wiped")
+	testing.expect(t, mem.check_zero(next.response_wire[:64]), "the response's octets wiped")
+	testing.expect_value(t, next.request_fields[0], Field{})
+	testing.expect_value(t, next.request_fields[1], Field{})
+	testing.expect(t, next.buf_used == 0 && next.wire_used == 0, "nothing written yet")
+	live_slot_free(peers[1], next)
+	live_slot_clear(peers[1], next)
+}
+
+// A page taken from a page pool whose memory holds anything (never zeroed,
+// or left so by another taker) has every slot empty: the page is zeroed
+// whole when taken, so no slot of it reads as in use or holds a pointer.
+@(test)
+h3_slot_page_from_a_dirty_pool_is_empty :: proc(t: ^testing.T) {
+	region, failed := mem.alloc_bytes(SLOT_PAGE_BYTES, budget.BLOCK_ALIGNMENT)
+	assert(failed == nil)
+	defer mem.free_bytes(region)
+	defer sanitizer.address_unpoison(region)
+	mem.set(raw_data(region), 0xa5, len(region))
+	pages: budget.Block_Pool
+	assert(budget.block_pool_init_fixed(&pages, region, SLOT_PAGE_BYTES, 1, nil) == .None)
+	defer budget.block_pool_destroy(&pages)
+	s := new(Live)
+	defer free(s)
+	s.config.page_pool = &pages
+	page := live_slot_page_take(s)
+
+	if !testing.expect(t, page != nil, "a page taken") do return
+	testing.expect(t, mem.check_zero(mem.ptr_to_bytes(page)), "the page is all zero")
+	for slot in page do testing.expect(t, !slot.used && slot.block == nil && slot.buf == nil)
+	testing.expect(t, live_slot_page_take(s) == nil, "one page in the pool")
+	live_slot_page_give(s, page)
+	testing.expect_value(t, budget.block_pool_out(&pages), 0)
+}
+
+// A stream that finds no slot page because the page pool is empty is told
+// apart from one that finds the connection's slots all taken: the first is
+// the listener's memory, which the receive path does not charge to the
+// peer's glitch budget.
+@(test)
+h3_slot_claim_tells_an_empty_page_pool :: proc(t: ^testing.T) {
+	pages: budget.Block_Pool
+	assert(budget.block_pool_init_fixed(&pages, nil, SLOT_PAGE_BYTES, 0, nil) == .None)
+	defer budget.block_pool_destroy(&pages)
+	s := new(Live)
+	defer free(s)
+	defer live_slots_free(s)
+	s.config.page_pool = &pages
+
+	// The first page is the connection's own.
+	for i in 0 ..< LIVE_SLOT_PAGE {
+		slot, exhausted := live_slot_claim(s, u64(4 * i))
+		testing.expect(t, slot != nil && !exhausted)
+	}
+
+	slot, exhausted := live_slot_claim(s, u64(4 * LIVE_SLOT_PAGE))
+	testing.expect(t, slot == nil, "no page for the next slot")
+	testing.expect(t, exhausted, "the page pool was empty")
+	testing.expect_value(t, pages.stats.exhausted, 1)
+}
+
+// A fixed request pool of count blocks of the default configuration's
+// stride, over storage of its own.
+Request_Test_Pool :: struct {
+	pool:   budget.Block_Pool,
+	region: []u8,
+}
+
+request_test_pool :: proc(count: int) -> Request_Test_Pool {
+	stride := request_block_bytes(listener_config_default())
+	region, failed := mem.alloc_bytes(count * stride, budget.BLOCK_ALIGNMENT)
+	assert(failed == nil)
+	pool := Request_Test_Pool { region = region }
+	assert(budget.block_pool_init_fixed(&pool.pool, region, stride, count, nil) == .None)
+	return pool
+}
+
+request_test_pool_destroy :: proc(pool: ^Request_Test_Pool) {
+	budget.block_pool_destroy(&pool.pool)
+	// The pool poisoned the blocks given back; the memory outlives it.
+	sanitizer.address_unpoison(pool.region)
+	_ = mem.free_bytes(pool.region)
+}
+
+REQUEST_TEST_OCTETS :: 300
+
+// Writes a request's octets into each part of slot's request block, as its
+// stream's reads, its decoded head and its response do, and marks them as
+// they do.
+request_block_write :: proc(slot: ^In_Stream) {
+	mem.set(raw_data(slot.buf), 0xa5, REQUEST_TEST_OCTETS)
+	used_mark(&slot.buf_used, REQUEST_TEST_OCTETS)
+	mem.set(raw_data(slot.request_storage), 0xb6, 64)
+	used_mark(&slot.storage_used, 64)
+	slot.request_fields[0] = { name = "authorization", value = "Bearer synthetic" }
+	slot.request_fields[1] = { name = ":path", value = "/private" }
+	used_mark(&slot.fields_used, 2)
+	mem.set(raw_data(slot.response_wire), 0xc7, 64)
+	used_mark(&slot.wire_used, 64)
 }
 
 // Paces m for 1 ms of the turn clock at a 100 us RTT and a window of one
@@ -1722,6 +1851,10 @@ wipe_check_proc :: proc(
 ) -> ([]byte, mem.Allocator_Error) {
 	check := cast(^Wipe_Check)data
 	gives := mode == .Free || mode == .Resize || mode == .Resize_Non_Zeroed
+	// Every block starts zeroed, so a nonzero octet in one given back was
+	// written by its holder.
+	mode := mode
+	if mode == .Alloc_Non_Zeroed do mode = .Alloc
 
 	if gives && old_memory != nil && old_size > 0 {
 		check.given += 1
@@ -1738,11 +1871,11 @@ wipe_check_proc :: proc(
 }
 
 // A connection's request storage is wiped whenever it is given back: a
-// finished request's storage the spares do not keep, the spares, a request
-// body that grew, an idle stream's receive buffer, a page of slots, and
-// every slot when the connection ends. Before, each went back to the heap
-// with the request's octets in it (the body's growth left them in the block
-// append moved from).
+// finished request's block (here a connection stepped alone, which takes its
+// blocks from its allocator), a request body that grew, an idle stream's
+// receive buffer, a page of slots, and every slot when the connection ends.
+// Before, each went back to the heap with the request's octets in it (the
+// body's growth left them in the block append moved from).
 @(test)
 h3_request_storage_is_wiped_when_given_back :: proc(t: ^testing.T) {
 	check := Wipe_Check { backing = context.allocator }
@@ -1754,13 +1887,7 @@ h3_request_storage_is_wiped_when_given_back :: proc(t: ^testing.T) {
 	for &slot, i in slots {
 		slot = live_in_stream(p, u64(4 * i))
 		assert(slot != nil && live_slot_buffer(p, slot))
-		mem.set(raw_data(slot.buf), 0xa5, len(slot.buf))
-		slot.request_storage = make([]u8, 64, p.allocator)
-		mem.set(raw_data(slot.request_storage), 0xb6, 64)
-		slot.response_wire = make([]u8, 64, p.allocator)
-		mem.set(raw_data(slot.response_wire), 0xc7, 64)
-		slot.request_fields = make([]Field, 2, p.allocator)
-		slot.request_fields[0] = { name = "authorization", value = "Bearer synthetic" }
+		request_block_write(slot)
 	}
 
 	body: [300]u8
@@ -1775,9 +1902,9 @@ h3_request_storage_is_wiped_when_given_back :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(slot.request_body), len(body))
 	wiped_delete_dynamic(&slot.request_body)
 
-	// Five finished requests: the spares keep four and free the fifth.
+	// Finished requests give their blocks back.
 	for slot in slots[1:6] {
-		live_slot_recycle(p, slot)
+		live_slot_free(p, slot)
 	}
 
 	control := live_in_stream(p, 2)
@@ -1788,16 +1915,15 @@ h3_request_storage_is_wiped_when_given_back :: proc(t: ^testing.T) {
 	live_slot_clear(p, control)
 
 	// The second page's streams end as application.odin ends a stream: its
-	// storage recycled (the spares are full, so it is freed), then the slot.
+	// block given back, then the slot.
 	for slot in slots[LIVE_SLOT_PAGE:] {
-		live_slot_recycle(p, slot)
+		live_slot_free(p, slot)
 		live_slot_clear(p, slot)
 	}
 
 	live_slot_pages_settle(p)
 	testing.expect(t, p.in_pages[1] == nil, "the second page given back")
-	live_spares_free(p)
 	live_slots_free(p)
-	testing.expect(t, check.given > SLOT_SPARES + LIVE_SLOT_PAGE, "storage was given back")
+	testing.expect(t, check.given > LIVE_SLOT_PAGE, "storage was given back")
 	testing.expectf(t, check.unwiped == 0, "%d of %d blocks went back holding octets", check.unwiped, check.given)
 }

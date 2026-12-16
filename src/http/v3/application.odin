@@ -529,7 +529,7 @@ live_recycle_streams :: proc(s: ^Live) {
 			continue
 		}
 
-		live_slot_recycle(s, slot)
+		live_slot_free(s, slot)
 		live_slot_clear(s, slot)
 	}
 }
@@ -615,14 +615,17 @@ live_receive_application :: proc(s: ^Live) {
 			continue
 		}
 
-		slot := live_in_stream(s, id)
+		slot, exhausted := live_slot_claim(s, id)
 
 		// No slot for one more request (slots of cancelled ones wait for their
 		// QPACK cancellation to be written): that request is turned away as
 		// not processed. The connection and its other streams go on, within
-		// the glitch budget.
+		// the glitch budget. A slot page the listener's pool did not have is
+		// the server's memory, not the peer's doing: refused the same way, but
+		// not charged to the peer, as an empty request pool is not
+		// (live_slot_buffer).
 		if slot == nil && id & 2 == 0 {
-			if !live_unproductive_spend(s) {
+			if !exhausted && !live_unproductive_spend(s) {
 				return
 			}
 
@@ -638,7 +641,7 @@ live_receive_application :: proc(s: ^Live) {
 		// QPACK streams open long before it could fill the table with
 		// cancellations; a peer that keeps it full pays with H3_EXCESSIVE_LOAD.
 		if slot == nil {
-			if !live_unproductive_spend(s) {
+			if !exhausted && !live_unproductive_spend(s) {
 				return
 			}
 
@@ -718,13 +721,14 @@ live_receive_application :: proc(s: ^Live) {
 				}
 			}
 
-			// Memory for one request is that request's failure.
+			// A request that finds no request block left is refused
+			// unprocessed (H3_REQUEST_REJECTED, plan 148 section 4.4): the
+			// listener's requests hold them all, and the peer may retry it.
+			// The pool counts each such refusal (budget.Block_Pool_Stats
+			// exhausted).
 			if !live_slot_buffer(s, slot) {
 				if slot.id & 2 == 0 {
-					if !live_stream_error(s, slot, .H3_Internal_Error, .Local) {
-						return
-					}
-
+					_ = server_reject_request(s, slot)
 					break
 				}
 
@@ -756,6 +760,7 @@ live_receive_application :: proc(s: ^Live) {
 			slot.contig += n
 			slot.fin = fin
 			slot.final = slot.contig
+			used_mark(&slot.buf_used, slot.contig)
 
 			if !live_h3_stream(s, slot) {
 				return
@@ -920,7 +925,7 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 				return false
 			}
 
-			count, _, _, ack, header_error, header_error_scope := headers_decode(
+			count, stored, _, ack, header_error, header_error_scope := headers_decode(
 				&s.dec,
 				slot.id,
 				frame.payload,
@@ -930,6 +935,13 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 				true,
 				s.config.enable_connect_protocol,
 			)
+
+			// What the section wrote, failed or not: a decode that fails writes
+			// nothing (block_decode), a section_check failure its fields.
+			if kind == .Request {
+				used_mark(&slot.fields_used, count)
+				used_mark(&slot.storage_used, stored)
+			}
 
 			if header_error == .Blocked {
 				if !slot.qpack_waiting {
@@ -1223,11 +1235,9 @@ live_release :: proc(s: ^Live, slot: ^In_Stream, reason: Release_Reason) {
 		quic.turn_refresh()
 	}
 
-	wiped_delete_dynamic(&slot.request_body)
-	// Nothing more is written for a released stream. The request storage stays
+	// Nothing more is written for a released stream. Its request block stays
 	// until the slot is reused: the application's views borrowed it.
-	spare_keep(s, &s.spares.wires, &s.spares.wires_n, slot.response_wire)
-	slot.response_wire = nil
+	wiped_delete_dynamic(&slot.request_body)
 }
 
 // The fields a response head carries besides :status: a section of at most
@@ -1418,6 +1428,7 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	}
 
 	slot.response_n = hn
+	used_mark(&slot.wire_used, hn)
 	slot.ready = true
 	s.response_built = true
 
@@ -1685,6 +1696,7 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 			}
 
 			slot.response_n = n
+			used_mark(&slot.wire_used, n)
 			continue
 		}
 
@@ -1697,6 +1709,13 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 					slot.id,
 					slot.response_wire[:],
 					slot.response.trailers,
+				)
+
+				// A trailer section that failed may have written part of
+				// itself: the whole wire is wiped with the block.
+				used_mark(
+					&slot.wire_used,
+					frame_n if trailer_error == nil else len(slot.response_wire),
 				)
 
 				// Trailers the peer's field section limit does not admit are

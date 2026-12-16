@@ -33,6 +33,8 @@ package async
 // a duplicate of the descriptor, adopted into the runtime, with wait_datagram.
 
 import "base:intrinsics"
+import "base:sanitizer"
+import "budget"
 import "core:mem"
 import "core:net"
 import "core:strconv"
@@ -250,6 +252,131 @@ H3_Server_Config :: struct {
 	handshake_admit:             proc(user: rawptr) -> bool,
 	handshake_release:           proc(user: rawptr),
 	handshake_user:              rawptr,
+	// The unified server sets these too, and a Server_Config that set them
+	// is .Invalid_Config. request_pools: the request blocks and slot pages
+	// its memory plan reserved (h3.request, h3.slot_page), each listener
+	// taking from its worker's.
+	// record_blocks: its request.block pools, where each request's record
+	// arena takes its blocks (H3_Record._arena) from its listener's worker's.
+	// Nil (a listener begun on its own): each request takes its request
+	// block from allocator, and the listener keeps a pool of record blocks
+	// of its own over allocator (H3_Server._blocks).
+	request_pools:               ^H3_Request_Pools,
+	record_blocks:               ^Block_Pools,
+}
+
+// The HTTP/3 listeners' request blocks and slot pages (plan 148): the
+// h3.request and h3.slot_page pools of a server's memory plan, fixed and
+// sharded on its region, pools[w - 1] worker w's. A listener takes from its
+// worker's (http3.Live_Config.request_pool, page_pool); a block given back on
+// another worker goes home, and one a worker lacks it takes from the
+// overflow, so a listener reaches every block but the other workers' caches.
+// The regions' bytes are counted on the gauge from init to destroy, as
+// Block_Pools' are.
+H3_Request_Pools :: struct {
+	requests:  budget.Sharded_Pool,
+	pages:     budget.Sharded_Pool,
+	storage:   []budget.Block_Pool,
+	allocator: mem.Allocator,
+	gauge:     ^Load_Gauge,
+	counted:   i64,
+}
+
+// Carves the pools from requests (the plan's h3.request slice, stride
+// slots) and pages (its h3.slot_page slice), which must outlive them, for
+// workers workers; storage for the workers' pools comes from allocator.
+h3_request_pools_init :: proc(
+	p: ^H3_Request_Pools,
+	gauge: ^Load_Gauge,
+	workers: int,
+	requests: []u8,
+	stride: int,
+	pages: []u8,
+	allocator: mem.Allocator,
+) -> budget.Error {
+	assert(workers > 0)
+	assert(stride % budget.BLOCK_ALIGNMENT == 0)
+	storage := make([]budget.Block_Pool, 2 * workers, allocator) or_return
+	p^ = { storage = storage, allocator = allocator, gauge = gauge }
+	initialized := budget.sharded_pool_init(&p.requests, requests, stride, storage[:workers])
+
+	if initialized == .None {
+		initialized = budget.sharded_pool_init(
+			&p.pages,
+			pages,
+			http3.SLOT_PAGE_BYTES,
+			storage[workers:],
+		)
+	}
+
+	if initialized != .None {
+		delete(storage, allocator)
+		p^ = {}
+		return initialized
+	}
+
+	p.counted = i64(len(requests) + len(pages))
+	sync.atomic_add(&gauge.shards[0].bytes, p.counted)
+	return nil
+}
+
+// Destroys the pools; the region stays its owner's. No block may be out.
+h3_request_pools_destroy :: proc(p: ^H3_Request_Pools) {
+	if p.storage == nil {
+		return
+	}
+
+	budget.sharded_pool_destroy(&p.requests)
+	budget.sharded_pool_destroy(&p.pages)
+	sync.atomic_sub(&p.gauge.shards[0].bytes, p.counted)
+	delete(p.storage, p.allocator)
+	p^ = {}
+}
+
+// Worker worker's pools (one-based): its request blocks and its slot pages;
+// nil without pools.
+h3_request_pool_of :: proc(
+	p: ^H3_Request_Pools,
+	worker: int,
+) -> (
+	requests, pages: ^budget.Block_Pool,
+) {
+	if p == nil || p.storage == nil {
+		return nil, nil
+	}
+
+	assert(worker >= 1)
+	assert(worker <= len(p.requests.pools))
+	return &p.requests.pools[worker - 1], &p.pages.pools[worker - 1]
+}
+
+// The least Server_Config.request_bytes whose request.large slot holds the
+// largest allocation of a record (H3_Record) of listeners begun with config:
+// the copy of a request's head and trailers (two field sections at the
+// field limits, a cookie join's separators and its name), a field table
+// for either, or an answer's names and values (http.MAX_HEADER_SIZE and its
+// content-length), with the arena's block header and alignment, in whole
+// REQUEST_BLOCK_BYTES.
+h3_record_request_bytes :: proc(config: H3_Server_Config) -> int {
+	live, _ := h3_listen_config_resolve(config)
+	limit := http3.request_field_limit(live)
+	octets := http3.request_field_bytes(live)
+	copies := 2 * octets + 2 * limit + len("cookie")
+	table := limit * size_of(http.Header)
+	answer := max(http.MAX_HEADER_SIZE + 20, H3_RESPONSE_FIELDS * size_of(http3.Field))
+	largest := max(copies, table, answer)
+	need := budget.ARENA_BLOCK_HEADER + largest + budget.BLOCK_ALIGNMENT - 1
+
+	return server_request_bytes(need)
+}
+
+// The bytes of one request block of listeners begun with config
+// (http3.request_block_bytes of the capsule configuration it resolves to):
+// the stride of the server's h3.request pool.
+h3_request_block_bytes :: proc(config: H3_Server_Config) -> int {
+	live, _ := h3_listen_config_resolve(config)
+
+	return http3.request_block_bytes(live)
 }
 
 // One HTTP/3 listener. Never copy or move it after h3_server_begin.
@@ -264,6 +391,9 @@ H3_Server :: struct {
 	_handler:    H3_Handler,
 	_user:       rawptr,
 	_config:     H3_Server_Config,
+	// The record blocks of a listener whose config gives none
+	// (record_blocks): spares over allocator, H3_RECORD_SPARES kept.
+	_blocks:     budget.Block_Pool,
 	_records:    [dynamic]^H3_Record,
 	// Handlers started and not finished, by the capsule's connection number
 	// (max_request_streams); allocated at the first record.
@@ -504,6 +634,17 @@ h3_server_open :: proc(
 	l._handler = handler
 	l._user = user
 	l._config = settings
+	if settings.record_blocks == nil {
+		blocks := budget.Block_Pool_Config {
+			block_bytes = REQUEST_BLOCK_BYTES,
+			keep        = H3_RECORD_SPARES,
+			backing     = settings.allocator,
+		}
+
+		initialized := budget.block_pool_init(&l._blocks, blocks)
+		assert(initialized == .None)
+	}
+
 	l._records = make([dynamic]^H3_Record, settings.allocator)
 	live.on_request = h3_on_request
 	live.on_request_user = l
@@ -513,6 +654,12 @@ h3_server_open :: proc(
 		live.early_request_data = l
 	}
 
+	// The listener runs on its task's worker, and takes request blocks from
+	// that worker's pool.
+	live.request_pool, live.page_pool = h3_request_pool_of(
+		settings.request_pools,
+		int(task.affinity_worker),
+	)
 	l._live.config = live
 	l._live.shard = shard
 	l._live.shards = count
@@ -1111,6 +1258,8 @@ h3_server_destroy :: proc(l: ^H3_Server) {
 	// The owner destroys the first listener once it reported .Done.
 	assert(h3_shards_ended(l))
 	context.allocator = l._config.allocator
+	// Every record is freed (h3_server_stop): no block is out.
+	budget.block_pool_destroy(&l._blocks)
 	delete(l._records)
 	delete(l._handlers)
 	delete(l._shards)
@@ -1586,10 +1735,43 @@ H3_HANDLER_YIELDS :: 4
 H3_DUE_YIELDS :: 4
 // Response fields one answer carries; the capsule takes 63 besides :status.
 H3_RESPONSE_FIELDS :: http3.RESPONSE_FIELDS
+// The most bytes one record's arena holds: the record and the copies of a
+// request head at the capsule's largest field limits, its trailers, and an
+// answer's fields at http.MAX_HEADER_SIZE, with room to answer again.
+H3_RECORD_ARENA_BYTES :: 256 * 1024
+// The record blocks a listener without the unified server's keeps spare
+// (H3_Server._blocks).
+H3_RECORD_SPARES :: 64
+
+// The pool a new record's arena takes its blocks from: the request.block
+// pool of the listener's worker (record_blocks), or the listener's own.
+// nil when the unified server's has none for this worker.
+h3_record_pool :: proc(l: ^H3_Server) -> ^budget.Block_Pool {
+	if l._config.record_blocks != nil {
+		return block_pools_current(l._config.record_blocks)
+	}
+
+	return &l._blocks
+}
+
+// The allocator of a request's record (H3_Record._arena): memory freed with
+// the record, when its handler is done, on the listener's task. The unified
+// server's Server_Request of the request lives there.
+h3_request_allocator :: proc(request: ^H3_Request) -> mem.Allocator {
+	rec := container_of(request, H3_Record, "request")
+
+	assert(rec.listener != nil)
+	return budget.arena_allocator(&rec._arena)
+}
 
 // The facade's record of one request, in Server_Request.user_data while the
-// capsule holds the request.
+// capsule holds the request. It lives in its own arena (_arena), over its
+// listener's record blocks (h3_record_pool), with everything it holds: the
+// request's strings and fields copied from the capsule, its answer's fields,
+// and the unified server's Server_Request (h3_request_allocator). Freeing the
+// record gives the arena's blocks back.
 H3_Record :: struct {
+	_arena:              budget.Arena,
 	listener:            ^H3_Server,
 	generation:          u64,
 	request:             H3_Request,
@@ -1955,15 +2137,17 @@ h3_tunnel_error :: proc(rec: ^H3_Record, status: http3.Connect_IO_Status) -> Err
 	return internal_fault(.Invalid_Connection)
 }
 
-// A record for the capsule's request: the strings and fields copied, so they
-// outlive the capsule's slot.
+// A record for the capsule's request, in an arena of its own: the strings
+// and fields copied, so they outlive the capsule's slot. nil when the
+// listener's record blocks are all taken, or its handlers are.
 h3_record_open :: proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record {
-	allocator := l._config.allocator
-	rec, failed := new(H3_Record, allocator)
+	rec := h3_record_new(l)
 
-	if failed != nil {
+	if rec == nil {
 		return nil
 	}
+
+	allocator := budget.arena_allocator(&rec._arena)
 
 	// The cookie fields become one, at the place of the first (RFC 9114
 	// section 4.2.1).
@@ -1988,15 +2172,13 @@ h3_record_open :: proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record {
 		bytes += len(field.name) + len(field.value)
 	}
 
+	// Every byte and field is written below before it is read.
 	storage, storage_failed := make([]u8, bytes, allocator)
 	headers, headers_failed := make([]http.Header, count, allocator)
 	trailers, trailers_failed := make([]http.Header, len(r.trailers), allocator)
 
 	if storage_failed != nil || headers_failed != nil || trailers_failed != nil {
-		delete(storage, allocator)
-		delete(headers, allocator)
-		delete(trailers, allocator)
-		free(rec, allocator)
+		h3_record_arena_free(rec)
 		return nil
 	}
 
@@ -2013,10 +2195,7 @@ h3_record_open :: proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record {
 	rec.connection = r.connection
 
 	if !h3_handler_started(l, rec) {
-		delete(storage, allocator)
-		delete(headers, allocator)
-		delete(trailers, allocator)
-		free(rec, allocator)
+		h3_record_arena_free(rec)
 		return nil
 	}
 
@@ -2034,7 +2213,9 @@ h3_record_open :: proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record {
 		peer           = r.peer,
 		peer_identity  = r.peer_identity,
 		early          = r.early,
-		allocator      = allocator,
+		// request_allocator's memory outlives the request: the listener's
+		// allocator, not the record's arena.
+		allocator      = l._config.allocator,
 	}
 
 	index := 0
@@ -2075,14 +2256,62 @@ h3_record_open :: proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record {
 
 	if _, listed := append(&l._records, rec); listed != nil {
 		h3_handler_finished(l, rec)
-		delete(storage, allocator)
-		delete(headers, allocator)
-		delete(trailers, allocator)
-		free(rec, allocator)
+		h3_record_arena_free(rec)
 		return nil
 	}
 
 	return rec
+}
+
+// A zeroed record at the start of an arena of its own over the listener's
+// record blocks; nil when none is left.
+h3_record_new :: proc(l: ^H3_Server) -> ^H3_Record {
+	pool := h3_record_pool(l)
+
+	if pool == nil {
+		return nil
+	}
+
+	arena: budget.Arena
+
+	if budget.arena_init(&arena, pool, {}, H3_RECORD_ARENA_BYTES) != .None {
+		return nil
+	}
+
+	rec, failed := new(H3_Record, budget.arena_allocator(&arena))
+
+	if failed != nil {
+		budget.arena_destroy(&arena)
+		return nil
+	}
+
+	// The arena moves into the record it holds; its allocator is taken from
+	// there on.
+	rec._arena = arena
+	return rec
+}
+
+// Gives back the record's arena, the record with it, wiped first: the
+// copies of a request's head (its Authorization, its Cookie) and of its
+// answer go back to request.block holding none of their octets, as a
+// capsule request block does. Wiped is what the allocations may have
+// written: each block before the current whole, the current up to its
+// offset, each made addressable first (the arena poisons what no allocation
+// holds); the blocks' headers stay. Nothing of the record may be read after.
+h3_record_arena_free :: proc(rec: ^H3_Record) {
+	arena := rec._arena
+
+	for block := arena.first; block != nil; block = block.next {
+		end := block.bytes if block != arena.current else arena.offset
+		assert(end >= budget.ARENA_BLOCK_HEADER)
+		assert(end <= block.bytes)
+		data := (cast([^]u8)block)[budget.ARENA_BLOCK_HEADER:end]
+		sanitizer.address_unpoison(data)
+		mem.zero_explicit(raw_data(data), len(data))
+		if block == arena.current do break
+	}
+
+	budget.arena_destroy(&arena)
 }
 
 // Marks a record closed: the capsule no longer holds its request.
@@ -2114,13 +2343,7 @@ h3_record_free :: proc(l: ^H3_Server, rec: ^H3_Record) {
 		deferred_destroy(&rec.deferred)
 	}
 
-	allocator := l._config.allocator
-	delete(rec.storage, allocator)
-	delete(rec.headers, allocator)
-	delete(rec.trailers, allocator)
-	delete(rec.fields, allocator)
-	delete(rec.names, allocator)
-	free(rec, allocator)
+	h3_record_arena_free(rec)
 }
 
 // Builds the record's response fields from headers: names lowercased, the
@@ -2141,7 +2364,7 @@ h3_record_fields :: proc(
 	method: string,
 	with_length: bool,
 ) -> Error {
-	allocator := rec.listener._config.allocator
+	allocator := budget.arena_allocator(&rec._arena)
 	// An exchange's head is bounded by its max_header_bytes (at most
 	// http.MAX_HEADER_SIZE); a tunnel's headers by this check.
 	bytes := 0
@@ -2154,7 +2377,10 @@ h3_record_fields :: proc(
 	}
 
 	bytes += 20
-	fields, fields_failed := make([]http3.Field, H3_RESPONSE_FIELDS, allocator)
+	// A field for each header and content-length, at most what a response
+	// holds: h3_response_fields refuses past it as before.
+	capacity := min(len(headers) + 1, H3_RESPONSE_FIELDS)
+	fields, fields_failed := make([]http3.Field, capacity, allocator)
 	names, names_failed := make([]u8, bytes, allocator)
 
 	if fields_failed != nil || names_failed != nil {
@@ -2495,9 +2721,11 @@ h3_on_request :: proc(
 			return .Ready
 		}
 
+		// No record block left (plan 148, 4.4): refused the same way.
 		rec = h3_record_open(l, r)
 		if rec == nil {
-			return .Failed
+			response^ = { status = 503 }
+			return .Ready
 		}
 
 		r.user_data = rec

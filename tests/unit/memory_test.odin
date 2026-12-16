@@ -2,8 +2,24 @@ package async
 
 import "core:testing"
 import "budget"
+import http3 "http/v3"
 
 H1_ONLY :: bit_set[Protocol]{.HTTP1}
+
+// A shape of workers workers, the default request arenas and the default
+// HTTP/3 request blocks, speaking protocols.
+memory_shape :: proc(
+	workers: int,
+	protocols: bit_set[Protocol],
+	request_bytes := SERVER_DEFAULT_REQUEST_BYTES,
+) -> Server_Memory_Shape {
+	return {
+		workers        = workers,
+		request_bytes  = request_bytes,
+		h3_block_bytes = h3_request_block_bytes({}),
+		protocols      = protocols,
+	}
+}
 
 // The request pools take their share of what the workers leave of
 // memory_limit: request.large a quarter of it in request_bytes slots, and
@@ -11,7 +27,7 @@ H1_ONLY :: bit_set[Protocol]{.HTTP1}
 @(test)
 server_memory_plan_shares_the_limit :: proc(t: ^testing.T) {
 	limit := i64(1 << 30)
-	plan := server_memory_plan(limit, 4, SERVER_DEFAULT_REQUEST_BYTES, H1_ONLY)
+	plan := server_memory_plan(limit, memory_shape(4, H1_ONLY))
 	rest := limit - 4 * SERVER_WORKER_FIXED_BYTES
 	request := rest / 100 * SERVER_REQUEST_SHARE_PERCENT
 	large := request / 100 * SERVER_LARGE_SHARE_PERCENT
@@ -37,21 +53,22 @@ server_memory_plan_shares_the_limit :: proc(t: ^testing.T) {
 @(test)
 server_memory_plan_reports_its_shortfall :: proc(t: ^testing.T) {
 	for workers in ([]int{1, 4, 16}) {
-		required := server_memory_required(workers, SERVER_DEFAULT_REQUEST_BYTES)
-		enough := server_memory_plan(required, workers, SERVER_DEFAULT_REQUEST_BYTES, H1_ONLY)
+		shape := memory_shape(workers, H1_ONLY)
+		required := server_memory_required(shape)
+		enough := server_memory_plan(required, shape)
 		testing.expect_value(t, enough.shortfall_bytes, i64(0))
 		testing.expect(t, enough.specs[SERVER_POOL_REQUEST_LARGE].count >= workers + 1, "a large slot each")
 		testing.expect(t, enough.specs[SERVER_POOL_REQUEST_BLOCK].count >= 2 * (workers + 1), "two blocks each")
-		short := server_memory_plan(required - 1, workers, SERVER_DEFAULT_REQUEST_BYTES, H1_ONLY)
+		short := server_memory_plan(required - 1, shape)
 		testing.expect_value(t, short.shortfall_bytes, i64(1))
-		tiny := server_memory_plan(10_000, workers, SERVER_DEFAULT_REQUEST_BYTES, H1_ONLY)
+		tiny := server_memory_plan(10_000, shape)
 		testing.expect_value(t, tiny.shortfall_bytes, required - 10_000)
 	}
 	// Smaller request arenas need less.
 	testing.expect(
 		t,
-		server_memory_required(4, REQUEST_BLOCK_BYTES) <
-		server_memory_required(4, SERVER_DEFAULT_REQUEST_BYTES),
+		server_memory_required(memory_shape(4, H1_ONLY, REQUEST_BLOCK_BYTES)) <
+		server_memory_required(memory_shape(4, H1_ONLY)),
 		"a smaller cap, a smaller least plan",
 	)
 }
@@ -82,16 +99,55 @@ server_memory_of_no_server_is_zero :: proc(t: ^testing.T) {
 	testing.expect_value(t, server_memory(&s), Server_Memory{})
 }
 
-// Only HTTP/1.1 takes request blocks yet: a server that does not speak it
-// plans no request pool, needs no least plan and reserves nothing.
+// The request pools serve HTTP/1.1's request arenas and HTTP/3's record
+// arenas: a server that speaks neither plans them empty, and needs no least
+// plan for them.
 @(test)
-server_memory_plan_is_empty_without_http1 :: proc(t: ^testing.T) {
-	for protocols in ([]bit_set[Protocol]{{.HTTP2}, {.HTTP3}, {.HTTP2, .HTTP3}}) {
-		plan := server_memory_plan(10_000, 4, SERVER_DEFAULT_REQUEST_BYTES, protocols)
+server_memory_plan_is_empty_without_http1_or_http3 :: proc(t: ^testing.T) {
+	none := server_memory_plan(10_000, memory_shape(4, {.HTTP2}))
+	testing.expect_value(t, none.shortfall_bytes, i64(0))
+	testing.expect_value(t, none.specs[SERVER_POOL_REQUEST_BLOCK].count, 0)
+	testing.expect_value(t, none.specs[SERVER_POOL_REQUEST_LARGE].count, 0)
+	testing.expect_value(t, none.specs[SERVER_POOL_H3_REQUEST].count, 0)
+	testing.expect_value(t, none.specs[SERVER_POOL_H3_PAGE].count, 0)
+
+	for protocols in ([]bit_set[Protocol]{{.HTTP1, .HTTP2}, {.HTTP3}, {.HTTP2, .HTTP3}}) {
+		plan := server_memory_plan(1 << 30, memory_shape(4, protocols))
 		testing.expect_value(t, plan.shortfall_bytes, i64(0))
-		testing.expect_value(t, plan.specs[SERVER_POOL_REQUEST_BLOCK].count, 0)
-		testing.expect_value(t, plan.specs[SERVER_POOL_REQUEST_LARGE].count, 0)
+		testing.expect(t, plan.specs[SERVER_POOL_REQUEST_BLOCK].count > 0, "request blocks")
+		testing.expect(t, plan.specs[SERVER_POOL_REQUEST_LARGE].count > 0, "large slots")
 	}
-	both := server_memory_plan(1 << 30, 4, SERVER_DEFAULT_REQUEST_BYTES, {.HTTP1, .HTTP2})
-	testing.expect(t, both.specs[SERVER_POOL_REQUEST_BLOCK].count > 0, "HTTP/1.1 beside HTTP/2")
+}
+
+// HTTP/3 takes its share of what the workers leave in request blocks of its
+// listeners' stride, and only a server that speaks it plans them.
+@(test)
+server_memory_plan_gives_http3_its_request_blocks :: proc(t: ^testing.T) {
+	limit := i64(1 << 30)
+	shape := memory_shape(4, {.HTTP1, .HTTP2, .HTTP3})
+	plan := server_memory_plan(limit, shape)
+	rest := limit - 4 * SERVER_WORKER_FIXED_BYTES
+	h3 := plan.specs[SERVER_POOL_H3_REQUEST]
+	testing.expect_value(t, plan.shortfall_bytes, i64(0))
+	testing.expect_value(t, h3.name, "h3.request")
+	testing.expect_value(t, h3.stride, shape.h3_block_bytes)
+	pages := plan.specs[SERVER_POOL_H3_PAGE]
+	per_request := i64(h3.stride + http3.SLOT_PAGE_BYTES)
+	testing.expect_value(t, h3.count, int(rest / 100 * SERVER_H3_SHARE_PERCENT / per_request))
+	testing.expect(t, h3.sharded, "sharded")
+	testing.expect(t, h3.count > 1_800, "1,800 requests at 1 GiB")
+	testing.expect_value(t, pages.name, "h3.slot_page")
+	testing.expect_value(t, pages.stride, http3.SLOT_PAGE_BYTES)
+	testing.expect_value(t, pages.count, h3.count)
+	without := server_memory_plan(limit, memory_shape(4, {.HTTP1, .HTTP2}))
+	testing.expect_value(t, without.specs[SERVER_POOL_H3_REQUEST].count, 0)
+	testing.expect_value(t, without.specs[SERVER_POOL_H3_PAGE].count, 0)
+	// The least plan holds a request block for each worker and the overflow.
+	only := memory_shape(4, {.HTTP3})
+	required := server_memory_required(only)
+	least := server_memory_plan(required, only)
+	testing.expect_value(t, least.shortfall_bytes, i64(0))
+	testing.expect(t, least.specs[SERVER_POOL_H3_REQUEST].count >= 5, "one each")
+	short := server_memory_plan(required - 1, only)
+	testing.expect_value(t, short.shortfall_bytes, i64(1))
 }

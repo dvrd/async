@@ -24,7 +24,12 @@ server_memory_holds_connections_back_while_its_pool_is_empty :: proc(t: ^testing
 	app := new(US_App, runtime.heap_allocator())
 	defer free(app, runtime.heap_allocator())
 	request_bytes := async.REQUEST_BLOCK_BYTES
-	limit := async.server_memory_required(1, request_bytes)
+	limit := async.server_memory_required({
+		workers = 1,
+		request_bytes = request_bytes,
+		h3_block_bytes = async.h3_request_block_bytes({}),
+		protocols = {.HTTP1},
+	})
 	config := async.Server_Config {
 		protocols     = {.HTTP1},
 		memory_limit  = limit,

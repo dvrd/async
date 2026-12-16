@@ -1,13 +1,16 @@
 package http3
 
+import "base:sanitizer"
 import "core:crypto/ed25519"
 import "core:crypto/sha2"
 import "core:crypto/x509"
 import "core:encoding/pem"
 import "core:fmt"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import "core:time"
+import "shared:async/budget"
 import "shared:async/quic"
 import sim "../../../tests/support/quic_sim"
 import "shared:async/tls"
@@ -957,7 +960,6 @@ qpack_cancel_feedback_backpressure_releases_application_and_preserves_other_requ
 	server := new(Live)
 	defer free(server)
 	defer live_slots_free(server)
-	defer live_spares_free(server)
 	assert(qpack_transport_init(&server.qpack, &server.enc, &server.dec, {}) == nil)
 	defer qpack_transport_destroy(&server.qpack)
 	probe: Qpack_Cancel_Probe
@@ -1300,7 +1302,6 @@ h3_phase_expiry_releases_once_while_healthy_handler_continues :: proc(t: ^testin
 	s := new(Live)
 	defer free(s)
 	defer live_slots_free(s)
-	defer live_spares_free(s)
 	s.config.request_phases = phase_test_policy()
 	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
 	defer qpack_transport_destroy(&s.qpack)
@@ -1464,7 +1465,6 @@ h3_phase_disabled_resets_only_the_pending_request_at_its_deadline :: proc(t: ^te
 	s := new(Live)
 	defer free(s)
 	defer live_slots_free(s)
-	defer live_spares_free(s)
 	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
 	defer qpack_transport_destroy(&s.qpack)
 	late := live_in_stream(s, 0)
@@ -1489,7 +1489,6 @@ h3_phase_native_exact_credit_blocks_headers_body_and_connect_but_not_empty_fin :
 	s := new(Live)
 	defer free(s)
 	defer live_slots_free(s)
-	defer live_spares_free(s)
 	original := p.server
 	p.server = &s.transport
 	defer {
@@ -1627,7 +1626,6 @@ h3_phase_transport_blocked_qpack_feedback_retires_once_and_sibling_completes :: 
 	s := new(Live)
 	defer free(s)
 	defer live_slots_free(s)
-	defer live_spares_free(s)
 	original := p.server
 	p.server = &s.transport
 	defer {
@@ -1747,7 +1745,6 @@ h3_phase_explicit_response_budget_is_finite_total_and_invalid_releases_once :: p
 	s := new(Live)
 	defer free(s)
 	defer live_slots_free(s)
-	defer live_spares_free(s)
 	s.config.request_phases = phase_test_policy()
 	s.config.request_phases.response = 10 * time.Second
 	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
@@ -1819,7 +1816,6 @@ producer_failure_case :: proc(t: ^testing.T, phases: bool) {
 	s := new(Live)
 	defer free(s)
 	defer live_slots_free(s)
-	defer live_spares_free(s)
 
 	if phases {
 		s.config.request_phases = phase_test_policy()
@@ -1875,7 +1871,6 @@ handler_failure_case :: proc(t: ^testing.T, phases: bool) {
 	s := new(Live)
 	defer free(s)
 	defer live_slots_free(s)
-	defer live_spares_free(s)
 
 	if phases {
 		s.config.request_phases = phase_test_policy()
@@ -2019,7 +2014,6 @@ h3_invalid_response_fails_only_its_stream :: proc(t: ^testing.T) {
 	s := new(Live)
 	defer free(s)
 	defer live_slots_free(s)
-	defer live_spares_free(s)
 	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
 	defer qpack_transport_destroy(&s.qpack)
 
@@ -2158,7 +2152,6 @@ h3_server_tunnel_resumes_after_input_backpressure :: proc(t: ^testing.T) {
 	s := new(Live)
 	defer free(s)
 	defer live_slots_free(s)
-	defer live_spares_free(s)
 	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
 	defer qpack_transport_destroy(&s.qpack)
 	slot := live_in_stream(s, 0)
@@ -2238,7 +2231,6 @@ h3_server_tunnel_stays_open_until_the_handler_is_done :: proc(t: ^testing.T) {
 	s := new(Live)
 	defer free(s)
 	defer live_slots_free(s)
-	defer live_spares_free(s)
 	slot := tunnel_state_slot(s)
 	state: Tunnel_State_Half
 	slot.ready = true
@@ -3277,4 +3269,162 @@ duration_us_rounds_up_to_the_microsecond :: proc(t: ^testing.T) {
 	testing.expect_value(t, duration_us(300 * time.Millisecond + 500), i64(300_001))
 	testing.expect_value(t, duration_us(-1), i64(0))
 	testing.expect_value(t, duration_us(-time.Microsecond - 1), i64(-1))
+}
+
+// What wipe_block_handler answers: a head alone, a head and a body, or a
+// head, a body and trailers. Each part is longer than the frame written into
+// the response wire before it, so each answer's last write to the wire
+// reaches furthest, and its used mark alone covers it.
+Wipe_Block_Answer :: enum {
+	Head,
+	Body,
+	Trailers,
+}
+
+Wipe_Block_Probe :: struct {
+	calls:  int,
+	answer: Wipe_Block_Answer,
+}
+
+wipe_block_body: [300]u8
+wipe_block_trailer: [600]u8
+
+wipe_block_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
+	probe := cast(^Wipe_Block_Probe)user
+	probe.calls += 1
+	@(static) headers := [1]Field{{"x-answer", "synthetic-answer", false}}
+	@(static) trailers: [1]Field
+	trailers[0] = {"x-digest", string(wipe_block_trailer[:]), false}
+	response.status = 200
+	response.headers = headers[:]
+	if probe.answer != .Head do response.body = wipe_block_body[:]
+	if probe.answer == .Trailers do response.trailers = trailers[:]
+	return .Ready
+}
+
+// A request served on the real paths (its stream read into the buffer, its
+// head decoded into the field table and octets, its response head, body and
+// trailers framed into the wire) gives its request block back wiped: every
+// octet it wrote is zero, only the pool's link word may not be. Each used
+// mark the paths keep is needed: without the read's, the decode's, or the
+// wire's for a head, a body or trailers (each the furthest write of one
+// answer), the next request would find this one's octets, its Authorization
+// among them.
+@(test)
+h3_request_block_is_wiped_after_a_served_request :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	mem.set(&wipe_block_body, 'b', len(wipe_block_body))
+	mem.set(&wipe_block_trailer, 't', len(wipe_block_trailer))
+	wire := [Wipe_Block_Answer]int{}
+
+	for answer in Wipe_Block_Answer {
+		wire[answer] = wipe_block_serve(t, answer)
+	}
+
+	testing.expect(t, wire[.Head] < wire[.Body], "the body reaches past the head")
+	testing.expect(t, wire[.Body] < wire[.Trailers], "the trailers reach past the body")
+}
+
+// Serves one request answered so on a connection whose request pool holds
+// one block, checks the block is wiped once given back, and returns how far
+// the response wrote into its wire.
+wipe_block_serve :: proc(t: ^testing.T, answer: Wipe_Block_Answer) -> int {
+	pool := request_test_pool(1)
+	defer request_test_pool_destroy(&pool)
+	s := new(Live)
+	defer free(s)
+	defer live_slots_free(s)
+	s.config = listener_config_default()
+	s.config.request_pool = &pool.pool
+	p := new(Pair)
+	defer free(p)
+	p.flight = build_flight(t)
+	defer free_flight(p.flight)
+	p.client = new(quic.Connection)
+	defer free(p.client)
+	p.server = &s.transport
+	local := [?]u8{1, 2, 3, 4, 5, 6, 7, 8}
+	peer := [?]u8{8, 7, 6, 5, 4, 3, 2, 1}
+	assert(quic.connection_init(p.client, {role = quic.Role.Client, local_cid = local[:], peer_cid = peer[:], material = material_of(p.flight), limits = wide_limits(), max_datagram = 1200}) == .None)
+	assert(quic.connection_init(p.server, {role = quic.Role.Server, local_cid = peer[:], peer_cid = local[:], material = material_of(p.flight), limits = wide_limits(), max_datagram = 1200}) == .None)
+	defer quic.connection_destroy(p.client)
+	defer quic.connection_destroy(p.server)
+	_ = quic.refuse_zero_rtt(p.client)
+	_ = quic.refuse_zero_rtt(p.server)
+	p.slots = make([]sim.Packet_Slot, 64)
+	p.payloads = make([]u8, 64 * 1200)
+	p.timers = make([]sim.Timer_Slot, 16)
+	defer delete(p.slots)
+	defer delete(p.payloads)
+	defer delete(p.timers)
+	assert(sim.init(&p.link, p.slots, p.payloads, 1200, p.timers) == .None)
+	defer sim.destroy(&p.link)
+	pair_settle(t, p)
+	testing.expect(t, quic.established(p.server))
+	s.adopted = true
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	probe := Wipe_Block_Probe { answer = answer }
+	s.on_request = wipe_block_handler
+	s.on_request_user = &probe
+
+	client: Endpoint
+	cee, cde: [8]Entry
+	ces, cds: [256]u8
+	cer: [4]Section_Ref
+	cdb: [1]Blocked_Stream
+	assert(open_endpoint(&client, p.client, .Client, cee[:], ces[:], cer[:], cde[:], cds[:], cdb[:]) == nil)
+	fields := [?]Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":path", "/private", false},
+		{":authority", "localhost", false},
+		{"authorization", "Bearer synthetic-secret", false},
+	}
+	encoded: [STREAM_CAP]u8
+	n, err, _ := encode_message(&client, 0, encoded[:], fields[:], nil, .Request)
+	assert(err == nil)
+	wn, qerr := write_stream(&client, 0, encoded[:n], true)
+	assert(qerr == .None && wn == n)
+
+	got: [2048]u8
+	got_n := 0
+	fin := false
+	for _ in 0 ..< 64 {
+		if fin do break
+		_, _ = pair_post(p, p.client)
+		_, _ = pair_post(p, p.server)
+		assert(pair_deliver(p) == .None)
+		// The application's passes without a socket: the transport's packets
+		// go through the pair.
+		live_receive_application(s)
+		if slot := live_slot_find(s, 0); slot != nil && !slot.released {
+			if !slot.ready do _ = live_prepare_response(s, slot)
+			live_write_response(s, slot)
+		}
+		for {
+			r, end, e := quic.read(p.client, 0, got[got_n:])
+			got_n += r
+			fin = fin || end
+			if e != .None || r == 0 || end do break
+		}
+	}
+
+	testing.expectf(t, fin, "%v: the response was not received whole", answer)
+	testing.expect_value(t, probe.calls, 1)
+	slot := live_slot_find(s, 0)
+	if !testing.expectf(t, slot != nil && slot.block != nil, "%v: no block held", answer) do return 0
+	testing.expect(t, slot.buf_used > 0 && slot.fields_used > 0 && slot.storage_used > 0, "read and decoded")
+	wire := slot.wire_used
+
+	live_release(s, slot, .Completed)
+	live_slot_free(s, slot)
+	live_slot_clear(s, slot)
+	testing.expect_value(t, budget.block_pool_out(&pool.pool), 0)
+	// The block is the pool's again, poisoned under the sanitizer: read it as
+	// its owner would.
+	sanitizer.address_unpoison(pool.region)
+	link := size_of(budget.Block_Link)
+	testing.expectf(t, mem.check_zero(pool.region[link:]), "%v: the block went back holding the request's octets", answer)
+	return wire
 }

@@ -1,6 +1,8 @@
 package async
 
 import "base:runtime"
+import "base:sanitizer"
+import "budget"
 import "core:mem"
 import "core:net"
 import "core:strings"
@@ -189,23 +191,22 @@ h3_response_fields_trim_padded_values :: proc(t: ^testing.T) {
 h3_record_fields_bound_their_copy :: proc(t: ^testing.T) {
 	l: H3_Server
 	l._config.allocator = context.allocator
-	rec: H3_Record
+	h3_test_record_blocks(&l)
+	defer budget.block_pool_destroy(&l._blocks)
+	rec := h3_record_new(&l)
 	rec.listener = &l
-	defer {
-		delete(rec.fields)
-		delete(rec.names)
-	}
+	defer h3_record_arena_free(rec)
 	short := strings.repeat("a", 6000)
 	defer delete(short)
 	fits := []http.Header{{"x", short}}
-	testing.expect_value(t, h3_record_fields(&rec, fits, -1, 200, "", false), nil)
+	testing.expect_value(t, h3_record_fields(rec, fits, -1, 200, "", false), nil)
 	testing.expect(t, len(rec.fields) == 1 && rec.fields[0].value == short)
 	testing.expect(t, raw_data(rec.fields[0].value) != raw_data(short), "the value is copied")
 	kept := rec.fields
 	long := strings.repeat("a", http.MAX_HEADER_SIZE - 1)
 	defer delete(long)
 	over := []http.Header{{"xy", long}}
-	testing.expect_value(t, h3_record_fields(&rec, over, -1, 200, "", false), .Capacity)
+	testing.expect_value(t, h3_record_fields(rec, over, -1, 200, "", false), .Capacity)
 	testing.expect(t, raw_data(rec.fields) == raw_data(kept) && len(rec.fields) == 1, "the record is unchanged")
 }
 
@@ -217,20 +218,19 @@ h3_record_fields_bound_their_copy :: proc(t: ^testing.T) {
 h3_record_fields_refuses_a_section_past_the_block :: proc(t: ^testing.T) {
 	l: H3_Server
 	l._config.allocator = context.allocator
-	rec: H3_Record
+	h3_test_record_blocks(&l)
+	defer budget.block_pool_destroy(&l._blocks)
+	rec := h3_record_new(&l)
 	rec.listener = &l
-	defer {
-		delete(rec.fields)
-		delete(rec.names)
-	}
+	defer h3_record_arena_free(rec)
 	under := strings.repeat("v", http3.RESPONSE_BLOCK_BYTES - 70)
 	defer delete(under)
 	testing.expect_value(t, h3_response_block_bound({{"x", under, false}}), http3.RESPONSE_BLOCK_BYTES)
-	testing.expect_value(t, h3_record_fields(&rec, {{"x", under}}, -1, 200, "", false), nil)
+	testing.expect_value(t, h3_record_fields(rec, {{"x", under}}, -1, 200, "", false), nil)
 	kept := rec.fields
 	over := strings.repeat("v", http3.RESPONSE_BLOCK_BYTES - 69)
 	defer delete(over)
-	testing.expect_value(t, h3_record_fields(&rec, {{"x", over}}, -1, 200, "", false), .Capacity)
+	testing.expect_value(t, h3_record_fields(rec, {{"x", over}}, -1, 200, "", false), .Capacity)
 	testing.expect(t, raw_data(rec.fields) == raw_data(kept) && rec.fields[0].value == under, "the record is unchanged")
 }
 
@@ -311,6 +311,8 @@ h3_handlers_per_connection_stay_within_the_stream_limit :: proc(t: ^testing.T) {
 	l: H3_Server
 	l._self = &l
 	l._config.allocator = context.allocator
+	h3_test_record_blocks(&l)
+	defer budget.block_pool_destroy(&l._blocks)
 	testing.expect_value(t, h3_request_streams(l._config), 100)
 	l._config.max_request_streams = 5
 	limit :: 5
@@ -396,6 +398,7 @@ h3_server_stop_closes_and_frees_every_record :: proc(t: ^testing.T) {
 		return .Waiting
 	}
 	l._records = make([dynamic]^H3_Record, allocator)
+	h3_test_record_blocks(&l)
 	COUNT :: 5
 	requests: [COUNT]http3.Server_Request
 	response: http3.Server_Response
@@ -411,6 +414,7 @@ h3_server_stop_closes_and_frees_every_record :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(l._records), 0)
 	delete(l._records)
 	delete(l._handlers)
+	budget.block_pool_destroy(&l._blocks)
 	testing.expect_value(t, track.current_memory_allocated, 0)
 }
 
@@ -525,6 +529,7 @@ h3_bare_listener :: proc(l: ^H3_Server, p: ^Wait_Probe, user: rawptr, handler: H
 	l._handler = handler
 	l._user = user
 	l._records = make([dynamic]^H3_Record)
+	h3_test_record_blocks(l)
 }
 
 h3_bare_listener_free :: proc(l: ^H3_Server) {
@@ -533,6 +538,7 @@ h3_bare_listener_free :: proc(l: ^H3_Server) {
 	}
 	delete(l._records)
 	delete(l._handlers)
+	budget.block_pool_destroy(&l._blocks)
 }
 
 // The handler answers, then cancels or fails its exchange before the capsule
@@ -694,6 +700,8 @@ h3_record_open_joins_cookie_fields :: proc(t: ^testing.T) {
 	l: H3_Server
 	l._self = &l
 	l._config.allocator = context.allocator
+	h3_test_record_blocks(&l)
+	defer budget.block_pool_destroy(&l._blocks)
 	l._records = make([dynamic]^H3_Record)
 	defer delete(l._records)
 	r := http3.Server_Request {
@@ -724,6 +732,8 @@ h3_record_open_survives_a_refused_append :: proc(t: ^testing.T) {
 	l: H3_Server
 	l._self = &l
 	l._config.allocator = context.allocator
+	h3_test_record_blocks(&l)
+	defer budget.block_pool_destroy(&l._blocks)
 	state := Fail_Allocator {
 		backing = context.allocator,
 		fail_at = 1,
@@ -776,6 +786,8 @@ h3_release_reason_maps_to_the_root_error :: proc(t: ^testing.T) {
 		l: H3_Server
 		l._self = &l
 		l._config.allocator = context.allocator
+		h3_test_record_blocks(&l)
+		defer budget.block_pool_destroy(&l._blocks)
 		l._records = make([dynamic]^H3_Record)
 		defer delete(l._records)
 		r := http3.Server_Request {
@@ -807,6 +819,8 @@ h3_record_open_skips_empty_cookie_crumbs :: proc(t: ^testing.T) {
 	l: H3_Server
 	l._self = &l
 	l._config.allocator = context.allocator
+	h3_test_record_blocks(&l)
+	defer budget.block_pool_destroy(&l._blocks)
 	l._records = make([dynamic]^H3_Record)
 	defer delete(l._records)
 	Case :: struct {
@@ -1324,6 +1338,143 @@ h3_wake_marks_only_connections_with_requests :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(s.ready), 1)
 }
 
+// A request that finds no record block left is answered 503 without a
+// record (plan 148, 4.4), as one past the handler cap is; a record freed
+// gives its block to the next request.
+@(test)
+h3_request_refused_503_when_no_record_block_is_left :: proc(t: ^testing.T) {
+	l: H3_Server
+	l._self = &l
+	l._config.allocator = context.allocator
+	l._handler = proc(_: ^H3_Server, request: ^H3_Request, _: rawptr) -> Resume_Result {
+		return .Waiting
+	}
+	region, failed := mem.alloc_bytes(REQUEST_BLOCK_BYTES, budget.BLOCK_ALIGNMENT)
+	assert(failed == nil)
+	defer mem.free_bytes(region)
+	// The pool poisons the blocks given back; the memory outlives it.
+	defer sanitizer.address_unpoison(region)
+	fixed := budget.block_pool_init_fixed(&l._blocks, region, REQUEST_BLOCK_BYTES, 1, nil)
+	assert(fixed == .None)
+	defer budget.block_pool_destroy(&l._blocks)
+	l._records = make([dynamic]^H3_Record)
+	defer delete(l._records)
+	defer delete(l._handlers)
+	requests: [3]http3.Server_Request
+	response: http3.Server_Response
+
+	for &r, i in requests {
+		r.connection = u64(1 + i)
+		r.method, r.target, r.authority, r.scheme = "GET", "/x", "synthetic.invalid", "https"
+	}
+
+	testing.expect_value(t, h3_on_request(&l, &requests[0], &response), http3.Response_Status.Pending)
+	testing.expect(t, requests[0].user_data != nil, "the first request has its record")
+	testing.expect_value(t, h3_on_request(&l, &requests[1], &response), http3.Response_Status.Ready)
+	testing.expect_value(t, response.status, 503)
+	testing.expect(t, requests[1].user_data == nil, "the refused request has no record")
+	testing.expect_value(t, len(l._records), 1)
+	testing.expect_value(t, l._blocks.stats.exhausted, 1)
+
+	h3_record_free(&l, l._records[0])
+	response = {}
+	testing.expect_value(t, h3_on_request(&l, &requests[2], &response), http3.Response_Status.Pending)
+	testing.expect(t, requests[2].user_data != nil, "the block went to the next request")
+	h3_record_free(&l, l._records[0])
+	testing.expect_value(t, budget.block_pool_out(&l._blocks), 0)
+}
+
+// A freed record's blocks go back to the pool wiped: the copies of its
+// request's head, Authorization and Cookie among them, are not left in
+// request.block for the next taker.
+@(test)
+h3_record_blocks_go_back_wiped :: proc(t: ^testing.T) {
+	l: H3_Server
+	l._self = &l
+	l._config.allocator = context.allocator
+	l._handler = proc(_: ^H3_Server, request: ^H3_Request, _: rawptr) -> Resume_Result {
+		return .Waiting
+	}
+	region, failed := mem.alloc_bytes(REQUEST_BLOCK_BYTES, budget.BLOCK_ALIGNMENT)
+	assert(failed == nil)
+	defer mem.free_bytes(region)
+	defer sanitizer.address_unpoison(region)
+	fixed := budget.block_pool_init_fixed(&l._blocks, region, REQUEST_BLOCK_BYTES, 1, nil)
+	assert(fixed == .None)
+	defer budget.block_pool_destroy(&l._blocks)
+	l._records = make([dynamic]^H3_Record)
+	defer delete(l._records)
+	defer delete(l._handlers)
+	r := http3.Server_Request {
+		connection = 1,
+		method     = "GET",
+		target     = "/private",
+		authority  = "synthetic.invalid",
+		scheme     = "https",
+		headers    = {{"authorization", "Bearer synthetic-secret", false}, {"cookie", "a=1", false}, {"cookie", "b=2", false}},
+	}
+	response: http3.Server_Response
+	testing.expect_value(t, h3_on_request(&l, &r, &response), http3.Response_Status.Pending)
+	rec := cast(^H3_Record)r.user_data
+	if !testing.expect(t, rec != nil, "a record") do return
+	testing.expect_value(t, h3_record_fields(rec, {{"Set-Cookie", "c=3"}}, 3, 200, "GET", true), nil)
+	h3_record_free(&l, rec)
+	testing.expect_value(t, budget.block_pool_out(&l._blocks), 0)
+	sanitizer.address_unpoison(region)
+	testing.expect(t, mem.check_zero(region[budget.ARENA_BLOCK_HEADER:]), "the block went back holding the record's copies")
+}
+
+// A record's largest allocation takes a request.large slot of
+// Server_Config.request_bytes: h3_record_request_bytes is the least that
+// holds it at the field limits, and a server with HTTP/3 refuses less
+// (.Invalid_Config) instead of answering 503 to requests its limits admit.
+@(test)
+h3_record_request_bytes_bound_the_server_config :: proc(t: ^testing.T) {
+	least := h3_record_request_bytes({})
+	testing.expect_value(t, least % REQUEST_BLOCK_BYTES, 0)
+	testing.expect(t, least <= SERVER_DEFAULT_REQUEST_BYTES, "the defaults fit the default")
+	// Two sections of 16 KiB, the join's separators, the header and alignment.
+	testing.expect(t, least >= 2 * 16 * 1024 + 2 * 128 + budget.ARENA_BLOCK_HEADER, "the copies fit")
+	wide := h3_record_request_bytes({max_request_field_bytes = 48 * 1024})
+	testing.expect(t, wide > SERVER_DEFAULT_REQUEST_BYTES, "48 KiB sections need more than 64 KiB")
+
+	r: Runtime
+	h3 := Server_Config {
+		protocols     = {.HTTP3},
+		request_bytes = least,
+		tls           = Accept_TLS_Config{get_certificate = h3_test_no_certificate},
+	}
+	_, valid := server_config_resolve(&r, h3)
+	testing.expect(t, valid, "the least is enough")
+	h3.request_bytes = least - REQUEST_BLOCK_BYTES
+	_, valid = server_config_resolve(&r, h3)
+	testing.expect(t, !valid, "less is refused")
+	h3.http3.max_request_field_bytes = 48 * 1024
+	h3.request_bytes = 0
+	_, valid = server_config_resolve(&r, h3)
+	testing.expect(t, !valid, "the default request_bytes is refused for 48 KiB sections")
+	h3.request_bytes = wide
+	_, valid = server_config_resolve(&r, h3)
+	testing.expect(t, valid, "and enough is taken")
+	h1 := Server_Config { protocols = {.HTTP1}, request_bytes = REQUEST_BLOCK_BYTES }
+	_, valid = server_config_resolve(&r, h1)
+	testing.expect(t, valid, "HTTP/1.1 alone is not bound by it")
+}
+
+h3_test_no_certificate :: proc(hello: ^Client_Hello_Info, user: rawptr) -> ^Certificate {
+	return nil
+}
+
+// The record blocks of a listener built by hand, as h3_server_open makes
+// them for one begun on its own.
+h3_test_record_blocks :: proc(l: ^H3_Server) {
+	initialized := budget.block_pool_init(
+		&l._blocks,
+		{ block_bytes = REQUEST_BLOCK_BYTES, keep = H3_RECORD_SPARES, backing = context.allocator },
+	)
+	assert(initialized == .None)
+}
+
 // Refuses every allocation, as an exhausted allocator does.
 refusing_allocator :: proc() -> mem.Allocator {
 	return {
@@ -1368,6 +1519,8 @@ h3_handlers_are_bounded_across_closed_connections :: proc(t: ^testing.T) {
 	l._config.allocator = context.allocator
 	l._config.max_connections = 2
 	l._config.max_request_streams = 3
+	h3_test_record_blocks(&l)
+	defer budget.block_pool_destroy(&l._blocks)
 	testing.expect_value(t, h3_handlers_max(l._config), 6)
 	l._handler = proc(_: ^H3_Server, request: ^H3_Request, _: rawptr) -> Resume_Result {
 		// Backend work that outlives its request.

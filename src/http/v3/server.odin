@@ -9,6 +9,7 @@ import "core:net"
 import "shared:async/quic"
 import "core:time"
 import "core:mem"
+import "shared:async/budget"
 import "shared:async/http"
 
 // QUIC v1 HTTP/3 server. Early data requires explicit ticket and replay policies.
@@ -96,8 +97,15 @@ In_Stream :: struct {
 	frame_active:                                   bool,
 	early_policy_checked:                           bool,
 	early_authorized:                               bool,
-	// Heap storage, taken when the stream first needs it and returned when its
-	// slot is reused or the connection closes (live_slot_free).
+	// A request stream's request block (live_request_block), nil until it
+	// first needs it and once given back, and how much of each part its
+	// request wrote, which live_request_block_give wipes.
+	block:                                          [^]u8,
+	buf_used, fields_used:                          int,
+	storage_used, wire_used:                        int,
+	// Trailer storage, taken from the connection's allocator when trailers
+	// arrive and returned when the slot is reused or the connection closes
+	// (live_slot_free).
 	request_trailers:                               []Field,
 	trailer_storage:                                []u8,
 	response_trailers_sent:                         bool,
@@ -198,6 +206,25 @@ Live_Config :: struct {
 	// initial_max_streams_bidi and raised as they close. Zero is
 	// REQUEST_STREAMS; at most MAX_REQUEST_STREAMS.
 	max_request_streams:     int,
+	// Server only. The pool the listener's request streams take their
+	// storage from (plan 148): a block of request_block_bytes a request,
+	// holding its receive buffer, field table and octets and response wire
+	// (Request_Block_Layout), taken when the stream first needs it and given
+	// back when its slot is reused. A request that finds the pool empty is
+	// refused unprocessed with H3_REQUEST_REJECTED. Its blocks must be at
+	// least request_block_bytes, and only the thread that steps the listener
+	// takes from it (budget.Block_Pool). The unified server gives each
+	// listener its worker's shard of its memory plan's h3.request pool. Nil
+	// (a listener without a memory plan): each request takes its block from
+	// the listener's allocator and frees it after.
+	request_pool:            ^budget.Block_Pool,
+	// Server only. The pool a connection takes the pages of its stream slots
+	// past its first from (Live.in_pages), as request_pool: blocks of at
+	// least SLOT_PAGE_BYTES, taken when a stream needs a slot on a page not
+	// held and given back once none of its slots is in use. A request that
+	// finds it empty is refused unprocessed. Nil: from the listener's
+	// allocator.
+	page_pool:               ^budget.Block_Pool,
 	// Server only. Connections one address may hold at once; zero is no limit.
 	// Without retry, every Initial counts, so spoofed Initials can hold an
 	// address until their handshakes time out. With retry, an address at its
@@ -359,6 +386,7 @@ live_config_valid :: proc(config: Live_Config) -> bool {
 		request_field_limits_valid(config) &&
 		config.max_request_streams >= 0 &&
 		config.max_request_streams <= MAX_REQUEST_STREAMS &&
+		request_pool_valid(config) &&
 		config.max_connections >= 0 &&
 		config.max_connections <= MAX_LISTENER_CONNECTIONS &&
 		config.max_connections_per_address >= 0 &&
@@ -378,6 +406,16 @@ live_config_valid :: proc(config: Live_Config) -> bool {
 		tls.client_auth_config_valid(config.client_auth) &&
 		qpack_config_valid(config.qpack) \
 	)
+}
+
+// The pools given to the listener hold blocks a request's storage, and a
+// page of slots, fit in.
+request_pool_valid :: proc(config: Live_Config) -> bool {
+	if config.request_pool != nil && config.request_pool.block_bytes < request_block_bytes(config) {
+		return false
+	}
+
+	return config.page_pool == nil || config.page_pool.block_bytes >= SLOT_PAGE_BYTES
 }
 
 request_field_limits_valid :: proc(config: Live_Config) -> bool {
@@ -425,68 +463,136 @@ live_allocator :: proc(state: ^Live) -> mem.Allocator {
 	return state.allocator
 }
 
-// The storage of up to SLOT_SPARES finished requests a connection keeps for
-// its next ones, so that a request on a busy connection allocates nothing:
-// the stream buffer, the request's field table and octets, and the response
-// head's wire. Each is written before it is read, so a reused one is not
-// cleared. The connection frees them when it closes (live_spares_free).
-SLOT_SPARES :: 4
-
-Live_Spares :: struct {
-	bufs, storages, wires: [SLOT_SPARES][]u8,
-	fields:                [SLOT_SPARES][]Field,
-	bufs_n, storages_n:    int,
-	wires_n, fields_n:     int,
+// One request stream's storage (plan 148: reserved at startup, refused at
+// exhaustion): its receive buffer, its field table and octets, and its
+// response's wire, in one block of the listener's request pool
+// (Live_Config.request_pool). The stream takes the block when it first needs
+// any of them and gives it back when its slot is reused, so a busy
+// connection's requests allocate nothing and zero nothing. Each part is
+// written before it is read; what a request wrote is wiped when it gives the
+// block back (live_request_block_give), and only that.
+Request_Block_Layout :: struct {
+	buf, fields, storage, wire: int,
+	bytes:                      int,
 }
 
-spare_take :: proc(stack: ^[SLOT_SPARES]$T, n: ^int) -> (T, bool) {
-	if n^ == 0 {
-		return nil, false
+// Where each part of a request block of config lies, each aligned to
+// budget.BLOCK_ALIGNMENT, and the block's bytes: a whole number of
+// alignments, as a fixed pool's stride must be.
+request_block_layout :: proc(config: Live_Config) -> Request_Block_Layout {
+	align :: budget.BLOCK_ALIGNMENT
+	layout: Request_Block_Layout
+	at := 0
+	layout.buf = at
+	at += mem.align_forward_int(stream_buffer_size(config), align)
+	layout.fields = at
+	at += mem.align_forward_int(request_field_limit(config) * size_of(Field), align)
+	layout.storage = at
+	at += mem.align_forward_int(request_field_bytes(config), align)
+	layout.wire = at
+	at += mem.align_forward_int(RESPONSE_WIRE, align)
+	layout.bytes = at
+
+	assert(layout.bytes % align == 0)
+	assert(layout.wire + RESPONSE_WIRE <= layout.bytes)
+	return layout
+}
+
+// The stride of a request pool for config.
+request_block_bytes :: proc(config: Live_Config) -> int {
+	return request_block_layout(config).bytes
+}
+
+// Takes the request block of a request stream's slot, when it has none, and
+// points its buffer, field table and octets and response wire into it:
+// from the request pool (Live_Config.request_pool), or without one from the
+// connection's allocator. False when the pool is empty or the allocator
+// refused: the request is refused unprocessed.
+live_request_block :: proc(state: ^Live, slot: ^In_Stream) -> bool {
+	if slot.block != nil {
+		return true
 	}
 
-	n^ -= 1
-	taken := stack[n^]
-	stack[n^] = nil
+	assert(slot.id & 3 == 0)
+	assert(slot.buf == nil)
+	layout := request_block_layout(state.config)
+	block: [^]u8
 
-	return taken, true
+	if pool := state.config.request_pool; pool != nil {
+		assert(pool.block_bytes >= layout.bytes)
+		taken, error := budget.block_take(pool)
+
+		if error != nil {
+			return false
+		}
+
+		block = taken
+	} else {
+		made, error := mem.alloc_bytes_non_zeroed(
+			layout.bytes,
+			budget.BLOCK_ALIGNMENT,
+			live_allocator(state),
+		)
+
+		if error != nil {
+			return false
+		}
+
+		block = raw_data(made)
+	}
+
+	slot.block = block
+	slot.buf = block[layout.buf:][:stream_buffer_size(state.config)]
+	fields := cast([^]Field)&block[layout.fields]
+	slot.request_fields = fields[:request_field_limit(state.config)]
+	slot.request_storage = block[layout.storage:][:request_field_bytes(state.config)]
+	slot.response_wire = block[layout.wire:][:RESPONSE_WIRE]
+	slot.buf_used, slot.fields_used, slot.storage_used, slot.wire_used = 0, 0, 0, 0
+	return true
 }
 
-// Keeps a buffer for reuse, or frees it when the stack is full.
-spare_keep :: proc(state: ^Live, stack: ^[SLOT_SPARES]$T, n: ^int, value: T) {
-	if value == nil {
+// Gives a slot's request block back, the octets and fields its request wrote
+// wiped first: the next request that takes it, on any connection, finds none
+// of them. The rest was never written, or was wiped by the request before.
+live_request_block_give :: proc(state: ^Live, slot: ^In_Stream) {
+	if slot.block == nil {
+		assert(slot.buf == nil || slot.id & 3 != 0)
 		return
 	}
 
-	if n^ < SLOT_SPARES {
-		stack[n^] = value
-		n^ += 1
-		return
+	assert(slot.buf_used <= len(slot.buf))
+	assert(slot.wire_used <= len(slot.response_wire))
+	wipe_prefix(slot.buf, slot.buf_used)
+	wipe_prefix(slot.request_fields, slot.fields_used)
+	wipe_prefix(slot.request_storage, slot.storage_used)
+	wipe_prefix(slot.response_wire, slot.wire_used)
+
+	if pool := state.config.request_pool; pool != nil {
+		budget.block_give(pool, slot.block)
+	} else {
+		bytes := request_block_bytes(state.config)
+		_ = mem.free_bytes(slot.block[:bytes], live_allocator(state))
 	}
 
-	wiped_delete(value, live_allocator(state))
+	slot.block = nil
+	slot.buf, slot.request_fields, slot.request_storage, slot.response_wire = nil, nil, nil, nil
+	slot.buf_used, slot.fields_used, slot.storage_used, slot.wire_used = 0, 0, 0, 0
 }
 
-live_spares_free :: proc(state: ^Live) {
-	allocator := live_allocator(state)
-	spares := &state.spares
-
-	for i in 0 ..< spares.bufs_n {
-		wiped_delete(spares.bufs[i], allocator)
+// Wipes the first used elements of s.
+wipe_prefix :: proc(s: $T/[]$E, used: int) {
+	assert(used >= 0)
+	assert(used <= len(s))
+	if used > 0 {
+		crypto.zero_explicit(raw_data(s), used * size_of(E))
 	}
+}
 
-	for i in 0 ..< spares.storages_n {
-		wiped_delete(spares.storages[i], allocator)
-	}
-
-	for i in 0 ..< spares.wires_n {
-		wiped_delete(spares.wires[i], allocator)
-	}
-
-	for i in 0 ..< spares.fields_n {
-		wiped_delete(spares.fields[i], allocator)
-	}
-
-	spares^ = {}
+// Records how far a request wrote into one part of its block: the most it
+// wrote there at once, which live_request_block_give wipes.
+used_mark :: proc(used: ^int, n: int) {
+	assert(n >= 0)
+	used^ = max(used^, n)
 }
 
 // Frees storage that held a request, a response or a QPACK instruction,
@@ -550,26 +656,18 @@ wiped_append :: proc(d: ^[dynamic]u8, octets: []u8) -> bool {
 	return true
 }
 
-// Gives a finished request's storage back for the next request
-// (Live_Spares); what is not kept is freed, as live_slot_free does.
-live_slot_recycle :: proc(state: ^Live, slot: ^In_Stream) {
-	spares := &state.spares
-	spare_keep(state, &spares.bufs, &spares.bufs_n, slot.buf)
-	spare_keep(state, &spares.storages, &spares.storages_n, slot.request_storage)
-	spare_keep(state, &spares.fields, &spares.fields_n, slot.request_fields)
-	spare_keep(state, &spares.wires, &spares.wires_n, slot.response_wire)
-	slot.buf, slot.request_storage, slot.request_fields, slot.response_wire = nil, nil, nil, nil
-	live_slot_free(state, slot)
-}
-
+// The receive buffer of a stream's slot: a request stream's is in its
+// request block (live_request_block); a unidirectional stream's, the peer's
+// control and QPACK streams, is the connection's own, taken from its
+// allocator and given back when the stream is quiet
+// (live_slot_buffers_settle).
 live_slot_buffer :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 	if slot.buf != nil {
 		return true
 	}
 
-	if spare, ok := spare_take(&state.spares.bufs, &state.spares.bufs_n); ok {
-		slot.buf = spare
-		return true
+	if slot.id & 3 == 0 {
+		return live_request_block(state, slot)
 	}
 
 	buffer, failed := make([]u8, stream_buffer_size(state.config), live_allocator(state))
@@ -578,77 +676,59 @@ live_slot_buffer :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 	return failed == nil
 }
 
-// Field and octet storage for a request section, or for its trailers.
+// Field and octet storage for a request section (in its request block), or
+// for its trailers, which are taken from the connection's allocator: a
+// request seldom has them.
 live_slot_fields :: proc(state: ^Live, slot: ^In_Stream, trailers: bool) -> bool {
-	fields, storage := &slot.request_fields, &slot.request_storage
-	count, size := request_field_limit(state.config), request_field_bytes(state.config)
+	if !trailers {
+		return live_request_block(state, slot)
+	}
 
-	if trailers {
+	if slot.request_trailers == nil {
 		// Trailers are bounded as the request head (RFC 9110 section 6.5).
-		fields, storage = &slot.request_trailers, &slot.trailer_storage
-	}
-
-	if !trailers && fields^ == nil {
-		fields^, _ = spare_take(&state.spares.fields, &state.spares.fields_n)
-	}
-
-	if !trailers && storage^ == nil {
-		storage^, _ = spare_take(&state.spares.storages, &state.spares.storages_n)
-	}
-
-	if fields^ == nil {
-		made, failed := make([]Field, count, live_allocator(state))
+		made, failed := make([]Field, request_field_limit(state.config), live_allocator(state))
 
 		if failed != nil {
 			return false
 		}
 
-		fields^ = made
+		slot.request_trailers = made
 	}
 
-	if storage^ == nil {
-		made, failed := make([]u8, size, live_allocator(state))
+	if slot.trailer_storage == nil {
+		made, failed := make([]u8, request_field_bytes(state.config), live_allocator(state))
 
 		if failed != nil {
 			return false
 		}
 
-		storage^ = made
+		slot.trailer_storage = made
 	}
 
 	return true
 }
 
 live_slot_response_wire :: proc(state: ^Live, slot: ^In_Stream) -> bool {
-	if slot.response_wire != nil {
-		return true
-	}
-
-	if spare, ok := spare_take(&state.spares.wires, &state.spares.wires_n); ok {
-		slot.response_wire = spare
-		return true
-	}
-
-	wire, failed := make([]u8, RESPONSE_WIRE, live_allocator(state))
-	slot.response_wire = wire
-
-	return failed == nil
+	return live_request_block(state, slot)
 }
 
-// Returns everything a slot holds on the heap. The request views handed to
-// the application borrow this storage, so the slot is released first.
+// Returns everything a slot holds. The request views handed to the
+// application borrow this storage, so the slot is released first.
 live_slot_free :: proc(state: ^Live, slot: ^In_Stream) {
 	allocator := live_allocator(state)
-	wiped_delete(slot.buf, allocator)
-	wiped_delete(slot.request_fields, allocator)
-	wiped_delete(slot.request_storage, allocator)
+
+	if slot.block != nil {
+		live_request_block_give(state, slot)
+	} else {
+		wiped_delete(slot.buf, allocator)
+		slot.buf = nil
+	}
+
 	wiped_delete(slot.request_trailers, allocator)
 	wiped_delete(slot.trailer_storage, allocator)
-	wiped_delete(slot.response_wire, allocator)
 	wiped_free(slot.connect, allocator)
 	slot.connect = nil
-	slot.buf, slot.request_storage, slot.trailer_storage, slot.response_wire = nil, nil, nil, nil
-	slot.request_fields, slot.request_trailers = nil, nil
+	slot.trailer_storage, slot.request_trailers = nil, nil
 }
 
 // The CRYPTO bytes of each level of the handshake, received (the backing of
@@ -818,9 +898,6 @@ Live :: struct {
 	// (live_slot_open), kept by live_in_stream, live_release and
 	// live_slot_clear.
 	open_requests:                                             int,
-	// Request storage that finished requests gave back, for the next ones
-	// (live_slot_recycle).
-	spares:                                                    Live_Spares,
 	reason:                                                    string,
 	reason_buf:                                                [180]u8,
 	// The connection is ending (the second GOAWAY went out, or a local
@@ -1023,9 +1100,6 @@ live_release_application :: proc(state: ^Live) {
 	}
 
 	live_slots_free(state)
-
-	live_spares_free(state)
-
 	qpack_transport_destroy(&state.qpack)
 }
 
@@ -2768,8 +2842,16 @@ live_close_reason :: proc(state: ^Live, src: []u8, app: bool) {
 // The slot of stream id, claiming a free one when it has none (nil when none
 // is free).
 live_in_stream :: proc(state: ^Live, id: u64) -> ^In_Stream {
-	if slot := live_slot_find(state, id); slot != nil {
-		return slot
+	slot, _ := live_slot_claim(state, id)
+
+	return slot
+}
+
+// live_in_stream, and when it gives no slot, whether the page pool was empty
+// (exhausted): the listener's memory, not the connection's streams, ran out.
+live_slot_claim :: proc(state: ^Live, id: u64) -> (slot: ^In_Stream, exhausted: bool) {
+	if found := live_slot_find(state, id); found != nil {
+		return found, false
 	}
 
 	// A free slot of a page held, else of a new page; nil when the
@@ -2794,20 +2876,20 @@ live_in_stream :: proc(state: ^Live, id: u64) -> ^In_Stream {
 	}
 
 	if index < 0 {
-		return nil
+		return nil, false
 	}
 
 	if live_slot_page(state, index / LIVE_SLOT_PAGE) == nil {
-		page, failed := new(Live_Slot_Page, live_allocator(state))
+		page := live_slot_page_take(state)
 
-		if failed != nil {
-			return nil
+		if page == nil {
+			return nil, true
 		}
 
 		state.in_pages[index / LIVE_SLOT_PAGE] = page
 	}
 
-	slot, _ := live_slot_at(state, index)
+	slot, _ = live_slot_at(state, index)
 	slot^ = { used = true, id = id }
 	live_slot_index(state, id, index)
 
@@ -2815,7 +2897,7 @@ live_in_stream :: proc(state: ^Live, id: u64) -> ^In_Stream {
 		state.open_requests += 1
 	}
 
-	return slot
+	return slot, false
 }
 
 // Slots a page of a connection's streams holds, and its pages.
@@ -2857,7 +2939,7 @@ live_slots_free :: proc(state: ^Live) {
 			live_slot_free(state, &slot)
 		}
 
-		wiped_free(page, live_allocator(state))
+		live_slot_page_give(state, page)
 		page = nil
 	}
 }
@@ -2910,9 +2992,58 @@ live_slot_pages_settle :: proc(state: ^Live) {
 			live_slot_free(state, &slot)
 		}
 
-		wiped_free(page, live_allocator(state))
+		live_slot_page_give(state, page)
 		page = nil
 	}
+}
+
+// The bytes of a slot page in a page pool (Live_Config.page_pool): a whole
+// number of budget.BLOCK_ALIGNMENT.
+SLOT_PAGE_BYTES ::
+	(size_of(Live_Slot_Page) + budget.BLOCK_ALIGNMENT - 1) &~ (budget.BLOCK_ALIGNMENT - 1)
+
+// A page of slots, none in use: from the page pool (Live_Config.page_pool),
+// or without one from the connection's allocator. nil when the pool is empty
+// or the allocator refused.
+live_slot_page_take :: proc(state: ^Live) -> ^Live_Slot_Page {
+	pool := state.config.page_pool
+
+	if pool == nil {
+		page, _ := new(Live_Slot_Page, live_allocator(state))
+
+		return page
+	}
+
+	assert(pool.block_bytes >= SLOT_PAGE_BYTES)
+	block, error := budget.block_take(pool)
+
+	if error != nil {
+		return nil
+	}
+
+	// A page of slots none in use is all zero. The pool's own pages come back
+	// wiped (live_slot_page_give) but for its link word; a pool over memory
+	// that was never zeroed, or a block one of its takers left, would hold
+	// anything: zeroed whole, the page is exact whatever the pool.
+	page := cast(^Live_Slot_Page)block
+	intrinsics.mem_zero(block, size_of(Live_Slot_Page))
+	assert(!page[0].used)
+	assert(!page[LIVE_SLOT_PAGE - 1].used)
+	return page
+}
+
+// Gives a page of slots back, wiped: each slot was freed and cleared, and
+// none holds a peer's octets after.
+live_slot_page_give :: proc(state: ^Live, page: ^Live_Slot_Page) {
+	pool := state.config.page_pool
+
+	if pool == nil {
+		wiped_free(page, live_allocator(state))
+		return
+	}
+
+	crypto.zero_explicit(page, size_of(Live_Slot_Page))
+	budget.block_give(pool, cast([^]u8)page)
 }
 
 // The slot of stream id by a scan, claiming none: what live_slot_find must
@@ -4478,11 +4609,10 @@ server_service_one :: proc(s: ^Server, i: int, now: i64, complete: bool) {
 	// (quic.connection_timer ends it there): the connection stays for the
 	// next pass, which retires it.
 	if live_service_skips(p, transport_now_us()) && !p.transport.idle_expired {
-		// A quiet connection gives back the storage it kept for its next
-		// request (Live_Spares): one serving requests back to back keeps it,
-		// an idle one holds none.
+		// A quiet connection gives back the slot pages and stream buffers it
+		// kept: one serving requests back to back keeps them, an idle one
+		// holds none.
 		if p.quiet {
-			live_spares_free(p)
 			live_slot_pages_settle(p)
 			live_slot_buffers_settle(p)
 		}

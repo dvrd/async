@@ -174,7 +174,11 @@ Server_Config :: struct {
 	// larger than REQUEST_BLOCK_BYTES. Rounded up to whole
 	// REQUEST_BLOCK_BYTES; zero is SERVER_DEFAULT_REQUEST_BYTES (64 KiB);
 	// negative, or past H1_MAX_REQUEST_BYTES (1 GiB), is .Invalid_Config.
-	// It sets http1.request_bytes, which must be left zero.
+	// It sets http1.request_bytes, which must be left zero. With .HTTP3 it
+	// also bounds an HTTP/3 request's record (H3_Record): its copy of the
+	// head and trailers and its answer's fields, whose largest allocation
+	// takes a request.large slot; a request_bytes below what the HTTP/3
+	// field limits need (h3_record_request_bytes) is .Invalid_Config.
 	request_bytes:       int,
 	// How long a connection, of any protocol, takes new requests, as Envoy's
 	// max_connection_duration: past it HTTP/1.1 answers with Connection:
@@ -356,9 +360,11 @@ Server :: struct {
 	// from (memory.odin), reserved and prefaulted at server_begin.
 	_plan:        Server_Memory_Plan,
 	_region:      budget.Region,
-	// The HTTP/1.1 requests' arena blocks, fixed pools on _region, counted
-	// on _gauge.
+	// The arena blocks of HTTP/1.1's requests and HTTP/3's records, fixed
+	// pools on _region, counted on _gauge.
 	_blocks:      Block_Pools,
+	// The HTTP/3 listeners' request blocks, likewise.
+	_h3_requests: H3_Request_Pools,
 	// The HTTP/3 listener's counting allocator. A connection keeps its own.
 	_load:        Load_Source,
 	// The websocket sessions' counting allocator (ws_accept), over allocator.
@@ -560,12 +566,14 @@ server_begin :: proc(
 		return General_Error.Invalid_Config
 	}
 
-	s._plan = server_memory_plan(
-		s._config.memory_limit,
-		workers,
-		settings.request_bytes,
-		settings.protocols,
-	)
+	shape := Server_Memory_Shape {
+		workers        = workers,
+		request_bytes  = settings.request_bytes,
+		h3_block_bytes = h3_request_block_bytes(settings.http3),
+		protocols      = settings.protocols,
+	}
+
+	s._plan = server_memory_plan(s._config.memory_limit, shape)
 
 	if s._plan.shortfall_bytes > 0 {
 		s^ = {}
@@ -652,6 +660,8 @@ server_begin :: proc(
 		h3.handshake_admit = server_h3_handshake_admit
 		h3.handshake_release = server_h3_handshake_release
 		h3.handshake_user = s
+		h3.request_pools = &s._h3_requests
+		h3.record_blocks = &s._blocks
 		if h3.listeners == 0 {
 			h3.listeners = h3_default_listeners(s._runtime)
 		}
@@ -1901,6 +1911,13 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 		result.request_bytes = SERVER_DEFAULT_REQUEST_BYTES
 	}
 
+	// A record whose largest copy found no slot would answer 503 to a
+	// request the HTTP/3 limits admit.
+	if .HTTP3 in result.protocols &&
+	   result.request_bytes < h3_record_request_bytes(result.http3) {
+		return result, false
+	}
+
 	if result.max_handshakes < 0 && result.max_handshakes != SERVER_HANDSHAKES_OFF {
 		return result, false
 	}
@@ -1948,6 +1965,8 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 	if config.http3.handshake_admit != nil { return result, false }
 	if config.http3.handshake_release != nil { return result, false }
 	if config.http3.handshake_user != nil { return result, false }
+	if config.http3.request_pools != nil { return result, false }
+	if config.http3.record_blocks != nil { return result, false }
 
 	if result.websocket {
 		result.http2.enable_connect_protocol = true
@@ -3248,8 +3267,10 @@ server_h3_handler :: proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> 
 	s := cast(^Server)user
 	rec := cast(^Server_Request)request.user
 
+	// The request lives in its record's arena, freed with the record once
+	// the handler is done.
 	if rec == nil {
-		made, allocation := new(Server_Request, s._allocator)
+		made, allocation := new(Server_Request, h3_request_allocator(request))
 
 		if allocation != nil {
 			return .Done
@@ -3269,7 +3290,7 @@ server_h3_handler :: proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> 
 	if result == .Done || (request.closed && l._stopped) {
 		request.user = nil
 		server_answer_release(rec)
-		free(rec, s._allocator)
+		free(rec, h3_request_allocator(request))
 	}
 
 	return result
