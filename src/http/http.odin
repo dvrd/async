@@ -595,6 +595,13 @@ Request :: struct {
 	body:     []u8,
 }
 
+Response :: struct {
+	status:   HTTP_Status,
+	headers:  []Header,
+	trailers: []Header,
+	body:     []u8,
+}
+
 Error :: union #shared_nil {
 	HTTP_Error,
 	mem.Allocator_Error,

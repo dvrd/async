@@ -2677,6 +2677,12 @@ internal	HTTP_Rate_Account.debt	field	time.Duration
 internal	HTTP_Rate_Account.charged	field	time.Duration
 internal	HTTP_Rate_Account.last	field	i64
 internal	HTTP_Rate_Account.waiting	field	bool
+internal	HTTP_Response	alias	http_api.Response
+internal	HTTP_Response	target	struct
+internal	HTTP_Response.status	field	HTTP_Status
+internal	HTTP_Response.headers	field	[]Header
+internal	HTTP_Response.trailers	field	[]Header
+internal	HTTP_Response.body	field	[]u8
 internal	Hpack_Field	alias	hpack_api.Field
 internal	Hpack_Field	target	struct
 internal	Hpack_Field.name	field	string

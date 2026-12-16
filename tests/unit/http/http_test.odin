@@ -281,6 +281,30 @@ request_body_allowed_refuses_get_head_and_trace :: proc(t: ^testing.T) {
 }
 
 @(test)
+response_carries_status_fields_and_body :: proc(t: ^testing.T) {
+	headers := []Header{{"content-type", "text/plain"}}
+	trailers := []Header{{"x-checksum", "abc"}}
+	body := []u8{'o', 'k'}
+	response := Response {
+		status   = .Created,
+		headers  = headers,
+		trailers = trailers,
+		body     = body,
+	}
+
+	testing.expect_value(t, int(response.status), 201)
+	testing.expect(t, raw_data(response.headers) == raw_data(headers) && len(response.headers) == 1)
+	testing.expect(t, raw_data(response.trailers) == raw_data(trailers) && len(response.trailers) == 1)
+	testing.expect(t, raw_data(response.body) == raw_data(body) && len(response.body) == 2)
+
+	unlisted := Response {
+		status = HTTP_Status(299),
+	}
+	testing.expect_value(t, int(unlisted.status), 299)
+	testing.expect(t, unlisted.headers == nil && unlisted.trailers == nil && unlisted.body == nil)
+}
+
+@(test)
 response_body_allowed_keys_on_exact_head :: proc(t: ^testing.T) {
 	testing.expect(t, !response_body_allowed(200, "HEAD"))
 	for method in ([]string{"head", "Head", "GET", "get", "PURGE", ""}) {

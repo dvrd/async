@@ -228,6 +228,7 @@ owned_take_dynamic :: owned_api.take_dynamic
 owned_valid :: owned_api.valid
 
 HTTP_Request :: http_api.Request
+HTTP_Response :: http_api.Response
 HTTP_Header :: http_api.Header
 HTTP_Method :: http_api.Method
 HTTP_URL :: http_api.URL
