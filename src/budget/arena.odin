@@ -489,8 +489,21 @@ arena_guarded_allocator_proc :: proc(
 	arena := guard.arena
 
 	switch mode {
-	case .Query_Features, .Query_Info:
+	case .Query_Info:
 		return arena_allocator_proc(arena, mode, size, alignment, old_memory, old_size, location)
+	case .Query_Features:
+		result, error := arena_allocator_proc(
+			arena,
+			mode,
+			size,
+			alignment,
+			old_memory,
+			old_size,
+			location,
+		)
+		// The arena's, less what the guard refuses.
+		if set := (^mem.Allocator_Mode_Set)(old_memory); set != nil do set^ -= { .Free_All }
+		return result, error
 	case .Free_All:
 		return nil, .Mode_Not_Implemented
 	case .Free:

@@ -395,7 +395,7 @@ an_arena_is_seeded_with_a_block_taken_beforehand :: proc(t: ^testing.T) {
 // The guarded allocator is an arena allocator for every check (an exchange
 // refuses its storage as a chunk). Its guard refuses an allocation and
 // ignores a free when its check is false; free_all is refused always (the
-// arena holds its owner's storage too), and an arena destroyed since
+// arena holds its owner's storage too) and not advertised, and an arena destroyed since
 // refuses every allocation.
 @(test)
 arena_guarded_allocator_is_an_arena_allocator_behind_its_guard :: proc(t: ^testing.T) {
@@ -425,6 +425,9 @@ arena_guarded_allocator_is_an_arena_allocator_behind_its_guard :: proc(t: ^testi
 	testing.expect_value(t, admitted, Admission_Error.Invalid)
 	testing.expect_value(t, mem.free_all(allocator), mem.Allocator_Error.Mode_Not_Implemented)
 	testing.expect(t, arena.first != nil, "free_all left the arena as it was")
+	features := mem.query_features(allocator)
+	testing.expect(t, .Free_All not_in features, "free_all advertised")
+	testing.expect(t, .Alloc in features && .Free in features, "the arena's own modes advertised")
 	allowed = false
 	_, refused := mem.alloc_bytes(100, allocator = allocator)
 	testing.expect_value(t, refused, mem.Allocator_Error.Out_Of_Memory)
