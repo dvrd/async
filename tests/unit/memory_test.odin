@@ -1,6 +1,10 @@
 package async
 
+import "base:sanitizer"
+import "core:mem"
+import "core:sync"
 import "core:testing"
+import "core:thread"
 import "budget"
 import http3 "http/v3"
 
@@ -301,4 +305,47 @@ server_memory_connections_fit_the_connection_share :: proc(t: ^testing.T) {
 	testing.expect_value(t, server_memory_plan(limit, needs).shortfall_bytes, i64(0))
 	needs.connections = fit + 1
 	testing.expect(t, server_memory_plan(limit, needs).shortfall_bytes > 0, "one more is short")
+}
+
+// A released server settles what it kept for its websocket sessions under
+// the keeps' lock, and a session destroyed at the same moment gives its slot
+// back under the same lock: however the two race, the session is counted
+// once, and the keep goes once no session holds a slot. Started together by
+// a barrier, many times.
+@(test)
+server_ws_keep_settles_once_against_a_racing_destroy :: proc(t: ^testing.T) {
+	Race :: struct {
+		pool:    ^budget.Block_Pool,
+		slot:    [^]u8,
+		start:   sync.Barrier,
+	}
+	STRIDE :: 4096
+	for round in 0 ..< 500 {
+		region, error := mem.alloc_bytes(STRIDE, budget.BLOCK_ALIGNMENT)
+		testing.expect_value(t, error, nil)
+		p: Server_Record_Pools
+		p.allocator = context.allocator
+		p.storage = make([]budget.Block_Pool, 1)
+		testing.expect_value(t, budget.sharded_pool_init_shared(&p.sessions, region, STRIDE, p.storage), budget.Allocator_Error.None)
+		p.keep = new(Server_WS_Keep)
+		slot, taken := budget.block_take(&p.storage[0])
+		testing.expect_value(t, taken, nil)
+		keep := server_ws_sessions_keep(&p)
+		race := Race{pool = &keep.sharded.pools[0], slot = slot}
+		sync.barrier_init(&race.start, 2)
+		destroyer := thread.create_and_start_with_poly_data(&race, proc(r: ^Race) {
+			sync.barrier_wait(&r.start)
+			server_ws_slot_give(r.pool, r.slot)
+		})
+		sync.barrier_wait(&race.start)
+		server_ws_keep_settle(keep, {})
+		thread.join(destroyer)
+		thread.destroy(destroyer)
+		sync.mutex_lock(&server_ws_keeps_mu)
+		listed := server_ws_keeps != nil
+		sync.mutex_unlock(&server_ws_keeps_mu)
+		sanitizer.address_unpoison(region)
+		mem.free_bytes(region)
+		if !testing.expectf(t, !listed, "round %d: the keep outlived its last session", round) do return
+	}
 }

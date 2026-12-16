@@ -695,13 +695,45 @@ server_memory_end :: proc(s: ^Server) {
 	}
 
 	// A websocket session kept past the server keeps the region mapped until
-	// the last such session is destroyed (server_ws_keep_give).
-	keep.region = s._region
+	// the last such session is destroyed (server_ws_slot_give).
+	region := s._region
 	s._region = {}
+	server_ws_keep_settle(keep, region)
+}
+
+// Settles what a released server kept for its websocket sessions, region
+// included: with no session held any more, released at once; else counted
+// and listed, under the keeps' lock, which every session's slot give takes,
+// so a session destroyed meanwhile is either counted out already or finds
+// the keep listed (server_ws_slot_give).
+server_ws_keep_settle :: proc(keep: ^Server_WS_Keep, region: Budget_Region) {
 	sync.mutex_lock(&server_ws_keeps_mu)
+	held := budget.sharded_pool_view(&keep.sharded, "").used
+
+	if held == 0 {
+		sync.mutex_unlock(&server_ws_keeps_mu)
+		keep.region = region
+		server_ws_keep_release(keep)
+		return
+	}
+
+	// A handler kept a session past the server (it never called
+	// ws_session_destroy): its slot, and so the region, stay mapped, so the
+	// handler's session does not point into unmapped memory; the count says
+	// how many (server_leaked_ws_sessions).
+	keep.region, keep.left = region, held
 	keep.next = server_ws_keeps
 	server_ws_keeps = keep
+	sync.atomic_add(&server_ws_sessions_leaked, held)
 	sync.mutex_unlock(&server_ws_keeps_mu)
+}
+
+// Releases what a server kept for its websocket sessions: none is held.
+server_ws_keep_release :: proc(keep: ^Server_WS_Keep) {
+	budget.sharded_pool_destroy(&keep.sharded)
+	delete(keep.storage, keep.allocator)
+	budget.region_release(&keep.region)
+	free(keep, keep.allocator)
 }
 
 // Websocket sessions whose handlers never destroyed them before their
@@ -712,9 +744,9 @@ server_ws_sessions_leaked: int
 
 // What a released server keeps for the websocket sessions its handlers
 // still hold: the sessions' pool, its shards' storage and the region their
-// slots are in. left counts the sessions not yet destroyed (atomic); the
-// last one's destroy releases all of it (server_ws_keep_give). Listed in
-// server_ws_keeps, under server_ws_keeps_mu.
+// slots are in. left counts the sessions not yet destroyed; the last one's
+// destroy releases all of it (server_ws_slot_give). Listed in
+// server_ws_keeps; both under server_ws_keeps_mu.
 Server_WS_Keep :: struct {
 	sharded:   budget.Sharded_Pool,
 	storage:   []budget.Block_Pool,
@@ -727,15 +759,14 @@ Server_WS_Keep :: struct {
 server_ws_keeps: ^Server_WS_Keep
 server_ws_keeps_mu: sync.Mutex
 
-// A websocket session gave its slot back to pool after its server was
-// released: the last of the server's kept sessions releases what the server
-// kept for them. Nothing for a pool of a server that still runs.
-server_ws_keep_give :: proc(pool: ^budget.Block_Pool) {
-	if sync.atomic_load(&server_ws_sessions_leaked) == 0 {
-		return
-	}
-
+// Gives a websocket session's slot back to pool, one of the sessions'
+// pool's shards. Under the keeps' lock, with the look for what a released
+// server kept: the last of its kept sessions releases it. A server's
+// release counts its held sessions under the same lock
+// (server_ws_keep_settle), so a destroy that races it is counted once.
+server_ws_slot_give :: proc(pool: ^budget.Block_Pool, slot: [^]u8) {
 	sync.mutex_lock(&server_ws_keeps_mu)
+	budget.block_give(pool, slot)
 	at := &server_ws_keeps
 
 	for at^ != nil && !server_ws_keep_has(at^, pool) {
@@ -744,17 +775,21 @@ server_ws_keep_give :: proc(pool: ^budget.Block_Pool) {
 
 	keep := at^
 
-	if keep == nil || sync.atomic_sub(&keep.left, 1) != 1 {
+	if keep == nil {
+		sync.mutex_unlock(&server_ws_keeps_mu)
+		return
+	}
+
+	keep.left -= 1
+
+	if keep.left > 0 {
 		sync.mutex_unlock(&server_ws_keeps_mu)
 		return
 	}
 
 	at^ = keep.next
 	sync.mutex_unlock(&server_ws_keeps_mu)
-	budget.sharded_pool_destroy(&keep.sharded)
-	delete(keep.storage, keep.allocator)
-	budget.region_release(&keep.region)
-	free(keep, keep.allocator)
+	server_ws_keep_release(keep)
 }
 
 // Whether pool is one of keep's shards.
@@ -786,6 +821,9 @@ Server_Record_Pools :: struct {
 	storage:     []budget.Block_Pool,
 	allocator:   mem.Allocator,
 	counted:     i64,
+	// Taken at init with the sessions' pool, so a release that finds a
+	// session still held allocates nothing (server_ws_sessions_keep).
+	keep:        ^Server_WS_Keep,
 }
 
 server_record_pools_init :: proc(
@@ -808,11 +846,23 @@ server_record_pools_init :: proc(
 	storage, error := make([]budget.Block_Pool, 2 * workers, p.allocator)
 
 	if error != nil {
-		server_record_pools_destroy(s)
+		server_record_pools_unwind(s)
 		return error
 	}
 
 	p.storage = storage
+
+	if plan.specs[SERVER_POOL_WS_SESSION].count > 0 {
+		keep, kept := new(Server_WS_Keep, p.allocator)
+
+		if kept != nil {
+			server_record_pools_unwind(s)
+			return kept
+		}
+
+		p.keep = keep
+	}
+
 	sharded := [2]struct {
 		index: int,
 		pool:  ^budget.Sharded_Pool,
@@ -830,7 +880,7 @@ server_record_pools_init :: proc(
 
 		if initialized := budget.sharded_pool_init(entry.pool, region, planned.stride, shards);
 		   initialized != .None {
-			server_record_pools_destroy(s)
+			server_record_pools_unwind(s)
 			return initialized
 		}
 
@@ -839,6 +889,14 @@ server_record_pools_init :: proc(
 
 	sync.atomic_add(&s._gauge.shards[0].bytes, p.counted)
 	return nil
+}
+
+// Destroys the record pools of a server that failed to begin: no session
+// can be held, so what the sessions' pool would keep goes at once.
+server_record_pools_unwind :: proc(s: ^Server) {
+	if keep := server_record_pools_destroy(s); keep != nil {
+		server_ws_keep_settle(keep, {})
+	}
 }
 
 // Destroys the record pools. No record may be out, and the accept task
@@ -860,38 +918,29 @@ server_record_pools_destroy :: proc(s: ^Server) -> ^Server_WS_Keep {
 	keep: ^Server_WS_Keep
 
 	if p.sessions.pools != nil {
-		leaked := budget.sharded_pool_view(&p.sessions, "").used
-
-		if leaked > 0 {
-			// A handler kept a session past the server (it never called
-			// ws_session_destroy): its slot, and so the region, stay mapped,
-			// so the handler's session does not point into unmapped memory;
-			// the count says how many (server_leaked_ws_sessions). The pool's
-			// overflow, which a late ws_session_destroy gives the slot back
-			// into, moves out of the Server with them, as the server goes.
-			sync.atomic_add(&server_ws_sessions_leaked, leaked)
-			keep = server_ws_sessions_keep(p, leaked)
-		} else {
-			budget.sharded_pool_destroy(&p.sessions)
-		}
+		// Whether a handler still holds a session is settled under the
+		// keeps' lock, with the region in hand (server_ws_keep_settle): the
+		// sessions' pool moves out of the Server for that, as the server goes.
+		keep = server_ws_sessions_keep(p)
+	} else if p.keep != nil {
+		free(p.keep, p.allocator)
 	}
 
 	if keep == nil do delete(p.storage, p.allocator)
+	p.keep = nil
 	sync.atomic_sub(&s._gauge.shards[0].bytes, p.counted)
 	p^ = {}
 	return keep
 }
 
-// Moves the sessions' pool out of the Server into storage of its own, kept
-// with the shards: each shard's overflow then points there, so a session
-// destroyed after the server's release gives its slot back into memory that
-// outlives the Server, never into the released Server.
-server_ws_sessions_keep :: proc(p: ^Server_Record_Pools, leaked: int) -> ^Server_WS_Keep {
-	keep, error := new(Server_WS_Keep, p.allocator)
-	// The leak is the handler's: with no room for the pool's record, the
-	// late destroy would write into the released Server.
-	ensure(error == nil, "async: no room to keep the leaked websocket sessions' pool")
-	keep^ = { sharded = p.sessions, storage = p.storage, allocator = p.allocator, left = leaked }
+// Moves the sessions' pool out of the Server into the record taken for it
+// at init, with the shards: each shard's overflow then points there, so a
+// session destroyed after the server's release gives its slot back into
+// memory that outlives the Server, never into the released Server.
+server_ws_sessions_keep :: proc(p: ^Server_Record_Pools) -> ^Server_WS_Keep {
+	keep := p.keep
+	assert(keep != nil)
+	keep^ = { sharded = p.sessions, storage = p.storage, allocator = p.allocator }
 
 	for &shard in keep.sharded.pools {
 		shard.overflow = &keep.sharded.overflow
