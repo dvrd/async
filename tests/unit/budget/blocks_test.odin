@@ -650,8 +650,12 @@ a_sharded_pools_workers_lend_through_the_overflow :: proc(t: ^testing.T) {
 // hold back home and hand the rest to giver threads, which give it from
 // another thread. Many rounds. A waiter that times out while its shard can
 // reach the blocks it needs (its returned stack, the overflow) would be a
-// lost wake. At the end every block is accounted for: none out, none
-// waiting, spares + overflow = the slots.
+// lost wake. Each round starts with both ways to lose one, whatever the
+// timing (givers that keep up with the owners leave every shard stocked,
+// and no later step need wait): every block out and every owner queued
+// before its blocks are given back, then every block out and given back
+// between the owners' looks and their queueing. At the end every block is
+// accounted for: none out, none waiting, spares + overflow = the slots.
 @(test)
 a_sharded_pool_survives_owners_givers_and_waiters_racing :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -672,7 +676,9 @@ Stress :: struct {
 	pools:    [BLOCK_STRESS_OWNERS]Block_Pool,
 	handoff:  [dynamic]Stress_Block,
 	mu:       sync.Mutex,
+	start:    sync.Barrier,
 	owners:   int,
+	pending:  int,
 	lost:     int,
 	leaves:   int,
 	waits:    int,
@@ -700,6 +706,7 @@ block_stress_round :: proc(t: ^testing.T, round: int) -> bool {
 	defer delete(stress.handoff)
 	assert(sharded_pool_init(&stress.sharded, region, 64, stress.pools[:]) == .None)
 	stress.owners = BLOCK_STRESS_OWNERS
+	sync.barrier_init(&stress.start, BLOCK_STRESS_OWNERS)
 	owners: [BLOCK_STRESS_OWNERS]Stress_Owner
 	threads: [BLOCK_STRESS_OWNERS + BLOCK_STRESS_GIVERS]^thread.Thread
 	for &owner, index in owners {
@@ -730,7 +737,7 @@ block_stress_round :: proc(t: ^testing.T, round: int) -> bool {
 	for &pool in stress.pools do free_blocks += pool.spares
 	testing.expectf(t, stress.sharded.overflow.waiting == 0, "round %d: waiting across shards", round)
 	testing.expectf(t, free_blocks == BLOCK_STRESS_SLOTS, "round %d: %d of %d blocks", round, free_blocks, BLOCK_STRESS_SLOTS)
-	testing.expectf(t, stress.waits > 0, "round %d: no owner ever waited", round)
+	testing.expectf(t, stress.waits >= BLOCK_STRESS_OWNERS, "round %d: %d waits", round, stress.waits)
 	sharded_pool_destroy(&stress.sharded)
 	return free_blocks == BLOCK_STRESS_SLOTS && stress.lost == 0
 }
@@ -743,6 +750,8 @@ block_stress_next :: proc(seed: ^u64) -> u64 {
 
 block_stress_owner :: proc(owner: ^Stress_Owner) {
 	stress := owner.stress
+	block_stress_start(owner, queue_first = true)
+	block_stress_start(owner, queue_first = false)
 	held: [BLOCK_STRESS_HELD][^]u8
 	for step in 0 ..< BLOCK_STRESS_STEPS {
 		need := int(block_stress_next(&owner.seed) % BLOCK_STRESS_HELD) + 1
@@ -758,19 +767,67 @@ block_stress_owner :: proc(owner: ^Stress_Owner) {
 				block_give(owner.pool, held[index])
 				continue
 			}
-			sync.mutex_lock(&stress.mu)
-			append(&stress.handoff, Stress_Block{owner.pool, held[index]})
-			sync.mutex_unlock(&stress.mu)
+			block_stress_hand_off(stress, owner.pool, held[index:][:1])
 		}
 	}
 	sync.atomic_sub(&stress.owners, 1)
+}
+
+// Every owner takes every block its shard reaches, so that once all have,
+// every block is out and nothing is there to find. queue_first: each owner
+// queues, then hands all it took to the givers, whose gives must wake it.
+// Otherwise each hands them off and, once every block is given back,
+// queues: its look once queued must find its own, or it would sleep
+// through them. No owner goes on until every owner is done, so none gives
+// a block that hides another's lost wake.
+block_stress_start :: proc(owner: ^Stress_Owner, queue_first: bool) {
+	stress := owner.stress
+	taken: [BLOCK_STRESS_SLOTS][^]u8
+	count := 0
+	for {
+		block, error := block_take(owner.pool)
+		if error != nil do break
+		taken[count] = block
+		count += 1
+	}
+	sync.barrier_wait(&stress.start)
+	if queue_first {
+		queued := block_pool_wait(owner.pool, &owner.waiter, 1)
+		assert(queued, "a block was there while every block was out")
+		sync.atomic_add(&stress.waits, 1)
+		sync.barrier_wait(&stress.start)
+		block_stress_hand_off(stress, owner.pool, taken[:count])
+		block_stress_sleep(owner, 1)
+	} else {
+		block_stress_hand_off(stress, owner.pool, taken[:count])
+		sync.barrier_wait(&stress.start)
+		for sync.atomic_load(&stress.pending) > 0 do thread.yield()
+		if block_pool_wait(owner.pool, &owner.waiter, 1) {
+			sync.atomic_add(&stress.lost, 1)
+		}
+	}
+	block_pool_wait_end(owner.pool, &owner.waiter)
+	sync.barrier_wait(&stress.start)
+}
+
+// Blocks to the givers, which give them back from their own thread.
+block_stress_hand_off :: proc(stress: ^Stress, pool: ^Block_Pool, blocks: [][^]u8) {
+	sync.atomic_add(&stress.pending, len(blocks))
+	sync.mutex_lock(&stress.mu)
+	for block in blocks do append(&stress.handoff, Stress_Block{pool, block})
+	sync.mutex_unlock(&stress.mu)
 }
 
 // need blocks ready, waiting for them as a taker does; false when the owner
 // gave up its wait (on purpose, now and then, to leave a queue midway).
 block_stress_take :: proc(owner: ^Stress_Owner, need: int) -> bool {
 	stress := owner.stress
-	defer block_pool_wait_end(owner.pool, &owner.waiter)
+	defer {
+		block_pool_wait_end(owner.pool, &owner.waiter)
+		// A wake that came after the blocks were found is spent: take it
+		// back so the next wait starts clean.
+		for sync.sema_wait_with_timeout(&owner.woken, 0) {}
+	}
 	for attempt := 0; ; attempt += 1 {
 		if block_pool_ready(owner.pool, need) do return true
 		if !block_pool_wait(owner.pool, &owner.waiter, need) do continue
@@ -779,19 +836,25 @@ block_stress_take :: proc(owner: ^Stress_Owner, need: int) -> bool {
 			sync.atomic_add(&stress.leaves, 1)
 			return false
 		}
-		if sync.sema_wait_with_timeout(&owner.woken, 2 * time.Second) do continue
-		// Not woken: a lost wake if the blocks are within reach now and no
-		// wake comes for them within a while.
-		reachable := sync.atomic_load(&owner.pool.returned) != nil
-		reachable ||= sync.atomic_load(&stress.sharded.overflow.spares) >= need
-		if reachable && !sync.sema_wait_with_timeout(&owner.woken, time.Second) {
-			sync.atomic_add(&stress.lost, 1)
-		}
-		_ = block_pool_unwait(owner.pool, &owner.waiter)
-		// A wake may have landed meanwhile; take it back so the next wait
-		// starts clean.
-		for sync.sema_wait_with_timeout(&owner.woken, 0) {}
+		block_stress_sleep(owner, need)
 	}
+}
+
+// Sleeps on a queued wait for need blocks. Not woken: a lost wake if the
+// blocks are within reach now and no wake comes for them within a while;
+// the waiter then leaves the queue, its ticket kept.
+block_stress_sleep :: proc(owner: ^Stress_Owner, need: int) {
+	stress := owner.stress
+	if sync.sema_wait_with_timeout(&owner.woken, 2 * time.Second) do return
+	reachable := sync.atomic_load(&owner.pool.returned) != nil
+	reachable ||= sync.atomic_load(&stress.sharded.overflow.spares) >= need
+	if reachable && !sync.sema_wait_with_timeout(&owner.woken, time.Second) {
+		sync.atomic_add(&stress.lost, 1)
+	}
+	_ = block_pool_unwait(owner.pool, &owner.waiter)
+	// A wake may have landed meanwhile; take it back so the next wait
+	// starts clean.
+	for sync.sema_wait_with_timeout(&owner.woken, 0) {}
 }
 
 block_stress_giver :: proc(stress: ^Stress) {
@@ -806,6 +869,7 @@ block_stress_giver :: proc(stress: ^Stress) {
 		sync.mutex_unlock(&stress.mu)
 		if found {
 			block_give(item.pool, item.block)
+			sync.atomic_sub(&stress.pending, 1)
 			continue
 		}
 		if sync.atomic_load(&stress.owners) == 0 {
