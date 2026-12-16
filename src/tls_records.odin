@@ -113,9 +113,10 @@ TLS_Record_Source :: struct {
 	// (nanoseconds); zero while it does not wait. Written by the
 	// connection's task, read by others (the server's tend). Atomic.
 	wait_since: i64,
-	// Called on the connection's task when a wait for a unit begins: the
-	// server looks for a unit to free (server_records_tend).
-	wait_begun:      proc(user: rawptr),
+	// Called on the connection's task each time it is left waiting for a
+	// unit, begins saying whether the wait began then: the server looks for
+	// a unit to free (server_records_tend).
+	wait_begun:      proc(user: rawptr, begins: bool),
 	wait_begun_user: rawptr,
 	// The unit goes back at tls_record_source_settle, not as its last record
 	// comes home: the server's connections settle as each resume ends, so a
@@ -255,10 +256,8 @@ tls_record_wait :: proc(user: rawptr, size, count: int) -> TLS_Record_Wait {
 		return .Retry
 	}
 
-	if begins {
-		sync.atomic_store(&source.wait_since, i64(rt.clock_tick()._nsec))
-		if source.wait_begun != nil do source.wait_begun(source.wait_begun_user)
-	}
+	if begins do sync.atomic_store(&source.wait_since, i64(rt.clock_tick()._nsec))
+	if source.wait_begun != nil do source.wait_begun(source.wait_begun_user, begins)
 
 	return .Waiting
 }

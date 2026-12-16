@@ -3134,7 +3134,7 @@ internal	TLS_Record_Source.runtime	field	^Runtime
 internal	TLS_Record_Source.task	field	^Task
 internal	TLS_Record_Source.ungauged	field	int
 internal	TLS_Record_Source.wait_since	field	i64
-internal	TLS_Record_Source.wait_begun	field	proc(user: rawptr)
+internal	TLS_Record_Source.wait_begun	field	proc(user: rawptr, begins: bool)
 internal	TLS_Record_Source.wait_begun_user	field	rawptr
 internal	TLS_Record_Source.settles	field	bool
 internal	TLS_Record_Wait	alias	tls_api.Server_Async_Record_Wait
@@ -4367,7 +4367,7 @@ internal	server_memory_required	proc	proc(needs: Server_Memory_Shape) -> i64
 internal	server_memory_shape	proc	proc(settings: Server_Config, workers: int) -> Server_Memory_Shape
 internal	server_record_pools_destroy	proc	proc(s: ^Server)
 internal	server_record_pools_init	proc	proc(s: ^Server, plan: Budget_Memory_Plan, workers: int) -> budget.Error
-internal	server_record_wait_begun	proc	proc(user: rawptr)
+internal	server_record_wait_begun	proc	proc(user: rawptr, begins: bool)
 internal	server_records_tend	proc	proc(s: ^Server)
 internal	server_release	proc	proc(s: ^Server)
 internal	server_request_bytes	proc	proc(request_bytes: int) -> int

@@ -2445,13 +2445,15 @@ server_h3_handshake_release :: proc(user: rawptr) {
 	}
 }
 
-// A connection began to wait for a unit of TLS records: counted, and the
-// accept task wakes to look for a unit to free (server_records_tend). On the
-// connection's task.
-server_record_wait_begun :: proc(user: rawptr) {
+// A connection is left waiting for a unit of TLS records: the accept task
+// wakes to look for a unit to free (server_records_tend), on every wait, so
+// a wait that goes on after a wake keeps it tending; one that begins is
+// counted. On the connection's task.
+server_record_wait_begun :: proc(user: rawptr, begins: bool) {
 	conn := cast(^Server_Connection)user
 	s := conn.server
-	sync.atomic_add(&s._record_waits, 1)
+
+	if begins do sync.atomic_add(&s._record_waits, 1)
 	_ = signal_wake(conn.signal)
 }
 
@@ -2475,6 +2477,11 @@ server_records_tend :: proc(s: ^Server) {
 	}
 
 	waiting := sync.atomic_load(&s._records.records.overflow.waiting)
+
+	// Woken waiters wait as well, until they took their unit or queue again.
+	for &pool in s._records.records.pools {
+		if sync.atomic_load(&pool.first_woken) != max(u64) do waiting += 1
+	}
 
 	if waiting == 0 {
 		return
