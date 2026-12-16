@@ -1190,12 +1190,17 @@ pool_uploader_run :: proc(data: rawptr) {
 }
 
 // Runs uploaders against a server whose record units are all held and
-// kept so: once they started, attackers_per_unit times the units of peers
-// that pin a unit with a partial record and never move, so those past the
-// units wait and each cut one's unit goes to another. The uploaders' port
-// and roots are filled in; each is ended when this returns, and the server
-// counted evictions.
-pool_pressure_run :: proc(t: ^testing.T, uploaders: []^Pool_Uploader, attackers_per_unit: int) {
+// kept so: once they started, a wave every second of attackers_per_unit
+// times the units of peers that pin a unit with a partial record and never
+// move, so those past the units queue, up to the shed line, and each cut
+// one's unit goes to another. The uploaders' port and roots are filled in;
+// each is ended when this returns, and the server counted evictions.
+pool_pressure_run :: proc(
+	t: ^testing.T,
+	uploaders: []^Pool_Uploader,
+	attackers_per_unit: int,
+	waves := 1,
+) {
 	credentials: Pool_Credentials
 	if !pool_credentials_load(t, &credentials) {
 		return
@@ -1229,7 +1234,6 @@ pool_pressure_run :: proc(t: ^testing.T, uploaders: []^Pool_Uploader, attackers_
 		memory_limit        = server_memory_required(shape),
 		max_connections     = 96,
 		record_wait_timeout = 5 * time.Minute,
-		record_wait_shed    = 64,
 		http1               = {head_timeout = time.Minute, idle_timeout = time.Minute, body_timeout = time.Minute, min_transfer_rate = 1},
 	}
 	if !pool_server_start(t, &r, run) {
@@ -1245,11 +1249,13 @@ pool_pressure_run :: proc(t: ^testing.T, uploaders: []^Pool_Uploader, attackers_
 		threads[i] = thread.create_and_start_with_data(u, pool_uploader_run)
 	}
 	time.sleep(500 * time.Millisecond)
-	attackers := make([]Pool_Attack_Client, attackers_per_unit * units)
+	wave := attackers_per_unit * units
+	attackers := make([]Pool_Attack_Client, wave * waves)
 	defer delete(attackers)
 	attack_threads := make([]^thread.Thread, len(attackers))
 	defer delete(attack_threads)
 	for i in 0 ..< len(attackers) {
+		if i > 0 && i % wave == 0 do time.sleep(time.Second)
 		attackers[i] = {port = run.port, roots = &credentials.roots, attacker = true}
 		attack_threads[i] = thread.create_and_start_with_data(&attackers[i], pool_attack_client_run)
 	}
@@ -1281,7 +1287,7 @@ pool_tls_record_eviction_spares_a_slow_transfer_above_the_floor :: proc(t: ^test
 	steady := Pool_Uploader{chunk = 100, gap = 50 * time.Millisecond, body = 8 * 1024}
 	dribbler := Pool_Uploader{chunk = 1, gap = 200 * time.Millisecond, body = 8 * 1024}
 	uploaders := [2]^Pool_Uploader{&steady, &dribbler}
-	pool_pressure_run(t, uploaders[:], 8)
+	pool_pressure_run(t, uploaders[:], 4, waves = 4)
 	testing.expect(t, dribbler.cut && !dribbler.served, "the dribbler below the floor kept its unit")
 	testing.expect(t, steady.served, "the steady uploader above the floor was cut")
 }
@@ -1294,7 +1300,7 @@ pool_tls_record_eviction_counts_a_large_record_as_it_comes :: proc(t: ^testing.T
 	testing.set_fail_timeout(t, 240 * time.Second)
 	large := Pool_Uploader{chunk = 100, gap = 50 * time.Millisecond, body = 20 * 1024, piece = 16384}
 	uploaders := [1]^Pool_Uploader{&large}
-	pool_pressure_run(t, uploaders[:], 8)
+	pool_pressure_run(t, uploaders[:], 4, waves = 8)
 	testing.expect(t, large.served && !large.cut, "the large-record uploader was cut")
 }
 

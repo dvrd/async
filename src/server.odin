@@ -182,10 +182,17 @@ Server_Config :: struct {
 	// is SERVER_DEFAULT_RECORD_WAIT_TIMEOUT; negative is .Invalid_Config.
 	record_wait_timeout: time.Duration,
 	// The octets a second a TLS connection must move, in record octets
-	// both ways, while it holds a unit of records waiting on its peer: when
-	// others wait for a unit, only a holder below it is cut to free one
+	// both ways (a record still arriving counted as it comes), while it
+	// holds a unit of records waiting on its peer: when others wait for a
+	// unit, only a holder below the floor is cut to free one
 	// (server_records_tend), the least progress first, so a slow but steady
-	// transfer keeps its unit and a peer that dribbles loses it. Zero is
+	// transfer keeps its unit and a peer that dribbles loses it. The floor
+	// rises with contention: this rate times one plus the queued waiters per
+	// unit, the queue counted up to record_wait_shed times the units, so at
+	// most three times this rate at the default shed line. A transfer above
+	// that is never cut. The residual cost: peers that each move just above
+	// the floor, about 1.5 KB/s at the defaults, hold every unit, one peer a
+	// unit, as long as they keep it up. Zero is
 	// SERVER_DEFAULT_RECORD_MIN_RATE; negative is .Invalid_Config.
 	record_min_rate:     int,
 	// How many connections may queue for a unit of TLS records, as a multiple
@@ -2567,6 +2574,17 @@ server_record_wait_shed :: proc(waiter: ^budget.Block_Waiter) {
 	_ = cancel(source.runtime, source.task)
 }
 
+// The octets a second a holder of a unit must move on its peer to keep it
+// while waiting connections number waiting: record_min_rate times one plus
+// the queued waiters per unit, the queue counted up to record_wait_shed
+// times the units. The attacker who makes the pressure pays for it.
+server_record_evict_floor :: proc(s: ^Server, waiting: int) -> f64 {
+	units := max(s._records.records.count / TLS_UNIT_RECORDS, 1)
+	queued := min(waiting, s._config.record_wait_shed * units)
+
+	return f64(s._config.record_min_rate) * (1 + f64(queued) / f64(units))
+}
+
 // While connections wait for a unit of TLS records (plan 148, 4.4), frees
 // units for them and bounds their waits; on the accept task, again every
 // SERVER_RECORD_TEND until none waits.
@@ -2615,7 +2633,7 @@ server_records_tend :: proc(s: ^Server) {
 	now := i64(tick._nsec)
 	quiet := i64(SERVER_RECORD_EVICT_QUIET)
 	limit := i64(s._config.record_wait_timeout)
-	rate := f64(s._config.record_min_rate)
+	rate := server_record_evict_floor(s, waiting)
 	victims: [SERVER_RECORD_EVICT_BATCH]^Server_Connection
 	least: [SERVER_RECORD_EVICT_BATCH]f64
 	found := 0

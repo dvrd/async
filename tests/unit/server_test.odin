@@ -1117,3 +1117,24 @@ server_record_wait_admit_sheds_the_newest_new_waiter :: proc(t: ^testing.T) {
 	testing.expect(t, !cancelled(&tasks[0]), "the older new waiter cut")
 	testing.expect_value(t, s._record_wait_sheds, 2)
 }
+
+// The eviction floor rises with contention: record_min_rate times one plus
+// the queued waiters per unit, the queue counted up to record_wait_shed
+// times the units, so three times the rate at most with the default shed
+// line, however long the queue. A holder at 1 KB/s keeps its unit with no
+// queue and loses it with twice the units queued; one at 2 KB/s never does.
+@(test)
+server_record_evict_floor_rises_with_contention :: proc(t: ^testing.T) {
+	s := new(Server)
+	defer free(s)
+	s._config.record_min_rate = 500
+	s._config.record_wait_shed = SERVER_RECORD_WAIT_SHED
+	s._records.records.count = 10 * TLS_UNIT_RECORDS
+	testing.expect_value(t, server_record_evict_floor(s, 0), 500.0)
+	testing.expect_value(t, server_record_evict_floor(s, 10), 1000.0)
+	testing.expect_value(t, server_record_evict_floor(s, 20), 1500.0)
+	testing.expect_value(t, server_record_evict_floor(s, 1000), 1500.0)
+	testing.expect(t, 1024 > server_record_evict_floor(s, 0), "1 KB/s cut with no queue")
+	testing.expect(t, 1024 < server_record_evict_floor(s, 20), "1 KB/s kept with the queue at the line")
+	testing.expect(t, 2048 > server_record_evict_floor(s, 1000), "2 KB/s cut under any queue")
+}

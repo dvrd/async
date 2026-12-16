@@ -4395,6 +4395,7 @@ internal	server_memory_plan_counts	proc	proc(limit: i64, needs: Server_Memory_Sh
 internal	server_memory_plan_enough	proc	proc(plan: Server_Memory_Plan, needs: Server_Memory_Shape) -> bool
 internal	server_memory_required	proc	proc(needs: Server_Memory_Shape) -> i64
 internal	server_memory_shape	proc	proc(settings: Server_Config, workers: int) -> Server_Memory_Shape
+internal	server_record_evict_floor	proc	proc(s: ^Server, waiting: int) -> f64
 internal	server_record_pools_destroy	proc	proc(s: ^Server) -> ^Server_WS_Keep
 internal	server_record_pools_init	proc	proc(s: ^Server, plan: Budget_Memory_Plan, workers: int) -> budget.Error
 internal	server_record_pools_unwind	proc	proc(s: ^Server)
