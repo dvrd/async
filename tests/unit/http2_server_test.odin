@@ -3879,6 +3879,52 @@ h2_server_release_does_not_remember_a_closed_stream_again :: proc(t: ^testing.T)
 	testing.expect_value(t, d.reap_count, 0)
 }
 
+// A request id names its slot and its stream: once the request is released
+// and another takes the slot, the old id finds nothing (.Not_Initialized
+// from the handler API), so a stale id never acts on the later request. An
+// id whose slot lies outside the requests, or that names no stream, finds
+// nothing either.
+@(test)
+h2_server_request_refuses_a_stale_id :: proc(t: ^testing.T) {
+	_, error, flag := run_on_task(t, proc(p: ^Wait_Probe) {
+		s := new(H2_Server)
+		defer h2_test_server_free(s, context.allocator)
+		s._self = s
+		s._driver.task = &p.task
+		s._driver.allocator = context.allocator
+		slots: [2]^H2_Server_Stream
+		s._requests = slots[:]
+		a := new(H2_Server_Stream)
+		a.server = s
+		a.handle = {owner_id = 1, slot = 0, generation = 1, stream_id = 1}
+		a.request.id = {_handle = a.handle, _slot = 0}
+		s._requests[0] = a
+		s._high = 1
+		old := a.request.id
+		found := h2_server_request(s, old) == a
+
+		h2_server_release(s, a)
+		b := new(H2_Server_Stream)
+		defer free(b)
+		b.server = s
+		b.handle = {owner_id = 1, slot = 0, generation = 2, stream_id = 3}
+		b.request.id = {_handle = b.handle, _slot = 0}
+		s._requests[0] = b
+		s._high = 1
+
+		stale := h2_server_request(s, old) == nil
+		_, p.error = h2_server_stream(s, old)
+		current := h2_server_request(s, b.request.id) == b
+		outside := h2_server_request(s, {_handle = b.handle, _slot = 2}) == nil
+		negative := h2_server_request(s, {_handle = b.handle, _slot = -1}) == nil
+		no_stream := h2_server_request(s, {_slot = 0}) == nil
+		p.flag = found && stale && current && outside && negative && no_stream
+		s._requests[0] = nil
+	})
+	testing.expect_value(t, error, .Not_Initialized)
+	testing.expect(t, flag, "only the request the id names is found")
+}
+
 // A stream the reap list cannot take when its request closes (the list at
 // reap_max) is not taken as remembered: the request's release tries again,
 // so the stream is still reaped.

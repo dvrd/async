@@ -5930,10 +5930,16 @@ h2_server_ready_check :: proc(s: ^H2_Server) {
 		}
 
 		assert(st.request.id._slot == slot || st.request.id == {}, "a request's id names its slot")
-		// A remembered stream may be reaped while its handler holds the
-		// request, and its engine slot given to another stream.
-		if st.handle.stream_id != 0 && !st.remembered {
-			assert(h2_server_find(s, st.handle) == st, "a request is found by its stream")
+		// The engine slot holds the request, or, once its stream was
+		// remembered and reaped while its handler holds the request, another
+		// stream's request.
+		if st.handle.stream_id != 0 && int(st.handle.slot) < len(s._by_slot) {
+			entry := s._by_slot[st.handle.slot]
+
+			if entry != st {
+				assert(st.remembered, "a request is found by its stream")
+				assert(entry == nil || entry.handle != st.handle, "a slot holds one stream")
+			}
 		}
 	}
 
