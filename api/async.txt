@@ -1203,7 +1203,8 @@ internal	Budget_Block_Pool.wait_mu	field	sync.Mutex
 internal	Budget_Block_Pool.waiter	field	^Block_Waiter
 internal	Budget_Block_Pool.waiting	field	int
 internal	Budget_Block_Pool.first_ticket	field	u64
-internal	Budget_Block_Pool.claims	field	int
+internal	Budget_Block_Pool.woken	field	^Block_Waiter
+internal	Budget_Block_Pool.first_woken	field	u64
 internal	Budget_Block_Pool.tickets	field	u64
 internal	Budget_Block_Pool.held	field	map[uintptr]bool
 internal	Budget_Block_Pool.held_mu	field	sync.Mutex
@@ -1225,6 +1226,7 @@ internal	Budget_Block_Waiter.wake	field	proc(user: rawptr) -> bool
 internal	Budget_Block_Waiter.user	field	rawptr
 internal	Budget_Block_Waiter.ticket	field	u64
 internal	Budget_Block_Waiter.queued	field	bool
+internal	Budget_Block_Waiter.woken	field	bool
 internal	Budget_Cost	alias	budget.Cost
 internal	Budget_Cost	target	struct
 internal	Budget_Cost.bytes	field	u64
@@ -3134,6 +3136,7 @@ internal	TLS_Record_Source.ungauged	field	int
 internal	TLS_Record_Source.wait_since	field	i64
 internal	TLS_Record_Source.wait_begun	field	proc(user: rawptr)
 internal	TLS_Record_Source.wait_begun_user	field	rawptr
+internal	TLS_Record_Source.settles	field	bool
 internal	TLS_Record_Wait	alias	tls_api.Server_Async_Record_Wait
 internal	TLS_Record_Wait	target	enum u8
 internal	TLS_Record_Wait.Refused	member	-
@@ -4473,6 +4476,7 @@ internal	tls_record_shelve	proc	proc(source: ^TLS_Record_Source, buffer: [^]u8, 
 internal	tls_record_source	proc	proc(records: TLS_Records) -> ^TLS_Record_Source
 internal	tls_record_source_end	proc	proc(source: ^TLS_Record_Source)
 internal	tls_record_source_init	proc	proc(source: ^TLS_Record_Source, pool: ^TLS_Record_Pool, allocator: mem.Allocator) -> tls_api.Server_Async_Records
+internal	tls_record_source_settle	proc	proc(source: ^TLS_Record_Source)
 internal	tls_record_source_waits	proc	proc(source: ^TLS_Record_Source, records: ^tls_api.Server_Async_Records, runtime: ^Runtime, task: ^Task, control: []u8)
 internal	tls_record_source_wake	proc	proc(user: rawptr) -> bool
 internal	tls_record_stand	proc	proc(records: TLS_Records, bytes: int) -> bool

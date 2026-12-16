@@ -2913,10 +2913,12 @@ server_connection_unparked :: proc(conn: ^Server_Connection) {
 	sync.atomic_store(&conn.unit_parked_at, 0)
 }
 
-// The connection's resume returned result: holding its unit of records and
-// waiting, it parks with them from now; holding none, its unit's park time
-// starts over.
+// The connection's resume returned result: its unit goes back if every
+// record of it is home; holding it still and waiting, it parks with it from
+// now; holding none, its unit's park time starts over.
 server_connection_parked :: proc(conn: ^Server_Connection, result: Resume_Result) {
+	tls_record_source_settle(&conn._records)
+
 	if !conn._records.unit_held {
 		sync.atomic_store(&conn.unit_parked_for, 0)
 		return
@@ -2960,6 +2962,7 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 					)
 					conn._records.wait_begun = server_record_wait_begun
 					conn._records.wait_begun_user = conn
+					conn._records.settles = true
 				}
 
 				if error := accept_tls_begin_records(

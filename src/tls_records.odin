@@ -117,6 +117,12 @@ TLS_Record_Source :: struct {
 	// server looks for a unit to free (server_records_tend).
 	wait_begun:      proc(user: rawptr),
 	wait_begun_user: rawptr,
+	// The unit goes back at tls_record_source_settle, not as its last record
+	// comes home: the server's connections settle as each resume ends, so a
+	// unit taken after a wait serves the whole resume (a read that finds
+	// nothing and gives its record back does not hand the unit on before the
+	// write the connection waited for).
+	settles:         bool,
 }
 
 // Carves the pools: records and batches are the region's tls.record and
@@ -140,7 +146,9 @@ tls_record_pool_init :: proc(
 	}
 
 	storage := make([]budget.Block_Pool, 2 * workers, allocator) or_return
-	initialized := budget.sharded_pool_init(
+	// A unit's records are taken at once: with worker caches, a unit coming
+	// back could split between them and leave a waiter of each short.
+	initialized := budget.sharded_pool_init_shared(
 		&pool.records,
 		records,
 		TLS_RECORD_STRIDE,
@@ -243,7 +251,7 @@ tls_record_wait :: proc(user: rawptr, size, count: int) -> TLS_Record_Wait {
 	source.wait_pool = pool
 	source.waiter.wake, source.waiter.user = tls_record_source_wake, source
 
-	if !budget.block_pool_wait(pool, &source.waiter, TLS_UNIT_RECORDS) {
+	if !budget.block_pool_wait(pool, &source.waiter, TLS_UNIT_RECORDS, ordered = true) {
 		return .Retry
 	}
 
@@ -462,7 +470,15 @@ tls_record_shelve :: proc(source: ^TLS_Record_Source, buffer: [^]u8, size: int) 
 	source.unit[source.unit_home] = buffer
 	source.unit_home += 1
 
-	if source.unit_home == TLS_UNIT_RECORDS {
+	if source.unit_home == TLS_UNIT_RECORDS && !source.settles {
+		tls_record_unit_give(source)
+	}
+}
+
+// Gives the unit back if every record of it is home: for a source that
+// settles (TLS_Record_Source.settles), as the connection's resume ends.
+tls_record_source_settle :: proc(source: ^TLS_Record_Source) {
+	if source.unit_held && source.unit_home == TLS_UNIT_RECORDS {
 		tls_record_unit_give(source)
 	}
 }
