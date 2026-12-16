@@ -1125,8 +1125,9 @@ take_ack :: proc(
 	}
 
 	peer_delay := ack_sample_delay(c, space, parsed^)
-	// The packets this ACK shows lost.
-	lost: [K_MAX_PACKETS_PER_SPACE]u64
+	// The packets this ACK shows lost: only lost[:lost_n] is read, written
+	// first by recovery_acknowledge_ranges.
+	lost: [K_MAX_PACKETS_PER_SPACE]u64 = ---
 	lost_n := 0
 
 	if parsed.ack_n > 0 {

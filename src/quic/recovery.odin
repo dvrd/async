@@ -557,7 +557,8 @@ detect_lost :: proc(
 		}
 	}
 
-	copies: [K_MAX_PACKETS_PER_SPACE]Recovery_Packet
+	// Left unset: only copies[:count] is read, each entry written first.
+	copies: [K_MAX_PACKETS_PER_SPACE]Recovery_Packet = ---
 	for i in 0 ..< count {
 		copies[i] = retire_held(m, space, int(lost[i]))
 		if lost_out != nil {
@@ -679,8 +680,10 @@ recovery_acknowledge_ranges :: proc(
 	}
 
 	// Found lowest number first, so acked is in number order, then retired.
-	acked: [K_MAX_PACKETS_PER_SPACE]Recovery_Packet
-	slots: [K_MAX_PACKETS_PER_SPACE]u8
+	// Left unset (5.7 KB a received ACK): only acked[:acked_n] and
+	// slots[:acked_n] are read, each entry written first.
+	acked: [K_MAX_PACKETS_PER_SPACE]Recovery_Packet = ---
+	slots: [K_MAX_PACKETS_PER_SPACE]u8 = ---
 	acked_n := 0
 	walk := packet_walk_start(si, ranges)
 
@@ -762,7 +765,8 @@ recovery_acknowledge_ranges :: proc(
 // then the packets below the largest acknowledged are walked in number
 // order: a step per acknowledged packet and per packet held below the largest.
 note_acked_after :: proc(m: ^Recovery, space: int, acked: []Recovery_Packet) {
-	earliest: [K_MAX_PACKETS_PER_SPACE]i64
+	// Left unset: earliest[:n] is written below, from the top, before any read.
+	earliest: [K_MAX_PACKETS_PER_SPACE]i64 = ---
 	n := len(acked)
 	assert(n > 0 && n <= len(earliest))
 	earliest[n - 1] = acked[n - 1].sent_at
