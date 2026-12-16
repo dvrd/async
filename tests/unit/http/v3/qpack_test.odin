@@ -1644,3 +1644,285 @@ qpack_sensitive_names_whatever_their_case :: proc(t: ^testing.T) {
 		testing.expectf(t, !qpack_sensitive(name), "%q", name)
 	}
 }
+
+// The cost of a section's static fields: their strings are borrowed from the
+// static table, never copied into storage. Storage is still charged their
+// octets, so it bounds a section as before: one octet short of every name
+// and value is too small. Before, each static string was copied.
+@(test)
+qpack_static_fields_are_borrowed_and_charged :: proc(t: ^testing.T) {
+	enc: Encoder
+	dec: Decoder
+	ee, de: [8]Entry
+	es, ds: [512]u8
+	er: [4]Section_Ref
+	db: [4]Blocked_Stream
+	testing.expect(t, qpack_open(&enc, &dec, ee[:], es[:], er[:], de[:], ds[:], db[:], 0, 0) == nil)
+	// :method GET (17), :path / (1), then :authority (0) with the literal
+	// value a.b.
+	block := []u8{0x00, 0x00, 0xd1, 0xc1, 0x50, 0x03, 'a', '.', 'b'}
+	fields: [4]Field
+	storage: [64]u8
+	count, stored, consumed, _, decoded, _ := block_decode(&dec, 0, block, fields[:], storage[:], true)
+	testing.expect_value(t, decoded, nil)
+	testing.expect_value(t, count, 3)
+	testing.expect_value(t, consumed, len(block))
+	testing.expect_value(t, stored, len(":methodGET:path/:authoritya.b"))
+	testing.expect(t, raw_data(fields[0].name) == raw_data(STATIC_TABLE[17].name))
+	testing.expect(t, raw_data(fields[0].value) == raw_data(STATIC_TABLE[17].value))
+	testing.expect(t, raw_data(fields[1].value) == raw_data(STATIC_TABLE[1].value))
+	testing.expect(t, raw_data(fields[2].name) == raw_data(STATIC_TABLE[0].name))
+	testing.expect_value(t, fields[2].value, "a.b")
+	testing.expect(t, raw_data(fields[2].value) == &storage[stored - 3], "a literal is decoded into storage")
+	nothing: [64]u8
+	testing.expect(t, mem.compare(storage[:stored - 3], nothing[:stored - 3]) == 0, "no static string copied")
+
+	_, _, _, _, decoded, _ = block_decode(&dec, 0, block, fields[:], storage[:stored - 1], true)
+	testing.expect_value(t, decoded, Error(.Destination_Undersized))
+	_, _, _, _, decoded, _ = block_decode(&dec, 0, block, fields[:2], storage[:], true)
+	testing.expect_value(t, decoded, Error(.Destination_Undersized))
+}
+
+// Each static entry's token is hpack.field_token of its name, so a field
+// line that indexes the static table is classified without a lookup.
+@(test)
+qpack_static_tokens_are_the_hpack_tokens_of_their_names :: proc(t: ^testing.T) {
+	for entry, i in STATIC_TABLE {
+		testing.expectf(t, STATIC_TOKENS[i] == hpack.field_token(entry.name), "token of %d", i)
+	}
+}
+
+// A decoder table checks an entry once, as it is inserted, and every field
+// line that references it carries what was found: its token, and whether
+// its name and value are valid. An entry with a bad value makes each
+// section that references it malformed.
+@(test)
+qpack_dynamic_entries_carry_their_facts :: proc(t: ^testing.T) {
+	enc: Encoder
+	dec: Decoder
+	ee, de: [8]Entry
+	es, ds: [512]u8
+	er: [4]Section_Ref
+	db: [4]Blocked_Stream
+	testing.expect(t, qpack_open(&enc, &dec, ee[:], es[:], er[:], de[:], ds[:], db[:], 220, 1) == nil)
+	scratch: [128]u8
+	wire: [64]u8
+	n, encoded := encoder_set_capacity(&enc, wire[:], 220)
+	testing.expect(t, encoded == nil)
+	testing.expect(t, qpack_feed(&dec.table, wire[:n], scratch[:], dec.limits) == nil)
+	for pair in ([][2]string{{"content-length", "5"}, {"x-bad", "a\x01b"}}) {
+		n, encoded = encoder_insert(&enc, wire[:], scratch[:], pair[0], pair[1])
+		testing.expect(t, encoded == nil)
+		testing.expect(t, qpack_feed(&dec.table, wire[:n], scratch[:], dec.limits) == nil)
+	}
+	_, _, facts, ok := table_entry(&dec.table, 0)
+	testing.expect(t, ok && facts == {token = 28, name_valid = true, value_valid = true})
+	_, _, facts, ok = table_entry(&dec.table, 1)
+	testing.expect(t, ok && facts == {token = hpack.FIELD_TOKEN_NONE, name_valid = true, value_valid = false})
+	_, _, facts, _ = table_entry(&enc.table, 0)
+	testing.expect(t, facts == {}, "an encoder's table checks nothing")
+
+	// RIC 2, Base 2: :method GET, :scheme https, :path /, :authority a,
+	// then dynamic relative 1 (content-length: 5).
+	good := []u8{0x03, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 0x01, 'a', 0x81}
+	fields: [8]Field
+	tokens: [8]u8
+	storage: [64]u8
+	section, decoded, _ := section_decode(&dec, 0, good, fields[:], tokens[:], storage[:], true)
+	testing.expect_value(t, decoded, nil)
+	testing.expect(t, section.count == 5 && section.well_formed)
+	testing.expect_value(t, tokens[4], 28)
+	testing.expect_value(t, fields[4], Field{"content-length", "5", false})
+	summary, checked, _ := section_validate(fields[:5], tokens[:5], true, .Request)
+	testing.expect_value(t, checked, nil)
+	testing.expect_value(t, summary.content_length, 5)
+
+	// The same with relative 0 (x-bad: a\x01b).
+	bad := []u8{0x03, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 0x01, 'a', 0x80}
+	section, decoded, _ = section_decode(&dec, 0, bad, fields[:], tokens[:], storage[:], true)
+	testing.expect_value(t, decoded, nil)
+	testing.expect(t, section.count == 5 && !section.well_formed)
+	_, _, _, _, malformed, scope := headers_decode(&dec, 0, bad, fields[:], storage[:], .Request, true)
+	testing.expect(t, malformed == Error_Code.H3_Message_Error && scope == .Stream)
+}
+
+// A section is decoded in one pass, so a section storage cannot hold is
+// still read to its end: a later field that cannot be decoded fails the
+// connection as before, rather than the request's 431. A section that
+// fails reports the storage it wrote, for its caller to wipe.
+@(test)
+qpack_undersized_sections_are_checked_to_their_end :: proc(t: ^testing.T) {
+	enc: Encoder
+	dec: Decoder
+	ee, de: [8]Entry
+	es, ds: [512]u8
+	er: [4]Section_Ref
+	db: [4]Blocked_Stream
+	testing.expect(t, qpack_open(&enc, &dec, ee[:], es[:], er[:], de[:], ds[:], db[:], 0, 0) == nil)
+	// :authority with the Huffman value www.example.com (RFC 7541 C.4.1),
+	// then a literal name and value x: y.
+	huffman: [16]u8
+	value := codec_hex("8cf1e3c2e5f23a6ba0ab90f4ff", huffman[:])
+	wire: [64]u8
+	at := copy(wire[:], []u8{0x00, 0x00, 0x50})
+	at += copy(wire[at:], value)
+	tail := at
+	at += copy(wire[at:], []u8{0x21, 'x', 0x01, 'y'})
+	block := wire[:at]
+	fields: [4]Field
+	storage: [64]u8
+	count, stored, _, _, decoded, _ := block_decode(&dec, 0, block, fields[:], storage[:], true)
+	testing.expect(t, decoded == nil && count == 2)
+	testing.expect_value(t, fields[0].value, "www.example.com")
+	testing.expect_value(t, stored, len(":authoritywww.example.comxy"))
+
+	// Storage that takes part of the Huffman value: undersized, and the
+	// octets written are reported.
+	for &octet in storage {
+		octet = 0
+	}
+	count, stored, _, _, decoded, _ = block_decode(&dec, 0, block, fields[:], storage[:16], true)
+	testing.expect_value(t, decoded, Error(.Destination_Undersized))
+	testing.expect_value(t, count, 0)
+	testing.expect_value(t, stored, 16)
+	testing.expect_value(t, string(storage[len(":authority"):16]), "www.ex")
+
+	// A Huffman value whose padding is not all ones fails once its symbols
+	// are written: the octets it may have written are reported.
+	last := 3 + len(value) - 1
+	saved := wire[last]
+	wire[last] = 0x00
+	for &octet in storage {
+		octet = 0
+	}
+	_, stored, _, _, decoded, _ = block_decode(&dec, 0, block, fields[:], storage[:], true)
+	testing.expect_value(t, decoded, Error(Error_Code.Qpack_Decompression_Failed))
+	testing.expect_value(t, stored, len(":authority") + (len(value) - 1) * 8 / 5)
+	testing.expect_value(t, string(storage[len(":authority"):16]), "www.ex")
+	wire[last] = saved
+
+	// The literal name is now an invalid Huffman string (all EOS bits):
+	// the connection fails, whatever storage could hold.
+	wire[tail] = 0x29
+	wire[tail + 1] = 0xff
+	for room in ([]int{0, 16, 64}) {
+		_, _, _, _, decoded, scope := block_decode(&dec, 0, block, fields[:], storage[:room], true)
+		testing.expectf(t, decoded == Error_Code.Qpack_Decompression_Failed && scope == .Connection, "room %d: %v", room, decoded)
+	}
+}
+
+// A section that fails to decode leaves no field behind: the fields it
+// wrote before the failure point into storage the caller is about to wipe
+// and reuse, and it reports none, so the decoder clears them. Before, a
+// request block kept the failed section's fields for the next request.
+@(test)
+qpack_failed_sections_leave_no_fields :: proc(t: ^testing.T) {
+	enc: Encoder
+	dec: Decoder
+	ee, de: [8]Entry
+	es, ds: [512]u8
+	er: [4]Section_Ref
+	db: [4]Blocked_Stream
+	testing.expect(t, qpack_open(&enc, &dec, ee[:], es[:], er[:], de[:], ds[:], db[:], 0, 0) == nil)
+	// :method GET, :path /, then a literal name that is an invalid Huffman
+	// string; then the same two fields with storage too small for them.
+	cases := []struct {
+		block:   []u8,
+		storage: int,
+	} {
+		{{0x00, 0x00, 0xd1, 0xc1, 0x29, 0xff}, 64},
+		{{0x00, 0x00, 0xd1, 0xc1, 0x50, 0x03, 'a', '.', 'b'}, 12},
+	}
+	for c in cases {
+		fields: [4]Field
+		storage: [64]u8
+		count, _, _, _, decoded, _ := block_decode(&dec, 0, c.block, fields[:], storage[:c.storage], true)
+		testing.expect(t, decoded != nil && count == 0)
+		testing.expectf(t, fields == {}, "fields left: %v", fields)
+	}
+}
+
+// A literal value with a name taken from a dynamic entry carries the
+// entry's token and its name's facts, and its value is checked as it is
+// decoded.
+@(test)
+qpack_literal_values_after_dynamic_names_are_checked :: proc(t: ^testing.T) {
+	enc: Encoder
+	dec: Decoder
+	ee, de: [8]Entry
+	es, ds: [512]u8
+	er: [4]Section_Ref
+	db: [4]Blocked_Stream
+	testing.expect(t, qpack_open(&enc, &dec, ee[:], es[:], er[:], de[:], ds[:], db[:], 220, 1) == nil)
+	scratch: [128]u8
+	wire: [64]u8
+	n, encoded := encoder_set_capacity(&enc, wire[:], 220)
+	testing.expect(t, encoded == nil)
+	testing.expect(t, qpack_feed(&dec.table, wire[:n], scratch[:], dec.limits) == nil)
+	n, encoded = encoder_insert(&enc, wire[:], scratch[:], "content-length", "0")
+	testing.expect(t, encoded == nil)
+	testing.expect(t, qpack_feed(&dec.table, wire[:n], scratch[:], dec.limits) == nil)
+	fields: [8]Field
+	tokens: [8]u8
+	storage: [64]u8
+	for value, i in ([]string{"7", "7\x01"}) {
+		// RIC 1, Base 1: :method GET, :scheme https, :path /, :authority a,
+		// then content-length (dynamic relative 0) with a literal value.
+		block: [32]u8
+		at := copy(block[:], []u8{0x02, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 0x01, 'a', 0x40, u8(len(value))})
+		at += copy(block[at:], value)
+		section, decoded, _ := section_decode(&dec, 0, block[:at], fields[:], tokens[:], storage[:], true)
+		testing.expect_value(t, decoded, nil)
+		testing.expect_value(t, section.count, 5)
+		testing.expect_value(t, tokens[4], 28)
+		testing.expect_value(t, fields[4], Field{"content-length", value, false})
+		testing.expect_value(t, section.well_formed, i == 0)
+		summary, checked, _ := section_validate(fields[:5], tokens[:5], section.well_formed, .Request)
+		if i == 0 {
+			testing.expect(t, checked == nil && summary.content_length == 7)
+		} else {
+			testing.expect_value(t, checked, Error_Code.H3_Message_Error)
+		}
+	}
+}
+
+// A section that references entries not yet inserted is blocked; once the
+// encoder stream inserts them it decodes, with the entries' facts.
+@(test)
+qpack_blocked_sections_resume_with_their_entries_facts :: proc(t: ^testing.T) {
+	enc: Encoder
+	dec: Decoder
+	ee, de: [8]Entry
+	es, ds: [512]u8
+	er: [4]Section_Ref
+	db: [4]Blocked_Stream
+	testing.expect(t, qpack_open(&enc, &dec, ee[:], es[:], er[:], de[:], ds[:], db[:], 220, 1) == nil)
+	scratch: [128]u8
+	wire: [64]u8
+	n, encoded := encoder_set_capacity(&enc, wire[:], 220)
+	testing.expect(t, encoded == nil)
+	testing.expect(t, qpack_feed(&dec.table, wire[:n], scratch[:], dec.limits) == nil)
+	// RIC 2, Base 2: :method GET, :scheme https, :path /, then the dynamic
+	// entries at relative 1 (:authority a.b) and 0 (x-bad: a\x01b).
+	block := []u8{0x03, 0x00, 0xd1, 0xd7, 0xc1, 0x81, 0x80}
+	fields: [8]Field
+	tokens: [8]u8
+	storage: [64]u8
+	_, decoded, scope := section_decode(&dec, 4, block, fields[:], tokens[:], storage[:], true)
+	testing.expect(t, decoded == Error(.Blocked) && scope == .Stream)
+	for pair in ([][2]string{{":authority", "a.b"}, {"x-bad", "a\x01b"}}) {
+		n, encoded = encoder_insert(&enc, wire[:], scratch[:], pair[0], pair[1])
+		testing.expect(t, encoded == nil)
+		testing.expect(t, qpack_feed(&dec.table, wire[:n], scratch[:], dec.limits) == nil)
+	}
+	section: Section_Decoded
+	section, decoded, _ = section_decode(&dec, 4, block, fields[:], tokens[:], storage[:], true)
+	testing.expect_value(t, decoded, nil)
+	testing.expect(t, section.count == 5 && section.acknowledge && !section.well_formed)
+	testing.expect_value(t, fields[3], Field{":authority", "a.b", false})
+	testing.expect_value(t, tokens[3], 1)
+	testing.expect_value(t, tokens[4], hpack.FIELD_TOKEN_NONE)
+	testing.expect_value(t, blocked_find(dec.blocked, 4), -1)
+	_, _, _, _, malformed, _ := headers_decode(&dec, 4, block, fields[:], storage[:], .Request, true)
+	testing.expect_value(t, malformed, Error_Code.H3_Message_Error)
+}

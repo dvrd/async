@@ -3,6 +3,7 @@ package http3
 import "core:bytes"
 import "shared:async/quic"
 import http "shared:async/http"
+import "shared:async/http/hpack"
 
 // One HTTP/3 frame. payload aliases src. Type and length are QUIC varints
 // (RFC 9114 section 7.1). There is no stream id in the frame; the QUIC stream
@@ -569,193 +570,274 @@ request_target_check :: proc(
 	return !mandatory || authority_present || host_present
 }
 
+// The tokens (hpack.field_token) of the names section validation looks for:
+// their indices in the HPACK static table (RFC 7541 Appendix A).
+TOKEN_AUTHORITY :: u8(1)
+TOKEN_METHOD :: u8(2)
+TOKEN_PATH :: u8(4)
+TOKEN_SCHEME :: u8(6)
+TOKEN_STATUS :: u8(8)
+TOKEN_CONTENT_LENGTH :: u8(28)
+TOKEN_HOST :: u8(38)
+TOKEN_TRANSFER_ENCODING :: u8(57)
+
+// The token of a name no decoder gave one for (a section to send):
+// hpack.field_token's for the names section validation looks for, and
+// FIELD_TOKEN_NONE for every other. A switch on those few names, not a
+// lookup in the whole static table.
+section_name_token :: proc(name: string) -> u8 {
+	switch name {
+	case ":authority":
+		return TOKEN_AUTHORITY
+	case ":method":
+		return TOKEN_METHOD
+	case ":path":
+		return TOKEN_PATH
+	case ":scheme":
+		return TOKEN_SCHEME
+	case ":status":
+		return TOKEN_STATUS
+	case "content-length":
+		return TOKEN_CONTENT_LENGTH
+	case "host":
+		return TOKEN_HOST
+	case "transfer-encoding":
+		return TOKEN_TRANSFER_ENCODING
+	}
+
+	return hpack.FIELD_TOKEN_NONE
+}
+
+// What validation learnt of a valid section. Strings borrow the fields.
+Section_Summary :: struct {
+	method, scheme, path, authority, protocol, host: string,
+	authority_present, host_present:                bool,
+	// The pseudo-header fields, which come first: fields[pseudo:] are the
+	// regular ones.
+	pseudo:                                         int,
+	// The content-length field's value, or -1 without one.
+	content_length:                                 i64,
+}
+
 section_check :: proc(
 	fields: []Field,
 	kind: Section_Kind,
 	extended_connect_allowed: bool = false,
 ) -> (Error, Error_Scope) {
+	_, error, scope := section_validate(fields, nil, false, kind, extended_connect_allowed)
+
+	return error, scope
+}
+
+// section_check with what the decoder learnt (section_decode): each field's
+// name token in tokens, one each, or none to classify the names here; and
+// well_formed, true when every name and value was checked as it was decoded
+// (hpack.field_name_valid, hpack.field_value_valid), so they are not checked
+// again.
+section_validate :: proc(
+	fields: []Field,
+	tokens: []u8,
+	well_formed: bool,
+	kind: Section_Kind,
+	extended_connect_allowed: bool = false,
+) -> (
+	summary: Section_Summary,
+	error: Error,
+	scope: Error_Scope,
+) {
+	assert(len(tokens) == 0 || len(tokens) == len(fields))
 	method, scheme, path, authority, status, protocol := 0, 0, 0, 0, 0, 0
-	method_value, path_value, scheme_value, authority_value, host_value: string
 	host, content_length := 0, 0
 	regular := false
+	summary.content_length = -1
 
-	for field in fields {
-		if len(field.name) == 0 {
-			return stream_error(.H3_Message_Error)
+	for field, at in fields {
+		name, value := field.name, field.value
+
+		// A name is a token without upper case, after a ':' for a
+		// pseudo-header; a value is field-content: no control byte but
+		// HTAB, no DEL, and no SP or HTAB at either end (RFC 9114 sections
+		// 4.2 and 10.3, RFC 9110 section 5.5).
+		if !well_formed && (!hpack.field_name_valid(name) || !hpack.field_value_valid(value)) {
+			return {}, stream_error(.H3_Message_Error)
 		}
 
-		// A value is field-content: no control byte but HTAB, no DEL, and no
-		// SP or HTAB at either end (RFC 9114 section 10.3, RFC 9110 section
-		// 5.5).
-		value := field.value
+		// A decoder's token is hpack.field_token's; one that is unknown
+		// (FIELD_TOKEN_UNKNOWN) is looked up here, so no check is skipped.
+		token := tokens[at] if len(tokens) > 0 else hpack.FIELD_TOKEN_UNKNOWN
 
-		if len(value) > 0 &&
-		   (
-		       value[0] == ' ' ||
-		           value[0] == '\t' ||
-		           value[len(value) - 1] == ' ' ||
-		           value[len(value) - 1] == '\t'
-		   ) {
-			return stream_error(.H3_Message_Error)
-		}
-
-		for value_byte in transmute([]u8)value {
-			if value_byte < ' ' && value_byte != '\t' || value_byte == 0x7f {
-				return stream_error(.H3_Message_Error)
+		if token == hpack.FIELD_TOKEN_UNKNOWN {
+			token = section_name_token(name)
+		} else {
+			when ODIN_TEST {
+				assert(token == hpack.field_token(name), "a token that is not its name's")
 			}
 		}
 
-		if field.name[0] == ':' {
-			if regular || len(field.name) < 2 || !token_string(field.name[1:]) {
-				return stream_error(.H3_Message_Error)
+		if name[0] == ':' {
+			if regular {
+				return {}, stream_error(.H3_Message_Error)
 			}
 
-			switch field.name {
-			case ":protocol":
-				protocol += 1
-
-				if !extended_connect_allowed || len(field.value) == 0 {
-					return stream_error(.H3_Message_Error)
-				}
-
-				for value_byte in transmute([]u8)field.value {
-					if value_byte > 127 { return stream_error(.H3_Message_Error) }
-
-					if !(token_byte(value_byte) || (value_byte >= 'A' && value_byte <= 'Z')) {
-						return stream_error(.H3_Message_Error)
-					}
-				}
-			case ":method":
+			switch token {
+			case TOKEN_METHOD:
 				method += 1
-				method_value = field.value
-			case ":scheme":
+				summary.method = value
+			case TOKEN_SCHEME:
 				scheme += 1
-				scheme_value = field.value
-			case ":path":
+				summary.scheme = value
+			case TOKEN_PATH:
 				path += 1
-				path_value = field.value
-			case ":authority":
+				summary.path = value
+			case TOKEN_AUTHORITY:
 				authority += 1
-				authority_value = field.value
-			case ":status":
+				summary.authority = value
+			case TOKEN_STATUS:
 				status += 1
 
-				if !status_value(field.value) {
-					return stream_error(.H3_Message_Error)
+				if !status_value(value) {
+					return {}, stream_error(.H3_Message_Error)
 				}
 			case:
-				return stream_error(.H3_Message_Error)
+				if name != ":protocol" {
+					return {}, stream_error(.H3_Message_Error)
+				}
+
+				protocol += 1
+				summary.protocol = value
+
+				if !extended_connect_allowed || len(value) == 0 {
+					return {}, stream_error(.H3_Message_Error)
+				}
+
+				for value_byte in transmute([]u8)value {
+					if value_byte > 127 { return {}, stream_error(.H3_Message_Error) }
+
+					if !(token_byte(value_byte) || (value_byte >= 'A' && value_byte <= 'Z')) {
+						return {}, stream_error(.H3_Message_Error)
+					}
+				}
 			}
 
+			summary.pseudo += 1
 			continue
-		}
-
-		if !token_string(field.name) {
-			return stream_error(.H3_Message_Error)
 		}
 
 		regular = true
 
-		switch field.name {
-		case "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade":
-			return stream_error(.H3_Message_Error)
-		case "te":
-			// A connection-specific field like the ones above, with one
-			// exception: a request may carry te: trailers (RFC 9114 section
-			// 4.2). In a response or a trailer section it is malformed
-			// whatever its value. Transfer-coding names are case-insensitive
-			// (RFC 9112 section 7), as HTTP/2's check and request_fields,
-			// which sends the caller's value as given, both take them.
-			if kind != .Request || !http.ascii_equal_fold(field.value, "trailers") {
-				return stream_error(.H3_Message_Error)
-			}
-		case "host":
+		switch token {
+		case TOKEN_TRANSFER_ENCODING:
+			return {}, stream_error(.H3_Message_Error)
+		case TOKEN_HOST:
 			host += 1
-			host_value = field.value
-		case "content-length":
+			summary.host = value
+		case TOKEN_CONTENT_LENGTH:
 			// One field line with one decimal value: a list or a repeated
 			// line is malformed even when its values agree, as on HTTP/1
 			// and HTTP/2.
 			content_length += 1
+			length, valid := content_length_value(value)
 
-			if _, valid := content_length_value(field.value); !valid || content_length > 1 {
-				return stream_error(.H3_Message_Error)
+			if !valid || content_length > 1 {
+				return {}, stream_error(.H3_Message_Error)
+			}
+
+			summary.content_length = length
+		case hpack.FIELD_TOKEN_NONE:
+			switch name {
+			case "connection", "keep-alive", "proxy-connection", "upgrade":
+				return {}, stream_error(.H3_Message_Error)
+			case "te":
+				// A connection-specific field like the ones above, with
+				// one exception: a request may carry te: trailers (RFC
+				// 9114 section 4.2). In a response or a trailer section
+				// it is malformed whatever its value. Transfer-coding
+				// names are case-insensitive (RFC 9112 section 7), as
+				// HTTP/2's check and request_fields, which sends the
+				// caller's value as given, both take them.
+				if kind != .Request || !http.ascii_equal_fold(value, "trailers") {
+					return {}, stream_error(.H3_Message_Error)
+				}
 			}
 		}
 	}
 
+	summary.authority_present = authority == 1
+	summary.host_present = host == 1
+	method_value, path_value := summary.method, summary.path
+
 	switch kind {
 	case .Request:
 		if method != 1 || status != 0 || host > 1 || !http.header_name_valid(method_value) {
-			return stream_error(.H3_Message_Error)
+			return {}, stream_error(.H3_Message_Error)
 		}
 
 		if protocol != 0 {
-			if protocol != 1 { return stream_error(.H3_Message_Error) }
-			if method_value != "CONNECT" { return stream_error(.H3_Message_Error) }
-			if authority != 1 { return stream_error(.H3_Message_Error) }
-			if scheme != 1 { return stream_error(.H3_Message_Error) }
-			if path != 1 { return stream_error(.H3_Message_Error) }
-			if len(path_value) == 0 { return stream_error(.H3_Message_Error) }
-			if path_value[0] != '/' { return stream_error(.H3_Message_Error) }
+			if protocol != 1 { return {}, stream_error(.H3_Message_Error) }
+			if method_value != "CONNECT" { return {}, stream_error(.H3_Message_Error) }
+			if authority != 1 { return {}, stream_error(.H3_Message_Error) }
+			if scheme != 1 { return {}, stream_error(.H3_Message_Error) }
+			if path != 1 { return {}, stream_error(.H3_Message_Error) }
+			if len(path_value) == 0 { return {}, stream_error(.H3_Message_Error) }
+			if path_value[0] != '/' { return {}, stream_error(.H3_Message_Error) }
 
 		} else if method_value == "CONNECT" {
 			if authority != 1 || scheme != 0 || path != 0 {
-				return stream_error(.H3_Message_Error)
+				return {}, stream_error(.H3_Message_Error)
 			}
 
 		} else {
 			if scheme != 1 || path != 1 || authority > 1 {
-				return stream_error(.H3_Message_Error)
+				return {}, stream_error(.H3_Message_Error)
 			}
 
 			if path_value == "*" {
 				if method_value != "OPTIONS" {
-					return stream_error(.H3_Message_Error)
+					return {}, stream_error(.H3_Message_Error)
 				}
 
-			} else if scheme_authority(scheme_value) {
+			} else if scheme_authority(summary.scheme) {
 				// :path MUST NOT be empty for http or https (RFC 9114 section
 				// 4.3.1), and an origin-form path starts with '/'.
 				if len(path_value) == 0 || path_value[0] != '/' {
-					return stream_error(.H3_Message_Error)
+					return {}, stream_error(.H3_Message_Error)
 				}
 
 			} else if len(path_value) > 0 && path_value[0] != '/' && path_value[0] != '?' {
 				// Another scheme may send an empty :path, as HTTP/2's check
 				// (RFC 9113 section 8.3.1, the same words) lets it.
-				return stream_error(.H3_Message_Error)
+				return {}, stream_error(.H3_Message_Error)
 			}
 		}
 
 		if !request_target_check(
-			scheme_value,
+			summary.scheme,
 			path_value,
-			authority_value,
-			authority == 1,
-			host_value,
-			host == 1,
+			summary.authority,
+			summary.authority_present,
+			summary.host,
+			summary.host_present,
 			method_value == "CONNECT" && protocol == 0,
 		) {
-			return stream_error(.H3_Message_Error)
+			return {}, stream_error(.H3_Message_Error)
 		}
 	case .Response:
-		if protocol != 0 { return stream_error(.H3_Message_Error) }
-		if status != 1 { return stream_error(.H3_Message_Error) }
-		if method != 0 { return stream_error(.H3_Message_Error) }
-		if scheme != 0 { return stream_error(.H3_Message_Error) }
-		if path != 0 { return stream_error(.H3_Message_Error) }
-		if authority != 0 { return stream_error(.H3_Message_Error) }
+		if protocol != 0 { return {}, stream_error(.H3_Message_Error) }
+		if status != 1 { return {}, stream_error(.H3_Message_Error) }
+		if method != 0 { return {}, stream_error(.H3_Message_Error) }
+		if scheme != 0 { return {}, stream_error(.H3_Message_Error) }
+		if path != 0 { return {}, stream_error(.H3_Message_Error) }
+		if authority != 0 { return {}, stream_error(.H3_Message_Error) }
 	case .Trailer:
-		if protocol != 0 { return stream_error(.H3_Message_Error) }
-		if method != 0 { return stream_error(.H3_Message_Error) }
-		if scheme != 0 { return stream_error(.H3_Message_Error) }
-		if path != 0 { return stream_error(.H3_Message_Error) }
-		if authority != 0 { return stream_error(.H3_Message_Error) }
-		if status != 0 { return stream_error(.H3_Message_Error) }
+		if protocol != 0 { return {}, stream_error(.H3_Message_Error) }
+		if method != 0 { return {}, stream_error(.H3_Message_Error) }
+		if scheme != 0 { return {}, stream_error(.H3_Message_Error) }
+		if path != 0 { return {}, stream_error(.H3_Message_Error) }
+		if authority != 0 { return {}, stream_error(.H3_Message_Error) }
+		if status != 0 { return {}, stream_error(.H3_Message_Error) }
 	}
 
-	return {}, .None
+	return summary, {}, .None
 }
 
 headers_encode :: proc(
@@ -792,25 +874,67 @@ headers_decode :: proc(
 	error: Error,
 	scope: Error_Scope,
 ) {
-	count, stored, consumed, acknowledge, error, scope = block_decode(
+	section: Section_Decoded
+	section, _, error, scope = headers_decode_section(
 		dec,
 		stream_id,
 		src,
 		fields,
 		storage,
+		kind,
 		complete,
+		extended_connect_allowed,
 	)
+
+	return section.count, section.stored, section.consumed, section.acknowledge, error, scope
+}
+
+// headers_decode in one pass over the section, with what validation learnt
+// of it. Each field is checked as it is decoded and its name classified by
+// its token, so validation looks at no octet again. A section that fails
+// validation still reports what it decoded (count, stored, acknowledge); one
+// that fails to decode reports the storage it wrote (stored).
+headers_decode_section :: proc(
+	dec: ^Decoder,
+	stream_id: u64,
+	src: []u8,
+	fields: []Field,
+	storage: []u8,
+	kind: Section_Kind,
+	complete: bool,
+	extended_connect_allowed: bool = false,
+) -> (
+	section: Section_Decoded,
+	summary: Section_Summary,
+	error: Error,
+	scope: Error_Scope,
+) {
+	tokens: [SECTION_TOKENS]u8 = ---
+	room := tokens[:min(len(fields), SECTION_TOKENS)]
+	section, error, scope = section_decode(dec, stream_id, src, fields, room, storage, complete)
+
 	if error != nil {
-		return 0, 0, 0, false, error, scope
+		return
 	}
 
-	if checked, checked_scope := section_check(fields[:count], kind, extended_connect_allowed);
-	   checked != nil {
-		return count, stored, consumed, acknowledge, checked, checked_scope
-	}
+	// A section of more fields than the tokens hold has its names
+	// classified by validation; their facts still hold.
+	known := room[:section.count] if section.count <= len(room) else nil
+	summary, error, scope = section_validate(
+		fields[:section.count],
+		known,
+		section.well_formed,
+		kind,
+		extended_connect_allowed,
+	)
 
 	return
 }
+
+// The fields of a section whose tokens headers_decode_section keeps, on the
+// stack: the most a server request (MAX_REQUEST_FIELDS) or a client response
+// head (CLIENT_HEAD_FIELDS) holds.
+SECTION_TOKENS :: 256
 
 // Trailer fields cannot redefine framing, routing, authentication or the
 // interpretation of a body already delivered to the application.

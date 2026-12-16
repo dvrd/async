@@ -1766,3 +1766,179 @@ h3_path_follows_the_request_target_rule :: proc(t: ^testing.T) {
 		testing.expectf(t, error == Error_Code.H3_Message_Error && scope == .Stream, "%q: %v", path, error)
 	}
 }
+
+// fields encoded (without any check), then decoded and checked as a request
+// stream's HEADERS frame is: by headers_decode, with the decoder's tokens
+// and facts.
+decoded_section_check :: proc(fields: []Field, kind: Section_Kind, connect := false) -> Error {
+	enc: Encoder
+	dec: Decoder
+	ee, de: [8]Entry
+	es, ds: [512]u8
+	er: [4]Section_Ref
+	db: [4]Blocked_Stream
+	assert(qpack_open(&enc, &dec, ee[:], es[:], er[:], de[:], ds[:], db[:], 0, 0) == nil)
+	wire: [512]u8
+	n, encoded := block_encode(&enc, 0, wire[:], fields)
+	assert(encoded == nil)
+	back: [16]Field
+	storage: [512]u8
+	_, _, _, _, error, _ := headers_decode(&dec, 0, wire[:n], back[:], storage[:], kind, true, connect)
+	return error
+}
+
+// A section the decoder vouched for is checked by its tokens and facts, not
+// its octets: every malformed request, response and trailer section
+// section_check refuses is refused the same once decoded, and every valid
+// one passes.
+@(test)
+h3_decoded_sections_are_checked_as_section_check_checks_them :: proc(t: ^testing.T) {
+	base := [5]Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "example.org", false},
+		{":path", "/", false},
+		{"x-test", "ok", false},
+	}
+	mutations := [][2]string {
+		{":method", ""}, {":method", "G\xc3\x89T"}, {":scheme", "1https"}, {":authority", "user@example.org"},
+		{":path", "relative"}, {":unknown", "a"}, {":status", "200"}, {":method", "POST"},
+		{":protocol", "websocket"}, {"X-test", "ok"}, {"x:test", "ok"}, {"", "ok"},
+		{"connection", "close"}, {"proxy-connection", "x"}, {"keep-alive", "x"},
+		{"transfer-encoding", "chunked"}, {"upgrade", "h3"}, {"te", "gzip"}, {"host", "evil.org"},
+		{"content-length", "1, 1"}, {"x-test", "a\x01b"}, {"x-test", " v"}, {"x-test", "v\t"},
+		{"x-test", "a\x7fb"}, {"te", "trailers"}, {"content-length", "12"}, {"host", "example.org"},
+		{"x-test", "caf\xc3\xa9"}, {"accept", "*/*"}, {"user-agent", "h2load"},
+	}
+	for sample in mutations {
+		fields := base
+		fields[4] = {sample[0], sample[1], false}
+		want := test_error(section_check(fields[:], .Request))
+		got := decoded_section_check(fields[:], .Request)
+		testing.expectf(t, got == want, "%q: %q: %v, want %v", sample[0], sample[1], got, want)
+	}
+	swapped := base
+	swapped[3], swapped[4] = swapped[4], swapped[3]
+	testing.expect_value(t, decoded_section_check(swapped[:], .Request), Error_Code.H3_Message_Error)
+	lengths := [6]Field{base[0], base[1], base[2], base[3], {"content-length", "1", false}, {"content-length", "1", false}}
+	testing.expect_value(t, decoded_section_check(lengths[:5], .Request), nil)
+	testing.expect_value(t, decoded_section_check(lengths[:], .Request), Error_Code.H3_Message_Error)
+
+	connect := [5]Field {
+		{":method", "CONNECT", false},
+		{":protocol", "websocket", false},
+		{":scheme", "https", false},
+		{":path", "/chat", false},
+		{":authority", "example.org", false},
+	}
+	testing.expect_value(t, decoded_section_check(connect[:], .Request, true), nil)
+	testing.expect_value(t, decoded_section_check(connect[:], .Request), Error_Code.H3_Message_Error)
+
+	response := [3]Field{{":status", "200", false}, {"content-type", "text/plain", false}, {"x-test", "", false}}
+	for value in ([]string{"", "ok", "a\x01b", " v"}) {
+		response[2].value = value
+		want := test_error(section_check(response[:], .Response))
+		testing.expectf(t, decoded_section_check(response[:], .Response) == want, "%q", value)
+	}
+	for status in ([]string{"200", "20", "2x0", "099", "999"}) {
+		response[0].value = status
+		want := test_error(section_check(response[:2], .Response))
+		testing.expectf(t, decoded_section_check(response[:2], .Response) == want, "%q", status)
+	}
+	trailer := [2]Field{{"x-test", "ok", false}, {":path", "/", false}}
+	testing.expect_value(t, decoded_section_check(trailer[:1], .Trailer), nil)
+	testing.expect_value(t, decoded_section_check(trailer[:], .Trailer), Error_Code.H3_Message_Error)
+}
+
+// Validation summarizes what a request handler needs, so nothing looks at
+// the fields again: the pseudo-headers, which come first, Host and
+// content-length.
+@(test)
+h3_section_validate_summarizes_a_request :: proc(t: ^testing.T) {
+	fields := [7]Field {
+		{":method", "POST", false},
+		{":scheme", "https", false},
+		{":path", "/up", false},
+		{"host", "example.org", false},
+		{"content-length", "42", false},
+		{"accept", "*/*", false},
+		{"content-length", "42", false},
+	}
+	summary, error, _ := section_validate(fields[:6], nil, false, .Request)
+	testing.expect_value(t, error, nil)
+	testing.expect_value(t, summary.pseudo, 3)
+	testing.expect(t, summary.method == "POST" && summary.scheme == "https" && summary.path == "/up")
+	testing.expect(t, !summary.authority_present && summary.authority == "")
+	testing.expect(t, summary.host_present && summary.host == "example.org")
+	testing.expect_value(t, summary.content_length, 42)
+	summary, error, _ = section_validate(fields[:4], nil, false, .Request)
+	testing.expect(t, error == nil && summary.content_length == -1)
+	_, error, _ = section_validate(fields[:], nil, false, .Request)
+	testing.expect_value(t, error, Error_Code.H3_Message_Error)
+}
+
+// A section of more fields than SECTION_TOKENS is validated by name: a
+// connection-specific field past the tokens is still refused.
+@(test)
+h3_long_sections_are_validated_past_the_tokens :: proc(t: ^testing.T) {
+	limits := DEFAULT_LIMITS
+	limits.max_fields = 512
+	limits.max_field_section_size = 1 << 20
+	enc: Encoder
+	dec: Decoder
+	ee, de: [8]Entry
+	es, ds: [512]u8
+	er: [4]Section_Ref
+	db: [4]Blocked_Stream
+	testing.expect(t, encoder_init(&enc, ee[:], es[:], er[:], 0, 0, limits) == nil)
+	testing.expect(t, decoder_init(&dec, de[:], ds[:], db[:], 0, nil, limits) == nil)
+	fields := make([]Field, SECTION_TOKENS + 44)
+	defer delete(fields)
+	fields[0] = {":method", "GET", false}
+	fields[1] = {":scheme", "https", false}
+	fields[2] = {":authority", "example.org", false}
+	fields[3] = {":path", "/", false}
+	for i in 4 ..< len(fields) {
+		fields[i] = {"x-a", "b", false}
+	}
+	wire := make([]u8, 8192)
+	defer delete(wire)
+	back := make([]Field, len(fields))
+	defer delete(back)
+	storage := make([]u8, 8192)
+	defer delete(storage)
+	for last in ([]string{"x-a", "connection"}) {
+		fields[len(fields) - 1].name = last
+		n, encoded := block_encode(&enc, 0, wire, fields)
+		testing.expect_value(t, encoded, nil)
+		count, _, _, _, error, _ := headers_decode(&dec, 0, wire[:n], back, storage, .Request, true)
+		if last == "x-a" {
+			testing.expect(t, error == nil && count == len(fields))
+		} else {
+			testing.expect_value(t, error, Error_Code.H3_Message_Error)
+		}
+	}
+}
+
+// section_validate never fails open: an unknown token (zero) is looked up
+// by name, so a connection-specific field given one is still refused.
+@(test)
+h3_section_validate_looks_up_unknown_tokens :: proc(t: ^testing.T) {
+	fields := [5]Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "example.org", false},
+		{":path", "/", false},
+		{"x-test", "ok", false},
+	}
+	unknown: [5]u8
+	for name in ([]string{"connection", "te", "upgrade", "transfer-encoding", "host", "content-length"}) {
+		fields[4].name = name
+		fields[4].value = "x"
+		_, error, _ := section_validate(fields[:], unknown[:], true, .Request)
+		testing.expectf(t, error == Error_Code.H3_Message_Error, "%q", name)
+	}
+	fields[4] = {"x-test", "ok", false}
+	_, error, _ := section_validate(fields[:], unknown[:], true, .Request)
+	testing.expect_value(t, error, nil)
+}

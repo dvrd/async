@@ -926,7 +926,7 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 				return false
 			}
 
-			count, stored, _, ack, header_error, header_error_scope := headers_decode(
+			section, summary, header_error, header_error_scope := headers_decode_section(
 				&s.dec,
 				slot.id,
 				frame.payload,
@@ -936,9 +936,10 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 				true,
 				s.config.enable_connect_protocol,
 			)
+			count, stored, ack := section.count, section.stored, section.acknowledge
 
-			// What the section wrote, failed or not: a decode that fails writes
-			// nothing (block_decode), a section_check failure its fields.
+			// What the section wrote, failed or not: a decode that fails
+			// reports the storage it wrote, a validation failure its fields.
 			if kind == .Request {
 				used_mark(&slot.fields_used, count)
 				used_mark(&slot.storage_used, stored)
@@ -954,8 +955,8 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 			}
 
 			// More fields or octets than this endpoint stores, or than its QPACK
-			// decoder admits. The decoder measures before it writes, so nothing
-			// of the section was applied and the connection is intact. A
+			// decoder admits. Decoding a section changes no shared state (the
+			// rest of it is still checked), so the connection is intact. A
 			// request head or its trailers (held to the head's bounds) is
 			// answered 431, as HTTP/1.1 and HTTP/2 answer both; a request
 			// already handed to its handler fails its stream instead
@@ -1000,37 +1001,18 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 			}
 
 			trial.final_headers = true
-			normal := 0
-
-			for field in slot.request_fields[:count] {
-				switch field.name {
-				case ":method":
-					slot.request.method = field.value
-				case ":path":
-					slot.request.target = field.value
-				case ":authority":
-					slot.request.authority = field.value
-				case ":scheme":
-					slot.request.scheme = field.value
-				case ":protocol":
-					slot.request.protocol = field.value
-				case:
-					slot.request_fields[normal] = field
-					normal += 1
-				}
-			}
-
-			slot.request.headers = slot.request_fields[:normal]
+			// Validation found the pseudo-headers, which come first.
+			slot.request.method = summary.method
+			slot.request.target = summary.path
+			slot.request.authority = summary.authority
+			slot.request.scheme = summary.scheme
+			slot.request.protocol = summary.protocol
+			slot.request.headers = slot.request_fields[summary.pseudo:count]
 
 			// A request may name its authority in Host alone (RFC 9114 section
-			// 4.3.1); section_check made both agree when both are present.
-			if slot.request.authority == "" {
-				for field in slot.request.headers {
-					if field.name == "host" {
-						slot.request.authority = field.value
-						break
-					}
-				}
+			// 4.3.1); validation made both agree when both are present.
+			if slot.request.authority == "" && summary.host_present {
+				slot.request.authority = summary.host
 			}
 
 			if !request_phase_headers(s, slot, transport_now()) {
@@ -1050,16 +1032,8 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 				return live_refuse_request(s, slot, 501)
 			}
 
-			for field in slot.request.headers {
-				if field.name != "content-length" {
-					continue
-				}
-
-				value, valid := content_length_value(field.value)
-
-				if valid && value > i64(live_request_body_limit(s)) {
-					return live_refuse_request(s, slot, 413)
-				}
+			if summary.content_length > i64(live_request_body_limit(s)) {
+				return live_refuse_request(s, slot, 413)
 			}
 
 			// The handler sees the request once its body is whole, so a client
@@ -1394,6 +1368,8 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 
 	block: [RESPONSE_BLOCK_BYTES]u8 = ---
 
+	// Checked once, before the encoder may index any of it; block_encode
+	// then encodes the checked section.
 	if e, _ := section_check(fields[:count], .Response); e != nil {
 		return live_stream_error(s, slot, .H3_Internal_Error, .Handler)
 	}
@@ -1404,7 +1380,7 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 		return false
 	}
 
-	bn, e, e_scope := headers_encode(&s.enc, slot.id, block[:], fields[:count], .Response)
+	bn, e := block_encode(&s.enc, slot.id, block[:], fields[:count])
 
 	// block_encode sizes the section before it writes or records a reference,
 	// so a section too large for the block leaves the encoder untouched.
@@ -1413,7 +1389,7 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	}
 
 	if e != nil {
-		die_h3(s, "response headers", e, e_scope)
+		die_h3(s, "response headers", e, .None)
 		return false
 	}
 

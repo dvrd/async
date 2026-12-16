@@ -117,6 +117,8 @@ decoder_init :: proc(
 		return error
 	}
 
+	table.facts = true
+
 	for &slot in blocked {
 		slot = {}
 	}
@@ -366,34 +368,22 @@ prefix_write :: proc(dst: []u8, ric, base: u64, max_capacity: u64) -> (int, Erro
 // writes nothing. On apply, name and value both borrow storage so they survive
 // a later eviction. Table strings are copied; they must not be returned.
 
-stage_copy :: proc(storage: []u8, at: int, value: string) -> (string, Error) {
-	if at > len(storage) || len(value) > len(storage) - at {
-		return "", .Destination_Undersized
-	}
-
-	if len(value) > 0 {
-		copy(storage[at:], value)
-	}
-
-	return string(storage[at:at + len(value)]), {}
-}
-
 dynamic_entry :: proc(
 	table: ^Table,
 	absolute,
 	declared: u64,
-) -> (string, string, Error, Error_Scope) {
+) -> (string, string, hpack.Field_Facts, Error, Error_Scope) {
 	if declared == 0 || absolute >= declared {
-		return "", "", connection_error(.Qpack_Decompression_Failed)
+		return "", "", {}, connection_error(.Qpack_Decompression_Failed)
 	}
 
-	name, value, ok := table_field(table, absolute)
+	name, value, facts, ok := table_entry(table, absolute)
 
 	if !ok {
-		return "", "", connection_error(.Qpack_Decompression_Failed)
+		return "", "", {}, connection_error(.Qpack_Decompression_Failed)
 	}
 
-	return name, value, {}, .None
+	return name, value, facts, {}, .None
 }
 
 relative_absolute :: proc(base, relative: u64) -> (u64, bool) {
@@ -412,30 +402,45 @@ post_absolute :: proc(base, index: u64) -> (u64, bool) {
 	return base + index, true
 }
 
+// One field line as represent read it.
 Line :: struct {
 	field:     Field,
-	at_next:   int,
+	// The name's token and whether the name and value are valid
+	// (hpack.Field_Facts). Known only when held.
+	facts:     hpack.Field_Facts,
 	consumed:  int,
-	name_len:  int,
-	value_len: int,
+	// The octets of the name and value, which storage is charged for
+	// whether they were copied or borrowed from the static table.
+	size:      int,
+	// Storage octets written from the line's start, a string storage could
+	// not hold in full included.
+	written:   int,
 	absolute:  u64,
 	table_ref: bool,
+	// field is set: every string was borrowed or fitted storage.
+	held:      bool,
 }
 
-Name_From :: enum u8 {
+// Where a string of a field line comes from: a static entry's strings are
+// borrowed, a dynamic entry's copied, a literal decoded.
+String_From :: enum u8 {
 	Static,
 	Dynamic,
 	Literal,
 }
 
+// One field line, read once: its strings are decoded, copied or borrowed
+// into storage as they are read, a Huffman string in the same pass that
+// checks it. With write false, or once storage cannot take a string, the
+// line is only checked and measured (held false). Every error and limit is
+// found either way.
 represent :: proc(
 	table: ^Table,
 	src: []u8,
 	base, declared: u64,
 	limits: Limits,
 	storage: []u8,
-	at: int,
-	apply: bool,
+	write: bool,
 ) -> (
 	line: Line,
 	error: Error,
@@ -447,14 +452,12 @@ represent :: proc(
 
 	head := src[0]
 	cursor := 0
-	name_from := Name_From.Literal
-	value_literal := true
-	table_name, table_value: string
-	name_at, value_at := 0, 0
-	name_len, value_len := 0, 0
-	absolute: u64
-	table_ref := false
+	name_from, value_from := String_From.Literal, String_From.Literal
+	name, value: string
+	name_prefix := u8(3)
 	never := false
+	static_token := hpack.FIELD_TOKEN_NONE
+	dynamic_facts: hpack.Field_Facts
 
 	if head & 0x80 != 0 {
 		index, n, decoded := integer_decode(src, 6, MAX_VARINT, limits.max_integer_octets)
@@ -464,36 +467,32 @@ represent :: proc(
 		}
 
 		cursor = n
-		value_literal = false
 
 		if head & 0x40 != 0 {
-			entry, ok := static_get(index)
-
-			if !ok {
+			if index >= u64(STATIC_COUNT) {
 				return {}, connection_error(.Qpack_Decompression_Failed)
 			}
 
-			name_from = .Static
-			table_name, table_value = entry.name, entry.value
+			name_from, value_from = .Static, .Static
+			name, value = STATIC_TABLE[index].name, STATIC_TABLE[index].value
+			static_token = STATIC_TOKENS[index]
 		} else {
-			rel, found := relative_absolute(base, index)
+			absolute, found := relative_absolute(base, index)
 
 			if !found {
 				return {}, connection_error(.Qpack_Decompression_Failed)
 			}
 
-			absolute = rel
-			table_name, table_value, error, scope = dynamic_entry(table, absolute, declared)
+			name, value, dynamic_facts, error, scope = dynamic_entry(table, absolute, declared)
 
 			if error != nil {
 				return {}, error, scope
 			}
 
-			name_from = .Dynamic
-			table_ref = true
+			name_from, value_from = .Dynamic, .Dynamic
+			line.absolute, line.table_ref = absolute, true
 		}
 
-		name_len, value_len = len(table_name), len(table_value)
 	} else if head & 0xc0 == 0x40 {
 		never = head & 0x20 != 0
 		index, n, decoded := integer_decode(src, 4, MAX_VARINT, limits.max_integer_octets)
@@ -505,42 +504,30 @@ represent :: proc(
 		cursor = n
 
 		if head & 0x10 != 0 {
-			entry, ok := static_get(index)
-
-			if !ok {
+			if index >= u64(STATIC_COUNT) {
 				return {}, connection_error(.Qpack_Decompression_Failed)
 			}
 
 			name_from = .Static
-			table_name = entry.name
+			name = STATIC_TABLE[index].name
+			static_token = STATIC_TOKENS[index]
 		} else {
-			rel, found := relative_absolute(base, index)
+			absolute, found := relative_absolute(base, index)
 
 			if !found {
 				return {}, connection_error(.Qpack_Decompression_Failed)
 			}
 
-			absolute = rel
-			table_name, _, error, scope = dynamic_entry(table, absolute, declared)
+			name, _, dynamic_facts, error, scope = dynamic_entry(table, absolute, declared)
 
 			if error != nil {
 				return {}, error, scope
 			}
 
 			name_from = .Dynamic
-			table_ref = true
+			line.absolute, line.table_ref = absolute, true
 		}
 
-		name_len = len(table_name)
-		plain, n_value, measured := string_measure_valid(src[cursor:], 7, limits)
-
-		if measured != nil {
-			return {}, measured, .None
-		}
-
-		value_at = cursor
-		value_len = plain
-		cursor += n_value
 	} else if head & 0xf0 == 0x10 {
 		index, n, decoded := integer_decode(src, 4, MAX_VARINT, limits.max_integer_octets)
 
@@ -549,42 +536,22 @@ represent :: proc(
 		}
 
 		cursor = n
-		ok: bool
-		absolute, ok = post_absolute(base, index)
+		absolute, ok := post_absolute(base, index)
 
 		if !ok {
 			return {}, connection_error(.Qpack_Decompression_Failed)
 		}
 
-		table_name, table_value, error, scope = dynamic_entry(table, absolute, declared)
+		name, value, dynamic_facts, error, scope = dynamic_entry(table, absolute, declared)
 
 		if error != nil {
 			return {}, error, scope
 		}
 
-		name_from = .Dynamic
-		value_literal = false
-		table_ref = true
-		name_len, value_len = len(table_name), len(table_value)
+		name_from, value_from = .Dynamic, .Dynamic
+		line.absolute, line.table_ref = absolute, true
 	} else if head & 0xe0 == 0x20 {
 		never = head & 0x10 != 0
-		plain, n_name, measured := string_measure_valid(src, 3, limits)
-
-		if measured != nil {
-			return {}, measured, .None
-		}
-
-		name_len = plain
-		cursor = n_name
-		value_plain, value_n, value_measured := string_measure_valid(src[cursor:], 7, limits)
-
-		if value_measured != nil {
-			return {}, value_measured, .None
-		}
-
-		value_at = cursor
-		value_len = value_plain
-		cursor += value_n
 	} else {
 		never = head & 0x08 != 0
 		index, n, decoded := integer_decode(src, 3, MAX_VARINT, limits.max_integer_octets)
@@ -594,95 +561,84 @@ represent :: proc(
 		}
 
 		cursor = n
-		ok: bool
-		absolute, ok = post_absolute(base, index)
+		absolute, ok := post_absolute(base, index)
 
 		if !ok {
 			return {}, connection_error(.Qpack_Decompression_Failed)
 		}
 
-		table_name, _, error, scope = dynamic_entry(table, absolute, declared)
+		name, _, dynamic_facts, error, scope = dynamic_entry(table, absolute, declared)
 
 		if error != nil {
 			return {}, error, scope
 		}
 
 		name_from = .Dynamic
-		table_ref = true
-		name_len = len(table_name)
-		plain, n_value, measured := string_measure_valid(src[cursor:], 7, limits)
-
-		if measured != nil {
-			return {}, measured, .None
-		}
-
-		value_at = cursor
-		value_len = plain
-		cursor += n_value
+		line.absolute, line.table_ref = absolute, true
 	}
 
-	line = Line {
-		at_next   = at + name_len + value_len,
-		consumed  = cursor,
-		name_len  = name_len,
-		value_len = value_len,
-		absolute  = absolute,
-		table_ref = table_ref,
+	held := write
+	name_size, name_written, name_n: int
+	name, name_size, name_n, name_written, held, error = line_string(
+		name_from,
+		name,
+		src,
+		name_prefix,
+		limits,
+		storage,
+		held,
+	)
+
+	// A string that fails may have been written in part: its octets are
+	// reported, for the caller to wipe.
+	if error != nil {
+		return { written = name_written }, error, .None
 	}
 
-	if !apply {
+	cursor += name_n
+	value_size, value_written, value_n: int
+	value, value_size, value_n, value_written, held, error = line_string(
+		value_from,
+		value,
+		src[cursor:],
+		7,
+		limits,
+		storage[name_size:] if name_size <= len(storage) else nil,
+		held,
+	)
+
+	written := name_size + value_written if value_written > 0 else name_written
+
+	if error != nil {
+		return { written = written }, error, .None
+	}
+
+	cursor += value_n
+	line.consumed = cursor
+	line.size = name_size + value_size
+	line.written = written
+	line.held = held
+
+	if !held {
 		return line, {}, .None
 	}
 
-	if at > len(storage) { return {}, .Destination_Undersized, .None }
-	if name_len > len(storage) - at { return {}, .Destination_Undersized, .None }
-	if value_len > (len(storage) - at) - name_len { return {}, .Destination_Undersized, .None }
-
-	name, value: string
-	if name_from == .Literal {
-		decoded, _, decoded_error := string_decode_measured(
-			storage[at:at + name_len],
-			src[name_at:],
-			3,
-			limits,
-		)
-
-		if decoded_error != nil {
-			return {}, decoded_error, .None
-		}
-
-		name = decoded
-	} else {
-		copied, copy_error := stage_copy(storage, at, table_name)
-
-		if copy_error != nil {
-			return {}, copy_error, .None
-		}
-
-		name = copied
+	switch name_from {
+	case .Static:
+		line.facts = { token = static_token, name_valid = true, value_valid = true }
+	case .Dynamic:
+		line.facts = dynamic_facts
+	case .Literal:
+		line.facts = { token = hpack.field_token(name), name_valid = hpack.field_name_valid(name) }
 	}
 
-	if value_literal {
-		decoded, _, decoded_error := string_decode_measured(
-			storage[at + name_len:at + name_len + value_len],
-			src[value_at:],
-			7,
-			limits,
-		)
-
-		if decoded_error != nil {
-			return {}, decoded_error, .None
-		}
-
-		value = decoded
-	} else {
-		copied, copy_error := stage_copy(storage, at + name_len, table_value)
-
-		if copy_error != nil {
-			return {}, copy_error, .None
-		}
-
-		value = copied
+	switch value_from {
+	case .Static:
+		line.facts.value_valid = true
+	case .Dynamic:
+		line.facts.value_valid = dynamic_facts.value_valid
+	case .Literal:
+		line.facts.value_valid = hpack.field_value_valid(value)
 	}
 
 	line.field = Field {
@@ -692,6 +648,113 @@ represent :: proc(
 	}
 
 	return line, {}, .None
+}
+
+// One string of a field line, put at storage's start: a static string is
+// borrowed, a dynamic one copied, and a literal one (src, length_prefix)
+// decoded. held in and out: false once the string is only measured, because
+// it was not to be written or storage could not take it. size is its length
+// either way; consumed the wire octets of a literal; written the storage
+// octets this call wrote.
+line_string :: proc(
+	from: String_From,
+	text: string,
+	src: []u8,
+	length_prefix: u8,
+	limits: Limits,
+	storage: []u8,
+	write: bool,
+) -> (
+	value: string,
+	size, consumed, written: int,
+	held: bool,
+	error: Error,
+) {
+	switch from {
+	case .Static:
+		return text, len(text), 0, 0, write, {}
+	case .Dynamic:
+		if !write || len(text) > len(storage) {
+			return "", len(text), 0, 0, false, {}
+		}
+
+		copy(storage, text)
+		return string(storage[:len(text)]), len(text), 0, len(text), true, {}
+	case .Literal:
+		return literal_decode(storage, src, length_prefix, limits, write)
+	}
+
+	unreachable()
+}
+
+// A string literal (RFC 9204 section 4.1.2) decoded into dst in one pass: a
+// Huffman payload is checked, measured and written together (dst is not
+// sized first). A string dst cannot hold is still checked to its end and
+// measured, and held is false; written counts the octets dst took. With
+// write false nothing is written.
+literal_decode :: proc(
+	dst, src: []u8,
+	length_prefix: u8,
+	limits: Limits,
+	write: bool,
+) -> (
+	value: string,
+	size, consumed, written: int,
+	held: bool,
+	error: Error,
+) {
+	payload, huffman, total, parsed := string_header_valid(src, length_prefix, limits)
+
+	if parsed != nil {
+		return "", 0, 0, 0, false, parsed
+	}
+
+	if write && len(dst) > 0 && bytes.alias(dst, src[:total]) {
+		return "", 0, 0, 0, false, .Overlapping_Buffers
+	}
+
+	if !huffman {
+		size = len(payload)
+
+		if u64(size) > u64(limits.max_string_bytes) {
+			return "", 0, 0, 0, false, .Limit_Exceeded
+		}
+
+		if !write || size > len(dst) {
+			return "", size, total, 0, false, {}
+		}
+
+		copy(dst, payload)
+		return string(dst[:size]), size, total, size, true, {}
+	}
+
+	if !write {
+		measured, failure := hpack.huffman_decode_run(nil, payload, limits.max_string_bytes, false)
+
+		if failure != nil {
+			return "", 0, 0, 0, false, huffman_error(failure)
+		}
+
+		size = measured
+
+		return "", size, total, 0, false, {}
+	}
+
+	room := dst[:min(len(dst), hpack.huffman_decoded_bound(len(payload)))]
+	decoded, failure := hpack.huffman_decode_run(room, payload, limits.max_string_bytes, true)
+
+	// A string that fails is reported written in full: some of it may be.
+	if failure != nil {
+		return "", 0, 0, len(room), false, huffman_error(failure)
+	}
+
+	written = min(decoded, len(room))
+
+	if decoded > len(room) {
+		return "", decoded, total, written, false, {}
+	}
+
+	return string(room[:decoded]), decoded, total, written, true, {}
 }
 
 blocked_find :: proc(slots: []Blocked_Stream, stream_id: u64) -> int {
@@ -740,6 +803,27 @@ block_wait :: proc(dec: ^Decoder, stream_id: u64) -> (Error, Error_Scope) {
 	return .Blocked, .Stream
 }
 
+// What walk_fields read of a section.
+Section_Walk :: struct {
+	count:       int,
+	// The octets of every name and value: what storage is charged.
+	stored:      int,
+	// The storage octets written, which a failed decode leaves for its
+	// caller to wipe.
+	written:     int,
+	required:    u64,
+	// Every name and value holds only the octets RFC 9114 section 4.2
+	// allows (hpack.field_name_valid, hpack.field_value_valid).
+	well_formed: bool,
+	// fields or storage could not take the whole section, which was then
+	// only checked to its end.
+	undersized:  bool,
+}
+
+// One pass over a section's field lines. With write, each field goes to
+// fields, its strings to storage (represent) and its name's token to tokens
+// when tokens has room. Storage is charged every field's octets, borrowed
+// ones included, so it bounds a section as before.
 walk_fields :: proc(
 	table: ^Table,
 	src: []u8,
@@ -747,77 +831,78 @@ walk_fields :: proc(
 	limits: Limits,
 	section_cap: u64,
 	fields: []Field,
+	tokens: []u8,
 	storage: []u8,
-	apply: bool,
+	write: bool,
 ) -> (
-	count, stored: int,
-	min_abs, required: u64,
+	walk: Section_Walk,
 	error: Error,
 	scope: Error_Scope,
 ) {
-	at := 0
 	off := 0
 	section := u64(0)
-	saw := false
-	min_abs = 0
+	walk.well_formed = true
+
 	for off < len(src) {
-		if count >= limits.max_fields {
-			return 0, 0, 0, 0, .Limit_Exceeded, .None
+		if walk.count >= limits.max_fields {
+			return walk, .Limit_Exceeded, .None
 		}
 
+		room := write && !walk.undersized && walk.count < len(fields)
+		rest := storage[walk.stored:] if room && walk.stored <= len(storage) else nil
 		line, decoded, decoded_scope := represent(
 			table,
 			src[off:],
 			base,
 			declared,
 			limits,
-			storage,
-			at,
-			apply,
+			rest,
+			room,
 		)
 
+		if line.written > 0 {
+			walk.written = walk.stored + line.written
+		}
+
 		if decoded != nil {
-			return 0, 0, 0, 0, decoded, decoded_scope
+			return walk, decoded, decoded_scope
 		}
 
 		if line.consumed <= 0 || line.consumed > len(src) - off {
-			return 0, 0, 0, 0, connection_error(.Qpack_Decompression_Failed)
+			return walk, connection_error(.Qpack_Decompression_Failed)
 		}
 
-		add := u64(line.name_len) + u64(line.value_len) + 32
+		add := u64(line.size) + 32
 
 		if section > (~u64(0)) - add || section + add > section_cap {
-			return 0, 0, 0, 0, .Limit_Exceeded, .None
+			return walk, .Limit_Exceeded, .None
 		}
 
 		section += add
 
-		if line.table_ref {
-			if !saw || line.absolute < min_abs {
-				min_abs = line.absolute
-			}
-
-			if line.absolute + 1 > required {
-				required = line.absolute + 1
-			}
-
-			saw = true
+		if line.table_ref && line.absolute + 1 > walk.required {
+			walk.required = line.absolute + 1
 		}
 
-		if apply {
-			if count >= len(fields) {
-				return 0, 0, 0, 0, .Destination_Undersized, .None
+		// A borrowed string takes no storage but is charged to it.
+		if room && line.held && line.size <= len(storage) - walk.stored {
+			fields[walk.count] = line.field
+
+			if walk.count < len(tokens) {
+				tokens[walk.count] = line.facts.token
 			}
 
-			fields[count] = line.field
+			walk.well_formed &&= line.facts.name_valid && line.facts.value_valid
+		} else if write {
+			walk.undersized = true
 		}
 
-		count += 1
-		at = line.at_next
+		walk.count += 1
+		walk.stored += line.size
 		off += line.consumed
 	}
 
-	return count, at, min_abs, required, {}, .None
+	return walk, {}, .None
 }
 
 section_cap :: proc(dec: ^Decoder) -> u64 {
@@ -833,8 +918,9 @@ section_cap :: proc(dec: ^Decoder) -> u64 {
 // complete is true only when src is the entire field section (a finished
 // HEADERS payload). A blocked section returns Error_Kind.Blocked or, at the
 // cap, QPACK_DECOMPRESSION_FAILED. It does not wait. Success consumes len(src).
-// Field strings borrow storage. On error, consumed is 0 and storage is untouched
-// unless a programming bug fails the apply pass after the measure pass.
+// Field strings borrow storage or the static table. storage must not overlap
+// src. On error count and consumed are 0, every field written is cleared,
+// and stored is the storage octets written, which the caller wipes.
 block_decode :: proc(
 	dec: ^Decoder,
 	stream_id: u64,
@@ -848,8 +934,47 @@ block_decode :: proc(
 	error: Error,
 	scope: Error_Scope,
 ) {
+	section: Section_Decoded
+	section, error, scope = section_decode(dec, stream_id, src, fields, nil, storage, complete)
+
+	return section.count, section.stored, section.consumed, section.acknowledge, error, scope
+}
+
+// Clears the fields a failed decode wrote: it reports no fields, so its
+// caller would not know to clear them, and each points into storage.
+fields_wipe :: proc(fields: []Field, count: int) {
+	for &field in fields[:min(count, len(fields))] {
+		field = {}
+	}
+}
+
+// What section_decode read of a section, and learnt of it as it read it.
+Section_Decoded :: struct {
+	count, stored, consumed: int,
+	acknowledge:             bool,
+	// Every field's name and value passed hpack.field_name_valid and
+	// hpack.field_value_valid, as the decoder read them.
+	well_formed:             bool,
+}
+
+// block_decode in one pass, which also gives each field's name token
+// (hpack.field_token) in tokens when tokens has room for it, and whether
+// the section is well formed.
+section_decode :: proc(
+	dec: ^Decoder,
+	stream_id: u64,
+	src: []u8,
+	fields: []Field,
+	tokens: []u8,
+	storage: []u8,
+	complete: bool,
+) -> (
+	section: Section_Decoded,
+	error: Error,
+	scope: Error_Scope,
+) {
 	if dec == nil || !dec.ready || !dec.table.ready {
-		return 0, 0, 0, false, .Invalid_Config, .None
+		return {}, .Invalid_Config, .None
 	}
 
 	ric, base, prefix, decoded, decoded_scope := prefix_decode(
@@ -860,71 +985,64 @@ block_decode :: proc(
 	)
 
 	if decoded != nil {
-		return 0, 0, 0, false, as_qpack(
-			decoded,
-			decoded_scope,
-			complete,
-			.Qpack_Decompression_Failed,
-		)
+		error, scope = as_qpack(decoded, decoded_scope, complete, .Qpack_Decompression_Failed)
+		return {}, error, scope
 	}
 
 	if ric > dec.table.insert_count {
-		return 0, 0, 0, false, block_wait(dec, stream_id)
+		error, scope = block_wait(dec, stream_id)
+		return {}, error, scope
 	}
 
-	body := src[prefix:]
-	measured, need, _, required, walked, walked_scope := walk_fields(
+	if complete && len(storage) > 0 && bytes.alias(storage, src) {
+		return {}, .Overlapping_Buffers, .None
+	}
+
+	walk, walked, walked_scope := walk_fields(
 		&dec.table,
-		body,
+		src[prefix:],
 		base,
 		ric,
 		dec.limits,
 		section_cap(dec),
 		fields,
+		tokens,
 		storage,
-		false,
+		complete,
 	)
+	section.stored = walk.written
+
 	if walked != nil {
-		return 0, 0, 0, false, as_qpack(walked, walked_scope, complete, .Qpack_Decompression_Failed)
+		fields_wipe(fields, walk.count)
+		error, scope = as_qpack(walked, walked_scope, complete, .Qpack_Decompression_Failed)
+		return section, error, scope
 	}
 
 	if !complete {
-		return 0, 0, 0, false, .Need_Input, .None
+		return {}, .Need_Input, .None
 	}
 
-	if required > ric {
-		return 0, 0, 0, false, connection_error(.Qpack_Decompression_Failed)
+	if walk.required > ric {
+		fields_wipe(fields, walk.count)
+		return section, connection_error(.Qpack_Decompression_Failed)
 	}
 
-	if measured > len(fields) || need > len(storage) {
-		return 0, 0, 0, false, .Destination_Undersized, .None
-	}
-
-	if need > 0 && bytes.alias(storage[:need], src) {
-		return 0, 0, 0, false, .Overlapping_Buffers, .None
-	}
-
-	wrote, stored_bytes, _, _, applied, applied_scope := walk_fields(
-		&dec.table,
-		body,
-		base,
-		ric,
-		dec.limits,
-		section_cap(dec),
-		fields,
-		storage,
-		true,
-	)
-	if applied != nil {
-		return 0, 0, 0, false, as_qpack(applied, applied_scope, true, .Qpack_Decompression_Failed)
-	}
-
-	if wrote != measured || stored_bytes != need {
-		return 0, 0, 0, false, connection_error(.Qpack_Decompression_Failed)
+	if walk.undersized {
+		fields_wipe(fields, walk.count)
+		return section, .Destination_Undersized, .None
 	}
 
 	blocked_clear(dec.blocked, stream_id)
-	return wrote, stored_bytes, len(src), ric != 0, {}, .None
+
+	return {
+			count = walk.count,
+			stored = walk.stored,
+			consumed = len(src),
+			acknowledge = ric != 0,
+			well_formed = walk.well_formed,
+		},
+		{},
+		.None
 }
 
 Rep_Kind :: enum u8 {
@@ -1407,12 +1525,6 @@ encoder_one :: proc(
 			return 0, decoded, .None
 		}
 
-		plain, value_n, measured := string_measure_valid(src[n:], 7, limits)
-
-		if measured != nil {
-			return 0, measured, .None
-		}
-
 		name: string
 
 		if head & 0x40 != 0 {
@@ -1439,29 +1551,27 @@ encoder_one :: proc(
 			name = resolved
 		}
 
-		if len(scratch) < len(name) + plain {
-			return 0, .Destination_Undersized, .None
+		name_bytes := transmute([]u8)name
+		room := len(name) <= len(scratch)
+
+		if room && len(name_bytes) > 0 && bytes.alias(name_bytes, scratch) {
+			return 0, .Overlapping_Buffers, .None
 		}
 
-		name_bytes := transmute([]u8)name
+		// The value is checked to its end even when scratch cannot take it.
+		rest := scratch[len(name):] if room else nil
+		value, _, value_n, _, held, value_error := literal_decode(rest, src[n:], 7, limits, room)
 
-		if len(name_bytes) > 0 && bytes.alias(name_bytes, scratch[:len(name) + plain]) {
-			return 0, .Overlapping_Buffers, .None
+		if value_error != nil {
+			return 0, value_error, .None
+		}
+
+		if !held {
+			return 0, .Destination_Undersized, .None
 		}
 
 		if len(name_bytes) > 0 {
 			copy(scratch[:len(name)], name_bytes)
-		}
-
-		value, _, value_error := string_decode_measured(
-			scratch[len(name):len(name) + plain],
-			src[n:],
-			7,
-			limits,
-		)
-
-		if value_error != nil {
-			return 0, value_error, .None
 		}
 
 		stable := string(scratch[:len(name)])
@@ -1474,37 +1584,34 @@ encoder_one :: proc(
 	}
 
 	if head & 0xc0 == 0x40 {
-		name_plain, name_n, name_error := string_measure_valid(src, 5, limits)
+		// Each string is checked to its end even when scratch cannot take it.
+		name, name_size, name_n, _, name_held, name_error := literal_decode(
+			scratch,
+			src,
+			5,
+			limits,
+			true,
+		)
 
 		if name_error != nil {
 			return 0, name_error, .None
 		}
 
-		value_plain, value_n, value_error := string_measure_valid(src[name_n:], 7, limits)
+		rest := scratch[name_size:] if name_held else nil
+		value, _, value_n, _, value_held, value_error := literal_decode(
+			rest,
+			src[name_n:],
+			7,
+			limits,
+			name_held,
+		)
 
 		if value_error != nil {
 			return 0, value_error, .None
 		}
 
-		if len(scratch) < name_plain + value_plain {
+		if !value_held {
 			return 0, .Destination_Undersized, .None
-		}
-
-		name, _, decoded_name := string_decode_measured(scratch[:name_plain], src, 5, limits)
-
-		if decoded_name != nil {
-			return 0, decoded_name, .None
-		}
-
-		value, _, decoded_value := string_decode_measured(
-			scratch[name_plain:name_plain + value_plain],
-			src[name_n:],
-			7,
-			limits,
-		)
-
-		if decoded_value != nil {
-			return 0, decoded_value, .None
 		}
 
 		if error, scope := insert_staged(table, name, value, scratch); error != nil {
@@ -2938,6 +3045,9 @@ string_encode :: proc(
 Entry :: struct {
 	name_off, name_len:   u32,
 	value_off, value_len: u32,
+	// What a decoder table learnt of the entry as it was inserted
+	// (Table.facts), for every field line that references it.
+	facts:                hpack.Field_Facts,
 }
 
 Table :: struct {
@@ -2952,6 +3062,9 @@ Table :: struct {
 	origin:       int,
 	used:         int,
 	max_name:     u32,
+	// A decoder's table: each insert looks up its name's token and checks
+	// its name and value once (Entry.facts). An encoder's does not.
+	facts:        bool,
 	ready:        bool,
 }
 
@@ -3008,6 +3121,32 @@ table_field :: proc(table: ^Table, absolute: u64) -> (name, value: string, ok: b
 	value = string(table.bytes[entry.value_off:entry.value_off + entry.value_len])
 
 	return name, value, true
+}
+
+// table_field with the entry's facts (Entry.facts).
+table_entry :: proc(
+	table: ^Table,
+	absolute: u64,
+) -> (
+	name, value: string,
+	facts: hpack.Field_Facts,
+	ok: bool,
+) {
+	if table == nil || !table.ready || table.live == 0 {
+		return "", "", {}, false
+	}
+
+	oldest := table.insert_count - u64(table.live)
+
+	if absolute < oldest || absolute >= table.insert_count {
+		return "", "", {}, false
+	}
+
+	entry := table.entries[(table.oldest + int(absolute - oldest)) % len(table.entries)]
+	name = string(table.bytes[entry.name_off:entry.name_off + entry.name_len])
+	value = string(table.bytes[entry.value_off:entry.value_off + entry.value_len])
+
+	return name, value, entry.facts, true
 }
 
 // relative 0 is the most recently inserted entry (encoder-stream indexing).
@@ -3317,6 +3456,10 @@ table_insert :: proc(
 		value_len = u32(len(value)),
 	}
 
+	if table.facts {
+		table.entries[index].facts = hpack.field_facts({ name = stable_name, value = stable_value })
+	}
+
 	table.used += nbytes
 	table.size += cost
 	table.live += 1
@@ -3438,6 +3581,17 @@ static_get :: proc(index: u64) -> (Field, bool) {
 	}
 
 	return STATIC_TABLE[index], true
+}
+
+// The token (hpack.field_token) of each static entry's name: the HPACK
+// static table's first index with that name, or 255 (FIELD_TOKEN_NONE).
+@(rodata)
+STATIC_TOKENS := [STATIC_COUNT]u8 {
+	1, 4, 21, 25, 28, 32, 33, 34, 40, 41, 44, 45, 46, 51, 55, 2, 2, 2, 2, 2, 2, 2, 6, 6, 8, 8, 8,
+	8, 8, 19, 19, 16, 18, 255, 255, 20, 24, 24, 24, 24, 24, 24, 26, 26, 31, 31, 31, 31, 31, 31,
+	31, 31, 31, 31, 31, 50, 56, 56, 56, 59, 59, 255, 255, 8, 8, 8, 8, 8, 8, 8, 8, 8, 17, 255, 255,
+	255, 255, 255, 255, 255, 255, 255, 255, 255, 23, 255, 255, 255, 255, 42, 255, 255, 54, 255,
+	255, 58, 255, 255, 255,
 }
 
 // The next static entry with the same name as each entry, or -1.
