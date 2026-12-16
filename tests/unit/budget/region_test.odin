@@ -103,3 +103,25 @@ a_sharded_pool_splits_its_slots_among_workers_and_the_overflow :: proc(t: ^testi
 	testing.expect_value(t, sharded_pool_init(&sharded, region, 64, nil), Allocator_Error.Invalid_Argument)
 	testing.expect_value(t, sharded_pool_init(&sharded, region[:100], 64, pools[:]), Allocator_Error.Invalid_Argument)
 }
+
+@(test)
+a_sharded_pool_keeps_what_it_is_asked_to_keep_up_to_an_equal_part :: proc(t: ^testing.T) {
+	region := fixed_region(1000, 64)
+	defer fixed_region_free(region)
+	pools: [3]Block_Pool
+	sharded: Sharded_Pool
+	testing.expect_value(t, sharded_pool_init(&sharded, region, 64, pools[:], 100), Allocator_Error.None)
+	for &pool in sharded.pools {
+		testing.expect_value(t, pool.spares, 100)
+		testing.expect_value(t, pool.keep, 100)
+	}
+	testing.expect_value(t, sharded.overflow.count, 700)
+	sharded_pool_destroy(&sharded)
+
+	testing.expect_value(t, sharded_pool_init(&sharded, region, 64, pools[:], 1000), Allocator_Error.None)
+	testing.expect_value(t, sharded.pools[0].keep, 250)
+	testing.expect_value(t, sharded.overflow.count, 250)
+	sharded_pool_destroy(&sharded)
+
+	testing.expect_value(t, sharded_pool_init(&sharded, region, 64, pools[:], -1), Allocator_Error.Invalid_Argument)
+}

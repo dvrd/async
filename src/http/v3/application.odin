@@ -2079,6 +2079,7 @@ live_adopt_config :: proc(s: ^Live) -> quic.Adopt_Config {
 			send_pool = RECEIVE_CONNECTION_WINDOW,
 			recv_pool = 0,
 			allocator = live_allocator(s),
+			store = s.config.stream_store,
 		},
 		max_datagram = 1200,
 		next_send_pn = s.next_pn[2],

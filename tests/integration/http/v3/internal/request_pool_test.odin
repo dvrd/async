@@ -15,9 +15,13 @@ import "shared:async/tls"
 Pool_Test_Blocks :: struct {
 	pool:    budget.Block_Pool,
 	pages:   budget.Block_Pool,
+	streams: budget.Block_Pool,
 	region:  []u8,
 	regions: []u8,
+	stream_region: []u8,
 }
+
+POOL_TEST_STREAM_BLOCKS :: 2048
 
 pool_test_blocks :: proc(count: int) -> ^Pool_Test_Blocks {
 	stride := request_block_bytes(listener_config_default())
@@ -26,19 +30,31 @@ pool_test_blocks :: proc(count: int) -> ^Pool_Test_Blocks {
 	assert(failed == nil)
 	pages, pages_failed := mem.alloc_bytes(count * SLOT_PAGE_BYTES, budget.BLOCK_ALIGNMENT, runtime.heap_allocator())
 	assert(pages_failed == nil)
-	blocks.region, blocks.regions = region, pages
+	streams, streams_failed := mem.alloc_bytes(
+		POOL_TEST_STREAM_BLOCKS * quic.STREAM_STORE_STRIDE,
+		budget.BLOCK_ALIGNMENT,
+		runtime.heap_allocator(),
+	)
+	assert(streams_failed == nil)
+	blocks.region, blocks.regions, blocks.stream_region = region, pages, streams
 	assert(budget.block_pool_init_fixed(&blocks.pool, region, stride, count, nil) == .None)
 	assert(budget.block_pool_init_fixed(&blocks.pages, pages, SLOT_PAGE_BYTES, count, nil) == .None)
+	stream_stride := quic.STREAM_STORE_STRIDE
+	stream_count := POOL_TEST_STREAM_BLOCKS
+	assert(budget.block_pool_init_fixed(&blocks.streams, streams, stream_stride, stream_count, nil) == .None)
 	return blocks
 }
 
 pool_test_blocks_free :: proc(blocks: ^Pool_Test_Blocks) {
 	budget.block_pool_destroy(&blocks.pool)
 	budget.block_pool_destroy(&blocks.pages)
+	budget.block_pool_destroy(&blocks.streams)
 	sanitizer.address_unpoison(blocks.region)
 	sanitizer.address_unpoison(blocks.regions)
+	sanitizer.address_unpoison(blocks.stream_region)
 	_ = mem.free_bytes(blocks.region, runtime.heap_allocator())
 	_ = mem.free_bytes(blocks.regions, runtime.heap_allocator())
+	_ = mem.free_bytes(blocks.stream_region, runtime.heap_allocator())
 	free(blocks, runtime.heap_allocator())
 }
 
@@ -52,6 +68,11 @@ pool_test_listen :: proc(t: ^testing.T, server: ^Abuse_Server, store: ^tls.Certi
 	server.listener.config.on_request_release = abuse_release
 	server.listener.config.request_pool = &blocks.pool
 	server.listener.config.page_pool = &blocks.pages
+	server.listener.config.stream_store = {
+		pool   = &blocks.streams,
+		base   = raw_data(blocks.stream_region),
+		blocks = POOL_TEST_STREAM_BLOCKS,
+	}
 	port, ok := listener_listen(&server.listener)
 	assert(ok)
 	return port
@@ -191,6 +212,7 @@ h3_requests_allocate_nothing_once_warm :: proc(t: ^testing.T) {
 		counter.sites[:min(count, len(counter.sites))],
 	)
 	testing.expect(t, budget.block_pool_out(&blocks.pool) <= REQUEST_STREAMS, "a block for each request in flight at most")
+	testing.expect(t, blocks.streams.stats.reused > 0, "the stream blocks did not come from the store")
 }
 
 @(test)

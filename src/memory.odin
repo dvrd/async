@@ -6,6 +6,7 @@ import "core:sync"
 import "core:time"
 import "budget"
 import http3 "http/v3"
+import "quic"
 import rt "runtime"
 import tls_api "tls"
 
@@ -30,6 +31,8 @@ SERVER_REQUEST_RECORD_SHARE_PERCENT :: 2
 
 SERVER_WS_SESSION_SHARE_PERCENT :: 5
 
+SERVER_QUIC_STREAM_SHARE_PERCENT :: 10
+
 SERVER_TLS_CONNECTION_BATCHES :: 2
 SERVER_TLS_CONTROL_BYTES :: 64
 #assert(SERVER_TLS_CONTROL_BYTES >= tls_api.SERVER_ASYNC_CONTROL_BYTES)
@@ -44,7 +47,8 @@ SERVER_POOL_H1_BUFFER :: 6
 SERVER_POOL_CONNECTION :: 7
 SERVER_POOL_REQUEST_RECORD :: 8
 SERVER_POOL_WS_SESSION :: 9
-SERVER_POOLS :: 10
+SERVER_POOL_QUIC_STREAM :: 10
+SERVER_POOLS :: 11
 
 SERVER_MIN_BLOCKS_PER_SHARE :: 2
 SERVER_MIN_LARGE_PER_SHARE :: 1
@@ -53,6 +57,7 @@ SERVER_MIN_TLS_PER_SHARE :: 1
 SERVER_MIN_H1_BUFFERS_PER_SHARE :: 3
 SERVER_MIN_REQUEST_RECORDS_PER_SHARE :: 1
 SERVER_MIN_WS_SESSIONS :: 1
+SERVER_MIN_QUIC_STREAMS_PER_SHARE :: 4 * quic.STREAM_FLOOR_BLOCKS
 
 SERVER_MEMORY_SEARCH_MAX :: i64(1) << 62
 
@@ -163,6 +168,21 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 		name    = "h3.slot_page",
 		stride  = http3.SLOT_PAGE_BYTES,
 		count   = h3_requests,
+		align   = budget.BLOCK_ALIGNMENT,
+		sharded = true,
+	}
+
+	quic_blocks := 0
+
+	if .HTTP3 in needs.protocols {
+		quic_share := rest / 100 * SERVER_QUIC_STREAM_SHARE_PERCENT
+		quic_blocks = int(quic_share / quic.STREAM_STORE_STRIDE)
+	}
+
+	plan.specs[SERVER_POOL_QUIC_STREAM] = {
+		name    = "quic.stream_block",
+		stride  = quic.STREAM_STORE_STRIDE,
+		count   = quic_blocks,
 		align   = budget.BLOCK_ALIGNMENT,
 		sharded = true,
 	}
@@ -316,8 +336,10 @@ server_memory_plan_enough :: proc(plan: Server_Memory_Plan, needs: Server_Memory
 
 	if .HTTP3 in needs.protocols {
 		h3 := plan.specs[SERVER_POOL_H3_REQUEST].count
+		streams := plan.specs[SERVER_POOL_QUIC_STREAM].count
 
 		if h3 / shares < SERVER_MIN_H3_PER_SHARE do return false
+		if streams / shares < SERVER_MIN_QUIC_STREAMS_PER_SHARE do return false
 	}
 
 	if .HTTP1 in needs.protocols {
@@ -429,10 +451,11 @@ server_memory :: proc(s: ^Server) -> Server_Memory {
 		SERVER_POOL_H1_BUFFER     = &s._blocks.buffers,
 		SERVER_POOL_REQUEST_RECORD = &s._records_pools.requests,
 		SERVER_POOL_WS_SESSION     = &s._records_pools.sessions,
+		SERVER_POOL_QUIC_STREAM    = &s._h3_requests.streams,
 	}
 
 	for pool, index in sharded {
-		if pool == nil {
+		if pool == nil || pool.pools == nil {
 			continue
 		}
 
@@ -498,6 +521,7 @@ server_memory_begin :: proc(s: ^Server, workers: int) -> Error {
 			budget.region_slice(&s._region, plan, SERVER_POOL_H3_REQUEST),
 			plan.specs[SERVER_POOL_H3_REQUEST].stride,
 			budget.region_slice(&s._region, plan, SERVER_POOL_H3_PAGE),
+			budget.region_slice(&s._region, plan, SERVER_POOL_QUIC_STREAM),
 			s._config.allocator,
 		)
 

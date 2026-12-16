@@ -2423,6 +2423,7 @@ internal	H3_Live_Config.max_request_field_bytes	field	int
 internal	H3_Live_Config.max_request_streams	field	int
 internal	H3_Live_Config.request_pool	field	^budget.Block_Pool
 internal	H3_Live_Config.page_pool	field	^budget.Block_Pool
+internal	H3_Live_Config.stream_store	field	quic.Stream_Store
 internal	H3_Live_Config.max_connections_per_address	field	int
 internal	H3_Live_Config.retry_above	field	int
 internal	H3_Live_Config.receive_buffer_bytes	field	int
@@ -2534,6 +2535,8 @@ internal	H3_Request_Phases.large_body_threshold	field	int
 internal	H3_Request_Pools	struct	struct
 internal	H3_Request_Pools.requests	field	budget.Sharded_Pool
 internal	H3_Request_Pools.pages	field	budget.Sharded_Pool
+internal	H3_Request_Pools.streams	field	budget.Sharded_Pool
+internal	H3_Request_Pools.region	field	[]u8
 internal	H3_Request_Pools.storage	field	[]budget.Block_Pool
 internal	H3_Request_Pools.allocator	field	mem.Allocator
 internal	H3_Request_Pools.gauge	field	^Load_Gauge
@@ -2803,6 +2806,13 @@ internal	QUIC_Retry_Token_Error.Clock	member	-
 internal	QUIC_Retry_Token_Error.Limited	member	-
 internal	QUIC_Retry_Tokens	alias	quic_api.Retry_Tokens
 internal	QUIC_Retry_Tokens	target	struct
+internal	QUIC_STREAM_FLOOR_BLOCKS	alias	quic_api.STREAM_FLOOR_BLOCKS
+internal	QUIC_STREAM_FLOOR_BLOCKS	target	type_of(CONNECTION_MAX_RECEIVE)
+internal	QUIC_Stream_Store	alias	quic_api.Stream_Store
+internal	QUIC_Stream_Store	target	struct
+internal	QUIC_Stream_Store.pool	field	^budget.Block_Pool
+internal	QUIC_Stream_Store.base	field	[^]u8
+internal	QUIC_Stream_Store.blocks	field	int
 internal	REQUEST_BLOCK_BYTES	const	untyped integer
 internal	Reserve_Metrics	alias	rt.Reserve_Metrics
 internal	Reserve_Metrics	target	struct
@@ -2863,6 +2873,7 @@ internal	SERVER_MIN_BLOCKS_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_H1_BUFFERS_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_H3_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_LARGE_PER_SHARE	const	untyped integer
+internal	SERVER_MIN_QUIC_STREAMS_PER_SHARE	const	type_of(quic.STREAM_FLOOR_BLOCKS)
 internal	SERVER_MIN_REQUEST_RECORDS_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_TLS_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_WS_SESSIONS	const	untyped integer
@@ -2871,12 +2882,14 @@ internal	SERVER_POOL_CONNECTION	const	untyped integer
 internal	SERVER_POOL_H1_BUFFER	const	untyped integer
 internal	SERVER_POOL_H3_PAGE	const	untyped integer
 internal	SERVER_POOL_H3_REQUEST	const	untyped integer
+internal	SERVER_POOL_QUIC_STREAM	const	untyped integer
 internal	SERVER_POOL_REQUEST_BLOCK	const	untyped integer
 internal	SERVER_POOL_REQUEST_LARGE	const	untyped integer
 internal	SERVER_POOL_REQUEST_RECORD	const	untyped integer
 internal	SERVER_POOL_TLS_BATCH	const	untyped integer
 internal	SERVER_POOL_TLS_RECORD	const	untyped integer
 internal	SERVER_POOL_WS_SESSION	const	untyped integer
+internal	SERVER_QUIC_STREAM_SHARE_PERCENT	const	untyped integer
 internal	SERVER_RECORD_EVICT_BATCH	const	untyped integer
 internal	SERVER_RECORD_EVICT_QUIET	alias	time.Second
 internal	SERVER_RECORD_TEND	const	type_of(time.Millisecond)
@@ -4148,9 +4161,9 @@ internal	h3_release_error	proc	proc(l: ^H3_Server, r: ^http3.Server_Request) -> 
 internal	h3_request_allocator	proc	proc(request: ^H3_Request) -> mem.Allocator
 internal	h3_request_block_bytes	proc	proc(config: H3_Server_Config) -> int
 internal	h3_request_defer	proc	proc(l: ^H3_Server, id: H3_Stream_Id) -> (Deferred_Producer, Error)
-internal	h3_request_pool_of	proc	proc(p: ^H3_Request_Pools, worker: int) -> (requests, pages: ^budget.Block_Pool)
+internal	h3_request_pool_of	proc	proc(p: ^H3_Request_Pools, worker: int) -> (requests, pages: ^budget.Block_Pool, streams: quic.Stream_Store)
 internal	h3_request_pools_destroy	proc	proc(p: ^H3_Request_Pools)
-internal	h3_request_pools_init	proc	proc(p: ^H3_Request_Pools, gauge: ^Load_Gauge, workers: int, requests: []u8, stride: int, pages: []u8, allocator: mem.Allocator) -> budget.Error
+internal	h3_request_pools_init	proc	proc(p: ^H3_Request_Pools, gauge: ^Load_Gauge, workers: int, requests: []u8, stride: int, pages: []u8, streams: []u8, allocator: mem.Allocator) -> budget.Error
 internal	h3_request_read	proc	proc(l: ^H3_Server, id: H3_Stream_Id, buffer: []u8) -> (int, Error)
 internal	h3_request_streams	proc	proc(config: H3_Server_Config) -> int
 internal	h3_request_trailers	proc	proc(l: ^H3_Server, id: H3_Stream_Id) -> []http.Header

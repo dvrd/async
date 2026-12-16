@@ -560,7 +560,7 @@ write :: proc(c: ^Connection, id: u64, data: []u8, fin: bool) -> (int, Connectio
 	end := buf.send_base + u64(buf.n)
 
 	if len(data) > c.streams.window[.Send] - buf.n ||
-	   win_missing(c, buf, .Send, end, end + u64(len(data))) > pool_room(c, .Send) {
+	   !pool_has(c, .Send, win_missing(c, buf, .Send, end, end + u64(len(data)))) {
 		if fresh {
 			unopen(c, buf)
 		}
@@ -1250,11 +1250,12 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 	}
 
 	recv_blocks := 0
+	frontier_blocks := 0
 	streams_walk: Parsed_Walk = ---
 	walk_start(&streams_walk, &parsed)
 
 	for f in walk_streams(&streams_walk) {
-		fits, beyond_credit := stream_fits_recv(c, f, &recv_blocks)
+		fits, beyond_credit := stream_fits_recv(c, f, &recv_blocks, &frontier_blocks)
 
 		if beyond_credit {
 			fail(c, "stream flow control", 0x3)
@@ -2315,6 +2316,7 @@ stream_fits_recv :: proc(
 	c: ^Connection,
 	f: Stream_Frame,
 	need: ^int,
+	frontier_need: ^int = nil,
 ) -> (fits: bool, beyond_credit: bool) {
 	if u64(len(f.data)) > max(u64) - f.offset {
 		return false, false
@@ -2348,8 +2350,25 @@ stream_fits_recv :: proc(
 		return false, false
 	}
 
-	need^ += win_missing(c, buf, .Recv, max(f.offset, base), end)
-	return need^ <= pool_room(c, .Recv), false
+	missing := win_missing(c, buf, .Recv, max(f.offset, base), end)
+	need^ += missing
+	frontier := base
+
+	if buf != nil {
+		frontier += u64(buf.recv_n)
+	}
+
+	floor := 0
+
+	if frontier_need != nil {
+		if f.offset <= frontier && end > frontier {
+			frontier_need^ += missing
+		}
+
+		floor = frontier_need^
+	}
+
+	return pool_has(c, .Recv, need^, floor), false
 }
 
 apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: ^Parsed) -> Connection_Error {

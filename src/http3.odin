@@ -84,6 +84,8 @@ H3_Server_Config :: struct {
 H3_Request_Pools :: struct {
 	requests:  budget.Sharded_Pool,
 	pages:     budget.Sharded_Pool,
+	streams:   budget.Sharded_Pool,
+	region:    []u8,
 	storage:   []budget.Block_Pool,
 	allocator: mem.Allocator,
 	gauge:     ^Load_Gauge,
@@ -97,12 +99,13 @@ h3_request_pools_init :: proc(
 	requests: []u8,
 	stride: int,
 	pages: []u8,
+	streams: []u8,
 	allocator: mem.Allocator,
 ) -> budget.Error {
 	assert(workers > 0)
 	assert(stride % budget.BLOCK_ALIGNMENT == 0)
-	storage := make([]budget.Block_Pool, 2 * workers, allocator) or_return
-	p^ = { storage = storage, allocator = allocator, gauge = gauge }
+	storage := make([]budget.Block_Pool, 3 * workers, allocator) or_return
+	p^ = { storage = storage, allocator = allocator, gauge = gauge, region = streams }
 	initialized := budget.sharded_pool_init(&p.requests, requests, stride, storage[:workers])
 
 	if initialized == .None {
@@ -110,7 +113,17 @@ h3_request_pools_init :: proc(
 			&p.pages,
 			pages,
 			http3.SLOT_PAGE_BYTES,
-			storage[workers:],
+			storage[workers:2 * workers],
+		)
+	}
+
+	if initialized == .None && len(streams) > 0 {
+		initialized = budget.sharded_pool_init(
+			&p.streams,
+			streams,
+			quic.STREAM_STORE_STRIDE,
+			storage[2 * workers:],
+			len(streams) / quic.STREAM_STORE_STRIDE,
 		)
 	}
 
@@ -120,7 +133,7 @@ h3_request_pools_init :: proc(
 		return initialized
 	}
 
-	p.counted = i64(len(requests) + len(pages))
+	p.counted = i64(len(requests) + len(pages) + len(streams))
 	sync.atomic_add(&gauge.shards[0].bytes, p.counted)
 	return nil
 }
@@ -132,6 +145,10 @@ h3_request_pools_destroy :: proc(p: ^H3_Request_Pools) {
 
 	budget.sharded_pool_destroy(&p.requests)
 	budget.sharded_pool_destroy(&p.pages)
+	if p.streams.pools != nil {
+		budget.sharded_pool_destroy(&p.streams)
+	}
+
 	sync.atomic_sub(&p.gauge.shards[0].bytes, p.counted)
 	delete(p.storage, p.allocator)
 	p^ = {}
@@ -142,14 +159,24 @@ h3_request_pool_of :: proc(
 	worker: int,
 ) -> (
 	requests, pages: ^budget.Block_Pool,
+	streams: quic.Stream_Store,
 ) {
 	if p == nil || p.storage == nil {
-		return nil, nil
+		return nil, nil, {}
 	}
 
 	assert(worker >= 1)
 	assert(worker <= len(p.requests.pools))
-	return &p.requests.pools[worker - 1], &p.pages.pools[worker - 1]
+
+	if p.streams.pools != nil {
+		streams = {
+			pool   = &p.streams.pools[worker - 1],
+			base   = raw_data(p.region),
+			blocks = len(p.region) / quic.STREAM_STORE_STRIDE,
+		}
+	}
+
+	return &p.requests.pools[worker - 1], &p.pages.pools[worker - 1], streams
 }
 
 h3_record_request_bytes :: proc(config: H3_Server_Config) -> int {
@@ -353,7 +380,7 @@ h3_server_open :: proc(
 		live.early_request_data = l
 	}
 
-	live.request_pool, live.page_pool = h3_request_pool_of(
+	live.request_pool, live.page_pool, live.stream_store = h3_request_pool_of(
 		settings.request_pools,
 		int(task.affinity_worker),
 	)

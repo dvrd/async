@@ -138,6 +138,7 @@ Live_Config :: struct {
 	max_request_streams:     int,
 	request_pool:            ^budget.Block_Pool,
 	page_pool:               ^budget.Block_Pool,
+	stream_store:            quic.Stream_Store,
 	max_connections_per_address: int,
 	retry_above:             int,
 	receive_buffer_bytes:    int,

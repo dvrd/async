@@ -1,6 +1,8 @@
 package tests
 
+import "base:sanitizer"
 import "core:mem"
+import "shared:async/budget"
 import "core:testing"
 import "core:time"
 import http3 "shared:async/http/v3"
@@ -1054,4 +1056,98 @@ conn_no_max_stream_data_after_the_final_size_is_known :: proc(t: ^testing.T) {
 	fin: bool
 	rn, fin, re = quic.read(p.server, 0, got[:])
 	testing.expect(t, rn == 1 && fin && re == .None)
+}
+
+Test_Stream_Store :: struct {
+	pool:   budget.Block_Pool,
+	region: []u8,
+}
+
+test_stream_store :: proc(count: int) -> ^Test_Stream_Store {
+	store := new(Test_Stream_Store)
+	region, failed := mem.alloc_bytes(count * quic.STREAM_STORE_STRIDE, budget.BLOCK_ALIGNMENT)
+	assert(failed == nil)
+	store.region = region
+	initialized := budget.block_pool_init_fixed(&store.pool, region, quic.STREAM_STORE_STRIDE, count, nil)
+	assert(initialized == .None)
+	return store
+}
+
+test_stream_store_free :: proc(store: ^Test_Stream_Store) {
+	budget.block_pool_destroy(&store.pool)
+	sanitizer.address_unpoison(store.region)
+	_ = mem.free_bytes(store.region)
+	free(store)
+}
+
+test_store_windows :: proc(store: ^Test_Stream_Store) -> quic.Stream_Windows {
+	windows := bulk_windows()
+	windows.store = {
+		pool   = &store.pool,
+		base   = raw_data(store.region),
+		blocks = len(store.region) / quic.STREAM_STORE_STRIDE,
+	}
+	return windows
+}
+
+@(test)
+conn_stream_store_exhaustion_holds_data_back :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	STORE :: 24
+	store := test_stream_store(STORE)
+	defer test_stream_store_free(store)
+	limits := wide_limits()
+	limits.max_stream_data = BULK_WINDOW
+	limits.recv_max_stream_data = BULK_WINDOW
+	p := open_pair(t, limits, false, test_store_windows(store))
+	settle(t, p)
+	testing.expect_value(t, p.client.streams.floor_n, quic.STREAM_FLOOR_BLOCKS)
+	testing.expect_value(t, p.server.streams.floor_n, quic.STREAM_FLOOR_BLOCKS)
+	testing.expect_value(t, p.client.streams.quota[.Send], STORE / quic.STREAM_STORE_SHARE)
+	bulk_transfer(t, p)
+	testing.expect(t, store.pool.stats.exhausted > 0, "the store never ran out")
+	testing.expect(t, store.pool.peak <= STORE)
+	close_pair(p)
+	testing.expect_value(t, budget.block_pool_out(&store.pool), 0)
+}
+
+@(test)
+conn_stalled_connection_leaves_the_store_to_a_live_one :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	STORE :: 64
+	store := test_stream_store(STORE)
+	defer test_stream_store_free(store)
+	limits := wide_limits()
+	limits.max_stream_data = BULK_WINDOW
+	limits.recv_max_stream_data = BULK_WINDOW
+	stalled := open_pair(t, limits, false, test_store_windows(store))
+	settle(t, stalled)
+	live := open_pair(t, limits, false, test_store_windows(store))
+	settle(t, live)
+
+	chunk: [4096]u8
+	written := 0
+	for _ in 0 ..< 400 {
+		for {
+			n := min(quic.stream_send_room(stalled.client, 0), len(chunk))
+			if n == 0 do break
+			wn, e := quic.write(stalled.client, 0, chunk[:n], false)
+			if e != .None do break
+			written += wn
+		}
+		_, _ = post(stalled, stalled.client, {})
+		_, _ = post(stalled, stalled.server, {})
+		testing.expect_value(t, deliver(stalled, i64(stalled.link.now) + 2), quic.Connection_Error.None)
+	}
+
+	share := STORE / quic.STREAM_STORE_SHARE
+	testing.expect(t, written > 0, "the stalled stream sent nothing")
+	testing.expect(t, stalled.server.streams.held[.Recv] <= share, "the stalled reader took more than its share")
+	testing.expect(t, stalled.client.streams.held[.Send] <= share, "the stalled writer took more than its share")
+	testing.expect(t, quic.established(stalled.server) && quic.established(stalled.client), "the stall failed a connection")
+
+	bulk_transfer(t, live)
+	close_pair(live)
+	close_pair(stalled)
+	testing.expect_value(t, budget.block_pool_out(&store.pool), 0)
 }

@@ -146,11 +146,18 @@ sharded_pool_init :: proc(
 	region: []u8,
 	stride: int,
 	pools: []Block_Pool,
+	keep_each := 0,
 ) -> Allocator_Error {
 	if sharded == nil || len(pools) == 0 do return .Invalid_Argument
 	if !block_region_valid(region, stride) do return .Invalid_Argument
+	if keep_each < 0 do return .Invalid_Argument
 	count := len(region) / stride
 	keep := sharded_pool_keep(count, len(pools))
+
+	if keep_each > 0 {
+		keep = min(keep_each, count / (len(pools) + 1))
+	}
+
 	cached := len(pools) * keep * stride
 	sharded.pools, sharded.count = pools, count
 	block_overflow_init(&sharded.overflow, region[cached:], stride) or_return

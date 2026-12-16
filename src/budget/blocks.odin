@@ -552,7 +552,12 @@ block_pool_destroy :: proc(pool: ^Block_Pool) {
 
 block_take :: proc(pool: ^Block_Pool) -> ([^]u8, Error) {
 	if pool.fixed {
-		if !block_pool_ready(pool, 1) do return nil, Allocator_Error.Exhausted
+		if pool.spares > 0 {
+			block_claim(pool)
+		} else if !block_pool_ready(pool, 1) {
+			return nil, Allocator_Error.Exhausted
+		}
+
 	} else {
 		block_claim(pool)
 		if pool.spare == nil do block_pool_drain(pool)
