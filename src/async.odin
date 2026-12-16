@@ -259,6 +259,7 @@ budget_pin_allocator :: budget.pin_allocator
 // budget/region.odin
 Budget_Pool_Spec :: budget.Pool_Spec
 Budget_Pool_View :: budget.Pool_View
+Budget_Memory_Plan :: budget.Memory_Plan
 // Block_Pools, a root record, holds two.
 Budget_Sharded_Pool :: budget.Sharded_Pool
 

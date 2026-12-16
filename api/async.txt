@@ -1225,6 +1225,11 @@ internal	Budget_Job_Phase.Running	member	-
 internal	Budget_Job_Phase.Held	member	-
 internal	Budget_Lease	alias	budget.Lease
 internal	Budget_Lease	target	struct
+internal	Budget_Memory_Plan	alias	budget.Memory_Plan
+internal	Budget_Memory_Plan	target	struct
+internal	Budget_Memory_Plan.specs	field	[]Pool_Spec
+internal	Budget_Memory_Plan.region_bytes	field	i64
+internal	Budget_Memory_Plan.kernel_bytes	field	i64
 internal	Budget_Pool_Spec	alias	budget.Pool_Spec
 internal	Budget_Pool_Spec	target	struct
 internal	Budget_Pool_Spec.name	field	string
@@ -2777,6 +2782,7 @@ internal	SERVER_ACCEPT_RETRY	const	type_of(time.Millisecond)
 internal	SERVER_BUILD_MEMORY_LIMIT	const	type_of(config)
 internal	SERVER_CLOSE_TIMEOUT	const	type_of(time.Second)
 internal	SERVER_CODING_POLL	const	type_of(time.Millisecond)
+internal	SERVER_CONNECTION_SHARE_PERCENT	const	untyped integer
 internal	SERVER_DEFAULT_BACKLOG	const	untyped integer
 internal	SERVER_DEFAULT_HANDSHAKES	const	untyped integer
 internal	SERVER_DEFAULT_REQUEST_BYTES	alias	H1_DEFAULT_REQUEST_BYTES
@@ -2791,15 +2797,19 @@ internal	SERVER_MIN_BLOCKS_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_H1_BUFFERS_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_H3_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_LARGE_PER_SHARE	const	untyped integer
+internal	SERVER_MIN_REQUEST_RECORDS_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_TLS_PER_SHARE	const	untyped integer
 internal	SERVER_POOLS	const	untyped integer
+internal	SERVER_POOL_CONNECTION	const	untyped integer
 internal	SERVER_POOL_H1_BUFFER	const	untyped integer
 internal	SERVER_POOL_H3_PAGE	const	untyped integer
 internal	SERVER_POOL_H3_REQUEST	const	untyped integer
 internal	SERVER_POOL_REQUEST_BLOCK	const	untyped integer
 internal	SERVER_POOL_REQUEST_LARGE	const	untyped integer
+internal	SERVER_POOL_REQUEST_RECORD	const	untyped integer
 internal	SERVER_POOL_TLS_BATCH	const	untyped integer
 internal	SERVER_POOL_TLS_RECORD	const	untyped integer
+internal	SERVER_REQUEST_RECORD_SHARE_PERCENT	const	untyped integer
 internal	SERVER_REQUEST_SHARE_PERCENT	const	untyped integer
 internal	SERVER_SEND_BUFFER	const	untyped integer
 internal	SERVER_TLS_CONNECTION_BATCHES	const	untyped integer
@@ -2844,8 +2854,6 @@ internal	Server_Connection.active	field	bool
 internal	Server_Connection.deferred	field	Deferred
 internal	Server_Connection.deferred_begun	field	bool
 internal	Server_Connection.going_away	field	bool
-internal	Server_Connection.h2_spare	field	[H2_SPARE_STREAMS]^Server_Request
-internal	Server_Connection.h2_spares	field	int
 internal	Server_Connection.idle	field	bool
 internal	Server_Connection_Phase	enum	enum u8
 internal	Server_Connection_Phase.Begin	member	-
@@ -2885,6 +2893,14 @@ internal	Server_Memory_Shape.h3_block_bytes	field	int
 internal	Server_Memory_Shape.protocols	field	bit_set[Protocol]
 internal	Server_Memory_Shape.tls	field	bool
 internal	Server_Memory_Shape.head_bytes	field	int
+internal	Server_Memory_Shape.connections	field	int
+internal	Server_Record_Pools	struct	struct
+internal	Server_Record_Pools.connections	field	^budget.Block_Pool
+internal	Server_Record_Pools.connection	field	budget.Block_Pool
+internal	Server_Record_Pools.requests	field	budget.Sharded_Pool
+internal	Server_Record_Pools.storage	field	[]budget.Block_Pool
+internal	Server_Record_Pools.allocator	field	mem.Allocator
+internal	Server_Record_Pools.counted	field	i64
 internal	Session.usable	field	bool
 internal	Session.alpn	field	[255]u8
 internal	Session.alpn_len	field	int
@@ -4214,11 +4230,14 @@ internal	scope_tree_share_connection	target	proc(t: ^Scope_Tree, connection: Sco
 internal	server_accept	proc	proc(s: ^Server) -> Resume_Result
 internal	server_accept_action	proc	proc(error: Error, accepted: bool) -> Server_Accept_Action
 internal	server_accept_hold	proc	proc(s: ^Server) -> Resume_Result
+internal	server_accept_slot	proc	proc(s: ^Server) -> bool
+internal	server_accept_slot_wake	proc	proc(user: rawptr) -> bool
 internal	server_accounted_bytes	proc	proc(s: ^Server) -> i64
 internal	server_admit	proc	proc(s: ^Server, socket: net.TCP_Socket) -> (held: bool)
 internal	server_alpn	proc	proc(protocols: bit_set[Protocol]) -> (alpn: [2]string, count: int)
 internal	server_answer_fill	proc	proc(r: ^Server_Request, x: ^Exchange_Body, status: int, body: []u8, headers: []HTTP_Header) -> Error
 internal	server_answer_release	proc	proc(rec: ^Server_Request)
+internal	server_block_round	proc	proc(size: int) -> int
 internal	server_call	proc	proc(s: ^Server, rec: ^Server_Request) -> Resume_Result
 internal	server_choose	proc	proc(protocols: bit_set[Protocol], secure: bool, negotiated: string) -> Protocol
 internal	server_close_parked	proc	proc(s: ^Server)
@@ -4227,12 +4246,16 @@ internal	server_combine	proc	proc(a, b: Resume_Result) -> Resume_Result
 internal	server_config_resolve	proc	proc(r: ^Runtime, config: Server_Config) -> (Server_Config, bool)
 internal	server_connection_cancel	proc	proc(data: rawptr) -> Resume_Result
 internal	server_connection_done	proc	proc(data: rawptr)
+internal	server_connection_give	proc	proc(s: ^Server, conn: ^Server_Connection)
 internal	server_connection_h2	proc	proc(conn: ^Server_Connection) -> bool
+internal	server_connection_h2_record	proc	proc(conn: ^Server_Connection) -> ^H2_Server
 internal	server_connection_idle	proc	proc(conn: ^Server_Connection) -> bool
 internal	server_connection_resume	proc	proc(data: rawptr) -> Resume_Result
 internal	server_connection_serve	proc	proc(conn: ^Server_Connection) -> Resume_Result
 internal	server_connection_shed	proc	proc(conn: ^Server_Connection)
 internal	server_connection_shutdown	proc	proc(conn: ^Server_Connection)
+internal	server_connection_stride	proc	proc(protocols: bit_set[Protocol]) -> int
+internal	server_connection_take	proc	proc(s: ^Server) -> (^Server_Connection, budget.Error)
 internal	server_date	proc	proc(dst: []u8) -> string
 internal	server_date_cache	var	HTTP_Date_Cache
 internal	server_date_clock	proc	proc "contextless" () -> time.Time
@@ -4244,8 +4267,6 @@ internal	server_h1_closed	proc	proc(r: ^Server_Request) -> Error
 internal	server_h1_end	proc	proc(conn: ^Server_Connection)
 internal	server_h1_handler	proc	proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Resume_Result
 internal	server_h2_handler	proc	proc(h2: ^H2_Server, request: ^H2_Request, user: rawptr) -> Resume_Result
-internal	server_h2_record_free	proc	proc(conn: ^Server_Connection, rec: ^Server_Request)
-internal	server_h2_record_new	proc	proc(conn: ^Server_Connection) -> ^Server_Request
 internal	server_h2_release_records	proc	proc(conn: ^Server_Connection)
 internal	server_h3_handler	proc	proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result
 internal	server_h3_handshake_admit	proc	proc(user: rawptr) -> bool
@@ -4271,9 +4292,13 @@ internal	server_memory_plan_counts	proc	proc(limit: i64, needs: Server_Memory_Sh
 internal	server_memory_plan_enough	proc	proc(plan: Server_Memory_Plan, needs: Server_Memory_Shape) -> bool
 internal	server_memory_required	proc	proc(needs: Server_Memory_Shape) -> i64
 internal	server_memory_shape	proc	proc(settings: Server_Config, workers: int) -> Server_Memory_Shape
+internal	server_record_pools_destroy	proc	proc(s: ^Server)
+internal	server_record_pools_init	proc	proc(s: ^Server, plan: Budget_Memory_Plan, workers: int) -> budget.Error
 internal	server_release	proc	proc(s: ^Server)
 internal	server_request_bytes	proc	proc(request_bytes: int) -> int
+internal	server_request_give	proc	proc(s: ^Server, rec: ^Server_Request)
 internal	server_request_headers	proc	proc(r: ^Server_Request) -> []HTTP_Header
+internal	server_request_take	proc	proc(s: ^Server) -> ^Server_Request
 internal	server_shed_idle	proc	proc(s: ^Server)
 internal	server_stopping	proc	proc(s: ^Server) -> bool
 internal	server_stream_wait	proc	proc(r: ^Runtime, stream: ^Stream) -> (Resume_Result, Error)

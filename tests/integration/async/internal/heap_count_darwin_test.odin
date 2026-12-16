@@ -152,3 +152,54 @@ heap_count_h1_long_heads_and_chunked_bodies_allocate_nothing :: proc(t: ^testing
 	}
 	testing.expect_value(t, server_memory(&run.s).pools[SERVER_POOL_H1_BUFFER].used, 0)
 }
+
+// A cleartext HTTP/1.1 connection allocates nothing to be accepted, served
+// and retired after warm-up: its record is a server.connection slot, and
+// its request's buffers come from the request pools.
+@(test)
+heap_count_h1_fresh_connections_allocate_nothing :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	r: Runtime
+	if !testing.expect(t, init(&r, {workers = 1, task_capacity = 64, io_capacity = 128}) == nil) {
+		return
+	}
+	testing.expect(t, start(&r) == nil)
+	run := new(Pool_Server)
+	defer free(run)
+	run.body = transmute([]u8)string("hello")
+	run.config = {protocols = {.HTTP1}}
+	if !pool_server_start(t, &r, run) {
+		return
+	}
+	defer pool_server_stop(t, &r, run)
+	request := "GET /a HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+	serve :: proc(t: ^testing.T, port: int, request: string, count: int) -> bool {
+		for _ in 0 ..< count {
+			socket, ok := pool_plain_dial(t, port)
+			if !ok {
+				return false
+			}
+			status := pool_plain_exchange(socket, request, 1)
+			net.close(socket)
+			if status != 200 {
+				return false
+			}
+		}
+		return true
+	}
+	testing.expect(t, serve(t, run.port, request, 20), "the warm-up")
+	// Each warm-up connection retired before the count begins.
+	for _ in 0 ..< 200 {
+		if server_memory(&run.s).pools[SERVER_POOL_CONNECTION].used == 0 do break
+		time.sleep(10 * time.Millisecond)
+	}
+	heap_count_begin(run.worker)
+	served := serve(t, run.port, request, 100)
+	for _ in 0 ..< 200 {
+		if server_memory(&run.s).pools[SERVER_POOL_CONNECTION].used == 0 do break
+		time.sleep(10 * time.Millisecond)
+	}
+	allocations := heap_count_end()
+	testing.expect(t, served, "100 connections served")
+	testing.expectf(t, allocations == 0, "%d heap allocations on the worker for 100 connections", allocations)
+}

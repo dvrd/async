@@ -437,3 +437,62 @@ pool_h1_buffers_at_exhaustion_answer_a_long_head_503_until_they_come_back :: pro
 	memory = server_memory(&run.s)
 	testing.expect_value(t, memory.pools[SERVER_POOL_H1_BUFFER].used, 0)
 }
+
+// With every connection slot held (plan 148, 4.4: max_connections records),
+// the accept task stops accepting: a newcomer waits in the listen queue,
+// unanswered but not closed, and is served once a held connection retires
+// and gives its slot back.
+@(test)
+pool_connections_at_exhaustion_hold_accept_until_a_slot_comes_back :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	r: Runtime
+	if !testing.expect(t, init(&r, {workers = 1, task_capacity = 64, io_capacity = 128}) == nil) {
+		return
+	}
+	testing.expect(t, start(&r) == nil)
+	run := new(Pool_Server)
+	defer free(run)
+	run.body = transmute([]u8)string("hello")
+	run.config = {protocols = {.HTTP1}, max_connections = 2}
+	if !pool_server_start(t, &r, run) {
+		return
+	}
+	defer pool_server_stop(t, &r, run)
+	testing.expect_value(t, server_memory(&run.s).pools[SERVER_POOL_CONNECTION].count, 2)
+	short := "GET /a HTTP/1.1\r\nHost: a\r\n\r\n"
+	held: [2]net.TCP_Socket
+	for &socket in held {
+		ok: bool
+		socket, ok = pool_plain_dial(t, run.port)
+		if !ok {
+			return
+		}
+		testing.expect_value(t, pool_plain_exchange(socket, short, 1), 200)
+	}
+	testing.expect_value(t, server_memory(&run.s).pools[SERVER_POOL_CONNECTION].used, 2)
+
+	waiting, ok := pool_plain_dial(t, run.port)
+	if !ok {
+		return
+	}
+	defer net.close(waiting)
+	_, _ = net.send_tcp(waiting, transmute([]u8)short)
+	_ = net.set_option(waiting, .Receive_Timeout, 300 * time.Millisecond)
+	buffer: [64]u8
+	n, error := net.recv_tcp(waiting, buffer[:])
+	testing.expectf(t, n == 0 && error != nil && error != .Connection_Closed, "held in the queue, neither served nor closed: %d, %v", n, error)
+
+	net.close(held[0])
+	_ = net.set_option(waiting, .Receive_Timeout, 10 * time.Second)
+	text: [dynamic]u8
+	defer delete(text)
+	for !strings.contains(string(text[:]), "hello") {
+		got, failed := net.recv_tcp(waiting, buffer[:])
+		if failed != nil || got <= 0 {
+			break
+		}
+		append(&text, ..buffer[:got])
+	}
+	testing.expectf(t, strings.has_prefix(string(text[:]), "HTTP/1.1 200"), "served once a slot came back: %q", string(text[:]))
+	net.close(held[1])
+}

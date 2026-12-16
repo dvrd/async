@@ -100,11 +100,11 @@ server_memory_of_no_server_is_zero :: proc(t: ^testing.T) {
 }
 
 // The request pools serve HTTP/1.1's request arenas and HTTP/3's record
-// arenas: a server that speaks neither plans them empty, and needs no least
-// plan for them.
+// arenas: a server that speaks neither plans them empty, and reserves
+// nothing for them.
 @(test)
 server_memory_plan_is_empty_without_http1_or_http3 :: proc(t: ^testing.T) {
-	none := server_memory_plan(10_000, memory_shape(4, {.HTTP2}))
+	none := server_memory_plan(1 << 30, memory_shape(4, {.HTTP2}))
 	testing.expect_value(t, none.shortfall_bytes, i64(0))
 	testing.expect_value(t, none.specs[SERVER_POOL_REQUEST_BLOCK].count, 0)
 	testing.expect_value(t, none.specs[SERVER_POOL_REQUEST_LARGE].count, 0)
@@ -224,4 +224,33 @@ server_memory_plan_shares_h1_buffers :: proc(t: ^testing.T) {
 	testing.expect(t, least.specs[SERVER_POOL_H1_BUFFER].count >= 3 * 5, "three a share")
 	h2 := server_memory_plan(limit, {h3_block_bytes = h3_request_block_bytes({}), workers = 4, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = {.HTTP2}})
 	testing.expect_value(t, h2.specs[SERVER_POOL_H1_BUFFER].count, 0)
+}
+
+// The connection records are max_connections slots of a Server_Connection,
+// with its H2_Server beside it when HTTP/2 is served, unsharded (the accept
+// task takes them); a limit whose connection share cannot hold them is short.
+// HTTP/2 and HTTP/3 take their request records' share, sharded.
+@(test)
+server_memory_plan_holds_every_connection_record :: proc(t: ^testing.T) {
+	limit := i64(1 << 30)
+	for protocols in ([]bit_set[Protocol]{{.HTTP1}, {.HTTP1, .HTTP2}, {.HTTP3}}) {
+		needs := Server_Memory_Shape{h3_block_bytes = h3_request_block_bytes({}), workers = 4, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = protocols, connections = 1000}
+		plan := server_memory_plan(limit, needs)
+		testing.expect_value(t, plan.shortfall_bytes, i64(0))
+		connection := plan.specs[SERVER_POOL_CONNECTION]
+		records := plan.specs[SERVER_POOL_REQUEST_RECORD]
+		tcp := protocols & {.HTTP1, .HTTP2} != {}
+		testing.expect_value(t, connection.name, "server.connection")
+		testing.expect_value(t, connection.count, 1000 if tcp else 0)
+		testing.expect(t, !connection.sharded, "the accept task's alone")
+		h2 := server_block_round(size_of(H2_Server)) if .HTTP2 in protocols else 0
+		testing.expect_value(t, connection.stride, server_block_round(size_of(Server_Connection)) + h2)
+		testing.expect_value(t, records.name, "server.request")
+		testing.expect_value(t, records.count > 0, .HTTP2 in protocols)
+	}
+	many := Server_Memory_Shape{h3_block_bytes = h3_request_block_bytes({}), workers = 4, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = {.HTTP1, .HTTP2}, connections = 1_000_000}
+	short := server_memory_plan(limit, many)
+	testing.expect(t, short.shortfall_bytes > 0, "a million connections need more than 1 GiB's share")
+	enough := server_memory_plan(limit + short.shortfall_bytes, many)
+	testing.expect_value(t, enough.shortfall_bytes, i64(0))
 }

@@ -107,8 +107,10 @@ Server_Config :: struct {
 	protocols:         bit_set[Protocol],
 	// The HTTP/3 listener's UDP port; zero picks one (server_quic_port).
 	quic_port:         int,
-	// TCP connections served at once; one more is closed as soon as it is
-	// accepted. Zero is the runtime's task capacity.
+	// TCP connections served at once, each a slot reserved at server_begin
+	// (server.connection): with every slot held the server stops accepting,
+	// and newcomers wait in the listen queue until a connection retires.
+	// Zero is the runtime's task capacity.
 	max_connections:   int,
 	// TCP connections served at once from one peer address, the whole IPv4
 	// or IPv6 address as the HTTP/3 listener's max_connections_per_address
@@ -243,6 +245,9 @@ Server_Request :: struct {
 		Server_H3,
 	},
 	_server:   ^Server,
+	// HTTP/2 and HTTP/3: the server.request shard the record came from and
+	// goes back to (server_request_give); nil for one from the allocator.
+	_pool:     ^budget.Block_Pool,
 	// HTTP/1.1 only: the connection, and the end of the request, which the
 	// HTTP/1.1 facade does not report itself.
 	_owner:    ^Server_Connection,
@@ -331,6 +336,7 @@ Server :: struct {
 	// The connections, their count and the accept policy's state. The list is
 	// shared with the connections' on_done: under _mutex.
 	_mutex:       sync.Mutex,
+	// Reserved at begin for max_connections: appending never grows it.
 	_connections: [dynamic]^Server_Connection,
 	_max:         int,
 	// TLS handshakes reserved at accept and released when the handshake
@@ -369,6 +375,12 @@ Server :: struct {
 	_blocks:      Block_Pools,
 	// The HTTP/3 listeners' request blocks, likewise.
 	_h3_requests: H3_Request_Pools,
+	// The connection records and the request records (memory.odin).
+	_records_pools: Server_Record_Pools,
+	// The accept task's place in the connection pool's queue while it waits
+	// for a connection slot (server_accept_slot): accept is held, the
+	// newcomers wait in the listen queue. Accept task only.
+	_slot_waiter: budget.Block_Waiter,
 	// The HTTP/3 listener's counting allocator. A connection keeps its own.
 	_load:        Load_Source,
 	// The websocket sessions' counting allocator (ws_accept), over allocator.
@@ -466,10 +478,6 @@ Server_Connection :: struct {
 	deferred_begun: bool,
 	// Serve_WS: the shutdown's Close 1001 was queued.
 	going_away: bool,
-	// HTTP/2: freed request records kept for the next requests
-	// (server_h2_record_new).
-	h2_spare:   [H2_SPARE_STREAMS]^Server_Request,
-	h2_spares:  int,
 	// Published by the connection's task when a resume returns: the
 	// connection is idle (server_connection_idle) until its next resume.
 	// server_shed_idle reads only this, from the accept task or the HTTP/3
@@ -584,7 +592,7 @@ server_begin :: proc(
 
 	s._ws_load = { gauge = &s._gauge, backing = settings.allocator }
 	s._alpn, s._alpn_count = server_alpn(settings.protocols)
-	s._connections = make([dynamic]^Server_Connection, settings.allocator)
+	s._connections = make([dynamic]^Server_Connection, 0, s._max, settings.allocator)
 
 	signal_error: Error
 	s._signal, signal_error = signal_create(r, task)
@@ -2057,6 +2065,10 @@ server_accept :: proc(s: ^Server) -> Resume_Result {
 			return server_accept_hold(s)
 		}
 
+		if !server_accept_slot(s) {
+			return .Waiting
+		}
+
 		socket, error := accept(s._listener)
 
 		switch error {
@@ -2116,6 +2128,37 @@ server_accept_hold :: proc(s: ^Server) -> Resume_Result {
 	}
 
 	return .Yield
+}
+
+// Whether a connection slot is free for the next accept. With none (plan
+// 148, 4.4: the connection pool is empty), the accept task stops polling
+// the listener, newcomers waiting in its queue, until a retiring
+// connection gives a slot back and wakes it: false, the task to return
+// .Waiting. A server built by hand without the pool always has room.
+server_accept_slot :: proc(s: ^Server) -> bool {
+	pool := s._records_pools.connections
+
+	if pool == nil {
+		return true
+	}
+
+	waiter := &s._slot_waiter
+
+	if budget.block_pool_ready(pool, 1) || !budget.block_pool_wait(pool, waiter, 1) {
+		// Ends a wait the slot ended, its ticket given up.
+		budget.block_pool_wait_end(pool, waiter)
+		return true
+	}
+
+	return false
+}
+
+// Wakes the accept task for a connection slot given back: a Block_Waiter's
+// wake, under the pool's lock, so it only schedules the task.
+server_accept_slot_wake :: proc(user: rawptr) -> bool {
+	s := cast(^Server)user
+
+	return signal_wake(s._signal)
 }
 
 // Closes the socket the accept task parked, once it stops accepting for good.
@@ -2477,7 +2520,7 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) -> (held: bool) {
 		return
 	}
 
-	conn, allocation := new(Server_Connection, s._allocator)
+	conn, allocation := server_connection_take(s)
 
 	if allocation != nil {
 		if handshake {
@@ -2505,7 +2548,7 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) -> (held: bool) {
 	if retain_error != nil {
 		net.close(socket)
 		server_handshake_release(conn)
-		free(conn, s._allocator)
+		server_connection_give(s, conn)
 		return
 	}
 
@@ -2514,7 +2557,7 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) -> (held: bool) {
 		net.close(socket)
 		signal_release(&conn.signal)
 		server_handshake_release(conn)
-		free(conn, s._allocator)
+		server_connection_give(s, conn)
 		return
 	}
 
@@ -2526,7 +2569,7 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) -> (held: bool) {
 		_ = unregister(s._runtime, &conn.task)
 		signal_release(&conn.signal)
 		server_handshake_release(conn)
-		free(conn, s._allocator)
+		server_connection_give(s, conn)
 		return
 	}
 
@@ -2539,7 +2582,7 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) -> (held: bool) {
 		_ = unregister(s._runtime, &conn.task)
 		signal_release(&conn.signal)
 		server_handshake_release(conn)
-		free(conn, s._allocator)
+		server_connection_give(s, conn)
 		return
 	}
 
@@ -2900,14 +2943,8 @@ server_connection_h2 :: proc(conn: ^Server_Connection) -> bool {
 		config.allocator = load_allocator(&conn._load)
 	}
 
-	h2, allocation := new(H2_Server, s._allocator)
-
-	if allocation != nil {
-		return false
-	}
-
-	conn.h2 = h2
-	if h2_server_begin(h2, &conn.task, &conn.stream, config, server_h2_handler, conn) != nil {
+	conn.h2 = server_connection_h2_record(conn)
+	if h2_server_begin(conn.h2, &conn.task, &conn.stream, config, server_h2_handler, conn) != nil {
 		return false
 	}
 
@@ -2972,7 +3009,6 @@ server_connection_done :: proc(data: rawptr) {
 
 	stream_destroy(&conn.stream)
 	signal := conn.signal
-	allocator := s._allocator
 	server_handshake_release(conn)
 
 	sync.lock(&s._mutex)
@@ -2983,13 +3019,12 @@ server_connection_done :: proc(data: rawptr) {
 		}
 	}
 
+	// Under the mutex, which the server's release takes to see no
+	// connection left: the pool is still there for the slot, and the slot
+	// goes back only once no list holds it.
+	server_connection_give(s, conn)
 	sync.unlock(&s._mutex)
 	// The server may be gone from here on: only locals.
-	if conn.h2 != nil {
-		free(conn.h2, allocator)
-	}
-
-	free(conn, allocator)
 	_ = signal_wake(signal)
 	signal_release(&signal)
 }
@@ -3164,7 +3199,7 @@ server_h2_handler :: proc(h2: ^H2_Server, request: ^H2_Request, user: rawptr) ->
 	rec := cast(^Server_Request)request.user
 
 	if rec == nil {
-		made := server_h2_record_new(conn)
+		made := server_request_take(s)
 
 		if made == nil {
 			// Abandoned: the stream is reset.
@@ -3174,6 +3209,7 @@ server_h2_handler :: proc(h2: ^H2_Server, request: ^H2_Request, user: rawptr) ->
 		made^ = {
 			_via    = Server_H2{ h2, request },
 			_server = s,
+			_pool   = made._pool,
 			_peer   = stream_peer_identity(&conn.stream),
 		}
 
@@ -3186,52 +3222,55 @@ server_h2_handler :: proc(h2: ^H2_Server, request: ^H2_Request, user: rawptr) ->
 	if result == .Done {
 		request.user = nil
 		server_answer_release(rec)
-		server_h2_record_free(conn, rec)
+		server_request_give(s, rec)
 	}
 
 	return result
 }
 
-// A request record for HTTP/2: a spare one when the connection kept any, else
-// a new one; nil when the allocator refused it. Its fields are the caller's to
-// set.
-server_h2_record_new :: proc(conn: ^Server_Connection) -> ^Server_Request {
-	if conn.h2_spares > 0 {
-		conn.h2_spares -= 1
-		rec := conn.h2_spare[conn.h2_spares]
-		conn.h2_spare[conn.h2_spares] = nil
-		return rec
+// A zeroed request record for HTTP/2 or HTTP/3: a slot of the calling
+// worker's server.request shard, or from the server's allocator for a
+// server built by hand or a thread that is no worker; nil when the pool has
+// none (plan 148, 4.4: the request is abandoned and its stream reset) or the
+// allocator refused it. Its fields are the caller's to set; _pool is kept
+// for the give.
+server_request_take :: proc(s: ^Server) -> ^Server_Request {
+	pools := s._records_pools.requests.pools
+	worker := int(rt.current_worker())
+
+	if pools == nil || worker < 1 || worker > len(pools) {
+		rec, allocation := new(Server_Request, s._allocator)
+
+		return nil if allocation != nil else rec
 	}
 
-	rec, allocation := new(Server_Request, conn.server._allocator)
+	pool := &pools[worker - 1]
+	slot, taken := budget.block_take(pool)
 
-	if allocation != nil {
+	if taken != nil {
 		return nil
 	}
 
+	rec := cast(^Server_Request)slot
+	mem.zero_item(rec)
+	rec._pool = pool
 	return rec
 }
 
-// Keeps a released request record for the next request, or frees it.
-server_h2_record_free :: proc(conn: ^Server_Connection, rec: ^Server_Request) {
-	if conn.h2_spares < len(conn.h2_spare) {
-		conn.h2_spare[conn.h2_spares] = rec
-		conn.h2_spares += 1
+// Gives a request record back, from any thread: to the shard it came from.
+server_request_give :: proc(s: ^Server, rec: ^Server_Request) {
+	if rec._pool == nil {
+		free(rec, s._allocator)
 		return
 	}
 
-	free(rec, conn.server._allocator)
+	budget.block_give(rec._pool, cast([^]u8)rec)
 }
 
 // The records of HTTP/2 requests whose handler never returned .Done (a cancel
-// makes its closing call final): freed before h2_server_destroy, which
+// makes its closing call final): given back before h2_server_destroy, which
 // releases the request scopes their answers come from.
 server_h2_release_records :: proc(conn: ^Server_Connection) {
-	for rec in conn.h2_spare[:conn.h2_spares] {
-		free(rec, conn.server._allocator)
-	}
-
-	conn.h2_spares = 0
 	if conn.h2 == nil || conn.h2._self != conn.h2 {
 		return
 	}
@@ -3243,7 +3282,7 @@ server_h2_release_records :: proc(conn: ^Server_Connection) {
 
 		rec := cast(^Server_Request)st.request.user
 		server_answer_release(rec)
-		free(rec, conn.server._allocator)
+		server_request_give(conn.server, rec)
 		st.request.user = nil
 	}
 }

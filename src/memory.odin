@@ -15,6 +15,8 @@ package async
 // reserved: each stage that moves a structure onto a pool grows the region
 // by it.
 
+import "base:intrinsics"
+import "core:mem"
 import "core:sync"
 import "core:time"
 import "budget"
@@ -59,6 +61,17 @@ SERVER_TLS_SHARE_PERCENT :: 15
 // the TCP connection class too.
 SERVER_H1_BUFFER_SHARE_PERCENT :: 5
 
+// The share of the rest the connection records may take at most: the TCP
+// connection class less the TLS and HTTP/1.1 buffer shares. Their count is
+// max_connections, whatever the limit; a limit whose share cannot hold
+// them is too small.
+SERVER_CONNECTION_SHARE_PERCENT :: 20
+
+// The share of the rest the HTTP/2 request records take (server.request,
+// one per request a handler serves; HTTP/3's records live in their
+// requests' arenas).
+SERVER_REQUEST_RECORD_SHARE_PERCENT :: 2
+
 // What one TLS connection holds at once at most: its received record, its
 // plaintext and its Stream's staging, a record each, and the engine's
 // sealed batch and its Stream's outgoing plaintext, a batch each. HTTP/2
@@ -75,7 +88,9 @@ SERVER_POOL_H3_PAGE :: 3
 SERVER_POOL_TLS_RECORD :: 4
 SERVER_POOL_TLS_BATCH :: 5
 SERVER_POOL_H1_BUFFER :: 6
-SERVER_POOLS :: 7
+SERVER_POOL_CONNECTION :: 7
+SERVER_POOL_REQUEST_RECORD :: 8
+SERVER_POOLS :: 9
 
 // What the least plan holds per worker and for the overflow
 // (budget.sharded_pool_init's workers + 1 shares): a request block each for
@@ -88,6 +103,7 @@ SERVER_MIN_LARGE_PER_SHARE :: 1
 SERVER_MIN_H3_PER_SHARE :: 1
 SERVER_MIN_TLS_PER_SHARE :: 1
 SERVER_MIN_H1_BUFFERS_PER_SHARE :: 3
+SERVER_MIN_REQUEST_RECORDS_PER_SHARE :: 1
 
 // The largest memory_limit server_memory_required searches: 2^62 bytes.
 SERVER_MEMORY_SEARCH_MAX :: i64(1) << 62
@@ -106,6 +122,7 @@ Server_Memory_Shape :: struct {
 	protocols:      bit_set[Protocol],
 	tls:           bool,
 	head_bytes:    int,
+	connections:   int,
 }
 
 // A server's pools. shortfall_bytes is how much more memory_limit the least
@@ -144,6 +161,7 @@ server_memory_shape :: proc(settings: Server_Config, workers: int) -> Server_Mem
 		protocols = settings.protocols,
 		tls = secure,
 		head_bytes = settings.http1.max_head_bytes,
+		connections = settings.max_connections,
 	}
 }
 
@@ -264,7 +282,54 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 		sharded = true,
 	}
 
+	connections_count := 0
+
+	if needs.protocols & { .HTTP1, .HTTP2 } != {} {
+		connections_count = needs.connections
+	}
+
+	plan.specs[SERVER_POOL_CONNECTION] = {
+		name   = "server.connection",
+		stride = server_connection_stride(needs.protocols),
+		count  = connections_count,
+		align  = budget.BLOCK_ALIGNMENT,
+	}
+
+	requests: i64
+	record := server_block_round(size_of(Server_Request))
+
+	if .HTTP2 in needs.protocols {
+		requests = rest / 100 * SERVER_REQUEST_RECORD_SHARE_PERCENT / i64(record)
+	}
+
+	plan.specs[SERVER_POOL_REQUEST_RECORD] = {
+		name    = "server.request",
+		stride  = record,
+		count   = int(requests),
+		align   = budget.BLOCK_ALIGNMENT,
+		sharded = true,
+	}
+
 	return plan
+}
+
+// size rounded up to a block's alignment.
+server_block_round :: proc(size: int) -> int {
+	align := BUDGET_BLOCK_ALIGNMENT
+
+	return (size + align - 1) &~ (align - 1)
+}
+
+// A connection's slot: its Server_Connection and, with HTTP/2, the
+// H2_Server it serves HTTP/2 with (server_connection_h2_record).
+server_connection_stride :: proc(protocols: bit_set[Protocol]) -> int {
+	stride := server_block_round(size_of(Server_Connection))
+
+	if .HTTP2 in protocols {
+		stride += server_block_round(size_of(H2_Server))
+	}
+
+	return stride
 }
 
 // The slot of h1.buffer for needs' head bytes.
@@ -307,6 +372,20 @@ server_memory_plan_enough :: proc(plan: Server_Memory_Plan, needs: Server_Memory
 
 		if buffers / shares < SERVER_MIN_H1_BUFFERS_PER_SHARE do return false
 	}
+
+	if .HTTP2 in needs.protocols {
+		requests := plan.specs[SERVER_POOL_REQUEST_RECORD].count
+
+		if requests / shares < SERVER_MIN_REQUEST_RECORDS_PER_SHARE do return false
+	}
+
+	// The connection records are max_connections whatever the limit: the
+	// limit's share must hold them.
+	connection := plan.specs[SERVER_POOL_CONNECTION]
+	rest := max(plan.limit_bytes - i64(needs.workers) * SERVER_WORKER_FIXED_BYTES, 0)
+	share := rest / 100 * SERVER_CONNECTION_SHARE_PERCENT
+
+	if i64(connection.count) * i64(connection.stride) > share do return false
 
 	if needs.tls && needs.protocols & { .HTTP1, .HTTP2 } != {} {
 		records := server_tls_connection_records(needs.protocols)
@@ -401,12 +480,26 @@ server_memory :: proc(s: ^Server) -> Server_Memory {
 		SERVER_POOL_TLS_RECORD    = &s._records.records,
 		SERVER_POOL_TLS_BATCH     = &s._records.batches,
 		SERVER_POOL_H1_BUFFER     = &s._blocks.buffers,
+		SERVER_POOL_REQUEST_RECORD = &s._records_pools.requests,
 	}
 
 	for pool, index in sharded {
+		if pool == nil {
+			continue
+		}
+
 		memory.pools[index] = budget.sharded_pool_view(pool, s._plan.specs[index].name)
 		memory.pools[index].stride = s._plan.specs[index].stride
 		memory.pools[index].count = s._plan.specs[index].count
+	}
+
+	connections := &s._records_pools.connection
+	memory.pools[SERVER_POOL_CONNECTION] = {
+		name   = s._plan.specs[SERVER_POOL_CONNECTION].name,
+		stride = s._plan.specs[SERVER_POOL_CONNECTION].stride,
+		count  = s._plan.specs[SERVER_POOL_CONNECTION].count,
+		used   = budget.block_pool_out(connections),
+		peak   = intrinsics.atomic_load_explicit(&connections.peak, .Relaxed),
 	}
 
 	return memory
@@ -492,8 +585,18 @@ server_memory_begin :: proc(s: ^Server, workers: int) -> Error {
 		return budget_allocator_failure(error)
 	}
 
+	error = server_record_pools_init(s, plan, workers)
+
+	if error != nil {
+		tls_record_pool_destroy(&s._records)
+		block_pools_destroy(&s._blocks)
+		budget.region_release(&s._region)
+		return budget_allocator_failure(error)
+	}
+
 	s._padding = s._region.prefaulted_bytes - s._blocks.counted - s._records.counted
 	s._padding -= s._h3_requests.counted
+	s._padding -= s._records_pools.counted
 	assert(s._padding >= 0)
 	assert(s._padding < budget.REGION_MAX_POOLS * budget.BLOCK_ALIGNMENT + budget.REGION_PAGE_BYTES)
 	sync.atomic_add(&s._gauge.shards[0].bytes, s._padding)
@@ -504,8 +607,132 @@ server_memory_begin :: proc(s: ^Server, workers: int) -> Error {
 server_memory_end :: proc(s: ^Server) {
 	sync.atomic_sub(&s._gauge.shards[0].bytes, s._padding)
 	s._padding = 0
+	server_record_pools_destroy(s)
 	tls_record_pool_destroy(&s._records)
 	h3_request_pools_destroy(&s._h3_requests)
 	block_pools_destroy(&s._blocks)
 	budget.region_release(&s._region)
+}
+
+// A server's connection and request records (plan 148, stage 2):
+// server.connection, max_connections slots of a Server_Connection and, with
+// HTTP/2, its H2_Server, taken by the accept task alone (connection is its
+// fixed pool, connections nil for a server built by hand, which allocates
+// them); and server.request, the HTTP/2 and HTTP/3 requests' records,
+// sharded by worker. The region's bytes count on the gauge (counted).
+Server_Record_Pools :: struct {
+	connections: ^budget.Block_Pool,
+	connection:  budget.Block_Pool,
+	requests:    budget.Sharded_Pool,
+	storage:     []budget.Block_Pool,
+	allocator:   mem.Allocator,
+	counted:     i64,
+}
+
+server_record_pools_init :: proc(
+	s: ^Server,
+	plan: Budget_Memory_Plan,
+	workers: int,
+) -> budget.Error {
+	p := &s._records_pools
+	p^ = { allocator = s._config.allocator }
+	spec := plan.specs[SERVER_POOL_CONNECTION]
+
+	if spec.count > 0 {
+		region := budget.region_slice(&s._region, plan, SERVER_POOL_CONNECTION)
+		budget.block_pool_init_fixed(&p.connection, region, spec.stride, spec.count, nil) or_return
+		p.connections = &p.connection
+		p.counted += i64(len(region))
+		s._slot_waiter = { wake = server_accept_slot_wake, user = s }
+	}
+
+	if plan.specs[SERVER_POOL_REQUEST_RECORD].count > 0 {
+		region := budget.region_slice(&s._region, plan, SERVER_POOL_REQUEST_RECORD)
+		storage, error := make([]budget.Block_Pool, workers, p.allocator)
+
+		if error != nil {
+			server_record_pools_destroy(s)
+			return error
+		}
+
+		p.storage = storage
+		stride := plan.specs[SERVER_POOL_REQUEST_RECORD].stride
+
+		if initialized := budget.sharded_pool_init(&p.requests, region, stride, storage);
+		   initialized != .None {
+			server_record_pools_destroy(s)
+			return initialized
+		}
+
+		p.counted += i64(len(region))
+	}
+
+	sync.atomic_add(&s._gauge.shards[0].bytes, p.counted)
+	return nil
+}
+
+// Destroys the record pools. No record may be out, and the accept task no
+// longer waits for a slot.
+server_record_pools_destroy :: proc(s: ^Server) {
+	p := &s._records_pools
+
+	if p.connections != nil {
+		budget.block_pool_wait_end(p.connections, &s._slot_waiter)
+		budget.block_pool_destroy(p.connections)
+	}
+
+	if p.requests.pools != nil {
+		budget.sharded_pool_destroy(&p.requests)
+	}
+
+	delete(p.storage, p.allocator)
+	sync.atomic_sub(&s._gauge.shards[0].bytes, p.counted)
+	p^ = {}
+}
+
+// A zeroed connection record: a slot of server.connection, taken by the
+// accept task, or from the server's allocator for a server built by hand.
+// .Exhausted with no slot (server_accept_slot holds accept before).
+server_connection_take :: proc(s: ^Server) -> (^Server_Connection, budget.Error) {
+	pool := s._records_pools.connections
+
+	if pool == nil {
+		conn, error := new(Server_Connection, s._allocator)
+
+		return conn, error
+	}
+
+	slot, taken := budget.block_take(pool)
+
+	if taken != nil {
+		return nil, taken
+	}
+
+	conn := cast(^Server_Connection)slot
+
+	mem.zero_item(conn)
+	return conn, nil
+}
+
+// Gives a connection record back, from any thread, with its H2_Server.
+server_connection_give :: proc(s: ^Server, conn: ^Server_Connection) {
+	pool := s._records_pools.connections
+
+	if pool == nil {
+		free(conn, s._allocator)
+		return
+	}
+
+	budget.block_give(pool, cast([^]u8)conn)
+}
+
+// The zeroed H2_Server in conn's slot, past its Server_Connection.
+server_connection_h2_record :: proc(conn: ^Server_Connection) -> ^H2_Server {
+	assert(conn.server._records_pools.connections != nil)
+	assert(.HTTP2 in conn.server._config.protocols)
+	at := uintptr(conn) + uintptr(server_block_round(size_of(Server_Connection)))
+	h2 := cast(^H2_Server)at
+
+	mem.zero_item(h2)
+	return h2
 }

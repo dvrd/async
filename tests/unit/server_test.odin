@@ -1,11 +1,14 @@
 package async
 
+import "core:mem"
 import "core:net"
 import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
+import "budget"
 import http_api "http"
+import rt "runtime"
 
 // server_date is the IMF-fixdate of the current second, read from a clock
 // that may lag by a timer tick (server_date_clock): a second that began less
@@ -960,32 +963,45 @@ server_ends_a_request_answered_inline :: proc(t: ^testing.T) {
 	testing.expect_value(t, calls, 1)
 }
 
-// An HTTP/2 request record the handler is done with is kept for the
-// connection's next request, up to H2_SPARE_STREAMS of them, and the kept ones
-// are freed with the connection's records.
+// HTTP/2 and HTTP/3 request records come from the calling worker's
+// server.request shard and go back to it; with every slot out a take is
+// refused (nil: the request is abandoned and its stream reset), and a
+// server built by hand, or a thread that is no worker, allocates them.
 @(test)
-server_h2_keeps_freed_request_records :: proc(t: ^testing.T) {
+server_request_records_come_from_the_worker_shard :: proc(t: ^testing.T) {
+	stride := server_block_round(size_of(Server_Request))
+	region, allocated := mem.alloc_bytes(4 * stride, budget.BLOCK_ALIGNMENT)
+	assert(allocated == nil)
+	defer mem.free_bytes(region)
+	storage: [1]budget.Block_Pool
 	s := Server {
 		_allocator = context.allocator,
 	}
-	conn := Server_Connection {
-		server = &s,
-	}
-	records: [H2_SPARE_STREAMS + 1]^Server_Request
+	initialized := budget.sharded_pool_init(&s._records_pools.requests, region, stride, storage[:])
+	testing.expect_value(t, initialized, budget.Allocator_Error.None)
+	defer budget.sharded_pool_destroy(&s._records_pools.requests)
+
+	allocated_rec := server_request_take(&s)
+	testing.expect(t, allocated_rec != nil && allocated_rec._pool == nil, "off the workers: allocated")
+	server_request_give(&s, allocated_rec)
+
+	saved := rt._worker_number
+	rt._worker_number = 1
+	defer rt._worker_number = saved
+	records: [4]^Server_Request
 	for &rec in records {
-		rec = server_h2_record_new(&conn)
-		assert(rec != nil)
+		rec = server_request_take(&s)
+		testing.expect(t, rec != nil && rec._pool == &storage[0], "from the shard")
 	}
+	testing.expect(t, server_request_take(&s) == nil, "every record out")
+	server_request_give(&s, records[1])
+	again := server_request_take(&s)
+	testing.expect(t, again == records[1], "the record given back")
+	testing.expect(t, again.user == nil && again._via == nil, "zeroed")
 	for rec in records {
-		server_h2_record_free(&conn, rec)
+		server_request_give(&s, rec)
 	}
-	testing.expect_value(t, conn.h2_spares, H2_SPARE_STREAMS)
-	again := server_h2_record_new(&conn)
-	testing.expect(t, again == records[H2_SPARE_STREAMS - 1], "the record kept last")
-	testing.expect_value(t, conn.h2_spares, H2_SPARE_STREAMS - 1)
-	server_h2_record_free(&conn, again)
-	server_h2_release_records(&conn)
-	testing.expect_value(t, conn.h2_spares, 0)
+	testing.expect_value(t, budget.sharded_pool_view(&s._records_pools.requests, "").used, 0)
 }
 
 // server_h3_stats reports what the HTTP/3 listener had when it began, so a
