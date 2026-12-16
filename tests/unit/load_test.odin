@@ -151,18 +151,30 @@ load_allocator_zeroes_a_reused_block :: proc(t: ^testing.T) {
 block_pools_count_their_region_on_the_gauge :: proc(t: ^testing.T) {
 	gauge: Load_Gauge
 	pools: Block_Pools
-	// 3 workers: 4 shares of 2 blocks, and 4 large slots of 2 blocks each.
+	// 3 workers: 4 shares of 2 blocks, 4 large slots of 2 blocks each, and
+	// 4 buffer slots.
 	blocks_bytes, large_bytes := 8 * REQUEST_BLOCK_BYTES, 4 * 2 * REQUEST_BLOCK_BYTES
-	region, allocated := mem.alloc_bytes(blocks_bytes + large_bytes, budget.BLOCK_ALIGNMENT)
+	buffer := h1_buffer_bytes(H1_DEFAULT_HEAD_BYTES)
+	buffers_bytes := 4 * buffer
+	region, allocated := mem.alloc_bytes(blocks_bytes + large_bytes + buffers_bytes, budget.BLOCK_ALIGNMENT)
 	assert(allocated == nil)
 	defer {
 		// The pools poison their free slots: the allocator gets it back whole.
 		sanitizer.address_unpoison(region)
 		mem.free_bytes(region)
 	}
-	blocks, large := region[:blocks_bytes], region[blocks_bytes:]
-	initialized := block_pools_init(&pools, &gauge, 3, blocks, large, 2 * REQUEST_BLOCK_BYTES, context.allocator)
+	regions := Block_Pools_Regions {
+		blocks        = region[:blocks_bytes],
+		large         = region[blocks_bytes:][:large_bytes],
+		buffers       = region[blocks_bytes + large_bytes:],
+		request_bytes = 2 * REQUEST_BLOCK_BYTES,
+		buffer_bytes  = buffer,
+	}
+	initialized := block_pools_init(&pools, &gauge, 3, regions, context.allocator)
 	assert(initialized == nil)
+	testing.expect_value(t, pools.buffers.count, 4)
+	testing.expect_value(t, pools.buffers.pools[2].block_bytes, buffer)
+	testing.expect(t, block_pools_buffers(&pools) == nil, "no worker, no buffer pool")
 	testing.expect_value(t, len(pools.blocks.pools), 3)
 	testing.expect_value(t, load_gauge_bytes(&gauge), i64(len(region)))
 	// The test thread is no worker.

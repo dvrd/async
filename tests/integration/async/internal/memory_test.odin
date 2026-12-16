@@ -185,46 +185,42 @@ pool_credentials_destroy :: proc(t: ^testing.T, c: ^Pool_Credentials) {
 	testing.expect(t, certificate_destroy(c.store) == nil)
 }
 
-// A task that takes, on the worker it runs on, every slot of the server's
-// TLS record pools (the worker's shard steals the overflow), or gives back
-// what it holds.
+// A task that takes, on the worker it runs on, every slot of each of pools
+// (the worker's shard steals the overflow), or gives back what it holds.
 Pool_Drain :: struct {
-	task:    Task,
-	records: ^TLS_Record_Pool,
-	give:    bool,
-	held:    [dynamic][^]u8,
-	batches: [dynamic][^]u8,
-	done:    sync.Sema,
+	task:  Task,
+	pools: []^budget.Sharded_Pool,
+	give:  bool,
+	held:  [4][dynamic][^]u8,
+	done:  sync.Sema,
 }
 
 pool_drain_resume :: proc(data: rawptr) -> Resume_Result {
 	d := cast(^Pool_Drain)data
 	worker := int(rt.current_worker())
-	records := tls_record_shard(d.records, worker, TLS_RECORD_BYTES)
-	batches := tls_record_shard(d.records, worker, TLS_BATCH_BYTES)
-	if d.give {
-		for buffer in d.held {
-			budget.block_give(records, buffer)
-		}
-		for buffer in d.batches {
-			budget.block_give(batches, buffer)
-		}
-		clear(&d.held)
-		clear(&d.batches)
-	} else {
-		for {
-			buffer, error := budget.block_take(records)
-			if error != nil do break
-			append(&d.held, buffer)
+	for sharded, index in d.pools {
+		shard := &sharded.pools[worker - 1]
+		if d.give {
+			for block in d.held[index] {
+				budget.block_give(shard, block)
+			}
+			clear(&d.held[index])
+			continue
 		}
 		for {
-			buffer, error := budget.block_take(batches)
+			block, error := budget.block_take(shard)
 			if error != nil do break
-			append(&d.batches, buffer)
+			append(&d.held[index], block)
 		}
 	}
 	sync.post(&d.done)
 	return .Done
+}
+
+pool_drain_destroy :: proc(d: ^Pool_Drain) {
+	for &held in d.held {
+		delete(held)
+	}
 }
 
 pool_drain_run :: proc(t: ^testing.T, r: ^Runtime, d: ^Pool_Drain, give: bool) -> bool {
@@ -256,7 +252,7 @@ pool_tls_records_at_exhaustion_refuse_a_connection_until_they_come_back :: proc(
 	run := new(Pool_Server)
 	defer free(run)
 	run.body = transmute([]u8)string("hello")
-	needs := Server_Memory_Needs{1, SERVER_DEFAULT_REQUEST_BYTES, {.HTTP1}, true}
+	needs := Server_Memory_Needs{workers = 1, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = {.HTTP1}, tls = true}
 	run.config = {
 		tls          = Accept_TLS_Config{certificates = {credentials.store}},
 		protocols    = {.HTTP1},
@@ -270,14 +266,14 @@ pool_tls_records_at_exhaustion_refuse_a_connection_until_they_come_back :: proc(
 	testing.expect(t, memory.pools[SERVER_POOL_TLS_RECORD].count > 0, "records planned")
 
 	drain: Pool_Drain
-	drain.records = &run.s._records
-	defer delete(drain.held)
-	defer delete(drain.batches)
+	pools := []^budget.Sharded_Pool{&run.s._records.records, &run.s._records.batches}
+	drain.pools = pools
+	defer pool_drain_destroy(&drain)
 	if !pool_drain_run(t, &r, &drain, false) {
 		return
 	}
-	testing.expect_value(t, len(drain.held), memory.pools[SERVER_POOL_TLS_RECORD].count)
-	testing.expect_value(t, len(drain.batches), memory.pools[SERVER_POOL_TLS_BATCH].count)
+	testing.expect_value(t, len(drain.held[0]), memory.pools[SERVER_POOL_TLS_RECORD].count)
+	testing.expect_value(t, len(drain.held[1]), memory.pools[SERVER_POOL_TLS_BATCH].count)
 
 	refused: Pool_Client
 	socket, dialed := net.dial_tcp_from_endpoint({net.IP4_Loopback, run.port})
@@ -303,4 +299,141 @@ pool_tls_records_at_exhaustion_refuse_a_connection_until_they_come_back :: proc(
 		testing.expect(t, pool_client_get(&served, 3, len(run.body)), "served once the records came back")
 		pool_client_close(&served)
 	}
+}
+
+// A cleartext connection to port, with a receive timeout.
+pool_plain_dial :: proc(t: ^testing.T, port: int) -> (net.TCP_Socket, bool) {
+	socket, dialed := net.dial_tcp_from_endpoint({net.IP4_Loopback, port})
+	if !testing.expectf(t, dialed == nil, "dial: %v", dialed) {
+		return {}, false
+	}
+	_ = net.set_option(socket, .Receive_Timeout, 10 * time.Second)
+	return socket, true
+}
+
+// Sends request count times on socket, one at a time, and reads each
+// answer to the end of its body: its status, or 0 on any error. A split
+// sends the first split octets, then the rest a millisecond later, so the
+// server reads them apart.
+pool_plain_exchange :: proc(socket: net.TCP_Socket, request: string, count: int, split := 0) -> int {
+	text: [dynamic]u8
+	defer delete(text)
+	buffer: [16384]u8
+	status := 0
+	for _ in 0 ..< count {
+		if split > 0 {
+			if _, error := net.send_tcp(socket, transmute([]u8)request[:split]); error != nil {
+				return 0
+			}
+			time.sleep(time.Millisecond)
+		}
+		if _, error := net.send_tcp(socket, transmute([]u8)request[split:]); error != nil {
+			return 0
+		}
+		clear(&text)
+		status = 0
+		for status == 0 {
+			view := string(text[:])
+			if end := strings.index(view, "\r\n\r\n"); end >= 0 {
+				length := 0
+				lower := strings.to_lower(view[:end], context.temp_allocator)
+				if at := strings.index(lower, "content-length: "); at >= 0 {
+					line := lower[at + len("content-length: "):]
+					if stop := strings.index(line, "\r\n"); stop >= 0 {
+						line = line[:stop]
+					}
+					length, _ = strconv.parse_int(line)
+				}
+				if len(view) >= end + 4 + length {
+					status, _ = strconv.parse_int(view[len("HTTP/1.1 "):][:3])
+					break
+				}
+			}
+			n, error := net.recv_tcp(socket, buffer[:])
+			if error != nil || n <= 0 {
+				return 0
+			}
+			append(&text, ..buffer[:n])
+		}
+	}
+	return status
+}
+
+// A request whose head passes H1_HEAD_START_BYTES (a 3 KiB field) and
+// whose body is chunked: its head takes an h1.buffer slot, and its body,
+// which the handler leaves unread and the connection drains, another for
+// the staging when it comes apart from the head (pool_long_head_bytes).
+// Delete it after.
+pool_long_request :: proc() -> string {
+	value := strings.repeat("v", 3072)
+	defer delete(value)
+	return strings.concatenate(
+		{
+			"POST /a HTTP/1.1\r\nHost: a\r\nX-Long: ",
+			value,
+			"\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+		},
+	)
+}
+
+// The head of pool_long_request, its body excluded.
+pool_long_head_bytes :: proc(request: string) -> int {
+	return strings.index(request, "\r\n\r\n") + 4
+}
+
+// With every h1.buffer slot taken (plan 148, 4.4), a head that outgrows
+// its start region is answered 503 and its connection closed, while a head
+// that fits is served; the server goes on, and once the slots come back the
+// long head is served on a new connection, whose slots go back with each
+// request.
+@(test)
+pool_h1_buffers_at_exhaustion_answer_a_long_head_503_until_they_come_back :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	long := pool_long_request()
+	defer delete(long)
+	r: Runtime
+	if !testing.expect(t, init(&r, {workers = 1, task_capacity = 64, io_capacity = 128}) == nil) {
+		return
+	}
+	testing.expect(t, start(&r) == nil)
+	run := new(Pool_Server)
+	defer free(run)
+	run.body = transmute([]u8)string("hello")
+	needs := Server_Memory_Needs{workers = 1, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = {.HTTP1}}
+	run.config = {protocols = {.HTTP1}, memory_limit = server_memory_required(needs)}
+	if !pool_server_start(t, &r, run) {
+		return
+	}
+	defer pool_server_stop(t, &r, run)
+	memory := server_memory(&run.s)
+	testing.expect(t, memory.pools[SERVER_POOL_H1_BUFFER].count >= 6, "three slots a share")
+
+	drain: Pool_Drain
+	pools := []^budget.Sharded_Pool{&run.s._blocks.buffers}
+	drain.pools = pools
+	defer pool_drain_destroy(&drain)
+	if !pool_drain_run(t, &r, &drain, false) {
+		return
+	}
+	testing.expect_value(t, len(drain.held[0]), memory.pools[SERVER_POOL_H1_BUFFER].count)
+
+	if socket, ok := pool_plain_dial(t, run.port); ok {
+		short := "GET /a HTTP/1.1\r\nHost: a\r\n\r\n"
+		testing.expect_value(t, pool_plain_exchange(socket, short, 2), 200)
+		testing.expect_value(t, pool_plain_exchange(socket, long, 1), 503)
+		buffer: [16]u8
+		n, error := net.recv_tcp(socket, buffer[:])
+		testing.expect(t, n == 0 || error != nil, "closed after the 503")
+		net.close(socket)
+	}
+
+	if !pool_drain_run(t, &r, &drain, true) {
+		return
+	}
+	if socket, ok := pool_plain_dial(t, run.port); ok {
+		testing.expect_value(t, pool_plain_exchange(socket, long, 3), 200)
+		net.close(socket)
+	}
+	memory = server_memory(&run.s)
+	testing.expect_value(t, memory.pools[SERVER_POOL_H1_BUFFER].used, 0)
 }

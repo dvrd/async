@@ -14,6 +14,7 @@ package async
 
 import "base:intrinsics"
 import "core:sync"
+import "core:net"
 import "core:sys/posix"
 import "core:testing"
 import "core:time"
@@ -106,4 +107,48 @@ heap_count_h1_over_tls_keep_alive_allocates_nothing :: proc(t: ^testing.T) {
 		}
 		pool_server_stop(t, &r, run)
 	}
+}
+
+// HTTP/1.1 cleartext allocates nothing after warm-up for a head past its
+// start region and a chunked body the connection drains: the head and the
+// staging take h1.buffer slots and give them back with the request, and
+// the chunk decoder comes from the request's arena.
+@(test)
+heap_count_h1_long_heads_and_chunked_bodies_allocate_nothing :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	long := pool_long_request()
+	defer delete(long)
+	r: Runtime
+	if !testing.expect(t, init(&r, {workers = 1, task_capacity = 64, io_capacity = 128}) == nil) {
+		return
+	}
+	testing.expect(t, start(&r) == nil)
+	run := new(Pool_Server)
+	defer free(run)
+	run.body = transmute([]u8)string("hello")
+	run.config = {protocols = {.HTTP1}}
+	if !pool_server_start(t, &r, run) {
+		return
+	}
+	defer pool_server_stop(t, &r, run)
+	socket, ok := pool_plain_dial(t, run.port)
+	if !ok {
+		return
+	}
+	defer net.close(socket)
+	split := pool_long_head_bytes(long)
+	testing.expect_value(t, pool_plain_exchange(socket, long, 50, split), 200)
+	heap_count_begin(run.worker)
+	status := pool_plain_exchange(socket, long, 200, split)
+	allocations := heap_count_end()
+	testing.expect_value(t, status, 200)
+	testing.expectf(t, allocations == 0, "%d heap allocations on the worker for 200 requests", allocations)
+	buffers := server_memory(&run.s).pools[SERVER_POOL_H1_BUFFER]
+	testing.expectf(t, buffers.peak >= 2, "the head and the staging held at once: peak %d", buffers.peak)
+	// Given back with each request: once the last one ended, none is held.
+	for _ in 0 ..< 200 {
+		if server_memory(&run.s).pools[SERVER_POOL_H1_BUFFER].used == 0 do break
+		time.sleep(10 * time.Millisecond)
+	}
+	testing.expect_value(t, server_memory(&run.s).pools[SERVER_POOL_H1_BUFFER].used, 0)
 }

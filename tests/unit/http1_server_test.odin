@@ -410,9 +410,10 @@ h1_respond_refuses_a_head_past_the_wire_bound :: proc(t: ^testing.T) {
 }
 
 // A response head past the buffer the connection keeps between requests grows
-// it to H1_OUT_BYTES and is written whole; one the start buffer holds leaves
-// it as it is. An allocator that refuses the room fails h1_respond with its
-// error and commits nothing.
+// it to H1_OUT_BYTES, a slot of the grown buffers' pool, and is written
+// whole; one the start buffer holds leaves it as it is. A pool whose
+// allocator refuses the slot fails h1_respond with its error and commits
+// nothing.
 @(test)
 h1_respond_grows_the_head_buffer_for_a_long_head :: proc(t: ^testing.T) {
 	value := strings.repeat("v", 3000)
@@ -424,10 +425,16 @@ h1_respond_grows_the_head_buffer_for_a_long_head :: proc(t: ^testing.T) {
 	for test in ([]Case{{nil, H1_OUT_START_BYTES}, {{{"x-big", value}}, H1_OUT_BYTES}}) {
 		c := new(H1_Server)
 		defer free(c)
+		buffers: budget.Block_Pool
+		h1_test_buffers(c, &buffers, context.allocator)
+		defer budget.block_pool_destroy(&buffers)
+		head := make([]u8, REQUEST_BLOCK_BYTES)
+		defer delete(head)
 		c._self = c
 		c._allocator = context.allocator
-		c._out = make([]u8, H1_OUT_START_BYTES)
-		defer delete(c._out)
+		c._head_block = raw_data(head)
+		c._out = head[H1_HEAD_START_BYTES:][:H1_OUT_START_BYTES]
+		defer h1_buffer_drop(c, &c._out)
 		c._phase = .Request
 		c._request = {method = "GET", version = "HTTP/1.1"}
 		c._body_done = true
@@ -465,10 +472,15 @@ h1_respond_grows_the_head_buffer_for_a_long_head :: proc(t: ^testing.T) {
 	}
 	c := new(H1_Server)
 	defer free(c)
+	buffers: budget.Block_Pool
+	h1_test_buffers(c, &buffers, refusing)
+	defer budget.block_pool_destroy(&buffers)
+	head := make([]u8, REQUEST_BLOCK_BYTES)
+	defer delete(head)
 	c._self = c
 	c._allocator = refusing
-	c._out = make([]u8, H1_OUT_START_BYTES)
-	defer delete(c._out)
+	c._head_block = raw_data(head)
+	c._out = head[H1_HEAD_START_BYTES:][:H1_OUT_START_BYTES]
 	c._phase = .Request
 	c._request = {method = "GET", version = "HTTP/1.1"}
 	c._body_done = true
@@ -498,15 +510,18 @@ h1_buffers_shrink_to_their_start_sizes :: proc(t: ^testing.T) {
 	for test in ([]Case{{0, H1_HEAD_START_BYTES}, {100, H1_HEAD_START_BYTES}, {H1_HEAD_START_BYTES, H1_HEAD_START_BYTES}, {H1_HEAD_START_BYTES + 1, 8 * 1024}}) {
 		c := new(H1_Server)
 		defer free(c)
+		buffers: budget.Block_Pool
+		h1_test_buffers(c, &buffers, context.allocator)
+		defer budget.block_pool_destroy(&buffers)
 		c._allocator = context.allocator
 		c._blocks = &pool
 		c._config.max_head_bytes = H1_DEFAULT_HEAD_BYTES
-		c._input = make([]u8, 8 * 1024)
+		c._input = h1_test_slot(c, 8 * 1024)
 		for i in 0 ..< test.used {
 			c._input[i] = u8('a' + i % 26)
 		}
 		c._used = test.used
-		c._out = make([]u8, H1_OUT_BYTES)
+		c._out = h1_test_slot(c, H1_OUT_BYTES)
 		h1_buffers_shrink(c)
 		testing.expectf(t, len(c._input) == test.size, "%d held: %d", test.used, len(c._input))
 		testing.expect_value(t, len(c._out), H1_OUT_START_BYTES)
@@ -520,6 +535,7 @@ h1_buffers_shrink_to_their_start_sizes :: proc(t: ^testing.T) {
 		c._at, c._used = 0, 0
 		h1_head_close(c)
 		testing.expect(t, c._input == nil && c._out == nil && c._head_block == nil, "all given back")
+		testing.expect_value(t, budget.block_pool_out(&buffers), 0)
 	}
 	testing.expect_value(t, budget.block_pool_out(&pool), 0)
 
@@ -931,6 +947,9 @@ h1_head_buffers_are_charged_once :: proc(t: ^testing.T) {
 	c._self = c
 	// The grown buffers come from an allocator no scope charges: the scope
 	// then holds the lease alone.
+	buffers: budget.Block_Pool
+	h1_test_buffers(c, &buffers, context.allocator)
+	defer budget.block_pool_destroy(&buffers)
 	c._allocator = context.allocator
 	c._blocks = &pool
 	c._tree.connection = scope
@@ -1089,4 +1108,110 @@ h1_arena_end_keeps_the_seed_beside_a_kept_head_block :: proc(t: ^testing.T) {
 	testing.expect_value(t, budget.block_pool_out(&pool), 0)
 	budget.arena_destroy(&c._arena)
 	budget.block_pool_destroy(&pool)
+}
+
+// Gives c a grown buffers' pool over backing that keeps no spare, as a
+// connection with no config.buffers has (h1_arena_begin).
+h1_test_buffers :: proc(c: ^H1_Server, pool: ^budget.Block_Pool, backing: mem.Allocator) {
+	config := budget.Block_Pool_Config {
+		block_bytes = h1_buffer_bytes(H1_DEFAULT_HEAD_BYTES),
+		backing     = backing,
+	}
+	assert(budget.block_pool_init(pool, config) == .None)
+	c._buffers = pool
+}
+
+// n octets of a slot of c's grown buffers' pool.
+h1_test_slot :: proc(c: ^H1_Server, n: int) -> []u8 {
+	slot, error := budget.block_take(c._buffers)
+	assert(error == nil)
+	return slot[:n]
+}
+
+// A grown buffer's slot covers the longest head, staging or response head,
+// aligned to a block.
+@(test)
+h1_buffer_bytes_holds_every_grown_buffer :: proc(t: ^testing.T) {
+	for head in ([]int{1024, H1_DEFAULT_HEAD_BYTES, http.MAX_RECEIVED_HEADER_SIZE}) {
+		bytes := h1_buffer_bytes(head)
+		testing.expect(t, bytes >= head, "a head")
+		testing.expect(t, bytes >= H1_OUT_BYTES, "a response head")
+		testing.expect_value(t, bytes % budget.BLOCK_ALIGNMENT, 0)
+		testing.expect(t, bytes - max(head, H1_OUT_BYTES) < budget.BLOCK_ALIGNMENT, "no more")
+	}
+	config := H1_Server_Config{max_head_bytes = 32 * 1024}
+	small: budget.Block_Pool
+	small.block_bytes = h1_buffer_bytes(H1_DEFAULT_HEAD_BYTES)
+	config.buffers = &small
+	_, valid := h1_server_config(config)
+	testing.expect(t, !valid, "a pool too small for max_head_bytes")
+	config.max_head_bytes = 0
+	_, valid = h1_server_config(config)
+	testing.expect(t, valid, "the default head fits")
+}
+
+// From a fixed pool (the unified Server's h1.buffer) a grown buffer's slot
+// is charged by the buffer lease while held under a managed scope, beside
+// the head lease's start buffers, and the pool's gauge leaves it out
+// meanwhile. With no slot left the buffer is
+// refused, .Capacity, with nothing charged or taken (plan 148, 4.4: the
+// head is answered 503); given back, the slot is taken again.
+@(test)
+h1_grown_buffers_from_a_fixed_pool_are_charged_and_refused_at_exhaustion :: proc(t: ^testing.T) {
+	scope, created := budget.create_root({bytes = 1 << 20})
+	testing.expect_value(t, created, budget.Scope_Error.None)
+	defer budget.release_scope(&scope)
+	used :: proc(scope: budget.Scope) -> int {
+		view, _ := budget.snapshot(scope)
+		return int(view.used.bytes)
+	}
+	stride := h1_buffer_bytes(H1_DEFAULT_HEAD_BYTES)
+	region, allocated := mem.alloc_bytes(stride, budget.BLOCK_ALIGNMENT)
+	assert(allocated == nil)
+	defer mem.free_bytes(region)
+	gauge: i64
+	buffers: budget.Block_Pool
+	testing.expect_value(t, budget.block_pool_init_fixed(&buffers, region, stride, 1, nil), budget.Allocator_Error.None)
+	buffers.gauge = &gauge
+	defer budget.block_pool_destroy(&buffers)
+
+	head := make([]u8, REQUEST_BLOCK_BYTES)
+	defer delete(head)
+	c := new(H1_Server)
+	defer free(c)
+	c._self = c
+	c._allocator = context.allocator
+	c._buffers = &buffers
+	c._tree.connection = scope
+	c._head_managed = true
+	c._config.max_head_bytes = H1_DEFAULT_HEAD_BYTES
+	c._head_block = raw_data(head)
+	c._input = head[:H1_HEAD_START_BYTES]
+	c._out = head[H1_HEAD_START_BYTES:][:H1_OUT_START_BYTES]
+	c._used = len(c._input)
+
+	cause, failure, _ := h1_buffer_resize(c, &c._input, H1_DEFAULT_HEAD_BYTES, c._used)
+	testing.expect_value(t, cause, nil)
+	testing.expect_value(t, failure, nil)
+	testing.expect_value(t, len(c._input), H1_DEFAULT_HEAD_BYTES)
+	testing.expect_value(t, used(scope), c._head_charged + H1_DEFAULT_HEAD_BYTES)
+	testing.expect_value(t, int(gauge), -H1_DEFAULT_HEAD_BYTES)
+
+	cause, failure, _ = h1_buffer_resize(c, &c._out, H1_OUT_BYTES, 0)
+	testing.expect_value(t, cause, mem.Allocator_Error.Out_Of_Memory)
+	testing.expect_value(t, failure, Error(.Capacity))
+	testing.expect(t, h1_in_head_block(c, c._out), "the response head kept")
+	testing.expect_value(t, used(scope), c._head_charged + H1_DEFAULT_HEAD_BYTES)
+	testing.expect_value(t, buffers.stats.exhausted, 1)
+
+	h1_buffer_drop(c, &c._input)
+	testing.expect_value(t, used(scope), c._head_charged)
+	testing.expect_value(t, int(gauge), 0)
+	cause, _, _ = h1_buffer_resize(c, &c._out, H1_OUT_BYTES, 0)
+	testing.expect_value(t, cause, nil)
+	testing.expect_value(t, used(scope), c._head_charged + H1_OUT_BYTES)
+	h1_buffer_drop(c, &c._out)
+	testing.expect_value(t, budget.block_pool_out(&buffers), 0)
+	testing.expect(t, c._buffer_lease == {}, "the lease released")
+	budget.release(&c._head_lease)
 }

@@ -41,7 +41,7 @@ import v1 "http/v1"
 // serves by default the others serve too (docs/configs.md).
 H1_DEFAULT_HEAD_BYTES :: 16 * mem.Kilobyte
 // The head buffer a connection starts with, and returns to between requests:
-// a head that does not fit doubles it, up to max_head_bytes, so an idle
+// a head that does not fit takes a buffer slot of max_head_bytes, so an idle
 // connection holds a few KiB whatever the limit.
 H1_HEAD_START_BYTES :: 2 * mem.Kilobyte
 // The response head buffer a connection starts with, and returns to between
@@ -55,6 +55,7 @@ H1_OUT_BYTES :: HTTP_MAX_HEADER_SIZE + len("HTTP/1.1 100 Continue\r\n\r\n")
 H1_OUT_FIXED_BYTES :: 256
 
 #assert(H1_OUT_BYTES == http.MAX_HEADER_SIZE + len(v1.RESPONSE_CONTINUE))
+#assert(H1_OUT_BYTES <= http.MAX_RECEIVED_HEADER_SIZE)
 #assert(H1_HEAD_START_BYTES <= H1_DEFAULT_HEAD_BYTES)
 // Every error answer, chunk line and terminal chunk fits the start buffer.
 #assert(H1_OUT_START_BYTES >= H1_OUT_FIXED_BYTES)
@@ -194,6 +195,23 @@ H1_Server_Config :: struct {
 	// connection closed. Zero is H1_DEFAULT_REQUEST_BYTES; less than
 	// REQUEST_BLOCK_BYTES or more than H1_MAX_REQUEST_BYTES is invalid.
 	request_bytes:                      int,
+	// The pool a buffer takes a slot from when it outgrows its start region
+	// of the head block: a head past H1_HEAD_START_BYTES, a response head
+	// past H1_OUT_START_BYTES, a chunked body's staging. Its blocks must
+	// hold h1_buffer_bytes(max_head_bytes). The worker's, as blocks (the
+	// unified Server passes its own); an empty one refuses the buffer, which
+	// is answered 503 (plan 148, 4.4). nil gives the connection a pool of its
+	// own over allocator that keeps no spare.
+	buffers:                            ^Budget_Block_Pool,
+}
+
+// A grown buffer's octets for max_head_bytes: the longest head, staging
+// or response head, whichever is longest, in whole blocks' alignment.
+h1_buffer_bytes :: proc(max_head_bytes: int) -> int {
+	bytes := max(max_head_bytes, H1_OUT_BYTES)
+	align := BUDGET_BLOCK_ALIGNMENT
+
+	return (bytes + align - 1) &~ (align - 1)
 }
 
 // One request as the handler sees it. Strings borrow the connection's storage
@@ -273,19 +291,20 @@ H1_Server :: struct {
 	_backing:       mem.Allocator,
 	_phase:         H1_Server_Phase,
 	// Request heads: [_at, _used) is unread; the request's strings borrow it.
-	// H1_HEAD_START_BYTES from a request's first octet, doubled up to
-	// max_head_bytes for a head that does not fit; none while the connection
-	// waits between requests with nothing unread (h1_head_open).
+	// H1_HEAD_START_BYTES from a request's first octet, a slot of _buffers
+	// of max_head_bytes for a head that does not fit; none while the
+	// connection waits between requests with nothing unread (h1_head_open).
 	_input:         []u8,
 	_at, _used:     int,
 	// Chunked body bytes read past the head, possibly with the next request:
-	// max_head_bytes, allocated at a chunked body's first read from the
-	// Stream and released with its request.
+	// max_head_bytes, a slot of _buffers taken at a chunked body's first
+	// read from the Stream and given back with its request.
 	_staging:       []u8,
 	_staged_at:     int,
 	_staged_used:   int,
 	// The response head, chunk framing, and the error answers:
-	// H1_OUT_START_BYTES, taken with _input, H1_OUT_BYTES for a longer head.
+	// H1_OUT_START_BYTES, taken with _input, H1_OUT_BYTES of a slot of
+	// _buffers for a longer head.
 	_out:           []u8,
 	_out_at:        int,
 	_out_used:      int,
@@ -338,11 +357,20 @@ H1_Server :: struct {
 	// _arena's pool: config.blocks, or _own_blocks.
 	_blocks:        ^budget.Block_Pool,
 	_own_blocks:    budget.Block_Pool,
+	// The grown buffers' pool: config.buffers, or _own_buffers. A fixed
+	// pool's slot is charged, when the scope is managed, by _buffer_lease:
+	// _buffer_charged octets, the lengths of the slots held, which the
+	// pool's gauge leaves out as the head block's lease does. _own_buffers
+	// takes its slots from the connection's allocator, which charges them.
+	_buffers:       ^budget.Block_Pool,
+	_own_buffers:   budget.Block_Pool,
+	_buffer_lease:  budget.Lease,
+	_buffer_charged: int,
 	// Request body.
 	_framing:       H1_Body_Framing,
 	_remaining:     u64,
-	// A chunked body's decoder, with its 1 KiB chunk-line buffer: taken from
-	// the connection's allocator for a chunked request and freed with it.
+	// A chunked body's decoder, with its 1 KiB chunk-line buffer: from the
+	// request's arena, which frees it with the request.
 	_chunk:         ^v1.Chunk_Decoder,
 	_body_done:     bool,
 	_body_error:    Error,
@@ -1339,6 +1367,8 @@ h1_server_config :: proc(config: H1_Server_Config) -> (H1_Server_Config, bool) {
 		result.max_requests >= 0 &&
 		result.request_bytes >= REQUEST_BLOCK_BYTES &&
 		result.request_bytes <= H1_MAX_REQUEST_BYTES &&
+		(result.buffers == nil ||
+				result.buffers.block_bytes >= h1_buffer_bytes(result.max_head_bytes)) &&
 		result.max_connection_duration >= 0 &&
 		(result.max_drain_bytes == H1_DRAIN_OFF ||
 				result.max_drain_bytes > 0 && result.max_drain_bytes <= http.MAX_BODY_SIZE)
@@ -1398,7 +1428,7 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 	}
 
 	if c._used == len(c._input) && len(c._input) < c._config.max_head_bytes {
-		size := min(2 * len(c._input), c._config.max_head_bytes)
+		size := c._config.max_head_bytes
 
 		if cause, failure, refusal := h1_buffer_resize(c, &c._input, size, c._used); cause != nil {
 			if c._budget_failure == .None {
@@ -1725,11 +1755,11 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 	case head.chunked:
 		c._framing = .Chunked
 		c._request.content_length = -1
-		before := budget_rejections(c._allocator)
-		chunk, refused := new(v1.Chunk_Decoder, c._allocator)
+		before := budget_rejections(internal)
+		chunk, refused := new(v1.Chunk_Decoder, internal)
 
 		if refused != nil {
-			failure, refusal := allocation_failure_budget(c._allocator, refused, before)
+			failure, refusal := allocation_failure_budget(internal, refused, before)
 
 			if c._budget_failure == .None {
 				c._budget_failure = refusal
@@ -2286,10 +2316,8 @@ h1_request_release :: proc(c: ^H1_Server) {
 	c._headers = nil
 	c._framing = .None
 	c._remaining = 0
-	if c._chunk != nil {
-		free(c._chunk, c._allocator)
-		c._chunk = nil
-	}
+	// The decoder went with the arena.
+	c._chunk = nil
 
 	c._body_done = false
 	c._body_error = {}
@@ -2603,6 +2631,13 @@ h1_server_free :: proc(c: ^H1_Server) {
 	}
 
 	c._blocks = nil
+	assert(c._buffer_charged == 0)
+	budget.release(&c._buffer_lease)
+	if c._buffers == &c._own_buffers {
+		budget.block_pool_destroy(&c._own_buffers)
+	}
+
+	c._buffers = nil
 	budget.scope_tree_close(&c._tree)
 }
 
@@ -2695,9 +2730,26 @@ h1_keep_string :: proc(kept: []u8, at: ^int, text: string) -> string {
 	return result
 }
 
-// Chooses the requests' pool and, for zero request_limits, opens the arena
-// they share on the connection's scope.
+// Chooses the requests' pool and the grown buffers' and, for zero
+// request_limits, opens the arena they share on the connection's scope.
 h1_arena_begin :: proc(c: ^H1_Server) -> budget.Error {
+	c._buffers = c._config.buffers
+	if c._buffers == nil {
+		// No spare: a grown buffer goes back to the allocator with its
+		// request, as it always did.
+		config := budget.Block_Pool_Config {
+			block_bytes = h1_buffer_bytes(c._config.max_head_bytes),
+			keep        = 0,
+			backing     = c._allocator,
+		}
+
+		if error := budget.block_pool_init(&c._own_buffers, config); error != .None {
+			return error
+		}
+
+		c._buffers = &c._own_buffers
+	}
+
 	c._blocks = c._config.blocks
 	if c._blocks == nil {
 		// One spare: the start buffers' block, given back each time the
@@ -2885,9 +2937,10 @@ h1_seed_kept :: proc(c: ^H1_Server) -> bool {
 	return c._head_block != nil && c._seed_block == nil
 }
 
-// Replaces buffer with size octets from the connection's allocator that begin
-// with its first keep octets. A failure leaves buffer as it was and gives the
-// allocator's error, the connection's Error for it, and the budget's refusal
+// Replaces buffer with size octets of a slot of the grown buffers' pool
+// that begin with its first keep octets. A failure leaves buffer as it was
+// and gives the allocator's error, the connection's Error for it (.Capacity
+// for a fixed pool with no slot, plan 148, 4.4), and the budget's refusal
 // behind a .Capacity.
 h1_buffer_resize :: proc(
 	c: ^H1_Server,
@@ -2899,19 +2952,36 @@ h1_buffer_resize :: proc(
 	refusal: budget.Scope_Error,
 ) {
 	assert(size > 0)
+	assert(size <= c._buffers.block_bytes)
 	assert(keep >= 0)
 	assert(keep <= size)
 	assert(keep <= len(buffer^))
 
-	rejected := budget_rejections(c._allocator)
-	next: []u8
-	next, cause = mem.alloc_bytes_non_zeroed(size, allocator = c._allocator)
+	charged := c._buffers.fixed && c._head_managed
 
-	if cause != nil {
-		failure, refusal = allocation_failure_budget(c._allocator, cause, rejected)
-		return
+	if charged {
+		if refused := h1_buffer_charge(c, c._buffer_charged + size); refused != .None {
+			return .Out_Of_Memory, .Capacity, refused
+		}
 	}
 
+	rejected := budget_rejections(c._allocator)
+	slot, taken := budget.block_take(c._buffers)
+
+	if taken != nil {
+		if charged {
+			h1_buffer_charge(c, c._buffer_charged - size)
+		}
+
+		if lacking, allocator := taken.(mem.Allocator_Error); allocator {
+			failure, refusal = allocation_failure_budget(c._allocator, lacking, rejected)
+			return lacking, failure, refusal
+		}
+
+		return .Out_Of_Memory, budget_allocator_failure(taken), .None
+	}
+
+	next := slot[:size]
 	copy(next, buffer[:keep])
 	if buffer == &c._input {
 		h1_in_mark(c)
@@ -2919,19 +2989,60 @@ h1_buffer_resize :: proc(
 
 	h1_buffer_drop(c, buffer)
 	buffer^ = next
-	// A start buffer that left the block is charged by its allocation now.
+	// A start buffer that left the block is charged by its slot now.
 	_ = h1_head_charge(c, h1_head_need(c))
 
 	return
 }
 
-// Frees buffer unless it is a region of the head block, and empties it.
+// Gives buffer's slot back unless it is a region of the head block, and
+// empties it.
 h1_buffer_drop :: proc(c: ^H1_Server, buffer: ^[]u8) {
-	if !h1_in_head_block(c, buffer^) {
-		delete(buffer^, c._allocator)
+	if buffer^ != nil && !h1_in_head_block(c, buffer^) {
+		if c._buffers.fixed && c._head_managed {
+			h1_buffer_charge(c, c._buffer_charged - len(buffer^))
+		}
+
+		budget.block_give(c._buffers, raw_data(buffer^))
 	}
 
 	buffer^ = nil
+}
+
+// Charges the buffer lease bytes when the scope is managed: .None, or the
+// scope's refusal of more, which leaves the lease as it was. What it charges
+// of the pool's slots the pool's gauge leaves out, so memory_limit sees each
+// octet once. Fewer bytes than charged always succeed.
+h1_buffer_charge :: proc(c: ^H1_Server, bytes: int) -> budget.Scope_Error {
+	assert(bytes >= 0)
+	assert(c._head_managed)
+	if bytes == c._buffer_charged {
+		return .None
+	}
+
+	if bytes == 0 {
+		budget.release(&c._buffer_lease)
+	} else if c._buffer_lease == {} {
+		lease, refused := budget.reserve(c._tree.connection, { bytes = u64(bytes) })
+
+		if refused != .None {
+			return refused
+		}
+
+		c._buffer_lease = lease
+	} else {
+		cost := budget.Cost {
+			bytes = u64(bytes),
+		}
+
+		if refused := budget.replace(&c._buffer_lease, cost); refused != .None {
+			return refused
+		}
+	}
+
+	budget.gauge_add(c._buffers.gauge, i64(c._buffer_charged - bytes))
+	c._buffer_charged = bytes
+	return .None
 }
 
 h1_in_head_block :: proc(c: ^H1_Server, buffer: []u8) -> bool {

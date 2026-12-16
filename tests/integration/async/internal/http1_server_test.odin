@@ -1289,10 +1289,9 @@ h1_server_staging_lives_with_its_chunked_request :: proc(t: ^testing.T) {
 	}
 }
 
-// A budget that admits the connection but not the room a longer head, or a
-// chunked body's decoder, needs: the request is answered 503 and the
-// connection names the refusal, as a request scope's refusal is
-// (docs/errors.md, row 8).
+// A budget that admits the connection but not the room a longer head needs:
+// the request is answered 503 and the connection names the refusal, as a
+// request scope's refusal is (docs/errors.md, row 8).
 @(test)
 h1_server_head_growth_refused_by_the_budget_answers_503 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -1321,18 +1320,42 @@ h1_server_head_growth_refused_by_the_budget_answers_503 :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.ended, .Capacity)
 	testing.expect_value(t, f.ended_budget, Budget_Scope_Error.Limit_Exceeded)
 
-	// The same budget has no room for a chunked request's decoder: 503.
+	// A chunked request's decoder is the request arena's, inside the block
+	// the arena already holds: the same budget serves it.
 	g := new(Fixture, runtime.heap_allocator())
 	defer free(g, runtime.heap_allocator())
 	g.status, g.length, g.echo = 200, -2, true
 	g.config = f.config
 	with_server(t, g, proc(t: ^testing.T, client: net.TCP_Socket) {
 		send_all(client, "POST /a HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nxyz\r\n0\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: keep-alive\r\n\r\nxyz")
+	})
+	testing.expect_value(t, g.requests, 1)
+}
+
+// A chunked request whose decoder finds no room in its arena, held to one
+// block (request_bytes) that its header table nearly fills, is answered
+// 503 and the connection closed: the decoder is refused as any arena
+// allocation past request_bytes is.
+@(test)
+h1_server_chunk_decoder_past_request_bytes_answers_503 :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.echo = 200, -2, true
+	f.config = {request_bytes = REQUEST_BLOCK_BYTES}
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		fields: strings.Builder
+		strings.builder_init(&fields, context.temp_allocator)
+		for i in 0 ..< 100 {
+			fmt.sbprintf(&fields, "X-%d: a\r\n", i)
+		}
+		head := strings.concatenate({"POST /a HTTP/1.1\r\nHost: a\r\n", strings.to_string(fields), "Transfer-Encoding: chunked\r\n\r\n3\r\nxyz\r\n0\r\n\r\n"}, context.temp_allocator)
+		send_all(client, head)
 		expect_bytes(t, client, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 	})
-	testing.expect_value(t, g.requests, 0)
-	testing.expect_value(t, g.ended, .Capacity)
-	testing.expect_value(t, g.ended_budget, Budget_Scope_Error.Limit_Exceeded)
+	testing.expect_value(t, f.requests, 0)
+	testing.expect_value(t, f.ended, .Capacity)
 }
 
 // A client that ends its side inside a request body, declared or chunked: the

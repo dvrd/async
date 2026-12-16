@@ -360,8 +360,12 @@ Server :: struct {
 	// from (memory.odin), reserved and prefaulted at server_begin.
 	_plan:        Server_Memory_Plan,
 	_region:      budget.Region,
-	// The arena blocks of HTTP/1.1's requests and HTTP/3's records, fixed
-	// pools on _region, counted on _gauge.
+	// The region's prefaulted bytes that no pool counts (the alignment
+	// between pools and the last page's rest), counted on _gauge so it
+	// sees every resident byte.
+	_padding:     i64,
+	// The arena blocks of HTTP/1.1's requests and HTTP/3's records, and
+	// HTTP/1.1's grown buffers, fixed pools on _region, counted on _gauge.
 	_blocks:      Block_Pools,
 	// The HTTP/3 listeners' request blocks, likewise.
 	_h3_requests: H3_Request_Pools,
@@ -2755,6 +2759,7 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 				http1 := s._config.http1
 				// The task stays on this worker, and with it the requests.
 				http1.blocks = block_pools_current(&s._blocks)
+				http1.buffers = block_pools_buffers(&s._blocks)
 				if h1_server_begin(
 					&conn.h1,
 					&conn.task,

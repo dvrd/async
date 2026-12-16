@@ -308,45 +308,71 @@ REQUEST_BLOCK_BYTES :: 4096
 
 // A server's request pools (plan 148): request.block, the
 // REQUEST_BLOCK_BYTES blocks of the HTTP/1.1 head buffers and request arenas,
-// and request.large, one request_bytes slot for each arena block larger
-// than a block. Each is a fixed pool over the server's region, sharded:
-// blocks.pools[w - 1] and large.pools[w - 1] are worker w's, and an
-// overflow serves whichever worker ran out. Nothing is allocated for a
-// block; an empty pool is .Exhausted.
+// request.large, one request_bytes slot for each arena block larger than a
+// block, and h1.buffer, one slot for each HTTP/1.1 buffer that outgrew its
+// start region (H1_Server_Config.buffers). Each is a fixed pool over the
+// server's region, sharded: blocks.pools[w - 1], large.pools[w - 1] and
+// buffers.pools[w - 1] are worker w's, and an overflow serves whichever
+// worker ran out. Nothing is allocated for a block; an empty pool is
+// .Exhausted.
 //
 // The region's bytes are resident from startup (budget.region_reserve
 // prefaults them), so the gauge counts them all from init to destroy
-// (counted), on shard 0: the memory a host sees. An arena that charges a
-// scope takes what it holds off its worker's shard meanwhile, as before.
+// (counted), on shard 0: the memory a host sees. An arena or a buffer that
+// charges a scope takes what it holds off its worker's shard meanwhile.
 Block_Pools :: struct {
 	blocks:    budget.Sharded_Pool,
 	large:     budget.Sharded_Pool,
+	buffers:   budget.Sharded_Pool,
 	storage:   []budget.Block_Pool,
 	allocator: mem.Allocator,
 	gauge:     ^Load_Gauge,
 	counted:   i64,
 }
 
-// blocks and large are the two pools' slices of the region (block_pools
-// must not outlive it), large of request_bytes slots. storage, for the
-// workers' pools, comes from allocator.
+// The region's slices of the request pools (block_pools must not outlive
+// it): large of request_bytes slots, buffers of buffer_bytes slots.
+Block_Pools_Regions :: struct {
+	blocks, large, buffers:      []u8,
+	request_bytes, buffer_bytes: int,
+}
+
+// storage, for the workers' pools, comes from allocator.
 block_pools_init :: proc(
 	p: ^Block_Pools,
 	gauge: ^Load_Gauge,
 	workers: int,
-	blocks, large: []u8,
-	request_bytes: int,
+	regions: Block_Pools_Regions,
 	allocator: mem.Allocator,
 ) -> budget.Error {
 	assert(workers > 0)
-	assert(request_bytes >= REQUEST_BLOCK_BYTES)
-	storage := make([]budget.Block_Pool, 2 * workers, allocator) or_return
+	assert(regions.request_bytes >= REQUEST_BLOCK_BYTES)
+	assert(regions.buffer_bytes >= H1_OUT_BYTES)
+	storage := make([]budget.Block_Pool, 3 * workers, allocator) or_return
 	p^ = { storage = storage, allocator = allocator, gauge = gauge }
-	own := storage[:workers]
-	initialized := budget.sharded_pool_init(&p.blocks, blocks, REQUEST_BLOCK_BYTES, own)
+	initialized := budget.sharded_pool_init(
+		&p.blocks,
+		regions.blocks,
+		REQUEST_BLOCK_BYTES,
+		storage[:workers],
+	)
 
 	if initialized == .None {
-		initialized = budget.sharded_pool_init(&p.large, large, request_bytes, storage[workers:])
+		initialized = budget.sharded_pool_init(
+			&p.large,
+			regions.large,
+			regions.request_bytes,
+			storage[workers:][:workers],
+		)
+	}
+
+	if initialized == .None {
+		initialized = budget.sharded_pool_init(
+			&p.buffers,
+			regions.buffers,
+			regions.buffer_bytes,
+			storage[2 * workers:],
+		)
 	}
 
 	if initialized != .None {
@@ -360,9 +386,10 @@ block_pools_init :: proc(
 		pool.gauge = shard
 		pool.large = &p.large.pools[index]
 		p.large.pools[index].gauge = shard
+		p.buffers.pools[index].gauge = shard
 	}
 
-	p.counted = i64(len(blocks) + len(large))
+	p.counted = i64(len(regions.blocks) + len(regions.large) + len(regions.buffers))
 	sync.atomic_add(&gauge.shards[0].bytes, p.counted)
 	return nil
 }
@@ -375,6 +402,7 @@ block_pools_destroy :: proc(p: ^Block_Pools) {
 
 	budget.sharded_pool_destroy(&p.blocks)
 	budget.sharded_pool_destroy(&p.large)
+	budget.sharded_pool_destroy(&p.buffers)
 	sync.atomic_sub(&p.gauge.shards[0].bytes, p.counted)
 	delete(p.storage, p.allocator)
 	p^ = {}
@@ -390,4 +418,15 @@ block_pools_current :: proc(p: ^Block_Pools) -> ^budget.Block_Pool {
 	}
 
 	return &p.blocks.pools[worker - 1]
+}
+
+// The calling worker's h1.buffer pool; nil on a thread that is no worker.
+block_pools_buffers :: proc(p: ^Block_Pools) -> ^budget.Block_Pool {
+	worker := int(rt.current_worker())
+
+	if worker < 1 || worker > len(p.buffers.pools) {
+		return nil
+	}
+
+	return &p.buffers.pools[worker - 1]
 }

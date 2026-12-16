@@ -15,6 +15,7 @@ package async
 // reserved: each stage that moves a structure onto a pool grows the region
 // by it.
 
+import "core:sync"
 import "core:time"
 import "budget"
 import http3 "http/v3"
@@ -53,6 +54,11 @@ SERVER_H3_SHARE_PERCENT :: 10
 // allowance shares once it is planned).
 SERVER_TLS_SHARE_PERCENT :: 15
 
+// The share of the rest the HTTP/1.1 grown buffers take (h1.buffer: a head,
+// a response head or a chunked body's staging past its start region), of
+// the TCP connection class too.
+SERVER_H1_BUFFER_SHARE_PERCENT :: 5
+
 // What one TLS connection holds at once at most: its received record, its
 // plaintext and its Stream's staging, a record each, and the engine's
 // sealed batch and its Stream's outgoing plaintext, a batch each. HTTP/2
@@ -68,24 +74,29 @@ SERVER_POOL_H3_REQUEST :: 2
 SERVER_POOL_H3_PAGE :: 3
 SERVER_POOL_TLS_RECORD :: 4
 SERVER_POOL_TLS_BATCH :: 5
-SERVER_POOLS :: 6
+SERVER_POOL_H1_BUFFER :: 6
+SERVER_POOLS :: 7
 
 // What the least plan holds per worker and for the overflow
 // (budget.sharded_pool_init's workers + 1 shares): a request block each for
 // one request's head buffers and its arena's first block, and one large
-// slot; and one TLS connection's records and batches.
+// slot; one TLS connection's records and batches; and one request's grown
+// buffers, its head, its response head and its staging.
 SERVER_MIN_BLOCKS_PER_SHARE :: 2
 SERVER_MIN_LARGE_PER_SHARE :: 1
 // And for HTTP/3, a request block each: one request at a time.
 SERVER_MIN_H3_PER_SHARE :: 1
 SERVER_MIN_TLS_PER_SHARE :: 1
+SERVER_MIN_H1_BUFFERS_PER_SHARE :: 3
 
 // The largest memory_limit server_memory_required searches: 2^62 bytes.
 SERVER_MEMORY_SEARCH_MAX :: i64(1) << 62
 
 // What a server's plan derives from besides memory_limit: its workers, its
 // request arenas' cap (a multiple of REQUEST_BLOCK_BYTES), the protocols it
-// serves and whether over TLS (server_memory_shape).
+// serves, whether over TLS, and HTTP/1.1's max_head_bytes (zero:
+// H1_DEFAULT_HEAD_BYTES), which sizes its grown buffers
+// (server_memory_shape).
 Server_Memory_Shape :: struct {
 	workers:        int,
 	request_bytes:  int,
@@ -94,6 +105,7 @@ Server_Memory_Shape :: struct {
 	h3_block_bytes: int,
 	protocols:      bit_set[Protocol],
 	tls:           bool,
+	head_bytes:    int,
 }
 
 // A server's pools. shortfall_bytes is how much more memory_limit the least
@@ -131,6 +143,7 @@ server_memory_shape :: proc(settings: Server_Config, workers: int) -> Server_Mem
 		h3_block_bytes = h3_request_block_bytes(settings.http3),
 		protocols = settings.protocols,
 		tls = secure,
+		head_bytes = settings.http1.max_head_bytes,
 	}
 }
 
@@ -140,7 +153,9 @@ server_memory_shape :: proc(settings: Server_Config, workers: int) -> Server_Mem
 //   slots and the rest in REQUEST_BLOCK_BYTES blocks;
 // - the TLS record pools, only over TLS with HTTP/1.1 or HTTP/2: the TLS
 //   share in whole connections' records and batches
-//   (server_tls_connection_records).
+//   (server_tls_connection_records);
+// - h1.buffer, only when it serves HTTP/1.1: the HTTP/1.1 buffer share in
+//   slots of h1_buffer_bytes(head_bytes).
 // A pool a server does not use is planned empty, and reserves nothing.
 server_memory_plan :: proc(limit: i64, needs: Server_Memory_Shape) -> Server_Memory_Plan {
 	plan := server_memory_plan_counts(limit, needs)
@@ -234,7 +249,29 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 		sharded = true,
 	}
 
+	buffer := server_h1_buffer_bytes(needs)
+	buffers: i64
+
+	if .HTTP1 in needs.protocols {
+		buffers = rest / 100 * SERVER_H1_BUFFER_SHARE_PERCENT / i64(buffer)
+	}
+
+	plan.specs[SERVER_POOL_H1_BUFFER] = {
+		name    = "h1.buffer",
+		stride  = buffer,
+		count   = int(buffers),
+		align   = budget.BLOCK_ALIGNMENT,
+		sharded = true,
+	}
+
 	return plan
+}
+
+// The slot of h1.buffer for needs' head bytes.
+server_h1_buffer_bytes :: proc(needs: Server_Memory_Shape) -> int {
+	head := needs.head_bytes if needs.head_bytes > 0 else H1_DEFAULT_HEAD_BYTES
+
+	return h1_buffer_bytes(head)
 }
 
 // The records one TLS connection holds at most at once.
@@ -263,6 +300,12 @@ server_memory_plan_enough :: proc(plan: Server_Memory_Plan, needs: Server_Memory
 		h3 := plan.specs[SERVER_POOL_H3_REQUEST].count
 
 		if h3 / shares < SERVER_MIN_H3_PER_SHARE do return false
+	}
+
+	if .HTTP1 in needs.protocols {
+		buffers := plan.specs[SERVER_POOL_H1_BUFFER].count
+
+		if buffers / shares < SERVER_MIN_H1_BUFFERS_PER_SHARE do return false
 	}
 
 	if needs.tls && needs.protocols & { .HTTP1, .HTTP2 } != {} {
@@ -357,6 +400,7 @@ server_memory :: proc(s: ^Server) -> Server_Memory {
 		SERVER_POOL_H3_PAGE       = &s._h3_requests.pages,
 		SERVER_POOL_TLS_RECORD    = &s._records.records,
 		SERVER_POOL_TLS_BATCH     = &s._records.batches,
+		SERVER_POOL_H1_BUFFER     = &s._blocks.buffers,
 	}
 
 	for pool, index in sharded {
@@ -369,7 +413,7 @@ server_memory :: proc(s: ^Server) -> Server_Memory {
 }
 
 // Reserves the server's region for s._plan, prefaulting its pools, and
-// carves the request and TLS record pools from it. On error nothing is kept.
+// carves the request, HTTP/1.1 buffer and TLS record pools from it. On error nothing is kept.
 server_memory_begin :: proc(s: ^Server, workers: int) -> Error {
 	assert(s._plan.shortfall_bytes == 0)
 	plan := budget.Memory_Plan {
@@ -388,15 +432,17 @@ server_memory_begin :: proc(s: ^Server, workers: int) -> Error {
 	}
 
 	if plan.specs[SERVER_POOL_REQUEST_BLOCK].count > 0 {
-		blocks := budget.region_slice(&s._region, plan, SERVER_POOL_REQUEST_BLOCK)
-		large := budget.region_slice(&s._region, plan, SERVER_POOL_REQUEST_LARGE)
 		error := block_pools_init(
 			&s._blocks,
 			&s._gauge,
 			workers,
-			blocks,
-			large,
-			s._config.request_bytes,
+			{
+				blocks = budget.region_slice(&s._region, plan, SERVER_POOL_REQUEST_BLOCK),
+				large = budget.region_slice(&s._region, plan, SERVER_POOL_REQUEST_LARGE),
+				buffers = budget.region_slice(&s._region, plan, SERVER_POOL_H1_BUFFER),
+				request_bytes = s._config.request_bytes,
+				buffer_bytes = plan.specs[SERVER_POOL_H1_BUFFER].stride,
+			},
 			s._config.allocator,
 		)
 
@@ -446,11 +492,18 @@ server_memory_begin :: proc(s: ^Server, workers: int) -> Error {
 		return budget_allocator_failure(error)
 	}
 
+	s._padding = s._region.prefaulted_bytes - s._blocks.counted - s._records.counted
+	s._padding -= s._h3_requests.counted
+	assert(s._padding >= 0)
+	assert(s._padding < budget.REGION_MAX_POOLS * budget.BLOCK_ALIGNMENT + budget.REGION_PAGE_BYTES)
+	sync.atomic_add(&s._gauge.shards[0].bytes, s._padding)
 	return nil
 }
 
 // Destroys the pools and gives the region back. No block may be out.
 server_memory_end :: proc(s: ^Server) {
+	sync.atomic_sub(&s._gauge.shards[0].bytes, s._padding)
+	s._padding = 0
 	tls_record_pool_destroy(&s._records)
 	h3_request_pools_destroy(&s._h3_requests)
 	block_pools_destroy(&s._blocks)

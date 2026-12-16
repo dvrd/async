@@ -42,7 +42,7 @@ server_memory_plan_shares_the_limit :: proc(t: ^testing.T) {
 	testing.expect_value(t, slots.name, "request.large")
 	testing.expect_value(t, slots.stride, SERVER_DEFAULT_REQUEST_BYTES)
 	testing.expect_value(t, slots.count, int(large / SERVER_DEFAULT_REQUEST_BYTES))
-	carved, valid := budget.memory_plan_carved_bytes({specs = plan.specs[:]})
+	carved, valid := budget.memory_plan_carved_bytes({specs = plan.specs[:SERVER_POOL_REQUEST_LARGE + 1]})
 	testing.expect(t, valid, "laid out")
 	testing.expect(t, carved <= request, "within the share")
 	testing.expect(t, carved > request - 2 * SERVER_DEFAULT_REQUEST_BYTES, "the share used")
@@ -198,4 +198,30 @@ server_memory_plan_least_holds_a_tls_connection_per_share :: proc(t: ^testing.T)
 		short := server_memory_plan(required - 1, needs)
 		testing.expect_value(t, short.shortfall_bytes, i64(1))
 	}
+}
+
+// HTTP/1.1's grown buffers take their share of the rest in slots of
+// h1_buffer_bytes(max_head_bytes), and the least plan holds one request's
+// three per share; a server without HTTP/1.1 plans none.
+@(test)
+server_memory_plan_shares_h1_buffers :: proc(t: ^testing.T) {
+	limit := i64(1 << 30)
+	rest := limit - 4 * SERVER_WORKER_FIXED_BYTES
+	for head in ([]int{0, 64 * 1024}) {
+		needs := memory_shape(4, H1_ONLY)
+		needs.head_bytes = head
+		plan := server_memory_plan(limit, needs)
+		buffers := plan.specs[SERVER_POOL_H1_BUFFER]
+		stride := h1_buffer_bytes(head if head > 0 else H1_DEFAULT_HEAD_BYTES)
+		testing.expect_value(t, buffers.name, "h1.buffer")
+		testing.expect_value(t, buffers.stride, stride)
+		testing.expect_value(t, buffers.count, int(rest / 100 * SERVER_H1_BUFFER_SHARE_PERCENT / i64(stride)))
+		testing.expect(t, buffers.sharded, "sharded")
+	}
+	needs := memory_shape(4, H1_ONLY)
+	required := server_memory_required(needs)
+	least := server_memory_plan(required, needs)
+	testing.expect(t, least.specs[SERVER_POOL_H1_BUFFER].count >= 3 * 5, "three a share")
+	h2 := server_memory_plan(limit, {h3_block_bytes = h3_request_block_bytes({}), workers = 4, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = {.HTTP2}})
+	testing.expect_value(t, h2.specs[SERVER_POOL_H1_BUFFER].count, 0)
 }
