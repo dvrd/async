@@ -2097,3 +2097,27 @@ ack_frames_of_one_packet_keep_every_run_that_holds_a_packet :: proc(t: ^testing.
 	bound := runs * (2 + 2 * search) + CONNECTION_PACKETS * ACK_RANGES
 	testing.expectf(t, ack_steps <= bound, "%d steps, bound %d", ack_steps, bound)
 }
+
+// ECN counts are cumulative, so a packet keeps those of any ACK_ECN frame it
+// carries, even one below a plain ACK frame that acknowledges further.
+@(test)
+ack_ecn_counts_of_a_lower_frame_are_kept :: proc(t: ^testing.T) {
+	payload: [64]u8
+	n, ok := encode_ack(payload[:], 0, 20, 20)
+	testing.expect(t, ok)
+	ecn_at := n
+	n, ok = encode_ack(payload[:], n, 10, 10)
+	testing.expect(t, ok)
+	payload[ecn_at] = 0x03
+
+	for v in ([3]u64{4, 0, 1}) {
+		n, ok = put_varint(payload[:], n, v)
+		testing.expect(t, ok)
+	}
+
+	parsed, pok := parse_frames(payload[:n])
+	testing.expect(t, pok && parsed.ack)
+	testing.expect_value(t, parsed.ack_largest, u64(20))
+	testing.expect(t, parsed.ack_ecn)
+	testing.expect_value(t, parsed.ecn_counts, ECN_Counts{ect0 = 4, ce = 1})
+}

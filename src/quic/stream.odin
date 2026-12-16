@@ -3056,13 +3056,20 @@ parse_frames :: proc(src: []u8, held: ^Recovery = nil, space := 0) -> (parsed: P
 				parsed.ack_delay = delay
 				parsed.ack_largest = largest
 				parsed.ack_smallest = largest - first
-				// ECN counts are cumulative, so the frame that acknowledges
-				// furthest carries the newest; a frame without them does not
-				// erase the counts an earlier frame of the packet reported.
-				if kind == 0x03 || !parsed.ack_ecn {
-					parsed.ack_ecn = kind == 0x03
-					parsed.ecn_counts = counts
+			}
+
+			// ECN counts are cumulative, so the highest of any ACK_ECN frame
+			// of the packet are the newest, whichever frame acknowledges
+			// furthest.
+			if kind == 0x03 {
+				if parsed.ack_ecn {
+					counts.ect0 = max(counts.ect0, parsed.ecn_counts.ect0)
+					counts.ect1 = max(counts.ect1, parsed.ecn_counts.ect1)
+					counts.ce = max(counts.ce, parsed.ecn_counts.ce)
 				}
+
+				parsed.ack_ecn = true
+				parsed.ecn_counts = counts
 			}
 
 			// The list keeps its highest run, so the frame that lends the
