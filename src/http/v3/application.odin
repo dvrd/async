@@ -599,7 +599,8 @@ live_receive_application :: proc(s: ^Live) {
 	}
 
 	live_recycle_streams(s)
-	readable: [quic.CONNECTION_STREAMS]u64
+	// readable_ids writes the ids it returns, and only those are read.
+	readable: [quic.CONNECTION_STREAMS]u64 = ---
 
 	for id in quic.readable_ids(&s.transport, readable[:]) {
 		if !quic.stream_readable(&s.transport, id) {
@@ -1832,7 +1833,8 @@ live_send_application :: proc(s: ^Live) {
 
 	// Lowest stream ID first: requests waiting for a handler's place
 	// (H3_CONNECTION_HANDLERS in the facade) get it in arrival order.
-	order: [LIVE_STREAMS]int
+	// Only order[:count] is read, each entry written by the insertion first.
+	order: [LIVE_STREAMS]int = ---
 	count := 0
 
 	for i in 0 ..< LIVE_STREAMS {
