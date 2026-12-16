@@ -898,6 +898,9 @@ Live :: struct {
 	// live_in_stream claims a slot and live_slot_clear gives it back, so it
 	// stays exact.
 	slot_index:                                                [LIVE_SLOT_INDEX]Live_Slot_Entry,
+	// Which slots of each page are in use, a bit a slot: live_slot_claim
+	// finds a free one without looking at the slots.
+	slot_used:                                                 [LIVE_SLOT_PAGES]u8,
 	// Slots holding a request the application has not released
 	// (live_slot_open), kept by live_in_stream, live_release and
 	// live_slot_clear.
@@ -2858,23 +2861,21 @@ live_slot_claim :: proc(state: ^Live, id: u64) -> (slot: ^In_Stream, exhausted: 
 		return found, false
 	}
 
-	// A free slot of a page held, else of a new page; nil when the
-	// connection has its most streams or the allocator refused.
+	// The lowest free slot of a page held, else the first slot of the first
+	// page not held; none when the connection has its most streams.
 	index := -1
 
-	for at in 0 ..< LIVE_STREAMS {
-		page := live_slot_page(state, at / LIVE_SLOT_PAGE)
-
-		if page == nil {
+	for p in 0 ..< LIVE_SLOT_PAGES {
+		if live_slot_page(state, p) == nil {
 			if index < 0 {
-				index = at
+				index = p * LIVE_SLOT_PAGE
 			}
 
 			continue
 		}
 
-		if !page[at % LIVE_SLOT_PAGE].used {
-			index = at
+		if state.slot_used[p] != max(u8) {
+			index = p * LIVE_SLOT_PAGE + int(intrinsics.count_trailing_zeros(~state.slot_used[p]))
 			break
 		}
 	}
@@ -2894,7 +2895,9 @@ live_slot_claim :: proc(state: ^Live, id: u64) -> (slot: ^In_Stream, exhausted: 
 	}
 
 	slot, _ = live_slot_at(state, index)
+	assert(!slot.used)
 	slot^ = { used = true, id = id }
+	state.slot_used[index / LIVE_SLOT_PAGE] |= 1 << u8(index % LIVE_SLOT_PAGE)
 	live_slot_index(state, id, index)
 
 	if live_slot_open(slot) {
@@ -3072,7 +3075,8 @@ live_slot_clear :: proc(state: ^Live, slot: ^In_Stream) {
 	}
 
 	if slot.used {
-		live_slot_unindex(state, slot.id)
+		index := live_slot_unindex(state, slot.id)
+		state.slot_used[index / LIVE_SLOT_PAGE] &~= 1 << u8(index % LIVE_SLOT_PAGE)
 	}
 
 	slot^ = {}
@@ -3128,16 +3132,15 @@ live_slot_index :: proc(state: ^Live, id: u64, index: int) {
 // Removes id and moves back the entries after it that its place would leave
 // unreachable (backward-shift deletion), so a lookup still stops at the
 // first empty entry.
-live_slot_unindex :: proc(state: ^Live, id: u64) {
+live_slot_unindex :: proc(state: ^Live, id: u64) -> int {
 	at := live_slot_hash(id)
 
 	for state.slot_index[at].slot != 0 && state.slot_index[at].id != id {
 		at = (at + 1) % LIVE_SLOT_INDEX
 	}
 
-	if state.slot_index[at].slot == 0 {
-		return
-	}
+	assert(state.slot_index[at].slot != 0)
+	index := int(state.slot_index[at].slot) - 1
 
 	next := at
 
@@ -3158,6 +3161,8 @@ live_slot_unindex :: proc(state: ^Live, id: u64) {
 	}
 
 	state.slot_index[at] = {}
+
+	return index
 }
 
 live_h3_stream :: proc(state: ^Live, slot: ^In_Stream) -> bool {

@@ -1967,3 +1967,66 @@ h3_live_slot_index_runs_are_short_for_consecutive_ids :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// Live.slot_used holds a bit for each slot in use, through any run of claims
+// and clears, and live_slot_claim takes the slot a scan of the slots finds:
+// the lowest free one of a page held, else the first of the first page not
+// held. Requests and unidirectional streams are claimed and cleared in random
+// order, so slots of held pages are reused and pages are taken.
+@(test)
+h3_slot_claim_takes_the_lowest_free_slot_by_the_pages_bits :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	defer live_slots_free(s)
+	seed := u64(0x2545f4914f6cdd1d)
+	next :: proc(seed: ^u64) -> u64 {
+		seed^ = seed^ * 6364136223846793005 + 1442695040888963407
+		return seed^ >> 33
+	}
+	next_request, next_uni := u64(0), u64(2)
+	claimed: [dynamic]u64
+	defer delete(claimed)
+
+	for step in 0 ..< 5_000 {
+		if next(&seed) % 3 != 0 && len(claimed) < 48 {
+			id := next_request
+			if next(&seed) % 4 == 0 {
+				id = next_uni
+				next_uni += 4
+			} else {
+				next_request += 4
+			}
+			expected := -1
+			for index in 0 ..< LIVE_STREAMS {
+				at, held := live_slot_at(s, index)
+				if !held {
+					if expected < 0 { expected = index }
+					continue
+				}
+				if !at.used {
+					expected = index
+					break
+				}
+			}
+			slot, _ := live_slot_claim(s, id)
+			if !testing.expect(t, slot != nil, "a slot") { return }
+			if !testing.expectf(t, slot == live_slot(s, expected), "step %d: not slot %d", step, expected) {
+				return
+			}
+			append(&claimed, id)
+		} else if len(claimed) > 0 {
+			at := int(next(&seed) % u64(len(claimed)))
+			live_slot_clear(s, live_slot_find(s, claimed[at]))
+			unordered_remove(&claimed, at)
+		}
+
+		for index in 0 ..< LIVE_STREAMS {
+			bit := s.slot_used[index / LIVE_SLOT_PAGE] & (1 << u8(index % LIVE_SLOT_PAGE)) != 0
+			slot, held := live_slot_at(s, index)
+			used := held && slot.used
+			if !testing.expectf(t, bit == used, "step %d: slot %d: bit %v, used %v", step, index, bit, used) {
+				return
+			}
+		}
+	}
+}
