@@ -1388,3 +1388,40 @@ pool_tls_exchanges_under_way_outlast_new_demand :: proc(t: ^testing.T) {
 		thread.destroy(attack_threads[i])
 	}
 }
+
+// What wrong_task reported while the owner test watched it.
+pool_wrong_task_calls: int
+
+// A bound session's owner can still run while the server runs: a thread
+// that runs no task may not destroy it (its owner could step it at the same
+// moment), and is refused as another task is; the session goes on.
+@(test)
+pool_ws_bound_session_refuses_a_destroy_from_no_task :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: Runtime
+	if !testing.expect(t, init(&r, {workers = 1, task_capacity = 64, io_capacity = 128}) == nil) {
+		return
+	}
+	testing.expect(t, start(&r) == nil)
+	run := new(Pool_Server)
+	defer free(run)
+	run.ws = true
+	run.config = {protocols = {.HTTP1}}
+	if !pool_server_start(t, &r, run) {
+		return
+	}
+	defer pool_server_stop(t, &r, run)
+	socket, ok := pool_plain_dial(t, run.port)
+	if !ok do return
+	testing.expect_value(t, pool_ws_upgrade(socket), 101)
+	testing.expect(t, pool_ws_echo(socket, "before"), "echoed")
+	wrong_task_probe = proc(name: string) {
+		sync.atomic_add(&pool_wrong_task_calls, 1)
+	}
+	ws_session_destroy(&run.session)
+	wrong_task_probe = nil
+	testing.expect_value(t, sync.atomic_load(&pool_wrong_task_calls), 1)
+	testing.expect(t, ws_session_valid(&run.session), "destroyed from no task")
+	testing.expect(t, pool_ws_echo(socket, "after"), "the session ended")
+	net.close(socket)
+}

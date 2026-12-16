@@ -4561,6 +4561,7 @@ internal	ws_check_deadlines	proc	proc(s: ^WS_Session) -> bool
 internal	ws_close_error	proc	proc(s: ^WS_Session, error: Error)
 internal	ws_connect_h2	proc	proc(c: ^H2_Client, x: ^H2_Exchange, options: WS_Client_Options, s: ^WS_Session, config: WS_Session_Config) -> Error
 internal	ws_connect_h3	proc	proc(p: ^H3_Pool, t: ^H3_Client_Tunnel, task: ^Task, options: WS_Client_Options, dial: Dial_Config, s: ^WS_Session, config: WS_Session_Config) -> Error
+internal	ws_destroy_allowed	proc	proc(s: ^WS_Session) -> bool
 internal	ws_dial_begin_failed	proc	proc(d: ^WS_Dial, error: Error, upgrade: websocket.Upgrade_Error) -> Error
 internal	ws_dial_fail	proc	proc(d: ^WS_Dial, error: Error) -> Error
 internal	ws_drain	proc	proc(s: ^WS_Session) -> bool
@@ -4636,6 +4637,7 @@ internal	ws_stream_finish	proc	proc(s: ^WS_Session) -> Error
 internal	ws_stream_quiescent	proc	proc(s: ^WS_Session) -> bool
 internal	ws_stream_read	proc	proc(s: ^WS_Session, buffer: []u8) -> (int, Error)
 internal	ws_stream_write	proc	proc(s: ^WS_Session, data: []u8) -> (int, Error)
+internal	ws_task_live	proc	proc(task: ^Task) -> bool
 internal	ws_teardown_begin	proc	proc(s: ^WS_Session, abort: bool)
 internal	ws_teardown_step	proc	proc(s: ^WS_Session) -> bool
 internal	ws_tunnel_wake	proc	proc(s: ^WS_Session, deadline: Deadline)

@@ -31,6 +31,7 @@ import "core:time"
 import "core:unicode/utf8"
 import budget "budget"
 import http "http"
+import rt "runtime"
 import websocket "websocket"
 
 // Defaults and bounds of WS_Session_Config. A message and the queued
@@ -1104,7 +1105,7 @@ ws_session_destroy :: proc(s: ^WS_Session) {
 		return
 	}
 
-	if !owner_or_idle(ws_owner_task(s), "ws_session_destroy") {
+	if !ws_destroy_allowed(s) {
 		return
 	}
 
@@ -1140,6 +1141,45 @@ ws_session_destroy :: proc(s: ^WS_Session) {
 	delete(s._offered_storage, allocator)
 	budget.binding_release(&s._binding)
 	s^ = {}
+}
+
+// Whether the calling thread may destroy s. Another task than its owner
+// may not (owner_or_idle). Nor may a thread that runs no task while a
+// bound session's owner can still run: the owner could step the session at
+// the same moment, so that is refused the same way. Once the owner is done
+// or its runtime stopped, or from a worker's own cleanup (on_done), the
+// host may destroy it; an orphaned or unbound session, from anywhere.
+ws_destroy_allowed :: proc(s: ^WS_Session) -> bool {
+	owner := ws_owner_task(s)
+
+	if !owner_or_idle(owner, "ws_session_destroy") {
+		return false
+	}
+
+	if owner == nil || rt.task_caller(owner) != .None || rt.worker_thread_active() {
+		return true
+	}
+
+	if !ws_task_live(owner) {
+		return true
+	}
+
+	wrong_task("ws_session_destroy")
+	return false
+}
+
+// Whether task can still run: registered, not done, its runtime started and
+// not stopping.
+ws_task_live :: proc(task: ^Task) -> bool {
+	r := task.runtime
+
+	if r == nil || !r.scheduler.started || r.scheduler.stopping {
+		return false
+	}
+
+	state, error := task_state(r, task)
+
+	return error == nil && state != .Done
 }
 
 // The transport the session ran over is gone with its connection, while
