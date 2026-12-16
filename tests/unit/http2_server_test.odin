@@ -201,34 +201,67 @@ h2_response_head_check_refuses_a_head_past_the_bounds :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2_response_head_check(d, head, "GET"), Error(.Capacity))
 }
 
-// A final response carries date, an IMF-fixdate of now (RFC 9110 section
-// 6.6.1), unless the handler gave one; a 1xx and trailers never do.
+// A final response carries the date it is given (RFC 9110 section 6.6.1),
+// unless the handler gave one; a 1xx and trailers never do.
 @(test)
 h2_response_fields_add_date_to_final_responses :: proc(t: ^testing.T) {
 	fields: [6]hpack.Field
 	names: [128]u8
-	result, ok := h2_response_fields(fields[:], names[:], 200, nil, 2, true, "GET", true)
+	now := "Wed, 16 Dec 2026 08:49:37 GMT"
+	result, ok := h2_response_fields(fields[:], names[:], 200, nil, 2, true, "GET", now)
 	testing.expect(t, ok)
 	testing.expect_value(t, len(result), 3)
 	if len(result) == 3 {
 		testing.expect_value(t, result[2].name, "date")
-		testing.expect_value(t, len(result[2].value), http.DATE_LENGTH)
-		testing.expectf(t, result[2].value[http.DATE_LENGTH - 4:] == " GMT", "date %q", result[2].value)
+		testing.expect_value(t, result[2].value, now)
 	}
-	result, ok = h2_response_fields(fields[:], names[:], 200, []http.Header{{"Date", "Sun, 06 Nov 1994 08:49:37 GMT"}}, -1, false, "GET", true)
+	result, ok = h2_response_fields(fields[:], names[:], 200, []http.Header{{"Date", "Sun, 06 Nov 1994 08:49:37 GMT"}}, -1, false, "GET", now)
 	testing.expect(t, ok)
 	testing.expect_value(t, len(result), 2)
 	if len(result) == 2 {
 		testing.expect_value(t, result[1].value, "Sun, 06 Nov 1994 08:49:37 GMT")
 	}
-	result, ok = h2_response_fields(fields[:], names[:], 100, nil, -1, false, "GET", true)
+	result, ok = h2_response_fields(fields[:], names[:], 100, nil, -1, false, "GET", now)
 	testing.expect(t, ok && len(result) == 1)
-	result, ok = h2_response_fields(fields[:], names[:], 0, []http.Header{{"x", "1"}}, -1, false, "GET", true)
+	result, ok = h2_response_fields(fields[:], names[:], 0, []http.Header{{"x", "1"}}, -1, false, "GET", now)
 	testing.expect(t, ok && len(result) == 1)
 	// No room left for the date field: the section does not fit.
 	tight: [1]hpack.Field
-	_, fits := h2_response_fields(tight[:], names[:], 200, nil, -1, false, "GET", true)
+	_, fits := h2_response_fields(tight[:], names[:], 200, nil, -1, false, "GET", now)
 	testing.expect(t, !fits)
+}
+
+// A response's Date is the second that holds the driver's clock, read from
+// the wall clock once a second: within the second it formatted, the field is
+// the kept text (here one the wall clock could not give, so a read would
+// show), and from the second's end, or on another runtime's clock, it is
+// read and formatted again.
+@(test)
+h2_driver_date_reads_the_wall_clock_once_a_second :: proc(t: ^testing.T) {
+	d: H2_Driver
+	d.passing = true
+	d.clock = {at = 5 * i64(time.Second), epoch = 3}
+
+	before := time.time_add(time.now(), -50 * time.Millisecond)
+	first := h2_driver_date(&d)
+	after := time.now()
+	early, late: [http.DATE_LENGTH]u8
+	testing.expectf(t, first == http.date_format(early[:], before) || first == http.date_format(late[:], after), "date %q", first)
+	testing.expect_value(t, d.date_until.epoch, d.clock.epoch)
+	testing.expect(t, d.date_until.at > d.clock.at, "the second ends after the clock")
+	testing.expect(t, d.date_until.at <= d.clock.at + i64(time.Second), "within a second")
+
+	kept := "Sun, 06 Nov 1994 08:49:37 GMT"
+	copy(d.date.text[:], kept)
+	d.clock.at = d.date_until.at - 1
+	testing.expect_value(t, h2_driver_date(&d), kept)
+
+	d.clock.at = d.date_until.at
+	testing.expect(t, h2_driver_date(&d) != kept, "the second ended: read again")
+
+	copy(d.date.text[:], kept)
+	d.clock.epoch += 1
+	testing.expect(t, h2_driver_date(&d) != kept, "another runtime's clock: read again")
 }
 
 @(test)

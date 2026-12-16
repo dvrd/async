@@ -1591,6 +1591,7 @@ internal	H2_Client_Config.decode	field	bit_set[Coding]
 internal	H2_Client_Config.allocator	field	mem.Allocator
 internal	H2_Connection	alias	http2_api.Connection
 internal	H2_Connection	target	struct
+internal	H2_DATE_SHAPE	const	untyped string
 internal	H2_DEFAULT_BODY_MIN_RATE	const	untyped integer
 internal	H2_DEFAULT_BODY_RATE_GRACE	const	type_of(time.Second)
 internal	H2_DEFAULT_BODY_TIMEOUT	const	type_of(time.Second)
@@ -1676,6 +1677,8 @@ internal	H2_Driver.bytes_sent	field	u64
 internal	H2_Driver.writes	field	u64
 internal	H2_Driver.clock	field	Deadline
 internal	H2_Driver.passing	field	bool
+internal	H2_Driver.date	field	HTTP_Date_Cache
+internal	H2_Driver.date_until	field	Deadline
 internal	H2_Driver_Config	struct	struct
 internal	H2_Driver_Config.role	field	http2.Role
 internal	H2_Driver_Config.limits	field	H2_Limits
@@ -3661,6 +3664,7 @@ internal	h2_client_tunnel_changed	proc	proc(owner: rawptr, state: ^H2_Tunnel_Sta
 internal	h2_client_valid	proc	proc(c: ^H2_Client) -> bool
 internal	h2_driver_abortive	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_after	proc	proc(d: ^H2_Driver, duration: time.Duration) -> Deadline
+internal	h2_driver_date	proc	proc(d: ^H2_Driver) -> string
 internal	h2_driver_deadlines	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_destroy	proc	proc(d: ^H2_Driver)
 internal	h2_driver_engine	proc	proc(d: ^H2_Driver) -> bool
@@ -3692,7 +3696,7 @@ internal	h2_driver_read	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_reap	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_record	proc	proc(d: ^H2_Driver, error: Error)
 internal	h2_driver_remember	proc	proc(d: ^H2_Driver, handle: http2.Stream_Handle)
-internal	h2_driver_response_fields	proc	proc(d: ^H2_Driver, status: int, headers: []http.Header, content_length: i64, with_length: bool, method := "", date := false) -> ([]hpack.Field, bool)
+internal	h2_driver_response_fields	proc	proc(d: ^H2_Driver, status: int, headers: []http.Header, content_length: i64, with_length: bool, method := "", date := "") -> ([]hpack.Field, bool)
 internal	h2_driver_response_fields_settle	proc	proc(d: ^H2_Driver)
 internal	h2_driver_shutdown	proc	proc(d: ^H2_Driver, barrier := false)
 internal	h2_driver_stall_begin	proc	proc(d: ^H2_Driver)
@@ -3753,7 +3757,7 @@ internal	h2_request_regular_size	proc	proc(fields: []hpack.Field) -> (count, byt
 internal	h2_respond	proc	proc(s: ^H2_Server, id: H2_Stream_Id, x: ^Exchange_Body) -> Error
 internal	h2_respond_trailers	proc	proc(s: ^H2_Server, id: H2_Stream_Id, trailers: []http.Header) -> Error
 internal	h2_response_deadline	proc	proc(s: ^H2_Server, id: H2_Stream_Id, deadline: Deadline) -> Error
-internal	h2_response_fields	proc	proc(fields: []hpack.Field, names: []u8, status: int, headers: []http.Header, content_length: i64, with_length: bool, method := "", date := false) -> ([]hpack.Field, bool)
+internal	h2_response_fields	proc	proc(fields: []hpack.Field, names: []u8, status: int, headers: []http.Header, content_length: i64, with_length: bool, method := "", date := "") -> ([]hpack.Field, bool)
 internal	h2_response_head_check	proc	proc(d: ^H2_Driver, head: http.Response_Head, method: string) -> Error
 internal	h2_response_min_rate	proc	proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> Error
 internal	h2_scope_streams	proc	proc(scope: Budget_Scope, limits: Budget_Limits) -> (streams: u64, managed: bool, ok: bool)

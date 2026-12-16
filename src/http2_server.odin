@@ -1188,7 +1188,7 @@ h2_response_head_check :: proc(d: ^H2_Driver, head: http.Response_Head, method: 
 		head.content_length,
 		true,
 		method,
-		true,
+		H2_DATE_SHAPE,
 	)
 
 	if !fits {
@@ -1300,7 +1300,14 @@ h2_tunnel_accept :: proc(
 
 	d := &s._driver
 	defer h2_driver_response_fields_settle(d)
-	fields, ok := h2_driver_response_fields(d, status, headers, -1, false, date = true)
+	fields, ok := h2_driver_response_fields(
+		d,
+		status,
+		headers,
+		-1,
+		false,
+		date = h2_driver_date(d),
+	)
 
 	if !ok {
 		// More headers than the field scratch holds.
@@ -1819,6 +1826,12 @@ H2_Driver :: struct {
 	clock:                                      Deadline,
 	// A pass of the server's resume loop is under way.
 	passing:                                    bool,
+	// The Date field of the second the driver last formatted, and the time
+	// on its clock (h2_driver_now) at which that second ends: until then a
+	// response's Date is this text, with no read of the wall clock
+	// (h2_driver_date).
+	date:                                       HTTP_Date_Cache,
+	date_until:                                 Deadline,
 }
 
 // A stream's received body: the engine holds the octets in the stream's
@@ -2203,6 +2216,33 @@ h2_driver_expired :: proc(d: ^H2_Driver, deadline: Deadline) -> bool {
 
 	return h2_driver_now(d).at >= deadline.at
 }
+
+// The Date field of a response sent now: the IMF-fixdate of the second that
+// holds h2_driver_now, formatted from the wall clock once a second
+// (server_date_clock). Within the second it formatted, the driver's own
+// clock tells that the second has not ended, so a pass that already read
+// that clock reads no other, as h2o stamps a loop's responses with the time
+// it read once for the loop. A step of the wall clock shows in the field at
+// the next second's end, at most a second later.
+h2_driver_date :: proc(d: ^H2_Driver) -> string {
+	now := h2_driver_now(d)
+
+	if d.date_until.epoch != now.epoch || now.at >= d.date_until.at {
+		wall := server_date_clock()
+		http.date_format(d.date.text[:], wall)
+		d.date.second = time.to_unix_seconds(wall)
+		into := wall._nsec %% i64(time.Second)
+		d.date_until = { at = now.at + (i64(time.Second) - into), epoch = now.epoch }
+	}
+
+	assert(d.date.text[len(d.date.text) - 1] == 'T')
+	return string(d.date.text[:])
+}
+
+// The shape of a Date field, for measuring a response's section without the
+// time: a field the server adds is http.DATE_LENGTH octets of this kind.
+H2_DATE_SHAPE :: "Thu, 01 Jan 1970 00:00:00 GMT"
+#assert(len(H2_DATE_SHAPE) == http.DATE_LENGTH)
 
 // Remembers a finished stream for connection_reap (Saba 237-253).
 h2_driver_remember :: proc(d: ^H2_Driver, handle: http2.Stream_Handle) {
@@ -6148,7 +6188,7 @@ h2_server_output :: proc(
 			0,
 			true,
 			st.request.method,
-			true,
+			h2_driver_date(d),
 		)
 		sent: http2.Error = .Invalid_State
 		if built {
@@ -6210,7 +6250,7 @@ h2_server_output :: proc(
 			head.content_length,
 			true,
 			method,
-			true,
+			h2_driver_date(d),
 		)
 
 		if !built {
@@ -6441,10 +6481,10 @@ h2_server_output :: proc(
 // without the fields HTTP/2 forbids or content-length, each value without the
 // SP and HTAB at either end (http.header_value_trim: a padded value would be
 // malformed, RFC 9113 section 8.2.1), then content-length from the head when
-// with_length and the response may carry one (also for HEAD), then, with
-// date, the current time as date when status is final and the headers have
-// no date field (RFC 9110 section 6.6.1). False when the section does not
-// fit.
+// with_length and the response may carry one (also for HEAD), then date (an
+// IMF-fixdate, http.DATE_LENGTH octets; none when empty) as the date field
+// when status is final and the headers have no date field (RFC 9110 section
+// 6.6.1). False when the section does not fit.
 h2_response_fields :: proc(
 	fields: []hpack.Field,
 	names: []u8,
@@ -6453,7 +6493,7 @@ h2_response_fields :: proc(
 	content_length: i64,
 	with_length: bool,
 	method := "",
-	date := false,
+	date := "",
 ) -> (
 	[]hpack.Field,
 	bool,
@@ -6515,12 +6555,13 @@ h2_response_fields :: proc(
 		count += 1
 	}
 
-	if date && status >= 200 && !dated {
+	if date != "" && status >= 200 && !dated {
+		assert(len(date) == http.DATE_LENGTH)
 		if count >= len(fields) || len(names) - used < http.DATE_LENGTH {
 			return nil, false
 		}
 
-		text := server_date(names[used:])
+		text := string(names[used:used + copy(names[used:], date)])
 		used += len(text)
 		fields[count] = { "date", text, false }
 		count += 1
@@ -6539,7 +6580,7 @@ h2_driver_response_fields :: proc(
 	content_length: i64,
 	with_length: bool,
 	method := "",
-	date := false,
+	date := "",
 ) -> (
 	[]hpack.Field,
 	bool,
