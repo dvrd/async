@@ -545,9 +545,10 @@ mark_retry :: proc(c: ^Connection, t: Tx_Packet) {
 
 // Marks for retry what the packets the recovery model declared lost, lost,
 // carried: each one's entries are found in the journal's order by a search,
-// then a step per entry. Every other path that retires a packet without its
-// acknowledgment sweeps the journal after itself (sync_tx), so in test builds
-// this checks that no other entry's packet is gone from the model.
+// then a step per entry. An ACK and a timeout pass the packets they retired
+// without an acknowledgment, 0-RTT rejection clears the journal, and a closed
+// model is swept (sync_tx), so in test builds this checks that no other
+// entry's packet is gone from the model.
 journal_lost :: proc(c: ^Connection, lost: []u64) {
 	for pn in lost {
 		k := journal_order_search(c, c.tx_order_lo, pn)
@@ -568,10 +569,11 @@ journal_lost :: proc(c: ^Connection, lost: []u64) {
 	}
 }
 
-// Marks for retry each sent packet the recovery model no longer holds: it
-// was declared lost. The sweep, for when the lost packets are not known (a
-// timeout, the room for a send): the model's packet numbers go into a set
-// first, so the pass is linear rather than tx by packets.
+// Marks for retry each sent packet the recovery model no longer holds. The
+// sweep, for when the lost packets are not known: a closed model released
+// every packet, neither acknowledged nor lost (take_ack). The model's packet
+// numbers go into a set first, so the pass is linear rather than tx by
+// packets.
 sync_tx :: proc(c: ^Connection) {
 	held: Packet_Set
 
@@ -1340,9 +1342,9 @@ journal_free :: proc(c: ^Connection) -> int {
 }
 
 // Whether the journal has an entry free. Every path that retires a packet
-// without its acknowledgment retries its entries at once (journal_lost, a
-// timeout's, a closed model's sweep, journal_clear), so none is left to
-// sweep here; test builds check it.
+// without its acknowledgment retries its entries at once (journal_lost from
+// an ACK or a timeout, journal_clear on 0-RTT rejection, sync_tx once the
+// model is closed), so none is left to sweep here; test builds check it.
 journal_room :: proc(c: ^Connection) -> bool {
 	when ODIN_TEST {
 		assert(c.model.closed || journal_unheld(c) == 0, "an entry of a lost packet was kept")

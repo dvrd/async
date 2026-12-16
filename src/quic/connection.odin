@@ -4595,8 +4595,9 @@ post_handshake_lost :: proc(c: ^Connection, lost: []u64) {
 }
 
 // post_handshake_lost for every entry whose packet the model no longer
-// holds, for when the lost packets are not known: post_handshake_ack
-// already dropped the acknowledged ones, so such an entry's packet was lost.
+// holds, for when the lost packets are not known, a closed model (take_ack):
+// post_handshake_ack already dropped the acknowledged ones, so such an
+// entry's packet was lost.
 post_handshake_sync :: proc(c: ^Connection) {
 	state := &c.post_handshake
 
