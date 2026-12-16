@@ -1502,7 +1502,7 @@ request_defer :: proc(r: ^Server_Request) -> (Deferred_Producer, Error) {
 
 // Initialises x for the answer to the request: .HEAD for a HEAD request,
 // .GET otherwise (the method only selects the body rules), allocated from
-// request_allocator. Then exchange_respond, exchange_submit and
+// request_storage_allocator. Then exchange_respond, exchange_submit and
 // exchange_finish produce it, and response_send hands it over. .Wrong_Phase
 // for an x already initialised, .Capacity when the request's budget refuses,
 // the allocator's mem.Allocator_Error when an allocation fails.
@@ -1601,16 +1601,17 @@ response_send :: proc(w: ^Server_Response, x: ^Exchange_Body) -> Error {
 // Answers the request with status, headers and body in one call. The body is
 // copied, so the caller's slice may go away: on HTTP/1.1 into the
 // connection's response buffer when the head and body fit in it
-// (h1_respond_bytes), otherwise into storage from request_allocator (charged
-// to the request's budget). The server owns the exchange and frees it when
-// the request closes: the handler may return .Done right after, and is not
-// called again. A HEAD request, and a status without a body (304), get the
-// head with content-length len(body) and no body. On error nothing was
+// (h1_respond_bytes), otherwise into storage from request_storage_allocator
+// (charged to the request's budget). The server owns the exchange and frees
+// it when the request closes: the handler may return .Done right after, and
+// is not called again. A HEAD request, and a status without a body (304), get
+// the head with content-length len(body) and no body. On error nothing was
 // answered: .Wrong_Phase when the request was already answered
-// (response_send, a websocket refusal or response_bytes before), .Handle_Closed or
-// the reset's reason (request_failure) when it closed, .Capacity when the
-// budget refuses the copy, the allocator's mem.Allocator_Error, .Invalid_Config
-// for a head the exchange refuses (a body on a 204, an invalid field).
+// (response_send, a websocket refusal or response_bytes before),
+// .Handle_Closed or the reset's reason (request_failure) when it closed,
+// .Capacity when the budget refuses the copy, the allocator's
+// mem.Allocator_Error, .Invalid_Config for a head the exchange refuses (a
+// body on a 204, an invalid field).
 response_bytes :: proc(
 	w: ^Server_Response,
 	status: int,
@@ -2205,8 +2206,14 @@ server_accept_slot_wake :: proc(user: rawptr) -> bool {
 	return signal_wake(s._signal)
 }
 
-// Closes the socket the accept task parked, once it stops accepting for good.
+// Closes the socket the accept task parked, once it stops accepting for good,
+// and ends its wait for a connection slot, on its own thread as the pool's
+// waiters must.
 server_close_parked :: proc(s: ^Server) {
+	if s._records_pools.connections != nil {
+		budget.block_pool_wait_end(s._records_pools.connections, &s._slot_waiter)
+	}
+
 	if s._parked_on {
 		net.close(s._parked)
 		s._parked_on = false
@@ -2988,6 +2995,10 @@ server_connection_h2 :: proc(conn: ^Server_Connection) -> bool {
 	}
 
 	conn.h2 = server_connection_h2_record(conn)
+	if conn.h2 == nil {
+		return false
+	}
+
 	if h2_server_begin(conn.h2, &conn.task, &conn.stream, config, server_h2_handler, conn) != nil {
 		return false
 	}

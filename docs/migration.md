@@ -2929,7 +2929,7 @@ surf:
 Behaviour to check before switching:
 
 - The server's handler runs on the task that owns the request: the connection's task for HTTP/1.1 and HTTP/2, the accept task for HTTP/3. It returns `.Done` only once `request_closed` (also on HTTP/1.1, where the server reports the end of the response itself); an earlier `.Done` abandons the request.
-- The exchange given to `response_send` stays the handler's: destroy it once `request_closed`, before `.Done`. `response_exchange_init` allocates it from `request_allocator`.
+- The exchange given to `response_send` stays the handler's: destroy it once `request_closed`, before `.Done`. `response_exchange_init` allocates it from `request_storage_allocator` (`request_allocator` before plan 148, stage 2).
 - Each TCP connection is a task allocated from `Server_Config.allocator`: the runtime's task capacity bounds `max_connections` (zero takes all of it).
 - `server_begin` and `client_begin` run on their task (`.Wrong_Task` otherwise), so the first resume begins them.
 - A websocket handler calls `server_websocket_accept`, keeps returning `.Waiting`, and once `request_closed` calls `ws_session_destroy` and returns `.Done`. A refused request (`.Unsupported`) was answered by the server (400, 403 or 426). Over HTTP/2 a session that closed cleanly may still see `request_reset` when the client drops its exchange right away; `ws_session_closed` tells how the session ended. A shutdown does not close open sessions: they end at its deadline (a zero deadline waits for them).

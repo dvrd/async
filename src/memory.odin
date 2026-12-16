@@ -717,13 +717,13 @@ server_record_pools_init :: proc(
 	return nil
 }
 
-// Destroys the record pools. No record may be out, and the accept task no
-// longer waits for a slot.
+// Destroys the record pools. No record may be out, and the accept task
+// ended its wait for a slot when it stopped accepting (server_close_parked).
 server_record_pools_destroy :: proc(s: ^Server) {
 	p := &s._records_pools
 
 	if p.connections != nil {
-		budget.block_pool_wait_end(p.connections, &s._slot_waiter)
+		assert(!s._slot_waiter.queued)
 		budget.block_pool_destroy(p.connections)
 	}
 
@@ -769,6 +769,10 @@ server_connection_give :: proc(s: ^Server, conn: ^Server_Connection) {
 	pool := s._records_pools.connections
 
 	if pool == nil {
+		if conn.h2 != nil {
+			free(conn.h2, s._allocator)
+		}
+
 		free(conn, s._allocator)
 		return
 	}
@@ -776,10 +780,19 @@ server_connection_give :: proc(s: ^Server, conn: ^Server_Connection) {
 	budget.block_give(pool, cast([^]u8)conn)
 }
 
-// The zeroed H2_Server in conn's slot, past its Server_Connection.
+// The zeroed H2_Server of conn: in its slot, past its Server_Connection,
+// or, for a server built by hand without the pool, from the server's
+// allocator as its Server_Connection is (nil when that refuses).
 server_connection_h2_record :: proc(conn: ^Server_Connection) -> ^H2_Server {
-	assert(conn.server._records_pools.connections != nil)
-	assert(.HTTP2 in conn.server._config.protocols)
+	s := conn.server
+
+	if s._records_pools.connections == nil {
+		h2, _ := new(H2_Server, s._allocator)
+
+		return h2
+	}
+
+	assert(.HTTP2 in s._config.protocols)
 	at := uintptr(conn) + uintptr(server_block_round(size_of(Server_Connection)))
 	h2 := cast(^H2_Server)at
 
