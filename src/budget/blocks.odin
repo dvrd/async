@@ -132,6 +132,11 @@ Block_Waiter :: struct {
 	user:   rawptr,
 	ticket: u64,
 	queued: bool,
+	// A later class waits behind every waiter of an earlier one, in ticket
+	// order within its own (block_pool_ticket): 0 first. Set by the taker
+	// before its wait begins; a wait in progress keeps the class it began
+	// with.
+	class:  u8,
 	// On its pool's woken list (Block_Pool.woken).
 	woken:  bool,
 }
@@ -456,7 +461,7 @@ block_pool_wait :: proc(
 	assert(waiter.wake != nil)
 	sync.mutex_lock(&pool.wait_mu)
 	if !waiter.queued {
-		if waiter.ticket == 0 do waiter.ticket = block_pool_ticket(pool)
+		if waiter.ticket == 0 do waiter.ticket = block_pool_ticket(pool, waiter.class)
 		if waiter.woken do block_pool_unwoken(pool, waiter)
 
 		at := &pool.waiter
@@ -556,10 +561,22 @@ block_pool_publish :: proc(pool: ^Block_Pool) {
 }
 
 // The next ticket: the overflow's, shared by its shards, or the pool's own.
-block_pool_ticket :: proc(pool: ^Block_Pool) -> u64 {
+block_pool_ticket :: proc(pool: ^Block_Pool, class: u8 = 0) -> u64 {
 	counter := &pool.tickets if pool.overflow == nil else &pool.overflow.tickets
+	assert(u64(class) < BLOCK_WAIT_CLASSES)
 
-	return sync.atomic_add(counter, 1) + 1
+	return u64(class) * BLOCK_CLASS_TICKETS + sync.atomic_add(counter, 1) + 1
+}
+
+// The classes of waiters (Block_Waiter.class), and the tickets each spans:
+// a class's tickets all sort after an earlier class's, so the one order of
+// tickets puts every waiter of class 0 ahead of class 1, FIFO within each.
+BLOCK_WAIT_CLASSES :: 2
+BLOCK_CLASS_TICKETS :: u64(1) << 62
+
+// The class of a waiter's ticket.
+block_ticket_class :: proc(ticket: u64) -> u8 {
+	return u8(ticket / BLOCK_CLASS_TICKETS)
 }
 
 // Under wait_mu: the counts after delta waiters came or went, and the first

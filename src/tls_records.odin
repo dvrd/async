@@ -121,6 +121,10 @@ TLS_Record_Source :: struct {
 	// instead (the wait is .Refused). wait_begun_user is its user too.
 	wait_admit:      proc(user: rawptr) -> bool,
 	wait_begun_user: rawptr,
+	// The connection's waits queue in the established class (ahead of new
+	// connections, budget.Block_Waiter.class) while set: the server sets it
+	// once the connection completed a request or is in the middle of one.
+	established:     bool,
 	// The unit goes back at tls_record_source_settle, not as its last record
 	// comes home: the server's connections settle as each resume ends, so a
 	// unit taken after a wait serves the whole resume (a read that finds
@@ -252,6 +256,10 @@ tls_record_wait :: proc(user: rawptr, size, count: int) -> TLS_Record_Wait {
 	}
 
 	begins := source.wait_since == 0
+
+	if source.waiter.ticket == 0 {
+		source.waiter.class = 0 if source.established else 1
+	}
 
 	if begins && source.wait_admit != nil && !source.wait_admit(source.wait_begun_user) {
 		return .Refused

@@ -1229,6 +1229,7 @@ internal	Budget_Block_Waiter.wake	field	proc(user: rawptr) -> bool
 internal	Budget_Block_Waiter.user	field	rawptr
 internal	Budget_Block_Waiter.ticket	field	u64
 internal	Budget_Block_Waiter.queued	field	bool
+internal	Budget_Block_Waiter.class	field	u8
 internal	Budget_Block_Waiter.woken	field	bool
 internal	Budget_Cost	alias	budget.Cost
 internal	Budget_Cost	target	struct
@@ -2898,6 +2899,7 @@ internal	Server_Connection.deferred	field	Deferred
 internal	Server_Connection.deferred_begun	field	bool
 internal	Server_Connection.going_away	field	bool
 internal	Server_Connection.idle	field	bool
+internal	Server_Connection.exchanged	field	bool
 internal	Server_Connection_Phase	enum	enum u8
 internal	Server_Connection_Phase.Begin	member	-
 internal	Server_Connection_Phase.Handshake	member	-
@@ -3160,6 +3162,7 @@ internal	TLS_Record_Source.wait_since	field	i64
 internal	TLS_Record_Source.wait_begun	field	proc(user: rawptr, begins: bool)
 internal	TLS_Record_Source.wait_admit	field	proc(user: rawptr) -> bool
 internal	TLS_Record_Source.wait_begun_user	field	rawptr
+internal	TLS_Record_Source.established	field	bool
 internal	TLS_Record_Source.settles	field	bool
 internal	TLS_Record_Wait	alias	tls_api.Server_Async_Record_Wait
 internal	TLS_Record_Wait	target	enum u8

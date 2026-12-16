@@ -1284,13 +1284,15 @@ pool_tls_record_eviction_spares_a_slow_transfer_above_the_floor :: proc(t: ^test
 	}
 }
 
-// Plan 148, 4.4: new demand cannot stall exchanges under way. With an
+// Plan 148, 4.4: new demand cannot push out exchanges under way. With an
 // honest upload in progress, a record every 20 ms that the handler reads as
 // it comes, many connections each send a record's header and nothing more:
 // each pins a unit until it is cut, and far more of them than units queue.
-// An exchange keeps its unit across its steps, so the upload never waits
-// for a unit between two records; connections past record_wait_shed times
-// the units are shed instead of queueing.
+// The upload's connection is established, so its waits between records
+// queue ahead of the new ones and it is never shed; it moves well above the
+// floor, so it is never evicted: its whole upload is answered on the one
+// connection. New connections past record_wait_shed times the units are
+// shed instead of queueing.
 @(test)
 pool_tls_exchanges_under_way_outlast_new_demand :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 180 * time.Second)
@@ -1352,12 +1354,11 @@ pool_tls_exchanges_under_way_outlast_new_demand :: proc(t: ^testing.T) {
 		attack_threads[i] = thread.create_and_start_with_data(&attackers[i], pool_attack_client_run)
 	}
 
-	STALL :: 500 * time.Millisecond
 	testing.expect(t, sync.sema_wait_with_timeout(&upload.done, 60 * time.Second), "the upload ended")
 	thread.join(upload_thread)
 	thread.destroy(upload_thread)
-	testing.expect(t, upload.served, "the upload was not answered")
-	testing.expectf(t, run.read_longest < STALL, "the upload stalled %v between two records", run.read_longest)
+	// Cut or shed, its connection would end before the answer.
+	testing.expect(t, upload.served && !upload.cut, "the upload was cut or shed")
 	memory := server_memory(&run.s)
 	testing.expect(t, memory.record_wait_sheds > 0, "no newcomer was shed")
 	server_shutdown(&run.s, deadline_after(&r, time.Second))

@@ -6,6 +6,7 @@ package async_e2e
 // empty.
 
 import "base:runtime"
+import "core:fmt"
 import "core:log"
 import "core:net"
 import "core:strings"
@@ -412,6 +413,155 @@ server_tls_record_units_cannot_deadlock_on_partial_frames :: proc(t: ^testing.T)
 	)
 	testing.expect_value(t, served, CLIENTS)
 	testing.expect(t, memory.record_waits > 0, "no connection waited for a unit")
+	us_stop(t, app)
+	us_end(t, app)
+}
+
+// One client of the held-request tests: an attacker that opens a request
+// and leaves it open (a body that never comes, or a request the handler
+// holds), or an honest GET.
+SMH_Client :: struct {
+	port:   int,
+	h2:     bool,
+	roots:  ^async.Cert_Pool,
+	attack: bool,
+	path:   string,
+	hold:   time.Duration,
+	served: bool,
+	done:   sync.Sema,
+}
+
+smh_client_run :: proc(data: rawptr) {
+	c := cast(^SMH_Client)data
+	defer sync.post(&c.done)
+	started := time.tick_now()
+	socket, dialed := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, c.port})
+	if dialed != nil do return
+	_ = net.set_option(socket, .Receive_Timeout, 60 * time.Second)
+	client: Sim_Client
+	client.transport.socket = socket
+	alpn := [1]string{"h2" if c.h2 else "http/1.1"}
+	config := tls.Config {
+		server_name = "synthetic.invalid",
+		root_cas    = c.roots.roots[:c.roots.count],
+		next_protos = alpn[:],
+	}
+	if tls.client(&client.conn, net.tcp_connection(&client.transport), config, runtime.heap_allocator()) != nil {
+		e2e_close_tcp(socket)
+		return
+	}
+	defer tls.abort(&client.conn)
+	if tls.handshake_until(&client.conn, time.time_add(time.now(), 60 * time.Second)) != nil do return
+	if !c.attack {
+		request := "GET /hello HTTP/1.1\r\nHost: x\r\nAccept: */*\r\n\r\n"
+		_, _ = tls.write(&client.conn, transmute([]u8)request)
+		buffer: [512]u8
+		n, _ := tls.read(&client.conn, buffer[:])
+		c.served = n > 0 && string(buffer[:min(n, 12)]) == "HTTP/1.1 200"
+		return
+	}
+	_ = net.set_option(socket, .Receive_Timeout, time.Second)
+	// The request's head only: its body never comes.
+	first: string
+	if c.h2 {
+		headers := transmute([]u8)strings.clone(h2i_get(1, c.path), context.temp_allocator)
+		headers[4] = 0x04
+		first = strings.concatenate({H2I_PREFACE, H2I_SETTINGS, string(headers)}, context.temp_allocator)
+	} else {
+		first = fmt.tprintf("POST %s HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n", c.path)
+	}
+	_, _ = tls.write(&client.conn, transmute([]u8)first)
+	buffer: [4096]u8
+	acked := false
+	for time.tick_since(started) < c.hold {
+		n, error := tls.read(&client.conn, buffer[:])
+		if error == nil && n > 0 && !acked && c.h2 {
+			_, _ = tls.write(&client.conn, transmute([]u8)string(H2I_SETTINGS_ACK))
+			acked = true
+		}
+		if error != nil {
+			text := fmt.tprintf("%v", error)
+			if !strings.contains(text, "Timeout") && !strings.contains(text, "Would_Block") do break
+		}
+	}
+	free_all(context.temp_allocator)
+}
+
+// Plan 148, 4.4: a connection holds its unit of records only while a record
+// is in flight to or from its peer. Requests left open, their body never
+// coming (/echo) or held by the handler (/hold), over HTTP/1.1 and HTTP/2,
+// by more connections than units, hold no unit while they wait: an honest
+// client that comes later is served.
+@(test)
+server_tls_open_requests_hold_no_record_unit_h1_echo :: proc(t: ^testing.T) {
+	smh_run(t, false, "/echo")
+}
+
+@(test)
+server_tls_open_requests_hold_no_record_unit_h1_hold :: proc(t: ^testing.T) {
+	smh_run(t, false, "/hold")
+}
+
+@(test)
+server_tls_open_requests_hold_no_record_unit_h2_echo :: proc(t: ^testing.T) {
+	smh_run(t, true, "/echo")
+}
+
+@(test)
+server_tls_open_requests_hold_no_record_unit_h2_hold :: proc(t: ^testing.T) {
+	smh_run(t, true, "/hold")
+}
+
+smh_run :: proc(t: ^testing.T, h2: bool, path: string) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	r: async.Runtime
+	assert(async.init(&r, {workers = 2, task_capacity = 256, io_capacity = 512}) == nil)
+	assert(async.start(&r) == nil)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	shape := async.Server_Memory_Shape {
+		workers        = 2,
+		request_bytes  = async.SERVER_DEFAULT_REQUEST_BYTES,
+		h3_block_bytes = async.h3_request_block_bytes({}),
+		protocols      = {.HTTP1, .HTTP2},
+		tls            = true,
+		ws_session     = async.ws_session_slot_bytes({}) or_else 0,
+		connections    = 64,
+	}
+	config := async.Server_Config {
+		tls             = us_tls(app),
+		protocols       = {.HTTP1, .HTTP2},
+		memory_limit    = async.server_memory_required(shape),
+		max_connections = 64,
+	}
+	if !us_start(t, app, &r, config) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	units := async.server_memory(&app.server).pools[async.SERVER_POOL_TLS_RECORD].count / async.TLS_UNIT_RECORDS
+	roots := usl_roots()
+	defer usl_roots_destroy(roots)
+	attackers := make([]SMH_Client, units + 2, runtime.heap_allocator())
+	defer delete(attackers, runtime.heap_allocator())
+	threads := make([]^thread.Thread, len(attackers), runtime.heap_allocator())
+	defer delete(threads, runtime.heap_allocator())
+	for &c, i in attackers {
+		c = {port = app.port, h2 = h2, attack = true, path = path, roots = roots, hold = 20 * time.Second}
+		threads[i] = thread.create_and_start_with_data(&c, smh_client_run)
+	}
+	time.sleep(2 * time.Second)
+	honest := SMH_Client{port = app.port, roots = roots}
+	honest_thread := thread.create_and_start_with_data(&honest, smh_client_run)
+	testing.expect(t, sync.sema_wait_with_timeout(&honest.done, 15 * time.Second), "the honest client ended")
+	thread.join(honest_thread)
+	thread.destroy(honest_thread)
+	testing.expectf(t, honest.served, "h2 %v %s: the honest client was not served", h2, path)
+	for &c, i in attackers {
+		testing.expect(t, sync.sema_wait_with_timeout(&c.done, 60 * time.Second), "an attacker ended")
+		thread.join(threads[i])
+		thread.destroy(threads[i])
+	}
 	us_stop(t, app)
 	us_end(t, app)
 }
