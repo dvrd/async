@@ -85,10 +85,6 @@ unmarked_acks_do_not_establish_capability_and_disabled_is_inert :: proc(t: ^test
 	testing.expect_value(t, s.state, .Disabled)
 }
 
-// ecn_ack walks the acknowledged packets for their ECN marks only when
-// ecn_validate reads them (ecn_validate_counts): for a sender that does not
-// validate, and for an ACK no newer than the last, validation gives nothing
-// and changes nothing whatever the counts it is given.
 @(test)
 ecn_validate_reads_counts_only_when_it_says :: proc(t: ^testing.T) {
 	newly := ECN_Counts{ ect0 = 3, ect1 = 0, ce = 1 }

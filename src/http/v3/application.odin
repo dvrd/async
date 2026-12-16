@@ -1155,8 +1155,6 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 		count += 1
 	}
 
-	block: [RESPONSE_BLOCK_BYTES]u8 = ---
-
 	if e, _ := section_check(fields[:count], .Response); e != nil {
 		return live_stream_error(s, slot, .H3_Internal_Error, .Handler)
 	}
@@ -1167,28 +1165,41 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 		return false
 	}
 
-	bn, e := block_encode(&s.enc, slot.id, block[:], fields[:count])
+	if !live_slot_response_wire(s, slot) {
+		return live_stream_error(s, slot, .H3_Internal_Error, .Local)
+	}
+
+	HEADERS_HEADER :: 3
+	#assert(RESPONSE_BLOCK_BYTES < 1 << 14)
+	#assert(HEADERS_HEADER + RESPONSE_BLOCK_BYTES <= RESPONSE_WIRE)
+	block := slot.response_wire[HEADERS_HEADER:][:RESPONSE_BLOCK_BYTES]
+	bn, e := block_encode(&s.enc, slot.id, block, fields[:count])
 
 	if e == .Limit_Exceeded || e == .Destination_Undersized {
 		return live_stream_error(s, slot, .H3_Internal_Error, .Handler)
 	}
 
 	if e != nil {
+		used_mark(&slot.wire_used, HEADERS_HEADER + RESPONSE_BLOCK_BYTES)
 		die_h3(s, "response headers", e, .None)
 		return false
 	}
 
-	if !live_slot_response_wire(s, slot) {
-		return live_stream_error(s, slot, .H3_Internal_Error, .Local)
-	}
-
-	hn, he := frame_encode(slot.response_wire[:], FRAME_HEADERS, block[:bn])
+	used_mark(&slot.wire_used, HEADERS_HEADER + bn)
+	header: [HEADERS_HEADER]u8
+	header_n, he := frame_header_encode(header[:], FRAME_HEADERS, u64(bn))
 
 	if he != nil {
 		die_h3(s, "response frame", he, .None)
 		return false
 	}
 
+	copy(slot.response_wire[:header_n], header[:header_n])
+	if header_n < HEADERS_HEADER {
+		copy(slot.response_wire[header_n:], slot.response_wire[HEADERS_HEADER:][:bn])
+	}
+
+	hn := header_n + bn
 	slot.response_n = hn
 	used_mark(&slot.wire_used, hn)
 	slot.ready = true

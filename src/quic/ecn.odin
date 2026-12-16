@@ -70,10 +70,6 @@ ecn_receive :: proc(counts: ^ECN_Counts, codepoint: net.ECN_Codepoint, valid: bo
 
 ecn_fail :: proc(s: ^ECN_Sender) -> ECN_Feedback {s.state = .Failed; return { disabled = true }}
 
-// Whether ecn_validate, for an ACK of space whose largest is largest, reads
-// the counts of the packets it acknowledges: not when the sender does not
-// validate (disabled or failed), nor for an ACK no newer than the last
-// (which it passes over). It then changes nothing either.
 ecn_validate_counts :: proc(s: ^ECN_Sender, space: int, largest: u64) -> bool {
 	if s == nil || space < 0 || space >= 3 || s.state == .Disabled || s.state == .Failed {
 		return false

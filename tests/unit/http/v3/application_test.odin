@@ -3468,3 +3468,52 @@ h3_handler_refreshes_the_clock_only_for_a_waiting_account :: proc(t: ^testing.T)
 	live_slot_clear(s, other)
 	testing.expect_value(t, s.rate_waiting, 0)
 }
+
+ready_probe_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
+	response.status = 200
+	return .Ready
+}
+
+@(test)
+h3_response_head_is_encoded_in_the_wire :: proc(t: ^testing.T) {
+	outer_tick, outer_wall := quic.turn_begin()
+	defer quic.turn_end(outer_tick, outer_wall)
+	s := new(Live)
+	defer free(s)
+	defer live_slots_free(s)
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	s.on_request = ready_probe_handler
+	slot := live_in_stream(s, 0)
+	slot.opened = true
+	slot.dispatched = true
+	slot.deadline_us = max(i64)
+
+	testing.expect(t, live_prepare_response(s, slot))
+	testing.expect(t, slot.ready, "no response built")
+	kind, length, header, he := normal_frame_header(slot.response_wire[:slot.response_n])
+	testing.expect_value(t, he, nil)
+	testing.expect_value(t, kind, FRAME_HEADERS)
+	testing.expect_value(t, header + int(length), slot.response_n)
+	testing.expect(t, slot.wire_used <= 3 + int(length), "more of the wire marked than written")
+
+	fields: [8]Field
+	storage: [256]u8
+	dec: Decoder
+	entries: [8]Entry
+	table: [256]u8
+	blocked: [1]Blocked_Stream
+	assert(decoder_init(&dec, entries[:], table[:], blocked[:], 0, nil, DEFAULT_LIMITS) == nil)
+	count, _, _, _, de, _ := block_decode(
+		&dec,
+		0,
+		slot.response_wire[header:slot.response_n],
+		fields[:],
+		storage[:],
+		true,
+	)
+	testing.expect_value(t, de, nil)
+	testing.expect(t, count >= 2, "the section does not decode")
+	testing.expect_value(t, fields[0].name, ":status")
+	testing.expect_value(t, fields[0].value, "200")
+}
