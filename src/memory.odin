@@ -21,6 +21,7 @@ import "core:sync"
 import "core:time"
 import "budget"
 import http3 "http/v3"
+import rt "runtime"
 
 // Built with -define:ASYNC_MEMORY_LIMIT=<bytes>, a zero
 // Server_Config.memory_limit is that many bytes instead of the machine's
@@ -72,6 +73,10 @@ SERVER_CONNECTION_SHARE_PERCENT :: 20
 // requests' arenas).
 SERVER_REQUEST_RECORD_SHARE_PERCENT :: 2
 
+// The share of the rest the websocket sessions take (plan 148, 4.2: WS
+// session slot, 5%).
+SERVER_WS_SESSION_SHARE_PERCENT :: 5
+
 // What one TLS connection holds at once at most: its received record, its
 // plaintext and its Stream's staging, a record each, and the engine's
 // sealed batch and its Stream's outgoing plaintext, a batch each. HTTP/2
@@ -90,7 +95,8 @@ SERVER_POOL_TLS_BATCH :: 5
 SERVER_POOL_H1_BUFFER :: 6
 SERVER_POOL_CONNECTION :: 7
 SERVER_POOL_REQUEST_RECORD :: 8
-SERVER_POOLS :: 9
+SERVER_POOL_WS_SESSION :: 9
+SERVER_POOLS :: 10
 
 // What the least plan holds per worker and for the overflow
 // (budget.sharded_pool_init's workers + 1 shares): a request block each for
@@ -104,6 +110,7 @@ SERVER_MIN_H3_PER_SHARE :: 1
 SERVER_MIN_TLS_PER_SHARE :: 1
 SERVER_MIN_H1_BUFFERS_PER_SHARE :: 3
 SERVER_MIN_REQUEST_RECORDS_PER_SHARE :: 1
+SERVER_MIN_WS_SESSIONS_PER_SHARE :: 1
 
 // The largest memory_limit server_memory_required searches: 2^62 bytes.
 SERVER_MEMORY_SEARCH_MAX :: i64(1) << 62
@@ -123,6 +130,9 @@ Server_Memory_Shape :: struct {
 	tls:           bool,
 	head_bytes:    int,
 	connections:   int,
+	// A websocket session's slot (ws_session_slot_bytes of the server's
+	// websocket_limits); zero plans no session.
+	ws_session:    int,
 }
 
 // A server's pools. shortfall_bytes is how much more memory_limit the least
@@ -153,6 +163,8 @@ Server_Memory :: struct {
 // The needs of a server with resolved settings and workers workers.
 server_memory_shape :: proc(settings: Server_Config, workers: int) -> Server_Memory_Shape {
 	_, secure := settings.tls.?
+	// HTTP/1.1 upgrades always; HTTP/2 and HTTP/3 only with websocket on.
+	sessions := .HTTP1 in settings.protocols || settings.websocket
 
 	return {
 		workers = workers,
@@ -162,6 +174,7 @@ server_memory_shape :: proc(settings: Server_Config, workers: int) -> Server_Mem
 		tls = secure,
 		head_bytes = settings.http1.max_head_bytes,
 		connections = settings.max_connections,
+		ws_session = ws_session_slot_bytes(settings.websocket_limits) if sessions else 0,
 	}
 }
 
@@ -302,6 +315,20 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 		requests = rest / 100 * SERVER_REQUEST_RECORD_SHARE_PERCENT / i64(record)
 	}
 
+	sessions: i64
+
+	if needs.ws_session > 0 && needs.protocols & { .HTTP1, .HTTP2, .HTTP3 } != {} {
+		sessions = rest / 100 * SERVER_WS_SESSION_SHARE_PERCENT / i64(needs.ws_session)
+	}
+
+	plan.specs[SERVER_POOL_WS_SESSION] = {
+		name    = "ws.session",
+		stride  = max(needs.ws_session, BUDGET_BLOCK_ALIGNMENT),
+		count   = int(sessions),
+		align   = budget.BLOCK_ALIGNMENT,
+		sharded = true,
+	}
+
 	plan.specs[SERVER_POOL_REQUEST_RECORD] = {
 		name    = "server.request",
 		stride  = record,
@@ -377,6 +404,12 @@ server_memory_plan_enough :: proc(plan: Server_Memory_Plan, needs: Server_Memory
 		requests := plan.specs[SERVER_POOL_REQUEST_RECORD].count
 
 		if requests / shares < SERVER_MIN_REQUEST_RECORDS_PER_SHARE do return false
+	}
+
+	if needs.ws_session > 0 {
+		sessions := plan.specs[SERVER_POOL_WS_SESSION].count
+
+		if sessions / shares < SERVER_MIN_WS_SESSIONS_PER_SHARE do return false
 	}
 
 	// The connection records are max_connections whatever the limit: the
@@ -481,6 +514,7 @@ server_memory :: proc(s: ^Server) -> Server_Memory {
 		SERVER_POOL_TLS_BATCH     = &s._records.batches,
 		SERVER_POOL_H1_BUFFER     = &s._blocks.buffers,
 		SERVER_POOL_REQUEST_RECORD = &s._records_pools.requests,
+		SERVER_POOL_WS_SESSION     = &s._records_pools.sessions,
 	}
 
 	for pool, index in sharded {
@@ -624,6 +658,7 @@ Server_Record_Pools :: struct {
 	connections: ^budget.Block_Pool,
 	connection:  budget.Block_Pool,
 	requests:    budget.Sharded_Pool,
+	sessions:    budget.Sharded_Pool,
 	storage:     []budget.Block_Pool,
 	allocator:   mem.Allocator,
 	counted:     i64,
@@ -646,19 +681,30 @@ server_record_pools_init :: proc(
 		s._slot_waiter = { wake = server_accept_slot_wake, user = s }
 	}
 
-	if plan.specs[SERVER_POOL_REQUEST_RECORD].count > 0 {
-		region := budget.region_slice(&s._region, plan, SERVER_POOL_REQUEST_RECORD)
-		storage, error := make([]budget.Block_Pool, workers, p.allocator)
+	storage, error := make([]budget.Block_Pool, 2 * workers, p.allocator)
 
-		if error != nil {
-			server_record_pools_destroy(s)
-			return error
+	if error != nil {
+		server_record_pools_destroy(s)
+		return error
+	}
+
+	p.storage = storage
+	sharded := [2]struct {
+		index: int,
+		pool:  ^budget.Sharded_Pool,
+	}{{ SERVER_POOL_REQUEST_RECORD, &p.requests }, { SERVER_POOL_WS_SESSION, &p.sessions }}
+
+	for entry, at in sharded {
+		planned := plan.specs[entry.index]
+
+		if planned.count == 0 {
+			continue
 		}
 
-		p.storage = storage
-		stride := plan.specs[SERVER_POOL_REQUEST_RECORD].stride
+		region := budget.region_slice(&s._region, plan, entry.index)
+		shards := storage[at * workers:][:workers]
 
-		if initialized := budget.sharded_pool_init(&p.requests, region, stride, storage);
+		if initialized := budget.sharded_pool_init(entry.pool, region, planned.stride, shards);
 		   initialized != .None {
 			server_record_pools_destroy(s)
 			return initialized
@@ -683,6 +729,10 @@ server_record_pools_destroy :: proc(s: ^Server) {
 
 	if p.requests.pools != nil {
 		budget.sharded_pool_destroy(&p.requests)
+	}
+
+	if p.sessions.pools != nil {
+		budget.sharded_pool_destroy(&p.sessions)
 	}
 
 	delete(p.storage, p.allocator)
@@ -735,4 +785,17 @@ server_connection_h2_record :: proc(conn: ^Server_Connection) -> ^H2_Server {
 
 	mem.zero_item(h2)
 	return h2
+}
+
+// The calling worker's ws.session shard; nil on a thread that is no worker
+// or for a server that planned no session.
+server_ws_slots :: proc(s: ^Server) -> ^budget.Block_Pool {
+	pools := s._records_pools.sessions.pools
+	worker := int(rt.current_worker())
+
+	if pools == nil || worker < 1 || worker > len(pools) {
+		return nil
+	}
+
+	return &pools[worker - 1]
 }

@@ -339,9 +339,6 @@ H1_Server :: struct {
 	_head_out_seen: int,
 	_request:       H1_Request,
 	_headers:       []http.Header,
-	// The request's strings, copied out of the start buffers when an
-	// upgraded connection gave them back (h1_server_release_buffers).
-	_kept:          []u8,
 	// h1_request_storage_allocator's state, under _request_mu: from any
 	// thread, so
 	// the first callers race to open it. _request_live while a request is
@@ -2614,10 +2611,7 @@ h1_server_free :: proc(c: ^H1_Server) {
 		h1_buffer_drop(c, &c._input)
 		h1_buffer_drop(c, &c._staging)
 		h1_buffer_drop(c, &c._out)
-		delete(c._kept, c._allocator)
 	}
-
-	c._kept = nil
 
 	h1_head_wait_end(c)
 
@@ -2644,92 +2638,25 @@ h1_server_free :: proc(c: ^H1_Server) {
 }
 
 // After h1_server_detach, once the bytes read past the upgrade were copied
-// (ws_session_bind): the start buffers and their block go back, zeroed, so
-// an upgraded connection does not hold them for the new protocol's life.
-// prefetched is no longer valid. The request's strings are copied out first,
-// into one block of twice the head's size at most, so they stay valid until
-// h1_server_destroy. A copy the allocator refused keeps the buffers and
-// returns its error: the request stays valid either way.
+// (ws_session_bind): what the new protocol does not need goes back, the
+// staging and a grown response head's slot. The request's strings borrow
+// the head buffer, which the connection keeps, with its block, until
+// h1_server_destroy, so they stay valid with nothing copied or allocated
+// (plan 148). prefetched is no longer valid.
 h1_server_release_buffers :: proc(c: ^H1_Server) -> Error {
 	if !h1_server_valid(c) || !c._taken {
 		return nil
 	}
 
-	if c._input != nil {
-		if kept := h1_request_keep(c); kept != nil {
-			return kept
-		}
-	}
-
-	if c._head_block != nil {
-		c._head_in_seen, c._head_out_seen = H1_HEAD_START_BYTES, H1_OUT_START_BYTES
-	}
-
-	h1_buffer_drop(c, &c._input)
 	h1_buffer_drop(c, &c._staging)
-	h1_buffer_drop(c, &c._out)
-	h1_head_block_give(c)
-	c._at, c._used, c._out_at, c._out_used, c._prefetched = 0, 0, 0, 0, nil
+	if !h1_in_head_block(c, c._out) {
+		h1_buffer_drop(c, &c._out)
+	}
+
+	c._out_at, c._out_used, c._prefetched = 0, 0, nil
 	c._staged_at, c._staged_used = 0, 0
 
 	return nil
-}
-
-// Copies the request's strings (method, authority, path, version, upgrade,
-// each header's name and value) into c._kept and points the request at the
-// copies. The method, the version and the header names and values are
-// disjoint parts of the head, as is an origin-form path. The rest repeat
-// other disjoint parts: authority the Host value or the target's authority,
-// upgrade the Upgrade value, an absolute-form path the target's path. So the
-// head's octets bound each group, and the copy is at most twice the head.
-h1_request_keep :: proc(c: ^H1_Server) -> Error {
-	request := &c._request
-	size :=
-		len(request.method) +
-		len(request.authority) +
-		len(request.path) +
-		len(request.version) +
-		len(request.upgrade)
-
-	for header in request.headers {
-		size += len(header.name) + len(header.value)
-	}
-
-	if size == 0 {
-		return nil
-	}
-
-	rejected := budget_rejections(c._allocator)
-	kept, error := make([]u8, size, c._allocator)
-
-	if error != nil {
-		return allocation_failure(c._allocator, error, rejected)
-	}
-
-	at := 0
-	request.method = h1_keep_string(kept, &at, request.method)
-	request.authority = h1_keep_string(kept, &at, request.authority)
-	request.path = h1_keep_string(kept, &at, request.path)
-	request.version = h1_keep_string(kept, &at, request.version)
-	request.upgrade = h1_keep_string(kept, &at, request.upgrade)
-
-	for &header in request.headers {
-		header.name = h1_keep_string(kept, &at, header.name)
-		header.value = h1_keep_string(kept, &at, header.value)
-	}
-
-	assert(at == size)
-	c._kept = kept
-
-	return nil
-}
-
-h1_keep_string :: proc(kept: []u8, at: ^int, text: string) -> string {
-	n := copy(kept[at^:], text)
-	result := string(kept[at^:][:n])
-	at^ += n
-
-	return result
 }
 
 // Chooses the requests' pool and the grown buffers' and, for zero

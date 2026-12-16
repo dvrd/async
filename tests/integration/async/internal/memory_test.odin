@@ -22,6 +22,13 @@ Pool_Server :: struct {
 	s:      Server,
 	config: Server_Config,
 	body:   []u8,
+	// A websocket echo at every request instead (pool_server_ws): its
+	// session config, what ws_accept returned, and its session.
+	ws:        bool,
+	ws_config: WS_Session_Config,
+	ws_error:  Error,
+	ws_open:   bool,
+	session:   WS_Session,
 	begun:  bool,
 	begin:  Error,
 	port:   int,
@@ -37,6 +44,9 @@ pool_server_resume :: proc(data: rawptr) -> Resume_Result {
 		handler :: proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result {
 			run := cast(^Pool_Server)user
 			run.worker = posix.pthread_self()
+			if run.ws {
+				return pool_server_ws(run, request, response)
+			}
 			_ = response_bytes(response, 200, run.body)
 			return .Done
 		}
@@ -252,7 +262,7 @@ pool_tls_records_at_exhaustion_refuse_a_connection_until_they_come_back :: proc(
 	run := new(Pool_Server)
 	defer free(run)
 	run.body = transmute([]u8)string("hello")
-	needs := Server_Memory_Needs{workers = 1, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = {.HTTP1}, tls = true}
+	needs := Server_Memory_Needs{workers = 1, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = {.HTTP1}, tls = true, ws_session = ws_session_slot_bytes({})}
 	run.config = {
 		tls          = Accept_TLS_Config{certificates = {credentials.store}},
 		protocols    = {.HTTP1},
@@ -399,7 +409,7 @@ pool_h1_buffers_at_exhaustion_answer_a_long_head_503_until_they_come_back :: pro
 	run := new(Pool_Server)
 	defer free(run)
 	run.body = transmute([]u8)string("hello")
-	needs := Server_Memory_Needs{workers = 1, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = {.HTTP1}}
+	needs := Server_Memory_Needs{workers = 1, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = {.HTTP1}, ws_session = ws_session_slot_bytes({})}
 	run.config = {protocols = {.HTTP1}, memory_limit = server_memory_required(needs)}
 	if !pool_server_start(t, &r, run) {
 		return
@@ -495,4 +505,141 @@ pool_connections_at_exhaustion_hold_accept_until_a_slot_comes_back :: proc(t: ^t
 	}
 	testing.expectf(t, strings.has_prefix(string(text[:]), "HTTP/1.1 200"), "served once a slot came back: %q", string(text[:]))
 	net.close(held[1])
+}
+
+// The websocket echo of a Pool_Server: ws_accept with ws_config and an echo
+// for on_message; a refusal is answered 503 for .Capacity and 400 for any
+// other error, recorded in ws_error.
+pool_server_ws :: proc(run: ^Pool_Server, request: ^Server_Request, response: ^Server_Response) -> Resume_Result {
+	if run.ws_open {
+		if !request_closed(request) {
+			return .Waiting
+		}
+		ws_session_destroy(&run.session)
+		run.ws_open = false
+		return .Done
+	}
+	config := run.ws_config
+	config.events.on_message = proc(s: ^WS_Session, message: ^WS_Message, user: rawptr) {
+		_ = ws_session_message_send(s, message.kind, message.payload)
+	}
+	run.ws_error = ws_accept(request, response, {}, &run.session, config)
+	if run.ws_error == nil {
+		run.ws_open = true
+		return .Waiting
+	}
+	_ = response_text(response, 503 if run.ws_error == .Capacity else 400, "")
+	return .Done
+}
+
+// A cleartext websocket upgrade on socket; the status of the answer.
+pool_ws_upgrade :: proc(socket: net.TCP_Socket) -> int {
+	upgrade := "GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	if _, error := net.send_tcp(socket, transmute([]u8)upgrade); error != nil {
+		return 0
+	}
+	text: [dynamic]u8
+	defer delete(text)
+	buffer: [1024]u8
+	for !strings.contains(string(text[:]), "\r\n\r\n") {
+		n, error := net.recv_tcp(socket, buffer[:])
+		if error != nil || n <= 0 {
+			return 0
+		}
+		append(&text, ..buffer[:n])
+	}
+	status, _ := strconv.parse_int(string(text[len("HTTP/1.1 "):][:3]))
+	return status
+}
+
+// Sends a masked text frame of payload (at most 125 octets) and reads the
+// server's unmasked echo; false on any error or a different echo.
+pool_ws_echo :: proc(socket: net.TCP_Socket, payload: string) -> bool {
+	assert(len(payload) <= 125)
+	frame: [131]u8
+	frame[0] = 0x81
+	frame[1] = 0x80 | u8(len(payload))
+	mask := [4]u8{1, 2, 3, 4}
+	copy(frame[2:6], mask[:])
+	for i in 0 ..< len(payload) {
+		frame[6 + i] = payload[i] ~ mask[i % 4]
+	}
+	if _, error := net.send_tcp(socket, frame[:6 + len(payload)]); error != nil {
+		return false
+	}
+	got: [dynamic]u8
+	defer delete(got)
+	buffer: [256]u8
+	for len(got) < 2 + len(payload) {
+		n, error := net.recv_tcp(socket, buffer[:])
+		if error != nil || n <= 0 {
+			return false
+		}
+		append(&got, ..buffer[:n])
+	}
+	return got[0] == 0x81 && int(got[1]) == len(payload) && string(got[2:][:len(payload)]) == payload
+}
+
+// A session's storage is one slot of the server's ws.session pool (plan 148):
+// with every slot taken ws_accept is .Capacity and the handler answers 503;
+// a config asking for more than the server planned (websocket_limits) is
+// .Invalid_Config whatever is free; once a slot comes back a session opens
+// and echoes, and its slot goes back when it ends.
+@(test)
+pool_ws_sessions_refuse_at_exhaustion_and_above_the_planned_slot :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	r: Runtime
+	if !testing.expect(t, init(&r, {workers = 1, task_capacity = 64, io_capacity = 128}) == nil) {
+		return
+	}
+	testing.expect(t, start(&r) == nil)
+	run := new(Pool_Server)
+	defer free(run)
+	run.ws = true
+	run.config = {protocols = {.HTTP1}}
+	if !pool_server_start(t, &r, run) {
+		return
+	}
+	defer pool_server_stop(t, &r, run)
+	sessions := server_memory(&run.s).pools[SERVER_POOL_WS_SESSION]
+	testing.expect_value(t, sessions.stride, ws_session_slot_bytes({}))
+	testing.expect(t, sessions.count > 0, "sessions planned")
+
+	// Above the planned slot: refused, nothing taken.
+	run.ws_config = {max_message_bytes = 4 * WS_DEFAULT_MESSAGE_BYTES}
+	if socket, ok := pool_plain_dial(t, run.port); ok {
+		testing.expect_value(t, pool_ws_upgrade(socket), 400)
+		net.close(socket)
+	}
+	testing.expect_value(t, run.ws_error, Error(General_Error.Invalid_Config))
+	run.ws_config = {}
+
+	drain: Pool_Drain
+	pools := []^budget.Sharded_Pool{&run.s._records_pools.sessions}
+	drain.pools = pools
+	defer pool_drain_destroy(&drain)
+	if !pool_drain_run(t, &r, &drain, false) {
+		return
+	}
+	testing.expect_value(t, len(drain.held[0]), sessions.count)
+	if socket, ok := pool_plain_dial(t, run.port); ok {
+		testing.expect_value(t, pool_ws_upgrade(socket), 503)
+		net.close(socket)
+	}
+	testing.expect_value(t, run.ws_error, Error(.Capacity))
+
+	if !pool_drain_run(t, &r, &drain, true) {
+		return
+	}
+	if socket, ok := pool_plain_dial(t, run.port); ok {
+		testing.expect_value(t, pool_ws_upgrade(socket), 101)
+		testing.expect(t, pool_ws_echo(socket, "hello"), "echoed")
+		testing.expect_value(t, server_memory(&run.s).pools[SERVER_POOL_WS_SESSION].used, 1)
+		net.close(socket)
+	}
+	for _ in 0 ..< 200 {
+		if server_memory(&run.s).pools[SERVER_POOL_WS_SESSION].used == 0 do break
+		time.sleep(10 * time.Millisecond)
+	}
+	testing.expect_value(t, server_memory(&run.s).pools[SERVER_POOL_WS_SESSION].used, 0)
 }

@@ -1843,12 +1843,11 @@ us_tracked :: proc(tracking: ^mem.Tracking_Allocator, p: rawptr) -> bool {
 	return false
 }
 
-// A server session's buffers and queued messages are the server's memory: a
-// zero WS_Session_Config.allocator is Server_Config.allocator, counted on the
-// memory_limit gauge, over HTTP/1.1, HTTP/2 and HTTP/3. They came from the
-// handler's heap, which no server limit saw.
+// A server session's buffers and queued messages are the server's memory:
+// one slot of its ws.session pool, reserved at startup, over HTTP/1.1,
+// HTTP/2 and HTTP/3, with nothing from an allocator.
 @(test)
-server_websocket_sessions_allocate_from_the_server :: proc(t: ^testing.T) {
+server_websocket_sessions_take_a_slot_of_the_server :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
 	r: async.Runtime
 	us_runtime(&r)
@@ -1899,10 +1898,19 @@ server_websocket_sessions_allocate_from_the_server :: proc(t: ^testing.T) {
 		if !testing.expectf(t, session != nil, "%v: the handler holds its session", p) {
 			continue
 		}
-		testing.expectf(t, us_tracked(&tracking, raw_data(session._in)), "%v: the input buffer is the server's", p)
-		testing.expectf(t, us_tracked(&tracking, raw_data(session._wire)), "%v: the frame buffer is the server's", p)
-		testing.expectf(t, us_tracked(&tracking, raw_data(session._outputs)), "%v: the output queue is the server's", p)
+		// One slot of the server's ws.session pool holds them all.
+		slot := uintptr(session._slot)
+		testing.expectf(t, slot != 0, "%v: the session holds a slot", p)
+		bytes := uintptr(session._layout.bytes)
+		for part in ([3]rawptr{raw_data(session._in), raw_data(session._wire), raw_data(session._outputs)}) {
+			at := uintptr(part)
+			testing.expectf(t, at >= slot && at < slot + bytes, "%v: a buffer in the session's slot", p)
+		}
+		testing.expectf(t, !us_tracked(&tracking, raw_data(session._in)), "%v: nothing from the allocator", p)
 	}
+	sessions := async.server_memory(&app.server).pools[async.SERVER_POOL_WS_SESSION]
+	testing.expect_value(t, sessions.name, "ws.session")
+	testing.expect_value(t, sessions.used, len(async.Protocol))
 
 	async.server_shutdown(&app.server, {})
 	retired := sync.sema_wait_with_timeout(&app.done, UC_GUARD)

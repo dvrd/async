@@ -542,6 +542,7 @@ stable	Server_Config.http1	field	H1_Server_Config
 stable	Server_Config.http2	field	H2_Server_Config
 stable	Server_Config.http3	field	H3_Server_Config
 stable	Server_Config.websocket	field	bool
+stable	Server_Config.websocket_limits	field	WS_Session_Config
 stable	Server_Config.no_continue	field	bool
 stable	Server_Config.allocator	field	mem.Allocator
 stable	Server_Request	struct	struct
@@ -2799,6 +2800,7 @@ internal	SERVER_MIN_H3_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_LARGE_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_REQUEST_RECORDS_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_TLS_PER_SHARE	const	untyped integer
+internal	SERVER_MIN_WS_SESSIONS_PER_SHARE	const	untyped integer
 internal	SERVER_POOLS	const	untyped integer
 internal	SERVER_POOL_CONNECTION	const	untyped integer
 internal	SERVER_POOL_H1_BUFFER	const	untyped integer
@@ -2809,6 +2811,7 @@ internal	SERVER_POOL_REQUEST_LARGE	const	untyped integer
 internal	SERVER_POOL_REQUEST_RECORD	const	untyped integer
 internal	SERVER_POOL_TLS_BATCH	const	untyped integer
 internal	SERVER_POOL_TLS_RECORD	const	untyped integer
+internal	SERVER_POOL_WS_SESSION	const	untyped integer
 internal	SERVER_REQUEST_RECORD_SHARE_PERCENT	const	untyped integer
 internal	SERVER_REQUEST_SHARE_PERCENT	const	untyped integer
 internal	SERVER_SEND_BUFFER	const	untyped integer
@@ -2817,6 +2820,7 @@ internal	SERVER_TLS_CONNECTION_RECORDS	const	untyped integer
 internal	SERVER_TLS_HTTP2_RECORDS	const	untyped integer
 internal	SERVER_TLS_SHARE_PERCENT	const	untyped integer
 internal	SERVER_WORKER_FIXED_BYTES	const	untyped integer
+internal	SERVER_WS_SESSION_SHARE_PERCENT	const	untyped integer
 internal	STREAM_CLOSE_LINGER	alias	time.Second
 internal	STREAM_DEFAULT_STAGING	const	type_of(mem.Kilobyte)
 internal	STREAM_TEARDOWN_TIMEOUT	alias	time.Second
@@ -2894,10 +2898,12 @@ internal	Server_Memory_Shape.protocols	field	bit_set[Protocol]
 internal	Server_Memory_Shape.tls	field	bool
 internal	Server_Memory_Shape.head_bytes	field	int
 internal	Server_Memory_Shape.connections	field	int
+internal	Server_Memory_Shape.ws_session	field	int
 internal	Server_Record_Pools	struct	struct
 internal	Server_Record_Pools.connections	field	^budget.Block_Pool
 internal	Server_Record_Pools.connection	field	budget.Block_Pool
 internal	Server_Record_Pools.requests	field	budget.Sharded_Pool
+internal	Server_Record_Pools.sessions	field	budget.Sharded_Pool
 internal	Server_Record_Pools.storage	field	[]budget.Block_Pool
 internal	Server_Record_Pools.allocator	field	mem.Allocator
 internal	Server_Record_Pools.counted	field	i64
@@ -3163,7 +3169,7 @@ internal	WS_DEFAULT_FRAGMENTS	const	untyped integer
 internal	WS_DEFAULT_FRAME_BYTES	const	type_of(mem.Kilobyte)
 internal	WS_DEFAULT_FRAME_TIMEOUT	const	type_of(time.Second)
 internal	WS_DEFAULT_IDLE_TIMEOUT	const	type_of(time.Second)
-internal	WS_DEFAULT_MESSAGE_BYTES	const	type_of(mem.Megabyte)
+internal	WS_DEFAULT_MESSAGE_BYTES	const	type_of(mem.Kilobyte)
 internal	WS_DEFAULT_MESSAGE_TIMEOUT	const	type_of(time.Second)
 internal	WS_DEFAULT_OUTPUT_BYTES	alias	WS_DEFAULT_MESSAGE_BYTES
 internal	WS_DEFAULT_OUTPUT_MESSAGES	const	untyped integer
@@ -3228,6 +3234,13 @@ internal	WS_Role.Server	member	-
 internal	WS_Role.Client	member	-
 internal	WS_STEP_LIMIT	const	untyped integer
 internal	WS_STREAM_OPS	const	WS_Ops
+internal	WS_Slot_Layout	struct	struct
+internal	WS_Slot_Layout.outputs	field	int
+internal	WS_Slot_Layout.input	field	int
+internal	WS_Slot_Layout.wire	field	int
+internal	WS_Slot_Layout.payloads	field	int
+internal	WS_Slot_Layout.message	field	int
+internal	WS_Slot_Layout.bytes	field	int
 internal	WS_Transport	enum	enum u8
 internal	WS_Transport.None	member	-
 internal	WS_Transport.Stream	member	-
@@ -3603,7 +3616,6 @@ internal	h1_head_wake	proc	proc(user: rawptr) -> bool
 internal	h1_in_head_block	proc	proc(c: ^H1_Server, buffer: []u8) -> bool
 internal	h1_in_mark	proc	proc(c: ^H1_Server)
 internal	h1_io_failure	proc	proc(error: Error) -> http.Error
-internal	h1_keep_string	proc	proc(kept: []u8, at: ^int, text: string) -> string
 internal	h1_out_bound	proc	proc(fields: []http.Header) -> int
 internal	h1_out_mark	proc	proc(c: ^H1_Server)
 internal	h1_out_room	proc	proc(c: ^H1_Server, fields: []http.Header) -> Error
@@ -3619,7 +3631,6 @@ internal	h1_request_body_min_rate	proc	proc(c: ^H1_Server, rate: int) -> Error
 internal	h1_request_defer	proc	proc(c: ^H1_Server) -> (Deferred_Producer, Error)
 internal	h1_request_encode	proc	proc(dst: []u8, request: ^http.Request, profile: v1.Request_Profile, accept: bit_set[Coding], content_length: i64, chunked: bool) -> (int, http.Error)
 internal	h1_request_end	proc	proc(c: ^H1_Server) -> (result: Resume_Result, more: bool)
-internal	h1_request_keep	proc	proc(c: ^H1_Server) -> Error
 internal	h1_request_profile	proc	proc(request: ^http.Request, close: bool) -> v1.Request_Profile
 internal	h1_request_read	proc	proc(c: ^H1_Server, buffer: []u8) -> (int, Error)
 internal	h1_request_release	proc	proc(c: ^H1_Server)
@@ -4315,6 +4326,7 @@ internal	server_tls_connection_records	proc	proc(protocols: bit_set[Protocol]) -
 internal	server_valid	proc	proc(s: ^Server) -> bool
 internal	server_ws_end	proc	proc(conn: ^Server_Connection)
 internal	server_ws_refuse	proc	proc(w: ^Server_Response, answer: WS_Refusal) -> Error
+internal	server_ws_slots	proc	proc(s: ^Server) -> ^budget.Block_Pool
 internal	set_close_on_exec	alias	rt.set_close_on_exec
 internal	set_close_on_exec	target	proc(_: net.TCP_Socket) -> Error
 internal	sleep_until	alias	rt.sleep_until
@@ -4473,6 +4485,7 @@ internal	ws_open_step	proc	proc(s: ^WS_Session) -> bool
 internal	ws_output_done	proc	proc(s: ^WS_Session)
 internal	ws_outputs_clear	proc	proc(s: ^WS_Session)
 internal	ws_owner_task	proc	proc(s: ^WS_Session) -> ^Task
+internal	ws_payload_free	proc	proc(s: ^WS_Session, payload: []u8)
 internal	ws_peer_close	proc	proc(s: ^WS_Session, payload: []u8)
 internal	ws_peer_gone	proc	proc(s: ^WS_Session)
 internal	ws_policy_apply	proc	proc(policy: WS_Accept_Policy, upgrade: websocket.Upgrade_Request) -> (string, WS_Refusal)
@@ -4481,6 +4494,8 @@ internal	ws_queue_close	proc	proc(s: ^WS_Session, payload: []u8, drop: bool)
 internal	ws_read_pump	proc	proc(s: ^WS_Session) -> bool
 internal	ws_refusal	proc	proc(failure: websocket.Upgrade_Error, extended: bool) -> WS_Refusal
 internal	ws_release_taken	proc	proc(s: ^WS_Session)
+internal	ws_ring_give	proc	proc(s: ^WS_Session, payload: []u8)
+internal	ws_ring_take	proc	proc(s: ^WS_Session, n: int) -> (room: []u8, ok: bool)
 internal	ws_session_bind	proc	proc(s: ^WS_Session, tunnel: WS_Tunnel) -> Error
 internal	ws_session_bind_h2	proc	proc(s: ^WS_Session, t: H2_Tunnel) -> Error
 internal	ws_session_bind_h3_client	proc	proc(s: ^WS_Session, t: ^H3_Client_Tunnel) -> Error
@@ -4489,7 +4504,10 @@ internal	ws_session_bind_ops	proc	proc(s: ^WS_Session, ops: WS_Ops, user: rawptr
 internal	ws_session_config_resolve	proc	proc(config: WS_Session_Config) -> (WS_Session_Config, bool)
 internal	ws_session_end_error	proc	proc(s: ^WS_Session) -> Error
 internal	ws_session_init	proc	proc(s: ^WS_Session, role: WS_Role, config: WS_Session_Config) -> Error
+internal	ws_session_init_slot	proc	proc(s: ^WS_Session, candidate: WS_Session) -> Error
 internal	ws_session_run	proc	proc(s: ^WS_Session) -> Resume_Result
+internal	ws_session_slot_bytes	proc	proc(config: WS_Session_Config) -> int
+internal	ws_session_slot_layout	proc	proc(config: WS_Session_Config) -> WS_Slot_Layout
 internal	ws_session_valid	proc	proc(s: ^WS_Session) -> bool
 internal	ws_stream	proc	proc(s: ^WS_Session) -> ^Stream
 internal	ws_stream_abort	proc	proc(s: ^WS_Session)

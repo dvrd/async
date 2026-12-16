@@ -24,16 +24,20 @@ server_memory_holds_connections_back_while_its_pool_is_empty :: proc(t: ^testing
 	app := new(US_App, runtime.heap_allocator())
 	defer free(app, runtime.heap_allocator())
 	request_bytes := async.REQUEST_BLOCK_BYTES
+	// Small sessions, so the least plan is the request pools'.
+	sessions := async.WS_Session_Config{max_frame_bytes = 1024, max_message_bytes = 1024, max_output_bytes = 1024, max_output_messages = 4}
 	limit := async.server_memory_required({
 		workers = 1,
 		request_bytes = request_bytes,
 		h3_block_bytes = async.h3_request_block_bytes({}),
 		protocols = {.HTTP1},
+		ws_session = async.ws_session_slot_bytes(sessions),
 	})
 	config := async.Server_Config {
-		protocols     = {.HTTP1},
-		memory_limit  = limit,
-		request_bytes = request_bytes,
+		protocols        = {.HTTP1},
+		memory_limit     = limit,
+		request_bytes    = request_bytes,
+		websocket_limits = sessions,
 	}
 	if !us_start(t, app, &r, config) {
 		us_stop(t, app)

@@ -204,3 +204,43 @@ heap_count_h1_fresh_connections_allocate_nothing :: proc(t: ^testing.T) {
 	testing.expect(t, served, "100 connections served")
 	testing.expectf(t, allocations == 0, "%d heap allocations on the worker for 100 connections", allocations)
 }
+
+// A websocket session echoes without a heap call after warm-up: its buffers,
+// the payloads it queues and the message it receives are all its slot's.
+@(test)
+heap_count_ws_echo_allocates_nothing :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	r: Runtime
+	if !testing.expect(t, init(&r, {workers = 1, task_capacity = 64, io_capacity = 128}) == nil) {
+		return
+	}
+	testing.expect(t, start(&r) == nil)
+	run := new(Pool_Server)
+	defer free(run)
+	run.ws = true
+	run.config = {protocols = {.HTTP1}}
+	if !pool_server_start(t, &r, run) {
+		return
+	}
+	defer pool_server_stop(t, &r, run)
+	socket, ok := pool_plain_dial(t, run.port)
+	if !ok {
+		return
+	}
+	defer net.close(socket)
+	if !testing.expect_value(t, pool_ws_upgrade(socket), 101) {
+		return
+	}
+	payloads := [3]string{"hello", "a longer message of some sixty octets, echoed back as it came", "x"}
+	for i in 0 ..< 30 {
+		testing.expect(t, pool_ws_echo(socket, payloads[i % 3]), "the warm-up")
+	}
+	heap_count_begin(run.worker)
+	echoed := true
+	for i in 0 ..< 300 {
+		echoed = echoed && pool_ws_echo(socket, payloads[i % 3])
+	}
+	allocations := heap_count_end()
+	testing.expect(t, echoed, "300 messages echoed")
+	testing.expectf(t, allocations == 0, "%d heap allocations on the worker for 300 messages", allocations)
+}

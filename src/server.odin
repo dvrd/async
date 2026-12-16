@@ -221,6 +221,13 @@ Server_Config :: struct {
 	// A plain CONNECT (no :protocol: a TCP tunnel, which no handler can open)
 	// is answered 501 by the server itself on every protocol.
 	websocket:         bool,
+	// The most a websocket session of this server holds (its sizes:
+	// max_frame_bytes, max_message_bytes, max_output_bytes,
+	// max_output_messages; zero fields the WS_DEFAULT_* ones). Each session
+	// the server plans is one slot of ws_session_slot_bytes(websocket_limits)
+	// reserved at startup (plan 148); a ws_accept whose config needs more is
+	// .Invalid_Config, one that finds every slot taken .Capacity.
+	websocket_limits:  WS_Session_Config,
 	// Never send 100 (Continue) to a request that carries expect:
 	// 100-continue, over any protocol: sets http1.no_continue,
 	// http2.no_continue and http3.no_continue (each stays set when the
@@ -1780,9 +1787,11 @@ response_trailers :: proc(w: ^Server_Response, trailers: []HTTP_Header) -> Error
 // .Pending (HTTP/2): the tunnel's head could not be queued yet; call again
 // from the handler's next run.
 //
-// A zero config.allocator is Server_Config.allocator, counted on the
-// server's memory_limit gauge: the session's buffers and the messages it
-// queues are the server's memory, not the handler's heap.
+// The session's storage (its buffers, the messages it queues and the one
+// it receives) is one slot of the server's ws.session pool, reserved at
+// startup (Server_Config.websocket_limits): config.allocator is unused.
+// .Invalid_Config: config needs more than the slot the server planned.
+// .Capacity: every slot is taken (plan 148, 4.4: the handler answers 503).
 ws_accept :: proc(
 	r: ^Server_Request,
 	w: ^Server_Response,
@@ -1807,8 +1816,14 @@ ws_accept :: proc(
 
 	session := config
 
-	if session.allocator.procedure == nil && r._server != nil {
-		session.allocator = load_allocator(&r._server._ws_load)
+	if r._server != nil {
+		// The session's storage is one slot of the server's ws.session pool:
+		// nothing is allocated for it. A thread that is no worker, or a
+		// server that planned no session, has none.
+		session._slots = server_ws_slots(r._server)
+		if session._slots == nil {
+			return .Capacity
+		}
 	}
 
 	refusal: WS_Refusal
@@ -1960,6 +1975,12 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 	if result.backlog < 0 { return result, false }
 	if result.backlog >= int(max(i32)) { return result, false }
 	if result.max_connections < 0 { return result, false }
+
+	limits, limits_valid := ws_session_config_resolve(result.websocket_limits)
+
+	if !limits_valid { return result, false }
+
+	result.websocket_limits = limits
 	if result.max_connections_per_address < 0 { return result, false }
 
 	if result.quic_port < 0 { return result, false }
@@ -2868,9 +2889,9 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 				if up, upgraded := h1_server_detach(&conn.h1); upgraded {
 					if ws_session_bind(conn.request._ws, up) == nil {
 						// The session copied the prefetched bytes and the
-						// request copies its strings, which the handler reads
-						// until the session ended (server_ws_end). A copy the
-						// allocator refused keeps the buffers instead.
+						// connection keeps the head the request's strings
+						// borrow, which the handler reads until the session
+						// ended (server_ws_end).
 						_ = h1_server_release_buffers(&conn.h1)
 						conn.phase = .Serve_WS
 						continue

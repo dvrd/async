@@ -33,14 +33,16 @@ import budget "budget"
 import http "http"
 import websocket "websocket"
 
-// Defaults and bounds of WS_Session_Config (as Saba's).
+// Defaults and bounds of WS_Session_Config. A message and the queued
+// output default to 256 KiB (plan 148, 4.2): a server reserves a session's
+// whole storage (ws_session_slot_bytes) for each session it plans.
 WS_DEFAULT_FRAME_BYTES :: 64 * mem.Kilobyte
-WS_DEFAULT_MESSAGE_BYTES :: 1 * mem.Megabyte
+WS_DEFAULT_MESSAGE_BYTES :: 256 * mem.Kilobyte
 WS_MAX_MESSAGE_BYTES :: 64 * mem.Megabyte
 WS_DEFAULT_OUTPUT_BYTES :: WS_DEFAULT_MESSAGE_BYTES
 // Messages queued and not yet written. The ring is reserved at
 // ws_session_init: 256 entries of size_of(WS_Output) (32 bytes) are 8 KiB per
-// session. At 256 a message under 4 KiB (WS_DEFAULT_OUTPUT_BYTES / 256)
+// session. At 256 a message under 1 KiB (WS_DEFAULT_OUTPUT_BYTES / 256)
 // reaches this bound before the byte bound, and an empty one, which costs no
 // queued byte, is bounded at all.
 WS_DEFAULT_OUTPUT_MESSAGES :: 256
@@ -200,7 +202,25 @@ WS_Session_Config :: struct {
 	// Charges the session's buffers and messages. Zero is unmanaged.
 	scope:               Budget_Scope,
 	// The session's buffers. Zero is context.allocator at ws_session_init.
+	// Unused with slots.
 	allocator:           mem.Allocator,
+	// The pool whose one slot holds all of the session's storage, taken at
+	// ws_session_init and given back at ws_session_destroy: its output
+	// ring, its input and wire buffers, the payloads it queues and its
+	// message buffer (ws_session_slot_layout). Its blocks must hold
+	// ws_session_slot_bytes(config) (.Invalid_Config otherwise); an empty
+	// pool is .Capacity. The unified Server sets it in ws_accept (plan 148:
+	// nothing is allocated after startup); a host leaves it nil, and
+	// allocator serves them as they come.
+	_slots:              ^Budget_Block_Pool,
+}
+
+// Where a session's storage lies in its slot, each part aligned to a block:
+// the output ring, the input buffer (WS_READ_BYTES), the wire buffer (a
+// frame and its header), the queued payloads (max_output_bytes) and the
+// message buffer (max_message_bytes); bytes is the whole.
+WS_Slot_Layout :: struct {
+	outputs, input, wire, payloads, message, bytes: int,
 }
 
 // What a session runs over. Copies of a tunnel are aliases.
@@ -227,6 +247,20 @@ WS_Session :: struct {
 	_version:          int,
 	_allocator:        mem.Allocator,
 	_binding:          budget.Binding,
+	// With config._slots: the slot holding the session's storage, the pool
+	// it goes back to, and where its parts lie.
+	_slot:             [^]u8,
+	_slot_pool:        ^budget.Block_Pool,
+	_layout:           WS_Slot_Layout,
+	// With a slot: the queued payloads, copied into _ring in queue order.
+	// Live bytes are [_ring_start, _ring_end), or, once a payload wrapped to
+	// the front, [_ring_start, _ring_wrap) and [0, _ring_end); _ring_live
+	// counts the non-empty payloads queued (ws_ring_take, ws_ring_give).
+	_ring:             []u8,
+	_ring_start:       int,
+	_ring_end:         int,
+	_ring_wrap:        int,
+	_ring_live:        int,
 	_tunnel:           WS_Tunnel,
 	// The HTTP/2 and HTTP/3 tunnels, addressable for the tunnel calls.
 	_h2:               H2_Tunnel,
@@ -395,6 +429,10 @@ ws_session_init :: proc(s: ^WS_Session, role: WS_Role, config: WS_Session_Config
 		_allocator = resolved.allocator,
 	}
 
+	if resolved._slots != nil {
+		return ws_session_init_slot(s, candidate)
+	}
+
 	if budget.managed(resolved.scope) {
 		binding, error := budget.create(resolved.scope, { backing = resolved.allocator })
 
@@ -420,6 +458,139 @@ ws_session_init :: proc(s: ^WS_Session, role: WS_Role, config: WS_Session_Config
 	s._outputs = outputs
 
 	return {}
+}
+
+// The layout of a session's slot for its resolved config.
+ws_session_slot_layout :: proc(config: WS_Session_Config) -> WS_Slot_Layout {
+	assert(config.max_output_messages > 0)
+	assert(config.max_frame_bytes > 0)
+	round :: proc(bytes: int) -> int {
+		align := BUDGET_BLOCK_ALIGNMENT
+
+		return (bytes + align - 1) &~ (align - 1)
+	}
+
+	layout: WS_Slot_Layout
+	layout.input = round(config.max_output_messages * size_of(WS_Output))
+	layout.wire = layout.input + round(WS_READ_BYTES)
+	layout.payloads = layout.wire + round(config.max_frame_bytes + websocket.MAX_FRAME_HEADER_SIZE)
+	layout.message = layout.payloads + round(config.max_output_bytes)
+	layout.bytes = layout.message + round(config.max_message_bytes)
+	return layout
+}
+
+// The bytes of a session's slot for config, its zero fields the defaults:
+// what a pool's blocks must hold for ws_session_init to take one.
+ws_session_slot_bytes :: proc(config: WS_Session_Config) -> int {
+	resolved, valid := ws_session_config_resolve(config)
+
+	assert(valid)
+	return ws_session_slot_layout(resolved).bytes
+}
+
+// ws_session_init over one slot of candidate's config._slots: .Invalid_Config
+// when its config needs more than a slot holds (it asks for more than the
+// server planned), .Capacity when the pool has none (plan 148, 4.4).
+ws_session_init_slot :: proc(s: ^WS_Session, candidate: WS_Session) -> Error {
+	pool := candidate._config._slots
+	layout := ws_session_slot_layout(candidate._config)
+
+	if layout.bytes > pool.block_bytes {
+		return General_Error.Invalid_Config
+	}
+
+	slot, taken := budget.block_take(pool)
+
+	if taken != nil {
+		return budget_allocator_failure(taken)
+	}
+
+	s^ = candidate
+	s._self = s
+	s._slot, s._slot_pool, s._layout = slot, pool, layout
+	count := s._config.max_output_messages
+	s._outputs = (cast([^]WS_Output)slot)[:count]
+	mem.zero_slice(s._outputs)
+	s._ring = slot[layout.payloads:][:s._config.max_output_bytes]
+	// The message buffer is the slot's, as long as max_message_bytes: it
+	// never grows, so message_prepare never allocates (its allocator only
+	// frees, nothing).
+	raw := (^mem.Raw_Dynamic_Array)(&s._message.message)
+	raw^ = {
+		data      = slot[layout.message:],
+		len       = 0,
+		cap       = s._config.max_message_bytes,
+		allocator = mem.nil_allocator(),
+	}
+
+	return {}
+}
+
+// A payload's room of n octets in the slot's ring, behind those queued; ok
+// false when the ring has no contiguous room for it now (the caller returns
+// .Pending, as for a full queue).
+ws_ring_take :: proc(s: ^WS_Session, n: int) -> (room: []u8, ok: bool) {
+	assert(n > 0)
+	capacity := len(s._ring)
+
+	if s._ring_live == 0 {
+		s._ring_start, s._ring_end, s._ring_wrap = 0, 0, 0
+	}
+
+	at := -1
+
+	if s._ring_wrap == 0 {
+		if s._ring_end + n <= capacity {
+			at = s._ring_end
+		} else if n <= s._ring_start {
+			s._ring_wrap = s._ring_end
+			at = 0
+		}
+
+	} else if s._ring_end + n <= s._ring_start {
+		at = s._ring_end
+	}
+
+	if at < 0 {
+		return nil, false
+	}
+
+	s._ring_end = at + n
+	s._ring_live += 1
+	return s._ring[at:][:n], true
+}
+
+// The oldest queued payload is written: its room is free again.
+ws_ring_give :: proc(s: ^WS_Session, payload: []u8) {
+	assert(len(payload) > 0)
+	assert(s._ring_live > 0)
+	at := int(uintptr(raw_data(payload)) - uintptr(raw_data(s._ring)))
+
+	assert(at >= 0 && at + len(payload) <= len(s._ring))
+	s._ring_live -= 1
+	if s._ring_live == 0 {
+		s._ring_start, s._ring_end, s._ring_wrap = 0, 0, 0
+		return
+	}
+
+	s._ring_start = at + len(payload)
+	if s._ring_wrap != 0 && s._ring_start == s._ring_wrap {
+		s._ring_start, s._ring_wrap = 0, 0
+	}
+}
+
+// A queued payload's storage goes back: to the ring or the allocator.
+ws_payload_free :: proc(s: ^WS_Session, payload: []u8) {
+	if len(payload) == 0 {
+		return
+	}
+
+	if s._slot != nil {
+		ws_ring_give(s, payload)
+		return
+	}
+
+	delete(payload, s._allocator)
 }
 
 // Binds the session to its tunnel, on the task that owns the tunnel. For an
@@ -667,11 +838,26 @@ ws_session_message_send :: proc(s: ^WS_Session, kind: WS_Message_Kind, payload: 
 		return .Pending
 	}
 
-	rejected := budget_rejections(s._allocator)
-	copied, allocation := make([]u8, len(payload), s._allocator)
+	copied: []u8
 
-	if allocation != nil {
-		return ws_allocation_failure(s, allocation, rejected)
+	if len(payload) > 0 && s._slot != nil {
+		room, ok := ws_ring_take(s, len(payload))
+
+		if !ok {
+			// No contiguous room until the queue drains: on_writable fires.
+			s._writable_wanted = true
+			return .Pending
+		}
+
+		copied = room
+	} else if len(payload) > 0 {
+		rejected := budget_rejections(s._allocator)
+		allocation: mem.Allocator_Error
+		copied, allocation = make([]u8, len(payload), s._allocator)
+
+		if allocation != nil {
+			return ws_allocation_failure(s, allocation, rejected)
+		}
 	}
 
 	copy(copied, payload)
@@ -908,6 +1094,14 @@ ws_session_destroy :: proc(s: ^WS_Session) {
 
 	allocator := s._allocator
 	ws_outputs_clear(s)
+	if s._slot != nil {
+		// Every part is the slot's: it goes back whole.
+		assert(s._ring_live == 0)
+		budget.block_give(s._slot_pool, s._slot)
+		s^ = {}
+		return
+	}
+
 	delete(s._outputs, allocator)
 	websocket.message_release(&s._message)
 	delete(s._in, allocator)
@@ -1023,22 +1217,37 @@ ws_session_bind_ops :: proc(
 		return General_Error.Invalid_Config
 	}
 
-	allocator := s._allocator
-	input, allocation := make([]u8, max(WS_READ_BYTES, len(prefetched)), allocator)
+	input, wire: []u8
 
-	if allocation != nil {
-		return allocation
-	}
+	if s._slot != nil {
+		// The bytes read past the upgrade fit the slot's input buffer, or
+		// the session cannot take them.
+		if len(prefetched) > WS_READ_BYTES {
+			return .Capacity
+		}
 
-	wire, refused := make(
-		[]u8,
-		s._config.max_frame_bytes + websocket.MAX_FRAME_HEADER_SIZE,
-		allocator,
-	)
+		layout := s._layout
+		input = s._slot[layout.input:][:WS_READ_BYTES]
+		wire = s._slot[layout.wire:][:s._config.max_frame_bytes + websocket.MAX_FRAME_HEADER_SIZE]
+	} else {
+		allocator := s._allocator
+		allocation: mem.Allocator_Error
+		input, allocation = make([]u8, max(WS_READ_BYTES, len(prefetched)), allocator)
 
-	if refused != nil {
-		delete(input, allocator)
-		return refused
+		if allocation != nil {
+			return allocation
+		}
+
+		wire, allocation = make(
+			[]u8,
+			s._config.max_frame_bytes + websocket.MAX_FRAME_HEADER_SIZE,
+			allocator,
+		)
+
+		if allocation != nil {
+			delete(input, allocator)
+			return allocation
+		}
 	}
 
 	s._in, s._wire = input, wire
@@ -1706,7 +1915,7 @@ ws_output_done :: proc(s: ^WS_Session) {
 	s._output_head = (s._output_head + 1) % len(s._outputs)
 	s._output_count -= 1
 	s._queued -= len(output.payload)
-	delete(output.payload, s._allocator)
+	ws_payload_free(s, output.payload)
 	s._stats.messages_out += 1
 	if s._writable_wanted && s._queued < s._config.max_output_bytes {
 		s._writable_wanted = false
@@ -1719,7 +1928,7 @@ ws_output_done :: proc(s: ^WS_Session) {
 ws_outputs_clear :: proc(s: ^WS_Session) {
 	for i in 0 ..< s._output_count {
 		output := &s._outputs[(s._output_head + i) % len(s._outputs)]
-		delete(output.payload, s._allocator)
+		ws_payload_free(s, output.payload)
 		output^ = {}
 	}
 
