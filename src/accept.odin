@@ -45,6 +45,11 @@ Accept_TLS_Config :: struct {
 	// the rest cannot hold them for longer. Counted from the first wait
 	// that found the record partial, and again after each record read
 	// whole. Zero is ACCEPT_DEFAULT_RECORD_TIMEOUT.
+	// It bounds one record only: a peer that finishes each record in time
+	// and begins the next holds its records as long as it likes, as does a
+	// peer that leaves no record partial between its requests. What bounds
+	// those, while other connections wait for records, is the server's
+	// eviction of holders below Server_Config.record_min_rate.
 	record_timeout:                         time.Duration,
 	// Bytes the TLS server owns at once, and records one handshake may take.
 	// Zero is ACCEPT_DEFAULT_MAX_OWNED_BYTES and
