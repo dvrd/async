@@ -3768,6 +3768,46 @@ h2_server_fires_the_deadline_of_a_stream_off_the_ready_list :: proc(t: ^testing.
 	testing.expect_value(t, f.reason[0], Error(.Deadline_Exceeded))
 }
 
+// Marking a request with an entry in the deadline heap leaves the entry where
+// it is, as h2o leaves a timer linked: the visit files it again in place, and
+// an entry that comes due while its request is on the ready list only ends,
+// the request on the list once.
+@(test)
+h2_server_ready_keeps_the_deadline_entry :: proc(t: ^testing.T) {
+	f: H2_Sched
+	f.answer[0] = -1
+	h2_sched_init(&f, 1)
+	defer h2_sched_destroy(&f)
+	s := f.s
+	s._config.response_timeout = time.Second
+	st := h2_sched_stream(&f, 1)
+	st.deadline = h2_server_stream_deadline(s, st)
+	h2_sched_pass(&f)
+	testing.expect(t, !st.ready && st.due_at == 1, "the waiting request is in the deadline heap")
+	due := st.due
+
+	h2_server_ready(st)
+	testing.expect(t, st.ready, "on the ready list")
+	testing.expect_value(t, st.due_at, 1)
+	testing.expect_value(t, s._due_count, 1)
+	testing.expect_value(t, st.due, due)
+
+	h2_server_unready(s, st)
+	st.deadline.at += i64(time.Second)
+	h2_server_due_file(s, st)
+	testing.expect_value(t, st.due_at, 1)
+	testing.expect_value(t, s._due_count, 1)
+	testing.expect_value(t, st.due, st.deadline)
+
+	h2_server_ready(st)
+	count := s._ready_count
+	h2_sched_advance(&f, 3 * time.Second)
+	h2_server_due_take(s)
+	testing.expect_value(t, st.due_at, 0)
+	testing.expect_value(t, s._due_count, 0)
+	testing.expect_value(t, s._ready_count, count)
+}
+
 // An extended CONNECT whose handler accepts the tunnel only after an output
 // pass measured its body's rate (body_min_rate) leaves no rate tick, rate
 // account or deadline heap entry behind:

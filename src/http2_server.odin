@@ -5193,15 +5193,17 @@ h2_server_exchange_ready :: proc(st: ^H2_Server_Stream) -> bool {
 	return x.state == .Finishing
 }
 
-// Puts st at the end of the ready list, its deadline heap entry out, unless
-// it is closed or on the list already.
+// Puts st at the end of the ready list, unless it is closed or on the list
+// already. Its deadline heap entry stays, as h2o leaves a timer linked: the
+// visit files it again where it belongs (h2_server_due_file), and one that
+// comes due first only ends there (h2_server_due_take), so marking a stream
+// costs no sift of the heap.
 h2_server_ready :: proc(st: ^H2_Server_Stream) {
 	if st.request.closed || st.ready {
 		return
 	}
 
 	s := st.server
-	h2_server_due_remove(s, st)
 	st.ready = true
 	st.ready_prev, st.ready_next = s._ready_tail, nil
 
@@ -5738,10 +5740,28 @@ h2_server_due_key :: proc(s: ^H2_Server, deadline: Deadline) -> i64 {
 // earliest of its deadline and its body rate tick, if it has either.
 h2_server_due_file :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 	assert(!st.ready && !st.request.closed)
-	h2_server_due_remove(s, st)
 	due := h2_earlier(st.deadline, st.rate_check)
 
 	if due == {} {
+		h2_server_due_remove(s, st)
+		return
+	}
+
+	if st.due_at != 0 {
+		// The entry moves where its new time puts it, in place.
+		if st.due == due {
+			return
+		}
+
+		later := h2_server_due_key(s, due) > h2_server_due_key(s, st.due)
+		st.due = due
+
+		if later {
+			h2_server_due_down(s, st.due_at - 1)
+		} else {
+			h2_server_due_up(s, st.due_at - 1)
+		}
+
 		return
 	}
 
@@ -5837,7 +5857,10 @@ h2_server_due_take :: proc(s: ^H2_Server) {
 	s._due_clock = h2_driver_now(d) if d.runtime != nil else {}
 
 	for s._due_count > 0 && h2_driver_expired(d, s._due[0].due) {
-		h2_server_ready(s._due[0])
+		// An entry of a request on the ready list already only ends.
+		st := s._due[0]
+		h2_server_due_remove(s, st)
+		h2_server_ready(st)
 	}
 }
 
@@ -5863,7 +5886,6 @@ h2_server_ready_check :: proc(s: ^H2_Server) {
 
 	for at := s._ready_head; at != nil; at = at.ready_next {
 		assert(at.ready && !at.request.closed, "the ready list holds an open request")
-		assert(at.due_at == 0, "a request on the ready list has no deadline entry")
 		on_list += 1
 	}
 
@@ -5874,7 +5896,7 @@ h2_server_ready_check :: proc(s: ^H2_Server) {
 		st := s._due[i]
 		assert(st != nil && st.due_at == i + 1, "a heap entry knows its place")
 		assert(st.due != {}, "a heap entry has a time")
-		assert(!st.ready && !st.request.closed, "a heap entry is an open request off the list")
+		assert(!st.request.closed, "a heap entry is an open request")
 		if i > 0 {
 			parent := s._due[(i - 1) / 2]
 			assert(
