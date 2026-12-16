@@ -233,6 +233,29 @@ sharded_pool_init :: proc(
 	return .None
 }
 
+// sharded_pool_init with no worker cache: every free slot stays in the
+// overflow, so a taker that needs several at once (a unit of them) finds
+// all that are free in one place, and none sit in another worker's cache
+// while it waits. Each take and give goes through the overflow's lock.
+sharded_pool_init_shared :: proc(
+	sharded: ^Sharded_Pool,
+	region: []u8,
+	stride: int,
+	pools: []Block_Pool,
+) -> Allocator_Error {
+	if sharded == nil || len(pools) == 0 do return .Invalid_Argument
+	if !block_region_valid(region, stride) do return .Invalid_Argument
+	sharded.pools, sharded.count = pools, len(region) / stride
+	block_overflow_init(&sharded.overflow, region, stride) or_return
+	sharded.overflow.pools = pools
+
+	for &pool in pools {
+		block_pool_init_fixed(&pool, nil, stride, 0, &sharded.overflow) or_return
+	}
+
+	return .None
+}
+
 // A worker's cache of a sharded pool of count slots over workers workers:
 // min(share, 2 x batch), where share is count / (workers + 1) and batch
 // half of it, at most BLOCK_STEAL_BATCH. A small pool's worker so caches

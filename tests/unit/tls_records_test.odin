@@ -333,14 +333,14 @@ tls_record_unit_goes_to_the_waiter_before_a_newcomer :: proc(t: ^testing.T) {
 	held := tls_record_source_init(&holder, &pool, context.allocator)
 	waits := tls_record_source_init(&waiter, &pool, context.allocator)
 	late := tls_record_source_init(&newcomer, &pool, context.allocator)
-	// The waiter's task is none the runtime runs: its wake finds no one, as
-	// a woken task's that has yet to run takes nothing meanwhile.
 	task: Task
 	waiter.runtime, waiter.task = &r, &task
 	first := held.take(held.user, TLS_RECORD_BYTES)
 	testing.expect(t, first != nil, "the only unit")
 	testing.expect(t, waits.take(waits.user, TLS_RECORD_BYTES) == nil, "none left")
 	testing.expect_value(t, waits.wait(waits.user, TLS_RECORD_BYTES, 1), TLS_Record_Wait.Waiting)
+	// Its task is woken and has yet to run, as no runtime runs it here.
+	waiter.waiter.wake = proc(user: rawptr) -> bool { return true }
 	held.give(held.user, first, TLS_RECORD_BYTES)
 	testing.expect(t, late.take(late.user, TLS_RECORD_BYTES) == nil, "the newcomer barged")
 	testing.expect(t, newcomer.exhausted, "the newcomer may wait")
