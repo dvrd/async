@@ -9,6 +9,7 @@ import "core:time"
 import "budget"
 import http2 "http/v2"
 import http3 "http/v3"
+import "quic"
 
 H1_ONLY :: bit_set[Protocol]{.HTTP1}
 
@@ -275,6 +276,30 @@ server_memory_connections_fit_the_connection_share :: proc(t: ^testing.T) {
 	testing.expect_value(t, server_memory_plan(limit, needs).shortfall_bytes, i64(0))
 	needs.connections = fit + 1
 	testing.expect(t, server_memory_plan(limit, needs).shortfall_bytes > 0, "one more is short")
+}
+
+@(test)
+server_memory_plan_reserves_a_floor_per_h3_connection :: proc(t: ^testing.T) {
+	settings := Server_Config {
+		protocols = {.HTTP3},
+		request_bytes = SERVER_DEFAULT_REQUEST_BYTES,
+		http3 = {max_connections = 25_000, listeners = 4},
+	}
+	needs := server_memory_shape(settings, 4)
+	testing.expect_value(t, needs.h3_connections, 100_000)
+	ring := quic.stream_ring_bytes(http3.SEND_STREAM_WINDOW, http3.RECEIVE_STREAM_WINDOW)
+	each := i64(quic.STREAM_FLOOR_BLOCKS * quic.STREAM_STORE_STRIDE + ring)
+	testing.expect_value(t, server_h3_floor_bytes(needs), 100_000 * each)
+	least := needs
+	least.h3_connections = 0
+	required := server_memory_required(needs)
+	testing.expect_value(t, required, server_memory_required(least) + 100_000 * each)
+	plan := server_memory_plan(required, needs)
+	testing.expect_value(t, plan.shortfall_bytes, i64(0))
+	testing.expect(t, plan.specs[SERVER_POOL_QUIC_RING].count >= 100_000, "a ring group each")
+	floors := 100_000 * quic.STREAM_FLOOR_BLOCKS
+	testing.expect(t, plan.specs[SERVER_POOL_QUIC_STREAM].count >= floors, "a floor each")
+	testing.expect_value(t, server_memory_plan(required - 1, needs).shortfall_bytes, i64(1))
 }
 
 @(test)

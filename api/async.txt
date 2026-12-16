@@ -3023,6 +3023,7 @@ internal	Server_Memory_Shape.protocols	field	bit_set[Protocol]
 internal	Server_Memory_Shape.tls	field	bool
 internal	Server_Memory_Shape.head_bytes	field	int
 internal	Server_Memory_Shape.connections	field	int
+internal	Server_Memory_Shape.h3_connections	field	int
 internal	Server_Memory_Shape.ws_session	field	int
 internal	Server_Record_Pools	struct	struct
 internal	Server_Record_Pools.connections	field	^budget.Block_Pool
@@ -4185,6 +4186,7 @@ internal	h3_keeper_watch_drop	proc	proc(w: ^H3_Keeper_Watch) -> (busy: bool)
 internal	h3_lane_fields	proc	proc(c: ^http3.Client, field: proc(c: ^http3.Client, index: int) -> (http3.Field, bool), allocator: mem.Allocator) -> ([]http.Header, []u8, bool)
 internal	h3_listen_config_resolve	proc	proc(config: H3_Server_Config) -> (http3.Live_Config, bool)
 internal	h3_listener_count	proc	proc(settings: H3_Server_Config, runtime: ^Runtime) -> int
+internal	h3_listeners_for	proc	proc(workers: int) -> int
 internal	h3_on_early	proc	proc(data: rawptr, r: ^http3.Server_Request) -> bool
 internal	h3_on_release	proc	proc(user: rawptr, r: ^http3.Server_Request)
 internal	h3_on_request	proc	proc(user: rawptr, r: ^http3.Server_Request, response: ^http3.Server_Response) -> http3.Response_Status
@@ -4476,6 +4478,8 @@ internal	server_h1_end	proc	proc(conn: ^Server_Connection)
 internal	server_h1_handler	proc	proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Resume_Result
 internal	server_h2_handler	proc	proc(h2: ^H2_Server, request: ^H2_Request, user: rawptr) -> Resume_Result
 internal	server_h2_release_records	proc	proc(conn: ^Server_Connection)
+internal	server_h3_connections	proc	proc(settings: Server_Config, workers: int) -> int
+internal	server_h3_floor_bytes	proc	proc(needs: Server_Memory_Shape) -> i64
 internal	server_h3_handler	proc	proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result
 internal	server_h3_handshake_admit	proc	proc(user: rawptr) -> bool
 internal	server_h3_handshake_release	proc	proc(user: rawptr)
@@ -4501,6 +4505,7 @@ internal	server_memory_plan	proc	proc(limit: i64, needs: Server_Memory_Shape) ->
 internal	server_memory_plan_counts	proc	proc(limit: i64, needs: Server_Memory_Shape) -> Server_Memory_Plan
 internal	server_memory_plan_enough	proc	proc(plan: Server_Memory_Plan, needs: Server_Memory_Shape) -> bool
 internal	server_memory_required	proc	proc(needs: Server_Memory_Shape) -> i64
+internal	server_memory_rest	proc	proc(limit: i64, needs: Server_Memory_Shape) -> i64
 internal	server_memory_shape	proc	proc(settings: Server_Config, workers: int) -> Server_Memory_Shape
 internal	server_record_evict_floor	proc	proc(s: ^Server, waiting: int) -> f64
 internal	server_record_pools_destroy	proc	proc(s: ^Server) -> ^Server_WS_Keep

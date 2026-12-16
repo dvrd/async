@@ -74,6 +74,7 @@ Server_Memory_Shape :: struct {
 	tls:           bool,
 	head_bytes:    int,
 	connections:   int,
+	h3_connections: int,
 	ws_session:    int,
 }
 
@@ -106,8 +107,38 @@ server_memory_shape :: proc(settings: Server_Config, workers: int) -> Server_Mem
 		tls = secure,
 		head_bytes = settings.http1.max_head_bytes,
 		connections = settings.max_connections,
+		h3_connections = server_h3_connections(settings, workers),
 		ws_session = ws_slot if sessions else 0,
 	}
+}
+
+server_h3_connections :: proc(settings: Server_Config, workers: int) -> int {
+	if .HTTP3 not_in settings.protocols {
+		return 0
+	}
+
+	h3 := settings.http3
+	per_listener := h3.max_connections if h3.max_connections != 0 else H3_DEFAULT_CONNECTIONS
+	listeners := h3.listeners if h3.listeners > 0 else h3_listeners_for(workers)
+
+	return per_listener * listeners
+}
+
+server_h3_floor_bytes :: proc(needs: Server_Memory_Shape) -> i64 {
+	if .HTTP3 not_in needs.protocols {
+		return 0
+	}
+
+	ring := quic.stream_ring_bytes(http3.SEND_STREAM_WINDOW, http3.RECEIVE_STREAM_WINDOW)
+	floor := i64(quic.STREAM_FLOOR_BLOCKS * quic.STREAM_STORE_STRIDE + ring)
+
+	return i64(needs.h3_connections) * floor
+}
+
+server_memory_rest :: proc(limit: i64, needs: Server_Memory_Shape) -> i64 {
+	fixed := i64(needs.workers) * SERVER_WORKER_FIXED_BYTES + server_h3_floor_bytes(needs)
+
+	return max(limit - fixed, 0)
 }
 
 server_memory_plan :: proc(limit: i64, needs: Server_Memory_Shape) -> Server_Memory_Plan {
@@ -129,7 +160,7 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 	assert(needs.request_bytes <= H1_MAX_REQUEST_BYTES)
 	assert(needs.h3_block_bytes > 0)
 	assert(needs.h3_block_bytes % budget.BLOCK_ALIGNMENT == 0)
-	rest := max(limit - i64(needs.workers) * SERVER_WORKER_FIXED_BYTES, 0)
+	rest := server_memory_rest(limit, needs)
 	plan := Server_Memory_Plan { limit_bytes = limit }
 	request, large: i64
 
@@ -182,6 +213,7 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 	if .HTTP3 in needs.protocols {
 		quic_share := rest / 100 * SERVER_QUIC_STREAM_SHARE_PERCENT
 		quic_blocks = int(quic_share / quic.STREAM_STORE_STRIDE)
+		quic_blocks += needs.h3_connections * quic.STREAM_FLOOR_BLOCKS
 	}
 
 	plan.specs[SERVER_POOL_QUIC_STREAM] = {
@@ -197,6 +229,7 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 
 	if .HTTP3 in needs.protocols {
 		quic_rings = int(rest / 100 * SERVER_QUIC_RING_SHARE_PERCENT / i64(ring_bytes))
+		quic_rings += needs.h3_connections
 	}
 
 	plan.specs[SERVER_POOL_QUIC_RING] = {
@@ -335,7 +368,7 @@ server_h1_buffer_bytes :: proc(needs: Server_Memory_Shape) -> int {
 server_memory_connections :: proc(limit: i64, needs: Server_Memory_Shape) -> int {
 	assert(limit > 0)
 	assert(needs.workers > 0)
-	rest := max(limit - i64(needs.workers) * SERVER_WORKER_FIXED_BYTES, 0)
+	rest := server_memory_rest(limit, needs)
 	share := rest / 100 * SERVER_CONNECTION_SHARE_PERCENT
 	stride := i64(server_connection_stride(needs.protocols, needs.tls))
 
@@ -344,6 +377,9 @@ server_memory_connections :: proc(limit: i64, needs: Server_Memory_Shape) -> int
 
 server_memory_plan_enough :: proc(plan: Server_Memory_Plan, needs: Server_Memory_Shape) -> bool {
 	shares := needs.workers + 1
+	fixed := i64(needs.workers) * SERVER_WORKER_FIXED_BYTES + server_h3_floor_bytes(needs)
+
+	if plan.limit_bytes < fixed do return false
 
 	if needs.protocols & { .HTTP1, .HTTP2, .HTTP3 } != {} {
 		blocks := plan.specs[SERVER_POOL_REQUEST_BLOCK].count
@@ -355,11 +391,12 @@ server_memory_plan_enough :: proc(plan: Server_Memory_Plan, needs: Server_Memory
 
 	if .HTTP3 in needs.protocols {
 		h3 := plan.specs[SERVER_POOL_H3_REQUEST].count
-		streams := plan.specs[SERVER_POOL_QUIC_STREAM].count
+		floors := needs.h3_connections
+		streams := plan.specs[SERVER_POOL_QUIC_STREAM].count - floors * quic.STREAM_FLOOR_BLOCKS
 
 		if h3 / shares < SERVER_MIN_H3_PER_SHARE do return false
 		if streams / shares < SERVER_MIN_QUIC_STREAMS_PER_SHARE do return false
-		rings := plan.specs[SERVER_POOL_QUIC_RING].count
+		rings := plan.specs[SERVER_POOL_QUIC_RING].count - floors
 
 		if rings / shares < SERVER_MIN_QUIC_RINGS_PER_SHARE do return false
 	}
@@ -383,7 +420,7 @@ server_memory_plan_enough :: proc(plan: Server_Memory_Plan, needs: Server_Memory
 	}
 
 	connection := plan.specs[SERVER_POOL_CONNECTION]
-	rest := max(plan.limit_bytes - i64(needs.workers) * SERVER_WORKER_FIXED_BYTES, 0)
+	rest := server_memory_rest(plan.limit_bytes, needs)
 	share := rest / 100 * SERVER_CONNECTION_SHARE_PERCENT
 
 	if i64(connection.count) * i64(connection.stride) > share do return false

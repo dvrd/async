@@ -364,8 +364,12 @@ h3_listener_count :: proc(settings: H3_Server_Config, runtime: ^Runtime) -> int 
 }
 
 h3_default_listeners :: proc(runtime: ^Runtime) -> int {
+	return h3_listeners_for(rt.worker_count(runtime))
+}
+
+h3_listeners_for :: proc(workers: int) -> int {
 	when ODIN_OS == .Linux {
-		return min(rt.worker_count(runtime), H3_MAX_LISTENERS)
+		return min(workers, H3_MAX_LISTENERS)
 	} else {
 		return 1
 	}

@@ -6,6 +6,14 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed after it, so a consumer moving its pin from `v0.13.2` to the next release needs those.
 
+### A server plans each HTTP/3 connection's stream floor and ring group
+
+Every HTTP/3 connection takes five stream blocks (its receive floor) and one ring group at adoption and is refused without them, but the memory plan sized `quic.stream_block` and `quic.stream_ring` from 10% and 2% of `memory_limit` alone. A `Server` held about one HTTP/3 connection per 820 KB of limit (3,813 at the limit `server_memory_required` gave for 100,000 connections), whatever `http3.max_connections` said.
+
+- The plan now reserves both per connection: `quic.stream_block` and `quic.stream_ring` hold `http3.max_connections` (32 when zero) times the listener count more, 22,848 B a connection, and the shares are taken from what is left. `server_memory_required(shape)` grows by that much.
+- Root: `Server_Memory_Shape.h3_connections` (set by `server_memory_shape`), `server_h3_connections`, `server_h3_floor_bytes`, `server_memory_rest`, `h3_listeners_for`.
+- **Hosts check:** Saba and surf: nothing to change. A host that serves HTTP/3 with a `memory_limit` near `server_memory_required` needs 22,848 B more per HTTP/3 connection it allows.
+
 ### Shared HTTP types: every method, `http.Response` and `http.Received_Request` (`shared:async/http`)
 
 surf, Saba and auth/http each kept their own copies of the method, header, request and response types, and a server could receive a method that `http.Method` had no member for. `shared:async/http` now carries the types all of them share.
