@@ -3592,6 +3592,9 @@ H2_Server_Stream :: struct {
 	// Answered within a handler's call (h2_server_answer): the deadline is
 	// set at the request's next visit, on the clock read after the handlers.
 	deadline_pending:         bool,
+	// The stream went to the driver's reap list when the request closed
+	// (h2_server_close), so its release does not look for it there again.
+	remembered:               bool,
 	// The response's chunks and frames the engine held, and the DATA octets
 	// it had framed, at the last output pass: fewer held or more framed now
 	// means the response moved (response_idle_timeout).
@@ -4568,6 +4571,7 @@ h2_server_close :: proc(s: ^H2_Server, st: ^H2_Server_Stream, reset: bool) {
 	}
 
 	h2_driver_remember(d, st.handle)
+	st.remembered = true
 	d.idle_deadline = h2_driver_idle(d)
 }
 
@@ -4621,7 +4625,12 @@ h2_server_release :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 		s._high -= 1
 	}
 
-	h2_driver_remember(&s._driver, st.handle)
+	// A request closed before it was released was remembered then: its
+	// stream is on the reap list still, or reaped already.
+	if !st.remembered {
+		h2_driver_remember(&s._driver, st.handle)
+	}
+
 	h2_server_free_stream(s, st)
 }
 

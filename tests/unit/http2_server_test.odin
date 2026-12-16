@@ -3808,6 +3808,28 @@ h2_server_ready_keeps_the_deadline_entry :: proc(t: ^testing.T) {
 	testing.expect_value(t, s._ready_count, count)
 }
 
+// A request's stream goes to the reap list once, when the request closes:
+// its release does not search the list for it again, nor put it back once
+// the engine reaped it.
+@(test)
+h2_server_release_does_not_remember_a_closed_stream_again :: proc(t: ^testing.T) {
+	f: H2_Sched
+	f.answer[0] = -1
+	h2_sched_init(&f, 1)
+	defer h2_sched_destroy(&f)
+	s := f.s
+	d := &s._driver
+	st := h2_sched_stream(&f, 1)
+	h2_server_close(s, st, true)
+	testing.expect(t, st.remembered, "remembered at the close")
+	testing.expect_value(t, d.reap_count, 1)
+	testing.expect_value(t, d.reap[0], st.handle)
+
+	d.reap_count = 0
+	h2_server_release(s, st)
+	testing.expect_value(t, d.reap_count, 0)
+}
+
 // An extended CONNECT whose handler accepts the tunnel only after an output
 // pass measured its body's rate (body_min_rate) leaves no rate tick, rate
 // account or deadline heap entry behind:
