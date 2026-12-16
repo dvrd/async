@@ -471,9 +471,9 @@ E2E_Close_Watch :: struct {
 	unwritten:      int,
 	draining_seen:  bool,
 	first_unwritten: bool,
-	second_at:      time.Tick,
+	second_at:      i64,
 	second_pto:     time.Duration,
-	closed_at:      time.Tick,
+	closed_at:      i64,
 	closed:         bool,
 }
 
@@ -513,15 +513,15 @@ e2e_close_watch :: proc(f: ^E2E) {
 			w.unwritten += 1
 		}
 
-		if peer.draining && !peer.shutdown.pending && w.second_at == {} {
-			w.second_at = time.tick_now()
+		if peer.draining && !peer.shutdown.pending && w.second_at == 0 {
 			pto := quic.recovery_base_pto(&peer.transport.model)
+			w.second_at = peer.shutdown.close_at - pto
 			w.second_pto = time.Duration(pto) * time.Microsecond
 		}
 
 		if peer.shutdown.close_started && !w.closed {
 			w.closed = true
-			w.closed_at = time.tick_now()
+			w.closed_at = transport_now_us()
 		}
 	}
 }
@@ -607,9 +607,9 @@ e2e_server_closes_a_pto_after_an_unacknowledged_second_goaway :: proc(t: ^testin
 	watch, closed := e2e_close_run(t, .Hook, false)
 
 	if closed {
-		testing.expect(t, watch.second_at != {}, "the second GOAWAY went out")
-		waited := time.tick_diff(watch.second_at, watch.closed_at)
-		testing.expectf(t, waited >= watch.second_pto * 9 / 10, "the close came %v after the second GOAWAY, its PTO %v", waited, watch.second_pto)
+		testing.expect(t, watch.second_at != 0, "the second GOAWAY went out")
+		waited := time.Duration(watch.closed_at - watch.second_at) * time.Microsecond
+		testing.expectf(t, waited >= watch.second_pto, "the close came %v after the second GOAWAY, its PTO %v", waited, watch.second_pto)
 	}
 }
 

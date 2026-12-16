@@ -3704,7 +3704,7 @@ live_goaway_tick :: proc(s: ^Live, now: i64) -> bool {
 		return false
 	}
 
-	s.shutdown.close_at = now + transport_ms(quic.recovery_base_pto(&s.transport.model))
+	s.shutdown.close_at = transport_now_us() + quic.recovery_base_pto(&s.transport.model)
 
 	return true
 }
@@ -4215,7 +4215,7 @@ live_close_due :: proc(s: ^Live) -> bool {
 		   b.id == s.control.id &&
 		   b.sent >= b.n &&
 		   !b.fin &&
-		   transport_now() >= s.shutdown.close_at {
+		   transport_now_us() >= s.shutdown.close_at {
 			continue
 		}
 

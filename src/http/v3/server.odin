@@ -3835,7 +3835,7 @@ live_due :: proc(p: ^Live, now: i64) -> i64 {
 	}
 
 	if p.draining && !p.shutdown.close_started {
-		note(&earliest, transport_us(p.shutdown.close_at))
+		note(&earliest, p.shutdown.close_at)
 	}
 
 	if p.adopted &&
