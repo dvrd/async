@@ -1361,7 +1361,7 @@ acknowledgment_frontier_agrees_with_a_byte_model :: proc(t: ^testing.T) {
 
 				n = min(n, 1 + rand.int_max(1400))
 				offset := b.send_base + u64(off)
-				testing.expect(t, record_tx(c, {pn = next_pn, id = b.id, offset = offset, n = n}))
+				testing.expect(t, record_tx(c, {pn = next_pn, id = b.id, offset = offset, n = u16(n)}))
 				win_set(c, b, .Send, .Retry, offset, n, false)
 				b.sent = max(b.sent, off + n)
 

@@ -223,10 +223,11 @@ next_readable :: proc(c: ^Connection, after: Maybe(u64)) -> (u64, bool) {
 	return best, found
 }
 
+// One frame of a packet sent: a STREAM frame's n bytes of stream id from
+// offset, or one of the flags'. n fits 16 bits, as a frame fits a datagram.
 Tx_Packet :: struct {
 	pn, id, offset:                 u64,
-	n:                              int,
-	credit_value:                   u64,
+	n:                              u16,
 	// The flags last, together, so that none pads the entry to the next word.
 	active:                         bool,
 	fin, reset, credit, done, stop: bool,
@@ -532,7 +533,7 @@ mark_retry :: proc(c: ^Connection, t: Tx_Packet) {
 			return
 		}
 
-		win_retry(c, b, retained_range(b, t.offset, t.n))
+		win_retry(c, b, retained_range(b, t.offset, int(t.n)))
 		if t.fin && !b.fin_acked {
 			b.fin_retry = true
 		}
@@ -698,7 +699,7 @@ acknowledge_entry :: proc(c: ^Connection, t: ^Tx_Packet) {
 	}
 
 	if b != nil && !t.credit && !t.stop && !t.max_data && t.max_streams == {} {
-		lo, n := retained_range(b, t.offset, t.n)
+		lo, n := retained_range(b, t.offset, int(t.n))
 		fresh := send_ack(c, b, lo, n)
 
 		if t.fin {
@@ -914,6 +915,8 @@ TX_FRAMES :: CONNECTION_PACKETS * PACKET_STREAM_FRAMES
 TX_ORDER :: 2 * TX_FRAMES
 
 #assert(TX_FRAMES <= 1 << 16)
+#assert(K_MAX_DATAGRAM < 1 << 16)
+#assert(size_of(Tx_Packet) == 40)
 
 // The journal's entries that may be in use.
 journal :: proc(c: ^Connection) -> []Tx_Packet {
@@ -1054,7 +1057,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 				return amount, e, true
 			}
 
-			if !record_tx(c, { pn = pn, id = b.id, credit = true, credit_value = b.recv_credit }) {
+			if !record_tx(c, { pn = pn, id = b.id, credit = true }) {
 				fail(c, "retention journal full", 0x1)
 				return 0, .Failed, true
 			}
@@ -1202,7 +1205,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 					pn = pn,
 					id = sent.id,
 					offset = sent.send_base + u64(f.off),
-					n = f.n,
+					n = u16(f.n),
 					fin = f.fin,
 					reset = f.reset,
 				},

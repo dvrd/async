@@ -1123,7 +1123,7 @@ ack_work_fixture :: proc(t: ^testing.T, c: ^Connection) {
 				pn     = pn,
 				id     = b.id,
 				offset = u64(j * chunk),
-				n      = chunk,
+				n      = u16(chunk),
 				fin    = j == PACKET_STREAM_FRAMES - 1,
 			}
 			testing.expect(t, record_tx(c, frame))
