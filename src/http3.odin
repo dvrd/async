@@ -395,6 +395,8 @@ H3_Server :: struct {
 	// (record_blocks): spares over allocator, H3_RECORD_SPARES kept.
 	_blocks:     budget.Block_Pool,
 	_records:    [dynamic]^H3_Record,
+	// The record whose handler runs now (h3_record_run), nil between runs.
+	_handling:   ^H3_Record,
 	// Handlers started and not finished, by the capsule's connection number
 	// (max_request_streams); allocated at the first record.
 	_handlers:   map[u64]int,
@@ -2010,6 +2012,14 @@ h3_record_get :: proc(l: ^H3_Server, id: H3_Stream_Id) -> (^H3_Record, Error) {
 		return nil, .Wrong_Task
 	}
 
+	// The record whose handler runs is live: a handler answering its own
+	// request (response_send, the common case) finds it without a scan.
+	if running := l._handling; running != nil {
+		if rawptr(running) == id._state && running.generation == id._generation {
+			return running, {}
+		}
+	}
+
 	if id._state != nil {
 		for rec in l._records {
 			if rawptr(rec) == id._state && rec.generation == id._generation {
@@ -2328,6 +2338,10 @@ h3_record_closed :: proc(rec: ^H3_Record, reset: bool) {
 }
 
 h3_record_free :: proc(l: ^H3_Server, rec: ^H3_Record) {
+	if l._handling == rec {
+		l._handling = nil
+	}
+
 	for entry, i in l._records {
 		if entry == rec {
 			ordered_remove(&l._records, i)
@@ -2527,7 +2541,9 @@ h3_response_fields :: proc(
 // Calls the record's handler, up to H3_HANDLER_YIELDS times while it yields.
 h3_record_run :: proc(l: ^H3_Server, rec: ^H3_Record) {
 	for call in 0 ..< H3_HANDLER_YIELDS {
+		l._handling = rec
 		result := l._handler(l, &rec.request, l._user)
+		l._handling = nil
 
 		if result == .Done {
 			rec.handler_done = true

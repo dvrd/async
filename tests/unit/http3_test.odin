@@ -1567,3 +1567,75 @@ h3_handlers_are_bounded_across_closed_connections :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_on_request(&l, third, &response), http3.Response_Status.Pending)
 	testing.expect(t, third.user_data != nil, "the request started once a handler finished")
 }
+
+H3_Lookup_Probe :: struct {
+	other:   H3_Stream_Id,
+	stale:   H3_Stream_Id,
+	own:     ^H3_Record,
+	found:   ^H3_Record,
+	missing: Error,
+	running: ^H3_Record,
+}
+
+// A handler that looks up its own record, another live one and a freed one.
+h3_lookup_handler :: proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result {
+	p := cast(^H3_Lookup_Probe)user
+	if p.other == {} {
+		return .Waiting
+	}
+	p.running = l._handling
+	p.own, _ = h3_record_get(l, request.id)
+	p.found, _ = h3_record_get(l, p.other)
+	_, p.missing = h3_record_get(l, p.stale)
+	return .Waiting
+}
+
+// A handler's own record is found without a scan of the listener's records
+// (H3_Server._handling), and only while its handler runs; a record that is
+// not running is found by the scan, a freed one is not found, and a running
+// record that is freed is no longer the running one.
+@(test)
+h3_record_get_finds_the_running_record :: proc(t: ^testing.T) {
+	run_on_task(t, proc(p: ^Wait_Probe) {
+		t := p.t
+		probe := new(H3_Lookup_Probe)
+		defer free(probe)
+		l := new(H3_Server)
+		defer free(l)
+		h3_bare_listener(l, p, probe, h3_lookup_handler)
+		defer h3_bare_listener_free(l)
+
+		open :: proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record {
+			response: http3.Server_Response
+			_ = h3_on_request(l, r, &response)
+			return cast(^H3_Record)r.user_data
+		}
+		base := http3.Server_Request {
+			method    = "GET",
+			target    = "/x",
+			authority = "synthetic.invalid",
+			scheme    = "https",
+		}
+		r1, r2, r3 := base, base, base
+		a, b, gone := open(l, &r1), open(l, &r2), open(l, &r3)
+		if !testing.expect(t, a != nil && b != nil && gone != nil, "three records") {
+			return
+		}
+		probe.stale = gone.request.id
+		h3_record_free(l, gone)
+		testing.expect(t, l._handling == nil, "no handler runs")
+
+		probe.other = b.request.id
+		a.dirty = true
+		testing.expect(t, h3_run_changed(l), "a's handler ran")
+		testing.expect(t, probe.running == a, "a was the running record")
+		testing.expect(t, probe.own == a, "a found itself")
+		testing.expect(t, probe.found == b, "b found by the scan")
+		testing.expect(t, probe.missing != nil, "a freed record is not found")
+		testing.expect(t, l._handling == nil, "nothing runs after the handler")
+
+		l._handling = a
+		h3_record_free(l, a)
+		testing.expect(t, l._handling == nil, "a freed record is not the running one")
+	})
+}
