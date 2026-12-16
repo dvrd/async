@@ -1345,8 +1345,10 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	// Left unset: only fields[:count] and block[:bn] are read, and setting
 	// the rest to zero cost about 9.5 KB of memset a response.
 	fields: [RESPONSE_FIELDS + 1]Field = ---
-	status: [3]u8
-	fields[0] = { ":status", fmt.bprintf(status[:], "%d", slot.response.status), false }
+	// Three digits: the status is within 200..599 (checked above).
+	code := slot.response.status
+	status := [3]u8{ '0' + u8(code / 100), '0' + u8(code / 10 % 10), '0' + u8(code % 10) }
+	fields[0] = { ":status", string(status[:]), false }
 	copy(fields[1:], slot.response.headers)
 	count := len(slot.response.headers) + 1
 	// An origin server with a clock MUST send Date in a final response (RFC
