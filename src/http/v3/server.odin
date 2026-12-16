@@ -3084,9 +3084,13 @@ live_slot_open :: proc(slot: ^In_Stream) -> bool {
 	return slot.used && slot.id & 3 == 0 && !slot.released
 }
 
-// Consecutive ids of one kind take consecutive entries.
+// Ids are scattered over the table (Fibonacci hashing: the high half of the
+// id times 2^64 over the golden ratio). A peer's open streams are runs of
+// consecutive ids; were they placed side by side, the table would hold one
+// long run of entries, and each removal (live_slot_unindex) would walk the
+// rest of it. Scattered at most half full, a run of entries is short.
 live_slot_hash :: proc(id: u64) -> int {
-	return int(((id >> 2) + (id & 3) * (LIVE_SLOT_INDEX / 4)) % LIVE_SLOT_INDEX)
+	return int(((id * 0x9e3779b97f4a7c15) >> 32) % LIVE_SLOT_INDEX)
 }
 
 live_slot_find :: proc(state: ^Live, id: u64) -> ^In_Stream {

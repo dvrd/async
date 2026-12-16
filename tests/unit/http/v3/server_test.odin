@@ -1927,3 +1927,43 @@ h3_request_storage_is_wiped_when_given_back :: proc(t: ^testing.T) {
 	testing.expect(t, check.given > LIVE_SLOT_PAGE, "storage was given back")
 	testing.expectf(t, check.unwiped == 0, "%d of %d blocks went back holding octets", check.unwiped, check.given)
 }
+
+// The stream-to-slot index keeps its runs of entries short for the streams a
+// peer holds open, consecutive ids of each kind (live_slot_hash scatters
+// them): a removal walks one run (live_slot_unindex), and lookups stay
+// within it.
+@(test)
+h3_live_slot_index_runs_are_short_for_consecutive_ids :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	defer live_slots_free(s)
+
+	for base in ([]u64{0, 4 * 1000, 4 * 100_000}) {
+		for i in 0 ..< u64(MAX_REQUEST_STREAMS) {
+			testing.expect(t, live_in_stream(s, base + 4 * i) != nil)
+		}
+		for i in 0 ..< u64(PEER_UNI_STREAMS) {
+			testing.expect(t, live_in_stream(s, 2 + 4 * i) != nil)
+		}
+
+		longest, run := 0, 0
+		// Twice round, so a run across the end of the table counts whole.
+		for i in 0 ..< 2 * LIVE_SLOT_INDEX {
+			if s.slot_index[i % LIVE_SLOT_INDEX].slot == 0 {
+				run = 0
+				continue
+			}
+			run += 1
+			longest = max(longest, run)
+		}
+		testing.expectf(t, longest <= 16, "base %d: a run of %d entries", base, longest)
+
+		for i in 0 ..< LIVE_STREAMS {
+			slot := live_slot_at(s, i) or_continue
+			if slot.used {
+				live_slot_free(s, slot)
+				live_slot_clear(s, slot)
+			}
+		}
+	}
+}
