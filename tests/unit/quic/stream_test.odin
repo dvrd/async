@@ -2110,3 +2110,52 @@ ack_ecn_counts_of_a_lower_frame_are_kept :: proc(t: ^testing.T) {
 	testing.expect(t, parsed.ack_ecn)
 	testing.expect_value(t, parsed.ecn_counts, ECN_Counts{ect0 = 4, ce = 1})
 }
+
+// The send path's walk of the stream records from a start slot (used_step)
+// visits the used slots in round-robin order, each once, as the walk of
+// every slot did, for random sets of used records and starts, the empty and
+// the full set among them.
+@(test)
+used_step_walks_the_used_records_in_round_robin_order :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	state := rand.create(20261216)
+	context.random_generator = rand.default_random_generator(&state)
+	n := len(c.bufs)
+
+	for round in 0 ..< 400 {
+		c.used_mask = {}
+		density := rand.int_max(5)
+
+		for i in 0 ..< n {
+			used := round == 1 || round > 1 && rand.int_max(4) < density
+			c.bufs[i].used = used
+			used_mark(c, i, used)
+		}
+
+		start := rand.int_max(n)
+		at := rand.int_max(n)
+		expected: [CONNECTION_STREAMS]int
+		count := 0
+
+		for k in at ..< n {
+			if c.bufs[(start + k) % n].used {
+				expected[count] = k
+				count += 1
+			}
+		}
+
+		walked := 0
+
+		for k := used_step(c, start, at); k < n; k = used_step(c, start, k + 1) {
+			if walked == count || expected[walked] != k {
+				testing.expectf(t, false, "round %d: step %d is k %d", round, walked, k)
+				return
+			}
+
+			walked += 1
+		}
+
+		testing.expect_value(t, walked, count)
+	}
+}

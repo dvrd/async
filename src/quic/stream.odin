@@ -972,7 +972,9 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 	// Round-robin: the scan starts at the slot after the last one served, so
 	// a stream with a long send queue in a low slot does not starve the
 	// streams after it (RFC 9000 section 2.3 leaves the order to the sender).
-	for k in 0 ..< len(c.bufs) {
+	for k := used_step(c, c.send_next, 0);
+	    k < len(c.bufs);
+	    k = used_step(c, c.send_next, k + 1) {
 		i := (c.send_next + k) % len(c.bufs)
 		b := &c.bufs[i]
 
@@ -1136,7 +1138,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 		if !reset && !full {
 			free := journal_free(c)
 
-			for step in 1 ..< len(c.bufs) {
+			for step := used_step(c, i, 1); step < len(c.bufs); step = used_step(c, i, step + 1) {
 				j := (i + step) % len(c.bufs)
 				other := &c.bufs[j]
 
@@ -1242,6 +1244,59 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 	}
 
 	return 0, .None, false
+}
+
+USED_WORDS :: (CONNECTION_STREAMS + 63) / 64
+
+used_mark :: proc(c: ^Connection, slot: int, used: bool) {
+	assert(slot >= 0 && slot < len(c.bufs))
+	bit := u64(1) << uint(slot % 64)
+
+	if used {
+		c.used_mask[slot / 64] |= bit
+	} else {
+		c.used_mask[slot / 64] &~= bit
+	}
+}
+
+// The first used slot of bufs from slot on, or len(c.bufs).
+used_from :: proc(c: ^Connection, slot: int) -> int {
+	for w := slot / 64; w < len(c.used_mask); w += 1 {
+		bits := c.used_mask[w]
+
+		if w == slot / 64 {
+			bits &= ~u64(0) << uint(slot % 64)
+		}
+
+		if bits != 0 {
+			return w * 64 + int(intrinsics.count_trailing_zeros(bits))
+		}
+	}
+
+	return len(c.bufs)
+}
+
+// The first k from k on, below len(c.bufs), whose slot (start + k) modulo
+// len(c.bufs) holds a used record, or len(c.bufs): the round-robin walk of
+// the slots from start, which visits only the used ones. At most two passes
+// of the mask's words.
+used_step :: proc(c: ^Connection, start, k: int) -> int {
+	n := len(c.bufs)
+	k := k
+
+	for k < n {
+		slot := (start + k) % n
+		next := used_from(c, slot)
+
+		if next < n {
+			return min(k + next - slot, n)
+		}
+
+		// Nothing used from slot to the end: on from slot 0.
+		k += n - slot
+	}
+
+	return n
 }
 
 // The smallest piece of a stream's data that joins a packet another stream

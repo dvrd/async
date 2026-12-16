@@ -309,6 +309,9 @@ Connection :: struct {
 	// slots themselves (used_records), with each one's place among them.
 	buf_index:                                   Id_Index,
 	used_slots:                                  [CONNECTION_STREAMS]u8,
+	// A bit per slot of bufs whose record is used, so that the send path
+	// walks the streams there are rather than every slot (used_step).
+	used_mask:                                   [USED_WORDS]u64,
 	used_at:                                     [CONNECTION_STREAMS]u8,
 	used_count:                                  int,
 	// The records whose state changed in a way that may let reap release them
@@ -932,6 +935,7 @@ cancel :: proc(c: ^Connection) {
 
 	id_index_clear(&c.buf_index)
 	c.used_count = 0
+	c.used_mask = {}
 	c.reap_count = 0
 	c.reap_listed = {}
 	pool_reset(c)
@@ -1895,6 +1899,7 @@ release_record :: proc(c: ^Connection, buf: ^Buf) {
 		c.used_slots[at] = last
 		c.used_at[last] = at
 		c.used_count -= 1
+		used_mark(c, int(slot), false)
 	}
 
 	buf^ = {}
@@ -1920,6 +1925,7 @@ new_record :: proc(c: ^Connection, id: u64) -> ^Buf {
 			c.used_at[i] = u8(c.used_count)
 			c.used_slots[c.used_count] = u8(i)
 			c.used_count += 1
+			used_mark(c, i, true)
 			return &buf
 		}
 	}
