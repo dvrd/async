@@ -305,6 +305,35 @@ response_carries_status_fields_and_body :: proc(t: ^testing.T) {
 }
 
 @(test)
+received_request_carries_method_target_fields_and_body :: proc(t: ^testing.T) {
+	headers := []Header{{"host", "example.invalid"}}
+	trailers := []Header{{"x-checksum", "abc"}}
+	body := []u8{'x'}
+	request := Received_Request {
+		method      = .Other,
+		method_text = "PROPFIND",
+		path        = "/dav",
+		query       = "depth=1",
+		authority   = "example.invalid",
+		headers     = headers,
+		trailers    = trailers,
+		body        = body,
+	}
+
+	testing.expect_value(t, request.method, Method.Other)
+	testing.expect_value(t, request.method_text, "PROPFIND")
+	testing.expect_value(t, request.path, "/dav")
+	testing.expect_value(t, request.query, "depth=1")
+	testing.expect_value(t, request.authority, "example.invalid")
+	testing.expect(t, raw_data(request.headers) == raw_data(headers) && len(request.headers) == 1)
+	testing.expect(t, raw_data(request.trailers) == raw_data(trailers) && len(request.trailers) == 1)
+	testing.expect(t, raw_data(request.body) == raw_data(body) && len(request.body) == 1)
+
+	empty := Received_Request{}
+	testing.expect(t, empty.method_text == "" && empty.headers == nil && empty.body == nil)
+}
+
+@(test)
 response_body_allowed_keys_on_exact_head :: proc(t: ^testing.T) {
 	testing.expect(t, !response_body_allowed(200, "HEAD"))
 	for method in ([]string{"head", "Head", "GET", "get", "PURGE", ""}) {

@@ -245,6 +245,62 @@ server_request_accessors_read_each_protocol :: proc(t: ^testing.T) {
 }
 
 @(test)
+request_received_views_a_whole_request :: proc(t: ^testing.T) {
+	none := request_received(nil, []u8{1})
+	testing.expect(t, none.method_text == "" && none.path == "" && none.body == nil, "no request")
+
+	body := []u8{'h', 'i'}
+	h1 := H1_Request {
+		method    = "PROPFIND",
+		path      = "/dav/a?depth=1&x=?",
+		authority = "example.invalid",
+		headers   = {{"Depth", "1"}},
+	}
+	record := Server_Request {
+		_via = Server_H1{nil, &h1},
+	}
+	received := request_received(&record, body)
+	testing.expect_value(t, received.method, HTTP_Method.Other)
+	testing.expect_value(t, received.method_text, "PROPFIND")
+	testing.expect_value(t, received.path, "/dav/a")
+	testing.expect_value(t, received.query, "depth=1&x=?")
+	testing.expect_value(t, received.authority, "example.invalid")
+	testing.expect(t, raw_data(received.headers) == raw_data(h1.headers) && len(received.headers) == 1)
+	testing.expect(t, received.trailers == nil, "HTTP/1.1 has no trailers")
+	testing.expect(t, raw_data(received.body) == raw_data(body) && len(received.body) == 2)
+
+	h2 := H2_Request {
+		method    = "POST",
+		path      = "/submit",
+		authority = "example.invalid",
+		trailers  = {{"x-sum", "1"}},
+	}
+	record = {
+		_via = Server_H2{nil, &h2},
+	}
+	received = request_received(&record, nil)
+	testing.expect_value(t, received.method, HTTP_Method.POST)
+	testing.expect_value(t, received.method_text, "POST")
+	testing.expect_value(t, received.path, "/submit")
+	testing.expect_value(t, received.query, "")
+	testing.expect(t, raw_data(received.trailers) == raw_data(h2.trailers) && len(received.trailers) == 1)
+	testing.expect(t, received.body == nil, "no body")
+
+	h3 := H3_Request {
+		method = "get",
+		path   = "/?",
+	}
+	record = {
+		_via = Server_H3{nil, &h3},
+	}
+	received = request_received(&record, nil)
+	testing.expect_value(t, received.method, HTTP_Method.Other)
+	testing.expect_value(t, received.method_text, "get")
+	testing.expect_value(t, received.path, "/")
+	testing.expect_value(t, received.query, "")
+}
+
+@(test)
 server_response_deadline_outside_http2 :: proc(t: ^testing.T) {
 	testing.expect_value(t, response_deadline(nil, {}), Error(.Not_Initialized))
 	h1: H1_Request

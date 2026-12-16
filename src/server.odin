@@ -2,6 +2,7 @@ package async
 
 import "core:mem"
 import "core:net"
+import "core:strings"
 import "core:sync"
 import "core:sys/posix"
 import "core:time"
@@ -710,6 +711,33 @@ request_path :: proc(r: ^Server_Request) -> string {
 	}
 
 	return ""
+}
+
+request_received :: proc(r: ^Server_Request, body: []u8) -> HTTP_Received_Request {
+	if r == nil {
+		return {}
+	}
+
+	text := request_method(r)
+	method, parsed := http_api.method_parse(text)
+	assert(parsed == nil)
+	path := request_path(r)
+	query := ""
+
+	if separator := strings.index_byte(path, '?'); separator >= 0 {
+		path, query = path[:separator], path[separator + 1:]
+	}
+
+	return {
+		method = method,
+		method_text = text,
+		path = path,
+		query = query,
+		authority = request_authority(r),
+		headers = server_request_headers(r),
+		trailers = request_trailers(r),
+		body = body,
+	}
 }
 
 request_upgrade :: proc(r: ^Server_Request) -> string {

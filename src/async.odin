@@ -229,6 +229,7 @@ owned_valid :: owned_api.valid
 
 HTTP_Request :: http_api.Request
 HTTP_Response :: http_api.Response
+HTTP_Received_Request :: http_api.Received_Request
 HTTP_Header :: http_api.Header
 HTTP_Method :: http_api.Method
 HTTP_URL :: http_api.URL

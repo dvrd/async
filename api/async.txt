@@ -2677,6 +2677,16 @@ internal	HTTP_Rate_Account.debt	field	time.Duration
 internal	HTTP_Rate_Account.charged	field	time.Duration
 internal	HTTP_Rate_Account.last	field	i64
 internal	HTTP_Rate_Account.waiting	field	bool
+internal	HTTP_Received_Request	alias	http_api.Received_Request
+internal	HTTP_Received_Request	target	struct
+internal	HTTP_Received_Request.method	field	Method
+internal	HTTP_Received_Request.method_text	field	string
+internal	HTTP_Received_Request.path	field	string
+internal	HTTP_Received_Request.query	field	string
+internal	HTTP_Received_Request.authority	field	string
+internal	HTTP_Received_Request.headers	field	[]Header
+internal	HTTP_Received_Request.trailers	field	[]Header
+internal	HTTP_Received_Request.body	field	[]u8
 internal	HTTP_Response	alias	http_api.Response
 internal	HTTP_Response	target	struct
 internal	HTTP_Response.status	field	HTTP_Status
@@ -4309,6 +4319,7 @@ internal	register	alias	rt.register
 internal	register	target	proc(r: ^Runtime, task: ^Task) -> Error
 internal	register_group	alias	rt.register_group
 internal	register_group	target	proc(r: ^Runtime, tasks: []^Task) -> Error
+internal	request_received	proc	proc(r: ^Server_Request, body: []u8) -> HTTP_Received_Request
 internal	request_storage_allocator	proc	proc(r: ^Server_Request) -> mem.Allocator
 internal	reserve	alias	rt.reserve
 internal	reserve	target	proc(r: ^Runtime, requested: Capacity) -> Error

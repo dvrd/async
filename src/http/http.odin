@@ -602,6 +602,17 @@ Response :: struct {
 	body:     []u8,
 }
 
+Received_Request :: struct {
+	method:      Method,
+	method_text: string,
+	path:        string,
+	query:       string,
+	authority:   string,
+	headers:     []Header,
+	trailers:    []Header,
+	body:        []u8,
+}
+
 Error :: union #shared_nil {
 	HTTP_Error,
 	mem.Allocator_Error,
