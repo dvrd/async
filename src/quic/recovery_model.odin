@@ -18,6 +18,8 @@ K_INITIAL_WINDOW_PACKETS :: 10
 K_MINIMUM_WINDOW_PACKETS :: 2
 K_INITIAL_WINDOW_BYTE_CAP :: 14720
 K_MAX_PACKETS_PER_SPACE :: 64
+// Recovery.packet_active holds a space's entries in one u64.
+#assert(K_MAX_PACKETS_PER_SPACE <= 64)
 #assert(K_MAX_PACKETS_PER_SPACE <= 1 << 8)
 #assert(3 * K_MAX_PACKETS_PER_SPACE < 1 << 8)
 K_MAX_STREAMS :: CONNECTION_STREAMS
@@ -148,6 +150,8 @@ Recovery :: struct {
 	streams:                  []Recovery_Stream,
 	stream_index:             Id_Index,
 	stream_active:            [STREAM_ACTIVE_WORDS]u64,
+	// A bit for each active packet entry of each space (free_packet).
+	packet_active:            [3]u64,
 	spaces:                   [3]Recovery_Space_State,
 	latest_rtt:               i64,
 	smoothed_rtt:             i64,
@@ -348,6 +352,7 @@ recovery_init :: proc(
 	m.packets[2] = application_packets
 	m.streams = streams
 	m.stream_active = {}
+	m.packet_active = {}
 	id_index_clear(&m.stream_index)
 	return .None
 }

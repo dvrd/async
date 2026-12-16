@@ -282,6 +282,7 @@ retire_held :: proc(m: ^Recovery, space, index: int) -> Recovery_Packet {
 
 	p^ = {}
 	p.stream_slot = -1
+	m.packet_active[space] &~= u64(1) << uint(index)
 	return copy
 }
 
@@ -1344,6 +1345,8 @@ release_all :: proc(m: ^Recovery) {
 			p = {}
 			p.stream_slot = -1
 		}
+
+		m.packet_active[space] = 0
 
 		m.order_n[space] = 0
 

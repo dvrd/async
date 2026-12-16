@@ -270,6 +270,8 @@ Connection :: struct {
 	aead_sealed_phase:                           u8,
 	aead_failed:                                 u64,
 	tx:                                          [TX_FRAMES]Tx_Packet,
+	// A bit for each active entry of tx (record_tx, journal_drop).
+	tx_active:                                   [TX_FRAMES / 64]u64,
 	tx_end, tx_used:                             int,
 	tx_order_pn:                                 [TX_ORDER]u64,
 	tx_order_slot:                               [TX_ORDER]u16,
@@ -3565,6 +3567,7 @@ reset_terminal :: proc(c: ^Connection) {
 	crypto.zero_explicit(&c.migration, size_of(c.migration))
 	crypto.zero_explicit(&c.crypto_mem, size_of(c.crypto_mem))
 	crypto.zero_explicit(&c.tx, size_of(c.tx))
+	c.tx_active = {}
 	c.tx_end = 0
 	c.tx_used = 0
 	c.tx_order_lo = 0

@@ -1947,3 +1947,50 @@ used_step_walks_the_used_records_in_round_robin_order :: proc(t: ^testing.T) {
 		testing.expect_value(t, walked, count)
 	}
 }
+
+// The journal's bits (tx_active) follow its entries through random records
+// and drops, and record_tx takes the lowest free entry, as a scan of the
+// entries finds it.
+@(test)
+journal_bits_follow_the_entries :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	seed := u64(0x9e3779b97f4a7c15)
+	pn := u64(0)
+
+	for step in 0 ..< 5_000 {
+		seed = seed * 6364136223846793005 + 1442695040888963407
+		roll := seed >> 33
+
+		if roll % 3 != 0 && c.tx_used < len(c.tx) {
+			expected := -1
+			for e, i in c.tx {
+				if !e.active {
+					expected = i
+					break
+				}
+			}
+			testing.expect(t, record_tx(c, {pn = pn}))
+			if !testing.expectf(t, c.tx[expected].active && c.tx[expected].pn == pn, "step %d: not entry %d", step, expected) {
+				return
+			}
+			pn += 1
+		} else if c.tx_used > 0 {
+			at := int(roll / 3) % len(c.tx)
+			for !c.tx[at].active {
+				at = (at + 1) % len(c.tx)
+			}
+			journal_drop(c, &c.tx[at])
+		}
+
+		for e, i in c.tx {
+			bit := c.tx_active[i / 64] & (u64(1) << uint(i % 64)) != 0
+			if !testing.expectf(t, bit == e.active, "step %d: entry %d", step, i) {
+				return
+			}
+		}
+	}
+
+	journal_clear(c)
+	testing.expect(t, c.tx_active == {}, "a bit left by journal_clear")
+}

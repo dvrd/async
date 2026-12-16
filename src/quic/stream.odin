@@ -785,15 +785,25 @@ record_tx :: proc(c: ^Connection, t: Tx_Packet) -> bool {
 		return false
 	}
 
-	for &slot, i in c.tx {
-		if !slot.active {
-			slot = t
-			slot.active = true
-			c.tx_used += 1
-			c.tx_end = max(c.tx_end, i + 1)
-			journal_order_add(c, i)
-			return true
+	// The lowest free entry, by the journal's bits (tx_active) rather than a
+	// look at each entry, as nginx takes a frame from a free list.
+	for w in 0 ..< len(c.tx_active) {
+		free := ~c.tx_active[w]
+
+		if free == 0 {
+			continue
 		}
+
+		i := w * 64 + int(intrinsics.count_trailing_zeros(free))
+		slot := &c.tx[i]
+		assert(!slot.active)
+		slot^ = t
+		slot.active = true
+		c.tx_active[w] |= u64(1) << uint(i % 64)
+		c.tx_used += 1
+		c.tx_end = max(c.tx_end, i + 1)
+		journal_order_add(c, i)
+		return true
 	}
 
 	unreachable()
@@ -805,6 +815,8 @@ TX_FRAMES :: CONNECTION_PACKETS * JOURNAL_PACKET_FRAMES
 TX_ORDER :: 2 * TX_FRAMES
 
 #assert(TX_FRAMES <= 1 << 16)
+// Connection.tx_active holds a bit an entry.
+#assert(TX_FRAMES % 64 == 0)
 #assert(PACKET_STREAM_FRAMES >= JOURNAL_PACKET_FRAMES)
 #assert(K_MAX_DATAGRAM < 1 << 16)
 #assert(size_of(Tx_Packet) == 40)
@@ -816,6 +828,9 @@ journal :: proc(c: ^Connection) -> []Tx_Packet {
 journal_drop :: proc(c: ^Connection, t: ^Tx_Packet) {
 	assert(t.active)
 	t.active = false
+	i := intrinsics.ptr_sub(t, &c.tx[0])
+	assert(i >= 0 && i < len(c.tx))
+	c.tx_active[i / 64] &~= u64(1) << uint(i % 64)
 	c.tx_used -= 1
 }
 
@@ -839,6 +854,7 @@ journal_clear :: proc(c: ^Connection) {
 		t = {}
 	}
 
+	c.tx_active = {}
 	c.tx_end = 0
 	c.tx_used = 0
 	c.tx_order_lo = 0

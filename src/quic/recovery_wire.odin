@@ -1,5 +1,7 @@
 package quic
 
+import "base:intrinsics"
+
 import "core:bytes"
 import "core:mem"
 
@@ -58,14 +60,23 @@ ack_eliciting_emit :: proc(req: Recovery_Emit) -> bool {
 		req.handshake_confirmed
 }
 
+// The lowest free packet entry of space, by its bits (packet_active), not by
+// a look at each entry.
 free_packet :: proc(m: ^Recovery, space: int) -> int {
-	for p, i in m.packets[space] {
-		if !p.active {
-			return i
-		}
+	free := ~m.packet_active[space]
+
+	if free == 0 {
+		return -1
 	}
 
-	return -1
+	i := int(intrinsics.count_trailing_zeros(free))
+
+	if i >= len(m.packets[space]) {
+		return -1
+	}
+
+	assert(!m.packets[space][i].active, "a packet entry active without its bit")
+	return i
 }
 
 storage_alias :: proc(m: ^Recovery, data: []u8) -> bool {
@@ -484,6 +495,7 @@ recovery_emit :: proc(
 		p := &m.packets[int(req.space)][packet_index]
 		p^ = {}
 		p.active = true
+		m.packet_active[int(req.space)] |= u64(1) << uint(packet_index)
         p.path_epoch=m.path_epoch;p.path=m.path
 		p.number = sp.next_send
 		p.sent_at = now
