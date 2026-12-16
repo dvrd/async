@@ -3161,6 +3161,7 @@ internal	TLS_Record_Source.ungauged	field	int
 internal	TLS_Record_Source.wait_since	field	i64
 internal	TLS_Record_Source.wait_begun	field	proc(user: rawptr, begins: bool)
 internal	TLS_Record_Source.wait_admit	field	proc(user: rawptr) -> bool
+internal	TLS_Record_Source.admitted	field	bool
 internal	TLS_Record_Source.wait_begun_user	field	rawptr
 internal	TLS_Record_Source.established	field	bool
 internal	TLS_Record_Source.settles	field	bool
@@ -3815,6 +3816,7 @@ internal	h2_driver_grow	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_idle	proc	proc(d: ^H2_Driver) -> Deadline
 internal	h2_driver_ingress_give	proc	proc(d: ^H2_Driver)
 internal	h2_driver_ingress_take	proc	proc(d: ^H2_Driver) -> bool
+internal	h2_driver_ingress_take_user	proc	proc(user: rawptr) -> bool
 internal	h2_driver_ingress_wait	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_init	proc	proc(d: ^H2_Driver, task: ^Task, stream: ^Stream, config: H2_Driver_Config, hooks: H2_Driver_Hooks) -> Error
 internal	h2_driver_lost	proc	proc(d: ^H2_Driver, error: Error)
@@ -3877,6 +3879,7 @@ internal	h2_fields_error	proc	proc(mapped: http.Error) -> Error
 internal	h2_grow	proc	proc(slice: ^[]$T, n: int, allocator: mem.Allocator) -> bool
 internal	h2_headers_clone	proc	proc(headers: []http.Header, allocator: mem.Allocator) -> ([]http.Header, []u8, bool)
 internal	h2_headers_free	proc	proc(headers: ^[]http.Header, storage: ^[]u8, allocator: mem.Allocator)
+internal	h2_ingress_wait_rounds	proc	proc(records: TLS_Records, take: proc(user: rawptr) -> bool, user: rawptr) -> (waits: bool, ok: bool)
 internal	h2_input_bytes	proc	proc(d: ^H2_Driver, input: ^H2_Input) -> int
 internal	h2_input_discard	proc	proc(d: ^H2_Driver, input: ^H2_Input)
 internal	h2_input_push	proc	proc(input: ^H2_Input, value: http2.Data_Event)

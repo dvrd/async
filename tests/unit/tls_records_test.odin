@@ -355,3 +355,39 @@ tls_record_unit_goes_to_the_waiter_before_a_newcomer :: proc(t: ^testing.T) {
 	tls_record_source_end(&waiter)
 	tls_record_source_end(&newcomer)
 }
+
+// A connection is asked whether it may wait (TLS_Record_Source.wait_admit)
+// once a wait, however many rounds of wait and take it takes: a round that
+// found the unit and then missed it waits again unasked.
+@(test)
+tls_record_wait_admits_once_a_wait :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	gauge: Load_Gauge
+	pool: TLS_Record_Pool
+	region := tls_records_test_pool(t, &pool, &gauge, TLS_UNIT_RECORDS, 1)
+	defer pool_region_free(region)
+	defer tls_record_pool_destroy(&pool)
+	saved := rt._worker_number
+	rt._worker_number = 1
+	defer rt._worker_number = saved
+	source: TLS_Record_Source
+	records := tls_record_source_init(&source, &pool, context.allocator)
+	task: Task
+	source.runtime, source.task, source.worker = &r, &task, 1
+	@(static) asked: int
+	asked = 0
+	source.wait_admit = proc(user: rawptr) -> bool {
+		asked += 1
+		return true
+	}
+	// Found short once, then the unit is at hand: .Retry each round.
+	source.exhausted = true
+	testing.expect_value(t, records.wait(records.user, TLS_RECORD_BYTES, 1), TLS_Record_Wait.Retry)
+	source.exhausted = true
+	testing.expect_value(t, records.wait(records.user, TLS_RECORD_BYTES, 1), TLS_Record_Wait.Retry)
+	testing.expect_value(t, asked, 1)
+	tls_record_source_end(&source)
+	testing.expect(t, !source.admitted, "the next wait would not be asked")
+}

@@ -5285,3 +5285,36 @@ h2_server_bounds_a_chunk_by_the_window :: proc(t: ^testing.T) {
 	octets, ended := h2_credit_received(&q, 1)
 	testing.expectf(t, octets == H2_CREDIT_CHUNK && ended, "stream 1 received %v octets, end %v", octets, ended)
 }
+
+// The ingress's wait for records goes on while its take misses the unit it
+// was told is at hand (the turn moved to an older waiter): each round waits
+// again, until it is queued or refused, and gives up only after
+// H2_INGRESS_WAIT_ROUNDS rounds that each found the unit and missed it.
+@(test)
+h2_ingress_wait_rounds_wait_again_until_queued :: proc(t: ^testing.T) {
+	Fake :: struct {
+		retries: int,
+		calls:   int,
+		takes:   int,
+	}
+	records := TLS_Records {
+		wait = proc(user: rawptr, size, count: int) -> TLS_Record_Wait {
+			f := cast(^Fake)user
+			f.calls += 1
+			return .Retry if f.calls <= f.retries else .Waiting
+		},
+	}
+	miss :: proc(user: rawptr) -> bool {
+		(cast(^Fake)user).takes += 1
+		return false
+	}
+	f := Fake{retries = 3}
+	records.user = &f
+	waits, ok := h2_ingress_wait_rounds(records, miss, &f)
+	testing.expect(t, waits && ok, "not queued after the take missed three times")
+	testing.expect_value(t, f.takes, 3)
+	f = {retries = 1 << 20}
+	waits, ok = h2_ingress_wait_rounds(records, miss, &f)
+	testing.expect(t, !waits && !ok, "a take that always misses never gave up")
+	testing.expect_value(t, f.calls, H2_INGRESS_WAIT_ROUNDS)
+}

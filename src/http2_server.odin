@@ -2462,27 +2462,41 @@ h2_driver_ingress_wait :: proc(d: ^H2_Driver) -> bool {
 		return false
 	}
 
-	// .Retry found the unit at hand; the take after it can still miss it
-	// when the turn moved to an older waiter meanwhile. Then the wait goes
-	// on: each round queues the connection or finds the unit, and it
-	// queues once a waiter is ahead of it.
+	waits, ok := h2_ingress_wait_rounds(records, h2_driver_ingress_take_user, d)
+	d.ingress_waits = d.ingress_waits || waits
+
+	return ok
+}
+
+h2_driver_ingress_take_user :: proc(user: rawptr) -> bool {
+	return h2_driver_ingress_take(cast(^H2_Driver)user)
+}
+
+// Waits for records, or takes them when they are at hand. .Retry found the
+// unit at hand; the take after it can still miss it when the turn moved to
+// an older waiter meanwhile. Then the wait goes on: each round queues the
+// connection or finds the unit, and it queues once a waiter is ahead of
+// it. waits: queued (its wake resumes the task); ok: queued or taken; false
+// for a refusal, or a take refused round after round.
+h2_ingress_wait_rounds :: proc(
+	records: TLS_Records,
+	take: proc(user: rawptr) -> bool,
+	user: rawptr,
+) -> (waits: bool, ok: bool) {
 	for _ in 0 ..< H2_INGRESS_WAIT_ROUNDS {
 		switch records.wait(records.user, TLS_RECORD_BYTES, 1) {
 		case .Waiting:
-			d.ingress_waits = true
-			return true
+			return true, true
 		case .Retry:
-			if h2_driver_ingress_take(d) {
-				return true
+			if take(user) {
+				return false, true
 			}
 		case .Refused:
-			return false
+			return false, false
 		}
 	}
 
-	// A take refused this often with the unit at hand each time: no wait
-	// helps it.
-	return false
+	return false, false
 }
 
 // The rounds of wait and take an HTTP/2 ingress tries before it gives up
