@@ -511,6 +511,15 @@ pool_h1_buffers_at_exhaustion_answer_a_long_head_503_until_they_come_back :: pro
 		testing.expect_value(t, pool_plain_exchange(socket, long, 3), 200)
 		net.close(socket)
 	}
+	// The connection gives its slot back as it finishes, after the client
+	// read the answer: once it is gone, none may be out.
+	for _ in 0 ..< 1000 {
+		sync.lock(&run.s._mutex)
+		open := len(run.s._connections)
+		sync.unlock(&run.s._mutex)
+		if open == 0 do break
+		time.sleep(10 * time.Millisecond)
+	}
 	memory = server_memory(&run.s)
 	testing.expect_value(t, memory.pools[SERVER_POOL_H1_BUFFER].used, 0)
 }
