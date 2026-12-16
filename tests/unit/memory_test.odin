@@ -270,6 +270,33 @@ server_memory_connections_fit_the_connection_share :: proc(t: ^testing.T) {
 }
 
 @(test)
+server_memory_required_is_the_documented_minimum :: proc(t: ^testing.T) {
+	slot := ws_session_slot_bytes({}) or_else 0
+	unit := i64(TLS_UNIT_RECORDS * TLS_RECORD_STRIDE + SERVER_TLS_CONNECTION_BATCHES * TLS_BATCH_STRIDE)
+	testing.expect_value(t, SERVER_WORKER_FIXED_BYTES, 524_571)
+	testing.expect_value(t, unit, i64(233_472))
+	testing.expect_value(t, slot, 614_464)
+	for workers in ([]int{1, 2, 4, 7, 8, 16, 32}) {
+		needs := memory_shape(workers, {.HTTP1, .HTTP2})
+		needs.tls = true
+		needs.ws_session = slot
+		w := i64(workers)
+		tls := (unit * (w + 1) + 14) / 15
+		ws := (i64(slot) + 4) / 5
+		minimum := w * SERVER_WORKER_FIXED_BYTES + 100 * max(tls, ws)
+		testing.expect_value(t, server_memory_required(needs), minimum)
+		testing.expect_value(t, server_memory_plan(minimum - 1, needs).shortfall_bytes, i64(1))
+		for limit in ([]i64{minimum, 64 << 20, 512 << 20}) {
+			derived := needs
+			derived.connections = server_memory_connections(limit, needs)
+			plan := server_memory_plan(limit, derived)
+			testing.expect_value(t, plan.shortfall_bytes == 0, limit >= minimum)
+			testing.expect(t, plan.specs[SERVER_POOL_CONNECTION].count > 0, "connections derived")
+		}
+	}
+}
+
+@(test)
 server_ws_keep_settles_once_against_a_racing_destroy :: proc(t: ^testing.T) {
 	STRIDE :: 4096
 	region, error := mem.alloc_bytes(STRIDE, budget.BLOCK_ALIGNMENT)

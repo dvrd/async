@@ -504,3 +504,111 @@ smh_run :: proc(t: ^testing.T, h2: bool, path: string) {
 	us_stop(t, app)
 	us_end(t, app)
 }
+
+SML_CONNECTIONS :: 19_984
+
+sml_shape :: proc(connections: int) -> async.Server_Memory_Shape {
+	return {
+		workers        = 2,
+		request_bytes  = async.SERVER_DEFAULT_REQUEST_BYTES,
+		h3_block_bytes = async.h3_request_block_bytes({}),
+		protocols      = {.HTTP1, .HTTP2},
+		tls            = true,
+		ws_session     = async.ws_session_slot_bytes({}) or_else 0,
+		connections    = connections,
+	}
+}
+
+sml_config :: proc(app: ^US_App, limit: i64, connections: int) -> async.Server_Config {
+	return {
+		endpoint        = {net.IP4_Loopback, 0},
+		tls             = us_tls(app),
+		protocols       = {.HTTP1, .HTTP2},
+		max_connections = connections,
+		memory_limit    = limit,
+	}
+}
+
+sml_serves_one :: proc(t: ^testing.T, limit: i64) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	if !us_start(t, app, &r, sml_config(app, limit, 0)) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	memory := async.server_memory(&app.server)
+	connections := memory.pools[async.SERVER_POOL_CONNECTION].count
+	fit := async.server_memory_connections(limit, sml_shape(0))
+	testing.expect_value(t, memory.limit_bytes, limit)
+	testing.expectf(t, connections > 0 && connections <= fit, "%d connections derived, %d fit", connections, fit)
+	testing.expect(t, memory.pools[async.SERVER_POOL_TLS_RECORD].count >= 3 * async.TLS_UNIT_RECORDS, "a unit a share")
+	roots := usl_roots()
+	defer usl_roots_destroy(roots)
+	client := SMH_Client{port = app.port, roots = roots}
+	worker := thread.create_and_start_with_data(&client, smh_client_run)
+	testing.expect(t, sync.sema_wait_with_timeout(&client.done, 60 * time.Second), "the client ended")
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expectf(t, client.served, "one HTTP/1.1 request over TLS at %d bytes", limit)
+	us_stop(t, app)
+	us_end(t, app)
+}
+
+sml_refused :: proc(t: ^testing.T, limit: i64, connections: int) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	app.r = &r
+	app.config = sml_config(app, limit, connections)
+	app.task = {
+		data = app,
+		resume = us_resume,
+		on_done = proc(data: rawptr) {
+			sync.post(&(cast(^US_App)data).done)
+		},
+	}
+	assert(async.spawn(&r, &app.task) == nil)
+	testing.expect(t, sync.sema_wait_with_timeout(&app.ready, 5 * time.Second), "begin answered")
+	testing.expect_value(t, app.begin_error, async.Error(async.General_Error.Invalid_Config))
+	testing.expect(t, sync.sema_wait_with_timeout(&app.done, 5 * time.Second), "the task ended")
+	us_end(t, app)
+}
+
+@(test)
+server_memory_limit_of_512_mib_serves :: proc(t: ^testing.T) {
+	sml_serves_one(t, 512 << 20)
+}
+
+@(test)
+server_memory_limit_of_64_mib_serves :: proc(t: ^testing.T) {
+	sml_serves_one(t, 64 << 20)
+}
+
+@(test)
+server_memory_limit_at_the_minimum_serves :: proc(t: ^testing.T) {
+	sml_serves_one(t, async.server_memory_required(sml_shape(0)))
+}
+
+@(test)
+server_memory_limit_below_the_minimum_is_refused :: proc(t: ^testing.T) {
+	minimum := async.server_memory_required(sml_shape(0))
+	testing.expect_value(t, async.server_memory_plan(minimum - 1, sml_shape(0)).shortfall_bytes, i64(1))
+	sml_refused(t, minimum - 1, 0)
+}
+
+@(test)
+server_memory_refuses_explicit_connections_past_the_share :: proc(t: ^testing.T) {
+	limit := i64(512 << 20)
+	shape := sml_shape(SML_CONNECTIONS)
+	testing.expect(t, async.server_memory_connections(limit, shape) < SML_CONNECTIONS, "past the share")
+	needed := async.server_memory_required(shape)
+	testing.expectf(t, needed > limit, "%d connections need %d bytes", SML_CONNECTIONS, needed)
+	testing.expect_value(t, async.server_memory_plan(limit, shape).shortfall_bytes, needed - limit)
+	sml_refused(t, limit, SML_CONNECTIONS)
+}
