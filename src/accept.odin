@@ -10,6 +10,7 @@ import tls_api "tls"
 // Accept_TLS_Config defaults, the TLS server's own (tls.server_async_server).
 ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT :: 10 * time.Second
 ACCEPT_DEFAULT_CLOSE_TIMEOUT :: time.Second
+ACCEPT_DEFAULT_RECORD_TIMEOUT :: 10 * time.Second
 ACCEPT_DEFAULT_MAX_OWNED_BYTES :: tls_api.SERVER_ASYNC_MAX_OWNED_BYTES
 ACCEPT_DEFAULT_HANDSHAKE_RECORDS :: 4096
 
@@ -37,6 +38,14 @@ Accept_TLS_Config :: struct {
 	// The close_notify exchange of stream_close. Zero is
 	// ACCEPT_DEFAULT_CLOSE_TIMEOUT.
 	close_timeout:                          time.Duration,
+	// How long a record whose header came may wait for its rest while the
+	// Stream waits to read: past it the Stream fails (.Deadline_Exceeded),
+	// as a frame past HTTP/2's settings_timeout does. A partial record holds
+	// the connection's records (plan 148, 4.4), so a peer that never sends
+	// the rest cannot hold them for longer. Counted from the first wait
+	// that found the record partial, and again after each record read
+	// whole. Zero is ACCEPT_DEFAULT_RECORD_TIMEOUT.
+	record_timeout:                         time.Duration,
 	// Bytes the TLS server owns at once, and records one handshake may take.
 	// Zero is ACCEPT_DEFAULT_MAX_OWNED_BYTES and
 	// ACCEPT_DEFAULT_HANDSHAKE_RECORDS.
@@ -124,6 +133,7 @@ accept_tls_begin_records :: proc(
 
 	if config.handshake_timeout < 0 { return General_Error.Invalid_Config }
 	if config.close_timeout < 0 { return General_Error.Invalid_Config }
+	if config.record_timeout < 0 { return General_Error.Invalid_Config }
 	if config.max_owned_bytes < 0 { return General_Error.Invalid_Config }
 	if config.max_handshake_records < 0 { return General_Error.Invalid_Config }
 
@@ -164,6 +174,7 @@ accept_tls_begin_records :: proc(
 	}
 
 	t, b := s._tls, s._bridge
+	t.record_timeout = accept_default(config.record_timeout, ACCEPT_DEFAULT_RECORD_TIMEOUT)
 	allocation: mem.Allocator_Error
 	t.server, allocation = new(tls_api.Server_Async_Conn, s._allocator)
 

@@ -174,6 +174,13 @@ Stream_TLS :: struct {
 	// Where outgoing comes from: a server's pool (accept_tls_begin_records),
 	// else the Stream's allocator.
 	records:          TLS_Records,
+	// A server's bound on a partial record (Accept_TLS_Config.record_timeout),
+	// and when the record it waits on must be whole, with the records read
+	// whole when the count began: a record read whole since starts it over
+	// (stream_tls_record_deadline).
+	record_timeout:   time.Duration,
+	partial_limit:    Deadline,
+	partial_reads:    int,
 	staged_at:        int,
 	staged_end:       int,
 	read_started:     bool,
@@ -966,8 +973,17 @@ stream_wait_progress :: proc(
 	if open && t != nil {
 		if read {
 			if t.staged_at < t.staged_end || t.read_done || t.read_error != nil {
+				t.partial_limit = {}
 				return {}, true
 			}
+
+			record, expired := stream_tls_record_deadline(s)
+
+			if expired {
+				return stream_fail(s, .Deadline_Exceeded), false
+			}
+
+			wake = h2_earlier(wake, record)
 
 			if !t.read_started &&
 			   t.direct_dry &&
@@ -977,7 +993,7 @@ stream_wait_progress :: proc(
 					return {}, true
 				}
 
-				return stream_tls_direct_wait(s, deadline)
+				return stream_tls_direct_wait(s, h2_earlier(deadline, record))
 			}
 
 			if error := stream_tls_submit_read(s); error != nil {
@@ -990,6 +1006,12 @@ stream_wait_progress :: proc(
 		   !stream_tls_sending(s) &&
 		   !t.outgoing_waits {
 			return {}, true
+		}
+
+		if !read {
+			// Not waiting on the peer's input: a record it left partial is
+			// not the peer's to finish now.
+			t.partial_limit = {}
 		}
 	}
 
@@ -1025,6 +1047,28 @@ stream_wait_progress :: proc(
 	}
 
 	return stream_sleep(s, wake), false
+}
+
+// When the record a server Stream waits to read must be whole
+// (Accept_TLS_Config.record_timeout), and whether that passed; zero when it
+// waits on no partial record. The count starts at the first wait that finds
+// the record partial, and again once a record was read whole since.
+stream_tls_record_deadline :: proc(s: ^Stream) -> (Deadline, bool) {
+	t := s._tls
+
+	if t.server == nil || t.record_timeout == 0 || !tls_api.server_async_record_partial(t.server) {
+		t.partial_limit = {}
+		return {}, false
+	}
+
+	reads := tls_api.server_async_records_read(t.server)
+
+	if t.partial_limit == {} || reads != t.partial_reads {
+		t.partial_limit = deadline_after(s._runtime, t.record_timeout)
+		t.partial_reads = reads
+	}
+
+	return t.partial_limit, deadline_expired(s._runtime, t.partial_limit)
 }
 
 // Closes gracefully. A TLS Stream sends close_notify first. Then the write

@@ -760,6 +760,28 @@ server_async_record_reserve :: proc(s: ^Server_Async_Conn, slot: ^[]u8, size: in
 	return true
 }
 
+// Whether the connection holds a record it has read only part of: a
+// record's header came (or the last read took one past its record), so its
+// wire buffer, a record of the pool, stays taken until the rest comes from
+// the peer.
+server_async_record_partial :: proc(s: ^Server_Async_Conn) -> bool {
+	if len(s._rx_wire) == 0 {
+		return false
+	}
+
+	if s._rx_expected != 0 {
+		return s._rx_used < s._rx_expected
+	}
+
+	return s._rx_used >= 5 && !server_async_ahead_complete(s)
+}
+
+// The records read whole since the handshake began: one more each time a
+// partial record completes.
+server_async_records_read :: proc(s: ^Server_Async_Conn) -> int {
+	return s._stats.read_records
+}
+
 // Whether the connection stalls for a record (server_async_record_take).
 server_async_records_stalled :: proc(s: ^Server_Async_Conn) -> bool {
 	return s._records_stalled

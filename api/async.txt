@@ -8,6 +8,7 @@ stable	Accept_TLS_Config.next_protos	field	[]string
 stable	Accept_TLS_Config.require_alpn	field	bool
 stable	Accept_TLS_Config.handshake_timeout	field	time.Duration
 stable	Accept_TLS_Config.close_timeout	field	time.Duration
+stable	Accept_TLS_Config.record_timeout	field	time.Duration
 stable	Accept_TLS_Config.max_owned_bytes	field	int
 stable	Accept_TLS_Config.max_handshake_records	field	int
 stable	Accept_TLS_Config.client_auth	field	^Client_Auth_Config
@@ -1100,6 +1101,7 @@ internal	ACCEPT_DEFAULT_HANDSHAKE_RECORDS	const	untyped integer
 internal	ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT	const	type_of(time.Second)
 internal	ACCEPT_DEFAULT_MAX_OWNED_BYTES	alias	tls_api.SERVER_ASYNC_MAX_OWNED_BYTES
 internal	ACCEPT_DEFAULT_MAX_OWNED_BYTES	target	untyped integer
+internal	ACCEPT_DEFAULT_RECORD_TIMEOUT	const	type_of(time.Second)
 internal	ALPN_H2	const	untyped string
 internal	ALPN_HTTP1	const	untyped string
 internal	ALPN_MAX	const	untyped integer
@@ -3014,6 +3016,9 @@ internal	Stream_TLS.outgoing	field	[]u8
 internal	Stream_TLS.outgoing_class	field	int
 internal	Stream_TLS.outgoing_waits	field	bool
 internal	Stream_TLS.records	field	TLS_Records
+internal	Stream_TLS.record_timeout	field	time.Duration
+internal	Stream_TLS.partial_limit	field	Deadline
+internal	Stream_TLS.partial_reads	field	int
 internal	Stream_TLS.staged_at	field	int
 internal	Stream_TLS.staged_end	field	int
 internal	Stream_TLS.read_started	field	bool
@@ -4415,6 +4420,7 @@ internal	stream_tls_outgoing_give	proc	proc(t: ^Stream_TLS, allocator: mem.Alloc
 internal	stream_tls_outgoing_grant	proc	proc(s: ^Stream, class: int) -> ([^]u8, bool)
 internal	stream_tls_outgoing_take	proc	proc(s: ^Stream, size: int) -> Error
 internal	stream_tls_read_empty	proc	proc(user: rawptr) -> bool
+internal	stream_tls_record_deadline	proc	proc(s: ^Stream) -> (Deadline, bool)
 internal	stream_tls_sending	proc	proc(s: ^Stream) -> bool
 internal	stream_tls_staging_give	proc	proc(t: ^Stream_TLS, allocator: mem.Allocator)
 internal	stream_tls_staging_take	proc	proc(user: rawptr) -> []u8

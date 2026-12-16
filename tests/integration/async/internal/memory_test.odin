@@ -753,3 +753,83 @@ pool_ws_session_destroyed_after_the_server_leaves_the_server_alone :: proc(t: ^t
 	testing.expect(t, join(&r) == nil)
 	testing.expect(t, destroy(&r) == nil)
 }
+
+// Sends a TLS record header promising length octets and one octet of it,
+// straight onto the client's socket after its handshake: the server takes a
+// record for it (a unit) and waits for the rest, which never comes.
+pool_partial_record :: proc(c: ^Pool_Client, length: int) -> bool {
+	partial := [6]u8{0x17, 0x03, 0x03, u8(length >> 8), u8(length), 0}
+	_, error := net.send_tcp(c.transport.socket, partial[:])
+	return error == nil
+}
+
+// Whether the server closed c's connection within bound: a read that ends,
+// rather than one that times out.
+pool_closed_within :: proc(c: ^Pool_Client, bound: time.Duration) -> bool {
+	_ = net.set_option(c.transport.socket, .Receive_Timeout, bound)
+	buffer: [64]u8
+	for {
+		n, error := net.recv_tcp(c.transport.socket, buffer[:])
+		if error != nil {
+			return !net_error_is_timeout(error)
+		}
+		if n == 0 {
+			return true
+		}
+	}
+}
+
+net_error_is_timeout :: proc(error: net.TCP_Recv_Error) -> bool {
+	return error == .Timeout || error == .Would_Block
+}
+
+// A record whose header came holds a unit of the connection's records until
+// its rest comes (plan 148, 4.4). A peer that never sends the rest is cut
+// at record_timeout, counted from the server's first wait for it, and the
+// unit goes back.
+@(test)
+pool_tls_partial_record_is_cut_at_record_timeout :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	credentials: Pool_Credentials
+	if !pool_credentials_load(t, &credentials) {
+		return
+	}
+	defer pool_credentials_destroy(t, &credentials)
+	r: Runtime
+	if !testing.expect(t, init(&r, {workers = 1, task_capacity = 64, io_capacity = 128}) == nil) {
+		return
+	}
+	testing.expect(t, start(&r) == nil)
+	run := new(Pool_Server)
+	defer free(run)
+	run.body = transmute([]u8)string("hello")
+	run.config = {
+		tls       = Accept_TLS_Config{certificates = {credentials.store}, record_timeout = 300 * time.Millisecond},
+		protocols = {.HTTP1},
+		http1     = {head_timeout = time.Minute, idle_timeout = time.Minute},
+	}
+	if !pool_server_start(t, &r, run) {
+		return
+	}
+	defer pool_server_stop(t, &r, run)
+
+	c: Pool_Client
+	if !pool_client_open(t, &c, run.port, &credentials.roots) {
+		return
+	}
+	defer pool_client_close(&c)
+	testing.expect(t, pool_client_get(&c, 1, len(run.body)), "served")
+	started := time.tick_now()
+	testing.expect(t, pool_partial_record(&c, 64), "the partial record sent")
+	testing.expect(t, pool_closed_within(&c, 10 * time.Second), "the connection was cut")
+	took := time.tick_since(started)
+	testing.expectf(t, took >= 250 * time.Millisecond && took < 5 * time.Second, "cut after %v", took)
+	for _ in 0 ..< 500 {
+		sync.lock(&run.s._mutex)
+		open := len(run.s._connections)
+		sync.unlock(&run.s._mutex)
+		if open == 0 do break
+		time.sleep(10 * time.Millisecond)
+	}
+	testing.expect_value(t, server_memory(&run.s).pools[SERVER_POOL_TLS_RECORD].used, 0)
+}
