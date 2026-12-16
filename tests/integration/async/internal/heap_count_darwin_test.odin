@@ -209,3 +209,129 @@ heap_count_ws_echo_allocates_nothing :: proc(t: ^testing.T) {
 	testing.expect(t, echoed, "300 messages echoed")
 	testing.expectf(t, allocations == 0, "%d heap allocations on the worker for 300 messages", allocations)
 }
+
+HEAP_COUNT_H2C_PREFACE ::
+	"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" +
+	"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x04\x7f\xff\xff\xff" +
+	"\x00\x00\x04\x08\x00\x00\x00\x00\x00\x7f\xff\x00\x00"
+
+Heap_Count_H2c :: struct {
+	socket:   net.TCP_Socket,
+	next:     u32,
+	buffer:   [dynamic]u8,
+	statuses: [dynamic]u8,
+}
+
+heap_count_h2c_open :: proc(t: ^testing.T, c: ^Heap_Count_H2c, port: int) -> bool {
+	socket, ok := pool_plain_dial(t, port)
+	if !ok {
+		return false
+	}
+	c.socket = socket
+	c.next = 1
+	_, error := net.send_tcp(socket, transmute([]u8)string(HEAP_COUNT_H2C_PREFACE))
+	return error == nil
+}
+
+heap_count_h2c_close :: proc(c: ^Heap_Count_H2c) {
+	net.close(c.socket)
+	delete(c.buffer)
+	delete(c.statuses)
+}
+
+heap_count_h2c_requests :: proc(c: ^Heap_Count_H2c, count, batch: int, block: []u8) -> bool {
+	frames: [dynamic]u8
+	defer delete(frames)
+	done := 0
+	for done < count {
+		clear(&frames)
+		sent := min(batch, count - done)
+		for _ in 0 ..< sent {
+			length := len(block)
+			id := c.next
+			c.next += 2
+			append(&frames, u8(length >> 16), u8(length >> 8), u8(length), 1, 5)
+			append(&frames, u8(id >> 24), u8(id >> 16), u8(id >> 8), u8(id))
+			append(&frames, ..block)
+		}
+		if _, error := net.send_tcp(c.socket, frames[:]); error != nil {
+			return false
+		}
+		ended := 0
+		for ended < sent {
+			chunk: [16384]u8
+			n, error := net.recv_tcp(c.socket, chunk[:])
+			if error != nil || n <= 0 {
+				return false
+			}
+			append(&c.buffer, ..chunk[:n])
+			at := 0
+			for at + 9 <= len(c.buffer) {
+				b := c.buffer[at:]
+				length := int(b[0]) << 16 | int(b[1]) << 8 | int(b[2])
+				if at + 9 + length > len(c.buffer) {
+					break
+				}
+				switch b[3] {
+				case 0, 1:
+					if b[3] == 1 && length > 0 {
+						append(&c.statuses, b[9])
+					}
+					if b[4] & 1 != 0 {
+						ended += 1
+					}
+				case 3, 7:
+					return false
+				case 4:
+					if b[4] & 1 == 0 {
+						ack := "\x00\x00\x00\x04\x01\x00\x00\x00\x00"
+						if _, failed := net.send_tcp(c.socket, transmute([]u8)ack); failed != nil {
+							return false
+						}
+					}
+				}
+				at += 9 + length
+			}
+			remove_range(&c.buffer, 0, at)
+		}
+		done += sent
+	}
+	return true
+}
+
+@(test)
+heap_count_h2c_requests_allocate_only_the_engines_stream_cells :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	r: Runtime
+	if !testing.expect(t, init(&r, {workers = 1, task_capacity = 64, io_capacity = 128}) == nil) {
+		return
+	}
+	testing.expect(t, start(&r) == nil)
+	run := new(Pool_Server)
+	defer free(run)
+	run.body = transmute([]u8)string("hello")
+	run.config = {protocols = {.HTTP2}}
+	if !pool_server_start(t, &r, run) {
+		return
+	}
+	defer pool_server_stop(t, &r, run)
+	c: Heap_Count_H2c
+	if !heap_count_h2c_open(t, &c, run.port) {
+		return
+	}
+	defer heap_count_h2c_close(&c)
+	block := []u8{0x82, 0x86, 0x84, 0x41, 0x01, 'a', 0x0f, 0x2b, 0x01, 'h'}
+	testing.expect(t, heap_count_h2c_requests(&c, 256, 16, block), "the warm-up fills the tables")
+	heap_count_begin(run.worker)
+	served := heap_count_h2c_requests(&c, 320, 16, block)
+	allocations := heap_count_end()
+	testing.expect(t, served, "320 requests served")
+	want := 2 * 320
+	testing.expectf(
+		t,
+		allocations == want,
+		"%d heap allocations on the worker for 320 requests: want the engine's Stream_Lifetime and Stream_Retirement, %d",
+		allocations,
+		want,
+	)
+}

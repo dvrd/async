@@ -129,7 +129,8 @@ h2_server_connection_memory :: proc(t: ^testing.T) {
 	for i in 0 ..< 100 {
 		assert(h2i_send(p, h2m_reset(u32(201 + 2 * i))))
 	}
-	after := h2m_settle_to(p, m, idle + 128 * 1024 - 1)
+	kept := async.H2_SPARE_BLOCKS * async.REQUEST_BLOCK_BYTES
+	after := h2m_settle_to(p, m, idle + 128 * 1024 + kept - 1)
 
 	log.infof(
 		"an HTTP/2 connection through its allocator: idle %d, after 100 requests one by one %d, with 100 open %d, after they ended %d",
@@ -137,7 +138,12 @@ h2_server_connection_memory :: proc(t: ^testing.T) {
 	)
 	testing.expectf(t, idle < 160 * 1024, "idle: %d bytes", idle)
 	testing.expectf(t, sequential - idle < 32 * 1024, "100 requests one by one left %d bytes", sequential - idle)
-	testing.expectf(t, after - idle < 128 * 1024, "100 requests at once left %d bytes", after - idle)
+	testing.expectf(
+		t,
+		after - idle < 128 * 1024 + kept,
+		"100 requests at once left %d bytes",
+		after - idle,
+	)
 
 	h2i_close(p)
 	h2e_app_stop(t, &app)

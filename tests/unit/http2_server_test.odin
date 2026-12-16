@@ -1380,6 +1380,25 @@ h2_respond_trailers_names_a_budget_refusal :: proc(t: ^testing.T) {
 	testing.expect(t, flag, "h2_server_failure names the budget's refusal")
 }
 
+h2_test_copy :: proc(st: ^H2_Server_Stream, summary: http2.Header_Summary) -> H2_Copy {
+	pool := new(budget.Block_Pool)
+	config := budget.Block_Pool_Config {
+		block_bytes = REQUEST_BLOCK_BYTES,
+		keep        = 1,
+		backing     = context.allocator,
+	}
+	assert(budget.block_pool_init(pool, config) == .None)
+	assert(budget.arena_init(&st.arena, pool) == .None)
+	return h2_server_copy_request(st, summary, H1_DEFAULT_REQUEST_BYTES)
+}
+
+h2_test_copied_free :: proc(st: ^H2_Server_Stream) {
+	pool := st.arena.pool
+	budget.arena_destroy(&st.arena)
+	budget.block_pool_destroy(pool)
+	free(pool)
+}
+
 h2_server_test_summary :: proc(t: ^testing.T, fields: []hpack.Field) -> http2.Header_Summary {
 	summary, error := http2.headers_validate(fields, .Request)
 	testing.expect_value(t, error, nil)
@@ -1403,12 +1422,8 @@ h2_server_copy_request_skips_empty_cookie_crumbs :: proc(t: ^testing.T) {
 	testing.expect_value(t, count, 2)
 	testing.expect_value(t, joined, len("a=1; b=2"))
 	st: H2_Server_Stream
-	st.request.allocator = context.allocator
-	testing.expect(t, h2_server_copy_request(&st, h2_server_test_summary(t, fields)), "copied")
-	defer {
-		delete(st.storage)
-		delete(st.request.headers)
-	}
+	testing.expect(t, h2_test_copy(&st, h2_server_test_summary(t, fields)) == .Copied, "copied")
+	defer h2_test_copied_free(&st)
 	want := []http.Header{{"cookie", "a=1; b=2"}, {"accept", "*/*"}}
 	testing.expect_value(t, len(st.request.headers), len(want))
 	for header, i in st.request.headers {
@@ -1427,12 +1442,8 @@ h2_server_copy_request_skips_empty_cookie_crumbs :: proc(t: ^testing.T) {
 		{"cookie", "", true},
 	}
 	none: H2_Server_Stream
-	none.request.allocator = context.allocator
-	testing.expect(t, h2_server_copy_request(&none, h2_server_test_summary(t, empty)), "copied")
-	defer {
-		delete(none.storage)
-		delete(none.request.headers)
-	}
+	testing.expect(t, h2_test_copy(&none, h2_server_test_summary(t, empty)) == .Copied, "copied")
+	defer h2_test_copied_free(&none)
 	testing.expect_value(t, len(none.request.headers), 1)
 	if len(none.request.headers) == 1 {
 		testing.expect_value(t, none.request.headers[0], http.Header{"accept", "*/*"})
@@ -1453,12 +1464,8 @@ h2_server_copy_request_joins_cookie_fields :: proc(t: ^testing.T) {
 		{"cookie", "c=3", true},
 	}
 	st: H2_Server_Stream
-	st.request.allocator = context.allocator
-	testing.expect(t, h2_server_copy_request(&st, h2_server_test_summary(t, fields)), "copied")
-	defer {
-		delete(st.storage)
-		delete(st.request.headers)
-	}
+	testing.expect(t, h2_test_copy(&st, h2_server_test_summary(t, fields)) == .Copied, "copied")
+	defer h2_test_copied_free(&st)
 	want := []http.Header{{"accept", "*/*"}, {"cookie", "a=1; b=2; c=3"}, {"x-trace", "7"}}
 	testing.expect_value(t, len(st.request.headers), len(want))
 	for header, i in st.request.headers {
@@ -1468,17 +1475,15 @@ h2_server_copy_request_joins_cookie_fields :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(
 		t,
-		len(st.storage),
-		len("GEThttpsa.example/") + len("accept*/*cookiea=1; b=2; c=3x-trace7"),
+		st.arena.offset - budget.ARENA_BLOCK_HEADER,
+		3 * size_of(http.Header) +
+		len("GEThttpsa.example/") +
+		len("accept*/*cookiea=1; b=2; c=3x-trace7"),
 	)
 
 	single: H2_Server_Stream
-	single.request.allocator = context.allocator
-	testing.expect(t, h2_server_copy_request(&single, h2_server_test_summary(t, fields[:6])), "copied")
-	defer {
-		delete(single.storage)
-		delete(single.request.headers)
-	}
+	testing.expect(t, h2_test_copy(&single, h2_server_test_summary(t, fields[:6])) == .Copied, "copied")
+	defer h2_test_copied_free(&single)
 	testing.expect_value(t, len(single.request.headers), 2)
 	if len(single.request.headers) == 2 {
 		testing.expect_value(t, single.request.headers[1], http.Header{"cookie", "a=1"})
@@ -1496,12 +1501,8 @@ h2_server_copy_request_counts_a_built_summary :: proc(t: ^testing.T) {
 	}
 	built := http2.Header_Summary{fields = fields, method = "GET", path = "/"}
 	st: H2_Server_Stream
-	st.request.allocator = context.allocator
-	testing.expect(t, h2_server_copy_request(&st, built), "copied")
-	defer {
-		delete(st.storage)
-		delete(st.request.headers)
-	}
+	testing.expect(t, h2_test_copy(&st, built) == .Copied, "copied")
+	defer h2_test_copied_free(&st)
 	want := []http.Header{{"accept", "*/*"}, {"cookie", "a=1; b=2"}, {"x-trace", "7"}}
 	testing.expect_value(t, len(st.request.headers), len(want))
 	for header, i in st.request.headers {
@@ -1520,21 +1521,17 @@ h2_server_copy_request_counts_a_built_summary :: proc(t: ^testing.T) {
 		forged.regular_fields, forged.regular_bytes = forgery.regular_fields, forgery.regular_bytes
 		forged.cookies, forged.cookie_bytes = forgery.cookies, forgery.cookie_bytes
 		refused: H2_Server_Stream
-		refused.request.allocator = context.allocator
-		testing.expectf(t, !h2_server_copy_request(&refused, forged), "forgery %d copied", n)
-		testing.expectf(t, refused.storage == nil && refused.request.headers == nil, "forgery %d", n)
+		testing.expectf(t, h2_test_copy(&refused, forged) == .Refused, "forgery %d copied", n)
+		testing.expectf(t, refused.request.headers == nil, "forgery %d", n)
+		h2_test_copied_free(&refused)
 	}
 
 	honest := built
 	honest.counted = true
 	honest.regular_fields, honest.regular_bytes, honest.cookies, honest.cookie_bytes = 2, 17, 1, 8
 	same: H2_Server_Stream
-	same.request.allocator = context.allocator
-	testing.expect(t, h2_server_copy_request(&same, honest), "copied")
-	defer {
-		delete(same.storage)
-		delete(same.request.headers)
-	}
+	testing.expect(t, h2_test_copy(&same, honest) == .Copied, "copied")
+	defer h2_test_copied_free(&same)
 	testing.expect_value(t, len(same.request.headers), len(want))
 }
 
@@ -1547,12 +1544,8 @@ h2_server_copy_request_takes_the_authority_from_host :: proc(t: ^testing.T) {
 		{"host", "example.org:8443", false},
 	}
 	st: H2_Server_Stream
-	st.request.allocator = context.allocator
-	testing.expect(t, h2_server_copy_request(&st, h2_server_test_summary(t, fields)), "copied")
-	defer {
-		delete(st.storage)
-		delete(st.request.headers)
-	}
+	testing.expect(t, h2_test_copy(&st, h2_server_test_summary(t, fields)) == .Copied, "copied")
+	defer h2_test_copied_free(&st)
 	testing.expect_value(t, st.request.authority, "example.org:8443")
 	testing.expect_value(t, st.request.path, "//foo/../bar")
 	testing.expect_value(t, len(st.request.headers), 1)
@@ -1568,22 +1561,14 @@ h2_server_copy_request_takes_the_authority_from_host :: proc(t: ^testing.T) {
 		{"host", "example.org:8443", false},
 	}
 	both: H2_Server_Stream
-	both.request.allocator = context.allocator
-	testing.expect(t, h2_server_copy_request(&both, h2_server_test_summary(t, with_authority)), "copied")
-	defer {
-		delete(both.storage)
-		delete(both.request.headers)
-	}
+	testing.expect(t, h2_test_copy(&both, h2_server_test_summary(t, with_authority)) == .Copied, "copied")
+	defer h2_test_copied_free(&both)
 	testing.expect_value(t, both.request.authority, "example.org:8443")
 
 	other := []hpack.Field{{":method", "GET", false}, {":scheme", "x-other", false}, {":path", "/", false}}
 	none: H2_Server_Stream
-	none.request.allocator = context.allocator
-	testing.expect(t, h2_server_copy_request(&none, h2_server_test_summary(t, other)), "copied")
-	defer {
-		delete(none.storage)
-		delete(none.request.headers)
-	}
+	testing.expect(t, h2_test_copy(&none, h2_server_test_summary(t, other)) == .Copied, "copied")
+	defer h2_test_copied_free(&none)
 	testing.expect_value(t, none.request.authority, "")
 }
 
@@ -2513,7 +2498,7 @@ h2_server_release_lowers_the_slots_in_use :: proc(t: ^testing.T) {
 	s._high = len(s._requests)
 	s._driver.allocator = context.allocator
 	for i in 0 ..< 3 {
-		s._requests[i] = new(H2_Server_Stream)
+		s._requests[i] = h2_server_stream_new(s)
 		s._requests[i].slot = i
 	}
 	s._high = 3
@@ -2529,7 +2514,6 @@ h2_server_release_lowers_the_slots_in_use :: proc(t: ^testing.T) {
 	h2_server_release(s, s._requests[1])
 	testing.expect_value(t, len(h2_server_slots(s)), 0)
 	testing.expect_value(t, s._rated, 0)
-	testing.expect_value(t, s._spares, 3)
 }
 
 @(test)
@@ -2564,7 +2548,7 @@ h2_server_free_slot_is_the_first_one_free :: proc(t: ^testing.T) {
 	s._driver.allocator = context.allocator
 	testing.expect_value(t, h2_server_free_slot(s), 0)
 	for i in 0 ..< 4 {
-		s._requests[i] = new(H2_Server_Stream)
+		s._requests[i] = h2_server_stream_new(s)
 		s._requests[i].slot = i
 		s._slot_from, s._high = i + 1, i + 1
 	}
@@ -2616,27 +2600,65 @@ h2_driver_judges_a_pass_on_its_clock :: proc(t: ^testing.T) {
 }
 
 @(test)
-h2_server_keeps_freed_request_records :: proc(t: ^testing.T) {
+h2_server_stream_records_come_from_blocks_wiped_on_return :: proc(t: ^testing.T) {
 	s := new(H2_Server)
 	defer h2_test_server_free(s, context.allocator)
 	s._driver.allocator = context.allocator
-	records: [H2_SPARE_STREAMS + 1]^H2_Server_Stream
+	records: [H2_SPARE_BLOCKS]^H2_Server_Stream
 	for &st in records {
 		st = h2_server_stream_new(s)
 		assert(st != nil)
+		testing.expect_value(t, st.pins, 1)
+		testing.expect(t, rawptr(st) == rawptr(uintptr(st.arena.first) + budget.ARENA_BLOCK_HEADER))
 	}
-	last := records[H2_SPARE_STREAMS - 1]
+	last := records[H2_SPARE_BLOCKS - 1]
+	fields := []hpack.Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "a.example", false},
+		{":path", "/secret", false},
+		{"authorization", "Bearer secret", false},
+	}
+	summary, validated := http2.headers_validate(fields, .Request)
+	testing.expect_value(t, validated, nil)
+	testing.expect_value(t, h2_server_copy_request(last, summary, REQUEST_BLOCK_BYTES), H2_Copy.Copied)
+	testing.expect_value(t, last.request.headers[0].value, "Bearer secret")
 	last.dirty, last.offset = true, 7
+	block := cast([^]u8)last.arena.first
 	for st in records {
 		h2_server_free_stream(s, st)
 	}
-	testing.expect_value(t, s._spares, H2_SPARE_STREAMS)
+	testing.expect_value(t, s._own_blocks.spares, H2_SPARE_BLOCKS)
+
+	raw, taken := budget.block_take(s._blocks)
+	testing.expect_value(t, taken, nil)
+	testing.expect(t, raw == block, "the block given back last is taken first")
+	written := 0
+	for b in raw[budget.ARENA_BLOCK_HEADER:s._blocks.block_bytes] {
+		if b != 0 do written += 1
+	}
+	testing.expect_value(t, written, 0)
+	budget.block_give(s._blocks, raw)
 
 	again := h2_server_stream_new(s)
-	testing.expect_value(t, s._spares, H2_SPARE_STREAMS - 1)
-	testing.expect(t, again == last, "the record kept last")
+	testing.expect(t, cast([^]u8)again.arena.first == block, "the record comes from the same block")
 	testing.expect(t, !again.dirty && again.offset == 0, "a zero record")
 	h2_server_free_stream(s, again)
+}
+
+@(test)
+h2_server_stream_block_outlives_its_record_while_a_body_is_lent :: proc(t: ^testing.T) {
+	s := new(H2_Server)
+	defer h2_test_server_free(s, context.allocator)
+	s._driver.allocator = context.allocator
+	st := h2_server_stream_new(s)
+	assert(st != nil)
+	h2_server_stream_pin(st)
+	h2_server_free_stream(s, st)
+	testing.expect_value(t, s._own_blocks.spares, 0)
+	testing.expect_value(t, st.pins, 1)
+	h2_server_inline_release(nil, st)
+	testing.expect_value(t, s._own_blocks.spares, 1)
 }
 
 @(test)
@@ -2667,7 +2689,7 @@ h2_tunnel_release_lowers_the_slots_in_use :: proc(t: ^testing.T) {
 }
 
 h2_test_server_free :: proc(s: ^H2_Server, allocator: mem.Allocator) {
-	h2_server_free_spares(s)
+	h2_server_blocks_destroy(s)
 	delete(s._schedule, s._config.allocator)
 	free(s, allocator)
 }
@@ -3258,7 +3280,7 @@ h2_sched_destroy :: proc(f: ^H2_Sched) {
 			free(x, heap)
 		}
 	}
-	h2_server_free_spares(s)
+	h2_server_blocks_destroy(s)
 	delete(s._requests, heap)
 	delete(s._schedule, heap)
 	delete(s._driver.reap, heap)
@@ -3427,6 +3449,7 @@ h2_server_request_refuses_a_stale_id :: proc(t: ^testing.T) {
 		slots: [2]^H2_Server_Stream
 		s._requests = slots[:]
 		a := new(H2_Server_Stream)
+		defer free(a)
 		a.server = s
 		a.handle = {owner_id = 1, slot = 0, generation = 1, stream_id = 1}
 		a.request.id = {_handle = a.handle, _slot = 0}
@@ -3776,16 +3799,21 @@ h2_server_pool_waiters_cost_nothing_and_go_in_order :: proc(t: ^testing.T) {
 
 	order: [dynamic]u32
 	defer delete(order)
+	ids: [4]u32
+	for st, i in streams {
+		ids[i] = st.handle.stream_id
+	}
 	for _ in 0 ..< 16 {
 		h2_pool_drain(&s._driver.engine, &f.peer, 1 << 30)
 		before: [4]i64
-		for st, i in streams {
-			before[i] = st.sent
+		for id, i in ids {
+			before[i] = h2_test_sent(s, id)
 		}
 		h2_sched_pass(&f)
-		for st, i in streams {
-			if st.sent > before[i] {
-				append(&order, st.handle.stream_id)
+		for id, i in ids {
+			moved := before[i] >= 0 && h2_test_sent(s, id) != before[i]
+			if moved && (len(order) == 0 || order[len(order) - 1] != id) {
+				append(&order, id)
 			}
 		}
 		if len(order) >= 4 {
@@ -3798,6 +3826,16 @@ h2_server_pool_waiters_cost_nothing_and_go_in_order :: proc(t: ^testing.T) {
 		"the chunks went to streams %v",
 		order[:],
 	)
+}
+
+h2_test_sent :: proc(s: ^H2_Server, id: u32) -> i64 {
+	for st in s._requests {
+		if st != nil && st.handle.stream_id == id {
+			return st.sent
+		}
+	}
+
+	return -1
 }
 
 h2_test_write_all_but_one :: proc(c: ^http2.Connection) {
@@ -4687,4 +4725,182 @@ h2_test_sink :: proc(user: rawptr, event: ^http2.Event_Payload) {
 
 h2_test_sink_attach :: proc(c: ^http2.Connection, k: ^H2_Test_Sink) {
 	assert(http2.connection_sink(c, h2_test_sink, k) == nil)
+}
+
+H2_Refusal_Sink :: struct {
+	server: ^H2_Server,
+}
+
+h2_refusal_sink :: proc(user: rawptr, event: ^http2.Event_Payload) {
+	k := cast(^H2_Refusal_Sink)user
+	_ = h2_server_event(k.server, event)
+}
+
+h2_refusal_server :: proc(r: ^Runtime, request_bytes: int) -> ^H2_Server {
+	heap := runtime.heap_allocator()
+	s := new(H2_Server, heap)
+	s._self = s
+	s._driver.runtime = r
+	s._driver.allocator = heap
+	s._driver.engine_ready = true
+	s._driver.role = .Server
+	s._driver.reap_max = 8
+	limits := H2_SERVER_DEFAULT_LIMITS
+	limits.streams = 4
+	s._driver.limits = limits
+	s._config.allocator = heap
+	s._config.request_bytes = request_bytes
+	s._config.body_timeout, s._config.response_timeout = time.Hour, time.Hour
+	s._config.max_request_body_bytes = 1 << 20
+	s._requests = make([]^H2_Server_Stream, 8, heap)
+	h2_test_reserve(s)
+	options := http2.Engine_Options {
+		max_stream_capacity = 8,
+		control_frame_bytes = 256,
+		header_sections     = 4,
+		enable_push         = false,
+		promise_policy      = .Decline,
+	}
+	config := http2.Config {
+		role                    = .Server,
+		limits                  = limits,
+		initial_stream_capacity = 8,
+	}
+	assert(http2.connection_init(&s._driver.engine, config, options, heap) == nil)
+	return s
+}
+
+h2_refusal_feed :: proc(s: ^H2_Server, wire: []u8, peer: ^H2_Pool_Peer) {
+	at := 0
+	for _ in 0 ..< 1000 {
+		fed := http2.connection_feed(&s._driver.engine, wire[at:], 1 << 20)
+		assert(fed.error == nil)
+		at += fed.consumed
+		h2_pool_drain(&s._driver.engine, peer, 1 << 30)
+		if at == len(wire) && fed.status != .Yield {
+			break
+		}
+	}
+}
+
+h2_refusal_server_free :: proc(s: ^H2_Server) {
+	heap := runtime.heap_allocator()
+	for st in s._requests {
+		if st != nil {
+			h2_server_free_stream(s, st)
+		}
+	}
+	delete(s._requests, heap)
+	delete(s._driver.reap, heap)
+	assert(http2.connection_destroy(&s._driver.engine) == nil)
+	h2_test_server_free(s, heap)
+}
+
+h2_refusal_resets :: proc(peer: ^H2_Pool_Peer) -> (stream: u32, code: u32, count: int) {
+	at := 0
+	for at + 9 <= len(peer.out) {
+		b := peer.out[at:]
+		n := int(b[0]) << 16 | int(b[1]) << 8 | int(b[2])
+		if b[3] == 3 && n == 4 {
+			stream = u32(b[5] & 0x7f) << 24 | u32(b[6]) << 16 | u32(b[7]) << 8 | u32(b[8])
+			code = u32(b[9]) << 24 | u32(b[10]) << 16 | u32(b[11]) << 8 | u32(b[12])
+			count += 1
+		}
+		at += 9 + n
+	}
+	return
+}
+
+@(test)
+h2_server_refuses_a_stream_once_its_request_blocks_run_out :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	region, allocated := mem.alloc_bytes(2 * REQUEST_BLOCK_BYTES, budget.BLOCK_ALIGNMENT)
+	assert(allocated == nil)
+	defer pool_region_free(region)
+	pool: budget.Block_Pool
+	testing.expect_value(
+		t,
+		budget.block_pool_init_fixed(&pool, region, REQUEST_BLOCK_BYTES, 2, nil),
+		budget.Allocator_Error.None,
+	)
+	defer budget.block_pool_destroy(&pool)
+	s := h2_refusal_server(&r, 0)
+	defer h2_refusal_server_free(s)
+	s._blocks = &pool
+	sink := H2_Refusal_Sink{s}
+	assert(http2.connection_sink(&s._driver.engine, h2_refusal_sink, &sink) == nil)
+	peer: H2_Pool_Peer
+	peer.out.allocator, peer.inbox.allocator = runtime.heap_allocator(), runtime.heap_allocator()
+	defer {
+		delete(peer.out)
+		delete(peer.inbox)
+	}
+	wire := make([dynamic]u8, runtime.heap_allocator())
+	defer delete(wire)
+	append(&wire, http2.CLIENT_PREFACE)
+	h2_pool_frame(&wire, 4, 0, 0, nil)
+	get := H2_ONE_GET
+	for id in ([3]u32{1, 3, 5}) {
+		h2_pool_frame(&wire, 1, 5, id, get[:])
+	}
+	h2_refusal_feed(s, wire[:], &peer)
+
+	held := 0
+	for st in s._requests {
+		if st != nil do held += 1
+	}
+	testing.expect_value(t, held, 2)
+	testing.expect_value(t, budget.block_pool_out(&pool), 2)
+	stream, code, count := h2_refusal_resets(&peer)
+	testing.expect_value(t, count, 1)
+	testing.expect_value(t, stream, u32(5))
+	testing.expect_value(t, code, u32(http2.Error_Code.Refused_Stream))
+}
+
+@(test)
+h2_server_answers_a_head_past_the_request_bytes_431 :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	s := h2_refusal_server(&r, REQUEST_BLOCK_BYTES)
+	defer h2_refusal_server_free(s)
+	value := make([]u8, REQUEST_BLOCK_BYTES, runtime.heap_allocator())
+	defer delete(value, runtime.heap_allocator())
+	for &b in value do b = 'v'
+	for bytes in ([2]int{REQUEST_BLOCK_BYTES / 2, REQUEST_BLOCK_BYTES}) {
+		fields := []hpack.Field {
+			{":method", "GET", false},
+			{":scheme", "https", false},
+			{":authority", "a.example", false},
+			{":path", "/", false},
+			{"x-large", string(value[:bytes]), false},
+		}
+		summary, validated := http2.headers_validate(fields, .Request)
+		testing.expect_value(t, validated, nil)
+		event := http2.Headers_Event {
+			stream  = {stream_id = u32(bytes)},
+			kind    = .Request,
+			summary = summary,
+		}
+		testing.expect(t, h2_server_open(s, event), "the request was admitted")
+		st := s._requests[0]
+		if st == nil {
+			continue
+		}
+		if bytes == REQUEST_BLOCK_BYTES {
+			testing.expect_value(t, st.answer, 431)
+			testing.expect(t, st.oversized && st.unhandled, "answered by the server itself")
+			testing.expect_value(t, len(st.request.headers), 0)
+			testing.expect_value(t, st.reason, Error(.Capacity))
+		} else {
+			testing.expect_value(t, st.answer, 0)
+			testing.expect(t, !st.oversized, "a head within the request bytes")
+			testing.expect_value(t, len(st.request.headers[0].value), bytes)
+		}
+		s._requests[0] = nil
+		s._high, s._slot_from = 0, 0
+		h2_server_free_stream(s, st)
+	}
 }

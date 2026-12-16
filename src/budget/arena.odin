@@ -78,6 +78,18 @@ arena_clear :: proc(arena: ^Arena) {
 	arena_release_after(arena, nil)
 }
 
+arena_wipe :: proc(arena: ^Arena) {
+	for block := arena.first; block != nil; block = block.next {
+		end := arena.offset if block == arena.current else block.bytes
+
+		assert(end >= ARENA_BLOCK_HEADER)
+		assert(end <= block.bytes)
+		used := (cast([^]u8)block)[ARENA_BLOCK_HEADER:end]
+		sanitizer.address_unpoison(used)
+		mem.zero_slice(used)
+	}
+}
+
 arena_unseed :: proc(arena: ^Arena) -> [^]u8 {
 	first := arena.first
 

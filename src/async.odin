@@ -187,6 +187,7 @@ Budget_Block_Pool :: budget.Block_Pool
 Budget_Block_Pool_Stats :: budget.Block_Pool_Stats
 BUDGET_BLOCK_ALIGNMENT :: budget.BLOCK_ALIGNMENT
 Budget_Block_Waiter :: budget.Block_Waiter
+Budget_Arena :: budget.Arena
 Budget_Arena_Guard :: budget.Arena_Guard
 Budget_Stats :: budget.Stats
 Budget_Allocation_Info :: budget.Allocation_Info

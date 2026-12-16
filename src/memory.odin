@@ -27,8 +27,6 @@ SERVER_H1_BUFFER_SHARE_PERCENT :: 5
 
 SERVER_CONNECTION_SHARE_PERCENT :: 20
 
-SERVER_REQUEST_RECORD_SHARE_PERCENT :: 2
-
 SERVER_WS_SESSION_SHARE_PERCENT :: 5
 
 SERVER_QUIC_STREAM_SHARE_PERCENT :: 10
@@ -45,17 +43,15 @@ SERVER_POOL_TLS_RECORD :: 4
 SERVER_POOL_TLS_BATCH :: 5
 SERVER_POOL_H1_BUFFER :: 6
 SERVER_POOL_CONNECTION :: 7
-SERVER_POOL_REQUEST_RECORD :: 8
-SERVER_POOL_WS_SESSION :: 9
-SERVER_POOL_QUIC_STREAM :: 10
-SERVER_POOLS :: 11
+SERVER_POOL_WS_SESSION :: 8
+SERVER_POOL_QUIC_STREAM :: 9
+SERVER_POOLS :: 10
 
 SERVER_MIN_BLOCKS_PER_SHARE :: 2
 SERVER_MIN_LARGE_PER_SHARE :: 1
 SERVER_MIN_H3_PER_SHARE :: 1
 SERVER_MIN_TLS_PER_SHARE :: 1
 SERVER_MIN_H1_BUFFERS_PER_SHARE :: 3
-SERVER_MIN_REQUEST_RECORDS_PER_SHARE :: 1
 SERVER_MIN_WS_SESSIONS :: 1
 SERVER_MIN_QUIC_STREAMS_PER_SHARE :: 4 * quic.STREAM_FLOOR_BLOCKS
 
@@ -128,7 +124,7 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 	plan := Server_Memory_Plan { limit_bytes = limit }
 	request, large: i64
 
-	if needs.protocols & { .HTTP1, .HTTP3 } != {} {
+	if needs.protocols & { .HTTP1, .HTTP2, .HTTP3 } != {} {
 		request = rest / 100 * SERVER_REQUEST_SHARE_PERCENT
 		large = request / 100 * SERVER_LARGE_SHARE_PERCENT
 	}
@@ -240,13 +236,6 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 		align  = budget.BLOCK_ALIGNMENT,
 	}
 
-	requests: i64
-	record := server_block_round(size_of(Server_Request))
-
-	if .HTTP2 in needs.protocols {
-		requests = rest / 100 * SERVER_REQUEST_RECORD_SHARE_PERCENT / i64(record)
-	}
-
 	sessions: i64
 
 	if needs.ws_session > 0 && needs.protocols & { .HTTP1, .HTTP2, .HTTP3 } != {} {
@@ -257,14 +246,6 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 		name    = "ws.session",
 		stride  = max(needs.ws_session, BUDGET_BLOCK_ALIGNMENT),
 		count   = int(sessions),
-		align   = budget.BLOCK_ALIGNMENT,
-		sharded = true,
-	}
-
-	plan.specs[SERVER_POOL_REQUEST_RECORD] = {
-		name    = "server.request",
-		stride  = record,
-		count   = int(requests),
 		align   = budget.BLOCK_ALIGNMENT,
 		sharded = true,
 	}
@@ -326,7 +307,7 @@ server_memory_connections :: proc(limit: i64, needs: Server_Memory_Shape) -> int
 server_memory_plan_enough :: proc(plan: Server_Memory_Plan, needs: Server_Memory_Shape) -> bool {
 	shares := needs.workers + 1
 
-	if needs.protocols & { .HTTP1, .HTTP3 } != {} {
+	if needs.protocols & { .HTTP1, .HTTP2, .HTTP3 } != {} {
 		blocks := plan.specs[SERVER_POOL_REQUEST_BLOCK].count
 		large := plan.specs[SERVER_POOL_REQUEST_LARGE].count
 
@@ -346,12 +327,6 @@ server_memory_plan_enough :: proc(plan: Server_Memory_Plan, needs: Server_Memory
 		buffers := plan.specs[SERVER_POOL_H1_BUFFER].count
 
 		if buffers / shares < SERVER_MIN_H1_BUFFERS_PER_SHARE do return false
-	}
-
-	if .HTTP2 in needs.protocols {
-		requests := plan.specs[SERVER_POOL_REQUEST_RECORD].count
-
-		if requests / shares < SERVER_MIN_REQUEST_RECORDS_PER_SHARE do return false
 	}
 
 	if needs.ws_session > 0 {
@@ -449,9 +424,8 @@ server_memory :: proc(s: ^Server) -> Server_Memory {
 		SERVER_POOL_TLS_RECORD    = &s._records.records,
 		SERVER_POOL_TLS_BATCH     = &s._records.batches,
 		SERVER_POOL_H1_BUFFER     = &s._blocks.buffers,
-		SERVER_POOL_REQUEST_RECORD = &s._records_pools.requests,
-		SERVER_POOL_WS_SESSION     = &s._records_pools.sessions,
-		SERVER_POOL_QUIC_STREAM    = &s._h3_requests.streams,
+		SERVER_POOL_WS_SESSION    = &s._records_pools.sessions,
+		SERVER_POOL_QUIC_STREAM   = &s._h3_requests.streams,
 	}
 
 	for pool, index in sharded {
@@ -678,7 +652,6 @@ server_leaked_ws_sessions :: proc() -> int {
 Server_Record_Pools :: struct {
 	connections: ^budget.Block_Pool,
 	connection:  budget.Block_Pool,
-	requests:    budget.Sharded_Pool,
 	sessions:    budget.Sharded_Pool,
 	storage:     []budget.Block_Pool,
 	allocator:   mem.Allocator,
@@ -703,7 +676,7 @@ server_record_pools_init :: proc(
 		s._slot_waiter = { wake = server_accept_slot_wake, user = s }
 	}
 
-	storage, error := make([]budget.Block_Pool, 2 * workers, p.allocator)
+	storage, error := make([]budget.Block_Pool, workers, p.allocator)
 
 	if error != nil {
 		server_record_pools_unwind(s)
@@ -723,22 +696,10 @@ server_record_pools_init :: proc(
 		p.keep = keep
 	}
 
-	sharded := [2]struct {
-		index: int,
-		pool:  ^budget.Sharded_Pool,
-	}{{ SERVER_POOL_REQUEST_RECORD, &p.requests }, { SERVER_POOL_WS_SESSION, &p.sessions }}
+	if planned := plan.specs[SERVER_POOL_WS_SESSION]; planned.count > 0 {
+		region := budget.region_slice(&s._region, plan, SERVER_POOL_WS_SESSION)
 
-	for entry, at in sharded {
-		planned := plan.specs[entry.index]
-
-		if planned.count == 0 {
-			continue
-		}
-
-		region := budget.region_slice(&s._region, plan, entry.index)
-		shards := storage[at * workers:][:workers]
-
-		if initialized := budget.sharded_pool_init(entry.pool, region, planned.stride, shards);
+		if initialized := budget.sharded_pool_init(&p.sessions, region, planned.stride, storage);
 		   initialized != .None {
 			server_record_pools_unwind(s)
 			return initialized
@@ -763,10 +724,6 @@ server_record_pools_destroy :: proc(s: ^Server) -> ^Server_WS_Keep {
 	if p.connections != nil {
 		assert(!s._slot_waiter.queued)
 		budget.block_pool_destroy(p.connections)
-	}
-
-	if p.requests.pools != nil {
-		budget.sharded_pool_destroy(&p.requests)
 	}
 
 	keep: ^Server_WS_Keep

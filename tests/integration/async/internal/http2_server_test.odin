@@ -429,6 +429,7 @@ h2_server_writes_while_a_handler_keeps_yielding :: proc(t: ^testing.T) {
 }
 
 H2S_MOVED_BODY :: 12345
+H2S_INLINE_BODY :: 1234
 
 H2S_Moved_End :: enum {
 	Read,
@@ -437,6 +438,7 @@ H2S_Moved_End :: enum {
 }
 
 H2S_Moved_Run :: struct {
+	size:     int,
 	r:        Runtime,
 	s:        Server,
 	task:     Task,
@@ -471,8 +473,8 @@ h2s_moved_allocator_proc :: proc(
 	sync.guard(&run.mutex)
 	if (mode == .Alloc || mode == .Alloc_Non_Zeroed) &&
 	   error == nil &&
-	   size >= H2S_MOVED_BODY &&
-	   size < H2S_MOVED_BODY + 256 {
+	   size >= run.size &&
+	   size < run.size + 256 {
 		run.bodies += 1
 		append(&run.live, raw_data(result))
 	}
@@ -490,8 +492,10 @@ h2s_moved_allocator_proc :: proc(
 H2S_NO_CREDIT :: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + "\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00"
 H2S_RESET :: "\x00\x00\x04\x03\x00\x00\x00\x00\x01\x00\x00\x00\x08"
 
-h2s_moved_case :: proc(t: ^testing.T, end: H2S_Moved_End) {
+h2s_moved_case :: proc(t: ^testing.T, end: H2S_Moved_End, size := H2S_MOVED_BODY) {
 	run := new(H2S_Moved_Run)
+	run.size = size
+	inline := size == H2S_INLINE_BODY
 	defer free(run)
 	defer delete(run.live)
 	testing.expect(t, init(&run.r, {workers = 1, task_capacity = 16, io_capacity = 32}) == nil)
@@ -504,11 +508,11 @@ h2s_moved_case :: proc(t: ^testing.T, end: H2S_Moved_End) {
 				run.begun = true
 				handler :: proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result {
 					run := cast(^H2S_Moved_Run)user
-					body := make([]u8, H2S_MOVED_BODY + 1, runtime.heap_allocator())
+					body := make([]u8, run.size + 1, runtime.heap_allocator())
 					for &octet, i in body {
 						octet = u8('a' + i % 26)
 					}
-					_ = response_bytes(response, 200, body[:H2S_MOVED_BODY])
+					_ = response_bytes(response, 200, body[:run.size])
 					for &octet in body {
 						octet = 'X'
 					}
@@ -575,8 +579,8 @@ h2s_moved_case :: proc(t: ^testing.T, end: H2S_Moved_End) {
 		}
 		testing.expect(t, c.ended && !c.gone, "the response ended")
 		testing.expect(t, intrinsics.atomic_load(&run.answered), "the handler answered")
-		testing.expect_value(t, len(c.payload), H2S_MOVED_BODY)
-		whole := len(c.payload) == H2S_MOVED_BODY
+		testing.expect_value(t, len(c.payload), size)
+		whole := len(c.payload) == size
 		for octet, i in c.payload {
 			if octet != u8('a' + i % 26) {
 				whole = false
@@ -584,7 +588,8 @@ h2s_moved_case :: proc(t: ^testing.T, end: H2S_Moved_End) {
 			}
 		}
 		testing.expect(t, whole, "the body arrived as the handler gave it")
-		testing.expect_value(t, intrinsics.atomic_load(&run.bodies), 1)
+		testing.expect_value(t, intrinsics.atomic_load(&run.bodies), 0 if inline else 1)
+		testing.expect_value(t, h2s_moved_held(run, inline, 0), 0)
 		return
 	}
 
@@ -603,7 +608,7 @@ h2s_moved_case :: proc(t: ^testing.T, end: H2S_Moved_End) {
 	testing.expect(t, intrinsics.atomic_load(&run.answered), "the handler answered")
 	h2s_read(&c)
 	testing.expect_value(t, c.data, 0)
-	testing.expect_value(t, h2s_moved_live(run), 1)
+	testing.expect_value(t, h2s_moved_held(run, inline, 1), 1)
 	if end == .Reset {
 		reset := H2S_RESET
 		_, sent = net.send_tcp(c.socket, transmute([]u8)reset)
@@ -612,15 +617,30 @@ h2s_moved_case :: proc(t: ^testing.T, end: H2S_Moved_End) {
 		net.close(c.socket)
 		closed = true
 	}
-	for h2s_moved_live(run) > 0 && time.tick_since(began) < 30 * time.Second {
+	for h2s_moved_held(run, inline, 0) > 0 && time.tick_since(began) < 30 * time.Second {
 		if !closed {
 			h2s_read(&c)
 		} else {
 			time.sleep(time.Millisecond)
 		}
 	}
-	testing.expect_value(t, h2s_moved_live(run), 0)
-	testing.expect_value(t, intrinsics.atomic_load(&run.bodies), 1)
+	testing.expect_value(t, h2s_moved_held(run, inline, 0), 0)
+	testing.expect_value(t, intrinsics.atomic_load(&run.bodies), 0 if inline else 1)
+}
+
+h2s_moved_held :: proc(run: ^H2S_Moved_Run, inline: bool, want: int) -> int {
+	if !inline {
+		return h2s_moved_live(run)
+	}
+
+	began := time.tick_now()
+	for {
+		used := server_memory(&run.s).pools[SERVER_POOL_REQUEST_BLOCK].used
+		if used == want || time.tick_since(began) > 5 * time.Second {
+			return used
+		}
+		time.sleep(time.Millisecond)
+	}
 }
 
 @(test)
@@ -634,4 +654,17 @@ h2_server_frees_a_moved_body_on_reset_and_close :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	h2s_moved_case(t, .Reset)
 	h2s_moved_case(t, .Close)
+}
+
+@(test)
+h2_server_sends_a_small_body_from_its_request_block :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	h2s_moved_case(t, .Read, H2S_INLINE_BODY)
+}
+
+@(test)
+h2_server_gives_back_a_held_body_block_on_reset_and_close :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	h2s_moved_case(t, .Reset, H2S_INLINE_BODY)
+	h2s_moved_case(t, .Close, H2S_INLINE_BODY)
 }

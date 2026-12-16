@@ -93,7 +93,6 @@ Server_Request :: struct {
 		Server_H3,
 	},
 	_server:   ^Server,
-	_pool:     ^budget.Block_Pool,
 	_owner:    ^Server_Connection,
 	_closed:   bool,
 	_reset:    bool,
@@ -1161,6 +1160,19 @@ response_bytes :: proc(
 
 	if via, h1 := r._via.(Server_H1); h1 {
 		fitted, error := h1_respond_bytes(via.connection, status, headers, body)
+
+		if error != nil {
+			return error
+		}
+
+		if fitted {
+			r._answered, r._inline = true, true
+			return {}
+		}
+	}
+
+	if via, h2 := r._via.(Server_H2); h2 {
+		fitted, error := h2_respond_bytes(via.server, via.request.id, status, body, headers)
 
 		if error != nil {
 			return error
@@ -2624,6 +2636,9 @@ server_connection_h2 :: proc(conn: ^Server_Connection) -> bool {
 		config.allocator = load_allocator(&conn._load)
 	}
 
+	config.request_bytes = s._config.request_bytes
+	config.blocks = block_pools_current(&s._blocks)
+
 	conn.h2 = server_connection_h2_record(conn)
 	if conn.h2 == nil {
 		return false
@@ -2864,7 +2879,11 @@ server_h2_handler :: proc(h2: ^H2_Server, request: ^H2_Request, user: rawptr) ->
 	rec := cast(^Server_Request)request.user
 
 	if rec == nil {
-		made := server_request_take(s)
+		made := cast(^Server_Request)h2_request_storage(
+			request,
+			size_of(Server_Request),
+			align_of(Server_Request),
+		)
 
 		if made == nil {
 			return .Done
@@ -2873,7 +2892,6 @@ server_h2_handler :: proc(h2: ^H2_Server, request: ^H2_Request, user: rawptr) ->
 		made^ = {
 			_via    = Server_H2{ h2, request },
 			_server = s,
-			_pool   = made._pool,
 			_peer   = stream_peer_identity(&conn.stream),
 		}
 
@@ -2883,46 +2901,18 @@ server_h2_handler :: proc(h2: ^H2_Server, request: ^H2_Request, user: rawptr) ->
 
 	result := server_call(s, rec)
 
+	if result == .Done && rec._inline && !request.closed {
+		rec._finished = true
+		return .Waiting
+	}
+
 	if result == .Done {
 		request.user = nil
 		server_answer_release(rec)
-		server_request_give(s, rec)
 		conn.exchanged = true
 	}
 
 	return result
-}
-
-server_request_take :: proc(s: ^Server) -> ^Server_Request {
-	pools := s._records_pools.requests.pools
-	worker := int(rt.current_worker())
-
-	if pools == nil || worker < 1 || worker > len(pools) {
-		rec, allocation := new(Server_Request, s._allocator)
-
-		return nil if allocation != nil else rec
-	}
-
-	pool := &pools[worker - 1]
-	slot, taken := budget.block_take(pool)
-
-	if taken != nil {
-		return nil
-	}
-
-	rec := cast(^Server_Request)slot
-	mem.zero_item(rec)
-	rec._pool = pool
-	return rec
-}
-
-server_request_give :: proc(s: ^Server, rec: ^Server_Request) {
-	if rec._pool == nil {
-		free(rec, s._allocator)
-		return
-	}
-
-	budget.block_give(rec._pool, cast([^]u8)rec)
 }
 
 server_h2_release_records :: proc(conn: ^Server_Connection) {
@@ -2937,7 +2927,6 @@ server_h2_release_records :: proc(conn: ^Server_Connection) {
 
 		rec := cast(^Server_Request)st.request.user
 		server_answer_release(rec)
-		server_request_give(conn.server, rec)
 		st.request.user = nil
 	}
 }

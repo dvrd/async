@@ -68,6 +68,8 @@ H2_Server_Config :: struct {
 	response_timeout:        time.Duration,
 	response_idle_timeout:   time.Duration,
 	max_connection_duration: time.Duration,
+	request_bytes:           int,
+	blocks:                  ^budget.Block_Pool,
 	allocator:               mem.Allocator,
 }
 
@@ -82,8 +84,8 @@ H2_Server :: struct {
 	_high:        int,
 	_slot_from:   int,
 	_rated:       int,
-	_spare:       [H2_SPARE_STREAMS]^H2_Server_Stream,
-	_spares:      int,
+	_blocks:      ^budget.Block_Pool,
+	_own_blocks:  budget.Block_Pool,
 	_dirty_head:  ^H2_Server_Stream,
 	_dirty_tail:  ^H2_Server_Stream,
 	_passes:      u64,
@@ -262,6 +264,7 @@ h2_server_begin :: proc(
 
 	s._self = s
 	s._config = settings
+	s._blocks = settings.blocks
 	s._handler = handler
 	s._user = user
 	s._requests = requests
@@ -427,9 +430,9 @@ h2_server_destroy :: proc(s: ^H2_Server) {
 	s._dirty_head, s._dirty_tail = nil, nil
 	s._ready_head, s._ready_tail, s._ready_count = nil, nil, 0
 	s._due_count = 0
-	h2_server_free_spares(s)
 	allocator := s._config.allocator
 	h2_driver_destroy(d)
+	h2_server_blocks_destroy(s)
 	delete(s._requests, allocator)
 	delete(s._schedule, allocator)
 	any_thread_zero(s, offset_of(H2_Server, _gate))
@@ -709,6 +712,7 @@ h2_server_send_head :: proc(
 	s: ^H2_Server,
 	st: ^H2_Server_Stream,
 	head: http.Response_Head,
+	end := false,
 ) -> bool {
 	d := &s._driver
 
@@ -727,12 +731,96 @@ h2_server_send_head :: proc(
 		h2_driver_date(d),
 	)
 
-	if !built || http2.connection_send_headers(&d.engine, st.handle, fields, false) != nil {
+	if !built || http2.connection_send_headers(&d.engine, st.handle, fields, end) != nil {
 		return false
 	}
 
-	st.head_sent, st.answered = true, true
+	st.head_sent, st.answered, st.final_sent = true, true, end
 	return true
+}
+
+h2_respond_bytes :: proc(
+	s: ^H2_Server,
+	id: H2_Stream_Id,
+	status: int,
+	body: []u8,
+	headers: []http.Header,
+) -> (
+	fitted: bool,
+	error: Error,
+) {
+	st, found := h2_server_stream(s, id)
+
+	if found != nil {
+		return false, found
+	}
+
+	if st.request.closed {
+		return false, h2_server_closed(st)
+	}
+
+	if st.oversized {
+		return false, st.reason
+	}
+
+	if st.exchange != nil || st.tunnel != nil || st.answered || st.final_sent {
+		return false, .Wrong_Phase
+	}
+
+	if status < 200 {
+		return false, General_Error.Invalid_Config
+	}
+
+	head := http.Response_Head {
+		status         = status,
+		headers        = headers,
+		content_length = i64(len(body)),
+	}
+
+	if invalid := http.response_head_validate(head, upgrade = status == 426); invalid != nil {
+		return false, server_exchange_error(http_cause(invalid))
+	}
+
+	allowed := len(body) > 0 && http.response_body_allowed(status, st.request.method)
+	mark := budget.arena_mark(&st.arena)
+	copied: []u8
+
+	if allowed {
+		if st.arena.pool == nil {
+			return false, nil
+		}
+
+		if len(body) > st.arena.pool.block_bytes - budget.ARENA_BLOCK_HEADER {
+			return false, nil
+		}
+
+		storage, failed := budget.arena_alloc(&st.arena, len(body), 1, false)
+
+		if failed != nil {
+			return false, nil
+		}
+
+		copy(storage, body)
+		copied = storage
+	}
+
+	if !h2_server_send_head(s, st, head, !allowed) {
+		if copied != nil {
+			budget.arena_rewind(&st.arena, mark)
+		}
+
+		return false, nil
+	}
+
+	st.inline = copied
+	if s._handling {
+		st.deadline_pending = true
+	} else {
+		st.deadline = h2_server_stream_deadline(s, st)
+	}
+
+	h2_server_ready(st)
+	return true, nil
 }
 
 h2_server_answer :: proc(s: ^H2_Server, st: ^H2_Server_Stream, x: ^Exchange_Body) {
@@ -1147,7 +1235,7 @@ H2_PASSES :: 8
 H2_STEPS :: 8
 H2_OUTPUT_STEPS :: 3
 H2_HANDLER_YIELDS :: 4
-H2_SPARE_STREAMS :: 8
+H2_SPARE_BLOCKS :: 4
 H2_HELD_RESUMES :: 16
 H2_REFILL_TOKENS :: 50
 H2_LIFECYCLE_WORK :: 32
@@ -2678,7 +2766,9 @@ H2_Server_Stream :: struct {
 	request:                  H2_Request,
 	handle:                   http2.Stream_Handle,
 	input:                    H2_Input,
-	storage:                  []u8,
+	arena:                    budget.Arena,
+	pins:                     int,
+	inline:                   []u8,
 	trailer_storage:          []u8,
 	binding:                  Budget_Binding,
 	exchange:                 ^Exchange_Body,
@@ -2793,6 +2883,13 @@ h2_server_config_resolve :: proc(config: H2_Server_Config) -> (H2_Server_Config,
 	if result.max_request_body_bytes == 0 {
 		result.max_request_body_bytes = http.DEFAULT_MAX_BODY_SIZE
 	}
+
+	if result.request_bytes == 0 {
+		result.request_bytes = H1_DEFAULT_REQUEST_BYTES
+	}
+
+	if result.request_bytes < REQUEST_BLOCK_BYTES { return result, limits, false }
+	if result.request_bytes > H1_MAX_REQUEST_BYTES { return result, limits, false }
 
 	if result.max_request_body_bytes < 0 { return result, limits, false }
 	if result.max_request_body_bytes > http.MAX_BODY_SIZE { return result, limits, false }
@@ -2928,6 +3025,10 @@ h2_server_busy :: proc(owner: rawptr) -> bool {
 
 		if pending, ok := http2.connection_stream_output_pending(&d.engine, st.handle);
 		   ok && pending {
+			return true
+		}
+
+		if len(st.inline) > 0 {
 			return true
 		}
 
@@ -3087,7 +3188,21 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 
 	summary := event.summary if !event.oversized else {}
 
-	if !h2_server_resources(s, st) || !h2_server_copy_request(st, summary) {
+	if !h2_server_resources(s, st) {
+		h2_server_free_stream(s, st)
+		return false
+	}
+
+	request_bytes := h2_server_request_bytes(s)
+	copied := h2_server_copy_request(st, summary, request_bytes)
+	oversized := event.oversized || copied == .Oversized
+
+	if copied == .Oversized {
+		summary = {}
+		copied = h2_server_copy_request(st, summary, request_bytes)
+	}
+
+	if copied != .Copied {
 		h2_server_free_stream(s, st)
 		return false
 	}
@@ -3108,7 +3223,7 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 			h2_expects_continue(st.request.headers)
 	h2_server_mark(st)
 	st.deadline = h2_server_stream_deadline(s, st)
-	if event.oversized {
+	if oversized {
 		st.unhandled, st.answer = true, 431
 		h2_server_oversized(s, st)
 	} else if st.request.method == "CONNECT" && st.request.protocol == "" {
@@ -3257,7 +3372,17 @@ request_cookies_join :: proc(storage: []u8, at: ^int, fields: []$T) -> string {
 	return string(storage[start:at^])
 }
 
-h2_server_copy_request :: proc(st: ^H2_Server_Stream, summary: http2.Header_Summary) -> bool {
+H2_Copy :: enum u8 {
+	Copied,
+	Oversized,
+	Refused,
+}
+
+h2_server_copy_request :: proc(
+	st: ^H2_Server_Stream,
+	summary: http2.Header_Summary,
+	request_bytes: int,
+) -> H2_Copy {
 	authority := summary.authority
 
 	if len(authority) == 0 {
@@ -3296,21 +3421,20 @@ h2_server_copy_request :: proc(st: ^H2_Server_Stream, summary: http2.Header_Summ
 		bytes += len(value)
 	}
 
-	allocator := st.request.allocator
-	storage, failed := make([]u8, bytes, allocator)
+	views := count * size_of(http.Header)
+
+	if views + bytes > request_bytes - budget.ARENA_BLOCK_HEADER {
+		return .Oversized
+	}
+
+	block, failed := budget.arena_alloc(&st.arena, views + bytes, align_of(http.Header), false)
 
 	if failed != nil {
-		return false
+		return .Refused
 	}
 
-	headers, failure := make([]http.Header, count, allocator)
-
-	if failure != nil {
-		delete(storage, allocator)
-		return false
-	}
-
-	st.storage = storage
+	headers := ([^]http.Header)(raw_data(block))[:count]
+	storage := block[views:]
 	at := 0
 	clone :: proc(storage: []u8, at: ^int, value: string) -> string {
 		start := at^
@@ -3376,17 +3500,14 @@ h2_server_copy_request :: proc(st: ^H2_Server_Stream, summary: http2.Header_Summ
 	}
 
 	if refused || index != count || at != bytes {
-		st.storage = nil
-		delete(headers, allocator)
-		delete(storage, allocator)
-		return false
+		return .Refused
 	}
 
 	st.request.method, st.request.scheme, st.request.authority = copies[0], copies[1], copies[2]
 	st.request.path, st.request.protocol = copies[3], copies[4]
-	st.request.headers = headers
+	st.request.headers = headers if count > 0 else nil
 
-	return true
+	return .Copied
 }
 
 h2_request_regular_size :: proc(fields: []hpack.Field) -> (count, bytes: int) {
@@ -3621,9 +3742,10 @@ h2_server_free_stream :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 	}
 
 	allocator := st.request.allocator
+	st.request.headers = nil
+	st.inline = nil
 
 	if allocator.procedure != nil {
-		h2_headers_free(&st.request.headers, &st.storage, allocator)
 		h2_headers_free(&st.request.trailers, &st.trailer_storage, allocator)
 		h2_headers_free(&st.response_trailers, &st.response_trailer_storage, allocator)
 	}
@@ -3633,40 +3755,115 @@ h2_server_free_stream :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 		budget.release_scope(&st.request.scope)
 	}
 
-	if s._spares < len(s._spare) {
-		s._spare[s._spares] = st
-		s._spares += 1
-		return
-	}
-
-	free(st, d.allocator)
+	h2_server_stream_unpin(st)
 }
 
-h2_server_free_spares :: proc(s: ^H2_Server) {
-	for &st in s._spare[:s._spares] {
-		free(st, s._driver.allocator)
-		st = nil
+h2_server_blocks :: proc(s: ^H2_Server) -> ^budget.Block_Pool {
+	if s._blocks != nil {
+		return s._blocks
 	}
 
-	s._spares = 0
-}
-
-h2_server_stream_new :: proc(s: ^H2_Server) -> ^H2_Server_Stream {
-	if s._spares > 0 {
-		s._spares -= 1
-		st := s._spare[s._spares]
-		s._spare[s._spares] = nil
-		st^ = {}
-		return st
+	config := budget.Block_Pool_Config {
+		block_bytes = REQUEST_BLOCK_BYTES,
+		keep        = H2_SPARE_BLOCKS,
+		backing     = s._driver.allocator,
 	}
 
-	st, allocation := new(H2_Server_Stream, s._driver.allocator)
-
-	if allocation != nil {
+	if budget.block_pool_init(&s._own_blocks, config) != .None {
 		return nil
 	}
 
+	s._blocks = &s._own_blocks
+	return s._blocks
+}
+
+h2_server_blocks_destroy :: proc(s: ^H2_Server) {
+	if s._blocks == &s._own_blocks {
+		budget.block_pool_destroy(&s._own_blocks)
+	}
+
+	s._blocks = nil
+}
+
+h2_server_request_bytes :: proc(s: ^H2_Server) -> int {
+	if s._config.request_bytes > 0 {
+		return s._config.request_bytes
+	}
+
+	return H1_DEFAULT_REQUEST_BYTES
+}
+
+h2_server_stream_new :: proc(s: ^H2_Server) -> ^H2_Server_Stream {
+	pool := h2_server_blocks(s)
+
+	if pool == nil {
+		return nil
+	}
+
+	assert(pool.block_bytes >= budget.ARENA_BLOCK_HEADER + size_of(H2_Server_Stream))
+	arena: budget.Arena
+
+	limit := h2_server_request_bytes(s) + 2 * pool.block_bytes
+
+	if budget.arena_init(&arena, pool, {}, limit) != .None {
+		return nil
+	}
+
+	size, alignment := size_of(H2_Server_Stream), align_of(H2_Server_Stream)
+	record, failed := budget.arena_alloc(&arena, size, alignment)
+
+	if failed != nil {
+		budget.arena_destroy(&arena)
+		return nil
+	}
+
+	assert(rawptr(raw_data(record)) == rawptr(uintptr(arena.first) + budget.ARENA_BLOCK_HEADER))
+	st := cast(^H2_Server_Stream)raw_data(record)
+	st.arena = arena
+	st.pins = 1
 	return st
+}
+
+h2_server_stream_pin :: proc(st: ^H2_Server_Stream) {
+	assert(st.pins > 0)
+	st.pins += 1
+}
+
+h2_server_stream_unpin :: proc(st: ^H2_Server_Stream) {
+	if st.arena.pool == nil {
+		return
+	}
+
+	assert(st.pins > 0)
+	st.pins -= 1
+
+	if st.pins > 0 {
+		return
+	}
+
+	arena := st.arena
+	budget.arena_wipe(&arena)
+	budget.arena_destroy(&arena)
+}
+
+h2_server_inline_release :: proc(storage: []u8, user: rawptr) {
+	h2_server_stream_unpin(cast(^H2_Server_Stream)user)
+}
+
+h2_request_storage :: proc(request: ^H2_Request, size, alignment: int) -> rawptr {
+	st := container_of(request, H2_Server_Stream, "request")
+
+	if st.arena.pool == nil {
+		return nil
+	}
+
+	storage, failed := budget.arena_alloc(&st.arena, size, alignment, false)
+
+	if failed != nil {
+		return nil
+	}
+
+	return raw_data(storage)
 }
 
 h2_server_mark :: proc(st: ^H2_Server_Stream) {
@@ -4025,6 +4222,10 @@ h2_server_body_rated :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 }
 
 h2_server_exchange_ready :: proc(st: ^H2_Server_Stream) -> bool {
+	if len(st.inline) > 0 {
+		return true
+	}
+
 	x := st.exchange
 
 	if x == nil {
@@ -4801,6 +5002,71 @@ h2_server_pool_check :: proc(s: ^H2_Server) {
 	assert(output.pool_free <= woken, "a free pool chunk is left while requests wait for one")
 }
 
+h2_server_output_inline :: proc(
+	s: ^H2_Server,
+	st: ^H2_Server_Stream,
+	output: http2.Stream_Output,
+	wait: ^H2_Server_Wait,
+) -> bool {
+	d := &s._driver
+	source := st.inline
+	assert(len(source) > 0)
+	assert(st.head_sent && !st.final_sent)
+	open := min(output.window, output.connection_window)
+	least := min(i64(http2.data_frame_min_effective(d.limits)), i64(len(source)))
+
+	if open < least {
+		st.credit_least = least
+		wait^ = .Credit
+		return false
+	}
+
+	if !output.room || h2_server_pool_barrier(s) && !st.pool_woken {
+		wait^ = .Pool
+		return false
+	}
+
+	amount := min(len(source), d.limits.frame_payload_bytes, int(open))
+	last := amount == len(source)
+	chunk := owned.Chunk {
+		data      = source[:amount],
+		storage   = source[:amount],
+		release   = h2_server_inline_release,
+		user_data = st,
+	}
+
+	h2_server_stream_pin(st)
+	sent := http2.connection_send_data(
+		&d.engine,
+		st.handle,
+		&chunk,
+		last,
+		{ release_frees_storage = true },
+	)
+
+	if sent != nil {
+		st.pins -= 1
+		assert(st.pins > 0)
+		if sent == http2.HTTP2_Error.Limit_Exceeded {
+			d.yield = true
+			wait^ = .Pool
+			return false
+		}
+
+		_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)
+		h2_server_close(s, st, true)
+		return true
+	}
+
+	h2_server_pool_unwake(s, st)
+	st.pool_kept = false
+	st.inline = source[amount:]
+	st.sent += i64(amount)
+	st.final_sent = last
+	st.deadline = h2_server_stream_deadline(s, st)
+	return true
+}
+
 h2_server_output_moved :: proc(
 	s: ^H2_Server,
 	st: ^H2_Server_Stream,
@@ -4932,6 +5198,10 @@ h2_server_output :: proc(
 		st.head_sent, st.final_sent = true, true
 		st.deadline = h2_server_stream_deadline(s, st)
 		return true
+	}
+
+	if len(st.inline) > 0 {
+		return h2_server_output_inline(s, st, output, wait)
 	}
 
 	x := st.exchange

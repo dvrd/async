@@ -915,43 +915,6 @@ server_ends_a_request_answered_inline :: proc(t: ^testing.T) {
 }
 
 @(test)
-server_request_records_come_from_the_worker_shard :: proc(t: ^testing.T) {
-	stride := server_block_round(size_of(Server_Request))
-	region, allocated := mem.alloc_bytes(4 * stride, budget.BLOCK_ALIGNMENT)
-	assert(allocated == nil)
-	defer pool_region_free(region)
-	storage: [1]budget.Block_Pool
-	s := Server {
-		_allocator = context.allocator,
-	}
-	initialized := budget.sharded_pool_init(&s._records_pools.requests, region, stride, storage[:])
-	testing.expect_value(t, initialized, budget.Allocator_Error.None)
-	defer budget.sharded_pool_destroy(&s._records_pools.requests)
-
-	allocated_rec := server_request_take(&s)
-	testing.expect(t, allocated_rec != nil && allocated_rec._pool == nil, "off the workers: allocated")
-	server_request_give(&s, allocated_rec)
-
-	saved := rt._worker_number
-	rt._worker_number = 1
-	defer rt._worker_number = saved
-	records: [4]^Server_Request
-	for &rec in records {
-		rec = server_request_take(&s)
-		testing.expect(t, rec != nil && rec._pool == &storage[0], "from the shard")
-	}
-	testing.expect(t, server_request_take(&s) == nil, "every record out")
-	server_request_give(&s, records[1])
-	again := server_request_take(&s)
-	testing.expect(t, again == records[1], "the record given back")
-	testing.expect(t, again.user == nil && again._via == nil, "zeroed")
-	for rec in records {
-		server_request_give(&s, rec)
-	}
-	testing.expect_value(t, budget.sharded_pool_view(&s._records_pools.requests, "").used, 0)
-}
-
-@(test)
 server_h3_stats_outlive_the_listener :: proc(t: ^testing.T) {
 	s: Server
 	s._self = &s

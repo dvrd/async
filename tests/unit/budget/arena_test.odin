@@ -403,3 +403,31 @@ arena_guarded_allocator_is_an_arena_allocator_behind_its_guard :: proc(t: ^testi
 	_, gone := mem.alloc_bytes(100, allocator = allocator)
 	testing.expect_value(t, gone, mem.Allocator_Error.Out_Of_Memory)
 }
+
+@(test)
+arena_wipe_zeroes_every_byte_handed_out :: proc(t: ^testing.T) {
+	f: Arena_Fixture
+	arena_fixture_init(&f, 256)
+	defer arena_fixture_destroy(t, &f)
+	arena: Arena
+	testing.expect_value(t, arena_init(&arena, &f.pool), Scope_Error.None)
+	defer arena_destroy(&arena)
+	first, first_error := arena_alloc(&arena, 100, 1, false)
+	testing.expect_value(t, first_error, nil)
+	second, second_error := arena_alloc(&arena, 150, 1, false)
+	testing.expect_value(t, second_error, nil)
+	testing.expect_value(t, arena.stats.blocks, 2)
+	for &b in first do b = 0xa5
+	for &b in second do b = 0x5a
+	current, offset := arena.current, arena.offset
+	arena_wipe(&arena)
+	testing.expect(t, arena.current == current, "the arena keeps its place")
+	testing.expect_value(t, arena.offset, offset)
+	testing.expect_value(t, arena.stats.blocks, 2)
+	for b in first do testing.expect_value(t, b, u8(0))
+	for b in second do testing.expect_value(t, b, u8(0))
+	empty: Arena
+	testing.expect_value(t, arena_init(&empty, &f.pool), Scope_Error.None)
+	arena_wipe(&empty)
+	testing.expect(t, empty.first == nil, "an empty arena stays empty")
+}

@@ -1173,6 +1173,17 @@ internal	Budget_Allocator_Error.Invalid_Argument	member	-
 internal	Budget_Allocator_Error.Overflow	member	-
 internal	Budget_Allocator_Error.Unsupported_Mode	member	-
 internal	Budget_Allocator_Error.Exhausted	member	-
+internal	Budget_Arena	alias	budget.Arena
+internal	Budget_Arena	target	struct
+internal	Budget_Arena.pool	field	^Block_Pool
+internal	Budget_Arena.scope	field	Scope
+internal	Budget_Arena.lease	field	Lease
+internal	Budget_Arena.first	field	^Arena_Block
+internal	Budget_Arena.current	field	^Arena_Block
+internal	Budget_Arena.offset	field	int
+internal	Budget_Arena.last	field	rawptr
+internal	Budget_Arena.limit_bytes	field	int
+internal	Budget_Arena.stats	field	Arena_Stats
 internal	Budget_Arena_Guard	alias	budget.Arena_Guard
 internal	Budget_Arena_Guard	target	struct
 internal	Budget_Arena_Guard.arena	field	^Arena
@@ -1639,6 +1650,10 @@ internal	H2_Client_Config.decode	field	bit_set[Coding]
 internal	H2_Client_Config.allocator	field	mem.Allocator
 internal	H2_Connection	alias	http2_api.Connection
 internal	H2_Connection	target	struct
+internal	H2_Copy	enum	enum u8
+internal	H2_Copy.Copied	member	-
+internal	H2_Copy.Oversized	member	-
+internal	H2_Copy.Refused	member	-
 internal	H2_DATE_SHAPE	const	untyped string
 internal	H2_DEFAULT_BODY_MIN_RATE	const	untyped integer
 internal	H2_DEFAULT_BODY_RATE_GRACE	const	type_of(time.Second)
@@ -1924,7 +1939,7 @@ internal	H2_Role	target	enum u8
 internal	H2_Role.Client	member	-
 internal	H2_Role.Server	member	-
 internal	H2_SERVER_DEFAULT_LIMITS	const	H2_Limits
-internal	H2_SPARE_STREAMS	const	untyped integer
+internal	H2_SPARE_BLOCKS	const	untyped integer
 internal	H2_STEPS	const	untyped integer
 internal	H2_Server	struct	struct
 internal	H2_Server_Config.limits	field	H2_Limits
@@ -1945,6 +1960,8 @@ internal	H2_Server_Config.response_rate_grace	field	time.Duration
 internal	H2_Server_Config.response_timeout	field	time.Duration
 internal	H2_Server_Config.response_idle_timeout	field	time.Duration
 internal	H2_Server_Config.max_connection_duration	field	time.Duration
+internal	H2_Server_Config.request_bytes	field	int
+internal	H2_Server_Config.blocks	field	^budget.Block_Pool
 internal	H2_Server_Config.allocator	field	mem.Allocator
 internal	H2_Server_Credit	enum	enum u8
 internal	H2_Server_Credit.None	member	-
@@ -1961,7 +1978,9 @@ internal	H2_Server_Stream	struct	struct
 internal	H2_Server_Stream.request	field	H2_Request
 internal	H2_Server_Stream.handle	field	http2.Stream_Handle
 internal	H2_Server_Stream.input	field	H2_Input
-internal	H2_Server_Stream.storage	field	[]u8
+internal	H2_Server_Stream.arena	field	budget.Arena
+internal	H2_Server_Stream.pins	field	int
+internal	H2_Server_Stream.inline	field	[]u8
 internal	H2_Server_Stream.trailer_storage	field	[]u8
 internal	H2_Server_Stream.binding	field	Budget_Binding
 internal	H2_Server_Stream.exchange	field	^Exchange_Body
@@ -2874,7 +2893,6 @@ internal	SERVER_MIN_H1_BUFFERS_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_H3_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_LARGE_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_QUIC_STREAMS_PER_SHARE	const	type_of(quic.STREAM_FLOOR_BLOCKS)
-internal	SERVER_MIN_REQUEST_RECORDS_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_TLS_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_WS_SESSIONS	const	untyped integer
 internal	SERVER_POOLS	const	untyped integer
@@ -2885,7 +2903,6 @@ internal	SERVER_POOL_H3_REQUEST	const	untyped integer
 internal	SERVER_POOL_QUIC_STREAM	const	untyped integer
 internal	SERVER_POOL_REQUEST_BLOCK	const	untyped integer
 internal	SERVER_POOL_REQUEST_LARGE	const	untyped integer
-internal	SERVER_POOL_REQUEST_RECORD	const	untyped integer
 internal	SERVER_POOL_TLS_BATCH	const	untyped integer
 internal	SERVER_POOL_TLS_RECORD	const	untyped integer
 internal	SERVER_POOL_WS_SESSION	const	untyped integer
@@ -2894,7 +2911,6 @@ internal	SERVER_RECORD_EVICT_BATCH	const	untyped integer
 internal	SERVER_RECORD_EVICT_QUIET	alias	time.Second
 internal	SERVER_RECORD_TEND	const	type_of(time.Millisecond)
 internal	SERVER_RECORD_WAIT_SHED	const	untyped integer
-internal	SERVER_REQUEST_RECORD_SHARE_PERCENT	const	untyped integer
 internal	SERVER_REQUEST_SHARE_PERCENT	const	untyped integer
 internal	SERVER_SEND_BUFFER	const	untyped integer
 internal	SERVER_TLS_CONNECTION_BATCHES	const	untyped integer
@@ -2992,7 +3008,6 @@ internal	Server_Memory_Shape.ws_session	field	int
 internal	Server_Record_Pools	struct	struct
 internal	Server_Record_Pools.connections	field	^budget.Block_Pool
 internal	Server_Record_Pools.connection	field	budget.Block_Pool
-internal	Server_Record_Pools.requests	field	budget.Sharded_Pool
 internal	Server_Record_Pools.sessions	field	budget.Sharded_Pool
 internal	Server_Record_Pools.storage	field	[]budget.Block_Pool
 internal	Server_Record_Pools.allocator	field	mem.Allocator
@@ -3939,7 +3954,9 @@ internal	h2_request_body_min_rate	proc	proc(s: ^H2_Server, id: H2_Stream_Id, rat
 internal	h2_request_defer	proc	proc(s: ^H2_Server, id: H2_Stream_Id) -> (Deferred_Producer, Error)
 internal	h2_request_read	proc	proc(s: ^H2_Server, id: H2_Stream_Id, buffer: []u8) -> (int, Error)
 internal	h2_request_regular_size	proc	proc(fields: []hpack.Field) -> (count, bytes: int)
+internal	h2_request_storage	proc	proc(request: ^H2_Request, size, alignment: int) -> rawptr
 internal	h2_respond	proc	proc(s: ^H2_Server, id: H2_Stream_Id, x: ^Exchange_Body) -> Error
+internal	h2_respond_bytes	proc	proc(s: ^H2_Server, id: H2_Stream_Id, status: int, body: []u8, headers: []http.Header) -> (fitted: bool, error: Error)
 internal	h2_respond_trailers	proc	proc(s: ^H2_Server, id: H2_Stream_Id, trailers: []http.Header) -> Error
 internal	h2_response_deadline	proc	proc(s: ^H2_Server, id: H2_Stream_Id, deadline: Deadline) -> Error
 internal	h2_response_fields	proc	proc(fields: []hpack.Field, names: []u8, status: int, headers: []http.Header, content_length: i64, with_length: bool, method := "", date := "") -> ([]hpack.Field, bool)
@@ -3949,6 +3966,8 @@ internal	h2_scope_streams	proc	proc(scope: Budget_Scope, limits: Budget_Limits) 
 internal	h2_server_answer	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, x: ^Exchange_Body)
 internal	h2_server_any_request	proc	proc(s: ^H2_Server) -> bool
 internal	h2_server_begin	proc	proc(s: ^H2_Server, task: ^Task, stream: ^Stream, config: H2_Server_Config, handler: H2_Handler, user: rawptr) -> Error
+internal	h2_server_blocks	proc	proc(s: ^H2_Server) -> ^budget.Block_Pool
+internal	h2_server_blocks_destroy	proc	proc(s: ^H2_Server)
 internal	h2_server_body_movable	proc	proc(s: ^H2_Server, chunk: ^owned.Chunk) -> bool
 internal	h2_server_body_rate	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool
 internal	h2_server_body_rated	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool
@@ -3961,7 +3980,7 @@ internal	h2_server_close_step	proc	proc(s: ^H2_Server) -> (result: Resume_Result
 internal	h2_server_closed	proc	proc(st: ^H2_Server_Stream) -> Error
 internal	h2_server_config_resolve	proc	proc(config: H2_Server_Config) -> (H2_Server_Config, H2_Limits, bool)
 internal	h2_server_continue	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> Error
-internal	h2_server_copy_request	proc	proc(st: ^H2_Server_Stream, summary: http2.Header_Summary) -> bool
+internal	h2_server_copy_request	proc	proc(st: ^H2_Server_Stream, summary: http2.Header_Summary, request_bytes: int) -> H2_Copy
 internal	h2_server_credit_check	proc	proc(s: ^H2_Server)
 internal	h2_server_credit_leave	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_credit_park	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
@@ -3982,14 +4001,15 @@ internal	h2_server_exchange_ready	proc	proc(st: ^H2_Server_Stream) -> bool
 internal	h2_server_failure	proc	proc(s: ^H2_Server) -> Error
 internal	h2_server_find	proc	proc(s: ^H2_Server, handle: http2.Stream_Handle) -> ^H2_Server_Stream
 internal	h2_server_free_slot	proc	proc(s: ^H2_Server) -> int
-internal	h2_server_free_spares	proc	proc(s: ^H2_Server)
 internal	h2_server_free_stream	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_has_streams	proc	proc(owner: rawptr) -> bool
+internal	h2_server_inline_release	proc	proc(storage: []u8, user: rawptr)
 internal	h2_server_mark	proc	proc(st: ^H2_Server_Stream)
 internal	h2_server_next_deadline	proc	proc(s: ^H2_Server) -> Deadline
 internal	h2_server_open	proc	proc(s: ^H2_Server, event: http2.Headers_Event) -> bool
 internal	h2_server_output	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, wait: ^H2_Server_Wait, known: ^http2.Stream_Output = nil) -> bool
 internal	h2_server_output_failed	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, sent: http2.Error)
+internal	h2_server_output_inline	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, output: http2.Stream_Output, wait: ^H2_Server_Wait) -> bool
 internal	h2_server_output_moved	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> (output: http2.Stream_Output, read: bool)
 internal	h2_server_output_watch	proc	proc(user: rawptr, stream: http2.Stream_Handle)
 internal	h2_server_outputs	proc	proc(s: ^H2_Server) -> bool
@@ -4015,12 +4035,13 @@ internal	h2_server_ready_take	proc	proc(s: ^H2_Server) -> ^H2_Server_Stream
 internal	h2_server_ready_woken	proc	proc(st: ^H2_Server_Stream)
 internal	h2_server_release	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_request	proc	proc(s: ^H2_Server, id: H2_Stream_Id) -> ^H2_Server_Stream
+internal	h2_server_request_bytes	proc	proc(s: ^H2_Server) -> int
 internal	h2_server_reserve	proc	proc(s: ^H2_Server, slots: int, allocator: mem.Allocator) -> mem.Allocator_Error
 internal	h2_server_resources	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool
 internal	h2_server_resume	proc	proc(s: ^H2_Server) -> Resume_Result
 internal	h2_server_run_handlers	proc	proc(s: ^H2_Server) -> bool
 internal	h2_server_schedule	proc	proc(s: ^H2_Server)
-internal	h2_server_send_head	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, head: http.Response_Head) -> bool
+internal	h2_server_send_head	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, head: http.Response_Head, end := false) -> bool
 internal	h2_server_shutdown	proc	proc(s: ^H2_Server, deadline: Deadline)
 internal	h2_server_slot_set	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_slots	proc	proc(s: ^H2_Server) -> []^H2_Server_Stream
@@ -4029,6 +4050,8 @@ internal	h2_server_step	proc	proc(s: ^H2_Server) -> (result: Resume_Result, more
 internal	h2_server_stream	proc	proc(s: ^H2_Server, id: H2_Stream_Id) -> (^H2_Server_Stream, Error)
 internal	h2_server_stream_deadline	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> Deadline
 internal	h2_server_stream_new	proc	proc(s: ^H2_Server) -> ^H2_Server_Stream
+internal	h2_server_stream_pin	proc	proc(st: ^H2_Server_Stream)
+internal	h2_server_stream_unpin	proc	proc(st: ^H2_Server_Stream)
 internal	h2_server_trailers	proc	proc(st: ^H2_Server_Stream, fields: []hpack.Field) -> bool
 internal	h2_server_trailers_oversized	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_tunnel_changed	proc	proc(owner: rawptr, state: ^H2_Tunnel_State)
@@ -4463,9 +4486,7 @@ internal	server_record_wait_shed_skip	proc	proc(waiter: ^budget.Block_Waiter) ->
 internal	server_records_tend	proc	proc(s: ^Server)
 internal	server_release	proc	proc(s: ^Server)
 internal	server_request_bytes	proc	proc(request_bytes: int) -> int
-internal	server_request_give	proc	proc(s: ^Server, rec: ^Server_Request)
 internal	server_request_headers	proc	proc(r: ^Server_Request) -> []HTTP_Header
-internal	server_request_take	proc	proc(s: ^Server) -> ^Server_Request
 internal	server_shed_idle	proc	proc(s: ^Server)
 internal	server_stopping	proc	proc(s: ^Server) -> bool
 internal	server_stream_wait	proc	proc(r: ^Runtime, stream: ^Stream) -> (Resume_Result, Error)
