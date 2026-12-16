@@ -435,12 +435,15 @@ block_pool_wait :: proc(pool: ^Block_Pool, waiter: ^Block_Waiter, need: int) -> 
 	sync.mutex_unlock(&pool.wait_mu)
 
 	// waiting is visible before this look: a give that follows it wakes us.
-	if pool.spares >= need do return block_pool_unwait_ready(pool, waiter)
-	if sync.atomic_load(&pool.returned) != nil do return block_pool_unwait_ready(pool, waiter)
-	if pool.overflow != nil && sync.atomic_load(&pool.overflow.spares) > 0 {
-		return block_pool_unwait_ready(pool, waiter)
-	}
+	// Blocks given back or put into the overflow between the taker's look
+	// and the queueing are gathered now: if need of them are here, the
+	// taker takes them; if fewer, it stays queued, so a wait for several
+	// blocks is never answered by fewer (the next give wakes it again).
+	returned := sync.atomic_load(&pool.returned) != nil
+	overflowed := pool.overflow != nil && sync.atomic_load(&pool.overflow.spares) > 0
 
+	if pool.spares < need && (returned || overflowed) do _ = block_pool_gather(pool, need)
+	if pool.spares >= need do return block_pool_unwait_ready(pool, waiter)
 	return true
 }
 
