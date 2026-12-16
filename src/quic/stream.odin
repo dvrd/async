@@ -2595,14 +2595,17 @@ ACK_RANGES :: 65
 // already retired or never sent, changes nothing. The space holds at most
 // K_MAX_PACKETS_PER_SPACE packets, each in one run at most, so with the
 // highest the list never holds more than ACK_RANGES runs and no run that
-// acknowledges a packet held is ever given up. A frame's runs descend, so
-// whether a run holds a packet is found by moving down the space's order,
-// a step per packet passed, after a search for the frame's first.
+// acknowledges a packet held is ever given up. Whether a run holds a packet
+// is found in the space's order: a binary search for a frame's first run,
+// then, as its runs descend, a galloping search down from the last
+// (ack_run_held).
 //
 // A frame lists its runs descending with a gap between them, so each run
-// after a packet's first is below every kept one: it is appended in one
-// step. Only a later ACK frame of the same packet places runs among the
-// kept ones: a search, then the runs it merges and the ones that move down.
+// after a packet's first is below every kept one: it is appended, or passed
+// over when it holds no packet, without a search of the kept runs. Only a
+// later ACK frame of the same packet places runs among the kept ones: a
+// search, then the runs it merges and the ones that move down. The steps
+// per datagram octet this takes are bounded in ack_work_per_octet_is_bounded.
 //
 // Without the packets held (a parse that does not take the ACK), the list
 // keeps the highest runs it can: one that does not fit is given up, and
@@ -2701,21 +2704,52 @@ ack_range_add :: proc(parsed: ^Parsed, low, high: u64) {
 }
 
 // Whether the run low..high, at or below the frame's runs so far, holds a
-// packet held: ack_below moves down the space's order to it.
+// packet held. ack_below moves to the space's first order entry above high:
+// for a frame's first run (ack_below -1) by a binary search of the order,
+// at most log2(K_MAX_PACKETS_PER_SPACE) + 1 probes; for the runs after it,
+// which descend, by a galloping search down from where the last left it,
+// probes 1, 2, 4, ... entries down and then a binary search between the
+// last two, so a run costs the logarithm of how far it moves, one probe if
+// it does not.
 ack_run_held :: proc(parsed: ^Parsed, low, high: u64) -> bool {
 	m, space := parsed.ack_held, parsed.ack_space
+	// Every entry from upper on is above high; lower, if any, is not.
+	upper, lower := parsed.ack_below, -1
 
-	if parsed.ack_below < 0 {
-		parsed.ack_below = packet_order_search(m, space, 0, high + 1)
+	if upper < 0 {
+		// A frame's first run: the whole order is searched.
+		upper = m.order_n[space]
+	} else {
+		for step := 1; upper > 0; step *= 2 {
+			ack_step()
+			probe := max(upper - step, 0)
+
+			if packet_order_number(m, space, probe) <= high {
+				lower = probe
+				break
+			}
+
+			upper = probe
+		}
 	}
 
-	for parsed.ack_below > 0 && packet_order_number(m, space, parsed.ack_below - 1) > high {
+	lo, hi := lower + 1, upper
+
+	for lo < hi {
 		ack_step()
-		parsed.ack_below -= 1
+		mid := lo + (hi - lo) / 2
+
+		if packet_order_number(m, space, mid) > high {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
 	}
 
-	below := parsed.ack_below
+	below := lo
 	assert(below == m.order_n[space] || packet_order_number(m, space, below) > high)
+	assert(below == 0 || packet_order_number(m, space, below - 1) <= high)
+	parsed.ack_below = below
 	return below > 0 && packet_order_number(m, space, below - 1) >= low
 }
 
@@ -3034,6 +3068,7 @@ parse_frames :: proc(
 			}
 
 			parsed.ack_below = -1
+
 			ack_range_add(&parsed, largest - first, largest)
 			low := largest - first
 

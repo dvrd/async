@@ -2,6 +2,7 @@ package quic
 
 import "core:log"
 import "core:math/bits"
+import "core:math/rand"
 import "core:mem"
 import "core:net"
 import "core:testing"
@@ -1571,4 +1572,313 @@ ecn_stays_validated_after_an_ack_of_many_frames :: proc(t: ^testing.T) {
 	testing.expect_value(t, take_ack(c, 1_000_001, .One_RTT, .Application, &parsed), Connection_Error.None)
 	testing.expect_value(t, c.ecn.sender.state, ECN_State.Capable)
 	testing.expect_value(t, c.model.live_packets, 1)
+}
+
+// The steps the parse of a datagram's ACK frames may take per octet,
+// against the packets held, counting every step ack_range_add takes. From
+// the code, per run:
+// - a step on entry (ack_range_add);
+// - for a frame's first run only, whether an old highest run holds a
+//   packet (ack_run_holds, a search of the order: S = log2(64) + 1 = 7
+//   probes) and the binary search of the order (ack_run_held, S); for a
+//   further run, the galloping search instead, at most S probes down and
+//   S - 1 between the last two: 13;
+// - a search of the kept runs (log2(ACK_RANGES) + 1 = 7);
+// - merging: a step for each kept run merged; every kept run was added by
+//   one run and is merged away at most once, so two a run;
+// - the moves: an insertion among the kept runs, or the compaction after a
+//   merge, moves at most ACK_RANGES - 1 = 64 runs, once a run.
+// So a frame's first run costs at most 1 + 7 + 7 + 7 + 2 + 64 = 88 steps
+// and a further run 1 + 13 + 7 + 2 + 64 = 87. A frame is at least five
+// octets (type, Largest Acknowledged, ACK Delay, ACK Range Count, First ACK
+// Range) and a further run at least two (Gap, ACK Range Length): 88 / 5 is
+// under 18 and 87 / 2 under 44 an octet.
+ACK_WORK_PER_OCTET :: 44
+
+// The steps the whole ACK path may take for a datagram of octets octets:
+// the parse, and take_ack, which does what ack_work_bound bounds for
+// ACK_RANGES runs, however long the datagram.
+ack_work_octet_bound :: proc(octets: int) -> int {
+	take := ack_work_bound(ACK_RANGES, CONNECTION_PACKETS, CONNECTION_PACKETS)
+
+	return ACK_WORK_PER_OCTET * octets + take
+}
+
+// The steps a datagram of ACK frames takes, parsed against the packets held
+// and taken, as ingest does, and those of the parse alone.
+ack_work_of :: proc(t: ^testing.T, c: ^Connection, datagram: []u8) -> (steps, parse: int) {
+	ack_steps = 0
+	parsed, ok := parse_frames(datagram, &c.model, int(Space.Application))
+	testing.expect(t, ok && parsed.ack)
+	parse = ack_steps
+	e := take_ack(c, 2000, .One_RTT, .Application, &parsed)
+	testing.expect(t, e == .None)
+
+	return ack_steps, parse
+}
+
+// The largest number the ACK frames of ack_work_per_octet_is_bounded name:
+// its packets are numbered below, and the next sent above.
+ACK_WORK_TOP :: u64(16000)
+
+Ack_Fuzz :: enum {
+	// Random runs below the packets held and a little above.
+	Easy,
+	// Largest Acknowledged rising frame after frame: a new highest each.
+	Rising,
+	// Runs with gaps of up to 63 over dense packets held: long gallops.
+	Gaps,
+	// Runs wide enough to merge across kept runs.
+	Merging,
+	// One-run frames in the middle of the packets held.
+	Middle,
+	// A new highest, then a run from below the packets held up to it, over
+	// and over: each moves the kept runs.
+	Cycles,
+}
+
+// Fills dst with ACK frames of the kind given, as far as whole frames go,
+// over packets held numbered up to held_top. Returns the length.
+ack_fuzz_frames :: proc(dst: []u8, kind: Ack_Fuzz, held_top: u64) -> int {
+	at := 0
+	rising := held_top + 1
+	pick :: proc(n: u64) -> u64 {
+		return u64(rand.int_max(int(n) + 1))
+	}
+
+	for {
+		runs: [32][2]u64
+		n := 0
+		cycle_next: Maybe([2]u64)
+
+		switch kind {
+		case .Easy:
+			largest := pick(held_top + 4)
+			low := largest - pick(min(largest, 3))
+			runs[0] = {low, largest}
+			n = 1
+
+			for n < len(runs) && rand.int_max(4) != 0 && low >= 2 {
+				hi := low - pick(min(low - 2, 4)) - 2
+				low = hi - pick(min(hi, 3))
+				runs[n] = {low, hi}
+				n += 1
+			}
+		case .Rising:
+			rising = min(rising + 1 + pick(2), ACK_WORK_TOP)
+			runs[0] = {rising, rising}
+			n = 1
+
+			if rand.int_max(2) == 0 {
+				low := pick(held_top)
+				runs[1] = {low, low}
+				n = 2
+			}
+		case .Gaps:
+			high := pick(held_top)
+			runs[0] = {high, high}
+			n = 1
+
+			for n < len(runs) && runs[n - 1][0] >= 2 {
+				hi := runs[n - 1][0] - pick(min(runs[n - 1][0] - 2, 63)) - 2
+				runs[n] = {hi, hi}
+				n += 1
+			}
+		case .Merging:
+			high := pick(held_top)
+			runs[0] = {high - pick(high), high}
+			n = 1
+		case .Middle:
+			mid := held_top / 2 + pick(8) - min(held_top / 2, 4)
+			runs[0] = {mid, mid}
+			n = 1
+		case .Cycles:
+			rising = min(rising + 2, ACK_WORK_TOP)
+			runs[0] = {rising, rising}
+			n = 1
+			low := held_top - pick(min(held_top, 4))
+
+			// The merge in the same frame, below the new highest, or in the
+			// next.
+			if rand.int_max(2) == 0 && rising >= low + 2 {
+				runs[1] = {low, rising - 2}
+				n = 2
+			} else {
+				cycle_next = [2]u64{low, rising}
+			}
+		}
+
+		frame: [32 * 16 + 64]u8
+		ecn: Maybe(ECN_Counts)
+		if rand.int_max(4) == 0 {
+			ecn = ECN_Counts{pick(8), 0, pick(1)}
+		}
+
+		size := ack_frame_put(frame[:], 0, runs[:n], pick(100), ecn)
+
+		if next, ok := cycle_next.?; ok {
+			size = ack_frame_put(frame[:], size, [][2]u64{next})
+		}
+
+		if at + size > len(dst) {
+			return at
+		}
+
+		copy(dst[at:], frame[:size])
+		at += size
+	}
+}
+
+// Whatever the frames, the parse takes at most ACK_WORK_PER_OCTET steps per
+// octet and the whole ACK path that and take_ack's bound: for the shapes
+// that once looked worst, each filling the largest datagram, and for
+// adversarial and easy random frames against random packets held.
+@(test)
+ack_work_per_octet_is_bounded :: proc(t: ^testing.T) {
+	datagram := make([]u8, K_MAX_DATAGRAM)
+	defer delete(datagram)
+	worst := 0.0
+
+	measure :: proc(t: ^testing.T, name: string, pns: []u64, datagram: []u8, worst: ^f64) {
+		c := new(Connection)
+		defer free(c)
+		ack_drop_fixture(t, c, pns, ACK_WORK_TOP + 1)
+		steps, parse := ack_work_of(t, c, datagram)
+		octets := len(datagram)
+		if name != "" {
+			log.infof("%s: %d octets, %d steps, %d of them the parse", name, octets, steps, parse)
+		}
+
+		testing.expectf(t, parse <= ACK_WORK_PER_OCTET * octets, "%s: parse %d", name, parse)
+		bound := ack_work_octet_bound(octets)
+		testing.expectf(t, steps <= bound, "%s: %d steps, bound %d", name, steps, bound)
+		worst^ = max(worst^, f64(parse) / f64(octets))
+	}
+
+	pns: [CONNECTION_PACKETS]u64
+	// Frames of a run above every packet held and one below them all.
+	for &pn, i in pns {
+		pn = 100 + u64(i)
+	}
+
+	at := 0
+
+	for at + 9 <= len(datagram) {
+		at = ack_frame_put(datagram, at, [][2]u64{{199, 199}, {0, 0}})
+	}
+
+	measure(t, "{199},{0} frames", pns[:], datagram[:at], &worst)
+	// One-run frames landing in the middle of the packets held.
+	for &pn, i in pns {
+		pn = 10 + u64(i)
+	}
+
+	at = 0
+
+	for at + 5 <= len(datagram) {
+		at = ack_frame_put(datagram, at, [][2]u64{{41, 41}})
+	}
+
+	measure(t, "{41} frames", pns[:], datagram[:at], &worst)
+	// One frame of tiny runs, two octets each.
+	count := u64((K_MAX_DATAGRAM - 20) / 2)
+	largest := 2 * count + 10
+	at = 0
+	datagram[at] = 0x02
+	at += 1
+
+	for v in ([4]u64{largest, 0, count, 0}) {
+		at, _ = put_varint(datagram, at, v)
+	}
+
+	for _ in 0 ..< count {
+		datagram[at] = 0
+		datagram[at + 1] = 0
+		at += 2
+	}
+
+	for &pn, i in pns {
+		pn = largest - 2 * 500 * u64(CONNECTION_PACKETS - 1 - i)
+	}
+
+	big := new(Connection)
+	defer free(big)
+	ack_drop_fixture(t, big, pns[:], largest + 1)
+	steps, parse := ack_work_of(t, big, datagram[:at])
+	log.infof("tiny runs: %d octets, %d steps, %d of them the parse", at, steps, parse)
+	testing.expect(t, parse <= ACK_WORK_PER_OCTET * at)
+	testing.expect(t, steps <= ack_work_octet_bound(at))
+	worst = max(worst, f64(parse) / f64(at))
+	// One-run frames between the runs of a first frame.
+	for &pn, i in pns {
+		pn = 6 + 4 * u64(i)
+	}
+
+	at, _ = ack_frames_between_runs(datagram)
+	measure(t, "one-run frames between runs", pns[:], datagram[:at], &worst)
+	// A first frame of the 64 packets held, 0, 2, ..., 126, then cycles of a
+	// new highest h, which moves every kept run down, and a run from 126 up
+	// to h, which merges them and moves the rest back.
+	for &pn, i in pns {
+		pn = 2 * u64(i)
+	}
+
+	runs: [CONNECTION_PACKETS][2]u64
+
+	for &r, i in runs {
+		pn := 126 - 2 * u64(i)
+		r = {pn, pn}
+	}
+
+	at = ack_frame_put(datagram, 0, runs[:])
+
+	for h := u64(128); at + 13 <= len(datagram); h += 2 {
+		at = ack_frame_put(datagram, at, [][2]u64{{h, h}})
+		at = ack_frame_put(datagram, at, [][2]u64{{126, h}})
+	}
+
+	measure(t, "new highest and merge cycles", pns[:], datagram[:at], &worst)
+	// The same in one frame: the new highest, then the run that merges the
+	// kept runs below it.
+	at = ack_frame_put(datagram, 0, runs[:])
+
+	for h := u64(130); at + 10 <= len(datagram); h += 2 {
+		at = ack_frame_put(datagram, at, [][2]u64{{h, h}, {126, h - 2}})
+	}
+
+	measure(t, "new highest and merge cycles in one frame", pns[:], datagram[:at], &worst)
+	known := worst
+	state := rand.create(20261216)
+	context.random_generator = rand.default_random_generator(&state)
+
+	for case_ in 0 ..< 1500 {
+		kind := Ack_Fuzz(rand.int_max(len(Ack_Fuzz)))
+		dense := rand.int_max(2) == 0
+		held := 1 + rand.int_max(CONNECTION_PACKETS)
+		next: u64 = 0
+
+		for i in 0 ..< held {
+			next += 1 if dense else 1 + u64(rand.int_max(4))
+			pns[i] = next
+		}
+
+		size := 64 + rand.int_max(4096)
+		if case_ % 8 == 0 {
+			size = K_MAX_DATAGRAM
+		}
+
+		at = ack_fuzz_frames(datagram[:size], kind, next)
+		if at == 0 {
+			continue
+		}
+
+		measure(t, "", pns[:held], datagram[:at], &worst)
+	}
+
+	log.infof(
+		"the parse took at most %.2f steps an octet (known shapes %.2f), against %d",
+		worst,
+		known,
+		ACK_WORK_PER_OCTET,
+	)
 }

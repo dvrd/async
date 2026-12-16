@@ -1967,7 +1967,8 @@ ack_frame_of_tiny_ranges_parses_in_a_step_each :: proc(t: ^testing.T) {
 
 	// Against the packets held, as ingest parses, the runs kept are the
 	// highest and every one that acknowledges a packet held, here 64 spread
-	// over the frame, at a step per run and per packet passed, after a search.
+	// over the frame (its work is bounded with the others', ack_work_per_
+	// octet_is_bounded).
 	c := new(Connection)
 	defer free(c)
 	pns: [CONNECTION_PACKETS]u64
@@ -1977,10 +1978,8 @@ ack_frame_of_tiny_ranges_parses_in_a_step_each :: proc(t: ^testing.T) {
 	}
 
 	ack_drop_fixture(t, c, pns[:], largest + 1)
-	ack_steps = 0
 	parsed, pok = parse_frames(datagram[:at], &c.model, int(Space.Application))
 	testing.expect(t, pok && parsed.ack)
-	log.infof("against the packets held, %d steps", ack_steps)
 	testing.expect_value(t, parsed.ack_n, CONNECTION_PACKETS)
 	testing.expect_value(t, parsed.ack_ranges[0], [2]u64{largest, largest})
 
@@ -1988,10 +1987,6 @@ ack_frame_of_tiny_ranges_parses_in_a_step_each :: proc(t: ^testing.T) {
 		pn := pns[CONNECTION_PACKETS - 1 - i]
 		testing.expect_value(t, parsed.ack_ranges[i], [2]u64{pn, pn})
 	}
-
-	search := int(bits.log2(uint(K_MAX_PACKETS_PER_SPACE))) + 1
-	bound := int(count) + 1 + CONNECTION_PACKETS + search
-	testing.expectf(t, ack_steps <= bound, "%d steps, bound %d", ack_steps, bound)
 }
 
 // The largest datagram of ACK frames: the first acknowledges ACK_RANGES runs
@@ -2064,8 +2059,8 @@ ack_frames_of_one_packet_place_a_bounded_number_of_runs :: proc(t: ^testing.T) {
 // Given the packets held, as ingest parses, the same frames keep every run
 // that acknowledges a packet held and the highest, and give up only runs
 // that hold none: here the 64 packets between the first frame's runs, 258
-// down to 6. A run costs a step, a search of the order for its frame and
-// one of the kept runs; each packet's run moves the others once.
+// down to 6 (its work is bounded with the others', ack_work_per_octet_is_
+// bounded).
 @(test)
 ack_frames_of_one_packet_keep_every_run_that_holds_a_packet :: proc(t: ^testing.T) {
 	c := new(Connection)
@@ -2080,10 +2075,9 @@ ack_frames_of_one_packet_keep_every_run_that_holds_a_packet :: proc(t: ^testing.
 	datagram := make([]u8, K_MAX_DATAGRAM)
 	defer delete(datagram)
 	at, frames := ack_frames_between_runs(datagram)
-	ack_steps = 0
 	parsed, pok := parse_frames(datagram[:at], &c.model, int(Space.Application))
 	testing.expect(t, pok && parsed.ack)
-	log.infof("%d ACK frames parsed against the packets held in %d steps", frames + 1, ack_steps)
+	testing.expect_value(t, frames, 11341)
 	testing.expect_value(t, parsed.ack_n, ACK_RANGES)
 	testing.expect_value(t, parsed.ack_ranges[0], [2]u64{260, 260})
 
@@ -2091,11 +2085,6 @@ ack_frames_of_one_packet_keep_every_run_that_holds_a_packet :: proc(t: ^testing.
 		pn := 262 - 4 * u64(i)
 		testing.expect_value(t, parsed.ack_ranges[i], [2]u64{pn, pn})
 	}
-
-	search := int(bits.log2(uint(ACK_RANGES))) + 1
-	runs := frames + ACK_RANGES
-	bound := runs * (2 + 2 * search) + CONNECTION_PACKETS * ACK_RANGES
-	testing.expectf(t, ack_steps <= bound, "%d steps, bound %d", ack_steps, bound)
 }
 
 // ECN counts are cumulative, so a packet keeps those of any ACK_ECN frame it
