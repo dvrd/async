@@ -341,9 +341,15 @@ pool_tls_records_at_exhaustion_stall_a_connection_until_one_comes_back :: proc(t
 	if !pool_drain_run(t, &r, &drain, true) {
 		return
 	}
-	for _ in 0 ..< 200 {
-		memory := server_memory(&run.s)
-		if memory.pools[SERVER_POOL_TLS_RECORD].used == 0 do break
+	// The connection's close lingers (reading out what the peer still
+	// sends), taking and giving its unit back meanwhile, and a view read
+	// while a unit is taken sees part of it: once the connection is gone, no
+	// record may be out.
+	for _ in 0 ..< 1000 {
+		sync.lock(&run.s._mutex)
+		open := len(run.s._connections)
+		sync.unlock(&run.s._mutex)
+		if open == 0 do break
 		time.sleep(10 * time.Millisecond)
 	}
 	testing.expect_value(t, server_memory(&run.s).pools[SERVER_POOL_TLS_RECORD].used, 0)
@@ -447,7 +453,7 @@ pool_h1_buffers_at_exhaustion_answer_a_long_head_503_until_they_come_back :: pro
 	run := new(Pool_Server)
 	defer free(run)
 	run.body = transmute([]u8)string("hello")
-	needs := Server_Memory_Shape{h3_block_bytes = h3_request_block_bytes({}), workers = 1, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = {.HTTP1}, ws_session = ws_session_slot_bytes({})}
+	needs := Server_Memory_Shape{h3_block_bytes = h3_request_block_bytes({}), workers = 1, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = {.HTTP1}, ws_session = ws_session_slot_bytes({}) or_else 0}
 	run.config = {protocols = {.HTTP1}, memory_limit = server_memory_required(needs)}
 	if !pool_server_start(t, &r, run) {
 		return
@@ -640,11 +646,11 @@ pool_ws_sessions_refuse_at_exhaustion_and_above_the_planned_slot :: proc(t: ^tes
 	}
 	defer pool_server_stop(t, &r, run)
 	sessions := server_memory(&run.s).pools[SERVER_POOL_WS_SESSION]
-	testing.expect_value(t, sessions.stride, ws_session_slot_bytes({}))
+	testing.expect_value(t, sessions.stride, ws_session_slot_bytes({}) or_else 0)
 	testing.expect(t, sessions.count > 0, "sessions planned")
 
 	// Above the planned slot: refused, nothing taken.
-	run.ws_config = {max_message_bytes = 4 * WS_DEFAULT_MESSAGE_BYTES}
+	run.ws_config = {max_message_bytes = 4 * WS_DEFAULT_MESSAGE_BYTES, max_output_bytes = 4 * WS_DEFAULT_MESSAGE_BYTES}
 	if socket, ok := pool_plain_dial(t, run.port); ok {
 		testing.expect_value(t, pool_ws_upgrade(socket), 400)
 		net.close(socket)
