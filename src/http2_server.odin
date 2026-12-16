@@ -269,6 +269,9 @@ H2_Server :: struct {
 	// requests stop there (h2_server_slots). A request takes the first free
 	// slot, so the slots in use stay at the front.
 	_high:        int,
+	// Every slot below it is in use: the search for the first free slot
+	// starts here, not at the front (h2_server_open).
+	_slot_from:   int,
 	// Requests whose body rate account began (rate_begun), which
 	// h2_server_rate_accounts ticks.
 	_rated:       int,
@@ -4022,14 +4025,7 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 		return false
 	}
 
-	slot := -1
-
-	for st, i in s._requests {
-		if st == nil {
-			slot = i
-			break
-		}
-	}
+	slot := h2_server_free_slot(s)
 
 	if slot < 0 && len(s._requests) < s._requests_max {
 		// The slots grow, up to two per stream the connection allows.
@@ -4097,11 +4093,28 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 	st.slot = slot
 	s._requests[slot] = st
 	s._high = max(s._high, slot + 1)
+	s._slot_from = slot + 1
 	h2_server_slot_set(s, st)
 
 	intrinsics.atomic_add_explicit(&s._stats.streams_total, 1, .Relaxed)
 
 	return true
+}
+
+// The first free slot of _requests, or -1 when every slot is in use. Every
+// slot below _slot_from is in use, so the search starts there: a connection
+// that keeps a hundred requests open looks at the slots around the last one
+// freed, not at all of them, as h2o finds a stream in its hash.
+h2_server_free_slot :: proc(s: ^H2_Server) -> int {
+	assert(s._slot_from >= 0)
+
+	for i in s._slot_from ..< len(s._requests) {
+		if s._requests[i] == nil {
+			return i
+		}
+	}
+
+	return -1
 }
 
 // The request's scope and allocator: a child scope with request_limits, or
@@ -4602,6 +4615,7 @@ h2_server_slots :: proc(s: ^H2_Server) -> []^H2_Server_Stream {
 h2_server_release :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 	assert(s._requests[st.slot] == st)
 	s._requests[st.slot] = nil
+	s._slot_from = min(s._slot_from, st.slot)
 
 	for s._high > 0 && s._requests[s._high - 1] == nil {
 		s._high -= 1
@@ -5842,6 +5856,10 @@ h2_server_ready_check :: proc(s: ^H2_Server) {
 	d := &s._driver
 	taken := s._due_clock
 	on_list := 0
+
+	for st in s._requests[:min(s._slot_from, len(s._requests))] {
+		assert(st != nil, "every slot below _slot_from is in use")
+	}
 
 	for at := s._ready_head; at != nil; at = at.ready_next {
 		assert(at.ready && !at.request.closed, "the ready list holds an open request")

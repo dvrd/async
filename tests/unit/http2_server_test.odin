@@ -2869,6 +2869,37 @@ h2_server_release_lowers_the_slots_in_use :: proc(t: ^testing.T) {
 	testing.expect_value(t, s._spares, 3)
 }
 
+// A request takes the first free slot, searched from the slot after the last
+// one taken, or the one last freed when it lies lower: every slot below that
+// point is in use.
+@(test)
+h2_server_free_slot_is_the_first_one_free :: proc(t: ^testing.T) {
+	s := new(H2_Server)
+	defer h2_test_server_free(s, context.allocator)
+	slots: [4]^H2_Server_Stream
+	s._requests = slots[:]
+	s._driver.allocator = context.allocator
+	testing.expect_value(t, h2_server_free_slot(s), 0)
+	for i in 0 ..< 4 {
+		s._requests[i] = new(H2_Server_Stream)
+		s._requests[i].slot = i
+		s._slot_from, s._high = i + 1, i + 1
+	}
+	testing.expect_value(t, h2_server_free_slot(s), -1)
+
+	h2_server_release(s, s._requests[2])
+	testing.expect_value(t, s._slot_from, 2)
+	testing.expect_value(t, h2_server_free_slot(s), 2)
+	h2_server_release(s, s._requests[1])
+	testing.expect_value(t, s._slot_from, 1)
+	testing.expect_value(t, h2_server_free_slot(s), 1)
+	h2_server_release(s, s._requests[3])
+	testing.expect_value(t, s._slot_from, 1)
+	testing.expect_value(t, h2_server_free_slot(s), 1)
+	h2_server_release(s, s._requests[0])
+	testing.expect_value(t, h2_server_free_slot(s), 0)
+}
+
 // Within a pass the driver's deadlines are set and judged on the clock it
 // first read, read only when one is; outside one they read the clock.
 @(test)
