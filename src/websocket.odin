@@ -335,6 +335,11 @@ WS_Session :: struct {
 	// Where ws_finish also writes the end, before on_close: the unified
 	// server's record, which outlives a session that on_close destroys.
 	_end_copy:         ^WS_Close,
+	// The server request's reference to the session (Server_Request._ws):
+	// cleared when the session is destroyed, so the server never reads a
+	// session the handler destroyed, and dropped when the session is
+	// orphaned (ws_session_orphan).
+	_owner_ref:        ^^WS_Session,
 	// What the last pumps waited on.
 	_want_read:        bool,
 	_want_write:       bool,
@@ -1103,6 +1108,11 @@ ws_session_destroy :: proc(s: ^WS_Session) {
 		return
 	}
 
+	if s._owner_ref != nil {
+		s._owner_ref^ = nil
+		s._owner_ref = nil
+	}
+
 	allocator := s._allocator
 	ws_outputs_clear(s)
 	if s._slot != nil {
@@ -1140,6 +1150,8 @@ ws_session_orphan :: proc(s: ^WS_Session) {
 	s._transport = .None
 	s._tunnel = nil
 	s._phase = .Finished
+	s._end_copy = nil
+	s._owner_ref = nil
 }
 
 // ---------------------------------------------------------------------------

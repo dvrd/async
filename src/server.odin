@@ -1925,6 +1925,13 @@ ws_accept :: proc(
 		return .Not_Initialized
 	}
 
+	if error == nil && refusal.status == 0 {
+		// The record knows its session until either ends (server_ws_orphan,
+		// ws_session_destroy).
+		r._ws = out
+		out._owner_ref = &r._ws
+	}
+
 	if error != nil || refusal.status == 0 {
 		return error
 	}
@@ -3567,6 +3574,9 @@ server_handler_run :: proc(s: ^Server, rec: ^Server_Request) -> Resume_Result {
 
 // Releases the answer the server owns, if any.
 server_answer_release :: proc(rec: ^Server_Request) {
+	// The record ends: a session the handler kept forgets the connection,
+	// over every protocol.
+	server_ws_orphan(rec)
 	if rec._owned {
 		exchange_destroy(&rec._answer)
 		rec._owned = false
@@ -3619,15 +3629,18 @@ server_ws_end :: proc(conn: ^Server_Connection) {
 	server_h1_end(conn)
 }
 
-// Before the handler's last run, its connection over: the session forgets
-// the connection, whose slot goes back to the pool once the handler
-// returns, so a session the handler keeps (it never calls
-// ws_session_destroy) touches only its own storage when destroyed late.
-// After that run the session may be gone, freed by the handler.
+// The record's session forgets its connection, whose slot or driver goes
+// once the handler is done: before HTTP/1.1's last handler run, and as any
+// record ends (server_answer_release), over every protocol. A session the
+// handler keeps (it never calls ws_session_destroy) then touches only its
+// own storage when destroyed late. One the handler destroyed cleared the
+// record's reference itself (WS_Session._owner_ref), so it is never read.
 server_ws_orphan :: proc(rec: ^Server_Request) {
 	if ws_session_valid(rec._ws) {
 		ws_session_orphan(rec._ws)
 	}
+
+	rec._ws = nil
 }
 
 server_h1_end :: proc(conn: ^Server_Connection) {

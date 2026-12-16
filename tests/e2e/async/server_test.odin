@@ -51,6 +51,9 @@ US_Route :: enum {
 	Ws_Strict,
 	// As /ws, with an on_close that destroys the session.
 	Ws_Destroy,
+	// A session the handler keeps past its request: never destroyed until
+	// the test does, after the server (US_App.kept).
+	Ws_Keep,
 	// ub_handler's routes (response_bytes).
 	Bytes,
 	Big,
@@ -112,6 +115,8 @@ US_App :: struct {
 	ws_refused:  int,
 	// The open websocket session, per protocol, while its handler holds it.
 	ws_session:  [async.Protocol]^async.WS_Session,
+	// /ws-keep's requests, with their sessions, kept past the server.
+	kept:        [async.Protocol]^US_Req,
 	// The path and upgrade a websocket request's handler read on its closing
 	// call, per protocol.
 	ws_end_head:   [async.Protocol][64]u8,
@@ -188,6 +193,8 @@ us_route :: proc(path: string) -> US_Route {
 		return .Ws_Strict
 	case "/ws-destroy":
 		return .Ws_Destroy
+	case "/ws-keep":
+		return .Ws_Keep
 	case "/hold":
 		return .Hold
 	case "/late-body":
@@ -458,6 +465,12 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 					intrinsics.atomic_add(&app.ws_resets[protocol], 1)
 				}
 				intrinsics.atomic_store(&app.ws_session[protocol], nil)
+				if q.route == .Ws_Keep {
+					// Kept, session and all: the test destroys it late.
+					intrinsics.atomic_store(&app.kept[protocol], q)
+					r.user = nil
+					return .Done
+				}
 				async.ws_session_destroy(&q.session)
 			}
 			us_release(r, q)
@@ -539,7 +552,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		}
 		text := fmt.bprintf(q.out[:], "slow %s", us_protocol_name(protocol))
 		us_answer(w, q, 200, transmute([]u8)text)
-	case .Ws, .Ws_Strict, .Ws_Destroy:
+	case .Ws, .Ws_Strict, .Ws_Destroy, .Ws_Keep:
 		// /ws accepts any origin; /ws-strict has no origin policy, so a
 		// request that carries an Origin is refused with 403.
 		policy: async.WS_Accept_Policy
@@ -688,7 +701,7 @@ ub_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		error = async.response_bytes(w, 200, app.big)
 	case .Huge:
 		error = async.response_bytes(w, 200, app.huge)
-	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Late_Body, .Trailers, .Ws, .Ws_Strict, .Ws_Destroy, .Stream, .Late_Head, .Poll, .Cookie, .Padded, .Gzip, .Set_Cookies, .Coding_Hold:
+	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Late_Body, .Trailers, .Ws, .Ws_Strict, .Ws_Destroy, .Ws_Keep, .Stream, .Late_Head, .Poll, .Cookie, .Padded, .Gzip, .Set_Cookies, .Coding_Hold:
 		error = async.response_text(w, 404, "missing")
 	}
 	if error != nil {
@@ -3164,6 +3177,65 @@ server_websocket_destroyed_in_on_close_ends_cleanly :: proc(t: ^testing.T) {
 	testing.expect_value(t, us_count(&app.closed, .HTTP1), 1)
 	testing.expectf(t, app.failure[.HTTP1] == nil, "HTTP1: request_failure of a clean close: %v", app.failure[.HTTP1])
 	log.infof("websocket requests reset per protocol: %v", app.ws_resets)
+	h3e_pool_destroy(t, pool)
+	async.cert_pool_destroy(roots)
+	us_end(t, app)
+}
+
+// A session the handler keeps past its request, over each protocol (it
+// never calls ws_session_destroy), is destroyed only after the server is
+// gone: its connection's records, an HTTP/2 driver or an HTTP/3 listener,
+// are released by then, and the late destroy must touch none of them (the
+// address sanitizer reports a read of any), only the session's own storage.
+@(test)
+server_websocket_kept_past_the_server_is_destroyed_late :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	config := async.Server_Config {
+		tls       = us_tls(app),
+		protocols = {.HTTP1, .HTTP2, .HTTP3},
+		websocket = true,
+	}
+	if !us_start_shared(t, app, &r, config) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	roots := new(async.Cert_Pool, runtime.heap_allocator())
+	defer free(roots, runtime.heap_allocator())
+	if added, roots_error := async.cert_pool_parse(roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	pool := new(async.H3_Pool, runtime.heap_allocator())
+	defer free(pool, runtime.heap_allocator())
+	assert(async.h3_pool_init(pool, {}) == nil)
+	clients := new([3]USW_Client, runtime.heap_allocator())
+	defer free(clients, runtime.heap_allocator())
+	for &c, i in clients {
+		c.protocol = async.Protocol(i)
+		c.port, c.roots, c.pool, c.path = app.port, roots, pool, "/ws-keep"
+	}
+	for &c in clients {
+		usw_start(&c, &r)
+	}
+	for &c in clients {
+		usw_wait(t, &c)
+		testing.expectf(t, c.error == nil, "%v: %v", c.protocol, c.error)
+	}
+	us_stop(t, app)
+	for p in async.Protocol {
+		q := intrinsics.atomic_load(&app.kept[p])
+		if !testing.expectf(t, q != nil, "%v: no session kept", p) do continue
+		testing.expectf(t, async.ws_session_valid(&q.session), "%v: the kept session is gone", p)
+		async.ws_session_destroy(&q.session)
+		testing.expectf(t, !async.ws_session_valid(&q.session), "%v: the late destroy did nothing", p)
+		async.exchange_destroy(&q.x)
+		delete(q.body)
+		free(q, runtime.heap_allocator())
+	}
 	h3e_pool_destroy(t, pool)
 	async.cert_pool_destroy(roots)
 	us_end(t, app)
