@@ -1,7 +1,6 @@
 package budget
 
 import rt "base:runtime"
-import "base:intrinsics"
 import "base:sanitizer"
 import "core:mem"
 import "core:sync"
@@ -883,21 +882,28 @@ block_stress_giver :: proc(stress: ^Stress) {
 }
 
 // The lost-wakeup race itself: a pool of one block, which a thread not the
-// owner gives back while the owner, just short of it, queues to wait. With
-// no other traffic, a give that falls between the owner's look and its
-// queueing must still reach it: the owner looks again once queued. Each
-// iteration's block either is found or wakes the waiter; none times out.
+// owner gives back while the owner, just short of it, looks for it and
+// queues to wait. Each iteration places the give at one of the three points
+// of that path, in turn: before the owner's look, which finds the block;
+// between the look and the queueing, where the owner's look once queued
+// must find it, since the give saw no waiter to wake; and after the
+// queueing, where the give must wake the waiter. Every wait is bounded: a
+// block that is not found or a waiter not woken fails at once.
 @(test)
 a_fixed_pools_waiter_never_misses_a_block_given_meanwhile :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
 	Race :: struct {
 		pool:   Block_Pool,
 		waiter: Block_Waiter,
 		woken:  sync.Sema,
 		go_:    sync.Sema,
+		given:  sync.Sema,
 		block:  [^]u8,
-		spin:   int,
 		done:   bool,
+	}
+	Give_At :: enum {
+		Before_Look,
+		Before_Queueing,
+		After_Queueing,
 	}
 	region := fixed_region(1, 64)
 	defer fixed_region_free(region)
@@ -910,39 +916,58 @@ a_fixed_pools_waiter_never_misses_a_block_given_meanwhile :: proc(t: ^testing.T)
 		return true
 	}
 	giver := thread.create_and_start_with_poly_data(race, proc(r: ^Race) {
-		for {
-			sync.sema_wait(&r.go_)
+		for sync.sema_wait_with_timeout(&r.go_, BLOCK_RACE_TIMEOUT) {
 			if sync.atomic_load(&r.done) do return
-			for _ in 0 ..< r.spin do intrinsics.cpu_relax()
 			block_give(&r.pool, r.block)
+			sync.sema_post(&r.given)
 		}
 	})
-	lost := 0
+	// The giver gives the block from its thread; true once it has.
+	give :: proc(r: ^Race) -> bool {
+		sync.sema_post(&r.go_)
+		return sync.sema_wait_with_timeout(&r.given, BLOCK_RACE_TIMEOUT)
+	}
 	for iteration in 0 ..< BLOCK_RACE_ITERATIONS {
+		at := Give_At(iteration % len(Give_At))
 		block, error := block_take(&race.pool)
 		assert(error == nil)
-		race.block, race.spin = block, iteration % 64
-		sync.sema_post(&race.go_)
-		for {
-			if block_pool_ready(&race.pool, 1) do break
-			if !block_pool_wait(&race.pool, &race.waiter, 1) do continue
-			if !sync.sema_wait_with_timeout(&race.woken, time.Second) {
-				lost += 1
-				_ = block_pool_unwait(&race.pool, &race.waiter)
-			}
+		race.block = block
+		if at == .Before_Look {
+			if !testing.expectf(t, give(race), "%v: the giver did not give", at) do break
+		}
+		found := block_pool_ready(&race.pool, 1)
+		if !testing.expectf(t, found == (at == .Before_Look), "%v: found %v", at, found) do break
+		if at == .Before_Queueing {
+			if !testing.expectf(t, give(race), "%v: the giver did not give", at) do break
+		}
+		if at == .Before_Queueing {
+			queued := block_pool_wait(&race.pool, &race.waiter, 1)
+			message := "%v: queued, though the block given meanwhile is back: its wake is lost"
+			if !testing.expectf(t, !queued, message, at) do break
+		}
+		if at == .After_Queueing {
+			queued := block_pool_wait(&race.pool, &race.waiter, 1)
+			if !testing.expectf(t, queued, "%v: not queued while the block is out", at) do break
+		}
+		if at == .After_Queueing {
+			if !testing.expectf(t, give(race), "%v: the giver did not give", at) do break
+			woken := sync.sema_wait_with_timeout(&race.woken, BLOCK_RACE_TIMEOUT)
+			if !testing.expectf(t, woken, "%v: the give did not wake the waiter", at) do break
 		}
 		block_pool_wait_end(&race.pool, &race.waiter)
-		for sync.sema_wait_with_timeout(&race.woken, 0) {}
+		if !testing.expectf(t, block_pool_ready(&race.pool, 1), "%v: block lost", at) do break
 	}
+	_ = block_pool_unwait(&race.pool, &race.waiter)
+	block_pool_wait_end(&race.pool, &race.waiter)
 	sync.atomic_store(&race.done, true)
 	sync.sema_post(&race.go_)
 	thread.join(giver)
 	thread.destroy(giver)
-	testing.expectf(t, lost == 0, "%d gives were missed by a queued waiter", lost)
 	block_pool_destroy(&race.pool)
 }
 
-BLOCK_RACE_ITERATIONS :: 20000
+BLOCK_RACE_ITERATIONS :: 3000
+BLOCK_RACE_TIMEOUT :: time.Second
 
 // A waiter that ends its wait while a block put into the overflow wakes it:
 // the put dequeues it and wakes it, and its wait_end must see that, under
