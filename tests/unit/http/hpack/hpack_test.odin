@@ -1743,7 +1743,8 @@ hpack_discard_mode_copy_is_bounded :: proc(t: ^testing.T) {
 	defer section_destroy(&s)
 
 	// One entry of 4000 + 0 + 32 octets whose name is 4000 octets.
-	first := make([dynamic]u8, 0, 4005, rt.heap_allocator())
+	first := make([dynamic]u8, 0, 4005)
+	defer delete(first)
 	append(&first, 0x40, 0x7f, 0xa1, 0x1e)
 	for _ in 0 ..< 4000 {
 		append(&first, 'a')
@@ -1754,7 +1755,7 @@ hpack_discard_mode_copy_is_bounded :: proc(t: ^testing.T) {
 
 	// 129 indexed fields overflow the section (discard mode), then each
 	// literal with incremental indexing names entry 62, the 4000-octet name.
-	second := make([dynamic]u8, 0, 129 + 2 * 20_000, rt.heap_allocator())
+	second := make([dynamic]u8, 0, 129 + 2 * 20_000)
 	defer delete(second)
 	for _ in 0 ..< 129 {
 		append(&second, 0x82)
@@ -1789,7 +1790,7 @@ hpack_discard_retry_charges_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, section_init(&s, limits, rt.heap_allocator()), nil)
 	defer section_destroy(&s)
 
-	block := make([dynamic]u8, 0, 47, rt.heap_allocator())
+	block := make([dynamic]u8, 0, 47)
 	defer delete(block)
 	append(&block, 0x40, 0x0a)
 	append(&block, ..transmute([]u8)string("x-abcdefgh"))
@@ -1825,7 +1826,7 @@ hpack_discard_mode_with_a_table_larger_than_the_section :: proc(t: ^testing.T) {
 	s: Field_Section
 	testing.expect_value(t, decoder_init(&d, limits, 131072, rt.heap_allocator()), nil)
 	testing.expect_value(t, section_init(&s, limits, rt.heap_allocator()), nil)
-	block := make([]u8, int(limits.fields) + 1, rt.heap_allocator())
+	block := make([]u8, int(limits.fields) + 1)
 	for &octet in block {
 		octet = 0x82
 	}
@@ -1840,12 +1841,12 @@ hpack_discard_mode_with_a_table_larger_than_the_section :: proc(t: ^testing.T) {
 	testing.expect_value(t, second.status, Block_Status.Ready)
 	fields, ready = section_fields(&s)
 	testing.expect(t, ready && len(fields) == 1)
-	delete(block, rt.heap_allocator())
+	delete(block)
 	decoder_destroy(&d)
 	section_destroy(&s)
 
 	// Name 10 + value 100: the value outgrows a 64-octet scratch even alone.
-	literal := make([dynamic]u8, 0, 128, rt.heap_allocator())
+	literal := make([dynamic]u8, 0, 128)
 	defer delete(literal)
 	append(&literal, 0x40, 0x0a)
 	append(&literal, ..transmute([]u8)string("x-abcdefgh"))
@@ -2937,7 +2938,7 @@ hpack_one_large_entry_referenced_many_times_is_dropped :: proc(t: ^testing.T) {
 	testing.expect_value(t, section_init(&s, limits, rt.heap_allocator()), nil)
 	defer section_destroy(&s)
 
-	block := make([dynamic]u8, 0, 6000, rt.heap_allocator())
+	block := make([dynamic]u8, 0, 6000)
 	defer delete(block)
 	// Literal with incremental indexing, static name 32 (cookie), then the
 	// value length as a 7-bit prefix integer (RFC 7541 section 5.1).
@@ -3225,8 +3226,8 @@ hpack_section_well_formed_follows_its_fields :: proc(t: ^testing.T) {
 }
 
 // A Huffman string is decoded and checked in one pass. One the scratch cannot
-// hold is still checked to its end: an invalid one fails the block rather
-// than being skipped as too long.
+// hold is still checked past the scratch's end, up to Limits.string_bytes: an
+// invalid one fails the block rather than being skipped as too long.
 @(test)
 hpack_unheld_huffman_string_is_checked :: proc(t: ^testing.T) {
 	limits := DEFAULT_LIMITS
