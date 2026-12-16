@@ -3106,12 +3106,24 @@ server_async_write_direct_seals_parts_and_sends_at_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, outcome, Server_Async_Direct.Fallback)
 	testing.expect_value(t, n, 0)
 	testing.expect_value(t, stream.try_writes, 2)
+	batch := [3][]u8{ big, big, transmute([]u8)string("x") }
+	n, outcome, _ = server_async_write_direct(&s, batch[:])
+	testing.expect_value(t, outcome, Server_Async_Direct.Done)
+	testing.expect_value(t, n, 2 * len(big))
+	testing.expect_value(t, stream.try_writes, 3)
+	tail := [1][]u8{ batch[2] }
+	n, outcome, _ = server_async_write_direct(&s, tail[:])
+	testing.expect_value(t, outcome, Server_Async_Direct.Done)
+	testing.expect_value(t, n, 1)
 
 	plain: [dynamic]u8
 	defer delete(plain)
-	testing.expect_value(t, tcp_test_open_all(t, &receiver, stream.output[:], at, &plain), 3)
+	testing.expect_value(t, tcp_test_open_all(t, &receiver, stream.output[:], at, &plain), 8)
 	testing.expect_value(t, string(plain[:6]), "abcdef")
-	testing.expect(t, bytes.equal(plain[6:], big))
+	for i in 0 ..< 3 {
+		testing.expect(t, bytes.equal(plain[6 + i * len(big):][:len(big)], big))
+	}
+	testing.expect_value(t, string(plain[6 + 3 * len(big):]), "x")
 	tcp_test_close(t, &s, &stream, &a)
 }
 

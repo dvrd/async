@@ -2347,7 +2347,7 @@ server_async_write_direct :: proc(
 		count -= count % MAX_PLAINTEXT_SIZE
 	}
 
-	if count < total {
+	if count < total && count < SERVER_ASYNC_BATCH_RECORDS * MAX_PLAINTEXT_SIZE {
 		return 0, .Fallback, nil
 	}
 
