@@ -1238,10 +1238,8 @@ block_test_transaction :: proc(t: ^testing.T) {
 		octet = 0xaa
 	}
 
-	before := output
 	_, error := encoder_encode(&e, output[:1], fields, false)
 	testing.expect_value(t, error, .Destination_Undersized)
-	testing.expect_value(t, output, before)
 	n, success := encoder_encode(&e, output[:], fields, false)
 	testing.expect_value(t, success, nil)
 	testing.expect(t, bytes.equal(output[:n], []u8{0x40, 1, 'x', 3, 'o', 'n', 'e'}))
@@ -1260,10 +1258,8 @@ block_test_transaction :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, .Overlapping_Buffers)
 	testing.expect_value(t, alias, snapshot)
 	testing.expect_value(t, encoder_set_allowed(&e, 0), nil)
-	before = output
 	_, error = encoder_encode(&e, output[:0], nil, false)
 	testing.expect_value(t, error, .Destination_Undersized)
-	testing.expect_value(t, output, before)
 	n, success = encoder_encode(&e, output[:], nil, false)
 	testing.expect_value(t, success, nil)
 	testing.expect(t, bytes.equal(output[:n], []u8{0x20}))
@@ -1313,7 +1309,8 @@ block_test_ownership :: proc(t: ^testing.T) {
 
 block_test_allocations :: proc(t: ^testing.T) {
 	for constructor in 0 ..< 3 {
-		points := 1 if constructor < 2 else 2
+		allocation_points := [3]int{0, 1, 2}
+		points := allocation_points[constructor]
 
 		for failure in 1 ..= points {
 			track: mem.Tracking_Allocator
@@ -1455,7 +1452,8 @@ block_test_grant_allocator :: proc(
 
 block_test_grants :: proc(t: ^testing.T) {
 	for constructor in 0 ..< 3 {
-		points := 1 if constructor < 2 else 2
+		allocation_points := [3]int{0, 1, 2}
+		points := allocation_points[constructor]
 
 		for point in 1 ..= points {
 			for mode in 0 ..< 5 {
@@ -1660,6 +1658,9 @@ block_test_reentrant_disposal :: proc(t: ^testing.T) {
 			owner := new(Encoder, state.backing)
 			state.owner = owner
 			testing.expect_value(t, encoder_init(owner, DEFAULT_LIMITS, 4096, allocator), nil)
+			block: [64]u8
+			_, encoded := encoder_encode(owner, block[:], []Field{{name = "x-a", value = "1"}}, false)
+			testing.expect_value(t, encoded, nil)
 			encoder_destroy(owner)
 		case 1:
 			owner := new(Decoder, state.backing)
@@ -3186,4 +3187,31 @@ hpack_whole_block_is_read_in_place :: proc(t: ^testing.T) {
 	for field, i in fields {
 		testing.expect_value(t, field, want[i])
 	}
+}
+
+@(test)
+hpack_encoder_writes_straight_into_dst :: proc(t: ^testing.T) {
+	e: Encoder
+	testing.expect_value(t, encoder_init(&e, DEFAULT_LIMITS, 4096, mem.panic_allocator()), nil)
+	defer encoder_destroy(&e)
+	value: [2048]u8
+	for &octet in value {
+		octet = 'v'
+	}
+	fields := []Field{{name = "x-long", value = string(value[:])}}
+	out: [2100]u8
+	n, error := encoder_encode(&e, out[:], fields, false, .Without)
+	testing.expect_value(t, error, nil)
+	testing.expect_value(t, n, 1 + 1 + 6 + 3 + 2048)
+	testing.expect_value(t, out[n - 1], u8('v'))
+	_, short := encoder_encode(&e, out[:100], fields, false, .Without)
+	testing.expect_value(t, short, HPACK_Error.Destination_Undersized)
+
+	limits := DEFAULT_LIMITS
+	limits.encoded_block_bytes = 64
+	small: Encoder
+	testing.expect_value(t, encoder_init(&small, limits, 4096, mem.panic_allocator()), nil)
+	defer encoder_destroy(&small)
+	_, past := encoder_encode(&small, out[:], fields, false, .Without)
+	testing.expect_value(t, past, HPACK_Error.Limit_Exceeded)
 }

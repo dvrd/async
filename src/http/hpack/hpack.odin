@@ -16,7 +16,6 @@ Encoder :: struct {
 	_allocator:       mem.Allocator,
 	_limits:          Limits,
 	_table, _shadow:  Table,
-	_stage:           []u8,
 	_pending:         bool,
 	_shadow_stale:    bool,
 	_minimum, _final: u32,
@@ -32,7 +31,6 @@ encoder_init :: proc(
 	if e._self != nil { return .Invalid_Input }
 	if e._table._self != nil { return .Invalid_Input }
 	if e._shadow._self != nil { return .Invalid_Input }
-	if e._stage != nil { return .Invalid_Input }
 
 	if error := limits_validate(limits); error != nil {
 		return error
@@ -44,26 +42,14 @@ encoder_init :: proc(
 		return .Invalid_Config
 	}
 
-	stage, allocation := block_allocate(
-		allocator,
-		min(STAGE_INITIAL, int(limits.encoded_block_bytes)),
-		align_of(u8),
-	)
-
-	if allocation != nil {
-		return allocation
-	}
-
 	table, shadow: Table
 
 	if error := table_init(&table, limits.table_bytes, allocator); error != nil {
-		block_free(allocator, stage)
 		return error
 	}
 
 	if error := table_init(&shadow, limits.table_bytes, allocator); error != nil {
 		table_destroy(&table)
-		block_free(allocator, stage)
 		return error
 	}
 
@@ -77,7 +63,6 @@ encoder_init :: proc(
 		_self      = e,
 		_allocator = allocator,
 		_limits    = limits,
-		_stage     = stage,
 		_table     = table,
 		_shadow    = shadow,
 	}
@@ -165,19 +150,20 @@ encoder_encode :: proc(
 	e._shadow_stale = true
 	inserted := 0
 	at := 0
+	out := dst[:min(len(dst), int(e._limits.encoded_block_bytes))]
 
 	if e._pending {
 		_ = table_set_allowed(&e._shadow, e._shadow._capacity)
 
 		if e._minimum < e._final {
-			if error := encoder_integer(e, &at, u64(e._minimum), 5, 0x20); error != nil {
+			if error := encoder_integer(e, out, &at, u64(e._minimum), 5, 0x20); error != nil {
 				return 0, error
 			}
 
 			_ = table_set_max(&e._shadow, e._minimum)
 		}
 
-		if error := encoder_integer(e, &at, u64(e._final), 5, 0x20); error != nil {
+		if error := encoder_integer(e, out, &at, u64(e._final), 5, 0x20); error != nil {
 			return 0, error
 		}
 
@@ -187,11 +173,11 @@ encoder_encode :: proc(
 
 	for field in fields {
 		if !field.never_indexed && field.name == "content-length" {
-			if error := encoder_integer(e, &at, STATIC_CONTENT_LENGTH, 4, 0); error != nil {
+			if error := encoder_integer(e, out, &at, STATIC_CONTENT_LENGTH, 4, 0); error != nil {
 				return 0, error
 			}
 
-			if error := encoder_string(e, &at, field.value, use_huffman); error != nil {
+			if error := encoder_string(e, out, &at, field.value, use_huffman); error != nil {
 				return 0, error
 			}
 
@@ -201,7 +187,7 @@ encoder_encode :: proc(
 		full, name := encoder_find(&e._shadow, field)
 
 		if !field.never_indexed && indexing == .Incremental && full != 0 {
-			if error := encoder_integer(e, &at, full, 7, 0x80); error != nil {
+			if error := encoder_integer(e, out, &at, full, 7, 0x80); error != nil {
 				return 0, error
 			}
 
@@ -218,17 +204,17 @@ encoder_encode :: proc(
 			leading = 0
 		}
 
-		if error := encoder_integer(e, &at, name, prefix, leading); error != nil {
+		if error := encoder_integer(e, out, &at, name, prefix, leading); error != nil {
 			return 0, error
 		}
 
 		if name == 0 {
-			if error := encoder_string(e, &at, field.name, use_huffman); error != nil {
+			if error := encoder_string(e, out, &at, field.name, use_huffman); error != nil {
 				return 0, error
 			}
 		}
 
-		if error := encoder_string(e, &at, field.value, use_huffman); error != nil {
+		if error := encoder_string(e, out, &at, field.value, use_huffman); error != nil {
 			return 0, error
 		}
 
@@ -241,57 +227,15 @@ encoder_encode :: proc(
 		}
 	}
 
-	if len(dst) < at {
-		return 0, .Destination_Undersized
-	}
-
 	if e._pending || inserted > 0 {
 		if error := block_table_copy(&e._table, &e._shadow, inserted); error != nil {
 			return 0, error
 		}
 	}
 
-	copy(dst[:at], e._stage[:at])
-
 	e._shadow_stale = false
 	e._pending = false
-	encoder_stage_settle(e)
 	return at, {}
-}
-
-encoder_stage_grow :: proc(e: ^Encoder, used, need: int) -> Error {
-	limit := int(e._limits.encoded_block_bytes)
-
-	if len(e._stage) >= min(need, limit) {
-		return {}
-	}
-
-	size := min(max(2 * len(e._stage), need), limit)
-	stage, allocation := block_allocate(e._allocator, size, align_of(u8))
-
-	if allocation != nil {
-		return allocation
-	}
-
-	copy(stage, e._stage[:used])
-	block_free(e._allocator, e._stage)
-	e._stage = stage
-	return {}
-}
-
-encoder_stage_settle :: proc(e: ^Encoder) {
-	if len(e._stage) <= STAGE_KEEP {
-		return
-	}
-
-	stage, allocation := block_allocate(e._allocator, STAGE_INITIAL, align_of(u8))
-
-	if allocation != nil {
-		return
-	}
-
-	block_free(e._allocator, e._stage)
-	e._stage = stage
 }
 
 encoder_destroy :: proc(e: ^Encoder) {
@@ -299,7 +243,7 @@ encoder_destroy :: proc(e: ^Encoder) {
 		return
 	}
 
-	stage, allocator := e._stage, e._allocator
+	allocator := e._allocator
 	a, b := e._table._storage, e._shadow._storage
 	am := mem.byte_slice(raw_data(e._table._entries), len(e._table._entries) * size_of(Table_Entry))
 	bm := mem.byte_slice(
@@ -311,7 +255,6 @@ encoder_destroy :: proc(e: ^Encoder) {
 	block_free(allocator, b)
 	block_free(allocator, am)
 	block_free(allocator, a)
-	block_free(allocator, stage)
 }
 
 encoder_owns :: proc(e: ^Encoder) -> bool { return e != nil && e._self == e }
@@ -415,20 +358,24 @@ encoder_find :: proc(table: ^Table, field: Field) -> (full, name: u64) {
 	return
 }
 
-encoder_integer :: proc(e: ^Encoder, at: ^int, value: u64, prefix, leading: u8) -> Error {
+encoder_integer :: proc(
+	e: ^Encoder,
+	out: []u8,
+	at: ^int,
+	value: u64,
+	prefix, leading: u8,
+) -> Error {
 	size, _ := integer_encoded_size(value, prefix)
 
 	if size > int(e._limits.integer_octets) {
 		return .Limit_Exceeded
 	}
 
-	if size > len(e._stage) - at^ {
-		if error := encoder_stage_grow(e, at^, at^ + size); error != nil {
-			return error
-		}
+	if size > len(out) - at^ {
+		return encoder_short(e, out)
 	}
 
-	written, error := integer_encode(e._stage[at^:], value, prefix, leading)
+	written, error := integer_encode(out[at^:], value, prefix, leading)
 
 	if error != nil {
 		return error
@@ -439,19 +386,11 @@ encoder_integer :: proc(e: ^Encoder, at: ^int, value: u64, prefix, leading: u8) 
 	return {}
 }
 
-encoder_string :: proc(e: ^Encoder, at: ^int, value: string, huffman: bool) -> Error {
-	written, error := string_encode_valid(e._stage[at^:], value, huffman, e._limits)
-
-	for error == .Destination_Undersized && len(e._stage) < int(e._limits.encoded_block_bytes) {
-		if grown := encoder_stage_grow(e, at^, at^ + len(value) + 11); grown != nil {
-			return grown
-		}
-
-		written, error = string_encode_valid(e._stage[at^:], value, huffman, e._limits)
-	}
+encoder_string :: proc(e: ^Encoder, out: []u8, at: ^int, value: string, huffman: bool) -> Error {
+	written, error := string_encode_valid(out[at^:], value, huffman, e._limits)
 
 	if error == .Destination_Undersized {
-		return .Limit_Exceeded
+		return encoder_short(e, out)
 	}
 
 	if error != nil {
@@ -461,6 +400,14 @@ encoder_string :: proc(e: ^Encoder, at: ^int, value: string, huffman: bool) -> E
 	at^ += written
 
 	return {}
+}
+
+encoder_short :: proc(e: ^Encoder, out: []u8) -> Error {
+	if len(out) >= int(e._limits.encoded_block_bytes) {
+		return .Limit_Exceeded
+	}
+
+	return .Destination_Undersized
 }
 
 Field_Section :: struct {
