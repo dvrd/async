@@ -397,6 +397,9 @@ H3_Server :: struct {
 	_records:    [dynamic]^H3_Record,
 	// The record whose handler runs now (h3_record_run), nil between runs.
 	_handling:   ^H3_Record,
+	// Records freed so far: a nested run restores the outer _handling only
+	// when none was freed during it.
+	_frees:      u64,
 	// Handlers started and not finished, by the capsule's connection number
 	// (max_request_streams); allocated at the first record.
 	_handlers:   map[u64]int,
@@ -2338,9 +2341,13 @@ h3_record_closed :: proc(rec: ^H3_Record, reset: bool) {
 }
 
 h3_record_free :: proc(l: ^H3_Server, rec: ^H3_Record) {
+	// A record freed while its handler runs is no longer found without a
+	// scan, nor is any record an outer run would restore (h3_record_run).
 	if l._handling == rec {
 		l._handling = nil
 	}
+
+	l._frees += 1
 
 	for entry, i in l._records {
 		if entry == rec {
@@ -2541,9 +2548,14 @@ h3_response_fields :: proc(
 // Calls the record's handler, up to H3_HANDLER_YIELDS times while it yields.
 h3_record_run :: proc(l: ^H3_Server, rec: ^H3_Record) {
 	for call in 0 ..< H3_HANDLER_YIELDS {
+		// A handler that runs another record's handler (a nested
+		// h3_record_run) finds its own record again when that one returns,
+		// unless a record was freed meanwhile (the outer one may be it): it
+		// is then found by the scan.
+		outer, frees := l._handling, l._frees
 		l._handling = rec
 		result := l._handler(l, &rec.request, l._user)
-		l._handling = nil
+		l._handling = outer if l._frees == frees else nil
 
 		if result == .Done {
 			rec.handler_done = true

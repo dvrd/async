@@ -1639,3 +1639,77 @@ h3_record_get_finds_the_running_record :: proc(t: ^testing.T) {
 		testing.expect(t, l._handling == nil, "a freed record is not the running one")
 	})
 }
+
+H3_Nest_Probe :: struct {
+	outer, inner, other: ^H3_Record,
+	// The inner handler frees other, a third record, during the nested run.
+	free_other:          bool,
+	after:               ^H3_Record,
+	inner_saw:           ^H3_Record,
+}
+
+// The outer record's handler runs the inner record's handler (a nested
+// h3_record_run), then notes which record the listener names as running.
+h3_nest_handler :: proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result {
+	p := cast(^H3_Nest_Probe)user
+	if p.outer == nil {
+		return .Waiting
+	}
+	if &p.inner.request == request {
+		p.inner_saw = l._handling
+		if p.free_other {
+			h3_record_free(l, p.other)
+		}
+		return .Waiting
+	}
+	if &p.outer.request != request {
+		return .Waiting
+	}
+	h3_record_run(l, p.inner)
+	p.after = l._handling
+	return .Waiting
+}
+
+// A nested run restores the outer running record (H3_Server._handling) when
+// it returns, so the outer handler still finds its record without a scan;
+// when a record was freed during the nested run (here a third one), the outer
+// record is not restored (it could have been the one freed) and lookups go
+// through the scan.
+@(test)
+h3_nested_record_run_restores_the_running_record :: proc(t: ^testing.T) {
+	run_on_task(t, proc(p: ^Wait_Probe) {
+		t := p.t
+		for free_other in ([]bool{false, true}) {
+			probe := new(H3_Nest_Probe)
+			defer free(probe)
+			l := new(H3_Server)
+			defer free(l)
+			h3_bare_listener(l, p, probe, h3_nest_handler)
+			defer h3_bare_listener_free(l)
+
+			base := http3.Server_Request {
+				method    = "GET",
+				target    = "/x",
+				authority = "synthetic.invalid",
+				scheme    = "https",
+			}
+			r1, r2, r3 := base, base, base
+			response: http3.Server_Response
+			_ = h3_on_request(l, &r1, &response)
+			_ = h3_on_request(l, &r2, &response)
+			_ = h3_on_request(l, &r3, &response)
+			probe.outer = cast(^H3_Record)r1.user_data
+			probe.inner = cast(^H3_Record)r2.user_data
+			probe.other = cast(^H3_Record)r3.user_data
+			probe.free_other = free_other
+			h3_record_run(l, probe.outer)
+			testing.expect(t, probe.inner_saw == probe.inner, "the inner run named its record")
+			if free_other {
+				testing.expect(t, probe.after == nil, "an outer record restored after a free")
+			} else {
+				testing.expect(t, probe.after == probe.outer, "the outer record was not restored")
+			}
+			testing.expect(t, l._handling == nil, "a record still named as running")
+		}
+	})
+}
