@@ -393,6 +393,9 @@ Server :: struct {
 	_record_waits:     int,
 	_record_evictions: int,
 	_record_wait_cuts: int,
+	// The tick of the last tend that scanned (server_records_tend): one scan
+	// per SERVER_RECORD_TEND at most. Accept task only.
+	_tend_last:       time.Tick,
 	// Uncharged bytes. Atomic. Connections and the HTTP/3 listener add to it.
 	_gauge:       Load_Gauge,
 	// The TLS connections' record buffers, counted on _gauge.
@@ -2445,15 +2448,17 @@ server_h3_handshake_release :: proc(user: rawptr) {
 	}
 }
 
-// A connection is left waiting for a unit of TLS records: the accept task
-// wakes to look for a unit to free (server_records_tend), on every wait, so
-// a wait that goes on after a wake keeps it tending; one that begins is
-// counted. On the connection's task.
+// A connection is left waiting for a unit of TLS records. A wait that
+// begins is counted and wakes the accept task to look for a unit to free
+// (server_records_tend), which keeps tending on its own timer while any
+// connection waits; a wait that goes on wakes nothing. On the connection's
+// task.
 server_record_wait_begun :: proc(user: rawptr, begins: bool) {
 	conn := cast(^Server_Connection)user
 	s := conn.server
 
-	if begins do sync.atomic_add(&s._record_waits, 1)
+	if !begins do return
+	sync.atomic_add(&s._record_waits, 1)
 	_ = signal_wake(conn.signal)
 }
 
@@ -2476,27 +2481,47 @@ server_records_tend :: proc(s: ^Server) {
 		return
 	}
 
-	waiting := sync.atomic_load(&s._records.records.overflow.waiting)
+	records := &s._records.records
+	waiting := sync.atomic_load(&records.overflow.waiting)
 
-	// Woken waiters wait as well, until they took their unit or queue again.
-	for &pool in s._records.records.pools {
-		if sync.atomic_load(&pool.first_woken) != max(u64) do waiting += 1
+	// Woken waiters wait as well, until they took their unit or queue again:
+	// a pool publishes its least queued or woken ticket in one store.
+	for &pool in records.pools {
+		if budget.block_pool_least(&pool) != max(u64) do waiting = max(waiting, 1)
 	}
 
 	if waiting == 0 {
 		return
 	}
 
-	now := i64(rt.clock_tick()._nsec)
+	// One scan per SERVER_RECORD_TEND, however often the task wakes.
+	tick := rt.clock_tick()
+	next := time.tick_add(s._tend_last, SERVER_RECORD_TEND)
+
+	if s._tend_last != {} && time.tick_diff(tick, next) > 0 {
+		wait := time.tick_diff(tick, next)
+		_ = sleep_until_earlier(s._runtime, deadline_after(s._runtime, wait))
+		return
+	}
+
+	s._tend_last = tick
+	now := i64(tick._nsec)
 	quiet := i64(SERVER_RECORD_EVICT_QUIET)
 	limit := i64(s._config.record_wait_timeout)
 	victims: [SERVER_RECORD_EVICT_BATCH]^Server_Connection
 	parked: [SERVER_RECORD_EVICT_BATCH]i64
 	found := 0
-	want := min(waiting, SERVER_RECORD_EVICT_BATCH)
+	// Units on their way back (in the overflow) serve waiters already.
+	coming := sync.atomic_load(&records.overflow.spares) / TLS_UNIT_RECORDS
+	want := min(max(waiting - coming, 0), SERVER_RECORD_EVICT_BATCH)
 	sync.lock(&s._mutex)
 
 	for conn in s._connections {
+		// Cut already: neither counted again nor chosen.
+		if cancelled(&conn.task) {
+			continue
+		}
+
 		since := sync.atomic_load(&conn._records.wait_since)
 
 		if since != 0 && now - since > limit {
@@ -2515,7 +2540,7 @@ server_records_tend :: proc(s: ^Server) {
 
 		total := sync.atomic_load(&conn.unit_parked_for) + max(now - at, 0)
 
-		if total < quiet {
+		if total < quiet || want == 0 {
 			continue
 		}
 
@@ -3217,6 +3242,8 @@ server_connection_h2 :: proc(conn: ^Server_Connection) -> bool {
 server_connection_cancel :: proc(data: rawptr) -> Resume_Result {
 	conn := cast(^Server_Connection)data
 	sync.atomic_store(&conn.idle, false)
+	// Running now, and not parked again before its resume publishes it.
+	sync.atomic_store(&conn.unit_parked_at, 0)
 
 	switch conn.phase {
 	case .Begin:

@@ -1015,3 +1015,52 @@ server_h3_stats_outlive_the_listener :: proc(t: ^testing.T) {
 	testing.expect_value(t, server_h3_stats(&s), s._h3_stats)
 	testing.expect_value(t, server_h3_stats(nil), H3_Server_Stats{})
 }
+
+// While a connection waits for a unit of records, the accept task tends the
+// pool, but scans its connections once per SERVER_RECORD_TEND however often
+// it wakes; and only a wait that begins wakes it and is counted.
+@(test)
+server_records_tend_scans_once_per_period :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	s := new(Server)
+	defer free(s)
+	s._runtime = &r
+	s._config.record_wait_timeout = time.Minute
+	gauge: Load_Gauge
+	region := tls_records_test_pool(t, &s._records, &gauge, TLS_UNIT_RECORDS, 1)
+	defer pool_region_free(region)
+	defer tls_record_pool_destroy(&s._records)
+	defer delete(s._connections)
+
+	server_records_tend(s)
+	testing.expect_value(t, s._tend_last, time.Tick{})
+
+	waiter := budget.Block_Waiter{wake = proc(user: rawptr) -> bool { return true }}
+	shard := &s._records.records.pools[0]
+	blocks: [TLS_UNIT_RECORDS][^]u8
+	saved := rt._worker_number
+	rt._worker_number = 1
+	defer rt._worker_number = saved
+	for &block in blocks {
+		taken, error := budget.block_take(shard)
+		testing.expect_value(t, error, nil)
+		block = taken
+	}
+	testing.expect(t, budget.block_pool_wait(shard, &waiter, TLS_UNIT_RECORDS), "queued")
+	server_records_tend(s)
+	scanned := s._tend_last
+	testing.expect(t, scanned != {}, "a waiter, and no scan")
+	for _ in 0 ..< 100 do server_records_tend(s)
+	testing.expect_value(t, s._tend_last, scanned)
+	budget.block_pool_wait_end(shard, &waiter)
+	for block in blocks do budget.block_give(shard, block)
+
+	conn: Server_Connection
+	conn.server = s
+	server_record_wait_begun(&conn, false)
+	testing.expect_value(t, s._record_waits, 0)
+	server_record_wait_begun(&conn, true)
+	testing.expect_value(t, s._record_waits, 1)
+}
