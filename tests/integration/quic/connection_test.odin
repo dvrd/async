@@ -4325,3 +4325,26 @@ conn_limits_ride_in_the_stream_packet :: proc(t: ^testing.T) {
 		testing.expect(t, b != nil && b.fin_sent, "a response was not in the packet")
 	}
 }
+
+// When the congestion window refuses the stream packet the limits would ride
+// in, the limits still go, alone, in a packet small enough for what the
+// window has left: what unblocks the peer is never held back behind stream
+// data, as it was not when the limits always went alone first.
+@(test)
+conn_limits_go_alone_when_the_window_refuses_the_stream_packet :: proc(t: ^testing.T) {
+	limits := wide_limits()
+	p := open_pair(t, limits, false, bulk_windows())
+	defer close_pair(p)
+	settle(t, p)
+	body: [4000]u8
+	n, e := quic.write(p.server, 1, body[:], false)
+	testing.expect(t, n == len(body) && e == .None)
+	p.server.max_data_dirty = true
+	// Room for a small packet, not for a full one.
+	p.server.model.congestion_window = p.server.model.bytes_in_flight + 200
+	sent, pe := post(p, p.server, {})
+	testing.expect(t, sent > 0 && sent < 200 && pe == .None, "no packet within the window")
+	testing.expect(t, !p.server.max_data_dirty, "MAX_DATA waited behind the stream data")
+	b := quic.find_buf(p.server, 1)
+	testing.expect(t, b != nil && b.sent == 0, "the stream packet went past the window")
+}

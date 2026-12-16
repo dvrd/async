@@ -1804,9 +1804,17 @@ pump_next :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error
 		}
 
 		// A stream packet takes the connection's limits along
-		// (send_owned_stream); they go in a packet of their own only when no
-		// stream has a frame to send.
+		// (send_owned_stream); they go in a packet of their own when no
+		// stream has a frame to send, or when the congestion window or the
+		// pacer refused the stream packet: the limits' packet is smaller, and
+		// urgent, as it was before they rode with the streams.
 		if n, err, sent := send_stream_progress(c, now, dst); sent {
+			if err == .Congestion && limits_due(c) {
+				if ln, le, alone := send_connection_limits(c, now, dst); alone {
+					return ln, le
+				}
+			}
+
 			return n, err
 		}
 

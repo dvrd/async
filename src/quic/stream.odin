@@ -969,6 +969,19 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 		return 0, .None, false
 	}
 
+	// The connection's limits ride in the packet this sends (as nginx queues
+	// MAX_STREAMS with the STREAM frames), each kind of it, in a journal
+	// entry of their own. Never in 0-RTT: a rejection drops its journal
+	// entries without a retry (journal_clear). When the journal has no entry
+	// for them beside the packet's, nothing is sent here, so that the limits
+	// go alone first (send_connection_limits), as they did before they rode
+	// with the streams: what unblocks the peer is never held back.
+	limits := !early(c) && limits_due(c)
+
+	if limits && journal_free(c) < 2 {
+		return 0, .None, false
+	}
+
 	// Round-robin: the scan starts at the slot after the last one served, so
 	// a stream with a long send queue in a low slot does not starve the
 	// streams after it (RFC 9000 section 2.3 leaves the order to the sender).
@@ -996,8 +1009,13 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			}
 
 			attach_ack(c, &req, .Application, now)
-			frame: [ACK_FRAME_MAX + 64]u8
+			frame: [ACK_FRAME_MAX + 64 + LIMITS_FRAMES_MAX]u8
 			at, ok := encode_ack_if(c, frame[:], 0, req)
+
+			if ok && limits {
+				at, ok = encode_limits(c, frame[:], at)
+				req.urgent = true
+			}
 
 			if ok {
 				at, ok = encode_limit(frame[:], at, 0x15, b.id)
@@ -1016,6 +1034,10 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 
 			if e != .None {
 				return amount, e, true
+			}
+
+			if limits && !limits_sent(c, pn) {
+				return 0, .Failed, true
 			}
 
 			if !record_tx(c, { pn = pn, id = b.id, stream_blocked = true }) {
@@ -1051,6 +1073,10 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			defer scratch_give(frame)
 			at, ok := encode_ack_if(c, frame[:], 0, req)
 
+			if ok && limits {
+				at, ok = encode_limits(c, frame[:], at)
+			}
+
 			if ok {
 				at, ok = encode_credit(frame[:], at, b.id, b.recv_credit, c.model.recv_max_data)
 			}
@@ -1064,6 +1090,10 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 
 			if e != .None {
 				return amount, e, true
+			}
+
+			if limits && !limits_sent(c, pn) {
+				return 0, .Failed, true
 			}
 
 			if !record_tx(c, { pn = pn, id = b.id, credit = true }) {
@@ -1100,15 +1130,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 		defer scratch_give(frame)
 		at, ok := encode_ack_if(c, frame[:], 0, req)
 
-		// The connection's limits ride in the stream packet, as nginx queues
-		// MAX_STREAMS with the STREAM frames, rather than in a packet (and a
-		// datagram) of their own before it. They take a journal entry of
-		// their own, so one more must be free. Never in a 0-RTT packet: a
-		// rejection drops its journal entries without a retry (journal_clear),
-		// and the limits were never sent in 0-RTT before.
-		limits := ok && !early(c) && limits_due(c) && journal_free(c) >= 2
-
-		if limits {
+		if ok && limits {
 			at, ok = encode_limits(c, frame[:], at)
 			// The peer may be waiting on the credit (send_connection_limits).
 			req.urgent = true
@@ -1514,6 +1536,10 @@ send_connection_limits :: proc(
 	c.force_probe = false
 	return n, .None, true
 }
+
+// The most octets encode_limits writes: MAX_DATA, two MAX_STREAMS,
+// DATA_BLOCKED and two STREAMS_BLOCKED, each a type and an 8-octet varint.
+LIMITS_FRAMES_MAX :: 6 * 9
 
 // Whether a connection limit (MAX_DATA, MAX_STREAMS) or a report of one
 // (DATA_BLOCKED, STREAMS_BLOCKED) waits to be sent. A BLOCKED frame whose
