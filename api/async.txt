@@ -1205,6 +1205,7 @@ internal	Budget_Block_Pool.waiting	field	int
 internal	Budget_Block_Pool.first_ticket	field	u64
 internal	Budget_Block_Pool.woken	field	^Block_Waiter
 internal	Budget_Block_Pool.first_woken	field	u64
+internal	Budget_Block_Pool.least	field	u64
 internal	Budget_Block_Pool.tickets	field	u64
 internal	Budget_Block_Pool.held	field	map[uintptr]bool
 internal	Budget_Block_Pool.held_mu	field	sync.Mutex

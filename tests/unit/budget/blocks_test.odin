@@ -565,6 +565,77 @@ an_ordered_wait_leaves_blocks_in_reach_to_the_waiter_ahead :: proc(t: ^testing.T
 	for &p in e.pools do block_pool_destroy(&p)
 }
 
+// A waiter woken for blocks is never in neither list as seen without the
+// lock: it is on the woken list, and published, before its taker can run,
+// so while its wake runs a later waiter of another shard does not have the
+// turn. A gather for several blocks moves none unless the overflow holds
+// them all, so none is stranded in a shard the turn then leaves; and when
+// the turn is another shard's, what this one gathered is spilled back.
+@(test)
+a_woken_waiter_keeps_the_turn_from_its_wake_on :: proc(t: ^testing.T) {
+	shared := fixed_region(4, 64)
+	defer fixed_region_free(shared)
+	e := new(Empty_Shards, rt.heap_allocator())
+	defer free(e, rt.heap_allocator())
+	empty_shards(e)
+	Probe :: struct {
+		waiter: Block_Waiter,
+		shard:  ^Block_Pool,
+		later:  ^Block_Waiter,
+		barged: bool,
+		woken:  bool,
+	}
+	older, later: Probe
+	older.shard, older.later = &e.pools[0], &later.waiter
+	older.waiter.user = &older
+	older.waiter.wake = proc(user: rawptr) -> bool {
+		p := cast(^Probe)user
+		// The window: dequeued, its taker about to run.
+		p.barged = block_pool_turn(p.shard, p.later)
+		p.woken = true
+		return true
+	}
+	later.waiter.user = &later
+	later.waiter.wake = proc(user: rawptr) -> bool {
+		(cast(^Probe)user).woken = true
+		return true
+	}
+	testing.expect(t, block_pool_wait(&e.pools[1], &older.waiter, 4, ordered = true), "older queued")
+	testing.expect(t, block_pool_wait(&e.pools[0], &later.waiter, 4, ordered = true), "later queued")
+
+	// Three of four in the overflow: a gather for four moves none.
+	link, count := block_slots_thread(shared, 64)
+	testing.expect_value(t, count, 4)
+	first := link
+	for _ in 0 ..< 2 do link = link.next
+	rest := link.next
+	link.next = nil
+	block_overflow_put(&e.overflow, first, link, 3)
+	testing.expect(t, older.woken && !older.barged, "the later waiter had the turn while the older was woken")
+	testing.expect(t, !block_pool_has(&e.pools[0], 4), "four at hand")
+	testing.expect_value(t, e.pools[0].spares, 0)
+	testing.expect_value(t, e.overflow.spares, 3)
+
+	// Gathered into the later waiter's shard anyway (a steal before the
+	// turn moved): its ordered look leaves them, spills them back, and
+	// wakes the overflow for the older.
+	testing.expect_value(t, block_pool_steal(&e.pools[0], 3), 3)
+	testing.expect(t, block_pool_wait(&e.pools[0], &later.waiter, 4, ordered = true), "not its turn")
+	testing.expect_value(t, e.pools[0].spares, 0)
+	testing.expect_value(t, e.overflow.spares, 3)
+	block_overflow_put(&e.overflow, rest, rest, 1)
+	testing.expect(t, block_pool_turn(&e.pools[1], &older.waiter), "the older's turn")
+	testing.expect(t, block_pool_has(&e.pools[1], 4), "the older gathers all four")
+	for _ in 0 ..< 4 {
+		block, error := block_take(&e.pools[1])
+		testing.expect_value(t, error, nil)
+		block_give(&e.pools[1], block)
+	}
+	block_pool_wait_end(&e.pools[1], &older.waiter)
+	block_pool_wait_end(&e.pools[0], &later.waiter)
+	for &p in e.pools do block_pool_destroy(&p)
+}
+
 // Across shards the least ticket goes first, whatever its shard: blocks
 // put into the overflow wake waiters in the order they began to wait.
 @(test)
@@ -602,6 +673,7 @@ a_sharded_pools_waiters_are_woken_across_shards_in_ticket_order :: proc(t: ^test
 		block, _ := block_take(&pool)
 		block_give(&pool, block)
 	}
+	for shard, index in order do block_pool_wait_end(&e.pools[shard], &waiters[index].waiter)
 	for &pool in e.pools do block_pool_destroy(&pool)
 }
 

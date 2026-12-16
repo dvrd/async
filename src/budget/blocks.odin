@@ -88,6 +88,11 @@ Block_Pool :: struct {
 	// order an ordered taker follows (block_pool_turn).
 	woken:        ^Block_Waiter,
 	first_woken:  u64,
+	// The least ticket of the queued and woken waiters together, max(u64)
+	// for none: published once per change under wait_mu, after both lists
+	// are as they will stay, so a reader never sees a waiter in neither
+	// (block_pool_turn). Atomic.
+	least:        u64,
 	// Fixed mode without an overflow: the waiters' tickets.
 	tickets:      u64,
 	// Test builds only: the blocks out, so a block given back twice, or
@@ -225,6 +230,7 @@ block_pool_init_fixed :: proc(
 		spares       = threaded,
 		first_ticket = max(u64),
 		first_woken  = max(u64),
+		least        = max(u64),
 	}
 
 	assert(pool.spares == count)
@@ -284,14 +290,22 @@ block_slots_thread :: proc(region: []u8, block_bytes: int) -> (^Block_Link, int)
 }
 
 // Moves up to want blocks from the overflow to the pool's spares, and
-// returns how many. An overflow that reads empty is not locked. On the
-// owner thread.
-block_pool_steal :: proc(pool: ^Block_Pool, want: int) -> int {
+// returns how many; none unless the overflow holds at least least of them,
+// so a taker that needs several at once never strands a part of them in
+// its own spares, where only its shard reaches them. An overflow that reads
+// empty is not locked. On the owner thread.
+block_pool_steal :: proc(pool: ^Block_Pool, want: int, least := 1) -> int {
 	overflow := pool.overflow
 
 	if overflow == nil || want <= 0 do return 0
-	if sync.atomic_load(&overflow.spares) == 0 do return 0
+	if sync.atomic_load(&overflow.spares) < least do return 0
 	sync.mutex_lock(&overflow.mu)
+
+	if overflow.spares < least {
+		sync.mutex_unlock(&overflow.mu)
+		return 0
+	}
+
 	stolen := 0
 
 	for stolen < want {
@@ -381,6 +395,14 @@ block_pool_spill :: proc(pool: ^Block_Pool) -> int {
 	return count
 }
 
+// Gives all of a shared pool's spares (keep 0, sharded_pool_init_shared) to
+// its overflow: blocks gathered for a take that did not happen go back
+// where every shard's waiter reaches them. On the owner thread.
+block_pool_spill_gathered :: proc(pool: ^Block_Pool) {
+	if pool.keep != 0 || pool.overflow == nil || pool.spares == 0 do return
+	_ = block_pool_spill(pool)
+}
+
 // Whether need blocks are at hand: drains the returned ones and steals from
 // the overflow when the spares fall short, a batch, or only the shortfall
 // while a waiter of another shard queues for the rest. Takes nothing. On the
@@ -404,7 +426,8 @@ block_pool_gather :: proc(pool: ^Block_Pool, need: int) -> bool {
 		shortfall := need - pool.spares
 		elsewhere := sync.atomic_load(&pool.overflow.waiting) - sync.atomic_load(&pool.waiting)
 		want := shortfall if elsewhere > 0 else max(pool.batch, shortfall)
-		stolen := block_pool_steal(pool, want)
+		// All or nothing: the shortfall, or none.
+		stolen := block_pool_steal(pool, want, shortfall)
 
 		// More than the taker needs: one of its own waiters for each block beyond.
 		surplus := pool.spares - need
@@ -446,6 +469,7 @@ block_pool_wait :: proc(
 		at^ = waiter
 		waiter.queued = true
 		block_pool_waiting(pool, 1)
+		block_pool_publish(pool)
 	}
 
 	sync.mutex_unlock(&pool.wait_mu)
@@ -485,11 +509,17 @@ block_pool_wake_ahead :: proc(
 	sync.mutex_unlock(&pool.wait_mu)
 
 	if behind && (pool.spares > 0 || returned) do block_pool_wake(pool, 1)
-	if !overflowed do return
+	if pool.overflow == nil do return
 
 	for &other in pool.overflow.pools {
-		if sync.atomic_load(&other.first_ticket) < waiter.ticket {
-			block_overflow_wake(pool.overflow, 1)
+		if &other != pool && sync.atomic_load(&other.least) < waiter.ticket {
+			// The turn is another shard's: what this one gathered goes where
+			// that shard reaches it.
+			block_pool_spill_gathered(pool)
+			if overflowed || sync.atomic_load(&pool.overflow.spares) > 0 {
+				block_overflow_wake(pool.overflow, 1)
+			}
+
 			return
 		}
 	}
@@ -516,7 +546,13 @@ block_pool_turn :: proc(pool: ^Block_Pool, waiter: ^Block_Waiter) -> bool {
 
 // The least ticket of the pool's queued and woken waiters; max(u64) for none.
 block_pool_least :: proc(pool: ^Block_Pool) -> u64 {
-	return min(sync.atomic_load(&pool.first_ticket), sync.atomic_load(&pool.first_woken))
+	return sync.atomic_load(&pool.least)
+}
+
+// Under wait_mu, once the queue and the woken list are as they stay: the
+// least ticket of both, for readers without the lock.
+block_pool_publish :: proc(pool: ^Block_Pool) {
+	sync.atomic_store(&pool.least, min(pool.first_ticket, pool.first_woken))
 }
 
 // The next ticket: the overflow's, shared by its shards, or the pool's own.
@@ -578,6 +614,7 @@ block_pool_unwait :: proc(pool: ^Block_Pool, waiter: ^Block_Waiter) -> (dequeued
 	sync.mutex_lock(&pool.wait_mu)
 	defer sync.mutex_unlock(&pool.wait_mu)
 
+	defer block_pool_publish(pool)
 	if waiter.woken do block_pool_unwoken(pool, waiter)
 	if !waiter.queued do return false
 	at := &pool.waiter
@@ -607,6 +644,9 @@ block_pool_wait_end :: proc(pool: ^Block_Pool, waiter: ^Block_Waiter) {
 	woken := !dequeued && waiter.ticket != 0
 
 	waiter.ticket = 0
+	// A shared pool keeps nothing: what the wait gathered, and did not take,
+	// goes back where every shard's waiter reaches it.
+	block_pool_spill_gathered(pool)
 	if !woken do return
 	if sync.atomic_load(&pool.waiting) > 0 {
 		home := pool.spares > 0 || sync.atomic_load(&pool.returned) != nil
@@ -629,14 +669,20 @@ block_pool_wake :: proc(pool: ^Block_Pool, count: int) -> int {
 	defer sync.mutex_unlock(&pool.wait_mu)
 	woken := 0
 
+	defer block_pool_publish(pool)
 	for woken < count && pool.waiter != nil {
 		waiter := pool.waiter
 		pool.waiter = waiter.next
 		waiter.next, waiter.queued = nil, false
 		block_pool_waiting(pool, -1)
+		// On the woken list before its taker can run, and published, so no
+		// reader sees it in neither list; off it again when the taker is gone.
+		block_pool_woke(pool, waiter)
+		block_pool_publish(pool)
 		if waiter.wake(waiter.user) {
-			block_pool_woke(pool, waiter)
 			woken += 1
+		} else {
+			block_pool_unwoken(pool, waiter)
 		}
 	}
 
@@ -649,6 +695,7 @@ block_pool_wake :: proc(pool: ^Block_Pool, count: int) -> int {
 block_pool_destroy :: proc(pool: ^Block_Pool) {
 	ensure(block_pool_out(pool) == 0, "budget: a block pool destroyed with blocks out")
 	ensure(sync.atomic_load(&pool.waiting) == 0, "budget: a block pool destroyed with waiters")
+	ensure(pool.woken == nil, "budget: a block pool destroyed with woken waiters")
 	block_pool_drain(pool)
 	for !pool.fixed && pool.spare != nil {
 		link := pool.spare
