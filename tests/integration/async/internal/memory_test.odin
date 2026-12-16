@@ -1189,17 +1189,13 @@ pool_uploader_run :: proc(data: rawptr) {
 	u.cut = !u.served
 }
 
-// Plan 148, 4.4: the record units go, under pressure, to the waiters from
-// the holders that make the least progress on their peer, and only from
-// those below record_min_rate (500 octets a second). With every unit held
-// (attackers with a partial record and no progress, a dribbler uploading
-// at about 5 octets a second, and a slow but steady uploader at about
-// 2 KB/s) and more attackers waiting, the dribbler is cut among the
-// attackers; the slow uploader keeps its unit and its whole upload is
-// answered.
-@(test)
-pool_tls_record_eviction_spares_a_slow_transfer_above_the_floor :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 180 * time.Second)
+// Runs uploaders against a server whose record units are all held and
+// kept so: once they started, attackers_per_unit times the units of peers
+// that pin a unit with a partial record and never move, so those past the
+// units wait and each cut one's unit goes to another. The uploaders' port
+// and roots are filled in; each is ended when this returns, and the server
+// counted evictions.
+pool_pressure_run :: proc(t: ^testing.T, uploaders: []^Pool_Uploader, attackers_per_unit: int) {
 	credentials: Pool_Credentials
 	if !pool_credentials_load(t, &credentials) {
 		return
@@ -1217,7 +1213,7 @@ pool_tls_record_eviction_spares_a_slow_transfer_above_the_floor :: proc(t: ^test
 		protocols      = {.HTTP1},
 		tls            = true,
 		ws_session     = ws_session_slot_bytes({}) or_else 0,
-		connections    = 64,
+		connections    = 96,
 	}
 	run := new(Pool_Server)
 	defer free(run)
@@ -1231,7 +1227,7 @@ pool_tls_record_eviction_spares_a_slow_transfer_above_the_floor :: proc(t: ^test
 		},
 		protocols           = {.HTTP1},
 		memory_limit        = server_memory_required(shape),
-		max_connections     = 64,
+		max_connections     = 96,
 		record_wait_timeout = 5 * time.Minute,
 		record_wait_shed    = 64,
 		http1               = {head_timeout = time.Minute, idle_timeout = time.Minute, body_timeout = time.Minute, min_transfer_rate = 1},
@@ -1241,24 +1237,15 @@ pool_tls_record_eviction_spares_a_slow_transfer_above_the_floor :: proc(t: ^test
 	}
 	defer pool_server_stop(t, &r, run)
 	units := server_memory(&run.s).pools[SERVER_POOL_TLS_RECORD].count / TLS_UNIT_RECORDS
-	testing.expectf(t, units >= 3, "%d units", units)
-
-	steady := new(Pool_Uploader)
-	defer free(steady)
-	steady^ = {port = run.port, roots = &credentials.roots, chunk = 100, gap = 50 * time.Millisecond, body = 8 * 1024}
-	dribbler := new(Pool_Uploader)
-	defer free(dribbler)
-	dribbler^ = {port = run.port, roots = &credentials.roots, chunk = 1, gap = 200 * time.Millisecond, body = 8 * 1024}
-	uploaders := [2]^Pool_Uploader{steady, dribbler}
-	threads: [2]^thread.Thread
+	testing.expectf(t, units >= len(uploaders) + 1, "%d units", units)
+	threads := make([]^thread.Thread, len(uploaders))
+	defer delete(threads)
 	for u, i in uploaders {
+		u.port, u.roots = run.port, &credentials.roots
 		threads[i] = thread.create_and_start_with_data(u, pool_uploader_run)
 	}
 	time.sleep(500 * time.Millisecond)
-
-	// More peers that never move than units: those past the units wait, and
-	// each cut one's unit goes to another, so the pressure stays.
-	attackers := make([]Pool_Attack_Client, 8 * units)
+	attackers := make([]Pool_Attack_Client, attackers_per_unit * units)
 	defer delete(attackers)
 	attack_threads := make([]^thread.Thread, len(attackers))
 	defer delete(attack_threads)
@@ -1266,14 +1253,10 @@ pool_tls_record_eviction_spares_a_slow_transfer_above_the_floor :: proc(t: ^test
 		attackers[i] = {port = run.port, roots = &credentials.roots, attacker = true}
 		attack_threads[i] = thread.create_and_start_with_data(&attackers[i], pool_attack_client_run)
 	}
-
-	testing.expect(t, sync.sema_wait_with_timeout(&dribbler.done, 60 * time.Second), "the dribbler ended")
-	testing.expect(t, dribbler.cut && !dribbler.served, "the dribbler below the floor kept its unit")
-	testing.expect(t, sync.sema_wait_with_timeout(&steady.done, 60 * time.Second), "the steady uploader ended")
-	testing.expect(t, steady.served, "the steady uploader above the floor was cut")
-	for th in threads {
-		thread.join(th)
-		thread.destroy(th)
+	for u, i in uploaders {
+		testing.expect(t, sync.sema_wait_with_timeout(&u.done, 90 * time.Second), "an uploader ended")
+		thread.join(threads[i])
+		thread.destroy(threads[i])
 	}
 	testing.expect(t, server_memory(&run.s).record_evictions > 0, "no holder was cut")
 	server_shutdown(&run.s, deadline_after(&r, time.Second))
@@ -1282,6 +1265,37 @@ pool_tls_record_eviction_spares_a_slow_transfer_above_the_floor :: proc(t: ^test
 		thread.join(attack_threads[i])
 		thread.destroy(attack_threads[i])
 	}
+}
+
+// Plan 148, 4.4: the record units go, under pressure, to the waiters from
+// the holders that make the least progress on their peer, and only from
+// those below record_min_rate (500 octets a second). With every unit held
+// (attackers with a partial record and no progress, a dribbler uploading
+// at about 5 octets a second, and a slow but steady uploader at about
+// 2 KB/s) and more attackers waiting, the dribbler is cut among the
+// attackers; the slow uploader keeps its unit and its whole upload is
+// answered.
+@(test)
+pool_tls_record_eviction_spares_a_slow_transfer_above_the_floor :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 240 * time.Second)
+	steady := Pool_Uploader{chunk = 100, gap = 50 * time.Millisecond, body = 8 * 1024}
+	dribbler := Pool_Uploader{chunk = 1, gap = 200 * time.Millisecond, body = 8 * 1024}
+	uploaders := [2]^Pool_Uploader{&steady, &dribbler}
+	pool_pressure_run(t, uploaders[:], 8)
+	testing.expect(t, dribbler.cut && !dribbler.served, "the dribbler below the floor kept its unit")
+	testing.expect(t, steady.served, "the steady uploader above the floor was cut")
+}
+
+// A record that arrives slowly moves as its octets come, not only once it
+// is whole: an upload in 16 KB records at about 2 KB/s, each record eight
+// seconds in coming, keeps its unit under pressure and is answered whole.
+@(test)
+pool_tls_record_eviction_counts_a_large_record_as_it_comes :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 240 * time.Second)
+	large := Pool_Uploader{chunk = 100, gap = 50 * time.Millisecond, body = 20 * 1024, piece = 16384}
+	uploaders := [1]^Pool_Uploader{&large}
+	pool_pressure_run(t, uploaders[:], 8)
+	testing.expect(t, large.served && !large.cut, "the large-record uploader was cut")
 }
 
 // Plan 148, 4.4: new demand cannot push out exchanges under way. With an

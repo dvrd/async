@@ -779,10 +779,13 @@ server_async_record_partial :: proc(s: ^Server_Async_Conn) -> bool {
 	return s._rx_used >= 5 && !server_async_ahead_complete(s)
 }
 
-// The record octets the connection read whole and wrote since the handshake
-// began: how far its peer moved.
+// The record octets the connection read and wrote since the handshake
+// began, a record still arriving counted by what came of it: how far its
+// peer moved. A large record that comes slowly moves as its octets come.
 server_async_moved :: proc(s: ^Server_Async_Conn) -> int {
-	return s._stats.moved_bytes
+	arriving := s._rx_used if len(s._rx_wire) > 0 else s._rx_header_used
+
+	return s._stats.moved_bytes + arriving
 }
 
 // The records read whole since the handshake began: one more each time a
