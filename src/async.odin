@@ -241,6 +241,7 @@ Budget_Allocator_Error :: budget.Allocator_Error
 Budget_Binding_Config :: budget.Config
 Budget_Block_Pool :: budget.Block_Pool
 Budget_Block_Pool_Stats :: budget.Block_Pool_Stats
+BUDGET_BLOCK_ALIGNMENT :: budget.BLOCK_ALIGNMENT
 Budget_Stats :: budget.Stats
 Budget_Allocation_Info :: budget.Allocation_Info
 budget_allocate :: budget.allocate

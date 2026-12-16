@@ -1,0 +1,109 @@
+package async
+
+// The test builds' heap counter (plan 148: nothing is allocated after init).
+// libmalloc calls malloc_logger, when set, on every allocation and free of
+// every zone, so a logger that counts the allocations of one thread counts
+// every heap call a server's worker makes: through an allocator the host
+// passed, the runtime's heap allocator, or libc directly. Only Darwin has
+// the hook; Linux's glibc dropped its malloc hooks.
+//
+// A test begins the count once the server is warm and ends it after the
+// requests it measures. Counting is process-wide, so one test counts at a
+// time (heap_count_mutex); the thread filter keeps the other tests'
+// allocations, and the client's on the test thread, out of the count.
+
+import "base:intrinsics"
+import "core:sync"
+import "core:sys/posix"
+import "core:testing"
+import "core:time"
+
+foreign import heap_count_system "system:System"
+
+Heap_Count_Logger :: #type proc "c" (kind: u32, a, b, c, result: uintptr, skip: u32)
+
+@(default_calling_convention = "c")
+foreign heap_count_system {
+	malloc_logger: Heap_Count_Logger
+}
+
+// libmalloc's MALLOC_LOG_TYPE_ALLOCATE: set for malloc, calloc, realloc
+// and the aligned allocations.
+HEAP_COUNT_ALLOCATE :: 2
+
+heap_count_mutex: sync.Mutex
+heap_count_thread: posix.pthread_t
+heap_count_allocations: int
+
+heap_count_logger :: proc "c" (kind: u32, a, b, c, result: uintptr, skip: u32) {
+	if kind & HEAP_COUNT_ALLOCATE == 0 do return
+	if !posix.pthread_equal(posix.pthread_self(), heap_count_thread) do return
+	intrinsics.atomic_add(&heap_count_allocations, 1)
+}
+
+// Counts the heap allocations thread makes from now until heap_count_end.
+heap_count_begin :: proc(thread: posix.pthread_t) {
+	sync.mutex_lock(&heap_count_mutex)
+	heap_count_thread = thread
+	intrinsics.atomic_store(&heap_count_allocations, 0)
+	intrinsics.atomic_store(&malloc_logger, heap_count_logger)
+}
+
+heap_count_end :: proc() -> int {
+	intrinsics.atomic_store(&malloc_logger, nil)
+	count := intrinsics.atomic_load(&heap_count_allocations)
+	sync.mutex_unlock(&heap_count_mutex)
+	return count
+}
+
+// HTTP/1.1 over TLS on keep-alive allocates nothing after warm-up on the
+// server's path: the request's head block and arena come from the request
+// pools, and the TLS records and batches (a 40 KiB body is sealed in
+// batches) from the TLS record pools, all on the region reserved at
+// server_begin. What the handler's response_bytes copies is
+// request_allocator's.
+@(test)
+heap_count_h1_over_tls_keep_alive_allocates_nothing :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	credentials: Pool_Credentials
+	if !pool_credentials_load(t, &credentials) {
+		return
+	}
+	defer pool_credentials_destroy(t, &credentials)
+
+	for body_bytes in ([]int{16, 40 * 1024}) {
+		r: Runtime
+		if !testing.expect(t, init(&r, {workers = 1, task_capacity = 64, io_capacity = 128}) == nil) {
+			return
+		}
+		testing.expect(t, start(&r) == nil)
+		body := make([]u8, body_bytes)
+		defer delete(body)
+		run := new(Pool_Server)
+		defer free(run)
+		run.body = body
+		run.config = {
+			tls       = Accept_TLS_Config{certificates = {credentials.store}},
+			protocols = {.HTTP1},
+		}
+		if !pool_server_start(t, &r, run) {
+			return
+		}
+
+		client: Pool_Client
+		if pool_client_open(t, &client, run.port, &credentials.roots) {
+			testing.expect(t, pool_client_get(&client, 50, body_bytes), "the warm-up")
+			heap_count_begin(run.worker)
+			served := pool_client_get(&client, 200, body_bytes)
+			allocations := heap_count_end()
+			testing.expect(t, served, "200 requests served")
+			// A body past the response buffer is copied by response_bytes
+			// through request_allocator, still the heap: the copy and its
+			// chunk record, two a request.
+			want := 0 if body_bytes <= H1_OUT_START_BYTES else 2 * 200
+			testing.expectf(t, allocations == want, "%d heap allocations on the worker for 200 requests of %d octets", allocations, body_bytes)
+			pool_client_close(&client)
+		}
+		pool_server_stop(t, &r, run)
+	}
+}

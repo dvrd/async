@@ -151,3 +151,51 @@ server_memory_plan_gives_http3_its_request_blocks :: proc(t: ^testing.T) {
 	short := server_memory_plan(required - 1, only)
 	testing.expect_value(t, short.shortfall_bytes, i64(1))
 }
+
+// Over TLS the record pools take their share in whole connections' records
+// and batches, one record more each with HTTP/2 (its ingress); without TLS,
+// or with HTTP/3 alone, they are empty.
+@(test)
+server_memory_plan_shares_tls_records_by_connection :: proc(t: ^testing.T) {
+	limit := i64(1 << 30)
+	rest := limit - 4 * SERVER_WORKER_FIXED_BYTES
+	share := rest / 100 * SERVER_TLS_SHARE_PERCENT
+	for protocols in ([]bit_set[Protocol]{{.HTTP1}, {.HTTP2}, {.HTTP1, .HTTP2}}) {
+		plan := server_memory_plan(limit, {h3_block_bytes = h3_request_block_bytes({}), workers = 4, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = protocols, tls = true})
+		testing.expect_value(t, plan.shortfall_bytes, i64(0))
+		each := SERVER_TLS_CONNECTION_RECORDS + (1 if .HTTP2 in protocols else 0)
+		unit := i64(each * TLS_RECORD_STRIDE + SERVER_TLS_CONNECTION_BATCHES * TLS_BATCH_STRIDE)
+		connections := int(share / unit)
+		records := plan.specs[SERVER_POOL_TLS_RECORD]
+		batches := plan.specs[SERVER_POOL_TLS_BATCH]
+		testing.expect_value(t, records.name, "tls.record")
+		testing.expect_value(t, records.stride, TLS_RECORD_STRIDE)
+		testing.expect_value(t, records.count, connections * each)
+		testing.expect_value(t, batches.name, "tls.batch")
+		testing.expect_value(t, batches.stride, TLS_BATCH_STRIDE)
+		testing.expect_value(t, batches.count, 2 * connections)
+		testing.expect(t, records.sharded && batches.sharded, "sharded")
+	}
+	for protocols in ([]bit_set[Protocol]{{.HTTP1}, {.HTTP3}}) {
+		secure := .HTTP3 in protocols
+		plan := server_memory_plan(limit, {h3_block_bytes = h3_request_block_bytes({}), workers = 4, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = protocols, tls = secure})
+		testing.expect_value(t, plan.specs[SERVER_POOL_TLS_RECORD].count, 0)
+		testing.expect_value(t, plan.specs[SERVER_POOL_TLS_BATCH].count, 0)
+	}
+}
+
+// Over TLS the least plan holds one connection's records and batches per
+// share too, so it needs more than in cleartext.
+@(test)
+server_memory_plan_least_holds_a_tls_connection_per_share :: proc(t: ^testing.T) {
+	for workers in ([]int{1, 4}) {
+		needs := Server_Memory_Shape{h3_block_bytes = h3_request_block_bytes({}), workers = workers, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = {.HTTP1, .HTTP2}, tls = true}
+		required := server_memory_required(needs)
+		testing.expect(t, required > server_memory_required(memory_shape(workers, H1_ONLY)), "more over TLS")
+		enough := server_memory_plan(required, needs)
+		testing.expect_value(t, enough.shortfall_bytes, i64(0))
+		testing.expect(t, enough.specs[SERVER_POOL_TLS_BATCH].count >= 2 * (workers + 1), "two batches a share")
+		short := server_memory_plan(required - 1, needs)
+		testing.expect_value(t, short.shortfall_bytes, i64(1))
+	}
+}

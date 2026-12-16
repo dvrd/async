@@ -116,7 +116,8 @@ h1_over_tls_serves_a_pipelined_burst_in_about_one_resume :: proc(t: ^testing.T) 
 	client, accepted := loopback_pair()
 	gauge: async.Load_Gauge
 	pool: async.TLS_Record_Pool
-	assert(async.tls_record_pool_init(&pool, &gauge, 4, allocator) == nil)
+	pool_region := tls_pool_test_begin(&pool, &gauge, 4)
+	defer free_pool_region(pool_region)
 	defer async.tls_record_pool_destroy(&pool)
 	s := new(TLS_H1_Counter, allocator)
 	defer free(s, allocator)

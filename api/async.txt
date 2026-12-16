@@ -1113,6 +1113,8 @@ internal	BODY_DECODER_GZIP_MEMBERS	alias	compress_api.GZIP_DECODER_MEMBERS_MAX
 internal	BODY_DECODER_GZIP_MEMBERS	target	untyped integer
 internal	BODY_DECODER_MAX_BROTLI_WINDOW	alias	compress_api.BROTLI_DECODER_WINDOW_MAX
 internal	BODY_DECODER_MAX_BROTLI_WINDOW	target	untyped integer
+internal	BUDGET_BLOCK_ALIGNMENT	alias	budget.BLOCK_ALIGNMENT
+internal	BUDGET_BLOCK_ALIGNMENT	target	untyped integer
 internal	BUDGET_MAX_DEPTH	alias	budget.MAX_DEPTH
 internal	BUDGET_MAX_DEPTH	target	untyped integer
 internal	Block_Pools	struct	struct
@@ -2779,13 +2781,20 @@ internal	SERVER_MEMORY_SEARCH_MAX	const	type_of(i64)
 internal	SERVER_MIN_BLOCKS_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_H3_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_LARGE_PER_SHARE	const	untyped integer
+internal	SERVER_MIN_TLS_PER_SHARE	const	untyped integer
 internal	SERVER_POOLS	const	untyped integer
 internal	SERVER_POOL_H3_PAGE	const	untyped integer
 internal	SERVER_POOL_H3_REQUEST	const	untyped integer
 internal	SERVER_POOL_REQUEST_BLOCK	const	untyped integer
 internal	SERVER_POOL_REQUEST_LARGE	const	untyped integer
+internal	SERVER_POOL_TLS_BATCH	const	untyped integer
+internal	SERVER_POOL_TLS_RECORD	const	untyped integer
 internal	SERVER_REQUEST_SHARE_PERCENT	const	untyped integer
 internal	SERVER_SEND_BUFFER	const	untyped integer
+internal	SERVER_TLS_CONNECTION_BATCHES	const	untyped integer
+internal	SERVER_TLS_CONNECTION_RECORDS	const	untyped integer
+internal	SERVER_TLS_HTTP2_RECORDS	const	untyped integer
+internal	SERVER_TLS_SHARE_PERCENT	const	untyped integer
 internal	SERVER_WORKER_FIXED_BYTES	const	untyped integer
 internal	STREAM_CLOSE_LINGER	alias	time.Second
 internal	STREAM_DEFAULT_STAGING	const	type_of(mem.Kilobyte)
@@ -2863,6 +2872,7 @@ internal	Server_Memory_Shape.workers	field	int
 internal	Server_Memory_Shape.request_bytes	field	int
 internal	Server_Memory_Shape.h3_block_bytes	field	int
 internal	Server_Memory_Shape.protocols	field	bit_set[Protocol]
+internal	Server_Memory_Shape.tls	field	bool
 internal	Session.usable	field	bool
 internal	Session.alpn	field	[255]u8
 internal	Session.alpn_len	field	int
@@ -3026,14 +3036,19 @@ internal	TLS_BATCH_BYTES	alias	tls_api.SERVER_ASYNC_BATCH_BYTES
 internal	TLS_BATCH_BYTES	target	type_of(SERVER_ASYNC_BATCH_RECORDS)
 internal	TLS_BATCH_RECORDS	alias	tls_api.SERVER_ASYNC_BATCH_RECORDS
 internal	TLS_BATCH_RECORDS	target	untyped integer
+internal	TLS_BATCH_STRIDE	const	type_of(TLS_BATCH_BYTES)
 internal	TLS_MAX_PLAINTEXT	alias	tls_api.MAX_PLAINTEXT_SIZE
 internal	TLS_MAX_PLAINTEXT	target	alias TLS13_MAX_RECORD_SIZE
 internal	TLS_RECORD_BYTES	alias	tls_api.SERVER_ASYNC_RECORD_BYTES
 internal	TLS_RECORD_BYTES	target	type_of(RECORD_HEADER_SIZE)
+internal	TLS_RECORD_STRIDE	const	-
 internal	TLS_Record_Pool	struct	struct
 internal	TLS_Record_Pool.gauge	field	^Load_Gauge
-internal	TLS_Record_Pool.spares	field	[]TLS_Record_Spares
+internal	TLS_Record_Pool.records	field	budget.Sharded_Pool
+internal	TLS_Record_Pool.batches	field	budget.Sharded_Pool
+internal	TLS_Record_Pool.storage	field	[]budget.Block_Pool
 internal	TLS_Record_Pool.allocator	field	mem.Allocator
+internal	TLS_Record_Pool.counted	field	i64
 internal	TLS_Record_Source	struct	struct
 internal	TLS_Record_Source.pool	field	^TLS_Record_Pool
 internal	TLS_Record_Source.scope	field	budget.Scope
@@ -3042,18 +3057,12 @@ internal	TLS_Record_Source.held	field	int
 internal	TLS_Record_Source.standing	field	int
 internal	TLS_Record_Source.uncharged	field	int
 internal	TLS_Record_Source.standing_held	field	int
-internal	TLS_Record_Spares	struct	struct #align (64)
-internal	TLS_Record_Spares.records	field	[TLS_SPARE_RECORDS][^]u8
-internal	TLS_Record_Spares.batches	field	[TLS_SPARE_BATCHES][^]u8
-internal	TLS_Record_Spares.record_count	field	int
-internal	TLS_Record_Spares.batch_count	field	int
+internal	TLS_Record_Source.worker	field	int
 internal	TLS_Records	alias	tls_api.Server_Async_Records
 internal	TLS_Records	target	struct
 internal	TLS_Records.take	field	proc(user: rawptr, size: int) -> [^]u8
 internal	TLS_Records.give	field	proc(user: rawptr, buffer: [^]u8, size: int)
 internal	TLS_Records.user	field	rawptr
-internal	TLS_SPARE_BATCHES	const	untyped integer
-internal	TLS_SPARE_RECORDS	const	untyped integer
 internal	TLS_Server_Async_Conn	alias	tls_api.Server_Async_Conn
 internal	TLS_Server_Async_Conn	target	struct
 internal	TLS_Server_Async_Handshake_Operation	alias	tls_api.Server_Async_Handshake_Operation
@@ -4238,13 +4247,14 @@ internal	server_load_reached	proc	proc(used, limit: i64, percent: int) -> bool
 internal	server_memory	proc	proc(s: ^Server) -> Server_Memory
 internal	server_memory_begin	proc	proc(s: ^Server, workers: int) -> Error
 internal	server_memory_end	proc	proc(s: ^Server)
-internal	server_memory_enough_at	proc	proc(limit: i64, shape: Server_Memory_Shape) -> bool
+internal	server_memory_enough_at	proc	proc(limit: i64, needs: Server_Memory_Shape) -> bool
 internal	server_memory_limit_allowed	proc	proc(limit: i64) -> bool
 internal	server_memory_limit_default	proc	proc() -> i64
-internal	server_memory_plan	proc	proc(limit: i64, shape: Server_Memory_Shape) -> Server_Memory_Plan
-internal	server_memory_plan_counts	proc	proc(limit: i64, shape: Server_Memory_Shape) -> Server_Memory_Plan
-internal	server_memory_plan_enough	proc	proc(plan: Server_Memory_Plan, shape: Server_Memory_Shape) -> bool
-internal	server_memory_required	proc	proc(shape: Server_Memory_Shape) -> i64
+internal	server_memory_plan	proc	proc(limit: i64, needs: Server_Memory_Shape) -> Server_Memory_Plan
+internal	server_memory_plan_counts	proc	proc(limit: i64, needs: Server_Memory_Shape) -> Server_Memory_Plan
+internal	server_memory_plan_enough	proc	proc(plan: Server_Memory_Plan, needs: Server_Memory_Shape) -> bool
+internal	server_memory_required	proc	proc(needs: Server_Memory_Shape) -> i64
+internal	server_memory_shape	proc	proc(settings: Server_Config, workers: int) -> Server_Memory_Shape
 internal	server_release	proc	proc(s: ^Server)
 internal	server_request_bytes	proc	proc(request_bytes: int) -> int
 internal	server_request_headers	proc	proc(r: ^Server_Request) -> []HTTP_Header
@@ -4257,6 +4267,7 @@ internal	server_ticket_keys_init	alias	tls_api.server_ticket_keys_init
 internal	server_ticket_keys_init	target	proc(keys: ^Server_Ticket_Keys, max_lifetime: time.Duration = 24 * time.Hour) -> Error
 internal	server_ticket_keys_rotate	alias	tls_api.server_ticket_keys_rotate
 internal	server_ticket_keys_rotate	target	proc(keys: ^Server_Ticket_Keys, now: time.Time) -> Error
+internal	server_tls_connection_records	proc	proc(protocols: bit_set[Protocol]) -> int
 internal	server_valid	proc	proc(s: ^Server) -> bool
 internal	server_ws_end	proc	proc(conn: ^Server_Connection)
 internal	server_ws_refuse	proc	proc(w: ^Server_Response, answer: WS_Refusal) -> Error
@@ -4332,19 +4343,17 @@ internal	task_state	target	proc(r: ^Runtime, task: ^Task) -> (Task_State, Error)
 internal	tls_cause	proc	proc(e: TLS_Error) -> Error
 internal	tls_record_charge	proc	proc(source: ^TLS_Record_Source, charged: int) -> bool
 internal	tls_record_charged	proc	proc(source: ^TLS_Record_Source) -> int
-internal	tls_record_free	proc	proc(pool: ^TLS_Record_Pool, buffer: [^]u8, size: int)
 internal	tls_record_give	proc	proc(user: rawptr, buffer: [^]u8, size: int)
 internal	tls_record_give_standing	proc	proc(records: TLS_Records, buffer: [^]u8, size: int)
 internal	tls_record_give_uncharged	proc	proc(records: TLS_Records, buffer: [^]u8, size: int)
 internal	tls_record_grant	proc	proc(source: ^TLS_Record_Source, size: int) -> [^]u8
 internal	tls_record_pool_destroy	proc	proc(pool: ^TLS_Record_Pool)
-internal	tls_record_pool_init	proc	proc(pool: ^TLS_Record_Pool, gauge: ^Load_Gauge, workers: int, allocator: mem.Allocator) -> mem.Allocator_Error
+internal	tls_record_pool_init	proc	proc(pool: ^TLS_Record_Pool, gauge: ^Load_Gauge, workers: int, records, batches: []u8, allocator: mem.Allocator) -> budget.Error
 internal	tls_record_pooled	proc	proc(allocator: mem.Allocator) -> bool
-internal	tls_record_shelf	proc	proc(spares: ^TLS_Record_Spares, size: int) -> ([][^]u8, ^int)
+internal	tls_record_shard	proc	proc(pool: ^TLS_Record_Pool, worker, size: int) -> ^budget.Block_Pool
 internal	tls_record_shelve	proc	proc(source: ^TLS_Record_Source, buffer: [^]u8, size: int)
 internal	tls_record_source	proc	proc(records: TLS_Records) -> ^TLS_Record_Source
 internal	tls_record_source_init	proc	proc(source: ^TLS_Record_Source, pool: ^TLS_Record_Pool, allocator: mem.Allocator) -> tls_api.Server_Async_Records
-internal	tls_record_spares	proc	proc(pool: ^TLS_Record_Pool) -> ^TLS_Record_Spares
 internal	tls_record_stand	proc	proc(records: TLS_Records, bytes: int) -> bool
 internal	tls_record_take	proc	proc(user: rawptr, size: int) -> [^]u8
 internal	tls_record_take_standing	proc	proc(records: TLS_Records, size: int) -> [^]u8

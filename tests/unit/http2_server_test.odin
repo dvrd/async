@@ -3367,7 +3367,8 @@ h2_driver_more_bounds_leftover_engine_work :: proc(t: ^testing.T) {
 h2_driver_ingress_is_taken_per_read_and_given_back_zeroed :: proc(t: ^testing.T) {
 	gauge: Load_Gauge
 	pool: TLS_Record_Pool
-	testing.expect_value(t, tls_record_pool_init(&pool, &gauge, 1, context.allocator), nil)
+	region := tls_records_test_pool(t, &pool, &gauge, 2, 1)
+	defer mem.free_bytes(region)
 	defer tls_record_pool_destroy(&pool)
 	records: TLS_Record_Source
 	stream_tls: Stream_TLS

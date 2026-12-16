@@ -1258,6 +1258,31 @@ handed_tls_resume :: proc(data: rawptr) -> async.Resume_Result {
 	}
 }
 
+// A TLS record pool for workers workers over a heap region of its own:
+// eight records and four batches a share (budget.sharded_pool_init's
+// workers + 1). Free the region with free_pool_region after
+// tls_record_pool_destroy.
+tls_pool_test_begin :: proc(pool: ^async.TLS_Record_Pool, gauge: ^async.Load_Gauge, workers: int) -> []u8 {
+	records := 8 * (workers + 1) * async.TLS_RECORD_STRIDE
+	batches := 4 * (workers + 1) * async.TLS_BATCH_STRIDE
+	region, error := mem.alloc_bytes(records + batches, async.BUDGET_BLOCK_ALIGNMENT, runtime.heap_allocator())
+	assert(error == nil)
+	initialized := async.tls_record_pool_init(
+		pool,
+		gauge,
+		workers,
+		region[:records],
+		region[records:],
+		runtime.heap_allocator(),
+	)
+	assert(initialized == nil)
+	return region
+}
+
+free_pool_region :: proc(region: []u8) {
+	mem.free_bytes(region, runtime.heap_allocator())
+}
+
 // After stream_connection a read without a buffer completes with nothing, as
 // core:net's contract has it, even with plaintext on the way: it never takes
 // the Stream's lazy staging, which the consumer did not supply.
@@ -1273,7 +1298,8 @@ handed_tls_stream_reads_into_no_buffer_of_its_own :: proc(t: ^testing.T) {
 	client, accepted := loopback_pair()
 	gauge: async.Load_Gauge
 	pool: async.TLS_Record_Pool
-	assert(async.tls_record_pool_init(&pool, &gauge, 4, allocator) == nil)
+	pool_region := tls_pool_test_begin(&pool, &gauge, 4)
+	defer free_pool_region(pool_region)
 	defer async.tls_record_pool_destroy(&pool)
 	s := new(Handed_TLS, allocator)
 	defer free(s, allocator)

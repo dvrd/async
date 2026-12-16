@@ -2,20 +2,23 @@ package async
 
 // The record buffers of a server's TLS connections (tls_api.Server_Async_Records)
 // and the plaintext of their Streams' writes (stream_tls_outgoing_take). A
-// connection holds one only while a record or a write uses it; one given back
-// joins its worker's spares, and the next take on that worker reuses it
-// without the allocator or a fill. A worker's tasks stay on its thread, so
-// its spares need no lock. There are two sizes: one record
-// (TLS_RECORD_BYTES) and a batch of them (TLS_BATCH_BYTES).
+// connection holds one only while a record or a write uses it. There are two
+// sizes: one record (TLS_RECORD_BYTES) and a batch of them (TLS_BATCH_BYTES),
+// each a fixed pool on the server's region (plan 148): tls.record and
+// tls.batch, sharded by worker, so a take or a give on the connection's
+// worker is a pointer pop or push, and nothing is allocated after startup.
+// An empty pool refuses the take, as a full scope does: the engine then fails
+// the connection with .Limit_Exceeded, and a Stream's write falls back from a
+// batch to a record.
 //
-// Every buffer, held or spare, counts on the server's load gauge: the process
-// holds it. One a connection holds is also charged to the budget scope of the
-// connection's allocator, when that is a budget allocator, as an allocation
-// from it would be; a refused charge refuses the take as a failed allocation
-// would.
+// The pools' bytes count on the server's load gauge from startup, since the
+// region holds them all along. One a connection holds is also charged to the
+// budget scope of the connection's allocator, when that is a budget
+// allocator, as an allocation from it would be; a refused charge refuses the
+// take as a failed allocation would.
 
-import "base:runtime"
 import "core:mem"
+import "core:sync"
 import "budget"
 import rt "runtime"
 import tls_api "tls"
@@ -25,25 +28,23 @@ TLS_BATCH_BYTES :: tls_api.SERVER_ASYNC_BATCH_BYTES
 // A batch's records, and the plaintext one record carries.
 TLS_BATCH_RECORDS :: tls_api.SERVER_ASYNC_BATCH_RECORDS
 TLS_MAX_PLAINTEXT :: tls_api.MAX_PLAINTEXT_SIZE
-// The most buffers of each size one worker keeps spare, about 520 KiB each:
-// the ones a burst gives back past it are freed.
-TLS_SPARE_RECORDS :: 32
-TLS_SPARE_BATCHES :: 8
+// The slot of each pool: its buffer rounded up to a block's alignment.
+TLS_RECORD_STRIDE ::
+	(TLS_RECORD_BYTES + BUDGET_BLOCK_ALIGNMENT - 1) &~ (BUDGET_BLOCK_ALIGNMENT - 1)
+TLS_BATCH_STRIDE :: (TLS_BATCH_BYTES + BUDGET_BLOCK_ALIGNMENT - 1) &~ (BUDGET_BLOCK_ALIGNMENT - 1)
+#assert(TLS_RECORD_STRIDE >= TLS_RECORD_BYTES && TLS_RECORD_STRIDE - TLS_RECORD_BYTES < 64)
+#assert(TLS_BATCH_STRIDE >= TLS_BATCH_BYTES && TLS_BATCH_STRIDE - TLS_BATCH_BYTES < 64)
 
-// One worker's spares, on cache lines of its own.
-TLS_Record_Spares :: struct #align (64) {
-	records:      [TLS_SPARE_RECORDS][^]u8,
-	batches:      [TLS_SPARE_BATCHES][^]u8,
-	record_count: int,
-	batch_count:  int,
-}
-
-// A server's: spares[w - 1] is worker w's. A thread that is no worker of the
-// runtime frees what it gives back.
+// A server's: records.pools[w - 1] and batches.pools[w - 1] are worker w's.
+// A server without TLS plans both empty and initializes neither (storage
+// nil): every take refuses.
 TLS_Record_Pool :: struct {
 	gauge:     ^Load_Gauge,
-	spares:    []TLS_Record_Spares,
+	records:   budget.Sharded_Pool,
+	batches:   budget.Sharded_Pool,
+	storage:   []budget.Block_Pool,
 	allocator: mem.Allocator,
+	counted:   i64,
 }
 
 // One connection's: the user of its tls_api.Server_Async_Records. scope is
@@ -58,7 +59,7 @@ TLS_Record_Pool :: struct {
 // buffer it held for its life was, so a read under a full scope never needs
 // more of it than before. uncharged is held bytes no scope pays for: an
 // HTTP/2 driver's ingress, which its own allocator paid for before
-// (tls_record_take_uncharged). The gauge counts both, as every buffer.
+// (tls_record_take_uncharged).
 TLS_Record_Source :: struct {
 	pool:      ^TLS_Record_Pool,
 	scope:     budget.Scope,
@@ -70,37 +71,73 @@ TLS_Record_Source :: struct {
 	// tls_record_take_standing, which neither takes nor gives back any of
 	// the scope.
 	standing_held: int,
+	// The worker whose shards the connection takes from, from its first
+	// take on: a connection's task stays on its worker, and each buffer goes
+	// back to the shard it came from. Zero before the first take.
+	worker: int,
 }
 
+// Carves the pools: records and batches are the region's tls.record and
+// tls.batch slices, of TLS_RECORD_STRIDE and TLS_BATCH_STRIDE slots. Both
+// empty initializes nothing: a server without TLS. storage, for the
+// workers' shards, comes from allocator; the region's bytes go on the
+// gauge's shard 0 until tls_record_pool_destroy.
 tls_record_pool_init :: proc(
 	pool: ^TLS_Record_Pool,
 	gauge: ^Load_Gauge,
 	workers: int,
+	records, batches: []u8,
 	allocator: mem.Allocator,
-) -> mem.Allocator_Error {
-	spares, error := make([]TLS_Record_Spares, workers, allocator)
+) -> budget.Error {
+	assert(workers > 0)
+	assert((len(records) == 0) == (len(batches) == 0))
+	pool^ = { gauge = gauge, allocator = allocator }
 
-	if error != nil {
-		return error
+	if len(records) == 0 {
+		return nil
 	}
 
-	pool^ = { gauge = gauge, spares = spares, allocator = allocator }
+	storage := make([]budget.Block_Pool, 2 * workers, allocator) or_return
+	initialized := budget.sharded_pool_init(
+		&pool.records,
+		records,
+		TLS_RECORD_STRIDE,
+		storage[:workers],
+	)
+
+	if initialized == .None {
+		initialized = budget.sharded_pool_init(
+			&pool.batches,
+			batches,
+			TLS_BATCH_STRIDE,
+			storage[workers:],
+		)
+	}
+
+	if initialized != .None {
+		delete(storage, allocator)
+		pool^ = {}
+		return initialized
+	}
+
+	pool.storage = storage
+	pool.counted = i64(len(records) + len(batches))
+	sync.atomic_add(&gauge.shards[0].bytes, pool.counted)
 	return nil
 }
 
-// Frees the spares. No connection may hold a buffer of the pool.
+// Destroys the pools; the region stays its owner's. No connection may hold
+// a buffer of the pool.
 tls_record_pool_destroy :: proc(pool: ^TLS_Record_Pool) {
-	for &spares in pool.spares {
-		for buffer in spares.records[:spares.record_count] {
-			tls_record_free(pool, buffer, TLS_RECORD_BYTES)
-		}
-
-		for buffer in spares.batches[:spares.batch_count] {
-			tls_record_free(pool, buffer, TLS_BATCH_BYTES)
-		}
+	if pool.storage == nil {
+		pool^ = {}
+		return
 	}
 
-	delete(pool.spares, pool.allocator)
+	budget.sharded_pool_destroy(&pool.records)
+	budget.sharded_pool_destroy(&pool.batches)
+	sync.atomic_sub(&pool.gauge.shards[0].bytes, pool.counted)
+	delete(pool.storage, pool.allocator)
 	pool^ = {}
 }
 
@@ -123,27 +160,18 @@ tls_record_source_init :: proc(
 	return { take = tls_record_take, give = tls_record_give, user = source }
 }
 
-tls_record_spares :: proc(pool: ^TLS_Record_Pool) -> ^TLS_Record_Spares {
-	worker := int(rt.current_worker())
+// The shard of size octets' pool that worker (from 1) takes from.
+tls_record_shard :: proc(pool: ^TLS_Record_Pool, worker, size: int) -> ^budget.Block_Pool {
+	assert(size == TLS_RECORD_BYTES || size == TLS_BATCH_BYTES)
+	sharded := &pool.records if size == TLS_RECORD_BYTES else &pool.batches
 
-	if worker < 1 || worker > len(pool.spares) {
-		return nil
-	}
-
-	return &pool.spares[worker - 1]
-}
-
-// A worker's spares of size octets and their count.
-tls_record_shelf :: proc(spares: ^TLS_Record_Spares, size: int) -> ([][^]u8, ^int) {
-	if size == TLS_RECORD_BYTES {
-		return spares.records[:], &spares.record_count
-	}
-
-	return spares.batches[:], &spares.batch_count
+	assert(worker >= 1)
+	assert(worker <= len(sharded.pools))
+	return &sharded.pools[worker - 1]
 }
 
 // A buffer of size octets, TLS_RECORD_BYTES or TLS_BATCH_BYTES; nil when the
-// connection's scope refuses it or the heap has none.
+// connection's scope refuses it or the pool has none.
 tls_record_take :: proc(user: rawptr, size: int) -> [^]u8 {
 	assert(size == TLS_RECORD_BYTES || size == TLS_BATCH_BYTES)
 	source := cast(^TLS_Record_Source)user
@@ -167,36 +195,31 @@ tls_record_charged :: proc(source: ^TLS_Record_Source) -> int {
 	return source.held - source.uncharged - source.standing_held
 }
 
-// A buffer of size octets from the pool, counted on the gauge and held by
-// source, charged to nothing; nil when the heap has none.
+// A buffer of size octets from the calling worker's shard, held by source,
+// charged to nothing; nil when the pool has none, or off the workers (a
+// server's connections run on them).
 tls_record_grant :: proc(source: ^TLS_Record_Source, size: int) -> [^]u8 {
 	pool := source.pool
+	worker := int(rt.current_worker())
 
-	if spares := tls_record_spares(pool); spares != nil {
-		shelf, count := tls_record_shelf(spares, size)
-
-		if count^ > 0 {
-			count^ -= 1
-			buffer := shelf[count^]
-			shelf[count^] = nil
-			source.held += size
-			return buffer
-		}
-	}
-
-	grant, error := mem.alloc_bytes_non_zeroed(size, 16, runtime.heap_allocator())
-
-	if error != nil || len(grant) != size {
-		if raw_data(grant) != nil {
-			runtime.mem_free_bytes(grant, runtime.heap_allocator())
-		}
-
+	if pool.storage == nil || worker < 1 || worker > len(pool.records.pools) {
 		return nil
 	}
 
-	load_gauge_add(pool.gauge, i64(size))
+	if source.worker == 0 {
+		source.worker = worker
+	}
+
+	// A connection's task never leaves its worker.
+	assert(source.worker == worker)
+	buffer, error := budget.block_take(tls_record_shard(pool, worker, size))
+
+	if error != nil {
+		return nil
+	}
+
 	source.held += size
-	return raw_data(grant)
+	return buffer
 }
 
 // The connection zeroed what of buffer may hold plaintext.
@@ -210,24 +233,11 @@ tls_record_give :: proc(user: rawptr, buffer: [^]u8, size: int) {
 	tls_record_shelve(source, buffer, size)
 }
 
-// Puts a buffer given back on its worker's spares, or frees it past them.
+// Gives a buffer back to the shard it came from, from any thread.
 tls_record_shelve :: proc(source: ^TLS_Record_Source, buffer: [^]u8, size: int) {
-	if spares := tls_record_spares(source.pool); spares != nil {
-		shelf, count := tls_record_shelf(spares, size)
-
-		if count^ < len(shelf) {
-			shelf[count^] = buffer
-			count^ += 1
-			return
-		}
-	}
-
-	tls_record_free(source.pool, buffer, size)
-}
-
-tls_record_free :: proc(pool: ^TLS_Record_Pool, buffer: [^]u8, size: int) {
-	runtime.mem_free_bytes(buffer[:size], runtime.heap_allocator())
-	load_gauge_add(pool.gauge, -i64(size))
+	assert(buffer != nil)
+	assert(source.worker >= 1)
+	budget.block_give(tls_record_shard(source.pool, source.worker, size), buffer)
 }
 
 // Charges the source's scope for charged held bytes and the standing ones;
@@ -302,7 +312,7 @@ tls_record_unstand :: proc(records: TLS_Records) {
 }
 
 // A record buffer from records' pool charged to no scope
-// (TLS_Record_Source.uncharged); nil when the heap has none. records must be
+// (TLS_Record_Source.uncharged); nil when the pool has none. records must be
 // a pool's (tls_record_source).
 tls_record_take_uncharged :: proc(records: TLS_Records, size: int) -> [^]u8 {
 	assert(size == TLS_RECORD_BYTES || size == TLS_BATCH_BYTES)
@@ -329,7 +339,7 @@ tls_record_give_uncharged :: proc(records: TLS_Records, buffer: [^]u8, size: int
 // A record buffer for a lazy staging the standing charge pays for: no charge
 // is taken, nor given back by tls_record_give_standing. nil when records are
 // no pool's, when the standing charge already pays for a held staging, or
-// when the heap has none; the caller then takes as any buffer is taken.
+// when the pool has none; the caller then takes as any buffer is taken.
 tls_record_take_standing :: proc(records: TLS_Records, size: int) -> [^]u8 {
 	source := tls_record_source(records)
 

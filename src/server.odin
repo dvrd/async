@@ -566,14 +566,7 @@ server_begin :: proc(
 		return General_Error.Invalid_Config
 	}
 
-	shape := Server_Memory_Shape {
-		workers        = workers,
-		request_bytes  = settings.request_bytes,
-		h3_block_bytes = h3_request_block_bytes(settings.http3),
-		protocols      = settings.protocols,
-	}
-
-	s._plan = server_memory_plan(s._config.memory_limit, shape)
+	s._plan = server_memory_plan(s._config.memory_limit, server_memory_shape(settings, workers))
 
 	if s._plan.shortfall_bytes > 0 {
 		s^ = {}
@@ -589,19 +582,10 @@ server_begin :: proc(
 	s._alpn, s._alpn_count = server_alpn(settings.protocols)
 	s._connections = make([dynamic]^Server_Connection, settings.allocator)
 
-	if error := tls_record_pool_init(&s._records, &s._gauge, workers, settings.allocator);
-	   error != nil {
-		delete(s._connections)
-		server_memory_end(s)
-		s^ = {}
-		return error
-	}
-
 	signal_error: Error
 	s._signal, signal_error = signal_create(r, task)
 	if signal_error != nil {
 		delete(s._connections)
-		tls_record_pool_destroy(&s._records)
 		server_memory_end(s)
 		s^ = {}
 		return signal_error
@@ -2621,7 +2605,6 @@ server_release :: proc(s: ^Server) {
 	}
 
 	delete(s._connections)
-	tls_record_pool_destroy(&s._records)
 	server_memory_end(s)
 	any_thread_zero(s, offset_of(Server, _gate))
 }

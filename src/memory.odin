@@ -9,11 +9,11 @@ package async
 // them at once, so a machine without the memory refuses the server at
 // startup instead of killing it later.
 //
-// The request pools of HTTP/1.1 and HTTP/3's records (stage 1 of plan 148)
-// and HTTP/3's request blocks are on the region; what is not on a pool yet still allocates from
-// the heap, inside the rest of memory_limit, which the gauge counts and the
-// shed and stop lines judge. That rest is not reserved: each stage that
-// moves a structure onto a pool grows the region by it.
+// The pools of plan 148's stages are on the region; what is not on a pool
+// yet still allocates from the heap, inside the rest of memory_limit, which
+// the gauge counts and the shed and stop lines judge. That rest is not
+// reserved: each stage that moves a structure onto a pool grows the region
+// by it.
 
 import "core:time"
 import "budget"
@@ -48,24 +48,53 @@ SERVER_LARGE_SHARE_PERCENT :: 25
 // field limits.
 SERVER_H3_SHARE_PERCENT :: 10
 
+// The share of the rest the TLS record pools take (plan 148, 4.2: the I/O
+// records of the TCP connection class, 40%, which the kernel's socket
+// allowance shares once it is planned).
+SERVER_TLS_SHARE_PERCENT :: 15
+
+// What one TLS connection holds at once at most: its received record, its
+// plaintext and its Stream's staging, a record each, and the engine's
+// sealed batch and its Stream's outgoing plaintext, a batch each. HTTP/2
+// reads its frames into one record more (its ingress).
+SERVER_TLS_CONNECTION_RECORDS :: 3
+SERVER_TLS_CONNECTION_BATCHES :: 2
+SERVER_TLS_HTTP2_RECORDS :: 1
+
 // The pools of a server, in their order in its plan and region.
 SERVER_POOL_REQUEST_BLOCK :: 0
 SERVER_POOL_REQUEST_LARGE :: 1
 SERVER_POOL_H3_REQUEST :: 2
 SERVER_POOL_H3_PAGE :: 3
-SERVER_POOLS :: 4
+SERVER_POOL_TLS_RECORD :: 4
+SERVER_POOL_TLS_BATCH :: 5
+SERVER_POOLS :: 6
 
 // What the least plan holds per worker and for the overflow
 // (budget.sharded_pool_init's workers + 1 shares): a request block each for
 // one request's head buffers and its arena's first block, and one large
-// slot.
+// slot; and one TLS connection's records and batches.
 SERVER_MIN_BLOCKS_PER_SHARE :: 2
 SERVER_MIN_LARGE_PER_SHARE :: 1
 // And for HTTP/3, a request block each: one request at a time.
 SERVER_MIN_H3_PER_SHARE :: 1
+SERVER_MIN_TLS_PER_SHARE :: 1
 
 // The largest memory_limit server_memory_required searches: 2^62 bytes.
 SERVER_MEMORY_SEARCH_MAX :: i64(1) << 62
+
+// What a server's plan derives from besides memory_limit: its workers, its
+// request arenas' cap (a multiple of REQUEST_BLOCK_BYTES), the protocols it
+// serves and whether over TLS (server_memory_shape).
+Server_Memory_Shape :: struct {
+	workers:        int,
+	request_bytes:  int,
+	// HTTP/3's request blocks (http3.request_block_bytes of its listeners'
+	// configuration).
+	h3_block_bytes: int,
+	protocols:      bit_set[Protocol],
+	tls:           bool,
+}
 
 // A server's pools. shortfall_bytes is how much more memory_limit the least
 // plan needs (server_memory_required); zero when the pools are enough.
@@ -92,48 +121,55 @@ Server_Memory :: struct {
 	pools:             [SERVER_POOLS]budget.Pool_View,
 }
 
-// What a server's plan derives from besides its memory_limit: its workers,
-// its request arenas' request_bytes (a multiple of REQUEST_BLOCK_BYTES), its
-// HTTP/3 request blocks' bytes (http3.request_block_bytes of its listeners'
-// configuration) and the protocols it speaks.
-Server_Memory_Shape :: struct {
-	workers:        int,
-	request_bytes:  int,
-	h3_block_bytes: int,
-	protocols:      bit_set[Protocol],
+// The needs of a server with resolved settings and workers workers.
+server_memory_shape :: proc(settings: Server_Config, workers: int) -> Server_Memory_Shape {
+	_, secure := settings.tls.?
+
+	return {
+		workers = workers,
+		request_bytes = settings.request_bytes,
+		h3_block_bytes = h3_request_block_bytes(settings.http3),
+		protocols = settings.protocols,
+		tls = secure,
+	}
 }
 
-// The pools memory_limit (limit) gives a server of shape: the request share
-// of what the workers leave, request.large's part of it in request_bytes
-// slots and the rest in REQUEST_BLOCK_BYTES blocks, and the HTTP/3 share in
-// request blocks. A pool is planned empty when the server speaks none of the
-// protocols that use it: the request pools serve HTTP/1.1's request arenas
-// and HTTP/3's record arenas, h3.request HTTP/3 alone.
-server_memory_plan :: proc(limit: i64, shape: Server_Memory_Shape) -> Server_Memory_Plan {
-	plan := server_memory_plan_counts(limit, shape)
+// The pools memory_limit (limit) gives a server of needs:
+// - the request pools, only when it serves HTTP/1.1: the request share of
+//   what the workers leave, request.large's part of it in request_bytes
+//   slots and the rest in REQUEST_BLOCK_BYTES blocks;
+// - the TLS record pools, only over TLS with HTTP/1.1 or HTTP/2: the TLS
+//   share in whole connections' records and batches
+//   (server_tls_connection_records).
+// A pool a server does not use is planned empty, and reserves nothing.
+server_memory_plan :: proc(limit: i64, needs: Server_Memory_Shape) -> Server_Memory_Plan {
+	plan := server_memory_plan_counts(limit, needs)
 
-	if !server_memory_plan_enough(plan, shape) {
-		plan.shortfall_bytes = server_memory_required(shape) - limit
+	if !server_memory_plan_enough(plan, needs) {
+		plan.shortfall_bytes = server_memory_required(needs) - limit
 		assert(plan.shortfall_bytes > 0)
 	}
 
 	return plan
 }
 
-server_memory_plan_counts :: proc(limit: i64, shape: Server_Memory_Shape) -> Server_Memory_Plan {
+server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Server_Memory_Plan {
 	assert(limit > 0)
-	assert(shape.workers > 0)
-	assert(shape.request_bytes >= REQUEST_BLOCK_BYTES)
-	assert(shape.request_bytes % REQUEST_BLOCK_BYTES == 0)
-	assert(shape.request_bytes <= H1_MAX_REQUEST_BYTES)
-	assert(shape.h3_block_bytes > 0)
-	assert(shape.h3_block_bytes % budget.BLOCK_ALIGNMENT == 0)
-	request_bytes := shape.request_bytes
-	rest := max(limit - i64(shape.workers) * SERVER_WORKER_FIXED_BYTES, 0)
-	request := rest / 100 * SERVER_REQUEST_SHARE_PERCENT
-	large := request / 100 * SERVER_LARGE_SHARE_PERCENT
-	h3 := rest / 100 * SERVER_H3_SHARE_PERCENT
+	assert(needs.workers > 0)
+	assert(needs.request_bytes >= REQUEST_BLOCK_BYTES)
+	assert(needs.request_bytes % REQUEST_BLOCK_BYTES == 0)
+	assert(needs.request_bytes <= H1_MAX_REQUEST_BYTES)
+	assert(needs.h3_block_bytes > 0)
+	assert(needs.h3_block_bytes % budget.BLOCK_ALIGNMENT == 0)
+	rest := max(limit - i64(needs.workers) * SERVER_WORKER_FIXED_BYTES, 0)
 	plan := Server_Memory_Plan { limit_bytes = limit }
+	request, large: i64
+
+	if needs.protocols & { .HTTP1, .HTTP3 } != {} {
+		request = rest / 100 * SERVER_REQUEST_SHARE_PERCENT
+		large = request / 100 * SERVER_LARGE_SHARE_PERCENT
+	}
+
 	plan.specs[SERVER_POOL_REQUEST_BLOCK] = {
 		name    = "request.block",
 		stride  = REQUEST_BLOCK_BYTES,
@@ -144,16 +180,22 @@ server_memory_plan_counts :: proc(limit: i64, shape: Server_Memory_Shape) -> Ser
 
 	plan.specs[SERVER_POOL_REQUEST_LARGE] = {
 		name    = "request.large",
-		stride  = request_bytes,
-		count   = int(large / i64(request_bytes)),
+		stride  = needs.request_bytes,
+		count   = int(large / i64(needs.request_bytes)),
 		align   = budget.BLOCK_ALIGNMENT,
 		sharded = true,
 	}
 
-	h3_requests := int(h3 / i64(shape.h3_block_bytes + http3.SLOT_PAGE_BYTES))
+	h3_requests := 0
+
+	if .HTTP3 in needs.protocols {
+		h3 := rest / 100 * SERVER_H3_SHARE_PERCENT
+		h3_requests = int(h3 / i64(needs.h3_block_bytes + http3.SLOT_PAGE_BYTES))
+	}
+
 	plan.specs[SERVER_POOL_H3_REQUEST] = {
 		name    = "h3.request",
-		stride  = shape.h3_block_bytes,
+		stride  = needs.h3_block_bytes,
 		count   = h3_requests,
 		align   = budget.BLOCK_ALIGNMENT,
 		sharded = true,
@@ -167,25 +209,49 @@ server_memory_plan_counts :: proc(limit: i64, shape: Server_Memory_Shape) -> Ser
 		sharded = true,
 	}
 
-	if shape.protocols & { .HTTP1, .HTTP3 } == {} {
-		plan.specs[SERVER_POOL_REQUEST_BLOCK].count = 0
-		plan.specs[SERVER_POOL_REQUEST_LARGE].count = 0
+	connections := 0
+	records := server_tls_connection_records(needs.protocols)
+
+	if needs.tls && needs.protocols & { .HTTP1, .HTTP2 } != {} {
+		share := rest / 100 * SERVER_TLS_SHARE_PERCENT
+		unit := i64(records * TLS_RECORD_STRIDE + SERVER_TLS_CONNECTION_BATCHES * TLS_BATCH_STRIDE)
+		connections = int(share / unit)
 	}
 
-	if .HTTP3 not_in shape.protocols {
-		plan.specs[SERVER_POOL_H3_REQUEST].count = 0
-		plan.specs[SERVER_POOL_H3_PAGE].count = 0
+	plan.specs[SERVER_POOL_TLS_RECORD] = {
+		name    = "tls.record",
+		stride  = TLS_RECORD_STRIDE,
+		count   = connections * records,
+		align   = budget.BLOCK_ALIGNMENT,
+		sharded = true,
+	}
+
+	plan.specs[SERVER_POOL_TLS_BATCH] = {
+		name    = "tls.batch",
+		stride  = TLS_BATCH_STRIDE,
+		count   = connections * SERVER_TLS_CONNECTION_BATCHES,
+		align   = budget.BLOCK_ALIGNMENT,
+		sharded = true,
 	}
 
 	return plan
 }
 
-// Each share of each pool the server's protocols use holds the least a
-// worker needs to serve a request.
-server_memory_plan_enough :: proc(plan: Server_Memory_Plan, shape: Server_Memory_Shape) -> bool {
-	shares := shape.workers + 1
+// The records one TLS connection holds at most at once.
+server_tls_connection_records :: proc(protocols: bit_set[Protocol]) -> int {
+	if .HTTP2 in protocols {
+		return SERVER_TLS_CONNECTION_RECORDS + SERVER_TLS_HTTP2_RECORDS
+	}
 
-	if shape.protocols & { .HTTP1, .HTTP3 } != {} {
+	return SERVER_TLS_CONNECTION_RECORDS
+}
+
+// Each share of each pool the server uses holds the least a worker needs to
+// serve one request or connection.
+server_memory_plan_enough :: proc(plan: Server_Memory_Plan, needs: Server_Memory_Shape) -> bool {
+	shares := needs.workers + 1
+
+	if needs.protocols & { .HTTP1, .HTTP3 } != {} {
 		blocks := plan.specs[SERVER_POOL_REQUEST_BLOCK].count
 		large := plan.specs[SERVER_POOL_REQUEST_LARGE].count
 
@@ -193,10 +259,20 @@ server_memory_plan_enough :: proc(plan: Server_Memory_Plan, shape: Server_Memory
 		if large / shares < SERVER_MIN_LARGE_PER_SHARE do return false
 	}
 
-	if .HTTP3 in shape.protocols {
+	if .HTTP3 in needs.protocols {
 		h3 := plan.specs[SERVER_POOL_H3_REQUEST].count
 
 		if h3 / shares < SERVER_MIN_H3_PER_SHARE do return false
+	}
+
+	if needs.tls && needs.protocols & { .HTTP1, .HTTP2 } != {} {
+		records := server_tls_connection_records(needs.protocols)
+		connections := plan.specs[SERVER_POOL_TLS_RECORD].count / records
+
+		batches := plan.specs[SERVER_POOL_TLS_BATCH].count
+
+		assert(batches == connections * SERVER_TLS_CONNECTION_BATCHES)
+		if connections / shares < SERVER_MIN_TLS_PER_SHARE do return false
 	}
 
 	return true
@@ -205,14 +281,14 @@ server_memory_plan_enough :: proc(plan: Server_Memory_Plan, shape: Server_Memory
 // The least memory_limit whose plan is enough: a binary search, since the
 // counts never fall as the limit grows and the shares round down at each
 // step, which no closed form inverts exactly.
-server_memory_required :: proc(shape: Server_Memory_Shape) -> i64 {
+server_memory_required :: proc(needs: Server_Memory_Shape) -> i64 {
 	low, high := i64(1), SERVER_MEMORY_SEARCH_MAX
 
-	assert(server_memory_enough_at(high, shape))
+	assert(server_memory_enough_at(high, needs))
 	for low < high {
 		middle := low + (high - low) / 2
 
-		if server_memory_enough_at(middle, shape) {
+		if server_memory_enough_at(middle, needs) {
 			high = middle
 		} else {
 			low = middle + 1
@@ -222,10 +298,10 @@ server_memory_required :: proc(shape: Server_Memory_Shape) -> i64 {
 	return low
 }
 
-server_memory_enough_at :: proc(limit: i64, shape: Server_Memory_Shape) -> bool {
-	plan := server_memory_plan_counts(limit, shape)
+server_memory_enough_at :: proc(limit: i64, needs: Server_Memory_Shape) -> bool {
+	plan := server_memory_plan_counts(limit, needs)
 
-	return server_memory_plan_enough(plan, shape)
+	return server_memory_plan_enough(plan, needs)
 }
 
 // An explicit memory_limit past what the machine lets the process use
@@ -274,28 +350,26 @@ server_memory :: proc(s: ^Server) -> Server_Memory {
 		used_bytes        = server_accounted_bytes(s),
 	}
 
-	memory.pools[SERVER_POOL_REQUEST_BLOCK] = budget.sharded_pool_view(
-		&s._blocks.blocks,
-		s._plan.specs[SERVER_POOL_REQUEST_BLOCK].name,
-	)
-	memory.pools[SERVER_POOL_REQUEST_LARGE] = budget.sharded_pool_view(
-		&s._blocks.large,
-		s._plan.specs[SERVER_POOL_REQUEST_LARGE].name,
-	)
-	memory.pools[SERVER_POOL_H3_REQUEST] = budget.sharded_pool_view(
-		&s._h3_requests.requests,
-		s._plan.specs[SERVER_POOL_H3_REQUEST].name,
-	)
-	memory.pools[SERVER_POOL_H3_PAGE] = budget.sharded_pool_view(
-		&s._h3_requests.pages,
-		s._plan.specs[SERVER_POOL_H3_PAGE].name,
-	)
+	sharded := [SERVER_POOLS]^budget.Sharded_Pool {
+		SERVER_POOL_REQUEST_BLOCK = &s._blocks.blocks,
+		SERVER_POOL_REQUEST_LARGE = &s._blocks.large,
+		SERVER_POOL_H3_REQUEST    = &s._h3_requests.requests,
+		SERVER_POOL_H3_PAGE       = &s._h3_requests.pages,
+		SERVER_POOL_TLS_RECORD    = &s._records.records,
+		SERVER_POOL_TLS_BATCH     = &s._records.batches,
+	}
+
+	for pool, index in sharded {
+		memory.pools[index] = budget.sharded_pool_view(pool, s._plan.specs[index].name)
+		memory.pools[index].stride = s._plan.specs[index].stride
+		memory.pools[index].count = s._plan.specs[index].count
+	}
 
 	return memory
 }
 
 // Reserves the server's region for s._plan, prefaulting its pools, and
-// carves the pools its protocols use from it. On error nothing is kept.
+// carves the request and TLS record pools from it. On error nothing is kept.
 server_memory_begin :: proc(s: ^Server, workers: int) -> Error {
 	assert(s._plan.shortfall_bytes == 0)
 	plan := budget.Memory_Plan {
@@ -309,16 +383,14 @@ server_memory_begin :: proc(s: ^Server, workers: int) -> Error {
 	}
 
 	if s._region.base == nil {
-		// No pool: a server with neither HTTP/1.1 nor HTTP/3.
+		// No pool: a server that serves no pooled protocol.
 		return nil
 	}
 
-	error: budget.Error
-
-	if s._config.protocols & { .HTTP1, .HTTP3 } != {} {
+	if plan.specs[SERVER_POOL_REQUEST_BLOCK].count > 0 {
 		blocks := budget.region_slice(&s._region, plan, SERVER_POOL_REQUEST_BLOCK)
 		large := budget.region_slice(&s._region, plan, SERVER_POOL_REQUEST_LARGE)
-		error = block_pools_init(
+		error := block_pools_init(
 			&s._blocks,
 			&s._gauge,
 			workers,
@@ -327,23 +399,48 @@ server_memory_begin :: proc(s: ^Server, workers: int) -> Error {
 			s._config.request_bytes,
 			s._config.allocator,
 		)
+
+		if error != nil {
+			budget.region_release(&s._region)
+			return budget_allocator_failure(error)
+		}
 	}
 
-	if error == nil && .HTTP3 in s._config.protocols {
-		requests := budget.region_slice(&s._region, plan, SERVER_POOL_H3_REQUEST)
-		pages := budget.region_slice(&s._region, plan, SERVER_POOL_H3_PAGE)
-		error = h3_request_pools_init(
+	if .HTTP3 in s._config.protocols {
+		error := h3_request_pools_init(
 			&s._h3_requests,
 			&s._gauge,
 			workers,
-			requests,
+			budget.region_slice(&s._region, plan, SERVER_POOL_H3_REQUEST),
 			plan.specs[SERVER_POOL_H3_REQUEST].stride,
-			pages,
+			budget.region_slice(&s._region, plan, SERVER_POOL_H3_PAGE),
 			s._config.allocator,
 		)
+
+		if error != nil {
+			block_pools_destroy(&s._blocks)
+			budget.region_release(&s._region)
+			return budget_allocator_failure(error)
+		}
 	}
 
+	records, batches: []u8
+	if plan.specs[SERVER_POOL_TLS_RECORD].count > 0 {
+		records = budget.region_slice(&s._region, plan, SERVER_POOL_TLS_RECORD)
+		batches = budget.region_slice(&s._region, plan, SERVER_POOL_TLS_BATCH)
+	}
+
+	error := tls_record_pool_init(
+		&s._records,
+		&s._gauge,
+		workers,
+		records,
+		batches,
+		s._config.allocator,
+	)
+
 	if error != nil {
+		h3_request_pools_destroy(&s._h3_requests)
 		block_pools_destroy(&s._blocks)
 		budget.region_release(&s._region)
 		return budget_allocator_failure(error)
@@ -354,7 +451,8 @@ server_memory_begin :: proc(s: ^Server, workers: int) -> Error {
 
 // Destroys the pools and gives the region back. No block may be out.
 server_memory_end :: proc(s: ^Server) {
-	block_pools_destroy(&s._blocks)
+	tls_record_pool_destroy(&s._records)
 	h3_request_pools_destroy(&s._h3_requests)
+	block_pools_destroy(&s._blocks)
 	budget.region_release(&s._region)
 }

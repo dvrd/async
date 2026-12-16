@@ -106,7 +106,8 @@ h2_server_reads_a_window_update_under_a_full_scope :: proc(t: ^testing.T) {
 	h2e_runtime(&r)
 	gauge: async.Load_Gauge
 	pool: async.TLS_Record_Pool
-	assert(async.tls_record_pool_init(&pool, &gauge, 2, allocator) == nil)
+	pool_region := tls_pool_test_begin(&pool, &gauge, 2)
+	defer free_pool_region(pool_region)
 	app: H2E_App
 	app.tls = &config
 	app.records = &pool
@@ -202,7 +203,8 @@ h2_server_serves_over_tls_with_its_ingress_taken_per_read :: proc(t: ^testing.T)
 	h2e_runtime(&r)
 	gauge: async.Load_Gauge
 	pool: async.TLS_Record_Pool
-	assert(async.tls_record_pool_init(&pool, &gauge, 2, allocator) == nil)
+	pool_region := tls_pool_test_begin(&pool, &gauge, 2)
+	defer free_pool_region(pool_region)
 	app: H2E_App
 	app.tls = &config
 	app.records = &pool
@@ -309,7 +311,8 @@ h2_server_reads_under_a_full_scope_with_a_write_in_flight :: proc(t: ^testing.T)
 	h2e_runtime(&r)
 	gauge: async.Load_Gauge
 	pool: async.TLS_Record_Pool
-	assert(async.tls_record_pool_init(&pool, &gauge, 2, allocator) == nil)
+	pool_region := tls_pool_test_begin(&pool, &gauge, 2)
+	defer free_pool_region(pool_region)
 	app: H2E_App
 	app.tls = &config
 	app.records = &pool
@@ -394,7 +397,8 @@ h2_server_takes_its_ingress_per_read_under_a_budget_allocator :: proc(t: ^testin
 	h2e_runtime(&r)
 	gauge: async.Load_Gauge
 	pool: async.TLS_Record_Pool
-	assert(async.tls_record_pool_init(&pool, &gauge, 2, allocator) == nil)
+	pool_region := tls_pool_test_begin(&pool, &gauge, 2)
+	defer free_pool_region(pool_region)
 	app: H2E_App
 	app.tls = &config
 	app.records = &pool

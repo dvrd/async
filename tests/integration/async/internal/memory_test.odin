@@ -1,0 +1,306 @@
+package async
+
+// The server's memory pools (plan 148) under a real runtime: a pool at
+// exhaustion refuses as plan 148, 4.4 says, and the server goes on serving
+// once its slots come back.
+
+import "core:net"
+import "core:strconv"
+import "core:strings"
+import "core:sync"
+import "core:sys/posix"
+import "core:testing"
+import "core:time"
+import budget "budget"
+import rt "runtime"
+import tls_api "tls"
+
+// A unified server whose handler answers body and records its worker's
+// thread (one worker: the thread every connection runs on).
+Pool_Server :: struct {
+	task:   Task,
+	s:      Server,
+	config: Server_Config,
+	body:   []u8,
+	begun:  bool,
+	begin:  Error,
+	port:   int,
+	worker: posix.pthread_t,
+	ready:  sync.Sema,
+	done:   sync.Sema,
+}
+
+pool_server_resume :: proc(data: rawptr) -> Resume_Result {
+	run := cast(^Pool_Server)data
+	if !run.begun {
+		run.begun = true
+		handler :: proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result {
+			run := cast(^Pool_Server)user
+			run.worker = posix.pthread_self()
+			_ = response_bytes(response, 200, run.body)
+			return .Done
+		}
+		run.begin = server_begin(&run.s, &run.task, run.config, handler, run)
+		if run.begin == nil {
+			run.port = server_port(&run.s)
+		}
+		sync.post(&run.ready)
+		if run.begin != nil {
+			return .Done
+		}
+	}
+
+	return server_resume(&run.s)
+}
+
+pool_server_start :: proc(t: ^testing.T, r: ^Runtime, run: ^Pool_Server) -> bool {
+	run.config.endpoint = {net.IP4_Loopback, 0}
+	run.task = {
+		data      = run,
+		resume    = pool_server_resume,
+		on_cancel = proc(data: rawptr) -> Resume_Result {
+			return server_cancel(&(cast(^Pool_Server)data).s)
+		},
+		on_done   = proc(data: rawptr) {
+			run := cast(^Pool_Server)data
+			server_destroy(&run.s)
+			sync.post(&run.done)
+		},
+	}
+	if !testing.expect(t, spawn(r, &run.task) == nil, "the server task spawned") {
+		return false
+	}
+	if !testing.expect(t, sync.sema_wait_with_timeout(&run.ready, 10 * time.Second), "the server began") {
+		return false
+	}
+	return testing.expectf(t, run.begin == nil, "server_begin: %v", run.begin)
+}
+
+pool_server_stop :: proc(t: ^testing.T, r: ^Runtime, run: ^Pool_Server) {
+	server_shutdown(&run.s, {})
+	testing.expect(t, sync.sema_wait_with_timeout(&run.done, 30 * time.Second), "the server retired")
+	testing.expect(t, wait_idle(r) == nil)
+	shutdown(r)
+	testing.expect(t, join(r) == nil)
+	testing.expect(t, destroy(r) == nil)
+}
+
+// A blocking TLS client on the calling thread.
+Pool_Client :: struct {
+	transport: net.TCP_Connection,
+	conn:      tls_api.Conn,
+	text:      [dynamic]u8,
+}
+
+pool_client_open :: proc(t: ^testing.T, c: ^Pool_Client, port: int, roots: ^Cert_Pool) -> bool {
+	socket, dialed := net.dial_tcp_from_endpoint({net.IP4_Loopback, port})
+	if !testing.expectf(t, dialed == nil, "dial: %v", dialed) {
+		return false
+	}
+	_ = net.set_option(socket, .Receive_Timeout, 10 * time.Second)
+	c.transport.socket = socket
+	config := tls_api.Config {
+		server_name = "synthetic.invalid",
+		root_cas    = roots.roots[:roots.count],
+		next_protos = []string{ALPN_HTTP1},
+	}
+	if !testing.expect(t, tls_api.client(&c.conn, net.tcp_connection(&c.transport), config) == nil) {
+		return false
+	}
+	handshake := tls_api.handshake_until(&c.conn, time.time_add(time.now(), 10 * time.Second))
+	return testing.expectf(t, handshake == nil, "handshake: %v", handshake)
+}
+
+pool_client_close :: proc(c: ^Pool_Client) {
+	tls_api.conn_close(&c.conn)
+	delete(c.text)
+}
+
+// Sends count GETs one at a time, each read to the end of its body; false
+// on any error or a response that is not 200 with body_bytes octets.
+pool_client_get :: proc(c: ^Pool_Client, count, body_bytes: int) -> bool {
+	request := "GET /a HTTP/1.1\r\nHost: localhost\r\n\r\n"
+	buffer: [16384]u8
+	for _ in 0 ..< count {
+		if _, error := tls_api.write(&c.conn, transmute([]u8)request); error != nil {
+			return false
+		}
+		clear(&c.text)
+		for {
+			text := string(c.text[:])
+			if end := strings.index(text, "\r\n\r\n"); end >= 0 {
+				if !strings.has_prefix(text, "HTTP/1.1 200") {
+					return false
+				}
+				at := strings.index(text, "content-length: ")
+				if at < 0 {
+					at = strings.index(text, "Content-Length: ")
+				}
+				if at < 0 {
+					return false
+				}
+				line := text[at + len("content-length: "):]
+				length, _ := strconv.parse_int(line[:strings.index(line, "\r\n")])
+				if length != body_bytes {
+					return false
+				}
+				if len(text) >= end + 4 + length {
+					break
+				}
+			}
+			n, error := tls_api.read(&c.conn, buffer[:])
+			if error != nil || n <= 0 {
+				return false
+			}
+			append(&c.text, ..buffer[:n])
+		}
+	}
+	return true
+}
+
+
+// The credentials and trust roots of the pool tests; nil error when loaded.
+Pool_Credentials :: struct {
+	store: ^Certificate,
+	roots: Cert_Pool,
+}
+
+pool_credentials_load :: proc(t: ^testing.T, c: ^Pool_Credentials) -> bool {
+	pem := #load("../tests/testdata/credentials/rsa2048-valid.pem")
+	store, loaded := certificate_from_pem(pem, #load("../tests/testdata/credentials/rsa2048.pem"), context.allocator)
+	if !testing.expectf(t, loaded == nil, "credentials: %v", loaded) {
+		return false
+	}
+	c.store = store
+	if added, roots_error := cert_pool_parse(&c.roots, pem); !added || roots_error != nil {
+		testing.expectf(t, false, "the trust roots did not load: %v", roots_error)
+		testing.expect(t, certificate_destroy(store) == nil)
+		return false
+	}
+	return true
+}
+
+pool_credentials_destroy :: proc(t: ^testing.T, c: ^Pool_Credentials) {
+	cert_pool_destroy(&c.roots)
+	testing.expect(t, certificate_destroy(c.store) == nil)
+}
+
+// A task that takes, on the worker it runs on, every slot of the server's
+// TLS record pools (the worker's shard steals the overflow), or gives back
+// what it holds.
+Pool_Drain :: struct {
+	task:    Task,
+	records: ^TLS_Record_Pool,
+	give:    bool,
+	held:    [dynamic][^]u8,
+	batches: [dynamic][^]u8,
+	done:    sync.Sema,
+}
+
+pool_drain_resume :: proc(data: rawptr) -> Resume_Result {
+	d := cast(^Pool_Drain)data
+	worker := int(rt.current_worker())
+	records := tls_record_shard(d.records, worker, TLS_RECORD_BYTES)
+	batches := tls_record_shard(d.records, worker, TLS_BATCH_BYTES)
+	if d.give {
+		for buffer in d.held {
+			budget.block_give(records, buffer)
+		}
+		for buffer in d.batches {
+			budget.block_give(batches, buffer)
+		}
+		clear(&d.held)
+		clear(&d.batches)
+	} else {
+		for {
+			buffer, error := budget.block_take(records)
+			if error != nil do break
+			append(&d.held, buffer)
+		}
+		for {
+			buffer, error := budget.block_take(batches)
+			if error != nil do break
+			append(&d.batches, buffer)
+		}
+	}
+	sync.post(&d.done)
+	return .Done
+}
+
+pool_drain_run :: proc(t: ^testing.T, r: ^Runtime, d: ^Pool_Drain, give: bool) -> bool {
+	d.give = give
+	d.task = {data = d, resume = pool_drain_resume}
+	if !testing.expect(t, spawn(r, &d.task) == nil, "the drain task spawned") {
+		return false
+	}
+	return testing.expect(t, sync.sema_wait_with_timeout(&d.done, 10 * time.Second), "the drain ran")
+}
+
+// With every TLS record taken (plan 148, 4.4: an empty I/O pool refuses), a
+// new connection's handshake finds no buffer to read its ClientHello into
+// and the server closes it, as it did when a scope refused one; the server
+// goes on, and once the records come back a new connection is served.
+@(test)
+pool_tls_records_at_exhaustion_refuse_a_connection_until_they_come_back :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	credentials: Pool_Credentials
+	if !pool_credentials_load(t, &credentials) {
+		return
+	}
+	defer pool_credentials_destroy(t, &credentials)
+	r: Runtime
+	if !testing.expect(t, init(&r, {workers = 1, task_capacity = 64, io_capacity = 128}) == nil) {
+		return
+	}
+	testing.expect(t, start(&r) == nil)
+	run := new(Pool_Server)
+	defer free(run)
+	run.body = transmute([]u8)string("hello")
+	needs := Server_Memory_Needs{1, SERVER_DEFAULT_REQUEST_BYTES, {.HTTP1}, true}
+	run.config = {
+		tls          = Accept_TLS_Config{certificates = {credentials.store}},
+		protocols    = {.HTTP1},
+		memory_limit = server_memory_required(needs),
+	}
+	if !pool_server_start(t, &r, run) {
+		return
+	}
+	defer pool_server_stop(t, &r, run)
+	memory := server_memory(&run.s)
+	testing.expect(t, memory.pools[SERVER_POOL_TLS_RECORD].count > 0, "records planned")
+
+	drain: Pool_Drain
+	drain.records = &run.s._records
+	defer delete(drain.held)
+	defer delete(drain.batches)
+	if !pool_drain_run(t, &r, &drain, false) {
+		return
+	}
+	testing.expect_value(t, len(drain.held), memory.pools[SERVER_POOL_TLS_RECORD].count)
+	testing.expect_value(t, len(drain.batches), memory.pools[SERVER_POOL_TLS_BATCH].count)
+
+	refused: Pool_Client
+	socket, dialed := net.dial_tcp_from_endpoint({net.IP4_Loopback, run.port})
+	if testing.expect(t, dialed == nil) {
+		_ = net.set_option(socket, .Receive_Timeout, 10 * time.Second)
+		refused.transport.socket = socket
+		config := tls_api.Config {
+			server_name = "synthetic.invalid",
+			root_cas    = credentials.roots.roots[:credentials.roots.count],
+			next_protos = []string{ALPN_HTTP1},
+		}
+		testing.expect(t, tls_api.client(&refused.conn, net.tcp_connection(&refused.transport), config) == nil)
+		handshake := tls_api.handshake_until(&refused.conn, time.time_add(time.now(), 10 * time.Second))
+		testing.expect(t, handshake != nil, "the handshake refused")
+		pool_client_close(&refused)
+	}
+
+	if !pool_drain_run(t, &r, &drain, true) {
+		return
+	}
+	served: Pool_Client
+	if pool_client_open(t, &served, run.port, &credentials.roots) {
+		testing.expect(t, pool_client_get(&served, 3, len(run.body)), "served once the records came back")
+		pool_client_close(&served)
+	}
+}
