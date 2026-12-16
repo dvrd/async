@@ -9,8 +9,6 @@ import "core:sync"
 import "core:thread"
 import "core:time"
 
-// Authenticated PING/PADDING avoids depending on a TLS peer. This exercises the
-// exact ingress path before any handshake state or connection ID is accepted.
 auth_test_initial :: proc(
 	t: ^testing.T,
 	role: quic.Role,
@@ -51,8 +49,6 @@ auth_test_initial :: proc(
 		copy(plain[:], payload)
 	}
 	if reserved {
-		// Production seal rejects reserved bits; craft the invalid peer packet with
-		// raw GCM so its tag still authenticates the deliberately invalid header.
 		keys := &h.initial.client
 
 		if role == .Server {

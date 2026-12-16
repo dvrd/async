@@ -9,13 +9,7 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 
-// The write stall's bound on HTTP/2 (close_timeout, which is
-// response_timeout) is judged after the pass's write, as the output rate
-// is: a client that drained its socket while the server's task was not
-// running is not cut for the stall that ended meanwhile.
-
 H2S_BODY :: 32 << 20
-// close_timeout: two ticks of the stall and 0.9 s left.
 H2S_CLOSE :: 2900 * time.Millisecond
 H2S_HOLD :: 5 * time.Second
 
@@ -29,17 +23,11 @@ H2S_Run :: struct {
 	done:     sync.Sema,
 	begun:    bool,
 	body:     []u8,
-	// The hog: it holds the runtime's one worker for H2S_HOLD once the
-	// connection's write stall was charged two ticks.
 	hog:      Task,
 	holding:  bool,
 	released: bool,
 }
 
-// A GET of / over cleartext HTTP/2 with prior knowledge, its windows wide:
-// the preface, SETTINGS_INITIAL_WINDOW_SIZE 2^31-1, a WINDOW_UPDATE of the
-// connection by as much, and HEADERS (:method GET, :scheme http, :path /,
-// :authority a) with END_HEADERS and END_STREAM.
 H2S_REQUEST ::
 	"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" +
 	"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x04\x7f\xff\xff\xff" +
@@ -47,8 +35,6 @@ H2S_REQUEST ::
 	"\x00\x00\x06\x01\x05\x00\x00\x00\x01\x82\x86\x84\x41\x01a"
 H2S_SETTINGS_ACK :: "\x00\x00\x00\x04\x01\x00\x00\x00\x00"
 
-// What the raw client read: DATA octets of stream 1, whether the stream
-// ended, and whether the server went (GOAWAY, its end, a failed read).
 H2S_Client :: struct {
 	socket:   net.TCP_Socket,
 	buffer:   [dynamic]u8,
@@ -56,20 +42,16 @@ H2S_Client :: struct {
 	ended:    bool,
 	settings: bool,
 	gone:     bool,
-	// The stream whose DATA last ended it, and whether a PING was answered.
 	ended_on: u32,
 	pong:     bool,
-	// With keep, the DATA payloads read, in order.
 	keep:     bool,
 	payload:  [dynamic]u8,
 }
 
-// Reads once and walks the whole frames read.
 h2s_read :: proc(c: ^H2S_Client) {
 	chunk: [64 << 10]u8
 	n, error := net.recv_tcp(c.socket, chunk[:])
 	if error != nil {
-		// The receive timeout: nothing came in time.
 		if error != net.TCP_Recv_Error.Timeout && error != net.TCP_Recv_Error.Would_Block {
 			c.gone = true
 		}
@@ -127,8 +109,6 @@ h2s_hog_resume :: proc(data: rawptr) -> Resume_Result {
 	if !stalled {
 		return .Yield
 	}
-	// The stall was charged two ticks, and its next check is 0.9 s on: the
-	// worker is held past it, as by a host that does not run the server.
 	intrinsics.atomic_store(&run.holding, true)
 	time.sleep(H2S_HOLD)
 	intrinsics.atomic_store(&run.released, true)
@@ -136,12 +116,6 @@ h2s_hog_resume :: proc(data: rawptr) -> Resume_Result {
 	return .Done
 }
 
-// A client stops reading until the server's write stall was charged two of
-// its 2.9 s; the server's one worker is then held 5 s, past the stall's
-// next check, while the client drains its socket. The late check charges
-// one tick, which would pass the bound, but the write that pass makes goes
-// through and ends the stall first: the connection is not cut, and the
-// client reads the whole response.
 @(test)
 h2_server_write_stall_spares_a_client_that_drained_while_the_server_was_held :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -209,8 +183,6 @@ h2_server_write_stall_spares_a_client_that_drained_while_the_server_was_held :: 
 	request := H2S_REQUEST
 	_, sent := net.send_tcp(c.socket, transmute([]u8)request)
 	testing.expect(t, sent == nil, "sent the request")
-	// Read only until the server's SETTINGS, and acknowledge them; then read
-	// nothing more, so the server's writes stall.
 	began := time.tick_now()
 	for !c.settings && !c.gone && time.tick_since(began) < 30 * time.Second {
 		h2s_read(&c)
@@ -221,12 +193,10 @@ h2_server_write_stall_spares_a_client_that_drained_while_the_server_was_held :: 
 
 	run.hog = {data = run, resume = h2s_hog_resume}
 	testing.expect(t, spawn(&run.r, &run.hog) == nil)
-	// A hang guard: the stall is charged two ticks some 2 s on.
 	for !intrinsics.atomic_load(&run.holding) && time.tick_since(began) < 60 * time.Second {
 		time.sleep(10 * time.Millisecond)
 	}
 	testing.expect(t, intrinsics.atomic_load(&run.holding), "the server's write stalled two ticks")
-	// Drain what the sockets hold while the server is held, then read on.
 	for !c.ended && !c.gone && time.tick_since(began) < 90 * time.Second {
 		h2s_read(&c)
 	}
@@ -235,14 +205,7 @@ h2_server_write_stall_spares_a_client_that_drained_while_the_server_was_held :: 
 	testing.expect_value(t, c.data, H2S_BODY)
 }
 
-// The connection's deadlines (settings_timeout, idle_timeout, a frame begun
-// and not finished) are judged after the pass read the socket, as the
-// stream deadlines and the write stall are: a client whose SETTINGS ACK
-// arrived while the server's task was not running is not cut for the ACK
-// the server had yet to read.
-
 H2S_SETTINGS_TIMEOUT :: time.Second
-// The hog holds the worker past the settings deadline.
 H2S_SETTINGS_HOLD :: 2 * time.Second
 
 H2S_Settings_Run :: struct {
@@ -258,16 +221,9 @@ H2S_Settings_Run :: struct {
 	released: bool,
 }
 
-// The preface and an empty SETTINGS, and later the request alone: HEADERS
-// on stream 1 (:method GET, :scheme http, :path /, :authority a) with
-// END_HEADERS and END_STREAM.
 H2S_PREFACE_SETTINGS :: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + "\x00\x00\x00\x04\x00\x00\x00\x00\x00"
 H2S_GET :: "\x00\x00\x06\x01\x05\x00\x00\x00\x01\x82\x86\x84\x41\x01a"
 
-// A client acknowledges the server's SETTINGS while the server's one worker
-// is held past settings_timeout. Once released, the server reads the ACK
-// before it judges the settings deadline: the connection stays, and answers
-// a request.
 @(test)
 h2_server_reads_a_settings_ack_before_its_settings_deadline :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -330,15 +286,12 @@ h2_server_reads_a_settings_ack_before_its_settings_deadline :: proc(t: ^testing.
 	preface := H2S_PREFACE_SETTINGS
 	_, sent := net.send_tcp(c.socket, transmute([]u8)preface)
 	testing.expect(t, sent == nil, "sent the preface")
-	// The server's SETTINGS: its settings deadline runs from here.
 	began := time.tick_now()
 	for !c.settings && !c.gone && time.tick_since(began) < 30 * time.Second {
 		h2s_read(&c)
 	}
 	testing.expect(t, c.settings, "the server's SETTINGS came")
 
-	// The worker is held past the settings deadline; the ACK arrives
-	// meanwhile.
 	run.hog = {
 		data = run,
 		resume = proc(data: rawptr) -> Resume_Result {
@@ -364,19 +317,12 @@ h2_server_reads_a_settings_ack_before_its_settings_deadline :: proc(t: ^testing.
 	get := H2S_GET
 	_, sent = net.send_tcp(c.socket, transmute([]u8)get)
 	testing.expect(t, sent == nil, "sent the request")
-	// A hang guard: the answer comes once the server runs.
 	for !c.ended && !c.gone && time.tick_since(began) < 60 * time.Second {
 		h2s_read(&c)
 	}
 	testing.expectf(t, c.ended && !c.gone, "the connection was cut: answered %v, gone %v", c.ended, c.gone)
 	testing.expect_value(t, c.data, 2)
 }
-
-// A handler that keeps yielding ends every resume of its connection on a
-// yield. What the other streams and the connection queued meanwhile still
-// goes out in the pass that ends the resume: another stream's response and
-// a PING's answer are not held until the yielding handler finishes, with the
-// default output queue and with one too short to ever fill a write.
 
 H2S_Yield_Run :: struct {
 	r:      Runtime,
@@ -387,12 +333,9 @@ H2S_Yield_Run :: struct {
 	ready:  sync.Sema,
 	begun:  bool,
 	limits: H2_Limits,
-	// The handler of /y yields until stop.
 	stop:   bool,
 }
 
-// HEADERS on stream 1 for /y (:path /y as a literal) and on stream 3 for /,
-// both with END_HEADERS and END_STREAM, then a PING.
 H2S_YIELD_REQUESTS ::
 	"\x00\x00\x09\x01\x05\x00\x00\x00\x01\x82\x86\x44\x02/y\x41\x01a" +
 	"\x00\x00\x06\x01\x05\x00\x00\x00\x03\x82\x86\x84\x41\x01a" +
@@ -466,7 +409,6 @@ h2s_yield_case :: proc(t: ^testing.T, limits: H2_Limits) {
 	preface := H2S_PREFACE_SETTINGS + H2S_SETTINGS_ACK + H2S_YIELD_REQUESTS
 	_, sent := net.send_tcp(c.socket, transmute([]u8)preface)
 	testing.expect(t, sent == nil, "sent the requests")
-	// A hang guard: before the fix nothing came while /y yielded.
 	began := time.tick_now()
 	for (c.ended_on != 3 || !c.pong) && !c.gone && time.tick_since(began) < 10 * time.Second {
 		h2s_read(&c)
@@ -486,17 +428,11 @@ h2_server_writes_while_a_handler_keeps_yielding :: proc(t: ^testing.T) {
 	h2s_yield_case(t, short)
 }
 
-// A body the size of no other allocation of the connection, within one
-// frame's payload.
 H2S_MOVED_BODY :: 12345
 
 H2S_Moved_End :: enum {
-	// The client reads the whole response.
 	Read,
-	// The client gives no credit, so the body waits in the engine, then resets
-	// the stream.
 	Reset,
-	// The same, then the client closes the connection.
 	Close,
 }
 
@@ -510,8 +446,6 @@ H2S_Moved_Run :: struct {
 	begun:    bool,
 	answered: bool,
 	mutex:    sync.Mutex,
-	// Allocations the connection made for H2S_MOVED_BODY octets, and those
-	// of them not freed yet.
 	bodies:   int,
 	live:     [dynamic]rawptr,
 }
@@ -535,7 +469,6 @@ h2s_moved_allocator_proc :: proc(
 	run := cast(^H2S_Moved_Run)data
 	result, error := runtime.heap_allocator_proc(nil, mode, size, alignment, old_memory, old_size, loc)
 	sync.guard(&run.mutex)
-	// The server's load gauge puts a header of its own before each one.
 	if (mode == .Alloc || mode == .Alloc_Non_Zeroed) &&
 	   error == nil &&
 	   size >= H2S_MOVED_BODY &&
@@ -554,10 +487,7 @@ h2s_moved_allocator_proc :: proc(
 	return result, error
 }
 
-// The preface, SETTINGS with SETTINGS_INITIAL_WINDOW_SIZE 0, so the stream
-// may send no DATA, and the server's SETTINGS acknowledged.
 H2S_NO_CREDIT :: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + "\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00"
-// RST_STREAM on stream 1 with CANCEL.
 H2S_RESET :: "\x00\x00\x04\x03\x00\x00\x00\x00\x01\x00\x00\x00\x08"
 
 h2s_moved_case :: proc(t: ^testing.T, end: H2S_Moved_End) {
@@ -654,7 +584,6 @@ h2s_moved_case :: proc(t: ^testing.T, end: H2S_Moved_End) {
 			}
 		}
 		testing.expect(t, whole, "the body arrived as the handler gave it")
-		// response_bytes' copy, and no copy of it for the frame.
 		testing.expect_value(t, intrinsics.atomic_load(&run.bodies), 1)
 		return
 	}
@@ -668,7 +597,6 @@ h2s_moved_case :: proc(t: ^testing.T, end: H2S_Moved_End) {
 	ack := H2S_SETTINGS_ACK
 	_, sent = net.send_tcp(c.socket, transmute([]u8)ack)
 	testing.expect(t, sent == nil, "acknowledged the server's SETTINGS")
-	// The body waits in the engine for credit that never comes.
 	for !intrinsics.atomic_load(&run.answered) && time.tick_since(began) < 30 * time.Second {
 		h2s_read(&c)
 	}
@@ -684,7 +612,6 @@ h2s_moved_case :: proc(t: ^testing.T, end: H2S_Moved_End) {
 		net.close(c.socket)
 		closed = true
 	}
-	// The engine frees the body it held, with the stream or the connection.
 	for h2s_moved_live(run) > 0 && time.tick_since(began) < 30 * time.Second {
 		if !closed {
 			h2s_read(&c)
@@ -696,20 +623,12 @@ h2s_moved_case :: proc(t: ^testing.T, end: H2S_Moved_End) {
 	testing.expect_value(t, intrinsics.atomic_load(&run.bodies), 1)
 }
 
-// A 12345-octet response fits one DATA frame: response_bytes copies the
-// handler's body once, and that copy goes to the engine itself instead of
-// being copied again for the frame. The handler fills its own buffer, answers
-// from it, then overwrites and frees it at once: the client still reads the
-// body as it was when response_bytes was called.
 @(test)
 h2_server_sends_a_one_frame_body_without_a_second_copy :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	h2s_moved_case(t, .Read)
 }
 
-// The engine holds the moved body while the client gives the stream no
-// credit, and frees it when the client resets the stream, or closes the
-// connection: once, through the allocator it came from, with nothing left.
 @(test)
 h2_server_frees_a_moved_body_on_reset_and_close :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)

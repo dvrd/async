@@ -1,18 +1,6 @@
 #+build darwin, linux
 package tests
 
-// A listener refuses an address-validated newcomer for its address's limit,
-// a full table, or a refused admission (the handshake cap and the memory
-// stop line both refuse through may_admit). Whatever the reason, the
-// refusals of one address spend a budget of its own before the listener's:
-// a client that keeps sending Initials is told LISTENER_ADDRESS_REFUSAL_BURST
-// times, and another client is still told after it.
-//
-// The listeners below read the datagram the test feeds them, take every
-// newcomer as address-validated, and refuse through
-// quic.listener_refuse_stateless over their own socket. Their refusals run
-// at one frozen clock, so that no budget refills between them.
-
 import "core:net"
 import "core:testing"
 import "core:time"
@@ -24,15 +12,11 @@ Refusal_Probe :: struct {
 	datagram:     []u8,
 	from:         net.Endpoint,
 	refuse_admit: bool,
-	// The clocks every refusal is judged by.
 	tick:         time.Tick,
 	wall:         time.Time,
-	// The listeners of one port, for address_count.
 	listeners:    []quic.Listener,
 }
 
-// The probe of the test on this thread: the receive hook takes no user, and
-// tests run in parallel.
 @(thread_local)
 refusal_probe: ^Refusal_Probe
 
@@ -84,8 +68,6 @@ refusal_listen :: proc(s: ^quic.Listener, port: int) -> int {
 	s.hooks.may_admit = proc(user: rawptr, reserved: ^bool) -> bool {
 		return !refusal_probe.refuse_admit
 	}
-	// An established connection with a request in flight: no newcomer may
-	// take its slot.
 	s.hooks.accept = proc(
 		user: rawptr,
 		admission: quic.Retry_Admission,
@@ -132,8 +114,6 @@ refusal_listen :: proc(s: ^quic.Listener, port: int) -> int {
 	return bound
 }
 
-// One step of s with an Initial from from: a minimal one, whose header the
-// listener reads and whose payload it never opens.
 refusal_feed :: proc(s: ^quic.Listener, from: net.Endpoint) {
 	packet: [1200]u8
 	header := []u8{
@@ -154,8 +134,6 @@ REFUSAL_BUSY :: net.Endpoint{net.IP4_Address{127, 0, 0, 1}, 4433}
 REFUSAL_OTHER :: net.Endpoint{net.IP4_Address{127, 0, 0, 2}, 4433}
 REFUSAL_HOLDER :: net.Endpoint{net.IP4_Address{127, 0, 0, 3}, 4433}
 
-// busy is refused once past its own burst, and leaves the rest of the
-// listener's budget to every other client.
 refusal_expect_own_budget :: proc(t: ^testing.T, s: ^quic.Listener, loc := #caller_location) {
 	admitted := s.admitted
 
@@ -171,7 +149,6 @@ refusal_expect_own_budget :: proc(t: ^testing.T, s: ^quic.Listener, loc := #call
 	testing.expect_value(t, s.admitted, admitted, loc = loc)
 }
 
-// Another client refused for the same reason is still told.
 refusal_expect_other_told :: proc(t: ^testing.T, s: ^quic.Listener, loc := #caller_location) {
 	sent := s.refusals_sent
 	refusal_feed(s, REFUSAL_OTHER)
@@ -212,8 +189,6 @@ listener_refusals_at_a_full_table_spend_the_address_budget :: proc(t: ^testing.T
 	testing.expect_value(t, s.refused_address, u64(0))
 }
 
-// The handshake cap and the memory stop line (the unified server's
-// server_h3_handshake_admit) both refuse through may_admit.
 @(test)
 listener_refusals_of_a_refused_admission_spend_the_address_budget :: proc(t: ^testing.T) {
 	probe := refusal_probe_make()
@@ -230,11 +205,6 @@ listener_refusals_of_a_refused_admission_spend_the_address_budget :: proc(t: ^te
 	testing.expect_value(t, s.refused_address, u64(0))
 }
 
-// Three listeners share a port, one per worker, and the kernel spreads a
-// client's source ports across them: busy holds one connection on each,
-// three in all, its max_connections_per_address. The listener that refuses
-// it counts the port's three, though it holds one. Before, it spent the
-// listener's budget, as an address below its limit there.
 @(test)
 listener_refusals_at_a_port_wide_limit_spend_the_address_budget :: proc(t: ^testing.T) {
 	SHARDS :: 3

@@ -17,7 +17,6 @@ E2E_Shutdown_Hook :: struct {
 	armed:     bool,
 	fired:     bool,
 }
-// Runs on the listener's thread: shuts down once the handler has been called.
 e2e_shutdown_hook :: proc(f: ^E2E) {
 	h := cast(^E2E_Shutdown_Hook)f.hook_data
 
@@ -39,12 +38,6 @@ e2e_shutdown_hook :: proc(f: ^E2E) {
 	}
 }
 
-// Whether the listener still holds the connection. A dead one only waits for
-// the listener's next step to free its slot, and one in its closing period
-// (three probe timeouts) is done. listener_occupied leaves out the first but
-// not the second, so subtracting the second from it counted a connection that
-// was both twice, and the test saw -1 connections between the step that
-// closed one and the step that freed its slot.
 e2e_shutdown_holds :: proc(peer: ^Live) -> bool {
 	return !peer.dead && peer.transport.phase != .Draining && peer.transport.phase != .Closed
 }
@@ -100,7 +93,6 @@ e2e_shutdown_case :: proc(t: ^testing.T, mode: E2E_Shutdown_Mode, in_flight: boo
 	started := time.now()
 
 	if in_flight {
-		// The handler is called, the GOAWAY goes out, the handler answers 200 ms later.
 		sink_state := e2e_sink()
 		sink := Body_Sink {
 			data  = &sink_state,
@@ -114,12 +106,6 @@ e2e_shutdown_case :: proc(t: ^testing.T, mode: E2E_Shutdown_Mode, in_flight: boo
 		started = time.now()
 		e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, result = result)
 	} else {
-		// The GOAWAY reaches the idle client before the next request. A
-		// request the client sends before it took the GOAWAY in is served on
-		// the old connection, as it should be (live_begin_shutdown), so the
-		// test waits for the client to have it, not for a guessed time: the
-		// listener's thread may not run the hook for longer than any such
-		// guess under load. The wait's bound is a hang guard.
 		until := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 
 		for !e2e_goaway_received(pool) && time.diff(time.now(), until) > 0 {
@@ -142,7 +128,6 @@ e2e_shutdown_case :: proc(t: ^testing.T, mode: E2E_Shutdown_Mode, in_flight: boo
 	testing.expectf(t, hook.fired, "%s: the shutdown never ran", what)
 	took := time.since(started)
 
-	// The request after GOAWAY. A retry is allowed when it was rejected.
 	for attempt := 0; result.error == .Request_Rejected && attempt < 2; attempt += 1 {
 		started = time.now()
 		e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, result = result)
@@ -156,15 +141,11 @@ e2e_shutdown_case :: proc(t: ^testing.T, mode: E2E_Shutdown_Mode, in_flight: boo
 		testing.expectf(t, f.listener.admitted == 2, "%s: %d connections admitted, want 2", what, f.listener.admitted)
 		sync.unlock(&f.lock)
 	case .Listener_Drain:
-		// No listener takes a new connection: the request fails, but as a
-		// refusal or a network failure, not a protocol error, and without
-		// waiting out its deadline.
 		fmt.eprintfln("%s: request to a draining listener: %v %q after %v", what, result.error, e2e_reason(result), took)
 		testing.expectf(t, result.error != .None && result.error != .Protocol, "%s: the request to a draining listener: %v %q", what, result.error, e2e_reason(result))
 		testing.expectf(t, result.error != .Deadline, "%s: the request to a draining listener waited out its deadline (%v)", what, took)
 	}
 
-	// The drained connection goes away on both ends without an error.
 	until := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 	want := 1 if mode == .Peer_Goaway else 0
 
@@ -206,7 +187,6 @@ e2e_shutdown_case :: proc(t: ^testing.T, mode: E2E_Shutdown_Mode, in_flight: boo
 	sync.unlock(&f.lock)
 }
 
-// Whether a lane of the pool has read its server's GOAWAY.
 e2e_goaway_received :: proc(pool: ^Pool) -> bool {
 	for slot in pool.slots {
 		if slot.client != nil && slot.client.shutdown.received {
@@ -217,8 +197,6 @@ e2e_goaway_received :: proc(pool: ^Pool) -> bool {
 	return false
 }
 
-// Scenario 6a: GOAWAY from the server, per connection and from a draining
-// listener, with a request in flight and with the connection idle.
 @(test)
 e2e_server_goaway_idle_and_in_flight :: proc(t: ^testing.T) {
 
@@ -245,8 +223,6 @@ e2e_drain_cancel :: proc(data: rawptr) -> bool {
 	return false
 }
 
-// Scenario 6b: pool_drain with an exchange and tunnels open; pool_close with
-// tunnels open.
 @(test)
 e2e_pool_drain_and_close_with_work_open :: proc(t: ^testing.T) {
 	x: E2E_Tunnel_Fixture
@@ -265,7 +241,6 @@ e2e_pool_drain_and_close_with_work_open :: proc(t: ^testing.T) {
 		}
 	}
 
-	// The drain begins inside an exchange: the exchange still completes.
 	sink_state := e2e_sink()
 	sink := Body_Sink {
 		data  = &sink_state,
@@ -279,8 +254,6 @@ e2e_pool_drain_and_close_with_work_open :: proc(t: ^testing.T) {
 	testing.expect(t, drain.fired, "the drain never began")
 	testing.expectf(t, x.result.error == .None && sink_state.bytes == 100000 && sink_state.bad_at < 0 && sink_state.finals == 1, "exchange across pool_drain: %v %q %d bytes", x.result.error, e2e_reason(x.result), sink_state.bytes)
 
-	// Nothing new is admitted: the pool refuses the request itself, without
-	// opening a connection for it (and so without waiting on the network).
 	sync.lock(&x.f.lock)
 	admitted := x.f.listener.admitted
 	sync.unlock(&x.f.lock)
@@ -294,7 +267,6 @@ e2e_pool_drain_and_close_with_work_open :: proc(t: ^testing.T) {
 	refused := e2e_tunnel_open(x.f, x.pool, "/tunnel/echo", extra)
 	testing.expectf(t, refused == .Capacity || refused == .Request_Rejected, "tunnel on a draining pool: %v", refused)
 
-	// The tunnels that were open keep working through the drain.
 	for &tunnel, index in tunnels {
 		_ = pool_maintain(x.pool, time.time_add(time.now(), 100 * time.Millisecond))
 		r := e2e_tunnel_run(&tunnel, 20000, 20000, false, false, E2E_EXCHANGE_WAIT)
@@ -303,7 +275,6 @@ e2e_pool_drain_and_close_with_work_open :: proc(t: ^testing.T) {
 
 	testing.expect(t, pool_pending(x.pool), "a draining pool with tunnels reports nothing pending")
 
-	// They close; the drain then finishes and the server's connection ends.
 	for &tunnel, index in tunnels {
 		r := e2e_tunnel_run(&tunnel, 0, 0, true, true, E2E_EXCHANGE_WAIT)
 		testing.expectf(
@@ -344,8 +315,6 @@ e2e_pool_drain_and_close_with_work_open :: proc(t: ^testing.T) {
 	sync.unlock(&x.f.lock)
 }
 
-// The server has turned the lane's requests away: its second GOAWAY went
-// out, and it closes the connection once its streams are done.
 e2e_server_drained :: proc(f: ^E2E) -> bool {
 	sync.lock(&f.lock)
 	defer sync.unlock(&f.lock)
@@ -359,7 +328,6 @@ e2e_server_drained :: proc(f: ^E2E) -> bool {
 	return false
 }
 
-// The server put its FIN for stream id on the wire.
 e2e_server_fin_sent :: proc(f: ^E2E, id: u64) -> bool {
 	sync.lock(&f.lock)
 	defer sync.unlock(&f.lock)
@@ -375,11 +343,6 @@ e2e_server_fin_sent :: proc(f: ^E2E, id: u64) -> bool {
 	return false
 }
 
-// A drained lane's last tunnel ends, and the server closes the connection
-// with H3_NO_ERROR once the client acknowledges the server's FIN. With that
-// FIN waiting in the lane's socket, one client_connect_step takes it in,
-// acknowledges it and reads the close while it waits for input. The tunnel
-// still reads its End.
 @(test)
 e2e_tunnel_end_read_when_the_drain_close_follows_it :: proc(t: ^testing.T) {
 	x: E2E_Tunnel_Fixture
@@ -397,8 +360,6 @@ e2e_tunnel_end_read_when_the_drain_close_follows_it :: proc(t: ^testing.T) {
 		return
 	}
 
-	// A lane that answered a request keeps its response when the peer
-	// closes, and its pump reports the close as a success.
 	if !e2e_tunnel_request(t, &x, "beside the tunnel") {
 		return
 	}
@@ -416,8 +377,6 @@ e2e_tunnel_end_read_when_the_drain_close_follows_it :: proc(t: ^testing.T) {
 		}
 	}
 
-	// The FIN goes out while the server waits, so that its answer cannot
-	// reach this step: it waits in the socket for the next one.
 	_ = connect_finish(&tunnel.stream)
 	sync.lock(&x.f.lock)
 	stepped := client_connect_step(tunnel, until)
@@ -427,7 +386,6 @@ e2e_tunnel_end_read_when_the_drain_close_follows_it :: proc(t: ^testing.T) {
 		return
 	}
 
-	// The datagram that carries the FIN waits in the lane's socket.
 	waiting := [1]posix.pollfd{{fd = posix.FD(tunnel.owner.socket), events = {.IN}}}
 
 	for !e2e_server_fin_sent(x.f, tunnel.stream.id) || posix.poll(&waiting[0], 1, 0) <= 0 {
@@ -478,11 +436,9 @@ e2e_pool_close_with_tunnels_open_releases_the_server :: proc(t: ^testing.T) {
 		client_connect_abort(&tunnel)
 	}
 
-	// The closed pool serves again on a new connection.
 	e2e_exchange(x.f, x.pool, {method = "GET", target = "/fix/300"}, result = x.result)
 	testing.expectf(t, x.result.error == .None && x.result.body_len == 300, "request after pool_close: %v %q", x.result.error, e2e_reason(x.result))
 
-	// The server learns the old connection is gone and frees its tunnels.
 	until := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 
 	for time.diff(time.now(), until) > 0 {
@@ -503,36 +459,24 @@ e2e_pool_close_with_tunnels_open_releases_the_server :: proc(t: ^testing.T) {
 	sync.unlock(&x.f.lock)
 }
 
-// How a test begins the shutdown it watches.
 E2E_Close_Begin :: enum {
-	// live_begin_shutdown from the hook, between two steps.
 	Hook,
-	// The connection begins it in a step: the hook leaves it four free stream
-	// records, as a peer holding nearly all of them would
-	// (server_shutdown_progress).
 	Records,
 }
 
 E2E_Close_Watch :: struct {
 	begin:          E2E_Close_Begin,
 	begun:          bool,
-	// The connection's live stream count before the hook raised it.
 	streams:        int,
-	// Listener steps after which a GOAWAY was queued and not yet written.
 	unwritten:      int,
-	// Steps after which the connection had begun its shutdown, and whether
-	// its first GOAWAY was then still unwritten.
 	draining_seen:  bool,
 	first_unwritten: bool,
-	// When a step first ended with the second GOAWAY sent, the PTO then, and
-	// when one first ended with the close started.
 	second_at:      time.Tick,
 	second_pto:     time.Duration,
 	closed_at:      time.Tick,
 	closed:         bool,
 }
 
-// Runs on the listener's thread after every step.
 e2e_close_watch :: proc(f: ^E2E) {
 	w := cast(^E2E_Close_Watch)f.hook_data
 
@@ -553,9 +497,6 @@ e2e_close_watch :: proc(f: ^E2E) {
 				m := &peer.transport.model
 				w.streams = m.live_streams
 				m.live_streams = len(m.streams) - 4
-				// No datagram tells the listener of the change: marked, the
-				// connection is serviced whole in the next step, not passed
-				// by as quiet (live_service_skips).
 				listener_mark(&f.listener, peer.serial)
 			}
 
@@ -585,8 +526,6 @@ e2e_close_watch :: proc(f: ^E2E) {
 	}
 }
 
-// Watches one connection's graceful shutdown to its close; the client is
-// pumped (it acknowledges what the server sends) unless pumped is false.
 e2e_close_run :: proc(t: ^testing.T, begin: E2E_Close_Begin, pumped: bool) -> (watch: E2E_Close_Watch, ok: bool) {
 	f := new(E2E)
 	defer free(f)
@@ -607,10 +546,6 @@ e2e_close_run :: proc(t: ^testing.T, begin: E2E_Close_Begin, pumped: bool) -> (w
 		return
 	}
 
-	// The hook of .Records sets the connection's live stream count, so the
-	// warm-up's request stream must be released first: released after it,
-	// on the client's acknowledgment of the response, it leaves five free
-	// records, and the connection does not begin its shutdown itself.
 	if !e2e_expect_idle(t, f, pool, "after the warm-up") {
 		return
 	}
@@ -647,26 +582,15 @@ e2e_close_run :: proc(t: ^testing.T, begin: E2E_Close_Begin, pumped: bool) -> (w
 	return result_watch, result_watch.closed
 }
 
-// A GOAWAY a connection queues in a step goes out in that step: the second,
-// which falls due a PTO after the first, used to wait for the next wake of
-// the listener (a datagram, a transport timer, or LISTENER_MAX_WAIT), since
-// the pass that made it due had written the control stream already; under
-// load, where the PTO had grown past a second, it took LISTENER_MAX_WAIT.
 @(test)
 e2e_server_writes_its_second_goaway_in_the_step_it_falls_due :: proc(t: ^testing.T) {
 	watch, closed := e2e_close_run(t, .Hook, true)
 
 	if closed {
-		// The first GOAWAY, queued from the hook between two steps, is
-		// unwritten until the next step; no step leaves one unwritten.
 		testing.expectf(t, watch.unwritten <= 1, "%d listener steps ended with a GOAWAY queued and not written", watch.unwritten)
 	}
 }
 
-// A shutdown the connection begins itself, when its peer holds nearly every
-// stream record (server_shutdown_progress), writes its first GOAWAY in the
-// step that began it. It used to wait for the next wake, and then went out
-// with the second at once, with no grace between them.
 @(test)
 e2e_server_writes_its_first_goaway_in_the_step_it_begins :: proc(t: ^testing.T) {
 	watch, closed := e2e_close_run(t, .Records, true)
@@ -678,11 +602,6 @@ e2e_server_writes_its_first_goaway_in_the_step_it_begins :: proc(t: ^testing.T) 
 	}
 }
 
-// A client that acknowledges nothing (its datagram with the second GOAWAY
-// lost, or it no longer reads) gets the close one PTO after that GOAWAY, not
-// with it: a client that sees the close with only the first GOAWAY cannot
-// tell which of its requests went unprocessed (RFC 9114 section 5.2). The
-// close used to follow the second GOAWAY in the same batch.
 @(test)
 e2e_server_closes_a_pto_after_an_unacknowledged_second_goaway :: proc(t: ^testing.T) {
 	watch, closed := e2e_close_run(t, .Hook, false)
@@ -694,9 +613,6 @@ e2e_server_closes_a_pto_after_an_unacknowledged_second_goaway :: proc(t: ^testin
 	}
 }
 
-// A draining pool's lane sends its CONNECTION_CLOSE in the pool_maintain call
-// that starts the close, as the server's connection does; it used to go out
-// only at the next call.
 @(test)
 e2e_client_sends_its_close_in_the_call_that_starts_it :: proc(t: ^testing.T) {
 	f := new(E2E)

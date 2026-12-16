@@ -1,8 +1,3 @@
-// One connection through upstream's Socket API against an external TLS 1.3
-// server that reverses each line it receives (openssl s_server -rev), with
-// h2 and http/1.1 offered.
-//
-//	socket <host> <port> <roots.pem> <server-name>
 package main
 
 import tls "shared:async/tls"

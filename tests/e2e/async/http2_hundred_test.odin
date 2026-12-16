@@ -1,19 +1,5 @@
 package async_e2e
 
-// One hundred HTTP/2 responses at once on one connection: the server's
-// default stream limit (H2_SERVER_DEFAULT_LIMITS.streams, advertised as
-// SETTINGS_MAX_CONCURRENT_STREAMS) against its 64-chunk send pool, so more
-// streams send than the pool holds chunks. A send simulation of this
-// (h2_send_pool_serves_more_streams_than_chunks) once stalled; the stall was
-// the simulation's, which never released the engine's events. These runs
-// show the server finishing every response to the library's client, over
-// TCP and TLS, and to curl.
-//
-// The client's requests are answered only once all of them are open at
-// once (/gather), so the client must hold 100 streams open: its engine
-// starts with 8 stream slots, and before it grew them for its own requests
-// (h2_driver_grow) it never had more than 8 open, whatever its stream limit.
-
 import "base:runtime"
 import "core:fmt"
 import "core:log"
@@ -29,16 +15,8 @@ H2H_BODY :: 256 << 10
 
 h2h_body: []u8
 
-// The server's response_timeout: zero, its default (H2_DEFAULT_RESPONSE_TIMEOUT,
-// 5 s), which resets a stream whose response has not moved for that long.
-// Under the address sanitizer the TLS run took 7 to 16 s on a loaded host,
-// long enough for a stream to sit past 5 s between writes; the bound is
-// scaled there, not the assertions. The output pass resumes at the stream
-// the send pool refused, so that wait is no longer the first 64 streams
-// sending their whole bodies before a later stream's first DATA frame.
 H2H_RESPONSE_TIMEOUT :: 4 * async.H2_DEFAULT_RESPONSE_TIMEOUT when .Address in ODIN_SANITIZER_FLAGS else 0
 
-// The /gather requests waiting for the rest (one connection task uses it).
 H2H_Gather :: struct {
 	waiting:  [H2H_STREAMS]async.Deferred_Producer,
 	arrived:  int,
@@ -47,8 +25,6 @@ H2H_Gather :: struct {
 
 h2h_gather: H2H_Gather
 
-// GET /size/N answers the first N octets of h2h_body; GET /gather answers
-// all of it once H2H_STREAMS /gather requests are open at once.
 h2h_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	path := async.request_path(r)
 	n := len(h2h_body)
@@ -68,7 +44,6 @@ h2h_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 			r.user = rawptr(uintptr(g.arrived))
 			return .Waiting
 		}
-		// The last one wakes the others.
 		g.complete = true
 		for &producer in g.waiting[:g.arrived] {
 			_ = async.deferred_producer_complete(&producer)
@@ -111,10 +86,6 @@ h2h_run :: proc(t: ^testing.T, tls: bool) {
 	jobs := make([]UC_Job, H2H_STREAMS, runtime.heap_allocator())
 	defer delete(jobs, runtime.heap_allocator())
 	h2h_gather = {}
-	// A hang guard, not a throughput bound: on a loaded host the 25 MiB over
-	// TLS took past 30 s, and jobs that were still receiving failed with
-	// .Deadline_Exceeded part way through. The test asserts every response
-	// arrives whole.
 	for &j in jobs {
 		j = {method = .GET, path = "/gather", timeout = 120 * time.Second}
 	}
@@ -149,9 +120,6 @@ h2_hundred_concurrent_responses :: proc(t: ^testing.T) {
 	h2h_run(t, true)
 }
 
-// curl multiplexes 100 GETs of 1 MiB over one prior-knowledge connection to
-// the facade. The test fails, never skips, without a curl that speaks
-// HTTP/2.
 @(test)
 h2_server_serves_a_hundred_curl_transfers :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 180 * time.Second)
@@ -163,9 +131,6 @@ h2_server_serves_a_hundred_curl_transfers :: proc(t: ^testing.T) {
 	r: async.Runtime
 	h2e_runtime(&r)
 	app: H2E_App
-	// 100 transfers of 1 MiB share the connection: on a loaded machine a
-	// stream can wait longer than the default response_timeout (5 s) for its
-	// writes, and is reset then.
 	h2e_app_start(&app, &r, {response_timeout = 60 * time.Second})
 	base := fmt.tprintf("http://127.0.0.1:%d", app.port)
 	command := make([dynamic]string, context.temp_allocator)
@@ -197,14 +162,6 @@ h2_server_serves_a_hundred_curl_transfers :: proc(t: ^testing.T) {
 	log.infof("connections %d, first: %v", app.conn_count, app.final[0])
 }
 
-// h2load -c1 -m100 against the unified server over cleartext HTTP/2: a client
-// that keeps 100 streams open on one connection, the server's advertised
-// SETTINGS_MAX_CONCURRENT_STREAMS, and opens the next as soon as one ends.
-// The server answered about 3% of them with REFUSED_STREAM once a few
-// thousand had run: a stream the server had ended kept its metadata slot
-// until the lifecycle released its lifetime, the lifecycle released one
-// stream per call, and once the closed streams filled the slots past the
-// advertised limit the engine refused a stream within it.
 H2H_SEQUENCE_STREAMS :: 20_000
 
 h2h_sequence_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
@@ -214,7 +171,6 @@ h2h_sequence_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response
 	return .Done
 }
 
-// One request (END_STREAM | END_HEADERS): GET /hello on stream id.
 h2h_sequence_request :: proc(out: ^[dynamic]u8, id: u32) {
 	block := "\x82\x86\x04\x06/hello\x01\x09localhost"
 	append(out, 0, 0, u8(len(block)), 1, 5, u8(id >> 24), u8(id >> 16), u8(id >> 8), u8(id))
@@ -239,8 +195,6 @@ h2_hundred_streams_in_sequence_are_never_refused :: proc(t: ^testing.T) {
 	_ = net.set_option(socket, .Receive_Timeout, 10 * time.Second)
 	out := make([dynamic]u8, runtime.heap_allocator())
 	defer delete(out)
-	// Preface; SETTINGS_INITIAL_WINDOW_SIZE 2^30-1; a connection WINDOW_UPDATE
-	// to the same size.
 	append(&out, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
 	append(&out, "\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x04\x3f\xff\xff\xff")
 	append(&out, "\x00\x00\x04\x08\x00\x00\x00\x00\x00\x3f\xfe\x00\x00")

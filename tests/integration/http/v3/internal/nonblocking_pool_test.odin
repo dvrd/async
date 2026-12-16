@@ -1,16 +1,10 @@
 package http3
 
-// The non-blocking pool (Pool_Config.nonblocking): exchanges begun and
-// stepped without waiting, a pushed upload with an unknown length, lane
-// holders, reuse_only that sends nothing when no live lane takes the request,
-// and the blocking entry points refused.
-
 import "core:net"
 import "core:testing"
 import "core:time"
 import "shared:async/tls"
 
-// Steps x until it is done, sleeping a millisecond whenever the lane is idle.
 nb_run :: proc(x: ^Pool_Exchange, budget: time.Duration = E2E_EXCHANGE_WAIT) -> (bool, Client_Error) {
 	until := time.time_add(time.now(), budget)
 	for time.diff(time.now(), until) > 0 {
@@ -59,7 +53,6 @@ nonblocking_pool_exchanges_without_waiting_and_reuses_its_lane :: proc(t: ^testi
 	holder := new(int)
 	defer free(holder)
 
-	// The blocking forms refuse a non-blocking pool.
 	result := new(Client_Result)
 	defer free(result)
 	e2e_exchange(f, pool, request, result = result)
@@ -96,7 +89,6 @@ nonblocking_pool_exchanges_without_waiting_and_reuses_its_lane :: proc(t: ^testi
 	wait, armed, _ = client_next_wait(c)
 	testing.expectf(t, armed && wait <= CLIENT_MAX_WAIT, "an adopted lane waits at most %v: %v", CLIENT_MAX_WAIT, wait)
 
-	// The next request reuses the lane without an address.
 	testing.expect(t, pool_lookup(pool, "synthetic.invalid", e2e_endpoint(f).port, request, roots), "the lane is found again")
 	handshakes := c.handshakes
 	begun = pool_exchange_begin(pool, &x, {port = e2e_endpoint(f).port}, "synthetic.invalid", request, roots, deadline, true, holder)
@@ -105,7 +97,6 @@ nonblocking_pool_exchanges_without_waiting_and_reuses_its_lane :: proc(t: ^testi
 	testing.expectf(t, finished && error == .None, "reused exchange: %v %v", finished, error)
 	testing.expect_value(t, c.handshakes, handshakes)
 
-	// Another holder does not get a held lane: it opens its own.
 	other := new(int)
 	defer free(other)
 	y: Pool_Exchange
@@ -125,7 +116,6 @@ Nb_Upload :: struct {
 	fields: [1]Field,
 }
 
-// Hands out the body in 700-octet pieces with a Pending between each.
 nb_upload_next :: proc(data: rawptr, dst: []u8) -> (int, Upload_Status) {
 	u := cast(^Nb_Upload)data
 	u.calls += 1
@@ -196,7 +186,6 @@ nonblocking_pool_pushes_an_upload_of_unknown_length :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.last_trailers, 1)
 	pool_exchange_end(&x)
 
-	// A known length the source does not meet fails the request alone.
 	short := Nb_Upload {
 		data = body[:100],
 	}
@@ -213,9 +202,6 @@ nonblocking_pool_pushes_an_upload_of_unknown_length :: proc(t: ^testing.T) {
 	pool_exchange_end(&x)
 }
 
-// A lane that died after it was found is not dialed again under reuse_only:
-// the request is .Capacity and nothing goes to the address it was given (here
-// 0.0.0.0, which the system delivers to this host).
 @(test)
 nonblocking_pool_reuse_only_sends_nothing_for_a_dead_lane :: proc(t: ^testing.T) {
 	sink, made := net.make_bound_udp_socket(net.IP4_Any, 0)
@@ -236,7 +222,6 @@ nonblocking_pool_reuse_only_sends_nothing_for_a_dead_lane :: proc(t: ^testing.T)
 		target    = "/",
 		authority = "sink.invalid",
 	}
-	// A lane as an exchange left it, then killed.
 	slot := &pool.slots[0]
 	slot.used = true
 	slot.port = port
@@ -252,8 +237,6 @@ nonblocking_pool_reuse_only_sends_nothing_for_a_dead_lane :: proc(t: ^testing.T)
 	begun := pool_exchange_begin(pool, &x, nothing, "sink.invalid", request, nil, deadline, true, nil)
 	testing.expect_value(t, begun, Client_Error.Capacity)
 	testing.expect(t, slot.client.dead && !slot.client.have_socket, "the lane was not restarted")
-	// A marker sent now reaches the sink behind anything the call sent: the
-	// first datagram the sink reads is the marker.
 	marker, marker_error := net.make_unbound_udp_socket(.IP4)
 	assert(marker_error == nil)
 	defer net.close(marker)
@@ -271,8 +254,6 @@ nonblocking_pool_reuse_only_sends_nothing_for_a_dead_lane :: proc(t: ^testing.T)
 	}
 	testing.expectf(t, received == nil && string(buffer[:first]) == "marker", "nothing reached %v before the marker: %v %q", nothing, received, string(buffer[:first]))
 
-	// Without reuse_only the same call dials that address: the sink sees the
-	// Initial, or (macOS) the system refuses to send to 0.0.0.0 at all.
 	begun = pool_exchange_begin(pool, &x, nothing, "sink.invalid", request, nil, deadline, false, nil)
 	if begun == .Network {
 		c := slot.client
@@ -293,8 +274,6 @@ nonblocking_pool_reuse_only_sends_nothing_for_a_dead_lane :: proc(t: ^testing.T)
 	pool_exchange_end(&x)
 }
 
-// A lane that failed before its handshake completed gives its socket back at
-// the next pool turn, not only when its slot is recycled.
 @(test)
 nonblocking_pool_closes_the_socket_of_a_lane_dead_before_adoption :: proc(t: ^testing.T) {
 	sink, made := net.make_bound_udp_socket(net.IP4_Loopback, 0)
@@ -329,9 +308,6 @@ nonblocking_pool_closes_the_socket_of_a_lane_dead_before_adoption :: proc(t: ^te
 	testing.expect(t, !lane.have_socket, "the dead lane's socket is closed")
 }
 
-// An exchange begun without a holder holds its lane until pool_exchange_end:
-// a lane that dies under it is not recycled for another origin, so the
-// exchange's client is never freed while it still points to it.
 @(test)
 nonblocking_pool_never_frees_a_lane_under_an_unended_exchange :: proc(t: ^testing.T) {
 	f := new(E2E)
@@ -391,8 +367,6 @@ nb_never_cancel :: proc(data: rawptr) -> bool {
 	return false
 }
 
-// pool_maintain drives no lane an exchange still runs on: the exchange keeps
-// its own deadline and cancel callback.
 @(test)
 nonblocking_pool_maintain_keeps_an_exchange_deadline_and_cancel :: proc(t: ^testing.T) {
 	f := new(E2E)

@@ -2,30 +2,14 @@ package async_compress
 
 import "base:runtime"
 
-/*
-	Copyright 2021 Jeroen van Rijn <nom@duclavier.com>.
-	Made available under Odin's license.
-
-	List of contributors:
-		Jeroen van Rijn: Initial implementation.
-*/
-
-// Bounded streaming encoder: fixed memory, no allocation, any partition of
-// the input. Each BROTLI_STREAM_BLOCK of input becomes one meta-block with its own
-// prefix codes, matched against the last BROTLI_STREAM_WINDOW bytes. For a better
-// ratio on data held in memory use `brotli_compress`.
-
 BROTLI_STREAM_WINDOW_BITS :: 16
 BROTLI_STREAM_WINDOW :: 1 << BROTLI_STREAM_WINDOW_BITS
 BROTLI_STREAM_BLOCK :: 1 << 14
 BROTLI_STREAM_HASH_BITS :: 13
-// Copies are at least four bytes; the trailing literals take one more command.
 BROTLI_STREAM_COMMANDS_MAX :: BROTLI_STREAM_BLOCK / 4 + 1
-// A coded block stays below 18 bits per input byte plus its prefix codes.
 BROTLI_STREAM_OUTPUT_MAX :: 3 * BROTLI_STREAM_BLOCK
 
 Brotli_Stream_Encoder :: struct {
-	// History followed by the block being filled.
 	data:        [BROTLI_STREAM_WINDOW + BROTLI_STREAM_BLOCK]u8,
 	head:        [1 << BROTLI_STREAM_HASH_BITS]u32,
 	commands:    [BROTLI_STREAM_COMMANDS_MAX]Command,
@@ -45,7 +29,6 @@ Brotli_Stream_Encoder :: struct {
 	overflow:    bool,
 }
 
-// Upper bound of the stream for `n` bytes of input.
 brotli_stream_bound :: proc(n: int) -> int {
 	if n < 0 {
 		return 0
@@ -54,7 +37,6 @@ brotli_stream_bound :: proc(n: int) -> int {
 	return n + 5 * (n / BROTLI_STREAM_BLOCK + 1) + 2
 }
 
-// Readies `e` for a new stream; `max_output` > 0 caps the stream size.
 brotli_stream_reset :: proc(e: ^Brotli_Stream_Encoder, max_output := 0) {
 	e.accumulator = 0
 	e.count = 0
@@ -74,7 +56,6 @@ brotli_stream_reset :: proc(e: ^Brotli_Stream_Encoder, max_output := 0) {
 	}
 }
 
-// A fixed-capacity dynamic array over `backing`; it must never grow.
 brotli_stream_buffer :: proc(backing: []$T, length: int) -> [dynamic]T {
 	return transmute([dynamic]T)runtime.Raw_Dynamic_Array{
 		raw_data(backing),
@@ -84,7 +65,6 @@ brotli_stream_buffer :: proc(backing: []$T, length: int) -> [dynamic]T {
 	}
 }
 
-// Drops the history that fell out of the window to make room for a block.
 brotli_stream_slide :: proc(e: ^Brotli_Stream_Encoder) {
 	shift := e.block_start - BROTLI_STREAM_WINDOW
 
@@ -101,7 +81,6 @@ brotli_stream_slide :: proc(e: ^Brotli_Stream_Encoder) {
 	}
 }
 
-// Greedy parse of the pending block into x.commands.
 brotli_stream_parse :: proc(
 	e: ^Brotli_Stream_Encoder,
 	x: ^Brotli_Encoder,
@@ -133,7 +112,6 @@ brotli_stream_parse :: proc(
 			continue
 		}
 
-		// Cannot fail: the command buffer holds the worst case.
 		_ = push_command(x, position, position - literal_start, length, distance, 0)
 
 		for covered := position + 1;
@@ -151,7 +129,6 @@ brotli_stream_parse :: proc(
 	}
 }
 
-// Codes the pending block into e.out, which must be empty.
 brotli_stream_emit :: proc(e: ^Brotli_Stream_Encoder) {
 	start := e.block_start
 	end := e.filled
@@ -167,7 +144,6 @@ brotli_stream_emit :: proc(e: ^Brotli_Stream_Encoder) {
 	w := &x.writer
 
 	if !e.opened {
-		// WBITS 16.
 		write_bits(w, 0, 1)
 		e.opened = true
 	}
@@ -175,7 +151,6 @@ brotli_stream_emit :: proc(e: ^Brotli_Stream_Encoder) {
 	if length > 0 {
 		ring := x.ring
 		brotli_stream_parse(e, &x, start, end)
-		// Cannot fail: the output buffer holds the worst case.
 		_ = write_plain_meta_block(&x, start, end, false, ring)
 		e.ring = x.ring
 	}
@@ -191,17 +166,12 @@ brotli_stream_account :: proc(e: ^Brotli_Stream_Encoder, out_len: int) {
 	e.out_len = out_len
 
 	if e.max_output > 0 && e.produced > e.max_output {
-		// The block that crossed the cap never goes out: the stream has
-		// failed, and nothing past max_output may reach the caller. Output
-		// is coded only into an empty buffer, so it holds that block alone.
 		e.overflow = true
 		e.out_len = 0
 		e.out_off = 0
 	}
 }
 
-// Takes bytes of `src` into the stream and returns how many; fewer than
-// len(src) means the output must be pulled first.
 brotli_stream_write :: proc(e: ^Brotli_Stream_Encoder, src: []u8) -> int {
 	if e.finished || e.overflow {
 		return 0
@@ -232,8 +202,6 @@ brotli_stream_write :: proc(e: ^Brotli_Stream_Encoder, src: []u8) -> int {
 	return consumed
 }
 
-// Ends the stream; false while pending output must be pulled first, or after
-// an overflow.
 brotli_stream_finish :: proc(e: ^Brotli_Stream_Encoder) -> bool {
 	if e.finished {
 		return true
@@ -245,7 +213,6 @@ brotli_stream_finish :: proc(e: ^Brotli_Stream_Encoder) -> bool {
 
 	brotli_stream_emit(e)
 
-	// An empty last meta-block.
 	w := Bit_Writer{ brotli_stream_buffer(e.out[:], e.out_len), e.accumulator, e.count, nil }
 	write_bits(&w, 3, 2)
 	flush_bits(&w)
@@ -257,7 +224,6 @@ brotli_stream_finish :: proc(e: ^Brotli_Stream_Encoder) -> bool {
 	return e.finished
 }
 
-// Moves pending output into `dst` and returns how many bytes.
 brotli_stream_pull :: proc(e: ^Brotli_Stream_Encoder, dst: []u8) -> int {
 	count := min(len(dst), e.out_len - e.out_off)
 
@@ -276,24 +242,18 @@ brotli_stream_pull :: proc(e: ^Brotli_Stream_Encoder, dst: []u8) -> int {
 	return count
 }
 
-// Bytes of output waiting for brotli_stream_pull.
 brotli_stream_pending :: proc(e: ^Brotli_Stream_Encoder) -> int {
 	return e.out_len - e.out_off
 }
 
-// The stream has been finished; its last output may still be pending.
 brotli_stream_finished :: proc(e: ^Brotli_Stream_Encoder) -> bool {
 	return e.finished
 }
 
-// The stream would have passed `max_output`. The encoder has failed: it takes
-// no more input, never finishes until brotli_stream_reset, and has dropped the
-// output that crossed the cap, so no more than `max_output` bytes are pulled.
 brotli_stream_overflow :: proc(e: ^Brotli_Stream_Encoder) -> bool {
 	return e.overflow
 }
 
-// Encodes all of `src` as a complete stream into `dst`.
 brotli_stream_encode_into :: proc(
 	e: ^Brotli_Stream_Encoder,
 	src,

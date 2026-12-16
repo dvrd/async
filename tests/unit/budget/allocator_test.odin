@@ -17,8 +17,6 @@ usage :: proc(scope: Scope) -> Snapshot {
 	return snapshot
 }
 
-// What the bindings charge beyond their allocations: a scope's used bytes are
-// its allocations' costs plus this.
 spare :: proc(bindings: ..Binding) -> u64 {
 	total: u64
 	for binding in bindings do total += stats(binding).spare_bytes
@@ -48,7 +46,6 @@ budget_denial_and_backing_failure_have_distinct_typed_errors_and_rollback :: pro
 	second, e2 := allocate(binding, 32, 64)
 	assert(e2 == nil)
 	assert(deallocate(binding, raw_data(second)) == nil)
-	// The freed cost stays charged as the binding's spare until it goes.
 	testing.expect_value(t, usage(root).used.bytes, cost)
 	testing.expect_value(t, spare(binding), cost)
 	refusals := stats(binding).rejected
@@ -161,14 +158,12 @@ owned_dynamic_body_outlives_binding_scope_owners_and_frees_real_heap :: proc(t: 
 	testing.expect(t, info.backing_bytes > u64(len(chunk.data)))
 	delete(body)
 	testing.expect_value(t, string(chunk.data[:4]), "body")
-	// Charged with the Binding's spare, at most one block more.
 	used := usage(info.scope).used.bytes
 	testing.expect(t, used >= info.backing_bytes)
 	testing.expect(t, used <= info.backing_bytes + DEFAULT_CHARGE_BLOCK)
 	testing.expect(t, track.current_memory_allocated > 0)
 	owned.destroy(&chunk)
 	owned.destroy(&chunk)
-	// State is truly freed now; nil-owner cleanup must not read alloc.data.
 	_, empty_info := allocation_info(managed, nil)
 	testing.expect(t, !empty_info)
 	_, empty_free := managed.procedure(managed.data, .Free, 0, 0, nil, 0)
@@ -470,7 +465,7 @@ concurrent_allocations_rebind_resize_and_reference_retirement_release_all_heap :
 		threads[i] = thread.create_and_start_with_poly_data(&state, worker)
 		assert(threads[i] != nil)
 	}
-	binding_release(&binding) // Only worker owners and allocation headers remain.
+	binding_release(&binding)
 	for _ in 0 ..< len(threads) do sync.post(&start)
 	for handle in threads {thread.join(handle); thread.destroy(handle)}
 	testing.expect_value(t, usage(root).used.bytes, u64(0))
@@ -603,7 +598,7 @@ reentrant_backend :: proc(
 		assert(stats(state.binding).metadata_bytes > 0)
 		snapshot, error := snapshot(state.scope)
 		assert(error == .None)
-		assert(snapshot.used.bytes > 0) // Lease covers callbacks through actual free.
+		assert(snapshot.used.bytes > 0)
 		if mode == .Free {
 			_, valid := allocation_info(allocator(state.binding), state.pointer)
 			assert(!valid)
@@ -651,7 +646,6 @@ reference_exhaustion_is_nonwrapping_and_preserves_existing_binding :: proc(t: ^t
 	binding, be := create(root)
 	assert(be == nil)
 	defer binding_release(&binding)
-	// Test-only private boundary injection avoids performing 2^63 real retains.
 	intrinsics.atomic_store(&binding._state.references, max(i64))
 	_, retained := retain(binding)
 	testing.expect_value(t, retained, Allocator_Error.Overflow)
@@ -709,24 +703,20 @@ admit_chunk_charges_only_storage_not_already_charged :: proc(t: ^testing.T) {
 	defer delete(storage, rt.heap_allocator())
 	heap := rt.heap_allocator()
 
-	// An unscoped caller charges nothing.
 	lease, previous, error, scope_error := admit_chunk({}, storage, heap, false, {})
 	testing.expect_value(t, error, Admission_Error.None)
 	testing.expect_value(t, scope_error, Scope_Error.None)
 	testing.expect(t, lease == {} && previous == {})
 
-	// Storage already charged within a covering scope is not charged again.
 	lease, previous, error, _ = admit_chunk(root, storage, heap, false, {allocator_scope = child})
 	testing.expect_value(t, error, Admission_Error.None)
 	testing.expect(t, lease == {} && previous == {})
 	testing.expect_value(t, usage(root).used, Usage{})
 
-	// A scope below the caller's does not cover it.
 	lease, previous, error, _ = admit_chunk(child, storage, heap, false, {allocator_scope = root})
 	testing.expect_value(t, error, Admission_Error.Invalid)
 	testing.expect(t, lease == {} && previous == {})
 
-	// At most one backing field may be set.
 	lease, _, error, _ = admit_chunk(
 		root,
 		storage,
@@ -737,7 +727,6 @@ admit_chunk_charges_only_storage_not_already_charged :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, Admission_Error.Invalid)
 	testing.expect(t, lease == {})
 
-	// A plain heap chunk is charged its whole storage length.
 	lease, previous, error, _ = admit_chunk(root, storage, heap, false, {})
 	testing.expect_value(t, error, Admission_Error.None)
 	testing.expect(t, previous == {})
@@ -759,7 +748,6 @@ admit_chunk_rejects_allocator_scope_for_managed_storage :: proc(t: ^testing.T) {
 	assert(de == nil)
 	before := usage(root).used
 
-	// Managed storage carries its own scope; claiming another one is invalid.
 	lease, previous, error, _ := admit_chunk(
 		root,
 		data,
@@ -792,11 +780,9 @@ allocate_pinned_keeps_the_binding_alive_across_a_release_of_the_callers_handle :
 	testing.expect_value(t, uintptr(raw_data(bytes)) % 16, uintptr(0))
 	testing.expect_value(t, usage(root).used.bytes, cost)
 
-	// A refusal names the scope error, not Out_Of_Memory.
 	_, refused := allocate_pinned(alloc, 64, 16)
 	testing.expect_value(t, refused, Scope_Error.Limit_Exceeded)
 
-	// The caller's handle goes first; the allocation still owns the Binding.
 	pin, pe := pin_allocator(alloc)
 	testing.expect_value(t, pe, nil)
 	testing.expect(t, pin == binding)
@@ -838,7 +824,6 @@ allocate_pinned_calls_plain_allocators_directly_and_checks_arguments :: proc(t: 
 	_, failed := allocate_pinned(mem.nil_allocator(), 8)
 	testing.expect_value(t, failed, mem.Allocator_Error.Out_Of_Memory)
 
-	// A grant that comes with an error is freed, not leaked.
 	_, reported := allocate_pinned(mem.Allocator{grant_with_error, &track}, 32)
 	testing.expect_value(t, reported, mem.Allocator_Error.Invalid_Argument)
 
@@ -848,7 +833,6 @@ allocate_pinned_calls_plain_allocators_directly_and_checks_arguments :: proc(t: 
 	testing.expect_value(t, len(track.bad_free_array), 0)
 }
 
-// Grants storage from the tracking allocator in data and reports an error with it.
 grant_with_error :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -892,8 +876,6 @@ metadata_allocator :: proc(
 	return state.backing.procedure(state.backing.data, mode, size, alignment, old_memory, old_size, location)
 }
 
-// A refusal moves the refusing thread's count alone; the Binding's count
-// moves for every thread that shares it. A backing failure is no refusal.
 @(test)
 thread_rejections_count_the_calling_threads_refusals :: proc(t: ^testing.T) {
 	root, se := create_root({bytes = 64})
@@ -935,7 +917,6 @@ thread_rejections_count_the_calling_threads_refusals :: proc(t: ^testing.T) {
 a_binding_charges_its_scope_in_blocks_and_refuses_at_the_exact_limit :: proc(t: ^testing.T) {
 	cost, valid := allocation_cost(100, mem.DEFAULT_ALIGNMENT)
 	assert(valid == nil)
-	// Room for exactly ten allocations, which is not a whole number of blocks.
 	limit := 10 * cost
 	root, re := create_root({bytes = limit})
 	assert(re == .None)
@@ -951,17 +932,14 @@ a_binding_charges_its_scope_in_blocks_and_refuses_at_the_exact_limit :: proc(t: 
 			break
 		}
 		append(&held, bytes)
-		// The scope sees whole blocks while they fit, then the exact cost.
 		used := usage(root).used.bytes
 		testing.expect_value(t, used, u64(len(held)) * cost + spare(binding))
 		testing.expect(t, spare(binding) < DEFAULT_CHARGE_BLOCK)
 	}
-	// The same allocation that a charge per allocation would refuse.
 	testing.expect_value(t, len(held), 10)
 	testing.expect_value(t, usage(root).used.bytes, limit)
 	testing.expect_value(t, usage(root).rejected, u64(1))
 	for bytes in held do assert(deallocate(binding, raw_data(bytes)) == nil)
-	// Spare is refunded past one block, the rest when the binding goes.
 	testing.expect_value(t, usage(root).used.bytes, spare(binding))
 	testing.expect_value(t, spare(binding), min(limit, DEFAULT_CHARGE_BLOCK))
 	binding_release(&binding)
@@ -985,7 +963,6 @@ small_allocations_take_one_charge_per_block :: proc(t: ^testing.T) {
 		held[i] = bytes
 		testing.expect_value(t, usage(root).used.bytes, u64(DEFAULT_CHARGE_BLOCK))
 	}
-	// One more takes the next block.
 	bytes, error := allocate(binding, 32)
 	assert(error == nil)
 	held[fit] = bytes
@@ -1005,7 +982,6 @@ other_bindings_spare_refuses_at_most_one_block_early :: proc(t: ^testing.T) {
 	assert(ie == nil)
 	busy, be := create(root)
 	assert(be == nil)
-	// idle took a block for one small allocation and keeps it as spare.
 	small, se := allocate(idle, 16)
 	assert(se == nil)
 	assert(deallocate(idle, raw_data(small)) == nil)
@@ -1021,7 +997,6 @@ other_bindings_spare_refuses_at_most_one_block_early :: proc(t: ^testing.T) {
 		total += cost
 	}
 	cost, _ := allocation_cost(200, mem.DEFAULT_ALIGNMENT)
-	// Refused once the next cost would pass the limit less idle's block.
 	testing.expect(t, total + cost > limit - DEFAULT_CHARGE_BLOCK)
 	testing.expect(t, total <= limit - DEFAULT_CHARGE_BLOCK)
 	for bytes in held do assert(deallocate(busy, raw_data(bytes)) == nil)
@@ -1045,7 +1020,6 @@ a_closed_scope_refuses_allocations_that_spare_would_cover :: proc(t: ^testing.T)
 	_, refused := allocate(binding, 16)
 	testing.expect_value(t, refused, Scope_Error.Closed)
 	testing.expect_value(t, stats(binding).last_rejection, Scope_Error.Closed)
-	// A free still gives back.
 	assert(deallocate(binding, raw_data(first)) == nil)
 }
 
@@ -1074,7 +1048,6 @@ rebinding_a_credited_allocation_moves_exactly_its_cost :: proc(t: ^testing.T) {
 	info, known := allocation_info(alloc, raw_data(bytes))
 	assert(known)
 	testing.expect(t, same_scope(info.scope, b))
-	// A destination that refuses leaves the charge where it was.
 	full, fe := create_child(root, {})
 	assert(fe == .None)
 	defer release_scope(&full)
@@ -1094,10 +1067,6 @@ rebinding_a_credited_allocation_moves_exactly_its_cost :: proc(t: ^testing.T) {
 	testing.expect_value(t, usage(a).used.bytes, u64(0))
 }
 
-// The refusal boundary of a block-charged Binding is the byte at which a
-// charge per allocation would refuse. Fills scopes with one-byte allocations,
-// then finds the largest allocation that still fits, for limits on and off
-// block boundaries; the counts are what exact per-allocation charging gives.
 @(test)
 a_binding_filled_byte_by_byte_refuses_at_the_per_allocation_offset :: proc(t: ^testing.T) {
 	one, _ := allocation_cost(1, 1)
@@ -1126,8 +1095,6 @@ a_binding_filled_byte_by_byte_refuses_at_the_per_allocation_offset :: proc(t: ^t
 			append(&held, bytes)
 		}
 		testing.expectf(t, u64(len(held)) == limit / one, "limit %v: %v of %v", limit, len(held), limit / one)
-		// Free one, leaving exactly one + remainder free in the exact model;
-		// the largest allocation that fits is that minus the overhead.
 		assert(deallocate(binding, raw_data(pop(&held))) == nil)
 		room := limit - u64(len(held)) * one
 		largest := 0
@@ -1149,9 +1116,6 @@ a_binding_filled_byte_by_byte_refuses_at_the_per_allocation_offset :: proc(t: ^t
 	}
 }
 
-// A header that names the Binding but was not written by it (forged, or the
-// bytes in front of an interior pointer) fails the check that free and
-// resize assert, so it cannot free storage it does not own.
 @(test)
 only_headers_the_binding_wrote_pass_its_check :: proc(t: ^testing.T) {
 	root, re := create_root({bytes = 1 << 20})
@@ -1175,7 +1139,6 @@ only_headers_the_binding_wrote_pass_its_check :: proc(t: ^testing.T) {
 	forged = real^
 	forged.check ~= 1
 	testing.expect(t, !header_valid(state, &forged, raw_data(bytes)))
-	// Another Binding's cookie does not validate this one's header.
 	other, oe := create(root)
 	assert(oe == nil)
 	defer binding_release(&other)
@@ -1183,8 +1146,6 @@ only_headers_the_binding_wrote_pass_its_check :: proc(t: ^testing.T) {
 	assert(deallocate(binding, raw_data(bytes)) == nil)
 }
 
-// Every field the free path trusts is under the seal: links, owner, storage,
-// sizes, cost and lease.
 @(test)
 the_header_seal_covers_every_field_free_trusts :: proc(t: ^testing.T) {
 	root, re := create_root({bytes = 1 << 20})
@@ -1220,8 +1181,6 @@ the_header_seal_covers_every_field_free_trusts :: proc(t: ^testing.T) {
 	assert(deallocate(binding, raw_data(first)) == nil)
 }
 
-// The key comes from the system's entropy source: a host that makes
-// context.random_generator deterministic does not make it predictable.
 @(test)
 the_header_key_does_not_come_from_the_context_generator :: proc(t: ^testing.T) {
 	root, re := create_root({bytes = 1 << 20})
@@ -1239,8 +1198,6 @@ the_header_key_does_not_come_from_the_context_generator :: proc(t: ^testing.T) {
 	testing.expect(t, keys[0] != keys[1])
 }
 
-// Bindings derive their keys from one process secret drawn once, without a
-// system call per Binding, and no two get the same key.
 @(test)
 bindings_derive_distinct_keys_from_one_secret_draw :: proc(t: ^testing.T) {
 	root, re := create_root({bytes = 1 << 20})
@@ -1260,8 +1217,6 @@ bindings_derive_distinct_keys_from_one_secret_draw :: proc(t: ^testing.T) {
 	}
 }
 
-// The key PRF is SipHash-2-4: the reference vector of its paper (key 00..0f,
-// message 00..0e), and the Binding keys built on it.
 @(test)
 the_binding_key_prf_is_siphash_2_4 :: proc(t: ^testing.T) {
 	key: [siphash.KEY_SIZE]u8
@@ -1269,7 +1224,6 @@ the_binding_key_prf_is_siphash_2_4 :: proc(t: ^testing.T) {
 	message: [15]u8
 	for &b, i in message do b = u8(i)
 	testing.expect_value(t, siphash.sum_bytes_2_4(message[:], key[:]), u64(0xa129ca6149be45e5))
-	// binding_prf feeds serial, address and half to it as 17 bytes.
 	bytes: [17]u8
 	bytes[0], bytes[8], bytes[16] = 7, 9, 1
 	testing.expect_value(t, binding_prf(key, 7, 9, 1), siphash.sum_bytes_2_4(bytes[:], key[:]))

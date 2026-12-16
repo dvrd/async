@@ -5,9 +5,6 @@ import "core:testing"
 import "core:time"
 import "shared:async/quic"
 
-// A batch reaches the peer as the datagrams it was built from, in order and
-// at their sizes, whether the kernel segments it (Linux) or each one is sent
-// by itself, with ECN marked or not.
 @(test)
 udp_batch_arrives_as_its_datagrams :: proc(t: ^testing.T) {
 	for ecn in ([]net.ECN_Codepoint{.Not_ECT, .ECT_0}) {
@@ -56,13 +53,8 @@ udp_batch_arrives_as_its_datagrams :: proc(t: ^testing.T) {
 	}
 }
 
-// A datagram above the floor that the socket refuses is larger than the path
-// now carries: it is lost, the connection falls back to the floor and goes
-// on. One at the floor that the socket refuses is a socket fault.
 @(test)
 udp_flush_takes_a_refused_large_datagram_as_too_large :: proc(t: ^testing.T) {
-	// A descriptor no process has open: the socket refuses every datagram,
-	// and no other test's socket can take its number.
 	socket := net.UDP_Socket(1 << 30)
 	transport := new(quic.Connection)
 	defer free(transport)
@@ -79,9 +71,6 @@ udp_flush_takes_a_refused_large_datagram_as_too_large :: proc(t: ^testing.T) {
 	testing.expect(t, !udp_submit(socket, &pending, packet[:quic.K_MIN_INITIAL_DATAGRAM], peer, .Not_ECT, transport))
 }
 
-// A path MTU probe after a batch the socket had no room for: the batch's
-// first datagram waits in the pending output, and the probe is dropped
-// without being counted as lost, rather than taken for a socket failure.
 @(test)
 batch_send_probe_drops_the_probe_behind_pending_output :: proc(t: ^testing.T) {
 	socket := net.UDP_Socket(1 << 30)
@@ -102,10 +91,6 @@ batch_send_probe_drops_the_probe_behind_pending_output :: proc(t: ^testing.T) {
 	testing.expect_value(t, transport.pmtu.lost, 0)
 }
 
-// A batch sent a datagram at a time sends each with its own flags, not those
-// of the last datagram the connection sealed: an ack-eliciting datagram
-// before an ACK-only one restarts the idle timer, and an ordinary datagram
-// after a probe is no probe, so a socket that refuses it fails.
 @(test)
 udp_batch_sends_each_datagram_with_its_own_flags :: proc(t: ^testing.T) {
 	receiver := batch_test_socket()

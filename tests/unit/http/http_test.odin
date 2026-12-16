@@ -68,8 +68,6 @@ response_header_forbidden_h2_h3_rejects_pseudo_headers :: proc(t: ^testing.T) {
 	}
 }
 
-// content-length is left to each adapter, and ordinary fields, including
-// names that merely start like a forbidden one, pass.
 @(test)
 response_header_forbidden_h2_h3_allows_other_fields :: proc(t: ^testing.T) {
 	for name in ([]string{"content-length", "content-type", "set-cookie", "tes", "trailer", "upgrade-insecure-requests", "x-connection", ""}) {
@@ -77,16 +75,12 @@ response_header_forbidden_h2_h3_allows_other_fields :: proc(t: ^testing.T) {
 	}
 }
 
-// RFC 9110 section 6.5.1: one list, shared by HTTP/1.1, HTTP/2 and HTTP/3
-// on both sides, of the fields that may not be trailers: framing, routing,
-// authentication and cookies, in any case. Fields meant for trailers pass.
 @(test)
 trailer_field_forbidden_lists_framing_routing_auth_and_cookies :: proc(t: ^testing.T) {
 	for name in ([]string {
 			"content-length", "Transfer-Encoding", "trailer", "TE", "connection", "content-encoding", "content-type",
 			"content-range", "Host", "location", "max-forwards", "cache-control", "Authorization",
 			"proxy-authorization", "www-authenticate", "proxy-authenticate", "cookie", "SET-COOKIE",
-			// Request modifiers and connection fields (RFC 9110 section 6.5.1).
 			"Expect", "range", "If-Match", "if-none-match", "if-modified-since", "If-Unmodified-Since", "if-range",
 			"keep-alive", "Proxy-Connection", "upgrade", "pragma",
 		}) {
@@ -139,8 +133,6 @@ single_byte_ranges_are_bounded_and_overflow_safe :: proc(t: ^testing.T) {
 	}
 }
 
-// ws and wss parse like http and https (RFC 6455 section 3): port 80 and 443,
-// secure for wss, any case, the scheme kept as written.
 @(test)
 url_parse_accepts_websocket_schemes :: proc(t: ^testing.T) {
 	url, error := url_parse("ws://h/p")
@@ -167,7 +159,6 @@ url_parse_accepts_websocket_schemes :: proc(t: ^testing.T) {
 	testing.expect_value(t, url.secure, true)
 }
 
-// Other schemes stay invalid, and http and https are unchanged.
 @(test)
 url_parse_refuses_other_schemes :: proc(t: ^testing.T) {
 	for src in ([]string{"wsx://h", "w://h", "ftp://h/", "://h", "h/p"}) {
@@ -180,8 +171,6 @@ url_parse_refuses_other_schemes :: proc(t: ^testing.T) {
 	testing.expect(t, error == nil && url.secure && url.port == 443)
 }
 
-// url_is_websocket tells a ws or wss URL, in any case, from an http or https
-// one: the clients refuse the first for a plain request.
 @(test)
 url_is_websocket_names_ws_and_wss :: proc(t: ^testing.T) {
 	for src in ([]string{"ws://h/", "wss://h/p", "WS://h", "WsS://h:8443/"}) {
@@ -195,10 +184,6 @@ url_is_websocket_names_ws_and_wss :: proc(t: ^testing.T) {
 	testing.expect(t, !url_is_websocket({}))
 }
 
-// url_parse refuses what would let a URL smuggle bytes into the request line
-// or Host (RFC 3986 sections 3.2 and 3.5, RFC 9110 section 4.2.4: no userinfo,
-// no fragment), a malformed percent escape, a port out of range or not decimal,
-// and an IPv6 address outside brackets.
 @(test)
 url_parse_refuses_malformed_urls :: proc(t: ^testing.T) {
 	for src in ([]string {
@@ -227,9 +212,6 @@ url_parse_refuses_malformed_urls :: proc(t: ^testing.T) {
 			"http://h:+80/",
 			"http://h:-1/",
 			"http://h:80:80/",
-			// An empty port and port 0 name no service. HTTP/1's Host field and
-			// absolute-form target are refused for them too: they share
-			// url_authority_parse.
 			"http://h:/",
 			"http://h:0/",
 			"http://h:00/",
@@ -258,9 +240,6 @@ url_parse_refuses_malformed_urls :: proc(t: ^testing.T) {
 	testing.expect(t, error == nil && url.port == 1)
 }
 
-// A HEAD response carries no body, and only HEAD is HEAD: methods are
-// case-sensitive (RFC 9110 section 9.1), so "head" and "Head" are other
-// methods whose responses keep theirs.
 @(test)
 response_body_allowed_keys_on_exact_head :: proc(t: ^testing.T) {
 	testing.expect(t, !response_body_allowed(200, "HEAD"))
@@ -269,8 +248,6 @@ response_body_allowed_keys_on_exact_head :: proc(t: ^testing.T) {
 	}
 }
 
-// Optional whitespace at either end is not part of a field value (RFC 9110
-// section 5.5); header_value_trim drops it and nothing else.
 @(test)
 header_value_trim_drops_sp_and_htab_at_either_end :: proc(t: ^testing.T) {
 	for item in ([]struct {
@@ -290,15 +267,12 @@ header_value_trim_drops_sp_and_htab_at_either_end :: proc(t: ^testing.T) {
 		trimmed := header_value_trim(item.value)
 		testing.expectf(t, trimmed == item.trimmed, "%q trimmed to %q", item.value, trimmed)
 		if len(trimmed) > 0 {
-			// A subslice of the value, not a copy.
 			offset := int(uintptr(raw_data(trimmed)) - uintptr(raw_data(item.value)))
 			testing.expect(t, offset >= 0 && offset + len(trimmed) <= len(item.value))
 		}
 	}
 }
 
-// IMF-fixdate (RFC 9110 section 5.6.7): the example of the RFC, a leap day,
-// the epoch and a date past 2038.
 @(test)
 date_format_writes_imf_fixdate :: proc(t: ^testing.T) {
 	Case :: struct {
@@ -319,9 +293,6 @@ date_format_writes_imf_fixdate :: proc(t: ^testing.T) {
 	testing.expect_value(t, date_format(short[:], time.unix(0, 0)), "")
 }
 
-// date_cached formats once per second: a later time in the same second gets
-// the cached text, one in another second (earlier too) its own, and the
-// epoch's second is no empty cache.
 @(test)
 date_cached_formats_once_per_second :: proc(t: ^testing.T) {
 	cache: Date_Cache
@@ -333,7 +304,6 @@ date_cached_formats_once_per_second :: proc(t: ^testing.T) {
 	)
 	got := date_cached(buffer[:], &cache, time.unix(784111777, 0))
 	testing.expect_value(t, got, "Sun, 06 Nov 1994 08:49:37 GMT")
-	// A cache formatted for this second is what the next call copies.
 	cache.text[0] = 'X'
 	got = date_cached(buffer[:], &cache, time.unix(784111777, 999_999_999))
 	testing.expect_value(t, got, "Xun, 06 Nov 1994 08:49:37 GMT")
@@ -345,8 +315,6 @@ date_cached_formats_once_per_second :: proc(t: ^testing.T) {
 	testing.expect_value(t, date_cached(short[:], &cache, time.unix(0, 0)), "")
 }
 
-// No content in a 1xx, 204 or 205 response (RFC 9110 sections 8.6 and
-// 15.3.6): a positive declared length is refused; zero and unknown pass.
 @(test)
 response_head_validate_refuses_content_where_none_may_go :: proc(t: ^testing.T) {
 	for status in ([]int{100, 103, 204, 205}) {
@@ -357,9 +325,6 @@ response_head_validate_refuses_content_where_none_may_go :: proc(t: ^testing.T) 
 	testing.expect_value(t, response_head_validate({status = 428, content_length = 5}), nil)
 }
 
-// A client URL's reg-name takes '_' and '~' in its labels (RFC 3986 section
-// 3.2.2), as Host does; a label that starts or ends with '-', an empty host
-// and an IPv6 zone ID stay refused.
 @(test)
 url_parse_takes_underscore_and_tilde_in_labels :: proc(t: ^testing.T) {
 	for src in ([]string{"http://_dmarc.example/", "http://my_host:8080/x", "https://a~b.example/"}) {
@@ -374,13 +339,6 @@ url_parse_takes_underscore_and_tilde_in_labels :: proc(t: ^testing.T) {
 	testing.expect(t, !url_hostname_valid("a!b"))
 }
 
-// response_head_validate is the guard every protocol's response goes
-// through: a field name that is not a token or a value with CR, LF, NUL or
-// another control byte is .Invalid_Header (on HTTP/1.1 the line would split
-// the response; RFC 9113 section 8.2.1 and RFC 9114 section 4.2 make it
-// malformed), and a field the adapter owns or that names the connection is
-// .Reserved_Header in any case (RFC 9113 section 8.2.2), Upgrade alone
-// admitted for the HTTP/1.1 adapter's 426.
 @(test)
 response_head_validate_refuses_invalid_and_reserved_fields :: proc(t: ^testing.T) {
 	for header in ([]Header {
@@ -437,8 +395,6 @@ response_head_validate_refuses_invalid_and_reserved_fields :: proc(t: ^testing.T
 	testing.expect_value(t, response_head_validate({status = 200, headers = valid, content_length = 0}), nil)
 }
 
-// D2-5: one permissive-ASCII rule for the request path and query on HTTP/1.1,
-// HTTP/2 and HTTP/3.
 @(test)
 request_target_valid_is_permissive_ascii :: proc(t: ^testing.T) {
 	for target in ([]string {
@@ -475,9 +431,6 @@ request_target_valid_is_permissive_ascii :: proc(t: ^testing.T) {
 	}
 }
 
-// A field name is tchar octets only, and a field value refuses controls but
-// HTAB and DEL: both judge octets, so a non-ASCII octet, valid UTF-8 or not,
-// is never a name's and always passes as a value's obs-text.
 @(test)
 header_name_and_value_judge_octets :: proc(t: ^testing.T) {
 	for c in 0 ..< 256 {
@@ -496,9 +449,6 @@ header_name_and_value_judge_octets :: proc(t: ^testing.T) {
 	testing.expect(t, !header_value_valid("caf\xc3\xa9\x00"))
 }
 
-// url_authority_parse reads octets: its port is decimal digits naming 1
-// through 65535, leading zeros allowed, and a host with a non-ASCII octet,
-// valid UTF-8 or not, is refused.
 @(test)
 url_authority_parse_judges_octets :: proc(t: ^testing.T) {
 	for sample in ([]struct {

@@ -29,7 +29,6 @@ h2_detached_stream_owners :: proc(t: ^testing.T) {
 	decoder: hpack.Decoder
 	assert(hpack.decoder_init(&decoder, limits, 4096, resources_allocator(&resources)) == nil)
 	assert(hpack.decoder_begin(&decoder, section) == nil)
-	// Busy sections cannot be destroyed underneath the active decoder.
 	testing.expect(t, headers_owner_destroy(&header) != nil)
 	wire := [3]u8{0x82, 0x86, 0x84}
 	result := hpack.decoder_feed(&decoder, wire[:], true, 128)
@@ -55,8 +54,6 @@ h2_detached_stream_owners :: proc(t: ^testing.T) {
 	_, refused := detached_pool_data_acquire(pool, &spare, lifetime)
 	testing.expect(t, refused != nil && raw_data(spare.storage) == pointer)
 	owned.destroy(&spare)
-	// Connection/base scope ownership may retire first; taken header/body
-	// owners keep the one stream lease and independent backing alive.
 	stream_lifetime_release(&lifetime)
 	resources_destroy(&resources)
 	detached_pool_release(&pool)
@@ -102,10 +99,6 @@ crossing_feed :: proc(c: ^Connection, capture: ^Test_Receive_Capture, wire: []u8
 	return at, last
 }
 
-// Resets recorded together share a barrier: one PING or SETTINGS queued
-// after their RST_STREAMs checkpoints them all, so a burst of resets neither
-// runs out of barrier slots (pending_pings + pending_settings) nor holds the
-// output back until acknowledgements free one.
 @(test)
 h2_resets_recorded_together_share_one_barrier :: proc(t: ^testing.T) {
 	c: Connection
@@ -152,12 +145,6 @@ h2_resets_recorded_together_share_one_barrier :: proc(t: ^testing.T) {
 	_ = connection_destroy(&c)
 }
 
-// Streams that both sides ended are all released by one lifecycle call with
-// the work for them: their lifetimes go to one disposal, so each can be
-// reaped at once. The lifecycle once stopped at the first stream it
-// released, one stream a call, and on a busy connection the closed streams
-// held the metadata slots until the engine refused streams within the
-// advertised limit.
 @(test)
 h2_lifecycle_releases_every_ended_stream_in_one_call :: proc(t: ^testing.T) {
 	c: Connection
@@ -173,15 +160,12 @@ h2_lifecycle_releases_every_ended_stream_in_one_call :: proc(t: ^testing.T) {
 		assert(e == nil)
 		handles[i] = h
 		test_send_output(t, &c, &tape)
-		// :status 200, END_STREAM | END_HEADERS.
 		test_receive_frame(&wire, 1, 5, h.stream_id, []u8{0x88})
 	}
 	capture: Test_Receive_Capture
 	fed := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
 	assert(fed.error == nil)
 	testing.expect_value(t, capture.header_ends, len(handles))
-	// The first calls return the streams' receive credit; the call that
-	// releases a lifetime releases them all.
 	released := 0
 	for _ in 0 ..< 8 {
 		result := connection_lifecycle(&c, 64)
@@ -202,12 +186,6 @@ h2_lifecycle_releases_every_ended_stream_in_one_call :: proc(t: ^testing.T) {
 	_ = connection_destroy(&c)
 }
 
-// Resets recorded one after another each need a checkpoint of their own, and
-// a peer that never reads acknowledges neither a PING nor a SETTINGS: once
-// every barrier slot is taken, no later reset can queue its checkpoint. Its
-// RST_STREAM is on the wire by then, so the hold that kept it ahead of live
-// output is released rather than kept for an acknowledgement that may never
-// come, and other streams' DATA still flushes. The checkpoint waits for a slot.
 @(test)
 h2_reset_without_a_barrier_slot_does_not_hold_the_output :: proc(t: ^testing.T) {
 	c: Connection
@@ -220,9 +198,6 @@ h2_reset_without_a_barrier_slot_does_not_hold_the_output :: proc(t: ^testing.T) 
 	live, lo := connection_open(&c, live_fields[:], false)
 	assert(lo == nil)
 	test_send_output(t, &c, &tape)
-	// One PING and two SETTINGS slots (crossing_config): the first three
-	// resets each take one, written before the next is recorded so that no
-	// barrier covers a later RST_STREAM; the fourth finds none.
 	for _ in 0 ..< 4 {
 		h, e := connection_open(&c, fields[:], true)
 		assert(e == nil)
@@ -266,10 +241,6 @@ h2_reset_without_a_barrier_slot_does_not_hold_the_output :: proc(t: ^testing.T) 
 	_ = connection_destroy(&c)
 }
 
-// An RST_STREAM from the peer that crosses a local reset is ignored. The local
-// reset here still waits for a barrier slot, which only the PING and SETTINGS
-// acknowledgements behind that RST_STREAM can free: completing the reset from
-// the frame itself would block the input for good.
 @(test)
 h2_crossing_reset_does_not_block_the_input :: proc(t: ^testing.T) {
 	c: Connection
@@ -285,8 +256,6 @@ h2_crossing_reset_does_not_block_the_input :: proc(t: ^testing.T) {
 		handles[i] = h
 		test_send_output(t, &c, &tape)
 	}
-	// One reset at a time: each RST_STREAM follows the barriers before it,
-	// so none of those covers it and each needs one of its own.
 	capture: Test_Receive_Capture
 	for h in handles {
 		assert(connection_reset(&c, h, .Cancel) == nil)
@@ -297,7 +266,6 @@ h2_crossing_reset_does_not_block_the_input :: proc(t: ^testing.T) {
 			_ = test_receive_events(&c, &capture)
 		}
 	}
-	// Collect barriers written.
 	pings: [8][8]u8
 	ping_n, settings_n, rst_n := 0, 0, 0
 	at := 0
@@ -342,8 +310,6 @@ h2_crossing_reset_does_not_block_the_input :: proc(t: ^testing.T) {
 	_ = connection_destroy(&c)
 }
 
-// A reset whose stream has a field block in flight waits for CONTINUATION.
-// Idle feeds in the meantime do not spend their work quota on it.
 @(test)
 h2_reset_awaiting_continuation_leaves_the_idle_feed_quiet :: proc(t: ^testing.T) {
 	c: Connection
@@ -357,7 +323,7 @@ h2_reset_awaiting_continuation_leaves_the_idle_feed_quiet :: proc(t: ^testing.T)
 	test_send_output(t, &c, &tape)
 	capture: Test_Receive_Capture
 	wire: Test_Receive_Wire
-	test_receive_frame(&wire, 1, 0, 1, []u8{0x88}) // HEADERS without END_HEADERS
+	test_receive_frame(&wire, 1, 0, 1, []u8{0x88})
 	_, _ = crossing_feed(&c, &capture, wire.bytes[:wire.n], 20)
 	assert(connection_reset(&c, h, .Cancel) == nil)
 	total: u32
@@ -376,7 +342,6 @@ h2_reset_awaiting_continuation_leaves_the_idle_feed_quiet :: proc(t: ^testing.T)
 	for status in statuses {
 		testing.expect_value(t, status, Status.Need_Input)
 	}
-	// finish the block and make sure the connection still works
 	wire = {}
 	test_receive_frame(&wire, 9, 4, 1, nil)
 	consumed, last := crossing_feed(&c, &capture, wire.bytes[:wire.n], 50)
@@ -384,9 +349,6 @@ h2_reset_awaiting_continuation_leaves_the_idle_feed_quiet :: proc(t: ^testing.T)
 	_ = connection_destroy(&c)
 }
 
-// The field block of a PUSH_PROMISE is in flight for its parent too: a reset
-// of the parent waits for CONTINUATION like a reset of the promised stream,
-// and is no reason for idle turns either.
 @(test)
 h2_reset_of_promise_parent_awaiting_continuation_leaves_the_idle_feed_quiet :: proc(t: ^testing.T) {
 	c: Connection
@@ -400,7 +362,7 @@ h2_reset_of_promise_parent_awaiting_continuation_leaves_the_idle_feed_quiet :: p
 	test_send_output(t, &c, &tape)
 	capture: Test_Receive_Capture
 	wire: Test_Receive_Wire
-	test_receive_frame(&wire, 5, 0, 1, []u8{0, 0, 0, 2, 0x82}) // PUSH_PROMISE without END_HEADERS
+	test_receive_frame(&wire, 5, 0, 1, []u8{0, 0, 0, 2, 0x82})
 	_, _ = crossing_feed(&c, &capture, wire.bytes[:wire.n], 20)
 	assert(connection_reset(&c, h, .Cancel) == nil)
 	total: u32
@@ -415,7 +377,6 @@ h2_reset_of_promise_parent_awaiting_continuation_leaves_the_idle_feed_quiet :: p
 			testing.expect(t, l.status != .Yield)
 		}
 	}
-	// One look at each of the two streams per call, never the whole quota.
 	testing.expect(t, total <= 16, "idle feed keeps burning work while waiting for CONTINUATION")
 	wire = {}
 	test_receive_frame(&wire, 9, 4, 1, []u8{0x87, 0x84, 0x01, 1, 'h'})
@@ -430,8 +391,6 @@ h2_reset_of_promise_parent_awaiting_continuation_leaves_the_idle_feed_quiet :: p
 	_ = connection_destroy(&c)
 }
 
-// A local reset still pending when the connection ends completes anyway: the
-// lifecycle keeps working and the Reset_Event is published.
 @(test)
 h2_pending_reset_completes_after_the_connection_ends :: proc(t: ^testing.T) {
 	c: Connection
@@ -492,7 +451,6 @@ h2_goaway_state :: proc(t: ^testing.T) {
 	assert(test_ping_ack(t, &c, old.opaque) == 1)
 	stats, _ = connection_shutdown_status(&c)
 	testing.expect_value(t, stats.phase, Shutdown_Phase.Final)
-	// Find and acknowledge the generated barrier AFTER actual initial GOAWAY.
 	at := 0
 	fresh: [8]u8
 	found := false
@@ -534,7 +492,6 @@ h2_goaway_state :: proc(t: ^testing.T) {
 	)
 	assert(connection_destroy(&c) == nil)
 
-	// GOAWAY yields one factual outcome per newly excluded live local stream.
 	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()) == nil)
 	test_send_start(t, &c, .Client)
 	test_local_ack(t, &c)
@@ -565,8 +522,6 @@ h2_goaway_state :: proc(t: ^testing.T) {
 	assert(connection_reap(&c, first) == nil && connection_destroy(&c) == nil)
 }
 
-// Without the barrier the shutdown sends one GOAWAY with the last stream
-// processed and no PING, and completes without any answer from the peer.
 @(test)
 h2_shutdown_without_barrier :: proc(t: ^testing.T) {
 	c: Connection
@@ -630,13 +585,6 @@ idle_feed_stops_after_quiescent_shutdown_scan :: proc(t: ^testing.T) {
 	testing.expect_value(t, after, before)
 }
 
-// What a connection holds while it waits (plan 084): a stream's send queue
-// starts with a ring of two slots, grows as it fills and goes back to two when
-// the stream record is reaped; a ring that cannot grow is a full queue, never
-// a failed stream. A header section takes its storage the first time its pool
-// slot is used.
-
-// A tracking allocator that refuses every allocation while refuse is set.
 Ring_Budget :: struct {
 	track:  mem.Tracking_Allocator,
 	refuse: bool,
@@ -675,14 +623,12 @@ h2_owned_queue_grows_on_demand :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(q._slots), OWNED_QUEUE_FIRST_SLOTS)
 	first := b.track.current_memory_allocated
 
-	// Rings of 2, then 4, then the capacity, 5; a sixth buffer is over it.
 	lengths := [5]int{2, 2, 2, 4, 4}
 	for i in 0 ..< 5 {
 		chunk := owned_test_chunk(u8(i))
 		testing.expect_value(t, owned_queue_submit(&q, &chunk), nil)
 		testing.expect_value(t, len(q._slots), lengths[i])
 		if i == 1 {
-			// Take one, so the ring wraps before it grows.
 			buffer, ok := owned_queue_take(&q)
 			testing.expect(t, ok && buffer.chunk.data[0] == 0)
 			owned_buffer_destroy(&buffer)
@@ -695,8 +641,6 @@ h2_owned_queue_grows_on_demand :: proc(t: ^testing.T) {
 	testing.expect_value(t, owned_queue_submit(&q, &extra), HTTP2_Error.Limit_Exceeded)
 	owned.destroy(&extra)
 
-	// The order survived each move to a longer ring; a queue that holds a
-	// buffer keeps its ring.
 	testing.expect(t, !owned_queue_trim(&q))
 	for want in 1 ..< 6 {
 		buffer, ok := owned_queue_take(&q)
@@ -712,10 +656,6 @@ h2_owned_queue_grows_on_demand :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(b.track.bad_free_array), 0)
 }
 
-// The allocator refuses the ring's growth: the submit is a full queue
-// (.Limit_Exceeded) that leaves the chunk, the queue and the memory as they
-// were, and once a buffer left the same chunk goes in; with memory again the
-// ring grows. No buffer is lost on the way.
 @(test)
 h2_owned_queue_refused_growth_is_a_full_queue :: proc(t: ^testing.T) {
 	b: Ring_Budget
@@ -736,13 +676,11 @@ h2_owned_queue_refused_growth_is_a_full_queue :: proc(t: ^testing.T) {
 	testing.expect(t, raw_data(chunk.storage) == storage && q._count == 2 && len(q._slots) == 2, "nothing moved")
 	testing.expect_value(t, b.track.current_memory_allocated, held)
 
-	// A buffer leaves (the frame went out): the chunk fits the ring it has.
 	buffer, ok := owned_queue_take(&q)
 	testing.expect(t, ok && buffer.chunk.data[0] == 0)
 	owned_buffer_destroy(&buffer)
 	testing.expect_value(t, owned_queue_submit(&q, &chunk), nil)
 
-	// Memory again: the ring grows.
 	b.refuse = false
 	more := owned_test_chunk(3)
 	testing.expect_value(t, owned_queue_submit(&q, &more), nil)
@@ -753,7 +691,6 @@ h2_owned_queue_refused_growth_is_a_full_queue :: proc(t: ^testing.T) {
 		owned_buffer_destroy(&taken)
 	}
 
-	// A trim the allocator refuses keeps the longer ring.
 	b.refuse = true
 	testing.expect(t, !owned_queue_trim(&q))
 	testing.expect_value(t, len(q._slots), 4)
@@ -764,8 +701,6 @@ h2_owned_queue_refused_growth_is_a_full_queue :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(b.track.bad_free_array), 0)
 }
 
-// A first ring the allocator refuses fails the queue's construction, as the
-// whole ring's did: the stream record that would hold it is not made.
 @(test)
 h2_owned_queue_refused_first_ring_fails_the_init :: proc(t: ^testing.T) {
 	b: Ring_Budget
@@ -804,7 +739,6 @@ h2_header_sections_take_storage_on_first_use :: proc(t: ^testing.T) {
 	testing.expectf(t, one - created >= 4096, "the first section took its storage: %d", one - created)
 	testing.expect_value(t, headers_owner_destroy(&first), nil)
 
-	// Released and acquired again: the same storage, nothing new.
 	again, _, reacquired := detached_pool_headers_acquire(pool)
 	testing.expect_value(t, reacquired, nil)
 	testing.expect_value(t, track.current_memory_allocated, one)
@@ -815,7 +749,6 @@ h2_header_sections_take_storage_on_first_use :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(track.bad_free_array), 0)
 }
 
-// HTTP/2 admits body chunks with the same rule as exchange (budget.admit_chunk).
 @(test)
 h2_admit_accepts_storage_charged_within_covering_scope :: proc(t: ^testing.T) {
 	root, re := budget.create_root({bytes = 100000})
@@ -828,7 +761,6 @@ h2_admit_accepts_storage_charged_within_covering_scope :: proc(t: ^testing.T) {
 	assert(error == nil)
 	defer owned.destroy(&chunk)
 	before, _ := budget.snapshot(root)
-	// No release callback, yet already charged within child, which covers root.
 	lease, previous, admitted := owned_chunk_admit(root, &chunk, {allocator_scope = child})
 	testing.expect_value(t, admitted, nil)
 	testing.expect(t, lease == {} && previous == {})
@@ -844,11 +776,9 @@ h2_admit_accepts_backing_mode_when_nothing_is_charged :: proc(t: ^testing.T) {
 	chunk, error := owned.allocate(64, rt.heap_allocator())
 	assert(error == nil)
 	defer owned.destroy(&chunk)
-	// An unscoped owner charges nothing, so the backing mode is not examined.
 	lease, previous, admitted := owned_chunk_admit({}, &chunk, {release_frees_storage = true})
 	testing.expect_value(t, admitted, nil)
 	testing.expect(t, lease == {} && previous == {})
-	// Neither does an empty chunk under a scope.
 	empty := owned.Chunk {
 		allocator = rt.heap_allocator(),
 	}
@@ -873,7 +803,6 @@ h2_admit_rejects_allocator_scope_for_managed_storage :: proc(t: ^testing.T) {
 	assert(ce == nil)
 	defer owned.destroy(&chunk)
 	before, _ := budget.snapshot(root)
-	// A managed allocation carries its own scope and cannot claim another.
 	lease, previous, admitted := owned_chunk_admit(root, &chunk, {allocator_scope = root})
 	testing.expect_value(t, admitted, HTTP2_Error.Invalid_Input)
 	testing.expect(t, lease == {} && previous == {})
@@ -952,8 +881,6 @@ h2_retirement_witness :: proc(t: ^testing.T) {
 	view, _ = budget.snapshot(root)
 	testing.expect_value(t, view.used, budget.Usage{})
 	budget.release_scope(&root)
-	// The physical cell-free callback can dispose the runtime's witness owner.
-	// Its separate cell ref keeps the witness safe until lease refund is complete.
 	callback_root, cre := budget.create_root({bytes = 1_000_000, streams = 1}, a)
 	assert(cre == .None)
 	d := Support_Disposal {
@@ -1011,7 +938,6 @@ h2_reserved_activation :: proc(t: ^testing.T) {
 	stream_retirement_release(&witness)
 	view, _ = budget.snapshot(root)
 	testing.expect_value(t, view.used, budget.Usage{})
-	// Closed-scope rejection cannot activate or leak the still-reserved cell.
 	assert(resources_init(&resources, root, a) == nil)
 	closed, closed_witness, ce := stream_lifetime_create_tracked(&resources, false)
 	assert(ce == nil)
@@ -1029,8 +955,6 @@ h2_reserved_activation :: proc(t: ^testing.T) {
 	view, _ = budget.snapshot(root)
 	testing.expect_value(t, view.used, budget.Usage{})
 	budget.release_scope(&root)
-	// A binding charged only to an ancestor cannot satisfy child admission.
-	// Reject that configuration before any reserved owner can be published.
 	parent, pre := budget.create_root({bytes = 1_000_000, streams = 1}, a)
 	assert(pre == .None)
 	child, ch := budget.create_child(parent, {bytes = 1_000_000, streams = 1})
@@ -1049,7 +973,6 @@ h2_reserved_activation :: proc(t: ^testing.T) {
 	testing.expect_value(t, parent_view.used, budget.Usage{})
 	budget.release_scope(&child)
 	budget.release_scope(&parent)
-	// Scope{} still has a real activation state despite its zero lease.
 	assert(resources_init(&resources, {}, a) == nil)
 	unscoped, unscoped_witness, ue := stream_lifetime_create_tracked(&resources, false)
 	assert(ue == nil)
@@ -1099,8 +1022,6 @@ h2_prepared_activation :: proc(t: ^testing.T) {
 	stream_lifetime_release(&cell)
 	testing.expect(t, stream_retirement_retired(witness))
 	stream_retirement_release(&witness)
-	// Cancellation owns its temporary cell through physical disposal even if the
-	// runtime base and Resources are already gone.
 	cancelled, cancelled_witness, cc := stream_lifetime_create_tracked(&resources, false)
 	assert(cc == nil)
 	guard, ge := stream_lifetime_activation_prepare(cancelled)
@@ -1224,7 +1145,6 @@ h2_lifecycle :: proc(t: ^testing.T) {
 	next, reopened := connection_open(&c, fields[:], true)
 	assert(reopened == nil && next.stream_id == 3 && next != handle)
 	test_send_output(t, &c, &tape)
-	// A cap-one event queue publishes Reset and the factual REFUSED outcome once.
 	refusal: Test_Receive_Wire
 	test_receive_frame(&refusal, 3, 0, next.stream_id, []u8{0, 0, 0, 7})
 	second: Test_Receive_Capture
@@ -1233,8 +1153,6 @@ h2_lifecycle :: proc(t: ^testing.T) {
 	test_lifecycle_pump(t, &c, &second)
 	testing.expect(t, second.resets == 1 && second.not_processed == 1)
 	assert(connection_reap(&c, next) == nil)
-	// Full event capacity must not pin the wire hold after RST and its later
-	// barrier can be queued. This exercises command and fact stages separately.
 	last, lo := connection_open(&c, fields[:], true)
 	assert(lo == nil)
 	test_send_output(t, &c, &tape)
@@ -1257,8 +1175,6 @@ h2_lifecycle :: proc(t: ^testing.T) {
 	event, borrowed := connection_poll(&c)
 	assert(borrowed)
 	assert(connection_event_release(&c, event.token) == nil)
-	// Abort preserves an outstanding output borrow, then can retire transport
-	// backing after release without needing any peer acknowledgment.
 	_, settings := connection_submit_settings(&c, nil)
 	assert(settings == nil)
 	output, has_output := connection_output_front(&c)
@@ -1292,8 +1208,6 @@ h2_lifecycle :: proc(t: ^testing.T) {
 	mem.tracking_allocator_destroy(&track)
 }
 
-// A connection aborted while the application still holds body data it has
-// not consumed releases that data's receipt without touching the credit list.
 @(test)
 h2_abort_with_unconsumed_data :: proc(t: ^testing.T) {
 	c: Connection
@@ -1321,9 +1235,6 @@ h2_abort_with_unconsumed_data :: proc(t: ^testing.T) {
 	testing.expect_value(t, connection_destroy(&c), nil)
 }
 
-// Trailers whose publish waited for room in the event queue are dropped when
-// the application resets the stream in the meantime: no Headers or Stream_End
-// event follows the stream's Reset_Event.
 @(test)
 h2_no_message_event_follows_a_reset :: proc(t: ^testing.T) {
 	c: Connection
@@ -1448,7 +1359,6 @@ h2_owned_chunk_contract :: proc(t: ^testing.T) {
 	owned_buffer_destroy(&buffer)
 	view, _ = budget.snapshot(root)
 	testing.expect_value(t, view.used, budget.Usage{})
-	// Explicit zero capacity is a real bound, not a default substitution.
 	testing.expect_value(t, owned_queue_init(&q, 0, 0, root, rt.heap_allocator()), nil)
 	empty, ee := owned.allocate(0, rt.heap_allocator())
 	assert(ee == nil)
@@ -1610,8 +1520,6 @@ h2_owned_rejection_preserves_provenance :: proc(t: ^testing.T) {
 	info, valid := budget.allocation_info(allocator, pointer)
 	testing.expect(t, valid && budget.same_scope(info.scope, a))
 	owned_queue_destroy(&q)
-	// An interior storage view cannot masquerade as an independently charged
-	// whole allocation, even if the visible data lies inside the original grant.
 	assert(owned_queue_init(&q, 2, 1000, root, rt.heap_allocator()) == nil)
 	whole := chunk.storage
 	chunk.storage = whole[1:]
@@ -1730,8 +1638,6 @@ owned_queue_release :: proc(queue: ^Owned_Queue) -> bool {
 	return ok
 }
 
-// Close prevents new submissions; queued buffers remain owned until consumed or
-// destroy. This avoids unbounded callback loops and preserves pending I/O leases.
 owned_queue_close :: proc(queue: ^Owned_Queue) {
 	if queue != nil && queue._self == queue {
 		queue._closed = true
@@ -1833,13 +1739,10 @@ test_receive_events :: proc(c: ^Connection, capture: ^Test_Receive_Capture) -> b
 	return progress
 }
 
-// Minimal reproductions of "checkpoint ACK written before a recorded reset's
-// RST_STREAM". Each fails on a tree without lifecycle_resets_before_ack.
-
 Reset_Order_Pair :: struct {
 	c:      [2]Connection,
-	wire:   [2][dynamic]u8, // everything side k has written
-	fed:    [2]int, // how much of the peer's wire side k has consumed
+	wire:   [2][dynamic]u8,
+	fed:    [2]int,
 	stream: [2]Stream_Handle,
 }
 
@@ -1893,8 +1796,6 @@ reset_order_settle :: proc(p: ^Reset_Order_Pair) {
 	}
 }
 
-// Index of the first frame of the given type (and stream, and ACK flag) that
-// side k wrote at or after byte `from`; -1 when there is none.
 reset_order_find :: proc(p: ^Reset_Order_Pair, k: int, from: int, kind: u8, stream: u32, ack: bool) -> int {
 	at := from
 	index := 0
@@ -1945,7 +1846,6 @@ reset_order_finish :: proc(p: ^Reset_Order_Pair) {
 	}
 }
 
-// connection_reset, then the peer's PING arrives before any lifecycle turn.
 @(test)
 h2_pending_reset_is_written_before_a_ping_acknowledgement :: proc(t: ^testing.T) {
 	p := new(Reset_Order_Pair, rt.heap_allocator())
@@ -1965,7 +1865,6 @@ h2_pending_reset_is_written_before_a_ping_acknowledgement :: proc(t: ^testing.T)
 	reset_order_finish(p)
 }
 
-// The same with a SETTINGS frame: its ACK is the checkpoint.
 @(test)
 h2_pending_reset_is_written_before_a_settings_acknowledgement :: proc(t: ^testing.T) {
 	p := new(Reset_Order_Pair, rt.heap_allocator())
@@ -1986,15 +1885,12 @@ h2_pending_reset_is_written_before_a_settings_acknowledgement :: proc(t: ^testin
 	reset_order_finish(p)
 }
 
-// One control slot, already occupied: the feed reports Control back-pressure
-// until the transport takes a frame, and neither the reset nor the ACK is lost.
 @(test)
 h2_reset_before_acknowledgement_progresses_with_a_full_queue :: proc(t: ^testing.T) {
 	p := new(Reset_Order_Pair, rt.heap_allocator())
 	defer free(p, rt.heap_allocator())
 	reset_order_start(p, 1)
 	from := len(p.wire[1])
-	// Occupy the server's only slot with its own PING, then reset.
 	_, own := connection_submit_ping(&p.c[1])
 	assert(own == nil)
 	assert(connection_reset(&p.c[1], p.stream[1], .Cancel) == nil)
@@ -2005,7 +1901,6 @@ h2_reset_before_acknowledgement_progresses_with_a_full_queue :: proc(t: ^testing
 	blocked := reset_order_feed(p, 1)
 	testing.expect_value(t, blocked.status, Status.Backpressure)
 	testing.expect_value(t, blocked.reason, Backpressure_Reason.Control)
-	// Feed and take one frame at a time: three frames must come out.
 	turns := 0
 	for ; turns < 16 && p.fed[1] < target; turns += 1 {
 		reset_order_take(p, 1, 1)
@@ -2057,8 +1952,6 @@ h2_connection_fail_sends_goaway_with_the_code :: proc(t: ^testing.T) {
 	testing.expect_value(t, connection_unproductive_refill(&invalid, 1), HTTP2_Error.Invalid_State)
 }
 
-// Turns of the lifecycle, the flush and the output, with no acknowledgement
-// from the peer; the frames written go to capture.
 test_lifecycle_unacknowledged :: proc(t: ^testing.T, c: ^Connection, capture: ^Test_Receive_Capture) {
 	for _ in 0 ..< 256 {
 		result := connection_lifecycle(c, 1)
@@ -2074,7 +1967,6 @@ test_lifecycle_unacknowledged :: proc(t: ^testing.T, c: ^Connection, capture: ^T
 	}
 }
 
-// Frames of one type in capture's output; stream any when 0.
 test_lifecycle_frames :: proc(capture: ^Test_Receive_Capture, kind: u8, stream: u32 = 0) -> int {
 	count, at := 0, 0
 
@@ -2093,14 +1985,6 @@ test_lifecycle_frames :: proc(capture: ^Test_Receive_Capture, kind: u8, stream: 
 	return count
 }
 
-// Streams that both sides end (END_STREAM) need no checkpoint: a peer may
-// still send WINDOW_UPDATE or RST_STREAM on them, which is ignored at any
-// time, and anything else is a fault at any time. So completing many of them
-// queues no PING or SETTINGS barrier, holds no output back, and they are
-// reaped at once, whether or not the peer answers, and while an upload keeps
-// flow-control credit due. Each completion used to take a hold and queue a
-// barrier: past pending_pings + pending_settings unanswered barriers the hold
-// stayed and every DATA frame waited for the peer's acknowledgements.
 @(test)
 h2_completed_streams_queue_no_barrier :: proc(t: ^testing.T) {
 	COMPLETED :: 12
@@ -2122,8 +2006,6 @@ h2_completed_streams_queue_no_barrier :: proc(t: ^testing.T) {
 	upload_n := test_receive_request(upload_block[:], '9')
 	response := [1]hpack.Field{{":status", "204", false}}
 
-	// An upload stays open, its octets read (the capture reads them), so
-	// credit is due throughout.
 	upload := u32(1)
 	opening: Test_Receive_Wire
 	test_receive_frame(&opening, 1, FLAG_END_HEADERS, upload, upload_block[:upload_n])
@@ -2152,7 +2034,6 @@ h2_completed_streams_queue_no_barrier :: proc(t: ^testing.T) {
 	testing.expect_value(t, test_lifecycle_frames(&capture, 6), 0)
 	testing.expect_value(t, c._state._output._submission._mandatory_holds, 0)
 
-	// The next response's DATA goes out without any acknowledgement.
 	last := u32(3 + 2 * COMPLETED)
 	request: Test_Receive_Wire
 	test_receive_frame(&request, 1, FLAG_END_HEADERS | FLAG_END_STREAM, last, block[:n])
@@ -2174,13 +2055,6 @@ h2_completed_streams_queue_no_barrier :: proc(t: ^testing.T) {
 	assert(connection_destroy(&c) == nil)
 }
 
-// RFC 9113 section 8.1: RST_STREAM(NO_ERROR) after the peer's END_STREAM
-// stops the other direction only; the complete message it sent stays until
-// the application reads it. A reset with any other code after END_STREAM
-// (a CANCEL from a peer that stops the other direction once it is done)
-// cannot take back a message that arrived whole either, so it is kept the
-// same way, as Go's transport keeps it. The same reset before END_STREAM
-// cuts a message short, and its unread octets go.
 @(test)
 h2_reset_no_error_after_end_stream_keeps_the_unread_message :: proc(t: ^testing.T) {
 	for code in ([2]Error_Code{.No_Error, .Cancel}) {
@@ -2196,8 +2070,6 @@ h2_reset_no_error_after_end_stream_keeps_the_unread_message :: proc(t: ^testing.
 			capture := Test_Receive_Capture {
 				hold_data = true,
 			}
-			// A kept message holds the stream open until it is read, so the
-			// feed may wait on the application.
 			received := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n], pressure = true)
 			assert(received.error == nil && received.consumed == wire.n)
 			testing.expect_value(t, capture.resets, 1)
@@ -2222,10 +2094,6 @@ h2_reset_no_error_after_end_stream_keeps_the_unread_message :: proc(t: ^testing.
 	}
 }
 
-// A connection error after this side's graceful GOAWAY still sends a GOAWAY
-// with the error's code (RFC 9113 sections 5.4.1 and 6.8: GOAWAY may be sent
-// again when circumstances change), with a last stream identifier no higher
-// than the first one's.
 @(test)
 h2_connection_error_after_a_graceful_goaway_sends_a_second_goaway :: proc(t: ^testing.T) {
 	c: Connection
@@ -2246,7 +2114,6 @@ h2_connection_error_after_a_graceful_goaway_sends_a_second_goaway :: proc(t: ^te
 	testing.expect_value(t, code, int(Error_Code.No_Error))
 	testing.expect_value(t, first, u32(1))
 
-	// A PING on a stream is a connection error of type PROTOCOL_ERROR.
 	bad: Test_Receive_Wire
 	test_receive_frame(&bad, 6, 0, 1, []u8{1, 2, 3, 4, 5, 6, 7, 8})
 	failed: Test_Receive_Capture
@@ -2258,10 +2125,6 @@ h2_connection_error_after_a_graceful_goaway_sends_a_second_goaway :: proc(t: ^te
 	testing.expectf(t, last <= first, "second GOAWAY names %d after %d", last, first)
 }
 
-// connection_terminal_code: not ended before the connection fails, then the
-// code of the GOAWAY this side queued for it, whether or not the
-// Terminal_Event was polled; a local close (connection_fail with NO_ERROR)
-// queued NO_ERROR.
 @(test)
 h2_connection_terminal_code_is_the_code_of_its_goaway :: proc(t: ^testing.T) {
 	for code in ([]Error_Code{.Enhance_Your_Calm, .Protocol_Error, .No_Error}) {
@@ -2284,9 +2147,6 @@ h2_connection_terminal_code_is_the_code_of_its_goaway :: proc(t: ^testing.T) {
 	testing.expect(t, !ended, "an invalid connection")
 }
 
-// A call on the connection ends with lifecycle_disposal_finish: with nothing
-// deferred it only ends the call; what was deferred (a body chunk here) is
-// released once the connection is no longer busy, and leaves none behind.
 @(test)
 h2_lifecycle_disposal_finish_releases_what_the_call_deferred :: proc(t: ^testing.T) {
 	c: Connection
@@ -2310,9 +2170,6 @@ h2_lifecycle_disposal_finish_releases_what_the_call_deferred :: proc(t: ^testing
 	testing.expect(t, !lifecycle_disposal_pending(s), "the chunk was released")
 }
 
-// send_pool_held reads, without the pool's mutex, the chunks and bytes
-// send_pool_stats reads under it: a chunk submitted counts in both, and a
-// chunk written and given back leaves both.
 @(test)
 h2_send_pool_held_follows_the_pool :: proc(t: ^testing.T) {
 	c: Connection
@@ -2338,9 +2195,6 @@ h2_send_pool_held_follows_the_pool :: proc(t: ^testing.T) {
 	assert(connection_destroy(&c) == nil)
 }
 
-// The lifecycle's sweep walks the closed streams only: with more open
-// streams than one call's work, none of them closed, it takes no work and
-// asks for no other turn; once one closes, it is the one stream walked.
 @(test)
 h2_lifecycle_sweep_walks_only_closed_streams :: proc(t: ^testing.T) {
 	OPEN :: 40
@@ -2376,10 +2230,6 @@ h2_lifecycle_sweep_walks_only_closed_streams :: proc(t: ^testing.T) {
 	testing.expect(t, life.work_used >= 1 && life.work_used < 32, "the closed stream alone")
 }
 
-// Streams that ended and released their lifetimes wait for their reap off
-// the sweep's list: the sweep visits none of them. A lifecycle call still
-// counts a unit of work for each (up to its budget), as when it visited
-// them: that work wakes the output and tells the driver to reap.
 @(test)
 h2_lifecycle_counts_streams_awaiting_their_reap_without_visiting_them :: proc(t: ^testing.T) {
 	c: Connection
@@ -2395,7 +2245,6 @@ h2_lifecycle_counts_streams_awaiting_their_reap_without_visiting_them :: proc(t:
 		assert(e == nil)
 		handles[i] = h
 		test_send_output(t, &c, &tape)
-		// :status 200, END_STREAM | END_HEADERS.
 		test_receive_frame(&wire, 1, 5, h.stream_id, []u8{0x88})
 	}
 	capture: Test_Receive_Capture
@@ -2430,10 +2279,6 @@ h2_lifecycle_counts_streams_awaiting_their_reap_without_visiting_them :: proc(t:
 	_ = connection_destroy(&c)
 }
 
-// Streams that both sides ended cleanly retire inline, in the next public
-// call: here the flush that frames each response's last DATA, as a server's
-// answer to a GET ends its stream. Their lifetimes are released, the sweep
-// never visits them, and they reap at once, with no lifecycle call between.
 @(test)
 h2_cleanly_ended_streams_retire_in_the_flush_that_ends_them :: proc(t: ^testing.T) {
 	c: Connection
@@ -2444,7 +2289,6 @@ h2_cleanly_ended_streams_retire_in_the_flush_that_ends_them :: proc(t: ^testing.
 	test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
 	ids := [3]u32{1, 3, 5}
 	for id in ids {
-		// GET with END_STREAM and END_HEADERS.
 		test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, id, []u8{0x82, 0x87, 0x84, 0x01, 1, 'h'})
 	}
 	consumed, fed := crossing_feed(&c, &capture, wire.bytes[:wire.n], 50)
@@ -2480,12 +2324,6 @@ h2_cleanly_ended_streams_retire_in_the_flush_that_ends_them :: proc(t: ^testing.
 	_ = connection_destroy(&c)
 }
 
-// A final DATA frame with END_STREAM closes its stream when the parser
-// takes it, before its payload is committed: that waits for room in the
-// event queue. With the queue full the parser stops inside the frame and the
-// stream's buffer is empty; a lifecycle step then must not take the stream's
-// receipts as done, since the payload is still to come and belongs to the
-// application.
 @(test)
 h2_receipts_wait_for_the_rest_of_a_final_data_frame :: proc(t: ^testing.T) {
 	config := crossing_config(.Server)
@@ -2499,7 +2337,6 @@ h2_receipts_wait_for_the_rest_of_a_final_data_frame :: proc(t: ^testing.T) {
 	wire: Test_Receive_Wire
 	test_receive_preface(&wire, .Server)
 	test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
-	// POST with END_HEADERS; its body follows the answer.
 	test_receive_frame(&wire, 1, FLAG_END_HEADERS, 1, []u8{0x83, 0x87, 0x84, 0x01, 1, 'h'})
 	head, fed := crossing_feed(&c, &capture, wire.bytes[:wire.n], 20)
 	testing.expect(t, head == wire.n && fed.error == nil)
@@ -2513,8 +2350,6 @@ h2_receipts_wait_for_the_rest_of_a_final_data_frame :: proc(t: ^testing.T) {
 	}
 	_ = test_receive_events(&c, &capture)
 	testing.expect_value(t, c._state._events._count, 0)
-	// Requests on two other streams fill the event queue with their heads,
-	// unpolled; then the body, 200 octets with END_STREAM.
 	wire = {}
 	for id in ([?]u32{3, 5}) {
 		test_receive_frame(&wire, 1, FLAG_END_HEADERS, id, []u8{0x83, 0x87, 0x84, 0x01, 1, 'h'})
@@ -2558,14 +2393,9 @@ h2_receipts_wait_for_the_rest_of_a_final_data_frame :: proc(t: ^testing.T) {
 	_ = connection_destroy(&c)
 }
 
-// Each cleanly ended stream costs inline retirement one visit, from its close
-// to its reap, however many calls run while it waits for its frames to be
-// written: eight answered streams parked for their frames, then many flushes,
-// lifecycles and feeds, then the frames written and every stream reaped.
 @(test)
 h2_inline_retirement_visits_each_stream_once :: proc(t: ^testing.T) {
 	c: Connection
-	// A body chunk held for each stream's last DATA.
 	config := crossing_config(.Server)
 	limits := config.limits.?
 	limits.body_chunks = 8
@@ -2606,9 +2436,6 @@ h2_inline_retirement_visits_each_stream_once :: proc(t: ^testing.T) {
 	_ = connection_destroy(&c)
 }
 
-// Server streams that received a GET and answered it with a HEADERS that
-// ends them (a 204), which closes each when it is queued, its frame written:
-// none is retired before the next call that retires.
 test_fresh_streams :: proc(t: ^testing.T, c: ^Connection, capture: ^Test_Receive_Capture, count: int) {
 	wire: Test_Receive_Wire
 	test_receive_preface(&wire, .Server)
@@ -2623,13 +2450,11 @@ test_fresh_streams :: proc(t: ^testing.T, c: ^Connection, capture: ^Test_Receive
 		handle, found := stream_map_find(&c._state._streams, u32(2 * i + 1))
 		assert(found)
 		testing.expect_value(t, connection_send_headers(c, handle, response[:], true), nil)
-		// Writing the frame takes no lifecycle step: the stream stays fresh.
 		capture.output_n = 0
 		_ = test_receive_output(c, capture)
 	}
 }
 
-// The places of a connection's streams, counted.
 test_places :: proc(c: ^Connection) -> [Stream_Place]int {
 	registry := &c._state._streams
 	places: [Stream_Place]int
@@ -2639,10 +2464,6 @@ test_places :: proc(c: ^Connection) -> [Stream_Place]int {
 	return places
 }
 
-// More clean streams close at once than the disposal takes in one call: the
-// call retires what fits and leaves the rest fresh, and the next lifecycle
-// retires them. The test build's check (lifecycle_check_settled) runs at the
-// end of every call.
 @(test)
 h2_inline_retirement_leaves_what_the_disposal_cannot_take_fresh :: proc(t: ^testing.T) {
 	COUNT :: 96
@@ -2676,9 +2497,6 @@ h2_inline_retirement_leaves_what_the_disposal_cannot_take_fresh :: proc(t: ^test
 	_ = connection_destroy(&c)
 }
 
-// An abort leaves a fresh stream fresh: inline retirement takes no step on
-// an aborted connection, the abort's sweep visits it with every other
-// stream, the abort finishes, and the stream reaps.
 @(test)
 h2_an_abort_ends_a_fresh_stream :: proc(t: ^testing.T) {
 	c: Connection
@@ -2701,10 +2519,6 @@ h2_an_abort_ends_a_fresh_stream :: proc(t: ^testing.T) {
 	_ = connection_destroy(&c)
 }
 
-// A server connection that received GETs on ids (with END_STREAM) and
-// answered each with HEADERS and a last DATA. written: the flushes' frames
-// are taken from the output, so each stream retires and settles; otherwise
-// they stay queued, and each stream is parked until they are written.
 test_answered_gets :: proc(t: ^testing.T, c: ^Connection, capture: ^Test_Receive_Capture, ids: []u32, written: bool) -> [8]Stream_Handle {
 	assert(len(ids) <= 8)
 	wire: Test_Receive_Wire
@@ -2742,8 +2556,6 @@ test_answered_gets :: proc(t: ^testing.T, c: ^Connection, capture: ^Test_Receive
 	return handles
 }
 
-// Runs the lifecycle until it has nothing left (at most rounds calls),
-// writing the output unless held.
 test_drain_lifecycle :: proc(c: ^Connection, capture: ^Test_Receive_Capture, held: bool, rounds := 64) {
 	for _ in 0 ..< rounds {
 		step := connection_lifecycle(c)
@@ -2755,9 +2567,6 @@ test_drain_lifecycle :: proc(c: ^Connection, capture: ^Test_Receive_Capture, hel
 	}
 }
 
-// A graceful shutdown completes once every stream is quiescent, whether or
-// not the application reaped them yet: here every stream settled inline, so
-// the sweep's list is empty and no visit ever sees them.
 @(test)
 h2_shutdown_completes_with_only_settled_streams :: proc(t: ^testing.T) {
 	c: Connection
@@ -2777,8 +2586,6 @@ h2_shutdown_completes_with_only_settled_streams :: proc(t: ^testing.T) {
 	_ = connection_destroy(&c)
 }
 
-// A parked stream holds the shutdown until its retirement completes (its
-// frames written), and only until then: no reap is needed.
 @(test)
 h2_shutdown_waits_for_a_parked_streams_retirement :: proc(t: ^testing.T) {
 	c: Connection
@@ -2800,8 +2607,6 @@ h2_shutdown_waits_for_a_parked_streams_retirement :: proc(t: ^testing.T) {
 	_ = connection_destroy(&c)
 }
 
-// Settled, parked and swept streams together: the shutdown completes once
-// the parked one retired and the swept one released what it held.
 @(test)
 h2_shutdown_completes_with_settled_parked_and_swept_streams :: proc(t: ^testing.T) {
 	c: Connection
@@ -2809,8 +2614,6 @@ h2_shutdown_completes_with_settled_parked_and_swept_streams :: proc(t: ^testing.
 	capture: Test_Receive_Capture
 	settled := [2]u32{1, 3}
 	first := test_answered_gets(t, &c, &capture, settled[:], true)
-	// Stream 5: answered, its frames held (parked). Stream 7: reset by the
-	// peer after its request, so the sweep takes it.
 	wire: Test_Receive_Wire
 	test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 5, []u8{0x82, 0x87, 0x84, 0x01, 1, 'h'})
 	test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 7, []u8{0x82, 0x87, 0x84, 0x01, 1, 'h'})
@@ -2846,9 +2649,6 @@ h2_shutdown_completes_with_settled_parked_and_swept_streams :: proc(t: ^testing.
 	_ = connection_destroy(&c)
 }
 
-// Inline retirement keeps the sweep's guards: during a peer SETTINGS
-// transaction it takes no step (a stream that closed stays fresh), and it
-// takes it once the transaction ended.
 @(test)
 h2_inline_retirement_waits_for_a_settings_transaction :: proc(t: ^testing.T) {
 	c: Connection
@@ -2863,7 +2663,6 @@ h2_inline_retirement_waits_for_a_settings_transaction :: proc(t: ^testing.T) {
 	s := c._state
 	handle, found := stream_map_find(&s._streams, 1)
 	assert(found)
-	// A HEADERS with END_STREAM ends the stream when it is queued.
 	response := [1]hpack.Field{{name = ":status", value = "204"}}
 	testing.expect_value(t, connection_send_headers(&c, handle, response[:], true), nil)
 	slot := stream_map_slot(&s._streams, handle)
@@ -2884,9 +2683,6 @@ h2_inline_retirement_waits_for_a_settings_transaction :: proc(t: ^testing.T) {
 	_ = connection_destroy(&c)
 }
 
-// After connection_abort the streams are lifecycle_abort_stream's: inline
-// retirement takes no step, and the abort still ends every stream, the
-// parked one included.
 @(test)
 h2_inline_retirement_leaves_an_aborted_connection_to_its_sweep :: proc(t: ^testing.T) {
 	c: Connection

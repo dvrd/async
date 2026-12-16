@@ -51,7 +51,6 @@ lost_ack_can_increase_feedback_more_than_newly_acked :: proc(t: ^testing.T) {
 	for _ in 0 ..< 5 {ecn_sent(&s, 2, .ECT_0)}
 	f := ecn_validate(&s, 2, 4, {ect0 = 1}, true, {ect0 = 5})
 	testing.expect(t, f.accepted && !f.disabled)
-	// Feedback is isolated by packet-number space.
 	ecn_sent(&s, 0, .ECT_0)
 	testing.expect(t, ecn_validate(&s, 0, 0, {ect0 = 1}, true, {ect0 = 1}).accepted)
 	ecn_reset_path(&s)

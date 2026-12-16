@@ -54,9 +54,6 @@ Migration :: struct {
 	have_nonprobing:                                     bool,
 }
 
-// Enable only after peer transport parameters have been authenticated. Arrays
-// and reset tokens remain connection-owned. Zero-length local CIDs use the
-// admitted endpoint tuple; nonzero local IDs still support peer rebinding.
 migration_enable :: proc(
 	c: ^Connection,
 	peer: net.Endpoint,
@@ -161,11 +158,6 @@ accepts_destination_id :: proc(c: ^Connection, id: []u8) -> bool {
 	return false
 }
 
-// The stateless reset tokens a reset may carry: those of the peer connection
-// IDs in use as a destination, on the active path or on a path being probed.
-// RFC 9000 section 10.3.1 forbids checking the token of an ID not yet used or
-// already retired. An ID is in use from the moment it is bound to a path until
-// it is retired, which clears its entry.
 peer_reset_tokens :: proc(c: ^Connection, dst: [][16]u8) -> int {
 	if c == nil {
 		return 0
@@ -287,7 +279,6 @@ select_peer_id :: proc(c: ^Connection, sequence: u64) -> bool {
 	return false
 }
 
-// Rotate the destination CID without losing packet number or retained streams.
 rotate_peer_id :: proc(c: ^Connection) -> Connection_Error {
 	if e := usable(c); e != .None {
 		return e
@@ -354,7 +345,6 @@ apply_ids :: proc(c: ^Connection, p: ^Parsed, destination_id: []u8) -> Connectio
 			return .Protocol
 		}
 
-		// Conflicting reuse of either a sequence, a CID, or a token is a protocol error.
 		found := false
 
 		for &entry in m.peer {
@@ -385,10 +375,6 @@ apply_ids :: proc(c: ^Connection, p: ^Parsed, destination_id: []u8) -> Connectio
 		for &entry in m.peer {
 			if entry.used && entry.sequence < m.peer_prior {
 				if e := queue_retirement(c, entry.sequence); e != .None {
-					// Retirements owed past the CID_CONTROL_SLOTS this
-					// endpoint tracks, at least twice the limit it
-					// advertises, are CONNECTION_ID_LIMIT_ERROR (RFC 9000
-					// section 5.1.2), not a protocol violation.
 					c.reason = "connection id limit"
 					return .Protocol
 				}
@@ -468,9 +454,6 @@ packet_active :: proc(c: ^Connection, pn: u64) -> bool {
 	return recovery_find_packet(&c.model, 2, pn) >= 0
 }
 
-// Whether an ACK frame acknowledges packet pn: a binary search of its
-// ranges, which are descending and disjoint (ack_range_add), for the first
-// whose smallest is at most pn.
 acked_number :: proc(p: Parsed, pn: u64) -> bool {
 	lo, hi := 0, p.ack_n
 
@@ -494,7 +477,6 @@ acked_number :: proc(p: Parsed, pn: u64) -> bool {
 }
 
 when ODIN_TEST {
-	// acked_number by the scan of every range that the search replaced.
 	acked_number_by_scan :: proc(p: Parsed, pn: u64) -> bool {
 		for i in 0 ..< p.ack_n {
 			r := p.ack_ranges[i]
@@ -656,8 +638,6 @@ candidate_slot :: proc(c: ^Connection) -> int {
 	return oldest
 }
 
-// Called by the real UDP owner. A free candidate slot is reserved provisionally;
-// authentication must succeed before any bytes or validation state are changed.
 ingest_from :: proc(
 	c: ^Connection,
 	now: i64,
@@ -761,8 +741,7 @@ migrate :: proc(c: ^Connection, now: i64, peer: net.Endpoint) -> Connection_Erro
 	}
 
 	path := &m.paths[index]
-	// A local socket rebind can retain the remote endpoint. Validation still runs
-	// on that socket, while the peer sees a new source and validates its new path.
+
 	if !path.used || path.endpoint != peer {
 		path^ = Path {
 			used     = true,
@@ -814,8 +793,6 @@ migration_receive :: proc(
 	path := &m.paths[index]
 
 	if e := apply_ids(c, p, destination_id); e != .None {
-		// More connection IDs than active_connection_id_limit allows is
-		// CONNECTION_ID_LIMIT_ERROR (RFC 9000 section 5.1.1).
 		if c.reason == "connection id limit" {
 			fail(c, "connection id limit", 0x9)
 		} else {
@@ -874,8 +851,6 @@ migration_receive :: proc(
 			continue
 		}
 
-		// RFC9000 8.2.3: the response may arrive on any path. Only the
-		// origin of an actually sent, unexpired challenge gains validation.
 		for &origin, origin_index in m.paths {
 			if !origin.used { continue }
 			if !origin.challenge_pending { continue }
@@ -930,8 +905,6 @@ promote_path :: proc(c: ^Connection, index: int, now: i64) {
 
 	c.model.path_received = m.paths[index].received
 	c.model.path_sent = m.paths[index].sent
-	// A port-only NAT rebind can retain congestion/RTT estimates. A different
-	// network starts fresh; old in-flight packets remain retained for recovery.
 	if old.address != next.address {
 		pmtu_reset(c)
 		recovery_migrate_path(&c.model, now)
@@ -939,9 +912,6 @@ promote_path :: proc(c: ^Connection, index: int, now: i64) {
 
 	ecn_reset_path(&c.ecn.sender)
 	c.ecn.started = now
-	// Local initiation reserved an unused CID before its first probe. Preserve
-	// that origin's CID when a cross-path response confirms it. Peer rebinding
-	// may keep the current CID (RFC9000 9.5); rotate when fresh credit exists.
 	path := &m.paths[index]
 
 	if path.owns_peer_id && path.has_peer_id {
@@ -1025,8 +995,6 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 			continue
 		}
 
-		// Validation datagrams are padded to the minimum QUIC path size. Until the
-		// server validates a candidate, its independent budget is at most 3x input.
 		budget := 1200
 
 		if c.role == .Server && !path.validated {
@@ -1165,7 +1133,6 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 	return n, m.paths[m.active].endpoint, e
 }
 
-// Current validated remote endpoint; timer-generated output uses this path.
 active_endpoint :: proc(c: ^Connection) -> net.Endpoint {
 	if c == nil || !c.migration.enabled {
 		return {}
@@ -1336,8 +1303,6 @@ ensure_current_peer_id :: proc(c: ^Connection) {
 	active.peer_sequence = m.peer_sequence
 }
 
-// Decline only the optional address migration. The authenticated sequence1 CID
-// is still an issued CID and must be retired, including after duplicate offers.
 decline_preferred_address :: proc(c: ^Connection, id, token: []u8) -> Connection_Error {
 	if e := usable(c); e != .None {
 		return e

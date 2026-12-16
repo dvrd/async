@@ -13,8 +13,6 @@ import http3 "http/v3"
 import "owned"
 import "quic"
 
-// Zero fields take the capsule's defaults; set fields pass through; what the
-// capsule would refuse is refused before binding.
 @(test)
 h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 	store := (^Certificate)(uintptr(8))
@@ -29,12 +27,10 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 	testing.expect_value(t, live.idle, want.idle)
 	testing.expect_value(t, live.handshake_timeout, want.handshake_timeout)
 	testing.expect_value(t, live.request_timeout, want.request_timeout)
-	// The named defaults are the capsule's, and the body's is 64 KiB.
 	testing.expect_value(t, H3_DEFAULT_TIMEOUT, want.request_timeout)
 	testing.expect_value(t, live.max_connections, H3_DEFAULT_CONNECTIONS)
 	testing.expect_value(t, live.max_request_body, H3_DEFAULT_REQUEST_BODY_BYTES)
 	testing.expect_value(t, H3_DEFAULT_REQUEST_BODY_BYTES, 64 * 1024)
-	// Zero asks for the default receive buffer, which the capsule picks.
 	testing.expect_value(t, live.receive_buffer_bytes, 0)
 	testing.expect_value(t, http3.listener_receive_buffer(live), H3_DEFAULT_RECEIVE_BUFFER_BYTES)
 	testing.expect_value(t, H3_DEFAULT_RECEIVE_BUFFER_BYTES, 4 * 1024 * 1024)
@@ -78,8 +74,6 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 	live, valid = h3_listen_config_resolve({endpoint = endpoint, certificates = certs, receive_buffer_bytes = H3_RECEIVE_BUFFER_OFF})
 	testing.expect(t, valid, "the receive buffer left to the system")
 	testing.expect_value(t, http3.listener_receive_buffer(live), 0)
-	// 100 request streams at once by default (RFC 9114 section 6.1), any
-	// number up to H3_MAX_REQUEST_STREAMS when set.
 	testing.expect_value(t, live.max_request_streams, H3_DEFAULT_REQUEST_STREAMS)
 	testing.expect_value(t, H3_DEFAULT_REQUEST_STREAMS, 100)
 	live, valid = h3_listen_config_resolve({endpoint = endpoint, certificates = certs, max_request_streams = H3_MAX_REQUEST_STREAMS})
@@ -109,9 +103,6 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 	}
 }
 
-// Response fields: names lowercased, forbidden fields and content-length
-// dropped, content-length written from the head where a body is allowed, and
-// an invalid name or value refused.
 @(test)
 h3_response_fields_filter_and_check :: proc(t: ^testing.T) {
 	fields: [8]http3.Field
@@ -129,7 +120,6 @@ h3_response_fields_filter_and_check :: proc(t: ^testing.T) {
 	testing.expect(t, fields[0].name == "content-type" && fields[0].value == "text/plain")
 	testing.expect(t, fields[1].name == "x-trace" && fields[1].value == "a b")
 	testing.expect(t, fields[2].name == "content-length" && fields[2].value == "12")
-	// Values are copied beside their names: no field borrows from headers.
 	for field in fields[:count] {
 		at := uintptr(raw_data(field.value))
 		testing.expect(t, at >= uintptr(&names[0]) && at < uintptr(&names[0]) + uintptr(len(names)),"the value lies in names")
@@ -158,10 +148,6 @@ h3_response_fields_filter_and_check :: proc(t: ^testing.T) {
 	testing.expect(t, !ok, "a value past the room in names")
 }
 
-// A padded field value is malformed over HTTP/3 (RFC 9114 section 4.2), and
-// the SP and HTAB at either end are not part of it (RFC 9110 section 5.5): the
-// response and tunnel fields carry each value without them. Other control
-// bytes stay refused.
 @(test)
 h3_response_fields_trim_padded_values :: proc(t: ^testing.T) {
 	fields: [8]http3.Field
@@ -184,9 +170,6 @@ h3_response_fields_trim_padded_values :: proc(t: ^testing.T) {
 	}
 }
 
-// The record copies the fields it keeps, and holds at most
-// http.MAX_HEADER_SIZE octets of names and values: a longer head is .Capacity
-// and leaves the record as it was.
 @(test)
 h3_record_fields_bound_their_copy :: proc(t: ^testing.T) {
 	l: H3_Server
@@ -210,10 +193,6 @@ h3_record_fields_bound_their_copy :: proc(t: ^testing.T) {
 	testing.expect(t, raw_data(rec.fields) == raw_data(kept) && len(rec.fields) == 1, "the record is unchanged")
 }
 
-// A section whose QPACK block could pass http3.RESPONSE_BLOCK_BYTES is
-// .Capacity and leaves the record as it was. One field "x" with a value of v
-// octets bounds the block at v + 70: the section prefix 8, :status 16, date
-// 39, the field 1 + v + 6.
 @(test)
 h3_record_fields_refuses_a_section_past_the_block :: proc(t: ^testing.T) {
 	l: H3_Server
@@ -234,8 +213,6 @@ h3_record_fields_refuses_a_section_past_the_block :: proc(t: ^testing.T) {
 	testing.expect(t, raw_data(rec.fields) == raw_data(kept) && rec.fields[0].value == under, "the record is unchanged")
 }
 
-// The calls refuse a listener that never began, and begin refuses bad
-// arguments without touching the listener.
 @(test)
 h3_calls_refuse_a_listener_that_never_began :: proc(t: ^testing.T) {
 	l: H3_Server
@@ -275,8 +252,6 @@ h3_calls_refuse_a_listener_that_never_began :: proc(t: ^testing.T) {
 	testing.expect(t, l._self == nil, "nothing kept")
 }
 
-// The rate a handler sets with h3_response_min_rate reaches the capsule's
-// request when the answer is handed over.
 @(test)
 h3_response_min_rate_reaches_the_capsule :: proc(t: ^testing.T) {
 	l: H3_Server
@@ -300,11 +275,6 @@ h3_response_min_rate_reaches_the_capsule :: proc(t: ^testing.T) {
 	testing.expect_value(t, response.status, 200)
 }
 
-// Rapid Reset at the facade: a connection never has more than
-// max_request_streams handlers started and not finished (100 by default,
-// H3_DEFAULT_REQUEST_STREAMS). A request past that waits without a record,
-// and starts once a handler of its connection returned .Done; other
-// connections are not held back.
 @(test)
 h3_handlers_per_connection_stay_within_the_stream_limit :: proc(t: ^testing.T) {
 	starts := 0
@@ -322,7 +292,6 @@ h3_handlers_per_connection_stay_within_the_stream_limit :: proc(t: ^testing.T) {
 			(cast(^int)user)^ += 1
 			request.user = user
 		}
-		// A handler whose backend work outlives its request's reset.
 		return .Waiting
 	}
 	l._records = make([dynamic]^H3_Record)
@@ -350,12 +319,10 @@ h3_handlers_per_connection_stay_within_the_stream_limit :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_connection_handlers(&l, 8), h3_connection_handlers_scan(&l, 8))
 	waiting := &requests[limit]
 	testing.expect(t, waiting.user_data == nil, "the request past the limit has no record")
-	// Its stream was reset: the capsule releases it with no record to close.
 	first := &requests[0]
 	h3_on_release(&l, first)
 	testing.expect_value(t, h3_on_request(&l, waiting, &response), http3.Response_Status.Pending)
 	testing.expect(t, waiting.user_data == nil, "a reset request whose handler still runs keeps its place")
-	// Its handler returns .Done: the waiting request starts.
 	l._handler = proc(_: ^H3_Server, request: ^H3_Request, _: rawptr) -> Resume_Result {
 		return .Done if request.closed else .Waiting
 	}
@@ -375,8 +342,6 @@ h3_handlers_per_connection_stay_within_the_stream_limit :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_connection_handlers(&l, 7), h3_connection_handlers_scan(&l, 7))
 }
 
-// Stopping the listener gives every open record its closed handler call and
-// frees it: none is skipped while the records are removed one by one.
 @(test)
 h3_server_stop_closes_and_frees_every_record :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
@@ -424,8 +389,6 @@ H3_Early_Probe :: struct {
 	early:           bool,
 }
 
-// The early-data policy runs over a view on the stack: accepting or refusing,
-// any number of times, it allocates nothing and opens no request record.
 @(test)
 h3_early_policy_allocates_nothing :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
@@ -477,8 +440,6 @@ H3_End_Mode :: enum {
 	Fail,
 }
 
-// A handler that answers with an exchange on its answer_at run and cancels or
-// fails that exchange on its end_at run, as h3_respond's contract allows.
 H3_End_Probe :: struct {
 	x:         Exchange_Body,
 	mode:      H3_End_Mode,
@@ -487,7 +448,6 @@ H3_End_Probe :: struct {
 	runs:      int,
 	respond:   Error,
 	ended:     bool,
-	// The exchange's head storage, captured before the end frees it.
 	lo, hi:    uintptr,
 }
 
@@ -520,8 +480,6 @@ h3_end_handler :: proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Res
 	return .Waiting
 }
 
-// A listener on p's task with no capsule: h3_on_request and h3_run_changed
-// driven by hand.
 h3_bare_listener :: proc(l: ^H3_Server, p: ^Wait_Probe, user: rawptr, handler: H3_Handler) {
 	l._self = l
 	l._task = &p.task
@@ -541,10 +499,6 @@ h3_bare_listener_free :: proc(l: ^H3_Server) {
 	budget.block_pool_destroy(&l._blocks)
 }
 
-// The handler answers, then cancels or fails its exchange before the capsule
-// takes the answer (in the same run, or a later one): the capsule is told the
-// request failed (it resets the stream, no HEADERS frame), and the record's
-// fields never point into the exchange's freed head storage.
 h3_answer_then_end :: proc(p: ^Wait_Probe, mode: H3_End_Mode, later: bool) {
 	t := p.t
 	c := new(H3_End_Probe)
@@ -574,8 +528,6 @@ h3_answer_then_end :: proc(p: ^Wait_Probe, mode: H3_End_Mode, later: bool) {
 	}
 	if later {
 		testing.expect_value(t, status, http3.Response_Status.Pending)
-		// The handler answers on one pass and ends the exchange on the next,
-		// both before the capsule looks at the request again.
 		rec.dirty = true
 		h3_run_changed(l)
 		testing.expect(t, rec.answered && c.respond == nil, "answered on the second run")
@@ -631,8 +583,6 @@ H3_Tunnel_Probe :: struct {
 
 H3_TUNNEL_NOTE :: "a value the caller frees after the call"
 
-// h3_tunnel_accept copies its headers: a value the caller frees right after
-// the call is not what the capsule reads when it takes the answer.
 @(test)
 h3_tunnel_accept_owns_its_header_values :: proc(t: ^testing.T) {
 	run_on_task(t, proc(p: ^Wait_Probe) {
@@ -679,8 +629,6 @@ h3_tunnel_accept_owns_its_header_values :: proc(t: ^testing.T) {
 	})
 }
 
-// A socket that cannot be duplicated reports the system's code, not a bare
-// a Platform_Error (docs/errors.md, row 20).
 @(test)
 h3_duplicate_keeps_the_system_code :: proc(t: ^testing.T) {
 	_, error := h3_duplicate(net.UDP_Socket(-1))
@@ -692,9 +640,6 @@ h3_duplicate_keeps_the_system_code :: proc(t: ^testing.T) {
 	}
 }
 
-// A client may split its cookie field into one field per crumb (RFC 9114
-// section 4.2.1): the record's copy of the request joins them with "; ", in
-// field order and at the place of the first.
 @(test)
 h3_record_open_joins_cookie_fields :: proc(t: ^testing.T) {
 	l: H3_Server
@@ -725,8 +670,6 @@ h3_record_open_joins_cookie_fields :: proc(t: ^testing.T) {
 	testing.expect_value(t, rec.request.content_length, 0)
 }
 
-// A record that cannot be listed is not opened: nothing would ever find or
-// free it, and its handler would count against its connection for good.
 @(test)
 h3_record_open_survives_a_refused_append :: proc(t: ^testing.T) {
 	l: H3_Server
@@ -755,8 +698,6 @@ h3_record_open_survives_a_refused_append :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_connection_handlers(&l, 7), 0)
 }
 
-// What a closed request reads for each reason the capsule released it with
-// (h3_release_error), and for the ends that are no reset.
 @(test)
 h3_release_reason_maps_to_the_root_error :: proc(t: ^testing.T) {
 	Row :: struct {
@@ -812,8 +753,6 @@ h3_release_reason_maps_to_the_root_error :: proc(t: ^testing.T) {
 	}
 }
 
-// An empty cookie field is no cookie-pair (RFC 6265 section 4.2.1): the join
-// skips it, and a request whose cookie fields are all empty has none.
 @(test)
 h3_record_open_skips_empty_cookie_crumbs :: proc(t: ^testing.T) {
 	l: H3_Server
@@ -854,8 +793,6 @@ h3_record_open_skips_empty_cookie_crumbs :: proc(t: ^testing.T) {
 	}
 }
 
-// A bare listener whose capsule holds one connection, numbered
-// H3_MARK_CONNECTION, so the marks the facade makes can be read.
 H3_Mark_Probe :: struct {
 	live:  ^http3.Live,
 	peers: [1]^quic.Server_Conn,
@@ -875,8 +812,6 @@ h3_mark_probe_close :: proc(l: ^H3_Server, m: ^H3_Mark_Probe) {
 	free(m.live)
 }
 
-// Whether the facade marked the probe's connection since the last call, and
-// asked for another step: then clears both.
 h3_marked :: proc(l: ^H3_Server, m: ^H3_Mark_Probe) -> bool {
 	marked := m.live.marked && l._again
 	m.live.marked = false
@@ -885,7 +820,6 @@ h3_marked :: proc(l: ^H3_Server, m: ^H3_Mark_Probe) -> bool {
 	return marked
 }
 
-// A request of the probe's connection, its record opened by h3_on_request.
 h3_mark_request :: proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record {
 	r.method = "GET"
 	r.target = "/held"
@@ -898,10 +832,6 @@ h3_mark_request :: proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record {
 	return cast(^H3_Record)r.user_data
 }
 
-// An answer marks the request's connection, as does a change of its rate:
-// h3_respond, h3_tunnel_accept and h3_response_min_rate. Polling a handler
-// that has not answered marks nothing, so a held request costs its
-// connection no service of its own.
 @(test)
 h3_answers_mark_their_connection :: proc(t: ^testing.T) {
 	run_on_task(t, proc(p: ^Wait_Probe) {
@@ -954,10 +884,6 @@ h3_answers_mark_their_connection :: proc(t: ^testing.T) {
 	})
 }
 
-// A handler run outside the capsule's look (a Deferred completion, a yield,
-// its request's close) marks the connection, whatever it did; so does a
-// handler that finished, whose place a request of the connection may be
-// waiting for, and the record freed after it.
 @(test)
 h3_handler_runs_mark_their_connection :: proc(t: ^testing.T) {
 	run_on_task(t, proc(p: ^Wait_Probe) {
@@ -985,15 +911,12 @@ h3_handler_runs_mark_their_connection :: proc(t: ^testing.T) {
 		testing.expect(t, h3_run_changed(l), "a changed request's handler runs")
 		testing.expect(t, h3_marked(l, &m), "a handler run")
 
-		// The capsule releases the request: the handler's closed run returns
-		// .Done and the record goes.
 		h3_on_release(l, &r)
 		_ = h3_marked(l, &m)
 		testing.expect(t, h3_run_changed(l), "the closed run")
 		testing.expect_value(t, len(l._records), 0)
 		testing.expect(t, h3_marked(l, &m), "a handler finished")
 
-		// A handler that finishes in the capsule's own look at its request.
 		done: http3.Server_Request
 		done.target = "/done"
 		done.connection = H3_MARK_CONNECTION
@@ -1013,10 +936,6 @@ H3_Step_Probe :: struct {
 	steps: int,
 }
 
-// Every tunnel call that changes what the capsule sends or parses marks the
-// tunnel's connection: a read that made room, a write, finish, reset,
-// attach, a wake-up already due, a wake-up the listener found due, and a
-// step that yields to run again.
 @(test)
 h3_tunnel_calls_mark_their_connection :: proc(t: ^testing.T) {
 	run_on_task(t, proc(p: ^Wait_Probe) {
@@ -1086,7 +1005,6 @@ h3_tunnel_calls_mark_their_connection :: proc(t: ^testing.T) {
 		testing.expect_value(t, steps.steps, H3_HANDLER_YIELDS)
 		testing.expect(t, h3_marked(l, &m), "a step that yields")
 
-		// No runtime: any deadline set reads as passed.
 		due := Deadline{at = 1, epoch = 1}
 		h3_tunnel_wake_at(tunnel, due)
 		testing.expect(t, h3_marked(l, &m), "a wake-up already due")
@@ -1102,9 +1020,6 @@ h3_tunnel_calls_mark_their_connection :: proc(t: ^testing.T) {
 	})
 }
 
-// A response body the capsule found empty marks its connection once it
-// moves, whoever moved it: the capsule then pulls again. A chunk the capsule
-// pulled marks it too, so the rest follows on the next step.
 @(test)
 h3_response_bodies_mark_their_connection :: proc(t: ^testing.T) {
 	run_on_task(t, proc(p: ^Wait_Probe) {
@@ -1140,7 +1055,6 @@ h3_response_bodies_mark_their_connection :: proc(t: ^testing.T) {
 		testing.expect(t, !h3_run_changed(l), "no handler runs")
 		testing.expect(t, !h3_marked(l, &m), "the body has not moved")
 
-		// Fed outside its handler's run, as another request's handler may.
 		chunk, allocated := owned.allocate(3, context.allocator)
 		testing.expect(t, allocated == nil, "a chunk")
 		copy(chunk.data, "abc")
@@ -1156,8 +1070,6 @@ h3_response_bodies_mark_their_connection :: proc(t: ^testing.T) {
 	})
 }
 
-// listeners zero is one; more than the runtime has workers, or negative, is
-// refused (zero); the root Server's default is one per worker only on Linux.
 @(test)
 h3_listener_count_is_bounded_by_the_workers :: proc(t: ^testing.T) {
 	r: Runtime
@@ -1176,9 +1088,6 @@ h3_listener_count_is_bounded_by_the_workers :: proc(t: ^testing.T) {
 	}
 }
 
-// h3_forward takes a datagram only for a listener that is running: for one
-// that never started or that left, or before the table exists, it says no,
-// and the listener that received the datagram answers it.
 @(test)
 h3_forward_refuses_a_listener_that_is_not_running :: proc(t: ^testing.T) {
 	first := new(H3_Server)
@@ -1195,8 +1104,6 @@ h3_forward_refuses_a_listener_that_is_not_running :: proc(t: ^testing.T) {
 	testing.expect(t, !h3_forward(first, 2, packet[:], {}, {}), "left")
 }
 
-// h3_address_count sums the address's peers over the port's other running
-// listeners, not the asking one's own.
 @(test)
 h3_address_count_sums_the_other_listeners :: proc(t: ^testing.T) {
 	listeners: [3]H3_Server
@@ -1206,8 +1113,6 @@ h3_address_count_sums_the_other_listeners :: proc(t: ^testing.T) {
 	mark := quic.listener_address_mark(here.address)
 	conns := make([]quic.Server_Conn, 6)
 	defer delete(conns)
-	// Each listener's two connections: at here, or one at there for the
-	// second listener.
 	peers := [3][2]net.Endpoint{{here, here}, {here, there}, {here, here}}
 
 	for &l, i in listeners {
@@ -1235,10 +1140,6 @@ h3_address_count_sums_the_other_listeners :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_address_count(&listeners[0], mark), 1)
 }
 
-// A listener whose earliest timer is due on every resume, each time a later
-// one (many paced connections, each serviced in turn), steps again every time;
-// one timer left due, its time unmoved, gets H3_DUE_YIELDS steps before the
-// listener sleeps.
 @(test)
 h3_due_again_sleeps_only_on_a_timer_left_due :: proc(t: ^testing.T) {
 	l: H3_Server
@@ -1257,9 +1158,6 @@ h3_due_again_sleeps_only_on_a_timer_left_due :: proc(t: ^testing.T) {
 	testing.expect(t, h3_due_again(&l, 5100), "a later timer: step again")
 }
 
-// h3_thread_buffers_release frees what the calling thread took for HTTP/3:
-// its datagram scratch, its UDP batch and its handshake preview, which a
-// thread not of core:thread keeps until then.
 @(test)
 h3_thread_buffers_release_frees_the_scratch_and_the_batch :: proc(t: ^testing.T) {
 	http3.handshake_preview = make([]u8, 16, runtime.heap_allocator())
@@ -1278,10 +1176,6 @@ h3_thread_buffers_release_frees_the_scratch_and_the_batch :: proc(t: ^testing.T)
 	testing.expect(t, http3.handshake_preview == nil)
 }
 
-// A wake marks the connections whose requests work on another thread may
-// have changed, those with a record, and walks no table: an idle
-// connection stays out of the next pass. Before, every connection was
-// marked, a walk of the table for each wake.
 @(test)
 h3_wake_marks_only_connections_with_requests :: proc(t: ^testing.T) {
 	l := new(H3_Server)
@@ -1313,7 +1207,6 @@ h3_wake_marks_only_connections_with_requests :: proc(t: ^testing.T) {
 		at := quic.listener_slot_take(&s.ln)
 		quic.listener_slot_fill(&s.ln, at, &p.conn)
 		s.by_serial[p.serial] = at
-		// Out of the ready set, due later.
 		p.next_due_us = max(i64)
 		http3.server_due_push(s, p)
 	}
@@ -1338,9 +1231,6 @@ h3_wake_marks_only_connections_with_requests :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(s.ready), 1)
 }
 
-// A request that finds no record block left is answered 503 without a
-// record (plan 148, 4.4), as one past the handler cap is; a record freed
-// gives its block to the next request.
 @(test)
 h3_request_refused_503_when_no_record_block_is_left :: proc(t: ^testing.T) {
 	l: H3_Server
@@ -1352,7 +1242,6 @@ h3_request_refused_503_when_no_record_block_is_left :: proc(t: ^testing.T) {
 	region, failed := mem.alloc_bytes(REQUEST_BLOCK_BYTES, budget.BLOCK_ALIGNMENT)
 	assert(failed == nil)
 	defer mem.free_bytes(region)
-	// The pool poisons the blocks given back; the memory outlives it.
 	defer sanitizer.address_unpoison(region)
 	fixed := budget.block_pool_init_fixed(&l._blocks, region, REQUEST_BLOCK_BYTES, 1, nil)
 	assert(fixed == .None)
@@ -1384,9 +1273,6 @@ h3_request_refused_503_when_no_record_block_is_left :: proc(t: ^testing.T) {
 	testing.expect_value(t, budget.block_pool_out(&l._blocks), 0)
 }
 
-// A freed record's blocks go back to the pool wiped: the copies of its
-// request's head, Authorization and Cookie among them, are not left in
-// request.block for the next taker.
 @(test)
 h3_record_blocks_go_back_wiped :: proc(t: ^testing.T) {
 	l: H3_Server
@@ -1424,16 +1310,11 @@ h3_record_blocks_go_back_wiped :: proc(t: ^testing.T) {
 	testing.expect(t, mem.check_zero(region[budget.ARENA_BLOCK_HEADER:]), "the block went back holding the record's copies")
 }
 
-// A record's largest allocation takes a request.large slot of
-// Server_Config.request_bytes: h3_record_request_bytes is the least that
-// holds it at the field limits, and a server with HTTP/3 refuses less
-// (.Invalid_Config) instead of answering 503 to requests its limits admit.
 @(test)
 h3_record_request_bytes_bound_the_server_config :: proc(t: ^testing.T) {
 	least := h3_record_request_bytes({})
 	testing.expect_value(t, least % REQUEST_BLOCK_BYTES, 0)
 	testing.expect(t, least <= SERVER_DEFAULT_REQUEST_BYTES, "the defaults fit the default")
-	// Two sections of 16 KiB, the join's separators, the header and alignment.
 	testing.expect(t, least >= 2 * 16 * 1024 + 2 * 128 + budget.ARENA_BLOCK_HEADER, "the copies fit")
 	wide := h3_record_request_bytes({max_request_field_bytes = 48 * 1024})
 	testing.expect(t, wide > SERVER_DEFAULT_REQUEST_BYTES, "48 KiB sections need more than 64 KiB")
@@ -1465,8 +1346,6 @@ h3_test_no_certificate :: proc(hello: ^Client_Hello_Info, user: rawptr) -> ^Cert
 	return nil
 }
 
-// The record blocks of a listener built by hand, as h3_server_open makes
-// them for one begun on its own.
 h3_test_record_blocks :: proc(l: ^H3_Server) {
 	initialized := budget.block_pool_init(
 		&l._blocks,
@@ -1475,7 +1354,6 @@ h3_test_record_blocks :: proc(l: ^H3_Server) {
 	assert(initialized == .None)
 }
 
-// Refuses every allocation, as an exhausted allocator does.
 refusing_allocator :: proc() -> mem.Allocator {
 	return {
 		procedure = proc(
@@ -1491,11 +1369,6 @@ refusing_allocator :: proc() -> mem.Allocator {
 	}
 }
 
-// A handler the listener cannot count, because its allocator refused the
-// count's room, does not start: the record is refused, so the per-connection
-// handler cap (the Rapid Reset defense) stays closed under memory pressure.
-// Before, the failed insert was dropped, the record was marked counted, and
-// no handler on that connection was counted again.
 @(test)
 h3_handler_cap_fails_closed_when_the_count_cannot_be_kept :: proc(t: ^testing.T) {
 	l: H3_Server
@@ -1506,12 +1379,6 @@ h3_handler_cap_fails_closed_when_the_count_cannot_be_kept :: proc(t: ^testing.T)
 	testing.expect_value(t, h3_connection_handlers(&l, 7), 0)
 }
 
-// A client that closes connections while their handlers still run, and
-// opens new ones, cannot grow the listener's records past what a full table
-// holds: the handlers started and not finished count over every connection,
-// closed ones included, and a request past h3_handlers_max is answered 503
-// without a record. Before, each connection's cap began again at zero, and
-// every closed connection left its handlers' records behind.
 @(test)
 h3_handlers_are_bounded_across_closed_connections :: proc(t: ^testing.T) {
 	l: H3_Server
@@ -1523,7 +1390,6 @@ h3_handlers_are_bounded_across_closed_connections :: proc(t: ^testing.T) {
 	defer budget.block_pool_destroy(&l._blocks)
 	testing.expect_value(t, h3_handlers_max(l._config), 6)
 	l._handler = proc(_: ^H3_Server, request: ^H3_Request, _: rawptr) -> Resume_Result {
-		// Backend work that outlives its request.
 		return .Waiting
 	}
 	l._records = make([dynamic]^H3_Record)
@@ -1538,8 +1404,6 @@ h3_handlers_are_bounded_across_closed_connections :: proc(t: ^testing.T) {
 	requests: [7]http3.Server_Request
 	response: http3.Server_Response
 
-	// Two connections, each at its own cap, each closed: their requests are
-	// released while the handlers run on.
 	for &r, i in requests[:6] {
 		r.connection = u64(1 + i / 3)
 		r.method, r.target, r.authority, r.scheme = "GET", "/x", "synthetic.invalid", "https"
@@ -1548,7 +1412,6 @@ h3_handlers_are_bounded_across_closed_connections :: proc(t: ^testing.T) {
 	}
 
 	testing.expect_value(t, len(l._records), 6)
-	// A third connection's first request finds the listener full.
 	third := &requests[6]
 	third.connection = 3
 	third.method, third.target, third.authority, third.scheme = "GET", "/x", "synthetic.invalid", "https"
@@ -1558,7 +1421,6 @@ h3_handlers_are_bounded_across_closed_connections :: proc(t: ^testing.T) {
 	testing.expect(t, third.user_data == nil, "the refused request has a record")
 	testing.expect_value(t, len(l._records), 6)
 
-	// A handler that finishes makes room again.
 	l._handler = proc(_: ^H3_Server, request: ^H3_Request, _: rawptr) -> Resume_Result {
 		return .Done if request.closed else .Waiting
 	}
@@ -1577,7 +1439,6 @@ H3_Lookup_Probe :: struct {
 	running: ^H3_Record,
 }
 
-// A handler that looks up its own record, another live one and a freed one.
 h3_lookup_handler :: proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result {
 	p := cast(^H3_Lookup_Probe)user
 	if p.other == {} {
@@ -1590,10 +1451,6 @@ h3_lookup_handler :: proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> 
 	return .Waiting
 }
 
-// A handler's own record is found without a scan of the listener's records
-// (H3_Server._handling), and only while its handler runs; a record that is
-// not running is found by the scan, a freed one is not found, and a running
-// record that is freed is no longer the running one.
 @(test)
 h3_record_get_finds_the_running_record :: proc(t: ^testing.T) {
 	run_on_task(t, proc(p: ^Wait_Probe) {
@@ -1642,14 +1499,11 @@ h3_record_get_finds_the_running_record :: proc(t: ^testing.T) {
 
 H3_Nest_Probe :: struct {
 	outer, inner, other: ^H3_Record,
-	// The inner handler frees other, a third record, during the nested run.
 	free_other:          bool,
 	after:               ^H3_Record,
 	inner_saw:           ^H3_Record,
 }
 
-// The outer record's handler runs the inner record's handler (a nested
-// h3_record_run), then notes which record the listener names as running.
 h3_nest_handler :: proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result {
 	p := cast(^H3_Nest_Probe)user
 	if p.outer == nil {
@@ -1670,11 +1524,6 @@ h3_nest_handler :: proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Re
 	return .Waiting
 }
 
-// A nested run restores the outer running record (H3_Server._handling) when
-// it returns, so the outer handler still finds its record without a scan;
-// when a record was freed during the nested run (here a third one), the outer
-// record is not restored (it could have been the one freed) and lookups go
-// through the scan.
 @(test)
 h3_nested_record_run_restores_the_running_record :: proc(t: ^testing.T) {
 	run_on_task(t, proc(p: ^Wait_Probe) {

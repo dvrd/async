@@ -8,8 +8,6 @@ import "core:mem"
 import "core:time"
 import "shared:async/tls"
 
-// Client and server are the QUIC roles. 0-RTT is not a level. It is installed
-// only by handshake_install_zero_rtt when the caller passes a replay-safe policy.
 Role :: enum {
 	Client,
 	Server,
@@ -30,8 +28,6 @@ Session_Error :: enum {
 	Unauthenticated,
 }
 
-// Bounded CRYPTO buffers are caller-owned. Failure and level changes zero
-// keys. 1-RTT open/seal waits until the client Finished is marked sent.
 Handshake :: struct {
 	role:                   Role,
 	failed:                 bool,
@@ -53,21 +49,17 @@ Handshake :: struct {
 	have_resumption_master: bool,
 	early_accepted:         bool,
 	resumed:                bool,
-	// When the server's verified leaf expires; tickets remembered carry it.
 	peer_not_after:         time.Time,
 	have_zero_rtt:          bool,
 	handshake_secret:       [32]u8,
 	client_finished:        [tls.FINISHED_MESSAGE_SIZE]u8,
 	client_finished_len:    int,
-	// Owned only for a mutual-auth flight; the legacy Finished stays inline.
 	client_auth_flight:     []u8,
 	client_auth_allocator:  mem.Allocator,
 	crypto:                 [3]Crypto_Reassembly,
 	largest_pn:             [3]u64,
 	have_largest:           [3]bool,
 	local_parameters:       []u8,
-	// After a HelloRetryRequest, the transcript before the second
-	// ClientHello (tls.Quic_Hello_Retry); borrowed, like local_parameters.
 	retry_transcript:       []u8,
 }
 
@@ -149,9 +141,6 @@ handshake_fail :: proc(h: ^Handshake) {
 	h.failed = true
 }
 
-// Does not derive or retain the early secret unless policy is set. A nil policy
-// is the default and returns Zero_RTT_Disabled without installing keys.
-// early_secret is HKDF-Extract(0, PSK). client_hello must be the offered hello.
 handshake_install_zero_rtt :: proc(
 	h: ^Handshake,
 	early_secret: []u8,
@@ -219,9 +208,6 @@ handshake_install_initial :: proc(
 	return .None, .None
 }
 
-// Client only. A transcript or ALPN failure discards every key and CRYPTO buffer.
-// After a HelloRetryRequest, client_hello is the second ClientHello and retry
-// carries the transcript before it, which must outlive the handshake.
 handshake_accept_client_hello :: proc(
 	h: ^Handshake,
 	shared_secret: [32]u8,
@@ -280,8 +266,6 @@ handshake_accept_client_hello :: proc(
 	return {}
 }
 
-// Existing TLS certificate, hostname, signature and Finished checks. Mismatched
-// transport parameters fail before those checks and still discard handshake state.
 handshake_authenticate_server :: proc(
 	h: ^Handshake,
 	client_hello, server_hello, handshake_messages: []u8,
@@ -388,7 +372,6 @@ handshake_client_finished :: proc(h: ^Handshake) -> ([]u8, Session_Error) {
 	return h.client_finished[:h.client_finished_len], .None
 }
 
-// Client has sent its Finished. 1-RTT packets stay refused until this call.
 handshake_note_finished_sent :: proc(h: ^Handshake) -> Session_Error {
 	if h == nil || h.failed {
 		return .Discarded
@@ -402,8 +385,6 @@ handshake_note_finished_sent :: proc(h: ^Handshake) -> Session_Error {
 	return .None
 }
 
-// RFC 9001 section 4.9.1. Client drops Initial keys when it first sends Handshake.
-// Server drops them when it first successfully processes Handshake.
 handshake_note_handshake_packet :: proc(h: ^Handshake, sent: bool) -> Session_Error {
 	if h == nil || h.failed {
 		return .Discarded
@@ -468,8 +449,6 @@ handshake_release_client_flight :: proc(h: ^Handshake) {
 	h.client_auth_allocator = {}
 }
 
-// Sender advances the 1-RTT write secret one phase. The read generation changes
-// only when a peer packet opens under the next key and IV.
 handshake_advance_one_rtt :: proc(h: ^Handshake) -> Session_Error {
 	if e := handshake_one_rtt_ready(h); e != .None {
 		return e
@@ -514,7 +493,6 @@ handshake_one_rtt_ready :: proc(h: ^Handshake) -> Session_Error {
 	return .None
 }
 
-// Handshake keys are dropped only once the handshake is confirmed.
 handshake_confirm :: proc(h: ^Handshake) -> Session_Error {
 	if h == nil || h.failed {
 		return .Discarded
@@ -550,8 +528,6 @@ handshake_ingest_crypto :: proc(
 	return e
 }
 
-// Records a packet number only after AEAD success. Reconstruction uses that
-// space's largest; before any success the expected number is 0.
 handshake_note_authenticated_pn :: proc(
 	h: ^Handshake,
 	level: Encryption_Level,
@@ -601,19 +577,11 @@ handshake_crypto_bytes :: proc(h: ^Handshake, level: Encryption_Level) -> ([]u8,
 	return crypto_reassembly_bytes(&h.crypto[int(level)])
 }
 
-// The AES contexts of a Handshake's 1-RTT keys, which its owner keeps beside
-// it (Connection.ciphers), keyed when the keys are installed or updated: every
-// packet after the handshake uses them, so none keys AES. The Handshake does
-// not hold them, so that its copies stay small; the other levels carry a few
-// packets each and key per packet. The read keys' next and previous
-// generations have theirs too (Packet_Generations), so that no open of a
-// 1-RTT packet keys AES, whatever its key phase bit.
 One_RTT_Ciphers :: struct {
 	read, write:      Packet_Cipher,
 	read_generations: Packet_Generations,
 }
 
-// Keys ciphers with h's 1-RTT keys.
 one_rtt_ciphers_key :: proc(ciphers: ^One_RTT_Ciphers, h: ^Handshake) {
 	packet_cipher_key(&ciphers.read, &h.one_rtt_read)
 	packet_cipher_key(&ciphers.write, &h.one_rtt_write)
@@ -626,8 +594,6 @@ one_rtt_ciphers_wipe :: proc(ciphers: ^One_RTT_Ciphers) {
 	packet_generations_wipe(&ciphers.read_generations)
 }
 
-// ciphers, when given, are h's 1-RTT ciphers (One_RTT_Ciphers), and so for
-// the other procedures below.
 handshake_payload_seal :: proc(
 	h: ^Handshake,
 	dst, header, plaintext: []u8,
@@ -748,8 +714,6 @@ handshake_header_protection_remove :: proc(
 Direction_Keys :: struct {
 	initial: ^Initial_Keys,
 	packet:  ^Packet_Keys,
-	// The 1-RTT keys' cipher, and for the read keys their other
-	// generations', when the caller gave them; nil at the other levels.
 	cipher:      ^Packet_Cipher,
 	generations: ^Packet_Generations,
 }
@@ -875,14 +839,7 @@ quic_server_resumed :: proc(hello: []u8) -> bool {
 	return e == nil && parameters.psk_selected
 }
 
-// Legacy symbols remain source compatible; fragment density no longer uses a
-// span table or returns Span_Exhausted. Normal TLS/H3 windows need no allocation.
 CRYPTO_SPAN_CAP :: 32
-// The largest window whose coverage a reassembly keeps inline (512 bytes):
-// a QUIC connection's own handshake windows (CONNECTION_CRYPTO_BYTES) fit,
-// and a larger window brings its coverage (crypto_reassembly_init), so a
-// handshake an established connection keeps holds no coverage it does not
-// use.
 CRYPTO_INLINE_WINDOW_MAX :: 4096
 CRYPTO_INLINE_COVERAGE_BYTES :: CRYPTO_INLINE_WINDOW_MAX / 8
 
@@ -896,21 +853,15 @@ Crypto_Error :: enum {
 	Coverage_Required,
 }
 
-// buf and optional external coverage are borrowed. Inline coverage is a value,
-// never a self-referential slice. Use clone for an independent transactional
-// preview: copying only buf would alias external coverage supplied by a caller.
 Crypto_Reassembly :: struct {
 	buf:                                    []u8,
 	span_count, contiguous, received_bytes: int,
 	discarded:                              bool,
-	// Its storage went back to its owner (connection_release_crypto): what
-	// the peer sends at its level is dropped, not refused.
 	released:                               bool,
 	_external_coverage:                     []u8,
 	_inline_coverage:                       [CRYPTO_INLINE_COVERAGE_BYTES]u8,
 }
 
-// Exact metadata budget; division avoids overflow for arbitrarily large slices.
 crypto_reassembly_coverage_size :: proc(storage_bytes: int) -> int {
 	if storage_bytes <= 0 {
 		return 0
@@ -937,8 +888,6 @@ crypto_reassembly_coverage :: proc(r: ^Crypto_Reassembly) -> []u8 {
 	return r._inline_coverage[:count]
 }
 
-// A larger window requires explicit caller-owned coverage; no clamp or hidden
-// heap allocation occurs. All size/alias validation precedes any owner mutation.
 crypto_reassembly_init :: proc(
 	r: ^Crypto_Reassembly,
 	storage: []u8,
@@ -1005,8 +954,6 @@ crypto_reassembly_bytes :: proc(r: ^Crypto_Reassembly) -> ([]u8, Crypto_Error) {
 	return r.buf[:r.contiguous], .None
 }
 
-// Independent preview storage must not overlap either source plane or owner.
-// Default-sized previews own coverage inline; larger previews supply coverage.
 crypto_reassembly_clone :: proc(
 	dst,
 	source: ^Crypto_Reassembly,
@@ -1073,8 +1020,6 @@ crypto_coverage_has :: proc(bits: []u8, offset: int) -> bool {
 	return bits[offset / 8] & (u8(1) << uint(offset % 8)) != 0
 }
 
-// Identical overlap is idempotent. Validate every overlapping byte before the
-// memmove, then update coverage in linear time. Fragment count is not a resource.
 crypto_reassembly_write :: proc(r: ^Crypto_Reassembly, offset: u64, data: []u8) -> Crypto_Error {
 	if r == nil || r.discarded {
 		return .Discarded
@@ -1129,7 +1074,6 @@ crypto_reassembly_write :: proc(r: ^Crypto_Reassembly, offset: u64, data: []u8) 
 	return .None
 }
 
-// One CRYPTO frame at the front of src. data borrows src.
 crypto_frame_decode :: proc(src: []u8) -> (offset: u64, data: []u8, consumed: int, err: Error) {
 	typ, w, e := varint_decode(src)
 
@@ -1164,7 +1108,6 @@ crypto_frame_decode :: proc(src: []u8) -> (offset: u64, data: []u8, consumed: in
 	return offset, src[p:p + n], p + n, .None
 }
 
-// Server read keys come only from the TLS engine's admitted early-secret event.
 handshake_install_zero_rtt_read :: proc(h: ^Handshake, traffic_secret: []u8) -> Session_Error {
 	if h == nil { return .Invalid_State }
 	if h.failed { return .Invalid_State }
@@ -1271,8 +1214,6 @@ handshake_remember_ticket :: proc(
 	return tls.quic_session_remember(session, h.resumption_master, message, scope, now)
 }
 
-// Matches the bounded TLS QUIC-extension profile. No allocation or retained
-// slices: the binding validates before publishing any parameter side effects.
 TRANSPORT_PARAMETERS_MAX :: 1024
 
 Transport_Parameter_Error :: enum {

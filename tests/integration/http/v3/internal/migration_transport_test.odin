@@ -100,7 +100,6 @@ migration_pool_test :: proc(t: ^testing.T, ipv6: bool) {
 	testing.expect_value(t, pool_migrate(&pool, "synthetic.invalid", port), .None)
 	current, _ := net.bound_endpoint(pool.slots[0].client.socket)
 	testing.expect(t, udp_close_on_exec(pool.slots[0].client.socket), "the migrated client's socket is close-on-exec")
-	// The new socket asks for the receive buffer the first one asked for.
 	migrated_buffer, _ := receive_buffer_of(pool.slots[0].client.socket)
 	testing.expect_value(t, migrated_buffer, receive_buffer_granted(t, RECEIVE_BUFFER))
 	testing.expect_value(
@@ -146,7 +145,6 @@ Migration_Server :: struct {
 	listener:        Server,
 	stop, validated: bool,
 	rebound_port:    int,
-	// The worker's steps, for h3_test_wait_read.
 	steps:           int,
 }
 Migration_Relay :: struct {
@@ -169,7 +167,6 @@ migration_relay_step :: proc(r: ^Migration_Relay) {
 
 	if e == nil && n > 0 {
 		r.client = from
-		// Rebind only application traffic: the handshake source stays stable.
 		if buf[0] & 0x80 == 0 {
 			r.moved = true
 		}
@@ -195,7 +192,6 @@ migration_relay_step :: proc(r: ^Migration_Relay) {
 }
 @(test)
 h3_independent_curl_survives_real_udp_nat_rebinding :: proc(t: ^testing.T) {
-	// curl's --max-time is 90 s for each of its runs, a hang guard.
 	testing.set_fail_timeout(t, 240 * time.Second)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
@@ -266,8 +262,6 @@ h3_independent_curl_survives_real_udp_nat_rebinding :: proc(t: ^testing.T) {
 		thread.join(relay_worker)
 	}
 
-	// The relay's port names the file: another run of this suite on the host
-	// shares the temporary directory, and its O_TRUNC must not empty this one.
 	output_path := temp_path(fmt.tprintf("webtools-h3-migration-curl-%d.txt", relay_address.port))
 	defer os.remove(output_path)
 	output, oe := os.open(output_path, {.Read, .Write, .Create, .Trunc})
@@ -301,8 +295,6 @@ h3_independent_curl_survives_real_udp_nat_rebinding :: proc(t: ^testing.T) {
 	}
 
 	status, we := os.process_wait(process)
-	// The relay passes on, and the server reads, the path-validation
-	// responses curl sent after the body.
 	testing.expect(t, h3_test_wait_read(&relay.steps, relay.front, relay.old_path, relay.new_path), "the relay read what curl sent")
 	sync.atomic_store(&relay.stop, true)
 	thread.join(relay_worker)

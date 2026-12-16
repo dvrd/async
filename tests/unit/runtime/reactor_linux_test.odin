@@ -32,8 +32,6 @@ epoll_interrupt_ends_a_wait_without_reporting_an_event :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.wake_fd, i32(-1))
 }
 
-// clock_tick reads time.tick_now's clock, and clock_wall time.now's: a
-// reading of one falls between two readings of the other.
 @(test)
 clocks_read_the_clocks_of_core_time :: proc(t: ^testing.T) {
 	before := time.tick_now()
@@ -48,10 +46,6 @@ clocks_read_the_clocks_of_core_time :: proc(t: ^testing.T) {
 	testing.expect(t, time.diff(wall, later) >= 0)
 }
 
-// epoll_pwait2's timeout: rounded up to the microsecond, never down, so a
-// deadline is never early; zero still polls; a negative timeout is no
-// timespec at all, a wait without end. epoll_pwait's fallback rounds up to the
-// millisecond.
 @(test)
 kernel_timespec_rounds_the_timeout_up_to_the_microsecond :: proc(t: ^testing.T) {
 	ts, bounded := reactor_kernel_timespec(0)

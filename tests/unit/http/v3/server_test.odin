@@ -42,8 +42,6 @@ h3_quic_stream_request :: proc(t: ^testing.T) {
 		open_endpoint(&server, p.server, .Server, see[:], ses[:], ser[:], sde[:], sds[:], sdb[:]) == nil,
 	)
 
-	// Real stream ownership admits unidirectional control/QPACK streams.
-	// A response stream remains unavailable before the peer opens its request.
 	control: [32]u8
 	settings := [?]Setting{{SETTING_QPACK_MAX_TABLE_CAPACITY, 220}}
 	cn, cerr, _ := encode_control(control[:], settings[:])
@@ -157,9 +155,6 @@ h3_quic_stream_request :: proc(t: ^testing.T) {
 
 	testing.expect(t, saw_headers && saw_body && saw_fin)
 
-	// Dynamic reference with no encoder stream. The decoder's Required
-	// Insert Count is not in the table, so accept_frame returns Blocked
-	// and leaves the QUIC bytes unparsed.
 	cap_buf: [8]u8
 	_, cap_err := encoder_set_capacity(&client.enc, cap_buf[:], 220)
 	testing.expect(t, cap_err == nil)
@@ -205,7 +200,6 @@ h3_quic_stream_request :: proc(t: ^testing.T) {
 	_, parsed, _, ok = stream_state(&server, blocked_id)
 	testing.expect(t, ok && parsed == 0 && sdb[0].used && sdb[0].id == blocked_id)
 
-	// DATA before HEADERS is a connection error and consumes nothing.
 	bad_id, bad_ok := local_bidi(.Client, 2)
 	testing.expect(t, bad_ok && bad_id == 8)
 	fn, ferr, fq := write_frame(&client, bad_id, FRAME_DATA, body[:], true)
@@ -248,8 +242,6 @@ handshake_release_count :: proc(user: rawptr) {
 	}
 }
 
-// A listener with no hook admits and reserves nothing. A hook that refuses
-// reserves nothing. A hook that allows sets the reservation.
 @(test)
 listener_handshake_admit_is_optional :: proc(t: ^testing.T) {
 	s: Server
@@ -264,8 +256,6 @@ listener_handshake_admit_is_optional :: proc(t: ^testing.T) {
 	testing.expect(t, reserved, "an allowance reserves")
 }
 
-// Closing a connection, and completing its handshake, each give the
-// reservation back once.
 @(test)
 live_close_releases_a_handshake_once :: proc(t: ^testing.T) {
 	calls := 0
@@ -318,7 +308,6 @@ h3_coalesced_bad_initial_does_not_hide_later_packet :: proc(t: ^testing.T) {
 	defer quic.handshake_fail(&s.hs)
 	live_ingest(s, datagram[:])
 	testing.expect(t, !s.dead && s.installed && s.hs.have_largest[0])
-	// The connection selected by the first destination cannot change mid-datagram.
 	other := auth_test_initial(
 		t,
 		.Client,
@@ -413,11 +402,6 @@ h3_request_field_limits_are_validated_and_advertised :: proc(t: ^testing.T) {
 	testing.expect(t, stream_buffer_size({}) >= 16 * 1024 + 128 * 16)
 }
 
-// The request streams a client may open at once are the listener's
-// max_request_streams, 100 by default (RFC 9114 section 6.1: "at least 100
-// request streams SHOULD be permitted at a time"), advertised as
-// initial_max_streams_bidi beside 16 unidirectional streams; a slot exists
-// for each at the largest setting.
 @(test)
 h3_request_stream_limit_is_configured_and_advertised :: proc(t: ^testing.T) {
 	advertised :: proc(params: []u8, id: u64) -> (u64, bool) {
@@ -467,9 +451,6 @@ h3_request_stream_limit_is_configured_and_advertised :: proc(t: ^testing.T) {
 	testing.expect(t, has_bidi && bidi == 7, "configured initial_max_streams_bidi")
 }
 
-// A full table does not give up a handshake whose address is proven and that
-// is still moving: with Retry every newcomer is proven, and each would evict
-// the one before it. One that has gone quiet is given up.
 @(test)
 h3_full_table_keeps_a_validated_handshake_in_progress :: proc(t: ^testing.T) {
 	s := new(Server)
@@ -500,10 +481,6 @@ h3_full_table_keeps_a_validated_handshake_in_progress :: proc(t: ^testing.T) {
 	testing.expect_value(t, listener_evict_candidate(s), 1)
 }
 
-
-// The client's control stream may carry an unknown frame larger than the
-// stream buffer: it is skipped as it arrives and the frames after it are
-// read. A MAX_PUSH_ID lower than the one before is H3_ID_ERROR.
 @(test)
 h3_server_control_stream_skips_large_unknown_frames :: proc(t: ^testing.T) {
 	s := new(Live)
@@ -545,10 +522,6 @@ h3_server_control_stream_skips_large_unknown_frames :: proc(t: ^testing.T) {
 	testing.expectf(t, strings.contains(s.reason, "H3_Id_Error"), "closed for %q", s.reason)
 }
 
-// A control, QPACK encoder or QPACK decoder stream the client ends with FIN
-// is a connection error H3_CLOSED_CRITICAL_STREAM (RFC 9114 section 6.2.1,
-// RFC 9204 section 4.2), whether it ends right after its type or after a
-// frame. A reserved (grease) stream that ends is dropped quietly.
 @(test)
 h3_server_critical_stream_closed_with_fin :: proc(t: ^testing.T) {
 	Case :: struct {
@@ -587,8 +560,6 @@ h3_server_critical_stream_closed_with_fin :: proc(t: ^testing.T) {
 	}
 }
 
-// An expired receive timeout is reported as .Would_Block (EAGAIN) by the
-// fork: live_step must take it, like .Timeout, as a quiet turn.
 @(test)
 h3_live_step_takes_would_block_as_an_idle_receive :: proc(t: ^testing.T) {
 	testing.expect(t, receive_idle(net.UDP_Recv_Error.Timeout))
@@ -598,9 +569,6 @@ h3_live_step_takes_would_block_as_an_idle_receive :: proc(t: ^testing.T) {
 	testing.expect(t, !receive_idle(net.UDP_Recv_Error.Invalid_Argument))
 }
 
-// The Endpoint helper decodes each frame whole from STREAM_CAP octets: a
-// frame that cannot fit fails instead of waiting for input forever. A push
-// stream from a client is H3_STREAM_CREATION_ERROR.
 @(test)
 h3_endpoint_rejects_frames_over_its_buffer_and_client_push :: proc(t: ^testing.T) {
 	ep := new(Endpoint)
@@ -620,9 +588,6 @@ h3_endpoint_rejects_frames_over_its_buffer_and_client_push :: proc(t: ^testing.T
 	testing.expect(t, inbound.error == Error_Code.H3_Stream_Creation_Error && inbound.scope == .Connection)
 }
 
-// A server has no use for Retry or Version Negotiation packets (RFC 9000
-// sections 17.2.1 and 17.2.5): one addressed to a connection, mid-handshake or
-// adopted, is dropped, with no state change, no close and no answer.
 @(test)
 h3_server_ignores_retry_and_version_negotiation :: proc(t: ^testing.T) {
 	scid := "serverid-16bytes"
@@ -667,8 +632,6 @@ h3_server_ignores_retry_and_version_negotiation :: proc(t: ^testing.T) {
 	}
 }
 
-// Only servers push: a push stream a client opens on the live server closes
-// the connection with H3_STREAM_CREATION_ERROR (RFC 9114 section 6.2.2).
 @(test)
 h3_live_server_refuses_a_client_push_stream :: proc(t: ^testing.T) {
 	s := new(Live)
@@ -682,10 +645,6 @@ h3_live_server_refuses_a_client_push_stream :: proc(t: ^testing.T) {
 	testing.expectf(t, strings.contains(s.reason, "H3_Stream_Creation_Error"), "closed for %q", s.reason)
 }
 
-// A connection a local deadline closed keeps answering the peer: its
-// datagrams reach the transport, which owes the retained CONNECTION_CLOSE on
-// the 1st, 2nd, 4th, ... of them (RFC 9000 section 10.2.1), as it does for a
-// connection die ended. A lost close then costs the peer one round trip.
 @(test)
 h3_deadline_closed_connection_answers_datagrams_with_its_close :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -696,7 +655,6 @@ h3_deadline_closed_connection_answers_datagrams_with_its_close :: proc(t: ^testi
 	defer close_live_pair(p)
 	live_deadline_close(s)
 	assert(s.timeout_closing && !s.dead)
-	// The transport seals the close on its next pump and keeps it.
 	packet: [1200]u8
 	n, pe := quic.pump(&s.transport, transport_now_us(), packet[:])
 	assert(pe == .None && n > 0)
@@ -712,7 +670,6 @@ no_certificate :: proc(hello: ^tls.Client_Hello_Info, user: rawptr) -> ^tls.Cert
 	return nil
 }
 
-// A server and the peer table its listener walks.
 Test_Server :: struct {
 	server: Server,
 	peers:  [8]^quic.Server_Conn,
@@ -738,12 +695,6 @@ test_server_close :: proc(ts: ^Test_Server) {
 	free(ts)
 }
 
-// The stream-to-slot index follows every claim, release and return of a
-// slot: after each step of a fixed-seed random sequence over request and
-// unidirectional ids, live_slot_find agrees with a scan of the slots
-// (live_in_stream_scan) for every id, and the count of open requests agrees
-// with a count of the slots. The sequence fills the table, thins it, and
-// then gives every slot back.
 @(test)
 h3_live_slot_index_agrees_with_the_scan :: proc(t: ^testing.T) {
 	s := new(Live)
@@ -765,8 +716,6 @@ h3_live_slot_index_agrees_with_the_scan :: proc(t: ^testing.T) {
 
 	for step in 0 ..< 6000 {
 		id := ids[roll(&state, len(ids))]
-		// Open more often early, give back more often late: the table fills,
-		// then drains.
 		opens := 3 if step < 3000 else 1
 
 		kind := roll(&state, 5)
@@ -819,8 +768,6 @@ h3_live_slot_index_agrees_with_the_scan :: proc(t: ^testing.T) {
 	}
 }
 
-// An established connection whose earliest timer is each of its timers in
-// turn: live_next_due is that one.
 @(test)
 h3_live_next_due_is_the_earliest_timer :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -891,9 +838,6 @@ h3_live_next_due_is_the_earliest_timer :: proc(t: ^testing.T) {
 
 H3_SERVICE_FAR :: max(i64) - 1
 
-// server_service passes by an established connection with nothing in flight,
-// no datagram since it last sent and no timer due; a datagram, a due timer,
-// control octets waiting, a shutdown or an open request has it serviced.
 @(test)
 h3_server_service_passes_by_a_quiet_connection :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -941,14 +885,11 @@ h3_server_service_passes_by_a_quiet_connection :: proc(t: ^testing.T) {
 	serviced(t, s, p, true, "a GOAWAY from the peer")
 	p.shutdown = {}
 	serviced(t, s, p, false, "quiet again")
-	// Every connection that served a request records it for its GOAWAY.
 	p.shutdown.have_admitted = true
 	p.shutdown.highest_admitted = 8
 	serviced(t, s, p, false, "quiet after admitting requests")
 	p.shutdown = {}
 
-	// A request opens with a datagram: the service that takes it finds the
-	// connection busy, and passes it by on no later step.
 	_ = live_in_stream(p, 0)
 	p.bytes_in += 100
 	server_service(&s.ln, true)
@@ -957,9 +898,6 @@ h3_server_service_passes_by_a_quiet_connection :: proc(t: ^testing.T) {
 	testing.expect(t, !live_service_skips(p, transport_now_us()), "an open request is serviced")
 }
 
-// listener_next_wait takes a connection server_service passes by at the due
-// time it recorded, without walking its slots; any other connection's timers
-// are read again.
 @(test)
 h3_listener_next_wait_reads_a_quiet_connection_from_its_due_time :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -982,21 +920,15 @@ h3_listener_next_wait_reads_a_quiet_connection_from_its_due_time :: proc(t: ^tes
 	server_service(&s.ln, true)
 	testing.expect(t, live_service_skips(p, transport_now_us()), "a quiet connection is passed by")
 
-	// A due time the connection's own timers do not hold: only the record
-	// gives it.
 	p.next_due_us = transport_now_us() + 5 * quic.MICROS
 	wait, armed, write := listener_next_wait(s)
 	testing.expectf(t, armed && !write && wait <= 5 * time.Millisecond, "the recorded due time: %v %v %v", wait, armed, write)
 
-	// A datagram since it last sent: its timers are read, not the record.
 	p.bytes_in += 100
 	wait, armed, _ = listener_next_wait(s)
 	testing.expectf(t, armed && wait > 5 * time.Millisecond, "its own timers: %v %v", wait, armed)
 }
 
-// An established connection holding one request the peer has not finished,
-// under an application that marks its changes (Live_Config.marks_changes),
-// on the test server's first peer.
 held_live_open :: proc(t: ^testing.T, s: ^Server, ts: ^Test_Server) -> (^Live, ^Pair) {
 	p := new(Live)
 	pair := open_live_pair(t, p)
@@ -1015,8 +947,6 @@ held_live_open :: proc(t: ^testing.T, s: ^Server, ts: ^Test_Server) -> (^Live, ^
 	return p, pair
 }
 
-// Whether one server_service pass at the end of a turn serviced p: only a
-// serviced connection records a new due time.
 held_serviced :: proc(s: ^Server, p: ^Live) -> bool {
 	p.next_due_us = H3_SERVICE_FAR
 	server_service(&s.ln, true)
@@ -1024,11 +954,6 @@ held_serviced :: proc(s: ^Server, p: ^Live) -> bool {
 	return p.next_due_us != H3_SERVICE_FAR
 }
 
-// A connection holding a request is passed by while nothing about it
-// changed, when the application marks its changes; a datagram, a due timer
-// or a mark (its own, or every connection's) has it serviced on the next
-// pass, and only that one. Without marks_changes, or before its handshake
-// completed, it is serviced on every pass.
 @(test)
 h3_server_service_passes_by_a_held_connection :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -1046,7 +971,6 @@ h3_server_service_passes_by_a_held_connection :: proc(t: ^testing.T) {
 	testing.expect(t, !p.marked, "the service left nothing to the next pass")
 	testing.expect(t, !held_serviced(s, p), "held, nothing changed")
 
-	// The due time server_service recorded.
 	server_service(&s.ln, true)
 	p.next_due_us = transport_now_us()
 	testing.expect(t, !live_service_skips(p, transport_now_us()), "a due timer")
@@ -1063,8 +987,6 @@ h3_server_service_passes_by_a_held_connection :: proc(t: ^testing.T) {
 	testing.expect(t, held_serviced(s, p), "every connection's mark")
 	testing.expect(t, !held_serviced(s, p), "taken")
 
-	// A mark made while the connection is not serviced (a turn's earlier
-	// step, its socket not yet empty) waits for the step that services it.
 	listener_mark(s, p.serial)
 	p.next_due_us = H3_SERVICE_FAR
 	server_service(&s.ln, false)
@@ -1086,11 +1008,6 @@ h3_server_service_passes_by_a_held_connection :: proc(t: ^testing.T) {
 	testing.expect(t, !held_serviced(s, p), "complete")
 }
 
-// The due time of a connection holding requests: the response tick (the
-// next whole LISTENER_MAX_WAIT) at the latest, the request deadline of a request the
-// peer has not finished or whose handler has not answered (phases off), and
-// a done tunnel's closing deadline. An answered request, a tunnel's handler
-// and a request under phases have no request deadline here.
 @(test)
 h3_live_held_due_counts_every_held_timer :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -1143,9 +1060,6 @@ h3_live_held_due_counts_every_held_timer :: proc(t: ^testing.T) {
 	testing.expect(t, live_held_due(p, now) <= now + 300_000, "a done tunnel closing")
 }
 
-// A service that leaves work only another pass takes up marks the
-// connection: a QPACK cancellation waiting for room, a request waiting for
-// the encoder stream, a unidirectional stream with octets not parsed.
 @(test)
 h3_live_service_unfinished_names_the_work_left :: proc(t: ^testing.T) {
 	p := new(Live)
@@ -1173,8 +1087,6 @@ h3_live_service_unfinished_names_the_work_left :: proc(t: ^testing.T) {
 	testing.expect(t, !live_service_unfinished(p), "parsed")
 }
 
-// A service whose connection is left with unfinished work (here a request
-// waiting for the encoder stream) does not pass it by on the next pass.
 @(test)
 h3_server_service_keeps_unfinished_work_serviced :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -1201,8 +1113,6 @@ h3_server_service_keeps_unfinished_work_serviced :: proc(t: ^testing.T) {
 	testing.expect(t, held_serviced(s, p), "serviced again")
 }
 
-// listener_next_wait takes a held connection that server_service passes by
-// at the due time it recorded; a marked one has its timers read.
 @(test)
 h3_listener_next_wait_reads_a_held_connection_from_its_due_time :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -1229,9 +1139,6 @@ h3_listener_next_wait_reads_a_held_connection_from_its_due_time :: proc(t: ^test
 	testing.expect(t, !live_service_skips(p, transport_now_us()), "marked")
 }
 
-// Within a burst (a pass that is not complete) an established connection
-// with nothing due is left to the complete pass, even when it took a
-// datagram; one whose timer is due is serviced at once.
 @(test)
 h3_server_service_within_a_burst_takes_only_what_is_due :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -1260,9 +1167,6 @@ h3_server_service_within_a_burst_takes_only_what_is_due :: proc(t: ^testing.T) {
 	testing.expect_value(t, established.sent_bytes_in, established.bytes_in)
 }
 
-// The count of open requests follows the slots: a request of the peer counts
-// from its claim to its release or its slot's return, a unidirectional
-// stream never does.
 @(test)
 h3_open_requests_count_follows_the_slots :: proc(t: ^testing.T) {
 	s := new(Live)
@@ -1285,10 +1189,6 @@ h3_open_requests_count_follows_the_slots :: proc(t: ^testing.T) {
 	testing.expect(t, !live_requests_in_flight(s))
 }
 
-// A request stream takes one block of its listener's request pool for its
-// buffer, field table and octets and response wire at once, and gives it
-// back when its slot is reused, for the next request; nothing is allocated.
-// A request that finds the pool empty gets no block, and the pool counts it.
 @(test)
 h3_finished_request_block_serves_the_next_request :: proc(t: ^testing.T) {
 	pool := request_test_pool(2)
@@ -1333,8 +1233,6 @@ h3_finished_request_block_serves_the_next_request :: proc(t: ^testing.T) {
 	testing.expect_value(t, budget.block_pool_out(&pool.pool), 0)
 }
 
-// A request block reused by the next request, on any connection, holds none
-// of the octets or fields the last one wrote into it.
 @(test)
 h3_reused_request_block_holds_none_of_the_last_request :: proc(t: ^testing.T) {
 	pool := request_test_pool(1)
@@ -1367,9 +1265,6 @@ h3_reused_request_block_holds_none_of_the_last_request :: proc(t: ^testing.T) {
 	live_slot_clear(peers[1], next)
 }
 
-// A page taken from a page pool whose memory holds anything (never zeroed,
-// or left so by another taker) has every slot empty: the page is zeroed
-// whole when taken, so no slot of it reads as in use or holds a pointer.
 @(test)
 h3_slot_page_from_a_dirty_pool_is_empty :: proc(t: ^testing.T) {
 	region, failed := mem.alloc_bytes(SLOT_PAGE_BYTES, budget.BLOCK_ALIGNMENT)
@@ -1393,10 +1288,6 @@ h3_slot_page_from_a_dirty_pool_is_empty :: proc(t: ^testing.T) {
 	testing.expect_value(t, budget.block_pool_out(&pages), 0)
 }
 
-// A stream that finds no slot page because the page pool is empty is told
-// apart from one that finds the connection's slots all taken: the first is
-// the listener's memory, which the receive path does not charge to the
-// peer's glitch budget.
 @(test)
 h3_slot_claim_tells_an_empty_page_pool :: proc(t: ^testing.T) {
 	pages: budget.Block_Pool
@@ -1407,7 +1298,6 @@ h3_slot_claim_tells_an_empty_page_pool :: proc(t: ^testing.T) {
 	defer live_slots_free(s)
 	s.config.page_pool = &pages
 
-	// The first page is the connection's own.
 	for i in 0 ..< LIVE_SLOT_PAGE {
 		slot, exhausted := live_slot_claim(s, u64(4 * i))
 		testing.expect(t, slot != nil && !exhausted)
@@ -1419,8 +1309,6 @@ h3_slot_claim_tells_an_empty_page_pool :: proc(t: ^testing.T) {
 	testing.expect_value(t, pages.stats.exhausted, 1)
 }
 
-// A fixed request pool of count blocks of the default configuration's
-// stride, over storage of its own.
 Request_Test_Pool :: struct {
 	pool:   budget.Block_Pool,
 	region: []u8,
@@ -1437,16 +1325,12 @@ request_test_pool :: proc(count: int) -> Request_Test_Pool {
 
 request_test_pool_destroy :: proc(pool: ^Request_Test_Pool) {
 	budget.block_pool_destroy(&pool.pool)
-	// The pool poisoned the blocks given back; the memory outlives it.
 	sanitizer.address_unpoison(pool.region)
 	_ = mem.free_bytes(pool.region)
 }
 
 REQUEST_TEST_OCTETS :: 300
 
-// Writes a request's octets into each part of slot's request block, as its
-// stream's reads, its decoded head and its response do, and marks them as
-// they do.
 request_block_write :: proc(slot: ^In_Stream) {
 	mem.set(raw_data(slot.buf), 0xa5, REQUEST_TEST_OCTETS)
 	used_mark(&slot.buf_used, REQUEST_TEST_OCTETS)
@@ -1459,11 +1343,6 @@ request_block_write :: proc(slot: ^In_Stream) {
 	used_mark(&slot.wire_used, 64)
 }
 
-// Paces m for 1 ms of the turn clock at a 100 us RTT and a window of one
-// datagram, waking only when wait_of says, as a listener or lane with no ACK to
-// wake it would, and returns the datagrams it sent. The pacer releases one
-// every 80 us (4/5 of the RTT for the window), 12 in the millisecond; woken
-// only at whole milliseconds it would send 1.
 pace_one_millisecond :: proc(
 	t: ^testing.T,
 	m: ^quic.Recovery,
@@ -1503,9 +1382,6 @@ pace_one_millisecond :: proc(
 	return sent
 }
 
-// A connection held only by its pacer, at a 100 us RTT and with no ACK coming
-// to wake the listener, is woken when the pacer releases its next datagram
-// within the millisecond, so it sends at its pacing rate.
 @(test)
 h3_listener_wakes_a_paced_connection_within_the_millisecond :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -1534,10 +1410,6 @@ h3_listener_wakes_a_paced_connection_within_the_millisecond :: proc(t: ^testing.
 	testing.expectf(t, sent >= 12, "sent %d datagrams in 1 ms, want 12", sent)
 }
 
-// A deadline 300 ms and 500 ns away is due at 300.001 ms, never at 300 ms: a
-// request's deadline and the duration limit are rounded up to the
-// microsecond when they are set (duration_us), and live_held_due,
-// live_next_due and listener_next_wait report them so.
 @(test)
 h3_deadlines_are_rounded_up_to_the_microsecond :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -1580,10 +1452,6 @@ h3_deadlines_are_rounded_up_to_the_microsecond :: proc(t: ^testing.T) {
 	testing.expect_value(t, live_next_due(p, now), now + 300_001)
 }
 
-// A deadline already passed is due at its own time, not at the moment it is
-// asked about: asked again a millisecond later, the listener
-// reports the same due time, so h3_server_resume sees a timer left due rather
-// than one that moves on each resume.
 @(test)
 h3_passed_deadline_keeps_its_due_time :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -1625,12 +1493,6 @@ h3_passed_deadline_keeps_its_due_time :: proc(t: ^testing.T) {
 	live_release(p, slot, .Completed)
 }
 
-// A connection that closed after its graceful shutdown holds the listener no
-// longer, whatever its stream buffers still hold: the close does not wait
-// for the second GOAWAY to be acknowledged (server_shutdown_progress), and
-// once closed nothing is acknowledged. The listener used to stay pending
-// until the closing period of three PTOs ended, which a starved peer's RTT
-// samples stretched past ten seconds.
 @(test)
 listener_pending_ends_when_the_connection_closed :: proc(t: ^testing.T) {
 	state := new(Live)
@@ -1663,11 +1525,6 @@ listener_pending_ends_when_the_connection_closed :: proc(t: ^testing.T) {
 	testing.expect(t, !listener_pending(&listener), "a failed connection that sent its CONNECTION_CLOSE")
 }
 
-// A connection that leaves the ready set and comes back, again and again,
-// holds one entry in the due heap while out and none while in: the heap
-// never holds more entries than connections out of the set, and needs no
-// compaction. Before, each return left a stale entry, and a full heap
-// was compacted in one pass over all of it.
 @(test)
 h3_due_heap_holds_one_entry_per_waiting_connection :: proc(t: ^testing.T) {
 	s := new(Server)
@@ -1710,8 +1567,6 @@ h3_due_heap_holds_one_entry_per_waiting_connection :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(s.due), 0)
 }
 
-// Taking an entry out of the middle of the due heap keeps it a heap, and
-// every other connection's recorded place (Live.due_at) its entry's.
 @(test)
 h3_due_heap_keeps_order_and_places_after_a_removal :: proc(t: ^testing.T) {
 	COUNT :: 15
@@ -1762,7 +1617,6 @@ h3_due_heap_keeps_order_and_places_after_a_removal :: proc(t: ^testing.T) {
 
 	check(t, s)
 
-	// From the middle, then the root, then the last.
 	for place in ([3]int{COUNT / 2, 0, len(s.due) - 3}) {
 		server_ready_enter(live_of(s.peers[s.due[place].index]))
 		check(t, s)
@@ -1771,10 +1625,6 @@ h3_due_heap_keeps_order_and_places_after_a_removal :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(s.due), COUNT - 3)
 }
 
-// A connection's stream slots past the first page are taken a page at a
-// time when streams need them, and the page is given back once none of its
-// slots is in use: an idle connection holds the first page only. Before,
-// every connection held all LIVE_STREAMS slots, 120,960 bytes.
 @(test)
 h3_stream_slot_pages_come_and_go_with_streams :: proc(t: ^testing.T) {
 	p := new(Live)
@@ -1789,7 +1639,6 @@ h3_stream_slot_pages_come_and_go_with_streams :: proc(t: ^testing.T) {
 
 	testing.expect(t, p.in_pages[1] != nil, "a second page for the ninth stream")
 
-	// The streams on the second page end; the first page's stay.
 	for slot in slots[LIVE_SLOT_PAGE:] {
 		live_slot_clear(p, slot)
 	}
@@ -1801,10 +1650,6 @@ h3_stream_slot_pages_come_and_go_with_streams :: proc(t: ^testing.T) {
 	testing.expect(t, size_of(Live) < 200 * 1024, "a Live holds one page of slots in place")
 }
 
-// A peer's unidirectional stream gives its receive buffer back once it holds
-// no part of a frame, and keeps it while it holds one; a request stream
-// keeps its own. Before, the peer's control and QPACK streams held theirs
-// (18 KB each) for the connection's life.
 @(test)
 h3_idle_peer_streams_give_their_buffers_back :: proc(t: ^testing.T) {
 	p := new(Live)
@@ -1818,7 +1663,6 @@ h3_idle_peer_streams_give_their_buffers_back :: proc(t: ^testing.T) {
 		assert(live_slot_buffer(p, slot))
 	}
 
-	// The encoder stream holds the start of an instruction.
 	encoder.contig = 3
 	live_slot_buffers_settle(p)
 	testing.expect(t, control.buf == nil, "the drained control stream gave its buffer back")
@@ -1828,9 +1672,6 @@ h3_idle_peer_streams_give_their_buffers_back :: proc(t: ^testing.T) {
 	testing.expect(t, control.buf != nil, "the next octets take a buffer again")
 }
 
-// An allocator that counts each block it gives back, freed or moved by a
-// reallocation, that still holds a nonzero octet: storage that held a
-// request, a response or a QPACK instruction must be wiped before it goes.
 Wipe_Check :: struct {
 	backing:  mem.Allocator,
 	given:    int,
@@ -1851,8 +1692,6 @@ wipe_check_proc :: proc(
 ) -> ([]byte, mem.Allocator_Error) {
 	check := cast(^Wipe_Check)data
 	gives := mode == .Free || mode == .Resize || mode == .Resize_Non_Zeroed
-	// Every block starts zeroed, so a nonzero octet in one given back was
-	// written by its holder.
 	mode := mode
 	if mode == .Alloc_Non_Zeroed do mode = .Alloc
 
@@ -1870,12 +1709,6 @@ wipe_check_proc :: proc(
 	return check.backing.procedure(check.backing.data, mode, size, alignment, old_memory, old_size, location)
 }
 
-// A connection's request storage is wiped whenever it is given back: a
-// finished request's block (here a connection stepped alone, which takes its
-// blocks from its allocator), a request body that grew, an idle stream's
-// receive buffer, a page of slots, and every slot when the connection ends.
-// Before, each went back to the heap with the request's octets in it (the
-// body's growth left them in the block append moved from).
 @(test)
 h3_request_storage_is_wiped_when_given_back :: proc(t: ^testing.T) {
 	check := Wipe_Check { backing = context.allocator }
@@ -1902,7 +1735,6 @@ h3_request_storage_is_wiped_when_given_back :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(slot.request_body), len(body))
 	wiped_delete_dynamic(&slot.request_body)
 
-	// Finished requests give their blocks back.
 	for slot in slots[1:6] {
 		live_slot_free(p, slot)
 	}
@@ -1914,8 +1746,6 @@ h3_request_storage_is_wiped_when_given_back :: proc(t: ^testing.T) {
 	testing.expect(t, control.buf == nil)
 	live_slot_clear(p, control)
 
-	// The second page's streams end as application.odin ends a stream: its
-	// block given back, then the slot.
 	for slot in slots[LIVE_SLOT_PAGE:] {
 		live_slot_free(p, slot)
 		live_slot_clear(p, slot)
@@ -1928,10 +1758,6 @@ h3_request_storage_is_wiped_when_given_back :: proc(t: ^testing.T) {
 	testing.expectf(t, check.unwiped == 0, "%d of %d blocks went back holding octets", check.unwiped, check.given)
 }
 
-// The stream-to-slot index keeps its runs of entries short for the streams a
-// peer holds open, consecutive ids of each kind (live_slot_hash scatters
-// them): a removal walks one run (live_slot_unindex), and lookups stay
-// within it.
 @(test)
 h3_live_slot_index_runs_are_short_for_consecutive_ids :: proc(t: ^testing.T) {
 	s := new(Live)
@@ -1947,7 +1773,6 @@ h3_live_slot_index_runs_are_short_for_consecutive_ids :: proc(t: ^testing.T) {
 		}
 
 		longest, run := 0, 0
-		// Twice round, so a run across the end of the table counts whole.
 		for i in 0 ..< 2 * LIVE_SLOT_INDEX {
 			if s.slot_index[i % LIVE_SLOT_INDEX].slot == 0 {
 				run = 0
@@ -1968,11 +1793,6 @@ h3_live_slot_index_runs_are_short_for_consecutive_ids :: proc(t: ^testing.T) {
 	}
 }
 
-// Live.slot_used holds a bit for each slot in use, through any run of claims
-// and clears, and live_slot_claim takes the slot a scan of the slots finds:
-// the lowest free one of a page held, else the first of the first page not
-// held. Requests and unidirectional streams are claimed and cleared in random
-// order, so slots of held pages are reused and pages are taken.
 @(test)
 h3_slot_claim_takes_the_lowest_free_slot_by_the_pages_bits :: proc(t: ^testing.T) {
 	s := new(Live)

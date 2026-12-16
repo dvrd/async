@@ -40,12 +40,9 @@ scope_tree_open_paths_return_accounting_to_zero_after_close :: proc(t: ^testing.
 	testing.expect(t, usage(tree.connection).used.bytes >= 300)
 	testing.expect_value(t, usage(server).used.bytes, usage(tree.connection).used.bytes)
 
-	// An operation refused by its own limit leaves the connection's charge alone.
 	_, refused := mem.alloc_bytes(8192, 16, operation)
 	testing.expect_value(t, refused, mem.Allocator_Error.Out_Of_Memory)
 
-	// Closing the operation keeps the outstanding allocation charged until it is
-	// freed, and closes the operation scope to new charges.
 	operation_scope, _ := retain_scope(tree.operation)
 	scope_tree_close_operation(&tree)
 	testing.expect(t, !managed(tree.operation) && tree.binding == (Binding{}))
@@ -56,7 +53,6 @@ scope_tree_open_paths_return_accounting_to_zero_after_close :: proc(t: ^testing.
 	testing.expect_value(t, usage(operation_scope).used.bytes, u64(0))
 	release_scope(&operation_scope)
 
-	// A second operation opens on the same connection.
 	next, ne := scope_tree_open_operation(&tree, {bytes = 4096}, heap)
 	testing.expect_value(t, ne, nil)
 	body, be := mem.alloc_bytes(64, 16, next)
@@ -126,7 +122,6 @@ scope_tree_adopt_operation_checks_coverage_and_returns_accounting_to_zero :: pro
 	assert(ie == nil)
 	managed := allocator(inherited)
 
-	// A Binding's allocator must cover the adopted scope: charge it or a descendant.
 	tree: Scope_Tree
 	_, uncovered := scope_tree_adopt_operation(&tree, sibling, managed)
 	testing.expect_value(t, uncovered, Scope_Error.Invalid_Config)
@@ -134,7 +129,6 @@ scope_tree_adopt_operation_checks_coverage_and_returns_accounting_to_zero :: pro
 	testing.expect_value(t, other, Scope_Error.Foreign_Root)
 	testing.expect(t, tree == (Scope_Tree{}), "a refusal leaves the tree as it was")
 
-	// A covered scope keeps the caller's Binding, retained by the tree.
 	adopted, ae := scope_tree_adopt_operation(&tree, parent, managed)
 	testing.expect_value(t, ae, nil)
 	testing.expect(t, adopted == managed)
@@ -148,7 +142,6 @@ scope_tree_adopt_operation_checks_coverage_and_returns_accounting_to_zero :: pro
 	scope_tree_close(&tree)
 	testing.expect(t, !usage(parent).closed, "an adopted scope is never closed by the tree")
 
-	// A plain backing is charged to the adopted scope through a new Binding.
 	charged, ce := scope_tree_adopt_operation(&tree, child, heap)
 	testing.expect_value(t, ce, nil)
 	testing.expect(t, is_managed_allocator(charged))
@@ -160,14 +153,12 @@ scope_tree_adopt_operation_checks_coverage_and_returns_accounting_to_zero :: pro
 	assert(mem.free_bytes(bytes, charged) == nil)
 	scope_tree_close(&tree)
 
-	// An aggregating backing cannot release one allocation's charge.
 	arena: mem.Arena
 	storage: [256]u8
 	mem.arena_init(&arena, storage[:])
 	_, cached := scope_tree_adopt_operation(&tree, child, mem.arena_allocator(&arena))
 	testing.expect_value(t, cached, Allocator_Error.Invalid_Config)
 
-	// A zero scope over a plain backing changes nothing.
 	plain, pe := scope_tree_adopt_operation(&tree, {}, heap)
 	testing.expect_value(t, pe, nil)
 	testing.expect(t, plain == heap)
@@ -231,7 +222,6 @@ scope_tree_refused_operation_leaves_the_tree_as_it_was :: proc(t: ^testing.T) {
 	scope_tree_close(&tree)
 	testing.expect_value(t, usage(server).scope_nodes, u64(1))
 
-	// A full-depth server cannot hold a connection.
 	deepest := server
 	chain: [MAX_DEPTH]Scope
 	for depth in 1 ..< MAX_DEPTH {
@@ -247,8 +237,6 @@ scope_tree_refused_operation_leaves_the_tree_as_it_was :: proc(t: ^testing.T) {
 	}
 }
 
-// Closing an operation closes the Binding the tree made for it, and only that:
-// one adopted from the caller's allocator stays open for its owner.
 @(test)
 scope_tree_closes_the_operation_binding_it_made :: proc(t: ^testing.T) {
 	root, re := create_root({bytes = 1 << 20})

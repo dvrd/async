@@ -10,7 +10,6 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 
-// A leaf expiry long after any clock these tests run under.
 resumption_test_not_after :: proc() -> time.Time {
 	return time.from_nanoseconds(4102444800 * 1000000000)
 }
@@ -168,8 +167,6 @@ resumption_retry_rebinds_without_early_data :: proc(t: ^testing.T) {
 	testing.expect(t, psk_at > 0 && hello_u16(ch2, psk_at) == EXTENSION_PRE_SHARED_KEY)
 	testing.expect(t, resumption_extension_offset(ch2, RETRY_COOKIE_EXTENSION) > 0)
 	testing.expect(t, resumption_extension_offset(ch2, RETRY_COOKIE_EXTENSION) < psk_at)
-	// RFC 8446 sections 4.2.11.2 and 4.4.1: ClientHello1 enters the binder
-	// transcript as message_hash, 0xfe 00 00 Hash.length Hash(ClientHello1).
 	message_hash: [4 + sha2.DIGEST_SIZE_256]u8
 	message_hash[0], message_hash[3] = 0xfe, sha2.DIGEST_SIZE_256
 	ch1_hash: sha2.Context_256
@@ -272,7 +269,6 @@ resumption_flight_keeps_certificate_checks :: proc(t: ^testing.T) {
 	conn.phase = .Handshake_Pending
 	resumption_test_install(conn, shared, session.psk[:])
 	conn.psk_selected = true
-	// The failed verify above cleared the offer; this ClientHello made it.
 	conn.offered_session = &conn.offered
 	early_ee := []u8{8, 0, 0, 6, 0, 4, 0x00, 0x2a, 0x00, 0x00}
 	early := engine_handshake_server_flight_verify(conn, early_ee)
@@ -281,7 +277,6 @@ resumption_flight_keeps_certificate_checks :: proc(t: ^testing.T) {
 	conn.phase = .Handshake_Pending
 	resumption_test_install(conn, shared, session.psk[:])
 	conn.psk_selected = true
-	// The failed verify above cleared the offer; this ClientHello made it.
 	conn.offered_session = &conn.offered
 	cert_flight: [11]u8
 	copy(cert_flight[:], ee)
@@ -292,7 +287,6 @@ resumption_flight_keeps_certificate_checks :: proc(t: ^testing.T) {
 	conn.phase = .Handshake_Pending
 	resumption_test_install(conn, shared, session.psk[:])
 	conn.psk_selected = true
-	// The failed verify above cleared the offer; this ClientHello made it.
 	conn.offered_session = &conn.offered
 	resumed := engine_handshake_server_flight_verify(conn, flight[:])
 	testing.expect_value(t, resumed, nil)
@@ -301,17 +295,12 @@ resumption_flight_keeps_certificate_checks :: proc(t: ^testing.T) {
 	testing.expect_value(t, kerr, Error(Handshake_Error.Early_Data_Disabled))
 }
 
-// A NewSessionTicket the connection refuses (lifetime 0 means discard, RFC
-// 8446 section 4.6.1) leaves the borrowed Config.session exactly as it was:
-// an earlier connection's unverified session is not relabelled with this
-// connection's verification, ALPN or roots, and is not put in the cache.
 @(test)
 resumption_refused_ticket_leaves_the_borrowed_session_alone :: proc(t: ^testing.T) {
 	master: [32]u8
 	for i in 0 ..< 32 {
 		master[i] = 0x55
 	}
-	// The session an unverified connection stored.
 	session: Session
 	defer session_clear(&session)
 	stored := [?]u8{
@@ -333,7 +322,6 @@ resumption_refused_ticket_leaves_the_borrowed_session_alone :: proc(t: ^testing.
 	}
 	before := session
 
-	// A verifying connection, with another ALPN, whose ticket has lifetime 0.
 	cache: Session_Cache
 	defer session_cache_clear(&cache)
 	conn := new(Conn)
@@ -368,7 +356,6 @@ resumption_refused_ticket_leaves_the_borrowed_session_alone :: proc(t: ^testing.
 	testing.expect(t, session.psk == before.psk)
 	testing.expect(t, session_cache_lookup(&cache, "example.com", time.now()) == nil)
 
-	// An accepted ticket replaces the session and labels it with this connection.
 	message[4 + 3] = 100
 	testing.expect_value(t, application_post_message(conn, message[:], true), nil)
 	testing.expect(t, session.usable && session.verified)
@@ -378,9 +365,6 @@ resumption_refused_ticket_leaves_the_borrowed_session_alone :: proc(t: ^testing.
 	crypto.zero_explicit(&before, size_of(before))
 }
 
-// session_cache_lookup returns the slot itself; putting that slot back (with
-// a newer ticket written through it) keeps it instead of clearing the slot
-// before the copy and storing the cleared struct.
 @(test)
 session_cache_put_of_the_slot_itself_keeps_the_ticket :: proc(t: ^testing.T) {
 	cache: Session_Cache
@@ -441,7 +425,6 @@ resumption_ticket_remember_refuses_early_data :: proc(t: ^testing.T) {
 	conn.application.resumption_secret_size = len(master)
 	nonce := []u8{7}
 	ticket := []u8{1, 2, 3, 4}
-	// lifetime, age_add, nonce, ticket, early_data = 4096.
 	body := [?]u8{
 		0, 0, 0, 100,
 		0, 0, 0, 9,
@@ -635,7 +618,6 @@ resumption_cache_resumes_isolates_and_expires :: proc(t: ^testing.T) {
 	stored.config.server_name = "example.com"
 	stored.config.client_session_cache = &cache
 	stored.config.remember_tickets = true
-	// As a connection that verified a leaf expiring long after this test.
 	stored.peer_not_after = resumption_test_not_after()
 	stored.application.have_resumption = true
 	copy(stored.application.resumption_secret[:], master[:])
@@ -667,8 +649,6 @@ resumption_cache_resumes_isolates_and_expires :: proc(t: ^testing.T) {
 	resumed := engine_handshake_server_flight_verify(resume, flight)
 	testing.expect_value(t, resumed, nil)
 	testing.expect(t, !resume.early_offered && !resume.early_accepted)
-	// A resumed connection sees no certificate: the session vouches for the
-	// one it verified, and the tickets it remembers carry the same expiry.
 	testing.expect(t, resume.peer_not_after == found.peer_not_after)
 
 	other := resumption_test_pending("other.example", &cache, nil)
@@ -710,8 +690,6 @@ resumption_cache_resumes_isolates_and_expires :: proc(t: ^testing.T) {
 	testing.expect(t, !exp.psk_offered)
 	exp_flight := resumption_test_arm_flight(exp, flight_buf[:], expired.psk[:], false)
 	testing.expect(t, exp_flight != nil)
-	// The ClientHello offered no PSK, so a server that selects one is
-	// unsolicited (engine_server_hello_decode refuses it on the wire).
 	exp_err := engine_handshake_server_flight_verify(exp, exp_flight)
 	testing.expect_value(t, exp_err, Error(Hello_Error.Unsolicited_Extension))
 
@@ -752,8 +730,6 @@ resumption_cache_resumes_isolates_and_expires :: proc(t: ^testing.T) {
 	testing.expect(t, survivor.offered.ticket == kept.ticket)
 }
 
-// Remembers one ticket for example.com in cache, as a connection that
-// verified a leaf expiring long after the test would, and returns it.
 resumption_test_cache_remember :: proc(cache: ^Session_Cache) -> ^Session {
 	master: [32]u8
 	for i in 0 ..< 32 {
@@ -777,8 +753,6 @@ resumption_test_cache_remember :: proc(cache: ^Session_Cache) -> ^Session {
 	return session_cache_lookup(cache, "example.com", time.now())
 }
 
-// RFC 8446 sections 4.3.2 and 4.4.2: a server that authenticates with the
-// PSK sends neither CertificateRequest nor Certificate.
 @(test)
 resumption_flight_refuses_certificate_messages :: proc(t: ^testing.T) {
 	cache: Session_Cache
@@ -806,7 +780,6 @@ resumption_flight_refuses_certificate_messages :: proc(t: ^testing.T) {
 	defer handshake_keys_clear(certified)
 	testing.expect_value(t, engine_client_hello_prepare(certified), nil)
 	testing.expect(t, certified.psk_offered)
-	// Certificate with an empty context and an empty list.
 	certificate := []u8{11, 0, 0, 4, 0, 0, 0, 0}
 	flight = resumption_test_arm_flight(certified, buf[:], found.psk[:], false, certificate = certificate)
 	testing.expect(t, flight != nil)
@@ -814,9 +787,6 @@ resumption_flight_refuses_certificate_messages :: proc(t: ^testing.T) {
 	testing.expect_value(t, certificate_err, Error(Handshake_Error.Unexpected_Handshake_Message))
 }
 
-// The ClientHello decides whether the handshake may resume. A clock that
-// steps back after it went out (the session now looks received in the
-// future) does not make a resuming server owe a certificate.
 @(test)
 resumption_is_decided_when_the_client_hello_offers :: proc(t: ^testing.T) {
 	cache: Session_Cache
@@ -841,8 +811,6 @@ resumption_is_decided_when_the_client_hello_offers :: proc(t: ^testing.T) {
 	testing.expect(t, conn.peer_not_after == found.peer_not_after)
 }
 
-// RFC 8446 section 4.2.10: only 0-RTT needs the ALPN of the ticket. A
-// 1-RTT resumption may select another protocol the client offered.
 @(test)
 resumption_alpn_may_change_without_early_data :: proc(t: ^testing.T) {
 	policy := Early_Data_Policy {
@@ -1255,7 +1223,6 @@ quic_early_ticket_real_binder_replay_age_profile_and_capacity :: proc(t: ^testin
 			}
 			next: Server_Handshake
 			testing.expect_value(t, early_test_admit(&next, config, identity, hello, time.now()), nil)
-			// A failed binder cannot consume a reservation; an admitted connection can.
 			testing.expect_value(t, server_handshake_early_accepted(&next), mode == 6)
 			engine_server_handshake_destroy(&next)
 		}
@@ -1305,7 +1272,6 @@ mutual_tls_rejects_nil_certificates_and_anonymous_resumption_cache :: proc(t: ^t
 	conn.have_client_finished_hash = true
 	resumption_capture(&conn)
 	testing.expect(t, conn.have_resumption_master)
-	// Ticket cache identity metadata prevents reuse by another configured client.
 	session.client_identity = conn.session_identity
 	session.has_client_identity = true
 	conn.config.session = &session
@@ -1328,9 +1294,6 @@ mutual_tls_rejects_nil_certificates_and_anonymous_resumption_cache :: proc(t: ^t
 	testing.expect_value(t, cache, before)
 }
 
-// A connection keeps the session it offered while another connection that
-// shares the cache replaces the ticket for the same name, or the cache drops
-// it: its key schedule still takes the offered PSK.
 @(test)
 resumption_offered_session_survives_cache_changes :: proc(t: ^testing.T) {
 	cache: Session_Cache
@@ -1357,7 +1320,6 @@ resumption_offered_session_survives_cache_changes :: proc(t: ^testing.T) {
 	psk = handshake_selected_psk(conn, true)
 	testing.expect(t, psk != nil && bytes.equal(psk, first.psk[:]))
 
-	// The copy goes with the handshake's keys.
 	handshake_keys_clear(conn)
 	testing.expect(t, conn.offered_session == nil && !conn.offered.usable)
 	testing.expect(t, crypto.is_zero_constant_time(conn.offered.psk[:]) == 1)
@@ -1369,8 +1331,6 @@ Cache_Worker :: struct {
 	torn:   int,
 }
 
-// Puts and gets on one cache from several threads: every session read back is
-// one that was put, never a mix of two.
 @(test)
 resumption_cache_is_safe_for_concurrent_use :: proc(t: ^testing.T) {
 	cache: Session_Cache
@@ -1416,9 +1376,6 @@ resumption_cache_is_safe_for_concurrent_use :: proc(t: ^testing.T) {
 	testing.expect(t, !missing.usable)
 }
 
-// A ticket from a connection that skipped verification is never resumed by
-// one that verifies, which would otherwise accept a server it never checked.
-// The other way round is allowed, as in Go.
 @(test)
 resumption_unverified_session_is_not_resumed_by_a_verifying_client :: proc(t: ^testing.T) {
 	master: [32]u8
@@ -1443,7 +1400,6 @@ resumption_unverified_session_is_not_resumed_by_a_verifying_client :: proc(t: ^t
 		testing.expect_value(t, application_post_message(stored, nst, true), nil)
 		found := session_cache_lookup(&cache, "example.com", time.now())
 		testing.expect(t, found != nil && found.verified == !stored_skips)
-		// Only a verified session carries the leaf's expiry.
 		if found != nil {
 			expected_not_after: time.Time
 			if !stored_skips {
@@ -1467,9 +1423,6 @@ resumption_unverified_session_is_not_resumed_by_a_verifying_client :: proc(t: ^t
 	}
 }
 
-// A session remembers the root_cas it was verified against: a client with
-// other roots does not offer it, since resuming would skip its own chain
-// check (Go's TestResumption does the same). Platform roots are not tracked.
 @(test)
 resumption_is_not_offered_under_other_root_cas :: proc(t: ^testing.T) {
 	cache: Session_Cache
@@ -1513,14 +1466,10 @@ resumption_is_not_offered_under_other_root_cas :: proc(t: ^testing.T) {
 	}
 }
 
-// Like Go's client, a session is not offered once the server certificate its
-// connection verified has expired: resuming would accept a server whose
-// certificate no longer verifies. A cache drops such a session like a stale one.
 @(test)
 resumption_is_not_offered_once_the_server_certificate_expired :: proc(t: ^testing.T) {
 	session := resumption_test_session("example.com")
 	defer session_clear(&session)
-	// A day's ticket, so that only the certificate ends it below.
 	session.lifetime_sec = 86400
 	now := time.now()
 
@@ -1540,12 +1489,9 @@ resumption_is_not_offered_once_the_server_certificate_expired :: proc(t: ^testin
 	testing.expect_value(t, engine_client_hello_prepare(expired), nil)
 	testing.expect(t, !expired.psk_offered && expired.offered_session == nil)
 
-	// A verified session that names no certificate is never offered.
 	session.peer_not_after = {}
 	testing.expect(t, !session_offerable(&session, "example.com", now))
 
-	// An unverified session carries no expiry, and a client that skips
-	// verification still resumes it, as Go's does.
 	session.verified = false
 	testing.expect(t, session_offerable(&session, "example.com", now))
 	skipping := resumption_test_pending("example.com", nil, &session)
@@ -1556,8 +1502,6 @@ resumption_is_not_offered_once_the_server_certificate_expired :: proc(t: ^testin
 	testing.expect(t, skipping.psk_offered)
 	session.verified = true
 
-	// The cache refuses an expired session, and erases one that expires
-	// while stored.
 	cache: Session_Cache
 	defer session_cache_clear(&cache)
 	testing.expect(t, !session_cache_put(&cache, &session))
@@ -1574,9 +1518,6 @@ resumption_is_not_offered_once_the_server_certificate_expired :: proc(t: ^testin
 	testing.expect(t, !cache.live[0] && !cache.slots[0].usable)
 }
 
-// The QUIC scope applies the same rule. A QUIC session always comes from a
-// connection that verified the chain, so remembering one needs the leaf's
-// expiry.
 @(test)
 resumption_quic_session_is_not_offered_once_the_server_certificate_expired :: proc(t: ^testing.T) {
 	master: [32]u8
@@ -1585,7 +1526,6 @@ resumption_quic_session_is_not_offered_once_the_server_certificate_expired :: pr
 	}
 	defer crypto.zero_explicit(&master, size_of(master))
 	nst_buf: [128]u8
-	// A day's ticket, so that only the certificate ends it below.
 	nst := resumption_test_nst(nst_buf[:], 86400, []u8{1, 2, 3, 4}, 0)
 	testing.expect(t, nst != nil)
 	now := time.now()
@@ -1610,10 +1550,6 @@ resumption_quic_session_is_not_offered_once_the_server_certificate_expired :: pr
 	testing.expect_value(t, offer_err, Error(General_Error.Invalid_Input))
 }
 
-// RFC 8446 section 4.6.1: a ticket_lifetime of zero means discard the ticket,
-// and no ticket is kept past seven days (604800 seconds). A ticket over that
-// is dropped rather than capped, and a refused one leaves the session as it
-// was.
 @(test)
 session_remember_drops_tickets_of_zero_or_over_seven_days :: proc(t: ^testing.T) {
 	master: [32]u8

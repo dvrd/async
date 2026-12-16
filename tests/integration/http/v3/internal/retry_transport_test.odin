@@ -169,7 +169,6 @@ retry_test_loopback :: proc(t: ^testing.T, loss: bool) {
 }
 @(test)
 h3_retry_independent_curl_validates_before_tls_admission :: proc(t: ^testing.T) {
-	// curl's --max-time is 90 s for each of its runs, a hang guard.
 	testing.set_fail_timeout(t, 240 * time.Second)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
@@ -204,8 +203,6 @@ h3_retry_independent_curl_validates_before_tls_admission :: proc(t: ^testing.T) 
 		}
 	})
 	defer thread.destroy(worker)
-	// The listener's port names the file: another run of this suite on the
-	// host shares the temporary directory, and its O_TRUNC must not empty this one.
 	output_path := temp_path(fmt.tprintf("webtools-h3-retry-curl-%d.txt", port))
 	defer os.remove(output_path)
 	output, error := os.open(output_path, {.Read, .Write, .Create, .Trunc})
@@ -347,7 +344,6 @@ h3_retry_invalid_tokens_never_allocate_peer_state :: proc(t: ^testing.T) {
 		testing.expect(t, p == nil)
 	}
 
-	// A token returned from the right endpoint is still useless if altered.
 	returned: [quic.RETRY_TOKEN_CAP]u8
 	tn := copy(returned[:], view.token)
 
@@ -361,7 +357,6 @@ h3_retry_invalid_tokens_never_allocate_peer_state :: proc(t: ^testing.T) {
 		testing.expect(t, p == nil)
 	}
 
-	// Too-small Initials do not elicit an amplifying Retry or allocate TLS state.
 	n = retry_test_initial(packet[:], destination[:], source[:], nil, 80)
 	_, _ = net.send_udp(client, packet[:n], {net.IP4_Loopback, port})
 	small_n, small := retry_test_poll(server, client, received[:])
@@ -372,9 +367,6 @@ h3_retry_invalid_tokens_never_allocate_peer_state :: proc(t: ^testing.T) {
 	}
 }
 
-// RFC 9000 section 8.1.2: a Retry token the listener issued that has since
-// expired is answered with an Initial CONNECTION_CLOSE(INVALID_TOKEN), not a
-// second Retry the client must ignore, and still allocates nothing.
 @(test)
 h3_retry_expired_token_is_closed_with_invalid_token :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -509,7 +501,6 @@ h3_retry_client_preserves_packet_numbers_and_hello :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.private_key, private)
 	testing.expect(t, client_receive_retry(c, packet[:n], view))
 	testing.expect_value(t, c.next_pn[0], 2)
-	// The transmitted post-Retry Initial retains the new token and packet number1.
 	assert(net.set_option(peer, .Receive_Timeout, 100 * time.Millisecond) == nil)
 	datagram: [1400]u8
 	_, _, _ = net.recv_udp(peer, datagram[:])
@@ -525,21 +516,9 @@ h3_retry_client_preserves_packet_numbers_and_hello :: proc(t: ^testing.T) {
 	testing.expect_value(t, fields.packet_number, 1)
 }
 
-// How long retry_test_poll waits for a datagram the test expects: a hang
-// guard, which only decides how soon a listener that never answers is
-// reported. A loaded host delivers the datagram to the listener's socket,
-// or runs the stepping thread, late (up to a second measured at load 340),
-// and the listener answers within a millisecond of reading it.
 RETRY_TEST_REPLY_WAIT :: 60 * time.Second
-// How long retry_test_poll listens for a datagram the test expects never to
-// come.
 RETRY_TEST_SILENCE :: 100 * time.Millisecond
 
-// Receives one datagram that the listener server sent to socket. The test
-// sockets sit on loopback ports that another test or a parallel run may have
-// used a moment ago, so a datagram from any other source is logged and
-// dropped: a stray can neither satisfy nor fail an assertion about the
-// listener's answer. The listener's replies come from its bound port.
 listener_reply_recv :: proc(
 	server: ^Server,
 	socket: net.UDP_Socket,
@@ -571,8 +550,6 @@ listener_reply_recv :: proc(
 	}
 }
 
-// Steps the listener until a datagram from it reaches socket, for at most
-// within.
 retry_test_poll :: proc(
 	server: ^Server,
 	socket: net.UDP_Socket,
@@ -724,11 +701,6 @@ h3_retry_cancellation_is_observed_before_application_request :: proc(t: ^testing
 	testing.expect_value(t, probe.calls, 0)
 }
 
-// RFC 9000 section 7.2: the Destination Connection ID of a client's first
-// Initial is at least 8 bytes. A padded, correctly protected Initial with a
-// ClientHello and a 7-byte one gets no answer (no Retry, no Version
-// Negotiation, no handshake) and no peer slot, with Retry configured or not;
-// the same Initial with 8 bytes is answered.
 @(test)
 h3_short_original_destination_is_dropped_without_state :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -780,11 +752,6 @@ h3_short_original_destination_is_dropped_without_state :: proc(t: ^testing.T) {
 			received: [1500]u8
 			rn := 0
 
-			// The listener takes the datagram in and finds its socket empty:
-			// whatever it answers on that datagram is sent by then. Then an
-			// answer is waited for (8 bytes) or found absent (7 bytes). The
-			// bounds are hang guards: the listener's step does not take 100
-			// ms when it is scheduled, but under load it may not be.
 			guard := time.tick_add(time.tick_now(), 5 * time.Second)
 			taken := false
 
@@ -838,15 +805,10 @@ h3_short_original_destination_is_dropped_without_state :: proc(t: ^testing.T) {
 	}
 }
 
-// Forwards a client's datagrams to a server until the server's first flight
-// after its Retry, then hears the server alone: what it sends after is
-// sent on its own timers.
 Flight_Relay :: struct {
 	socket:         net.UDP_Socket,
 	server, client: net.Endpoint,
 	stop, cut:      bool,
-	// When the server last sent; whether it sent again after half a second
-	// of silence, after the cut.
 	last_at:        time.Tick,
 	resent:         bool,
 	cut_at:         time.Tick,
@@ -886,11 +848,6 @@ flight_relay_run :: proc(r: ^Flight_Relay) {
 	}
 }
 
-// A handshake whose address a Retry proved sends its flight again when its
-// client says nothing (live_send's flight_pto, 1 s at first), though the
-// listener passes it by: the resend is one of its due times, and the server
-// is heard again after its flight and a silence. Without it the handshake
-// waited for its idle timer, and the server stayed silent.
 @(test)
 h3_passed_over_handshake_resends_its_flight :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -944,7 +901,6 @@ h3_passed_over_handshake_resends_its_flight :: proc(t: ^testing.T) {
 	defer tls.cert_pool_destroy(&roots)
 	pool: Pool
 	defer pool_close(&pool)
-	// The exchange cannot finish: the client is cut off after the flight.
 	result: Client_Result
 	pool_exchange_request(
 		&result,
@@ -959,8 +915,6 @@ h3_passed_over_handshake_resends_its_flight :: proc(t: ^testing.T) {
 	cut := sync.atomic_load(&relay.cut)
 	testing.expect(t, cut, "the server sent a flight after its Retry")
 
-	// The server is heard for 2.5 s from the cut, however long the handshake
-	// took to get there.
 	if cut {
 		for time.tick_since(relay.cut_at) < 2500 * time.Millisecond {
 			time.sleep(10 * time.Millisecond)

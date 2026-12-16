@@ -29,8 +29,6 @@ A handler runs again on every change of its request and returns `.Waiting`, `.Yi
 ```odin
 handle :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	body := fmt.tprintf("hello %s\n", async.request_path(r))
-	// The body is copied and the server sends it: the handler is done. On an
-	// error nothing was answered, and .Done answers 500 or resets the stream.
 	_ = async.response_text(w, 200, body)
 	return .Done
 }

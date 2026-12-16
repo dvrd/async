@@ -1,19 +1,5 @@
 package main
 
-// What one datagram costs the HTTP/3 server as it holds more connections and
-// more open requests (task load:h3-server-cost). Three modes:
-//
-//   server [phases]   an H3_Server on loopback; prints "ready <port>", then
-//                     answers 'r' with "rusage <user_us> <system_us>" and
-//                     stops at 's'.
-//   client PORT N M   N connections: N-1 idle ones, each holding M open
-//                     requests (up to 4 tunnels and one unanswered /hold),
-//                     and one probe connection. Prints "setup <N>", then runs
-//                     "p RATE SECONDS" lines from stdin as probe loops and
-//                     prints "probe <count> <p50_us> <p99_us> <elapsed_us>".
-//   micro ...         in-process timings of the per-datagram procedures; one
-//                     "micro <op> <size> <phases> <ns_per_op>" line each.
-
 import "base:runtime"
 import "core:crypto/x509"
 import "core:fmt"
@@ -182,8 +168,6 @@ server_done :: proc(data: rawptr) {
 	sync.post(&app.done)
 }
 
-// /probe answers 16 octets; /hold and tunnels stay open until the listener
-// stops.
 server_handler :: proc(l: ^async.H3_Server, request: ^async.H3_Request, user: rawptr) -> async.Resume_Result {
 	q := cast(^Held)request.user
 
@@ -254,7 +238,6 @@ lane_client :: proc(lane: ^Lane) -> ^http3.Client {
 	return lane.pool.slots[0].client
 }
 
-// Waits for the lane's socket or its next timer, at most 5 ms.
 lane_wait :: proc(c: ^http3.Client) {
 	if c == nil {
 		time.sleep(time.Millisecond)
@@ -322,7 +305,6 @@ lane_exchange :: proc(c: ^Client, lane: ^Lane, path: string) -> bool {
 	}
 }
 
-// Pumps the lane for span, so what the server sent is acknowledged.
 lane_settle :: proc(lane: ^Lane, span: time.Duration) {
 	c := lane_client(lane)
 	until := time.tick_add(time.tick_now(), span)
@@ -437,14 +419,12 @@ client_main :: proc() {
 
 	for i in 0 ..< connections {
 		lanes[i] = new(Lane)
-		// The last lane probes; it holds nothing.
 		if !lane_open(&c, lanes[i], 0 if i == connections - 1 else held) {
 			fmt.eprintf("connection %d failed to open\n", i)
 			os.exit(1)
 		}
 	}
 
-	// What the server sent while later lanes opened is acknowledged.
 	for lane in lanes {
 		lane_settle(lane, 2 * time.Millisecond)
 	}
@@ -477,7 +457,6 @@ client_main :: proc() {
 			seconds, seconds_ok := strconv.parse_int(words[2])
 			assert(rate_ok && seconds_ok && rate > 0 && seconds > 0)
 			probe_run(&c, probe, rate, seconds)
-			// The idle lanes take what the server sent them meanwhile.
 			for lane in lanes {
 				lane_settle(lane, 0)
 			}
@@ -491,7 +470,6 @@ client_main :: proc() {
 	os.exit(0)
 }
 
-// Sequential GET /probe on one connection, paced at rate a second.
 probe_run :: proc(c: ^Client, lane: ^Lane, rate, seconds: int) {
 	samples := make([dynamic]i64)
 	defer delete(samples)
@@ -513,7 +491,6 @@ probe_run :: proc(c: ^Client, lane: ^Lane, rate, seconds: int) {
 		append(&samples, i64(time.tick_since(began) / time.Microsecond))
 		next = time.tick_add(next, interval)
 
-		// Behind: pace from now, do not burst.
 		if time.tick_diff(next, time.tick_now()) > interval {
 			next = time.tick_now()
 		}
@@ -530,8 +507,6 @@ probe_run :: proc(c: ^Client, lane: ^Lane, rate, seconds: int) {
 	os.flush(os.stdout)
 }
 
-// The micro timings. Arguments: --streams K..., --peers P..., --records R...,
-// --ms MS (the least each timing runs).
 micro_main :: proc() {
 	streams := micro_values("--streams", {0, 16, 128})
 	peers := micro_values("--peers", {1, 64, 256})
@@ -624,14 +599,12 @@ micro_print :: proc(op: string, size: int, phases: bool, ns: f64) {
 	os.flush(os.stdout)
 }
 
-// A fixed pseudo-random index below n for iteration i.
 micro_random :: proc(i, n: int) -> int {
 	x := u64(i) * 6364136223846793005 + 1442695040888963407
 	x ~= x >> 33
 	return int(x % u64(n))
 }
 
-// ns per call of step, run in batches until span passed.
 micro_time :: proc(span: time.Duration, data: rawptr, step: proc(data: rawptr, i: int)) -> f64 {
 	for i in 0 ..< 64 {
 		step(data, i)
@@ -652,8 +625,6 @@ micro_time :: proc(span: time.Duration, data: rawptr, step: proc(data: rawptr, i
 	return f64(time.tick_since(start)) / f64(calls)
 }
 
-// An established connection, its datagrams being received (phase_hold),
-// with k open request streams: a slot and a transport buffer each.
 micro_live :: proc(k: int, phases: bool) -> ^http3.Live {
 	p := new(http3.Live)
 	p.allocator = context.allocator

@@ -1,10 +1,5 @@
 package async_e2e
 
-// A Server's memory plan, begun for real (plan 148): its pools reserved and
-// prefaulted at server_begin, read back through server_memory, and its
-// HTTP/1.1 connections held back, never refused, while the request pool is
-// empty.
-
 import "base:runtime"
 import "core:fmt"
 import "core:log"
@@ -17,8 +12,6 @@ import "core:time"
 import async "shared:async"
 import tls "shared:async/tls"
 
-// The least plan of a one-worker server whose arenas hold one block: a few
-// request blocks, so a handful of connections empties them.
 @(test)
 server_memory_holds_connections_back_while_its_pool_is_empty :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -28,7 +21,6 @@ server_memory_holds_connections_back_while_its_pool_is_empty :: proc(t: ^testing
 	app := new(US_App, runtime.heap_allocator())
 	defer free(app, runtime.heap_allocator())
 	request_bytes := async.REQUEST_BLOCK_BYTES
-	// Small sessions, so the least plan is the request pools'.
 	sessions := async.WS_Session_Config{max_frame_bytes = 1024, max_message_bytes = 1024, max_output_bytes = 1024, max_output_messages = 4}
 	limit := async.server_memory_required({
 		workers = 1,
@@ -63,8 +55,6 @@ server_memory_holds_connections_back_while_its_pool_is_empty :: proc(t: ^testing
 	testing.expect(t, large.count >= 2, "a large slot each")
 	testing.expect_value(t, large.stride, request_bytes)
 
-	// Each holder sent part of a head: it holds its head block and its
-	// arena's first block until it ends.
 	holders: [dynamic]net.TCP_Socket
 	holders.allocator = runtime.heap_allocator()
 	defer delete(holders)
@@ -75,7 +65,6 @@ server_memory_holds_connections_back_while_its_pool_is_empty :: proc(t: ^testing
 	}
 	testing.expect(t, sm_used_reaches(app, 2 * len(holders)), "every holder took its blocks")
 
-	// The pool has fewer than two blocks: a whole request waits unread.
 	starved := sm_dial(app.port)
 	defer net.close(starved)
 	sm_send(starved, "GET /b HTTP/1.1\r\nHost: a\r\n\r\n")
@@ -84,8 +73,6 @@ server_memory_holds_connections_back_while_its_pool_is_empty :: proc(t: ^testing
 	n, quiet := net.recv_tcp(starved, buffer[:])
 	testing.expectf(t, n == 0 && quiet != nil, "no answer while the pool is empty: %d bytes", n)
 
-	// A holder leaves: its blocks wake the waiting connection, which serves
-	// its request.
 	net.close(holders[0])
 	assert(net.set_option(starved, .Receive_Timeout, 10 * time.Second) == .None)
 	n, _ = net.recv_tcp(starved, buffer[:])
@@ -100,8 +87,6 @@ server_memory_holds_connections_back_while_its_pool_is_empty :: proc(t: ^testing
 	us_end(t, app)
 }
 
-// An explicit memory_limit past what the machine allows is refused at
-// server_begin: it would be reserved and prefaulted only to be killed.
 @(test)
 server_memory_refuses_a_limit_past_the_machine :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -136,7 +121,6 @@ sm_send :: proc(socket: net.TCP_Socket, text: string) {
 	assert(error == nil && sent == len(text))
 }
 
-// Waits, as a hang guard, until the request pool's used blocks reach want.
 sm_used_reaches :: proc(app: ^US_App, want: int) -> bool {
 	start := time.tick_now()
 	for time.tick_since(start) < 10 * time.Second {
@@ -150,10 +134,6 @@ sm_used_reaches :: proc(app: ^US_App, want: int) -> bool {
 	return false
 }
 
-// A client transport that, while split is on, sends each write in two
-// halves with a pause between: a TLS record the client writes reaches the
-// server partial, and the server holds it, with its record unit, across the
-// pause.
 SMD_Split :: struct {
 	inner: net.Connection,
 	split: bool,
@@ -201,25 +181,12 @@ smd_split_connection :: proc(s: ^SMD_Split) -> net.Connection {
 	}
 }
 
-// A client's pauses inside a request: short of SERVER_RECORD_EVICT_QUIET
-// in all, so no connection is cut to free its unit, long enough that
-// connections holding units overlap.
 SMD_PAUSE :: 50 * time.Millisecond
 
-// One TLS client of the deadlock test: an HTTP/1.1 or HTTP/2 request sent in
-// two parts with a pause between, each part a TLS record that itself
-// arrives in two halves, so its connection holds a partial record and a
-// partial frame or head (and with them its record unit) while others wait
-// for theirs. An HTTP/2 client first asks for a body (/big) and sends the
-// second request while the server writes it: a read and a write in flight
-// together.
 SMD_Client :: struct {
 	port:   int,
 	h2:     bool,
 	roots:  ^async.Cert_Pool,
-	// The clients that finished their handshakes, shared: each waits for all
-	// before it sends, so more connections hold partial records at once than
-	// there are units.
 	ready:  ^int,
 	count:  int,
 	served: bool,
@@ -269,9 +236,6 @@ smd_client_run :: proc(data: rawptr) {
 	} else {
 		request = "GET /hello HTTP/1.1\r\nHost: x\r\nAccept: */*\r\n\r\n"
 	}
-	// The first part ends inside the request's frame (or head): the server
-	// holds it, and its records, until the rest comes. Each part arrives as
-	// a partial record first.
 	split.split = true
 	cut := len(request) - 5
 	_, _ = tls.write(&client.conn, transmute([]u8)request[:cut])
@@ -288,9 +252,6 @@ smd_client_run :: proc(data: rawptr) {
 	free_all(context.temp_allocator)
 }
 
-// Reads HTTP/2 frames from conn until every stream of streams ended: SETTINGS
-// are acked, everything else is skipped. False on a reset, a GOAWAY, an end
-// or a failure.
 smd_h2_until_ends :: proc(conn: ^tls.Conn, streams: [2]u32) -> bool {
 	buffer: [32768]u8
 	have := 0
@@ -328,13 +289,6 @@ smd_h2_until_ends :: proc(conn: ^tls.Conn, streams: [2]u32) -> bool {
 	}
 }
 
-// Plan 148, 4.4: TLS connections take their records as a unit and never wait
-// while they hold one, so connections that hold a partial record and a
-// partial frame or head cannot stall the others for good. Many HTTP/1.1 and
-// HTTP/2 clients on two workers, against record pools that hold far fewer
-// units than connections, finish their handshakes, then each send a request
-// in two parts at once (an HTTP/2 client while its first response is being
-// written): every one is served, and connections did wait for units.
 @(test)
 server_tls_record_units_cannot_deadlock_on_partial_frames :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 280 * time.Second)
@@ -343,7 +297,6 @@ server_tls_record_units_cannot_deadlock_on_partial_frames :: proc(t: ^testing.T)
 	assert(async.start(&r) == nil)
 	app := new(US_App, runtime.heap_allocator())
 	defer free(app, runtime.heap_allocator())
-	// Under one HTTP/2 window, so the client needs no WINDOW_UPDATE.
 	app.big = make([]u8, 48 * 1024, runtime.heap_allocator())
 	defer delete(app.big, runtime.heap_allocator())
 	shape := async.Server_Memory_Shape {
@@ -355,10 +308,6 @@ server_tls_record_units_cannot_deadlock_on_partial_frames :: proc(t: ^testing.T)
 		ws_session     = async.ws_session_slot_bytes({}) or_else 0,
 		connections    = 64,
 	}
-	// Timeouts far past the test's run: a client waits for a unit behind
-	// others (slowly under the address sanitizer), which the default 5 s
-	// head and idle timeouts would cut short; the test is about every client
-	// being served, not how fast.
 	tls_config := us_tls(app)
 	tls_config.handshake_timeout = 120 * time.Second
 	config := async.Server_Config {
@@ -366,7 +315,6 @@ server_tls_record_units_cannot_deadlock_on_partial_frames :: proc(t: ^testing.T)
 		protocols       = {.HTTP1, .HTTP2},
 		memory_limit    = async.server_memory_required(shape),
 		max_connections = 64,
-		// Every client may queue: the test is about waits, not shedding.
 		record_wait_shed = 64,
 		http1           = {head_timeout = 120 * time.Second, idle_timeout = 120 * time.Second},
 		http2           = {idle_timeout = 120 * time.Second, settings_timeout = 120 * time.Second},
@@ -417,9 +365,6 @@ server_tls_record_units_cannot_deadlock_on_partial_frames :: proc(t: ^testing.T)
 	us_end(t, app)
 }
 
-// One client of the held-request tests: an attacker that opens a request
-// and leaves it open (a body that never comes, or a request the handler
-// holds), or an honest GET.
 SMH_Client :: struct {
 	port:   int,
 	h2:     bool,
@@ -461,7 +406,6 @@ smh_client_run :: proc(data: rawptr) {
 		return
 	}
 	_ = net.set_option(socket, .Receive_Timeout, time.Second)
-	// The request's head only: its body never comes.
 	first: string
 	if c.h2 {
 		headers := transmute([]u8)strings.clone(h2i_get(1, c.path), context.temp_allocator)
@@ -487,11 +431,6 @@ smh_client_run :: proc(data: rawptr) {
 	free_all(context.temp_allocator)
 }
 
-// Plan 148, 4.4: a connection holds its unit of records only while a record
-// is in flight to or from its peer. Requests left open, their body never
-// coming (/echo) or held by the handler (/hold), over HTTP/1.1 and HTTP/2,
-// by more connections than units, hold no unit while they wait: an honest
-// client that comes later is served.
 @(test)
 server_tls_open_requests_hold_no_record_unit_h1_echo :: proc(t: ^testing.T) {
 	smh_run(t, false, "/echo")

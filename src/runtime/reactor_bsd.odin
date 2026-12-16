@@ -9,13 +9,10 @@ import "core:time"
 
 _Platform_Error :: posix.Errno
 
-// clock_tick is time.tick_now, which reads the clock without a system call
-// here (the Linux backend reads it through the vDSO).
 clock_tick :: proc "contextless" () -> time.Tick {
 	return time.tick_now()
 }
 
-// clock_wall is time.now, as clock_tick is time.tick_now.
 clock_wall :: proc "contextless" () -> time.Time {
 	return time.now()
 }
@@ -137,7 +134,6 @@ reactor_kernel_init :: proc(r: ^Reactor) -> Error {
 	}
 
 	r.kernel = i32(fd)
-	// A kqueue is not inherited across fork, but it survives an exec.
 	if error := set_close_on_exec(net.TCP_Socket(fd)); error != nil {
 		return error
 	}
@@ -149,9 +145,6 @@ reactor_kernel_init :: proc(r: ^Reactor) -> Error {
 	return result
 }
 
-// Only read interest stays registered. A write filter with EV_CLEAR would
-// report every ACK that frees send space, an event per response for nothing:
-// reactor_kernel_arm_write asks for one write event when a wait needs it.
 reactor_kernel_attach :: proc(r: ^Reactor, socket: net.TCP_Socket, token: u64) -> Error {
 	changes := [1]kq.KEvent {
 		{
@@ -168,9 +161,6 @@ reactor_kernel_attach :: proc(r: ^Reactor, socket: net.TCP_Socket, token: u64) -
 	return err
 }
 
-// One write event, reported at once when the socket is writable already
-// (kqueue checks the filter as it adds it) and then dropped by the kernel.
-// Adding it again before it fired replaces it.
 reactor_kernel_arm_write :: proc(r: ^Reactor, socket: net.TCP_Socket, token: u64) -> Error {
 	changes := [1]kq.KEvent {
 		{
@@ -187,8 +177,6 @@ reactor_kernel_arm_write :: proc(r: ^Reactor, socket: net.TCP_Socket, token: u64
 	return err
 }
 
-// kqueue keys its filters on the descriptor and drops them when that
-// descriptor closes, a dup included: nothing to remove first.
 reactor_kernel_detach :: proc(_: ^Reactor, _: net.TCP_Socket) {}
 
 reactor_kernel_interrupt :: proc(r: ^Reactor) -> Error {
@@ -211,9 +199,6 @@ reactor_kernel_wait :: proc(
 	ptr: ^posix.timespec
 
 	if timeout >= 0 {
-		// The kernel rejects a timespec too far in the future (EINVAL from about
-		// 100 years), and a failed wait stops the runtime. A capped wait only
-		// returns early: the next poll computes its timeout again.
 		wait := min(timeout, REACTOR_KERNEL_WAIT_LIMIT)
 		ts = {
 			tv_sec  = posix.time_t(wait / time.Second),
@@ -234,11 +219,6 @@ reactor_kernel_wait :: proc(
 			continue
 		}
 
-		// kevent sets EV_ERROR on a changelist entry it rejected, with errno
-		// in data. This wait passes a nil changelist. A fault on one socket
-		// arrives as EV_EOF on that filter and is reported as readiness below,
-		// as EPOLLERR is on Linux. EV_ERROR here fails the wait, and a failed
-		// wait stops the runtime.
 		if .Error in event.flags {
 			return 0, Platform_Error(i32(event.data))
 		}

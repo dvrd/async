@@ -8,11 +8,8 @@ import "core:time"
 
 _Platform_Error :: linux.Errno
 
-// The clock of time.tick_now, which core:sys/posix does not name.
 CLOCK_MONOTONIC_RAW :: posix.Clock(4)
 
-// clock_tick reads the clock time.tick_now reads. time.tick_now and time.now
-// make a system call on Linux; the C library's clock_gettime reads the vDSO.
 clock_tick :: proc "contextless" () -> time.Tick {
 	t: posix.timespec
 	posix.clock_gettime(CLOCK_MONOTONIC_RAW, &t)
@@ -20,7 +17,6 @@ clock_tick :: proc "contextless" () -> time.Tick {
 	return { _nsec = i64(t.tv_sec) * 1e9 + i64(t.tv_nsec) }
 }
 
-// clock_wall is time.now through the vDSO, as clock_tick is time.tick_now.
 clock_wall :: proc "contextless" () -> time.Time {
 	t: posix.timespec
 	posix.clock_gettime(.REALTIME, &t)
@@ -76,19 +72,10 @@ reactor_kernel_attach :: proc(r: ^Reactor, socket: net.TCP_Socket, token: u64) -
 	}
 }
 
-// Write interest stays registered, edge-triggered: Linux reports a socket
-// writable again only after a send found its buffer full (SOCK_NOSPACE), not
-// on every ACK as kqueue does, so a wait needs nothing more.
 reactor_kernel_arm_write :: proc(_: ^Reactor, _: net.TCP_Socket, _: u64) -> Error {
 	return {}
 }
 
-// reactor_kernel_detach removes a descriptor before it is closed. epoll keeps
-// an interest until every descriptor of its open file description is closed,
-// so closing a dup of a socket that is still open elsewhere (the HTTP/3 client
-// watches its lane socket through one) would leave the interest behind: it
-// reports events with a stale token, and the next dup that reuses the number
-// fails to attach with EEXIST.
 reactor_kernel_detach :: proc(r: ^Reactor, socket: net.TCP_Socket) {
 	for {
 		err := linux.epoll_ctl(linux.Fd(r.kernel), .DEL, linux.Fd(socket), nil)
@@ -119,9 +106,6 @@ reactor_kernel_interrupt :: proc(r: ^Reactor) -> Error {
 	}
 }
 
-// The kernel wait's timeout as epoll_pwait2 takes it, rounded up to the next
-// microsecond so a deadline is never woken early. Zero polls; a negative
-// timeout is unbounded (a nil timespec), a wait for an event without end.
 reactor_kernel_timespec :: proc(timeout: time.Duration) -> (ts: linux.Time_Spec, bounded: bool) {
 	if timeout < 0 {
 		return {}, false
@@ -138,8 +122,6 @@ reactor_kernel_timespec :: proc(timeout: time.Duration) -> (ts: linux.Time_Spec,
 	return { time_sec = uint(rounded / time.Second), time_nsec = uint(rounded % time.Second) }, true
 }
 
-// epoll_pwait's timeout in whole milliseconds, rounded up: the wait of a
-// kernel or seccomp profile that refuses epoll_pwait2.
 reactor_kernel_wait_ms :: proc(timeout: time.Duration) -> i32 {
 	if timeout < 0 {
 		return -1
@@ -154,12 +136,6 @@ reactor_kernel_wait_ms :: proc(timeout: time.Duration) -> i32 {
 	return i32(min(ms, time.Duration(max(i32))))
 }
 
-// Waits for events up to timeout. epoll_pwait2 takes the timeout to the
-// nanosecond, so a sub-millisecond deadline (a QUIC pacer's) is kept;
-// epoll_pwait, which counts whole milliseconds, serves a kernel older than
-// 5.11 (ENOSYS) or a seccomp profile that does not know the call (EPERM, as
-// older Docker profiles answer), remembered in pwait2_refused so the call is
-// not tried again.
 reactor_kernel_wait :: proc(
 	r: ^Reactor,
 	output: []Ready_Event,

@@ -3,7 +3,6 @@ package http
 import "core:log"
 import "core:testing"
 
-// RFC 3986 scheme: a letter, then letters, digits, "+", "-" or ".".
 @(test)
 field_scheme_valid_follows_rfc3986 :: proc(t: ^testing.T) {
 	for scheme in ([]string{"https", "HTTP", "custom+v1", "a.b-c"}) {
@@ -15,8 +14,6 @@ field_scheme_valid_follows_rfc3986 :: proc(t: ^testing.T) {
 	}
 }
 
-// A path admits "/", "?", ":" and "@" and complete escapes; an authority part
-// admits none of "/", "?", "@", and ":" only in userinfo.
 @(test)
 field_uri_piece_valid_separates_path_and_authority :: proc(t: ^testing.T) {
 	testing.expect(t, field_uri_piece_valid("/a%2Fb?q=%FF&x=1:@", true))
@@ -45,7 +42,6 @@ field_authority_parse_splits_and_refuses :: proc(t: ^testing.T) {
 	testing.expect(t, ok)
 	a, ok = field_authority_parse("example.org:080", false, false, false)
 	testing.expect(t, ok && a.port == "080", "a port with leading zeros that is not 0 stays valid")
-	// '_' and '~' are reg-name characters; 65535 is the last port.
 	a, ok = field_authority_parse("_srv.my_host~1.example:65535", false, false, false)
 	testing.expect(t, ok && a.host == "_srv.my_host~1.example" && a.port == "65535")
 	for refused in ([]string{"a:65536", "a:0065536", "a:99999999999999999999", "[::1]:70000", "[fe80::1%25eth0]", "[fe80::1%eth0]"}) {
@@ -73,7 +69,6 @@ field_authority_parse_splits_and_refuses :: proc(t: ^testing.T) {
 			{":443", false, false, false},
 			{"example.org", true, false, false},
 			{"example.org:", true, false, false},
-			// An empty port and port 0 name no service, whatever the flags.
 			{"example.org:", false, false, false},
 			{"example.org:0", false, false, false},
 			{"example.org:00", false, false, false},
@@ -88,9 +83,6 @@ field_authority_parse_splits_and_refuses :: proc(t: ^testing.T) {
 	}
 }
 
-// Host and :authority are equal when they name the same host and port: case
-// and escaped unreserved bytes do not matter, IPv6 literals compare as
-// addresses, and an absent port is the scheme's default.
 @(test)
 field_authority_equal_normalises :: proc(t: ^testing.T) {
 	Pair :: struct {
@@ -115,7 +107,6 @@ field_authority_equal_normalises :: proc(t: ^testing.T) {
 	}
 }
 
-// Whether inner is a substring of outer's memory (an empty inner always is).
 authority_part_inside :: proc(inner, outer: string) -> bool {
 	if len(inner) == 0 do return true
 	start := uintptr(raw_data(inner))
@@ -123,13 +114,6 @@ authority_part_inside :: proc(inner, outer: string) -> bool {
 	return start >= base && start + uintptr(len(inner)) <= base + uintptr(len(outer))
 }
 
-// Fixed seed, bounded rounds: valid authorities (reg-names, IPv4 and IPv6
-// literals, userinfo, ports), then flipped, inserted, overwritten and
-// truncated copies, each parsed under all eight flag combinations. The
-// parser must return false, or host, port and userinfo as substrings of the
-// input, a port of digits from 1 to 65535, a bracketed host for an IP
-// literal, and the parts the flags allow; every seed must parse under at
-// least one combination.
 @(test)
 field_authority_parse_survives_mutated_and_random_authorities :: proc(t: ^testing.T) {
 	state := u64(0x7f4a7c159e3779b9)

@@ -10,9 +10,6 @@ import "core:time"
 import async "shared:async"
 import "shared:async/tls"
 
-// Serves the certificate get_certificate_user points at, as a host's
-// GetCertificate would choose one: a config a helper builds borrows no slice
-// that ends with the helper.
 e2e_certificate :: proc(hello: ^async.Client_Hello_Info, user: rawptr) -> ^async.Certificate {
 	return cast(^async.Certificate)user
 }
@@ -91,10 +88,6 @@ accept_tcp_echo :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
-// The client connects and never sends a ClientHello: accept_tls_finish fails
-// with .Timeout at handshake_timeout (50-200 ms here, not the ten-second
-// default), and the task retires with a quiescent Stream. The client's socket
-// stays open, so the server ended the handshake.
 @(test)
 accept_tls_handshake_times_out :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -129,18 +122,9 @@ accept_tls_handshake_times_out :: proc(t: ^testing.T) {
 	testing.expect(t, async.certificate_destroy(store) == nil)
 }
 
-// The handshake_timeout of the test below, and how long its client idles
-// after the handshake: past it. The bound is a hang guard: at 100 ms, under
-// 12 parallel copies beside the e2e suite and CPU hogs, 8 of 300 handshakes
-// failed at 100-193 ms, though the server completed them in 99 ms at most in
-// the runs that passed and the client had in 4 of them finished by 31-109 ms.
-// The server's task was not scheduled in time: what handshake_timeout bounds
-// is the handshake as the server runs it, not the client's part.
 ACCEPT_HANDSHAKE_BOUND :: 5 * time.Second
 ACCEPT_IDLE_PAST_BOUND :: ACCEPT_HANDSHAKE_BOUND + 500 * time.Millisecond
 
-// handshake_timeout bounds the handshake only: once it completed, the
-// connection idles past it and still echoes over TLS.
 @(test)
 accept_tls_handshake_timeout_ends_with_the_handshake :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -175,9 +159,6 @@ accept_tls_handshake_timeout_ends_with_the_handshake :: proc(t: ^testing.T) {
 	testing.expect(t, async.certificate_destroy(store) == nil)
 }
 
-// The client connects and says nothing, so the handshake waits. Cancelling the
-// task aborts it: on_cancel keeps driving and retires only once the Stream is
-// quiescent, and the socket is closed by then.
 @(test)
 accept_abort_reaches_quiescence :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -206,7 +187,6 @@ accept_abort_reaches_quiescence :: proc(t: ^testing.T) {
 	testing.expect_value(t, server.step, Step.Finished)
 	testing.expect_value(t, server.handshakes, 0)
 
-	// The server's side is closed: the client reads the end of the stream.
 	assert(net.set_option(client, .Receive_Timeout, 5 * time.Second) == .None)
 	buffer: [16]u8
 	n, _ := net.recv_tcp(client, buffer[:])
@@ -220,8 +200,6 @@ ACCEPT_LOCALHOST_CERT :: #load("../../testdata/mtls/server.pem")
 ACCEPT_LOCALHOST_KEY :: #load("../../testdata/mtls/server-key.pem")
 ACCEPT_LOCALHOST_ROOT :: #load("../../testdata/mtls/root.pem")
 
-// One dial of server_name, trusting root, against a server Stream with
-// config: the two peers when both have finished.
 accept_tls_case :: proc(
 	t: ^testing.T,
 	config: async.Accept_TLS_Config,
@@ -271,17 +249,12 @@ accept_tls_case :: proc(
 	return
 }
 
-// Two certificates: each client gets the one whose leaf names the server it
-// asked for (SNI), and a client that names none gets the first. Each dial
-// trusts only the root of the certificate it must get.
 @(test)
 accept_tls_serves_the_certificate_that_names_the_server :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	allocator := runtime.heap_allocator()
-	// localhost and 127.0.0.1, under the mTLS root.
 	localhost, localhost_error := async.certificate_from_pem(ACCEPT_LOCALHOST_CERT, ACCEPT_LOCALHOST_KEY, allocator)
 	assert(localhost_error == nil)
-	// synthetic.invalid, under ROOT.
 	synthetic, synthetic_error := async.certificate_from_pem(CHAIN, KEY, allocator)
 	assert(synthetic_error == nil)
 	certificates := [2]^async.Certificate{localhost, synthetic}
@@ -291,7 +264,6 @@ accept_tls_serves_the_certificate_that_names_the_server :: proc(t: ^testing.T) {
 	} {
 		{SERVER_NAME, ROOT},
 		{"localhost", ACCEPT_LOCALHOST_ROOT},
-		// An address is sent without SNI: the first certificate.
 		{"127.0.0.1", ACCEPT_LOCALHOST_ROOT},
 	}
 	for c in cases {
@@ -306,9 +278,6 @@ accept_tls_serves_the_certificate_that_names_the_server :: proc(t: ^testing.T) {
 	testing.expect(t, async.certificate_destroy(synthetic) == nil)
 }
 
-// Tickets that allow early data, as a host shares them with HTTP/3, serve
-// TCP too: TLS over TCP issues tickets that offer no 0-RTT, and a client
-// that offers one is served.
 @(test)
 accept_tls_serves_tickets_that_allow_early_data :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -374,9 +343,6 @@ accept_choose :: proc(hello: ^async.Client_Hello_Info, user: rawptr) -> ^async.C
 	return chooser.cert
 }
 
-// get_certificate sees the ClientHello and what it returns is served; nil,
-// with no certificates to fall back to, fails the handshake with
-// Certificate_Error.No_Certificates.
 @(test)
 accept_tls_get_certificate_chooses_per_client_hello :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -415,27 +381,16 @@ accept_tls_get_certificate_chooses_per_client_hello :: proc(t: ^testing.T) {
 	testing.expect(t, async.certificate_destroy(localhost) == nil)
 }
 
-// The handshake_timeout of the stalled-server tests below, and how far past it
-// the server's task is held: the client's Finished waits for the test, so
-// whether it reached the server's socket before the deadline is the test's
-// choice, not the host's scheduling.
-// The deadline leaves the handshake time to reach the stall on a loaded host.
 STALL_HANDSHAKE_TIMEOUT :: 5 * time.Second
 STALL_PAST_DEADLINE :: 300 * time.Millisecond
 
-// A TLS client whose first write after it read the server's flight (its
-// Finished) waits until the test releases it.
 Held_Client :: struct {
 	socket:     net.TCP_Socket,
 	inner:      net.Connection,
 	transport:  net.TCP_Connection,
 	got_server: bool,
 	held:       bool,
-	// Set (atomically) when the Finished is about to be written.
 	holding_now: bool,
-	// Posted when the Finished is about to be written; the write waits on
-	// release; written is posted once the released write returned (the
-	// Finished is in the server's socket).
 	holding, release, written: sync.Sema,
 	handshake:  tls.Error,
 	done:       sync.Sema,
@@ -502,13 +457,9 @@ held_client_run :: proc(h: ^Held_Client) {
 	}
 	assert(tls.client(conn, held, config, allocator) == nil)
 	h.handshake = tls.handshake_until(conn, time.time_add(time.now(), 15 * time.Second))
-	// Closes the transport, and with it h.socket.
 	_ = tls.abort(conn)
 }
 
-// The accepting side: once the client's Finished is ready to go, its task
-// lets it go (or not) and stalls past the handshake deadline, then judges
-// the handshake.
 Stall_Server :: struct {
 	task:      async.Task,
 	r:         ^async.Runtime,
@@ -516,8 +467,6 @@ Stall_Server :: struct {
 	stream:    async.Stream,
 	config:    async.Accept_TLS_Config,
 	client:    ^Held_Client,
-	// Whether the client's Finished is sent before the stall, and whether its
-	// write returned before the task looked.
 	send_finished: bool,
 	written:       bool,
 	begun:     time.Tick,
@@ -548,13 +497,8 @@ stall_server_resume :: proc(data: rawptr) -> async.Resume_Result {
 			s.step = .Handshake
 		case .Handshake:
 			if !s.stalled && intrinsics.atomic_load(&s.client.holding_now) {
-				// The server's flight is out and the client's Finished is
-				// ready: it goes now (or never), and the task is held past
-				// the deadline before it looks.
 				s.stalled = true
 				if s.send_finished {
-					// The Finished goes now, and is in the socket before the
-					// task looks: the client's thread may itself be late.
 					sync.post(&s.client.release)
 					s.written = sync.sema_wait_with_timeout(&s.client.written, 20 * time.Second)
 				}
@@ -640,22 +584,15 @@ stall_run :: proc(t: ^testing.T, send_finished: bool) -> (server: ^Stall_Server,
 	assert(async.wake(r, &server.task))
 
 	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 20 * time.Second), "the server task finished")
-	// A client held back is let go now, to see the server's end.
 	sync.post(&client.release)
 	testing.expect(t, sync.sema_wait_with_timeout(&client.done, 20 * time.Second), "the client finished")
 	thread.join(client.worker)
 	thread.destroy(client.worker)
-	// The client's tls.abort closed native: closing it again here would close
-	// whatever descriptor reused the number meanwhile, another test's.
 	end_runtime(t, r)
 	testing.expect(t, async.certificate_destroy(store) == nil)
 	return
 }
 
-// The server never charges the client for its own scheduling: its task is
-// held past handshake_timeout while the client's Finished already sits in
-// its socket, and the handshake completes from that input when the task
-// looks, as I/O is taken in before timers are judged.
 @(test)
 accept_tls_handshake_takes_queued_input_before_its_deadline :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -667,9 +604,6 @@ accept_tls_handshake_takes_queued_input_before_its_deadline :: proc(t: ^testing.
 	testing.expectf(t, client.handshake == nil, "client handshake: %v", client.handshake)
 }
 
-// A client whose Finished has not arrived when the stalled server looks still
-// fails the handshake at its deadline: the bound stays a wall-clock one for a
-// peer that is slow.
 @(test)
 accept_tls_handshake_times_out_without_the_clients_finished :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)

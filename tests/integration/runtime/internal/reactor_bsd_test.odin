@@ -7,7 +7,6 @@ import "core:sys/posix"
 import "core:testing"
 import "core:time"
 
-// kqueue_collect waits until one token has reported the wanted directions.
 kqueue_collect :: proc(t: ^testing.T, r: ^Reactor, token: u64, wanted: Directions) -> Directions {
 	seen: Directions
 	events: [128]Ready_Event
@@ -32,7 +31,6 @@ kqueue_collect :: proc(t: ^testing.T, r: ^Reactor, token: u64, wanted: Direction
 	return seen
 }
 
-// kqueue_drain takes what one wait reports within 100 ms.
 kqueue_drain :: proc(t: ^testing.T, r: ^Reactor, token: u64) -> Directions {
 	seen: Directions
 	events: [128]Ready_Event
@@ -47,8 +45,6 @@ kqueue_drain :: proc(t: ^testing.T, r: ^Reactor, token: u64) -> Directions {
 	return seen
 }
 
-// Attached, a socket reports reads only: the ACKs that free its send space
-// are no events. reactor_kernel_arm_write asks for one write event.
 @(test)
 kqueue_reports_attached_socket_directions_with_its_token :: proc(t: ^testing.T) {
 	listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
@@ -88,7 +84,6 @@ kqueue_reports_attached_socket_directions_with_its_token :: proc(t: ^testing.T) 
 	seen := kqueue_collect(t, &r, token, {.Read})
 	testing.expect_value(t, seen, Directions{.Read})
 
-	// Each byte the client sends is acknowledged; none of it is an event.
 	for _ in 0 ..< 3 {
 		sent, send_error = net.send_tcp(client, {2})
 		testing.expect_value(t, sent, 1)
@@ -99,7 +94,6 @@ kqueue_reports_attached_socket_directions_with_its_token :: proc(t: ^testing.T) 
 	testing.expect_value(t, reactor_kernel_arm_write(&r, client, token), nil)
 	testing.expect_value(t, kqueue_collect(t, &r, token, {.Write}), Directions{.Write})
 
-	// One event: the next acknowledgement reports nothing.
 	sent, send_error = net.send_tcp(client, {3})
 	testing.expect_value(t, sent, 1)
 	testing.expect_value(t, send_error, nil)
@@ -108,8 +102,6 @@ kqueue_reports_attached_socket_directions_with_its_token :: proc(t: ^testing.T) 
 	testing.expect(t, reactor_kernel_arm_write(&r, net.TCP_Socket(-1), token) != nil)
 }
 
-// kqueue drops a descriptor's filters when it closes, a dup included, so a
-// reused dup number attaches again with the new token; detach changes nothing.
 @(test)
 kqueue_reused_dup_number_attaches_again :: proc(t: ^testing.T) {
 	socket, socket_error := net.make_unbound_udp_socket(.IP4)

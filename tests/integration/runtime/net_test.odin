@@ -56,7 +56,6 @@ connect_transitions_to_stream_for_numeric_ipv4_ipv6_on_fixed_workers :: proc(t: 
 						assert(error == nil)
 						v.stream = stream
 						v.phase = 1
-						// Consumed connecting handles cannot close/misinterpret the established FD.
 						assert(async.close_connect(v.connecting) == .Bad_Socket)
 						_, again := async.finish_connect(v.connecting, async.deadline_after(v.r, 0))
 						assert(again == .Bad_Socket)
@@ -86,7 +85,6 @@ connect_transitions_to_stream_for_numeric_ipv4_ipv6_on_fixed_workers :: proc(t: 
 			state.connecting = connecting
 			local, be := async.connect_bound_endpoint(connecting)
 			assert(be == nil && local.port != 0)
-			// Wrong-task and all operation-kind guards preserve the connecting owner.
 			_, wrong := async.finish_connect(connecting, async.deadline_after(&r, 0))
 			assert(wrong == .Wrong_Task)
 			b: [1]u8
@@ -96,7 +94,6 @@ connect_transitions_to_stream_for_numeric_ipv4_ipv6_on_fixed_workers :: proc(t: 
 			assert(wrong == .Bad_Socket)
 			_, wrong = async.accept(connecting._socket)
 			assert(wrong == .Bad_Socket)
-			// Grow before the connection owner first executes, preserving its token/kind.
 			assert(async.reserve(&r, {8, 8}) == nil)
 			peer, _, ae := net.accept_tcp(listener)
 			assert(ae == .None)
@@ -175,7 +172,6 @@ connect_deadline_shortening_epoch_validation_and_self_cancellation_close_once ::
 		connecting, error := async.begin_connect(&r, &task, endpoint, deadline)
 		assert(error == nil)
 		state.connecting = connecting
-		// Invalid epoch/shape arguments never retire a valid existing owner.
 		_, error = async.finish_connect(connecting, {epoch = r.epoch + 1, at = 1})
 		assert(error == .Invalid_Config)
 		_, error = async.finish_connect(connecting, {at = 1})
@@ -207,8 +203,6 @@ connect_deadline_shortening_epoch_validation_and_self_cancellation_close_once ::
 @(test)
 connect_refusal_capacity_and_stale_handles_preserve_live_owner :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 3 * time.Minute)
-	// Only ephemeral ports are handed out to the programs around this one, so
-	// none of them can be listening on port 1 when it is dialed.
 	endpoint := net.Endpoint{net.IP4_Loopback, 1}
 	r: async.Runtime
 	assert(async.init(&r, {workers = 2, task_capacity = 1, io_capacity = 1}) == nil)
@@ -254,7 +248,6 @@ connect_refusal_capacity_and_stale_handles_preserve_live_owner :: proc(t: ^testi
 	}
 
 	async.destroy(&r)
-	// Stale handle must not close a reused slot or an unrelated new stream.
 	listener: net.TCP_Socket
 	listener, endpoint = connect_listener(net.IP4_Loopback)
 	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
@@ -353,8 +346,6 @@ connect_can_begin_inside_its_running_owner_then_park_for_stream_readiness :: pro
 				v.phase = 2
 			}
 
-			// Stack storage may die on Pending: neither connection setup nor stream API
-			// retains it; only readiness interest persists across the continuation.
 			buffer: [1]u8
 			n, error := async.read(v.stream, buffer[:])
 
@@ -639,9 +630,9 @@ udp_preserves_messages_sources_truncation_and_empty_payloads :: proc(t: ^testing
 				case 1:
 					assert(error == .Datagram_Truncated && n == 8 && v.buffer[0] == 9)
 				case 2:
-					assert(error == nil && n == 0) // Empty UDP is not EOF.
+					assert(error == nil && n == 0)
 				case 3:
-					assert(error == nil && n == 1 && v.buffer[0] == 42) // No truncated suffix.
+					assert(error == nil && n == 1 && v.buffer[0] == 42)
 				}
 
 				v.size = n
@@ -679,7 +670,7 @@ udp_preserves_messages_sources_truncation_and_empty_payloads :: proc(t: ^testing
 	async.wake(&r, &task)
 	async.start(&r)
 	async.wait_idle(&r)
-	assert(async.reserve(&r, {8, 8}) == nil) // Grow while UDP readiness is armed.
+	assert(async.reserve(&r, {8, 8}) == nil)
 	_, e := net.send_udp(a, []u8{1, 2}, ep)
 	assert(e == nil)
 	large: [20]u8
@@ -792,7 +783,6 @@ udp_deadline_cancel_and_shutdown_close_owned_socket :: proc(t: ^testing.T) {
 		}
 
 		if mode == 1 {
-			// Cancellation retires a parked task without another resume call.
 			testing.expect_value(t, v.result, nil)
 			testing.expect_value(t, v.calls, 1)
 		}
@@ -817,7 +807,6 @@ udp_rejected_adoption_closes_descriptor_and_bad_arguments_do_no_io :: proc(t: ^t
 	rejected, rejected_endpoint := udp_peer()
 	_, error = async.adopt_udp(&r, &task, rejected)
 	testing.expect_value(t, error, .Capacity)
-	// Another test may already hold the descriptor number: only the socket bound here must be gone.
 	reused, cause := net.bound_endpoint(rejected)
 	testing.expect(t, cause != .None || reused != rejected_endpoint)
 	_, _, error = rt.receive_udp(socket, nil)
@@ -1087,7 +1076,6 @@ udp_metadata_deadline_cancel_and_shutdown :: proc(t: ^testing.T) {
 		}
 
 		if mode == 1 {
-			// Cancellation retires a parked task without another resume call.
 			testing.expect_value(t, v.result, nil)
 			testing.expect_value(t, v.calls, 1)
 		}
@@ -1167,8 +1155,6 @@ DNS_Answer_Error :: struct {
 	count:   int,
 }
 
-// Return fixture failures instead of trapping while Runtime workers still own
-// the test's stack. The caller joins them before reporting an expectation.
 dns_answer :: proc(peer: net.UDP_Socket, mode: int = 0) -> DNS_Answer_Error {
 	packet: [1024]u8
 	n, from, error := net.recv_udp(peer, packet[:])
@@ -1185,13 +1171,13 @@ dns_answer :: proc(peer: net.UDP_Socket, mode: int = 0) -> DNS_Answer_Error {
 
 	if mode == 1 {
 		packet[2] = 0x83
-	} // TC
+	}
 	if mode == 2 {
 		packet[0] = 99
-	} // wrong ID; caller sends a valid response next
+	}
 	if mode == 3 {
 		packet[13] = 'x'
-	} // wrong question
+	}
 	at := n
 	packet[at] = 0xc0
 	packet[at + 1] = 12
@@ -1232,7 +1218,7 @@ dns_answer :: proc(peer: net.UDP_Socket, mode: int = 0) -> DNS_Answer_Error {
 
 	if mode == 2 || mode == 3 {
 		packet[0] = 1
-		packet[1] = 0 // restore little test ID below
+		packet[1] = 0
 		packet[0] = 0
 		packet[1] = 1
 		packet[13] = 't'
@@ -1245,9 +1231,6 @@ dns_answer :: proc(peer: net.UDP_Socket, mode: int = 0) -> DNS_Answer_Error {
 	return {}
 }
 
-// A TCP listener on the UDP peer's address and port: where a query asks again
-// after a truncated answer (RFC 7766 section 5). Non-blocking, so that
-// dns_answer_tcp gives up instead of hanging when no connection comes.
 dns_tcp_peer :: proc(ep: net.Endpoint) -> (net.TCP_Socket, bool) {
 	socket, error := net.listen_tcp(ep)
 	if error != nil {
@@ -1261,10 +1244,6 @@ dns_tcp_peer :: proc(ep: net.Endpoint) -> (net.TCP_Socket, bool) {
 	return socket, true
 }
 
-// Accepts the query's TCP connection, reads its question (a 2-byte length,
-// then the message) and answers it in full with one A record, 127.0.0.53,
-// which no UDP answer here carries. The answer's length goes out one byte at a
-// time and the message after it, so the query reads both in parts.
 dns_answer_tcp :: proc(listener: net.TCP_Socket) -> DNS_Answer_Error {
 	client: net.TCP_Socket
 	start := time.tick_now()
@@ -1323,8 +1302,6 @@ dns_peer_result :: proc(t: ^testing.T, runtime: ^async.Runtime, error: DNS_Answe
 	if error.kind == .None {
 		return true
 	}
-	// Fatal assertions bypass Odin defers. Join first so the next test cannot
-	// reuse stack storage still referenced by a scheduler or reactor worker.
 	cleanup := async.destroy(runtime)
 	testing.expect_value(t, cleanup, nil)
 	testing.expectf(
@@ -1351,7 +1328,6 @@ dns_numeric_path_capacity_and_overlap :: proc(t: ^testing.T) {
 	e := async.begin_dns(&r, &s.task, &s.query, "127.0.0.1", 443, .A_Only, {}, dns_work(&s), deadline)
 	testing.expect_value(t, e.status, .Success)
 	testing.expect_value(t, len(async.dns_results(&s.query)), 1)
-	// Result storage remains valid after query completion.
 	testing.expect_value(t, s.results[0], net.Endpoint{net.IP4_Loopback, 443})
 	e = async.begin_dns(
 		&r,
@@ -1374,10 +1350,6 @@ dns_numeric_path_capacity_and_overlap :: proc(t: ^testing.T) {
 	testing.expect_value(t, e.status, .Invalid_Config)
 }
 
-// begin_dns refuses a configuration out of its bounds with Invalid_Config
-// before it opens a socket: 0 or 9 nameservers, a nameserver without an
-// address or with port 0 or 65536, rounds 0 or 5, a non-positive attempt
-// timeout, a negative Resolution Delay, more queries than IDs.
 @(test)
 dns_config_out_of_bounds_is_refused_before_any_socket :: proc(t: ^testing.T) {
 	r: async.Runtime
@@ -1416,14 +1388,11 @@ dns_config_out_of_bounds_is_refused_before_any_socket :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.reactors[0].free_count, 2)
 	}
 
-	// The same configuration within its bounds opens the query.
 	e := async.begin_dns(&r, &s.task, &s.query, "test.invalid", 443, .A_Only, dns_config(&s, server), dns_work(&s), deadline)
 	testing.expect_value(t, e.status, async.DNS_Status.Success)
 	testing.expect_value(t, async.close_dns(&s.query).status, async.DNS_Status.Cancelled)
 }
 
-// A literal of the other family than the one asked is No_Data at once: no
-// question, no socket, and no nameserver needed.
 @(test)
 dns_literal_of_the_other_family_is_no_data :: proc(t: ^testing.T) {
 	r: async.Runtime
@@ -1442,7 +1411,6 @@ dns_literal_of_the_other_family_is_no_data :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(async.dns_results(&s.query)), 0)
 		testing.expect_value(t, r.reactors[0].free_count, 1)
 	}
-	// Both families take either literal.
 	for host in ([]string{"127.0.0.1", "::1"}) {
 		for family in ([]async.DNS_Family{.Both_A_First, .Both_AAAA_First}) {
 			e := async.begin_dns(&r, &s.task, &s.query, host, 443, family, {}, dns_work(&s), deadline)
@@ -1463,8 +1431,6 @@ dns_loopback_success_tc_wrong_id_question_and_whole_query_visibility :: proc(t: 
 			async.destroy(&r)
 		}
 		peer, ep := udp_peer()
-		// A truncated answer (TC, 1, or too large for rx, 4) is asked again over
-		// TCP on the same address and port; in mode 6 nothing listens there.
 		tcp: net.TCP_Socket
 		tcp_open := false
 		for mode == 1 || mode == 4 {
@@ -1508,7 +1474,6 @@ dns_loopback_success_tc_wrong_id_question_and_whole_query_visibility :: proc(t: 
 		async.wait_idle(&r)
 
 		if mode == 6 {
-			// The truncated answer's server refuses TCP, and no other is left.
 			testing.expect_value(t, s.status, .Network)
 			testing.expect_value(t, s.count, 0)
 		} else {
@@ -1516,8 +1481,6 @@ dns_loopback_success_tc_wrong_id_question_and_whole_query_visibility :: proc(t: 
 			testing.expect_value(t, s.count, 1)
 		}
 		if mode == 1 || mode == 4 {
-			// The TCP answer is the one taken, and it answered the same
-			// question: no new query ID.
 			testing.expect_value(t, s.results[0], net.Endpoint{net.IP4_Address{127, 0, 0, 53}, 443})
 			testing.expect_value(t, s.query._sent, 1)
 		}
@@ -1579,7 +1542,6 @@ dns_silence_deadline_cancel_capacity_and_stale_copy :: proc(t: ^testing.T) {
 		}
 
 		testing.expect_value(t, len(async.dns_results(&s.query)), 0)
-		// The one slot is reclaimed even when scheduler cancellation omitted resume.
 		other.query = {}
 		e = async.begin_dns(
 			&r,
@@ -1642,9 +1604,6 @@ dns_two_queries_have_independent_owned_workspaces :: proc(t: ^testing.T) {
 	testing.expect_value(t, y.results[0].port, 443)
 }
 
-// One reactor slot: the families are asked in turn. A's addresses stand when
-// AAAA's answer is truncated, as one family's failure no longer fails a query
-// whose other family has addresses.
 @(test)
 dns_both_families_in_one_slot_keep_a_when_aaaa_is_truncated :: proc(t: ^testing.T) {
 	r: async.Runtime
@@ -1744,10 +1703,6 @@ dns_connect_numeric_same_deadline_and_no_application_writes :: proc(t: ^testing.
 	testing.expect(t, cause == nil)
 }
 
-// The message cap counts answers to the query's questions (here a truncated
-// one) and fails a query without partial results. The query cap ends
-// only the family it leaves without an ID: with one query for both families,
-// A is asked and answers, and AAAA ends with Limit.
 @(test)
 dns_explicit_query_and_message_caps :: proc(t: ^testing.T) {
 	for mode in 0 ..< 2 {
@@ -1759,8 +1714,6 @@ dns_explicit_query_and_message_caps :: proc(t: ^testing.T) {
 		peer, ep := udp_peer()
 		tcp: net.TCP_Socket
 		tcp_open := false
-		// The message cap is read once the truncated answer's question is on
-		// TCP: the listener holds the connection, and no answer comes.
 		for mode == 1 {
 			tcp, tcp_open = dns_tcp_peer(ep)
 			if tcp_open {
@@ -2031,14 +1984,6 @@ dns_cname_followup_consumes_fresh_id_and_copies_nameservers :: proc(t: ^testing.
 	testing.expect_value(t, s.count, 1)
 }
 
-// A broadcast address cannot be sent to from a socket without SO_BROADCAST:
-// the kernel refuses the datagram at once with EACCES. On Linux that holds for
-// 127.255.255.255, the broadcast route the kernel adds to the local table for
-// lo's 127.0.0.1/8. Linux resolves 255.255.255.255 through the default route
-// and reuses the entry that route caches per CPU: once anything in the network
-// namespace has connected or sent through the gateway (another suite's dial to
-// 192.0.2.1), the datagram leaves and each attempt waits out its timeout. macOS refuses 255.255.255.255 every time and treats
-// 127.255.255.255 as a loopback address.
 when ODIN_OS == .Linux {
 	DNS_UNREACHABLE :: net.Endpoint{net.IP4_Address{127, 255, 255, 255}, 53}
 } else {
@@ -2083,9 +2028,6 @@ dns_unreachable_nameserver_fails_over_to_the_next_one :: proc(t: ^testing.T) {
 	async.destroy(&r)
 }
 
-// The first nameserver gets the question and never answers: after one attempt
-// timeout the query asks the second, whose answer it takes, well before the
-// query's own deadline.
 @(test)
 dns_silent_nameserver_gives_way_to_the_next_after_one_attempt :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -2113,8 +2055,6 @@ dns_silent_nameserver_gives_way_to_the_next_after_one_attempt :: proc(t: ^testin
 		.A_Only,
 		config,
 		dns_work(&s),
-		// A query that never gave way would wait out this deadline and fail:
-		// Success from the second nameserver names the cause.
 		async.deadline_after(&r, time.Minute),
 	)
 	assert(e.status == .Success)
@@ -2166,7 +2106,6 @@ dns_reports_the_network_failure_when_every_nameserver_is_unreachable :: proc(t: 
 	dns_wait(&s)
 	async.wait_idle(&r)
 
-	// Two servers, two rounds: each was tried before the lookup gave up.
 	testing.expect_value(t, s.status, async.DNS_Status.Network)
 	testing.expect_value(t, s.count, 0)
 	testing.expect_value(t, s.query._sent, 4)
@@ -2181,8 +2120,6 @@ dns_host_with_a_port_or_a_short_numeric_form_is_not_an_address :: proc(t: ^testi
 	s: DNS_State
 	dns_setup(&s, &r)
 
-	// Without nameservers only a literal can succeed; nothing here may be
-	// taken for 127.0.0.1:443 or 100.0.0.100:443.
 	for host in ([]string{"127.0.0.1:9999", "[::1]:9999", "100.100", "10.10.10", "1.2.3.4."}) {
 		e := async.begin_dns(&r, &s.task, &s.query, host, 443, .Both_A_First, {}, dns_work(&s), async.deadline_after(&r, time.Second))
 		testing.expectf(t, e.status == .Invalid_Config, "%q: %v", host, e.status)

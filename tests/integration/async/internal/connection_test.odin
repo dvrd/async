@@ -15,8 +15,6 @@ Fault_Mode :: enum {
 	Foreign,
 }
 
-// One raw connection: an executor and a transport over a real stream, with a
-// pending read that only a healthy connection ever completes.
 Fault_Probe :: struct {
 	task:                    rt.Task,
 	loop:                    Connection_Executor,
@@ -31,7 +29,6 @@ Fault_Probe :: struct {
 	inner, result:           rt.Resume_Result,
 	seen:                    Connection_Fault,
 	closed_stream:           bool,
-	// What on_done observed, where the task is no longer the running one.
 	done_quiescent:          bool,
 	done_fault:              Connection_Fault,
 	started, finished:       sync.Sema,
@@ -66,8 +63,6 @@ fault_probe_start :: proc(s: ^Fault_Probe) {
 	switch s.mode {
 	case .Healthy, .Foreign:
 	case .Overflow:
-		// The protocol-facing schedule cannot report failure. Fill the queue
-		// through it, then observe the rejection through the checked entry.
 		for _ in 0 ..< len(s.loop._jobs) {
 			loop.schedule(loop.data, fault_probe_job, s)
 		}
@@ -102,7 +97,6 @@ fault_probe_resume :: proc(p: rawptr) -> rt.Resume_Result {
 	s.seen = connection_fault(&s.loop)
 
 	if s.seen != .None {
-		// The failed bridge is terminal and refuses further protocol work.
 		assert(s.result == .Done && connection_quiescent(&s.loop))
 		assert(connection_stream(&s.backend) == {} && connection_executor(&s.loop) == {})
 		assert(connection_budget_error(&s.loop) == net.Connection_Error.Invalid_Connection)
@@ -125,7 +119,6 @@ Fault_Fixture :: struct {
 	peers:       [2]net.TCP_Socket,
 }
 
-// Connection 0 runs the given mode; connection 1 is healthy on the same runtime.
 fault_fixture_start :: proc(f: ^Fault_Fixture, mode: Fault_Mode) {
 	assert(rt.init(&f.r, {workers = 2, task_capacity = 2, io_capacity = 2}) == nil)
 	listener, error := net.listen_tcp({net.IP4_Loopback, 0})
@@ -165,9 +158,6 @@ fault_fixture_start :: proc(f: ^Fault_Fixture, mode: Fault_Mode) {
 	assert(rt.start(&f.r) == nil)
 }
 
-// The failed connection's peer reads end of stream; the healthy connection on
-// the same runtime then completes an exchange, so the process and its other
-// connections outlived the violation.
 fault_fixture_finish :: proc(t: ^testing.T, f: ^Fault_Fixture, expected: Connection_Fault) {
 	failed, healthy := &f.probes[0], &f.probes[1]
 	testing.expect(t, sync.sema_wait_with_timeout(&failed.finished, 5 * time.Second))
@@ -189,8 +179,6 @@ fault_fixture_finish :: proc(t: ^testing.T, f: ^Fault_Fixture, expected: Connect
 	testing.expect_value(t, healthy.reads, 1)
 	testing.expect_value(t, healthy.seen, Connection_Fault.None)
 
-	// Asking a finished executor from on_done is not a violation: it reports
-	// the fault that ended the connection, or none.
 	testing.expect_value(t, healthy.done_fault, Connection_Fault.None)
 	testing.expect_value(t, failed.done_fault, expected)
 	testing.expect(t, failed.done_quiescent)
@@ -204,10 +192,6 @@ fault_fixture_finish :: proc(t: ^testing.T, f: ^Fault_Fixture, expected: Connect
 	testing.expect_value(t, rt.destroy(&f.r), nil)
 }
 
-// One raw transport that closes with a linger: the task binds it, sets the
-// linger (until after the close, when nonzero), submits the Close operation
-// and drives until its callback; it aborts abort_after after the close, when
-// nonzero.
 Linger_Probe :: struct {
 	task:         rt.Task,
 	loop:         Connection_Executor,
@@ -225,7 +209,6 @@ Linger_Probe :: struct {
 	began_at:     time.Tick,
 	closed_at:    time.Tick,
 	quiescent:    bool,
-	// The transport shut its write side to read out the peer: it lingered.
 	lingered:     bool,
 	started:      sync.Sema,
 	finished:     sync.Sema,
@@ -284,8 +267,6 @@ Linger_Fixture :: struct {
 	peer:  net.TCP_Socket,
 }
 
-// A probe over loopback; peer is the blocking other end. The task waits for
-// linger_fixture_go.
 linger_fixture_start :: proc(f: ^Linger_Fixture, until, abort_after: time.Duration) {
 	assert(rt.init(&f.r, {workers = 2, task_capacity = 2, io_capacity = 2}) == nil)
 	listener, error := net.listen_tcp({net.IP4_Loopback, 0})
@@ -320,11 +301,6 @@ linger_fixture_end :: proc(t: ^testing.T, f: ^Linger_Fixture) {
 	testing.expect_value(t, rt.destroy(&f.r), nil)
 }
 
-// A transport that writes a large buffer while a read waits for input that
-// comes only at the end (plan 084, Saba's note on the bridge): the drives the
-// write's readiness brings do not each try recv on the empty socket, and a
-// write the socket takes in part is offered the rest in the same drive. The
-// read still completes when the peer finally sends.
 DUPLEX_BYTES :: 4 << 20
 
 Duplex_Probe :: struct {
@@ -344,7 +320,6 @@ Duplex_Probe :: struct {
 	closed:     bool,
 	read:       net.Async_Result,
 	written:    net.Async_Result,
-	// The bridge's counters when the write completed and when the read did.
 	at_write:   Connection_Executor,
 	at_read:    Connection_Executor,
 	finished:   sync.Sema,
@@ -391,7 +366,6 @@ duplex_probe_resume :: proc(p: rawptr) -> rt.Resume_Result {
 		return .Done
 	}
 	if s.read_done && s.write_done && !s.closing {
-		// The callbacks just ran: close on the next resume.
 		return .Yield
 	}
 
@@ -438,7 +412,6 @@ schedule_without_a_callback_fails_its_connection :: proc(t: ^testing.T) {
 use_outside_the_owning_task_fails_that_connection_without_touching_it :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
 
-	// No executor, or one that was never initialized: nothing to fail.
 	blank: Connection_Executor
 	testing.expect_value(t, connection_drive(nil), rt.Resume_Result.Done)
 	testing.expect_value(t, connection_drive(&blank), rt.Resume_Result.Done)
@@ -457,8 +430,6 @@ use_outside_the_owning_task_fails_that_connection_without_touching_it :: proc(t:
 	assert(sync.sema_wait_with_timeout(&owner.started, 5 * time.Second))
 	assert(rt.wait_idle(&f.r) == nil)
 
-	// This thread is not the owning task. Each call is refused; the first one
-	// records the fault and wakes the owner, which then fails its connection.
 	testing.expect(t, !connection_quiescent(&owner.loop))
 	connection_abort(&owner.loop)
 	testing.expect_value(t, connection_wall_budget(&owner.loop), time.Time{_nsec = 1})
@@ -471,16 +442,11 @@ use_outside_the_owning_task_fails_that_connection_without_touching_it :: proc(t:
 	testing.expect_value(t, owner.resumes, 2)
 }
 
-// What the peer sent before the close and goes on sending after it is read
-// out: the peer reads the end (not a reset), and the close completes once the
-// peer closed its side.
 @(test)
 a_lingering_close_reads_out_the_peer_until_its_end :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	f := new(Linger_Fixture)
 	defer free(f)
-	// The linger's bound is an hour: only the peer's end can complete the
-	// close before the hang guard.
 	linger_fixture_start(f, time.Hour, 0)
 	block: [16 * 1024]u8
 	for _ in 0 ..< 4 {
@@ -491,7 +457,6 @@ a_lingering_close_reads_out_the_peer_until_its_end :: proc(t: ^testing.T) {
 	testing.expect(t, sync.sema_wait_with_timeout(&f.probe.started, 5 * time.Second))
 	testing.expect_value(t, f.probe.linger_error, nil)
 
-	// The write side was shut: the peer reads the end, then may still send.
 	buffer: [64]u8
 	received, error := net.recv_tcp(f.peer, buffer[:])
 	testing.expectf(t, received == 0 && error == nil, "the peer read the end: %d %v", received, error)
@@ -511,8 +476,6 @@ a_lingering_close_reads_out_the_peer_until_its_end :: proc(t: ^testing.T) {
 	linger_fixture_end(t, f)
 }
 
-// A peer that never ends: the close completes at the linger's bound. Without
-// a linger the close is immediate.
 @(test)
 a_lingering_close_ends_at_its_bound :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -524,11 +487,6 @@ a_lingering_close_ends_at_its_bound :: proc(t: ^testing.T) {
 		took := time.tick_diff(f.probe.began_at, f.probe.closed_at)
 		testing.expect(t, f.probe.closed)
 		testing.expect(t, f.probe.quiescent)
-		// The wait is a hang guard. The cause is whether the transport lingered:
-		// with a linger it shut its write side and read the peer out until the
-		// bound, without one it closed the socket at once. The bound is 2 s so
-		// that a host that stalls the task before its first drive does not let
-		// the bound pass unseen (a linger already past ends without one).
 		testing.expectf(t, took < 30 * time.Second, "the close ended: %v", took)
 		if until > 0 {
 			testing.expect(t, f.probe.lingered, "the close lingered")
@@ -541,14 +499,11 @@ a_lingering_close_ends_at_its_bound :: proc(t: ^testing.T) {
 	}
 }
 
-// abort ends a linger at once.
 @(test)
 abort_ends_a_lingering_close :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	f := new(Linger_Fixture)
 	defer free(f)
-	// The linger's bound is a minute: the wrong behaviour waits for it, and the
-	// 30 s guard is far below.
 	linger_fixture_start(f, time.Minute, 100 * time.Millisecond)
 	assert(rt.wake(&f.r, &f.probe.task))
 	testing.expect(t, sync.sema_wait_with_timeout(&f.probe.finished, 30 * time.Second))
@@ -575,9 +530,6 @@ a_pending_read_waits_for_readiness_while_a_write_runs :: proc(t: ^testing.T) {
 	assert(accept_error == .None)
 	net.close(listener)
 	assert(net.set_option(f.peer, .Receive_Timeout, 10 * time.Second) == .None)
-	// A small send buffer, so the write waits for the peer many times on every
-	// system (Linux's loopback takes megabytes at once otherwise). A small
-	// receive buffer too would make Linux pace it by delayed ACKs, seconds.
 	_ = net.set_option(client, .Send_Buffer_Size, 16 * 1024)
 
 	s := new(Duplex_Probe)
@@ -600,7 +552,6 @@ a_pending_read_waits_for_readiness_while_a_write_runs :: proc(t: ^testing.T) {
 	assert(rt.start(&f.r) == nil)
 	assert(rt.wake(&f.r, &s.task))
 
-	// The peer reads everything, in small pieces so the writer waits often.
 	buffer: [16 * 1024]u8
 	received, mismatch := 0, -1
 	for received < DUPLEX_BYTES {
@@ -617,7 +568,6 @@ a_pending_read_waits_for_readiness_while_a_write_runs :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, received, DUPLEX_BYTES)
 	testing.expect_value(t, mismatch, -1)
-	// Only now does the read get its input.
 	time.sleep(50 * time.Millisecond)
 	sent, send_error := net.send_tcp(f.peer, transmute([]u8)string("x"))
 	testing.expect(t, send_error == nil && sent == 1, "the peer sent")
@@ -636,10 +586,6 @@ a_pending_read_waits_for_readiness_while_a_write_runs :: proc(t: ^testing.T) {
 	linger_fixture_end(t, f)
 }
 
-// A read whose deadline passed before the task got to it, on an executor that
-// takes input first (_input_first, a TLS server's handshake): what the socket
-// holds is read; with nothing there it times out. Without _input_first the
-// deadline wins over queued input.
 Late_Read_Probe :: struct {
 	task:        rt.Task,
 	loop:        Connection_Executor,
@@ -668,7 +614,6 @@ late_read_resume :: proc(p: rawptr) -> rt.Resume_Result {
 			},
 			user_data = s,
 		}
-		// The deadline passed a second ago.
 		late := time.tick_add(time.tick_now(), -time.Second)
 		assert(net.async_read(connection_stream(&s.backend), &s.read_op, s.rx[:], late) == nil)
 	}
@@ -696,7 +641,6 @@ late_read_run :: proc(t: ^testing.T, input_first, queued: bool) -> net.Async_Res
 	if queued {
 		sent, send_error := net.send_tcp(peer, transmute([]u8)string("fin"))
 		assert(send_error == nil && sent == 3)
-		// The read must find the octets in the client's socket.
 		began := time.tick_now()
 		for client_test_tcp_queued(client) < 3 && time.tick_since(began) < 30 * time.Second {
 			time.sleep(time.Millisecond)
@@ -739,8 +683,6 @@ an_input_first_read_past_its_deadline_takes_what_the_socket_holds :: proc(t: ^te
 	testing.expectf(t, read.err == net.TCP_Recv_Error.Timeout, "without input first the deadline wins: %v", read)
 }
 
-// A readability wait (connection_wait_readable) beside a write the socket
-// holds back, or alone with a deadline.
 READABLE_HELD_BYTES :: 2 << 20
 Readable_Probe :: struct {
 	task:          rt.Task,
@@ -750,27 +692,16 @@ Readable_Probe :: struct {
 	write_op:      net.Async_Operation,
 	close_op:      net.Async_Operation,
 	output:        []u8,
-	// The wait's deadline after its start; zero for none. With write: a
-	// large write goes out first and waits on the peer.
 	deadline:      time.Duration,
 	write:         bool,
 	began:         bool,
 	readable:      bool,
 	readable_error: net.Network_Error,
-	// When the wait began and ended, and whether the write was done then.
 	waited_at, readable_at: time.Tick,
 	write_done_at_readable: bool,
 	write_done, closing, closed: bool,
-	// With take: the first resume after the wait began runs a suspend before
-	// any drive, as a drive whose wait took the readiness does, and it is
-	// done (took).
 	take, took:    bool,
-	// The drives the task's on_cancel made before the wait ended.
 	cancel_drives: int,
-	// With write: set by the test once the peer read the whole write. The
-	// probe never reads the peer's octet, and on Linux a close with unread
-	// input resets the connection and drops what the send buffer still
-	// holds, so the probe closes only after that.
 	drained:       bool,
 	finished:      sync.Sema,
 }
@@ -811,9 +742,6 @@ readable_probe_resume :: proc(p: rawptr) -> rt.Resume_Result {
 		s.waited_at = time.tick_now()
 		assert(connection_wait_readable(&s.backend, deadline, readable_probe_done, s) == nil)
 	} else if s.take && !s.took {
-		// Woken by the peer's octet: the socket's readiness is recorded, and
-		// a suspend takes it (its wait reports it), as one does when the
-		// readiness comes after the drive's own check.
 		s.took = true
 		return connection_suspend(&s.backend)
 	}
@@ -869,9 +797,6 @@ readable_fixture :: proc(f: ^Linger_Fixture, s: ^Readable_Probe) {
 	assert(rt.wake(&f.r, &s.task))
 }
 
-// The peer's next octet ends a readability wait while a write waits on a full
-// send buffer: the wait is a read interest of its own, and the peer, which
-// reads only after it sent, would otherwise never be read.
 @(test)
 a_readable_wait_wakes_on_input_while_a_write_is_held_back :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -880,13 +805,9 @@ a_readable_wait_wakes_on_input_while_a_write_is_held_back :: proc(t: ^testing.T)
 	s := new(Readable_Probe)
 	defer free(s)
 	s.write = true
-	// Enough to fill both small socket buffers; more only slows Linux's
-	// paced loopback.
 	s.output = make([]u8, READABLE_HELD_BYTES)
 	defer delete(s.output)
 	readable_fixture(f, s)
-	// The write fills the send buffer and waits on the peer, which reads
-	// nothing yet; once it stalls, no write readiness comes to wake the task.
 	time.sleep(500 * time.Millisecond)
 	testing.expect(t, !s.write_done)
 	sent, send_error := net.send_tcp(f.peer, transmute([]u8)string("x"))
@@ -898,7 +819,6 @@ a_readable_wait_wakes_on_input_while_a_write_is_held_back :: proc(t: ^testing.T)
 	testing.expect(t, sync.atomic_load(&s.readable), "the wait ended on the peer's octet")
 	testing.expect_value(t, s.readable_error, nil)
 	testing.expect(t, !s.write_done_at_readable, "before the write drained")
-	// Now the peer reads, and the write goes out.
 	buffer: [64 * 1024]u8
 	received := 0
 	for received < READABLE_HELD_BYTES {
@@ -913,12 +833,6 @@ a_readable_wait_wakes_on_input_while_a_write_is_held_back :: proc(t: ^testing.T)
 	linger_fixture_end(t, f)
 }
 
-// A suspend whose wait takes the socket's readiness while a readability wait
-// is active leaves that wait readable: the next drive ends it, though the edge
-// is gone and no new octet comes. It used to ask for the readiness again and
-// wait for an edge the peer never sent, with the octet in the socket: an
-// HTTP/2 connection over TLS stopped reading until a deadline reset its
-// streams (h2_reads_one_stream_while_others_stay_unread, under load).
 @(test)
 a_readable_wait_ends_when_a_suspend_took_the_readiness :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -939,16 +853,12 @@ a_readable_wait_ends_when_a_suspend_took_the_readiness :: proc(t: ^testing.T) {
 	testing.expect(t, sync.atomic_load(&s.readable), "the wait ended though its edge was taken")
 	testing.expect_value(t, s.readable_error, nil)
 	if !sync.atomic_load(&s.readable) {
-		// Before the fix the probe waits on: a second octet, a new edge,
-		// lets it finish.
 		_, _ = net.send_tcp(f.peer, transmute([]u8)string("y"))
 	}
 	testing.expect(t, sync.sema_wait_with_timeout(&s.finished, 10 * time.Second), "the probe finished")
 	linger_fixture_end(t, f)
 }
 
-// A readability wait with a deadline on a socket that gets nothing ends at
-// its deadline: the deadline wakes the task.
 @(test)
 a_readable_wait_ends_at_its_deadline :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -966,10 +876,6 @@ a_readable_wait_ends_at_its_deadline :: proc(t: ^testing.T) {
 	linger_fixture_end(t, f)
 }
 
-// A cancelled task whose readability wait is still open: its on_cancel drives
-// the bridge, whose suspend cannot wait any more (a cancelled task's wait
-// fails), and the readable wait ends with that failure at once. It used to
-// stay open, and each drive yielded again, until the on_cancel gave up.
 @(test)
 a_readable_wait_ends_when_its_task_is_cancelled :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -990,7 +896,6 @@ a_readable_wait_ends_when_its_task_is_cancelled :: proc(t: ^testing.T) {
 		}
 		return .Yield
 	}
-	// The wait is armed, and nothing comes.
 	time.sleep(100 * time.Millisecond)
 	testing.expect_value(t, rt.cancel(&f.r, &s.task), nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&s.finished, 10 * time.Second), "the probe finished")

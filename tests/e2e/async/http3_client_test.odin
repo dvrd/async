@@ -1,12 +1,5 @@
 package async_e2e
 
-// The HTTP/3 client facade (src/http3_client.odin) against the listener
-// facade over loopback UDP: a pushed 1 MiB body echoed back, pool hits that
-// resolve nothing (counted through the address policy), a lane that died
-// before the next exchange, two tasks sharing one pool, a gzip body decoded,
-// a client tunnel echoed both ways, a server tunnel stepped by
-// h3_tunnel_wake_at alone, and a listener shut down under an open request.
-
 import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
@@ -27,13 +20,9 @@ H3C_Job :: struct {
 	method:    http.Method,
 	headers:   []http.Header,
 	body:      []u8,
-	// Close every lane of the pool before this job begins.
 	kill:      bool,
-	// Above zero: h3_exchange_cancel once this many body bytes arrived.
 	cancel_after: int,
-	// What h3_exchange_read and h3_exchange_write returned right after it.
 	after_read, after_write: async.Error,
-	// Results.
 	status:    int,
 	coding:    async.Coding,
 	received:  [dynamic]u8,
@@ -41,7 +30,6 @@ H3C_Job :: struct {
 	finished:  bool,
 	trailers:  int,
 	on_wire:   bool,
-	// h3_exchange_failure, h3_exchange_peer_code, h3_exchange_not_processed.
 	failure:       async.Error,
 	peer_code:     u64,
 	not_processed: bool,
@@ -60,13 +48,10 @@ H3C_Client :: struct {
 	sent:     int,
 	have_head: bool,
 	policy:   int,
-	// Bounds the whole exchange (dial, handshake, upload and download); zero
-	// means 20 seconds.
 	deadline: time.Duration,
 	done:     sync.Sema,
 }
 
-// Counts the names the client resolved: a pool hit resolves none.
 h3c_policy :: proc(host: string, addresses: []net.Endpoint, user: rawptr) -> bool {
 	c := cast(^H3C_Client)user
 	intrinsics.atomic_add(&c.policy, 1)
@@ -103,7 +88,6 @@ h3c_end_job :: proc(c: ^H3C_Client, j: ^H3C_Job, error: async.Error) {
 	c.job += 1
 }
 
-// Runs the client's jobs one after another on its task.
 h3c_resume :: proc(data: rawptr) -> async.Resume_Result {
 	c := cast(^H3C_Client)data
 	for {
@@ -172,8 +156,6 @@ h3c_resume :: proc(data: rawptr) -> async.Resume_Result {
 				if n > 0 {
 					append(&j.received, ..buffer[:n])
 					if j.cancel_after > 0 && len(j.received) >= j.cancel_after {
-						// Mid-response: abandon the exchange, then see what its
-						// calls say.
 						async.h3_exchange_cancel(&c.x)
 						_, read := async.h3_exchange_read(&c.x, buffer[:])
 						_, write := async.h3_exchange_write(&c.x, buffer[:1])
@@ -240,9 +222,6 @@ h3c_free_jobs :: proc(jobs: []H3C_Job) {
 	}
 }
 
-// A 1 MiB request body pushed through h3_exchange_write comes back whole;
-// the next exchanges reuse the lane and resolve nothing; after the lane died,
-// the next exchange resolves again and succeeds on a new lane.
 @(test)
 h3_client_pushes_a_body_and_reuses_its_lane :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 180 * time.Second)
@@ -269,8 +248,6 @@ h3_client_pushes_a_body_and_reuses_its_lane :: proc(t: ^testing.T) {
 	defer h3c_free_jobs(jobs)
 	client := new(H3C_Client)
 	defer free(client)
-	// A hang guard: the 1 MiB echo took more than the default 20 s at load
-	// 250, and failed with .Deadline_Exceeded halfway.
 	client.deadline = 90 * time.Second
 	h3c_run(client, &app, pool, &roots, jobs)
 	finished := sync.sema_wait_with_timeout(&client.done, 150 * time.Second)
@@ -284,8 +261,6 @@ h3_client_pushes_a_body_and_reuses_its_lane :: proc(t: ^testing.T) {
 		for j, i in jobs[1:] {
 			testing.expectf(t, j.error == nil && j.status == 200 && string(j.received[:]) == "hello\n", "hello %d: %v %d %q", i, j.error, j.status, string(j.received[:]))
 		}
-		// The first exchange resolved; the two that found the lane did not;
-		// the one after the lane died resolved again.
 		testing.expect_value(t, intrinsics.atomic_load(&client.policy), 2)
 	}
 
@@ -295,14 +270,6 @@ h3_client_pushes_a_body_and_reuses_its_lane :: proc(t: ^testing.T) {
 	h3e_stop(t, &app)
 }
 
-// h3_exchange_cancel in the middle of a response: its read and write return
-// .Cancelled at once (docs/errors.md row 13), the exchange's failure is the
-// cancel, the listener sees its request reset, and the lane is usable: the
-// next exchange completes on it without resolving the host again. The
-// cancelled response is /stall, which never finishes: a lane that takes in
-// every waiting datagram can hold, and acknowledge, all of /big before the
-// task reads its first byte, and the listener would then see a request that
-// completed rather than one reset.
 @(test)
 h3_exchange_cancel_mid_response_keeps_the_lane :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -341,7 +308,6 @@ h3_exchange_cancel_mid_response_keeps_the_lane :: proc(t: ^testing.T) {
 		testing.expectf(t, hello.error == nil && hello.status == 200 && string(hello.received[:]) == "hello\n", "hello: %v %d %q", hello.error, hello.status, string(hello.received[:]))
 		big := &jobs[2]
 		testing.expectf(t, big.error == nil && big.status == 200 && len(big.received) == H3E_BIG, "big: %v %d %d bytes", big.error, big.status, len(big.received))
-		// Only the first exchange resolved the host: the lane served the rest.
 		testing.expect_value(t, intrinsics.atomic_load(&client.policy), 1)
 	}
 
@@ -353,11 +319,6 @@ h3_exchange_cancel_mid_response_keeps_the_lane :: proc(t: ^testing.T) {
 	testing.expect_value(t, app.resets, 1)
 }
 
-// The server resets a response stream mid-body (its exchange was cancelled)
-// with H3_INTERNAL_ERROR: the client's exchange fails .Peer_Reset, not as a
-// malformed response, in the capsule's result as in the facade's, and
-// h3_exchange_failure carries the peer's code (docs/errors.md row 11). The
-// request was processed, and the lane serves the next exchange.
 @(test)
 h3_exchange_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -386,7 +347,6 @@ h3_exchange_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
 	if finished {
 		reset := &jobs[0]
 		testing.expectf(t, reset.error == .Peer_Reset, "the exchange's Error: %v", reset.error)
-		// The capsule itself reports the reset, not a malformed response.
 		testing.expectf(t, reset.failure == .Peer_Reset, "h3_exchange_failure(...): %v", reset.failure)
 		testing.expect_value(t, reset.peer_code, u64(http3.Error_Code.H3_Internal_Error))
 		testing.expect(t, !reset.not_processed, "the server processed the request")
@@ -402,8 +362,6 @@ h3_exchange_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
 	h3e_stop(t, &app)
 }
 
-// Two tasks run exchanges on one pool at the same time: each holds its own
-// lane, and every body arrives intact.
 @(test)
 h3_client_two_tasks_share_a_pool :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -454,21 +412,11 @@ h3_client_two_tasks_share_a_pool :: proc(t: ^testing.T) {
 	h3e_stop(t, &app)
 }
 
-// A zero pool config bounds a response at HTTP_DEFAULT_MAX_BODY_SIZE, never
-// "no limit" (docs/configs.md R1): a 9 MiB echo fails with .Capacity. The
-// exchange moves 18 MiB, which takes seconds idle and minutes on a loaded
-// machine. Its wall-clock bounds are hang guards only: what fails a stall is
-// that nothing progresses, the lane's QUIC idle timeout and the pool's body
-// idle timeout (30 s each), while the client deadline (5 min), the listener's
-// request timeout above it, the semaphore wait and the fail timeout only end
-// a test that hangs outright.
 @(test)
 h3_pool_zero_config_bounds_the_response :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 7 * time.Minute)
 	r: async.Runtime
 	app: H3E_App
-	// The listener's request timeout sits above the client's deadline, so it
-	// never cuts off an exchange that still progresses.
 	if !h3e_start(t, &app, &r, {max_request_body_bytes = 10 * H3C_MIB, request_timeout = 6 * time.Minute}) {
 		return
 	}
@@ -499,9 +447,6 @@ h3_pool_zero_config_bounds_the_response :: proc(t: ^testing.T) {
 	h3e_stop(t, &app)
 }
 
-// max_decoded_bytes bounds the decoded body apart from the encoded one: the
-// gzip text decodes past 20 bytes, so the read fails with .Capacity and
-// Decoded_Limit.
 @(test)
 h3_client_bounds_the_decoded_body :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -535,7 +480,6 @@ h3_client_bounds_the_decoded_body :: proc(t: ^testing.T) {
 	h3e_stop(t, &app)
 }
 
-// A pool that decodes gzip offers it and hands back the decoded body.
 @(test)
 h3_client_decodes_gzip :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -570,9 +514,6 @@ h3_client_decodes_gzip :: proc(t: ^testing.T) {
 	testing.expect(t, app.offered, "the request offered gzip")
 }
 
-// A response may declare the largest Brotli window, 24 bits, which
-// Body_Decoder refuses at its default: the pool takes it
-// (BODY_DECODER_MAX_BROTLI_WINDOW).
 @(test)
 h3_client_decodes_a_brotli_body_of_the_largest_window :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -606,8 +547,6 @@ h3_client_decodes_a_brotli_body_of_the_largest_window :: proc(t: ^testing.T) {
 	h3e_stop(t, &app)
 }
 
-// D2-10: Content-Encoding on a body with no octets is an empty body, as Go
-// reads it.
 @(test)
 h3_client_reads_an_empty_coded_body :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -641,8 +580,6 @@ h3_client_reads_an_empty_coded_body :: proc(t: ^testing.T) {
 	h3e_stop(t, &app)
 }
 
-// D2-11: a Range request offers no coding, and a 206 passes through
-// undecoded: a range of a coded representation cannot be decoded alone.
 @(test)
 h3_client_range_offers_no_coding_and_206_passes_through :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -677,9 +614,6 @@ h3_client_range_offers_no_coding_and_206_passes_through :: proc(t: ^testing.T) {
 	testing.expect(t, !app.offered, "a Range request offers no gzip")
 }
 
-// D2-42: a caller's own accept-encoding goes out as given (the pool adds no
-// gzip) and turns decoding off for the request; codings stacked over two
-// content-encoding fields pass through undecoded.
 @(test)
 h3_client_caller_accept_encoding_and_stacked_codings_pass_through :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -730,7 +664,6 @@ H3C_Head_Fail :: struct {
 	x:       async.H3_Exchange,
 	begun:   bool,
 	begin:   async.Error,
-	// The resume after which h3_exchange_failure first said something.
 	failed:  bool,
 	result:  async.Resume_Result,
 	held:    bool,
@@ -774,9 +707,6 @@ h3c_head_fail_resume :: proc(data: rawptr) -> async.Resume_Result {
 	return result
 }
 
-// The response head arrives but the exchange cannot take it (here its body
-// decoder refuses its config): the resume that records the failure returns
-// .Done and gives the lane back then, not at h3_exchange_destroy.
 @(test)
 h3_exchange_failed_head_releases_the_lane :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -791,7 +721,6 @@ h3_exchange_failed_head_releases_the_lane :: proc(t: ^testing.T) {
 	}
 	pool := new(async.H3_Pool)
 	assert(async.h3_pool_init(pool, {decode = {.Gzip}, allocator = runtime.heap_allocator()}) == nil)
-	// A bound h3_pool_init refuses: body_decoder_init fails on the head.
 	pool._config.max_decoded_bytes = -1
 
 	c := new(H3C_Head_Fail)
@@ -835,21 +764,16 @@ H3C_Tunnel :: struct {
 	received:  [64]u8,
 	length:    int,
 	end:       async.Error,
-	// h3_tunnel_failure and h3_tunnel_peer_code when the tunnel's task
-	// finished.
 	failure:   async.Error,
 	peer_code: u64,
 	steps:     int,
 	off_task:  int,
-	// /bulk: the bytes to send, how many went, and the echo.
 	bulk:      []u8,
 	sent:      int,
 	echo:      [dynamic]u8,
 	done:      sync.Sema,
 }
 
-// The client tunnel's attached step: writes "hello" once, reads the echo,
-// finishes once the echo is whole.
 h3c_tunnel_step :: proc(tunnel: ^async.H3_Client_Tunnel, user: rawptr) -> async.Resume_Result {
 	c := cast(^H3C_Tunnel)user
 	c.steps += 1
@@ -866,14 +790,12 @@ h3c_tunnel_step :: proc(tunnel: ^async.H3_Client_Tunnel, user: rawptr) -> async.
 		if n > 0 {
 			continue
 		}
-		// The first end seen: the last step, after the close, reads .Closed.
 		if error != .Pending && error != nil && c.end == nil {
 			c.end = error
 		}
 		break
 	}
 	if !c.finished && c.path == "/local" && c.length >= len("echo:hello") {
-		// The client resets its own tunnel, and reads once more.
 		c.finished = true
 		async.h3_client_tunnel_reset(tunnel, H3E_RESET_CODE)
 		buffer: [16]u8
@@ -886,8 +808,6 @@ h3c_tunnel_step :: proc(tunnel: ^async.H3_Client_Tunnel, user: rawptr) -> async.
 	return .Waiting
 }
 
-// The /bulk tunnel's step: writes all of c.bulk as room allows, reads the
-// echo, finishes once everything went. It never asks for a wake-up.
 h3c_bulk_step :: proc(tunnel: ^async.H3_Client_Tunnel, user: rawptr) -> async.Resume_Result {
 	c := cast(^H3C_Tunnel)user
 	c.steps += 1
@@ -917,7 +837,6 @@ h3c_bulk_step :: proc(tunnel: ^async.H3_Client_Tunnel, user: rawptr) -> async.Re
 	return .Waiting
 }
 
-// How long a tunnel of these tests may take to open.
 H3C_TUNNEL_OPEN :: 60 * time.Second
 
 h3c_tunnel_resume :: proc(data: rawptr) -> async.Resume_Result {
@@ -927,7 +846,6 @@ h3c_tunnel_resume :: proc(data: rawptr) -> async.Resume_Result {
 		dial := async.Dial_Config {
 			host = "127.0.0.1",
 			port = c.port,
-			// A hang guard on the open: 20 s was a speed bound at load 300.
 			deadline = async.deadline_after(c.r, H3C_TUNNEL_OPEN),
 			tls = async.Dial_TLS{server_name = "synthetic.invalid", root_cas = c.roots},
 		}
@@ -980,9 +898,6 @@ h3c_tunnel_run :: proc(c: ^H3C_Tunnel, app: ^H3E_App, pool: ^async.H3_Pool, root
 	assert(async.wake(app.r, &c.task))
 }
 
-// A client tunnel to the listener's step-driven echo: "hello" goes out from
-// the client's attached step, "echo:hello" comes back, both sides finish and
-// the tunnel closes.
 @(test)
 h3_client_tunnel_both_ways :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 150 * time.Second)
@@ -1020,9 +935,6 @@ h3_client_tunnel_both_ways :: proc(t: ^testing.T) {
 	testing.expect_value(t, app.resets, 0)
 }
 
-// The server resets a live tunnel's stream (after it read the client's first
-// bytes): the client's read says .Peer_Reset, not .Cancelled, and
-// h3_tunnel_failure keeps it with the peer's code (docs/errors.md row 11).
 @(test)
 h3_tunnel_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 150 * time.Second)
@@ -1056,9 +968,6 @@ h3_tunnel_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
 	h3e_stop(t, &app)
 }
 
-// The client resets its own tunnel after the echo: that is a local close, not
-// a peer reset (row 14): the read after it and h3_tunnel_failure say .Closed.
-// The server's request is the one that sees a reset.
 @(test)
 h3_tunnel_local_reset_is_not_a_peer_reset :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 150 * time.Second)
@@ -1092,10 +1001,6 @@ h3_tunnel_local_reset_is_not_a_peer_reset :: proc(t: ^testing.T) {
 
 H3C_BULK :: 256 * 1024
 
-// 256 KiB each way through raw HTTP/3 tunnels, far more than a tunnel's
-// queues hold, with steps on both sides that never ask for a wake-up: a read
-// that frees input under backpressure, and room that comes back as the
-// output drains, step the tunnels on by themselves.
 @(test)
 h3_tunnel_echoes_256_kib_without_polling :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 240 * time.Second)
@@ -1117,7 +1022,6 @@ h3_tunnel_echoes_256_kib_without_polling :: proc(t: ^testing.T) {
 	defer free(c)
 	start := time.tick_now()
 	h3c_tunnel_run(c, &app, pool, &roots, "/bulk", bulk)
-	// A hang guard: the echo takes a few seconds on an idle host.
 	finished := sync.sema_wait_with_timeout(&c.done, 180 * time.Second)
 	took := time.tick_since(start)
 	log.infof("256 KiB each way through an HTTP/3 tunnel: finished %v in %v, %d sent, %d echoed back, %d client steps", finished, took, c.sent, len(c.echo), c.steps)
@@ -1141,9 +1045,6 @@ h3_tunnel_echoes_256_kib_without_polling :: proc(t: ^testing.T) {
 	}
 }
 
-// A server tunnel's step that only asks for a wake-up 200 ms away is stepped
-// again within [200 ms, 1 s) with no traffic; a deadline already past steps it
-// on the next listener resume.
 @(test)
 h3_server_tunnel_wakes_at_its_deadline :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 150 * time.Second)
@@ -1182,12 +1083,8 @@ h3_server_tunnel_wakes_at_its_deadline :: proc(t: ^testing.T) {
 	}
 }
 
-// The shutdown deadline of the test below.
 H3C_SHUTDOWN_GUARD :: 120 * time.Second
 
-// h3_server_shutdown with a request open: that request completes, a new
-// connection is refused, and the listener ends before the deadline. Its owner
-// then destroys it, which returns everything it took from its allocator.
 @(test)
 h3_server_shutdown_finishes_open_requests :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 180 * time.Second)
@@ -1214,16 +1111,10 @@ h3_server_shutdown_finishes_open_requests :: proc(t: ^testing.T) {
 	defer free(first)
 	h3c_run(first, &app, first_pool, &roots, open)
 
-	// Wait until the listener holds the request.
 	for i := 0; i < 500 && intrinsics.atomic_load(&app.requests) == 0; i += 1 {
 		time.sleep(10 * time.Millisecond)
 	}
 	testing.expect(t, intrinsics.atomic_load(&app.requests) == 1, "the slow request arrived")
-	// The shutdown deadline is a hang guard: a listener that waited for it
-	// instead of ending once its open request completed would take this
-	// long, past the wait for its end below. It once was 5 s and checked by
-	// the clock, which a loaded host outlasted (5 to 13 s at load 250)
-	// though the listener ended on its own.
 	async.h3_server_shutdown(&app.listener, async.deadline_after(app.r, H3C_SHUTDOWN_GUARD))
 	for i := 0; i < 500 && !intrinsics.atomic_load(&app.listener._draining); i += 1 {
 		time.sleep(2 * time.Millisecond)

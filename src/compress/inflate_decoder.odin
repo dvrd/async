@@ -2,28 +2,6 @@ package async_compress
 
 import "base:intrinsics"
 
-/*
-Resumable raw DEFLATE decoding for input that arrives in pieces.
-
-An `Inflate_Decoder` has fixed size, allocates nothing and keeps no slice between
-calls: each `inflate_decoder_step` consumes a prefix of `input`, appends to `output`
-and stops when it needs more of either or has spent its work budget. Encoded and
-decoded totals are checked against explicit ceilings before a byte is consumed or
-published.
-
-Two paths decode the same stream. While a step has plenty of input, output room and
-work budget, a fast loop reads eight input bytes at a time, decodes whole symbols
-from two-level tables and copies matches in blocks. Near the end of either buffer
-the careful path takes over: it pulls one input byte only when the operation in
-hand cannot finish without it, so a step never reads past the last bit of the
-stream and can stop between any two operations. The fast loop hands back every
-whole byte it read ahead before it returns.
-
-It uses nothing of `core:compress/deflate`; it is the decoder for callers that
-cannot block or allocate. With the whole input in memory, `deflate.decompress_raw`
-is the simpler call.
-*/
-
 INFLATE_WINDOW_SIZE :: 32768
 
 WINDOW_MASK :: INFLATE_WINDOW_SIZE - 1
@@ -34,23 +12,14 @@ PRECODE_SYMBOLS :: 19
 MATCH_MAX :: 258
 INFLATE_CODE_LENGTH_MAX :: 15
 
-// Bits that index the first level of each table. A longer code continues in a
-// second level of its own, sized for the longest code that shares its prefix.
 LITERAL_ROOT :: 10
 DISTANCE_ROOT :: 8
 PRECODE_ROOT :: 7
 
-// A complete code leaves every prefix with a full subtree, and a full subtree of
-// depth d has at least d+1 leaves. The second levels are largest when every long
-// code sits in a subtree of the greatest depth: 288/6 subtrees of 32 entries for
-// literals, 30/8 of 128 for distances.
 INFLATE_LITERAL_TABLE_SIZE :: 1 << LITERAL_ROOT + 1536
 DISTANCE_TABLE_SIZE :: 1 << DISTANCE_ROOT + 512
 PRECODE_TABLE_SIZE :: 1 << PRECODE_ROOT
 
-// A table entry: the bits it consumes in the low byte, extra bits to read next,
-// what it is, and its value (a literal, a base length or distance, a code length
-// or the offset of a second level).
 Inflate_Entry :: u32
 
 Inflate_Entry_Kind :: enum u32 {
@@ -269,17 +238,13 @@ Alphabet :: enum u8 {
 	Distance,
 }
 
-// Fixed storage: no allocator, borrowed input, or complete-output buffer. History
-// and parsing state belong exclusively to the caller, including between steps.
 Inflate_Decoder :: struct {
 	phase:             Inflate_Decoder_Phase,
 	error:             Decode_Error,
 	final_declared:    bool,
 	last_block:        bool,
-	// The tables hold the fixed codes.
 	fixed_loaded:      bool,
 	bit_count:         u8,
-	// Bits to read after the code in hand, and the byte waiting for output room.
 	extra_bits:        u8,
 	literal:           u8,
 	repeat_symbol:     u8,
@@ -292,11 +257,8 @@ Inflate_Decoder :: struct {
 	distance_count:    int,
 	precode_count:     int,
 	index:             int,
-	// Bytes left of a stored block or a match, and the match distance.
 	remaining:         int,
 	distance:          int,
-	// The last bytes produced by earlier steps, as a ring. A step reads its own
-	// output from `output` and adds it here when it returns.
 	history_at:        int,
 	history_size:      int,
 	history:           [INFLATE_WINDOW_SIZE]u8,
@@ -307,8 +269,6 @@ Inflate_Decoder :: struct {
 	precode_lengths:   [PRECODE_SYMBOLS]u8,
 }
 
-// Initialization also resets a terminal decoder. Zero byte ceilings are valid
-// (notably for an empty member after an aggregate decoded budget is exhausted).
 inflate_decoder_init :: proc(
 	d: ^Inflate_Decoder,
 	max_encoded_bytes,
@@ -318,8 +278,6 @@ inflate_decoder_init :: proc(
 		return .Invalid_State
 	}
 
-	// Only the scalars need a value: the history is read through `history_size`
-	// and every table is built before it is read.
 	d.phase = .Block
 	d.error = .None
 	d.final_declared = false
@@ -345,16 +303,6 @@ inflate_decoder_init :: proc(
 	return .None
 }
 
-// Raw DEFLATE stops exactly at its final block, leaving following bytes
-// unconsumed. Done does not require final_input (envelope decoders need the
-// trailer). final_input means this slice contains all remaining input; callers
-// resubmit its unconsumed suffix with final_input=true after backpressure/work
-// yields. Once declared, final_input cannot be withdrawn. Errors are terminal;
-// invalid arguments/overlap are rejected without changing state or buffers.
-//
-// One work unit is a bounded parser action, a decoded symbol, an output byte or
-// a table construction phase; `work_limit` must be 1 through `DECODE_MAX_WORK`.
-// A larger budget lets the fast loop run longer between returns.
 inflate_decoder_step :: proc(
 	d: ^Inflate_Decoder,
 	input,
@@ -442,7 +390,6 @@ inflate_run :: proc(
 			d.last_block = value & 1 != 0
 			switch value >> 1 {
 			case 0:
-				// A stored block starts at the next byte boundary.
 				d.bit_buffer = 0
 				d.bit_count = 0
 				d.phase = .Stored_Length
@@ -618,7 +565,6 @@ inflate_run :: proc(
 			d.index += count
 			d.phase = .Code_Lengths
 		case .Build_Tables:
-			// A block that cannot end is not a block.
 			if d.lengths[256] == 0 ||
 			   !inflate_build(d.literals[:], d.lengths[:d.literal_count], LITERAL_ROOT, .Literal) ||
 			   !inflate_build(
@@ -772,7 +718,6 @@ inflate_fail :: proc(d: ^Inflate_Decoder, r: ^Decode_Result) {
 	d.phase = .Failed
 }
 
-// Adds what this step produced to the history later steps copy from.
 inflate_remember :: proc(d: ^Inflate_Decoder, produced: []u8) {
 	n := len(produced)
 
@@ -794,9 +739,6 @@ inflate_remember :: proc(d: ^Inflate_Decoder, produced: []u8) {
 	d.history_size = min(d.history_size + n, INFLATE_WINDOW_SIZE)
 }
 
-// Copies `count` bytes of a match to output[at:]. Its source starts `distance`
-// bytes back: in the history while that reaches before this step's output, then
-// in the output itself. The caller has checked the distance and the room.
 inflate_copy :: proc(d: ^Inflate_Decoder, output: []u8, at, distance, count: int) #no_bounds_check {
 	done := 0
 
@@ -809,13 +751,11 @@ inflate_copy :: proc(d: ^Inflate_Decoder, output: []u8, at, distance, count: int
 		}
 	}
 
-	// The rest overlaps what is being written whenever distance < count.
 	for i in done ..< count {
 		output[at + i] = output[at + i - distance]
 	}
 }
 
-// Moves the next input byte into the bit buffer, if there is one within the encoded ceiling.
 inflate_pull :: #force_inline proc(d: ^Inflate_Decoder, input: []u8, r: ^Decode_Result) -> bool {
 	if r.consumed == len(input) {
 		return false
@@ -833,8 +773,6 @@ inflate_pull :: #force_inline proc(d: ^Inflate_Decoder, input: []u8, r: ^Decode_
 	return true
 }
 
-// Takes `count` bits, pulling a byte only while there are too few. Fewer than
-// eight bits are left behind, so nothing past this value has been read.
 inflate_bits :: proc(
 	d: ^Inflate_Decoder,
 	input: []u8,
@@ -853,10 +791,6 @@ inflate_bits :: proc(
 	return value, true
 }
 
-// Decodes one code. The bits in hand, padded with zeros, index the table: the
-// entry found is the code they begin, and it is the code once it needs no more
-// bits than are in hand. Only then is another byte left unread, so a code is
-// never read past its last bit. Not ok with no error set means more input.
 inflate_code :: proc(
 	d: ^Inflate_Decoder,
 	table: []Inflate_Entry,
@@ -886,9 +820,6 @@ inflate_code :: proc(
 	}
 }
 
-// Decodes symbols for as long as a whole match fits the input in hand, the output
-// room and the work budget, and leaves the rest to the careful path. It reads up
-// to eight bytes ahead and returns every whole byte it did not use.
 inflate_fast :: proc(
 	d: ^Inflate_Decoder,
 	input,
@@ -896,14 +827,12 @@ inflate_fast :: proc(
 	work_limit: int,
 	r: ^Decode_Result,
 ) #no_bounds_check {
-	// Neither ceiling can be crossed: the loop only sees what is left of them.
 	in_end :=
 		int(min(u64(len(input) - r.consumed), d.max_encoded_bytes - d.encoded_bytes)) +
 		r.consumed
 	out_end :=
 		int(min(u64(len(output) - r.produced), d.max_decoded_bytes - d.decoded_bytes)) +
 		r.produced
-	// A refill loads eight bytes; a match writes up to MATCH_MAX bytes in blocks of eight.
 	if in_end - r.consumed < 8 { return }
 	if out_end - r.produced < MATCH_MAX + 8 { return }
 	if work_limit - r.work < MATCH_MAX + 1 { return }
@@ -920,8 +849,6 @@ inflate_fast :: proc(
 	loop: for in_end - ip >= 8 &&
 		out_end - op >= MATCH_MAX + 8 &&
 		work_limit - work >= MATCH_MAX + 1 {
-		// Top up to at least 56 bits. The eighth byte may be loaded without being
-		// counted; the next refill loads it again in the same place.
 		bits |= u64(intrinsics.unaligned_load((^u64le)(&source[ip]))) << count
 		ip += int((63 - count) >> 3)
 		count |= 56
@@ -939,7 +866,6 @@ inflate_fast :: proc(
 		if inflate_entry_kind(e) == .Literal {
 			target[op] = u8(e >> 16)
 			op += 1; work += 1
-			// A literal took at most 15 of at least 56 bits: two more fit.
 			for _ in 0 ..< 2 {
 				e = literals[bits & (1 << LITERAL_ROOT - 1)]
 				if inflate_entry_kind(e) != .Literal {
@@ -989,7 +915,6 @@ inflate_fast :: proc(
 		}
 
 		if distance >= 8 && distance <= op {
-			// Blocks of eight may overlap their own output only behind the read.
 			from := op - distance
 
 			for i := 0; i < length; i += 8 {
@@ -1006,9 +931,6 @@ inflate_fast :: proc(
 		op += length; work += length + 1
 	}
 
-	// Whole bytes still in the buffer were all loaded by this call: what the
-	// careful path left behind was part of a code longer than those bits, and the
-	// first symbol decoded here consumed it.
 	ip -= int(count >> 3)
 	count &= 7
 	d.bit_buffer = bits & (u64(1) << count - 1)
@@ -1018,9 +940,6 @@ inflate_fast :: proc(
 	r.consumed, r.produced, r.work = ip, op, work
 }
 
-// Builds a two-level decoding table for a canonical Huffman code. The code must
-// be complete; a literal or distance code may instead be a single code of one
-// bit, and a distance code may be empty for a block of literals only.
 inflate_build :: proc(
 	table: []Inflate_Entry,
 	lengths: []u8,
@@ -1032,12 +951,6 @@ inflate_build :: proc(
 		counts[length] += 1
 	}
 
-	// A root entry no code fills is a hole of an allowed incomplete code: one
-	// code of one bit, or none. With zero padding, a hole is found only once
-	// the bit that rules out the one code is in hand, and no later bit can
-	// make it valid, so it claims no bits: inflate_code returns it at once and
-	// the stream is malformed rather than waiting for input. (A complete code
-	// fills every root entry.)
 	for &e in table[:1 << ROOT] {
 		e = inflate_entry(.Invalid, 0)
 	}
@@ -1071,7 +984,6 @@ inflate_build :: proc(
 		next[length] = code
 	}
 
-	// Codes are read low bit first.
 	reversed: [LITERAL_SYMBOLS]u16
 	for length, symbol in lengths {
 		if length != 0 {

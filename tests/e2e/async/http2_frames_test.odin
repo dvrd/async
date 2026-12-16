@@ -1,12 +1,5 @@
 package async_e2e
 
-// The size of the DATA frames the HTTP/2 facades write: the server facade
-// answering a raw client, the client facade uploading to a raw server, and the
-// unified server and client moving 16 MiB each way over TCP (through a proxy
-// that counts the frames) and TLS. Each frame carries as much as the peer's
-// SETTINGS_MAX_FRAME_SIZE, the flow-control windows and the queued chunk
-// allow: 16384 bytes by default, not the 247 a 256-byte control slot held.
-
 import "base:runtime"
 import "core:fmt"
 import "core:log"
@@ -19,10 +12,6 @@ import "core:time"
 import async "shared:async"
 import http "shared:async/http"
 
-// The DATA frames one direction carried: those with a payload, and the empty
-// ones (an END_STREAM sent after the last payload went out); full counts those
-// of at least 16384 bytes (for TLS records: of at least 16384 bytes of
-// ciphertext, so a record that carries 16384 bytes of plaintext).
 H2F_Count :: struct {
 	frames, empty, bytes, largest, full: int,
 }
@@ -40,10 +29,6 @@ h2f_count :: proc(c: ^H2F_Count, length: int) {
 	}
 }
 
-// Parses a byte stream of frames as it passes, after skip bytes (the client
-// preface), and counts its DATA frames; with tls, it parses TLS records
-// instead and counts the application data records (count.frames, and the
-// ciphertext bytes they carry).
 H2F_Parser :: struct {
 	tls:    bool,
 	skip:   int,
@@ -51,7 +36,6 @@ H2F_Parser :: struct {
 	have:   int,
 	left:   int,
 	count:  H2F_Count,
-	// Without tls: the WINDOW_UPDATE frames.
 	updates: int,
 }
 
@@ -93,10 +77,6 @@ h2f_parse :: proc(p: ^H2F_Parser, data: []u8) {
 	}
 }
 
-// --- the server facade, read by a raw client ---
-
-// GET /big (H2E_BIG bytes, submitted in H2E_CHUNK chunks) from a raw client
-// that opens both windows wide: every DATA frame but the last is full.
 @(test)
 h2_server_facade_fills_data_frames :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -112,8 +92,6 @@ h2_server_facade_fills_data_frames :: proc(t: ^testing.T) {
 	assert(dialed == nil)
 	p.socket = socket
 	_ = net.set_option(socket, .Receive_Timeout, 10 * time.Second)
-	// Preface; SETTINGS_INITIAL_WINDOW_SIZE 2^31-1; a connection WINDOW_UPDATE
-	// of 0x7fff0000; GET /big on stream 1 (END_STREAM | END_HEADERS).
 	hello := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" +
 		"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x04\x7f\xff\xff\xff" +
 		"\x00\x00\x04\x08\x00\x00\x00\x00\x00\x7f\xff\x00\x00" +
@@ -152,8 +130,6 @@ h2_server_facade_fills_data_frames :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
-// --- the client facade, read by a raw server ---
-
 H2F_UPLOAD :: 65536
 
 H2F_Sink :: struct {
@@ -163,8 +139,6 @@ H2F_Sink :: struct {
 	ended:    bool,
 }
 
-// Opens both windows wide, counts the DATA frames of stream 1 until its
-// END_STREAM, answers 200 and reads until the client closes.
 h2f_sink_serve :: proc(p: ^H2F_Sink) {
 	conn, _, accepted := e2e_accept_tcp(p.listener)
 	if accepted != nil {
@@ -180,7 +154,6 @@ h2f_sink_serve :: proc(p: ^H2F_Sink) {
 	raw := new(H2E_Raw, runtime.heap_allocator())
 	defer free(raw, runtime.heap_allocator())
 	raw.socket = conn
-	// The client preface, before the first frame.
 	for raw.have < 24 {
 		n, error := net.recv_tcp(conn, raw.input[raw.have:])
 		if error != nil || n <= 0 {
@@ -211,7 +184,6 @@ h2f_sink_serve :: proc(p: ^H2F_Sink) {
 		free_all(context.temp_allocator)
 		if p.ended && !answered {
 			answered = true
-			// :status 200 (static index 8), END_STREAM | END_HEADERS, stream 1.
 			response := [10]u8{0, 0, 1, 1, 0x5, 0, 0, 0, 1, 0x88}
 			_, _ = net.send_tcp(conn, response[:])
 		}
@@ -222,8 +194,6 @@ h2f_upload_step :: proc(h: ^H2C) -> bool {
 	return h2c_fetch_step(h, cast(^H2C_Fetch)h.user)
 }
 
-// A POST of H2F_UPLOAD bytes to a raw server that opens both windows wide:
-// every DATA frame but the last is full.
 @(test)
 h2_client_facade_fills_data_frames :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -259,36 +229,15 @@ h2_client_facade_fills_data_frames :: proc(t: ^testing.T) {
 	testing.expect(t, sink.ended, "the upload ended")
 	testing.expect_value(t, sink.count.bytes, H2F_UPLOAD)
 	testing.expect_value(t, sink.count.largest, 16384)
-	// Four full frames, but for the connection's initial 65535-byte window:
-	// the client may begin before the SETTINGS and WINDOW_UPDATE that widen
-	// it arrive, and then sends the last byte of that window apart.
 	testing.expectf(t, sink.count.frames == 4 || sink.count.frames == 5, "%d DATA frames", sink.count.frames)
 	h2c_fetch_free(&fetch)
 }
 
-// --- the unified server and client, 16 MiB each way ---
-
 H2F_BIG :: 16 << 20
-// The TLS records a 16 MiB transfer may take toward its receiver: 1024 full
-// ones carry the payload; with the headers, control frames and the records a
-// write ends before the next frame is queued they made 1043 to 1099 in all on
-// macOS and up to 1158 in a Linux container with v0.7.0's windows, and with
-// plan 079's growing stream windows 1039 to 1043 for the response and 1146 to
-// 1160 for the upload on macOS (the server's stream window grows from 64 KiB,
-// so the client's upload waits for credit more often at first). 1300 leaves a
-// margin over that, far below the 2058 to 2063 of a write per header and per
-// payload.
 H2F_RECORDS :: 1300
-// The transfers' timeouts. The facades' defaults (a 5 s response_timeout
-// bounds a stalled write, a 10 s settings_timeout the SETTINGS ACK) assume a
-// peer that keeps up; on a loaded machine, or under the address sanitizer, a
-// task can wait longer than that for a worker, and the server then closes
-// the connection (the client's write fails with EPIPE). Each exchange still
-// ends within uc_run's 40 s.
 H2F_PATIENCE :: 60 * time.Second
 H2F_EXCHANGE :: 38 * time.Second
 
-// GET /big answers app.big; POST /sink reads the body and answers its length.
 h2f_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	app := cast(^US_App)user
 	received := cast(^int)r.user
@@ -330,8 +279,6 @@ h2f_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 	return .Done
 }
 
-// A TCP proxy for one connection that counts the DATA frames each way, or
-// with tls the application data records.
 H2F_Proxy :: struct {
 	tls:        bool,
 	listener:   net.TCP_Socket,
@@ -392,15 +339,12 @@ H2F_Transfer :: struct {
 	frames:         ^H2F_Proxy,
 }
 
-// Which exchanges h2f_transfer runs.
 H2F_Exchanges :: enum {
 	Both,
 	Get,
 	Post,
 }
 
-// GET /big, then POST /sink with as many bytes, over one unified client; or
-// only one of them.
 h2f_transfer :: proc(
 	t: ^testing.T,
 	tls: bool,
@@ -501,10 +445,6 @@ h2f_transfer :: proc(
 	return
 }
 
-// The unified server answers 16 MiB and the unified client uploads 16 MiB
-// over TCP (prior knowledge) and TLS. The times are logged; over TCP a proxy
-// counts the DATA frames with a payload: each one full, but for the short
-// answer to the upload and the window split of h2_client_facade_fills_data_frames.
 @(test)
 h2_unified_transfers_fill_data_frames :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 180 * time.Second)
@@ -519,21 +459,12 @@ h2_unified_transfers_fill_data_frames :: proc(t: ^testing.T) {
 			"TCP through the proxy: responses %d DATA frames (largest %d, %d empty), upload %d DATA frames (largest %d, %d empty)",
 			down.frames, down.largest, down.empty, up.frames, up.largest, up.empty,
 		)
-		// The receivers return credit in batches of half their window, on
-		// the connection and the stream, and a stream's window grows while it
-		// is read (plan 079). The client's budget is 16 MiB and its stream
-		// grows from 64 KiB to 4 MiB: 23 for the 16 MiB response when this was
-		// written (256 with v0.7.0's fixed 256 KiB windows). The server's
-		// budget is 1 MiB and its stream grows to 256 KiB: 164 for the upload
-		// (64 with v0.7.0's 1 MiB stream window). One per DATA frame on each
-		// window made over 2000 each way. The bounds leave room for timing.
 		log.infof(
 			"TCP through the proxy: %d WINDOW_UPDATEs toward the server, %d toward the client",
 			counted.frames.up.updates, counted.frames.down.updates,
 		)
 		testing.expectf(t, counted.frames.up.updates <= 64, "%d WINDOW_UPDATEs for the response", counted.frames.up.updates)
 		testing.expectf(t, counted.frames.down.updates <= 330, "%d WINDOW_UPDATEs for the upload", counted.frames.down.updates)
-		// The response to /big, then the answer to /sink: its length in digits.
 		answer := len(fmt.tprint(H2F_BIG))
 		testing.expect_value(t, down.bytes, H2F_BIG + answer)
 		testing.expect_value(t, down.largest, 16384)
@@ -543,17 +474,6 @@ h2_unified_transfers_fill_data_frames :: proc(t: ^testing.T) {
 		testing.expectf(t, up.frames == H2F_BIG / 16384 || up.frames == H2F_BIG / 16384 + 1, "upload: %d DATA frames", up.frames)
 		free(counted.frames, runtime.heap_allocator())
 	}
-	// Over TLS the proxy counts records instead: each carries at most 16384
-	// bytes of plaintext, and each write the Stream submits ends one. The
-	// driver writes the queued frames together and the Stream packs them into
-	// whole records, up to a batch of them a write, so a frame's header rides
-	// in the record of the payload before it: about one full record per
-	// 16 KiB (see H2F_RECORDS).
-	// That needs frames queued behind the one being written, which the
-	// receiver's batched WINDOW_UPDATEs and the facades' one frame of
-	// lookahead give.
-	// Each direction is counted alone, so the receiver's WINDOW_UPDATEs, which
-	// go the other way, are not in the count.
 	for exchanges in ([]H2F_Exchanges{.Get, .Post}) {
 		records := h2f_transfer(t, true, true, body, exchanges)
 		if records.frames == nil {
@@ -574,9 +494,6 @@ h2_unified_transfers_fill_data_frames :: proc(t: ^testing.T) {
 	}
 }
 
-// 1000 sequential GETs of a 1 KiB answer over one unified client, over TCP
-// (prior knowledge) and TLS: every answer arrives whole, and the time is
-// logged, to show that writing frames together costs a small exchange nothing.
 H2F_SMALL :: 1024
 H2F_SMALL_COUNT :: 1000
 
@@ -644,14 +561,8 @@ h2_unified_small_responses_in_sequence :: proc(t: ^testing.T) {
 	}
 }
 
-// --- the server facade's writes ---
-
 H2F_BURST :: 64
 
-// A client that sends 64 requests at once gets their responses in a few
-// writes: the server queues every response the input asked for before it
-// writes, and its output queue grows to hold them. It wrote each pass's few
-// frames on their own before, one write for about every three responses.
 @(test)
 h2_server_writes_a_burst_of_responses_together :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)

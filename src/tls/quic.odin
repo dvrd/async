@@ -10,13 +10,6 @@ import "core:io"
 import "core:mem"
 import "core:time"
 
-/*
-What a QUIC transport needs of TLS, behind the package's `Error`: the packet
-keys of each level, and the pieces of the handshake that QUIC carries in its own
-CRYPTO frames in place of records.
-*/
-
-// quic_handshake_secrets derives the Handshake packet keys from the hellos.
 @(require_results)
 quic_handshake_secrets :: proc(
 	shared_secret: [32]u8,
@@ -40,15 +33,6 @@ quic_handshake_secrets :: proc(
 	return r0, quic_secret_error(failure)
 }
 
-// quic_application_secrets authenticates the server's flight and derives the
-// 1-RTT packet keys, for a full handshake without a HelloRetryRequest: the
-// flight must be EncryptedExtensions, Certificate, CertificateVerify and
-// Finished, and the transcript starts at client_hello. A handshake that went
-// through a retry (quic_hello_retry), that resumed a session or whose server
-// sent a CertificateRequest takes quic_application_secrets_mutual, which
-// accepts retry_transcript, session and certificates; this variant has no
-// way to pass them and fails such a flight (decrypt_error for a retried
-// one, whose transcript it cannot know).
 @(require_results)
 quic_application_secrets :: proc(
 	handshake_secret: [32]u8,
@@ -76,8 +60,6 @@ quic_application_secrets :: proc(
 	return r0, r1, quic_secret_error(failure)
 }
 
-// quic_application_secrets_mutual is `quic_application_secrets` for a server that asks for a client
-// certificate.
 @(require_results)
 quic_application_secrets_mutual :: proc(
 	handshake_secret: [32]u8,
@@ -119,7 +101,6 @@ quic_application_secrets_mutual :: proc(
 	return r0, r1, quic_secret_error(failure)
 }
 
-// quic_early_packet_keys derives the 0-RTT packet keys of a resumed session.
 @(require_results)
 quic_early_packet_keys :: proc(
 	early_secret: [32]u8,
@@ -131,7 +112,6 @@ quic_early_packet_keys :: proc(
 	return r0, quic_secret_error(failure)
 }
 
-// quic_packet_keys_derive derives the packet keys of one direction from its traffic secret.
 @(require_results)
 quic_packet_keys_derive :: proc(
 	traffic_secret: [32]u8,
@@ -142,7 +122,6 @@ quic_packet_keys_derive :: proc(
 	return r0, quic_secret_error(failure)
 }
 
-// quic_client_hello_offer adds a session's resumption offer to a ClientHello.
 @(require_results)
 quic_client_hello_offer :: proc(
 	dst: []u8,
@@ -157,22 +136,11 @@ quic_client_hello_offer :: proc(
 	return r0, quic_secret_error(failure)
 }
 
-// What a HelloRetryRequest changed in a QUIC client's handshake, for the key
-// derivation after it (RFC 8446 sections 4.1.4 and 4.4.1).
 Quic_Hello_Retry :: struct {
-	// The transcript before the second ClientHello: message_hash of the
-	// first, then the HelloRetryRequest, as quic_client_hello_retry wrote it.
 	transcript:    []u8,
-	// The key agreement's secret over the group the retry asked for. It
-	// replaces shared_secret, which holds only 32 bytes (P-384's is 48).
 	shared_secret: []u8,
 }
 
-// quic_hello_retry tells a HelloRetryRequest from a ServerHello in the first
-// message of the server's Initial flight and checks it against first, the
-// client's first ClientHello: the suite must be one first offered, and the
-// group it asks a share for one first listed without a share. curve is that
-// group's, or Invalid for a retry that carries only a cookie.
 @(require_results)
 quic_hello_retry :: proc(first, message: []u8) -> (retry: bool, curve: ecdh.Curve, err: Error) {
 	r0, group, failure := engine_quic_hello_retry(first, message)
@@ -184,13 +152,6 @@ quic_hello_retry :: proc(first, message: []u8) -> (retry: bool, curve: ecdh.Curv
 	return r0, server_flight_curve(group), nil
 }
 
-// quic_client_hello_retry writes the second ClientHello of a QUIC client to
-// dst: first with share, the client's new share of the group the retry asked
-// for, as its only key share, the retry's cookie, no early_data, and for a
-// resumption offer a fresh ticket age and binder (RFC 8446 section 4.1.2). It
-// writes the transcript before that ClientHello to transcript: at least
-// MAX_MESSAGE_HASH_SIZE bytes more than the retry. share is nil when the
-// retry asks for no group.
 @(require_results)
 quic_client_hello_retry :: proc(
 	dst, transcript, first, retry, share: []u8,
@@ -210,7 +171,6 @@ quic_client_hello_retry :: proc(
 	return r0, r1, quic_server_hello_error(failure)
 }
 
-// quic_session_remember stores a NewSessionTicket for a later resumption.
 @(require_results)
 quic_session_remember :: proc(
 	session: ^Session,
@@ -222,7 +182,6 @@ quic_session_remember :: proc(
 	return quic_secret_error(engine_quic_session_remember(session, master, message, scope, now))
 }
 
-// hkdf_expand_label is HKDF-Expand-Label of RFC 8446, section 7.1.
 @(require_results)
 hkdf_expand_label :: proc(
 	secret: []u8,
@@ -236,15 +195,11 @@ hkdf_expand_label :: proc(
 	)
 }
 
-// finished_verify checks a Finished message against the transcript.
 @(require_results)
 finished_verify :: proc(message: []u8, traffic_secret: [32]u8, transcript_hash: [32]u8) -> Error {
 	return finished_error(engine_finished_verify(message, traffic_secret, transcript_hash))
 }
 
-// server_hello_decode parses a ServerHello. After a HelloRetryRequest,
-// retry_transcript is the transcript quic_client_hello_retry wrote: the hello
-// must then select the group the retry asked for.
 @(require_results)
 server_hello_decode :: proc(
 	wire: []u8,
@@ -256,7 +211,6 @@ server_hello_decode :: proc(
 	return r0, quic_server_hello_error(failure)
 }
 
-// client_hello_encode writes a ClientHello into `dst`.
 @(require_results)
 client_hello_encode :: proc(dst: []u8, hello: Client_Hello) -> (int, Error) {
 	r0, failure := engine_client_hello_encode(dst, hello)
@@ -264,13 +218,11 @@ client_hello_encode :: proc(dst: []u8, hello: Client_Hello) -> (int, Error) {
 	return r0, client_hello_encode_error(failure)
 }
 
-// client_hello_prepare builds the ClientHello of `conn` without sending it.
 @(require_results)
 client_hello_prepare :: proc(conn: ^Conn) -> Error {
 	return client_hello_send_error(engine_client_hello_prepare(conn))
 }
 
-// server_certificates_parse parses a Certificate message.
 @(require_results)
 server_certificates_parse :: proc(
 	message: []u8,
@@ -281,7 +233,6 @@ server_certificates_parse :: proc(
 	return r0, authentication_error(failure)
 }
 
-// verify_server_certificates verifies a parsed chain for `server_name` against `roots`.
 @(require_results)
 verify_server_certificates :: proc(
 	certs: ^Server_Certificates,
@@ -295,7 +246,6 @@ verify_server_certificates :: proc(
 	)
 }
 
-// verify_server_certificate_signature checks a CertificateVerify message against the transcript.
 @(require_results)
 verify_server_certificate_signature :: proc(
 	certs: ^Server_Certificates,
@@ -307,19 +257,16 @@ verify_server_certificate_signature :: proc(
 	)
 }
 
-// handshake_server_flight_verify authenticates the server's flight for `conn`.
 @(require_results)
 handshake_server_flight_verify :: proc(conn: ^Conn, flight: []u8) -> Error {
 	return handshake_error(engine_handshake_server_flight_verify(conn, flight))
 }
 
-// encrypted_extensions_validate checks an EncryptedExtensions message.
 @(require_results)
 encrypted_extensions_validate :: proc(message: []u8, server_name: string) -> Error {
 	return handshake_error(engine_encrypted_extensions_validate(message, server_name))
 }
 
-// record_open decrypts one record.
 @(require_results)
 record_open :: proc(
 	state: ^Record_Protection,
@@ -331,7 +278,6 @@ record_open :: proc(
 	return r0, r1, record_protection_error(failure)
 }
 
-// record_seal encrypts one record.
 @(require_results)
 record_seal :: proc(
 	state: ^Record_Protection,
@@ -344,16 +290,11 @@ record_seal :: proc(
 	return r0, record_protection_error(failure)
 }
 
-// alpn_transport_offers reports whether a list of protocols suits a transport.
 @(require_results)
 alpn_transport_offers :: proc(transport: ALPN_Transport, protocols: []string) -> Error {
 	return client_error(engine_alpn_transport_offers(transport, protocols))
 }
 
-// quic_crypto_error is the QUIC error code that tells the peer why a TLS
-// handshake failed with failure: CRYPTO_ERROR, 0x0100 plus the TLS alert
-// (RFC 9001 section 4.8), sent in a CONNECTION_CLOSE of type 0x1c. A failure
-// that names no alert is internal_error (0x0150).
 @(require_results)
 quic_crypto_error :: proc(failure: Error) -> u64 {
 	mapped := failure
@@ -368,13 +309,6 @@ quic_crypto_error :: proc(failure: Error) -> u64 {
 	return 0x100 + u64(error_to_alert(mapped))
 }
 
-// The alert a QUIC client answers a refused ServerHello or HelloRetryRequest
-// with, which RFC 9001 section 4.8 puts in the CRYPTO_ERROR the peer sees.
-// RFC 8446 section 4.1.4 names illegal_parameter for a retry that would
-// change nothing and unexpected_message for a second retry; section 4.2.8
-// illegal_parameter for a key_share of a group not offered, one the hello
-// already shared, or one other than the retry asked for. The Socket keeps
-// upstream's table (socket_server_hello_error) for everything else.
 @(require_results)
 quic_server_hello_error :: proc(failure: Error) -> Error {
 	switch failure {
@@ -397,7 +331,6 @@ quic_secret_error :: proc(failure: Error) -> Error {
 	case Authentication_Error, x509.Error:
 		return failed(socket_authentication_error(failure))
 	case mem.Allocator_Error:
-		// The allocator's own cause (docs/errors.md), not a key schedule's.
 		return failure
 	}
 
@@ -414,10 +347,8 @@ quic_secret_error :: proc(failure: Error) -> Error {
 		return General_Error.Limit_Exceeded
 	case .Missing_Retry_Cookie, .Invalid_Retry_Group, .Unoffered_Group, .Key_Share_Size_Mismatch,
 	     .Hello_Retry_Unsupported, .Repeated_Hello_Retry:
-		// RFC 8446 sections 4.1.4 and 4.2.8 (quic_server_hello_error).
 		return quic_server_hello_error(failure)
 	case .Unsupported_By_QUIC, .Unsolicited_Extension:
-		// QUIC takes no extension it did not offer, and this flight shape only.
 		return Protocol_Error.Handshake_Failure
 	case .Malformed_Message, .Truncated, .Length_Mismatch, .Message_Oversized:
 		return Protocol_Error.Decode_Error
@@ -427,12 +358,10 @@ quic_secret_error :: proc(failure: Error) -> Error {
 		return failed(socket_authentication_error(failure))
 	}
 
-	// Any other ServerHello that was refused is malformed.
 	if _, hello := failure.(Hello_Error); hello {
 		return Protocol_Error.Decode_Error
 	}
 
-	// The key schedule, and a step without a cause of its own.
 	return Protocol_Error.Internal_Error
 }
 
@@ -477,7 +406,6 @@ client_hello_encode_error :: proc(failure: Error) -> Error {
 	return General_Error.Invalid_Config
 }
 
-// The Socket's mappers are written for failures; these also take none.
 @(require_results)
 client_hello_send_error :: proc(failure: Error) -> Error {
 	if failure == nil {
@@ -505,14 +433,11 @@ record_protection_error :: proc(failure: Error) -> Error {
 	return socket_protection_error(failure, .Decode_Error)
 }
 
-// QUIC packet protection consumes TLS traffic secrets. It is not a TLS record
-// and it does not change the TCP handshake. 0-RTT is not a level here.
 Quic_Secret_Level :: enum {
 	Handshake,
 	Application,
 }
 
-// AES-128-GCM lengths only, matching the native TLS profile. Caller erases.
 Quic_Direction_Keys :: struct {
 	secret: [32]u8,
 	key:    [16]u8,
@@ -529,8 +454,6 @@ Quic_Application_Keys :: struct {
 	client, server:    Quic_Direction_Keys,
 	resumption_master: [32]u8,
 	early_accepted:    bool,
-	// When the server's verified leaf expires: from its Certificate, or from
-	// the resumed session. Give it to quic_session_remember in the scope.
 	peer_not_after:    time.Time,
 }
 
@@ -556,9 +479,6 @@ quic_application_keys_clear :: proc(keys: ^Quic_Application_Keys) {
 	}
 }
 
-// RFC 9001 section 5.1. Level selects handshake versus application secrets.
-// Early data is not a level here. quic_early_packet_keys derives it only when
-// the caller passes a replay-safe policy and a ClientHello that offered it.
 engine_quic_packet_keys_derive :: proc(
 	traffic_secret: [32]u8,
 	level: Quic_Secret_Level,
@@ -568,7 +488,6 @@ engine_quic_packet_keys_derive :: proc(
 ) {
 	secret := traffic_secret
 	defer crypto.zero_explicit(&secret, size_of(secret))
-	// Local, not the named result: the deferred wipe runs after the return copy.
 	local: Quic_Direction_Keys
 	defer quic_direction_keys_clear(&local)
 	switch level {
@@ -585,9 +504,6 @@ engine_quic_packet_keys_derive :: proc(
 	return local, {}
 }
 
-// early_secret is HKDF-Extract(0, PSK), not the resumption PSK and not packet
-// keys. A nil policy, or a ClientHello that did not offer early_data, refuses
-// 0-RTT and produces no key bytes. The secret is erased either way.
 engine_quic_early_packet_keys :: proc(
 	early_secret: [32]u8,
 	policy: ^Early_Data_Policy = nil,
@@ -622,9 +538,6 @@ engine_quic_early_packet_keys :: proc(
 	return local, {}
 }
 
-// Handshake keys from CH||SH. local_parameters must be the exact
-// quic_transport_parameters extension payload inside client_hello.
-// Certificate and Finished checks are not done here; these keys are unauthenticated.
 engine_quic_handshake_secrets :: proc(
 	shared_secret: [32]u8,
 	client_hello, server_hello, local_parameters: []u8,
@@ -704,9 +617,6 @@ engine_quic_handshake_secrets :: proc(
 	return local, {}
 }
 
-// Server authentication uses the existing certificate, signature and Finished
-// checks. peer_parameters must equal the extension inside EncryptedExtensions.
-// Success also returns the client Finished message (handshake keys, not 1-RTT).
 engine_quic_application_secrets :: proc(
 	handshake_secret: [32]u8,
 	client_hello, server_hello, handshake_messages: []u8,
@@ -803,7 +713,6 @@ engine_quic_application_secrets :: proc(
 	)
 
 	if finished_error != nil || n != FINISHED_MESSAGE_SIZE {
-		// A Finished of the wrong size without a cause of its own.
 		if finished_error == nil do finished_error = .Invalid_Finished_Length
 		return {}, {}, finished_error
 	}
@@ -831,8 +740,6 @@ engine_quic_application_secrets :: proc(
 	local.client = client
 	local.server = server
 	local.peer_not_after = certs.chain[0].not_after
-	// The resumption master secret covers the transcript through the
-	// client's Finished, which is the message this call just produced.
 	through_client_finished := quic_hash(
 		client_hello,
 		server_hello,
@@ -969,7 +876,7 @@ quic_client_hello_extensions :: proc(message: []u8) -> (at, end: int, err: Error
 		return 0, 0, .Malformed_Message
 	}
 
-	at += 34 // legacy_version + random
+	at += 34
 	sid := int(message[at])
 	at += 1
 	if sid > len(message) - at {
@@ -1068,8 +975,6 @@ quic_scan_extensions :: proc(
 			have_parameters = true
 		case u16(Extension_Type.Application_Layer_Protocol_Negotiation):
 			if refused := quic_alpn_exact_h3(payload, offer); refused != nil {
-				// A server that did not choose h3 failed ALPN negotiation:
-				// no_application_protocol (RFC 9001 section 8.1).
 				if !offer && refused == .Invalid_ALPN {
 					return Protocol_Error.No_Application_Protocol
 				}
@@ -1079,7 +984,6 @@ quic_scan_extensions :: proc(
 
 			have_alpn = true
 		case:
-			// A ClientHello's unknown extensions are ignored; the server's are not.
 			if !offer && !quic_encrypted_extension_allowed(kind, payload) {
 				return .Unsolicited_Extension
 			}
@@ -1097,10 +1001,6 @@ quic_scan_extensions :: proc(
 	return {}
 }
 
-// What a server may put in EncryptedExtensions besides the transport
-// parameters, ALPN and early_data, as encrypted_extensions_decode allows
-// it over TCP: an empty server_name acknowledgement and a well-formed
-// supported_groups (RFC 8446 section 4.2).
 quic_encrypted_extension_allowed :: proc(kind: u16, payload: []u8) -> bool {
 	switch kind {
 	case u16(Extension_Type.Server_Name):
@@ -1181,12 +1081,6 @@ quic_split_messages :: proc(src: []u8, dst: [][]u8) -> bool {
 	return at == len(src)
 }
 
-// Authenticates the complete QUIC server flight, including an optional initial
-// CertificateRequest. Returns an allocator-owned client Certificate/Verify/
-// Finished flight. Application keys still derive at server Finished; client
-// Finished authenticates the additional client-authentication messages. No TLS
-// records are produced. The caller must retain/retransmit every returned byte
-// before declaring Finished sent, then erase/free it after handshake retirement.
 engine_quic_application_secrets_mutual :: proc(
 	handshake_secret: [32]u8,
 	client_hello, server_hello, handshake_messages: []u8,
@@ -1268,7 +1162,6 @@ engine_quic_application_secrets_mutual :: proc(
 	scheme_count := 0
 	peer_not_after: time.Time
 	if resumed {
-		// The resumed session vouches for the certificate it verified.
 		peer_not_after = session.peer_not_after
 	} else {
 		if requested {
@@ -1369,7 +1262,6 @@ engine_quic_application_secrets_mutual :: proc(
 			allocator,
 		)
 		if e != nil {
-			// The flight names a cause only for a leaf that may not sign.
 			if _, is_authentication := e.(Authentication_Error); is_authentication {
 				return {}, nil, e
 			}
@@ -1399,7 +1291,6 @@ engine_quic_application_secrets_mutual :: proc(
 	if fe != nil || n != FINISHED_MESSAGE_SIZE {
 		crypto.zero_explicit(raw_data(flight), len(flight))
 		delete(flight, allocator)
-		// A Finished of the wrong size without a cause of its own.
 		if fe == nil do fe = .Invalid_Finished_Length
 		return {}, nil, fe
 	}
@@ -1451,8 +1342,6 @@ quic_ee_has_early :: proc(message: []u8) -> bool {
 Quic_Session_Scope :: struct {
 	server_name:                 string,
 	roots:                       []^x509.Certificate,
-	// The client's certificates and the callback choosing among them, as the
-	// handshake was given them: sessions are scoped by them.
 	certificates:                []^Certificate,
 	get_client_certificate:      Get_Client_Certificate,
 	get_client_certificate_user: rawptr,
@@ -1461,9 +1350,6 @@ Quic_Session_Scope :: struct {
 	port:                        u16,
 	roots_identity:              [32]u8,
 	has_roots_identity:          bool,
-	// For quic_session_remember: when the server certificate the connection
-	// verified expires (Quic_Application_Keys.peer_not_after). The session
-	// is not offered after it; a scope without it remembers no session.
 	peer_not_after:              time.Time,
 }
 
@@ -1483,8 +1369,6 @@ quic_scope_roots :: proc(scope: Quic_Session_Scope) -> [32]u8 {
 	return quic_roots_identity(scope.roots)
 }
 
-// Snapshot by DER value while trust objects are alive. Pools and late ticket
-// capture retain this digest, never a borrowed certificate pool.
 quic_roots_identity :: proc(roots: []^x509.Certificate) -> (out: [32]u8) {
 	if len(roots) == 0 {
 		return
@@ -1523,8 +1407,6 @@ quic_session_scope_matches :: proc(
 		session.roots_identity == quic_scope_roots(scope)
 }
 
-// Append after QUIC transport parameters; pre_shared_key remains the last
-// extension. A nil session advertises psk_dhe_ke for later ticket issuance.
 engine_quic_client_hello_offer :: proc(
 	dst: []u8,
 	hello_len: int,
@@ -1577,8 +1459,6 @@ engine_quic_client_hello_offer :: proc(
 	return at, {}
 }
 
-// Caller binds the authenticated peer's remembered transport+HTTP3 settings in
-// profile. No 0RTT use is possible without this bounded authenticated context.
 engine_quic_session_remember :: proc(
 	session: ^Session,
 	master: [32]u8,
@@ -1635,9 +1515,6 @@ quic_session_early_scope_matches :: proc(
 		session.quic_profile_len > 0
 }
 
-// The handshake traffic secrets over the transcript retry_transcript,
-// client_hello, server_hello (RFC 8446 section 7.1), from a key agreement's
-// secret of any group's size.
 quic_handshake_secrets_derive :: proc(
 	shared_secret, retry_transcript, client_hello, server_hello: []u8,
 	psk: []u8 = nil,
@@ -1675,8 +1552,6 @@ quic_handshake_secrets_derive :: proc(
 	return secrets, nil
 }
 
-// The QUIC client's ServerHello: the one suite of the offer, and X25519, or
-// after a retry the group the retry asked for (RFC 8446 section 4.1.4).
 quic_server_hello_decode :: proc(
 	wire: []u8,
 	allow_psk: bool,
@@ -1699,7 +1574,6 @@ quic_server_hello_decode :: proc(
 	return server_hello_decode_offered(wire, COMPATIBLE_CIPHER_SUITES, groups, allow_psk)
 }
 
-// The HelloRetryRequest inside a retry transcript, after its message_hash.
 quic_retry_message :: proc(transcript: []u8) -> ([]u8, bool) {
 	if len(transcript) < 4 || transcript[0] != u8(Handshake_Type.Message_Hash) {
 		return nil, false
@@ -1734,8 +1608,6 @@ engine_quic_hello_retry :: proc(
 	return true, hello_retry_group(message), nil
 }
 
-// QUIC carries no middlebox compatibility mode (RFC 9001 section 8.4): the
-// legacy session id is empty in both hellos and in the retry's echo.
 engine_quic_client_hello_retry :: proc(
 	dst, transcript, first, retry, share: []u8,
 	session: ^Session,
@@ -1769,7 +1641,6 @@ engine_quic_client_hello_retry :: proc(
 	if bytes.alias(dst, first) { return 0, 0, .Invalid_Retry }
 	if bytes.alias(dst, retry) { return 0, 0, .Invalid_Retry }
 
-	// The share of the group asked for in place of the first key share.
 	reshared: [MAX_CLIENT_HELLO_SIZE]u8
 	defer crypto.zero_explicit(&reshared, size_of(reshared))
 	base := first
@@ -1789,7 +1660,6 @@ engine_quic_client_hello_retry :: proc(
 		base = reshared[:n]
 	}
 
-	// No early data after a retry (RFC 8446 section 4.2.10).
 	stripped: [MAX_CLIENT_HELLO_SIZE]u8
 	defer crypto.zero_explicit(&stripped, size_of(stripped))
 	if resumption_extension_offset(base, EXTENSION_EARLY_DATA) >= 0 {
@@ -1808,7 +1678,6 @@ engine_quic_client_hello_retry :: proc(
 		return 0, 0, .Invalid_Retry_Client_Hello
 	}
 
-	// The cookie goes before pre_shared_key, which stays last.
 	psk_at := resumption_extension_offset(base, EXTENSION_PRE_SHARED_KEY)
 	insert_at := len(base)
 
@@ -1843,7 +1712,6 @@ engine_quic_client_hello_retry :: proc(
 		u16(base_layout.extensions_size + insert),
 	)
 
-	// message_hash replaces the first ClientHello (RFC 8446 section 4.4.1).
 	digest := quic_hash(first)
 	defer crypto.zero_explicit(&digest, size_of(digest))
 	message := transcript_message_hash_encode(transcript, digest[:])
@@ -1851,8 +1719,6 @@ engine_quic_client_hello_retry :: proc(
 	transcript_size = len(message) + len(retry)
 
 	if psk_at >= 0 {
-		// A fresh ticket age, and the binder over the retry transcript
-		// (RFC 8446 section 4.2.11.2).
 		at := psk_at + insert
 
 		if size - at < 10 {

@@ -14,9 +14,6 @@ import "budget"
 import "http"
 import "owned"
 
-// A server connection on one task over a loopback pair; the test thread is the
-// client and speaks raw bytes. The handler answers every request with status,
-// length and body (or echoes the request body when echo is set).
 Fixture :: struct {
 	task:        Task,
 	r:           ^Runtime,
@@ -29,7 +26,6 @@ Fixture :: struct {
 		Serve,
 		Finished,
 	},
-	// What the handler answers.
 	status:      int,
 	length:      i64,
 	body:        string,
@@ -37,32 +33,18 @@ Fixture :: struct {
 	echo:        bool,
 	read_body:   bool,
 	upgrade:     bool,
-	// Hold every request (.Waiting) until the connection ends it, or until
-	// hold_release is set and the task woken: the handler then answers.
 	hold:        bool,
 	hold_release: bool,
-	// Handler calls made while holding.
 	hold_calls:  int,
-	// With hold: answer with a chunked head first, then hold.
 	head_first:  bool,
-	// Above zero: the handler sets h1_response_deadline this far ahead, and
-	// what the call returned.
 	deadline:    time.Duration,
 	deadline_error: Error,
-	// Keep the worker this long in the first request's handler.
 	slow_first:  time.Duration,
-	// Answer after a Deferred completes (h1_request_defer).
 	defer_it:    bool,
-	// Answer 200 with stream_total body bytes, produced as the exchange has
-	// room, and shrink both socket buffers to a few KiB (a stalled reader).
 	stream_total: int,
 	streamed:    int,
 	streaming:   bool,
-	// on_cancel returns h1_server_cancel.
 	use_cancel:  bool,
-	// Answer with length and body, then on the next call end the exchange
-	// unfinished: exchange_finish short of its Content-Length, or
-	// exchange_cancel.
 	cut:         enum {
 		None,
 		Finish_Short,
@@ -70,27 +52,17 @@ Fixture :: struct {
 	},
 	cut_sent:    bool,
 	cut_error:   Error,
-	// Submit body even where the status or method forbids one.
 	force_body:  bool,
-	// Answer a known length with h1_respond_bytes, and with an exchange only
-	// when it does not fit; per request, whether it fitted.
 	bytes:       bool,
 	fitted:      [4]bool,
-	// With bytes: hold the request (.Waiting) after its answer fitted, until
-	// hold_release is set and the task woken.
 	hold_after:  bool,
-	// Respond at once with a chunked head, then echo each body read as a
-	// chunk until the body ends (full duplex).
 	duplex:      bool,
 	duplex_on:   bool,
-	// Per request: the scheme and the declared content length.
 	schemes:     [4]string,
 	lengths:     [4]i64,
-	// Call h1_respond_upgrade once before the body is read, keeping its error.
 	try_early:   bool,
 	early_tried: bool,
 	early_error: Error,
-	// Per request.
 	x:           Exchange_Body,
 	in_request:  bool,
 	body_read:   bool,
@@ -104,49 +76,33 @@ Fixture :: struct {
 	path_text:   [4][64]u8,
 	authorities: [4]string,
 	authority_text: [4][64]u8,
-	// Per request, when its head was decoded: the lengths of the head,
-	// staging and response head buffers.
 	input_sizes:   [4]int,
 	staging_sizes: [4]int,
 	out_sizes:     [4]int,
-	// Per request: it held a chunk decoder when its head was decoded.
 	decoders:      [4]bool,
-	// Per request: the head deadline when its head was decoded, zero for a
-	// head that never waited.
 	head_deadlines: [4]Deadline,
-	// When the connection finished.
 	begin_error: Error,
 	failure:     http.Error,
-	// h1_server_failure's Error: why the connection ended, and the budget's
-	// reason when a refusal ended it.
 	ended:       Error,
 	ended_budget: Budget_Scope_Error,
 	stats:       H1_Server_Stats,
 	upgraded:    bool,
-	// The last block the connection held its start buffers in.
 	head_block:  [^]u8,
 	prefetched:  [64]u8,
 	prefetched_n: int,
 	holding:     bool,
 	closed_seen: bool,
-	// How many calls carried request.closed.
 	closed_calls: int,
 	reset_seen:  bool,
 	deferred:    bool,
 	defer_error: Error,
 	user_kept:   bool,
-	// Per request: 64 bytes the handler took from
-	// h1_request_storage_allocator, filled with the request's number, and
-	// kept past the request.
 	keep_alloc:  bool,
-	// Called once per request, first, on the connection's task.
 	on_request:  proc(c: ^H1_Server),
-	// Calls in which the request had a Binding open for the handler.
 	bound:       int,
 	kept:        [4][]u8,
 	kept_allocator: [4]mem.Allocator,
 	cancel_done: bool,
-	// The connection task's resumes while serving.
 	resumes:     int,
 
 	finished:    sync.Sema,
@@ -155,7 +111,6 @@ Fixture :: struct {
 fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Resume_Result {
 	f := cast(^Fixture)user
 	if request.closed {
-		// The connection ended the request: the last call.
 		f.closed_seen, f.reset_seen = true, request.reset
 		f.closed_calls += 1
 		f.in_request = false
@@ -302,7 +257,6 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 		return .Done
 	}
 	if f.defer_it && !f.deferred {
-		// Completed at once: the wake alone must bring the handler back.
 		f.deferred = true
 		request.user = f
 		producer, error := h1_request_defer(c)
@@ -487,13 +441,8 @@ send_all :: proc(client: net.TCP_Socket, text: string) {
 	assert(error == nil && sent == len(text))
 }
 
-// Every final response carries "Date: <IMF-fixdate>\r\n" right after its
-// status line (RFC 9110 section 6.6.1). The expected strings leave it out:
-// the helpers below read it and drop it, so a missing or misshapen Date line
-// fails the comparison instead.
 DATE_LINE :: len("Date: ") + http.DATE_LENGTH + len("\r\n")
 
-// The number of final (non-1xx) status lines in expected.
 final_heads :: proc(expected: string) -> int {
 	count := 0
 	for at := 0; at + 10 <= len(expected); at += 1 {
@@ -505,8 +454,6 @@ final_heads :: proc(expected: string) -> int {
 	return count
 }
 
-// Removes from buffer[:n] each Date line that follows a final status line,
-// in place, and returns the new length.
 strip_dates :: proc(buffer: []u8, n: int) -> int {
 	n := n
 	for at := 0; at + 9 <= n; at += 1 {
@@ -529,8 +476,6 @@ strip_dates :: proc(buffer: []u8, n: int) -> int {
 	return n
 }
 
-// Reads exactly len(expected) bytes, plus each final response's Date line,
-// and compares them without the Date lines.
 expect_bytes :: proc(t: ^testing.T, client: net.TCP_Socket, expected: string, location := #caller_location) {
 	buffer := make([]u8, len(expected) + DATE_LINE * final_heads(expected), runtime.heap_allocator())
 	defer delete(buffer, runtime.heap_allocator())
@@ -546,8 +491,6 @@ expect_bytes :: proc(t: ^testing.T, client: net.TCP_Socket, expected: string, lo
 	testing.expectf(t, string(buffer[:got]) == expected, "got %q, want %q", string(buffer[:got]), expected, loc = location)
 }
 
-// Reads until the peer closes and returns what arrived, without the Date
-// lines.
 read_to_end :: proc(client: net.TCP_Socket, buffer: []u8) -> string {
 	got := 0
 	for got < len(buffer) {
@@ -561,9 +504,6 @@ read_to_end :: proc(client: net.TCP_Socket, buffer: []u8) -> string {
 	return string(buffer[:strip_dates(buffer, got)])
 }
 
-// Waits for the connection task to finish on its own, and returns how long it
-// took from start. The client socket stays open meanwhile, so the end is the
-// server's doing and not a close by the peer.
 wait_for_server_end :: proc(f: ^Fixture, start: time.Tick, limit: time.Duration) -> time.Duration {
 	for sync.atomic_load(&f.step) != .Finished && time.tick_since(start) < limit {
 		time.sleep(time.Millisecond)
@@ -572,9 +512,6 @@ wait_for_server_end :: proc(f: ^Fixture, start: time.Tick, limit: time.Duration)
 	return time.tick_since(start)
 }
 
-// config with each timeout it leaves at zero an hour away: only the timeouts a
-// test sets can end the connection before the test's hang guard, so the test
-// names the timeout that ended it instead of bounding the clock.
 h1_server_test_far_timeouts :: proc(config: H1_Server_Config) -> H1_Server_Config {
 	config := config
 	for timeout in ([]^time.Duration{&config.idle_timeout, &config.head_timeout, &config.body_timeout, &config.write_timeout}) {
@@ -586,14 +523,10 @@ h1_server_test_far_timeouts :: proc(config: H1_Server_Config) -> H1_Server_Confi
 	return config
 }
 
-// The fixture's 5 s receive timeout would end a read before the hang guard: a
-// read that waits for the server to answer or close waits as long as the guard.
 h1_server_test_guard_reads :: proc(client: net.TCP_Socket) {
 	assert(net.set_option(client, .Receive_Timeout, 30 * time.Second) == .None)
 }
 
-// Content-Length on keep-alive: two pipelined requests in one write get two
-// responses on the same connection, and the leftover bytes carry over.
 @(test)
 h1_server_frames_length_and_keeps_alive :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -611,14 +544,10 @@ h1_server_frames_length_and_keeps_alive :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.paths[1], "/two?x")
 	testing.expect_value(t, f.stats.requests, u64(2))
 	testing.expect_value(t, f.failure, nil)
-	// Heads that arrived whole never waited: head_timeout was not started,
-	// and the clock not read for it.
 	testing.expect_value(t, f.head_deadlines[0], Deadline{})
 	testing.expect_value(t, f.head_deadlines[1], Deadline{})
 }
 
-// RFC 9110 section 2.5: an HTTP/1.2 request is served as HTTP/1.1, keep-alive
-// included, and the answer says HTTP/1.1.
 @(test)
 h1_server_serves_a_later_minor_version_as_1_1 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -635,11 +564,6 @@ h1_server_serves_a_later_minor_version_as_1_1 :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.failure, nil)
 }
 
-// Two pipelined requests arrive together and the first handler takes longer
-// than head_timeout and idle_timeout. The second request's bytes were
-// buffered all along, but its head and idle deadlines start when it is taken
-// up, so it is served rather than answered 408: whole, or with the rest of
-// its head sent once the first response arrived.
 @(test)
 h1_server_slow_handler_does_not_time_out_a_buffered_pipelined_request :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -671,10 +595,6 @@ h1_server_slow_handler_does_not_time_out_a_buffered_pipelined_request :: proc(t:
 	}
 }
 
-// An absolute-form target (RFC 9112 section 3.2.2) reaches the handler as
-// HTTP/2's and HTTP/3's :path would: path and query in origin-form, the
-// authority apart. A handler that guards "/admin" sees "/admin" here too. The
-// "/?x=1" the server builds for a query with no path is freed with its request.
 @(test)
 h1_server_absolute_form_gives_the_origin_form_path :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -710,11 +630,6 @@ h1_server_absolute_form_gives_the_origin_form_path :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(tracking.allocation_map), 0)
 }
 
-// h1_respond_bytes writes what h1_respond writes for the same head and body,
-// from the response buffer alone: the body after the head, Content-Length
-// for HEAD and no body, none on a 204, the handler's fields. A pipelined
-// request after each is framed from the next octet. A body that does not fit
-// the buffer is answered through an exchange.
 @(test)
 h1_server_respond_bytes_writes_what_respond_writes :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -746,7 +661,6 @@ h1_server_respond_bytes_writes_what_respond_writes :: proc(t: ^testing.T) {
 		testing.expect_value(t, g.fitted[0], bytes)
 	}
 
-	// Past the response buffer: an exchange carries it.
 	k := new(Fixture, runtime.heap_allocator())
 	defer free(k, runtime.heap_allocator())
 	k.status, k.length, k.bytes = 200, -2, true
@@ -762,7 +676,6 @@ h1_server_respond_bytes_writes_what_respond_writes :: proc(t: ^testing.T) {
 	testing.expect(t, !k.fitted[0], "a body past the response buffer fitted")
 }
 
-// Unknown length on HTTP/1.1 is chunked; HEAD and 204 and 304 carry no body.
 @(test)
 h1_server_frames_chunked_head_204_304 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -780,8 +693,6 @@ h1_server_frames_chunked_head_204_304 :: proc(t: ^testing.T) {
 		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n\r\n")
 	})
 
-	// HEAD with a known length: the head names it, no body follows, and the
-	// request pipelined after it is framed from the next byte.
 	k := new(Fixture, runtime.heap_allocator())
 	defer free(k, runtime.heap_allocator())
 	k.status, k.length, k.body = 200, -2, "hello"
@@ -811,7 +722,6 @@ h1_server_frames_chunked_head_204_304 :: proc(t: ^testing.T) {
 	})
 }
 
-// HTTP/1.0 with unknown length is close-delimited; Connection: close closes.
 @(test)
 h1_server_frames_close_delimited :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -837,9 +747,6 @@ h1_server_frames_close_delimited :: proc(t: ^testing.T) {
 	testing.expect_value(t, g.requests, 1)
 }
 
-// HTTP/1.0 with Connection: keep-alive keeps the connection when the
-// response's end is known, and says so (RFC 9112 section 9.3, Appendix
-// C.2.2); a request without it, or a response of unknown length, closes.
 @(test)
 h1_server_keeps_http_1_0_alive_on_request :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -857,8 +764,6 @@ h1_server_keeps_http_1_0_alive_on_request :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.requests, 2)
 	testing.expect_value(t, f.paths[1], "/b")
 
-	// Unknown length: HEAD has no body to end and keeps the connection; a GET
-	// is close-delimited, keep-alive or not.
 	g := new(Fixture, runtime.heap_allocator())
 	defer free(g, runtime.heap_allocator())
 	g.status, g.length, g.body = 200, -1, "legacy"
@@ -885,7 +790,6 @@ h1_server_keeps_http_1_0_alive_on_request :: proc(t: ^testing.T) {
 	testing.expect_value(t, h.requests, 2)
 }
 
-// Request bodies: Content-Length and chunked, read through h1_request_read.
 @(test)
 h1_server_reads_length_and_chunked_bodies :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -901,17 +805,12 @@ h1_server_reads_length_and_chunked_bodies :: proc(t: ^testing.T) {
 		time.sleep(20 * time.Millisecond)
 		send_all(client, "2;ext=1\r\n12\r\n0\r\nX-Trailer: v\r\n\r\nGET /c HTTP/1.1\r\nHost: a\r\n\r\n")
 		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nxyz12")
-		// The request after the chunked body was read with it and carried over.
 		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
 	})
 	testing.expect_value(t, f.requests, 3)
 	testing.expect_value(t, f.paths[2], "/c")
 }
 
-// Expect: 100-continue is answered at the first body read; a body the handler
-// leaves unread while the client still waits for its 100 Continue is never
-// drained (the client may never send it): the connection closes after the
-// response.
 @(test)
 h1_server_continue_and_unread_body :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -936,11 +835,6 @@ h1_server_continue_and_unread_body :: proc(t: ^testing.T) {
 	})
 }
 
-// A small body the handler leaves unread is read and discarded after the
-// response, which keeps the connection (max_drain_bytes): one that came with
-// the head, one that comes after the response, and a chunked one, each
-// followed by a request on the same connection. A body that already sent
-// part of itself after Expect: 100-continue is drained too.
 @(test)
 h1_server_drains_a_small_unread_body :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -951,7 +845,6 @@ h1_server_drains_a_small_unread_body :: proc(t: ^testing.T) {
 		response := "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
 		send_all(client, "POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n0123456789")
 		expect_bytes(t, client, response)
-		// The body comes only once the response was read.
 		send_all(client, "POST /b HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n")
 		expect_bytes(t, client, response)
 		send_all(client, "01234")
@@ -973,12 +866,6 @@ h1_server_drains_a_small_unread_body :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.failure, nil)
 }
 
-// A body the drain cannot take closes the connection after the response, as
-// before draining: a declared remainder over max_drain_bytes (the response
-// says close), a chunked body that does not end within it (the response said
-// keep-alive; the close is the server's right), draining turned off
-// (H1_DRAIN_OFF), and a client that stops sending (body_timeout). None of
-// them is the connection's failure: the response was served.
 @(test)
 h1_server_closes_on_an_undrainable_body :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -1027,9 +914,6 @@ h1_server_closes_on_an_undrainable_body :: proc(t: ^testing.T) {
 	}
 }
 
-// Heads and bodies the server refuses: 413 for a declared body over the limit,
-// 400 for a malformed head, 431 for a head over the limit, 414 for a request
-// line over it, 501 for CONNECT, each with close.
 @(test)
 h1_server_answers_errors :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -1049,35 +933,26 @@ h1_server_answers_errors :: proc(t: ^testing.T) {
 			.Invalid_Header,
 		},
 		{
-			// Exactly max_head_bytes without the end of the head: nothing stays
-			// unread when the server closes.
 			"GET / HTTP/1.1\r\nHost: a\r\nX-Long: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 			"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
 			.Header_Oversized,
 		},
 		{
-			// Octets before the request line that are not empty lines.
 			"\x00\x00GET / HTTP/1.1\r\nHost: a\r\n\r\n",
 			"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
 			.Invalid_Header,
 		},
 		{
-			// Exactly max_head_bytes of a request line that does not end: its target
-			// is longer than the server parses (RFC 9112 section 3).
 			"GET /aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 			"HTTP/1.1 414 URI Too Long\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
 			.Header_Oversized,
 		},
 		{
-			// Exactly max_head_bytes of a method with no SP: a method longer
-			// than any the server implements is 501 (RFC 9112 section 3).
 			"GETGETGETGETGETGETGETGETGETGETGETGETGETGETGETGETGETGETGETGETGETG",
 			"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
 			.Header_Oversized,
 		},
 		{
-			// RFC 9112 section 6.3 item 4: a final coding other than chunked
-			// leaves the length unknown, a 400 and close.
 			"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n",
 			"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
 			.Invalid_Header,
@@ -1088,14 +963,11 @@ h1_server_answers_errors :: proc(t: ^testing.T) {
 			.Invalid_Header,
 		},
 		{
-			// CONNECT asks for a tunnel the server does not open: 501 (RFC 9110
-			// section 15.6.2), before any handler runs.
 			"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
 			"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
 			.Invalid_Header,
 		},
 		{
-			// "chunked" compares under ASCII folding only: KELVIN SIGN is no 'k'.
 			"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chun\u212Aed\r\n\r\n",
 			"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
 			.Invalid_Header,
@@ -1119,8 +991,6 @@ h1_server_answers_errors :: proc(t: ^testing.T) {
 	}
 }
 
-// A head with more fields than max_headers is refused with 431 and close; the
-// handler never sees it, and h1_server_failure says a bound was reached.
 @(test)
 h1_server_answers_431_past_max_headers :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -1141,7 +1011,6 @@ h1_server_answers_431_past_max_headers :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.ended, .Capacity)
 	testing.expect_value(t, f.failure, http.HTTP_Error.Header_Limit)
 
-	// Exactly max_headers fields are served.
 	g := new(Fixture, runtime.heap_allocator())
 	defer free(g, runtime.heap_allocator())
 	g.status, g.length, g.body = 200, -2, "ok"
@@ -1153,9 +1022,6 @@ h1_server_answers_431_past_max_headers :: proc(t: ^testing.T) {
 	testing.expect_value(t, g.requests, 1)
 }
 
-// D2-29: the head bounds reach 64 KiB and 256 fields when configured; a
-// field value over max_header_value_bytes and a trailer section past the
-// head's bounds are answered 431.
 @(test)
 h1_server_head_and_trailer_bounds_follow_the_configuration :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1164,8 +1030,6 @@ h1_server_head_and_trailer_bounds_follow_the_configuration :: proc(t: ^testing.T
 	defer delete(cookie, allocator)
 	trailer := strings.repeat("v", 17 * 1024, allocator)
 	defer delete(trailer, allocator)
-	// CONSISTENCY-8: the default ceiling is 16 KiB, the HTTP/2 and HTTP/3
-	// servers' default, so a 12 KiB head is served and one past 16 KiB is 431.
 	inside := strings.repeat("c", 12 * 1024, allocator)
 	defer delete(inside, allocator)
 	past := strings.repeat("c", 16 * 1024, allocator)
@@ -1215,10 +1079,6 @@ h1_server_head_and_trailer_bounds_follow_the_configuration :: proc(t: ^testing.T
 	}
 }
 
-// The head buffer starts at H1_HEAD_START_BYTES, doubles for a head that
-// does not fit and returns to its start size once the request ended; a long
-// response head grows the response buffer for its request alone. The bound
-// stays max_head_bytes: past it a 431.
 @(test)
 h1_server_head_buffers_grow_for_a_request_and_shrink_after_it :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -1260,17 +1120,12 @@ h1_server_head_buffers_grow_for_a_request_and_shrink_after_it :: proc(t: ^testin
 	testing.expect_value(t, f.requests, 2)
 	testing.expect_value(t, f.input_sizes[0], H1_DEFAULT_HEAD_BYTES)
 	testing.expect_value(t, f.out_sizes[0], H1_OUT_START_BYTES)
-	// The 12 KiB head and the 3 KiB response head were for the first request.
 	testing.expect_value(t, f.input_sizes[1], H1_HEAD_START_BYTES)
 	testing.expect_value(t, f.out_sizes[1], H1_OUT_START_BYTES)
 	testing.expect_value(t, f.ended, .Capacity)
 	testing.expect_value(t, f.failure, http.HTTP_Error.Header_Oversized)
 }
 
-// A chunked body's decoder is taken with its request and its staging buffer
-// at its first read from the Stream; both are released with the request. The
-// request read past the body with it is carried into the head buffer, which
-// returns to its start size.
 @(test)
 h1_server_staging_lives_with_its_chunked_request :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -1295,9 +1150,6 @@ h1_server_staging_lives_with_its_chunked_request :: proc(t: ^testing.T) {
 	}
 }
 
-// A budget that admits the connection but not the room a longer head needs:
-// the request is answered 503 and the connection names the refusal, as a
-// request scope's refusal is (docs/errors.md, row 8).
 @(test)
 h1_server_head_growth_refused_by_the_budget_answers_503 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -1307,9 +1159,6 @@ h1_server_head_growth_refused_by_the_budget_answers_503 :: proc(t: ^testing.T) {
 	f := new(Fixture, runtime.heap_allocator())
 	defer free(f, runtime.heap_allocator())
 	f.status, f.length, f.body = 200, -2, "hello"
-	// The buffers' Binding charges them as one block; the request arena
-	// takes one block. 128 bytes past those leave the Binding's spare short
-	// of a longer head's buffer and of a chunked body's decoder.
 	input, _ := budget.allocation_cost(H1_HEAD_START_BYTES, mem.DEFAULT_ALIGNMENT)
 	output, _ := budget.allocation_cost(H1_OUT_START_BYTES, mem.DEFAULT_ALIGNMENT)
 	assert(input + output <= budget.DEFAULT_CHARGE_BLOCK)
@@ -1326,8 +1175,6 @@ h1_server_head_growth_refused_by_the_budget_answers_503 :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.ended, .Capacity)
 	testing.expect_value(t, f.ended_budget, Budget_Scope_Error.Limit_Exceeded)
 
-	// A chunked request's decoder is the request arena's, inside the block
-	// the arena already holds: the same budget serves it.
 	g := new(Fixture, runtime.heap_allocator())
 	defer free(g, runtime.heap_allocator())
 	g.status, g.length, g.echo = 200, -2, true
@@ -1339,10 +1186,6 @@ h1_server_head_growth_refused_by_the_budget_answers_503 :: proc(t: ^testing.T) {
 	testing.expect_value(t, g.requests, 1)
 }
 
-// A chunked request whose decoder finds no room in its arena, held to one
-// block (request_bytes) that its header table nearly fills, is answered
-// 503 and the connection closed: the decoder is refused as any arena
-// allocation past request_bytes is.
 @(test)
 h1_server_chunk_decoder_past_request_bytes_answers_503 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -1364,9 +1207,6 @@ h1_server_chunk_decoder_past_request_bytes_answers_503 :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.ended, .Capacity)
 }
 
-// A client that ends its side inside a request body, declared or chunked: the
-// read fails as a truncated message (.Unexpected_EOF), never as the body's end
-// (.EOF), and the connection answers 400 and closes.
 @(test)
 h1_server_peer_close_inside_the_body_fails_the_read :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -1397,8 +1237,6 @@ h1_server_peer_close_inside_the_body_fails_the_read :: proc(t: ^testing.T) {
 	}
 }
 
-// A malformed chunked body fails the read; the handler gives up without a
-// response and the connection answers 400 and closes.
 @(test)
 h1_server_bad_chunk_answers_400 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -1416,12 +1254,9 @@ h1_server_bad_chunk_answers_400 :: proc(t: ^testing.T) {
 	})
 	testing.expect_value(t, f.read_error, protocol_failed())
 	testing.expect_value(t, f.failure, http.HTTP_Error.Invalid_Chunk)
-	// h1_server_failure keeps the Error with its cause, not only the HTTP
-	// detail (docs/errors.md, section 2).
 	testing.expect_value(t, f.ended, net.Connection_Error.Protocol_Failed)
 }
 
-// A 101 hands the Stream back with the bytes that followed the request.
 @(test)
 h1_server_upgrade_keeps_prefetched :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -1441,9 +1276,6 @@ h1_server_upgrade_keeps_prefetched :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.stats.requests, u64(1))
 }
 
-// An upgrade request with a chunked body: h1_respond_upgrade before the body
-// was read is refused with .Wrong_Phase; once the handler read it to its end
-// the 101 goes out, and the bytes after the last chunk are handed over.
 @(test)
 h1_server_upgrade_after_a_chunked_body :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -1469,9 +1301,6 @@ h1_server_upgrade_after_a_chunked_body :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(f.prefetched[:f.prefetched_n]), "frame-bytes")
 }
 
-// An HTTP/1.0 request's Upgrade field is ignored (RFC 9110 section 7.8): the
-// handler is offered no upgrade and answers as usual, and the connection
-// closes after the response instead of switching protocols.
 @(test)
 h1_server_ignores_upgrade_on_http_1_0 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -1487,7 +1316,6 @@ h1_server_ignores_upgrade_on_http_1_0 :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.requests, 1)
 }
 
-// An idle connection closes once shut down, without a response.
 @(test)
 h1_server_shutdown_closes_idle :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -1508,8 +1336,6 @@ h1_server_shutdown_closes_idle :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.stats.requests, u64(0))
 }
 
-// h1_server_cancel, as on_cancel, calls a handler that holds a request once
-// more with request.closed and request.reset, and aborts the Stream.
 @(test)
 h1_server_cancel_ends_a_held_request :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -1523,9 +1349,6 @@ h1_server_cancel_ends_a_held_request :: proc(t: ^testing.T) {
 		for !sync.atomic_load(&fixture.holding) {
 			time.sleep(time.Millisecond)
 		}
-		// Cancelled while the resume that holds still runs, the task ends
-		// there (h1_server_resume sees the cancel) and on_cancel never runs:
-		// cancel once it waits.
 		for {
 			state, _ := task_state(fixture.r, &fixture.task)
 			if state == .Waiting {
@@ -1543,13 +1366,6 @@ h1_server_cancel_ends_a_held_request :: proc(t: ^testing.T) {
 	testing.expect(t, f.cancel_done, "h1_server_cancel finished")
 }
 
-// A client that resets while the handler holds its request (a long poll)
-// ends the request at once, as Cowboy's terminate on tcp_closed does: the
-// handler runs once more, closed and reset, and the connection finishes. A
-// client that closes without a reset ends its side, which is what a
-// half-closed client that still reads looks like: the request goes on until
-// the handler answers, and the connection closes after the response, as Go's
-// server does (h1_server_answers_a_client_that_half_closed_after_its_request).
 @(test)
 h1_server_notices_a_client_that_leaves_a_held_request :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1558,8 +1374,6 @@ h1_server_notices_a_client_that_leaves_a_held_request :: proc(t: ^testing.T) {
 		defer free(f, runtime.heap_allocator())
 		f.hold = true
 		f.status, f.length, f.body = 200, -2, "ok"
-		// No timeout can end the held request before the hang guard: only the
-		// client's leaving can.
 		f.config = h1_server_test_far_timeouts({})
 		@(static) fixture: ^Fixture
 		@(static) elapsed: time.Duration
@@ -1582,7 +1396,6 @@ h1_server_notices_a_client_that_leaves_a_held_request :: proc(t: ^testing.T) {
 		if resetting {
 			testing.expect(t, sync.sema_wait_with_timeout(&f.finished, 30 * time.Second), "the server noticed the reset")
 		} else {
-			// The end of the client's side ends the watch, not the request.
 			for sync.atomic_load(&f.hold_calls) < 2 && !sync.atomic_load(&f.closed_seen) {
 				time.sleep(time.Millisecond)
 			}
@@ -1607,10 +1420,6 @@ h1_server_notices_a_client_that_leaves_a_held_request :: proc(t: ^testing.T) {
 	}
 }
 
-// A response written whole ends the peer watch: a handler that still holds
-// its request is not ended by the client resetting once it has its answer.
-// The request ends when the handler returns, normally, and the reset ends
-// the connection at its next read.
 @(test)
 h1_server_answered_request_is_not_watched :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1642,12 +1451,6 @@ h1_server_answered_request_is_not_watched :: proc(t: ^testing.T) {
 	testing.expect(t, f.fitted[0])
 }
 
-// A client that ends its side after a complete request (shutdown of its
-// write half) still gets its response: the server stops watching, writes the
-// response once the handler answers, with Connection: close, and closes the
-// connection after it, as Go's server does. The request ends normally: no
-// closed call, no failure recorded. Before, the EOF aborted the exchange and
-// the response was lost (.EOF, Unexpected_EOF).
 @(test)
 h1_server_answers_a_client_that_half_closed_after_its_request :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1664,8 +1467,6 @@ h1_server_answers_a_client_that_half_closed_after_its_request :: proc(t: ^testin
 		time.sleep(time.Millisecond)
 	}
 	testing.expect_value(t, net.shutdown(client, .Send), nil)
-	// The server sees the end of the client's side while the handler holds
-	// the request: the handler runs again (or, before, once more closed).
 	for sync.atomic_load(&f.hold_calls) < 2 && !sync.atomic_load(&f.closed_seen) {
 		time.sleep(time.Millisecond)
 	}
@@ -1686,9 +1487,6 @@ h1_server_answers_a_client_that_half_closed_after_its_request :: proc(t: ^testin
 	testing.expect_value(t, f.requests, 1)
 }
 
-// h1_response_deadline: a request its handler has not answered by then gets
-// 503 and the connection closes; one whose response began is cut off. The
-// handler runs once more, closed and reset, either way.
 @(test)
 h1_server_response_deadline_answers_503_or_cuts :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1696,7 +1494,6 @@ h1_server_response_deadline_answers_503_or_cuts :: proc(t: ^testing.T) {
 		f := new(Fixture, runtime.heap_allocator())
 		defer free(f, runtime.heap_allocator())
 		f.hold, f.head_first, f.deadline = true, head_first, 100 * time.Millisecond
-		// Only the response deadline can end the request before the hang guard.
 		f.config = h1_server_test_far_timeouts({})
 		@(static) answered: bool
 		@(static) elapsed: time.Duration
@@ -1723,16 +1520,12 @@ h1_server_response_deadline_answers_503_or_cuts :: proc(t: ^testing.T) {
 	}
 }
 
-// A request still open at the shutdown deadline is ended as h1_server_cancel
-// ends it: the handler runs once more, closed and reset, and the connection
-// finishes with Deadline_Failed.
 @(test)
 h1_server_shutdown_deadline_ends_an_open_request :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	f := new(Fixture, runtime.heap_allocator())
 	defer free(f, runtime.heap_allocator())
 	f.hold = true
-	// Only the shutdown deadline can end the request before the hang guard.
 	f.config = h1_server_test_far_timeouts({})
 	@(static) fixture: ^Fixture
 	@(static) elapsed: time.Duration
@@ -1745,7 +1538,6 @@ h1_server_shutdown_deadline_ends_an_open_request :: proc(t: ^testing.T) {
 		}
 		start := time.tick_now()
 		h1_server_shutdown(&fixture.conn, deadline_after(fixture.r, 100 * time.Millisecond))
-		// A later call does not move the deadline.
 		h1_server_shutdown(&fixture.conn, deadline_after(fixture.r, time.Hour))
 		buffer: [16]u8
 		testing.expect_value(t, read_to_end(client, buffer[:]), "")
@@ -1756,9 +1548,6 @@ h1_server_shutdown_deadline_ends_an_open_request :: proc(t: ^testing.T) {
 	testing.expectf(t, elapsed >= 90 * time.Millisecond && elapsed < 30 * time.Second, "ended after %v", elapsed)
 }
 
-// A peer that stops inside the head: after head_timeout the connection answers
-// 408 and closes, and h1_server_failure says .Timeout (docs/errors.md row 15)
-// with .Deadline_Failed as the HTTP detail. The handler never saw a request.
 @(test)
 h1_server_head_timeout_answers_408 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -1782,8 +1571,6 @@ h1_server_head_timeout_answers_408 :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.requests, 0)
 }
 
-// D2-60: a request line cut off before its CRLF is also answered 408 at
-// head_timeout (Cowboy closes in silence, Go does not answer); kept.
 @(test)
 h1_server_head_timeout_answers_408_inside_the_request_line :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -1801,10 +1588,6 @@ h1_server_head_timeout_answers_408_inside_the_request_line :: proc(t: ^testing.T
 	testing.expect_value(t, f.requests, 0)
 }
 
-// A line that ends in a bare LF is answered 400 as soon as it arrives (RFC 9112
-// section 2.2 lets a server reject it), not after head_timeout: an LF-only head
-// would otherwise never end. That holds for an empty line before the request
-// line too, which must be a CRLF.
 @(test)
 h1_server_answers_bare_lf_at_once :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1812,7 +1595,6 @@ h1_server_answers_bare_lf_at_once :: proc(t: ^testing.T) {
 			"GET / HTTP/1.1\nHost: a\n\n",
 			"GET / HTTP/1.1\r\nHost: a\n\r\n",
 			"GET / HTTP/1.1\r\nHost: a\r\nX: b\nc\r\n\r\n",
-			// Cut before any blank line: the LF alone ends the head.
 			"GET / HTTP/1.1\r\nHost: a\n",
 			"\nGET / HTTP/1.1\r\nHost: a\r\n\r\n",
 			"\r\n\nGET / HTTP/1.1\r\nHost: a\r\n\r\n",
@@ -1820,7 +1602,6 @@ h1_server_answers_bare_lf_at_once :: proc(t: ^testing.T) {
 		f := new(Fixture, runtime.heap_allocator())
 		defer free(f, runtime.heap_allocator())
 		f.status, f.length = 200, 0
-		// Answered at head_timeout instead, the request would wait an hour.
 		f.config = h1_server_test_far_timeouts({})
 		@(static) current: string
 		@(static) elapsed: time.Duration
@@ -1845,10 +1626,6 @@ h1_server_answers_bare_lf_at_once :: proc(t: ^testing.T) {
 	}
 }
 
-// A request line that cannot be served is answered as soon as its CRLF
-// arrives, before any field or blank line (RFC 9112 section 2.2): a peer that
-// sends one bad line and stays silent gets its answer at once, not at
-// head_timeout.
 @(test)
 h1_server_answers_a_bad_request_line_at_its_crlf :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1863,7 +1640,6 @@ h1_server_answers_a_bad_request_line_at_its_crlf :: proc(t: ^testing.T) {
 		f := new(Fixture, runtime.heap_allocator())
 		defer free(f, runtime.heap_allocator())
 		f.status, f.length = 200, 0
-		// Answered at head_timeout instead, the request would wait an hour.
 		f.config = h1_server_test_far_timeouts({})
 		@(static) current: struct {
 			request, response: string,
@@ -1885,9 +1661,6 @@ h1_server_answers_a_bad_request_line_at_its_crlf :: proc(t: ^testing.T) {
 	}
 }
 
-// Methods are case-sensitive (RFC 9110 section 9.1): the handler sees a
-// lowercase or extension method as sent, and "head" is not HEAD, so its
-// response keeps its body.
 @(test)
 h1_server_passes_methods_verbatim :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -1906,25 +1679,17 @@ h1_server_passes_methods_verbatim :: proc(t: ^testing.T) {
 	free_all(context.temp_allocator)
 }
 
-// Between keep-alive requests the connection waits idle_timeout for the next
-// head's first byte, then closes without an answer: there is no request to
-// answer.
 @(test)
 h1_server_idle_timeout_closes_silently :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	f := new(Fixture, runtime.heap_allocator())
 	defer free(f, runtime.heap_allocator())
 	f.status, f.length, f.body = 200, -2, "ok"
-	// Every other timeout the connection could meet is far: only the idle
-	// timeout can close it before the hang guard, and an idle close ends it
-	// without a failure (f.ended) or an answer.
 	f.config = {idle_timeout = 100 * time.Millisecond, head_timeout = time.Hour, body_timeout = time.Hour, write_timeout = time.Hour}
 	@(static) elapsed: time.Duration
 	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
 		send_all(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
 		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
-		// The fixture's 5 s receive timeout would end the read with the same
-		// empty answer as the close: the read waits as long as the guard.
 		assert(net.set_option(client, .Receive_Timeout, 30 * time.Second) == .None)
 		start := time.tick_now()
 		buffer: [256]u8
@@ -1937,8 +1702,6 @@ h1_server_idle_timeout_closes_silently :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.ended, nil)
 }
 
-// Once the next head's first byte came, head_timeout bounds the head, not the
-// longer idle_timeout: a head left incomplete is answered 408.
 @(test)
 h1_server_head_timeout_follows_the_idle_wait :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -1963,9 +1726,6 @@ h1_server_head_timeout_follows_the_idle_wait :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.failure, http.HTTP_Error.Deadline_Failed)
 }
 
-// A slowloris head: one octet every 20 ms keeps the socket busy, but
-// head_timeout runs from the head's first octet and is not re-armed by each
-// one, so the head is answered 408 once it has run out.
 @(test)
 h1_server_head_timeout_cuts_a_trickled_head :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1979,14 +1739,10 @@ h1_server_head_timeout_cuts_a_trickled_head :: proc(t: ^testing.T) {
 	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
 		assert(net.set_option(client, .Receive_Timeout, 20 * time.Millisecond) == .None)
 		start := time.tick_now()
-		// A thousand octets of trickle last at least 20 s: a head timer re-armed
-		// by each octet would let it run to its end, and a slow host cannot
-		// stretch the 100 ms timer that far.
 		head := strings.concatenate({"GET / HTTP/1.1\r\nHost: a\r\nX-Slow: ", strings.repeat("a", 1000, context.temp_allocator)}, context.temp_allocator)
 		length = len(head)
 		buffer: [256]u8
 		got := 0
-		// Each wait for the answer is the trickle's pause.
 		for sent < len(head) && got == 0 {
 			n, error := net.send_tcp(client, transmute([]u8)head[sent:sent + 1])
 			if error != nil || n != 1 {
@@ -1997,9 +1753,6 @@ h1_server_head_timeout_cuts_a_trickled_head :: proc(t: ^testing.T) {
 			got = max(received, 0)
 		}
 		elapsed = time.tick_since(start)
-		// The server may already have closed the connection with a trickled
-		// octet unread, which resets it; macOS then refuses the option, and
-		// the read below ends at once with whatever arrived.
 		_ = net.set_option(client, .Receive_Timeout, 30 * time.Second)
 		answer := string(buffer[:got]) if got > 0 else read_to_end(client, buffer[:])
 		testing.expectf(t, strings.has_prefix(answer, "HTTP/1.1 408"), "got %q", answer)
@@ -2011,10 +1764,6 @@ h1_server_head_timeout_cuts_a_trickled_head :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.ended, .Deadline_Exceeded)
 }
 
-// A pipelined flood from a client that never reads: the server serves what it
-// can write, then its writes stall and write_timeout ends the connection. It
-// reads no further ahead than the request it serves, so its memory stays
-// bounded however many requests wait in the socket.
 @(test)
 h1_server_pipelined_flood_ends_by_write_timeout :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2036,8 +1785,6 @@ h1_server_pipelined_flood_ends_by_write_timeout :: proc(t: ^testing.T) {
 		flood := strings.repeat(request, 10_000, runtime.heap_allocator())
 		defer delete(flood, runtime.heap_allocator())
 		start := time.tick_now()
-		// The send may stall once both buffers are full; the server's end
-		// unblocks it.
 		_, _ = net.send_tcp(client, transmute([]u8)flood)
 		elapsed = wait_for_server_end(fixture, start, 30 * time.Second)
 	})
@@ -2051,8 +1798,6 @@ h1_server_pipelined_flood_ends_by_write_timeout :: proc(t: ^testing.T) {
 	testing.expectf(t, view.peak.bytes < 256 << 10, "the connection's peak was %d bytes", view.peak.bytes)
 }
 
-// A peer that stops inside the body: h1_request_read fails with .Timeout after
-// body_timeout, the connection answers 408 and closes.
 @(test)
 h1_server_body_timeout_fails_the_read :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2077,9 +1822,6 @@ h1_server_body_timeout_fails_the_read :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.failure, http.HTTP_Error.Deadline_Failed)
 }
 
-// A peer that never reads the response: once the socket buffers are full the
-// write stalls, and write_timeout ends the connection with .Timeout. The
-// client socket stays open, so the server ended it.
 @(test)
 h1_server_write_timeout_ends_the_connection :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2100,9 +1842,6 @@ h1_server_write_timeout_ends_the_connection :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.failure, http.HTTP_Error.Deadline_Failed)
 }
 
-// A trickling peer that never stalls for body_timeout: one byte every 40 ms
-// re-arms the 200 ms window each time, and only min_transfer_rate (the stall
-// window plus what the rate allows for the bytes so far) cuts it.
 @(test)
 h1_server_min_transfer_rate_cuts_a_trickle :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -2117,9 +1856,6 @@ h1_server_min_transfer_rate_cuts_a_trickle :: proc(t: ^testing.T) {
 		h1_server_test_guard_reads(client)
 		start := time.tick_now()
 		send_all(client, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4000\r\n\r\n")
-		// The rate cuts the trickle after about 270 ms. Without the rate rule,
-		// it runs its 500 bytes (at least 20 s) and body_timeout ends it after:
-		// a slow host cannot stretch the cut that far.
 		one := "x"
 		for sent < 500 {
 			n, error := net.send_tcp(client, transmute([]u8)one)
@@ -2140,9 +1876,6 @@ h1_server_min_transfer_rate_cuts_a_trickle :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.ended, .Deadline_Exceeded)
 }
 
-// h1_server_shutdown with a request in flight lets the request finish: the
-// response goes out and then the connection closes, without a failure, well
-// before the shutdown deadline.
 @(test)
 h1_server_shutdown_lets_an_open_request_finish :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2158,9 +1891,7 @@ h1_server_shutdown_lets_an_open_request_finish :: proc(t: ^testing.T) {
 			time.sleep(time.Millisecond)
 		}
 		start := time.tick_now()
-		// Waiting for the deadline would take an hour.
 		h1_server_shutdown(&fixture.conn, deadline_after(fixture.r, time.Hour))
-		// The request is not cut while it is open.
 		time.sleep(50 * time.Millisecond)
 		testing.expect(t, sync.atomic_load(&fixture.step) == .Serve, "the connection ended with its request open")
 		sync.atomic_store(&fixture.hold, false)
@@ -2178,13 +1909,6 @@ h1_server_shutdown_lets_an_open_request_finish :: proc(t: ^testing.T) {
 	testing.expect(t, !f.closed_seen, "a request that finished before the shutdown gets no closed call")
 }
 
-// A served request whose body the handler left unread drains it after the
-// response. A shutdown whose deadline has already passed then ends the drain
-// and closes the connection, as a shutdown does for any drain: the request
-// was served, so neither h1_server_failure nor the stream carries a failure,
-// and the socket is closed, not reset under the response. Before, the
-// deadline check at the start of the resume aborted the connection and
-// recorded .Deadline_Exceeded for a request that was done.
 @(test)
 h1_server_shutdown_deadline_spares_a_served_request_draining :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2194,7 +1918,6 @@ h1_server_shutdown_deadline_spares_a_served_request_draining :: proc(t: ^testing
 	@(static) fixture: ^Fixture
 	fixture = f
 	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
-		// 3 of 100 body octets: the handler answers without reading them.
 		send_all(client, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\nabc")
 		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
 		past := deadline_after(fixture.r, 0)
@@ -2210,8 +1933,6 @@ h1_server_shutdown_deadline_spares_a_served_request_draining :: proc(t: ^testing
 	testing.expect(t, !f.closed_seen, "a request that finished before the shutdown gets no closed call")
 }
 
-// h1_request_defer wakes the connection, which calls the handler again; the
-// handler's request.user stays set between the calls.
 @(test)
 h1_request_defer_wakes_the_handler :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2229,9 +1950,6 @@ h1_request_defer_wakes_the_handler :: proc(t: ^testing.T) {
 	testing.expect_value(t, refused, .Not_Initialized)
 }
 
-// A request whose handler returned .Done is finished: the connection closing
-// after it (Connection: close) does not call the handler again with
-// request.closed (H1_Handler's doc).
 @(test)
 h1_server_finished_request_gets_no_closed_call :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2247,7 +1965,6 @@ h1_server_finished_request_gets_no_closed_call :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.requests, 1)
 }
 
-// As above, when max_requests ends the connection after its last request.
 @(test)
 h1_server_last_request_of_max_requests_gets_no_closed_call :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2265,9 +1982,6 @@ h1_server_last_request_of_max_requests_gets_no_closed_call :: proc(t: ^testing.T
 	testing.expect_value(t, f.stats.requests, u64(1))
 }
 
-// A managed scope with zero connection and request limits charges the server
-// scope itself (docs/configs.md section 2): the request is served, and what
-// it allocated was charged to the scope and given back.
 @(test)
 h1_server_zero_limits_share_the_scope :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2289,9 +2003,6 @@ h1_server_zero_limits_share_the_scope :: proc(t: ^testing.T) {
 	testing.expect(t, view.peak.bytes > 0, "the connection charged the server scope")
 }
 
-// A request scope too small for the head's header table: the make through
-// the request's allocator is refused, the request is answered 503, and
-// h1_server_failure names the refusal (docs/errors.md, row 8).
 @(test)
 h1_server_request_budget_refusal_names_its_cause :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2311,10 +2022,6 @@ h1_server_request_budget_refusal_names_its_cause :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.ended_budget, Budget_Scope_Error.Limit_Exceeded)
 }
 
-// Another thread reads h1_server_stats while the begun connection serves
-// requests: the counts it sees only grow and end at what the connection
-// counted. The counters are atomic, as h2_server_stats' are; it runs clean
-// under -sanitize:thread.
 @(test)
 h1_server_stats_while_serving :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2337,8 +2044,6 @@ h1_server_stats_while_serving :: proc(t: ^testing.T) {
 	assert(init(r, {workers = 2, task_capacity = 4, io_capacity = 8}) == nil)
 	assert(start(r) == nil)
 	client := fixture_start(f, r)
-	// The first answer shows the connection began: stats is for a begun
-	// connection, and its begin writes the whole record.
 	request :: "GET / HTTP/1.1\r\nHost: a\r\n\r\n"
 	send_all(client, request)
 	expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
@@ -2372,11 +2077,6 @@ h1_server_stats_while_serving :: proc(t: ^testing.T) {
 	testing.expect_value(t, destroy(r), nil)
 }
 
-// A malformed chunk or trailer section leaves the body's end unknown, so the
-// bytes after it are never read as a request (RFC 9112 section 7.1): the
-// request pipelined behind it is not served, whether the handler reads the
-// body (400 and close) or answers without reading it (the drain fails and
-// the connection closes after the response).
 @(test)
 h1_server_serves_nothing_after_a_bad_chunk_or_trailer :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2408,9 +2108,6 @@ h1_server_serves_nothing_after_a_bad_chunk_or_trailer :: proc(t: ^testing.T) {
 	}
 }
 
-// RFC 9112 section 9.6: after a request with "Connection: close" the server
-// MUST NOT process further requests on the connection; the same holds past
-// max_requests, whose last response says "Connection: close".
 @(test)
 h1_server_serves_nothing_after_a_close_decision :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2443,8 +2140,6 @@ h1_server_serves_nothing_after_a_close_decision :: proc(t: ^testing.T) {
 	testing.expect_value(t, g.paths[1], "/b")
 }
 
-// A response that finishes after h1_server_shutdown says "Connection: close"
-// (RFC 9112 section 9.6: the server SHOULD send close in its final response).
 @(test)
 h1_server_response_under_shutdown_says_close :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2467,8 +2162,6 @@ h1_server_response_under_shutdown_says_close :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.requests, 1)
 }
 
-// A connection that never sends a request closes at max_connection_duration
-// although idle_timeout is far off, with no response.
 @(test)
 h1_server_unused_connection_ends_at_max_connection_duration :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2487,9 +2180,6 @@ h1_server_unused_connection_ends_at_max_connection_duration :: proc(t: ^testing.
 	testing.expect_value(t, f.requests, 0)
 }
 
-// A chunked body has no declared length, so max_request_body_bytes is
-// enforced as its chunks arrive: the read past the bound fails and the
-// connection answers 413 and closes (RFC 9110 section 15.5.14).
 @(test)
 h1_server_chunked_body_past_the_limit_answers_413 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2511,8 +2201,6 @@ h1_server_chunked_body_past_the_limit_answers_413 :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.failure, http.HTTP_Error.Body_Oversized)
 }
 
-// After 100 Continue the server waits body_timeout for the body; a client
-// that never sends it gets 408 and the connection closes.
 @(test)
 h1_server_body_that_never_follows_100_continue_answers_408 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2536,15 +2224,11 @@ h1_server_body_that_never_follows_100_continue_answers_408 :: proc(t: ^testing.T
 	testing.expect_value(t, f.read_error, Error(.Deadline_Exceeded))
 }
 
-// A fresh connection that never sends a byte closes silently at idle_timeout:
-// head_timeout starts with the head's first octet, not with the connection.
 @(test)
 h1_server_fresh_silent_connection_closes_at_idle_timeout :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	f := new(Fixture, runtime.heap_allocator())
 	defer free(f, runtime.heap_allocator())
-	// A head_timeout run from the connection would close it an hour later,
-	// with a 408 and a failure.
 	f.config = h1_server_test_far_timeouts({idle_timeout = 150 * time.Millisecond})
 	@(static) elapsed: time.Duration
 	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
@@ -2560,8 +2244,6 @@ h1_server_fresh_silent_connection_closes_at_idle_timeout :: proc(t: ^testing.T) 
 	testing.expect_value(t, f.ended, nil)
 }
 
-// idle_timeout and head_timeout bound the wait for a head; neither runs while
-// a handler holds a request, so a request held past both is still answered.
 @(test)
 h1_server_idle_and_head_timers_pause_during_a_request :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2586,11 +2268,6 @@ h1_server_idle_and_head_timers_pause_during_a_request :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.failure, nil)
 }
 
-// RFC 9112 section 2.2: a server SHOULD ignore at least one empty line before
-// a request line. A stray CRLF, on a fresh connection or after a response,
-// leaves the connection waiting idle: it closes silently at idle_timeout
-// instead of answering an unrequested 408 at head_timeout, and a request
-// that follows the CRLF is served.
 @(test)
 h1_server_stray_crlf_keeps_the_idle_wait :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -2598,8 +2275,6 @@ h1_server_stray_crlf_keeps_the_idle_wait :: proc(t: ^testing.T) {
 		f := new(Fixture, runtime.heap_allocator())
 		defer free(f, runtime.heap_allocator())
 		f.status, f.length, f.body = 200, -2, "ok"
-		// The 200 ms gap after the stray CRLF must outlast head_timeout and not
-		// idle_timeout: three seconds leave a slow host room.
 		f.config = h1_server_test_far_timeouts({idle_timeout = 3 * time.Second, head_timeout = 100 * time.Millisecond})
 		@(static) elapsed: time.Duration
 		@(static) after: bool
@@ -2607,8 +2282,6 @@ h1_server_stray_crlf_keeps_the_idle_wait :: proc(t: ^testing.T) {
 		with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
 			h1_server_test_guard_reads(client)
 			response := "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
-			// From before the request: the idle wait starts after the response,
-			// so the close cannot come sooner than idle_timeout after start.
 			start: time.Tick
 			if after {
 				start = time.tick_now()
@@ -2631,11 +2304,6 @@ h1_server_stray_crlf_keeps_the_idle_wait :: proc(t: ^testing.T) {
 	}
 }
 
-// A response the handler ends short of its framing is cut, never completed:
-// a body shorter than its Content-Length, or a chunked body without its last
-// chunk, is followed by the close alone (RFC 9112 sections 6.3 and 7.1), so
-// the client sees the message as incomplete, and the request pipelined behind
-// it is not served on the desynchronised connection.
 @(test)
 h1_server_cuts_a_response_the_handler_leaves_unfinished :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2668,10 +2336,6 @@ h1_server_cuts_a_response_the_handler_leaves_unfinished :: proc(t: ^testing.T) {
 	}
 }
 
-// RFC 9110 section 6.6.1: an origin server with a clock MUST send Date in
-// every non-1xx response, the server's own error answers included; a 100
-// Continue and a 101 carry none. The other tests drop the Date line through
-// their helpers; this one reads the bytes as sent.
 @(test)
 h1_server_sends_date_on_final_responses :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2729,11 +2393,6 @@ h1_server_sends_date_on_final_responses :: proc(t: ^testing.T) {
 	free_all(context.temp_allocator)
 }
 
-// Request metadata over a real connection: the scheme is "http" over TCP,
-// whatever an absolute-form target names (RFC 9112 section 3.3), and the
-// content length is 0 with no body or Content-Length: 0, the declared
-// length, and -1 for a chunked body. A request with neither field has no
-// body (RFC 9112 section 6.3 item 7): the next request starts at once.
 @(test)
 h1_server_reports_scheme_and_content_length :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2762,8 +2421,6 @@ h1_server_reports_scheme_and_content_length :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.lengths, [4]i64{0, 0, 3, -1})
 }
 
-// The server never reads TE: a request's "TE: chunked" leaves the response's
-// framing as the handler's length chooses (RFC 9110 section 10.1.4).
 @(test)
 h1_server_ignores_te_in_requests :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2779,9 +2436,6 @@ h1_server_ignores_te_in_requests :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.requests, 2)
 }
 
-// A 204 or 304 carries no content (RFC 9110 sections 15.3.5 and 15.4.5):
-// body bytes a handler queues anyway are dropped, and the request pipelined
-// behind is framed from the next byte.
 @(test)
 h1_server_drops_body_bytes_on_204_and_304 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2804,8 +2458,6 @@ h1_server_drops_body_bytes_on_204_and_304 :: proc(t: ^testing.T) {
 	}
 }
 
-// Set-Cookie cannot be combined into one line (RFC 9110 section 5.3): two
-// fields go out as two field lines.
 @(test)
 h1_server_writes_each_set_cookie_on_its_own_line :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2819,8 +2471,6 @@ h1_server_writes_each_set_cookie_on_its_own_line :: proc(t: ^testing.T) {
 	})
 }
 
-// RFC 9112 section 3 RECOMMENDS request lines of at least 8000 octets: one
-// that long is served at the default max_head_bytes.
 @(test)
 h1_server_serves_an_8000_octet_request_line :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2838,9 +2488,6 @@ h1_server_serves_an_8000_octet_request_line :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.requests, 1)
 }
 
-// A client that ends its side inside a head, or before sending anything, gets
-// no response: there is no request to answer. The cut head is recorded as
-// invalid peer data (.Header_Incomplete); a silent half-close as nothing.
 @(test)
 h1_server_peer_close_inside_or_before_a_head :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2867,9 +2514,6 @@ h1_server_peer_close_inside_or_before_a_head :: proc(t: ^testing.T) {
 	}
 }
 
-// RFC 9110 section 10.1.1: a server MAY omit the 100 Continue when it already
-// has the content, and has nothing to continue when the request has none.
-// Both get the final response alone.
 @(test)
 h1_server_sends_no_100_when_nothing_is_awaited :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2885,9 +2529,6 @@ h1_server_sends_no_100_when_nothing_is_awaited :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.requests, 2)
 }
 
-// Full duplex: a handler may answer before the body has arrived and go on
-// reading it (RFC 9112 does not forbid it), each echo going out before the
-// client sends more.
 @(test)
 h1_server_answers_while_the_body_arrives :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2906,8 +2547,6 @@ h1_server_answers_while_the_body_arrives :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(f.received[:f.received_n]), "abcdefghi")
 }
 
-// A handler that answered without a 100 Continue and then reads waits at
-// most body_timeout for a body the client may never send; it never hangs.
 @(test)
 h1_server_read_after_answering_without_100_is_bounded :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2930,16 +2569,12 @@ h1_server_read_after_answering_without_100_is_bounded :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.read_error, Error(.Deadline_Exceeded))
 }
 
-// An idle gap longer than head_timeout but within idle_timeout is no head:
-// the request that follows it is served.
 @(test)
 h1_server_serves_after_an_idle_gap_past_head_timeout :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	f := new(Fixture, runtime.heap_allocator())
 	defer free(f, runtime.heap_allocator())
 	f.status, f.length, f.body = 200, -2, "ok"
-	// The gap must outlast head_timeout and nothing else: a slow host only
-	// lengthens it.
 	f.config = h1_server_test_far_timeouts({head_timeout = 100 * time.Millisecond})
 	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
 		h1_server_test_guard_reads(client)
@@ -2953,8 +2588,6 @@ h1_server_serves_after_an_idle_gap_past_head_timeout :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.requests, 2)
 }
 
-// Framing does not depend on the method: a GET with a Content-Length body
-// and a HEAD with a chunked body are read like any other.
 @(test)
 h1_server_reads_bodies_of_get_and_head :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2970,8 +2603,6 @@ h1_server_reads_bodies_of_get_and_head :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.methods[1], "HEAD")
 }
 
-// An upgrade is served with max_requests = 1: the limit counts requests, and
-// a 101 hands the connection over instead of keeping it alive.
 @(test)
 h1_server_upgrades_under_max_requests_1 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -2986,9 +2617,6 @@ h1_server_upgrades_under_max_requests_1 :: proc(t: ^testing.T) {
 	testing.expect(t, f.upgraded)
 }
 
-// A client that resets while the server writes a large response: the write
-// fails, the handler holding the request is told once with request.closed,
-// and the connection ends with an I/O failure, not a fault.
 @(test)
 h1_server_client_reset_during_the_response :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -3016,7 +2644,6 @@ h1_server_client_reset_during_the_response :: proc(t: ^testing.T) {
 	testing.expect(t, f.ended != nil, "the connection ended without an error")
 }
 
-// Counts the allocations made through it, from any thread.
 Counting :: struct {
 	allocations: int,
 }
@@ -3041,9 +2668,6 @@ counting_proc :: proc(
 	return heap.procedure(heap.data, mode, size, alignment, old_memory, old_size, location)
 }
 
-// A kept-alive connection takes its requests' heads from its worker's pool
-// of blocks and opens no Binding for a request that never asks for
-// h1_request_storage_allocator: no allocation per request, managed or not.
 @(test)
 h1_server_requests_allocate_nothing_in_the_steady_state :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -3059,9 +2683,6 @@ h1_server_requests_allocate_nothing_in_the_steady_state :: proc(t: ^testing.T) {
 
 		f := new(Fixture, runtime.heap_allocator())
 		f.status, f.length, f.body = 200, -2, "hello"
-		// A worker's pool, as the unified Server passes: a fixed pool over
-		// its region, whose blocks serve the requests. (A connection without
-		// one frees its block per request.)
 		region, reserved := mem.alloc_bytes(
 			16 * REQUEST_BLOCK_BYTES,
 			budget.BLOCK_ALIGNMENT,
@@ -3087,8 +2708,6 @@ h1_server_requests_allocate_nothing_in_the_steady_state :: proc(t: ^testing.T) {
 			testing.expect_value(t, sync.atomic_load(&counting.allocations), before)
 		})
 		testing.expect_value(t, f.requests, 51)
-		// A Binding's state would come from the metadata heap, which the
-		// counting allocator does not see: none was opened.
 		testing.expect_value(t, f.bound, 0)
 		free(f, runtime.heap_allocator())
 		if managed {
@@ -3099,10 +2718,6 @@ h1_server_requests_allocate_nothing_in_the_steady_state :: proc(t: ^testing.T) {
 	}
 }
 
-// Memory taken from h1_request_storage_allocator stays valid until the
-// handler frees it, from any thread, after its request ended and while
-// later requests of the connection run: it is the request's Binding, or the
-// backing when unmanaged, never storage the connection reuses.
 @(test)
 h1_request_storage_allocator_memory_outlives_the_request_until_freed :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -3128,7 +2743,6 @@ h1_request_storage_allocator_memory_outlives_the_request_until_freed :: proc(t: 
 		for bytes, i in f.kept {
 			testing.expect(t, !budget.is_arena_allocator(f.kept_allocator[i]))
 			for b in bytes do testing.expect_value(t, b, u8(i + 1))
-			// Freed on this thread, after the connection ended.
 			testing.expect_value(t, mem.free_bytes(bytes, f.kept_allocator[i]), nil)
 		}
 
@@ -3141,8 +2755,6 @@ h1_request_storage_allocator_memory_outlives_the_request_until_freed :: proc(t: 
 	}
 }
 
-// A connection idle between requests holds no arena block, even after a
-// request whose 128 field lines needed a large one.
 @(test)
 h1_server_idle_connection_holds_no_request_block :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -3168,13 +2780,6 @@ h1_server_idle_connection_holds_no_request_block :: proc(t: ^testing.T) {
 	testing.expect_value(t, fixture.requests, 1)
 }
 
-// A connection begun without H1_Server_Config.blocks keeps a pool of its own,
-// which no scope or gauge counts. It keeps one spare, so the start buffers'
-// block, given back each time the connection waits for a request, costs no
-// allocation of its own: over three requests with pauses between them the
-// pool takes from its backing one block a request (the arena's, as before
-// the start buffers came from it) and one more, and an idle connection holds
-// no block out of it.
 @(test)
 h1_server_standalone_pool_keeps_one_spare :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -3207,9 +2812,6 @@ block_pool_out_for_test :: proc(pool: ^budget.Block_Pool) -> int {
 	return budget.block_pool_out(pool)
 }
 
-// A kept-alive connection whose client pauses between requests waits on its
-// socket's readiness: it is not resumed while the client sends nothing, and
-// the next request wakes it. A burst of pipelined requests is served whole.
 @(test)
 h1_server_waits_on_readiness_between_requests_and_serves_a_burst :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -3225,11 +2827,9 @@ h1_server_waits_on_readiness_between_requests_and_serves_a_burst :: proc(t: ^tes
 		time.sleep(50 * time.Millisecond)
 		before := sync.atomic_load(&fixture.resumes)
 		time.sleep(300 * time.Millisecond)
-		// Asleep on readiness: no resume while the client says nothing.
 		testing.expect_value(t, sync.atomic_load(&fixture.resumes), before)
 		send_all(client, request)
 		expect_bytes(t, client, answer)
-		// A burst of pipelined requests in one write.
 		burst := strings.repeat(request, 3, context.temp_allocator)
 		send_all(client, burst)
 		for _ in 0 ..< 3 do expect_bytes(t, client, answer)
@@ -3237,12 +2837,6 @@ h1_server_waits_on_readiness_between_requests_and_serves_a_burst :: proc(t: ^tes
 	testing.expect_value(t, fixture.requests, 5)
 }
 
-// A burst of pipelined requests that arrives in one write is served in one
-// resume: each step's progress (the response written, the next head
-// buffered) goes on in the same resume instead of yielding the task. A
-// regression guard: plain TCP writes complete in the call and a passed
-// deadline is an error there, so TCP never yielded per step; the change is
-// pinned over TLS (h1_over_tls_serves_a_pipelined_burst_in_about_one_resume).
 @(test)
 h1_server_serves_a_pipelined_burst_in_one_resume :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -3260,19 +2854,11 @@ h1_server_serves_a_pipelined_burst_in_one_resume :: proc(t: ^testing.T) {
 		send_all(client, strings.repeat(request, 8, context.temp_allocator))
 		for _ in 0 ..< 8 do expect_bytes(t, client, answer)
 		time.sleep(50 * time.Millisecond)
-		// The readiness of the burst wakes the task once; at most one more
-		// resume when the socket reports its write side.
 		testing.expectf(t, sync.atomic_load(&fixture.resumes) - before <= 2, "%d resumes", sync.atomic_load(&fixture.resumes) - before)
 	})
 	testing.expect_value(t, fixture.requests, 9)
 }
 
-// A cancelled connection task with a held request finishes promptly: its
-// cancel ends the request, and no resume spins on a sleep the cancel ended.
-// A regression guard: a cancel goes through on_cancel (h1_server_cancel),
-// which steps no request, so it held before stepping on as well; the burn
-// of a wait without progress is pinned over TLS
-// (h1_over_tls_past_the_shutdown_deadline_calls_the_handler_at_most_once_more).
 @(test)
 h1_server_cancelled_with_a_held_request_finishes_without_spinning :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -3298,11 +2884,6 @@ h1_server_cancelled_with_a_held_request_finishes_without_spinning :: proc(t: ^te
 	testing.expect(t, fixture.hold_calls <= 3)
 }
 
-// However the connection ends, the block its start buffers came from goes
-// back to the pool zeroed: after a closing response, a head cut short by
-// the peer, a held request the peer abandoned and a 101 upgrade. Each case
-// carries a credential in its head; past the pool's link word nothing of it
-// may remain in the start buffers' regions.
 @(test)
 h1_server_end_gives_its_head_block_back_zeroed :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -3334,8 +2915,6 @@ h1_server_end_gives_its_head_block_back_zeroed :: proc(t: ^testing.T) {
 		with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
 			send_all(client, current.send)
 			if current.hold {
-				// Wait until the request is held, then reset: the peer
-				// abandons it.
 				for i := 0; i < 5000 && !sync.atomic_load(&current_fixture.holding); i += 1 {
 					time.sleep(time.Millisecond)
 				}
@@ -3351,9 +2930,6 @@ h1_server_end_gives_its_head_block_back_zeroed :: proc(t: ^testing.T) {
 		block := f.head_block
 		if testing.expectf(t, block != nil, "%s: a head block was taken", test.name) {
 			testing.expectf(t, budget.block_pool_out(pool) == 0, "%s: every block back", test.name)
-			// The start buffers' regions; the rest of a block from the
-			// backing holds whatever the heap left there, never written here.
-			// The pool poisons a block given back; the test reads what it left.
 			sanitizer.address_unpoison(block[:REQUEST_BLOCK_BYTES])
 			left := 0
 			for i in size_of(budget.Block_Link) ..< H1_HEAD_START_BYTES + H1_OUT_START_BYTES {
@@ -3365,11 +2941,6 @@ h1_server_end_gives_its_head_block_back_zeroed :: proc(t: ^testing.T) {
 	}
 }
 
-// A request's arena holds at most request_bytes (plan 148, 4.5): a head
-// whose header table needs a block past it is answered 503 and the
-// connection closed. Over a fixed pool with no large pool beside it, a
-// block larger than a request block is .Exhausted, answered the same way.
-// Both are refusals, as a scope's limit is.
 @(test)
 h1_server_answers_503_past_the_request_arena_cap :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -3383,8 +2954,6 @@ h1_server_answers_503_past_the_request_arena_cap :: proc(t: ^testing.T) {
 	Case :: struct {
 		request_bytes: int,
 	}
-	// One request block: the cap refuses the table's large block. The
-	// default cap: the pool has no large slot for it.
 	for test in ([]Case{{REQUEST_BLOCK_BYTES}, {0}}) {
 		blocks: budget.Block_Pool
 		fixed := budget.block_pool_init_fixed(&blocks, region, REQUEST_BLOCK_BYTES, 4, nil)
@@ -3395,8 +2964,6 @@ h1_server_answers_503_past_the_request_arena_cap :: proc(t: ^testing.T) {
 		with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
 			send_all(client, "GET /a HTTP/1.1\r\nHost: a\r\n\r\n")
 			expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello")
-			// 140 field lines: a table of HTTP_MAX_HEADERS entries, 4 KiB,
-			// which with its block header passes one request block.
 			fields := strings.repeat("X-F: v\r\n", 140, context.temp_allocator)
 			long := strings.concatenate({"GET /b HTTP/1.1\r\nHost: a\r\n", fields, "\r\n"}, context.temp_allocator)
 			send_all(client, long)
@@ -3410,11 +2977,6 @@ h1_server_answers_503_past_the_request_arena_cap :: proc(t: ^testing.T) {
 	}
 }
 
-// A connection whose fixed request pool has fewer than its head block and
-// its arena's first block reads nothing and answers nothing (plan 148, 4.4:
-// backpressure, never a 503 once the head is read): it waits in the pool's
-// FIFO, woken by each block that comes back. One block wakes it and is not
-// enough: it waits on, in the same wait. The second serves the request.
 @(test)
 h1_server_waits_for_its_request_blocks :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -3458,7 +3020,6 @@ h1_server_waits_for_its_request_blocks :: proc(t: ^testing.T) {
 		first, count := budget.block_slots_thread(starving.region, REQUEST_BLOCK_BYTES)
 		testing.expect_value(t, count, 2)
 		second := first.next
-		// One block: woken, too few, waiting on; no head was read.
 		budget.block_overflow_give(&starving.overflow, first)
 		time.sleep(50 * time.Millisecond)
 		stats := h1_server_stats(&starving.f.conn)
@@ -3475,9 +3036,6 @@ h1_server_waits_for_its_request_blocks :: proc(t: ^testing.T) {
 	budget.block_pool_destroy(&starving.pool)
 }
 
-// The handler's request_allocator is the request's arena (plan 148, 4.5):
-// what it gives comes from the request pools and stays valid until the
-// request ends; past request_bytes it is refused (.Out_Of_Memory).
 Arena_Handler :: struct {
 	small_ok, large_refused: bool,
 	in_arena:                bool,
@@ -3510,9 +3068,6 @@ h1_request_allocator_is_the_requests_arena :: proc(t: ^testing.T) {
 	testing.expect(t, seen.large_refused, "past request_bytes refused")
 }
 
-// An allocator a handler kept from one request refuses in the next, and
-// free_all on the current one is refused, so neither reaches another
-// request's storage nor the head's (S2, S3).
 Arena_Stale :: struct {
 	kept:           mem.Allocator,
 	stale_refused:  bool,

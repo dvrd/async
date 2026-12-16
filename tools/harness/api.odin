@@ -5,69 +5,19 @@ import "core:os"
 import "core:slice"
 import "core:strings"
 
-// The public root API: every top-level declaration of src/*.odin that is not
-// @(private), which a consumer names through shared:async alone. Two checks
-// guard it in every test run:
-//
-// - root_names_valid: a public root declaration (a procedure signature, a
-//   struct field, a union variant, a constant's value) may use a capsule's
-//   type pkg.Name only when the root aliases it (X :: pkg.Name), so a consumer
-//   can name everything a root signature hands it. Fields whose name starts
-//   with _ are skipped: they are internal by convention. An alias's struct
-//   fields are not followed: they are reached by implicit selectors, so they
-//   need no root name. The variants of an aliased union are followed, nested
-//   unions included: a type switch must name each variant, so for
-//   X :: pkg.Name with a union Name, every variant of Name that a capsule
-//   declares needs a root alias too.
-// - api_snapshot_valid: the public names and what each freezes match the
-//   committed api/async.txt, so a change to the public API is a visible diff.
-//   Each line is tier, key, kind and detail, tab-separated: a procedure's full
-//   signature, a type's header and then one line per non-_ field, enum member,
-//   union variant or group member in source order, a constant's type (not its
-//   value), and for an alias to a capsule its target's declaration one level
-//   deep. Texts are normalised: whitespace outside literals collapses and
-//   trailing commas go. task api:update rewrites the file.
-// - api_stable_names_valid: api/stable-names.txt, the stable tier (the names
-//   v1 promises), is sorted and lists public root names only, and a stable
-//   line names no internal root name. A name it lists makes all its lines
-//   stable; "opaque Name" makes its header, alias and target lines stable and
-//   its fields, members, variants and procedures internal. Every other line is
-//   internal. The snapshot writes the stable lines first.
-//
-// A third check guards the error pattern, not the API:
-//
-// - zero_none_valid: an enum declared in src that is a variant of a union
-//   #shared_nil starts with None, because in such a union the zero value of a
-//   variant compares equal to nil, so a first member that is a failure would
-//   read as success. ZERO_EXCEPTIONS lists the enums that may start with
-//   another member, each with its reason.
-//
-// Only top-level declarations at column 0 count: a declaration inside a
-// top-level when block is not listed.
-
 API_SNAPSHOT :: "api/async.txt"
 API_SNAPSHOT_HEADER :: "# The public names of shared:async (src/*.odin): tier, key, kind, detail. api/stable-names.txt chooses the stable tier.\n# task test fails when it differs from the tree; task api:update rewrites it (never api/stable-names.txt).\n"
 API_STABLE_NAMES :: "api/stable-names.txt"
 
 Root_Declaration :: struct {
 	name, kind, file: string,
-	// The part a caller sees: a procedure's signature, a type's body or a
-	// constant's value. Empty for an alias.
 	visible:          string,
-	// visible with comments blanked and literals intact, for the snapshot.
 	code_text:        string,
-	// An alias's target as written, and the capsule path its package selects
-	// (empty when it is not a capsule of this library).
 	target, capsule:  string,
-	// The capsule paths that the declaration's file imports, by local name.
 	imports:          map[string]string,
 	private:          bool,
 }
 
-// Api_Line is one line of the snapshot with what its detail's names resolve
-// through: capsule is the capsule of an alias's target (empty for a line of
-// the root declaration itself) and imports are the capsule paths that the
-// line's source file imports.
 Api_Line :: struct {
 	key, kind, detail: string,
 	declaration:       string,
@@ -89,7 +39,6 @@ Root_Use :: struct {
 Root_API :: struct {
 	declarations: [dynamic]Root_Declaration,
 	uses:         [dynamic]Root_Use,
-	// Capsule path "." name -> the root alias that names it.
 	aliases:      map[string]string,
 }
 
@@ -97,8 +46,6 @@ api_ident_byte :: proc(c: u8) -> bool {
 	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
 }
 
-// api_clean blanks comments, and string and rune literals when blank_strings
-// is set, keeping every newline so offsets and lines stay aligned.
 api_clean :: proc(source: string, blank_strings: bool) -> string {
 	out := transmute([]u8)strings.clone(source)
 	n := len(out)
@@ -169,9 +116,6 @@ api_clean :: proc(source: string, blank_strings: bool) -> string {
 	return string(out)
 }
 
-// api_extent returns where the visible part of a declaration that starts at
-// from ends, and where the whole declaration ends: after a procedure's body,
-// after a type's closing brace, or at the first newline outside brackets.
 api_extent :: proc(text: string, from: int, procedure: bool) -> (visible, end: int) {
 	round, square, curly := 0, 0, 0
 
@@ -221,12 +165,10 @@ api_extent :: proc(text: string, from: int, procedure: bool) -> (visible, end: i
 	return len(text), len(text)
 }
 
-// api_word reports whether text starts with word as a whole identifier.
 api_word :: proc(text, word: string) -> bool {
 	return strings.has_prefix(text, word) && (len(text) == len(word) || !api_ident_byte(text[len(word)]))
 }
 
-// api_kind classifies a declaration by the text after its :: or :.
 api_kind :: proc(value: string, variable: bool) -> (kind: string, procedure: bool) {
 	if variable {
 		return "var", false
@@ -294,7 +236,6 @@ api_identifier :: proc(text: string) -> bool {
 	return true
 }
 
-// api_qualified splits an alias target pkg.Name.
 api_qualified :: proc(text: string) -> (pkg, name: string, ok: bool) {
 	dot := strings.index_byte(text, '.')
 
@@ -305,8 +246,6 @@ api_qualified :: proc(text: string) -> (pkg, name: string, ok: bool) {
 	return text[:dot], text[dot + 1:], true
 }
 
-// api_capsule_path returns the capsule an import selects, or false for core:,
-// base:, vendor: and other libraries.
 api_capsule_path :: proc(path: string) -> (string, bool) {
 	prefix :: "shared:" + LIBRARY + "/"
 
@@ -317,8 +256,6 @@ api_capsule_path :: proc(path: string) -> (string, bool) {
 	return path, !strings.contains_rune(path, ':')
 }
 
-// api_internal_field reports a line that declares a field or parameter whose
-// name starts with _.
 api_internal_field :: proc(line: string) -> bool {
 	rest := strings.trim_left(line, " \t")
 
@@ -337,8 +274,6 @@ api_internal_field :: proc(line: string) -> bool {
 	return strings.has_prefix(rest, ":") || strings.has_prefix(rest, ",")
 }
 
-// api_read_directory lists directory in name order. A name that several
-// platform files define resolves to the same file on every file system.
 api_read_directory :: proc(directory: string) -> ([]os.File_Info, os.Error) {
 	files, error := os.read_directory_by_path(directory, -1, context.allocator)
 	slice.sort_by(files, proc(a, b: os.File_Info) -> bool { return a.name < b.name })
@@ -346,7 +281,6 @@ api_read_directory :: proc(directory: string) -> ([]os.File_Info, os.Error) {
 	return files, error
 }
 
-// root_api_parse reads the top-level declarations of the root package.
 root_api_parse :: proc(root: string) -> Root_API {
 	api: Root_API
 	source := join(root, "src")
@@ -530,8 +464,6 @@ root_api_parse_file :: proc(api: ^Root_API, name, source: string) {
 	}
 }
 
-// root_names_valid fails when a public root declaration uses a capsule type
-// that the root does not alias.
 root_names_valid :: proc(root: string) -> bool {
 	api := root_api_parse(root)
 	missing: map[string][dynamic]string
@@ -579,8 +511,6 @@ root_names_valid :: proc(root: string) -> bool {
 	return len(keys) == 0 && variants_ok && signatures_ok
 }
 
-// api_declaration returns the text after `name ::` of a capsule's top-level
-// declaration, up to the end of that source.
 api_declaration :: proc(sources: []string, name: string) -> (rest: string, ok: bool) {
 	needle := strings.concatenate({"\n", name, " ::"}, context.temp_allocator)
 
@@ -593,9 +523,6 @@ api_declaration :: proc(sources: []string, name: string) -> (rest: string, ok: b
 	return
 }
 
-// api_type_named reports whether a capsule names the type key (capsule.Name)
-// through the root: the root aliases it, or it is a capsule alias of a type
-// that the root names.
 api_type_named :: proc(root: string, api: ^Root_API, key: string) -> bool {
 	current := key
 
@@ -631,9 +558,6 @@ api_type_named :: proc(root: string, api: ^Root_API, key: string) -> bool {
 	return false
 }
 
-// root_alias_signatures_named fails for each capsule type that the signature
-// of a procedure the root aliases (accept :: rt.accept) uses without a root
-// name: the alias hands a consumer that signature as a root signature does.
 root_alias_signatures_named :: proc(root: string, api: ^Root_API) -> bool {
 	missing: [dynamic]string
 	keys: [dynamic]string
@@ -728,8 +652,6 @@ root_alias_signatures_named :: proc(root: string, api: ^Root_API) -> bool {
 	return len(missing) == 0
 }
 
-// api_capsule_source returns the comment- and string-free source of every
-// non-test file of a capsule, and the capsule paths its imports select.
 api_capsule_source :: proc(root, capsule: string) -> (sources: [dynamic]string, imports: map[string]string) {
 	directory := join(join(root, "src"), capsule)
 	files, error := api_read_directory(directory)
@@ -780,7 +702,6 @@ api_capsule_source :: proc(root, capsule: string) -> (sources: [dynamic]string, 
 	return
 }
 
-// api_declared reports whether a capsule's sources declare name at column 0.
 api_declared :: proc(sources: []string, name: string) -> bool {
 	needle := strings.concatenate({"\n", name, " ::"})
 
@@ -793,7 +714,6 @@ api_declared :: proc(sources: []string, name: string) -> bool {
 	return false
 }
 
-// api_union_body returns the text between the braces of the union name.
 api_union_body :: proc(sources: []string, name: string) -> (body: string, ok: bool) {
 	needle := strings.concatenate({"\n", name, " :: union"})
 
@@ -828,13 +748,10 @@ api_union_body :: proc(sources: []string, name: string) -> (body: string, ok: bo
 	return
 }
 
-// api_short drops the directories of a capsule path: tls/api.Error -> api.Error.
 api_short :: proc(key: string) -> string {
 	return key[strings.last_index_byte(key, '/') + 1:]
 }
 
-// root_union_variants_named fails for each variant of a union that the root
-// aliases and that has no root alias itself, following nested unions.
 root_union_variants_named :: proc(root: string, api: ^Root_API) -> bool {
 	missing: [dynamic]string
 	keys: [dynamic]string
@@ -941,9 +858,6 @@ root_union_variants_named :: proc(root: string, api: ^Root_API) -> bool {
 	return len(missing) == 0
 }
 
-
-// api_literal_end returns the index just past the string, raw string or rune
-// literal that starts at text[from].
 api_literal_end :: proc(text: string, from: int) -> int {
 	quote := text[from]
 	i := from + 1
@@ -959,9 +873,6 @@ api_literal_end :: proc(text: string, from: int) -> int {
 	return min(i + 1, len(text))
 }
 
-// api_normalize collapses the whitespace of a declaration's text outside its
-// literals, drops it inside brackets and before commas, and drops trailing
-// commas, so a layout change is not an API change.
 api_normalize :: proc(text: string) -> string {
 	builder := strings.builder_make()
 	space := false
@@ -1005,8 +916,6 @@ api_normalize :: proc(text: string) -> string {
 	return strings.to_string(builder)
 }
 
-// api_depth_index returns the first c in text outside brackets and literals,
-// or -1.
 api_depth_index :: proc(text: string, c: u8) -> int {
 	bare := api_clean(text, true)
 	depth := 0
@@ -1031,8 +940,6 @@ api_depth_index :: proc(text: string, c: u8) -> int {
 	return -1
 }
 
-// api_body splits a type's text at its first { outside brackets: the header
-// before it and the body between it and its matching }.
 api_body :: proc(text: string) -> (head, body: string) {
 	bare := api_clean(text, true)
 	depth := 0
@@ -1058,8 +965,6 @@ api_body :: proc(text: string) -> (head, body: string) {
 	return text, ""
 }
 
-// api_items splits a body at the commas and newlines outside brackets and
-// literals, and normalises each non-empty item.
 api_items :: proc(body: string) -> []string {
 	bare := api_clean(body, true)
 	items: [dynamic]string
@@ -1094,8 +999,6 @@ api_items :: proc(body: string) -> []string {
 	return items[:]
 }
 
-// api_name_end returns where the name (an identifier, or up to most_dots + 1
-// identifiers joined by dots) that starts at text[from] ends, and its dots.
 api_name_end :: proc(text: string, from, most_dots: int) -> (end, dots: int) {
 	end = from
 
@@ -1117,8 +1020,6 @@ api_name_end :: proc(text: string, from, most_dots: int) -> (end, dots: int) {
 
 API_CONST_BUILTINS :: [?]string{"size_of", "align_of", "offset_of", "len", "cap", "min", "max", "abs"}
 
-// api_const_type returns the type a constant's value gives it, without its
-// value, so tuning a default is not an API change.
 api_const_type :: proc(value: string) -> string {
 	v := api_normalize(value)
 	bare := api_clean(v, true)
@@ -1193,7 +1094,6 @@ api_const_type :: proc(value: string) -> string {
 	return "untyped float" if float else "untyped integer"
 }
 
-// api_close returns the index of the bracket that closes the one at text[open].
 api_close :: proc(text: string, open: int) -> int {
 	depth := 0
 
@@ -1220,9 +1120,6 @@ api_line :: proc(origin: Api_Line, key, kind, detail: string) -> Api_Line {
 	return line
 }
 
-// api_render_value appends the lines of a declaration's value: its header,
-// then its members in source order. A line from a capsule (an alias's target)
-// writes its header as a target line.
 api_render_value :: proc(lines: ^[dynamic]Api_Line, origin: Api_Line, key, kind, text: string) {
 	target := origin.capsule != ""
 	header := "target" if target else kind
@@ -1300,8 +1197,6 @@ api_render_value :: proc(lines: ^[dynamic]Api_Line, origin: Api_Line, key, kind,
 	}
 }
 
-// api_target_declaration is api_declaration that also finds a declaration
-// whose :: is aligned with more spaces or tabs (NAME    :: 1024).
 api_target_declaration :: proc(sources: []string, name: string) -> (rest: string, ok: bool) {
 	needle := strings.concatenate({"\n", name}, context.temp_allocator)
 
@@ -1326,9 +1221,6 @@ api_target_declaration :: proc(sources: []string, name: string) -> (rest: string
 	return
 }
 
-// api_render returns the snapshot lines of one public root declaration in
-// order: its header and members, or for an alias the alias line and, when it
-// names a capsule declaration, that declaration as its target.
 api_render :: proc(root: string, declaration: Root_Declaration) -> []Api_Line {
 	lines: [dynamic]Api_Line
 	name := declaration.name
@@ -1377,8 +1269,6 @@ api_render :: proc(root: string, declaration: Root_Declaration) -> []Api_Line {
 	return lines[:]
 }
 
-// api_stable_names_parse reads the stable tier's list: one "Name" or
-// "opaque Name" per line, sorted by name and unique; # starts a comment line.
 api_stable_names_parse :: proc(text: string) -> (entries: [dynamic]Stable_Name, problems: [dynamic]string) {
 	remaining := text
 	number := 0
@@ -1419,8 +1309,6 @@ api_stable_names_parse :: proc(text: string) -> (entries: [dynamic]Stable_Name, 
 	return
 }
 
-// api_stable_names_read parses the committed list; a missing file is an
-// empty list and a problem.
 api_stable_names_read :: proc(root: string) -> (entries: [dynamic]Stable_Name, problems: [dynamic]string) {
 	data, error := os.read_entire_file(join(root, API_STABLE_NAMES), context.allocator)
 
@@ -1432,9 +1320,6 @@ api_stable_names_read :: proc(root: string) -> (entries: [dynamic]Stable_Name, p
 	return api_stable_names_parse(string(data))
 }
 
-// api_snapshot_lines renders the public root declarations sorted by name, each
-// followed by its members in source order, marks each line's tier and puts
-// the stable lines first.
 api_snapshot_lines :: proc(root: string, api: ^Root_API, entries: []Stable_Name) -> []Api_Line {
 	public: [dynamic]Root_Declaration
 	listed: map[string]bool
@@ -1480,8 +1365,6 @@ api_line_text :: proc(line: Api_Line) -> string {
 	return fmt.aprintf("%s\t%s\t%s\t%s", "stable" if line.stable else "internal", line.key, line.kind, line.detail)
 }
 
-// api_snapshot renders the snapshot file: its header, the stable lines, then
-// the internal lines.
 api_snapshot :: proc(root: string) -> string {
 	api := root_api_parse(root)
 	entries, _ := api_stable_names_read(root)
@@ -1496,9 +1379,6 @@ api_snapshot :: proc(root: string) -> string {
 	return strings.to_string(builder)
 }
 
-// api_declared_name reports whether the identifier at text[start:end] names a
-// parameter or field: it is followed by :, or it starts a list of names
-// (read, write: bool) that ends in :.
 api_declared_name :: proc(text: string, start, end: int) -> bool {
 	before := start - 1
 
@@ -1540,11 +1420,6 @@ api_declared_name :: proc(text: string, start, end: int) -> bool {
 	}
 }
 
-// api_line_references returns the root names a line's detail names: a bare
-// name resolves to a public root name (on a root line) or to the root alias of
-// the capsule's own name (on a target line), and pkg.Name to the root alias of
-// the capsule that pkg imports. A parameter or field name names nothing.
-// unaliased lists the capsule names (path.Name) that the root does not alias.
 api_line_references :: proc(
 	line: Api_Line,
 	public: map[string]bool,
@@ -1605,10 +1480,6 @@ Capsule_Source :: struct {
 	imports: map[string]string,
 }
 
-// api_capsule_type_name follows a capsule name (path.Name) through the
-// capsule's own aliases (Same :: Base, X :: pkg.Y) to the root alias that
-// names it. is_type is false when the name is no type of this library (a
-// procedure, a constant, a parameter or a type of core:).
 api_capsule_type_name :: proc(
 	root: string,
 	aliases: map[string]string,
@@ -1668,9 +1539,6 @@ api_capsule_type_name :: proc(
 	return "", false
 }
 
-// api_stable_names_problems checks the list against the tree: it parses, it
-// names public root declarations only, and a stable line names no internal
-// root name and no capsule type that has no root name.
 api_stable_names_problems :: proc(root: string) -> []string {
 	entries, problems := api_stable_names_read(root)
 	api := root_api_parse(root)
@@ -1764,7 +1632,6 @@ api_stable_names_valid :: proc(root: string) -> bool {
 	return len(problems) == 0
 }
 
-// api_line_tier returns the tier of a snapshot line, or "" for a comment.
 api_line_tier :: proc(line: string) -> string {
 	switch {
 	case strings.has_prefix(line, "#"):
@@ -1788,8 +1655,6 @@ api_tier_lines :: proc(lines: []string, tier: string) -> []string {
 	return kept[:]
 }
 
-// api_snapshot_report compares the tree with the committed snapshot and
-// lists the lines that differ, per tier; it is empty when they match.
 api_snapshot_report :: proc(root: string) -> []string {
 	report: [dynamic]string
 	current := api_snapshot(root)
@@ -1864,8 +1729,6 @@ api_snapshot_report :: proc(root: string) -> []string {
 	return report[:]
 }
 
-// api_snapshot_valid compares the tree with the committed snapshot and prints
-// the lines that differ, per tier.
 api_snapshot_valid :: proc(root: string) -> bool {
 	report := api_snapshot_report(root)
 
@@ -1876,7 +1739,6 @@ api_snapshot_valid :: proc(root: string) -> bool {
 	return len(report) == 0
 }
 
-// api_update_main rewrites the snapshot from the tree.
 api_update_main :: proc() {
 	root := option("--root", ROOT)
 	path := join(root, API_SNAPSHOT)
@@ -1886,8 +1748,6 @@ api_update_main :: proc() {
 	fmt.printfln("Wrote %s", path)
 }
 
-// A variant of a union #shared_nil that may start with another member than
-// None, with the reason.
 Zero_Exception :: struct {
 	path, name, reason: string,
 }
@@ -1900,8 +1760,6 @@ Zero_File :: struct {
 	path, code: string,
 }
 
-// zero_files lists the sources of src (tests excluded) under relative,
-// grouped by their directory relative to src ("" for the root package).
 zero_files :: proc(root, relative: string, groups: ^map[string][dynamic]Zero_File) {
 	directory := join(join(root, "src"), relative)
 	files, error := api_read_directory(directory)
@@ -1934,8 +1792,6 @@ zero_files :: proc(root, relative: string, groups: ^map[string][dynamic]Zero_Fil
 	}
 }
 
-// zero_imports maps the names a file gives its imports to the directories of
-// src they select; an import of anything else is left out.
 zero_imports :: proc(code, relative: string) -> (imports: map[string]string) {
 	remaining := code
 
@@ -1965,8 +1821,6 @@ zero_imports :: proc(code, relative: string) -> (imports: map[string]string) {
 	return
 }
 
-// zero_first_member returns the first member of the enum name that the
-// sources declare at column 0.
 zero_first_member :: proc(files: []Zero_File, name: string) -> (path, first: string, ok: bool) {
 	needle := strings.concatenate({"\n", name, " :: enum"})
 
@@ -2003,9 +1857,6 @@ zero_first_member :: proc(files: []Zero_File, name: string) -> (path, first: str
 	return
 }
 
-// zero_none_report names each enum that is a variant of a union #shared_nil
-// declared in src and whose first member is not None: a value of its zero
-// member compares equal to nil, so it would read as no error.
 zero_none_report :: proc(root: string) -> []string {
 	groups: map[string][dynamic]Zero_File
 	zero_files(root, "", &groups)
@@ -2088,7 +1939,6 @@ zero_none_report :: proc(root: string) -> []string {
 	return report[:]
 }
 
-// zero_none_valid prints the enums zero_none_report names.
 zero_none_valid :: proc(root: string) -> bool {
 	report := zero_none_report(root)
 

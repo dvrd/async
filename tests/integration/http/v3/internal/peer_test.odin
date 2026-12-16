@@ -8,12 +8,6 @@ import "core:sync"
 import "core:testing"
 import "core:encoding/hex"
 
-// libnghttp3 is the peer. These bytes are either that library's output or
-// RFC 9204 appendix B literals. This package does not encode them first.
-
-// temp_path names a file in the run's own temporary directory. The harness
-// gives every run its own TMPDIR, so concurrent runs and worktrees never share
-// a file. The path lives in the temporary allocator.
 temp_path :: proc(name: string) -> string {
 	tmp := os.get_env("TMPDIR", context.temp_allocator)
 
@@ -65,8 +59,6 @@ hex_text :: proc(dst: []u8, src: []u8) -> string {
 	return string(dst[:len(src) * 2])
 }
 
-// The peer is one binary at one path: tests run concurrently, so one of them
-// builds it while the others wait, and none execs it while it is written.
 peer_once: sync.Once
 peer_built: bool
 
@@ -370,7 +362,6 @@ h3_nghttp3_peer :: proc(t: ^testing.T) {
 	}
 	expect_same_fields(t, peer[:peer_count], request[:])
 
-	// RFC 9204 appendix B.1 and B.2. Literals, not output from headers_encode.
 	b1 := [?]Field{{":path", "/index.html", false}}
 	b1_ours, b1_count, b1_ok := decode_peer_block(
 		t,

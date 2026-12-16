@@ -1,12 +1,5 @@
 package http3
 
-// The UDP receive buffer of the listener (Live_Config.receive_buffer_bytes),
-// a client (Client_Request) and a pool's lanes (Pool_Config): what each asks
-// for, what the system grants, and the values refused. The system
-// caps the request (net.core.rmem_max on Linux, which also reports double
-// what it grants), so each listener is compared with a plain socket that asked
-// for the same size, never with the size itself.
-
 import "core:log"
 import "core:net"
 @(require) import "core:sys/linux"
@@ -16,7 +9,6 @@ import "core:time"
 import "shared:async/quic"
 import "shared:async/tls"
 
-// The receive buffer the system gives socket, as getsockopt reports it.
 receive_buffer_of :: proc(socket: net.UDP_Socket) -> (int, bool) {
 	value: i32
 	when ODIN_OS == .Linux {
@@ -36,8 +28,6 @@ receive_buffer_of :: proc(socket: net.UDP_Socket) -> (int, bool) {
 	return int(value), true
 }
 
-// The receive buffer of a fresh UDP socket that asked for wanted (zero: asked
-// for nothing).
 receive_buffer_granted :: proc(t: ^testing.T, wanted: int) -> int {
 	socket, error := net.make_unbound_udp_socket(.IP4)
 	if !testing.expectf(t, error == nil, "a UDP socket: %v", error) {
@@ -53,7 +43,6 @@ receive_buffer_granted :: proc(t: ^testing.T, wanted: int) -> int {
 	return size
 }
 
-// The receive buffer of a listener with receive_buffer_bytes set to wanted.
 receive_buffer_of_listener :: proc(t: ^testing.T, store: ^tls.Certificate, wanted: int) -> int {
 	l: Server
 	l.config = listener_config_default()
@@ -81,8 +70,6 @@ listener_asks_for_its_receive_buffer :: proc(t: ^testing.T) {
 	system := receive_buffer_granted(t, 0)
 	granted := receive_buffer_granted(t, LISTENER_RECEIVE_BUFFER)
 
-	// Zero asks for LISTENER_RECEIVE_BUFFER: at least the system's default,
-	// and more where the system grants it.
 	by_default := receive_buffer_of_listener(t, store, 0)
 	log.infof("receive buffers: the system's %d, a socket that asks for %d gets %d, the default listener %d", system, LISTENER_RECEIVE_BUFFER, granted, by_default)
 	testing.expectf(t, by_default == granted, "the default listener has %d bytes; a socket that asks for %d gets %d", by_default, LISTENER_RECEIVE_BUFFER, granted)
@@ -91,19 +78,11 @@ listener_asks_for_its_receive_buffer :: proc(t: ^testing.T) {
 		testing.expectf(t, by_default > system, "the system grants %d over its %d, the listener has %d", granted, system, by_default)
 	}
 
-	// An explicit size is asked for as it is.
 	testing.expect_value(t, receive_buffer_of_listener(t, store, 1 << 20), receive_buffer_granted(t, 1 << 20))
 
-	// LISTENER_RECEIVE_BUFFER_OFF leaves the system's default.
 	testing.expect_value(t, receive_buffer_of_listener(t, store, LISTENER_RECEIVE_BUFFER_OFF), system)
 }
 
-// The listener reads back the receive buffer the system gave it. No system
-// grants an unprivileged socket 1 GiB (Linux caps it at net.core.rmem_max,
-// macOS caps or refuses it past kern.ipc.maxsockbuf), so that listener records less
-// than it asked for, where a host can see it (h3_server_stats). Before, the
-// shortfall passed in silence: at 25,000 connections a VM capped at 212,992
-// octets dropped 95,196 datagrams on a listener that had asked for 4 MiB.
 @(test)
 listener_reports_the_receive_buffer_it_was_granted :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -143,8 +122,6 @@ listener_reports_the_receive_buffer_it_was_granted :: proc(t: ^testing.T) {
 		return size
 	}
 
-	// A size every system grants is recorded as it was asked: Linux reports
-	// it doubled through getsockopt, and the listener halves that.
 	asked_small, small, reported := listen(t, store, 64 * 1024)
 	testing.expect_value(t, asked_small, 64 * 1024)
 	testing.expect_value(t, small, 64 * 1024)
@@ -158,7 +135,6 @@ listener_reports_the_receive_buffer_it_was_granted :: proc(t: ^testing.T) {
 	testing.expect_value(t, asked, LISTENER_RECEIVE_BUFFER_MAX)
 	testing.expectf(t, huge > 0 && huge < asked, "a listener that asked for 1 GiB records %d", huge)
 
-	// What it records is what a plain socket that asked the same was given.
 	asked_default, by_default, _ := listen(t, store, 0)
 	testing.expect_value(t, asked_default, LISTENER_RECEIVE_BUFFER)
 	testing.expect_value(t, by_default, plain(t, LISTENER_RECEIVE_BUFFER))
@@ -193,8 +169,6 @@ listener_refuses_an_invalid_receive_buffer :: proc(t: ^testing.T) {
 	}
 }
 
-// The client's socket (Client_Request.receive_buffer_bytes): client_start_open
-// makes it and sends the first flight, which needs no server on the port.
 receive_buffer_of_client :: proc(t: ^testing.T, wanted: int) -> int {
 	c := new(Client)
 	defer free(c)
@@ -216,9 +190,6 @@ receive_buffer_of_client :: proc(t: ^testing.T, wanted: int) -> int {
 	return size
 }
 
-// A non-blocking pool's lane (Pool_Config.receive_buffer_bytes, which
-// replaces the request's): pool_exchange_begin opens it and sends the first
-// flight.
 receive_buffer_of_lane :: proc(t: ^testing.T, wanted: int) -> int {
 	pool := new(Pool)
 	defer free(pool)
@@ -230,7 +201,6 @@ receive_buffer_of_lane :: proc(t: ^testing.T, wanted: int) -> int {
 		method               = "GET",
 		target               = "/",
 		authority            = "synthetic.invalid",
-		// The pool's setting wins over the request's.
 		receive_buffer_bytes = RECEIVE_BUFFER_OFF if wanted != RECEIVE_BUFFER_OFF else 0,
 	}
 	x: Pool_Exchange
@@ -255,8 +225,6 @@ client_asks_for_its_receive_buffer :: proc(t: ^testing.T) {
 	testing.expect_value(t, RECEIVE_BUFFER_MAX, LISTENER_RECEIVE_BUFFER_MAX)
 	testing.expect_value(t, RECEIVE_BUFFER_OFF, LISTENER_RECEIVE_BUFFER_OFF)
 
-	// Zero asks for RECEIVE_BUFFER, an explicit size as it is, and
-	// RECEIVE_BUFFER_OFF leaves the system's default.
 	by_default := receive_buffer_of_client(t, 0)
 	log.infof("receive buffers: the system's %d, a socket that asks for %d gets %d, the default client %d", system, RECEIVE_BUFFER, granted, by_default)
 	testing.expectf(t, by_default == granted, "the default client has %d bytes; a socket that asks for %d gets %d", by_default, RECEIVE_BUFFER, granted)
@@ -264,7 +232,6 @@ client_asks_for_its_receive_buffer :: proc(t: ^testing.T) {
 	testing.expect_value(t, receive_buffer_of_client(t, 1 << 20), explicit)
 	testing.expect_value(t, receive_buffer_of_client(t, RECEIVE_BUFFER_OFF), system)
 
-	// A pool's lane asks for the pool's setting.
 	testing.expect_value(t, receive_buffer_of_lane(t, 0), granted)
 	testing.expect_value(t, receive_buffer_of_lane(t, 1 << 20), explicit)
 	testing.expect_value(t, receive_buffer_of_lane(t, RECEIVE_BUFFER_OFF), system)
@@ -292,7 +259,6 @@ client_refuses_an_invalid_receive_buffer :: proc(t: ^testing.T) {
 		request.receive_buffer_bytes = invalid
 		testing.expectf(t, !client_request_valid(request), "receive_buffer_bytes %d is refused", invalid)
 		testing.expectf(t, pool_init(pool, {receive_buffer_bytes = invalid}) == .Invalid_Request, "pool_init refuses receive_buffer_bytes %d", invalid)
-		// A pool used without pool_init is refused at admission.
 		pool^ = {}
 		pool.config.receive_buffer_bytes = invalid
 		request.receive_buffer_bytes = 0

@@ -6,15 +6,9 @@ import "core:sync"
 import "core:testing"
 import "core:time"
 
-// The dial deadline of the stalled-client tests below, and how far past it
-// the client's task is held before it looks at its handshake. The deadline
-// leaves the dial and the ClientHello time on a loaded host: the test is
-// about what the task finds once it passed, not about how soon it comes.
 DIAL_STALL_DEADLINE :: 5 * time.Second
 DIAL_STALL_PAST :: 300 * time.Millisecond
 
-// A TLS server for the dial: it completes its handshake and keeps the
-// Stream open until the client ends it.
 Dial_Stall_Server :: struct {
 	task:     rt.Task,
 	socket:   Socket,
@@ -91,9 +85,6 @@ dial_stall_server_resume :: proc(data: rawptr) -> Resume_Result {
 	}
 }
 
-// The dialing side. Its task is held past the dial deadline as soon as its
-// ClientHello went out: the server's flight (flight) arrives in its socket
-// meanwhile, a silent server sends nothing.
 Dial_Stall_Client :: struct {
 	task:     rt.Task,
 	stream:   Stream,
@@ -102,7 +93,6 @@ Dial_Stall_Client :: struct {
 	flight:   bool,
 	begun:    time.Tick,
 	stalled:  bool,
-	// The server's flight was readable when the stalled task looked.
 	queued:   bool,
 	step:     enum {
 		Begin,
@@ -137,9 +127,6 @@ dial_stall_client_resume :: proc(data: rawptr) -> Resume_Result {
 					if past > 0 {
 						time.sleep(past)
 					}
-					// The server's flight is in the socket before the task
-					// looks (its own task may be late too); nothing drives
-					// this Stream meanwhile, so the probe sees it.
 					for s.flight && time.tick_since(s.begun) < DIAL_STALL_DEADLINE + 20 * time.Second {
 						if probe, _ := connection_probe_stream(&b.transport); probe == .Data {
 							s.queued = true
@@ -247,7 +234,6 @@ dial_stall_run :: proc(t: ^testing.T, flight: bool) -> (client: ^Dial_Stall_Clie
 		testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 20 * time.Second), "the server finished")
 		free(server)
 	} else {
-		// The silent server: it read the ClientHello and said nothing.
 		net.close(accepted)
 	}
 	cert_pool_destroy(&client.roots)
@@ -257,9 +243,6 @@ dial_stall_run :: proc(t: ^testing.T, flight: bool) -> (client: ^Dial_Stall_Clie
 	return
 }
 
-// The client never charges the server for its own scheduling: its task is
-// held past the dial deadline while the server's flight already sits in its
-// socket, and the handshake completes from that input when the task looks.
 @(test)
 dial_tls_handshake_takes_queued_input_before_its_deadline :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -269,7 +252,6 @@ dial_tls_handshake_takes_queued_input_before_its_deadline :: proc(t: ^testing.T)
 	testing.expectf(t, client.done && client.error == nil, "the handshake completed from the queued flight: %v", client.error)
 }
 
-// A server that says nothing still fails the dial at its deadline.
 @(test)
 dial_tls_handshake_times_out_against_a_silent_server :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)

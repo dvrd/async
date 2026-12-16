@@ -12,8 +12,6 @@ import "http"
 import v1 "http/v1"
 import "owned"
 
-// max_requests counts the requests one connection serves; zero, the
-// default, puts no limit on them.
 @(test)
 h1_server_more_requests_follows_max_requests :: proc(t: ^testing.T) {
 	testing.expect(t, h1_server_more_requests(0, 1_000_000), "no limit")
@@ -38,20 +36,17 @@ h1_server_config_defaults_and_bounds :: proc(t: ^testing.T) {
 	_, small := h1_server_config({request_bytes = REQUEST_BLOCK_BYTES - 1})
 	testing.expect(t, !small, "a request cap below one block")
 
-	// Configurable up to 64 KiB and 256 fields for sites with large heads.
 	large, large_ok := h1_server_config({max_head_bytes = http.MAX_RECEIVED_HEADER_SIZE, max_headers = http.MAX_RECEIVED_HEADERS, max_header_value_bytes = 4096})
 	testing.expect(t, large_ok && large.max_head_bytes == 64 * 1024 && large.max_headers == 256)
 
 	inherited, _ := h1_server_config({head_timeout = 2 * time.Second})
 	testing.expect_value(t, inherited.idle_timeout, 2 * time.Second)
 
-	// The minimum-rate rule: zero is the default, a negative rate is off.
 	testing.expect_value(t, resolved.min_transfer_rate, H1_DEFAULT_MIN_TRANSFER_RATE)
 	off, off_ok := h1_server_config({min_transfer_rate = -1})
 	testing.expect(t, off_ok, "a negative min_transfer_rate is accepted")
 	testing.expect_value(t, off.min_transfer_rate, -1)
 
-	// The drain bound: zero is the default, H1_DRAIN_OFF is off.
 	testing.expect_value(t, resolved.max_drain_bytes, i64(H1_DEFAULT_MAX_DRAIN_BYTES))
 	drain_off, drain_off_ok := h1_server_config({max_drain_bytes = H1_DRAIN_OFF})
 	testing.expect(t, drain_off_ok, "H1_DRAIN_OFF is accepted")
@@ -80,8 +75,6 @@ h1_server_request_helpers :: proc(t: ^testing.T) {
 	Target :: struct {
 		raw, path: string,
 	}
-	// An absolute-form target gives its path and query in origin-form (RFC
-	// 9112 section 3.2.2), "/" when it has no path, as :path does.
 	for sample in ([]Target {
 			{"GET /a?b=c HTTP/1.1\r\nHost: x\r\n\r\n", "/a?b=c"},
 			{"\r\nGET http://h/p HTTP/1.1\r\n\r\n", "/p"},
@@ -98,8 +91,6 @@ h1_server_request_helpers :: proc(t: ^testing.T) {
 	}
 	free_all(context.temp_allocator)
 
-	// Empty lines before a request line, and the CR of one more, start no
-	// head (RFC 9112 section 2.2).
 	for raw in ([]string{"", "\r", "\r\n", "\r\n\r\n", "\r\n\r"}) {
 		testing.expectf(t, h1_head_not_started(raw), "%q started a head", raw)
 	}
@@ -116,15 +107,12 @@ h1_server_request_helpers :: proc(t: ^testing.T) {
 		{"HTTP/1.0", nil, true},
 		{"HTTP/1.1", {{"Connection", "keep-alive"}}, false},
 		{"HTTP/1.1", {{"connection", "Keep-Alive, Close"}}, true},
-		// Empty members are ignored (RFC 9110 section 5.6.1); a member that is
-		// not a token closes.
 		{"HTTP/1.1", {{"Connection", ""}}, false},
 		{"HTTP/1.1", {{"Connection", "upgrade,"}}, false},
 		{"HTTP/1.1", {{"Connection", " , ,upgrade, ,"}}, false},
 		{"HTTP/1.1", {{"Connection", "a b"}}, true},
 		{"HTTP/1.1", {{"Connection", "jndi{ldap127"}}, true},
 		{"HTTP/1.1", {{"Connection", ",close,"}}, true},
-		// HTTP/1.0 persists only when it asks to (RFC 9112 Appendix C.2.2).
 		{"HTTP/1.0", {{"Connection", "keep-alive"}}, false},
 		{"HTTP/1.0", {{"connection", "Upgrade, Keep-Alive"}}, false},
 		{"HTTP/1.0", {{"Connection", "keep-alive, close"}}, true},
@@ -144,14 +132,9 @@ h1_server_request_helpers :: proc(t: ^testing.T) {
 	testing.expect_value(t, h1_request_upgrade("HTTP/1.1", offered), "websocket")
 	testing.expect_value(t, h1_request_upgrade("HTTP/1.1", {{"Upgrade", "websocket"}}), "")
 	testing.expect_value(t, h1_request_upgrade("HTTP/1.1", {{"Connection", "upgrade"}}), "")
-	// RFC 9110 section 7.8: an HTTP/1.0 request's Upgrade field is ignored.
 	testing.expect_value(t, h1_request_upgrade("HTTP/1.0", offered), "")
 }
 
-// Which unread request bodies the connection drains after the response
-// (max_drain_bytes): a declared remainder within the bound, any chunked body
-// (its end is checked as it is read), never with draining off, after a body
-// failure, or while the client waits for a 100 Continue it was not sent.
 @(test)
 h1_drain_allowed_follows_the_bound_and_the_client :: proc(t: ^testing.T) {
 	c: H1_Server
@@ -177,9 +160,6 @@ h1_drain_allowed_follows_the_bound_and_the_client :: proc(t: ^testing.T) {
 	testing.expect(t, !h1_drain_allowed(&c), "draining off")
 }
 
-// The HTTP/1.1 transfer over its rate account (http.Rate_Account): what is
-// left after 10 GB at 1 MiB a second is the stall window, never negative, and
-// octets counted in floating point never overflow it.
 @(test)
 h1_transfer_neither_overflows_nor_banks_more_than_a_grace :: proc(t: ^testing.T) {
 	grace := time.Second
@@ -192,10 +172,6 @@ h1_transfer_neither_overflows_nor_banks_more_than_a_grace :: proc(t: ^testing.T)
 	testing.expect(t, !h1_transfer_expired(&transfer, rate), "a transfer past 9.2e9 octets is not expired")
 }
 
-// A write that waits for the server's own TLS records (plan 148, 4.4) is not
-// the peer's: however long it lasts, the write's stall window is not
-// charged. Once the Stream waits on the peer again, the window runs out as
-// before. The runtime's clock moves only when the test moves it.
 @(test)
 h1_transfer_never_charges_a_wait_for_records :: proc(t: ^testing.T) {
 	r: Runtime
@@ -229,9 +205,6 @@ h1_transfer_never_charges_a_wait_for_records :: proc(t: ^testing.T) {
 	testing.expect_value(t, ticks, 3)
 }
 
-// h1_server_stats is safe from another thread: it reads the counters the
-// task adds to atomically, and h1_server_destroy waits for a read in progress
-// before it zeroes them. After the destroy it returns zero.
 @(test)
 h1_server_stats_from_another_thread :: proc(t: ^testing.T) {
 	Probe :: struct {
@@ -244,7 +217,6 @@ h1_server_stats_from_another_thread :: proc(t: ^testing.T) {
 	p.c._stats = {requests = 3, bytes_received = 120, bytes_sent = 480}
 	testing.expect_value(t, h1_server_stats(&p.c), H1_Server_Stats{requests = 3, bytes_received = 120, bytes_sent = 480})
 
-	// A reader between its gate and its loads.
 	testing.expect(t, any_thread_enter(&p.c._gate))
 	destroyer := thread.create_and_start_with_poly_data(p, proc(p: ^Probe) {
 		h1_server_destroy(&p.c)
@@ -253,8 +225,6 @@ h1_server_stats_from_another_thread :: proc(t: ^testing.T) {
 	for start := time.tick_now(); !sync.atomic_load(&p.c._gate.closed) && time.tick_since(start) < 2 * time.Second; {
 	}
 	testing.expect(t, sync.atomic_load(&p.c._gate.closed), "destroy did not reach the gate")
-	// The destroy is in the gate: one that did not wait would finish now. While
-	// the reader holds the gate the record is intact.
 	time.sleep(GATE_OBSERVATION)
 	testing.expect(t, !sync.atomic_load(&p.destroyed), "the destroy waited for the read in progress")
 	testing.expect_value(t, p.c._stats.requests, u64(3))
@@ -265,9 +235,6 @@ h1_server_stats_from_another_thread :: proc(t: ^testing.T) {
 	testing.expect_value(t, h1_server_stats(&p.c), H1_Server_Stats{})
 }
 
-// A 100 Continue the Stream took only part of is finished ahead of the final
-// response committed after it, whether the handler's (h1_respond, a 101) or
-// the connection's error answer, and the interim's write wait ends with it.
 @(test)
 h1_server_finishes_a_partial_continue_before_the_response :: proc(t: ^testing.T) {
 	interim := v1.RESPONSE_CONTINUE
@@ -310,7 +277,6 @@ h1_server_finishes_a_partial_continue_before_the_response :: proc(t: ^testing.T)
 		}
 	}
 
-	// Nothing of it written: the final response goes alone.
 	c := new(H1_Server)
 	defer free(c)
 	c._self = c
@@ -322,8 +288,6 @@ h1_server_finishes_a_partial_continue_before_the_response :: proc(t: ^testing.T)
 	testing.expect(t, strings.has_prefix(string(c._out[:c._out_used]), "HTTP/1.1 408"))
 }
 
-// Two first calls of h1_server_shutdown at once: one call's deadline stands
-// whole, never the instant of one with the epoch of the other.
 @(test)
 h1_server_shutdown_first_deadline_stands_whole :: proc(t: ^testing.T) {
 	Race :: struct {
@@ -353,9 +317,6 @@ h1_server_shutdown_first_deadline_stands_whole :: proc(t: ^testing.T) {
 	testing.expect_value(t, mixed, 0)
 }
 
-// A 101 answers the request itself (RFC 9110 sections 7.8 and 15.2.2): once
-// a final response began there is nothing left to switch, and without the
-// client's Upgrade field there is nothing to switch to.
 @(test)
 h1_respond_upgrade_needs_an_open_upgrade_request :: proc(t: ^testing.T) {
 	for case_ in ([]enum {
@@ -390,9 +351,6 @@ h1_respond_upgrade_needs_an_open_upgrade_request :: proc(t: ^testing.T) {
 	}
 }
 
-// A handler that gives up its committed response takes its exchange back
-// whole: the connection keeps no pointer into it or its body. Without a
-// response in flight there is nothing to give up.
 @(test)
 h1_respond_abandon_drops_the_exchange :: proc(t: ^testing.T) {
 	c := new(H1_Server)
@@ -420,9 +378,6 @@ h1_respond_abandon_drops_the_exchange :: proc(t: ^testing.T) {
 	testing.expect_value(t, h1_respond_abandon(c), Error(.Wrong_Phase))
 }
 
-// A head the exchange accepts whose field lines, with the status line and the
-// framing fields the connection adds, pass http.MAX_HEADER_SIZE is a bound
-// reached: .Capacity, and nothing is committed.
 @(test)
 h1_respond_refuses_a_head_past_the_wire_bound :: proc(t: ^testing.T) {
 	c := new(H1_Server)
@@ -446,11 +401,6 @@ h1_respond_refuses_a_head_past_the_wire_bound :: proc(t: ^testing.T) {
 	testing.expect(t, c._out_used == 0, "nothing is left to write")
 }
 
-// A response head past the buffer the connection keeps between requests grows
-// it to H1_OUT_BYTES, a slot of the grown buffers' pool, and is written
-// whole; one the start buffer holds leaves it as it is. A pool whose
-// allocator refuses the slot fails h1_respond with its error and commits
-// nothing.
 @(test)
 h1_respond_grows_the_head_buffer_for_a_long_head :: proc(t: ^testing.T) {
 	value := strings.repeat("v", 3000)
@@ -532,10 +482,6 @@ h1_respond_grows_the_head_buffer_for_a_long_head :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(c._out), H1_OUT_START_BYTES)
 }
 
-// Between requests the head buffer returns to its start region of the block
-// when what it holds of the next request fits, keeping those octets, and the
-// response head buffer to its own; the block stays for the next request.
-// h1_head_close, when the connection is about to wait, gives it back.
 @(test)
 h1_buffers_shrink_to_their_start_sizes :: proc(t: ^testing.T) {
 	pool: budget.Block_Pool
@@ -576,7 +522,6 @@ h1_buffers_shrink_to_their_start_sizes :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, budget.block_pool_out(&pool), 0)
 
-	// A limit below the start size is the head buffer's size throughout.
 	c := new(H1_Server)
 	defer free(c)
 	c._allocator = context.allocator
@@ -588,11 +533,6 @@ h1_buffers_shrink_to_their_start_sizes :: proc(t: ^testing.T) {
 	h1_head_close(c)
 }
 
-// The start buffers are taken from the pool when a request is about to be
-// read and given back when the connection waits, zeroed as far as anything
-// was written: the octets of a request and of a response never reach the
-// next connection that takes the block, and what was never written is not
-// zeroed again.
 @(test)
 h1_head_block_goes_back_zeroed :: proc(t: ^testing.T) {
 	pool: budget.Block_Pool
@@ -606,17 +546,14 @@ h1_head_block_goes_back_zeroed :: proc(t: ^testing.T) {
 	testing.expect_value(t, h1_head_open(c), nil)
 	block := c._head_block
 	testing.expect(t, block != nil, "taken")
-	// A fresh block holds whatever its backing left: start from zero.
 	mem.zero(block, REQUEST_BLOCK_BYTES)
 	request := "GET /secret HTTP/1.1\r\nAuthorization: Bearer s3cr3t\r\n\r\n"
 	c._used = copy(c._input, request)
 	c._out_used = copy(c._out, "HTTP/1.1 200 OK\r\nSet-Cookie: session=1\r\n\r\n")
 	c._at, c._out_at = c._used, c._out_used
-	// Past what was written: a mark the give back must leave alone.
 	block[REQUEST_BLOCK_BYTES - 1] = 0x5a
 	h1_head_close(c)
 	testing.expect_value(t, budget.block_pool_out(&pool), 0)
-	// The pool poisons a block given back; the test reads what it left.
 	sanitizer.address_unpoison(block[:REQUEST_BLOCK_BYTES])
 	zero := 0
 	for i in 0 ..< REQUEST_BLOCK_BYTES - 1 {
@@ -630,11 +567,6 @@ h1_head_block_goes_back_zeroed :: proc(t: ^testing.T) {
 	h1_head_close(c)
 }
 
-// h1_response_take puts a chunk's size line behind what c._out still holds,
-// so both leave in one write, but takes nothing while the line does not fit:
-// what c._out holds goes out first. A finishing response with no chunk left
-// gets its last chunk; a chunk of a response that may carry no body is
-// released untaken.
 @(test)
 h1_response_take_frames_the_next_chunk_behind_the_head :: proc(t: ^testing.T) {
 	c := new(H1_Server)
@@ -651,7 +583,6 @@ h1_response_take_frames_the_next_chunk_behind_the_head :: proc(t: ^testing.T) {
 	testing.expect_value(t, copied, nil)
 	testing.expect_value(t, exchange_submit(&x, &chunk), Exchange_Submit_Result.Accepted)
 
-	// 20 octets of head still to write leave 12, short of a size line.
 	c._out_at, c._out_used = 4, 20
 	taken, skipped := h1_response_take(c, &x)
 	testing.expect(t, !taken && !skipped, "nothing taken without room for the size line")
@@ -663,7 +594,6 @@ h1_response_take_frames_the_next_chunk_behind_the_head :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(c._out[8:c._out_used]), "5\r\n")
 	testing.expect_value(t, string(c._view), "hello")
 
-	// The chunk written: released, then the last chunk once it finishes.
 	c._view = nil
 	testing.expect(t, exchange_release_body(&x))
 	testing.expect_value(t, exchange_finish(&x), nil)
@@ -672,8 +602,6 @@ h1_response_take_frames_the_next_chunk_behind_the_head :: proc(t: ^testing.T) {
 	testing.expect(t, taken && !skipped && c._terminal)
 	testing.expect_value(t, string(c._out[:c._out_used]), "0\r\n\r\n")
 
-	// A HEAD answer carries no body, even from an exchange begun for GET:
-	// its chunk is released, not taken.
 	h := new(H1_Server)
 	defer free(h)
 	h._out = make([]u8, 32)
@@ -691,9 +619,6 @@ h1_response_take_frames_the_next_chunk_behind_the_head :: proc(t: ^testing.T) {
 	testing.expect(t, !queued, "the chunk was released")
 }
 
-// The requests of a connection with no request_limits share one arena on the
-// connection's scope, reset after each; with request_limits each request
-// opens an arena on its own scope and destroys it at the end.
 @(test)
 h1_request_arenas_follow_the_request_limits :: proc(t: ^testing.T) {
 	root, created := budget.create_root({bytes = 1 << 20, streams = 8, jobs = 8})
@@ -712,7 +637,6 @@ h1_request_arenas_follow_the_request_limits :: proc(t: ^testing.T) {
 		for _ in 0 ..< 3 {
 			assert(h1_request_arena(&c) == .None)
 			c._request_live = true
-			// The handler's Binding opens on its first request for it.
 			testing.expect_value(t, c._tree.binding._state, nil)
 			request := h1_request_storage_allocator(&c)
 			testing.expect(t, budget.is_managed_allocator(request))
@@ -730,8 +654,6 @@ h1_request_arenas_follow_the_request_limits :: proc(t: ^testing.T) {
 			budget.scope_tree_close_operation(&c._tree)
 			c._request_allocator, c._request_live = {}, false
 			view, _ = budget.snapshot(root)
-			// Either way the block went back to the pool: an idle connection
-			// holds none.
 			testing.expect_value(t, view.used.bytes, u64(0))
 			testing.expect_value(t, c._arena.stats.blocks, 0)
 		}
@@ -748,9 +670,6 @@ H1_Allocator_Racer :: struct {
 	result: mem.Allocator,
 }
 
-// Threads racing the first h1_request_storage_allocator call of a request open one
-// Binding between them and all get its allocator, with request_limits or
-// without.
 @(test)
 h1_request_storage_allocator_opens_once_for_racing_threads :: proc(t: ^testing.T) {
 	root, created := budget.create_root({bytes = 1 << 20, streams = 64, jobs = 64})
@@ -796,8 +715,6 @@ h1_request_storage_allocator_opens_once_for_racing_threads :: proc(t: ^testing.T
 	}
 }
 
-// A call that comes after its request ended leaves the connection's scopes
-// alone, so the next request opens its own, and refuses every allocation.
 @(test)
 h1_request_storage_allocator_after_the_request_refuses_and_opens_nothing :: proc(t: ^testing.T) {
 	root, created := budget.create_root({bytes = 1 << 20, streams = 64, jobs = 64})
@@ -808,13 +725,11 @@ h1_request_storage_allocator_after_the_request_refuses_and_opens_nothing :: proc
 	c._backing = context.allocator
 	assert(h1_server_open_connection(&c._tree, root, {}) == .None)
 	assert(h1_arena_begin(&c) == nil)
-	// No request in progress: the stale caller of a request that ended.
 	stale := h1_request_storage_allocator(&c)
 	testing.expect(t, !budget.managed(c._tree.operation))
 	testing.expect_value(t, c._tree.binding._state, nil)
 	_, refused := mem.alloc(16, allocator = stale)
 	testing.expect_value(t, refused, mem.Allocator_Error.Out_Of_Memory)
-	// The next request opens its Binding as usual.
 	assert(h1_request_arena(&c) == .None)
 	c._request_live = true
 	testing.expect(t, budget.is_managed_allocator(h1_request_storage_allocator(&c)))
@@ -824,8 +739,6 @@ h1_request_storage_allocator_after_the_request_refuses_and_opens_nothing :: proc
 	h1_server_free(&c)
 }
 
-// A call racing h1_server_destroy goes through the gate: once it is closed,
-// the call opens nothing, even for a request that was in progress.
 @(test)
 h1_request_storage_allocator_refuses_once_the_gate_is_closed :: proc(t: ^testing.T) {
 	root, created := budget.create_root({bytes = 1 << 20, streams = 64, jobs = 64})
@@ -847,9 +760,6 @@ h1_request_storage_allocator_refuses_once_the_gate_is_closed :: proc(t: ^testing
 	h1_server_free(&c)
 }
 
-// An upgraded connection keeps its head buffer and block for the request's
-// strings, which stay valid with nothing copied or allocated; a grown
-// response head's slot goes back. h1_server_free gives the rest back.
 @(test)
 h1_server_release_buffers_keeps_the_head_for_the_requests_strings :: proc(t: ^testing.T) {
 	pool: budget.Block_Pool
@@ -893,8 +803,6 @@ h1_server_release_buffers_keeps_the_head_for_the_requests_strings :: proc(t: ^te
 	testing.expect_value(t, budget.block_pool_out(&pool), 0)
 }
 
-// The refusing allocator gave nothing: freeing anything but nil through it
-// is an error, not a silent leak.
 @(test)
 h1_refusing_allocator_reports_a_foreign_free :: proc(t: ^testing.T) {
 	refusing := h1_refusing_allocator()
@@ -906,11 +814,6 @@ h1_refusing_allocator_reports_a_foreign_free :: proc(t: ^testing.T) {
 	testing.expect_value(t, mem.free(other, refusing), mem.Allocator_Error.Invalid_Pointer)
 }
 
-// After an upgrade was detached and its prefetched bytes copied, the
-// connection keeps the head the request's strings point into, so the
-// unified server's handler reads them until the session ended, with nothing
-// copied or allocated; prefetched is gone. Before the detach nothing
-// changes. The block goes back zeroed with the connection (h1_server_free).
 @(test)
 h1_server_release_buffers_keeps_the_strings_after_a_detach :: proc(t: ^testing.T) {
 	pool: budget.Block_Pool
@@ -950,7 +853,6 @@ h1_server_release_buffers_keeps_the_strings_after_a_detach :: proc(t: ^testing.T
 	testing.expect_value(t, budget.block_pool_out(&pool), 1)
 	h1_server_free(c)
 	testing.expect_value(t, budget.block_pool_out(&pool), 0)
-	// The pool poisons a block given back; the test reads what it left.
 	sanitizer.address_unpoison(block[:REQUEST_BLOCK_BYTES])
 	left := 0
 	for i in size_of(budget.Block_Link) ..< REQUEST_BLOCK_BYTES {
@@ -959,12 +861,6 @@ h1_server_release_buffers_keeps_the_strings_after_a_detach :: proc(t: ^testing.T
 	testing.expect_value(t, left, 0)
 }
 
-// Under a managed scope the start buffers are charged once: the lease
-// charges them, min(H1_HEAD_START_BYTES, max_head_bytes) and
-// H1_OUT_START_BYTES, and the pool's gauge leaves out what of the held
-// block the lease charges. A head that outgrows its start buffer is charged
-// by its allocation alone, the lease dropping that buffer's share, and
-// takes it back when the head returns to the block.
 @(test)
 h1_head_buffers_are_charged_once :: proc(t: ^testing.T) {
 	scope, created := budget.create_root({bytes = 1 << 20})
@@ -982,8 +878,6 @@ h1_head_buffers_are_charged_once :: proc(t: ^testing.T) {
 	c := new(H1_Server)
 	defer free(c)
 	c._self = c
-	// The grown buffers come from an allocator no scope charges: the scope
-	// then holds the lease alone.
 	buffers: budget.Block_Pool
 	h1_test_buffers(c, &buffers, context.allocator)
 	defer budget.block_pool_destroy(&buffers)
@@ -1021,8 +915,6 @@ h1_head_buffers_are_charged_once :: proc(t: ^testing.T) {
 	budget.release(&c._head_lease)
 }
 
-// Over an empty fixed pool the start buffers are .Exhausted, and nothing is
-// taken or charged: the connection waits for a block (h1_head_starved).
 @(test)
 h1_head_open_is_exhausted_over_an_empty_fixed_pool :: proc(t: ^testing.T) {
 	overflow: budget.Block_Overflow
@@ -1040,7 +932,6 @@ h1_head_open_is_exhausted_over_an_empty_fixed_pool :: proc(t: ^testing.T) {
 	testing.expect_value(t, pool.stats.exhausted, 1)
 }
 
-// A test waiter's wake, which only counts.
 h1_test_wakes: int
 
 h1_test_waiter :: proc(w: ^budget.Block_Waiter) {
@@ -1051,10 +942,6 @@ h1_test_waiter :: proc(w: ^budget.Block_Waiter) {
 	}
 }
 
-// A connection that waited for its blocks leaves the queue as soon as it has
-// them, however it got them: here two waiters ahead were woken for the two
-// blocks, and the connection took them first. Left queued, it would take a
-// later block's wake from a connection that still waits.
 @(test)
 h1_head_acquire_ends_the_wait_however_the_blocks_came :: proc(t: ^testing.T) {
 	region := make([]u8, 2 * REQUEST_BLOCK_BYTES + budget.BLOCK_ALIGNMENT)
@@ -1098,10 +985,6 @@ h1_head_acquire_ends_the_wait_however_the_blocks_came :: proc(t: ^testing.T) {
 	budget.block_pool_destroy(&pool)
 }
 
-// A request that ends while its connection keeps the head block (a request
-// pipelined, or read already) hands its arena's first block back to the
-// connection, not the pool: the next request, too, has its arena's first
-// block before its head is read, however empty the pool.
 @(test)
 h1_arena_end_keeps_the_seed_beside_a_kept_head_block :: proc(t: ^testing.T) {
 	region := make([]u8, 4 * REQUEST_BLOCK_BYTES + budget.BLOCK_ALIGNMENT)
@@ -1127,12 +1010,10 @@ h1_arena_end_keeps_the_seed_beside_a_kept_head_block :: proc(t: ^testing.T) {
 	_, allocated := budget.arena_alloc(&c._arena, 100)
 	testing.expect_value(t, allocated, nil)
 	testing.expect_value(t, budget.block_pool_out(&pool), 2)
-	// The request ends; the head block stays for the pipelined next one.
 	h1_arena_end(c)
 	testing.expect(t, c._seed_block == seed, "the first block kept as the next seed")
 	testing.expect_value(t, budget.block_pool_out(&pool), 2)
 	testing.expect(t, c._arena.first == nil, "the arena holds none")
-	// The next request seeds from it, with the pool's other two taken.
 	other: [2][^]u8
 	for &block in other do block, _ = budget.block_take(&pool)
 	testing.expect_value(t, h1_head_acquire(c), nil)
@@ -1147,8 +1028,6 @@ h1_arena_end_keeps_the_seed_beside_a_kept_head_block :: proc(t: ^testing.T) {
 	budget.block_pool_destroy(&pool)
 }
 
-// Gives c a grown buffers' pool over backing that keeps no spare, as a
-// connection with no config.buffers has (h1_arena_begin).
 h1_test_buffers :: proc(c: ^H1_Server, pool: ^budget.Block_Pool, backing: mem.Allocator) {
 	config := budget.Block_Pool_Config {
 		block_bytes = h1_buffer_bytes(H1_DEFAULT_HEAD_BYTES),
@@ -1158,15 +1037,12 @@ h1_test_buffers :: proc(c: ^H1_Server, pool: ^budget.Block_Pool, backing: mem.Al
 	c._buffers = pool
 }
 
-// n octets of a slot of c's grown buffers' pool.
 h1_test_slot :: proc(c: ^H1_Server, n: int) -> []u8 {
 	slot, error := budget.block_take(c._buffers)
 	assert(error == nil)
 	return slot[:n]
 }
 
-// A grown buffer's slot covers the longest head, staging or response head,
-// aligned to a block.
 @(test)
 h1_buffer_bytes_holds_every_grown_buffer :: proc(t: ^testing.T) {
 	for head in ([]int{1024, H1_DEFAULT_HEAD_BYTES, http.MAX_RECEIVED_HEADER_SIZE}) {
@@ -1187,12 +1063,6 @@ h1_buffer_bytes_holds_every_grown_buffer :: proc(t: ^testing.T) {
 	testing.expect(t, valid, "the default head fits")
 }
 
-// From a fixed pool (the unified Server's h1.buffer) a grown buffer's slot
-// is charged by the buffer lease while held under a managed scope, beside
-// the head lease's start buffers, and the pool's gauge leaves it out
-// meanwhile. With no slot left the buffer is
-// refused, .Capacity, with nothing charged or taken (plan 148, 4.4: the
-// head is answered 503); given back, the slot is taken again.
 @(test)
 h1_grown_buffers_from_a_fixed_pool_are_charged_and_refused_at_exhaustion :: proc(t: ^testing.T) {
 	scope, created := budget.create_root({bytes = 1 << 20})

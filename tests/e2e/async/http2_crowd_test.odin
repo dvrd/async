@@ -1,17 +1,5 @@
 package async_e2e
 
-// Unread DATA crowding an HTTP/2 connection window: while the application
-// leaves some exchanges' bodies unread, the exchange it does read must keep
-// receiving. The receiver returns its credit in batches of half a window;
-// before it also returned credit once unread DATA crowded the window, more
-// than half the window unread left the peer without window while the credit
-// of what was read stayed held, and the read exchange stalled until its
-// deadline.
-//
-// Each unread exchange stays within what a facade buffers per stream
-// (H2_INPUT_SLOTS, 16 frames): DATA beyond that waits in the engine's event
-// queue, in front of every other stream's events.
-
 import "base:runtime"
 import "core:fmt"
 import "core:log"
@@ -21,7 +9,6 @@ import "core:testing"
 import "core:time"
 import async "shared:async"
 
-// Both cases run in one test, one after the other: they share h2w_state.
 @(test)
 h2_reads_one_stream_while_others_wait_unread :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 180 * time.Second)
@@ -30,15 +17,11 @@ h2_reads_one_stream_while_others_wait_unread :: proc(t: ^testing.T) {
 	h2w_server(t)
 }
 
-// What the crowd handler shares between its requests (one case at a time
-// uses it, on the server's one connection task).
 H2W_State :: struct {
 	body:      []u8,
-	// /later requests wait for /sink to finish, then read.
 	later:     [4]async.Deferred_Producer,
 	later_n:   int,
 	sink_done: bool,
-	// Body octets each route read.
 	sunk:      int,
 	read:      [4]int,
 }
@@ -51,8 +34,6 @@ H2W_Req :: struct {
 	received: int,
 }
 
-// GET /size/N answers N octets; POST /sink reads its body and then wakes the
-// /later requests; POST /later reads nothing until /sink finished.
 h2w_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	s := h2w_state
 	req := cast(^H2W_Req)r.user
@@ -119,8 +100,6 @@ h2w_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 	return .Done
 }
 
-// Runs jobs over one cleartext HTTP/2 client against the crowd handler and
-// returns how long the read exchange (job 0) took.
 h2w_run :: proc(t: ^testing.T, jobs: []UC_Job) -> time.Duration {
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
@@ -159,12 +138,6 @@ h2w_run :: proc(t: ^testing.T, jobs: []UC_Job) -> time.Duration {
 	return elapsed
 }
 
-// The unified client downloads two responses on one connection and reads
-// the first (1 MiB) to its end before it reads any of the second (192 KiB, 3/4
-// of the client's 256 KiB window); then the same with two unread responses
-// of 96 KiB. The read one completes inside its deadline, and the unread ones
-// whole after it. A stalled read exchange fails at its 20 s deadline
-// (h2w_run asserts no error), so its time is no bound of its own.
 h2w_client :: proc(t: ^testing.T) {
 	for unread in ([2][]int{{192 << 10}, {96 << 10, 96 << 10}}) {
 		jobs := make([]UC_Job, 1 + len(unread), runtime.heap_allocator())
@@ -182,11 +155,6 @@ h2w_client :: proc(t: ^testing.T) {
 	}
 }
 
-// The unified server receives three uploads of 240 KiB (720 KiB unread, over
-// half its 1 MiB window) whose handlers read nothing until a fourth upload of
-// 4 MiB was read to its end. The read upload completes inside its deadline;
-// the others are read whole after it. A stalled upload fails at its 20 s
-// deadline, so its time is no bound of its own.
 h2w_server :: proc(t: ^testing.T) {
 	body := ub_fill(4 << 20)
 	defer delete(body, runtime.heap_allocator())
@@ -206,7 +174,6 @@ h2w_server :: proc(t: ^testing.T) {
 	}
 }
 
-// h2w_run, keeping what the handler read.
 h2w_run_server :: proc(t: ^testing.T, jobs: []UC_Job, sunk: ^int, read: ^[4]int) -> time.Duration {
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())

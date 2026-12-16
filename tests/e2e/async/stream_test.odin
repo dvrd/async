@@ -1,10 +1,5 @@
 package async_e2e
 
-// A task that drives one Stream of the transport facade: it begins it (accept
-// or dial), finishes the handshake, then echoes (a server) or sends a payload
-// and reads it back (a client), closes, and retires once the Stream is
-// quiescent.
-
 import "base:runtime"
 import "base:sanitizer"
 import "core:fmt"
@@ -46,16 +41,12 @@ Peer :: struct {
 	task:                     async.Task,
 	r:                        ^async.Runtime,
 	role:                     Role,
-	// Accept roles: the adopted socket and the TLS configuration.
 	socket:                   async.Socket,
 	accept:                   async.Accept_TLS_Config,
-	// Dial role. A zero deadline is set from timeout at the first resume.
 	dial:                     async.Dial_Config,
 	timeout:                  time.Duration,
 	stream:                   async.Stream,
 	step:                     Step,
-	// A client sends payload and reads it back; a server echoes until the
-	// peer closes.
 	client:                   bool,
 	payload:                  []u8,
 	sent, received, echoed:   int,
@@ -68,28 +59,19 @@ Peer :: struct {
 	begin_error:              async.Error,
 	finish_error:             async.Error,
 	error:                    async.Error,
-	// The TLS failure behind error, and the step it happened at.
-	// stream_failure when it failed: the TLS cause, if any.
 	tls_error:                async.Error,
 	failed_at:                Step,
-	// Set when the handshake first waits.
 	waiting:                  sync.Sema,
 	waited:                   bool,
 	cancels:                  int,
-	// The Stream was quiescent when the task retired.
 	quiescent_at_done:        bool,
 	finished:                 sync.Sema,
-	// stream_idle checks (stream_idle_test.odin); off by default.
 	probe:                    Probe,
-	// Writes go through stream_write_parts, the bytes cut into parts of
-	// uneven sizes, empty ones among them, more than WRITE_PARTS_MAX per call.
 	parts:                    bool,
-	// With parts: the calls that took bytes, and an expired deadline refused.
 	part_writes:              int,
 	part_deadline:            async.Error,
 }
 
-// Writes data with stream_write, or with p.parts through peer_write_parts.
 peer_write :: proc(p: ^Peer, data: []u8) -> (int, async.Error) {
 	if p.parts {
 		return peer_write_parts(p, data)
@@ -98,14 +80,10 @@ peer_write :: proc(p: ^Peer, data: []u8) -> (int, async.Error) {
 	return async.stream_write(&p.stream, data, {})
 }
 
-// The sizes peer_write_parts cuts bytes into, in turn.
 PEER_PART_SIZES :: [?]int{0, 1, 7, 0, 5, 3, 1, 0, 2, 4}
 
-// Writes data through stream_write_parts, cut into PEER_PART_SIZES pieces
-// (up to twice WRITE_PARTS_MAX of them, the last one taking the rest).
 peer_write_parts :: proc(p: ^Peer, data: []u8) -> (int, async.Error) {
 	if p.part_writes == 0 && p.part_deadline == nil {
-		// A deadline of another runtime is refused before anything is taken.
 		expired := async.Deadline{at = 1, epoch = ~u64(0)}
 		_, p.part_deadline = async.stream_write_parts(&p.stream, [][]u8{data}, expired)
 	}
@@ -140,7 +118,6 @@ peer_start :: proc(p: ^Peer, r: ^async.Runtime) {
 	}
 }
 
-// Adopts an accepted socket into p's task and starts it.
 peer_accept :: proc(p: ^Peer, r: ^async.Runtime, accepted: net.TCP_Socket) {
 	peer_start(p, r)
 	assert(async.register(r, &p.task) == nil)
@@ -166,7 +143,6 @@ peer_record :: proc(p: ^Peer, error: async.Error) {
 	}
 }
 
-// Fails t with everything known about p's error when it has one.
 peer_expect_no_error :: proc(t: ^testing.T, name: string, p: ^Peer) {
 	testing.expectf(
 		t,
@@ -182,7 +158,6 @@ peer_expect_no_error :: proc(t: ^testing.T, name: string, p: ^Peer) {
 	)
 }
 
-// Fails the exchange: teardown starts and the task waits for quiescence.
 peer_fail :: proc(p: ^Peer, error: async.Error) -> async.Resume_Result {
 	peer_record(p, error)
 	async.stream_abort(&p.stream)
@@ -208,8 +183,6 @@ peer_wait :: proc(p: ^Peer, read, write: bool) -> async.Resume_Result {
 peer_resume :: proc(data: rawptr) -> async.Resume_Result {
 	p := cast(^Peer)data
 
-	// The handshake is left to dial_finish and accept_tls_finish, which drive
-	// the Stream themselves.
 	if p.step != .Begin && p.step != .Handshake && p.step != .Finished {
 		if error := async.stream_drive(&p.stream); error != nil && p.step != .Quiesce {
 			return peer_fail(p, error)
@@ -285,7 +258,6 @@ peer_resume :: proc(data: rawptr) -> async.Resume_Result {
 
 		case .Close:
 			if p.probe.on && !p.probe.graceful && !p.probe.checked {
-				// stream_idle after stream_abort, then the abort's teardown.
 				async.stream_abort(&p.stream)
 				p.probe.aborted = async.stream_idle(&p.stream)
 				p.probe.checked = true
@@ -316,8 +288,6 @@ peer_resume :: proc(data: rawptr) -> async.Resume_Result {
 	}
 }
 
-// One step of the exchange. done reports that it ended (or failed: then the
-// step has moved on).
 peer_run :: proc(p: ^Peer) -> (async.Resume_Result, bool) {
 	if p.probe.on && p.probe.stage <= 3 {
 		result, done := probe_run(p)
@@ -410,12 +380,6 @@ new_runtime :: proc(r: ^async.Runtime) {
 	assert(async.start(r) == nil)
 }
 
-// How long end_runtime waits for a runtime to stop. One whose tasks all
-// retired stops in milliseconds, and one whose tasks it cancels waits at most
-// their close timeouts (SERVER_CLOSE_TIMEOUT, 5 s). The waits have no bound
-// of their own: a stop that never finished held its test until the test's
-// fail timeout (15 minutes for h2_reads_one_stream_while_others_stay_unread),
-// and the report showed only that timeout, after every job had passed.
 E2E_STOP_GUARD :: 60 * time.Second
 
 E2E_Stop_Step :: enum {
@@ -425,8 +389,6 @@ E2E_Stop_Step :: enum {
 	Stopped,
 }
 
-// One runtime stop on a thread of its own: the step it is at (atomic), what
-// each step returned, and a post once it finished.
 E2E_Stop :: struct {
 	r:         ^async.Runtime,
 	step:      E2E_Stop_Step,
@@ -434,16 +396,9 @@ E2E_Stop :: struct {
 	joined:    async.Runtime_Error,
 	destroyed: async.Runtime_Error,
 	done:      sync.Sema,
-	// The thread that stops the runtime: joined and freed once the stop
-	// finished (end_runtime_join), on the caller's allocator.
 	worker:    ^thread.Thread,
 }
 
-// Waits until r is idle, shuts it down, joins and destroys it, on a thread
-// of its own, and waits at most guard for that. When it finished, the caller
-// joins the thread and frees the record (end_runtime_join). When it did not,
-// r still runs, and the thread still uses r and the record: both must stay
-// alive.
 end_runtime_within :: proc(r: ^async.Runtime, guard: time.Duration) -> (^E2E_Stop, bool) {
 	stop := new(E2E_Stop, runtime.heap_allocator())
 	stop.r = r
@@ -461,22 +416,11 @@ end_runtime_within :: proc(r: ^async.Runtime, guard: time.Duration) -> (^E2E_Sto
 	return stop, sync.sema_wait_with_timeout(&stop.done, guard)
 }
 
-// After a stop that finished: joins its thread and frees it and the record.
-// The thread object comes from the caller's allocator (a test's tracked
-// one): a thread that freed itself on exit (self_cleanup) could do so after
-// the test's memory check, which then counted it as a leak.
 end_runtime_join :: proc(stop: ^E2E_Stop) {
 	thread.destroy(stop.worker)
 	free(stop, runtime.heap_allocator())
 }
 
-// What the runtime's own records say about a stop that does not finish:
-// the registry, each worker (its queue, whether a callback runs on it, its
-// poll) and every registered task (its state and worker, and its callbacks
-// by address: a symbolizer or the binary's map names them). Read without the
-// locks, which a stuck callback may hold: a view for a report before the
-// process ends, not a coherent snapshot (runtime_snapshot). wait_idle waits
-// for every worker's count to be zero with no callback active.
 E2E_REPORT_TASKS :: 64
 
 e2e_runtime_report :: proc(b: ^strings.Builder, r: ^async.Runtime) {
@@ -524,31 +468,17 @@ e2e_runtime_report :: proc(b: ^strings.Builder, r: ^async.Runtime) {
 	}
 }
 
-// Starts a thread that frees itself when fn returns, made with the heap
-// allocator. A thread is freed by the allocator it was made with, and a test
-// or a handler runs with a tracked one (the test runner's, a listener's): a
-// thread that ends after the memory check would be counted as that
-// allocator's leak. tools/harness/style.odin's detached rule allows a
-// self-cleaning thread under tests/ only in the procedures it lists
-// (STYLE_DETACH_HELPERS), this one among them;
-// e2e_detach_makes_its_thread_with_the_heap proves it. The thread it returns
-// is valid only until fn returns: then it frees itself.
 e2e_detach :: proc(data: $T, fn: proc(data: T)) -> ^thread.Thread {
 	context.allocator = runtime.heap_allocator()
 	return thread.create_and_start_with_poly_data(data, fn, self_cleanup = true)
 }
 
-// The thread of e2e_detach_makes_its_thread_with_the_heap: it says it runs,
-// then waits to be let go. Kept for the process's life: the thread may still
-// be leaving the semaphores when the test ends.
 E2E_Detach_Probe :: struct {
 	running, release, ending: sync.Sema,
 }
 
 e2e_detach_probe: E2E_Detach_Probe
 
-// While a thread e2e_detach started runs, it was made with the heap
-// allocator, and the caller's allocator holds nothing of it.
 @(test)
 e2e_detach_makes_its_thread_with_the_heap :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -565,26 +495,17 @@ e2e_detach_makes_its_thread_with_the_heap :: proc(t: ^testing.T) {
 		})
 	}
 	testing.expect(t, sync.sema_wait_with_timeout(&e2e_detach_probe.running, 10 * time.Second), "the thread ran")
-	// The thread waits for release, so it is still there.
 	testing.expect(t, started.creation_allocator.procedure == runtime.heap_allocator_proc, "made with the heap allocator")
 	testing.expect_value(t, len(track.allocation_map), 0)
 	sync.post(&e2e_detach_probe.release)
 	testing.expect(t, sync.sema_wait_with_timeout(&e2e_detach_probe.ending, 10 * time.Second), "the thread ended")
 }
 
-// How long h3e_worker lives on after it completed its Deferred: the listener
-// may answer, end and be destroyed, and h3_server_shutdown_finishes_open_requests
-// check its allocator, meanwhile, as with any thread a handler starts. Without
-// e2e_detach that check counted the worker's thread as the listener's leak.
 E2E_WORKER_LINGER :: 100 * time.Millisecond
 
 end_runtime :: proc(t: ^testing.T, r: ^async.Runtime) {
 	stop, stopped := end_runtime_within(r, E2E_STOP_GUARD)
 	if !stopped {
-		// The runtime's threads still use r and what its tasks hold, which
-		// the caller frees once this returns: the process ends instead. The
-		// test runner keeps a test's log until the test ends, so the step
-		// goes to stderr.
 		step := sync.atomic_load(&stop.step)
 		report: strings.Builder
 		strings.builder_init(&report, runtime.heap_allocator())
@@ -604,11 +525,6 @@ end_runtime :: proc(t: ^testing.T, r: ^async.Runtime) {
 	end_runtime_join(stop)
 }
 
-// end_runtime leaves nothing allocated once it returns, its stop thread
-// included: a test's memory check follows at once. A thread that freed
-// itself on exit raced that check, and lost for a few tests of each
-// sanitized run of this suite ("1 leak", a different set each run). Fifty
-// rounds, each checked at once.
 @(test)
 end_runtime_frees_its_stop_before_it_returns :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -627,10 +543,6 @@ end_runtime_frees_its_stop_before_it_returns :: proc(t: ^testing.T) {
 	}
 }
 
-// A runtime that does not stop: a task yields until it is let go, so
-// wait_idle cannot return. end_runtime_within reports the step it is stuck
-// in at the guard, instead of waiting with it; once the task is let go, the
-// stop finishes.
 @(test)
 end_runtime_reports_a_runtime_that_does_not_stop :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -654,7 +566,6 @@ end_runtime_reports_a_runtime_that_does_not_stop :: proc(t: ^testing.T) {
 	stop, stopped := end_runtime_within(r, 200 * time.Millisecond)
 	testing.expect(t, !stopped, "a runtime with a yielding task did not stop")
 	testing.expect_value(t, sync.atomic_load(&stop.step), E2E_Stop_Step.Wait_Idle)
-	// The report names the task that keeps the runtime busy.
 	report: strings.Builder
 	strings.builder_init(&report, runtime.heap_allocator())
 	defer strings.builder_destroy(&report)
@@ -671,14 +582,6 @@ end_runtime_reports_a_runtime_that_does_not_stop :: proc(t: ^testing.T) {
 	end_runtime_join(stop)
 }
 
-// A loopback listener and its port.
-// The raw sockets of this suite. core:net creates and accepts them without
-// close-on-exec on Darwin, so a child process another test starts meanwhile
-// (curl, an nghttp2 peer) inherits them: a socket a test then closes stays open
-// in the child, and its peer never sees the close. A server waiting for that
-// close (h2_server_output_rate_with_an_opted_out_response_beside, after its
-// GOAWAY) waited out its close_timeout. Each is marked close-on-exec at once,
-// as the library marks its own (async.set_close_on_exec).
 e2e_dial_tcp :: proc(endpoint: net.Endpoint) -> (net.TCP_Socket, net.Network_Error) {
 	socket, error := net.dial_tcp(endpoint)
 	if error == nil {
@@ -703,23 +606,11 @@ e2e_accept_tcp :: proc(listener: net.TCP_Socket) -> (net.TCP_Socket, net.Endpoin
 	return socket, source, error
 }
 
-// Ends a raw test socket's sending on the wire, then closes its descriptor.
-// Marking a socket close-on-exec just after core:net made it leaves a window:
-// a child process another test starts in it (an odin build, curl) still
-// inherits the socket, and a plain close then leaves the connection open in
-// the child until it exits. The websocket server waiting for a client's close
-// waited out the 10 s its test gave it while an odin build held the client.
-// Shutting the send side sends the FIN whoever holds a descriptor of it. Not
-// .Both: once the peer has ended its own side, Darwin refuses .Both (ENOTCONN)
-// and sends nothing. Input the socket never read still resets the connection
-// at the close, after the FIN, when no child holds it.
 e2e_close_tcp :: proc(socket: net.TCP_Socket) {
 	_ = net.shutdown(socket, .Send)
 	net.close(socket)
 }
 
-// A raw test socket closed while a child process runs is closed on the wire:
-// its peer reads the end at once, not when the child exits (e2e_dial_tcp).
 @(test)
 e2e_sockets_close_while_a_child_process_runs :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -751,7 +642,6 @@ loopback_listener :: proc() -> (net.TCP_Socket, int) {
 	return listener, endpoint.port
 }
 
-// A connected pair over loopback: the client end and the accepted end.
 loopback_pair :: proc() -> (client, accepted: net.TCP_Socket) {
 	listener, port := loopback_listener()
 	defer net.close(listener)
@@ -770,9 +660,6 @@ test_payload :: proc(buffer: []u8) {
 	}
 }
 
-// The fork's blocking TLS client on the calling thread: handshake offering
-// ALPN_OFFER, send payload, read it back, close. Returns the negotiated
-// protocol and the bytes echoed.
 blocking_tls_client :: proc(
 	t: ^testing.T,
 	client: net.TCP_Socket,
@@ -812,7 +699,6 @@ blocking_tls_client :: proc(
 		return
 	}
 	protocol_size = copy(protocol, tls.connection_state(conn).negotiated_protocol)
-	// Idle after the handshake for pause before the echo.
 	time.sleep(pause)
 
 	written, write_error := tls.write(conn, payload)
@@ -838,10 +724,6 @@ blocking_tls_client :: proc(
 	return
 }
 
-// A TLS client and server whose writes go through stream_write_parts: the
-// echo comes back whole although each call cuts the bytes into uneven parts,
-// empty ones and more than WRITE_PARTS_MAX among them, and may take a prefix
-// that ends inside a part.
 @(test)
 stream_write_parts_echoes_over_tls :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -897,8 +779,6 @@ stream_write_parts_echoes_over_tls :: proc(t: ^testing.T) {
 	testing.expect(t, async.certificate_destroy(store) == nil)
 }
 
-// The same over TCP, where each call is one sendmsg of up to WRITE_PARTS_MAX
-// parts.
 @(test)
 stream_write_parts_echoes_over_tcp :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -930,8 +810,6 @@ stream_write_parts_echoes_over_tcp :: proc(t: ^testing.T) {
 	testing.expect_value(t, client.received, ECHO_BYTES)
 	testing.expect(t, client.back == payload)
 	testing.expect_value(t, server.echoed, ECHO_BYTES)
-	// 1024 bytes in parts of at most 7, more non-empty ones to a call than
-	// WRITE_PARTS_MAX: more than one call.
 	testing.expect(t, client.part_writes > 1 && server.part_writes > 0)
 	testing.expect_value(t, client.part_deadline, async.General_Error.Invalid_Config)
 	testing.expect(t, client.quiescent_at_done && server.quiescent_at_done)
@@ -939,8 +817,6 @@ stream_write_parts_echoes_over_tcp :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
-// A TLS server task that writes and then waits on something other than its
-// Stream: here a timer the test never lets fire, until it releases the task.
 Parked_Writer :: struct {
 	task:     async.Task,
 	r:        ^async.Runtime,
@@ -957,16 +833,9 @@ Parked_Writer :: struct {
 		Finished,
 	},
 	written:  int,
-	// The most one stream_write call is offered, 0 for the whole message.
 	piece:    int,
 	error:    async.Error,
-	// What a read wait returned once the message was written: the write's
-	// own completion, which nothing waits for, is no reason to resume. Not
-	// made with a piece size: the wait drives the Stream, which would send
-	// what the writes left behind.
 	read_wait: async.Error,
-	// Posted once stream_write took the whole message, before the task
-	// parks; the task leaves its park once released is set and it is woken.
 	parked:   sync.Sema,
 	released: bool,
 	finished: sync.Sema,
@@ -1046,7 +915,6 @@ parked_writer_resume :: proc(data: rawptr) -> async.Resume_Result {
 			w.step = .Parked
 			sync.post(&w.parked)
 		case .Parked:
-			// No stream_wait: the task waits on its own timer alone.
 			if !sync.atomic_load(&w.released) {
 				if async.sleep_until_earlier(w.r, async.deadline_after(w.r, 30 * time.Second)) == .Pending {
 					return .Waiting
@@ -1083,23 +951,12 @@ parked_writer_resume :: proc(data: rawptr) -> async.Resume_Result {
 	}
 }
 
-// stream_write over TLS puts the record on the socket before it returns, as
-// Go's tls.Conn.Write does: a task that writes and then waits on something
-// other than its Stream (its own timer, another stream, a job) does not hold
-// the record back until its next resume. The server task here parks on a
-// timer the test never lets fire, and the client reads the message while it
-// is parked; a record left for the next drive would arrive only once the
-// task was woken, and the read would time out.
 @(test)
 stream_write_sends_a_tls_record_before_it_returns :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	parked_writer_run(t, 0)
 }
 
-// The same with the message in two writes, the second made in the same resume
-// as the first, while the first may still be in flight, and no other call on
-// the Stream before the task parks: what the second call took is on the
-// socket too, not held for the task's next drive.
 @(test)
 stream_write_sends_each_write_before_the_task_parks :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1166,8 +1023,6 @@ parked_writer_run :: proc(t: ^testing.T, piece: int) {
 		testing.expect_value(t, w.read_wait, async.Error(.Pending))
 	}
 	if handshake == nil && parked {
-		// The server task is parked: only what stream_write already sent can
-		// arrive. The read deadline only bounds the failure.
 		assert(tls.set_read_deadline(conn, time.time_add(time.now(), 5 * time.Second)) == nil)
 		received: [len(PARKED_MESSAGE)]u8
 		got := 0
@@ -1191,8 +1046,6 @@ parked_writer_run :: proc(t: ^testing.T, piece: int) {
 	testing.expect(t, async.certificate_destroy(store) == nil)
 }
 
-// A TLS server Stream handed out by stream_connection, reading through the
-// returned connection.
 Handed_TLS :: struct {
 	task:      async.Task,
 	socket:    async.Socket,
@@ -1204,7 +1057,6 @@ Handed_TLS :: struct {
 	count:     int,
 	held:      bool,
 	finished:  sync.Sema,
-	// The records the Stream's lazy staging is taken from.
 	pool:      ^async.TLS_Record_Pool,
 	records:   async.TLS_Record_Source,
 }
@@ -1259,10 +1111,6 @@ handed_tls_resume :: proc(data: rawptr) -> async.Resume_Result {
 	}
 }
 
-// A TLS record pool for workers workers over a heap region of its own:
-// eight records and four batches a share (budget.sharded_pool_init's
-// workers + 1). Free the region with free_pool_region after
-// tls_record_pool_destroy.
 tls_pool_test_begin :: proc(pool: ^async.TLS_Record_Pool, gauge: ^async.Load_Gauge, workers: int) -> []u8 {
 	records := 8 * (workers + 1) * async.TLS_RECORD_STRIDE
 	batches := 4 * (workers + 1) * async.TLS_BATCH_STRIDE
@@ -1281,14 +1129,10 @@ tls_pool_test_begin :: proc(pool: ^async.TLS_Record_Pool, gauge: ^async.Load_Gau
 }
 
 free_pool_region :: proc(region: []u8) {
-	// The pools poisoned their free slots: the allocator gets it back whole.
 	sanitizer.address_unpoison(region)
 	mem.free_bytes(region, runtime.heap_allocator())
 }
 
-// After stream_connection a read without a buffer completes with nothing, as
-// core:net's contract has it, even with plaintext on the way: it never takes
-// the Stream's lazy staging, which the consumer did not supply.
 @(test)
 handed_tls_stream_reads_into_no_buffer_of_its_own :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)

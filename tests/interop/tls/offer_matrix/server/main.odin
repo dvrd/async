@@ -1,7 +1,3 @@
-// One accepted connection on the server engine with the Upstream offer: the
-// handshake, one read and a fixed answer, then close_notify.
-//
-//	server <certificate.pem> <key.pem>
 package main
 
 import tls "shared:async/tls"

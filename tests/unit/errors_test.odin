@@ -7,8 +7,6 @@ import "core:testing"
 import "core:time"
 import "budget"
 
-// Row 8 and 9 of docs/errors.md: a budget's refusal is .Capacity, a backing
-// failure mem.Allocator_Error.Out_Of_Memory, a misused scope .Invalid_Config.
 @(test)
 budget_answers_map_to_their_rows :: proc(t: ^testing.T) {
 	testing.expect_value(t, budget_failure(.None), nil)
@@ -28,16 +26,12 @@ budget_answers_map_to_their_rows :: proc(t: ^testing.T) {
 	)
 	testing.expect_value(t, budget_allocator_failure(budget.Allocator_Error.Invalid_Handle), General_Error.Invalid_Config)
 	testing.expect_value(t, budget_allocator_failure(.Unsupported_Mode), .Unsupported_Operation)
-	// An empty fixed pool is a limit reached, not the process out of memory.
 	testing.expect_value(t, budget_allocator_failure(budget.Allocator_Error.Exhausted), .Capacity)
 
 	testing.expect_value(t, protocol_failed(), net.Connection_Error.Protocol_Failed)
 	testing.expect_value(t, internal_fault(), net.Connection_Error.Invalid_Operation)
 }
 
-// A make through a budget allocator fails with .Out_Of_Memory whether the
-// budget refused or the backing did; allocation_failure tells them apart by
-// this thread's refusal count.
 @(test)
 allocation_failure_tells_a_refusal_from_out_of_memory :: proc(t: ^testing.T) {
 	scope, created := budget.create_root({bytes = 64})
@@ -58,8 +52,6 @@ allocation_failure_tells_a_refusal_from_out_of_memory :: proc(t: ^testing.T) {
 	testing.expect_value(t, budget_rejections(mem.nil_allocator()), u64(0))
 }
 
-// A refused make names the scope's reason (row 8): the byte limit of an open
-// scope, Closed once the scope is closed. Out of memory names none.
 @(test)
 allocation_failure_names_the_budget_refusal :: proc(t: ^testing.T) {
 	scope, created := budget.create_root({bytes = 64})
@@ -85,13 +77,11 @@ allocation_failure_names_the_budget_refusal :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, .Capacity)
 	testing.expect_value(t, refusal, budget.Scope_Error.Closed)
 
-	// No refusal since before: out of memory, and no budget reason.
 	error, refusal = allocation_failure_budget(allocator, .Out_Of_Memory, budget_rejections(allocator))
 	testing.expect_value(t, error, mem.Allocator_Error.Out_Of_Memory)
 	testing.expect_value(t, refusal, budget.Scope_Error.None)
 }
 
-// What wrong_task_probe saw while a test observed it.
 Wrong_Task_Seen :: struct {
 	calls: int,
 	name:  string,
@@ -99,11 +89,8 @@ Wrong_Task_Seen :: struct {
 
 wrong_task_seen: Wrong_Task_Seen
 
-// Tests that observe wrong_task take this for their whole run: the probe is
-// one global.
 wrong_task_lock: sync.Mutex
 
-// Replaces wrong_task's panic with a record until wrong_task_observe_end.
 wrong_task_observe_begin :: proc() {
 	sync.lock(&wrong_task_lock)
 	wrong_task_seen = {}
@@ -130,8 +117,6 @@ Errors_Owner_Probe :: struct {
 	done:        sync.Sema,
 }
 
-// owner_or_idle lets the handle's task and no task through, and reports any
-// other task through wrong_task.
 @(test)
 owner_or_idle_refuses_only_another_task :: proc(t: ^testing.T) {
 	p := new(Errors_Owner_Probe)
@@ -176,11 +161,6 @@ owner_or_idle_refuses_only_another_task :: proc(t: ^testing.T) {
 	testing.expect(t, destroy(&p.r) == nil)
 }
 
-// Every task-bound proc refuses a task that does not own its handle
-// (docs/errors.md, section 4): an I/O proc returns .Wrong_Task and changes
-// nothing; a void proc, which has no Error to return, reaches wrong_task (a
-// panic outside this test). Before plan 036 the HTTP/1.1 exchange took both
-// calls from any task.
 @(test)
 task_bound_procs_refuse_another_task :: proc(t: ^testing.T) {
 	wrong_task_observe_begin()
@@ -209,8 +189,6 @@ task_bound_procs_refuse_another_task :: proc(t: ^testing.T) {
 	testing.expect_value(t, seen.name, "h1_exchange_cancel")
 }
 
-// error_is matches a General_Error value only: nil, another value and the
-// same ordinal in another variant (a send's Timeout) do not.
 @(test)
 error_is_matches_a_general_error_value :: proc(t: ^testing.T) {
 	testing.expect(t, error_is(General_Error.Pending, .Pending))

@@ -6,8 +6,6 @@ import "core:testing"
 import "core:time"
 import "shared:async/quic"
 
-// socket_receive_many returns the queued datagrams in order with their
-// sizes, sources and ECN marks, and waits for none past the first.
 @(test)
 socket_receive_many_takes_queued_datagrams :: proc(t: ^testing.T) {
 	receiver, error := net.make_bound_udp_socket(net.IP4_Loopback, 0)

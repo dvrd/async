@@ -2,7 +2,6 @@ package websocket
 
 import "core:mem"
 
-// What the message path refuses.
 Message_Error :: enum {
 	None,
 	Unexpected_Continuation,
@@ -13,25 +12,11 @@ Message_Error :: enum {
 	Destination_Undersized,
 }
 
-// The package's error, which the message procedures return: a Message_Error,
-// or the allocator's own error when the message buffer could not grow. The
-// frame and upgrade codecs allocate nothing and return Frame_Error and
-// Upgrade_Error alone.
 Error :: union #shared_nil {
 	Message_Error,
 	mem.Allocator_Error,
 }
 
-// Caller-owned state, bounded by the configured message limit. Prepare reserves
-// one frame's destination; finish is called only after that destination is filled.
-// Control frames do not touch this state. Release on connection termination.
-//
-// A text message is checked for UTF-8 as its bytes arrive: message_receive
-// scans each chunk copied into the destination and message_finish scans what
-// is left when the frame ends. utf8_state carries a code point split across
-// chunks and frames and utf8_checked counts the bytes already scanned, so the
-// message fails at the first bad byte rather than at the end of its frame or
-// message (RFC 6455 §8.1).
 Message_State :: struct {
 	message:                   [dynamic]u8,
 	message_opcode:            Opcode,
@@ -40,25 +25,18 @@ Message_State :: struct {
 	utf8_checked:              int,
 }
 
-// Where an incremental UTF-8 scan stands (RFC 3629 §4): .Accept between code
-// points, .Reject after an ill-formed byte, and otherwise the bytes the
-// current code point still needs. Overlong forms, surrogates and code points
-// above U+10FFFF are refused; noncharacters are well-formed.
 UTF8_State :: enum u8 {
 	Accept,
 	Reject,
-	Need_1,      // one continuation byte, 80..BF
-	Need_2,      // two continuation bytes
-	Need_3,      // three continuation bytes
-	After_E0,    // A0..BF, then one more: no overlong three-byte form
-	After_ED,    // 80..9F, then one more: no surrogate
-	After_F0,    // 90..BF, then two more: no overlong four-byte form
-	After_F4,    // 80..8F, then two more: nothing above U+10FFFF
+	Need_1,
+	Need_2,
+	Need_3,
+	After_E0,
+	After_ED,
+	After_F0,
+	After_F4,
 }
 
-// Advances the scan over bytes and stops at the first ill-formed byte. The
-// input is complete UTF-8 only when the result is .Accept; any other state
-// but .Reject is a code point still open at the end of bytes.
 utf8_scan :: proc(state: UTF8_State, bytes: []u8) -> UTF8_State {
 	state := state
 
@@ -107,7 +85,6 @@ utf8_scan :: proc(state: UTF8_State, bytes: []u8) -> UTF8_State {
 	return state
 }
 
-// Whether bytes are complete, well-formed UTF-8.
 utf8_well_formed :: proc(bytes: []u8) -> bool {
 	return utf8_scan(.Accept, bytes) == .Accept
 }
@@ -180,13 +157,6 @@ message_prepare :: proc(
 	return state.message[old_size:], {}
 }
 
-// Checks the next count bytes of the destination message_prepare returned,
-// once they have been copied (and unmasked) into it, so a text message fails
-// at the first ill-formed byte while the rest of its frame is still on the
-// wire. On .Invalid_UTF8 the message is dropped, as message_finish drops it;
-// the caller stops filling the destination and closes with 1007. Binary
-// messages are not scanned. Calling it is optional: message_finish scans
-// whatever was not.
 message_receive :: proc(state: ^Message_State, count: int) -> Error {
 	assert(state != nil && !state.message_ready)
 	assert(count >= 0 && state.utf8_checked + count <= len(state.message))
@@ -226,7 +196,6 @@ message_finish :: proc(state: ^Message_State, final: bool) -> Error {
 	return {}
 }
 
-// Forgets a text message that is not UTF-8.
 message_drop_invalid :: proc(state: ^Message_State) {
 	clear(&state.message)
 	state.fragmented = false
@@ -234,7 +203,6 @@ message_drop_invalid :: proc(state: ^Message_State) {
 	state.utf8_checked = 0
 }
 
-// Retains a complete message on undersized output, so callers can retry delivery.
 message_deliver :: proc(state: ^Message_State, dst: []u8) -> (Opcode, int, Error) {
 	assert(state != nil && state.message_ready)
 

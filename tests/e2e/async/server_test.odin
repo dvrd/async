@@ -1,11 +1,5 @@
 package async_e2e
 
-// The unified server (src/server.odin) over real loopback sockets: curl over
-// HTTP/1.1, HTTP/2 and HTTP/3 against one handler, cleartext HTTP/2 with prior
-// knowledge, HTTP/1.1 requests that see request_closed after their response,
-// and a shutdown that resets a request still open at its deadline. The
-// unified client's tests (client_test.odin) use the same site.
-
 import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
@@ -22,15 +16,8 @@ import async "shared:async"
 import "shared:async/tls"
 
 US_ECHO_BYTES :: 20000
-// /slow answers this long after it arrived, from a Deferred another thread
-// completes.
 US_SLOW :: 100 * time.Millisecond
-// /late-head answers this long after it arrived: past UC_HEAD_TIMEOUT, the
-// head_timeout of the client that asks, and after that test's other
-// exchanges ended (client_test.odin). Scaled with that bound (UC_HEAD_SCALE).
 US_LATE_HEAD :: UC_PACED_DOWNLOAD + UC_HEAD_SCALE * 2 * time.Second
-// /poll answers this long after it arrived, with a deadline of its own
-// (response_deadline) 10 s away.
 US_POLL :: time.Second
 
 US_Route :: enum {
@@ -39,53 +26,28 @@ US_Route :: enum {
 	Echo,
 	Slow,
 	Hold,
-	// A head and five of a hundred body bytes, then nothing.
 	Part,
-	// A head and five of a hundred body bytes, the rest US_LATE_BODY after
-	// the request arrived (client_idle_test.odin).
 	Late_Body,
-	// "trailed" and the trailer x-checksum: abc (HTTP/2 only; response_trailers
-	// says .Unsupported_Operation elsewhere).
 	Trailers,
 	Ws,
 	Ws_Strict,
-	// As /ws, with an on_close that destroys the session.
 	Ws_Destroy,
-	// A session the handler keeps past its request: never destroyed until
-	// the test does, after the server (US_App.kept).
 	Ws_Keep,
-	// ub_handler's routes (response_bytes).
 	Bytes,
 	Big,
 	Huge,
-	// H1R_STREAM_BYTES as fast as the exchange takes them (http1_rate_test.odin).
 	Stream,
-	// Like /slow, answered US_LATE_HEAD after it arrived (client_test.odin).
 	Late_Head,
-	// Like /slow, answered US_POLL after it arrived, past a short
-	// response_timeout, under its own response_deadline.
 	Poll,
-	// The value request_header gives for cookie.
 	Cookie,
-	// The request's x-padded value in brackets, answered with the field
-	// x-padded set to US_PADDED, which carries SP and HTAB at either end.
 	Padded,
-	// H1_GZIP_TEXT gzip-coded, with Content-Length and Content-Encoding,
-	// under the server's coding limit; unencoded when the limit is full.
 	Gzip,
-	// Holds a Brotli decoder in the server's coding limit until the test
-	// destroys it (US_App.coding_held); 503 when the limit refuses it. It
-	// passes no limit: in a handler the server's is the default.
 	Coding_Hold,
-	// "ok", with two set-cookie fields: a=1 and b=2.
 	Set_Cookies,
 }
 
-// The value /padded sets on its response; the peer receives "padded value".
 US_PADDED :: " \tpadded value\t "
 
-
-// A unified server on its accept task, and what its handler saw.
 US_App :: struct {
 	r:           ^async.Runtime,
 	task:        async.Task,
@@ -100,65 +62,38 @@ US_App :: struct {
 	ready:       sync.Sema,
 	done:        sync.Sema,
 	finished:    bool,
-	// Per protocol: requests seen, requests closed after their answer, and
-	// requests reset.
 	requests:    [async.Protocol]int,
 	closed:      [async.Protocol]int,
 	resets:      [async.Protocol]int,
-	// /hold: the handler is waiting; then it saw the request reset.
 	hold_open:   bool,
 	hold_reset:  bool,
-	// Websocket sessions that ended cleanly, per protocol, and requests the
-	// policy refused.
 	ws_closed:   [async.Protocol]int,
 	ws_resets:   [async.Protocol]int,
 	ws_refused:  int,
-	// The open websocket session, per protocol, while its handler holds it.
 	ws_session:  [async.Protocol]^async.WS_Session,
-	// /ws-keep's requests, with their sessions, kept past the server.
 	kept:        [async.Protocol]^US_Req,
-	// The path and upgrade a websocket request's handler read on its closing
-	// call, per protocol.
 	ws_end_head:   [async.Protocol][64]u8,
 	ws_end_head_n: [async.Protocol]int,
-	// What response_trailers returned for /trailers, per protocol.
 	trailer_error: [async.Protocol]async.Error,
-	// What ws_accept returned for a config without on_message, per protocol.
 	ws_config_error: [async.Protocol]async.Error,
-	// What request_failure returned on a handler's closing call, per
-	// protocol, and how many closing calls recorded one (the count is
-	// stored last, so it is the flag to wait on).
 	failure:       [async.Protocol]async.Error,
 	failure_seen:  [async.Protocol]int,
-	// The handler; nil is us_handler.
 	handler:       async.Handler,
-	// ub_handler: the bodies of /big and /huge, and per protocol the answers
-	// response_bytes refused, the second answers refused with .Wrong_Phase,
-	// and the refusals with .Capacity.
 	big:           []u8,
 	huge:          []u8,
 	bytes_failed:  [async.Protocol]int,
 	wrong_phase:   [async.Protocol]int,
 	capacity:      [async.Protocol]int,
-	// uz_handler, per protocol: the answers response_send refused, and the
-	// exchanges exchange_cancel ended after it.
 	send_failed:   [async.Protocol]int,
 	cancelled:     [async.Protocol]int,
-	// up_handler, per protocol: request_peer_identity of /certified and of /anonymous.
 	peers:         [async.Protocol][2]async.Peer_Identity,
-	// What response_deadline returned for /poll.
 	deadline_error: async.Error,
-	// /coding-hold: the decoder held in the server's coding limit.
 	coding_held:    async.Body_Decoder,
-	// uk_handler, per protocol: the closing calls it saw.
 	closing:        [async.Protocol]int,
-	// uh_handler, per protocol and head (UH_PATHS): what response_send
-	// returned, and whether it ran.
 	head_error:     [async.Protocol][len(UH_PATHS)]async.Error,
 	head_seen:      [async.Protocol][len(UH_PATHS)]bool,
 }
 
-// One request's handler state, in request.user.
 US_Req :: struct {
 	app:      ^US_App,
 	route:    US_Route,
@@ -170,7 +105,6 @@ US_Req :: struct {
 	out:      [160]u8,
 	session:  async.WS_Session,
 	ws:       bool,
-	// /stream: the response was sent, and the octets submitted.
 	streaming: bool,
 	streamed:  int,
 }
@@ -242,8 +176,6 @@ us_protocol_name :: proc(p: async.Protocol) -> string {
 	return "?"
 }
 
-// A port free for both TCP and UDP on loopback, so one Client reaches the
-// server's TCP listener and its HTTP/3 listener at the same port, as on 443.
 us_shared_port :: proc() -> int {
 	for _ in 0 ..< 32 {
 		listener, port := loopback_listener()
@@ -258,12 +190,6 @@ us_shared_port :: proc() -> int {
 	return 0
 }
 
-// Completes producer from another thread once delay has passed since
-// started by the tick clock the handlers compare with. Not after a plain
-// time.sleep(delay): on Linux it sleeps on CLOCK_MONOTONIC, which NTP may run
-// up to 500 ppm fast against the CLOCK_MONOTONIC_RAW of tick_now, so a 36 s
-// sleep could end before 36 s of ticks had passed. The handler then saw its
-// time not yet come, returned .Waiting, and nothing woke it again.
 us_complete_after :: proc(producer: async.Deferred_Producer, started: time.Tick, delay: time.Duration) {
 	US_Completion :: struct {
 		producer: async.Deferred_Producer,
@@ -287,10 +213,6 @@ us_runtime :: proc(r: ^async.Runtime) {
 	assert(async.start(r) == nil)
 }
 
-// TLS with the HTTP/3 test certificate (synthetic.invalid), for TCP and QUIC.
-// The handshake's bound is a hang guard (UC_GUARD): the default ten seconds
-// do not hold for a client that finishes several handshakes on one starved
-// task.
 us_tls :: proc(app: ^US_App) -> async.Accept_TLS_Config {
 	if app.store == nil {
 		store, error := async.certificate_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
@@ -328,9 +250,6 @@ us_start :: proc(t: ^testing.T, app: ^US_App, r: ^async.Runtime, config: async.S
 	return testing.expectf(t, app.begin_error == nil && (app.port > 0 || app.quic_port > 0), "server_begin: %v", app.begin_error)
 }
 
-// us_start at a port free for both TCP and UDP (us_shared_port), with QUIC at
-// the same port when .HTTP3 is offered. Tests run in parallel, so another may
-// take the port between the probe and the bind: a bind failure tries another.
 us_start_shared :: proc(t: ^testing.T, app: ^US_App, r: ^async.Runtime, config: async.Server_Config) -> bool {
 	for _ in 0 ..< 8 {
 		port := us_shared_port()
@@ -361,7 +280,6 @@ us_start_shared :: proc(t: ^testing.T, app: ^US_App, r: ^async.Runtime, config: 
 		if !async.is_network_error(app.begin_error) {
 			break
 		}
-		// The task retires; start over with a fresh record.
 		testing.expect(t, sync.sema_wait_with_timeout(&app.done, 5 * time.Second), "the failed server retired")
 		app.begun, app.finished, app.begin_error = false, false, {}
 	}
@@ -388,13 +306,10 @@ us_resume :: proc(data: rawptr) -> async.Resume_Result {
 	return async.server_resume(&app.server)
 }
 
-// Shuts the server down and waits for its task to retire.
 us_stop :: proc(t: ^testing.T, app: ^US_App, grace: time.Duration = time.Second) {
 	if !intrinsics.atomic_load(&app.finished) {
 		async.server_shutdown(&app.server, async.deadline_after(app.r, grace))
 	}
-	// A hang guard: the server retires at the shutdown's deadline, however
-	// late a loaded host runs it.
 	retired := sync.sema_wait_with_timeout(&app.done, 30 * time.Second)
 	testing.expect(t, retired, "the server retired after its shutdown")
 	if !retired {
@@ -410,13 +325,11 @@ us_end :: proc(t: ^testing.T, app: ^US_App) {
 	}
 }
 
-// Records request_failure on a handler's closing call.
 us_record_failure :: proc(app: ^US_App, r: ^async.Server_Request, protocol: async.Protocol) {
 	app.failure[protocol] = async.request_failure(r)
 	intrinsics.atomic_add(&app.failure_seen[protocol], 1)
 }
 
-// Waits, as a hang guard, until the handler recorded a failure on protocol.
 us_wait_failure :: proc(t: ^testing.T, app: ^US_App, protocol: async.Protocol) -> bool {
 	start := time.tick_now()
 	for intrinsics.atomic_load(&app.failure_seen[protocol]) == 0 && time.tick_since(start) < 30 * time.Second {
@@ -426,9 +339,6 @@ us_wait_failure :: proc(t: ^testing.T, app: ^US_App, protocol: async.Protocol) -
 	return testing.expectf(t, intrinsics.atomic_load(&app.failure_seen[protocol]) > 0, "%v: the handler saw its request close", protocol)
 }
 
-// us_release frees the request state us_handler keeps in r.user. It runs when
-// the request closes and before an early .Done, after which the handler is not
-// called again.
 us_release :: proc(r: ^async.Server_Request, q: ^US_Req) {
 	async.exchange_destroy(&q.x)
 	delete(q.body)
@@ -452,12 +362,8 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 				intrinsics.atomic_add(&app.closed[protocol], 1)
 			}
 			if q.ws {
-				// The request's strings stay valid until .Done, after the
-				// session ended too.
 				head := fmt.bprintf(app.ws_end_head[protocol][:], "%s %s", async.request_path(r), async.request_upgrade(r))
 				app.ws_end_head_n[protocol] = len(head)
-				// The session's own view: HTTP/2 may see the stream reset after
-				// a clean close, when the client drops its exchange.
 				if closing, ended := async.ws_session_closed(&q.session); ended && closing.clean {
 					intrinsics.atomic_add(&app.ws_closed[protocol], 1)
 				}
@@ -466,7 +372,6 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 				}
 				intrinsics.atomic_store(&app.ws_session[protocol], nil)
 				if q.route == .Ws_Keep {
-					// Kept, session and all: the test destroys it late.
 					intrinsics.atomic_store(&app.kept[protocol], q)
 					r.user = nil
 					return .Done
@@ -487,7 +392,6 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		intrinsics.atomic_add(&app.requests[protocol], 1)
 	}
 	if q.answered {
-		// Wait for request_closed.
 		return .Waiting
 	}
 
@@ -547,14 +451,11 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 			us_complete_after(producer, q.started, US_SLOW)
 		}
 		if time.tick_since(q.started) < US_SLOW {
-			// Woken before the worker finished: not the completion.
 			return .Waiting
 		}
 		text := fmt.bprintf(q.out[:], "slow %s", us_protocol_name(protocol))
 		us_answer(w, q, 200, transmute([]u8)text)
 	case .Ws, .Ws_Strict, .Ws_Destroy, .Ws_Keep:
-		// /ws accepts any origin; /ws-strict has no origin policy, so a
-		// request that carries an Origin is refused with 403.
 		policy: async.WS_Accept_Policy
 		if q.route != .Ws_Strict {
 			policy.origin = proc(origin: string, user: rawptr) -> bool {return true}
@@ -630,8 +531,6 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		assert(async.response_send(w, &q.x) == nil)
 		q.answered = true
 	case .Gzip:
-		// An encoder's state (about 800 KB for gzip) is past a request's
-		// arena: the handler's own allocator.
 		allocator := runtime.heap_allocator()
 		encoded, _ := async.coding_encode_smaller(.Gzip, transmute([]u8)string(H1_GZIP_TEXT), allocator, limit = async.request_coding_limit(r))
 		defer delete(encoded, allocator)
@@ -679,11 +578,6 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 	return .Waiting
 }
 
-// A handler with no state of its own: it answers through response_bytes and
-// returns .Done at once. /bytes: 201 with x-answer and a body naming the
-// protocol and method, from a buffer gone once it returns, then a second
-// answer, which must be refused. /big and /huge: app.big and app.huge.
-// Anything else: 404 through response_text.
 ub_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	app := cast(^US_App)user
 	protocol := async.request_protocol(r)
@@ -714,8 +608,6 @@ ub_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 	return .Done
 }
 
-// A tracking allocator for a server's Server_Config.allocator: it must hold
-// nothing once the server retired.
 us_expect_no_leaks :: proc(t: ^testing.T, tracking: ^mem.Tracking_Allocator) {
 	sync.mutex_lock(&tracking.mutex)
 	defer sync.mutex_unlock(&tracking.mutex)
@@ -744,11 +636,6 @@ us_count :: proc(counts: ^[async.Protocol]int, p: async.Protocol) -> int {
 	return intrinsics.atomic_load(&counts[p])
 }
 
-// curl over HTTP/1.1, HTTP/2 and HTTP/3 against one handler on one server:
-// each protocol's request reaches it as that protocol, a POST body is read
-// through request_body_read, and every answered request saw request_closed
-// without a reset. The test fails, never skips, without a curl that speaks
-// HTTP/3.
 @(test)
 server_serves_each_protocol_with_one_handler :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 600 * time.Second)
@@ -826,9 +713,6 @@ server_serves_each_protocol_with_one_handler :: proc(t: ^testing.T) {
 	us_end(t, app)
 }
 
-// A client may split its cookie into one field per crumb over HTTP/2 and
-// HTTP/3, as curl does: request_header gives them back as one value joined
-// with "; " in field order (RFC 9113 section 8.2.3, RFC 9114 section 4.2.1).
 @(test)
 server_joins_split_cookie_fields :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 240 * time.Second)
@@ -862,10 +746,6 @@ server_joins_split_cookie_fields :: proc(t: ^testing.T) {
 	us_end(t, app)
 }
 
-// A field value a handler sets with SP and HTAB at either end goes out
-// without them over each protocol (RFC 9110 section 5.5), where HTTP/2 and
-// HTTP/3 would otherwise make it malformed (RFC 9113 section 8.2.1, RFC 9114
-// section 4.2): curl receives "padded value" and the response itself.
 @(test)
 server_trims_padded_response_values_over_each_protocol :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 300 * time.Second)
@@ -908,12 +788,6 @@ server_trims_padded_response_values_over_each_protocol :: proc(t: ^testing.T) {
 	us_end(t, app)
 }
 
-// A client that sends expect: 100-continue waits for a 100 (Continue) before it
-// sends the body (RFC 9110 section 10.1.1). curl waits up to its
-// --expect100-timeout, here past its --max-time: over each protocol the POST
-// is answered, which it can only be when the 100 came. Both times are hang
-// guards, as is --connect-timeout, which also bounds curl's QUIC handshake
-// (10 s without it, which a loaded host can pass).
 @(test)
 server_answers_expect_continue_over_each_protocol :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 300 * time.Second)
@@ -966,9 +840,6 @@ server_answers_expect_continue_over_each_protocol :: proc(t: ^testing.T) {
 	us_end(t, app)
 }
 
-// Server_Config.no_continue reaches every protocol: no 100 (Continue) comes,
-// so curl sends the body only once its --expect100-timeout (2 s) ran out, and
-// the POST is still answered.
 @(test)
 server_no_continue_sends_no_100_over_each_protocol :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 300 * time.Second)
@@ -1024,9 +895,6 @@ server_no_continue_sends_no_100_over_each_protocol :: proc(t: ^testing.T) {
 	us_end(t, app)
 }
 
-// Cleartext: HTTP/1.1 with keep-alive, where each request sees request_closed
-// after its response, and HTTP/2 with prior knowledge when the server speaks
-// nothing else.
 @(test)
 server_cleartext_http1_and_prior_knowledge_http2 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1042,7 +910,6 @@ server_cleartext_http1_and_prior_knowledge_http2 :: proc(t: ^testing.T) {
 	defer free(app, runtime.heap_allocator())
 	if us_start(t, app, &r, {}) {
 		base := fmt.tprintf("http://127.0.0.1:%d", app.port)
-		// Three requests on one connection.
 		command := [?]string {
 			curl, "--http1.1", "-sS", "--max-time", "15", "-w", " %{num_connects}\n",
 			fmt.tprintf("%s/hello?1", base), fmt.tprintf("%s/hello?2", base), fmt.tprintf("%s/missing", base),
@@ -1080,13 +947,6 @@ server_cleartext_http1_and_prior_knowledge_http2 :: proc(t: ^testing.T) {
 	end_runtime(t, &r2)
 }
 
-// A finished HTTP/2 response ends its stream on the DATA frame that carries
-// its last octet, not on a separate empty DATA frame the server writes later.
-// A client that has the whole body therefore has the stream's end, and when
-// it closes the connection right away, as curl does once it has a body of
-// the declared length, the request still closes without a reset. Before,
-// on Linux under load, the close sometimes came before the empty frame was
-// written, and the request ended reset with .Peer_Closed.
 @(test)
 server_h2_ends_a_response_on_its_last_data_frame :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1116,8 +976,6 @@ server_h2_ends_a_response_on_its_last_data_frame :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
-// response_deadline on HTTP/2: a handler that answers later than the
-// server's response_timeout keeps its request under a deadline of its own.
 @(test)
 server_response_deadline_outwaits_the_h2_response_timeout :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1144,10 +1002,6 @@ server_response_deadline_outwaits_the_h2_response_timeout :: proc(t: ^testing.T)
 	end_runtime(t, &r)
 }
 
-// A shutdown lets a request still open at its deadline be reset: its handler
-// sees request_closed with request_reset, and the server finishes. /hold is
-// never answered and no timer of the server ends it, so only the shutdown's
-// deadline lets the server retire within us_stop's hang guard.
 @(test)
 server_shutdown_resets_what_is_open_at_its_deadline :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1177,10 +1031,6 @@ server_shutdown_resets_what_is_open_at_its_deadline :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
-// The unified server reports what its HTTP/3 listeners asked the system for
-// as their UDP receive buffer, and the smallest buffer one of them was
-// granted. No system grants an unprivileged socket 1 GiB, so a server asking
-// for it sees less granted, as a host checks for.
 @(test)
 server_h3_stats_report_the_receive_buffer :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1212,9 +1062,6 @@ server_h3_stats_report_the_receive_buffer :: proc(t: ^testing.T) {
 	testing.expect_value(t, async.server_h3_stats(nil), async.H3_Server_Stats{})
 }
 
-// A cancelled server waits for every HTTP/3 listener of its port before it
-// reports .Done: the ones on other workers end on their own tasks and wake
-// the accept task, and server_destroy finds them gone.
 @(test)
 server_cancel_waits_for_every_http3_listener :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1239,9 +1086,6 @@ server_cancel_waits_for_every_http3_listener :: proc(t: ^testing.T) {
 	us_end(t, app)
 }
 
-// request_failure of a request the shutdown reset at its deadline is
-// .Host_Cancelled on every protocol: /hold is open on each, and the server
-// stops 200 ms after the shutdown began.
 @(test)
 server_shutdown_failure_is_host_cancelled_on_every_protocol :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -1293,9 +1137,6 @@ server_shutdown_failure_is_host_cancelled_on_every_protocol :: proc(t: ^testing.
 	}
 }
 
-// A request nobody answers ends at its server's timer: request_failure is
-// .Deadline_Exceeded, over HTTP/3 (request_timeout) as over HTTP/2
-// (response_timeout).
 @(test)
 server_request_timeout_reads_deadline_exceeded :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -1338,8 +1179,6 @@ server_request_timeout_reads_deadline_exceeded :: proc(t: ^testing.T) {
 	}
 }
 
-// Sends bytes on a raw TCP connection to the server and reads what comes back
-// until the server closes.
 us_raw_exchange :: proc(t: ^testing.T, port: int, request: string, received: []u8) -> int {
 	client, dialed := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	if !testing.expectf(t, dialed == nil, "dial: %v", dialed) {
@@ -1360,11 +1199,6 @@ us_raw_exchange :: proc(t: ^testing.T, port: int, request: string, received: []u
 	return got
 }
 
-// Server_Config.max_encoders caps the heavy codecs the handlers run at once,
-// through request_coding_limit and by default: with a Brotli decoder held by
-// a handler that passed no limit, a response the handler would compress goes
-// out unencoded, and once it is released the next is encoded again. A
-// handler's codecs with no limit were not counted.
 @(test)
 server_sends_a_response_unencoded_past_its_coding_limit :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1396,9 +1230,6 @@ server_sends_a_response_unencoded_past_its_coding_limit :: proc(t: ^testing.T) {
 	us_end(t, app)
 }
 
-// A plaintext HTTP request sent to the TLS listener is answered as Go's
-// net/http answers it, a 400 the client can show; other bytes that are not
-// TLS still get the unexpected_message alert.
 @(test)
 server_answers_plaintext_http_on_its_tls_port_with_a_400 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1425,10 +1256,6 @@ server_answers_plaintext_http_on_its_tls_port_with_a_400 :: proc(t: ^testing.T) 
 	us_end(t, app)
 }
 
-// A websocket client over one protocol, on its own task: HTTP/1.1 through
-// ws_dial_*, HTTP/2 through ws_connect_h2 on its own H2_Client, HTTP/3
-// through ws_connect_h3 on a pool. It sends one text, closes once the echo
-// came back, and records what it saw.
 USW_Client :: struct {
 	r:         ^async.Runtime,
 	task:      async.Task,
@@ -1450,11 +1277,8 @@ USW_Client :: struct {
 	connected: bool,
 	ended:     bool,
 	failed:    bool,
-	// Keep the session open after the echo (it never closes it itself);
-	// echoed is set once the echo came back.
 	hold:      bool,
 	echoed:    bool,
-	// Results.
 	status:    int,
 	sent:      [32]u8,
 	sent_n:    int,
@@ -1681,11 +1505,6 @@ usw_wait :: proc(t: ^testing.T, c: ^USW_Client) {
 	}
 }
 
-// ws_accept over each protocol at one port: the HTTP/1.1
-// upgrade hands its Stream to the session, HTTP/2 and HTTP/3 accept extended
-// CONNECT (Server_Config.websocket); every session echoes and closes cleanly,
-// and its handler sees request_closed with the session ended cleanly. A
-// request the policy refuses is answered 403.
 @(test)
 server_accepts_websockets_over_each_protocol :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -1719,7 +1538,6 @@ server_accepts_websockets_over_each_protocol :: proc(t: ^testing.T) {
 		c.protocol = async.Protocol(min(i, 2))
 		c.port, c.roots, c.pool, c.path = port, roots, pool, "/ws"
 	}
-	// The fourth asks /ws-strict with an Origin over HTTP/1.1: refused.
 	clients[3].protocol = .HTTP1
 	clients[3].path, clients[3].origin = "/ws-strict", "https://elsewhere.invalid"
 	for &c in clients {
@@ -1751,7 +1569,6 @@ server_accepts_websockets_over_each_protocol :: proc(t: ^testing.T) {
 		head := string(app.ws_end_head[p][:app.ws_end_head_n[p]])
 		testing.expectf(t, head == "/ws websocket", "%v: the closing call read the request's path and upgrade: %q", p, head)
 	}
-	// HTTP/1.1 reports the end of its session itself: clean, so not reset.
 	testing.expect_value(t, us_count(&app.ws_resets, .HTTP1), 0)
 	log.infof("websocket requests reset per protocol: %v", app.ws_resets)
 	h3e_pool_destroy(t, pool)
@@ -1759,11 +1576,6 @@ server_accepts_websockets_over_each_protocol :: proc(t: ^testing.T) {
 	us_end(t, app)
 }
 
-// A websocket session never ends by itself, so server_shutdown closes each
-// open one with 1001 (going away, RFC 6455 section 7.4.1), over HTTP/1.1,
-// HTTP/2 and HTTP/3 alike: with a zero deadline (wait however long the open
-// requests take) each client sees the server's Close 1001, answers it, and
-// the server retires; its handler sees each session end cleanly, not reset.
 @(test)
 server_shutdown_closes_open_websocket_sessions :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -1819,9 +1631,6 @@ server_shutdown_closes_open_websocket_sessions :: proc(t: ^testing.T) {
 		return
 	}
 
-	// A hang guard (UC_GUARD): the HTTP/3 connection's second GOAWAY goes out
-	// one PTO after the first, and a starved peer's RTT samples stretched the
-	// PTO past 13 s with three sanitized suites at once.
 	async.server_shutdown(&app.server, {})
 	retired := sync.sema_wait_with_timeout(&app.done, UC_GUARD)
 	testing.expect(t, retired, "the server retired after a shutdown with a zero deadline")
@@ -1843,7 +1652,6 @@ server_shutdown_closes_open_websocket_sessions :: proc(t: ^testing.T) {
 	us_end(t, app)
 }
 
-// Whether p lies in a block tracking holds.
 us_tracked :: proc(tracking: ^mem.Tracking_Allocator, p: rawptr) -> bool {
 	sync.mutex_lock(&tracking.mutex)
 	defer sync.mutex_unlock(&tracking.mutex)
@@ -1856,9 +1664,6 @@ us_tracked :: proc(tracking: ^mem.Tracking_Allocator, p: rawptr) -> bool {
 	return false
 }
 
-// A server session's buffers and queued messages are the server's memory:
-// one slot of its ws.session pool, reserved at startup, over HTTP/1.1,
-// HTTP/2 and HTTP/3, with nothing from an allocator.
 @(test)
 server_websocket_sessions_take_a_slot_of_the_server :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -1911,7 +1716,6 @@ server_websocket_sessions_take_a_slot_of_the_server :: proc(t: ^testing.T) {
 		if !testing.expectf(t, session != nil, "%v: the handler holds its session", p) {
 			continue
 		}
-		// One slot of the server's ws.session pool holds them all.
 		slot := uintptr(session._slot)
 		testing.expectf(t, slot != 0, "%v: the session holds a slot", p)
 		bytes := uintptr(session._layout.bytes)
@@ -1941,13 +1745,8 @@ server_websocket_sessions_take_a_slot_of_the_server :: proc(t: ^testing.T) {
 	us_expect_no_leaks(t, &tracking)
 }
 
-// /big's body where curl gives up once the head announced it: anything over
-// curl's --max-filesize.
 UB_ABANDONED :: 1 << 20
-// /big's body over a raw socket: more than loopback socket buffers hold, so a
-// client that stops reading leaves the response in progress.
 UB_BIG :: 4 << 20
-// /huge's body, over the HTTP/1.1 request budget, which /big fits.
 UB_HUGE :: 6 << 20
 UB_REQUEST_BYTES :: 5 << 20
 
@@ -1960,12 +1759,6 @@ ub_fill :: proc(n: int) -> []u8 {
 	return body
 }
 
-// response_bytes over HTTP/1.1, HTTP/2 and HTTP/3 from a handler that keeps no
-// state and returns .Done at once: status, header and body arrive, a HEAD gets
-// the head with the body's length and no body, a second answer is refused
-// with .Wrong_Phase, and a client that gives up on a large answer once its
-// head arrived ends the request. The server's allocator holds nothing once it
-// retired. The test fails, never skips, without a curl that speaks HTTP/3.
 @(test)
 server_response_bytes_answers_in_one_call :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 900 * time.Second)
@@ -2021,7 +1814,6 @@ server_response_bytes_answers_in_one_call :: proc(t: ^testing.T) {
 		testing.expectf(t, strings.contains(lower, fmt.tprintf("content-length: %d", length)), "%v: HEAD has the length: %q", p, output)
 		testing.expectf(t, !strings.contains(output, "bytes "), "%v: HEAD has no body: %q", p, output)
 
-		// curl gives up once the head announces more than it accepts.
 		big := [?]string {
 			curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60", "--max-filesize", "1000",
 			"-o", "/dev/null", fmt.tprintf("%s/big", base),
@@ -2040,11 +1832,6 @@ server_response_bytes_answers_in_one_call :: proc(t: ^testing.T) {
 	log.infof("response_bytes over three protocols took %v", time.tick_since(began))
 }
 
-// HTTP/1.1 over a raw socket, under a request budget: an answer over the
-// budget is refused with .Capacity and the abandoned request is answered 500;
-// a client that resets in the middle of a large answer, and one that stops
-// reading until a shutdown's deadline cancels its request, both end the
-// request. The server's allocator holds nothing once it retired.
 @(test)
 server_response_bytes_ends_with_its_request :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -2069,8 +1856,6 @@ server_response_bytes_ends_with_its_request :: proc(t: ^testing.T) {
 		allocator         = mem.tracking_allocator(&tracking),
 		scope             = scope,
 		connection_limits = {bytes = 128 << 20, streams = 16, jobs = 16},
-		// The client that stops reading is held by no stall window within
-		// us_stop's hang guard: only the shutdown's deadline ends it.
 		http1             = {request_limits = {bytes = UB_REQUEST_BYTES, streams = 4, jobs = 4}, write_timeout = 10 * time.Minute},
 	}
 	if !us_start(t, app, &r, config) {
@@ -2080,7 +1865,6 @@ server_response_bytes_ends_with_its_request :: proc(t: ^testing.T) {
 	}
 	endpoint := net.Endpoint{net.IP4_Loopback, app.port}
 
-	// Over the budget: .Capacity, then the 500 of an abandoned request.
 	refused, dialed := e2e_dial_tcp(endpoint)
 	assert(dialed == nil)
 	request := "GET /huge HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
@@ -2101,8 +1885,6 @@ server_response_bytes_ends_with_its_request :: proc(t: ^testing.T) {
 	testing.expectf(t, strings.has_prefix(string(answer[:]), "HTTP/1.1 500"), "answered 500: %q", string(answer[:min(len(answer), 80)]))
 	testing.expect_value(t, us_count(&app.capacity, .HTTP1), 1)
 
-	// A reset in the middle of the answer: the client reads a little and
-	// closes with unread bytes, which resets the connection.
 	reset, reset_dialed := e2e_dial_tcp(endpoint)
 	assert(reset_dialed == nil)
 	request = "GET /big HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
@@ -2113,7 +1895,6 @@ server_response_bytes_ends_with_its_request :: proc(t: ^testing.T) {
 	testing.expectf(t, received == nil && strings.has_prefix(string(first[:n]), "HTTP/1.1 200"), "the answer began: %q", string(first[:n]))
 	net.close(reset)
 
-	// A client that stops reading: the shutdown's deadline cancels it.
 	stuck, stuck_dialed := e2e_dial_tcp(endpoint)
 	assert(stuck_dialed == nil)
 	_, sent = net.send_tcp(stuck, transmute([]u8)request)
@@ -2130,14 +1911,9 @@ server_response_bytes_ends_with_its_request :: proc(t: ^testing.T) {
 	log.infof("response_bytes endings over HTTP/1.1 took %v", time.tick_since(began))
 }
 
-// Connections each pass of the early-answer test opens, one after another.
 US_EARLY_ROUNDS :: 20
-// The long answer's body: more than loopback takes in at once from a server
-// whose client does not read yet.
 US_EARLY_PAGE :: 256 * 1024
 
-// The early-answer tests' handler: /long answers 413 with US_EARLY_PAGE bytes,
-// anything else 413 "too large", before a byte of the request body was read.
 us_early_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	app := cast(^US_App)user
 	protocol := async.request_protocol(r)
@@ -2159,14 +1935,6 @@ us_early_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, us
 	return .Done
 }
 
-// A 413 sent while the client still uploads (RFC 9112 section 9.6): the answer
-// ends the connection with most of the body unread, and the client goes on
-// sending before it reads. The server reads out what still comes before it
-// closes, so every client reads the whole 413 and then the end: a socket closed
-// with input unread is answered with a reset, which can cost the client the
-// answer it had not read yet. /short answers "too large"; /long answers
-// US_EARLY_PAGE bytes, part of which may still be unsent when the server
-// closes.
 @(test)
 server_http1_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -2202,8 +1970,6 @@ server_http1_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
 			testing.expectf(t, sent == nil, "the head went out: %v", sent)
 			_, sent = net.send_tcp(client, body[:])
 			testing.expectf(t, sent == nil, "the first 16 KiB went out: %v", sent)
-			// More of the body: the server may already have answered and
-			// closed, and a send that fails ends it.
 			for _ in 0 ..< 16 {
 				if _, more := net.send_tcp(client, body[:]); more != nil {
 					break
@@ -2258,9 +2024,6 @@ server_http1_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
-// One client of an early answer over TLS, as early_tcp_round: the fork's
-// blocking TLS client sends head and the body blocks, then reads until
-// close_notify (the clean end), another failure or the end of the stream.
 early_tls_round :: proc(
 	endpoint: net.Endpoint,
 	roots: ^tls.Cert_Pool,
@@ -2304,7 +2067,6 @@ early_tls_round :: proc(
 		b = 'x'
 	}
 	for _ in 0 ..< 17 {
-		// The server may already have answered and closed.
 		if _, more := tls.write(conn, body[:]); more != nil {
 			break
 		}
@@ -2330,11 +2092,6 @@ early_tls_round :: proc(
 	return early_outcome(string(answer[:]), status, expected, failed), len(answer), fmt.tprintf("%v", failure)
 }
 
-// The early answer of us_early_handler over TLS: the unified server's close
-// sends close_notify, shuts its write side and reads out what the client still
-// sends before it closes, so every client reads the whole 413. Closed with
-// the upload unread, the socket would answer with a reset, which can cost
-// the client the part of the answer it had not read yet.
 @(test)
 server_https1_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -2379,9 +2136,6 @@ server_https1_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
 	us_end(t, app)
 }
 
-// Answers with an exchange (one header whose value lives in the exchange's
-// head storage), sends it, and cancels the exchange in the same call, as
-// response_send's contract allows.
 uz_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	app := cast(^US_App)user
 	q := cast(^US_Req)r.user
@@ -2425,12 +2179,6 @@ uz_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 	return .Waiting
 }
 
-// A handler that answers, then cancels its exchange in the same call: the
-// client sees a failed exchange on every protocol (HTTP/2 and HTTP/3 a reset
-// stream with no head) and the server one reset per protocol. Over HTTP/3 the
-// listener used to keep the head's values borrowed from the exchange and the
-// capsule read them after the cancel freed them (heap-use-after-free under
-// the address sanitizer).
 @(test)
 server_handler_cancels_after_answering :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -2482,13 +2230,6 @@ server_handler_cancels_after_answering :: proc(t: ^testing.T) {
 	}
 }
 
-// The heads uh_handler builds, each within the exchange's limits
-// (http.MAX_HEADERS fields, http.MAX_HEADER_SIZE octets of field lines): 100
-// short fields; one field whose line is 15000 octets; 60 fields of 150-octet
-// values; one field whose line fills the 16384 octets; one field at the
-// HTTP/3 block's bound, which every protocol sends (the section prefix 8,
-// :status 16, content-length 21, date 39 and x-big 5 + 6905 + 6 make the
-// 7000 octets h3_response_block_bound allows).
 UH_PATHS :: [?]string{"/fields-100", "/bytes-15k", "/fields-60-large", "/bytes-16k", "/block-edge"}
 
 uh_filled :: proc(n: int, allocator: runtime.Allocator) -> string {
@@ -2520,8 +2261,6 @@ uh_head :: proc(path: string, allocator: runtime.Allocator) -> []async.HTTP_Head
 	return headers[:]
 }
 
-// Answers each UH_PATHS head with an exchange and records what response_send
-// returned; a refused head is answered 500 "refused" with response_text.
 uh_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	app := cast(^US_App)user
 	q := cast(^US_Req)r.user
@@ -2568,11 +2307,6 @@ uh_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 	return .Waiting
 }
 
-// response_send checks a head the exchange accepted against what its protocol
-// can carry, at the call: each head either goes out (nil, status 200) or is
-// refused with .Capacity before anything was sent (the handler answers 500
-// instead); never a reset after a nil response_send, never .Invalid_Config for
-// a valid head.
 @(test)
 server_response_send_refuses_an_oversized_head_at_once :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -2595,8 +2329,6 @@ server_response_send_refuses_an_oversized_head_at_once :: proc(t: ^testing.T) {
 	jobs: [len(configs) * len(UH_PATHS)]UC_Job
 	for client in 0 ..< len(configs) {
 		for path, i in UH_PATHS {
-			// One at a time per client: an HTTP/3 pool's lanes are fewer
-			// than the heads.
 			n := client * len(UH_PATHS) + i
 			jobs[n] = {client = client, method = .GET, path = path, timeout = UC_GUARD, after = n if i > 0 else 0}
 		}
@@ -2629,9 +2361,6 @@ server_response_send_refuses_an_oversized_head_at_once :: proc(t: ^testing.T) {
 	}
 }
 
-// Answers with a head of about 2100 octets of field section, within the
-// server's own limits, records what response_send returned in head_error
-// (index 0), and request_failure on the closing call.
 ul_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	app := cast(^US_App)user
 	q := cast(^US_Req)r.user
@@ -2664,12 +2393,6 @@ ul_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 	return .Waiting
 }
 
-// A client that advertises SETTINGS_MAX_HEADER_LIST_SIZE of 1024 octets and a
-// response head of about 2100, within the server's own limits: response_send
-// takes it, the server finds on its first try to send it that the peer's
-// limit refuses it, and resets the stream at once. The client's exchange
-// fails with the reset, not at its 10 s deadline, and the handler's request
-// ends with .Capacity.
 @(test)
 server_resets_a_head_over_the_peers_list_size_at_once :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -2703,16 +2426,12 @@ server_resets_a_head_over_the_peers_list_size_at_once :: proc(t: ^testing.T) {
 	testing.expect(t, app.head_seen[.HTTP2][0], "the handler ran")
 	testing.expect_value(t, app.head_error[.HTTP2][0], nil)
 	testing.expectf(t, j.error != nil && j.status == 0, "the client got status %d, %v", j.status, j.error)
-	// The reset's failure, not the deadline's: a head retried until the
-	// stream's deadline fails .Deadline_Exceeded at 10 s.
 	testing.expectf(t, j.error == .Peer_Reset, "the exchange failed with %v after %v", j.error, took)
 	if failed {
 		testing.expectf(t, app.failure[.HTTP2] == .Capacity, "the request ended with %v, not .Capacity", app.failure[.HTTP2])
 	}
 }
 
-// Calls ws_accept with a config that has no on_message, records what it
-// returned and answers a plain 200.
 uw_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	app := cast(^US_App)user
 	if async.request_closed(r) {
@@ -2725,9 +2444,6 @@ uw_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 	return .Done
 }
 
-// ws_accept refuses a session config without on_message on every protocol:
-// the unified server never calls the handler while a session runs, so a
-// pull-mode session would take one message and stall for good.
 @(test)
 server_ws_accept_without_on_message_is_invalid_config :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -2770,15 +2486,12 @@ server_ws_accept_without_on_message_is_invalid_config :: proc(t: ^testing.T) {
 	}
 }
 
-// The mutual-TLS fixtures: a server certificate for localhost, a client
-// certificate, and the root that issued both.
 UP_ROOT :: #load("../../testdata/mtls/root.pem")
 UP_SERVER_CERT :: #load("../../testdata/mtls/server.pem")
 UP_SERVER_KEY :: #load("../../testdata/mtls/server-key.pem")
 UP_CLIENT_CERT :: #load("../../testdata/mtls/client.pem")
 UP_CLIENT_KEY :: #load("../../testdata/mtls/client-key.pem")
 
-// Records request_peer_identity: /certified in slot 0, anything else in slot 1.
 up_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	app := cast(^US_App)user
 	protocol := async.request_protocol(r)
@@ -2790,11 +2503,6 @@ up_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 	return .Done
 }
 
-// A server that asks for client certificates in tls.client_auth, which the
-// HTTP/3 listener takes too: a client that presents one is named by
-// request_peer_identity on each protocol (authenticated, with the SHA-256 of its
-// certificate), and a client that presents none is served with the zero
-// identity.
 @(test)
 server_request_peer_names_the_client_certificate :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -2872,10 +2580,6 @@ server_request_peer_names_the_client_certificate :: proc(t: ^testing.T) {
 	us_end(t, app)
 }
 
-// An absolute-form target over HTTP/1.1 reaches the handler as HTTP/2's and
-// HTTP/3's :path would (RFC 9112 section 3.2.2): request_path is the path and
-// query, request_authority the target's authority. A handler that routes on
-// the path sees "/hello?x" on every protocol.
 @(test)
 server_request_path_of_an_absolute_form_target :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -2910,9 +2614,6 @@ server_request_path_of_an_absolute_form_target :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
-// Answers with its own exchange (a hundred body bytes promised, five
-// submitted), then destroys the exchange, frees its state and returns .Done
-// in the same call: the handler abandons the request it answered.
 ua_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	app := cast(^US_App)user
 	if async.request_closed(r) {
@@ -2942,11 +2643,6 @@ ua_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 	return .Done
 }
 
-// A handler that answers, then destroys its exchange and returns .Done in the
-// same call: the request is abandoned (Handler's contract), the client never
-// gets the hundred bytes it was promised, and the server finishes. Over
-// HTTP/1.1 the connection used to keep pumping the exchange the handler had
-// freed (heap-use-after-free under the address sanitizer).
 @(test)
 server_handler_abandons_after_answering :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -2991,8 +2687,6 @@ server_handler_abandons_after_answering :: proc(t: ^testing.T) {
 	}
 }
 
-// Never answers and returns .Waiting on every call, its closing call
-// included, which it counts.
 uk_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	app := cast(^US_App)user
 	protocol := async.request_protocol(r)
@@ -3008,13 +2702,6 @@ uk_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 	return .Waiting
 }
 
-// A shutdown whose deadline cancels connections whose handler keeps returning
-// .Waiting, its closing call included: that call is the last on every
-// protocol, and the server finishes. Over HTTP/2 the connection's on_cancel
-// used to yield until the handler returned .Done, which it never does, and
-// the server never finished. The request records the server allocated are
-// freed with their requests: over HTTP/2 and HTTP/3 they used to be freed
-// only when the handler returned .Done.
 @(test)
 server_cancel_ends_a_handler_that_keeps_waiting :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -3070,7 +2757,6 @@ server_cancel_ends_a_handler_that_keeps_waiting :: proc(t: ^testing.T) {
 	}, context)
 	app := &site.app
 	protocols := [?]async.Protocol{.HTTP1, .HTTP2, .HTTP3}
-	// A hang guard: every request reached the handler.
 	start := time.tick_now()
 	for time.tick_since(start) < 30 * time.Second {
 		arrived := 0
@@ -3109,11 +2795,6 @@ server_cancel_ends_a_handler_that_keeps_waiting :: proc(t: ^testing.T) {
 	testing.expectf(t, records == 0, "no request record left allocated (%d)", records)
 }
 
-// A session whose on_close destroys it (ws_session_destroy allows that) over
-// each protocol: every client echoes and closes cleanly, and the handler's
-// closing call sees the request closed, not reset. Over HTTP/1.1 the server
-// used to read the end from the destroyed session, which answers "not
-// ended", and reported the clean close as a reset with .Handle_Closed.
 @(test)
 server_websocket_destroyed_in_on_close_ends_cleanly :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -3168,10 +2849,6 @@ server_websocket_destroyed_in_on_close_ends_cleanly :: proc(t: ^testing.T) {
 	for p in async.Protocol {
 		testing.expectf(t, us_count(&app.requests, p) == 1, "%v: one request (%d)", p, us_count(&app.requests, p))
 	}
-	// HTTP/1.1 reports the end of its session itself: clean, so not reset.
-	// HTTP/2 and HTTP/3 take it from the tunnel, which the client may reset
-	// once it dropped its exchange after the clean close (see
-	// server_accepts_websockets_over_each_protocol).
 	testing.expect_value(t, us_count(&app.ws_resets, .HTTP1), 0)
 	testing.expect_value(t, us_count(&app.resets, .HTTP1), 0)
 	testing.expect_value(t, us_count(&app.closed, .HTTP1), 1)
@@ -3182,11 +2859,6 @@ server_websocket_destroyed_in_on_close_ends_cleanly :: proc(t: ^testing.T) {
 	us_end(t, app)
 }
 
-// A session the handler keeps past its request, over each protocol (it
-// never calls ws_session_destroy), is destroyed only after the server is
-// gone: its connection's records, an HTTP/2 driver or an HTTP/3 listener,
-// are released by then, and the late destroy must touch none of them (the
-// address sanitizer reports a read of any), only the session's own storage.
 @(test)
 server_websocket_kept_past_the_server_is_destroyed_late :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -3230,8 +2902,6 @@ server_websocket_kept_past_the_server_is_destroyed_late :: proc(t: ^testing.T) {
 		q := intrinsics.atomic_load(&app.kept[p])
 		if !testing.expectf(t, q != nil, "%v: no session kept", p) do continue
 		testing.expectf(t, async.ws_session_valid(&q.session), "%v: the kept session is gone", p)
-		// Orphaned as its request ended: finished, over no transport, and
-		// referenced by no record.
 		testing.expectf(t, q.session._phase == .Finished, "%v: the kept session is %v", p, q.session._phase)
 		testing.expectf(t, q.session._transport == .None, "%v: the kept session is over %v", p, q.session._transport)
 		testing.expectf(t, q.session._owner_ref == nil, "%v: a record still refers to the kept session", p)
@@ -3246,8 +2916,6 @@ server_websocket_kept_past_the_server_is_destroyed_late :: proc(t: ^testing.T) {
 	us_end(t, app)
 }
 
-// Counts the allocations of a TLS record buffer's size (with room for a
-// counting allocator's header) on the heap.
 US_Record_Counter :: struct {
 	records: int,
 }
@@ -3274,9 +2942,6 @@ us_record_counter :: proc(c: ^US_Record_Counter) -> mem.Allocator {
 	}
 }
 
-// A host that sets its own TLS stream allocator gets the connections' record
-// buffers from it, as from any allocation of theirs; the server's pool serves
-// only the default and budget allocators.
 @(test)
 server_tls_record_buffers_come_from_the_hosts_allocator :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -3308,10 +2973,6 @@ server_tls_record_buffers_come_from_the_hosts_allocator :: proc(t: ^testing.T) {
 	us_end(t, app)
 }
 
-// A large response over TLS to a client that reads slowly: the kernel takes
-// part of each batch of records the server sends, and the rest follows from
-// where it stopped, no record sealed twice, so the client reads the body
-// whole and in order, over HTTP/1.1 and HTTP/2.
 @(test)
 server_tls_batches_survive_partial_sends :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)

@@ -2,7 +2,6 @@ package quic
 
 import "core:testing"
 
-// Caller storage for a model under test: init borrows the slices.
 Unit_Hold :: struct {
 	m:          Recovery,
 	ip, hp, ap: [8]Recovery_Packet,
@@ -164,7 +163,7 @@ pn_wire_length_follows_appendix_a_2 :: proc(t: ^testing.T) {
 	_, _, err = pn_wire_length(u64(1) << 62, false, 0)
 	testing.expect_value(t, err, Recovery_Error.Invalid_Input)
 	_, _, err = pn_wire_length(u64(1) << 33, true, 0)
-	testing.expect_value(t, err, Recovery_Error.Invalid_Input) // more than 4 bytes of gap
+	testing.expect_value(t, err, Recovery_Error.Invalid_Input)
 }
 
 @(test)
@@ -218,14 +217,12 @@ ecn_congestion_halves_once_per_recovery_period :: proc(t: ^testing.T) {
 	testing.expect(t, recovery_ecn_congestion(&h.m, 100, 2, 4))
 	testing.expect_value(t, h.m.congestion_window, 6000)
 	testing.expect(t, h.m.in_recovery)
-	// Packet 4 was sent before the recovery period began: no second event.
 	testing.expect(t, !recovery_ecn_congestion(&h.m, 120, 2, 4))
 	testing.expect_value(t, h.m.congestion_window, 6000)
-	h.m.recovery_first[2] = 5 // as recovery_emit sets it
+	h.m.recovery_first[2] = 5
 	testing.expect(t, recovery_ecn_congestion(&h.m, 300, 2, 5))
 	testing.expect_value(t, h.m.congestion_window, 3000)
 	testing.expect_value(t, h.m.ecn_congestion_events, 2)
-	// A change of network: what was numbered before it reports nothing.
 	h.m.spaces[2].next_send = 9
 	recovery_migrate_path(&h.m, 400)
 	testing.expect(t, !recovery_ecn_congestion(&h.m, 500, 2, 8))
@@ -264,16 +261,10 @@ reject_early_packets_retires_only_application_packets :: proc(t: ^testing.T) {
 early_key_discard_at_is_three_ptos_and_saturates :: proc(t: ^testing.T) {
 	h: Unit_Hold
 	unit_boot(t, &h, .Client)
-	// 333 + 4 * 166.5 + 25 = 1024 ms per PTO in the application space.
 	testing.expect_value(t, recovery_early_key_discard_at(&h.m, 1000), 1000 + 3 * 1024 * MICROS)
 	testing.expect_value(t, recovery_early_key_discard_at(&h.m, max(i64) - 10), max(i64))
 }
 
-// The length rounds the logarithm up (RFC 9000 A.2): one byte carries up to
-// 128 unacknowledged packets, two up to 2^15, three up to 2^23. With the
-// logarithm rounded down, 129 to 255 unacknowledged packets took one byte,
-// and a peer that had seen nothing past the acknowledged packet decoded a
-// different number.
 @(test)
 pn_wire_length_rounds_the_logarithm_up :: proc(t: ^testing.T) {
 	Case :: struct {
@@ -289,7 +280,6 @@ pn_wire_length_rounds_the_logarithm_up :: proc(t: ^testing.T) {
 		full := largest_acked + c.unacked
 		n, truncated, err := pn_wire_length(full, true, largest_acked)
 		testing.expectf(t, err == .None && n == c.nbytes, "%d unacknowledged: %d bytes (%v), want %d", c.unacked, n, err, c.nbytes)
-		// The peer's largest received packet may be the acknowledged one.
 		decoded, ok := pn_decode(true, largest_acked, truncated, n * 8)
 		testing.expectf(t, ok && decoded == full, "%d unacknowledged in %d bytes decoded %d, sent %d", c.unacked, n, decoded, full)
 	}

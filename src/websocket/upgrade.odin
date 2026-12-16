@@ -10,15 +10,6 @@ import "shared:async/http"
 MAX_UPGRADE_HEADER_SIZE :: 16384
 MAX_SUBPROTOCOL_SIZE :: 255
 
-// The Sec-WebSocket-Version values a server accepts (upgrade_version_number):
-// RFC 6455's 13, and the hybi drafts 8 (draft-ietf-hybi-thewebsocketprotocol-08
-// to -12) and 7 (-07), whose framing is 13's. A client always sends 13. The
-// drafts differ from 13 in two places, which the root's session follows
-// through Upgrade_Request.version: drafts 07 to 10 carry the client's origin
-// in Sec-WebSocket-Origin (Origin from draft 11 on), and their close codes
-// (section 7.4.1 of each) have 1004 for a message too big and no 1008 or
-// 1009; draft 07 has no 1007 either (close_code_valid,
-// close_code_for_version).
 VERSION_RFC :: 13
 VERSION_DRAFT_8 :: 8
 VERSION_DRAFT_7 :: 7
@@ -29,7 +20,7 @@ Upgrade_Options :: struct {
 }
 
 Upgrade_Response :: struct {
-	subprotocol: string, // Borrows the response header bytes.
+	subprotocol: string,
 }
 
 Upgrade_Error :: enum {
@@ -52,8 +43,6 @@ Upgrade_Error :: enum {
 	Duplicate_Accept,
 	Unoffered_Subprotocol,
 	Unsupported_Extensions,
-	// Server-side request validation (upgrade_request_validate,
-	// extended_connect_validate).
 	Invalid_Method,
 	Invalid_HTTP_Version,
 	Missing_Host,
@@ -63,49 +52,23 @@ Upgrade_Error :: enum {
 	Duplicate_Key,
 	Missing_Version,
 	Duplicate_Version,
-	// A version other than 13, 8 or 7: answered with 426 (upgrade_error_status).
 	Unsupported_Version,
 	Duplicate_Origin,
-	// An extended CONNECT whose :protocol is not "websocket": answered with
-	// 501 (upgrade_error_status).
 	Invalid_Protocol,
-	// A field an extended CONNECT must not carry: Upgrade or Connection (RFC
-	// 8441 section 5). Sec-WebSocket-Key is ignored there, since :protocol
-	// supersedes it (section 5). The root's ws_accept_h1 also answers it for
-	// an upgrade request with a body.
 	Unexpected_Field,
 	Too_Many_Subprotocols,
 }
 
-// The most subprotocols one request may offer (Saba websocket.odin:18).
 MAX_SUBPROTOCOLS :: 32
 
-// A validated upgrade request. Strings borrow the request's headers; offered
-// subprotocols are a prefix of the caller's slice, in the order offered.
 Upgrade_Request :: struct {
-	// The Sec-WebSocket-Key as received, for upgrade_accept_encoded; "" for an
-	// extended CONNECT, which has none.
 	key:          string,
-	// The Origin field, or Sec-WebSocket-Origin for versions 8 and 7.
 	origin:       string,
 	has_origin:   bool,
 	subprotocols: []string,
-	// The Sec-WebSocket-Version: VERSION_RFC, VERSION_DRAFT_8 or
-	// VERSION_DRAFT_7.
 	version:      int,
 }
 
-// Validates an HTTP/1.1 upgrade request (RFC 6455 section 4.2.1): GET,
-// HTTP/1.1, exactly one valid Host, Upgrade listing websocket, Connection
-// listing upgrade, exactly one Sec-WebSocket-Key of 16 bytes in strict
-// base64, exactly one Sec-WebSocket-Version (13, or the drafts 8 and 7 whose
-// framing is the same, upgrade_version_supported; any other is
-// Unsupported_Version, a 426), at most one valid Origin (for versions 8 and 7
-// also Sec-WebSocket-Origin, the drafts' name for it, which a version 13
-// request may carry but which is ignored there; both fields on one draft
-// request are Duplicate_Origin), and every Sec-WebSocket-Protocol field parsed
-// into offered. Extensions are ignored: none is ever accepted. Lifted from
-// Saba's request_fields (websocket/websocket.odin:855-942).
 upgrade_request_validate :: proc(
 	method, version: string,
 	headers: []http.Header,
@@ -195,16 +158,6 @@ upgrade_request_validate :: proc(
 	return fields.request, .None
 }
 
-// Validates an extended CONNECT that opens a WebSocket over HTTP/2 (RFC 8441
-// sections 4-5) or HTTP/3 (RFC 9220 section 3): CONNECT, :protocol
-// "websocket" (Invalid_Protocol otherwise), a valid :authority, a :path
-// starting with '/', exactly one supported sec-websocket-version (13, 8 or 7,
-// as upgrade_request_validate), and neither upgrade nor connection
-// (Unexpected_Field; RFC 8441 section 5 forbids them). A sec-websocket-key is
-// ignored, as section 5 says its processing is superseded by :protocol, and
-// key stays "". Origin (Sec-WebSocket-Origin for 8 and 7) and subprotocols as
-// upgrade_request_validate. Lifted from Saba's extended_connect
-// (websocket/websocket.odin:847-853).
 extended_connect_validate :: proc(
 	method, protocol, authority, path: string,
 	headers: []http.Header,
@@ -243,8 +196,6 @@ extended_connect_validate :: proc(
 		case http.ascii_equal_fold(name, "upgrade"), http.ascii_equal_fold(name, "connection"):
 			return {}, .Unexpected_Field
 		case http.ascii_equal_fold(name, "sec-websocket-key"):
-			// Not processed over HTTP/2 or HTTP/3 (RFC 8441 section 5); a
-			// client that reuses its HTTP/1.1 field set may still send one.
 		case:
 			if error := upgrade_request_common_field(&fields, name, value); error != .None {
 				return {}, error
@@ -261,20 +212,10 @@ extended_connect_validate :: proc(
 	return fields.request, .None
 }
 
-// Parses one Sec-WebSocket-Protocol value, a comma-separated list of tokens
-// with optional whitespace, into out. Empty list members are skipped; a value
-// with no token, a member that is not a token or longer than
-// MAX_SUBPROTOCOL_SIZE is Invalid_Subprotocol, a repeated token
-// Duplicate_Subprotocol, and more tokens than out (or MAX_SUBPROTOCOLS) hold
-// Too_Many_Subprotocols.
 subprotocols_parse :: proc(value: string, out: []string) -> (int, Upgrade_Error) {
 	return subprotocols_parse_into(value, out, 0)
 }
 
-// The status a refused upgrade is answered with: 426 Upgrade Required for an
-// unsupported version (RFC 6455 section 4.4), 501 Not Implemented for an
-// extended CONNECT to a protocol other than websocket (RFC 9110 section
-// 15.6.2), 400 otherwise.
 upgrade_error_status :: proc(error: Upgrade_Error) -> int {
 	#partial switch error {
 	case .Unsupported_Version:
@@ -286,9 +227,6 @@ upgrade_error_status :: proc(error: Upgrade_Error) -> int {
 	return 400
 }
 
-// The fields of a refusal: for Unsupported_Version, "Upgrade: websocket" and
-// "Sec-WebSocket-Version: 13, 8, 7", the versions accepted (RFC 6455 section
-// 4.4); none otherwise. Returns how many it wrote into out, at most len(out).
 upgrade_refusal_headers :: proc(error: Upgrade_Error, out: []http.Header) -> int {
 	if error != .Unsupported_Version {
 		return 0
@@ -299,12 +237,6 @@ upgrade_refusal_headers :: proc(error: Upgrade_Error, out: []http.Header) -> int
 	return copy(out, fields[:])
 }
 
-// The fields of an accepting response. With accept (upgrade_accept_encoded of
-// the request's key) it is the HTTP/1.1 101 form: Upgrade and
-// Sec-WebSocket-Accept (the encoder writes Connection). With accept "" it is
-// the extended CONNECT 2xx form, which carries neither. A protocol other than
-// "" adds Sec-WebSocket-Protocol. Returns how many it wrote, at most len(out).
-// The strings borrow accept and protocol.
 upgrade_response_headers :: proc(accept, protocol: string, out: []http.Header) -> int {
 	fields: [3]http.Header
 	count := 0
@@ -322,13 +254,6 @@ upgrade_response_headers :: proc(accept, protocol: string, out: []http.Header) -
 	return copy(out, fields[:count])
 }
 
-// The fields of a client's upgrade request. HTTP/1.1 (extended false): Upgrade,
-// Sec-WebSocket-Key (key in base64), Sec-WebSocket-Version; the encoder adds
-// Host and Connection. Extended CONNECT: sec-websocket-version only, in
-// lowercase. Both add Origin when origin is not "" and Sec-WebSocket-Protocol
-// listing subprotocols. The encoded key and the protocol list are written into
-// storage, which the returned fields borrow. Destination_Undersized when out
-// (5 fields at most) or storage is too small.
 upgrade_request_headers :: proc(
 	key: [16]u8,
 	origin: string,
@@ -411,13 +336,6 @@ upgrade_request_headers :: proc(
 	return count, .None
 }
 
-// Validates a server's answer to an upgrade request: for HTTP/1.1 a 101 with
-// Upgrade listing websocket, Connection listing upgrade and the
-// Sec-WebSocket-Accept that key expects (upgrade_response_field_validate); for
-// an extended CONNECT (extended true) any 2xx. Either way a selected
-// subprotocol must be one of offered and any Sec-WebSocket-Extensions is
-// Unsupported_Extensions, since none was offered. The response's subprotocol
-// borrows headers.
 upgrade_response_headers_validate :: proc(
 	status: int,
 	headers: []http.Header,
@@ -477,24 +395,17 @@ upgrade_response_headers_validate :: proc(
 	return fields.response, .None
 }
 
-// What request validation has seen so far.
 Upgrade_Request_Fields :: struct {
 	request:                                       Upgrade_Request,
 	offered:                                       []string,
 	offered_count:                                 int,
 	host_seen, upgrade_seen, connection_seen:      bool,
 	key_seen, version_seen:                        bool,
-	// The version named, 0 for one not supported.
 	version:                                       int,
-	// Sec-WebSocket-Origin, the drafts' origin field: read once the version
-	// is known (upgrade_request_version_check).
 	draft_origin:                                  string,
 	has_draft_origin:                              bool,
 }
 
-// Origin, Sec-WebSocket-Origin, Sec-WebSocket-Version and
-// Sec-WebSocket-Protocol, which both request forms share. Other fields are
-// ignored.
 upgrade_request_common_field :: proc(
 	fields: ^Upgrade_Request_Fields,
 	name,
@@ -537,8 +448,6 @@ upgrade_request_common_field :: proc(
 	return .None
 }
 
-// The version, and with it the origin: a draft request's Sec-WebSocket-Origin
-// is its Origin, a version 13 request's is ignored.
 upgrade_request_version_check :: proc(fields: ^Upgrade_Request_Fields) -> Upgrade_Error {
 	if !fields.version_seen {
 		return .Missing_Version
@@ -564,15 +473,10 @@ upgrade_request_version_check :: proc(fields: ^Upgrade_Request_Fields) -> Upgrad
 	return .None
 }
 
-// Whether a Sec-WebSocket-Version value names a version the server accepts:
-// 13 (RFC 6455), or 8 and 7, the hybi drafts whose framing is that of 13
-// (VERSION_RFC and the following). A client always sends 13.
 upgrade_version_supported :: proc(value: string) -> bool {
 	return upgrade_version_number(value) != 0
 }
 
-// The version a Sec-WebSocket-Version value names: VERSION_RFC,
-// VERSION_DRAFT_8 or VERSION_DRAFT_7, or 0 for any other value.
 upgrade_version_number :: proc(value: string) -> int {
 	switch value {
 	case "13":
@@ -586,8 +490,6 @@ upgrade_version_number :: proc(value: string) -> int {
 	return 0
 }
 
-// Parses value's tokens into out[count:], checking duplicates against the
-// whole of out[:count] too. Returns the new count.
 subprotocols_parse_into :: proc(value: string, out: []string, count: int) -> (int, Upgrade_Error) {
 	count := count
 	limit := min(len(out), MAX_SUBPROTOCOLS)
@@ -633,8 +535,6 @@ subprotocols_parse_into :: proc(value: string, out: []string, count: int) -> (in
 	return count, .None
 }
 
-// RFC 6455 section 4.1. SHA-1 is mandated here as a protocol challenge hash,
-// independently of the algorithms used by TLS certificate authentication.
 upgrade_accept :: proc(key: [16]u8) -> [28]u8 {
 	key_copy := key
 	encoded_key: [24]u8
@@ -644,9 +544,6 @@ upgrade_accept :: proc(key: [16]u8) -> [28]u8 {
 	return upgrade_accept_encoded(cast(string)encoded_key[:])
 }
 
-// All inputs and the complete output size are checked before writing dst.
-// Strings must be ASCII; callers percent-encode non-ASCII request targets.
-// The key is a fresh 16-byte nonce supplied by the connection layer.
 upgrade_request_encode :: proc(
 	dst: []u8,
 	options: Upgrade_Options,
@@ -728,7 +625,7 @@ upgrade_request_size_validate :: proc(
 	int,
 	Upgrade_Error,
 ) {
-	size := 2 // Final blank line.
+	size := 2
 
 	for part in parts {
 		if len(part) > MAX_UPGRADE_HEADER_SIZE - size {
@@ -743,7 +640,7 @@ upgrade_request_size_validate :: proc(
 			return 0, .Header_Oversized
 		}
 
-		size += 10 + len(options.origin) // Origin: + CRLF
+		size += 10 + len(options.origin)
 	}
 
 	if len(options.subprotocols) > 0 {
@@ -751,7 +648,7 @@ upgrade_request_size_validate :: proc(
 			return 0, .Header_Oversized
 		}
 
-		size += 26 // Sec-WebSocket-Protocol: + CRLF
+		size += 26
 
 		for protocol, i in options.subprotocols {
 			extra := len(protocol)
@@ -791,10 +688,6 @@ upgrade_request_size_validate :: proc(
 	return size, .None
 }
 
-// Returns Header_Incomplete and consumed=0 until CRLFCRLF arrives. Trailing
-// WebSocket frame bytes remain in src[consumed:]. Repeated Connection and
-// Upgrade fields are combined as HTTP token lists; singleton fields may not
-// repeat. No extension was offered, so no extension response is accepted.
 upgrade_response_validate :: proc(
 	src: []u8,
 	key: [16]u8,
@@ -967,10 +860,6 @@ upgrade_response_field_validate :: proc(
 	return .None
 }
 
-// Checks a client's offer: at most MAX_SUBPROTOCOLS names
-// (Too_Many_Subprotocols, as upgrade_request_headers), each a token of at
-// most MAX_SUBPROTOCOL_SIZE bytes (Invalid_Subprotocol), none repeated
-// (Duplicate_Subprotocol).
 upgrade_protocols_validate :: proc(protocols: []string) -> Upgrade_Error {
 	if len(protocols) > MAX_SUBPROTOCOLS {
 		return .Too_Many_Subprotocols
@@ -1146,7 +1035,6 @@ upgrade_origin_valid :: proc(origin: string) -> bool {
 	return upgrade_host_valid(origin[separator + 3:])
 }
 
-// The server hashes the validated encoded key exactly as received.
 upgrade_accept_encoded :: proc(key: string) -> [28]u8 {
 	hash_state: sha1.Context
 	digest: [20]u8
@@ -1161,7 +1049,6 @@ upgrade_accept_encoded :: proc(key: string) -> [28]u8 {
 	return accepted
 }
 
-// Validates inbound HTTP upgrade fields; routing and method policy belong to the server.
 upgrade_request_fields_valid :: proc(key, version, upgrade, connection: string) -> bool {
 	nonce: [16]u8
 	decoded, error := base64.decode_into_buf(nonce[:], key, options = { .Strict })

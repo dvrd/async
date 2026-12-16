@@ -5,8 +5,6 @@ import "core:sync"
 import "core:testing"
 import "core:time"
 
-// A request that runs out of time on an established lane is cancelled at the
-// server when the exchange returns, not when the lane is next used.
 @(test)
 probe_deadline_cancellation_reaches_the_server :: proc(t: ^testing.T) {
 	f := new(E2E)
@@ -26,11 +24,6 @@ probe_deadline_cancellation_reaches_the_server :: proc(t: ^testing.T) {
 	e2e_exchange(f, pool, {method = "GET", target = "/fix/10"}, result = result)
 	testing.expect_value(t, result.error, Client_Error.None)
 
-	// The client gives up once the handler holds the request: the cancel when
-	// the handler was called, the deadline after 10 s, which a server's
-	// thread does not need to take a request up. Given up before the handler
-	// was called, the request would end at the server without one, and
-	// there would be no release to wait for.
 	Holding :: struct {
 		f:     ^E2E,
 		calls: int,
@@ -60,11 +53,6 @@ probe_deadline_cancellation_reaches_the_server :: proc(t: ^testing.T) {
 		called := f.calls - holding.calls
 		sync.unlock(&f.lock)
 		testing.expectf(t, called == 1, "%s: the handler held the request when the client gave up: %d calls", case_, called)
-		// The client flushed its reset when it gave up: the server releases
-		// the handler without the lane being pumped again. How soon depends
-		// on the server's thread; without the flush it would happen only
-		// when the handler's own 120 s wait ends, which E2E_PROMPT (15 s)
-		// tells apart.
 		after := 0
 		gave_up := time.now()
 

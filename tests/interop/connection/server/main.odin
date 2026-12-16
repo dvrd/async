@@ -75,7 +75,7 @@ close_done :: proc(op: ^net.Async_Operation) {
 	assert(s.stats.live_bytes == 0)
 	owner := s.server
 	s.server = nil
-	free(owner, s.allocator) // Legal terminal callback release; backend/Task stay alive.
+	free(owner, s.allocator)
 	s.closes += 1
 }
 

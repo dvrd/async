@@ -1,9 +1,5 @@
 package http3
 
-// One datagram of the server's first flight is lost on the way to the client.
-// The handshake recovers by retransmission well inside its deadline, with and
-// without Retry, instead of stalling until it expires.
-
 import "shared:async/tls"
 import "core:net"
 import "shared:async/quic"
@@ -46,8 +42,6 @@ loss_relay_packet :: proc(r: ^Loss_Relay, packet: []u8, from: net.Endpoint) {
 
 		_, _ = net.send_udp(r.socket, packet, r.client)
 	} else {
-		// The client does not coalesce: the first packet of its datagram is
-		// the only one.
 		sent, _, sent_error := quic.packet_decode_v1(packet, LIVE_SCID_LEN)
 
 		if sent_error == .None && sent.kind == .Handshake {

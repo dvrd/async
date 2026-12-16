@@ -3,10 +3,6 @@ package quic
 import "core:bytes"
 import "core:mem"
 
-// The recovery model's own datagram body. This is not a QUIC frame encoding and it is not
-// authenticated. The UDP payload begins with a real unprotected v1 header so
-// packet number spaces are visible to the codec; the bytes after the packet
-// number are this private layout.
 RECOVERY_WIRE_MAGIC :: u32(0x4841524e)
 RECOVERY_WIRE_VERSION :: u8(1)
 
@@ -166,9 +162,6 @@ recovery_emit :: proc(
 
 	eliciting := ack_eliciting_emit(req)
 	in_flight := eliciting || req.padding
-	// Every byte of body[:at] and of wire[:target] is written below: neither
-	// is cleared first, a cost that would grow with K_MAX_DATAGRAM, not with
-	// the packet. Both are the thread's (scratch_take), off the stack.
 	body := scratch_take()
 
 	if body == nil {
@@ -219,7 +212,6 @@ recovery_emit :: proc(
 			m.flow_limited = true
 		}
 
-		// A full stream table is still an admission. Injection wins over Capacity.
 		when ODIN_TEST {
 			if err == .Capacity && m.allocation_failures > 0 {
 				m.allocation_failures -= 1
@@ -377,14 +369,9 @@ recovery_emit :: proc(
 		return 0, .Congestion_Limited
 	}
 
-	// A probe, the CONNECTION_CLOSE and a path MTU probe (which waits for a
-	// full bucket instead, recovery_mtu_probe_ready) are not paced; every
-	// other packet in flight waits for the pacer.
 	if in_flight && !req.probe && !req.connection_close && !req.mtu_probe {
 		pacer_refill(m, now)
 		if target > m.pacer_tokens {
-			// A batch already waited for (pacer_batch) stands; a probe's
-			// wait does not.
 			if !m.pacer_blocked || m.pacer_probe {
 				m.pacer_need = target
 				m.pacer_probe = false
@@ -531,10 +518,6 @@ recovery_emit :: proc(
 		observe_time(m, now)
 		rearm_timer(m)
 		note_peaks(m)
-		// The window is in use once half of it is in flight (as Linux's
-		// tcp_is_cwnd_limited in slow start): a sender handed its data a piece
-		// at a time empties its buffer with many of its packets, yet keeps the
-		// window busy, and must not be held at its initial window.
 		if !req.more_data && m.bytes_in_flight < m.congestion_window / 2 {
 			m.app_limited = true
 		} else if m.bytes_in_flight >= m.congestion_window / 2 {
@@ -597,10 +580,6 @@ recovery_pending_ack :: proc(m: ^Recovery, space: Space) -> (smallest, largest: 
 	return sp.recv_base + u64(bot), sp.recv_base + u64(top), true
 }
 
-// pending_ack_delay is the ACK Delay, in microseconds, of an ACK sent at now for
-// the packets pending_ack names: the time since the largest of them arrived.
-// Initial and Handshake ACKs are sent at once and report 0 (RFC 9000 section
-// 13.2.1, RFC 9002 section 5.3), as does a space whose arrival time is unknown.
 recovery_pending_ack_delay :: proc(m: ^Recovery, space: Space, now: i64) -> i64 {
 	if m == nil || !m.initialized || space != .Application {
 		return 0
@@ -626,7 +605,6 @@ mark_received :: proc(sp: ^Recovery_Space_State, pn: u64) -> bool {
 	}
 
 	if pn < sp.recv_base {
-		// Too old to place without losing the largest packet: a duplicate.
 		if sp.largest_recv - pn >= u64(K_RECV_WINDOW) {
 			return true
 		}
@@ -711,8 +689,6 @@ recovery_receive :: proc(m: ^Recovery, now: i64, path: u32, datagram: []u8) -> R
 	}
 
 	if !m.has_path {
-		// What was sent before the first datagram arrived went out on this path.
-		// Left on path zero, those packets would never leave bytes_in_flight.
 		for &packets in m.packets {
 			for &p in packets {
 				if p.active && p.path_epoch == m.path_epoch {
@@ -959,10 +935,6 @@ recovery_receive :: proc(m: ^Recovery, now: i64, path: u32, datagram: []u8) -> R
 	return .None
 }
 
-// The authenticated connection owns actual byte/range storage. These accounting
-// calls admit unique bytes independently of packet transmissions, so a retry
-// never consumes flow credit or retention twice. All calls are serialized with
-// the owning connection; allocation injection is checked before mutation.
 recovery_stream_send_admit :: proc(
 	m: ^Recovery,
 	id: u64,
@@ -1100,9 +1072,6 @@ recovery_stream_send_reset :: proc(m: ^Recovery, id, final_size: u64) -> Recover
 	return .None
 }
 
-// unique is the count of newly retained bytes in the connection's bounded
-// receive bitmap. contiguous is its absolute contiguous frontier, not the
-// highest offset. Flow credit counts highest offsets, including gaps.
 recovery_stream_receive_admit :: proc(
 	m: ^Recovery,
 	id,
@@ -1196,7 +1165,6 @@ recovery_stream_receive_admit :: proc(
 		s.recv = .Size_Known
 	}
 
-	// FIN is complete only when every preceding byte has arrived and been read.
 	if s.recv_fin && s.recv_got == s.recv_final && s.recv_retained == 0 {
 		s.recv = .Data_Recvd
 	}
@@ -1209,8 +1177,6 @@ recovery_stream_receive_reset :: proc(m: ^Recovery, id, final_size: u64) -> Reco
 		return .Invalid_Input
 	}
 
-	// A unidirectional stream this endpoint opened has no receive side
-	// (RFC 9000 section 19.4).
 	if id % 2 == u64(m.role) && id & 2 != 0 {
 		return .Protocol
 	}
@@ -1275,10 +1241,6 @@ recovery_stream_receive_release :: proc(m: ^Recovery, id: u64, n: int) -> Recove
 	return .None
 }
 
-// Frees the slot of an externally owned stream that its owner has closed in
-// both directions. Received bytes the application never consumed, including
-// the unseen remainder of a reset stream, are returned as connection credit;
-// credit is how far the connection receive limit rose.
 recovery_stream_release :: proc(m: ^Recovery, id: u64) -> (credit: u64, err: Recovery_Error) {
 	if m == nil || !m.initialized {
 		return 0, .Invalid_Input

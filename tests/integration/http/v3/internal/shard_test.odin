@@ -1,10 +1,5 @@
 package http3
 
-// Two listeners bound to one port (quic.Listener.shards). The test decides
-// which one reads the port's datagrams, as the kernel's hash would: first
-// the second listener, which admits the connection, then the first, which
-// must hand the connection's datagrams over to the second.
-
 import "shared:async/quic"
 import "shared:async/tls"
 import "core:net"
@@ -15,16 +10,12 @@ import "core:time"
 
 Shard_Pair :: struct {
 	servers:   [2]Server,
-	// The listener that reads both sockets; the other reads none. With
-	// alternate set they take turns, one datagram each.
 	steer:     int,
 	alternate: bool,
 	forwarded: int,
 	stop:      bool,
 }
 
-// The pair the hooks below serve, on the thread that steps it: the hooks
-// take no user, and tests run in parallel.
 @(thread_local)
 shard_pair: ^Shard_Pair
 
@@ -73,10 +64,6 @@ h3_listeners_sharing_a_port_hand_over_a_connection_by_its_id :: proc(t: ^testing
 	shard_pair_run(t, false)
 }
 
-// The listeners take turns with every datagram, as if the client's address
-// kept changing: Initials, Handshake packets and 1-RTT packets of new
-// connections reach the listener that did not issue their ids, which hands
-// them over, and every request completes.
 @(test)
 h3_listeners_sharing_a_port_complete_handshakes_split_between_them :: proc(t: ^testing.T) {
 	shard_pair_run(t, true)
@@ -171,8 +158,6 @@ shard_pair_run :: proc(t: ^testing.T, alternate: bool) {
 	testing.expect_value(t, first.error, .None)
 	testing.expect_value(t, sync.atomic_load(&pair.forwarded), 0)
 
-	// The client's address now hashes to the first listener: it knows
-	// nothing of the connection, whose ids name the second.
 	sync.atomic_store(&pair.steer, 0)
 	second: Client_Result
 	pool_exchange_request(
@@ -197,7 +182,6 @@ shard_pair_run :: proc(t: ^testing.T, alternate: bool) {
 
 SHARD_CONNECTIONS :: 4
 
-// One request on each of SHARD_CONNECTIONS new connections.
 shard_pair_fresh_connections :: proc(
 	t: ^testing.T,
 	pair: ^Shard_Pair,

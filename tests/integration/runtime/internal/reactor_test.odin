@@ -8,10 +8,6 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 
-// close_slot_locked detaches a descriptor before it closes it. A dup of a
-// socket that stays open (the HTTP/3 client watches its lane through one)
-// otherwise keeps its epoll interest, and the next dup, which usually gets the
-// same number, fails to adopt with EEXIST.
 @(test)
 closing_an_adopted_dup_lets_the_next_dup_adopt :: proc(t: ^testing.T) {
 	r: Runtime
@@ -52,10 +48,6 @@ Lost_Wake_Case :: struct {
 	done:        bool,
 }
 
-// Spins until the worker's dedicated poller sleeps in the kernel with no
-// deadline: its timeout was computed before the deadline this task arms next.
-// Without a dedicated poller only the worker polls its reactor, between
-// callbacks, so it computes the timeout after the callback armed it.
 wait_for_blocked_poller :: proc(r: ^Runtime) {
 	for {
 		sync.lock(&r.reactors[0].mu)
@@ -136,9 +128,6 @@ lost_wake_socket_resume :: proc(data: rawptr) -> Resume_Result {
 	return .Done
 }
 
-// The poller computed an infinite timeout before the sleep existed.
-// Only the interrupt the sleep issues ends that wait; without it the deadline
-// never fires and the test hangs to its fail timeout.
 @(test)
 sleep_interrupts_a_poller_blocked_without_a_deadline :: proc(t: ^testing.T) {
 	c := Lost_Wake_Case {
@@ -167,8 +156,6 @@ Sleep_Rounds :: struct {
 	done:       bool,
 }
 
-// With one worker nobody polls while the task runs, so arming a deadline has
-// no poller to wake.
 @(test)
 sleeping_with_one_worker_issues_no_interrupt :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)

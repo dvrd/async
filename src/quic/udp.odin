@@ -4,22 +4,8 @@ import "core:crypto"
 import "core:net"
 import async "shared:async/runtime"
 
-// One call admits at most one datagram and receives at most one. A pending or
-// partial send retries the Udp_Hold and does not admit another packet. send_udp
-// success is not a peer acknowledgment. Truncation consumes the message and
-// does not decode it. Caller owns recv_buf and send_buf for the call.
-// A different peer endpoint is a new path and restarts anti-amplification.
-// That restart is not connection migration.
-
-// The largest datagram exchange_udp holds while its send is pending: a
-// connection it drives keeps its datagrams this small (pmtu_cap).
 UDP_HOLD_BYTES :: 4096
 
-// The datagram exchange_udp holds while its send is pending, the caller's:
-// one for each connection it drives. A host that sends a connection's
-// datagrams itself (the HTTP/3 server keeps its own pending datagram) has
-// none, so the connection carries none. Wiped when its connection is found
-// cancelled or closed.
 Udp_Hold :: struct {
 	bytes:     [UDP_HOLD_BYTES]u8,
 	len:       int,
@@ -45,7 +31,6 @@ exchange_udp :: proc(
 		return 0, 0, .Invalid
 	}
 
-	// A connection that ended sends nothing it held.
 	if c.cancelled {
 		crypto.zero_explicit(hold, size_of(hold^))
 		return 0, 0, .Cancelled
@@ -135,11 +120,8 @@ flush_udp :: proc(
 		return n, err != .None, err
 	}
 
-	// The hold takes the datagram while its send is pending: none may be
-	// larger, so a packet the recovery model admitted always fits it.
 	pmtu_cap(c, UDP_HOLD_BYTES)
 
-	// A closing connection sends only the CONNECTION_CLOSE it owes.
 	if len(send_buf) == 0 { return 0, false, .None }
 	if c.phase == .Closed { return 0, false, .None }
 
@@ -228,9 +210,6 @@ path_of :: proc(peer: net.Endpoint) -> u32 {
 	return h ~ u32(peer.port)
 }
 
-// The facade borrows caller-owned UDP sockets; it cannot assume that their
-// creation enabled QUIC's no-fragment requirement. Discover the socket family
-// (not the peer family) so mapped IPv4 retains an IPv6 dual-stack socket.
 configure_udp :: proc(
 	socket: async.Datagram_Socket,
 ) -> (net.UDP_Fragmentation_Result, Connection_Error) {
@@ -290,14 +269,6 @@ ecn_enable :: proc(c: ^Connection, enabled: bool, now: i64 = 0) {
 	}
 }
 
-// Carries the ECN accounting of a handshake packet number space (Initial or
-// Handshake) that an owner ran before it adopted the connection: what it sent
-// and what its peer reported (sent), and what it received. The counts are
-// cumulative over the space (RFC 9000 §13.4.2.1), and an adopted connection
-// keeps numbering the space where the owner stopped, so an ACK it reads there
-// reports the owner's packets too: without them the counts exceed what this
-// side recorded as sent, and validation fails. Call after ecn_enable, which
-// starts the accounting over.
 ecn_continue_space :: proc(
 	c: ^Connection,
 	space: int,
@@ -347,8 +318,6 @@ ecn_received :: proc(c: ^Connection, space: int) {
 	}
 }
 
-// Counts the ECN marks of the packets an ACK newly acknowledges, found by
-// number (Packet_Walk), and validates the peer's counts against them.
 ecn_ack :: proc(c: ^Connection, now: i64, space: int, p: ^Parsed) {
 	if !p.ack {
 		return
@@ -380,16 +349,8 @@ ecn_ack :: proc(c: ^Connection, now: i64, space: int, p: ^Parsed) {
 	}
 }
 
-// The largest ACK frame encode_transport_ack writes: type, Largest
-// Acknowledged, ACK Delay, the range count and the first range, at most one
-// octet each for the gaps and lengths of the 31 further ranges the receive
-// bitmap can hold, and the three ECN counts.
 ACK_FRAME_MAX :: 1 + 8 + 8 + 1 + 1 + 2 * (K_RECV_WINDOW / 2 - 1) + 3 * 8
 
-// encode_transport_ack writes the ACK for largest down to smallest and every
-// further run the space's receive bitmap holds below them (RFC 9000 section
-// 13.2.3), so packets past a gap are not acknowledged only by earlier ACKs
-// that may have been lost.
 encode_transport_ack :: proc(
 	c: ^Connection,
 	dst: []u8,
@@ -404,8 +365,7 @@ encode_transport_ack :: proc(
 	ranges: [K_RECV_WINDOW / 2][2]u64
 	count := 0
 	sp := &c.model.spaces[space]
-	// The runs below smallest, when smallest is the bottom of a run inside the
-	// bitmap: each bit below it is a packet received or not.
+
 	if sp.has_recv && smallest > sp.recv_base && smallest - sp.recv_base < K_RECV_WINDOW {
 		i := int(smallest - sp.recv_base) - 1
 

@@ -6,11 +6,6 @@ import "core:strings"
 import "core:testing"
 import "core:time"
 
-// A suite's deadline is a hang guard counted in CPU time: a group that spins
-// is stopped once it has used its budget, long before its awake-time limit,
-// and one that blocks without using CPU is stopped by that limit. One test
-// runs the cases in turn, because group_run keeps the running group in a
-// global that group_stop signals.
 @(test)
 group_run_bounds_a_suite_by_cpu_time_and_by_awake_time :: proc(t: ^testing.T) {
 	status := tool.group_run(isolated("sleep 2; exit 3"), ".", 60 * time.Second, "short", 30 * time.Second)
@@ -25,8 +20,6 @@ group_run_bounds_a_suite_by_cpu_time_and_by_awake_time :: proc(t: ^testing.T) {
 	testing.expect_value(t, status, 124)
 }
 
-// A suite built with a sanitizer runs several times slower, so its CPU
-// budget is scaled; any other flag leaves the budget as it is.
 @(test)
 suite_cpu_budget_scales_under_a_sanitizer :: proc(t: ^testing.T) {
 	testing.expect_value(t, tool.suite_cpu_budget({}), tool.SUITE_CPU_BUDGET)
@@ -36,10 +29,6 @@ suite_cpu_budget_scales_under_a_sanitizer :: proc(t: ^testing.T) {
 	testing.expect_value(t, tool.suite_cpu_budget({"-o:speed", "-sanitize:thread"}), scaled)
 }
 
-// isolated runs script in a shell that first closes every descriptor above
-// stderr. The forked child inherits the descriptors the tests running beside
-// this one have open, and a child that outlives them for seconds would keep
-// their sockets and pipes from closing.
 isolated :: proc(script: string) -> []string {
 	command := make([]string, 3, context.temp_allocator)
 	command[0] = "bash"
@@ -51,9 +40,6 @@ isolated :: proc(script: string) -> []string {
 	return command
 }
 
-// A suite fails on a leak or a bad free that the test runner's tracking
-// allocator sees: every suite command carries the define once, and a flag
-// that turns tracking or its failures off makes the command invalid.
 @(test)
 suite_command_fails_on_bad_memory :: proc(t: ^testing.T) {
 	count :: proc(command: []string, flag: string) -> (n: int) {

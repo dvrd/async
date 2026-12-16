@@ -105,7 +105,6 @@ limits_connections :: proc(f: ^Limits_Fixture) -> int {
 	return count
 }
 
-// What browsers send: dozens of fields and a cookie of several kilobytes.
 @(test)
 h3_request_with_many_fields_or_a_large_cookie_is_served :: proc(t: ^testing.T) {
 	probe: Limits_Probe
@@ -122,7 +121,6 @@ h3_request_with_many_fields_or_a_large_cookie_is_served :: proc(t: ^testing.T) {
 	result := limits_exchange(&fixture, many[:])
 	testing.expect_value(t, result.error, Client_Error.None)
 	testing.expect_value(t, result.status, 200)
-	// The client adds a field of its own.
 	testing.expect(t, probe.fields >= 40 && probe.fields <= 42)
 
 	cookie := make([]u8, 6000)
@@ -140,8 +138,6 @@ h3_request_with_many_fields_or_a_large_cookie_is_served :: proc(t: ^testing.T) {
 	testing.expect_value(t, limits_connections(&fixture), 1)
 }
 
-// A request over the configured bounds is answered 431 on its own stream. The
-// handler never sees it and the connection goes on serving.
 @(test)
 h3_request_over_the_field_limits_fails_alone :: proc(t: ^testing.T) {
 	probe: Limits_Probe
@@ -152,8 +148,6 @@ h3_request_over_the_field_limits_fails_alone :: proc(t: ^testing.T) {
 	first := limits_exchange(&fixture, {{"x-one", "1", false}})
 	testing.expect(t, first.error == .None && first.status == 200 && probe.calls == 1)
 
-	// Twelve fields beside the four pseudo-header fields: over the count of
-	// eight, though well inside the advertised section size.
 	names: [12][8]u8
 	many: [12]Field
 
@@ -172,8 +166,6 @@ h3_request_over_the_field_limits_fails_alone :: proc(t: ^testing.T) {
 	server := fixture.server.listener.peers[0]
 	testing.expect(t, server != nil && !server.dead)
 
-	// The advertised SETTINGS_MAX_FIELD_SECTION_SIZE follows the bounds: this
-	// library's own client declines to send a section larger than it.
 	large: [1500]u8
 
 	for &octet in large {

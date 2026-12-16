@@ -383,12 +383,6 @@ reset_global_budget_cannot_be_bypassed_by_new_addresses :: proc(t: ^testing.T) {
 	}
 }
 
-// RFC 9000 section 8.1.2: a server that receives a Retry token it issued but
-// can no longer accept SHOULD close with INVALID_TOKEN. The reply is an
-// Initial the client opens with the Initial keys of the Destination
-// Connection ID it used, addressed back to its Source Connection ID, holding
-// CONNECTION_CLOSE(0x0b). Replies are rate limited: past the burst nothing
-// is written until time refills the budget.
 @(test)
 retry_token_refuse_closes_with_invalid_token_within_a_budget :: proc(t: ^testing.T) {
 	store: Retry_Tokens
@@ -431,8 +425,6 @@ retry_token_refuse_closes_with_invalid_token_within_a_budget :: proc(t: ^testing
 	testing.expect_value(t, e, Retry_Token_Error.Invalid)
 }
 
-// A connection id marked with its listener's shard keeps its reset key id and
-// answers a stateless reset with the token issued for it.
 @(test)
 reset_cid_issue_marks_the_shard_and_keeps_its_token :: proc(t: ^testing.T) {
 	s: Reset_Secrets

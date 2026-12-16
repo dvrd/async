@@ -7,10 +7,6 @@ import "core:sys/darwin"
 import kq "core:sys/kqueue"
 import "core:sys/posix"
 
-// Copy of e2e_tcp_queued in tests/e2e/async/queued_darwin_test.odin (the test
-// packages are separate): keep them identical.
-//
-// The octets a TCP socket has received and its owner not read yet.
 client_test_tcp_queued :: proc(socket: net.TCP_Socket) -> int {
 	FIONREAD :: 0x4004667f
 	n: c.int
@@ -19,10 +15,6 @@ client_test_tcp_queued :: proc(socket: net.TCP_Socket) -> int {
 	return int(n)
 }
 
-// The connections a listener's kernel queue holds for accept: a read filter
-// on a listening socket reports its backlog in data. A dial returns once the
-// client side is established; the listener queues the connection only when
-// its loopback input has taken the final ACK, which can come later.
 server_test_listen_queued :: proc(listener: net.TCP_Socket) -> int {
 	kq_fd, created := kq.kqueue()
 	assert(created == nil)

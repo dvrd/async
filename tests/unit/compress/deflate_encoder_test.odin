@@ -5,8 +5,6 @@ import "core:compress/deflate"
 import "core:mem"
 import "core:testing"
 
-// Deterministic inputs that exercise literals, short and long matches, runs,
-// incompressible data and the stored-block size boundaries.
 deflate_sample :: proc(kind, size: int, allocator := context.allocator) -> []u8 {
 	data := make([]u8, size, allocator)
 	state := u32(0x9e3779b9) + u32(kind) * 7919
@@ -37,7 +35,6 @@ deflate_sample :: proc(kind, size: int, allocator := context.allocator) -> []u8 
 			data[index] = 0
 			index += 1
 		case:
-			// Mostly text with occasional noise and far back-references.
 			if next(&state) % 16 == 0 || index < 64 {
 				data[index] = u8(next(&state))
 				index += 1
@@ -75,7 +72,6 @@ deflate_encoder_inflate :: proc(format: deflate.Format, output: ^[dynamic]u8, in
 	return deflate.decompress_gzip(output, input)
 }
 
-// Writes `plain` in pieces of `write_size` and pulls in pieces of `pull_size`.
 deflate_encoder_drive :: proc(e: ^Deflate_Encoder, plain: []u8, write_size, pull_size: int, packed: ^[dynamic]u8) {
 	pull := make([]u8, pull_size)
 	defer delete(pull)
@@ -107,7 +103,6 @@ deflate_encoder_expect_round_trip :: proc(t: ^testing.T, e: ^Deflate_Encoder, pl
 	deflate_encoder_drive(e, plain, write_size, pull_size, &packed)
 	testing.expectf(t, e.finished && !e.overflow && deflate_encoder_error(e) == nil, "%v %v size=%d: not finished", format, level, len(plain), loc = loc)
 
-	// The encoder is the one-shot compressor fed in pieces: same bytes out.
 	reference: [dynamic]u8
 	defer delete(reference)
 
@@ -129,7 +124,6 @@ deflate_encoder_round_trips_every_level_and_format :: proc(t: ^testing.T) {
 	testing.expect_value(t, deflate_encoder_init(&e, .Gzip), nil)
 	defer deflate_encoder_destroy(&e)
 
-	// Around the block size, the look-ahead a block waits for, and the window slide.
 	sizes := [?]int{0, 1, 2, 3, 4, 257, 258, 259, 1000, 32768, 65535, 65536, 65542, 65543, 65544}
 	write_size := 1
 
@@ -154,7 +148,6 @@ deflate_encoder_round_trips_several_blocks :: proc(t: ^testing.T) {
 	testing.expect_value(t, deflate_encoder_init(&e, .Gzip), nil)
 	defer deflate_encoder_destroy(&e)
 
-	// Incompressible input makes the largest blocks the buffer has to hold.
 	for kind in ([?]int{0, 4}) {
 		for size in ([?]int{131070, 131071, 200000, 400000}) {
 			plain := deflate_sample(kind, size)
@@ -192,7 +185,6 @@ deflate_encoder_takes_one_byte_in_and_gives_one_byte_out :: proc(t: ^testing.T) 
 	deflate_encoder_expect_round_trip(t, &e, plain, .Gzip, .Level_6, 1, 1)
 }
 
-// After a flush the receiver can decode everything written so far.
 @(test)
 deflate_encoder_flush_makes_the_written_input_decodable :: proc(t: ^testing.T) {
 	e: Deflate_Encoder
@@ -217,7 +209,6 @@ deflate_encoder_flush_makes_the_written_input_decodable :: proc(t: ^testing.T) {
 		testing.expect_value(t, deflate_encoder_reset(&e, .Raw, level), nil)
 		testing.expect_value(t, inflate_decoder_init(decoder, 1 << 30, 1 << 30), Decode_Error.None)
 
-		// Feeds the decoder what the encoder has to give; it must never see the end.
 		drain :: proc(t: ^testing.T, e: ^Deflate_Encoder, decoder: ^Inflate_Decoder, buffer, window: []u8, unpacked: ^[dynamic]u8, final: bool) -> (done: bool) {
 			for deflate_encoder_pending(e) > 0 || final {
 				packed := buffer[:deflate_encoder_pull(e, buffer)]
@@ -276,7 +267,6 @@ deflate_encoder_waits_for_its_output_to_be_pulled :: proc(t: ^testing.T) {
 	plain := deflate_sample(0, 300000)
 	defer delete(plain)
 
-	// Incompressible input fills the buffer; nothing more is taken until it drains.
 	consumed, peak := 0, 0
 	for deflate_encoder_pending(&e) == 0 && consumed < len(plain) {
 		consumed += deflate_encoder_write(&e, plain[consumed:])
@@ -301,7 +291,6 @@ deflate_encoder_waits_for_its_output_to_be_pulled :: proc(t: ^testing.T) {
 	for deflate_encoder_pending(&e) > 0 {
 		append(&packed, ..buffer[:deflate_encoder_pull(&e, buffer[:])])
 	}
-	// The buffer between writer and caller never needed more than it has.
 	testing.expect(t, peak > 0 && peak <= len(e.sink))
 	unpacked: [dynamic]u8
 	defer delete(unpacked)
@@ -323,7 +312,6 @@ deflate_encoder_output_ceiling_fails_the_stream :: proc(t: ^testing.T) {
 	deflate_encoder_drive(&e, small, 700, 512, &exact)
 	testing.expect(t, e.finished && len(exact) > 0)
 
-	// Exactly enough is enough; one byte less fails, and the failure stays.
 	for ceiling in ([2]int{len(exact), len(exact) - 1}) {
 		packed: [dynamic]u8
 		defer delete(packed)
@@ -339,7 +327,6 @@ deflate_encoder_output_ceiling_fails_the_stream :: proc(t: ^testing.T) {
 		testing.expect(t, len(packed) < len(exact))
 	}
 
-	// A reset clears the failure.
 	packed: [dynamic]u8
 	defer delete(packed)
 	testing.expect_value(t, deflate_encoder_reset(&e, .Gzip, .Level_6), nil)
@@ -365,7 +352,6 @@ deflate_encoder_allocates_once_and_rejects_what_it_cannot_do :: proc(t: ^testing
 	defer delete(packed)
 	pull: [4096]u8
 
-	// Every stream after init runs without an allocator.
 	previous := context.allocator
 	context.allocator = mem.panic_allocator()
 	for format in DEFLATE_ENCODER_FORMATS {
@@ -417,7 +403,6 @@ deflate_encoder_reports_finished_and_overflow_through_accessors :: proc(t: ^test
 	for !deflate_encoder_finish(&e) {
 		append(&packed, ..buffer[:deflate_encoder_pull(&e, buffer[:])])
 	}
-	// Finished while the trailer may still wait to be pulled.
 	testing.expect(t, deflate_encoder_finished(&e) && !deflate_encoder_overflow(&e))
 	for deflate_encoder_pending(&e) > 0 {
 		append(&packed, ..buffer[:deflate_encoder_pull(&e, buffer[:])])
@@ -428,7 +413,6 @@ deflate_encoder_reports_finished_and_overflow_through_accessors :: proc(t: ^test
 	testing.expect_value(t, deflate_encoder_inflate(.Gzip, &unpacked, packed[:]), nil)
 	testing.expect(t, bytes.equal(unpacked[:], plain))
 
-	// A ceiling below the stream's size fails it and the failure stays.
 	testing.expect_value(t, deflate_encoder_reset(&e, .Gzip, .Level_6, 16), nil)
 	testing.expect(t, !deflate_encoder_finished(&e) && !deflate_encoder_overflow(&e))
 	clear(&packed)

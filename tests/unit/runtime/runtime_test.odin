@@ -58,7 +58,6 @@ measured_reserve_reports_actual_copies_and_coherent_occupancy :: proc(t: ^testin
 		after.io_capacity == 8 &&
 		after.bookkeeping_storage_bytes > before.bookkeeping_storage_bytes,
 	)
-	// One task on each worker, still queued there after the move.
 	testing.expect(t, r.scheduler.workers[0].ready[0] == &tasks[0] && r.scheduler.workers[1].ready[0] == &tasks[1])
 	no_growth_error, no_growth := reserve_measured(&r, {tasks = 8, io = 8})
 	testing.expect(
@@ -375,8 +374,6 @@ group_prestart_retirement_preserves_unrelated_fifo_and_has_no_callbacks :: proc(
 			init(&runtime, {workers = 1, task_capacity = 7, io_capacity = 0, allocator = {group_allocator, &guard}}) ==
 			nil,
 		)
-		// Local empty-ring index boundary injection; public wake/register and actual
-		// worker execution below validate compaction. This is not a claimed start.
 		runtime.scheduler.workers[0].head = ring_head
 		nodes: [5]Group_Node
 		order: Group_Order
@@ -712,7 +709,6 @@ group_capacity_counts_registration_retiring_inside_on_done :: proc(t: ^testing.T
 @(test)
 affinity_retains_existing_hot_task_offsets_and_adds_one_pointer :: proc(t: ^testing.T) {
 	when size_of(rawptr) == 8 {
-		// The timer's heap key (timer_key) came last: 120 bytes before it.
 		testing.expect_value(t, size_of(Task), 128)
 		testing.expect_value(t, offset_of(Task, state), uintptr(24))
 		testing.expect_value(t, offset_of(Task, affinity_worker), uintptr(36))
@@ -721,9 +717,6 @@ affinity_retains_existing_hot_task_offsets_and_adds_one_pointer :: proc(t: ^test
 	}
 }
 
-// task_caller tells a call from the task itself, from no task (the host's
-// thread, on_done) and from another task apart: the facades let the first two
-// tear a handle down and refuse the third.
 @(test)
 task_caller_names_owner_none_and_other :: proc(t: ^testing.T) {
 	owner, other: Task
@@ -747,8 +740,6 @@ wait_idle_reports_not_started_before_start :: proc(t: ^testing.T) {
 	testing.expect_value(t, wait_idle(&r), General_Error.Not_Started)
 }
 
-// In a callback a socket operation's deadline is judged by the callback's last
-// clock read; elsewhere, and before the callback read the clock, by a new one.
 @(test)
 operation_now_reuses_the_callbacks_clock_read :: proc(t: ^testing.T) {
 	previous_task, previous_runtime, previous_clock := _current_task, _worker_runtime, _worker_clock
@@ -767,14 +758,10 @@ operation_now_reuses_the_callbacks_clock_read :: proc(t: ^testing.T) {
 	time.sleep(time.Millisecond)
 	testing.expect_value(t, operation_now(&r), first)
 	testing.expect_value(t, _worker_clock, read)
-	// Outside a callback every call reads the clock.
 	_current_task = nil
 	testing.expect(t, operation_now(&r) > first)
 }
 
-// register_on puts a task on the worker it names, whatever the emptiest is,
-// refuses a number no worker has and a worker that holds its share of the
-// task capacity.
 @(test)
 register_on_places_a_task_on_the_worker_named :: proc(t: ^testing.T) {
 	r: Runtime
@@ -803,7 +790,6 @@ register_on_places_a_task_on_the_worker_named :: proc(t: ^testing.T) {
 	}
 }
 
-// current_worker is the worker this thread runs, 0 on a thread that runs none.
 @(test)
 current_worker_is_zero_off_a_worker :: proc(t: ^testing.T) {
 	testing.expect_value(t, current_worker(), u32(0))
@@ -813,11 +799,6 @@ current_worker_is_zero_off_a_worker :: proc(t: ^testing.T) {
 	testing.expect_value(t, current_worker(), u32(2))
 }
 
-// In a callback, operation_clock is the callback's one clock read: the
-// runtime's time and the tick of the same instant. Its age makes a deadline
-// judged by it late, never early: a deadline that passed after the read is
-// not expired by it, and is once the clock is read again. Converting a
-// deadline through the pair gives the same tick as a fresh pair would.
 @(test)
 operation_clock_is_one_read_that_judges_late_never_early :: proc(t: ^testing.T) {
 	r: Runtime
@@ -847,13 +828,10 @@ operation_clock_is_one_read_that_judges_late_never_early :: proc(t: ^testing.T) 
 	testing.expect_value(t, operation_now(&r), at)
 	testing.expect(t, operation_now(&r) < soon.at, "the cached read judges the passed deadline late")
 
-	// A fresh read moves the callback's clock: the deadline has passed.
 	fresh := runtime_now(&r)
 	testing.expect(t, fresh >= soon.at, "a fresh read sees the deadline passed")
 	testing.expect_value(t, operation_now(&r), fresh)
 
-	// The pair converts exactly: the tick of a deadline is the same from the
-	// old pair as from the new one.
 	later := Deadline{ at = fresh + i64(time.Second), epoch = r.epoch }
 	from_old := i128(tick._nsec) + i128(later.at) - i128(at)
 	now_at, now_tick := operation_clock(&r)
@@ -861,11 +839,6 @@ operation_clock_is_one_read_that_judges_late_never_early :: proc(t: ^testing.T) 
 	testing.expect_value(t, from_old, from_new)
 }
 
-// In a callback sleep_until judges its deadline by the callback's clock read,
-// as a socket operation does: a deadline that read saw pass returns nil at
-// once; one that passed only since is judged late, never early, and arms the
-// timer for that deadline, which the reactor's next poll fires (its read is
-// fresh). A fresh read in the callback moves the judgment with it.
 @(test)
 sleep_until_judges_by_the_callbacks_clock_read_late_never_early :: proc(t: ^testing.T) {
 	r: Runtime
@@ -901,15 +874,11 @@ sleep_until_judges_by_the_callbacks_clock_read_late_never_early :: proc(t: ^test
 	testing.expect_value(t, task.timer_deadline, soon.at)
 	testing.expect_value(t, operation_now(&r), at)
 
-	// The poll's own read sees the deadline passed, so the timer is due.
 	fresh := runtime_now(&r)
 	testing.expect(t, fresh >= soon.at, "a fresh read sees the deadline passed")
 	testing.expect_value(t, sleep_until(&r, soon), nil)
 }
 
-// operation_clock's first read in a callback pairs the time with the tick of
-// that same read, though runtime_now polls the worker's reactor first when it
-// is overdue (worker_catch_up) and the poll reads the clock again.
 @(test)
 operation_clock_pairs_its_own_read_when_a_catch_up_poll_reads_again :: proc(t: ^testing.T) {
 	r: Runtime
@@ -937,15 +906,12 @@ operation_clock_pairs_its_own_read_when_a_catch_up_poll_reads_again :: proc(t: ^
 	testing.expect_value(t, i64(time.tick_diff(r.started, tick)), at)
 }
 
-// is_error is err == value for a General_Error value, without comparing the
-// whole union: another variant, nil and another member are not it.
 @(test)
 is_error_matches_one_general_error :: proc(t: ^testing.T) {
 	testing.expect(t, is_error(General_Error.Pending, .Pending))
 	testing.expect(t, !is_error(General_Error.EOF, .Pending))
 	testing.expect(t, !is_error(nil, .Pending))
 	testing.expect(t, !is_error(net.TCP_Recv_Error.Timeout, .Pending))
-	// The zero member is the nil Error (#shared_nil), which no member is.
 	testing.expect(t, !is_error(nil, .None))
 	for value in General_Error {
 		if value == .None {

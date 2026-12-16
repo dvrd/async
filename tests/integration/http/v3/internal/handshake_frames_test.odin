@@ -68,10 +68,6 @@ grammar_test_live :: proc() -> ^Live {
 
 	return s
 }
-// Frees a connection grammar_test_live made: what the library gives back of
-// a connection (live_release_application, its CRYPTO buffers among them),
-// then its handshake. The test owns and closes its socket.
-// live_release_application ends the handshake and frees its state.
 grammar_test_live_free :: proc(s: ^Live) {
 	live_release_application(s)
 	free(s)
@@ -173,8 +169,6 @@ handshake_valid_peer_close_stops_before_trailing_bytes_and_never_responds :: pro
 	assert(net.set_option(socket, .Receive_Timeout, 20 * time.Millisecond) == nil)
 	endpoint, be := net.bound_endpoint(socket)
 	assert(be == .None)
-	// Earlier valid CRYPTO stays uncommitted when a valid close selects draining.
-	// Bytes after that complete close do not provoke a competing error response.
 	plain := []u8{6, 0, 1, 65, 0x1c, 0, 0, 0, 0xff}
 
 	for server in ([]bool{false, true}) {

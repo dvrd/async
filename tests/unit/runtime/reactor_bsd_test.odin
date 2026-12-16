@@ -14,7 +14,6 @@ kqueue_interrupt_ends_a_wait_without_reporting_an_event :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, reactor_kernel_init(&r), nil)
 	testing.expect(t, r.kernel >= 0)
-	// The kqueue does not survive an exec.
 	flags := posix.fcntl(posix.FD(r.kernel), .GETFD)
 	testing.expect(t, flags >= 0 && flags & posix.FD_CLOEXEC != 0, "kqueue: FD_CLOEXEC clear")
 	events: [128]Ready_Event
@@ -33,8 +32,6 @@ kqueue_interrupt_ends_a_wait_without_reporting_an_event :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.kernel, i32(-1))
 }
 
-// clock_tick reads time.tick_now's clock, and clock_wall time.now's: a
-// reading of one falls between two readings of the other.
 @(test)
 clocks_read_the_clocks_of_core_time :: proc(t: ^testing.T) {
 	before := time.tick_now()

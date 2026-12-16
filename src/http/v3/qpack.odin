@@ -5,11 +5,6 @@ import "core:mem"
 import "shared:async/http"
 import "shared:async/http/hpack"
 
-// QPACK block and instruction codec, RFC 9204. Dynamic table storage, blocked
-// stream slots and outstanding section refs are caller-owned. A blocked
-// section returns Error_Kind.Blocked immediately. Exceeding the blocked-stream
-// cap is QPACK_DECOMPRESSION_FAILED. Nothing here waits on flow control or QUIC.
-
 Blocked_Stream :: struct {
 	id:   u64,
 	used: bool,
@@ -17,9 +12,6 @@ Blocked_Stream :: struct {
 
 Encoder :: struct {
 	table:                 Table,
-	// Decoder-advertised maximum may exceed our local encoder storage budget.
-	// RFC 9204 sets no ceiling on it, so it keeps the full varint range: the
-	// Required Insert Count prefix depends on its exact value (section 4.5.1.1).
 	peer_max_capacity:     u64,
 	next_section_sequence: u64,
 	known_received:        u64,
@@ -151,8 +143,6 @@ qpack_max_entries :: proc(max_capacity: u64) -> u64 {
 	return max_capacity / 32
 }
 
-// RFC 9204 section 4.5.1.1. max_capacity is the decoder's maximum, not the
-// encoder's current capacity.
 qpack_decode_required :: proc(
 	encoded,
 	total_inserts: u64,
@@ -216,10 +206,6 @@ qpack_encode_required :: proc(required: u64, max_capacity: u64) -> (u64, Error) 
 	return (required % (max_entries * 2)) + 1, {}
 }
 
-// A codec error as the QPACK layer reports it: input that ends inside an
-// instruction or a field line, an integer too long and a bad Huffman string
-// are the peer's, with the code of the stream they came on; a bound of this
-// endpoint that the input passed ends the connection (H3_EXCESSIVE_LOAD).
 as_qpack :: proc(
 	error: Error,
 	scope: Error_Scope,
@@ -364,10 +350,6 @@ prefix_write :: proc(dst: []u8, ric, base: u64, max_capacity: u64) -> (int, Erro
 	return first + second, {}
 }
 
-// Field-line representations, RFC 9204 section 4.5. apply=false measures and
-// writes nothing. On apply, name and value both borrow storage so they survive
-// a later eviction. Table strings are copied; they must not be returned.
-
 dynamic_entry :: proc(
 	table: ^Table,
 	absolute,
@@ -402,38 +384,23 @@ post_absolute :: proc(base, index: u64) -> (u64, bool) {
 	return base + index, true
 }
 
-// One field line as represent read it.
 Line :: struct {
 	field:     Field,
-	// The name's token and whether the name and value are valid
-	// (hpack.Field_Facts). Known only when held.
 	facts:     hpack.Field_Facts,
 	consumed:  int,
-	// The octets of the name and value, which storage is charged for
-	// whether they were copied or borrowed from the static table.
 	size:      int,
-	// Storage octets written from the line's start, a string storage could
-	// not hold in full included.
 	written:   int,
 	absolute:  u64,
 	table_ref: bool,
-	// field is set: every string was borrowed or fitted storage.
 	held:      bool,
 }
 
-// Where a string of a field line comes from: a static entry's strings are
-// borrowed, a dynamic entry's copied, a literal decoded.
 String_From :: enum u8 {
 	Static,
 	Dynamic,
 	Literal,
 }
 
-// One field line, read once: its strings are decoded, copied or borrowed
-// into storage as they are read, a Huffman string in the same pass that
-// checks it. With write false, or once storage cannot take a string, the
-// line is only checked and measured (held false). Every error and limit is
-// found either way.
 represent :: proc(
 	table: ^Table,
 	src: []u8,
@@ -589,8 +556,6 @@ represent :: proc(
 		held,
 	)
 
-	// A string that fails may have been written in part: its octets are
-	// reported, for the caller to wipe.
 	if error != nil {
 		return { written = name_written }, error, .None
 	}
@@ -650,12 +615,6 @@ represent :: proc(
 	return line, {}, .None
 }
 
-// One string of a field line, put at storage's start: a static string is
-// borrowed, a dynamic one copied, and a literal one (src, length_prefix)
-// decoded. held in and out: false once the string is only measured, because
-// it was not to be written or storage could not take it. size is its length
-// either way; consumed the wire octets of a literal; written the storage
-// octets this call wrote.
 line_string :: proc(
 	from: String_From,
 	text: string,
@@ -687,11 +646,6 @@ line_string :: proc(
 	unreachable()
 }
 
-// A string literal (RFC 9204 section 4.1.2) decoded into dst in one pass: a
-// Huffman payload is checked, measured and written together (dst is not
-// sized first). A string dst cannot hold is still checked to its end and
-// measured, and held is false; written counts the octets dst took. With
-// write false nothing is written.
 literal_decode :: proc(
 	dst, src: []u8,
 	length_prefix: u8,
@@ -743,7 +697,6 @@ literal_decode :: proc(
 	room := dst[:min(len(dst), hpack.huffman_decoded_bound(len(payload)))]
 	decoded, failure := hpack.huffman_decode_run(room, payload, limits.max_string_bytes, true)
 
-	// A string that fails is reported written in full: some of it may be.
 	if failure != nil {
 		return "", 0, 0, len(room), false, huffman_error(failure)
 	}
@@ -775,8 +728,6 @@ blocked_clear :: proc(slots: []Blocked_Stream, stream_id: u64) {
 	}
 }
 
-// Occupies one caller-owned slot and returns immediately. A full cap is a
-// connection error. The same stream already waiting does not take a second slot.
 block_wait :: proc(dec: ^Decoder, stream_id: u64) -> (Error, Error_Scope) {
 	if blocked_find(dec.blocked, stream_id) >= 0 {
 		return .Blocked, .Stream
@@ -803,27 +754,15 @@ block_wait :: proc(dec: ^Decoder, stream_id: u64) -> (Error, Error_Scope) {
 	return .Blocked, .Stream
 }
 
-// What walk_fields read of a section.
 Section_Walk :: struct {
 	count:       int,
-	// The octets of every name and value: what storage is charged.
 	stored:      int,
-	// The storage octets written, which a failed decode leaves for its
-	// caller to wipe.
 	written:     int,
 	required:    u64,
-	// Every name and value holds only the octets RFC 9114 section 4.2
-	// allows (hpack.field_name_valid, hpack.field_value_valid).
 	well_formed: bool,
-	// fields or storage could not take the whole section, which was then
-	// only checked to its end.
 	undersized:  bool,
 }
 
-// One pass over a section's field lines. With write, each field goes to
-// fields, its strings to storage (represent) and its name's token to tokens
-// when tokens has room. Storage is charged every field's octets, borrowed
-// ones included, so it bounds a section as before.
 walk_fields :: proc(
 	table: ^Table,
 	src: []u8,
@@ -884,7 +823,6 @@ walk_fields :: proc(
 			walk.required = line.absolute + 1
 		}
 
-		// A borrowed string takes no storage but is charged to it.
 		if room && line.held && line.size <= len(storage) - walk.stored {
 			fields[walk.count] = line.field
 
@@ -915,12 +853,6 @@ section_cap :: proc(dec: ^Decoder) -> u64 {
 	return cap
 }
 
-// complete is true only when src is the entire field section (a finished
-// HEADERS payload). A blocked section returns Error_Kind.Blocked or, at the
-// cap, QPACK_DECOMPRESSION_FAILED. It does not wait. Success consumes len(src).
-// Field strings borrow storage or the static table. storage must not overlap
-// src. On error count and consumed are 0, every field written is cleared,
-// and stored is the storage octets written, which the caller wipes.
 block_decode :: proc(
 	dec: ^Decoder,
 	stream_id: u64,
@@ -940,26 +872,18 @@ block_decode :: proc(
 	return section.count, section.stored, section.consumed, section.acknowledge, error, scope
 }
 
-// Clears the fields a failed decode wrote: it reports no fields, so its
-// caller would not know to clear them, and each points into storage.
 fields_wipe :: proc(fields: []Field, count: int) {
 	for &field in fields[:min(count, len(fields))] {
 		field = {}
 	}
 }
 
-// What section_decode read of a section, and learnt of it as it read it.
 Section_Decoded :: struct {
 	count, stored, consumed: int,
 	acknowledge:             bool,
-	// Every field's name and value passed hpack.field_name_valid and
-	// hpack.field_value_valid, as the decoder read them.
 	well_formed:             bool,
 }
 
-// block_decode in one pass, which also gives each field's name token
-// (hpack.field_token) in tokens when tokens has room for it, and whether
-// the section is well formed.
 section_decode :: proc(
 	dec: ^Decoder,
 	stream_id: u64,
@@ -1296,10 +1220,6 @@ rep_write :: proc(
 
 BLOCK_REP_CACHE :: 128
 
-// Inserts are not emitted here. Call encoder_insert or encoder_duplicate
-// first. Unacknowledged dynamic references are used only when this stream is
-// already risky or the peer blocked-stream limit still has room. RIC 0 forces
-// Base 0 so a static section is the two-byte prefix 0x0000.
 block_encode :: proc(enc: ^Encoder, stream_id: u64, dst: []u8, fields: []Field) -> (int, Error) {
 	if enc == nil || !enc.ready || !enc.table.ready {
 		return 0, .Invalid_Config
@@ -1326,9 +1246,6 @@ block_encode :: proc(enc: ^Encoder, stream_id: u64, dst: []u8, fields: []Field) 
 	min_abs := u64(0)
 	max_abs := u64(0)
 	section := u64(0)
-	// Each field's representation is chosen once (static and dynamic table
-	// searches) and reused by the size and write passes; fields beyond the
-	// cache are rechosen, which yields the same value.
 	reps: [BLOCK_REP_CACHE]Rep = ---
 
 	for field, index in fields {
@@ -1459,12 +1376,6 @@ block_encode :: proc(enc: ^Encoder, stream_id: u64, dst: []u8, fields: []Field) 
 	return at, {}
 }
 
-// Encoder and decoder stream instructions, RFC 9204 sections 4.3 and 4.4.
-// Each call applies at most one instruction so a truncated tail can be retried
-// without applying the prefix twice. Encoder-stream eviction is unconditional:
-// the encoder already decided the entry was evictable. Local encoder_insert
-// still refuses that eviction.
-
 stage_pair :: proc(scratch: []u8, name, value: string) -> (string, string, Error) {
 	nbytes := len(name) + len(value)
 
@@ -1558,7 +1469,6 @@ encoder_one :: proc(
 			return 0, .Overlapping_Buffers, .None
 		}
 
-		// The value is checked to its end even when scratch cannot take it.
 		rest := scratch[len(name):] if room else nil
 		value, _, value_n, _, held, value_error := literal_decode(rest, src[n:], 7, limits, room)
 
@@ -1584,7 +1494,6 @@ encoder_one :: proc(
 	}
 
 	if head & 0xc0 == 0x40 {
-		// Each string is checked to its end even when scratch cannot take it.
 		name, name_size, name_n, _, name_held, name_error := literal_decode(
 			scratch,
 			src,
@@ -1670,8 +1579,6 @@ encoder_one :: proc(
 	return n, {}, .None
 }
 
-// Decoder table. known_received is not tracked here; pass the decoder's table.
-// complete maps a truncated instruction to QPACK_ENCODER_STREAM_ERROR.
 encoder_stream_decode :: proc(
 	table: ^Table,
 	src,
@@ -1723,8 +1630,6 @@ encoder_set_capacity :: proc(enc: ^Encoder, dst: []u8, capacity: u32) -> (int, E
 	return integer_encode(dst, u64(capacity), 5, 0x20)
 }
 
-// Static name reference wins, then the newest dynamic name, then a literal name.
-// The relative index is fixed before insertion. Failure leaves the table and dst alone.
 encoder_insert :: proc(enc: ^Encoder, dst, scratch: []u8, name, value: string) -> (int, Error) {
 	if enc == nil || !enc.ready {
 		return 0, .Invalid_Config
@@ -1973,8 +1878,6 @@ increment_encode :: proc(dst: []u8, increment: u64) -> (int, Error) {
 	return integer_encode(dst, increment, 6, 0)
 }
 
-// Encodes Stream Cancellation, then drops the local blocked-stream slot.
-// A short destination leaves the slot in place.
 decoder_cancel :: proc(dec: ^Decoder, dst: []u8, stream_id: u64) -> (int, Error) {
 	if dec == nil || !dec.ready {
 		return 0, .Invalid_Config
@@ -1991,8 +1894,6 @@ decoder_cancel :: proc(dec: ^Decoder, dst: []u8, stream_id: u64) -> (int, Error)
 	return n, {}
 }
 
-// Zero retains static-only compression. These are per-connection decoder grants
-// and the local encoder storage budget, not a global table shared by origins.
 Qpack_Config :: struct {
 	table_capacity:  u32,
 	blocked_streams: int,
@@ -2007,18 +1908,11 @@ Qpack_Transport :: struct {
 	allocator:                             mem.Allocator,
 	encoder_entries, decoder_entries:      []Entry,
 	encoder_bytes, decoder_bytes:          []u8,
-	// The room an insert is coded or decoded in (pending_limit octets),
-	// taken for it and given back after (qpack_scratch_take).
 	scratch:                               []u8,
 	refs:                                  []Section_Ref,
 	blocked:                               []Blocked_Stream,
 	encoder_input, decoder_input:          [dynamic]u8,
-	// The octets of encoder stream input held at once, and the size of
-	// scratch: two strings of the decoder's max_string_bytes and their
-	// prefixes, so an insert the decoder admits always fits.
 	pending_limit:                         int,
-	// The fields one section may hold, the encoder's bound as well as the
-	// decoder's: the peer's SETTINGS rebuild the encoder and keep it.
 	max_fields:                            int,
 	peer_settings, ready:                  bool,
 	reported_inserts:                      u64,
@@ -2027,8 +1921,6 @@ Qpack_Transport :: struct {
 
 QPACK_PENDING_LIMIT :: 2 * int(DEFAULT_LIMITS.max_string_bytes) + 128
 
-// Takes the scratch an insert is coded in. False when the allocator
-// refused.
 qpack_scratch_take :: proc(q: ^Qpack_Transport) -> bool {
 	if q.scratch != nil {
 		return true
@@ -2044,7 +1936,6 @@ qpack_scratch_take :: proc(q: ^Qpack_Transport) -> bool {
 	return true
 }
 
-// Gives the scratch back, wiped: it held a field.
 qpack_scratch_give :: proc(q: ^Qpack_Transport) {
 	if q.scratch == nil {
 		return
@@ -2054,8 +1945,6 @@ qpack_scratch_give :: proc(q: ^Qpack_Transport) {
 	q.scratch = nil
 }
 
-// Gives an input's memory back once it holds no part of an instruction: an
-// idle connection keeps none.
 qpack_input_settle :: proc(input: ^[dynamic]u8) {
 	if len(input) > 0 || cap(input) == 0 {
 		return
@@ -2083,8 +1972,6 @@ qpack_transport_destroy :: proc(q: ^Qpack_Transport) {
 		return
 	}
 
-	// The tables and inputs held fields, and what tells them apart is
-	// theirs too: all of it is wiped.
 	if q.allocator.procedure != nil {
 		wiped_delete(q.encoder_entries, q.allocator)
 		wiped_delete(q.decoder_entries, q.allocator)
@@ -2100,10 +1987,6 @@ qpack_transport_destroy :: proc(q: ^Qpack_Transport) {
 	q^ = {}
 }
 
-// max_field_section is what this endpoint advertises in
-// SETTINGS_MAX_FIELD_SECTION_SIZE, max_field_bytes the octets one name or
-// value may hold and max_fields the fields of one section (zero is the
-// default): the decoder accepts every section within them.
 qpack_transport_init :: proc(
 	q: ^Qpack_Transport,
 	enc: ^Encoder,
@@ -2150,8 +2033,6 @@ qpack_transport_init :: proc(
 		return .Limit_Exceeded
 	}
 
-	// A larger max_field_bytes raises the decoder's string bound, and with it
-	// the encoder stream input and scratch an insert of that size needs.
 	string_bytes := max(
 		DEFAULT_LIMITS.max_string_bytes,
 		u32(min(max(max_field_bytes, 0), int(max(u32)))),
@@ -2170,16 +2051,12 @@ qpack_transport_init :: proc(
 		return .Limit_Exceeded
 	}
 
-	// Taken while an instruction straddles a datagram and given back once
-	// it is read (qpack_input_settle); scratch while an insert is coded.
 	q.encoder_input = make([dynamic]u8, q.allocator)
 	q.decoder_input = make([dynamic]u8, q.allocator)
 
 	limits := DEFAULT_LIMITS
 	limits.max_table_capacity = config.table_capacity
 	limits.max_blocked_streams = config.blocked_streams
-	// The encoder sends sections as wide as this endpoint takes: the field
-	// count raises its bound as it raises the decoder's below.
 	q.max_fields = max(limits.max_fields, max_fields)
 	encoder_limits := limits
 	encoder_limits.max_fields = q.max_fields
@@ -2200,8 +2077,6 @@ qpack_transport_init :: proc(
 	limits.max_field_section_size = max(limits.max_field_section_size, max_field_section)
 	limits.max_string_bytes = string_bytes
 
-	// More fields than the default, and the encoded block that carries them:
-	// QPACK spends a few octets of prefix on each name and value.
 	if max_fields > limits.max_fields {
 		limits.max_fields = max_fields
 		limits.max_encoded_block_bytes = max(
@@ -2230,8 +2105,6 @@ qpack_transport_init :: proc(
 	return {}
 }
 
-// Bytes accepted by Core have independent retention, so their queue prefix can
-// be reused even while QUIC is waiting for the peer to acknowledge delivery.
 qpack_out_room :: proc(out: ^Out_Stream, amount: int) -> bool {
 	if out == nil || amount < 0 {
 		return false
@@ -2272,8 +2145,6 @@ qpack_peer_settings :: proc(
 		limits.max_field_section_size = min(section, limits.max_field_section_size)
 	}
 
-	// Zero is a legitimate receive field-section ceiling, not an invalid local
-	// Limits default. The actual section size is checked before compression.
 	if limits.max_field_section_size == 0 {
 		limits.max_field_section_size = 1
 	}
@@ -2309,8 +2180,6 @@ qpack_peer_settings :: proc(
 	return {}, .None
 }
 
-// Whether a field's value must never be indexed: credentials and cookies,
-// whatever the case. One comparison, chosen by the name's length.
 qpack_sensitive :: proc(name: string) -> bool {
 	switch len(name) {
 	case 6:
@@ -2351,8 +2220,6 @@ qpack_prepare_fields :: proc(
 			continue
 		}
 
-		// Indexing is optional. Backpressure or pinned entries fall back to literals;
-		// references already on the wire are never evicted to make room.
 		if !qpack_out_room(out, 32 + len(field.name) + len(field.value)) {
 			continue
 		}
@@ -2560,8 +2427,6 @@ qpack_critical_stream :: proc(class: Stream_Class) -> bool {
 	return class == .Control || class == .Encoder || class == .Decoder
 }
 
-// RFC 9204 section 4.1.2 uses the RFC 7541 Huffman code unchanged, so the
-// table and bit coder live in hpack. Its string limits equal this package's.
 #assert(
 	hpack.MAX_STRING_BYTES == MAX_STRING_BYTES &&
 		hpack.MAX_ENCODED_BLOCK_BYTES == MAX_ENCODED_BLOCK_BYTES,
@@ -2586,10 +2451,6 @@ huffman_error :: proc(error: hpack.Error) -> Error {
 	return .Invalid_Huffman
 }
 
-// RFC 7541 section 5.1 prefixed integers, required by RFC 9204 section 4.1.1.
-// prefix_bits is 1..8. Values above 62 bits are rejected before the shared
-// hpack codec runs. max_octets bounds the encoding length, including the first
-// byte. Wire bytes are those of hpack.integer_*; only the error mapping is local.
 integer_error :: proc(error: hpack.Error) -> Error {
 	if error == nil {
 		return {}
@@ -2625,7 +2486,6 @@ integer_encoded_size :: proc(value: u64, prefix_bits: u8) -> (int, Error) {
 	return size, integer_error(error)
 }
 
-// leading holds only bits above the prefix. Validated before any write.
 integer_encode :: proc(dst: []u8, value: u64, prefix_bits: u8, leading: u8) -> (int, Error) {
 	if prefix_bits < 1 || prefix_bits > 8 {
 		return 0, .Invalid_Config
@@ -2640,8 +2500,6 @@ integer_encode :: proc(dst: []u8, value: u64, prefix_bits: u8, leading: u8) -> (
 	return written, integer_error(error)
 }
 
-// A value in [2^62, 2^64) reports Limit_Exceeded (it exceeds max_value, which
-// is at most MAX_VARINT); Integer_Overflow is reserved for 64-bit overflow.
 integer_decode :: proc(
 	src: []u8,
 	prefix_bits: u8,
@@ -2656,7 +2514,6 @@ integer_decode :: proc(
 		return 0, 0, .Invalid_Config
 	}
 
-	// Any 62-bit integer fits in ten octets, so the clamp never rejects valid input.
 	hpack_error: hpack.Error
 	value, consumed, hpack_error = hpack.integer_decode(
 		src,
@@ -2667,14 +2524,6 @@ integer_decode :: proc(
 
 	return value, consumed, integer_error(hpack_error)
 }
-
-// RFC 9204 section 4.1.2 string literals. The *_valid procedures assume limits
-// already passed limits_validate (encoder_init, decoder_init or
-// encoder_stream_decode); the unsuffixed entry points validate them first.
-// length_prefix is N-1: the Huffman
-// bit sits immediately above that prefix, and any instruction bits above it
-// are ignored on decode and supplied as `leading` on encode. leading must
-// not already contain the Huffman bit or the length prefix.
 
 string_parse_valid :: proc(
 	src: []u8,
@@ -2708,8 +2557,6 @@ string_parse_valid :: proc(
 	return
 }
 
-// A string literal's length prefix and payload, without the Huffman pass that
-// validates and sizes a Huffman payload (string_parse_valid).
 string_header_valid :: proc(
 	src: []u8,
 	length_prefix: u8,
@@ -2759,7 +2606,6 @@ string_measure_valid :: proc(
 	return
 }
 
-// value borrows dst. Errors write nothing and consume nothing.
 string_decode_valid :: proc(
 	dst, src: []u8,
 	length_prefix: u8,
@@ -2783,7 +2629,6 @@ string_decode_valid :: proc(
 		return "", 0, .Overlapping_Buffers
 	}
 
-	// string_parse_valid validated and sized the payload.
 	if huffman {
 		hpack.huffman_decode_write(dst[:plain], payload)
 	} else {
@@ -2793,10 +2638,6 @@ string_decode_valid :: proc(
 	return string(dst[:plain]), total, {}
 }
 
-// string_decode_valid for a string the caller measured first with
-// string_measure_valid, which validates a Huffman payload, into dst of
-// exactly the measured length: the payload is decoded in one pass, without
-// validating or sizing it again. Errors write nothing and consume nothing.
 string_decode_measured :: proc(
 	dst, src: []u8,
 	length_prefix: u8,
@@ -2836,8 +2677,6 @@ string_decode_measured :: proc(
 	return string(dst), total, {}
 }
 
-// Wire layout of one literal: prefix octets, then payload octets. Callers
-// have validated limits and length_prefix.
 string_plan :: proc(
 	src: []u8,
 	length_prefix: u8,
@@ -3038,15 +2877,9 @@ string_encode :: proc(
 	return string_encode_valid(dst, value, length_prefix, leading, huffman, limits)
 }
 
-// Caller-owned QPACK dynamic table. entries is a ring; bytes holds name and
-// value octets in eviction order. Strings returned by table_field alias bytes
-// and die at the next eviction or insert. No allocation.
-
 Entry :: struct {
 	name_off, name_len:   u32,
 	value_off, value_len: u32,
-	// What a decoder table learnt of the entry as it was inserted
-	// (Table.facts), for every field line that references it.
 	facts:                hpack.Field_Facts,
 }
 
@@ -3062,8 +2895,6 @@ Table :: struct {
 	origin:       int,
 	used:         int,
 	max_name:     u32,
-	// A decoder's table: each insert looks up its name's token and checks
-	// its name and value once (Entry.facts). An encoder's does not.
 	facts:        bool,
 	ready:        bool,
 }
@@ -3123,7 +2954,6 @@ table_field :: proc(table: ^Table, absolute: u64) -> (name, value: string, ok: b
 	return name, value, true
 }
 
-// table_field with the entry's facts (Entry.facts).
 table_entry :: proc(
 	table: ^Table,
 	absolute: u64,
@@ -3149,7 +2979,6 @@ table_entry :: proc(
 	return name, value, entry.facts, true
 }
 
-// relative 0 is the most recently inserted entry (encoder-stream indexing).
 table_relative :: proc(table: ^Table, relative: u64) -> (absolute: u64, ok: bool) {
 	if table == nil || !table.ready || relative >= u64(table.live) {
 		return 0, false
@@ -3206,9 +3035,6 @@ table_live_entry :: proc(table: ^Table, nth_oldest: int) -> Entry {
 	return table.entries[(table.oldest + nth_oldest) % len(table.entries)]
 }
 
-// Evictability is decided by the caller: known_received == ~u64(0) and a nil
-// ref list evicts any oldest entry. A ref protects absolute indices in
-// [min_index, required_insert).
 Section_Ref :: struct {
 	stream_id:       u64,
 	required_insert: u64,
@@ -3273,8 +3099,6 @@ table_compact :: proc(table: ^Table) {
 	table.origin = 0
 }
 
-// Plans evictions without mutating. add is the protocol size of the new entry
-// (0 when only shrinking capacity). enforce selects encoder eviction rules.
 table_plan :: proc(
 	table: ^Table,
 	add, capacity: u32,
@@ -3343,9 +3167,6 @@ table_set_capacity :: proc(
 	return {}
 }
 
-// staged means name and value already sit in scratch and survive eviction.
-// Otherwise they are copied into scratch before any table mutation. scratch
-// must not alias table.bytes. On error the table is unchanged.
 table_insert :: proc(
 	table: ^Table,
 	name, value: string,
@@ -3432,10 +3253,6 @@ table_insert :: proc(
 		table_evict_one(table)
 	}
 
-	// Evicted octets are reclaimed only when the tail has no room. Storage of
-	// twice the capacity (qpack_transport_init) makes that once per capacity
-	// of inserted octets, so a peer cannot buy a move of the whole table with
-	// each one-octet instruction.
 	if table.origin + table.used + nbytes > len(table.bytes) {
 		table_compact(table)
 	}
@@ -3466,9 +3283,6 @@ table_insert :: proc(
 	table.insert_count += 1
 	return {}
 }
-
-// RFC 9204 Appendix A. Indexed from 0. Values are copied exactly, including
-// the uppercase FALSE/TRUE credentials entries and the lowercase HSTS tokens.
 
 @(rodata)
 STATIC_TABLE := [?]Field {
@@ -3583,8 +3397,6 @@ static_get :: proc(index: u64) -> (Field, bool) {
 	return STATIC_TABLE[index], true
 }
 
-// The token (hpack.field_token) of each static entry's name: the HPACK
-// static table's first index with that name, or 255 (FIELD_TOKEN_NONE).
 @(rodata)
 STATIC_TOKENS := [STATIC_COUNT]u8 {
 	1, 4, 21, 25, 28, 32, 33, 34, 40, 41, 44, 45, 46, 51, 55, 2, 2, 2, 2, 2, 2, 2, 6, 6, 8, 8, 8,
@@ -3594,7 +3406,6 @@ STATIC_TOKENS := [STATIC_COUNT]u8 {
 	255, 58, 255, 255, 255,
 }
 
-// The next static entry with the same name as each entry, or -1.
 @(rodata)
 STATIC_NEXT := [STATIC_COUNT]i8 {
 	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 16, 17, 18, 19, 20, 21, -1, 23,
@@ -3604,8 +3415,6 @@ STATIC_NEXT := [STATIC_COUNT]i8 {
 	-1, -1, -1, -1, -1, 98, -1,
 }
 
-// The first static entry with name, or -1: a switch on the length, then on
-// the few names of that length, not a scan of the table.
 static_name_first :: proc(name: string) -> int {
 	switch len(name) {
 	case 3:
@@ -3786,7 +3595,6 @@ static_name_first :: proc(name: string) -> int {
 	return -1
 }
 
-// full and name_only are -1 when absent. The first static name match is kept.
 static_find :: proc(name, value: string) -> (full, name_only: int) {
 	name_only = static_name_first(name)
 

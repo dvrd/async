@@ -1,35 +1,13 @@
 package http3
 
-// The pool without waiting (Pool_Config.nonblocking): an exchange or a tunnel
-// is begun, then stepped by its owner whenever the lane's socket or its next
-// timer is due, and nothing here ever blocks. The owner waits on the lane's
-// socket (client_socket) for read, and for write while client_next_wait says
-// a datagram is held, with client_next_wait's timer.
-//
-// The blocking forms (pool_exchange_request, pool_connect_open) run the same
-// steps in a loop; a non-blocking pool refuses them.
-
 import "core:crypto/x509"
 import async "shared:async/runtime"
 import "core:net"
 import "core:time"
 
-// Pump turns client_pump_once takes before it reports more to do.
 CLIENT_PUMP_TURNS :: 32
-// How long client_pump_once turns before it reports more to do, whatever
-// turns are left. Its owner checks its clocks between calls (the facade's
-// body idle bound), and a check charges at most a tick (http.RATE_TICK) as
-// time the owner may not have run: a flood of junk took the 32 turns 1.6 s
-// under the address sanitizer, so each second and a half of silence counted
-// as one, and the bound fired three times late.
 CLIENT_PUMP_SPAN :: 100 * time.Millisecond
-// Datagrams a non-blocking lane takes in on one turn before it drives again,
-// and so acknowledges them: half the transport's received-packet window
-// (quic.K_RECV_WINDOW), which one ACK range must cover.
 CLIENT_DRAIN_DATAGRAMS :: 32
-// What client_next_wait reports at most: before adoption, the handshake's
-// timers run on the old 40 ms receive timeout; after it, every timer the
-// transport does not arm (idle, drains) is looked at once a second.
 CLIENT_HANDSHAKE_WAIT :: 40 * time.Millisecond
 CLIENT_MAX_WAIT :: time.Second
 
@@ -37,12 +15,6 @@ EXCHANGE_HANDSHAKE :: 1
 EXCHANGE_REQUEST :: 2
 EXCHANGE_DONE :: 3
 
-// One request on a non-blocking pool, from pool_exchange_begin to
-// pool_exchange_end. The request (and what it points to: fields, upload
-// source, body sink) is borrowed until pool_exchange_end. The lane is held
-// for the exchange until pool_exchange_end, by the holder given to
-// pool_exchange_begin or else by the exchange itself (its address), so an
-// exchange must not move in memory between begin and end.
 Pool_Exchange :: struct {
 	slot:    ^Pool_Slot,
 	client:  ^Client,
@@ -51,11 +23,6 @@ Pool_Exchange :: struct {
 	phase:   u8,
 }
 
-// Pumps the lane until its socket is empty, CLIENT_PUMP_TURNS turns ran or
-// CLIENT_PUMP_SPAN passed.
-// alive: the lane lives. idle: the socket was found empty and no request body
-// moved on the last turn, so wait (client_next_wait) before the next call;
-// otherwise call again soon.
 client_pump_once :: proc(c: ^Client) -> (alive, idle: bool) {
 	if c == nil || c.dead {
 		return false, true
@@ -90,17 +57,12 @@ client_pump_once :: proc(c: ^Client) -> (alive, idle: bool) {
 			continue
 		}
 
-		// A pushed body that ran dry on this call is refilled by the owner,
-		// which runs only after this returns: report more to do rather than
-		// wait on a socket that may stay silent.
 		return true, !client_upload_drained(c, taken)
 	}
 
 	return true, false
 }
 
-// The pushed request body moved since taken and its source has nothing more
-// yet: the owner may have more to give it.
 client_upload_drained :: proc(c: ^Client, taken: i64) -> bool {
 	upload := c.request.upload
 
@@ -111,7 +73,6 @@ client_upload_drained :: proc(c: ^Client, taken: i64) -> bool {
 		c.upload_read != taken
 }
 
-// The lane's socket, to wait on; borrowed (the lane closes it).
 client_socket :: proc(c: ^Client) -> (socket: net.UDP_Socket, ok: bool) {
 	if c == nil || c.dead || !c.have_socket {
 		return {}, false
@@ -120,13 +81,6 @@ client_socket :: proc(c: ^Client) -> (socket: net.UDP_Socket, ok: bool) {
 	return c.socket, true
 }
 
-// How long the lane may sleep before it must be pumped again, whether a timer
-// is armed at all, and whether it holds a datagram the socket refused (wait
-// for write as well). At most CLIENT_HANDSHAKE_WAIT before adoption and
-// CLIENT_MAX_WAIT after.
-// A caller's wall-clock deadline as a monotonic tick, taken once where it
-// enters the pool: a later wall-clock step does not move it. Zero stays zero,
-// which compares as long past, as a zero time.Time did.
 deadline_tick :: proc(deadline: time.Time) -> time.Tick {
 	if deadline == {} {
 		return {}
@@ -138,7 +92,6 @@ deadline_tick :: proc(deadline: time.Time) -> time.Tick {
 	return time.Tick{ _nsec = i64(at) }
 }
 
-// Whether a deadline tick has passed (a zero tick has).
 tick_passed :: proc(deadline: time.Tick) -> bool {
 	return time.tick_diff(async.clock_tick(), deadline) <= 0
 }
@@ -158,8 +111,6 @@ client_next_wait :: proc(c: ^Client) -> (wait: time.Duration, armed, write: bool
 	now := transport_now_us()
 	earliest := now + i64(CLIENT_MAX_WAIT / time.Microsecond)
 
-	// A held datagram keeps the transport's idle, loss and PTO timers, and its
-	// retry timer when the kernel was short of buffers (pending_due_us).
 	if !held {
 		if at, timer_armed := transport_timer_us(&c.transport); timer_armed && at < earliest {
 			earliest = at
@@ -177,13 +128,6 @@ client_next_wait :: proc(c: ^Client) -> (wait: time.Duration, armed, write: bool
 	return time.Duration(max(earliest - now, 0)) * time.Microsecond, true, write
 }
 
-// Closes a lane whose handshake did not complete, for good: nothing drives it
-// on with what its last request lent it. It tells its server with
-// CONNECTION_CLOSE and APPLICATION_ERROR, which RFC 9000 section 10.2.3 has a
-// client send before its handshake completes: in 0-RTT for a lane that sent
-// a request there, so the server drops the request; in an Initial or
-// Handshake packet otherwise, so the server frees the half-open connection
-// instead of waiting out its handshake deadline.
 client_abandon_handshake :: proc(c: ^Client) {
 	assert(!c.adopted)
 
@@ -198,24 +142,12 @@ client_abandon_handshake :: proc(c: ^Client) {
 	_ = client_fail(c, .Cancelled, "handshake abandoned")
 }
 
-// The transport code a client closes with before its handshake completed:
-// APPLICATION_ERROR (RFC 9000 section 20.1).
 CLIENT_APPLICATION_ERROR :: 0x0c
 
-// A lane gives the request's session cache back when its exchange or tunnel
-// ends: tickets the server sends later go to the pool's own cache, which
-// lives as long as the lane.
 client_session_cache_return :: proc(c: ^Client) {
 	c.session_cache = c.pool_sessions
 }
 
-// How long the owner of a non-blocking pool may wait before pool_maintain
-// must serve the lanes no exchange holds again: their earliest timer
-// (client_next_wait, so at most CLIENT_MAX_WAIT while one is open), or now
-// for a lane whose handshake was abandoned (pool_maintain closes it). armed
-// is false when no such lane is open: nothing needs serving until the next
-// exchange. Datagrams an idle lane receives meanwhile are taken in at that
-// pass.
 pool_next_wait :: proc(pool: ^Pool) -> (wait: time.Duration, armed: bool) {
 	if pool == nil {
 		return 0, false
@@ -241,7 +173,6 @@ pool_next_wait :: proc(pool: ^Pool) -> (wait: time.Duration, armed: bool) {
 	return
 }
 
-// The final response status of the lane's request, once its head arrived.
 client_response_status :: proc(c: ^Client) -> (status: int, ready: bool) {
 	if c == nil || !c.have_status {
 		return 0, false
@@ -250,8 +181,6 @@ client_response_status :: proc(c: ^Client) -> (status: int, ready: bool) {
 	return c.status, true
 }
 
-// The index-th regular field of the response head, borrowed from the lane
-// until its next request.
 client_response_field :: proc(c: ^Client, index: int) -> (Field, bool) {
 	if c == nil || index < 0 || index >= c.header_count {
 		return {}, false
@@ -266,7 +195,6 @@ client_response_field :: proc(c: ^Client, index: int) -> (Field, bool) {
 		true
 }
 
-// The index-th response trailer field, borrowed like client_response_field.
 client_trailer_field :: proc(c: ^Client, index: int) -> (Field, bool) {
 	if c == nil || index < 0 || index >= c.trailer_count {
 		return {}, false
@@ -281,10 +209,6 @@ client_trailer_field :: proc(c: ^Client, index: int) -> (Field, bool) {
 		true
 }
 
-// Records fallback as the lane's error when it failed without one, and
-// returns the error it now holds. The first failure stays: every later step
-// of the exchange reports it again (EXCHANGE_DONE returns c.err), so a lane
-// that died in silence is not read as a completed response on the next call.
 client_record_failure :: proc(c: ^Client, fallback: Client_Error) -> Client_Error {
 	if c.err == .None {
 		c.err = fallback
@@ -293,10 +217,6 @@ client_record_failure :: proc(c: ^Client, fallback: Client_Error) -> Client_Erro
 	return c.err
 }
 
-// Records failure as the tunnel's error, unless it already holds one, and
-// returns the error it now holds. Called before the tunnel leaves its lane:
-// client_connect_poll on a tunnel without a lane reports t.error, so every
-// later poll repeats the first failure instead of turning it into Cancelled.
 client_connect_record_failure :: proc(t: ^Client_Connect, failure: Client_Error) -> Client_Error {
 	if t.error == .None {
 		t.error = failure
@@ -305,15 +225,6 @@ client_connect_record_failure :: proc(t: ^Client_Connect, failure: Client_Error)
 	return t.error
 }
 
-// Begins request on a non-blocking pool: admits it to a lane (reusing one,
-// or opening a connection to address), sends what can be sent now and
-// returns. With reuse_only, a request no live lane takes is .Capacity with
-// nothing sent and no connection opened (address is then never used). The
-// lane is held for this exchange until pool_exchange_end: by holder when
-// given (a holder's other exchanges may then take the lane once this one
-// ends), otherwise by the exchange itself. A held lane is never freed or
-// recycled, so an exchange that is never ended keeps its lane.
-// On an error x holds nothing.
 pool_exchange_begin :: proc(
 	pool: ^Pool,
 	x: ^Pool_Exchange,
@@ -409,9 +320,6 @@ pool_exchange_begin :: proc(
 	return .None
 }
 
-// Moves the exchange's deadline: the lane's request bound from now on. A
-// caller that bounded the request until its head lifts the bound once the
-// head arrived.
 pool_exchange_deadline :: proc(x: ^Pool_Exchange, deadline: time.Time) {
 	if x == nil || x.client == nil {
 		return
@@ -420,9 +328,6 @@ pool_exchange_deadline :: proc(x: ^Pool_Exchange, deadline: time.Time) {
 	x.client.deadline = deadline_tick(deadline)
 }
 
-// Moves the exchange on without waiting: done once the response is complete
-// (error .None) or the exchange failed; idle when the lane's socket is empty
-// (wait before the next step, see client_next_wait).
 pool_exchange_step :: proc(x: ^Pool_Exchange) -> (done, idle: bool, error: Client_Error) {
 	if x == nil || x.client == nil {
 		return true, true, .Invalid_Request
@@ -469,9 +374,6 @@ pool_exchange_step :: proc(x: ^Pool_Exchange) -> (done, idle: bool, error: Clien
 	return false, quiet, .None
 }
 
-// Ends the exchange: a request still running is cancelled (its stream reset),
-// the lane is released for the next request and the credential pin given
-// back. x is zero after it.
 pool_exchange_end :: proc(x: ^Pool_Exchange) {
 	if x == nil {
 		return
@@ -480,9 +382,6 @@ pool_exchange_end :: proc(x: ^Pool_Exchange) {
 	c := x.client
 
 	if c != nil && !c.dead && !c.adopted {
-		// The lane's handshake borrowed the request's roots, certificates
-		// and session cache, which its owner may free once the exchange
-		// ended: the lane closes with it.
 		client_abandon_handshake(c)
 	}
 
@@ -513,12 +412,6 @@ pool_exchange_end :: proc(x: ^Pool_Exchange) {
 	x^ = {}
 }
 
-// Begins an extended CONNECT (RFC 9220) on a non-blocking pool, as
-// pool_connect_open does but without waiting: tunnel is registered on its
-// lane at once and client_connect_poll moves it on. reuse_only and holder as
-// in pool_exchange_begin; the tunnel holds its lane until it leaves it
-// (client_connect_detach, client_connect_abort, or the lane's end). request
-// is borrowed until client_connect_poll reports the tunnel ready.
 pool_connect_begin :: proc(
 	pool: ^Pool,
 	address: net.Endpoint,
@@ -564,7 +457,6 @@ pool_connect_begin :: proc(
 		request = request,
 		slot    = slot,
 		holder  = holder,
-		// No stream yet: an id no stream has, past any GOAWAY boundary.
 		stream  = { id = max(u64) },
 	}
 
@@ -603,7 +495,6 @@ pool_connect_begin :: proc(
 
 		c.pool_sessions = &pool.sessions
 	} else if !c.request_queued {
-		// An exchange in flight on the lane keeps its own deadline.
 		c.deadline = deadline_tick(deadline)
 	}
 
@@ -627,11 +518,6 @@ pool_connect_begin :: proc(
 	return .None
 }
 
-// Moves a tunnel of pool_connect_begin on without waiting. ready: the server
-// answered (client_connect_headers); with an error other than .None the
-// tunnel was refused or failed and has left its lane. Once ready and open it
-// pumps the lane, so the tunnel's data moves (connect_read, connect_write).
-// idle as in pool_exchange_step.
 client_connect_poll :: proc(
 	t: ^Client_Connect,
 	deadline: time.Time,
@@ -666,7 +552,6 @@ client_connect_poll :: proc(
 		}
 
 		if t.ready && t.error != .None {
-			// Turned away (GOAWAY) before its stream opened.
 			failure := t.error
 			client_connect_abort(t)
 			return true, true, failure
@@ -696,9 +581,6 @@ client_connect_poll :: proc(
 	client_connect_lane_timer(c)
 	alive, quiet := client_pump_once(c)
 
-	// The lane died under the tunnel: client_fail detached it with the
-	// lane's error, or, if it was not detached, it leaves now with that
-	// error, as client_connect_step reports c.err.
 	if t.owner == nil {
 		return client_connect_left(t)
 	}
@@ -740,9 +622,6 @@ client_connect_poll :: proc(
 	return true, quiet, .None
 }
 
-// What client_connect_poll reports for a tunnel that left its lane: nothing
-// while a clean close left it data to read (client_connect_draining), then
-// its error, or Cancelled when it has none.
 client_connect_left :: proc(t: ^Client_Connect) -> (ready, idle: bool, error: Client_Error) {
 	if client_connect_draining(t) {
 		return true, true, .None
@@ -755,11 +634,6 @@ client_connect_left :: proc(t: ^Client_Connect) -> (ready, idle: bool, error: Cl
 	return t.ready, true, .Cancelled
 }
 
-// Keeps a lane that carries open tunnels from timing out on a request's
-// deadline or cancel: the lane's own deadline is moved a second ahead and a
-// finished request's cancel is dropped. An exchange in flight on the lane
-// (pool_exchange_begin) keeps its own deadline and cancel, which end only
-// that exchange (client_pump), never the tunnels beside it.
 client_connect_lane_timer :: proc(c: ^Client) {
 	if c.request_queued {
 		return

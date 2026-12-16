@@ -59,7 +59,6 @@ tcp_read_pending_resumes_and_done_closes_owned_socket :: proc(t: ^testing.T) {
 	socket, err := async.adopt(&r, &task, peer)
 	assert(err == nil)
 	v.socket = socket
-	// Registration is explicit so initialization precedes wake.
 	async.wake(&r, &task)
 	async.start(&r)
 	async.wait_idle(&r)
@@ -499,7 +498,6 @@ growth_preserves_wrapped_queue_order_while_callback_runs :: proc(t: ^testing.T) 
 	}
 	assert(async.spawn(&r, &tasks[2]) == nil)
 	assert(sync.sema_wait_with_timeout(&state.entered, 2 * time.Second))
-	// Head now lies near the end of the ring; these three entries wrap it.
 	for i in 3 ..< 6 {
 		assert(async.spawn(&r, &tasks[i]) == nil)
 	}
@@ -557,9 +555,6 @@ growth_and_shutdown_from_concurrent_producers_complete :: proc(t: ^testing.T) {
 	testing.expect_value(t, async.reserve(&r, {512, 512}), .Stopping)
 }
 
-// A parked accept wakes with Deadline_Exceeded at its deadline, and the
-// listener keeps working: the next accept, without a deadline, waits for the
-// next connection and takes it.
 @(test)
 accept_times_out_at_its_deadline_and_the_listener_keeps_working :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -613,8 +608,6 @@ accept_times_out_at_its_deadline_and_the_listener_keeps_working :: proc(t: ^test
 	testing.expect_value(t, bound, nil)
 	async.wake(&r, &task)
 	async.start(&r)
-	// Nothing dials until the first accept ended: only its deadline can end
-	// it, which the error names. The waits are hang guards.
 	start := time.tick_now()
 	for intrinsics.atomic_load(&v.phase) == 0 && time.tick_since(start) < 30 * time.Second {
 		thread.yield()
@@ -644,8 +637,6 @@ Busy_Worker_Probe :: struct {
 	echoes:           int,
 }
 
-// A callback that runs long holds only its own worker: a connection on
-// another worker is read and answered meanwhile, by that worker's own poll.
 @(test)
 a_busy_worker_does_not_stall_another_workers_connection :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -681,8 +672,6 @@ a_busy_worker_does_not_stall_another_workers_connection :: proc(t: ^testing.T) {
 					return .Done
 				}
 
-				// Counted before the write: the client may read the reply
-				// before this thread would count it after.
 				intrinsics.atomic_add(&p.echoes, 1)
 				written, write_error := async.write(p.socket, buffer[:n])
 				assert(write_error == nil && written == n)
@@ -692,7 +681,6 @@ a_busy_worker_does_not_stall_another_workers_connection :: proc(t: ^testing.T) {
 
 	client, peer := pair()
 	defer net.close(client)
-	// Far shorter than the hold: a stalled echo fails the read.
 	assert(net.set_option(client, .Receive_Timeout, 5 * time.Second) == nil)
 	assert(async.register(&r, &p.busy) == nil)
 	assert(async.register(&r, &p.echo) == nil)
@@ -720,7 +708,6 @@ a_busy_worker_does_not_stall_another_workers_connection :: proc(t: ^testing.T) {
 		testing.expect_value(t, reply, message)
 	}
 
-	// Every echo happened while the other worker was still held.
 	testing.expect_value(t, intrinsics.atomic_load(&p.echoes), 3)
 	sync.post(&p.release)
 	async.shutdown(&r)

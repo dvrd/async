@@ -1,9 +1,5 @@
 package http
 
-// One alternative service from an Alt-Svc field value (RFC 7838 section 3).
-// protocol is the raw ALPN token as sent (percent-encoding is not decoded:
-// "h3" stays "h3"). host is empty when the alternative is on the origin's
-// host; an IPv6 host has its brackets removed. Strings borrow the parsed value.
 Alt_Svc :: struct {
 	protocol: string,
 	host:     string,
@@ -12,13 +8,8 @@ Alt_Svc :: struct {
 	persist:  bool,
 }
 
-// The freshness lifetime of an alternative without an "ma" parameter.
 ALT_SVC_DEFAULT_MAX_AGE :: 86400
 
-// Parses an Alt-Svc field value into out. "clear" returns clear = true and no
-// alternatives. A malformed value returns .Invalid_Header and count 0. Every
-// alternative is validated; those past len(out) are dropped. Unknown parameters
-// are ignored, ma is clamped to max(u32), and persist is set by "persist=1".
 alt_svc_parse :: proc(value: string, out: []Alt_Svc) -> (count: int, clear: bool, error: Error) {
 	at := alt_svc_ows(value, 0)
 	end := len(value)
@@ -87,8 +78,6 @@ alt_svc_token :: proc(value: string, at, end: int) -> (string, int) {
 	return value[at:i], i
 }
 
-// A quoted-string starting at value[at] == '"'. raw is its content without
-// the quotes; escaped reports a quoted-pair inside it.
 alt_svc_quoted :: proc(value: string, at, end: int) -> (raw: string, next: int, escaped, ok: bool) {
 	if at >= end || value[at] != '"' {
 		return
@@ -119,7 +108,6 @@ alt_svc_quoted :: proc(value: string, at, end: int) -> (raw: string, next: int, 
 	return
 }
 
-// RFC 9110 section 5.6.4 qdtext (or quoted-pair content when pair is set).
 alt_svc_qdtext :: proc(c: u8, pair: bool) -> bool {
 	if c == '\t' || c == ' ' || c >= 0x80 {
 		return true
@@ -232,7 +220,6 @@ alt_svc_name_is :: proc(name, want: string) -> bool {
 	return true
 }
 
-// delta-seconds (RFC 9111 section 1.2.2), clamped to max(u32).
 alt_svc_delta_seconds :: proc(text: string) -> (u32, bool) {
 	if len(text) == 0 {
 		return 0, false
@@ -252,8 +239,6 @@ alt_svc_delta_seconds :: proc(text: string) -> (u32, bool) {
 	return u32(min(total, u64(max(u32)))), true
 }
 
-// alt-authority = [ uri-host ] ":" port. The host is a reg-name, an IPv4
-// address or a bracketed IPv6 address; brackets are removed.
 alt_svc_authority :: proc(authority: string) -> (host: string, port: int, ok: bool) {
 	colon := -1
 

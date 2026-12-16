@@ -1,10 +1,5 @@
 package http
 
-// Character classes for every HTTP version and the websocket upgrade. One
-// copy: a package above this one calls these instead of keeping its own.
-//
-// Accept bytes and string-loop runes without narrowing non-ASCII code points
-// into bytes.
 is_alpha :: proc(c: $T) -> bool where T == u8 || T == rune {
 	r := cast(rune)c
 
@@ -21,17 +16,14 @@ is_alphanumeric :: proc(c: $T) -> bool where T == u8 || T == rune {
 	return is_alpha(c) || is_digit(c)
 }
 
-// RFC 9110 section 5.6.3 optional whitespace: SP or HTAB.
 is_blank :: proc(c: u8) -> bool {
 	return c == ' ' || c == '\t'
 }
 
-// RFC 9110 section 5.6.2 tchar.
 is_token_char :: proc(c: rune) -> bool {
 	return c >= 0 && c < 0x80 && token_octets[c]
 }
 
-// The octets of RFC 9110 section 5.6.2 tchar, indexed by octet.
 @(rodata)
 token_octets := [256]bool {
 	'0' ..= '9' = true,
@@ -54,8 +46,6 @@ token_octets := [256]bool {
 	'~'         = true,
 }
 
-// Bytes this profile never accepts in an authority: userinfo, fragment,
-// backslash and percent escapes.
 is_authority_forbidden :: proc(c: rune) -> bool {
 	switch c {
 	case '@', '#', '\\', '%':
@@ -69,11 +59,6 @@ is_target_forbidden :: proc(c: u8) -> bool {
 	return c <= 32 || c >= 127 || c == '#' || c == '\\'
 }
 
-// ascii_equal_fold reports whether a and b are equal under ASCII case
-// folding. Wire tokens (field names, codings, Connection and Upgrade members,
-// schemes) compare this way: strings.equal_fold folds Unicode as well, so
-// "chunKed" (KELVIN SIGN) would equal "chunked" while an ASCII-only peer
-// reads an unknown coding, and the two would disagree on framing.
 ascii_equal_fold :: proc(a, b: string) -> bool {
 	if len(a) != len(b) {
 		return false
@@ -98,9 +83,6 @@ ascii_equal_fold :: proc(a, b: string) -> bool {
 	return true
 }
 
-// trim_ows removes RFC 9110 section 5.6.3 optional whitespace (SP and HTAB)
-// from both ends of value. strings.trim_space also strips Unicode spaces such
-// as U+00A0, which a field value may carry as obs-text and which is not OWS.
 trim_ows :: proc(value: string) -> string {
 	start, end := 0, len(value)
 

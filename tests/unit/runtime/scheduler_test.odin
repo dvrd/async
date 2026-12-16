@@ -6,8 +6,6 @@ import "core:sync"
 import "core:testing"
 import "core:time"
 
-// A notification is already due while the runnable queue remains nonempty.
-// Observe the real worker's ordering, rather than testing only a due predicate.
 Poll_Budget_Probe :: struct {
 	r:                               Runtime,
 	stopped:                         sync.Sema,
@@ -340,7 +338,6 @@ poll_count_case :: proc(t: ^testing.T, with_driver: bool) {
 	testing.expect_value(t, p.done, 1)
 
 	if with_driver {
-		// Earlier polls are legitimate if the OS deschedules a fast callback.
 		testing.expect(t, p.first_poll > 0 && p.first_poll <= 32)
 	} else {
 		testing.expect_value(t, p.polls, 0)
@@ -358,8 +355,6 @@ cpu_only_scheduler_keeps_driver_free_lifecycle :: proc(t: ^testing.T) {
 	poll_count_case(t, false)
 }
 
-// A task goes to the worker with the most free capacity, the first from the
-// rotating cursor among equals, and a worker whose tasks left fills first.
 @(test)
 placement_fills_the_worker_with_the_most_room_and_rotates_among_equals :: proc(t: ^testing.T) {
 	r: Runtime
@@ -391,7 +386,6 @@ placement_fills_the_worker_with_the_most_room_and_rotates_among_equals :: proc(t
 	testing.expect_value(t, extra.affinity_worker, 1)
 }
 
-// Each worker's queue is its own FIFO ring.
 @(test)
 take_ready_is_first_in_first_out_around_the_ring :: proc(t: ^testing.T) {
 	tasks: [3]Task
@@ -420,7 +414,6 @@ Own_Poll_Probe :: struct {
 	held_in, release:      sync.Sema,
 	other_runs:            int,
 	other_ran:             sync.Sema,
-	// Per worker: a blocking poll entered, and its interrupt.
 	poll_entered, wakeups: [2]sync.Sema,
 	polls:                 [2]int,
 }
@@ -448,9 +441,6 @@ own_poll_interrupt :: proc(data: rawptr) {
 	sync.post(&d.probe.wakeups[d.index])
 }
 
-// Each worker polls its own driver: while one worker is held in a callback,
-// the other blocks in its own poll, and a wake from another thread interrupts
-// that poll and runs its task there.
 @(test)
 each_worker_polls_its_own_driver_while_another_is_in_a_callback :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -495,7 +485,6 @@ each_worker_polls_its_own_driver_while_another_is_in_a_callback :: proc(t: ^test
 	assert(start(&p.r) == nil)
 	assert(sync.sema_wait_with_timeout(&p.held_in, 5 * time.Second))
 	assert(sync.sema_wait_with_timeout(&p.other_ran, 5 * time.Second))
-	// Worker 2 has nothing to run and polls its own driver.
 	assert(sync.sema_wait_with_timeout(&p.poll_entered[1], 5 * time.Second))
 	testing.expect_value(t, intrinsics.atomic_load(&p.polls[0]), 0)
 	assert(wake(&p.r, &p.other))
@@ -507,7 +496,6 @@ each_worker_polls_its_own_driver_while_another_is_in_a_callback :: proc(t: ^test
 	testing.expect_value(t, destroy(&p.r), nil)
 }
 
-// How many workers are parked with nothing to run.
 parked_workers :: proc(s: ^Scheduler) -> int {
 	count := 0
 
@@ -529,9 +517,6 @@ Teardown_Wait_Probe :: struct {
 	done:    sync.Sema,
 }
 
-// A cancelled task's on_cancel that arms a timer waits for it: the scheduler
-// keeps its .Waiting instead of turning it into .Yield, so a 50 ms teardown
-// costs a couple of calls, not a spin (docs/errors.md, section 5).
 @(test)
 cancelled_task_waits_for_its_teardown_timer :: proc(t: ^testing.T) {
 	p := new(Teardown_Wait_Probe)
@@ -599,9 +584,6 @@ temp_probe_resume :: proc(data: rawptr) -> Resume_Result {
 
 TEMP_PROBE_BYTES :: 4096
 
-// A callback's context.temp_allocator is its worker's fixed arena of
-// Config.temp_bytes, taken from the runtime's allocator at init: more than it
-// holds is refused, and it is empty again when the next callback runs.
 @(test)
 worker_temp_allocator_is_a_fixed_arena_emptied_per_callback :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 5 * time.Second)
@@ -666,8 +648,6 @@ Batch_Probe :: struct {
 	finished: sync.Sema,
 }
 
-// Each task of a round stays in its callback until every task of the round
-// is in one: only one worker each, all at once, lets the round end.
 batch_resume :: proc(data: rawptr) -> Resume_Result {
 	p := cast(^Batch_Probe)data
 	round := intrinsics.atomic_add(&p.arrived, 1) / BATCH_WORKERS
@@ -700,8 +680,6 @@ batch_parked :: proc(p: ^Batch_Probe, count: int) -> bool {
 	return false
 }
 
-// Wakes published together while every worker is parked reach every worker:
-// each task's wake signals its own worker.
 @(test)
 a_batch_of_wakes_reaches_every_parked_worker :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -743,17 +721,12 @@ Woken_Probe :: struct {
 	r:                   Runtime,
 	waker, woken:        Task,
 	waker_runs, woken_runs: int,
-	// Yields the waker may take before the woken task has run WOKEN_RUNS times.
 	yield_cap:           int,
 	stopped:             sync.Sema,
 }
 
 WOKEN_RUNS :: 100
 
-// A task that keeps itself runnable and wakes another each time does not
-// starve that task. On one worker the woken one runs between its yields
-// (the queue is FIFO); on two, each runs on its own worker, so the waker
-// yields until the other worker has run it, however the system schedules it.
 @(test)
 a_task_woken_by_a_running_task_is_not_starved :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -811,8 +784,6 @@ Drain_Probe :: struct {
 	done:    int,
 }
 
-// Shutdown with every worker parked and every task waiting: each task runs
-// its on_cancel and on_done, and join returns.
 @(test)
 shutdown_drains_waiting_tasks_while_every_worker_is_parked :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -859,8 +830,6 @@ shutdown_drains_waiting_tasks_while_every_worker_is_parked :: proc(t: ^testing.T
 	testing.expect_value(t, destroy(&p.r), nil)
 }
 
-// The poll budget takes the callback's last clock read for its end, and reads
-// the clock only when the callback made none.
 @(test)
 worker_clock_reuses_the_last_clock_read_of_the_callback :: proc(t: ^testing.T) {
 	previous := _worker_clock

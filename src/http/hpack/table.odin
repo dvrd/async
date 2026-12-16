@@ -2,45 +2,26 @@ package hpack
 
 import "core:mem"
 
-// One dynamic entry: its octets start at offset in the byte ring, name first,
-// value right after, either of which may continue at offset 0.
 Table_Entry :: struct {
 	offset, name_size, value_size: u32,
-	// What the decoder learnt of the name and value when it read them.
 	facts:                         Field_Facts,
 }
 
-// Stable-address, serialized, single owner. Do not copy, relocate or edit fields.
-// _self rejects copied owners; raw aliases to the same address remain a caller
-// obligation. Allocator storage must outlive destroy.
-// Two rings, of at most capacity octets and capacity/32 entry slots, start
-// empty and grow, doubling, when an insertion needs more (table_grow): a
-// connection whose peer indexes little holds little, and none holds more than
-// its table size allows. Insertion appends at _tail and at the slot after the
-// newest; eviction drops the oldest. Only a growth moves live octets: it lays
-// the entries out again from the start of the new rings. Entry octets can
-// wrap, so no procedure hands out a view of the storage: readers copy or
-// compare.
 Table :: struct {
 	_self:                                   ^Table,
 	_allocator:                              mem.Allocator,
 	_storage:                                []u8,
 	_entries:                                []Table_Entry,
 	_capacity, _allowed, _maximum, _logical: u32,
-	// _oldest is the slot of the oldest live entry, _tail the next free octet.
 	_count, _oldest, _used, _tail:           int,
 }
 
 Table_Stats :: struct {
 	capacity_bytes, allowed_bytes, max_bytes, logical_bytes: u32,
 	entries, entry_capacity:                                 int,
-	// Requested allocation payloads; excludes owner/wrapper/alignment overhead
-	// that a charged allocator independently accounts. This is not process RSS.
 	storage_bytes, metadata_bytes, reserved_bytes:           u64,
 }
 
-// Publishes only after complete allocation. Failure/reinit preserves the owner.
-// Zero capacity needs no allocator/backing and still permits static lookups.
 table_init :: proc(table: ^Table, capacity_bytes: u32, allocator: mem.Allocator) -> Error {
 	if table == nil || table._self != nil || table._storage != nil || table._entries != nil {
 		return .Invalid_Input
@@ -61,16 +42,9 @@ table_init :: proc(table: ^Table, capacity_bytes: u32, allocator: mem.Allocator)
 	return {}
 }
 
-// The octets a table's storage ring starts at once it holds anything.
 TABLE_INITIAL_BYTES :: 256
-// The entry slots its entry ring starts at.
 TABLE_INITIAL_ENTRIES :: 8
 
-// Grows the rings that are short of storage_need octets or entries_need
-// slots, doubling, up to capacity octets and capacity/32 slots. A new storage
-// ring takes the live octets from its start, oldest first; a new entry ring
-// takes the live entries from slot 0. A ring that is not replaced keeps its
-// layout. Either both allocations succeed or the table is as it was.
 table_grow :: proc(table: ^Table, storage_need, entries_need: int) -> Error {
 	capacity := int(table._capacity)
 	storage: []u8
@@ -148,10 +122,6 @@ table_grow :: proc(table: ^Table, storage_need, entries_need: int) -> Error {
 	return {}
 }
 
-// Changes only the negotiated ceiling. Preserve the old compression context
-// until the owning encoder/decoder applies its ordered wire/ACK size update.
-// A pending shrink may leave max>allowed; the block owner must require the
-// mandatory start-of-block update rather than accept missing-update fields.
 table_set_allowed :: proc(table: ^Table, bytes: u32) -> Error {
 	if !table_owns(table) {
 		return .Invalid_Input
@@ -184,7 +154,6 @@ table_set_max :: proc(table: ^Table, bytes: u32) -> Error {
 	return {}
 }
 
-// Global indices:1..61 static,62 newest dynamic, then progressively older.
 table_sizes :: proc(table: ^Table, index: u64) -> (name_size, value_size: int, found: bool) {
 	if !table_owns(table) || index == 0 {
 		return
@@ -207,9 +176,6 @@ table_sizes :: proc(table: ^Table, index: u64) -> (name_size, value_size: int, f
 	return int(entry.name_size), int(entry.value_size), true
 }
 
-// Copies the name then the value into dst. The field borrows dst, never the
-// table, so it survives every later mutation. False when the index is not live
-// or dst is shorter than both strings together (see table_sizes).
 table_get :: proc(table: ^Table, index: u64, dst: []u8) -> (Field, bool) {
 	name_size, value_size, found := table_sizes(table, index)
 	size := name_size + value_size
@@ -230,10 +196,6 @@ table_get :: proc(table: ^Table, index: u64, dst: []u8) -> (Field, bool) {
 	return { name = string(dst[:name_size]), value = string(dst[name_size:size]) }, true
 }
 
-// A live index as the decoder reads it, found once: the sizes of its name
-// and value, what is known of them, and where they are. A static entry's
-// strings are the static table's own, which never change, so a field can
-// borrow them; a dynamic entry's are at offset in the ring (table_read).
 Table_Ref :: struct {
 	name_size, value_size: int,
 	facts:                 Field_Facts,
@@ -283,8 +245,6 @@ table_ref :: #force_inline proc(table: ^Table, index: u64) -> (Table_Ref, bool) 
 		true
 }
 
-// First full (name and value) match and first name match among the dynamic
-// entries, newest first, as global indices; 0 when there is none.
 table_find :: proc(table: ^Table, field: Field) -> (full, name: u64) {
 	entries := table._entries
 	slot := table_slot(table, 0)
@@ -316,13 +276,6 @@ table_find :: proc(table: ^Table, field: Field) -> (full, name: u64) {
 	return 0, name
 }
 
-// never_indexed is a local policy rejection, leaving the table unchanged, and
-// so is a name/value that overlaps table storage (nothing here hands one out).
-// A valid ordinary entry larger than current max empties the table and succeeds
-// (RFC7541 section4.4). Raw octets are not HTTP field-semantic validation here.
-// facts are what the decoder learnt of the field, kept with the entry for
-// every field that indexes it later. An encoder's table never reads them, so
-// it passes none (token FIELD_TOKEN_UNKNOWN) and pays for no lookup.
 table_insert :: proc(table: ^Table, field: Field, facts := Field_Facts{}) -> Error {
 	if !table_owns(table) || field.never_indexed {
 		return .Invalid_Input
@@ -395,10 +348,6 @@ table_stats :: proc(table: ^Table) -> (Table_Stats, bool) {
 		true
 }
 
-// Clear before frees. Repeated/nil/copied-owner destruction is a no-op; no
-// allocation or owner access follows the first allocator callback. Destroying a
-// copied owner does not release the original. Same-address pointer aliases are
-// not separate owners and must not destroy or reinitialize each other's object.
 table_destroy :: proc(table: ^Table) {
 	if !table_owns(table) {
 		return
@@ -416,9 +365,6 @@ table_destroy :: proc(table: ^Table) {
 	}
 }
 
-// Use the raw grant, not make's requested-length slice. Even an allocation
-// error can accompany unpublished storage. Validate exact length/alignment
-// before zeroing or casting; otherwise a short success can corrupt memory.
 table_allocate_exact :: proc(
 	allocator: mem.Allocator,
 	size, alignment: int,
@@ -460,7 +406,6 @@ table_owns :: proc(table: ^Table) -> bool {
 	return table != nil && table._self == table
 }
 
-// Slot of the live entry at position (0 newest). Meaningless on an empty table.
 table_slot :: proc(table: ^Table, position: int) -> int {
 	slot := table._oldest + table._count - 1 - position
 
@@ -471,7 +416,6 @@ table_slot :: proc(table: ^Table, position: int) -> int {
 	return slot
 }
 
-// Ring offset of the octet `distance` after offset; distance <= capacity.
 table_advance :: proc(table: ^Table, offset, distance: int) -> int {
 	next := offset + distance
 
@@ -482,7 +426,6 @@ table_advance :: proc(table: ^Table, offset, distance: int) -> int {
 	return next
 }
 
-// Appends src at _tail, continuing at offset 0 past the end of the storage.
 table_write :: proc(table: ^Table, src: string) {
 	storage := table._storage
 	first := copy(storage[table._tail:], src)
@@ -490,15 +433,12 @@ table_write :: proc(table: ^Table, src: string) {
 	table._tail = table_advance(table, table._tail, len(src))
 }
 
-// Fills dst with the octets that start at offset, joining a wrapped run.
 table_read :: proc(table: ^Table, offset: int, dst: []u8) {
 	storage := table._storage
 	first := copy(dst, storage[offset:])
 	copy(dst[first:], storage)
 }
 
-// Compares value with the equally long run that starts at offset or, when
-// offset is past the end, at its wrapped position.
 table_equal :: proc(table: ^Table, offset: int, value: string) -> bool {
 	storage := table._storage
 	start := offset
@@ -545,9 +485,7 @@ table_empty :: proc(table: ^Table) {
 	table._count, table._oldest, table._used, table._tail, table._logical = 0, 0, 0, 0, 0
 }
 
-// RFC7541 AppendixA protocol constants, not a mutable compression context.
 STATIC_TABLE_SIZE :: u64(61)
-// The static entry of content-length (RFC 7541 Appendix A).
 STATIC_CONTENT_LENGTH :: u64(28)
 @(rodata)
 HPACK_STATIC_TABLE := [?]Field {
@@ -614,10 +552,6 @@ HPACK_STATIC_TABLE := [?]Field {
 	{ "www-authenticate", "", false },
 }
 
-// What a field's name is, without comparing it again: the static table's
-// index of the first entry with that name (RFC 7541 Appendix A), or
-// FIELD_TOKEN_NONE for a name no entry has. FIELD_TOKEN_UNKNOWN is never a
-// token: it asks for this lookup.
 field_token :: proc(name: string) -> u8 {
 	_, index := static_find({ name = name })
 
@@ -631,10 +565,6 @@ field_token :: proc(name: string) -> u8 {
 FIELD_TOKEN_UNKNOWN :: u8(0)
 FIELD_TOKEN_NONE :: u8(255)
 
-// What the decoder learns of a field as it reads it, kept with a dynamic
-// entry so that a field indexed later is not looked at again: its name's
-// token, and whether its name and value hold only the octets HTTP/2 allows
-// (field_name_valid, field_value_valid). Every static entry is valid.
 Field_Facts :: struct {
 	token:                   u8,
 	name_valid, value_valid: bool,
@@ -648,9 +578,6 @@ field_facts :: proc(field: Field) -> Field_Facts {
 	}
 }
 
-// A field name HTTP/2 allows (RFC 9113 section 8.2.1): not empty, and after
-// an optional leading ':' (a pseudo-header) one or more octets of
-// FIELD_NAME_OCTETS.
 field_name_valid :: proc(name: string) -> bool {
 	rest := name[1:] if len(name) > 0 && name[0] == ':' else name
 
@@ -667,8 +594,6 @@ field_name_valid :: proc(name: string) -> bool {
 	return true
 }
 
-// A field value HTTP/2 allows (RFC 9113 section 8.2.1): no octet of
-// FIELD_VALUE_REFUSED, and no blank (SP, HTAB) at either end.
 field_value_valid :: proc(value: string) -> bool {
 	if len(value) == 0 {
 		return true
@@ -691,8 +616,6 @@ field_blank :: proc(octet: u8) -> bool {
 	return octet == ' ' || octet == '\t'
 }
 
-// A field name's octets after an optional leading ':': RFC 9110 tchar
-// without the upper case letters RFC 9113 section 8.2.1 refuses.
 @(rodata)
 FIELD_NAME_OCTETS := [256]bool {
 	'0' ..= '9' = true,
@@ -714,8 +637,6 @@ FIELD_NAME_OCTETS := [256]bool {
 	'~'         = true,
 }
 
-// The octets a field value may not hold (RFC 9113 section 8.2.1): the
-// controls but HTAB, and DEL.
 @(rodata)
 FIELD_VALUE_REFUSED := [256]bool {
 	0x00 ..= 0x08 = true,
@@ -723,7 +644,6 @@ FIELD_VALUE_REFUSED := [256]bool {
 	0x7f          = true,
 }
 
-// The token of each static entry's name: the first index with that name.
 @(rodata)
 HPACK_STATIC_TOKENS := [STATIC_TABLE_SIZE]u8 {
 	1, 2, 2, 4, 4, 6, 6, 8, 8, 8, 8, 8, 8, 8, 15, 16, 17, 18, 19, 20,
@@ -732,9 +652,6 @@ HPACK_STATIC_TOKENS := [STATIC_TABLE_SIZE]u8 {
 	61,
 }
 
-// Static table lookup without scanning: name length selects a few candidates,
-// then a string switch finds the name. Returns the first full (name and value)
-// match and the first name match, exactly as a scan of indices 1..61 would.
 static_find :: proc(field: Field) -> (full, name: u64) {
 	switch len(field.name) {
 	case 3:

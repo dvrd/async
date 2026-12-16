@@ -23,7 +23,6 @@ chunk_size_decode :: proc(line: string) -> (u64, http.Error) {
 		return 0, .Invalid_Chunk
 	}
 
-	// RFC9112 chunk-ext = *(BWS ';' BWS token [BWS '=' BWS (token/quoted)]).
 	for at < len(line) {
 		for at < len(line) && http.is_blank(line[at]) {
 			at += 1
@@ -108,25 +107,14 @@ chunk_size_decode :: proc(line: string) -> (u64, http.Error) {
 	return size, {}
 }
 
-// The shared trailer rule of HTTP/1.1, HTTP/2 and HTTP/3:
-// http.trailer_field_forbidden.
 forbidden_trailer :: proc(name: string) -> bool {
 	return http.trailer_field_forbidden(name)
 }
 
-CHUNK_LINE_LIMIT :: 1024 // Includes CRLF; also bounds extension parsing.
-// Chunk framing is bounded in proportion to the content it carries, so that
-// a body within its size limit is never refused for being cut into ordinary
-// chunks, while one cut into tiny chunks to spend parsing work is. A base
-// allowance covers short bodies; beyond it a chunk is expected to average
-// CHUNK_FAIR_SIZE octets, with its framing a sixteenth of that.
+CHUNK_LINE_LIMIT :: 1024
 CHUNK_COUNT_LIMIT :: 4096
 CHUNK_METADATA_LIMIT :: 64 * 1024
 CHUNK_FAIR_SIZE :: 256
-// The trailer section a decoder takes when chunk_decoder_init is given no
-// bounds of its own: octets (the closing CRLF included) and field lines. A
-// server or client passes the bounds of its head instead, so trailers are
-// held to what the head is.
 CHUNK_TRAILER_LIMIT :: 8192
 CHUNK_TRAILER_COUNT_LIMIT :: 32
 
@@ -140,9 +128,6 @@ Chunk_Phase :: enum {
 	Failed,
 }
 
-// One serial, caller-owned decoder. No borrowed input survives feed. Destination
-// bytes are caller-owned; only expose them after Done. Trailers are validated and
-// discarded, never merged into request headers. Initialize before each message.
 Chunk_Decoder :: struct {
 	phase:                                                Chunk_Phase,
 	initialized:                                          bool,
@@ -150,19 +135,11 @@ Chunk_Decoder :: struct {
 	line:                                                 [CHUNK_LINE_LIMIT]u8,
 	line_used, chunks, metadata, trailer_bytes, trailers: int,
 	failure:                                              http.Error,
-	// The trailer section's bounds, and whether the section broke one of
-	// them (failure is then .Header_Oversized or .Header_Limit): a server
-	// answers that 431, as an oversized head.
 	trailer_limit, trailer_count:                         int,
 	trailers_oversized:                                   bool,
-	// Inside a trailer field line: past its colon, and after its CR.
 	trailer_value, trailer_cr:                            bool,
 }
 
-// Readies state for one chunked body of at most body_limit octets, whose
-// trailer section may take trailer_bytes octets (its closing CRLF included)
-// and trailer_fields field lines, each at most
-// http.MAX_RECEIVED_HEADER_SIZE and http.MAX_RECEIVED_HEADERS.
 chunk_decoder_init :: proc(
 	state: ^Chunk_Decoder,
 	body_limit: u64,
@@ -188,13 +165,6 @@ chunk_decoder_init :: proc(
 	return {}
 }
 
-// One octet of the trailer section. A field line is checked as it arrives,
-// so a line may be as long as the section's bound: its name (held in line)
-// must be a token none of forbidden_trailer names, its value field-value
-// octets, and it ends in CRLF. A line that starts with SP or HTAB after a
-// field line is an obs-fold, more of that field's value (RFC 9112 section
-// 5.2: a user agent MUST read it so; a server MAY), checked as value octets.
-// done at the empty line that ends the section.
 chunk_trailer_octet :: proc(state: ^Chunk_Decoder, c: u8) -> (done: bool, error: http.Error) {
 	state.trailer_bytes += 1
 	if state.trailer_bytes > state.trailer_limit {
@@ -210,7 +180,6 @@ chunk_trailer_octet :: proc(state: ^Chunk_Decoder, c: u8) -> (done: bool, error:
 		state.trailer_cr = false
 		if !state.trailer_value {
 			if state.line_used != 0 {
-				// A field line without a colon.
 				return false, chunk_fail(state, .Invalid_Trailer)
 			}
 
@@ -227,15 +196,12 @@ chunk_trailer_octet :: proc(state: ^Chunk_Decoder, c: u8) -> (done: bool, error:
 	case c == 13:
 		state.trailer_cr = true
 	case c == 10:
-		// A bare LF.
 		return false, chunk_fail(state, .Invalid_Chunk)
 	case state.trailer_value:
 		if c < 32 && c != 9 || c == 127 {
 			return false, chunk_fail(state, .Invalid_Trailer)
 		}
 	case state.line_used == 0 && (c == ' ' || c == 9):
-		// An obs-fold continues the previous field's value; the first line
-		// of the section folds nothing.
 		if state.trailers == 0 {
 			return false, chunk_fail(state, .Invalid_Trailer)
 		}
@@ -257,7 +223,6 @@ chunk_trailer_octet :: proc(state: ^Chunk_Decoder, c: u8) -> (done: bool, error:
 		state.trailer_value = true
 	case:
 		if state.line_used == len(state.line) {
-			// A name longer than any field's: no token is.
 			return false, chunk_fail(state, .Invalid_Trailer)
 		}
 
@@ -275,10 +240,6 @@ chunk_fail :: proc(state: ^Chunk_Decoder, cause: http.Error) -> http.Error {
 	return state.failure
 }
 
-// Returns exact accepted wire prefix and decoded output count. Stop at the final
-// trailer CRLF, leaving a coalesced next request untouched. A full destination
-// may return without consuming data: supply another destination before retrying.
-// src/dst must not overlap. Errors are sticky until reinitialization.
 chunk_decoder_feed :: proc(
 	state: ^Chunk_Decoder,
 	src, dst: []u8,
@@ -326,8 +287,6 @@ chunk_decoder_feed :: proc(
 		c := src[consumed]
 		consumed += 1
 		if state.phase == .Trailers {
-			// The trailer section counts against its own bound, not the
-			// framing's.
 			ended, failed := chunk_trailer_octet(state, c)
 
 			if failed != nil || ended {
@@ -418,13 +377,8 @@ chunk_decoder_finish :: proc(state: ^Chunk_Decoder) -> http.Error {
 	return {}
 }
 
-// The longest line chunk_size_encode writes: 16 hex digits and CRLF.
 CHUNK_SIZE_LINE_MAX :: 18
 
-// Writes the line that opens a chunk of size data octets: the size in
-// lowercase hex and CRLF (RFC 9112 section 7.1). The data and a CRLF follow
-// it. A zero size is .Invalid_Config (chunk_last_encode ends the body); a dst
-// too short for the line is .Destination_Undersized.
 chunk_size_encode :: proc(dst: []u8, size: u64) -> (int, http.Error) {
 	if size == 0 {
 		return 0, .Invalid_Config
@@ -443,14 +397,6 @@ chunk_size_encode :: proc(dst: []u8, size: u64) -> (int, http.Error) {
 	return n, {}
 }
 
-// Checks request trailers as chunk_last_encode sends them, with the bounds
-// the chunk decoder applies on the other side: every name and value valid as
-// a header field (.Invalid_Header); none of the fields forbidden_trailer
-// names, which frame, route or authenticate the message (.Reserved_Header,
-// as for a reserved header); at most CHUNK_TRAILER_COUNT_LIMIT of them
-// (.Header_Limit), each field line at most CHUNK_LINE_LIMIT bytes and the
-// trailer section, its closing CRLF included, at most CHUNK_TRAILER_LIMIT
-// (.Header_Oversized).
 request_trailers_validate :: proc(trailers: []http.Header) -> http.Error {
 	if len(trailers) > CHUNK_TRAILER_COUNT_LIMIT {
 		return .Header_Limit
@@ -479,8 +425,6 @@ request_trailers_validate :: proc(trailers: []http.Header) -> http.Error {
 	return {}
 }
 
-// The bytes chunk_last_encode writes for trailers, which request_trailers_validate
-// accepted.
 chunk_last_size :: proc(trailers: []http.Header) -> int {
 	n := len("0\r\n\r\n")
 
@@ -491,11 +435,6 @@ chunk_last_size :: proc(trailers: []http.Header) -> int {
 	return n
 }
 
-// Writes the end of a chunked body: the last chunk ("0" CRLF), the trailer
-// fields (each value without the SP and HTAB at either end,
-// http.header_value_trim) and the CRLF that closes them (RFC 9112 section 7.1.2). Trailers
-// request_trailers_validate refuses are refused with its error; a dst shorter
-// than chunk_last_size is .Destination_Undersized.
 chunk_last_encode :: proc(dst: []u8, trailers: []http.Header = nil) -> (int, http.Error) {
 	if error := request_trailers_validate(trailers); error != nil {
 		return 0, error

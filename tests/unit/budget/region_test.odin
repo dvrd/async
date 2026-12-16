@@ -4,8 +4,6 @@ import rt "base:runtime"
 import "core:mem"
 import "core:testing"
 
-// A plan lays its pools out in order, each at its alignment, and refuses a
-// spec it cannot lay out.
 @(test)
 a_memory_plan_lays_its_pools_out_in_order :: proc(t: ^testing.T) {
 	specs := []Pool_Spec {
@@ -17,7 +15,6 @@ a_memory_plan_lays_its_pools_out_in_order :: proc(t: ^testing.T) {
 	total, valid := memory_plan_layout({specs = specs}, offsets[:])
 	testing.expect(t, valid, "laid out")
 	testing.expect_value(t, offsets[0], i64(0))
-	// 300 rounded up to BLOCK_ALIGNMENT, the default.
 	testing.expect_value(t, offsets[1], i64(320))
 	testing.expect_value(t, offsets[2], i64(12288))
 	testing.expect_value(t, total, i64(12288))
@@ -29,7 +26,6 @@ a_memory_plan_lays_its_pools_out_in_order :: proc(t: ^testing.T) {
 		{stride = 64, count = -1},
 		{stride = 64, count = 1, align = 32},
 		{stride = 64, count = 1, align = 96},
-		// Past a page: no mapping's base would honour it.
 		{stride = 64, count = 1, align = 8192},
 		{stride = max(int), count = 2},
 	}
@@ -39,10 +35,6 @@ a_memory_plan_lays_its_pools_out_in_order :: proc(t: ^testing.T) {
 	}
 }
 
-// region_reserve maps the pools' bytes alone, rounded up to a page, and
-// prefaults all of them, timing it; each pool's slice lies where the layout
-// put it and is writable. A plan whose pools pass region_bytes less
-// kernel_bytes is refused, and one with no slots reserves nothing.
 @(test)
 a_region_reserves_its_plan_and_prefaults_the_pools :: proc(t: ^testing.T) {
 	specs := []Pool_Spec{{name = "a", stride = 4096, count = 3}, {name = "b", stride = 128, count = 5}}
@@ -60,7 +52,6 @@ a_region_reserves_its_plan_and_prefaults_the_pools :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(a), 3 * 4096)
 	testing.expect_value(t, len(b), 5 * 128)
 	testing.expect(t, raw_data(b) == &region.base[3 * 4096], "b after a")
-	// Anonymous memory reads zero, prefaulted or not.
 	testing.expect_value(t, a[0], 0)
 	b[len(b) - 1] = 7
 	testing.expect_value(t, b[len(b) - 1], 7)
@@ -79,9 +70,6 @@ a_region_reserves_its_plan_and_prefaults_the_pools :: proc(t: ^testing.T) {
 	region_release(&other)
 }
 
-// A sharded pool gives each worker an equal cache of whole slots, its share
-// or two batches if less, and the overflow the rest; its view sums the
-// shards.
 @(test)
 a_sharded_pool_splits_its_slots_among_workers_and_the_overflow :: proc(t: ^testing.T) {
 	region := fixed_region(11, 64)
@@ -89,7 +77,6 @@ a_sharded_pool_splits_its_slots_among_workers_and_the_overflow :: proc(t: ^testi
 	pools: [3]Block_Pool
 	sharded: Sharded_Pool
 	testing.expect_value(t, sharded_pool_init(&sharded, region, 64, pools[:]), Allocator_Error.None)
-	// 11 slots, 4 shares of 2, and the overflow takes the 3 left.
 	for &pool in sharded.pools {
 		testing.expect_value(t, pool.spares, 2)
 		testing.expect_value(t, pool.keep, 2)
@@ -104,8 +91,6 @@ a_sharded_pool_splits_its_slots_among_workers_and_the_overflow :: proc(t: ^testi
 	sharded_pool_destroy(&sharded)
 	testing.expect(t, sharded.pools == nil, "destroyed")
 
-	// A large pool: a share of 250 each, but a cache of two batches, the
-	// rest in the overflow.
 	many := fixed_region(1000, 64)
 	defer fixed_region_free(many)
 	testing.expect_value(t, sharded_pool_init(&sharded, many, 64, pools[:]), Allocator_Error.None)

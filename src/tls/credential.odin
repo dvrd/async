@@ -1,8 +1,3 @@
-/*
-One generation of a Certificate: an immutable, bounded parse of a chain and its
-RSA or P-256 key. No transport or file I/O. A handshake reaches it
-through the lease that pins it (certificate.odin).
-*/
 package tls
 
 import "core:bytes"
@@ -17,11 +12,8 @@ import "core:mem"
 import "core:slice"
 import "core:time"
 
-// Opaque owned handle. Never construct, dereference, or copy its storage.
-// Borrowed aliases acquire no ownership; destroy requires exclusive access.
 Credential :: struct {}
 Credential_Limits :: struct {
-	// Zero selects defaults. Nonzero limits may only lower the fixed profile.
 	max_certificates, max_der_bytes, max_chain_pem_bytes: int,
 	max_key_pem_bytes, max_storage_bytes:                 int,
 }
@@ -88,8 +80,6 @@ credential_limits_normalize :: proc(limits: Credential_Limits) -> (Credential_Li
 		out.max_storage_bytes <= defaults.max_storage_bytes
 }
 
-// Copies leaf-first DER and one unencrypted RSA PKCS1/PKCS8 or P-256 SEC1/PKCS8 key.
-// Construction checks structure/key matching, not trust or current validity.
 @(require_results)
 credential_create :: proc(
 	chain_pem, key_pem: []u8,
@@ -179,8 +169,6 @@ credential_create :: proc(
 			return nil, .Input_Limit
 		}
 
-		// The first block is the chain's PEM; a later one that is not is
-		// framing this loader refuses.
 		no_pem: Error = .No_Certificate_PEM if owner.count == 0 else .Malformed_PEM
 		if !bytes.has_prefix(remaining, transmute([]u8)string("-----BEGIN CERTIFICATE-----")) {
 			return nil, no_pem
@@ -251,7 +239,6 @@ credential_create :: proc(
 	return handle, nil
 }
 
-// Idempotent for this owning variable. All borrowers/signers must have ended.
 credential_destroy :: proc(handle: ^^Credential) {
 	if handle == nil || handle^ == nil {
 		return
@@ -279,7 +266,6 @@ credential_certificate_count :: proc(credential: ^Credential) -> int {
 	}; return (cast(^Credential_Owner)credential).count
 }
 
-// Immutable borrow: do not modify/free; valid until exclusive destruction.
 @(require_results)
 credential_certificate_der :: proc(credential: ^Credential, index: int) -> ([]u8, Error) {
 	if credential == nil {
@@ -316,7 +302,6 @@ credential_storage_usage :: proc(credential: ^Credential) -> Credential_Storage_
 	return { owner.used, owner.peak }
 }
 
-// Explicit leaf policy only; no chain verification or trust establishment.
 credential_check_server_leaf :: proc(credential: ^Credential, now: time.Time) -> Error {
  return credential_check_leaf_usage(credential,now,.Server_Auth)
 }
@@ -335,8 +320,7 @@ credential_check_leaf_usage :: proc(
 	}
 
 	leaf := &(cast(^Credential_Owner)credential).certs[0]
-	// The leaf's validity is x509's to name, as Go's crypto/tls leaves it to
-	// crypto/x509.
+
 	if time.to_unix_nanoseconds(now) < time.to_unix_nanoseconds(leaf.not_before) {
 		return x509.Error.Not_Yet_Valid
 	}
@@ -362,8 +346,6 @@ credential_check_leaf_usage :: proc(
 	return nil
 }
 
-// Read-only signing supports concurrent calls with distinct output storage.
-// Catastrophic native entropy failures retain core:crypto's panic policy.
 @(require_results)
 credential_sign_digest_pss_sha256 :: proc(
 	credential: ^Credential,
@@ -416,9 +398,6 @@ credential_sign_digest_pss_sha256 :: proc(
 	return n, nil
 }
 
-// credential_block_opens_input reports whether the first line of input is the BEGIN
-// boundary of the decoded block. pem.decode skips malformed BEGIN lines in
-// front of a valid block; a credential must not accept such input.
 credential_block_opens_input :: proc(input: []u8, label: string) -> bool {
 	end := 0
 
@@ -474,7 +453,6 @@ credential_allocation_error :: proc(owner: ^Credential_Owner, fallback: Error) -
 
 credential_is_whitespace :: proc(b: u8) -> bool { return b == 32 || b == 9 || b == 13 || b == 10 }
 
-// Parsed construction-time metadata by value; never exposes mutable X509/key storage.
 Credential_Certificate_Algorithms :: struct {
 	signature: x509.Signature_Algorithm,
 	subject_key: x509.Public_Key_Algorithm,
@@ -499,9 +477,6 @@ CREDENTIAL_P256_OID :: []u8{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7 }
 
 CREDENTIAL_RSA_KEY_OID :: []u8{ 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1 }
 
-// Narrow allocation-free import; caller's unpublished owner is wiped on failure.
-// SEC1 requires named P-256 parameters; PKCS8 supplies them in AlgorithmIdentifier.
-// If an inner curve/public point is present it must agree, never override policy.
 credential_parse_key :: proc(owner: ^Credential_Owner, label: string, der: []u8) -> Error {
 	if label == "RSA PRIVATE KEY" {
 		if x509.parse_pkcs1_rsa(&owner.key, der).kind != .None {
@@ -657,8 +632,6 @@ credential_parse_ec_key :: proc(owner: ^Credential_Owner, der: []u8, outer_p256:
 
 		expected: [65]u8
 		ecdsa.private_key_public_bytes(&owner.ec, expected[:])
-		// Exact match to the natively derived point also rejects invalid,
-		// infinity, compressed, noncanonical or mismatched public points.
 		if !bytes.equal(point, expected[:]) {
 			return .Key_Mismatch
 		}
@@ -668,8 +641,6 @@ credential_parse_ec_key :: proc(owner: ^Credential_Owner, der: []u8, outer_p256:
 	return nil
 }
 
-// Construction-time values, not a signature/trust verdict. Only meaningful for
-// RSA_PSS certificates. X509 already checked the parameter DER/trailer field.
 Credential_Certificate_PSS_Parameters :: struct {
 	digest, mgf_digest: hash.Algorithm,
 	salt_length:        int,
@@ -698,8 +669,6 @@ credential_certificate_pss_parameters :: proc(
 	return { cert.pss_hash, cert.pss_mgf_hash, cert.pss_salt_len }, nil
 }
 
-// Wire identifiers of the schemes a credential signs with. Not Signature_Scheme,
-// which lists every scheme the handshake knows and has no None.
 Credential_Signature_Scheme :: enum u16 {
 	None                   = 0,
 	ECDSA_SECP256R1_SHA256 = 0x0403,
@@ -714,10 +683,6 @@ credential_signature_scheme :: proc(credential: ^Credential) -> Credential_Signa
 	return (cast(^Credential_Owner)credential).scheme
 }
 
-// Hashes message exactly once with SHA256. Scheme must match the admitted key.
-// Output is canonical DER for ECDSA, fixed-width PSS for RSA; failure preserves
-// out. Immutable concurrent signing uses distinct per-call stack/output storage.
-// Hedged native ECDSA requires OS entropy; no deterministic fallback is exposed.
 @(require_results)
 credential_sign_sha256 :: proc(
 	credential: ^Credential,
@@ -742,7 +707,6 @@ credential_sign_sha256 :: proc(
 		return credential_sign_digest_pss_sha256(credential, digest, out)
 	}
 
-	// Require the maximum encoded size before invoking entropy/signing.
 	if len(out) < 72 {
 		return 0, .Output_Too_Small
 	}
@@ -788,7 +752,6 @@ credential_sign_sha256 :: proc(
 	return n, nil
 }
 
-// Free the whole granted range, including abnormal allocator returns.
 credential_wipe_grant :: proc(allocator: mem.Allocator, grant: []u8, alignment: int) {
 	if raw_data(grant) == nil {
 		return
@@ -804,8 +767,6 @@ credential_allocation_release :: proc(owner: ^Credential_Owner, a: ^Credential_A
 	a^ = {}
 }
 
-// Fixed metadata lives inside the prepaid owner. Resize charges the overlap
-// before wiping/freeing the old grant; parser temporaries share the same budget.
 credential_budget_proc :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,

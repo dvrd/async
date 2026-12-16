@@ -25,8 +25,6 @@ Connection_Probe :: struct {
 	payload:                                                          []u8,
 	peer_begin:                                                       sync.Sema,
 	read_before_write:                                                bool,
-	// Mode 6: what the peer drained, and how its drain ended when it ended
-	// short: the receive's error and count, or a mismatch.
 	drained:                                                          int,
 	drain_error:                                                      net.Network_Error,
 	drain_count:                                                      int,
@@ -62,8 +60,6 @@ probe_complete :: proc(op: ^net.Async_Operation) {
 }
 
 probe_start :: proc(s: ^Connection_Probe) {
-	// The executor's budget is only a hang guard: mode 6 moves 32 MiB through
-	// 4 KiB buffers, which took more than the 5 s it had on a loaded host.
 	budget := async.deadline_after(&s.r, PROBE_HANG_GUARD)
 	assert(async.connection_init_executor(&s.loop, &s.r, &s.task, budget) == nil)
 	assert(async.connection_init_transport(&s.backend, &s.loop, s.socket) == nil)
@@ -174,7 +170,6 @@ probe_cancel :: proc(p: rawptr) -> async.Resume_Result {
 	return result
 }
 
-// How long a probe may take before the test calls it hung: only a guard.
 PROBE_HANG_GUARD :: 60 * time.Second
 
 pair :: proc() -> (client, peer: net.TCP_Socket) {
@@ -209,8 +204,6 @@ peer_exchange :: proc(peer: net.TCP_Socket) {
 }
 
 run_probe :: proc(t: ^testing.T, mode: int) {
-	// Set when the probe outlived its hang guard: then nothing is freed or
-	// closed under the task that may still run.
 	hung := false
 	s := new(Connection_Probe)
 	defer if !hung {
@@ -228,14 +221,6 @@ run_probe :: proc(t: ^testing.T, mode: int) {
 
 	if mode == 6 {
 		s.payload = make([]u8, 32 << 20)
-		// Small buffers force partial writes. Linux keeps its defaults: on
-		// loopback (MSS about 64 KiB) a 16 KiB receive buffer stays below one
-		// segment, so the receiver holds back window updates and the sender
-		// waits on its 200 ms persist timer, and a 4 KiB send buffer keeps one
-		// small segment in flight that the receiver acknowledges only on its
-		// 40 ms delayed-ACK timer. Either way 32 MiB cannot cross within the
-		// budget, and 32 MiB is far more than Linux's default buffers hold, so
-		// the writes are partial there anyway.
 		when ODIN_OS != .Linux {
 			assert(net.set_option(client, .Send_Buffer_Size, 4096) == .None)
 			assert(net.set_option(peer, .Receive_Buffer_Size, 16384) == .None)
@@ -350,9 +335,6 @@ transport_deferred_overlap_empty_cancel_deadline_close_and_runtime_cancel :: pro
 	}
 }
 
-// Force a real Pending write while the unrelated read's earlier budget expires.
-// What it got is recorded for check_probe: a failed receive on this thread
-// must not bring the whole suite down.
 delayed_drain :: proc(s: ^Connection_Probe, peer: net.TCP_Socket) {
 	if !sync.sema_wait_with_timeout(&s.peer_begin, PROBE_HANG_GUARD) {
 		return
@@ -400,7 +382,7 @@ release_transport :: proc(op: ^net.Async_Operation) {
 	assert(s.old_jobs == 32 && s.io_callbacks == 2)
 	owner := s.backend
 	s.backend = nil
-	free(owner, s.allocator) // Core async connection contract permits this here.
+	free(owner, s.allocator)
 	s.closed += 1
 	e := async.connection_executor(&s.loop)
 	e.schedule(e.data, proc(p: rawptr) {(cast(^Release_Probe)p).final_jobs += 1}, s)
@@ -453,7 +435,6 @@ release_resume :: proc(p: rawptr) -> async.Resume_Result {
 @(test)
 raw_close_callback_may_free_transport_while_task_data_survives :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 2 * PROBE_HANG_GUARD)
-	// Set when the probe outlived its hang guard: nothing is freed under it.
 	hung := false
 	s := new(Release_Probe)
 	defer if !hung {
@@ -567,7 +548,6 @@ transport_probe_resume :: proc(data: rawptr) -> async.Resume_Result {
 	}
 
 	if p.phase == 1 {
-		// Readiness may be spurious; the raw point-in-time observation decides.
 		value, error := async.connection_probe_stream(&p.transport)
 		assert(error == nil)
 
@@ -676,7 +656,6 @@ transport_probe_preserves_live_owner_bytes_then_real_accepted_read_and_close :: 
 
 		count, cause := net.send_tcp(peer, payload[:length])
 		assert(cause == nil && count == length)
-		// Idle also includes legitimately suspended I/O; observe actual on_done.
 		for intrinsics.atomic_load(&p.done) == 0 {
 			time.sleep(time.Millisecond)
 		}
@@ -709,7 +688,6 @@ transport_probe_rejects_nil_zero_and_moved_headers_without_mutation :: proc(t: ^
 	testing.expect_value(t, observed, .Invalid)
 	testing.expect_value(t, error, .Invalid_Config)
 	testing.expect(t, bytes.equal(before[:], (cast(^[size_of(async.Connection_Transport)]u8)&transport)[:]))
-	// A self-address guard cannot be acquired by a value copy.
 	transport._self = &transport
 	moved := transport
 	observed, error = async.connection_probe_stream(&moved)
@@ -729,16 +707,10 @@ Lease_Probe :: struct {
 	tx:                                   []u8,
 	phase, mode, callbacks, closes, jobs: int,
 	done, foreign_done:                   int,
-	// The first check that failed on the task (lease_expect): reported by
-	// the test, never asserted, so a failure ends this test and no other.
 	failure:                              string,
 	failure_line:                         i32,
 }
 
-// The request cap the probe sets, and mode 1's connection lifetime above it:
-// spans the synchronous checks after them never outlast on a loaded host,
-// where 6 ms and 10 ms did. The probe waits past both (LEASE_WAIT) to see
-// them expire.
 LEASE_CAP :: 600 * time.Millisecond
 LEASE_LIFETIME :: time.Second
 LEASE_WAIT :: LEASE_LIFETIME + 100 * time.Millisecond
@@ -759,15 +731,10 @@ lease_set :: proc(s: ^Lease_Probe, cap: async.Deadline, want: async.General_Erro
 		lease_expect(s, bytes.equal(before[:], data), "a refused budget left the executor unchanged")
 	}
 }
-// Other tests open and close descriptors on their own threads, so only the
-// sockets joining this test's two endpoints are counted.
 lease_fd_count :: proc(client, peer: net.Endpoint) -> int {
 	n := 0
 
 	for fd in 0 ..< 1024 {
-		// Only IP sockets: core:net panics on another family, and the suite's
-		// other tests open Unix-domain sockets (a child process's stdio) as
-		// this scans.
 		storage: posix.sockaddr_storage
 		size := posix.socklen_t(size_of(storage))
 		if posix.getsockname(posix.FD(fd), cast(^posix.sockaddr)&storage, &size) != .OK {
@@ -861,14 +828,11 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 			lifetime = async.deadline_after(&s.r, LEASE_LIFETIME)
 		}
 		assert(async.connection_init_executor(&s.loop, &s.r, &s.task, lifetime) == nil)
-		// Request lease can start before socket binding, so DNS/TLS shares its cap.
 		lifetime_wall := async.connection_wall_budget(&s.loop)
 		s.cap = async.deadline_after(&s.r, LEASE_CAP)
 		lease_set(s, s.cap, nil)
 		assert(async.connection_wall_budget(&s.loop) != (time.Time{}))
 
-		// The tick form of the budget is the same distance ahead as the wall
-		// form: they differ by no more than the time between the two reads.
 		read_from := time.tick_now()
 		ahead := time.tick_diff(time.tick_now(), async.connection_tick_budget(&s.loop))
 		wall_ahead := time.diff(time.now(), async.connection_wall_budget(&s.loop))
@@ -940,7 +904,6 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 			lease_set(s, async.deadline_after(&s.r, time.Second), .Deadline_Exceeded)
 			s.phase = 8
 		} else {
-			// This same socket/task survives requestA's expired cap.
 			s.cap = async.deadline_after(&s.r, LEASE_CAP)
 			lease_set(s, s.cap, nil)
 			lease_expect(s, async.connection_budget_error(&s.loop) == nil, "the new cap has not passed yet")
@@ -958,7 +921,6 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 			return async.connection_drive(&s.loop)
 		}
 
-		// Completed timed-out A cannot extend its accepted cutoff via a new lease.
 		lease_expect(s, async.connection_budget_error(&s.loop) == net.TCP_Recv_Error.Timeout, "the timed-out cap stays passed")
 		lease_set(s, async.deadline_after(&s.r, time.Second), nil)
 		s.phase = 4
@@ -1036,7 +998,6 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 
 @(test)
 request_leases_preserve_session_and_pending_operation_deadlines :: proc(t: ^testing.T) {
-	// Each mode waits LEASE_WAIT, then a cap at most.
 	testing.set_fail_timeout(t, 120 * time.Second)
 
 	for mode in 0 ..< 4 {
@@ -1087,7 +1048,6 @@ request_leases_preserve_session_and_pending_operation_deadlines :: proc(t: ^test
 			thread.yield()
 		}
 		if !testing.expectf(t, intrinsics.atomic_load(&s.done) == 1, "mode %d: the probe finished (failed check: %q at line %d)", mode, s.failure, s.failure_line) {
-			// Hung: the probe is left as it is rather than freed under its task.
 			return
 		}
 

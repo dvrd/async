@@ -6,9 +6,6 @@ import "shared:async/budget"
 import "core:testing"
 import "shared:async/http/hpack"
 
-// DATA notifications own no bytes: they fold into an unborrowed tail event
-// of the same stream until one ends it, a borrowed head takes no more, and
-// releasing one returns only its stream lifetime.
 @(test)
 h2_event_data_folds_and_borrow :: proc(t: ^testing.T) {
 	root, re := budget.create_root({bytes = 1_000_000, streams = 1})
@@ -31,13 +28,11 @@ h2_event_data_folds_and_borrow :: proc(t: ^testing.T) {
 	payload, is_data := view.payload.(Data_Event)
 	testing.expect(t, is_data && payload.octets == 7 && payload.stream == one)
 	testing.expect(t, events_destroy(&state) != nil)
-	// The borrowed head takes no more octets; another stream's go behind it.
 	testing.expect(t, events_data_room(&state, one, 5))
 	assert(events_enqueue_data(&state, {stream = one, wire_stream_id = 1, octets = 5}, lifetime) == nil)
 	stats, _ = events_stats(&state)
 	testing.expect_value(t, stats.count, 2)
 	testing.expect(t, !events_data_room(&state, three, 1))
-	// The tail folds no octets whose sum passes u32: no room, and no fold.
 	testing.expect(t, !events_data_room(&state, one, max(u32)))
 	testing.expect(t, events_enqueue_data(&state, {stream = one, wire_stream_id = 1, octets = max(u32)}) == HTTP2_Error.Limit_Exceeded)
 	testing.expect(t, events_enqueue_data(&state, {stream = three, wire_stream_id = 3, octets = 1}) == HTTP2_Error.Limit_Exceeded)
@@ -52,7 +47,6 @@ h2_event_data_folds_and_borrow :: proc(t: ^testing.T) {
 	snapshot, _ := budget.snapshot(root)
 	testing.expect_value(t, snapshot.used, budget.Usage{})
 	budget.release_scope(&root)
-	// Generic ring borrowing is also enforced at the public connection boundary.
 	connection: Connection
 	assert(
 		connection_init(&connection, connection_fixture_config(.Client), {header_sections = 1}, rt.heap_allocator()) ==
@@ -66,8 +60,6 @@ h2_event_data_folds_and_borrow :: proc(t: ^testing.T) {
 	assert(connection_destroy(&connection) == nil)
 }
 
-// Protocol initial values come from RFC9113 5.2/6.5.2, independently of local
-// finite admission. This gate tests actual pure normalization/validation only.
 @(test)
 h2_api_contract :: proc(t: ^testing.T) {
 	context.allocator = mem.panic_allocator()
@@ -95,7 +87,6 @@ h2_api_contract :: proc(t: ^testing.T) {
 	testing.expect_value(t, bad_role, HTTP2_Error.Invalid_Config)
 	_, bad_config_role := config_resolve({role = Role(255)})
 	testing.expect_value(t, bad_config_role, HTTP2_Error.Invalid_Config)
-	// Admission0 remains0 even if metadata capacity is much larger.
 	zero := DEFAULT_LIMITS
 	zero.streams, zero.reserved_streams, zero.header_fields = 0, 0, 0
 	zero.header_block_bytes, zero.header_list_bytes, zero.hpack_table_bytes = 0, 0, 0
@@ -114,7 +105,6 @@ h2_api_contract :: proc(t: ^testing.T) {
 		testing.expect_value(t, e, HTTP2_Error.Invalid_Config)
 	}
 
-	// Every configured dimension rejects signed/overflow-sized local values.
 	for dimension in 0 ..< 17 {
 		for value in ([2]int{-1, max(int)}) {
 			limits := DEFAULT_LIMITS
@@ -173,7 +163,6 @@ h2_api_contract :: proc(t: ^testing.T) {
 		testing.expect_value(t, limits_validate(limits), HTTP2_Error.Invalid_Config)
 	}
 
-	// HPACK hard bounds must match outer config rather than fail much later.
 	limits := DEFAULT_LIMITS
 	limits.hpack_table_bytes = int(hpack.MAX_TABLE_BYTES) + 1
 	testing.expect_value(t, limits_validate(limits), HTTP2_Error.Invalid_Config)
@@ -226,7 +215,6 @@ defer_window_updates :: proc(capture: ^Test_Receive_Capture) -> int {
 	return count
 }
 
-// Feeds until the engine has nothing more to do without the event being taken.
 defer_settle :: proc(c: ^Connection, capture: ^Test_Receive_Capture, wire: []u8) {
 	at := 0
 
@@ -261,7 +249,6 @@ h2_deferred_event_is_polled_again_and_keeps_its_credit :: proc(t: ^testing.T) {
 	test_receive_frame(&wire, 0, FLAG_END_STREAM, 1, []u8{'a', 'b', 'c'})
 	defer_settle(&c, &capture, wire.bytes[:wire.n])
 
-	// Release everything ahead of the DATA event.
 	first: Event_View
 	found := false
 
@@ -285,7 +272,6 @@ h2_deferred_event_is_polled_again_and_keeps_its_credit :: proc(t: ^testing.T) {
 		return
 	}
 
-	// While borrowed, nothing else can be polled.
 	_, again := connection_poll(&c)
 	testing.expect(t, !again)
 	stats, _ := connection_stats(&c)
@@ -293,10 +279,8 @@ h2_deferred_event_is_polled_again_and_keeps_its_credit :: proc(t: ^testing.T) {
 	testing.expect_value(t, connection_event_defer(&c, first.token), nil)
 	stats, _ = connection_stats(&c)
 	testing.expect(t, !stats.event_borrowed)
-	// The borrow is over, so a second defer has nothing to end.
 	testing.expect_value(t, connection_event_defer(&c, first.token), HTTP2_Error.Invalid_State)
 
-	// Deferring returned no flow-control credit, nor held any.
 	capture.output_n = 0
 	defer_settle(&c, &capture, nil)
 	testing.expect_value(t, defer_window_updates(&capture), 0)
@@ -308,10 +292,6 @@ h2_deferred_event_is_polled_again_and_keeps_its_credit :: proc(t: ^testing.T) {
 	second_data, is_data := second.payload.(Data_Event)
 	testing.expect(t, is_data && second_data.stream == first_data.stream && second_data.octets == 3)
 
-	// Releasing it returns no credit: the octets wait in the stream's buffer
-	// until read. Reading them is what returns it: below half the connection
-	// window it is held for the next WINDOW_UPDATE (the stream ended, so it
-	// needs none).
 	assert(connection_event_release(&c, second.token) == nil)
 	defer_settle(&c, &capture, nil)
 	testing.expect_value(t, test_receive_credit_total(&c, &capture, .Server, 0), u64(0))
@@ -326,9 +306,6 @@ h2_deferred_event_is_polled_again_and_keeps_its_credit :: proc(t: ^testing.T) {
 	assert(connection_destroy(&c) == nil)
 }
 
-// The stream window defaults to 64 KiB and its maximum to a quarter of the
-// connection budget; both stay within the budget, and the maximum is never
-// below the window.
 @(test)
 h2_stream_receive_window_effective_bounds :: proc(t: ^testing.T) {
 	limits := DEFAULT_LIMITS
@@ -359,8 +336,6 @@ h2_stream_receive_window_effective_bounds :: proc(t: ^testing.T) {
 	}
 }
 
-// The smallest DATA frame a window may cut is 1 KiB by default, the
-// configured value otherwise, and at most the protocol's initial frame size.
 @(test)
 h2_data_frame_min_effective_bounds :: proc(t: ^testing.T) {
 	limits := DEFAULT_LIMITS
@@ -458,7 +433,6 @@ foundation_scalar :: proc(a: mem.Allocator, track: ^mem.Tracking_Allocator) {
 	}
 
 	assert(events_release(&state, refused_view.token) == nil)
-	// Existing omitted and explicit nil optional arguments keep legacy behavior.
 	assert(events_enqueue(&state, Ready_Event{}) == nil)
 	v, _ := events_poll(&state)
 	assert(events_release(&state, v.token) == nil)
@@ -556,9 +530,6 @@ foundation_promise_take :: proc(a: mem.Allocator, track: ^mem.Tracking_Allocator
 	budget.release_scope(&root)
 }
 
-// DATA notifications own no bytes (the stream's receive buffer does): a
-// released one gives back only its stream lifetime, and consecutive ones of
-// one stream fold into the queue's tail until one ends the stream.
 foundation_event_physical_free :: proc(a: mem.Allocator) {
 	root, e := budget.create_root({bytes = 1_000_000, streams = 2}, a)
 	assert(e == .None)

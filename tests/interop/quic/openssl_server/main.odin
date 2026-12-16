@@ -1,5 +1,3 @@
-// Independent QUIC v1 server for an already-installed OpenSSL s_client -quic.
-// 0-RTT is refused. This is one handshake, not the connection migration surface.
 package main
 
 import "core:crypto"
@@ -605,7 +603,6 @@ send_flight :: proc(state: ^State, socket: net.UDP_Socket, to: net.Endpoint) -> 
 	if !state.installed || to.address == nil {
 		return false
 	}
-	// Until a Handshake packet arrives, this flight is unacknowledged.
 	if !state.validated {
 		state.send_at[0] = 0
 		state.send_at[1] = 0
@@ -650,8 +647,6 @@ send_flight :: proc(state: ^State, socket: net.UDP_Socket, to: net.Endpoint) -> 
 	return sent
 }
 
-// One packet per datagram. OpenSSL's QUIC reader reported a 1500-byte prefix
-// of a larger coalesced datagram and never decrypted the Handshake flight.
 send_datagram :: proc(state: ^State, socket: net.UDP_Socket, to: net.Endpoint, payload: []u8, budget: ^int) -> bool {
 	if len(payload) == 0 || len(payload) > 1200 || len(payload) > budget^ {
 		return false
@@ -761,8 +756,6 @@ seal_long :: proc(state: ^State, dst: []u8, kind: quic.Packet_Kind, frames: []u8
 		pn = state.next_pn[1]
 	}
 	dcid_len := state.client_scid_len
-	// Long header, version, both CID lengths, CIDs, packet number. Initial also
-	// has an empty token varint. The length varint is added below.
 	header_len := 7 + dcid_len + SCID_LEN + PN_LEN
 	if kind == .Initial {
 		header_len += 1
@@ -912,7 +905,6 @@ transport_parameters :: proc(dst, odcid, scid: []u8) -> int {
 	put_param_int(dst, &at, 0x07, 1 << 20)
 	put_param_int(dst, &at, 0x08, 16)
 	put_param_int(dst, &at, 0x09, 16)
-	// 0x0c disable_active_migration is empty. 0x0f is initial_source_connection_id.
 	put_param(dst, &at, 0x0c, nil)
 	put_param(dst, &at, 0x0f, scid)
 	return at

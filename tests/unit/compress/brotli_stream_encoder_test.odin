@@ -29,7 +29,6 @@ brotli_stream_encoder_round_trips :: proc(t: ^testing.T) {
 			testing.expectf(t, err == nil, "stream decode failed: kind %d size %d: %v", kind, size, err)
 			testing.expectf(t, bytes.equal(unpacked, sample), "stream mismatch: kind %d size %d", kind, size)
 
-			// Any partition of input and output yields the same stream.
 			for chunk in chunks {
 				if size > 20_000 && chunk == 1 {
 					continue
@@ -127,7 +126,6 @@ brotli_stream_encoder_reports_pending_finished_and_overflow :: proc(t: ^testing.
 		testing.expect(t, brotli_stream_pending(e) > 0, "finish waits only for pending output")
 		append(&packed, ..scratch[:brotli_stream_pull(e, scratch[:])])
 	}
-	// The last meta-block is pending after a successful finish.
 	testing.expect(t, brotli_stream_finished(e) && !brotli_stream_overflow(e))
 	testing.expect(t, brotli_stream_pending(e) > 0)
 	for brotli_stream_pending(e) > 0 {
@@ -137,7 +135,6 @@ brotli_stream_encoder_reports_pending_finished_and_overflow :: proc(t: ^testing.
 	defer delete(unpacked)
 	testing.expect(t, err == nil && bytes.equal(unpacked, sample))
 
-	// A ceiling below the stream's size fails it until the next reset.
 	brotli_stream_reset(e, 8)
 	output := make([]u8, brotli_stream_bound(len(sample)))
 	defer delete(output)

@@ -1,18 +1,5 @@
 package async_e2e
 
-// The websocket facade (src/websocket.odin) over real loopback sockets: the
-// facade server against the facade client over HTTP/1.1 (ws_accept_h1,
-// ws_dial_*), HTTP/2 extended CONNECT (ws_accept_h2, ws_connect_h2) and
-// HTTP/3 extended CONNECT (ws_accept_h3, ws_connect_h3), with text, binary,
-// fragmented messages, ping/pong and the close handshake; the independent
-// RFC 6455 peer program (tests/integration/websocket/peer) and curl's ws:// client
-// against the facade server; a raw client whose first frame travels in the
-// same segment as its upgrade request (prefetched bytes); a version 8 (hybi
-// draft) request accepted and a version 12 request refused with 426; and
-// HTTP/2 and HTTP/3 server sessions whose idle timeout fires with no traffic
-// (h2_tunnel_wake_at, h3_tunnel_wake_at). No independent RFC 8441 or RFC
-// 9220 peer exists, so HTTP/2 and HTTP/3 are tested facade against facade.
-
 import "base:runtime"
 import "core:bytes"
 import "core:fmt"
@@ -51,7 +38,6 @@ wse_end_runtime :: proc(t: ^testing.T, r: ^async.Runtime) {
 	free(r, runtime.heap_allocator())
 }
 
-// Accepts an origin from loopback only; selects the first subprotocol offered.
 WSE_POLICY :: async.WS_Accept_Policy {
 	origin = proc(origin: string, user: rawptr) -> bool {
 		return strings.has_prefix(origin, "http://127.0.0.1")
@@ -64,7 +50,6 @@ WSE_POLICY :: async.WS_Accept_Policy {
 	},
 }
 
-// What one side of a session saw.
 WSE_Seen :: struct {
 	texts:    [dynamic]string,
 	binaries: [dynamic][]u8,
@@ -73,7 +58,6 @@ WSE_Seen :: struct {
 	stats:    async.WS_Stats,
 	protocol: [32]u8,
 	protocol_n: int,
-	// Close after this many messages arrived (zero: never).
 	close_after: int,
 }
 
@@ -97,7 +81,6 @@ wse_record :: proc(seen: ^WSE_Seen, message: ^async.WS_Message) {
 	}
 }
 
-// An echo server's events: every message goes back as it came.
 wse_echo_events :: proc(seen: ^WSE_Seen) -> async.WS_Events {
 	return {
 		on_message = proc(s: ^async.WS_Session, message: ^async.WS_Message, user: rawptr) {
@@ -109,7 +92,6 @@ wse_echo_events :: proc(seen: ^WSE_Seen) -> async.WS_Events {
 	}
 }
 
-// A client's events: record, and close once close_after messages arrived.
 wse_client_events :: proc(seen: ^WSE_Seen) -> async.WS_Events {
 	return {
 		on_message = proc(s: ^async.WS_Session, message: ^async.WS_Message, user: rawptr) {
@@ -131,8 +113,6 @@ wse_on_close :: proc(s: ^async.WS_Session, close: ^async.WS_Close, user: rawptr)
 	seen.protocol_n = copy(seen.protocol[:], async.ws_session_protocol(s))
 }
 
-// What the client sends once open: text, a small binary, a binary of WSE_BIG
-// bytes (fragmented at WSE_FRAME), and a Ping.
 wse_send_script :: proc(s: ^async.WS_Session, size := WSE_BIG) -> bool {
 	big := make([]u8, size, runtime.heap_allocator())
 	defer delete(big, runtime.heap_allocator())
@@ -146,9 +126,6 @@ wse_send_script :: proc(s: ^async.WS_Session, size := WSE_BIG) -> bool {
 	return ok
 }
 
-// The echoes the script expects, and the frames each side reads: three
-// messages (the big one in 25 frames), plus the Pong or the Ping, plus the
-// Close.
 wse_script_frames :: proc(size: int) -> u64 {
 	return u64(1 + 1 + (size + WSE_FRAME - 1) / WSE_FRAME + 1 + 1)
 }
@@ -180,8 +157,6 @@ wse_expect_script :: proc(t: ^testing.T, name: string, client, server: ^WSE_Seen
 	testing.expectf(t, string(server.protocol[:server.protocol_n]) == "chat", "%s: server protocol %q", name, string(server.protocol[:server.protocol_n]))
 }
 
-// --- an HTTP/1.1 site: a listener, and connections that upgrade ---
-
 WSE_Site :: struct {
 	r:        ^async.Runtime,
 	task:     async.Task,
@@ -190,8 +165,6 @@ WSE_Site :: struct {
 	conns:    [WSE_MAX_CONNECTIONS]^WSE_Conn,
 	accepted: int,
 	config:   async.WS_Session_Config,
-	// Pull mode: no on_message; each connection takes its messages with
-	// ws_session_message_next before it steps the session.
 	pull:     bool,
 	stopped:  sync.Sema,
 }
@@ -216,7 +189,6 @@ WSE_Conn :: struct {
 	accepted: bool,
 	refusal:  async.WS_Refusal,
 	seen:     WSE_Seen,
-	// The upgrade request's target and its X-Test field.
 	target:   [64]u8,
 	target_n: int,
 	x_test:   [16]u8,
@@ -252,7 +224,6 @@ wse_site_start :: proc(t: ^testing.T, site: ^WSE_Site, r: ^async.Runtime, config
 	return true
 }
 
-// Stops the listener and waits for every connection to finish.
 wse_site_stop :: proc(t: ^testing.T, site: ^WSE_Site) {
 	testing.expect_value(t, async.cancel(site.r, &site.task), nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&site.stopped, 10 * time.Second))
@@ -362,7 +333,6 @@ wse_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 				continue
 			}
 			bound := async.ws_session_bind(&c.session, up)
-			// The session copied the prefetched bytes: the connection may go.
 			async.h1_server_destroy(&c.conn)
 			if bound != nil {
 				async.ws_session_destroy(&c.session)
@@ -376,7 +346,6 @@ wse_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 			c.step = .Session
 		case .Session:
 			if c.site.pull {
-				// What waits since the last step is echoed, then the step.
 				for {
 					message: async.WS_Message
 					if async.ws_session_message_next(&c.session, &message) != nil {
@@ -390,7 +359,6 @@ wse_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 			if result != .Done {
 				return result
 			}
-			// The session closed the Stream and saw it quiescent.
 			wse_conn_release(c)
 			return .Done
 		case .Close:
@@ -412,8 +380,6 @@ wse_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 	}
 }
 
-// /greet sends a greeting and closes; any other path echoes. A refused
-// upgrade is answered with its status and fields.
 wse_handler :: proc(conn: ^async.H1_Server, request: ^async.H1_Request, user: rawptr) -> async.Resume_Result {
 	c := cast(^WSE_Conn)user
 	c.greet = request.path == "/greet"
@@ -448,8 +414,6 @@ wse_handler :: proc(conn: ^async.H1_Server, request: ^async.H1_Request, user: ra
 	return .Done
 }
 
-// --- the HTTP/1.1 facade client ---
-
 WSE_Client :: struct {
 	task:     async.Task,
 	r:        ^async.Runtime,
@@ -466,10 +430,8 @@ WSE_Client :: struct {
 	},
 	begun:    bool,
 	error:    async.Error,
-	// ws_dial_failure and ws_dial_status once ws_dial_finish returned.
 	failure:  async.Error,
 	status:   int,
-	// The Origin the request names; empty is http://127.0.0.1.
 	origin:   string,
 	seen:     WSE_Seen,
 	finished: sync.Sema,
@@ -583,11 +545,6 @@ wse_client_run :: proc(t: ^testing.T, c: ^WSE_Client, r: ^async.Runtime, port: i
 	}
 }
 
-// The facade client against the facade server over HTTP/1.1: text, binary, a
-// fragmented 100 KB binary each way, a Ping answered with a Pong, the
-// subprotocol, and the client's close handshake. The request target keeps
-// its query (RFC 6455 section 4.1: the resource name is path and query), and
-// the extra fields of WS_Client_Options.headers reach the server.
 @(test)
 ws_h1_facade_client_against_facade_server :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -619,11 +576,6 @@ ws_h1_facade_client_against_facade_server :: proc(t: ^testing.T) {
 	wse_end_runtime(t, r)
 }
 
-// An upgrade the server answers with something other than 101 (here, 403 for
-// an Origin its policy rejects) fails ws_dial_finish with .Policy_Refused and
-// leaves the status in ws_dial_status. ws_dial_failure names the handshake
-// field that was wrong, as its first rule says (the status, here), not the
-// Error that ws_dial_finish returned. A dial that succeeded has no failure.
 @(test)
 ws_dial_failure_names_the_refusal :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -654,11 +606,6 @@ ws_dial_failure_names_the_refusal :: proc(t: ^testing.T) {
 	wse_end_runtime(t, r)
 }
 
-// The same script against a pull-mode server (WS_Events.on_message nil): the
-// step that holds a message returns .Yield, so the connection's next resume
-// takes it with ws_session_message_next and echoes it. The step used to arm
-// nothing and return .Waiting, which parked the connection's task for good
-// with the first message held.
 @(test)
 ws_h1_pull_mode_server_echoes :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -688,10 +635,6 @@ ws_h1_pull_mode_server_echoes :: proc(t: ^testing.T) {
 	wse_end_runtime(t, r)
 }
 
-// --- raw clients: the prefetched first frame, and a refused version ---
-
-// One upgrade request and a masked text frame in one send; returns the
-// response head and what followed it.
 wse_raw_upgrade :: proc(port: int, version: string, frame_text: string, extra := "") -> (head: string, rest: []u8, ok: bool) {
 	socket, error := e2e_dial_tcp({net.IP4_Loopback, port})
 	if error != nil {
@@ -725,9 +668,6 @@ wse_raw_upgrade :: proc(port: int, version: string, frame_text: string, extra :=
 		}
 		used += got
 		if split := bytes.index(wire[:used], {'\r', '\n', '\r', '\n'}); split >= 0 {
-			// The 101 is followed by an echo of two header bytes and the text;
-			// a refusal (an unsupported version, sent without a frame, or a
-			// request with a body) by nothing read here.
 			if version != "13" && frame_text == "" || extra != "" || used >= split + 4 + 2 + len(frame_text) {
 				break
 			}
@@ -741,10 +681,6 @@ wse_raw_upgrade :: proc(port: int, version: string, frame_text: string, extra :=
 	return string(wire[:split]), wire[split + 4:used], true
 }
 
-// A client whose first frame arrives in the same segment as its upgrade
-// request: the server reads it from the bytes prefetched past the head. A
-// version 8 request, a hybi draft with the same framing, is accepted; a
-// version 12 request is refused with 426 naming versions 13, 8 and 7.
 @(test)
 ws_h1_prefetched_first_frame_and_refusal :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -791,13 +727,6 @@ ws_h1_prefetched_first_frame_and_refusal :: proc(t: ^testing.T) {
 	wse_end_runtime(t, r)
 }
 
-// An upgrade request that carries a body, by Content-Length or chunked, is
-// refused with 400 and no 101: the handshake is a GET (RFC 6455 section 4.1),
-// whose content has no defined semantics (RFC 9110 section 9.3.1), and bytes
-// after the head would be read as frames. An Origin the accept policy
-// rejects is refused with 403 (RFC 6455 section 4.2.1), also when a version 8
-// client (hybi draft 08-10) carries it in Sec-WebSocket-Origin, the drafts'
-// name for the field.
 @(test)
 ws_h1_upgrade_refused_for_a_body_or_a_foreign_origin :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -818,7 +747,6 @@ ws_h1_upgrade_refused_for_a_body_or_a_foreign_origin :: proc(t: ^testing.T) {
 		testing.expectf(t, answered, "%q: answered", body)
 		testing.expectf(t, strings.has_prefix(head, "HTTP/1.1 400 "), "%q: %q", body, head)
 	}
-	// An Origin the site's policy rejects: 403 on the wire.
 	head, _, answered := wse_raw_upgrade(site.port, "13", "", "Origin: http://evil.example\r\n\r\n")
 	testing.expect(t, answered, "the foreign origin was answered")
 	testing.expectf(t, strings.has_prefix(head, "HTTP/1.1 403 "), "foreign origin: %q", head)
@@ -839,10 +767,6 @@ ws_h1_upgrade_refused_for_a_body_or_a_foreign_origin :: proc(t: ^testing.T) {
 	wse_end_runtime(t, r)
 }
 
-// --- independent HTTP/1.1 clients ---
-
-// The independent peer program of tests/integration/websocket (Core sockets and
-// crypto, no library code) sends "ping" and expects it echoed unmasked.
 @(test)
 ws_h1_independent_peer_against_facade_server :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -868,8 +792,6 @@ ws_h1_independent_peer_against_facade_server :: proc(t: ^testing.T) {
 	wse_end_runtime(t, r)
 }
 
-// Builds and runs the peer program; ODIN, when set by the runner, is the
-// staged compiler.
 wse_peer_program :: proc(port: int) -> (stdout, stderr: string, ran: bool) {
 	compiler := os.get_env("ODIN", context.temp_allocator)
 	if compiler == "" {
@@ -901,11 +823,6 @@ wse_peer_program :: proc(port: int) -> (stdout, stderr: string, ran: bool) {
 	return string(out), string(err), run_error == nil && run_state.exited && run_state.exit_code == 0
 }
 
-// curl's ws:// client (a second independent HTTP/1.1 client) reads the
-// greeting the facade server sends, and the server's Close ends it. curl
-// answers no Close of its own: it either leaves (the server's input ends,
-// reason .Local_Close) or lingers until the close timeout (.Timeout); the
-// server sent 1000 either way.
 @(test)
 ws_h1_curl_reads_a_greeting :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -949,8 +866,6 @@ ws_h1_curl_reads_a_greeting :: proc(t: ^testing.T) {
 	wse_end_runtime(t, r)
 }
 
-// --- HTTP/2: one server connection, one client connection ---
-
 WSE_H2_Server :: struct {
 	task:    async.Task,
 	socket:  async.Socket,
@@ -961,9 +876,7 @@ WSE_H2_Server :: struct {
 	serving: bool,
 	seen:    WSE_Seen,
 	accepts: int,
-	// Requests that closed with a reset.
 	resets:  int,
-	// When the task retired (on_done).
 	retired: time.Tick,
 	done:    sync.Sema,
 }
@@ -1053,7 +966,6 @@ WSE_H2_Client :: struct {
 	session_done: bool,
 	error:        async.Error,
 	seen:         WSE_Seen,
-	// When the task retired (on_done).
 	retired:      time.Tick,
 	finished:     sync.Sema,
 }
@@ -1124,8 +1036,6 @@ wse_h2_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 	return async.h2_client_resume(&c.client)
 }
 
-// Runs the HTTP/2 server on one accepted connection and the client against
-// it until both retired.
 wse_h2_run :: proc(t: ^testing.T, r: ^async.Runtime, server: ^WSE_H2_Server, client: ^WSE_H2_Client) {
 	listener, port := loopback_listener()
 	defer net.close(listener)
@@ -1204,8 +1114,6 @@ wse_h2_run :: proc(t: ^testing.T, r: ^async.Runtime, server: ^WSE_H2_Server, cli
 	}
 }
 
-// The facade client against the facade server over HTTP/2 extended CONNECT
-// (RFC 8441): the same script as over HTTP/1.1.
 @(test)
 ws_h2_facade_client_against_facade_server :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1230,13 +1138,6 @@ ws_h2_facade_client_against_facade_server :: proc(t: ^testing.T) {
 	wse_seen_free(&server.seen)
 }
 
-// A websocket session over HTTP/2 that closes cleanly on both sides (Close
-// frames exchanged) ends its stream with END_STREAM both ways: the client's
-// h2_exchange_destroy right after the session ended never resets it, and the
-// server's request never shows a reset. Twenty runs, since it is a race: the
-// client closes the connection right after its END_STREAM, its socket answers
-// the server's late frames with a TCP reset, and a loaded server could fail a
-// write before it read that END_STREAM (it now reads on, h2_driver_write_lost).
 @(test)
 ws_h2_clean_close_never_resets_the_stream :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -1267,9 +1168,6 @@ ws_h2_clean_close_never_resets_the_stream :: proc(t: ^testing.T) {
 	log.infof("clean websocket closes over HTTP/2: %d of 20 requests reset", resets)
 }
 
-// A websocket session over HTTP/2 that closes cleanly, then the client's
-// GOAWAY and close: the server connection retires promptly after the client
-// (h2_expect_close_gaps), twenty times over.
 @(test)
 ws_h2_server_retires_promptly_after_the_client_closes :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -1298,15 +1196,6 @@ ws_h2_server_retires_promptly_after_the_client_closes :: proc(t: ^testing.T) {
 	h2_expect_close_gaps(t, "websocket over HTTP/2", gaps[:])
 }
 
-// A raw HTTP/2 client (the engine over a socket, http2_server_test.odin's
-// H2E_Client) opens a websocket, exchanges Close frames with the facade server
-// and gets the server's END_STREAM, then closes the connection without
-// sending its own END_STREAM. The connection ends under the request, which
-// closes reset, and the server's session still reports the close it
-// completed: clean, 1000 both ways. Before the fix the connection's end
-// reached the handler before the tunnel's step: the handler destroyed the
-// session, which never reported a close at all (a peer's RST_STREAM already
-// went through the step first).
 @(test)
 ws_h2_server_reports_a_clean_close_a_reset_follows :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1375,7 +1264,6 @@ ws_h2_server_reports_a_clean_close_a_reset_follows :: proc(t: ^testing.T) {
 	testing.expect(t, h2e_client_until(&cl, st, h2e_headed), "the server answered the CONNECT")
 	testing.expect_value(t, st.status, 200)
 
-	// Close 1000, masked with a zero key (RFC 6455 section 5.3).
 	testing.expect(t, h2e_client_send(&cl, st, "\x88\x82\x00\x00\x00\x00\x03\xe8", false), "sent Close")
 	closed :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream) -> bool {
 		return st.ended || st.reset
@@ -1383,7 +1271,6 @@ ws_h2_server_reports_a_clean_close_a_reset_follows :: proc(t: ^testing.T) {
 	testing.expect(t, h2e_client_until(&cl, st, closed), "the server ended its side")
 	testing.expect(t, st.ended && !st.reset, "with END_STREAM")
 	testing.expectf(t, string(st.data[:]) == "\x88\x02\x03\xe8", "after its Close 1000: %v", st.data[:])
-	// The connection ends with the client's END_STREAM never sent.
 	h2e_client_destroy(&cl)
 
 	if !sync.sema_wait_with_timeout(&server.done, 30 * time.Second) {
@@ -1402,9 +1289,6 @@ ws_h2_server_reports_a_clean_close_a_reset_follows :: proc(t: ^testing.T) {
 	wse_seen_free(&server.seen)
 }
 
-// An HTTP/2 server session with nothing to read times out by itself: the
-// connection wakes at the session's idle deadline (h2_tunnel_wake_at), the
-// session sends Close 1001 and the client answers it.
 @(test)
 ws_h2_server_idle_timeout_fires_without_traffic :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1432,8 +1316,6 @@ ws_h2_server_idle_timeout_fires_without_traffic :: proc(t: ^testing.T) {
 	wse_seen_free(&server.seen)
 }
 
-// --- HTTP/3: a listener and a client tunnel on a pool (RFC 9220) ---
-
 WSE_H3_Server :: struct {
 	r:           ^async.Runtime,
 	task:        async.Task,
@@ -1444,8 +1326,6 @@ WSE_H3_Server :: struct {
 	begun:       bool,
 	begin_error: async.Error,
 	stop:        bool,
-	// Ends the listener with h3_server_shutdown instead of the stop flag, so
-	// it ends on its own and h3_server_resume answers .Done.
 	shut:        bool,
 	allocator:   runtime.Allocator,
 	seen:        WSE_Seen,
@@ -1487,8 +1367,6 @@ wse_h3_server_resume :: proc(data: rawptr) -> async.Resume_Result {
 		return .Done
 	}
 
-	// A listener that ended on its own is destroyed by its owner too
-	// (src/http3.odin, "Lifetime").
 	result := async.h3_server_resume(&s.listener)
 	if result == .Done {
 		async.h3_server_destroy(&s.listener)
@@ -1581,8 +1459,6 @@ wse_h3_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 	return result
 }
 
-// Runs the listener and the client against it until the client finished and
-// the listener released the request, then stops the listener.
 wse_h3_run :: proc(t: ^testing.T, r: ^async.Runtime, server: ^WSE_H3_Server, client: ^WSE_H3_Client) {
 	store, store_error := async.certificate_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
 	assert(store_error == nil)
@@ -1637,8 +1513,6 @@ wse_h3_runtime :: proc(r: ^async.Runtime) {
 	assert(async.start(r) == nil)
 }
 
-// The facade client against the facade listener over HTTP/3 extended CONNECT
-// (RFC 9220): the same script as over HTTP/1.1 and HTTP/2.
 @(test)
 ws_h3_facade_client_against_facade_server :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1663,8 +1537,6 @@ ws_h3_facade_client_against_facade_server :: proc(t: ^testing.T) {
 	wse_seen_free(&server.seen)
 }
 
-// A listener shut down after its WebSocket session ends on its own, and its
-// owner destroys it: everything it took from its allocator comes back.
 @(test)
 ws_h3_listener_ended_by_shutdown_is_destroyed :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1693,9 +1565,6 @@ ws_h3_listener_ended_by_shutdown_is_destroyed :: proc(t: ^testing.T) {
 	wse_seen_free(&server.seen)
 }
 
-// An HTTP/3 server session with nothing to read times out by itself: the
-// listener steps it at its idle deadline (h3_tunnel_wake_at), it sends Close
-// 1001 and the client answers it.
 @(test)
 ws_h3_server_idle_timeout_fires_without_traffic :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1722,8 +1591,6 @@ ws_h3_server_idle_timeout_fires_without_traffic :: proc(t: ^testing.T) {
 	wse_seen_free(&server.seen)
 }
 
-// ws_session_config_resolve, WS_MAX_TIMEOUT and ws_session_end_error are public: a consumer
-// validates its own configuration and turns an ended session into an Error.
 @(test)
 ws_resolve_and_end_error_are_public :: proc(t: ^testing.T) {
 	config, valid := async.ws_session_config_resolve({})

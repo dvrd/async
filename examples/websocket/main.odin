@@ -6,9 +6,6 @@ import "core:os"
 import "core:sync"
 import async "shared:async"
 
-// A websocket echo server at ws://127.0.0.1:8081/ws (HTTP/1.1 upgrade). Set
-// websocket = true in the Server_Config and serve TLS to accept the same
-// sessions over HTTP/2 and HTTP/3 too.
 Session :: struct {
 	session: async.WS_Session,
 	open:    bool,

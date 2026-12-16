@@ -125,7 +125,6 @@ constructor_faults :: proc(a: mem.Allocator, tracking: ^mem.Tracking_Allocator) 
 				assert(!valid)
 				snapshot, se := budget.snapshot(root)
 				assert(se == .None && snapshot.used == (budget.Usage{}))
-				// No fixture destructor hides an unpublished allocation or charge.
 				assert(tracking.current_memory_allocated == baseline && len(tracking.bad_free_array) == 0)
 				total += 1
 			}
@@ -148,8 +147,6 @@ constructor_faults :: proc(a: mem.Allocator, tracking: ^mem.Tracking_Allocator) 
 		)
 		budget_rejections += 1
 		budget.release_scope(&zero)
-		// Separate positive control: the same budget constructs successfully before
-		// closure. A zero quota cannot account for this subsequent admission denial.
 		closed_scope, cse := budget.create_child(root, {bytes = 8_000_000, streams = 2})
 		assert(cse == .None)
 		closed_baseline := tracking.current_memory_allocated
@@ -373,7 +370,7 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 	oversized, oe := owned.take_custom(&rejected_storage, 8, rejected_release, &release_record)
 	assert(oe == nil)
 	oversized.data = oversized.storage[5:13]
-	original := oversized // Borrowed descriptor snapshot; it is never destroyed as an owner.
+	original := oversized
 	original_bytes: [128]u8
 	copy(original_bytes[:], oversized.storage)
 	before_send, bs := h2.connection_send_stats(&p.client.connection)
@@ -475,8 +472,6 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 		}
 	}
 
-	// The body waits in the stream's buffer, charged to the server's scope,
-	// until read; reading it returns its credit.
 	held: [16]u8
 	waiting, _ := h2.connection_stream_receive(&p.server.connection, p.server.slow)
 	assert(waiting.unread == 8 && waiting.allocated > 0)
@@ -492,8 +487,6 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 	}
 
 	for i in 0 ..< 128 {step(&p)}
-	// Its body read, the stream holds nothing: it is reaped at once (a receipt
-	// for an unconsumed frame used to keep it).
 	assert(h2.connection_reap(&p.server.connection, p.server.slow) == nil)
 	connection_credit, stream_credit := 0, 0
 	at := 0
@@ -518,8 +511,6 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 		at += n + 9
 	}
 
-	// Credit goes back in batches of half a window (control_credit_due): the
-	// eight octets are held, not yet written.
 	held_credit := int(p.server.connection._state._inbound._receive_held)
 	assert(connection_credit + held_credit == 8 && stream_credit == 0)
 	assert(

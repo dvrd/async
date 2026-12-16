@@ -5,9 +5,6 @@ import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
 
-// group_cpu_sample records the CPU time (user and system, nanoseconds) of
-// each live process in process group pgid into seen, keyed by pid; a value
-// only grows, so a process that exits keeps what it used.
 group_cpu_sample :: proc(pgid: posix.pid_t, seen: ^map[posix.pid_t]i64) {
 	tick := i64(posix.sysconf(._CLK_TCK))
 
@@ -34,8 +31,6 @@ group_cpu_sample :: proc(pgid: posix.pid_t, seen: ^map[posix.pid_t]i64) {
 			continue
 		}
 
-		// After the command name in parentheses: state, ppid, pgrp, then
-		// utime and stime as fields 12 and 13 of the rest.
 		text := string(data)
 		close := strings.last_index_byte(text, ')')
 

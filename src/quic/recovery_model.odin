@@ -1,11 +1,3 @@
-// Deterministic QUIC transport model: loss recovery, congestion control, flow
-// control and packet-number state. Every Connection runs on it, and the
-// simulated link (tests/support/quic_sim) drives it in tests. Ticks are explicit
-// and count microseconds (MICROS to the millisecond), so a round trip below a
-// millisecond is measured. Storage is the
-// caller's fixed packet and stream tables (at most 64 packets in each number
-// space and 32 streams). Datagram bytes are not retained.
-
 package quic
 
 import "core:bytes"
@@ -14,18 +6,11 @@ import "core:mem"
 K_PACKET_THRESHOLD :: 3
 K_TIME_NUM :: 9
 K_TIME_DEN :: 8
-// A connection keeps time in microseconds: every now, timer and RTT of the
-// recovery model, the idle timer and the paths. A smoothed RTT under a
-// millisecond (a LAN, loopback) is then measured rather than read as 0, and
-// the pacer releases packets by the microsecond. Durations in the protocol's
-// own milliseconds (max_ack_delay, max_idle_timeout) are scaled by MICROS.
 MICROS :: i64(1000)
 K_GRANULARITY :: 1 * MICROS
 K_INITIAL_RTT :: 333 * MICROS
 K_PERSISTENT_CONGESTION_THRESHOLD :: 3
 K_MAX_ACK_DELAY :: 25 * MICROS
-// The ack_delay_exponent both sides use while neither advertises one (RFC 9000
-// section 18.2): the ACK Delay field counts units of 8 microseconds.
 K_ACK_DELAY_EXPONENT :: u64(3)
 K_ANTI_AMPLIFICATION :: 3
 K_MIN_INITIAL_DATAGRAM :: 1200
@@ -37,14 +22,9 @@ K_MAX_PACKETS_PER_SPACE :: 64
 #assert(3 * K_MAX_PACKETS_PER_SPACE < 1 << 8)
 K_MAX_STREAMS :: CONNECTION_STREAMS
 STREAM_ACTIVE_WORDS :: (K_MAX_STREAMS + 63) / 64
-// The largest UDP payload (RFC 9000 section 18.2, max_udp_payload_size): the
-// most a datagram may carry, sent or received. Path MTU discovery (pmtu.odin)
-// finds how much of it a path carries; on loopback that is nearly all of it.
 K_MAX_DATAGRAM :: 65527
 K_RECV_WINDOW :: 64
 
-// Linux has no independent QUIC peer in this tree. The Darwin-vs-Linux gate
-// must not treat a loopback of this model as that peer.
 LINUX_PEER_UNSUPPORTED :: true
 
 Recovery_Error :: enum {
@@ -104,16 +84,9 @@ Recovery_Packet :: struct {
 	stream_slot:   int,
 	stream_bytes:  int,
 	retires_reset: bool,
-	// Some packet sent after this one was acknowledged, the earliest of
-	// them at acked_after_at: a loss of this packet and a later loss sent
-	// after that time do not form one persistent-congestion period (RFC
-	// 9002 section 7.6.2).
 	acked_after:    bool,
 	acked_after_at: i64,
-	// A path MTU probe (pmtu_send): its loss is no congestion signal.
 	mtu_probe:      bool,
-	// Sent to an address other than the active path's (off_network), a path
-	// probe or response: its CE marks say nothing of the active path.
 	off_network:    bool,
 }
 
@@ -135,12 +108,7 @@ Recovery_Stream :: struct {
 	recv_highest:                 u64,
 	fin_acked:                    bool,
 	externally_owned:             bool,
-	// The packets held whose stream_slot is this stream's: it is not
-	// released while one is in flight (maybe_free_stream). At most the three
-	// spaces' tables, in the padding after the flags.
 	packets:                      u8,
-	// Absolute receive bytes released by the local application. Directional
-	// retention stays separate when both halves of a bidi stream are live.
 	consumed:                     u64,
 }
 
@@ -151,8 +119,6 @@ Recovery_Space_State :: struct {
 	has_largest_acked:     bool,
 	largest_recv:          u64,
 	has_largest_recv:      bool,
-	// When largest_recv arrived: an ACK reports the time since then as its
-	// ACK Delay (RFC 9000 section 19.3).
 	largest_recv_at:       i64,
 	has_largest_recv_at:   bool,
 	last_ack_eliciting_at: i64,
@@ -162,14 +128,9 @@ Recovery_Space_State :: struct {
 	recv_base:             u64,
 	recv_bits:             u64,
 	has_recv:              bool,
-	// The first packet number of the current path epoch: numbers rise
-	// across migrations, so one below it was sent before the change of
-	// network (recovery_migrate_path). A port-only rebind keeps the epoch and
-	// its congestion state, and so the packets it numbered.
 	path_first:            u64,
 }
 
-// Noncopyable after init: packet and stream slices borrow caller storage.
 Recovery :: struct {
  path_epoch:u64,
 	initialized:              bool,
@@ -180,21 +141,12 @@ Recovery :: struct {
 	max_datagram_size:        int,
 	granularity:              i64,
 	max_ack_delay:            i64,
-	// The peer's ack_delay_exponent, which scales the ACK Delay it sends.
 	peer_ack_delay_exponent:  u64,
 	packets:                  [3][]Recovery_Packet,
-	// The slots of each space's packets held, by number: recovery_emit
-	// appends, since every packet is numbered after the last, and
-	// retire_packet removes. An ACK range finds its packets by search, not by
-	// a scan of the table (Packet_Walk).
 	order_slot:               [3][K_MAX_PACKETS_PER_SPACE]u8,
 	order_n:                  [3]int,
 	streams:                  []Recovery_Stream,
-	// Each active stream's slot in streams by id (find_stream).
 	stream_index:             Id_Index,
-	// A bit for each active stream of streams, which alloc_stream takes the
-	// first free one by (nginx pops a free list; a scan of the streams looked
-	// at each in turn).
 	stream_active:            [STREAM_ACTIVE_WORDS]u64,
 	spaces:                   [3]Recovery_Space_State,
 	latest_rtt:               i64,
@@ -207,45 +159,22 @@ Recovery :: struct {
 	handshake_armed:          bool,
 	peer_validated_us:        bool,
 	pto_count:                int,
-	// Packets larger than K_MIN_INITIAL_DATAGRAM, path MTU probes aside,
-	// declared lost since one of them was last acknowledged: the path MTU
-	// black-hole signal (pmtu_black_hole, RFC 8899 section 4.3).
 	oversize_lost:            int,
-	// The latest time an event procedure was handed, and the time of the last
-	// event at which RFC 9002 calls SetLossDetectionTimer (a packet sent in
-	// flight, an ACK that acknowledged packets, a timeout handled, keys
-	// discarded, the handshake armed). The anti-deadlock timer runs from that
-	// event (RFC 9002 section 6.2.2.1, Appendix A.8), not from the query.
 	clock:                    i64,
 	timer_anchor:             i64,
 	has_timer_anchor:         bool,
 	congestion_window:        int,
 	bytes_in_flight:          int,
-	// The pacer (RFC 9002 section 7.7): a token bucket of bytes that holds at
-	// most the initial window, so no burst is larger, and refills at 5/4 of
-	// the congestion window per smoothed RTT. pacer_at is when it was last
-	// refilled (-1 before the first packet); pacer_blocked is set while a
-	// packet waits for it, and pacer_need is how many tokens it waits for:
-	// the packet itself, or a batch of the packets ready (pacer_batch).
 	pacer_tokens:             int,
 	pacer_at:                 i64,
 	pacer_blocked:            bool,
 	pacer_need:               int,
 	pacer_urgent:             bool,
-	// pacer_need is a path MTU probe's, which waits for a full bucket
-	// (recovery_mtu_probe_wait): a packet the pacer holds takes the wait over
-	// with its own need.
 	pacer_probe:              bool,
 	ssthresh:                 i64,
 	in_recovery:              bool,
-	// Congestion events the peer's ECN-CE counts started (RFC 9002 section
-	// 7.1). Losses start events too; these are not counted here.
 	ecn_congestion_events:    int,
 	recovery_start:           i64,
-	// Each space's first packet number sent after recovery_start (RFC 9002
-	// Appendix B.6: a packet sent at recovery_start itself is sent during the
-	// period). RECOVERY_FIRST_UNSET until recovery_emit numbers one: every
-	// number then counts as sent during the period.
 	recovery_first:           [3]u64,
 	app_limited:              bool,
 	flow_limited:             bool,
@@ -273,8 +202,6 @@ Recovery :: struct {
 	allocation_failures:      int,
 	ecn_ce:                   [3]u64,
 	ack_pending:              [3]bool,
-	// Set by a sender while it emits a packet to an address other than the
-	// active path's; recovery_emit marks the packet so (Recovery_Packet).
 	off_network:              bool,
 }
 
@@ -317,17 +244,11 @@ Recovery_Emit :: struct {
 	reset:               bool,
 	reset_final:         u64,
 	stop_sending:        bool,
-	// The packet carries a frame the peer may be waiting on (flow control
-	// credit, HANDSHAKE_DONE, PATH_RESPONSE, NEW_CONNECTION_ID): held by the
-	// pacer, it waits only for its own tokens, never for a batch.
 	urgent:              bool,
 	max_data:            bool,
 	max_data_value:      u64,
 	connection_close:    bool,
 	handshake_confirmed: bool,
-	// A path MTU probe (pmtu_send): sent only once recovery_mtu_probe_ready
-	// allows it, so the pacer does not hold it back, though it takes its
-	// tokens.
 	mtu_probe:           bool,
 }
 
@@ -337,8 +258,6 @@ Recovery_Timer_Kind :: enum u8 {
 	Probe,
 	Anti_Deadlock_Initial,
 	Anti_Deadlock_Handshake,
-	// The pacer holds a packet back (RFC 9002 section 7.7): nothing is lost
-	// or probed, the connection only sends again.
 	Pacing,
 }
 
@@ -428,9 +347,6 @@ recovery_init :: proc(
 	m.packets[1] = handshake_packets
 	m.packets[2] = application_packets
 	m.streams = streams
-	// No stream is active: every one was zeroed above. The model was zeroed
-	// whole too; the mask is cleared here as well, beside the streams it
-	// describes, so alloc_stream's first take is right whatever came before.
 	m.stream_active = {}
 	id_index_clear(&m.stream_index)
 	return .None
@@ -535,7 +451,6 @@ recovery_audit :: proc(m: ^Recovery) -> bool {
 	return live == m.live_packets && streams == m.live_streams && retained == m.retained
 }
 
-// RFC 9002 §7.2. min(10 * max_datagram_size, max(14720, 2 * max_datagram_size)).
 initial_window :: proc(max_datagram_size: int) -> int {
 	if max_datagram_size <= 0 || max_datagram_size > max(int) / K_INITIAL_WINDOW_PACKETS {
 		return 0
@@ -564,8 +479,6 @@ minimum_window :: proc(max_datagram_size: int) -> int {
 	return K_MINIMUM_WINDOW_PACKETS * max_datagram_size
 }
 
-// Pseudocode order: rttvar = kInitialRtt/2, then smoothed + max(4*rttvar, 1ms):
-// 999 ms, which the RFC text calls "1 second".
 initial_handshake_pto :: proc() -> i64 {
 	rttvar := K_INITIAL_RTT / 2
 	varied := 4 * rttvar
@@ -577,7 +490,6 @@ initial_handshake_pto :: proc() -> i64 {
 	return K_INITIAL_RTT + varied
 }
 
-// RFC 9002 §7.6.3 published arithmetic, in the example's own time units.
 persistent_congestion_example :: proc() -> (period, duration: int, persistent: bool) {
 	period = 8 - 1
 	duration = 2 * K_PERSISTENT_CONGESTION_THRESHOLD
@@ -621,16 +533,12 @@ recovery_self_check :: proc() -> bool {
 	)
 }
 
-// peer_compared is always false: Linux is unsupported and this process is not a peer.
-// harness_ok is false only when the local RFC vectors do not match.
 darwin_vs_linux_gate :: proc() -> (peer_compared, harness_ok: bool) {
 	peer_compared = false
 	harness_ok = recovery_self_check()
 	return
 }
 
-// A validated change of network starts a new congestion epoch. Retained packets
-// and packet numbers survive, but old-path ACK/loss cannot tune the new path.
 recovery_migrate_path :: proc(m: ^Recovery, now: i64) {
 	if m == nil || !m.initialized {
 		return
@@ -657,14 +565,10 @@ recovery_migrate_path :: proc(m: ^Recovery, now: i64) {
 	m.pto_count = 0
 }
 
-// Apply an increase of the peer's validated ECN-CE count, reported by an ACK
-// of space whose Largest Acknowledged is largest. Whether it started a
-// congestion event (on_ecn_congestion).
 recovery_ecn_congestion :: proc(m: ^Recovery, now: i64, space: int, largest: u64) -> bool {
 	return m != nil && m.initialized && on_ecn_congestion(m, now, space, largest)
 }
 
-// The smallest n with 2^n >= v; 0 for v <= 1.
 ceil_log2 :: proc(v: u64) -> int {
 	n := 0
 
@@ -675,7 +579,6 @@ ceil_log2 :: proc(v: u64) -> int {
 	return n
 }
 
-// RFC 9000 Appendix A.2. Truncation keeps the least significant nbytes.
 pn_wire_length :: proc(
 	full_pn: u64,
 	has_largest_acked: bool,
@@ -694,9 +597,6 @@ pn_wire_length :: proc(
 		unacked = full_pn - largest_acked
 	}
 
-	// RFC 9000 A.2 takes the exact logarithm, so the bits round up: the
-	// encoding must span more than twice the unacknowledged range (section
-	// 17.1), and one bit too few lets the peer decode another packet number.
 	min_bits := ceil_log2(unacked) + 1
 	nbytes = (min_bits + 7) / 8
 	if nbytes < 1 {
@@ -711,8 +611,6 @@ pn_wire_length :: proc(
 	return nbytes, truncated, .None
 }
 
-// RFC 9000 Appendix A.3. has_largest false means no packet has been processed
-// (expected number 0). Time 0 and "no sample" are not overloaded onto one sentinel.
 pn_decode :: proc(has_largest: bool, largest, truncated: u64, pn_nbits: int) -> (u64, bool) {
 	if pn_nbits != 8 && pn_nbits != 16 && pn_nbits != 24 && pn_nbits != 32 {
 		return 0, false
@@ -753,8 +651,6 @@ pn_decode :: proc(has_largest: bool, largest, truncated: u64, pn_nbits: int) -> 
 	return candidate, true
 }
 
-// Rejection abandons only pre-confirmation Application packets, preserving the
-// shared packet-number sequence and caller-owned stream offset accounting.
 recovery_reject_early_packets :: proc(model: ^Recovery) -> Recovery_Error {
 	if model == nil || !model.initialized {
 		return .Invalid_State
@@ -773,8 +669,6 @@ recovery_reject_early_packets :: proc(model: ^Recovery) -> Recovery_Error {
 	return .None
 }
 
-// Use the same variance/ACK-delay/backoff policy as recovery, with saturating
-// arithmetic, when retaining server early keys for reordered packets.
 recovery_early_key_discard_at :: proc(model: ^Recovery, now: i64) -> i64 {
 	duration := pto_duration(model, .Application)
 

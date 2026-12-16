@@ -150,9 +150,6 @@ peer_close_worker :: proc(s: ^Peer_Close_Server) {
 		if s.prepared &&
 		   sync.atomic_load(&s.auth_sent) == 0 &&
 		   (s.mode != .Forged || sync.atomic_load(&s.release_auth)) {
-			// Recorded before the send: on Linux the client can read the close,
-			// finish and let the test check auth_sent before this thread runs
-			// again after send_udp returns.
 			sync.atomic_store(&s.auth_sent, 1)
 			count, error := net.send_udp(s.listener.socket, s.packet[:s.packet_n], s.destination)
 			assert(error == nil && count == s.packet_n)
@@ -162,17 +159,6 @@ peer_close_worker :: proc(s: ^Peer_Close_Server) {
 	}
 }
 
-// A request whose handler is still pending at the listener's request_timeout
-// (phases off) is reset alone, H3_REQUEST_CANCELLED: the client sees that
-// request fail with .Peer_Reset well before its own deadline, the handler's
-// release runs once, and the lane stays alive for the next request. Before,
-// the listener closed the whole connection and the client saw .Network with
-// a dead lane. The authenticated close itself is covered by
-// h3_client_close_wire_preserves_FIN_completion_and_ignores_forgery.
-
-// How soon these tests' failures must come for the test to tell they came on
-// the close or reset itself rather than on the 10 s idle timeout their
-// servers set: half of it (E2E_PROMPT for the default 30 s).
 CLOSE_PROMPT :: 5 * time.Second
 
 @(test)
@@ -254,8 +240,6 @@ peer_close_client_worker :: proc(c: ^Peer_Close_Client) {
 		c.roots.roots[:c.roots.count],
 		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
-	// A public exchange may finish before its later close datagram. Consume that
-	// close explicitly to verify a completed result is retained on lane retirement.
 	owner := c.pool.slots[0].client
 	until := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT)
 
@@ -398,7 +382,6 @@ closing_ok :: proc(_: rawptr, _: ^Server_Request, response: ^Server_Response) ->
 	return .Ready
 }
 
-// One request on pool while a worker steps the listener.
 closing_request :: proc(s: ^Closing_Server, pool: ^Pool, port: int, roots: ^tls.Cert_Pool) -> Client_Result {
 	sync.atomic_store(&s.stop, false)
 	worker := thread.create_and_start_with_poly_data(s, closing_worker)
@@ -427,13 +410,6 @@ closing_peer_present :: proc(s: ^Closing_Server, peer: ^Live) -> bool {
 	return false
 }
 
-// RFC 9000 section 10.2: a lane that closed its connection keeps its closing
-// state until quic.drain_complete. When its first CONNECTION_CLOSE is lost,
-// the server's next packet brings it again on the pool's next service turn,
-// so the server learns the code at once instead of waiting out its idle
-// timeout. A new request meanwhile takes a free slot without waiting for the
-// closing lane, and the lane's socket and transport are released once the
-// closing period (three probe timeouts) ends.
 @(test)
 h3_client_closed_lane_resends_its_close_until_drained :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -474,13 +450,11 @@ h3_client_closed_lane_resends_its_close_until_drained :: proc(t: ^testing.T) {
 		return
 	}
 
-	// A closing period of about 1.6 s, long enough to watch on loopback.
 	c.transport.model.smoothed_rtt = 500 * quic.MICROS
 	c.transport.model.rttvar = 0
 	_ = client_fail_code(c, .Protocol, "test close", .H3_Internal_Error)
 	testing.expect(t, client_closing(c), "the closed lane is not closing")
 
-	// The close is lost: what reaches the listener's socket now is dropped unread.
 	buf: [4096]u8
 	lost := false
 	for deadline := time.tick_add(time.tick_now(), 100 * time.Millisecond); time.tick_diff(time.tick_now(), deadline) > 0; {
@@ -491,7 +465,6 @@ h3_client_closed_lane_resends_its_close_until_drained :: proc(t: ^testing.T) {
 	_, _, closed := quic.peer_close(&peer.transport)
 	testing.expect(t, !closed)
 
-	// The server's next packet is answered with the close.
 	_ = quic.queue_ping(&peer.transport)
 	for deadline := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT); !closed && time.tick_diff(time.tick_now(), deadline) > 0; {
 		listener_step(&server.listener)
@@ -509,16 +482,11 @@ h3_client_closed_lane_resends_its_close_until_drained :: proc(t: ^testing.T) {
 	testing.expectf(t, closed && application && code == u64(Error_Code.H3_Internal_Error), "peer close: %v %v %#x", closed, application, code)
 	testing.expect(t, client_closing(c), "the closing lane left its state early")
 
-	// A new request takes a free slot at once; the closing lane keeps its own.
 	second := closing_request(server, pool, port, roots)
 	testing.expectf(t, second.error == .None && second.status == 200, "second request: %v %d", second.error, second.status)
 	testing.expect(t, pool.slots[0].client == c && pool.slots[1].client != nil && pool.slots[1].client != c)
-	// The lane keeps its socket while it is closing. On a loaded host the
-	// second request can outlast the closing period, and the lane then has
-	// rightly given the socket back.
 	testing.expect(t, c.have_socket || !client_closing(c), "the closing lane gave up its socket early")
 
-	// The closing period ends and the lane gives back its socket.
 	for deadline := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT); c.have_socket && time.tick_diff(time.tick_now(), deadline) > 0; {
 		_ = pool_maintain(pool, time.time_add(time.now(), time.Second))
 		time.sleep(10 * time.Millisecond)
@@ -527,11 +495,6 @@ h3_client_closed_lane_resends_its_close_until_drained :: proc(t: ^testing.T) {
 	testing.expect(t, !c.adopted)
 }
 
-// A closing lane reads datagrams as large as it advertised (4096 octets, as
-// client_pump does), and one larger, which is no packet of this connection,
-// is dropped without ending the turn: the datagrams behind it still count
-// toward the closing rule (RFC 9000 section 10.2.1), so the retained close
-// is sent again for them.
 @(test)
 h3_client_closing_lane_reads_large_datagrams_and_skips_oversized_ones :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -566,7 +529,6 @@ h3_client_closing_lane_reads_large_datagrams_and_skips_oversized_ones :: proc(t:
 		return
 	}
 
-	// A closing period of about 1.6 s, long enough to watch on loopback.
 	c.transport.model.smoothed_rtt = 500 * quic.MICROS
 	c.transport.model.rttvar = 0
 	_ = client_fail_code(c, .Protocol, "test close", .H3_Internal_Error)
@@ -574,7 +536,6 @@ h3_client_closing_lane_reads_large_datagrams_and_skips_oversized_ones :: proc(t:
 		return
 	}
 
-	// Whatever the server sent before the listener stopped is taken in first.
 	client_closing_service(c)
 	before := c.transport.closing_received
 	local, endpoint_error := net.bound_endpoint(c.socket)
@@ -585,8 +546,6 @@ h3_client_closing_lane_reads_large_datagrams_and_skips_oversized_ones :: proc(t:
 	defer net.close(sender)
 	datagram: [5000]u8
 
-	// Larger than the old 2 KiB buffer, larger than what the client
-	// advertised, and an ordinary one behind them.
 	for size in ([]int{3000, 5000, 1200}) {
 		_, send_error := net.send_udp(sender, datagram[:size], local)
 		assert(send_error == nil)
@@ -613,9 +572,6 @@ closing_live_worker :: proc(r: ^Closing_Live_Run) {
 	}
 }
 
-// The standalone Live keeps its closing state as the listener's connections
-// do: live_step answers the peer's next packet with the CONNECTION_CLOSE that
-// was lost, and reports true until the closing period ends.
 @(test)
 h3_standalone_live_resends_its_close_until_drained :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -663,12 +619,10 @@ h3_standalone_live_resends_its_close_until_drained :: proc(t: ^testing.T) {
 	c := pool.slots[0].client
 	assert(c != nil && net.set_blocking(c.socket, false) == nil)
 
-	// A closing period of about 1.6 s, long enough to watch on loopback.
 	s.transport.model.smoothed_rtt = 500 * quic.MICROS
 	s.transport.model.rttvar = 0
 	live_die(s, "test close", nil, .H3_Internal_Error)
 
-	// The close is lost: what reaches the client's socket now is dropped unread.
 	buf: [4096]u8
 	lost := false
 	for deadline := time.tick_add(time.tick_now(), 100 * time.Millisecond); time.tick_diff(time.tick_now(), deadline) > 0; {
@@ -677,7 +631,6 @@ h3_standalone_live_resends_its_close_until_drained :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, lost, "the server sent no close")
 
-	// The client's next packet is answered with the close.
 	_ = quic.queue_ping(&c.transport)
 	out: [1200]u8
 	if n, to, e := application_pump(&c.transport, c.migration_ready, c.peer, transport_now(), out[:]); e == .None && n > 0 {
@@ -698,7 +651,6 @@ h3_standalone_live_resends_its_close_until_drained :: proc(t: ^testing.T) {
 	code, application, _ := quic.peer_close(&c.transport)
 	testing.expectf(t, closed && application && code == u64(Error_Code.H3_Internal_Error), "peer close: %v %v %#x", closed, application, code)
 
-	// The closing period ends.
 	stepping := true
 	for deadline := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT); stepping && time.tick_diff(time.tick_now(), deadline) > 0; {
 		stepping = live_step(s)

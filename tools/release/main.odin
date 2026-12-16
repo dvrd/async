@@ -5,21 +5,6 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 
-// Releases are Git tags named vMAJOR.MINOR.PATCH, published when a pull request
-// merges into main. This tool is the only implementation of the rules: `task
-// version` previews them and the Release async workflow runs `publish`. The
-// commits since the highest tag merged into the release commit choose the next
-// version, after a commit that git revert undid in the same range is dropped
-// together with its revert. A breaking change (type!: or a BREAKING CHANGE:
-// footer in the last paragraph) raises the major number, a feature the minor
-// number and anything else the patch number; while the major number is 0 a
-// breaking change raises the minor number instead. A Release-As: 1.0.0 footer
-// in the last paragraph of a commit cuts v1.0.0 from v0.x and is refused
-// anywhere else. A BREAKING CHANGE: line outside the last paragraph fails the
-// release instead of counting for nothing. A release that removes or changes a stable line of
-// api/async.txt, or reorders them, fails unless a commit is marked breaking.
-// Only a merge commit whose second parent is on origin/develop publishes.
-
 Version :: struct {
 	major, minor, patch: int,
 }
@@ -34,7 +19,6 @@ Commit :: struct {
 	sha, message: string,
 }
 
-// part parses one version number without a sign or leading zeros.
 part :: proc(text: string) -> (int, bool) {
 	if text == "" || len(text) > 9 || (len(text) > 1 && text[0] == '0') {
 		return 0, false
@@ -49,7 +33,6 @@ part :: proc(text: string) -> (int, bool) {
 	return strconv.parse_int(text, 10)
 }
 
-// version_parse accepts only stable tags such as v1.4.0.
 version_parse :: proc(tag: string) -> (version: Version, valid: bool) {
 	if !strings.has_prefix(tag, "v") {
 		return {}, false
@@ -87,9 +70,6 @@ version_next :: proc(version: Version, bump: Bump) -> Version {
 	return version
 }
 
-// last_paragraph returns the footer block of a message: its last paragraph,
-// only when the message has more than one. A line is blank when it is empty
-// after trimming.
 last_paragraph :: proc(message: string) -> (paragraph: string, found: bool) {
 	lines := strings.split_lines(strings.trim_space(message), context.temp_allocator)
 	blank := -1
@@ -107,7 +87,6 @@ last_paragraph :: proc(message: string) -> (paragraph: string, found: bool) {
 	return strings.join(lines[blank + 1:], "\n", context.temp_allocator), true
 }
 
-// release_as returns the value of a Release-As: footer.
 release_as :: proc(message: string) -> (value: string, found: bool) {
 	footer := last_paragraph(message) or_return
 	remaining := footer
@@ -121,13 +100,6 @@ release_as :: proc(message: string) -> (value: string, found: bool) {
 	return "", false
 }
 
-// commit_bump classifies one commit message by its conventional subject:
-// "type(scope)!: subject" is breaking and "feat(scope): subject" is a
-// feature. A "BREAKING CHANGE:" line in the footer block is also breaking.
-//
-// It reads a message as Conventional Commits does: the subject is the first
-// paragraph, its lines joined by a space, and a footer counts only in the last
-// paragraph of a message that has more than one.
 commit_bump :: proc(message: string) -> Bump {
 	remaining := message
 	joined := strings.builder_make(context.temp_allocator)
@@ -201,7 +173,6 @@ commit_bump :: proc(message: string) -> Bump {
 	return .Patch
 }
 
-// commits_bump returns the largest bump among commit messages.
 commits_bump :: proc(messages: []string) -> Bump {
 	bump := Bump.Patch
 
@@ -224,7 +195,6 @@ commits_bump_of :: proc(commits: []Commit) -> Bump {
 
 REVERTS_PREFIX :: "This reverts commit "
 
-// revert_target returns the commit that a message says it reverts.
 revert_target :: proc(message: string) -> (sha: string, found: bool) {
 	remaining := message
 
@@ -255,11 +225,6 @@ revert_target :: proc(message: string) -> (sha: string, found: bool) {
 	return "", false
 }
 
-// commits_effective drops every commit that a later commit of the range
-// reverted, and the revert itself. Walking oldest first, a revert whose target
-// is active removes it; a revert of a revert brings the removed commit back,
-// and a revert of that removes it again. A revert whose target is outside the
-// range is an ordinary commit.
 commits_effective :: proc(commits: []Commit) -> []Commit {
 	Effect :: struct {
 		commit:  Commit,
@@ -313,10 +278,6 @@ commit_index :: proc(commits: []Commit, sha: string) -> int {
 	return -1
 }
 
-// breaking_misplaced reports a "BREAKING CHANGE:" line that commit_bump
-// does not count because it is not in the message's footer block: in the
-// subject paragraph, or in a paragraph that another one follows (a trailer
-// block after the footer, say). Such a line most likely meant a break.
 breaking_misplaced :: proc(message: string) -> bool {
 	footer, has_footer := last_paragraph(message)
 	lines := strings.split_lines(strings.trim_space(message), context.temp_allocator)
@@ -335,9 +296,6 @@ breaking_misplaced :: proc(message: string) -> bool {
 	return false
 }
 
-// version_decide returns the version that commits produce on top of previous.
-// problem is not empty when a Release-As: footer is refused, or when a
-// commit has a BREAKING CHANGE: line outside its footer block.
 version_decide :: proc(previous: Version, commits: []Commit) -> (next: Version, bump: Bump, problem: string) {
 	bump = commits_bump_of(commits)
 	cut := false
@@ -381,8 +339,6 @@ version_decide :: proc(previous: Version, commits: []Commit) -> (next: Version, 
 	return version_next(previous, bump), bump, ""
 }
 
-// stable_lines returns the lines of an api/async.txt snapshot that carry the
-// stable tier, in file order.
 stable_lines :: proc(snapshot: string) -> []string {
 	lines := make([dynamic]string, context.temp_allocator)
 	remaining := snapshot
@@ -396,10 +352,6 @@ stable_lines :: proc(snapshot: string) -> []string {
 	return lines[:]
 }
 
-// stable_break compares the stable lines of two snapshots. missing holds the
-// lines of previous that current lacks (removed or changed), reordered says
-// that the lines both have changed their order, and recorded is false when
-// previous has no stable line to compare.
 stable_break :: proc(previous, current: string) -> (missing: []string, reordered: bool, recorded: bool) {
 	before := stable_lines(previous)
 	after := stable_lines(current)
@@ -452,7 +404,6 @@ stable_break :: proc(previous, current: string) -> (missing: []string, reordered
 
 MISSING_LISTED :: 20
 
-// release_gate returns why a release is refused, or an empty string.
 release_gate :: proc(
 	bump: Bump,
 	release_as: bool,
@@ -493,8 +444,6 @@ Push_Kind :: enum {
 	Not_From_Develop,
 }
 
-// push_classify says whether a commit that reached main is a release merge:
-// two parents, the second on develop.
 push_classify :: proc(parents: int, second_parent_in_develop: bool) -> (Push_Kind, string) {
 	if parents != 2 {
 		return .Not_A_Merge, "which is not a merge commit (a squash, a rebase or a direct push): nothing is published. A release is a develop -> main pull request merged with a merge commit (docs/releases.md)."
@@ -512,7 +461,6 @@ fail :: proc(format: string, args: ..any) -> ! {
 	os.exit(1)
 }
 
-// run executes a command and returns its trimmed standard output.
 run :: proc(command: []string) -> (output: string, ok: bool) {
 	state, stdout, stderr, error := os.process_exec({command = command}, context.temp_allocator)
 
@@ -523,8 +471,6 @@ run :: proc(command: []string) -> (output: string, ok: bool) {
 	return strings.trim_space(string(stdout)), true
 }
 
-// git_try runs git in dir. Nothing changes the working directory of the process,
-// so tests can run in parallel.
 git_try :: proc(dir: string, arguments: ..string) -> (output: string, ok: bool) {
 	command := make([dynamic]string, context.temp_allocator)
 	append(&command, "git", "-C", dir)
@@ -549,8 +495,6 @@ git_ok :: proc(dir: string, arguments: ..string) -> bool {
 	return ok
 }
 
-// stable_tags returns the stable version tags that git lists for the arguments,
-// highest first.
 stable_tags :: proc(dir: string, arguments: ..string) -> []string {
 	command := make([dynamic]string, context.temp_allocator)
 	append(&command, "tag", "--sort=-version:refname")
@@ -567,7 +511,6 @@ stable_tags :: proc(dir: string, arguments: ..string) -> []string {
 	return tags[:]
 }
 
-// latest returns the highest stable version tag merged into sha, other than skip.
 latest :: proc(dir, sha: string, skip := "") -> (version: Version, tag: string, found: bool) {
 	for candidate in stable_tags(dir, "--merged", sha) {
 		if candidate != skip {
@@ -580,7 +523,6 @@ latest :: proc(dir, sha: string, skip := "") -> (version: Version, tag: string, 
 	return {}, "", false
 }
 
-// pending returns the commits of tag..sha, oldest first.
 pending :: proc(dir, tag, sha: string) -> []Commit {
 	range := sha if tag == "" else fmt.aprintf("%s..%s", tag, sha, allocator = context.temp_allocator)
 	log := git(dir, "log", "--reverse", "--format=%H%x1f%B%x1e", range)
@@ -619,7 +561,6 @@ Evaluation :: struct {
 	gate:         string,
 }
 
-// evaluate applies the rules to the commits that no release contains yet.
 evaluate :: proc(dir, sha: string) -> (result: Evaluation) {
 	previous, tag, released := latest(dir, sha)
 	commits := pending(dir, tag, sha)
@@ -674,8 +615,6 @@ Publish_Plan :: struct {
 	latest:                 bool,
 }
 
-// fork_notes is the first line of a Release's notes: the Odin fork and the
-// commit of it that the released commit records in ODIN_COMMIT.
 fork_notes :: proc(dir, sha: string) -> (line: string, found: bool) {
 	content, ok := git_try(dir, "show", fmt.tprintf("%s:ODIN_COMMIT", sha))
 
@@ -694,9 +633,6 @@ nothing :: proc(format: string, args: ..any) -> Publish_Plan {
 	return {action = .Nothing, message = fmt.aprintf(format, ..args, allocator = context.temp_allocator)}
 }
 
-// publish_plan decides what to do for a commit that reached main: refuse it,
-// publish a new version, create the missing Release of an existing tag, or
-// do nothing.
 publish_plan :: proc(dir, sha: string, has_release: proc(tag: string) -> bool) -> Publish_Plan {
 	if !git_ok(dir, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/develop") {
 		return refuse("origin/develop is not fetched: check out with fetch-depth: 0")
@@ -766,7 +702,6 @@ release_has_release :: proc(tag: string) -> bool {
 	return ok
 }
 
-// publish_execute carries out a plan. With dry_run it prints the command.
 publish_execute :: proc(plan: Publish_Plan, sha: string, dry_run: bool) {
 	command := make([dynamic]string, context.temp_allocator)
 

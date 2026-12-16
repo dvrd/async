@@ -1,10 +1,5 @@
 package http3
 
-// One client against the listener's shared resources: the connection table,
-// the handshakes in it, a response and the handlers a connection starts
-// (audit 080). Each test drives the listener on the test's thread or a worker
-// and the client's transport by hand where it must misbehave.
-
 import "shared:async/tls"
 import "core:fmt"
 import "core:mem"
@@ -20,20 +15,15 @@ Abuse_Server :: struct {
 	stop:     bool,
 	calls:    int,
 	releases: int,
-	// /slow-handler: the calls its handler took, and the time they ran.
 	slow_calls: int,
 	slow_ran:   time.Duration,
 }
 
-// /slow-handler's handler takes this long on each of its calls, and answers
-// on the last.
 ABUSE_SLOW_HANDLER :: 300 * time.Millisecond
 ABUSE_SLOW_CALLS :: 10
 
 abuse_big_body: [2 * 1024 * 1024]u8
 
-// /big answers 2 MiB, /hold never answers, /slow-handler answers "ok" after
-// ABUSE_SLOW_CALLS calls of ABUSE_SLOW_HANDLER each, anything else "ok".
 abuse_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
 	s := cast(^Abuse_Server)user
 	if r.user_data == nil {
@@ -48,8 +38,6 @@ abuse_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Respon
 	case "/mid":
 		response^ = {status = 200, body = abuse_big_body[:1024 * 1024]}
 	case "/events":
-		// Server-sent events: a response without end that opts out of the
-		// minimum-rate rule.
 		r.response_min_rate = -1
 		response^ = {
 			status = 200,
@@ -122,8 +110,6 @@ abuse_client :: proc(pool: ^Pool) -> ^Client {
 	return nil
 }
 
-// Opens a connection on pool with one request while a worker steps the
-// listener, then takes the client's socket back for abuse_drive.
 abuse_connect :: proc(t: ^testing.T, server: ^Abuse_Server, pool: ^Pool, port: int, roots: ^tls.Cert_Pool) -> ^Client {
 	sync.atomic_store(&server.stop, false)
 	worker := thread.create_and_start_with_poly_data(server, abuse_worker)
@@ -138,8 +124,6 @@ abuse_connect :: proc(t: ^testing.T, server: ^Abuse_Server, pool: ^Pool, port: i
 	return c
 }
 
-// Drives an established client's transport by hand: takes what arrived,
-// optionally queues a PING, sends what the transport has. Never reads streams.
 abuse_drive :: proc(c: ^Client, ping: bool) {
 	now := transport_now_us()
 	buf: [4096]u8
@@ -170,7 +154,6 @@ abuse_drive :: proc(c: ^Client, ping: bool) {
 	}
 }
 
-// Writes GET target on stream id (static QPACK only) with FIN.
 abuse_get :: proc(c: ^Client, id: u64, target: string) -> bool {
 	block: [64]u8
 	at := copy(block[:], []u8{0x00, 0x00, 0xd1, 0xd7, 0x51, u8(len(target))})
@@ -194,7 +177,6 @@ abuse_held :: proc(s: ^Server) -> int {
 	return held
 }
 
-// Spoofable PING-only Initials, each for a connection of its own.
 abuse_strangers :: proc(t: ^testing.T, sender: net.UDP_Socket, port, count: int, tag: u8) {
 	for index in 0 ..< count {
 		name: [8]u8
@@ -229,12 +211,6 @@ Abuse_Delayed :: struct {
 	data: [1500]u8,
 }
 
-// F2: a sender of spoofable PING-only Initials answers each new handshake of
-// a real client with a table's worth of Initials of its own. The client sits
-// behind a relay that adds 25 ms each way; the flood goes straight to the
-// listener, which has its default configuration (no retry). The client
-// completes: unvalidated handshakes past half the table are answered with a
-// Retry, and a young handshake is not given up for an unproven newcomer.
 @(test)
 h3_initial_flood_does_not_evict_a_real_handshake :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -346,8 +322,6 @@ h3_initial_flood_does_not_evict_a_real_handshake :: proc(t: ^testing.T) {
 	testing.expect(t, abuse_retries(&server.listener, sender) > 0, "the flood was answered with Retry")
 }
 
-// F2 (i): with Retry off, a full table of handshakes younger than about one
-// probe timeout is not cycled by unproven newcomers; an older one is given up.
 @(test)
 h3_young_handshake_is_not_displaced_by_an_unproven_newcomer :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -399,8 +373,6 @@ h3_young_handshake_is_not_displaced_by_an_unproven_newcomer :: proc(t: ^testing.
 	testing.expect_value(t, listener.evicted, u64(1))
 }
 
-// F2 (ii): without retry, the listener answers Initials with a Retry of its
-// own once unvalidated handshakes hold more than half its table.
 @(test)
 h3_server_challenges_under_pressure_without_retry :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -419,8 +391,6 @@ h3_server_challenges_under_pressure_without_retry :: proc(t: ^testing.T) {
 	defer listener_close(listener)
 	sender := batch_test_socket()
 	defer net.close(sender)
-	// Two handshakes are half the table: the third is still admitted, and
-	// with three of four held unvalidated the fourth is challenged.
 	abuse_strangers(t, sender, port, 4, 'd')
 	start := time.now()
 	retries := 0
@@ -453,8 +423,6 @@ abuse_newcomer :: proc(n: ^Abuse_Newcomer) {
 	sync.atomic_store(&n.done, true)
 }
 
-// Steps the listener on this thread and drives every held client by hand,
-// with a PING from each every 500 ms, for d or until done is set.
 abuse_ping_for :: proc(server: ^Abuse_Server, clients: []^Client, d: time.Duration, done: ^bool = nil) {
 	start := time.now()
 	last := time.Time{}
@@ -474,9 +442,6 @@ abuse_ping_for :: proc(server: ^Abuse_Server, clients: []^Client, d: time.Durati
 	}
 }
 
-// F1 (b): connections that make no request are closed once
-// request_idle_timeout (here the idle timeout, 2 s) passes, however many
-// PINGs keep QUIC's idle timer from firing.
 @(test)
 h3_quiet_connections_close_though_pings_arrive :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -509,25 +474,16 @@ h3_quiet_connections_close_though_pings_arrive :: proc(t: ^testing.T) {
 		free(pool)
 	}
 	testing.expect_value(t, server.listener.admitted, u64(HELD))
-	// PINGs until every connection is gone. The last one made its request
-	// just before start: it is closed once the 2 s limit passed (GOAWAY, then
-	// the close once acknowledged), and at twice the limit at the latest.
 	start := time.now()
 	for abuse_held(&server.listener) > 0 && time.since(start) < E2E_EXCHANGE_WAIT {
 		abuse_ping_for(server, clients[:], 50 * time.Millisecond)
 	}
 	took := time.since(start)
 	testing.expect_value(t, abuse_held(&server.listener), 0)
-	// Not before the limit. How long after it depends on when the listener's
-	// thread runs; without the limit the PINGs would hold the connection
-	// until the loop's hang guard, which the count above catches.
 	testing.expectf(t, took >= 1800 * time.Millisecond, "the last connection closed after %v, before the limit", took)
 	testing.expect_value(t, listener_occupied(&server.listener), 0)
 }
 
-// F1 (a): a full table of connections that make no request, kept alive with
-// PINGs, gives up the quietest one to a newcomer, long before
-// request_idle_timeout (10 s here).
 @(test)
 h3_full_table_gives_up_a_quiet_connection_for_a_new_client :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -580,8 +536,6 @@ h3_full_table_gives_up_a_quiet_connection_for_a_new_client :: proc(t: ^testing.T
 	testing.expect_value(t, server.listener.evicted_idle, u64(1))
 }
 
-// A connection with a request in flight is never given up for a newcomer:
-// with every slot held by one, the newcomer is refused.
 @(test)
 h3_connection_with_a_request_in_flight_is_not_given_up :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -641,12 +595,6 @@ h3_connection_with_a_request_in_flight_is_not_given_up :: proc(t: ^testing.T) {
 	testing.expect_value(t, abuse_held(&server.listener), HELD)
 }
 
-// A connection that makes a request now and then, less than the no-request
-// limit apart, stays open: one connection serves them all. The idle timeout
-// is well above the limit: with both at 3 s, a host that held either side
-// for a second raised the client's PTO (RFC 9002 section 6.2.1) toward the
-// timeout, and the client rightly took the lane for one its peer may drop
-// (client_idle_stale) and opened another.
 @(test)
 h3_connection_with_periodic_requests_stays_open :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -684,7 +632,6 @@ h3_connection_with_periodic_requests_stays_open :: proc(t: ^testing.T) {
 	testing.expect_value(t, server.listener.admitted, u64(1))
 }
 
-// The request's slot on its connection: held (not released) or gone.
 abuse_slot_held :: proc(s: ^Server, id: u64) -> (held, alive: bool) {
 	for c in s.peers {
 		p := live_of(c)
@@ -703,9 +650,6 @@ abuse_slot_held :: proc(s: ^Server, id: u64) -> (held, alive: bool) {
 	return
 }
 
-// Sends GET target on stream 4 of an established connection whose client
-// never reads it, PINGs every 500 ms for d, and reports whether the request
-// still holds its slot.
 abuse_unread :: proc(t: ^testing.T, config: Live_Config, target: string, d: time.Duration) -> (held, alive: bool, calls, releases: int) {
 	server := new(Abuse_Server)
 	defer free(server)
@@ -729,9 +673,6 @@ abuse_unread :: proc(t: ^testing.T, config: Live_Config, target: string, d: time
 	return held, alive, sync.atomic_load(&server.calls), sync.atomic_load(&server.releases)
 }
 
-// F3: a client that never reads its response and keeps the connection alive
-// with PINGs held the stream, its buffers and the handler's body past every
-// timeout. Now the minimum-rate rule resets it once measured for the grace.
 @(test)
 h3_unread_response_is_reset_by_the_rate_rule :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -743,8 +684,6 @@ h3_unread_response_is_reset_by_the_rate_rule :: proc(t: ^testing.T) {
 		idle                = {timeout = 10 * time.Second},
 		request_timeout     = 2 * time.Second,
 		response_rate_grace = 2 * time.Second,
-		// The connection has no request left once the stream is reset: keep
-		// it, to see that only the stream ended.
 		request_idle_timeout = -1,
 	}
 	held, alive, calls, releases := abuse_unread(t, config, "/big", 8 * time.Second)
@@ -754,9 +693,6 @@ h3_unread_response_is_reset_by_the_rate_rule :: proc(t: ^testing.T) {
 	testing.expect_value(t, releases, calls)
 }
 
-// A response that opts out of the rule (Server_Request.response_min_rate
-// negative), such as server-sent events, is not reset however slowly its
-// client reads.
 @(test)
 h3_streaming_response_with_the_opt_out_survives :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -772,7 +708,6 @@ h3_streaming_response_with_the_opt_out_survives :: proc(t: ^testing.T) {
 	testing.expect(t, held && alive, "the opted-out stream was reset")
 }
 
-// Accepts response octets at rate octets a second.
 Abuse_Slow_Sink :: struct {
 	start:    time.Time,
 	rate:     int,
@@ -796,14 +731,6 @@ abuse_slow_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, Body_S
 	return n, .Ready
 }
 
-// A client that reads slowly but steadily, above the minimum rate, gets the
-// whole response. The minimum rate is low (1 KiB/s), so that the steady
-// reader stays above it on any host: at 50 KiB/s a reader asking for
-// 300 KiB/s was held under it by a host at load 430-614 (67 KiB in its first
-// seconds) and rightly reset. The MiB is more than the receive window, so the
-// server sends it at the reader's pace and the rate rule applies throughout.
-// The reader below the rate asks for 256 octets a second, at which the
-// response would take more than an hour.
 @(test)
 h3_slow_but_steady_download_completes :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -817,9 +744,6 @@ h3_slow_but_steady_download_completes :: proc(t: ^testing.T) {
 		on_request          = abuse_handler,
 		on_request_user     = server,
 		response_min_rate   = 1024,
-		// Not under test here: a reader the host pauses for longer than the
-		// grace loses its banked credit (h3_fast_then_stalled_reader_is_reset_within_a_grace),
-		// and a 1 s grace was outlasted at load 280-311.
 		response_rate_grace = 10 * time.Second,
 	}
 	port, ok := listener_listen(&server.listener)
@@ -854,18 +778,6 @@ h3_slow_but_steady_download_completes :: proc(t: ^testing.T) {
 	thread.join(worker)
 	thread.destroy(worker)
 
-	// The same download read below the minimum rate is reset, by a listener
-	// of its own. Once the client's window is sent the server waits on it
-	// and nothing crosses the connection, so the reset must come before
-	// either side's idle timeout. It is due once the account was charged
-	// its banked credit (up to a grace) and a grace, and a host that steps
-	// the server late is charged at most a tick a step (live_response_rate),
-	// so the reset comes later than that in wall time. With the steady
-	// reader's 10 s grace, up to 20 s charged against the default 30 s idle
-	// timeout was outlasted under load: the client gave up on an idle
-	// connection (Deadline after 34 s). Here the grace is 2 s, at most 4 s
-	// charged, and both idle timeouts are 120 s: a stalled host only delays
-	// the reset.
 	slow_server := new(Abuse_Server)
 	defer free(slow_server)
 	slow_server.listener.config = server.listener.config
@@ -899,13 +811,10 @@ h3_slow_but_steady_download_completes :: proc(t: ^testing.T) {
 	thread.join(slow_worker)
 	thread.destroy(slow_worker)
 	took := time.since(started)
-	// Before the client's own deadline: the server reset it.
 	testing.expectf(t, cut.error == .Peer_Reset, "a download below the minimum rate: %v after %v", cut.error, took)
 	testing.expect(t, slower.accepted < 1024 * 1024)
 }
 
-// Steps the listener as abuse_worker does, but once at holds for hold: the
-// listener's thread does not run, as when the host does not schedule it.
 Abuse_Held :: struct {
 	server:   ^Abuse_Server,
 	at, hold: time.Duration,
@@ -924,8 +833,6 @@ abuse_held_worker :: proc(h: ^Abuse_Held) {
 	}
 }
 
-// Accepts response octets at rate octets a second until until has passed
-// since the first octet, and every octet offered after it.
 Abuse_Paced_Sink :: struct {
 	slow:  Abuse_Slow_Sink,
 	until: time.Duration,
@@ -940,16 +847,6 @@ abuse_paced_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, Body_
 	return abuse_slow_write(&s.slow, chunk, final)
 }
 
-// The rule of the test below: the client's stream window
-// (RECEIVE_STREAM_WINDOW, 256 KiB) holds the server back from the start, and
-// a reader at twice the rate banks credit. The rate is a quarter of what
-// the test once asked: a reader asking for 512 KiB a second against
-// 256 KiB took 427 KiB in its first 1.5 s at load 250, barely above the
-// rate, and the one tick the hold is charged then reset it, rightly. The
-// hold is long enough that a rule charging it whole still fails: on the
-// first pass after it the window the reader emptied meanwhile pays
-// 256 KiB / ABUSE_HELD_RATE (4 s) and the banked credit at most the grace
-// (2 s), so a 10 s charge leaves 4 s, past the 2 s grace.
 ABUSE_HELD_RATE :: 64 * 1024
 ABUSE_HELD_GRACE :: 2 * time.Second
 ABUSE_HELD_HOLD :: 10 * time.Second
@@ -1009,15 +906,6 @@ h3_response_rate_spares_a_reader_while_the_listener_is_held :: proc(t: ^testing.
 	testing.expect_value(t, reader.slow.accepted, 2 * 1024 * 1024)
 }
 
-// F4: Rapid Reset on one connection: open a request, wait until its handler
-// started, reset and stop it, open the next. A reset frees the stream at once
-// and the transport raises MAX_STREAMS, so handler starts had no bound (8427
-// in 3 s). The glitch budget now closes the connection once its burst and
-// refill are spent. The budget here refills one token a second: the default
-// 50 a second is spent in 20 s only by an attack faster than 60 resets a
-// second, and this test attacks at some 85 a second at load 100 and slower
-// under more: whether the budget is spent must not depend on how fast the
-// test can attack.
 RAPID_RESET_BURST :: 20
 RAPID_RESET_REFILL :: 1
 @(test)
@@ -1051,8 +939,6 @@ h3_rapid_reset_exhausts_the_glitch_budget :: proc(t: ^testing.T) {
 	opened := 0
 	start := time.now()
 	scratch: [256]u8
-	// Until the listener closes the connection. SPAN is a hang guard: an
-	// attack of even two resets a second spends this budget in some 20 s.
 	SPAN :: 50 * time.Second
 	for time.since(start) < SPAN && abuse_held(&server.listener) > 0 {
 		if abuse_get(c, next, "/hold") {
@@ -1075,15 +961,12 @@ h3_rapid_reset_exhausts_the_glitch_budget :: proc(t: ^testing.T) {
 	}
 	calls := sync.atomic_load(&server.calls)
 	took := time.since(start)
-	// The burst, the refill over the time taken, and the requests in flight.
 	bound := RAPID_RESET_BURST + RAPID_RESET_REFILL * (int(time.duration_seconds(took)) + 1) + int(SERVER_REQUEST_STREAM_LIMIT)
 	testing.expectf(t, calls <= bound, "%d handlers started in %v on one connection (opened %d)", calls, took, opened)
 	testing.expect_value(t, abuse_held(&server.listener), 0)
 	testing.expect_value(t, sync.atomic_load(&server.releases), calls)
 }
 
-// Review: a connection that makes a quick request every 900 ms keeps its
-// connection under a 1.5 s no-request limit.
 @(test)
 h3_quick_requests_refresh_the_quiet_clock :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -1121,15 +1004,6 @@ h3_quick_requests_refresh_the_quiet_clock :: proc(t: ^testing.T) {
 	testing.expect_value(t, server.listener.admitted, u64(1))
 }
 
-// A request that waits in the server's socket while the server is not
-// scheduled is taken in before the no-request limit is judged: the
-// connection stays. The server is held 2.5 s, past the 1.5 s limit, while the
-// client's third request waits. Before, the limit was judged on the first
-// datagram the server took after the hold, with the request still queued
-// behind it ("quiet 3184 ms, in flight false"): GOAWAY went out, and the
-// client opened a second connection for its next request. A loaded host
-// did the same in full runs (h3_quick_requests_refresh_the_quiet_clock,
-// h3_connection_with_periodic_requests_stays_open).
 @(test)
 h3_quiet_clock_waits_for_a_request_held_in_the_socket :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -1174,10 +1048,6 @@ h3_quiet_clock_waits_for_a_request_held_in_the_socket :: proc(t: ^testing.T) {
 	testing.expect_value(t, server.listener.admitted, u64(1))
 }
 
-// Review (F2): an Initial whose token the listener cannot open (a NEW_TOKEN
-// token of other software, a Retry token of an earlier process) is taken as
-// one without a token (RFC 9000 section 8.1.3): an idle listener admits it,
-// in every Retry mode. Before, it was dropped in silence.
 @(test)
 h3_foreign_token_is_taken_as_no_token :: proc(t: ^testing.T) {
 	tokens: quic.Retry_Tokens
@@ -1222,8 +1092,6 @@ h3_foreign_token_is_taken_as_no_token :: proc(t: ^testing.T) {
 	}
 }
 
-// Under pressure a foreign token is answered with a fresh Retry, as an
-// Initial without one would be.
 @(test)
 h3_foreign_token_under_pressure_gets_a_fresh_retry :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -1242,7 +1110,6 @@ h3_foreign_token_under_pressure_gets_a_fresh_retry :: proc(t: ^testing.T) {
 	defer listener_close(listener)
 	sender := batch_test_socket()
 	defer net.close(sender)
-	// Three unvalidated handshakes of four slots: the listener is pressed.
 	abuse_strangers(t, sender, port, 3, 'p')
 	start := time.now()
 	for listener.admitted < 3 && time.since(start) < ABUSE_WAIT {
@@ -1266,7 +1133,6 @@ h3_foreign_token_under_pressure_gets_a_fresh_retry :: proc(t: ^testing.T) {
 	testing.expect_value(t, listener.admitted, u64(3))
 }
 
-// Sends what the client's transport has.
 abuse_flush :: proc(c: ^Client) {
 	out: [1500]u8
 	for _ in 0 ..< 8 {
@@ -1278,10 +1144,6 @@ abuse_flush :: proc(c: ^Client) {
 	}
 }
 
-// Review (F1): a full table does not give up a connection whose response is
-// still in the transport (its FIN taken, its slot released, its octets not
-// acknowledged): the client that stopped reading gets its whole response
-// once it reads again.
 @(test)
 h3_eviction_spares_a_response_in_transit :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -1306,7 +1168,6 @@ h3_eviction_spares_a_response_in_transit :: proc(t: ^testing.T) {
 	defer free(pool)
 	defer pool_close(pool)
 	c := abuse_connect(t, server, pool, port, roots)
-	// 200 KiB, within one stream window: the transport takes it whole.
 	testing.expect(t, abuse_get(c, 4, "/200k"))
 	abuse_flush(c)
 	start := time.now()
@@ -1331,7 +1192,6 @@ h3_eviction_spares_a_response_in_transit :: proc(t: ^testing.T) {
 	thread.join(th)
 	thread.destroy(th)
 	testing.expect_value(t, server.listener.evicted_idle, u64(0))
-	// The silent client reads what reached it, and the rest.
 	got := 0
 	fin := false
 	buf: [4096]u8
@@ -1362,7 +1222,6 @@ h3_eviction_spares_a_response_in_transit :: proc(t: ^testing.T) {
 	testing.expectf(t, fin && got > 200 * 1024, "the response in transit was cut: %d octets, fin %v", got, fin)
 }
 
-// Accepts response octets until limit, then none.
 Abuse_Stall_Sink :: struct {
 	limit, accepted: int,
 }
@@ -1380,14 +1239,6 @@ abuse_stall_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, Body_
 	return n, .Ready
 }
 
-// Review (F3): a client that read fast and then stopped had banked credit for
-// as long as its early octets covered at the rate. Credit is banked for one
-// grace period at most: it is reset soon after. The minimum rate is low
-// (1 KiB/s) and the fast phase short (64 KiB), so that the fast phase is fast
-// on any host: at 50 KiB/s a reader at load 430-614 fell under the rate
-// before its first MiB and was rightly reset then. Banked whole, the 64 KiB
-// would hold the stalled reader for 64 s; the reset comes a grace period
-// after the stall, and the request's 40 s deadline tells the two apart.
 @(test)
 h3_fast_then_stalled_reader_is_reset_within_a_grace :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -1439,9 +1290,6 @@ h3_fast_then_stalled_reader_is_reset_within_a_grace :: proc(t: ^testing.T) {
 	testing.expectf(t, r.error != .None && r.error != .Deadline, "the stalled reader: %v after %v, want a reset well before 40 s", r.error, took)
 }
 
-// Review (F1): request octets the transport took in this receive turn, not
-// yet given a slot, keep the connection off the eviction list; a connection
-// that is given up hears GOAWAY first.
 @(test)
 h3_unread_request_is_in_flight_and_eviction_sends_goaway :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -1468,7 +1316,6 @@ h3_unread_request_is_in_flight_and_eviction_sends_goaway :: proc(t: ^testing.T) 
 	c := abuse_connect(t, server, pool, port, roots)
 	p := live_of(server.listener.peers[0])
 	assert(p != nil && p.adopted)
-	// The setup request is done once its response is acknowledged.
 	start := time.now()
 	for live_requests_in_flight(p) && time.since(start) < ABUSE_WAIT {
 		listener_step(&server.listener)
@@ -1477,8 +1324,6 @@ h3_unread_request_is_in_flight_and_eviction_sends_goaway :: proc(t: ^testing.T) 
 	}
 	testing.expect(t, !live_requests_in_flight(p))
 	testing.expect_value(t, listener_evict_candidate(&server.listener, true), 0)
-	// The request reaches the server's transport, as within a receive turn,
-	// before the listener gives it a slot.
 	testing.expect(t, abuse_get(c, 4, "/"))
 	out: [1500]u8
 	n, _, e := application_pump(&c.transport, c.migration_ready, c.peer, transport_now(), out[:1200])
@@ -1486,8 +1331,6 @@ h3_unread_request_is_in_flight_and_eviction_sends_goaway :: proc(t: ^testing.T) 
 	testing.expect_value(t, quic.ingest_from_ecn(&p.transport, transport_now_us(), p.peer, out[:n], .Not_ECT, false), quic.Connection_Error.None)
 	testing.expect(t, live_requests_in_flight(p), "unread request octets are in flight")
 	testing.expect_value(t, listener_evict_candidate(&server.listener, true), -1)
-	// Once answered and acknowledged it is quiet again; a newcomer takes its
-	// slot, and the client hears GOAWAY before the close.
 	start = time.now()
 	for live_requests_in_flight(p) && time.since(start) < ABUSE_WAIT {
 		listener_step(&server.listener)
@@ -1513,8 +1356,6 @@ h3_unread_request_is_in_flight_and_eviction_sends_goaway :: proc(t: ^testing.T) 
 	thread.destroy(th)
 	testing.expect(t, newcomer.result.error == .None, "the newcomer was refused")
 	testing.expect_value(t, server.listener.evicted_idle, u64(1))
-	// The server's control stream (3): what the client had not read yet is
-	// the GOAWAY, with the first stream ID not processed (8).
 	start = time.now()
 	control: [64]u8
 	got := 0
@@ -1526,8 +1367,6 @@ h3_unread_request_is_in_flight_and_eviction_sends_goaway :: proc(t: ^testing.T) 
 				break
 			}
 			_ = quic.ingest_from_ecn(&c.transport, transport_now_us(), from, buf[:m], md.ecn, md.ecn_valid)
-			// Read after each datagram: the close that follows the GOAWAY
-			// ends the client's reads.
 			k, _, _ := quic.read(&c.transport, 3, control[got:])
 			got += k
 		}
@@ -1541,13 +1380,6 @@ h3_unread_request_is_in_flight_and_eviction_sends_goaway :: proc(t: ^testing.T) 
 	}
 	testing.expectf(t, goaway, "no GOAWAY(8) on the control stream: % x", control[:got])
 }
-
-// The hold starts when the first body octet is offered and lasts until the
-// client has the server's close: the server's request idle (GOAWAY, then
-// H3_NO_ERROR) a few hundred milliseconds after the response is acknowledged,
-// and the drain that follows, which a loaded host or the sanitizer stretches
-// past any fixed hold (2.5 s was not always enough at load 430-614).
-// E2E_EXCHANGE_WAIT is the hang guard.
 
 Tail_Hold :: struct {
 	pool:    ^Pool,
@@ -1569,7 +1401,6 @@ tail_hold_write :: proc(data: rawptr, chunk: []u8, _: bool) -> (int, Body_Status
 	return len(chunk), .Ready
 }
 
-// Whether the pool's lane has the server's close.
 tail_hold_closed :: proc(pool: ^Pool) -> bool {
 	client := abuse_client(pool)
 
@@ -1582,11 +1413,6 @@ tail_hold_closed :: proc(pool: ^Pool) -> bool {
 	return closed
 }
 
-// A response the transport has already received, and the application has not
-// read, used to die with "peer closed" when the server's request idle closed
-// the connection with H3_NO_ERROR. The server cannot see the application's
-// pace: the body fits the receive window, so it is acknowledged and the
-// connection goes quiet while the bytes sit in the buffer.
 @(test)
 h3_client_reads_a_buffered_tail_after_a_clean_close :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -1670,8 +1496,6 @@ Close_Server :: struct {
 	closed:      bool,
 }
 
-// Steps the listener, and once the held request reached the handler closes
-// every connection with code, as the listener does at its request-idle limit.
 close_worker :: proc(s: ^Close_Server) {
 	for !sync.atomic_load(&s.stop) {
 		listener_step(&s.listener)
@@ -1691,9 +1515,6 @@ close_worker :: proc(s: ^Close_Server) {
 	}
 }
 
-// A server that closes the connection while it holds the request, before any
-// of the response: a clean close (H3_NO_ERROR) ends the exchange as
-// Peer_Closed, the peer's orderly end; an error close is still Network.
 @(test)
 h3_client_reports_a_clean_close_before_the_response :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -1738,16 +1559,14 @@ h3_client_reports_a_clean_close_before_the_response :: proc(t: ^testing.T) {
 	}
 }
 
-// Writes the head of POST /upload with Content-Length 5 on stream id and
-// leaves the stream open: the body is still to come.
 abuse_post_head :: proc(c: ^Client, id: u64) -> bool {
 	block := [?]u8 {
-		0x00, 0x00, // Required Insert Count 0, Base 0
-		0xd4, // :method POST
-		0xd7, // :scheme https
-		0x51, 7, '/', 'u', 'p', 'l', 'o', 'a', 'd', // :path
-		0x50, 1, 'a', // :authority
-		0x54, 1, '5', // content-length
+		0x00, 0x00,
+		0xd4,
+		0xd7,
+		0x51, 7, '/', 'u', 'p', 'l', 'o', 'a', 'd',
+		0x50, 1, 'a',
+		0x54, 1, '5',
 	}
 	frame: [2 + len(block)]u8
 	frame[0] = 0x01
@@ -1757,15 +1576,6 @@ abuse_post_head :: proc(c: ^Client, id: u64) -> bool {
 	return e == .None && n == len(frame)
 }
 
-// A client that resets only its sending side of a request stream (RESET_STREAM
-// without STOP_SENDING) while the body is still to come cancels that request
-// alone: the server answers RESET_STREAM H3_REQUEST_CANCELLED on the response
-// side (RFC 9114 section 4.1.1), never calls the handler, gives the slot back
-// and serves the next request on the same connection. A reset is a glitch:
-// enough of them close the connection. The budget refills one token a
-// second (RAPID_RESET_REFILL), as in h3_rapid_reset_exhausts_the_glitch_budget:
-// the default 50 a second is spent within the test's 20 s only by more than
-// 60 resets a second, and the loop below made 58 a second at load 144.
 @(test)
 h3_reset_without_stop_sending_cancels_only_its_request :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -1795,7 +1605,6 @@ h3_reset_without_stop_sending_cancels_only_its_request :: proc(t: ^testing.T) {
 	sync.atomic_store(&server.releases, 0)
 	scratch: [256]u8
 
-	// Step both ends until done says so, or two seconds pass.
 	settle :: proc(c: ^Client, server: ^Abuse_Server, done: proc(c: ^Client, server: ^Abuse_Server, id: u64) -> bool, id: u64) -> bool {
 		start := time.now()
 		for time.since(start) < 2 * time.Second {
@@ -1829,7 +1638,6 @@ h3_reset_without_stop_sending_cancels_only_its_request :: proc(t: ^testing.T) {
 	testing.expect_value(t, sync.atomic_load(&server.calls), 0)
 	testing.expect_value(t, sync.atomic_load(&server.releases), 0)
 
-	// The next request on the connection is served.
 	answered :: proc(c: ^Client, server: ^Abuse_Server, id: u64) -> bool {
 		scratch: [256]u8
 		_, fin, _ := quic.read(&c.transport, id, scratch[:])
@@ -1841,8 +1649,6 @@ h3_reset_without_stop_sending_cancels_only_its_request :: proc(t: ^testing.T) {
 	_, reset := quic.receive_reset_error(&c.transport, 8)
 	testing.expect(t, !reset, "the next request was reset")
 
-	// Each reset spends the glitch budget: past its burst the connection
-	// closes.
 	next: u64 = 12
 	start := time.now()
 	for time.since(start) < 20 * time.Second && abuse_held(&server.listener) > 0 {
@@ -1869,11 +1675,6 @@ h3_reset_without_stop_sending_cancels_only_its_request :: proc(t: ^testing.T) {
 	testing.expect_value(t, sync.atomic_load(&server.releases), 1)
 }
 
-// A unidirectional stream of an unknown or reserved type is not read to its
-// end: the server aborts reading it with STOP_SENDING H3_STREAM_CREATION_ERROR
-// (RFC 9114 section 6.2) and gives its slot back without waiting for the
-// peer's FIN, so open-ended grease streams cannot hold the slot table. What
-// still arrives on it is dropped and the connection goes on.
 @(test)
 h3_unknown_unidirectional_stream_is_stopped_and_freed :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -1898,8 +1699,6 @@ h3_unknown_unidirectional_stream_is_stopped_and_freed :: proc(t: ^testing.T) {
 	defer pool_close(pool)
 	c := abuse_connect(t, server, pool, port, roots)
 
-	// The client's control and QPACK streams are 2, 6 and 10: 14 is next. Its
-	// type 0x21 is reserved (0x1f * 0 + 0x21); no FIN follows.
 	grease := u64(14)
 	n, e := quic.write(&c.transport, grease, []u8{0x21, 'g', 'r', 'e', 'a', 's', 'e'}, false)
 	testing.expect(t, n == 7 && e == .None)
@@ -1927,7 +1726,6 @@ h3_unknown_unidirectional_stream_is_stopped_and_freed :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, freed, "the unknown stream kept its slot")
 
-	// The connection serves the next request.
 	answered := false
 	testing.expect(t, abuse_get(c, 4, "/"))
 	scratch: [256]u8
@@ -1943,10 +1741,6 @@ h3_unknown_unidirectional_stream_is_stopped_and_freed :: proc(t: ^testing.T) {
 	testing.expect(t, alive, "the connection ended")
 }
 
-// A request refused before it was read whole (here a HEADERS frame larger
-// than the stream buffer: 431) gets its response and then STOP_SENDING
-// H3_NO_ERROR, so the client stops uploading what the server will not read
-// (RFC 9114 section 4.1). The response itself is complete: FIN, no reset.
 @(test)
 h3_refused_request_is_answered_then_stopped :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -1972,7 +1766,6 @@ h3_refused_request_is_answered_then_stopped :: proc(t: ^testing.T) {
 	c := abuse_connect(t, server, pool, port, roots)
 	sync.atomic_store(&server.calls, 0)
 
-	// HEADERS announcing 100000 octets (varint 0x800186a0), a few sent.
 	head := [?]u8{0x01, 0x80, 0x01, 0x86, 0xa0, 0x00, 0x00, 0xd1}
 	n, e := quic.write(&c.transport, 4, head[:], false)
 	testing.expect(t, n == len(head) && e == .None)
@@ -2003,10 +1796,6 @@ h3_refused_request_is_answered_then_stopped :: proc(t: ^testing.T) {
 	testing.expect(t, alive, "the connection ended")
 }
 
-// A client may have 100 requests open at once on one connection by default
-// (RFC 9114 section 6.1: "at least 100 request streams SHOULD be permitted at
-// a time"): each takes a slot and reaches its handler, none is refused, and
-// the transport refuses the client a stream past the advertised limit.
 @(test)
 h3_hundred_concurrent_requests_reach_their_handlers :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -2033,8 +1822,6 @@ h3_hundred_concurrent_requests_reach_their_handlers :: proc(t: ^testing.T) {
 	c := abuse_connect(t, server, pool, port, roots)
 	sync.atomic_store(&server.calls, 0)
 
-	// The setup request took stream 0; once it closed the server raised the
-	// limit by one (MAX_STREAMS), so 100 more fit at once, 4 through 400.
 	start := time.now()
 	for time.since(start) < 2 * time.Second && c.transport.peer_bidi_streams < u64(REQUEST_STREAMS) + 1 {
 		abuse_drive(c, false)
@@ -2062,13 +1849,6 @@ h3_hundred_concurrent_requests_reach_their_handlers :: proc(t: ^testing.T) {
 	testing.expect(t, quic.stream_admission(&c.transport, u64(4 + 4 * REQUEST_STREAMS)) != .None, "a stream past the limit was admitted")
 }
 
-
-// RFC 9000 section 10.2.1: a connection in the closing state answers the
-// peer's packets with its CONNECTION_CLOSE. The listener keeps a connection it
-// closed in its slot until quic.drain_complete: when the first close is lost,
-// the client's next packet brings it again, so the client learns the code at
-// once instead of waiting out its idle timeout. The slot is freed once the
-// closing period (three probe timeouts) ends.
 @(test)
 h3_closed_connection_resends_its_close_until_drained :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -2101,12 +1881,10 @@ h3_closed_connection_resends_its_close_until_drained :: proc(t: ^testing.T) {
 	if !testing.expect(t, peer != nil) {
 		return
 	}
-	// A closing period of about 1.6 s, long enough to watch on loopback.
 	peer.transport.model.smoothed_rtt = 500 * quic.MICROS
 	peer.transport.model.rttvar = 0
 	die(peer, "test close")
 
-	// The close is lost: what reaches the client's socket now is dropped unread.
 	buf: [4096]u8
 	lost := false
 	for deadline := time.tick_add(time.tick_now(), 100 * time.Millisecond); time.tick_diff(time.tick_now(), deadline) > 0; {
@@ -2117,7 +1895,6 @@ h3_closed_connection_resends_its_close_until_drained :: proc(t: ^testing.T) {
 	_, _, closed := quic.peer_close(&c.transport)
 	testing.expect(t, !closed)
 
-	// The client's next packet is answered with the close.
 	abuse_drive(c, true)
 	for deadline := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT); !closed && time.tick_diff(time.tick_now(), deadline) > 0; {
 		listener_step(&server.listener)
@@ -2133,7 +1910,6 @@ h3_closed_connection_resends_its_close_until_drained :: proc(t: ^testing.T) {
 	testing.expect(t, still, "the closing connection left its slot early")
 	testing.expect_value(t, listener_occupied(&server.listener), 0)
 
-	// The closing period ends and the slot is freed.
 	for deadline := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT); still && time.tick_diff(time.tick_now(), deadline) > 0; {
 		listener_step(&server.listener)
 		still = false
@@ -2144,8 +1920,6 @@ h3_closed_connection_resends_its_close_until_drained :: proc(t: ^testing.T) {
 	testing.expect(t, !still, "the closing connection was never freed")
 }
 
-// The response account of the request on stream id, and whether its
-// response has waited on the peer yet.
 abuse_response_rate :: proc(s: ^Server, id: u64) -> (charged: time.Duration, started: bool) {
 	for c in s.peers {
 		p := live_of(c)
@@ -2163,14 +1937,6 @@ abuse_response_rate :: proc(s: ^Server, id: u64) -> (charged: time.Duration, sta
 	return
 }
 
-// Handler time is the server's, never the client's (A4): a response held
-// back by a client that does not read is charged the time the connection
-// waits on that client, not the time another request's handler runs on the
-// listener's thread. /big fills the client's stream window and waits; then
-// /slow-handler's handler takes ABUSE_SLOW_HANDLER on each of its
-// ABUSE_SLOW_CALLS calls, one a pass. Before, each pass charged /big the
-// handler's run since its last tick, up to a tick, so it was charged about
-// all of the handler time; now it is charged only the passes' gaps.
 @(test)
 h3_response_rate_does_not_charge_another_requests_handler :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -2197,7 +1963,6 @@ h3_response_rate_does_not_charge_another_requests_handler :: proc(t: ^testing.T)
 	c := abuse_connect(t, server, pool, port, roots)
 
 	testing.expect(t, abuse_get(c, 4, "/big"))
-	// A hang guard: the window fills in a few steps.
 	for until := time.tick_now(); time.tick_since(until) < 30 * time.Second; {
 		abuse_drive(c, false)
 		listener_step(&server.listener)
@@ -2222,12 +1987,6 @@ h3_response_rate_does_not_charge_another_requests_handler :: proc(t: ^testing.T)
 	testing.expectf(t, charged < server.slow_ran / 2, "/big was charged %v of the %v the other handler ran", charged, server.slow_ran)
 }
 
-// Refusing a client that proved its address (at a full table, or the
-// handshake cap) allocates nothing: CONNECTION_REFUSED goes out in an Initial
-// sealed with the keys of the client's Destination Connection ID, from a
-// buffer on the stack. Before, each refusal built and freed a connection's
-// whole state (about 870 KB), with no limit on how often. The refusals a
-// listener sends are rate limited too.
 @(test)
 h3_refusal_allocates_nothing :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -2249,8 +2008,6 @@ h3_refusal_allocates_nothing :: proc(t: ^testing.T) {
 	destination := []u8{0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08}
 	source := []u8{1, 2, 3, 4, 5, 6, 7, 8}
 	initial := auth_test_initial(t, .Client, destination, source, destination)
-	// Every refusal is made within one turn, whose clock does not move, so
-	// the budget does not refill between them.
 	tick, wall := quic.turn_begin()
 	defer quic.turn_end(tick, wall)
 	tracker: mem.Tracking_Allocator
@@ -2263,8 +2020,6 @@ h3_refusal_allocates_nothing :: proc(t: ^testing.T) {
 	testing.expectf(t, tracker.total_allocation_count == 0, "a refusal allocated %d times, %d octets", tracker.total_allocation_count, tracker.total_memory_allocated)
 	testing.expect_value(t, server.ln.refusals_sent, u64(1))
 
-	// The client opens it with the keys of the ID it chose, and reads
-	// CONNECTION_REFUSED (0x02).
 	batch_test_ready(client)
 	reply: [256]u8
 	n, _, re := net.recv_udp(client, reply[:])
@@ -2284,9 +2039,6 @@ h3_refusal_allocates_nothing :: proc(t: ^testing.T) {
 	testing.expect(t, parsed_ok && parsed.close && !parsed.close_application)
 	testing.expect_value(t, parsed.close_error, u64(0x02))
 
-	// Past the listener's burst, a refusal is counted and not sent. Each
-	// address has a budget of its own besides, so the burst is spent by one
-	// refusal each from as many addresses.
 	for i in 0 ..< quic.LISTENER_REFUSAL_BURST {
 		other := net.Endpoint{net.IP4_Address{127, 0, 1, u8(i + 1)}, client_endpoint.port}
 		server_refuse(server, initial[:], other, {}, {})

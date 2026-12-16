@@ -2,21 +2,11 @@ package http
 
 import "core:net"
 
-// The pseudo-header syntax that HTTP/2 and HTTP/3 requests share (RFC 9113
-// section 8.3.1, RFC 9114 section 4.3.1): the :scheme, :path and :authority
-// grammar of RFC 3986 and the comparison of :authority with Host. Syntax only,
-// but for the port: an empty one or port 0 names no service and is refused, as
-// HTTP/1's Host and url_parse refuse it. Scheme selection, DNS, the port's
-// upper bound and origin trust are the host's policy.
-
-// The parts of a URI authority, borrowed from the parsed string. host keeps
-// the brackets of an IP literal (ip6).
 Field_Authority :: struct {
 	host, port, userinfo: string,
 	explicit_port, ip6:   bool,
 }
 
-// RFC 3986 scheme: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
 field_scheme_valid :: proc(s: string) -> bool {
 	if len(s) == 0 || !is_alpha(s[0]) {
 		return false
@@ -33,9 +23,6 @@ field_scheme_valid :: proc(s: string) -> bool {
 	return true
 }
 
-// True when s is made of unreserved characters, sub-delims and complete
-// percent escapes, plus ':' '@' '/' '?' for a path (path_and_query) or ':' for
-// userinfo. A fragment, space or control byte never passes.
 field_uri_piece_valid :: proc(s: string, path_and_query: bool, userinfo := false) -> bool {
 	i := 0
 
@@ -76,13 +63,6 @@ field_uri_piece_valid :: proc(s: string, path_and_query: bool, userinfo := false
 	return true
 }
 
-// Parses s as an RFC 3986 authority. require_port demands a non-empty port (a
-// CONNECT target), allow_userinfo admits "userinfo@" (never for http or
-// https), allow_empty_host admits an empty host (a scheme without a
-// mandatory authority). The port is digits only. A colon with no port after it
-// ("a:", "[::1]:") and port 0 in any number of digits ("a:0", "a:00") are
-// refused: they name no service, and HTTP/1 answers both 400. So is a port
-// above 65535, leading zeros or not: no TCP or UDP port has that number.
 field_authority_parse :: proc(
 	s: string,
 	require_port, allow_userinfo, allow_empty_host: bool,
@@ -200,9 +180,6 @@ field_authority_parse :: proc(
 	return authority, true
 }
 
-// True when a and b name the same host and port under scheme: hosts compare
-// case-insensitively after decoding escaped unreserved bytes, IPv6 literals
-// by address, and an absent port is the scheme's default (80, 443).
 field_authority_equal :: proc(a, b: Field_Authority, scheme: string) -> bool {
 	ha, hb := a.host, b.host
 
@@ -247,8 +224,6 @@ field_lower :: proc(c: u8) -> u8 {
 	return c + 32 if c >= 'A' && c <= 'Z' else c
 }
 
-// IPvFuture: "v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" ), a URI
-// literal independent of local IP support.
 field_ip_future :: proc(h: string) -> bool {
 	if len(h) < 4 || field_lower(h[0]) != 'v' {
 		return false

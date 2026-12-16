@@ -53,7 +53,6 @@ published_vectors :: proc(t: ^testing.T) {
 	testing.expect_value(t, quic.initial_window(2000), 14720)
 	testing.expect_value(t, quic.initial_window(10000), 20000)
 	testing.expect_value(t, quic.minimum_window(1200), 2400)
-	// 333 ms and four times its half: the RFC's 999 ms, exact in microseconds.
 	testing.expect_value(t, quic.initial_handshake_pto(), 999 * quic.MICROS)
 	period, duration, persistent := quic.persistent_congestion_example()
 	testing.expect(t, period == 7 && duration == 6 && persistent)
@@ -216,16 +215,12 @@ slow_start_app_limited_and_flow_limited :: proc(t: ^testing.T) {
 	testing.expect(t, err == .None && !flow.m.flow_limited && flow.m.retained == 4)
 }
 
-// A sender whose buffer is empty after each packet (more_data false) still uses
-// its window once half of it is in flight, and slow start grows it on the
-// ACKs; below half it is application-limited.
 @(test)
 slow_start_counts_half_the_window_in_flight_as_used :: proc(t: ^testing.T) {
 	h: Hold
 	boot(t, &h, .Client, 1, 2)
 	defer quic.recovery_destroy(&h.m)
 	dst: [1200]u8
-	// The initial window is 12000 bytes: five 1200-byte packets are half.
 	for i in 0 ..< 5 {
 		_, err := quic.recovery_emit(&h.m, 0, dst[:], {space = .Initial, ping = true, more_data = false, bytes = 1200})
 		testing.expect_value(t, err, .None)
@@ -289,9 +284,6 @@ ecn_and_loss_reduce_once :: proc(t: ^testing.T) {
 
 @(test)
 ecn_counts_reported_with_an_ack_only_largest_reduce :: proc(t: ^testing.T) {
-	// The peer received an ACK-only packet last and reports it as its largest.
-	// The model does not keep that packet, only records it; the CE count
-	// still reduces the window.
 	h: Hold
 	boot(t, &h, .Client, 1, 2)
 	defer quic.recovery_destroy(&h.m)
@@ -309,8 +301,6 @@ ecn_counts_reported_with_an_ack_only_largest_reduce :: proc(t: ^testing.T) {
 
 @(test)
 ecn_counts_on_ack_only_packets_alone_reduce :: proc(t: ^testing.T) {
-	// Nothing is in flight when the peer reports a CE mark on an ACK-only
-	// packet: the ACK newly acknowledges no packet the model keeps.
 	h: Hold
 	boot(t, &h, .Client, 1, 2)
 	defer quic.recovery_destroy(&h.m)
@@ -330,9 +320,6 @@ ecn_counts_on_ack_only_packets_alone_reduce :: proc(t: ^testing.T) {
 
 @(test)
 ecn_counts_on_an_ack_only_largest_long_sent_start_a_new_event :: proc(t: ^testing.T) {
-	// A download in recovery: the client sends many ACK-only packets per
-	// round trip, and the peer's ACK reports one sent a while ago, after the
-	// recovery period began. Its CE mark starts a new event.
 	h: Hold
 	boot(t, &h, .Client, 1, 2)
 	defer quic.recovery_destroy(&h.m)
@@ -358,9 +345,6 @@ ecn_counts_on_an_ack_only_largest_long_sent_start_a_new_event :: proc(t: ^testin
 
 @(test)
 ecn_counts_on_an_ack_only_largest_past_an_older_packet_start_a_new_event :: proc(t: ^testing.T) {
-	// Packet 0 is outstanding in a gap, sent before recovery began at 50.
-	// ACK-only packet 2 went out after; the CE mark the peer reports on it
-	// starts a new event, though six more ACK-only packets followed it.
 	h: Hold
 	boot(t, &h, .Client, 1, 2)
 	defer quic.recovery_destroy(&h.m)
@@ -428,9 +412,6 @@ ecn_counts_on_a_packet_of_the_previous_path_epoch_start_no_event :: proc(t: ^tes
 
 @(test)
 persistent_congestion_scaled_replay :: proc(t: ^testing.T) {
-	// RFC 9002 §7.6.3 uses fractional example units where period 7 > duration 6.
-	// This replay scales those units by 10 and seeds a sample at tick 0, because
-	// tick 0 is a real send time and packets at or before the first sample are excluded.
 	h: Hold
 	boot(t, &h, .Client, 1, 2)
 	defer quic.recovery_destroy(&h.m)
@@ -456,8 +437,6 @@ persistent_congestion_scaled_replay :: proc(t: ^testing.T) {
 	ln: int
 	ln, err = quic.recovery_acknowledge(&h.m, 122, .Application, 9, 9, 0, false, 0, nil)
 	testing.expect(t, err == .None && ln == 7)
-	// Persistent congestion collapses the window to 2*1200 and ends recovery.
-	// The newly acked 1200 bytes are then applied in slow start, so the window is 3600.
 	testing.expect_value(t, h.m.ssthresh, i64(6600))
 	testing.expect_value(t, h.m.congestion_window, 3600)
 	testing.expect_value(t, h.m.bytes_in_flight, 0)
@@ -481,7 +460,6 @@ time_threshold_loss_timer :: proc(t: ^testing.T) {
 	testing.expect(t, timer.armed && timer.kind == .Loss && timer.at == 11250 && active(&h.m, .Initial, 0))
 	lost_n, kind, te := quic.recovery_on_timeout(&h.m, 11250, nil)
 	testing.expect(t, te == .None && kind == .Loss && lost_n == 1 && h.m.pto_count == 0)
-	// The earlier ACK grew the window to 13200. Loss then halves that window.
 	testing.expect(t, !active(&h.m, .Initial, 0) && h.m.in_recovery && h.m.congestion_window == 6600)
 }
 
@@ -727,7 +705,6 @@ allocation_failure_and_capacity :: proc(t: ^testing.T) {
 	testing.expect(t, recv.m.live_streams == 0 && recv.m.retained == 0 && recv.m.allocation_failures == 0)
 	pn1, e1 := quic.recovery_emit(&sender.m, 1, dst[:], {space = .Application, stream = true, stream_id = 0, stream_len = 3, more_data = true})
 	testing.expect_value(t, e1, .None)
-	// The failed admission consumed PN 0. A later packet at the same offset is a hole.
 	testing.expect_value(t, quic.recovery_receive(&recv.m, 2, 1, dst[:pn1]), .Protocol)
 	testing.expect_value(t, recv.m.live_streams, 0)
 }
@@ -766,8 +743,6 @@ nil_allocator_exchange :: proc(t: ^testing.T) {
 		n, err := quic.recovery_emit(&client.m, 0, dst[:], {space = .Application, ping = true, more_data = true})
 		assert(err == .None)
 		assert(quic.recovery_receive(&server.m, 1, 3, dst[:n]) == .None)
-		// The first datagram selects the path and clears validation. This loop
-		// is the retention stress test; anti-amplification has its own test.
 		server.m.address_validated = true
 		lo, hi, ok := quic.recovery_pending_ack(&server.m, .Application)
 		assert(ok)
@@ -847,8 +822,6 @@ sim_hosts_the_model :: proc(t: ^testing.T) {
 
 @(test)
 ecn_counts_on_a_packet_sent_as_recovery_began_fold_in :: proc(t: ^testing.T) {
-	// RFC 9002 Appendix B.6: a packet sent at the instant the recovery period
-	// began is sent during it, whatever its number.
 	h: Hold
 	boot(t, &h, .Client, 1, 2)
 	defer quic.recovery_destroy(&h.m)

@@ -34,8 +34,6 @@ whole_chunk_backpressure_and_delayed_release :: proc(t: ^testing.T) {
 	testing.expect_value(t, queue_submit(&queue, &other), .Backpressure)
 	testing.expect(t, valid(&other) && raw_data(other.data) == original)
 	testing.expect_value(t, queue.retained_bytes, 16)
-	// Sending or losing packets does not release retransmission backing. Only
-	// the consumer's later ACK/discard policy explicitly releases the front.
 	for _ in 0..<8 {
 		data, ok := queue_front(&queue)
 		testing.expect(t, ok && string(data) == "body")
@@ -76,7 +74,7 @@ zero_byte_chunks_still_consume_slots_and_cancel_once :: proc(t: ^testing.T) {
 	testing.expect(t, !valid(&empty) && empty.data == nil)
 	testing.expect_value(t, queue.count, 2)
 	testing.expect_value(t, queue.retained_bytes, 0)
-	queue_clear(&queue) // cancellation/reset without closing admission
+	queue_clear(&queue)
 	queue_clear(&queue)
 	testing.expect(t, a.returned == 1 && b.returned == 1 && c.returned == 0)
 	testing.expect_value(t, queue_submit(&queue, &third), .Accepted)
@@ -126,8 +124,6 @@ negative_slice_lengths_cannot_be_valid_or_consume_queue_credit :: proc(t: ^testi
 		testing.expect(t, raw_data(source.data) == raw_data(before.data) && len(source.data) == len(before.data))
 		testing.expect(t, raw_data(source.storage) == raw_data(before.storage) && len(source.storage) == len(before.storage))
 		testing.expect(t, queue.count == 0 && queue.retained_bytes == 0 && slot.returned == 0)
-		// The custom release callback observes the real stack buffer address and
-		// does not free based on the deliberately malformed length, even on red.
 		queue_destroy(&queue)
 		destroy(&source)
 	}
@@ -151,7 +147,6 @@ take_front_moves_the_owner_and_return_front_puts_it_back :: proc(t: ^testing.T) 
 	testing.expect_value(t, queue.retained_bytes, 16)
 	data, ok := queue_front(&queue)
 	testing.expect(t, ok && string(data) == "next")
-	// An occupied destination is refused, the queue unchanged.
 	testing.expect(t, !queue_take_front(&queue, &taken))
 	testing.expect_value(t, queue.count, 1)
 	testing.expect_value(t, queue_return_front(&queue, &taken), .Accepted)
@@ -159,7 +154,6 @@ take_front_moves_the_owner_and_return_front_puts_it_back :: proc(t: ^testing.T) 
 	data, ok = queue_front(&queue)
 	testing.expect(t, ok && string(data) == "body")
 	testing.expect_value(t, queue.retained_bytes, 32)
-	// A full queue has no room for another in front.
 	c := pooled(&first, "late")
 	testing.expect_value(t, queue_return_front(&queue, &c), .Backpressure)
 	testing.expect(t, valid(&c))

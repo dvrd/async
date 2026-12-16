@@ -2,8 +2,6 @@ package http
 
 import "core:testing"
 
-// Pseudo-headers come first, in the order :method, :scheme, :authority, :path;
-// content-length follows them, then the caller's fields.
 @(test)
 request_fields_orders_pseudo_headers_first :: proc(t: ^testing.T) {
 	scratch: [256]u8
@@ -32,7 +30,6 @@ request_fields_orders_pseudo_headers_first :: proc(t: ^testing.T) {
 	}
 }
 
-// Names are lowercased into scratch; values are the caller's.
 @(test)
 request_fields_lowercases_names :: proc(t: ^testing.T) {
 	scratch: [64]u8
@@ -48,8 +45,6 @@ request_fields_lowercases_names :: proc(t: ^testing.T) {
 	testing.expect_value(t, out[4], Header{"x-mixed-case", "Value"})
 }
 
-// Cleartext with prior knowledge: an http URL maps to :scheme http, and an
-// uppercase scheme is lowercased.
 @(test)
 request_fields_allows_the_http_scheme :: proc(t: ^testing.T) {
 	scratch: [64]u8
@@ -61,7 +56,6 @@ request_fields_allows_the_http_scheme :: proc(t: ^testing.T) {
 	}
 }
 
-// An empty target is "/", a bare query gets its slash.
 @(test)
 request_fields_normalizes_the_path :: proc(t: ^testing.T) {
 	scratch: [64]u8
@@ -74,8 +68,6 @@ request_fields_normalizes_the_path :: proc(t: ^testing.T) {
 	testing.expect_value(t, out[3], Header{":path", "/?q=1"})
 }
 
-// The connection-specific fields are refused in any case, host and
-// content-length are dropped.
 @(test)
 request_fields_refuses_forbidden_names :: proc(t: ^testing.T) {
 	scratch: [128]u8
@@ -101,7 +93,6 @@ request_fields_refuses_forbidden_names :: proc(t: ^testing.T) {
 	testing.expect_value(t, out[4], Header{"accept", "x"})
 }
 
-// te is allowed with the single value trailers (RFC 9113 section 8.2.2).
 @(test)
 request_fields_allows_te_trailers :: proc(t: ^testing.T) {
 	scratch: [64]u8
@@ -120,8 +111,6 @@ request_fields_allows_te_trailers :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, HTTP_Error.Reserved_Header)
 }
 
-// content-length: emitted when positive, 0 for a method that allows a body,
-// never for GET or HEAD, which refuse a positive length.
 @(test)
 request_fields_content_length_rules :: proc(t: ^testing.T) {
 	scratch: [64]u8
@@ -141,7 +130,6 @@ request_fields_content_length_rules :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, HTTP_Error.Invalid_Content_Length)
 }
 
-// An extended CONNECT: method CONNECT and :protocol after the pseudo-headers.
 @(test)
 request_fields_extended_connect :: proc(t: ^testing.T) {
 	scratch: [64]u8
@@ -170,7 +158,6 @@ request_fields_reports_each_error :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, HTTP_Error.Invalid_Header)
 	_, error = request_fields({method = .GET, url = "https://h/", headers = {{"x", "a\r\nb"}}}, scratch[:], out[:])
 	testing.expect_value(t, error, HTTP_Error.Invalid_Header)
-	// Trimming leaves the other control bytes refused.
 	_, error = request_fields({method = .GET, url = "https://h/", headers = {{"x", " a\x00 "}}}, scratch[:], out[:])
 	testing.expect_value(t, error, HTTP_Error.Invalid_Header)
 	_, error = request_fields({method = .GET, url = "https://h/", headers = {{"x", "a b"}, {"y", ""}}}, scratch[:], out[:])
@@ -181,10 +168,6 @@ request_fields_reports_each_error :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, HTTP_Error.Destination_Undersized)
 }
 
-// HTTP/2 and HTTP/3 field values carry no leading or trailing SP or HTAB
-// (RFC 9113 section 8.2.1, RFC 9114 section 4.2): they are not part of the
-// value (RFC 9110 section 5.5), so request_fields sends the value without
-// them, a subslice of the caller's.
 @(test)
 request_fields_trims_padded_values :: proc(t: ^testing.T) {
 	scratch: [128]u8
@@ -205,14 +188,11 @@ request_fields_trims_padded_values :: proc(t: ^testing.T) {
 		testing.expect_value(t, out[count - 1].name, "x-padded")
 		testing.expectf(t, out[count - 1].value == item.sent, "%q sent as %q", item.value, out[count - 1].value)
 	}
-	// te stays allowed with a padded trailers value, and goes out trimmed.
 	count, error := request_fields({method = .GET, url = "https://h/", headers = {{"TE", " trailers\t"}}}, scratch[:], out[:])
 	testing.expect_value(t, error, nil)
 	testing.expect_value(t, out[count - 1].value, "trailers")
 }
 
-// An IPv6 literal keeps its brackets in :authority (RFC 3986 section
-// 3.2.2), with or without a port.
 @(test)
 request_fields_keeps_an_ipv6_authority_bracketed :: proc(t: ^testing.T) {
 	scratch: [64]u8

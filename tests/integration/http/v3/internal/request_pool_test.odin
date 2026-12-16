@@ -1,11 +1,5 @@
 package http3
 
-// A listener's request pool (Live_Config.request_pool, plan 148): its
-// requests allocate nothing once warm, and a request that finds the pool
-// empty is refused unprocessed while the connection goes on. One worker
-// steps the listener for the whole test (a pool is taken from on one
-// thread); the test's thread drives the client's transport by hand.
-
 import "base:sanitizer"
 import "base:runtime"
 import "core:mem"
@@ -18,9 +12,6 @@ import "shared:async/budget"
 import "shared:async/quic"
 import "shared:async/tls"
 
-// A fixed request pool of count blocks of the default configuration's
-// stride, and a page pool of as many slot pages, over heap storage of their
-// own.
 Pool_Test_Blocks :: struct {
 	pool:    budget.Block_Pool,
 	pages:   budget.Block_Pool,
@@ -44,7 +35,6 @@ pool_test_blocks :: proc(count: int) -> ^Pool_Test_Blocks {
 pool_test_blocks_free :: proc(blocks: ^Pool_Test_Blocks) {
 	budget.block_pool_destroy(&blocks.pool)
 	budget.block_pool_destroy(&blocks.pages)
-	// The pools poisoned the blocks given back; the memory outlives them.
 	sanitizer.address_unpoison(blocks.region)
 	sanitizer.address_unpoison(blocks.regions)
 	_ = mem.free_bytes(blocks.region, runtime.heap_allocator())
@@ -52,8 +42,6 @@ pool_test_blocks_free :: proc(blocks: ^Pool_Test_Blocks) {
 	free(blocks, runtime.heap_allocator())
 }
 
-// The server of a pool test: its listener on the default configuration with
-// the abuse handlers and the request pool blocks, listening.
 pool_test_listen :: proc(t: ^testing.T, server: ^Abuse_Server, store: ^tls.Certificate, blocks: ^Pool_Test_Blocks) -> int {
 	server.listener.config = listener_config_default()
 	server.listener.config.endpoint = {net.IP4_Loopback, 0}
@@ -69,10 +57,6 @@ pool_test_listen :: proc(t: ^testing.T, server: ^Abuse_Server, store: ^tls.Certi
 	return port
 }
 
-// Keeps window GET requests in flight on c, the next written as one is
-// answered whole, until count are answered or wait is out; ids go on from
-// next. Once warm are answered, counter (when set) counts, the window still
-// full. The requests answered.
 pool_test_window :: proc(
 	c: ^Client,
 	next: ^u64,
@@ -126,8 +110,6 @@ pool_test_window :: proc(
 	return answered
 }
 
-// Counts the allocations made through it while active, and keeps the first
-// sites, for a failure to name them.
 Pool_Test_Counter :: struct {
 	backing: mem.Allocator,
 	mutex:   sync.Mutex,
@@ -158,10 +140,6 @@ pool_test_counter_proc :: proc(
 	return counter.backing.procedure(counter.backing.data, mode, size, alignment, old_memory, old_size, location)
 }
 
-// Requests served back to back with as many in flight as the connection
-// allows (REQUEST_STREAMS) take their storage from the pool and give it
-// back: once the connection is warm (its slot pages taken for every stream
-// it may hold, from the page pool), the listener allocates nothing for them.
 @(test)
 h3_requests_allocate_nothing_once_warm :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -197,7 +175,6 @@ h3_requests_allocate_nothing_once_warm :: proc(t: ^testing.T) {
 	assert(c != nil)
 	assert(net.set_blocking(c.socket, false) == nil)
 
-	// Counted from the 300th answer on, the window full throughout.
 	next := u64(4)
 	served := pool_test_window(c, &next, REQUEST_STREAMS, 1000, 30 * time.Second, 300, counter)
 	sync.lock(&counter.mutex)
@@ -216,10 +193,6 @@ h3_requests_allocate_nothing_once_warm :: proc(t: ^testing.T) {
 	testing.expect(t, budget.block_pool_out(&blocks.pool) <= REQUEST_STREAMS, "a block for each request in flight at most")
 }
 
-// A request that finds the pool empty is refused unprocessed: reset with
-// H3_REQUEST_REJECTED (plan 148, 4.4), without its handler, while the
-// requests that hold the pool's blocks and the connection go on. Once a
-// block is back, the next request is served.
 @(test)
 h3_request_refused_when_the_pool_is_empty :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -248,7 +221,6 @@ h3_request_refused_when_the_pool_is_empty :: proc(t: ^testing.T) {
 	assert(net.set_blocking(c.socket, false) == nil)
 	sync.atomic_store(&server.calls, 0)
 
-	// Three requests hold the three blocks; the next two find none.
 	held := [3]u64{4, 8, 12}
 	refused := [2]u64{16, 20}
 	for id in held do testing.expect(t, abuse_get(c, id, "/hold"))
@@ -276,8 +248,6 @@ h3_request_refused_when_the_pool_is_empty :: proc(t: ^testing.T) {
 		testing.expectf(t, !reset, "the held request %d was reset", id)
 	}
 
-	// A held request is cancelled: once its block is back, it serves the
-	// next request.
 	stopped := quic.stop_sending_with_error(&c.transport, held[0], u64(Error_Code.H3_Request_Cancelled))
 	testing.expect_value(t, stopped, quic.Connection_Error.None)
 	until = time.tick_add(time.tick_now(), 5 * time.Second)
@@ -292,7 +262,6 @@ h3_request_refused_when_the_pool_is_empty :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.transport.phase, quic.Connection_Phase.Established)
 }
 
-// Drives c until done(server) holds, or 5 s pass.
 pool_test_until :: proc(c: ^Client, done: proc(s: ^Abuse_Server) -> bool, server: ^Abuse_Server) {
 	until := time.tick_add(time.tick_now(), 5 * time.Second)
 	for !done(server) && time.tick_diff(time.tick_now(), until) > 0 {

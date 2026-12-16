@@ -6,10 +6,6 @@ import "core:mem"
 import "core:testing"
 import rt "base:runtime"
 
-// Reference-only fixture generation uses installed Go vendor HPACK via a
-// temporary go -overlay test; no installed source is changed or copied here.
-// Source/command/version manifests: http293/evidence/hpack-primitives/.
-// Published RFC7541 vectors are also independently checked by exact bytes.
 @(rodata)
 HPACK_TEST_INTEGERS := [?]struct {
 	prefix: u8,
@@ -430,9 +426,6 @@ HPACK_TEST_HUFFMAN := [?]struct {
 
 HPACK_TEST_SHORT_DIGEST :: "2858e976bbe22a64b22426c00e487aeba4ac31cdef746c528ed82308869fd155"
 
-// Hex fixture conversion is allocation-free; expected numerical values come
-// from RFC7541 or an independent installed Go HPACK implementation, not a
-// round-trip through the implementation under test.
 hpack_test_hex :: proc(dst: []u8, text: string) -> []u8 {
 	assert(len(text) % 2 == 0 && len(dst) >= len(text) / 2)
 
@@ -490,7 +483,6 @@ hpack_test_integer_vectors :: proc(t: ^testing.T) {
 		}
 	}
 
-	// RFC7541 AppendixC.1; also independently checked against Go fixtures.
 	n, e := integer_encoded_size(1337, 5)
 	testing.expect(t, n == 3 && e == nil)
 	wire := [3]u8{0x1f, 0x9a, 0x0a}
@@ -532,11 +524,9 @@ hpack_test_integer_errors :: proc(t: ^testing.T) {
 	incomplete := [1]u8{0x7f}
 	v, c, e = integer_decode(incomplete[:], 7, max(u64), 1)
 	hpack_test_clean_error(t, v, c, e, .Limit_Exceeded)
-	// Overflow rather than modulo reduction at the final63-bit group.
 	overflow := [11]u8{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2}
 	v, c, e = integer_decode(overflow[:], 8, max(u64))
 	hpack_test_clean_error(t, v, c, e, .Integer_Overflow)
-	// Redundant zero groups are legal within the finite octet cap.
 	overlong: [12]u8
 	overlong[0] = 0xff
 
@@ -564,8 +554,6 @@ hpack_test_huffman_vectors :: proc(t: ^testing.T) {
 		testing.expect(t, de == nil && written == len(source) && bytes.equal(decoded[:written], source))
 	}
 
-	// Every table symbol is a leaf of its exact normative bit path. Encoder
-	// takes octets only: EOS256 is verified as data, then rejected in decoding.
 	for code, symbol in HUFFMAN_CODES {
 		node := i16(0)
 
@@ -583,8 +571,6 @@ hpack_test_huffman_vectors :: proc(t: ^testing.T) {
 	testing.expect_value(t, e, .Invalid_Huffman)
 }
 
-// Exhaust every one-/two-octet input against independently computed Go
-// classification+decoded bytes. Digest framing is width,wire,status,u16len,plain.
 hpack_test_huffman_short_oracle :: proc(t: ^testing.T) {
 	hash: sha2.Context_256
 	sha2.init_256(&hash)
@@ -673,13 +659,12 @@ hpack_test_huffman_errors :: proc(t: ^testing.T) {
 	testing.expect(t, n == 0 && e == nil)
 	n, e = huffman_decode(nil, nil, 0)
 	testing.expect(t, n == 0 && e == nil)
-	// Both directions reject exact and partial aliases without touching inputs.
 	for offset in 0 ..< 2 {
 		storage: [8]u8
 		storage[1] = 'a'
 		before := storage
 		n, e = huffman_encode(storage[offset:], storage[1:2], 1)
-		if offset == 0 { 	// one-byte output at0 is disjoint, valid
+		if offset == 0 {
 			testing.expect_value(t, e, nil)
 		} else {
 			testing.expect(t, e == .Overlapping_Buffers && n == 0 && storage == before)
@@ -695,7 +680,6 @@ hpack_test_huffman_errors :: proc(t: ^testing.T) {
 	before := storage
 	n, e = huffman_decode(storage[:], storage[:1], 1)
 	testing.expect(t, n == 0 && e == .Overlapping_Buffers && storage == before)
-	// Expanded output overlaps the source only at its second byte.
 	double := [8]u8{0, 0, 0x18, 0xff, 0, 0, 0, 0}
 	before_double := double
 	n, e = huffman_decode(double[1:], double[2:4], 2)
@@ -723,7 +707,6 @@ hpack_test_strings :: proc(t: ^testing.T) {
 				testing.expect(t, v == "" && n == 0 && ce == .Need_Input && out == old)
 			}
 
-			// Subsequent input is not consumed or changed.
 			wire[size], wire[size + 1] = 0xfa, 0xce
 			old_wire := wire
 			v, n, tail := string_decode(out[:], wire[:size + 2])
@@ -731,7 +714,6 @@ hpack_test_strings :: proc(t: ^testing.T) {
 		}
 	}
 
-	// RFC7541 C.4.1 authority string, with H flag/encoded length.
 	wire: [64]u8
 	encoded := hpack_test_hex(wire[:], "8cf1e3c2e5f23a6ba0ab90f4ff")
 	out: [64]u8
@@ -751,7 +733,6 @@ hpack_test_string_errors :: proc(t: ^testing.T) {
 
 	wire := [8]u8{1, 'a', 0xfa, 0xce, 0, 0, 0, 0}
 	old_wire := wire
-	// Output aliases prefix, value, or trailing unconsumed input: reject all.
 	for offset in 0 ..< 4 {
 		v, n, e := string_decode(wire[offset:], wire[:4])
 		testing.expect(t, v == "" && n == 0 && e == .Overlapping_Buffers && wire == old_wire)
@@ -851,12 +832,9 @@ hpack_primitives_conformance :: proc(t: ^testing.T) {
 	hpack_test_huffman_errors(t)
 	hpack_test_strings(t)
 	hpack_test_string_errors(t)
-	// Fixture backing is explicit outside the tested ambient allocator.
 	hpack_test_hard_caps(t, saved.allocator)
 }
 
-// Bit-at-a-time reference decoder: the original trie walk, kept as the oracle
-// for the byte-table decoder. It shares only the generated HUFFMAN_NODES trie.
 huffman_reference :: proc(src: []u8, limit: u32, out: []u8) -> (count: int, kind: HPACK_Error) {
 	node := i16(0)
 	decoded := 0
@@ -967,7 +945,6 @@ huffman_decoder_matches_bitwise_reference_exhaustive_short :: proc(t: ^testing.T
 		}
 	}
 
-	// Three octets: every first octet against a dense sample of the rest.
 	for a in 0 ..< 256 {
 		for b := 0; b < 256; b += 1 {
 			for c := 0; c < 256; c += 7 {
@@ -1003,17 +980,14 @@ huffman_decoder_matches_bitwise_reference_random_and_adversarial :: proc(t: ^tes
 
 		switch mode {
 		case 0:
-			// Uniform random octets.
 			for i in 0 ..< length {
 				src[i] = u8(next(&state))
 			}
 		case 1:
-			// Mostly ones: padding, EOS prefixes and long codes.
 			for i in 0 ..< length {
 				src[i] = 0xff if next(&state) % 8 != 0 else u8(next(&state))
 			}
 		case 2:
-			// Valid encodings of random strings, then mutated.
 			count := int(next(&state) % 30)
 
 			for i in 0 ..< count {
@@ -1033,7 +1007,6 @@ huffman_decoder_matches_bitwise_reference_random_and_adversarial :: proc(t: ^tes
 				length -= 1
 			}
 		case 3:
-			// Valid prefix followed by arbitrary padding bits.
 			count := int(next(&state) % 20)
 
 			for i in 0 ..< count {
@@ -1050,7 +1023,6 @@ huffman_decoder_matches_bitwise_reference_random_and_adversarial :: proc(t: ^tes
 				length += 1
 			}
 		case:
-			// Runs of one repeated octet.
 			octet := u8(next(&state))
 
 			for i in 0 ..< length {
@@ -1148,20 +1120,17 @@ block_test_updates :: proc(t: ^testing.T) {
 	}
 
 	output: [128]u8
-	// RFC7541 4.2 smallest then final, not only final. Zero clears all.
 	n, error := encoder_encode(&e, output[:], nil, false)
 	testing.expect_value(t, error, nil)
 	testing.expect(t, bytes.equal(output[:n], []u8{0x20, 0x3f, 0xe1, 0x01}))
 	testing.expect_value(t, block_test_decode(&d, &s, output[:n], 1).status, .Ready)
 	testing.expect_value(t, section_reset(&s), nil)
-	// Growth alone does not require a peer to increase its chosen current max.
 	testing.expect_value(t, decoder_set_allowed(&d, 4096), nil)
 	testing.expect_value(t, block_test_decode(&d, &s, []u8{0x82}).status, .Ready)
 	testing.expect_value(t, section_reset(&s), nil)
 	testing.expect_value(t, decoder_set_allowed(&d, 0), nil)
 	testing.expect_value(t, block_test_decode(&d, &s, nil).error, .Invalid_Table_Update)
 	testing.expect_value(t, decoder_begin(&d, &s), .Poisoned)
-	// Explicit zero cannot masquerade as RFC initial4096.
 	limits := DEFAULT_LIMITS
 	limits.table_bytes = 0
 	other: Decoder
@@ -1199,7 +1168,6 @@ block_test_malformed :: proc(t: ^testing.T) {
 		section_destroy(&s)
 	}
 
-	// Ordered minimum cannot disappear when final allowance grows again.
 	for wire in ([]([]u8){[]u8{0x3f, 0xe1, 1}, []u8{0x82}, nil}) {
 		d: Decoder
 		s: Field_Section
@@ -1241,9 +1209,6 @@ block_test_malformed :: proc(t: ^testing.T) {
 		result := block_test_decode(&d, &s, wire)
 
 		if mode <= 2 {
-			// A section over its field count, its decoded size or its string
-			// limit is decoded and dropped: no representation reached the
-			// table, so the decoder stays usable (RFC 9113 section 10.5.1).
 			testing.expect_value(t, result.status, Block_Status.Ready)
 			testing.expect(t, result.oversized)
 			fields, ready := section_fields(&s)
@@ -1252,7 +1217,6 @@ block_test_malformed :: proc(t: ^testing.T) {
 			testing.expect_value(t, decoder_begin(&d, &s), nil)
 			decoder_abort(&d)
 		} else {
-			// The wire buffer and the integer width stay fatal.
 			testing.expect_value(t, result.error, .Limit_Exceeded)
 		}
 
@@ -1281,7 +1245,6 @@ block_test_transaction :: proc(t: ^testing.T) {
 	n, success := encoder_encode(&e, output[:], fields, false)
 	testing.expect_value(t, success, nil)
 	testing.expect(t, bytes.equal(output[:n], []u8{0x40, 1, 'x', 3, 'o', 'n', 'e'}))
-	// Failed call must not insert, but a successful call must insert.
 	n, success = encoder_encode(&e, output[:], fields, false)
 	testing.expect_value(t, success, nil)
 	testing.expect(t, bytes.equal(output[:n], []u8{0xbe}))
@@ -1289,7 +1252,6 @@ block_test_transaction :: proc(t: ^testing.T) {
 	n, success = encoder_encode(&e, output[:], fields, false)
 	testing.expect_value(t, success, nil)
 	testing.expect(t, bytes.equal(output[:n], []u8{0x1f, 0x2f, 3, 'o', 'n', 'e'}))
-	// Source octets cannot be overwritten by successful output.
 	alias: [8]u8
 	alias[0] = 'x'
 	alias[1] = 'v'
@@ -1297,7 +1259,6 @@ block_test_transaction :: proc(t: ^testing.T) {
 	_, error = encoder_encode(&e, alias[:], []Field{{name = string(alias[:1]), value = "v"}}, false)
 	testing.expect_value(t, error, .Overlapping_Buffers)
 	testing.expect_value(t, alias, snapshot)
-	// Pending table updates survive local output admission failure.
 	testing.expect_value(t, encoder_set_allowed(&e, 0), nil)
 	before = output
 	_, error = encoder_encode(&e, output[:0], nil, false)
@@ -1306,10 +1267,8 @@ block_test_transaction :: proc(t: ^testing.T) {
 	n, success = encoder_encode(&e, output[:], nil, false)
 	testing.expect_value(t, success, nil)
 	testing.expect(t, bytes.equal(output[:n], []u8{0x20}))
-	// Descriptor storage is immutable input too, including with empty strings.
 	_, error = encoder_encode(&e, mem.byte_slice(raw_data(fields), len(fields) * size_of(Field)), fields, false)
 	testing.expect_value(t, error, .Overlapping_Buffers)
-	// Raw binary duplicates and methods are untouched by compression.
 	n, success = encoder_encode(
 		&e,
 		output[:],
@@ -1339,7 +1298,6 @@ block_test_ownership :: proc(t: ^testing.T) {
 	bv, bok := section_fields(&b)
 	testing.expect(t, bok)
 	block_test_fields(t, bv, []Field{{name = "y", value = "new"}})
-	// Busy owners cannot be reset/destroyed while borrowed by a decoder.
 	_ = section_reset(&a)
 	_ = decoder_init(&d, DEFAULT_LIMITS, 4096, rt.heap_allocator())
 	_ = decoder_begin(&d, &a)
@@ -1354,9 +1312,6 @@ block_test_ownership :: proc(t: ^testing.T) {
 }
 
 block_test_allocations :: proc(t: ^testing.T) {
-	// Every allocation point of all three independent owner constructors. The
-	// encoder and the decoder allocate their stage or wire only: their tables
-	// start empty (table_grow).
 	for constructor in 0 ..< 3 {
 		points := 1 if constructor < 2 else 2
 
@@ -1499,8 +1454,6 @@ block_test_grant_allocator :: proc(
 }
 
 block_test_grants :: proc(t: ^testing.T) {
-	// Four malformed grants at every allocation point, plus misalignment at
-	// every typed metadata allocation; exact raw Free size is checked by fixture.
 	for constructor in 0 ..< 3 {
 		points := 1 if constructor < 2 else 2
 
@@ -1604,8 +1557,6 @@ block_test_reuse_and_maximum :: proc(t: ^testing.T) {
 	testing.expect_value(t, track.current_memory_allocated, physical)
 	mem.dynamic_arena_destroy(&arena)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
-	// True maximum decoded cost, including+32. Reserve1MiB output/decoded backing;
-	// only one field and zero dynamic reserve are needed for this wire boundary.
 	limits = {
 		table_bytes         = 0,
 		encoded_block_bytes = MAX_ENCODED_BLOCK_BYTES,
@@ -1636,7 +1587,6 @@ block_test_reuse_and_maximum :: proc(t: ^testing.T) {
 	section_destroy(&s)
 	delete(value, backing)
 	delete(wire, backing)
-	// All concrete zero limits really permit only an empty block/section.
 	limits = {
 		integer_octets = 11,
 	}
@@ -1730,9 +1680,6 @@ block_test_reentrant_disposal :: proc(t: ^testing.T) {
 	}
 }
 
-// A discarded block still applies every representation to the table, so a
-// 2-octet literal naming a large table entry must not copy that entry without
-// bound: the block fails once its copies exceed the per-block budget.
 @(test)
 hpack_discard_mode_copy_is_bounded :: proc(t: ^testing.T) {
 	d: Decoder
@@ -1742,7 +1689,6 @@ hpack_discard_mode_copy_is_bounded :: proc(t: ^testing.T) {
 	testing.expect_value(t, section_init(&s, DEFAULT_LIMITS, rt.heap_allocator()), nil)
 	defer section_destroy(&s)
 
-	// One entry of 4000 + 0 + 32 octets whose name is 4000 octets.
 	first := make([dynamic]u8, 0, 4005)
 	defer delete(first)
 	append(&first, 0x40, 0x7f, 0xa1, 0x1e)
@@ -1753,8 +1699,6 @@ hpack_discard_mode_copy_is_bounded :: proc(t: ^testing.T) {
 	testing.expect_value(t, block_test_decode(&d, &s, first[:]).status, .Ready)
 	testing.expect_value(t, section_reset(&s), nil)
 
-	// 129 indexed fields overflow the section (discard mode), then each
-	// literal with incremental indexing names entry 62, the 4000-octet name.
 	second := make([dynamic]u8, 0, 129 + 2 * 20_000)
 	defer delete(second)
 	for _ in 0 ..< 129 {
@@ -1769,19 +1713,11 @@ hpack_discard_mode_copy_is_bounded :: proc(t: ^testing.T) {
 	testing.expect_value(t, result.error, .Limit_Exceeded)
 }
 
-// A literal that outgrows the section after its name and value were copied is
-// applied again in discard mode: what the first try charged is given back, so
-// the representation costs its copies once and a copy budget that covers them
-// once lets the entry reach the table.
 @(test)
 hpack_discard_retry_charges_once :: proc(t: ^testing.T) {
 	limits := DEFAULT_LIMITS
-	// Name 10 + value 34 + 32 overhead outgrows 64 decoded field octets but
-	// fits an 80-octet table, which a string of the whole 64-octet scratch
-	// would not: the block is decoded again in discard mode.
 	limits.decoded_field_bytes = 64
 	limits.table_bytes = 80
-	// Two copies of the 44 octets (into the scratch, then into the table).
 	limits.copied_bytes = 88
 	d: Decoder
 	s: Field_Section
@@ -1805,17 +1741,10 @@ hpack_discard_retry_charges_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, d._table._count, 1)
 	testing.expect_value(t, section_reset(&s), nil)
 
-	// The compression context survived: the next block names the entry.
 	second := block_test_decode(&d, &s, []u8{0x82})
 	testing.expect_value(t, second.status, Block_Status.Ready)
 }
 
-// A table larger than the section storage does not turn every oversized
-// section into a lost compression context: a block of small fields past the
-// field count is decoded and dropped, whatever the table's size. Only a
-// literal with incremental indexing whose string the scratch cannot hold
-// while the table could still take the entry is fatal; one the table could
-// not take either empties the table (RFC 7541 section 4.4) and is dropped.
 @(test)
 hpack_discard_mode_with_a_table_larger_than_the_section :: proc(t: ^testing.T) {
 	limits := DEFAULT_LIMITS
@@ -1836,7 +1765,6 @@ hpack_discard_mode_with_a_table_larger_than_the_section :: proc(t: ^testing.T) {
 	fields, ready := section_fields(&s)
 	testing.expect(t, ready && len(fields) == 0)
 	testing.expect_value(t, section_reset(&s), nil)
-	// The compression context survived.
 	second := block_test_decode(&d, &s, []u8{0x82})
 	testing.expect_value(t, second.status, Block_Status.Ready)
 	fields, ready = section_fields(&s)
@@ -1845,7 +1773,6 @@ hpack_discard_mode_with_a_table_larger_than_the_section :: proc(t: ^testing.T) {
 	decoder_destroy(&d)
 	section_destroy(&s)
 
-	// Name 10 + value 100: the value outgrows a 64-octet scratch even alone.
 	literal := make([dynamic]u8, 0, 128)
 	defer delete(literal)
 	append(&literal, 0x40, 0x0a)
@@ -1864,11 +1791,9 @@ hpack_discard_mode_with_a_table_larger_than_the_section :: proc(t: ^testing.T) {
 		outcome := block_test_decode(&d, &s, literal[:])
 
 		if table == 200 {
-			// 142 octets fit a 200-octet table: the entry cannot be built.
 			testing.expect_value(t, outcome.status, Block_Status.Failed)
 			testing.expect_value(t, outcome.error, .Limit_Exceeded)
 		} else {
-			// Larger than an 80-octet table: emptied, the block is dropped.
 			testing.expect_value(t, outcome.status, Block_Status.Ready)
 			testing.expect(t, outcome.oversized)
 			testing.expect_value(t, d._table._count, 0)
@@ -1881,10 +1806,6 @@ hpack_discard_mode_with_a_table_larger_than_the_section :: proc(t: ^testing.T) {
 	}
 }
 
-// Fixed seed, bounded rounds: valid blocks from the encoder, then flipped,
-// inserted and truncated copies, and raw noise, decoded against small limits.
-// The decoder must return an error or a section within its limits, and never
-// consume more than it was given.
 FUZZ_ROUNDS :: 100_000
 
 fuzz_next :: proc(state: ^u64) -> u64 {
@@ -2016,8 +1937,6 @@ Block_Vector :: struct {
 	huffman: bool,
 }
 
-// Generated only from committed primary RFC7541 AppendixC fixture. The fixture
-// digest below binds these executable literals to tests/testdata/hpack/rfc7541.json.
 RFC_BLOCK_VECTORS :: [?]Block_Vector {
 	{
 		section = "C.2.1",
@@ -2704,8 +2623,6 @@ hpack_rfc7541_vectors :: proc(t: ^testing.T) {
 	defer decoder_destroy(&decoder); defer encoder_destroy(&encoder)
 
 	for vector, i in RFC_BLOCK_VECTORS {
-		// Each C.2 example is independent. C.3/C.4/C.5/C.6 each form one
-		// three-block compression context, with the RFC's256 response table.
 		if i <= 4 || (i - 4) % 3 == 0 {
 			decoder_destroy(&decoder)
 			encoder_destroy(&encoder)
@@ -2725,8 +2642,6 @@ hpack_rfc7541_vectors :: proc(t: ^testing.T) {
 		context.temp_allocator = mem.panic_allocator()
 		testing.expect_value(t, section_reset(&section), nil)
 		testing.expect_value(t, decoder_begin(&decoder, &section), nil)
-		// Every input byte arrives separately. Copy budget1 prevents processing
-		// that same call; subsequent token-budget1 calls must yield and progress.
 		for byte, j in vector.wire {
 			input := [1]u8{byte}
 			result := decoder_feed(&decoder, input[:], j == len(vector.wire) - 1, 1)
@@ -2803,8 +2718,6 @@ hpack_encoder_find_with_dynamic_entries :: proc(t: ^testing.T) {
 	}
 }
 
-// Encoder and decoder tables stay identical through wrapping inserts, size
-// updates and failed encodes, and every block decodes to its source fields.
 @(test)
 hpack_block_ring_roundtrip_random :: proc(t: ^testing.T) {
 	pool: [1024]u8
@@ -2851,7 +2764,6 @@ hpack_block_ring_roundtrip_random :: proc(t: ^testing.T) {
 					never_indexed = ring_random(&random, 16) == 0,
 				}
 
-				// Repeats of the previous block become indexed representations.
 				if ring_random(&random, 3) == 0 {
 					field = previous[ring_random(&random, len(previous))]
 				}
@@ -2875,7 +2787,6 @@ hpack_block_ring_roundtrip_random :: proc(t: ^testing.T) {
 				indexing = .Without
 			}
 
-			// A rejected call leaves the live table untouched and the shadow stale.
 			if ring_random(&random, 6) == 0 {
 				_, error := encoder_encode(&e, nil, fields[:count], huffman, indexing)
 				testing.expect(t, error == .Destination_Undersized || count == 0 && !e._pending)
@@ -2921,11 +2832,6 @@ hpack_block_ring_roundtrip_random :: proc(t: ^testing.T) {
 	}
 }
 
-// A "cookie bomb": one table entry of about 4 KiB, then a thousand one-octet
-// references to it, which would decode to about 4 MB from a 5 KB block. The
-// section is dropped once it outgrows decoded_field_bytes, without copying
-// past the decoder's copy budget, and the table is kept, so the next block
-// still decodes against it (RFC 9113 section 10.5.1, RFC 7541 section 7.3).
 @(test)
 hpack_one_large_entry_referenced_many_times_is_dropped :: proc(t: ^testing.T) {
 	VALUE :: 4000
@@ -2940,8 +2846,6 @@ hpack_one_large_entry_referenced_many_times_is_dropped :: proc(t: ^testing.T) {
 
 	block := make([dynamic]u8, 0, 6000)
 	defer delete(block)
-	// Literal with incremental indexing, static name 32 (cookie), then the
-	// value length as a 7-bit prefix integer (RFC 7541 section 5.1).
 	append(&block, 0x40 | 32, 0x7f)
 	rest := VALUE - 127
 	for rest >= 128 {
@@ -2952,7 +2856,6 @@ hpack_one_large_entry_referenced_many_times_is_dropped :: proc(t: ^testing.T) {
 	for index in 0 ..< VALUE {
 		append(&block, 'a' + u8(index % 26))
 	}
-	// Index 62 is the newest dynamic entry: the cookie just inserted.
 	for _ in 0 ..< 1000 {
 		append(&block, 0x80 | 62)
 	}
@@ -2980,9 +2883,6 @@ hpack_one_large_entry_referenced_many_times_is_dropped :: proc(t: ^testing.T) {
 	}
 }
 
-// A block whose encoding fills the stage's bound to the octet encodes: the
-// stage grows to the bound even when a string's estimate (its length plus
-// eleven) is past it, and the write decides.
 @(test)
 encoder_block_that_fills_its_bound_exactly_encodes :: proc(t: ^testing.T) {
 	value := make([]u8, 1000)
@@ -3013,7 +2913,6 @@ encoder_block_that_fills_its_bound_exactly_encodes :: proc(t: ^testing.T) {
 	n, error := encoder_encode(&e, output[:], fields, false, .Without)
 	testing.expect_value(t, error, nil)
 	testing.expect_value(t, n, exact)
-	// One octet less is past the bound.
 	limits.encoded_block_bytes = u32(exact - 1)
 	short: Encoder
 	testing.expect_value(t, encoder_init(&short, limits, 4096, rt.heap_allocator()), nil)
@@ -3022,8 +2921,6 @@ encoder_block_that_fills_its_bound_exactly_encodes :: proc(t: ^testing.T) {
 	testing.expect_value(t, refused, Error(HPACK_Error.Limit_Exceeded))
 }
 
-// A block that spans fragments past the initial wire grows it; a refused
-// growth fails the block with the allocator's error, not a wire error.
 @(test)
 decoder_wire_growth_refused_is_an_allocation_failure :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
@@ -3052,8 +2949,6 @@ decoder_wire_growth_refused_is_an_allocation_failure :: proc(t: ^testing.T) {
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
 
-// A field the decoder must index grows its empty table; a refused growth
-// fails the block with the allocator's error, and the decoder is poisoned.
 @(test)
 decoder_table_growth_refused_is_an_allocation_failure :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
@@ -3071,7 +2966,6 @@ decoder_table_growth_refused_is_an_allocation_failure :: proc(t: ^testing.T) {
 	testing.expect_value(t, decoder_init(&d, DEFAULT_LIMITS, 4096, allocator), nil)
 	testing.expect_value(t, section_init(&s, DEFAULT_LIMITS, rt.heap_allocator()), nil)
 	defer section_destroy(&s)
-	// Literal with incremental indexing, new name "x-a", value "b".
 	block := []u8{0x40, 3, 'x', '-', 'a', 1, 'b'}
 	state.fail_at = state.allocations + 1
 	result := block_test_decode(&d, &s, block)
@@ -3082,10 +2976,6 @@ decoder_table_growth_refused_is_an_allocation_failure :: proc(t: ^testing.T) {
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
 
-// content-length goes out as h2o sends it: a literal without indexing on the
-// static name (index 28), the same in every block, and the dynamic table
-// never takes it, so no later block searches for it; :status 200 is the static
-// entry. A never-indexed content-length stays never indexed.
 @(test)
 hpack_encoder_sends_content_length_without_indexing :: proc(t: ^testing.T) {
 	e: Encoder
@@ -3122,13 +3012,6 @@ hpack_encoder_sends_content_length_without_indexing :: proc(t: ^testing.T) {
 	}
 }
 
-// Every decoded field carries its name's token (field_token): an indexed
-// field and a literal with an indexed name take it from the table, a literal
-// name is looked up once, and the entry it makes keeps the token, so a later
-// block that indexes those entries looks nothing up. Here the first block
-// looks up its two literal names ("content-length" sent as a string, and a
-// name no static entry has); the second, which indexes every entry the first
-// made, looks up none.
 @(test)
 hpack_decoded_fields_carry_their_tokens :: proc(t: ^testing.T) {
 	d: Decoder
@@ -3138,10 +3021,10 @@ hpack_decoded_fields_carry_their_tokens :: proc(t: ^testing.T) {
 	testing.expect_value(t, section_init(&s, DEFAULT_LIMITS, rt.heap_allocator()), nil)
 	defer section_destroy(&s)
 	first := [?]u8{
-		0x82, // :method GET
-		0x41, 3, 'a', '.', 'b', // :authority, indexed name, incremental
+		0x82,
+		0x41, 3, 'a', '.', 'b',
 		0x40, 14, 'c', 'o', 'n', 't', 'e', 'n', 't', '-', 'l', 'e', 'n', 'g', 't', 'h', 1, '2',
-		0x40, 3, 'x', '-', 'y', 1, 'z', // a literal name no static entry has
+		0x40, 3, 'x', '-', 'y', 1, 'z',
 	}
 	testing.expect_value(t, block_test_decode(&d, &s, first[:]).status, Block_Status.Ready)
 	tokens, ok := section_tokens(&s)
@@ -3154,7 +3037,6 @@ hpack_decoded_fields_carry_their_tokens :: proc(t: ^testing.T) {
 	testing.expect_value(t, d._lookups, u64(2))
 	testing.expect_value(t, section_reset(&s), nil)
 
-	// The dynamic table, newest first: x-y (62), content-length (63), :authority (64).
 	second := []u8{0xbe, 0xbf, 0xc0}
 	testing.expect_value(t, block_test_decode(&d, &s, second).status, Block_Status.Ready)
 	tokens, ok = section_tokens(&s)
@@ -3166,8 +3048,6 @@ hpack_decoded_fields_carry_their_tokens :: proc(t: ^testing.T) {
 	testing.expect_value(t, d._lookups, u64(2))
 }
 
-// field_token is the static table's first index with the name, whatever the
-// value, and FIELD_TOKEN_NONE for any other name, an upper-case one included.
 @(test)
 hpack_field_token_names_the_first_static_entry :: proc(t: ^testing.T) {
 	for entry, i in HPACK_STATIC_TABLE {
@@ -3180,10 +3060,6 @@ hpack_field_token_names_the_first_static_entry :: proc(t: ^testing.T) {
 	testing.expect_value(t, field_token(""), FIELD_TOKEN_NONE)
 }
 
-// The cost of a block whose fields the tables already hold: a static field
-// is borrowed from the static table and copies nothing, and a dynamic one is
-// copied once, from the table into the section. Before, every indexed field
-// was copied into the section, so the section's storage held every octet.
 @(test)
 hpack_indexed_fields_copy_each_octet_at_most_once :: proc(t: ^testing.T) {
 	d: Decoder
@@ -3192,8 +3068,6 @@ hpack_indexed_fields_copy_each_octet_at_most_once :: proc(t: ^testing.T) {
 	defer decoder_destroy(&d)
 	testing.expect_value(t, section_init(&s, DEFAULT_LIMITS, rt.heap_allocator()), nil)
 	defer section_destroy(&s)
-	// :authority (static name, borrowed) with a literal value, then a
-	// literal name and value; both are entered into the dynamic table.
 	first := [?]u8{0x41, 3, 'a', '.', 'b', 0x40, 3, 'x', '-', 'y', 1, 'z'}
 	testing.expect_value(t, block_test_decode(&d, &s, first[:]).status, Block_Status.Ready)
 	testing.expect_value(t, s._used, len("a.b") + len("x-yz"))
@@ -3202,7 +3076,6 @@ hpack_indexed_fields_copy_each_octet_at_most_once :: proc(t: ^testing.T) {
 	testing.expect(t, raw_data(fields[0].name) == raw_data(HPACK_STATIC_TABLE[0].name))
 	testing.expect_value(t, section_reset(&s), nil)
 
-	// :method GET, :path /, then x-y (62) and :authority (63).
 	second := []u8{0x82, 0x84, 0xbe, 0xbf}
 	copied := d._copied
 	testing.expect_value(t, block_test_decode(&d, &s, second).status, Block_Status.Ready)
@@ -3214,16 +3087,12 @@ hpack_indexed_fields_copy_each_octet_at_most_once :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, raw_data(fields[0].name) == raw_data(HPACK_STATIC_TABLE[1].name))
 	testing.expect(t, raw_data(fields[1].value) == raw_data(HPACK_STATIC_TABLE[3].value))
-	// Only the dynamic entries were copied, and only once.
 	testing.expect_value(t, s._used, len("x-yz") + len(":authoritya.b"))
 	testing.expect_value(t, s._size, len(":methodGET:path/") + s._used)
 	testing.expect_value(t, d._copied, u64(s._used))
 	testing.expect(t, copied != d._copied)
 }
 
-// The decoder checks each literal name and value once, as it reads it, and
-// the facts go with a dynamic entry to every field that indexes it later:
-// a section is well formed until one of its fields is not.
 @(test)
 hpack_section_well_formed_follows_its_fields :: proc(t: ^testing.T) {
 	d: Decoder
@@ -3238,22 +3107,14 @@ hpack_section_well_formed_follows_its_fields :: proc(t: ^testing.T) {
 	}
 	cases := []Case {
 		{{0x82, 0x84}, true},
-		// x-y: z, entered as 62.
 		{{0x40, 3, 'x', '-', 'y', 1, 'z'}, true},
-		// An upper-case name, without indexing.
 		{{0x00, 3, 'X', '-', 'y', 1, 'z'}, false},
-		// A value that ends with a blank, entered as 62 (x-y moves to 63).
 		{{0x40, 3, 'x', '-', 'b', 2, 'z', ' '}, false},
-		// A control octet in a value of a static name.
 		{{0x0f, 0x0b, 1, 0x01}, false},
-		// ":" alone, and a pseudo-header with an empty rest.
 		{{0x00, 1, ':', 1, 'z'}, false},
 		{{0x00, 0, 1, 'z'}, false},
-		// Indexing x-y (63) carries its facts: well formed.
 		{{0x82, 0xbf}, true},
-		// Indexing x-b (62) carries its facts: not.
 		{{0x82, 0xbe}, false},
-		// A literal that takes the name of x-b's entry and a good value.
 		{{0x00 | 0x0f, 0x2f, 1, 'v'}, true},
 	}
 	for c, n in cases {
@@ -3265,9 +3126,6 @@ hpack_section_well_formed_follows_its_fields :: proc(t: ^testing.T) {
 	testing.expect(t, !section_well_formed(&s), "a section that is not ready vouches for nothing")
 }
 
-// A Huffman string is decoded and checked in one pass. One the scratch cannot
-// hold is still checked past the scratch's end, up to Limits.string_bytes: an
-// invalid one fails the block rather than being skipped as too long.
 @(test)
 hpack_unheld_huffman_string_is_checked :: proc(t: ^testing.T) {
 	limits := DEFAULT_LIMITS
@@ -3278,14 +3136,11 @@ hpack_unheld_huffman_string_is_checked :: proc(t: ^testing.T) {
 	defer decoder_destroy(&d)
 	testing.expect_value(t, section_init(&s, limits, rt.heap_allocator()), nil)
 	defer section_destroy(&s)
-	// Sixteen 'a' (00011 each, 80 bits), then 0x00: a '0' (00000) and three
-	// zero bits of padding, which must be ones (RFC 7541 section 5.2).
 	bad := [?]u8{0x00, 1, 'v', 0x80 | 11, 0x18, 0xc6, 0x31, 0x8c, 0x63, 0x18, 0xc6, 0x31, 0x8c, 0x63, 0x00}
 	result := block_test_decode(&d, &s, bad[:])
 	testing.expect_value(t, result.status, Block_Status.Failed)
 	testing.expect_value(t, result.error, HPACK_Error.Invalid_Huffman)
 
-	// The same string with its padding right is merely too long: dropped.
 	good_d: Decoder
 	testing.expect_value(t, decoder_init(&good_d, limits, 4096, rt.heap_allocator()), nil)
 	defer decoder_destroy(&good_d)
@@ -3297,10 +3152,6 @@ hpack_unheld_huffman_string_is_checked :: proc(t: ^testing.T) {
 	testing.expect(t, result.oversized, "too long for the section")
 }
 
-// A block that comes whole in one feed is read in place, not copied into the
-// wire, and charged the same work. When the work runs out first, what is not
-// read yet is copied into the wire before the feed returns: the caller's
-// input is never kept, so overwriting it changes nothing.
 @(test)
 hpack_whole_block_is_read_in_place :: proc(t: ^testing.T) {
 	d: Decoder
@@ -3317,11 +3168,9 @@ hpack_whole_block_is_read_in_place :: proc(t: ^testing.T) {
 	testing.expect_value(t, whole.consumed, len(block))
 	testing.expect_value(t, whole.work_used, u32(len(block) + 4))
 	testing.expect(t, d._input == nil, "the input is not kept")
-	// Nothing of the block reached the wire.
 	testing.expect(t, mem.check_zero(d._wire[:len(block)]), "the block was copied")
 	testing.expect_value(t, section_reset(&s), nil)
 
-	// Work for the input and two representations: the rest is kept.
 	again := [?]u8{0x82, 0x87, 0x84, 0xbe}
 	testing.expect_value(t, decoder_begin(&d, &s), nil)
 	first := decoder_feed(&d, again[:], true, u32(len(again) + 2))

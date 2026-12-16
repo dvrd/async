@@ -1,17 +1,5 @@
 package http3
 
-// The HTTP/3 client tells the server about a connection error it finds in
-// the server's input (RFC 9114 section 8): it closes the QUIC connection with
-// the error's code, as the server's live_die tells a client, and does not
-// leave the server to find the connection gone at its idle timeout. The
-// server is this package's listener; its request handler, on the listener's
-// thread, appends a frame to the connection's control stream that the
-// listener itself never writes.
-//
-// data_on_control, second_settings: a DATA frame, or a second SETTINGS frame,
-// on the control stream is H3_FRAME_UNEXPECTED (RFC 9114 sections 7.2.1 and
-// 7.2.4).
-
 import "core:net"
 import "core:sync"
 import "core:testing"
@@ -28,7 +16,6 @@ Control_Fault :: enum {
 Control_Fault_Server :: struct {
 	using goaway:     Goaway_Server,
 	control_fault:    Control_Fault,
-	// The CONNECTION_CLOSE the server took from the client.
 	peer_code:        u64,
 	peer_application: bool,
 	peer_closed:      bool,
@@ -53,7 +40,6 @@ control_fault_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Serve
 		}
 	}
 
-	// Never answered: the client ends the connection first.
 	return .Pending
 }
 
@@ -125,7 +111,6 @@ h3_client_closes_the_connection_on_a_control_stream_error :: proc(t: ^testing.T)
 			want,
 		)
 
-		// The server reads the close well before any idle timeout.
 		for deadline := time.tick_now(); !sync.atomic_load(&s.peer_closed) && time.tick_since(deadline) < 2 * time.Second; {
 			time.sleep(5 * time.Millisecond)
 		}

@@ -1,6 +1,3 @@
-// Caller-serialized ECN accounting shared by QUIC packet owners. Packet owners
-// provide exact newly acknowledged marks before retiring their sent history.
-
 package quic
 
 import "core:net"
@@ -56,8 +53,6 @@ ecn_sent :: proc(s: ^ECN_Sender, space: int, codepoint: net.ECN_Codepoint) {
 	ecn_receive(&s.spaces[space].sent, codepoint, true)
 }
 
-// Call once per authenticated, nonduplicate QUIC packet, including each packet
-// in a coalesced datagram. Unknown/missing ancillary metadata is not Not-ECT.
 ecn_receive :: proc(counts: ^ECN_Counts, codepoint: net.ECN_Codepoint, valid: bool) {
 	if counts == nil || !valid {
 		return
@@ -88,7 +83,7 @@ ecn_validate :: proc(
 	}
 
 	sp := &s.spaces[space]
-	// RFC9000 13.4.2.1: reordered ACK frames MUST NOT fail ECN validation.
+
 	if sp.has_largest && largest <= sp.largest {
 		return {}
 	}
@@ -130,16 +125,12 @@ ecn_validate :: proc(
 	return { accepted = true, congestion = dc > 0 }
 }
 
-// Per-space cumulative feedback survives migration. A new path must prove ECN
-// again; owners exclude prior-path ACKs from this path's validation input.
 ecn_reset_path :: proc(s: ^ECN_Sender) {
 	if s.state != .Disabled {
 		s.state = .Testing
 	}
 }
 
-// Caller arms a three-PTO probe deadline on a fresh path. Lack of validation
-// falls back to unmarked traffic rather than abandoning the connection.
 ecn_timeout :: proc(s: ^ECN_Sender) {
 	if s.state == .Testing {
 		s.state = .Failed

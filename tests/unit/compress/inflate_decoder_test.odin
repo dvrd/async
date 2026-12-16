@@ -28,7 +28,6 @@ raw_stored_fixed_dynamic_and_precise_trailer_boundary :: proc(t: ^testing.T) {
 			testing.expect(t, finished && at == len(wire) && produced == len(payload))
 		}
 	}
-	// DEFLATE must leave the following gzip trailer bytes unread.
 	d: Inflate_Decoder
 	_ = inflate_decoder_init(&d, u64(len(small_gzip)), u64(len(small)))
 	output: [128]u8
@@ -36,10 +35,6 @@ raw_stored_fixed_dynamic_and_precise_trailer_boundary :: proc(t: ^testing.T) {
 	testing.expect(t, r.err == .None && r.status == .Done)
 	testing.expect_value(t, r.consumed, len(small_gzip)-18)
 }
-
-// The step decoder against streams from `core:compress/deflate`, with every
-// buffer boundary moved around. Input, output and work budget change on each
-// step, so the fast loop is entered and left at arbitrary points of a stream.
 
 GUARD :: 64
 
@@ -50,7 +45,6 @@ random :: proc(state: ^u64) -> u64 {
 	return state^
 }
 
-// Sizes with a long tail: mostly small, sometimes far larger than a match.
 random_size :: proc(state: ^u64, limit: int) -> int {
 	switch random(state) % 8 {
 	case 0:
@@ -66,10 +60,10 @@ random_size :: proc(state: ^u64, limit: int) -> int {
 }
 
 Corpus :: enum {
-	Words, // text-like: literals and short matches
-	Runs, // long runs: distances below eight, overlapping copies
-	Noise, // incompressible: stored blocks and literal-only blocks
-	Far, // repeats near the far edge of the window
+	Words,
+	Runs,
+	Noise,
+	Far,
 }
 
 make_corpus :: proc(kind: Corpus, size: int, seed: u64) -> []u8 {
@@ -126,9 +120,6 @@ make_corpus :: proc(kind: Corpus, size: int, seed: u64) -> []u8 {
 	return plain
 }
 
-// One decode with random step sizes. `tail` bytes follow the stream and must be
-// left unread. Returns the error, or .None once the output equals `plain` and the
-// stream ended exactly where it should.
 drive_raw :: proc(
 	t: ^testing.T,
 	wire, plain: []u8,
@@ -150,7 +141,6 @@ drive_raw :: proc(
 	for round := 0; round < 4_000_000; round += 1 {
 		in_n := min(random_size(state, 5000), len(wire) - at)
 		if declared {
-			// The final input was announced: every later step gets all of the rest.
 			in_n = len(wire) - at
 		}
 		out_n := min(random_size(state, 70_000), room)
@@ -163,7 +153,6 @@ drive_raw :: proc(
 			testing.expectf(t, false, "step out of bounds: %v for in %d out %d work %d", r, in_n, out_n, work)
 			return .Invalid_State
 		}
-		// Nothing outside the output slice is ever written.
 		for v in arena[:GUARD] {
 			if v != 0xa5 {
 				testing.expect(t, false, "wrote before the output")
@@ -232,7 +221,6 @@ step_inflate_matches_deflate_across_random_step_boundaries :: proc(t: ^testing.T
 			if !testing.expect(t, deflate.compress_raw(&wire, plain, level) == nil) {
 				return
 			}
-			// Bytes that follow the stream belong to someone else.
 			tail := 16
 			for i in 0 ..< tail {append(&wire, u8(0xf0 + i))}
 			stream := len(wire) - tail
@@ -242,7 +230,6 @@ step_inflate_matches_deflate_across_random_step_boundaries :: proc(t: ^testing.T
 					return
 				}
 			}
-			// Each ceiling is exact: enough is enough, one byte less is refused.
 			testing.expect_value(
 				t,
 				drive_raw(t, wire[:], plain, tail, &state, arena, u64(stream), u64(len(plain))),
@@ -258,7 +245,6 @@ step_inflate_matches_deflate_across_random_step_boundaries :: proc(t: ^testing.T
 				drive_raw(t, wire[:], plain, tail, &state, arena, u64(stream - 1), u64(len(plain))),
 				Decode_Error.Encoded_Limit,
 			)
-			// A stream cut anywhere is truncated, never complete and never wrong.
 			for _ in 0 ..< 12 {
 				cut := int(random(&state) % u64(stream))
 				testing.expect_value(t, drive_raw(t, wire[:cut], plain, 0, &state, arena), Decode_Error.Truncated)
@@ -288,8 +274,6 @@ step_inflate_survives_corrupt_streams_within_its_buffers :: proc(t: ^testing.T) 
 			for _ in 0 ..< 1 + int(random(&state) % 4) {
 				damaged[random(&state) % u64(len(damaged))] ~= u8(1) << (random(&state) % 8)
 			}
-			// Any outcome is acceptable except leaving its buffers or not ending;
-			// the decoded-byte ceiling bounds what a damaged stream can produce.
 			e := drive_raw(t, damaged, plain, 0, &state, arena, u64(len(damaged)), u64(4 * len(plain)), true)
 			if e != .None {
 				rejected += 1
@@ -300,13 +284,10 @@ step_inflate_survives_corrupt_streams_within_its_buffers :: proc(t: ^testing.T) 
 				)
 			}
 		}
-		// Noise is stored, so a flipped bit is usually just a different byte.
 		testing.expect(t, kind == .Noise || rejected > 0)
 	}
 }
 
-// These streams were assembled by an independent Python bitwriter and rejected
-// by Python zlib; raw-invalid-manifest.json records each rejection and hash.
 @(test)
 malformed_raw_trees_symbols_and_distances_are_bounded :: proc(t: ^testing.T) {
 	for wire in ([]([]u8){
@@ -375,7 +356,6 @@ zero_output_resumes_literal_and_history_copy_without_loss :: proc(t: ^testing.T)
 		}
 		testing.expect(t, finished && stalls > 0 && at == len(vector.wire) && produced == len(vector.plain))
 	}
-	// Zero destination capacity cannot hide a decoded-limit violation.
 	d: Gzip_Decoder
 	_ = inflate_gzip_decoder_init(&d, limits(len(small_gzip), 0))
 	r := inflate_gzip_decoder_step(&d, small_gzip, nil, true)
@@ -400,38 +380,31 @@ test_bits_put :: proc(w: ^Test_Bits, value: u32, n: uint) {
 	}
 }
 
-// A Huffman code goes out from its most significant bit.
 test_bits_code :: proc(w: ^Test_Bits, code: u32, n: uint) {
 	for i := int(n) - 1; i >= 0; i -= 1 {
 		test_bits_put(w, (code >> uint(i)) & 1, 1)
 	}
 }
 
-// One dynamic block: 'a' (code 0), end (10) and length 3 (11) for literals,
-// and a distance code with the single one-bit code 0 (distance 1), which
-// leaves the code 1 a hole. `hole` follows the length with that hole and ends
-// the input; otherwise the distance and the end code follow.
 single_distance_code_stream :: proc(hole: bool) -> [dynamic]u8 {
 	w: Test_Bits
-	test_bits_put(&w, 1, 1) // BFINAL
-	test_bits_put(&w, 2, 2) // dynamic
+	test_bits_put(&w, 1, 1)
+	test_bits_put(&w, 2, 2)
 	test_bits_put(&w, 258 - 257, 5)
 	test_bits_put(&w, 1 - 1, 5)
 	test_bits_put(&w, 18 - 4, 4)
-	// Code-length code lengths in RFC 1951 order: 18, 0, 2 and 1 take two bits.
 	for symbol in ([]int{16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1}) {
 		test_bits_put(&w, 2 if symbol == 18 || symbol == 0 || symbol == 2 || symbol == 1 else 0, 3)
 	}
-	// Code-length codes: 0 is 00, 1 is 01, 2 is 10, 18 is 11.
-	test_bits_code(&w, 3, 2); test_bits_put(&w, 97 - 11, 7) // literals 0..96 unused
-	test_bits_code(&w, 1, 2) // 'a': 1
+	test_bits_code(&w, 3, 2); test_bits_put(&w, 97 - 11, 7)
+	test_bits_code(&w, 1, 2)
 	test_bits_code(&w, 3, 2); test_bits_put(&w, 138 - 11, 7)
-	test_bits_code(&w, 3, 2); test_bits_put(&w, 20 - 11, 7) // literals 98..255 unused
-	test_bits_code(&w, 2, 2) // end: 2
-	test_bits_code(&w, 2, 2) // length 3: 2
-	test_bits_code(&w, 1, 2) // distance 1: 1
-	test_bits_code(&w, 0, 1) // 'a'
-	test_bits_code(&w, 3, 2) // length 3
+	test_bits_code(&w, 3, 2); test_bits_put(&w, 20 - 11, 7)
+	test_bits_code(&w, 2, 2)
+	test_bits_code(&w, 2, 2)
+	test_bits_code(&w, 1, 2)
+	test_bits_code(&w, 0, 1)
+	test_bits_code(&w, 3, 2)
 	if hole {
 		test_bits_code(&w, 1, 1)
 	} else {

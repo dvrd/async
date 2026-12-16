@@ -99,15 +99,11 @@ prepared_signal_group_survives_all_three_real_target_retirement_paths :: proc(t:
 				prepared_group_dispose(owner, false)
 				assert(async_runtime.destroy(runtime) == nil)
 			} else {
-				// Existing destroy invokes on_done synchronously, without ever running
-				// resume/on_cancel, in contrast to explicit no-callback ownership return.
 				assert(async_runtime.destroy(runtime) == nil)
 				assert(sync.sema_wait_with_timeout(&completed, time.Second))
 			}
 
 			free(runtime, rt.heap_allocator())
-			// Independent producer reference remains live after both real heap owners
-			// have been freed. Detachment must prevent all late target accesses.
 			for _ in 0 ..< 32 {
 				testing.expect(t, !signal_wake(producer.notice))
 			}

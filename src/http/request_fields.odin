@@ -2,36 +2,6 @@ package http
 
 import "core:strconv"
 
-// Maps request to the field section of an HTTP/2 or HTTP/3 request (RFC 9113
-// section 8.3.1, RFC 9114 section 4.3.1) without allocating. out receives the
-// fields in order:
-//
-// - :method, :scheme (the URL's scheme, lowercase; http is allowed for
-//   cleartext with prior knowledge), :authority (the URL's authority) and
-//   :path (the URL's target, "/" when empty, "/?x" for a bare "?x");
-// - :protocol when protocol is not "": an extended CONNECT (RFC 8441). The
-//   method is then CONNECT whatever request.method says, protocol must be a
-//   token, and content_length must be -1;
-// - content-length when content_length is above zero, or 0 when the method
-//   allows a body (request_body_allowed); a positive length for GET or HEAD
-//   is .Invalid_Content_Length;
-// - the caller's headers, names validated and lowercased into scratch, host
-//   and content-length dropped. A name response_header_forbidden_h2_h3
-//   refuses is .Reserved_Header, except te with the value trailers
-//   (RFC 9113 section 8.2.2). Each value is sent without the SP and HTAB at
-//   either end (header_value_trim), which would make it malformed (RFC 9113
-//   section 8.2.1, RFC 9114 section 4.2); a value with another control byte
-//   is .Invalid_Header.
-//
-// Names, the content-length digits and a rewritten path live in scratch;
-// values borrow request. request.body and request.trailers are ignored. Errors:
-// .Invalid_URL, .Invalid_Method, .Invalid_Header, .Reserved_Header,
-// .Invalid_Content_Length, .Header_Limit (out is too small) and
-// .Destination_Undersized (scratch is too small).
-//
-// Lifted from surf's h2_fields, field_name_lower and h2_name_forbidden
-// (src/http2.odin:1091-1152, 1185-1205, 1835-1850), which only allowed https
-// and refused every te.
 request_fields :: proc(
 	request: Request,
 	scratch: []u8,

@@ -2,14 +2,12 @@ package http
 
 import "core:strings"
 
-// A content coding this library encodes and decodes (RFC 9110 section 8.4.1).
 Content_Coding :: enum {
 	Identity,
 	Gzip,
 	Brotli,
 }
 
-// The coding's token for Content-Encoding: "identity", "gzip" or "br".
 content_coding_token :: proc(coding: Content_Coding) -> string {
 	switch coding {
 	case .Gzip:
@@ -22,15 +20,11 @@ content_coding_token :: proc(coding: Content_Coding) -> string {
 	return "identity"
 }
 
-// Accept-Encoding preferences as q-values in thousandths; -1 means the coding
-// is not listed. present: a field was seen. valid: false after a malformed
-// value, in which case the caller stays identity and adds no Vary.
 Accept_Encoding :: struct {
 	gzip, brotli, identity, star: int,
 	present, valid:               bool,
 }
 
-// Parses one Accept-Encoding field value. The first entry for a coding wins.
 accept_encoding_from_value :: proc(value: string) -> Accept_Encoding {
 	choice := accept_encoding_empty()
 	choice.present = true
@@ -38,8 +32,6 @@ accept_encoding_from_value :: proc(value: string) -> Accept_Encoding {
 	return choice
 }
 
-// Parses every Accept-Encoding field in headers, matching names without regard
-// to case, as one list. x-gzip counts as gzip.
 accept_encoding_from_headers :: proc(headers: []Header) -> Accept_Encoding {
 	choice := accept_encoding_empty()
 
@@ -52,10 +44,6 @@ accept_encoding_from_headers :: proc(headers: []Header) -> Accept_Encoding {
 	return choice
 }
 
-// The coding to use among offered: the highest acceptable q-value, Brotli on a
-// tie. Identity when the field is absent or malformed, or nothing offered is
-// acceptable. A coding not listed takes the wildcard's q-value; one ranked
-// below identity loses to it.
 accept_encoding_negotiate :: proc(
 	choice: Accept_Encoding,
 	offered := bit_set[Content_Coding]{ .Gzip, .Brotli },
@@ -70,9 +58,6 @@ accept_encoding_negotiate :: proc(
 	return .Identity
 }
 
-// Parses a Content-Encoding field value naming one coding: identity, gzip,
-// x-gzip or br, without regard to case or surrounding whitespace. ok is false
-// for any other coding, an empty value or a list.
 content_encoding_parse :: proc(value: string) -> (coding: Content_Coding, ok: bool) {
 	name := strings.trim(value, " \t")
 
@@ -88,12 +73,6 @@ content_encoding_parse :: proc(value: string) -> (coding: Content_Coding, ok: bo
 	return .Identity, false
 }
 
-// What a request's own fields say about a client's automatic decoding, on
-// every protocol. caller_accept: the request carries Accept-Encoding, so the
-// caller chose the codings and reads the body as sent; the client adds none
-// and decodes nothing for it, as Go's transport does. ranged: the request
-// carries Range, so the client offers no coding (a range of a coded
-// representation cannot be decoded on its own, RFC 9110 section 15.3.7).
 request_coding_fields :: proc(headers: []Header) -> (caller_accept, ranged: bool) {
 	for header in headers {
 		switch {
@@ -115,8 +94,6 @@ accept_encoding_malformed :: proc() -> Accept_Encoding {
 	return { gzip = -1, brotli = -1, identity = -1, star = -1, present = true }
 }
 
-// Effective q-value of one coding: explicit, else the wildcard, else refused.
-// An identity entry ranked above the coding makes identity the better answer.
 accept_encoding_quality :: proc(choice: Accept_Encoding, explicit: int) -> int {
 	quality := explicit
 
@@ -126,7 +103,6 @@ accept_encoding_quality :: proc(choice: Accept_Encoding, explicit: int) -> int {
 	return quality
 }
 
-// #( codings [ OWS ";" OWS "q=" qvalue ] ), with empty list elements allowed.
 accept_encoding_parse :: proc(choice: ^Accept_Encoding, value: string) -> bool {
 	index := 0
 
@@ -174,7 +150,6 @@ accept_encoding_parse :: proc(choice: ^Accept_Encoding, value: string) -> bool {
 			index = cursor
 		}
 
-		// The element ends here: whitespace or a comma comes next.
 		if index < len(value) && !is_blank(value[index]) && value[index] != ',' {
 			return false
 		}
@@ -185,7 +160,6 @@ accept_encoding_parse :: proc(choice: ^Accept_Encoding, value: string) -> bool {
 	return true
 }
 
-// qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] ), in thousandths.
 accept_encoding_qvalue :: proc(value: string) -> (q, consumed: int, ok: bool) {
 	if len(value) == 0 do return
 	index := 1

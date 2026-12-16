@@ -11,9 +11,6 @@ import "core:strings"
 import "core:testing"
 import "core:time"
 
-// Actual independently captured OpenSSL TLS1.2 server flights. Regenerate with
-// shared/.webtools-worktrees/native133/evidence/tls12-auth/generate.py and
-// write_tests.py. Numerical public data only; no fixture private key retained.
 TLS12_AUTH_TEST_VECTORS := [?]struct {
 	certificate, ske, root, client, server: string,
 	cipher:                                 u16,
@@ -144,7 +141,6 @@ tls12_auth_openssl_certificate_and_ske :: proc(t: ^testing.T) {
 			bytes.alias(view.signature, f.ske),
 		)
 		testing.expect_value(t, view.scheme, schemes[i / 2])
-		// Cryptographic signature and point checks allocate no backing.
 		old := context
 		context.allocator = mem.nil_allocator()
 		context.temp_allocator = mem.nil_allocator()
@@ -275,7 +271,6 @@ tls12_auth_rejects_trust_name_time_usage_and_small_rsa :: proc(t: ^testing.T) {
 	_, usage := tls12_verify_server_key_exchange(&f.certs, f.ske, f.client, f.server, f.cipher, groups[:], schemes[:])
 	testing.expect_value(t, usage, Error(Authentication_Error.Invalid_Certificate_Usage))
 	f.certs.chain[0].key_usage = {.Digital_Signature}
-	// A publicly valid1024-bit RSA primitive must not lower the TLS policy.
 	old_n := f.certs.chain[0].rsa_n
 	f.certs.chain[0].rsa_n = old_n[len(old_n) - 128:]
 	_, small := tls12_verify_server_key_exchange(&f.certs, f.ske, f.client, f.server, f.cipher, groups[:], schemes[:])
@@ -303,7 +298,6 @@ tls12_auth_certificate_and_ske_framing_bounds :: proc(t: ^testing.T) {
 	zero := [10]u8{11, 0, 0, 6, 0, 0, 3, 0, 0, 0}
 	_, ze := tls12_server_certificates_parse(zero[:])
 	testing.expect_value(t, ze, Error(Authentication_Error.Empty_Certificate))
-	// Exact certificate-count cap, with real parsed DER tables on every entry.
 	der := f.certs.chain[0].raw
 	for count in ([2]int{16, 17}) {
 		message := make([]u8, 7 + count * (3 + len(der)))
@@ -435,7 +429,6 @@ tls12_auth_real_heap_failure_rollback_and_chain_admission :: proc(t: ^testing.T)
 		}
 		context.allocator = tls12_auth_test_allocator(&a)
 		partial, e := tls12_server_certificates_parse(f.certificate)
-		// Assert before any cleanup: failed parser itself must return no owned tables.
 		testing.expect(
 			t,
 			e == x509.Error.Allocation_Failed &&
@@ -486,12 +479,11 @@ tls12_auth_point_and_signature_syntax :: proc(t: ^testing.T) {
 		case 0:
 			for &b in message[8:8 + 65] {b = 0}; message[8] = 4
 		case 1:
-			message[8] = 2 // Compressed points were never offered.
+			message[8] = 2
 		case 2:
 			message[4] = 1
 			want = .Unsupported_Curve
 		case 3:
-			// secp521r1; P-384 is supported since the hello lists it.
 			message[5], message[6] = 0, 25
 			want = .Unsupported_Curve
 		case 4:
@@ -528,7 +520,6 @@ tls12_framing_fragmentation_and_coalesced_tail :: proc(t: ^testing.T) {
 					bounds := [4]int{0, 9, 15, 19}
 					testing.expect(t, index < 3)
 					testing.expect(t, bytes.equal(message, flight[bounds[index]:bounds[index + 1]]))
-					// A complete message cannot consume the following one.
 					used, again, again_error := tls12_framing_push(&state, flight[at:end])
 					testing.expect_value(t, used, 0)
 					testing.expect_value(t, again_error, .None)
@@ -592,7 +583,6 @@ tls12_framing_exact_capacity_and_input_independence :: proc(t: ^testing.T) {
 	testing.expect_value(t, tls12_framing_next(&state), .None)
 	_, _, empty := tls12_framing_push(&state, nil)
 	testing.expect_value(t, empty, .None)
-	// A fragmented header is retained; the caller's source can disappear.
 	prefix := [?]u8{14, 0}
 	_, partial, pe := tls12_framing_push(&state, prefix[:])
 	testing.expect_value(t, pe, .None)
@@ -650,7 +640,6 @@ tls12_framing_maximum_flight_and_capacity_rejection :: proc(t: ^testing.T) {
 			testing.expect(t, bytes.equal(tail, ([]u8{14, 0, 0, 0})))
 		}
 	}
-	// Exactly one byte over the caller's cap is denied from the header alone.
 	state, e = tls12_framing_init(storage[:MAX_CERTIFICATE_MESSAGE_SIZE])
 	testing.expect_value(t, e, .None)
 	body_size := MAX_CERTIFICATE_MESSAGE_SIZE - 3
@@ -694,9 +683,6 @@ tls12_test_server_hello :: proc(dst: []u8, extensions: []u8, session_id: []u8 = 
 	return dst[:at]
 }
 
-// The client never resumes a 1.2 session, so a ServerHello that echoes the
-// random session id it sent for TLS 1.3 compatibility is refused, as Go's
-// client refuses it.
 @(test)
 tls12_server_hello_refuses_an_echoed_session_id :: proc(t: ^testing.T) {
 	storage: [512]u8
@@ -724,7 +710,6 @@ tls12_server_hello_refuses_an_echoed_session_id :: proc(t: ^testing.T) {
 	_, empty_status := tls12_server_hello_decode(empty, offer)
 	testing.expect_value(t, empty_status, TLS12_Hello_Error.None)
 
-	// Nothing was sent, so nothing can be echoed.
 	unsent := tls12_test_server_hello(storage[:], exts[:], sent[:])
 	_, unsent_status := tls12_server_hello_decode(unsent, {server_name = "fixture.test"})
 	testing.expect_value(t, unsent_status, TLS12_Hello_Error.None)
@@ -755,7 +740,6 @@ tls12_server_hello_validation_and_borrowing :: proc(t: ^testing.T) {
 		original := wire[i]
 		wire[i] = original ~ 0x80
 		_, status := tls12_server_hello_decode(wire, offer)
-		// Random is opaque; all other mutated fields must reject.
 		if i < 6 || i >= 38 {
 			testing.expect(t, status != .None)
 		}
@@ -803,16 +787,11 @@ tls12_server_hello_extension_policy :: proc(t: ^testing.T) {
 	testing.expect_value(t, dns, .None)
 	_, ip := tls12_server_hello_decode(wire, {server_name = "127.0.0.1"})
 	testing.expect_value(t, ip, .Invalid_Extension)
-	// Old-style server capabilities may include deprecated formats; our
-	// selected point encoding remains uncompressed.
 	points := [?]u8{0, 23, 0, 0, 0xff, 1, 0, 1, 0, 0, 11, 0, 4, 3, 0, 1, 2}
 	_, capabilities := tls12_server_hello_decode(tls12_test_server_hello(storage[:], points[:]), offer)
 	testing.expect_value(t, capabilities, .None)
 }
 
-// Independent Go crypto/aes/cipher AEAD reference, full TLS1.2 framing/AAD.
-// Exact generator: evidence/tls12-primitives/reference.go. Peer explicit nonce
-// need not equal its record sequence; only sender uniqueness is required.
 @(test)
 tls12_record_independent_vectors :: proc(t: ^testing.T) {
 	key: [16]u8
@@ -1032,9 +1011,6 @@ tls12_record_malformed_length_and_oversize :: proc(t: ^testing.T) {
 	}
 }
 
-// RFC 5246 section 6.2.1: a TLS 1.2 record carries the negotiated version.
-// Unlike TLS 1.3 (RFC 8446 section 5.1), a protected record with another
-// version fails and poisons the direction.
 @(test)
 tls12_record_open_rejects_another_record_version :: proc(t: ^testing.T) {
 	for version in ([?]u16{0x0304, 0x0301, 0x1234}) {
@@ -1066,8 +1042,6 @@ tls12_test_array :: proc($N: int, text: string) -> (out: [N]u8) {
 	return
 }
 
-// Published SHA256 PRF vector, Botan official corpus (origin IETF TLS list):
-// https://github.com/randombit/botan/blob/master/src/tests/data/kdf/tls_prf.vec
 @(test)
 tls12_prf_published_vector :: proc(t: ^testing.T) {
 	secret := tls12_test_bytes("9bbe436ba940f017b17652849a71db35")
@@ -1089,7 +1063,6 @@ tls12_prf_published_vector :: proc(t: ^testing.T) {
 	}
 }
 
-// Independent Python stdlib HMAC reference: evidence/tls12-primitives/reference.py.
 @(test)
 tls12_schedule_reference :: proc(t: ^testing.T) {
 	secret := tls12_test_array(32, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
@@ -1149,7 +1122,6 @@ tls12_prf_validation_preserves_sources :: proc(t: ^testing.T) {
 		testing.expect_value(t, tls12_prf_sha256(c.secret, c.label, c.seed, c.dst), c.error)
 		testing.expect_value(t, storage, original)
 	}
-	// Long secrets exercise HMAC's hash-first branch without allocating.
 	testing.expect_value(t, tls12_prf_sha256(storage[:512], "label", storage[520:776], storage[800:4896]), .None)
 }
 
@@ -1175,14 +1147,11 @@ tls12_finished_framing_and_authentication :: proc(t: ^testing.T) {
 	testing.expect_value(t, message, unchanged)
 }
 
-// insecure_skip_verify skips the chain on TLS 1.2 as on TLS 1.3, and the
-// ServerKeyExchange signature is still verified with the leaf's key.
 @(test)
 tls12_auth_insecure_skip_verify_skips_the_chain_only :: proc(t: ^testing.T) {
 	groups, schemes := tls12_auth_test_offers()
 	f := tls12_auth_test_fixture(0)
 	defer tls12_auth_test_destroy(&f)
-	// No root and another name: only skipping the chain lets it through.
 	strict := Config {
 		server_name = "other.test",
 	}
@@ -1200,8 +1169,6 @@ tls12_auth_insecure_skip_verify_skips_the_chain_only :: proc(t: ^testing.T) {
 	testing.expect_value(t, forged, Error(Authentication_Error.Invalid_Signature))
 }
 
-// A HelloRetryRequest settles TLS 1.3: a TLS 1.2 ServerHello after it is
-// refused (RFC 8446 section 4.1.4).
 @(test)
 tls12_server_hello_after_retry_is_refused :: proc(t: ^testing.T) {
 	storage: [512]u8
@@ -1227,11 +1194,6 @@ tls12_server_hello_after_retry_is_refused :: proc(t: ^testing.T) {
 	}
 }
 
-// RFC 8446 section 4.2.10: a server that negotiates TLS 1.2 ignored the
-// early_data extension, which rejects the early data offered with the PSK.
-// The connection records the rejection, so the caller's one effect for this
-// handshake is deferred by connection_early_data_apply and run by
-// connection_early_data_fallback, as after any other rejection.
 @(test)
 tls12_server_hello_rejects_offered_early_data :: proc(t: ^testing.T) {
 	storage: [512]u8
@@ -1260,7 +1222,6 @@ tls12_server_hello_rejects_offered_early_data :: proc(t: ^testing.T) {
 			testing.expect_value(t, count, 1)
 			testing.expect_value(t, connection_early_data_fallback(conn, "GET", effect, &count), Early_Data_Result.None)
 		} else {
-			// Nothing was offered: there is no effect to apply or fall back to.
 			testing.expect_value(t, connection_early_data_apply(conn, "GET", effect, &count), Early_Data_Result.Refused)
 			testing.expect_value(t, connection_early_data_fallback(conn, "GET", effect, &count), Early_Data_Result.Refused)
 			testing.expect_value(t, count, 0)
@@ -1268,10 +1229,6 @@ tls12_server_hello_rejects_offered_early_data :: proc(t: ^testing.T) {
 	}
 }
 
-// Cipher_Suite names the TLS 1.3 suites and its tables are indexed by every
-// member: the parameters of a TLS 1.2 connection leave cipher_suite zero and
-// keep the TLS 1.2 suite in tls12.cipher, which Connection_State reports as
-// tls12_cipher_suite.
 @(test)
 tls12_parameters_keep_cipher_suite_in_range :: proc(t: ^testing.T) {
 	conn := new(Conn)
@@ -1293,7 +1250,6 @@ tls12_parameters_keep_cipher_suite_in_range :: proc(t: ^testing.T) {
 	testing.expect_value(t, state.tls12_cipher_suite, TLS12_ECDHE_ECDSA_AES128_GCM_SHA256)
 }
 
-// An established TLS 1.2 connection reading wire with the all-zero key.
 renegotiation_test_read :: proc(t: ^testing.T, wire: []u8) -> (string, Error) {
 	state := Bytes_Test_Transport {
 		input = wire,
@@ -1315,9 +1271,6 @@ renegotiation_test_read :: proc(t: ^testing.T, wire: []u8) -> (string, Error) {
 	return strings.clone(string(storage[:n]), context.temp_allocator), err
 }
 
-// RFC 5246 section 7.2.2: user_canceled is generally a warning, and a
-// warning need not end the connection. A warning one is dropped and the read
-// goes on to the data behind it, as on TLS 1.3; a fatal one still fails.
 @(test)
 tls12_warning_user_canceled_is_ignored :: proc(t: ^testing.T) {
 	tx: TLS12_Record_Protection
@@ -1344,12 +1297,6 @@ tls12_warning_user_canceled_is_ignored :: proc(t: ^testing.T) {
 	testing.expect(t, err != nil)
 }
 
-// RFC 5246 section 7.4.1.1: a client may refuse renegotiation, and "may
-// ignore" the HelloRequest that asks for it. This one never renegotiates: a
-// HelloRequest (type 0, empty body) is dropped and the read goes on to the
-// data behind it, as Go's client declines without ending the connection;
-// any other handshake message, or a ChangeCipherSpec, after the handshake
-// ends the connection while an application_data record is read.
 @(test)
 tls12_renegotiation_after_the_handshake_is_refused :: proc(t: ^testing.T) {
 	tx: TLS12_Record_Protection
@@ -1362,7 +1309,6 @@ tls12_renegotiation_after_the_handshake_is_refused :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, nil)
 	testing.expect_value(t, read, "data")
 
-	// HelloRequest: type 0, empty body, under the current key, then data.
 	tls12_record_protection_init(&tx, [16]u8{}, [4]u8{})
 	n, e = tls12_record_seal(&tx, wire[:], .Handshake, []u8{0, 0, 0, 0})
 	testing.expect_value(t, e, nil)
@@ -1377,7 +1323,6 @@ tls12_renegotiation_after_the_handshake_is_refused :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, nil)
 	testing.expect_value(t, read, "after")
 
-	// A HelloRequest with a body, or any other handshake message, is invalid.
 	for message in ([][]u8{{0, 0, 0, 1, 0}, {1, 0, 0, 0}, {0, 0, 0}}) {
 		tls12_record_protection_init(&tx, [16]u8{}, [4]u8{})
 		n, e = tls12_record_seal(&tx, wire[:], .Handshake, message)
@@ -1386,7 +1331,6 @@ tls12_renegotiation_after_the_handshake_is_refused :: proc(t: ^testing.T) {
 		testing.expectf(t, err == Error(.Invalid_Post_Handshake), "% x: %v", message, err)
 	}
 
-	// ChangeCipherSpec under the current key, and in plaintext.
 	tls12_record_protection_init(&tx, [16]u8{}, [4]u8{})
 	n, e = tls12_record_seal(&tx, wire[:], .Application_Data, []u8{1})
 	testing.expect_value(t, e, nil)
@@ -1398,10 +1342,6 @@ tls12_renegotiation_after_the_handshake_is_refused :: proc(t: ^testing.T) {
 	testing.expect(t, err != nil)
 }
 
-// The dual hello lists P-384 and the SHA-384/512 schemes, so a TLS 1.2
-// server may take them: an ECDHE share over P-384, an ECDSA P-384 key (which
-// in TLS 1.2 may sign with SHA-256, RFC 5246 section 7.4.1.4.1, as Go's
-// server does), and RSA signatures with SHA-384 or SHA-512. Each verifies.
 @(test)
 tls12_server_key_exchange_takes_p384_and_sha384 :: proc(t: ^testing.T) {
 	keys := new(Scheme_Test_Keys)
@@ -1413,7 +1353,7 @@ tls12_server_key_exchange_takes_p384_and_sha384 :: proc(t: ^testing.T) {
 	cases := [?]struct {
 		cipher: u16,
 		group:  Named_Group,
-		p384:   bool, // an ECDSA key: P-384 rather than P-256
+		p384:   bool,
 		scheme: Signature_Scheme,
 	} {
 		{TLS12_ECDHE_ECDSA_AES128_GCM_SHA256, .Secp384r1, true, .Ecdsa_Secp384r1_Sha384},
@@ -1449,7 +1389,6 @@ tls12_server_key_exchange_takes_p384_and_sha384 :: proc(t: ^testing.T) {
 		signature: []u8
 		owned: []u8
 		if c.cipher == TLS12_ECDHE_ECDSA_AES128_GCM_SHA256 {
-			// The key's curve and the scheme's hash, independently.
 			certs.count = 1
 			leaf := &certs.chain[0]
 			key := &keys.p384 if c.p384 else &keys.p256
@@ -1484,8 +1423,6 @@ tls12_server_key_exchange_takes_p384_and_sha384 :: proc(t: ^testing.T) {
 	}
 }
 
-// A key exchange is verified against the certificates of the server's chain:
-// none, or none parsed, leaves nothing to verify it with.
 @(test)
 tls12_verify_server_key_exchange_reports_invalid_certificates :: proc(t: ^testing.T) {
 	groups, schemes := tls12_auth_test_offers()

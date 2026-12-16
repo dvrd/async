@@ -25,8 +25,6 @@ conn_udp_facade_configures_each_borrowed_socket_generation :: proc(t: ^testing.T
 		before, be := rt.udp_fragmentation_policy(socket, family)
 		assert(be == nil)
 		testing.expect(t, before.status == .Not_Configured)
-		// A zero-buffer exchange performs no UDP read/write, but validates the socket
-		// policy before the facade is permitted to emit future protected datagrams.
 		hold: quic.Udp_Hold
 		sent, received, cause := quic.exchange_udp(p.client, &hold, socket, endpoint, nil, nil, 0)
 		testing.expect(t, cause == .None && sent == 0 && received == 0)
@@ -40,10 +38,6 @@ conn_udp_facade_configures_each_borrowed_socket_generation :: proc(t: ^testing.T
 	assert(async.destroy(&r) == nil)
 }
 
-// A connection that exchange_udp drives keeps its datagrams within the hold
-// that takes them while a send is pending (UDP_HOLD_BYTES), even one whose
-// max_datagram had grown past it and that pads every packet to it: no packet
-// the recovery model admitted is then refused as .Capacity.
 @(test)
 conn_udp_exchange_holds_datagrams_to_its_hold :: proc(t: ^testing.T) {
 	p := open_pair(t, wide_limits(), true)
@@ -67,8 +61,6 @@ conn_udp_exchange_holds_datagrams_to_its_hold :: proc(t: ^testing.T) {
 	assert(be == nil)
 	send_buf := make([]u8, quic.CONNECTION_MAX_DATAGRAM)
 	defer delete(send_buf)
-	// Outside a task the send itself does not complete; what matters is the
-	// datagram the hold took.
 	hold: quic.Udp_Hold
 	_, _, cause := quic.exchange_udp(p.client, &hold, socket, peer_endpoint, nil, send_buf, us(p.link.now))
 	testing.expect(t, cause != .Capacity, "an admitted packet the hold refused")

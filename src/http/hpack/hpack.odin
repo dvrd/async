@@ -3,10 +3,6 @@ package hpack
 import "core:bytes"
 import "core:mem"
 
-// The encoder's stage and the decoder's wire start at STAGE_INITIAL octets and
-// grow, doubling, up to Limits.encoded_block_bytes when a block needs more;
-// after a block one that grew past STAGE_KEEP goes back to STAGE_INITIAL, so
-// a connection between messages holds a small one.
 STAGE_INITIAL :: 512
 STAGE_KEEP :: 4096
 
@@ -15,13 +11,6 @@ Indexing :: enum {
 	Without,
 }
 
-// Stable-address serialized owner. Two tables (the live one and a shadow the
-// block is encoded against) and one output stage provide transactional local
-// failure: no dst/live-table mutation until success. The tables start empty
-// and grow, within the table size, only when an insertion needs more
-// (table_grow); a refused growth fails the block with the allocator's error
-// and commits nothing. The stage grows only for a block larger than any
-// before it since it settled (STAGE_KEEP).
 Encoder :: struct {
 	_self:            ^Encoder,
 	_allocator:       mem.Allocator,
@@ -29,14 +18,10 @@ Encoder :: struct {
 	_table, _shadow:  Table,
 	_stage:           []u8,
 	_pending:         bool,
-	// _shadow equals _table unless the previous encode failed or is in flight.
 	_shadow_stale:    bool,
 	_minimum, _final: u32,
 }
 
-// initial_table_bytes explicitly names the established context (normally 4096),
-// not a default selected by local limits. Zero is only an established zero-size
-// context. No owner is published on any allocation/configuration failure.
 encoder_init :: proc(
 	e: ^Encoder,
 	limits: Limits,
@@ -103,9 +88,6 @@ encoder_init :: proc(
 	return {}
 }
 
-// The host supplies effective ordered peer SETTINGS values. Choosing a smaller
-// table than the peer permits is legal; physical reserve is never expanded.
-// Preserve the smallest and last chosen maximum between encoded blocks.
 encoder_set_allowed :: proc(e: ^Encoder, size: u32) -> Error {
 	if !encoder_owns(e) {
 		return .Invalid_Input
@@ -129,12 +111,6 @@ encoder_set_allowed :: proc(e: ^Encoder, size: u32) -> Error {
 	return {}
 }
 
-// Incremental uses full indexed matches, then literal insertion. Without forces
-// literal-without-indexing. never_indexed always overrides both modes, even on
-// exact table matches, and is never inserted. content-length is always a
-// literal without indexing on its static name, as h2o sends it, and never
-// looked up in the dynamic table. Raw ordered fields are unchanged.
-// Caller source fields/strings must remain immutable for this serialized call.
 encoder_encode :: proc(
 	e: ^Encoder,
 	dst: []u8,
@@ -211,10 +187,6 @@ encoder_encode :: proc(
 
 	for field in fields {
 		if !field.never_indexed && field.name == "content-length" {
-			// As h2o encodes it (encode_content_length): a literal without
-			// indexing on the static name. A length differs from response
-			// to response, so an indexed one fills the table with entries no
-			// later field matches, and a search of the table finds none.
 			if error := encoder_integer(e, &at, STATIC_CONTENT_LENGTH, 4, 0); error != nil {
 				return 0, error
 			}
@@ -261,7 +233,6 @@ encoder_encode :: proc(
 		}
 
 		if !field.never_indexed && indexing == .Incremental {
-			// Only a growth of the shadow can fail; nothing is committed then.
 			if error := table_insert(&e._shadow, field); error != nil {
 				return 0, error
 			}
@@ -274,8 +245,6 @@ encoder_encode :: proc(
 		return 0, .Destination_Undersized
 	}
 
-	// The live table takes the shadow's entries before anything is written:
-	// a copy that must grow the table and cannot commits nothing.
 	if e._pending || inserted > 0 {
 		if error := block_table_copy(&e._table, &e._shadow, inserted); error != nil {
 			return 0, error
@@ -290,10 +259,6 @@ encoder_encode :: proc(
 	return at, {}
 }
 
-// Grows the encoder's stage toward need octets, keeping its first used,
-// doubling, up to the block's bound (Limits.encoded_block_bytes). need is an
-// estimate: past the bound the stage stops at it, and the write that follows
-// decides, as it did with the whole stage.
 encoder_stage_grow :: proc(e: ^Encoder, used, need: int) -> Error {
 	limit := int(e._limits.encoded_block_bytes)
 
@@ -314,8 +279,6 @@ encoder_stage_grow :: proc(e: ^Encoder, used, need: int) -> Error {
 	return {}
 }
 
-// After a block: a stage that grew past STAGE_KEEP goes back to the
-// initial size, so a connection waiting between messages holds a small one.
 encoder_stage_settle :: proc(e: ^Encoder) {
 	if len(e._stage) <= STAGE_KEEP {
 		return
@@ -352,12 +315,6 @@ encoder_destroy :: proc(e: ^Encoder) {
 }
 
 encoder_owns :: proc(e: ^Encoder) -> bool { return e != nil && e._self == e }
-// Makes dst equal to src when they already agree on every live entry older
-// than src's `recent` newest ones: both rings share capacity and layout, so
-// only those entries and their octets are copied, each at its own offset.
-// recent >= src._count copies the whole live content. Rings of different
-// sizes (src grew, table_grow, and laid its entries out again) are replaced
-// by copies of src's whole rings; an allocation that fails leaves dst as it was.
 block_table_copy :: proc(dst, src: ^Table, recent: int) -> Error {
 	assert(table_owns(dst) && table_owns(src) && dst._capacity == src._capacity)
 
@@ -397,7 +354,6 @@ block_table_copy :: proc(dst, src: ^Table, recent: int) -> Error {
 	return {}
 }
 
-// dst becomes a copy of src, rings of src's sizes included.
 block_table_replace :: proc(dst, src: ^Table) -> Error {
 	storage: []u8
 	entries: []Table_Entry
@@ -486,8 +442,6 @@ encoder_integer :: proc(e: ^Encoder, at: ^int, value: u64, prefix, leading: u8) 
 encoder_string :: proc(e: ^Encoder, at: ^int, value: string, huffman: bool) -> Error {
 	written, error := string_encode_valid(e._stage[at^:], value, huffman, e._limits)
 
-	// The stage grows to the block's bound before a string is refused: a
-	// string's encoding is at most its length plus its length's integer.
 	for error == .Destination_Undersized && len(e._stage) < int(e._limits.encoded_block_bytes) {
 		if grown := encoder_stage_grow(e, at^, at^ + len(value) + 11); grown != nil {
 			return grown
@@ -509,28 +463,16 @@ encoder_string :: proc(e: ^Encoder, at: ^int, value: string, huffman: bool) -> E
 	return {}
 }
 
-// A separate stable-address owner, reusable without allocation. Its published
-// fields own octets independent of every dynamic table and Decoder, or borrow
-// the static table's, which never change. The
-// caller keeps this owner/allocator alive until reset/destroy. A decoder borrows
-// an empty section exclusively between begin and completion/abort; destroying
-// a busy section is a no-op. Do not copy/relocate/edit any owner fields.
 Field_Section :: struct {
 	_self:         ^Field_Section,
 	_allocator:    mem.Allocator,
 	_storage:      []u8,
 	_fields:       []Field,
-	// Each field's name token (field_token), by its index in _fields: the
-	// decoder looks a name up at most once, when it first reads it.
 	_tokens:       []u8,
 	_limits:       Limits,
-	// _used: the storage octets the fields take. _size: the octets of
-	// their names and values, which is more when a field borrows a static
-	// entry's strings instead of a copy.
 	_count, _used: int,
 	_size:         int,
 	_ready, _busy: bool,
-	// A field whose name or value HTTP/2 refuses (field_facts) was decoded.
 	_malformed:    bool,
 }
 
@@ -553,7 +495,6 @@ section_init :: proc(s: ^Field_Section, limits: Limits, allocator: mem.Allocator
 		return allocation
 	}
 
-	// The fields and their tokens, in one block.
 	metadata, metadata_error := block_allocate(
 		allocator,
 		section_metadata_bytes(int(limits.fields)),
@@ -604,15 +545,10 @@ section_fields :: proc(s: ^Field_Section) -> ([]Field, bool) {
 	return s._fields[:s._count], true
 }
 
-// Whether every field of section_fields has a name and value of the octets
-// HTTP/2 allows (field_name_valid, field_value_valid): the decoder found
-// that out as it read them, once per literal string, so a validator need
-// not look at the octets again.
 section_well_formed :: proc(s: ^Field_Section) -> bool {
 	return section_owns(s) && s._ready && !s._busy && !s._malformed
 }
 
-// The tokens of section_fields' fields, one each (field_token).
 section_tokens :: proc(s: ^Field_Section) -> ([]u8, bool) {
 	if !section_owns(s) || !s._ready || s._busy {
 		return nil, false
@@ -621,7 +557,6 @@ section_tokens :: proc(s: ^Field_Section) -> ([]u8, bool) {
 	return s._tokens[:s._count], true
 }
 
-// The octets of a section's metadata block: count fields and their tokens.
 section_metadata_bytes :: proc(count: int) -> int {
 	return count * (size_of(Field) + 1)
 }
@@ -637,7 +572,6 @@ section_destroy :: proc(s: ^Field_Section) {
 			section_metadata_bytes(len(s._fields)),
 		), s._allocator
 	s^ = {}
-	// No owner access after the first callback: it may physically free s.
 	block_free(allocator, metadata)
 	block_free(allocator, storage)
 }
@@ -654,33 +588,15 @@ Block_Result :: struct {
 	consumed:  int,
 	work_used: u32,
 	error:     Error,
-	// Ready only: the section outgrew its limits and was dropped. Every
-	// representation was still applied to the dynamic table, so the
-	// compression context is intact and the section is ready but empty.
 	oversized: bool,
 }
 
-// Buffer-then-token incremental decoding. One work unit copies one input octet
-// OR processes one complete representation. A token can scan a configured-size
-// literal/Huffman string and copy it into the bounded table. Thus work is NOT a
-// byte-proportional CPU limit; a host accounts that finite worst-case cost.
-// The bytes copied while decoding one block (names, values, table entries) are
-// bounded separately by Limits.copied_bytes, discarded blocks included; past it
-// the block fails with Limit_Exceeded and the decoder is poisoned.
-// Input is never retained past the feed that brings it: a whole block in one
-// feed is read where it is (_input) and only what a Yield leaves unread is
-// copied into the wire; any other block is copied as it comes. The wire
-// starts at STAGE_INITIAL octets and grows
-// only for a block that spans more, up to Limits.encoded_block_bytes; it goes
-// back to STAGE_INITIAL after such a block (decoder_wire_settle). A refused
-// growth fails the block with the allocator's error and poisons the decoder.
 Decoder :: struct {
 	_self:                                  ^Decoder,
 	_allocator:                             mem.Allocator,
 	_limits:                                Limits,
 	_table:                                 Table,
 	_wire:                                  []u8,
-	// The block, while a feed that brought it whole reads it in place.
 	_input:                                 []u8,
 	_section:                               ^Field_Section,
 	_used, _at:                             int,
@@ -689,15 +605,9 @@ Decoder :: struct {
 	_required_min:                          u32,
 	_updates:                               u8,
 	_copied:                                u64,
-	// Literal names looked up in the static table (field_token), ever: one
-	// per literal name, none for a name an index gives.
 	_lookups:                               u64,
 }
 
-// initial_table_bytes is explicit compression context, normally RFC7541's4096.
-// Passing0 is correct only for an already established zero-size context. A
-// reserve smaller than the actual initial context is rejected, never silently
-// treated as a negotiated shrink. SETTINGS/ACK synchronization belongs to host.
 decoder_init :: proc(
 	d: ^Decoder,
 	limits: Limits,
@@ -751,9 +661,6 @@ decoder_init :: proc(
 	return {}
 }
 
-// Apply effective advertised allowances only at a host-validated ACK boundary,
-// in order, between blocks. Preserve current context until peer wire updates.
-// Multiple calls retain the lowest required shrink, even after allowance grows.
 decoder_set_allowed :: proc(d: ^Decoder, size: u32) -> Error {
 	if !decoder_owns(d) || d._active {
 		return .Invalid_Input
@@ -808,11 +715,6 @@ decoder_begin :: proc(d: ^Decoder, s: ^Field_Section) -> Error {
 	return {}
 }
 
-// end applies only once every supplied octet has been consumed. A Yield can
-// require resubmitting src[consumed:] with the same end flag. After end latches,
-// drive parsing with feed(nil,true,work); nonempty input is a local error.
-// Accepted malformed/oversize blocks and active abort poison compression state;
-// an outer connection must close instead of dropping a block and continuing.
 decoder_feed :: proc(d: ^Decoder, src: []u8, end: bool, work: u32) -> Block_Result {
 	if !decoder_owns(d) {
 		return { status = .Failed, error = .Invalid_Input }
@@ -854,14 +756,10 @@ decoder_feed :: proc(d: ^Decoder, src: []u8, end: bool, work: u32) -> Block_Resu
 			amount <= int(d._limits.encoded_block_bytes)
 
 		if whole {
-			// Read in place; the work charged is what the copy would cost.
 			d._input = src
 			d._used = amount
 		} else {
 			if amount > len(d._wire) - d._used {
-				// The block's octets so far stay: a block that spans
-				// fragments keeps its wire until it completes
-				// (decoder_wire_settle).
 				if error := decoder_wire_grow(d, d._used + amount); error != nil {
 					return decoder_fail(d, error, 0, 0)
 				}
@@ -925,10 +823,6 @@ decoder_feed :: proc(d: ^Decoder, src: []u8, end: bool, work: u32) -> Block_Resu
 	return result
 }
 
-// Grows the decoder's wire to hold need octets of the block in progress,
-// keeping the octets it holds, doubling up to the block's bound
-// (Limits.encoded_block_bytes): past it the block is .Limit_Exceeded, as it
-// was with the whole wire.
 decoder_wire_grow :: proc(d: ^Decoder, need: int) -> Error {
 	limit := int(d._limits.encoded_block_bytes)
 
@@ -949,8 +843,6 @@ decoder_wire_grow :: proc(d: ^Decoder, need: int) -> Error {
 	return {}
 }
 
-// A Yield in a block read in place: what is not read yet is copied into the
-// wire, since the caller's input is not kept past the feed.
 decoder_input_keep :: proc(d: ^Decoder) -> Error {
 	rest := d._input[d._at:d._used]
 	d._input = nil
@@ -967,13 +859,10 @@ decoder_input_keep :: proc(d: ^Decoder) -> Error {
 	return {}
 }
 
-// The octets of the block being decoded: the caller's, while read in place.
 decoder_block :: proc(d: ^Decoder) -> []u8 {
 	return d._input if d._input != nil else d._wire
 }
 
-// After a block: a wire that grew past STAGE_KEEP goes back to the initial
-// size, so a connection waiting between blocks holds a small one.
 decoder_wire_settle :: proc(d: ^Decoder) {
 	if len(d._wire) <= STAGE_KEEP {
 		return
@@ -1016,20 +905,7 @@ decoder_destroy :: proc(d: ^Decoder) {
 	block_free(allocator, wire)
 }
 
-// A section that outgrows its limits (field count, decoded size, one string)
-// is not a reason to lose the compression context: the block is complete in
-// the wire buffer, so the remaining representations are still applied to the
-// dynamic table and only the fields are dropped (RFC 9113 section 10.5.1).
-// The section storage then serves as scratch for one representation at a
-// time. Only a literal with incremental indexing whose string cannot be held
-// even alone in that scratch, while the entry could still fit the table,
-// keeps Limit_Exceeded (decoder_token_apply): the table would otherwise
-// diverge from the peer's. That takes a table larger than the section
-// storage, so under limits that keep table_bytes within decoded_field_bytes
-// + 32 only a block larger than the wire buffer (decoder_feed) is fatal.
 decoder_token :: proc(d: ^Decoder) -> Error {
-	// An oversized try may have charged its name and value before it found
-	// the section too small; the discard retry charges them again.
 	copied := d._copied
 	oversized, error := decoder_token_apply(d)
 
@@ -1049,12 +925,6 @@ decoder_token :: proc(d: ^Decoder) -> Error {
 	return error
 }
 
-// One string literal at src, read in one pass: decoded into dst, or measured
-// when it cannot be held (fits = false). Errors are wire errors only. A
-// Huffman string is decoded into dst as it is checked; past dst's end it is
-// only checked and counted, so one that cannot be held fails all the same
-// when it is invalid. src is the decoder's wire, which never holds more than
-// limits.encoded_block_bytes.
 decoder_string :: proc(
 	dst,
 	src: []u8,
@@ -1113,14 +983,10 @@ decoder_string :: proc(
 	return string(dst[:size]), total, true, {}
 }
 
-// The most octets a Huffman string of size octets decodes to: every code
-// is at least five bits (RFC 7541 Appendix B).
 huffman_decoded_bound :: proc(size: int) -> int {
 	return size * 8 / 5
 }
 
-// oversized: the representation is valid but the section cannot take it.
-// Nothing is consumed and the table is unchanged in that case.
 decoder_token_apply :: proc(d: ^Decoder) -> (oversized: bool, error: Error) {
 	src := decoder_block(d)[d._at:d._used]
 	first := src[0]
@@ -1158,7 +1024,6 @@ decoder_token_apply :: proc(d: ^Decoder) -> (oversized: bool, error: Error) {
 	s := d._section
 
 	if d._discard {
-		// Scratch for this representation only.
 		s._used = 0
 	}
 
@@ -1204,10 +1069,6 @@ decoder_token_apply :: proc(d: ^Decoder) -> (oversized: bool, error: Error) {
 		value_valid = true,
 	}
 
-	// The least the entry's name and value measure together. A string the
-	// scratch does not hold (discard mode only) is longer than what it
-	// could have held; whether the table could still take the entry is
-	// decided from this bound below.
 	size_floor := 0
 
 	if index != 0 {
@@ -1219,7 +1080,6 @@ decoder_token_apply :: proc(d: ^Decoder) -> (oversized: bool, error: Error) {
 
 		size_floor = ref.name_size
 		facts.token, facts.name_valid = ref.facts.token, ref.facts.name_valid
-		// A static name is borrowed, never copied, so it needs no scratch.
 		unheld :=
 			u64(ref.name_size) > u64(d._limits.string_bytes) ||
 			!ref.static && ref.name_size > len(s._storage) - used
@@ -1264,9 +1124,6 @@ decoder_token_apply :: proc(d: ^Decoder) -> (oversized: bool, error: Error) {
 		at += count
 		used += len(value)
 
-		// A literal name is looked up and checked once, here: the table
-		// entry it may make keeps what was found for every later field
-		// that uses it.
 		if fits {
 			facts.token = field_token(name)
 			facts.name_valid = field_name_valid(name)
@@ -1317,13 +1174,10 @@ decoder_token_apply :: proc(d: ^Decoder) -> (oversized: bool, error: Error) {
 
 	if incremental {
 		if !held {
-			// An entry the table could take cannot be built from the scratch:
-			// the peer's table would hold it and this one would not.
 			if u64(size_floor) + 32 <= u64(d._table._maximum) {
 				return false, .Limit_Exceeded
 			}
 
-			// Larger than the table: it is emptied (RFC 7541 section 4.4).
 			table_empty(&d._table)
 		} else if !decoder_charge(d, len(name) + len(value)) {
 			return false, .Limit_Exceeded
@@ -1337,16 +1191,10 @@ decoder_token_apply :: proc(d: ^Decoder) -> (oversized: bool, error: Error) {
 	return false, {}
 }
 
-// The least a string the scratch could not hold measures: longer than the
-// capacity that was offered, which the string limit also bounds.
 decoder_unheld_floor :: proc(d: ^Decoder, capacity: int) -> int {
 	return min(int(d._limits.string_bytes), capacity) + 1
 }
 
-// Appends the table entry at index to the section: a static entry's strings
-// are borrowed, a dynamic entry's are copied into its storage. oversized as
-// in decoder_token_apply: the section cannot take the entry and nothing
-// changed. An exhausted copy budget is an error, never oversized.
 decoder_append :: proc(d: ^Decoder, index: u64) -> (oversized: bool, error: Error) {
 	s := d._section
 	ref, found := table_ref(&d._table, index)
@@ -1376,7 +1224,6 @@ decoder_append :: proc(d: ^Decoder, index: u64) -> (oversized: bool, error: Erro
 			return false, .Limit_Exceeded
 		}
 
-		// The storage holds it: _used never passes _size.
 		copied := s._storage[s._used:][:size]
 		table_read(&d._table, ref.offset, copied)
 		field = { name = string(copied[:ref.name_size]), value = string(copied[ref.name_size:]) }
@@ -1389,7 +1236,6 @@ decoder_append :: proc(d: ^Decoder, index: u64) -> (oversized: bool, error: Erro
 	return false, {}
 }
 
-// Adds a decoded field the section has room for, and what is known of it.
 section_append :: #force_inline proc(s: ^Field_Section, field: Field, facts: Field_Facts) {
 	s._fields[s._count] = field
 	s._tokens[s._count] = facts.token
@@ -1397,7 +1243,6 @@ section_append :: #force_inline proc(s: ^Field_Section, field: Field, facts: Fie
 	s._count += 1
 }
 
-// Bytes the decoder may copy while decoding one block (Limits.copied_bytes).
 decoder_copy_budget :: proc(l: Limits) -> u64 {
 	if l.copied_bytes != 0 {
 		return u64(l.copied_bytes)
@@ -1406,8 +1251,6 @@ decoder_copy_budget :: proc(l: Limits) -> u64 {
 	return 4 * (u64(l.encoded_block_bytes) + u64(l.decoded_field_bytes))
 }
 
-// Charges size copied bytes to the current block; false when that would exceed
-// the budget, in which case nothing is charged and the block must fail.
 decoder_charge :: proc(d: ^Decoder, size: int) -> bool {
 	if d._copied + u64(size) > decoder_copy_budget(d._limits) {
 		return false
@@ -1482,8 +1325,6 @@ block_free :: proc(allocator: mem.Allocator, storage: []u8, location := #caller_
 	}
 }
 
-// RFC7541 section5.1. Width is1..8; size includes the first prefix octet.
-// Arithmetic is bounded by a64-bit value and at most eleven output octets.
 integer_encoded_size :: proc(value: u64, prefix_bits: u8) -> (int, Error) {
 	if prefix_bits < 1 || prefix_bits > 8 {
 		return 0, .Invalid_Config
@@ -1506,8 +1347,6 @@ integer_encoded_size :: proc(value: u64, prefix_bits: u8) -> (int, Error) {
 	return size, {}
 }
 
-// Leading contains only bits above the prefix. All local validation precedes
-// writes; the existing contents of dst are irrelevant and are never inspected.
 integer_encode :: proc(
 	dst: []u8,
 	value: u64,
@@ -1550,10 +1389,6 @@ integer_encode :: proc(
 	return at + 1, {}
 }
 
-// Decodes one integer, leaving subsequent bytes unconsumed. Incomplete/malformed
-// or limited input returns value0/consumed0; it is never truncated or wrapped.
-// Overlong but bounded representable encodings are accepted, as RFC7541 does
-// not require a shortest representation. max_octets is a finite local limit.
 integer_decode :: proc(
 	src: []u8,
 	prefix_bits: u8,
@@ -1616,8 +1451,6 @@ integer_decode :: proc(
 	}
 }
 
-// RFC7541 section5.2. Output includes length prefix and optional Huffman flag;
-// all lengths, alias checks and limits precede writes. No allocator is invoked.
 string_encode :: proc(
 	dst: []u8,
 	value: string,
@@ -1631,7 +1464,6 @@ string_encode :: proc(
 	return string_encode_valid(dst, value, use_huffman, limits)
 }
 
-// limits already passed limits_validate (public entry or owner init).
 string_encode_valid :: proc(
 	dst: []u8,
 	value: string,
@@ -1692,9 +1524,6 @@ string_encode_valid :: proc(
 	return total, {}
 }
 
-// Returned value borrows dst, never src/table backing. Only this string is
-// consumed; any following bytes are left intact. All errors consume0, publish
-// no value and preserve destination and the entire supplied source slice.
 string_decode :: proc(
 	dst, src: []u8,
 	limits: Limits = DEFAULT_LIMITS,
@@ -1710,7 +1539,6 @@ string_decode :: proc(
 	return string_decode_valid(dst, src, limits)
 }
 
-// limits already passed limits_validate (public entry or owner init).
 string_decode_valid :: proc(
 	dst,
 	src: []u8,
@@ -1769,25 +1597,11 @@ string_decode_valid :: proc(
 	return string(dst[:plain_size]), total, {}
 }
 
-// One field in wire order; repeated names remain separate. name/value are
-// borrowed immutable octets, not a normalized HTTP map. An HPACK decoder's
-// field section copies dynamic table references into its own storage:
-// insertion/eviction must never invalidate delivered fields. A static
-// reference borrows the static table's strings, which never change.
 Field :: struct {
 	name, value:   string,
-	// RFC7541 section6.2.3: intermediaries preserve this indication. An
-	// encoder must not replace this field with an indexed representation
-	// or insert its value into the dynamic table, even on an exact match.
 	never_indexed: bool,
 }
 
-// Error contains no peer header values or credentials. Need_Input is incomplete
-// input, not a malformed block. Destination_Undersized/Overlapping_Buffers are
-// local caller errors; Integer_Overflow/Invalid_Huffman/Invalid_Index and invalid
-// wire table updates cannot be repaired by merely growing the destination.
-// A block decoder that cannot preserve compression synchronization must poison
-// its owner; these types alone do not implement or claim that decoder behavior.
 HPACK_Error :: enum {
 	None,
 	Need_Input,
@@ -1803,7 +1617,6 @@ HPACK_Error :: enum {
 	Poisoned,
 }
 
-// An allocation that failed reports the allocator's own error.
 Error :: union #shared_nil {
 	HPACK_Error,
 	mem.Allocator_Error,
@@ -1814,26 +1627,14 @@ MAX_ENCODED_BLOCK_BYTES :: u32(1 << 20)
 MAX_DECODED_FIELD_BYTES :: u32(1 << 20)
 MAX_STRING_BYTES :: u32(1 << 20)
 MAX_FIELDS :: u32(4096)
-// A64-bit HPACK integer needs at most one prefix octet plus ten base128
-// continuation octets. A longer representation is a bounded-input error even
-// if its redundant high groups would decode to a small mathematical integer.
 MAX_INTEGER_OCTETS :: u8(11)
 
-// Concrete independent admission limits. Zero means zero, never "use default";
-// use DEFAULT_LIMITS explicitly for defaults. table_bytes0 disables dynamic
-// entries; fields/decoded bytes0 allow only an empty field section. HPACK field
-// bytes include name+value+32 per entry (RFC7541 section4.1/RFC9113 section6.5.2).
-// Physical allocator/header/alignment backing and reserved table metadata are
-// separate charges; these protocol limits are not an RSS measurement.
 Limits :: struct {
 	table_bytes:         u32,
 	encoded_block_bytes: u32,
 	decoded_field_bytes: u32,
 	fields:              u32,
 	string_bytes:        u32,
-	// Bytes the decoder may copy (names, values, table entries) while decoding
-	// one block; it bounds blocks whose fields are discarded. Zero means
-	// 4 * (encoded_block_bytes + decoded_field_bytes).
 	copied_bytes:        u32,
 	integer_octets:      u8,
 }
@@ -1847,9 +1648,6 @@ DEFAULT_LIMITS :: Limits {
 	integer_octets      = MAX_INTEGER_OCTETS,
 }
 
-// Actual allocation-free validation of finite supported limits. Explicit zero
-// byte/field limits are valid; an integer encoding always needs at least one
-// octet. No owner, allocation, destination or future decoder state is mutated.
 limits_validate :: proc(limits: Limits) -> Error {
 	if limits.table_bytes > MAX_TABLE_BYTES { return .Invalid_Config }
 	if limits.encoded_block_bytes > MAX_ENCODED_BLOCK_BYTES { return .Invalid_Config }
@@ -1862,9 +1660,6 @@ limits_validate :: proc(limits: Limits) -> Error {
 	return {}
 }
 
-// Limit is decoded/plain byte capacity, not an encoded bit count. This pure
-// size pass bounds work before reading source and checks the finite wire cap.
-// EOS256 is deliberately unreachable when encoding an octet source.
 huffman_encoded_size :: proc(src: []u8, limit: u32) -> (int, Error) {
 	if limit > MAX_STRING_BYTES {
 		return 0, .Invalid_Config
@@ -1889,9 +1684,6 @@ huffman_encoded_size :: proc(src: []u8, limit: u32) -> (int, Error) {
 	return int(size), {}
 }
 
-// MSB-first concatenation with at most7bits of EOS-prefix(one) padding. No
-// allocation, input retention or mutable global state. Size/alias errors leave
-// source and destination unchanged, including exact and partial overlaps.
 huffman_encode :: proc(dst, src: []u8, limit: u32) -> (int, Error) {
 	size, error := huffman_encoded_size(src, limit)
 
@@ -1910,8 +1702,6 @@ huffman_encode :: proc(dst, src: []u8, limit: u32) -> (int, Error) {
 	return huffman_encode_write(dst[:size], src), {}
 }
 
-// Called only after huffman_encoded_size/alias validation; dst is exactly the
-// encoded size. Returns the octets written.
 huffman_encode_write :: proc(dst, src: []u8) -> int {
 	bits := u64(0)
 	pending := uint(0)
@@ -1940,9 +1730,6 @@ huffman_encode_write :: proc(dst, src: []u8) -> int {
 	return at
 }
 
-// Full validation/count pass before destination checks or writes. A malformed
-// code/EOS/padding never publishes even a valid prefix. The immutable generated
-// prefix trie bounds each input octet to8 transitions; no dynamic tree exists.
 huffman_decode :: proc(dst, src: []u8, limit: u32) -> (int, Error) {
 	size, error := huffman_decoded_size(src, limit)
 
@@ -1975,17 +1762,10 @@ huffman_decoded_size :: proc(src: []u8, limit: u32) -> (int, Error) {
 	return huffman_decode_run(nil, src, limit, false)
 }
 
-// Called only after validation, with disjoint immutable input and exact output
-// capacity. This second pass has no failure path or allocation after preflight.
 huffman_decode_write :: proc(dst, src: []u8) {
 	_, _ = huffman_decode_run(dst, src, max(u32), true)
 }
 
-// One decoder for both passes. Input is consumed through a left-aligned 64-bit
-// accumulator: codes of at most eight bits resolve with one HUFFMAN_FAST lookup,
-// longer codes continue bit by bit from the trie node after their first eight
-// bits. Errors surface in stream order (EOS, limit), then the tail is checked:
-// at most seven leftover bits, all ones (RFC 7541 section 5.2).
 huffman_decode_run :: proc(dst, src: []u8, limit: u32, $WRITE: bool) -> (int, Error) {
 	accumulator := u64(0)
 	available := 0
@@ -2051,8 +1831,6 @@ huffman_decode_run :: proc(dst, src: []u8, limit: u32, $WRITE: bool) -> (int, Er
 		}
 
 		when WRITE {
-			// Past dst's end the string is only checked and counted
-			// (decoder_string); huffman_decode_write's dst is exact.
 			if decoded < len(dst) {
 				dst[decoded] = symbol
 			}

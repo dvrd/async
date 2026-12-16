@@ -6,11 +6,6 @@ import "core:math/rand"
 import "core:mem"
 import "core:testing"
 
-// Stream receive buffers (Receive_Buffer) under random frames and random
-// partial reads: what they allocate never passes the unread octets by more
-// than receive_buffer_slack, the octets come out in order, and everything is
-// freed at the end.
-
 RB_SEED :: 0x079_0006
 
 RB_STREAMS :: 8
@@ -31,8 +26,6 @@ h2_receive_buffer_allocation_stays_bounded :: proc(t: ^testing.T) {
 	state := rand.create(RB_SEED)
 	generator := rand.default_random_generator(&state)
 	buffers: [RB_STREAMS]Receive_Buffer
-	// The next octet each stream appends and reads: a stream's octets are
-	// numbered, so their order is checked.
 	written, read: [RB_STREAMS]int
 	payload: [16384]u8
 	worst := 0
@@ -45,7 +38,6 @@ h2_receive_buffer_allocation_stays_bounded :: proc(t: ^testing.T) {
 			total += b._bytes
 		}
 		if rand.uint32(generator) % 2 == 0 {
-			// A frame: mostly tiny, sometimes full.
 			size := 1 + int(rand.uint32(generator) % 16384)
 			if rand.uint32(generator) % 3 != 0 {
 				size = 1 + int(rand.uint32(generator) % 600)
@@ -65,7 +57,6 @@ h2_receive_buffer_allocation_stays_bounded :: proc(t: ^testing.T) {
 			receive_buffer_append(buffer, payload[:size])
 			written[i] += size
 		} else if buffer._bytes > 0 {
-			// A partial read of the front.
 			front := receive_buffer_front(buffer)
 			n := 1 + int(rand.uint32(generator) % u32(len(front)))
 			for k in 0 ..< n {
@@ -107,8 +98,6 @@ h2_receive_buffer_allocation_stays_bounded :: proc(t: ^testing.T) {
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
 
-// A reader that keeps up with one-octet frames reuses the tail chunk: the
-// buffer allocates once, not once per frame.
 @(test)
 h2_receive_buffer_keeps_its_emptied_tail_chunk :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator

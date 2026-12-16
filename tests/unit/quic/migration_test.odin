@@ -50,7 +50,6 @@ zero_cid_manager_supports_normal_application_and_nonzero_cid_retirement :: proc(
 			testing.expect_value(t, ingest_from(c, 3, {net.IP4_Loopback, 5000}, packet[:n]), .Discarded)
 			testing.expect_value(t, c.migration.active, 0)
 		} else {
-			// The peer can retire an ID only after an actual NEW_CONNECTION_ID emit.
 			for _ in 0 ..< 3 {
 				sent, se, ready := migration_control(c, 2, packet[:])
 				assert(se == .None && ready && sent > 0)
@@ -280,9 +279,6 @@ cid_limit_and_stale_new_ids_are_bounded :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.migration.peer_sequence, 4)
 }
 
-// A NEW_CONNECTION_ID past active_connection_id_limit closes the connection
-// with CONNECTION_ID_LIMIT_ERROR (0x09), not PROTOCOL_VIOLATION (RFC 9000
-// section 5.1.1).
 @(test)
 cid_limit_violation_closes_with_connection_id_limit_error :: proc(t: ^testing.T) {
 	c: Connection
@@ -311,11 +307,6 @@ cid_limit_violation_closes_with_connection_id_limit_error :: proc(t: ^testing.T)
 	testing.expect_value(t, c.fail_code, u64(0x9))
 }
 
-// A peer that retires faster than this endpoint can acknowledge RETIRE_
-// CONNECTION_ID frames for exceeds the retirements it tracks (CID_CONTROL_
-// SLOTS, at least twice the active_connection_id_limit it advertises). RFC
-// 9000 section 5.1.2 lets that be CONNECTION_ID_LIMIT_ERROR (0x09), and it
-// was reported as PROTOCOL_VIOLATION.
 @(test)
 retirement_queue_overflow_closes_with_connection_id_limit_error :: proc(t: ^testing.T) {
 	c: Connection
@@ -396,11 +387,8 @@ path_response_validates_sent_challenge_origin_on_any_arrival_path :: proc(t: ^te
 	testing.expect(t, m.paths[1].validated && !m.paths[1].challenge_pending)
 	testing.expect(t, !m.paths[2].validated)
 	testing.expect_value(t, m.paths[1].endpoint.port, 2345)
-	// A replay of the consumed token cannot validate its new arrival path.
 	_ = migration_receive(&c, 11, 3, .One_RTT, 5, &p, c.local_cid[:8])
 	testing.expect(t, !m.paths[2].validated)
-	// A small initial probe validates only its origin address; a fresh expanded
-	// challenge is still necessary before promotion/MTU admission.
 	m.paths[3].expires_at = 100
 	m.paths[3].small_challenge = true
 	p.paths[0].token = {
@@ -478,7 +466,6 @@ reset_token_listed :: proc(firsts: [CID_SLOTS]u8, n: int, first: u8) -> bool {
 	return false
 }
 
-// RFC 9000 section 10.3.1: only the tokens of IDs in use are checked.
 @(test)
 reset_tokens_cover_only_peer_ids_in_use :: proc(t: ^testing.T) {
 	c: Connection
@@ -509,10 +496,6 @@ reset_tokens_cover_the_id_of_a_probed_path :: proc(t: ^testing.T) {
 	testing.expect(t, !reset_token_listed(firsts, n, 0xa2), "an unused ID's token is checked")
 }
 
-// RFC 9000 section 18.2: a peer that sends disable_active_migration forbids
-// this endpoint to send from a new local address. migrate refuses, and no
-// path is probed; a new address of the peer (a NAT rebinding) is still
-// answered, since the parameter limits only this endpoint.
 @(test)
 migrate_refuses_when_the_peer_disables_migration :: proc(t: ^testing.T) {
 	c := new(Connection)

@@ -65,15 +65,8 @@ require :: proc(condition: bool, message: string) {
 		quit(1)
 	}
 }
-// The harness's clock for deadlines and durations: time the machine was
-// awake. A suite's timeout bounds the time its tests ran, and nothing runs
-// while the machine sleeps; on macOS time.tick_now (CLOCK_MONOTONIC_RAW) keeps
-// counting through a sleep, so a suite that was running when the lid closed
-// was killed as a timeout the moment the machine woke, with its slowest tests
-// "left undone". CLOCK_UPTIME_RAW stops during a sleep. Linux's
-// CLOCK_MONOTONIC_RAW, which time.tick_now reads there, already does.
 when ODIN_OS == .Darwin {
-	AWAKE_CLOCK :: posix.Clock(8) // CLOCK_UPTIME_RAW
+	AWAKE_CLOCK :: posix.Clock(8)
 }
 
 now_ns :: proc() -> i64 {
@@ -85,8 +78,6 @@ now_ns :: proc() -> i64 {
 		return time.tick_now()._nsec
 	}
 }
-// Published report objects share a map value with their parent. Reserve their
-// bounded field set before publishing so later updates cannot invalidate it.
 OBJECT_FIELDS_MAX :: 64
 object :: proc() -> j.Object {
 	return make(j.Object, 2 * OBJECT_FIELDS_MAX)
@@ -210,7 +201,6 @@ json_bytes :: proc(value: j.Value) -> []u8 {
 
 	return bytes
 }
-// emit writes one control line, to stdout unless a destination is given.
 emit :: proc(prefix: string, value: j.Value, to: ^os.File = nil) {
 	bytes := json_bytes(value)
 	defer delete(bytes)
@@ -294,7 +284,6 @@ main :: proc() {
 		return
 	}
 
-	// Children inherit the selected Core source root and C toolchain.
 	if core := option("--core-root"); core != "" {
 		require(os.set_env("ODIN_ROOT", core) == nil, "Core source root selection failed")
 	}
@@ -387,7 +376,6 @@ child_start :: proc(command: []string, folder, label: string, feed: ^os.File = n
 	require(ee == nil, "stderr creation failed")
 	transcript, te := os.open(join(folder, fmt.tprintf("%s.stdout", label)), {.Create, .Excl, .Write})
 	require(te == nil, "stdout creation failed")
-	// os.pipe returns read,write. Parents retain the input writer/output reader.
 	process, error := os.process_start(
 		{command = command, stdin = input if feed == nil else feed, stdout = child_output, stderr = errors},
 	)
@@ -560,7 +548,6 @@ child_finish :: proc(c: ^Child) {
 	child_record(c, int(state.exit_code))
 }
 run :: proc(command: []string, folder, label: string, timeout := 120 * time.Second, feed: ^os.File = nil) -> string {
-	// Bounded pipe collection shares the same child and cleanup path as controllers.
 	c := child_start(command, folder, label, feed)
 	defer child_stop(c)
 	os.close(c.input)
@@ -606,8 +593,6 @@ run :: proc(command: []string, folder, label: string, timeout := 120 * time.Seco
 	state, error := os.process_wait(c.process, time.Second)
 
 	if error != nil || state.exit_code != 0 {
-		// The job folder holding the command's stderr goes when the tool
-		// stops: the message and the report carry it instead.
 		child_record(c, int(state.exit_code))
 		stderr_path := join(folder, fmt.tprintf("%s.stderr", label))
 		require(false, command_failure(label, int(state.exit_code), error, stderr_path))
@@ -622,12 +607,8 @@ run :: proc(command: []string, folder, label: string, timeout := 120 * time.Seco
 	return strings.clone(string(out[:]))
 }
 
-// The most of a failed command's stderr that command_failure repeats: its end,
-// where a compiler or a test runner says what went wrong.
 COMMAND_FAILURE_STDERR :: 4096
 
-// command_failure says which command failed, how it ended, and the end of what
-// it wrote to stderr_path.
 command_failure :: proc(label: string, exit_code: int, error: os.Error, stderr_path: string) -> string {
 	message := fmt.tprintf("command failed: %s (exit=%d, wait=%v)", label, exit_code, error)
 	data, read := os.read_entire_file(stderr_path, context.temp_allocator)
@@ -668,7 +649,6 @@ collect_sources :: proc(root: string, paths: ^[dynamic]string) {
 	defer os.file_info_slice_delete(files, context.allocator)
 
 	for file in files {
-		// Metrics qualification tests are not compiled into these controllers.
 		if strings.has_suffix(root, "/tests/load/load107/metrics") && file.name == "tests" {
 			continue
 		}
@@ -752,8 +732,6 @@ argument_values :: proc(name: string, fallback: []string) -> []string {
 		append(&values, ..fallback)
 	}; return values[:]
 }
-// The tests the request budget gate runs: src/connection.odin's in
-// tests/unit/connection_test.odin and tests/e2e/async/connection_test.odin.
 BUDGET_UNIT_TESTS ::
 	"async.fresh_operation_deadlines_follow_current_clock_pair," +
 	"async.request_and_lifetime_caps_compose_without_rebasing"
@@ -802,8 +780,6 @@ budget_main :: proc() {
 	for sanitizer in sanitizers {
 		require(sanitizer == "address" || sanitizer == "thread", "unsupported sanitizer")
 
-		// The bridge's request budget and raw transport tests, by name: they
-		// are part of the root package's unit and public API suites.
 		for names, index in ([]string{BUDGET_UNIT_TESTS, BUDGET_E2E_TESTS}) {
 			expected := 2 if index == 0 else 5
 			label := fmt.tprintf("%s-%d", sanitizer, index)
@@ -885,7 +861,6 @@ budget_main :: proc() {
 	verify_copy(ROOT, copy, source)
 	verify_manifest(standard)
 	require(sha(compiler()) == compiler_hash, "compiler changed")
-	// Preserve the complete source and standard-library witnesses in the report.
 	source_json := json_bytes(source)
 	standard_json := json_bytes(standard)
 	defer delete(source_json); defer delete(standard_json)

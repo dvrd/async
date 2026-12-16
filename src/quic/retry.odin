@@ -7,7 +7,6 @@ import "core:encoding/endian"
 import "core:net"
 import "core:sync"
 
-// RFC 9001 section 5.8. v1 fixed key and nonce. Not a traffic secret.
 RETRY_INTEGRITY_KEY :: [16]u8 {
 	0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a, 0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e,
 }
@@ -18,8 +17,6 @@ RETRY_INTEGRITY_NONCE :: [12]u8 {
 
 RETRY_PSEUDO_CAP :: 2048
 
-// original_destination_id is the DCID of the Initial that triggered this Retry.
-// retry_without_tag is the Retry header and token, excluding the 16-byte tag.
 retry_integrity_tag :: proc(
 	dst_tag, original_destination_id, retry_without_tag: []u8,
 	implementation := aes.DEFAULT_IMPLEMENTATION,
@@ -59,7 +56,6 @@ retry_integrity_tag :: proc(
 	return .None
 }
 
-// retry_packet includes its 16-byte tag. Failure leaves no tag copy behind.
 retry_integrity_verify :: proc(
 	original_destination_id, retry_packet: []u8,
 	implementation := aes.DEFAULT_IMPLEMENTATION,
@@ -83,9 +79,6 @@ retry_integrity_verify :: proc(
 	return .None
 }
 
-// Retry tokens carry public connection metadata; the MAC authenticates it and
-// the exact remote endpoint. Keys are supplied by the application, never fixed.
-// A store must stay at a stable address. Do not copy it after initialization.
 RETRY_TOKEN_CAP :: 91
 RETRY_TOKEN_KEY_BYTES :: 32
 RETRY_TOKEN_MAX_AGE :: i64(3600)
@@ -97,12 +90,9 @@ Retry_Token_Error :: enum {
 	Authentication,
 	Expired,
 	Clock,
-	// retry_token_refuse: the store's budget of refusals is spent for now.
 	Limited,
 }
 
-// The budget of retry_token_refuse replies a store sends: a burst, then this
-// many a second.
 RETRY_REFUSAL_BURST :: 64
 RETRY_REFUSAL_PER_SECOND :: 64
 
@@ -129,10 +119,6 @@ Retry_Tokens :: struct {
 	_refusals:           Reset_Rate,
 }
 
-// now and max_age are Unix seconds. A now below one already seen counts as
-// that one: a wall-clock step back does not refuse tokens.
-// One previous key is retained for max_age after rotation. Rotating again evicts
-// the older key; callers needing uninterrupted validity must space rotations.
 retry_tokens_init :: proc(
 	store: ^Retry_Tokens,
 	secret: []u8,
@@ -390,17 +376,6 @@ retry_token_open :: proc(
 	return claims, .None
 }
 
-// retry_token_refuse writes the reply to a client Initial whose token
-// retry_token_open authenticated as this store's but refused as .Expired: an
-// Initial packet with CONNECTION_CLOSE(INVALID_TOKEN), protected with the
-// Initial keys of the client's Destination Connection ID, sent without
-// keeping any state (RFC 9000 section 8.1.2: the server "SHOULD immediately
-// close ... the connection with an INVALID_TOKEN error"). The client stops at
-// once instead of waiting out its handshake timeout, since it must ignore a
-// second Retry. A token that does not authenticate is taken as absent
-// instead (section 8.1.3). Replies are limited to RETRY_REFUSAL_BURST, then
-// RETRY_REFUSAL_PER_SECOND; past that the result is .Limited and nothing is
-// written. now is Unix seconds, as for the other procedures of the store.
 retry_token_refuse :: proc(
 	store: ^Retry_Tokens,
 	dst: []u8,
@@ -445,7 +420,6 @@ retry_token_refuse :: proc(
 	return initial_close_seal(dst, client_destination_id, client_source_id, 0x0b)
 }
 
-// The octets initial_close_seal writes for these connection IDs.
 initial_close_size :: proc(client_destination_id, client_source_id: []u8) -> int {
 	header: [64]u8
 	hn, _, he := long_header_encode_v1(
@@ -463,13 +437,6 @@ initial_close_size :: proc(client_destination_id, client_source_id: []u8) -> int
 	return hn + 4 + 16
 }
 
-// An Initial packet carrying CONNECTION_CLOSE of type 0x1c with the
-// transport error code (one octet, under 64: INVALID_TOKEN 0x0b,
-// CONNECTION_REFUSED 0x02), no frame type and no reason, protected with the
-// Initial keys of the client's Destination Connection ID and addressed back
-// to its Source Connection ID: a server's answer to a handshake it keeps no
-// state for. Not ack-eliciting, so the datagram needs no padding (RFC 9000
-// section 14.1). Written into dst, which it neither keeps nor grows.
 initial_close_seal :: proc(
 	dst, client_destination_id, client_source_id: []u8,
 	code: u8,
@@ -664,7 +631,6 @@ reset_secrets_init :: proc(
 	return .None
 }
 
-// A now below one already seen counts as that one. Returns the time to use.
 reset_clock :: proc(s: ^Reset_Secrets, now: i64) -> (i64, Reset_Error) {
 	if !s._initialized {
 		return 0, .Invalid
@@ -865,7 +831,6 @@ reset_cid_acquire :: proc(
 	return {}, .Capacity
 }
 
-// A fresh connection id in dst, marked with shard (cid_mark), and its lease.
 reset_cid_issue :: proc(
 	s: ^Reset_Secrets,
 	dst: []u8,
@@ -925,7 +890,7 @@ reset_cid_release :: proc(
 reset_rate_take :: proc(bucket: ^Reset_Rate, rate, burst: u32, now: i64) -> bool {
 	elapsed := u64(now - bucket.at)
 	ceiling := u64(burst) * 1000
-	// Saturate before multiplying elapsed by rate.
+
 	if elapsed >= ceiling / u64(rate) + 1 {
 		bucket.tokens = ceiling
 	} else {

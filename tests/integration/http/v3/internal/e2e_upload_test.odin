@@ -9,18 +9,17 @@ import "core:time"
 
 E2E_Upload :: struct {
 	total, at: int,
-	fail_at:   int, // returns false once this many bytes were produced; <0 never
-	short_at:  int, // returns 0, true (early EOF) at this offset; <0 never
-	chunk:     int, // largest read; 0 = whatever is asked
+	fail_at:   int,
+	short_at:  int,
+	chunk:     int,
 	reads:     int,
-	delay:     time.Duration, // slept before every read
+	delay:     time.Duration,
 }
 e2e_upload_read :: proc(data: rawptr, dst: []u8) -> (int, bool) {
 	u := cast(^E2E_Upload)data
 	u.reads += 1
 
 	if u.delay > 0 {
-		// Spun, not slept: the scheduler's sleep is too coarse for a budget test.
 		for started := time.tick_now(); time.tick_since(started) < u.delay; {
 		}
 	}
@@ -85,19 +84,12 @@ e2e_upload_check :: proc(t: ^testing.T, result: ^Client_Result, what: string, si
 	return ok
 }
 
-// Scenario 2a: uploads at every boundary through `body` and through `upload`,
-// up to the configured request body limit, then one octet over it.
 @(test)
 e2e_uploads_at_size_boundaries_by_body_and_by_source :: proc(t: ^testing.T) {
 	LIMIT :: 300000
 	f := new(E2E)
 	defer free(f)
 
-	// The request budget is not under test: a blocking lane reads its upload
-	// source once a turn and waits up to its receive timeout (40 ms) for an
-	// ACK between turns, so the 7-octet source moved only 6200-8176 of its
-	// 8191 octets in the default 30 s at load 430-614 and the server rightly
-	// reset the request. E2E_EXCHANGE_WAIT bounds the exchange instead.
 	if !e2e_start(t, f, {max_request_body = LIMIT, request_timeout = 10 * E2E_EXCHANGE_WAIT}) {
 		return
 	}
@@ -171,9 +163,6 @@ e2e_uploads_at_size_boundaries_by_body_and_by_source :: proc(t: ^testing.T) {
 	e2e_expect_idle(t, f, pool, "after uploads")
 	testing.expect_value(t, f.calls, count)
 
-	// One octet over the limit: the request is answered 413 without its
-	// handler, by a declared length (modes 0 and 1) and by the DATA it sends
-	// (mode 2), and the connection stays usable.
 	for mode in 0 ..< 3 {
 		source := E2E_Upload {
 			total    = LIMIT + 1,
@@ -216,8 +205,6 @@ e2e_uploads_at_size_boundaries_by_body_and_by_source :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.listener.admitted, u64(1))
 }
 
-// One mebibyte each way on one connection, which both ends adopted with the
-// flow-control windows they advertise.
 @(test)
 e2e_mebibyte_upload_and_download_use_the_advertised_windows :: proc(t: ^testing.T) {
 	SIZE :: 1 << 20
@@ -238,8 +225,6 @@ e2e_mebibyte_upload_and_download_use_the_advertised_windows :: proc(t: ^testing.
 	defer delete(data)
 	e2e_fill(data, 0)
 
-	// Upload: the server echoes the body, so every returned byte is checked
-	// against what was sent.
 	echo := e2e_sink()
 	echo_sink := Body_Sink {
 		data  = &echo,
@@ -255,7 +240,6 @@ e2e_mebibyte_upload_and_download_use_the_advertised_windows :: proc(t: ^testing.
 	testing.expectf(t, seen_sum == e2e_sum(data), "upload: server saw other bytes")
 	testing.expectf(t, echo.bytes == SIZE && echo.bad_at < 0, "upload: echoed %d bytes, first bad at %d", echo.bytes, echo.bad_at)
 
-	// Download.
 	sink := e2e_sink()
 	download_sink := Body_Sink {
 		data  = &sink,
@@ -266,7 +250,6 @@ e2e_mebibyte_upload_and_download_use_the_advertised_windows :: proc(t: ^testing.
 	testing.expectf(t, sink.bytes == SIZE && sink.bad_at < 0, "download: %d bytes, first bad at %d", sink.bytes, sink.bad_at)
 	testing.expect_value(t, result.handshakes, 1)
 
-	// Both ends adopted the connection with the windows they advertise.
 	client_windows := 0
 
 	for &slot in pool.slots {
@@ -303,8 +286,6 @@ e2e_follow :: proc(t: ^testing.T, f: ^E2E, pool: ^Pool, result: ^Client_Result, 
 	testing.expectf(t, result.trailer_count == 0 && result.altsvc_len == 0, "%s: stale metadata", after)
 }
 
-// Scenario 2b: failing sources, pending and failing handlers, a failing
-// producer, each followed by an ordinary exchange on the same lane.
 @(test)
 e2e_failed_upload_source_stays_on_its_stream :: proc(t: ^testing.T) {
 	f := new(E2E)
@@ -326,7 +307,6 @@ e2e_failed_upload_source_stays_on_its_stream :: proc(t: ^testing.T) {
 	follow :: e2e_follow
 	calls := 0
 
-	// Source failure and early EOF at several offsets.
 	for size in ([?]int{1, 1024, 1025, 70000, 200000}) {
 		for at in ([?]int{0, 1, 1024, 60000}) {
 			if at >= size {
@@ -367,8 +347,6 @@ e2e_failed_upload_source_stays_on_its_stream :: proc(t: ^testing.T) {
 	testing.expectf(t, f.death_count == 0, "the server ended a connection: %v", f.deaths[:f.death_count])
 }
 
-// Scenario 2b: pending and failing handlers and a failing producer, each
-// followed by an ordinary exchange on the same lane.
 @(test)
 e2e_handler_and_producer_failures_stay_on_their_stream :: proc(t: ^testing.T) {
 	f := new(E2E)
@@ -390,7 +368,6 @@ e2e_handler_and_producer_failures_stay_on_their_stream :: proc(t: ^testing.T) {
 	calls := 0
 	follow :: e2e_follow
 
-	// A handler that answers later, with and without an upload.
 	for size in ([?]int{0, 5000, 200000}) {
 		for target in ([?]string{"/pend/1", "/pend/200", "/wait/150"}) {
 			e2e_exchange(f, pool, {method = "POST", target = target, body = data[:size]}, result = result)
@@ -402,7 +379,6 @@ e2e_handler_and_producer_failures_stay_on_their_stream :: proc(t: ^testing.T) {
 		}
 	}
 
-	// A handler that fails.
 	for size in ([?]int{0, 5000, 200000}) {
 		e2e_exchange(f, pool, {method = "POST", target = "/fail", body = data[:size]}, result = result)
 		testing.expectf(t, result.error == .Peer_Reset && result.status == 0, "failed handler with %d: %v %q status %d", size, result.error, e2e_reason(result), result.status)
@@ -411,7 +387,6 @@ e2e_handler_and_producer_failures_stay_on_their_stream :: proc(t: ^testing.T) {
 		calls += 2
 	}
 
-	// A producer that fails part-way.
 	for at in ([?]int{0, 1, 1024, 1025, 8192, 70000}) {
 		target_buf: [64]u8
 		sink_state := e2e_sink()
@@ -435,11 +410,6 @@ e2e_handler_and_producer_failures_stay_on_their_stream :: proc(t: ^testing.T) {
 	testing.expectf(t, f.death_count == 0, "the server ended a connection: %v", f.deaths[:f.death_count])
 }
 
-// A response stream the server resets (a failing handler or producer) is the
-// peer's reset, not a malformed response (RFC 9114 sections 4.1.1 and 8.1):
-// the exchange fails .Peer_Reset and client_result's reset_code keeps the
-// reset's code, which the transport forgets once the stream is reaped. An
-// exchange that ends normally carries no code.
 @(test)
 e2e_response_reset_keeps_the_peer_code :: proc(t: ^testing.T) {
 	f := new(E2E)
@@ -467,9 +437,6 @@ e2e_response_reset_keeps_the_peer_code :: proc(t: ^testing.T) {
 
 }
 
-// The server resets only its response (RESET_STREAM with H3_INTERNAL_ERROR,
-// no STOP_SENDING) while the request body is still being sent, as the hook
-// below does to every request stream it has received octets on.
 response_reset_hook :: proc(f: ^E2E) {
 	for peer in f.listener.peers {
 		if peer == nil || !peer.adopted {
@@ -484,11 +451,6 @@ response_reset_hook :: proc(f: ^E2E) {
 	}
 }
 
-// The client answers a server's reset of the response, while its upload is
-// still being sent, by cancelling the request (RFC 9114 section 4.1.1:
-// RESET_STREAM with H3_REQUEST_CANCELLED), never with H3_MESSAGE_ERROR as if
-// the response were malformed, and sends no STOP_SENDING for the direction
-// the server already reset (RFC 9000 section 3.5).
 @(test)
 e2e_response_reset_mid_upload_cancels_the_request :: proc(t: ^testing.T) {
 	f := new(E2E)
@@ -523,8 +485,6 @@ e2e_response_reset_mid_upload_cancels_the_request :: proc(t: ^testing.T) {
 	testing.expectf(t, reset && code == u64(Error_Code.H3_Internal_Error), "reset code %v", result.reset_code)
 	testing.expectf(t, source.at < source.total, "the upload was whole (%d bytes) before the reset", source.at)
 
-	// The client is not pumped between exchanges: its record of the request
-	// stream still holds what it sent.
 	seen := false
 
 	for &slot in pool.slots {
@@ -546,8 +506,6 @@ e2e_response_reset_mid_upload_cancels_the_request :: proc(t: ^testing.T) {
 	testing.expect(t, seen, "the client's record of the request stream")
 }
 
-// Scenario 2c: a request the server answers before reading its upload (431
-// for the field section): the response arrives and the lane goes on.
 @(test)
 e2e_early_response_to_an_upload_is_delivered :: proc(t: ^testing.T) {
 	f := new(E2E)
@@ -615,13 +573,6 @@ e2e_early_response_to_an_upload_is_delivered :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.listener.admitted, u64(1))
 }
 
-// A blocking lane whose read source has the next chunk at once, and the
-// stream credit to send it, goes on pulling instead of waiting out its 40 ms
-// receive timeout between chunks: a source of 7-octet chunks moved about
-// 7 KB in 30 s that way on a loaded host, and the server's request budget
-// reset it. The server is held still (no ACK comes) until the client read
-// the whole source, so every receive the lane makes meanwhile would time
-// out; counted (Client.upload_ready_waits), not timed.
 E2E_Pull_Pause :: struct {
 	source: ^E2E_Upload,
 	armed:  bool,
@@ -634,8 +585,6 @@ e2e_pull_pause_hook :: proc(f: ^E2E) {
 		return
 	}
 	pause.waited = true
-	// A hang guard only: the client reads the whole source while the server
-	// says nothing.
 	for started := time.tick_now(); time.tick_since(started) < 30 * time.Second; {
 		if sync.atomic_load(&pause.source.at) >= pause.source.total {
 			break
@@ -672,7 +621,6 @@ e2e_blocking_lane_pulls_a_ready_source_without_waiting_in_receive :: proc(t: ^te
 	defer pool_close(pool)
 	result := new(Client_Result)
 	defer free(result)
-	// The handshake first, on a server that is not held.
 	e2e_exchange(f, pool, {method = "GET", target = "/fix/10"}, result = result)
 	testing.expectf(t, result.error == .None && result.status == 200, "warm-up: %v %d", result.error, result.status)
 	lane: ^Client
@@ -701,16 +649,9 @@ e2e_blocking_lane_pulls_a_ready_source_without_waiting_in_receive :: proc(t: ^te
 	testing.expectf(t, lane.upload_ready_waits == 0, "the lane waited out its receive timeout %d times with a chunk ready to read", lane.upload_ready_waits)
 }
 
-// The server of e2e_blocking_lane_waits_once_the_peer_closed_under_an_upload:
-// once the request stream opened it writes the first octets of a HEADERS frame on
-// the request stream, and once the client acknowledged them it closes the
-// connection with H3_NO_ERROR, so the client holds a response it can never
-// complete while its read source still has octets to give.
 E2E_Close_Under_Upload :: struct {
 	step:   int,
 	closed: bool,
-	// Turns the client lane ran after the close (its cancel callback, which
-	// client_pump calls on every turn).
 	turns:  int,
 }
 
@@ -728,8 +669,6 @@ e2e_close_under_upload_hook :: proc(f: ^E2E) {
 	if live == nil {
 		return
 	}
-	// The handler runs only once the whole body arrived: the connection's
-	// stream slot tells that the request began.
 	began := false
 	for slot_at in 0 ..< LIVE_STREAMS {
 		slot := live_slot_at(live, slot_at) or_continue
@@ -740,7 +679,6 @@ e2e_close_under_upload_hook :: proc(f: ^E2E) {
 	}
 	switch s.step {
 	case 0:
-		// HEADERS, a length of 32, and 3 of those octets.
 		partial := []u8{0x01, 32, 0x00, 0x00, 0xc0 | 25}
 		wrote, e := bounded_stream_write(&live.transport, 0, partial, false)
 		assert(wrote == len(partial) && e == .None)
@@ -756,18 +694,8 @@ e2e_close_under_upload_hook :: proc(f: ^E2E) {
 	}
 }
 
-// Turns a lane may take after the close: one receive timeout (40 ms) each,
-// over the exchange's budget below, is some 125; a lane that spins without
-// waiting takes thousands even on a loaded host.
 E2E_CLOSED_TURNS_MAX :: 1000
 
-// A blocking lane whose read source has octets left, when the server closes
-// cleanly with a response it can never complete in the lane's buffer: the
-// drive has nothing to send on a draining connection, and a lane that went
-// on taking its socket without waiting, because its source looked ready to
-// read, spun through the rest of the request's deadline. The lane waits in
-// receive between turns; counted (the request's cancel callback runs once a
-// turn), not timed.
 @(test)
 e2e_blocking_lane_waits_once_the_peer_closed_under_an_upload :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)

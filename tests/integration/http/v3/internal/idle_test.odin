@@ -42,7 +42,6 @@ h3_idle_unauthenticated_initial_does_not_refresh_and_release_is_once :: proc(t: 
 	bad[len(bad) - 1] ~= 1
 	live_ingest(s, bad[:])
 	testing.expect(t, s.idle.last_activity == before && !s.dead)
-	// Explicitly owned producer state is released exactly once by quiet expiry.
 	_ = live_in_stream(s, 0)
 	live_slot(s, 0).dispatched = true
 	s.idle.last_activity = transport_now() - 40000
@@ -89,15 +88,11 @@ h3_server_request_budget_is_not_connection_idle_and_handshake_closes :: proc(t: 
 	assert(listener_step(listener))
 	testing.expect(t, listener.peers[0] != nil && !listener.peers[0].dead)
 	s := live_of(listener.peers[0])
-	// The deadline moved by hand: the connection is due now, as its due
-	// time and entry would make it when the real deadline came.
 	s.handshake_deadline = transport_now() - 1
 	s.next_due_us = transport_us(s.handshake_deadline)
 	server_ready_enter(s)
 	assert(listener_step(listener))
 	testing.expect(t, s.timeout_closing && s.timeout_sent && !s.dead && live_of(listener.peers[0]) == s)
-	// The local handshake deadline emits protected Initial CONNECTION_CLOSE,
-	// rather than silently abandoning before the advertised idle commitment.
 	h: quic.Handshake
 	memory: [3][64]u8
 	assert(quic.handshake_init(&h, .Client, []string{"h3"}, memory[0][:], memory[1][:], memory[2][:]) == .None)
@@ -144,10 +139,6 @@ h3_server_request_budget_is_not_connection_idle_and_handshake_closes :: proc(t: 
 	testing.expect(t, listener.peers[0] == nil)
 }
 
-// A handshake whose client went silent ends at its idle timeout, though the
-// listener passes it by until it is due: the idle timer is one of its due
-// times, which the listener wakes for on its own. Before, a handshake passed
-// by waited for its handshake deadline (here 20 s) instead.
 @(test)
 h3_silent_handshake_ends_at_its_idle_timeout :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
@@ -182,8 +173,6 @@ h3_silent_handshake_ends_at_its_idle_timeout :: proc(t: ^testing.T) {
 	assert(listener.admitted == 1)
 	started := time.tick_now()
 
-	// The listener runs as a host runs it: a step, then a wait until its
-	// next due time.
 	for listener_occupied(listener) > 0 && time.tick_since(started) < 8 * time.Second {
 		assert(listener_step(listener))
 		due, armed, _ := listener_next_due(listener)
@@ -196,7 +185,5 @@ h3_silent_handshake_ends_at_its_idle_timeout :: proc(t: ^testing.T) {
 		time.sleep(wait)
 	}
 
-	// The idle period is at least three probe timeouts (RFC 9000 section
-	// 10.1): about 3 s before the first RTT sample.
 	testing.expectf(t, listener_occupied(listener) == 0, "the handshake held its slot %v", time.tick_since(started))
 }

@@ -85,8 +85,6 @@ brotli_encode_levels_order_by_size :: proc(t: ^testing.T) {
 
 @(test)
 brotli_round_trips_across_meta_blocks :: proc(t: ^testing.T) {
-	// Every meta-block has its own prefix codes; nothing may leak from one
-	// to the next.
 	sample := #load(ODIN_ROOT + "core/unicode/tables.odin")
 
 	for level in 0 ..= 11 {
@@ -118,7 +116,6 @@ brotli_compress_to_slice_matches_every_level :: proc(t: ^testing.T) {
 			data := deflate_sample(kind, size)
 			defer delete(data)
 
-			// Bytes past the bound that no level may write.
 			GUARD :: 64
 			bound := brotli_compress_bound(size)
 			guarded := make([]u8, bound + GUARD)
@@ -145,7 +142,6 @@ brotli_compress_to_slice_matches_every_level :: proc(t: ^testing.T) {
 				slice_error: Error
 
 				if Brotli_Level(level) <= PLAIN_LEVEL_MAX {
-					// These levels work from the state alone.
 					context.allocator = runtime.panic_allocator()
 					written, slice_error = brotli_compress(state, output, data, Brotli_Level(level))
 				} else {
@@ -186,7 +182,6 @@ brotli_compress_checks_its_arguments :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, brotli_compress_to_dynamic(nil, data), Error(core_compress.General_Error.Incompatible_Options))
 
-	// The output is overwritten, not appended to.
 	packed: [dynamic]u8
 	defer delete(packed)
 
@@ -198,7 +193,6 @@ brotli_compress_checks_its_arguments :: proc(t: ^testing.T) {
 	testing.expect(t, bytes.equal(packed[:], output[:written]))
 }
 
-// Real files from this repository: text and binary, from a few hundred bytes to 2 MiB.
 Corpus_File :: struct {
 	name: string,
 	data: []u8,
@@ -213,7 +207,6 @@ BROTLI_CORPUS := [?]Corpus_File {
 	{name = "tests/testdata/compress/payload.bin", data = #load("../../tests/testdata/compress/payload.bin"), text = false},
 	{name = "core/unicode/tables.odin", data = #load(ODIN_ROOT + "core/unicode/tables.odin"), text = true},
 	{name = "src/compress/dictionary.bin", data = #load("../../src/compress/dictionary.bin"), text = false},
-	// No tracked file is near 2 MiB: the last entry is built by brotli_corpus_init from the sources below.
 	{name = "concatenated tracked sources", data = nil, text = true},
 }
 
@@ -262,7 +255,6 @@ brotli_corpus_init :: proc "contextless" () {
 	BROTLI_CORPUS[len(BROTLI_CORPUS) - 1].data = joined
 }
 
-// Above this size Optimal is too slow for the test budget.
 BROTLI_CORPUS_OPTIMAL_LIMIT :: 1 << 20
 
 @(test)
@@ -311,16 +303,9 @@ brotli_corpus_levels_stay_monotonic :: proc(t: ^testing.T) {
 	}
 }
 
-// Tests that take minutes: -define:BROTLI_LONG_TESTS=true runs them.
 BROTLI_LONG_TESTS :: #config(BROTLI_LONG_TESTS, false)
 BROTLI_OPTIMAL_LEVELS := [?]Brotli_Level{Brotli_Level(10), .Optimal}
 
-// Input that makes the optimal levels store many matches. Two parts, again
-// and again: 64 KiB of random 'a' and 'b', where a position meets matches of
-// many lengths, then records R[:k] ++ [separator] for k from 330 down to 250
-// and R[:330] last. R's octets are 0x80 and up and every separator below, so
-// the positions of the last record meet older records with ever longer
-// prefixes on the way down their tree.
 brotli_adversarial_sample :: proc(size: int, allocator := context.allocator) -> []u8 {
 	data := make([]u8, size, allocator)
 	state := u64(0x9e3779b97f4a7c15)
@@ -342,7 +327,6 @@ brotli_adversarial_sample :: proc(size: int, allocator := context.allocator) -> 
 		}
 
 		for length := 330; length >= 249 && index < size; length -= 1 {
-			// The last record is the whole of R.
 			whole := record[:330 if length == 249 else length]
 			index += copy(data[index:], whole)
 
@@ -371,7 +355,6 @@ brotli_expect_round_trip :: proc(t: ^testing.T, data: []u8, level: Brotli_Level,
 
 @(test)
 brotli_optimal_levels_round_trip_several_sub_blocks :: proc(t: ^testing.T) {
-	// One meta-block parsed in two sub-blocks whose commands are joined.
 	data := BROTLI_CORPUS[len(BROTLI_CORPUS) - 1].data[:OPTIMAL_BLOCK + OPTIMAL_BLOCK / 2]
 
 	for level in BROTLI_OPTIMAL_LEVELS {
@@ -396,8 +379,6 @@ brotli_optimal_levels_past_the_window :: proc(t: ^testing.T) {
 		return
 	}
 
-	// The window clamps at 24 bits: the tail repeats the head from further
-	// back than any distance may reach.
 	head :: 1 << 16
 	size := 1 << 24 + head
 	data := make([]u8, size)
@@ -446,22 +427,10 @@ brotli_split_signals_are_bounded_per_window :: proc(t: ^testing.T) {
 	testing.expect_value(t, split_stream(&e, literals, LITERAL_ALPHABET, .Literal, &split), nil)
 	testing.expect(t, split.count > 1)
 
-	// One octet of ids per symbol, a window of signals for 100 histograms
-	// (13 octets a symbol) and under half a mebibyte of histograms and
-	// clustering.
 	bound := len(literals) + SPLIT_SIGNAL_WINDOW * 13 + 1 << 19
 	testing.expectf(t, track.peak_memory_allocated <= i64(bound), "peak %d over %d", track.peak_memory_allocated, bound)
 }
 
-// The measured peaks of encoding 1 MiB, as coding_encode_smaller does, at
-// level 11 (its best) and level 4 (its quick level), with 5 % of room. Level
-// 11's is the worse of the adversarial input and corpus text (118.9 and 118.3
-// MiB): the optimal parser's tables, 64 octets per input octet (a Node of 32;
-// a cost, a literal sum and the forest's two children of 8 each; a match
-// start and a literal cost of 4 each) and 0.5 MiB of tree roots; its match
-// cache, reserved for OPTIMAL_MATCHES_PER_BYTE matches of 12 octets per octet
-// (48 MiB); and about 6 MiB of commands, symbol streams, split signals,
-// output and prefix-code scratch.
 BROTLI_BEST_PEAK_MEASURED :: 124_625_779
 BROTLI_QUICK_PEAK_MEASURED :: 6_710_989
 
@@ -489,8 +458,6 @@ brotli_best_stays_within_its_memory_bound :: proc(t: ^testing.T) {
 	}
 }
 
-// Refuses the allocation numbered fail_at, counted from one, and passes every
-// other request to backing.
 Brotli_Failing_Allocator :: struct {
 	backing:        mem.Allocator,
 	count, fail_at: int,
@@ -521,8 +488,6 @@ brotli_failing_allocate :: proc(
 	return state.backing.procedure(state.backing.data, mode, size, alignment, old_memory, old_size, loc)
 }
 
-// Whether the literals of `data` split into several block types at `level`,
-// so that gather weighs that split against none.
 brotli_literals_split :: proc(t: ^testing.T, data: []u8, level: Brotli_Level) -> bool {
 	e: Brotli_Encoder
 	brotli_encoder_begin(&e, data, level)
@@ -547,7 +512,6 @@ brotli_literals_split :: proc(t: ^testing.T, data: []u8, level: Brotli_Level) ->
 
 @(test)
 brotli_compress_frees_everything_when_an_allocation_fails :: proc(t: ^testing.T) {
-	// Text then noise: the optimal levels split the literals in two.
 	noise := deflate_sample(0, 4096)
 	defer delete(noise)
 
@@ -561,7 +525,6 @@ brotli_compress_frees_everything_when_an_allocation_fails :: proc(t: ^testing.T)
 		testing.expectf(t, brotli_literals_split(t, input, level), "level %d: the literals did not split", int(level))
 	}
 
-	// Levels 0, 4 and 6 build no optimal parser: the controls.
 	for level in ([?]Brotli_Level{.Fastest, Brotli_Level(4), .Default, Brotli_Level(10), .Optimal}) {
 		for fail_at := 1; ; fail_at += 1 {
 			track: mem.Tracking_Allocator

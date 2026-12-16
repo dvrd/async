@@ -1,10 +1,5 @@
-// Monotonic idle lifetime, independent of request and handshake budgets.
-
 package quic
 
-// The timeouts are milliseconds, as transport parameters give them; times
-// (now, last_activity, a PTO) count units_per_ms to the millisecond: 1, the
-// default, for a clock of milliseconds, MICROS for a connection's.
 Idle_State :: struct {
 	initialized:        bool,
 	local_ms, peer_ms:  u64,
@@ -13,7 +8,6 @@ Idle_State :: struct {
 	units_per_ms:       i64,
 }
 
-// state with its times counted in units_per_ms to the millisecond.
 idle_rescaled :: proc(state: Idle_State, units_per_ms: i64) -> Idle_State {
 	result := state
 	from := max(state.units_per_ms, 1)

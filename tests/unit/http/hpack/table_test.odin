@@ -5,8 +5,6 @@ import "core:testing"
 import "core:crypto/sha2"
 import "core:mem"
 
-// The name at a live index, read into dst through table_ref as the decoder
-// reads it.
 table_test_name :: proc(table: ^Table, index: u64, dst: []u8) -> (string, bool) {
 	ref, found := table_ref(table, index)
 
@@ -23,7 +21,6 @@ table_test_name :: proc(table: ^Table, index: u64, dst: []u8) -> (string, bool) 
 	return string(dst[:ref.name_size]), true
 }
 
-// Original linear scan of indices 1..static+dynamic, the oracle for encoder_find.
 find_reference :: proc(table: ^Table, field: Field) -> (full, name: u64) {
 	scratch: [256]u8
 
@@ -100,8 +97,6 @@ table_test_static_and_rfc :: proc(t: ^testing.T) {
 	defer table_destroy(&static)
 	context.allocator = mem.panic_allocator()
 	context.temp_allocator = mem.panic_allocator()
-	// Independent Go1.27.3 static-table oracle, canonical name+NUL+value+LF
-	// over all61 AppendixA rows. Source/digest evidence in hpack-table/.
 	hash: sha2.Context_256
 	sha2.init_256(&hash)
 
@@ -163,7 +158,6 @@ table_test_static_and_rfc :: proc(t: ^testing.T) {
 	table: Table
 	testing.expect_value(t, table_init(&table, 4096, rt.heap_allocator()), nil)
 	defer table_destroy(&table)
-	// RFC7541 C.3.1–C.3.3 decoded dynamic table states, not self-roundtrips.
 	for sample in ([]struct {
 			field: Field,
 			size:  u32,
@@ -195,8 +189,6 @@ table_test_alias_and_limits :: proc(t: ^testing.T) {
 	testing.expect_value(t, table_insert(&table, {name = "longername", value = "keep"}), nil)
 	old, found := table_get(&table, 63, scratch[:])
 	testing.expect(t, found)
-	// A read field is a copy: it stays valid while its own entry is evicted by
-	// the insertion that uses it as source.
 	testing.expect_value(t, table_insert(&table, {name = old.name, value = "new-value"}), nil)
 	testing.expect_value(t, old.name, "x")
 	testing.expect_value(t, old.value, "old")
@@ -204,8 +196,6 @@ table_test_alias_and_limits :: proc(t: ^testing.T) {
 	table_test_field(t, &table, 63, "longername", "keep")
 	_, evicted := table_get(&table, 64, scratch[:])
 	testing.expect(t, !evicted)
-	// No procedure hands out table storage; a source that overlaps it anyway is
-	// rejected before any eviction, even when only one octet overlaps.
 	before := table_test_view(&table)
 
 	for field in ([3]Field {
@@ -219,18 +209,14 @@ table_test_alias_and_limits :: proc(t: ^testing.T) {
 
 	table_test_field(t, &table, 62, "x", "new-value")
 	table_test_field(t, &table, 63, "longername", "keep")
-	// Destination shorter than name+value: nothing is written past it.
 	sizes_name, sizes_value, sized := table_sizes(&table, 62)
 	testing.expect(t, sized && sizes_name == 1 && sizes_value == 9)
 	short := [10]u8{0 ..< 10 = 0xaa}
 	_, fits := table_get(&table, 62, short[:9])
 	testing.expect(t, !fits)
 	testing.expect_value(t, short, [10]u8{0 ..< 10 = 0xaa})
-	// One lookup gives what the decoder reads of an index: a dynamic
-	// entry's place in the ring, a static entry's own strings.
 	ref, referenced := table_ref(&table, 62)
 	testing.expect(t, referenced && !ref.static && ref.name_size == 1 && ref.value_size == 9)
-	// Inserted without facts, as an encoder inserts: none are worked out.
 	testing.expect_value(t, ref.facts, Field_Facts{})
 	table_read(&table, ref.offset, short[:1])
 	testing.expect_value(t, short[0], u8('x'))
@@ -260,7 +246,6 @@ table_test_alias_and_limits :: proc(t: ^testing.T) {
 	testing.expect_value(t, table_set_allowed(&table, 101), .Invalid_Table_Update)
 	testing.expect_value(t, table_set_allowed(&table, 100), nil)
 	testing.expect_value(t, table_set_max(&table, 100), nil)
-	// A copied field can replace the very entry it was read from.
 	testing.expect_value(t, table_insert(&table, {name = "self", value = "bytes"}), nil)
 	testing.expect_value(t, table_set_max(&table, 41), nil)
 	self, exists := table_get(&table, 62, scratch[:])
@@ -348,8 +333,6 @@ table_test_failure_and_owner :: proc(t: ^testing.T) {
 			data      = &fail,
 		}
 
-		// Init reserves nothing; the first insertion grows both rings, and a
-		// growth that fails at either allocation leaves the table as it was.
 		table: Table
 		testing.expect_value(t, table_init(&table, 128, allocator), nil)
 		testing.expect_value(t, fail.allocations, 0)
@@ -487,7 +470,7 @@ table_test_unpublished_grants :: proc(t: ^testing.T) {
 		for point in 1 ..= 2 {
 			if mode == .Misaligned_Success && point == 1 {
 				continue
-			} // Byte alignment1 cannot be violated.
+			}
 			track: mem.Tracking_Allocator
 			mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 			backing := mem.tracking_allocator(&track)
@@ -497,7 +480,6 @@ table_test_unpublished_grants :: proc(t: ^testing.T) {
 				fail_at = point,
 			}
 
-			// A malformed grant to a growth publishes no ring.
 			table: Table
 			allocator := mem.Allocator{procedure = table_test_grant_allocator, data = &grant}
 			testing.expect_value(t, table_init(&table, 128, allocator), nil)
@@ -505,7 +487,6 @@ table_test_unpublished_grants :: proc(t: ^testing.T) {
 			testing.expect_value(t, error, mem.Allocator_Error.Out_Of_Memory)
 			view := table_test_view(&table)
 			testing.expect(t, view.reserved_bytes == 0 && view.entries == 0)
-			// Inspect BEFORE fixture cleanup; freeing afterward cannot hide leak.
 			testing.expect_value(t, track.current_memory_allocated, i64(0))
 			table_destroy(&table)
 
@@ -534,8 +515,6 @@ table_test_arena_and_maximum :: proc(t: ^testing.T) {
 	)
 	table: Table
 	testing.expect_value(t, table_init(&table, 512, mem.dynamic_arena_allocator(&arena)), nil)
-	// Grown to its whole size first: 480 octets and 16 slots, then a round of
-	// the loop below to the octets its entries reach; no growth is left.
 	whole: [480]u8
 	testing.expect_value(t, table_insert(&table, {value = string(whole[:])}), nil)
 	for _ in 0 ..< 16 {
@@ -560,10 +539,9 @@ table_test_arena_and_maximum :: proc(t: ^testing.T) {
 	testing.expect_value(t, track.current_memory_allocated, physical)
 	testing.expect_value(t, track.total_allocation_count, allocations)
 	table_destroy(&table)
-	testing.expect_value(t, track.current_memory_allocated, physical) // Arena free is a no-op.
+	testing.expect_value(t, track.current_memory_allocated, physical)
 	mem.dynamic_arena_destroy(&arena)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
-	// True maximum logical entry fits reserved bytes and can evict itself safely.
 	value := make([]u8, int(MAX_TABLE_BYTES) - 32, backing)
 
 	for &b, i in value {
@@ -611,8 +589,6 @@ table_test_reentrant_allocator :: proc(
 	state := cast(^Table_Test_Reentry)data
 	if mode == .Free && !state.released {
 		state.released = true
-		// The real table header disappears in the first allocator callback.
-		// No access to it is permitted while releasing the remaining backing.
 		table_destroy(state.owner)
 		free(state.owner, rt.heap_allocator())
 		state.owner = nil
@@ -652,8 +628,6 @@ hpack_table_state :: proc(t: ^testing.T) {
 	table_test_unpublished_grants(t)
 }
 
-// Reference dynamic table straight from RFC7541 section4: fields newest first,
-// each a borrowed view of an immutable source, shifted on every insertion.
 Ring_Model :: struct {
 	fields:  [dynamic]Field,
 	logical: u32,
@@ -713,7 +687,6 @@ ring_random :: proc(random: ^Ring_Random, bound: int) -> int {
 	return int(random.state % u64(bound))
 }
 
-// Whole-table comparison through every read path, plus the ring invariants.
 ring_test_same :: proc(t: ^testing.T, table: ^Table, model: ^Ring_Model, scratch: []u8, step: int) -> bool {
 	stats, _ := table_stats(table)
 	same := stats.entries == len(model.fields) && stats.logical_bytes == model.logical && stats.max_bytes == model.maximum
@@ -789,7 +762,6 @@ hpack_table_ring_matches_reference_on_random_sequences :: proc(t: ^testing.T) {
 				testing.expect_value(t, table_set_max(&table, capacity), nil)
 				model.maximum = capacity
 			case:
-				// Few distinct names so they collide, values up to and past the table.
 				name_size := ring_random(&random, 13)
 				value_size := ring_random(&random, 40)
 
@@ -837,7 +809,6 @@ hpack_table_ring_matches_reference_on_random_sequences :: proc(t: ^testing.T) {
 			emptied += int(table._count == 0)
 		}
 
-		// The sequences really exercise the wrapped paths, not only the model.
 		if capacity >= 257 {
 			testing.expect(t, name_wraps > 0 && value_wraps > 0 && slot_wraps > 0 && emptied > 0)
 		}
@@ -864,12 +835,10 @@ hpack_table_ring_wraps_names_and_values :: proc(t: ^testing.T) {
 	defer table_destroy(&table)
 	context.allocator = mem.panic_allocator()
 	context.temp_allocator = mem.panic_allocator()
-	// 3 entries of 10 octets (42 each) fit; the fourth evicts the first.
 	testing.expect_value(t, table_insert(&table, {name = "aaaa", value = "AAAAAA"}), nil)
 	testing.expect_value(t, table_insert(&table, {name = "bbbb", value = "BBBBBB"}), nil)
 	testing.expect_value(t, table_insert(&table, {name = "cccc", value = "CCCCCC"}), nil)
 	testing.expect_value(t, table._tail, 30)
-	// 120 octets written before this one: the value crosses the end.
 	for _ in 0 ..< 9 {
 		testing.expect_value(t, table_insert(&table, {name = "dddd", value = "DDDDDD"}), nil)
 	}
@@ -889,7 +858,6 @@ hpack_table_ring_wraps_names_and_values :: proc(t: ^testing.T) {
 	testing.expect(t, full == 0 && name == 62)
 	full, name = table_find(&table, {name = "eeee", value = "EEEEFE"})
 	testing.expect(t, full == 0 && name == 62)
-	// A value that ends exactly at the end leaves the next entry at offset 0.
 	testing.expect_value(t, table_set_max(&table, 0), nil)
 	testing.expect_value(t, table._tail, 0)
 	testing.expect_value(t, table_set_max(&table, 128), nil)
@@ -911,7 +879,6 @@ hpack_table_ring_wraps_names_and_values :: proc(t: ^testing.T) {
 	testing.expect(t, full == 62 && name == 62)
 	full, name = table_find(&table, {name = "h", value = "H"})
 	testing.expect(t, full == 63 && name == 63)
-	// Once more round to 126: now the name itself is split 2+2.
 	for _ in 0 ..< 63 {
 		testing.expect_value(t, table_insert(&table, {name = "f", value = "F"}), nil)
 	}
@@ -947,23 +914,18 @@ hpack_table_ring_eviction_and_size_updates :: proc(t: ^testing.T) {
 		testing.expect_value(t, table_insert(&table, {name = name, value = "value"}), nil)
 	}
 
-	// Grown to the octets the four need, and the first slots.
 	reserved := table_test_view(&table).reserved_bytes
 	testing.expect_value(t, reserved, u64(200 + 6 * size_of(Table_Entry)))
 
-	// 40+40+42+41: all four live.
 	testing.expect_value(t, table_test_view(&table).logical_bytes, u32(163))
-	// Smaller: only the oldest entries leave, newest keep their indices.
 	testing.expect_value(t, table_set_max(&table, 83), nil)
 	testing.expect_value(t, table_test_view(&table).entries, 2)
 	ring_test_field(t, &table, 62, "four", "value")
 	ring_test_field(t, &table, 63, "three", "value")
-	// An insertion under the smaller size evicts down to what still fits.
 	testing.expect_value(t, table_insert(&table, {name = "five", value = "value"}), nil)
 	testing.expect_value(t, table_test_view(&table).entries, 2)
 	ring_test_field(t, &table, 62, "five", "value")
 	ring_test_field(t, &table, 63, "four", "value")
-	// To zero: empty, both rings rewind, nothing is found, nothing can enter.
 	testing.expect_value(t, table_set_max(&table, 0), nil)
 	testing.expect_value(t, table_test_view(&table).entries, 0)
 	testing.expect_value(t, table_test_view(&table).logical_bytes, u32(0))
@@ -975,7 +937,6 @@ hpack_table_ring_eviction_and_size_updates :: proc(t: ^testing.T) {
 	testing.expect(t, full == 0 && name == 0)
 	testing.expect_value(t, table_insert(&table, {}), nil)
 	testing.expect_value(t, table_test_view(&table).entries, 0)
-	// Eviction to empty by insertion: one entry that needs the whole table.
 	testing.expect_value(t, table_set_max(&table, 200), nil)
 	testing.expect_value(t, table_insert(&table, {name = "a", value = "1"}), nil)
 	testing.expect_value(t, table_insert(&table, {name = "b", value = "2"}), nil)
@@ -984,13 +945,11 @@ hpack_table_ring_eviction_and_size_updates :: proc(t: ^testing.T) {
 	testing.expect_value(t, table_test_view(&table).entries, 1)
 	testing.expect_value(t, table_test_view(&table).logical_bytes, u32(200))
 	testing.expect_value(t, table._entries[table._oldest].offset, u32(0))
-	// One octet more than the table: empties it and succeeds (RFC7541 4.4).
 	larger: [169]u8
 	testing.expect_value(t, table_insert(&table, {value = string(larger[:])}), nil)
 	testing.expect_value(t, table_test_view(&table).entries, 0)
 	testing.expect_value(t, table_insert(&table, {name = "after", value = "empty"}), nil)
 	ring_test_field(t, &table, 62, "after", "empty")
-	// Larger than the current size but not than the reserve: same outcome.
 	testing.expect_value(t, table_set_max(&table, 64), nil)
 	testing.expect_value(t, table_insert(&table, {name = "name", value = string(whole[:29])}), nil)
 	testing.expect_value(t, table_test_view(&table).entries, 0)
@@ -999,10 +958,6 @@ hpack_table_ring_eviction_and_size_updates :: proc(t: ^testing.T) {
 	testing.expect_value(t, table_test_view(&table).reserved_bytes, reserved)
 }
 
-// A table starts with no rings and grows them, doubling, as insertions need,
-// never past its size: capacity octets and capacity/32 entry slots, however
-// many entries come and go. A growth lays the entries out again, so every
-// live entry reads back as it was, wrapped or not.
 @(test)
 table_starts_empty_and_grows_within_its_size :: proc(t: ^testing.T) {
 	CAPACITY :: 4096
@@ -1013,7 +968,6 @@ table_starts_empty_and_grows_within_its_size :: proc(t: ^testing.T) {
 	testing.expect_value(t, start.storage_bytes, u64(0))
 	testing.expect_value(t, start.metadata_bytes, u64(0))
 
-	// Small entries need slots before octets: 40 of 34 logical octets.
 	values: [40]string
 	buffers: [40][8]u8
 	for i in 0 ..< len(values) {
@@ -1025,11 +979,9 @@ table_starts_empty_and_grows_within_its_size :: proc(t: ^testing.T) {
 		testing.expect(t, view.entry_capacity <= CAPACITY / 32, "slots within the size")
 	}
 	for i in 0 ..< len(values) {
-		// Newest first.
 		table_test_field(t, &table, STATIC_TABLE_SIZE + 1 + u64(len(values) - 1 - i), "n", values[i])
 	}
 
-	// Large entries evict and wrap; the rings stop at the size.
 	big: [200]u8
 	for i in 0 ..< 500 {
 		for &b, j in big {
@@ -1048,9 +1000,6 @@ table_starts_empty_and_grows_within_its_size :: proc(t: ^testing.T) {
 	testing.expect(t, peak.reserved_bytes <= CAPACITY + (CAPACITY / 32) * size_of(Table_Entry), "peak bounded by the size")
 }
 
-// An encoder and a decoder stay in step while their tables grow: every field
-// indexed on one side reads back from the other, block after block, the
-// encoder's live table and its shadow growing apart and together again.
 @(test)
 encoder_and_decoder_agree_while_their_tables_grow :: proc(t: ^testing.T) {
 	e: Encoder
@@ -1066,7 +1015,6 @@ encoder_and_decoder_agree_while_their_tables_grow :: proc(t: ^testing.T) {
 	output := make([]u8, 16384)
 	defer delete(output)
 	for block in 0 ..< 64 {
-		// Every value is new, so every field is indexed on both sides.
 		values: [4][32]u8
 		fields: [4]Field
 		for i in 0 ..< len(fields) {
@@ -1083,7 +1031,6 @@ encoder_and_decoder_agree_while_their_tables_grow :: proc(t: ^testing.T) {
 		testing.expect(t, ok)
 		block_test_fields(t, actual, fields[:])
 		testing.expect_value(t, section_reset(&s), nil)
-		// Fields of the block read back by index from both tables.
 		scratch: [64]u8
 		encoded, found := table_get(&e._table, STATIC_TABLE_SIZE + 1, scratch[:])
 		testing.expect(t, found && encoded.value == fields[3].value, "the encoder indexed its newest field")
@@ -1092,9 +1039,6 @@ encoder_and_decoder_agree_while_their_tables_grow :: proc(t: ^testing.T) {
 	}
 }
 
-// Every static entry is a field HTTP/2 allows, so a field that indexes one,
-// or takes its name, needs no look at its octets; and the facts of a field
-// are its token and those two checks.
 @(test)
 hpack_static_entries_are_well_formed :: proc(t: ^testing.T) {
 	for entry, i in HPACK_STATIC_TABLE {

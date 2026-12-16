@@ -53,8 +53,6 @@ commit_bump_follows_the_subject :: proc(t: ^testing.T) {
 			{"feat!: change the connect API", .Major},
 			{"fix(connection)!: change close results", .Major},
 			{"refactor: move sources\n\nBREAKING CHANGE: imports change", .Major},
-			// A footer follows a blank line; directly under the subject the
-			// line belongs to the subject, as git log's %s and %b split it.
 			{"fix: x\nBREAKING CHANGE: y", .Patch},
 			{"fix: x\nBREAKING CHANGE: y\n\nbody", .Patch},
 			{"fix: x\n\nbody\nBREAKING CHANGE: y", .Major},
@@ -235,9 +233,6 @@ scratch_git :: proc(dir: string, arguments: ..string) -> string {
 	return release.git(dir, ..all[:])
 }
 
-// scratch_release builds main with v0.1.0 holding two stable lines, a develop
-// commit with the given subject that drops B, and the merge of develop into
-// main. It returns the merge commit.
 scratch_release :: proc(t: ^testing.T, dir, subject: string, fork := true) -> string {
 	folder, _ := os.join_path({dir, "api"}, context.temp_allocator)
 	snapshot, _ := os.join_path({folder, "async.txt"}, context.temp_allocator)

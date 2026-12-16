@@ -10,7 +10,6 @@ import "shared:async/http"
 @(test)
 h2_headers_requests :: proc(t: ^testing.T) {
 	context.allocator = mem.panic_allocator()
-	// RFC9113 8.8.1 example with split cookie preserving never-indexed.
 	fields := [8]hpack.Field {
 		{":method", "GET", false},
 		{":scheme", "https", false},
@@ -67,9 +66,6 @@ h2_headers_requests :: proc(t: ^testing.T) {
 	options := DEFAULT_HEADER_OPTIONS; options.extended_connect_enabled = true
 	_, e = headers_validate(extended[:], .Request, options); testing.expect_value(t, e, nil)
 
-	// An extended CONNECT carries :scheme, :path and :authority, a path that
-	// starts with "/", and one :protocol (RFC 8441 section 4); each lack is a
-	// malformed request.
 	for missing in 1 ..< 4 {
 		short: [4]hpack.Field
 		at := 0
@@ -98,10 +94,6 @@ h2_headers_requests :: proc(t: ^testing.T) {
 		testing.expectf(t, error == Error_Code.Protocol_Error, "%q", method)
 	}
 
-	// :protocol is a token (RFC 8441 section 4, an Upgrade token), matched
-	// without regard to case: WEBSOCKET passes, a value with a space does
-	// not. A CONNECT with :scheme and :path but no :protocol is malformed
-	// (RFC 9113 section 8.5).
 	extended[0].value = "CONNECT"
 	extended[4].value = "WEBSOCKET"
 	_, e = headers_validate(extended[:], .Request, options); testing.expect_value(t, e, nil)
@@ -110,12 +102,6 @@ h2_headers_requests :: proc(t: ^testing.T) {
 	_, e = headers_validate(extended[:4], .Request, options); testing.expect_value(t, e, Error_Code.Protocol_Error)
 }
 
-// RFC 9113 section 8.3.1: a server SHOULD treat a request as malformed when
-// its Host identifies another entity than :authority. The owner kept that
-// (it guards against virtual-host confusion; Envoy routes on :authority
-// instead): a Host that names another host or port is a PROTOCOL_ERROR,
-// one that names the same entity, case and the scheme's default port
-// aside, passes.
 @(test)
 h2_headers_host_must_match_the_authority :: proc(t: ^testing.T) {
 	context.allocator = mem.panic_allocator()
@@ -225,14 +211,11 @@ h2_headers_malformed :: proc(t: ^testing.T) {
 		testing.expect_value(t, error, Error_Code.Protocol_Error)
 	}
 
-	// RFC 9110 15: 600-999 is a final response processed like a 5xx.
 	for status in ([7]string{"100", "103", "204", "304", "599", "600", "999"}) {
 		response[0].value = status; _, error := headers_validate(response[:], .Response)
 		testing.expect_value(t, error, nil)
 	}
 
-	// RFC 9110 section 6.5.1: the names http.trailer_field_forbidden lists
-	// (framing, routing, authentication, cookies) are malformed in trailers.
 	for name in ([10]string{":status", ":method", "content-length", "host", "te", "set-cookie", "cookie", "authorization", "location", "content-type"}) {
 		f := [1]hpack.Field{{name, "0", false}}; _, error := headers_validate(f[:], .Trailers)
 		testing.expect_value(t, error, Error_Code.Protocol_Error)
@@ -265,8 +248,6 @@ h2_headers_lengths_bounds :: proc(t: ^testing.T) {
 	summary, e := headers_validate(response[:], .Response); testing.expect_value(t, e, nil)
 	value, present := summary.content_length.?; testing.expect(t, present); testing.expect_value(t, value, u64(42))
 
-	// One value only: a list is malformed even when its values agree, as on
-	// HTTP/1 and HTTP/3.
 	for bad in ([13]string {
 			"",
 			"-1",
@@ -286,7 +267,6 @@ h2_headers_lengths_bounds :: proc(t: ^testing.T) {
 		testing.expect_value(t, error, Error_Code.Protocol_Error)
 	}
 
-	// So is a second field line, even an identical one.
 	repeated := [3]hpack.Field{{":status", "200", false}, {"content-length", "42", false}, {"content-length", "42", true}}
 	_, e = headers_validate(repeated[:], .Response); testing.expect_value(t, e, Error_Code.Protocol_Error)
 
@@ -294,9 +274,6 @@ h2_headers_lengths_bounds :: proc(t: ^testing.T) {
 	summary, e = headers_validate(response[:], .Response); testing.expect_value(t, e, nil)
 	value, present = summary.content_length.?; testing.expect(t, present); testing.expect_value(t, value, max(u64))
 
-	// Content-Length on a 1xx or 204 is the sender's fault (RFC 9110 section
-	// 8.6): refused when this side sends it, tolerated when received, as the
-	// HTTP/1.1 and HTTP/3 clients do.
 	for status in ([3]string{"100", "103", "204"}) {
 		response[0].value = status; _, error := headers_validate(response[:], .Response)
 		testing.expect_value(t, error, nil)
@@ -344,7 +321,6 @@ h2_headers_lengths_bounds :: proc(t: ^testing.T) {
 	testing.expect_value(t, e, HTTP2_Error.Header_Section_Oversized)
 }
 
-// Assertions run outside both-panic context so diagnostics can use formatting.
 h2_headers_panic_probe :: proc() -> bool {
 	context.allocator = mem.panic_allocator(); context.temp_allocator = mem.panic_allocator()
 	fields := [4]hpack.Field {
@@ -383,7 +359,6 @@ h2_headers_octets_and_panic :: proc(t: ^testing.T) {
 		testing.expect_value(t, e == Error_Code.Protocol_Error, invalid)
 	}
 
-	// Every byte in a name is classified without Unicode/rune normalization.
 	for c in 0 ..< 256 {
 		bytes[1] = u8(c); fields[0] = {string(bytes[:]), "", false}
 		_, e := headers_validate(fields[:], .Trailers)
@@ -599,7 +574,6 @@ h2_message_empty_trailers :: proc(t: ^testing.T) {
 	}
 }
 
-// Independent review regressions: RFC9110 9.3.6/15.3.6 and9113 8.3.1.
 @(test)
 h2_message_review_regressions :: proc(t: ^testing.T) {
 	context.allocator = mem.panic_allocator()
@@ -666,7 +640,6 @@ h2_message_review_regressions :: proc(t: ^testing.T) {
 		testing.expect_value(t, e == nil, valid)
 	}
 
-	// Generic URI grammar permits an explicitly empty reg-name authority.
 	file := [5]hpack.Field {
 		{":method", "GET", false},
 		{":scheme", "file", false},
@@ -688,7 +661,6 @@ h2_message_review_regressions :: proc(t: ^testing.T) {
 	file[4].value = "localhost"
 	_, fe = headers_validate(file[:], .Request)
 	testing.expect_value(t, fe, Error_Code.Protocol_Error)
-	// No localhost/default-port inference for arbitrary schemes.
 	file[3].value = ":42"
 	file[4].value = ":42"
 	_, fe = headers_validate(file[:], .Request)
@@ -710,7 +682,6 @@ h2_message_review_regressions :: proc(t: ^testing.T) {
 	ordinary[1].value = ""
 	_, fe = headers_validate(ordinary[:], .Request)
 	testing.expect_value(t, fe, Error_Code.Protocol_Error)
-	// Local admission errors win before semantic CONNECT status lookahead.
 	state, _ := message_init(.Response, "CONNECT")
 	response := [2]hpack.Field{{":status", "200", false}, {"x", "oversize", false}}
 	before := state
@@ -725,9 +696,6 @@ h2_message_review_regressions :: proc(t: ^testing.T) {
 	testing.expect_value(t, state, before)
 }
 
-// A PUSH_PROMISE whose :method is not safe is a stream PROTOCOL_ERROR on the
-// promised stream (RFC 9113 section 8.4.1); the safe methods are GET, HEAD,
-// OPTIONS and TRACE (RFC 9110 section 9.2.1).
 @(test)
 h2_promise_with_an_unsafe_method_is_refused :: proc(t: ^testing.T) {
 	c: Connection
@@ -762,7 +730,6 @@ h2_push_state :: proc(t: ^testing.T) {
 	assert(connection_init(&c, config, {header_sections = 2}, a) == nil)
 	test_send_start(t, &c, .Server)
 	test_local_ack(t, &c)
-	// Independent static GET/https/path plus an authority literal.
 	request := []u8{0x82, 0x87, 0x84, 0x41, 12, 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 't', 'e', 's', 't'}
 	incoming: Test_Receive_Wire
 	test_receive_frame(&incoming, 1, 5, 1, request)
@@ -814,8 +781,6 @@ h2_push_state :: proc(t: ^testing.T) {
 	testing.expect_value(t, usage.used, budget.Usage{})
 	budget.release_scope(&root)
 
-	// Incoming offer must yield before a coalesced child response. The host's
-	// decision returns the child and needs its own explicit policy attestation.
 	client_config := test_receive_config(.Client)
 	assert(connection_init(&c, client_config, {promise_policy = .Offer, header_sections = 2}, a) == nil)
 	test_send_start(t, &c, .Client)
@@ -854,8 +819,6 @@ h2_push_state :: proc(t: ^testing.T) {
 	assert(rest.error == nil)
 	testing.expect(t, response_capture.headers == 1 && response_capture.ends == 1)
 	assert(connection_destroy(&c) == nil)
-	// Cancel, peer reset and abort terminate a Pending offer as well as its
-	// wire state. Otherwise a stale Pending decision permanently prevents reap.
 	for mode in 0 ..< 3 {
 		assert(connection_init(&c, client_config, {promise_policy = .Offer, header_sections = 2}, a) == nil)
 		test_send_start(t, &c, .Client)
@@ -914,9 +877,6 @@ h2_push_state :: proc(t: ^testing.T) {
 	mem.tracking_allocator_destroy(&track)
 }
 
-// A promised stream holds a send window while it is reserved, and a change of
-// SETTINGS_INITIAL_WINDOW_SIZE applies to it like to any other stream
-// (RFC 9113 section 6.9.2): its response must not overrun the peer's window.
 @(test)
 h2_reserved_stream_takes_initial_window_changes :: proc(t: ^testing.T) {
 	c: Connection
@@ -947,8 +907,6 @@ h2_reserved_stream_takes_initial_window_changes :: proc(t: ^testing.T) {
 	assert(connection_destroy(&c) == nil)
 }
 
-// A Host that stands in for :authority names a service too: an empty port or
-// port 0 makes the request malformed, as HTTP/1 answers it 400.
 @(test)
 h2_headers_host_refuses_empty_and_zero_port :: proc(t: ^testing.T) {
 	context.allocator = mem.panic_allocator()
@@ -966,10 +924,6 @@ h2_headers_host_refuses_empty_and_zero_port :: proc(t: ^testing.T) {
 	}
 }
 
-// Authority confusion (RFC 9110 section 7.2, RFC 9113 sections 8.3 and
-// 8.3.1): a request with two Host fields, with two :authority fields, or an
-// http(s) request with neither is malformed, whatever the values. One Host
-// equal to :authority, or one Host alone, stays valid.
 @(test)
 h2_headers_authority_confusion :: proc(t: ^testing.T) {
 	context.allocator = mem.panic_allocator()
@@ -999,7 +953,6 @@ h2_headers_authority_confusion :: proc(t: ^testing.T) {
 		{method, scheme, authority, path, host},
 		{method, scheme, path, host},
 		{method, scheme, authority, path},
-		// A scheme other than http(s) may name no authority.
 		{method, {":scheme", "custom", false}, path},
 	}
 	for fields, i in accepted {
@@ -1008,11 +961,6 @@ h2_headers_authority_confusion :: proc(t: ^testing.T) {
 	}
 }
 
-// A response field section is malformed (RFC 9113 sections 8.1.1, 8.2 and
-// 8.3.2) without :status, with a request pseudo-header, with a pseudo-header
-// after a regular field, with two :status fields, with a name that is not a
-// lowercase token, or with a connection-specific field. A Host field is an
-// ordinary field in a response.
 @(test)
 h2_headers_response_malformed :: proc(t: ^testing.T) {
 	context.allocator = mem.panic_allocator()
@@ -1058,11 +1006,6 @@ h2_headers_response_malformed :: proc(t: ^testing.T) {
 	}
 }
 
-// Smaller request rules: field values may carry obs-text (RFC 9110 section
-// 5.5; RFC 9113 section 8.2.1 refuses only NUL, CR, LF and surrounding
-// whitespace); te may be "trailers" in any case (section 8.2.2); a scheme
-// compares without case, so "HTTPS" keeps the http(s) path rule (RFC 3986
-// section 3.1); :protocol is a token (RFC 8441 section 4).
 @(test)
 h2_headers_request_values :: proc(t: ^testing.T) {
 	context.allocator = mem.panic_allocator()
@@ -1092,7 +1035,6 @@ h2_headers_request_values :: proc(t: ^testing.T) {
 		testing.expectf(t, e == nil, "%q: %v", value, e)
 		testing.expect_value(t, summary.scheme, value)
 
-		// The http(s) rule still holds: the path starts with "/".
 		fields[3].value = "?q"
 		_, e = headers_validate(fields[:], .Request)
 		testing.expectf(t, e == Error_Code.Protocol_Error, "%q with path ?q: %v", value, e)
@@ -1118,9 +1060,6 @@ h2_headers_request_values :: proc(t: ^testing.T) {
 	testing.expect_value(t, summary.protocol, "WEBSOCKET")
 }
 
-// A request whose HEADERS carries END_STREAM and a nonzero content-length
-// has no DATA to match it: malformed (RFC 9113 section 8.1.1). A zero
-// content-length matches.
 @(test)
 h2_message_content_length_without_data :: proc(t: ^testing.T) {
 	context.allocator = mem.panic_allocator()
@@ -1144,8 +1083,6 @@ h2_message_content_length_without_data :: proc(t: ^testing.T) {
 	testing.expect_value(t, state.phase, .Ended)
 }
 
-// A server whose client sent SETTINGS_ENABLE_PUSH 0 must not push (RFC 9113
-// section 6.5.2): connection_promise is refused and no PUSH_PROMISE leaves.
 @(test)
 h2_push_refused_when_the_client_disabled_it :: proc(t: ^testing.T) {
 	c: Connection
@@ -1177,11 +1114,6 @@ h2_push_refused_when_the_client_disabled_it :: proc(t: ^testing.T) {
 	}
 }
 
-// D2-5: :path follows the request-target rule HTTP/1.1, HTTP/2 and HTTP/3
-// share (http.request_target_valid): printable ASCII but '#', '\' only in
-// the query, '%' an ordinary octet with the target kept undecoded; SP, the
-// control octets, DEL and octets >= 0x80 refused. A refused :path is
-// malformed, a PROTOCOL_ERROR stream error (RFC 9113 section 8.1.1).
 @(test)
 h2_headers_path_follows_the_request_target_rule :: proc(t: ^testing.T) {
 	context.allocator = mem.panic_allocator()
@@ -1224,9 +1156,6 @@ h2_headers_path_follows_the_request_target_rule :: proc(t: ^testing.T) {
 	}
 }
 
-// Every octet: a name octet is a tchar that is no upper case letter, and a
-// value refuses the controls but HTAB, and DEL; a request with each octet in
-// a field's name and value passes exactly when the tables say so.
 @(test)
 h2_headers_name_and_value_octets :: proc(t: ^testing.T) {
 	for c in 0 ..< 256 {
@@ -1251,8 +1180,6 @@ h2_headers_name_and_value_octets :: proc(t: ^testing.T) {
 	}
 }
 
-// A PUSH_PROMISE's header block is allocated at the most its fields can
-// encode into, as a HEADERS block is, not at header_block_bytes.
 @(test)
 h2_promise_block_takes_what_its_fields_need :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
@@ -1285,10 +1212,6 @@ h2_promise_block_takes_what_its_fields_need :: proc(t: ^testing.T) {
 	assert(connection_destroy(c) == nil)
 }
 
-// Validation reads a field's name through its token (hpack.field_token) when
-// the decoder gave one, and looks each name up otherwise: both give the same
-// verdict and the same summary, for sections that pass and for each way one
-// fails on a name.
 @(test)
 h2_headers_tokens_validate_as_names :: proc(t: ^testing.T) {
 	Case :: struct {
@@ -1350,10 +1273,6 @@ h2_headers_tokens_validate_as_names :: proc(t: ^testing.T) {
 	}
 }
 
-// A section the decoder vouched for (Header_Decoded.well_formed) is not looked
-// at octet by octet again, and gives the verdict and summary the full check
-// gives. One it did not vouch for is checked here: the decoder never vouches
-// for a field HTTP/2 refuses, so no malformed field passes either way.
 @(test)
 h2_headers_decoded_sections_validate_once :: proc(t: ^testing.T) {
 	d: hpack.Decoder
@@ -1366,7 +1285,6 @@ h2_headers_decoded_sections_validate_once :: proc(t: ^testing.T) {
 		block: []u8,
 		valid: bool,
 	}
-	// :method GET, :scheme https, :path /, then :authority a.b and more.
 	cases := []Case {
 		{{0x82, 0x87, 0x84, 0x01, 3, 'a', '.', 'b'}, true},
 		{{0x82, 0x87, 0x84, 0x01, 3, 'a', '.', 'b', 0x00, 1, 'x', 2, 'a', 0x01}, false},
@@ -1400,9 +1318,6 @@ h2_headers_decoded_sections_validate_once :: proc(t: ^testing.T) {
 	}
 }
 
-// Validation counts what a copy of a request's regular fields needs: the
-// fields that are no cookie and their octets, the cookie fields with a value
-// and their octets joined with "; ".
 @(test)
 h2_headers_summary_counts_the_regular_fields :: proc(t: ^testing.T) {
 	fields := []hpack.Field {

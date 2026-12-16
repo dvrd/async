@@ -4,8 +4,6 @@ import "core:net"
 import "core:testing"
 import "shared:async/quic"
 
-// A batch takes datagrams of the first one's size, then one shorter that
-// ends it, for one peer and one ECN mark, within its bounds.
 @(test)
 batch_joins_follows_segmentation_rules :: proc(t: ^testing.T) {
 	b := new(Datagram_Batch)
@@ -37,9 +35,6 @@ batch_joins_follows_segmentation_rules :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(batch_slot(full)), quic.CONNECTION_MAX_DATAGRAM)
 }
 
-// A datagram larger than UDP_BATCH_BYTES, which a path that carries large
-// datagrams gives, takes an empty batch alone, and the next datagram still
-// has a whole slot after it.
 @(test)
 batch_takes_a_largest_datagram_alone :: proc(t: ^testing.T) {
 	b := new(Datagram_Batch)
@@ -52,9 +47,6 @@ batch_takes_a_largest_datagram_alone :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(batch_slot(b)), quic.CONNECTION_MAX_DATAGRAM)
 }
 
-// A failed segmented send: EMSGSIZE is segments too large for the path,
-// EINVAL above the floor may be either that or a kernel without
-// segmentation, and EINVAL at the floor can only be the kernel.
 @(test)
 segmented_failure_tells_the_path_from_the_kernel :: proc(t: ^testing.T) {
 	testing.expect_value(t, segmented_failure(.EAGAIN, 4096), Segmented_Result.Would_Block)

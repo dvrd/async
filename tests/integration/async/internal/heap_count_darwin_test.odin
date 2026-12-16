@@ -1,18 +1,6 @@
 #+build darwin
 package async
 
-// The test builds' heap counter (plan 148: nothing is allocated after init).
-// libmalloc calls malloc_logger, when set, on every allocation and free of
-// every zone, so a logger that counts the allocations of one thread counts
-// every heap call a server's worker makes: through an allocator the host
-// passed, the runtime's heap allocator, or libc directly. Only Darwin has
-// the hook; Linux's glibc dropped its malloc hooks.
-//
-// A test begins the count once the server is warm and ends it after the
-// requests it measures. Counting is process-wide, so one test counts at a
-// time (heap_count_mutex); the thread filter keeps the other tests'
-// allocations, and the client's on the test thread, out of the count.
-
 import "base:intrinsics"
 import "core:sync"
 import "core:net"
@@ -29,8 +17,6 @@ foreign heap_count_system {
 	malloc_logger: Heap_Count_Logger
 }
 
-// libmalloc's MALLOC_LOG_TYPE_ALLOCATE: set for malloc, calloc, realloc
-// and the aligned allocations.
 HEAP_COUNT_ALLOCATE :: 2
 
 heap_count_mutex: sync.Mutex
@@ -43,7 +29,6 @@ heap_count_logger :: proc "c" (kind: u32, a, b, c, result: uintptr, skip: u32) {
 	intrinsics.atomic_add(&heap_count_allocations, 1)
 }
 
-// Counts the heap allocations thread makes from now until heap_count_end.
 heap_count_begin :: proc(thread: posix.pthread_t) {
 	sync.mutex_lock(&heap_count_mutex)
 	heap_count_thread = thread
@@ -58,12 +43,6 @@ heap_count_end :: proc() -> int {
 	return count
 }
 
-// HTTP/1.1 over TLS on keep-alive allocates nothing after warm-up on the
-// server's path: the request's head block and arena come from the request
-// pools, and the TLS records and batches (a 40 KiB body is sealed in
-// batches) from the TLS record pools, all on the region reserved at
-// server_begin. What the handler's response_bytes copies is
-// request_storage_allocator's.
 @(test)
 heap_count_h1_over_tls_keep_alive_allocates_nothing :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -99,9 +78,6 @@ heap_count_h1_over_tls_keep_alive_allocates_nothing :: proc(t: ^testing.T) {
 			served := pool_client_get(&client, 200, body_bytes)
 			allocations := heap_count_end()
 			testing.expect(t, served, "200 requests served")
-			// A body past the response buffer is copied by response_bytes
-			// through request_storage_allocator, still the heap: the copy
-			// and its chunk record, two a request.
 			want := 0 if body_bytes <= H1_OUT_START_BYTES else 2 * 200
 			testing.expectf(t, allocations == want, "%d heap allocations on the worker for 200 requests of %d octets", allocations, body_bytes)
 			pool_client_close(&client)
@@ -110,10 +86,6 @@ heap_count_h1_over_tls_keep_alive_allocates_nothing :: proc(t: ^testing.T) {
 	}
 }
 
-// HTTP/1.1 cleartext allocates nothing after warm-up for a head past its
-// start region and a chunked body the connection drains: the head and the
-// staging take h1.buffer slots and give them back with the request, and
-// the chunk decoder comes from the request's arena.
 @(test)
 heap_count_h1_long_heads_and_chunked_bodies_allocate_nothing :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -146,7 +118,6 @@ heap_count_h1_long_heads_and_chunked_bodies_allocate_nothing :: proc(t: ^testing
 	testing.expectf(t, allocations == 0, "%d heap allocations on the worker for 200 requests", allocations)
 	buffers := server_memory(&run.s).pools[SERVER_POOL_H1_BUFFER]
 	testing.expectf(t, buffers.peak >= 2, "the head and the staging held at once: peak %d", buffers.peak)
-	// Given back with each request: once the last one ended, none is held.
 	for _ in 0 ..< 200 {
 		if server_memory(&run.s).pools[SERVER_POOL_H1_BUFFER].used == 0 do break
 		time.sleep(10 * time.Millisecond)
@@ -154,9 +125,6 @@ heap_count_h1_long_heads_and_chunked_bodies_allocate_nothing :: proc(t: ^testing
 	testing.expect_value(t, server_memory(&run.s).pools[SERVER_POOL_H1_BUFFER].used, 0)
 }
 
-// A cleartext HTTP/1.1 connection allocates nothing to be accepted, served
-// and retired after warm-up: its record is a server.connection slot, and
-// its request's buffers come from the request pools.
 @(test)
 heap_count_h1_fresh_connections_allocate_nothing :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -189,7 +157,6 @@ heap_count_h1_fresh_connections_allocate_nothing :: proc(t: ^testing.T) {
 		return true
 	}
 	testing.expect(t, serve(t, run.port, request, 20), "the warm-up")
-	// Each warm-up connection retired before the count begins.
 	for _ in 0 ..< 200 {
 		if server_memory(&run.s).pools[SERVER_POOL_CONNECTION].used == 0 do break
 		time.sleep(10 * time.Millisecond)
@@ -205,8 +172,6 @@ heap_count_h1_fresh_connections_allocate_nothing :: proc(t: ^testing.T) {
 	testing.expectf(t, allocations == 0, "%d heap allocations on the worker for 100 connections", allocations)
 }
 
-// A websocket session echoes without a heap call after warm-up: its buffers,
-// the payloads it queues and the message it receives are all its slot's.
 @(test)
 heap_count_ws_echo_allocates_nothing :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)

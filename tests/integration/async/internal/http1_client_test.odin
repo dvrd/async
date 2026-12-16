@@ -11,8 +11,6 @@ import "budget"
 import "http"
 import v1 "http/v1"
 
-// One exchange on a task over a loopback pair; the test thread is the server
-// and speaks raw bytes.
 H1_Client :: struct {
 	task:           Task,
 	r:              ^Runtime,
@@ -32,56 +30,38 @@ H1_Client :: struct {
 	body:           []u8,
 	body_sent:      int,
 	config:         H1_Exchange_Config,
-	// Cancel the exchange once its head arrived, then try to read the body.
 	cancel_at_head: bool,
-	// Writes at most chunk bytes per h1_exchange_write (zero: all that is
-	// left). With signal set, the second write waits for it, then for the
-	// socket to be readable: loopback delivers the server's answer
-	// asynchronously.
 	chunk:          int,
 	signal:         ^sync.Sema,
 	signalled:      bool,
 	readable:       bool,
 	writes:         int,
-	// With sizes set, write i pushes sizes[i] bytes (zero: an empty write),
-	// and the writes after the last size push what is left.
 	sizes:          []int,
 	piece:          int,
 	piece_sent:     int,
-	// Passed to h1_exchange_finish.
 	trailers:       []http.Header,
-	// After pushing body (less than content_length, or a chunked body), ask
-	// for the head without finishing; the first .Wrong_Phase posts held.
 	hold:           bool,
 	held:           ^sync.Sema,
 	wrong_phase:    int,
-	// What a write after the head returned, while holding.
 	late_write:     Error,
-	// Resumes, when the exchange began and when it ended, and whether its
-	// response was read to its end (it then closes gracefully).
 	resumes:        int,
-	// Above zero: the exchange's deadline, from its begin.
 	timeout:        time.Duration,
 	began:          time.Tick,
 	ended:          time.Tick,
 	complete:       bool,
-	// What the second h1_exchange_write returned.
 	second_n:       int,
 	second_error:   Error,
-	// Results.
 	error:          Error,
 	early:          bool,
 	status:         int,
 	length:         i64,
 	coding:         Coding,
-	// Content-Encoding fields in the response head's headers.
 	encodings:      int,
 	decode_failure: Coding_Decode_Error,
 	received:       [8192]u8,
 	received_n:     int,
 	reusable:       bool,
 	failure:        http.Error,
-	// h1_exchange_failure(x).error after a failed begin.
 	begun_failure:  Error,
 	begun_budget:   Budget_Scope_Error,
 	on_wire:        bool,
@@ -141,7 +121,6 @@ h1_client_resume :: proc(data: rawptr) -> Resume_Result {
 			if c.piece < len(c.sizes) {
 				data = data[:c.sizes[c.piece] - c.piece_sent]
 				if len(data) == 0 {
-					// An empty write sends nothing.
 					n, empty := h1_exchange_write(&c.x, data)
 					if n != 0 || empty != nil {
 						client_record(c, empty if empty != nil else General_Error.Invalid_Config)
@@ -230,7 +209,6 @@ h1_client_resume :: proc(data: rawptr) -> Resume_Result {
 				continue
 			}
 			if error == .Wrong_Phase && c.hold {
-				// No early answer yet: h1_exchange_wait waits for one.
 				c.wrong_phase += 1
 				if c.wrong_phase == 1 && c.held != nil {
 					sync.post(c.held)
@@ -279,32 +257,20 @@ h1_client_resume :: proc(data: rawptr) -> Resume_Result {
 }
 
 Server_Script :: struct {
-	// The response, written once the request head (and request_body bytes of
-	// body) arrived. close: the server closes after it; otherwise it waits for
-	// the client to close first.
 	response:     string,
 	request_body: int,
 	close:        bool,
-	// Posted once the response was sent.
 	signal:       ^sync.Sema,
-	// After the response, the server keeps reading until the client closes.
 	drain:        bool,
-	// Waited for before the response is written.
 	go:           ^sync.Sema,
-	// With close: the close resets the connection (SO_LINGER 0).
 	reset:        bool,
-	// The request body is chunked: the server reads until it ended, and keeps
-	// it de-chunked in body.
 	chunked:      bool,
 	body:         [1024]u8,
 	body_n:       int,
-	// What the server read.
 	request:      [8192]u8,
 	request_n:    int,
 }
 
-// True once request[start:] holds a whole chunked body, de-chunked into
-// script.body.
 script_chunked_done :: proc(script: ^Server_Script, start: int) -> bool {
 	decoder: v1.Chunk_Decoder
 	_ = v1.chunk_decoder_init(&decoder, u64(len(script.body)))
@@ -315,7 +281,6 @@ script_chunked_done :: proc(script: ^Server_Script, start: int) -> bool {
 	return done || failure != nil
 }
 
-// Runs c against a raw server on the test thread that follows script.
 run_client :: proc(t: ^testing.T, c: ^H1_Client, script: ^Server_Script) {
 	r := new(Runtime, runtime.heap_allocator())
 	defer free(r, runtime.heap_allocator())
@@ -351,7 +316,6 @@ run_client :: proc(t: ^testing.T, c: ^H1_Client, script: ^Server_Script) {
 	assert(adopted == nil)
 	assert(wake(r, &c.task))
 
-	// Read the head and the expected part of the body, then answer.
 	for {
 		n, error := net.recv_tcp(server, script.request[script.request_n:])
 		if error != nil || n <= 0 {
@@ -416,8 +380,6 @@ Framing_Case :: struct {
 	prefetch:  string,
 }
 
-// The response framing decisions: length, chunked, close-delimited, HEAD, 204,
-// 304, 1xx, and the responses that end reuse or fail the exchange.
 @(test)
 h1_client_framing :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -429,25 +391,17 @@ h1_client_framing :: proc(t: ^testing.T) {
 		{name = "204", response = "HTTP/1.1 204 No Content\r\n\r\n", status = 204, length = 0, reusable = true},
 		{name = "304", response = "HTTP/1.1 304 Not Modified\r\nContent-Length: 7\r\n\r\n", status = 304, length = 0, reusable = true},
 		{name = "1xx skipped", response = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", status = 200, length = 2, body = "ok", reusable = true},
-		// A Connection member that is not a token: the response stands and
-		// the connection closes after it (RFC 9110 section 5.6.1).
 		{name = "bad connection member", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive, @invalid\r\n\r\nok", status = 200, length = 2, body = "ok"},
 		{name = "close asked", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok", status = 200, length = 2, body = "ok"},
 		{name = "http/1.0", response = "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok", status = 200, length = 2, body = "ok"},
-		// RFC 9110 section 2.5: a later HTTP/1.x is read as HTTP/1.1.
 		{name = "http/1.2", response = "HTTP/1.2 200 OK\r\nContent-Length: 2\r\n\r\nok", status = 200, length = 2, body = "ok", reusable = true},
 		{name = "surplus", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokEXTRA", status = 200, length = 2, body = "ok", prefetch = "EXTRA"},
-		// D2-29: a response head may take 64 KiB by default (real sites send
-		// Set-Cookie and CSP heads past 16 KiB); one past that is a bound.
 		{name = "40 KiB head", response = strings.concatenate({"HTTP/1.1 200 OK\r\nSet-Cookie: ", strings.repeat("c", 40 * 1024, context.temp_allocator), "\r\nContent-Length: 2\r\n\r\nok"}, context.temp_allocator), status = 200, length = 2, body = "ok", reusable = true},
 		{name = "head past 64 KiB", response = strings.concatenate({"HTTP/1.1 200 OK\r\nSet-Cookie: ", strings.repeat("c", 64 * 1024, context.temp_allocator), "\r\nContent-Length: 2\r\n\r\nok"}, context.temp_allocator), close = true, error = .Capacity, failure = .Header_Oversized},
 		{name = "too many 1xx", response = strings.repeat("HTTP/1.1 102 Processing\r\n\r\n", 8, context.temp_allocator), error = .Capacity, failure = .Too_Many_Informational},
-		// Transfer-Encoding overrides Content-Length (RFC 9112 section 6.3); the connection closes after it.
 		{name = "chunked and length", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n", status = 200, length = -1, body = "abc", reusable = false},
 		{name = "duplicate length", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nok", error = protocol_failed(), failure = .Conflicting_Framing},
 		{name = "bad status", response = "HTTP/1.1 2000 OK\r\n\r\n", error = protocol_failed(), failure = .Invalid_Status},
-		// RFC 9110 section 15: 600-999 is processed as a 5xx, its code handed
-		// over as sent; 000-099 is no status.
 		{name = "status 600", response = "HTTP/1.1 600 Odd\r\nContent-Length: 2\r\n\r\nok", status = 600, length = 2, body = "ok", reusable = true},
 		{name = "status 099", response = "HTTP/1.1 099 Low\r\nContent-Length: 2\r\n\r\nok", error = protocol_failed(), failure = .Invalid_Status},
 		{name = "bad chunk", response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", status = 200, length = -1, error = protocol_failed(), failure = .Invalid_Chunk},
@@ -455,37 +409,19 @@ h1_client_framing :: proc(t: ^testing.T) {
 		{name = "101 unasked", response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\n", error = protocol_failed(), failure = .Invalid_Status},
 		{name = "coding not offered", response = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 1\r\n\r\nx", status = 200, length = 1, body = "x", reusable = true},
 		{name = "upgrade", headers = {{"Upgrade", "x"}}, response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\nframes", status = 101, length = 0, prefetch = "frames"},
-		// A 101 MUST carry Upgrade and list "upgrade" in Connection (RFC 9110
-		// section 7.8): without either it switches to nothing.
 		{name = "upgrade without Upgrade", headers = {{"Upgrade", "x"}}, response = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\r\n", error = protocol_failed(), failure = .Invalid_Header},
 		{name = "upgrade without Connection", headers = {{"Upgrade", "x"}}, response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\n", error = protocol_failed(), failure = .Invalid_Header},
-		// A 204 or 304 ends at its head whatever framing it names (RFC 9112
-		// section 6.3 items 1 and 2): what follows is not its body, and bytes
-		// the server had no right to send end reuse.
 		{name = "204 with length and bytes", response = "HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\nhello", status = 204, length = 0, prefetch = "hello"},
 		{name = "204 chunked with bytes", response = "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", status = 204, length = 0, prefetch = "0\r\n\r\n"},
 		{name = "304 with length and bytes", response = "HTTP/1.1 304 Not Modified\r\nContent-Length: 3\r\n\r\nabc", status = 304, length = 0, prefetch = "abc"},
-		// A 1xx has no body either: the field is ignored and the final
-		// response follows its head.
 		{name = "1xx with length", response = "HTTP/1.1 103 Early Hints\r\nContent-Length: 4\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", status = 200, length = 2, body = "ok", reusable = true},
 		{name = "1xx chunked", response = "HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", status = 200, length = 2, body = "ok", reusable = true},
-		// Trailers end a chunked body (RFC 9112 section 7.1.2); the client
-		// reads them off the wire, so the connection is clean for reuse.
-		// A HEAD answer ends at its head whatever framing it names, and an
-		// empty chunked body ends at its last chunk (RFC 9112 section 6.3):
-		// both leave the connection clean.
 		{name = "head chunked", method = .HEAD, response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", status = 200, length = 0, reusable = true},
 		{name = "empty chunked", response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", status = 200, length = -1, body = "", reusable = true},
 		{name = "204 with length 0", response = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", status = 204, length = 0, reusable = true},
-		// A 1xx and then the close: the final response never came.
 		{name = "1xx then close", response = "HTTP/1.1 100 Continue\r\n\r\n", close = true, error = protocol_failed(), failure = .Unexpected_EOF},
-		// Only a 101 switches protocols (RFC 9110 section 7.8): a 200 that
-		// names Upgrade is an ordinary response, read by its own framing,
-		// asked for an upgrade or not.
 		{name = "200 with Upgrade", response = "HTTP/1.1 200 OK\r\nConnection: upgrade\r\nUpgrade: h2\r\nTransfer-Encoding: chunked\r\n\r\nb\r\nHello World\r\n0\r\n\r\n", status = 200, length = -1, body = "Hello World", reusable = true},
 		{name = "upgrade answered 200", headers = {{"Upgrade", "x"}}, response = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: upgrade\r\nUpgrade: x\r\n\r\n12345abcd", status = 200, length = 5, body = "12345", prefetch = "abcd"},
-		// A user agent MUST unfold an obs-fold before it reads the value
-		// (RFC 9112 section 5.2): the folded Content-Length frames the body.
 		{name = "obs-fold", response = "HTTP/1.1 200 OK\r\nContent-Length:\r\n 2\r\nX: a\r\n\tb\r\n\r\nok", status = 200, length = 2, body = "ok", reusable = true},
 		{name = "whitespace after the status line", response = "HTTP/1.1 200 OK\r\n X: a\r\nContent-Length: 2\r\n\r\nok", error = protocol_failed(), failure = .Invalid_Header},
 		{name = "chunked trailers", response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-T, X-U\r\n\r\n3\r\nabc\r\n0\r\nX-T: 1\r\nX-U: two\r\n\r\n", status = 200, length = -1, body = "abc", reusable = true},
@@ -516,7 +452,6 @@ h1_client_framing :: proc(t: ^testing.T) {
 	}
 }
 
-// The head goes out as encoded: keep-alive, identity, the target and Host.
 @(test)
 h1_client_writes_head_and_body :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -545,10 +480,6 @@ h1_client_writes_head_and_body :: proc(t: ^testing.T) {
 	testing.expect(t, c.on_wire, "the request is on the wire")
 }
 
-// content_length -1 is a chunked upload: the head carries Transfer-Encoding:
-// chunked and no Content-Length, each write is one chunk, an empty write sends
-// nothing, and h1_exchange_finish sends the last chunk. The exchange is
-// reusable after it.
 @(test)
 h1_client_chunked_upload :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -579,8 +510,6 @@ h1_client_chunked_upload :: proc(t: ^testing.T) {
 	testing.expect(t, c.reusable, "a chunked upload finished cleanly is reusable")
 }
 
-// h1_exchange_finish(trailers) on a chunked upload sends them after the last
-// chunk (RFC 9112 section 7.1.2), and the exchange stays reusable.
 @(test)
 h1_client_chunked_upload_with_trailers :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -606,9 +535,6 @@ h1_client_chunked_upload_with_trailers :: proc(t: ^testing.T) {
 	testing.expect(t, c.reusable)
 }
 
-// Trailers h1_exchange_finish refuses: an invalid field or one that frames,
-// routes or authenticates the message is .Invalid_Config and leaves the
-// exchange unfailed; trailers on a Content-Length upload are .Unsupported_Operation.
 @(test)
 h1_client_refuses_trailers :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -643,7 +569,6 @@ h1_client_refuses_trailers :: proc(t: ^testing.T) {
 	}
 }
 
-// An empty chunked upload is the head and the last chunk alone.
 @(test)
 h1_client_chunked_upload_empty :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -667,8 +592,6 @@ h1_client_chunked_upload_empty :: proc(t: ^testing.T) {
 	testing.expect(t, c.reusable)
 }
 
-// A final response that arrives during a chunked upload stops it as it stops
-// a fixed-length one: the next write reports .Peer_Closed.
 @(test)
 h1_client_early_response_stops_chunked_upload :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -686,9 +609,6 @@ h1_client_early_response_stops_chunked_upload :: proc(t: ^testing.T) {
 	c.content_length = -1
 	c.chunk = 16 * 1024
 	c.signal = &answered
-	// The server answers once the first chunk's bytes arrived, so the first
-	// write is always taken: answering on the head alone races it, since the
-	// head goes out before the first write (h1_exchange_wait flushes it).
 	script := Server_Script {
 		response     = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
 		request_body = c.chunk,
@@ -705,11 +625,6 @@ h1_client_early_response_stops_chunked_upload :: proc(t: ^testing.T) {
 	testing.expect(t, !c.reusable)
 }
 
-// An upload whose caller pushes nothing more (none of a 32 MiB body, part of
-// it, or nothing of a chunked one): h1_exchange_head sends the request head
-// and says .Wrong_Phase while no answer arrived; h1_exchange_wait then waits
-// for an early final response, which h1_exchange_head returns. The upload
-// stops: a write after it is .Peer_Closed.
 @(test)
 h1_client_early_response_before_the_body :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -755,11 +670,6 @@ h1_client_early_response_before_the_body :: proc(t: ^testing.T) {
 	}
 }
 
-// The same uploads, but the server closes without answering, with an end or
-// a reset. The caller writes no more, so h1_exchange_wait's wake for read
-// fails the exchange at once instead of at its deadline; h1_exchange_head
-// returns the failure, the task does not spin, and the response was not read
-// to its end, so the Stream is aborted, not closed gracefully.
 @(test)
 h1_client_idle_upload_fails_when_the_server_closes :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -790,8 +700,6 @@ h1_client_idle_upload_fails_when_the_server_closes :: proc(t: ^testing.T) {
 		c.content_length = test.content_length
 		c.hold = true
 		c.held = &held
-		// A minute: failing at the deadline is the wrong behaviour, and the
-		// error below tells the two apart.
 		c.timeout = time.Minute
 		script := Server_Script {
 			go    = &held,
@@ -810,10 +718,6 @@ h1_client_idle_upload_fails_when_the_server_closes :: proc(t: ^testing.T) {
 	}
 }
 
-// A server that does not take chunked (an HTTP/1.0 server, or one that wants
-// a length) answers as it likes; the exchange reads that answer and is not
-// reused. The client cannot know the server's version before its first
-// response, so it does not avoid chunked on a fresh connection.
 @(test)
 h1_client_chunked_upload_refused_by_server :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -836,8 +740,6 @@ h1_client_chunked_upload_refused_by_server :: proc(t: ^testing.T) {
 	testing.expect(t, !c.reusable, "an HTTP/1.0 answer ends the connection")
 }
 
-// h1_exchange_cancel abandons the exchange: the body read after it fails
-// .Cancelled, and the exchange is not reusable although its response was fine.
 @(test)
 h1_client_cancel_abandons_the_exchange :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -855,9 +757,6 @@ h1_client_cancel_abandons_the_exchange :: proc(t: ^testing.T) {
 	testing.expect(t, !c.reusable, "a cancelled exchange is not reused")
 }
 
-// A final response that arrives while the upload is blocked stops it: the
-// write reports .Peer_Closed, the response is read, and the Stream is not
-// reused.
 @(test)
 h1_client_early_response_stops_upload :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -884,10 +783,6 @@ h1_client_early_response_stops_upload :: proc(t: ^testing.T) {
 	testing.expect(t, !c.reusable)
 }
 
-// A final response that arrived while the socket still takes the body stops
-// the upload at the next write, not after the whole body: the server reads
-// the head and the first write, answers 413 and keeps reading, and the write
-// after its answer reports .Peer_Closed.
 @(test)
 h1_client_early_response_seen_before_next_write :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -905,8 +800,6 @@ h1_client_early_response_seen_before_next_write :: proc(t: ^testing.T) {
 	c.content_length = i64(len(body))
 	c.chunk = 16 * 1024
 	c.signal = &answered
-	// The server answers once the first write's bytes arrived (see the
-	// chunked test): the head goes out before the first write.
 	script := Server_Script {
 		response     = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
 		request_body = c.chunk,
@@ -923,9 +816,6 @@ h1_client_early_response_seen_before_next_write :: proc(t: ^testing.T) {
 	testing.expect(t, !c.reusable)
 }
 
-// A budget too small for the exchange's buffers refuses it with .Capacity, not
-// mem.Allocator_Error.Out_Of_Memory (docs/errors.md, row 8); the failure
-// keeps the Error and the scope's reason after the failed begin.
 @(test)
 h1_client_budget_refusal_is_capacity :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -948,9 +838,6 @@ h1_client_budget_refusal_is_capacity :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.begun_budget, Budget_Scope_Error.Limit_Exceeded)
 }
 
-// Requests the facade does not send: a chunked GET, a body in the request,
-// a field the encoder refuses, fewer or more body bytes than declared, a ws
-// or wss URL.
 @(test)
 h1_client_refuses_requests :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -966,11 +853,7 @@ h1_client_refuses_requests :: proc(t: ^testing.T) {
 		{"buffered body", {method = .POST, url = "http://example.test/", body = {1}}, 1, "", General_Error.Invalid_Config, nil},
 		{"reserved field", {url = "http://example.test/", headers = {{"Connection", "x"}}}, 0, "", General_Error.Invalid_Config, .Reserved_Header},
 		{"short body", {method = .POST, url = "http://example.test/"}, 3, "ab", .Wrong_Phase, nil},
-		// Octets past the declared Content-Length would reach the server as
-		// the start of another request (RFC 9112 section 6.3): refused,
-		// nothing of the write sent.
 		{"long body", {method = .POST, url = "http://example.test/"}, 2, "abc", General_Error.Invalid_Config, nil},
-		// A WebSocket URL parses, but it is no plain request (http.url_is_websocket).
 		{"ws URL", {url = "ws://example.test/"}, 0, "", General_Error.Invalid_Config, .Invalid_URL},
 		{"wss URL", {url = "WSS://example.test/chat"}, 0, "", General_Error.Invalid_Config, .Invalid_URL},
 	}
@@ -987,7 +870,6 @@ h1_client_refuses_requests :: proc(t: ^testing.T) {
 		testing.expect(t, !c.reusable)
 	}
 
-	// Calls on an exchange that never began refuse.
 	x: H1_Exchange
 	_, error := h1_exchange_write(&x, {1})
 	testing.expect_value(t, error, .Not_Initialized)
@@ -1002,10 +884,6 @@ h1_client_refuses_requests :: proc(t: ^testing.T) {
 	h1_exchange_destroy(&x)
 }
 
-// Coded bodies are decoded through a Body_Decoder: gzip with Content-Length,
-// brotli in chunks, a corrupt gzip body, and one past max_decoded_bytes. A
-// coding outside decode, an unknown one, or two Content-Encoding fields pass
-// through as sent, with coding .Identity, as on HTTP/2 and HTTP/3.
 @(test)
 h1_client_decodes_bodies :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1033,9 +911,6 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 	}
 	half := len(brotli) / 2
 	length_form :: "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\n\r\n%s"
-	// A response may declare the largest Brotli window, 24 bits, which
-	// Body_Decoder refuses at its default: the client takes it
-	// (BODY_DECODER_MAX_BROTLI_WINDOW).
 	wide_text := #load("../tests/testdata/compress/brotli/text.bin", string)
 	wide := #load("../tests/testdata/compress/brotli/text.q5.w24.br", string)
 
@@ -1089,8 +964,6 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 			body     = string(gzip),
 			reusable = true,
 		},
-		// D2-11: a 206 carries a range of the coded representation, which
-		// cannot be decoded on its own: it passes through.
 		{
 			name     = "gzip 206",
 			response = fmt.aprintf("HTTP/1.1 206 Partial Content\r\nContent-Encoding: gzip\r\nContent-Range: bytes 0-9/%d\r\nContent-Length: 10\r\n\r\n%s", len(gzip), string(gzip[:10]), allocator = allocator),
@@ -1099,8 +972,6 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 			body     = string(gzip[:10]),
 			reusable = true,
 		},
-		// D2-42: a caller's own Accept-Encoding turns decoding off for the
-		// request, as in Go: the body arrives as sent.
 		{
 			name     = "caller accept-encoding",
 			response = fmt.aprintf(length_form, len(gzip), string(gzip), allocator = allocator),
@@ -1139,8 +1010,6 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 			failure        = .Content_Decoding_Failed,
 			decode_failure = true,
 		},
-		// D2-10: Content-Encoding on a body with no octets (CDNs send it) is
-		// an empty body, in every framing, as Go reads it.
 		{
 			name     = "gzip empty length",
 			response = strings.clone("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n", allocator),
@@ -1190,7 +1059,6 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 		}
 		run_client(t, c, &script)
 		if test.headers != nil {
-			// The caller's field goes out as given, and the client adds none.
 			sent := string(script.request[:script.request_n])
 			testing.expectf(t, strings.count(sent, "ccept-Encoding") == 1 && strings.contains(sent, "\r\nAccept-Encoding: gzip\r\n"), "%s: sent %q", test.name, sent)
 		}
@@ -1204,18 +1072,12 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 			testing.expectf(t, c.error == nil, "%s: error %v", test.name, c.error)
 			testing.expectf(t, string(c.received[:c.received_n]) == test.body, "%s: body of %d bytes", test.name, c.received_n)
 		} else {
-			// A body over max_decoded_bytes is a bound reached; a corrupt one
-			// is invalid peer data.
 			want := Error(.Capacity) if test.name == "decoded limit" else protocol_failed()
 			testing.expectf(t, c.error == want, "%s: error %v", test.name, c.error)
 		}
 	}
 }
 
-// A response head with more field lines than http.MAX_HEADERS fails the
-// exchange with .Header_Limit, and the connection is not reused; one with
-// exactly http.MAX_HEADERS is read. (Whether the bound reads as a capacity or
-// a protocol failure is left unpinned.)
 @(test)
 h1_client_response_field_count_bound :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)

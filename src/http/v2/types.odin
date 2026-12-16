@@ -19,8 +19,6 @@ Role :: enum u8 {
 	Server,
 }
 
-// Unknown numeric frame, setting and error values remain representable. The
-// relevant codec/engine applies RFC9113's ignore/error rules, not this enum.
 Frame_Type :: enum u8 {
 	Data          = 0,
 	Headers       = 1,
@@ -61,7 +59,6 @@ Setting_ID :: enum u16 {
 	Enable_Connect_Protocol = 8,
 }
 
-// Preserve ordering and duplicates. A map would lose SETTINGS application order.
 Setting :: struct {
 	id:    Setting_ID,
 	value: u32,
@@ -84,26 +81,12 @@ Error_Code :: enum u32 {
 	Http_1_1_Required   = 13,
 }
 
-// Whom an error on the receive path ends. It travels beside the Error, never
-// inside it: as the last result of the procedure that judged the peer's frame
-// or as the scope field of its result.
-//   Local: nothing is sent; the Error is the caller's own.
-//   Stream: the stream is reset (RST_STREAM); the connection goes on.
-//   Connection: the connection ends (GOAWAY, then Terminal_Event).
 Error_Scope :: enum u8 {
 	Local,
 	Stream,
 	Connection,
 }
 
-// What this engine refuses or reports by itself: a bad argument, a call in the
-// wrong state, a bound of its own. Limit_Exceeded is a bound reached for now
-// (a full queue, every stream slot taken): the same call can succeed once
-// output drains or a stream closes. Header_Section_Oversized is a field
-// section larger than a bound that does not change for its stream (more
-// fields than header_fields, a size past header_list_bytes or the peer's
-// SETTINGS_MAX_HEADER_LIST_SIZE, an HPACK block past header_block_bytes):
-// sending it again cannot succeed.
 HTTP2_Error :: enum {
 	None,
 	Invalid_Config,
@@ -116,17 +99,6 @@ HTTP2_Error :: enum {
 	Header_Section_Oversized,
 }
 
-// Every failure of this package. The variant says where it came from:
-//   HTTP2_Error: this engine's own checks.
-//   Error_Code: the peer broke RFC 9113, with the code the rules give it. The
-//     Error_Scope beside the Error says whether it ends the stream or the
-//     connection.
-//   mem.Allocator_Error (runtime.Allocator_Error): an allocator's answer.
-//   budget.Scope_Error: a budget scope's refusal (Limit_Exceeded, Closed,
-//     ...). The allocator bound to a scope answers with budget.Error; what it
-//     says beyond a scope's refusal is mapped to the variants above.
-// HTTP2_Error and budget.Scope_Error share Invalid_Config, Limit_Exceeded and
-// Closed: write those with their type (HTTP2_Error.Closed).
 Error :: union #shared_nil {
 	HTTP2_Error,
 	Error_Code,
@@ -145,7 +117,6 @@ Decode_Result :: struct {
 	consumed: int,
 	status:   Status,
 	error:    Error,
-	// Whom error ends when it is an Error_Code; Local otherwise.
 	scope:    Error_Scope,
 }
 
@@ -170,8 +141,6 @@ Stream_State :: enum u8 {
 	Closed,
 }
 
-// Values may be copied; their owning live connection validates every component.
-// Zero is invalid. IDs/generations/owner IDs must never wrap into a stale handle.
 Stream_Handle :: struct {
 	owner_id:   u64,
 	slot:       u32,
@@ -179,9 +148,6 @@ Stream_Handle :: struct {
 	stream_id:  u32,
 }
 
-// RFC9113 initial peer settings differ from finite local resource admission.
-// Nil concurrency/header-list sizes mean no peer-advertised bound; explicit0
-// means zero. Never substitute local admission limits for the peer defaults.
 Peer_Settings :: struct {
 	header_table_size:       u32,
 	enable_push:             bool,
@@ -205,79 +171,21 @@ initial_peer_settings :: proc(sender: Role) -> (Peer_Settings, Error) {
 	}, {}
 }
 
-// Policy ceilings bound configuration arithmetic independently of peer values.
-// Actual constructors still check exact allocation sizes/admission before I/O.
 MAX_LOCAL_ITEMS :: 1 << 20
 MAX_LOCAL_BYTES :: 1 << 30
 Limits :: struct {
 	frame_payload_bytes:                                     int,
-	// streams bounds the request streams the peer may have active at once
-	// (advertised as SETTINGS_MAX_CONCURRENT_STREAMS; a client's own requests
-	// too); reserved_streams the pushed streams, reserved or active.
 	streams, reserved_streams:                               int,
 	header_block_bytes, header_list_bytes, header_fields:    int,
 	hpack_table_bytes:                                       int,
-	// Body chunks to send: each stream's send queue holds at most body_chunks
-	// chunks and retained_body_bytes of storage, and the connection's send
-	// pool as many in all. A queue stops counting a chunk once its last DATA
-	// frame is cut (the output queue then holds the chunk until that frame is
-	// written); the send pool and the budget scope count it until it is
-	// released. retained_body_bytes also caps the receive window and the
-	// received body bytes a connection keeps.
 	retained_body_bytes, body_chunks:                        int,
 	events, control_frames, pending_settings, pending_pings: int,
 	continuation_frames, work_per_feed:                      int,
-	// Budget for peer frames that make no request progress: RST_STREAM, PING,
-	// SETTINGS, PRIORITY, empty DATA without END_STREAM, unknown frame types,
-	// HEADERS for a stream that is refused or already closed, DATA for a closed
-	// stream, and every stream error the peer provokes. PRIORITY_UPDATE spends
-	// its own allowance first (see FRAME_PRIORITY_UPDATE). Each spends one token; with
-	// none left the connection ends with ENHANCE_YOUR_CALM. Completed streams
-	// restore unproductive_refund tokens each. A host whose connections stay
-	// open with few requests (keepalive PINGs) must also call
-	// connection_unproductive_refill on its own clock. Zero disables the budget.
 	unproductive_frames:                                     int,
-	// Tokens returned to unproductive_frames each time a stream completes
-	// normally (END_STREAM both ways), never above the limit. Zero returns none.
 	unproductive_refund:                                     int,
-	// The connection's receive budget: its receive window, fixed, and so the
-	// most body octets its streams hold unread together, whatever the peer
-	// does. Zero means 65535. The effective value is at most
-	// retained_body_bytes and never below 65535 (see receive_window_effective):
-	// the peer may send 65535 octets before any SETTINGS, so a
-	// retained_body_bytes below 65535 does not lower what is received below
-	// it. What the streams' buffers allocate passes the budget by at most
-	// receive_buffer_slack.
-	// Consumed credit goes back in WINDOW_UPDATEs of half a window
-	// (control_credit_threshold), not one per DATA frame.
 	receive_window_bytes:                                    int,
-	// Receive window advertised per stream (SETTINGS_INITIAL_WINDOW_SIZE):
-	// what a stream the application has not read from may hold. Zero means
-	// 64 KiB (STREAM_RECEIVE_WINDOW): a multiple of 16384-octet frames, so a
-	// peer's DATA is not split at the window's edge, and 16 unread streams
-	// fill a 1 MiB budget. A stream opened before the peer acknowledged the
-	// SETTINGS starts at the protocol's 65535 and gets the octet at the
-	// acknowledgement. The effective value is at most the connection budget
-	// (see stream_receive_window_effective).
 	stream_receive_window_bytes:                             int,
-	// The window a stream grows to while the application reads it: each read
-	// returns its octets and grants as many more, until the stream's window
-	// reaches this. A stream never read keeps stream_receive_window_bytes;
-	// one that stops being read gets no more. Zero means a quarter of the
-	// connection budget. The effective value is at least the stream window and
-	// at most the connection budget (see stream_receive_window_max_effective).
 	stream_receive_window_max_bytes:                         int,
-	// The smallest DATA frame sent while the peer's flow-control window is
-	// what limits it (CVE-2019-9511, data dribble): a stream whose open
-	// window, the smaller of its own and the connection's, is below
-	// min(data_frame_min_bytes, the stream's queued body) waits for more
-	// credit instead of sending what the window allows. The last of a
-	// queued body, or a chunk's tail when the window has room, goes out
-	// whatever its size. A peer that keeps the window below it gets no DATA
-	// until it grants more (a server's response_idle_timeout then resets
-	// the stream). Zero means DATA_FRAME_MIN (1 KiB); 1 sends whatever the
-	// window allows. At most INITIAL_MAX_FRAME_SIZE (see
-	// data_frame_min_effective).
 	data_frame_min_bytes:                                    int,
 }
 
@@ -302,8 +210,6 @@ DEFAULT_LIMITS :: Limits {
 	receive_window_bytes = 1048576,
 }
 
-// Explicit zero byte/stream/table/body/ping limits remain zero. Positive work,
-// event/control/settings capacity is required for bounded protocol progress.
 limits_validate :: proc(limits: Limits) -> Error {
 	if limits.frame_payload_bytes < int(INITIAL_MAX_FRAME_SIZE) {
 		return HTTP2_Error.Invalid_Config
@@ -392,9 +298,6 @@ limits_validate :: proc(limits: Limits) -> Error {
 	return {}
 }
 
-// The receive window advertised per stream and for the connection: never more
-// than the body bytes the connection retains when retained_body_bytes is set
-// (zero leaves the window uncapped), never below the RFC 9113 default.
 receive_window_effective :: proc(limits: Limits) -> i64 {
 	window := i64(limits.receive_window_bytes)
 
@@ -405,12 +308,8 @@ receive_window_effective :: proc(limits: Limits) -> i64 {
 	return max(window, INITIAL_WINDOW_SIZE)
 }
 
-// The stream receive window when Limits.stream_receive_window_bytes is zero.
 STREAM_RECEIVE_WINDOW :: 64 * 1024
 
-// The receive window advertised per stream (SETTINGS_INITIAL_WINDOW_SIZE):
-// stream_receive_window_bytes, or STREAM_RECEIVE_WINDOW when it is zero;
-// never more than the connection budget (receive_window_effective).
 stream_receive_window_effective :: proc(limits: Limits) -> i64 {
 	window := i64(limits.stream_receive_window_bytes)
 
@@ -421,9 +320,6 @@ stream_receive_window_effective :: proc(limits: Limits) -> i64 {
 	return min(window, receive_window_effective(limits))
 }
 
-// The window a stream being read grows to: stream_receive_window_max_bytes,
-// or a quarter of the connection budget when it is zero; never below the
-// stream window, never above the connection budget.
 stream_receive_window_max_effective :: proc(limits: Limits) -> i64 {
 	connection := receive_window_effective(limits)
 	window := i64(limits.stream_receive_window_max_bytes)
@@ -435,14 +331,8 @@ stream_receive_window_max_effective :: proc(limits: Limits) -> i64 {
 	return max(min(window, connection), stream_receive_window_effective(limits))
 }
 
-// The smallest DATA frame the window may cut when Limits.data_frame_min_bytes
-// is zero: a frame's nine-octet header is then under one percent of what it
-// carries, where a dribbled frame spends nine octets and a frame's work on
-// each payload octet.
 DATA_FRAME_MIN :: 1024
 
-// The smallest DATA frame a window may cut (Limits.data_frame_min_bytes):
-// data_frame_min_bytes, or DATA_FRAME_MIN when it is zero.
 data_frame_min_effective :: proc(limits: Limits) -> int {
 	if limits.data_frame_min_bytes == 0 {
 		return DATA_FRAME_MIN
@@ -468,10 +358,7 @@ limits_resolve :: proc(input: Maybe(Limits)) -> (Limits, Error) {
 Config :: struct {
 	role:                    Role,
 	limits:                  Maybe(Limits),
-	// Nil selects16 metadata slots; explicit0 reserves none. This does not
-	// change stream admission or the concurrency setting advertised to a peer.
 	initial_stream_capacity: Maybe(int),
-	// Borrowed until an eventual engine constructor retains its own reference.
 	scope:                   budget.Scope,
 }
 
@@ -482,8 +369,6 @@ Resolved_Config :: struct {
 	scope:                   budget.Scope,
 }
 
-// Pure configuration normalization. No allocation, scope retain/admission,
-// network/protocol action or initialized connection is implied by success.
 config_resolve :: proc(config: Config) -> (Resolved_Config, Error) {
 	if config.role != .Client && config.role != .Server {
 		return {}, HTTP2_Error.Invalid_Config
@@ -520,19 +405,9 @@ Headers_Event :: struct {
 	kind:           Header_Kind,
 	summary:        Header_Summary,
 	end_stream:     bool,
-	// Server only: a request head larger than the header list limits,
-	// decoded and dropped. summary is empty; the stream is open, and the
-	// server answers 431 (RFC 9113 section 10.5.1). With kind Trailers, the
-	// request's trailer section, dropped the same way: the stream is
-	// half-closed (remote), and the server answers 431 while it can, or
-	// resets the stream.
 	oversized:      bool,
 }
 
-// DATA of a stream arrived: octets more of its body (padding excluded) wait
-// in the stream's receive buffer, read with connection_read. Consecutive DATA
-// of one stream may be folded into one event (octets adds up); end_stream says
-// the peer ended the stream with it.
 Data_Event :: struct {
 	stream:         Stream_Handle,
 	wire_stream_id: u32,
@@ -545,21 +420,10 @@ Stream_End_Event :: struct {
 	wire_stream_id: u32,
 }
 
-// A tracked stream was reset, by either side. The application may not have
-// seen the stream: a request refused at admission or malformed in its first
-// field block is reset before any Headers_Event, and still gets this event
-// so that the host reaps its slot, so a host must tolerate a handle it does
-// not know. A stream refused without a slot gets its RST_STREAM and no
-// event.
 Reset_Event :: struct {
 	stream:         Stream_Handle,
 	wire_stream_id: u32,
 	code:           Error_Code,
-	// remote: the peer's RST_STREAM. Otherwise this engine reset the stream
-	// itself, for a block it would not hold (ENHANCE_YOUR_CALM) or a frame
-	// that broke the stream's rules (PROTOCOL_ERROR, ...), and code is the
-	// code it sent: the host reports a local bound or the peer's fault, not
-	// a peer reset.
 	remote:         bool,
 }
 
@@ -580,17 +444,10 @@ Ping_Ack_Event :: struct {
 Goaway_Event :: struct {
 	last_stream_id: u32,
 	code:           Error_Code,
-	// The first GOAWAY_DEBUG_BYTES octets of the frame's debug data, for
-	// logs only (RFC 9113 section 6.8: it carries no semantic value). Valid
-	// until the next GOAWAY is received or the connection is destroyed.
 	debug:          []u8,
 }
 
-// Octets of a received GOAWAY's debug data that Goaway_Event keeps.
 GOAWAY_DEBUG_BYTES :: 256
-// The connection ended. error is why; code is the error code of the GOAWAY
-// this side queued for it (No_Error when the cause is local and not the
-// peer's fault, or when connection_abort ended it and nothing was sent).
 Terminal_Event :: struct {
 	error: Error,
 	code:  Error_Code,
@@ -633,8 +490,6 @@ Event_View :: struct {
 	payload: Event_Payload,
 }
 
-// The optional scalar/related reference is independent of the child owner.
-// Each pointer owns one retain, even when two owners refer to the same cell.
 Queued_Event :: struct {
 	payload:    Event_Payload,
 	headers:    Headers_Owner,
@@ -642,8 +497,6 @@ Queued_Event :: struct {
 	_lifetime:  ^Stream_Lifetime,
 }
 
-// Connection code serializes this stable owner. Tokens contain no raw owner
-// pointers. A borrowed front expires only on explicit release/take/destruction.
 Event_State :: struct {
 	_self:                                        ^Event_State,
 	_owner_id:                                    u64,
@@ -722,8 +575,6 @@ events_enqueue_index :: proc(state: ^Event_State) -> (int, Error) {
 	return index, {}
 }
 
-// Scalar events own no raw byte views. Header/data payloads must use the move
-// functions below, so public Event_View never contains a copied move owner.
 events_enqueue :: proc(
 	state: ^Event_State,
 	payload: Event_Payload,
@@ -743,14 +594,11 @@ events_enqueue :: proc(
 			return .Invalid_Input
 		}
 	case Headers_Event, Data_Event, Promise_Event:
-		// Header owners move with their events; DATA goes through
-		// events_enqueue_data.
 		return .Invalid_Input
 	case:
 		return .Invalid_Input
 	}
 
-	// No fallible operation or callback follows successful retention.
 	retained, failure := stream_lifetime_retain(lifetime)
 
 	if failure != nil {
@@ -831,9 +679,6 @@ events_enqueue_headers :: proc(
 	return {}
 }
 
-// A DATA notification. It folds into the event at the tail of the queue when
-// that is an unborrowed Data_Event of the same stream that did not end it, so
-// a peer's many small frames take one slot.
 events_enqueue_data :: proc(
 	state: ^Event_State,
 	payload: Data_Event,
@@ -883,9 +728,6 @@ events_enqueue_data :: proc(
 	return {}
 }
 
-// Whether events_enqueue_data has room for a DATA notification of octets
-// of stream: a free slot, or a tail event it folds into (on the same terms,
-// the octets' sum included).
 events_data_room :: proc(state: ^Event_State, stream: Stream_Handle, octets: u32) -> bool {
 	if !events_valid(state) {
 		return false
@@ -976,9 +818,6 @@ events_headers_take :: proc(
 	return {}
 }
 
-// Ends the borrow events_poll took and leaves the event at the head of the
-// queue: nothing is popped and no owner is destroyed. The next poll yields
-// the same event under the same token.
 events_defer :: proc(state: ^Event_State, token: Event_Token) -> Error {
 	if !events_front_matches(state, token) {
 		return .Invalid_State
@@ -995,8 +834,6 @@ events_release :: proc(state: ^Event_State, token: Event_Token) -> Error {
 	}
 
 	event := events_pop(state)
-	// Every state mutation precedes physical callbacks; they may destroy/free the
-	// Event_State or its Connection header. No state access follows this point.
 	_ = headers_owner_destroy(&event.headers)
 	stream_lifetime_release(&event._lifetime)
 
@@ -1027,9 +864,6 @@ events_destroy :: proc(state: ^Event_State) -> Error {
 	return {}
 }
 
-// These serialized bridges reject an existing connection mutation guard. Their
-// generic helpers commit state before callbacks and do not touch c afterward;
-// valid callback reentry can therefore destroy and physically free that header.
 connection_poll :: proc(c: ^Connection) -> (Event_View, bool) {
 	if !connection_valid(c) || c._busy {
 		return {}, false
@@ -1046,10 +880,6 @@ connection_event_release :: proc(c: ^Connection, token: Event_Token) -> Error {
 	return events_release(&c._state._events, token)
 }
 
-// Puts a polled event back: the next connection_poll returns the same event,
-// and the events behind it wait. A DATA event never needs deferring: its
-// octets wait in the stream's receive buffer, which the stream's window
-// bounds, until connection_read takes them.
 connection_event_defer :: proc(c: ^Connection, token: Event_Token) -> Error {
 	if !connection_valid(c) || c._busy {
 		return .Invalid_State
@@ -1070,8 +900,6 @@ connection_headers_take :: proc(
 	return events_headers_take(&c._state._events, token, destination)
 }
 
-// Event_State validates shape; the Connection producer establishes local
-// origin, live registry provenance and once-only outcome delivery.
 events_not_processed_valid :: proc(state: ^Event_State, event: Not_Processed_Event) -> bool {
 	handle := event.stream
 

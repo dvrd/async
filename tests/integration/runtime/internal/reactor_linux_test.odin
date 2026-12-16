@@ -7,7 +7,6 @@ import linux "core:sys/linux"
 import "core:testing"
 import "core:time"
 
-// epoll_collect waits until one token has reported the wanted directions.
 epoll_collect :: proc(t: ^testing.T, r: ^Reactor, token: u64, wanted: Directions) -> Directions {
 	seen: Directions
 	events: [128]Ready_Event
@@ -71,8 +70,6 @@ epoll_reports_attached_socket_directions_with_its_token :: proc(t: ^testing.T) {
 	testing.expect_value(t, send_error, nil)
 	testing.expect(t, .Read in epoll_collect(t, &r, token, {.Read}))
 
-	// Write interest stays registered and edge-triggered: the ACKs of what the
-	// client sends report nothing, and arming a write wait needs no call.
 	for _ in 0 ..< 3 {
 		sent, send_error = net.send_tcp(client, {2})
 		testing.expect_value(t, sent, 1)
@@ -87,9 +84,6 @@ epoll_reports_attached_socket_directions_with_its_token :: proc(t: ^testing.T) {
 	testing.expect(t, reactor_kernel_attach(&r, net.TCP_Socket(-1), token) != nil)
 }
 
-// A dup of a socket that stays open elsewhere keeps its epoll interest after
-// it closes. dup3 over the open dup closes and reuses its number in one step,
-// as a later dup that gets the same number would.
 @(test)
 epoll_detach_lets_a_reused_dup_number_attach_again :: proc(t: ^testing.T) {
 	socket, socket_error := net.make_unbound_udp_socket(.IP4)
@@ -119,7 +113,6 @@ epoll_detach_lets_a_reused_dup_number_attach_again :: proc(t: ^testing.T) {
 	first := u64(0x1_0000_0003)
 	second := u64(0x2_0000_0003)
 	testing.expect_value(t, reactor_kernel_attach(&r, net.TCP_Socket(duplicate), first), nil)
-	// Without the detach the interest survives the reuse: EEXIST.
 	_, reuse_error := linux.dup3(linux.Fd(socket), duplicate, {})
 	testing.expect_value(t, reuse_error, linux.Errno.NONE)
 	attach_error := reactor_kernel_attach(&r, net.TCP_Socket(duplicate), second)
@@ -138,21 +131,11 @@ epoll_detach_lets_a_reused_dup_number_attach_again :: proc(t: ^testing.T) {
 	sent, send_error := net.send_udp(sender, {1}, endpoint)
 	testing.expect_value(t, sent, 1)
 	testing.expect_value(t, send_error, nil)
-	// epoll_collect fails on any token but second: the first interest is gone.
 	testing.expect(t, .Read in epoll_collect(t, &r, second, {.Read}))
-	// Detaching twice, or a descriptor never attached, is harmless.
 	reactor_kernel_detach(&r, net.TCP_Socket(duplicate))
 	reactor_kernel_detach(&r, net.TCP_Socket(duplicate))
 }
 
-// A 200 us timeout ends a wait with nothing to report under the millisecond.
-// The kernel's hrtimer never fires before its expiry, so no wait is shorter
-// than 200 us. Late is bounded from the fast end: the fastest tenth of 51 waits
-// ends within 700 us of the deadline. An idle machine adds the thread's timer
-// slack (50 us) and the wakeup, about 100 us in all; a loaded one (the bench VM
-// under a host load of 30) moves the median past 700 us at times, but a
-// tenth of the waits stays near 300 us. Through epoll_pwait, which counts whole
-// milliseconds, no wait is under 1 ms; that fallback is checked too.
 @(test)
 epoll_waits_under_the_millisecond :: proc(t: ^testing.T) {
 	r := Reactor {

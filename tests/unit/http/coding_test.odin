@@ -127,10 +127,6 @@ content_encoding_names_one_known_coding :: proc(t: ^testing.T) {
 	}
 }
 
-// Fixed seed, bounded rounds: valid Accept-Encoding values, then flipped,
-// inserted, overwritten and truncated copies. The parser and the negotiation
-// built on it must return a coding the caller offered, never panic, and keep
-// every q-value within 0..1000.
 CODING_FUZZ_ROUNDS :: 300_000
 
 @(test)
@@ -176,8 +172,6 @@ accept_encoding_parse_survives_mutated_values :: proc(t: ^testing.T) {
 	testing.expectf(t, valid > CODING_FUZZ_ROUNDS / 20, "too few mutated values stayed valid: %d", valid)
 }
 
-// The request fields that steer a client's automatic decoding: a caller's
-// Accept-Encoding and a Range field, either case.
 @(test)
 request_coding_fields_finds_accept_and_range :: proc(t: ^testing.T) {
 	for item in ([]struct {

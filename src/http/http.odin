@@ -7,12 +7,6 @@ import "core:time"
 
 MAX_HEADER_SIZE :: 16384
 MAX_HEADERS :: 128
-// The most a received HTTP/1.1 field section (a request or response head, or
-// a chunked body's trailers) may be configured to take in octets, and the
-// most field lines a request head or a trailer section may be configured to
-// take; a response head holds MAX_HEADERS field lines (v1.Response_Head).
-// Real sites send Set-Cookie and CSP heads above MAX_HEADER_SIZE; Envoy's
-// ceiling is about 60 KiB, Go's server default 1 MiB.
 MAX_RECEIVED_HEADER_SIZE :: 64 * 1024
 MAX_RECEIVED_HEADERS :: 256
 MAX_BODY_SIZE :: 64 << 20
@@ -34,8 +28,6 @@ Header :: struct {
 }
 
 URL :: struct {
-	// All strings borrow input. host excludes IPv6 brackets/port;
-	// authority retains them for Host. Empty target means '/'.
 	scheme, host, authority, target: string,
 	port:                            int,
 	secure:                          bool,
@@ -69,9 +61,6 @@ HTTP_Error :: enum {
 	Content_Decoding_Failed,
 }
 
-// Parse an If-None-Match field without allocation. Entity tags use weak
-// comparison for GET/HEAD. A malformed field must not produce a partial match.
-// Repeated field lines must be combined by the caller ("*" is only valid alone).
 if_none_match :: proc(value, current: string) -> (matches, valid: bool) {
 	trimmed := strings.trim(value, " \t")
 
@@ -81,7 +70,6 @@ if_none_match :: proc(value, current: string) -> (matches, valid: bool) {
 
 	remaining := trimmed
 	seen := false
-	// Weak comparison ignores the weakness indicator on both sides.
 	opaque := strings.trim_prefix(current, "W/")
 
 	for len(remaining) > 0 {
@@ -139,12 +127,6 @@ header_name_valid :: proc(s: string) -> bool {
 	return true
 }
 
-// True for a response field that HTTP/2 and HTTP/3 forbid (RFC 9113 section
-// 8.2.2, RFC 9114 section 4.2): the connection-specific fields connection,
-// proxy-connection, keep-alive, upgrade, transfer-encoding and te, in any case,
-// and every name starting with ':', which only the adapter writes as a
-// pseudo-header. content-length is not listed: each adapter decides itself
-// whether it writes the field from the response head.
 response_header_forbidden_h2_h3 :: proc(name: string) -> bool {
 	if len(name) > 0 && name[0] == ':' {
 		return true
@@ -169,20 +151,6 @@ response_header_forbidden_h2_h3 :: proc(name: string) -> bool {
 	return false
 }
 
-// True for a field name that may not appear in a trailer section, sent or
-// received, on HTTP/1.1, HTTP/2 and HTTP/3 alike: the fields that frame the
-// message (content-length, transfer-encoding, trailer, te, connection,
-// keep-alive, proxy-connection, upgrade, content-encoding, content-type,
-// content-range), route it (host, location, max-forwards, cache-control,
-// pragma), modify the request (expect, range, if-match, if-none-match,
-// if-modified-since, if-unmodified-since, if-range), authenticate it
-// (authorization, proxy-authorization, www-authenticate,
-// proxy-authenticate) or carry cookies (cookie, set-cookie). RFC 9110
-// section 6.5.1: a sender MUST NOT generate a trailer field whose definition
-// does not permit it there, and names the kinds of field whose evaluation is
-// necessary before the content is received (framing, routing,
-// authentication, request modifiers, response controls, content format).
-// Compared in any case.
 trailer_field_forbidden :: proc(name: string) -> bool {
 	for forbidden in ([?]string {
 			"content-length",
@@ -235,13 +203,6 @@ header_value_valid :: proc(s: string) -> bool {
 	return true
 }
 
-// value without the SP and HTAB at either end, which are optional whitespace
-// around a field value and not part of it (RFC 9110 section 5.5). The result
-// is a subslice of value: nothing is copied. Every encoder of an outgoing
-// field section sends this form, so a padded value that a handler or a
-// client sets goes out the same over HTTP/1.1, HTTP/2 and HTTP/3, where a
-// padded value would be malformed (RFC 9113 section 8.2.1, RFC 9114 section
-// 4.2). Other bytes are left for header_value_valid to judge.
 header_value_trim :: proc(value: string) -> string {
 	return trim_ows(value)
 }
@@ -267,13 +228,10 @@ method_text :: proc(method: Method) -> string {
 	return ""
 }
 
-// This native client deliberately declines GET/HEAD request content.
 request_body_allowed :: proc(method: Method) -> bool {
 	return method != .GET && method != .HEAD
 }
 
-// HEAD advertises representation headers without transferring response bytes.
-// A 304 can carry representation metadata but never message content.
 response_body_allowed :: proc(status: int, request_method: string = "") -> bool {
 	return request_method != "HEAD" && status >= 200 && status != 204 && status != 304
 }
@@ -289,9 +247,6 @@ Byte_Range :: struct {
 	start, length: i64,
 }
 
-// Single byte range policy. Unknown units, malformed input and multi-ranges are
-// ignored in their entirety (send the ordinary representation). Decimal values
-// saturate instead of overflowing, including arbitrarily large suffix lengths.
 byte_range :: proc(raw_value: string, size: i64) -> Byte_Range {
 	if size < 0 || len(raw_value) > 1024 {
 		return {}
@@ -395,18 +350,12 @@ range_decimal_less :: proc(left, right: string) -> bool {
 	return false
 }
 
-// Semantic response metadata, independent of HTTP-version framing. -1 means
-// unknown content length. HEAD/304 may describe representation length without
-// carrying that content. Adapters own framing; callers cannot override it in
-// headers. Header strings borrow their owner until an exchange snapshots them.
 Response_Head :: struct {
 	status:         int,
 	headers:        []Header,
 	content_length: i64,
 }
 
-// upgrade admits an Upgrade field: only an HTTP/1.1 adapter sets it, for the
-// 426 response that must carry one (RFC 9110 section 15.5.22).
 response_head_validate :: proc(
 	head: Response_Head,
 	max_bytes := MAX_HEADER_SIZE,
@@ -421,8 +370,6 @@ response_head_validate :: proc(
 		return .Invalid_Content_Length
 	}
 
-	// No content in a 1xx or 204 (RFC 9110 section 8.6), nor in a 205: "a
-	// server MUST NOT generate content in a 205 response" (section 15.3.6).
 	if (head.status < 200 || head.status == 204 || head.status == 205) && head.content_length > 0 {
 		return .Invalid_Content_Length
 	}
@@ -462,8 +409,6 @@ response_head_validate :: proc(
 			}
 		}
 
-		// Check each subtraction before adding lengths; no untrusted sum can
-		// overflow while determining metadata allocation or wire-size bounds.
 		if len(header.name) > remaining {
 			return .Header_Oversized
 		}
@@ -480,7 +425,7 @@ response_head_validate :: proc(
 			return .Header_Oversized
 		}
 
-		remaining -= 4 // ': ' and CRLF on the HTTP/1 wire
+		remaining -= 4
 	}
 
 	return {}
@@ -627,22 +572,11 @@ Request :: struct {
 	body:     []u8,
 }
 
-// Protocol diagnostics contain no connection, TLS or socket state.
-// The package's error. An allocation that failed reports the allocator's own
-// error; everything else is an HTTP_Error.
 Error :: union #shared_nil {
 	HTTP_Error,
 	mem.Allocator_Error,
 }
 
-// Strict origin-form URL parser. The scheme is http (port 80), https (port
-// 443), ws (port 80, a WebSocket URL as RFC 6455 section 3 names it) or wss
-// (secure, port 443), compared case-insensitively and kept as written in
-// URL.scheme. A ws or wss URL names the endpoint of an upgrade or extended
-// CONNECT request, not a plain HTTP request: the clients refuse it
-// (url_is_websocket).
-// No userinfo, fragments, bare IPv6, control bytes, non-ASCII/IRI conversion
-// or malformed percent escapes are accepted.
 url_parse :: proc(src: string) -> (url: URL, err: Error) {
 	if len(src) > MAX_HEADER_SIZE {
 		return {}, .Invalid_URL
@@ -684,15 +618,10 @@ url_parse :: proc(src: string) -> (url: URL, err: Error) {
 	return url, {}
 }
 
-// Whether url is a WebSocket URL (scheme ws or wss, compared
-// case-insensitively). url_parse accepts one, but it is no plain HTTP
-// request: the unified, HTTP/1.1, HTTP/2 and HTTP/3 clients refuse it for a
-// request with .Invalid_URL.
 url_is_websocket :: proc(url: URL) -> bool {
 	return ascii_equal_fold(url.scheme, "ws") || ascii_equal_fold(url.scheme, "wss")
 }
 
-// Exactly four dec-octets separated by dots (RFC 3986 IPv4address).
 ipv4_tail_valid :: proc(text: string) -> bool {
 	parts, digits, value := 0, 0, 0
 
@@ -700,7 +629,6 @@ ipv4_tail_valid :: proc(text: string) -> bool {
 		if i < len(text) && text[i] != '.' {
 			c := text[i]
 
-			// No digit follows a leading zero.
 			if c < '0' || c > '9' || digits == 3 || digits > 0 && value == 0 {
 				return false
 			}
@@ -726,7 +654,6 @@ url_authority_parse :: proc(url: ^URL) -> Error {
 		return .Invalid_URL
 	}
 
-	// By octet: a non-ASCII one is forbidden, as any rune past ASCII is.
 	for i in 0 ..< len(url.authority) {
 		if is_authority_forbidden(rune(url.authority[i])) {
 			return .Invalid_URL
@@ -744,9 +671,6 @@ url_authority_parse :: proc(url: ^URL) -> Error {
 
 		url.host = url.authority[1:closing]
 
-		// The address parser reads an embedded IPv4 tail the way inet_aton
-		// does (three parts, a trailing dot). RFC 3986 allows only four
-		// dec-octets there, so the tail is checked first.
 		if strings.contains_rune(url.host, '.') &&
 		   !ipv4_tail_valid(url.host[strings.last_index_byte(url.host, ':') + 1:]) {
 			return .Invalid_URL
@@ -817,8 +741,6 @@ url_hostname_valid :: proc(host: string) -> bool {
 
 	label_start := 0
 
-	// By octet: a label takes ASCII only, so a non-ASCII octet fails as any
-	// rune past ASCII does.
 	for i in 0 ..< len(host) {
 		c := host[i]
 
@@ -831,9 +753,6 @@ url_hostname_valid :: proc(host: string) -> bool {
 			continue
 		}
 
-		// Labels take letters, digits, '-' (not first or last), and '_' and
-		// '~', which RFC 3986 reg-name allows and real names use ("_dmarc",
-		// service labels): Go and Envoy accept them in Host too.
 		if !(is_alphanumeric(c) || c == '-' || c == '_' || c == '~') { return false }
 		if (i == label_start && c == '-') { return false }
 	}
@@ -845,15 +764,6 @@ url_hostname_valid :: proc(host: string) -> bool {
 	return true
 }
 
-// url_target_valid reports whether target, the path and query of a URL a
-// client of this library sends, is a valid request-target by RFC 3986: no
-// '\\', no '#', no control or non-ASCII octet, and every '%' followed by two
-// hex digits. It is stricter than request_target_valid, the rule the three
-// servers apply to what they receive, which lets a bare '%' and a '\\' in the
-// query through because browsers send them (RFC 9110 section 2.2: be
-// conservative in what is sent, liberal in what is accepted). A consumer that
-// forwards a received target verbatim through the client percent-encodes
-// those octets first.
 url_target_valid :: proc(target: string) -> bool {
 	for i := 0; i < len(target); i += 1 {
 		c := target[i]
@@ -874,28 +784,6 @@ url_target_valid :: proc(target: string) -> bool {
 	return true
 }
 
-// request_target_valid reports whether path_and_query, the path and query of
-// a request target as HTTP/1.1's origin-form, HTTP/2's :path and HTTP/3's
-// :path carry it (the scheme and authority already split off), holds only
-// octets every party on a request chain reads the same way. One rule for the
-// three protocols, permissive ASCII:
-//
-// - Printable ASCII 0x21-0x7E passes, '#' excepted: origin-form has no
-//   fragment (RFC 9112 section 3.2, RFC 9113 section 8.3.1), and parties
-//   disagree about whether it ends the path.
-// - '\' passes only after the first '?'. In the path a browser reads it as
-//   '/' and never sends it raw; in the query it is data.
-// - SP, the control octets, DEL and any octet >= 0x80 never pass: they split
-//   requests or have no agreed charset.
-// - '%' is an octet like any other: "%GG" and a lone '%', which browsers send,
-//   pass. The target stays undecoded, so "%00", "%2F" and "%2E" reach the
-//   handler as written.
-//
-// Browsers and common clients send '[' ']' '|' '^' '`' '{' '}' '"' '<' '>'
-// raw, so they pass although RFC 3986 would percent-encode them (RFC 9112
-// section 3.2 asks for 400 with SHOULD, not MUST). The asterisk-form "*" is
-// the caller's to recognise first. A refused target is 400 on HTTP/1.1,
-// PROTOCOL_ERROR on HTTP/2 and H3_MESSAGE_ERROR on HTTP/3.
 request_target_valid :: proc(path_and_query: string) -> bool {
 	query := false
 
@@ -927,14 +815,8 @@ hex_digit :: proc(c: u8) -> int {
 	return -1
 }
 
-// The length of an IMF-fixdate, "Sun, 06 Nov 1994 08:49:37 GMT".
 DATE_LENGTH :: 29
 
-// Writes t as an IMF-fixdate (RFC 9110 section 5.6.7), the form of the Date
-// field an origin server with a clock MUST send in every non-1xx response
-// (section 6.6.1), into dst and returns it. dst holds at least DATE_LENGTH
-// bytes, else the result is empty. A year past 9999 keeps its last four
-// digits.
 date_format :: proc(dst: []u8, t: time.Time) -> string {
 	if len(dst) < DATE_LENGTH {
 		return ""
@@ -984,15 +866,11 @@ date_format :: proc(dst: []u8, t: time.Time) -> string {
 	return string(dst[:DATE_LENGTH])
 }
 
-// One thread's Date field: the IMF-fixdate of the second it was formatted for.
 Date_Cache :: struct {
 	second: i64,
 	text:   [DATE_LENGTH]u8,
 }
 
-// Writes t as an IMF-fixdate into dst and returns it, as date_format does, but
-// formats it into cache only when t falls in another second than the cached
-// one: a server stamps every response, and the field changes once a second.
 date_cached :: proc(dst: []u8, cache: ^Date_Cache, t: time.Time) -> string {
 	if len(dst) < DATE_LENGTH {
 		return ""

@@ -21,46 +21,21 @@ Send_State :: struct {
 	wake:                      bool,
 	sweep_left:                int,
 	sweep_pending, sweep_done: bool,
-	// The last sweep stopped at the control gate or at a full output queue:
-	// it may have DATA to write and is offered a slot by output_turn.
 	blocked:                   bool,
-	// DATA frames cut, a frame over INITIAL_MAX_FRAME_SIZE counted once per
-	// 16384 octets it carries: the WINDOW_UPDATEs they earn the peer
-	// (receive_window_update_free).
 	data_frames:               u64,
-	// Told of each stream whose output moved (connection_output_watch); nil
-	// tells nobody. watched is the Connection it was set on, which is busy
-	// while the watch runs.
 	watch:                     Output_Watch,
 	watch_user:                rawptr,
 	watched:                   ^Connection,
 }
 
-// Called with a stream whose output moved on the connection's side
-// (connection_output_watch).
 Output_Watch :: #type proc(user: rawptr, stream: Stream_Handle)
 
 Send_Stream_State :: struct {
 	offset:       int,
 	final_queued: bool,
-	// DATA payload octets cut into frames for the stream (Stream_Output.data_sent).
 	framed:       i64,
 }
 
-// Calls watch(user, stream) whenever the connection moves a stream's output
-// by itself, after its producer queued it: a DATA frame is cut for it (as
-// flow control lets the flush cut one), one of its frames leaves the output
-// queue (written, or dropped with the stream), or its queued body is dropped;
-// and whenever the peer's credit grows the stream's send window (a
-// WINDOW_UPDATE for it, or SETTINGS raising the initial window), so a
-// producer that waits for credit before it queues anything is told it came
-// (send_window_credited).
-// Its Stream_Output differs then from what it was before. A producer that
-// waits for its stream's output to move is told so, instead of asking every
-// stream after every flush and write. watch runs inside the connection's own
-// calls, with the connection busy: a call back into it is refused with
-// .Invalid_State, from every path. nil stops it. Owner-serialized; c must not
-// move while it is set.
 connection_output_watch :: proc(c: ^Connection, watch: Output_Watch, user: rawptr) -> Error {
 	if !connection_valid(c) || c._busy {
 		return .Invalid_State
@@ -75,9 +50,6 @@ connection_output_watch :: proc(c: ^Connection, watch: Output_Watch, user: rawpt
 	return nil
 }
 
-// Tells the watch that the peer's credit grew stream's send window from
-// before to after (connection_output_watch). A SETTINGS that lowers the
-// initial window moves nothing a producer waits for.
 send_window_credited :: proc(s: ^Connection_State, stream: Stream_Handle, before, after: i64) {
 	assert(stream.stream_id != 0)
 
@@ -86,9 +58,6 @@ send_window_credited :: proc(s: ^Connection_State, stream: Stream_Handle, before
 	}
 }
 
-// Tells the watch (connection_output_watch) that stream's output moved.
-// The connection is busy while the watch runs, whichever call moved the
-// output: a write's advance runs this outside the busy guard the flush holds.
 send_watch_note :: proc(s: ^Connection_State, stream: Stream_Handle) {
 	send := &s._send
 
@@ -112,8 +81,6 @@ connection_send_stats :: proc(c: ^Connection) -> (Send_Stats, bool) {
 	return send_pool_stats(c._state._send._pool)
 }
 
-// Client ordinary request+header admission is one compression transaction. No
-// wire ID, message or lifetime is consumed on any rejection.
 connection_open :: proc(
 	c: ^Connection,
 	fields: []hpack.Field,
@@ -182,7 +149,6 @@ connection_open :: proc(
 	if encoded == nil {
 		runtime := s._runtime[handle.slot]
 		runtime._handle = handle
-		// Its HEADERS, queued before the runtime took the handle.
 		runtime._output_frames = 1
 		runtime._lifetime = cleanup.base
 		cleanup.base = nil
@@ -310,12 +276,6 @@ send_headers :: proc(
 	return error
 }
 
-// Queues source as the stream's next body chunk; the connection owns it from
-// here, on success. DATA frames send the chunk's own bytes, uncopied, so the
-// chunk lives until its last frame is written or discarded. Its data must not
-// overlap the data of another chunk the connection still owns (one buffer
-// submitted twice through a custom release): the connection may release one
-// of them while a frame of the other still points into the shared bytes.
 connection_send_data :: proc(
 	c: ^Connection,
 	handle: Stream_Handle,
@@ -371,8 +331,6 @@ connection_send_data :: proc(
 	}
 
 	c._busy = true
-	// A truly zero-storage chunk needs no retained body record. It can still
-	// carry a custom disposal callback, so clear all state before releasing it.
 	if len(source.storage) == 0 && raw_data(source.storage) == nil {
 		_, previous, error := owned_chunk_admit(s._resources._scope, source, backing)
 
@@ -388,7 +346,6 @@ connection_send_data :: proc(
 		s._send.wake = true
 		c._busy = false
 		owned.destroy(&chunk)
-		// zero backing has no rebind/previous scope owner; assert without c access.
 		assert(previous == {})
 		return {}
 	}
@@ -427,8 +384,6 @@ send_mutation_check :: proc(s: ^Connection_State) -> Error {
 send_header_limits :: proc(s: ^Connection_State, outbound: bool = true) -> Header_Options {
 	list_bytes := s._config.limits.header_list_bytes
 
-	// SETTINGS_MAX_HEADER_LIST_SIZE: a peer may end the connection over a
-	// larger field section, so it is refused here instead.
 	if peer, present := s._peer.max_header_list_size.?;
 	   outbound && present && u64(peer) < u64(list_bytes) {
 		list_bytes = int(peer)
@@ -441,8 +396,6 @@ send_header_limits :: proc(s: ^Connection_State, outbound: bool = true) -> Heade
 	}
 }
 
-// What the receive path would call the peer's violation is, on the send path,
-// the caller's bad input.
 send_local_error :: proc(error: Error, scope: Error_Scope = .Local) -> Error {
 	if scope != .Local {
 		return .Invalid_Input
@@ -483,14 +436,7 @@ send_open_id :: proc(s: ^Connection_State) -> (u32, Error) {
 	return id, {}
 }
 
-// The most octets HPACK can encode fields into: each field a literal (the
-// longest representation) whose name and value carry the longest prefix and,
-// with Huffman, the longest code (30 bits an octet), after the two table size
-// updates an encoder may owe. The header block is allocated at this size, not
-// at header_block_bytes: a response's headers take tens of octets where the
-// limit is 16 KiB, all of it allocated and zeroed for each response.
 send_header_block_bound :: proc(fields: []hpack.Field, options: Send_Header_Options) -> int {
-	// An HPACK integer of 64 bits: its prefix octet and ten more.
 	INTEGER :: 11
 	bound := 2 * INTEGER
 
@@ -510,8 +456,6 @@ send_header_block_bound :: proc(fields: []hpack.Field, options: Send_Header_Opti
 	return bound
 }
 
-// All fallible effects precede encoder commit. After it returns success only
-// prevalidated map/message publication and infallible framing/moves remain.
 send_header_group :: proc(
 	s: ^Connection_State,
 	handle: Stream_Handle,
@@ -575,8 +519,6 @@ send_header_group :: proc(
 		chunk = { storage = storage, data = storage, allocator = s._allocator },
 	}
 
-	// Allocator callbacks occurred under the public mutation guard. Recheck the
-	// exact ring reservation before compression state can become irreversible.
 	check, checked := output_group_preflight(s, handle, capacity)
 
 	if checked != nil || check != reservation {
@@ -628,8 +570,6 @@ Send_Header_Cleanup :: struct {
 	activation:          Stream_Activation,
 }
 
-// Caller has snapshotted return state and cleared busy. Cancel is last because
-// dropping its temporary cell reference may physically free Connection/State.
 send_header_cleanup :: proc(owner: ^Send_Header_Cleanup) {
 	cleanup := owner^
 	owner^ = {}
@@ -645,8 +585,6 @@ send_encoding_error :: proc(error: hpack.Error) -> Error {
 		return allocation
 	}
 
-	// The encoder's bounds and the block's room (header_block_bytes) are
-	// fixed for the connection.
 	if error == .Limit_Exceeded || error == .Destination_Undersized {
 		return HTTP2_Error.Header_Section_Oversized
 	}
@@ -654,8 +592,6 @@ send_encoding_error :: proc(error: hpack.Error) -> Error {
 	return .Invalid_Input
 }
 
-// Received GOAWAY excludes only our initiated streams above the peer cutoff.
-// Remote-origin response streams are unrelated to that directional watermark.
 send_peer_excluded :: proc(s: ^Connection_State, handle: Stream_Handle) -> bool {
 	return(
 		s._inbound._peer_goaway_seen &&
@@ -691,8 +627,6 @@ Control_Submission_State :: struct {
 	ping:                  Ping_State,
 }
 
-// A later lifecycle command owns one balanced counter hold. No C pointer,
-// allocation or protocol transaction is manufactured by this primitive.
 control_mandatory_acquire :: proc(s: ^Connection_State) -> Error {
 	if s == nil { return .Invalid_State }
 	if s._output._submission.owner_id == 0 { return .Invalid_State }
@@ -757,8 +691,6 @@ submission_destroy :: proc(state: ^Control_Submission_State, allocator: mem.Allo
 	}
 }
 
-// Called before any immutable output or pending-record publication. Generation
-// is assigned only at commit; failures cannot consume a causal token.
 control_issue_preflight :: proc(s: ^Connection_State) -> (u64, Error) {
 	state := &s._output._submission
 
@@ -857,17 +789,13 @@ connection_control_stats :: proc(c: ^Connection) -> (Control_Stats, bool) {
 		true
 }
 
-// This is a configured-cap synchronous transaction, like header submission.
-// It is not charged against Feed's work quota and makes no CPU-deadline claim.
-// All fallible validation precedes pending/generation/wire publication.
 connection_submit_settings :: proc(c: ^Connection, entries: []Setting) -> (Control_Barrier, Error) {
 	if !connection_valid(c) || c._busy {
 		return {}, .Invalid_State
 	}
 
 	s := c._state
-	// A rejected source can alias this public header. Preserve old guard/error
-	// ordering and check that alias BEFORE changing c._busy itself.
+
 	if error := control_settings_guard(s, entries, false); error != nil {
 		return {}, error
 	}
@@ -916,9 +844,6 @@ control_settings_guard :: proc(s: ^Connection_State, entries: []Setting, priorit
 		return HTTP2_Error.Limit_Exceeded
 	}
 
-	// A stream's window grew past the initial size while it was read
-	// (receive_credit_read): an initial size that growth would push past
-	// MAX_WINDOW_SIZE is refused.
 	grown := receive_grown_largest(s)
 
 	for entry in entries {
@@ -930,9 +855,6 @@ control_settings_guard :: proc(s: ^Connection_State, entries: []Setting, priorit
 	return {}
 }
 
-// Caller owns the Connection mutation guard. Priority bypasses only the local
-// mandatory hold; every protocol/control/credit/output and FIFO bound remains.
-// Source/header spans are borrowed for this synchronous call, never retained.
 control_submit_settings_state :: proc(
 	s: ^Connection_State,
 	entries: []Setting,
@@ -1009,8 +931,6 @@ control_submit_settings_state :: proc(
 
 	index := (output._head + output._count) % len(output._entries)
 	wire := output._storage[index * output._slot_bytes:(index + 1) * output._slot_bytes]
-	// Encoder validation is now guaranteed by the checks above; no callback or
-	// allocation occurs while the serialized pending/output state is published.
 	n, encoded := settings_frame_encode(wire, entries)
 	assert(encoded == nil)
 	at := (pending._head + pending._count) % len(pending._records)
@@ -1042,8 +962,6 @@ Flush_Result :: struct {
 	error:     Error,
 }
 
-// A transient reservation is valid only inside one serialized submission.
-// No allocator or other callback may intervene between encode and publication.
 Output_Reservation :: struct {
 	index:    int,
 	group:    u64,
@@ -1082,9 +1000,6 @@ output_group_preflight :: proc(
 	return { index, output._group + 1, stream, max_wire }, {}
 }
 
-// Encoded bytes initially occupy storage[:encoded_len]. Move fragments from
-// last to first, copying individual octets backward so overlap never destroys
-// unread input. All size/stream/peer bounds were checked before HPACK commit.
 output_headers_frame :: proc(
 	storage: []u8,
 	encoded_len: int,
@@ -1130,8 +1045,6 @@ output_headers_frame :: proc(
 	return total
 }
 
-// Infallible commit seam: all fallible work, including reference retention,
-// precedes encoder commit. The helper only moves initialized local owners.
 output_group_publish :: proc(
 	s: ^Connection_State,
 	reservation: Output_Reservation,
@@ -1156,8 +1069,6 @@ output_group_publish :: proc(
 		reservation.index == (output._head + output._count) % len(output._entries) &&
 		reservation.group == output._group + 1,
 	)
-	// Distinct move variables can intentionally own two references to one cell.
-	// Snapshot both before clearing either, and never deduplicate equal pointees.
 	primary := lifetime^
 	related: ^Stream_Lifetime
 	if related_lifetime != nil {
@@ -1200,8 +1111,6 @@ output_group_publish :: proc(
 	output_entry_note(s, &output._entries[reservation.index], 1)
 }
 
-// Internal callers already validated the envelope. Avoid a new failure branch
-// after compression/window state has committed.
 output_header_write :: proc(dst: []u8, length: u32, kind: Frame_Type, flags: u8, stream_id: u32) {
 	assert(len(dst) >= FRAME_HEADER_SIZE && length <= MAX_FRAME_SIZE && stream_id <= MAX_STREAM_ID)
 	dst[0] = u8(length >> 16)
@@ -1228,21 +1137,6 @@ output_control_pending :: proc(s: ^Connection_State, include_local: bool = true)
 	)
 }
 
-// Flow-control credit is served before everything else that wants the output
-// queue, and a peer that keeps sending DATA keeps credit due. With a short
-// queue nothing else would ever find a free slot: a recorded reset would keep
-// its RST_STREAM, a shutdown its GOAWAY, and this side's own DATA would wait
-// for as long as the peer keeps sending.
-//
-// The credit step calls this before the first frame of a transaction once an
-// earlier transaction has been written (credit_served). One waiting writer is
-// served under exactly the conditions that apply to it when no credit is due:
-// a lifecycle command (lifecycle_command_turn), else the DATA sweep if its last
-// run was refused. True means the turn was used; the caller then lets a whole
-// credit transaction through before it offers again. The two classes alternate
-// whenever both wait, so neither waits for more than one turn of the other,
-// whatever the length of the queue. Frames only ever join the end of the
-// queue, so nothing that is already ordered is reordered.
 output_turn :: proc(s: ^Connection_State) -> bool {
 	state := &s._lifecycle
 
@@ -1271,8 +1165,6 @@ output_turn :: proc(s: ^Connection_State) -> bool {
 	return has_dispose || s._output._group != group
 }
 
-// Source disposal is the last operation and outside the busy guard: callbacks
-// may destroy/free both the public connection and its stable State.
 connection_flush :: proc(c: ^Connection, work: u32 = 0) -> Flush_Result {
 	if !connection_valid(c) || c._busy {
 		return { error = .Invalid_State }
@@ -1308,8 +1200,6 @@ connection_flush :: proc(c: ^Connection, work: u32 = 0) -> Flush_Result {
 	return result
 }
 
-// Upper bound in the occupied sorted index avoids scanning reserved metadata.
-// The wire-ID cursor remains meaningful after an insertion between calls.
 output_next_stream :: proc(s: ^Connection_State) -> (Stream_Handle, ^Stream_Runtime) {
 	registry := &s._streams
 	assert(registry._occupied > 0)
@@ -1359,7 +1249,6 @@ output_sweep_result :: proc(
 	return result
 }
 
-// Take the queue head for disposal and restart the sweep after the disposal.
 output_sweep_dispose :: proc(
 	s: ^Connection_State,
 	runtime: ^Stream_Runtime,
@@ -1375,16 +1264,10 @@ output_sweep_dispose :: proc(
 	result.work_used += 1
 	result.status = .Yield
 	send_watch_note(s, handle)
-	// Frames already cut from it still point into it: they keep it.
 	_ = output_hold_body(&s._output, handle, &dispose)
 	return dispose
 }
 
-// Whether a stream's open window, the smaller of its own and the
-// connection's, is too small for its next DATA frame: below
-// min(data_frame_min_effective, the stream's queued body from remaining on).
-// The frame then waits for more credit (CVE-2019-9511, data dribble); a
-// window that holds the whole queued body never waits.
 output_window_short :: proc(
 	s: ^Connection_State,
 	runtime: ^Stream_Runtime,
@@ -1479,9 +1362,6 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 			continue
 		}
 
-		// Local mandatory commands cannot be overtaken by live body output, but a
-		// held live stream must not hide a later closed source that needs disposal.
-		// Charge/advance this visit so work1 eventually completes the cleanup sweep.
 		if held {
 			send.cursor_id = handle.stream_id
 			send.sweep_left -= 1
@@ -1524,9 +1404,6 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 			return result, {}, false
 		}
 
-		// The payload goes out from the chunk itself (Output_Entry.tail), so
-		// neither the control slot nor the work budget bounds it: only the
-		// peer's SETTINGS_MAX_FRAME_SIZE, the chunk and the windows do.
 		payload := min(remaining, int(s._peer.max_frame_size))
 
 		if payload > 0 {
@@ -1543,7 +1420,6 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 			return result, dispose, true
 		}
 
-		// A send action fails with this side's own error, never the peer's.
 		transition, error, _ := stream_transition(
 			info.state,
 			.Send_Data,
@@ -1607,8 +1483,6 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 		send.cursor_id = handle.stream_id
 		send.sweep_left = s._streams._occupied
 		send.sweep_pending = false
-		// A frame costs its payload, up to what the budget has left: framing a
-		// large payload copies nothing, so it may end the budget at once.
 		result.work_used += u32(min(max(1, payload), int(work - result.work_used)))
 
 		if present && runtime._send.offset == len(data) {
@@ -1616,7 +1490,6 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 			assert(found)
 			runtime._send.offset = 0
 			result.status = .Yield
-			// The frame just queued sends from the chunk: it owns it now.
 			if output_hold_body(output, handle, &dispose) {
 				return result, {}, false
 			}
@@ -1626,57 +1499,18 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 	}
 }
 
-// What of one stream's output the connection still holds: body chunks queued
-// but not yet framed (chunks), a zero-byte END_STREAM not yet framed (end),
-// and the stream's frames in the output queue, written in part or not at all
-// (frames), and whether the send pool has room for a stream to queue ahead
-// (lookahead).
 Stream_Output :: struct {
 	chunks: int,
 	end:    bool,
 	frames: int,
-	// DATA payload octets cut into frames for the stream so far: it grows
-	// whenever flow control lets the stream's body move, even when chunks
-	// and frames stay the same (a chunk sent in several frames, each written
-	// before the next is cut).
 	data_sent: i64,
-	// The send pool has room for one more chunk on top of one for every
-	// active stream (lookahead): a producer may queue a stream's next chunk
-	// behind a frame still queued without taking the room another stream's
-	// first chunk needs.
 	lookahead: bool,
-	// The send pool has room for one chunk of frame_payload_bytes now: a
-	// chunk that size queued now is not refused with Limit_Exceeded for the
-	// pool's limits.
 	room:      bool,
-	// How many chunks of frame_payload_bytes the send pool takes now, one
-	// after another (room is pool_free > 0): a producer that parked streams
-	// waiting for a chunk wakes that many. A connection without a pool
-	// takes any number (max(int)).
 	pool_free: int,
-	// The stream's send window and the connection's, in octets: a chunk
-	// queued past the smaller of the two waits in the engine, holding its
-	// place in the send pool, until the peer grants credit (a WINDOW_UPDATE,
-	// or SETTINGS raising the initial window). A producer that shares the
-	// pool queues no more than the window lets out, and nothing while the
-	// window is short of a frame (output_window_short), so a peer that grants
-	// no credit pins no chunk. Credit to the stream is a move of its output
-	// (connection_output_watch); the connection's is not, since it belongs to
-	// no stream.
 	window:            i64,
 	connection_window: i64,
 }
 
-// Owner-serialized, read-only: the stream's output in detail, the parts
-// connection_stream_output_pending folds into one answer (pending is chunks >
-// 0 || end || frames > 0). A producer that queues its next chunk while
-// chunks == 0, !end and frames <= 1 with lookahead keeps a frame queued
-// behind the one being written, so a writer that gathers output
-// (connection_output_gather) can fill a write, a TLS record, across the two;
-// the stream then holds at most two chunks. lookahead holds only while the
-// pool's chunk and byte limits have room for a chunk of frame_payload_bytes
-// for every active stream and one more, so streams queueing ahead never take
-// the room another stream's first chunk needs.
 connection_stream_output :: proc(c: ^Connection, handle: Stream_Handle) -> (Stream_Output, bool) {
 	if !connection_valid(c) || c._busy {
 		return {}, false
@@ -1718,10 +1552,6 @@ connection_stream_output :: proc(c: ^Connection, handle: Stream_Handle) -> (Stre
 	return result, true
 }
 
-// Counts an output entry's frame for the streams it belongs to: delta 1 when
-// it is queued, -1 when it leaves the queue, which the watch is told of. A
-// stream keeps its runtime while a frame of it is queued (connection_reap), so
-// the counts never go negative.
 output_entry_note :: proc(s: ^Connection_State, entry: ^Output_Entry, delta: int) {
 	assert(delta == 1 || delta == -1)
 
@@ -1746,10 +1576,6 @@ output_entry_note :: proc(s: ^Connection_State, entry: ^Output_Entry, delta: int
 	}
 }
 
-// Owner-serialized, read-only backpressure query. A producer can retain one
-// bounded payload per stream without filling the connection's shared send pool.
-// An END_STREAM queued without payload (a zero-byte final DATA) is pending
-// too until a flush has framed it.
 connection_stream_output_pending :: proc(c: ^Connection, handle: Stream_Handle) -> (bool, bool) {
 	if !connection_valid(c) || c._busy {
 		return false, false
@@ -1766,7 +1592,6 @@ connection_stream_output_pending :: proc(c: ^Connection, handle: Stream_Handle) 
 		return true, true
 	}
 
-	// The END_STREAM marker of a zero-byte final DATA: no queue entry holds it.
 	if runtime._send.final_queued && runtime._handle == handle {
 		return true, true
 	}

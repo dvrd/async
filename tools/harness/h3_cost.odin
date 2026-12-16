@@ -1,10 +1,5 @@
 package main
 
-// The HTTP/3 server cost benchmark (task load:h3-server-cost): builds a
-// baseline and a candidate copy of the library with
-// tests/load/h3_server_cost, runs each configuration on both, alternating
-// which goes first, and writes the per-run rows and their medians.
-
 import j "core:encoding/json"
 import "core:fmt"
 import "core:os"
@@ -95,7 +90,6 @@ h3_cost_cycle :: proc(binary, copy, work: string, repetition: int, config: H3_Co
 	put(&row, "held_per_connection", I(i64(config.held)))
 	put(&row, "phases", B(config.phases))
 
-	// Let the setup's retransmissions and acknowledgements settle.
 	time.sleep(time.Second)
 	before := h3_cost_rusage(server)
 	began := now_ns()
@@ -184,7 +178,6 @@ h3_cost_micro :: proc(binary, copy, work: string, repetition: int, plan: ^H3_Cos
 	require(done, "micro run incomplete")
 }
 
-// Median, least and most of values.
 h3_cost_spread :: proc(values: []f64) -> j.Object {
 	slice.sort(values)
 	out := object()
@@ -201,8 +194,6 @@ h3_cost_median :: proc(spread: j.Value) -> f64 {
 	return f64(value)
 }
 
-// One summary entry per configuration and metric: both copies' spreads, and
-// the ratio of their medians (candidate over baseline).
 h3_cost_summary :: proc(report: ^j.Object, plan: ^H3_Cost_Plan) {
 	summary := array()
 	rows := report^["rows"].(j.Array)
@@ -356,7 +347,6 @@ h3_cost_main :: proc() {
 		}
 	}
 
-	// One UDP socket per client connection, in the client.
 	limits: posix.rlimit
 	require(posix.getrlimit(.NOFILE, &limits) == .OK, "descriptor limit probe")
 	required := u64(4096)
@@ -394,7 +384,6 @@ h3_cost_main :: proc() {
 
 	for source, index in ([]string{baseline, candidate}) {
 		name := h3_cost_copies[index]
-		// Each copy is its own shared collection, so its capsules resolve to it.
 		collection := join(work, name)
 		copied := join(collection, "async")
 		copy_runtime(source, copied)

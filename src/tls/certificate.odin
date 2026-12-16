@@ -1,18 +1,3 @@
-/*
-Certificates: a chain and its private key, as Go's tls.Certificate.
-
-A `Certificate` is the one handle a host holds. certificate_from_pem loads it,
-certificate_replace swaps in a new chain and key while connections run, and
-certificate_destroy frees it once no handshake uses it.
-
-Inside, a Certificate keeps generations: certificate_replace publishes a new
-generation and retires the previous one. A handshake pins the generation it
-started with (a lease, private to the package), so a rotation never changes the
-chain or the key in the middle of a handshake; a retired generation is wiped
-and freed when its last handshake ends. A Certificate holds at most
-CERTIFICATE_MAX_GENERATIONS generations and CERTIFICATE_MAX_HANDSHAKES pinned
-handshakes at once, and at most 16 MiB of parsed chains and keys.
-*/
 package tls
 
 import "base:intrinsics"
@@ -21,77 +6,44 @@ import "core:mem"
 import "core:slice"
 import "core:sync"
 
-// The bounds certificate_from_pem gives a Certificate: generations alive at
-// once (the current one and those retired while a handshake still uses them),
-// handshakes pinning a generation at once, and bytes of parsed chains and keys.
 CERTIFICATE_MAX_GENERATIONS :: 4
 CERTIFICATE_MAX_HANDSHAKES :: 1024
 CERTIFICATE_MAX_RETAINED_BYTES :: 16 << 20
 
-// Opaque. Never construct, dereference or copy its storage.
 Certificate :: struct {}
 
-// Certificate_Error is a chain or key that could not be loaded or used, or a
-// Certificate that refused a call.
 Certificate_Error :: enum {
 	None,
 
-	// Loading a chain and its key (certificate_from_pem,
-	// certificate_replace): one member per problem, named after Go's
-	// X509KeyPair messages. A certificate x509 cannot parse is its
-	// x509.Error.
 	Invalid_Limits,
 	Input_Limit,
 	Storage_Limit,
-	// "failed to find any PEM data in certificate input"
 	No_Certificate_PEM,
-	// "failed to find any PEM data in key input"
 	No_Key_PEM,
-	// "found a certificate rather than a key in the PEM for the private key"
 	Key_PEM_Is_Certificate,
-	// PEM framing this loader refuses where Go would skip: a block that does
-	// not open what is left of its input, data after the key's block, a block
-	// other than CERTIFICATE in the chain.
 	Malformed_PEM,
-	// A key block whose DER is not a PKCS#1, SEC 1 or PKCS#8 key.
 	Malformed_Key,
-	// A key of a type or size this engine does not sign with (RSA 2048 to
-	// 4096 bits, ECDSA P-256).
 	Unsupported_Key,
-	// "private key does not match public key"
 	Key_Mismatch,
-	// "private key type does not match public key type"
 	Key_Type_Mismatch,
 
-	// A nil Certificate, or an index past the chain.
 	Invalid_Handle,
 	Invalid_Index,
 
-	// Signing a handshake.
 	Output_Too_Small,
 	Output_Aliases_Owner,
 	Unsupported_Signing_Scheme,
 
-	// The generations of a Certificate.
 	Invalid_Lease,
-	// certificate_close ran: no new handshake may use it.
 	Certificate_Closed,
-	// No certificate to serve: none configured, get_certificate returned nil,
-	// or the Certificate has no current generation (Go's errNoCertificates,
-	// "tls: no certificates configured").
 	No_Certificates,
-	// certificate_destroy while a handshake still uses a generation.
 	Busy,
-	// Every generation or handshake slot is taken, or a new chain does not
-	// fit the retained bytes.
 	Too_Many_Generations,
 	Identity_Exhausted,
 }
 
-// What a Certificate holds now.
 Certificate_Stats :: struct {
 	closed:                                                                  bool,
-	// The generation new handshakes use; 0 once closed.
 	current_generation:                                                      u64,
 	generations, retired_generations, destroying_generations, active_leases: int,
 	retained_bytes, metadata_bytes:                                          int,
@@ -107,8 +59,6 @@ CERTIFICATE_DEFAULT_CONFIG :: Certificate_Config {
 	CERTIFICATE_MAX_RETAINED_BYTES,
 }
 
-// A pin on one generation. An owning value: do not copy, forge or release it
-// while what it borrows is in use. Distinct leases may be used concurrently.
 Certificate_Lease :: struct {
 	_epoch, _id, _generation: u64,
 	_slot:                    int,
@@ -149,8 +99,6 @@ Certificate_Owner :: struct {
 
 _next_certificate_epoch: u64
 
-// Saturating CAS allocation: exhaustion never wraps into a live identity.
-// The counter argument also permits testing exhaustion without resetting globals.
 certificate_next_identity :: proc(counter: ^u64) -> (u64, bool) {
 	for {
 		prior := intrinsics.atomic_load(counter)
@@ -233,8 +181,6 @@ certificate_allocate :: proc(
 	return data, .None
 }
 
-// Allocates all certificate metadata up front. This does not load files, parse a key,
-// choose a clock/policy or take ownership of any credential.
 certificate_create :: proc(
 	config: Certificate_Config,
 	allocator: mem.Allocator,
@@ -311,7 +257,6 @@ certificate_create :: proc(
 	return cast(^Certificate)owner, {}
 }
 
-// certificate_stats reports the generations and handshakes cert holds.
 @(require_results)
 certificate_stats :: proc(cert: ^Certificate) -> (Certificate_Stats, Error) {
 	if cert == nil {
@@ -338,8 +283,6 @@ certificate_stats :: proc(cert: ^Certificate) -> (Certificate_Stats, Error) {
 	}, {}
 }
 
-// Called under the metadata lock only. The record remains charged/unavailable
-// until credential_destroy completes outside the lock and certificate_finish_destroy clears it.
 certificate_mark_destroying :: proc(owner: ^Certificate_Owner, index: int) {
 	generation := &owner.generations[index]
 	assert(generation.state == .Retired && generation.leases == 0)
@@ -350,7 +293,6 @@ certificate_mark_destroying :: proc(owner: ^Certificate_Owner, index: int) {
 
 certificate_finish_destroy :: proc(owner: ^Certificate_Owner, index: int) {
 	generation := &owner.generations[index]
-	// No other operation can reuse/change a Destroying record.
 	credential := generation.owner
 	credential_destroy(&credential)
 	sync.mutex_lock(&owner.mutex)
@@ -362,8 +304,6 @@ certificate_finish_destroy :: proc(owner: ^Certificate_Owner, index: int) {
 	sync.mutex_unlock(&owner.mutex)
 }
 
-// Consumes candidate only on success. Existing current/retired owners and the
-// incoming candidate must fit simultaneously, including any in-flight destroys.
 certificate_publish :: proc(cert: ^Certificate, candidate: ^^Credential) -> Error {
 	if cert == nil {
 		return .Invalid_Handle
@@ -503,8 +443,6 @@ certificate_lookup_lease :: proc(
 	return record.index, {}
 }
 
-// Failure preserves the input lease (e.g. retry on its correct certificate). Success
-// clears it before any destruction callback; an already cleared lease is a no-op.
 certificate_release :: proc(cert: ^Certificate, lease: ^Certificate_Lease) -> Error {
 	if lease == nil {
 		return .Invalid_Input
@@ -551,9 +489,6 @@ certificate_release :: proc(cert: ^Certificate, lease: ^Certificate_Lease) -> Er
 	return {}
 }
 
-// certificate_close stops cert: no handshake that starts afterwards may use it
-// (.Certificate_Closed), and certificate_replace is refused.
-// Handshakes in progress keep their generation until they end. Idempotent.
 certificate_close :: proc(cert: ^Certificate) -> Error {
 	if cert == nil {
 		return .Invalid_Handle
@@ -590,18 +525,12 @@ certificate_close :: proc(cert: ^Certificate) -> Error {
 	}
 }
 
-// certificate_destroy closes cert and frees it, wiping every key it holds.
-// It is .Busy, and changes nothing, while a handshake still uses a
-// generation: call it again once those handshakes have ended. A nil cert is
-// no error. The caller must not use cert while this runs, nor afterwards.
 certificate_destroy :: proc(cert: ^Certificate) -> Error {
 	if cert == nil {
 		return {}
 	}
 
 	owner := cast(^Certificate_Owner)cert
-	// The check and the close are one step: a handshake that pins a
-	// generation between them would leave it alive in freed storage.
 	sync.mutex_lock(&owner.mutex)
 	if owner.lease_count > 0 || owner.destroying_count > 0 {
 		sync.mutex_unlock(&owner.mutex)
@@ -616,7 +545,6 @@ certificate_destroy :: proc(cert: ^Certificate) -> Error {
 	}
 
 	sync.mutex_unlock(&owner.mutex)
-	// No lease exists and none can be taken: this only frees what is retired.
 	if error := certificate_close(cert); error != nil {
 		return error
 	}
@@ -643,8 +571,6 @@ certificate_destroy :: proc(cert: ^Certificate) -> Error {
 	return {}
 }
 
-// Internal borrow only: caller keeps this owning lease live through the entire
-// forwarded call and every returned DER borrow. No owning pointer is published.
 certificate_borrow :: proc(cert: ^Certificate, lease: Certificate_Lease) -> (^Credential, Error) {
 	if cert == nil {
 		return nil, .Invalid_Handle
@@ -662,11 +588,6 @@ certificate_borrow :: proc(cert: ^Certificate, lease: Certificate_Lease) -> (^Cr
 	return owner.generations[index].owner, {}
 }
 
-// certificate_from_pem loads a chain (leaf first) and its unencrypted private
-// key (RSA PKCS#1 or PKCS#8, P-256 SEC1 or PKCS#8), both PEM, as Go's
-// tls.X509KeyPair. The PEM is copied. The chain is checked for structure and
-// the key against the leaf; trust and validity are checked when a handshake
-// uses it. Free it with certificate_destroy.
 @(require_results)
 certificate_from_pem :: proc(
 	chain_pem,
@@ -707,10 +628,6 @@ certificate_from_pem_config :: proc(
 	return result, nil
 }
 
-// certificate_replace loads a new chain and key into cert, for every handshake
-// that starts afterwards. Handshakes in progress keep the chain and key they
-// started with, which are wiped when the last of them ends. On failure cert is
-// unchanged.
 @(require_results)
 certificate_replace :: proc(cert: ^Certificate, chain_pem, key_pem: []u8) -> Error {
 	if cert == nil {
@@ -732,7 +649,6 @@ certificate_replace :: proc(cert: ^Certificate, chain_pem, key_pem: []u8) -> Err
 	return nil
 }
 
-// certificate_fingerprint is the SHA-256 of the current leaf's DER.
 @(require_results)
 certificate_fingerprint :: proc(cert: ^Certificate) -> ([32]u8, Error) {
 	lease, error := certificate_acquire(cert)
@@ -747,7 +663,6 @@ certificate_fingerprint :: proc(cert: ^Certificate) -> ([32]u8, Error) {
 	return credential_fingerprint(credential)
 }
 
-// certificate_count is the number of certificates in the current chain.
 @(require_results)
 certificate_count :: proc(cert: ^Certificate) -> (int, Error) {
 	lease, error := certificate_acquire(cert)
@@ -762,8 +677,6 @@ certificate_count :: proc(cert: ^Certificate) -> (int, Error) {
 	return credential_certificate_count(credential), nil
 }
 
-// certificate_der copies the DER of the current chain's certificate at index
-// (0 is the leaf) into allocator: a later certificate_replace does not change it.
 @(require_results)
 certificate_der :: proc(
 	cert: ^Certificate,
@@ -793,8 +706,6 @@ certificate_der :: proc(
 	return out, nil
 }
 
-// Selects a generation for a handshake: the current one, pinned until the
-// handshake releases the lease.
 certificate_pin :: proc(cert: ^Certificate) -> (Certificate_Lease, ^Credential, Error) {
 	lease, error := certificate_acquire(cert)
 
@@ -807,9 +718,6 @@ certificate_pin :: proc(cert: ^Certificate) -> (Certificate_Lease, ^Credential, 
 	return lease, credential, nil
 }
 
-// Identifies the exact pinned credential snapshot, including a retired
-// generation. Reading the certificate's current stats is not a substitute: publication
-// may rotate between selecting a connection's identity and signing its handshake.
 certificate_lease_generation :: proc(cert: ^Certificate, lease: Certificate_Lease) -> (u64, Error) {
 	if cert == nil {
 		return 0, .Invalid_Handle
@@ -827,9 +735,6 @@ certificate_lease_generation :: proc(cert: ^Certificate, lease: Certificate_Leas
 	return owner.generations[index].id, {}
 }
 
-// Creates an independent owner of the same generation, never silently the
-// current replacement. Copies of a Certificate_Lease are aliases; this consumes one
-// of the certificate's bounded lease slots. Failure leaves the borrowed source unchanged.
 certificate_lease_retain :: proc(
 	cert: ^Certificate,
 	source: Certificate_Lease,

@@ -8,8 +8,6 @@ import "budget"
 import http2 "http/v2"
 import rt "runtime"
 
-// The gauge counts the requested size, and free returns the backing block,
-// header included. A resize moves the count by the difference.
 @(test)
 load_gauge_follows_alloc_free_and_resize :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
@@ -26,8 +24,6 @@ load_gauge_follows_alloc_free_and_resize :: proc(t: ^testing.T) {
 
 	block := make([]u8, 64, allocator)
 	testing.expect(t, len(block) == 64, "64 bytes")
-	// Aligned past the header's own alignment, so the padding is real and the
-	// gauge still counts 100, not the padding.
 	aligned, err := mem.alloc(100, 64, allocator)
 	testing.expect(t, err == nil && uintptr(aligned) % 64 == 0, "an aligned allocation")
 	testing.expect_value(t, load_gauge_bytes(&gauge), i64(164))
@@ -45,7 +41,6 @@ load_gauge_follows_alloc_free_and_resize :: proc(t: ^testing.T) {
 	testing.expect(t, load_free(nil) == nil, "freeing nothing")
 }
 
-// The HTTP/2 engine accepts the wrapper: it advertises Free and it is not an arena.
 @(test)
 load_allocator_is_accepted_by_http2_resources :: proc(t: ^testing.T) {
 	gauge: Load_Gauge
@@ -59,9 +54,6 @@ load_allocator_is_accepted_by_http2_resources :: proc(t: ^testing.T) {
 	testing.expect_value(t, load_gauge_bytes(&gauge), i64(0))
 }
 
-// Each worker counts on a shard of its own, and the gauge is their sum: a
-// block freed on another worker than its allocation's leaves one shard high
-// and the other low, the sum exact.
 @(test)
 load_gauge_counts_each_worker_on_its_shard :: proc(t: ^testing.T) {
 	gauge: Load_Gauge
@@ -75,15 +67,12 @@ load_gauge_counts_each_worker_on_its_shard :: proc(t: ^testing.T) {
 	testing.expect_value(t, gauge.shards[3].bytes, i64(100))
 	testing.expect_value(t, gauge.shards[5].bytes, i64(-60))
 	testing.expect_value(t, load_gauge_bytes(&gauge), i64(40))
-	// Past the shards, the workers share them.
 	rt._worker_number = LOAD_GAUGE_SHARDS + 3
 	load_gauge_add(&gauge, -40)
 	testing.expect_value(t, gauge.shards[3].bytes, i64(60))
 	testing.expect_value(t, load_gauge_bytes(&gauge), i64(0))
 }
 
-// A read that meets a block freed on another worker before its allocation's
-// shard was read sums below zero for that moment: the gauge reads zero.
 @(test)
 load_gauge_never_reads_below_zero :: proc(t: ^testing.T) {
 	gauge: Load_Gauge
@@ -94,9 +83,6 @@ load_gauge_never_reads_below_zero :: proc(t: ^testing.T) {
 	testing.expect_value(t, load_gauge_bytes(&gauge), i64(52))
 }
 
-// A zeroed allocation is zero even where an earlier block of the backing,
-// freed dirty, is handed out again: the backing's .Alloc zeroes it. So is
-// the part a zeroed resize adds.
 @(test)
 load_allocator_zeroes_a_reused_block :: proc(t: ^testing.T) {
 	gauge: Load_Gauge
@@ -124,7 +110,6 @@ load_allocator_zeroes_a_reused_block :: proc(t: ^testing.T) {
 		mem.free_bytes(clean, allocator)
 	}
 
-	// A zeroed resize that grows keeps the old bytes and zeroes the new ones.
 	dirty, error := mem.alloc_bytes_non_zeroed(64, 16, allocator)
 	assert(error == nil)
 	mem.set(raw_data(dirty), 0xab, len(dirty))
@@ -142,24 +127,16 @@ load_allocator_zeroes_a_reused_block :: proc(t: ^testing.T) {
 	testing.expect_value(t, load_gauge_bytes(&gauge), i64(0))
 }
 
-// The request pools are fixed pools over the region: the gauge counts the
-// region's bytes from init to destroy, once, whatever is taken, and an arena
-// that charges no scope takes nothing off it. Each worker's pool has its own
-// blocks and its large pool beside it, and takes from the overflow once its
-// own run out, then is .Exhausted.
 @(test)
 block_pools_count_their_region_on_the_gauge :: proc(t: ^testing.T) {
 	gauge: Load_Gauge
 	pools: Block_Pools
-	// 3 workers: 4 shares of 2 blocks, 4 large slots of 2 blocks each, and
-	// 4 buffer slots.
 	blocks_bytes, large_bytes := 8 * REQUEST_BLOCK_BYTES, 4 * 2 * REQUEST_BLOCK_BYTES
 	buffer := h1_buffer_bytes(H1_DEFAULT_HEAD_BYTES)
 	buffers_bytes := 4 * buffer
 	region, allocated := mem.alloc_bytes(blocks_bytes + large_bytes + buffers_bytes, budget.BLOCK_ALIGNMENT)
 	assert(allocated == nil)
 	defer {
-		// The pools poison their free slots: the allocator gets it back whole.
 		sanitizer.address_unpoison(region)
 		mem.free_bytes(region)
 	}
@@ -177,7 +154,6 @@ block_pools_count_their_region_on_the_gauge :: proc(t: ^testing.T) {
 	testing.expect(t, block_pools_buffers(&pools) == nil, "no worker, no buffer pool")
 	testing.expect_value(t, len(pools.blocks.pools), 3)
 	testing.expect_value(t, load_gauge_bytes(&gauge), i64(len(region)))
-	// The test thread is no worker.
 	testing.expect(t, block_pools_current(&pools) == nil)
 	pool := &pools.blocks.pools[1]
 	testing.expect(t, pool.fixed, "a fixed pool")
@@ -185,7 +161,6 @@ block_pools_count_their_region_on_the_gauge :: proc(t: ^testing.T) {
 	testing.expect_value(t, pool.spares, 2)
 	testing.expect_value(t, pool.keep, 2)
 	testing.expect_value(t, pools.large.pools[1].block_bytes, 2 * REQUEST_BLOCK_BYTES)
-	// Its own 2, then the overflow's 2, then none.
 	taken: [4][^]u8
 	for &block in taken {
 		got, error := budget.block_take(pool)
@@ -197,14 +172,12 @@ block_pools_count_their_region_on_the_gauge :: proc(t: ^testing.T) {
 	testing.expect_value(t, pool.stats.stolen, 2)
 	testing.expect_value(t, load_gauge_bytes(&gauge), i64(len(region)))
 	for block in taken do budget.block_give(pool, block)
-	// Past its share (2) the surplus went back to the overflow, a batch kept.
 	testing.expect_value(t, pool.spares + pools.blocks.overflow.spares, 4)
 	testing.expect(t, pool.spares <= 2, "at most its share cached")
 	arena: budget.Arena
 	assert(budget.arena_init(&arena, pool, {}, 2 * REQUEST_BLOCK_BYTES) == .None)
 	_, small := budget.arena_alloc(&arena, 100)
 	assert(small == nil)
-	// A block too large for one request block takes a large slot.
 	_, big := budget.arena_alloc(&arena, REQUEST_BLOCK_BYTES)
 	testing.expect_value(t, big, budget.Error(budget.Scope_Error.Limit_Exceeded))
 	budget.arena_clear(&arena)

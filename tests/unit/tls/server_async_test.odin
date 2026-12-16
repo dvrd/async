@@ -21,22 +21,14 @@ TCP_Test_Stream :: struct {
 	input, output:                   [dynamic]u8,
 	input_at:                        int,
 	read, write:                     ^net.Async_Operation,
-	// The pending read's deadline: past it, a read the input cannot answer
-	// fails with Timeout, as a transport's does; one it can is answered.
 	read_deadline:                   time.Tick,
 	destination, source:             []u8,
 	read_queued, hold_write, closed: bool,
-	// The transport does not honor a read's deadline: a read waits for
-	// input however long.
 	ignore_deadline:                 bool,
 	fragment, max_write:             int,
 	read_error, write_error:         net.Network_Error,
 	close_calls:                     int,
-	// Reads submitted.
 	reads:                           int,
-	// The try_read shim (tcp_test_try): its calls, the octets it returned,
-	// its readability waits and their cancels; the peer ended its side; the
-	// octets that arrive right after a would-block, before the wait.
 	try_calls, try_bytes:            int,
 	waits, wait_cancels:             int,
 	waiting, peer_ended:             bool,
@@ -44,19 +36,13 @@ TCP_Test_Stream :: struct {
 	wait_user:                       rawptr,
 	wait_error:                      net.Network_Error,
 	arrive_on_block:                 [dynamic]u8,
-	// The shim's empty hint (Server_Async_Try_Read.empty), and a connection
-	// the next try_read looks at from inside a direct call: whether it is
-	// claimed (_direct), and what a nested direct read of it gets.
 	empty_hint:                      bool,
 	nested_on_try:                   ^Server_Async_Conn,
 	nested_claimed:                  bool,
 	nested_outcome:                  Server_Async_Direct,
-	// The try_write shim: the most it takes a call (zero: all), whether it
-	// takes nothing, the error it fails with, and its calls.
 	try_write_max, try_writes:       int,
 	try_write_block:                 bool,
 	try_write_error:                 net.Network_Error,
-	// The server's certificates, which the connection borrows.
 	certificates:                    [1]^Certificate,
 }
 
@@ -180,7 +166,6 @@ tcp_test_wake :: proc(s: ^TCP_Test_Stream) {
 		s.read_queued = true
 		tcp_test_schedule(s, tcp_test_receive, s)
 	} else if s.read != nil && !s.read_queued && !s.ignore_deadline && s.read_deadline != {} && time.tick_diff(s.read_deadline, time.tick_now()) >= 0 {
-		// Nothing to read past the deadline: the read times out.
 		op := s.read
 		s.read, s.destination = nil, nil
 		op.result = {err = net.TCP_Recv_Error.Timeout}
@@ -247,7 +232,6 @@ tcp_test_cancel :: proc(data: rawptr, op: ^net.Async_Operation) -> net.Network_E
 	return {}
 }
 
-// The readability wait's end, from the schedule.
 tcp_test_readable :: proc(data: rawptr) {
 	s := cast(^TCP_Test_Stream)data
 	error := s.wait_error
@@ -280,8 +264,6 @@ tcp_test_try_read :: proc(
 	if s.peer_ended {
 		return 0, .End, nil
 	}
-	// What arrives now, after the would-block and before the wait, must
-	// still end the wait.
 	if len(s.arrive_on_block) > 0 {
 		append(&s.input, ..s.arrive_on_block[:])
 		clear(&s.arrive_on_block)
@@ -311,8 +293,6 @@ tcp_test_cancel_readable :: proc(user: rawptr) {
 	s.wait_cancels += 1
 }
 
-// A server config whose transport also reads at once and waits for
-// readability (Server_Async_Try_Read), through the shim on stream.
 tcp_test_try_config :: proc(stream: ^TCP_Test_Stream) -> Server_Async_Config {
 	return {
 		try_read = {
@@ -428,10 +408,6 @@ tcp_test_record :: proc(stream: ^TCP_Test_Stream, protection: ^Record_Protection
 	tcp_test_wake(stream)
 }
 
-// engine_record_seal without protection_state_validate: a peer that ignores
-// the rekey bound, as most TLS stacks do.
-// With check_content false it also seals content the record layer refuses to
-// send, such as more than 2^14 bytes.
 tcp_test_record_past_limit :: proc(
 	stream: ^TCP_Test_Stream,
 	protection: ^Record_Protection,
@@ -466,8 +442,6 @@ tcp_test_record_past_limit :: proc(
 	tcp_test_wake(stream)
 }
 
-// A separate client-side transcript/keys, using only emitted TLS records and
-// the fixture's client key, constructs an actual Finished for driver tests.
 tcp_test_establish :: proc(
 	t: ^testing.T,
 	s: ^Server_Async_Conn,
@@ -475,11 +449,8 @@ tcp_test_establish :: proc(
 	a: ^TCP_Test_Audit,
 	store: ^Certificate,
 	bad_finished := false,
-	// Offer early_data with a PSK the server does not know, and send early
-	// (the client's 0-RTT records) right after the ClientHello.
 	offer_early := false,
 	early: []u8 = nil,
-	// legacy_record_version of the record that carries the ClientHello.
 	hello_version: u16 = 0x0303,
 	config := Server_Async_Config{},
 ) -> (
@@ -554,8 +525,6 @@ tcp_test_establish :: proc(
 	return
 }
 
-// flight_test_hello plus psk_key_exchange_modes, early_data and a PSK whose
-// one-byte ticket no server knows: the handshake is a full one.
 tcp_test_early_hello :: proc(dst: []u8) -> ([]u8, [32]u8) {
 	private: [32]u8
 	for &b, i in private[:] {b = u8(i + 1)}
@@ -583,8 +552,6 @@ tcp_test_unknown_psk :: proc() -> [44]u8 {
 	return psk
 }
 
-// Whether the first message of a decrypted flight (EncryptedExtensions)
-// carries the extension kind.
 tcp_test_extensions_carry :: proc(flight: []u8, kind: u16) -> bool {
 	assert(len(flight) >= 6 && flight[0] == 8)
 	end := 4 + (int(flight[1]) << 16 | int(flight[2]) << 8 | int(flight[3]))
@@ -596,8 +563,6 @@ tcp_test_extensions_carry :: proc(flight: []u8, kind: u16) -> bool {
 	return false
 }
 
-// 0-RTT application records of the given plaintext sizes, sealed under a key
-// the server cannot derive; every byte of their plaintext is 0xee.
 tcp_test_early_records :: proc(dst: ^[dynamic]u8, sizes: []int) {
 	key: [16]u8
 	iv: [12]u8
@@ -638,7 +603,6 @@ server_async_initialization_size_and_deferred_close :: proc(t: ^testing.T) {
 			{max_owned_bytes = 1023},
 			{max_handshake_records = 65537},
 			{parameters = {next_protos = []string{"x", "x"}}},
-			// Records half set: a buffer would go back to the wrong place.
 			{records = {take = records_test_take}},
 			{records = {give = records_test_give}},
 		}) {
@@ -758,9 +722,6 @@ server_async_partial_record_cancel_timeout_and_resume :: proc(t: ^testing.T) {
 	}
 }
 
-// network_error_is matches the variant and the value: the same name in
-// another variant (a send's Timeout against a receive's) is not a match, and
-// nil matches nothing.
 @(test)
 network_error_is_matches_variant_and_value :: proc(t: ^testing.T) {
 	e: net.Network_Error = net.TCP_Send_Error.Timeout
@@ -773,10 +734,6 @@ network_error_is_matches_variant_and_value :: proc(t: ^testing.T) {
 	testing.expect(t, !network_error_is(e, net.Connection_Error.Peer_Closed))
 }
 
-// A write the transport took only in part is terminal for the write
-// direction (modes 0 and 1). A whole record that reports the cancellation or
-// the send timeout it raced is sent (modes 2 and 3); any other error, a
-// receive timeout included, is not (mode 4).
 @(test)
 server_async_partial_write_is_terminal_and_full_record_wins :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -810,8 +767,6 @@ server_async_partial_write_is_terminal_and_full_record_wins :: proc(t: ^testing.
 			testing.expect_value(t, r.error, net.Network_Error(net.TCP_Recv_Error.Timeout))
 			testing.expect(t, !stream.closed)
 		} else if mode < 2 {
-			// Terminal for the write direction only: the transport stays
-			// open for reads and later writes fail at once.
 			testing.expect(t, r.error != nil)
 			testing.expect_value(t, r.count, 0)
 			testing.expect(t, !stream.closed)
@@ -828,9 +783,6 @@ server_async_partial_write_is_terminal_and_full_record_wins :: proc(t: ^testing.
 	}
 }
 
-// The response stalls in a held record and is cancelled partway; the client's
-// next request and its close_notify still reach the reader, and close sends
-// nothing more.
 @(test)
 server_async_torn_write_keeps_reading :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -921,8 +873,6 @@ server_async_key_update_role_order_and_boundaries :: proc(t: ^testing.T) {
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// The rekey bound binds the sender (RFC 8446 section 5.5). A peer that keeps
-// its key past it is still accepted until the abort bound.
 @(test)
 server_async_peer_records_past_the_rekey_bound_are_accepted :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -950,8 +900,6 @@ server_async_peer_records_past_the_rekey_bound_are_accepted :: proc(t: ^testing.
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// Most TLS stacks never rekey on their own, so the server asks the peer to
-// once the peer's key reaches the rekey bound.
 @(test)
 server_async_asks_the_peer_to_rekey_at_the_bound :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -985,10 +933,6 @@ server_async_asks_the_peer_to_rekey_at_the_bound :: proc(t: ^testing.T) {
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// close_notify erases the peer's read key. The cleared key must not look like
-// one at its rekey bound: a KeyUpdate sent to a peer that has closed, and
-// often already shut its socket, makes it reset the connection, and the
-// server's own close_notify then fails.
 @(test)
 server_async_sends_nothing_after_the_peer_closes :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -1012,7 +956,6 @@ server_async_sends_nothing_after_the_peer_closes :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(stream.output), at)
 	testing.expect_value(t, server_async_stats(&s).sent_key_updates, 0)
 
-	// Close sends exactly one record: the server's close_notify.
 	tcp_test_close(t, &s, &stream, &a)
 	testing.expect(t, len(stream.output) > at, "no close_notify sent")
 	plain: [128]u8
@@ -1372,8 +1315,6 @@ server_async_maximum_retry_budget_is_charged_and_erased :: proc(t: ^testing.T) {
 	}
 }
 
-// Abandon must release what a completed close releases, with the transport and
-// the executor unusable: a submission or a scheduled callback fails the test.
 tcp_test_expect_abandoned :: proc(
 	t: ^testing.T,
 	s: ^Server_Async_Conn,
@@ -1390,7 +1331,6 @@ tcp_test_expect_abandoned :: proc(
 	testing.expect(t, !server_async_connection_state(s).handshake_complete)
 	testing.expect(t, !s._rx.pending && !s._tx.pending && !s._shutdown.pending)
 
-	// Refused without reaching the transport or the executor, close included.
 	late: TCP_Test_Result
 	op := tcp_test_op(&late)
 	buffer: [8]u8
@@ -1407,7 +1347,6 @@ tcp_test_expect_abandoned :: proc(
 	testing.expect(t, !op.pending && !handshake.pending)
 	testing.expect_value(t, late.calls, 0)
 
-	// Again, and a pump the dead executor still held, change nothing.
 	engine_server_async_abandon(s)
 	server_async_pump(s)
 	tcp_test_clean(t, s, a)
@@ -1426,7 +1365,6 @@ server_async_abandon_releases_a_handshake_without_transport_or_callbacks :: proc
 	}
 	s: Server_Async_Conn
 
-	// Nothing to release before initialization.
 	engine_server_async_abandon(nil)
 	engine_server_async_abandon(&s)
 	testing.expect(t, s._self == nil)
@@ -1443,8 +1381,6 @@ server_async_abandon_releases_a_handshake_without_transport_or_callbacks :: proc
 	testing.expect_value(t, engine_server_async_handshake(&s, &op), nil)
 	tcp_test_run(&stream)
 
-	// The server flight is out and the connection waits for the client's
-	// Finished, holding handshake state, keys and record buffers.
 	testing.expect_value(t, result.calls, 0)
 	testing.expect(t, op.pending && s._rx.pending && a.live > 0)
 	testing.expect_value(t, s._phase, Server_Async_Phase.Handshaking)
@@ -1466,8 +1402,6 @@ server_async_abandon_releases_an_established_connection_and_drops_its_operations
 	s: Server_Async_Conn
 	tcp_test_establish(t, &s, &stream, &a, store)
 
-	// A read waiting for a record, a write stuck in the transport and a close
-	// behind them: the state a failed transport leaves.
 	read_result, write_result, close_result: TCP_Test_Result
 	rop, wop, cop := tcp_test_op(&read_result), tcp_test_op(&write_result), tcp_test_op(&close_result)
 	input, output: [64]u8
@@ -1506,10 +1440,6 @@ server_async_abandon_after_a_completed_close_changes_nothing :: proc(t: ^testing
 	tcp_test_clean(t, &s, &a)
 }
 
-// RFC 8446 section 4.2.10: a server that does not accept 0-RTT omits early_data
-// from EncryptedExtensions and skips the records it cannot decrypt with the
-// handshake key, up to SERVER_SKIPPED_EARLY_DATA_MAX bytes. None of their
-// plaintext reaches the application, and the handshake completes.
 @(test)
 server_async_skips_early_data_it_does_not_accept :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -1521,7 +1451,6 @@ server_async_skips_early_data_it_does_not_accept :: proc(t: ^testing.T) {
 	}
 	early: [dynamic]u8
 	defer delete(early)
-	// Exactly the bound: the last skipped byte is still allowed.
 	tcp_test_early_records(&early, []int{16000, 383, 1})
 	s: Server_Async_Conn
 	writer, _, _ := tcp_test_establish(t, &s, &stream, &a, store, offer_early = true, early = early[:])
@@ -1542,8 +1471,6 @@ server_async_skips_early_data_it_does_not_accept :: proc(t: ^testing.T) {
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// Tickets whose early_data only an HTTP/3 binding completes (no profile, no
-// compatible) are taken: the handshake gets them without early_data.
 @(test)
 server_async_takes_tickets_without_their_early_data :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -1584,8 +1511,6 @@ server_async_takes_tickets_without_their_early_data :: proc(t: ^testing.T) {
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// Past the bound, the records that fail to decrypt end the handshake with
-// bad_record_mac; one byte over is enough.
 @(test)
 server_async_early_data_past_the_skip_bound_is_bad_record_mac :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -1614,7 +1539,6 @@ server_async_early_data_past_the_skip_bound_is_bad_record_mac :: proc(t: ^testin
 	testing.expect_value(t, failure, Error(Record_Error.Tag_Mismatch))
 	testing.expect_value(t, server_async_alert(failure), 20)
 	testing.expect(t, s._fatal_alert_sent)
-	// The server's flight went out, then the alert under its handshake key.
 	testing.expect_value(t, stream.output[0], 22)
 	last := 0
 	for at := 0; at + 5 <= len(stream.output); at += 5 + int(hello_u16(stream.output[:], at + 3)) {last = at}
@@ -1623,9 +1547,6 @@ server_async_early_data_past_the_skip_bound_is_bad_record_mac :: proc(t: ^testin
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// After a HelloRetryRequest the server has no key to try the 0-RTT records
-// with: it skips application_data records until the second ClientHello, within
-// the same bound, and the handshake goes on (RFC 8446 section 4.2.10).
 @(test)
 server_async_skips_early_data_before_the_retried_client_hello :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -1655,7 +1576,6 @@ server_async_skips_early_data_before_the_retried_client_hello :: proc(t: ^testin
 		}
 		testing.expect_value(t, engine_server_async_handshake(&s, &op), nil)
 		tcp_test_run(&stream)
-		// The HelloRetryRequest is the first record either way.
 		testing.expect(t, len(stream.output) > 43)
 		if len(stream.output) <= 43 {
 			engine_server_async_cancel_handshake(&s)
@@ -1670,11 +1590,8 @@ server_async_skips_early_data_before_the_retried_client_hello :: proc(t: ^testin
 			testing.expect_value(t, r.calls, 1)
 			failure := engine_server_async_failure(&s)
 			testing.expect_value(t, failure, Error(Record_Error.Tag_Mismatch))
-			// No keys yet: the bad_record_mac alert is in plaintext.
 			testing.expect_value(t, string(stream.output[hrr:]), "\x15\x03\x03\x00\x02\x02\x14")
 		} else {
-			// The second ClientHello is answered with a ServerHello and the
-			// rest of the flight.
 			testing.expect_value(t, r.calls, 0)
 			testing.expect(t, len(stream.output) > hrr + 6)
 			if len(stream.output) > hrr + 6 {
@@ -1689,11 +1606,6 @@ server_async_skips_early_data_before_the_retried_client_hello :: proc(t: ^testin
 	}
 }
 
-// An application_data record too short for the tag and the content type
-// cannot decrypt: it ends the handshake with bad_record_mac (RFC 8446 section
-// 5.2) and is never counted as skipped early data, so a run of them cannot
-// lower the count and let more than SERVER_SKIPPED_EARLY_DATA_MAX through.
-// Both skip modes: trial decryption, and after a HelloRetryRequest.
 @(test)
 server_async_short_records_cannot_lower_the_skipped_early_data :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -1715,8 +1627,6 @@ server_async_short_records_cannot_lower_the_skipped_early_data :: proc(t: ^testi
 		s: Server_Async_Conn
 		tcp_test_init(t, &s, &stream, &a, store)
 		tcp_test_plain(&stream, .Handshake, ch1 if retry else hello)
-		// Were each one-byte record counted as 1 - 17 bytes, these 1000
-		// would make room for 16000 bytes past the bound.
 		for _ in 0 ..< 1000 {
 			append(&stream.input, 23, 3, 3, 0, 1, 0)
 		}
@@ -1745,10 +1655,6 @@ server_async_short_records_cannot_lower_the_skipped_early_data :: proc(t: ^testi
 	}
 }
 
-// RFC 8446 §5.1: the ClientHello precedes the server's key change, so it
-// ends its record. Handshake bytes after it in the same record end the
-// handshake before a ServerHello or any key is produced; the same ClientHello
-// alone is answered.
 @(test)
 server_async_client_hello_sharing_its_record_is_terminal :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -1767,7 +1673,7 @@ server_async_client_hello_sharing_its_record_is_terminal :: proc(t: ^testing.T) 
 		defer delete(record)
 		append(&record, ..hello)
 		if extra > 0 {
-			append(&record, 20, 0, 0, 32) // A Finished header.
+			append(&record, 20, 0, 0, 32)
 		}
 		tcp_test_plain(&stream, .Handshake, record[:])
 		r: TCP_Test_Result
@@ -1786,7 +1692,6 @@ server_async_client_hello_sharing_its_record_is_terminal :: proc(t: ^testing.T) 
 			testing.expect_value(t, r.calls, 1)
 			testing.expect_value(t, r.error, net.Network_Error(net.Connection_Error.Protocol_Failed))
 			testing.expect(t, engine_server_async_failure(&s) != nil)
-			// Nothing but a plaintext alert went out.
 			testing.expect(t, len(stream.output) == 0 || stream.output[0] == 21)
 		}
 		tcp_test_clean(t, &s, &a)
@@ -1794,9 +1699,6 @@ server_async_client_hello_sharing_its_record_is_terminal :: proc(t: ^testing.T) 
 	}
 }
 
-// RFC 8446 section 5.1: legacy_record_version MUST be ignored for all
-// purposes, in the ClientHello's record and in every protected record after
-// it.
 @(test)
 server_async_ignores_the_legacy_record_version :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -1828,12 +1730,6 @@ server_async_ignores_the_legacy_record_version :: proc(t: ^testing.T) {
 	}
 }
 
-// Every failure the server answers names its alert (RFC 8446 section 6.2):
-// record_overflow for any record over its limit (section 5.2, 5.4),
-// protocol_version and illegal_parameter for a ClientHello's version and
-// compression (appendix D, section 4.1.2), and for a client that does not
-// authenticate, certificate_required, the chain's own alert, decrypt_error or
-// unexpected_message (section 4.4.2.4).
 @(test)
 server_async_alert_names_each_failure :: proc(t: ^testing.T) {
 	cases := [?]struct {
@@ -1877,9 +1773,6 @@ server_async_alert_names_each_failure :: proc(t: ^testing.T) {
 	}
 }
 
-// A ClientHello without TLS 1.3 in supported_versions (here a TLS 1.2 one) is
-// answered protocol_version, one with legacy_version 0x0300 too, and one with
-// a compression method other than null illegal_parameter, in plaintext.
 @(test)
 server_async_refuses_a_client_hello_version_or_compression_with_its_alert :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -1920,8 +1813,6 @@ server_async_refuses_a_client_hello_version_or_compression_with_its_alert :: pro
 	}
 }
 
-// RFC 8446 section 5.4: a TLSInnerPlaintext over 2^14 + 1 bytes (here 2^14 + 1
-// bytes of content and its type) is answered record_overflow.
 @(test)
 server_async_answers_an_oversized_inner_plaintext_with_record_overflow :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -1954,9 +1845,6 @@ server_async_answers_an_oversized_inner_plaintext_with_record_overflow :: proc(t
 	testing.expect_value(t, string(body), "\x02\x16")
 }
 
-// A plaintext HTTP request where the ClientHello was due is answered with
-// Go's 400, outside any record, in place of an alert; other bytes that are no
-// record still get unexpected_message.
 @(test)
 server_async_answers_plaintext_http_with_a_400 :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -1994,8 +1882,6 @@ server_async_answers_plaintext_http_with_a_400 :: proc(t: ^testing.T) {
 	}
 }
 
-// RFC 8446 section 6: a client's alert during the handshake fails it with that
-// alert, and is not answered with one of the server's.
 @(test)
 server_async_a_peer_alert_during_the_handshake_is_not_answered :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -2009,7 +1895,6 @@ server_async_a_peer_alert_during_the_handshake_is_not_answered :: proc(t: ^testi
 		s: Server_Async_Conn
 		tcp_test_init(t, &s, &stream, &a, store)
 		if mode == 1 {
-			// Inside a ClientHello split over two records.
 			storage: [1024]u8
 			hello, _ := flight_test_hello(storage[:])
 			tcp_test_plain(&stream, .Handshake, hello[:20])
@@ -2032,8 +1917,6 @@ server_async_a_peer_alert_during_the_handshake_is_not_answered :: proc(t: ^testi
 	}
 }
 
-// RFC 8446 section 6.1: user_canceled after the handshake is ignored, but
-// counts toward the records without data a connection takes in a row.
 @(test)
 server_async_ignores_user_canceled_up_to_the_record_limit :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -2070,8 +1953,6 @@ server_async_ignores_user_canceled_up_to_the_record_limit :: proc(t: ^testing.T)
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// RFC 8446 section 6.1: the peer's close_notify closes only its direction.
-// The server still writes, and its own close sends its close_notify.
 @(test)
 server_async_writes_after_the_peer_closes :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -2118,12 +1999,6 @@ server_async_writes_after_the_peer_closes :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(stream.output), at)
 }
 
-// Over a transport that does not honor a read's deadline, the handshake
-// deadline still holds as a last resort: a client that trickles its
-// ClientHello past the deadline fails with Handshake_Timeout once a read past
-// it came back short (the socket held nothing more), not while octets keep
-// coming. A ClientHello whose octets are all queued when the server looks
-// past the deadline is still taken in and answered (input before timers).
 @(test)
 server_async_handshake_deadline_holds_over_a_transport_that_ignores_it :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -2158,7 +2033,6 @@ server_async_handshake_deadline_holds_over_a_transport_that_ignores_it :: proc(t
 			testing.expect(t, len(stream.output) > 0, "the queued ClientHello was not answered")
 			testing.expect_value(t, engine_server_async_failure(&s), nil)
 		} else {
-			// One octet at a time, each read past the deadline.
 			for octet in record[:] {
 				if r.calls > 0 {
 					break
@@ -2175,9 +2049,6 @@ server_async_handshake_deadline_holds_over_a_transport_that_ignores_it :: proc(t
 	}
 }
 
-// A handshake record the client does not take by the deadline (the
-// transport's write times out) fails the handshake with Handshake_Timeout,
-// as a read that finds nothing does.
 @(test)
 server_async_handshake_write_timeout_is_a_handshake_timeout :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -2208,8 +2079,6 @@ server_async_handshake_write_timeout_is_a_handshake_timeout :: proc(t: ^testing.
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// An application_data record before the handshake derived any read key
-// cannot be opened: the connection fails with No_Read_Keys.
 @(test)
 server_async_reports_no_read_keys_for_an_application_record_before_the_keys :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -2236,13 +2105,11 @@ server_async_reports_no_read_keys_for_an_application_record_before_the_keys :: p
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// Hands out its three buffers in turn; sizes holds the size of each take.
 Records_Test :: struct {
 	buffers:      [3][SERVER_ASYNC_BATCH_BYTES]u8,
 	taken, given: int,
 	sizes:        [8]int,
 	refuse:       bool,
-	// Refuses a batch-sized buffer only.
 	refuse_batch: bool,
 }
 
@@ -2267,9 +2134,6 @@ records_test_give :: proc(user: rawptr, buffer: [^]u8, size: int) {
 	r.given += 1
 }
 
-// With a source of records, a record buffer comes from it, counts in the
-// connection's stats and goes back to it with the plaintext zeroed; the
-// connection's allocator is not used.
 @(test)
 server_async_record_buffers_come_from_the_source :: proc(t: ^testing.T) {
 	records := new(Records_Test)
@@ -2299,8 +2163,6 @@ server_async_record_buffers_come_from_the_source :: proc(t: ^testing.T) {
 	testing.expect_value(t, records.given, 1)
 }
 
-// A source that refuses a record buffer fails the handshake as a failed
-// allocation would, and the connection holds nothing after.
 @(test)
 server_async_refused_record_buffer_fails_the_handshake :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -2334,8 +2196,6 @@ server_async_refused_record_buffer_fails_the_handshake :: proc(t: ^testing.T) {
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// Opens the application data records in output from at, in order (each at the
-// next sequence number), and returns their plaintext and count.
 tcp_test_open_all :: proc(
 	t: ^testing.T,
 	receiver: ^Record_Protection,
@@ -2357,10 +2217,6 @@ tcp_test_open_all :: proc(
 	return records
 }
 
-// A write of several records seals them at consecutive sequence numbers and
-// sends them as one transport write, up to SERVER_ASYNC_BATCH_RECORDS a
-// write, from a buffer of one batch; a write of one record or less takes one
-// record's buffer.
 @(test)
 server_async_batches_a_writes_records_into_one_send :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -2420,9 +2276,6 @@ server_async_batches_a_writes_records_into_one_send :: proc(t: ^testing.T) {
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// A batch buffer the source refuses (the connection's scope has no room for
-// it) does not fail the write: its records go one at a time, as a write
-// always could.
 @(test)
 server_async_refused_batch_buffer_sends_one_record_at_a_time :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -2444,8 +2297,6 @@ server_async_refused_batch_buffer_sends_one_record_at_a_time :: proc(t: ^testing
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// A connection whose max_owned_bytes has no room for a batch buffer sends a
-// write's records one at a time.
 @(test)
 server_async_owned_bytes_short_of_a_batch_send_one_record_at_a_time :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -2457,16 +2308,12 @@ server_async_owned_bytes_short_of_a_batch_send_one_record_at_a_time :: proc(t: ^
 	}
 	s: Server_Async_Conn
 	_, receiver, _ := tcp_test_establish(t, &s, &stream, &a, store)
-	// Room for the record buffer the connection holds and two more: less
-	// than a batch's.
 	s._config.max_owned_bytes = s._stats.live_bytes + 2 * SERVER_ASYNC_RECORD_BYTES
 
 	tcp_test_write_by_record(t, &s, &stream, &receiver)
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// Writes a batch's worth of plaintext to s and expects it to go out whole,
-// one record a transport write.
 tcp_test_write_by_record :: proc(
 	t: ^testing.T,
 	s: ^Server_Async_Conn,
@@ -2499,8 +2346,6 @@ tcp_test_write_by_record :: proc(
 	testing.expect(t, string(plain[:]) == string(input), "the plaintext in order")
 }
 
-// A batch ends before the write key's rekey bound: the KeyUpdate goes out at
-// the record before it, and the rest of the write follows under the new key.
 @(test)
 server_async_batch_stops_at_the_rekey_bound :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -2530,8 +2375,6 @@ server_async_batch_stops_at_the_rekey_bound :: proc(t: ^testing.T) {
 	testing.expect_value(t, result.error, nil)
 	testing.expect_value(t, result.count, len(input))
 
-	// Two records at LIMIT - 3 and LIMIT - 2, the KeyUpdate at LIMIT - 1, then
-	// the last two under the updated key.
 	plain := make([dynamic]u8)
 	defer delete(plain)
 	kinds: [dynamic]TLS_Content_Type
@@ -2559,7 +2402,6 @@ server_async_batch_stops_at_the_rekey_bound :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, string(plain[:]) == string(input), "the plaintext in order")
 
-	// The connection lives on.
 	again: TCP_Test_Result
 	op = tcp_test_op(&again)
 	testing.expect_value(t, net.async_write(server_async_connection(&s), &op, input[:10]), nil)
@@ -2569,11 +2411,6 @@ server_async_batch_stops_at_the_rekey_bound :: proc(t: ^testing.T) {
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// The records that came together are read at once: after the first header,
-// one transport read takes what the socket holds, and one read of the connection returns the
-// plaintext of every whole record among it that fits, as rustls' reader
-// decrypts every whole record it holds. A record cut short waits for its
-// rest.
 @(test)
 server_async_reads_the_records_that_came_together_at_once :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -2597,10 +2434,8 @@ server_async_reads_the_records_that_came_together_at_once :: proc(t: ^testing.T)
 	testing.expect_value(t, r.calls, 1)
 	testing.expect_value(t, r.error, nil)
 	testing.expect_value(t, string(buffer[:r.count]), "\x01\x02\x03\x04\x05\x06")
-	// The first record's header alone, then the rest of what came.
 	testing.expect_value(t, stream.reads - before, 2)
 
-	// A short read stops at what fits; the rest comes with the next one.
 	small: [2]u8
 	tcp_test_record(&stream, &peer, .Application_Data, []u8{7, 8})
 	tcp_test_record(&stream, &peer, .Application_Data, []u8{9})
@@ -2613,9 +2448,6 @@ server_async_reads_the_records_that_came_together_at_once :: proc(t: ^testing.T)
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// Records opened before a failure were authenticated: a read that holds their
-// plaintext completes with it, and the next read reports the failure (here
-// the peer's fatal alert, read with them in one transport read).
 @(test)
 server_async_data_before_a_fatal_alert_reaches_the_reader :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -2648,10 +2480,6 @@ server_async_data_before_a_fatal_alert_reaches_the_reader :: proc(t: ^testing.T)
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// A connection that waits for a record holds no record buffer: the
-// handshake's go back when it completes, the header is read alone, and the
-// read ahead starts only once it came. A read that times out leaves none held
-// either.
 @(test)
 server_async_idle_read_holds_no_record_buffer :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -2689,9 +2517,6 @@ server_async_idle_read_holds_no_record_buffer :: proc(t: ^testing.T) {
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// Records that came in one read are opened into one plaintext buffer, kept
-// from one to the next rather than given back and taken again for each: the
-// read takes its ciphertext buffer and its plaintext buffer once.
 @(test)
 server_async_read_ahead_keeps_the_plaintext_buffer :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -2720,9 +2545,6 @@ server_async_read_ahead_keeps_the_plaintext_buffer :: proc(t: ^testing.T) {
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// Reading ahead takes no buffer beyond the ones a record always took (its
-// ciphertext and its plaintext): a max_owned_bytes that fits exactly those
-// still serves two records that came in one read.
 @(test)
 server_async_read_ahead_fits_the_records_own_buffers :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -2734,8 +2556,6 @@ server_async_read_ahead_fits_the_records_own_buffers :: proc(t: ^testing.T) {
 	}
 	s: Server_Async_Conn
 	peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store)
-	// Room for a record's ciphertext and plaintext buffers (the one it does
-	// not hold yet), and no more.
 	room := SERVER_ASYNC_RECORD_BYTES
 	if len(s._rx_plain) == 0 {
 		room += SERVER_ASYNC_RECORD_BYTES
@@ -2758,11 +2578,6 @@ server_async_read_ahead_fits_the_records_own_buffers :: proc(t: ^testing.T) {
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// With try_read, an established connection reads each record with one read
-// of what the socket holds, and waits for the next without a read or a
-// buffer: no asynchronous read of the transport in the steady state, one
-// try that returns octets per record, and no record buffer held while it
-// waits.
 @(test)
 server_async_try_read_reads_a_record_at_once_and_waits_without_a_buffer :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -2773,7 +2588,6 @@ server_async_try_read_reads_a_record_at_once_and_waits_without_a_buffer :: proc(
 	s: Server_Async_Conn
 	peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store, config = tcp_test_try_config(&stream))
 	reads := stream.reads
-	// What the established connection holds besides record buffers.
 	held := server_async_stats(&s).live_bytes
 	r: TCP_Test_Result
 	op := tcp_test_op(&r)
@@ -2782,7 +2596,6 @@ server_async_try_read_reads_a_record_at_once_and_waits_without_a_buffer :: proc(
 		tries := stream.try_calls
 		testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
 		tcp_test_run(&stream)
-		// Nothing yet: one try found nothing, and the wait holds no buffer.
 		testing.expect_value(t, stream.try_calls - tries, 1)
 		testing.expect(t, stream.waiting)
 		testing.expect_value(t, server_async_stats(&s).live_bytes, held)
@@ -2798,8 +2611,6 @@ server_async_try_read_reads_a_record_at_once_and_waits_without_a_buffer :: proc(
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// What arrives between the would-block and the wait ends the wait: the
-// shim delivers the record at exactly that point.
 @(test)
 server_async_try_read_misses_no_record_that_arrives_before_the_wait :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -2823,8 +2634,6 @@ server_async_try_read_misses_no_record_that_arrives_before_the_wait :: proc(t: ^
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// A deadline or a cancel during the readability wait ends the read and
-// gives back nothing: the wait held no buffer.
 @(test)
 server_async_try_read_wait_ends_on_deadline_and_cancel_holding_nothing :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -2841,14 +2650,12 @@ server_async_try_read_wait_ends_on_deadline_and_cancel_holding_nothing :: proc(t
 	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
 	tcp_test_run(&stream)
 	assert(stream.waiting)
-	// The transport's wait reports its deadline.
 	stream.wait_error = net.TCP_Recv_Error.Timeout
 	tcp_test_wake(&stream)
 	tcp_test_run(&stream)
 	testing.expect_value(t, r.calls, 1)
 	testing.expect_value(t, r.error, net.Network_Error(net.TCP_Recv_Error.Timeout))
 	testing.expect_value(t, server_async_stats(&s).live_bytes, held)
-	// A cancel ends the next wait without its done.
 	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
 	tcp_test_run(&stream)
 	assert(stream.waiting)
@@ -2862,8 +2669,6 @@ server_async_try_read_wait_ends_on_deadline_and_cancel_holding_nothing :: proc(t
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// The peer's end while the connection waits is the transport's end, as on
-// the asynchronous path, never a record of no octets.
 @(test)
 server_async_try_read_reports_the_peers_end_as_the_async_path_does :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -2881,7 +2686,6 @@ server_async_try_read_reports_the_peers_end_as_the_async_path_does :: proc(t: ^t
 		buffer: [64]u8
 		testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
 		tcp_test_run(&stream)
-		// The end: the async read completes with no octets, the try reports it.
 		stream.peer_ended = true
 		stream.read_error = net.Connection_Error.Peer_Closed if !with_try else nil
 		tcp_test_wake(&stream)
@@ -2893,8 +2697,6 @@ server_async_try_read_reports_the_peers_end_as_the_async_path_does :: proc(t: ^t
 	testing.expect_value(t, results[1].error, results[0].error)
 }
 
-// A record split at every offset across reads opens the same, with try_read
-// and without.
 @(test)
 server_async_reads_a_record_split_at_every_offset_on_both_paths :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -2911,7 +2713,6 @@ server_async_reads_a_record_split_at_every_offset_on_both_paths :: proc(t: ^test
 		r: TCP_Test_Result
 		op := tcp_test_op(&r)
 		buffer: [64]u8
-		// The sealed record's size: header, body, content type, tag.
 		probe := RECORD_HEADER_SIZE + len(body) + 1 + GCM_TAG_SIZE
 		for cut in 1 ..< probe {
 			n, e := engine_record_seal(&peer, wire[:], .Application_Data, body[:])
@@ -2932,8 +2733,6 @@ server_async_reads_a_record_split_at_every_offset_on_both_paths :: proc(t: ^test
 	}
 }
 
-// A connection without room for a record buffer while it waits reads the
-// header alone, as without try_read.
 @(test)
 server_async_try_read_without_room_reads_the_header_alone :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -2944,7 +2743,6 @@ server_async_try_read_without_room_reads_the_header_alone :: proc(t: ^testing.T)
 	s: Server_Async_Conn
 	config := tcp_test_try_config(&stream)
 	peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store, config = config)
-	// No room left for a record buffer.
 	s._config.max_owned_bytes = s._stats.live_bytes
 	reads := stream.reads
 	r: TCP_Test_Result
@@ -2963,7 +2761,6 @@ server_async_try_read_without_room_reads_the_header_alone :: proc(t: ^testing.T)
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// The read buffer a test's read_buffer.take hands out, and how often.
 Read_Buffer_Shim :: struct {
 	buffer: [64]u8,
 	takes:  int,
@@ -2979,11 +2776,6 @@ read_buffer_shim_take :: proc(user: rawptr) -> []u8 {
 	return shim.buffer[:]
 }
 
-// A read submitted without a buffer, with read_buffer set, waits for
-// plaintext as any read does and takes its buffer only when a record has
-// some: none while it waits, one take per record, the plaintext in the
-// taken buffer. Without read_buffer such a read completes at once. A take
-// that comes back empty fails the connection as a refused record buffer does.
 @(test)
 server_async_bufferless_read_takes_its_buffer_only_with_plaintext :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -3022,7 +2814,6 @@ server_async_bufferless_read_takes_its_buffer_only_with_plaintext :: proc(t: ^te
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// Without read_buffer a read with no buffer completes at once, as before.
 @(test)
 server_async_bufferless_read_without_read_buffer_completes_at_once :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -3042,8 +2833,6 @@ server_async_bufferless_read_without_read_buffer_completes_at_once :: proc(t: ^t
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// Once read_buffer is cleared, a read with no buffer completes at once with
-// nothing, as without read_buffer, and takes nothing, plaintext or not.
 @(test)
 server_async_read_buffer_clear_stops_the_takes :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -3069,8 +2858,6 @@ server_async_read_buffer_clear_stops_the_takes :: proc(t: ^testing.T) {
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// A direct read opens a record straight into the caller's buffer, makes no
-// operation and leaves no plaintext buffer held.
 @(test)
 server_async_read_direct_opens_into_the_callers_buffer :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -3102,8 +2889,6 @@ server_async_read_direct_opens_into_the_callers_buffer :: proc(t: ^testing.T) {
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// Records that came together are all read before the transport, and a
-// buffer too small for a record gets it in parts, the rest kept.
 @(test)
 server_async_read_direct_reads_ahead_and_in_parts :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -3123,7 +2908,6 @@ server_async_read_direct_reads_ahead_and_in_parts :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(small[:n]), "ab")
 	testing.expect(t, server_async_direct_pending(&s), "the rest and the next record are held")
 	tries := stream.try_calls
-	// The transport has nothing more; the hint says so too.
 	stream.empty_hint = true
 	n, outcome, _ = server_async_read_direct(&s, small[:])
 	testing.expect_value(t, string(small[:n]), "c")
@@ -3136,7 +2920,6 @@ server_async_read_direct_reads_ahead_and_in_parts :: proc(t: ^testing.T) {
 	n, outcome, _ = server_async_read_direct(&s, big[:])
 	testing.expect_value(t, outcome, Server_Async_Direct.Would_Block)
 
-	// A record that comes in two reads is read whole across them.
 	stream.empty_hint = false
 	stream.fragment = 7
 	tcp_test_record(&stream, &peer, .Application_Data, transmute([]u8)string("split record"))
@@ -3147,8 +2930,6 @@ server_async_read_direct_reads_ahead_and_in_parts :: proc(t: ^testing.T) {
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// close_notify ends the read side; a record whose tag fails leaves nothing
-// of its plaintext in the caller's buffer and fails the connection.
 @(test)
 server_async_read_direct_end_and_bad_tag :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -3186,7 +2967,6 @@ server_async_read_direct_end_and_bad_tag :: proc(t: ^testing.T) {
 					testing.expectf(t, b == 0xAA, "octet %d past the record changed", i)
 				}
 			}
-			// The failure's alert goes out on the next pump.
 			tcp_test_run(&stream)
 			testing.expect(t, len(stream.output) > 0, "the alert was sent")
 		}
@@ -3195,8 +2975,6 @@ server_async_read_direct_end_and_bad_tag :: proc(t: ^testing.T) {
 	}
 }
 
-// A KeyUpdate that asks for ours is left to the asynchronous drive, which
-// answers it; a connection with an operation in flight is not read directly.
 @(test)
 server_async_read_direct_falls_back :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -3227,10 +3005,6 @@ server_async_read_direct_falls_back :: proc(t: ^testing.T) {
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// A direct call claims the connection for its whole length: from inside it
-// (one of its own callbacks) the connection is claimed and a nested direct
-// read is refused, and the call's record and sequence numbers are intact.
-// A pump inside it is a broken contract: server_async_pump asserts.
 @(test)
 server_async_read_direct_claims_the_connection :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -3259,8 +3033,6 @@ server_async_read_direct_claims_the_connection :: proc(t: ^testing.T) {
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// A batch whose buffer the records source refuses is written as its first
-// record only: a short write, full, and the rest goes with the next call.
 @(test)
 server_async_write_direct_short_when_the_batch_is_refused :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -3298,9 +3070,6 @@ server_async_write_direct_short_when_the_batch_is_refused :: proc(t: ^testing.T)
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// A direct write seals the concatenation of its parts into a record and
-// sends it at once, with no operation; whole records go as one batch, and a
-// write that would leave a part record behind falls back.
 @(test)
 server_async_write_direct_seals_parts_and_sends_at_once :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -3327,14 +3096,11 @@ server_async_write_direct_seals_parts_and_sends_at_once :: proc(t: ^testing.T) {
 	for &b, i in big {
 		b = u8(i)
 	}
-	// Whole records go as one batch in one send.
 	one := [1][]u8{ big }
 	n, outcome, _ = server_async_write_direct(&s, one[:])
 	testing.expect_value(t, outcome, Server_Async_Direct.Done)
 	testing.expect_value(t, n, len(big))
 	testing.expect_value(t, stream.try_writes, 2)
-	// A part record past whole ones, or more than a batch, falls back: the
-	// asynchronous path keeps records full.
 	ragged := [2][]u8{ big, transmute([]u8)string("x") }
 	n, outcome, _ = server_async_write_direct(&s, ragged[:])
 	testing.expect_value(t, outcome, Server_Async_Direct.Fallback)
@@ -3349,10 +3115,6 @@ server_async_write_direct_seals_parts_and_sends_at_once :: proc(t: ^testing.T) {
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// What the transport does not take of a direct write stays the
-// connection's send: the next direct write falls back instead of passing
-// it, the asynchronous path sends the rest first, and the records reach the
-// peer in order.
 @(test)
 server_async_write_direct_keeps_order_under_backpressure :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -3409,9 +3171,6 @@ server_async_write_direct_keeps_order_under_backpressure :: proc(t: ^testing.T) 
 	}
 }
 
-// A transport that fails a direct write fails the write direction only:
-// later writes fail, and reads go on directly. A batch that would reach the
-// write key's bound falls back, for the KeyUpdate to go first.
 @(test)
 server_async_write_direct_failure_and_key_bound :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -3450,9 +3209,6 @@ server_async_write_direct_failure_and_key_bound :: proc(t: ^testing.T) {
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// A close after a direct write the transport took only in part waits for
-// the rest: the data the caller was told was written goes out whole, never
-// cancelled, and close_notify follows it.
 @(test)
 server_async_close_after_a_partial_direct_write_sends_it_whole_then_close_notify :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -3511,10 +3267,6 @@ server_async_close_after_a_partial_direct_write_sends_it_whole_then_close_notify
 	tcp_test_clean(t, &s, &a)
 }
 
-// Application data between the pieces of a post-handshake message (a
-// KeyUpdate split across records) fails the connection with
-// Invalid_Post_Handshake on the direct path as on the asynchronous one,
-// and none of it is delivered.
 @(test)
 server_async_application_data_inside_a_split_key_update_fails_both_paths :: proc(t: ^testing.T) {
 	store := flight_test_store(t)

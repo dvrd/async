@@ -5,9 +5,6 @@ import "core:sync"
 import "core:testing"
 import "core:time"
 
-// Scenario 3a: request field count and field octets at the configured bounds.
-// At and under the bound the request is served; one over is answered 431 on
-// its own stream and the connection serves the next request.
 @(test)
 e2e_request_field_limits_at_the_exact_boundaries :: proc(t: ^testing.T) {
 	FIELDS :: 40
@@ -27,7 +24,6 @@ e2e_request_field_limits_at_the_exact_boundaries :: proc(t: ^testing.T) {
 	defer free(result)
 	names: [64][8]u8
 	fields: [64]Field
-	// The client sends four pseudo-header fields and content-length itself.
 	OWN :: 5
 	own_octets := len(":method") + len("GET") + len(":scheme") + len("https") + len(":authority") + len("synthetic.invalid") + len(":path") + len("/sum") + len("content-length") + len("0")
 
@@ -55,7 +51,6 @@ e2e_request_field_limits_at_the_exact_boundaries :: proc(t: ^testing.T) {
 	}
 
 	for delta in ([?]int{-64, -1, 0, 1, 64}) {
-		// One field makes up the difference, name included.
 		size := OCTETS + delta - own_octets - len("x-pad")
 		before := f.calls
 		e2e_exchange(f, pool, {method = "GET", target = "/sum", headers = {{"x-pad", string(value[:size]), false}}}, result = result)
@@ -71,9 +66,6 @@ e2e_request_field_limits_at_the_exact_boundaries :: proc(t: ^testing.T) {
 	testing.expectf(t, f.death_count == 0, "the server ended a connection: %v", f.deaths[:f.death_count])
 }
 
-// Scenario 3b: the default bounds (128 fields) cannot be reached by this
-// client, which sends at most 60 fields of the caller: the largest request it
-// accepts is served, and a larger one is refused before a connection is used.
 @(test)
 e2e_largest_request_the_client_accepts_is_served :: proc(t: ^testing.T) {
 	f := new(E2E)
@@ -110,7 +102,6 @@ e2e_largest_request_the_client_accepts_is_served :: proc(t: ^testing.T) {
 		v = u8('a' + index % 26)
 	}
 
-	// client_request_valid: method + target + authority + 64, and 32 per field, at most 6500.
 	base := len("GET") + len("/sum") + len("synthetic.invalid") + 64 + len("cookie") + 32
 
 	for delta in ([?]int{-1, 0, 1}) {
@@ -130,8 +121,6 @@ e2e_largest_request_the_client_accepts_is_served :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.calls, 5)
 }
 
-// Scenario 3c: responses at the client's bounds of 64 fields and 8192 octets.
-// Over either, the exchange fails and the next one on the lane works.
 @(test)
 e2e_response_field_limits_fail_only_the_exchange :: proc(t: ^testing.T) {
 	f := new(E2E)
@@ -152,13 +141,9 @@ e2e_response_field_limits_fail_only_the_exchange :: proc(t: ^testing.T) {
 		e2e_exchange(f, pool, {method = "GET", target = "/fix/300/200/a"}, result = result)
 		testing.expectf(t, result.error == .None && result.status == 200 && result.body_len == 300, "after %s %d x %d: %v %q status %d body %d", what, count, size, result.error, e2e_reason(result), result.status, result.body_len)
 		testing.expectf(t, result.handshakes == 1, "after %s %d x %d: the lane was replaced (handshakes %d)", what, count, size, result.handshakes)
-		// Five of the handler's and the date every final response carries.
 		testing.expectf(t, result.header_count == 6, "after %s %d x %d: %d headers reported, want 6", what, count, size, result.header_count)
 	}
 
-	// Field count: 63 fields of the handler's beside :status is the most the
-	// server sends; it adds date to them (RFC 9110 section 6.6.1) while the
-	// section stays within 64 fields, so 63 go out without it.
 	for count in ([?]int{1, 62, 63, 64}) {
 		e2e_exchange(f, pool, {method = "GET", target = fmt.bprintf(target_buf[:], "/hdr/%d/4", count)}, result = result)
 
@@ -182,7 +167,6 @@ e2e_response_field_limits_fail_only_the_exchange :: proc(t: ^testing.T) {
 		after(t, f, pool, result, "fields", count, 4)
 	}
 
-	// Field octets, one field and several.
 	last_ok, first_bad := 0, 0
 
 	for size in ([?]int{4096, 6900, 6960, 6970, 6975, 6980, 6982, 6984, 6985, 6986, 6987, 6988, 6989, 6990, 6992, 6995, 7000, 8000, 8115, 8116, 8192, 9000}) {
@@ -211,7 +195,6 @@ e2e_response_field_limits_fail_only_the_exchange :: proc(t: ^testing.T) {
 
 	for count in ([?]int{6, 7, 8, 9, 20}) {
 		e2e_exchange(f, pool, {method = "GET", target = fmt.bprintf(target_buf[:], "/hdr/%d/1000", count)}, result = result)
-		// The server encodes a section into 7000 octets (application.odin, live_prepare_response).
 		fits := count * 1003 <= 6900
 
 		if fits {

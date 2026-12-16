@@ -38,12 +38,9 @@ unsupported_backend_rejects_every_kernel_operation_without_state :: proc(t: ^tes
 	state, probe_error := socket_probe_once(net.TCP_Socket(0))
 	testing.expect_value(t, state, Stream_Probe.Invalid)
 	testing.expect_value(t, probe_error, Error(General_Error.Unsupported_Operation))
-	// No reactor, no descriptor to mark: the call succeeds without effect.
 	testing.expect_value(t, set_close_on_exec(net.TCP_Socket(0)), nil)
 }
 
-// clock_tick reads time.tick_now's clock, and clock_wall time.now's: a
-// reading of one falls between two readings of the other.
 @(test)
 clocks_read_the_clocks_of_core_time :: proc(t: ^testing.T) {
 	before := time.tick_now()

@@ -56,9 +56,6 @@ main :: proc() {
 		fmt.printf("FAIL %v %s\n", second.error, string(second.reason[:second.reason_len]))
 	}
 	assert(second.error == .None && second.status == 200 && string(second.body[:second.body_len]) == "OK")
-	// The candidate path is validated when its PATH_RESPONSE arrives, which can
-	// be after the second response: keep driving the connection with further
-	// exchanges until it is, or the deadline passes.
 	validated := false
 	until := time.time_add(time.now(), 10 * time.Second)
 	for {

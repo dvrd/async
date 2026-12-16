@@ -11,7 +11,6 @@ path_of_is_stable_and_separates_addresses_and_ports :: proc(t: ^testing.T) {
 	testing.expect(t, path_of(a) != path_of({net.IP4_Address{127, 0, 0, 2}, 4000}))
 	testing.expect(t, path_of(a) != path_of({net.IP6_Loopback, 4000}))
 	testing.expect_value(t, path_of({net.IP6_Loopback, 4000}), path_of({net.IP6_Loopback, 4000}))
-	// No address hashes only the port over the FNV offset basis.
 	testing.expect_value(t, path_of({nil, 7}), u32(2166136261) ~ 7)
 }
 
@@ -25,15 +24,14 @@ exchange_udp_refuses_bad_arguments_before_touching_the_socket :: proc(t: ^testin
 	c := new(Connection)
 	defer free(c)
 	_, _, e = exchange_udp(c, &hold, {}, peer, buf[:], buf[:], 0)
-	testing.expect_value(t, e, Connection_Error.Invalid) // not initialized
+	testing.expect_value(t, e, Connection_Error.Invalid)
 	c.initialized = true
 	_, _, e = exchange_udp(c, nil, {}, peer, buf[:], buf[:], 0)
-	testing.expect_value(t, e, Connection_Error.Invalid) // no hold
+	testing.expect_value(t, e, Connection_Error.Invalid)
 	_, _, e = exchange_udp(c, &hold, {}, peer, buf[:], buf[:], -1)
-	testing.expect_value(t, e, Connection_Error.Invalid) // negative time
+	testing.expect_value(t, e, Connection_Error.Invalid)
 	_, _, e = exchange_udp(c, &hold, {}, {}, buf[:], buf[:], 0)
-	testing.expect_value(t, e, Connection_Error.Invalid) // no peer address
-	// A cancelled connection sends nothing it held, and the hold is wiped.
+	testing.expect_value(t, e, Connection_Error.Invalid)
 	hold.bytes[0], hold.len = 0x40, 1
 	c.cancelled = true
 	_, _, e = exchange_udp(c, &hold, {}, peer, buf[:], buf[:], 0)
@@ -76,7 +74,7 @@ ecn_continue_space_carries_only_handshake_spaces :: proc(t: ^testing.T) {
 	testing.expect(t, c.ecn.receive_valid[1])
 	ecn_continue_space(c, 2, sent, {ect0 = 4}, true)
 	ecn_continue_space(c, -1, sent, {ect0 = 4}, true)
-	testing.expect_value(t, c.ecn.sender.spaces[2], ECN_Space{}) // the application space is not carried
+	testing.expect_value(t, c.ecn.sender.spaces[2], ECN_Space{})
 	testing.expect(t, !c.ecn.receive_valid[2])
 }
 
@@ -86,7 +84,7 @@ ecn_received_counts_only_valid_marks :: proc(t: ^testing.T) {
 	defer free(c)
 	c.ecn.incoming = .CE
 	ecn_received(c, 2)
-	testing.expect(t, !c.ecn.receive_valid[2]) // metadata was missing
+	testing.expect(t, !c.ecn.receive_valid[2])
 	c.ecn.incoming_valid = true
 	ecn_received(c, 2)
 	ecn_received(c, 2)
@@ -114,13 +112,9 @@ encode_transport_ack_adds_ecn_counts_once_marks_were_seen :: proc(t: ^testing.T)
 	testing.expect_value(t, parsed.ack_largest, u64(20))
 	testing.expect_value(t, parsed.ack_delay, u64(7))
 	_, ok = encode_transport_ack(c, frame[:n - 1], 0, 2, 20, 10, 7)
-	testing.expect(t, !ok) // no room for the last count
+	testing.expect(t, !ok)
 }
 
-// Every run the receive bitmap holds is acknowledged, not only the top one
-// (RFC 9000 section 13.2.3): after a gap the packets below it stay
-// acknowledged in later ACKs, so the loss of an earlier ACK does not make the
-// peer resend them. Runs from the largest down, with the gaps between them.
 @(test)
 encode_transport_ack_carries_every_range_of_the_bitmap :: proc(t: ^testing.T) {
 	c := new(Connection)
@@ -128,7 +122,6 @@ encode_transport_ack_carries_every_range_of_the_bitmap :: proc(t: ^testing.T) {
 	sp := &c.model.spaces[2]
 	sp.has_recv = true
 	sp.recv_base = 100
-	// Received: 100-101, 104, 107-109; 102-103 and 105-106 missing.
 	for pn in ([?]u64{100, 101, 104, 107, 108, 109}) {
 		sp.recv_bits |= u64(1) << uint(pn - 100)
 	}
@@ -149,8 +142,6 @@ encode_transport_ack_carries_every_range_of_the_bitmap :: proc(t: ^testing.T) {
 	testing.expect_value(t, parsed.ack_ranges[1], [2]u64{104, 104})
 	testing.expect_value(t, parsed.ack_ranges[2], [2]u64{100, 101})
 
-	// The fullest bitmap, every other packet, with ECN counts at their widest,
-	// fits ACK_FRAME_MAX.
 	sp.recv_bits = 0x5555_5555_5555_5555
 	c.ecn.receive_valid[2] = true
 	c.ecn.received[2] = {ect0 = 1 << 61, ect1 = 1 << 61, ce = 1 << 61}
@@ -179,7 +170,7 @@ ecn_ack_validates_marks_and_signals_congestion :: proc(t: ^testing.T) {
 	ecn_sent(&c.ecn.sender, 2, .ECT_0)
 
 	none := Parsed{}
-	ecn_ack(c, 30, 2, &none) // not an ACK: nothing happens
+	ecn_ack(c, 30, 2, &none)
 	testing.expect_value(t, c.ecn.sender.state, ECN_State.Testing)
 
 	p := Parsed {
@@ -192,11 +183,10 @@ ecn_ack_validates_marks_and_signals_congestion :: proc(t: ^testing.T) {
 	p.ack_ranges[0] = {1, 2}
 	ecn_ack(c, 30, 2, &p)
 	testing.expect_value(t, c.ecn.sender.state, ECN_State.Capable)
-	testing.expect(t, c.model.in_recovery) // CE reduces the window
+	testing.expect(t, c.model.in_recovery)
 	testing.expect_value(t, c.model.congestion_window, 6000)
 	testing.expect_value(t, c.model.ecn_congestion_events, 1)
 
-	// An ACK without counts for newly acknowledged marked packets fails validation.
 	d := new(Connection)
 	defer free(d)
 	d.model.packets[2] = packets[:]
@@ -209,8 +199,6 @@ ecn_ack_validates_marks_and_signals_congestion :: proc(t: ^testing.T) {
 	testing.expect_value(t, d.ecn.sender.state, ECN_State.Failed)
 }
 
-// A connection for the ECN tests below: four packet slots in the application
-// space, a 12000-byte window and ECN on, with n ECT(0) packets counted sent.
 ecn_test_connection :: proc(packets: []Recovery_Packet, n: int) -> ^Connection {
 	c := new(Connection)
 	c.model.packets[2] = packets
@@ -240,9 +228,6 @@ ecn_test_ack :: proc(largest, smallest: u64, ect0, ce: u64) -> Parsed {
 
 @(test)
 ecn_ack_dates_an_ack_only_largest_by_its_number :: proc(t: ^testing.T) {
-	// A download: nothing is in flight, and the client sends only ACK-only
-	// packets, which the model does not keep. The server reports their CE
-	// marks with one of them as its largest.
 	packets: [4]Recovery_Packet
 	c := ecn_test_connection(packets[:], 12)
 	defer free(c)
@@ -253,15 +238,11 @@ ecn_ack_dates_an_ack_only_largest_by_its_number :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.model.congestion_window, 6000)
 	testing.expect_value(t, c.model.ecn_congestion_events, 1)
 
-	// Packet 2 was sent before that recovery period began: its CE mark is
-	// part of the same event.
 	ack = ecn_test_ack(2, 1, 0, 3)
 	ecn_ack(c, 60, 2, &ack)
 	testing.expect_value(t, c.model.congestion_window, 6000)
 	testing.expect_value(t, c.model.ecn_congestion_events, 1)
 
-	// Packet 4 was sent after it began, eight ACK-only packets ago: a new
-	// event. recovery_emit set recovery_first when packet 3 went out.
 	c.model.recovery_first[2] = 3
 	c.model.spaces[2].next_send = 12
 	ack = ecn_test_ack(4, 3, 0, 5)
@@ -272,10 +253,6 @@ ecn_ack_dates_an_ack_only_largest_by_its_number :: proc(t: ^testing.T) {
 
 @(test)
 ecn_ack_dates_an_ack_only_largest_past_an_older_packet_in_flight :: proc(t: ^testing.T) {
-	// A loss started recovery when packet 2 was next to be sent. Packet 1,
-	// sent before, is still outstanding in a gap; ACK-only packet 2 went out
-	// after recovery began, and the peer reports it with a CE mark: a new
-	// congestion event, not one folded into the running period.
 	packets: [4]Recovery_Packet
 	c := ecn_test_connection(packets[:], 2)
 	defer free(c)
@@ -283,7 +260,7 @@ ecn_ack_dates_an_ack_only_largest_past_an_older_packet_in_flight :: proc(t: ^tes
 	order_injected(&c.model, 2)
 	c.model.spaces[2].next_send = 2
 	testing.expect(t, on_congestion_event(&c.model, 50, 10))
-	c.model.recovery_first[2] = 2 // packet 2 went out after recovery began
+	c.model.recovery_first[2] = 2
 	c.model.spaces[2].next_send = 3
 	ack := ecn_test_ack(2, 2, 0, 1)
 	ecn_ack(c, 70, 2, &ack)

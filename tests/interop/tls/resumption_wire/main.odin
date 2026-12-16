@@ -19,8 +19,6 @@ load_store :: proc(dir, name: string) -> ^tls.Certificate {
 	return owner
 }
 
-// One served connection: the TLS handshake, one HTTP/1.1 request read up to
-// the end of its head, the "OK" answer and the close.
 Session :: struct {
 	server:    tls.Server_Async_Conn,
 	tcp:       nbio.TCP_Async_Connection,
@@ -61,10 +59,6 @@ session_written :: proc(op: ^net.Async_Operation) {
 	assert(net.async_close(tls.server_async_connection(&s.server), &s.close) == nil)
 }
 
-// The request's effect on the server, applied after the first request as the
-// client's second connection must observe it: a ticket key rotation (the
-// ticket still resumes), a credential replacement or a policy epoch change
-// (the ticket no longer resumes).
 apply :: proc(s: ^State) {
 	if s.mode == "rotate" {
 		assert(tls.server_ticket_keys_rotate(s.keys, time.now()) == nil)
@@ -76,8 +70,6 @@ apply :: proc(s: ^State) {
 		key, ke := os.read_entire_file(fmt.tprintf("%s/server-key.pem", s.dir), context.allocator)
 		assert(ke == nil)
 		defer delete(key)
-		// The same chain and key, as a new generation: the ticket was bound
-		// to the previous one.
 		assert(tls.certificate_replace(s.store, cert, key) == nil)
 	}
 	if s.mode == "policy" {
@@ -295,8 +287,6 @@ main :: proc() {
 	fmt.printf("READY 127.0.0.1:%d\n", address.port)
 	assert(nbio.acquire_thread_event_loop() == nil)
 	defer nbio.release_thread_event_loop()
-	// Every client connects twice, one connection after the other: the second
-	// one offers the ticket the first one received.
 	for _ in 0 ..< 2 {
 		socket, _, accept_error := net.accept_tcp(listener)
 		assert(accept_error == nil)

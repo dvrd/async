@@ -146,7 +146,6 @@ async_case :: proc(c: Case) -> int {
 			assert(tls.async_connection_state(conn).negotiated_protocol == c.selected)
 			c.owned_offer[0] = 'h'
 		}
-		// The shared server-flight buffer has already been freed by this point.
 		written: IO_Completion
 		write_op := net.Async_Operation {
 			callback  = io_done,
@@ -272,9 +271,6 @@ main :: proc() {
 			)
 		}
 	}
-	// The unified Client offers ALPN from its protocols: http/1.1 alone, then
-	// h2 and http/1.1. A server that picks http/1.1, and one that negotiates
-	// nothing, are both spoken to as HTTP/1.1.
 	r: async.Runtime
 	assert(async.init(&r, {workers = 1, task_capacity = 8, io_capacity = 32}) == nil)
 	assert(async.start(&r) == nil)
@@ -291,7 +287,6 @@ main :: proc() {
 	fmt.println("14 sync/async native TLS +4 Client ALPN cases passed; h2 token is negotiation only")
 }
 
-// One GET through the unified Client on its own task.
 Client_Run :: struct {
 	r:        ^async.Runtime,
 	task:     async.Task,

@@ -82,8 +82,6 @@ handshake_mutual_authentication_retains_variable_client_flight :: proc(t: ^testi
 		expected := make([]u8, len(flight))
 		copy(expected, flight)
 		assert(quic.handshake_note_finished_sent(&h) == .None)
-		// Authenticated adoption moves every retained certificate/signature byte,
-		// including flights larger than the old fixed36-byte Finished array.
 		c: quic.Connection
 		assert(
 			quic.adopt_established(
@@ -121,8 +119,6 @@ handshake_mutual_authentication_retains_variable_client_flight :: proc(t: ^testi
 		testing.expect(t, c.fin_off > 0 && c.fin_off <= len(expected))
 		retained, _ := quic.handshake_client_finished(&c.hs)
 		testing.expect(t, bytes.equal(retained, expected))
-		// A real protected HANDSHAKE_DONE may arrive during replay. It retires
-		// the full owned flight and must let subsequent application output run.
 		c.fin_off = 0
 		done: [64]u8
 		hn, _, de := quic.short_header_encode_v1(

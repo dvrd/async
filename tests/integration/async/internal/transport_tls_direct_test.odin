@@ -9,14 +9,6 @@ import "core:testing"
 import "core:time"
 import tls_api "tls"
 
-// A TLS server Stream that is open and idle reads and writes its engine
-// directly (stream_tls_direct_idle, server_async_read_direct and
-// _write_direct): these tests serve HTTP/1.1 and HTTP/2 over TLS through the
-// server and check that requests take that path, and that what the
-// asynchronous path handles still works around it: pipelined requests, a
-// response the client reads slowly, a client KeyUpdate, close_notify, the
-// idle timeout and a server shutdown while the connection waits.
-
 TD_BIG :: 1 << 20
 
 TD_Run :: struct {
@@ -139,7 +131,6 @@ td_close :: proc(conn: ^tls_api.Conn) {
 	free(transport)
 }
 
-// The engine's counters summed over the server's TLS connections.
 td_stats :: proc(s: ^Server) -> (stats: tls_api.Server_Async_Stats, connections: int) {
 	sync.lock(&s._mutex)
 	defer sync.unlock(&s._mutex)
@@ -158,8 +149,6 @@ td_stats :: proc(s: ^Server) -> (stats: tls_api.Server_Async_Stats, connections:
 	return
 }
 
-// Reads HTTP/1.1 responses until count of them ended, each by its
-// Content-Length, and returns their bodies joined.
 td_read_responses :: proc(t: ^testing.T, conn: ^tls_api.Conn, count: int, bodies: ^[dynamic]u8) -> bool {
 	buffer: [dynamic]u8
 	defer delete(buffer)
@@ -199,8 +188,6 @@ td_request :: proc(target: string) -> string {
 	return fmt.tprintf("GET %s HTTP/1.1\r\nHost: a\r\n\r\n", target)
 }
 
-// Keep-alive requests, one at a time and then pipelined in one record, are
-// read and answered directly.
 @(test)
 tls_direct_serves_keep_alive_and_pipelined_requests :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -238,9 +225,6 @@ tls_direct_serves_keep_alive_and_pipelined_requests :: proc(t: ^testing.T) {
 	}
 }
 
-// A large response the client does not read at once is more than the socket
-// takes: the rest of a direct write goes out through the asynchronous path,
-// in order, and the connection takes the direct path again after it.
 @(test)
 tls_direct_large_response_to_a_slow_reader_arrives_whole :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -265,10 +249,6 @@ tls_direct_large_response_to_a_slow_reader_arrives_whole :: proc(t: ^testing.T) 
 	}
 	testing.expect_value(t, len(bodies), TD_BIG)
 	testing.expect(t, bytes.equal(bodies[:], run.big), "the body arrived in order")
-	// While the rest of the response went out through the asynchronous
-	// path, the server may have waited for the next request through it too:
-	// that request then completes the asynchronous read it submitted, and
-	// the one after it is read directly.
 	before, _ := td_stats(&run.s)
 	clear(&bodies)
 	for _ in 0 ..< 2 {
@@ -282,8 +262,6 @@ tls_direct_large_response_to_a_slow_reader_arrives_whole :: proc(t: ^testing.T) 
 	testing.expect(t, after.direct_reads > before.direct_reads, "the connection is read directly again")
 }
 
-// A client KeyUpdate that asks for ours is answered by the asynchronous path,
-// and requests go on directly under the new keys.
 @(test)
 tls_direct_answers_a_client_key_update :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -317,8 +295,6 @@ tls_direct_answers_a_client_key_update :: proc(t: ^testing.T) {
 	testing.expect_value(t, stats.sent_key_updates, 1)
 }
 
-// close_notify ends a connection that waits directly, and the idle timeout
-// ends one that waits directly too.
 @(test)
 tls_direct_close_notify_and_idle_timeout_end_the_connection :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -366,8 +342,6 @@ tls_direct_close_notify_and_idle_timeout_end_the_connection :: proc(t: ^testing.
 	testing.expectf(t, waited >= 250 * time.Millisecond && waited < 5 * time.Second, "after %v", waited)
 }
 
-// A server shutdown ends a connection that waits directly for its next
-// request, and the bridge is left with no parked read.
 @(test)
 tls_direct_shutdown_ends_a_waiting_connection :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -404,8 +378,6 @@ tls_direct_shutdown_ends_a_waiting_connection :: proc(t: ^testing.T) {
 	testing.expectf(t, n <= 0 && error != nil, "the waiting connection ended: %d %v", n, error)
 }
 
-// HTTP/2 over TLS takes the direct path too: frames gathered into records
-// on the way out, several frames per record on the way in.
 @(test)
 tls_direct_serves_http2 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -449,8 +421,6 @@ tls_direct_serves_http2 :: proc(t: ^testing.T) {
 	testing.expectf(t, stats.direct_writes >= 20, "%d direct writes", stats.direct_writes)
 }
 
-// A task cancelled while its connection waits directly (the runtime stops)
-// tears down as before: the runtime joins, and the client sees the end.
 @(test)
 tls_direct_cancel_during_the_wait_tears_down :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -485,8 +455,6 @@ tls_direct_cancel_during_the_wait_tears_down :: proc(t: ^testing.T) {
 	delete(run.big)
 }
 
-// A TLS server Stream that writes whole-record batches directly to a client
-// that does not read, until the socket takes one only in part, then closes.
 TD_Filler :: struct {
 	task:      Task,
 	socket:    Socket,
@@ -501,21 +469,16 @@ TD_Filler :: struct {
 		Finished,
 	},
 	batch:     []u8,
-	// Deadlines: a write past its deadline, then one past the bridge's
-	// request budget, instead of filling the socket.
 	deadlines:      bool,
-	// A wait for input before any read, instead of filling the socket.
 	wait_first:     bool,
 	waited:         Error,
 	read_started:   bool,
 	deadline_error: Error,
 	budget_error:   Error,
 	write_error:    net.Network_Error,
-	// Plaintext the Stream reported as written, and how the close went.
 	written:   int,
 	direct:    int,
 	tail:      bool,
-	// A write behind the tail: Pending, as behind an asynchronous write.
 	behind:    Error,
 	first:     Error,
 	closed:    Error,
@@ -569,8 +532,6 @@ td_filler_resume :: proc(data: rawptr) -> Resume_Result {
 				budget := deadline_after(f.task.runtime, 20 * time.Millisecond)
 				assert(connection_set_request_budget(&f.stream._bridge.executor, budget) == nil)
 				time.sleep(40 * time.Millisecond)
-				// A fresh clock read, as the next callback's would be: the
-				// sleep above is inside this one.
 				_ = deadline_after(f.task.runtime, 0)
 				_, f.budget_error = stream_write(&f.stream, f.batch[:100], {})
 				f.write_error = f.stream._tls.write_error
@@ -635,9 +596,6 @@ tls_api_direct_writes :: proc(s: ^Stream) -> int {
 	return 0
 }
 
-// A close after a direct write the socket took only in part waits for the
-// rest: the client reads every octet the Stream reported as written, then
-// close_notify.
 @(test)
 tls_direct_close_after_a_partial_write_sends_it_whole_then_close_notify :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -739,9 +697,6 @@ tls_direct_close_after_a_partial_write_sends_it_whole_then_close_notify :: proc(
 	testing.expect(t, destroy(&r) == nil)
 }
 
-// A direct write honours the caller's deadline, as a TCP write does, and a
-// write past the bridge's budget fails as a send's timeout, as the
-// asynchronous path's write does: nothing is written either time.
 @(test)
 tls_direct_write_honours_its_deadline_and_the_budget :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -821,9 +776,6 @@ tls_direct_write_honours_its_deadline_and_the_budget :: proc(t: ^testing.T) {
 	testing.expect(t, destroy(&r) == nil)
 }
 
-// A wait for input with no direct read before it takes the asynchronous
-// path: the engine's read is submitted and arms the wait, so the wait is
-// Pending, never a direct wait that could miss input a read never drained.
 @(test)
 tls_direct_wait_before_any_read_takes_the_asynchronous_path :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -901,8 +853,6 @@ tls_direct_wait_before_any_read_takes_the_asynchronous_path :: proc(t: ^testing.
 	testing.expect(t, destroy(&r) == nil)
 }
 
-// The connections take the direct path before the event a test is about:
-// what follows happens to a Stream on it.
 td_expect_direct :: proc(t: ^testing.T, s: ^Server, location := #caller_location) {
 	stats, _ := td_stats(s)
 	testing.expectf(t, stats.direct_reads > 0 && stats.direct_writes > 0, "the direct path served: %d reads, %d writes", stats.direct_reads, stats.direct_writes, loc = location)

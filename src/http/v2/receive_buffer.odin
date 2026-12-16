@@ -2,50 +2,22 @@ package http2
 
 import "core:mem"
 
-// Received DATA a stream holds until the application reads it, in bytes: the
-// payloads of its DATA frames packed into chunks, in arrival order (Go's
-// pipe/dataBuffer model). The frame count limits nothing: a frame's payload
-// first fills the tail chunk's free room and the rest goes into new chunks,
-// each at most RECEIVE_CHUNK_MAX and sized to what it takes in steps of
-// RECEIVE_CHUNK_MIN, so a peer sending one-octet frames costs one allocation
-// per RECEIVE_CHUNK_MIN octets. A chunk is freed as soon as it is read, except
-// the tail: read to its end it is emptied and kept for the next frame, so a
-// reader that keeps up allocates nothing per frame.
-// The stream's receive window bounds the unread bytes, and the connection
-// window their sum (receive_window_effective). What a buffer allocates
-// beyond its unread bytes is bounded by receive_buffer_slack.
 Receive_Buffer :: struct {
 	_head, _tail: ^Receive_Chunk,
-	// Chunks receive_buffer_reserve allocated for the next append.
 	_spare:       ^Receive_Chunk,
-	// Unread octets over all chunks.
 	_bytes:       int,
-	// Octets allocated for the chunks, their headers included.
 	_allocated:   int,
 }
 
 Receive_Chunk :: struct {
 	next:       ^Receive_Chunk,
-	// The unread octets are data[start:end].
 	start, end: int,
 	data:       []u8,
 }
 
-// The smallest chunk a stream's buffer allocates, and the unit chunk sizes
-// round up to; the largest.
 RECEIVE_CHUNK_MIN :: 1024
 RECEIVE_CHUNK_MAX :: 4096
 
-// The octets a stream's buffer allocates beyond the unread octets it holds:
-// the read part of its head chunk (under RECEIVE_CHUNK_MAX), the free room of
-// its tail chunk (under RECEIVE_CHUNK_MIN, or the whole of a kept empty
-// chunk, at most RECEIVE_CHUNK_MAX) and a chunk header per chunk.
-// Every chunk but the head and the tail is full and holds at least
-// RECEIVE_CHUNK_MIN, so a stream holding unread octets has at most
-// unread / RECEIVE_CHUNK_MIN + 2 chunks. A connection's buffers together
-// allocate at most its unread octets (at most the connection budget) plus
-// the slack of every stream that holds a chunk: for a 1 MiB budget and 100
-// streams about 1.6 MiB in all.
 receive_buffer_slack :: proc(unread, streams: int) -> int {
 	header := size_of(Receive_Chunk)
 
@@ -54,9 +26,6 @@ receive_buffer_slack :: proc(unread, streams: int) -> int {
 		header * (unread / RECEIVE_CHUNK_MIN + 2 * streams)
 }
 
-// Makes room for octets more: the tail chunk's free room, the spare chunks
-// and, when that is short, new spare chunks for the rest. receive_buffer_append
-// then cannot fail for up to octets.
 receive_buffer_reserve :: proc(
 	s: ^Connection_State,
 	buffer: ^Receive_Buffer,
@@ -106,7 +75,6 @@ receive_buffer_reserve :: proc(
 	return {}
 }
 
-// Appends data after the unread octets; receive_buffer_reserve made room.
 receive_buffer_append :: proc(buffer: ^Receive_Buffer, data: []u8) {
 	left := data
 
@@ -135,7 +103,6 @@ receive_buffer_append :: proc(buffer: ^Receive_Buffer, data: []u8) {
 	buffer._bytes += len(data)
 }
 
-// The unread octets at the front, contiguous: the head chunk's.
 receive_buffer_front :: proc(buffer: ^Receive_Buffer) -> []u8 {
 	if buffer._head == nil {
 		return nil
@@ -144,8 +111,6 @@ receive_buffer_front :: proc(buffer: ^Receive_Buffer) -> []u8 {
 	return buffer._head.data[buffer._head.start:buffer._head.end]
 }
 
-// Drops octets from the front and frees every chunk read to its end but the
-// tail, which is emptied and kept for the next append.
 receive_buffer_advance :: proc(s: ^Connection_State, buffer: ^Receive_Buffer, octets: int) {
 	assert(octets >= 0 && octets <= buffer._bytes)
 	left := octets
@@ -171,14 +136,12 @@ receive_buffer_advance :: proc(s: ^Connection_State, buffer: ^Receive_Buffer, oc
 	assert(left == 0)
 }
 
-// Frees every chunk and returns how many octets were unread.
 receive_buffer_clear :: proc(s: ^Connection_State, buffer: ^Receive_Buffer) -> int {
 	unread := buffer._bytes
 	receive_buffer_destroy(buffer, s._allocator)
 	return unread
 }
 
-// receive_buffer_clear with the allocator the chunks came from.
 receive_buffer_destroy :: proc(buffer: ^Receive_Buffer, allocator: mem.Allocator) {
 	for buffer._head != nil {
 		chunk := buffer._head

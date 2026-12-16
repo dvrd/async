@@ -11,9 +11,6 @@ Index_Model_Key :: struct {
 	key:  [INDEX_KEY_BYTES]u8,
 }
 
-// Random insertions, removals and lookups, through many grows, agree with a
-// model of a multiset of slots per key: every slot under a key is found, and
-// only those, while entries move between tables.
 @(test)
 index_agrees_with_a_model_through_its_grows :: proc(t: ^testing.T) {
 	ix: Listener_Index
@@ -38,7 +35,6 @@ index_agrees_with_a_model_through_its_grows :: proc(t: ^testing.T) {
 	for step in 0 ..< 60000 {
 		switch rand.int_max(10) {
 		case 0 ..= 4:
-			// A new key, or another slot under one already held.
 			k: Index_Model_Key
 
 			if len(keys) > 0 && rand.int_max(8) == 0 {
@@ -59,7 +55,6 @@ index_agrees_with_a_model_through_its_grows :: proc(t: ^testing.T) {
 			most := INDEX_TOKEN_SLOTS if k.kind == .Reset_Token else INDEX_KEY_SLOTS
 			error := index_insert(&ix, k.kind, k.key[:k.len], slot)
 
-			// A key names at most its most slots.
 			if held >= most {
 				testing.expect_value(t, error, Index_Error.Crowded)
 				continue
@@ -74,7 +69,6 @@ index_agrees_with_a_model_through_its_grows :: proc(t: ^testing.T) {
 			append(&model[k], slot)
 			entries += 1
 		case 5 ..= 7:
-			// Remove a slot under a held key, or one never held.
 			if len(keys) == 0 {
 				continue
 			}
@@ -119,17 +113,12 @@ index_agrees_with_a_model_through_its_grows :: proc(t: ^testing.T) {
 		testing.expect_value(t, index_count(&ix), entries)
 	}
 
-	// Every key still finds exactly its slots.
 	for k, slots in model {
 		k := k
 		testing.expect_value(t, index_lookup(&ix, k.kind, k.key[:k.len], found[:]), len(slots))
 	}
 }
 
-// A client chooses its Initial's destination id. Ids crafted to collide
-// under any fixed hash (here 50,000 that the old index's hash, h * 33 + b
-// modulo 1024, all sent to one slot) cost a lookup no more than random ones:
-// the hash is keyed with a secret the client does not know.
 @(test)
 index_resists_client_chosen_collisions :: proc(t: ^testing.T) {
 	COUNT :: 50000
@@ -150,8 +139,6 @@ index_resists_client_chosen_collisions :: proc(t: ^testing.T) {
 	crafted := make([][8]u8, COUNT)
 	defer delete(crafted)
 
-	// Eight-octet ids whose last two octets are chosen so the old hash lands
-	// on 0.
 	for &cid, i in crafted {
 		for j in 0 ..< 6 {
 			cid[j] = u8(i >> uint(8 * (j % 3)) + j)
@@ -194,21 +181,15 @@ index_resists_client_chosen_collisions :: proc(t: ^testing.T) {
 		_ = i
 	}
 
-	// At half load, linear probing's expected probe count is 1.5 for a hit;
-	// the longest of 50,000 stays within a few dozen.
 	testing.expectf(t, worst <= 64, "a lookup compared %d entries", worst)
 	testing.expectf(t, total <= 3 * COUNT, "lookups compared %d entries in all", total)
 
-	// Another index (another key) places the same ids elsewhere.
 	other: Listener_Index
 	index_init(&other, context.allocator)
 	defer index_destroy(&other)
 	testing.expect(t, index_hash(&ix.current, .Connection_Id, crafted[0][:]) != index_hash(&other.current, .Connection_Id, crafted[0][:]))
 }
 
-// A grow moves at most INDEX_MIGRATE_STEP positions per operation, and the
-// old table is empty before the new one needs to grow: no insertion pays
-// for a whole table.
 @(test)
 index_grows_a_few_entries_at_a_time :: proc(t: ^testing.T) {
 	ix: Listener_Index
@@ -232,12 +213,6 @@ index_grows_a_few_entries_at_a_time :: proc(t: ^testing.T) {
 	testing.expect_value(t, index_count(&ix), 100000)
 }
 
-// A peer may give one reset token on many connections, and clients may
-// share an original id: equal keys would form one run that every lookup
-// and removal of the key walks. The index holds one slot under a reset
-// token and a few under a connection id, so neither grows with the
-// connections that share it. Before, 1,000 connections sharing a token made
-// a lookup compare 1,000 entries.
 @(test)
 index_bounds_the_slots_under_one_key :: proc(t: ^testing.T) {
 	COUNT :: 1000
@@ -270,11 +245,6 @@ index_bounds_the_slots_under_one_key :: proc(t: ^testing.T) {
 	testing.expectf(t, index_probes <= 64 * COUNT, "removals compared %d entries", index_probes)
 }
 
-// While a grow moves entries, a lookup or removal whose key's home in the
-// old table is below the cursor (moved, empty) goes on at the cursor: it
-// never walks the moved positions. Before, a probe walked from the home up
-// to the cursor, as many positions as the grow had moved. Keys are chosen
-// so that runs wrap from the end of the old table to its start.
 @(test)
 index_skips_moved_positions_during_a_grow :: proc(t: ^testing.T) {
 	ix: Listener_Index
@@ -284,7 +254,6 @@ index_skips_moved_positions_during_a_grow :: proc(t: ^testing.T) {
 	defer delete(keys)
 	key: [8]u8
 
-	// Fill until a grow starts.
 	for i := 0; ix.old.entries == nil || len(keys) < 1000; i += 1 {
 		(^u64)(&key[0])^ = u64(i) * 0x9e3779b97f4a7c15
 		_ = index_insert(&ix, .Connection_Id, key[:], u32(i))
@@ -299,8 +268,6 @@ index_skips_moved_positions_during_a_grow :: proc(t: ^testing.T) {
 		return
 	}
 
-	// The grow moves up to three quarters of the old table; nothing else
-	// moves it while lookups run.
 	for ix.old.entries != nil && ix.cursor < 3 * len(ix.old.entries) / 4 {
 		index_migrate(&ix)
 	}
@@ -316,7 +283,6 @@ index_skips_moved_positions_during_a_grow :: proc(t: ^testing.T) {
 
 	testing.expectf(t, worst <= 64, "a lookup during a grow compared %d entries", worst)
 
-	// Removals during the grow, which they also move on, find every key.
 	worst = 0
 
 	for &k, i in keys {
@@ -332,8 +298,6 @@ index_skips_moved_positions_during_a_grow :: proc(t: ^testing.T) {
 @(thread_local)
 index_freed_secrets: int
 
-// Counts the nonzero octets of each block freed: the index's tables hold
-// peers' reset tokens, and are zeroed before they go back.
 index_zero_check :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -352,7 +316,6 @@ index_zero_check :: proc(
 		count(old, old_size)
 	}
 
-	// A resize moves the block: the old one is freed as it is.
 	if (mode == .Resize || mode == .Resize_Non_Zeroed) && old != nil {
 		block, error := runtime.heap_allocator_proc(data, .Alloc, size, alignment, nil, 0, location)
 
@@ -369,9 +332,6 @@ index_zero_check :: proc(
 	return runtime.heap_allocator_proc(data, mode, size, alignment, old, old_size, location)
 }
 
-// Reset tokens leave the index's memory zeroed: the tables a grow drains,
-// the records as they grow, and all of it freed at the end. Before, the
-// tables went back as they were.
 @(test)
 index_frees_its_tables_zeroed :: proc(t: ^testing.T) {
 	ix: Listener_Index
@@ -388,9 +348,6 @@ index_frees_its_tables_zeroed :: proc(t: ^testing.T) {
 	testing.expect_value(t, index_freed_secrets, 0)
 }
 
-// A run longer than INDEX_PROBE_LIMIT, which only someone who knew the key
-// could build, makes the index move its entries to a table under a new key:
-// once moved, the same keys take a few probes each.
 @(test)
 index_rehashes_a_long_run_under_a_new_key :: proc(t: ^testing.T) {
 	ix: Listener_Index
@@ -434,12 +391,6 @@ index_rehashes_a_long_run_under_a_new_key :: proc(t: ^testing.T) {
 	testing.expectf(t, worst <= 16, "a lookup compared %d entries", worst)
 }
 
-// After a burst, the index gives its room back: below an eighth in use it
-// moves, a few positions per operation as a grow does, to a table half as
-// large, until it is no larger than eight times what it holds; and below a
-// quarter of its record pages in use it empties and frees the last, a few
-// records a call (index_compact). Before, the table and the records kept
-// the size of their largest load.
 @(test)
 index_shrinks_after_a_burst :: proc(t: ^testing.T) {
 	ix: Listener_Index
@@ -471,7 +422,6 @@ index_shrinks_after_a_burst :: proc(t: ^testing.T) {
 	size := len(ix.current.entries) + len(ix.old.entries)
 	testing.expectf(t, size <= 2 * 8 * KEPT, "%d positions for %d keys, %d at the peak", size, KEPT, peak)
 
-	// The record pages go too, the last emptied a few records at a time.
 	record_peak := index_record_bytes(&ix)
 
 	for _ in 0 ..< 10_000 {
@@ -489,10 +439,6 @@ index_shrinks_after_a_burst :: proc(t: ^testing.T) {
 	}
 }
 
-// Late in a move every old position from the cursor on may be held, by
-// entries and tombstones: a lookup or removal there stops after one cycle
-// over them. Before, a probe past the table's end went on at the cursor
-// and found no empty position, ever.
 @(test)
 index_stops_in_a_full_tail_of_a_move :: proc(t: ^testing.T) {
 	ix: Listener_Index
@@ -509,7 +455,6 @@ index_stops_in_a_full_tail_of_a_move :: proc(t: ^testing.T) {
 		index_migrate(&ix)
 	}
 
-	// The tail held whole: tombstones where there is no entry.
 	for &e in ix.old.entries[ix.cursor:] {
 		if e.hash == 0 {
 			e = { hash = 1 }
@@ -523,7 +468,6 @@ index_stops_in_a_full_tail_of_a_move :: proc(t: ^testing.T) {
 	testing.expect(t, index_probes <= 2 * INDEX_MIGRATE_STEP + len(ix.current.entries), "one cycle")
 	testing.expect(t, !index_remove(&ix, .Connection_Id, absent[:], 1))
 
-	// The tombstones made up for the test go before the move ends.
 	for &e in ix.old.entries[ix.cursor:] {
 		if e.hash == 1 && e.record == 0 {
 			e = {}
@@ -531,11 +475,6 @@ index_stops_in_a_full_tail_of_a_move :: proc(t: ^testing.T) {
 	}
 }
 
-// A rehash of a table past a quarter load moves to one twice as large, so
-// the new table stays under half load while the move runs: every operation
-// takes at most INDEX_MIGRATE_STEP old positions. Before, a same-size
-// rehash of a table near half load reached half load before the move
-// ended, and the next insertion finished the move at once.
 @(test)
 index_rehash_stays_incremental_near_half_load :: proc(t: ^testing.T) {
 	ix: Listener_Index
@@ -546,13 +485,11 @@ index_rehash_stays_incremental_near_half_load :: proc(t: ^testing.T) {
 	ix.current.key = known
 	key: [8]u8
 
-	// Near half load, under the key the test knows.
 	for i := u64(1 << 40); ix.current.count < 400; i += 1 {
 		(^u64)(&key[0])^ = i
 		_ = index_insert(&ix, .Connection_Id, key[:], u32(i))
 	}
 
-	// A run the known key makes long.
 	for i := u64(0); ix.old.entries == nil; i += 1 {
 		(^u64)(&key[0])^ = i
 
@@ -574,10 +511,6 @@ index_rehash_stays_incremental_near_half_load :: proc(t: ^testing.T) {
 	}
 }
 
-// Records never move as the index takes more: a new record costs no copy of
-// the others, whatever their number. Before, the records were one block
-// that doubled, each doubling copying every record (some 128 MB at a
-// million connections) inside the operation that needed one more.
 @(test)
 index_records_stay_where_they_are_as_it_grows :: proc(t: ^testing.T) {
 	ix: Listener_Index
@@ -599,13 +532,6 @@ index_records_stay_where_they_are_as_it_grows :: proc(t: ^testing.T) {
 	testing.expect_value(t, index_record(&ix, first).slot, u32(1))
 }
 
-// Waves of connections coming and going, with forced rehashes under new
-// keys and record pages emptied as they go, agree with a model at every
-// step: each connection has one to three keys whose records are chained
-// from its head, as a listener's are, and the compaction's hook re-links
-// the records it moves; each key finds exactly its connection, the records
-// in use are the model's keys, and freed record numbers are taken again
-// before a page is added, so the pages never pass what the peak needs.
 @(test)
 index_churn_agrees_with_a_model :: proc(t: ^testing.T) {
 	Churn_Conn :: struct {
@@ -681,7 +607,6 @@ index_churn_agrees_with_a_model :: proc(t: ^testing.T) {
 	next_slot := u32(1)
 
 	for wave in 0 ..< 3 {
-		// Up to some thousands of keys, then down to a few dozen.
 		for keys < 6000 {
 			conn := Churn_Conn { n = 1 + rand.int_max(3) }
 			slot := next_slot
@@ -759,11 +684,6 @@ index_churn_agrees_with_a_model :: proc(t: ^testing.T) {
 	testing.expectf(t, len(c.ix.pages) <= 2, "%d pages left for %d records", len(c.ix.pages), keys)
 }
 
-// Records made while the last page is being emptied may fill the pages
-// below: the emptying then gives up, and the last page takes records again,
-// the places already moved out of it among them. Before, the next move took
-// a record no page had and failed an assertion (record 0, with assertions
-// off), and the moved-out places were never taken again.
 @(test)
 index_compact_gives_up_when_the_lower_pages_fill :: proc(t: ^testing.T) {
 	ix: Listener_Index
@@ -780,14 +700,12 @@ index_compact_gives_up_when_the_lower_pages_fill :: proc(t: ^testing.T) {
 		append(ids, id)
 	}
 
-	// The first page full, a hundred on the second.
 	for len(ids) < INDEX_PAGE_RECORDS - 1 + 100 {
 		make_one(&ix, &key, &ids)
 	}
 
 	testing.expect_value(t, len(ix.pages), 2)
 
-	// Twenty kept on the first page: 120 in use, under a quarter of 512.
 	for id in ids[20:INDEX_PAGE_RECORDS - 1] {
 		index_record_free(&ix, id)
 	}
@@ -795,18 +713,15 @@ index_compact_gives_up_when_the_lower_pages_fill :: proc(t: ^testing.T) {
 	index_compact_unchained(&ix)
 	testing.expect(t, ix.evacuating != 0, "the last page is being emptied")
 
-	// A wave of records fills the first page.
 	for ix.with_free != 0 {
 		make_one(&ix, &key, &ids)
 	}
 
-	// The page's own free places and the ones moved out of it.
 	moved := INDEX_PAGE_RECORDS - 100 + INDEX_COMPACT_STEP
 	index_compact_unchained(&ix)
 	testing.expect_value(t, ix.evacuating, 0)
 	testing.expect_value(t, ix.pages[1].free_count, moved)
 
-	// Every free place of the last page is taken before a page is added.
 	for _ in 0 ..< moved {
 		make_one(&ix, &key, &ids)
 	}
@@ -814,9 +729,6 @@ index_compact_gives_up_when_the_lower_pages_fill :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(ix.pages), 2)
 }
 
-// A freed record's number is taken again before a page is added: records
-// freed on the first page are what the next records get, and the pages stay
-// as many.
 @(test)
 index_reuses_freed_records_before_adding_a_page :: proc(t: ^testing.T) {
 	ix: Listener_Index
@@ -842,8 +754,6 @@ index_reuses_freed_records_before_adding_a_page :: proc(t: ^testing.T) {
 		freed[id] = true
 	}
 
-	// The second page's free places and the fifty freed ones, before any
-	// page more.
 	room := pages * INDEX_PAGE_RECORDS - 1 - ix.live
 	reused := 0
 

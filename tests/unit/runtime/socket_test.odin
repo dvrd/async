@@ -9,9 +9,7 @@ import "core:time"
 @(test)
 connect_keeps_waiter_layout_and_handle_storage_bounded :: proc(t: ^testing.T) {
 	when size_of(rawptr) == 8 {
-		// One cache line, with the cutoff of the recorded expiry.
 		testing.expect_value(t, size_of(Waiter), 64)
-		// 40 before a Socket named the worker whose reactor holds it.
 		testing.expect_value(t, size_of(Connecting_Socket), 48)
 	}
 }
@@ -19,7 +17,6 @@ connect_keeps_waiter_layout_and_handle_storage_bounded :: proc(t: ^testing.T) {
 @(test)
 stream_union_retains_directions_and_accounts_earliest_wake_once :: proc(t: ^testing.T) {
 	task: Task
-	// The deadline index requires real slot-relative addresses.
 	storage := [1]Waiter{{task = &task}}
 	r := Reactor {
 		slots = storage[:],
@@ -43,7 +40,6 @@ stream_union_retains_directions_and_accounts_earliest_wake_once :: proc(t: ^test
 	e = stream_wait_locked(&r, p, {.Read}, 100)
 	testing.expect_value(t, e, .Deadline_Exceeded)
 	testing.expect_value(t, p.expired, bit_set[Direction]{.Write})
-	// A later deadline drops the recorded expiry and waits again.
 	e = stream_wait_locked(&r, p, {.Write}, 200)
 	testing.expect_value(t, e, .Pending)
 	testing.expect_value(t, p.expired, bit_set[Direction]{})
@@ -51,8 +47,6 @@ stream_union_retains_directions_and_accounts_earliest_wake_once :: proc(t: ^test
 	testing.expect_value(t, r.deadline_waiters, 0)
 }
 
-// Slot_Fixture places one Stream slot in an initialized runtime by hand, with
-// no descriptor behind it (-1), so the handle checks run without the network.
 Slot_Fixture :: struct {
 	r:        Runtime,
 	task:     Task,
@@ -84,8 +78,6 @@ slot_fixture_destroy :: proc(f: ^Slot_Fixture) {
 	assert(destroy(&f.r) == nil)
 }
 
-// A handle that never had a runtime is closed for every operation; a wait
-// that names no direction is refused before the handle is looked at.
 @(test)
 handles_without_a_runtime_report_closed :: proc(t: ^testing.T) {
 	zero: Socket
@@ -112,8 +104,6 @@ handles_without_a_runtime_report_closed :: proc(t: ^testing.T) {
 	testing.expect_value(t, close(Datagram_Socket{}), .Handle_Closed)
 }
 
-// The token names a slot by index and generation, and the handle carries the
-// runtime's epoch: each part must match the live slot.
 @(test)
 lookup_rejects_another_epoch_an_unknown_index_and_a_stale_generation :: proc(t: ^testing.T) {
 	f: Slot_Fixture
@@ -137,18 +127,14 @@ lookup_rejects_another_epoch_an_unknown_index_and_a_stale_generation :: proc(t: 
 	other._token = (u64(8) << 32) | 2
 	_, _, error = lookup_socket_locked(other)
 	testing.expect_value(t, error, .Handle_Closed)
-	// Slot 0 has no task: a handle to it is closed whatever its generation.
 	other._token = (u64(7) << 32) | 1
 	_, _, error = lookup_socket_locked(other)
 	testing.expect_value(t, error, .Handle_Closed)
-	// A runtime that was never initialized owns no slot.
 	idle: Runtime
 	_, _, error = lookup_socket_locked({_runtime = &idle, _token = f.live._token})
 	testing.expect_value(t, error, .Handle_Closed)
 }
 
-// Only the slot's own task uses it, as the kind it was opened for; a cancelled
-// task is refused unless it waits for its teardown.
 @(test)
 owned_socket_checks_kind_owner_and_cancellation :: proc(t: ^testing.T) {
 	f: Slot_Fixture
@@ -190,10 +176,6 @@ deadline_valid_accepts_only_unset_or_this_runtimes_clock :: proc(t: ^testing.T) 
 	testing.expect(t, deadline_valid(&r, deadline_after(&r, time.Second)))
 }
 
-// A passed deadline or a recorded expiry times an operation out before the
-// descriptor is used, consuming the expiry of that direction only; nothing to
-// move returns at once. The slot's descriptor is -1, so any system call would
-// fail with EBADF instead.
 @(test)
 operations_time_out_or_return_before_touching_the_descriptor :: proc(t: ^testing.T) {
 	f: Slot_Fixture
@@ -215,8 +197,6 @@ operations_time_out_or_return_before_touching_the_descriptor :: proc(t: ^testing
 	n, error = write(f.live, buffer[:], passed)
 	testing.expect(t, n == 0 && error == .Deadline_Exceeded)
 	testing.expect_value(t, f.slot.expired, Directions{})
-	// A cleared or later deadline wins over a recorded expiry, as in Go: the
-	// expiry is dropped and the descriptor is reached (-1 is EBADF).
 	f.slot.expired = {.Write}
 	f.slot.expired_at = reactor_now(&f.r.reactors[0])
 	parts := [2][]u8{{}, buffer[:]}
@@ -238,14 +218,10 @@ operations_time_out_or_return_before_touching_the_descriptor :: proc(t: ^testing
 	testing.expect(t, n == 0 && error == nil)
 	_, error = accept(f.live)
 	testing.expect_value(t, error, .Bad_Socket)
-	// With a live check passed, the descriptor is reached: -1 is EBADF.
 	n, error = write(f.live, buffer[:])
 	testing.expect(t, n == 0 && error == Platform_Error.EBADF)
 }
 
-// accept and send_udp take a deadline as read does: a passed one times out
-// before the descriptor is used and consumes the recorded expiry of that
-// direction. The descriptor is -1, so a system call would fail with EBADF.
 @(test)
 accept_and_send_udp_time_out_on_a_passed_deadline :: proc(t: ^testing.T) {
 	f: Slot_Fixture
@@ -279,9 +255,6 @@ accept_and_send_udp_time_out_on_a_passed_deadline :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.slot.expired, Directions{.Read})
 }
 
-// wait_stream arms every named direction with one cutoff, reports a ready
-// direction at once and consumes an expiry, which times it out only under a
-// deadline no later than the one that fired; wait_datagram needs a datagram.
 @(test)
 wait_stream_arms_reports_readiness_and_consumes_expiry :: proc(t: ^testing.T) {
 	f: Slot_Fixture
@@ -295,9 +268,6 @@ wait_stream_arms_reports_readiness_and_consumes_expiry :: proc(t: ^testing.T) {
 	f.slot.expired = {.Read, .Write}
 	testing.expect_value(t, wait_stream(f.live, true, false, {epoch = f.r.epoch, at = 1}), .Deadline_Exceeded)
 	testing.expect_value(t, f.slot.expired, Directions{.Write})
-	// Without a deadline the recorded expiry is dropped and the wait arms. A
-	// write wait asks the kernel for its event as well, which this slot
-	// without a descriptor cannot have: write_wait_* in the integration suite.
 	f.slot.expired = {.Read}
 	testing.expect_value(t, wait_stream(f.live, true, false), .Pending)
 	testing.expect_value(t, f.slot.expired, Directions{})
@@ -312,8 +282,6 @@ wait_stream_arms_reports_readiness_and_consumes_expiry :: proc(t: ^testing.T) {
 	testing.expect_value(t, wait_datagram({_socket = f.live}, true, false), .Bad_Socket)
 }
 
-// listen checks its runtime and backlog before it opens anything, and
-// admission refuses an owner that cannot take a socket now.
 @(test)
 listen_and_admission_refuse_before_opening_a_descriptor :: proc(t: ^testing.T) {
 	task: Task
@@ -351,24 +319,17 @@ listen_and_admission_refuse_before_opening_a_descriptor :: proc(t: ^testing.T) {
 	intrinsics.atomic_store(&owner.cancel_requested, true)
 	testing.expect_value(t, socket_admission_locked(&r, &r.reactors[0], &owner), .Host_Cancelled)
 	intrinsics.atomic_store(&owner.cancel_requested, false)
-	// Room in the runtime's io capacity, whether the worker has a free slot
-	// or grows one: adopt takes its socket from that total (io_take).
 	free_count := r.reactors[0].free_count
 	r.reactors[0].free_count = 0
 	testing.expect_value(t, socket_admission_locked(&r, &r.reactors[0], &owner), nil)
 	r.io_used = r.io_capacity
 	testing.expect_value(t, socket_admission_locked(&r, &r.reactors[0], &owner), .Capacity)
-	// A free slot of the worker's own does not help once other workers hold
-	// the whole total.
 	r.reactors[0].free_count = free_count
 	testing.expect(t, free_count > 0)
 	testing.expect_value(t, socket_admission_locked(&r, &r.reactors[0], &owner), .Capacity)
 	r.io_used = 0
 }
 
-// A direction whose last operation found the socket empty, with no event of
-// it since, waits without a system call: the slot's descriptor is -1, so one
-// would fail with EBADF. The other direction and an empty read still go on.
 @(test)
 a_drained_direction_waits_without_touching_the_descriptor :: proc(t: ^testing.T) {
 	f: Slot_Fixture
@@ -392,10 +353,6 @@ a_drained_direction_waits_without_touching_the_descriptor :: proc(t: ^testing.T)
 	testing.expect_value(t, f.slot.drained, Directions{.Read})
 }
 
-// operation_wait spends the readiness recorded before its operation began,
-// which saw the socket empty after it, and drains the direction; an event
-// that came while the operation ran ends the wait at once for a retry. The
-// public wait_socket keeps its hint: readiness ends it, nothing is drained.
 @(test)
 operation_wait_spends_readiness_recorded_before_the_operation :: proc(t: ^testing.T) {
 	f: Slot_Fixture
@@ -410,7 +367,6 @@ operation_wait_spends_readiness_recorded_before_the_operation :: proc(t: ^testin
 	testing.expect_value(t, f.slot.ready, Directions{})
 	testing.expect_value(t, f.slot.drained, Directions{.Read})
 	testing.expect_value(t, f.slot.waiting, Directions{.Read})
-	// An event while the operation ran: published, it clears probing.
 	testing.expect(t, reactor_publish_locked(&f.r.reactors[0], f.slot, {directions = {.Read}}))
 	testing.expect_value(t, f.slot.waiting, Directions{})
 	testing.expect_value(t, f.slot.drained, Directions{})
@@ -424,13 +380,10 @@ operation_wait_spends_readiness_recorded_before_the_operation :: proc(t: ^testin
 	testing.expect_value(t, f.slot.drained, Directions{})
 	testing.expect_value(t, wait_socket(f.live, .Read, {}), .Pending)
 	testing.expect_value(t, f.slot.drained, Directions{})
-	// An event of the other direction leaves a waiting read alone.
 	testing.expect(t, !reactor_publish_locked(&f.r.reactors[0], f.slot, {directions = {.Write}}))
 	testing.expect_value(t, f.slot.waiting, Directions{.Read})
 }
 
-// A short read drains the direction like EAGAIN, unless an event reported
-// the read side ended: its end is still to be read, and its edge came.
 @(test)
 a_short_read_drains_until_the_peer_ended_its_side :: proc(t: ^testing.T) {
 	f: Slot_Fixture
@@ -443,14 +396,11 @@ a_short_read_drains_until_the_peer_ended_its_side :: proc(t: ^testing.T) {
 		_current_task = previous
 	}
 
-	// The short read notes the slot on its task; the task's next locked
-	// socket call drains it.
 	f.slot.ready = {.Read}
 	f.slot.probing = {.Read}
 	read_emptied(f.live)
 	testing.expect_value(t, f.task.read_emptied, u32(2))
 	testing.expect_value(t, f.slot.drained, Directions{})
-	// A call on another worker's socket leaves the note for the task's own.
 	other_worker := Worker{number = f.task.affinity_worker + 1}
 	elsewhere := Reactor{worker = &other_worker}
 	settle_read_locked(&elsewhere)
@@ -459,14 +409,12 @@ a_short_read_drains_until_the_peer_ended_its_side :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.task.read_emptied, u32(0))
 	testing.expect_value(t, f.slot.drained, Directions{.Read})
 	testing.expect_value(t, f.slot.ready, Directions{})
-	// An event of the read side between the read and the call keeps it ready.
 	f.slot.probing = {.Read}
 	read_emptied(f.live)
 	testing.expect(t, !reactor_publish_locked(rx, f.slot, {directions = {.Read}}))
 	settle_read_locked(rx)
 	testing.expect_value(t, f.slot.drained, Directions{})
 	testing.expect_value(t, f.slot.ready, Directions{.Read})
-	// Once the peer ended its side the end is still to be read.
 	testing.expect(t, !reactor_publish_locked(rx, f.slot, {directions = {.Read}, closed = true}))
 	testing.expect(t, f.slot.closed)
 	f.slot.probing = {.Read}
@@ -474,7 +422,6 @@ a_short_read_drains_until_the_peer_ended_its_side :: proc(t: ^testing.T) {
 	settle_read_locked(rx)
 	testing.expect_value(t, f.slot.drained, Directions{})
 	testing.expect_value(t, f.slot.ready, Directions{.Read})
-	// A note of a slot that no longer belongs to the task is dropped.
 	f.slot.closed = false
 	other: Task
 	f.slot.task = &other

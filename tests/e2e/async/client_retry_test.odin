@@ -1,11 +1,5 @@
 package async_e2e
 
-// The unified client sends a request once more when the server cannot have
-// processed it (client_retry): an idempotent request on a reused HTTP/1.1
-// connection that the server closed before answering (RFC 9112 section
-// 9.3.1), and a request HTTP/2 refused (RFC 9113 section 8.7). Raw peers on a
-// thread play the server.
-
 import "core:fmt"
 import "core:net"
 import "core:strings"
@@ -15,9 +9,6 @@ import "core:thread"
 import "core:time"
 import async "shared:async"
 
-// An HTTP/1.1 server that answers each request "ok" with keep-alive, except
-// request drop_at of its first connection (counted from one), which it reads
-// and then closes the connection on without an answer.
 UR_H1_Peer :: struct {
 	listener:    net.TCP_Socket,
 	worker:      ^thread.Thread,
@@ -66,8 +57,6 @@ ur_h1_serve :: proc(p: ^UR_H1_Peer, conn: net.TCP_Socket, first: bool) {
 			have += n
 			continue
 		}
-		// The requests carry no body the peer answers; a POST's is dropped
-		// with its connection.
 		served += 1
 		sync.atomic_add(&p.requests, 1)
 		if first && served == p.drop_at {
@@ -85,7 +74,6 @@ ur_h1_serve :: proc(p: ^UR_H1_Peer, conn: net.TCP_Socket, first: bool) {
 
 ur_h1_stop :: proc(p: ^UR_H1_Peer, port: int) {
 	sync.atomic_store(&p.stop, true)
-	// Wakes the blocked accept.
 	if conn, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port}); error == nil {
 		net.close(conn)
 	}
@@ -94,9 +82,6 @@ ur_h1_stop :: proc(p: ^UR_H1_Peer, port: int) {
 	net.close(p.listener)
 }
 
-// One run of two requests on one HTTP/1.1 client: the first, a GET, is
-// answered; the second goes out on the same connection once the first is
-// done, and the peer drops the connection on request drop_at.
 ur_h1_run :: proc(t: ^testing.T, second: async.HTTP_Method, body: []u8, drop_at: int) -> (jobs: [2]UC_Job, connections, requests: int) {
 	r: async.Runtime
 	us_runtime(&r)
@@ -128,8 +113,6 @@ ur_h1_run :: proc(t: ^testing.T, second: async.HTTP_Method, body: []u8, drop_at:
 	return
 }
 
-// The server closes the reused connection as the second GET reaches it: the
-// client sends the GET once more on a new connection, which answers it.
 @(test)
 client_retries_an_idempotent_request_on_a_reused_connection :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -140,8 +123,6 @@ client_retries_an_idempotent_request_on_a_reused_connection :: proc(t: ^testing.
 	testing.expect_value(t, requests, 3)
 }
 
-// The same race for a POST with a body: not idempotent, so the failure is
-// the caller's and nothing is sent again.
 @(test)
 client_does_not_retry_a_post :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -152,9 +133,6 @@ client_does_not_retry_a_post :: proc(t: ^testing.T) {
 	testing.expect_value(t, requests, 2)
 }
 
-// A fresh connection closed before its first answer is not the keep-alive
-// race: the first GET fails and is not sent again. The second, begun after
-// it, goes out on a new connection as a request of its own.
 @(test)
 client_does_not_retry_on_a_fresh_connection :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -165,21 +143,12 @@ client_does_not_retry_on_a_fresh_connection :: proc(t: ^testing.T) {
 	testing.expect_value(t, requests, 2)
 }
 
-// An HTTP/2 server that refuses (REFUSED_STREAM) the first request it sees
-// and answers 200 to every other. It refuses the first only once that
-// request has ended (END_STREAM on its HEADERS or on a DATA frame), so a
-// body the client sent is on the wire, and counted as written by the client,
-// before the refusal reaches it: a refusal that overtook the body would be
-// retried, rightly, and a test of the body case would see two requests.
 UR_H2_Peer :: struct {
 	listener: net.TCP_Socket,
 	worker:   ^thread.Thread,
 	requests: int,
 	refused:  int,
-	// The status the server sends on the first request before it refuses it;
-	// zero refuses it without an answer.
 	answer_first: int,
-	// Every request is refused, not only the first.
 	refuse_all: bool,
 }
 
@@ -195,7 +164,6 @@ ur_h2_serve :: proc(p: ^UR_H2_Peer) {
 	have := 0
 	PREFACE :: 24
 	skipped := false
-	// The first request's stream, refused once it ends.
 	first: u32
 	for {
 		n, error := net.recv_tcp(conn, input[have:])
@@ -226,8 +194,6 @@ ur_h2_serve :: proc(p: ^UR_H2_Peer) {
 			case 1:
 				count := sync.atomic_add(&p.requests, 1) + 1
 				if count == 1 || p.refuse_all {
-					// Refused once the request ends: here, or on the DATA
-					// frame that ends it.
 					first = stream
 					if flags & 1 != 0 {
 						ur_h2_refuse(p, conn, stream)
@@ -246,7 +212,6 @@ ur_h2_serve :: proc(p: ^UR_H2_Peer) {
 	}
 }
 
-// REFUSED_STREAM (0x7): not processed.
 ur_h2_refuse :: proc(p: ^UR_H2_Peer, conn: net.TCP_Socket, stream: u32) {
 	code := [4]u8{0, 0, 0, 7}
 	if p.answer_first != 0 {
@@ -286,9 +251,6 @@ ur_h2_run :: proc(t: ^testing.T, method: async.HTTP_Method, body: []u8, answer_f
 	return job, sync.atomic_load(&peer.requests)
 }
 
-// HTTP/2 refuses the request with REFUSED_STREAM: not processed, so even a
-// POST whose caller has pushed no body yet (here, none) is sent once more,
-// and the second stream is answered.
 @(test)
 client_retries_a_refused_http2_request :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -297,10 +259,6 @@ client_retries_a_refused_http2_request :: proc(t: ^testing.T) {
 	testing.expect_value(t, requests, 2)
 }
 
-// A server that answers and then refuses did process the request: a response
-// head makes REFUSED_STREAM no proof that it did not (RFC 9113 section 8.7),
-// so even a request with no body is not sent again, and its caller sees the
-// reset.
 @(test)
 client_does_not_retry_a_request_refused_after_its_head :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -310,7 +268,6 @@ client_does_not_retry_a_request_refused_after_its_head :: proc(t: ^testing.T) {
 	testing.expect_value(t, requests, 1)
 }
 
-// The same with an interim head: a 103 is an answer too.
 @(test)
 client_does_not_retry_a_request_refused_after_an_interim_head :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -319,10 +276,6 @@ client_does_not_retry_a_request_refused_after_an_interim_head :: proc(t: ^testin
 	testing.expect_value(t, requests, 1)
 }
 
-// A request whose field section is over the client's header_fields cannot be
-// sent on any connection: it fails at once as the caller's request, as over
-// HTTP/1.1 and HTTP/3, and does not wait for a connection with room (with no
-// deadline, forever). No request reaches the server.
 @(test)
 client_fails_an_http2_request_with_too_many_fields_at_once :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -340,8 +293,6 @@ client_fails_an_http2_request_with_too_many_fields_at_once :: proc(t: ^testing.T
 	testing.expect_value(t, requests, 0)
 }
 
-// A refused request whose caller already pushed body octets cannot be pushed
-// again: the refusal is the caller's, not processed, and sent once.
 @(test)
 client_does_not_retry_a_refused_request_with_a_body :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -350,9 +301,6 @@ client_does_not_retry_a_refused_request_with_a_body :: proc(t: ^testing.T) {
 	testing.expect_value(t, requests, 1)
 }
 
-// An HTTP/2 server whose first connection takes two streams, answers the
-// first, then sends GOAWAY naming it as the last processed and closes: the
-// second was not processed. Later connections answer every stream 200.
 UR_H2_Goaway_Peer :: struct {
 	listener:    net.TCP_Socket,
 	worker:      ^thread.Thread,
@@ -418,11 +366,6 @@ ur_h2_goaway_serve :: proc(p: ^UR_H2_Goaway_Peer, conn: net.TCP_Socket, first: b
 	}
 }
 
-// RFC 9113 section 8.7: a request on a stream above the GOAWAY's last stream
-// identifier was not processed and is safe to send again. Two POSTs without
-// a body share the first connection; the server answers the lower stream and
-// leaves the other past its GOAWAY. The client sends that one once more on a
-// new connection, and both succeed; the answered one is not sent again.
 @(test)
 client_retries_a_request_left_past_a_goaway :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -475,10 +418,6 @@ client_retries_a_request_left_past_a_goaway :: proc(t: ^testing.T) {
 	testing.expect_value(t, sync.atomic_load(&peer.requests), 3)
 }
 
-// client_exchange_peer_code and client_exchange_not_processed over HTTP/2: a
-// server that refuses the request again after the client's one retry leaves
-// the second REFUSED_STREAM (code 7) as the failure, and the request was not
-// processed.
 @(test)
 client_reports_a_refused_http2_request_as_not_processed :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -489,8 +428,6 @@ client_reports_a_refused_http2_request_as_not_processed :: proc(t: ^testing.T) {
 	testing.expect_value(t, requests, 2)
 }
 
-// A refusal after the response head says its code, and no longer promises
-// that the request was not processed.
 @(test)
 client_reports_the_peer_code_of_a_reset_after_the_head :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -500,7 +437,6 @@ client_reports_the_peer_code_of_a_reset_after_the_head :: proc(t: ^testing.T) {
 	testing.expect(t, !job.not_processed, "an answered request was processed")
 }
 
-// An exchange the server answered has no peer code and was processed.
 @(test)
 client_reports_no_peer_code_for_an_answered_request :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)

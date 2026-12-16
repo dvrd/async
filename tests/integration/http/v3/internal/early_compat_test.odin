@@ -1,11 +1,5 @@
 package http3
 
-// A server that accepts 0-RTT may change what RFC 9000 section 7.4.1 and RFC
-// 9114 section 7.2.4.2 leave free, but must not lower a remembered transport
-// limit or SETTINGS value. The client edits the profile its cached session
-// remembers; the server's own ticket context is untouched, so it accepts
-// 0-RTT and only the client's comparison sees the change.
-
 import "core:sync"
 import "core:testing"
 import "core:time"
@@ -18,8 +12,6 @@ Early_Compat_Close :: struct {
 	closed:      bool,
 }
 
-// Records the first CONNECTION_CLOSE a server connection took from its client
-// that is not a graceful one (NO_ERROR, H3_NO_ERROR).
 early_compat_hook :: proc(f: ^E2E) {
 	seen := cast(^Early_Compat_Close)f.hook_data
 
@@ -56,12 +48,7 @@ Early_Compat_Case :: struct {
 @(test)
 h3_client_early_compatibility_follows_the_rfcs :: proc(t: ^testing.T) {
 	cases := []Early_Compat_Case {
-		// max_idle_timeout: free to change.
 		{target = "/fix/300", word = 1, raise = 1000, error = .None},
-		// The check runs when the server's SETTINGS arrive, which may come
-		// after a quick response: the request of a failing case is answered
-		// only after the exchange's hang guard, so only the check ends it.
-		// SETTINGS_QPACK_MAX_TABLE_CAPACITY lowered: H3_SETTINGS_ERROR.
 		{
 			target = "/wait/120000",
 			word = 11,
@@ -70,7 +57,6 @@ h3_client_early_compatibility_follows_the_rfcs :: proc(t: ^testing.T) {
 			code = u64(Error_Code.H3_Settings_Error),
 			application = true,
 		},
-		// initial_max_data lowered: PROTOCOL_VIOLATION.
 		{target = "/wait/120000", word = 3, raise = 1, error = .Protocol, code = 0x0a, application = false},
 	}
 
@@ -152,7 +138,6 @@ h3_client_early_compatibility_follows_the_rfcs :: proc(t: ^testing.T) {
 			continue
 		}
 
-		// The server reads the close well before any idle timeout.
 		for deadline := time.tick_now(); time.tick_since(deadline) < 2 * time.Second; {
 			sync.lock(&f.lock)
 			closed := seen.closed

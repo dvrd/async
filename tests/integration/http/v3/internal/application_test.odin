@@ -397,7 +397,6 @@ h3_dynamic_qpack_loss_reorder :: proc(t: ^testing.T) {
 	application_loopback(t, true, true)
 }
 
-// A request is borrowed for one exchange: afterwards a pooled client points at none of it.
 h3_pool_holds_no_request :: proc(pool: ^Pool) -> bool {
 	for slot in pool.slots {
 		c := slot.client

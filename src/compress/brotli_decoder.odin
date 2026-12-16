@@ -1,21 +1,9 @@
 package async_compress
 
-/*
-	Bounded incremental Brotli (RFC 7932) decoder with the same contract as
-	`core:compress/gzip` and `core:compress/zlib`: caller-partitioned input and
-	output, an explicit work budget per step, byte limits and terminal errors.
-
-	The decoder pulls an input byte only when the bits of the item being parsed
-	are not yet available, so it never consumes a byte beyond the end of the
-	stream. Bytes after the stream are `Trailing_Data`.
-*/
-
 import "core:math/bits"
 
-// Smallest history a valid stream can declare: WBITS 10 keeps (1 << 10) - 16 bytes.
 BROTLI_DECODER_WINDOW_MIN :: 1008
 
-// History a stream with the largest regular WBITS (24) needs.
 BROTLI_DECODER_WINDOW_MAX :: 1 << 24 - 16
 
 Brotli_Decoder_Phase :: enum u8 {
@@ -95,10 +83,6 @@ Code_Target :: enum u8 {
 	Heap,
 }
 
-// The decoder borrows `window` for its whole life and owns `tables`, which
-// grows to at most `max_table_bytes` (prefix codes of one meta-block) from the
-// allocator given to brotli_decoder_init. It retains no input or output slice. Call
-// brotli_decoder_destroy to release the tables.
 Brotli_Decoder :: struct {
 	window:                    []u8,
 	tables:                    [dynamic]Brotli_Entry,
@@ -115,14 +99,12 @@ Brotli_Decoder :: struct {
 	window_at:                 int,
 	window_max:                int,
 
-	// Meta-block.
 	last:                      bool,
 	nibbles:                   int,
 	length:                    int,
 	mb_remaining:              int,
 	skip_remaining:            int,
 
-	// Variable-length integers and block counts.
 	var_next:                  Brotli_Decoder_Phase,
 	var_width:                 u8,
 	var_value:                 int,
@@ -144,7 +126,6 @@ Brotli_Decoder :: struct {
 	distance_base:             int,
 	index:                     int,
 
-	// Context maps.
 	map_distance:              bool,
 	map_trees:                 int,
 	map_length:                int,
@@ -154,11 +135,9 @@ Brotli_Decoder :: struct {
 	map_after:                 Brotli_Decoder_Phase,
 	imtf:                      [256]u8,
 
-	// Tree sequence of a meta-block.
 	tree_kind:                 int,
 	tree_index:                int,
 
-	// Prefix code under construction.
 	code_target:               Code_Target,
 	code_offset:               int,
 	code_size:                 int,
@@ -182,7 +161,6 @@ Brotli_Decoder :: struct {
 	meta:                      [1 << ROOT_BITS]Brotli_Entry,
 	scratch:                   [SMALL_TABLE_SIZE]Brotli_Entry,
 
-	// Commands.
 	cmd_symbol:                int,
 	insert_length:             int,
 	copy_length:               int,
@@ -198,15 +176,6 @@ Brotli_Decoder :: struct {
 	word_at:                   int,
 }
 
-// Fails with Invalid_Config when `window` is shorter than BROTLI_DECODER_WINDOW_MIN.
-// A stream whose window, (1 << WBITS) - 16 bytes of history, is longer than
-// len(window) ends with Invalid_Config in brotli_decoder_step. Reinitializing keeps the table
-// storage (and its allocator) of an initialized decoder.
-//
-// A meta-block whose prefix codes need more than `max_table_bytes` of tables
-// ends with Memory_Limit; a table allocation that fails ends with
-// Allocation_Failed. Zero is BROTLI_DEFAULT_MAX_TABLE_BYTES; a negative value
-// is Invalid_Config.
 brotli_decoder_init :: proc(
 	d: ^Brotli_Decoder,
 	window: []u8,
@@ -285,8 +254,6 @@ take_bits :: proc(d: ^Brotli_Decoder, input: []u8, r: ^Decode_Result, width: u8)
 	return value, true
 }
 
-// A code is decoded from the bits already held; one more byte is pulled only
-// when the entry found with zero-extended bits is longer than what is held.
 take_symbol :: proc(
 	d: ^Brotli_Decoder,
 	input: []u8,
@@ -316,7 +283,6 @@ take_symbol :: proc(
 	}
 }
 
-// Decoded bytes of the stream, oldest first, fall out of the ring at `len(window)`.
 window_push :: proc(d: ^Brotli_Decoder, value: u8) {
 	d.window[d.window_at] = value
 	d.window_at += 1
@@ -343,8 +309,6 @@ emit :: proc(d: ^Brotli_Decoder, output: []u8, r: ^Decode_Result, value: u8) {
 	window_push(d, value)
 }
 
-// Bytes that may be emitted now; 0 with r.err set at the decoded limit, or
-// with Need_Output when only the destination is full.
 output_room :: proc(d: ^Brotli_Decoder, output: []u8, r: ^Decode_Result) -> int {
 	if d.decoded_bytes == d.max_decoded_bytes {
 		r.err = .Decoded_Limit
@@ -426,7 +390,6 @@ build_simple :: proc(d: ^Brotli_Decoder) -> bool {
 	return build_table(table, lengths)
 }
 
-// Length and width of the code-length code symbol that starts `peek`.
 meta_code :: proc(peek: u64) -> (length, width: u8) {
 	switch {
 	case peek & 3 == 0:
@@ -444,7 +407,6 @@ meta_code :: proc(peek: u64) -> (length, width: u8) {
 	return 5, 4
 }
 
-// Starts a switch of block type of `category`; one block type never switches.
 start_switch :: proc(d: ^Brotli_Decoder, category: int, after: Brotli_Decoder_Phase) {
 	state := &d.blocks[category]
 
@@ -476,7 +438,6 @@ dictionary_offset :: proc(length: int) -> int {
 	return offset
 }
 
-// Applies distance code `code`; true when extra bits must still be read.
 apply_distance_code :: proc(d: ^Brotli_Decoder, code: int) -> bool {
 	d.push = true
 
@@ -507,7 +468,6 @@ apply_distance_code :: proc(d: ^Brotli_Decoder, code: int) -> bool {
 	return false
 }
 
-// Static dictionary reference: prepares the transformed word. False if invalid.
 begin_dictionary :: proc(d: ^Brotli_Decoder, reach: int) -> bool {
 	if d.copy_length < DICTIONARY_WORD_MIN || d.copy_length > DICTIONARY_WORD_MAX {
 		return false
@@ -545,14 +505,6 @@ finish_stream :: proc(d: ^Brotli_Decoder, input: []u8, final_input: bool, r: ^De
 	}
 }
 
-// final_input declares the end of the complete encoded entity, not of this
-// call's slice: keep it true when resubmitting the unconsumed suffix after
-// Need_Output or a spent work budget. Once declared it cannot be withdrawn.
-// Done needs final_input and an input without bytes after the stream; bytes
-// after it (or non-zero padding in its last byte) fail with Trailing_Data or
-// Malformed. A stream whose window does not fit fails with Invalid_Config.
-// Errors are sticky until brotli_decoder_init; invalid arguments and overlapping
-// buffers change nothing. Bytes produced before Done are provisional.
 brotli_decoder_step :: proc(
 	d: ^Brotli_Decoder,
 	input, output: []u8,

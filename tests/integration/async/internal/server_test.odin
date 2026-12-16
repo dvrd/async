@@ -11,9 +11,6 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 
-// The send buffer getsockopt reports. Linux doubles SO_SNDBUF and may clamp
-// it (net.core.wmem_max), so the cap is compared with a socket that asked for
-// the same size, never with the number itself.
 server_send_buffer_of :: proc(socket: net.TCP_Socket) -> (int, bool) {
 	value: i32
 	when ODIN_OS == .Linux {
@@ -33,9 +30,6 @@ server_send_buffer_of :: proc(socket: net.TCP_Socket) -> (int, bool) {
 	return int(value), true
 }
 
-// One accepted socket and the client end that dialed it, both open. The
-// caller hands the accepted socket to server_admit_closed, which closes the
-// client.
 server_accepted :: proc(t: ^testing.T) -> (accepted, client: net.TCP_Socket, ok: bool) {
 	listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
 	if !testing.expectf(t, listen_error == nil, "listen: %v", listen_error) {
@@ -61,14 +55,6 @@ server_accepted :: proc(t: ^testing.T) -> (accepted, client: net.TCP_Socket, ok:
 	return accepted, client, true
 }
 
-// Hands the accepted socket to server_admit and reports whether admit closed
-// it. The answer comes from the client end, which reads the end of the stream
-// once the accepted socket is closed. The accepted socket's descriptor number
-// is never probed after admit: once admit closes it, a test running on another
-// thread may get the same number for a socket of its own, and probing or
-// closing that number would read or close the other test's socket. Only when
-// the client sees no end is the descriptor still this test's, and it is
-// closed here.
 server_admit_closed :: proc(s: ^Server, accepted, client: net.TCP_Socket) -> bool {
 	defer net.close(client)
 	server_admit(s, accepted)
@@ -88,8 +74,6 @@ server_admit_closed :: proc(s: ^Server, accepted, client: net.TCP_Socket) -> boo
 	return false
 }
 
-// server_admit's connection allocation fails here, so a test can see whether
-// admit got as far as allocating one. A memory refusal returns before that.
 Server_Admit_Probe :: struct {
 	allocs: int,
 }
@@ -118,8 +102,6 @@ server_admit_probe :: proc(
 	return nil, .Mode_Not_Implemented
 }
 
-// An accepted socket asks for SERVER_SEND_BUFFER. The kernel may double or
-// clamp that, which a second socket that asks for the same size shows.
 @(test)
 server_caps_an_accepted_sockets_send_buffer :: proc(t: ^testing.T) {
 	listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
@@ -158,10 +140,6 @@ server_caps_an_accepted_sockets_send_buffer :: proc(t: ^testing.T) {
 	}
 }
 
-// The handshake cap holds a TLS connection at admit once max_handshakes are
-// in progress: the socket is left open for the caller and the accept task is
-// marked held. A reserved slot is given back when the connection is not
-// started. Cleartext does not take a slot.
 @(test)
 server_holds_a_handshake_past_the_cap :: proc(t: ^testing.T) {
 	s := new(Server)
@@ -178,7 +156,6 @@ server_holds_a_handshake_past_the_cap :: proc(t: ^testing.T) {
 	testing.expect(t, server_admit(s, past), "a handshake past the cap is held")
 	testing.expect(t, s._held, "the accept task is held")
 	testing.expect_value(t, s._handshakes, 1)
-	// The held socket is still open: its client reads no end.
 	_ = net.set_option(past_client, .Receive_Timeout, 100 * time.Millisecond)
 	buffer: [1]u8
 	read, read_error := net.recv_tcp(past_client, buffer[:])
@@ -193,8 +170,6 @@ server_holds_a_handshake_past_the_cap :: proc(t: ^testing.T) {
 	if !ok {
 		return
 	}
-	// No signal: the connection is refused after the slot is reserved, and the
-	// reserve is given back.
 	testing.expect(t, server_admit_closed(s, taken, taken_client), "a handshake that was not started was closed")
 	testing.expect_value(t, s._handshakes, 0)
 
@@ -209,10 +184,6 @@ server_holds_a_handshake_past_the_cap :: proc(t: ^testing.T) {
 	testing.expect_value(t, s._handshakes, 1)
 }
 
-// max_connections closes the accepted socket at once when the server holds
-// that many connections: before a connection is allocated and before a
-// handshake slot is taken. One connection fewer and the socket gets as far as
-// the allocation, which the probe refuses here.
 @(test)
 server_closes_a_socket_past_max_connections :: proc(t: ^testing.T) {
 	s := new(Server)
@@ -236,8 +207,6 @@ server_closes_a_socket_past_max_connections :: proc(t: ^testing.T) {
 	testing.expect_value(t, probe.allocs, 0)
 	testing.expect_value(t, s._handshakes, 0)
 
-	// The held connection ends: the next socket is admitted up to its
-	// allocation, and its handshake slot is given back when that fails.
 	clear(&s._connections)
 	freed, freed_client: net.TCP_Socket
 	freed, freed_client, ok = server_accepted(t)
@@ -249,10 +218,6 @@ server_closes_a_socket_past_max_connections :: proc(t: ^testing.T) {
 	testing.expect_value(t, s._handshakes, 0)
 }
 
-// A flood of connections does not keep the accept task on its worker: one
-// server_accept takes SERVER_ACCEPT_BATCH sockets and yields, and the next
-// takes the rest and waits for more. The probe allocator refuses each
-// connection, so every admitted socket counts one allocation and is closed.
 @(test)
 server_accepts_a_bounded_batch_per_resume :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -288,7 +253,6 @@ server_accepts_a_bounded_batch_per_resume :: proc(t: ^testing.T) {
 		on_done = proc(data: rawptr) {sync.sema_post(&(cast(^Probe)data).done)},
 	}
 	assert(register(&p.r, &p.task) == nil)
-	// The backlog holds every dial: Linux queues one past it, then drops.
 	listener, error := listen(&p.r, &p.task, {net.IP4_Loopback, 0}, backlog = 2 * QUEUED)
 	if !testing.expect_value(t, error, nil) {
 		return
@@ -311,8 +275,6 @@ server_accepts_a_bounded_batch_per_resume :: proc(t: ^testing.T) {
 		c = socket
 		dialed += 1
 	}
-	// Every dialed connection must be in the listen queue before the first
-	// server_accept: a dial can return before the listener has queued it.
 	native := p.r.reactors[listener._worker].slots[int(u32(listener._token)) - 1].socket
 	queued := 0
 	for start := time.tick_now(); time.tick_since(start) < 10 * time.Second; {
@@ -334,11 +296,6 @@ server_accepts_a_bounded_batch_per_resume :: proc(t: ^testing.T) {
 	testing.expect_value(t, p.after_again, QUEUED)
 }
 
-// After an accept failed for want of a resource (EMFILE, ENFILE, ENOBUFS:
-// .Backoff, server_accept_action's unit test) server_accept arms s._retry.
-// While it holds, the task sleeps instead of calling accept again, though the
-// listener stays readable with a client queued: no busy loop. Once it passes,
-// the queued client is accepted, and the listener stays open throughout.
 @(test)
 server_accept_backs_off_without_accepting_then_resumes :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -371,7 +328,6 @@ server_accept_backs_off_without_accepting_then_resumes :: proc(t: ^testing.T) {
 				p.started = time.tick_now()
 				p.s._retry = deadline_after(&p.r, SERVER_ACCEPT_RETRY)
 				p.first = server_accept(&p.s)
-				// Nothing was accepted while the pause holds.
 				p.waited = p.probe.allocs
 				return p.first
 			}
@@ -409,20 +365,11 @@ server_accept_backs_off_without_accepting_then_resumes :: proc(t: ^testing.T) {
 	testing.expect_value(t, p.probe.allocs, 1)
 	testing.expectf(t, p.accepted >= SERVER_ACCEPT_RETRY - 5 * time.Millisecond, "accepted after %v, within the pause", p.accepted)
 	testing.expectf(t, p.accepted < SERVER_ACCEPT_RETRY + 2 * time.Second, "accepted after %v", p.accepted)
-	// A sleeping task is resumed by its timer, not spun by the readable
-	// listener.
 	testing.expectf(t, p.resumes <= 4, "%d resumes during the pause", p.resumes)
 	testing.expect(t, p.listening, "the pause was cleared")
 	testing.expect(t, p.s._failure == nil, "the backoff closed the listener")
 }
 
-// A held accept task is woken by the first handshake slot given back, not by
-// its SERVER_ACCEPT_RETRY timer: it resumes before that timer could fire. A
-// test thread slow enough to give the slot back after the timer leaves that
-// sample inconclusive and the hold is tried again; a release that did not
-// wake the task never resumes it early, so every sample would be. The
-// listener is real and its queue empty: a late release that leaves room
-// makes server_accept wait on the listener, and the task then holds again.
 @(test)
 server_wakes_a_held_accept_when_a_slot_is_given_back :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -522,11 +469,6 @@ server_wakes_a_held_accept_when_a_slot_is_given_back :: proc(t: ^testing.T) {
 	testing.expectf(t, p.early == 1, "no hold of %d was ended by its release before the timer", p.holds)
 }
 
-// A socket server_admit held (the cap filled after server_handshake_room
-// found room) stays parked while the cap is full: server_accept takes nothing
-// from the listen queue. Once a slot is free the parked socket is admitted
-// before the queued client. The probe refuses each connection's allocation,
-// so each admitted socket counts one allocation and is closed.
 @(test)
 server_admits_a_parked_socket_first_once_a_slot_is_free :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -540,8 +482,6 @@ server_admits_a_parked_socket_first_once_a_slot_is_free :: proc(t: ^testing.T) {
 		parked_first: bool,
 		after_again:  int,
 		parked_again: bool,
-		// At each connection allocation, whether the parked socket was the one
-		// being admitted.
 		order:        [4]bool,
 		done:         sync.Sema,
 	}
@@ -638,10 +578,6 @@ server_admits_a_parked_socket_first_once_a_slot_is_free :: proc(t: ^testing.T) {
 	testing.expect(t, p.order[0] && !p.order[1], "the parked socket was admitted before the queued client")
 }
 
-// memory_limit zero does not shed and does not refuse. At 95% an idle
-// connection is shed and a connection serving a request is not, and the
-// accept still proceeds. At 98% the socket is closed before a connection is
-// allocated and no handshake slot is taken.
 @(test)
 server_memory_limit_sheds_idle_and_stops_accepts :: proc(t: ^testing.T) {
 	s := new(Server)
@@ -665,8 +601,6 @@ server_memory_limit_sheds_idle_and_stops_accepts :: proc(t: ^testing.T) {
 	defer delete(s._connections)
 	append(&s._connections, idle)
 	append(&s._connections, busy)
-	// What each connection's task publishes when its resume returns: the
-	// shedding reads only that flag.
 	for conn in ([]^Server_Connection{idle, busy}) {
 		conn.protocol = .HTTP1
 		conn.serving = true
@@ -674,8 +608,6 @@ server_memory_limit_sheds_idle_and_stops_accepts :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, idle.idle && !busy.idle, "the idle connection published its idleness")
 
-	// Off: a huge gauge neither sheds nor refuses. The probe then refuses the
-	// allocation, which is how the socket gets closed with no runtime.
 	sync.atomic_store(&s._gauge.shards[0].bytes, i64(1 << 30))
 	s._config.memory_limit = 0
 	off, off_client, ok := server_accepted(t)
@@ -687,7 +619,6 @@ server_memory_limit_sheds_idle_and_stops_accepts :: proc(t: ^testing.T) {
 	testing.expect(t, !sync.atomic_load(&idle.h1._shutdown), "a zero limit shed an idle connection")
 	testing.expect(t, !sync.atomic_load(&busy.h1._shutdown), "a zero limit shed a connection serving a request")
 
-	// 95% of 10000 is 9500. Shed, and still try to serve the new socket.
 	probe.allocs = 0
 	s._config.memory_limit = 10_000
 	sync.atomic_store(&s._gauge.shards[0].bytes, i64(9500))
@@ -700,7 +631,6 @@ server_memory_limit_sheds_idle_and_stops_accepts :: proc(t: ^testing.T) {
 	testing.expect(t, sync.atomic_load(&idle.h1._shutdown), "an idle connection was shed at 95%")
 	testing.expect(t, !sync.atomic_load(&busy.h1._shutdown), "a connection serving a request was shed")
 
-	// 98% of 10000 is 9800. Close before allocating, and do not take a slot.
 	sync.atomic_store(&idle.h1._shutdown, false)
 	sync.atomic_store(&idle.h1._stopping, false)
 	probe.allocs = 0
@@ -718,8 +648,6 @@ server_memory_limit_sheds_idle_and_stops_accepts :: proc(t: ^testing.T) {
 	testing.expect(t, !sync.atomic_load(&busy.h1._shutdown), "a connection serving a request was shed at 98%")
 }
 
-// The HTTP/3 listener takes the TCP side's client certificates and session
-// tickets when its own are nil, and keeps its own when they are set.
 @(test)
 server_h3_takes_the_tls_client_auth_and_tickets :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -797,8 +725,6 @@ server_h3_takes_the_tls_client_auth_and_tickets :: proc(t: ^testing.T) {
 	}
 }
 
-// A cleartext HTTP/2 server whose connections are shed from a thread of
-// their own while they come and go.
 Server_Shed_Run :: struct {
 	r:       Runtime,
 	task:    Task,
@@ -812,7 +738,6 @@ Server_Shed_Run :: struct {
 	sheds:   int,
 }
 
-// An HTTP/2 client's preface and an empty SETTINGS frame.
 SERVER_SHED_PREFACE :: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00"
 
 server_shed_dial :: proc(port: int) -> (net.TCP_Socket, bool) {
@@ -830,13 +755,6 @@ server_shed_dial :: proc(port: int) -> (net.TCP_Socket, bool) {
 	return socket, true
 }
 
-// server_shed_idle runs on the accept task or the HTTP/3 listener's, while an
-// HTTP/2 connection may be retiring on its own task (h2_server_destroy frees
-// its requests). The shedding reads only the idleness each connection's task
-// published, so it never reads a facade that is being freed: an idle
-// connection still gets its GOAWAY, and connections that come and go while a
-// thread sheds in a loop retire cleanly (the address sanitizer job turns a read
-// of freed memory into a failure).
 @(test)
 server_sheds_idle_connections_while_they_retire :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -887,7 +805,6 @@ server_sheds_idle_connections_while_they_retire :: proc(t: ^testing.T) {
 		return
 	}
 
-	// An idle connection publishes its idleness and is shed with a GOAWAY.
 	socket, dialed := server_shed_dial(run.port)
 	if !testing.expect(t, dialed, "the client dialed") {
 		return
@@ -915,7 +832,6 @@ server_sheds_idle_connections_while_they_retire :: proc(t: ^testing.T) {
 			break
 		}
 		seen += n
-		// Walk the frames read so far for a GOAWAY (type 7).
 		at := 0
 		for at + 9 <= seen {
 			length := int(buffer[at]) << 16 | int(buffer[at + 1]) << 8 | int(buffer[at + 2])
@@ -929,7 +845,6 @@ server_sheds_idle_connections_while_they_retire :: proc(t: ^testing.T) {
 	net.close(socket)
 	testing.expect(t, goaway, "the shed connection sent a GOAWAY")
 
-	// Connections come and go while another thread sheds in a loop.
 	sync.atomic_store(&run.shedding, true)
 	shedder := thread.create_and_start_with_poly_data(run, proc(run: ^Server_Shed_Run) {
 		for sync.atomic_load(&run.shedding) {
@@ -943,7 +858,6 @@ server_sheds_idle_connections_while_they_retire :: proc(t: ^testing.T) {
 			continue
 		}
 		if i % 2 == 0 {
-			// Wait for the server's SETTINGS, so the connection is serving.
 			_, _ = net.recv_tcp(client, buffer[:])
 		}
 		net.close(client)
@@ -957,8 +871,6 @@ server_sheds_idle_connections_while_they_retire :: proc(t: ^testing.T) {
 	testing.expect(t, sync.sema_wait_with_timeout(&run.done, 20 * time.Second), "the server retired every connection")
 }
 
-// A unified TLS server over HTTP/1.1, HTTP/2 and HTTP/3 at one port, on its
-// accept task, for server_silent_handshakes_do_not_lock_out_clients.
 Server_Lockout_Run :: struct {
 	task:   Task,
 	s:      Server,
@@ -991,10 +903,6 @@ server_lockout_resume :: proc(data: rawptr) -> Resume_Result {
 	return server_resume(&run.s)
 }
 
-// Starts the server at a port free for TCP and UDP both, so one Client
-// reaches its TCP listener and its HTTP/3 listener at the same port. Tests
-// run in parallel, so another may take the port between the probe and the
-// bind: a bind failure tries another.
 server_lockout_start :: proc(t: ^testing.T, r: ^Runtime, config: Server_Config) -> ^Server_Lockout_Run {
 	for _ in 0 ..< 8 {
 		probe, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
@@ -1051,14 +959,12 @@ server_lockout_start :: proc(t: ^testing.T, r: ^Runtime, config: Server_Config) 
 	return nil
 }
 
-// The server's handshake slots in use, read under its mutex.
 server_lockout_handshakes :: proc(s: ^Server) -> int {
 	sync.lock(&s._mutex)
 	defer sync.unlock(&s._mutex)
 	return s._handshakes
 }
 
-// Waits until the server holds want handshake slots; false past the guard.
 server_lockout_await :: proc(s: ^Server, want: int, guard: time.Duration) -> bool {
 	began := time.tick_now()
 	for server_lockout_handshakes(s) != want {
@@ -1071,7 +977,6 @@ server_lockout_await :: proc(s: ^Server, want: int, guard: time.Duration) -> boo
 	return true
 }
 
-// One client task that sends GET /hello once and records the answer.
 Server_Lockout_Client :: struct {
 	r:        ^Runtime,
 	task:     Task,
@@ -1101,7 +1006,6 @@ server_lockout_client_resume :: proc(data: rawptr) -> Resume_Result {
 			return .Done
 		}
 		run.request = {method = .GET, url = fmt.bprintf(run.url[:], "https://synthetic.invalid:%d/hello", run.port)}
-		// Each attempt is bounded, so a refused one fails and the test tries again.
 		if error := client_exchange_begin(c, &run.x, &run.request, -1, {deadline = deadline_after(run.r, 3 * time.Second)}); error != nil {
 			run.error, run.stage = error, 3
 			_ = client_shutdown(c, {})
@@ -1145,8 +1049,6 @@ server_lockout_client_resume :: proc(data: rawptr) -> Resume_Result {
 	return client_resume(c)
 }
 
-// GET /hello with a fresh client of config until one answers 200 or the
-// guard passes. Returns the protocol of the answer.
 server_lockout_get :: proc(r: ^Runtime, port: int, config: Client_Config, guard: time.Duration) -> (protocol: Protocol, answered: bool) {
 	began := time.tick_now()
 	for time.tick_since(began) < guard {
@@ -1184,25 +1086,16 @@ server_lockout_get :: proc(r: ^Runtime, port: int, config: Client_Config, guard:
 	return
 }
 
-// Whether the server closed socket, without waiting for it: the socket is
-// non-blocking, so an open one reads Would_Block.
 server_lockout_closed :: proc(socket: net.TCP_Socket) -> bool {
 	buffer: [64]u8
 	n, error := net.recv_tcp(socket, buffer[:])
 	return error == nil && n == 0 || error != nil && error != .Would_Block && error != .Timeout && error != .Interrupted
 }
 
-// TCP sockets that send nothing hold every handshake slot at the default cap,
-// with a handshake timeout far past the test's guards. A newcomer at the full
-// cap takes the slot of the oldest one that has been silent for
-// SERVER_HANDSHAKE_EVICT_QUIET, so an HTTP/2 client and then an HTTP/3 client
-// are still served, and the server closed a silent socket.
 @(test)
 server_silent_handshakes_do_not_lock_out_clients :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
 	when ODIN_OS != .Windows {
-		// The silent sockets at both ends and the server's own pass macOS's
-		// default soft limit of 256.
 		limits: posix.rlimit
 		if !testing.expect(t, posix.getrlimit(.NOFILE, &limits) == .OK, "the descriptor limit was read") {
 			return
@@ -1291,8 +1184,6 @@ server_silent_handshakes_do_not_lock_out_clients :: proc(t: ^testing.T) {
 		testing.expect_value(t, h2, Protocol.HTTP2)
 	}
 
-	// The HTTP/2 client's handshake gave its slot back: fill the cap again,
-	// so the HTTP/3 client meets a full one too.
 	missing := SERVER_DEFAULT_HANDSHAKES - server_lockout_handshakes(&run.s)
 	for _ in 0 ..< missing {
 		socket, dial_error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, run.port})
@@ -1309,8 +1200,6 @@ server_silent_handshakes_do_not_lock_out_clients :: proc(t: ^testing.T) {
 		testing.expect_value(t, h3, Protocol.HTTP3)
 	}
 
-	// The server closes an evicted socket from the victim's task, so look
-	// until one is seen closed or a hang guard passes.
 	for socket in silent {
 		_ = net.set_blocking(socket, false)
 	}

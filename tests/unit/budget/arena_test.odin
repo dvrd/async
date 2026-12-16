@@ -72,7 +72,6 @@ an_arena_spills_into_more_blocks_and_gives_them_back_at_reset :: proc(t: ^testin
 		testing.expect_value(t, len(bytes), 500)
 	}
 	testing.expect_value(t, arena.stats.blocks, 10 / 1)
-	// One allocation larger than a block takes a large block of its own.
 	large, le := arena_alloc(&arena, 5000)
 	assert(le == nil)
 	testing.expect_value(t, len(large), 5000)
@@ -82,7 +81,6 @@ an_arena_spills_into_more_blocks_and_gives_them_back_at_reset :: proc(t: ^testin
 	testing.expect_value(t, arena.stats.blocks, 1)
 	testing.expect_value(t, arena.stats.large_blocks, 0)
 	testing.expect_value(t, block_pool_out(&f.pool), 1)
-	// Spilled blocks are spares now, still counted: the process holds them.
 	testing.expect_value(t, f.gauge, i64(10 * 1024))
 	arena_destroy(&arena)
 }
@@ -106,14 +104,12 @@ a_managed_arena_charges_its_scope_per_block_and_refuses_at_the_limit :: proc(t: 
 		}
 		held += 100
 		view := usage(root)
-		// Charged per whole block, when the block is taken.
 		testing.expect_value(t, view.used.bytes, arena.stats.held_bytes)
 		testing.expect_value(t, view.used.bytes, u64(arena.stats.blocks * 1024))
 	}
 	testing.expect_value(t, arena.stats.blocks, 3)
 	testing.expect_value(t, usage(root).rejected, u64(1))
 	testing.expect_value(t, arena.stats.last_rejection, Scope_Error.Limit_Exceeded)
-	// The arena's blocks are charged, so the gauge does not count them.
 	testing.expect_value(t, f.gauge, i64(0))
 	arena_reset(&arena)
 	testing.expect_value(t, usage(root).used.bytes, u64(1024))
@@ -133,7 +129,6 @@ an_arena_rewinds_to_a_mark :: proc(t: ^testing.T) {
 	kept[0] = 42
 	mark := arena_mark(&arena)
 	for _ in 0 ..< 5 do _, _ = arena_alloc(&arena, 800)
-	// The first 800 still fits the first block.
 	testing.expect_value(t, arena.stats.blocks, 5)
 	arena_rewind(&arena, mark)
 	testing.expect_value(t, arena.stats.blocks, 1)
@@ -157,7 +152,6 @@ the_arena_allocator_grows_the_last_allocation_in_place :: proc(t: ^testing.T) {
 	testing.expect(t, raw_data(list) == first)
 	for i in 0 ..< 64 do testing.expect_value(t, list[i], i)
 	delete(list)
-	// Freeing the last allocation gives its bytes back.
 	again, _ := make([]int, 4, alloc)
 	testing.expect(t, raw_data(again) == first)
 	features := mem.query_features(alloc)
@@ -205,13 +199,9 @@ arena_storage_is_never_admitted_where_it_could_outlive_the_arena :: proc(t: ^tes
 	alloc := arena_allocator(&arena)
 	charged, is_arena := arena_allocator_scope(alloc)
 	testing.expect(t, is_arena && same_scope(charged, request))
-	// allocate_pinned reports the scope's own refusal reason for an arena.
 	bytes, error := allocate_pinned(alloc, 100)
 	assert(error == nil)
 	testing.expect_value(t, len(bytes), 100)
-	// The proxy case: request's arena storage handed to an exchange charged
-	// to an ancestor (another request's response, say). The scope covers it,
-	// but the arena clears when its request ends, under that exchange.
 	_, _, covered, _ := admit_chunk(root, bytes, alloc, false, {})
 	testing.expect_value(t, covered, Admission_Error.Invalid)
 	_, _, own, _ := admit_chunk(request, bytes, alloc, false, {})
@@ -220,7 +210,6 @@ arena_storage_is_never_admitted_where_it_could_outlive_the_arena :: proc(t: ^tes
 	testing.expect_value(t, unmanaged, Admission_Error.Invalid)
 	_, _, released, _ := admit_chunk(root, bytes, {}, true, {allocator = alloc})
 	testing.expect_value(t, released, Admission_Error.Invalid)
-	// Nor is an arena an operation's allocator.
 	tree: Scope_Tree
 	_, refused := scope_tree_adopt_operation(&tree, root, alloc)
 	testing.expect_value(t, refused, Error(Allocator_Error.Invalid_Config))
@@ -251,8 +240,6 @@ the_sanitizer_sees_reset_arena_memory_as_freed :: proc(t: ^testing.T) {
 	again, _ := arena_alloc(&arena, 64)
 	testing.expect(t, raw_data(again) == raw_data(kept))
 	testing.expect(t, !sanitizer.address_is_poisoned(raw_data(again)))
-	// A block a clear gives back to the pool stays poisoned while it waits
-	// there, so a request string kept past its request fails.
 	arena_clear(&arena)
 	testing.expect(t, sanitizer.address_is_poisoned(raw_data(again)))
 	testing.expect_value(t, f.pool.spares, 1)
@@ -276,16 +263,12 @@ a_cleared_arena_holds_no_block_and_keeps_its_scope :: proc(t: ^testing.T) {
 		arena_clear(&arena)
 		testing.expect_value(t, arena.stats.blocks, 0)
 		testing.expect_value(t, usage(root).used.bytes, u64(0))
-		// The blocks wait in the pool, counted on its gauge.
 		testing.expect_value(t, block_pool_out(&f.pool), 0)
 		testing.expect_value(t, f.pool.spares, 1)
 	}
 	arena_destroy(&arena)
 }
 
-// limit_bytes caps the bytes the arena holds in blocks: a block that would
-// pass it is refused as a scope's limit is (.Limit_Exceeded, counted), and
-// the arena serves again once cleared. A negative cap is refused.
 @(test)
 an_arena_refuses_a_block_past_its_cap :: proc(t: ^testing.T) {
 	f: Arena_Fixture
@@ -303,7 +286,6 @@ an_arena_refuses_a_block_past_its_cap :: proc(t: ^testing.T) {
 	testing.expect_value(t, arena.stats.rejected, u64(1))
 	testing.expect_value(t, thread_rejections().count, before + 1)
 	testing.expect_value(t, arena.stats.held_bytes, u64(2 * 4096))
-	// A large block counts whole: 8 KiB does not fit beside nothing more.
 	arena_clear(&arena)
 	_, large := arena_alloc(&arena, 8000)
 	testing.expect_value(t, large, nil)
@@ -313,10 +295,6 @@ an_arena_refuses_a_block_past_its_cap :: proc(t: ^testing.T) {
 	arena_fixture_destroy(t, &f)
 }
 
-// Over a fixed pool, a block larger than the pool's takes one slot of its
-// large pool, and is .Exhausted when none is free or it does not fit one;
-// an empty pool is .Exhausted as well. Each is counted as a refusal. No
-// allocator is called and the gauge moves only for a scope's charge.
 @(test)
 an_arena_over_a_fixed_pool_takes_large_blocks_from_its_large_pool :: proc(t: ^testing.T) {
 	small_region := fixed_region(1, 4096)
@@ -336,7 +314,6 @@ an_arena_over_a_fixed_pool_takes_large_blocks_from_its_large_pool :: proc(t: ^te
 	testing.expect(t, raw_data(bytes) >= raw_data(large_region), "in the large slot")
 	testing.expect_value(t, arena.stats.large_blocks, 1)
 	testing.expect_value(t, arena.stats.held_bytes, u64(4096 + 3 * 4096))
-	// The large slot is taken, the small pool is empty.
 	before := thread_rejections().count
 	_, second_large := arena_alloc(&arena, 10_000)
 	testing.expect_value(t, second_large, Error(Allocator_Error.Exhausted))
@@ -347,7 +324,6 @@ an_arena_over_a_fixed_pool_takes_large_blocks_from_its_large_pool :: proc(t: ^te
 	arena_clear(&arena)
 	testing.expect_value(t, block_pool_out(&small), 0)
 	testing.expect_value(t, block_pool_out(&large), 0)
-	// Larger than a large slot.
 	_, too_large := arena_alloc(&arena, 5 * 4096)
 	testing.expect_value(t, too_large, Error(Allocator_Error.Exhausted))
 	small.large = nil
@@ -358,10 +334,6 @@ an_arena_over_a_fixed_pool_takes_large_blocks_from_its_large_pool :: proc(t: ^te
 	block_pool_destroy(&large)
 }
 
-// A block taken from the pool beforehand seeds an arena that holds none: it
-// is the arena's first block, charged as one it took (the cap, the scope),
-// and goes back to the pool with the arena's. A refused seed stays the
-// caller's.
 @(test)
 an_arena_is_seeded_with_a_block_taken_beforehand :: proc(t: ^testing.T) {
 	region := fixed_region(2, 4096)
@@ -381,7 +353,6 @@ an_arena_is_seeded_with_a_block_taken_beforehand :: proc(t: ^testing.T) {
 	testing.expect_value(t, block_pool_out(&pool), 0)
 	arena_destroy(&arena)
 
-	// A cap below a block refuses the seed: the caller gives it back.
 	capped: Arena
 	assert(arena_init(&capped, &pool, {}, 64) == .None)
 	other, _ := block_take(&pool)
@@ -392,11 +363,6 @@ an_arena_is_seeded_with_a_block_taken_beforehand :: proc(t: ^testing.T) {
 	block_pool_destroy(&pool)
 }
 
-// The guarded allocator is an arena allocator for every check (an exchange
-// refuses its storage as a chunk). Its guard refuses an allocation and
-// ignores a free when its check is false; free_all is refused always (the
-// arena holds its owner's storage too) and not advertised, and an arena destroyed since
-// refuses every allocation.
 @(test)
 arena_guarded_allocator_is_an_arena_allocator_behind_its_guard :: proc(t: ^testing.T) {
 	region, error := mem.alloc_bytes(4 * 4096, BLOCK_ALIGNMENT)

@@ -74,8 +74,6 @@ h3_server_tickets_reach_owned_quic_session_cache :: proc(t: ^testing.T) {
 		return
 	}
 
-	// The live client now consumes authenticated NST bytes into its owned cache.
-	// Core's separate protected-packet tests cover raw peek/consume/loss replay.
 	session := tls.session_cache_lookup(&pool.sessions, "synthetic.invalid", time.now())
 
 	if testing.expect(t, session != nil) {

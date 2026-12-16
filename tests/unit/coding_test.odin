@@ -40,7 +40,6 @@ coding_encode_smaller_returns_only_a_smaller_body :: proc(t: ^testing.T) {
 		}
 	}
 
-	// A few bytes never shrink.
 	for unencoded in ([]Coding{.Gzip, .Brotli}) {
 		bytes: []u8 = {0x9a}
 		encoded, error := coding_encode_smaller(unencoded, bytes, allocator)
@@ -97,9 +96,6 @@ coding_test_refusing_allocator :: proc(
 	return nil, .Out_Of_Memory
 }
 
-// The codec's scratch comes from the caller's allocator too, so a gauged or
-// budgeted allocator counts all of the encoding, and only the result is left
-// when the call returns.
 @(test)
 coding_encode_smaller_takes_its_scratch_from_the_allocator :: proc(t: ^testing.T) {
 	pattern := "abcdefgh"
@@ -143,9 +139,6 @@ body_encoder_init_checks_its_config :: proc(t: ^testing.T) {
 	}
 }
 
-// A Coding_Limit admits max_encoders at once: past it body_encoder_init is
-// .Capacity and coding_encode_smaller encodes nothing; a destroyed encoder
-// gives its place back. A negative maximum is refused.
 @(test)
 coding_limit_refuses_encoders_past_its_maximum :: proc(t: ^testing.T) {
 	pattern := "abcdefgh"
@@ -180,7 +173,6 @@ coding_limit_refuses_encoders_past_its_maximum :: proc(t: ^testing.T) {
 	body_encoder_destroy(&third)
 	testing.expect_value(t, coding_limit_active(&limit), 0)
 
-	// Zero is the default maximum.
 	unset: Coding_Limit
 	encoders: [CODING_DEFAULT_MAX_ENCODERS + 1]Body_Encoder
 	for &e in encoders[:CODING_DEFAULT_MAX_ENCODERS] {
@@ -202,11 +194,6 @@ coding_limit_refuses_encoders_past_its_maximum :: proc(t: ^testing.T) {
 	testing.expect_value(t, coding_limit_active(&negative), 0)
 }
 
-// One-shot Brotli at the best level took 119 MiB for 1 MiB of input. The best
-// level now stops at CODING_BROTLI_BEST_MAX_INPUT, so no call at its defaults
-// takes more than CODING_MAX_CALL_BYTES, on incompressible input, its worst
-// case, as on text: at the largest input, at the best level's largest and
-// just past it.
 @(test)
 coding_encode_smaller_stays_within_the_call_cap :: proc(t: ^testing.T) {
 	noise := make([]u8, CODING_ONE_SHOT_MAX_INPUT, runtime.heap_allocator())
@@ -251,9 +238,6 @@ coding_encode_smaller_stays_within_the_call_cap :: proc(t: ^testing.T) {
 	}
 }
 
-// A Brotli Body_Decoder counts against a Coding_Limit as an encoder does:
-// its window and tables are the heaviest codec state. Gzip and identity
-// decoders hold about 46 KiB and are not counted.
 @(test)
 coding_limit_counts_brotli_decoders :: proc(t: ^testing.T) {
 	limit := Coding_Limit {
@@ -277,12 +261,6 @@ coding_limit_counts_brotli_decoders :: proc(t: ^testing.T) {
 	testing.expect_value(t, coding_limit_active(&limit), 0)
 }
 
-// A counted Brotli decoder takes at most CODING_MAX_CALL_BYTES, so a
-// limit's max_encoders x CODING_MAX_CALL_BYTES bounds what its codecs hold
-// whatever their settings: a stream declaring 24 bits under the largest
-// brotli_window, or 22 bits with max_table_bytes past the rest, fails its
-// first step with .Memory_Limit before anything is allocated for it. An
-// uncounted decoder takes both.
 @(test)
 coding_limit_holds_a_counted_decoder_to_the_call_cap :: proc(t: ^testing.T) {
 	allocator := runtime.heap_allocator()
@@ -317,9 +295,6 @@ coding_limit_holds_a_counted_decoder_to_the_call_cap :: proc(t: ^testing.T) {
 	testing.expect_value(t, coding_limit_active(&limit), 0)
 }
 
-// A lease keeps a limit busy, its owner's cue to wait, without taking a place:
-// a borrower between codecs holds no place, and the limit's places stay free
-// for codecs. A nil limit takes no lease.
 @(test)
 coding_limit_lease_keeps_it_busy_without_a_place :: proc(t: ^testing.T) {
 	limit := Coding_Limit {
@@ -338,9 +313,6 @@ coding_limit_lease_keeps_it_busy_without_a_place :: proc(t: ^testing.T) {
 	coding_limit_drop(nil)
 }
 
-// A codec created with a nil limit counts against coding_server_limit, which
-// the server sets to its own limit while it runs a handler: a handler that
-// passes no limit is capped all the same. Without it a nil limit is no cap.
 @(test)
 coding_nil_limit_is_the_server_limit :: proc(t: ^testing.T) {
 	text: [4096]u8
@@ -375,7 +347,6 @@ coding_nil_limit_is_the_server_limit :: proc(t: ^testing.T) {
 	body_decoder_destroy(&decoder)
 }
 
-// An allocator that answers an allocation with no memory and no error.
 coding_test_nil_allocator :: proc(
 	_: rawptr,
 	_: mem.Allocator_Mode,
@@ -390,8 +361,6 @@ coding_test_nil_allocator :: proc(
 	return nil, nil
 }
 
-// An allocation that gives no memory fails the init with .Out_Of_Memory, even
-// when the allocator named no error, and leaves the coder zero.
 @(test)
 body_coder_init_reports_an_allocation_without_memory :: proc(t: ^testing.T) {
 	allocator := mem.Allocator{coding_test_nil_allocator, nil}
@@ -404,8 +373,6 @@ body_coder_init_reports_an_allocation_without_memory :: proc(t: ^testing.T) {
 	}
 }
 
-// A second init of a live encoder or decoder is refused and keeps its state,
-// which would otherwise leak; destroy makes it initializable again.
 @(test)
 body_codec_init_refuses_live_state :: proc(t: ^testing.T) {
 	for coding in ([]Coding{.Gzip, .Brotli}) {
@@ -432,7 +399,6 @@ body_codec_init_refuses_live_state :: proc(t: ^testing.T) {
 	}
 }
 
-// An encoder whose output passes max_output fails and takes no more input.
 @(test)
 body_encoder_fails_past_max_output :: proc(t: ^testing.T) {
 	noise: [64 * 1024]u8
@@ -457,7 +423,6 @@ body_encoder_fails_past_max_output :: proc(t: ^testing.T) {
 			}
 			_ = body_encoder_pull(&e, sink[:])
 		}
-		// Passing max_output is a bound reached (docs/errors.md, row 7).
 		testing.expectf(t, body_encoder_failure(&e) == .Capacity, "%v: %v", coding, body_encoder_failure(&e))
 		testing.expect(t, !body_encoder_finished(&e))
 		testing.expect_value(t, body_encoder_write(&e, noise[:16]), 0)
@@ -487,7 +452,6 @@ body_decoder_init_checks_its_config :: proc(t: ^testing.T) {
 	}
 }
 
-// Identity copies through the smaller of the two limits and names it.
 @(test)
 body_decoder_identity_copies_within_its_limits :: proc(t: ^testing.T) {
 	input := [8]u8{1, 2, 3, 4, 5, 6, 7, 8}
@@ -516,8 +480,6 @@ body_decoder_identity_copies_within_its_limits :: proc(t: ^testing.T) {
 	body_decoder_destroy(&d)
 }
 
-// A negative limit is refused and leaves the decoder untouched; the gzip
-// level's zero is the named default.
 @(test)
 body_decoder_refuses_negative_limits :: proc(t: ^testing.T) {
 	d: Body_Decoder
@@ -527,7 +489,6 @@ body_decoder_refuses_negative_limits :: proc(t: ^testing.T) {
 	testing.expect_value(t, CODING_DEFAULT_GZIP_LEVEL, 6)
 }
 
-// Decodes all of input in one final step into a fresh buffer.
 coding_decode_all :: proc(d: ^Body_Decoder, input: []u8, allocator: mem.Allocator) -> ([]u8, Coding_Decode_Result) {
 	output := make([]u8, 1 << 16, allocator)
 	consumed, produced := 0, 0
@@ -543,10 +504,6 @@ coding_decode_all :: proc(d: ^Body_Decoder, input: []u8, allocator: mem.Allocato
 	return output[:produced], result
 }
 
-// A gzip body of several members decodes to their concatenation (RFC 1952
-// section 2.2, section 1.4: a compliant decompressor accepts any conforming
-// file); past BODY_DECODER_GZIP_MEMBERS it fails .Member_Limit, the limits
-// count all members, and a byte that starts no member is .Trailing_Data.
 @(test)
 body_decoder_gzip_takes_several_members :: proc(t: ^testing.T) {
 	allocator := runtime.heap_allocator()
@@ -570,14 +527,12 @@ body_decoder_gzip_takes_several_members :: proc(t: ^testing.T) {
 	delete(output, allocator)
 	body_decoder_destroy(&d)
 
-	// The decoded limit counts both members.
 	testing.expect(t, body_decoder_init(&d, {coding = .Gzip, max_decoded_bytes = i64(len(FIRST) * 3 + 1)}) == nil)
 	output, result = coding_decode_all(&d, body[:], allocator)
 	testing.expect_value(t, result.err, Coding_Decode_Error.Decoded_Limit)
 	delete(output, allocator)
 	body_decoder_destroy(&d)
 
-	// A byte after the last member that starts no member.
 	append(&body, 0x00)
 	testing.expect(t, body_decoder_init(&d, {coding = .Gzip}) == nil)
 	output, result = coding_decode_all(&d, body[:], allocator)
@@ -585,7 +540,6 @@ body_decoder_gzip_takes_several_members :: proc(t: ^testing.T) {
 	delete(output, allocator)
 	body_decoder_destroy(&d)
 
-	// The member ceiling, with empty members.
 	empty := #load("../tests/testdata/compress/empty.gz")
 	many := make([dynamic]u8, allocator)
 	defer delete(many)
@@ -605,11 +559,6 @@ body_decoder_gzip_takes_several_members :: proc(t: ^testing.T) {
 	body_decoder_destroy(&d)
 }
 
-// A brotli meta-block may declare 256 trees of each kind (RFC 7932 sections
-// 7.3 and 9.2), and the reference encoder does on a few megabytes of mixed
-// input: the default table bound takes such a stream, and a host that lowers
-// max_table_bytes refuses it with .Memory_Limit before its tables are
-// allocated.
 @(test)
 body_decoder_brotli_takes_the_most_trees :: proc(t: ^testing.T) {
 	allocator := runtime.heap_allocator()
@@ -632,14 +581,6 @@ body_decoder_brotli_takes_the_most_trees :: proc(t: ^testing.T) {
 	body_decoder_destroy(&d)
 }
 
-// A brotli stream may declare any window up to WBITS 24 (RFC 7932 section
-// 9.1), and a compliant decoder takes it (section 1.4): the largest history
-// decodes the lgwin 24 vectors. The default history is the largest whose
-// decoder fits CODING_MAX_CALL_BYTES, 23 bits: it decodes the reference
-// encoder's 22-bit default and refuses 24 bits, which took 19,673,168 bytes
-// per decoder. The decoder allocates only what the stream declares, and a
-// stream declaring more than brotli_window fails with .Invalid_Config before
-// anything is allocated.
 @(test)
 body_decoder_brotli_takes_the_largest_window :: proc(t: ^testing.T) {
 	allocator := runtime.heap_allocator()
@@ -691,8 +632,6 @@ body_decoder_brotli_takes_the_largest_window :: proc(t: ^testing.T) {
 	delete(output, allocator)
 	body_decoder_destroy(&d)
 
-	// Without input the decoder waits, and an empty final body is the
-	// stream's own error.
 	testing.expect(t, body_decoder_init(&d, {coding = .Brotli}) == nil)
 	scratch: [16]u8
 	testing.expect_value(t, body_decoder_step(&d, nil, scratch[:], false).status, Coding_Decode_Status.Need_Input)

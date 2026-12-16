@@ -36,7 +36,6 @@ e2e_cancel_poll :: proc(data: rawptr) -> bool {
 
 	return c.fired
 }
-// A source slow enough for a deadline to land inside the upload.
 e2e_slow_upload_read :: proc(data: rawptr, dst: []u8) -> (int, bool) {
 	time.sleep(time.Millisecond)
 	return e2e_upload_read(data, dst)
@@ -46,8 +45,6 @@ E2E_After :: struct {
 	handshakes: int,
 	ok:         bool,
 }
-// The exchange after an abandoned one: it must be whole and carry nothing of
-// its predecessor.
 e2e_after_abandon :: proc(t: ^testing.T, f: ^E2E, pool: ^Pool, result: ^Client_Result, what: string) -> E2E_After {
 	started := time.now()
 	e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, result = result)
@@ -64,7 +61,6 @@ e2e_after_abandon :: proc(t: ^testing.T, f: ^E2E, pool: ^Pool, result: ^Client_R
 		}
 
 		ok &= testing.expectf(t, bad < 0, "after %s: body differs at %d", what, bad)
-		// Four of the handler's and the date every final response carries.
 		ok &= testing.expectf(t, result.header_count == 5, "after %s: %d headers, want 5", what, result.header_count)
 		ok &= testing.expectf(t, result.trailer_count == 0, "after %s: %d stale trailers", what, result.trailer_count)
 		ok &= testing.expectf(t, result.altsvc_len == 0, "after %s: stale alt-svc %q", what, string(result.altsvc[:result.altsvc_len]))
@@ -116,8 +112,6 @@ e2e_abandon_request :: proc(point: E2E_Cancel_Point, source: ^E2E_Upload, upload
 	return request
 }
 
-// Scenario 4a: the caller's cancel callback fires before the request is sent,
-// inside the upload, inside the response and while the handler is pending.
 @(test)
 e2e_cancelled_exchange_leaves_the_pool_serving :: proc(t: ^testing.T) {
 	f := new(E2E)
@@ -136,7 +130,6 @@ e2e_cancelled_exchange_leaves_the_pool_serving :: proc(t: ^testing.T) {
 
 	for round in 0 ..< 2 {
 		for point in E2E_Cancel_Point {
-			// round 0: the abandoned exchange opens the connection. round 1: the lane is warm.
 			if round == 1 {
 				e2e_after_abandon(t, f, pool, result, "warm-up")
 			}
@@ -193,10 +186,6 @@ e2e_cancelled_exchange_leaves_the_pool_serving :: proc(t: ^testing.T) {
 	testing.expectf(t, f.death_count == 0, "the server ended a connection: %v", f.deaths[:f.death_count])
 }
 
-// e2e_settle, then pumps until the server holds at most one connection: a
-// lane the client gave up closes, and the server lets it go when its thread
-// next reads, which a loaded host delays (E2E_EXCHANGE_WAIT as the hang
-// guard).
 e2e_cancel_settle :: proc(f: ^E2E, pool: ^Pool) -> E2E_Idle {
 	idle := e2e_settle(f, pool)
 	until := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
@@ -210,7 +199,6 @@ e2e_cancel_settle :: proc(f: ^E2E, pool: ^Pool) -> E2E_Idle {
 	return idle
 }
 
-// Scenario 4b: the deadline expires at the same four points.
 @(test)
 e2e_expired_deadline_leaves_the_pool_serving :: proc(t: ^testing.T) {
 	f := new(E2E)
@@ -256,16 +244,12 @@ e2e_expired_deadline_leaves_the_pool_serving :: proc(t: ^testing.T) {
 			testing.expectf(t, result.error == .Deadline, "deadline %v (round %d): %v %q status %d after %v", point, round, result.error, e2e_reason(result), result.status, took)
 			testing.expectf(t, took < budget + E2E_PROMPT, "deadline %v (round %d): returned after %v with a budget of %v", point, round, took, budget)
 
-			// Likewise the upload: the deadline can fall before its first read.
 			if point == .Mid_Upload && source.at == 0 {
 				fmt.eprintfln("deadline mid-upload round %d: the deadline fell before the upload began", round)
 			} else if point == .Mid_Upload {
 				testing.expectf(t, source.at < source.total, "deadline mid-upload: source at %d", source.at)
 			}
 
-			// The 300 ms deadline is meant to fall while the response is
-			// read; a loaded host can take longer than that to start it, and
-			// the deadline then falls before it (checked above all the same).
 			if point == .Mid_Response && sink_state.bytes == 0 {
 				fmt.eprintfln("deadline mid-response round %d: the deadline fell before the response began", round)
 			} else if point == .Mid_Response {
@@ -286,11 +270,6 @@ e2e_expired_deadline_leaves_the_pool_serving :: proc(t: ^testing.T) {
 		}
 	}
 
-	// A deadline that expires before a new lane's handshake finished gives
-	// the connection up with H3_REQUEST_CANCELLED (client_deadline_close): a
-	// loaded host can take longer than the 300 ms budget to set a lane up.
-	// That close is the client's, which the server records as "peer close
-	// 268"; any other end is the server's own.
 	server_ended := 0
 
 	for death in f.deaths[:f.death_count] {

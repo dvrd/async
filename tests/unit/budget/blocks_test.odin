@@ -27,7 +27,6 @@ a_pool_reuses_its_blocks_and_calls_the_allocator_once_per_new_block :: proc(t: ^
 	testing.expect_value(t, uintptr(a) % BLOCK_ALIGNMENT, uintptr(0))
 	testing.expect_value(t, gauge, i64(4096))
 	block_give(&pool, a)
-	// Kept as a spare: still on the gauge, and the next take reuses it.
 	testing.expect_value(t, gauge, i64(4096))
 	allocations := track.total_allocation_count
 	for _ in 0 ..< 1000 {
@@ -38,7 +37,6 @@ a_pool_reuses_its_blocks_and_calls_the_allocator_once_per_new_block :: proc(t: ^
 	}
 	testing.expect_value(t, track.total_allocation_count, allocations)
 	testing.expect_value(t, block_pool_out(&pool), 0)
-	// Past keep, a given block goes back to the backing and off the gauge.
 	blocks: [4][^]u8
 	for &block in blocks {
 		taken, error := block_take(&pool)
@@ -106,7 +104,6 @@ blocks_given_back_on_other_threads_return_to_the_owner :: proc(t: ^testing.T) {
 	testing.expect_value(t, block_pool_out(&pool), 0)
 	testing.expect_value(t, pool.spares, 0)
 	allocations := track.total_allocation_count
-	// The owner takes all 32 back from the returned stack, allocating none.
 	for &block in blocks {
 		taken, error := block_take(&pool)
 		assert(error == nil)
@@ -150,9 +147,6 @@ each_thread_has_its_own_block_identity :: proc(t: ^testing.T) {
 	testing.expect(t, other != 0 && other != mine)
 }
 
-// The owner counts its takes and its own gives plainly, and gives from
-// another thread apart, atomically: what is out is their difference,
-// whichever thread gave a block back.
 @(test)
 block_pool_out_counts_gives_from_any_thread :: proc(t: ^testing.T) {
 	pool: Block_Pool
@@ -181,17 +175,11 @@ block_pool_out_counts_gives_from_any_thread :: proc(t: ^testing.T) {
 	testing.expect_value(t, sync.atomic_load(&pool.stats.given_away), 1)
 	block_give(&pool, blocks[2])
 	testing.expect_value(t, block_pool_out(&pool), 0)
-	// A take drains what came back from away.
 	again, _ := block_take(&pool)
 	testing.expect_value(t, block_pool_out(&pool), 1)
 	block_give(&pool, again)
 }
 
-// A block given back is poisoned past the pool's link word, and a block
-// taken, a spare included, is addressable whole: a taker that writes its own
-// regions (HTTP/1.1's start buffers) into a spare an arena gave back writes
-// into memory it owns. Checked under the address sanitizer; a plain build
-// has no poison to see.
 @(test)
 block_pool_hands_out_addressable_blocks_and_poisons_given_ones :: proc(t: ^testing.T) {
 	pool: Block_Pool
@@ -199,7 +187,6 @@ block_pool_hands_out_addressable_blocks_and_poisons_given_ones :: proc(t: ^testi
 	defer block_pool_destroy(&pool)
 	first, error := block_take(&pool)
 	testing.expect_value(t, error, nil)
-	// What an arena does with its blocks: poisons what no allocation holds.
 	sanitizer.address_poison(first[64:256])
 	block_give(&pool, first)
 	when .Address in ODIN_SANITIZER_FLAGS {
@@ -214,13 +201,9 @@ block_pool_hands_out_addressable_blocks_and_poisons_given_ones :: proc(t: ^testi
 	block_give(&pool, again)
 }
 
-// Test builds check that a block is given back once: a second give of the
-// same block fails at once, before two takers can own it.
 @(test)
 block_pool_refuses_a_block_given_back_twice :: proc(t: ^testing.T) {
 	when !testing.INLINE {
-		// The assertion ends the test with the pool undestroyed: its block
-		// and its test-build map come from a buffer that leaks nothing.
 		buffer: [4096]u8
 		arena: mem.Arena
 		mem.arena_init(&arena, buffer[:])
@@ -233,7 +216,6 @@ block_pool_refuses_a_block_given_back_twice :: proc(t: ^testing.T) {
 	}
 }
 
-// Nor can a block the pool never handed out be given to it.
 @(test)
 block_pool_refuses_a_block_it_never_handed_out :: proc(t: ^testing.T) {
 	when !testing.INLINE {
@@ -245,8 +227,6 @@ block_pool_refuses_a_block_it_never_handed_out :: proc(t: ^testing.T) {
 	}
 }
 
-// Region storage for the fixed-pool tests: count slots of block_bytes, on
-// BLOCK_ALIGNMENT.
 fixed_region :: proc(count, block_bytes: int) -> []u8 {
 	region, error := mem.alloc_bytes(count * block_bytes, BLOCK_ALIGNMENT, rt.heap_allocator())
 	assert(error == nil)
@@ -254,14 +234,10 @@ fixed_region :: proc(count, block_bytes: int) -> []u8 {
 }
 
 fixed_region_free :: proc(region: []u8) {
-	// Free slots stay poisoned: the heap takes the storage back whole.
 	sanitizer.address_unpoison(region)
 	mem.free_bytes(region, rt.heap_allocator())
 }
 
-// A fixed pool hands out its region's slots, LIFO, and never calls an
-// allocator: an empty one is .Exhausted, counted, and a slot given back is
-// taken again first. Its gauge is untouched; destroy frees nothing.
 @(test)
 a_fixed_pool_hands_out_its_slots_and_is_exhausted_when_empty :: proc(t: ^testing.T) {
 	region := fixed_region(3, 4096)
@@ -299,8 +275,6 @@ a_fixed_pool_hands_out_its_slots_and_is_exhausted_when_empty :: proc(t: ^testing
 	testing.expect(t, pool.spare == nil && !pool.fixed, "zeroed")
 }
 
-// Every slot of a region is a whole, aligned block, and keep holds them all:
-// a region, block size or keep that does not fit is refused.
 @(test)
 a_fixed_pool_refuses_a_region_it_cannot_slot :: proc(t: ^testing.T) {
 	region := fixed_region(2, 4096)
@@ -311,20 +285,15 @@ a_fixed_pool_refuses_a_region_it_cannot_slot :: proc(t: ^testing.T) {
 	testing.expect_value(t, block_pool_init_fixed(&pool, region[1:4097], 4096, 1, nil), Allocator_Error.Invalid_Argument)
 	testing.expect_value(t, block_pool_init_fixed(&pool, region, 100, 2, nil), Allocator_Error.Invalid_Argument)
 	testing.expect_value(t, block_pool_init_fixed(&pool, region, 0, 2, nil), Allocator_Error.Invalid_Argument)
-	// keep below the slots, or past them with nowhere for the surplus.
 	testing.expect_value(t, block_pool_init_fixed(&pool, region, 4096, 1, nil), Allocator_Error.Invalid_Argument)
 	testing.expect_value(t, block_pool_init_fixed(&pool, region, 4096, 3, nil), Allocator_Error.Invalid_Argument)
 	overflow: Block_Overflow
 	testing.expect_value(t, block_overflow_init(&overflow, region, 2048), Allocator_Error.None)
-	// An overflow of another block size.
 	testing.expect_value(t, block_pool_init_fixed(&pool, region, 4096, 4, &overflow), Allocator_Error.Invalid_Argument)
 	testing.expect_value(t, block_overflow_init(nil, region, 4096), Allocator_Error.Invalid_Handle)
 	testing.expect_value(t, block_overflow_init(&overflow, region[:100], 64), Allocator_Error.Invalid_Argument)
 }
 
-// A shard whose own slots ran out takes a batch, half its keep, from its
-// overflow, and gives its spares past keep back to it in one batch, keeping
-// a batch: the overflow serves whichever shard needs it.
 @(test)
 a_fixed_pool_takes_and_gives_its_overflow_in_batches :: proc(t: ^testing.T) {
 	own := fixed_region(4, 64)
@@ -345,7 +314,6 @@ a_fixed_pool_takes_and_gives_its_overflow_in_batches :: proc(t: ^testing.T) {
 	testing.expect_value(t, pool.stats.stolen, 2)
 	testing.expect_value(t, overflow.spares, 8)
 	testing.expect_value(t, pool.spares, 1)
-	// The fourth give passes keep (4): three go back at once, two stay.
 	for block in taken[:4] do block_give(&pool, block)
 	testing.expect_value(t, pool.spares, 2)
 	testing.expect_value(t, overflow.spares, 11)
@@ -357,8 +325,6 @@ a_fixed_pool_takes_and_gives_its_overflow_in_batches :: proc(t: ^testing.T) {
 	testing.expect_value(t, block_pool_batch(1000), BLOCK_STEAL_BATCH)
 }
 
-// A fixed pool's free slots are poisoned but for their link, from the start
-// and after a give; a taken one is addressable whole.
 @(test)
 a_fixed_pool_poisons_its_free_slots :: proc(t: ^testing.T) {
 	when .Address in ODIN_SANITIZER_FLAGS {
@@ -376,8 +342,6 @@ a_fixed_pool_poisons_its_free_slots :: proc(t: ^testing.T) {
 	}
 }
 
-// What a waiter's wake does in these tests: record its order, and say
-// whether its taker could run.
 Wake_Log :: struct {
 	order: [16]int,
 	count: int,
@@ -401,8 +365,6 @@ logged_waiter :: proc(w: ^Logged_Waiter, log: ^Wake_Log, id: int) {
 	}
 }
 
-// Shards over one empty overflow, each caching nothing: their waiters see
-// every block come back.
 Empty_Shards :: struct {
 	overflow: Block_Overflow,
 	pools:    [3]Block_Pool,
@@ -414,12 +376,6 @@ empty_shards :: proc(e: ^Empty_Shards) {
 	for &pool in e.pools do assert(block_pool_init_fixed(&pool, nil, 64, 0, &e.overflow) == .None)
 }
 
-// Waiters queue by ticket. Each block that comes back wakes the least
-// ticket: put into the overflow, given home or given from another thread.
-// One woken that finds too few keeps its ticket, so its place, however
-// often; one that ended its wait queues behind the others. A wake whose
-// taker is gone passes the block to the next. A wait that finds the blocks
-// there already does not queue.
 @(test)
 a_fixed_pools_waiters_are_woken_in_ticket_order :: proc(t: ^testing.T) {
 	shared := fixed_region(2, 64)
@@ -444,24 +400,19 @@ a_fixed_pools_waiters_are_woken_in_ticket_order :: proc(t: ^testing.T) {
 	block_overflow_give(&e.overflow, link)
 	testing.expect_value(t, log.count, 1)
 	testing.expect_value(t, log.order[0], 1)
-	// Waiter 1 takes it and waits for another: still ahead of 2 and 3.
 	block, error := block_take(pool)
 	testing.expect_value(t, error, nil)
 	testing.expect(t, block_pool_wait(pool, &waiters[0].waiter, 1), "back in its place")
 	testing.expect(t, pool.waiter == &waiters[0].waiter, "first")
-	// Waiter 2 ends its wait, then waits anew: behind 3.
 	block_pool_wait_end(pool, &waiters[1].waiter)
 	testing.expect_value(t, waiters[1].waiter.ticket, u64(0))
 	testing.expect(t, block_pool_wait(pool, &waiters[1].waiter, 1), "queued anew")
 	testing.expect(t, waiters[1].waiter.ticket > waiters[2].waiter.ticket, "a later ticket")
-	// Given home: the pool's own first, waiter 1.
 	block_give(pool, block)
 	testing.expect_value(t, log.count, 2)
 	testing.expect_value(t, log.order[1], 1)
-	// The block is in the overflow again (keep 0): a wait finds it, queues not.
 	testing.expect(t, !block_pool_wait(pool, &waiters[3].waiter, 1), "blocks there")
 	testing.expect(t, !waiters[3].waiter.queued, "not queued")
-	// Given from another thread: waiter 3, then 2 by ticket.
 	taken, _ := block_take(pool)
 	Elsewhere :: struct {
 		pool:  ^Block_Pool,
@@ -475,8 +426,6 @@ a_fixed_pools_waiters_are_woken_in_ticket_order :: proc(t: ^testing.T) {
 	thread.destroy(giver)
 	testing.expect_value(t, log.count, 3)
 	testing.expect_value(t, log.order[2], 3)
-	// Waiter 2's taker is gone: the block passes to waiter 4. Waiter 1,
-	// whose wait ended and began again, queues behind.
 	waiters[1].gone = true
 	held, _ := block_take(pool)
 	block_pool_wait_end(pool, &waiters[0].waiter)
@@ -487,7 +436,6 @@ a_fixed_pools_waiters_are_woken_in_ticket_order :: proc(t: ^testing.T) {
 	testing.expect_value(t, log.order[3], 2)
 	testing.expect_value(t, log.order[4], 4)
 	testing.expect_value(t, pool.waiting, 1)
-	// Waiter 4 ends its wait without taking: its wake passes on to waiter 1.
 	block_pool_wait_end(pool, &waiters[3].waiter)
 	testing.expect_value(t, log.count, 6)
 	testing.expect_value(t, log.order[5], 1)
@@ -499,10 +447,6 @@ a_fixed_pools_waiters_are_woken_in_ticket_order :: proc(t: ^testing.T) {
 	for &p in e.pools do block_pool_destroy(&p)
 }
 
-// Blocks that come back go to the longest waiter: while a waiter holds a
-// ticket (queued, or woken and not yet ended), a taker without one, such as
-// the giver of those blocks taking again, does not have the turn; the woken
-// waiter does, and once it ended its wait, anyone does again.
 @(test)
 a_fixed_pools_taker_without_a_ticket_comes_after_the_waiters :: proc(t: ^testing.T) {
 	region := fixed_region(6, 64)
@@ -532,10 +476,6 @@ a_fixed_pools_taker_without_a_ticket_comes_after_the_waiters :: proc(t: ^testing
 	block_pool_destroy(&pool)
 }
 
-// An ordered wait (block_pool_wait's ordered) takes blocks it finds in
-// reach only in its turn: behind an earlier waiter it stays queued, leaves
-// them, and wakes that waiter for them; the waiter, once it took them and
-// ended its wait, passes the next wake on.
 @(test)
 an_ordered_wait_leaves_blocks_in_reach_to_the_waiter_ahead :: proc(t: ^testing.T) {
 	shared := fixed_region(1, 64)
@@ -549,7 +489,6 @@ an_ordered_wait_leaves_blocks_in_reach_to_the_waiter_ahead :: proc(t: ^testing.T
 	logged_waiter(&second, &log, 2)
 	testing.expect(t, block_pool_wait(&e.pools[0], &first.waiter, 1, ordered = true), "queued")
 	link, _ := block_slots_thread(shared, 64)
-	// Put in without a wake, as a give racing the second's queueing is.
 	e.overflow.spare, e.overflow.spares = link, 1
 	testing.expect(t, block_pool_wait(&e.pools[1], &second.waiter, 1, ordered = true), "left them")
 	testing.expect(t, second.waiter.queued, "still queued")
@@ -565,12 +504,6 @@ an_ordered_wait_leaves_blocks_in_reach_to_the_waiter_ahead :: proc(t: ^testing.T
 	for &p in e.pools do block_pool_destroy(&p)
 }
 
-// A waiter woken for blocks is never in neither list as seen without the
-// lock: it is on the woken list, and published, before its taker can run,
-// so while its wake runs a later waiter of another shard does not have the
-// turn. A gather for several blocks moves none unless the overflow holds
-// them all, so none is stranded in a shard the turn then leaves; and when
-// the turn is another shard's, what this one gathered is spilled back.
 @(test)
 a_woken_waiter_keeps_the_turn_from_its_wake_on :: proc(t: ^testing.T) {
 	shared := fixed_region(4, 64)
@@ -590,7 +523,6 @@ a_woken_waiter_keeps_the_turn_from_its_wake_on :: proc(t: ^testing.T) {
 	older.waiter.user = &older
 	older.waiter.wake = proc(user: rawptr) -> bool {
 		p := cast(^Probe)user
-		// The window: dequeued, its taker about to run.
 		p.barged = block_pool_turn(p.shard, p.later)
 		p.woken = true
 		return true
@@ -603,7 +535,6 @@ a_woken_waiter_keeps_the_turn_from_its_wake_on :: proc(t: ^testing.T) {
 	testing.expect(t, block_pool_wait(&e.pools[1], &older.waiter, 4, ordered = true), "older queued")
 	testing.expect(t, block_pool_wait(&e.pools[0], &later.waiter, 4, ordered = true), "later queued")
 
-	// Three of four in the overflow: a gather for four moves none.
 	link, count := block_slots_thread(shared, 64)
 	testing.expect_value(t, count, 4)
 	first := link
@@ -616,9 +547,6 @@ a_woken_waiter_keeps_the_turn_from_its_wake_on :: proc(t: ^testing.T) {
 	testing.expect_value(t, e.pools[0].spares, 0)
 	testing.expect_value(t, e.overflow.spares, 3)
 
-	// Gathered into the later waiter's shard anyway (a steal before the
-	// turn moved): its ordered look leaves them, spills them back, and
-	// wakes the overflow for the older.
 	testing.expect_value(t, block_pool_steal(&e.pools[0], 3), 3)
 	testing.expect(t, block_pool_wait(&e.pools[0], &later.waiter, 4, ordered = true), "not its turn")
 	testing.expect_value(t, e.pools[0].spares, 0)
@@ -636,8 +564,6 @@ a_woken_waiter_keeps_the_turn_from_its_wake_on :: proc(t: ^testing.T) {
 	for &p in e.pools do block_pool_destroy(&p)
 }
 
-// Across shards the least ticket goes first, whatever its shard: blocks
-// put into the overflow wake waiters in the order they began to wait.
 @(test)
 a_sharded_pools_waiters_are_woken_across_shards_in_ticket_order :: proc(t: ^testing.T) {
 	shared := fixed_region(3, 64)
@@ -647,7 +573,6 @@ a_sharded_pools_waiters_are_woken_across_shards_in_ticket_order :: proc(t: ^test
 	empty_shards(e)
 	log: Wake_Log
 	waiters: [3]Logged_Waiter
-	// Shard 2 waits first, then 0, then 1.
 	order := [3]int{2, 0, 1}
 	for shard, index in order {
 		logged_waiter(&waiters[index], &log, shard)
@@ -664,7 +589,6 @@ a_sharded_pools_waiters_are_woken_across_shards_in_ticket_order :: proc(t: ^test
 	testing.expect_value(t, log.order[0], 2)
 	testing.expect_value(t, log.order[1], 0)
 	testing.expect_value(t, log.order[2], 1)
-	// Each woken waiter takes what it needs and leaves the rest.
 	for &pool in e.pools {
 		testing.expect(t, block_pool_ready(&pool, 1), "a block each")
 		testing.expect_value(t, pool.spares, 1)
@@ -677,9 +601,6 @@ a_sharded_pools_waiters_are_woken_across_shards_in_ticket_order :: proc(t: ^test
 	for &pool in e.pools do block_pool_destroy(&pool)
 }
 
-// While a waiter of another shard queues, a shard short of blocks steals
-// only what it lacks, leaving the rest for that waiter; with none waiting
-// elsewhere it steals a batch.
 @(test)
 a_fixed_pool_steals_only_its_shortfall_while_others_wait :: proc(t: ^testing.T) {
 	shared := fixed_region(3, 64)
@@ -697,7 +618,6 @@ a_fixed_pool_steals_only_its_shortfall_while_others_wait :: proc(t: ^testing.T) 
 		logged_waiter(&w, &log, index)
 		testing.expect(t, block_pool_wait(&pools[1], &w.waiter, 1), "queued")
 	}
-	// Three blocks wake three of shard 1's five waiters; two still queue.
 	link, _ := block_slots_thread(shared, 64)
 	last := link.next.next
 	block_overflow_put(&overflow, link, last, 3)
@@ -715,11 +635,6 @@ a_fixed_pool_steals_only_its_shortfall_while_others_wait :: proc(t: ^testing.T) 
 	for &pool in pools do block_pool_destroy(&pool)
 }
 
-// Two workers' shards of one sharded pool. One that takes past its cache
-// steals the overflow empty; once it gives its blocks back, it caches at
-// most its keep and the rest goes back in batches, where the other worker
-// steals it: every block past the first worker's cache is within the
-// second's reach.
 @(test)
 a_sharded_pools_workers_lend_through_the_overflow :: proc(t: ^testing.T) {
 	COUNT :: 100
@@ -736,8 +651,6 @@ a_sharded_pools_workers_lend_through_the_overflow :: proc(t: ^testing.T) {
 		pool:  ^Block_Pool,
 		taken: [COUNT][^]u8,
 		count: int,
-		// Give every block back once taken, on the same thread (home), or
-		// only give what was taken before (from a thread not the owner).
 		give_after, give_only: bool,
 	}
 	run :: proc(worker: ^Worker) {
@@ -781,18 +694,6 @@ a_sharded_pools_workers_lend_through_the_overflow :: proc(t: ^testing.T) {
 	sharded_pool_destroy(&sharded)
 }
 
-// The race test. Owners take, from their own shard of one sharded pool, a
-// few blocks at a time; when short they wait (a semaphore their wake
-// posts), and some give up their wait early. They give half of what they
-// hold back home and hand the rest to giver threads, which give it from
-// another thread. Many rounds. A waiter that times out while its shard can
-// reach the blocks it needs (its returned stack, the overflow) would be a
-// lost wake. Each round starts with both ways to lose one, whatever the
-// timing (givers that keep up with the owners leave every shard stocked,
-// and no later step need wait): every block out and every owner queued
-// before its blocks are given back, then every block out and given back
-// between the owners' looks and their queueing. At the end every block is
-// accounted for: none out, none waiting, spares + overflow = the slots.
 @(test)
 a_sharded_pool_survives_owners_givers_and_waiters_racing :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -863,8 +764,6 @@ block_stress_round :: proc(t: ^testing.T, round: int) -> bool {
 		thread.destroy(runner)
 	}
 	testing.expectf(t, stress.lost == 0, "round %d: %d waiters were not woken for blocks in reach", round, stress.lost)
-	// Draining spills a shard's surplus into the overflow: drain all, then
-	// count.
 	for &pool in stress.pools {
 		testing.expectf(t, pool.waiting == 0, "round %d: a waiter left queued", round)
 		testing.expectf(t, block_pool_out(&pool) == 0, "round %d: blocks out", round)
@@ -879,7 +778,6 @@ block_stress_round :: proc(t: ^testing.T, round: int) -> bool {
 	return free_blocks == BLOCK_STRESS_SLOTS && stress.lost == 0
 }
 
-// A small deterministic generator per owner.
 block_stress_next :: proc(seed: ^u64) -> u64 {
 	seed^ = seed^ * 6364136223846793005 + 1442695040888963407
 	return seed^ >> 33
@@ -910,13 +808,6 @@ block_stress_owner :: proc(owner: ^Stress_Owner) {
 	sync.atomic_sub(&stress.owners, 1)
 }
 
-// Every owner takes every block its shard reaches, so that once all have,
-// every block is out and nothing is there to find. queue_first: each owner
-// queues, then hands all it took to the givers, whose gives must wake it.
-// Otherwise each hands them off and, once every block is given back,
-// queues: its look once queued must find its own, or it would sleep
-// through them. No owner goes on until every owner is done, so none gives
-// a block that hides another's lost wake.
 block_stress_start :: proc(owner: ^Stress_Owner, queue_first: bool) {
 	stress := owner.stress
 	taken: [BLOCK_STRESS_SLOTS][^]u8
@@ -947,7 +838,6 @@ block_stress_start :: proc(owner: ^Stress_Owner, queue_first: bool) {
 	sync.barrier_wait(&stress.start)
 }
 
-// Blocks to the givers, which give them back from their own thread.
 block_stress_hand_off :: proc(stress: ^Stress, pool: ^Block_Pool, blocks: [][^]u8) {
 	sync.atomic_add(&stress.pending, len(blocks))
 	sync.mutex_lock(&stress.mu)
@@ -955,14 +845,10 @@ block_stress_hand_off :: proc(stress: ^Stress, pool: ^Block_Pool, blocks: [][^]u
 	sync.mutex_unlock(&stress.mu)
 }
 
-// need blocks ready, waiting for them as a taker does; false when the owner
-// gave up its wait (on purpose, now and then, to leave a queue midway).
 block_stress_take :: proc(owner: ^Stress_Owner, need: int) -> bool {
 	stress := owner.stress
 	defer {
 		block_pool_wait_end(owner.pool, &owner.waiter)
-		// A wake that came after the blocks were found is spent: take it
-		// back so the next wait starts clean.
 		for sync.sema_wait_with_timeout(&owner.woken, 0) {}
 	}
 	for attempt := 0; ; attempt += 1 {
@@ -977,9 +863,6 @@ block_stress_take :: proc(owner: ^Stress_Owner, need: int) -> bool {
 	}
 }
 
-// Sleeps on a queued wait for need blocks. Not woken: a lost wake if the
-// blocks are within reach now and no wake comes for them within a while;
-// the waiter then leaves the queue, its ticket kept.
 block_stress_sleep :: proc(owner: ^Stress_Owner, need: int) {
 	stress := owner.stress
 	if sync.sema_wait_with_timeout(&owner.woken, 2 * time.Second) do return
@@ -989,8 +872,6 @@ block_stress_sleep :: proc(owner: ^Stress_Owner, need: int) {
 		sync.atomic_add(&stress.lost, 1)
 	}
 	_ = block_pool_unwait(owner.pool, &owner.waiter)
-	// A wake may have landed meanwhile; take it back so the next wait
-	// starts clean.
 	for sync.sema_wait_with_timeout(&owner.woken, 0) {}
 }
 
@@ -1019,14 +900,6 @@ block_stress_giver :: proc(stress: ^Stress) {
 	}
 }
 
-// The lost-wakeup race itself: a pool of one block, which a thread not the
-// owner gives back while the owner, just short of it, looks for it and
-// queues to wait. Each iteration places the give at one of the three points
-// of that path, in turn: before the owner's look, which finds the block;
-// between the look and the queueing, where the owner's look once queued
-// must find it, since the give saw no waiter to wake; and after the
-// queueing, where the give must wake the waiter. Every wait is bounded: a
-// block that is not found or a waiter not woken fails at once.
 @(test)
 a_fixed_pools_waiter_never_misses_a_block_given_meanwhile :: proc(t: ^testing.T) {
 	Race :: struct {
@@ -1060,7 +933,6 @@ a_fixed_pools_waiter_never_misses_a_block_given_meanwhile :: proc(t: ^testing.T)
 			sync.sema_post(&r.given)
 		}
 	})
-	// The giver gives the block from its thread; true once it has.
 	give :: proc(r: ^Race) -> bool {
 		sync.sema_post(&r.go_)
 		return sync.sema_wait_with_timeout(&r.given, BLOCK_RACE_TIMEOUT)
@@ -1107,13 +979,6 @@ a_fixed_pools_waiter_never_misses_a_block_given_meanwhile :: proc(t: ^testing.T)
 BLOCK_RACE_ITERATIONS :: 3000
 BLOCK_RACE_TIMEOUT :: time.Second
 
-// A waiter that ends its wait while a block put into the overflow wakes it:
-// the put dequeues it and wakes it, and its wait_end must see that, under
-// the same lock, and pass the wake to the next waiter. Two waiters share a
-// shard; a barrier releases the main thread's wait_end of the first and a
-// second thread's put of one block at once. Afterwards the second waiter is
-// either woken or the first's end came first and the put woke the second:
-// never left queued, unwoken, with the block in the overflow.
 @(test)
 a_waiter_ending_its_wait_as_it_is_woken_passes_the_wake_on :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -1160,8 +1025,6 @@ a_waiter_ending_its_wait_as_it_is_woken_passes_the_wake_on :: proc(t: ^testing.T
 		sync.barrier_wait(&r.finish)
 		stranded := r.waiters[1].queued && sync.atomic_load(&r.wakes[1]) == 0
 		if stranded && r.e.overflow.spares > 0 do lost += 1
-		// Back to empty: the second waiter's wait ends, the block leaves the
-		// overflow for the next round.
 		block_pool_wait_end(pool, &r.waiters[1])
 		sync.mutex_lock(&r.e.overflow.mu)
 		r.e.overflow.spare = nil
@@ -1178,9 +1041,6 @@ a_waiter_ending_its_wait_as_it_is_woken_passes_the_wake_on :: proc(t: ^testing.T
 
 BLOCK_END_RACE_ITERATIONS :: 300_000
 
-// Skewed load: one hot worker of eight takes all it can while the others sit
-// idle. It reaches the whole pool but the idle workers' caches
-// (sharded_pool_keep each): no more of the pool is stranded on them.
 @(test)
 a_hot_worker_reaches_all_but_the_idle_workers_caches :: proc(t: ^testing.T) {
 	WORKERS :: 8

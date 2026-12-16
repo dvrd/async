@@ -1,19 +1,11 @@
 package tls
 
-// The blocking client's TCP transport (tcp_transport, plan 084): a read
-// with a deadline after the peer reset the connection still returns what
-// arrived before the reset, then the reset. On macOS the per-read timeout
-// update (setsockopt SO_RCVTIMEO) fails with EINVAL once the socket received
-// an RST, and the fork's adapter (net.tcp_connection) returned that failure
-// without trying recv, so the octets already in the socket were never read.
-
 import "core:log"
 import "core:net"
 import "core:testing"
 import "core:thread"
 import "core:time"
 
-// A connected loopback pair.
 transport_pair :: proc(t: ^testing.T) -> (client, server: net.TCP_Socket, ok: bool) {
 	listener, listen_error := net.listen_tcp({address = net.IP4_Loopback, port = 0})
 	if !testing.expect(t, listen_error == nil, "listen") {
@@ -39,7 +31,6 @@ transport_pair :: proc(t: ^testing.T) -> (client, server: net.TCP_Socket, ok: bo
 	return client, server, true
 }
 
-// Waits until n octets are queued in the socket (30 s is a hang guard).
 transport_wait_queued :: proc(t: ^testing.T, socket: net.TCP_Socket, n: int) {
 	began := time.tick_now()
 	for tls_test_tcp_queued(socket) < n && time.tick_since(began) < 30 * time.Second {
@@ -48,9 +39,6 @@ transport_wait_queued :: proc(t: ^testing.T, socket: net.TCP_Socket, n: int) {
 	testing.expectf(t, tls_test_tcp_queued(socket) >= n, "%d octets reached the client's socket", n)
 }
 
-// The server end sends text and then resets the connection (SO_LINGER 0);
-// both reach the client's socket. The text is observable there; the reset is
-// not (see tcp_transport_reads_what_arrived_before_a_reset).
 transport_reset :: proc(t: ^testing.T, client, server: net.TCP_Socket, text: string) {
 	sent, send_error := net.send_tcp(server, transmute([]u8)text)
 	testing.expect(t, send_error == nil && sent == len(text), "sent")
@@ -61,7 +49,6 @@ transport_reset :: proc(t: ^testing.T, client, server: net.TCP_Socket, text: str
 
 @(test)
 tcp_transport_reads_what_arrived_before_a_reset :: proc(t: ^testing.T) {
-	// The deadline set before the reset arrived, and after it.
 	for late in ([]bool{false, true}) {
 		tcp: net.TCP_Connection
 		conn := tcp_transport(&tcp)
@@ -74,8 +61,6 @@ tcp_transport_reads_what_arrived_before_a_reset :: proc(t: ^testing.T) {
 			testing.expect(t, net.set_read_deadline(conn, time.time_add(time.now(), time.Minute)) == nil)
 			transport_reset(t, client, server, "response")
 		} else {
-			// The socket is reset by now: its timeout may not be settable,
-			// and that is no reason to refuse the deadline.
 			transport_reset(t, client, server, "response")
 			testing.expectf(t, net.set_read_deadline(conn, time.time_add(time.now(), time.Minute)) == nil, "late: the deadline was taken")
 		}
@@ -88,23 +73,15 @@ tcp_transport_reads_what_arrived_before_a_reset :: proc(t: ^testing.T) {
 		n, error = conn.read(conn.data, buffer[:])
 		took := time.tick_since(began)
 		if error == net.TCP_Recv_Error.Timeout {
-			// On macOS loopback a peer's SO_LINGER 0 reset sometimes never
-			// reaches the socket (at v0.9.0 too): the read then ends at its
-			// deadline, which is all that can be asked of it.
 			log.warnf("late %v: no reset arrived; the read ended at its deadline after %v", late, took)
 		} else {
 			testing.expectf(t, n == 0 && error != nil, "late %v: after the data, the reset: %d, %v", late, n, error)
-			// The deadline is a minute: ending at it is the wrong behaviour, and
-			// the bound is a hang guard below it.
 			testing.expectf(t, took < 30 * time.Second, "late %v: the reset, not the deadline: %v after %v", late, error, took)
 		}
 		_ = conn.close(conn.data)
 	}
 }
 
-// The same through the TLS client (dial_until, read with a deadline): the
-// server echoes "ping" and resets the connection before the client reads; the
-// read returns the echo.
 @(test)
 tls_read_with_a_deadline_after_a_reset_returns_the_data :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -128,7 +105,6 @@ tls_read_with_a_deadline_after_a_reset_returns_the_data :: proc(t: ^testing.T) {
 	_, sent := write(conn, transmute([]u8)string("ping"))
 	testing.expect_value(t, sent, nil)
 	socket_test_join(&server)
-	// The echo reaches the client's socket (the RST is not observable there).
 	transport_wait_queued(t, conn.tcp.socket, len("ping"))
 
 	reply: [16]u8
@@ -137,9 +113,6 @@ tls_read_with_a_deadline_after_a_reset_returns_the_data :: proc(t: ^testing.T) {
 	_ = abort(conn)
 }
 
-// What the fork's adapter does stays: the plain recv, a deadline that passes
-// while the read waits ends it with Timeout, and one already passed fails the
-// read before any recv; a closed transport is Closed.
 @(test)
 tcp_transport_keeps_the_adapter_contract :: proc(t: ^testing.T) {
 	tcp: net.TCP_Connection
@@ -167,8 +140,6 @@ tcp_transport_keeps_the_adapter_contract :: proc(t: ^testing.T) {
 	n, error = conn.read(conn.data, buffer[:])
 	testing.expectf(t, n == 0 && error == net.TCP_Recv_Error.Timeout, "a passed deadline: %d, %v", n, error)
 
-	// Cleared after both: no bound, and what the peer sends 200 ms later (past
-	// the 50 ms the first deadline put on the socket) is read.
 	testing.expect(t, net.set_read_deadline(conn, {}) == nil)
 	late := Transport_Late{server, 200 * time.Millisecond}
 	th := thread.create_and_start_with_poly_data(&late, proc(l: ^Transport_Late) {
@@ -179,7 +150,6 @@ tcp_transport_keeps_the_adapter_contract :: proc(t: ^testing.T) {
 	testing.expectf(t, error == nil && n == 1, "a read after the deadline was cleared: %d, %v", n, error)
 	thread.join(th)
 	thread.destroy(th)
-	// A write deadline set and cleared leaves writes unbounded too.
 	testing.expect(t, net.set_write_deadline(conn, time.time_add(time.now(), time.Millisecond)) == nil)
 	testing.expect(t, net.set_write_deadline(conn, {}) == nil)
 	written, write_error := conn.write(conn.data, transmute([]u8)string("e"))
@@ -195,10 +165,6 @@ Transport_Late :: struct {
 	after:  time.Duration,
 }
 
-// After a read with a deadline, clearing the deadline makes the next read
-// unbounded: the peer answers after 1.2 s, past the timeout the deadline put
-// on the socket. A transport that only recorded the deadline left that
-// timeout in place, and the read failed with Would_Block.
 @(test)
 tcp_transport_cleared_read_deadline_is_unbounded :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -233,8 +199,6 @@ tcp_transport_cleared_read_deadline_is_unbounded :: proc(t: ^testing.T) {
 	_ = conn.close(conn.data)
 }
 
-// The same for writes: a write deadline fired while the socket was full, was
-// cleared, and a write with no deadline waits until the peer drains.
 @(test)
 tcp_transport_cleared_write_deadline_is_unbounded :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -280,17 +244,6 @@ tcp_transport_cleared_write_deadline_is_unbounded :: proc(t: ^testing.T) {
 	thread.destroy(th)
 }
 
-// End to end: dial_until bounds the handshake, then a read with no deadline
-// waits as long as the peer takes, past what was left of the handshake's
-// bound.
-//
-// The bound is a hang guard, generous for a loaded host (a handshake beside
-// the rest of the package's tests took more than 3.2 s under the address
-// sanitizer on a Linux VM with 8 cores and 16 busy loops, and more than
-// 800 ms on a Mac at a load of 300), so the test takes as long as the
-// bound. The peer answers only once the bound has passed, half a second
-// after it, measured from the dial's start: a read that inherited the
-// handshake's deadline would time out first.
 TRD_HANDSHAKE_BOUND :: 20 * time.Second when .Address in ODIN_SANITIZER_FLAGS else 5 * time.Second
 TRD_PAST_BOUND :: 500 * time.Millisecond
 TRD_FAIL_TIMEOUT :: 3 * TRD_HANDSHAKE_BOUND
@@ -315,7 +268,6 @@ tls_read_without_deadline_after_dial_until :: proc(t: ^testing.T) {
 		socket_test_join(&server)
 		return
 	}
-	// The peer's delay ends half a second past the handshake's bound.
 	Late_Ping :: struct {
 		conn:  ^Conn,
 		delay: time.Duration,

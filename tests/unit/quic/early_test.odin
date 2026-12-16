@@ -134,7 +134,6 @@ early_padding_is_nonempty_and_not_ack_eliciting :: proc(t: ^testing.T) {
 early_owned_cid_and_challenge_defer_until_confirmation :: proc(t: ^testing.T) {
 	c := early_protocol_fixture()
 	defer {connection_destroy(c); free(c)}
-	// NEW_CONNECTION_ID sequence1, challenge.
 	frames := [?]u8 {
 		0x18,
 		1,
@@ -277,7 +276,6 @@ early_deferred_controls_keep_destination_and_endpoint_constraints :: proc(t: ^te
 		n := early_protocol_packet(c, packet[:], frame, 0)
 		e := ingest_early_ecn(c, 1, {net.IP4_Loopback, 4000}, packet[:n], .Not_ECT, false)
 		if !challenge {
-			// RETIRE_CONNECTION_ID cannot appear in 0-RTT (RFC 9000 section 17.2.3).
 			testing.expect_value(t, e, .Protocol)
 			connection_destroy(c)
 			free(c)
@@ -299,8 +297,6 @@ early_deferred_controls_keep_destination_and_endpoint_constraints :: proc(t: ^te
 			.None,
 		)
 		endpoint := net.Endpoint{net.IP4_Loopback, 5000}
-		// A replayed challenge cannot cause a response on a newly admitted
-		// different endpoint.
 		testing.expect_value(t, migration_enable(c, endpoint, 4), .Protocol)
 		testing.expect(t, !c.migration.paths[0].response_pending)
 		testing.expect_value(t, c.migration.paths[0].endpoint, endpoint)
@@ -414,16 +410,10 @@ early_protocol_application_packet :: proc(c: ^Connection, dst, plain: []u8, pn: 
 	return hn + n
 }
 
-// A 1-RTT ACK of a rejected 0-RTT packet is a protocol violation. Those
-// packets are no longer held, so a parse against the packets held keeps no
-// run that holds only them, unless it is the highest; the parse notes such a
-// run before giving it up, and the check sees it, as it does in a parse
-// without the packets held, which keeps every run.
 @(test)
 early_ack_valid_sees_a_rejected_0rtt_run_the_parse_gave_up :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	// 0-RTT packets 0 to 4 rejected; 1-RTT packets 10 to 12 in flight.
 	ack_drop_fixture(t, c, []u64{10, 11, 12}, 13)
 	c.early_state.confirmed = true
 	c.early_state.first_pn = 0
@@ -444,7 +434,6 @@ early_ack_valid_sees_a_rejected_0rtt_run_the_parse_gave_up :: proc(t: ^testing.T
 	testing.expect_value(t, plain.ack_n, 2)
 	testing.expect(t, !early_ack_valid(c, plain))
 
-	// An ACK of the 1-RTT packets alone is valid either way.
 	at = ack_frame_put(payload[:], 0, [][2]u64{{10, 12}})
 	held, ok = parse_frames(payload[:at], &c.model, int(Space.Application), refuse)
 	testing.expect(t, ok && early_ack_valid(c, held))
@@ -452,11 +441,6 @@ early_ack_valid_sees_a_rejected_0rtt_run_the_parse_gave_up :: proc(t: ^testing.T
 	testing.expect(t, pok && early_ack_valid(c, plain))
 }
 
-// The rejected 0-RTT numbers are [first_pn, rejected_end): a run that ends
-// at first_pn, one that ends at rejected_end - 1 and one that straddles
-// rejected_end touch them; one that ends just below first_pn and one that
-// starts at rejected_end do not. Each is checked with and without the
-// packets held.
 @(test)
 early_ack_valid_bounds_of_the_rejected_numbers :: proc(t: ^testing.T) {
 	c := new(Connection)
@@ -489,9 +473,6 @@ early_ack_valid_bounds_of_the_rejected_numbers :: proc(t: ^testing.T) {
 	}
 }
 
-// A 0-RTT stream packet carries no connection limits: a rejected 0-RTT
-// flight is dropped from the journal without a retry (journal_clear), so a
-// MAX_DATA or BLOCKED frame in it would be lost. The limits wait for 1-RTT.
 @(test)
 early_stream_packets_carry_no_limits :: proc(t: ^testing.T) {
 	c := new(Connection)

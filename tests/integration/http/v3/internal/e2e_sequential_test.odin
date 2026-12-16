@@ -6,9 +6,6 @@ import "core:time"
 
 E2E_SIZES :: [?]int{0, 1, 255, 256, 257, 1023, 1024, 1025, 8191, 8192, 8193, 65535, 65536, 65537, 300000}
 
-// Scenario 1a: several hundred requests on one pooled connection, more than
-// any stream table and more than the initial MAX_STREAMS, with mixed methods
-// and request body sizes.
 @(test)
 e2e_many_sequential_requests_share_one_connection :: proc(t: ^testing.T) {
 	f := new(E2E)
@@ -166,8 +163,6 @@ e2e_response_case :: proc(
 	return ok
 }
 
-// Scenario 1b: response bodies at every buffer boundary, fixed and produced,
-// with and without trailers, all on one connection.
 @(test)
 e2e_response_sizes_fixed_and_streamed_with_and_without_trailers :: proc(t: ^testing.T) {
 	f := new(E2E)
@@ -213,7 +208,6 @@ e2e_response_sizes_fixed_and_streamed_with_and_without_trailers :: proc(t: ^test
 	testing.expect_value(t, f.releases, count)
 }
 
-// Scenario 1c: HEAD, 204 and 304 handlers that supply a body anyway.
 @(test)
 e2e_bodiless_responses_drop_a_body_the_handler_supplied :: proc(t: ^testing.T) {
 	f := new(E2E)
@@ -241,7 +235,6 @@ e2e_bodiless_responses_drop_a_body_the_handler_supplied :: proc(t: ^testing.T) {
 				handshakes = max(handshakes, result.handshakes)
 				e2e_response_case(t, f, pool, result, op, size, 304, flags)
 				handshakes = max(handshakes, result.handshakes)
-				// The lane must still frame the next ordinary response correctly.
 				e2e_response_case(t, f, pool, result, "fix", 300, 200, "-")
 				handshakes = max(handshakes, result.handshakes)
 				count += 4
@@ -253,6 +246,5 @@ e2e_bodiless_responses_drop_a_body_the_handler_supplied :: proc(t: ^testing.T) {
 	e2e_expect_idle(t, f, pool, "after bodiless responses")
 	testing.expect_value(t, f.calls, count)
 	testing.expect_value(t, f.releases, count)
-	// Each produced response had its producer dropped exactly once.
 	testing.expect_value(t, f.drops, count / 4 * 3 / 2)
 }

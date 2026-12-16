@@ -5,18 +5,13 @@ import "base:intrinsics"
 import "core:net"
 import "core:sync"
 
-// Socket is a generation-checked TCP handle. Copies borrow the same socket.
-// A socket belongs to a task, not an OS thread. Runtime must outlive its handles.
 Socket :: struct {
 	_runtime: ^Runtime,
 	_epoch:   u64,
 	_token:   u64,
-	// The owning task's worker, zero-based: its reactor holds the slot.
 	_worker:  u32,
 }
 
-// The reactor that holds socket's slot, or nil for a socket of no runtime.
-// Take its lock, then check the socket (lookup_socket_locked).
 socket_reactor :: proc(socket: Socket) -> ^Reactor {
 	r := socket._runtime
 
@@ -27,10 +22,6 @@ socket_reactor :: proc(socket: Socket) -> ^Reactor {
 	return &r.reactors[socket._worker]
 }
 
-// adopt consumes the descriptor, including on failure. Register the owning
-// task before adoption, and wake it only after its state/socket is initialized.
-// It does not change the descriptor's close-on-exec flag: a descriptor the
-// caller created keeps the flag the caller gave it (set_close_on_exec sets it).
 adopt :: proc(r: ^Runtime, owner: ^Task, socket: net.TCP_Socket) -> (Socket, Error) {
 	return adopt_socket(r, owner, socket, .Stream)
 }
@@ -125,8 +116,6 @@ adopt_socket :: proc(
 	return { _runtime = r, _epoch = r.epoch, _token = token, _worker = rx.worker.number - 1 }, {}
 }
 
-// Takes one socket of the runtime's io capacity, unless every one is held.
-// Under a reactor's lock, which keeps io_capacity still.
 io_take :: proc(r: ^Runtime) -> bool {
 	used := intrinsics.atomic_load_explicit(&r.io_used, .Relaxed)
 
@@ -159,7 +148,6 @@ listen :: proc(
 		return {}, .Not_Initialized
 	}
 
-	// core:net requires a backlog below max(i32).
 	if backlog <= 0 || backlog >= int(max(i32)) {
 		return {}, .Invalid_Config
 	}
@@ -173,7 +161,6 @@ listen :: proc(
 	return adopt_socket(r, owner, socket, .Listener)
 }
 
-// Caller holds socket_reactor(socket)'s lock.
 lookup_socket_locked :: proc(socket: Socket) -> (^Waiter, int, Error) {
 	r := socket._runtime
 
@@ -197,10 +184,6 @@ lookup_socket_locked :: proc(socket: Socket) -> (^Waiter, int, Error) {
 	return slot, index, {}
 }
 
-// A live slot of the expected kind, used by its own running, uncancelled task.
-// teardown_wait admits a cancelled task too: a wait with a deadline, which
-// lets its on_cancel wait for a close to finish instead of spinning. Caller
-// holds the reactor lock.
 owned_socket_locked :: proc(
 	socket: Socket,
 	kind: Socket_Kind,
@@ -227,7 +210,6 @@ owned_socket_locked :: proc(
 	return slot, {}
 }
 
-// An unset deadline is all zero; a set one belongs to this runtime's clock.
 deadline_valid :: proc(r: ^Runtime, deadline: Deadline) -> bool {
 	if deadline.epoch == 0 {
 		return deadline.at == 0
@@ -236,11 +218,6 @@ deadline_valid :: proc(r: ^Runtime, deadline: Deadline) -> bool {
 	return deadline.epoch == r.epoch
 }
 
-// Checks an operation of direction on socket and returns its descriptor. When
-// the last operation of that direction found the socket empty and no event of
-// it came since (Waiter.drained), a system call would find it empty again:
-// this arms the wait as operation_wait does and returns .Pending instead. An
-// empty operation (nothing to move) is checked but never touches the socket.
 operation_socket :: proc(
 	socket: Socket,
 	deadline: Deadline,
@@ -273,14 +250,11 @@ operation_socket :: proc(
 		return {}, err
 	}
 
-	// A deadline without an epoch is not from this runtime's clock.
 	if !deadline_valid(r, deadline) {
 		return {}, .Invalid_Config
 	}
 
 	if deadline.epoch != 0 && now >= deadline.at {
-		// This reports the expiry the reactor recorded for the wait, so
-		// consume it: left set, the next operation would time out as well.
 		slot.expired -= { direction }
 		return {}, .Deadline_Exceeded
 	}
@@ -304,24 +278,14 @@ operation_socket :: proc(
 	return slot.socket, {}
 }
 
-// Arms a wait of the socket's own task for direction until deadline (a hint:
-// nil means retry the operation now, .Pending that the task returns Waiting).
 wait_socket :: proc(socket: Socket, direction: Direction, deadline: Deadline) -> Error {
 	return socket_wait(socket, direction, deadline, false)
 }
 
-// wait_socket after an operation of direction found the socket empty (EAGAIN).
-// Readiness the reactor recorded before the operation began is spent: the
-// operation saw the socket empty after it, so it does not end the wait, and the
-// direction is drained until an event of it comes. An event that came while the
-// operation ran ends the wait at once (nil): retry the operation. This is the
-// edge-triggered race: readiness that arrives between the empty system call and
-// this wait was published under the reactor's lock, which this takes.
 operation_wait :: proc(socket: Socket, direction: Direction, deadline: Deadline) -> Error {
 	return socket_wait(socket, direction, deadline, true)
 }
 
-// The body of wait_socket and operation_wait.
 socket_wait :: proc(
 	socket: Socket,
 	direction: Direction,
@@ -353,7 +317,6 @@ socket_wait :: proc(
 
 		err, interrupt = socket_wait_locked(rx, slot, direction, deadline.at, now)
 		if found_empty && err == nil {
-			// The retry is an operation that begins now.
 			slot.probing += { direction }
 		}
 	}
@@ -366,39 +329,19 @@ socket_wait :: proc(
 	return err
 }
 
-// A stream read shorter than its buffer emptied the socket: the kernel copies
-// until the receive queue is empty. As after EAGAIN, the readiness recorded
-// before the read began is spent and the direction drained, so the next read
-// waits without the system call that would only find the socket empty.
-// Recorded on the reading task without the reactor's lock (Task.read_emptied);
-// the task's next locked socket call applies it (settle_read_locked), so a
-// short read takes the lock once, in operation_socket.
 read_emptied :: proc(socket: Socket) {
 	_current_task.read_emptied = u32(socket._token)
 }
 
-// Whether the running task's last read of socket found it empty (shorter
-// than its buffer, or nothing) and the task has not waited for its input
-// since: a read now would most likely find nothing, and the caller can wait
-// for readiness instead, without the read's lock. A hint, read without a
-// lock or a system call. Input that came since the read is not lost: the
-// wait that follows reports it at once, and the wait ends the hint, so the
-// retry reads.
 read_would_block :: proc(socket: Socket) -> bool {
 	task := _current_task
 
 	return task != nil && task.read_dry != 0 && task.read_dry == u32(socket._token)
 }
 
-// Under the reactor's lock, in a socket call of the running task: applies its
-// last short read (read_emptied). Unless an event of the read side came since
-// that read began, the direction is drained. Not once the peer ended its side:
-// the queue is empty but the end is still to be read, and its edge came
-// already. A slot the task closed meanwhile has no note (close_slot_locked).
 settle_read_locked :: proc(r: ^Reactor) {
 	task := _current_task
 
-	// A call on another worker's socket leaves the note for the task's own.
 	if task == nil || task.read_emptied == 0 || task.affinity_worker != r.worker.number {
 		return
 	}
@@ -417,9 +360,6 @@ settle_read_locked :: proc(r: ^Reactor) {
 	}
 }
 
-// Under mu, after an operation of direction found the socket empty: unless an
-// event of direction came since the operation began, the readiness recorded
-// before it is spent and the direction is drained.
 drain_locked :: proc(slot: ^Waiter, direction: Direction) {
 	if direction in slot.probing {
 		slot.ready -= { direction }
@@ -427,9 +367,6 @@ drain_locked :: proc(slot: ^Waiter, direction: Direction) {
 	}
 }
 
-// Under mu: arms slot's wait for direction until deadline_ns (reactor_wait_locked,
-// and the kernel's write event where it needs one), and whether the poller
-// must wake to recompute its timeout for it (reactor_interrupt after the unlock).
 socket_wait_locked :: proc(
 	r: ^Reactor,
 	slot: ^Waiter,
@@ -454,9 +391,6 @@ socket_wait_locked :: proc(
 	return err, interrupt
 }
 
-// accept returns a caller-owned native descriptor, close-on-exec. Register a
-// child task and adopt the descriptor into it. Pending has already armed
-// listener readiness.
 accept :: proc(listener: Socket, deadline: Deadline = {}) -> (net.TCP_Socket, Error) {
 	socket, err := operation_socket(listener, deadline, .Listener, .Read)
 
@@ -489,8 +423,6 @@ accept :: proc(listener: Socket, deadline: Deadline = {}) -> (net.TCP_Socket, Er
 	}
 }
 
-// Buffers are borrowed only during this call, including when Pending is
-// returned. No read/write buffer pointer is retained by the runtime.
 read :: proc(socket: Socket, dst: []byte, deadline: Deadline = {}) -> (int, Error) {
 	fd, err := operation_socket(socket, deadline, .Stream, .Read, len(dst) == 0)
 
@@ -570,16 +502,8 @@ write :: proc(socket: Socket, src: []byte, deadline: Deadline = {}) -> (int, Err
 	}
 }
 
-// The most parts write_parts hands the system in one call; it writes the
-// parts past them on a later call.
 WRITE_PARTS_MAX :: 128
 
-// Writes parts as one byte stream, in order, in one system call (sendmsg with
-// an I/O vector, so nothing is copied) and returns how many bytes the socket
-// took: a prefix of the concatenation, which may end inside a part. Empty
-// parts are skipped; at most WRITE_PARTS_MAX non-empty parts go out per call.
-// Otherwise as write: Pending has armed write readiness, nothing at all is 0
-// with no error, and the parts are borrowed only during the call.
 write_parts :: proc(socket: Socket, parts: [][]byte, deadline: Deadline = {}) -> (int, Error) {
 	total := 0
 
@@ -618,8 +542,6 @@ write_parts :: proc(socket: Socket, parts: [][]byte, deadline: Deadline = {}) ->
 	}
 }
 
-// A running task exclusively uses its socket. An outside caller can close a
-// suspended socket (waking its task), or cancel the task to stop running I/O.
 close_stream :: proc(socket: Socket) -> Error {
 	return close_socket_kind(socket, .Stream, false)
 }
@@ -716,9 +638,6 @@ set_option :: proc(socket: Socket, option: net.Socket_Option, value: any) -> Err
 	return {}
 }
 
-// Caller holds the owner's reactor (rx) then its worker's lock. Shared by
-// socket adoption and outbound preflight; adoption repeats it after native
-// setup to cover races.
 socket_admission_locked :: proc(r: ^Runtime, rx: ^Reactor, owner: ^Task) -> Error {
 	s := &r.scheduler
 
@@ -734,8 +653,6 @@ socket_admission_locked :: proc(r: ^Runtime, rx: ^Reactor, owner: ^Task) -> Erro
 	if owner.state == .Queued { return .Task_Busy }
 	if (owner.state == .Running && owner != _current_task) { return .Task_Busy }
 
-	// As io_take judges it: a free slot of this worker's does not help once
-	// the runtime's sockets fill its io capacity.
 	if intrinsics.atomic_load_explicit(&r.io_used, .Relaxed) >= r.io_capacity {
 		return .Capacity
 	}
@@ -743,17 +660,11 @@ socket_admission_locked :: proc(r: ^Runtime, rx: ^Reactor, owner: ^Task) -> Erro
 	return {}
 }
 
-// Copies borrow one task-owned Connecting slot. A successful begin is not an
-// established stream. Only finish_connect transitions it and returns a Socket.
-// The initial absolute deadline is retained by value; retries cannot extend it.
 Connecting_Socket :: struct {
 	_socket:   Socket,
 	_deadline: Deadline,
 }
 
-// Starts numeric TCP setup without DNS, waiting, callbacks or a new I/O owner.
-// The registered owner must not be queued/running on another worker, just like
-// adopt. Successful return transfers descriptor ownership to the runtime.
 begin_connect :: proc(
 	r: ^Runtime,
 	owner: ^Task,
@@ -819,11 +730,6 @@ begin_connect :: proc(
 	return { _socket = handle, _deadline = deadline }, {}
 }
 
-// Called only by the owning running task. Pending retains no caller data and
-// arms existing writable readiness; return Waiting then retry the whole finish.
-// A supplied deadline can only shorten the begin budget. Terminal network,
-// timeout/cancellation errors retire Connecting. Invalid/stale/wrong-owner/kind
-// arguments never close another owner or the stream returned by earlier success.
 finish_connect :: proc(connecting: Connecting_Socket, deadline: Deadline = {}) -> (Socket, Error) {
 	socket := connecting._socket
 	r := socket._runtime
@@ -913,8 +819,6 @@ finish_connect :: proc(connecting: Connecting_Socket, deadline: Deadline = {}) -
 	}
 }
 
-// May close a parked Connecting owner and wake it. A consumed Connecting handle
-// cannot close the established stream; that requires the returned Socket.
 close_connect :: proc(socket: Connecting_Socket) -> Error {
 	return close_socket_kind(socket._socket, .Connecting, true)
 }
@@ -948,8 +852,6 @@ connect_bound_endpoint :: proc(connecting: Connecting_Socket) -> (net.Endpoint, 
 	return endpoint, {}
 }
 
-// A connecting slot's deadline_ns is also its earliest lifetime cutoff while
-// not armed. It remains separate from deadline_waiters, which counts interests.
 connect_operation_deadline :: proc(socket: Socket, requested: Deadline) -> (Deadline, Error) {
 	r := socket._runtime
 	rx := socket_reactor(socket)
@@ -990,16 +892,12 @@ connect_operation_deadline :: proc(socket: Socket, requested: Deadline) -> (Dead
 	return selected, {}
 }
 
-// Copies borrow one task-owned generation-checked socket. The runtime retains
-// readiness interest only, never a datagram buffer or a completion callback.
 Datagram_Socket :: struct {
 	_socket: Socket,
 }
 
-MAX_DATAGRAM_PAYLOAD :: 65507 // Fits ordinary IPv4 and IPv6 UDP; no jumbograms.
+MAX_DATAGRAM_PAYLOAD :: 65507
 
-// Consumes the descriptor even on failure, matching adopt's ownership rule.
-// Like adopt, it leaves the descriptor's close-on-exec flag as the caller set it.
 adopt_udp :: proc(r: ^Runtime, owner: ^Task, socket: net.UDP_Socket) -> (Datagram_Socket, Error) {
 	if r == nil {
 		net.close(socket)
@@ -1010,8 +908,6 @@ adopt_udp :: proc(r: ^Runtime, owner: ^Task, socket: net.UDP_Socket) -> (Datagra
 		net.close(socket)
 		return {}, .Unsupported_Operation
 	} else {
-		// Reactor backends operate on descriptors. The private TCP-typed field
-		// is not used for TCP I/O on this slot: operation_socket checks its kind.
 		handle, error := adopt_socket(r, owner, net.TCP_Socket(socket), .Datagram)
 
 		return { _socket = handle }, error
@@ -1045,11 +941,6 @@ bind_udp :: proc(r: ^Runtime, owner: ^Task, endpoint: net.Endpoint) -> (Datagram
 	}
 }
 
-// Each successful call consumes exactly one message. Zero bytes with no error
-// is a valid empty datagram, not EOF. dst must be nonempty. Truncation consumes
-// that message, returns its copied prefix/source and Datagram_Truncated; the
-// remainder is discarded, never returned as a second datagram. Pending consumes
-// nothing and borrows dst only during this call; retry after the task resumes.
 receive_udp :: proc(
 	socket: Datagram_Socket,
 	dst: []u8,
@@ -1094,9 +985,6 @@ receive_udp :: proc(
 	}
 }
 
-// Sends one complete datagram, including an empty payload. Pending means no
-// datagram was sent; retry the whole payload, never a stream-style remainder.
-// src is borrowed only for this call. Larger/jumbo payloads are rejected before I/O.
 send_udp :: proc(
 	socket: Datagram_Socket,
 	peer: net.Endpoint,
@@ -1149,8 +1037,6 @@ udp_set_option :: proc(socket: Datagram_Socket, option: net.Socket_Option, value
 	return set_option(socket._socket, option, value)
 }
 
-// Metadata variants retain the same pending/deadline and datagram ownership
-// rules as receive_udp/send_udp. Ancillary truncation is explicit metadata.
 receive_udp_metadata :: proc(
 	socket: Datagram_Socket,
 	dst: []u8,
@@ -1249,7 +1135,6 @@ send_udp_ecn :: proc(
 	}
 }
 
-// Capability failure leaves the socket usable for unmarked traffic.
 udp_enable_ecn :: proc(socket: Datagram_Socket, family: net.Address_Family) -> (bool, Error) {
 	rx := socket_reactor(socket._socket)
 
@@ -1272,8 +1157,6 @@ udp_enable_ecn :: proc(socket: Datagram_Socket, family: net.Address_Family) -> (
 	return net.udp_enable_ecn(net.UDP_Socket(slot.socket), family), {}
 }
 
-// Borrow a generation-checked descriptor only while holding the reactor lock.
-// Neither operation exposes the descriptor or changes its task ownership.
 udp_disable_fragmentation :: proc(
 	socket: Datagram_Socket,
 	family: net.Address_Family,
@@ -1343,18 +1226,10 @@ udp_fragmentation_policy_locked :: proc(
 	return result, Platform_Error(result.native_error)
 }
 
-// Arm simultaneous stream directions after attempting each pending operation.
-// None is a readiness hint: retry instead of parking. Pending means Waiting.
-// Use one earliest wake budget, then recheck each operation's own deadline.
-// Existing read/write calls retain their single-direction suspension contract.
 wait_stream :: proc(socket: Socket, read, write: bool, deadline: Deadline = {}) -> Error {
 	return wait_directions(socket, .Stream, read, write, deadline)
 }
 
-// wait_stream for a datagram socket the current task owns: arms read and/or
-// write interest with one earliest deadline. None is a readiness hint, so
-// retry the I/O; Pending means the task returns Waiting. A caller that keeps a
-// datagram pending after Would_Block waits for both directions at once.
 wait_datagram :: proc(
 	socket: Datagram_Socket,
 	read,
@@ -1364,7 +1239,6 @@ wait_datagram :: proc(
 	return wait_directions(socket._socket, .Datagram, read, write, deadline)
 }
 
-// The body of wait_stream and wait_datagram, for a slot of kind.
 wait_directions :: proc(
 	socket: Socket,
 	kind: Socket_Kind,
@@ -1395,8 +1269,6 @@ wait_directions :: proc(
 
 	sync.lock(&rx.mu)
 	settle_read_locked(rx)
-	// A cancelled task may wait with a deadline: its teardown waits, bounded,
-	// instead of yielding until the socket settles.
 	slot, error := owned_socket_locked(socket, kind, teardown_wait = deadline.at != 0)
 
 	if error == nil {
@@ -1410,7 +1282,6 @@ wait_directions :: proc(
 		}
 
 		if deadline.epoch != 0 && deadline.at <= now {
-			// As in operation_socket: this Timeout consumes the recorded expiry.
 			slot.expired -= directions
 			error = .Deadline_Exceeded
 		} else {
@@ -1457,8 +1328,6 @@ stream_wait_locked :: proc(
 	return .Pending
 }
 
-// Shuts the write side of a stream the running task owns: the peer reads what
-// was sent, then the end, while this side can still read.
 shutdown_write :: proc(socket: Socket) -> Error {
 	rx := socket_reactor(socket)
 
@@ -1481,7 +1350,6 @@ shutdown_write :: proc(socket: Socket) -> Error {
 	return {}
 }
 
-// Validate a stream before transferring it to a callback adapter; no IO/wait.
 check_stream_owner :: proc(socket: Socket) -> Error {
 	rx := socket_reactor(socket)
 
@@ -1496,8 +1364,6 @@ check_stream_owner :: proc(socket: Socket) -> Error {
 	return error
 }
 
-// A point-in-time receive-queue observation, never a promise that a peer remains
-// healthy. Errors have no probe value and must not be treated as Empty.
 Stream_Probe :: enum {
 	Invalid,
 	Empty,
@@ -1505,10 +1371,6 @@ Stream_Probe :: enum {
 	Closed,
 }
 
-// Inspect one byte without consuming it or changing readiness/timers. Call only
-// on the owning task with a live stream and no concurrent reader. All adopted
-// descriptors are nonblocking. Data includes incomplete protocol records; callers
-// that require a clean boundary should retire conservatively. No retry or wait.
 probe_stream :: proc(socket: Socket) -> (Stream_Probe, Error) {
 	rx := socket_reactor(socket)
 
@@ -1527,9 +1389,6 @@ probe_stream :: proc(socket: Socket) -> (Stream_Probe, Error) {
 	return socket_probe_once(slot.socket)
 }
 
-// Isolated compatibility probe for older cores. The supported compiler's
-// qualified #defined(import.member) checks the import declaration scope, so
-// use procedure-local using and unqualified probes.
 connect_supported :: proc() -> bool {
 	using net
 
@@ -1582,8 +1441,6 @@ connect_native_poll :: proc(socket: net.TCP_Socket) -> (bool, Error) {
 	return false, .Unsupported_Operation
 }
 
-// Probe without importing the optional callback adapter. Older cores may keep
-// ordinary runtime TCP usable while lacking the net callback/Executor contract.
 callback_transport_supported :: proc() -> bool {
 	using net
 	when #defined(Async_Connection) &&
@@ -1600,11 +1457,6 @@ callback_transport_supported :: proc() -> bool {
 	}
 }
 
-// Older cores silently omit empty sends/truncate receives. Keep TCP usable and
-// report Unsupported for UDP until the native contract exists. Qualified
-// #defined(import.member) examines the import declaration scope in the supported
-// compiler; this one procedure uses an unqualified check in a narrowed namespace.
-// Keep the namespace narrowed to this procedure.
 udp_supported :: proc() -> bool {
 	using net
 

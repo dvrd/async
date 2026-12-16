@@ -6,8 +6,6 @@ import "core:testing"
 @(thread_local)
 batch_reads: int
 
-// A listener with a batch reads several datagrams at once and hands them out
-// in order before it reads again.
 @(test)
 listener_hands_out_a_batch_before_reading_again :: proc(t: ^testing.T) {
 	received := new(Receive_Batch)
@@ -49,8 +47,6 @@ listener_hands_out_a_batch_before_reading_again :: proc(t: ^testing.T) {
 	testing.expect_value(t, e, net.UDP_Recv_Error.Would_Block)
 }
 
-// Without a batch the listener reads one datagram straight into the caller's
-// buffer.
 @(test)
 listener_without_a_batch_reads_one :: proc(t: ^testing.T) {
 	s: Listener
@@ -71,8 +67,6 @@ listener_without_a_batch_reads_one :: proc(t: ^testing.T) {
 }
 
 when ODIN_OS == .Linux {
-	// IP_TOS and IPV6_TCLASS control messages give the ECN codepoint; a
-	// second one, or a malformed length, gives none.
 	@(test)
 	receive_ecn_parse_reads_tos_and_traffic_class :: proc(t: ^testing.T) {
 		Control :: struct {

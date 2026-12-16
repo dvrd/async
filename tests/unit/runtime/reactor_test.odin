@@ -8,8 +8,6 @@ import "core:sync"
 import "core:testing"
 import "core:time"
 
-// Synthetic slots isolate index invariants; descriptor adoption and real wake
-// races are exercised separately by the public networking suites.
 @(test)
 deadline_index_survives_growth_and_all_unlink_positions :: proc(t: ^testing.T) {
 	r: Runtime
@@ -25,7 +23,6 @@ deadline_index_survives_growth_and_all_unlink_positions :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.reactors[0].deadline_head, u32(4))
 	testing.expect_value(t, r.reactors[0].deadline_waiters, 4)
 	assert(reserve(&r, {tasks = 1, io = 65536}) == nil)
-	// Remove middle, tail, head and final singleton after the backing moved.
 	for index in ([?]int{1, 0, 3, 2}) {
 		clear_wait_locked(&r.reactors[0], &r.reactors[0].slots[index])
 		r.reactors[0].slots[index].task = nil
@@ -35,14 +32,7 @@ deadline_index_survives_growth_and_all_unlink_positions :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.reactors[0].deadline_waiters, 0)
 
 	when size_of(rawptr) == 8 {
-		// 56 before it recorded the cutoff of an expiry (expired_at).
 		testing.expect_value(t, size_of(Waiter), 64)
-		// 328 before the scheduler gained its dedicated poller thread handle
-		// and its count of parked workers; 344 before last_error became a
-		// union; 352 before the workers' temp arenas; 376 before the
-		// reactor counted interrupts and published the poller's wake time;
-		// 392 before the scheduler counted the workers it signalled; 400
-		// before each worker had its own queue and reactor, held in slices.
 		testing.expect_value(t, size_of(Runtime), 216)
 	}
 }
@@ -121,12 +111,10 @@ composed_timer_preserves_earlier_cutoff_and_io_state :: proc(t: ^testing.T) {
 	testing.expect_value(t, task.timer_deadline, first - 1)
 	testing.expect_value(t, r.reactors[0].timer_heap[0], &task)
 	testing.expect_value(t, r.reactors[0].slots[0], slot)
-	// Existing replacement semantics remain available explicitly.
 	assert(reactor_sleep(&r.reactors[0], &task, first + 50) == .Pending)
 	testing.expect_value(t, task.timer_deadline, first + 50)
 	reactor_prepare_task(&r.reactors[0], &task)
 	testing.expect(t, !task.timer_active)
-	// The disarmed entry stays until it comes due, then goes unwoken.
 	testing.expect_value(t, r.reactors[0].timer_heap[0], &task)
 	sync.lock(&r.reactors[0].mu)
 	expire_timers_locked(&r.reactors[0], first)
@@ -136,11 +124,6 @@ composed_timer_preserves_earlier_cutoff_and_io_state :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.reactors[0].timer_count, 1)
 }
 
-// A task that re-arms its timer on every resume keeps one heap entry. A
-// later deadline moves nothing: when the entry's earlier key comes due, the
-// entry is re-sorted by the later deadline and the task is not woken, and it
-// is woken when that deadline comes. An earlier deadline moves the entry up
-// at once and fires then. A disarmed entry is dropped unwoken.
 @(test)
 task_timer_entry_follows_a_later_and_an_earlier_deadline :: proc(t: ^testing.T) {
 	r: Runtime
@@ -156,7 +139,6 @@ task_timer_entry_follows_a_later_and_an_earlier_deadline :: proc(t: ^testing.T) 
 		sync.unlock(&rx.mu)
 	}
 
-	// Extended: armed at base + 10, then (a new resume) at base + 30.
 	assert(reactor_sleep(rx, &task, base + 10) == .Pending)
 	assert(reactor_sleep(rx, &other, base + 20) == .Pending)
 	index := task.timer_heap_index
@@ -177,7 +159,6 @@ task_timer_entry_follows_a_later_and_an_earlier_deadline :: proc(t: ^testing.T) 
 	testing.expect_value(t, task.timer_heap_index, u32(0))
 	testing.expect_value(t, rx.timer_count, 0)
 
-	// Shortened: armed at base + 100, then (a new resume) at base + 50.
 	assert(reactor_sleep(rx, &other, base + 70) == .Pending)
 	assert(reactor_sleep(rx, &task, base + 100) == .Pending)
 	reactor_prepare_task(rx, &task)
@@ -190,7 +171,6 @@ task_timer_entry_follows_a_later_and_an_earlier_deadline :: proc(t: ^testing.T) 
 	testing.expect(t, !task.timer_active, "woken at the earlier deadline")
 	testing.expect(t, other.timer_active)
 
-	// Disarmed: the entry is dropped when it comes due, without a wake.
 	reactor_prepare_task(rx, &other)
 	testing.expect_value(t, rx.timer_count, 1)
 	expire(rx, base + 70)
@@ -255,9 +235,6 @@ composed_timer_validates_owner_epoch_cancellation_and_backend :: proc(t: ^testin
 	testing.expect_value(t, sleep_until_earlier(&r, deadline_after(&cpu, time.Hour)), .Invalid_Config)
 	testing.expect_value(t, task.timer_deadline, original)
 	testing.expect_value(t, sleep_until_earlier(&r, {epoch = r.epoch, at = 0}), nil)
-	// A cancelled task may still sleep with a deadline: its on_cancel waits
-	// for teardown instead of yielding (docs/errors.md, section 5). Without
-	// one it is refused.
 	intrinsics.atomic_store(&task.cancel_requested, true)
 	testing.expect_value(t, sleep_until_earlier(&r, deadline), .Pending)
 	testing.expect_value(t, sleep_until_earlier(&r, {}), .Host_Cancelled)
@@ -346,7 +323,6 @@ Full_Sleep_Probe :: struct {
 every_admitted_task_sleeps_at_once :: proc(t: ^testing.T) {
 	p := new(Full_Sleep_Probe)
 	defer free(p)
-	// Once the runtime is up, its allocator refuses: no sleep may allocate.
 	refusing := mem.Allocator {
 		data = p,
 		procedure = proc(
@@ -427,10 +403,6 @@ deadline_interrupts_only_a_poller_sleeping_past_it :: proc(t: ^testing.T) {
 	testing.expect(t, !reactor_deadline_needs_interrupt_locked(&r, 1001))
 }
 
-// A task counts its armed waits: reactor_prepare_task takes the reactor's
-// lock only for a task with a wait or a timer to clear (it returns here while
-// the test holds the lock), and the count follows every arm, clear and
-// published event.
 @(test)
 prepare_task_locks_only_for_an_armed_task :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 10 * time.Second)

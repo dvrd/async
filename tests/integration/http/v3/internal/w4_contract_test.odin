@@ -7,8 +7,6 @@ import "core:sync"
 import "core:testing"
 import "core:time"
 
-// Ledger of every server callback, kept per request, with the invariants of
-// the callback contract checked as the callbacks arrive.
 W4_Entry :: struct {
 	w:                                                         ^W4,
 	request:                                                   ^Server_Request,
@@ -29,7 +27,7 @@ W4 :: struct {
 	depth:           int,
 	faults:          [dynamic]string,
 	orphan_releases: int,
-	trigger:         int, // 1 close, 2 drain; applied by the hook once a /wait request is pending
+	trigger:         int,
 	fired:           bool,
 }
 
@@ -362,8 +360,6 @@ w4_start :: proc(t: ^testing.T, w: ^W4, f: ^E2E, config: Live_Config = {}) -> bo
 
 	return e2e_start(t, f, c)
 }
-// Stops the fixture and checks the ledger: every request released exactly
-// once, every producer and duplex handler dropped exactly once.
 w4_finish_quiet :: proc(t: ^testing.T, w: ^W4, f: ^E2E, what: string) {
 	w4_finish(t, w, f, what, true)
 }
@@ -442,7 +438,6 @@ w4_callbacks_normal_and_handler_statuses :: proc(t: ^testing.T) {
 
 	w4_get(f, &pool, result, "/str/4000", method = "HEAD")
 	testing.expect(t, result.error == .None && result.body_len == 0)
-	// Client ends: response cap, sink failure, cancel, deadline.
 	e2e_exchange(f, &pool, {method = "GET", target = "/str/200000", max_response_bytes = 1000}, 4 * time.Second, result)
 	testing.expect_value(t, result.error, Client_Error.Body_Limit)
 	w4_get(f, &pool, result, "/wait/3000", 300 * time.Millisecond)
@@ -488,7 +483,6 @@ w4_callbacks_tunnels :: proc(t: ^testing.T) {
 		client_connect_abort(tunnel)
 	}
 
-	// A tunnel the client resets while the handler is reading.
 	tunnel^ = {}
 
 	if e2e_tunnel_open(f, &pool, "/tunnel/echo", tunnel) == .None {
@@ -498,12 +492,10 @@ w4_callbacks_tunnels :: proc(t: ^testing.T) {
 
 	w4_get(f, &pool, result, "/fix/10")
 	testing.expect_value(t, result.error, Client_Error.None)
-	// A tunnel open when the pool is closed.
 	tunnel^ = {}
 	testing.expect_value(t, e2e_tunnel_open(f, &pool, "/tunnel/echo", tunnel), Client_Error.None)
 	_ = e2e_tunnel_run(tunnel, 100, 100, false, false, 2 * time.Second)
 	pool_close(&pool)
-	// Every call on the detached tunnel reports it, none touches the lane.
 	buffer: [16]u8
 	_, read_status := connect_read(&tunnel.stream, buffer[:])
 	_, write_status := connect_write(&tunnel.stream, buffer[:])
@@ -601,7 +593,6 @@ w4_callbacks_phases_and_refusals :: proc(t: ^testing.T) {
 	fmt.printfln("W4 phase tunnel pend -> %v", e)
 
 	if e == .None {
-		// The handler finishes at once; the client never ends its side.
 		client_connect_abort(tunnel)
 	}
 
@@ -609,7 +600,6 @@ w4_callbacks_phases_and_refusals :: proc(t: ^testing.T) {
 	e = e2e_tunnel_open(f, &pool, "/tunnel/close/0", tunnel)
 
 	if e == .None {
-		// Connect_Closing expires: the client keeps its direction open.
 		until := time.time_add(time.now(), 900 * time.Millisecond)
 
 		for time.diff(time.now(), until) > 0 {
@@ -629,9 +619,6 @@ w4_callbacks_phases_and_refusals :: proc(t: ^testing.T) {
 	w4_finish(t, &w, f, "phases")
 }
 
-// Slots are recycled under handlers that still hold their requests: tunnels
-// and a pending request stay open while more requests than the connection has
-// slots come and go.
 @(test)
 w4_callbacks_slot_recycling_under_live_handlers :: proc(t: ^testing.T) {
 	f := new(E2E)

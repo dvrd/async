@@ -340,9 +340,6 @@ peer_delay :: proc(stop: ^bool, ms: int) -> bool {
 
 	return !intrinsics.atomic_load(stop)
 }
-// The longest a DNS peer serves: past the run timeout of a fixture, so that a
-// slow fixture (a sanitizer build) still gets its answer. dns_stop ends it
-// sooner, once the cell is over.
 DNS_SERVE_MAX :: 60 * time.Second
 
 dns_serve :: proc(p: ^DNS_Peer) {
@@ -548,7 +545,6 @@ proxy_start :: proc(target: net.Endpoint) -> ^Proxy {
 	endpoint, ee := net.bound_endpoint(listener)
 	require(ee == nil, "proxy endpoint")
 	p.endpoint = endpoint
-	// Verify the IPv6 candidate really refuses before multi-address fallback.
 	six, se := net.listen_tcp({net.IP6_Loopback, endpoint.port}, 1)
 	require(se == nil, "reserve IPv6 refusal")
 	net.close(six)
@@ -572,13 +568,8 @@ proxy_stop :: proc(p: ^Proxy) {
 	net.close(p.socket)
 	require(p.error == "", p.error)
 }
-// How long after the original budget a timed-out request may end: a deadline
-// rebased at the TLS step ends later by the time spent before it.
 OUTBOUND_LATE_MAX :: 100 * i64(time.Millisecond)
 
-// The timing oracle of a TLS timeout: the request ends at the original budget,
-// not at one restarted for the TLS step. `deadline` false leaves it out, for
-// the rebased control, which must fail it and nothing else.
 outbound_valid :: proc(r: j.Value, expectation: string, p: ^Proxy, d: ^DNS_Peer, deadline := true) -> bool {
 	if integer(get(r, "memory_final")) != 0 ||
 	   integer(get(r, "fds_before")) != integer(get(r, "fds_after")) ||
@@ -738,9 +729,6 @@ outbound_main :: proc() {
 		{"wrong-host", "auth", 20, 0, 1000},
 		{"cancel-dns", "cancel", 0, 0, 1000},
 		{"cancel-tls", "cancel", 20, 300, 1000},
-		// The TLS peer outlasts both the original budget and one restarted
-		// after the 250 ms DNS step, so the rebased control times out too,
-		// 250 ms late: only the timing oracle tells it apart.
 		{"tls-timeout", "control", 250, 1500, 400},
 	}
 
@@ -804,15 +792,11 @@ outbound_main :: proc() {
 		child_stop(peer)
 
 		if cell.expectation == "control" {
-			// The control restarted its budget at the TLS step: it ran a whole
-			// budget from there, past the original one.
 			require(
 				boolean(get(result, "rebased_control")) &&
 				integer(get(result, "end_at")) - integer(get(result, "tls_at")) >= integer(get(result, "duration_ns")) * 9 / 10,
 				"rebased positive control",
 			)
-			// It looks like a timeout in every other respect, so the oracle
-			// rejects it on the time alone.
 			require(
 				outbound_valid(result, "tls-timeout", proxy, dns, deadline = false),
 				"rebased control differs from a timeout beyond its timing",

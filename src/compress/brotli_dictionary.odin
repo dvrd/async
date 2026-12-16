@@ -1,13 +1,5 @@
 package async_compress
 
-/*
-	Copyright 2021 Jeroen van Rijn <nom@duclavier.com>.
-	Made available under Odin's license.
-
-	List of contributors:
-		Jeroen van Rijn: Initial implementation.
-*/
-
 @(rodata)
 DICTIONARY := #load("dictionary.bin")
 
@@ -43,10 +35,8 @@ DICTIONARY_SIZE_BITS := [25]u8{
 DICTIONARY_WORD_MIN :: 4
 DICTIONARY_WORD_MAX :: 24
 
-// Longest transform prefix and suffix are 5 and 8 bytes.
 TRANSFORMED_WORD_MAX :: DICTIONARY_WORD_MAX + 16
 
-// Writes `transform` applied to `word` into `out`; returns its length.
 transform_word :: proc(out: []u8, word: []u8, transform: Transform) -> int {
 	size := copy(out, transform.prefix)
 	body := word
@@ -77,7 +67,6 @@ transform_word :: proc(out: []u8, word: []u8, transform: Transform) -> int {
 	return size
 }
 
-// RFC 7932 "uppercase": flips one UTF-8 scalar and reports its byte length.
 uppercase :: proc(text: []u8) -> int {
 	if len(text) == 0 {
 		return 1
@@ -105,9 +94,6 @@ uppercase :: proc(text: []u8) -> int {
 
 	return 3
 }
-
-// RFC 7932 Appendix B: the 121 word transforms applied to static dictionary
-// words, as (prefix, operation, suffix).
 
 Transform_Kind :: enum u8 {
 	Identity        = 0,
@@ -251,10 +237,6 @@ TRANSFORMS := [TRANSFORM_COUNT]Transform {
 	{ " ", 11, "='" },
 	{ " ", 10, "='" },
 }
-
-// Generated from dictionary.bin: the static dictionary words chained by the
-// hash of their first four bytes (hash4, top DICTIONARY_HASH_BITS bits), in
-// word id order: by length 4..24, then by index within the length.
 
 DICTIONARY_WORDS :: 13504
 DICTIONARY_HASH_BITS :: 14

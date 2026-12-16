@@ -1,11 +1,5 @@
 package async_e2e
 
-// The HTTP/3 listener facade (src/http3.odin) over loopback UDP: curl with
-// --http3-only as a client (a GET, a POST body echoed back, a response larger
-// than the exchange's retained window, an answer after deferred work), the
-// http/v3 capsule's client opening RFC 9220 tunnels echoed by the handler and
-// by an attached step, and an idle listener that must not cost resumes.
-
 import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
@@ -29,8 +23,6 @@ H3E_CHUNK :: 16384
 
 H3E_Route :: enum {
 	Unknown,
-	// An extended CONNECT for a protocol the handler does not support: it
-	// records the :protocol it saw and answers 501.
 	Udp,
 	Hello,
 	Echo,
@@ -42,21 +34,12 @@ H3E_Route :: enum {
 	Slow,
 	Timer,
 	Bulk,
-	// A tunnel that resets its stream with H3E_RESET_CODE after it read a byte.
 	Reset,
-	// A response that cancels its exchange after five of its hundred bytes:
-	// the listener resets the request's stream.
 	Abort,
-	// A response of H3E_BIG bytes that stops after its first chunk and waits
-	// for the client to give it up: the request is still open when it does.
 	Stall,
-	// A gzip response head and no body: the head reaches the client while the
-	// response is still open.
 	Gzip_Stall,
 }
 
-// H3_REQUEST_INCOMPLETE: not the capsule's default H3_REQUEST_CANCELLED, so a
-// peer_code that carries it came from the peer.
 H3E_RESET_CODE :: 0x10d
 
 H3E_Tunnel_Seen :: struct {
@@ -80,14 +63,10 @@ H3E_App :: struct {
 	stats:       async.H3_Server_Stats,
 	stop:        bool,
 	resumes:     int,
-	// The stops h3_server_cancel answered .Waiting.
 	cancel_waits: int,
-	// Whether every other listener of the port had ended when
-	// h3_server_cancel answered .Done.
 	others_ended: bool,
 	ready:       sync.Sema,
 	done:        sync.Sema,
-	// What the handlers saw, read once the listener retired.
 	requests:    int,
 	closed:      int,
 	resets:      int,
@@ -97,28 +76,18 @@ H3E_App :: struct {
 	off_task:    int,
 	direct:      H3E_Tunnel_Seen,
 	step:        H3E_Tunnel_Seen,
-	// The /gzip route: whether the request offered gzip.
 	offered:     bool,
-	// The /timer tunnel (h3_tunnel_wake_at): ticks when each deadline was
-	// set and when the step ran past it; steps in all.
 	timer_set:   time.Tick,
 	timer_fired: time.Tick,
 	past_set:    time.Tick,
 	past_fired:  time.Tick,
 	timer_steps: int,
-	// The /slow route: h3_server_open_requests and whether the request
-	// carried the listener's allocator; how long it waits, zero 600 ms.
 	open_seen:   int,
 	allocator:   bool,
 	slow_pause:  time.Duration,
-	// The /bulk tunnel: bytes echoed, and whether it finished.
 	bulk_echoed:   int,
 	bulk_finished: bool,
-	// The peer's port of each of the first requests: a new QUIC connection
-	// from the pool comes from a new UDP socket.
 	peer_ports:    [8]int,
-	// /udp: the request's :protocol and method as the handler saw them, and
-	// whether its 501 went to h3_respond.
 	udp_protocol:   [32]u8,
 	udp_protocol_n: int,
 	udp_method:     [16]u8,
@@ -126,7 +95,6 @@ H3E_App :: struct {
 	udp_answered:   bool,
 }
 
-// One request's handler state, in request.user.
 H3E_Req :: struct {
 	app:       ^H3E_App,
 	route:     H3E_Route,
@@ -142,7 +110,6 @@ H3E_Req :: struct {
 	out:       [128]u8,
 	out_at:    int,
 	out_len:   int,
-	// /bulk: the bytes read and not yet echoed.
 	bulk:      [4096]u8,
 	bulk_at:   int,
 	bulk_len:  int,
@@ -189,7 +156,6 @@ h3e_byte :: proc(i: int) -> u8 {
 	return u8('A' + i % 26)
 }
 
-// Starts a runtime and the listener task; returns once the listener is bound.
 h3e_start :: proc(t: ^testing.T, app: ^H3E_App, r: ^async.Runtime, config: async.H3_Server_Config) -> bool {
 	assert(async.init(r, {workers = 2, task_capacity = 8, io_capacity = 8}) == nil)
 	assert(async.start(r) == nil)
@@ -232,8 +198,6 @@ h3e_resume :: proc(data: rawptr) -> async.Resume_Result {
 			return .Done
 		}
 	}
-	// A listener of several sockets ends once its other tasks did: their
-	// last one wakes this task.
 	if intrinsics.atomic_load(&app.stop) {
 		if async.h3_server_cancel(&app.listener) == .Waiting {
 			app.cancel_waits += 1
@@ -245,8 +209,6 @@ h3e_resume :: proc(data: rawptr) -> async.Resume_Result {
 		return .Done
 	}
 
-	// A listener that closed on its own (a shutdown, a failed socket) is
-	// destroyed by its owner like a cancelled one.
 	result := async.h3_server_resume(&app.listener)
 	if result == .Done {
 		async.h3_server_destroy(&app.listener)
@@ -260,10 +222,6 @@ h3e_done :: proc(data: rawptr) {
 	sync.post(&app.done)
 }
 
-// Stops the listener task, waits for it to retire and ends the runtime.
-// h3_pool_destroy until it returns nil: while a lane is open the pool's
-// keeper serves it, and the first try cancels the keeper and is refused with
-// .Task_Busy.
 h3e_pool_destroy :: proc(t: ^testing.T, pool: ^async.H3_Pool) {
 	error := async.h3_pool_destroy(pool)
 	for tries := 0; error == .Task_Busy && tries < 10000; tries += 1 {
@@ -283,7 +241,6 @@ h3e_stop :: proc(t: ^testing.T, app: ^H3E_App) {
 
 h3e_respond :: proc(l: ^async.H3_Server, request: ^async.H3_Request, q: ^H3E_Req, status: int, length: i64) -> bool {
 	method := http.Method.HEAD if request.method == "HEAD" else http.Method.GET
-	// Up to the largest body, so a client's own limit is what a test meets.
 	if async.exchange_init(&q.x, method, {max_response_body_bytes = http.MAX_BODY_SIZE}, runtime.heap_allocator()) != nil {
 		return false
 	}
@@ -299,7 +256,6 @@ h3e_respond :: proc(l: ^async.H3_Server, request: ^async.H3_Request, q: ^H3E_Req
 	return true
 }
 
-// Submits the body until the exchange pushes back; finishes it once whole.
 h3e_submit :: proc(q: ^H3E_Req, total: int, source: []u8) {
 	for q.produced < total {
 		amount := min(H3E_CHUNK, total - q.produced)
@@ -402,7 +358,6 @@ h3e_handler :: proc(l: ^async.H3_Server, request: ^async.H3_Request, user: rawpt
 			return .Done
 		}
 		if q.produced == 0 {
-			// One chunk, never finished: the response stays open.
 			chunk, error := owned.allocate(H3E_CHUNK, runtime.heap_allocator())
 			if error != nil {
 				return .Done
@@ -446,7 +401,6 @@ h3e_handler :: proc(l: ^async.H3_Server, request: ^async.H3_Request, user: rawpt
 			case "/gzip", "/gzip-two":
 				append(&q.body, ..encoded)
 			case "/gzip-partial":
-				// A range of the coded representation.
 				status = 206
 				append(&q.body, ..encoded[:len(encoded) / 2])
 			case "/br-wide":
@@ -458,7 +412,6 @@ h3e_handler :: proc(l: ^async.H3_Server, request: ^async.H3_Request, user: rawpt
 			}
 			headers := []http.Header{{"Content-Encoding", "gzip"}}
 			if request.path == "/gzip-two" {
-				// Two fields, one coding each: stacked codings.
 				headers = []http.Header{{"Content-Encoding", "gzip"}, {"Content-Encoding", "gzip"}}
 			}
 			if request.path == "/br-wide" {
@@ -573,8 +526,6 @@ h3e_handler :: proc(l: ^async.H3_Server, request: ^async.H3_Request, user: rawpt
 	return .Waiting
 }
 
-// The /reset tunnel's step: the first byte the peer sends makes it reset the
-// stream.
 h3e_reset_step :: proc(t: ^async.H3_Server_Tunnel, user: rawptr) -> async.Resume_Result {
 	q := cast(^H3E_Req)user
 	if !q.finished {
@@ -591,15 +542,11 @@ h3e_reset_step :: proc(t: ^async.H3_Server_Tunnel, user: rawptr) -> async.Resume
 H3E_Job :: struct {
 	producer: async.Deferred_Producer,
 	worked:   ^bool,
-	// How long the work takes; zero: 20 ms.
 	pause:    time.Duration,
 }
 
 H3E_GZIP_TEXT :: "gzip over HTTP/3, gzip over HTTP/3, gzip over HTTP/3, gzip over HTTP/3, gzip over HTTP/3.\n"
 
-// The /timer tunnel: asks to be stepped 200 ms later and records when it is;
-// then asks for a deadline already past and records the next step; then
-// finishes.
 h3e_timer_step :: proc(t: ^async.H3_Server_Tunnel, user: rawptr) -> async.Resume_Result {
 	q := cast(^H3E_Req)user
 	app := q.app
@@ -631,7 +578,6 @@ h3e_timer_step :: proc(t: ^async.H3_Server_Tunnel, user: rawptr) -> async.Resume
 	return .Waiting
 }
 
-// Runs off the listener task: marks the work done and completes the Deferred.
 h3e_worker :: proc(job: ^H3E_Job) {
 	time.sleep(job.pause if job.pause > 0 else 20 * time.Millisecond)
 	intrinsics.atomic_store(job.worked, true)
@@ -641,8 +587,6 @@ h3e_worker :: proc(job: ^H3E_Job) {
 	time.sleep(E2E_WORKER_LINGER)
 }
 
-// Echoes what the tunnel reads, prefixed with "echo:", and finishes after the
-// peer did.
 h3e_tunnel_echo :: proc(q: ^H3E_Req, seen: ^H3E_Tunnel_Seen) {
 	seen.calls += 1
 	if !async.is_current_task(&q.app.task) {
@@ -682,8 +626,6 @@ h3e_tunnel_echo :: proc(q: ^H3E_Req, seen: ^H3E_Tunnel_Seen) {
 	}
 }
 
-// The /bulk tunnel's step: echoes every byte as it comes, finishes after the
-// peer did. It never asks for a wake-up: only the tunnel's readiness steps it.
 h3e_bulk_step :: proc(t: ^async.H3_Server_Tunnel, user: rawptr) -> async.Resume_Result {
 	q := cast(^H3E_Req)user
 	app := q.app
@@ -728,10 +670,6 @@ h3e_execute :: proc(command: []string) -> (exit: int, output: string, ok: bool) 
 	return state.exit_code, strings.concatenate({string(stdout), string(stderr)}, context.temp_allocator), true
 }
 
-// curl --http3-only against the facade: a GET, a POST body echoed back, a
-// 200 000-byte response the exchange hands over in several windows, a 404 and
-// an answer after work on another thread. The test fails, never skips,
-// without a curl that speaks HTTP/3.
 @(test)
 h3_server_serves_curl :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 400 * time.Second)
@@ -816,9 +754,6 @@ h3_server_serves_curl :: proc(t: ^testing.T) {
 	testing.expect_value(t, app.off_task, 0)
 }
 
-// A listener of two sockets (H3_Server_Config.listeners) on one port serves
-// requests on new connections, whichever socket the kernel gives them to, and
-// its other task ends with it.
 @(test)
 h3_server_serves_from_two_listeners_on_one_port :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 150 * time.Second)
@@ -852,16 +787,10 @@ h3_server_serves_from_two_listeners_on_one_port :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, intrinsics.atomic_load(&app.requests), CONNECTIONS)
 	h3e_stop(t, &app)
-	// The other listener, cancelled by the first's cancel, may end before that
-	// cancel looks or after (a .Waiting answer); either way the first is done
-	// only once it ended.
 	log.infof("h3_server_cancel answered .Waiting %d times", app.cancel_waits)
 	testing.expect(t, app.others_ended, "h3_server_cancel was done before the other listener ended")
 }
 
-// A listener nobody talks to sleeps: a handful of resumes in two seconds, not
-// one per millisecond. The seconds that passed are measured: a host that
-// stalled the sleep allows the listener its ticks for them.
 @(test)
 h3_server_idle_sleeps :: proc(t: ^testing.T) {
 	r: async.Runtime
@@ -879,11 +808,6 @@ h3_server_idle_sleeps :: proc(t: ^testing.T) {
 	h3e_stop(t, &app)
 }
 
-// An extended CONNECT whose :protocol is well formed but not websocket
-// (RFC 9298's connect-udp) is the handler's to judge, as in Go's net/http: it
-// reaches the handler with that protocol, and the handler, which does not
-// support it, answers 501 (RFC 9110 section 15.6.2). The capsule's client
-// takes the non-2xx answer as a tunnel refused (.Protocol), not a reset.
 @(test)
 h3_server_extended_connect_other_protocol_reaches_the_handler :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -924,9 +848,6 @@ h3_server_extended_connect_other_protocol_reaches_the_handler :: proc(t: ^testin
 	testing.expect_value(t, app.resets, 0)
 }
 
-// RFC 9220 tunnels opened by the http/v3 capsule's client: one echoed by the
-// handler through h3_tunnel_read/write, one by a step attached to the tunnel
-// and run from the listener's stream callback on the listener task.
 @(test)
 h3_server_tunnels_both_ways :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 150 * time.Second)
@@ -945,7 +866,6 @@ h3_server_tunnels_both_ways :: proc(t: ^testing.T) {
 	for target in ([]string{"/direct", "/step"}) {
 		tunnel := new(http3.Client_Connect)
 		defer free(tunnel)
-		// A hang guard: 10 s, as it was, was outlasted at load 250.
 		deadline := time.time_add(time.now(), 60 * time.Second)
 		opened := http3.pool_connect_open(
 			pool,
@@ -962,8 +882,6 @@ h3_server_tunnels_both_ways :: proc(t: ^testing.T) {
 		status, headers := http3.client_connect_headers(tunnel)
 		testing.expectf(t, status == 200, "%s answered %d", target, status)
 		if target == "/direct" {
-			// The handler's field, lowercased, then the date every final
-			// response carries (RFC 9110 section 6.6.1).
 			testing.expect(t, len(headers) == 2 && headers[0].name == "sec-websocket-protocol" && headers[0].value == "echo", "the accept headers, lowercased")
 			testing.expect(t, len(headers) == 2 && headers[1].name == "date" && len(headers[1].value) == len("Sun, 06 Nov 1994 08:49:37 GMT"), "the date field")
 		}
@@ -1017,10 +935,6 @@ h3_server_tunnels_both_ways :: proc(t: ^testing.T) {
 	testing.expect_value(t, app.resets, 0)
 }
 
-// The listener reports the UDP receive buffer it asked for and what the
-// system granted. No system grants an unprivileged socket 1 GiB, so a
-// listener asking for it sees less granted: the shortfall a host checks for,
-// instead of datagrams the kernel dropped in silence.
 @(test)
 h3_server_stats_report_the_receive_buffer :: proc(t: ^testing.T) {
 	app: H3E_App

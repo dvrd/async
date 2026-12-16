@@ -12,14 +12,11 @@ import http3 "http/v3"
 import owned "owned"
 import rt "runtime"
 
-// A server task and a client task on one runtime: two requests one after the
-// other take the same HTTP/1.1 connection.
 Client_Test_Site :: struct {
 	r:        ^Runtime,
 	task:     Task,
 	server:   Server,
 	handler:  Handler,
-	// Passed to the handler.
 	user:     rawptr,
 	begun:    bool,
 	port:     int,
@@ -27,8 +24,6 @@ Client_Test_Site :: struct {
 	done:     sync.Sema,
 }
 
-// Starts an HTTP/1.1 server with handler on a task of r, and waits until it
-// listens.
 client_test_site_spawn :: proc(t: ^testing.T, r: ^Runtime, site: ^Client_Test_Site, handler: Handler) {
 	site.r = r
 	site.handler = handler
@@ -103,29 +98,19 @@ Client_Test_Runner :: struct {
 	conns:    [2]int,
 	idle:     bool,
 	closing:  bool,
-	// Between the two requests, begin one with a CR in a header value and
-	// keep its error.
 	refuse:   bool,
 	refusing: bool,
 	refused:  Error,
 	done:     sync.Sema,
-	// Client_Config.http1.close, and how many exchanges each request's
-	// connection had served when its head arrived.
 	close:    bool,
 	served:   [2]int,
-	// The first request carries a field the HTTP/1 encoder refuses; errors
-	// keeps what each request failed with.
 	bad_first: bool,
 	errors:   [2]Error,
-	// Destroy each exchange as soon as its head arrived, its body unread,
-	// and Client_Config.http1.max_drain_bytes.
 	skip_body: bool,
 	max_drain: i64,
-	// The fields every request carries.
 	headers:   []HTTP_Header,
 }
 
-// The descriptor behind a stream's runtime socket.
 client_test_descriptor :: proc(socket: rt.Socket) -> net.TCP_Socket {
 	rx := rt.socket_reactor(socket)
 	sync.lock(&rx.mu)
@@ -136,8 +121,6 @@ client_test_descriptor :: proc(socket: rt.Socket) -> net.TCP_Socket {
 	return slot.socket
 }
 
-// Waits until the rest of the HTTP/1.1 response body of x, which has a length,
-// is held by the exchange or queued in its connection's socket.
 client_test_wait_for_body :: proc(x: ^Client_Exchange) {
 	socket := client_test_descriptor(x._conn.stream._socket)
 	began := time.tick_now()
@@ -150,8 +133,6 @@ client_test_wait_for_body :: proc(x: ^Client_Exchange) {
 	}
 }
 
-// Waits until the peer's end (a FIN) is in the socket's queue: a peek finds
-// nothing yet, or the octets of an answer, until then.
 client_test_wait_for_end :: proc(socket: net.TCP_Socket) -> bool {
 	began := time.tick_now()
 	for time.tick_since(began) < 30 * time.Second {
@@ -181,7 +162,6 @@ client_test_resume :: proc(data: rawptr) -> Resume_Result {
 				run.refusing = run.refused == nil
 			}
 			if run.refusing {
-				// Taken at begin: it must still fail, not go out.
 				error := client_exchange_finish(&run.x)
 				if error == nil {
 					_, error = client_exchange_head(&run.x)
@@ -226,9 +206,6 @@ client_test_resume :: proc(data: rawptr) -> Resume_Result {
 			continue
 		}
 		if run.skip_body {
-			// The drain takes only what already arrived: wait until the body,
-			// which the server may write after the head, is in the exchange's
-			// buffer or in the client's socket (30 s is a hang guard).
 			client_test_wait_for_body(&run.x)
 		} else {
 			buffer: [8]u8
@@ -259,8 +236,6 @@ client_test_resume :: proc(data: rawptr) -> Resume_Result {
 	return client_resume(c)
 }
 
-// The server side of client_uploads_a_body_of_unknown_length_over_http1:
-// reads the request body whole and answers with it.
 Client_Echo :: struct {
 	body: [256]u8,
 	n:    int,
@@ -397,10 +372,6 @@ client_reuses_an_idle_http1_connection :: proc(t: ^testing.T) {
 	testing.expect(t, run.idle, "and went back to the client idle")
 }
 
-// A response body the caller leaves unread is drained when it already
-// arrived within max_drain_bytes, as Go's transport drains up to 256 KiB:
-// the next request rides the same connection. With H1_DRAIN_OFF the
-// connection closes instead.
 @(test)
 client_drains_an_unread_http1_body_and_keeps_the_connection :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -415,9 +386,6 @@ client_drains_an_unread_http1_body_and_keeps_the_connection :: proc(t: ^testing.
 	testing.expect(t, off.served == {1, 1}, "without draining each request had a connection of its own")
 }
 
-// RFC 9112 section 9.6: a client that sends "close" MUST NOT send further
-// requests on that connection. With http1.close every request says close and
-// none is pooled: the second request dials a connection of its own.
 @(test)
 client_with_http1_close_never_reuses_a_connection :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -428,10 +396,6 @@ client_with_http1_close_never_reuses_a_connection :: proc(t: ^testing.T) {
 	testing.expect(t, !run.idle, "no connection went back to the client idle")
 }
 
-// D2-21: a request carrying Connection: close or keep-alive, or
-// Transfer-Encoding: chunked, runs instead of failing .Reserved_Header (as it
-// does on HTTP/2 and HTTP/3, which drop them): close makes the HTTP/1.1
-// connection the request's last, keep-alive changes nothing.
 @(test)
 client_maps_connection_fields_instead_of_refusing :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -447,12 +411,6 @@ client_maps_connection_fields_instead_of_refusing :: proc(t: ^testing.T) {
 	testing.expect(t, keeping.served == {1, 2}, "keep-alive left the connection pooled")
 }
 
-// A request whose field the HTTP/1 encoder refuses (a reserved Connection)
-// fails with .Invalid_Config, wherever the client finds it, and costs the
-// pool nothing: the next request is served on one connection. (That the
-// refusal comes only once a connection was dialed for it, and that
-// client_exchange_failure does not name .Reserved_Header, are left
-// unpinned.)
 @(test)
 client_refused_request_leaves_the_pool_usable :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -465,8 +423,6 @@ client_refused_request_leaves_the_pool_usable :: proc(t: ^testing.T) {
 	testing.expect(t, run.idle, "the connection went back to the client idle")
 }
 
-// Runs two GETs one after the other against an HTTP/1.1 server; the caller
-// frees the result.
 client_test_two_requests :: proc(t: ^testing.T, close: bool, bad_first := false, skip_body := false, max_drain: i64 = 0, headers: []HTTP_Header = nil) -> ^Client_Test_Runner {
 	r: Runtime
 	assert(init(&r, {workers = 2, task_capacity = 8, io_capacity = 16}) == nil)
@@ -509,9 +465,6 @@ client_test_two_requests :: proc(t: ^testing.T, close: bool, bad_first := false,
 	return run
 }
 
-// A request whose head the client refuses to encode (a CR in a header value)
-// fails without holding the idle HTTP/1.1 connection: the next request goes
-// out on that same connection, and no second one is dialed.
 @(test)
 client_refused_request_releases_its_connection :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -558,8 +511,6 @@ client_refused_request_releases_its_connection :: proc(t: ^testing.T) {
 	testing.expect_value(t, destroy(&r), nil)
 }
 
-// A client whose second request waits on go: the test thread plays the
-// server and closes, or writes to, the first connection while it is idle.
 Client_Stale_Runner :: struct {
 	task:     Task,
 	port:     int,
@@ -628,7 +579,6 @@ client_stale_resume :: proc(data: rawptr) -> Resume_Result {
 	return client_resume(c)
 }
 
-// Reads one request head from conn and answers it with "ok".
 client_stale_serve :: proc(t: ^testing.T, conn: net.TCP_Socket) -> string {
 	@(static) request: [4096]u8
 	n := 0
@@ -643,9 +593,6 @@ client_stale_serve :: proc(t: ^testing.T, conn: net.TCP_Socket) -> string {
 	return string(request[:n])
 }
 
-// An idle pooled HTTP/1.1 connection that the server closed, or wrote bytes
-// to that no request asked for, is not reused: the next request goes out on
-// a new connection and succeeds, and the old one carries nothing more.
 @(test)
 client_drops_an_idle_http1_connection_the_server_closed_or_wrote_to :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -681,12 +628,10 @@ client_drops_an_idle_http1_connection_the_server_closed_or_wrote_to :: proc(t: ^
 		testing.expectf(t, strings.has_prefix(client_stale_serve(t, first), "GET / "), "stray %v: first request", stray)
 		testing.expectf(t, sync.sema_wait_with_timeout(&run.idle, 10 * time.Second), "stray %v: first answer read", stray)
 
-		// The client is idle: its pooled connection's socket.
 		stale := client_test_descriptor(run.client._conns[0].stream._socket)
 		if stray {
 			answer := "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nxx"
 			_, _ = net.send_tcp(first, transmute([]u8)answer)
-			// The bytes reach the client's socket.
 			began := time.tick_now()
 			for client_test_tcp_queued(stale) < len(answer) && time.tick_since(began) < 30 * time.Second {
 				time.sleep(time.Millisecond)
@@ -694,14 +639,11 @@ client_drops_an_idle_http1_connection_the_server_closed_or_wrote_to :: proc(t: ^
 			testing.expectf(t, client_test_tcp_queued(stale) >= len(answer), "stray %v: the answer reached the client's socket", stray)
 		} else {
 			net.close(first)
-			// The FIN reaches the client's socket.
 			testing.expectf(t, client_test_wait_for_end(stale), "stray %v: the end reached the client's socket", stray)
 		}
 		sync.atomic_store(&run.go, true)
 		assert(wake(&r, &run.task))
 
-		// A client that reuses the stale connection never dials again: the
-		// second accept gives up after a while instead of hanging the test.
 		assert(net.set_blocking(listener, false) == nil)
 		second: net.TCP_Socket
 		second_error := net.Accept_Error.Would_Block
@@ -733,7 +675,6 @@ client_drops_an_idle_http1_connection_the_server_closed_or_wrote_to :: proc(t: ^
 		testing.expectf(t, string(run.bodies[1][:2]) == "ok", "stray %v: second body %q", stray, string(run.bodies[1][:2]))
 
 		if stray {
-			// The client closed the stale connection without a second request.
 			scratch: [256]u8
 			n, _ := net.recv_tcp(first, scratch[:])
 			testing.expectf(t, n <= 0, "stray %v: %d bytes on the stale connection", stray, n)
@@ -750,9 +691,6 @@ client_drops_an_idle_http1_connection_the_server_closed_or_wrote_to :: proc(t: ^
 	}
 }
 
-// The unified client sends a body of unknown length over HTTP/1.1 chunked,
-// with a trailer: the server reads it whole, and the connection goes back to
-// the client idle.
 @(test)
 client_uploads_a_body_of_unknown_length_over_http1 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -802,10 +740,6 @@ client_uploads_a_body_of_unknown_length_over_http1 :: proc(t: ^testing.T) {
 	testing.expect_value(t, destroy(&r), nil)
 }
 
-// An HTTP/3 server on a thread of its own (the capsule's listener) whose
-// first connection sends GOAWAY 0 as soon as it sees a request and never
-// answers it, so that request is not processed (RFC 9114 section 5.2). Later
-// connections answer "ok".
 H3_Reject_Server :: struct {
 	listener: http3.Server,
 	stop:     bool,
@@ -917,10 +851,6 @@ h3_retry_resume :: proc(data: rawptr) -> Resume_Result {
 	return client_resume(c)
 }
 
-// A request an HTTP/3 server did not process (here above its GOAWAY's id)
-// is sent once more, as HTTP/2's are: on a new HTTP/3 connection, since the
-// old one is going away, and the caller gets the answer (RFC 9114 sections
-// 4.1.1 and 5.2).
 @(test)
 client_retries_a_request_http3_did_not_process :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1001,8 +931,6 @@ client_retries_a_request_http3_did_not_process :: proc(t: ^testing.T) {
 	http3.listener_close(&server.listener)
 }
 
-// An HTTP/3 server on a thread of its own that takes every request and never
-// answers it.
 H3_Hold_Server :: struct {
 	listener: http3.Server,
 	stop:     bool,
@@ -1018,8 +946,6 @@ H3_Whole_Run :: struct {
 	url:      [64]u8,
 	request:  HTTP_Request,
 	x:        Client_Exchange,
-	// What was left of the lane's deadline, and of the caller's, once the
-	// request was on the wire.
 	left:     time.Duration,
 	whole:    time.Duration,
 	measured: bool,
@@ -1039,8 +965,6 @@ h3_whole_resume :: proc(data: rawptr) -> Resume_Result {
 			port = run.port,
 			tls  = Dial_TLS{server_name = "synthetic.invalid", root_cas = &run.roots},
 		}
-		// HTTP/1.1 besides HTTP/3: the GET may fall back to TCP until it is on
-		// the wire, so its attempt begins with half the deadline.
 		assert(client_begin(c, &run.task, {dial = dial, protocols = {.HTTP1, .HTTP3}, h3_pool = &run.pool}) == nil)
 		run.request = {method = .GET, url = fmt.bprintf(run.url[:], "https://synthetic.invalid:%d/", run.port)}
 		config := Client_Exchange_Config {
@@ -1071,11 +995,6 @@ h3_whole_resume :: proc(data: rawptr) -> Resume_Result {
 	return client_resume(c)
 }
 
-// A GET that may fall back to TCP goes to HTTP/3 with half its deadline; once
-// it is on the wire it can no longer fall back, and its lane gets the whole
-// deadline, which bounds the exchange, body included (client_h3_extend). The
-// lane used to keep half, so a download running well over HTTP/3 failed at
-// half the caller's deadline.
 @(test)
 client_h3_attempt_gets_the_whole_deadline_once_on_the_wire :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1141,7 +1060,6 @@ client_h3_attempt_gets_the_whole_deadline_once_on_the_wire :: proc(t: ^testing.T
 	}
 	testing.expect_value(t, run.error, nil)
 	testing.expect(t, run.measured, "the request reached the wire")
-	// Half would leave the lane half of what the caller has left.
 	testing.expectf(t, run.left > run.whole * 3 / 4, "the lane's deadline once on the wire: %v left, the caller's %v", run.left, run.whole)
 
 	testing.expect_value(t, wait_idle(&r), nil)

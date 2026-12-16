@@ -8,7 +8,6 @@ import "core:thread"
 import "core:time"
 import async "shared:async"
 
-// The job an offload worker runs for Deferred_Owner.
 Deferred_Job :: struct {
 	result: int,
 }
@@ -23,14 +22,11 @@ deferred_job_drop :: proc(data: rawptr) {
 	free(cast(^Deferred_Job)data, runtime.heap_allocator())
 }
 
-// A task that offloads one job, waits for it through a Deferred and then
-// resumes a few more times, polling again each time.
 Deferred_Owner :: struct {
 	task:            async.Task,
 	pool:            ^async.Offload_Pool,
 	deferred:        async.Deferred,
 	handle:          async.Offload_Handle,
-	// A producer the test keeps, to complete again after the job did.
 	spare:           async.Deferred_Producer,
 	started:         bool,
 	observed, after: int,
@@ -64,7 +60,6 @@ deferred_owner_resume :: proc(data: rawptr) -> async.Resume_Result {
 		assert(error == nil && view.outcome == .Succeeded)
 		o.result = (cast(^Deferred_Job)view.data).result
 		assert(async.offload_release(&o.handle) == nil)
-		// A second completion after the first changes nothing.
 		assert(!async.deferred_producer_complete(&o.spare))
 	}
 	if o.observed == 0 {
@@ -83,8 +78,6 @@ deferred_owner_done :: proc(data: rawptr) {
 	sync.post(&o.finished)
 }
 
-// An offload job completing a Deferred wakes its task, which observes the
-// completion exactly once however often it resumes afterwards.
 @(test)
 offload_job_completes_a_deferred_once :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 10 * time.Second)
@@ -109,7 +102,6 @@ offload_job_completes_a_deferred_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, owner.observed, 1)
 	testing.expect_value(t, owner.after, 3)
 	testing.expect_value(t, owner.result, 42)
-	// The task ended the Deferred; the spare producer is still valid.
 	testing.expect(t, !async.deferred_producer_complete(&owner.spare))
 	async.deferred_producer_release(&owner.spare)
 	async.offload_shutdown(&pool)
@@ -117,7 +109,6 @@ offload_job_completes_a_deferred_once :: proc(t: ^testing.T) {
 	testing.expect(t, async.offload_destroy(&pool) == nil)
 }
 
-// A task that waits for a Deferred completed by racing producer threads.
 Racing_Owner :: struct {
 	task:     async.Task,
 	deferred: async.Deferred,
@@ -154,7 +145,6 @@ racing_produce :: proc(p: ^Racing_Producer) {
 	async.deferred_producer_release(&p.producer)
 }
 
-// Of many producers completing at once, exactly one completion is reported.
 @(test)
 deferred_complete_reports_one_winner :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 10 * time.Second)
@@ -168,7 +158,6 @@ deferred_complete_reports_one_winner :: proc(t: ^testing.T) {
 			resume  = racing_owner_resume,
 			on_done = racing_owner_done,
 		}
-		// The task need not be registered yet.
 		assert(async.deferred_begin(&owner.deferred, &r, &owner.task) == nil)
 		assert(async.spawn(&r, &owner.task) == nil)
 		assert(async.start(&r) == nil)
@@ -195,7 +184,6 @@ deferred_complete_reports_one_winner :: proc(t: ^testing.T) {
 	}
 }
 
-// A task that ends its Deferred in on_done without the work completing.
 Abandoning_Owner :: struct {
 	task:     async.Task,
 	deferred: async.Deferred,
@@ -214,8 +202,6 @@ abandoning_done :: proc(data: rawptr) {
 	sync.post(finished)
 }
 
-// deferred_destroy in on_done leaves no live signal: a producer that completes
-// after the task, its memory and its runtime are freed touches none of them.
 @(test)
 deferred_end_before_on_done_detaches_the_task :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 10 * time.Second)
@@ -239,7 +225,6 @@ deferred_end_before_on_done_detaches_the_task :: proc(t: ^testing.T) {
 		testing.expect(t, async.destroy(r) == nil)
 		free(r, runtime.heap_allocator())
 
-		// The first completion, after everything it once pointed at is gone.
 		testing.expect(t, async.deferred_producer_complete(&producer))
 		testing.expect(t, !async.deferred_producer_complete(&producer))
 		async.deferred_producer_release(&producer)

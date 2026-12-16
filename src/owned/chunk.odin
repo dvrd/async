@@ -2,14 +2,8 @@ package owned
 
 import "core:mem"
 
-// A release callback returns the entire backing storage to its owner. Its
-// user_data (for example, a pool) must survive until release, independently of
-// the producing request's arena. The callback must not mutate the owning queue.
 Release_Proc :: proc(storage: []u8, user_data: rawptr)
 
-// Move-only by convention: copying this value or retaining aliases to data does
-// not create another owner. Use move/take helpers, then destroy the last owner.
-// data may be shorter than storage; byte admission charges the entire backing.
 Chunk :: struct {
 	data: []u8,
 	storage: []u8,
@@ -19,12 +13,8 @@ Chunk :: struct {
 }
 
 Owned_Error :: enum { None, Invalid_Input, Limit_Exceeded }
-// An allocation that failed reports the allocator's own error.
 Error :: union #shared_nil { Owned_Error, mem.Allocator_Error }
 
-// Checks release ownership and that payload bytes lie within charged backing.
-// The caller still must supply an actual live allocation; raw slices cannot
-// prove allocator provenance or protect against separately copied aliases.
 valid :: proc(chunk: ^Chunk) -> bool {
 	if chunk == nil { return false }
 	if len(chunk.data) < 0 || len(chunk.storage) < 0 { return false }
@@ -57,8 +47,6 @@ allocate :: proc(size: int, allocator := context.allocator) -> (chunk: Chunk, er
 	return { data = data, storage = data, allocator = allocator }, {}
 }
 
-// Convenience path for callers whose source cannot outlive the operation.
-// The limit is checked before allocation. Queue admission is still explicit.
 copy_bounded :: proc(
 	data: []u8,
 	limit: int,
@@ -73,8 +61,6 @@ copy_bounded :: proc(
 	return
 }
 
-// Adopts an entire allocation, not an interior subslice. It must have been
-// allocated with allocator and must be individually releasable by that owner.
 take_slice :: proc(source: ^[]u8, allocator := context.allocator) -> (chunk: Chunk, error: Error) {
 	if source == nil || allocator.procedure == nil {return {}, .Invalid_Input}
 	if len(source^) < 0 {return {}, .Invalid_Input}
@@ -84,8 +70,6 @@ take_slice :: proc(source: ^[]u8, allocator := context.allocator) -> (chunk: Chu
 	return
 }
 
-// Moves an array's full capacity and its original allocator without allocating
-// per-chunk metadata. Only successful adoption clears the source array.
 take_dynamic :: proc(source: ^[dynamic]u8) -> (chunk: Chunk, error: Error) {
 	if source == nil {return {}, .Invalid_Input}
 	if source.allocator.procedure == nil { return {}, .Invalid_Input }
@@ -104,8 +88,6 @@ take_dynamic :: proc(source: ^[dynamic]u8) -> (chunk: Chunk, error: Error) {
 	return
 }
 
-// Moves caller-owned pool/custom storage. On invalid arguments, both the
-// original slice and its owner remain unchanged. release receives all storage.
 take_custom :: proc(
 	source: ^[]u8,
 	payload_length: int,
@@ -128,8 +110,6 @@ take_custom :: proc(
 	return
 }
 
-// Whole-owner move. An occupied destination, invalid source or self-move is
-// rejected without changing either owner. A successful move clears the source.
 move :: proc(destination, source: ^Chunk) -> bool {
 	if destination == nil { return false }
 	if source == nil { return false }
@@ -142,8 +122,6 @@ move :: proc(destination, source: ^Chunk) -> bool {
 	return true
 }
 
-// Clears before invoking user code, making repeated/reentrant destruction of
-// this exact owner harmless. Copies of the old struct are still invalid aliases.
 destroy :: proc(chunk: ^Chunk) {
 	if chunk == nil { return }
 

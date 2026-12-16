@@ -1,9 +1,5 @@
 package tls
 
-// An established TLS server holds a record buffer only while it uses it
-// (plan 084): once a record was read and answered, what it owns is its keys,
-// not three record buffers of 16 KiB.
-
 import "core:testing"
 import "core:time"
 

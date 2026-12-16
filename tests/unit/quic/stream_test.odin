@@ -6,8 +6,6 @@ import "core:mem"
 import "core:math/rand"
 import "core:testing"
 
-// An ACK frame carries the delay it is given, and the parser hands it back
-// unscaled beside the range.
 @(test)
 ack_frame_carries_the_ack_delay :: proc(t: ^testing.T) {
 	frame: [32]u8
@@ -27,15 +25,12 @@ ack_frame_carries_the_ack_delay :: proc(t: ^testing.T) {
 	testing.expect_value(t, parsed.ack_delay, u64(0))
 }
 
-// encode_ack writes further ranges as gap and length pairs below the first
-// (RFC 9000 section 19.3.1), and refuses ranges that overlap, touch or climb.
 @(test)
 ack_frame_carries_further_ranges :: proc(t: ^testing.T) {
 	frame: [32]u8
 	ranges := [?][2]u64{{15, 12}, {5, 5}}
 	n, ok := encode_ack(frame[:], 0, 30, 20, 0, ranges[:])
 	testing.expect(t, ok)
-	// Type, largest, delay, count 2, first 10, gap 3 length 3, gap 5 length 0.
 	want := [?]u8{0x02, 30, 0, 2, 10, 3, 3, 5, 0}
 	testing.expect_value(t, n, len(want))
 	for b, i in want {
@@ -47,17 +42,12 @@ ack_frame_carries_further_ranges :: proc(t: ^testing.T) {
 	testing.expect_value(t, parsed.ack_ranges[2], [2]u64{5, 5})
 	bad := [?][2]u64{{19, 18}}
 	_, ok = encode_ack(frame[:], 0, 30, 20, 0, bad[:])
-	testing.expect(t, !ok) // no packet between the ranges
+	testing.expect(t, !ok)
 	bad = {{12, 15}}
 	_, ok = encode_ack(frame[:], 0, 30, 20, 0, bad[:])
-	testing.expect(t, !ok) // smallest above largest
+	testing.expect(t, !ok)
 }
 
-// A packet may carry any number of ACK frames (RFC 9000 section 12.4), and
-// each acknowledgement counts: the ranges of every frame are merged into one
-// descending, disjoint list, the frame with the largest acknowledged packet
-// lends its ACK Delay (the delay of that packet's RTT sample, RFC 9002 section
-// 5.1), and ECN counts survive a later frame without them.
 @(test)
 every_ack_frame_of_a_packet_is_kept :: proc(t: ^testing.T) {
 	payload: [128]u8
@@ -74,7 +64,6 @@ every_ack_frame_of_a_packet_is_kept :: proc(t: ^testing.T) {
 	testing.expect_value(t, parsed.ack_smallest, u64(118))
 	testing.expect_value(t, ack_delay_micros(parsed.ack_delay, K_ACK_DELAY_EXPONENT), 3 * MICROS)
 
-	// The frame order does not matter, and runs that overlap or touch merge.
 	n, ok = encode_ack(payload[:], 0, 110, 100, ack_delay_field(9 * MICROS))
 	testing.expect(t, ok)
 	n, ok = encode_ack(payload[:], n, 120, 111, ack_delay_field(3 * MICROS))
@@ -86,7 +75,6 @@ every_ack_frame_of_a_packet_is_kept :: proc(t: ^testing.T) {
 	testing.expect_value(t, parsed.ack_largest, u64(120))
 	testing.expect_value(t, ack_delay_micros(parsed.ack_delay, K_ACK_DELAY_EXPONENT), 3 * MICROS)
 
-	// A run between kept ones, one bridging two of them, and one below them.
 	ranges := [?][2]u64{{90, 80}, {60, 50}}
 	n, ok = encode_ack(payload[:], 0, 120, 100, 0, ranges[:])
 	testing.expect(t, ok)
@@ -104,7 +92,6 @@ every_ack_frame_of_a_packet_is_kept :: proc(t: ^testing.T) {
 	testing.expect_value(t, parsed.ack_ranges[2], [2]u64{50, 90})
 	testing.expect_value(t, parsed.ack_ranges[3], [2]u64{10, 10})
 
-	// ACK_ECN before a plain ACK that acknowledges further: the counts stay.
 	n, ok = encode_ack(payload[:], 0, 50, 50)
 	testing.expect(t, ok)
 	payload[0] = 0x03
@@ -121,8 +108,6 @@ every_ack_frame_of_a_packet_is_kept :: proc(t: ^testing.T) {
 	testing.expect_value(t, parsed.ack_largest, u64(60))
 	testing.expect_value(t, parsed.ecn_counts, ECN_Counts{ect0 = 7, ect1 = 0, ce = 1})
 
-	// A full list keeps the highest runs: a run below every kept one is
-	// validated and dropped, one above them pushes the lowest out.
 	full: Parsed
 	for i in 0 ..< len(full.ack_ranges) {
 		top := u64(1000 - 3 * i)
@@ -151,12 +136,10 @@ encode_close_writes_the_error_code :: proc(t: ^testing.T) {
 
 @(test)
 close_frame_keeps_the_error_code :: proc(t: ^testing.T) {
-	// Application close, H3_NO_ERROR (0x100), no reason.
 	parsed, ok := parse_frames([]u8{0x1d, 0x41, 0x00, 0x00})
 	testing.expect(t, ok)
 	testing.expect(t, parsed.close && parsed.close_application)
 	testing.expect_value(t, parsed.close_error, u64(0x100))
-	// Transport close: error 7, frame type 0, no reason. encode_close writes this.
 	parsed, ok = parse_frames([]u8{0x1c, 0x07, 0x00, 0x00})
 	testing.expect(t, ok)
 	testing.expect(t, parsed.close && !parsed.close_application)
@@ -176,8 +159,6 @@ path_frames_parse_all_nonces_and_reject_invalid_ids :: proc(t: ^testing.T) {
 	testing.expect(t, !ok)
 }
 
-// A NEW_TOKEN frame with an empty token is a FRAME_ENCODING_ERROR (RFC 9000
-// section 19.7).
 @(test)
 parse_rejects_an_empty_new_token :: proc(t: ^testing.T) {
 	_, ok := parse_frames([]u8{0x07, 0x00})
@@ -308,7 +289,6 @@ stream_pool_blocks_follow_buffered_bytes :: proc(t: ^testing.T) {
 	p := &c.streams
 	testing.expect(t, p.block == POOL_BLOCK && p.quota[.Recv] == 5 && p.slots[.Recv] == 5)
 
-	// Out-of-order bytes take only the blocks they touch, at any base offset.
 	a := &c.bufs[3]
 	a.used = true
 	a.recv_base = 900
@@ -326,26 +306,21 @@ stream_pool_blocks_follow_buffered_bytes :: proc(t: ^testing.T) {
 	win_read(c, a, .Recv, 1000, got[:])
 	testing.expect(t, got == data)
 
-	// Moving the base returns whole blocks; the survivors keep their bytes.
 	win_advance(c, a, .Recv, 2100)
 	a.recv_base = 2100
 	testing.expect_value(t, p.held[.Recv], 1)
 	win_read(c, a, .Recv, 2100, got[:900])
 	testing.expect(t, got[0] == data[1100] && got[899] == data[1999])
-	// The window reaches base + 4096 and wraps around the ring.
 	testing.expect(t, win_reserve(c, a, .Recv, 2100, 2100 + 4096) && p.held[.Recv] == 5)
 	testing.expect_value(t, win_missing(c, a, .Recv, 2100, 2100 + 4096), 0)
 
-	// The pool is shared: a second record finds it empty until the first lets go.
 	b := &c.bufs[4]
 	b.used = true
 	testing.expect_value(t, win_missing(c, b, .Recv, 0, 10), 1)
 	testing.expect(t, !win_reserve(c, b, .Recv, 0, 10) && pool_room(c, .Recv) == 0)
-	// Receive blocks do not come out of the send quota.
 	testing.expect(t, win_reserve(c, b, .Send, 0, 10) && p.held[.Send] == 1)
 	win_clear(c, a, .Recv)
 	testing.expect(t, p.held[.Recv] == 0 && win_reserve(c, b, .Recv, 0, 10))
-	// A returned block comes back zeroed, bitmaps included.
 	testing.expect(t, !win_bit(c, b, .Recv, PRESENT, 5))
 	win_read(c, b, .Recv, 0, got[:10])
 	for v in got[:10] {testing.expect_value(t, v, u8(0))}
@@ -367,7 +342,6 @@ stream_pool_acknowledgment_and_retry_bits_stay_disjoint :: proc(t: ^testing.T) {
 	win_retry(c, b, 1100, 50)
 	testing.expect(t, b.retry_pending)
 	testing.expect_value(t, win_run(c, b, .Send, .Retry, 1000, 256, false), 100)
-	// Acknowledging clears the retry mark, and an acknowledged byte is not marked again.
 	testing.expect_value(t, send_ack(c, b, 1090, 30), 30)
 	testing.expect_value(t, send_ack(c, b, 1090, 40), 10)
 	testing.expect_value(t, win_run(c, b, .Send, .Retry, 1000, 256, false), 130)
@@ -375,10 +349,8 @@ stream_pool_acknowledgment_and_retry_bits_stay_disjoint :: proc(t: ^testing.T) {
 	win_retry(c, b, 1000, 256)
 	testing.expect_value(t, win_run(c, b, .Send, .Retry, 1000, 256, true), 90)
 	testing.expect_value(t, win_run(c, b, .Send, .Retry, 1090, 166, false), 40)
-	// Compaction releases the acknowledged prefix and an idle stream holds nothing.
 	testing.expect_value(t, send_ack(c, b, 1000, 256), 216)
 	testing.expect(t, b.n == 0 && b.send_base == 1256 && p.held[.Send] == 0)
-	// Every record can hold a full default window in both directions at once.
 	for &r in c.bufs {
 		r = {
 			used      = true,
@@ -392,9 +364,6 @@ stream_pool_acknowledgment_and_retry_bits_stay_disjoint :: proc(t: ^testing.T) {
 	testing.expect(t, p.held[.Send] == 0 && p.held[.Recv] == 0)
 }
 
-// Data past a known final size, or a changed final size, closes the
-// connection with FINAL_SIZE_ERROR (RFC 9000 section 4.5); STREAM on a stream
-// this endpoint only sends on, with STREAM_STATE_ERROR (section 19.8).
 @(test)
 receive_stream_fails_final_size_and_state_violations :: proc(t: ^testing.T) {
 	data := [5]u8{1, 2, 3, 4, 5}
@@ -419,12 +388,10 @@ receive_stream_fails_final_size_and_state_violations :: proc(t: ^testing.T) {
 	cid_fixture(c)
 	pool_small(c, context.allocator)
 	defer pool_release(c)
-	// The fixture is a client: 2 is its own unidirectional stream.
 	_, oe := open_local(c, 2)
 	testing.expect_value(t, oe, Connection_Error.None)
 	testing.expect_value(t, receive_stream(c, {id = 2, data = data[:]}), Connection_Error.Protocol)
 	testing.expect_value(t, c.fail_code, u64(0x5))
-	// A stream of this endpoint it has not opened yet.
 	d := new(Connection)
 	defer free(d)
 	cid_fixture(d)
@@ -434,9 +401,6 @@ receive_stream_fails_final_size_and_state_violations :: proc(t: ^testing.T) {
 	testing.expect_value(t, d.fail_code, u64(0x5))
 }
 
-// RFC 9000 sections 19.11 and 19.14: a MAX_STREAMS or STREAMS_BLOCKED value
-// above 2^60 cannot name a stream and is a frame encoding error. 2^60 itself
-// is the largest valid one.
 @(test)
 parse_rejects_stream_counts_past_2_60 :: proc(t: ^testing.T) {
 	for kind in ([]u8{0x12, 0x13, 0x16, 0x17}) {
@@ -453,9 +417,6 @@ parse_rejects_stream_counts_past_2_60 :: proc(t: ^testing.T) {
 	}
 }
 
-// STREAM_DATA_BLOCKED keeps the stream it names, so the connection can check
-// that stream's state (RFC 9000 section 19.13). DATA_BLOCKED and
-// STREAMS_BLOCKED are advisory and only elicit an acknowledgment.
 @(test)
 parse_keeps_the_stream_of_stream_data_blocked :: proc(t: ^testing.T) {
 	p, ok := parse_frames([]u8{0x15, 0x04, 0x0a, 0x15, 0x09, 0x00, 0x14, 0x05, 0x16, 0x02})
@@ -470,13 +431,8 @@ parse_keeps_the_stream_of_stream_data_blocked :: proc(t: ^testing.T) {
 	testing.expect(t, !ok, "STREAM_DATA_BLOCKED without its limit")
 }
 
-// RFC 9000 section 19.3.1: ACK ranges are computed downward from the largest
-// acknowledged; a range or gap that would make a packet number negative is
-// FRAME_ENCODING_ERROR, as is a frame that ends inside a field.
 @(test)
 parse_rejects_bad_ack_ranges_and_truncation :: proc(t: ^testing.T) {
-	// Largest 10, delay 0, one more range, first range 2: [8, 10]; gap 1,
-	// range 3: [2, 5].
 	valid := []u8{0x02, 10, 0, 1, 2, 1, 3}
 	p, ok := parse_frames(valid)
 	testing.expect(t, ok && p.ack)
@@ -487,21 +443,19 @@ parse_rejects_bad_ack_ranges_and_truncation :: proc(t: ^testing.T) {
 		_, ok = parse_frames(valid[:i])
 		testing.expect(t, !ok, "an ACK frame cut inside a field")
 	}
-	// The gap reaches packet 0 exactly, with a range of one packet.
 	p, ok = parse_frames([]u8{0x02, 10, 0, 1, 2, 6, 0})
 	testing.expect(t, ok)
 	testing.expect_value(t, p.ack_ranges[1], [2]u64{0, 0})
 	cases := [?][]u8 {
-		{0x02, 5, 0, 0, 6}, // first range past the largest
-		{0x02, 10, 0, 1, 2, 7, 0}, // gap below packet 0
-		{0x02, 10, 0, 1, 2, 1, 6}, // range below packet 0
-		{0x02, 1, 0, 1, 0, 0, 0}, // no room for any gap under packet 1
+		{0x02, 5, 0, 0, 6},
+		{0x02, 10, 0, 1, 2, 7, 0},
+		{0x02, 10, 0, 1, 2, 1, 6},
+		{0x02, 1, 0, 1, 0, 0, 0},
 	}
 	for c in cases {
 		_, ok = parse_frames(c)
 		testing.expect(t, !ok, "an ACK range below packet 0")
 	}
-	// ACK_ECN carries three counts after the ranges; each must be present.
 	ecn := []u8{0x03, 10, 0, 0, 2, 1, 2, 3}
 	p, ok = parse_frames(ecn)
 	testing.expect(t, ok && p.ack_ecn)
@@ -512,9 +466,6 @@ parse_rejects_bad_ack_ranges_and_truncation :: proc(t: ^testing.T) {
 	}
 }
 
-// RFC 9000 section 13.3: a lost BLOCKED frame is sent again only while the
-// limit it reported still holds; once the peer raised it there is nothing
-// to report.
 @(test)
 lost_blocked_frames_are_due_only_while_the_limit_holds :: proc(t: ^testing.T) {
 	c := new(Connection)
@@ -557,13 +508,10 @@ lost_blocked_frames_are_due_only_while_the_limit_holds :: proc(t: ^testing.T) {
 	buf.send_limit = 900
 	mark_retry(c, {id = 0, stream_blocked = true})
 	testing.expect(t, !buf.blocked_dirty)
-	// A packet that carried a BLOCKED frame and MAX_DATA still resends MAX_DATA.
 	mark_retry(c, {data_blocked = true, max_data = true})
 	testing.expect(t, c.max_data_dirty && !c.data_blocked_dirty)
 }
 
-// The journal takes the lowest free entry, counts the entries in use, and
-// its walks end at the last entry in use; a full journal refuses.
 @(test)
 journal_keeps_its_entries_low_and_counted :: proc(t: ^testing.T) {
 	c := new(Connection)
@@ -592,8 +540,6 @@ journal_keeps_its_entries_low_and_counted :: proc(t: ^testing.T) {
 	testing.expect(t, c.tx_end == 0 && c.tx_used == 0 && len(journal(c)) == 0)
 }
 
-// A probe timeout sends again every frame of the oldest packet, which may
-// carry several streams' frames, and nothing of later packets.
 @(test)
 retry_oldest_marks_every_frame_of_the_oldest_packet :: proc(t: ^testing.T) {
 	c := new(Connection)
@@ -606,8 +552,6 @@ retry_oldest_marks_every_frame_of_the_oldest_packet :: proc(t: ^testing.T) {
 	c.peer_bidi_streams = 2
 	c.streams_blocked[0] = true
 	c.streams_blocked_at[0] = streams_limit(c, 0)
-	// Packets are numbered in the order they are sent, but the journal
-	// reuses its lowest free entry: the oldest packet is not the first entry.
 	testing.expect(t, record_tx(c, {pn = 3}))
 	testing.expect(t, record_tx(c, {pn = 5, data_blocked = true}))
 	testing.expect(t, record_tx(c, {pn = 5, streams_blocked = {true, false}}))
@@ -623,9 +567,6 @@ retry_oldest_marks_every_frame_of_the_oldest_packet :: proc(t: ^testing.T) {
 	testing.expect(t, c.done_sent, "a later packet was marked")
 }
 
-// RFC 9000 section 12.4 puts no limit on how many frames of one kind a packet
-// carries. Frames past a full list stay in the payload, and the walk reads
-// every one of them in order.
 @(test)
 parse_accepts_more_frames_than_one_list_holds :: proc(t: ^testing.T) {
 	frame: [2048]u8
@@ -758,16 +699,11 @@ parse_accepts_more_frames_than_one_list_holds :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, n, 17)
 
-	// A frame with a real encoding error past a full list still fails the
-	// whole payload.
 	frame[at] = 0x11
 	_, ok = parse_frames(frame[:at + 1])
 	testing.expect(t, !ok)
 }
 
-// Every frame a 1-RTT packet may carry, encoded whole, parses; each proper
-// prefix of it is a frame cut short, a FRAME_ENCODING_ERROR (RFC 9000
-// section 12.4). Each encoding names its length, so no prefix is a frame.
 @(test)
 parse_frames_rejects_every_truncation_and_bad_field :: proc(t: ^testing.T) {
 	cid_frame: [1 + 1 + 1 + 1 + 8 + 16]u8
@@ -815,29 +751,18 @@ parse_frames_rejects_every_truncation_and_bad_field :: proc(t: ^testing.T) {
 	}
 
 	bad := [?][]u8 {
-		// ACK: a first range larger than the largest acknowledged.
 		{0x02, 0x05, 0x00, 0x00, 0x06},
-		// ACK: a gap below packet number 0.
 		{0x02, 0x05, 0x00, 0x01, 0x04, 0x00, 0x00},
-		// ACK: a range below packet number 0.
 		{0x02, 0x05, 0x00, 0x01, 0x00, 0x00, 0x04},
-		// Frame types this endpoint does not know, and a two-byte encoding of
-		// PING (frame types are minimally encoded).
 		{0x1f},
 		{0x21},
 		{0x40, 0x01},
-		// STREAM data past the end of the packet.
 		{0x0e, 0x04, 0x00, 0x05, 0xaa},
-		// CRYPTO data past the end of the packet.
 		{0x06, 0x00, 0x03, 0xaa},
-		// NEW_CONNECTION_ID with a 21-byte connection ID, and with Retire Prior
-		// To past its Sequence Number.
 		{0x18, 0x01, 0x00, 21},
 		{0x18, 0x01, 0x02, 0x01, 0xaa},
-		// MAX_STREAMS above 2^60.
 		{0x12, 0xd0, 0, 0, 0, 0, 0, 0, 1},
 		{0x13, 0xd0, 0, 0, 0, 0, 0, 0, 1},
-		// A close reason past the end of the packet.
 		{0x1c, 0x01, 0x00, 0x03, 'h', 'i'},
 	}
 	for frame in bad {
@@ -848,8 +773,6 @@ parse_frames_rejects_every_truncation_and_bad_field :: proc(t: ^testing.T) {
 	testing.expect(t, ok && p.max_streams_bidi && p.max_streams_bidi_value == u64(1) << 60)
 }
 
-// DATA_BLOCKED, STREAM_DATA_BLOCKED and STREAMS_BLOCKED are advisory: they
-// parse, change nothing, and make the packet ack-eliciting.
 @(test)
 parse_accepts_and_ignores_blocked_frames :: proc(t: ^testing.T) {
 	for frame in ([?][]u8{{0x14, 0x05}, {0x15, 0x04, 0x05}, {0x16, 0x05}, {0x17, 0x05}}) {
@@ -860,8 +783,6 @@ parse_accepts_and_ignores_blocked_frames :: proc(t: ^testing.T) {
 	}
 }
 
-// send_acknowledged reports a stream's acknowledged prefix and FIN, and says
-// when the connection holds no record of the stream to tell from.
 @(test)
 send_acknowledged_reports_the_acknowledged_prefix_and_fin :: proc(t: ^testing.T) {
 	c: Connection
@@ -889,12 +810,6 @@ send_acknowledged_reports_the_acknowledged_prefix_and_fin :: proc(t: ^testing.T)
 	testing.expect(t, !acknowledged && !known, "another stream is unknown")
 }
 
-// Fixed seed, bounded rounds: packet payloads of one to six frames chosen
-// from every frame type parse_frames reads (ACK from encode_ack, the rest
-// written as literal bytes), then flipped, overwritten, truncated and noise
-// copies. The parser must return false, or counts within their arrays, the
-// payload it was given and data slices inside it; the unmutated seed must
-// parse.
 @(test)
 parse_frames_survives_mutated_and_random_payloads :: proc(t: ^testing.T) {
 	state := u64(0x2545f4914f6cdd1d)
@@ -964,7 +879,6 @@ parse_frames_survives_mutated_and_random_payloads :: proc(t: ^testing.T) {
 	log.infof("parse_frames: %d of %d rounds accepted", accepted, FUZZ_ROUNDS)
 }
 
-// The set holds the packet numbers added, nearby and far apart, and no other.
 @(test)
 packet_set_holds_what_was_added :: proc(t: ^testing.T) {
 	set: Packet_Set
@@ -984,8 +898,6 @@ packet_set_holds_what_was_added :: proc(t: ^testing.T) {
 	testing.expect(t, !packet_set_has(&set, 65), "65 is not")
 }
 
-// readable_ids lists, in ascending order, the records with bytes, an end or
-// a reset to read, as next_readable gives them one at a time.
 @(test)
 readable_ids_lists_what_next_readable_gives :: proc(t: ^testing.T) {
 	c := new(Connection)
@@ -1018,9 +930,6 @@ readable_ids_lists_what_next_readable_gives :: proc(t: ^testing.T) {
 	testing.expect(t, find_buf(c, 4) == nil && find_buf(c, 40) != nil, "4 released")
 }
 
-// bit_bytes walks a bit range in pieces: a word from the range's first byte
-// wherever eight bytes fit in the bitmap, whatever the alignment, else a byte,
-// each with the mask of the range's bits in it.
 @(test)
 bit_bytes_masks_each_touched_piece :: proc(t: ^testing.T) {
 	Want :: struct {
@@ -1040,7 +949,6 @@ bit_bytes_masks_each_touched_piece :: proc(t: ^testing.T) {
 		{16, 9, 32, {{2, 0x1ff, 8}}},
 		{8, 64, 32, {{1, max(u64), 8}}},
 		{4, 140, 32, {{0, max(u64) &~ 0xf, 8}, {8, max(u64), 8}, {16, 0xffff, 8}}},
-		// Near the bitmap's end a word would not fit: bytes.
 		{5, 12, 3, {{0, 0xe0, 1}, {1, 0xff, 1}, {2, 0x01, 1}}},
 		{60, 20, 10, {{7, 0xf0, 1}, {8, 0xff, 1}, {9, 0xff, 1}}},
 		{4, 70, 10, {{0, max(u64) &~ 0xf, 8}, {8, 0xff, 1}, {9, 0x03, 1}}},
@@ -1060,9 +968,6 @@ bit_bytes_masks_each_touched_piece :: proc(t: ^testing.T) {
 	}
 }
 
-// Random marks of received bytes, and acknowledgments and retries of sent
-// ones, over windows that span blocks agree, bit for bit and in the counts
-// they return, with a model of one bool per byte.
 @(test)
 window_bitmaps_agree_with_a_byte_model :: proc(t: ^testing.T) {
 	SPAN :: CONNECTION_STREAM_BYTES
@@ -1121,7 +1026,6 @@ window_bitmaps_agree_with_a_byte_model :: proc(t: ^testing.T) {
 		}
 	}
 
-	// win_run counts the leading bits equal to value.
 	for _ in 0 ..< 2000 {
 		at := rand.int_max(SPAN)
 		n := rand.int_max(SPAN - at + 1)
@@ -1144,8 +1048,6 @@ window_bitmaps_agree_with_a_byte_model :: proc(t: ^testing.T) {
 	}
 }
 
-// A record counts the blocks its rings hold through reserve, advance and
-// clear, and the pool's count agrees.
 @(test)
 record_counts_the_blocks_it_holds :: proc(t: ^testing.T) {
 	c := new(Connection)
@@ -1166,9 +1068,6 @@ record_counts_the_blocks_it_holds :: proc(t: ^testing.T) {
 	release_record(c, b)
 }
 
-// A walk reads the parsed payload in place and goes on past a full list:
-// every frame of the kind comes out once, in order, and the parsed payload
-// it started from is left as it was.
 @(test)
 parsed_walk_reads_past_a_full_list_in_place :: proc(t: ^testing.T) {
 	FRAMES :: 40
@@ -1196,9 +1095,6 @@ parsed_walk_reads_past_a_full_list_in_place :: proc(t: ^testing.T) {
 	testing.expect_value(t, parsed.retire_ids[0], u64(0))
 }
 
-// A STREAM frame written as its header and then its data in place is the
-// frame encode_stream writes whole; a header with no room for its data is
-// refused.
 @(test)
 encode_stream_header_leaves_room_for_the_data :: proc(t: ^testing.T) {
 	data := [?]u8{1, 2, 3, 4, 5}
@@ -1218,10 +1114,6 @@ encode_stream_header_leaves_room_for_the_data :: proc(t: ^testing.T) {
 	testing.expect(t, !sok, "no room for the data")
 }
 
-// A stream's send blocks are one run from the block its base is in: writes
-// append, compaction frees from the base. win_missing counts what a range
-// needs beyond that run without walking it (a test build checks it against
-// the walk), through writes, compaction and a reset.
 @(test)
 send_blocks_are_one_run_from_the_base :: proc(t: ^testing.T) {
 	c := new(Connection)
@@ -1246,12 +1138,10 @@ send_blocks_are_one_run_from_the_base :: proc(t: ^testing.T) {
 	lo, hi := win_send_held(c, b)
 	testing.expect(t, lo == 3 && hi == 6, "blocks 3, 4 and 5")
 
-	// The next write needs only the blocks past the run.
 	testing.expect_value(t, win_missing(c, b, .Send, b.send_base + block, b.send_base + 4 * block), 2)
 	testing.expect(t, win_reserve(c, b, .Send, b.send_base + block, b.send_base + 4 * block))
 	testing.expect_value(t, b.held[.Send], 5)
 
-	// Compaction frees the run's first blocks; the run starts at the new base.
 	to := b.send_base + 2 * block
 	win_advance(c, b, .Send, to)
 	b.send_base = to
@@ -1264,15 +1154,12 @@ send_blocks_are_one_run_from_the_base :: proc(t: ^testing.T) {
 	testing.expect_value(t, win_missing(c, b, .Send, to, to + block), 2)
 }
 
-// A packet the property test sent: up to three frames, of streams of its
-// own choosing.
 Ack_Model_Packet :: struct {
 	pn:      u64,
 	count:   int,
 	streams: [3]int,
 	offsets: [3]u64,
 	sizes:   [3]int,
-	// Acknowledged, or declared lost: either way gone from the journal.
 	gone:    bool,
 }
 
@@ -1280,23 +1167,12 @@ ACK_MODEL_STREAMS :: 3
 ACK_MODEL_WINDOW :: 4096
 ACK_MODEL_BYTES :: 1 << 15
 
-// One stream of the model: one bool per byte ever written.
 Ack_Model_Stream :: struct {
 	written:      int,
 	acked, retry: [ACK_MODEL_BYTES]bool,
-	// The first byte not acknowledged: the frontier compaction keeps.
 	base:         int,
 }
 
-// Random writes, sends (fresh bytes and retransmissions), acknowledgments
-// and losses over three streams agree with a model of one bool per byte:
-// the acknowledged frontier (send_base), the bitmaps above it, the count of
-// bytes acknowledged out of order and the bytes marked for retry are what
-// marking every acknowledgment bit by bit, as the bitmaps alone did, gives.
-// ACKs carry random ranges, added in any order, overlapping, repeating
-// packets acknowledged or lost before, and spanning retransmissions;
-// acknowledge_tx checks its journal search against a full scan and send_ack
-// its count against the bitmaps on every call (ODIN_TEST).
 @(test)
 acknowledgment_frontier_agrees_with_a_byte_model :: proc(t: ^testing.T) {
 	c := new(Connection)
@@ -1327,7 +1203,6 @@ acknowledgment_frontier_agrees_with_a_byte_model :: proc(t: ^testing.T) {
 	for step in 0 ..< 20000 {
 		switch rand.int_max(10) {
 		case 0, 1:
-			// Write: the application hands a stream more bytes.
 			s := rand.int_max(ACK_MODEL_STREAMS)
 			b := find_buf(c, ids[s])
 			k := min(1 + rand.int_max(3000), ACK_MODEL_WINDOW - b.n, ACK_MODEL_BYTES - model[s].written)
@@ -1337,8 +1212,6 @@ acknowledgment_frontier_agrees_with_a_byte_model :: proc(t: ^testing.T) {
 				model[s].written += k
 			}
 		case 2, 3, 4:
-			// Send: a packet takes what streams have due, retries first, as
-			// send_owned_stream does.
 			if c.tx_used + 3 > len(c.tx) {
 				continue
 			}
@@ -1380,8 +1253,6 @@ acknowledgment_frontier_agrees_with_a_byte_model :: proc(t: ^testing.T) {
 				next_pn += 1
 			}
 		case 5, 6, 7:
-			// Acknowledge: random ranges over the packets sent so far, some
-			// of them acknowledged or lost already.
 			if next_pn == 0 {
 				continue
 			}
@@ -1415,7 +1286,6 @@ acknowledgment_frontier_agrees_with_a_byte_model :: proc(t: ^testing.T) {
 				}
 			}
 		case 8, 9:
-			// Lose: one packet in flight is declared lost, as sync_tx does.
 			alive := 0
 
 			for pkt in packets {
@@ -1510,11 +1380,6 @@ acknowledgment_frontier_agrees_with_a_byte_model :: proc(t: ^testing.T) {
 	}
 }
 
-// The peer chooses an ACK's ranges. However it splits them, an ACK costs a
-// search per range and a step per journal entry it walks, within TX_ORDER
-// plus a search per range, and takes no memory: here a journal full of
-// one-frame packets, half of them lost out of order, and an ACK of the
-// largest number of ranges, every other packet.
 @(test)
 acknowledgment_work_is_bounded_under_fragmented_ranges :: proc(t: ^testing.T) {
 	c := new(Connection)
@@ -1526,8 +1391,6 @@ acknowledgment_work_is_bounded_under_fragmented_ranges :: proc(t: ^testing.T) {
 	b.n = CONNECTION_STREAM_BYTES
 	pn: u64 = 0
 
-	// Many rounds of sends and losses leave the order full of entries that
-	// are no longer live, which it squeezes out as it goes.
 	for round in 0 ..< 8 {
 		for c.tx_used < len(c.tx) {
 			testing.expect(t, record_tx(c, {pn = pn, id = 0, offset = 0, n = 1}))
@@ -1571,9 +1434,6 @@ acknowledgment_work_is_bounded_under_fragmented_ranges :: proc(t: ^testing.T) {
 	testing.expect_value(t, tracker.total_allocation_count, 0)
 }
 
-// An ACK of one range costs a search and a step per entry the range holds,
-// however full the journal: here ten of TX_FRAMES one-frame packets, where
-// the scan it replaced compared every entry.
 @(test)
 acknowledgment_of_one_range_walks_only_its_entries :: proc(t: ^testing.T) {
 	c := new(Connection)
@@ -1598,11 +1458,6 @@ acknowledgment_of_one_range_walks_only_its_entries :: proc(t: ^testing.T) {
 	}
 }
 
-// The journal's order holds every entry in use exactly once, by packet
-// number, through random sends of one to PACKET_STREAM_FRAMES frames,
-// acknowledgments and losses in any order: it stays within TX_ORDER by
-// squeezing out the entries no longer live, starts at a live entry after
-// every trim, and empties with the journal.
 @(test)
 journal_order_holds_every_entry_in_use_by_number :: proc(t: ^testing.T) {
 	c := new(Connection)
@@ -1662,11 +1517,6 @@ journal_order_holds_every_entry_in_use_by_number :: proc(t: ^testing.T) {
 	testing.expect(t, c.tx_order_lo == 0 && c.tx_order_n == 0)
 }
 
-// send_ack takes an acknowledgment at the frontier, with nothing
-// acknowledged above it, by moving the frontier alone. One above the
-// frontier marks its bits and counts them (send_acked), and the one that
-// closes the gap compacts the prefix at once, so the byte at the frontier is
-// never acknowledged: send_acknowledged need not look.
 @(test)
 send_ack_moves_the_frontier_and_counts_what_is_acknowledged_above_it :: proc(t: ^testing.T) {
 	c := new(Connection)
@@ -1678,29 +1528,23 @@ send_ack_moves_the_frontier_and_counts_what_is_acknowledged_above_it :: proc(t: 
 	b.n = 256
 	b.sent = 256
 
-	// In order: the frontier moves and the block wholly below it goes back.
 	testing.expect_value(t, send_ack(c, b, 0, 130), 130)
 	testing.expect(t, b.send_base == 130 && b.n == 126 && b.sent == 126 && b.send_acked == 0)
 	testing.expect_value(t, b.held[.Send], 1)
 	testing.expect_value(t, win_count(c, b, .Send, .Acked, 130, 126), 0)
 
-	// Above the frontier: marked and counted once each.
 	testing.expect_value(t, send_ack(c, b, 200, 20), 20)
 	testing.expect_value(t, send_ack(c, b, 210, 20), 10)
 	testing.expect_value(t, send_ack(c, b, 240, 5), 5)
 	testing.expect(t, b.send_base == 130 && b.send_acked == 35)
 	testing.expect(t, send_frontier_open(c, b))
 
-	// Part of the gap: the frontier moves to the next unacknowledged byte.
 	testing.expect_value(t, send_ack(c, b, 130, 70), 70)
 	testing.expect(t, b.send_base == 230 && b.n == 26 && b.send_acked == 5)
 
-	// The rest, overlapping what was acknowledged: the stream holds nothing.
 	testing.expect_value(t, send_ack(c, b, 230, 26), 21)
 	testing.expect(t, b.send_base == 256 && b.n == 0 && b.send_acked == 0 && b.held[.Send] == 0)
 
-	// A stream whose first byte is not acknowledged is not known to be read,
-	// whatever is acknowledged after it.
 	d := new_record(c, 4)
 	testing.expect(t, win_reserve(c, d, .Send, 0, 100))
 	d.n = 100
@@ -1713,8 +1557,6 @@ send_ack_moves_the_frontier_and_counts_what_is_acknowledged_above_it :: proc(t: 
 	testing.expect(t, acknowledged && known)
 }
 
-// win_count counts the set bits of a range across blocks; bytes without a
-// block have none.
 @(test)
 win_count_counts_set_bits_across_blocks :: proc(t: ^testing.T) {
 	c := new(Connection)
@@ -1733,9 +1575,6 @@ win_count_counts_set_bits_across_blocks :: proc(t: ^testing.T) {
 	testing.expect_value(t, win_count(c, b, .Send, .Acked, 2 * SMALL_BLOCK, SMALL_BLOCK), 0)
 }
 
-// An acknowledged RESET_STREAM gives the retained bytes up, the count of
-// those acknowledged out of order with them, and a later acknowledgment of
-// data the reset abandoned changes nothing.
 @(test)
 acknowledged_reset_drops_the_out_of_order_count :: proc(t: ^testing.T) {
 	c := new(Connection)
@@ -1772,8 +1611,6 @@ acknowledged_reset_drops_the_out_of_order_count :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.tx_used, 0)
 }
 
-// The journal's order holds every entry in use exactly once, by number:
-// [lo, n) sorted, starting at a live entry, as many live entries as in use.
 journal_order_valid :: proc(c: ^Connection) -> bool {
 	lo, n := c.tx_order_lo, c.tx_order_n
 	ok := lo <= n && n <= TX_ORDER
@@ -1788,8 +1625,6 @@ journal_order_valid :: proc(c: ^Connection) -> bool {
 	return ok && live == c.tx_used
 }
 
-// Sends one packet of JOURNAL_PACKET_FRAMES journal entries, held by the
-// model in app_pkts slot.
 journal_send_held :: proc(t: ^testing.T, c: ^Connection, slot: int, pn: u64) {
 	for _ in 0 ..< JOURNAL_PACKET_FRAMES {
 		testing.expect(t, record_tx(c, {pn = pn, done = true}))
@@ -1798,7 +1633,6 @@ journal_send_held :: proc(t: ^testing.T, c: ^Connection, slot: int, pn: u64) {
 	c.app_pkts[slot] = {active = true, number = pn, stream_slot = -1}
 }
 
-// Drops the entries of every other packet in app_pkts, as an ACK does.
 journal_acknowledge_every_other :: proc(c: ^Connection) {
 	for &p, slot in c.app_pkts {
 		if !p.active || slot % 2 == 0 {
@@ -1817,9 +1651,6 @@ journal_acknowledge_every_other :: proc(c: ^Connection) {
 	journal_trim(c)
 }
 
-// A journal whose order is full, TX_ORDER entries of which half are no
-// longer live, with CONNECTION_PACKETS packets of JOURNAL_PACKET_FRAMES
-// entries each in flight, held by the model in app_pkts.
 journal_order_full_fixture :: proc(t: ^testing.T, c: ^Connection) -> (next: u64) {
 	for slot in 0 ..< CONNECTION_PACKETS {
 		journal_send_held(t, c, slot, next)
@@ -1843,10 +1674,6 @@ journal_order_full_fixture :: proc(t: ^testing.T, c: ^Connection) -> (next: u64)
 	return next
 }
 
-// With the journal's order full, the packets an ACK shows lost
-// (journal_lost) and those a sweep finds gone from the model (sync_tx) have
-// their entries retried and dropped; the order stays valid without a
-// squeeze, and squeezes once the next packet is recorded.
 @(test)
 journal_retry_finds_lost_entries_with_the_order_full :: proc(t: ^testing.T) {
 	c := new(Connection)
@@ -1881,7 +1708,6 @@ journal_retry_finds_lost_entries_with_the_order_full :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.tx_order_n, TX_ORDER)
 	testing.expect(t, journal_order_valid(c))
 	testing.expect_value(t, journal_unheld(c), 0)
-	// A lost packet already retried, or never in the journal, changes nothing.
 	journal_lost(c, []u64{lost[0], next + 10})
 	testing.expect_value(t, c.tx_used, len(c.tx) - 16 * JOURNAL_PACKET_FRAMES)
 	journal_send_held(t, c, 0, next)
@@ -1890,10 +1716,6 @@ journal_retry_finds_lost_entries_with_the_order_full :: proc(t: ^testing.T) {
 	testing.expect(t, journal_order_valid(c))
 }
 
-// A rejected 0-RTT attempt (confirm_early) retires every early packet in
-// the model and clears the journal and its order, full as it may be: the
-// rejected packets' numbers then find nothing, by ACK or by loss, and the
-// numbers after them go on in a fresh order.
 @(test)
 journal_clear_after_a_rejected_0rtt_forgets_every_entry :: proc(t: ^testing.T) {
 	c := new(Connection)
@@ -1924,10 +1746,6 @@ journal_clear_after_a_rejected_0rtt_forgets_every_entry :: proc(t: ^testing.T) {
 	testing.expect(t, journal_order_valid(c))
 }
 
-// The peer chooses how many runs an ACK frame lists. Whatever it sends, the
-// parse takes a step per run of a frame and keeps the highest ACK_RANGES:
-// here the largest datagram, one ACK frame of runs of a single packet with a
-// single packet between them, two octets each.
 @(test)
 ack_frame_of_tiny_ranges_parses_in_a_step_each :: proc(t: ^testing.T) {
 	datagram := make([]u8, K_MAX_DATAGRAM)
@@ -1945,8 +1763,8 @@ ack_frame_of_tiny_ranges_parses_in_a_step_each :: proc(t: ^testing.T) {
 	}
 
 	for _ in 0 ..< count {
-		datagram[at] = 0 // gap
-		datagram[at + 1] = 0 // length
+		datagram[at] = 0
+		datagram[at + 1] = 0
 		at += 2
 	}
 
@@ -1962,13 +1780,8 @@ ack_frame_of_tiny_ranges_parses_in_a_step_each :: proc(t: ^testing.T) {
 		testing.expect_value(t, r, [2]u64{pn, pn})
 	}
 
-	// A step for each run.
 	testing.expectf(t, ack_steps <= int(count) + 1, "%d steps", ack_steps)
 
-	// Against the packets held, as ingest parses, the runs kept are the
-	// highest and every one that acknowledges a packet held, here 64 spread
-	// over the frame (its work is bounded with the others', ack_work_per_
-	// octet_is_bounded).
 	c := new(Connection)
 	defer free(c)
 	pns: [CONNECTION_PACKETS]u64
@@ -1989,10 +1802,6 @@ ack_frame_of_tiny_ranges_parses_in_a_step_each :: proc(t: ^testing.T) {
 	}
 }
 
-// The largest datagram of ACK frames: the first acknowledges ACK_RANGES runs
-// of one packet, every fourth number from 260 down; the others, five octets
-// each, acknowledge one packet between two of those runs, 258, 254, ..., 6,
-// over and over. Returns its length and how many one-run frames it holds.
 ack_frames_between_runs :: proc(datagram: []u8) -> (at, frames: int) {
 	top := u64(4 * ACK_RANGES)
 	datagram[at] = 0x02
@@ -2003,7 +1812,7 @@ ack_frames_between_runs :: proc(datagram: []u8) -> (at, frames: int) {
 	}
 
 	for _ in 1 ..< ACK_RANGES {
-		at, _ = put_varint(datagram, at, 2) // gap: three packets between
+		at, _ = put_varint(datagram, at, 2)
 		at, _ = put_varint(datagram, at, 0)
 	}
 
@@ -2022,15 +1831,6 @@ ack_frames_between_runs :: proc(datagram: []u8) -> (at, frames: int) {
 	return
 }
 
-// Without the packets held, runs of later ACK frames of the same packet are
-// placed among the kept ones by search, moving the runs below, ACK_RANGES of
-// them a packet; past that a run placed gives up every run below it.
-//
-// The first frame keeps 260, 256, ..., 4. The next 64 place 258, 254, ...,
-// 6, each giving up the lowest kept run, and the 65th, 258 again, merges.
-// From then on a placed run gives up the runs below it, and the runs after
-// it are appended below, a step each: the last time round, 258 gives up all
-// but 260, and the frames after it append 254 down to 210.
 @(test)
 ack_frames_of_one_packet_place_a_bounded_number_of_runs :: proc(t: ^testing.T) {
 	datagram := make([]u8, K_MAX_DATAGRAM)
@@ -2050,17 +1850,11 @@ ack_frames_of_one_packet_place_a_bounded_number_of_runs :: proc(t: ^testing.T) {
 		testing.expect_value(t, parsed.ack_ranges[i], [2]u64{pn, pn})
 	}
 
-	// A step per run, and for each run placed a search and the runs it moves.
 	search := int(bits.log2(uint(ACK_RANGES))) + 1
 	bound := ACK_RANGES + frames + ACK_RANGES * (search + ACK_RANGES)
 	testing.expectf(t, ack_steps <= bound, "%d steps, bound %d", ack_steps, bound)
 }
 
-// Given the packets held, as ingest parses, the same frames keep every run
-// that acknowledges a packet held and the highest, and give up only runs
-// that hold none: here the 64 packets between the first frame's runs, 258
-// down to 6 (its work is bounded with the others', ack_work_per_octet_is_
-// bounded).
 @(test)
 ack_frames_of_one_packet_keep_every_run_that_holds_a_packet :: proc(t: ^testing.T) {
 	c := new(Connection)
@@ -2087,8 +1881,6 @@ ack_frames_of_one_packet_keep_every_run_that_holds_a_packet :: proc(t: ^testing.
 	}
 }
 
-// ECN counts are cumulative, so a packet keeps those of any ACK_ECN frame it
-// carries, even one below a plain ACK frame that acknowledges further.
 @(test)
 ack_ecn_counts_of_a_lower_frame_are_kept :: proc(t: ^testing.T) {
 	payload: [64]u8
@@ -2111,10 +1903,6 @@ ack_ecn_counts_of_a_lower_frame_are_kept :: proc(t: ^testing.T) {
 	testing.expect_value(t, parsed.ecn_counts, ECN_Counts{ect0 = 4, ce = 1})
 }
 
-// The send path's walk of the stream records from a start slot (used_step)
-// visits the used slots in round-robin order, each once, as the walk of
-// every slot did, for random sets of used records and starts, the empty and
-// the full set among them.
 @(test)
 used_step_walks_the_used_records_in_round_robin_order :: proc(t: ^testing.T) {
 	c := new(Connection)

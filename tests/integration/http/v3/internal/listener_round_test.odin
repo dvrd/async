@@ -10,7 +10,6 @@ import "core:time"
 
 Round_Probe :: struct {
 	socket:           net.UDP_Socket,
-	// The listener's datagrams read from the socket and not yet handled.
 	held:             ^quic.Receive_Batch,
 	calls, remaining: int,
 }
@@ -49,8 +48,6 @@ round_test_nonselected :: proc(t: ^testing.T, queued: int, admission: bool, faul
 	peer.conn.user = peer
 	listener_place(listener, peer)
 	assert(qpack_transport_init(&peer.qpack, &peer.enc, &peer.dec, {}) == nil)
-	// Inject Core's existing draining state with a retained UDP output, without
-	// replacing protocol encryption tests. The socket still belongs to Server.
 	peer.socket = listener.socket
 	peer.peer = endpoint
 	peer.have_peer = true
@@ -109,11 +106,6 @@ h3_server_nonselected_output_is_serviced_before_ingress_drains :: proc(t: ^testi
 	round_test_nonselected(t, 40, false)
 }
 
-// A receive that a transient failure interrupts (a signal, the kernel short
-// of buffers for the datagram's control data under memory pressure) says
-// nothing about whether the socket is empty: the turn tries it again and
-// still takes its 32 datagrams before it serves the connections. Before, the
-// failure ended the turn as an empty socket would, one datagram short.
 @(test)
 h3_listener_turn_outlasts_a_transient_receive_failure :: proc(t: ^testing.T) {
 	for fault in ([]net.UDP_Recv_Error{.Insufficient_Resources, .Interrupted}) {
@@ -179,9 +171,6 @@ h3_server_nonselected_adopted_drain_expires_during_queued_ingress :: proc(t: ^te
 	testing.expect(t, listener.peers[len(listener.peers) - 1] == nil)
 }
 
-// Connects socket to sender's address, so the system drops datagrams from
-// anywhere else. Only for a socket that sends nothing: a connected socket
-// refuses a datagram addressed elsewhere.
 batch_test_only_from :: proc(socket, sender: net.UDP_Socket) {
 	from, error := net.bound_endpoint(sender)
 	assert(error == .None)
@@ -201,9 +190,6 @@ Round_Batch_Probe :: struct {
 	calls, first_remaining:   int,
 }
 
-// An established connection that takes datagrams is sent to once the turn has
-// taken them all in, so one ACK covers them: a send per datagram acknowledged
-// each alone. The handler runs in that send and sees the socket empty.
 @(test)
 h3_server_serves_an_established_peer_after_its_datagrams :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
@@ -256,18 +242,10 @@ h3_server_serves_an_established_peer_after_its_datagrams :: proc(t: ^testing.T) 
 		return .Pending
 	}
 
-	// Short-header datagrams for the peer's connection ID.
 	datagram: [1 + LIVE_SCID_LEN + 40]u8
 	datagram[0] = 0x40
 	copy(datagram[1:], peer.scid[:])
-	// Only the sender reaches the listener's socket. The package's other tests
-	// run beside this one, and a datagram one of them sends to a port it used
-	// before lands here when this listener took that port: counted as queued,
-	// it would end the wait below before the last datagram arrived, and the
-	// handler would count it as left over.
 	batch_test_only_from(listener.socket, sender)
-	// A turn ends when it finds the socket empty: every datagram is queued
-	// before the step, as a loaded machine may deliver them late.
 	batch_test_queue_settled(sender, listener.socket, port, datagram[:], 10)
 
 	assert(listener_step(listener))

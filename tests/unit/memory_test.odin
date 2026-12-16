@@ -11,8 +11,6 @@ import http3 "http/v3"
 
 H1_ONLY :: bit_set[Protocol]{.HTTP1}
 
-// A shape of workers workers, the default request arenas and the default
-// HTTP/3 request blocks, speaking protocols.
 memory_shape :: proc(
 	workers: int,
 	protocols: bit_set[Protocol],
@@ -26,9 +24,6 @@ memory_shape :: proc(
 	}
 }
 
-// The request pools take their share of what the workers leave of
-// memory_limit: request.large a quarter of it in request_bytes slots, and
-// request.block the rest in request blocks.
 @(test)
 server_memory_plan_shares_the_limit :: proc(t: ^testing.T) {
 	limit := i64(1 << 30)
@@ -53,8 +48,6 @@ server_memory_plan_shares_the_limit :: proc(t: ^testing.T) {
 	testing.expect(t, carved > request - 2 * SERVER_DEFAULT_REQUEST_BYTES, "the share used")
 }
 
-// Below the least plan the shortfall says how much more memory_limit it
-// needs: exactly enough, since server_memory_required searches for it.
 @(test)
 server_memory_plan_reports_its_shortfall :: proc(t: ^testing.T) {
 	for workers in ([]int{1, 4, 16}) {
@@ -69,7 +62,6 @@ server_memory_plan_reports_its_shortfall :: proc(t: ^testing.T) {
 		tiny := server_memory_plan(10_000, shape)
 		testing.expect_value(t, tiny.shortfall_bytes, required - 10_000)
 	}
-	// Smaller request arenas need less.
 	testing.expect(
 		t,
 		server_memory_required(memory_shape(4, H1_ONLY, REQUEST_BLOCK_BYTES)) <
@@ -78,7 +70,6 @@ server_memory_plan_reports_its_shortfall :: proc(t: ^testing.T) {
 	)
 }
 
-// request_bytes is rounded up to whole request blocks.
 @(test)
 server_request_bytes_rounds_up_to_blocks :: proc(t: ^testing.T) {
 	testing.expect_value(t, server_request_bytes(0), 0)
@@ -87,8 +78,6 @@ server_request_bytes_rounds_up_to_blocks :: proc(t: ^testing.T) {
 	testing.expect_value(t, server_request_bytes(REQUEST_BLOCK_BYTES + 1), 2 * REQUEST_BLOCK_BYTES)
 }
 
-// A build with ASYNC_MEMORY_LIMIT (the harness builds every root suite so)
-// takes it for a zero memory_limit, without reading the machine.
 @(test)
 server_memory_limit_default_is_the_builds :: proc(t: ^testing.T) {
 	when SERVER_BUILD_MEMORY_LIMIT > 0 {
@@ -96,7 +85,6 @@ server_memory_limit_default_is_the_builds :: proc(t: ^testing.T) {
 	}
 }
 
-// A server not begun reports nothing.
 @(test)
 server_memory_of_no_server_is_zero :: proc(t: ^testing.T) {
 	testing.expect_value(t, server_memory(nil), Server_Memory{})
@@ -104,9 +92,6 @@ server_memory_of_no_server_is_zero :: proc(t: ^testing.T) {
 	testing.expect_value(t, server_memory(&s), Server_Memory{})
 }
 
-// The request pools serve HTTP/1.1's request arenas and HTTP/3's record
-// arenas: a server that speaks neither plans them empty, and reserves
-// nothing for them.
 @(test)
 server_memory_plan_is_empty_without_http1_or_http3 :: proc(t: ^testing.T) {
 	none := server_memory_plan(1 << 30, memory_shape(4, {.HTTP2}))
@@ -124,8 +109,6 @@ server_memory_plan_is_empty_without_http1_or_http3 :: proc(t: ^testing.T) {
 	}
 }
 
-// HTTP/3 takes its share of what the workers leave in request blocks of its
-// listeners' stride, and only a server that speaks it plans them.
 @(test)
 server_memory_plan_gives_http3_its_request_blocks :: proc(t: ^testing.T) {
 	limit := i64(1 << 30)
@@ -147,7 +130,6 @@ server_memory_plan_gives_http3_its_request_blocks :: proc(t: ^testing.T) {
 	without := server_memory_plan(limit, memory_shape(4, {.HTTP1, .HTTP2}))
 	testing.expect_value(t, without.specs[SERVER_POOL_H3_REQUEST].count, 0)
 	testing.expect_value(t, without.specs[SERVER_POOL_H3_PAGE].count, 0)
-	// The least plan holds a request block for each worker and the overflow.
 	only := memory_shape(4, {.HTTP3})
 	required := server_memory_required(only)
 	least := server_memory_plan(required, only)
@@ -157,9 +139,6 @@ server_memory_plan_gives_http3_its_request_blocks :: proc(t: ^testing.T) {
 	testing.expect_value(t, short.shortfall_bytes, i64(1))
 }
 
-// Over TLS the record pools take their share in whole connections' records
-// and batches, one record more each with HTTP/2 (its ingress); without TLS,
-// or with HTTP/3 alone, they are empty.
 @(test)
 server_memory_plan_shares_tls_records_by_connection :: proc(t: ^testing.T) {
 	limit := i64(1 << 30)
@@ -189,8 +168,6 @@ server_memory_plan_shares_tls_records_by_connection :: proc(t: ^testing.T) {
 	}
 }
 
-// Over TLS the least plan holds one connection's records and batches per
-// share too, so it needs more than in cleartext.
 @(test)
 server_memory_plan_least_holds_a_tls_connection_per_share :: proc(t: ^testing.T) {
 	for workers in ([]int{1, 4}) {
@@ -205,9 +182,6 @@ server_memory_plan_least_holds_a_tls_connection_per_share :: proc(t: ^testing.T)
 	}
 }
 
-// HTTP/1.1's grown buffers take their share of the rest in slots of
-// h1_buffer_bytes(max_head_bytes), and the least plan holds one request's
-// three per share; a server without HTTP/1.1 plans none.
 @(test)
 server_memory_plan_shares_h1_buffers :: proc(t: ^testing.T) {
 	limit := i64(1 << 30)
@@ -231,10 +205,6 @@ server_memory_plan_shares_h1_buffers :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2.specs[SERVER_POOL_H1_BUFFER].count, 0)
 }
 
-// The connection records are max_connections slots of a Server_Connection,
-// with its H2_Server beside it when HTTP/2 is served, unsharded (the accept
-// task takes them); a limit whose connection share cannot hold them is short.
-// HTTP/2 and HTTP/3 take their request records' share, sharded.
 @(test)
 server_memory_plan_holds_every_connection_record :: proc(t: ^testing.T) {
 	limit := i64(1 << 30)
@@ -260,9 +230,6 @@ server_memory_plan_holds_every_connection_record :: proc(t: ^testing.T) {
 	testing.expect_value(t, enough.shortfall_bytes, i64(0))
 }
 
-// Websocket sessions take their share in slots of ws_session_slot_bytes of
-// the server's websocket_limits, planned with HTTP/1.1 (or websocket on);
-// the least plan holds one in all.
 @(test)
 server_memory_plan_shares_ws_sessions :: proc(t: ^testing.T) {
 	limit := i64(1 << 30)
@@ -278,21 +245,15 @@ server_memory_plan_shares_ws_sessions :: proc(t: ^testing.T) {
 	testing.expect(t, sessions.sharded, "sharded")
 	least := server_memory_plan(server_memory_required(needs), needs)
 	testing.expect(t, least.specs[SERVER_POOL_WS_SESSION].count >= 1, "one in all")
-	// One in all, not one a share: many workers need little more memory.
 	many := memory_shape(32, H1_ONLY)
 	many.ws_session = slot
 	testing.expect(t, server_memory_required(many) < 128 << 20, "32 workers under 128 MiB")
-	// The slot holds every part at the defaults: 256 KiB of message and of
-	// output, a 64 KiB frame, the input and the output ring.
 	layout := ws_session_slot_layout(ws_session_config_resolve({}) or_else {})
 	testing.expect_value(t, layout.bytes, slot)
 	testing.expect(t, slot >= 2 * WS_DEFAULT_MESSAGE_BYTES + WS_DEFAULT_FRAME_BYTES + WS_READ_BYTES, "every part")
 	testing.expect_value(t, WS_DEFAULT_MESSAGE_BYTES, 256 * 1024)
 }
 
-// A zero max_connections becomes what the limit's connection share holds
-// (server_memory_connections), each TLS slot with its four reserve
-// records; an explicit count past it is short.
 @(test)
 server_memory_connections_fit_the_connection_share :: proc(t: ^testing.T) {
 	limit := i64(256 << 20)
@@ -308,13 +269,6 @@ server_memory_connections_fit_the_connection_share :: proc(t: ^testing.T) {
 	testing.expect(t, server_memory_plan(limit, needs).shortfall_bytes > 0, "one more is short")
 }
 
-// A released server settles what it kept for its websocket sessions under
-// the keeps' lock, and a session destroyed at the same moment gives its slot
-// back under the same lock: however the two race, the session is counted
-// once, and the keep goes once no session holds a slot. The destroy runs
-// at the worst moment, between the count and the listing
-// (server_ws_keep_settle_hook): it must wait for the settle, and so find
-// the keep and release it.
 @(test)
 server_ws_keep_settles_once_against_a_racing_destroy :: proc(t: ^testing.T) {
 	STRIDE :: 4096
@@ -338,7 +292,6 @@ server_ws_keep_settles_once_against_a_racing_destroy :: proc(t: ^testing.T) {
 			server_ws_slot_give(r.pool, r.slot)
 			sync.post(&r.given)
 		})
-		// The destroy completes now unless the settle holds it off.
 		_ = sync.sema_wait_with_timeout(&smk_race.given, 100 * time.Millisecond)
 	}
 	server_ws_keep_settle(keep, {})
@@ -351,7 +304,6 @@ server_ws_keep_settles_once_against_a_racing_destroy :: proc(t: ^testing.T) {
 	testing.expect(t, !listed, "the keep outlived its last session")
 }
 
-// The late destroy of the keep race test, run from the settle's hook.
 SMK_Race :: struct {
 	pool:      ^budget.Block_Pool,
 	slot:      [^]u8,

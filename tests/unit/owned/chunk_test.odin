@@ -8,7 +8,6 @@ return_slot :: proc(storage: []u8, user_data: rawptr) {
 	assert(raw_data(storage) == &slot.bytes[0] || len(storage) == 0)
 	slot.returned += 1
 	slot.available = true
-	// The exact owner must already be cleared when user release code runs.
 	if slot.owner != nil {
 		assert(!valid(slot.owner))
 		destroy(slot.owner)
@@ -41,7 +40,7 @@ dynamic_move_charges_capacity_and_frees_with_original_allocator :: proc(t: ^test
 	queue_close(&queue)
 	testing.expect_value(t, tracker.total_free_count, 1)
 	testing.expect_value(t, tracker.current_memory_allocated, 0)
-	delete(array) // moved source remains safe to destroy
+	delete(array)
 	destroy(&chunk)
 	testing.expect_value(t, tracker.total_free_count, 1)
 }
@@ -120,7 +119,6 @@ invalid_payload_view_cannot_bypass_backing_budget :: proc(t: ^testing.T) {
 	testing.expect(t, !valid(&chunk))
 	testing.expect_value(t, queue_submit(&queue, &chunk), .Invalid)
 	testing.expect(t, raw_data(chunk.data) == raw_data(outside) && queue.count == 0 && slot.returned == 0)
-	// A live owner remains occupied even if its payload view is malformed.
 	other_slot: Pool_Slot
 	other := pooled(&other_slot, "next")
 	defer destroy(&other)
@@ -153,7 +151,6 @@ negative_slice_adoption_rejects_without_moving_source :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, .Invalid_Input)
 	testing.expect(t, raw_data(source) == raw_data(actual) && len(source) == -1)
 	if owner.allocator.procedure != nil {
-		// Preserve clean teardown when demonstrating the old erroneous move.
 		owner.data=actual; owner.storage=actual; destroy(&owner)
 	} else {
 		delete(actual)

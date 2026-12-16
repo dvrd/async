@@ -14,7 +14,6 @@ h1_client_request_check :: proc(t: ^testing.T) {
 		headers = {{"X-A", "b"}},
 	}
 	testing.expect_value(t, h1_exchange_check(&ok, 10), nil)
-	// -1 with an empty body is a chunked upload: GET sends no body.
 	testing.expect_value(t, h1_exchange_check(&ok, -1), nil)
 	get := http.Request {
 		method = .GET,
@@ -45,7 +44,6 @@ h1_client_request_check :: proc(t: ^testing.T) {
 h1_client_config_defaults_and_bounds :: proc(t: ^testing.T) {
 	resolved, valid := h1_client_config(nil, {decode = {.Identity, .Gzip}})
 	testing.expect(t, valid)
-	// A response head may take 64 KiB by default (D2-29).
 	testing.expect_value(t, resolved.max_head_bytes, http.MAX_RECEIVED_HEADER_SIZE)
 	testing.expect_value(t, resolved.max_response_body_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
 	testing.expect_value(t, resolved.max_decoded_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
@@ -74,11 +72,6 @@ h1_client_config_defaults_and_bounds :: proc(t: ^testing.T) {
 	}
 }
 
-// A failure keeps the first Error and http.Error it was given and ends reuse;
-// a budget refusal is recorded only before any failure and only once.
-// h1_exchange_failure reports all three, h1_exchange_cancel adds .Cancelled
-// to an exchange that has not failed and keeps an earlier failure, and
-// h1_io_failure tells a deadline from any other I/O failure.
 @(test)
 h1_client_failure_keeps_the_first_cause :: proc(t: ^testing.T) {
 	testing.expect_value(t, h1_io_failure(.Deadline_Exceeded), http.HTTP_Error.Deadline_Failed)
@@ -98,13 +91,10 @@ h1_client_failure_keeps_the_first_cause :: proc(t: ^testing.T) {
 	testing.expect_value(t, again, .Capacity)
 	testing.expect(t, !x._reuse, "a failed exchange is not reusable")
 	h1_exchange_cancel(x)
-	// The cause is the budget's refusal behind the .Capacity and the
-	// Body_Oversized the exchange recorded.
 	testing.expect_value(t, h1_exchange_failure(x), budget.Scope_Error.Limit_Exceeded)
 	testing.expect_value(t, x._error, .Capacity)
 	testing.expect_value(t, x._failure, http.HTTP_Error.Body_Oversized)
 
-	// A refusal after the failure is not recorded.
 	y := new(H1_Exchange)
 	defer free(y)
 	y._self = y
@@ -113,18 +103,12 @@ h1_client_failure_keeps_the_first_cause :: proc(t: ^testing.T) {
 	testing.expect_value(t, h1_exchange_failure(y), .Host_Cancelled)
 	testing.expect_value(t, y._budget_failure, budget.Scope_Error.None)
 
-	// A nil or unbegun exchange reports no failure, and a cancel leaves it as it was.
 	testing.expect_value(t, h1_exchange_failure(nil), nil)
 	z: H1_Exchange
 	h1_exchange_cancel(&z)
 	testing.expect_value(t, z._error, nil)
 }
 
-// The state the client reads off an exchange: the body still pending, the
-// response complete, reusable, what went on the wire, and the detach that
-// hands back the Stream and the bytes read past the response. An unbegun
-// exchange reports none of it, and h1_exchange_destroy zeroes a begun one and
-// does nothing a second time.
 @(test)
 h1_client_exchange_state_follows_its_record :: proc(t: ^testing.T) {
 	unbegun: H1_Exchange
@@ -160,7 +144,6 @@ h1_client_exchange_state_follows_its_record :: proc(t: ^testing.T) {
 	on_wire, started = h1_exchange_sent(x)
 	testing.expect(t, on_wire && started)
 
-	// The head without the end of the body: neither complete nor detachable.
 	x._have_head = true
 	x._reuse = true
 	x._in, x._in_at, x._in_used = received[:], 4, 8
@@ -168,7 +151,6 @@ h1_client_exchange_state_follows_its_record :: proc(t: ^testing.T) {
 	_, detached = h1_exchange_detach(x)
 	testing.expect(t, !detached)
 	x._body_done = true
-	// Decoding: not until the decoder reported the end.
 	x._decoding = true
 	testing.expect(t, !h1_exchange_response_complete(x))
 	_, detached = h1_exchange_detach(x)
@@ -180,12 +162,10 @@ h1_client_exchange_state_follows_its_record :: proc(t: ^testing.T) {
 	testing.expect(t, ok)
 	testing.expect(t, upgrade.stream == &stream, "the caller's Stream")
 	testing.expect_value(t, string(upgrade.prefetched), "next")
-	// Reuse needs the whole request sent and the server's consent.
 	x._request_finished = false
 	testing.expect(t, !h1_exchange_reusable(x))
 	x._request_finished, x._reuse = true, false
 	testing.expect(t, !h1_exchange_reusable(x))
-	// A failed exchange is not complete.
 	x._reuse = true
 	_ = h1_exchange_fail(x, .EOF, .IO_Failed)
 	testing.expect(t, !h1_exchange_response_complete(x) && !h1_exchange_reusable(x))
@@ -198,9 +178,6 @@ h1_client_exchange_state_follows_its_record :: proc(t: ^testing.T) {
 	testing.expect(t, stream._self == nil, "the Stream was not touched")
 }
 
-// A response head that fills the largest buffer without ending is over the
-// limit: .Capacity with .Header_Oversized, as h1_exchange_head says, not a
-// protocol failure.
 @(test)
 h1_client_oversized_head_is_capacity :: proc(t: ^testing.T) {
 	x: H1_Exchange
@@ -219,8 +196,6 @@ h1_client_oversized_head_is_capacity :: proc(t: ^testing.T) {
 	testing.expect_value(t, x._failure, http.Error(http.HTTP_Error.Header_Oversized))
 }
 
-// RFC 9110 section 7.8: a 101 switches only with a nonempty Upgrade field and
-// "upgrade" listed in Connection.
 @(test)
 h1_response_switches_needs_upgrade_and_connection :: proc(t: ^testing.T) {
 	testing.expect(t, h1_response_switches({{"Upgrade", "websocket"}, {"Connection", "keep-alive, Upgrade"}}))
@@ -231,12 +206,6 @@ h1_response_switches_needs_upgrade_and_connection :: proc(t: ^testing.T) {
 	testing.expect(t, !h1_response_switches({{"Upgrade", "websocket"}, {"Connection", "upgraded"}}))
 }
 
-// A caller that holds the response head of an HTTP/1.1 exchange over TLS and
-// does not read the body does not ask for readable: the Stream would return at
-// once while decrypted bytes wait unread, and the task would spin. With nothing
-// to wait for the Stream pumps its bridge; this one is abandoned, so the wait
-// fails the exchange with the Stream's error, which proves no read was armed.
-// Before, the wait returned nil on every call.
 @(test)
 h1_exchange_wait_does_not_arm_a_read_while_the_caller_holds_the_head :: proc(t: ^testing.T) {
 	yields, _, _ := run_on_task(t, proc(p: ^Wait_Probe) {

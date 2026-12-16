@@ -5,8 +5,6 @@ import "shared:async/quic"
 import "core:testing"
 import "core:time"
 
-// Real protected UDP datagrams exercise the largest Retry token and a ClientHello
-// larger than the entire retained-flight journal. ACKs must unblock all fragments.
 @(test)
 h3_initial_large_hello_max_retry_token :: proc(t: ^testing.T) {
 	c := new(Client)
@@ -94,7 +92,6 @@ h3_initial_large_hello_max_retry_token :: proc(t: ^testing.T) {
 			testing.expect_value(t, int(offset), at)
 			at += copy(received[at:], data)
 			packets += 1
-			// ACK original transmissions only after the first journal fills.
 			if packets > len(c.flights) {
 				client_retire_range(c, 0, u64(fields.packet_number), u64(fields.packet_number))
 			}

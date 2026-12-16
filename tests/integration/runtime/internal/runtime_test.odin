@@ -68,8 +68,6 @@ group_prestart_retirement_closes_attached_socket_and_timer_without_callback :: p
 	client, peer := group_pair()
 	socket, error := adopt(&runtime, &node.task, peer)
 	assert(error == nil)
-	// Existing internal timer primitive creates the same valid task timer entry;
-	// public sleep_until itself requires an executing task and cannot run prestart.
 	assert(reactor_sleep(&runtime.reactors[0], &node.task, deadline_after(&runtime, time.Second).at) == .Pending)
 	assert(wake(&runtime, &node.task))
 	assert(retire_group_unstarted(&runtime, members[:]) == nil)
@@ -92,12 +90,6 @@ Stop_Node :: struct {
 	cancelling: sync.Sema,
 }
 
-// Stop queues each waiting task and marks every worker stopping in one step:
-// a worker that ran a task's on_cancel between the two, and saw it arm a wait
-// while not yet stopping, would leave with the task still waiting and never
-// run its on_done. The test holds worker 1's lock so that a stop which takes
-// the workers one at a time pauses between the two steps; worker 2 owns the
-// task.
 @(test)
 stop_queues_and_marks_every_worker_at_once :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -123,7 +115,6 @@ stop_queues_and_marks_every_worker_at_once :: proc(t: ^testing.T) {
 		},
 	}
 
-	// Placement takes worker 1 first; the task goes to worker 2.
 	other := Task {
 		resume = proc(_: rawptr) -> Resume_Result {return .Waiting},
 	}
@@ -138,9 +129,6 @@ stop_queues_and_marks_every_worker_at_once :: proc(t: ^testing.T) {
 	stopper := thread.create_and_start_with_poly_data(&r, proc(r: ^Runtime) {
 		shutdown(r)
 	})
-	// A stop that pauses at worker 1 has already queued the task on worker 2,
-	// whose on_cancel then runs, arms its sleep and returns. One that takes
-	// every worker first lets nothing run until worker 1 is free.
 	if sync.sema_wait_with_timeout(&n.cancelling, 200 * time.Millisecond) {
 		w := &r.scheduler.workers[1]
 		for {
@@ -171,10 +159,6 @@ Done_Node :: struct {
 	done:                 int,
 }
 
-// A task is seen Done only once it is unregistered: in between, a host's
-// unregister would succeed on it and might free it under the worker. The
-// test holds the registry lock, which unregistering takes, after the task's
-// callback returned .Done; the task must stay Running until it is released.
 @(test)
 a_finished_task_is_seen_done_only_once_unregistered :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -198,7 +182,6 @@ a_finished_task_is_seen_done_only_once_unregistered :: proc(t: ^testing.T) {
 
 	assert(register(&r, &n.task) == nil)
 	assert(wake(&r, &n.task) && start(&r) == nil)
-	// The worker is past its start gate, which takes the registry lock.
 	assert(sync.sema_wait_with_timeout(&n.running, 5 * time.Second))
 	w := &r.scheduler.workers[0]
 	sync.lock(&r.scheduler.mu)

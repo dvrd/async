@@ -3,53 +3,18 @@ package budget
 import "base:sanitizer"
 import "core:mem"
 
-// A bump allocator over blocks of a Block_Pool, for state that lives and dies
-// together: a request's, a connection's. Allocation moves an offset; nothing
-// is freed alone; arena_reset frees everything but the first block, which the
-// arena keeps for the next use, and arena_destroy gives every block back.
-//
-// The arena charges per block, when it takes it, never per allocation:
-// - with a scope, the scope, through one lease, refused at the scope's limit
-//   (the block is then not taken, and the allocation fails);
-// - without one, the pool's gauge, which already counts pool blocks, and
-//   which counts a large block too.
-// So the scope or the gauge sees the bytes the arena holds, at most one
-// block more than its allocations use. A block is one of the pool's, or, for
-// an allocation that does not fit one, a large block of its own from the
-// pool's backing, freed at reset.
-//
-// limit_bytes, when set, caps the bytes the arena holds in blocks: a block
-// that would pass it is refused with .Limit_Exceeded, as a scope's limit
-// is, so a request arena never holds more than its server's request_bytes.
-// Over a fixed pool (block_pool_init_fixed) a large block is one slot of the
-// pool's large pool, and an empty pool is .Exhausted: the arena calls no
-// allocator.
-//
-// Under the address sanitizer the bytes no allocation holds are poisoned, so
-// a use after reset or rewind fails there as a use after free does.
-//
-// One thread uses an arena: the owner of its pool. Not safe to move while its
-// allocator is in use.
 Arena :: struct {
 	pool:    ^Block_Pool,
 	scope:   Scope,
 	lease:   Lease,
 	first:   ^Arena_Block,
 	current: ^Arena_Block,
-	// Bytes of current in use, from the start of the block.
 	offset:  int,
-	// The last allocation, so a resize of it grows in place.
 	last:    rawptr,
-	// The most bytes held in blocks; zero is no cap.
 	limit_bytes: int,
-	// The arena's refusals and allocation failures.
 	stats:   Arena_Stats,
 }
 
-// What arena_guarded_allocator checks before each call: check(guard) false
-// refuses an allocation and ignores a free. serial and user are the
-// owner's, for check to tell one use of the arena from another (a request
-// from the next), since an allocator kept past its use still points here.
 Arena_Guard :: struct {
 	arena:  ^Arena,
 	check:  proc(guard: ^Arena_Guard) -> bool,
@@ -59,13 +24,11 @@ Arena_Guard :: struct {
 
 Arena_Stats :: struct {
 	blocks, large_blocks: int,
-	// Bytes held in blocks, charged to the scope or counted on the gauge.
 	held_bytes:           u64,
 	rejected:             u64,
 	last_rejection:       Scope_Error,
 }
 
-// At the start of every block.
 Arena_Block :: struct {
 	next:  ^Arena_Block,
 	bytes: int,
@@ -74,15 +37,11 @@ Arena_Block :: struct {
 
 ARENA_BLOCK_HEADER :: (size_of(Arena_Block) + BLOCK_ALIGNMENT - 1) &~ (BLOCK_ALIGNMENT - 1)
 
-// A position of an arena to rewind to.
 Arena_Mark :: struct {
 	block:  ^Arena_Block,
 	offset: int,
 }
 
-// scope may be zero: the arena is then unmanaged and counts on the pool's
-// gauge. limit_bytes caps the bytes it holds (zero: none; negative is
-// .Invalid_Config). Takes no block until the first allocation.
 arena_init :: proc(
 	arena: ^Arena,
 	pool: ^Block_Pool,
@@ -108,9 +67,6 @@ arena_destroy :: proc(arena: ^Arena) {
 	arena^ = {}
 }
 
-// Frees every allocation and every block but the first, which the arena
-// keeps, still charged or counted, for its next use: a reset arena holds one
-// block, or one large block, while it waits. arena_clear gives that back too.
 arena_reset :: proc(arena: ^Arena) {
 	if arena.first == nil do return
 	arena_release_after(arena, arena.first)
@@ -118,17 +74,10 @@ arena_reset :: proc(arena: ^Arena) {
 	arena_poison(arena.first, ARENA_BLOCK_HEADER)
 }
 
-// Frees every allocation and gives every block back, the first too, keeping
-// the arena's pool and scope for its next use: an arena idle between uses
-// holds no memory. The next allocation takes a block from the pool again.
 arena_clear :: proc(arena: ^Arena) {
 	arena_release_after(arena, nil)
 }
 
-// Clears the arena and hands its first block back to the caller instead of
-// the pool, uncharged: the seed for its next use (arena_seed), which the
-// caller holds whole, addressable, as block_take hands one out. nil, and
-// the arena cleared, when its first block is a large one or it holds none.
 arena_unseed :: proc(arena: ^Arena) -> [^]u8 {
 	first := arena.first
 
@@ -143,7 +92,6 @@ arena_unseed :: proc(arena: ^Arena) -> [^]u8 {
 	arena.first, arena.current, arena.offset, arena.last = nil, nil, 0, nil
 	arena.stats.blocks -= 1
 	arena.stats.held_bytes -= u64(bytes)
-	// Back on the gauge, off the scope, as a block given to the pool is.
 	if managed(arena.scope) do gauge_add(arena.pool.gauge, i64(bytes))
 	arena_uncharge(arena, bytes)
 	storage := cast([^]u8)first
@@ -155,9 +103,6 @@ arena_mark :: proc(arena: ^Arena) -> Arena_Mark {
 	return { arena.current, arena.offset }
 }
 
-// Frees what was allocated after mark, and the blocks taken for it. A mark
-// taken before the first block was rewinds to an empty arena that keeps its
-// first block.
 arena_rewind :: proc(arena: ^Arena, mark: Arena_Mark) {
 	if mark.block == nil {
 		arena_reset(arena)
@@ -169,8 +114,6 @@ arena_rewind :: proc(arena: ^Arena, mark: Arena_Mark) {
 	arena_poison(mark.block, mark.offset)
 }
 
-// size bytes aligned to alignment, zeroed when zeroed. The Error says who
-// refused: the scope (Scope_Error) or the backing (mem.Allocator_Error).
 arena_alloc :: proc(
 	arena: ^Arena,
 	size: int,
@@ -196,7 +139,6 @@ arena_alloc :: proc(
 	return result, nil
 }
 
-// The bytes from the current block, nil when they do not fit.
 arena_bump :: proc(arena: ^Arena, size, alignment: int) -> []u8 {
 	block := arena.current
 
@@ -211,8 +153,6 @@ arena_bump :: proc(arena: ^Arena, size, alignment: int) -> []u8 {
 	return result
 }
 
-// Takes a block that holds size and makes it current. current is always the
-// arena's last block.
 arena_grow :: proc(arena: ^Arena, size, alignment: int) -> Error {
 	if size > max(int) - ARENA_BLOCK_HEADER - alignment do return Allocator_Error.Overflow
 	block, error := arena_take_block(arena, ARENA_BLOCK_HEADER + size + alignment - 1)
@@ -239,8 +179,6 @@ arena_take_block :: proc(arena: ^Arena, need: int) -> (^Arena_Block, Error) {
 
 	if error != nil {
 		arena_uncharge(arena, bytes)
-		// An empty fixed pool is memory_limit's share reached: a refusal, as
-		// a scope's limit is, so the caller answers it as one.
 		if error == Allocator_Error.Exhausted do arena_refused(arena, .Limit_Exceeded)
 		return nil, error
 	}
@@ -248,8 +186,6 @@ arena_take_block :: proc(arena: ^Arena, need: int) -> (^Arena_Block, Error) {
 	return arena_block_begin(arena, storage, bytes, large), nil
 }
 
-// Charges a block of bytes before it is taken: refused past limit_bytes, or
-// by the scope, each counted as a refusal.
 arena_charge :: proc(arena: ^Arena, bytes: int) -> Scope_Error {
 	if arena.limit_bytes > 0 && bytes > arena.limit_bytes - int(arena.stats.held_bytes) {
 		arena_refused(arena, .Limit_Exceeded)
@@ -272,28 +208,18 @@ arena_block_begin :: proc(arena: ^Arena, storage: [^]u8, bytes: int, large: bool
 	return block
 }
 
-// Makes block, one the caller took from the arena's pool beforehand, the
-// first block of an arena that holds none, charged as a block it took itself
-// would be. A connection that takes it with its head buffers so never finds
-// the pool empty once a head is read (plan 148, 4.4: a fixed pool's empty
-// is backpressure before the head, not a 503 after). On a refusal (the cap,
-// the scope) the block is the caller's still.
 arena_seed :: proc(arena: ^Arena, block: [^]u8) -> Scope_Error {
 	assert(arena.first == nil)
 	assert(block != nil)
 	bytes := arena.pool.block_bytes
 
 	if refused := arena_charge(arena, bytes); refused != .None do return refused
-	// Charged to the scope now: off the gauge while the arena holds it.
 	if managed(arena.scope) do gauge_add(arena.pool.gauge, -i64(bytes))
 	first := arena_block_begin(arena, block, bytes, false)
 	arena.first, arena.current, arena.offset, arena.last = first, first, ARENA_BLOCK_HEADER, nil
 	return .None
 }
 
-// bytes for a block: one of the pool's, or a large block, from the pool's
-// large pool when it is fixed and from its backing otherwise. Counted on the
-// gauge as arena_take_block describes.
 arena_take_storage :: proc(arena: ^Arena, bytes: int, large: bool) -> ([^]u8, Error) {
 	pool := arena.pool
 
@@ -311,9 +237,7 @@ arena_take_storage :: proc(arena: ^Arena, bytes: int, large: bool) -> ([^]u8, Er
 		storage, error := block_take(from)
 
 		if error != nil do return nil, error
-		// The slot past bytes is not the arena's: poisoned while it holds it.
 		sanitizer.address_poison(storage[bytes:from.block_bytes])
-		// Charged to the scope now: off the gauge while the arena holds it.
 		if managed(arena.scope) do gauge_add(pool.gauge, -i64(bytes))
 		if large do arena.stats.large_blocks += 1
 		return storage, nil
@@ -337,7 +261,6 @@ arena_uncharge :: proc(arena: ^Arena, bytes: int) {
 	held := cost_of(arena.lease)
 	refunded := replace(&arena.lease, { bytes = held.bytes - u64(bytes) })
 
-	// A smaller charge is always admitted.
 	assert(refunded == .None)
 }
 
@@ -348,7 +271,6 @@ arena_refused :: proc(arena: ^Arena, error: Scope_Error) {
 	thread_refusals.last = error
 }
 
-// Gives back every block after keep (all of them when keep is nil).
 arena_release_after :: proc(arena: ^Arena, keep: ^Arena_Block) {
 	block: ^Arena_Block
 
@@ -368,16 +290,12 @@ arena_release_after :: proc(arena: ^Arena, keep: ^Arena_Block) {
 		bytes := block.bytes
 
 		if block.large && !pool.fixed {
-			// To the backing whole.
 			sanitizer.address_unpoison((cast([^]u8)block)[:bytes])
 			_ = mem.free_bytes((cast([^]u8)block)[:bytes], pool.backing)
 			if !managed(arena.scope) do gauge_add(pool.gauge, -i64(bytes))
 			arena.stats.large_blocks -= 1
 		} else {
 			if managed(arena.scope) do gauge_add(pool.gauge, i64(bytes))
-			// Spare in the pool, whose link sits in the header's place: what
-			// the arena's allocations held stays poisoned, so a pointer kept
-			// past the clear fails under the sanitizer.
 			sanitizer.address_unpoison((cast([^]u8)block)[:ARENA_BLOCK_HEADER])
 			arena_poison(block, ARENA_BLOCK_HEADER)
 			if block.large {
@@ -401,8 +319,6 @@ arena_allocator :: proc(arena: ^Arena) -> mem.Allocator {
 	return { arena_allocator_proc, arena }
 }
 
-// Free releases nothing but the last allocation's bytes; Free_All is
-// arena_reset. A resize of the last allocation grows or shrinks in place.
 arena_allocator_proc :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -449,24 +365,16 @@ arena_allocator_proc :: proc(
 	return nil, .Mode_Not_Implemented
 }
 
-// Rolls the offset back to the start of the last allocation.
 arena_pop :: proc(arena: ^Arena, memory: rawptr) {
 	arena.offset = int(uintptr(memory) - uintptr(arena.current))
 	arena.last = nil
 	arena_poison(arena.current, arena.offset)
 }
 
-// Poisons block from offset to its end for the address sanitizer.
 arena_poison :: proc(block: ^Arena_Block, offset: int) {
 	sanitizer.address_poison((cast([^]u8)block)[offset:block.bytes])
 }
 
-// guard's arena's allocator behind guard (Arena_Guard): for storage handed
-// to code whose lifetime the arena's owner does not control, such as a
-// request handler. It is an arena allocator for every check
-// (is_arena_allocator), so admit_chunk refuses its storage too. Free_All is
-// refused: the arena holds its owner's storage too. An arena destroyed since
-// (no pool) refuses every allocation.
 arena_guarded_allocator :: proc(guard: ^Arena_Guard) -> mem.Allocator {
 	assert(guard != nil)
 	assert(guard.arena != nil)
@@ -501,7 +409,6 @@ arena_guarded_allocator_proc :: proc(
 			old_size,
 			location,
 		)
-		// The arena's, less what the guard refuses.
 		if set := (^mem.Allocator_Mode_Set)(old_memory); set != nil do set^ -= { .Free_All }
 		return result, error
 	case .Free_All:
@@ -521,8 +428,6 @@ is_arena_allocator :: proc(allocator: mem.Allocator) -> bool {
 	return allocator.procedure == arena_guarded_allocator_proc
 }
 
-// The scope an arena allocator charges, and whether allocator is one. The
-// zero Scope for an unmanaged arena.
 arena_allocator_scope :: proc(allocator: mem.Allocator) -> (Scope, bool) {
 	if !is_arena_allocator(allocator) do return {}, false
 	return (cast(^Arena)allocator.data).scope, true

@@ -28,8 +28,6 @@ dns_socket_generations_close_exactly_once_without_heap :: proc(t: ^testing.T) {
 		}
 
 		assert(register(&r, &task) == nil)
-		// A nameserver that never answers: a socket of the test's own, on a port
-		// it was given, not a fixed one another program may hold.
 		silent, silent_ok := dns_fake_open()
 		if !silent_ok {
 			testing.fail_now(t, "no silent nameserver")
@@ -72,7 +70,6 @@ dns_socket_generations_close_exactly_once_without_heap :: proc(t: ^testing.T) {
 			assert(close_dns(&s.q).status == .Cancelled)
 			assert(close(old) == .Handle_Closed)
 			context = original
-			// Another test may already hold the descriptor number: only the socket bound here must be gone.
 			reused, cause := net.bound_endpoint(fd)
 			testing.expect(t, cause != nil || reused != bound)
 			testing.expect_value(t, r.reactors[0].free_count, 1)
@@ -81,8 +78,6 @@ dns_socket_generations_close_exactly_once_without_heap :: proc(t: ^testing.T) {
 	}
 }
 
-// A socket failure that is not the server's (here a runtime whose reactor is
-// off) ends the query: its error is kept, and the handle can begin again.
 @(test)
 dns_open_failure_that_is_not_the_servers_ends_the_query :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -94,8 +89,6 @@ dns_open_failure_that_is_not_the_servers_ends_the_query :: proc(t: ^testing.T) {
 		}
 
 		assert(register(&r, &task) == nil)
-		// Nameservers that never answer: sockets of the test's own, on ports it
-		// was given, not fixed ones another program may hold.
 		silent, silent_ok := dns_fake_open()
 		other, other_ok := dns_fake_open()
 		if !silent_ok || !other_ok {
@@ -129,10 +122,6 @@ dns_open_failure_that_is_not_the_servers_ends_the_query :: proc(t: ^testing.T) {
 	}
 }
 
-// With one reactor slot the second family waits for the first family's socket
-// to close. When the first family has resolved and another socket takes the
-// freed slot before the second family gets it, that family alone ends with
-// Capacity: the query succeeds with the addresses the first family found.
 @(test)
 dns_no_slot_after_one_family_resolved_ends_that_family_alone :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -144,8 +133,6 @@ dns_no_slot_after_one_family_resolved_ends_that_family_alone :: proc(t: ^testing
 		}
 
 		assert(register(&r, &task) == nil)
-		// A nameserver that never answers: a socket of the test's own, on a port
-		// it was given, not a fixed one another program may hold.
 		silent, silent_ok := dns_fake_open()
 		if !silent_ok {
 			testing.fail_now(t, "no silent nameserver")
@@ -163,23 +150,18 @@ dns_no_slot_after_one_family_resolved_ends_that_family_alone :: proc(t: ^testing
 		work := DNS_Workspace{s.tx[:], s.rx[:], s.aliases[:], s.results[:]}
 		e := begin_dns(&r, &task, &s.q, "test.invalid", 443, .Both_A_First, config, work, deadline_after(&r, time.Second))
 		testing.expect_value(t, e.status, DNS_Status.Success)
-		// A holds the one slot; AAAA waits for it.
 		testing.expect(t, s.q._lanes[0]._phase == .Sending)
 		testing.expect(t, s.q._lanes[1]._phase == .Empty)
 		testing.expect_value(t, r.reactors[0].free_count, 0)
-		// A answers with one address, as dns_lane_answer records it, and its
-		// socket closes.
 		s.results[0] = {DNS_Fake_V4, 443}
 		s.q._count = 1
 		s.q._lanes[0]._first, s.q._lanes[0]._count = 0, 1
 		dns_lane_end(&s.q, 0, {})
 		testing.expect_value(t, r.reactors[0].free_count, 1)
-		// Another socket of the task takes the freed slot before AAAA does.
 		taken, bind_error := bind_udp(&r, &task, {net.IP4_Loopback, 0})
 		testing.expect_value(t, bind_error, nil)
 		defer _ = close(taken)
 		testing.expect_value(t, r.reactors[0].free_count, 0)
-		// AAAA's step opens its socket: no slot, and A is no longer live.
 		testing.expect(t, dns_lane_step(&s.q, 1))
 		testing.expect(t, s.q._lanes[1]._phase == .Done)
 		testing.expect_value(t, s.q._lanes[1]._error.status, DNS_Status.Network)
@@ -194,7 +176,6 @@ dns_no_slot_after_one_family_resolved_ends_that_family_alone :: proc(t: ^testing
 	}
 }
 
-// A nameserver on loopback that the test answers by hand, question by question.
 DNS_Fake :: struct {
 	socket:   net.UDP_Socket,
 	endpoint: net.Endpoint,
@@ -245,15 +226,12 @@ dns_fake_receive :: proc(f: ^DNS_Fake, q: ^DNS_Fake_Question) -> bool {
 	return true
 }
 
-// Answers q with rcode, and with one address of its type when address is set.
-// flags are the header's other bits: a recursive server's by default.
 dns_fake_answer :: proc(f: ^DNS_Fake, q: ^DNS_Fake_Question, rcode: int, address: bool, flags := 0x8180) -> bool {
 	_, error := net.send_udp(f.socket, dns_fake_message(q, rcode, address, flags), q.from)
 
 	return error == nil
 }
 
-// Turns q's packet into its answer, as dns_fake_answer describes.
 dns_fake_message :: proc(q: ^DNS_Fake_Question, rcode: int, address: bool, flags := 0x8180) -> []u8 {
 	p := q.packet[:]
 	dns_put16(p, 2, flags | rcode)
@@ -282,9 +260,6 @@ dns_fake_message :: proc(q: ^DNS_Fake_Question, rcode: int, address: bool, flags
 	return p[:at]
 }
 
-// A TCP listener on the fake nameserver's address and port, where a query asks
-// again after a truncated answer. Non-blocking, so that dns_fake_tcp_accept
-// gives up instead of hanging.
 dns_fake_tcp_listen :: proc(f: ^DNS_Fake) -> (net.TCP_Socket, bool) {
 	socket, error := net.listen_tcp(f.endpoint)
 	if error != nil {
@@ -298,8 +273,6 @@ dns_fake_tcp_listen :: proc(f: ^DNS_Fake) -> (net.TCP_Socket, bool) {
 	return socket, true
 }
 
-// Accepts the query's TCP connection and reads its question: a 2-byte length,
-// then the message.
 dns_fake_tcp_accept :: proc(listener: net.TCP_Socket, q: ^DNS_Fake_Question) -> (client: net.TCP_Socket, ok: bool) {
 	start := time.tick_now()
 	for {
@@ -349,7 +322,6 @@ dns_fake_tcp_accept :: proc(listener: net.TCP_Socket, q: ^DNS_Fake_Question) -> 
 	return client, true
 }
 
-// A query run by one task on its own runtime, against one fake nameserver.
 DNS_Run :: struct {
 	using state: DNS_Test_State,
 	runtime:     Runtime,
@@ -362,8 +334,6 @@ DNS_Run :: struct {
 	done:        int,
 }
 
-// next, when set, is a second nameserver the query asks after the fake one.
-// With tcp the fake also listens over TCP, on a port free for both protocols.
 dns_run_begin :: proc(
 	s: ^DNS_Run,
 	family: DNS_Family,
@@ -432,8 +402,6 @@ dns_run_begin :: proc(
 	return true
 }
 
-// Receives both families' questions before answering either: the query asked
-// them at once. a and aaaa are the A and AAAA questions.
 dns_run_questions :: proc(s: ^DNS_Run, a, aaaa: ^DNS_Fake_Question) -> bool {
 	first, second: DNS_Fake_Question
 	if !dns_fake_receive(&s.fake, &first) || !dns_fake_receive(&s.fake, &second) {
@@ -458,13 +426,11 @@ dns_run_wait :: proc(s: ^DNS_Run) {
 	wait_idle(&s.runtime)
 }
 
-// Ends the run: the runtime first, so no worker still reads the test's stack.
 dns_run_end :: proc(t: ^testing.T, s: ^DNS_Run, ok: bool) {
 	if !ok {
 		testing.expect(t, false, "the fake nameserver did not get both questions")
 	} else {
 		testing.expect_value(t, intrinsics.atomic_load(&s.done), 1)
-		// Both families' sockets are closed, and no wait is left armed.
 		testing.expect_value(t, s.runtime.reactors[0].free_count, 2)
 		testing.expect_value(t, s.runtime.reactors[0].deadline_waiters, 0)
 	}
@@ -479,7 +445,6 @@ dns_run_results :: proc(s: ^DNS_Run) -> []net.Endpoint {
 	return dns_results(&s.q)
 }
 
-// The lane of the family whose question has type: 1 is A, 28 AAAA.
 dns_run_lane :: proc(s: ^DNS_Run, type: int) -> ^DNS_Lane {
 	for &l in s.q._lanes {
 		if l._type == type {
@@ -489,9 +454,6 @@ dns_run_lane :: proc(s: ^DNS_Run, type: int) -> ^DNS_Lane {
 	panic("no lane asks that type")
 }
 
-// Waits until the family reads its TCP answer and holds at least at octets of
-// it, the 2-byte length included. The worker only moves a lane forward, so the
-// test thread can watch it; 30 s is a hang guard.
 dns_run_wait_receiving :: proc(s: ^DNS_Run, type, at: int) -> bool {
 	l := dns_run_lane(s, type)
 	began := time.tick_now()
@@ -505,7 +467,6 @@ dns_run_wait_receiving :: proc(s: ^DNS_Run, type, at: int) -> bool {
 	return false
 }
 
-// Waits until the family has its answer (30 s hang guard).
 dns_run_wait_answered :: proc(s: ^DNS_Run, type: int) -> bool {
 	l := dns_run_lane(s, type)
 	began := time.tick_now()
@@ -519,8 +480,6 @@ dns_run_wait_answered :: proc(s: ^DNS_Run, type: int) -> bool {
 	return false
 }
 
-// A answers and AAAA never does: the query succeeds with A once the
-// Resolution Delay after A has passed, not after AAAA's attempt timeout.
 @(test)
 dns_both_families_keep_a_when_aaaa_is_silent :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -545,8 +504,6 @@ dns_both_families_keep_a_when_aaaa_is_silent :: proc(t: ^testing.T) {
 				if len(results) == 1 {
 					testing.expect_value(t, results[0], net.Endpoint{DNS_Fake_V4, 443})
 				}
-				// The AAAA attempt timeout is a minute: waiting for it is the wrong
-				// behaviour, and the bound is a hang guard far below it.
 				testing.expectf(t, elapsed < 30 * time.Second, "finished %v after A", elapsed)
 				if delay > 0 {
 					testing.expectf(t, elapsed >= delay - 10 * time.Millisecond, "finished %v after A, before the delay", elapsed)
@@ -557,8 +514,6 @@ dns_both_families_keep_a_when_aaaa_is_silent :: proc(t: ^testing.T) {
 	}
 }
 
-// AAAA answers and A never does: the query succeeds with AAAA without waiting
-// for A's attempt timeout.
 @(test)
 dns_both_families_keep_aaaa_when_a_is_silent :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -581,15 +536,12 @@ dns_both_families_keep_aaaa_when_a_is_silent :: proc(t: ^testing.T) {
 				testing.expect_value(t, results[0], net.Endpoint{DNS_Fake_V6, 443})
 			}
 			elapsed := time.tick_diff(answered, s.finished)
-			// A's attempt timeout is a minute: the bound is a hang guard below it.
 			testing.expectf(t, elapsed < 30 * time.Second, "finished %v after AAAA", elapsed)
 		}
 		dns_run_end(t, s, ok)
 	}
 }
 
-// One family's failure does not fail the query while the other has addresses:
-// A's SERVFAIL leaves AAAA's answer as the result.
 @(test)
 dns_both_families_survive_one_familys_servfail :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -611,15 +563,12 @@ dns_both_families_survive_one_familys_servfail :: proc(t: ^testing.T) {
 			if len(results) == 1 {
 				testing.expect_value(t, results[0], net.Endpoint{DNS_Fake_V6, 443})
 			}
-			// A's own outcome stays on its family: its one server refused.
 			testing.expect_value(t, s.q._lanes[0]._error.status, DNS_Status.Server_Failure)
 		}
 		dns_run_end(t, s, ok)
 	}
 }
 
-// NXDOMAIN from either family ends the query: the name does not exist, even
-// when the other family has answered with addresses.
 @(test)
 dns_both_families_end_on_nxdomain :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -643,8 +592,6 @@ dns_both_families_end_on_nxdomain :: proc(t: ^testing.T) {
 				testing.expect_value(t, s.status, DNS_Status.Name_Error)
 				testing.expect_value(t, len(dns_run_results(s)), 0)
 				elapsed := time.tick_diff(start, s.finished)
-				// Waiting for the 10 s Resolution Delay or the attempt timeout is the
-				// wrong behaviour; the bound is half the delay.
 				testing.expectf(t, elapsed < 5 * time.Second, "finished %v after NXDOMAIN", elapsed)
 			}
 			dns_run_end(t, s, ok)
@@ -652,8 +599,6 @@ dns_both_families_end_on_nxdomain :: proc(t: ^testing.T) {
 	}
 }
 
-// Neither family answers: the query times out after one attempt timeout, as
-// both attempts ran at once.
 @(test)
 dns_both_families_time_out_together :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -671,15 +616,12 @@ dns_both_families_time_out_together :: proc(t: ^testing.T) {
 			testing.expect_value(t, s.status, DNS_Status.Timeout)
 			testing.expect_value(t, len(dns_run_results(s)), 0)
 			elapsed := time.tick_diff(asked, s.finished)
-			// Two sequential attempts would take 10 s. The attempts began just
-			// before the questions arrived, hence the margin under 5 s.
 			testing.expectf(t, elapsed >= 4500 * time.Millisecond && elapsed < 9 * time.Second, "timed out %v after both questions", elapsed)
 		}
 		dns_run_end(t, s, ok)
 	}
 }
 
-// The preferred family's addresses come first, whichever family answers first.
 @(test)
 dns_both_families_order_the_preferred_family_first :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -693,7 +635,6 @@ dns_both_families_order_the_preferred_family_first :: proc(t: ^testing.T) {
 			}
 			a, aaaa: DNS_Fake_Question
 			ok := dns_run_questions(s, &a, &aaaa)
-			// The other family answers first.
 			if family == .Both_A_First {
 				ok = ok && dns_fake_answer(&s.fake, &aaaa, 0, true)
 				ok = ok && dns_fake_answer(&s.fake, &a, 0, true)
@@ -721,8 +662,6 @@ dns_both_families_order_the_preferred_family_first :: proc(t: ^testing.T) {
 	}
 }
 
-// Closing the query, or cancelling its task, while both families wait closes
-// both sockets.
 @(test)
 dns_both_families_close_both_sockets_on_cancel :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -737,7 +676,6 @@ dns_both_families_close_both_sockets_on_cancel :: proc(t: ^testing.T) {
 			a, aaaa: DNS_Fake_Question
 			ok := dns_run_questions(s, &a, &aaaa)
 			if ok {
-				// Both questions sent: the task has parked on both sockets.
 				wait_idle(&s.runtime)
 				testing.expect_value(t, s.runtime.reactors[0].free_count, 0)
 				if by_task {
@@ -753,11 +691,6 @@ dns_both_families_close_both_sockets_on_cancel :: proc(t: ^testing.T) {
 	}
 }
 
-// A first nameserver that answers FORMERR, NOTIMP, SERVFAIL or REFUSED cannot
-// answer this query, which says nothing about the name: the family asks the
-// next one and takes its answer. With every server answering so, the query
-// fails with Response_Error, or with Server_Failure after SERVFAIL or REFUSED
-// (a temporary failure, not the deadline's Timeout).
 @(test)
 dns_server_failure_rcode_moves_to_the_next_server :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -804,9 +737,6 @@ dns_server_failure_rcode_moves_to_the_next_server :: proc(t: ^testing.T) {
 	}
 }
 
-// A first nameserver that is neither authoritative nor recursive answers with
-// no records: a lame referral, so the family asks the next server rather than
-// reporting that the name has no address.
 @(test)
 dns_lame_referral_moves_to_the_next_server :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -837,10 +767,6 @@ dns_lame_referral_moves_to_the_next_server :: proc(t: ^testing.T) {
 	}
 }
 
-// A first nameserver whose answer to the question is malformed (an rdlength
-// past the end, a trailing byte, QR clear, a Z bit set) is a server with
-// "bizarre contents": the family asks the next server (RFC 1034 section 5.3.3
-// step 4). With no server left the family ends Malformed.
 @(test)
 dns_malformed_answer_moves_to_the_next_server :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -884,8 +810,6 @@ dns_malformed_answer_moves_to_the_next_server :: proc(t: ^testing.T) {
 					_, error := net.send_udp(s.fake.socket, reply, first.from)
 					ok = error == nil
 				}
-				// The question only one server holds is asked again of the
-				// other.
 				ok = ok && dns_fake_receive(&next, &second)
 				if second_answers {
 					ok = ok && dns_fake_answer(&next, &second, 0, true)
@@ -920,15 +844,9 @@ DNS_Connect_Run :: struct {
 	error:       DNS_Error,
 	finished:    time.Tick,
 	done:        int,
-	// The reactor slots in use when the dial ended, from its own task.
 	in_use:      int,
 }
 
-// The first address drops every SYN (192.0.2.1 is TEST-NET-1, RFC 5737, which
-// is never routed) and the second listens. With one reactor slot the race
-// cannot hold both: the second attempt waits for the first, which ends at its
-// share of the deadline, and the dial reaches the second address well before
-// the deadline instead of timing out on the first (RFC 8305 section 5).
 @(test)
 dns_connect_gives_a_silent_address_only_its_share_of_the_deadline :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -960,12 +878,9 @@ dns_connect_gives_a_silent_address_only_its_share_of_the_deadline :: proc(t: ^te
 		}
 		assert(register(&r, &s.task) == nil)
 		work := DNS_Workspace{s.tx[:], s.rx[:], s.aliases[:], s.results[:]}
-		// The first attempt's share is 5 s. A dial that gave it the whole
-		// deadline would fail: the 5 s left are a slow host's room.
 		deadline := deadline_after(&r, 10 * time.Second)
 		e := begin_dns(&r, &s.task, &s.q, "192.0.2.1", live.port, .A_Only, {}, work, deadline)
 		assert(e.status == .Success)
-		// A second address after it, as a lookup of both families gives.
 		s.results[1] = live
 		s.q._count = 2
 		assert(begin_dns_connect(&s.dial, &s.q).status == .Success)
@@ -977,7 +892,6 @@ dns_connect_gives_a_silent_address_only_its_share_of_the_deadline :: proc(t: ^te
 		}
 		wait_idle(&r)
 		testing.expect_value(t, intrinsics.atomic_load(&s.done), 1)
-		// Connected to the second address, before the deadline.
 		testing.expect_value(t, s.error.status, DNS_Status.Success)
 		testing.expect_value(t, s.dial._index, 2)
 		elapsed := time.tick_diff(started, s.finished)
@@ -992,7 +906,6 @@ dns_connect_gives_a_silent_address_only_its_share_of_the_deadline :: proc(t: ^te
 	}
 }
 
-// The reactor slots in use.
 dns_race_slots :: proc(r: ^Runtime) -> int {
 	sync.lock(&r.reactors[0].mu)
 	defer sync.unlock(&r.reactors[0].mu)
@@ -1000,8 +913,6 @@ dns_race_slots :: proc(r: ^Runtime) -> int {
 	return len(r.reactors[0].slots) - r.reactors[0].free_count
 }
 
-// Drives the dial, and ends it when the task is cancelled; records what the
-// dial left open when it ended, before the task's own release closes the rest.
 dns_race_resume :: proc(p: rawptr) -> Resume_Result {
 	s := cast(^DNS_Connect_Run)p
 	stream, result, error := finish_dns_connect(&s.dial)
@@ -1014,8 +925,6 @@ dns_race_resume :: proc(p: rawptr) -> Resume_Result {
 	return result
 }
 
-// Starts a dial that races addresses (as a lookup of family would have
-// returned them) until deadline from now, on r. Returns when it started.
 dns_race_start :: proc(
 	s: ^DNS_Connect_Run,
 	r: ^Runtime,
@@ -1042,7 +951,6 @@ dns_race_start :: proc(
 	return started
 }
 
-// Waits up to limit for the dial's task to finish.
 dns_race_wait :: proc(s: ^DNS_Connect_Run, r: ^Runtime, limit: time.Duration) -> bool {
 	started := time.tick_now()
 	for intrinsics.atomic_load(&s.done) == 0 && time.tick_since(started) < limit {
@@ -1053,14 +961,6 @@ dns_race_wait :: proc(s: ^DNS_Connect_Run, r: ^Runtime, limit: time.Duration) ->
 	return intrinsics.atomic_load(&s.done) == 1
 }
 
-// Two silent IPv4 addresses (TEST-NET-1) and a listening IPv6 one, resolved
-// A first: the attempts interleave the families (RFC 8305 section 4), so the
-// IPv6 address is the second attempt, started a Connection Attempt Delay
-// (250 ms) after the first while that one is still pending (section 5). The
-// dial connects then, not after the first attempt's share of the deadline
-// (20 minutes here), and the pending first attempt is closed: only the winner holds a
-// reactor slot when the dial ends. Two reactor slots keep a third attempt from
-// starting while the IPv6 one is pending, however late its connect completes.
 @(test)
 dns_connect_races_the_next_address_after_the_attempt_delay :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -1081,7 +981,6 @@ dns_connect_races_the_next_address_after_the_attempt_delay :: proc(t: ^testing.T
 		start(&r)
 		testing.expect(t, dns_race_wait(s, &r, 30 * time.Second))
 		testing.expect_value(t, s.error.status, DNS_Status.Success)
-		// 192.0.2.1, then ::1; 192.0.2.2 was never tried.
 		testing.expect_value(t, s.dial._index, 2)
 		testing.expect_value(t, s.in_use, 1)
 		elapsed := time.tick_diff(started, s.finished)
@@ -1096,10 +995,6 @@ dns_connect_races_the_next_address_after_the_attempt_delay :: proc(t: ^testing.T
 	}
 }
 
-// An attempt that fails starts the next at once, even while an earlier one
-// is still pending: with a 5 s Connection Attempt Delay, a silent address, a
-// refused one and a listening one connect about 5 s after the dial began,
-// not 10 s.
 @(test)
 dns_connect_failed_attempt_starts_the_next_at_once :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -1133,15 +1028,10 @@ dns_connect_failed_attempt_starts_the_next_at_once :: proc(t: ^testing.T) {
 	}
 }
 
-// Every address fails. Refused ones fail at once, each starting the next
-// without the delay, and the dial ends with the last refusal; silent ones
-// race until the deadline, and the dial ends with Timeout. Either way no
-// attempt is left open.
 @(test)
 dns_connect_fails_when_every_address_fails :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
 		testing.set_fail_timeout(t, 120 * time.Second)
-		// Ports of listeners closed again: a connect is refused.
 		addresses: [3]net.Endpoint
 		for &a in addresses {
 			listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
@@ -1162,8 +1052,6 @@ dns_connect_fails_when_every_address_fails :: proc(t: ^testing.T) {
 			testing.expect_value(t, s.error.cause, Error(net.Dial_Error.Refused))
 			testing.expect_value(t, s.dial._index, 3)
 			testing.expect_value(t, s.in_use, 0)
-			// Waiting a 10 s delay for each of the three would take 30 s, one for the
-			// last two 20 s.
 			elapsed := time.tick_diff(started, s.finished)
 			testing.expectf(t, elapsed < 5 * time.Second, "failed %v after the dial began", elapsed)
 		}
@@ -1186,10 +1074,6 @@ dns_connect_fails_when_every_address_fails :: proc(t: ^testing.T) {
 	}
 }
 
-// A connect that fails at once, inside begin_connect (the limited broadcast
-// address, a multicast one: no TCP connection can go there), counts as that
-// address's failure and starts the next attempt without the Connection
-// Attempt Delay (RFC 8305 section 5); it leaves no reactor slot behind.
 @(test)
 dns_connect_synchronous_failure_moves_to_the_next_address :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -1237,8 +1121,6 @@ dns_connect_synchronous_failure_moves_to_the_next_address :: proc(t: ^testing.T)
 	}
 }
 
-// At most DNS_CONNECT_RACE attempts are in flight: with five silent
-// addresses, the fifth does not start a delay after the fourth.
 @(test)
 dns_connect_bounds_the_attempts_in_flight :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -1252,8 +1134,6 @@ dns_connect_bounds_the_attempts_in_flight :: proc(t: ^testing.T) {
 		for &e, i in silent {
 			e = {net.IP4_Address{192, 0, 2, u8(i + 1)}, 443}
 		}
-		// Every attempt's share is at least 36 s, past the hang guards: no
-		// attempt ends and frees its slot while the test looks.
 		_ = dns_race_start(s, &r, .A_Only, silent[:], 3 * time.Minute)
 		start(&r)
 		began := time.tick_now()
@@ -1261,8 +1141,6 @@ dns_connect_bounds_the_attempts_in_flight :: proc(t: ^testing.T) {
 			time.sleep(time.Millisecond)
 		}
 		testing.expect_value(t, dns_race_slots(&r), DNS_CONNECT_RACE)
-		// The fifth would start a delay after the fourth. A slow host only
-		// gives it longer to show.
 		time.sleep(2 * DNS_CONNECT_ATTEMPT_DELAY)
 		testing.expect_value(t, dns_race_slots(&r), DNS_CONNECT_RACE)
 		assert(cancel(&r, &s.task) == nil)
@@ -1273,8 +1151,6 @@ dns_connect_bounds_the_attempts_in_flight :: proc(t: ^testing.T) {
 	}
 }
 
-// Cancelled mid-race, the task's finish_dns_connect closes every attempt in
-// flight; close_dns_connect from outside the parked task does too.
 @(test)
 dns_connect_cancel_closes_every_attempt :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -1286,7 +1162,6 @@ dns_connect_cancel_closes_every_attempt :: proc(t: ^testing.T) {
 			r: Runtime
 			assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 8}) == nil)
 			defer destroy(&r)
-			// Each attempt's share is 30 s: both are in flight until the cancel.
 			_ = dns_race_start(s, &r, .A_Only, silent, time.Minute)
 			start(&r)
 			began := time.tick_now()
@@ -1309,9 +1184,6 @@ dns_connect_cancel_closes_every_attempt :: proc(t: ^testing.T) {
 	}
 }
 
-// AAAA's UDP answer is truncated, so AAAA asks again over TCP. A's UDP answer
-// arrives while part of AAAA's TCP answer sits in the shared rx: it is read
-// into tx, and the query keeps both families' addresses.
 @(test)
 dns_truncated_family_asks_again_over_tcp_while_the_other_answers :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -1335,14 +1207,11 @@ dns_truncated_family_asks_again_over_tcp_while_the_other_answers :: proc(t: ^tes
 			defer net.close(client)
 			testing.expect_value(t, again.type, 28)
 			testing.expect_value(t, dns_u16(again.packet[:], 0), dns_u16(aaaa.packet[:], 0))
-			// The length and part of the answer, then A over UDP, then the rest.
 			framed: [600]u8
 			message := dns_fake_message(&again, 0, true)
 			dns_put16(framed[:], 0, len(message))
 			copy(framed[2:], message)
 			all := framed[:2 + len(message)]
-			// AAAA holds rx with part of its answer when A's arrives, and A has
-			// read its answer before AAAA's rest comes.
 			_, first := net.send_tcp(client, all[:9])
 			ok = first == nil
 			testing.expect(t, ok && dns_run_wait_receiving(s, 28, 9), "AAAA read the start of its answer")
@@ -1365,10 +1234,6 @@ dns_truncated_family_asks_again_over_tcp_while_the_other_answers :: proc(t: ^tes
 	}
 }
 
-// AAAA's TCP answer stalls after its first segment, which holds rx, while A's
-// UDP answer arrives. A reads it at once, so the query succeeds with A at the
-// Resolution Delay; left in its socket until AAAA's attempt deadline, the
-// answer would be past A's own deadline too, and both families would time out.
 @(test)
 dns_udp_answer_is_read_while_the_other_familys_tcp_answer_holds_rx :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -1389,8 +1254,6 @@ dns_udp_answer_is_read_while_the_other_familys_tcp_answer_holds_rx :: proc(t: ^t
 		}
 		ok = ok && accepted
 		if ok {
-			// The connection stays open, the answer unfinished, until the
-			// query has ended.
 			defer net.close(client)
 			framed: [600]u8
 			message := dns_fake_message(&again, 0, true)
@@ -1414,10 +1277,6 @@ dns_udp_answer_is_read_while_the_other_familys_tcp_answer_holds_rx :: proc(t: ^t
 	}
 }
 
-// Both families' UDP answers are truncated, so both ask again over TCP, and
-// each TCP answer arrives in two segments. rx holds one answer at a time: the
-// second family's bytes wait in its socket until the first family's answer is
-// complete, and the query keeps both families' addresses.
 @(test)
 dns_both_families_over_tcp_read_their_answers_one_at_a_time :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -1431,7 +1290,6 @@ dns_both_families_over_tcp_read_their_answers_one_at_a_time :: proc(t: ^testing.
 		a, aaaa: DNS_Fake_Question
 		ok := dns_run_questions(s, &a, &aaaa)
 		ok = ok && dns_fake_answer(&s.fake, &a, 0, false, 0x8380) && dns_fake_answer(&s.fake, &aaaa, 0, false, 0x8380)
-		// Both families connect, in either order: again[0] is AAAA's question.
 		clients: [2]net.TCP_Socket
 		again: [2]DNS_Fake_Question
 		accepted := 0
@@ -1458,9 +1316,6 @@ dns_both_families_over_tcp_read_their_answers_one_at_a_time :: proc(t: ^testing.
 				copy(framed[k][2:], message)
 				all[k] = framed[k][:2 + len(message)]
 			}
-			// The length and the start of AAAA's answer, which takes rx; then
-			// of A's, of which A reads only the length while rx is held; then
-			// the rest of AAAA's, which completes it, then of A's.
 			_, first := net.send_tcp(clients[0], all[0][:9])
 			ok = ok && first == nil
 			testing.expect(t, ok && dns_run_wait_receiving(s, 28, 9), "AAAA read the start of its answer")
@@ -1491,10 +1346,6 @@ dns_both_families_over_tcp_read_their_answers_one_at_a_time :: proc(t: ^testing.
 	}
 }
 
-// After a truncated UDP answer the family asks the same server over TCP. A
-// TCP answer to another question (a wrong ID), or a connection that ends after
-// the 2-byte length, is that server's failure: nothing else comes on the
-// connection, so the family asks the next server, which answers over UDP.
 @(test)
 dns_failed_tcp_answer_moves_to_the_next_server :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -1550,9 +1401,6 @@ dns_failed_tcp_answer_moves_to_the_next_server :: proc(t: ^testing.T) {
 	}
 }
 
-// Over TCP the TC bit is ignored and the answer that arrived is used (RFC
-// 7766 gives TC no meaning there; Go and c-ares do the same). Only an answer
-// longer than rx stays Truncated.
 @(test)
 dns_tcp_answer_ignores_tc_and_is_truncated_only_past_rx :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -1602,8 +1450,6 @@ dns_tcp_answer_ignores_tc_and_is_truncated_only_past_rx :: proc(t: ^testing.T) {
 	}
 }
 
-// A family waiting on its TCP answer is closed like one waiting on UDP: by
-// close_dns or by cancelling the task, its TCP socket included.
 @(test)
 dns_close_and_cancel_close_a_family_on_tcp :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -1626,7 +1472,6 @@ dns_close_and_cancel_close_a_family_on_tcp :: proc(t: ^testing.T) {
 			ok = ok && accepted
 			if ok {
 				defer net.close(client)
-				// The question is read: the task has parked on its TCP read.
 				wait_idle(&s.runtime)
 				testing.expect_value(t, s.runtime.reactors[0].free_count, 1)
 				testing.expect(t, dns_lane_tcp(&s.q._lanes[0]))
@@ -1637,7 +1482,6 @@ dns_close_and_cancel_close_a_family_on_tcp :: proc(t: ^testing.T) {
 				}
 				dns_run_wait(s)
 				testing.expect_value(t, len(dns_run_results(s)), 0)
-				// The query's end closed the connection.
 				peek: [1]u8
 				n, _ := net.recv_tcp(client, peek[:])
 				testing.expect_value(t, n, 0)
@@ -1647,9 +1491,6 @@ dns_close_and_cancel_close_a_family_on_tcp :: proc(t: ^testing.T) {
 	}
 }
 
-// RFC 6761 section 6.3: "localhost" and the names under it are loopback,
-// answered at once by family without a question to the nameserver, a socket
-// or a reactor slot. A results workspace of one keeps the preferred address.
 @(test)
 dns_localhost_is_loopback_without_a_query :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -1712,9 +1553,6 @@ dns_localhost_is_loopback_without_a_query :: proc(t: ^testing.T) {
 	}
 }
 
-// RFC 7686 section 2: a name under "onion" ends with Name_Error at once, for
-// every family: no question reaches the nameserver, and no socket or reactor
-// slot is taken. The bare "onion" is an ordinary name and is asked.
 @(test)
 dns_onion_is_name_error_without_a_query :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -1753,7 +1591,6 @@ dns_onion_is_name_error_without_a_query :: proc(t: ^testing.T) {
 			}
 		}
 
-		// No nameserver is needed for it either.
 		empty := config
 		empty.nameservers = nil
 		e := begin_dns(&r, &task, &s.q, "foo.onion", 443, .A_Only, empty, work, deadline_after(&r, time.Second))
@@ -1763,8 +1600,6 @@ dns_onion_is_name_error_without_a_query :: proc(t: ^testing.T) {
 		question: DNS_Fake_Question
 		testing.expect(t, !dns_fake_receive(&fake, &question))
 
-		// The TLD itself is a name for the nameserver: the query takes its
-		// socket and waits for the answer.
 		e = begin_dns(&r, &task, &s.q, "onion", 443, .A_Only, config, work, deadline_after(&r, time.Second))
 		testing.expect_value(t, e.status, DNS_Status.Success)
 		testing.expect(t, s.q._phase != .Done)
@@ -1773,8 +1608,6 @@ dns_onion_is_name_error_without_a_query :: proc(t: ^testing.T) {
 	}
 }
 
-// Datagrams from another address, and replies for another question, are not
-// answers to the query: they do not count against its message cap.
 @(test)
 dns_stray_datagrams_do_not_end_the_family :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {

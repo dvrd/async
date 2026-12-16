@@ -1,9 +1,5 @@
 package async_e2e
 
-// Server_Config.max_connections_per_address (plan 082, audit 080 finding F3):
-// TCP connections from one address beyond the limit are closed as soon as
-// they are accepted; zero, the default, has no such limit.
-
 import "base:runtime"
 import "core:log"
 import "core:net"
@@ -14,7 +10,6 @@ import "core:time"
 import async "shared:async"
 import tls "shared:async/tls"
 
-// A GET /hello on socket: true when it was answered 200.
 usl_hello :: proc(socket: net.TCP_Socket) -> bool {
 	request := "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n"
 	if _, error := net.send_tcp(socket, transmute([]u8)request); error != nil {
@@ -25,8 +20,6 @@ usl_hello :: proc(socket: net.TCP_Socket) -> bool {
 	return error == nil && strings.has_prefix(string(buffer[:n]), "HTTP/1.1 200")
 }
 
-// Whether the server closed socket within the receive timeout, without a
-// word.
 usl_closed :: proc(socket: net.TCP_Socket) -> bool {
 	buffer: [64]u8
 	n, error := net.recv_tcp(socket, buffer[:])
@@ -40,9 +33,6 @@ usl_dial :: proc(port: int) -> net.TCP_Socket {
 	return socket
 }
 
-// Two connections from 127.0.0.1 are served; a third is closed at once, and
-// once one of the two closed a new one is served again. A server without the
-// limit serves all three.
 @(test)
 server_limits_connections_per_address :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -60,8 +50,6 @@ server_limits_connections_per_address :: proc(t: ^testing.T) {
 		net.close(c)
 
 		e2e_close_tcp(a)
-		// The server retires the closed connection, then admits a new one;
-		// 30 s is the hang guard.
 		served := false
 		began := time.tick_now()
 		for !served && time.tick_since(began) < 30 * time.Second {
@@ -95,7 +83,6 @@ server_limits_connections_per_address :: proc(t: ^testing.T) {
 	us_end(t, &open)
 }
 
-// Where usl_tls_get stopped short of its request, and why.
 USL_TLS_Failure :: struct {
 	step:  enum {
 		None,
@@ -105,9 +92,6 @@ USL_TLS_Failure :: struct {
 	error: tls.Error,
 }
 
-// One TLS client's GET /hello on socket, within deadline: whether it was
-// answered 200, and the failure of its handshake or of setting the answer's
-// deadline after it. No testing calls: it runs on the burst's threads too.
 usl_tls_get :: proc(socket: net.TCP_Socket, roots: ^async.Cert_Pool, deadline: time.Duration) -> (served: bool, failure: USL_TLS_Failure) {
 	allocator := runtime.heap_allocator()
 	transport := new(net.TCP_Connection, allocator)
@@ -121,7 +105,6 @@ usl_tls_get :: proc(socket: net.TCP_Socket, roots: ^async.Cert_Pool, deadline: t
 		next_protos = []string{"http/1.1"},
 	}
 	assert(tls.client(conn, net.tcp_connection(transport), config, allocator) == nil)
-	// One deadline for the handshake, the request and the answer.
 	until := time.time_add(time.now(), deadline)
 	if shaken := tls.handshake_until(conn, until); shaken != nil {
 		_ = tls.abort(conn)
@@ -152,7 +135,6 @@ usl_roots_destroy :: proc(roots: ^async.Cert_Pool) {
 	free(roots, runtime.heap_allocator())
 }
 
-// One client of the burst, on its own thread.
 USL_Burst_Client :: struct {
 	socket:  net.TCP_Socket,
 	roots:   ^async.Cert_Pool,
@@ -160,18 +142,8 @@ USL_Burst_Client :: struct {
 	failure: USL_TLS_Failure,
 }
 
-// How long a client of the burst waits for its handshake and answer: a hang
-// guard. The last client waits in the listen queue for every handshake ahead
-// of it, CAP at a time: the whole burst took up to 47 s with ten sanitized
-// runs at once on a host at load 80, 1 s on an idle one.
 USL_BURST_GUARD :: 90 * time.Second
 
-// At max_handshakes the server stops accepting instead of closing newcomers:
-// a burst of TLS connections eight times the cap, all dialed before any of
-// them speaks, waits in the listen queue, and every one completes its
-// handshake and its request. Each client speaks on its own thread as soon as
-// the burst is dialed, so none sits accepted and silent long enough to be
-// evicted (SERVER_HANDSHAKE_EVICT_QUIET) while another is served.
 @(test)
 server_holds_a_tls_burst_past_the_handshake_cap_in_the_listen_queue :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 2 * USL_BURST_GUARD)
@@ -213,10 +185,6 @@ server_holds_a_tls_burst_past_the_handshake_cap_in_the_listen_queue :: proc(t: ^
 	us_end(t, app)
 }
 
-// A cap filled by clients that connect and never speak does not keep the held
-// accept shut: once they have waited SERVER_HANDSHAKE_EVICT_QUIET, the held
-// accept looks again within SERVER_ACCEPT_RETRY, evicts one, and a newcomer
-// is served long before the handshake timeout would have freed a slot.
 @(test)
 server_evicts_silent_handshakes_holding_the_cap_for_a_held_newcomer :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -246,8 +214,6 @@ server_evicts_silent_handshakes_holding_the_cap_for_a_held_newcomer :: proc(t: ^
 	served, failure := usl_tls_get(usl_dial(app.port), roots, 20 * time.Second)
 	took := time.tick_since(started)
 	testing.expectf(t, served, "the newcomer was served (failure %v)", failure)
-	// The quiet window and one look; the rest is a loaded host's margin,
-	// still far below the 30 s handshake timeout.
 	bound := async.SERVER_HANDSHAKE_EVICT_QUIET + async.SERVER_ACCEPT_RETRY + 3 * time.Second
 	testing.expectf(t, took < bound, "served after %v; bound %v", took, bound)
 	log.infof("a newcomer past %d silent handshakes was served after %v", CAP, took)
@@ -255,14 +221,9 @@ server_evicts_silent_handshakes_holding_the_cap_for_a_held_newcomer :: proc(t: ^
 	us_end(t, app)
 }
 
-// A P-256 certificate for synthetic.invalid and its key: an ECDSA signature
-// costs the server a small part of an RSA-2048 one.
 USL_P256_CERT :: #load("../../testdata/credentials/p256-valid.pem")
 USL_P256_KEY :: #load("../../testdata/credentials/p256.pem")
 
-// What a TLS handshake and a GET cost on this host now: one, within deadline,
-// through a server of its own with the P-256 certificate and no cap reached.
-// Zero when that server did not start or did not serve.
 usl_tls_cost :: proc(t: ^testing.T, roots: ^async.Cert_Pool, deadline: time.Duration) -> time.Duration {
 	allocator := runtime.heap_allocator()
 	r: async.Runtime
@@ -289,23 +250,11 @@ usl_tls_cost :: proc(t: ^testing.T, roots: ^async.Cert_Pool, deadline: time.Dura
 	return cost
 }
 
-// A cap filled by clients that sent a complete TLS record and then stalled,
-// which eviction never chooses, holds the accept until the handshake timeout
-// ends them: the newcomer is served no sooner than that timeout, counted from
-// before the stalled clients dialed, and soon after it, not refused.
-//
-// The newcomer's own handshake has the same timeout, from its admission, and
-// the server ends it mid-handshake when it runs out (handshake
-// Connection_Closed, nil or Unknown, by where the deadline falls). The server
-// signs with a P-256 key, and the timeout is set from what a handshake costs
-// on the host at the time (usl_tls_cost), at least 500 ms.
 @(test)
 server_serves_a_held_newcomer_once_stalled_handshakes_time_out :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	CAP :: 4
-	// The newcomer's deadline, which also bounds the measured handshake.
 	DEADLINE :: 40 * time.Second
-	// The timeout in measured handshakes, and its range.
 	COSTS :: 20
 	TIMEOUT_MIN :: 500 * time.Millisecond
 	TIMEOUT_MAX :: 10 * time.Second
@@ -318,8 +267,6 @@ server_serves_a_held_newcomer_once_stalled_handshakes_time_out :: proc(t: ^testi
 	}
 
 	timeout := clamp(COSTS * cost, TIMEOUT_MIN, TIMEOUT_MAX)
-	// The timeout, the wake its freed slot sends, the newcomer's own
-	// handshake and a loaded host's margin.
 	bound := timeout + async.SERVER_ACCEPT_RETRY + 2 * cost + 3 * time.Second
 	if !testing.expectf(t, bound < DEADLINE, "a handshake costs %v: the bound %v passes the deadline", cost, bound) {
 		return
@@ -339,8 +286,6 @@ server_serves_a_held_newcomer_once_stalled_handshakes_time_out :: proc(t: ^testi
 		us_end(t, app)
 		return
 	}
-	// One complete handshake record holding the start of a ClientHello that
-	// announces 256 bytes: the server waits for the rest.
 	stall := []u8{0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x00, 0x01, 0x00}
 	started := time.tick_now()
 	stalled: [CAP]net.TCP_Socket
@@ -355,8 +300,6 @@ server_serves_a_held_newcomer_once_stalled_handshakes_time_out :: proc(t: ^testi
 	served, failure := usl_tls_get(usl_dial(app.port), roots, DEADLINE)
 	took := time.tick_since(started)
 	testing.expectf(t, served, "the newcomer was served (failure %v)", failure)
-	// Each stalled handshake was accepted after started, so its timeout ends
-	// after started + timeout: a newcomer served sooner bypassed the cap.
 	testing.expectf(t, took >= timeout, "served after %v, before the stalled handshakes timed out", took)
 	testing.expectf(t, took < bound, "served after %v; bound %v", took, bound)
 	log.infof("a newcomer past %d stalled handshakes (timeout %v, a handshake %v) was served after %v", CAP, timeout, cost, took)

@@ -5,7 +5,6 @@ import "core:mem"
 import "core:testing"
 import "core:strings"
 
-// Hand-assembled streams the reference encoder never emits.
 Test_Bit_Writer :: struct {
 	bytes:  [dynamic]u8,
 	accum:  u64,
@@ -29,9 +28,6 @@ put_padding :: proc(w: ^Test_Bit_Writer) {
 	}
 }
 
-// Streams were produced by the reference `brotli` CLI (generate/main.go)
-// at qualities 0, 1, 5, 9, 11 and lgwin 10, 16, 22 from six inputs, and at
-// quality 5 and lgwin 24, the largest window.
 BROTLI_VECTORS := #load_directory("../../tests/testdata/compress/brotli")
 
 Brotli_Run :: struct {
@@ -76,7 +72,6 @@ brotli_vectors :: proc(allocator := context.allocator) -> (vectors: [dynamic]Bro
 	return
 }
 
-// WBITS of the stream header (RFC 7932 section 9.1); encoders may raise the requested lgwin.
 brotli_wbits :: proc(wire: []u8) -> int {
 	first := int(wire[0])
 
@@ -96,8 +91,6 @@ brotli_window_size :: proc(lgwin: int) -> int {
 	return 1 << uint(lgwin) - 16
 }
 
-// Feeds `wire` in `input_size` pieces (final_input on the last) into
-// `output_size` byte output slices and records every contract violation.
 run_brotli :: proc(
 	wire: []u8,
 	input_size, output_size, work: int,
@@ -300,7 +293,6 @@ brotli_trailing_bytes_and_bad_padding_are_rejected :: proc(t: ^testing.T) {
 		}
 	}
 
-	// 0x06 is the empty stream: WBITS 16, ISLAST, ISLASTEMPTY, five zero padding bits.
 	for pad in ([5]u8{0x86, 0x46, 0x26, 0x16, 0x0e}) {
 		run := run_brotli([]u8{pad}, 1, 8, DECODE_MAX_WORK, window, 8, 8)
 		defer delete(run.output)
@@ -351,8 +343,6 @@ brotli_encoded_and_decoded_limits_are_exact :: proc(t: ^testing.T) {
 		}
 	}
 
-	// A zero decoded limit lets the empty stream finish and fails any output
-	// even when the destination has no room.
 	window := make([]u8, BROTLI_DECODER_WINDOW_MAX)
 	defer delete(window)
 
@@ -409,7 +399,6 @@ brotli_window_that_does_not_fit_is_invalid_config :: proc(t: ^testing.T) {
 
 		testing.expect_value(t, run2.err, Decode_Error.None)
 
-		// One byte short of the history the declared WBITS needs.
 		short := exact[:len(exact) - 1]
 		run3 := run_brotli(vector.wire, 1, 64, DECODE_MAX_WORK, short, 1 << 20, 1 << 20)
 		defer delete(run3.output)
@@ -423,8 +412,6 @@ brotli_window_that_does_not_fit_is_invalid_config :: proc(t: ^testing.T) {
 	testing.expect_value(t, brotli_decoder_init(nil, tiny[:], 1, 1), Decode_Error.Invalid_State)
 }
 
-// max_table_bytes follows the limit convention: zero is the default, a
-// negative value is refused, and a positive one is taken as given.
 @(test)
 brotli_table_limit_zero_is_the_default_and_negative_is_refused :: proc(t: ^testing.T) {
 	window := make([]u8, BROTLI_DECODER_WINDOW_MIN)
@@ -475,10 +462,6 @@ put_last_empty :: proc(w: ^Test_Bit_Writer) {
 	put_padding(w)
 }
 
-// The default admits the most trees a meta-block can declare, so the header
-// of 256 trees of each kind is taken (and the stream fails for ending there)
-// at the cost of their tables; a lower max_table_bytes refuses it before
-// anything is allocated for them.
 @(test)
 incremental_tree_counts_are_bounded :: proc(t: ^testing.T) {
 	window := make([]u8, brotli_window_size(16))
@@ -514,10 +497,6 @@ incremental_tree_counts_are_bounded :: proc(t: ^testing.T) {
 	}
 }
 
-// A valid stream that declares 256 trees of each kind, the RFC 7932 maximum
-// and what the reference encoder emits on a few megabytes of mixed input,
-// decodes with the default; the default is exact, and a lower bound refuses
-// the stream at its header.
 @(test)
 incremental_decodes_the_most_trees_a_meta_block_declares :: proc(t: ^testing.T) {
 	window := make([]u8, brotli_window_size(16))
@@ -559,7 +538,6 @@ brotli_metadata_and_uncompressed_meta_blocks :: proc(t: ^testing.T) {
 	w: Test_Bit_Writer
 	defer delete(w.bytes)
 
-	// WBITS 16 (one 0 bit), then mixed meta-blocks.
 	put_bits(&w, 0, 1)
 	put_metadata(&w, a, 1)
 	put_stored(&w, a)
@@ -595,8 +573,6 @@ brotli_metadata_and_uncompressed_meta_blocks :: proc(t: ^testing.T) {
 		}
 	}
 
-	// Non-zero padding before stored data and before metadata, reserved bit,
-	// non-minimal metadata length.
 	for variant in 0 ..< 4 {
 		bad: Test_Bit_Writer
 		defer delete(bad.bytes)
@@ -657,7 +633,6 @@ brotli_claimed_lengths_do_not_amplify_work :: proc(t: ^testing.T) {
 		put_bits(&w, 0, 1)
 
 		if kind == 0 {
-			// Metadata claiming 16 MiB with a few bytes behind it.
 			put_bits(&w, 0, 1)
 			put_bits(&w, 3, 2)
 			put_bits(&w, 0, 1)
@@ -665,7 +640,6 @@ brotli_claimed_lengths_do_not_amplify_work :: proc(t: ^testing.T) {
 			put_bits(&w, 0xffffff, 24)
 			put_padding(&w)
 		} else {
-			// Uncompressed meta-block claiming 64 KiB.
 			put_bits(&w, 0, 1)
 			put_bits(&w, 0, 2)
 			put_bits(&w, 0xffff, 16)
@@ -686,8 +660,6 @@ brotli_claimed_lengths_do_not_amplify_work :: proc(t: ^testing.T) {
 	}
 }
 
-// Every single-bit flip of a short stream: no crash, no hang, partition
-// independence, and the same verdict and bytes as the one-shot decoder.
 brotli_check_bit_flips :: proc(t: ^testing.T, wire: []u8, window: []u8, name: string) {
 	flipped := make([]u8, len(wire))
 	defer delete(flipped)
@@ -711,9 +683,6 @@ brotli_check_bit_flips :: proc(t: ^testing.T, wire: []u8, window: []u8, name: st
 
 		one_shot := brotli_decompress(&buffer, flipped)
 
-		// Same verdict, and the same class of cause: a stream that ends early
-		// is short for both, a stream that breaks the format is malformed for
-		// both.
 		#partial switch whole.err {
 		case .None:
 			testing.expectf(t, one_shot == nil, "%s bit %d: incremental %v, one-shot %v", name, bit, whole.err, one_shot)
@@ -794,7 +763,6 @@ brotli_arguments_are_atomic_and_errors_are_sticky :: proc(t: ^testing.T) {
 	testing.expect(t, bytes.equal(buffer[:], before_buffer[:]))
 	testing.expect(t, bytes.equal((cast([^]u8)&d)[:size_of(d)], (cast([^]u8)&before)[:size_of(before)]))
 
-	// final_input cannot be withdrawn; a failed stream stays failed.
 	r = brotli_decoder_step(&d, wire[:1], buffer[:], true)
 	testing.expect_value(t, r.err, Decode_Error.Truncated)
 	r = brotli_decoder_step(&d, wire, buffer[:], true)
@@ -808,7 +776,6 @@ brotli_arguments_are_atomic_and_errors_are_sticky :: proc(t: ^testing.T) {
 	r = brotli_decoder_step(&d, wire[r.consumed:], out[:], false)
 	testing.expect_value(t, r.err, Decode_Error.Invalid_State)
 
-	// Reinitialization keeps working after a failure and after completion.
 	for _ in 0 ..< 2 {
 		testing.expect_value(t, brotli_decoder_init(&d, window, 1 << 20, 1 << 20), Decode_Error.None)
 
@@ -835,7 +802,6 @@ brotli_arguments_are_atomic_and_errors_are_sticky :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.err, Decode_Error.Trailing_Data)
 	}
 
-	// Without final_input a finished stream waits for the end of the entity.
 	testing.expect_value(t, brotli_decoder_init(&d, window, 1 << 20, 1 << 20), Decode_Error.None)
 
 	r = brotli_decoder_step(&d, []u8{0x06}, out[:], false)

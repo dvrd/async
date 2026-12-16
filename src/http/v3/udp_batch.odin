@@ -7,30 +7,14 @@ import "core:net"
 @(require) import "core:sys/posix"
 import "shared:async/quic"
 
-// The datagrams one pass of a connection sends, gathered so that they leave
-// in one system call: on Linux one sendmsg with UDP generic segmentation
-// offload (UDP_SEGMENT), which splits the buffer into datagrams of the first
-// one's size, the last one possibly shorter. A datagram of another size,
-// peer or ECN mark starts a new batch. Elsewhere, or where the kernel
-// refuses segmentation, each datagram is sent by itself. Segments larger than
-// the path carries are lost, and the connection falls back to the floor
-// (quic.pmtu_too_large). A batch the socket
-// has no room for keeps its first datagram in the connection's pending
-// output; the rest are lost, as the kernel would drop them, and recovery
-// sends their frames again.
 UDP_BATCH_BYTES :: 65000
 UDP_BATCH_SEGMENTS :: 32
 
-// A datagram larger than the bound takes an empty batch alone, so used never
-// passes the largest datagram.
 #assert(UDP_BATCH_BYTES <= quic.CONNECTION_MAX_DATAGRAM)
 
 Datagram_Batch :: struct {
-	// Room for one datagram past the most used holds: the pump writes the
-	// next one at used before the batch knows whether it joins.
 	bytes:     [2 * quic.CONNECTION_MAX_DATAGRAM]u8,
 	sizes:     [UDP_BATCH_SEGMENTS]int,
-	// Whether each datagram is ack-eliciting; a path MTU probe never joins.
 	elicits:   [UDP_BATCH_SEGMENTS]bool,
 	count:     int,
 	used:      int,
@@ -39,10 +23,6 @@ Datagram_Batch :: struct {
 	eliciting: bool,
 }
 
-// One per thread: a pass fills and sends it before it returns. Taken from the
-// heap the first time a thread sends a pass (udp_batch_take), not static
-// thread-local storage, which glibc carves out of every thread's stack; a
-// thread of core:thread frees it when it ends (udp_batch_release).
 @(thread_local)
 udp_batch: ^Datagram_Batch
 
@@ -51,7 +31,6 @@ udp_batch_init :: proc "contextless" () {
 	runtime.add_thread_local_cleaner(udp_batch_release)
 }
 
-// The thread's batch, empty. Nil when the heap cannot give one.
 udp_batch_take :: proc() -> ^Datagram_Batch {
 	if udp_batch == nil {
 		memory, failed := mem.alloc_bytes_non_zeroed(
@@ -80,17 +59,12 @@ udp_batch_release :: proc() {
 	udp_batch = nil
 }
 
-// Set once a kernel refused UDP_SEGMENT: every batch then goes out a
-// datagram at a time.
 udp_segmentation_refused: bool
 
-// Where the pump writes the next datagram.
 batch_slot :: proc(b: ^Datagram_Batch) -> []u8 {
 	return b.bytes[b.used:][:quic.CONNECTION_MAX_DATAGRAM]
 }
 
-// Whether a datagram of n bytes for peer, marked ecn, can join the batch:
-// one segment size, only the last segment shorter, within the bounds.
 batch_joins :: proc(
 	b: ^Datagram_Batch,
 	n: int,
@@ -113,7 +87,6 @@ batch_joins :: proc(
 	)
 }
 
-// Adds the n-byte datagram the pump wrote at batch_slot.
 batch_add :: proc(
 	b: ^Datagram_Batch,
 	n: int,
@@ -132,9 +105,6 @@ batch_add :: proc(
 	b.eliciting = b.eliciting || eliciting
 }
 
-// Sends the batch and empties it. The datagram at batch_slot, written after
-// it, moves to the front of the now empty batch. False when the socket
-// failed.
 batch_flush :: proc(
 	socket: net.UDP_Socket,
 	b: ^Datagram_Batch,
@@ -150,10 +120,6 @@ batch_flush :: proc(
 	return ok
 }
 
-// Sends the batch, then the path MTU probe after it. When the socket left
-// part of the batch pending (its buffer is full) the probe is not sent: it
-// is dropped and not taken for lost (quic.pmtu_unsent). False when the
-// socket failed.
 batch_send_probe :: proc(
 	socket: net.UDP_Socket,
 	b: ^Datagram_Batch,
@@ -208,9 +174,6 @@ batch_send :: proc(
 				quic.pmtu_too_large(transport, b.sizes[0])
 				return true
 			case .Invalid:
-				// Sent a datagram at a time below, a segment the path refuses
-				// lowers max_datagram; if none is refused, the kernel refuses
-				// segmentation itself.
 				floor := transport.max_datagram
 				ok := batch_send_each(socket, b, pending, transport)
 
@@ -228,7 +191,6 @@ batch_send :: proc(
 	return batch_send_each(socket, b, pending, transport)
 }
 
-// Sends the batch a datagram at a time.
 batch_send_each :: proc(
 	socket: net.UDP_Socket,
 	b: ^Datagram_Batch,
@@ -250,7 +212,6 @@ batch_send_each :: proc(
 
 		at += size
 
-		// The socket has no room: the rest are lost.
 		if pending.n > 0 {
 			break
 		}
@@ -261,23 +222,13 @@ batch_send_each :: proc(
 
 Segmented_Result :: enum {
 	Sent,
-	// No room in the socket's buffer or the kernel's (EAGAIN, ENOBUFS,
-	// ENOMEM): the first datagram is sent alone (udp_submit_as), and waits
-	// in the pending output if that fails too.
 	Would_Block,
-	// The kernel does not segment UDP: send a datagram at a time.
 	Refused,
-	// The segments are larger than the path carries (EMSGSIZE).
 	Too_Large,
-	// EINVAL: a kernel without segmentation, or segments larger than the
-	// path carries; sending a datagram at a time tells which.
 	Invalid,
 	Failed,
 }
 
-// What a failed segmented send means, from its errno and segment size:
-// EINVAL at the floor, which every path carries, can only be the kernel
-// refusing segmentation.
 segmented_failure :: proc(errno: posix.Errno, segment: int) -> Segmented_Result {
 	#partial switch errno {
 	case .EAGAIN, .ENOBUFS, .ENOMEM:
@@ -299,8 +250,6 @@ when ODIN_OS == .Linux {
 	IP_TOS :: 1
 	IPV6_TCLASS :: 67
 
-	// A control message of one int (or u16), Linux's layout: a 16-byte
-	// header, the value, padded to eight bytes.
 	Control_Int :: struct {
 		length:      uint,
 		level, kind: i32,

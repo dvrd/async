@@ -5,7 +5,6 @@ import "core:sync"
 import "core:time"
 import async "shared:async"
 
-// Fetches http://127.0.0.1:8080/hello (the server example) and prints it.
 Fetch :: struct {
 	runtime:  ^async.Runtime,
 	task:     async.Task,

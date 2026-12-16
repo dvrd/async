@@ -1,11 +1,5 @@
 package http3
 
-// The accessors and checks the root's HTTP/3 facade uses instead of the
-// capsule's raw fields: listener_config_default and live_config_valid,
-// listener_socket, listener_step_drained and listener_next_wait,
-// Server_Request.scheme, connect_stream_status and connect_reset_code, the
-// Client_Connect accessors and pool_lookup.
-
 import "shared:async/tls"
 import "core:net"
 import "core:sync"
@@ -54,7 +48,6 @@ listener_config_default_is_valid_once_credentials_and_endpoint_are_set :: proc(t
 	bad.qpack.blocked_streams = MAX_BLOCKED_STREAMS + 1
 	testing.expect(t, !live_config_valid(bad), "QPACK out of range")
 
-	// listener_listen refuses what the check refuses and accepts the default.
 	refused: Server
 	refused.config = bad
 	_, listened := listener_listen(&refused)
@@ -109,7 +102,6 @@ pool_lookup_reads_the_pool_without_changing_it :: proc(t: ^testing.T) {
 		return
 	}
 	defer e2e_stop(f)
-	// Destroyed once the pool closed: the lanes keep the certificate.
 	identity := retry_test_store(t)
 	defer testing.expect_value(t, tls.certificate_destroy(identity), tls.Certificate_Error.None)
 	identities := [1]^tls.Certificate{identity}
@@ -150,7 +142,6 @@ pool_lookup_reads_the_pool_without_changing_it :: proc(t: ^testing.T) {
 		testing.expect(t, !lane.shutdown.local_draining, "the lane was not drained")
 	}
 
-	// A replaced certificate is a different lane.
 	replaced := tls.certificate_replace(
 		identity,
 		#load("../../../tests/testdata/credentials/rsa2048-valid.pem"),

@@ -1,15 +1,5 @@
 package async_e2e
 
-// The HTTP/2 server's response deadlines: response_timeout bounds the wait for
-// a response head alone; once the head was sent, response_idle_timeout bounds
-// the silence between the stream's frames, so server-sent events that pause
-// longer than response_timeout are not reset; h2_response_deadline replaces
-// both for one request (zero: none), as Go's
-// http.ResponseController.SetWriteDeadline. A client that grants no
-// flow-control credit, or credit below the smallest DATA frame, holds a
-// stream at most response_idle_timeout; one that lets octets out every half
-// timeout holds it as long as it likes.
-
 import "base:intrinsics"
 import "core:strings"
 import "core:testing"
@@ -23,27 +13,14 @@ H2Q_Result :: struct {
 	ended:      bool,
 	reset:      bool,
 	reset_code: http2.Error_Code,
-	// On the server's clock (H2E_App): from the handler's first call to its
-	// seeing the request closed, and from the head it handed over to then.
-	// Lower bounds hold on it: a timer starts no sooner than those calls. Read
-	// from this client, an interval came out shorter by however late this
-	// thread read its start.
 	elapsed:    time.Duration,
 	after_head: time.Duration,
-	// On this client's clock, from before the request was sent to the
-	// stream's end: a timer the server arms when the request arrives
-	// (response_timeout) fires no sooner than its bound after the send, and
-	// a late read of the end only lengthens it. The handler's first call
-	// (elapsed) comes after that arming, so it is no lower bound for it.
 	since_sent: time.Duration,
-	// What the handler saw (H2E_App).
 	deadline_error: async.Error,
 	quiet_reset:    bool,
 	quiet_read:     async.Error,
 }
 
-// Runs one GET of path on a server with config, the handler silent for quiet
-// and setting its deadline as mode says.
 h2q_run :: proc(
 	t: ^testing.T,
 	config: async.H2_Server_Config,
@@ -71,7 +48,6 @@ h2q_run :: proc(
 		result.data = strings.clone(string(st.data[:]), context.temp_allocator)
 	}
 	testing.expect(t, !cl.eof && !cl.goaway, "the connection stayed open")
-	// The worker writes the app's flag: it must be done before the app goes.
 	for !intrinsics.atomic_load(&app.quiet_worked) {
 		time.sleep(10 * time.Millisecond)
 	}
@@ -90,9 +66,6 @@ h2q_run :: proc(
 	return
 }
 
-// An event stream silent for longer than response_timeout, but within
-// response_idle_timeout, between its first and second event is not reset:
-// response_timeout bounds the wait for the head alone.
 @(test)
 h2_server_events_outlast_the_response_timeout :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
@@ -104,8 +77,6 @@ h2_server_events_outlast_the_response_timeout :: proc(t: ^testing.T) {
 	testing.expect(t, !result.quiet_reset, "the handler saw no reset")
 }
 
-// An event stream silent past response_idle_timeout after its first event is
-// reset with CANCEL, and its handler reads .Deadline_Exceeded.
 @(test)
 h2_server_events_silent_past_the_idle_timeout_are_reset :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
@@ -119,8 +90,6 @@ h2_server_events_silent_past_the_idle_timeout_are_reset :: proc(t: ^testing.T) {
 	testing.expect_value(t, result.quiet_read, async.Error(.Deadline_Exceeded))
 }
 
-// A long poll that answers later than response_timeout is reset, as before,
-// unless its handler sets a later deadline (h2_response_deadline) or clears it.
 @(test)
 h2_response_deadline_lets_a_long_poll_outwait_the_response_timeout :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
@@ -143,8 +112,6 @@ h2_response_deadline_lets_a_long_poll_outwait_the_response_timeout :: proc(t: ^t
 	}
 }
 
-// A deadline the handler sets bounds the response whatever it sends: the
-// event it sends after the call does not move it, as the idle timeout would.
 @(test)
 h2_response_deadline_is_not_moved_by_the_response :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
@@ -157,7 +124,6 @@ h2_response_deadline_is_not_moved_by_the_response :: proc(t: ^testing.T) {
 	testing.expect_value(t, result.quiet_read, async.Error(.Deadline_Exceeded))
 }
 
-// A WINDOW_UPDATE frame for stream with increment.
 h2q_window_update :: proc(stream, increment: u32) -> string {
 	frame := [13]u8 {
 		0, 0, 4, 0x08, 0,
@@ -167,10 +133,6 @@ h2q_window_update :: proc(stream, increment: u32) -> string {
 	return strings.clone(string(frame[:]), context.temp_allocator)
 }
 
-// A client whose SETTINGS_INITIAL_WINDOW_SIZE is zero and that never grants
-// a stream credit gets the head of an event stream and none of its body: the
-// stream is reset with CANCEL once response_idle_timeout passed after the
-// head, the handler reads .Deadline_Exceeded, and the connection stays open.
 @(test)
 h2_server_resets_a_response_that_flow_control_holds_past_the_idle_timeout :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -195,7 +157,6 @@ h2_server_resets_a_response_that_flow_control_holds_past_the_idle_timeout :: pro
 	testing.expect_value(t, p.reset, u32(http2.Error_Code.Cancel))
 	testing.expect_value(t, p.data, 0)
 	h2q_reset_after_head(t, &app, 400 * time.Millisecond)
-	// The connection outlives the stream.
 	h2i_pump_for(p, 300 * time.Millisecond)
 	testing.expect(t, !p.eof && p.frames[7] == 0, "the connection stayed open")
 	for !intrinsics.atomic_load(&app.quiet_worked) {
@@ -209,13 +170,6 @@ h2_server_resets_a_response_that_flow_control_holds_past_the_idle_timeout :: pro
 	testing.expect_value(t, app.quiet_read, async.Error(.Deadline_Exceeded))
 }
 
-// The stream was reset no sooner than idle after its head, on the server's
-// clock: the handler handed the head over at head_at, before the server sent
-// it and armed the timer, and saw the stream closed at closed_at, after the
-// reset. Measured from when this client read the head, the interval was
-// shorter by however late this thread read it (125 ns when the head and the
-// reset came in one read). How long after the timeout the reset came is not
-// a property: the hang guards bound it.
 h2q_reset_after_head :: proc(t: ^testing.T, app: ^H2E_App, idle: time.Duration) {
 	waited := time.tick_now()
 	for intrinsics.atomic_load(&app.closed_at) == 0 && time.tick_since(waited) < 10 * time.Second {
@@ -226,13 +180,6 @@ h2q_reset_after_head :: proc(t: ^testing.T, app: ^H2E_App, idle: time.Duration) 
 	testing.expectf(t, head != 0 && closed != 0 && after >= idle, "reset %v after the head on the server's clock (head %d, closed %d)", after, head, closed)
 }
 
-// A response whose body leaves every quarter response_idle_timeout, as the
-// client grants its stream piece octets of credit at a time, is never reset
-// however long it lasts: each grant lets octets out and so restarts the
-// timer. Over three timeouts of trickling it is not reset, and it then ends
-// whole. The timeout is 2 s, a grant every 500 ms: this thread may stall for
-// most of a second on a loaded host and still grant in time, while a timer
-// the grants did not restart resets the stream a few grants in.
 h2q_trickle :: proc(t: ^testing.T, piece: int) {
 	IDLE :: 2 * time.Second
 	r: async.Runtime
@@ -252,8 +199,6 @@ h2q_trickle :: proc(t: ^testing.T, piece: int) {
 			h2i_pump(p)
 		}
 	}
-	// The octets of the last grant may still be on their way: wait for them
-	// (a hang guard; a stream reset or ended meanwhile stops the wait).
 	for p.data < rounds * piece && !p.eof && !h2i_ended(p, 1) && p.frames[3] == 0 && time.tick_since(began) < 30 * time.Second {
 		h2i_pump(p)
 	}
@@ -274,8 +219,6 @@ h2q_trickle :: proc(t: ^testing.T, piece: int) {
 	end_runtime(t, &r)
 }
 
-// Credit of one DATA frame, one of /big's chunks (H2E_CHUNK), at a time: each
-// chunk the Stream takes restarts the timer.
 @(test)
 h2_server_keeps_a_response_whose_chunks_keep_coming :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -283,9 +226,6 @@ h2_server_keeps_a_response_whose_chunks_keep_coming :: proc(t: ^testing.T) {
 	h2q_trickle(t, 16384)
 }
 
-// Credit of less than a chunk at a time: the engine sends parts of one chunk,
-// its chunks and frames held stay the same from pass to pass, and the octets
-// it lets out restart the timer.
 @(test)
 h2_server_keeps_a_response_whose_frames_keep_coming :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -293,11 +233,6 @@ h2_server_keeps_a_response_whose_frames_keep_coming :: proc(t: ^testing.T) {
 	h2q_trickle(t, 2000)
 }
 
-// A client that grants credit below the smallest DATA frame (1 KiB) every
-// half timeout gets no octet of the body (CVE-2019-9511, data dribble), and
-// its WINDOW_UPDATEs do not count as the response moving: the stream is reset
-// with CANCEL about response_idle_timeout after the head, as one that grants
-// nothing is.
 @(test)
 h2_server_resets_a_response_whose_client_dribbles_credit :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)

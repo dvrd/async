@@ -25,7 +25,6 @@ server_conn_owns_its_source_id :: proc(t: ^testing.T) {
 	testing.expect(t, !admission.validated && !admission.refused)
 }
 
-// Places conn in a slot of s's table, as admission does.
 listener_test_place :: proc(s: ^Listener, conn: ^Server_Conn) -> int {
 	i := listener_slot_take(s)
 	assert(i >= 0)
@@ -33,9 +32,6 @@ listener_test_place :: proc(s: ^Listener, conn: ^Server_Conn) -> int {
 	return i
 }
 
-// A connection is found by its source id and, for its Initial packets, by
-// the client's original destination id; one that leaves takes its keys with
-// it and leaves the others' in place.
 @(test)
 listener_index_routes_by_source_and_original_ids :: proc(t: ^testing.T) {
 	s: Listener
@@ -56,12 +52,10 @@ listener_index_routes_by_source_and_original_ids :: proc(t: ^testing.T) {
 		testing.expect(t, owned && index == c)
 		index, owned = listener_route(&s, conns[i].odcid[:conns[i].odcid_len], .Initial, from)
 		testing.expect(t, owned && index == c)
-		// The original id is the connection's for its Initial packets only.
 		index, owned = listener_route(&s, conns[i].odcid[:conns[i].odcid_len], .Handshake, from)
 		testing.expect(t, !owned && index == -1)
 	}
 
-	// The right id from another source is owned, not routed.
 	index, owned := listener_route(&s, conns[0].scid[:], .Handshake, {net.IP4_Loopback, 2})
 	testing.expect(t, owned && index == -1)
 
@@ -73,8 +67,6 @@ listener_index_routes_by_source_and_original_ids :: proc(t: ^testing.T) {
 	testing.expect_value(t, index_count(&s.index), 2)
 }
 
-// The index follows the ids a connection has now: one it changed is found
-// by its new id only.
 @(test)
 listener_index_follows_changed_ids :: proc(t: ^testing.T) {
 	s: Listener
@@ -93,8 +85,6 @@ listener_index_follows_changed_ids :: proc(t: ^testing.T) {
 	testing.expect_value(t, index_count(&s.index), 1)
 }
 
-// Connection after connection through one slot leaves the index empty and
-// the table one slot large.
 @(test)
 listener_index_empties_after_churn :: proc(t: ^testing.T) {
 	s: Listener
@@ -121,8 +111,6 @@ listener_index_empties_after_churn :: proc(t: ^testing.T) {
 	testing.expect_value(t, listener_occupied(&s), 0)
 }
 
-// The table makes slots as connections come, up to its capacity, and a slot
-// a connection left is taken again first.
 @(test)
 listener_table_grows_to_capacity_and_reuses_slots :: proc(t: ^testing.T) {
 	s: Listener
@@ -146,10 +134,6 @@ listener_table_grows_to_capacity_and_reuses_slots :: proc(t: ^testing.T) {
 	testing.expect_value(t, listener_slot_take(&s), 37)
 }
 
-// Counters and lists follow each connection's class: validated, complete,
-// established idle or busy, closing; a full table gives up the least
-// recently touched handshake that never proved its address first, a quiet
-// validated one next, and an idle established one, quiet the longest, last.
 @(test)
 listener_classes_order_eviction :: proc(t: ^testing.T) {
 	s: Listener
@@ -169,13 +153,10 @@ listener_classes_order_eviction :: proc(t: ^testing.T) {
 	}
 
 	testing.expect_value(t, listener_unvalidated(&s), 6)
-	// 0 is touched again: 1 is now the least recently touched.
 	listener_slot_update(&s, 0, touched = true)
 	testing.expect_value(t, listener_evict_candidate(&s), 1)
 	testing.expect_value(t, listener_evict_candidate(&s, newcomer_validated = false), 1)
 
-	// Every handshake proves its address; the validated ones moving lately are
-	// kept, one quiet long enough is not.
 	for &c, i in conns {
 		c.validated = true
 		s.touched[i] = time.tick_now()
@@ -187,7 +168,6 @@ listener_classes_order_eviction :: proc(t: ^testing.T) {
 	s.touched[list_front(s.lists[.Validated])] = old
 	testing.expect_value(t, listener_evict_candidate(&s), int(list_front(s.lists[.Validated])))
 
-	// Established: idle ones may go for a proven newcomer, busy ones never.
 	for &c, i in conns {
 		c.adopted = true
 		c.bytes_in = 1 if i < 4 else 0
@@ -202,7 +182,6 @@ listener_classes_order_eviction :: proc(t: ^testing.T) {
 	listener_slot_update(&s, 4)
 	conns[4].bytes_in = 0
 	listener_slot_update(&s, 4)
-	// 4 went quiet again after 5: 5 has been quiet the longest.
 	testing.expect_value(t, listener_evict_candidate(&s), 5)
 
 	conns[5].dead = true
@@ -235,8 +214,6 @@ listener_marks_connection_ids_with_its_shard :: proc(t: ^testing.T) {
 	testing.expect(t, cid == expected)
 }
 
-// The inbox hands datagrams back in the order they came, with their
-// addresses, and drops what arrives while it is full.
 @(test)
 listener_inbox_keeps_order_and_drops_when_full :: proc(t: ^testing.T) {
 	inbox := new(Listener_Inbox)
@@ -291,9 +268,6 @@ forward_probe :: proc(
 	return !probe.missing
 }
 
-// A datagram of any kind whose server-length connection id names another
-// listener of the port is handed over; one that names this listener, none in
-// range, or that is shorter, stays here.
 @(test)
 listener_forwards_ids_marked_for_another_shard :: proc(t: ^testing.T) {
 	probe: Forward_Probe
@@ -327,7 +301,6 @@ listener_forwards_ids_marked_for_another_shard :: proc(t: ^testing.T) {
 	view.kind = .Initial
 	testing.expect(t, listener_forward(&s, view, packet[:], {}, {}))
 	view.kind = .One_RTT
-	// A listener that is not running leaves the datagram here to answer.
 	probe.missing = true
 	testing.expect(t, !listener_forward(&s, view, packet[:], {}, {}))
 	probe.missing = false
@@ -336,9 +309,6 @@ listener_forwards_ids_marked_for_another_shard :: proc(t: ^testing.T) {
 	testing.expect_value(t, probe.calls, 4)
 }
 
-// Inside a turn both clocks hold the read turn_begin made; a nested turn
-// gives the outer one back at its end, and outside any turn each call reads
-// the clock.
 @(test)
 turn_clocks_hold_one_read_per_turn :: proc(t: ^testing.T) {
 	testing.expect(t, turn_tick == {} && turn_wall == {}, "no turn")
@@ -380,8 +350,6 @@ feed_receive :: proc(
 @(thread_local)
 reset_ended: ^Server_Conn
 
-// A stateless reset for a connection of this listener ends it here even when
-// its random connection id names another listener: it is not handed on.
 @(test)
 listener_matches_a_reset_before_handing_it_on :: proc(t: ^testing.T) {
 	token := [16]u8{0 = 77, 15 = 123}
@@ -419,8 +387,6 @@ listener_matches_a_reset_before_handing_it_on :: proc(t: ^testing.T) {
 	testing.expect(t, reset_ended == conn, "the reset ended the connection")
 }
 
-// A full inbox does not keep the socket from being read: they take turns,
-// and either one gives the turn to the other when it holds nothing.
 @(test)
 listener_receive_takes_inbox_and_socket_in_turn :: proc(t: ^testing.T) {
 	inbox := new(Listener_Inbox)
@@ -471,12 +437,6 @@ listener_receive_takes_inbox_and_socket_in_turn :: proc(t: ^testing.T) {
 @(thread_local)
 socket_left: int
 
-// A listener counts the connections at each address, so the port's other
-// listeners count them against max_per_address: a connection that came
-// counts, one that died or left does not, and the port's count adds what
-// the others report through hooks.address_count. The least recently touched
-// handshake at an address that never proved it is the one a proven
-// newcomer there may replace.
 @(test)
 listener_counts_an_address_across_the_port :: proc(t: ^testing.T) {
 	here := net.Endpoint{net.IP4_Address{10, 0, 0, 1}, 1000}
@@ -520,10 +480,6 @@ listener_counts_an_address_across_the_port :: proc(t: ^testing.T) {
 	testing.expect_value(t, listener_port_address_count(&s, here), 1 + 5)
 }
 
-// A table of 25,000 connections routes each datagram, admits and chooses a
-// victim without walking it: every connection is found by each of its ids
-// in a few probes, though the clients chose their original ids alike, and
-// a choice of victim weighs at most a list's front.
 @(test)
 listener_table_holds_many_connections_without_walks :: proc(t: ^testing.T) {
 	COUNT :: 25_000
@@ -538,7 +494,6 @@ listener_table_holds_many_connections_without_walks :: proc(t: ^testing.T) {
 
 	for &c, i in conns {
 		c.scid[0], c.scid[1], c.scid[2] = u8(i), u8(i >> 8), u8(i >> 16)
-		// Client-chosen original ids: one prefix, a counter at the end.
 		c.odcid_len = copy(c.odcid[:], "aaaaaaaaaaaaaaaaaa")
 		c.odcid[c.odcid_len - 2], c.odcid[c.odcid_len - 1] = u8(i), u8(i >> 8)
 		c.admitted = now
@@ -559,23 +514,14 @@ listener_table_holds_many_connections_without_walks :: proc(t: ^testing.T) {
 	}
 
 	testing.expectf(t, index_probes <= 3 * 2 * COUNT, "%d probes for %d lookups", index_probes, 2 * COUNT)
-	// The choice is judged in a turn whose clock reads when the handshakes
-	// began: placing and routing them all can take longer than
-	// LISTENER_EVICT_QUIET on a busy machine.
 	tick, wall := turn_begin()
 	defer turn_end(tick, wall)
 	turn_tick = now
-	// Every handshake began just now: an unproven newcomer displaces none,
-	// and finds that out from the front alone.
 	testing.expect_value(t, listener_evict_candidate(&s, newcomer_validated = false), -1)
 	testing.expect_value(t, listener_evict_candidate(&s), 0)
-	// Two fronts for the unproven newcomer (touch and admission), one for
-	// the proven.
 	testing.expect(t, listener_table_visits <= 3, "a choice of victim weighs list fronts only")
 }
 
-// An idle connection that took request bytes in since the last pass of
-// service is not given up: the walk files it as busy and goes on.
 @(test)
 listener_eviction_files_newly_busy_connections :: proc(t: ^testing.T) {
 	s: Listener
@@ -604,11 +550,9 @@ listener_eviction_files_newly_busy_connections :: proc(t: ^testing.T) {
 
 @(thread_local)
 table_refuse: bool
-// Allocations table_gate refused.
 @(thread_local)
 table_refusals: int
 
-// The table's allocator, refusing while table_refuse is set.
 table_gate :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -625,8 +569,6 @@ table_gate :: proc(
 	return runtime.heap_allocator_proc(data, mode, size, alignment, old, old_size, location)
 }
 
-// A connection that leaves gives its slot back without the allocator: when it
-// refuses, every slot the table made is still taken again.
 @(test)
 listener_slots_come_back_without_the_allocator :: proc(t: ^testing.T) {
 	COUNT :: 100
@@ -657,9 +599,6 @@ listener_slots_come_back_without_the_allocator :: proc(t: ^testing.T) {
 	}
 }
 
-// A connection's address mark is hashed once, not on every update: a slot
-// updated after each datagram and pass reuses it, and the next connection
-// in the slot hashes its own.
 @(test)
 listener_slot_update_hashes_an_address_once :: proc(t: ^testing.T) {
 	s: Listener
@@ -688,9 +627,6 @@ listener_slot_update_hashes_an_address_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, listener_address_count(&s, {net.IP4_Address{10, 0, 0, 1}, 1000}), 0)
 }
 
-// Connections whose peers gave the same reset token: the index holds the
-// token for the first, and for the next once the first left. A reset with
-// it ends the one it names only.
 @(test)
 listener_indexes_a_shared_reset_token_once :: proc(t: ^testing.T) {
 	s: Listener
@@ -719,9 +655,6 @@ listener_indexes_a_shared_reset_token_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.unindexed, 0)
 }
 
-// A connection id the index has no room for (the allocator refused its
-// grow) is counted, so that no stateless reset answers a datagram that may
-// be the connection's, and is indexed at a later update once it can be.
 @(test)
 listener_counts_ids_the_index_lacks :: proc(t: ^testing.T) {
 	s: Listener
@@ -737,7 +670,6 @@ listener_counts_ids_the_index_lacks :: proc(t: ^testing.T) {
 	table_refuse = false
 	testing.expect(t, at < 0, "no slot without the allocator")
 	at = listener_slot_take(&s)
-	// The table grew; the index, still empty, cannot.
 	table_refuse = true
 	listener_slot_fill(&s, at, &conn)
 	testing.expect_value(t, s.unindexed, 1)
@@ -752,12 +684,6 @@ listener_counts_ids_the_index_lacks :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.unindexed, 0)
 }
 
-// An unproven newcomer displaces the handshake admitted longest ago when it
-// began LISTENER_EVICT_QUIET ago or more, whatever the order of touches: B,
-// admitted 5 s ago and sent again 0.1 s ago, is given up, though A, admitted
-// 0.5 s ago and not touched since, was touched less recently. Before, the
-// front of the touch order (A) was young and nobody was displaced. A proven
-// newcomer takes the least recently touched (A).
 @(test)
 listener_eviction_ages_handshakes_by_admission :: proc(t: ^testing.T) {
 	s: Listener
@@ -778,14 +704,10 @@ listener_eviction_ages_handshakes_by_admission :: proc(t: ^testing.T) {
 	testing.expect_value(t, listener_evict_candidate(&s, newcomer_validated = false), bi)
 	testing.expect_value(t, listener_evict_candidate(&s), ai)
 
-	// Both young: nobody.
 	b.admitted = time.tick_add(now, -200 * time.Millisecond)
 	testing.expect_value(t, listener_evict_candidate(&s, newcomer_validated = false), -1)
 }
 
-// A Listener never readied (listener_table_init) holds nothing to give up:
-// its lists, whose heads are zero, are empty, and no slot 0 is taken as a
-// victim or a closing connection. Before, a head of zero named slot 0.
 @(test)
 listener_zero_value_has_no_victim :: proc(t: ^testing.T) {
 	s: Listener
@@ -794,7 +716,6 @@ listener_zero_value_has_no_victim :: proc(t: ^testing.T) {
 	testing.expect_value(t, listener_slot_take(&s), -1)
 }
 
-// What admit_* hooks of a listener under test do.
 Admit_Probe :: struct {
 	conns:         []Server_Conn,
 	next:          int,
@@ -807,8 +728,6 @@ Admit_Probe :: struct {
 @(thread_local)
 admit_probe: ^Admit_Probe
 
-// A minimal Initial for dcid: the header and padding, nothing a test
-// listener decrypts.
 admit_initial :: proc(dst: []u8, dcid: u8) -> []u8 {
 	header := []u8{0xc3, 0, 0, 0, 1, 8, dcid, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9, 9, 9, 9, 9, 0, 0x44, 0x96}
 	n := copy(dst, header)
@@ -859,10 +778,6 @@ admit_listener :: proc(s: ^Listener, probe: ^Admit_Probe) {
 	}
 }
 
-// Admission through listener_step_once: each Initial from an address takes
-// a slot and counts under its address, up to max_per_address; a newcomer
-// refused (by may_admit, or by accept failing to allocate) gives its slot
-// back, and with the allocator refusing every slot still comes back.
 @(test)
 listener_step_admits_by_address_and_gives_slots_back :: proc(t: ^testing.T) {
 	s: Listener
@@ -890,13 +805,10 @@ listener_step_admits_by_address_and_gives_slots_back :: proc(t: ^testing.T) {
 	step(&s, here, 2, packet[:])
 	testing.expect_value(t, listener_occupied(&s), 2)
 	testing.expect_value(t, listener_address_count(&s, here), 2)
-	// The third from the same address is past its limit, and unproven.
 	step(&s, here, 3, packet[:])
 	testing.expect_value(t, listener_occupied(&s), 2)
 	testing.expect_value(t, s.refused_address, u64(1))
 
-	// Refused by may_admit, then by accept, with the allocator refusing: the
-	// slot each took comes back.
 	table_refuse = true
 	defer table_refuse = false
 	made := len(s.peers)
@@ -908,7 +820,6 @@ listener_step_admits_by_address_and_gives_slots_back :: proc(t: ^testing.T) {
 	probe.refuse_accept = false
 	testing.expect_value(t, listener_occupied(&s), 2)
 	testing.expect_value(t, listener_address_count(&s, there), 0)
-	// One slot was made for them, and is free again.
 	testing.expect_value(t, len(s.peers), made + 1)
 	testing.expect_value(t, len(s.free), 1)
 	step(&s, there, 6, packet[:])
@@ -920,8 +831,6 @@ listener_step_admits_by_address_and_gives_slots_back :: proc(t: ^testing.T) {
 @(thread_local)
 evicted_probe: ^Server_Conn
 
-// A full table gives a newcomer the slot of a connection in its closing
-// state, before any handshake or idle connection, and tells the owner.
 @(test)
 listener_step_takes_a_closing_connections_slot_first :: proc(t: ^testing.T) {
 	s: Listener
@@ -954,8 +863,6 @@ listener_step_takes_a_closing_connections_slot_first :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.evicted, u64(0))
 }
 
-// Two addresses whose marks are equal count together, but the handshake a
-// proven newcomer at one of them displaces is one of its own address.
 @(test)
 listener_address_victim_keeps_to_its_address :: proc(t: ^testing.T) {
 	s: Listener
@@ -971,21 +878,16 @@ listener_address_victim_keeps_to_its_address :: proc(t: ^testing.T) {
 		c.have_peer = true
 		c.peer = there if i == 0 else here
 		at := listener_slot_take(&s)
-		// The mark both addresses share, as if they hashed alike.
 		s.slots[at].peer_mark = shared
 		listener_slot_fill(&s, at, &c)
 	}
 
 	testing.expect_value(t, listener_address_marked(&s, shared), 2)
-	// there's handshake is the older at the shared mark; here's is chosen.
 	testing.expect_value(t, listener_address_victim(&s, here), 1)
 	listener_slot_leave(&s, 1)
 	testing.expect_value(t, listener_address_victim(&s, here), -1)
 }
 
-// The index follows the ids an initialised transport issues and retires
-// (NEW_CONNECTION_ID, RETIRE_CONNECTION_ID: migration.local), and the
-// original id of 0-RTT while it is in use.
 @(test)
 listener_index_follows_the_transports_ids :: proc(t: ^testing.T) {
 	s: Listener
@@ -1010,7 +912,6 @@ listener_index_follows_the_transports_ids :: proc(t: ^testing.T) {
 	testing.expect_value(t, index_lookup(&s.index, .Connection_Id, second[:8], found[:]), 1)
 	testing.expect_value(t, int(found[0]), i)
 
-	// The peer retires the first; a third is issued.
 	c.migration.local[0] = {}
 	c.migration.local[2] = {used = true, n = 8}
 	c.migration.local[2].id[0] = 0x33
@@ -1019,7 +920,6 @@ listener_index_follows_the_transports_ids :: proc(t: ^testing.T) {
 	testing.expect_value(t, index_lookup(&s.index, .Connection_Id, first[:8], found[:]), 0)
 	testing.expect_value(t, index_lookup(&s.index, .Connection_Id, third[:8], found[:]), 1)
 
-	// 0-RTT under the client's original id, while it is in use.
 	c.early_state.active = true
 	c.early_state.original_n = copy(c.early_state.original[:], "early-original")
 	listener_slot_update(&s, i)
@@ -1031,10 +931,6 @@ listener_index_follows_the_transports_ids :: proc(t: ^testing.T) {
 	testing.expect_value(t, index_count(&s.index), 0)
 }
 
-// A connection id the allocator kept out of the index is tried again at the
-// listener's next step, though no datagram or pass reaches its connection:
-// while one is missing no stateless reset goes out, so the listener does
-// not wait for that connection's next update. Before, it did.
 @(test)
 listener_step_indexes_missing_ids_again :: proc(t: ^testing.T) {
 	s: Listener
@@ -1063,11 +959,6 @@ listener_step_indexes_missing_ids_again :: proc(t: ^testing.T) {
 	listener_slot_leave(&s, at)
 }
 
-// Any number of connections lacking an id are tried again at the steps:
-// with the allocator refusing, a step tries only the first; once it gives,
-// one step indexes all of them, and stateless resets come back. Before,
-// a list of 16 left the rest to their own updates, and resets stayed off
-// until those came.
 @(test)
 listener_step_indexes_every_connection_lacking_an_id :: proc(t: ^testing.T) {
 	COUNT :: 40
@@ -1099,8 +990,6 @@ listener_step_indexes_every_connection_lacking_an_id :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, s.unindexed, COUNT)
 
-	// While the allocator refuses, a step tries one connection: the 40 cost
-	// it no more than one's attempts.
 	for _ in 0 ..< 3 {
 		table_refusals = 0
 		_, _, _ = listener_step_once(&s, true)
@@ -1122,10 +1011,6 @@ listener_step_indexes_every_connection_lacking_an_id :: proc(t: ^testing.T) {
 	}
 }
 
-// After most connections left, the listener's steps give the index's record
-// pages back, moving the records left on the last ones: each connection's
-// chain follows its moved records, so it is still found by each of its ids
-// and leaves the index whole.
 @(test)
 listener_steps_give_record_pages_back :: proc(t: ^testing.T) {
 	COUNT :: 4000
@@ -1152,7 +1037,6 @@ listener_steps_give_record_pages_back :: proc(t: ^testing.T) {
 
 	peak := index_record_bytes(&s.index)
 
-	// The last ones stay: their records sit on the last pages.
 	for i in 0 ..< COUNT - KEPT {
 		listener_slot_leave(&s, slots[i])
 	}
@@ -1177,10 +1061,6 @@ listener_steps_give_record_pages_back :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.index.live, 0)
 }
 
-// A handshake's age is on the monotonic clock: a step of the wall clock an
-// hour on does not make a handshake admitted just now old enough for an
-// unproven newcomer to displace. Before, its admission was a wall-clock
-// time, and the step aged it an hour.
 @(test)
 listener_eviction_ages_survive_a_wall_clock_step :: proc(t: ^testing.T) {
 	s: Listener
@@ -1201,11 +1081,6 @@ listener_eviction_ages_survive_a_wall_clock_step :: proc(t: ^testing.T) {
 	testing.expect_value(t, listener_evict_candidate(&s, newcomer_validated = false), i)
 }
 
-// A newcomer whose address the listener cannot count (the address map has no
-// room for it) is refused, as at a full table, and its slot comes back: it is
-// never admitted under no address, where max_per_address could not bound it.
-// Once the map has room the next one is admitted and counted. Before, a
-// failed insert left the connection admitted and counted under no address.
 @(test)
 listener_step_refuses_a_newcomer_whose_address_cannot_be_counted :: proc(t: ^testing.T) {
 	s: Listener
@@ -1213,7 +1088,6 @@ listener_step_refuses_a_newcomer_whose_address_cannot_be_counted :: proc(t: ^tes
 	s.max_per_address = 2
 	listener_table_init(&s)
 	defer listener_table_destroy(&s)
-	// The address map takes its room from the gate, the rest from the heap.
 	delete(s.addresses)
 	s.addresses = make(map[u32]Listener_Address, mem.Allocator{ table_gate, nil })
 	probe := Admit_Probe { conns = make([]Server_Conn, 8) }
@@ -1240,11 +1114,6 @@ listener_step_refuses_a_newcomer_whose_address_cannot_be_counted :: proc(t: ^tes
 	testing.expect_value(t, listener_address_count(&s, here), 1)
 }
 
-// The address entry admission reserved for a connection is given back when
-// the connection is filed, whether or not it was filed under its address (a
-// connection that is dead or has no peer yet counts under none): no entry
-// outlives what it holds. Before, the reservation was given back only on a
-// first filing under the address, and these entries stayed for good.
 @(test)
 listener_fill_gives_its_address_reservation_back :: proc(t: ^testing.T) {
 	s: Listener
@@ -1254,7 +1123,6 @@ listener_fill_gives_its_address_reservation_back :: proc(t: ^testing.T) {
 	here := net.Endpoint{net.IP4_Address{10, 0, 0, 1}, 1000}
 	mark := listener_address_mark(here.address)
 
-	// Filed under its address: the reservation becomes its count.
 	alive: Server_Conn
 	alive.peer, alive.have_peer = here, true
 	copy(alive.scid[:], "peer-a-scid-0001")
@@ -1266,7 +1134,6 @@ listener_fill_gives_its_address_reservation_back :: proc(t: ^testing.T) {
 	listener_slot_leave(&s, at)
 	testing.expect_value(t, len(s.addresses), 0)
 
-	// Filed with no peer: under no address, and the entry goes.
 	lost: Server_Conn
 	copy(lost.scid[:], "peer-b-scid-0002")
 	testing.expect(t, listener_address_reserve(&s, mark))
@@ -1276,14 +1143,9 @@ listener_fill_gives_its_address_reservation_back :: proc(t: ^testing.T) {
 	listener_slot_leave(&s, at)
 }
 
-// Each address spends its own refusal budget before the listener's. A full
-// table of LISTENER_REFUSAL_ADDRESSES gives the entry spent from the longest
-// ago to a newcomer, and its address starts again from a full budget: the
-// table never grows, and never leaves an address without one.
 @(test)
 listener_refusal_budgets_by_address_in_a_fixed_table :: proc(t: ^testing.T) {
 	s: Listener
-	// Milliseconds of the monotonic clock, far from its zero.
 	start :: i64(1_000_000)
 	busy := net.Endpoint{net.IP4_Address{10, 0, 0, 1}, 1000}
 
@@ -1292,8 +1154,6 @@ listener_refusal_budgets_by_address_in_a_fixed_table :: proc(t: ^testing.T) {
 	}
 
 	testing.expect(t, !listener_refusal_take(&s, busy, start))
-	// A refill is a second for one: the listener's budget refills faster
-	// (LISTENER_REFUSAL_PER_SECOND), so 20 ms between the others keeps it.
 	for i in 1 ..< LISTENER_REFUSAL_ADDRESSES {
 		other := net.Endpoint{net.IP4_Address{10, 0, 1, u8(i)}, 1000}
 		testing.expect(t, listener_refusal_take(&s, other, start + i64(i) * 20))
@@ -1303,12 +1163,10 @@ listener_refusal_budgets_by_address_in_a_fixed_table :: proc(t: ^testing.T) {
 		testing.expect(t, entry.used)
 	}
 
-	// busy's entry, spent from at start, is the one a newcomer takes.
 	now := start + i64(LISTENER_REFUSAL_ADDRESSES) * 20
 	newcomer := net.Endpoint{net.IP4_Address{10, 0, 2, 1}, 1000}
 	testing.expect(t, listener_refusal_take(&s, newcomer, now))
 	testing.expect_value(t, s.refusal_addresses[0].peer.address, newcomer.address)
-	// busy takes the next oldest, the first other's, with its whole burst.
 	for _ in 0 ..< LISTENER_ADDRESS_REFUSAL_BURST {
 		testing.expect(t, listener_refusal_take(&s, busy, now))
 	}
@@ -1317,8 +1175,6 @@ listener_refusal_budgets_by_address_in_a_fixed_table :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.refusal_addresses[1].peer.address, busy.address)
 }
 
-// A refusal the listener's budget cannot pay for is not sent, and the
-// address keeps what it would have spent.
 @(test)
 listener_refusal_spent_budget_costs_an_address_nothing :: proc(t: ^testing.T) {
 	s: Listener

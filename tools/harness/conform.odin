@@ -1,14 +1,5 @@
 package main
 
-// The conformance suites: h2spec against the HTTP/2 server facade, h2spec's
-// client mode (h2specd) against the root Client, Autobahn|Testsuite's fuzzing
-// client against the websocket echo, all through tests/interop/conform, and
-// Autobahn's fuzzing server against the websocket client that the same
-// program runs. A case that fails is a failure of the command unless
-// the suite's expected list (tests/interop/conform/*.expected) names it with
-// its reason. A listed case that passes is reported, not failed: some of them
-// depend on timing.
-
 import j "core:encoding/json"
 import "core:encoding/xml"
 import "core:fmt"
@@ -21,61 +12,23 @@ import "core:time"
 
 CONFORM_SOURCE :: ROOT + "/tests/interop/conform"
 
-// Autobahn|Testsuite (wstest 25.10.1, Autobahn 0.10.9) as
-// tests/interop/conform/autobahn/Dockerfile builds it for the host's own
-// architecture (`task tools:autobahn`, which the interop:autobahn tasks run
-// first): the published image, pinned there by digest, is linux/amd64 only,
-// and under amd64 emulation on an arm64 host its wstest, PyPy, a JIT, now
-// and then died of SIGSEGV. The build has the published image's packages and
-// wheel. Taskfile.yml's AUTOBAHN_IMAGE is the same tag.
 AUTOBAHN_IMAGE :: "async-autobahn-testsuite:pypy2.7-7.3.20-wstest-25.10.1"
 
-// What WSTEST_TIMER_SCALE multiplies wstest's per-case wall-clock budgets by
-// (killAfter: 0.5 to 10 s; closeAfter: 1 to 3 s), and the 1 s close and 5 s
-// opening handshake timeouts of its Autobahn protocol options. With the
-// published budgets a loaded machine failed cases whose protocol exchange
-// was right: the tool's 0.5 s budget for 6.x fired before a starved wstest
-// read the echo or the Close it was waiting for. Ten times the budget keeps
-// a peer that never answers bounded and leaves the verdicts to protocol
-// behaviour; a passing run takes about four minutes instead of one.
 AUTOBAHN_TIMER_SCALE :: 10
 
-// The Autobahn image and the platform it runs as, the host's own.
-// --autobahn-image and --autobahn-platform override them.
 conform_autobahn_image :: proc() -> (image, platform: string) {
 	platform = "linux/arm64" when ODIN_ARCH == .arm64 else "linux/amd64"
 	return option("--autobahn-image", AUTOBAHN_IMAGE), option("--autobahn-platform", platform)
 }
 
-// wstest's Autobahn protocol options, scaled as its case budgets are.
 AUTOBAHN_CLIENT_OPTIONS :: `"openHandshakeTimeout": 50, "closeHandshakeTimeout": 10, "serverConnectionDropTimeout": 10`
 AUTOBAHN_SERVER_OPTIONS :: `"openHandshakeTimeout": 50, "closeHandshakeTimeout": 10`
 
-// Runs in the Autobahn container: the spec comes on stdin, and one JSON object
-// goes to stdout: "expected", every case id the spec selects (wstest's own
-// selection), and "cases", every case's verdict and texts.
-// Runs first in each Autobahn container, in the background: every 10 s it
-// prints "progress BYTES" to stderr when the bytes the container's network
-// interfaces moved changed since the last line. A case whose peer is slow,
-// such as 9.6.2's 1 MiB sent in 128-octet chops to a starved peer, prints
-// nothing for minutes but moves bytes all the time; a run where nothing
-// answers moves none. child_drain_watched reads the stderr's growth as
-// progress.
 AUTOBAHN_PROGRESS :: `(last=; while sleep 10; do now=$(cat /sys/class/net/*/statistics/rx_bytes /sys/class/net/*/statistics/tx_bytes 2>/dev/null | awk '{s += $1} END {print s}'); if [ "$now" != "$last" ]; then echo "progress $now" >&2; last=$now; fi; done) &
 `
 
-// How long an Autobahn run may go without progress: no output from wstest
-// or the websocket client and no bytes moved by the container. A passing
-// case sits silent at most for one of wstest's scaled budgets, the longest
-// killAfter(10) * AUTOBAHN_TIMER_SCALE = 100 s, while the traffic of a
-// slow case shows as progress every 10 s (9.6.2 moved about 1 KiB/s under
-// 30 busy loops, when it took over 20 minutes). Five minutes is three
-// times that longest silence.
 AUTOBAHN_STALL_LIMIT :: 5 * time.Minute
 
-// The backstop for a run that keeps progressing but never ends: well above
-// the longest run measured (the client suite under 30 busy loops, past
-// 30 minutes) and only reached by a livelock.
 AUTOBAHN_HANG_LIMIT :: 3 * time.Hour
 
 AUTOBAHN_SCRIPT :: AUTOBAHN_PROGRESS + `cat > /tmp/spec.json && wstest -m fuzzingclient -s /tmp/spec.json >&2 && python -c '
@@ -94,13 +47,6 @@ for name, case in cases.items():
 print(json.dumps({"expected": expected, "cases": out}))
 '`
 
-// Runs in the Autobahn container for the client suite: the fuzzing server
-// listens on 9001 with the spec in $SPEC. Once it accepts connections the
-// script prints "READY" and every case id the spec selects, in the order of
-// the server's case numbers; then, for each line on stdin, "RUNNING" or
-// "EXITED <status>" for wstest, which runs in the background, followed by
-// one JSON object of the cases the server has reported: the verdicts of
-// each, and the texts of those that did not pass. End of input stops it.
 AUTOBAHN_CLIENT_SCRIPT :: AUTOBAHN_PROGRESS + `echo "$SPEC" > /tmp/spec.json
 wstest -m fuzzingserver -s /tmp/spec.json -u 0 >&2 &
 tool=$!
@@ -140,8 +86,6 @@ Conform_Case :: struct {
 	id, outcome, detail: string,
 }
 
-// The case counts of the pinned h2spec (v2.6.0) and Autobahn|Testsuite
-// (0.10.9, 12.* and 13.* excluded) runs; change them with the pins.
 CONFORM_H2SPEC_CASES :: 146
 CONFORM_H2SPECD_CASES :: 57
 CONFORM_AUTOBAHN_CASES :: 301
@@ -160,9 +104,6 @@ conform_main :: proc() {
 	build_program(CONFORM_SOURCE, binary, work, interop_label("build"), {"-vet", "-warnings-as-errors"})
 	cases: []Conform_Case
 	expected_file: string
-	// Every case the pinned suite runs. A suite that stops early (its peer
-	// crashed, a container was cut short) reports only the cases it reached,
-	// so a smaller count fails the run instead of passing on a partial set.
 	total: int
 	switch os.args[1] {
 	case "interop-h2spec":
@@ -232,8 +173,6 @@ conform_main :: proc() {
 	}
 }
 
-// The case ids of an expected list: the first word of each line, after
-// comments (#) are removed.
 conform_expected :: proc(path: string) -> []string {
 	data, err := os.read_entire_file(path, context.allocator)
 	require(err == nil, fmt.tprintf("read %s", path))
@@ -255,7 +194,6 @@ conform_expected :: proc(path: string) -> []string {
 	return ids[:]
 }
 
-// Starts the conformance server in mode and returns it with its port.
 conform_server :: proc(work, binary, mode, address: string) -> (^Child, string) {
 	server := child_start({binary, mode, address}, work, interop_label("server"))
 	line := child_line(server, 30 * time.Second)
@@ -266,8 +204,6 @@ conform_server :: proc(work, binary, mode, address: string) -> (^Child, string) 
 	return server, endpoint[colon + 1:]
 }
 
-// Stops the server: end of input asks for an orderly shutdown, which must
-// finish and exit 0.
 conform_server_stop :: proc(work: string, server: ^Child) {
 	_, code := child_drain(server, 30 * time.Second)
 	if code != 0 {
@@ -280,8 +216,6 @@ conform_h2spec :: proc(work, binary: string) -> []Conform_Case {
 	h2spec := option("--h2spec", "h2spec")
 	server, port := conform_server(work, binary, "h2", "127.0.0.1")
 	junit := join(work, "h2spec.xml")
-	// h2spec exits non-zero when a case fails: its verdicts come from the
-	// JUnit report, and only a missing report fails the run here.
 	label := interop_label("h2spec")
 	run_child := child_start({h2spec, "-h", "127.0.0.1", "-p", port, "-j", junit}, work, label)
 	output, _ := child_drain(run_child, 600 * time.Second)
@@ -293,8 +227,6 @@ conform_h2spec :: proc(work, binary: string) -> []Conform_Case {
 
 	data, read_error := os.read_entire_file(junit, context.allocator)
 	require(read_error == nil, "read the h2spec report")
-	// The report quotes frame payloads as they came, control octets
-	// included, which XML 1.0 does not allow.
 	for &octet in data {
 		if octet < 0x20 && octet != '\t' && octet != '\n' && octet != '\r' {
 			octet = '?'
@@ -316,7 +248,6 @@ conform_h2spec :: proc(work, binary: string) -> []Conform_Case {
 			}
 			name, _ := xml.find_attribute_val_by_key(doc, test, "classname")
 			c := Conform_Case {
-				// The id h2spec takes on its command line: http2/5.1/8.
 				id      = fmt.aprintf("%s/%d", group, index + 1),
 				outcome = "pass",
 			}
@@ -329,7 +260,6 @@ conform_h2spec :: proc(work, binary: string) -> []Conform_Case {
 							text = s
 						}
 					}
-					// The expected events, one per line, then the actual one.
 					lines := strings.split_lines(strings.trim_space(text), context.temp_allocator)
 					c.detail = fmt.aprintf(
 						"  %s\n  expected one of:\n    %s\n  actual:\n    %s",
@@ -345,15 +275,6 @@ conform_h2spec :: proc(work, binary: string) -> []Conform_Case {
 	return cases[:]
 }
 
-// h2spec's client mode: h2specd listens on one port per case, from
-// --from-port on, and runs `conform h2-client URL` once per case. It writes
-// no JUnit report in this mode, so the verdicts come from its output: a
-// section title ("4.1. Frame Format") names the group, and each case line
-// below it starts with a check mark (passed), a cross (failed, its
-// requirement and the expected and actual frames on the lines after it), or
-// with its number alone (skipped). The listing ends before "Failures:",
-// which repeats the failed cases. A case whose client never connected stops
-// h2specd at once, so a short run fails on the case count.
 conform_h2specd :: proc(work, binary: string) -> []Conform_Case {
 	h2specd := option("--h2specd", "h2specd")
 	from := option("--from-port", "30000")
@@ -392,7 +313,6 @@ conform_h2specd :: proc(work, binary: string) -> []Conform_Case {
 		}
 		if number {
 			c := Conform_Case {
-				// The id h2specd takes on its command line: client/4.1/2.
 				id      = fmt.aprintf("client/%s/%s", section, rest[:colon]),
 				outcome = "pass",
 			}
@@ -422,9 +342,6 @@ conform_h2specd :: proc(work, binary: string) -> []Conform_Case {
 conform_autobahn :: proc(work, binary: string) -> []Conform_Case {
 	docker := option("--docker", "docker")
 	image, platform := conform_autobahn_image()
-	// The container reaches the server on the host's loopback: through the
-	// host network on Linux, through host.docker.internal elsewhere (Docker
-	// Desktop, Colima).
 	network := []string{"--network", "host"}
 	host := "127.0.0.1"
 	when ODIN_OS != .Linux {
@@ -433,15 +350,10 @@ conform_autobahn :: proc(work, binary: string) -> []Conform_Case {
 	}
 	host = option("--autobahn-host", host)
 	server, port := conform_server(work, binary, "ws", "127.0.0.1")
-	// 12.* and 13.* are permessage-deflate (RFC 7692), which the library
-	// does not negotiate.
 	selection := `"cases": ["*"], "exclude-cases": ["12.*", "13.*"]`
 	label := interop_label("autobahn")
 	expected, results := conform_autobahn_run(work, docker, image, platform, network, host, port, selection, label, server)
 	conform_server_stop(work, server)
-	// wstest opens one connection per case and abandons every case after
-	// the first connection that fails to open, so a missing case is a
-	// connection the server did not take.
 	missing := make([dynamic]string, context.temp_allocator)
 	for id in expected {
 		if id not_in results {
@@ -461,7 +373,6 @@ conform_autobahn :: proc(work, binary: string) -> []Conform_Case {
 	return conform_autobahn_cases(results)
 }
 
-// Each case's outcome from Autobahn's results, by case id.
 conform_autobahn_cases :: proc(results: j.Object) -> []Conform_Case {
 	ids := make([dynamic]string)
 	for id in results {
@@ -494,13 +405,8 @@ conform_autobahn_cases :: proc(results: j.Object) -> []Conform_Case {
 conform_autobahn_client :: proc(work, binary: string) -> []Conform_Case {
 	docker := option("--docker", "docker")
 	image, platform := conform_autobahn_image()
-	// The client dials the container's port 9001, published on the host's
-	// loopback at a port Docker picks; the container needs no access to the
-	// host. 12.* and 13.* are permessage-deflate, as for the server.
 	name := fmt.tprintf("async-autobahn-client-%d", os.get_pid())
 	spec := `SPEC={"url": "ws://0.0.0.0:9001", "outdir": "/tmp/reports", "options": {"failByDrop": false, ` + AUTOBAHN_SERVER_OPTIONS + `}, "cases": ["*"], "exclude-cases": ["12.*", "13.*"], "exclude-agent-cases": {}}`
-	// --init: the script runs as process 1, which ignores the SIGTERM that
-	// stopping the docker client forwards to it.
 	container := child_start(
 		{
 			docker,
@@ -535,21 +441,16 @@ conform_autobahn_client :: proc(work, binary: string) -> []Conform_Case {
 		append(&expected, text(id))
 	}
 	published := strings.trim_space(run({docker, "port", name, "9001/tcp"}, work, interop_label("port")))
-	// One line per address family; the first is the loopback asked for.
 	if newline := strings.index_byte(published, '\n'); newline >= 0 {
 		published = strings.trim_space(published[:newline])
 	}
 	require(strings.has_prefix(published, "127.0.0.1:"), fmt.tprintf("Autobahn's published port: %s", published))
 
 	label := interop_label("client")
-	// The server checks that Host names the port it listens on.
 	client := child_start({binary, "ws-client", published, "localhost:9001"}, work, label)
 	client_output, client_code, client_end := child_drain_watched(client, AUTOBAHN_STALL_LIMIT, AUTOBAHN_HANG_LIMIT, container)
 	delete(client_output)
 	conform_autobahn_watch(client_end, "the websocket client against Autobahn's fuzzing server")
-	// The fuzzing server reports whether wstest still runs before its
-	// verdicts: a client that failed because wstest died is the tool's
-	// failure, not the client's.
 	child_send(container, "report")
 	tool := child_line(container, 120 * time.Second)
 	if tool != "RUNNING" {
@@ -592,8 +493,6 @@ conform_autobahn_client :: proc(work, binary: string) -> []Conform_Case {
 	return conform_autobahn_cases(results)
 }
 
-// Runs the Autobahn container once over the cases that selection names and
-// returns the ids it selected and the result of each case it ran.
 conform_autobahn_run :: proc(
 	work, docker, image, platform: string,
 	network: []string,
@@ -603,7 +502,6 @@ conform_autobahn_run :: proc(
 	expected: []string,
 	cases: j.Object,
 ) {
-	// fmt reads {{ and }} as literal braces.
 	spec := fmt.tprintf(
 		`{{"outdir": "/tmp/reports", "options": {{%s}}, "servers": [{{"agent": "async", "url": "ws://%s:%s/ws"}}], %s, "exclude-agent-cases": {{}}}}`,
 		AUTOBAHN_CLIENT_OPTIONS,
@@ -613,14 +511,8 @@ conform_autobahn_run :: proc(
 	)
 	feed := interop_feed(work, fmt.tprintf("%s-spec", label), spec)
 	command := make([dynamic]string, context.temp_allocator)
-	// --init, as for the client suite: stopping a stalled run stops the
-	// container too.
 	append(&command, docker, "run", "-i", "--rm", "--init", "--platform", platform)
 	append(&command, "-e", fmt.tprintf("WSTEST_TIMER_SCALE=%d", AUTOBAHN_TIMER_SCALE))
-	// One source port per connection (tests/interop/conform/autobahn/
-	// patch_wstest.py): Colima's proxy to the host drops the SYN of a
-	// connection that reuses the ports of one the server closed in the last
-	// 60 s.
 	append(&command, "-e", "WSTEST_SEQUENTIAL_PORTS=1")
 	append(&command, ..network)
 	append(&command, image, "sh", "-c", AUTOBAHN_SCRIPT)
@@ -631,10 +523,6 @@ conform_autobahn_run :: proc(
 	if code != 0 {
 		log, _ := os.read_entire_file(join(work, fmt.tprintf("%s.stderr", label)), context.temp_allocator)
 		if signal := conform_tool_crash_signal(code); signal != "" {
-			// The tool died of a fault in its own process, which runs in
-			// the container; the server runs natively outside it. Whether
-			// the server still answers says whether it went down too. It
-			// fails the command either way: a crashing tool judged nothing.
 			answering := conform_server_answers(port)
 			conform_server_stop(work, server)
 			require(
@@ -663,8 +551,6 @@ conform_autobahn_run :: proc(
 	return selected[:], object
 }
 
-// The fault that killed the Autobahn container's process, from the exit
-// status that sh or docker reports for it (128 + the signal), or "".
 conform_tool_crash_signal :: proc(code: int) -> string {
 	switch code {
 	case 128 + 4:
@@ -677,8 +563,6 @@ conform_tool_crash_signal :: proc(code: int) -> string {
 	return ""
 }
 
-// Whether the conformance server on the host's loopback accepts a
-// connection: a server that crashed or hung its listener does not.
 conform_server_answers :: proc(port: string) -> bool {
 	number, valid := strconv.parse_int(port)
 	if !valid {
@@ -692,8 +576,6 @@ conform_server_answers :: proc(port: string) -> bool {
 	return true
 }
 
-// Why wstest stopped short: the line it printed when a case's connection
-// failed to open, after which it runs no further case.
 conform_autobahn_stop_reason :: proc(work, label: string) -> string {
 	log, _ := os.read_entire_file(join(work, fmt.tprintf("%s.stderr", label)), context.temp_allocator)
 	content := string(log)
@@ -705,7 +587,6 @@ conform_autobahn_stop_reason :: proc(work, label: string) -> string {
 	return "wstest printed no connection failure"
 }
 
-// Fails a watched Autobahn run that stalled or hung.
 conform_autobahn_watch :: proc(end: Drain_End, what: string) {
 	switch end {
 	case .Exited:
@@ -716,12 +597,10 @@ conform_autobahn_watch :: proc(end: Drain_End, what: string) {
 	}
 }
 
-// Autobahn's own passing verdicts.
 conform_autobahn_passed :: proc(behavior: string) -> bool {
 	return behavior == "OK" || behavior == "NON-STRICT" || behavior == "INFORMATIONAL"
 }
 
-// Orders dotted case ids by their numbers: 1.1.2 before 1.1.10.
 conform_case_less :: proc(a, b: string) -> bool {
 	x, y := strings.split(a, ".", context.temp_allocator), strings.split(b, ".", context.temp_allocator)
 	for i in 0 ..< min(len(x), len(y)) {

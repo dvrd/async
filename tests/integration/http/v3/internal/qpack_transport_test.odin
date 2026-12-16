@@ -67,8 +67,6 @@ qpack_transport_independent_nghttp3_fragmented_instructions :: proc(t: ^testing.
 		testing.expect_value(t, fields[4].value, "nghttp3-value")
 	}
 
-	// The independent decoder consumes the actual transport encoder queue, not
-	// a separately constructed substitute for its capacity/insert instructions.
 	outbound: Out_Stream
 	settled, _ := qpack_peer_settings(&q, &enc, &outbound, {qpack_max_table = 4096, qpack_blocked_streams = 4})
 	assert(settled == nil)

@@ -2,8 +2,6 @@ package quic
 
 import "core:testing"
 
-// The ACK Delay is the time since the largest packet arrived, in the
-// application space only: Initial and Handshake ACKs report 0.
 @(test)
 pending_ack_delay_counts_from_the_largest_arrival :: proc(t: ^testing.T) {
 	m: Recovery
@@ -27,10 +25,8 @@ pending_ack_delay_counts_from_the_largest_arrival :: proc(t: ^testing.T) {
 receive_window_keeps_the_largest_packet :: proc(t: ^testing.T) {
 	Case :: struct { pn: u64, duplicate: bool }
 	sequences := [][]Case {
-		// 0 is 100 below the largest: too old. The replayed 100 must be caught.
 		{{100, false}, {40, false}, {0, true}, {100, true}, {40, true}},
 		{{10, false}, {5, false}, {74, false}, {9, true}, {74, true}},
-		// Boundary: passes before and after the fix.
 		{{63, false}, {0, false}, {63, true}},
 	}
 	for sequence, i in sequences {
@@ -110,8 +106,6 @@ mem_bytes_of :: proc(p: ^Recovery_Packet) -> []u8 {
 	return (cast([^]u8)p)[:size_of(Recovery_Packet)]
 }
 
-// A packet sent in flight is an event that sets the loss detection timer
-// (RFC 9002 Appendix A.5), so it anchors the anti-deadlock timer.
 @(test)
 emit_in_flight_anchors_the_loss_detection_timer :: proc(t: ^testing.T) {
 	h: Unit_Hold
@@ -122,8 +116,6 @@ emit_in_flight_anchors_the_loss_detection_timer :: proc(t: ^testing.T) {
 	testing.expect(t, h.m.has_timer_anchor && h.m.timer_anchor == 50 && h.m.clock == 50)
 }
 
-// A unidirectional stream this endpoint opened has no receive side, so a
-// RESET_STREAM for it is refused even once the stream holds a slot.
 @(test)
 receive_reset_refuses_a_send_only_stream :: proc(t: ^testing.T) {
 	h: Unit_Hold
@@ -133,10 +125,6 @@ receive_reset_refuses_a_send_only_stream :: proc(t: ^testing.T) {
 	testing.expect(t, h.m.streams[slot].recv != .Reset_Recvd)
 }
 
-// RFC 9002 section 7.7: a packet in flight waits for the pacer, which holds
-// one initial window (10 Initial datagrams here) when the sender starts.
-// A PTO probe and the CONNECTION_CLOSE are not held back; an ACK-only packet
-// is not in flight and is not paced.
 @(test)
 emit_waits_for_the_pacer_but_not_probes_or_close :: proc(t: ^testing.T) {
 	h: Unit_Hold
@@ -159,8 +147,6 @@ emit_waits_for_the_pacer_but_not_probes_or_close :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, sent, 8)
 	testing.expect_value(t, m.pacer_tokens, 12000 - 8 * 1200)
-	// Two datagrams of tokens remain, but the packet table of this hold is
-	// full; free two slots, then the third packet waits.
 	h.ip[0].active = false
 	h.ip[1].active = false
 	h.ip[2].active = false
@@ -175,14 +161,11 @@ emit_waits_for_the_pacer_but_not_probes_or_close :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, Recovery_Error.Congestion_Limited)
 	testing.expect(t, m.pacer_blocked)
 	at, armed := recovery_pacing_timer(m)
-	// 1200 bytes at 5/4 * 120000 bytes per 100 ms take 1 ms.
 	testing.expect(t, armed && at == 51)
-	// A probe goes now, and so does an ACK-only packet.
 	n, perr := recovery_emit(m, 50, buf[:], {space = .Initial, ping = true, probe = true})
 	testing.expect(t, perr == .None && n == 1200)
 	n, perr = recovery_emit(m, 50, buf[:], {space = .Initial, attach_ack = true, ack_largest = 0, ack_smallest = 0})
 	testing.expect(t, perr == .None && n == 1200)
-	// One millisecond later the held packet may go.
 	h.ip[3].active = false
 	order_injected(m, 0)
 	m.live_packets -= 1
@@ -191,15 +174,11 @@ emit_waits_for_the_pacer_but_not_probes_or_close :: proc(t: ^testing.T) {
 	testing.expect(t, !m.pacer_blocked)
 	_, armed = recovery_pacing_timer(m)
 	testing.expect(t, !armed)
-	// The CONNECTION_CLOSE is never held back.
 	m.pacer_tokens = 0
 	n, perr = recovery_emit(m, 51, buf[:], {space = .Initial, connection_close = true})
 	testing.expect(t, perr == .None && n == 1200)
 }
 
-// A packet carrying a frame the peer may be waiting on (urgent: flow control
-// credit, HANDSHAKE_DONE, PATH_RESPONSE, NEW_CONNECTION_ID) waits only for its
-// own tokens, even behind a batch other packets were waiting for.
 @(test)
 urgent_packets_do_not_wait_for_a_batch :: proc(t: ^testing.T) {
 	h: Unit_Hold
@@ -221,7 +200,6 @@ urgent_packets_do_not_wait_for_a_batch :: proc(t: ^testing.T) {
 	pacer_batch(m, max(int))
 	testing.expect_value(t, m.pacer_need, 1200)
 	at, armed := recovery_pacing_timer(m)
-	// 1200 bytes at 5/4 * 120000 bytes per 100 us: under a microsecond.
 	testing.expect(t, armed && at == 51)
 
 	n, perr := recovery_emit(m, 51, buf[:], {space = .Initial, ping = true, urgent = true})
@@ -229,9 +207,6 @@ urgent_packets_do_not_wait_for_a_batch :: proc(t: ^testing.T) {
 	testing.expect(t, !m.pacer_urgent && !m.pacer_blocked)
 }
 
-// A path MTU probe is not held by the pacer (it goes once the bucket is
-// full, recovery_mtu_probe_ready): larger than the tokens left, it goes and
-// takes them all, so whatever follows it waits for tokens of its own.
 @(test)
 mtu_probe_is_not_paced_and_empties_the_bucket :: proc(t: ^testing.T) {
 	h: Unit_Hold
@@ -256,8 +231,6 @@ mtu_probe_is_not_paced_and_empties_the_bucket :: proc(t: ^testing.T) {
 
 @(test)
 emit_numbers_recovery_first_after_the_recovery_start :: proc(t: ^testing.T) {
-	// RFC 9002 Appendix B.6: a packet sent at the instant recovery began is
-	// sent during it. The first one sent later sets recovery_first.
 	h: Unit_Hold
 	unit_boot(t, &h, .Client)
 	buf: [1200]u8
@@ -272,10 +245,6 @@ emit_numbers_recovery_first_after_the_recovery_start :: proc(t: ^testing.T) {
 	testing.expect(t, on_ecn_congestion(&h.m, 70, 0, 1))
 }
 
-// An owner that frees a stream with a packet still in flight for it
-// detaches the packet, which then names no stream: the slot's count of
-// packets stays exact, and the packet's acknowledgment touches no stream,
-// whatever reuses the slot.
 @(test)
 stream_release_detaches_its_packets_in_flight :: proc(t: ^testing.T) {
 	h: Unit_Hold

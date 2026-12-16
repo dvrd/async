@@ -1,10 +1,5 @@
 package async_e2e
 
-// response_min_rate through the unified server over HTTP/3: the response
-// rule of the HTTP/3 listener (H3_Server_Config.response_min_rate, plan
-// 081) resets a response whose client does not read, and the root's
-// response_min_rate turns it off for one, as on HTTP/1.1 and HTTP/2.
-
 import "core:log"
 import "core:net"
 import "core:testing"
@@ -12,7 +7,6 @@ import "core:time"
 import async "shared:async"
 import http3 "shared:async/http/v3"
 
-// A client that takes no response octet: the sink stays .Pending.
 h3r_unread_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, http3.Body_Status) {
 	if final {
 		return 0, .Ready
@@ -20,11 +14,6 @@ h3r_unread_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, http3.
 	return 0, .Pending
 }
 
-// GET /stream (H1R_STREAM_BYTES) with ?free turning the rule off for it,
-// through the unified server's HTTP/3 listener, whose response rule has a
-// 1 s grace, from a client that never reads: without the opt-out the stream
-// is reset before the client's 6 s deadline; with it the response is held
-// until that deadline.
 @(test)
 server_h3_response_min_rate_opt_out :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)

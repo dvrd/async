@@ -2,9 +2,6 @@ package owned
 
 import "core:mem"
 
-// A serialized-owner FIFO. No internal synchronization; callers serialize all
-// operations and keep the queue, allocators and release contexts alive until
-// teardown. Storage and bytes are bounded independently, including empty data.
 Queue :: struct {
 	slots: []Chunk,
 	head, count: int,
@@ -37,8 +34,6 @@ queue_init :: proc(
 	return {}
 }
 
-// Whole-chunk admission. Rejection leaves source intact. Acceptance clears it
-// without another payload allocation/copy. Charge retained backing, not data len.
 queue_submit :: proc(queue: ^Queue, source: ^Chunk) -> Submit_Result {
 	if queue == nil || source == nil { return .Invalid }
 	if queue.closed || len(queue.slots) == 0 { return .Closed }
@@ -59,17 +54,12 @@ queue_submit :: proc(queue: ^Queue, source: ^Chunk) -> Submit_Result {
 	return .Accepted
 }
 
-// A borrowed payload: valid only until front release/clear/close/destroy. The
-// producer must not modify pending bytes or any aliases after submission. A
-// packet send does not release ownership; transport completion/ACK policy does.
 queue_front :: proc(queue: ^Queue) -> (data: []u8, ok: bool) {
 	if queue == nil || queue.count == 0 { return nil, false }
 
 	return queue.slots[queue.head].data, true
 }
 
-// Release only when the consumer no longer needs this backing storage. This is
-// a memory event, not proof of delivery; reset/cancel/failure may also release it.
 queue_release_front :: proc(queue: ^Queue) -> bool {
 	if queue == nil || queue.count == 0 { return false }
 
@@ -83,10 +73,6 @@ queue_release_front :: proc(queue: ^Queue) -> bool {
 	return true
 }
 
-// Moves the front owner into destination, which must hold none: the consumer
-// takes the backing storage itself instead of releasing it, and frees it when
-// it no longer needs it. False, the queue unchanged, when there is no front or
-// destination is occupied.
 queue_take_front :: proc(queue: ^Queue, destination: ^Chunk) -> bool {
 	if queue == nil || queue.count == 0 { return false }
 
@@ -101,9 +87,6 @@ queue_take_front :: proc(queue: ^Queue, destination: ^Chunk) -> bool {
 	return true
 }
 
-// Puts source back in front of the queue, as queue_take_front's undo: the
-// consumer that took the front could not use it. Rejected, source intact,
-// when the queue is closed or has no slot or bytes for it.
 queue_return_front :: proc(queue: ^Queue, source: ^Chunk) -> Submit_Result {
 	if queue == nil || source == nil { return .Invalid }
 	if queue.closed || len(queue.slots) == 0 { return .Closed }
@@ -125,16 +108,12 @@ queue_return_front :: proc(queue: ^Queue, source: ^Chunk) -> Submit_Result {
 	return .Accepted
 }
 
-// Cancels/discards pending owners while preserving the queue's allocated slots
-// and open/closed state. Reusable queues can accept new work after a clear.
 queue_clear :: proc(queue: ^Queue) {
 	if queue == nil { return }
 
 	for queue_release_front(queue) {}
 }
 
-// Shutdown/reset/error paths can close repeatedly: no new admissions, and all
-// accepted owners are released. No transport delivery acknowledgment is implied.
 queue_close :: proc(queue: ^Queue) {
 	if queue == nil { return }
 

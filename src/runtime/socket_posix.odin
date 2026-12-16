@@ -4,11 +4,6 @@ package async_runtime
 import "core:net"
 import "core:sys/posix"
 
-// set_close_on_exec marks a descriptor close-on-exec (FD_CLOEXEC), so a child
-// process started with exec does not inherit it. core:net creates and accepts
-// every socket close-on-exec already, so listen, accept, begin_connect and
-// bind_udp need no call; this is for a descriptor the caller created another
-// way, which adopt and adopt_udp leave as it is.
 set_close_on_exec :: proc(socket: net.TCP_Socket) -> Error {
 	fd := posix.FD(socket)
 	flags := posix.fcntl(fd, .GETFD)
@@ -50,7 +45,6 @@ socket_send_once :: proc(socket: net.TCP_Socket, src: []byte) -> (int, Error) {
 	}
 }
 
-// One sendmsg of up to WRITE_PARTS_MAX non-empty parts, in order.
 socket_send_parts_once :: proc(socket: net.TCP_Socket, parts: [][]byte) -> (int, Error) {
 	vector: [WRITE_PARTS_MAX]posix.iovec = ---
 	count := 0
@@ -115,6 +109,5 @@ socket_probe_once :: proc(socket: net.TCP_Socket) -> (Stream_Probe, Error) {
 		return .Empty, {}
 	}
 
-	// EINTR is deliberately returned: a bounded probe never loops on signals.
 	return .Invalid, Platform_Error(i32(cause))
 }

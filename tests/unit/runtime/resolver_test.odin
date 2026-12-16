@@ -119,30 +119,24 @@ dns_wire_question_flags_bounds_and_unrelated_records :: proc(t: ^testing.T) {
 		case 5:
 			s.rx[s.q._lanes[0]._tx_count + 1] = 0xff
 		case 6:
-			// 65 records claimed, one present: the structural walk runs out of
-			// message, as the count alone is no longer a limit.
 			dns_put16(s.rx[:], 6, 65)
 		}
 
 		testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), expected)
 	}
 
-	// An additional-section address cannot satisfy the question.
 	dns_test_init(&s)
 	n = dns_test_response(&s, 0)
 	dns_put16(s.rx[:], 10, 1)
 	n = dns_test_address(s.rx[:], n)
 	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), .No_Data)
-	// A valid answer with an unrelated root owner also cannot satisfy it.
 	dns_test_init(&s)
 	n = dns_test_response(&s, 1)
-	s.rx[4] = 0 // header byte is a valid root name
+	s.rx[4] = 0
 	n = dns_test_address(s.rx[:], n, 4)
 	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), .No_Data)
 }
 
-// TC asks for the answer again over TCP. Over TCP no transport is left and
-// RFC 7766 gives the bit no meaning: the answer is decoded (Go, c-ares).
 @(test)
 dns_wire_tc_is_ignored_over_tcp :: proc(t: ^testing.T) {
 	s: DNS_Test_State
@@ -152,14 +146,12 @@ dns_wire_tc_is_ignored_over_tcp :: proc(t: ^testing.T) {
 	dns_put16(s.rx[:], 2, 0x8380)
 	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), DNS_Status.Truncated)
 	testing.expect_value(t, s.q._count, 0)
-	// Only the handle's runtime is read, to tell the transport.
 	r: Runtime
 	s.q._lanes[0]._tcp._socket._runtime = &r
 	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), DNS_Status.Success)
 	testing.expect_value(t, s.q._count, 1)
 }
 
-// Several records of the asked type each give a result, in answer order.
 @(test)
 dns_wire_every_address_record_is_a_result :: proc(t: ^testing.T) {
 	s: DNS_Test_State
@@ -176,13 +168,6 @@ dns_wire_every_address_record_is_a_result :: proc(t: ^testing.T) {
 	}
 }
 
-// Records of other types owned by the name (TXT, HINFO, a private-use type
-// 65280) are skipped: with the A record after them the answer gives that
-// address; alone they are No_Data.
-// A record whose owner is not a host name (a label with a space, a dot or a
-// binary byte, RFC 2181 section 11) is checked for structure only, in any
-// section: it is skipped and the answer stands. '_' names are followed. A
-// CNAME target joins the chain, so it must be a host name.
 @(test)
 dns_wire_records_off_the_chain_get_the_structural_check_only :: proc(t: ^testing.T) {
 	odd :: proc(p: []u8, at: int) -> int {
@@ -227,7 +212,6 @@ dns_wire_records_off_the_chain_get_the_structural_check_only :: proc(t: ^testing
 	n, _ = dns_test_alias(s.rx[:], n, "a b")
 	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), DNS_Status.Malformed)
 
-	// The question echo must be the name asked, a host name.
 	dns_test_init(&s)
 	assert(dns_host("_srv._tcp.test", &s.aliases[0]))
 	dns_encode(&s.q, 0)
@@ -279,7 +263,6 @@ dns_wire_alias_order_cycles_conflicts_and_result_exhaustion :: proc(t: ^testing.
 	n = dns_test_address(s.rx[:], at, target)
 	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), .Success)
 	testing.expect_value(t, s.q._lanes[0]._aliases, 2)
-	// A CNAME to the original question is a cycle.
 	dns_test_init(&s)
 	n = dns_test_response(&s, 1)
 	s.rx[n] = 0xc0
@@ -303,10 +286,6 @@ dns_wire_alias_order_cycles_conflicts_and_result_exhaustion :: proc(t: ^testing.
 	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), .Limit)
 }
 
-// More address records than the results hold: the first are kept and the
-// answer succeeds. With both families asked, the first to answer leaves half
-// of the results to the other while it has not answered; once it has failed,
-// or with one family, all of them are there.
 @(test)
 dns_wire_more_addresses_than_results_keeps_the_first :: proc(t: ^testing.T) {
 	answer :: proc(s: ^DNS_Test_State, count: int) -> int {
@@ -346,7 +325,6 @@ dns_wire_more_addresses_than_results_keeps_the_first :: proc(t: ^testing.T) {
 	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), DNS_Status.Success)
 	testing.expect_value(t, s.q._count, len(s.results))
 
-	// More than 64 records is no limit: the first addresses are kept.
 	for count in ([]int{65, 200}) {
 		dns_test_init(&s)
 		n = answer(&s, count)
@@ -355,7 +333,6 @@ dns_wire_more_addresses_than_results_keeps_the_first :: proc(t: ^testing.T) {
 		testing.expect_value(t, s.results[0], net.Endpoint{net.IP4_Address{127, 0, 0, 1}, 443})
 	}
 
-	// Additional records beyond 64 are checked for structure and never used.
 	dns_test_init(&s)
 	n = answer(&s, 1)
 	for _ in 0 ..< 70 {
@@ -414,7 +391,6 @@ dns_wire_out_of_order_chain_and_label_boundaries :: proc(t: ^testing.T) {
 	end, _ = dns_test_alias(s.rx[:], at, "first")
 	n, _ = dns_test_alias(s.rx[:], end, "second")
 	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), .Malformed)
-	// The joined text must not erase DNS label boundaries.
 	dns_test_init(&s)
 	at = dns_test_response(&s, 0)
 	s.rx[12] = 12
@@ -434,8 +410,6 @@ dns_wire_out_of_order_chain_and_label_boundaries :: proc(t: ^testing.T) {
 	testing.expect(t, ok && host && used == 2 && name.count == 1)
 }
 
-// RFC 2181 section 11: a label may hold any byte. Such a name reads as
-// structurally valid but not a host name, and '_' is a host name's byte.
 @(test)
 dns_wire_names_with_any_label_bytes_are_structurally_valid :: proc(t: ^testing.T) {
 	name: DNS_Name
@@ -510,7 +484,6 @@ dns_entropy_rejects_worker_cleanup_tls :: proc(t: ^testing.T) {
 	ids := [1]u16{0xa55a}
 	observed := prepare_dns_ids(ids[:])
 	_worker_runtime, _current_task = previous_runtime, previous_task
-	// Check after restoring TLS, outside any callback/panic-allocator scope.
 	testing.expect_value(t, observed, .Current_Worker_Active)
 	testing.expect_value(t, ids[0], u16(0xa55a))
 }
@@ -545,7 +518,6 @@ dns_entropy_rejects_real_on_done_worker :: proc(t: ^testing.T) {
 	assert(wake(&r, &task))
 	assert(start(&r) == nil)
 	wait_idle(&r)
-	// on_done has finished before these assertions and logging can allocate.
 	testing.expect(t, s.worker && s.no_task)
 	testing.expect_value(t, s.observed, .Current_Worker_Active)
 	testing.expect_value(t, s.ids[0], u16(0xa55a))
@@ -558,7 +530,6 @@ dns_only_plain_address_literals_skip_resolution :: proc(t: ^testing.T) {
 		testing.expectf(t, literal, "%q is an IPv4 literal", host)
 	}
 
-	// A port, brackets, short forms, a trailing dot, octal and hexadecimal.
 	for host in ([]string {
 			"127.0.0.1:9999",
 			"[10.0.0.1]:1",
@@ -588,10 +559,6 @@ dns_only_plain_address_literals_skip_resolution :: proc(t: ^testing.T) {
 	}
 }
 
-// RFC 1035 section 2.3.4: a name is at most 255 octets on the wire, so 253
-// characters without the root's dot (254 with it), and a label at most 63.
-// An empty name or label, a NUL and bytes outside letters, digits, hyphen and
-// underscore are refused.
 @(test)
 dns_host_bounds_names_and_labels :: proc(t: ^testing.T) {
 	label :: proc(buffer: []u8, at, size: int, c: u8) -> int {
@@ -600,7 +567,6 @@ dns_host_bounds_names_and_labels :: proc(t: ^testing.T) {
 		}
 		return at + size
 	}
-	// 63 + 1 + 63 + 1 + 63 + 1 + 61 = 253.
 	long: [256]u8
 	at := label(long[:], 0, 63, 'a')
 	for _ in 0 ..< 2 {
@@ -633,10 +599,6 @@ dns_host_bounds_names_and_labels :: proc(t: ^testing.T) {
 	}
 }
 
-// RFC 1123 section 2.1: a label neither starts nor ends with a hyphen, and a
-// name of digits and dots alone (10.0.0, neither an IPv4 literal nor a name to
-// ask the servers for) is not a host name, as Go's isDomainName refuses. An
-// underscore or a hyphen makes a name non-numeric, as there.
 @(test)
 dns_host_refuses_hyphen_edges_and_all_numeric_names :: proc(t: ^testing.T) {
 	name: DNS_Name
@@ -648,8 +610,6 @@ dns_host_refuses_hyphen_edges_and_all_numeric_names :: proc(t: ^testing.T) {
 	}
 }
 
-// RFC 6761 section 6.3: "localhost" and the names under it, in any case and
-// with or without the root's dot; not a name that only starts or ends with it.
 @(test)
 dns_localhost_names_match_the_localhost_domain :: proc(t: ^testing.T) {
 	name: DNS_Name
@@ -661,15 +621,11 @@ dns_localhost_names_match_the_localhost_domain :: proc(t: ^testing.T) {
 		testing.expectf(t, dns_host(host, &name) && !dns_localhost(&name), "%q is not localhost", host)
 	}
 
-	// Not names at all: begin_dns refuses them before the localhost check.
 	for host in ([]string{".localhost", "foo..localhost", "localhost..", ""}) {
 		testing.expectf(t, !dns_host(host, &name), "%q is not a host name", host)
 	}
 }
 
-// RFC 7686 section 2: a name whose last label is "onion", in any case and with
-// or without the root's dot, is a Tor name; the bare TLD and names that only
-// contain the word are not.
 @(test)
 dns_onion_names_match_the_onion_domain :: proc(t: ^testing.T) {
 	name: DNS_Name
@@ -689,13 +645,11 @@ dns_header_only_refusal_moves_to_the_next_server :: proc(t: ^testing.T) {
 	header := [12]u8{}
 	header[0], header[1] = u8(s.q._lanes[0]._id >> 8), u8(s.q._lanes[0]._id)
 
-	// SERVFAIL and REFUSED without a question section.
 	for rcode in ([]u8{2, 5}) {
 		header[2], header[3] = 0x81, 0x80 | rcode
 		testing.expect_value(t, dns_decode(&s.q, header[:], 0), DNS_Status.Retry)
 	}
 
-	// Any other header-only answer, or one for another query, is not accepted.
 	header[3] = 0x80
 	testing.expect_value(t, dns_decode(&s.q, header[:], 0), DNS_Status.Malformed)
 	header[3] = 0x83
@@ -705,15 +659,10 @@ dns_header_only_refusal_moves_to_the_next_server :: proc(t: ^testing.T) {
 	testing.expect_value(t, dns_decode(&s.q, header[:], 0), DNS_Status.Ignore)
 }
 
-// A refusal without the question moves on whatever follows its header: an
-// EDNS OPT record in the additional section, or more than one question count.
-// A refusal for another question is still not this query's.
 @(test)
 dns_refusal_with_records_but_no_question_moves_to_the_next_server :: proc(t: ^testing.T) {
 	s: DNS_Test_State
 	dns_test_init(&s)
-	// Header with ARCOUNT 1, then an OPT pseudo-record: root name, type 41,
-	// class 1232 (payload size), TTL 0, RDLENGTH 0.
 	reply := [23]u8{}
 	reply[0], reply[1] = u8(s.q._lanes[0]._id >> 8), u8(s.q._lanes[0]._id)
 	reply[11] = 1
@@ -727,9 +676,6 @@ dns_refusal_with_records_but_no_question_moves_to_the_next_server :: proc(t: ^te
 		reply[5] = 0
 	}
 
-	// Any other server failure moves on the same way (NOTIMP here). The same
-	// reply as a success or NXDOMAIN is malformed, and one that is not a
-	// response, or not for this query, is not accepted.
 	reply[2], reply[3] = 0x81, 0x84
 	testing.expect_value(t, dns_decode(&s.q, reply[:], 0), DNS_Status.Retry)
 	reply[3] = 0x80
@@ -743,11 +689,6 @@ dns_refusal_with_records_but_no_question_moves_to_the_next_server :: proc(t: ^te
 	testing.expect_value(t, dns_decode(&s.q, reply[:], 0), DNS_Status.Ignore)
 }
 
-// With the question present, NXDOMAIN says the name does not exist, and
-// every rcode but NOERROR and NXDOMAIN says only that this server cannot
-// answer: the family moves to the next server (RFC 1034 section 5.3.3).
-// Running out of servers after SERVFAIL or REFUSED is a server failure, after
-// any other rcode a response error.
 @(test)
 dns_rcode_with_the_question_names_the_next_step :: proc(t: ^testing.T) {
 	s: DNS_Test_State
@@ -765,8 +706,6 @@ dns_rcode_with_the_question_names_the_next_step :: proc(t: ^testing.T) {
 	}
 }
 
-// An authority-section record of kind (NS 2, SOA 6) owned by the question
-// name, with rdata of size zero bytes; returns the end.
 dns_test_authority :: proc(p: []u8, at, kind, size: int) -> int {
 	p[at], p[at + 1] = 0xc0, 12
 	dns_put16(p, at + 2, kind)
@@ -782,10 +721,6 @@ dns_test_authority :: proc(p: []u8, at, kind, size: int) -> int {
 	return at + 12 + size
 }
 
-// No answer from a server that is neither authoritative nor recursive, and no
-// SOA, is a referral elsewhere (a lame server in the list), not NODATA: the
-// family moves to the next server. An SOA in the authority section, the AA
-// bit or the RA bit makes it NODATA (RFC 2308 section 2.2).
 @(test)
 dns_lame_referral_moves_to_the_next_server :: proc(t: ^testing.T) {
 	s: DNS_Test_State
@@ -819,13 +754,11 @@ dns_lame_referral_moves_to_the_next_server :: proc(t: ^testing.T) {
 		testing.expectf(t, dns_decode(&s.q, s.rx[:n], 0) == c.want, "%v: want %v", c, c.want)
 	}
 
-	// A referral that moved past every server fails as a response error.
 	dns_test_init(&s)
 	n := dns_test_response(&s, 0)
 	dns_put16(s.rx[:], 2, 0x8100)
 	testing.expect_value(t, dns_retry_error(s.rx[:n]).status, DNS_Status.Response_Error)
 
-	// An answer from the same kind of server is still taken.
 	dns_test_init(&s)
 	n = dns_test_response(&s, 1)
 	dns_put16(s.rx[:], 2, 0x8100)
@@ -833,9 +766,6 @@ dns_lame_referral_moves_to_the_next_server :: proc(t: ^testing.T) {
 	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), DNS_Status.Success)
 }
 
-// Both families follow one CNAME chain in the workspace: the second family to
-// meet a link reads it from there, and a different link is malformed for that
-// family alone.
 @(test)
 dns_families_share_one_alias_chain :: proc(t: ^testing.T) {
 	s: DNS_Test_State
@@ -872,16 +802,11 @@ dns_families_share_one_alias_chain :: proc(t: ^testing.T) {
 		testing.expect_value(t, s.q._alias_count, 2)
 	}
 
-	// An answer to one family's question is not the other's.
 	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), DNS_Status.Ignore)
 }
 
-// An answer rejected after it advanced the chain leaves the chain where it
-// was, so the next server and the other family are not sent after its alias.
 @(test)
 dns_rejected_answer_leaves_the_alias_chain :: proc(t: ^testing.T) {
-	// The question name is a CNAME to alias; alias is a CNAME to other and has
-	// an address too, which is malformed. The records start at `at`.
 	rejected :: proc(s: ^DNS_Test_State, at: int, kind: int) -> int {
 		dns_put16(s.rx[:], 6, 3)
 		next, target := dns_test_alias(s.rx[:], at, "alias")
@@ -901,7 +826,6 @@ dns_rejected_answer_leaves_the_alias_chain :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.q._lanes[0]._aliases, 1)
 	testing.expect_value(t, s.q._alias_count, 1)
 
-	// The first family already recorded the link to alias: it stays.
 	dns_test_init(&s)
 	n = dns_test_response(&s, 2)
 	at, target := dns_test_alias(s.rx[:], n, "alias")
@@ -924,7 +848,6 @@ dns_rejected_answer_leaves_the_alias_chain :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.q._lanes[1]._aliases, 1)
 	testing.expect_value(t, s.q._alias_count, 2)
 
-	// An answer that only follows the alias keeps the advanced chain.
 	dns_test_init(&s)
 	n = dns_test_response(&s, 1)
 	n, _ = dns_test_alias(s.rx[:], n, "alias")
@@ -933,8 +856,6 @@ dns_rejected_answer_leaves_the_alias_chain :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.q._alias_count, 2)
 }
 
-// The preferred family's addresses come first whichever family answered first,
-// and a failed query shows none.
 @(test)
 dns_success_puts_the_preferred_family_first :: proc(t: ^testing.T) {
 	s: DNS_Test_State
@@ -952,7 +873,6 @@ dns_success_puts_the_preferred_family_first :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.results[1], v6)
 	testing.expect_value(t, s.results[2], v6)
 
-	// Already in order: unchanged.
 	s.q._lanes[0]._first, s.q._lanes[1]._first, s.q._lanes[1]._count = 0, 1, 2
 	testing.expect_value(t, dns_terminal(&s.q, {}).status, DNS_Status.Success)
 	testing.expect_value(t, s.results[0], v4)
@@ -962,8 +882,6 @@ dns_success_puts_the_preferred_family_first :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.q._count, 0)
 }
 
-// With both families failed, the preferred family's error is the query's,
-// unless it only had no address of its family.
 @(test)
 dns_failure_reports_the_preferred_family_unless_it_had_no_data :: proc(t: ^testing.T) {
 	s: DNS_Test_State
@@ -984,14 +902,11 @@ dns_failure_reports_the_preferred_family_unless_it_had_no_data :: proc(t: ^testi
 		testing.expect_value(t, dns_failure(&s.q).status, c.want)
 	}
 
-	// One family: its own error.
 	s.q._lane_count = 1
 	s.q._lanes[0]._error = {status = .No_Data}
 	testing.expect_value(t, dns_failure(&s.q).status, DNS_Status.No_Data)
 }
 
-// Each connect attempt gets an even share of what is left of the deadline, at
-// least DNS_CONNECT_MIN_ATTEMPT, or all that is left when that is less.
 @(test)
 dns_connect_attempts_share_the_deadline :: proc(t: ^testing.T) {
 	second := i64(time.Second)
@@ -1017,14 +932,10 @@ dns_connect_attempts_share_the_deadline :: proc(t: ^testing.T) {
 		testing.expectf(t, attempt.at - now == c.want, "%v: got %v", c, attempt.at - now)
 	}
 
-	// Past the deadline: the deadline itself, which the connect reports as passed.
 	deadline.at = now - second
 	testing.expect_value(t, dns_connect_deadline(now, deadline, 2), deadline)
 }
 
-// RFC 8305 section 4: the connect attempts take the two families in turn, one
-// address each (a First Address Family Count of 1), the preferred family
-// first; the larger family's rest follows, each family in its own order.
 @(test)
 dns_connect_order_interleaves_the_families :: proc(t: ^testing.T) {
 	a1 := net.Endpoint{net.IP4_Address{192, 0, 2, 1}, 443}
@@ -1040,11 +951,9 @@ dns_connect_order_interleaves_the_families :: proc(t: ^testing.T) {
 	for c in ([]Case {
 			{{a1, a2, a3, b1, b2}, false, {a1, b1, a2, b2, a3}},
 			{{b1, b2, a1, a2, a3}, true, {b1, a1, b2, a2, a3}},
-			// The preferred family comes first wherever it sits in the list.
 			{{a1, a2, a3, b1, b2}, true, {b1, a1, b2, a2, a3}},
 			{{a1, b1, b2}, false, {a1, b1, b2}},
 			{{a1, b1, b2}, true, {b1, a1, b2}},
-			// No address of the preferred family: the other one in order.
 			{{a1, a2}, true, {a1, a2}},
 			{{b1, b2}, false, {b1, b2}},
 			{{a1}, false, {a1}},
@@ -1059,9 +968,6 @@ dns_connect_order_interleaves_the_families :: proc(t: ^testing.T) {
 	testing.expect_value(t, dns_connect_order(nil, false, 0), -1)
 }
 
-// The Connection Attempt Delay: zero is the RFC 8305 default of 250 ms, a
-// shorter one than 10 ms is raised to that floor, and a negative one is
-// refused.
 @(test)
 dns_connect_attempt_delay_defaults_and_floor :: proc(t: ^testing.T) {
 	s := new(DNS_Test_State)
@@ -1096,10 +1002,6 @@ fuzz_next :: proc(state: ^u64) -> u64 {
 	return state^
 }
 
-// Applies one of the five mutations of the pattern to input in place: it
-// stays as it is, one bit flips, one byte is overwritten, it is truncated, or
-// it becomes noise of a random length. The result reports whether it was
-// changed.
 fuzz_mutate_bytes :: proc(state: ^u64, input: []u8) -> (out: []u8, mutated: bool) {
 	out = input
 	if len(input) == 0 do return
@@ -1121,13 +1023,6 @@ fuzz_mutate_bytes :: proc(state: ^u64, input: []u8) -> (out: []u8, mutated: bool
 	return out, true
 }
 
-// Fixed seed, bounded rounds: answers from dns_test_response with an optional
-// alias record and one to nine address records, then flipped, overwritten,
-// truncated and noise copies, each decoded against a freshly initialised
-// query. The decoder must return a status, keep the result count within the
-// result array and the alias count within the alias array, and leave the
-// alias chain as it was when it rejects the answer; the unmutated seed must
-// succeed.
 @(test)
 dns_decode_survives_mutated_and_random_answers :: proc(t: ^testing.T) {
 	state := u64(0x94d049bb133111eb)

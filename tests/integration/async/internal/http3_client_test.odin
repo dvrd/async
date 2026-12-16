@@ -15,7 +15,6 @@ import quic "quic"
 import rt "runtime"
 import tls_api "tls"
 
-// What wrong_task_probe saw while a test observed it.
 Wrong_Task_Seen :: struct {
 	calls: int,
 	name:  string,
@@ -23,11 +22,8 @@ Wrong_Task_Seen :: struct {
 
 wrong_task_seen: Wrong_Task_Seen
 
-// Tests that observe wrong_task take this for their whole run: the probe is
-// one global.
 wrong_task_lock: sync.Mutex
 
-// Replaces wrong_task's panic with a record until wrong_task_observe_end.
 wrong_task_observe_begin :: proc() {
 	sync.lock(&wrong_task_lock)
 	wrong_task_seen = {}
@@ -70,9 +66,6 @@ H3_Foreign_Destroy_Probe :: struct {
 	done:   sync.Sema,
 }
 
-// h3_pool_destroy refuses while an exchange or a tunnel is still on the pool,
-// and leaves the pool (its mutex and lanes) as it was; once both ended it
-// closes.
 @(test)
 h3_pool_destroy_refuses_live_users :: proc(t: ^testing.T) {
 	r: Runtime
@@ -110,8 +103,6 @@ h3_pool_destroy_refuses_live_users :: proc(t: ^testing.T) {
 			h3_exchange_destroy(x)
 			p.after_one = h3_pool_destroy(p.pool)
 			p.kept_one = p.pool._self == p.pool
-			// The task frees the tunnel it no longer wants; a second destroy
-			// does nothing.
 			h3_tunnel_destroy(tunnel)
 			p.tunnel_freed = tunnel._self == nil
 			h3_tunnel_destroy(tunnel)
@@ -136,11 +127,6 @@ h3_pool_destroy_refuses_live_users :: proc(t: ^testing.T) {
 	testing.expect(t, destroy(&r) == nil)
 }
 
-// h3_tunnel_destroy from a task that does not own the tunnel is a programming
-// error: it reaches wrong_task (a panic outside this test) and leaves the
-// tunnel alone. Before, it returned silently and the tunnel, its lane and the
-// pool's user count leaked, so h3_pool_destroy refused forever. From no task
-// (here the test's thread, as from on_done) it frees the tunnel.
 @(test)
 h3_tunnel_destroy_from_another_task_is_refused :: proc(t: ^testing.T) {
 	r: Runtime
@@ -200,17 +186,9 @@ h3_tunnel_destroy_from_another_task_is_refused :: proc(t: ^testing.T) {
 	testing.expect(t, destroy(&r) == nil)
 }
 
-// A hang guard for the keeper tests, sized as UC_GUARD (tests/e2e/async):
-// what takes a second alone may take twenty when a runnable thread gets 5 % of
-// a core, and a hang still fails.
 H3_KEEPER_GUARD :: 45 * time.Second
-// How late an RTT sample may be, in the transport's microseconds: under the
-// 25 ms max_ack_delay that a probe timeout, and so a read at the lane's next
-// timer, always adds.
 H3_KEEPER_LATE :: 20_000
 
-// h3_pool_destroy until it returns nil: the first try cancels a running
-// keeper and is refused.
 h3_keeper_pool_destroy :: proc(t: ^testing.T, pool: ^H3_Pool) {
 	start := time.tick_now()
 	error := h3_pool_destroy(pool)
@@ -221,13 +199,9 @@ h3_keeper_pool_destroy :: proc(t: ^testing.T, pool: ^H3_Pool) {
 	testing.expect_value(t, error, nil)
 }
 
-// An HTTP/3 server on a thread of its own (the capsule's listener) that
-// answers every request "ok", stepped until silent is set: from then on it
-// reads and answers nothing, as a server that went away.
 H3_Keeper_Server :: struct {
 	listener: http3.Server,
 	silent:   bool,
-	// The stepping thread saw silent: no step of it runs any more.
 	quiet:    bool,
 	stop:     bool,
 	thread:   ^thread.Thread,
@@ -281,8 +255,6 @@ h3_keeper_server_start :: proc(t: ^testing.T, s: ^H3_Keeper_Server) -> (port: in
 	return port, true
 }
 
-// Silences the server and waits until its thread runs no step any more, so
-// nothing the client sends next is answered.
 h3_keeper_server_silence :: proc(s: ^H3_Keeper_Server) {
 	sync.atomic_store(&s.silent, true)
 	for !sync.atomic_load(&s.quiet) {
@@ -298,9 +270,6 @@ h3_keeper_server_stop :: proc(s: ^H3_Keeper_Server) {
 	certificate_destroy(s.store)
 }
 
-// One GET on an H3_Pool, driven by its own task; then, from destroy_on_task,
-// h3_pool_destroy on the same task until it returns nil, a later resume per
-// try.
 H3_Keeper_Run :: struct {
 	r:               ^Runtime,
 	task:            Task,
@@ -316,7 +285,6 @@ H3_Keeper_Run :: struct {
 	body_n:          int,
 	error:           Error,
 	destroy_on_task: bool,
-	// A session cache the exchange lends its lane, when set.
 	cache:           ^Session_Cache,
 	first_destroy:   Error,
 	destroy_tries:   int,
@@ -348,8 +316,6 @@ h3_keeper_run_resume :: proc(data: rawptr) -> Resume_Result {
 		run.stage = 1
 	}
 
-	// The exchange's resume returns .Done once the response ended; what it
-	// took in is read after it on the same resume.
 	for run.stage == 1 {
 		if head, error := h3_exchange_head(x); error == nil {
 			run.status = head.status
@@ -387,14 +353,12 @@ h3_keeper_run_resume :: proc(data: rawptr) -> Resume_Result {
 		return .Done
 	}
 
-	// The keeper ends on this worker too, between two tries.
 	error := h3_pool_destroy(run.pool)
 	if run.destroy_tries == 0 {
 		run.first_destroy = error
 	}
 	run.destroy_tries += 1
 	if error == .Task_Busy {
-		// Bounded by the test's own guard: the keeper ends on this worker.
 		return .Yield
 	}
 	run.destroyed = error
@@ -402,9 +366,6 @@ h3_keeper_run_resume :: proc(data: rawptr) -> Resume_Result {
 	return .Done
 }
 
-// Runs one exchange to its end on a runtime of one worker, the pool's memory
-// tracked; then destroys the pool, from the exchange's task or from this
-// thread, while its keeper serves the lane the exchange gave back.
 h3_keeper_destroy_run :: proc(t: ^testing.T, destroy_on_task: bool) {
 	testing.set_fail_timeout(t, 2 * H3_KEEPER_GUARD)
 	server := new(H3_Keeper_Server)
@@ -450,8 +411,6 @@ h3_keeper_destroy_run :: proc(t: ^testing.T, destroy_on_task: bool) {
 		testing.expect_value(t, run.first_destroy, Error(.Task_Busy))
 		testing.expect_value(t, run.destroyed, nil)
 	} else {
-		// The lane is open and idle: its keeper runs, so the first try is
-		// refused with nothing closed, and cancels the keeper.
 		first := h3_pool_destroy(pool)
 		testing.expect_value(t, first, Error(.Task_Busy))
 		testing.expect(t, pool._self == pool, "a refused destroy closed nothing")
@@ -467,26 +426,16 @@ h3_keeper_destroy_run :: proc(t: ^testing.T, destroy_on_task: bool) {
 	testing.expect(t, destroy(&r) == nil)
 }
 
-// h3_pool_destroy while the keeper serves an idle lane is refused with
-// .Task_Busy and cancels the keeper; once it ended a retry closes the pool
-// and frees all it held. From the test's thread here.
 @(test)
 h3_pool_destroy_waits_for_the_keeper_from_a_thread :: proc(t: ^testing.T) {
 	h3_keeper_destroy_run(t, false)
 }
 
-// The same from a task on the keeper's own runtime of one worker: the task
-// retries on later resumes, and the keeper ends on the worker in between.
 @(test)
 h3_pool_destroy_waits_for_the_keeper_from_a_task :: proc(t: ^testing.T) {
 	h3_keeper_destroy_run(t, true)
 }
 
-// A lane no exchange holds is served by the pool's keeper: with its server
-// gone silent and a PING outstanding, its probe timeout fires and resends,
-// and its idle timeout closes it, all with no exchange on the pool. Before
-// the keeper nothing drove such a lane: the PING stayed unsent, and the lane
-// was found dead only at its next use. Then the keeper parks.
 @(test)
 h3_pool_keeper_serves_an_idle_lane :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 2 * H3_KEEPER_GUARD)
@@ -523,8 +472,6 @@ h3_pool_keeper_serves_an_idle_lane :: proc(t: ^testing.T) {
 	testing.expect(t, finished, "the exchange finished")
 	testing.expect_value(t, run.status, 200)
 
-	// The server goes silent; the idle lane gets a PING to send, which
-	// nothing will acknowledge.
 	h3_keeper_server_silence(server)
 	sync.lock(&pool._mutex)
 	lane: ^http3.Client
@@ -537,7 +484,6 @@ h3_pool_keeper_serves_an_idle_lane :: proc(t: ^testing.T) {
 	if lane != nil {
 		testing.expect_value(t, quic.queue_ping(&lane.transport), quic.Connection_Error.None)
 	}
-	// The keeper's next pass sends it now, not at the lane's next timer.
 	if k := pool._keeper; k != nil {
 		k._at = rt.clock_tick()
 		_ = wake(k._runtime, &k._task)
@@ -553,8 +499,6 @@ h3_pool_keeper_serves_an_idle_lane :: proc(t: ^testing.T) {
 	probes := 0
 	closed := false
 	ended := false
-	// The lane closes about idle after its PING; H3_KEEPER_GUARD only bounds
-	// a hang, so a starved host cannot fail the test.
 	start := time.tick_now()
 	for time.tick_since(start) < H3_KEEPER_GUARD {
 		sync.lock(&pool._mutex)
@@ -586,8 +530,6 @@ h3_pool_keeper_serves_an_idle_lane :: proc(t: ^testing.T) {
 	testing.expect(t, destroy(&r) == nil)
 }
 
-// A runtime with a pool, its trust roots, and the keeper server(s) the tests
-// below share.
 H3_Keeper_Site :: struct {
 	r:     Runtime,
 	roots: Cert_Pool,
@@ -618,7 +560,6 @@ h3_keeper_site_stop :: proc(t: ^testing.T, site: ^H3_Keeper_Site) {
 	cert_pool_destroy(&site.roots)
 }
 
-// One exchange on the site's pool to port, on runtime r, to its end.
 h3_keeper_site_get :: proc(t: ^testing.T, site: ^H3_Keeper_Site, port: int, r: ^Runtime = nil) -> bool {
 	run := new(H3_Keeper_Run)
 	defer free(run)
@@ -635,7 +576,6 @@ h3_keeper_site_get :: proc(t: ^testing.T, site: ^H3_Keeper_Site, port: int, r: ^
 	return testing.expectf(t, finished && run.status == 200, "the exchange: %v %d", run.error, run.status)
 }
 
-// The site's open lane to port, under the pool's lock.
 h3_keeper_lane :: proc(site: ^H3_Keeper_Site, port: int) -> ^http3.Client {
 	for slot in site.pool._pool.slots {
 		if c := slot.client; c != nil && !c.dead && c.peer.port == port {
@@ -646,12 +586,6 @@ h3_keeper_lane :: proc(site: ^H3_Keeper_Site, port: int) -> ^http3.Client {
 	return nil
 }
 
-// A lane whose socket fails while it closes (a held datagram it can never
-// flush) does not stop the keeper's pass:
-// it ends, and the lane after it is served (its probe timeout fires) without
-// the keeper spinning. Before, pool_maintain returned at the failing lane, so
-// the next lane was never served, its due probe timer made the keeper look
-// again at once, and it ran at full speed.
 @(test)
 h3_pool_keeper_serves_past_a_failing_lane :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 2 * H3_KEEPER_GUARD)
@@ -674,13 +608,10 @@ h3_pool_keeper_serves_past_a_failing_lane :: proc(t: ^testing.T) {
 	defer free(site)
 	h3_keeper_site_start(t, site, {max_lanes = 2})
 	defer h3_keeper_site_stop(t, site)
-	// The failing lane takes the first slot, so a pass meets it first.
 	if !h3_keeper_site_get(t, site, ports[0]) || !h3_keeper_site_get(t, site, ports[1]) {
 		return
 	}
 
-	// The second lane's server goes silent and the lane sends a PING, so
-	// its probe timer runs.
 	h3_keeper_server_silence(servers[1])
 	sync.lock(&site.pool._mutex)
 	probed := h3_keeper_lane(site, ports[1])
@@ -695,7 +626,6 @@ h3_pool_keeper_serves_past_a_failing_lane :: proc(t: ^testing.T) {
 	_ = wake(&site.r, &site.pool._keeper._task)
 	time.sleep(100 * time.Millisecond)
 
-	// The first lane starts its close on a socket that refuses every send.
 	sync.lock(&site.pool._mutex)
 	failing := h3_keeper_lane(site, ports[0])
 	testing.expect(t, failing != nil, "the first lane is open")
@@ -704,14 +634,11 @@ h3_pool_keeper_serves_past_a_failing_lane :: proc(t: ^testing.T) {
 		testing.expect(t, null >= 0, "/dev/null opened")
 		testing.expect(t, posix.dup2(null, posix.FD(failing.socket)) >= 0, "the lane's socket is replaced")
 		posix.close(null)
-		// A datagram the socket held back, which every flush now fails to
-		// send.
 		failing.pending_output.n = 1
 		failing.pending_output.peer = failing.peer
 		failing.shutdown.close_started = true
 	}
 	probes := probed.transport.model.pto_count
-	// The next pass serves the lanes at once.
 	site.pool._keeper._at = rt.clock_tick()
 	sync.unlock(&site.pool._mutex)
 	_ = wake(&site.r, &site.pool._keeper._task)
@@ -728,8 +655,6 @@ h3_pool_keeper_serves_past_a_failing_lane :: proc(t: ^testing.T) {
 	testing.expect(t, failed, "the lane that cannot send ended")
 	testing.expect(t, probed_since, "the lane after it was served: its probe timeout fired")
 
-	// A probe timer backs off from tens of milliseconds: a second holds a
-	// few dozen passes at most, where a spinning keeper made thousands.
 	sync.lock(&site.pool._mutex)
 	passes := site.pool._keeper._passes
 	sync.unlock(&site.pool._mutex)
@@ -740,11 +665,6 @@ h3_pool_keeper_serves_past_a_failing_lane :: proc(t: ^testing.T) {
 	testing.expectf(t, ran < 200, "the keeper ran %d passes in a second", ran)
 }
 
-// An exchange that ends while its lane is still in its handshake closes the
-// lane: the handshake borrowed the exchange's roots (and certificates and
-// session cache), which the caller frees once it ended. Before, the keeper
-// drove the handshake on with them; under the address sanitizer that was a
-// use after free.
 @(test)
 h3_pool_closes_a_lane_whose_handshake_was_abandoned :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 2 * H3_KEEPER_GUARD)
@@ -762,7 +682,6 @@ h3_pool_closes_a_lane_whose_handshake_was_abandoned :: proc(t: ^testing.T) {
 	h3_keeper_site_start(t, site)
 	defer h3_keeper_site_stop(t, site)
 
-	// The roots live on the heap, as a caller's that frees them would.
 	roots := new(Cert_Pool)
 	added, roots_error := cert_pool_parse(roots, #load("../tests/testdata/credentials/rsa2048-valid.pem"))
 	testing.expect(t, added && roots_error == nil, "the trust roots loaded")
@@ -775,7 +694,6 @@ h3_pool_closes_a_lane_whose_handshake_was_abandoned :: proc(t: ^testing.T) {
 		on_done = proc(data: rawptr) {sync.post(&(cast(^H3_Abandon_Run)data).done)},
 	}
 	testing.expect(t, spawn(&site.r, &run.task) == nil)
-	// The handshake waits on the silent server.
 	time.sleep(200 * time.Millisecond)
 	sync.atomic_store(&run.stop, true)
 	_ = wake(&site.r, &run.task)
@@ -791,7 +709,6 @@ h3_pool_closes_a_lane_whose_handshake_was_abandoned :: proc(t: ^testing.T) {
 	sync.unlock(&site.pool._mutex)
 	cert_pool_destroy(roots)
 	free(roots)
-	// The keeper runs its passes with the roots gone.
 	time.sleep(300 * time.Millisecond)
 }
 
@@ -835,10 +752,6 @@ h3_abandon_resume :: proc(data: rawptr) -> Resume_Result {
 	return h3_exchange_resume(&run.x)
 }
 
-// A lane given back while the keeper's runtime stops (it refuses the wake)
-// gets a keeper on the runtime that gave it back, started at once in the
-// pool's other keeper record. Before, the refused wake was dropped and the
-// lane's timers went unserved until its next exchange.
 @(test)
 h3_pool_keeper_moves_off_a_stopping_runtime :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 2 * H3_KEEPER_GUARD)
@@ -866,9 +779,6 @@ h3_pool_keeper_moves_off_a_stopping_runtime :: proc(t: ^testing.T) {
 
 	sync.lock(&site.pool._mutex)
 	testing.expect(t, site.pool._keeper != nil && site.pool._keeper._live && site.pool._keeper._runtime == &other, "the keeper runs on the exchange's runtime")
-	// The keeper's runtime stops while the pool's lock holds its on_cancel
-	// back; a lane given back meanwhile on the site's runtime finds the
-	// wake refused.
 	shutdown(&other)
 	h3_keeper_arm(site.pool, &site.r)
 	sync.unlock(&site.pool._mutex)
@@ -881,13 +791,6 @@ h3_pool_keeper_moves_off_a_stopping_runtime :: proc(t: ^testing.T) {
 	testing.expect(t, destroy(&other) == nil)
 }
 
-// Exchanges on one lane with idle gaps between them: the keeper reads what
-// the idle lane receives when it arrives, so its RTT estimate stays near the
-// path's. Before it watched the lane's socket, the server's acknowledgment of
-// the lane's last packets waited in the socket until the lane's next timer
-// (about a probe timeout, 25 ms and more on loopback), and every gap added a
-// sample that late: the smoothed RTT grew from under a millisecond to ten
-// within four exchanges.
 @(test)
 h3_pool_keeper_keeps_an_idle_lane_s_rtt :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 2 * H3_KEEPER_GUARD)
@@ -928,7 +831,6 @@ h3_pool_keeper_keeps_an_idle_lane_s_rtt :: proc(t: ^testing.T) {
 		if !testing.expectf(t, finished && run.status == 200, "round %d: %v %d", round, run.error, run.status) {
 			break
 		}
-		// The idle gap: long past the lane's acknowledgment and probe timers.
 		time.sleep(300 * time.Millisecond)
 		sync.lock(&pool._mutex)
 		for slot in pool._pool.slots {
@@ -941,9 +843,6 @@ h3_pool_keeper_keeps_an_idle_lane_s_rtt :: proc(t: ^testing.T) {
 		sync.unlock(&pool._mutex)
 	}
 	log.infof("min RTT %d us; after each gap, smoothed %v us, latest %v us", least, smoothed, latest)
-	// Every sample here is the path's (well under a millisecond on loopback)
-	// plus how late the client and the server's threads ran; the late reads
-	// added a probe timeout, 25 ms or more, to one sample a gap.
 	for round in 0 ..< rounds {
 		testing.expectf(t, latest[round] < least + H3_KEEPER_LATE, "round %d: an RTT sample of %d us against a least of %d us", round, latest[round], least)
 	}
@@ -956,12 +855,6 @@ h3_pool_keeper_keeps_an_idle_lane_s_rtt :: proc(t: ^testing.T) {
 	testing.expect(t, destroy(&r) == nil)
 }
 
-// The keeper's watch follows the lane, not the slot: when a new lane takes
-// a slot (here its number changes, as pool_admit numbers the lane it opens
-// there), the keeper drops the old watch and watches the new lane. A client's
-// address and its socket's descriptor are reused across lanes, so before,
-// when the watch was known by them, the keeper kept the old lane's socket and
-// never watched the new one.
 @(test)
 h3_pool_keeper_watches_the_lane_that_took_its_slot :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 2 * H3_KEEPER_GUARD)
@@ -981,7 +874,6 @@ h3_pool_keeper_watches_the_lane_that_took_its_slot :: proc(t: ^testing.T) {
 		return
 	}
 
-	// The slot now holds what the keeper must take for another lane.
 	sync.lock(&site.pool._mutex)
 	site.pool._pool.lanes += 1
 	site.pool._pool.slots[0].lane = site.pool._pool.lanes
@@ -990,7 +882,6 @@ h3_pool_keeper_watches_the_lane_that_took_its_slot :: proc(t: ^testing.T) {
 	testing.expect(t, h3_keeper_watched(site, port), "the keeper watches the lane now in the slot")
 }
 
-// Whether the keeper watches the open lane to port, within the hang guard.
 h3_keeper_watched :: proc(site: ^H3_Keeper_Site, port: int) -> bool {
 	start := time.tick_now()
 	for time.tick_since(start) < H3_KEEPER_GUARD {
@@ -1014,11 +905,6 @@ h3_keeper_watched :: proc(site: ^H3_Keeper_Site, port: int) -> bool {
 	return false
 }
 
-// An exchange that takes a lane the keeper watches never runs out of io
-// slots for its own watch: the keeper drops its watch as the lane is taken.
-// The runtime has one io slot, as the docs size it for one lane. Before, the
-// keeper held its watch until its next pass, and the exchange failed with
-// .Capacity.
 @(test)
 h3_pool_exchange_takes_a_watched_lane_with_one_io_slot :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 2 * H3_KEEPER_GUARD)
@@ -1053,9 +939,6 @@ h3_pool_exchange_takes_a_watched_lane_with_one_io_slot :: proc(t: ^testing.T) {
 	}
 }
 
-// When an exchange ends, its lane gives the exchange's session cache back:
-// a ticket the server sends later goes to the pool's own cache, never to one
-// the caller may have freed.
 @(test)
 h3_pool_lane_returns_the_session_cache :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 2 * H3_KEEPER_GUARD)
@@ -1097,9 +980,6 @@ h3_pool_lane_returns_the_session_cache :: proc(t: ^testing.T) {
 	tls_api.session_cache_clear(cache)
 }
 
-// A tunnel closed while its lane is still in its handshake closes the lane
-// at once, as an exchange does: the handshake borrowed the tunnel's roots.
-// Before, the lane closed only at the keeper's next pass.
 @(test)
 h3_pool_closes_a_lane_whose_tunnel_was_abandoned :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 2 * H3_KEEPER_GUARD)
@@ -1114,7 +994,6 @@ h3_pool_closes_a_lane_whose_tunnel_was_abandoned :: proc(t: ^testing.T) {
 
 	site := new(H3_Keeper_Site)
 	defer free(site)
-	// One worker: the keeper cannot run between the close and the check.
 	h3_keeper_site_start(t, site, {}, 1)
 	defer h3_keeper_site_stop(t, site)
 	run := new(H3_Tunnel_Abandon_Run)
@@ -1173,7 +1052,6 @@ h3_tunnel_abandon_resume :: proc(data: rawptr) -> Resume_Result {
 	}
 	sync.unlock(&run.pool._mutex)
 	h3_tunnel_destroy(&run.tunnel)
-	// Checked right after the close, before the keeper could run.
 	sync.lock(&run.pool._mutex)
 	run.closed_lanes = true
 	for slot in run.pool._pool.slots {
@@ -1186,9 +1064,6 @@ h3_tunnel_abandon_resume :: proc(data: rawptr) -> Resume_Result {
 	return .Done
 }
 
-// A keeper that finds the pool's lock held sleeps, backing off, instead of
-// returning to its worker at once: a lock held for 200 ms costs a few dozen
-// of its runs, not one per scheduling round.
 @(test)
 h3_pool_keeper_sleeps_while_the_lock_is_held :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 2 * H3_KEEPER_GUARD)
@@ -1215,14 +1090,10 @@ h3_pool_keeper_sleeps_while_the_lock_is_held :: proc(t: ^testing.T) {
 	time.sleep(200 * time.Millisecond)
 	runs := sync.atomic_load(&k._contended) - before
 	sync.unlock(&site.pool._mutex)
-	// 50 µs doubling to 5 ms: about 47 runs over 200 ms.
 	testing.expect(t, runs > 0, "the keeper found the lock held")
 	testing.expectf(t, runs < 100, "the keeper ran %d times while the lock was held", runs)
 }
 
-// A lane a timer pass ends gives its watch back in that pass: its duplicate
-// socket, port and io slot go at once, not at the keeper's next pass, which
-// another idle lane's timer may put a second away.
 @(test)
 h3_pool_keeper_drops_the_watch_of_a_lane_its_pass_ended :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 2 * H3_KEEPER_GUARD)
@@ -1251,12 +1122,8 @@ h3_pool_keeper_drops_the_watch_of_a_lane_its_pass_ended :: proc(t: ^testing.T) {
 	if !h3_keeper_watched(site, ports[0]) || !h3_keeper_watched(site, ports[1]) {
 		return
 	}
-	// The lanes' acknowledgment timers settle: the second lane's next timer
-	// is its idle check, up to a second away.
 	time.sleep(300 * time.Millisecond)
 
-	// The first lane starts its close on a socket that refuses every send,
-	// and the next pass runs on the keeper's timer, with no input.
 	sync.lock(&site.pool._mutex)
 	failing := h3_keeper_lane(site, ports[0])
 	if failing != nil {

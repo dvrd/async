@@ -1,11 +1,5 @@
 package http3
 
-// A server that takes only P-256 or only P-384 answers the client's X25519
-// share with a HelloRetryRequest (RFC 8446 section 4.1.4). The client sends a
-// second ClientHello with a share of that group on the Initial CRYPTO stream
-// (RFC 9001 section 4.1), derives its keys over the retry transcript, and the
-// request completes.
-
 import "core:crypto/ecdh"
 import "core:net"
 import "core:sync"
@@ -17,8 +11,6 @@ import "shared:async/tls"
 Retry_Run :: struct {
 	live:    ^Live,
 	stop:    bool,
-	// The server sent a HelloRetryRequest: read while its TLS state lasts,
-	// which is freed once the connection is established.
 	retried: bool,
 }
 
@@ -64,7 +56,6 @@ h3_client_answers_a_hello_retry_request :: proc(t: ^testing.T) {
 			return
 		}
 		defer live_close(s)
-		// The server's key exchange takes this curve alone.
 		preferences := [1]ecdh.Curve{curve}
 		s.owner._config.curve_preferences = preferences[:]
 

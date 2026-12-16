@@ -8,15 +8,10 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 
-// How many TCP closes the linger loop runs, and how many at once.
 LINGER_LOOP_CLOSES :: 2000
 LINGER_LOOP_BATCH :: 8
-// What the peer sends before the close, which the closer reads first.
 LINGER_LOOP_INPUT :: 8 * 1024
 
-// One TCP close whose peer ends as soon as the linger's read is armed: from
-// the closing task itself (the end arrives while the task runs) or from a
-// thread woken then (it arrives while the task waits, or while it returns).
 Linger_Loop_Closer :: struct {
 	task:       Task,
 	r:          ^Runtime,
@@ -96,8 +91,6 @@ linger_loop_resume :: proc(data: rawptr) -> Resume_Result {
 			c.started = time.tick_now()
 			c.step = .Close
 		case .Close:
-			// A deadline far past the linger's own second: only the
-			// linger's bound can end it short of the peer's end.
 			error := stream_close(&c.stream, deadline_after(c.r, 30 * time.Second))
 			if error == .Pending {
 				if !c.posted {
@@ -121,11 +114,6 @@ linger_loop_resume :: proc(data: rawptr) -> Resume_Result {
 	}
 }
 
-// A TCP close whose peer ends at once ends its linger on that end, every
-// time: LINGER_LOOP_CLOSES closes, LINGER_LOOP_BATCH at once on four
-// workers, the peer's end arriving while the closing task runs or while it
-// waits. A missed readiness edge leaves the linger to its one-second bound,
-// which records .Deadline.
 @(test)
 stream_close_linger_ends_on_the_peer_end_in_a_loop :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 5 * time.Minute)
@@ -198,8 +186,6 @@ stream_close_linger_ends_on_the_peer_end_in_a_loop :: proc(t: ^testing.T) {
 			worst = max(worst, c.took)
 		}
 
-		// A finished task retires after its on_done: the next batch
-		// registers once every slot is free again.
 		testing.expect_value(t, wait_idle(r), nil)
 	}
 
@@ -211,18 +197,12 @@ stream_close_linger_ends_on_the_peer_end_in_a_loop :: proc(t: ^testing.T) {
 	testing.expect_value(t, destroy(r), nil)
 }
 
-// A completion a write's flush saw (s._yield, set by stream_tls_flush) is
-// progress the caller can use now: stream_wait_progress reports it as such, so
-// a caller that steps on after progress does not yield a resume for it. A
-// yield the Stream requested (s._yield_requested: a dial's next step, a budget
-// it cannot change yet) is not: the caller yields once.
 Flush_Seen_Probe :: struct {
 	task:       Task,
 	socket:     Socket,
 	stream:     Stream,
 	error:      Error,
 	progressed: bool,
-	// What a yield the Stream requested (s._yield_requested) reports.
 	requested_error:      Error,
 	requested_progressed: bool,
 	finished:   sync.Sema,

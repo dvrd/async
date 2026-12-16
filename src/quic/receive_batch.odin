@@ -4,12 +4,8 @@ import "core:net"
 @(require) import "core:sys/linux"
 @(require) import "core:sys/posix"
 
-// Datagrams a listener takes from its socket in one system call (on Linux,
-// recvmmsg) and hands out one at a time (listener_socket_receive).
 RECEIVE_BATCH :: 16
 
-// One received datagram: n bytes of bytes, or the error that came with them
-// (.Excess_Truncated for a datagram larger than bytes).
 Received_Datagram :: struct {
 	bytes:    []u8,
 	n:        int,
@@ -32,7 +28,6 @@ receive_batch_init :: proc(b: ^Receive_Batch) {
 	b.count, b.next = 0, 0
 }
 
-// The next datagram of the batch, copied into buf.
 receive_batch_take :: proc(
 	b: ^Receive_Batch,
 	buf: []u8,
@@ -45,7 +40,6 @@ receive_batch_take :: proc(
 	return n, slot.from, slot.metadata, slot.error
 }
 
-// Fills one datagram of a batch, for a receive hook that reads one at a time.
 receive_batch_put :: proc(
 	slot: ^Received_Datagram,
 	n: int,
@@ -56,9 +50,6 @@ receive_batch_put :: proc(
 	slot.n, slot.from, slot.metadata, slot.error = n, from, metadata, error
 }
 
-// Up to len(batch) datagrams from socket, at least one unless it fails. On
-// Linux one recvmmsg that waits for the first datagram only; elsewhere one
-// datagram.
 socket_receive_many :: proc(
 	socket: net.UDP_Socket,
 	batch: []Received_Datagram,
@@ -100,9 +91,6 @@ when ODIN_OS == .Linux {
 			}
 		}
 
-		// The fork's linux.recvmmsg leaves out the timeout argument, so the
-		// kernel would read a stray register as a pointer: the system call is
-		// made here with no timeout.
 		flags := linux.Socket_Msg{ .WAITFORONE }
 		result := linux.syscall(
 			linux.SYS_recvmmsg,
@@ -160,8 +148,6 @@ when ODIN_OS == .Linux {
 		return {}
 	}
 
-	// The ECN codepoint of a datagram's control messages: IP_TOS (one byte)
-	// for IPv4, IPV6_TCLASS (an int) for IPv6, each with a 16-byte header.
 	receive_ecn_parse :: proc(control: []u8, truncated: bool) -> net.UDP_Metadata {
 		HEAD :: 16
 		result := net.UDP_Metadata {
@@ -207,11 +193,6 @@ when ODIN_OS == .Linux {
 	}
 }
 
-// The receive buffer the system gives socket, as the request size the
-// kernel's accounting corresponds to: Linux doubles a request for its
-// bookkeeping (socket(7)) and reports the doubled value, so it is halved;
-// other systems report what they grant. Linux reports net.core.rmem_default
-// itself for a socket that asked for nothing, so there it is half that.
 socket_receive_buffer :: proc(socket: net.UDP_Socket) -> (octets: int, ok: bool) {
 	value: i32
 

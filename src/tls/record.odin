@@ -9,8 +9,6 @@ import "core:crypto/hmac"
 import transport "core:net"
 import "core:time"
 
-// The engine keeps its deadlines on the wall clock; a connection takes a
-// monotonic tick. Each is the other, the same time from now.
 deadline_time :: proc(tick: time.Tick) -> time.Time {
 	if tick == {} {
 		return {}
@@ -25,15 +23,13 @@ deadline_tick :: proc(deadline: time.Time) -> time.Tick {
 	}
 
 	tick := time.tick_add(time.tick_now(), time.diff(time.now(), deadline))
-	// The zero tick means no deadline; a real one never maps onto it.
+
 	if tick == {} {
 		return time.Tick{ _nsec = 1 }
 	}
 
 	return tick
 }
-
-// Record headers and plaintext validation
 
 RECORD_HEADER_SIZE :: TLS_RECORD_HEADER_SIZE
 
@@ -83,11 +79,6 @@ record_header_decode :: proc(data: [5]u8) -> (header: Record_Header, error: Erro
 	return header, nil
 }
 
-// Whether the five bytes read where the first record header was due open a
-// plaintext HTTP request rather than a record: a method of RFC 9110 section
-// 9 (and PATCH) followed by a space, or, for a method longer than four
-// letters, its first five letters. No record starts this way: a content type
-// is below 0x40.
 record_header_looks_like_http :: proc(data: [5]u8) -> bool {
 	bytes := data
 	methods := [?]string{
@@ -147,25 +138,11 @@ record_header_validate_plaintext :: proc(header: Record_Header) -> Error {
 	return nil
 }
 
-// Plaintext record I/O
-
-// Reads one unprotected TLS record.
-//
-// dst must hold MAX_PLAINTEXT_SIZE bytes.
-// The returned body borrows dst.
-//
-// Destination_Undersized consumes no bytes and can be retried.
-// Every other error requires abandoning this connection;
-// this reader does not retain state for resuming failed reads.
-//
-// received counts the bytes of the record taken from the transport, header
-// included, whether or not the read completed.
 record_read_plaintext :: proc {
 	record_read_plaintext_tcp,
 	record_read_plaintext_conn,
 }
 
-// Compatibility entry point; the socket remains owned by the caller.
 record_read_plaintext_tcp :: proc(
 	socket: transport.TCP_Socket,
 	dst: []u8,
@@ -228,15 +205,8 @@ record_read_plaintext_conn :: proc(
 	return header, body_buffer, header_received + body_received, nil
 }
 
-// Authenticated record encryption
-
 GCM_TAG_SIZE :: AEAD_TAG_SIZE
 MAX_INNER_PLAINTEXT_SIZE :: MAX_PLAINTEXT_SIZE + 1
-// One direction under one set of traffic keys: upstream's Aead_State (AEAD
-// context, IV, sequence and key generation) plus a fail-closed latch. Do not
-// copy initialized state or share it between reading and writing: each
-// direction has its own nonce sequence. Reinitialization is only safe when
-// installing fresh traffic keys.
 Record_Protection :: struct {
 	using state: Aead_State,
 	initialized: bool,
@@ -249,8 +219,6 @@ record_protection_init :: proc {
 	record_protection_install,
 }
 
-// Derives the key and IV of one traffic secret of suite with upstream's
-// update_connection_aead and installs them at sequence zero.
 record_protection_init_secret :: proc(
 	state: ^Record_Protection,
 	suite: Cipher_Suite,
@@ -268,7 +236,6 @@ record_protection_init_secret :: proc(
 	record_protection_install(state, &scratch.client_aead)
 }
 
-// AES-128-GCM with an explicit key and IV, for peers that hold raw keys.
 record_protection_init_key :: proc(state: ^Record_Protection, key: [16]u8, iv: [12]u8) {
 	if state == nil {
 		return
@@ -283,9 +250,6 @@ record_protection_init_key :: proc(state: ^Record_Protection, key: [16]u8, iv: [
 	state.initialized = true
 }
 
-// Takes over an AEAD state the schedule just derived. The source keeps its
-// generation counter and loses its key, so one direction's keys live in
-// exactly one place.
 record_protection_install :: proc(state: ^Record_Protection, derived: ^Aead_State) {
 	if state == nil || derived == nil {
 		return
@@ -306,22 +270,16 @@ record_protection_clear :: proc(state: ^Record_Protection) {
 	}
 }
 
-// Records one direction may protect under one key before it must be rekeyed.
 record_protection_limit :: proc(state: ^Record_Protection) -> u64 {
 	return AEAD_REKEY_SEQ[aead.algorithm(&state.ctx)]
 }
 
-// Records a peer may send under one key before this endpoint stops
-// accepting them. The rekey bound binds the sender; the receiver fails
-// only at the abort bound (RFC 8446 section 5.5). Zero means no bound.
 record_receive_limit :: proc(state: ^Record_Protection) -> u64 {
 	limit := AEAD_ABORT_SEQ[aead.algorithm(&state.ctx)]
 
 	return limit if limit != 0 else AEAD_REKEY_SEQ[aead.algorithm(&state.ctx)]
 }
 
-// Whether a direction may take another key. RFC 8446, section 4.7.3 stops
-// AES-128-GCM after 2^48 of them; the other suites have no such bound.
 record_protection_can_rekey :: proc(state: ^Record_Protection) -> bool {
 	if aead.algorithm(&state.ctx) == .AES_GCM_128 {
 		return state.gen + 1 != 1 << 48
@@ -330,9 +288,6 @@ record_protection_can_rekey :: proc(state: ^Record_Protection) -> bool {
 	return true
 }
 
-// Produces a complete TLSCiphertext record without optional zero padding.
-// dst and body must not overlap. Invalid local arguments consume no nonce and
-// can be corrected and retried. The caller must send the returned record once.
 engine_record_seal :: proc(
 	state: ^Record_Protection,
 	dst: []u8,
@@ -347,9 +302,6 @@ engine_record_seal :: proc(
 	return engine_record_seal_parts(state, dst, content_type, parts[:], 0, len(body))
 }
 
-// engine_record_seal of a body gathered from parts: the size octets of their
-// concatenation from offset, copied into the record as it is sealed, so the
-// caller needs no buffer of its own for the body. No part may overlap dst.
 engine_record_seal_parts :: proc(
 	state: ^Record_Protection,
 	dst: []u8,
@@ -422,11 +374,6 @@ engine_record_seal_parts :: proc(
 	return wire_size, nil
 }
 
-// Authenticates and opens one complete TLSCiphertext record. dst needs room
-// for the inner plaintext (ciphertext length minus the 16-byte AEAD tag), which
-// includes content type and padding. Returned content borrows dst. dst and
-// wire must not overlap. Destination/alias errors are retryable without nonce
-// consumption; malformed records and authentication failures poison the state.
 engine_record_open :: proc(
 	state: ^Record_Protection,
 	dst: []u8,
@@ -439,11 +386,6 @@ engine_record_open :: proc(
 	return record_open_any(state, dst, wire, false)
 }
 
-// engine_record_open for a record that may have been sealed under another key:
-// a client's 0-RTT record that the server skips (RFC 8446 section 4.2.10). An
-// authentication failure returns .Authentication_Failed with dst wiped and
-// leaves the state as it was, key and sequence number included. Every other
-// error poisons the state as engine_record_open does.
 record_trial_open :: proc(
 	state: ^Record_Protection,
 	dst: []u8,
@@ -495,8 +437,6 @@ record_open_any :: proc(
 		wire[RECORD_HEADER_SIZE + inner_size:],
 	)
 	if !valid {
-		// core:crypto/aead also clears this slice on failure. Keep the TLS
-		// boundary explicit so no unauthenticated plaintext can escape.
 		crypto.zero_explicit(raw_data(inner), len(inner))
 		if trial {
 			return {}, nil, .Tag_Mismatch
@@ -541,10 +481,6 @@ record_open_inner_size :: proc(
 		return 0, protection_fail(state, .Unexpected_Outer_Content_Type)
 	}
 
-	// legacy_record_version (wire[1:3]) is not checked: RFC 8446 section 5.1
-	// says it MUST be ignored for all purposes. It is still authenticated as
-	// part of the additional data.
-
 	encrypted_size := cast(int)wire[3] << 8 | cast(int)wire[4]
 
 	if encrypted_size > MAX_CIPHERTEXT_SIZE {
@@ -560,7 +496,7 @@ record_open_inner_size :: proc(
 	}
 
 	inner_size := encrypted_size - GCM_TAG_SIZE
-	// Padding counts toward this limit too (RFC 8446 section 5.4).
+
 	if inner_size > MAX_INNER_PLAINTEXT_SIZE {
 		return 0, protection_fail(state, .Inner_Plaintext_Oversized)
 	}
@@ -636,8 +572,6 @@ protection_fail :: proc(
 	return err
 }
 
-// Asynchronous record operations
-
 async_receive_start :: proc(conn: ^Async_Conn, deadline: time.Time) {
 	if conn.rx.pending do return
 	if conn.rx_expected == 0 do conn.rx_expected = RECORD_HEADER_SIZE
@@ -672,8 +606,6 @@ async_receive_done :: proc(op: ^transport.Async_Operation) {
 	async_queue(conn)
 }
 
-// Returns a complete record without reading ahead into the next one. Partial
-// record bytes survive read cancellation/timeouts, permitting a later retry.
 async_receive_record :: proc(conn: ^Async_Conn, deadline: time.Time) -> (Record_Header, bool) {
 	if conn.rx.pending do return {}, false
 	if conn.rx_expected == 0 do conn.rx_expected = RECORD_HEADER_SIZE
@@ -695,7 +627,7 @@ async_receive_record :: proc(conn: ^Async_Conn, deadline: time.Time) -> (Record_
 		header_bytes: [RECORD_HEADER_SIZE]u8
 		copy(header_bytes[:], conn.rx_wire[:RECORD_HEADER_SIZE])
 		header, _ := record_header_decode(header_bytes)
-		// Full-record bytes win transient timeout/cancellation errors.
+
 		if conn.rx_error == transport.Connection_Error.Cancelled ||
 		   conn.rx_error == transport.TCP_Recv_Error.Timeout {
 			conn.rx_error = nil
@@ -780,10 +712,7 @@ async_send_process :: proc(conn: ^Async_Conn) {
 	if conn.tx.result.count != conn.tx_size || error != nil {
 		if error == nil do error = transport.TCP_Send_Error.Unknown
 		if kind == .Notify do conn.close_error = error
-		// How much of the record went out stays in conn.tx.result.count.
 		details: Error = error
-		// A torn application record corrupts only the send direction. Every
-		// other record (handshake, KeyUpdate, alert, close_notify) ends both.
 		if kind == .Data && conn.protocol.phase == .Established {
 			async_write_terminal(conn, error, details)
 		} else {
@@ -795,7 +724,6 @@ async_send_process :: proc(conn: ^Async_Conn) {
 
 	switch kind {
 	case .Client_Auth:
-		// The next handshake drive emits the remaining auth records or Finished.
 	case .Hello, .Retry:
 		conn.protocol.phase = .Awaiting_Server_Hello
 	case .Finished:
@@ -816,22 +744,10 @@ async_send_process :: proc(conn: ^Async_Conn) {
 	case .Notify:
 		conn.notify_sent = true
 	case .Alert:
-		// The handshake has failed; shutdown continues from the pump.
 	case .None:
 	}
 }
 
-// The handshake and connection key schedule is upstream's (internal.odin):
-// Handshake_Keys carries the early, handshake and master secret, and
-// Connection_Secrets the traffic secrets and AEAD state of the negotiated
-// suite. This file adds what that schedule does not name: a PSK early secret,
-// the secrets derived from a transcript digest (binder, early traffic,
-// resumption), and the SHA-256 by-value forms the QUIC hooks and the pure
-// codecs expose.
-
-// TLS 1.3 HKDF-Expand-Label (RFC 8446 section 7.1) for the hash of the suite.
-// Performs all validation before writing dst. Labels exclude the "tls13 "
-// prefix and must be nonempty; output is bounded by the hash's HKDF limit.
 engine_hkdf_expand_label :: proc(
 	secret: []u8,
 	label: string,
@@ -874,8 +790,6 @@ engine_hkdf_expand_label :: proc(
 	return nil
 }
 
-// Every internal call uses secrets sized by their hash and known TLS labels,
-// so label validation cannot fail unless this code is changed.
 schedule_expand :: proc(
 	algorithm: hash.Algorithm,
 	secret: []u8,
@@ -887,13 +801,10 @@ schedule_expand :: proc(
 	assert(err == nil, "invalid internal TLS HKDF parameters")
 }
 
-// The current stage secret of keys: early, handshake or master.
 schedule_secret :: proc(keys: ^Handshake_Keys) -> []u8 {
 	return handshake_keys_secret(keys)
 }
 
-// Early secret of the schedule. An empty psk is the full handshake's zero
-// IKM (upstream's init_handshake_keys); a resumption PSK replaces that IKM.
 schedule_init :: proc(keys: ^Handshake_Keys, algorithm: hash.Algorithm, psk: []u8 = nil) {
 	init_handshake_keys(keys, algorithm)
 	if len(psk) == 0 {
@@ -904,7 +815,6 @@ schedule_init :: proc(keys: ^Handshake_Keys, algorithm: hash.Algorithm, psk: []u
 	hkdf.extract(algorithm, zeroes[:hash.DIGEST_SIZES[algorithm]], psk, schedule_secret(keys))
 }
 
-// Derive-Secret(stage secret, label, transcript) for a transcript digest.
 schedule_derive_secret :: proc(
 	keys: ^Handshake_Keys,
 	label: string,
@@ -914,8 +824,6 @@ schedule_derive_secret :: proc(
 	schedule_expand(keys.hash, schedule_secret(keys), label, transcript_digest, dst)
 }
 
-// The Finished MAC over a transcript digest (RFC 8446 section 4.4.4), also the
-// PSK binder when base_key is the binder key. dst holds one digest.
 schedule_finished_mac :: proc(algorithm: hash.Algorithm, base_key, transcript_digest, dst: []u8) {
 	finished_key_storage: [hash.MAX_DIGEST_SIZE]u8
 	defer crypto.zero_explicit(&finished_key_storage, size_of(finished_key_storage))
@@ -925,9 +833,6 @@ schedule_finished_mac :: proc(algorithm: hash.Algorithm, base_key, transcript_di
 	hmac.sum(algorithm, dst, transcript_digest, finished_key)
 }
 
-// Loads one traffic secret of suite into the role's slot of scratch secrets,
-// so upstream's per-direction derivations can run on a secret that was
-// exported, stored or received as an event.
 schedule_load_secret :: proc(
 	secrets: ^Connection_Secrets,
 	suite: Cipher_Suite,
@@ -954,12 +859,6 @@ schedule_message_valid :: proc(wire: []u8, message_type: Handshake_Type) -> bool
 	return body_size == len(wire) - 4
 }
 
-// SHA-256 by-value forms
-//
-// TLS_AES_128_GCM_SHA256 only: the secrets QUIC consumes and the pure codecs
-// the tests and harnesses drive. They hold no schedule logic of their own
-// beyond naming the labels for a transcript digest.
-
 Handshake_Secrets :: struct {
 	handshake_secret:      [32]u8,
 	client_traffic_secret: [32]u8,
@@ -970,14 +869,6 @@ Handshake_Secrets :: struct {
 	server_iv:             [12]u8,
 }
 
-// AES-128-GCM/SHA-256 handshake schedule (RFC 8446 sections 7.1, 7.3).
-// psk is empty for a full handshake (zero IKM). A 32-byte resumption PSK
-// selects psk_dhe_ke. This does not derive early traffic keys or a replay window.
-// Hashes exact ClientHello || ServerHello handshake messages, including their
-// four-byte headers and excluding record headers. Message semantics must have
-// been checked by the handshake layer; this procedure checks framing only.
-// The returned secrets remain unauthenticated until CertificateVerify and
-// Finished verification complete. The caller owns and must clear the result.
 handshake_secrets_derive :: proc(
 	shared_secret: [32]u8,
 	client_hello: []u8,
@@ -1004,9 +895,6 @@ handshake_secrets_derive :: proc(
 	return handshake_secrets_derive_from_hash(shared_secret, transcript_snapshot(&t), psk)
 }
 
-// The caller has validated message framing/order. Hash CH through SH inclusive,
-// with the synthetic message_hash prefix when retry was accepted. Returned
-// client/server directions are protocol roles, independent of the local role.
 handshake_secrets_derive_from_hash :: proc(
 	shared_secret: [32]u8,
 	transcript_hash: [32]u8,
@@ -1038,8 +926,6 @@ handshake_secrets_derive_from_hash :: proc(
 	return secrets, nil
 }
 
-// Finished verification and application key derivation
-
 FINISHED_MESSAGE_SIZE :: 4 + 32
 MAX_FINISHED_MESSAGE_SIZE :: 4 + MAX_TRANSCRIPT_HASH_SIZE
 
@@ -1053,8 +939,6 @@ Application_Secrets :: struct {
 	server_iv:             [12]u8,
 }
 
-// RFC 8446 section 4.4.4. transcript_hash excludes the Finished being
-// generated/verified, but includes all preceding handshake message headers.
 finished_verify_data :: proc(
 	traffic_secret: [32]u8,
 	transcript_hash: [32]u8,
@@ -1067,8 +951,6 @@ finished_verify_data :: proc(
 	return
 }
 
-// Takes exactly one complete SHA-256 Finished handshake message. MAC bytes
-// are compared in constant time after checking the public framing fields.
 engine_finished_verify :: proc(
 	message: []u8,
 	traffic_secret: [32]u8,
@@ -1123,10 +1005,6 @@ finished_header_encode :: proc(dst: []u8, verify_data_size: int) {
 	dst[3] = u8(verify_data_size)
 }
 
-// RFC 8446 sections 7.1 and 7.3. The hash includes the server Finished but
-// excludes client Finished. Only install/use these keys after authenticating
-// the server and its Finished, and send client Finished under handshake keys.
-// The caller owns the returned secrets and must erase them when no longer used.
 application_secrets_derive :: proc(
 	handshake_secret: [32]u8,
 	server_finished_transcript_hash: [32]u8,
@@ -1136,7 +1014,6 @@ application_secrets_derive :: proc(
 	keys: Handshake_Keys
 	defer clear_handshake_keys(&keys)
 
-	// Stage the handshake secret, then let upstream take it to the master secret.
 	init_handshake_keys(&keys, .SHA256)
 	local := handshake_secret
 	defer crypto.zero_explicit(&local, size_of(local))
@@ -1154,8 +1031,6 @@ application_secrets_derive :: proc(
 	return secrets
 }
 
-// RFC 8446 section 7.2. Install the result only after sending/receiving the
-// KeyUpdate record using the old key, and reset that direction's sequence.
 traffic_secret_update :: proc(secret: [32]u8) -> (updated: [32]u8) {
 	scratch: Connection_Secrets
 	defer clear_connection_secrets(&scratch)
@@ -1178,15 +1053,10 @@ traffic_key_iv :: proc(secret: [32]u8) -> (key: [16]u8, iv: [12]u8) {
 	return key, iv
 }
 
-// Transcript hash of the negotiated cipher suite. Feed exact handshake bytes
-// (including headers), once and in order. Framing, message order and HRR
-// eligibility belong to the caller. Retains only hash state and its partial
-// block; no input borrows, complete transcript buffer or allocations.
 CLIENT_CERTIFICATE_VERIFY_CONTEXT :: "TLS 1.3, client CertificateVerify"
 
 Handshake_Transcript :: hash.Context
 
-// The largest transcript hash and traffic secret of a TLS 1.3 suite (SHA-384).
 MAX_TRANSCRIPT_HASH_SIZE :: 48
 MAX_MESSAGE_HASH_SIZE :: 4 + MAX_TRANSCRIPT_HASH_SIZE
 MAX_CERTIFICATE_VERIFY_INPUT_SIZE :: 64 +
@@ -1202,23 +1072,18 @@ transcript_update :: proc(t: ^Handshake_Transcript, bytes: []u8) {
 	hash.update(t, bytes)
 }
 
-// Digest of the bytes fed so far, without finalizing the live state. dst must
-// hold the digest of the transcript's algorithm; the result borrows dst.
 transcript_hash :: proc(t: ^Handshake_Transcript, dst: []u8) -> []u8 {
 	digest := dst[:hash.digest_size(t)]
 	hash.final(t, digest, true)
 	return digest
 }
 
-// SHA-256 transcripts only: the by-value digest of the fixed-size codecs.
 transcript_snapshot :: proc(t: ^Handshake_Transcript) -> (digest: [32]u8) {
 	assert(hash.algorithm(t) == .SHA256, "tls: transcript_snapshot requires a SHA-256 transcript")
 	hash.final(t, digest[:], true)
 	return
 }
 
-// RFC 8446 section 4.4.1: replace CH1 by message_hash(Hash(CH1)). Call only
-// after hashing the complete CH1 and before hashing the single accepted HRR.
 transcript_retry :: proc(t: ^Handshake_Transcript) {
 	algorithm := hash.algorithm(t)
 	digest_storage: [MAX_TRANSCRIPT_HASH_SIZE]u8
@@ -1231,7 +1096,6 @@ transcript_retry :: proc(t: ^Handshake_Transcript) {
 	transcript_update(t, message)
 }
 
-// Writes the synthetic message_hash handshake message for digest into dst.
 transcript_message_hash_encode :: proc(dst: []u8, digest: []u8) -> []u8 {
 	dst[0] = u8(Handshake_Type.Message_Hash)
 	dst[1] = 0
@@ -1247,7 +1111,6 @@ transcript_message_hash :: proc(digest: [32]u8) -> (message: [36]u8) {
 	return
 }
 
-// Hash of the empty string for algorithm; the result borrows dst.
 transcript_empty_hash_into :: proc(algorithm: hash.Algorithm, dst: []u8) -> []u8 {
 	return hash.hash_bytes_to_buffer(algorithm, nil, dst)
 }
@@ -1257,9 +1120,6 @@ transcript_empty_hash :: proc() -> (digest: [32]u8) {
 	return
 }
 
-// The bytes covered by a CertificateVerify signature (RFC 8446 section 4.4.3).
-// The role is the signer, independently of which side consumes this input.
-// The result borrows dst, which must hold MAX_CERTIFICATE_VERIFY_INPUT_SIZE.
 certificate_verify_content :: proc(dst: []u8, transcript_hash: []u8, server: bool) -> []u8 {
 	for i in 0 ..< 64 {
 		dst[i] = 0x20
@@ -1279,7 +1139,6 @@ certificate_verify_content :: proc(dst: []u8, transcript_hash: []u8, server: boo
 	return dst[:at]
 }
 
-// SHA-256 transcript form of certificate_verify_content.
 certificate_verify_input :: proc(
 	digest: [32]u8,
 	server: bool,

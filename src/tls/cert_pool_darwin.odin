@@ -5,21 +5,6 @@ import "core:bytes"
 import CF "core:sys/darwin/CoreFoundation"
 import Sec "core:sys/darwin/Security"
 
-// Copies the system anchors into the pool, with the trust settings of the
-// admin and user domains applied. SecTrustEvaluate is intentionally not used:
-// the TLS verifier keeps doing the certificate and hostname checks. A
-// certificate this parser cannot represent is skipped. An explicit ca_file
-// never reaches this path.
-//
-// The trust settings follow Go's crypto/x509 on darwin as it read them
-// itself (root_cgo_darwin.go, Go 1.12 to 1.17), as macOS evaluates them:
-// the built-in anchors are the system domain; a certificate of the admin or
-// user domain whose settings for SSL say TrustRoot (a self-signed
-// certificate) or TrustAsRoot (any other) is added, and one they Deny is
-// removed, from the anchors too. A certificate with user-domain settings
-// takes those alone, so a user TrustRoot overrides an admin Deny
-// (darwin_ssl_trust_result). See darwin_trust_settings_result for how one
-// certificate's settings combine.
 cert_pool_load_darwin :: proc(pool: ^Cert_Pool) -> Error {
 	if pool == nil || pool.count != 0 || pool.allocator.procedure != nil {
 		return .Invalid_State
@@ -49,7 +34,6 @@ cert_pool_load_darwin :: proc(pool: ^Cert_Pool) -> Error {
 		}
 	}
 
-	// No anchor at all: the pool stays empty, and the files are tried.
 	return {}
 }
 
@@ -112,26 +96,13 @@ cert_pool_load_anchor_certificates :: proc(pool: ^Cert_Pool, denied: [][]u8 = ni
 	return cert_pool_consume_certificates(pool, anchors, denied)
 }
 
-// One trust setting (a dictionary of a certificate's trust settings array),
-// reduced to what the decision reads.
 Darwin_Trust_Setting :: struct {
-	// kSecTrustSettingsPolicy names a policy other than SSL (or one whose
-	// properties cannot be read).
 	other_policy: bool,
-	// kSecTrustSettingsPolicyString is present: the setting is bound to a
-	// host name, not a root.
 	host_bound:   bool,
-	// kSecTrustSettingsResult, when present; TrustRoot is assumed otherwise.
 	has_result:   bool,
 	result:       Sec.SecTrustSettingsResult,
 }
 
-// What one certificate's trust settings say for SSL. An empty array means
-// "always trust this certificate" as a root. A setting for another policy or
-// bound to a host name does not apply; of the ones that do, the last one
-// counts, except that Deny stops the walk. None that applies is Unspecified.
-// (Apple's SecTrustSettingsCopyTrustSettings documentation; Go's
-// sslTrustSettingsResult.)
 darwin_trust_settings_result :: proc(
 	settings: []Darwin_Trust_Setting,
 ) -> Sec.SecTrustSettingsResult {
@@ -165,12 +136,6 @@ Darwin_Trust_Decision :: enum {
 	Deny,
 }
 
-// What a certificate of the admin or user domain does to the roots.
-// TrustRoot applies only to a self-signed certificate and TrustAsRoot only to
-// another one (Apple: "The former can only be applied to root (self-signed)
-// certificates; the latter can only be applied to non-root certificates");
-// a certificate whose names could not be compared is ignored for both.
-// Unspecified means trusted through a chain only, and adds nothing.
 darwin_trust_decision :: proc(
 	result: Sec.SecTrustSettingsResult,
 	self_signed: bool,
@@ -188,8 +153,6 @@ darwin_trust_decision :: proc(
 	return .Ignore
 }
 
-// DER copies of the certificates the admin and user trust settings add and
-// remove.
 Darwin_Trust_Lists :: struct {
 	trusted: [dynamic][]u8,
 	denied:  [dynamic][]u8,
@@ -252,7 +215,6 @@ darwin_trust_lists_push :: proc(
 	return nil
 }
 
-// Sorts the certificates that carry trust settings in domain into lists.
 darwin_trust_lists_collect :: proc(
 	lists: ^Darwin_Trust_Lists,
 	domain: Sec.SecTrustSettingsDomain,
@@ -304,9 +266,6 @@ darwin_trust_lists_collect :: proc(
 	return nil
 }
 
-// The SSL trust result of certificate: the user domain's settings when it
-// has any, else the admin domain's ("user trust settings overrule admin trust
-// settings"), else Unspecified.
 darwin_ssl_trust_result :: proc(certificate: Sec.SecCertificateRef) -> Sec.SecTrustSettingsResult {
 	settings: CF.ArrayRef
 	status := Sec.SecTrustSettingsCopyTrustSettings(certificate, .User, &settings)
@@ -345,8 +304,6 @@ darwin_ssl_trust_result :: proc(certificate: Sec.SecCertificateRef) -> Sec.SecTr
 	return darwin_trust_settings_result(parsed)
 }
 
-// Reads one trust settings dictionary. Something that is not one applies to
-// no policy.
 darwin_trust_setting_read :: proc(item: rawptr) -> (setting: Darwin_Trust_Setting) {
 	if item == nil || CF.GetTypeID(item) != CF.DictionaryGetTypeID() {
 		setting.other_policy = true
@@ -404,8 +361,6 @@ darwin_policy_is_ssl :: proc(policy: rawptr) -> bool {
 	return bool(CF.Equal(oid, cast(CF.TypeRef)Sec.kSecPolicyAppleSSL))
 }
 
-// Whether certificate's normalized subject equals its normalized issuer, and
-// whether the two could be read at all.
 darwin_certificate_self_signed :: proc(
 	certificate: Sec.SecCertificateRef,
 ) -> (self_signed, known: bool) {

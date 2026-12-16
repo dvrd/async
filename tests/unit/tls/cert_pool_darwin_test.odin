@@ -39,7 +39,6 @@ darwin_trust_lists_push_returns_copy_allocation_failure :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(lists.trusted), 0)
 }
 
-// cert_pool_load_darwin fills only a fresh pool.
 @(test)
 darwin_roots_load_only_into_a_fresh_pool :: proc(t: ^testing.T) {
 	testing.expect_value(t, cert_pool_load_darwin(nil), Error(General_Error.Invalid_State))
@@ -62,8 +61,6 @@ darwin_roots_consume_nothing_from_no_array :: proc(t: ^testing.T) {
 	testing.expect_value(t, pool.count, 0)
 }
 
-// The system anchors (or the system root keychain) fill the pool with
-// certificates the parser admits, at most MAX_ROOT_CERTIFICATES.
 @(test)
 darwin_roots_load_the_system_anchors :: proc(t: ^testing.T) {
 	pool := new(Cert_Pool)
@@ -87,8 +84,6 @@ darwin_roots_load_the_system_anchors :: proc(t: ^testing.T) {
 	}
 }
 
-// How one certificate's trust settings combine for SSL, as Go's darwin roots
-// read them (sslTrustSettingsResult).
 @(test)
 darwin_trust_settings_combine_for_ssl :: proc(t: ^testing.T) {
 	Case :: struct {
@@ -96,21 +91,16 @@ darwin_trust_settings_combine_for_ssl :: proc(t: ^testing.T) {
 		expected: Sec.SecTrustSettingsResult,
 	}
 	cases := []Case {
-		// An empty array: always trust, as a root.
 		{nil, .TrustRoot},
-		// No result key: TrustRoot is assumed.
 		{{{}}, .TrustRoot},
 		{{{has_result = true, result = .TrustAsRoot}}, .TrustAsRoot},
 		{{{has_result = true, result = .Unspecified}}, .Unspecified},
-		// Settings for another policy or a host name do not apply.
 		{{{other_policy = true, has_result = true, result = .Deny}}, .Unspecified},
 		{{{host_bound = true, has_result = true, result = .TrustRoot}}, .Unspecified},
 		{{{other_policy = true, has_result = true, result = .Deny}, {has_result = true, result = .TrustAsRoot}}, .TrustAsRoot},
-		// The last one that applies counts, but Deny stops the walk.
 		{{{has_result = true, result = .TrustRoot}, {has_result = true, result = .Unspecified}}, .Unspecified},
 		{{{has_result = true, result = .Deny}, {has_result = true, result = .TrustRoot}}, .Deny},
 		{{{has_result = true, result = .TrustRoot}, {has_result = true, result = .Deny}}, .Deny},
-		// A result of Invalid (0) is no answer.
 		{{{has_result = true, result = .Invalid}}, .Unspecified},
 	}
 	for c, i in cases {
@@ -147,8 +137,6 @@ darwin_test_certificate :: proc(pem_data: []u8) -> (Sec.SecCertificateRef, []u8)
 	return Sec.SecCertificateCreateWithData(nil, data), der
 }
 
-// A trust settings dictionary as Security returns it: the result number, the
-// host name binding and the policy.
 @(test)
 darwin_trust_setting_reads_a_dictionary :: proc(t: ^testing.T) {
 	value := i32(Sec.SecTrustSettingsResult.Deny)
@@ -179,8 +167,6 @@ darwin_trust_setting_reads_a_dictionary :: proc(t: ^testing.T) {
 	testing.expect(t, !darwin_policy_is_ssl(rawptr(number)))
 }
 
-// A root names itself as issuer; a leaf does not. A denied certificate never
-// enters the pool.
 @(test)
 darwin_trust_certificates_self_signed_and_denied :: proc(t: ^testing.T) {
 	root, root_der := darwin_test_certificate(#load("../../tests/testdata/mtls/root.pem"))
@@ -198,7 +184,6 @@ darwin_trust_certificates_self_signed_and_denied :: proc(t: ^testing.T) {
 
 	for deny_root in ([]bool{false, true}) {
 		values := [2]rawptr{rawptr(root), rawptr(leaf)}
-		// The pool releases the array.
 		array := CF.ArrayCreate(nil, &values[0], 2, &CF.kTypeArrayCallBacks)
 		denied := [][]u8{root_der} if deny_root else nil
 		pool := new(Cert_Pool)

@@ -1,8 +1,3 @@
-// One blocking client connection with the Upstream offer restricted to a
-// single suite and group, against an external TLS 1.3 server that reverses
-// each line it receives (openssl s_server -rev).
-//
-//	client <host> <port> <roots.pem> <server-name> <suite> <group>
 package main
 
 import tls "shared:async/tls"
@@ -10,8 +5,6 @@ import "core:fmt"
 import "core:os"
 import "core:strconv"
 
-// tls keeps upstream's wire enumerations package-private: their types are
-// taken from the Config fields and their values written as implicit selectors.
 Suite :: type_of(tls.Config{}._cipher_suites[0])
 Group :: type_of(tls.Config{}._groups[0])
 

@@ -20,59 +20,36 @@ Offload_Outcome :: enum {
 }
 
 Offload_Config :: struct {
-	// Worker threads, 1 to OFFLOAD_MAX_WORKERS. Required.
 	workers:       int,
-	// Jobs queued or running at once, workers to OFFLOAD_MAX_CAPACITY. Required.
 	capacity:      int,
-	// Holds the pool's slots and threads. Zero is the process heap, never a
-	// transient callback allocator.
 	allocator:     mem.Allocator,
-	// Abandoned jobs (Offload_Stats.abandoned) past which offload_submit returns
-	// .Capacity; below workers, since at most workers jobs can be abandoned.
-	// Negative is refused. Zero is no limit beyond workers.
 	max_abandoned: int,
 }
 
-// Success transfers this data to the pool and clears the source. run may block;
-// drop must be bounded, thread-safe memory cleanup with no external IO. Both run
-// outside locks. context.temp_allocator expires when run returns; result storage
-// must belong to data and survive until drop. Data and all transitive borrows
-// must be independent of a request arena. Host dependencies stay alive until
-// every job handle and the pool retire.
 Offload_Work :: struct {
 	data: rawptr,
 	run:  proc(data: rawptr, ctx: Offload_Work_Context) -> bool,
 	drop: proc(data: rawptr),
 }
 
-// Optional owned signal, not an application completion callback. wake may run
-// on any submitting/cancelling/pool thread and must be bounded/thread-safe. Never
-// use raw task/request data: an adapter must detach its independently retained
-// target before freeing it. drop releases that signal's owner exactly once.
 Offload_Notification :: struct {
 	data: rawptr,
 	wake: proc(data: rawptr),
 	drop: proc(data: rawptr),
 }
 
-// Copies are aliases, not extra ownership. Release exactly one owner. Offload_Pool storage
-// remains stable through all operations; use after freeing Offload_Pool is not supported.
 Offload_Handle :: struct {
 	_pool:               ^Offload_Pool,
 	_epoch, _generation: u64,
 	_index:              int,
 }
 
-// Borrowed only during Offload_Work.run; do not retain this context or its pointers.
 Offload_Work_Context :: struct {
 	_pool:       ^Offload_Pool,
 	_generation: u64,
 	_index:      int,
 }
 
-// Data is immutable after Succeeded and borrowed until offload_release. It is never
-// exposed for cancelled/expired/failed or still-running work. A host still checks
-// its request budget before delivery: job completion is not response delivery.
 Offload_View :: struct {
 	outcome: Offload_Outcome,
 	data:    rawptr,
@@ -81,11 +58,6 @@ Offload_View :: struct {
 Offload_Stats :: struct {
 	workers, capacity, queued, running, retained, held, retired: int,
 	accepted, disposed, notifications:                           u64,
-	// Running jobs whose handle was released. Cancellation cannot interrupt them:
-	// each keeps its slot and its worker until run returns. Included in running.
-	// A job released an instant before it returns counts until it has returned.
-	// A job released while still queued is not counted: it never runs, but it
-	// keeps its slot until a worker reaches it.
 	abandoned:                                                   int,
 }
 
@@ -101,7 +73,6 @@ Offload_Pool :: struct {
 	_ready, _free:                                                     []int,
 	_head, _count, _free_count, _live, _running, _retired, _callbacks: int,
 	_abandoned, _max_abandoned:                                        int,
-	// offload_shutdown calls still walking the slots after the lock is released.
 	_walking_shutdowns:                                                int,
 	_stopping, _joined:                                                bool,
 	_accepted, _disposed, _notifications:                              u64,
@@ -110,7 +81,6 @@ Offload_Pool :: struct {
 Offload_Slot :: struct {
 	generation:                              u64,
 	live, leased, done, cancelled, notified: bool,
-	// running spans Offload_Work.run; abandoned marks a offload_release during that span.
 	running, abandoned:                      bool,
 	notifying:                               int,
 	outcome:                                 Offload_Outcome,
@@ -118,11 +88,7 @@ Offload_Slot :: struct {
 	work:                                    Offload_Work,
 	notification:                            Offload_Notification,
 	resources:                               budget.Lease,
-	// The job's charged allocator for a managed lease, created at
-	// submission (offload_bind_resources); the worker takes it out of the
-	// slot for the run. Zero for an unmanaged job.
 	binding:                                 budget.Binding,
-	// The submit's coding_limit, leased until the job's disposal.
 	coding_limit:                            ^Coding_Limit,
 }
 
@@ -131,9 +97,7 @@ Offload_Disposal :: struct {
 	notification: Offload_Notification,
 	active:       bool,
 	resources:    budget.Lease,
-	// A binding no worker took: a job disposed of before it was dequeued.
 	binding:      budget.Binding,
-	// The lease to drop (offload_submit_scoped's coding_limit).
 	coding_limit: ^Coding_Limit,
 }
 
@@ -148,8 +112,6 @@ offload_blocking_forbidden :: proc() -> bool {
 	return async_runtime.worker_thread_active() || _worker_pool != nil || _callback_pool != nil
 }
 
-// Configure fixed workers and retained-job slots before accepting requests.
-// Creation and joining never run on a network/pool worker or pool callback.
 offload_init_scoped :: proc(
 	p: ^Offload_Pool,
 	config: Offload_Config,
@@ -270,19 +232,6 @@ offload_free_storage :: proc(p: ^Offload_Pool) {
 	delete(p._free, p._allocator)
 }
 
-// Deadline is an absolute core:time monotonic Tick, not an async epoch-relative
-// Deadline. Rejection preserves both source owners. Retained completed results
-// consume slots too, so callers cannot create unbounded unclaimed output.
-// A refusal for max_abandoned is temporary: it clears as abandoned jobs return.
-//
-// coding_limit is the limit the job's codecs count against: run sees it as
-// coding_server_limit, so a codec the job creates with a nil limit counts
-// against it, as in a handler. A handler's job that encodes or decodes passes
-// request_coding_limit(r). The pool holds a lease on it (coding_limit_hold)
-// from an accepted submit until it disposes of the job, whether the job ran,
-// was released or cancelled while queued, or expired, so the limit's server
-// does not end before the job; a refused submit takes no lease. Nil: the
-// job's codecs count against nothing.
 offload_submit_scoped :: proc(
 	p: ^Offload_Pool,
 	work: ^Offload_Work,
@@ -315,8 +264,6 @@ offload_submit_scoped :: proc(
 		return {}, General_Error.Invalid_Config
 	}
 
-	// A lease taken and then refused is released after the unlock, as a
-	// disposal's is: a release may call the scope's allocator back.
 	refused: budget.Lease
 	defer budget.release(&refused)
 	sync.lock(&p._mu)
@@ -346,9 +293,6 @@ offload_submit_scoped :: proc(
 	binding, bound := offload_bind_resources(p, lease)
 
 	if bound != nil {
-		// The job never enters the queue: the caller keeps its work and
-		// learns why, instead of a Failed outcome for a function that never
-		// ran.
 		refused = lease
 		return {}, bound
 	}
@@ -362,8 +306,6 @@ offload_submit_scoped :: proc(
 	slot.work, slot.notification, slot.deadline = work^, notice, deadline
 	slot.resources = lease
 	slot.binding = binding
-	// Under the pool's lock, before a worker can take the job: the lease
-	// covers the run and is dropped at its disposal (offload_dispose).
 	slot.coding_limit = coding_limit_hold(coding_limit)
 	work^ = {}
 
@@ -379,8 +321,6 @@ offload_submit_scoped :: proc(
 	return { p, p._epoch, slot.generation, index }, nil
 }
 
-// Soft cancellation cannot interrupt host IO/crypto. A released running job keeps
-// its independent data until run returns. No result is replayed or delivered then.
 offload_shutdown :: proc(p: ^Offload_Pool) {
 	assert(p != nil && p._self == p)
 	sync.lock(&p._mu)
@@ -391,7 +331,6 @@ offload_shutdown :: proc(p: ^Offload_Pool) {
 	}
 
 	p._stopping = true
-	// offload_destroy refuses while this walk runs: it would free the slots it indexes.
 	p._walking_shutdowns += 1
 
 	for &slot in p._slots {
@@ -403,8 +342,6 @@ offload_shutdown :: proc(p: ^Offload_Pool) {
 
 	sync.cond_broadcast(&p._changed)
 	sync.unlock(&p._mu)
-	// Retain each signal across its call, without holding the pool lock. An
-	// owner can detach/offload_release immediately even while its function is blocked.
 	for index in 0 ..< len(p._slots) {
 		sync.lock(&p._mu)
 		slot := &p._slots[index]
@@ -427,8 +364,6 @@ offload_shutdown :: proc(p: ^Offload_Pool) {
 	sync.unlock(&p._mu)
 }
 
-// May block for non-interruptible work; must follow offload_shutdown. Handles/results
-// remain owned after offload_join and must be released before offload_destroy succeeds.
 offload_join :: proc(p: ^Offload_Pool) -> Error {
 	if offload_blocking_forbidden() {
 		return .Would_Deadlock
@@ -464,8 +399,6 @@ offload_join :: proc(p: ^Offload_Pool) -> Error {
 	return nil
 }
 
-// Init/offload_join/offload_destroy have one externally serialized owner. Destruction refuses
-// outstanding leases/callbacks rather than invalidating borrowed result storage.
 offload_destroy :: proc(p: ^Offload_Pool) -> Error {
 	if offload_blocking_forbidden() {
 		return .Would_Deadlock
@@ -590,10 +523,6 @@ offload_finish_work :: proc(p: ^Offload_Pool, index: int, generation: u64, succe
 	}
 }
 
-// Temporary allocations cannot accumulate across unrelated jobs. Returned data
-// must belong to the work owner, never to this per-call temporary arena.
-// binding is the job's charged allocator (offload_bind_resources), released
-// here once run returns; zero for an unmanaged job.
 offload_run_work :: proc(
 	p: ^Offload_Pool,
 	work: Offload_Work,
@@ -630,9 +559,6 @@ offload_run_work :: proc(
 	return work.run(work.data, ctx)
 }
 
-// Polling may observe expiry before a non-interruptible function returns. Data is
-// still never exposed then. A caller with a deadline must arm its own timer/wake;
-// the pool does not create a separate timer thread for blocked workers.
 offload_poll :: proc(handle: Offload_Handle) -> (Offload_View, Error) {
 	p := handle._pool
 
@@ -697,10 +623,6 @@ offload_cancel :: proc(handle: Offload_Handle) -> Error {
 	return nil
 }
 
-// Clears this handle even if a copied alias was already released. Successful
-// offload_release abandons result ownership; the running worker's reference remains.
-// An already-retained notification may still run on its independent signal.
-// Detach the signal's target before freeing a task/request, never pass raw owners.
 offload_release :: proc(handle: ^Offload_Handle) -> Error {
 	if handle == nil {
 		return .Not_Initialized
@@ -739,8 +661,6 @@ offload_release :: proc(handle: ^Offload_Handle) -> Error {
 	return nil
 }
 
-// This context borrows its slot only during run. Cancellation remains cooperative;
-// dropping the request does not free work data while the function is active.
 offload_cancelled :: proc(ctx: Offload_Work_Context) -> bool {
 	p := ctx._pool
 	assert(p != nil && p._self == p)
@@ -793,7 +713,7 @@ offload_deliver_notice :: proc(
 ) {
 	previous := _callback_pool
 	_callback_pool = p
-	notice.wake(notice.data) // May offload_release its handle; slot/data remain retained here.
+	notice.wake(notice.data)
 	_callback_pool = previous
 	sync.lock(&p._mu)
 	slot := &p._slots[index]
@@ -859,7 +779,6 @@ offload_dispose :: proc(p: ^Offload_Pool, disposal: Offload_Disposal) {
 	budget.binding_release(&binding)
 	lease := disposal.resources
 	budget.release(&lease)
-	// Last: the job and its drop are done with the limit.
 	coding_limit_drop(disposal.coding_limit)
 	_callback_pool = previous
 	sync.lock(&p._mu)
@@ -867,12 +786,6 @@ offload_dispose :: proc(p: ^Offload_Pool, disposal: Offload_Disposal) {
 	sync.unlock(&p._mu)
 }
 
-// A zero scope explicitly preserves legacy unmanaged accounting. With a pool
-// scope, a submitted operation must already include that pool scope in its
-// ancestor path, so another hierarchy cannot bypass the configured limit.
-// Called with the pool lock held: reserve and phase changes execute no allocator
-// callbacks. Releases are deferred to disposal outside the pool lock.
-// A zero Scope is unmanaged; same_scope(scope, scope) is exactly "scope is set".
 offload_scope_managed :: proc(scope: budget.Scope) -> bool {
 	return budget.same_scope(scope, scope)
 }
@@ -917,15 +830,6 @@ offload_admit_resources :: proc(
 	return lease, nil
 }
 
-// The job's charged allocator for a managed lease, created at submission so
-// that a job whose Binding cannot be created never enters the queue: the
-// submit is refused with the cause (.Capacity for a scope that closed
-// since the lease, the allocator's error for its metadata) instead of the job
-// ending Failed as if its function had run. The binding's metadata comes
-// from the pool's allocator, which the workers' arenas already share; the
-// backing stays the process heap. Called with the pool lock held: creating
-// it retains the scope and allocates one block from the pool's allocator,
-// no scope allocator callback. Zero for an unmanaged lease.
 offload_bind_resources :: proc(p: ^Offload_Pool, lease: budget.Lease) -> (budget.Binding, Error) {
 	scope := budget.scope_of(lease)
 
@@ -955,27 +859,20 @@ offload_resource_phase :: proc(slot: ^Offload_Slot, phase: budget.Job_Phase) {
 		return
 	}
 
-	// Not inside the assert: a build without assertions would drop the call.
 	error := budget.set_job_phase(&slot.resources, phase)
 	assert(error == .None)
 }
 
-// Borrowed only until Offload_Work.run returns. Retain explicitly before publishing an
-// independent owner. A closed scope does not interrupt work already running.
 offload_resources :: proc(ctx: Offload_Work_Context) -> Budget_Scope {
 	p := ctx._pool
 	assert(p != nil && p._self == p)
 	assert(ctx._index >= 0 && ctx._index < len(p._slots))
 	slot := &p._slots[ctx._index]
-	// A running slot cannot be disposed until this function returns; its lease
-	// does not change scope during execution. Other slot fields remain locked.
 	assert(slot.generation == ctx._generation)
 
 	return budget.scope_of(slot.resources)
 }
 
-// Preserve the original callable procedure types for hosts storing these entry
-// points in callback tables. Managed callers opt into the explicitly scoped API.
 offload_init :: proc(p: ^Offload_Pool, config: Offload_Config) -> Error {
 	return offload_init_scoped(p, config, {})
 }

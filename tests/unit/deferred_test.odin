@@ -27,7 +27,6 @@ deferred_begin_checks_its_arguments :: proc(t: ^testing.T) {
 	testing.expect_value(t, deferred_begin(&d, &r, &task), nil)
 	deferred_destroy(&d)
 
-	// An idle Deferred has no producer and never completes.
 	_, produced := deferred_producer(&d)
 	testing.expect_value(t, produced, .Not_Initialized)
 	testing.expect(t, !deferred_poll(&d))
@@ -35,7 +34,6 @@ deferred_begin_checks_its_arguments :: proc(t: ^testing.T) {
 	deferred_producer_release(nil)
 }
 
-// The first completion wins, whichever producer makes it; poll reports it once.
 @(test)
 deferred_completes_once_and_polls_once :: proc(t: ^testing.T) {
 	r: Runtime
@@ -64,14 +62,11 @@ deferred_completes_once_and_polls_once :: proc(t: ^testing.T) {
 	deferred_producer_release(&second)
 	testing.expect_value(t, intrinsics.atomic_load(&d._state.references), 2)
 
-	// A producer outlives the Deferred; its state is freed by the last owner.
 	deferred_destroy(&d)
 	testing.expect(t, !deferred_producer_complete(&first))
 	deferred_producer_release(&first)
 }
 
-// A producer that completes after deferred_destroy wakes nothing: the signal is
-// detached, so the task (here never registered) is not touched.
 @(test)
 deferred_complete_after_end_wakes_nothing :: proc(t: ^testing.T) {
 	r: Runtime
@@ -89,5 +84,3 @@ deferred_complete_after_end_wakes_nothing :: proc(t: ^testing.T) {
 	testing.expect(t, deferred_producer_complete(&producer))
 	deferred_producer_release(&producer)
 }
-
-// A rejected submission leaves the work and the Deferred as they were.

@@ -5,28 +5,17 @@ import "base:runtime"
 import "core:math"
 import "core:math/bits"
 
-// Match finders and parsers for levels 0..9. Levels 5..9: every hash bucket
-// keeps its newest positions in a ring, searched newest first after the
-// recent distances; their finder and parser come last. The levels below have
-// tables of their own.
-
 Finder :: struct {
-	// Positions ever entered per bucket of the levels 5..9.
 	counts:       []u16,
-	// Newest position per hash of four bytes, levels 5..9.
 	short:        []u32,
 	buckets:      []u32,
 	bucket_shift: u32,
 	block_bits:   uint,
-	// Static dictionary probes and hits; the dictionary is dropped when it
-	// stops paying.
 	lookups:      int,
 	hits:         int,
 }
 
 Match :: struct {
-	// Bytes covered; a dictionary word shortened by `omit` covers fewer bytes
-	// than the copy length that names it.
 	length:   int,
 	distance: int,
 	score:    int,
@@ -36,24 +25,17 @@ Match :: struct {
 BUCKET_BITS_MIN :: 8
 BUCKET_BITS_MAX :: 15
 
-// A copy must beat this: four bytes at a distance below 2^15, more beyond.
 SCORE_MIN :: 2020
 
-// Transform that drops the last k bytes of a dictionary word, k = 0..9.
 @(rodata)
 OMIT_LAST_TRANSFORM := [10]u8{ 0, 12, 27, 23, 42, 63, 56, 48, 59, 64 }
 
-// Recent distance candidates in probe order: ring entry and offset.
 @(rodata)
 CACHE_INDEX := [16]u8{ 0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1 }
 
 @(rodata)
 CACHE_OFFSET := [16]i8{ 0, 0, 0, 0, -1, 1, -2, 2, -3, 3, -1, 1, -2, 2, -3, 3 }
 
-// Tables of the levels 5..9: 2^block_bits positions per bucket in a ring and
-// the number of positions ever entered beside it, and the newest position
-// per four bytes. Slots are only read up to their bucket's count: no need to
-// clear them.
 finder_make :: proc(
 	f: ^Finder,
 	size: int,
@@ -94,9 +76,6 @@ match_score :: #force_inline proc(length, distance: int) -> int {
 	return 1920 + 135 * length - 30 * (bits.len_u32(u32(distance)) - 1)
 }
 
-// ---------------------------------------------------------- static dictionary
-
-// Start of the words of each length in DICTIONARY.
 @(rodata)
 DICTIONARY_OFFSET := [DICTIONARY_WORD_MAX + 1]u32 {
 	0, 0, 0, 0, 0, 4096, 9216, 21504, 35840, 44032, 53248, 63488, 74752, 87040, 93696, 100864,
@@ -104,7 +83,6 @@ DICTIONARY_OFFSET := [DICTIONARY_WORD_MAX + 1]u32 {
 	113536, 115968, 118528, 119872, 121280, 122016,
 }
 
-// First word id of each length.
 @(rodata)
 DICTIONARY_FIRST := [DICTIONARY_WORD_MAX + 1]u16 {
 	0, 0, 0, 0, 0, 1024, 2048, 4096, 6144, 7168, 8192, 9216, 10240, 11264, 11776, 12288, 12544,
@@ -112,9 +90,6 @@ DICTIONARY_FIRST := [DICTIONARY_WORD_MAX + 1]u16 {
 	13184, 13312, 13376, 13440, 13472,
 }
 
-// Bits of the hash of four bytes that tell whether a word may start with
-// them: most bytes start none, and the table that says so is small enough to
-// stay at hand, which the words and their chains are not.
 DICTIONARY_FILTER_BITS :: 16
 
 DICTIONARY_FILTER: [1 << DICTIONARY_FILTER_BITS / 64]u64
@@ -125,15 +100,12 @@ fill_dictionary_filter :: proc "contextless" () #no_bounds_check {
 		for index in 0 ..< 1 << DICTIONARY_SIZE_BITS[size] {
 			start := DICTIONARY[int(DICTIONARY_OFFSET[size]) + index * size:]
 			value := u32(start[0]) | u32(start[1]) << 8 | u32(start[2]) << 16 | u32(start[3]) << 24
-			// As hash4 has it.
 			filter := value * 0x1e35a7bd >> (32 - DICTIONARY_FILTER_BITS)
 			DICTIONARY_FILTER[filter >> 6] |= 1 << (filter & 63)
 		}
 	}
 }
 
-// Best static dictionary word, whole or with up to nine trailing bytes
-// dropped, that src[position:] starts with.
 dictionary_match :: proc(src: []u8, position, limit, reach: int) -> Match #no_bounds_check {
 	best := Match{ score = SCORE_MIN }
 	hash := hash4(src, position)
@@ -173,30 +145,19 @@ dictionary_match :: proc(src: []u8, position, limit, reach: int) -> Match #no_bo
 	return best
 }
 
-// -------------------------------------------------------------------- parsing
-
-// Misses before the step between probed positions grows by one, log2.
 FAST_PATIENCE :: 5
 
-// Shortest copy the fast levels take, and the bytes their hash covers: text
-// packs better without the copies of four and five bytes, which cost about
-// what they save, and there are fewer commands to find and write.
 FAST_MATCH_MIN :: 6
 
 #assert(FAST_MATCH_MIN <= size_of(u64))
 
-// Most hash slots a fast level looks at per position.
 FAST_SLOTS_MAX :: 2
 
-// A command of the levels without modelling with its symbols worked out: the
-// parser has time for that while it waits on memory, the writer has not.
 Fast_Record :: struct {
 	insert_length:   u32,
 	copy_length:     u32,
 	distance_extra:  u32,
 	symbol:          u16,
-	// Distance symbol plus one; zero when the command symbol stands for the
-	// last distance.
 	distance_symbol: u8,
 	distance_bits:   u8,
 }
@@ -207,17 +168,12 @@ Fast_Histograms :: struct {
 	distance: [PLAIN_DISTANCE_ALPHABET]u32,
 }
 
-// What is known about a position before it is looked at: its bytes, and the
-// table's candidates with theirs.
 Fast_Look :: struct {
 	word:       u64,
 	candidates: [FAST_SLOTS_MAX]int,
 	words:      [FAST_SLOTS_MAX]u64,
 }
 
-// Table of the fast levels: a position per slot and no counts, about a slot
-// per input byte up to 2^(15 + extra_bits). Zeroed, so that every slot
-// points into the data from the start.
 fast_finder_make :: proc(
 	f: ^Finder,
 	size: int,
@@ -231,7 +187,6 @@ fast_finder_make :: proc(
 	return nil
 }
 
-// log2 of the slots of the fast table for `size` bytes of input.
 fast_table_bits :: proc(size: int, extra_bits: uint) -> int {
 	return clamp(
 		bits.len_u32(u32(min(size, 1 << 30))),
@@ -240,14 +195,10 @@ fast_table_bits :: proc(size: int, extra_bits: uint) -> int {
 	)
 }
 
-// Records a block of `length` bytes can make when its copies are at least
-// `shortest` long.
 fast_record_count :: proc(length, shortest: int) -> int {
 	return length / shortest + 1
 }
 
-// Room for the records of one block of `length` bytes whose copies are at
-// least `shortest` long; they are written before they are read.
 fast_records_make :: proc(
 	length,
 	shortest: int,
@@ -275,7 +226,6 @@ fast_hash :: #force_inline proc(word: u64, shift: u32) -> u32 {
 	return u32((word << (64 - 8 * FAST_MATCH_MIN)) * 0x1e35a7bd1e35a7bd >> (32 + shift))
 }
 
-// True when the two words start with the same FAST_MATCH_MIN bytes.
 fast_same :: #force_inline proc(a, b: u64) -> bool {
 	return (a ~ b) << (64 - 8 * FAST_MATCH_MIN) == 0
 }
@@ -284,7 +234,6 @@ fast_slot :: #force_inline proc(word: u64, position: int, shift, mask: u32, $SLO
 	return (fast_hash(word, shift) + u32(position >> 3) & (SLOTS - 1)) & mask
 }
 
-// Reads what the table holds for `position` and enters the position.
 fast_look :: #force_inline proc(
 	src: []u8,
 	table: [^]u32,
@@ -306,15 +255,6 @@ fast_look :: #force_inline proc(
 	return
 }
 
-// Parses src[start:end] into `records`, counts their symbols and returns how
-// many there are and how many literals follow the last copy. Levels 0 and 1:
-// the last distance and one or two hash slots, copies of six bytes or more,
-// positions inside copies mostly left out of the table, and ever longer
-// steps while nothing matches.
-//
-// After a copy nothing can go on before the table and the candidate of the
-// next position have been read, so those reads are started first and the
-// bookkeeping of the copy is done while they are under way.
 parse_fast :: proc(
 	e: ^Brotli_Encoder,
 	start, end: int,
@@ -325,9 +265,6 @@ parse_fast :: proc(
 	total: int,
 	trailing: int,
 ) #no_bounds_check {
-	// Level 0 gives up on unmatched data sooner, enters fewer positions of a
-	// copy and takes the last distance whenever it matches; level 1 keeps
-	// looking unless it matches well.
 	PATIENCE :: FAST_PATIENCE when SLOTS == 1 else FAST_PATIENCE + 1
 	GOOD :: FAST_MATCH_MIN when SLOTS == 1 else 16
 	TAIL :: 2 when SLOTS == 1 else 4
@@ -337,7 +274,6 @@ parse_fast :: proc(
 	shift := e.finder.bucket_shift
 	mask := u32(len(e.finder.buckets) - 1)
 	window := uint(e.window_max)
-	// A word is read at every position looked at.
 	last := min(end - FAST_MATCH_MIN, len(src) - size_of(u64))
 	position := start
 	literal_start := start
@@ -361,14 +297,11 @@ parse_fast :: proc(
 			for slot in 0 ..< SLOTS {
 				candidate := look.candidates[slot]
 
-				// An empty slot holds position zero, which is as good a
-				// candidate as any other.
 				if !fast_same(look.words[slot], look.word) { continue }
 				if uint(position - candidate - 1) >= window { continue }
 
 				found := common_length(src, candidate, position, end - position)
 
-				// A new distance has to pay for itself.
 				if found > length + (1 if length > 0 else 0) {
 					length = found
 					distance = position - candidate
@@ -399,8 +332,6 @@ parse_fast :: proc(
 			look = fast_look(src, table, next, shift, mask, SLOTS)
 		}
 
-		// Only the last distance gets a short code here: the other fifteen
-		// cost more to look for than they save at this level.
 		insert_length := position - literal_start
 		repeated := distance == last_distance
 		symbol := command_symbol(insert_code(insert_length), copy_code(length), repeated)
@@ -442,37 +373,20 @@ parse_fast :: proc(
 	return total, end - literal_start
 }
 
-// ---------------------------------------------------------------- lazy levels
-
-// Bytes the hash of the lazy levels covers, and so their shortest copy at a
-// new distance: a copy of four bytes costs about what it saves on text and
-// more than that on digits, and a longer hash keeps the buckets apart.
 LAZY_HASH_BYTES :: 5
 
-// The word of the next position is the word of this one shifted by a byte.
 #assert(LAZY_HASH_BYTES < size_of(u64))
 
-// Shortest copy of the lazy levels: two bytes at one of the last two
-// distances.
 LAZY_MATCH_MIN :: 2
 
-// Most buckets of the lazy levels, log2.
 LAZY_BUCKET_BITS_MAX :: 16
 
-// A copy of LAZY_HASH_BYTES has to come from within 2^LAZY_SHORT_REACH_BITS:
-// from further away its distance costs more than the literals would.
 LAZY_SHORT_REACH_BITS :: 16
 
-// Positions without a copy before the lazy levels look at fewer of them.
 LAZY_SPREE :: 64
 
-// A later start has to score this much more to be taken instead.
 LAZY_GAIN :: 175
 
-// Table of the lazy levels: 2^slot_bits positions per bucket, newest first,
-// in 64-bit words so that a bucket is read and shifted along two positions at
-// a time, and on cache lines of its own. Zeroed, so that every slot points
-// into the data from the start.
 lazy_finder_make :: proc(
 	f: ^Finder,
 	size: int,
@@ -494,26 +408,20 @@ lazy_finder_make :: proc(
 	return nil
 }
 
-// log2 of the buckets of the lazy table for `size` bytes of input.
 lazy_bucket_bits :: proc(size: int) -> int {
 	return clamp(bits.len_u32(u32(min(size, 1 << 30))) - 1, BUCKET_BITS_MIN, LAZY_BUCKET_BITS_MAX)
 }
 
-// Index of the first word of the bucket of `word` in a table of SLOTS
-// positions per bucket.
 lazy_bucket :: #force_inline proc(word: u64, shift: u32, $SLOTS: int) -> int {
 	return int(
 		(word << (64 - 8 * LAZY_HASH_BYTES)) * 0x1e35a7bd1e35a7bd >> (32 + shift),
 	) * (SLOTS / 2)
 }
 
-// True when the two words start with the same LAZY_HASH_BYTES bytes.
 lazy_same :: #force_inline proc(a, b: u64) -> bool {
 	return (a ~ b) << (64 - 8 * LAZY_HASH_BYTES) == 0
 }
 
-// Enters `position` at the head of the bucket of `word`, from which the
-// oldest position drops out, and returns what the bucket held, newest first.
 lazy_enter :: #force_inline proc(
 	table: [^]u64,
 	word: u64,
@@ -535,8 +443,6 @@ lazy_enter :: #force_inline proc(
 	return
 }
 
-// Starts reading the bytes at the newest position the table has for `word`:
-// they are compared as soon as its position is looked at.
 lazy_prefetch :: #force_inline proc(
 	src: []u8,
 	table: [^]u64,
@@ -547,10 +453,6 @@ lazy_prefetch :: #force_inline proc(
 	intrinsics.prefetch_read_data(&src[u32(table[lazy_bucket(word, shift, SLOTS)])], 3)
 }
 
-// Best copy for `position` that ends by `end` among the CACHE last distances
-// and the bucket; score SCORE_MIN when nothing is worth it. A word is read at
-// `position`, which is entered. `floor`, less than the bytes left, spares
-// most candidates that are no longer than that their comparison.
 lazy_find :: #force_inline proc(
 	src: []u8,
 	table: [^]u64,
@@ -572,7 +474,6 @@ lazy_find :: #force_inline proc(
 
 	for index in 0 ..< CACHE {
 		distance := int(ring[index])
-		// Two bytes are enough at the last two distances, three at the others.
 		shortest := 2 if index < 2 else 3
 
 		if distance > reach { continue }
@@ -600,8 +501,6 @@ lazy_find :: #force_inline proc(
 		candidate := int(candidates[slot])
 		distance := position - candidate
 
-		// An empty slot holds position zero, which is as good a candidate as
-		// any other.
 		if uint(distance - 1) >= uint(reach) || !lazy_same(fast_word(src, candidate), word) {
 			continue
 		}
@@ -633,10 +532,6 @@ lazy_find :: #force_inline proc(
 	return best
 }
 
-// Parses src[start:end] into `records`, counts their symbols and returns how
-// many there are and how many literals follow the last copy. Levels 2 to 4:
-// the last CACHE distances and SLOTS positions per bucket, a copy given up
-// for a clearly better one starting later, every position of a copy entered.
 parse_lazy :: proc(
 	e: ^Brotli_Encoder,
 	start, end: int,
@@ -653,7 +548,6 @@ parse_lazy :: proc(
 	shift := e.finder.bucket_shift
 	window := e.window_max
 	ring := e.ring
-	// A word is read at every position looked at.
 	last := min(end - LAZY_HASH_BYTES, len(src) - size_of(u64))
 	position := start
 	literal_start := start
@@ -665,8 +559,6 @@ parse_lazy :: proc(
 		if match.score == SCORE_MIN {
 			position += 1
 
-			// After a long run without matches the data is probably
-			// incompressible: look at fewer positions.
 			if position > sparse_after {
 				step := 4 if position > sparse_after + 4 * LAZY_SPREE else 2
 				stop := min(position + 4 * step, last)
@@ -679,9 +571,6 @@ parse_lazy :: proc(
 			continue
 		}
 
-		// Give up to four literals when a later start scores clearly better.
-		// That takes a copy about as long as this one: shorter candidates
-		// are not compared in full.
 		for _ in 0 ..< 4 {
 			if position + 1 > last || position + match.length >= end {
 				break
@@ -708,11 +597,8 @@ parse_lazy :: proc(
 			match = next
 		}
 
-		// Entered so far: the positions up to the one last looked at.
 		first := position + 2
 
-		// The copy may have begun among the literals before it, where the
-		// table no longer or not yet had its source.
 		for position > literal_start &&
 		    match.distance < position &&
 		    src[position - 1] == src[position - 1 - match.distance] {
@@ -726,8 +612,6 @@ parse_lazy :: proc(
 			lazy_prefetch(src, table, fast_word(src, next), shift, SLOTS)
 		}
 
-		// Index the copied bytes; of a short-period repeat only the tail, so
-		// that its buckets do not fill with one pattern.
 		stop := min(next, last + 1)
 
 		if match.distance < match.length >> 2 {
@@ -777,34 +661,19 @@ parse_lazy :: proc(
 	return total, end - literal_start
 }
 
-// ---------------------------------------------------------------- deep levels
-
-// Bytes the hash of the deep levels covers, as that of the lazy levels.
 DEEP_HASH_BYTES :: LAZY_HASH_BYTES
 
-// Most buckets of the deep levels, log2: with fewer of them the positions
-// they hold are told apart by reading their bytes, which takes longer than a
-// larger table does.
 DEEP_BUCKET_BITS_MAX :: 16
 
-// Slots of the table of four bytes, log2: it tells of the short copies the
-// buckets cannot see, and of them only the nearest is cheap enough to take.
 SHORT_BITS :: 16
 
-// A copy found by its first four bytes has to come from within this.
 SHORT_REACH :: 1 << 10
 
-// Lookups the static dictionary is given before it has to pay, and the
-// lookups a hit pays for, log2: walking its chains costs several times what
-// a bucket does.
 DICTIONARY_TRIAL :: 512
 DICTIONARY_HIT_BITS :: 5
 
-// A word has to beat the literals by this much: its distance is costlier
-// than its score tells.
 DICTIONARY_MARGIN :: 135
 
-// The tables of a Finder as the parser of the deep levels keeps them at hand.
 Deep_Table :: struct {
 	counts:     [^]u16,
 	short:      [^]u32,
@@ -831,8 +700,6 @@ short_key :: #force_inline proc(word: u64) -> u32 {
 	return u32(word) * 0x1e35a7bd >> (32 - SHORT_BITS)
 }
 
-// Enters `position` in the bucket of `word`, where it takes the place of the
-// oldest position, and as the newest position of its first four bytes.
 deep_enter :: #force_inline proc(t: Deep_Table, word: u64, position: int) #no_bounds_check {
 	key := deep_key(word, t.shift)
 	count := t.counts[key]
@@ -841,8 +708,6 @@ deep_enter :: #force_inline proc(t: Deep_Table, word: u64, position: int) #no_bo
 	t.short[short_key(word)] = u32(position)
 }
 
-// Starts reading the newest positions of the bucket of `word`: the cache
-// line of the newest one and, in a bucket of more than one, the line before.
 deep_prefetch :: #force_inline proc(t: Deep_Table, word: u64) #no_bounds_check {
 	LINE :: 64 / size_of(u32)
 
@@ -853,12 +718,6 @@ deep_prefetch :: #force_inline proc(t: Deep_Table, word: u64) #no_bounds_check {
 	intrinsics.prefetch_read_data(&t.buckets[key << t.block_bits + int((newest - LINE) & mask)], 3)
 }
 
-// Best copy for `position` that ends by `end` among the CACHE recent
-// distances, the bucket, the nearest position with the same four bytes and,
-// when nothing else is found, the static dictionary; score SCORE_MIN when
-// nothing is worth it. A word is read at `position`, which is entered.
-// `floor`, less than the bytes left, spares most candidates that are no
-// longer than that their comparison.
 deep_find :: #force_inline proc(
 	f: ^Finder,
 	t: Deep_Table,
@@ -879,7 +738,6 @@ deep_find :: #force_inline proc(
 
 	for index in 0 ..< CACHE {
 		distance := int(ring[CACHE_INDEX[index]]) + int(CACHE_OFFSET[index])
-		// Two bytes are enough at the last two distances, three at the others.
 		shortest := 2 if index < 2 else 3
 
 		if uint(distance - 1) >= uint(reach) { continue }
@@ -906,20 +764,16 @@ deep_find :: #force_inline proc(
 	bucket := t.buckets[key << t.block_bits:]
 	deep_prefetch(t, word >> 8)
 
-	// Nothing is longer than a copy to the end.
 	held := min(int(count), 1 << t.block_bits) if best.length < limit else 0
 
 	for back in 1 ..= held {
 		candidate := int(bucket[(count - u16(back)) & mask])
 		distance := position - candidate
 
-		// The older positions are further away still.
 		if distance > reach {
 			break
 		}
 
-		// Most candidates are told by one byte: where a longer copy has to
-		// go on. Whether the bytes of the hash match is seen with the rest.
 		if src[candidate + best.length] != src[position + best.length] {
 			continue
 		}
@@ -934,7 +788,6 @@ deep_find :: #force_inline proc(
 		if score > best.score {
 			best = { length, distance, score, 0 }
 
-			// There is no byte after the end to tell a longer copy by.
 			if length == limit {
 				break
 			}
@@ -949,8 +802,6 @@ deep_find :: #force_inline proc(
 		candidate := int(near^)
 		distance := position - candidate
 
-		// An empty slot holds position zero, which is as good a candidate as
-		// any other.
 		if uint(distance - 1) < uint(min(reach, SHORT_REACH)) &&
 		   u32(fast_word(src, candidate)) == u32(word) {
 			length := common_length(src, candidate, position, limit)
@@ -977,9 +828,6 @@ deep_find :: #force_inline proc(
 	return best
 }
 
-// Parses src[start:end] into e.commands. Levels 5 to 9: the CACHE recent
-// distances, a bucket of positions and the static dictionary, a copy given up
-// for a clearly better one starting later, every position of a copy entered.
 parse_deep :: proc(
 	e: ^Brotli_Encoder,
 	start,
@@ -991,7 +839,6 @@ parse_deep :: proc(
 	src := e.src
 	window := e.window_max
 	ring := e.ring
-	// A word is read at every position looked at.
 	last := min(end - DEEP_HASH_BYTES, len(src) - size_of(u64))
 	position := start
 	literal_start := start
@@ -1004,8 +851,6 @@ parse_deep :: proc(
 		if match.score == SCORE_MIN {
 			position += 1
 
-			// After a long run without matches the data is probably
-			// incompressible: look at fewer positions.
 			if position > sparse_after {
 				step := 4 if position > sparse_after + 4 * spree else 2
 				stop := min(position + 4 * step, last)
@@ -1018,9 +863,6 @@ parse_deep :: proc(
 			continue
 		}
 
-		// Give up to four literals when a later start scores clearly better.
-		// That takes a copy about as long as this one: shorter candidates
-		// are not compared in full.
 		for _ in 0 ..< 4 {
 			if position + 1 > last || position + match.length >= end {
 				break
@@ -1036,13 +878,9 @@ parse_deep :: proc(
 			match = next
 		}
 
-		// Entered so far: the positions up to the one last looked at.
 		first := position + 2
-		// A dictionary word lies past the window.
 		inside := match.distance <= min(position, window)
 
-		// The copy may have begun among the literals before it, where the
-		// table no longer or not yet had its source.
 		for inside &&
 		    position > literal_start &&
 		    match.distance < position &&
@@ -1057,8 +895,6 @@ parse_deep :: proc(
 			deep_prefetch(t, fast_word(src, next))
 		}
 
-		// Index the copied bytes; of a short-period repeat only the tail, so
-		// that its buckets do not fill with one pattern.
 		stop := min(next, last + 1)
 
 		if match.distance < match.length >> 2 {
@@ -1073,7 +909,6 @@ parse_deep :: proc(
 			reserve(&e.commands, 2 * cap(e.commands) + 16) or_return
 		}
 
-		// Room is there: the command goes in without a call.
 		commands := (^runtime.Raw_Dynamic_Array)(&e.commands)
 		([^]Command)(commands.data)[commands.len] = command_make(
 			&ring,
@@ -1099,7 +934,6 @@ parse_deep :: proc(
 	return nil
 }
 
-// Insert and copy extra bits of every command symbol together.
 COMMAND_EXTRA: [COMMAND_ALPHABET]u8
 
 @(init)
@@ -1112,22 +946,17 @@ fill_command_extra :: proc "contextless" () {
 	}
 }
 
-// Pending output bits of the fast writer, which knows the size of what it
-// writes beforehand and has the room reserved.
 Fast_Bits :: struct {
 	accumulator: u64,
 	count:       uint,
 	out:         uintptr,
 }
 
-// At most 56 bits may be pending after this. The counts are masked to what
-// they can be, which spares the shifts their check for 64 and more.
 fast_put :: #force_inline proc(b: ^Fast_Bits, value: u64, width: uint) {
 	b.accumulator |= value << (b.count & 63)
 	b.count += width
 }
 
-// Stores the whole bytes; up to 7 bits stay pending.
 fast_flush :: #force_inline proc(b: ^Fast_Bits) {
 	intrinsics.unaligned_store((^u64le)(rawptr(b.out)), u64le(b.accumulator))
 	b.out += uintptr(b.count >> 3)
@@ -1135,7 +964,6 @@ fast_flush :: #force_inline proc(b: ^Fast_Bits) {
 	b.count &= 7
 }
 
-// Command symbol with its insert and copy extra bits, then the literals.
 fast_command :: #force_inline proc(
 	b: ^Fast_Bits,
 	commands: ^[COMMAND_ALPHABET]u32,
@@ -1151,7 +979,6 @@ fast_command :: #force_inline proc(
 	fast_put(b, u64(entry & 0xffff), uint(entry >> 16))
 	fast_put(b, u64(u32(len(inserted)) - INSERT_BASE[insert]), uint(INSERT_EXTRA[insert]))
 
-	// Only the longest lengths have more extra bits than fit at once.
 	if insert > 20 || copy > 20 {
 		fast_flush(b)
 	}
@@ -1160,8 +987,6 @@ fast_command :: #force_inline proc(
 	fast_flush(b)
 	index := 0
 
-	// Three codes, 45 bits at most, are put together apart from the pending
-	// bits: those are then held up once per three literals, not per literal.
 	for ; index + 3 <= len(inserted); index += 3 {
 		first := literals[inserted[index]]
 		second := literals[inserted[index + 1]]
@@ -1185,8 +1010,6 @@ fast_command :: #force_inline proc(
 	}
 }
 
-// Parses src[start:end] and writes it as a meta-block with one prefix code
-// per alphabet and no context modelling, or as stored bytes when smaller.
 write_fast_meta_block :: proc(
 	e: ^Brotli_Encoder,
 	records: []Fast_Record,
@@ -1217,7 +1040,6 @@ write_fast_meta_block :: proc(
 		total, trailing = parse_lazy(e, start, end, records, &histograms, 8, 2)
 	}
 
-	// The literals after the last copy: a command whose copy is never read.
 	trailing_symbol := command_symbol(insert_code(trailing), 0, true)
 
 	if trailing > 0 {
@@ -1228,8 +1050,6 @@ write_fast_meta_block :: proc(
 		}
 	}
 
-	// The codes may be built from counts evened out; the sizes come from
-	// the true ones.
 	counted := &histograms
 	evened: Fast_Histograms = ---
 	built := counted
@@ -1244,7 +1064,6 @@ write_fast_meta_block :: proc(
 
 	write_plain_header(w, end - start, last)
 
-	// Every length and code is written by the builder, every table entry below.
 	literal_lengths: [LITERAL_ALPHABET]u8 = ---
 	literal_codes: [LITERAL_ALPHABET]u16 = ---
 	command_lengths: [COMMAND_ALPHABET]u8 = ---
@@ -1255,8 +1074,6 @@ write_fast_meta_block :: proc(
 	build_and_write_code(e, built.command[:], command_lengths[:], command_codes[:], true)
 	build_and_write_code(e, built.distance[:], distance_lengths[:], distance_codes[:], true)
 
-	// The counts and the codes give the exact size: data that does not
-	// shrink is stored without being coded first.
 	literal_table: [LITERAL_ALPHABET]u32 = ---
 	command_table: [COMMAND_ALPHABET]u32 = ---
 	coded := (len(w.out) - mark_size) * 8 + int(w.count) - int(mark_count)
@@ -1327,42 +1144,29 @@ write_fast_meta_block :: proc(
 	return nil
 }
 
-// Levels 10 and 11: every match of a block is cached once, then the block is
-// parsed as a shortest path under a bit-cost model taken from the previous
-// parse, a few times over.
-
 Cached_Match :: struct {
-	// Bytes covered, and the copy length that codes them: they differ for a
-	// transformed static dictionary word.
 	length:      u32,
 	copy_length: u32,
 	distance:    u32,
 }
 
-// The cheapest command that ends at a position.
 Node :: struct {
 	insert:      u32,
 	length:      u32,
 	copy_length: u32,
 	distance:    u32,
-	// Recent distances after that command.
 	ring:        Ring,
 }
 
-// A position commands may start from: the end of a cheap command.
 Start :: struct {
 	position: int,
-	// Cost of its node less the literal cost of everything before it.
 	relative: f64,
 	ring:     Ring,
 }
 
 Model :: struct {
 	command:     [COMMAND_ALPHABET]f32,
-	// Cheapest command symbol.
 	command_min: f32,
-	// Command symbol and copy extra bits by insert and copy code, and the same
-	// for the symbols that stand for the last distance as well.
 	pair:        [INSERT_CODES][COPY_CODES]f32,
 	implicit:    [IMPLICIT_INSERT_CODES][IMPLICIT_COPY_CODES]f32,
 	distance:    [DISTANCE_CONTEXTS][DISTANCE_ALPHABET]f32,
@@ -1376,7 +1180,6 @@ Word_Class :: enum u8 {
 	Upper,
 }
 
-// Dictionary transforms that share a prefix and a letter case.
 Transform_Group :: struct {
 	prefix: string,
 	class:  Word_Class,
@@ -1384,55 +1187,34 @@ Transform_Group :: struct {
 	count:  u8,
 }
 
-// Literal estimates run low: they come from histograms that the next parse
-// thins out. Measured on text, markup, JSON and binaries.
 LITERAL_BIAS :: 1.1
 TREE_BUCKET_BITS :: 17
 TREE_DEPTH :: 64
-// Trees order positions by their next TREE_COMPARE bytes.
 TREE_COMPARE :: 128
-// Positions before the current one scanned for two and three byte matches.
 NEAR_RANGE :: 64
-// Starts tried with the recent distances, and with the cached matches.
 STARTS_RECENT :: 5
 STARTS_MATCHED :: 2
 INSERT_CODES :: 24
 COPY_CODES :: 24
-// Codes below these share symbols that carry the last distance.
 IMPLICIT_INSERT_CODES :: 8
 IMPLICIT_COPY_CODES :: 16
 COPY_CODE_TABLE :: 2120
-// Longest text a transformed dictionary word can cover.
 DICTIONARY_COVER_MAX :: 37
-// The matches cached for a block are bounded. A position keeps its
-// OPTIMAL_MATCHES_PER_POSITION longest; once the block's cache holds more than
-// OPTIMAL_MATCHES_PER_BYTE per position so far, plus one position's worth, a
-// position keeps only its longest. Text and binaries never reach either (their
-// outputs are unchanged); the cache of a block of n bytes then holds at most
-// OPTIMAL_MATCHES_PER_BYTE * n + OPTIMAL_MATCHES_PER_POSITION matches, and
-// OPTIMAL_MATCHES_FOUND more while one position's are trimmed.
 OPTIMAL_MATCHES_PER_POSITION :: 32
 OPTIMAL_MATCHES_PER_BYTE :: 4
-// The most matches one position finds: near ones, the tree's, dictionary words.
 OPTIMAL_MATCHES_FOUND :: 2 + TREE_DEPTH + DICTIONARY_COVER_MAX + 1
 
 Optimal :: struct {
 	nodes:        []Node,
-	// costs[i]: cost of the cheapest command that ends at i, infinite when
-	// none does. Kept apart from the nodes: it is read far more than they are.
 	costs:        []f64,
 	scanned:      Scanned,
 	matches:      [dynamic]Cached_Match,
 	match_start:  []u32,
 	literal_cost: []f32,
-	// literal_sum[i]: cost of the first i literals of the block.
 	literal_sum:  []f64,
-	// Ends of the commands on the cheapest path, last first.
 	path:         [dynamic]u32,
 	model:        Model,
 	tree_cost:    [LITERAL_CONTEXTS][LITERAL_ALPHABET]f32,
-	// Binary trees of positions, one per hash bucket; forest holds the two
-	// children of every window position.
 	roots:        []u32,
 	forest:       []u32,
 	forest_mask:  int,
@@ -1440,10 +1222,7 @@ Optimal :: struct {
 	groups:       [TRANSFORM_COUNT]Transform_Group,
 	members:      [TRANSFORM_COUNT]u8,
 	group_count:  int,
-	// Per byte, the groups whose prefix may start with it, as bits.
 	group_leads:  [256]u16,
-	// The longest copy at a recent distance that relax offered from the
-	// current node when it is longer than OPTIMAL_LONG, zero otherwise.
 	recent_long:  int,
 }
 
@@ -1507,7 +1286,6 @@ optimal_destroy :: proc(o: ^Optimal, allocator: runtime.Allocator) {
 	free(o, allocator)
 }
 
-// Groups the transforms that keep a whole word by prefix and letter case.
 group_transforms :: proc(o: ^Optimal) {
 	grouped: [TRANSFORM_COUNT]bool
 	members := 0
@@ -1561,7 +1339,6 @@ word_class :: proc(kind: u8) -> (class: Word_Class, whole: bool) {
 	return .Plain, false
 }
 
-// Parses src[start:end] into e.commands.
 parse_optimal :: proc(
 	e: ^Brotli_Encoder,
 	o: ^Optimal,
@@ -1572,7 +1349,6 @@ parse_optimal :: proc(
 	ring := e.ring
 	collect_matches(e, o, start, end) or_return
 
-	// First model: every byte as a literal, flat command and distance costs.
 	push_command(e, end, end - start, 0, 0, 0) or_return
 	gather(e, block, start, end, false) or_return
 	set_model(e, o, block, start, end, true)
@@ -1583,7 +1359,6 @@ parse_optimal :: proc(
 		e.ring = ring
 		shortest_path(e, o, start, end) or_return
 
-		// The caller models the final parse together with its neighbours.
 		if iteration + 1 < iterations {
 			gather(e, block, start, end, false) or_return
 			set_model(e, o, block, start, end, false)
@@ -1592,8 +1367,6 @@ parse_optimal :: proc(
 
 	return nil
 }
-
-// ------------------------------------------------------------- match finding
 
 is_upper :: #force_inline proc(value: u8) -> bool {
 	return value >= 'A' && value <= 'Z'
@@ -1607,7 +1380,6 @@ to_lower :: #force_inline proc(value: u8) -> u8 {
 	return value | 0x20 if is_upper(value) else value
 }
 
-// Byte `index` of a dictionary word as text of the given case shows it.
 cased :: #force_inline proc(value: u8, index: int, class: Word_Class) -> u8 {
 	if is_lower(value) && (class == .Upper || class == .Capital && index == 0) {
 		return value ~ 0x20
@@ -1635,13 +1407,11 @@ starts_with :: #force_inline proc(
 	return true
 }
 
-// Words found per covered length, and the lengths that have one.
 Found_Words :: struct {
 	lengths: u64,
 	words:   [DICTIONARY_COVER_MAX + 1]Cached_Match,
 }
 
-// Bytes two texts start with alike, `limit` at most.
 shared_length :: #force_inline proc(a, b: [^]u8, limit: int) -> int #no_bounds_check {
 	length := 0
 
@@ -1676,8 +1446,6 @@ offer_word :: #force_inline proc(found: ^Found_Words, covered, size, distance: i
 	}
 }
 
-// Every way a static dictionary word, transformed or not, spells the text at
-// `position`: the cheapest reference for each covered length.
 dictionary_matches :: proc(
 	o: ^Optimal,
 	src: []u8,
@@ -1716,9 +1484,6 @@ dictionary_matches :: proc(
 		hash := key * 0x1e35a7bd
 		filter := hash >> (32 - DICTIONARY_FILTER_BITS)
 
-		// Text as it stands is what a word has to start with, and most
-		// of it starts none. A change of case can meet a word the filter
-		// does not know under these four bytes: those go and look.
 		if group.class == .Plain && DICTIONARY_FILTER[filter >> 6] & (1 << (filter & 63)) == 0 {
 			continue
 		}
@@ -1732,7 +1497,6 @@ dictionary_matches :: proc(
 			word = WORD_NEXT[word]
 			matched := 0
 
-			// A word as it stands goes by eight bytes at a time.
 			if group.class == .Plain {
 				matched = shared_length(
 					raw_data(src)[at:],
@@ -1744,8 +1508,6 @@ dictionary_matches :: proc(
 			for group.class != .Plain && matched < min(size, room) {
 				value := DICTIONARY[offset + matched]
 
-				// Bytes from 0xc0 up make the uppercase transforms touch
-				// their neighbours: leave those words to the plain form.
 				if group.class != .Plain && value >= 0xc0 { break }
 				if src[at + matched] != cased(value, matched, group.class) { break }
 
@@ -1784,8 +1546,6 @@ dictionary_matches :: proc(
 	}
 }
 
-// Stores `position` in its tree and, when `collect`, appends the matches
-// longer than `best` met on the way down, nearest first per length.
 tree_search :: proc(
 	e: ^Brotli_Encoder,
 	o: ^Optimal,
@@ -1798,7 +1558,6 @@ tree_search :: proc(
 	longest = best
 	reach := min(position, e.window_max)
 	compare := min(limit, TREE_COMPARE)
-	// Only positions with a full comparison length enter the trees.
 	store := limit >= TREE_COMPARE
 	key := hash4(src, position) >> (32 - TREE_BUCKET_BITS)
 	candidate := o.roots[key]
@@ -1867,8 +1626,6 @@ tree_search :: proc(
 	return
 }
 
-// Appends the nearest match of two bytes and the nearest longer one within
-// NEAR_RANGE of `position`, and returns the length of the longer, 1 for none.
 near_matches :: proc(
 	o: ^Optimal,
 	src: []u8,
@@ -1879,8 +1636,6 @@ near_matches :: proc(
 	distance := 1
 
 	when ODIN_ENDIAN == .Little {
-		// Eight distances at a time while the words stay inside the text:
-		// byte k of them belongs to distance + 7 - k.
 		if position >= NEAR_RANGE {
 			first := u64(src[position]) * BYTE_ONES
 			second := u64(src[position + 1]) * BYTE_ONES
@@ -1928,8 +1683,6 @@ near_matches :: proc(
 	return
 }
 
-// Caches, per position, its matches by increasing length: the nearest two and
-// three byte ones, the tree's, then static dictionary words longer than those.
 collect_matches :: proc(
 	e: ^Brotli_Encoder,
 	o: ^Optimal,
@@ -1993,7 +1746,6 @@ collect_matches :: proc(
 			continue
 		}
 
-		// A long match is taken whole: keep it alone and only index its tail.
 		o.matches[first] = o.matches[len(o.matches) - 1]
 		resize(&o.matches, first + 1) or_return
 		stop := position + best
@@ -2014,8 +1766,6 @@ collect_matches :: proc(
 
 	return nil
 }
-
-// ---------------------------------------------------------------- cost model
 
 symbol_costs :: proc(histogram: []u32, costs: []f32, fallback: f32) {
 	total: u64
@@ -2106,7 +1856,6 @@ set_model :: proc(
 	pair_costs(&o.model)
 }
 
-// Tabulates the command costs the shortest path asks for per copy length.
 pair_costs :: proc(model: ^Model) {
 	for insert in 0 ..< INSERT_CODES {
 		for copy in 0 ..< COPY_CODES {
@@ -2121,9 +1870,6 @@ pair_costs :: proc(model: ^Model) {
 	}
 }
 
-// ------------------------------------------------------------- shortest path
-
-// Bits of the command symbol and the copy length's extra bits.
 command_cost :: proc(model: ^Model, insert, copy: int, implicit: bool) -> f32 {
 	cell := COMMAND_CELLS[insert >> 3][copy >> 3]
 
@@ -2138,14 +1884,10 @@ copy_code_of :: #force_inline proc(o: ^Optimal, length: int) -> int #no_bounds_c
 	return int(o.copy_codes[length]) if length < COPY_CODE_TABLE else 23
 }
 
-// Longest copy of a copy code.
 copy_code_last :: #force_inline proc(copy: int) -> int #no_bounds_check {
 	return int(COPY_BASE[copy]) + 1 << COPY_EXTRA[copy] - 1
 }
 
-// Offers the nodes that copies of first..=last bytes from `at` reach a command
-// of `cost` bits: one copy code, so one cost, for all of them. `omit` is what a
-// dictionary word's copy length has over the bytes it covers.
 offer_sizes :: #force_inline proc(
 	o: ^Optimal,
 	at,
@@ -2165,13 +1907,10 @@ offer_sizes :: #force_inline proc(
 	}
 }
 
-// Keeps the cheapest starts, as many as `starts` holds, cheapest first and
-// the older first among equals.
 push_start :: #force_inline proc(starts: []Start, count: ^int, start: Start) #no_bounds_check {
 	slot := count^
 
 	if slot == len(starts) {
-		// Full: only a start cheaper than the dearest enters, in its place.
 		slot -= 1
 
 		if starts[slot].relative <= start.relative {
@@ -2194,8 +1933,6 @@ BYTE_ONES :: 0x0101010101010101
 BYTE_LOWS :: 0x7f7f7f7f7f7f7f7f
 RECENT_ALL :: 0xffff
 
-// Recent-distance candidates of the seven bytes around the newest distance,
-// farthest first, as bits by candidate number.
 RECENT_ORDER: [128]u16
 
 @(init)
@@ -2211,18 +1948,12 @@ fill_recent_order :: proc "contextless" () {
 	}
 }
 
-// One bit per byte of `word` that is zero, the first byte lowest.
 zero_bytes :: #force_inline proc(word: u64) -> int {
 	flags := ~((word & BYTE_LOWS + BYTE_LOWS) | word | BYTE_LOWS)
 
 	return int((flags >> 7) * 0x0102040810204080 >> 56)
 }
 
-// The recent-distance candidates, as bits by number, that have `best` bytes
-// in the byte the text has there: only those can go past `best`. Sixteen
-// candidates are seven bytes around each of the two newest distances and one
-// at each of the older two, so two words and two bytes answer for all. Every
-// candidate when a word would reach outside the text.
 recent_candidates :: #force_inline proc(
 	src: []u8,
 	ring: ^Ring,
@@ -2256,8 +1987,6 @@ recent_candidates :: #force_inline proc(
 				spread) &
 				127],
 		)
-		// The second newest distance has candidate 1 and, for its
-		// neighbours, 10 to 15 where the newest has 4 to 9.
 		set := near | (far & 1) << 1 | (far >> 4) << 10
 
 		if src[at - third] == value {
@@ -2274,7 +2003,6 @@ recent_candidates :: #force_inline proc(
 	}
 }
 
-// What the copies offered from one start at one node have in common.
 Offer :: struct {
 	at:       int,
 	position: int,
@@ -2282,12 +2010,10 @@ Offer :: struct {
 	reach:    int,
 	run:      int,
 	insert:   int,
-	// Cost up to the copy: the start, the literals and their extra bits.
 	base:     f64,
 	ring:     Ring,
 }
 
-// Offers the copies at the recent distances that are longer than `best`.
 recent_copies :: #force_inline proc(
 	src: []u8,
 	o: ^Optimal,
@@ -2362,12 +2088,10 @@ recent_copies :: #force_inline proc(
 			break
 		}
 
-		// Later candidates have to pass at the new length.
 		candidates &= recent_candidates(src, &offer.ring, position, best)
 	}
 }
 
-// Offers the cached matches of the node at their lengths from `shortest` up.
 cached_copies :: #force_inline proc(
 	o: ^Optimal,
 	offer: ^Offer,
@@ -2381,7 +2105,6 @@ cached_copies :: #force_inline proc(
 	for match in cached {
 		top := int(match.length)
 
-		// Nothing left to offer: the lengths it has are taken or ruled out.
 		if top < size {
 			continue
 		}
@@ -2399,7 +2122,6 @@ cached_copies :: #force_inline proc(
 			size = top
 		}
 
-		// A word is one copy, whose length says which word.
 		omit := int(match.copy_length) - top if word else 0
 
 		for size <= top {
@@ -2417,21 +2139,15 @@ cached_copies :: #force_inline proc(
 	}
 }
 
-// The scan for the shortest copy from a node that could still beat what
-// already reaches the nodes ahead: lengths below `shortest` cannot. The bound
-// is the cheapest command, one more bit per length-code bucket.
 Scan :: struct {
 	shortest:   int,
 	bucket:     int,
 	bucket_end: int,
-	// Bits the bound has gained so far.
 	raises:     int,
 }
 
-// The scan of the cheapest start at the node before, kept to go on from.
 Scanned :: struct {
 	at:       int,
-	// Its bound for the shortest copies.
 	floor:    f64,
 	shortest: int,
 }
@@ -2443,11 +2159,6 @@ scan_raise :: #force_inline proc(scan: ^Scan, floor: ^f64) {
 	scan.bucket *= 2
 }
 
-// Starts the scan at node `at` from what the node before found, when the
-// bound has not come down since: a node that was within the bound one byte
-// further from there is within it now, costs only ever falling, unless it
-// was the first of its bucket then, where the bound had one bit more. Those
-// few are looked at; the scan goes on after the last node known.
 scan_resume :: #force_inline proc(o: ^Optimal, scan: ^Scan, at: int, floor: ^f64) #no_bounds_check {
 	if o.scanned.at + 1 != at || floor^ < o.scanned.floor {
 		return
@@ -2468,7 +2179,6 @@ scan_resume :: #force_inline proc(o: ^Optimal, scan: ^Scan, at: int, floor: ^f64
 	scan.shortest = known
 }
 
-// Offers, from every start, the copies that begin at node `at`.
 relax :: proc(
 	e: ^Brotli_Encoder,
 	o: ^Optimal,
@@ -2480,11 +2190,8 @@ relax :: proc(
 ) #no_bounds_check {
 	costs := o.costs
 
-	// Below the top level only the cheapest start is extended.
 	matched := STARTS_MATCHED if e.level >= .Optimal else 1
 
-	// The starts come cheapest first, so no start's bound lies below that of
-	// the one before it and each scan goes on where the last one stopped.
 	scan := Scan{ 2, 4, 10, 0 }
 
 	for start, rank in starts {
@@ -2494,7 +2201,6 @@ relax :: proc(
 		lowest := arrival + f64(o.model.command_min)
 		floor := lowest
 
-		// One at a time, as the scan itself adds them: the sums must agree.
 		for _ in 0 ..< scan.raises {
 			floor += 1
 		}
@@ -2551,14 +2257,12 @@ shortest_path :: proc(
 	costs[0] = 0
 	nodes[0] = { ring = e.ring }
 	o.scanned = { at = -2 }
-	// Below the top level only the cheapest start is extended.
 	starts: [STARTS_RECENT]Start
 	kept := STARTS_RECENT if e.level >= .Optimal else 1
 	started := 0
 	skip := 0
 
 	for at in 0 ..< count {
-		// Only ends of commands that beat plain literals are worth starting from.
 		if costs[at] <= o.literal_sum[at] {
 			push_start(
 				starts[:kept],
@@ -2582,10 +2286,6 @@ shortest_path :: proc(
 		o.recent_long = 0
 		relax(e, o, starts[:started], at, start + at, limit, cached)
 
-		// A long match is taken whole: nothing inside it starts a copy. That
-		// holds for a long copy at a recent distance too, which the match
-		// cache may not hold: measuring it again at every node inside it
-		// would cost time quadratic in its length.
 		if len(cached) == 1 && int(cached[0].length) > OPTIMAL_LONG {
 			skip = int(cached[0].length) - 1
 		}
@@ -2595,7 +2295,6 @@ shortest_path :: proc(
 		}
 	}
 
-	// The block ends with whatever literals follow the cheapest last command.
 	last := 0
 	cheapest := math.INF_F64
 

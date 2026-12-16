@@ -92,18 +92,11 @@ Binding_Counters :: struct {
 	ran, dropped: int,
 }
 
-// A job whose charged allocator (budget.Binding) cannot be created is
-// refused at submission with the cause, Allocation_Failed here, and never
-// enters the queue: its lease is given back, the work stays the caller's
-// and drop never runs. Before, the pool queued it, skipped its function and
-// reported Failed as if the function had run. With an allocator the binding
-// is created at submission and waits in the slot for the worker.
 @(test)
 submit_refuses_a_job_whose_binding_cannot_be_created :: proc(t: ^testing.T) {
 	scope, se := budget.create_root({bytes = 1 << 20, jobs = 2})
 	assert(se == .None)
 	defer budget.release_scope(&scope)
-	// A pool as offload_init_scoped leaves it, without its threads.
 	p := Offload_Pool {
 		_allocator = context.allocator,
 		_epoch     = 1,
@@ -146,7 +139,6 @@ submit_refuses_a_job_whose_binding_cannot_be_created :: proc(t: ^testing.T) {
 	usage, _ = budget.snapshot(scope)
 	testing.expect_value(t, usage.used.jobs, u64(1))
 
-	// Give the handle back and take the job as a worker would.
 	testing.expect_value(t, offload_release(&handle), nil)
 	sync.lock(&p._mu)
 	index := p._ready[p._head]

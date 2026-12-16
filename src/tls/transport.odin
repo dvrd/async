@@ -1,32 +1,9 @@
 package tls
 
-// The blocking client's TCP transport: the fork's adapter (net.tcp_connection)
-// over the same net.TCP_Connection, with its own read and deadlines.
-//
-// The fork's read sets SO_RCVTIMEO before every recv and returns at once when
-// that fails. On Darwin a socket that received an RST refuses the option
-// (EINVAL) while octets that arrived before the reset are still unread in its
-// receive buffer, so a read with a deadline never saw them: the response a
-// server wrote just before it reset the connection was lost. Here a failed
-// timeout update is no reason to fail: the read waits for the socket with
-// poll for what remains of the deadline instead, then tries recv and reports
-// what recv says (the octets, then the reset).
-//
-// Setting a deadline applies its timeout to the socket at once, as the fork's
-// setters do, and clearing one clears it (SO_RCVTIMEO/SO_SNDTIMEO 0), so a
-// read or write with no deadline waits without a bound, as it did with the
-// fork's adapter; a reset socket that refuses the option still takes the
-// deadline (its recv and send no longer block anyway). A read with no deadline
-// that still meets a timeout left on the socket clears it again and waits
-// with poll, without a bound, rather than report Would_Block. As with the
-// fork's adapter, callers serialize a Conn's calls (see engine_set_read_deadline).
-
 import "core:net"
 import "core:sys/posix"
 import "core:time"
 
-// A Connection over tcp, which must stay at a stable address while it is used
-// (as for net.tcp_connection). Writes and close are the fork's.
 tcp_transport :: proc(tcp: ^net.TCP_Connection) -> net.Connection {
 	if tcp == nil {
 		return {}
@@ -44,22 +21,13 @@ tcp_transport :: proc(tcp: ^net.TCP_Connection) -> net.Connection {
 	}
 }
 
-// What a recv's result means for the read loop.
 Tcp_Recv_Step :: enum {
-	// Return count and the error as recv reported them (nil included).
 	Return,
-	// Recv again: a signal, or the receive timeout of a deadline still ahead.
 	Retry,
-	// The receive timeout of an earlier deadline fired with none set now:
-	// clear it, wait for the socket and recv again.
 	Wait_Without_Timeout,
-	// The receive timeout fired and the deadline has passed.
 	Deadline_Passed,
 }
 
-// The receive timeout (SO_RCVTIMEO) expires as EAGAIN, .Would_Block, which
-// is the deadline's and is handled here; .Timeout is ETIMEDOUT, the kernel
-// giving the connection up, and is returned as received.
 tcp_transport_recv_step :: proc(
 	recv_error: net.TCP_Recv_Error,
 	count: int,
@@ -104,8 +72,6 @@ tcp_transport_read :: proc(data: rawptr, dst: []u8) -> (n: int, err: net.Network
 				return 0, net.TCP_Recv_Error.Timeout
 			}
 
-			// Never a sub-millisecond positive timeout the OS could take for
-			// none at all (an unbounded wait).
 			remaining = max(remaining, time.Millisecond)
 			if option_error := net.set_option(tcp.socket, .Receive_Timeout, remaining);
 			   option_error != nil {
@@ -127,8 +93,6 @@ tcp_transport_read :: proc(data: rawptr, dst: []u8) -> (n: int, err: net.Network
 		case .Retry:
 			continue
 		case .Wait_Without_Timeout:
-			// A timeout of an earlier deadline the socket would not let go
-			// of: no deadline means no bound.
 			_ = net.set_option(tcp.socket, .Receive_Timeout, time.Duration(0))
 			if _, wait_error := tcp_transport_wait(tcp.socket, 0); wait_error != nil {
 				return 0, recv_error
@@ -152,9 +116,6 @@ tcp_transport_read :: proc(data: rawptr, dst: []u8) -> (n: int, err: net.Network
 	}
 }
 
-// Whether the socket became readable (or failed, or hung up: recv then says
-// which) within timeout, or with no bound when it is zero; an error when it
-// cannot be waited for at all.
 tcp_transport_wait :: proc(
 	socket: net.TCP_Socket,
 	timeout: time.Duration,
@@ -206,9 +167,6 @@ tcp_transport_set_write_deadline :: proc(data: rawptr, deadline: time.Time) -> n
 	return nil
 }
 
-// The timeout deadline calls for, on the socket now: none for the zero
-// deadline, what remains (at least 1 ms) otherwise. A socket that refuses it
-// (EINVAL once reset, on Darwin) keeps the deadline all the same.
 tcp_transport_apply :: proc(
 	tcp: ^net.TCP_Connection,
 	option: net.Socket_Option,

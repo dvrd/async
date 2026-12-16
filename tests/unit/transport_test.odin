@@ -11,14 +11,12 @@ import budget "budget"
 import rt "runtime"
 import tls_api "tls"
 
-// A deadline converts to a tick and to wall time and back within one runtime,
-// to within the time the conversions themselves take.
 @(test)
 deadline_conversions_round_trip :: proc(t: ^testing.T) {
 	r: Runtime
 	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 	defer testing.expect(t, destroy(&r) == nil)
-	slack :: 500 * time.Millisecond // Ten times the conversions; a busy runner stalls longer than 50 ms.
+	slack :: 500 * time.Millisecond
 
 	d := deadline_after(&r, 2 * time.Second)
 	tick := deadline_to_tick(&r, d)
@@ -35,7 +33,6 @@ deadline_conversions_round_trip :: proc(t: ^testing.T) {
 	testing.expect_value(t, again.epoch, r.epoch)
 	testing.expectf(t, abs(again.at - d.at) < i64(slack), "time round trip off by %v", again.at - d.at)
 
-	// Zero is no deadline both ways, and never expires.
 	testing.expect_value(t, deadline_to_tick(&r, {}), time.Tick{})
 	testing.expect_value(t, deadline_to_time(&r, {}), time.Time{})
 	testing.expect_value(t, deadline_from_tick(&r, {}), Deadline{})
@@ -48,8 +45,6 @@ deadline_conversions_round_trip :: proc(t: ^testing.T) {
 	testing.expect(t, deadline_expired(&r, deadline_from_tick(&r, time.tick_add(time.tick_now(), -time.Second))))
 }
 
-// A deadline from another runtime's epoch means nothing on this clock: it
-// converts as already expired.
 @(test)
 deadline_of_another_runtime_is_expired :: proc(t: ^testing.T) {
 	a, b: Runtime
@@ -61,7 +56,6 @@ deadline_of_another_runtime_is_expired :: proc(t: ^testing.T) {
 
 	elsewhere := deadline_after(&b, time.Hour)
 	testing.expect(t, deadline_expired(&a, elsewhere))
-	// Read the clock after converting: the result is already behind it.
 	tick := deadline_to_tick(&a, elsewhere)
 	testing.expect(t, tick != {} && time.tick_diff(time.tick_now(), tick) < 0)
 	wall := deadline_to_time(&a, elsewhere)
@@ -77,8 +71,6 @@ net_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 		cause: net.Network_Error,
 		want:  Error,
 	}
-	// Each cause is the per-call enum core:net reported, as it is; is_timeout
-	// tells the timeouts.
 	cases := []Case {
 		{net.TCP_Recv_Error.Timeout, net.TCP_Recv_Error.Timeout},
 		{net.TCP_Send_Error.Timeout, net.TCP_Send_Error.Timeout},
@@ -115,16 +107,12 @@ tls_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, error_from_tls(io.Error.EOF), .EOF)
 	allocation := error_from_tls(mem.Allocator_Error.Out_Of_Memory)
 	testing.expect_value(t, allocation, mem.Allocator_Error.Out_Of_Memory)
-	// A certificate or handshake failure, and invalid peer data, are
-	// Protocol_Failed (docs/errors.md, row 17).
 	protocol_failed := net.Connection_Error.Protocol_Failed
 	failures := []TLS_Error{tls_api.Protocol_Error.Bad_Certificate, io.Error.Unknown, io.Error.Unexpected_EOF, tls_api.General_Error.Early_Data_Rejected}
 	for failure in failures {
 		e := error_from_tls(failure)
 		testing.expectf(t, e == protocol_failed, "%v -> %v", failure, e)
 	}
-	// A configuration the engine refused is the caller's (row 16), and the
-	// other local General_Errors each take their row.
 	Row :: struct {
 		failure: TLS_Error,
 		want:    Error,
@@ -140,23 +128,18 @@ tls_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 		{tls_api.General_Error.Limit_Exceeded, .Capacity},
 		{tls_api.General_Error.Address_Refused, .Policy_Refused},
 		{tls_api.General_Error.Name_Resolution_Failed, net.Resolve_Error.Unable_To_Resolve},
-		// The system failed the engine without an error number: the cause.
 		{tls_api.General_Error.Clock_Unavailable, TLS_General_Error.Clock_Unavailable},
 	}
 	for row in rows {
 		e := error_from_tls(row.failure)
 		testing.expectf(t, e == row.want, "%v -> %v", row.failure, e)
 	}
-	// A core:net cause the engine kept as a whole net.Network_Error (a
-	// socket closed or shut down under it) is unpacked to itself (row 20),
-	// not reported as the peer breaking the protocol.
 	shut := error_from_tls(net.Network_Error(net.Shutdown_Error.Connection_Closed))
 	testing.expect_value(t, shut, net.Shutdown_Error.Connection_Closed)
 	closed := error_from_tls(net.Network_Error(net.TCP_Recv_Error.Connection_Closed))
 	testing.expect_value(t, closed, net.TCP_Recv_Error.Connection_Closed)
 }
 
-// The facade's declarations keep the shapes plans 021-024 build on.
 @(test)
 transport_declares_the_stream_interface :: proc(t: ^testing.T) {
 	testing.expect(t, ALPN_HTTP1 == "http/1.1")
@@ -197,8 +180,6 @@ transport_declares_the_stream_interface :: proc(t: ^testing.T) {
 	testing.expect(t, expired != nil && from_net != nil && from_tls != nil)
 }
 
-// stream_write_parts refuses a Stream that is missing or was never begun, as
-// stream_write does, whatever the parts.
 @(test)
 stream_write_parts_needs_an_open_stream :: proc(t: ^testing.T) {
 	data := [3]u8{1, 2, 3}
@@ -212,7 +193,6 @@ stream_write_parts_needs_an_open_stream :: proc(t: ^testing.T) {
 	testing.expect(t, n == 0 && error == .Not_Initialized)
 }
 
-// A Stream that is missing, never begun or copied from another is not idle.
 @(test)
 stream_idle_is_false_without_an_open_stream :: proc(t: ^testing.T) {
 	testing.expect(t, !stream_idle(nil))
@@ -220,9 +200,6 @@ stream_idle_is_false_without_an_open_stream :: proc(t: ^testing.T) {
 	testing.expect(t, !stream_idle(&s))
 }
 
-// A begin that fails leaves the Stream holding only its failure
-// (docs/errors.md, section 2): stream_failure reads it, a new begin starts
-// over instead of answering .Already_Initialized, stream_destroy zeroes it.
 @(test)
 failed_begin_keeps_its_failure :: proc(t: ^testing.T) {
 	_, error, restarted := run_on_task(t, proc(p: ^Wait_Probe) {
@@ -237,8 +214,6 @@ failed_begin_keeps_its_failure :: proc(t: ^testing.T) {
 		}
 		_ = stream_unwind(s, General_Error.Invalid_Config, tls_api.Certificate_Error.Key_Mismatch)
 		p.error = s._error
-		// stream_failure gives the certificate cause; stream_tls_failure keeps
-		// the TLS error.
 		p.flag = stream_failure(s) == Certificate_Error.Key_Mismatch &&
 			stream_tls_failure(s) == TLS_Error(tls_api.Certificate_Error.Key_Mismatch) &&
 			stream_begin_check(s, &p.task) == nil
@@ -249,8 +224,6 @@ failed_begin_keeps_its_failure :: proc(t: ^testing.T) {
 	testing.expect(t, restarted, "the TLS failure is kept, a new begin may start, destroy zeroes it")
 }
 
-// Closing a Stream that failed keeps its failure: an operation after the
-// close reports what broke it, not .Handle_Closed.
 @(test)
 stream_close_keeps_a_failure :: proc(t: ^testing.T) {
 	_, error, kept := run_on_task(t, proc(p: ^Wait_Probe) {
@@ -278,8 +251,6 @@ stream_close_keeps_a_failure :: proc(t: ^testing.T) {
 	testing.expect(t, kept, "the failure outlives the close")
 }
 
-// The runtime Error a bridge kept when core:net could not carry it is what the
-// Stream returns for the Unknown the TLS engine reported.
 @(test)
 stream_net_error_returns_the_kept_cause :: proc(t: ^testing.T) {
 	s: Stream
@@ -292,8 +263,6 @@ stream_net_error_returns_the_kept_cause :: proc(t: ^testing.T) {
 	testing.expect_value(t, stream_net_error(&s, net.TCP_Recv_Error.Timeout), .Deadline_Exceeded)
 }
 
-// Creating a Stream counts its record and its staging buffer, and destroying
-// it gives those bytes back. It holds no outgoing buffer until it writes.
 @(test)
 server_gauge_counts_a_streams_staging :: proc(t: ^testing.T) {
 	gauge: Load_Gauge
@@ -317,10 +286,6 @@ server_gauge_counts_a_streams_staging :: proc(t: ^testing.T) {
 	testing.expect_value(t, load_gauge_bytes(&gauge), i64(0))
 }
 
-// A write's outgoing buffer is one record's for a write up to it and a
-// batch's past it, whole records of the write up to STREAM_TLS_WRITE_BYTES;
-// it comes from the Stream's records when it has them, else its allocator,
-// and goes back zeroed.
 @(test)
 stream_tls_outgoing_is_taken_per_write :: proc(t: ^testing.T) {
 	gauge: Load_Gauge
@@ -362,7 +327,6 @@ stream_tls_outgoing_is_taken_per_write :: proc(t: ^testing.T) {
 	defer tls_record_pool_destroy(&pool)
 	records: TLS_Record_Source
 	tls.records = tls_record_source_init(&records, &pool, context.allocator)
-	// On a worker, whose shard serves the take.
 	saved := rt._worker_number
 	rt._worker_number = 1
 	defer rt._worker_number = saved
@@ -376,16 +340,12 @@ stream_tls_outgoing_is_taken_per_write :: proc(t: ^testing.T) {
 	buffer := raw_data(tls.outgoing)
 	stream_tls_outgoing_give(tls, allocator)
 	testing.expect_value(t, records.held, 0)
-	// A peek into the given slot, past the pool's link.
 	sanitizer.address_unpoison(buffer[:2 * TLS_MAX_PLAINTEXT])
 	last := 2 * TLS_MAX_PLAINTEXT - 1
 	testing.expect(t, buffer[size_of(budget.Block_Link)] == 0 && buffer[last] == 0, "zeroed")
 	tls.records = {}
 }
 
-// A batch's outgoing buffer the pool refuses (the connection's scope has no
-// room for it) falls back to one record's, so the write still goes out, a
-// record at a time; only a refused record's fails the write.
 @(test)
 stream_tls_outgoing_falls_back_to_one_record :: proc(t: ^testing.T) {
 	scope, created := budget.create_root({ bytes = TLS_RECORD_BYTES })
@@ -426,9 +386,6 @@ stream_tls_outgoing_falls_back_to_one_record :: proc(t: ^testing.T) {
 	testing.expect_value(t, records.held, 0)
 }
 
-// With the batch pool empty (plan 148: an empty pool refuses as a full
-// scope does), a write's outgoing buffer falls back to one record of the
-// connection's unit.
 @(test)
 stream_tls_outgoing_falls_back_to_a_record_when_the_batches_run_out :: proc(t: ^testing.T) {
 	gauge: Load_Gauge
@@ -459,9 +416,6 @@ stream_tls_outgoing_falls_back_to_a_record_when_the_batches_run_out :: proc(t: ^
 	tls_record_source_end(&records)
 }
 
-// A Stream waits for records only over TLS, and only while its outgoing
-// take queued for a unit (or its engine stalled for one): never a cleartext
-// Stream.
 @(test)
 stream_waits_for_records_only_while_a_take_waits :: proc(t: ^testing.T) {
 	plain: Stream
@@ -476,8 +430,6 @@ stream_waits_for_records_only_while_a_take_waits :: proc(t: ^testing.T) {
 	testing.expect(t, stream_waits_for_records(&stream), "a queued outgoing take")
 }
 
-// A read the TLS engine refuses because its transport closed is the Stream's
-// .Handle_Closed, as for a refused write, not core:net's raw Closed.
 @(test)
 stream_tls_submit_read_maps_a_refused_read_as_the_stream_does :: proc(t: ^testing.T) {
 	engine := new(tls_api.Async_Conn)
@@ -496,7 +448,6 @@ stream_tls_submit_read_maps_a_refused_read_as_the_stream_does :: proc(t: ^testin
 	testing.expect_value(t, tls.read_error, net.Network_Error(net.Connection_Error.Closed))
 }
 
-// A read that ends a linger says why: the peer's end, or a failure.
 @(test)
 linger_end_of_read_tells_the_peers_end_from_a_failure :: proc(t: ^testing.T) {
 	testing.expect_value(t, linger_end_of_read(.EOF), Linger_End.Peer_Closed)
@@ -504,10 +455,6 @@ linger_end_of_read_tells_the_peers_end_from_a_failure :: proc(t: ^testing.T) {
 	testing.expect_value(t, linger_end_of_read(net.TCP_Recv_Error.Connection_Closed), Linger_End.Read_Failed)
 }
 
-// stream_linger records why it ended: a failed read before its bound, its
-// bound once that passed whatever the read found, and nothing for a Stream
-// that never lingered. stream_linger_end reads the record. The Stream's
-// socket names no descriptor, so every read fails.
 @(test)
 stream_linger_records_why_it_ended :: proc(t: ^testing.T) {
 	r: Runtime
@@ -544,7 +491,6 @@ stream_linger_records_why_it_ended :: proc(t: ^testing.T) {
 	testing.expect(t, failed._linger.done)
 	testing.expect_value(t, stream_linger_end(&failed), Linger_End.None)
 
-	// A bridged Stream's linger is its bridge's.
 	b: Stream_Bridge
 	b.transport.linger_ended = .Peer_Closed
 	bridged := Stream {
@@ -553,11 +499,6 @@ stream_linger_records_why_it_ended :: proc(t: ^testing.T) {
 	testing.expect_value(t, stream_linger_end(&bridged), Linger_End.Peer_Closed)
 }
 
-// A lazy Stream (an accepted TLS server's) holds no staging until its engine
-// has plaintext for a read: then it takes a record buffer from its records,
-// counted and charged as they are, falling back to its allocator, counted on
-// the gauge, when it has none. It gives the buffer back once read, with what
-// the read wrote zeroed, so the next connection to take it sees none of it.
 @(test)
 stream_tls_lazy_staging_is_held_only_while_unread :: proc(t: ^testing.T) {
 	gauge: Load_Gauge
@@ -575,7 +516,6 @@ stream_tls_lazy_staging_is_held_only_while_unread :: proc(t: ^testing.T) {
 	idle := load_gauge_bytes(&gauge)
 	testing.expect(t, tls.staging == nil, "no staging until a read has plaintext")
 
-	// No records: the Stream's allocator, counted on the gauge.
 	staging := stream_tls_staging_take(&stream)
 	testing.expect_value(t, len(staging), STREAM_DEFAULT_STAGING)
 	testing.expect(t, load_gauge_bytes(&gauge) - idle >= i64(TLS_RECORD_BYTES), "counted on the gauge")
@@ -584,7 +524,6 @@ stream_tls_lazy_staging_is_held_only_while_unread :: proc(t: ^testing.T) {
 	testing.expect(t, tls.staging == nil, "given back")
 	testing.expect_value(t, load_gauge_bytes(&gauge), idle)
 
-	// From the records, on a worker, so the buffer stays a spare to look at.
 	pool_gauge: Load_Gauge
 	pool: TLS_Record_Pool
 	region := tls_records_test_pool(t, &pool, &pool_gauge, TLS_UNIT_RECORDS, 1)
@@ -599,30 +538,22 @@ stream_tls_lazy_staging_is_held_only_while_unread :: proc(t: ^testing.T) {
 	staging = stream_tls_staging_take(&stream)
 	testing.expect_value(t, records.held, TLS_RECORD_BYTES)
 	testing.expect_value(t, load_gauge_bytes(&gauge), idle)
-	// A read the engine completed and the Stream has not read yet: zeroed
-	// too when the Stream goes before it reads it.
 	copy(staging, "secret request")
 	tls.read.result.count = len("secret request")
 	buffer := raw_data(staging)
 	stream_tls_staging_give(tls, allocator)
 	testing.expect_value(t, records.held, 0)
-	// A peek into the given slot: the pool poisoned it and keeps its link
-	// in the first octets.
 	sanitizer.address_unpoison(buffer[:len("secret request")])
 	for i in size_of(budget.Block_Link) ..< len("secret request") {
 		testing.expectf(t, buffer[i] == 0, "byte %d not zeroed", i)
 	}
 
-	// Taken again: a record of a new unit.
 	again := stream_tls_staging_take(&stream)
 	testing.expect(t, len(again) > 0, "taken again")
 	tls.read.result.count = 0
 	stream_tls_staging_give(tls, allocator)
 }
 
-// A records scope with no room refuses the staging: the take comes back
-// empty, which fails the connection as a refused record buffer does, and
-// takes nothing from the pool.
 @(test)
 stream_tls_lazy_staging_refused_by_the_scope_takes_nothing :: proc(t: ^testing.T) {
 	scope, created := budget.create_root({ bytes = 1024 })
@@ -654,9 +585,6 @@ stream_tls_lazy_staging_refused_by_the_scope_takes_nothing :: proc(t: ^testing.T
 	testing.expect_value(t, budget.sharded_pool_view(&pool.records, "").used, 0)
 }
 
-// A read the engine started and never completed may have copied plaintext
-// into the staging without reporting it (abandon resets its count): the
-// whole buffer goes back zeroed.
 @(test)
 stream_tls_lazy_staging_of_an_unfinished_read_goes_back_zeroed :: proc(t: ^testing.T) {
 	stream: Stream
@@ -688,7 +616,6 @@ stream_tls_lazy_staging_of_an_unfinished_read_goes_back_zeroed :: proc(t: ^testi
 	stream_tls_staging_give(tls, context.allocator)
 	tls.read_started = false
 	testing.expect_value(t, records.held, 0)
-	// A peek into the given slot, past the pool's link.
 	sanitizer.address_unpoison(buffer[:STREAM_DEFAULT_STAGING])
 	zero := 0
 	for i in size_of(budget.Block_Link) ..< STREAM_DEFAULT_STAGING {

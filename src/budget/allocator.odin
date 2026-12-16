@@ -6,7 +6,6 @@ import "core:encoding/endian"
 import "core:mem"
 import "core:sync"
 
-// What the allocator itself refuses.
 Allocator_Error :: enum {
 	None,
 	Invalid_Config,
@@ -15,42 +14,22 @@ Allocator_Error :: enum {
 	Invalid_Argument,
 	Overflow,
 	Unsupported_Mode,
-	// A fixed pool (block_pool_init_fixed) has no free slot: the share of
-	// memory_limit planned for it is in use. A normal, counted event, never a
-	// failure of the process.
 	Exhausted,
 }
 
-// The package's error. The variant says who refused: the scope
-// (Scope_Error: Limit_Exceeded, Closed, ...), the allocator bound to it
-// (Allocator_Error) or the backing or metadata allocator behind that
-// (mem.Allocator_Error). The scope procedures return Scope_Error alone. Some
-// member names exist in more than one variant (Invalid_Handle, Overflow,
-// Invalid_Pointer, ...): compare those with the enum's name, as in
-// error == Allocator_Error.Overflow.
 Error :: union #shared_nil {
 	Scope_Error,
 	Allocator_Error,
 	mem.Allocator_Error,
 }
 
-// The granularity at which a Binding charges its default scope when its
-// Config sets none.
 DEFAULT_CHARGE_BLOCK :: 4096
 
 Config :: struct {
-	// Zero selects the process heap. backing must provide thread-safe alloc/free
-	// and individually release valid storage. Metadata survives every allocation.
 	backing, metadata_allocator: mem.Allocator,
-	// The Binding charges its default scope in blocks of this many bytes and
-	// serves allocations from what it charged, so the scope's lock is taken
-	// once per block, not twice per allocation. Zero selects
-	// DEFAULT_CHARGE_BLOCK. See State.
 	charge_block:                u64,
 }
 
-// Copies are aliases. Retain a separate owner before publishing a Binding to
-// another thread. Each allocation also retains it until actual backing release.
 Binding :: struct {
 	_state: ^State,
 }
@@ -58,19 +37,10 @@ Binding :: struct {
 Stats :: struct {
 	allocations, backing_bytes, peak_backing_bytes: u64,
 	rejected, allocation_failures, metadata_bytes:  u64,
-	// Charged to the default scope beyond what the allocations hold: at most
-	// one charge block.
 	spare_bytes:                                    u64,
-	// Why the scope refused the latest rejected allocation (Limit_Exceeded,
-	// Closed, ...); .None until one is refused. mem.Allocator reports every
-	// refusal as Out_Of_Memory, so this is the reason a plain make lost.
 	last_rejection:                                 Scope_Error,
 }
 
-// The refusals that budget allocators made on one thread: how many so far and
-// why the latest was refused. Stats.rejected counts every thread that shares a
-// Binding, so a count read before and after an allocation can move for another
-// thread's refusal; this one moves only for the calling thread's.
 Thread_Rejections :: struct {
 	count: u64,
 	last:  Scope_Error,
@@ -78,35 +48,16 @@ Thread_Rejections :: struct {
 
 @(thread_local)
 thread_refusals: Thread_Rejections
-// The calling thread's refusals, of every budget allocator. Read it before an
-// allocation and after: a larger count means a scope refused that allocation,
-// for the reason in last.
 thread_rejections :: proc() -> Thread_Rejections {
 	return thread_refusals
 }
 
-// scope is borrowed until this allocation is freed/rebound/resized. Independent
-// operations on one allocation must be externally serialized, like ordinary free.
 Allocation_Info :: struct {
 	scope:           Scope,
 	size, alignment: int,
 	backing_bytes:   u64,
 }
 
-// A Binding's state. An allocation in the default scope is charged through
-// credit, one lease on that scope that covers every such allocation plus
-// spare bytes charged ahead. An allocation takes its cost from spare; when
-// spare is short, credit grows by whole charge blocks in one section under the
-// scope's root lock, or by just the shortfall when a block no longer fits, so
-// a limit refuses at the same byte it would if each allocation were charged
-// alone. A free gives its cost back to spare, and spare beyond one block is
-// refunded. The scope therefore sees the bytes the Binding's allocations
-// hold, rounded up by at most one charge block. An allocation in any other
-// scope (resize after a rebind) carries a lease of its own, as does one moved
-// by rebind_allocation.
-//
-// Under mu: references, credit, spare, the registry (first, registered) and
-// stats.
 State :: struct {
 	references:                  i64,
 	mu:                          sync.Mutex,
@@ -117,33 +68,18 @@ State :: struct {
 	stats:                       Stats,
 	credit:                      Lease,
 	spare, block:                u64,
-	// Set when the Binding's owner closed it (binding_close): allocating from
-	// it after that breaks the owner's contract, which test and debug builds
-	// stop. Atomic.
 	closed:                      bool,
-	// The key of every header's check, from the system's entropy source, so
-	// a header the Binding did not write (forged, or the bytes in front of a
-	// wrong pointer) fails header_of, and one leaked header does not give the
-	// key away.
 	cookie:                      [2]u64,
 }
 
-// Sits immediately before the pointer the caller sees, so free and resize
-// find it in one step. The registry list serves only the lookups that take
-// an arbitrary pointer (allocation_info, query_info), which never read memory
-// before a pointer they have not found in it.
 Header :: struct {
 	previous, next:  ^Header,
-	// nil once the allocation is being freed.
 	binding:         ^State,
 	storage:         []u8,
 	data:            rawptr,
 	size, alignment: int,
 	cost:            u64,
-	// Zero when the allocation is charged through the Binding's credit.
 	lease:           Lease,
-	// header_check of every field above; header_seal rewrites it after each
-	// change, under the Binding's mu.
 	check:           u64,
 }
 
@@ -176,9 +112,6 @@ create :: proc(scope: Scope, config: Config = {}) -> (Binding, Error) {
 	return { state }, {}
 }
 
-// Marks the Binding closed by its owner: no allocation may come from it
-// after this, from any holder of its allocator, though what it gave may
-// still be freed. Test and debug builds stop a later allocation with ensure.
 binding_close :: proc(source: Binding) {
 	if source._state != nil do sync.atomic_store(&source._state.closed, true)
 }
@@ -248,9 +181,6 @@ release_state :: proc(state: ^State) {
 	free(state, metadata)
 }
 
-// Takes cost from spare, charging more blocks when spare is short. Under mu.
-// A closed scope refuses even when spare would cover cost, as it refuses a
-// charge.
 take_credit :: proc(state: ^State, cost: u64) -> Scope_Error {
 	if state.spare >= cost && !path_closed(state.default_scope._node) {
 		state.spare -= cost
@@ -271,7 +201,6 @@ take_credit :: proc(state: ^State, cost: u64) -> Scope_Error {
 	return .None
 }
 
-// Gives cost back to spare and refunds what passes one block. Under mu.
 give_credit :: proc(state: ^State, cost: u64) {
 	state.spare += cost
 	if state.spare <= state.block do return
@@ -279,18 +208,10 @@ give_credit :: proc(state: ^State, cost: u64) {
 	refund := state.spare - state.block
 	refunded := replace(&state.credit, { bytes = held.bytes - refund })
 
-	// A smaller charge is always admitted, closed scope or not.
 	assert(refunded == .None)
 	state.spare = state.block
 }
 
-// The header in front of pointer when pointer is a live allocation of
-// state's; nil for one of another Binding's, or one being freed. pointer
-// must come from a Binding's allocator. Bytes that name state but were not
-// sealed by it (a forged header, an interior pointer into an allocation whose
-// data looks like one, a header overwritten since) fail the check: memory
-// corruption, which ensure stops even with assertions off. Read under mu,
-// because registering a neighbour rewrites a header's links and seal.
 header_of :: proc(state: ^State, pointer: rawptr) -> ^Header {
 	if pointer == nil do return nil
 	header := cast(^Header)(uintptr(pointer) - size_of(Header))
@@ -301,26 +222,15 @@ header_of :: proc(state: ^State, pointer: rawptr) -> ^Header {
 	return header
 }
 
-// Whether header is one state sealed for pointer.
 header_valid :: proc(state: ^State, header: ^Header, pointer: rawptr) -> bool {
 	return header.data == pointer && header.check == header_check(state, header)
 }
 
-// The process's secret, from the system's entropy source once, and how many
-// times it was drawn (once). A process that forks shares it with its child:
-// the child's Bindings still get keys of their own (serial and address), and
-// neither process learns the other's keys without the secret.
 binding_secret: [siphash.KEY_SIZE]u8
 binding_secret_once: sync.Once
 binding_secret_draws: int
-// Counts Bindings, so no two derive the same key.
 binding_serial: u64
 
-// A Binding's header key: SipHash-2-4 keyed by the process secret over the
-// Binding's serial number, address and the key half. A keyed PRF, so a
-// leaked key with a guess of its inputs does not give the secret away; no
-// system call after the first draw, so a Binding per request or stream
-// costs none.
 binding_key :: proc(state: ^State) -> [2]u64 {
 	sync.once_do(&binding_secret_once, proc() {
 		rt.rand_bytes(binding_secret[:])
@@ -347,9 +257,6 @@ header_seal :: proc(state: ^State, header: ^Header) {
 	header.check = header_check(state, header)
 }
 
-// A keyed, non-linear mix of every field of header but check: each word is
-// folded in with a multiply and shifts, between the two halves of the
-// Binding's key.
 header_check :: proc(state: ^State, header: ^Header) -> u64 {
 	words := [?]u64{
 		u64(uintptr(header.previous)),
@@ -386,8 +293,6 @@ header_scope :: proc(state: ^State, header: ^Header) -> Scope {
 	return scope_of(header.lease)
 }
 
-// Registry lookup never probes memory before an arbitrary/interior input pointer.
-// The allocation owner serializes free/rebind/resize and preserves its lifetime.
 find_header :: proc(state: ^State, pointer: rawptr) -> ^Header {
 	sync.lock(&state.mu); defer sync.unlock(&state.mu)
 	header := state.first
@@ -452,7 +357,6 @@ rebind_allocation :: proc(
 		return {}
 	}
 
-	// Charged through credit: move its cost into a lease of its own first.
 	sync.lock(&state.mu)
 	defer sync.unlock(&state.mu)
 	own, split_error := split(&state.credit, { bytes = header.cost })
@@ -472,13 +376,10 @@ rebind_allocation :: proc(
 	return {}
 }
 
-// How a chunk's storage relates to its budget. At most one field is set. A
-// chunk without a release callback leaves it zero, unless its storage is
-// already charged within allocator_scope.
 Chunk_Backing :: struct {
-	allocator:             mem.Allocator, // the allocator release returns storage to
-	allocator_scope:       Scope, // storage already charged within this scope
-	release_frees_storage: bool, // release physically frees the whole storage
+	allocator:             mem.Allocator,
+	allocator_scope:       Scope,
+	release_frees_storage: bool,
 }
 
 Admission_Error :: enum {
@@ -487,13 +388,6 @@ Admission_Error :: enum {
 	Budget_Rejected,
 }
 
-// Decides how a chunk's whole storage is charged to scope. Arena storage
-// is never admitted: an exchange could outlive the arena's next clear. An unscoped caller
-// or empty storage is accepted without charge, as is storage already charged
-// within a scope that covers scope. A managed whole allocation is rebound to
-// scope: previous is its old scope, retained so the caller can release it once
-// it has taken the chunk. Other storage is charged with a new lease for its
-// length. budget is set only when error is .Budget_Rejected.
 admit_chunk :: proc(
 	scope: Scope,
 	storage: []u8,
@@ -512,9 +406,6 @@ admit_chunk :: proc(
 	if backing.allocator_scope != (Scope{}) do modes += 1
 	if backing.release_frees_storage do modes += 1
 	if modes > 1 do return {}, {}, .Invalid, .None
-	// Arena storage lives until the arena clears, to which no exchange's
-	// lifetime is tied: a chunk could outlive it, whatever scope charges it,
-	// managed or not. Never admitted.
 	if is_arena_allocator(allocator) || is_arena_allocator(backing.allocator) {
 		return {}, {}, .Invalid, .None
 	}
@@ -524,7 +415,6 @@ admit_chunk :: proc(
 	}
 
 	if backing.allocator_scope != (Scope{}) {
-		// A managed allocation carries its own scope; it cannot also claim one.
 		if is_managed_allocator(allocator) || !covers(backing.allocator_scope, scope) {
 			return {}, {}, .Invalid, .None
 		}
@@ -561,8 +451,6 @@ admit_chunk :: proc(
 			return {}, {}, .Invalid, .None
 		}
 
-		// Hold the old scope through the caller's infallible commit, preventing
-		// metadata-free callback reentry before the source owner moves.
 		return {}, old, .None, .None
 	}
 
@@ -574,9 +462,6 @@ admit_chunk :: proc(
 	return charge, {}, .None, .None
 }
 
-// Callback-free identities for common aggregating allocators, whose free does
-// not return a single allocation's storage. Other allocators are trusted to
-// release individual whole allocations.
 is_cached_allocator :: proc(allocator: mem.Allocator) -> bool {
 	return(
 		allocator.procedure == mem.arena_allocator_proc ||
@@ -587,8 +472,6 @@ is_cached_allocator :: proc(allocator: mem.Allocator) -> bool {
 	)
 }
 
-// Recognizes a direct managed allocator only. The returned default scope is
-// borrowed; keep an allocator owner/allocation alive or retain_allocator first.
 allocator_scope :: proc(source: mem.Allocator) -> (Scope, bool) {
 	if !is_managed_allocator(source) do return {}, false
 	return (cast(^State)source.data).default_scope, true
@@ -602,25 +485,11 @@ retain_allocator :: proc(source: mem.Allocator) -> (Binding, Error) {
 	return { state }, {}
 }
 
-// Retains allocator's Binding if it is a Binding's allocator; the zero Binding
-// and no error otherwise. Release it with binding_release.
 pin_allocator :: proc(allocator: mem.Allocator) -> (Binding, Error) {
 	if !is_managed_allocator(allocator) do return {}, {}
 	return retain_allocator(allocator)
 }
 
-// Allocates size zeroed bytes from allocator and says why it failed.
-// - For a Binding's allocator it retains the Binding for the call and charges
-//   through allocate. A refusal then is the scope's error
-//   (the Scope_Error variant) instead of the Out_Of_Memory that mem.Allocator
-//   reports. The allocation holds its own reference to the Binding, so the
-//   caller may release its handle first; free it through the Binding's
-//   allocator or deallocate.
-// - Any other allocator is called directly. A grant that comes with an error,
-//   or has the wrong length or alignment, is freed and reported as the
-//   allocator's mem.Allocator_Error (.Out_Of_Memory when it gave none).
-// Zero size returns nil and no error. Negative size, a non-power-of-two
-// alignment or an allocator without a procedure returns .Invalid_Argument.
 allocate_pinned :: proc(
 	allocator: mem.Allocator,
 	size: int,
@@ -650,7 +519,6 @@ allocate_pinned :: proc(
 	   len(storage) != size ||
 	   raw_data(storage) == nil ||
 	   uintptr(raw_data(storage)) % uintptr(alignment) != 0 {
-		// A failed allocator may still report storage: return that exact extent.
 		if raw_data(storage) != nil do _ = mem.free_bytes(storage, allocator)
 		if error == nil do error = .Out_Of_Memory
 		return nil, error
@@ -659,8 +527,6 @@ allocate_pinned :: proc(
 	return storage, {}
 }
 
-// The standard allocator enum cannot carry budget errors. Both a denied budget
-// and backing OOM map to Out_Of_Memory; use typed allocate/resize for attribution.
 allocator_proc :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -672,7 +538,6 @@ allocator_proc :: proc(
 	[]u8,
 	mem.Allocator_Error,
 ) {
-	// Empty moved owners may be destroyed after their Binding owner retires.
 	if mode == .Free && old_memory == nil do return nil, nil
 	if mode == .Query_Features {
 		if old_memory == nil do return nil, .Invalid_Argument
@@ -772,8 +637,6 @@ allocator_error :: proc(error: Error) -> mem.Allocator_Error {
 	return .Invalid_Argument
 }
 
-// A zero-byte request returns nil without charge. Backing cost includes the full
-// requested payload, inline header and maximum alignment padding, not RSS.
 allocation_cost :: proc(size, alignment: int) -> (u64, Error) {
 	if size < 0 || alignment < 1 || !mem.is_power_of_two(uintptr(alignment)) {
 		return 0, Allocator_Error.Invalid_Argument
@@ -841,8 +704,6 @@ allocate_in_scope :: proc(
 	   len(storage) != int(cost) ||
 	   raw_data(storage) == nil ||
 	   uintptr(raw_data(storage)) % uintptr(max(alignment, align_of(Header))) != 0 {
-		// An error does not transfer disposal responsibility back to the
-		// allocator. Release every reported grant before dropping its charge.
 		if raw_data(storage) != nil do delete(storage, state.backing)
 		if ae == nil do ae = .Out_Of_Memory
 		refund(state, &lease, cost)
@@ -873,7 +734,6 @@ allocate_in_scope :: proc(
 	return result, {}
 }
 
-// Returns cost to credit, or releases lease when the allocation had one.
 refund :: proc(state: ^State, lease: ^Lease, cost: u64) {
 	if lease._node != nil {
 		release(lease)
@@ -916,9 +776,6 @@ record_failure :: proc(state: ^State, allocation: bool, rejection: Scope_Error) 
 	}
 }
 
-// Successful free removes provenance before calling the backing allocator, then
-// releases its lease after the backing has actually been returned. A valid
-// backing Free must succeed; non-consuming operational errors preserve ownership.
 deallocate :: proc(source: Binding, whole_base: rawptr) -> Error {
 	if whole_base == nil do return {}
 	if source._state == nil do return Allocator_Error.Invalid_Handle
@@ -936,7 +793,6 @@ free_header :: proc(state: ^State, header: ^Header) -> Error {
 	error := delete(storage, state.backing)
 
 	if error != nil {
-		// Standard backing failure is non-consuming. Keep header/lease/ref alive.
 		reregister_header(state, header)
 		return error
 	}
@@ -986,8 +842,6 @@ reregister_header :: proc(state: ^State, header: ^Header) {
 	state.registered += 1
 }
 
-// Resizing uses allocate/copy/free, charging the complete temporary overlap.
-// Failed admission/allocation preserves the original bytes, owner and scope.
 resize :: proc(
 	source: Binding,
 	previous: []u8,
@@ -1025,8 +879,6 @@ resize_header :: proc(
 	freed := free_header(state, header)
 
 	if freed != nil {
-		// A backing allocator that cannot release valid storage is unsuitable
-		// for transactional resize. Failure to discard this temporary is fatal.
 		temporary := header_of(state, raw_data(result))
 		discarded := free_header(state, temporary)
 

@@ -3,9 +3,6 @@ package quic
 import "core:math/rand"
 import "core:testing"
 
-// Random inserts and removals, stream ids of every kind, agree with a map at
-// every step, the table full to CONNECTION_STREAMS included: removal's
-// backward shift keeps every remaining id reachable.
 @(test)
 id_index_agrees_with_a_map :: proc(t: ^testing.T) {
 	x := new(Id_Index)
@@ -59,8 +56,6 @@ id_index_agrees_with_a_map :: proc(t: ^testing.T) {
 	testing.expect_value(t, x.count, 0)
 }
 
-// Ids that share a home and wrap past the table's end are found, and each
-// stays found when one before it in the run is removed.
 @(test)
 id_index_keeps_a_wrapping_run_reachable :: proc(t: ^testing.T) {
 	x: Id_Index

@@ -12,8 +12,6 @@ import "core:strconv"
 import "core:strings"
 import "core:time"
 
-// One program plays either side of the interop suite: the server curl drives,
-// or the client of the nghttp2 peer. The suite builds it once per role.
 ROLE :: h2.Role.Client when #config(HTTP2_CLIENT, false) else h2.Role.Server
 Record :: struct {
 	handle:       h2.Stream_Handle,
@@ -34,8 +32,6 @@ Record :: struct {
 	body_at,
 	received,
 	target:       int,
-	// Body octets received and not read yet (they wait in the engine), and
-	// all that arrived.
 	unread,
 	arrived:      int,
 	chunk:        owned.Chunk,
@@ -63,14 +59,12 @@ State :: struct {
 	started:                                                             time.Tick,
 	large:                                                               []u8,
 	held_release_ms:                                                     i64,
-	// Stream 3 was done while stream 1's window was still held.
 	cheap_done_in_hold:                                                  bool,
 	cheap_done_ms:                                                       i64,
 	diagnostic_ms:                                                       i64,
 }
 method :: proc(r: ^Record) -> string {return string(r.method[:r.method_n])}
 path :: proc(r: ^Record) -> string {return string(r.path[:r.path_n])}
-// The ?bytes= of a path, as the nghttp2 peer reads it, or fallback.
 query_bytes :: proc(p: string, fallback: int) -> int {
 	at := strings.index(p, "bytes=")
 	if at < 0 {
@@ -117,22 +111,15 @@ finish_record :: proc(s: ^State, r: ^Record) {
 		}
 	}
 }
-// stream_gone reports a send refused because the peer already ended the
-// stream: curl resets a stream at --max-filesize, so a send racing that reset
-// finds the stream closed. The Reset_Event follows and finds the record done.
-// Only the server meets it: the nghttp2 peer never resets a stream mid-body.
 stream_gone :: proc(error: h2.Error) -> bool {
 	return ROLE == .Server && (error == h2.HTTP2_Error.Closed || error == .Invalid_State || error == .Invalid_Input)
 }
-// abandon_record drops what a record still holds once its stream is gone.
 abandon_record :: proc(s: ^State, r: ^Record) {
 	r.reset_sent = true
 	owned.destroy(&r.chunk)
 	_ = h2.connection_read_drop(&s.c, r.handle)
 	finish_record(s, r)
 }
-// Reads what a client record's stream holds, unless it is held, checking
-// the body's pattern.
 read_record :: proc(s: ^State, r: ^Record) {
 	when ROLE == .Client {
 		for !r.held {
@@ -146,7 +133,6 @@ read_record :: proc(s: ^State, r: ^Record) {
 		}
 	}
 }
-// Finishes a client record whose stream ended, once all of it was read.
 end_record :: proc(s: ^State, r: ^Record) {
 	when ROLE == .Client {
 		if !r.ended || r.held || r.cancel || r.done {
@@ -254,8 +240,6 @@ poll_events :: proc(s: ^State) -> bool {
 			when ROLE == .Client {
 				r.arrived += int(value.octets)
 
-				// Stream 1's first DATA starts a hold: nothing of the stream is
-				// read, so its credit stays with this side, for 200 ms.
 				if r.handle.stream_id == 1 && !r.hold_once {
 					r.hold_once = true
 					r.held = true
@@ -411,10 +395,6 @@ app_step :: proc(s: ^State) -> bool {
 				}; continue
 			}
 
-			// The hold lasts until the sibling stream 3 is done, or 30 s (a
-			// hang guard): a held window that stalled the siblings ends at
-			// the guard with stream 3 not done. It was 200 ms, and on a
-			// loaded host stream 3 took 435 ms beside an unstalled hold.
 			if r.held && (s.cheap_done_ms > 0 || time.tick_since(r.hold_started) >= 30 * time.Second) {
 				r.held = false
 				s.cheap_done_in_hold = s.cheap_done_ms > 0
@@ -454,8 +434,6 @@ app_step :: proc(s: ^State) -> bool {
 				}; continue
 			}
 
-			// A chunk kept after .Limit_Exceeded is the echo's only when this
-			// record echoes (target 0); a download keeps its own and sends below.
 			if r.unread > 0 || r.target == 0 && len(r.chunk.storage) > 0 {
 				if strings.contains(path(&r), "delay=200") && elapsed(s) < 250 {
 					continue
@@ -486,7 +464,6 @@ app_step :: proc(s: ^State) -> bool {
 					r.body_at += n
 				}
 
-				// A body the server does not echo is read and dropped.
 				for r.target != 0 && r.unread > 0 {
 					n, read := h2.connection_read(&s.c, r.handle, s.scratch[:]); assert(read == nil && n > 0)
 					r.unread -= n
@@ -548,8 +525,6 @@ write_output :: proc(s: ^State) -> bool {
 
 		n, error := net.send_tcp(s.socket, view.bytes[:min(len(view.bytes), widths[s.writes % 3])])
 
-		// A partial write reports its octets with .Would_Block: advance by
-		// them, or the engine hands them out again and the wire repeats them.
 		if error == .Would_Block {
 			assert(h2.connection_output_advance(&s.c, view.token, max(n, 0)) == nil)
 			break
@@ -597,8 +572,6 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 	when ROLE == .Client {
 		s.count = 6
 		s.expected = 6
-		// Large enough both ways for the receivers' batched WINDOW_UPDATEs
-		// (half a 1 MiB window) to go out several times.
 		set_request(&s.records[0], "GET", "/stream?bytes=8388608", 0, 8388608)
 		set_request(&s.records[1], "GET", "/echo", 0, 0)
 		set_request(&s.records[2], "CUSTOM", "/echo?delay=200", 1048576, 1048576)

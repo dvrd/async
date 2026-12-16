@@ -1,8 +1,5 @@
 package tls
 
-// Copies of unit-suite helpers (tests/unit/tls) that the in-package
-// integration tests use: this suite compiles apart from the unit suite.
-
 import "core:net"
 import "core:testing"
 import "core:time"
@@ -21,7 +18,6 @@ matrix_server_store :: proc(t: ^testing.T, ecdsa: bool) -> ^Certificate {
 matrix_roots :: proc(roots: ^Cert_Pool, ecdsa: bool) {
 	trust := #load("../../tests/testdata/mtls/root.pem")
 	if ecdsa {
-		// A self-signed leaf, trusted as its own anchor.
 		trust = #load("../../tests/testdata/credentials/p256-valid.pem")
 	}
 

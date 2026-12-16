@@ -1,5 +1,3 @@
-// Deterministic test link: test support for the QUIC and HTTP/3 suites, not part
-// of the library. This package has no wall clock, sockets or callbacks.
 package sim
 
 import "core:bytes"
@@ -19,7 +17,6 @@ Error :: enum {
 	Destination_Undersized,
 	Overlap,
 	Exhausted,
-	// inject_allocation_failure rejected a slot admission. Queues are unchanged.
 	Allocation,
 }
 Packet_Slot :: struct {
@@ -36,8 +33,6 @@ Timer_Slot :: struct {
 	peer:                 u32,
 	tag:                  u64,
 }
-// Handles belong to this Link's initialized lifetime, not another Link or a
-// destroyed/reinitialized instance. clear preserves generation safety.
 Timer :: struct {
 	slot:       int,
 	generation: u64,
@@ -66,8 +61,6 @@ Stats :: struct {
 	packets, bytes, timers:                int,
 	peak_packets, peak_bytes, peak_timers: int,
 }
-// Caller-owned, single-threaded, noncopyable after init. All storage must remain
-// stable/exclusive until destroy. No allocation occurs, including on failure.
 Link :: struct {
 	initialized: bool,
 	packets:     []Packet_Slot,
@@ -77,8 +70,6 @@ Link :: struct {
 	now:         Tick,
 	sequence:    u64,
 	stats:       Stats,
-	// Remaining admissions to reject. Drops, invalid calls, and delivery do not
-	// consume it. clear keeps the counter; destroy drops it with the link.
 	fail_allocations: int,
 }
 
@@ -126,8 +117,6 @@ init :: proc(
 	return .None
 }
 
-// The next count successful slot admissions fail with Allocation and change
-// nothing else. A duplicate send is one admission. count must be nonnegative.
 inject_allocation_failure :: proc(link: ^Link, count: int) -> Error {
 	if link == nil || !link.initialized || count < 0 {
 		return .Invalid_State
@@ -166,9 +155,6 @@ overlaps_storage :: proc(link: ^Link, data: []u8) -> bool {
 	)
 }
 
-// Copies the datagram immediately. Plans are explicit and replayable; different
-// delivery delays produce reordering, and source.path models address migration.
-// Duplicate admission is atomic: a rejected pair queues neither copy.
 send :: proc(link: ^Link, source, destination: Address, payload: []u8, plan: Plan = {}) -> Error {
 	if link == nil || !link.initialized {
 		return .Invalid_State
@@ -277,11 +263,6 @@ cancel :: proc(link: ^Link, timer: Timer) -> bool {
 	return true
 }
 
-// Delivers the earliest event at/before until; insertion sequence breaks ties
-// across packet and timer queues. The driver dispatches it synchronously and
-// may enqueue new work at now(). With no event, the clock advances to until.
-// Datagram bytes are copied into dst. Undersized/overlapping dst leaves clock,
-// queues and ownership unchanged, so the driver can retry with a larger buffer.
 step :: proc(link: ^Link, until: Tick, dst: []u8) -> (Event, bool, Error) {
 	if link == nil || !link.initialized {
 		return {}, false, .Invalid_State
@@ -345,8 +326,6 @@ step :: proc(link: ^Link, until: Tick, dst: []u8) -> (Event, bool, Error) {
 	return {}, false, .None
 }
 
-// Cancels pending events without resetting time/sequence/timer generations.
-// It releases no caller storage and does not promise secure payload erasure.
 clear :: proc(link: ^Link) {
 	if link == nil || !link.initialized {
 		return
@@ -356,7 +335,6 @@ clear :: proc(link: ^Link) {
 	link.stats.packets, link.stats.bytes, link.stats.timers = 0, 0, 0
 }
 
-// Invalidates all views/handles. Storage ownership always stays with the caller.
 destroy :: proc(link: ^Link) {
 	if link == nil {
 		return

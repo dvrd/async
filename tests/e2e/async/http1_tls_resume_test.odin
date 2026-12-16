@@ -9,7 +9,6 @@ import "core:time"
 import async "shared:async"
 import tls "shared:async/tls"
 
-// An HTTP/1.1 server over TLS on its own task, counting its resumes.
 TLS_H1_Counter :: struct {
 	task:     async.Task,
 	r:        ^async.Runtime,
@@ -20,16 +19,10 @@ TLS_H1_Counter :: struct {
 	step:     enum { Begin, Handshake, Serve, Done },
 	resumes:  int,
 	requests: int,
-	// Hold each request (.Waiting) and, on its first call, shut the
-	// connection down with a deadline that passes within that call.
 	hold, shut:       bool,
 	calls, closed:    int,
-	// Handler calls that found the Stream holding a TLS staging buffer: one
-	// that read all its plaintext holds none (lazy staging).
 	staging_held:     int,
 	finished: sync.Sema,
-	// Where the Stream's records, and so its lazy staging, come from; nil:
-	// the Stream's own staging.
 	pool:     ^async.TLS_Record_Pool,
 	records:  async.TLS_Record_Source,
 }
@@ -101,9 +94,6 @@ tls_h1_counter_resume :: proc(data: rawptr) -> async.Resume_Result {
 	}
 }
 
-// Over TLS a burst of pipelined requests in one write is served in about one
-// resume: the step loop goes on while the Stream makes progress (a record
-// read, a response written) instead of yielding the task once per step.
 @(test)
 h1_over_tls_serves_a_pipelined_burst_in_about_one_resume :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -171,22 +161,14 @@ h1_over_tls_serves_a_pipelined_burst_in_about_one_resume :: proc(t: ^testing.T) 
 	testing.expect_value(t, read_answers(conn, BURST), BURST)
 	time.sleep(50 * time.Millisecond)
 	resumes := sync.atomic_load(&s.resumes) - before
-	// One readiness wake for the burst, and at most one more for what the
-	// socket reports of the writes; a yield per step would be one per
-	// request or more.
 	testing.expectf(t, resumes <= 3, "%d resumes for a burst of %d", resumes, BURST)
 	tls.conn_close(conn)
 	testing.expect(t, sync.sema_wait_with_timeout(&s.finished, 10 * time.Second))
 	testing.expect_value(t, s.requests, BURST + 1)
-	// The burst came in one record and was read whole before the handlers ran.
 	testing.expect_value(t, s.staging_held, 0)
 	end_runtime(t, &r)
 }
 
-// Over TLS a wait whose deadline already passed returns at once without
-// progress. Past the shutdown deadline, set and passed inside the handler's
-// own call, the held request is aborted: the handler is called at most once
-// more before its closed call, never once per step of the resume.
 @(test)
 h1_over_tls_past_the_shutdown_deadline_calls_the_handler_at_most_once_more :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -223,7 +205,6 @@ h1_over_tls_past_the_shutdown_deadline_calls_the_handler_at_most_once_more :: pr
 	assert(tls.client(conn, net.tcp_connection(transport), config, allocator) == nil)
 	assert(tls.handshake_until(conn, time.time_add(time.now(), 5 * time.Second)) == nil)
 	_, _ = tls.write(conn, transmute([]u8)string("GET /held HTTP/1.1\r\nHost: a\r\n\r\n"))
-	// The abort ends the connection: the client reads its end.
 	buffer: [64]u8
 	for {
 		n, error := tls.read(conn, buffer[:])
@@ -231,7 +212,6 @@ h1_over_tls_past_the_shutdown_deadline_calls_the_handler_at_most_once_more :: pr
 	}
 	tls.conn_close(conn)
 	testing.expect(t, sync.sema_wait_with_timeout(&s.finished, 10 * time.Second))
-	// The call that shut down, and at most one more.
 	testing.expectf(t, s.calls <= 2, "%d handler calls", s.calls)
 	testing.expect_value(t, s.closed, 1)
 	end_runtime(t, &r)

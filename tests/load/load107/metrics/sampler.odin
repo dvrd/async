@@ -216,7 +216,6 @@ Start :: proc(
 	return s, ""
 }
 
-// A timed-out stop retains ownership. Retry Stop before releasing either PID.
 Stop :: proc(s: ^Sampler) -> string {
 	if s == nil || s.worker == nil {
 		return "sampler not started"

@@ -1,33 +1,12 @@
 package async
 
-// A per-server count of bytes no budget scope charges: TLS, Stream staging,
-// an unmanaged HTTP/2 connection and HTTP/3. mem.free does not pass the size,
-// so each block carries its size in a header placed immediately before the
-// pointer the caller sees. Free is then one subtraction and one backing free.
-// A linked list of allocations would be the budget Binding's find_header walk,
-// which stays per connection and is not used here.
-//
-// The header records the backing allocator. A Load_Source's backing may change
-// after a block was allocated (a connection's stream and its HTTP/2 facade can
-// use different allocators); free follows the header, not the source.
-// The requested size is what the gauge counts, not the alignment padding.
-
 import "core:mem"
 import "core:sync"
 import "budget"
 import rt "runtime"
 
-// Shards of a Load_Gauge: one per worker up to this many, each on a cache
-// line of its own.
 LOAD_GAUGE_SHARDS :: 16
 
-// Bytes held, the sum of the shards (load_gauge_bytes). A thread adds and
-// subtracts atomically on the shard of the worker it runs: every allocation
-// of every connection counts here, and on one counter the workers spent much
-// of their time handing its cache line around. A block freed on another
-// worker than its allocation's leaves one shard high and the other low, and
-// the sum exact. Do not move it while a source or a header still points at
-// it.
 Load_Gauge :: struct {
 	shards: [LOAD_GAUGE_SHARDS]Load_Gauge_Shard,
 }
@@ -36,8 +15,6 @@ Load_Gauge_Shard :: struct #align (64) {
 	bytes: i64,
 }
 
-// One counting allocator. Do not move it while an allocator's data points at
-// it. gauge is the server's counter; backing allocates the real blocks.
 Load_Source :: struct {
 	gauge:   ^Load_Gauge,
 	backing: mem.Allocator,
@@ -62,12 +39,6 @@ load_gauge_add :: proc(gauge: ^Load_Gauge, n: i64) {
 	}
 }
 
-// The bytes the gauge holds, approximately. The shards are read one at a
-// time, so a block freed on another worker while they are read may be
-// counted on one shard and not yet taken off the other, or the reverse: the
-// sum may be off by the blocks moving meanwhile, and is never below zero.
-// Admission (server_load_reached) judges it again on every connection it
-// takes, so a sum off for one read only moves one decision by those blocks.
 load_gauge_bytes :: proc(gauge: ^Load_Gauge) -> i64 {
 	n: i64
 
@@ -82,8 +53,6 @@ load_header :: proc(user: rawptr) -> ^Load_Header {
 	return cast(^Load_Header)(uintptr(user) - size_of(Load_Header))
 }
 
-// total is the backing allocation: the header, the caller's bytes and enough
-// padding to align the pointer the caller sees (and, with it, the header).
 load_span :: proc(size, alignment: int) -> (total, user_align: int, ok: bool) {
 	if size < 0 || alignment < 1 || !mem.is_power_of_two(uintptr(alignment)) {
 		return 0, 0, false
@@ -156,7 +125,6 @@ load_alloc :: proc(
 		backing   = source.backing,
 	}
 
-	// A zeroed request came zeroed from the backing (.Alloc).
 	result := ([^]u8)(user)[:size]
 	load_gauge_add(source.gauge, i64(size))
 
@@ -175,7 +143,6 @@ load_free :: proc(user: rawptr) -> mem.Allocator_Error {
 	backing := header.backing
 	load_gauge_add(gauge, -i64(size))
 	if error := mem.free(base, backing); error != nil {
-		// A backing free that fails does not take the block. Put the bytes back.
 		load_gauge_add(gauge, i64(size))
 		return error
 	}
@@ -296,30 +263,8 @@ load_allocator_proc :: proc(
 	return nil, .Mode_Not_Implemented
 }
 
-// A request's first arena block, and the size of every block of the request
-// pools. Measured per request (plan 138, A.1): HTTP/1.1 holds its header
-// table (175 B for curl's 6 fields; about 700 B for a browser's 20) and its
-// path; HTTP/2 about 1.6 KiB of records, fields and exchange slots; HTTP/3
-// about 1.7 KiB once its response field array is sized to the fields sent.
-// A page holds all of them with room for a small response body, and at 100k
-// idle-between-requests connections it is 400 MiB only while each holds a
-// request; a request that needs more spills into further blocks.
 REQUEST_BLOCK_BYTES :: 4096
 
-// A server's request pools (plan 148): request.block, the
-// REQUEST_BLOCK_BYTES blocks of the HTTP/1.1 head buffers and request arenas,
-// request.large, one request_bytes slot for each arena block larger than a
-// block, and h1.buffer, one slot for each HTTP/1.1 buffer that outgrew its
-// start region (H1_Server_Config.buffers). Each is a fixed pool over the
-// server's region, sharded: blocks.pools[w - 1], large.pools[w - 1] and
-// buffers.pools[w - 1] are worker w's, and an overflow serves whichever
-// worker ran out. Nothing is allocated for a block; an empty pool is
-// .Exhausted.
-//
-// The region's bytes are resident from startup (budget.region_reserve
-// prefaults them), so the gauge counts them all from init to destroy
-// (counted), on shard 0: the memory a host sees. An arena or a buffer that
-// charges a scope takes what it holds off its worker's shard meanwhile.
 Block_Pools :: struct {
 	blocks:    budget.Sharded_Pool,
 	large:     budget.Sharded_Pool,
@@ -330,14 +275,11 @@ Block_Pools :: struct {
 	counted:   i64,
 }
 
-// The region's slices of the request pools (block_pools must not outlive
-// it): large of request_bytes slots, buffers of buffer_bytes slots.
 Block_Pools_Regions :: struct {
 	blocks, large, buffers:      []u8,
 	request_bytes, buffer_bytes: int,
 }
 
-// storage, for the workers' pools, comes from allocator.
 block_pools_init :: proc(
 	p: ^Block_Pools,
 	gauge: ^Load_Gauge,
@@ -394,7 +336,6 @@ block_pools_init :: proc(
 	return nil
 }
 
-// Destroys the pools; the region stays its owner's. No block may be out.
 block_pools_destroy :: proc(p: ^Block_Pools) {
 	if p.storage == nil {
 		return
@@ -408,8 +349,6 @@ block_pools_destroy :: proc(p: ^Block_Pools) {
 	p^ = {}
 }
 
-// The calling worker's request.block pool; nil on a thread that is no
-// worker. Its large is the worker's request.large pool.
 block_pools_current :: proc(p: ^Block_Pools) -> ^budget.Block_Pool {
 	worker := int(rt.current_worker())
 
@@ -420,7 +359,6 @@ block_pools_current :: proc(p: ^Block_Pools) -> ^budget.Block_Pool {
 	return &p.blocks.pools[worker - 1]
 }
 
-// The calling worker's h1.buffer pool; nil on a thread that is no worker.
 block_pools_buffers :: proc(p: ^Block_Pools) -> ^budget.Block_Pool {
 	worker := int(rt.current_worker())
 

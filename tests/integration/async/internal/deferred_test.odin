@@ -32,7 +32,6 @@ offload_submit_deferred_rejection_keeps_both_owners :: proc(t: ^testing.T) {
 	testing.expect(t, work.run != nil)
 	testing.expect_value(t, intrinsics.atomic_load(&d._state.references), 1)
 
-	// A deadline already past is refused by the pool as expired.
 	p: Offload_Pool
 	testing.expect(t, offload_init(&p, {workers = 1, capacity = 1}) == nil)
 	defer {

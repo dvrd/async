@@ -8,35 +8,6 @@ import "core:os"
 import "core:sync"
 import "core:time"
 
-// Socket is upstream's blocking client API over the client engine (Conn):
-// one handshake implementation serves both. The engine runs on the calling
-// thread; no worker threads exist. send and recv keep upstream's promise
-// that one thread may send while another receives: the engine's two record
-// directions share no state, and each is serialized by its own lock.
-//
-// What the peer and the caller observe is upstream's client: its ClientHello
-// (the Upstream offer), its compatibility ChangeCipherSpec, the alert it
-// sends for each failure and the Error it returns. Conn.upstream_client makes
-// the engine refuse what upstream refuses (a HelloRetryRequest, a
-// ChangeCipherSpec before the ServerHello or a second one after it, any
-// EncryptedExtensions extension but server_name and ALPN) and accept what it
-// accepts (any host name of at most SNI_MAX_HOSTNAME_SIZE bytes, any number of
-// ALPN protocols). A NewSessionTicket is the exception: upstream refuses it,
-// which breaks the socket against every server that sends one after its
-// handshake (OpenSSL sends two), so the Socket drops it instead.
-
-// client_handshake performs a TLS handshake given an established
-// TCP connection (`net_socket`).  `trust_roots` is expected to be
-// populated with certificate authority certificates.
-//
-// Debugging options (that destroy security):
-// - unsafe_skip_verify: Omits checking the certificate chain.
-// - unsafe_secret_logger: Writes the handshake key material for use
-//   with Wireshark and similar tools. The file stays the caller's:
-//   close it after `close`.
-//
-// Once this function returns with a non-error result `close` MUST
-// be called to free up resources.
 @(require_results)
 client_handshake :: proc(
 	socket:               ^Socket,
@@ -99,14 +70,11 @@ socket_engine_handshake :: proc(
 	for protocol, i in alpn_protocols {
 		names[i] = ALPN_STRINGS[protocol]
 
-		// Upstream cannot encode a protocol without a name (`.None`).
 		if len(names[i]) == 0 {
 			return io.Error.Short_Buffer
 		}
 	}
 
-	// The configuration is taken as given: upstream validates no more than
-	// the length of the host name.
 	conn := new(Conn, allocator) or_return
 	conn.transport = {
 		data = socket,
@@ -128,7 +96,6 @@ socket_engine_handshake :: proc(
 	conn.phase = .Handshake_Pending
 	conn.allocator = allocator
 	conn.upstream_client = true
-	// A KeyUpdate request read by recv is left for the sender to answer.
 	conn.defer_key_updates = true
 
 	if failure := engine_handshake(conn); failure != nil {
@@ -146,14 +113,12 @@ socket_engine_handshake :: proc(
 		}
 	}
 
-	// Everything the configuration borrowed was for the handshake.
 	conn.config = { offer = .Upstream }
 	state.conn = conn
 	state.handshaked = true
 	return nil
 }
 
-// Sanitizes and frees the engine. The TCP socket is not the engine's.
 socket_engine_release :: proc(conn: ^Conn, allocator: runtime.Allocator) {
 	if conn == nil {
 		return
@@ -177,8 +142,6 @@ socket_engine_send :: proc(socket: ^Socket, buf: []byte) -> (n: int, err: Error)
 		return 0, io.Error.Unknown
 	}
 
-	// Record by record, so that a KeyUpdate owed to the peer goes out in
-	// the middle of a long send instead of after it.
 	for n < len(buf) {
 		socket_engine_owed_key_update(socket) or_return
 
@@ -210,9 +173,6 @@ socket_engine_recv :: proc(socket: ^Socket, buf: []byte) -> (n: int, err: Error)
 
 	received, failure := application_read_records(conn, buf)
 
-	// The peer asked for new keys in our direction. That is the sender's
-	// to answer: a send in progress does so before its next record, and
-	// recv never waits for it (the peer may not read on until we do).
 	if conn.application.key_update_pending {
 		conn.application.key_update_pending = false
 		sync.atomic_store(&state.key_update_owed, true)
@@ -225,8 +185,6 @@ socket_engine_recv :: proc(socket: ^Socket, buf: []byte) -> (n: int, err: Error)
 		}
 	}
 
-	// In the unlikely event that the peer has failed to rekey in a
-	// reasonable timeframe, prod them into doing so if possible.
 	if failure == nil && socket_peer_rekey_due(state, &conn.application.receive) {
 		sync.atomic_store(&state.peer_key_update_owed, true)
 		if sync.mutex_try_lock(&state.tx_lock) {
@@ -244,15 +202,11 @@ socket_engine_recv :: proc(socket: ^Socket, buf: []byte) -> (n: int, err: Error)
 
 	switch failure {
 	case .Close_Notify:
-		// Not sticky: the socket can still send.
 		return 0, Protocol_Error.Close_Notify
 	case io.Error.No_Progress:
-		// Upstream's receiver gives up without recording an error.
 		sync.atomic_store(&state.rx_dead, true)
 		return 0, io.Error.No_Progress
 	case .Invalid_Post_Handshake, .Post_Handshake_Oversized:
-		// A handshake message other than KeyUpdate ends upstream's socket
-		// with an alert to the peer and no error of its own.
 		if conn.application.post_handshake[0] != u8(Handshake_Type.Key_Update) {
 			socket_engine_alert(socket, .Internal_Error)
 			sync.atomic_store(&state.rx_dead, true)
@@ -261,18 +215,11 @@ socket_engine_recv :: proc(socket: ^Socket, buf: []byte) -> (n: int, err: Error)
 		}
 	}
 
-	// Upstream names every failed recv to the peer: its own alert echoed
-	// back, internal_error for a lost connection.
 	err = socket_recv_error(conn, failure)
 	socket_engine_alert(socket, error_to_alert(err))
 	return 0, socket_engine_failure(socket, err)
 }
 
-// Sends the KeyUpdate the peer asked for, if one is owed. The caller holds
-// the send lock.
-// Whether to ask the peer for a new key: its current one has protected as
-// many records as a key should, it can still be replaced, and it has not been
-// asked about this one before. Called with the receive lock held.
 @(require_results)
 socket_peer_rekey_due :: proc(state: ^Socket_State, receive: ^Record_Protection) -> bool {
 	if !receive.initialized { return false }
@@ -298,7 +245,6 @@ socket_engine_owed_key_update :: proc(socket: ^Socket) -> Error {
 		return nil
 	}
 
-	// One KeyUpdate does both: it replaces our key, and asks for theirs.
 	update_requested: Key_Update_Request = .Update_Requested if prod else .Update_Not_Requested
 	if failure := application_send_key_update(state.conn, update_requested); failure != nil {
 		return socket_engine_failure(socket, socket_io_error(failure))
@@ -307,8 +253,6 @@ socket_engine_owed_key_update :: proc(socket: ^Socket) -> Error {
 	return nil
 }
 
-// Tells the peer why recv gave up, as upstream's receiver does through its
-// sender: best effort, and never behind a send in progress.
 socket_engine_alert :: proc(socket: ^Socket, alert: Alert_Description) {
 	state := &socket._state
 
@@ -322,8 +266,6 @@ socket_engine_alert :: proc(socket: ^Socket, alert: Alert_Description) {
 	sync.mutex_unlock(&state.tx_lock)
 }
 
-// Records err as the socket's error, unless close is what interrupted the
-// call.
 @(require_results)
 socket_engine_failure :: proc(socket: ^Socket, err: Error) -> Error {
 	if sync.atomic_load(&socket._state.closing) {
@@ -333,19 +275,12 @@ socket_engine_failure :: proc(socket: ^Socket, err: Error) -> Error {
 	return socket_set_error(socket, err)
 }
 
-// Closes the engine once no other thread is inside it: conn_close sends
-// close_notify, sanitizes the keys and closes the TCP socket through the
-// transport. A sender blocked in the TCP stack is waited for at most
-// max_close_wait; after that the connection is shut down under it, which is
-// what makes it return (and costs the close_notify).
 socket_engine_close :: proc(socket: ^Socket, max_close_wait: time.Duration) {
 	state := &socket._state
 
 	sending := socket_lock_within(&state.tx_lock, max_close_wait)
 	sync.atomic_store(&state.closing, true)
 
-	// Wakes a thread blocked in recv; the send direction stays open for
-	// close_notify unless a blocked sender has to be woken as well.
 	if sending {
 		net.shutdown(socket.fd, .Receive)
 	} else {
@@ -382,8 +317,6 @@ socket_lock_within :: proc(lock: ^sync.Mutex, wait: time.Duration) -> bool {
 	}
 }
 
-// The engine's blocking transport over the socket's descriptor.
-
 socket_transport_read :: proc(data: rawptr, dst: []u8) -> (int, net.Network_Error) {
 	socket := cast(^Socket)data
 	n, err := net.recv_tcp(socket.fd, dst)
@@ -410,17 +343,11 @@ socket_transport_write :: proc(data: rawptr, src: []u8) -> (int, net.Network_Err
 	return n, nil
 }
 
-// Reached through conn_close only: a failed handshake releases the engine
-// without closing, and the descriptor stays the caller's until close.
 socket_transport_close :: proc(data: rawptr) -> net.Network_Error {
 	socket := cast(^Socket)data
 	net.close(socket.fd)
 	return nil
 }
-
-// The engine's failures as upstream's client reports them: the Error it
-// returns and the alert it sends to the peer. A TCP failure keeps its cause
-// and sends nothing.
 
 @(require_results)
 socket_transport_error :: proc(failure: net.Network_Error) -> Error {
@@ -438,9 +365,6 @@ socket_transport_error :: proc(failure: net.Network_Error) -> Error {
 	return io.Error.Unknown
 }
 
-// Upstream's validation of EncryptedExtensions: a server_name
-// acknowledgement (empty, once, and only when a name was sent) and one ALPN
-// selection among the offers; anything else is an illegal parameter.
 @(require_results)
 socket_encrypted_extensions_check :: proc(
 	message: []u8,
@@ -505,9 +429,6 @@ socket_encrypted_extensions_check :: proc(
 	return {}
 }
 
-// Upstream's validation of CertificateRequest: any context, no extension
-// that TLS 1.3 forbids there, signature_algorithms exactly once and none of
-// the extensions it knows twice. Extensions it does not know are ignored.
 @(require_results)
 socket_certificate_request_check :: proc(message: []u8) -> Error {
 	body := message[4:]
@@ -543,7 +464,6 @@ socket_certificate_request_check :: proc(message: []u8) -> Error {
 		index := -1
 		#partial switch extension {
 		case .Signature_Algorithms:
-			// A second one counts as none.
 			if got_signature_algorithms {
 				got_signature_algorithms = false
 				break extension_loop
@@ -591,7 +511,6 @@ socket_certificate_request_check :: proc(message: []u8) -> Error {
 		return .Malformed_Message
 	}
 
-	// A context is echoed in the client's Certificate, as upstream does.
 	return {}
 }
 
@@ -617,12 +536,6 @@ socket_alpn_offered :: proc(offers: []string, protocol: string) -> bool {
 	return false
 }
 
-// The alert upstream's client sends for a failed handshake, if any. Its
-// alerts name the error it returns, with these exceptions: nothing answers a
-// lost connection, a ClientHello that was not sent or the peer's own alert
-// (peer_alerted), and a CertificateVerify whose signature length disagrees
-// with the message is reported as a decode error but alerted as a decrypt
-// error.
 @(require_results)
 socket_handshake_alert :: proc(
 	failure: Error,
@@ -641,7 +554,6 @@ socket_handshake_alert :: proc(
 		return
 	case .Failed_Key_Share_Generation, .Invalid_Server_Name, .Invalid_ALPN, .Destination_Undersized,
 		.Invalid_Retry:
-		// The ClientHello was not sent.
 		return
 	case .Certificate_Verify_Length_Mismatch:
 		return .Decrypt_Error, false, true
@@ -652,10 +564,6 @@ socket_handshake_alert :: proc(
 	return error_to_alert(socket_handshake_error(failure)), plaintext, true
 }
 
-// A failed handshake as upstream's client reports it: the engine's cause in,
-// one of the Error's first seven variants out. A Protocol_Error is the alert
-// the peer sent, or the one upstream names for a failure of its own checks,
-// and stays.
 @(require_results)
 socket_handshake_error :: proc(failure: Error) -> Error {
 	#partial switch cause in failure {
@@ -672,7 +580,6 @@ socket_handshake_error :: proc(failure: Error) -> Error {
 	}
 
 	switch failure {
-	// The handshake's messages.
 	case .Unexpected_Handshake_Message, .Client_Authentication_Unsupported, .Not_A_Finished:
 		return Protocol_Error.Unexpected_Message
 	case .Malformed_Message, .Extensions_Overrun, .Truncated, .Length_Mismatch, .Message_Oversized:
@@ -682,22 +589,15 @@ socket_handshake_error :: proc(failure: Error) -> Error {
 	case .Invalid_Shared_Secret, .Invalid_Client_Hello, .Invalid_Server_Hello,
 		.Invalid_Secret_Length,
 	     .Invalid_Label_Length, .Context_Oversized, .Output_Oversized:
-		// The key schedule.
 		return Protocol_Error.Illegal_Parameter
 	case .Invalid_Finished_Length, .Verification_Failed:
 		return Protocol_Error.Decrypt_Error
-
-	// A ClientHello that was not sent.
 	case .Failed_Key_Share_Generation:
 		return General_Error.Failed_Key_Share_Generation
 	case .Invalid_Server_Name, .Invalid_SNI_Hostname:
 		return General_Error.Invalid_SNI_Hostname
 	case .Invalid_ALPN, .Destination_Undersized:
-		// The only name upstream refuses is one too long to send; what
-		// else does not fit its ClientHello is a short buffer.
 		return io.Error.Short_Buffer
-
-	// The header of a record, before the ServerHello or inside the flight.
 	case .Record_Oversized:
 		return Protocol_Error.Record_Overflow
 	case .Empty_Handshake, .Flight_Change_Cipher_Spec_Length:
@@ -706,12 +606,7 @@ socket_handshake_error :: proc(failure: Error) -> Error {
 		.Invalid_Change_Cipher_Spec_Length,
 	     .Invalid_Header, .Unprotected_Alert, .Too_Many_Change_Cipher_Specs, .Interleaved_Record,
 	     .Record_Boundary_Violation, .Invalid_Change_Cipher_Spec:
-		// RFC 8446 section 5: a change_cipher_spec other than the one byte
-		// 1 is unexpected_message, inside the flight as before the
-		// ServerHello (Invalid_Compatibility_Record).
 		return Protocol_Error.Unexpected_Message
-
-	// A record of the flight that did not open.
 	case .Key_Usage_Limit, .Overlapping_Buffers, .Header_Incomplete, .Unexpected_Outer_Content_Type,
 	.Invalid_Record_Version, .Record_Length_Mismatch, .Ciphertext_Too_Short, .Ciphertext_Oversized,
 	.Inner_Plaintext_Oversized, .Tag_Mismatch, .Missing_Content_Type,
@@ -719,20 +614,14 @@ socket_handshake_error :: proc(failure: Error) -> Error {
 	     .Empty_Inner_Handshake, .Invalid_Inner_Alert_Length:
 		return socket_protection_error(failure, .Unexpected_Message)
 	case .Seal_Failed:
-		// Upstream has no name for a flight it could not seal.
 		return io.Error.Unknown
-
-	// The chain's trust roots.
 	case .Invalid_Trust_Roots:
 		return Protocol_Error.Unknown_Ca
 	}
 
-	// Invalid_State, Server_Flight_Oversized, Authentication_Failed,
-	// Invalid_Retry, and what has no name of upstream's.
 	return Protocol_Error.Internal_Error
 }
 
-// A ClientHello that was not sent.
 @(require_results)
 socket_client_hello_error :: proc(failure: Error) -> Error {
 	if cause, lost := failure.(net.Network_Error); lost {
@@ -751,7 +640,6 @@ socket_client_hello_error :: proc(failure: Error) -> Error {
 	return Protocol_Error.Internal_Error
 }
 
-// A ServerHello or HelloRetryRequest that was not accepted.
 @(require_results)
 socket_server_hello_error :: proc(failure: Error) -> Error {
 	switch failure {
@@ -770,7 +658,6 @@ socket_server_hello_error :: proc(failure: Error) -> Error {
 	return socket_server_hello_decode_error(failure)
 }
 
-// A ServerHello that did not decode.
 @(require_results)
 socket_server_hello_decode_error :: proc(failure: Error) -> Error {
 	switch failure {
@@ -790,17 +677,12 @@ socket_server_hello_decode_error :: proc(failure: Error) -> Error {
 	case .Missing_Key_Share:
 		return Protocol_Error.Missing_Extension
 	case .Unoffered_Group, .Key_Share_Size_Mismatch:
-		// Upstream finds these when the key agreement fails.
 		return Protocol_Error.General_Error
 	}
 
-	// Session_ID_Mismatch, Unoffered_Cipher, Invalid_Compression,
-	// Repeated_Extension, Missing_Supported_Versions, Unsupported_TLS_Version.
 	return Protocol_Error.Illegal_Parameter
 }
 
-// A protected record the engine refused. empty_handshake is upstream's
-// answer to a handshake record without content, which depends on the stage.
 @(require_results)
 socket_protection_error :: proc(failure: Error, empty_handshake: Protocol_Error) -> Error {
 	switch failure {
@@ -819,13 +701,9 @@ socket_protection_error :: proc(failure: Error, empty_handshake: Protocol_Error)
 	return Protocol_Error.Bad_Record_Mac
 }
 
-// A peer that was not authenticated.
 @(require_results)
 socket_authentication_error :: proc(failure: Error) -> Error {
 	if cause, chain := failure.(x509.Error); chain {
-		// A certificate that does not parse is a bad certificate too:
-		// x509.parse returns none of the errors of a chain that
-		// socket_chain_error names otherwise.
 		return socket_chain_error(cause)
 	}
 
@@ -851,10 +729,6 @@ socket_authentication_error :: proc(failure: Error) -> Error {
 	return Protocol_Error.Internal_Error
 }
 
-// A chain verification failure as its alert (RFC 8446 section 6.2): a
-// signature that does not verify is bad_certificate, a signature algorithm
-// this side cannot verify unsupported_certificate, and only a validity
-// period that excludes now certificate_expired.
 @(require_results)
 socket_chain_error :: proc(failure: x509.Error) -> Error {
 	alert: Alert_Description
@@ -874,8 +748,6 @@ socket_chain_error :: proc(failure: x509.Error) -> Error {
 	return alert_to_error(.Fatal, alert)
 }
 
-// A failed recv. After the handshake upstream takes handshake records one
-// at a time: a KeyUpdate has to be alone in its record and whole.
 @(require_results)
 socket_recv_error :: proc(conn: ^Conn, failure: Error) -> Error {
 	switch failure {
@@ -892,16 +764,12 @@ socket_recv_error :: proc(conn: ^Conn, failure: Error) -> Error {
 	.Inner_Plaintext_Oversized, .Tag_Mismatch, .Missing_Content_Type,
 		.Unexpected_Inner_Content_Type,
 	     .Empty_Inner_Handshake, .Invalid_Inner_Alert_Length:
-		// The record that just failed to open names its own alert.
 		return socket_protection_error(failure, .Decode_Error)
 	}
 
 	return socket_io_error(failure)
 }
 
-// A failed transfer of application data. io.Error is a closed Conn or a
-// receiver that made no progress, and a Protocol_Error the alert the peer
-// sent, close_notify among them.
 @(require_results)
 socket_io_error :: proc(failure: Error) -> Error {
 	#partial switch cause in failure {
@@ -926,10 +794,8 @@ socket_io_error :: proc(failure: Error) -> Error {
 	.Inner_Plaintext_Oversized, .Tag_Mismatch, .Missing_Content_Type,
 		.Unexpected_Inner_Content_Type,
 	     .Empty_Inner_Handshake, .Invalid_Inner_Alert_Length:
-		// A record that did not open, once the connection has failed on it.
 		return Protocol_Error.Bad_Record_Mac
 	}
 
-	// Invalid_State and Seal_Failed.
 	return Protocol_Error.Internal_Error
 }

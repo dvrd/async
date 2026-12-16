@@ -83,7 +83,6 @@ asset_uses_real_v1_codec_after_request_arena_is_destroyed :: proc(t: ^testing.T)
 	chunk, copy_error := owned.copy_bounded(payload, 16, allocator)
 	testing.expect_value(t, copy_error, nil)
 	testing.expect_value(t, exchange_submit(&item, &chunk), .Accepted)
-	// Neither original response header table/strings nor request arena survives.
 	mem.dynamic_arena_destroy(&arena)
 	alive = false
 	head, ready := exchange_head(&item)
@@ -123,8 +122,6 @@ streaming_backpressure_retains_chunks_until_driver_final_use :: proc(t: ^testing
 	wire := make([dynamic]u8)
 	defer delete(wire)
 	write_head(t, &item, &wire)
-	// Delayed completion/loss does not release the front just because it was
-	// inspected or copied to packet storage. Driver explicitly releases later.
 	for _ in 0 ..< 3 {
 		data, ok := exchange_body(&item)
 		testing.expect(t, ok && string(data) == "abc" && a.releases == 0)
@@ -144,8 +141,6 @@ streaming_backpressure_retains_chunks_until_driver_final_use :: proc(t: ^testing
 
 @(test)
 fake_multiplexed_driver_isolates_reset_of_one_exchange :: proc(t: ^testing.T) {
-	// The fake host owns this table. Neither the exchange nor HTTP/1 packages
-	// allocate or know about connection-level stream tables/protocol flags.
 	streams: [2]Exchange_Body
 	slots: [2]Slot
 
@@ -336,7 +331,6 @@ invalid_head_and_allocation_failures_do_not_commit_partial_state :: proc(t: ^tes
 			{"X-Fixture", "way-too-long"},
 		}) {
 		list := []http.Header{header}
-		// A head the HTTP rules refuse is the HTTP_Error that says which.
 		_, invalid_head := exchange_respond(&item, {status = 200, headers = list, content_length = 0}).(HTTP_Error)
 		testing.expect(t, invalid_head && item.state == .Awaiting_Head)
 	}
@@ -430,8 +424,6 @@ silent_nil_allocator_results_fail_without_dereferencing_metadata :: proc(t: ^tes
 	}
 }
 
-// A chunk larger than the queue ever retains can never be admitted: it is
-// refused, not answered with a backpressure that no draining would lift.
 @(test)
 oversized_chunk_is_refused_not_backpressured :: proc(t: ^testing.T) {
 	item: Exchange_Body
@@ -446,7 +438,6 @@ oversized_chunk_is_refused_not_backpressured :: proc(t: ^testing.T) {
 	testing.expect_value(t, exchange_submit(&item, &chunk), Exchange_Submit_Result.Limit_Exceeded)
 }
 
-// A 426 carries the Upgrade field the HTTP/1 encoders then require.
 @(test)
 upgrade_required_response_names_its_protocols :: proc(t: ^testing.T) {
 	item: Exchange_Body
@@ -588,7 +579,6 @@ charged_rebind_is_exact_and_local_backpressure_preserves_the_source_scope :: pro
 	before = budget_view(root).used.bytes
 	assert(exchange_submit(&item, &second) == .Accepted)
 	testing.expect_value(t, budget_view(root).used.bytes, before)
-	// What stays on sender is from's spare: at most one charge block.
 	testing.expect_value(t, budget_view(sender).used.bytes, budget.stats(from).spare_bytes)
 	assert(exchange_release_body(&item))
 	exchange_destroy(&item)
@@ -659,8 +649,6 @@ header_budget_rejection_frees_partial_allocations_and_preserves_head_state :: pr
 	error := exchange_respond(&item, {status = 200, headers = fields, content_length = 0})
 	_, budget_rejected := error.(Budget_Scope_Error)
 	testing.expect(t, budget_rejected)
-	// The partial allocation was freed: the Binding holds what it held, and
-	// the scope moved only by the Binding's spare, which it keeps charged.
 	binding_after := budget.stats(item._tree.binding)
 	testing.expect_value(t, binding_after.allocations, binding_before.allocations)
 	testing.expect_value(t, binding_after.backing_bytes, binding_before.backing_bytes)
@@ -808,7 +796,6 @@ normal_backing_admission_does_not_call_allocator_query_callbacks :: proc(t: ^tes
 	assert(allocated == nil)
 	item: Exchange_Body
 	managed_exchange(&item, root, rt.heap_allocator())
-	// Compile and execute through the exact legacy two-argument procedure type.
 	legacy: proc(_: ^Exchange_Body, _: ^owned.Chunk) -> Exchange_Submit_Result = exchange_submit
 	assert(legacy(&item, &chunk) == .Accepted)
 	exchange_destroy(&item)
@@ -829,8 +816,6 @@ physical_free :: proc(storage: []u8, data: rawptr) {
 	assert(budget_view(state.scope).used.bytes >= u64(len(storage)))
 	delete(storage, rt.heap_allocator())
 	exchange_destroy(state.item)
-	// Queue metadata and stream are gone, but this detached charge must still
-	// protect the real callback lifetime until it returns to release_body.
 	assert(budget_view(state.scope).used.bytes == u64(len(storage)))
 }
 
@@ -914,7 +899,7 @@ last_old_scope_release_can_destroy_the_accepted_exchange_after_source_move :: pr
 	bytes, allocated := budget.allocate(binding, 64)
 	assert(allocated == nil)
 	assert(budget.rebind_allocation(budget.allocator(binding), raw_data(bytes), old) == nil)
-	budget.release_scope(&old) // Allocation lease is now the old node's sole owner.
+	budget.release_scope(&old)
 	chunk, adopted := owned.take_slice(&bytes, budget.allocator(binding))
 	assert(adopted == nil)
 	item := new(Exchange_Body, allocator)
@@ -1042,7 +1027,7 @@ managed_empty_chunk_needs_no_backing_charge_and_keeps_normal_queue_semantics :: 
 	managed_exchange(&item, root, rt.heap_allocator())
 	chunk, allocated := owned.allocate(0, budget.allocator(binding))
 	assert(allocated == nil)
-	budget.binding_release(&binding) // Empty owner retains no allocation/header references.
+	budget.binding_release(&binding)
 	before := budget_view(root).used
 	live_binding, live := budget.create(root)
 	assert(live == nil)
@@ -1074,7 +1059,7 @@ exchange_lifetime_survives_original_scope_owner_release :: proc(t: ^testing.T) {
 	managed_exchange(&item, root, allocator)
 	chunk := plain_chunk(64)
 	assert(exchange_submit(&item, &chunk) == .Accepted)
-	borrowed := root // The committed stream/charge owners keep this borrow valid.
+	borrowed := root
 	budget.release_scope(&root)
 	assert(exchange_finish(&item) == nil)
 	testing.expect(t, budget_view(borrowed).used.bytes >= 64)
@@ -1144,7 +1129,6 @@ take_body_moves_the_front_chunk_and_return_body_puts_it_back :: proc(t: ^testing
 	charge, ok = exchange_take_body(&item, &taken)
 	testing.expect(t, ok)
 	budget.release(&charge)
-	// The taker owns it now: the exchange neither releases nor counts it.
 	testing.expect_value(t, exchange_finish(&item), nil)
 	wire := make([dynamic]u8)
 	defer delete(wire)
@@ -1160,10 +1144,6 @@ exchange_test_note :: proc(user: rawptr) {
 	(cast(^int)user)^ += 1
 }
 
-// The notify hears each move the producer makes (its head, an accepted
-// chunk, its finish, a cancel or a failure) and none of the consumer's own
-// (releasing or taking a chunk, completing). A refused chunk is no move; nil
-// stops it, and exchange_destroy clears it.
 @(test)
 exchange_notify_hears_the_producer :: proc(t: ^testing.T) {
 	heap := rt.heap_allocator()
@@ -1220,10 +1200,6 @@ exchange_test_count :: proc(user: rawptr) {
 	(cast(^int)user)^ += 1
 }
 
-// The ways a producer's call can end with the exchange torn down under it:
-// the old scope of a submitted chunk released last (submit), or the
-// exchange's own storage released last after the test let go of its scope
-// (cancel, fail, and finish through fail).
 Exchange_Teardown :: enum {
 	Submit,
 	Cancel,
@@ -1231,11 +1207,6 @@ Exchange_Teardown :: enum {
 	Finish,
 }
 
-// The producer's notify runs while the exchange is still whole, before any
-// release whose callbacks may destroy it: a teardown that destroys the
-// exchange in place (exchange_destroy zeroes it, the memory stays) leaves the
-// notify cleared, so a notify that ran after it would never be heard. Fails
-// without the order whether or not the sanitizer runs.
 @(test)
 exchange_notify_runs_before_a_release_that_destroys_the_exchange :: proc(t: ^testing.T) {
 	for teardown in Exchange_Teardown {
@@ -1280,7 +1251,6 @@ exchange_notify_runs_before_a_release_that_destroys_the_exchange :: proc(t: ^tes
 			chunk := plain_chunk(16)
 			assert(exchange_submit(item, &chunk) == .Accepted)
 			exchange_notify_set(item, exchange_test_count, &calls)
-			// The exchange holds the last reference to its scope now.
 			budget.release_scope(&destination)
 			callback.item, callback.input, callback.armed = item, &empty, true
 			switch teardown {
@@ -1289,7 +1259,6 @@ exchange_notify_runs_before_a_release_that_destroys_the_exchange :: proc(t: ^tes
 			case .Fail:
 				testing.expect(t, exchange_fail(item, .Capacity))
 			case .Finish:
-				// One octet of eight: the finish fails the exchange.
 				testing.expect(t, exchange_finish(item) != nil)
 			case .Submit:
 			}

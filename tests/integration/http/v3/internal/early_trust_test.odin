@@ -68,8 +68,6 @@ early_pool_trust_policy_isolation_and_root_snapshot_lifetime :: proc(t: ^testing
 	testing.expect_value(t, result.error, .None)
 	testing.expect_value(t, result.status, 200)
 	original := pool.slots[0].client
-	// Simulate the caller destroying its HTTPClient/root pool while a pooled
-	// transport survives. Session scope must use only its admitted digest.
 	scope_snapshot := client_session_scope(original)
 	tls.cert_pool_destroy(&first)
 	session := tls.Session {
@@ -82,7 +80,6 @@ early_pool_trust_policy_isolation_and_root_snapshot_lifetime :: proc(t: ^testing
 		alpn_len       = 2,
 		roots_identity = original.roots_identity,
 		quic_port      = u16(port),
-		// A QUIC session carries the expiry of the leaf its connection verified.
 		peer_not_after = time.time_add(time.now(), time.Hour),
 	}
 

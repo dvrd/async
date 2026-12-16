@@ -5,8 +5,6 @@ import "core:mem"
 import "shared:async/budget"
 import "shared:async/http/hpack"
 
-// Pure RFC9113 envelope decoding. Caller checks error before status. Nothing is
-// allocated or retained; incomplete input consumes0, a complete header consumes9.
 frame_header_decode :: proc(src: []u8, max_frame_size: u32) -> (Frame_Header, Decode_Result) {
 	if max_frame_size < INITIAL_MAX_FRAME_SIZE || max_frame_size > MAX_FRAME_SIZE {
 		return {}, { error = HTTP2_Error.Invalid_Config }
@@ -34,9 +32,6 @@ frame_header_decode :: proc(src: []u8, max_frame_size: u32) -> (Frame_Header, De
 	return header, { consumed = FRAME_HEADER_SIZE }
 }
 
-// Writes only after every validation succeeds. Preserves raw flags, including
-// extension bits; typed frame encoders emit only their defined flags. The input
-// header is a value, and all output bytes are staged before touching dst.
 frame_header_encode :: proc(dst: []u8, header: Frame_Header) -> (written: int, error: Error) {
 	if header.length > MAX_FRAME_SIZE || header.stream_id > MAX_STREAM_ID {
 		return 0, .Invalid_Input
@@ -59,9 +54,6 @@ frame_header_encode :: proc(dst: []u8, header: Frame_Header) -> (written: int, e
 	return FRAME_HEADER_SIZE, {}
 }
 
-// A ready view borrows only the first complete frame, never subsequent bytes.
-// Frame-specific payload shape is checked; stream/role/continuation/SETTINGS
-// application and unknown-frame discard belong to the connection engine.
 frame_decode :: proc(src: []u8, max_frame_size: u32) -> (Frame_View, Decode_Result) {
 	header, result := frame_header_decode(src, max_frame_size)
 
@@ -94,8 +86,6 @@ frame_protocol_error :: proc(
 	return code, scope
 }
 
-// Only universal header constraints. Unknown types/unused flags are preserved.
-// A connection engine supplies all stateful or sender-role interpretation.
 frame_header_rules :: proc(header: Frame_Header) -> (Error, Error_Scope) {
 	length := header.length
 	#partial switch header.kind {
@@ -186,11 +176,6 @@ frame_put_u32 :: proc(dst: []u8, at: int, value: u32) {
 	), u8(value >> 16), u8(value >> 8), u8(value)
 }
 
-// All slices borrow the complete input frame; no owner or allocation is created.
-// Each decoder returns, after its Error, whom a peer's malformed frame ends:
-// the connection, or the stream for a PRIORITY of the wrong size and a
-// WINDOW_UPDATE of zero on a stream (RFC 9113 sections 6.3 and 6.9).
-// Nil padding omits PadLength; explicit0 preserves PADDED with zero padding.
 Data_Payload :: struct {
 	data:       []u8,
 	flow_bytes: u32,
@@ -202,7 +187,8 @@ Priority_Payload :: struct {
 	dependency: u32,
 	exclusive:  bool,
 	weight:     u8,
-} 	// raw wire weight
+}
+
 Headers_Payload :: struct {
 	fragment:                []u8,
 	priority:                Maybe(Priority_Payload),
@@ -231,7 +217,6 @@ Ping_Payload :: struct {
 	ack:    bool,
 }
 
-// Debug is untrusted opaque peer data; no error/diagnostic automatically logs it.
 Goaway_Payload :: struct {
 	last_stream_id: u32,
 	code:           Error_Code,
@@ -281,9 +266,6 @@ headers_payload_decode :: proc(frame: Frame_View) -> (Headers_Payload, Error, Er
 
 	if frame.header.flags & FLAG_PRIORITY != 0 {
 		if len(data) < 5 {
-			// Padding that takes the room of the priority fields is
-			// PROTOCOL_ERROR (RFC 9113 section 6.2); a frame too short
-			// without it is a size error.
 			if pad, padded := padding.?; padded && len(data) + int(pad) >= 5 {
 				return {}, frame_protocol_error(.Protocol_Error)
 			}
@@ -363,9 +345,6 @@ push_promise_payload_decode :: proc(
 	}
 
 	if len(data) < 4 {
-		// Padding that takes the room of the promised stream ID is
-		// PROTOCOL_ERROR (RFC 9113 section 6.6); a frame too short without
-		// it is a size error.
 		if pad, padded := padding.?; padded && len(data) + int(pad) >= 4 {
 			return {}, frame_protocol_error(.Protocol_Error)
 		}
@@ -447,7 +426,6 @@ continuation_payload_decode :: proc(
 	}, {}, .Local
 }
 
-// flow_bytes is a decoder observation: encode recomputes cost from actual bytes.
 data_frame_encode :: proc(dst: []u8, stream_id: u32, value: Data_Payload) -> (int, Error) {
 	prefix: [1]u8
 	used, flags := 0, u8(0)
@@ -712,7 +690,6 @@ frame_unpad :: proc(frame: Frame_View) -> ([]u8, Maybe(u8), Error, Error_Scope) 
 		return frame.payload, nil, {}, .Local
 	}
 
-	// Header validation already required the PadLength octet.
 	padding := frame.payload[0]
 
 	if int(padding) >= len(frame.payload) {
@@ -722,10 +699,6 @@ frame_unpad :: proc(frame: Frame_View) -> ([]u8, Maybe(u8), Error, Error_Scope) 
 	return frame.payload[1:len(frame.payload) - int(padding)], padding, {}, .Local
 }
 
-// The deprecated RFC 7540 priority fields. A dependency on the stream
-// itself is read like any other: RFC 9113 keeps the fields only for
-// interoperability (sections 5.3.2, 6.3) and dropped RFC 7540's rule that
-// made it a stream error, so a self-dependency is no fault.
 frame_priority_read :: proc(src: []u8) -> Priority_Payload {
 	value := frame_u32(src, 0)
 
@@ -743,8 +716,6 @@ frame_priority_write :: proc(dst: []u8, value: Priority_Payload) {
 	dst[4] = value.weight
 }
 
-// Prefix bytes are already staged locally. Full encoded output may not alias a
-// borrowed source, even partially. Every failure preserves all caller bytes.
 frame_encode_parts :: proc(
 	dst: []u8,
 	base: Frame_Header,
@@ -816,9 +787,6 @@ Continuation_State :: struct {
 	_kind:                                                            Header_Kind,
 	_validated, _message_committed, _headers_enqueued, _end_enqueued: bool,
 	_failure:                                                         Maybe(Error_Code),
-	// The decoder dropped the section for its size, within its copy
-	// budget (continuation_fragment): _failure is Enhance_Your_Calm, unless
-	// a server's request head turns it into an oversized Headers_Event.
 	_oversized:                                                       bool,
 }
 
@@ -831,7 +799,6 @@ Continuation_Result :: struct {
 	scope:     Error_Scope,
 }
 
-// Called once for each completed frame header, before unknown-type skipping.
 continuation_frame_gate :: proc(
 	block: ^Continuation_State,
 	header: Frame_Header,
@@ -933,10 +900,6 @@ continuation_fragment :: proc(
 		block._ready = true
 		result.status = .Ready
 
-		// A field section this endpoint will not hold fails its own stream:
-		// the block was decoded and dropped, so the compression context is
-		// still that of the peer (RFC 9113 section 10.5.1). It is one more
-		// frame that opens nothing.
 		if decoded.oversized {
 			if receive_unproductive_spend(s) {
 				result.error, result.scope = flow_peer_error(.Enhance_Your_Calm, 0)
@@ -1036,8 +999,6 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				return result
 			}
 
-			// A reset while a field section was in flight cannot erase compression
-			// effects or deliver a stale application message afterward.
 			if info.state == .Closed {
 				block._input.disposition = .Decode_And_Discard
 				continue
@@ -1064,11 +1025,6 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			)
 
 			if error != nil {
-				// A malformed message fails its stream (RFC 9113 section
-				// 8.1.1); any other error is this side's.
-				// The block opens nothing, so it spends the unproductive
-				// budget like a reset would: a peer cannot sidestep the
-				// rapid-reset defence by sending malformed requests instead.
 				if violation_scope(error, .Stream) == .Stream {
 					if receive_unproductive_spend(s) {
 						result.error, result.scope = flow_peer_error(.Enhance_Your_Calm, 0)
@@ -1115,9 +1071,6 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 
 				if failure != nil {
 					if failure == budget.Scope_Error.Closed {
-						// The scope closed: a local cause that ends the
-						// connection without blaming the peer (GOAWAY
-						// NO_ERROR).
 						result.error, result.scope = failure, .Connection
 						return result
 					}
@@ -1170,9 +1123,6 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			return result
 		}
 
-		// A publish that waited for room in the event queue may find its
-		// stream reset in the meantime. Nothing of a message follows the
-		// stream's Reset_Event: what is not yet published is dropped.
 		if info, found := stream_map_get(&s._streams, block._input.stream);
 		   found && info.state == .Closed && info.close_reason != .End_Stream {
 			handle := block._input.stream
@@ -1268,18 +1218,6 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 	return result
 }
 
-// A server's request head that the decoder dropped for its size, within its
-// copy budget (the compression context is intact), becomes a Headers_Event
-// with oversized set and no fields instead of a reset: the stream opens as
-// any request's does, so the server can answer 431 (RFC 9113 section
-// 10.5.1, RFC 6585 section 5). Its body, if any, has no declared length.
-// A request's trailer section dropped the same way, ending the stream as
-// trailers must, becomes an oversized Headers_Event of kind Trailers with
-// no fields: the stream is half-closed and the server answers 431 when its
-// response head has not left, or resets the stream itself. Responses,
-// promises and trailers without END_STREAM keep the reset with
-// ENHANCE_YOUR_CALM; so does a stream the peer may not open (the failure
-// stays). The unproductive budget was already spent (continuation_fragment).
 continuation_oversized_request :: proc(s: ^Connection_State) -> Receive_Step {
 	block := &s._inbound._block
 
@@ -1337,8 +1275,6 @@ continuation_oversized_request :: proc(s: ^Connection_State) -> Receive_Step {
 	outgoing := runtime._send_message
 
 	if !outgoing.initialized {
-		// The method went with the dropped fields: the response is framed
-		// as a GET's, and 431 carries no content anyway.
 		initialized, error := message_init(.Response, "GET", .Send)
 
 		if error != nil {
@@ -1360,7 +1296,6 @@ continuation_oversized_request :: proc(s: ^Connection_State) -> Receive_Step {
 	message.phase = .Ended if block._input.end_stream else .Content
 	runtime._receive_message = message
 	runtime._send_message = outgoing
-	// The section is ready and empty (the decoder kept no field of it).
 	fields, _ := headers_owner_fields(&block._owner)
 	block._summary = { fields = fields }
 	block._kind = .Request
@@ -1408,15 +1343,10 @@ continuation_hpack_error :: proc(error: hpack.Error) -> (Error, Error_Scope) {
 		return flow_peer_error(.Enhance_Your_Calm, 0)
 	}
 
-	// The decoder could not grow: it is poisoned, so the connection ends,
-	// with this side's cause (INTERNAL_ERROR on the wire), never the peer's.
 	if allocation, failed := error.(mem.Allocator_Error); failed {
 		return allocation, .Connection
 	}
 
-	// A truncated peer integer/string at END_HEADERS is normalized by the
-	// committed HPACK decoder from Need_Input to Invalid_Input. It is a wire
-	// compression failure here, not a local configuration error.
 	if error == .Invalid_Config {
 		return control_internal_error()
 	}

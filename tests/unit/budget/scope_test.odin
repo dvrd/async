@@ -344,13 +344,11 @@ extend_charges_the_preferred_bytes_or_the_minimum :: proc(t: ^testing.T) {
 	added, error := extend(&lease, root, 100, 600)
 	testing.expect_value(t, error, Scope_Error.None)
 	testing.expect_value(t, added, u64(600))
-	// 600 more does not fit: the minimum does, and is no rejection.
 	added, error = extend(&lease, root, 300, 600)
 	testing.expect_value(t, added, u64(300))
 	testing.expect_value(t, cost_of(lease).bytes, u64(900))
 	snapshot_value, _ := snapshot(root)
 	testing.expect_value(t, snapshot_value.rejected, u64(0))
-	// Neither fits: refused, counted, unchanged.
 	added, error = extend(&lease, root, 200, 400)
 	testing.expect_value(t, error, Scope_Error.Limit_Exceeded)
 	testing.expect_value(t, cost_of(lease).bytes, u64(900))

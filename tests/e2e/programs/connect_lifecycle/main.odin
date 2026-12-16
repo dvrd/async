@@ -118,9 +118,6 @@ main :: proc() {
 
 			async.start(&r)
 			started := time.tick_now()
-			// A hang guard: the program fails, and its test with it, only if the
-			// task never finished. A loaded host may take longer than any
-			// speed bound.
 			for intrinsics.atomic_load(&state.done) == 0 {
 				if time.tick_since(started) >= 30 * time.Second {
 					fmt.eprintfln("%s: the connect task never finished", mode)

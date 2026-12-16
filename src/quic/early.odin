@@ -19,8 +19,6 @@ early :: proc(c: ^Connection) -> bool {
 	return c != nil && c.initialized && c.early_state.active && !c.early_state.confirmed
 }
 
-// Copies only early keys; the wire TLS driver continues to own its independent
-// handshake. Provisional transport bytes/stream state move nowhere on confirm.
 adopt_early :: proc(
 	c: ^Connection,
 	owner: ^Handshake,
@@ -81,8 +79,6 @@ early_update_peer_id :: proc(c: ^Connection, id: []u8) -> Connection_Error {
 	return .None
 }
 
-// accepted=false preserves client bytes for normal 1RTT retransmission at
-// the same STREAM offsets. Packet numbers never reset, including after Retry.
 confirm_early :: proc(
 	c: ^Connection,
 	owner: ^Handshake,
@@ -192,8 +188,6 @@ early_tick :: proc(c: ^Connection, now: i64) {
 	}
 }
 
-// The packet numbers [from, end) of the 0-RTT packets the server rejected,
-// which a 1-RTT ACK must not acknowledge, or none.
 early_refused :: proc(c: ^Connection) -> [2]u64 {
 	state := c.early_state
 
@@ -204,10 +198,6 @@ early_refused :: proc(c: ^Connection) -> [2]u64 {
 	return { state.first_pn, state.rejected_end }
 }
 
-// Whether a 1-RTT ACK leaves the rejected 0-RTT packets alone. A parse given
-// early_refused noted any run that touched them, kept or not
-// (Parsed.ack_refused); the runs kept are checked too, for a parse that was
-// not.
 early_ack_valid :: proc(c: ^Connection, p: Parsed) -> bool {
 	refused := early_refused(c)
 
@@ -237,7 +227,6 @@ early_pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Erro
 
 	c.early_state.pumping = true
 	defer c.early_state.pumping = false
-	// 0RTT cannot acknowledge packets or carry post-handshake CRYPTO/control.
 	c.model.ack_pending[2] = false
 	if n, e, sent := send_stream_progress(c, now, dst); sent {
 		return n, e
@@ -279,9 +268,6 @@ early_seal_and_emit :: proc(
 		return 0, .Capacity
 	}
 
-	// The recovery model admits the packet first, its encoding written to
-	// dst, which the sealed packet then overwrites: one it holds back is
-	// never sealed.
 	req := request
 	req.bytes = total
 	written, err := recovery_emit(&c.model, now, dst, req)
@@ -330,7 +316,6 @@ early_seal_and_emit :: proc(
 		plain[:plain_n],
 		space.next_send,
 	)
-	// The plaintext is wiped once sealed: the buffers are the thread's.
 	crypto.zero_explicit(raw_data(plain), plain_n)
 	crypto.zero_explicit(raw_data(content), len(content))
 
@@ -432,8 +417,6 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 	}
 
 	defer scratch_give(plain)
-	// The plaintext is wiped before the buffer goes back: it stays the
-	// thread's, held on the heap.
 	defer crypto.zero_explicit(raw_data(plain), size - header)
 	n, oe := handshake_zero_rtt_payload_open(
 		&c.hs,
@@ -558,8 +541,6 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 	return .None
 }
 
-// Metadata belongs to this authenticated datagram only. 0RTT replay never
-// validates or switches a path; late packets use the already validated endpoint.
 ingest_early_ecn :: proc(
 	c: ^Connection,
 	now: i64,
@@ -587,7 +568,6 @@ ingest_early_ecn :: proc(
 	return ingest(c, now, 0, datagram)
 }
 
-// Routing hint only; packet authentication and endpoint policy remain mandatory.
 accepts_zero_rtt_destination :: proc(c: ^Connection, id: []u8) -> bool {
 	if c == nil { return false }
 	if !c.initialized { return false }
@@ -601,8 +581,6 @@ accepts_zero_rtt_destination :: proc(c: ^Connection, id: []u8) -> bool {
 		string(id) == string(c.early_state.original[:c.early_state.original_n])
 }
 
-// Authentication can precede authenticated transport-parameter admission.
-// These records own every borrowed frame byte until migration initialization.
 EARLY_CONTROL_CAP :: 64
 
 Early_Control :: struct {
@@ -692,7 +670,6 @@ early_flush_control :: proc(c: ^Connection) -> Connection_Error {
 		item := &state.controls[at]
 
 		if item.kind == .Challenge && !c.migration.enabled {
-			// A zero-length CID disables migration, but not path challenge responses.
 			if c.local_cid_len != 0 && c.peer_cid_len != 0 {
 				at += 1
 				continue
@@ -711,8 +688,6 @@ early_flush_control :: proc(c: ^Connection) -> Connection_Error {
 			c.path_response_pending = true
 			c.path_response_token = c.path_response_queue[0]
 		} else if item.kind == .Challenge {
-			// Never create or promote a path from replayable traffic. The caller must
-			// already have admitted this exact endpoint through the initial handshake.
 			origin := item.origin
 
 			if origin.address == nil {

@@ -25,7 +25,6 @@ main :: proc() {
 	o: tls.Server_Handshake
 	assert(tls.server_handshake_init(&o, tls.SERVER_HANDSHAKE_DEFAULT_CONFIG, context.allocator) == nil)
 	defer tls.server_handshake_destroy(&o)
-	// Exercise one-byte ClientHello delivery through the public API.
 	for at in 0 ..< len(ch) {
 		n, _, e := tls.server_handshake_feed(&o, .Initial, ch[at:at + 1])
 		assert(n == 1 && e == nil)
@@ -127,7 +126,6 @@ main :: proc() {
 		fmt.println("REJECTED")
 		return
 	}
-	// The independent peer returns its actual Finished over a bounded pipe.
 	finished: [36]u8
 	for at := 0; at < len(finished); {
 		n, re := os.read(os.stdin, finished[at:])

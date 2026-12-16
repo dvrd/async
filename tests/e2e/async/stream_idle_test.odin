@@ -1,10 +1,5 @@
 package async_e2e
 
-// stream_idle (plan 032) on TCP and TLS Streams, driven through the Peer task
-// of stream_test.odin: with a Probe set, peer_run checks the Stream when it
-// is fresh, when input waits unread, and after the input was consumed, and
-// peer_resume checks it again after stream_abort.
-
 import "base:runtime"
 import "core:net"
 import "core:sync"
@@ -14,11 +9,7 @@ import async "shared:async"
 
 Probe :: struct {
 	on:         bool,
-	// The peer cannot tell a fresh Stream from one the other end already wrote
-	// to: do not record fresh.
 	skip_fresh: bool,
-	// Close with stream_close instead of checking after stream_abort: the other
-	// end then reads a clean close.
 	graceful:   bool,
 	stage:     int,
 	fresh:      bool,
@@ -26,12 +17,9 @@ Probe :: struct {
 	consumed:   bool,
 	aborted:    bool,
 	checked:    bool,
-	// Posted once the fresh check ran.
 	ready:      sync.Sema,
 }
 
-// One step of the probed exchange, in place of peer_run until it hands over.
-// done reports that the probe is finished and peer_run takes over.
 probe_run :: proc(p: ^Peer) -> (async.Resume_Result, bool) {
 	probe := &p.probe
 	for {
@@ -44,7 +32,6 @@ probe_run :: proc(p: ^Peer) -> (async.Resume_Result, bool) {
 			probe.stage = 1
 
 		case 1:
-			// A client writes its payload; a server has nothing to send yet.
 			if !p.client || p.sent == len(p.payload) {
 				probe.stage = 2
 				continue
@@ -59,7 +46,6 @@ probe_run :: proc(p: ^Peer) -> (async.Resume_Result, bool) {
 			p.sent += n
 
 		case 2:
-			// Armed until input is there, then not idle.
 			error := async.stream_wait(&p.stream, true, false, {})
 			if error == .Pending {
 				return .Waiting, false
@@ -71,7 +57,6 @@ probe_run :: proc(p: ^Peer) -> (async.Resume_Result, bool) {
 			probe.stage = 3
 
 		case 3:
-			// Consume exactly ECHO_BYTES, then the Stream is idle again.
 			count := &p.received if p.client else &p.have
 			into := p.back[:] if p.client else p.buffer[:]
 			if count^ < ECHO_BYTES {
@@ -95,8 +80,6 @@ probe_run :: proc(p: ^Peer) -> (async.Resume_Result, bool) {
 	}
 }
 
-// Writes the payload to a blocking TCP client of the probed server, reads the
-// echo back and closes.
 tcp_client_exchange :: proc(t: ^testing.T, client: net.TCP_Socket, server: ^Peer) -> int {
 	defer net.close(client)
 	assert(net.set_option(client, .Receive_Timeout, 5 * time.Second) == .None)
@@ -154,9 +137,6 @@ stream_idle_on_a_tcp_stream :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
-// A TLS client and server Stream in one runtime. The client's engine reports
-// idle after the handshake; the server end cannot tell a fresh Stream from one
-// the client already wrote to, so it checks the other states.
 @(test)
 stream_idle_on_tls_streams :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)

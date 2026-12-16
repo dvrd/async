@@ -10,8 +10,6 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 
-// The peer implements RFC 6455 directly with Core socket and crypto primitives.
-// This side only calls the shipped upgrade and frame procedures.
 Ws_Peer_Job :: struct {
 	listener:   net.TCP_Socket,
 	fields_ok:  bool,
@@ -209,7 +207,6 @@ ws_independent_odin_peer :: proc(t: ^testing.T) {
 	testing.expect(t, job.sent_ok, "echo frame was not sent")
 }
 
-// ODIN, when set by the test runner, is the staged compiler.
 ws_peer_program :: proc(port: string) -> (stdout, stderr: []u8, ran: bool) {
 	compiler := os.get_env("ODIN", context.temp_allocator)
 

@@ -3,8 +3,6 @@ package websocket
 import "core:fmt"
 import "core:testing"
 
-// Header acceptance is a typed error of None and a positive consume. Control
-// payloads above 125 bytes and unfinished extended lengths are not frames.
 @(test)
 websocket_bounded_frame_gate :: proc(t: ^testing.T) {
 	websocket_gate_frame_limits(t)
@@ -102,8 +100,6 @@ websocket_gate_frame_limits :: proc(t: ^testing.T) {
 
 	header, consumed, error = frame_header_decode(dst[:4], false)
 	testing.expect(t, error == .None && consumed == 4 && header.payload_length == 126)
-	// Payload bytes are not part of header acceptance; one missing payload byte
-	// must still not be reported as a longer header.
 	header, consumed, error = frame_header_decode(dst[:n - 1], false)
 	testing.expect(t, error == .None && consumed == 4 && header.payload_length == u64(len(medium)))
 }
@@ -230,10 +226,6 @@ websocket_gate_upgrade :: proc(t: ^testing.T) {
 	testing.expect_value(t, small, before)
 }
 
-// The hybi drafts 8 and 7 define 1004 (a message too big), which RFC 6455
-// reserves: a draft peer may send it, and this side sends it to a draft peer
-// in place of 1009; draft 07 has no 1007 either, so a version 7 peer gets
-// 1002 for invalid data. 1005 and 1006 never travel for any version.
 @(test)
 close_codes_of_the_drafts :: proc(t: ^testing.T) {
 	testing.expect(t, !close_code_valid(1004))
@@ -369,10 +361,6 @@ extended_frame_lengths :: proc(t: ^testing.T) {
 	testing.expect_value(t, shifted, [4]u8{2, 3, 4, 1})
 }
 
-// Fixed seed, bounded rounds: frame headers written by frame_encode, then
-// flipped, overwritten and truncated copies and raw noise. The decoder must
-// return an error (consuming nothing) or a header within the protocol bounds,
-// and never consume more than it was given.
 FUZZ_ROUNDS :: 200_000
 
 fuzz_next :: proc(state: ^u64) -> u64 {
@@ -389,7 +377,7 @@ frame_header_decoder_survives_mutated_and_random_headers :: proc(t: ^testing.T) 
 	lengths := [?]int{0, 1, 125, 126, 127, 300, 65535, 65536, 70_000}
 	payload := make([]u8, 70_000)
 	defer delete(payload)
-	payload[0], payload[1] = 0x03, 0xe8 // Close status 1000.
+	payload[0], payload[1] = 0x03, 0xe8
 	wire := make([]u8, MAX_FRAME_HEADER_SIZE + 70_000)
 	defer delete(wire)
 	mutated: [32]u8
@@ -422,7 +410,6 @@ frame_header_decoder_survives_mutated_and_random_headers :: proc(t: ^testing.T) 
 
 		switch fuzz_next(&state) % 5 {
 		case 0:
-			// Valid header: it must round trip.
 			{
 				header, consumed, error := frame_header_decode(wire[:header_size], masked)
 				testing.expect_value(t, error, Frame_Error.None)
@@ -465,7 +452,6 @@ frame_header_decoder_survives_mutated_and_random_headers :: proc(t: ^testing.T) 
 			}
 		}
 
-		// Close payloads of any shape never panic.
 		if round % 8 == 0 {
 			count := int(fuzz_next(&state) % 12)
 			noise: [12]u8

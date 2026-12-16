@@ -1,11 +1,5 @@
 package async_e2e
 
-// A TLS HTTP/2 connection whose record buffers are charged to a budget scope
-// that fills while its response waits on the peer's flow control: it still
-// reads the WINDOW_UPDATE that lets the response go, and answers. A read
-// never needs more of the scope than when the Stream held its staging for
-// its life.
-
 import "base:runtime"
 import "core:net"
 import "core:sync"
@@ -15,12 +9,6 @@ import async "shared:async"
 import "shared:async/budget"
 import "shared:async/tls"
 
-// What the scope keeps free once it filled. The read and the response take
-// two record buffers at their peak when the Stream held its staging for its
-// life (measured: answered with 36 KiB free, not with 32 KiB); a lazy
-// staging whose charge stands needs one (answered with 20 KiB free). Room
-// for two and a margin, short of three: the test holds wherever a read
-// needs no more of the scope than with the staging held.
 H2S_ROOM :: 40 * 1024
 
 h2s_frame :: proc(kind, flags: u8, stream: u32, payload: []u8) -> []u8 {
@@ -32,7 +20,6 @@ h2s_frame :: proc(kind, flags: u8, stream: u32, payload: []u8) -> []u8 {
 	return frame[:]
 }
 
-// The client's ALPN list: the Conn keeps a reference to it for its life.
 H2S_ALPN := [1]string{"h2"}
 
 H2S_Client :: struct {
@@ -45,8 +32,6 @@ H2S_Client :: struct {
 	eof:      bool,
 }
 
-// Reads frames until until(c) holds, the peer ended or deadline passed,
-// acknowledging the peer's SETTINGS.
 h2s_read_until :: proc(c: ^H2S_Client, until: proc(c: ^H2S_Client) -> bool, deadline: time.Tick) {
 	buffer: [16384]u8
 	for !until(c) && !c.eof && !c.goaway && time.tick_diff(time.tick_now(), deadline) > 0 {
@@ -139,7 +124,6 @@ h2_server_reads_a_window_update_under_a_full_scope :: proc(t: ^testing.T) {
 	}
 	defer delete(c.input)
 
-	// A stream window of zero: the response's head goes out, its body waits.
 	window_zero := [6]u8{0, 4, 0, 0, 0, 0}
 	_, _ = tls.write(conn, transmute([]u8)string(H2I_PREFACE))
 	_, _ = tls.write(conn, h2s_frame(0x4, 0, 0, window_zero[:]))
@@ -148,7 +132,6 @@ h2_server_reads_a_window_update_under_a_full_scope :: proc(t: ^testing.T) {
 	testing.expect(t, c.headers && c.body == 0, "the head came, the body waits")
 	time.sleep(200 * time.Millisecond)
 
-	// The scope fills to H2S_ROOM of its limit.
 	view, _ := budget.snapshot(scope)
 	filler, filled := budget.reserve(scope, {bytes = view.limits.bytes - view.used.bytes - H2S_ROOM})
 	testing.expect_value(t, filled, budget.Scope_Error.None)
@@ -165,7 +148,6 @@ h2_server_reads_a_window_update_under_a_full_scope :: proc(t: ^testing.T) {
 	async.tls_record_pool_destroy(&pool)
 }
 
-// A TLS client for h2_server_serves_over_tls_with_its_ingress_taken_per_read.
 h2s_dial :: proc(t: ^testing.T, port: int, roots: ^tls.Cert_Pool, c: ^H2S_Client, transport: ^net.TCP_Connection) -> bool {
 	socket, dialed := net.dial_tcp_from_endpoint({net.IP4_Loopback, port})
 	if dialed != nil {
@@ -182,11 +164,6 @@ h2s_dial :: proc(t: ^testing.T, port: int, roots: ^tls.Cert_Pool, c: ^H2S_Client
 		tls.handshake_until(c.conn, time.time_add(time.now(), 5 * time.Second)) == nil
 }
 
-// Over TLS, with the ingress taken per read from the record pool: a frame
-// sent in pieces apart is kept across reads, frames that end inside a read
-// leave their tail to the next one (the ingress compacts it), the request is
-// echoed whole, and a peer that goes away with a frame half sent ends the
-// connection with nothing of the pool held.
 @(test)
 h2_server_serves_over_tls_with_its_ingress_taken_per_read :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -226,14 +203,10 @@ h2_server_serves_over_tls_with_its_ingress_taken_per_read :: proc(t: ^testing.T)
 	assert(h2s_dial(t, app.port, roots, &c, transport))
 
 	_, _ = tls.write(conn, transmute([]u8)string(H2I_PREFACE + H2I_SETTINGS))
-	// The request's HEADERS in two records 50 ms apart: the frame is kept
-	// across the reads.
 	head := transmute([]u8)h2b_post(1, "/echo")
 	_, _ = tls.write(conn, head[:5])
 	time.sleep(50 * time.Millisecond)
 	_, _ = tls.write(conn, head[5:])
-	// Its body: DATA frames of 1,000 octets, written so each record ends
-	// inside a frame, the last of them with END_STREAM.
 	body := make([]u8, 10 * 1000, allocator)
 	defer delete(body, allocator)
 	for &b, i in body {
@@ -252,7 +225,6 @@ h2_server_serves_over_tls_with_its_ingress_taken_per_read :: proc(t: ^testing.T)
 	testing.expect(t, c.ended, "the echo ended")
 	testing.expect_value(t, c.body, len(body))
 
-	// The peer goes away with half a frame sent: the connection ends.
 	half := transmute([]u8)h2b_post(3, "/echo")
 	_, _ = tls.write(conn, half[:6])
 	time.sleep(50 * time.Millisecond)
@@ -260,7 +232,6 @@ h2_server_serves_over_tls_with_its_ingress_taken_per_read :: proc(t: ^testing.T)
 	retired := sync.sema_wait_with_timeout(&app.retired, 10 * time.Second)
 	testing.expect(t, retired, "the connection retired")
 	if retired {
-		// h2e_app_stop counts the retirements again.
 		sync.post(&app.retired)
 	}
 	sync.lock(&app.mu)
@@ -272,22 +243,8 @@ h2_server_serves_over_tls_with_its_ingress_taken_per_read :: proc(t: ^testing.T)
 	async.tls_record_pool_destroy(&pool)
 }
 
-// What the scope keeps free for the test with a write in flight. Measured
-// as H2S_ROOM was: develop, the charge that only floored the staging at its
-// standing bytes, and the reservation all answered with 40 KiB free and not
-// 32 KiB. Measured from what the scope holds when it fills, the room hides
-// the difference the reservation makes to how much the scope lent out
-// before (tls_record_standing_charge_covers_a_take_under_a_full_scope shows
-// it); the test holds a connection that streams and reads to the room
-// develop needed, with a margin short of one more record.
 H2S_FLIGHT_ROOM :: 48 * 1024
 
-// As h2_server_reads_a_window_update_under_a_full_scope, with a write in
-// flight: the response streams to a client that does not read, so the
-// server holds an outgoing buffer its socket cannot take, when the scope
-// fills and a PING arrives. The server still reads it, and serves the rest
-// once the client reads: the room the staging's charge reserved is not lent
-// to the write.
 @(test)
 h2_server_reads_under_a_full_scope_with_a_write_in_flight :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -345,14 +302,12 @@ h2_server_reads_under_a_full_scope_with_a_write_in_flight :: proc(t: ^testing.T)
 	}
 	defer delete(c.input)
 
-	// Windows wide open: only the socket holds the response back.
 	window := [6]u8{0, 4, 0x7f, 0xff, 0xff, 0xff}
 	increment := [4]u8{0x3f, 0xff, 0, 0}
 	_, _ = tls.write(conn, transmute([]u8)string(H2I_PREFACE))
 	_, _ = tls.write(conn, h2s_frame(0x4, 0, 0, window[:]))
 	_, _ = tls.write(conn, h2s_frame(0x8, 0, 0, increment[:]))
 	_, _ = tls.write(conn, transmute([]u8)h2i_get(1, "/big"))
-	// The server writes until its socket and the client's are full.
 	time.sleep(500 * time.Millisecond)
 
 	view, _ := budget.snapshot(scope)
@@ -372,9 +327,6 @@ h2_server_reads_under_a_full_scope_with_a_write_in_flight :: proc(t: ^testing.T)
 	async.tls_record_pool_destroy(&pool)
 }
 
-// A server whose HTTP/2 allocator is a budget's takes its ingress per read
-// too: the charge its allocation stood for stands as a lease on that scope,
-// and an idle connection holds no ingress.
 @(test)
 h2_server_takes_its_ingress_per_read_under_a_budget_allocator :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)

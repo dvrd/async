@@ -1,5 +1,3 @@
-// Darwin-vs-Linux gate for the QUIC recovery model. Linux is unsupported: this process
-// is not an independent peer, and a loopback of the model is not one.
 package main
 
 import "core:fmt"

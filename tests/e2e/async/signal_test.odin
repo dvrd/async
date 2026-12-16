@@ -8,8 +8,6 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 
-// How long a wait in these tests may take before it is called hung: a hang
-// guard, not a speed bound.
 SIGNAL_HANG_GUARD :: 30 * time.Second
 
 Owner :: struct {
@@ -43,8 +41,6 @@ produce :: proc(p: ^Producer) {
 
 @(test)
 concurrent_producer_survives_real_owner_and_runtime_free :: proc(t: ^testing.T) {
-	// 64 rounds, each with its own runtime and producer thread: it timed out
-	// at 10 s under load. Each wait below is SIGNAL_HANG_GUARD at most.
 	testing.set_fail_timeout(t, 4 * SIGNAL_HANG_GUARD)
 
 	for _ in 0 ..< 64 {
@@ -77,7 +73,6 @@ concurrent_producer_survives_real_owner_and_runtime_free :: proc(t: ^testing.T) 
 
 		assert(async.start(runtime) == nil)
 		if !testing.expect(t, sync.sema_wait_with_timeout(&finished, SIGNAL_HANG_GUARD), "the owner finished") {
-			// The runtime is left as it is rather than destroyed under its task.
 			intrinsics.atomic_store(&producer.stop, true)
 			thread.join(worker)
 			thread.destroy(worker)
@@ -85,7 +80,6 @@ concurrent_producer_survives_real_owner_and_runtime_free :: proc(t: ^testing.T) 
 		}
 		assert(async.destroy(runtime) == nil)
 		free(runtime, rt.heap_allocator())
-		// Producer is still running after both allocations are truly freed.
 		for _ in 0 ..< 32 {
 			testing.expect(t, !async.signal_wake(producer.signal))
 		}

@@ -6,15 +6,11 @@ import "core:testing"
 import "budget"
 import rt "runtime"
 
-// Frees a test's pool region: the pools poisoned its free slots, and the
-// test allocator gets it back whole (it reuses the memory).
 pool_region_free :: proc(region: []u8) {
 	sanitizer.address_unpoison(region)
 	mem.free_bytes(region)
 }
 
-// A pool of records and batches slots over a region of its own, for one
-// worker; free region after tls_record_pool_destroy.
 tls_records_test_pool :: proc(
 	t: ^testing.T,
 	pool: ^TLS_Record_Pool,
@@ -36,13 +32,6 @@ tls_records_test_pool :: proc(
 	return region
 }
 
-// The pools' slots count on the gauge from init to destroy, held or free. A
-// connection's first record takes its whole unit (TLS_UNIT_RECORDS) from the
-// pool, and its next records come from the unit: a second connection finds
-// the pool short of a unit and is refused, while the first can take every
-// record of its unit. Once all of them are back the unit goes back whole and
-// the second takes it. Batches are taken one at a time. Off the workers no
-// take is served.
 @(test)
 tls_record_pool_refuses_at_exhaustion :: proc(t: ^testing.T) {
 	gauge: Load_Gauge
@@ -100,7 +89,6 @@ tls_record_pool_refuses_at_exhaustion :: proc(t: ^testing.T) {
 	testing.expect_value(t, load_gauge_bytes(&gauge), 0)
 }
 
-// A server without TLS initializes no pool: every take is refused.
 @(test)
 tls_record_pool_without_slots_refuses_every_take :: proc(t: ^testing.T) {
 	gauge: Load_Gauge
@@ -117,9 +105,6 @@ tls_record_pool_without_slots_refuses_every_take :: proc(t: ^testing.T) {
 	testing.expect_value(t, load_gauge_bytes(&gauge), 0)
 }
 
-// The bytes held are charged to the scope of the connection's budget
-// allocator until they are given back, and a scope at its limit refuses the
-// take: a batch the scope has no room for while a record still fits.
 @(test)
 tls_record_take_charges_the_connections_scope :: proc(t: ^testing.T) {
 	scope, created := budget.create_root({ bytes = 2 * TLS_RECORD_BYTES })
@@ -156,8 +141,6 @@ tls_record_take_charges_the_connections_scope :: proc(t: ^testing.T) {
 	testing.expect(t, source.lease == {}, "the lease released")
 }
 
-// The pool serves a stream whose host set no allocator or a budget one; a
-// host's own allocator keeps its record buffers.
 @(test)
 tls_record_pool_leaves_a_hosts_allocator_alone :: proc(t: ^testing.T) {
 	scope, created := budget.create_root({ bytes = 1024 })
@@ -176,13 +159,6 @@ tls_record_pool_leaves_a_hosts_allocator_alone :: proc(t: ^testing.T) {
 	testing.expect(t, !tls_record_pooled(mem.tracking_allocator(&track)), "the host's own")
 }
 
-// A standing charge reserves its bytes of the scope whether a staging is
-// held or not: the other buffers are charged beside it, never in its room.
-// So with a write in flight (an outgoing record held) and the scope since
-// filled, the staging is still taken, through tls_record_take_standing,
-// which takes and gives back nothing of the scope; an uncharged take needs
-// nothing of it either, while any other take needs room of its own. Both
-// count on the gauge, and unstanding leaves only what is held charged.
 @(test)
 tls_record_standing_charge_covers_a_take_under_a_full_scope :: proc(t: ^testing.T) {
 	scope, created := budget.create_root({ bytes = 3 * TLS_RECORD_BYTES })
@@ -207,13 +183,11 @@ tls_record_standing_charge_covers_a_take_under_a_full_scope :: proc(t: ^testing.
 	used, _ := budget.snapshot(scope)
 	testing.expect_value(t, used.used.bytes, u64(TLS_RECORD_BYTES))
 
-	// A write in flight: charged beside the standing charge.
 	outgoing := records.take(records.user, TLS_RECORD_BYTES)
 	testing.expect(t, outgoing != nil, "an outgoing record")
 	used, _ = budget.snapshot(scope)
 	testing.expect_value(t, used.used.bytes, u64(2 * TLS_RECORD_BYTES))
 
-	// The rest of the scope fills: queued output, say.
 	filler, filled := budget.reserve(scope, {bytes = TLS_RECORD_BYTES})
 	testing.expect_value(t, filled, budget.Scope_Error.None)
 	defer budget.release(&filler)
@@ -241,9 +215,6 @@ tls_record_standing_charge_covers_a_take_under_a_full_scope :: proc(t: ^testing.
 	testing.expect(t, source.lease == {}, "the lease released")
 }
 
-// Under a managed scope a held buffer is charged to the scope and left out
-// of the gauge, which counts the pools' region whole: memory_limit sees each
-// octet once, as for h1.buffer. Unmanaged, the gauge alone counts it.
 @(test)
 tls_record_charged_bytes_leave_the_gauge :: proc(t: ^testing.T) {
 	scope, created := budget.create_root({ bytes = 4 * TLS_RECORD_BYTES })
@@ -280,9 +251,6 @@ tls_record_charged_bytes_leave_the_gauge :: proc(t: ^testing.T) {
 	unmanaged.give(unmanaged.user, held, TLS_RECORD_BYTES)
 }
 
-// A take that found the pool short of a unit may wait: .Refused for a
-// source that cannot wake its task, or after a refusal no wait helps (a
-// batch's); .Retry when a unit's records came back since.
 @(test)
 tls_record_wait_waits_only_for_an_empty_pool :: proc(t: ^testing.T) {
 	gauge: Load_Gauge
@@ -312,10 +280,6 @@ tls_record_wait_waits_only_for_an_empty_pool :: proc(t: ^testing.T) {
 	tls_record_source_end(&waiter)
 }
 
-// A unit that comes back goes to the connection that waited for it: one
-// that never waited (here a newcomer, as the giver taking again would be)
-// finds a unit at hand but not its turn, and is refused until the waiter
-// took it and ended its wait.
 @(test)
 tls_record_unit_goes_to_the_waiter_before_a_newcomer :: proc(t: ^testing.T) {
 	r: Runtime
@@ -339,7 +303,6 @@ tls_record_unit_goes_to_the_waiter_before_a_newcomer :: proc(t: ^testing.T) {
 	testing.expect(t, first != nil, "the only unit")
 	testing.expect(t, waits.take(waits.user, TLS_RECORD_BYTES) == nil, "none left")
 	testing.expect_value(t, waits.wait(waits.user, TLS_RECORD_BYTES, 1), TLS_Record_Wait.Waiting)
-	// Its task is woken and has yet to run, as no runtime runs it here.
 	waiter.waiter.wake = proc(user: rawptr) -> bool { return true }
 	held.give(held.user, first, TLS_RECORD_BYTES)
 	testing.expect(t, late.take(late.user, TLS_RECORD_BYTES) == nil, "the newcomer barged")
@@ -356,9 +319,6 @@ tls_record_unit_goes_to_the_waiter_before_a_newcomer :: proc(t: ^testing.T) {
 	tls_record_source_end(&newcomer)
 }
 
-// A connection is asked whether it may wait (TLS_Record_Source.wait_admit)
-// once a wait, however many rounds of wait and take it takes: a round that
-// found the unit and then missed it waits again unasked.
 @(test)
 tls_record_wait_admits_once_a_wait :: proc(t: ^testing.T) {
 	r: Runtime
@@ -382,7 +342,6 @@ tls_record_wait_admits_once_a_wait :: proc(t: ^testing.T) {
 		asked += 1
 		return true
 	}
-	// Found short once, then the unit is at hand: .Retry each round.
 	source.exhausted = true
 	testing.expect_value(t, records.wait(records.user, TLS_RECORD_BYTES, 1), TLS_Record_Wait.Retry)
 	source.exhausted = true

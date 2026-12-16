@@ -1,12 +1,5 @@
 package main
 
-// The QUIC 0-RTT interop program. As "server" it runs this library's HTTP/3
-// listener (async.H3_Server) with session tickets, an early-data policy, Retry
-// tokens or client certificates as the scenario asks, counts the requests it
-// served and how many arrived as early data, and prints READY and RESULT lines
-// for the harness. Otherwise it is the client: two requests through the http/v3
-// pool, the second resuming the first's session with early data.
-
 import "base:intrinsics"
 import "base:runtime"
 import "core:crypto"
@@ -35,7 +28,6 @@ State :: struct {
 	expected:                         i32,
 }
 
-// One request's response: a two-octet body, "OK".
 Reply :: struct {
 	x:         async.Exchange_Body,
 	responded: bool,
@@ -94,12 +86,10 @@ server_resume :: proc(data: rawptr) -> async.Resume_Result {
 		}
 	}
 	if intrinsics.atomic_load(&s.stop) && !s.stopping {
-		// Let the last response reach the client, as a drain does.
 		s.stopping = true
 		async.h3_server_shutdown(&s.listener, async.deadline_after(&s.runtime, time.Second))
 	}
 
-	// The listener ends on its own after the shutdown; its owner destroys it.
 	result := async.h3_server_resume(&s.listener)
 	if result == .Done {
 		async.h3_server_destroy(&s.listener)
@@ -165,9 +155,6 @@ server :: proc(directory, scenario: string) {
 	defer tls.cert_pool_destroy(&roots)
 	auth: tls.Client_Auth_Config
 	if scenario == "mtls" {
-		// The listener refuses a handshake without a client certificate that
-		// chains to root.pem. H3_Request carries no peer identity, so the
-		// leaf's digest is not checked here.
 		if added, roots_error := tls.cert_pool_load_file(&roots, fmt.tprintf("%s/root.pem", directory)); !added || roots_error != nil {
 			panic("the trust roots did not load")
 		}

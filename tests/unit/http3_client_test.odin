@@ -9,7 +9,6 @@ import "core:time"
 import http "http"
 import http3 "http/v3"
 
-// h3_pool_init refuses what the capsule would, and makes a non-blocking pool.
 @(test)
 h3_pool_init_makes_a_nonblocking_pool :: proc(t: ^testing.T) {
 	p := new(H3_Pool)
@@ -18,8 +17,6 @@ h3_pool_init_makes_a_nonblocking_pool :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_pool_init(p, {max_response_body_bytes = -1}), General_Error.Invalid_Config)
 	testing.expect_value(t, h3_pool_init(p, {max_response_body_bytes = http.MAX_BODY_SIZE + 1}), General_Error.Invalid_Config)
 	testing.expect_value(t, h3_pool_init(p, {max_decoded_bytes = -1}), General_Error.Invalid_Config)
-	// The response head bound: zero is the most, 64 KiB, and it may only be
-	// lowered.
 	testing.expect_value(t, H3_MAX_RESPONSE_HEAD_BYTES, 64 * 1024)
 	testing.expect_value(t, h3_pool_init(p, {max_head_bytes = -1}), General_Error.Invalid_Config)
 	testing.expect_value(t, h3_pool_init(p, {max_head_bytes = H3_MAX_RESPONSE_HEAD_BYTES + 1}), General_Error.Invalid_Config)
@@ -35,8 +32,6 @@ h3_pool_init_makes_a_nonblocking_pool :: proc(t: ^testing.T) {
 	testing.expect_value(t, resolved.max_response_body_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
 	testing.expect_value(t, resolved.max_decoded_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
 	testing.expect_value(t, resolved.body_idle_timeout, CLIENT_DEFAULT_BODY_IDLE_TIMEOUT)
-	// 1xx heads skipped: the HTTP/1.1 and HTTP/2 clients' knob, defaulting
-	// to the capsule's bound; negative refused there and in the capsule.
 	testing.expect_value(t, H3_DEFAULT_INFORMATIONAL, 16)
 	testing.expect_value(t, resolved.max_informational, H3_DEFAULT_INFORMATIONAL)
 	testing.expect_value(t, h3_pool_init(p, {max_informational = -1}), General_Error.Invalid_Config)
@@ -47,8 +42,6 @@ h3_pool_init_makes_a_nonblocking_pool :: proc(t: ^testing.T) {
 	testing.expect(t, http3.client_request_valid(request))
 	testing.expect_value(t, h3_pool_init(p, {body_idle_timeout = -time.Second}), General_Error.Invalid_Config)
 	testing.expect_value(t, H3_DEFAULT_LANES, 4)
-	// The lanes' receive buffer takes the listener's values; zero is the
-	// capsule's default.
 	testing.expect_value(t, h3_pool_init(p, {receive_buffer_bytes = -2}), General_Error.Invalid_Config)
 	testing.expect_value(t, h3_pool_init(p, {receive_buffer_bytes = H3_MAX_RECEIVE_BUFFER_BYTES + 1}), General_Error.Invalid_Config)
 	testing.expect_value(t, resolved.receive_buffer_bytes, 0)
@@ -65,8 +58,6 @@ h3_pool_init_makes_a_nonblocking_pool :: proc(t: ^testing.T) {
 	}
 }
 
-// The request's fields: http.request_fields, accept-encoding for the codings
-// the pool decodes, https only, a content-length only when one is declared.
 @(test)
 h3_exchange_fields_follow_request_fields :: proc(t: ^testing.T) {
 	p := new(H3_Pool)
@@ -104,7 +95,6 @@ h3_exchange_fields_follow_request_fields :: proc(t: ^testing.T) {
 	testing.expect_value(t, seen["x-token"], "abc")
 	h3_target_free(&x._target, p._allocator)
 
-	// No length: nothing announced.
 	x._target.name = "example.invalid"
 	length, error = h3_exchange_fields(x, request, -1)
 	testing.expect(t, error == nil && length == -1, "unknown length")
@@ -113,7 +103,6 @@ h3_exchange_fields_follow_request_fields :: proc(t: ^testing.T) {
 	}
 	h3_target_free(&x._target, p._allocator)
 
-	// A Range request offers identity alone, as over HTTP/1.1 and HTTP/2.
 	x._target.name = "example.invalid"
 	ranged := request
 	ranged.headers = {{"Range", "bytes=0-99"}}
@@ -128,7 +117,6 @@ h3_exchange_fields_follow_request_fields :: proc(t: ^testing.T) {
 	testing.expect_value(t, accept, "identity")
 	h3_target_free(&x._target, p._allocator)
 
-	// HTTP/3 is https only.
 	x._target.name = "example.invalid"
 	plain := request
 	plain.url = "http://example.invalid/"
@@ -136,7 +124,6 @@ h3_exchange_fields_follow_request_fields :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, http.HTTP_Error.Invalid_URL)
 }
 
-// The pushed upload and the response buffer the capsule's callbacks use.
 @(test)
 h3_exchange_buffers_feed_the_capsule :: proc(t: ^testing.T) {
 	x := new(H3_Exchange)
@@ -170,7 +157,6 @@ h3_exchange_buffers_feed_the_capsule :: proc(t: ^testing.T) {
 	testing.expect(t, body == .Ready && x._in_end, "the end of the body")
 }
 
-// The capsule's errors as the runtime's.
 @(test)
 h3_client_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_client_error(.None), nil)
@@ -179,24 +165,15 @@ h3_client_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_client_error(.Cancelled), .Host_Cancelled)
 	testing.expect_value(t, h3_client_error(.Capacity), .Capacity)
 	testing.expect_value(t, h3_client_error(.Request_Rejected), .Peer_Reset)
-	// A clean close before the response is the peer's orderly end (row 12).
 	testing.expect_value(t, h3_client_error(.Peer_Closed), .EOF)
 	testing.expect_value(t, h3_client_error(.Body_Limit), .Capacity)
-	// Every .Network_Error carries a cause (docs/errors.md, rows 17-21): the
-	// capsule's .Source is the facade's own fault, not the caller's config.
 	protocol := net.Connection_Error.Protocol_Failed
 	testing.expect_value(t, h3_client_error(.Certificate), protocol)
 	testing.expect_value(t, h3_client_error(.Protocol), protocol)
 	testing.expect_value(t, h3_client_error(.Source), net.Connection_Error.Invalid_Operation)
-	// A lane's transport failure is row 20 (a core:net cause), as HTTP/1.1
-	// and HTTP/2 report a failed socket, never row 21's Invalid_Connection,
-	// which docs/errors.md reserves for a contract fault inside async.
 	testing.expect_value(t, h3_client_error(.Network), net.UDP_Recv_Error.Connection_Refused)
 }
 
-// An exchange the server reset with H3_REQUEST_REJECTED fails .Peer_Reset, not
-// processed, and its failure carries the peer's code (docs/errors.md row 11);
-// a failure that is not a peer reset carries none.
 @(test)
 h3_exchange_rejected_keeps_the_peer_code :: proc(t: ^testing.T) {
 	x: H3_Exchange
@@ -210,9 +187,6 @@ h3_exchange_rejected_keeps_the_peer_code :: proc(t: ^testing.T) {
 	testing.expect_value(t, y._failure.peer_code, u64(0))
 }
 
-// A reset after a head, 1xx included, is no proof that the server did not
-// process the request: H3_REQUEST_REJECTED then is not "not processed", so it
-// is not sent again.
 @(test)
 h3_exchange_rejected_after_a_head_is_processed :: proc(t: ^testing.T) {
 	x: H3_Exchange
@@ -240,11 +214,9 @@ h3_wait_probe_resume :: proc(data: rawptr) -> Resume_Result {
 	p := cast(^H3_Wait_Probe)data
 	if p.start == {} {
 		p.start = time.tick_now()
-		// Another component of the task wants it back in 50 ms...
 		if sleep_until(p.r, deadline_after(p.r, 50 * time.Millisecond)) != .Pending {
 			return .Done
 		}
-		// ...then an exchange whose lane is not watched yet waits 60 s.
 		p.armed, _ = h3_wait(p.r, {}, false, 60 * time.Second, true, false, {})
 		return p.armed
 	}
@@ -253,10 +225,6 @@ h3_wait_probe_resume :: proc(data: rawptr) -> Resume_Result {
 	return .Done
 }
 
-// h3_wait before a lane's socket is watched keeps an earlier timer the task
-// armed: the task still resumes at its 50 ms, not at the lane's 60 s. The
-// waits are hang guards: a task that resumed by the 60 s wait would not finish
-// within them.
 @(test)
 h3_wait_keeps_an_earlier_timer :: proc(t: ^testing.T) {
 	r: Runtime
@@ -293,15 +261,11 @@ H3_Begin_Probe :: struct {
 	opened:   Error,
 	exchange: Error,
 	tunnel:   Error,
-	// A wss URL's begin, which request_fields would map to https.
 	ws_begun: Error,
 	ws:       Error,
 	done:     sync.Sema,
 }
 
-// h3_exchange_begin (an http or a wss URL) and h3_tunnel_open refused by the
-// request's fields keep the http.Error that says why, as h1_exchange_begin does: the failure
-// accessors return it although the exchange and the tunnel hold nothing.
 @(test)
 h3_begin_keeps_the_failure_it_recorded :: proc(t: ^testing.T) {
 	r: Runtime
@@ -325,7 +289,6 @@ h3_begin_keeps_the_failure_it_recorded :: proc(t: ^testing.T) {
 			}
 			x := new(H3_Exchange)
 			defer free(x)
-			// HTTP/3 is https only.
 			request := http.Request {
 				method = .GET,
 				url    = "http://example.invalid/",
@@ -334,7 +297,6 @@ h3_begin_keeps_the_failure_it_recorded :: proc(t: ^testing.T) {
 			p.exchange = h3_exchange_failure(x)
 			h3_exchange_destroy(x)
 
-			// A WebSocket URL is no plain request (http.url_is_websocket).
 			ws := new(H3_Exchange)
 			defer free(ws)
 			upgrade := http.Request {
@@ -357,7 +319,6 @@ h3_begin_keeps_the_failure_it_recorded :: proc(t: ^testing.T) {
 	testing.expect(t, spawn(&r, &p.task) == nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 60 * time.Second), "the task finished")
 	testing.expect_value(t, p.begun, General_Error.Invalid_Config)
-	// The failure of a failed begin is the cause behind its Error.
 	testing.expect_value(t, p.exchange, HTTP_Error.Invalid_URL)
 	testing.expect_value(t, p.ws_begun, General_Error.Invalid_Config)
 	testing.expect_value(t, p.ws, HTTP_Error.Invalid_URL)
@@ -371,8 +332,6 @@ h3_begin_keeps_the_failure_it_recorded :: proc(t: ^testing.T) {
 	testing.expect(t, destroy(&r) == nil)
 }
 
-// h3_wait on a watched socket whose wait fails reports it instead of asking
-// to run again.
 @(test)
 h3_wait_reports_a_failed_wait :: proc(t: ^testing.T) {
 	yields, error, _ := run_on_task(t, proc(p: ^Wait_Probe) {
@@ -386,8 +345,6 @@ h3_wait_reports_a_failed_wait :: proc(t: ^testing.T) {
 	testing.expect(t, error != nil, "the wait's error is returned")
 }
 
-// h3_exchange_finish copies trailer values as well as names: the capsule reads
-// them on a later resume, after the caller may have reused what it passed.
 @(test)
 h3_exchange_finish_owns_its_trailer_values :: proc(t: ^testing.T) {
 	run_on_task(t, proc(p: ^Wait_Probe) {
@@ -414,9 +371,6 @@ h3_exchange_finish_owns_its_trailer_values :: proc(t: ^testing.T) {
 	})
 }
 
-// h3_exchange_finish sends each trailer value without the SP and HTAB at
-// either end, which would make it malformed (RFC 9114 section 4.2), and still
-// refuses one with another control byte.
 @(test)
 h3_exchange_finish_trims_padded_trailer_values :: proc(t: ^testing.T) {
 	run_on_task(t, proc(p: ^Wait_Probe) {
@@ -449,9 +403,6 @@ H3_Open_Probe :: struct {
 	done:    sync.Sema,
 }
 
-// h3_tunnel_open whose name resolution cannot begin (a host longer than a DNS
-// name, under a short TLS server name) frees the tunnel but keeps why:
-// h3_tunnel_failure returns it, as after every other failed open.
 @(test)
 h3_tunnel_open_keeps_a_resolve_failure :: proc(t: ^testing.T) {
 	r: Runtime
@@ -498,12 +449,6 @@ h3_tunnel_open_keeps_a_resolve_failure :: proc(t: ^testing.T) {
 	testing.expect(t, destroy(&r) == nil)
 }
 
-// h3_client_tunnel_attach sets _step_again so the first ready pass runs the
-// step, but the step runs only once the tunnel is ready: before the CONNECT
-// is answered the flag is no reason for another pass, or the task yields on
-// every resume until the answer (one round trip, up to the deadline against a
-// slow server) instead of waiting on the lane's socket. A lane with work
-// left, or a read or write that wants another pass, still passes again.
 @(test)
 h3_tunnel_passes_again_for_an_attached_step_only_once_ready :: proc(t: ^testing.T) {
 	testing.expect(t, !h3_tunnel_pass_again(false, true, true, false), "a step attached before the tunnel is ready waits")
@@ -519,8 +464,6 @@ Roots_Load :: struct {
 	failure: TLS_Error,
 }
 
-// h3_target_init calls the loader on the calling thread and each test runs on
-// one thread, so the tests share no state.
 @(thread_local)
 roots_load: Roots_Load
 
@@ -529,8 +472,6 @@ roots_load_scripted :: proc(pool: ^Cert_Pool) -> (bool, TLS_Error) {
 	return roots_load.added, roots_load.failure
 }
 
-// The target keeps the dial's runtime deadline: each capsule call converts it
-// to wall time then, so a wall-clock step in between moves nothing.
 @(test)
 h3_target_keeps_the_runtime_deadline :: proc(t: ^testing.T) {
 	r: Runtime
@@ -551,14 +492,6 @@ h3_target_keeps_the_runtime_deadline :: proc(t: ^testing.T) {
 	testing.expect(t, target.deadline == dial.deadline)
 }
 
-// A dial without root_cas loads the system roots once for the pool. A store
-// that cannot be read fails that dial before anything is sent, with
-// .Invalid_Config and the store's error as the cause (as the TCP dial fails
-// through the TLS capsule), and the next dial tries the store again; a
-// store without a certificate fails the same way with Invalid_Trust_Roots.
-// Before, the error was discarded, the dial went on with no roots and failed
-// in the handshake as an untrusted certificate, and the store was re-read
-// under the pool's mutex on every dial for good.
 @(test)
 h3_target_reports_a_trust_store_that_cannot_be_loaded_and_tries_again :: proc(t: ^testing.T) {
 	r: Runtime
@@ -582,7 +515,6 @@ h3_target_reports_a_trust_store_that_cannot_be_loaded_and_tries_again :: proc(t:
 		testing.expect(t, !pool._have_system_roots && target.roots == nil)
 	}
 
-	// An empty store: no certificate to trust.
 	roots_load = {calls = roots_load.calls}
 	empty: H3_Target
 	error, tls := h3_target_init(&empty, pool, &r, dial)
@@ -590,7 +522,6 @@ h3_target_reports_a_trust_store_that_cannot_be_loaded_and_tries_again :: proc(t:
 	testing.expect_value(t, tls, TLS_Error(TLS_General_Error.Invalid_Trust_Roots))
 	testing.expect_value(t, roots_load.calls, 3)
 
-	// The store comes back: loaded once, kept for the next dials.
 	roots_load = {calls = roots_load.calls, added = true}
 	for _ in 0 ..< 2 {
 		target: H3_Target
@@ -599,7 +530,6 @@ h3_target_reports_a_trust_store_that_cannot_be_loaded_and_tries_again :: proc(t:
 		testing.expect(t, pool._have_system_roots)
 	}
 	testing.expect_value(t, roots_load.calls, 4)
-	// The cause reaches h3_exchange_failure through the failure detail.
 	testing.expect_value(
 		t,
 		h3_failure_cause({error = General_Error.Invalid_Config, tls = TLS_Cert_Pool_Error.Bundle_Oversized}),
@@ -607,10 +537,6 @@ h3_target_reports_a_trust_store_that_cannot_be_loaded_and_tries_again :: proc(t:
 	)
 }
 
-// The server name an HTTP/3 dial takes is bounded as the TCP dial bounds its
-// host (DIAL_HOST_MAX, 253 octets, RFC 1035 section 2.3.4), so a name is
-// refused or accepted the same whatever the protocol; before, HTTP/3 took up
-// to 256.
 @(test)
 h3_target_bounds_the_name_as_the_tcp_dial_does :: proc(t: ^testing.T) {
 	r: Runtime
@@ -618,7 +544,6 @@ h3_target_bounds_the_name_as_the_tcp_dial_does :: proc(t: ^testing.T) {
 	defer destroy(&r)
 	pool := new(H3_Pool)
 	defer free(pool)
-	// Caller's roots: the target takes them as given, no trust store is read.
 	roots: Cert_Pool
 	long: [DIAL_HOST_MAX + 1]u8
 	for &b in long {
@@ -642,9 +567,6 @@ h3_target_bounds_the_name_as_the_tcp_dial_does :: proc(t: ^testing.T) {
 	}
 }
 
-// A lane lost under an exchange counts as lost before the server read the
-// request only when it had served before, nothing of the response arrived (an
-// interim head included) and the server acknowledged none of the request.
 @(test)
 h3_exchange_lane_lost_needs_a_reused_unacknowledged_lane :: proc(t: ^testing.T) {
 	x: H3_Exchange
@@ -662,7 +584,6 @@ h3_exchange_lane_lost_needs_a_reused_unacknowledged_lane :: proc(t: ^testing.T) 
 	testing.expect(t, !h3_exchange_lane_lost(&x, c), "a response octet arrived")
 	c.received_bytes = 0
 
-	// An interim head (100 or 103) shows the server read the request.
 	c.informational = 1
 	testing.expect(t, !h3_exchange_lane_lost(&x, c), "an interim response arrived")
 	c.informational = 0
@@ -693,8 +614,6 @@ refuse_allocate :: proc(
 	return nil, .Out_Of_Memory
 }
 
-// A response whose trailers cannot be copied fails with the allocation error;
-// before, the exchange succeeded without them.
 @(test)
 h3_exchange_on_trailers_fails_the_exchange_when_the_copy_fails :: proc(t: ^testing.T) {
 	c := new(http3.Client)
@@ -711,8 +630,6 @@ h3_exchange_on_trailers_fails_the_exchange_when_the_copy_fails :: proc(t: ^testi
 	testing.expect(t, x._trailers == nil)
 }
 
-// A tunnel whose response head cannot be copied records nothing: before, it
-// kept a status with no headers and went on.
 @(test)
 h3_tunnel_head_records_nothing_when_the_copy_fails :: proc(t: ^testing.T) {
 	connect := new(http3.Client_Connect)

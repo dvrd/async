@@ -14,7 +14,6 @@ import "core:sys/posix"
 import "core:thread"
 import "core:time"
 
-// Deliberately incorrect test control, never the default consumer recipe.
 REBASE_TLS_FOR_TEST_ONLY :: #config(REBASE_TLS_FOR_TEST_ONLY, false)
 
 Flow :: struct {
@@ -48,7 +47,6 @@ Flow :: struct {
 	dns_heartbeat_at, tls_heartbeat_at:                    i64,
 	dns_error:                                             async.DNS_Status,
 	connect_error, handoff_error:                          async.Runtime_Error,
-	// What the handshake reported: nil, or why the peer was not accepted.
 	tls_error:                                             tls.Error,
 	hs_error, request_error:                               Outcome,
 	authenticated:                                         bool,
@@ -81,7 +79,6 @@ start :: proc(s: ^Flow) {
 	intrinsics.atomic_store(&s.signal, 1)
 }
 
-// Use a task timer, never a blocking sleep in a runtime callback.
 pause_past_budget :: proc(s: ^Flow) -> bool {
 	cutoff := async.Deadline {
 		epoch = s.original.epoch,
@@ -161,7 +158,6 @@ finish_dial :: proc(s: ^Flow) -> async.Resume_Result {
 	return .Yield
 }
 
-// How an operation ended, as the gate reads it.
 Outcome :: enum {
 	None,
 	Timeout,
@@ -518,7 +514,6 @@ main :: proc() {
 	assert(s.fds_after == s.fds_before)
 	tls.cert_pool_destroy(s.roots)
 	free(s.roots, allocator)
-	// Snapshot outside the tracked heap before releasing the final owner.
 	snapshot := s^
 	free(s, allocator)
 	assert(track.current_memory_allocated == 0 && len(track.bad_free_array) == 0)

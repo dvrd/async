@@ -60,8 +60,6 @@ probe_done :: proc(data: rawptr) {
 	sync.post(&n.completed)
 }
 
-// Runnable-idle is not completion: a task may still borrow this node while
-// waiting for IO. Always retire that borrow before peer close or stack reuse.
 probe_wait_done :: proc(n: ^Probe_Node, timeout: time.Duration = time.Second) -> bool {
 	completed := sync.sema_wait_with_timeout(&n.completed, timeout)
 
@@ -75,8 +73,6 @@ probe_wait_done :: proc(n: ^Probe_Node, timeout: time.Duration = time.Second) ->
 	return completed
 }
 
-// None consumes an existing readiness hint; Pending is the armed wait. Neither
-// result proves that bytes/FIN have arrived, so retry only through the scheduler.
 probe_wait_readable :: proc(n: ^Probe_Node) -> Resume_Result {
 	error := wait_stream(n.socket, true, false)
 	assert(error == nil || error == .Pending)
@@ -101,7 +97,6 @@ probe_resume :: proc(data: rawptr) -> Resume_Result {
 
 	switch n.mode {
 	case 0:
-		// A real pending read and task timer are present before the observation.
 		deadline := deadline_after(n.runtime, time.Second)
 		scratch: [1]u8
 		count, error := read(n.socket, scratch[:], deadline)
@@ -226,9 +221,6 @@ datagram_wait_resume :: proc(data: rawptr) -> Resume_Result {
 	for {
 		switch n.phase {
 		case 0:
-			// No datagram yet: a short read wait parks, and its expiry is
-			// reported once by the next wait under the same deadline (a later
-			// one would drop it).
 			if n.deadline == {} {
 				n.deadline = deadline_after(n.runtime, 20 * time.Millisecond)
 			}
@@ -264,7 +256,6 @@ datagram_wait_resume :: proc(data: rawptr) -> Resume_Result {
 				return .Done
 			}
 			assert(cause == .Would_Block)
-			// Read and write together, as a capsule holding a pending datagram does.
 			wait := wait_datagram(n.socket, true, true, deadline_after(n.runtime, time.Second))
 			if wait == .Pending {
 				return .Waiting
@@ -274,7 +265,6 @@ datagram_wait_resume :: proc(data: rawptr) -> Resume_Result {
 	}
 }
 
-// socket_close_on_exec reports FD_CLOEXEC on the descriptor behind a handle.
 socket_close_on_exec :: proc(socket: Socket) -> bool {
 	sync.lock(&socket._runtime.reactors[0].mu)
 	slot, _, error := lookup_socket_locked(socket)
@@ -303,8 +293,6 @@ connect_earlier_finish_budget_survives_readiness_and_later_retry :: proc(t: ^tes
 	initial := deadline_after(&r, time.Second)
 	connecting, error := begin_connect(&r, &task, endpoint, initial)
 	assert(error == nil)
-	// Model a parked finish that selected an earlier1ms budget, followed by the
-	// reactor's readiness wake before the task resumes after that budget elapsed.
 	slot := &r.reactors[0].slots[0]
 	earlier := deadline_after(&r, time.Millisecond)
 	set_wait_locked(&r.reactors[0], slot, {.Write}, earlier.at)
@@ -536,7 +524,6 @@ stream_probe_reports_real_peer_reset_as_error_not_empty :: proc(t: ^testing.T) {
 	socket, error := adopt(&runtime, &n.task, peer)
 	assert(error == nil)
 	n.socket = socket
-	// Real OS abortive close generates ECONNRESET at the receiving endpoint.
 	linger := posix.linger {
 		l_onoff  = 1,
 		l_linger = 0,
@@ -642,7 +629,6 @@ adopt_and_listen_refuse_a_missing_runtime_and_an_unusable_backlog :: proc(t: ^te
 	testing.expect_value(t, error, .Not_Initialized)
 	testing.expect_value(t, socket, Socket{})
 
-	// adopt consumes the descriptor even when it refuses it.
 	raw, create_error := net.create_socket(.IP4, .TCP)
 	assert(create_error == nil)
 	socket, error = adopt(nil, &task, raw.(net.TCP_Socket))
@@ -686,7 +672,6 @@ wait_datagram_arms_both_directions_on_an_owned_datagram_socket :: proc(t: ^testi
 	defer net.close(sender)
 	n.sender = sender
 
-	// Outside its task the socket refuses the wait.
 	testing.expect_value(t, wait_datagram(socket, true, false), .Wrong_Task)
 	assert(wake(&r, &n.task) && start(&r) == nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&n.completed, 5 * time.Second), "datagram wait timed out")
@@ -727,8 +712,6 @@ listen_accept_connect_and_bind_udp_create_close_on_exec_descriptors :: proc(t: ^
 	endpoint, endpoint_error := bound_endpoint(listener)
 	assert(endpoint_error == nil)
 
-	// A blocking dial, then a poll until the connection is in the accept
-	// queue, so accept answers at once.
 	peer, dial_error := net.dial_tcp(endpoint)
 	assert(dial_error == nil)
 	defer net.close(peer)
@@ -771,7 +754,6 @@ adopt_leaves_the_callers_close_on_exec_flag_as_it_was :: proc(t: ^testing.T) {
 	raw, create_error := net.create_socket(.IP4, .TCP)
 	assert(create_error == nil)
 	tcp := raw.(net.TCP_Socket)
-	// Clear the flag, as a caller handing a descriptor to a child would.
 	assert(posix.fcntl(posix.FD(tcp), .SETFD, i32(0)) == 0)
 	stream, adopt_error := adopt(&r, &task, tcp)
 	assert(adopt_error == nil)
@@ -787,10 +769,6 @@ adopt_leaves_the_callers_close_on_exec_flag_as_it_was :: proc(t: ^testing.T) {
 	assert(close(datagram) == nil)
 }
 
-// write_parts sends the parts as one byte stream: empty parts are skipped, at
-// most WRITE_PARTS_MAX go out per call, nothing at all is 0 with no error, an
-// expired deadline is .Timeout, and a peer that stops reading makes it
-// .Pending with nothing taken.
 @(test)
 write_parts_sends_the_concatenation_of_its_parts :: proc(t: ^testing.T) {
 	r: Runtime
@@ -818,7 +796,6 @@ write_parts_sends_the_concatenation_of_its_parts :: proc(t: ^testing.T) {
 	n, error := write_parts(socket, first[:])
 	testing.expect_value(t, n, 5)
 	testing.expect_value(t, error, nil)
-	// One octet a part, four more parts than one call takes.
 	letters: [WRITE_PARTS_MAX + 4]u8
 	many: [WRITE_PARTS_MAX + 4][]u8
 	for &part, i in many {
@@ -848,7 +825,6 @@ write_parts_sends_the_concatenation_of_its_parts :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(got[:5]), "abcde")
 	testing.expect_value(t, string(got[5:have]), string(letters[:WRITE_PARTS_MAX]))
 
-	// The peer stops reading: the kernel's buffers fill.
 	chunk := make([]u8, 64 << 10)
 	defer delete(chunk)
 	big := [2][]u8{chunk, chunk[:1000]}
@@ -880,10 +856,7 @@ Write_Wait_Node :: struct {
 	completed:         sync.Sema,
 }
 
-// What the writer sends after the socket first refuses a write.
 WRITE_WAIT_TOTAL :: 4 << 20
-// A bound on what the kernel buffers before refusing one, past any
-// autotuned send and receive buffer.
 WRITE_WAIT_FILL_MAX :: 256 << 20
 
 write_wait_resume :: proc(data: rawptr) -> Resume_Result {
@@ -896,8 +869,6 @@ write_wait_resume :: proc(data: rawptr) -> Resume_Result {
 		if error == .Pending {
 			n.pendings += 1
 
-			// The peer reads nothing until the socket first fills: then the
-			// writer has its total, and the reader is told what to expect.
 			if n.total == 0 {
 				n.total = n.sent + WRITE_WAIT_TOTAL
 				sync.post(&n.filled)
@@ -926,8 +897,6 @@ write_wait_resume :: proc(data: rawptr) -> Resume_Result {
 	return .Done
 }
 
-// A write the full socket refused arms write readiness: the task wakes once
-// the peer reads.
 @(test)
 write_pending_wakes_its_task_when_the_peer_reads :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -947,9 +916,6 @@ write_pending_wakes_its_task_when_the_peer_reads :: proc(t: ^testing.T) {
 	}
 	client, peer := probe_pair()
 	defer net.close(client)
-	// A small send buffer fills often. The receive buffer keeps its size:
-	// Linux shrinking it on an open connection stalls every window for its
-	// 200 ms timer, 26 s for the whole transfer.
 	_ = net.set_option(peer, .Send_Buffer_Size, 16 << 10)
 	assert(register(&r, &n.task) == nil)
 	socket, error := adopt(&r, &n.task, peer)
@@ -958,8 +924,6 @@ write_pending_wakes_its_task_when_the_peer_reads :: proc(t: ^testing.T) {
 	assert(wake(&r, &n.task) && start(&r) == nil)
 	got := 0
 	buffer: [16 << 10]u8
-	// Reading only once the socket refused a write makes it fill however fast
-	// the reader would drain it.
 	filled := sync.sema_wait_with_timeout(&n.filled, 5 * time.Second)
 	testing.expect(t, filled, "the socket never filled")
 	testing.expect(t, !filled || !n.overran, "the socket took 256 MiB without refusing a write")
@@ -991,9 +955,6 @@ Write_Arm_Node :: struct {
 	completed: sync.Sema,
 }
 
-// wait_stream for a write on a socket with room arms the write event, which
-// the kernel reports at once: the task wakes and its next wait finds the
-// readiness.
 @(test)
 write_wait_stream_arms_the_write_event :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -1025,8 +986,6 @@ write_wait_stream_arms_the_write_event :: proc(t: ^testing.T) {
 	n.socket = socket
 	assert(wake(&r, &n.task) && start(&r) == nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&n.completed, 10 * time.Second), "the write event never came")
-	// epoll keeps write interest from the attach: its event may have been
-	// taken before the first wait, which then finds the readiness at once.
 	if n.first == nil {
 		testing.expect_value(t, n.calls, 1)
 	} else {
@@ -1056,8 +1015,6 @@ drained_resume :: proc(data: rawptr) -> Resume_Result {
 		_, n.first = read(n.socket, buffer[:])
 		slot, _, _ := lookup_socket_locked(n.socket)
 		n.drained = .Read in slot.drained
-		// The next read must not reach the descriptor: with -1 in its place a
-		// system call would fail with EBADF.
 		fd := slot.socket
 		slot.socket = net.TCP_Socket(-1)
 		_, n.second = read(n.socket, buffer[:])
@@ -1071,9 +1028,6 @@ drained_resume :: proc(data: rawptr) -> Resume_Result {
 	return .Done
 }
 
-// A read that found the socket empty drains the direction: the next read
-// waits without a system call, and data from the peer wakes the task, whose
-// read then gets it.
 @(test)
 a_read_after_an_empty_one_waits_without_a_system_call :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -1116,7 +1070,6 @@ short_read_resume :: proc(data: rawptr) -> Resume_Result {
 
 	if n.calls == 1 {
 		n.count, n.first = read(n.socket, n.got[:])
-		// Noted on the task; the next read applies it under the lock.
 		n.drained = n.task.read_emptied == u32(n.socket._token)
 		slot, _, _ := lookup_socket_locked(n.socket)
 		fd := slot.socket
@@ -1133,8 +1086,6 @@ short_read_resume :: proc(data: rawptr) -> Resume_Result {
 	return .Done
 }
 
-// A read shorter than its buffer emptied the socket: the next read waits
-// without a system call, and the peer's next bytes wake the task.
 @(test)
 a_short_read_drains_the_direction :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -1153,7 +1104,6 @@ a_short_read_drains_the_direction :: proc(t: ^testing.T) {
 	defer net.close(client)
 	_, cause := net.send_tcp(client, transmute([]u8)string("hi"))
 	assert(cause == nil)
-	// The bytes are in the peer's receive queue before the task first reads.
 	for {
 		state, _ := socket_probe_once(peer)
 		if state == .Data {
@@ -1191,9 +1141,6 @@ Ended_Node :: struct {
 	completed:    sync.Sema,
 }
 
-// The peer's bytes and its end arrive before the task reads: the read that
-// gets the bytes is short, and the next one reports the end instead of
-// waiting for an edge that came already.
 @(test)
 a_short_read_before_the_peers_end_still_reads_the_end :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -1264,8 +1211,6 @@ catch_up_resume :: proc(data: rawptr) -> Resume_Result {
 		return .Yield
 	}
 
-	// The peer's data arrives while this callback runs, after the budget
-	// since the worker's last poll: no other thread polls this reactor.
 	sync.post(&n.send)
 	sync.wait(&n.sent)
 	time.sleep(2 * SCHEDULER_POLL_BUDGET)
@@ -1283,10 +1228,6 @@ catch_up_resume :: proc(data: rawptr) -> Resume_Result {
 	return .Done
 }
 
-// I/O before timers on a worker that polls its own reactor: a callback that
-// reads the clock while its worker is overdue for a poll publishes what
-// arrived first, so a read after the clock (a deadline's judgement) sees it
-// instead of a drained direction.
 @(test)
 a_clock_read_overdue_for_a_poll_publishes_the_input_first :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -1311,7 +1252,6 @@ a_clock_read_overdue_for_a_poll_publishes_the_input_first :: proc(t: ^testing.T)
 	sync.wait(&n.send)
 	_, cause := net.send_tcp(client, transmute([]u8)string("hello"))
 	testing.expect_value(t, cause, nil)
-	// The data is in the peer's receive queue before the callback goes on.
 	time.sleep(10 * time.Millisecond)
 	sync.post(&n.sent)
 	testing.expect(t, sync.sema_wait_with_timeout(&n.completed, 10 * time.Second), "never finished")
@@ -1358,10 +1298,6 @@ dry_resume :: proc(data: rawptr) -> Resume_Result {
 	return .Done
 }
 
-// read_would_block holds from a read that found the socket short until the
-// task waits for its input: a write in between keeps it, the wait ends it
-// (the wait reports what came), and a read that fills its buffer does not
-// set it.
 @(test)
 read_would_block_lasts_from_a_short_read_to_the_next_wait :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)

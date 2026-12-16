@@ -1,9 +1,5 @@
 package async
 
-// Codecs and the unified server's coding limit over real sockets: a client's
-// response decoder driven from inside a handler, and an offloaded encode that
-// outlives its request.
-
 import "core:net"
 import "core:sync"
 import "core:testing"
@@ -14,8 +10,6 @@ import http "http"
 CODING_WIDE_BROTLI :: #load("../tests/testdata/compress/brotli/text.q5.w24.br")
 CODING_WIDE_TEXT :: #load("../tests/testdata/compress/brotli/text.bin", string)
 
-// An HTTP/1.1 exchange a handler drives on its own connection task, and what
-// it saw. One request at a time.
 Coding_Fetch :: struct {
 	origin:   int,
 	began:    bool,
@@ -29,8 +23,6 @@ Coding_Fetch :: struct {
 		Body,
 		Done,
 	},
-	// What the exchange saw, and the most places the server's coding limit
-	// held while it ran.
 	error:    Error,
 	coding:   Coding,
 	failure:  Coding_Decode_Error,
@@ -41,9 +33,6 @@ Coding_Fetch :: struct {
 
 coding_fetch: Coding_Fetch
 
-// Fetches the origin's response from inside the handler: the exchange runs on
-// the server connection's task, so its decoder is created within
-// server_handler_run, where coding_server_limit is the server's.
 coding_fetch_handler :: proc(r: ^Server_Request, w: ^Server_Response, user: rawptr) -> Resume_Result {
 	f := &coding_fetch
 	if request_closed(r) {
@@ -117,8 +106,6 @@ coding_fetch_handler :: proc(r: ^Server_Request, w: ^Server_Response, user: rawp
 	return .Done
 }
 
-// Answers one request with the 24-bit Brotli body, then reads until the
-// client closes.
 coding_origin_serve :: proc(listener: net.TCP_Socket) {
 	peer, _, accepted := net.accept_tcp(listener)
 	if accepted != nil {
@@ -162,7 +149,6 @@ coding_origin_serve :: proc(listener: net.TCP_Socket) {
 	}
 }
 
-// Sends one GET to the server at port and returns what came back.
 coding_get :: proc(port: int, out: []u8) -> string {
 	client, dialed := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	if dialed != nil {
@@ -183,11 +169,6 @@ coding_get :: proc(port: int, out: []u8) -> string {
 	return string(out[:got])
 }
 
-// A client's response decoder is bounded by the client's own limits and
-// counts against no server's, even when a handler drives the exchange on its
-// connection task. Before, its nil limit became the server's there: the
-// 24-bit window passed what a counted decoder may take, the response failed
-// with .Memory_Limit, and it took one of max_encoders' places.
 @(test)
 h1_client_in_a_handler_decodes_a_wide_brotli_response :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -225,14 +206,6 @@ h1_client_in_a_handler_decodes_a_wide_brotli_response :: proc(t: ^testing.T) {
 	testing.expect_value(t, destroy(&r), nil)
 }
 
-// A job a handler offloads with the server's coding limit
-// (offload_submit_scoped's coding_limit), whose codecs pass a nil limit:
-// - Place: holds a Body_Encoder's place until the test opens the gate;
-// - Between: runs coding_encode_smaller before and after the gate, holding no
-//   place in between;
-// - Queued: waits behind a blocking job on the pool's one worker and is
-//   released on the request's closing call, so it never runs;
-// - Refused: its submit finds the pool full.
 Coding_Job_Mode :: enum {
 	Place,
 	Between,
@@ -251,11 +224,9 @@ Coding_Slow_Job :: struct {
 	second:   Error,
 	ran:      bool,
 	ended:    bool,
-	// The job that keeps the pool's one worker busy (Queued, Refused).
 	blocker:  Offload_Handle,
 	blocked:  sync.Sema,
 	unblock:  sync.Sema,
-	// The handler's closing call released the job.
 	closed:   sync.Sema,
 }
 
@@ -294,8 +265,6 @@ coding_blocker_run :: proc(data: rawptr, ctx: Offload_Work_Context) -> bool {
 	return true
 }
 
-// Offloads the job with the server's limit and never answers; on its closing
-// call it releases the job, which goes on (or, still queued, never runs).
 coding_slow_handler :: proc(r: ^Server_Request, w: ^Server_Response, user: rawptr) -> Resume_Result {
 	job := cast(^Coding_Slow_Job)user
 	if request_closed(r) {
@@ -319,9 +288,6 @@ coding_slow_handler :: proc(r: ^Server_Request, w: ^Server_Response, user: rawpt
 	return .Waiting
 }
 
-// Starts the job through a request, stops the server mid-job (cancel, or a
-// shutdown whose deadline cuts the request), and checks that the server ends
-// only once the job let go of the limit, and at once when no job holds it.
 coding_slow_serve :: proc(t: ^testing.T, mode: Coding_Job_Mode, graceful: bool) {
 	r: Runtime
 	assert(init(&r, {workers = 2, task_capacity = 8, io_capacity = 16}) == nil)
@@ -362,9 +328,6 @@ coding_slow_serve :: proc(t: ^testing.T, mode: Coding_Job_Mode, graceful: bool) 
 	}
 	early := false
 	if mode == .Refused {
-		// A refused submit takes no lease: nothing holds the server, which
-		// ends with the gates still shut. A leaked lease never ends it, and
-		// the 5 s stall assert reports that first.
 		early = sync.sema_wait_with_timeout(&site.done, 10 * time.Second)
 		testing.expect(t, early, "the server ended with the job still blocked")
 	} else {
@@ -374,7 +337,6 @@ coding_slow_serve :: proc(t: ^testing.T, mode: Coding_Job_Mode, graceful: bool) 
 	}
 
 	if mode == .Queued {
-		// The job is released before the worker can reach it.
 		testing.expect(t, sync.sema_wait_with_timeout(&job.closed, 10 * time.Second), "the handler released the job")
 	}
 	sync.post(&job.gate)
@@ -397,47 +359,30 @@ coding_slow_serve :: proc(t: ^testing.T, mode: Coding_Job_Mode, graceful: bool) 
 	testing.expect_value(t, destroy(&r), nil)
 }
 
-// A job a handler offloaded with the server's limit may outlive its request:
-// the server is cancelled mid-job and the handler releases the job on its
-// closing call. The server must not finish while the job's encoder holds a
-// place in its limit, which points at the server. Before, server_cancel
-// returned .Done at once and server_destroy found the place still held (in a
-// release build, the job's release then wrote to a freed limit).
 @(test)
 server_cancel_waits_for_an_offloaded_codec :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	coding_slow_serve(t, .Place, false)
 }
 
-// The same through server_shutdown: its deadline cuts the request, and the
-// drain (server_resume) waits for the job's place.
 @(test)
 server_shutdown_waits_for_an_offloaded_codec :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	coding_slow_serve(t, .Place, true)
 }
 
-// A job that keeps the limit between codecs holds no place in the gap: only
-// the pool's lease, taken at the submit, keeps the server, and the limit,
-// alive for its second encode. The server is cancelled during the gap.
 @(test)
 server_waits_for_a_lease_between_codecs :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	coding_slow_serve(t, .Between, false)
 }
 
-// A job released while still queued never runs, only its drop: the pool
-// drops its lease when it disposes of the job, so the server ends once the
-// worker reached it. With the lease paired inside run, it was never dropped
-// and the server waited forever.
 @(test)
 server_ends_after_a_queued_job_was_released :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	coding_slow_serve(t, .Queued, false)
 }
 
-// A submit the pool refuses takes no lease, so the server ends at once. With
-// the lease taken before the submit, a refusal leaked it.
 @(test)
 server_ends_after_a_refused_submit :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)

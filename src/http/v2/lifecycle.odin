@@ -31,11 +31,6 @@ Shutdown_Stats :: struct {
 
 Lifecycle_Reset :: struct {
 	accepted, remote, wire_queued, event_queued, barrier_queued: bool,
-	// after_end: the peer reset after its END_STREAM, so what it sent is a
-	// complete message the stream keeps until read. RFC 9113 section 8.1
-	// names NO_ERROR for that reset, but a CANCEL after END_STREAM cannot
-	// take back a message that arrived whole either, so the code does not
-	// matter (Go's transport keeps the body for any code).
 	after_end:                                                   bool,
 	code:                                                        Error_Code,
 	wire_watermark:                                              u64,
@@ -53,8 +48,6 @@ Stream_Lifecycle :: struct {
 	command_lifetime:                                             ^Stream_Lifetime,
 	reset:                                                        Lifecycle_Reset,
 	outcome:                                                      Lifecycle_Outcome,
-	// receipts_done: the stream holds no received DATA any more
-	// (lifecycle_receipt_step).
 	close_pending, mandatory_hold, receipts_done, active_command: bool,
 	close_wire_watermark:                                         u64,
 }
@@ -78,21 +71,11 @@ Lifecycle_State :: struct {
 	goaway_code:                                         Error_Code,
 	shutdown:                                            Shutdown_Stats,
 	shutdown_hold, aborted, abort_done, sweep_quiescent: bool,
-	// The shutdown sends the PING barrier (connection_shutdown_begin).
 	shutdown_barrier:                                    bool,
 	pending_commands:                                    int,
 	abort_cause:                                         Error,
-	// A local reset may still lack its RST_STREAM (lifecycle_resets_before_ack).
 	reset_wire_pending:                                  bool,
-	// Output fairness (output_turn). credit_served: a flow-control credit
-	// transaction was written since the last turn of another writer, so the
-	// next free output slot is offered to a waiting command or to the DATA
-	// sweep first. credit_waived: set only while that offer is made; the
-	// credit that waits behind it has written nothing yet and holds nobody back.
 	credit_served, credit_waived:                        bool,
-	// Fresh-list entries the inline retirement looked at, ever: one per
-	// stream that closed by END_STREAM, whatever the number of calls
-	// (lifecycle_retire_closed).
 	retire_visits:                                       u64,
 }
 
@@ -108,8 +91,6 @@ lifecycle_disposal_pending :: proc(s: ^Connection_State) -> bool {
 	)
 }
 
-// Whether the disposal cannot take another stream's release: a sweep step
-// may defer two lifetimes and one of each single owner.
 lifecycle_disposal_full :: proc(s: ^Connection_State) -> bool {
 	d := &s._lifecycle.disposal
 
@@ -122,8 +103,6 @@ lifecycle_disposal_full :: proc(s: ^Connection_State) -> bool {
 	)
 }
 
-// Moves what the connection deferred into d, which may be uninitialized:
-// only the lifetimes in use are copied, and only those are read again.
 lifecycle_disposal_take :: proc(s: ^Connection_State, d: ^Lifecycle_Disposal) {
 	source := &s._lifecycle.disposal
 	d.headers, d.body, d.buffer = source.headers, source.body, source.buffer
@@ -146,9 +125,6 @@ lifecycle_disposal_destroy :: proc(d: ^Lifecycle_Disposal) {
 	stream_retirement_release(&d.retirement)
 }
 
-// Ends a call on c: what the call deferred leaves the connection while it is
-// still busy and is destroyed once it is not, since a release may call back
-// into the connection.
 lifecycle_disposal_finish :: proc(c: ^Connection) {
 	s := c._state
 
@@ -228,8 +204,6 @@ lifecycle_remote_open_allowed :: proc(s: ^Connection_State, wire_id: u32) -> boo
 		wire_id <= s._lifecycle.shutdown.last_stream_id
 }
 
-// One aggregate reference covers every not-yet-published fact for a runtime.
-// It never survives solely to wait for the metadata grace checkpoint.
 lifecycle_command_retain :: proc(runtime: ^Stream_Runtime) -> Error {
 	if runtime._lifecycle.command_lifetime != nil {
 		return {}
@@ -323,7 +297,6 @@ lifecycle_reset_accept :: proc(
 		return {}, .Local
 	}
 
-	// Counter capacity is checked before retaining or changing protocol state.
 	if !remote &&
 	   !life.mandatory_hold &&
 	   s._output._submission._mandatory_holds >= s._options.max_stream_capacity + 1 {
@@ -331,7 +304,6 @@ lifecycle_reset_accept :: proc(
 	}
 
 	if error = lifecycle_command_retain(runtime); error != nil {
-		// A failed initial admission has metadata but deliberately has no lease.
 		if runtime._lifetime != nil {
 			return error, .Local
 		}
@@ -397,7 +369,6 @@ connection_reset :: proc(
 	}
 
 	c._busy = true
-	// A local reset fails with this side's own error.
 	error, _ := lifecycle_reset_accept(c._state, handle, code, false)
 	c._busy = false
 
@@ -411,9 +382,6 @@ lifecycle_rst_enqueue :: proc(
 	runtime: ^Stream_Runtime,
 	ahead: bool = false,
 ) -> Error {
-	// ahead: the frame goes in front of an acknowledgement the receive path is
-	// about to write, so the transactions that acknowledgement waits behind
-	// do not hold it back. A full or reserved queue still does.
 	if !ahead && output_control_pending(s, false) {
 		return HTTP2_Error.Limit_Exceeded
 	}
@@ -459,11 +427,6 @@ lifecycle_parser_uses :: proc(s: ^Connection_State, handle: Stream_Handle) -> bo
 	return r._selected_handle == handle && r._phase == .Data
 }
 
-// What a closed stream still holds unread: a stream that ended cleanly, or
-// that the peer reset with NO_ERROR after its END_STREAM, keeps its octets
-// until the application reads them (it waits, .Events); any other reset, an
-// outcome or an abort drops them and returns their connection credit
-// (receive_buffer_drop). receipts_done records that it holds none.
 lifecycle_receipt_step :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) -> Receive_Step {
 	life := &runtime._lifecycle
 
@@ -493,9 +456,6 @@ lifecycle_receipt_step :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) -
 		return { status = .Backpressure, reason = .Control }
 	}
 
-	// A final DATA frame closes its stream when it begins: a parser that
-	// stopped inside it (the buffer was full) still has payload to commit,
-	// which the application has yet to read.
 	inbound := &s._inbound
 
 	if !s._lifecycle.aborted &&
@@ -509,7 +469,6 @@ lifecycle_receipt_step :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) -
 	return { work_used = 1 }
 }
 
-// Whether any stream holds received DATA the application has not read.
 lifecycle_unread_any :: proc(s: ^Connection_State) -> bool {
 	for runtime in s._runtime {
 		if runtime != nil && runtime._receive_buffer._bytes > 0 {
@@ -520,10 +479,6 @@ lifecycle_unread_any :: proc(s: ^Connection_State) -> bool {
 	return false
 }
 
-// Whether a PING or SETTINGS queued after wire_watermark is still
-// unanswered: its acknowledgement will be a checkpoint after the watermark,
-// so a command waiting for one needs no barrier of its own. Generations and
-// watermarks grow together, so the newest pending one of each is enough.
 lifecycle_barrier_covers :: proc(s: ^Connection_State, wire_watermark: u64) -> bool {
 	if wire_watermark == 0 {
 		return false
@@ -548,8 +503,6 @@ lifecycle_barrier_covers :: proc(s: ^Connection_State, wire_watermark: u64) -> b
 	return false
 }
 
-// A checkpoint after wire_watermark: an outstanding barrier that covers it,
-// else a new one (lifecycle_barrier). Many resets queued together share one.
 lifecycle_barrier_after :: proc(s: ^Connection_State, wire_watermark: u64) -> Error {
 	if lifecycle_barrier_covers(s, wire_watermark) {
 		return {}
@@ -593,13 +546,6 @@ lifecycle_reset_wire :: proc(
 	return {}
 }
 
-// A PING or SETTINGS acknowledgement tells the peer that everything it sent
-// before has been processed. A reset recorded by connection_reset closed its
-// stream at once, so its RST_STREAM must reach the wire before such an
-// acknowledgement does: the receive path calls this before it writes or
-// reserves one. False means the output queue is full, which holds back the
-// acknowledgement just as well; the caller reports the same back-pressure and
-// the transport alone resolves it.
 lifecycle_resets_before_ack :: proc(s: ^Connection_State) -> bool {
 	if !s._lifecycle.reset_wire_pending || s._lifecycle.aborted || s._inbound._terminal != nil {
 		return true
@@ -618,8 +564,6 @@ lifecycle_resets_before_ack :: proc(s: ^Connection_State) -> bool {
 			if s._output._reserved != 0 || !output_make_room(&s._output) {
 				return false
 			}
-
-			// Not a matter of queue space: the lifecycle step owns this reset.
 		}
 	}
 
@@ -628,13 +572,6 @@ lifecycle_resets_before_ack :: proc(s: ^Connection_State) -> bool {
 	return true
 }
 
-// The commands' part of output_turn: queues at most one frame that a local
-// command is waiting for. That is the next step of a graceful shutdown (GOAWAY,
-// checkpoint, final GOAWAY), else the RST_STREAM of a recorded reset, else the
-// checkpoint of a stream whose RST_STREAM or close is already queued. A
-// checkpoint is only queued behind the RST_STREAM it covers, and a pending
-// reset is still queued ahead of any acknowledgement by
-// lifecycle_resets_before_ack. The caller has waived the waiting credit.
 lifecycle_command_turn :: proc(s: ^Connection_State) -> bool {
 	state := &s._lifecycle
 
@@ -684,12 +621,6 @@ lifecycle_command_turn :: proc(s: ^Connection_State) -> bool {
 				return true
 			}
 
-			// The RST_STREAM is queued, so live output can no longer overtake
-			// it; only its checkpoint waits, for a barrier slot that an
-			// acknowledgement frees. A hold kept until then would hold every
-			// DATA frame back for as long as the peer does not answer. The
-			// checkpoint is queued by lifecycle_reset_progress once a slot
-			// is free.
 			lifecycle_unhold(s, runtime)
 		}
 	}
@@ -715,13 +646,7 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 		return { work_used = 1, status = .Yield }
 	}
 
-	// Event pressure cannot hold live DATA behind a command whose wire and later
-	// barrier can already be committed. If the barrier FIFO is full, facts and
-	// physical cleanup still progress; its scalar metadata can wait without a cell.
 	if reset.accepted && !reset.remote && !reset.barrier_queued {
-		// A connection that has ended exchanges no more checkpoints: the
-		// reset completes without one, so its event is still published and
-		// the stream can be reaped.
 		if s._inbound._terminal != nil {
 			reset.barrier_queued = true
 			lifecycle_unhold(s, runtime)
@@ -808,11 +733,6 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 		return { work_used = 1, status = .Ready }
 	}
 
-	// A local reset whose checkpoint could not be queued yet. Its RST_STREAM
-	// is on the wire (the first step above), so no hold is kept without its
-	// barrier, whether taken here or when the reset was recorded: that would
-	// keep every DATA frame waiting for acknowledgements a peer may never
-	// send.
 	if info.grace && !reset.barrier_queued {
 		if error := lifecycle_hold(s, runtime); error != nil {
 			return { status = .Backpressure, reason = .Control }
@@ -879,10 +799,6 @@ lifecycle_receive_reset :: proc(
 		return { work_used = 1, status = .Yield }
 	}
 
-	// The stream was reset before this frame arrived: an RST_STREAM that
-	// crosses it is ignored (RFC 9113 section 5.1). The earlier reset is
-	// completed by the lifecycle, never by this frame. Its completion may wait
-	// for acknowledgements that are behind this very frame in the input.
 	if !s._inbound._frame_reset_accepted {
 		return { work_used = 1 }
 	}
@@ -904,9 +820,6 @@ lifecycle_stream_failure :: proc(
 	}
 
 	if !runtime._lifecycle.reset.accepted {
-		// A stream that finished and waits to be reaped has nothing left to
-		// reset: the peer's faulty frame is dropped, not turned into a
-		// connection failure.
 		if info, found := stream_map_get(&s._streams, handle); found && info.state == .Closed {
 			return { work_used = 1, status = .Ready }
 		}
@@ -919,8 +832,6 @@ lifecycle_stream_failure :: proc(
 		return { work_used = 1, status = .Yield }
 	}
 
-	// Already reset before this frame: its fault changes nothing, and the
-	// earlier reset is the lifecycle's to complete.
 	if !s._inbound._frame_reset_accepted {
 		return { work_used = 1, status = .Ready }
 	}
@@ -976,14 +887,6 @@ lifecycle_stream_close_pending :: proc(s: ^Connection_State, handle: Stream_Hand
 	}
 }
 
-// Whether a closed stream has nothing left for the lifecycle to do but its
-// reap: its grace ended, its lifetimes went to disposal, no command, hold or
-// retirement is pending, its receipts are done, its outcome and every step of
-// a reset (wire, checkpoint, event) are queued, and the parser holds no block
-// of it. Nothing that happens to a closed stream after that gives it a step,
-// so the sweep stops visiting it (stream_map_settle); a test build checks
-// that each settled stream stays so (lifecycle_check_settled). Each visit's
-// quiescence checks (lifecycle_step) hold for a settled stream.
 lifecycle_closed_settled :: proc(
 	s: ^Connection_State,
 	handle: Stream_Handle,
@@ -1025,19 +928,6 @@ lifecycle_closed_settled :: proc(
 	return !lifecycle_parser_uses(s, handle)
 }
 
-// Retires inline the streams that closed by END_STREAM since the last call
-// (the stream map's fresh list), each once, in the public call that closed
-// it (the feed, the flush, the lifecycle). A clean stream (no reset, grace,
-// outcome or command, its receipts done, the parser done with it) takes in
-// one step what the sweep's visits would (lifecycle_stream_close_pending,
-// lifecycle_reset_progress): its lifetimes go to the disposal, and it leaves
-// the fresh list settled, or parked while its last frames are still to be
-// written. Nothing visits a parked stream again: its reap checks the
-// retirement (connection_reap), and so does the quiescence of a draining
-// connection (lifecycle_quiescent). A stream that waits for anything else
-// (the application's reads, the parser), or is not clean, joins the sweep.
-// One that finds the disposal full waits on the fresh list for the next
-// call. The caller holds the busy flag and finishes the disposal after.
 lifecycle_retire_closed :: proc(s: ^Connection_State) -> u32 {
 	registry := &s._streams
 
@@ -1045,10 +935,6 @@ lifecycle_retire_closed :: proc(s: ^Connection_State) -> u32 {
 		return 0
 	}
 
-	// The sweep's own guards: it takes no step during a SETTINGS
-	// transaction (the fresh list waits for the next call), and an aborted
-	// connection's streams are lifecycle_abort_stream's, which visits every
-	// stream whatever its place: a fresh one stays fresh until its reap.
 	if control_settings_active(s) || s._lifecycle.aborted {
 		return 0
 	}
@@ -1059,7 +945,6 @@ lifecycle_retire_closed :: proc(s: ^Connection_State) -> u32 {
 	for handle in registry._fresh[:registry._fresh_count] {
 		slot := stream_map_slot(registry, handle)
 
-		// Reaped since it closed.
 		if slot == nil {
 			taken += 1
 			s._lifecycle.retire_visits += 1
@@ -1096,9 +981,6 @@ lifecycle_retire_closed :: proc(s: ^Connection_State) -> u32 {
 	return work
 }
 
-// The steps of a fresh stream that closed cleanly, taken at once: false, with
-// nothing taken but its receipts, when it is not clean or still waits for the
-// application or the parser, and is the sweep's.
 lifecycle_retire_clean :: proc(
 	s: ^Connection_State,
 	handle: Stream_Handle,
@@ -1110,8 +992,6 @@ lifecycle_retire_clean :: proc(
 		return false
 	}
 
-	// Received DATA the application has not read waits, and an empty buffer
-	// still allocated is dropped, after which the receipts are done.
 	for _ in 0 ..< 2 {
 		if life.receipts_done {
 			break
@@ -1140,8 +1020,6 @@ lifecycle_retire_clean :: proc(
 	return true
 }
 
-// lifecycle_closed_settled but for the stream's retirement, which only its
-// last lifetime's release (its frames written) completes.
 lifecycle_closed_parkable :: proc(s: ^Connection_State, handle: Stream_Handle) -> bool {
 	runtime := receive_runtime(s, handle)
 
@@ -1152,9 +1030,6 @@ lifecycle_closed_parkable :: proc(s: ^Connection_State, handle: Stream_Handle) -
 	return lifecycle_closed_settled(s, handle, ignore_retirement = true)
 }
 
-// Whether a closed stream holds nothing a graceful shutdown waits for: no
-// lifetime, command or hold, no grace, and its retirement (if any) complete.
-// What the sweep's visit checks on an open connection.
 lifecycle_stream_quiescent :: proc(s: ^Connection_State, handle: Stream_Handle) -> bool {
 	info, found := stream_map_get(&s._streams, handle)
 	runtime := receive_runtime(s, handle)
@@ -1174,11 +1049,6 @@ lifecycle_stream_quiescent :: proc(s: ^Connection_State, handle: Stream_Handle) 
 	)
 }
 
-// The quiescence of an open (not aborted) connection, from the streams'
-// state: no stream open, and every closed stream quiescent. A settled stream
-// is (lifecycle_closed_settled), a parked one once its retirement completed,
-// and a fresh one is not yet. Only a draining connection asks
-// (lifecycle_step), so the walk over the streams costs nothing per request.
 lifecycle_quiescent :: proc(s: ^Connection_State) -> bool {
 	registry := &s._streams
 
@@ -1204,13 +1074,6 @@ lifecycle_quiescent :: proc(s: ^Connection_State) -> bool {
 	return true
 }
 
-// Test builds, at the end of every public call that takes lifecycle steps:
-// every closed stream has a place and every open one none; every settled
-// stream is still settled and every parked one still parkable (a stream
-// whose state changed after the sweep stopped visiting it would wait for a
-// step nothing takes); the sweep's list holds exactly the streams placed on
-// it, in id order; every fresh stream is on the fresh list; and the
-// quiescence of an open connection is that of every stream.
 lifecycle_check_settled :: proc(s: ^Connection_State) {
 	registry := &s._streams
 	closed := 0
@@ -1244,8 +1107,6 @@ lifecycle_check_settled :: proc(s: ^Connection_State) {
 			assert(found, "a stream placed on the sweep's list is not on it")
 			on_sweep += 1
 		case .Parked:
-			// An aborted connection's sweep visits every stream again
-			// (lifecycle_abort_stream), whatever its place.
 			if !s._lifecycle.aborted {
 				assert(lifecycle_closed_parkable(s, handle), "a parked stream has a step again")
 			}
@@ -1325,7 +1186,6 @@ lifecycle_peer_goaway :: proc(s: ^Connection_State, cutoff: u32, code: Error_Cod
 	return {}
 }
 
-// Returns the next occupied wire ID after cursor, without scanning capacity.
 lifecycle_next :: proc(s: ^Connection_State, cursor: u32) -> (Stream_Handle, bool) {
 	registry := &s._streams
 	low, high := 0, registry._occupied
@@ -1398,16 +1258,6 @@ lifecycle_goaway_step :: proc(s: ^Connection_State) -> Receive_Step {
 	return { work_used = 1, status = .Yield }
 }
 
-// Begins a graceful shutdown: no new local stream opens, and the connection
-// completes once the streams it keeps have ended. With barrier (RFC 9113 6.8)
-// it sends GOAWAY with the largest stream ID, a PING, and once the peer
-// answered it the final GOAWAY with the last stream it processed, so streams
-// the peer opened meanwhile are not lost. Without barrier it sends the final
-// GOAWAY at once: for an endpoint whose peer opens no streams, such as a
-// client with push disabled, nothing can race it, and the shutdown does not
-// wait on the peer's PING answer. A stream the peer opens after that GOAWAY is
-// ignored, and the peer sees it as not processed. The HTTP/2 facades in
-// shared:async use barrier = false, but for h2_server_shutdown.
 connection_shutdown_begin :: proc(c: ^Connection, barrier := true) -> Error {
 	if !connection_valid(c) || c._busy {
 		return .Invalid_State
@@ -1450,10 +1300,6 @@ connection_shutdown_status :: proc(c: ^Connection) -> (Shutdown_Stats, bool) {
 	return c._state._lifecycle.shutdown, true
 }
 
-// The error code of the GOAWAY this side queued when the connection ended
-// (Terminal_Event.code: the peer's violation, or NO_ERROR for a local cause),
-// and whether it ended. A role that stops polling events once the connection
-// failed still learns what it told the peer.
 connection_terminal_code :: proc(c: ^Connection) -> (code: Error_Code, ended: bool) {
 	if !connection_valid(c) || c._busy {
 		return .No_Error, false
@@ -1484,7 +1330,6 @@ lifecycle_shutdown_step :: proc(s: ^Connection_State) -> Receive_Step {
 	switch shutdown.phase {
 	case .Initial:
 		if !state.shutdown_barrier {
-			// One GOAWAY with the last stream processed, then drain.
 			cutoff := max(s._inbound._last_processed_remote, s._streams._last_remote)
 
 			if error := lifecycle_goaway_enqueue(s, cutoff); error != nil {
@@ -1548,14 +1393,6 @@ lifecycle_shutdown_step :: proc(s: ^Connection_State) -> Receive_Step {
 	return { status = .Ready }
 }
 
-// Ends the connection as a connection error the driver decided on (for example
-// its own rate policy). The engine queues GOAWAY with the last processed
-// stream and code behind any frame already in its output, then publishes a
-// Terminal_Event, exactly as for an error it detected itself. The driver
-// keeps flushing output until it is empty and then closes the transport.
-// connection_abort, by contrast, writes nothing further. The Terminal_Event
-// carries code as its error and its GOAWAY code; for No_Error, which names no
-// fault, the error is HTTP2_Error.Closed.
 connection_fail :: proc(c: ^Connection, code: Error_Code) -> Error {
 	if !connection_valid(c) || c._busy {
 		return .Invalid_State
@@ -1568,16 +1405,12 @@ connection_fail :: proc(c: ^Connection, code: Error_Code) -> Error {
 	}
 
 	c._busy = true
-	// Every stream the application was shown may have been acted on, so the
-	// peer must not be told it can retry any of them.
 	s._inbound._last_processed_remote = max(
 		s._inbound._last_processed_remote,
 		s._streams._last_remote,
 	)
 	receive_terminal(s, flow_peer_error(code, 0))
 
-	// Queue what fits now; a full control queue or event ring is retried by
-	// the next connection_feed.
 	for _ in 0 ..< 2 {
 		if step := receive_terminal_step(s); step.status != .Yield {
 			break
@@ -1590,8 +1423,6 @@ connection_fail :: proc(c: ^Connection, code: Error_Code) -> Error {
 	return {}
 }
 
-// Restores up to tokens of the Limits.unproductive_frames budget, never above
-// the limit. The driver calls this from its own clock.
 connection_unproductive_refill :: proc(c: ^Connection, tokens: int) -> Error {
 	if !connection_valid(c) || c._busy {
 		return .Invalid_State
@@ -1637,7 +1468,6 @@ connection_abort :: proc(c: ^Connection, cause: Error = HTTP2_Error.Closed) -> E
 
 	state.cursor_id = 0
 	state.sweep_quiescent = false
-	// Stop decoder borrows before moving their pool owners into deferred cleanup.
 	continuation_abort(s)
 	lifecycle_defer_lifetime(s, &s._inbound._header_input.primary_lifetime)
 	lifecycle_defer_lifetime(s, &s._inbound._header_input.related_lifetime)
@@ -1723,7 +1553,6 @@ lifecycle_abort_stream :: proc(
 	}
 
 	if !life.receipts_done {
-		// The connection is aborted: no credit goes back.
 		_ = receive_buffer_clear(s, &runtime._receive_buffer)
 		life.receipts_done = true
 		return { work_used = 1, status = .Yield }
@@ -1743,8 +1572,6 @@ lifecycle_abort_stream :: proc(
 	return { status = .Ready }
 }
 
-// Explicit calls may discover normal closed streams. Idle Feed uses pending()
-// and therefore never creates a metadata sweep just to poll for input.
 lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 	result := Receive_Step {
 		status = .Ready,
@@ -1810,10 +1637,6 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			return result
 		}
 
-		// An abort ends every stream; otherwise only a closed stream has a
-		// step to take, and the sweep walks those alone: those it has not
-		// settled (lifecycle_closed_settled), not the ones that only wait
-		// for their reap.
 		handle: Stream_Handle
 		found: bool
 
@@ -1830,18 +1653,12 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				s._lifecycle.sweep_quiescent = true
 			}
 
-			// An open connection's quiescence is taken from the streams'
-			// state, not from this pass's visits: the settled and parked
-			// streams are off the sweep's list, and a stream may close
-			// behind the cursor while a pass spans several calls. Only a
-			// draining connection reads it.
 			if !s._lifecycle.aborted {
 				s._lifecycle.sweep_quiescent =
 					s._lifecycle.shutdown.phase == .Draining && lifecycle_quiescent(s)
 			}
 
 			if s._lifecycle.aborted {
-				// Terminal Flush owns the same bounded, callback-safe source disposal.
 				flushed, dispose, has_dispose := output_flush(s, remaining)
 				result.work_used += flushed.work_used
 
@@ -1871,13 +1688,6 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				s._lifecycle.shutdown.phase = .Complete
 			}
 
-			// A command whose stream has a field block in flight waits for
-			// the peer's CONTINUATION: a reset, or the close of a stream
-			// that ended while a block the peer may not send was still
-			// being read. Once every step it can take without that is
-			// taken, more turns would do nothing for it, and it alone is no
-			// reason to ask for another. The block of a PUSH_PROMISE is in
-			// flight for two streams: the promised one and its parent.
 			waiting := 0
 
 			if block := &s._inbound._block; block._active {
@@ -1931,8 +1741,6 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 		if s._lifecycle.aborted {
 			step = lifecycle_abort_stream(s, handle, runtime)
 		} else if info.state == .Closed {
-			// A closed stream is a pending command until its checkpoint is
-			// queued (grace) and its lifetimes are released.
 			life := &runtime._lifecycle
 			unsettled :=
 				info.grace && !life.reset.barrier_queued ||
@@ -2024,9 +1832,6 @@ connection_lifecycle :: proc(c: ^Connection, work: u32 = 0) -> Lifecycle_Result 
 	c._busy = true
 	retired := lifecycle_retire_closed(s)
 	step := lifecycle_step(s, budget)
-	// The closed streams waiting for their reap count a unit each, up to the
-	// budget, as when the sweep visited them: the work wakes the output and
-	// tells the caller to reap.
 	used := min(step.work_used + retired + u32(s._streams._off_sweep), budget)
 
 	if used > 0 {
@@ -2043,8 +1848,6 @@ connection_lifecycle :: proc(c: ^Connection, work: u32 = 0) -> Lifecycle_Result 
 	return result
 }
 
-// Synchronous configured-cap quiescence checks and sorted-index compaction.
-// This operation deliberately makes no Feed/Lifecycle work1 deadline claim.
 connection_reap :: proc(c: ^Connection, handle: Stream_Handle) -> Error {
 	if !connection_valid(c) || c._busy {
 		return .Invalid_State
@@ -2086,7 +1889,6 @@ connection_reap :: proc(c: ^Connection, handle: Stream_Handle) -> Error {
 		return .Invalid_State
 	}
 
-	// The application reads, or drops (connection_read_drop), what it holds.
 	if runtime._receive_buffer._bytes > 0 {
 		return .Invalid_State
 	}
@@ -2103,7 +1905,6 @@ connection_reap :: proc(c: ^Connection, handle: Stream_Handle) -> Error {
 		if entry.header.stream_id == handle.stream_id { return .Invalid_State }
 	}
 
-	// A no-cell failed admission still cannot skip queued scalar facts.
 	for i in 0 ..< s._events._count {
 		event := &s._events._slots[(s._events._head + i) % len(s._events._slots)]
 		#partial switch value in event.payload {
@@ -2153,7 +1954,6 @@ connection_reap :: proc(c: ^Connection, handle: Stream_Handle) -> Error {
 	runtime._send_window = 0
 	runtime._receive_window = 0
 	_ = receive_buffer_clear(s, &runtime._receive_buffer)
-	// The record waits for reuse without a send ring (on demand, empty now).
 	_ = owned_queue_trim(&runtime._send_queue)
 	runtime._receive_held = 0
 	runtime._receive_grown = 0
@@ -2164,8 +1964,6 @@ connection_reap :: proc(c: ^Connection, handle: Stream_Handle) -> Error {
 	return {}
 }
 
-// Every retained pointer owns one reference. Copies are invalid aliases.
-// Final release is thread safe; the cell never points back to a Connection.
 Stream_Lifetime :: struct {
 	_mu:                    sync.Mutex,
 	_references:            u64,
@@ -2176,8 +1974,6 @@ Stream_Lifetime :: struct {
 	_admitted, _activating: bool,
 }
 
-// This owner carries metadata only. It never holds stream admission or a
-// Connection pointer, and can survive the tracked cell and its Resources.
 Stream_Retirement :: struct {
 	_mu:         sync.Mutex,
 	_references: u64,
@@ -2185,8 +1981,6 @@ Stream_Retirement :: struct {
 	_allocator:  mem.Allocator,
 }
 
-// Keep typed budget failures in tracked mode instead of flattening a managed
-// allocator's rejection into its ordinary Allocator_Error interface.
 stream_lifetime_storage :: proc(
 	$T: typeid,
 	allocator: mem.Allocator,
@@ -2268,7 +2062,6 @@ stream_lifetime_create_tracked :: proc(
 		return nil, nil, cell_error
 	}
 
-	// Publication owns one runtime witness ref and one independent cell ref.
 	witness._references = 2
 	cell._references = 1
 	cell._allocator = allocator
@@ -2279,8 +2072,6 @@ stream_lifetime_create_tracked :: proc(
 	return cell, witness, {}
 }
 
-// Move-only admission reservation. A successful prepare leaves the cell
-// reserved; commit attaches the lease, while cancel restores retryable state.
 Stream_Activation :: struct {
 	cell:   ^Stream_Lifetime,
 	lease:  budget.Lease,
@@ -2330,9 +2121,6 @@ stream_lifetime_activation_prepare :: proc(cell: ^Stream_Lifetime) -> (Stream_Ac
 	return { cell, lease, true }, {}
 }
 
-// All preflight is complete. The caller must keep another cell owner (the
-// already retained wire/parser owner at the compression commit frontier).
-// Removing the temporary ref under the lock cannot run a disposal callback.
 stream_lifetime_activation_commit :: proc(owner: ^Stream_Activation) {
 	assert(owner != nil && owner.active && owner.cell != nil)
 	guard := owner^
@@ -2347,9 +2135,6 @@ stream_lifetime_activation_commit :: proc(owner: ^Stream_Activation) {
 	sync.mutex_unlock(&cell._mu)
 }
 
-// A final temporary-reference release may dispose the cell and witness or free
-// a Connection via callbacks. The caller clears its busy guard first and must
-// not access that Connection afterward.
 stream_lifetime_activation_cancel :: proc(owner: ^Stream_Activation) {
 	if owner == nil || !owner.active {
 		return
@@ -2400,8 +2185,6 @@ stream_lifetime_release :: proc(owner: ^^Stream_Lifetime) {
 	sync.mutex_unlock(&cell._mu)
 
 	if final {
-		// Keep the cell's witness ref through every physical/admission callback.
-		// Such a callback may free the runtime and release its other witness ref.
 		free(cell, allocator)
 		budget.release(&lease)
 		budget.release_scope(&scope)
@@ -2469,9 +2252,6 @@ Data_Pool_Slot :: struct {
 	state:      Pool_Slot_State,
 }
 
-// Stable initialized sections never relocate. Data metadata is fixed; actual
-// chunks enter only by checked whole-owner admission. One ref per checked-out
-// slot keeps this cell alive through recycling and arbitrary disposal callbacks.
 Detached_Pool :: struct {
 	_mu:                                                      sync.Mutex,
 	_references:                                              u64,
@@ -2481,8 +2261,6 @@ Detached_Pool :: struct {
 	_data:                                                    []Data_Pool_Slot,
 	_header_free, _data_free:                                 int,
 	_headers_used, _data_used, _data_bytes, _data_byte_limit: int,
-	// A header section is initialized (its storage allocated) the first time
-	// its slot is acquired, with these limits, and kept until the pool goes.
 	_header_limits:                                           hpack.Limits,
 }
 
@@ -2563,9 +2341,6 @@ detached_pool_create :: proc(
 		return nil, allocation
 	}
 
-	// Sections are initialized on first use (detached_pool_headers_acquire):
-	// a connection holds the storage of as many as it ever had in use at once,
-	// not header_capacity from the start.
 	pool._header_limits = limits
 	for i in 0 ..< len(pool._headers) {
 		pool._headers[i].next = i + 1
@@ -2638,8 +2413,6 @@ detached_pool_destroy_final :: proc(pool: ^Detached_Pool) {
 	headers, data := pool._headers, pool._data
 	allocator, binding, scope := pool._resources._allocator, pool._resources._binding,
 		pool._resources._scope
-	// The constructor can fail before initializing all sections. section_destroy
-	// recognizes zero owners. Live slot references make this path unreachable.
 	pool^ = {}
 
 	for &slot in headers {
@@ -2702,8 +2475,6 @@ detached_pool_headers_acquire :: proc(
 		section := &slot.section
 		sync.mutex_unlock(&pool._mu)
 		if !hpack.section_owns(section) {
-			// First use of this slot: its storage, outside the pool's lock.
-			// The slot is Owned, so no one else touches it meanwhile.
 			if failure := hpack.section_init(
 				section,
 				pool._header_limits,
@@ -2749,7 +2520,6 @@ headers_owner_fields :: proc(owner: ^Headers_Owner) -> ([]hpack.Field, bool) {
 	return hpack.section_fields(&slot.section)
 }
 
-// headers_owner_fields and what the decoder learnt of them (Header_Decoded).
 headers_owner_section :: proc(owner: ^Headers_Owner) -> ([]hpack.Field, Header_Decoded, bool) {
 	if owner == nil || owner._pool == nil {
 		return nil, {}, false
@@ -2774,8 +2544,6 @@ headers_owner_section :: proc(owner: ^Headers_Owner) -> ([]hpack.Field, Header_D
 	return fields, decoded, ready
 }
 
-// An internal decoder borrow must be aborted/completed first. Rejection keeps
-// the exact owner alive. Published immutable header owners have no busy decoder.
 headers_owner_destroy :: proc(owner: ^Headers_Owner) -> Error {
 	if owner == nil || owner._pool == nil {
 		return {}
@@ -2830,8 +2598,6 @@ pool_header_slot :: proc(pool: ^Detached_Pool, owner: Headers_Owner) -> ^Header_
 	return slot
 }
 
-// Source and its accounting are preserved on rejection. Admitting to the pool
-// does not return any flow credit; that separate token belongs to Event_State.
 detached_pool_data_acquire :: proc(
 	pool: ^Detached_Pool,
 	source: ^owned.Chunk,
@@ -2991,15 +2757,8 @@ pool_data_slot :: proc(pool: ^Detached_Pool, owner: Incoming_Data) -> ^Data_Pool
 	return slot
 }
 
-// Exactly one provenance mode for custom chunks: a managed whole allocation,
-// an already charged enclosing scope, or physical disposal of the full storage.
-// A return-to-pool callback alone is not physical disposal. Normal chunks leave
-// this zero, so their allocator must individually free whole backing storage,
-// unless allocator_scope names a covering scope already charged for it.
 Chunk_Backing :: budget.Chunk_Backing
 
-// Move-only by convention, like owned.Chunk. Byte credit follows physical
-// disposal, including after taking a buffer out of a destroyed connection.
 Owned_Buffer :: struct {
 	chunk:  owned.Chunk,
 	_lease: budget.Lease,
@@ -3019,25 +2778,14 @@ owned_buffer_destroy :: proc(buffer: ^Owned_Buffer) {
 Owned_Queue :: struct {
 	_self:                              ^Owned_Queue,
 	_resources:                         Resources,
-	// The ring; shorter than _capacity while it grows on demand.
 	_slots:                             []Owned_Buffer,
 	_head, _count, _bytes, _byte_limit: int,
 	_capacity:                          int,
 	_closed:                            bool,
 }
 
-// The ring a queue that grows on demand starts with; it doubles from there, up
-// to its capacity.
 OWNED_QUEUE_FIRST_SLOTS :: 2
 
-// on_demand: the ring allocated here is OWNED_QUEUE_FIRST_SLOTS long (at most
-// capacity) and doubles as it fills, up to capacity; owned_queue_trim takes it
-// back to its first length once empty. A ring that cannot grow when it is full
-// is a full queue: the submit is refused with .Limit_Exceeded, as at capacity,
-// and succeeds once a buffer left. A stream's send queue is one
-// (connection_runtime_reserve): the HTTP/2 facades keep at most two chunks per
-// stream, so its first ring is all they use, allocated with the stream record.
-// Otherwise the whole ring is allocated here.
 owned_queue_init :: proc(
 	queue: ^Owned_Queue,
 	capacity, byte_limit: int,
@@ -3071,8 +2819,6 @@ owned_queue_init :: proc(
 	return {}
 }
 
-// Moves the queue's buffers, in order, to the front of a ring of size; false,
-// and nothing changed, when the allocator refuses it.
 owned_queue_resize :: proc(queue: ^Owned_Queue, size: int) -> bool {
 	old := queue._slots
 	slots, allocation := stream_metadata_allocate(Owned_Buffer, size, queue._resources._allocator)
@@ -3093,9 +2839,6 @@ owned_queue_resize :: proc(queue: ^Owned_Queue, size: int) -> bool {
 	return true
 }
 
-// Takes an empty queue's ring back to OWNED_QUEUE_FIRST_SLOTS (at most its
-// capacity). False, and nothing done, while it holds a buffer or when the
-// shorter ring cannot be allocated (the longer one stays).
 owned_queue_trim :: proc(queue: ^Owned_Queue) -> bool {
 	if queue == nil || queue._self != queue || queue._count > 0 {
 		return false
@@ -3110,9 +2853,6 @@ owned_queue_trim :: proc(queue: ^Owned_Queue) -> bool {
 	return owned_queue_resize(queue, first)
 }
 
-// Admission never copies payload. All local checks precede scope rebind; source
-// and compression/transport state remain unchanged on rejection. The whole
-// backing length, not DATA length, is retained. No flow/delivery credit implied.
 owned_queue_submit :: proc(
 	queue: ^Owned_Queue,
 	source: ^owned.Chunk,
@@ -3142,9 +2882,6 @@ owned_queue_submit :: proc(
 		return HTTP2_Error.Limit_Exceeded
 	}
 
-	// A full ring shorter than the capacity doubles. One the allocator will
-	// not grow now is full for now: the caller waits for a buffer to leave,
-	// as for a queue at capacity, rather than failing the stream.
 	if queue._count == len(queue._slots) &&
 	   !owned_queue_resize(
 		queue,
@@ -3164,13 +2901,11 @@ owned_queue_submit :: proc(
 	queue._count += 1
 	queue._bytes += len(source.storage)
 	source^ = {}
-	// All queue/source writes precede potentially reentrant metadata disposal.
 	budget.release_scope(&previous)
 
 	return {}
 }
 
-// Borrow valid until take/release/destroy. Caller serializes all access.
 owned_queue_front :: proc(queue: ^Owned_Queue) -> ([]u8, bool) {
 	if queue == nil || queue._self != queue || queue._count == 0 {
 		return nil, false
@@ -3203,7 +2938,6 @@ owned_queue_destroy :: proc(queue: ^Owned_Queue) {
 	allocator, binding, scope := queue._resources._allocator, queue._resources._binding,
 		queue._resources._scope
 	queue^ = {}
-	// No queue access after callbacks; even physical owner disposal is safe.
 	for offset in 0 ..< count {
 		owned_buffer_destroy(&slots[(head + offset) % len(slots)])
 	}
@@ -3258,8 +2992,6 @@ Send_Record :: struct {
 	state:       Send_Record_State,
 }
 
-// Independent stable owner; one reference per admitted/returning record. No
-// Connection pointer. Full backing stays counted THROUGH physical callbacks.
 Send_Pool :: struct {
 	mu:                                 sync.Mutex,
 	references:                         u64,
@@ -3364,12 +3096,6 @@ send_pool_stats :: proc(pool: ^Send_Pool) -> (Send_Stats, bool) {
 	return stats, true
 }
 
-// The chunks and bytes the pool holds, read without its mutex: each is
-// changed under the mutex but also atomically, so a reader on the owner's
-// thread sees each whole, though a chunk another thread gives back meanwhile
-// may show in one and not yet in the other. send_pool_submit judges the room
-// again under the mutex; this is for the producer's hint
-// (connection_stream_output).
 send_pool_held :: proc(pool: ^Send_Pool) -> (chunks, bytes: int) {
 	return sync.atomic_load(&pool.used), sync.atomic_load(&pool.bytes)
 }
@@ -3410,8 +3136,6 @@ send_pool_submit :: proc(
 	record.bytes = len(source.storage)
 	record.lifetime = retained
 	sync.mutex_unlock(&pool.mu)
-	// Caller holds the Connection mutation guard. Provenance/rebind validation
-	// can release previous-scope metadata, so it must never run under pool mutex.
 	error = owned_queue_submit(queue, source, backing)
 	if error != nil {
 		sync.mutex_lock(&pool.mu)
@@ -3431,8 +3155,6 @@ send_pool_submit :: proc(
 
 	slot := &queue._slots[(queue._head + queue._count - 1) % len(queue._slots)]
 	original := slot^
-	// The record owns the original lease/provenance exactly once. Replacement
-	// is a custom Chunk, not a second lease or a fabricated allocator alias.
 	record.original = original
 	slot^ = {
 		chunk = {
@@ -3463,8 +3185,6 @@ send_record_dispose :: proc(storage: []u8, data: rawptr) {
 	record.lifetime = nil
 	record.state = .Returning
 	sync.mutex_unlock(&pool.mu)
-	// Can destroy/free Connection and State. The returning record keeps pool
-	// alive and aggregate bytes reserved until this physical callback returns.
 	owned_buffer_destroy(&original)
 	sync.mutex_lock(&pool.mu)
 	sync.atomic_sub(&pool.bytes, count)
@@ -3477,7 +3197,6 @@ send_record_dispose :: proc(storage: []u8, data: rawptr) {
 	record.next = pool.free_head
 	pool.free_head = index
 	sync.mutex_unlock(&pool.mu)
-	// No record access after it becomes reusable; callback locals own the refs.
 	stream_lifetime_release(&lifetime)
 	owner := pool
 	send_pool_release(&owner)

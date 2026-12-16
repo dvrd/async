@@ -13,7 +13,6 @@ fresh_operation_deadlines_follow_current_clock_pair :: proc(t: ^testing.T) {
 		_wall = {_nsec = 1000000},
 	}
 
-	// Wherever the tick clock stands, a fresh +10s remains exactly +10s.
 	walls := [2]i64{1000000000000, -1000000000000}
 
 	for wall in walls {
@@ -117,9 +116,6 @@ request_and_lifetime_caps_compose_without_rebasing :: proc(t: ^testing.T) {
 	testing.expect_value(t, connection_monotonic_deadline(&e, {_nsec = min(i64)}, sample), i64(1))
 }
 
-// core:net has no value for a system_code, an allocation_cause or a kind such
-// as .Wrong_Task: translate reports Unknown, and translate_kept keeps the
-// runtime Error on the Transport, first one wins, for the Stream to return.
 @(test)
 translate_kept_keeps_what_net_cannot_carry :: proc(t: ^testing.T) {
 	s: Connection_Transport
@@ -129,13 +125,11 @@ translate_kept_keeps_what_net_cannot_carry :: proc(t: ^testing.T) {
 	testing.expect_value(t, connection_translate_kept(&s, .Wrong_Task, true), net.TCP_Send_Error.Unknown)
 	testing.expect_value(t, s.cause, system)
 
-	// What core:net carries is not kept.
 	other: Connection_Transport
 	testing.expect_value(t, connection_translate_kept(&other, .EOF, false), net.Connection_Error.Peer_Closed)
 	testing.expect_value(t, other.cause, nil)
 }
 
-// linger refuses a transport that was never bound.
 @(test)
 linger_refuses_an_unbound_transport :: proc(t: ^testing.T) {
 	blank: Connection_Transport
@@ -143,8 +137,6 @@ linger_refuses_an_unbound_transport :: proc(t: ^testing.T) {
 	testing.expect_value(t, connection_linger(&blank, {}), rt.General_Error.Invalid_Config)
 }
 
-// Each runtime Error becomes the core:net value a transport would report; a
-// network cause the runtime recorded passes through unchanged.
 @(test)
 translate_maps_each_runtime_error_to_its_net_value :: proc(t: ^testing.T) {
 	for write in ([2]bool{false, true}) {
@@ -163,7 +155,6 @@ translate_maps_each_runtime_error_to_its_net_value :: proc(t: ^testing.T) {
 	testing.expect_value(t, connection_timed_out(true), net.TCP_Send_Error.Timeout)
 	testing.expect_value(t, connection_translate(.Capacity, false), net.TCP_Recv_Error.Unknown)
 	testing.expect_value(t, connection_translate(.Capacity, true), net.TCP_Send_Error.Unknown)
-	// A cause core:net carries is not kept on the transport.
 	s: Connection_Transport
 	reset := net.TCP_Send_Error.Connection_Closed
 
@@ -171,8 +162,6 @@ translate_maps_each_runtime_error_to_its_net_value :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.cause, nil)
 }
 
-// An executor or transport that was never initialized has no connection to
-// fail: every call refuses it and no fault is recorded.
 @(test)
 an_uninitialized_executor_refuses_every_call_without_a_fault :: proc(t: ^testing.T) {
 	blank: Connection_Executor
@@ -203,8 +192,6 @@ an_uninitialized_executor_refuses_every_call_without_a_fault :: proc(t: ^testing
 	testing.expect_value(t, connection_linger(&transport, {}), rt.General_Error.Invalid_Config)
 }
 
-// What an owning task observes through an executor with no transport, run on
-// a runtime without I/O; the test checks it after the task finished.
 Connection_Owner_Probe :: struct {
 	r:                                              rt.Runtime,
 	task, other:                                    rt.Task,
@@ -234,11 +221,9 @@ owner_probe_resume :: proc(p: rawptr) -> rt.Resume_Result {
 	r := &s.r
 
 	if s.passed != nil || s.valid != nil || s.schedules != 0 {
-		// The fault raised below woke the task again; there is nothing left.
 		return .Done
 	}
 
-	// init_executor checks the task, then the budget's clock and time.
 	s.task.on_cancel = nil
 	s.no_cancel = connection_init_executor(&s.spare, r, &s.task)
 	s.task.on_cancel = proc(_: rawptr) -> rt.Resume_Result {return .Done}
@@ -251,7 +236,6 @@ owner_probe_resume :: proc(p: rawptr) -> rt.Resume_Result {
 	s.again = connection_init_executor(&s.loop, r, &s.task)
 	s.unbound = connection_init_transport(&s.transport, &s.loop, {})
 
-	// No budget: no wall time, no tick, no budget error.
 	s.open_wall = connection_wall_budget(&s.loop)
 	s.open_tick = connection_tick_budget(&s.loop)
 	s.open_budget = connection_budget_error(&s.loop)
@@ -262,7 +246,6 @@ owner_probe_resume :: proc(p: rawptr) -> rt.Resume_Result {
 	s.request_passed = connection_set_request_budget(&s.loop, {epoch = now.epoch, at = 1})
 	s.request_clear = connection_set_request_budget(&s.loop, {})
 
-	// The deferred queue holds 32 callbacks; one more fails the connection.
 	assert(connection_init_executor(&s.full, r, &s.task) == nil)
 
 	for _ in 0 ..< 40 {
@@ -278,7 +261,6 @@ owner_probe_resume :: proc(p: rawptr) -> rt.Resume_Result {
 
 	s.overflow_fault = connection_fault(&s.full)
 
-	// A callback-less schedule fails the connection; later calls are refused.
 	s.nil_callback = connection_try_schedule(&s.loop, nil, nil)
 	s.callback_fault = connection_fault(&s.loop)
 	s.after_fault = connection_try_schedule(&s.loop, proc(_: rawptr) {}, nil)
@@ -343,14 +325,10 @@ an_owning_task_initializes_budgets_and_records_the_first_fault :: proc(t: ^testi
 	testing.expect_value(t, s.request_after_fault, .Handle_Closed)
 	testing.expect(t, s.faulted_executor == {})
 	testing.expect_value(t, s.faulted_budget, net.Connection_Error.Invalid_Connection)
-	// After the task, the executors answer from on_done's point of view.
 	testing.expect_value(t, connection_fault(&s.loop), Connection_Fault.Invalid_Callback)
 	testing.expect_value(t, connection_fault(&s.full), Connection_Fault.Queue_Overflow)
 }
 
-// connection_linger_step records why the linger ended: its bound once that
-// passed, a failed read before it, and nothing when there is no linger or the
-// transport was aborted. The socket names no descriptor, so every read fails.
 @(test)
 connection_linger_step_records_why_it_ended :: proc(t: ^testing.T) {
 	r: rt.Runtime

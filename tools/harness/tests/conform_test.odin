@@ -6,8 +6,6 @@ import "core:sync"
 import "core:testing"
 import "core:time"
 
-// Only a fault that kills the Autobahn container's process reads as the
-// tool's crash: a failing exit, a timeout or a kill does not.
 @(test)
 autobahn_crash_signal_names_only_faults :: proc(t: ^testing.T) {
 	testing.expect_value(t, tool.conform_tool_crash_signal(139), "SIGSEGV")
@@ -19,16 +17,12 @@ autobahn_crash_signal_names_only_faults :: proc(t: ^testing.T) {
 	}
 }
 
-// A port with no listener does not answer, so a crash report says the
-// server no longer answered.
 @(test)
 autobahn_server_check_needs_a_listener :: proc(t: ^testing.T) {
 	testing.expect(t, !tool.conform_server_answers("1"))
 	testing.expect(t, !tool.conform_server_answers("not a port"))
 }
 
-// A watched child ends normally while its output keeps coming, even when
-// the whole run is longer than the stall limit.
 @(test)
 watched_drain_lets_progress_run :: proc(t: ^testing.T) {
 	sync.guard(&children_lock)
@@ -42,8 +36,6 @@ watched_drain_lets_progress_run :: proc(t: ^testing.T) {
 	testing.expect_value(t, output, "1\n2\n3\n4\n5\n6\n")
 }
 
-// Output on stderr counts as progress, as the Autobahn containers' progress
-// lines do, and so does the stderr of a companion.
 @(test)
 watched_drain_counts_stderr_and_companion :: proc(t: ^testing.T) {
 	sync.guard(&children_lock)
@@ -61,9 +53,6 @@ watched_drain_counts_stderr_and_companion :: proc(t: ^testing.T) {
 	testing.expect_value(t, code, 0)
 }
 
-// A child that stops producing output is stopped at the stall limit, long
-// before the hang limit, and one that keeps talking is stopped at the hang
-// limit.
 @(test)
 watched_drain_stops_a_stall_and_a_hang :: proc(t: ^testing.T) {
 	sync.guard(&children_lock)
@@ -83,9 +72,6 @@ watched_drain_stops_a_stall_and_a_hang :: proc(t: ^testing.T) {
 	testing.expect_value(t, hung, tool.Drain_End.Hung)
 }
 
-// The harness keeps its children in one list, and cleanup_children stops
-// every child in it: tests that start children hold this lock so that one
-// test's cleanup never stops another's.
 children_lock: sync.Mutex
 
 watched_work :: proc(t: ^testing.T) -> string {

@@ -1,4 +1,3 @@
-// A public-API shell consumer, deliberately without records or network I/O.
 package main
 
 import "shared:async/tls"

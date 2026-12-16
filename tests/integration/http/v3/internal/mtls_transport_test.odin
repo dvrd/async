@@ -332,7 +332,6 @@ mutual_auth_relay_run :: proc(r: ^Mutual_Auth_Relay) {
 
 @(test)
 h3_mutual_tls_independent_curl_authenticates_and_rejects_missing_identity :: proc(t: ^testing.T) {
-	// curl's --max-time is 90 s for each of its runs, a hang guard.
 	testing.set_fail_timeout(t, 300 * time.Second)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
@@ -375,9 +374,6 @@ h3_mutual_tls_independent_curl_authenticates_and_rejects_missing_identity :: pro
 			state,
 			proc(s: ^Application_Server) {for !sync.atomic_load(&s.stop) {listener_step(&s.listener)}},
 		)
-		// The listener's port names the file: another run of this suite on the
-		// host shares the temporary directory, and its O_TRUNC must not empty
-		// this one.
 		path := temp_path(fmt.tprintf("webtools-mtls-h3-curl-%v-%d.txt", present, port))
 		file, oe := os.open(path, {.Read, .Write, .Create, .Trunc})
 		assert(oe == nil)
@@ -447,10 +443,6 @@ h3_mutual_tls_independent_curl_authenticates_and_rejects_missing_identity :: pro
 	}
 }
 
-// A server that requires a client certificate tells a client that sent none
-// why it is refused: CONNECTION_CLOSE with CRYPTO_ERROR 0x0174
-// (certificate_required, RFC 9001 section 4.8). The client reads it at once,
-// long before its deadline, instead of waiting out its handshake timeout.
 @(test)
 h3_mutual_tls_missing_identity_is_closed_with_certificate_required :: proc(t: ^testing.T) {
 	server := h3_mutual_store(#load("../../../tests/testdata/mtls/server.pem"), #load("../../../tests/testdata/mtls/server-key.pem"))

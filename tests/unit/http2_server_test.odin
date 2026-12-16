@@ -23,7 +23,6 @@ h2_server_default_limits_are_valid :: proc(t: ^testing.T) {
 	testing.expect_value(t, H2_SERVER_DEFAULT_LIMITS.work_per_feed, 32768)
 }
 
-// A zero configuration takes every default.
 @(test)
 h2_server_config_defaults :: proc(t: ^testing.T) {
 	config, limits, valid := h2_server_config_resolve({})
@@ -72,8 +71,6 @@ h2_server_config_rejects_invalid_settings :: proc(t: ^testing.T) {
 	}
 }
 
-// A managed scope lowers the stream allowance to its stream limit and scales
-// the body buffers with it (Saba h2_begin).
 @(test)
 h2_server_config_follows_a_managed_scope :: proc(t: ^testing.T) {
 	scope, error := budget.create_root({bytes = 1 << 30, streams = 10, jobs = 1})
@@ -86,7 +83,6 @@ h2_server_config_follows_a_managed_scope :: proc(t: ^testing.T) {
 	testing.expect_value(t, limits.body_chunks, 20)
 	testing.expect_value(t, limits.retained_body_bytes, 2 * 10 * 16384)
 
-	// A scope that allows more streams than the limits keeps the limits'.
 	wide, wide_error := budget.create_root({bytes = 1 << 30, streams = 1000, jobs = 1})
 	testing.expect_value(t, wide_error, budget.Scope_Error.None)
 	defer budget.release_scope(&wide)
@@ -95,8 +91,6 @@ h2_server_config_follows_a_managed_scope :: proc(t: ^testing.T) {
 	testing.expect_value(t, kept.streams, 100)
 }
 
-// Names are lowercased, connection fields and content-length dropped, and
-// content-length written from the head.
 @(test)
 h2_response_fields_filter_and_add_content_length :: proc(t: ^testing.T) {
 	fields: [8]hpack.Field
@@ -123,8 +117,6 @@ h2_response_fields_filter_and_add_content_length :: proc(t: ^testing.T) {
 	}
 }
 
-// HEAD keeps the representation's length; 204 and 304 carry none, nor does a
-// head of unknown length (-1).
 @(test)
 h2_response_fields_content_length_rules :: proc(t: ^testing.T) {
 	fields: [4]hpack.Field
@@ -151,7 +143,6 @@ h2_response_fields_content_length_rules :: proc(t: ^testing.T) {
 	}
 }
 
-// Trailers (status 0) carry no :status, and a section that does not fit fails.
 @(test)
 h2_response_fields_trailers_and_overflow :: proc(t: ^testing.T) {
 	fields: [3]hpack.Field
@@ -169,11 +160,6 @@ h2_response_fields_trailers_and_overflow :: proc(t: ^testing.T) {
 	testing.expect(t, !too_long)
 }
 
-// h2_respond's check: a head is .Capacity when the field buffers are one
-// field or one octet too small for it, or its section passes the connection's
-// header_fields or header_list_bytes by one; it fits at each bound. The head
-// is :status, x-a, content-length and date: 4 fields, 36 octets of names
-// (3 + 3 + 1 + 29), a section of 190 octets (42 + 36 + 47 + 65).
 @(test)
 h2_response_head_check_refuses_a_head_past_the_bounds :: proc(t: ^testing.T) {
 	d := new(H2_Driver)
@@ -202,8 +188,6 @@ h2_response_head_check_refuses_a_head_past_the_bounds :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2_response_head_check(d, head, "GET"), Error(.Capacity))
 }
 
-// A final response carries the date it is given (RFC 9110 section 6.6.1),
-// unless the handler gave one; a 1xx and trailers never do.
 @(test)
 h2_response_fields_add_date_to_final_responses :: proc(t: ^testing.T) {
 	fields: [6]hpack.Field
@@ -226,17 +210,11 @@ h2_response_fields_add_date_to_final_responses :: proc(t: ^testing.T) {
 	testing.expect(t, ok && len(result) == 1)
 	result, ok = h2_response_fields(fields[:], names[:], 0, []http.Header{{"x", "1"}}, -1, false, "GET", now)
 	testing.expect(t, ok && len(result) == 1)
-	// No room left for the date field: the section does not fit.
 	tight: [1]hpack.Field
 	_, fits := h2_response_fields(tight[:], names[:], 200, nil, -1, false, "GET", now)
 	testing.expect(t, !fits)
 }
 
-// A response's Date is the second that holds the driver's clock, read from
-// the wall clock once a second: within the second it formatted, the field is
-// the kept text (here one the wall clock could not give, so a read would
-// show), and from the second's end, or on another runtime's clock, it is
-// read and formatted again.
 @(test)
 h2_driver_date_reads_the_wall_clock_once_a_second :: proc(t: ^testing.T) {
 	d: H2_Driver
@@ -283,12 +261,9 @@ h2_server_begin_checks_its_arguments :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2_server_begin(&s, nil, &stream, {}, handler, nil), General_Error.Invalid_Config)
 	testing.expect_value(t, h2_server_begin(&s, &task, nil, {}, handler, nil), General_Error.Invalid_Config)
 	testing.expect_value(t, h2_server_begin(&s, &task, &stream, {}, nil, nil), General_Error.Invalid_Config)
-	// The test thread runs no task.
 	testing.expect_value(t, h2_server_begin(&s, &task, &stream, {}, handler, nil), .Wrong_Task)
 }
 
-// Calls on a server or tunnel that was never begun fail without touching
-// anything.
 @(test)
 h2_calls_on_an_unbegun_server_fail :: proc(t: ^testing.T) {
 	s: H2_Server
@@ -328,8 +303,6 @@ h2_earlier_picks_the_nearest_deadline :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2_earlier({}, {}), Deadline{})
 }
 
-// h2_server_shutdown keeps the first call's deadline, epoch included, as
-// server_shutdown and h3_server_shutdown do: the drain uses it as given.
 @(test)
 h2_server_shutdown_keeps_the_first_deadline :: proc(t: ^testing.T) {
 	r: Runtime
@@ -349,9 +322,6 @@ h2_server_shutdown_keeps_the_first_deadline :: proc(t: ^testing.T) {
 	testing.expect_value(t, s._drain, first)
 }
 
-// A tunnel's RST_STREAM goes to the tunnel (h2_tunnel_event), not to the
-// server's own Reset_Event branch: the request it belongs to still fails with
-// .Peer_Reset, not .Handle_Closed, once the server closes it.
 @(test)
 h2_server_reports_a_reset_tunnel_as_peer_reset :: proc(t: ^testing.T) {
 	s := new(H2_Server)
@@ -386,12 +356,6 @@ h2_server_reports_a_reset_tunnel_as_peer_reset :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2_server_closed(st), Error(.Peer_Reset))
 }
 
-// The server's Reset_Event branch tells the engine's own reset of a request
-// stream from the client's: the client's RST_STREAM closes the request
-// .Peer_Reset; a trailer section the engine dropped for its size
-// (ENHANCE_YOUR_CALM) is this side's bound, .Capacity; any other code the
-// engine sent is the client's fault (a malformed trailer section, DATA past
-// content-length), Protocol_Failed, never a reset the client did not send.
 @(test)
 h2_server_reports_the_engines_own_reset_by_its_cause :: proc(t: ^testing.T) {
 	for sample in ([]struct {
@@ -422,10 +386,6 @@ h2_server_reports_the_engines_own_reset_by_its_cause :: proc(t: ^testing.T) {
 	}
 }
 
-// A stream's deadline by phase: body_timeout while the body is open and
-// unanswered, response_timeout until the handler answered, response_idle_timeout
-// from each move after it, and the handler's own deadline (h2_response_deadline)
-// in place of the last two, zero meaning none.
 @(test)
 h2_server_stream_deadline_follows_the_response_phases :: proc(t: ^testing.T) {
 	r: Runtime
@@ -449,8 +409,6 @@ h2_server_stream_deadline_follows_the_response_phases :: proc(t: ^testing.T) {
 	testing.expect(t, near(&r, h2_server_stream_deadline(s, st), time.Hour), "the open body: body_timeout")
 	st.input.end = true
 	testing.expect(t, near(&r, h2_server_stream_deadline(s, st), time.Second), "waiting for the head: response_timeout")
-	// The handler answered, its head not sent yet (queued behind the other
-	// streams' output): response_idle_timeout, not response_timeout.
 	st.answered = true
 	testing.expect(t, near(&r, h2_server_stream_deadline(s, st), time.Minute), "answered, the head not sent: response_idle_timeout")
 	st.answered = false
@@ -470,8 +428,6 @@ h2_server_stream_deadline_follows_the_response_phases :: proc(t: ^testing.T) {
 	testing.expect(t, near(&r, h2_server_stream_deadline(s, st), time.Hour), "the open unanswered body keeps body_timeout")
 }
 
-// A zero deadline drains without one, as h1_server_shutdown's and
-// server_shutdown's: the open requests are not reset after response_timeout.
 @(test)
 h2_server_shutdown_without_a_deadline_waits_for_the_requests :: proc(t: ^testing.T) {
 	r: Runtime
@@ -491,8 +447,6 @@ h2_server_shutdown_without_a_deadline_waits_for_the_requests :: proc(t: ^testing
 	testing.expect_value(t, h2_server_next_deadline(s), Deadline{})
 }
 
-// Two first calls of h2_server_shutdown at once: one call's deadline stands
-// whole, never the instant of one with the epoch of the other.
 @(test)
 h2_server_shutdown_first_deadline_stands_whole :: proc(t: ^testing.T) {
 	Race :: struct {
@@ -523,17 +477,12 @@ h2_server_shutdown_first_deadline_stands_whole :: proc(t: ^testing.T) {
 	testing.expect_value(t, mixed, 0)
 }
 
-// --- the driver's role options, for the client (plan 022) ---
-
-// A zero idle timeout means the connection never counts as idle.
 @(test)
 h2_driver_without_idle_timeout_has_no_idle_deadline :: proc(t: ^testing.T) {
 	d: H2_Driver
 	testing.expect_value(t, h2_driver_idle(&d), Deadline{})
 }
 
-// After the peer's end, input already read is fed while that moves; the
-// connection is finished once it is fed, stalls or the engine failed.
 @(test)
 h2_driver_feeds_read_input_before_finishing :: proc(t: ^testing.T) {
 	d: H2_Driver
@@ -549,9 +498,6 @@ h2_driver_feeds_read_input_before_finishing :: proc(t: ^testing.T) {
 	testing.expect(t, h2_driver_finished(&d), "a failed engine")
 }
 
-// The feed that fails the engine keeps the engine's error, so the connection
-// reports it (h2_failure_cause) without the Terminal_Event being pumped: a
-// PING on stream 1 is the peer's PROTOCOL_ERROR, never a bare Protocol_Failed.
 @(test)
 h2_driver_feed_keeps_the_engine_error_it_failed_with :: proc(t: ^testing.T) {
 	r: Runtime
@@ -586,9 +532,6 @@ h2_driver_feed_keeps_the_engine_error_it_failed_with :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2_failure_cause(failure), Error(H2_Error_Code.Protocol_Error))
 }
 
-// A resume that ends on a yield holds its output only for the feed's yield
-// with input left, which the next resume takes at once, and for at most
-// H2_HELD_RESUMES resumes in a row; any other yield writes.
 @(test)
 h2_driver_output_held_only_for_input_left :: proc(t: ^testing.T) {
 	d: H2_Driver
@@ -604,9 +547,6 @@ h2_driver_output_held_only_for_input_left :: proc(t: ^testing.T) {
 	testing.expect(t, !h2_driver_output_held(&d), "held as long as it may be")
 }
 
-// A write's worth of output is the queue's own limit when control_frames
-// holds fewer frames than half a write's parts: a short queue is full, and
-// written, when it can take no more.
 @(test)
 h2_driver_output_full_at_a_short_queue_limit :: proc(t: ^testing.T) {
 	r: Runtime
@@ -640,8 +580,6 @@ h2_driver_output_full_at_a_short_queue_limit :: proc(t: ^testing.T) {
 	testing.expect(t, !d.failed, "the connection lives")
 }
 
-// A refused tunnel head closes the tunnel and hands its stream's events back
-// to the role.
 @(test)
 h2_tunnel_refused_head_returns_events_to_the_role :: proc(t: ^testing.T) {
 	state: H2_Tunnel_State
@@ -653,10 +591,6 @@ h2_tunnel_refused_head_returns_events_to_the_role :: proc(t: ^testing.T) {
 	testing.expect(t, state.closed && state.refused, "a 404 closes and refuses it")
 }
 
-// h2_tunnel_wake_at (plan 024): the connection wakes at the earliest deadline
-// of its attached steps, steps a tunnel once its deadline passed, and a past
-// deadline steps it at the next pass. A detached tunnel's deadline counts for
-// nothing.
 @(test)
 h2_tunnel_wake_at_steps_the_attached_tunnel :: proc(t: ^testing.T) {
 	r: Runtime
@@ -676,7 +610,6 @@ h2_tunnel_wake_at_steps_the_attached_tunnel :: proc(t: ^testing.T) {
 		streams = proc(owner: rawptr) -> bool {return true},
 		tunnel = proc(owner: rawptr, state: ^H2_Tunnel_State) {},
 	}
-	// fin_sent keeps the readiness checks off the (absent) engine.
 	a := H2_Tunnel_State {
 		driver   = &d,
 		fin_sent = true,
@@ -697,7 +630,6 @@ h2_tunnel_wake_at_steps_the_attached_tunnel :: proc(t: ^testing.T) {
 	testing.expect(t, !h2_driver_tunnels(&d), "nothing is due yet")
 	testing.expect_value(t, seen_a.steps + seen_b.steps, 0)
 
-	// A past deadline is due at once and clears.
 	h2_tunnel_wake_set(&b, deadline_after(&r, 0))
 	testing.expect(t, b.dirty && b.wake_at == {})
 	testing.expect(t, h2_driver_tunnels(&d))
@@ -705,14 +637,12 @@ h2_tunnel_wake_at_steps_the_attached_tunnel :: proc(t: ^testing.T) {
 	testing.expect_value(t, seen_a.steps, 0)
 	testing.expect_value(t, h2_driver_next_deadline(&d), later)
 
-	// A deadline that passes while armed steps the tunnel.
 	h2_tunnel_wake_set(&a, deadline_after(&r, time.Minute))
 	r.started._nsec -= i64(2 * time.Minute)
 	testing.expect(t, h2_driver_tunnels(&d))
 	testing.expect_value(t, seen_a.steps, 1)
 	testing.expect_value(t, a.wake_at, Deadline{})
 
-	// A detached step's deadline is ignored, and zero clears.
 	h2_tunnel_wake_set(&a, deadline_after(&r, time.Minute))
 	a.step = nil
 	testing.expect_value(t, h2_driver_next_deadline(&d), Deadline{})
@@ -722,10 +652,6 @@ h2_tunnel_wake_at_steps_the_attached_tunnel :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2_driver_next_deadline(&d), Deadline{})
 }
 
-// A closing connection whose closed Stream cannot be waited on any more: its
-// teardown ends at once (stream_teardown), the Stream counts as settled and
-// the close step can finish; the driver never yields in a loop. Before plan
-// 036 it slept 10 ms between looks (STREAM_WAIT_RETRY).
 @(test)
 h2_driver_wait_closing_survives_a_failed_wait :: proc(t: ^testing.T) {
 	yields, _, failed := run_on_task(t, proc(p: ^Wait_Probe) {
@@ -734,7 +660,6 @@ h2_driver_wait_closing_survives_a_failed_wait :: proc(t: ^testing.T) {
 		failing_wait_stream(stream)
 		pending := new(Stream_Bridge)
 		defer free(pending)
-		// Not quiescent: its close never completed.
 		stream._bridge = pending
 		d := new(H2_Driver)
 		defer free(d)
@@ -751,10 +676,6 @@ h2_driver_wait_closing_survives_a_failed_wait :: proc(t: ^testing.T) {
 	testing.expect(t, failed, "the Stream counts as settled")
 }
 
-// A tunnel the server resets itself (a deadline, the handler abandoning it,
-// the connection ending, a cancel) reads .Closed, as a tunnel reset with
-// h2_tunnel_reset does. Before, h2_server_close marked every such reset as the
-// peer's, and the tunnel read .Cancelled, the kind a peer RST_STREAM gives.
 @(test)
 h2_server_local_reset_is_not_a_peer_reset :: proc(t: ^testing.T) {
 	_, error, peer := run_on_task(t, proc(p: ^Wait_Probe) {
@@ -791,23 +712,14 @@ h2_server_local_reset_is_not_a_peer_reset :: proc(t: ^testing.T) {
 	testing.expect(t, !peer, "not marked as the peer's reset")
 }
 
-// How the facades' send gate shares the send pool among many streams: a
-// server engine with H2_SERVER_DEFAULT_LIMITS (64 chunks, 1 MiB), a peer that
-// opened every window wide and sent 64 requests, and 64 responses of 8
-// chunks each queued round-robin while the socket takes 256 KiB a round.
 H2_Pool_Rule :: enum {
-	// connection_stream_output_pending: one chunk per stream (a6b7129).
 	One,
-	// A second chunk whenever one frame is queued (1d4fb27).
 	Always_Ahead,
-	// h2_output_room: a second chunk only while the pool keeps room for
-	// every active stream's first.
 	Gate,
 }
 
 H2_Pool_Result :: struct {
 	refused, rounds, latest_first: int,
-	// Refusals although Stream_Output.room said the pool had room.
 	room_refused:                  int,
 	finished:                      bool,
 }
@@ -819,9 +731,6 @@ h2_pool_frame :: proc(wire: ^[dynamic]u8, kind, flags: u8, stream: u32, payload:
 	append(wire, ..payload)
 }
 
-// The peer's side of h2_pool_simulate: what the server wrote, parsed as it
-// arrives, and the PING acknowledgements owed (the engine waits for one
-// before it retires a stream that closed with grace).
 H2_Pool_Peer :: struct {
 	out:    [dynamic]u8,
 	parsed: int,
@@ -841,22 +750,12 @@ h2_pool_answer :: proc(p: ^H2_Pool_Peer) {
 		}
 		p.parsed += 9 + n
 	}
-	// Only the unparsed tail is kept.
 	if p.parsed > 1 << 20 {
 		remove_range(&p.out, 0, p.parsed)
 		p.parsed = 0
 	}
 }
 
-// Frames the queued output, writes up to budget octets of it, and feeds the
-// peer's answers. The events they raise (PING acknowledgements) are released
-// as the facade's pump (h2_driver_pump) releases them: an event queue left
-// full stops the feed (Backpressure, Events), so the acknowledgements that end
-// the closed streams' grace are never read, and the lifecycle commands that
-// wait for them hold every stream's DATA (_mandatory_holds). A simulation of
-// 100 streams that did not release them stopped with the send pool full (64
-// chunks), four PINGs unacknowledged and the event queue full of
-// Ping_Ack_Events.
 h2_pool_drain :: proc(c: ^http2.Connection, p: ^H2_Pool_Peer, budget: int) {
 	defer {
 		h2_pool_answer(p)
@@ -916,8 +815,6 @@ h2_pool_simulate :: proc(rule: H2_Pool_Rule, $STREAMS: int) -> (result: H2_Pool_
 	DRAIN :: 256 << 10
 	heap := runtime.heap_allocator()
 	c: http2.Connection
-	// The facade's engine options; every stream's metadata up front, as the
-	// facade reserves it on demand.
 	options := http2.Engine_Options {
 		max_stream_capacity = 2 * STREAMS,
 		control_frame_bytes = 256,
@@ -1030,8 +927,6 @@ h2_pool_simulate :: proc(rule: H2_Pool_Rule, $STREAMS: int) -> (result: H2_Pool_
 			}
 		}
 		h2_pool_drain(&c, &peer, DRAIN)
-		// As the facade does (h2_driver_reap): a stream that ended both ways
-		// gives its metadata back.
 		for i in 0 ..< STREAMS {
 			if left[i] == 0 && !reaped[i] && http2.connection_reap(&c, handles[i]) != .Invalid_State {
 				reaped[i] = true
@@ -1051,12 +946,6 @@ h2_pool_simulate :: proc(rule: H2_Pool_Rule, $STREAMS: int) -> (result: H2_Pool_
 	return
 }
 
-// 64 streams sending at once under the default limits: with the gate every
-// stream gets its first chunk as early as with one chunk per stream, none is
-// refused for the pool's limits more often, and all finish in as many
-// rounds; queueing a second chunk unconditionally (1d4fb27) takes the room
-// later streams need (27 refusals and 35 rounds against 0 and 31 when this
-// was written).
 @(test)
 h2_send_gate_keeps_room_for_every_stream :: proc(t: ^testing.T) {
 	one := h2_pool_simulate(.One, 64)
@@ -1069,17 +958,11 @@ h2_send_gate_keeps_room_for_every_stream :: proc(t: ^testing.T) {
 	testing.expect(t, gate.refused <= one.refused, "the gate is refused more often than one chunk per stream")
 	testing.expect(t, gate.latest_first <= one.latest_first, "a stream waited longer for its first chunk")
 	testing.expect(t, gate.rounds <= one.rounds, "the gate took more rounds")
-	// What the client's and a tunnel's readiness report: room means the
-	// chunk is taken.
 	for result in ([3]H2_Pool_Result{one, ahead, gate}) {
 		testing.expect_value(t, result.room_refused, 0)
 	}
 }
 
-// 100 streams, the server's default stream limit, against the 64-chunk pool:
-// more streams than chunks, so a stream waits for a chunk another stream's
-// written frame gives back. Every stream finishes under one chunk per stream
-// and under the gate, and the gate takes no more rounds.
 @(test)
 h2_send_pool_serves_more_streams_than_chunks :: proc(t: ^testing.T) {
 	one := h2_pool_simulate(.One, 100)
@@ -1093,7 +976,6 @@ h2_send_pool_serves_more_streams_than_chunks :: proc(t: ^testing.T) {
 	testing.expect_value(t, gate.room_refused, 0)
 }
 
-// How many of this connection's response frames are still queued.
 h2_output_frames :: proc(c: ^http2.Connection, streams: []^H2_Server_Stream) -> int {
 	n := 0
 	for st in streams {
@@ -1105,11 +987,6 @@ h2_output_frames :: proc(c: ^http2.Connection, streams: []^H2_Server_Stream) -> 
 	return n
 }
 
-// Six streams answer at once through a send pool of two chunks. Each body is
-// two frames. A pass that always starts at slot 0 gives stream 0 its second
-// frame with the chunk stream 0's first frame returned, and stream 2 is still
-// waiting. Resuming at the stream the pool refused gives every stream its
-// first frame before any stream gets a second.
 @(test)
 h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
 	STREAMS :: 6
@@ -1278,15 +1155,6 @@ h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
 	log.infof("first frame on pass %v", first)
 }
 
-// A server with requests open on streams 1, 3 and 5 behind a send pool of one
-// chunk, fed through a peer in memory (H2_Pool_Peer) that reads nothing until
-// the test drains it. Streams 1 and 3 sent their heads and hold a chunk of
-// body each: on the first pass stream 1's DATA frame takes the pool's chunk
-// and stream 3 is refused one, and from then every pass ends its scheduling
-// at stream 3 (h2_server_outputs), so stream 5, whose request ended, cannot
-// have its head queued until the peer reads. response_timeout is a second and
-// response_idle_timeout a minute. The runtime's clock moves only when the test
-// moves it (h2_queued_advance).
 H2_Queued :: struct {
 	r:         Runtime,
 	s:         ^H2_Server,
@@ -1382,8 +1250,6 @@ h2_queued_init :: proc(q: ^H2_Queued) {
 		st.request.method = "GET"
 		q.streams[i], q.exchanges[i] = st, x
 		if i == len(q.streams) - 1 {
-			// The request ended and its handler has not answered:
-			// response_timeout runs for it. The test answers with x.
 			st.deadline = h2_server_stream_deadline(s, st)
 			continue
 		}
@@ -1424,19 +1290,10 @@ h2_queued_destroy :: proc(q: ^H2_Queued) {
 	assert(destroy(&q.r) == nil)
 }
 
-// Moves the runtime's clock d on.
 h2_queued_advance :: proc(q: ^H2_Queued, d: time.Duration) {
 	q.r.started._nsec -= i64(d)
 }
 
-// response_timeout is the wait for the handler's answer, not for the server
-// to queue its head (3e8a1db1). With the send pool full (stream 1 holds its
-// one chunk, stream 3 waits for it) and the peer reading nothing, a stream
-// whose handler answers has its head queued at once: a head takes no pool
-// chunk, so it never waits behind the pool's waiters. From then on
-// response_idle_timeout bounds it, so it is not reset past response_timeout.
-// A handler that never answers is still reset after response_timeout. The
-// test moves the runtime's clock.
 @(test)
 h2_server_response_timeout_ends_when_the_handler_answers :: proc(t: ^testing.T) {
 	for answers in ([]bool{true, false}) {
@@ -1461,8 +1318,6 @@ h2_server_response_timeout_ends_when_the_handler_answers :: proc(t: ^testing.T) 
 		testing.expectf(t, waiting.head_sent == answers && !waiting.request.closed, "answers %v: head sent %v", answers, waiting.head_sent)
 		testing.expectf(t, q.streams[1].sent == 0 && q.streams[1].pool_wait, "answers %v: stream 3 no longer waits for the pool", answers)
 
-		// Past response_timeout, short of response_idle_timeout. Two passes:
-		// an expired deadline is judged once more on the next pass.
 		h2_queued_advance(&q, 2 * time.Second)
 		for _ in 0 ..< 4 {
 			h2_server_outputs(s)
@@ -1492,9 +1347,6 @@ h2_server_response_timeout_ends_when_the_handler_answers :: proc(t: ^testing.T) 
 	}
 }
 
-// h2_server_stats is safe from another thread up to h2_server_destroy, which
-// waits for a read in progress before it zeroes the counters. bytes_sent is
-// what the driver counted (h2_driver_write).
 @(test)
 h2_server_stats_from_another_thread :: proc(t: ^testing.T) {
 	Probe :: struct {
@@ -1516,8 +1368,6 @@ h2_server_stats_from_another_thread :: proc(t: ^testing.T) {
 	for start := time.tick_now(); !sync.atomic_load(&p.s._gate.closed) && time.tick_since(start) < 2 * time.Second; {
 	}
 	testing.expect(t, sync.atomic_load(&p.s._gate.closed), "destroy did not reach the gate")
-	// The destroy is in the gate: one that did not wait would finish now. While
-	// the reader holds the gate the record is intact.
 	time.sleep(GATE_OBSERVATION)
 	testing.expect(t, !sync.atomic_load(&p.destroyed), "the destroy waited for the read in progress")
 	testing.expect_value(t, p.s._stats.resumes, u64(7))
@@ -1528,9 +1378,6 @@ h2_server_stats_from_another_thread :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2_server_stats(&p.s), H2_Server_Stats{})
 }
 
-// A response's trailers that the request's budget refuses to copy are
-// .Capacity, and h2_server_failure's budget names the scope's reason
-// (docs/errors.md row 8) while the connection goes on.
 @(test)
 h2_respond_trailers_names_a_budget_refusal :: proc(t: ^testing.T) {
 	_, error, flag := run_on_task(t, proc(p: ^Wait_Probe) {
@@ -1563,18 +1410,12 @@ h2_respond_trailers_names_a_budget_refusal :: proc(t: ^testing.T) {
 	testing.expect(t, flag, "h2_server_failure names the budget's refusal")
 }
 
-// A request's summary as the engine hands it over: validated, which counts
-// what the copy needs.
 h2_server_test_summary :: proc(t: ^testing.T, fields: []hpack.Field) -> http2.Header_Summary {
 	summary, error := http2.headers_validate(fields, .Request)
 	testing.expect_value(t, error, nil)
 	return summary
 }
 
-// An empty cookie crumb is no cookie-pair (RFC 6265 section 4.2.1): the join
-// skips it instead of leaving "a=1; " with a trailing separator, and a request
-// whose cookie fields are all empty reaches the handler with none, as Envoy
-// does. HTTP/3 shares the join (h3_record_open).
 @(test)
 h2_server_copy_request_skips_empty_cookie_crumbs :: proc(t: ^testing.T) {
 	fields := []hpack.Field {
@@ -1606,7 +1447,6 @@ h2_server_copy_request_skips_empty_cookie_crumbs :: proc(t: ^testing.T) {
 		}
 	}
 
-	// Only empty crumbs: no cookie field at all.
 	empty := []hpack.Field {
 		{":method", "GET", false},
 		{":scheme", "https", false},
@@ -1629,9 +1469,6 @@ h2_server_copy_request_skips_empty_cookie_crumbs :: proc(t: ^testing.T) {
 	}
 }
 
-// A client may split its cookie field into one field per crumb (RFC 9113
-// section 8.2.3): the request's copy joins them with "; ", in field order and
-// at the place of the first, and leaves the other fields as they came.
 @(test)
 h2_server_copy_request_joins_cookie_fields :: proc(t: ^testing.T) {
 	fields := []hpack.Field {
@@ -1665,7 +1502,6 @@ h2_server_copy_request_joins_cookie_fields :: proc(t: ^testing.T) {
 		len("GEThttpsa.example/") + len("accept*/*cookiea=1; b=2; c=3x-trace7"),
 	)
 
-	// One cookie field stays as it is.
 	single: H2_Server_Stream
 	single.request.allocator = context.allocator
 	testing.expect(t, h2_server_copy_request(&single, h2_server_test_summary(t, fields[:6])), "copied")
@@ -1679,9 +1515,6 @@ h2_server_copy_request_joins_cookie_fields :: proc(t: ^testing.T) {
 	}
 }
 
-// Header_Summary is public: a summary a host builds itself has no counts
-// from validation, so the copy counts its fields; one whose counts do not
-// match its fields is refused, never written past.
 @(test)
 h2_server_copy_request_counts_a_built_summary :: proc(t: ^testing.T) {
 	fields := []hpack.Field {
@@ -1710,7 +1543,6 @@ h2_server_copy_request_counts_a_built_summary :: proc(t: ^testing.T) {
 	Forged :: struct {
 		regular_fields, regular_bytes, cookies, cookie_bytes: u32,
 	}
-	// Too few fields, too few octets, a cookie too short, too many fields.
 	forgeries := []Forged{{1, 9, 1, 8}, {2, 4, 1, 8}, {2, 17, 1, 3}, {3, 17, 1, 8}}
 	for forgery, n in forgeries {
 		forged := built
@@ -1723,7 +1555,6 @@ h2_server_copy_request_counts_a_built_summary :: proc(t: ^testing.T) {
 		testing.expectf(t, refused.storage == nil && refused.request.headers == nil, "forgery %d", n)
 	}
 
-	// The true counts, marked counted, copy as validation's would.
 	honest := built
 	honest.counted = true
 	honest.regular_fields, honest.regular_bytes, honest.cookies, honest.cookie_bytes = 2, 17, 1, 8
@@ -1737,12 +1568,6 @@ h2_server_copy_request_counts_a_built_summary :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(same.request.headers), len(want))
 }
 
-// A request may carry Host instead of :authority (RFC 9113 section 8.3.1);
-// the engine accepts it, and the copy takes the authority from it so that
-// request_authority gives the Host as HTTP/1.1 does. With :authority present
-// (the engine has checked that a Host equals it) :authority stays, and the
-// Host field is kept among the headers either way. The :path is kept as it
-// came, never normalised (RFC 9113 section 8.3.1).
 @(test)
 h2_server_copy_request_takes_the_authority_from_host :: proc(t: ^testing.T) {
 	fields := []hpack.Field {
@@ -1781,7 +1606,6 @@ h2_server_copy_request_takes_the_authority_from_host :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, both.request.authority, "example.org:8443")
 
-	// A scheme that is not http or https may come with no authority.
 	other := []hpack.Field{{":method", "GET", false}, {":scheme", "x-other", false}, {":path", "/", false}}
 	none: H2_Server_Stream
 	none.request.allocator = context.allocator
@@ -1793,8 +1617,6 @@ h2_server_copy_request_takes_the_authority_from_host :: proc(t: ^testing.T) {
 	testing.expect_value(t, none.request.authority, "")
 }
 
-// expect: 100-continue asks for a 100 (Continue), its value compared without
-// case (RFC 9110 section 10.1.1); any other expectation, or none, does not.
 @(test)
 h2_expects_continue_matches_the_one_expectation :: proc(t: ^testing.T) {
 	testing.expect(t, h2_expects_continue({{"accept", "*/*"}, {"expect", "100-continue"}}))
@@ -1804,10 +1626,6 @@ h2_expects_continue_matches_the_one_expectation :: proc(t: ^testing.T) {
 	testing.expect(t, !h2_expects_continue(nil))
 }
 
-// A padded field value is malformed over HTTP/2 (RFC 9113 section 8.2.1), and
-// the SP and HTAB at either end are not part of it (RFC 9110 section 5.5): the
-// response, trailer and tunnel fields go out without them, as subslices of the
-// handler's values. Other control bytes are left for the engine to refuse.
 @(test)
 h2_response_fields_trim_padded_values :: proc(t: ^testing.T) {
 	fields: [8]hpack.Field
@@ -1824,16 +1642,13 @@ h2_response_fields_trim_padded_values :: proc(t: ^testing.T) {
 	}
 	at := uintptr(raw_data(built[3].value))
 	testing.expect(t, at == uintptr(raw_data(headers[2].value)) + 2, "the value is a subslice of the handler's")
-	// The section passes the engine's own field check.
 	_, invalid := http2.headers_validate(built, .Response)
 	testing.expect_value(t, invalid, nil)
 
-	// Trailers (status 0) are trimmed the same way.
 	trailers, trailed := h2_response_fields(fields[:], names[:], 0, []http.Header{{"X-Sum", "\tabc "}}, -1, false)
 	testing.expect(t, trailed && len(trailers) == 1 && trailers[0].value == "abc")
 }
 
-// The frames the engine wrote to the peer, as (kind, flags, stream, length).
 H2_Wire_Frame :: struct {
 	kind, flags: u8,
 	stream:      u32,
@@ -1852,13 +1667,6 @@ h2_wire_frames :: proc(out: []u8, allocator := context.allocator) -> []H2_Wire_F
 	return frames[:]
 }
 
-// RFC 9113 section 8.1.1: a response to HEAD has no content. H2_Request's doc
-// asks the handler to initialise its exchange with .HEAD, but a handler
-// shared with HTTP/1.1 (whose server drops the body from request.method)
-// may answer a HEAD with a .GET exchange and a body. The server frames no
-// DATA with octets for it: the head goes out with the body's content-length,
-// the chunks are released unsent, and an empty DATA with END_STREAM ends the
-// stream.
 @(test)
 h2_server_sends_no_data_on_a_head_response :: proc(t: ^testing.T) {
 	heap := runtime.heap_allocator()
@@ -1908,8 +1716,6 @@ h2_server_sends_no_data_on_a_head_response :: proc(t: ^testing.T) {
 	}
 	append(&wire, http2.CLIENT_PREFACE)
 	h2_pool_frame(&wire, 4, 0, 0, nil)
-	// :method HEAD (a literal, name index 2), :scheme https, :path /,
-	// :authority a; END_HEADERS and END_STREAM.
 	block := [11]u8{0x02, 4, 'H', 'E', 'A', 'D', 0x87, 0x84, 0x41, 0x01, 'a'}
 	h2_pool_frame(&wire, 1, 5, 1, block[:])
 	handle: http2.Stream_Handle
@@ -1992,16 +1798,12 @@ h2_server_sends_no_data_on_a_head_response :: proc(t: ^testing.T) {
 	testing.expect_value(t, empty_ends, 1)
 }
 
-// A handler that cancels its exchange, or whose exchange failed, ends the
-// stream with a reset that reads .Host_Cancelled, as on HTTP/1.1
-// (request_failure).
 @(test)
 h2_server_reads_host_cancelled_for_an_exchange_the_handler_ended :: proc(t: ^testing.T) {
 	h2_host_cancelled_case(t, false)
 	h2_host_cancelled_case(t, true)
 }
 
-// failed: the exchange failed; otherwise the handler cancelled it.
 h2_host_cancelled_case :: proc(t: ^testing.T, failed: bool) {
 	heap := runtime.heap_allocator()
 	r: Runtime
@@ -2050,8 +1852,6 @@ h2_host_cancelled_case :: proc(t: ^testing.T, failed: bool) {
 	}
 	append(&wire, http2.CLIENT_PREFACE)
 	h2_pool_frame(&wire, 4, 0, 0, nil)
-	// :method GET (index 2), :scheme https, :path /, :authority a;
-	// END_HEADERS and END_STREAM.
 	block := [6]u8{0x82, 0x87, 0x84, 0x41, 0x01, 'a'}
 	h2_pool_frame(&wire, 1, 5, 1, block[:])
 	handle: http2.Stream_Handle
@@ -2110,10 +1910,6 @@ h2_host_cancelled_case :: proc(t: ^testing.T, failed: bool) {
 	}
 }
 
-// A plain CONNECT (no :protocol) asks for a TCP tunnel, which no handler can
-// open (h2_tunnel_accept takes an extended CONNECT only): the server answers
-// 501 itself, as HTTP/1.1 and HTTP/3 do, and the handler never sees it. An
-// extended CONNECT is admitted for the handler as before.
 @(test)
 h2_server_open_answers_a_plain_connect_501 :: proc(t: ^testing.T) {
 	heap := runtime.heap_allocator()
@@ -2157,9 +1953,6 @@ h2_server_open_answers_a_plain_connect_501 :: proc(t: ^testing.T) {
 	}
 }
 
-// Request trailers past the header limits, dropped by the engine, are
-// answered as an oversized head is while no response head left: 431 in
-// place of the handler's answer, its reads failing with .Capacity.
 @(test)
 h2_server_answers_oversized_trailers_431_before_the_head :: proc(t: ^testing.T) {
 	heap := runtime.heap_allocator()
@@ -2197,10 +1990,6 @@ h2_server_answers_oversized_trailers_431_before_the_head :: proc(t: ^testing.T) 
 	testing.expect_value(t, st.reason, Error(.Capacity))
 }
 
-// An oversized head (past the header list limits) is dropped by the engine
-// and the request copied empty for the 431: its declared content-length goes
-// with the fields, so nothing of the dropped head reaches the stream's
-// record. A head within the limits keeps its length.
 @(test)
 h2_server_open_drops_the_length_of_an_oversized_head :: proc(t: ^testing.T) {
 	heap := runtime.heap_allocator()
@@ -2245,12 +2034,6 @@ h2_server_open_drops_the_length_of_an_oversized_head :: proc(t: ^testing.T) {
 	}
 }
 
-// A server over an engine with one request open on stream 1, fed through a
-// peer in memory (H2_Pool_Peer), for tests that drive h2_server_outputs pass
-// by pass. The peer's SETTINGS open every stream window wide and its
-// WINDOW_UPDATE the connection's. The runtime's clock moves only when the
-// test moves it (h2_one_advance), so a deadline expires on the pass the test
-// chooses, however loaded the host.
 H2_One :: struct {
 	r:      Runtime,
 	s:      ^H2_Server,
@@ -2262,10 +2045,6 @@ H2_One :: struct {
 	names:  []u8,
 }
 
-// block: the request's header block, sent with END_HEADERS, and END_STREAM
-// when ended. settings: more of the peer's SETTINGS entries, sent in a second
-// SETTINGS frame.
-// scope: the connection's budget scope, the engine's and the driver's.
 h2_one_init :: proc(
 	o: ^H2_One,
 	block: []u8,
@@ -2373,20 +2152,12 @@ h2_one_destroy :: proc(o: ^H2_One) {
 	assert(destroy(&o.r) == nil)
 }
 
-// Moves the runtime's clock d on.
 h2_one_advance :: proc(o: ^H2_One, d: time.Duration) {
 	o.r.started._nsec -= i64(d)
 }
 
-// The request line GET / of authority a: :method GET, :scheme https, :path /,
-// :authority a.
 H2_ONE_GET :: [6]u8{0x82, 0x87, 0x84, 0x41, 0x01, 'a'}
 
-// A response head within the server's own limits but over the peer's
-// SETTINGS_MAX_HEADER_LIST_SIZE (1024 octets here, the head about 2100) can
-// never be sent on this stream: the pass that finds it resets the stream with
-// INTERNAL_ERROR and the request ends with .Capacity, instead of the head
-// being retried on every pass until the stream's deadline.
 @(test)
 h2_server_resets_a_head_over_the_peers_list_size :: proc(t: ^testing.T) {
 	o: H2_One
@@ -2426,12 +2197,6 @@ h2_server_resets_a_head_over_the_peers_list_size :: proc(t: ^testing.T) {
 	testing.expect_value(t, resets, 1)
 }
 
-// A deadline the handler fixed (h2_response_deadline) is not moved by
-// anything the stream does, so the check once more 1 ms on that an expired
-// deadline gets (input before timers) does not apply to it: the response
-// queuing a frame on every pass, which sets the stream's deadline back to the
-// fixed one, does not re-grant it pass after pass. The stream is reset on the
-// first pass past its deadline.
 @(test)
 h2_server_resets_a_fixed_deadline_while_frames_keep_leaving :: proc(t: ^testing.T) {
 	CHUNK :: 16384
@@ -2450,7 +2215,6 @@ h2_server_resets_a_fixed_deadline_while_frames_keep_leaving :: proc(t: ^testing.
 	o.st.deadline_set, o.st.deadline_fixed = true, deadline_after(&o.r, time.Second)
 	o.st.deadline = h2_server_stream_deadline(o.s, o.st)
 
-	// The head and a first frame leave before the deadline.
 	for _ in 0 ..< 4 {
 		h2_server_outputs(o.s)
 		h2_pool_drain(&o.s._driver.engine, &o.peer, 1 << 30)
@@ -2474,14 +2238,6 @@ h2_server_resets_a_fixed_deadline_while_frames_keep_leaving :: proc(t: ^testing.
 	testing.expect_value(t, o.st.reason, Error(.Deadline_Exceeded))
 }
 
-// A response idle deadline found expired on a pass is judged once more on the
-// next pass, not on a clock 1 ms on: the pass's write goes first, so a stream
-// that moved (here, an event its handler queued while the task was not
-// running) is kept, and one that did not is reset on the next pass however
-// little time passed. With the old 1 ms re-check, a task preempted for 1 ms
-// between the re-check and the judgment reset the first stream before its
-// DATA left, and the second was not reset until 1 ms had passed. The
-// runtime's clock moves only when the test moves it.
 @(test)
 h2_server_judges_an_expired_deadline_on_the_next_pass :: proc(t: ^testing.T) {
 	for moves in ([]bool{true, false}) {
@@ -2523,11 +2279,6 @@ h2_server_judges_an_expired_deadline_on_the_next_pass :: proc(t: ^testing.T) {
 	}
 }
 
-// The write stall's bound (close_timeout) holds on a connection whatever its
-// earlier stalls charged: each stall begins an account of its own. A
-// connection whose writes stalled for 30 h in all, 2 s at a time, is still cut
-// once a stall lasts close_timeout. The runtime's clock moves only when the
-// test moves it.
 @(test)
 h2_driver_write_stall_restarts_per_stall :: proc(t: ^testing.T) {
 	r: Runtime
@@ -2542,7 +2293,6 @@ h2_driver_write_stall_restarts_per_stall :: proc(t: ^testing.T) {
 		r.started._nsec -= i64(d)
 	}
 
-	// 30 h of stalls of 2 s each, ticked on time, none past the bound.
 	for _ in 0 ..< 30 * 60 * 30 {
 		h2_driver_stall_begin(d)
 		for _ in 0 ..< 2 {
@@ -2568,11 +2318,6 @@ h2_driver_write_stall_restarts_per_stall :: proc(t: ^testing.T) {
 	testing.expect_value(t, d.error, Error(.Deadline_Exceeded))
 }
 
-// body_min_rate charges only while the server wants the body: a request with
-// expect: 100-continue whose handler has not read yet (no 100 sent) is not
-// charged, however long the handler takes, as a compliant client sends
-// nothing until the 100. Once the handler reads and the 100 goes, a client
-// that sends below the rate is cut as any other.
 @(test)
 h2_server_body_rate_waits_for_the_continue :: proc(t: ^testing.T) {
 	o: H2_One
@@ -2591,7 +2336,6 @@ h2_server_body_rate_waits_for_the_continue :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, o.st.rate.charged, time.Duration(0))
 
-	// The handler's first read sent the 100: the body is wanted from now.
 	o.st.expects_continue = false
 	ticks := 0
 	for ticks < 30 && h2_server_body_rate(o.s, o.st) {
@@ -2603,12 +2347,6 @@ h2_server_body_rate_waits_for_the_continue :: proc(t: ^testing.T) {
 	testing.expectf(t, ticks >= 2, "cut after %d ticks, within the grace", ticks)
 }
 
-// The time handlers run is the server's: neither the request body's account
-// (body_min_rate) nor the connection's output account (response_min_rate) is
-// charged for it, while the wait before them is. The handler here takes 1.5 s
-// of the runtime's clock on each call, with both gates open (the runtime's
-// real clock still runs beneath the test's moves, so the bound on the charge
-// is the waits plus the real time the loop took, never a fixed span).
 @(test)
 h2_server_rate_accounts_skip_handler_time :: proc(t: ^testing.T) {
 	o: H2_One
@@ -2623,8 +2361,6 @@ h2_server_rate_accounts_skip_handler_time :: proc(t: ^testing.T) {
 		return .Waiting
 	}
 	d := &o.s._driver
-	// Before either account begins: each charges the real time from its own
-	// start, so the bound must count from before both.
 	started := time.tick_now()
 	http.rate_begin(&d.output, 1000, time.Hour)
 	d.output_blocked, d.output_charged = true, true
@@ -2632,26 +2368,18 @@ h2_server_rate_accounts_skip_handler_time :: proc(t: ^testing.T) {
 	testing.expect(t, h2_server_body_rate(o.s, o.st), "the body's account began")
 	h2_driver_output_tick(d)
 	for _ in 0 ..< 4 {
-		// 200 ms waited on the client, then a handler call.
 		h2_one_advance(&o, 200 * time.Millisecond)
 		h2_server_mark(o.st)
 		h2_server_run_handlers(o.s)
 		testing.expect(t, h2_server_body_rate(o.s, o.st), "the body's account failed")
 		h2_driver_output_tick(d)
 	}
-	// The waits, 800 ms, and at most the real time the loop took; charged with
-	// the handlers, each call would have cost a tick (one second, 4 s in all)
-	// whatever the host's speed.
 	real := time.tick_since(started)
 	for charged in ([]time.Duration{o.st.rate.charged, d.output.charged}) {
 		testing.expectf(t, charged >= 800 * time.Millisecond && charged <= 800 * time.Millisecond + real, "charged %v for 800 ms of waits and %v of real time", charged, real)
 	}
 }
 
-// The rate accounts read the clock only for an account the client is waited
-// on: one that is not charges nothing at its next tick, which sets its clock,
-// so neither ticking nor skipping it needs a read. A waiting account, the
-// connection's output or a request body's, is ticked on the pass's clock.
 @(test)
 h2_server_rate_accounts_read_the_clock_only_for_a_waiting_account :: proc(t: ^testing.T) {
 	o: H2_One
@@ -2687,10 +2415,6 @@ h2_server_rate_accounts_read_the_clock_only_for_a_waiting_account :: proc(t: ^te
 	testing.expect_value(t, o.st.rate.last, 1)
 }
 
-// A deadline a handler sets within a pass counts from the handler's call, not
-// from the pass's clock: here the pass began a second before the handler ran
-// (as after slow handlers before it), and the handler's one-second deadline
-// still lies a second past the time it was called.
 @(test)
 h2_server_handler_deadlines_count_from_the_call :: proc(t: ^testing.T) {
 	o: H2_One
@@ -2719,9 +2443,6 @@ h2_server_handler_deadlines_count_from_the_call :: proc(t: ^testing.T) {
 	testing.expectf(t, probe.deadline.at >= called.at, "the deadline came %v early", time.Duration(called.at - probe.deadline.at))
 }
 
-// The output rule reads the clock only while the client is waited on (the
-// account's gate was open since its last tick, or is now): a busy connection
-// whose writes all went out ticks nothing and sets no check.
 @(test)
 h2_driver_output_rate_reads_the_clock_only_while_waiting :: proc(t: ^testing.T) {
 	o: H2_One
@@ -2757,11 +2478,6 @@ h2_driver_output_rate_reads_the_clock_only_while_waiting :: proc(t: ^testing.T) 
 	testing.expect(t, !d.output.waiting, "no longer waited on")
 }
 
-// A handler that answers within its call reads no clock for the answer's
-// deadline: the deadline is set at the request's visit after the handlers,
-// on the clock read then, so it counts from no earlier than the answer.
-// Here the pass began a second before the handler ran, as after slow
-// handlers before it.
 @(test)
 h2_server_answer_in_a_handler_sets_its_deadline_at_the_visit :: proc(t: ^testing.T) {
 	o: H2_One
@@ -2807,8 +2523,6 @@ h2_server_answer_in_a_handler_sets_its_deadline_at_the_visit :: proc(t: ^testing
 	testing.expect_value(t, o.st.deadline.epoch, called.epoch)
 }
 
-// request_cookies_join writes the cookie values in field order, joined with
-// "; ", as many octets as request_cookies_size counted, and moves the cursor.
 @(test)
 request_cookies_join_joins_in_field_order :: proc(t: ^testing.T) {
 	fields := []hpack.Field {
@@ -2828,8 +2542,6 @@ request_cookies_join_joins_in_field_order :: proc(t: ^testing.T) {
 	testing.expect_value(t, at, 2 + size)
 }
 
-// Every body chunk a facade submits is frame_payload_bytes long, and a send pool
-// that cannot hold one refuses each as "retry later" until the deadline.
 @(test)
 h2_limits_send_pool_holds_one_chunk :: proc(t: ^testing.T) {
 	limits := H2_SERVER_DEFAULT_LIMITS
@@ -2843,9 +2555,6 @@ h2_limits_send_pool_holds_one_chunk :: proc(t: ^testing.T) {
 	}
 }
 
-// The walks over a server's requests stop at the last slot in use, which
-// falls back over the free slots below it as requests are released, and the
-// rate accounts count the requests whose body rate began.
 @(test)
 h2_server_release_lowers_the_slots_in_use :: proc(t: ^testing.T) {
 	s := new(H2_Server)
@@ -2871,14 +2580,9 @@ h2_server_release_lowers_the_slots_in_use :: proc(t: ^testing.T) {
 	h2_server_release(s, s._requests[1])
 	testing.expect_value(t, len(h2_server_slots(s)), 0)
 	testing.expect_value(t, s._rated, 0)
-	// The released records were kept for the next requests; h2_server_destroy
-	// would free them.
 	testing.expect_value(t, s._spares, 3)
 }
 
-// A request is found by its stream's engine slot, without a walk over the
-// requests: the handle must match whole, so a stream that used the slot
-// before, or one on another slot, finds nothing.
 @(test)
 h2_server_find_looks_up_the_engine_slot :: proc(t: ^testing.T) {
 	s := new(H2_Server)
@@ -2902,9 +2606,6 @@ h2_server_find_looks_up_the_engine_slot :: proc(t: ^testing.T) {
 	testing.expect(t, h2_server_find(s, {}) == nil, "no stream")
 }
 
-// A request takes the first free slot, searched from the slot after the last
-// one taken, or the one last freed when it lies lower: every slot below that
-// point is in use.
 @(test)
 h2_server_free_slot_is_the_first_one_free :: proc(t: ^testing.T) {
 	s := new(H2_Server)
@@ -2933,8 +2634,6 @@ h2_server_free_slot_is_the_first_one_free :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2_server_free_slot(s), 0)
 }
 
-// Within a pass the driver's deadlines are set and judged on the clock it
-// first read, read only when one is; outside one they read the clock.
 @(test)
 h2_driver_judges_a_pass_on_its_clock :: proc(t: ^testing.T) {
 	r: Runtime
@@ -2952,7 +2651,6 @@ h2_driver_judges_a_pass_on_its_clock :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2_driver_now(&d), d.clock)
 	testing.expect_value(t, h2_driver_after(&d, time.Second).at, d.clock.at + i64(time.Second))
 	testing.expect_value(t, h2_driver_after(&d, -time.Second), d.clock)
-	// A deadline the system clock passes, which the pass's clock has not.
 	later := Deadline{at = before.at + 1, epoch = r.epoch}
 	for deadline_after(&r, 0).at <= later.at {
 	}
@@ -2968,8 +2666,6 @@ h2_driver_judges_a_pass_on_its_clock :: proc(t: ^testing.T) {
 	testing.expect(t, h2_driver_expired(&d, later), "no pass: the clock is read")
 }
 
-// A freed request record is kept for the next request, zeroed when it is
-// taken again, up to H2_SPARE_STREAMS of them; the ones past that are freed.
 @(test)
 h2_server_keeps_freed_request_records :: proc(t: ^testing.T) {
 	s := new(H2_Server)
@@ -2994,9 +2690,6 @@ h2_server_keeps_freed_request_records :: proc(t: ^testing.T) {
 	h2_server_free_stream(s, again)
 }
 
-// The walks over a driver's tunnels stop at the last slot in use: a tunnel
-// takes the first free slot, and the slots in use fall back as they are
-// released.
 @(test)
 h2_tunnel_release_lowers_the_slots_in_use :: proc(t: ^testing.T) {
 	d: H2_Driver
@@ -3015,7 +2708,6 @@ h2_tunnel_release_lowers_the_slots_in_use :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(h2_driver_tunnel_slots(&d)), 2)
 	h2_tunnel_release(&d, states[0])
 	testing.expect_value(t, len(h2_driver_tunnel_slots(&d)), 2)
-	// The first free slot is taken again.
 	again, ok := h2_tunnel_create(&d, {stream_id = 7}, nil)
 	assert(ok)
 	testing.expect(t, d.tunnels[0] == again, "the first free slot")
@@ -3025,16 +2717,12 @@ h2_tunnel_release_lowers_the_slots_in_use :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(h2_driver_tunnel_slots(&d)), 0)
 }
 
-// Frees an H2_Server a test made with new, not through h2_server_destroy:
-// the request records it kept for its next requests, then itself.
 h2_test_server_free :: proc(s: ^H2_Server, allocator: mem.Allocator) {
 	h2_server_free_spares(s)
 	delete(s._schedule, s._config.allocator)
 	free(s, allocator)
 }
 
-// Indexes the requests a test put in s._requests by hand under their engine
-// slots, in by_slot, as h2_server_open does: h2_server_find finds them there.
 h2_test_index :: proc(s: ^H2_Server, by_slot: []^H2_Server_Stream) {
 	s._by_slot = by_slot
 	for st in h2_server_slots(s) {
@@ -3044,11 +2732,6 @@ h2_test_index :: proc(s: ^H2_Server, by_slot: []^H2_Server_Stream) {
 	}
 }
 
-// Reserves the output schedule of a server a test put together, as
-// h2_server_begin does, for _requests_max requests and at least every
-// engine slot up to 8 (the fixtures' engines hold fewer). The block comes
-// from the configured allocator (the heap when none is), and
-// h2_test_server_free frees it.
 h2_test_reserve :: proc(s: ^H2_Server) {
 	if s._config.allocator.procedure == nil {
 		s._config.allocator = runtime.heap_allocator()
@@ -3057,9 +2740,6 @@ h2_test_reserve :: proc(s: ^H2_Server) {
 	assert(h2_server_reserve(s, s._requests_max, s._config.allocator) == nil)
 }
 
-// Puts the requests a test put in s._requests by hand into the output
-// schedule, as h2_server_open does, and on the ready list, and turns on the
-// engine's output watch (h2_server_schedule), as h2_server_begin does.
 h2_test_schedule :: proc(s: ^H2_Server) {
 	h2_test_reserve(s)
 	h2_server_schedule(s)
@@ -3072,7 +2752,6 @@ h2_test_schedule :: proc(s: ^H2_Server) {
 	}
 }
 
-// A Binding on scope and one allocation of size octets from it.
 H2_Movable_Source :: struct {
 	binding: budget.Binding,
 	storage: []u8,
@@ -3091,8 +2770,6 @@ h2_movable_source_free :: proc(source: ^H2_Movable_Source) {
 	budget.binding_release(&source.binding)
 }
 
-// Without a connection scope only the server's own allocator's chunks move:
-// the engine's copies come from it, and its charge is nobody's.
 @(test)
 h2_server_body_movable_unscoped_takes_the_servers_allocations :: proc(t: ^testing.T) {
 	s: H2_Server
@@ -3105,10 +2782,8 @@ h2_server_body_movable_unscoped_takes_the_servers_allocations :: proc(t: ^testin
 		allocator = runtime.heap_allocator(),
 	}
 	testing.expect(t, h2_server_body_movable(&s, &chunk))
-	// Storage past a frame's payload, though its data is shorter.
 	chunk.storage = storage[:17]
 	testing.expect(t, !h2_server_body_movable(&s, &chunk))
-	// A budget allocation: the engine would charge it to no scope.
 	root, rooted := budget.create_root({bytes = 1 << 20})
 	assert(rooted == .None)
 	defer budget.release_scope(&root)
@@ -3120,7 +2795,6 @@ h2_server_body_movable_unscoped_takes_the_servers_allocations :: proc(t: ^testin
 		allocator = budget.allocator(source.binding),
 	}
 	testing.expect(t, !h2_server_body_movable(&s, &managed))
-	// Any other allocator, or a custom release, is its owner's.
 	chunk.storage = storage[:16]
 	chunk.allocator = context.temp_allocator
 	testing.expect(t, !h2_server_body_movable(&s, &chunk))
@@ -3129,12 +2803,6 @@ h2_server_body_movable_unscoped_takes_the_servers_allocations :: proc(t: ^testin
 	testing.expect(t, !h2_server_body_movable(&s, &chunk))
 }
 
-// With a connection scope a chunk moves only when it is a whole allocation a
-// scope within the connection's charges (a request's, or the connection's
-// own): the engine then keeps it as it is charged. One a sibling scope (a
-// tenant) or another root charges would be rebound to the connection or
-// refused; one that is part of an allocation would be refused; one of an
-// unmanaged allocator would be charged anew.
 @(test)
 h2_server_body_movable_scoped_takes_what_the_connection_covers :: proc(t: ^testing.T) {
 	root, rooted := budget.create_root({bytes = 1 << 20})
@@ -3167,7 +2835,6 @@ h2_server_body_movable_scoped_takes_what_the_connection_covers :: proc(t: ^testi
 		{connection, 16, true},
 		{sibling, 16, false},
 		{other_root, 16, false},
-		// Part of an allocation.
 		{request, 32, false},
 	}
 	for c in cases {
@@ -3189,8 +2856,6 @@ h2_server_body_movable_scoped_takes_what_the_connection_covers :: proc(t: ^testi
 	testing.expect(t, !h2_server_body_movable(&s, &unmanaged))
 }
 
-// The dirty list keeps the streams in the order they were marked, once each
-// however often they are marked, and lets one go from anywhere on it.
 @(test)
 h2_server_dirty_list_keeps_mark_order :: proc(t: ^testing.T) {
 	s: H2_Server
@@ -3214,15 +2879,12 @@ h2_server_dirty_list_keeps_mark_order :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(order), 2)
 	testing.expect(t, len(order) == 2 && order[0] == 2 && order[1] == 0, "mark order")
 	testing.expect(t, s._dirty_head == nil && s._dirty_tail == nil, "empty")
-	// A stream taken off is marked again at the end.
 	h2_server_mark(&streams[3])
 	h2_server_mark(&streams[1])
 	testing.expect(t, h2_server_unmark(&s) == &streams[3])
 	testing.expect(t, h2_server_unmark(&s) == &streams[1])
 }
 
-// A handler pass calls only the handlers of marked streams, and one that
-// keeps yielding H2_HANDLER_YIELDS times, then waits for the next pass.
 @(test)
 h2_server_run_handlers_calls_marked_streams_once_a_pass :: proc(t: ^testing.T) {
 	o: H2_One
@@ -3245,12 +2907,6 @@ h2_server_run_handlers_calls_marked_streams_once_a_pass :: proc(t: ^testing.T) {
 	testing.expect_value(t, calls, 2 * H2_HANDLER_YIELDS)
 }
 
-// A response body chunk the connection's scope does not cover goes out as a
-// copy, as it did before chunks moved to the engine: one of another root's
-// Binding, and one that is part of an allocation of the request's own, are
-// both sent whole, the stream not reset (the engine refuses to take either
-// as it is). A sibling scope's chunk keeps its own charge: it is copied,
-// never rebound to the connection (h2_server_body_movable).
 @(test)
 h2_server_sends_a_body_its_scope_does_not_cover :: proc(t: ^testing.T) {
 	root, rooted := budget.create_root({bytes = 1 << 22, streams = 64, jobs = 64})
@@ -3278,7 +2934,6 @@ h2_server_sends_a_body_its_scope_does_not_cover :: proc(t: ^testing.T) {
 		for &octet, i in source.storage {
 			octet = u8('a' + i % 26)
 		}
-		// The whole allocation, or the first 16 octets of a larger one.
 		chunk := owned.Chunk {
 			data      = source.storage[:c.size],
 			storage   = source.storage[:min(c.storage, 16)],
@@ -3307,10 +2962,6 @@ h2_server_sends_a_body_its_scope_does_not_cover :: proc(t: ^testing.T) {
 	}
 }
 
-// A pass that ends its resume while a burst of input holds the output writes
-// nothing, unless a control frame waits: a PING's acknowledgement (or a
-// WINDOW_UPDATE the peer may be blocked on) goes out in the pass that queued
-// it.
 @(test)
 h2_driver_write_due_never_holds_a_control_frame :: proc(t: ^testing.T) {
 	o: H2_One
@@ -3320,7 +2971,6 @@ h2_driver_write_due_never_holds_a_control_frame :: proc(t: ^testing.T) {
 	d := &o.s._driver
 	status, _ := http2.connection_output_status(&d.engine)
 	testing.expect_value(t, status.count, 0)
-	// The feed left input over: the output is held.
 	d.fed_yield, d.ingress_len, d.held_resumes = true, 1, 0
 	defer d.ingress_len = 0
 	testing.expect(t, h2_driver_output_held(d))
@@ -3335,8 +2985,6 @@ h2_driver_write_due_never_holds_a_control_frame :: proc(t: ^testing.T) {
 	testing.expect(t, h2_driver_write_due(d, true, true), "the PING's acknowledgement")
 }
 
-// Engine work left over gets one more pass when nothing else moved, and a
-// second such pass in a row yields the task (h2_driver_more).
 @(test)
 h2_driver_more_bounds_leftover_engine_work :: proc(t: ^testing.T) {
 	d: H2_Driver
@@ -3352,18 +3000,11 @@ h2_driver_more_bounds_leftover_engine_work :: proc(t: ^testing.T) {
 	testing.expect(t, h2_driver_more(&d, false, &engine_only))
 	testing.expect(t, h2_driver_more(&d, true, &engine_only), "real progress resets the streak")
 	testing.expect(t, !engine_only)
-	// Output the Stream refuses: the work waits on writability, neither a
-	// pass nor a yield.
 	d.output_blocked = true
 	testing.expect(t, !h2_driver_more(&d, false, &engine_only))
 	testing.expect(t, !d.yield && !engine_only)
 }
 
-// A lazy driver's ingress (over a TLS Stream with records) is a record buffer
-// taken when a read may bring octets: a worker's spare, or a new one counted
-// on the records' gauge when the worker has none. Given back once its octets
-// were fed, it is zeroed: the next connection to take the spare finds none
-// of them.
 @(test)
 h2_driver_ingress_is_taken_per_read_and_given_back_zeroed :: proc(t: ^testing.T) {
 	gauge: Load_Gauge
@@ -3385,7 +3026,6 @@ h2_driver_ingress_is_taken_per_read_and_given_back_zeroed :: proc(t: ^testing.T)
 	rt._worker_number = 1
 	defer rt._worker_number = saved
 
-	// No spare yet: a new buffer, counted on the gauge.
 	testing.expect(t, h2_driver_ingress_take(&d))
 	testing.expect_value(t, len(d.ingress), H2_DEFAULT_INGRESS)
 	testing.expect_value(t, records.held, TLS_RECORD_BYTES)
@@ -3397,21 +3037,16 @@ h2_driver_ingress_is_taken_per_read_and_given_back_zeroed :: proc(t: ^testing.T)
 	h2_driver_ingress_give(&d)
 	testing.expect(t, d.ingress == nil && d.ingress_len == 0, "given back")
 	testing.expect_value(t, records.held, 0)
-	// A peek into the given slot: the pool poisoned it and keeps its link
-	// in the first octets.
 	sanitizer.address_unpoison(buffer[:len("GET /secret")])
 	for i in size_of(budget.Block_Link) ..< len("GET /secret") {
 		testing.expectf(t, buffer[i] == 0, "byte %d not zeroed", i)
 	}
 
-	// Taken again: a record of a new unit.
 	testing.expect(t, h2_driver_ingress_take(&d))
 	h2_driver_ingress_give(&d)
 	tls_record_source_end(&records)
 }
 
-// The response scratch starts small and grows, up to its bounds, until a
-// section fits; one past the bounds is refused as before.
 @(test)
 h2_driver_response_fields_grow_to_their_bounds :: proc(t: ^testing.T) {
 	d := H2_Driver {
@@ -3443,9 +3078,6 @@ h2_driver_response_fields_grow_to_their_bounds :: proc(t: ^testing.T) {
 	testing.expectf(t, len(d.fields) == d.fields_max, "grew to its bound: %d", len(d.fields))
 }
 
-// A finished stream that the reap list has no room for, and no memory to
-// grow into, ends the connection with Out_Of_Memory: dropping it would leave
-// its metadata unreaped.
 @(test)
 h2_driver_remember_ends_the_connection_when_the_reap_list_cannot_grow :: proc(t: ^testing.T) {
 	d := H2_Driver {
@@ -3462,8 +3094,6 @@ h2_driver_remember_ends_the_connection_when_the_reap_list_cannot_grow :: proc(t:
 	testing.expect_value(t, d.reap_count, 2)
 }
 
-// A status no section can carry is refused before the scratch grows, and a
-// scratch grown for a large section settles back to its initial size.
 @(test)
 h2_driver_response_fields_refuse_first_and_settle_after :: proc(t: ^testing.T) {
 	d := H2_Driver {
@@ -3495,13 +3125,6 @@ h2_driver_response_fields_refuse_first_and_settle_after :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(d.names), H2_NAMES_INITIAL)
 }
 
-// A scheduled server (h2_server_schedule) with requests open on streams 1, 3,
-// 5, ... (GET, ended), opened through its own event hook as h2_server_begin's
-// driver opens them, and a peer in memory that reads nothing until the test
-// drains it (h2_pool_drain). Each stream's handler answers with answer[i]
-// chunks of chunk octets, or never when answer[i] is negative, and records
-// why its request closed. The runtime's clock moves only when the test moves
-// it (h2_sched_advance).
 H2_Sched :: struct {
 	r:         Runtime,
 	s:         ^H2_Server,
@@ -3511,21 +3134,14 @@ H2_Sched :: struct {
 	names:     []u8,
 	answer:    [4]int,
 	chunk:     int,
-	// The handler leaves the exchange producing: the test ends it.
 	open:      [4]bool,
-	// The tunnel the test accepted on stream 1, and its last write's result:
-	// per test, since tests run on threads of their own.
 	tunnel:      H2_Tunnel,
 	wrote:       int,
 	write_error: Error,
-	// The handler abandons the request (.Done before it closed) once it
-	// answered, destroying its exchange first, as the facade does.
 	abandon:   [4]bool,
 	exchanges: [4]^Exchange_Body,
 	ended:     [4]bool,
 	reason:    [4]Error,
-	// The handler keeps its closed request (.Waiting), as the contract
-	// lets it.
 	linger:    [4]bool,
 }
 
@@ -3534,8 +3150,6 @@ h2_sched_handler :: proc(server: ^H2_Server, request: ^H2_Request, user: rawptr)
 	heap := runtime.heap_allocator()
 	i := int(request.id._handle.stream_id - 1) / 2
 
-	// The handler API wants the connection's task, which this server has
-	// none of: the request is answered as h2_respond answers it.
 	st := h2_server_request(server, request.id)
 	if request.closed {
 		f.reason[i] = h2_server_closed(st)
@@ -3552,8 +3166,6 @@ h2_sched_handler :: proc(server: ^H2_Server, request: ^H2_Request, user: rawptr)
 	}
 
 	if f.abandon[i] && f.exchanges[i] != nil {
-		// What is left of the exchange after destroy is the handler's: a
-		// mark in its notify shows whether the server wrote to it after.
 		x := f.exchanges[i]
 		exchange_destroy(x)
 		exchange_notify_set(x, h2_sched_abandoned, nil)
@@ -3584,15 +3196,10 @@ h2_sched_handler :: proc(server: ^H2_Server, request: ^H2_Request, user: rawptr)
 	return .Waiting
 }
 
-// The notify an abandoned exchange keeps: the server never calls or clears it.
 h2_sched_abandoned :: proc(user: rawptr) {
 	panic("the server notified an exchange its handler abandoned")
 }
 
-// body_chunks: the send pool's chunks, the default when zero. block: each
-// request's header block, sent without END_STREAM and with extended CONNECT
-// enabled; nil sends H2_ONE_GET, ended.
-// first_only: only stream 1 sends block; the rest send H2_ONE_GET, ended.
 h2_sched_init :: proc(
 	f: ^H2_Sched,
 	streams: int,
@@ -3717,9 +3324,6 @@ h2_sched_destroy :: proc(f: ^H2_Sched) {
 	assert(destroy(&f.r) == nil)
 }
 
-// One pass of the resume loop's request steps, without the Stream: events,
-// handlers, the output pass, handlers again, then the engine's flush, which
-// cuts the DATA frames. Nothing is written: h2_pool_drain writes.
 h2_sched_pass :: proc(f: ^H2_Sched) {
 	s := f.s
 	d := &s._driver
@@ -3732,7 +3336,6 @@ h2_sched_pass :: proc(f: ^H2_Sched) {
 	_ = http2.connection_lifecycle(&d.engine, 1 << 20)
 }
 
-// The request on stream id, nil once released.
 h2_sched_stream :: proc(f: ^H2_Sched, id: u32) -> ^H2_Server_Stream {
 	for st in h2_server_slots(f.s) {
 		if st != nil && st.handle.stream_id == id {
@@ -3742,15 +3345,10 @@ h2_sched_stream :: proc(f: ^H2_Sched, id: u32) -> ^H2_Server_Stream {
 	return nil
 }
 
-// Moves the runtime's clock d on.
 h2_sched_advance :: proc(f: ^H2_Sched, d: time.Duration) {
 	f.r.started._nsec -= i64(d)
 }
 
-// A response whose frames wait for the peer to read is not visited again
-// until a write takes them: the passes in between, however many, visit
-// nothing. The write's frames leaving the queue put it back on the ready
-// list (the engine's output watch), and that visit ends the request.
 @(test)
 h2_server_visits_a_stream_waiting_for_a_write_only_after_it :: proc(t: ^testing.T) {
 	f: H2_Sched
@@ -3760,8 +3358,6 @@ h2_server_visits_a_stream_waiting_for_a_write_only_after_it :: proc(t: ^testing.
 	s := f.s
 	st := h2_sched_stream(&f, 1)
 
-	// The handler answers and the response is queued whole; the flush cuts
-	// its DATA frame, which the next pass looks at.
 	h2_sched_pass(&f)
 	h2_sched_pass(&f)
 	testing.expect(t, st.final_sent && !st.request.closed, "the response is queued, unwritten")
@@ -3786,10 +3382,6 @@ h2_server_visits_a_stream_waiting_for_a_write_only_after_it :: proc(t: ^testing.
 	testing.expect_value(t, f.reason[0], Error(.Handle_Closed))
 }
 
-// A request whose handler never answers is off the ready list, its
-// response_timeout in the deadline heap, and no pass visits it; once the
-// deadline passes, the heap puts it back, the pass judges it, the next pass
-// judges it once more (input before timers) and resets it.
 @(test)
 h2_server_fires_the_deadline_of_a_stream_off_the_ready_list :: proc(t: ^testing.T) {
 	f: H2_Sched
@@ -3821,10 +3413,6 @@ h2_server_fires_the_deadline_of_a_stream_off_the_ready_list :: proc(t: ^testing.
 	testing.expect_value(t, f.reason[0], Error(.Deadline_Exceeded))
 }
 
-// Marking a request with an entry in the deadline heap leaves the entry where
-// it is, as h2o leaves a timer linked: the visit files it again in place, and
-// an entry that comes due while its request is on the ready list only ends,
-// the request on the list once.
 @(test)
 h2_server_ready_keeps_the_deadline_entry :: proc(t: ^testing.T) {
 	f: H2_Sched
@@ -3861,9 +3449,6 @@ h2_server_ready_keeps_the_deadline_entry :: proc(t: ^testing.T) {
 	testing.expect_value(t, s._ready_count, count)
 }
 
-// A request's stream goes to the reap list once, when the request closes:
-// its release does not search the list for it again, nor put it back once
-// the engine reaped it.
 @(test)
 h2_server_release_does_not_remember_a_closed_stream_again :: proc(t: ^testing.T) {
 	f: H2_Sched
@@ -3883,11 +3468,6 @@ h2_server_release_does_not_remember_a_closed_stream_again :: proc(t: ^testing.T)
 	testing.expect_value(t, d.reap_count, 0)
 }
 
-// A request id names its slot and its stream: once the request is released
-// and another takes the slot, the old id finds nothing (.Not_Initialized
-// from the handler API), so a stale id never acts on the later request. An
-// id whose slot lies outside the requests, or that names no stream, finds
-// nothing either.
 @(test)
 h2_server_request_refuses_a_stale_id :: proc(t: ^testing.T) {
 	_, error, flag := run_on_task(t, proc(p: ^Wait_Probe) {
@@ -3929,9 +3509,6 @@ h2_server_request_refuses_a_stale_id :: proc(t: ^testing.T) {
 	testing.expect(t, flag, "only the request the id names is found")
 }
 
-// A stream the reap list cannot take when its request closes (the list at
-// reap_max) is not taken as remembered: the request's release tries again,
-// so the stream is still reaped.
 @(test)
 h2_server_release_remembers_a_stream_the_full_list_dropped :: proc(t: ^testing.T) {
 	f: H2_Sched
@@ -3955,11 +3532,6 @@ h2_server_release_remembers_a_stream_the_full_list_dropped :: proc(t: ^testing.T
 	testing.expect_value(t, d.reap[0], handle)
 }
 
-// A handler may keep a request the client reset (.Waiting). Its stream is
-// reaped meanwhile, and the engine gives its slot to the next stream; the
-// request is still found by its id, which names its slot in the server, and
-// it fails with .Peer_Reset, not .Not_Initialized. Looked up by the engine
-// slot, the next stream took its place (3300744c).
 @(test)
 h2_server_keeps_a_lingering_request_when_its_engine_slot_is_reused :: proc(t: ^testing.T) {
 	f: H2_Sched
@@ -3977,7 +3549,6 @@ h2_server_keeps_a_lingering_request_when_its_engine_slot_is_reused :: proc(t: ^t
 	heap := runtime.heap_allocator()
 	wire := make([dynamic]u8, heap)
 	defer delete(wire)
-	// RST_STREAM(1, CANCEL).
 	h2_pool_frame(&wire, 3, 0, 1, []u8{0, 0, 0, 8})
 	fed := http2.connection_feed(&d.engine, wire[:], 1 << 20)
 	assert(fed.error == nil && fed.consumed == len(wire))
@@ -4007,15 +3578,8 @@ h2_server_keeps_a_lingering_request_when_its_engine_slot_is_reused :: proc(t: ^t
 	testing.expect(t, h2_server_request(s, id) == a, "and after another pass")
 }
 
-// An extended CONNECT whose handler accepts the tunnel only after an output
-// pass measured its body's rate (body_min_rate) leaves no rate tick, rate
-// account or deadline heap entry behind:
-// a tunnel has no deadline of its own, so the connection has nothing of it
-// to wake for, now or once that tick would have passed.
 @(test)
 h2_server_tunnel_accept_drops_the_body_rate_tick :: proc(t: ^testing.T) {
-	// :method CONNECT, :scheme https, :path /, :authority a, :protocol
-	// websocket; END_HEADERS alone.
 	block := [?]u8{
 		0x02, 7, 'C', 'O', 'N', 'N', 'E', 'C', 'T', 0x87, 0x84, 0x41, 0x01, 'a',
 		0x00, 9, ':', 'p', 'r', 'o', 't', 'o', 'c', 'o', 'l',
@@ -4034,7 +3598,6 @@ h2_server_tunnel_accept_drops_the_body_rate_tick :: proc(t: ^testing.T) {
 	h2_sched_pass(&f)
 	testing.expect(t, st.rate_check != {}, "the open body's rate is measured")
 
-	// The handler API checks the connection's task.
 	task: Task
 	s._driver.task = &task
 	previous := rt._current_task
@@ -4045,13 +3608,10 @@ h2_server_tunnel_accept_drops_the_body_rate_tick :: proc(t: ^testing.T) {
 	s._driver.task = nil
 	testing.expect_value(t, accepted, nil)
 	testing.expect_value(t, st.rate_check, Deadline{})
-	// The tunnel may write a frame, unless streams wait for a send pool
-	// chunk, which its frame would take ahead of them.
 	testing.expect_value(t, h2_tunnel_room(tunnel._state), s._driver.limits.frame_payload_bytes)
 	s._pool_count = 1
 	testing.expect_value(t, h2_tunnel_room(tunnel._state), 0)
 	s._pool_count = 0
-	// No account is ticked for it, and the heap holds nothing of it.
 	testing.expect(t, !st.rate_begun, "the tunnel's body rate account is still begun")
 	testing.expect_value(t, s._rated, 0)
 	testing.expect_value(t, st.due_at, 0)
@@ -4063,12 +3623,6 @@ h2_server_tunnel_accept_drops_the_body_rate_tick :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2_server_next_deadline(s), Deadline{})
 }
 
-// A send pool of one chunk, stream 1 answering with two chunks and stream 3
-// with one, their heads written. Stream 1's first DATA takes the pool's chunk
-// and stream 3 is refused: stream 3 waits at the head of the pool waiters,
-// off the ready list, and stream 1, whose second chunk comes after it, waits
-// behind it, so the chunk the peer's read gives back goes to stream 3's
-// first DATA frame, not to stream 1's second.
 @(test)
 h2_server_keeps_a_refused_stream_at_the_head :: proc(t: ^testing.T) {
 	CHUNK :: 16384
@@ -4107,7 +3661,6 @@ h2_server_keeps_a_refused_stream_at_the_head :: proc(t: ^testing.T) {
 	)
 }
 
-// Calls proc with the server's task current, as the handler API wants.
 h2_sched_on_task :: proc(f: ^H2_Sched, call: proc(f: ^H2_Sched)) {
 	task: Task
 	f.s._driver.task = &task
@@ -4118,14 +3671,8 @@ h2_sched_on_task :: proc(f: ^H2_Sched, call: proc(f: ^H2_Sched)) {
 	f.s._driver.task = nil
 }
 
-// A POST whose body never comes, the server's body rate rule off: the rule
-// turned on for it by a call outside its own handler (another stream's, say)
-// puts it on the ready list, and its client, which sends nothing, is cut
-// once the grace has passed. Left off the list, the rule would never be
-// ticked.
 @(test)
 h2_server_body_min_rate_from_outside_its_handler_measures_the_body :: proc(t: ^testing.T) {
-	// :method POST, :scheme https, :path /, :authority a; END_HEADERS alone.
 	block := [6]u8{0x83, 0x87, 0x84, 0x41, 0x01, 'a'}
 	f: H2_Sched
 	f.answer[0] = -1
@@ -4154,12 +3701,6 @@ h2_server_body_min_rate_from_outside_its_handler_measures_the_body :: proc(t: ^t
 	testing.expect_value(t, f.reason[0], Error(.Deadline_Exceeded))
 }
 
-// A send pool of one chunk: stream 1 holds it and stream 3 is refused.
-// Streams 5 and 7, whose handlers never answer, join the ready list on an
-// event (a mark) and are visited behind the refusal with nothing to send.
-// The refusal keeps on the list only the streams it held back from a step:
-// 5 and 7 leave it, so the passes that wait for the pool's chunk visit the
-// two that wait for it, not every stream that ever came behind it.
 @(test)
 h2_server_refusal_keeps_only_held_back_streams :: proc(t: ^testing.T) {
 	CHUNK :: 16384
@@ -4201,12 +3742,6 @@ h2_server_refusal_keeps_only_held_back_streams :: proc(t: ^testing.T) {
 	)
 }
 
-// A response whose handler left its exchange producing and went quiet is
-// off the ready list once its first chunk went out. A chunk and the end fed
-// to that exchange from outside its handler (another stream's handler, a
-// tunnel step) put the request back on the list at once, through the
-// exchange's notify, with no scan of the requests, and the next pass sends
-// them.
 @(test)
 h2_server_exchange_fed_from_outside_its_handler_readies_the_request :: proc(t: ^testing.T) {
 	f: H2_Sched
@@ -4237,11 +3772,6 @@ h2_server_exchange_fed_from_outside_its_handler_readies_the_request :: proc(t: ^
 	testing.expect(t, st.sent == 5 && st.final_sent, "the fed chunk and the end were not sent")
 }
 
-// A handler that abandons its request (returns .Done before it closed) once
-// it answered may destroy and free its exchange first, as the facade does
-// for response_bytes. The server then forgets the exchange without touching
-// it: the request is reset and released, and the memory the exchange was in
-// is never written. Writing to it would be a use after free.
 @(test)
 h2_server_forgets_an_abandoned_exchange_untouched :: proc(t: ^testing.T) {
 	f: H2_Sched
@@ -4257,8 +3787,6 @@ h2_server_forgets_an_abandoned_exchange_untouched :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, f.ended[0], "the handler did not abandon the request")
 	testing.expect(t, h2_sched_stream(&f, 1) == nil, "the abandoned request was not released")
-	// The handler keeps the destroyed exchange's memory (h2_sched_destroy
-	// frees it), so what the server did to it shows.
 	x := f.exchanges[0]
 	testing.expect(
 		t,
@@ -4267,12 +3795,6 @@ h2_server_forgets_an_abandoned_exchange_untouched :: proc(t: ^testing.T) {
 	)
 }
 
-// A send pool of one chunk and four streams with a chunk each to send (stream
-// 1 two): stream 1 takes the chunk and the other three wait for it. While the
-// peer reads nothing, the passes visit no stream: a stream waiting for a pool
-// chunk costs nothing until one is free. Each read frees the one chunk, which
-// goes to the stream that waited longest: streams 3, 5 and 7 get their first
-// DATA frame in the order they were refused, all before stream 1's second.
 @(test)
 h2_server_pool_waiters_cost_nothing_and_go_in_order :: proc(t: ^testing.T) {
 	CHUNK :: 16384
@@ -4330,8 +3852,6 @@ h2_server_pool_waiters_cost_nothing_and_go_in_order :: proc(t: ^testing.T) {
 	)
 }
 
-// Writes everything the engine has queued but its last octet: the frame at
-// the tail of the queue stays queued, the frames before it leave.
 h2_test_write_all_but_one :: proc(c: ^http2.Connection) {
 	parts: [64][]u8
 	token, count := http2.connection_output_gather(c, parts[:])
@@ -4343,17 +3863,6 @@ h2_test_write_all_but_one :: proc(c: ^http2.Connection) {
 	assert(http2.connection_output_advance(c, token, lent - 1) == nil)
 }
 
-// A send pool of three chunks and two streams. Stream 1 answers with one
-// chunk and keeps its response open; the chunk's DATA frame holds a chunk of
-// the pool. Stream 3 is answered after it, and its head queued behind that
-// frame. With a chunk held and two streams active, the pool's lookahead (a
-// chunk for every active stream and one more) holds stream 3's first chunk
-// back, though the pool has two chunks free. A write then takes everything
-// but stream 3's head: stream 1's chunk comes back, which lifts the
-// lookahead while stream 3's own frame is still queued. Held back by the
-// lookahead alone, stream 3 is no pool waiter: it waits for its queued
-// head's write, which the engine's watch reports, and its body then goes out
-// whole. The stranding check after each pass holds throughout.
 @(test)
 h2_server_lookahead_lifted_by_another_stream_strands_nothing :: proc(t: ^testing.T) {
 	CHUNK :: 16384
@@ -4409,9 +3918,6 @@ h2_server_lookahead_lifted_by_another_stream_strands_nothing :: proc(t: ^testing
 	)
 }
 
-// Pool waiters keep the order they first waited in: a waiter woken for a
-// free chunk and refused again goes back ahead of every later waiter, and
-// several woken ones refused again go back in their own order, not reversed.
 @(test)
 h2_server_pool_waiters_keep_their_order_when_refused_again :: proc(t: ^testing.T) {
 	s := new(H2_Server)
@@ -4434,8 +3940,6 @@ h2_server_pool_waiters_keep_their_order_when_refused_again :: proc(t: ^testing.T
 	}
 	testing.expect_value(t, order(s, records[:]), [4]int{0, 1, 2, 3})
 
-	// The first three are woken; the pool refuses them again, in the order
-	// they are visited.
 	for i in 0 ..< 3 {
 		st := &records[i]
 		h2_server_pool_leave(s, st)
@@ -4453,14 +3957,6 @@ h2_server_pool_waiters_keep_their_order_when_refused_again :: proc(t: ^testing.T
 	testing.expect_value(t, s._pool_count, 0)
 }
 
-// A send pool of two chunks and three streams, their heads written. Streams
-// 1 and 3 each take a chunk for the first of their two, which fills the pool;
-// their DATA frames queued, both are then held back by the pool's lookahead
-// alone (a chunk for every active stream and one more). Stream 5's handler
-// then gives its open response a chunk, which waits for the pool. A write
-// that takes stream 1's frame alone frees one chunk: it goes to stream 5, the
-// one waiter that can use it. Held back by the lookahead, streams 1 and 3 are
-// no pool waiters and take no wake ahead of it.
 @(test)
 h2_server_lookahead_held_stream_takes_no_wake_from_a_chunk_waiter :: proc(t: ^testing.T) {
 	CHUNK :: 16384
@@ -4497,7 +3993,6 @@ h2_server_lookahead_held_stream_takes_no_wake_from_a_chunk_waiter :: proc(t: ^te
 	h2_sched_pass(&f)
 	testing.expect(t, third.sent == 0 && third.pool_wait, "stream 5 waits for a chunk")
 
-	// Stream 1's DATA frame alone, the first queued: one chunk comes back.
 	h2_pool_drain(&s._driver.engine, &f.peer, http2.FRAME_HEADER_SIZE + CHUNK)
 	h2_sched_pass(&f)
 	testing.expectf(
@@ -4508,19 +4003,9 @@ h2_server_lookahead_held_stream_takes_no_wake_from_a_chunk_waiter :: proc(t: ^te
 	)
 }
 
-// A send pool of one chunk, a tunnel on stream 1 and requests on streams 3,
-// 5 and 7. Stream 3 takes the chunk and wants two more, so it comes back as a
-// waiter after each; streams 5 and 7 wait for it; then the tunnel's write is
-// refused, and the tunnel waits behind them, ahead of stream 3's next turn.
-// Requests and tunnels share one queue: as the peer reads, the chunks go to
-// streams 5 and 7, then to the tunnel, then to stream 3, in the order they
-// first waited. Response demand that keeps the queue full does not starve
-// the tunnel.
 @(test)
 h2_server_tunnel_takes_its_turn_among_pool_waiters :: proc(t: ^testing.T) {
 	CHUNK :: 16384
-	// :method CONNECT, :scheme https, :path /, :authority a, :protocol
-	// websocket; END_HEADERS alone.
 	block := [?]u8{
 		0x02, 7, 'C', 'O', 'N', 'N', 'E', 'C', 'T', 0x87, 0x84, 0x41, 0x01, 'a',
 		0x00, 9, ':', 'p', 'r', 'o', 't', 'o', 'c', 'o', 'l',
@@ -4540,7 +4025,6 @@ h2_server_tunnel_takes_its_turn_among_pool_waiters :: proc(t: ^testing.T) {
 		h2_sched_stream(&f, 7),
 	}
 
-	// The tunnel accepted and every head written; stream 3 holds the chunk.
 	h2_sched_on_task(&f, proc(f: ^H2_Sched) {
 		st := h2_sched_stream(f, 1)
 		assert(h2_tunnel_accept(f.s, st.request.id, 200, nil, &f.tunnel) == nil)
@@ -4551,7 +4035,6 @@ h2_server_tunnel_takes_its_turn_among_pool_waiters :: proc(t: ^testing.T) {
 	h2_sched_pass(&f)
 	testing.expect(t, streams[1].sent == CHUNK, "stream 3 took the pool's chunk")
 
-	// Streams 5 and 7 get a chunk to send, and wait; then the tunnel writes.
 	heap := runtime.heap_allocator()
 	body := make([]u8, CHUNK, heap)
 	defer delete(body, heap)
@@ -4570,7 +4053,6 @@ h2_server_tunnel_takes_its_turn_among_pool_waiters :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.write_error, Error(.Pending))
 	testing.expect(t, streams[0].pool_wait, "the refused tunnel waits its turn")
 
-	// The peer reads one frame at a time; record who takes each chunk.
 	order: [dynamic]u32
 	defer delete(order)
 	tunneled := false
@@ -4605,18 +4087,12 @@ h2_server_tunnel_takes_its_turn_among_pool_waiters :: proc(t: ^testing.T) {
 	testing.expectf(t, same, "the chunks went to streams %v", order[:])
 }
 
-// :method CONNECT, :scheme https, :path /, :authority a, :protocol
-// websocket; END_HEADERS alone.
 H2_CONNECT_WEBSOCKET :: [?]u8{
 	0x02, 7, 'C', 'O', 'N', 'N', 'E', 'C', 'T', 0x87, 0x84, 0x41, 0x01, 'a',
 	0x00, 9, ':', 'p', 'r', 'o', 't', 'o', 'c', 'o', 'l',
 	9, 'w', 'e', 'b', 's', 'o', 'c', 'k', 'e', 't',
 }
 
-// A tunnel on stream 1 and requests on the streams after it, every head
-// written; the handlers of streams 3, 5 and 7 answer with an open response
-// and send what the test submits. The send pool holds body_chunks; the
-// tunnel is f.tunnel.
 h2_tunnel_sched_init :: proc(f: ^H2_Sched, streams, body_chunks: int) {
 	block := H2_CONNECT_WEBSOCKET
 	f.answer = {-1, 0, 0, 0}
@@ -4633,7 +4109,6 @@ h2_tunnel_sched_init :: proc(f: ^H2_Sched, streams, body_chunks: int) {
 	h2_sched_pass(f)
 }
 
-// Submits one chunk of f.chunk octets to stream index i's open response.
 h2_sched_submit :: proc(f: ^H2_Sched, i: int) {
 	heap := runtime.heap_allocator()
 	body := make([]u8, f.chunk, heap)
@@ -4643,7 +4118,6 @@ h2_sched_submit :: proc(f: ^H2_Sched, i: int) {
 	assert(exchange_submit(f.exchanges[i], &chunk) == .Accepted)
 }
 
-// One write of four octets to the test's tunnel on the server's task.
 h2_tunnel_try :: proc(f: ^H2_Sched) -> (int, Error) {
 	h2_sched_on_task(f, proc(f: ^H2_Sched) {
 		data := [4]u8{'t', 'u', 'n', 'l'}
@@ -4652,10 +4126,6 @@ h2_tunnel_try :: proc(f: ^H2_Sched) -> (int, Error) {
 	return f.wrote, f.write_error
 }
 
-// A tunnel woken for a free chunk that writes nothing in its turn lets the
-// turn go at the next pass: the woken count falls back to zero and the
-// chunk goes to the next waiter. Kept, the turn would hold the barrier up and
-// every later write on the connection would wait for a chunk no one takes.
 @(test)
 h2_server_a_woken_tunnel_that_writes_nothing_lets_its_turn_go :: proc(t: ^testing.T) {
 	f: H2_Sched
@@ -4673,7 +4143,6 @@ h2_server_a_woken_tunnel_that_writes_nothing_lets_its_turn_go :: proc(t: ^testin
 	h2_sched_pass(&f)
 	testing.expect(t, tunnel_stream.pool_wait && waiter.pool_wait, "the tunnel, then stream 5, wait")
 
-	// The chunk comes back: the tunnel's turn, which it does not use.
 	h2_pool_drain(&s._driver.engine, &f.peer, 1 << 30)
 	h2_sched_pass(&f)
 	testing.expect(t, tunnel_stream.pool_woken && waiter.sent == 0, "the tunnel's turn came first")
@@ -4682,13 +4151,6 @@ h2_server_a_woken_tunnel_that_writes_nothing_lets_its_turn_go :: proc(t: ^testin
 	testing.expectf(t, waiter.sent == 16384, "stream 5 did not get the chunk (sent %d)", waiter.sent)
 }
 
-// A chunk an end-of-pass wake promised to a waiter is not the tunnel's.
-// Streams 5 and 7 wait for the pool's one chunk, which stream 3 holds;
-// stream 5's handler then cancels its response. When the chunk comes back,
-// the pass wakes stream 5, whose visit resets it without taking the chunk,
-// and the wake at the pass's end wakes stream 7: no waiter is left, one is
-// woken. A tunnel's write after that pass's output, as its tunnel step
-// writes, waits for its turn, and stream 7 sends.
 @(test)
 h2_server_a_tunnel_takes_no_chunk_promised_to_a_woken_waiter :: proc(t: ^testing.T) {
 	f: H2_Sched
@@ -4716,14 +4178,6 @@ h2_server_a_tunnel_takes_no_chunk_promised_to_a_woken_waiter :: proc(t: ^testing
 	testing.expectf(t, waiter.sent == 16384, "stream 7 did not get the chunk (sent %d)", waiter.sent)
 }
 
-// A server with requests open on streams 1, 3 and 5 behind a send pool of
-// chunks chunks (body_chunks, two unless the test says), fed through a peer
-// in memory (H2_Pool_Peer) that the test drains. Each request was answered
-// with a body of bodies[i] octets (one chunk unless the test says) and its
-// end, and its head is sent. The client's SETTINGS_INITIAL_WINDOW_SIZE is
-// initial_window, its connection window is wide, and the streams open marks
-// get a WINDOW_UPDATE of 1 MiB right after their HEADERS. response_idle_timeout
-// is a minute, and the clock moves only when the test moves it.
 H2_Credit :: struct {
 	r:         Runtime,
 	s:         ^H2_Server,
@@ -4872,8 +4326,6 @@ h2_credit_destroy :: proc(q: ^H2_Credit) {
 	assert(destroy(&q.r) == nil)
 }
 
-// The client sends one frame: the engine reads it, and the server's event
-// branch takes what it raises, as the driver's pump hands it over.
 h2_credit_send :: proc(q: ^H2_Credit, kind, flags: u8, stream: u32, payload: []u8) {
 	s := q.s
 	h2_pool_frame(&q.wire, kind, flags, stream, payload)
@@ -4898,7 +4350,6 @@ h2_credit_send :: proc(q: ^H2_Credit, kind, flags: u8, stream: u32, payload: []u
 	assert(false, "the frame was not read")
 }
 
-// Output passes, each followed by a write of all the engine queued.
 h2_credit_passes :: proc(q: ^H2_Credit, passes: int) {
 	for _ in 0 ..< passes {
 		h2_server_outputs(q.s)
@@ -4906,7 +4357,6 @@ h2_credit_passes :: proc(q: ^H2_Credit, passes: int) {
 	}
 }
 
-// The DATA octets, and whether an END_STREAM, the client received on stream.
 h2_credit_received :: proc(q: ^H2_Credit, stream: u32) -> (octets: int, ended: bool) {
 	frames := h2_wire_frames(q.peer.out[:], context.temp_allocator)
 	for frame in frames {
@@ -4918,13 +4368,6 @@ h2_credit_received :: proc(q: ^H2_Credit, stream: u32) -> (octets: int, ended: b
 	return
 }
 
-// Plan 150: a stream whose send window is zero took a send pool chunk the
-// engine then held until credit came, so a client that set
-// SETTINGS_INITIAL_WINDOW_SIZE to 0 on body_chunks streams pinned the whole
-// pool until response_idle_timeout, and a stream the client did grant a
-// window waited for a chunk all that time. Streams 1 and 3 have no window,
-// stream 5 a wide one: stream 5's response goes out at once, with the clock
-// standing still, and streams 1 and 3 hold no chunk.
 @(test)
 h2_server_serves_a_stream_beside_streams_without_window :: proc(t: ^testing.T) {
 	q: H2_Credit
@@ -4943,10 +4386,6 @@ h2_server_serves_a_stream_beside_streams_without_window :: proc(t: ^testing.T) {
 	}
 }
 
-// A stream that waits for its own window costs no visit while it waits, and
-// the client's WINDOW_UPDATE for it brings it back through the engine's
-// watch: its response goes out on the next pass, and the stream still
-// without credit keeps waiting.
 @(test)
 h2_server_wakes_a_stream_when_credit_arrives :: proc(t: ^testing.T) {
 	q: H2_Credit
@@ -4972,11 +4411,6 @@ h2_server_wakes_a_stream_when_credit_arrives :: proc(t: ^testing.T) {
 	testing.expect_value(t, q.streams[1].sent, i64(0))
 }
 
-// With the connection's window spent (the engine's count set to zero here,
-// as responses that used it up would leave it), every stream waits for the
-// connection's credit on the server's list, at no visit per pass, and takes
-// no chunk. The client's WINDOW_UPDATE for the connection wakes them all, in
-// the order they began to wait, and each response goes out.
 @(test)
 h2_server_waits_for_the_connections_window :: proc(t: ^testing.T) {
 	q: H2_Credit
@@ -4999,8 +4433,6 @@ h2_server_waits_for_the_connections_window :: proc(t: ^testing.T) {
 	h2_credit_passes(&q, 4)
 	testing.expect_value(t, s._visits, visits)
 
-	// A stream's own credit does not open the connection's window: the
-	// stream it woke waits for the connection's again.
 	h2_credit_send(&q, 8, 0, 3, []u8{0, 0, 0, 1})
 	h2_credit_passes(&q, 2)
 	testing.expect_value(t, s._credit_count, 3)
@@ -5015,10 +4447,6 @@ h2_server_waits_for_the_connections_window :: proc(t: ^testing.T) {
 	}
 }
 
-// A client that resets a stream waiting for credit, for its own window or the
-// connection's, ends it there: it leaves the waiters, and the output pass's
-// checks (h2_server_ready_check) find no waiter left behind. The stream still
-// waiting goes on once it has credit.
 @(test)
 h2_server_resets_a_stream_waiting_for_credit :: proc(t: ^testing.T) {
 	q: H2_Credit
@@ -5052,9 +4480,6 @@ h2_server_resets_a_stream_waiting_for_credit :: proc(t: ^testing.T) {
 	testing.expectf(t, octets == H2_CREDIT_CHUNK && ended, "stream 3 received %v octets, end %v", octets, ended)
 }
 
-// SETTINGS raising SETTINGS_INITIAL_WINDOW_SIZE gives every open stream the
-// difference (RFC 9113 section 6.9.2): the streams that waited for their
-// window at zero are woken by it and send their responses.
 @(test)
 h2_server_wakes_streams_when_settings_raise_the_window :: proc(t: ^testing.T) {
 	q: H2_Credit
@@ -5074,10 +4499,6 @@ h2_server_wakes_streams_when_settings_raise_the_window :: proc(t: ^testing.T) {
 	}
 }
 
-// A request that waited for a send pool chunk and then found its window
-// closed (SETTINGS lowered it) leaves the pool waiters, giving its claim to
-// the next, but keeps its ticket: once its credit comes it waits for a chunk
-// where it waited before, ahead of a stream that began to wait after it.
 @(test)
 h2_server_keeps_a_pool_waiters_turn_across_a_credit_wait :: proc(t: ^testing.T) {
 	q: H2_Credit
@@ -5086,14 +4507,11 @@ h2_server_keeps_a_pool_waiters_turn_across_a_credit_wait :: proc(t: ^testing.T) 
 	s := q.s
 	first, later := q.streams[1], q.streams[2]
 
-	// Stream 1's chunk and stream 3's fill the pool, framed as the pass's
-	// flush frames them, and the peer reads none; stream 5 waits for a chunk.
 	h2_server_outputs(s)
 	assert(http2.connection_flush(&s._driver.engine, 1 << 20).error == nil)
 	testing.expect(t, q.streams[0].sent > 0 && first.sent > 0, "streams 1 and 3 took no chunk")
 	testing.expect(t, later.pool_wait, "stream 5 does not wait for a chunk")
 
-	// Stream 5's window closes while it waits; a visit finds it so.
 	h2_credit_send(&q, 4, 0, 0, []u8{0, 4, 0, 0, 0, 0})
 	h2_server_ready(later)
 	h2_server_outputs(s)
@@ -5101,8 +4519,6 @@ h2_server_keeps_a_pool_waiters_turn_across_a_credit_wait :: proc(t: ^testing.T) 
 	testing.expect(t, !later.pool_wait && later.pool_kept, "stream 5 did not keep its turn")
 	ticket := later.pool_ticket
 
-	// Its credit comes while the pool is still full: it waits for a chunk
-	// again, with the ticket it had.
 	h2_credit_send(&q, 8, 0, 5, []u8{0, 0x10, 0, 0})
 	h2_server_outputs(s)
 	testing.expect(t, later.pool_wait && !later.pool_kept, "stream 5 does not wait for a chunk again")
@@ -5112,11 +4528,6 @@ h2_server_keeps_a_pool_waiters_turn_across_a_credit_wait :: proc(t: ^testing.T) 
 	testing.expectf(t, octets == H2_CREDIT_CHUNK && ended, "stream 5 received %v octets, end %v", octets, ended)
 }
 
-// A tunnel whose stream has no send window has no room to write, and its
-// write does not wait among the send pool's waiters: the chunk would only be
-// held until credit came. Credit short of the engine's smallest DATA frame
-// gives it no room either (the dribble rule, h2_tunnel_window_least); a
-// window that holds the frame does.
 @(test)
 h2_tunnel_has_no_room_without_a_window :: proc(t: ^testing.T) {
 	q: H2_Credit
@@ -5142,12 +4553,6 @@ h2_tunnel_has_no_room_without_a_window :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2_tunnel_room(&state, true), d.limits.frame_payload_bytes)
 }
 
-// CVE-2019-9511 (data dribble): a client that grants credit an octet at a
-// time must not get a DATA frame per octet. A tunnel's write goes only when
-// it fits whole in the window or the window holds the engine's smallest DATA
-// frame (data_frame_min_bytes, 1 KiB), as a response's does: a 4 KiB write
-// waits through a window of 1 and of 1023 octets and goes once the window
-// holds 1024, and a 10-octet write goes whole in a window of 100.
 @(test)
 h2_tunnel_waits_out_a_dribbled_window :: proc(t: ^testing.T) {
 	q: H2_Credit
@@ -5166,7 +4571,6 @@ h2_tunnel_waits_out_a_dribbled_window :: proc(t: ^testing.T) {
 	h2_credit_send(&q, 8, 0, 1, []u8{0, 0, 0, 1})
 	testing.expect_value(t, h2_tunnel_room(&state, true), 1024)
 
-	// A small write goes once it fits whole, as a response's last frame does.
 	other := H2_Tunnel_State {
 		driver     = d,
 		handle     = q.streams[1].handle,
@@ -5177,11 +4581,6 @@ h2_tunnel_waits_out_a_dribbled_window :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2_tunnel_room(&other, true), 100)
 }
 
-// A tunnel waiting for a send pool chunk whose window then closes keeps its
-// turn: the wake it would get goes to the next waiter, and once the credit
-// comes its readiness puts it back among the waiters by its ticket, ahead
-// of a response that began to wait after it, while response demand keeps
-// the waiters' barrier up all along.
 @(test)
 h2_tunnel_keeps_its_pool_turn_across_a_credit_wait :: proc(t: ^testing.T) {
 	q: H2_Credit
@@ -5199,9 +4598,6 @@ h2_tunnel_keeps_its_pool_turn_across_a_credit_wait :: proc(t: ^testing.T) {
 	}
 	tunneled.tunnel = &state
 
-	// Stream 3's first frame takes the pool's one chunk; the tunnel's write
-	// waits for it, then stream 5's response, given to it only now, behind
-	// the tunnel.
 	second.exchange = nil
 	h2_server_outputs(s)
 	assert(http2.connection_flush(&d.engine, 1 << 20).error == nil)
@@ -5215,8 +4611,6 @@ h2_tunnel_keeps_its_pool_turn_across_a_credit_wait :: proc(t: ^testing.T) {
 	h2_server_outputs(s)
 	testing.expect(t, second.pool_wait && second.pool_ticket > ticket, "stream 5 does not wait behind the tunnel")
 
-	// The tunnel's window closes; stream 3's frame is written. The wake
-	// skips the tunnel, which keeps its ticket, and stream 5 takes the chunk.
 	h2_credit_send(&q, 4, 0, 0, []u8{0, 4, 0, 0, 0, 0})
 	h2_pool_drain(&d.engine, &q.peer, 1 << 30)
 	h2_server_outputs(s)
@@ -5226,8 +4620,6 @@ h2_tunnel_keeps_its_pool_turn_across_a_credit_wait :: proc(t: ^testing.T) {
 	testing.expect(t, first.pool_wait, "stream 3's second chunk does not wait")
 	testing.expect_value(t, h2_tunnel_room(&state), 0)
 
-	// The credit: readiness puts the tunnel back by its ticket, ahead of
-	// stream 3, and the next free chunk is the tunnel's.
 	h2_credit_send(&q, 8, 0, 1, []u8{0, 0x10, 0, 0})
 	testing.expect_value(t, h2_tunnel_room(&state), 0)
 	testing.expect(t, tunneled.pool_wait && s._pool_head == tunneled, "the tunnel does not lead the waiters")
@@ -5240,10 +4632,6 @@ h2_tunnel_keeps_its_pool_turn_across_a_credit_wait :: proc(t: ^testing.T) {
 	tunneled.tunnel = nil
 }
 
-// A window short of the engine's smallest DATA frame (1 octet here) pins the
-// pool as a zero window does: the engine holds a chunk past it
-// (output_window_short). Streams 1 and 3 take none, and stream 5's response
-// goes out at once.
 @(test)
 h2_server_takes_no_chunk_for_a_window_short_of_a_frame :: proc(t: ^testing.T) {
 	q: H2_Credit
@@ -5261,9 +4649,6 @@ h2_server_takes_no_chunk_for_a_window_short_of_a_frame :: proc(t: ^testing.T) {
 	}
 }
 
-// A chunk is no larger than the window lets out: with 2000 octets of window,
-// each stream sends 2000 octets of its body, holds no chunk for the rest, and
-// waits for credit, which sends the rest.
 @(test)
 h2_server_bounds_a_chunk_by_the_window :: proc(t: ^testing.T) {
 	q: H2_Credit
@@ -5286,10 +4671,6 @@ h2_server_bounds_a_chunk_by_the_window :: proc(t: ^testing.T) {
 	testing.expectf(t, octets == H2_CREDIT_CHUNK && ended, "stream 1 received %v octets, end %v", octets, ended)
 }
 
-// The ingress's wait for records goes on while its take misses the unit it
-// was told is at hand (the turn moved to an older waiter): each round waits
-// again, until it is queued or refused, and gives up only after
-// H2_INGRESS_WAIT_ROUNDS rounds that each found the unit and missed it.
 @(test)
 h2_ingress_wait_rounds_wait_again_until_queued :: proc(t: ^testing.T) {
 	Fake :: struct {

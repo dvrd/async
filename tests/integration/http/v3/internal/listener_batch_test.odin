@@ -34,15 +34,6 @@ batch_test_ready :: proc(socket: net.UDP_Socket) {
 	assert(posix.poll(&descriptor, 1, 1000) == 1 && .IN in descriptor.revents)
 }
 
-// Sends count copies of datagram from sender to socket and returns once every
-// one is queued on socket. Readability promises one datagram, and loopback
-// may deliver the rest late on a loaded machine; a receive turn that finds the
-// socket empty ends, so a datagram still in flight splits the turn. Each copy
-// is sent once the one before it is queued: what a datagram adds to the
-// buffer's count (batch_test_queued_units) is not a fixed unit. On macOS the
-// first on an empty socket adds 33 bytes and each after it 49 (its address
-// and control data are counted too), so a wait for count times the first's
-// share returned with 27 of 40 queued.
 batch_test_queue_settled :: proc(sender, socket: net.UDP_Socket, port: int, datagram: []u8, count: int) {
 	until := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT)
 
@@ -58,8 +49,6 @@ batch_test_queue_settled :: proc(sender, socket: net.UDP_Socket, port: int, data
 	}
 }
 
-// The datagrams a listener has yet to handle: those on its socket and those
-// it read ahead (quic.Receive_Batch).
 batch_test_unhandled :: proc(socket: net.UDP_Socket, held: ^quic.Receive_Batch) -> int {
 	return batch_test_remaining(socket) + held.count - held.next
 }
@@ -105,8 +94,6 @@ h3_server_receive_batch_stops_at_32_datagrams :: proc(t: ^testing.T) {
 	batch_test_queue(sender, port, 40)
 	batch_test_ready(listener.socket)
 	assert(listener_step(listener))
-	// A nonblocking empty/interrupted receive may yield before all32 slots.
-	// The contract is at most32 consumed, even if loopback delivery is delayed.
 	remaining := batch_test_remaining(listener.socket)
 	testing.expect(t, remaining >= 8 && remaining <= 40)
 
@@ -150,8 +137,6 @@ h3_server_receive_batch_answers_queued_version_negotiation :: proc(t: ^testing.T
 	}
 
 	batch_test_ready(listener.socket)
-	// Readability promises one datagram, not that the entire burst arrived.
-	// Keep stepping the same bounded owner until all eight replies arrive.
 	until := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT)
 	replies := 0
 
@@ -218,7 +203,6 @@ batch_test_due_peer :: proc(t: ^testing.T, queued: int) {
 	}
 
 	assert(listener_step(listener))
-	// Timer retirement must run before a second datagram, even while input is queued.
 	testing.expect_value(t, probe.calls, 1)
 	testing.expect_value(t, probe.queued, max(0, queued - 1))
 	testing.expect(t, listener.peers[0] == nil)
@@ -304,8 +288,6 @@ batch_test_fail_setup :: proc(
 			probe.attempts += 1
 		}
 
-		// The QPACK references follow successful TLS and QUIC owner
-		// initialization.
 		if size == 64 * size_of(Section_Ref) {
 			probe.failures += 1
 			return nil, .Out_Of_Memory
@@ -399,8 +381,6 @@ batch_test_fail_live :: proc(
 	return probe.backing.procedure(probe.backing.data, mode, size, alignment, old_memory, old_size, location)
 }
 
-// The connection's own allocation failing refuses that peer and nothing else:
-// the listener keeps running and its table stays empty.
 @(test)
 h3_server_survives_a_failed_connection_allocation :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
@@ -441,7 +421,6 @@ h3_server_survives_a_failed_connection_allocation :: proc(t: ^testing.T) {
 		testing.expect(t, remaining == nil)
 	}
 
-	// With memory available again the same Initial is admitted.
 	listener.allocator = backing
 	sent, error = net.send_udp(sender, packet[:], {net.IP4_Loopback, port})
 	assert(error == nil && sent == len(packet))
@@ -450,8 +429,6 @@ h3_server_survives_a_failed_connection_allocation :: proc(t: ^testing.T) {
 	testing.expect_value(t, listener.admitted, u64(1))
 }
 
-// Puts a Live a test built by hand into a slot of a listening listener, as
-// admission does: the slot, the listener and the ready set know it.
 listener_place :: proc(s: ^Server, p: ^Live) -> int {
 	index := quic.listener_slot_take(&s.ln)
 	assert(index >= 0)
