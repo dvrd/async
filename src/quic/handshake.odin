@@ -601,17 +601,45 @@ handshake_crypto_bytes :: proc(h: ^Handshake, level: Encryption_Level) -> ([]u8,
 	return crypto_reassembly_bytes(&h.crypto[int(level)])
 }
 
+// The AES contexts of a Handshake's 1-RTT keys, which its owner keeps beside
+// it (Connection.ciphers), keyed when the keys are installed or updated: every
+// packet after the handshake uses them, so none keys AES. The Handshake does
+// not hold them, so that its copies stay small; the other levels carry a few
+// packets each and key per packet. The read keys' next and previous
+// generations have theirs too (Packet_Generations), so that no open of a
+// 1-RTT packet keys AES, whatever its key phase bit.
+One_RTT_Ciphers :: struct {
+	read, write:      Packet_Cipher,
+	read_generations: Packet_Generations,
+}
+
+// Keys ciphers with h's 1-RTT keys.
+one_rtt_ciphers_key :: proc(ciphers: ^One_RTT_Ciphers, h: ^Handshake) {
+	packet_cipher_key(&ciphers.read, &h.one_rtt_read)
+	packet_cipher_key(&ciphers.write, &h.one_rtt_write)
+	packet_generations_key(&ciphers.read_generations, &h.one_rtt_read)
+}
+
+one_rtt_ciphers_wipe :: proc(ciphers: ^One_RTT_Ciphers) {
+	packet_cipher_wipe(&ciphers.read)
+	packet_cipher_wipe(&ciphers.write)
+	packet_generations_wipe(&ciphers.read_generations)
+}
+
+// ciphers, when given, are h's 1-RTT ciphers (One_RTT_Ciphers), and so for
+// the other procedures below.
 handshake_payload_seal :: proc(
 	h: ^Handshake,
 	dst, header, plaintext: []u8,
 	level: Encryption_Level,
 	full_packet_number: u64,
 	implementation := aes.DEFAULT_IMPLEMENTATION,
+	ciphers: ^One_RTT_Ciphers = nil,
 ) -> (
 	int,
 	Protection_Error,
 ) {
-	keys, e := handshake_direction_keys(h, level, true)
+	keys, e := handshake_direction_keys(h, level, true, ciphers)
 
 	if e != .None {
 		return 0, e
@@ -628,7 +656,15 @@ handshake_payload_seal :: proc(
 		)
 	}
 
-	return payload_seal(dst, header, plaintext, keys.packet, full_packet_number, implementation)
+	return payload_seal(
+		dst,
+		header,
+		plaintext,
+		keys.packet,
+		full_packet_number,
+		implementation,
+		keys.cipher,
+	)
 }
 
 handshake_payload_open :: proc(
@@ -637,11 +673,12 @@ handshake_payload_open :: proc(
 	level: Encryption_Level,
 	full_packet_number: u64,
 	implementation := aes.DEFAULT_IMPLEMENTATION,
+	ciphers: ^One_RTT_Ciphers = nil,
 ) -> (
 	int,
 	Protection_Error,
 ) {
-	keys, e := handshake_direction_keys(h, level, false)
+	keys, e := handshake_direction_keys(h, level, false, ciphers)
 
 	if e != .None {
 		return 0, e
@@ -665,6 +702,8 @@ handshake_payload_open :: proc(
 		keys.packet,
 		full_packet_number,
 		implementation,
+		keys.cipher,
+		keys.generations,
 	)
 }
 
@@ -674,8 +713,17 @@ handshake_header_protection_apply :: proc(
 	level: Encryption_Level,
 	destination_id_len: int = 0,
 	implementation := aes.DEFAULT_IMPLEMENTATION,
+	ciphers: ^One_RTT_Ciphers = nil,
 ) -> Protection_Error {
-	return handshake_header_protection(h, packet, level, destination_id_len, false, implementation)
+	return handshake_header_protection(
+		h,
+		packet,
+		level,
+		destination_id_len,
+		false,
+		implementation,
+		ciphers,
+	)
 }
 
 handshake_header_protection_remove :: proc(
@@ -684,19 +732,33 @@ handshake_header_protection_remove :: proc(
 	level: Encryption_Level,
 	destination_id_len: int = 0,
 	implementation := aes.DEFAULT_IMPLEMENTATION,
+	ciphers: ^One_RTT_Ciphers = nil,
 ) -> Protection_Error {
-	return handshake_header_protection(h, packet, level, destination_id_len, true, implementation)
+	return handshake_header_protection(
+		h,
+		packet,
+		level,
+		destination_id_len,
+		true,
+		implementation,
+		ciphers,
+	)
 }
 
 Direction_Keys :: struct {
 	initial: ^Initial_Keys,
 	packet:  ^Packet_Keys,
+	// The 1-RTT keys' cipher, and for the read keys their other
+	// generations', when the caller gave them; nil at the other levels.
+	cipher:      ^Packet_Cipher,
+	generations: ^Packet_Generations,
 }
 
 handshake_direction_keys :: proc(
 	h: ^Handshake,
 	level: Encryption_Level,
 	send: bool,
+	ciphers: ^One_RTT_Ciphers = nil,
 ) -> (
 	Direction_Keys,
 	Protection_Error,
@@ -739,13 +801,20 @@ handshake_direction_keys :: proc(
 			return {}, .Invalid_Keys
 		}
 
-		keys := &h.one_rtt_write
-
-		if !send {
-			keys = &h.one_rtt_read
+		keys := Direction_Keys {
+			packet = &h.one_rtt_write if send else &h.one_rtt_read,
 		}
 
-		return { packet = keys }, .None
+		if ciphers != nil && send {
+			keys.cipher = &ciphers.write
+		}
+
+		if ciphers != nil && !send {
+			keys.cipher = &ciphers.read
+			keys.generations = &ciphers.read_generations
+		}
+
+		return keys, .None
 	}
 
 	return {}, .Invalid_Header
@@ -758,8 +827,9 @@ handshake_header_protection :: proc(
 	destination_id_len: int,
 	remove: bool,
 	implementation: aes.Implementation,
+	ciphers: ^One_RTT_Ciphers,
 ) -> Protection_Error {
-	keys, e := handshake_direction_keys(h, level, !remove)
+	keys, e := handshake_direction_keys(h, level, !remove, ciphers)
 
 	if e != .None {
 		return e
@@ -785,10 +855,18 @@ handshake_header_protection :: proc(
 			kind,
 			destination_id_len,
 			implementation,
+			keys.cipher,
 		)
 	}
 
-	return header_protection_apply(packet, keys.packet, kind, destination_id_len, implementation)
+	return header_protection_apply(
+		packet,
+		keys.packet,
+		kind,
+		destination_id_len,
+		implementation,
+		keys.cipher,
+	)
 }
 
 quic_server_resumed :: proc(hello: []u8) -> bool {

@@ -294,6 +294,9 @@ Connection :: struct {
 	material:                                    Connection_Material,
 	shared:                                      [32]u8,
 	hs:                                          Handshake,
+	// hs's 1-RTT keys' AES contexts, keyed when the keys are installed
+	// (connection_keys_installed) or updated.
+	ciphers:                                     One_RTT_Ciphers,
 	model:                                       Recovery,
 	initial_pkts:                                [CONNECTION_PACKETS]Recovery_Packet,
 	handshake_pkts:                              [CONNECTION_PACKETS]Recovery_Packet,
@@ -556,6 +559,7 @@ connection_destroy :: proc(c: ^Connection) {
 	}
 
 	handshake_fail(&c.hs)
+	one_rtt_ciphers_wipe(&c.ciphers)
 	crypto.zero_explicit(&c.shared, size_of(c.shared))
 	crypto.zero_explicit(&c.expected_finished, size_of(c.expected_finished))
 	crypto.zero_explicit(&c.material.shared, size_of(c.material.shared))
@@ -614,12 +618,22 @@ update_keys :: proc(c: ^Connection) -> Connection_Error {
 		return .Not_Ready
 	}
 
-	if handshake_advance_one_rtt(&c.hs) != .None {
+	if advance_write_keys(c) != .None {
 		return .Handshake
 	}
 
 	c.update_from = c.model.spaces[int(Space.Application)].next_send
 	c.await_update = true
+	return .None
+}
+
+// Advances the 1-RTT write keys one phase and keys their cipher.
+advance_write_keys :: proc(c: ^Connection) -> Session_Error {
+	if e := handshake_advance_one_rtt(&c.hs); e != .None {
+		return e
+	}
+
+	packet_cipher_key(&c.ciphers.write, &c.hs.one_rtt_write)
 	return .None
 }
 
@@ -908,6 +922,7 @@ cancel :: proc(c: ^Connection) {
 	c.model.closed = true
 	closing_end(c)
 	handshake_fail(&c.hs)
+	one_rtt_ciphers_wipe(&c.ciphers)
 	crypto.zero_explicit(&c.shared, size_of(c.shared))
 	for &buf in c.bufs {
 		buf = {}
@@ -1307,6 +1322,7 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 		packet[:consumed],
 		level,
 		c.local_cid_len,
+		ciphers = &c.ciphers,
 	) != .None {
 		note_unparsed(c, path, len(datagram))
 		c.reason = "header protection"
@@ -1367,6 +1383,7 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 		packet[header_end:consumed],
 		level,
 		full,
+		ciphers = &c.ciphers,
 	)
 	if oerr != .None {
 		if oerr == .Invalid_Header && fields.reserved_bits != 0 {
@@ -1591,7 +1608,7 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 	}
 
 	if c.follow_peer_update && !c.hs.one_rtt_write.update_pending {
-		if handshake_advance_one_rtt(&c.hs) != .None {
+		if advance_write_keys(c) != .None {
 			fail(c, "key update", 0x1)
 			return .Protocol
 		}
@@ -2240,6 +2257,7 @@ three_ptos_after :: proc(c: ^Connection, now: i64) -> i64 {
 previous_keys_tick :: proc(c: ^Connection, now: i64) {
 	if c.hs.one_rtt_read.has_prev && c.previous_keys_until != 0 && now >= c.previous_keys_until {
 		packet_keys_discard_previous(&c.hs.one_rtt_read)
+		packet_generations_discard_previous(&c.ciphers.read_generations)
 		c.previous_keys_until = 0
 	}
 }
@@ -2400,6 +2418,8 @@ advance_crypto :: proc(c: ^Connection) -> Connection_Error {
 				return .Handshake
 			}
 
+			one_rtt_ciphers_key(&c.ciphers, &c.hs)
+
 			c.authed = true
 		}
 	}
@@ -2503,6 +2523,8 @@ install_server_keys :: proc(c: ^Connection) -> Connection_Error {
 		fail(c, "server application keys")
 		return .Handshake
 	}
+
+	one_rtt_ciphers_key(&c.ciphers, &c.hs)
 
 	c.expected_finished = finished
 	c.hs.have_one_rtt = true
@@ -3485,6 +3507,7 @@ seal_and_emit :: proc(
 		plaintext,
 		level,
 		full,
+		ciphers = &c.ciphers,
 	)
 	// The plaintext, in the caller's frames or the padded copy, is wiped once
 	// sealed: those buffers are the thread's, held on the heap.
@@ -3496,7 +3519,14 @@ seal_and_emit :: proc(
 		return 0, .Handshake
 	}
 
-	if handshake_header_protection_apply(&c.hs, packet, level, c.peer_cid_len) != .None {
+	if handshake_header_protection_apply(
+		   &c.hs,
+		   packet,
+		   level,
+		   c.peer_cid_len,
+		   ciphers = &c.ciphers,
+	   ) !=
+	   .None {
 		fail(c, "header protection")
 		return 0, .Handshake
 	}

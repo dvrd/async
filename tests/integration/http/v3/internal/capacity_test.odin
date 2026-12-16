@@ -780,8 +780,13 @@ h3_server_waits_out_a_kernel_short_of_buffers :: proc(t: ^testing.T) {
 H3_SCALE_TARGETS :: #config(H3_SCALE_TARGETS, false)
 
 // What an idle, established connection holds today, a ceiling that keeps it
-// from growing until the targets hold.
-IDLE_CONNECTION_NOW :: 205_000
+// from growing until the targets hold. It was 205,000; the read keys' AES-GCM
+// contexts for their next and previous generations (quic.Packet_Generations,
+// 2,560 bytes: two keyed contexts of 1,256 and their keys) raised it by
+// exactly that, so that no 1-RTT open keys AES whatever its key phase bit and
+// the time an open takes does not tell the phase (RFC 9001 sections 6.3 and
+// 9.5). Measured: 203,117 bytes before them, 205,677 after.
+IDLE_CONNECTION_NOW :: 205_000 + 2_560
 
 Scale_Server :: struct {
 	listener:   Server,

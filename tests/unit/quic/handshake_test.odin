@@ -989,3 +989,182 @@ transport_parameters_validate_survives_mutated_and_random_parameters :: proc(t: 
 	}
 	log.infof("transport_parameters_validate: %d of %d rounds accepted", accepted, FUZZ_ROUNDS)
 }
+
+// Seals a 1-RTT packet numbered pn into packet under keys, with cipher when
+// given, and protects its header. Returns its length and its header's.
+one_rtt_seal :: proc(
+	t: ^testing.T,
+	packet: []u8,
+	keys: ^Packet_Keys,
+	cipher: ^Packet_Cipher,
+	pn: u64,
+	phase: bool,
+) -> (n, hn: int) {
+	plain: [24]u8
+
+	for &b, i in plain {
+		b = u8(i) ~ u8(pn)
+	}
+
+	header := Short_Header {
+		packet_number        = u32(pn),
+		packet_number_length = 2,
+		key_phase            = phase,
+	}
+	he: Error
+	hn, _, he = short_header_encode_v1(packet, header)
+	testing.expect_value(t, he, Error.None)
+	sealed, se := payload_seal(packet[hn:], packet[:hn], plain[:], keys, pn, cipher = cipher)
+	testing.expect_value(t, se, Protection_Error.None)
+	n = hn + sealed
+	applied := header_protection_apply(packet[:n], keys, .One_RTT, cipher = cipher)
+	testing.expect_value(t, applied, Protection_Error.None)
+	return
+}
+
+// Removes the header protection of a packet one_rtt_seal made and opens it
+// under h's read keys, with ciphers when given. Returns the AES keys expanded
+// on the way and how the open ended.
+one_rtt_open :: proc(
+	t: ^testing.T,
+	h: ^Handshake,
+	ciphers: ^One_RTT_Ciphers,
+	packet: []u8,
+	n, hn: int,
+	pn: u64,
+) -> (keyings: int, e: Protection_Error) {
+	before := aes_keyings
+	removed := handshake_header_protection_remove(h, packet[:n], .One_RTT, ciphers = ciphers)
+	testing.expect_value(t, removed, Protection_Error.None)
+	opened: [24]u8
+	_, e = handshake_payload_open(
+		h,
+		opened[:],
+		packet[:hn],
+		packet[hn:n],
+		.One_RTT,
+		pn,
+		ciphers = ciphers,
+	)
+
+	return aes_keyings - before, e
+}
+
+// Seals pn under h's write keys and opens it under its read keys, with
+// ciphers; returns the keyings of both and how the open ended.
+one_rtt_round_trip :: proc(
+	t: ^testing.T,
+	h: ^Handshake,
+	ciphers: ^One_RTT_Ciphers,
+	pn: u64,
+	phase: bool,
+) -> (int, Protection_Error) {
+	packet: [64]u8
+	write := &ciphers.write if ciphers != nil else nil
+	before := aes_keyings
+	n, hn := one_rtt_seal(t, packet[:], &h.one_rtt_write, write, pn, phase)
+	sealing := aes_keyings - before
+	opening, e := one_rtt_open(t, h, ciphers, packet[:], n, hn, pn)
+	return sealing + opening, e
+}
+
+// The AES-128-GCM 1-RTT keys are keyed once, when installed and at each key
+// update, never for a packet: sealing, protecting headers and opening with
+// their contexts keys nothing, whichever path an open takes: the current
+// keys, the trial of the next keys, the previous keys for a packet reordered
+// across an update, or the refusal of a second update (RFC 9001 sections 6.3
+// and 9.5: the time an open takes must not tell the key phase). Without the
+// contexts every packet keys both keys both ways.
+@(test)
+one_rtt_packets_key_no_aes :: proc(t: ^testing.T) {
+	h: Handshake
+	defer handshake_fail(&h)
+	ciphers: One_RTT_Ciphers
+	defer one_rtt_ciphers_wipe(&ciphers)
+	key, hp: [16]u8
+	iv: [12]u8
+	secret: [32]u8
+
+	for i in 0 ..< 16 {
+		key[i] = u8(i + 1)
+		hp[i] = u8(0x40 + i)
+	}
+
+	for i in 0 ..< 32 {
+		secret[i] = u8(0x80 + i)
+	}
+
+	for keys in ([?]^Packet_Keys{&h.one_rtt_write, &h.one_rtt_read}) {
+		e := packet_keys_set_aes(keys, key[:], iv[:], hp[:], secret[:], true)
+		testing.expect_value(t, e, Protection_Error.None)
+	}
+
+	h.have_one_rtt = true
+	h.handshake_complete = true
+	keyed, opened := one_rtt_round_trip(t, &h, nil, 0, false)
+	testing.expect(t, keyed == 4 && opened == .None)
+	stale := aes_stale_keyings
+	before := aes_keyings
+	one_rtt_ciphers_key(&ciphers, &h)
+	// GCM and header protection ECB each way, and the read keys' next
+	// generation's GCM.
+	testing.expect_value(t, aes_keyings - before, 5)
+
+	for pn in u64(1) ..< 8 {
+		keyed, opened = one_rtt_round_trip(t, &h, &ciphers, pn, false)
+		testing.expect(t, keyed == 0 && opened == .None)
+	}
+
+	// A forged packet of the other phase fails the trial of the next keys,
+	// with a context keyed ahead.
+	forged := h.one_rtt_write
+	forged.key[0] ~= 0xff
+	forged.phase = 1
+	packet: [64]u8
+	n, hn := one_rtt_seal(t, packet[:], &forged, nil, 8, true)
+	keyed, opened = one_rtt_open(t, &h, &ciphers, packet[:], n, hn, 8)
+	testing.expect(t, keyed == 0 && opened == .Authentication_Failed)
+	old := h.one_rtt_write
+	// An update keys the write keys' contexts once (connection's
+	// advance_write_keys). The reader's first packet of the new phase opens
+	// with the next generation's context, which becomes the current one; the
+	// generation after it is keyed, once.
+	before = aes_keyings
+	testing.expect_value(t, handshake_advance_one_rtt(&h), Session_Error.None)
+	packet_cipher_key(&ciphers.write, &h.one_rtt_write)
+	testing.expect_value(t, aes_keyings - before, 2)
+	keyed, opened = one_rtt_round_trip(t, &h, &ciphers, 9, true)
+	testing.expect(t, keyed == 1 && opened == .None)
+	testing.expect(t, h.one_rtt_read.phase == 1 && h.one_rtt_read.update_pending)
+	// A packet of the old phase reordered across the update opens with the
+	// previous generation's context.
+	n, hn = one_rtt_seal(t, packet[:], &old, nil, 6, false)
+	keyed, opened = one_rtt_open(t, &h, &ciphers, packet[:], n, hn, 6)
+	testing.expect(t, keyed == 0 && opened == .None)
+	// One of the old phase numbered after the update is a second update
+	// before the first is confirmed: refused after an open with a context
+	// keyed ahead.
+	n, hn = one_rtt_seal(t, packet[:], &old, nil, 10, false)
+	keyed, opened = one_rtt_open(t, &h, &ciphers, packet[:], n, hn, 10)
+	testing.expect(t, keyed == 0 && opened == .Key_Update_Disabled)
+
+	for pn in u64(11) ..< 16 {
+		keyed, opened = one_rtt_round_trip(t, &h, &ciphers, pn, true)
+		testing.expect(t, keyed == 0 && opened == .None)
+	}
+
+	testing.expect_value(t, aes_stale_keyings, stale)
+	// Keys changed behind the contexts' back are caught, and keyed again.
+	h.one_rtt_write.key[0] ~= 1
+	h.one_rtt_read.key[0] ~= 1
+	keyed, opened = one_rtt_round_trip(t, &h, &ciphers, 16, true)
+	testing.expect(t, keyed == 4 && opened == .None)
+	testing.expect_value(t, aes_stale_keyings - stale, 2)
+	keyed, opened = one_rtt_round_trip(t, &h, &ciphers, 17, true)
+	testing.expect(t, keyed == 0 && opened == .None)
+	one_rtt_ciphers_wipe(&ciphers)
+	testing.expect(t, !ciphers.read.keyed && !ciphers.write.keyed)
+	testing.expect(t, !ciphers.read_generations.has_next && !ciphers.read_generations.has_previous)
+	testing.expect(t, crypto.is_zero_constant_time(ciphers.write.key[:]) == 1)
+	testing.expect(t, crypto.is_zero_constant_time(ciphers.read_generations.next_key[:]) == 1)
+}

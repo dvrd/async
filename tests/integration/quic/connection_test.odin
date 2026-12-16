@@ -864,6 +864,46 @@ peer_started_key_update_updates_both_directions :: proc(t: ^testing.T) {
 	key_update_exchange(t, p, 0, 1)
 }
 
+// Whether c's 1-RTT AES contexts hold no key: never keyed, or wiped.
+ciphers_wiped :: proc(c: ^quic.Connection) -> bool {
+	bytes_of := (cast([^]u8)&c.ciphers)[:size_of(c.ciphers)]
+
+	return crypto.is_zero_constant_time(bytes_of) == 1
+}
+
+// Once established, a connection's packets key no AES: the 1-RTT keys'
+// contexts were keyed when the keys were installed, and are keyed again only
+// when they change. Across a key update each side keys its new write keys
+// once (GCM and header protection), and its read keys' generation after the
+// next once, the next having been keyed ahead. No context is ever found
+// stale when a packet needs it (the install keyed it), and close and destroy
+// wipe them.
+@(test)
+established_packets_key_no_aes :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	stale := quic.aes_stale_keyings
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	testing.expect(t, ciphers_wiped(p.client) && ciphers_wiped(p.server))
+	settle(t, p)
+	testing.expect(t, p.client.ciphers.read.keyed && p.server.ciphers.write.keyed)
+	testing.expect(t, p.client.ciphers.read_generations.has_next)
+	before := quic.aes_keyings
+	key_update_exchange(t, p, 0, 1)
+	testing.expect_value(t, quic.aes_keyings - before, 0)
+	before = quic.aes_keyings
+	peer_key_update(t, p)
+	testing.expect_value(t, quic.aes_keyings - before, 2 * 2 + 2)
+	before = quic.aes_keyings
+	key_update_exchange(t, p, 4, 5)
+	testing.expect_value(t, quic.aes_keyings - before, 0)
+	testing.expect_value(t, quic.aes_stale_keyings, stale)
+	quic.cancel(p.client)
+	testing.expect(t, ciphers_wiped(p.client))
+	quic.connection_destroy(p.server)
+	testing.expect(t, ciphers_wiped(p.server))
+}
+
 @(test)
 follow_key_update_failure_closes_with_internal_error :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 10 * time.Second)
