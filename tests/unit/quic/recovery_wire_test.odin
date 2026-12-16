@@ -271,3 +271,38 @@ emit_numbers_recovery_first_after_the_recovery_start :: proc(t: ^testing.T) {
 	testing.expect_value(t, h.m.recovery_first[0], u64(1))
 	testing.expect(t, on_ecn_congestion(&h.m, 70, 0, 1))
 }
+
+// An owner that frees a stream with a packet still in flight for it
+// detaches the packet, which then names no stream: the slot's count of
+// packets stays exact, and the packet's acknowledgment touches no stream,
+// whatever reuses the slot.
+@(test)
+stream_release_detaches_its_packets_in_flight :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	testing.expect_value(t, recovery_confirm_handshake(m), Recovery_Error.None)
+	limits := Recovery_Limits{1000, 1000, 4, 1000, 1000, 4}
+	testing.expect_value(t, recovery_configure(m, limits), Recovery_Error.None)
+	dst: [1200]u8
+	req := Recovery_Emit {
+		space      = .Application,
+		stream     = true,
+		stream_id  = 0,
+		stream_len = 10,
+		probe      = true,
+	}
+	_, e := recovery_emit(m, 10, dst[:], req)
+	testing.expect_value(t, e, Recovery_Error.None)
+	slot := find_stream(m, 0)
+	testing.expect(t, slot >= 0)
+	testing.expect_value(t, m.streams[slot].packets, u8(1))
+	_, re := recovery_stream_release(m, 0)
+	testing.expect_value(t, re, Recovery_Error.None)
+	testing.expect(t, !m.streams[slot].active)
+	testing.expect_value(t, h.ap[0].stream_slot, -1)
+	_, ae := recovery_acknowledge(m, 20, .Application, 0, 0, 0, false, 0, nil)
+	testing.expect_value(t, ae, Recovery_Error.None)
+	testing.expect_value(t, m.live_packets, 0)
+	testing.expect(t, recovery_audit(m))
+}

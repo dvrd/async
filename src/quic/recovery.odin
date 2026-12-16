@@ -267,7 +267,7 @@ retire_held :: proc(m: ^Recovery, space, index: int) -> Recovery_Packet {
 
 	if p.stream_slot >= 0 {
 		s := &m.streams[p.stream_slot]
-		assert(s.active && s.packets > 0, "a stream released with a packet in flight")
+		assert(s.active && s.packets > 0, "a stream lost count of its packets")
 		s.packets -= 1
 	}
 
@@ -1384,6 +1384,7 @@ find_stream :: proc(m: ^Recovery, id: u64) -> int {
 // Releases an active stream's slot: zero again, and out of the index.
 release_stream :: proc(m: ^Recovery, s: ^Recovery_Stream) {
 	assert(s.active)
+	assert(s.packets == 0, "a stream released with a packet in flight")
 	id_index_remove(&m.stream_index, s.id)
 	s^ = {}
 	m.live_streams -= 1
@@ -1407,6 +1408,24 @@ alloc_stream :: proc(m: ^Recovery, id: u64) -> int {
 	}
 
 	return -1
+}
+
+// Lets the packets in flight that name stream index stop naming it, for an
+// owner that frees the stream before they are acknowledged or lost: their
+// fate then concerns no stream, and the slot may be reused.
+stream_detach_packets :: proc(m: ^Recovery, index: int) {
+	s := &m.streams[index]
+
+	for space in 0 ..< 3 {
+		for &p in m.packets[space] {
+			if s.packets > 0 && p.active && p.stream_slot == index {
+				p.stream_slot = -1
+				s.packets -= 1
+			}
+		}
+	}
+
+	assert(s.packets == 0)
 }
 
 stream_in_flight :: proc(m: ^Recovery, index: int) -> bool {

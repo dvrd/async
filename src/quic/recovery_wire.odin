@@ -1299,6 +1299,7 @@ recovery_stream_release :: proc(m: ^Recovery, id: u64) -> (credit: u64, err: Rec
 	m.recv_max_data += credit
 	sub_send_retained(m, s, s.send_retained)
 	sub_recv_retained(m, s, s.recv_retained)
+	stream_detach_packets(m, slot)
 	release_stream(m, s)
 	return credit, .None
 }
