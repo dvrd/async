@@ -168,7 +168,7 @@ smd_client_run :: proc(data: rawptr) {
 	if dialed != nil {
 		return
 	}
-	_ = net.set_option(socket, .Receive_Timeout, 60 * time.Second)
+	_ = net.set_option(socket, .Receive_Timeout, 150 * time.Second)
 	client: Sim_Client
 	client.transport.socket = socket
 	alpn := [1]string{"h2" if c.h2 else "http/1.1"}
@@ -183,7 +183,7 @@ smd_client_run :: proc(data: rawptr) {
 	}
 	defer tls.abort(&client.conn)
 	c.stage = 1
-	if tls.handshake_until(&client.conn, time.time_add(time.now(), 60 * time.Second)) != nil {
+	if tls.handshake_until(&client.conn, time.time_add(time.now(), 150 * time.Second)) != nil {
 		return
 	}
 	c.stage = 2
@@ -216,7 +216,7 @@ smd_client_run :: proc(data: rawptr) {
 // request in two parts: every one is served.
 @(test)
 server_tls_record_units_cannot_deadlock_on_partial_frames :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 180 * time.Second)
+	testing.set_fail_timeout(t, 280 * time.Second)
 	r: async.Runtime
 	assert(async.init(&r, {workers = 1, task_capacity = 256, io_capacity = 512}) == nil)
 	assert(async.start(&r) == nil)
@@ -231,11 +231,19 @@ server_tls_record_units_cannot_deadlock_on_partial_frames :: proc(t: ^testing.T)
 		ws_session     = async.ws_session_slot_bytes({}) or_else 0,
 		connections    = 64,
 	}
+	// Timeouts far past the test's run: a client waits for a unit behind
+	// others (one worker does every handshake, slowly under the address
+	// sanitizer), which the default 5 s head and idle timeouts would cut
+	// short; the test is about every client being served, not how fast.
+	tls_config := us_tls(app)
+	tls_config.handshake_timeout = 120 * time.Second
 	config := async.Server_Config {
-		tls             = us_tls(app),
+		tls             = tls_config,
 		protocols       = {.HTTP1, .HTTP2},
 		memory_limit    = async.server_memory_required(shape),
 		max_connections = 64,
+		http1           = {head_timeout = 120 * time.Second, idle_timeout = 120 * time.Second},
+		http2           = {idle_timeout = 120 * time.Second, settings_timeout = 120 * time.Second},
 	}
 	if !us_start(t, app, &r, config) {
 		us_stop(t, app)
@@ -252,13 +260,14 @@ server_tls_record_units_cannot_deadlock_on_partial_frames :: proc(t: ^testing.T)
 	defer delete(clients, runtime.heap_allocator())
 	threads := make([]^thread.Thread, CLIENTS, runtime.heap_allocator())
 	defer delete(threads, runtime.heap_allocator())
+	started := time.tick_now()
 	for &c, i in clients {
 		c.port, c.h2, c.roots = app.port, i % 2 == 1, roots
 		threads[i] = thread.create_and_start_with_data(&c, smd_client_run)
 	}
 	served := 0
 	for &c, i in clients {
-		testing.expect(t, sync.sema_wait_with_timeout(&c.done, 150 * time.Second), "a client ended")
+		testing.expect(t, sync.sema_wait_with_timeout(&c.done, 250 * time.Second), "a client ended")
 		thread.join(threads[i])
 		thread.destroy(threads[i])
 		served += int(c.served)
@@ -266,6 +275,7 @@ server_tls_record_units_cannot_deadlock_on_partial_frames :: proc(t: ^testing.T)
 			log.infof("client %d (h2 %v) failed at stage %d", i, c.h2, c.stage)
 		}
 	}
+	log.infof("%d of %d clients served in %v", served, CLIENTS, time.tick_since(started))
 	testing.expect_value(t, served, CLIENTS)
 	us_stop(t, app)
 	us_end(t, app)
