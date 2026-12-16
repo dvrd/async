@@ -428,6 +428,10 @@ recovery_init :: proc(
 	m.packets[1] = handshake_packets
 	m.packets[2] = application_packets
 	m.streams = streams
+	// No stream is active: every one was zeroed above. The model was zeroed
+	// whole too; the mask is cleared here as well, beside the streams it
+	// describes, so alloc_stream's first take is right whatever came before.
+	m.stream_active = {}
 	id_index_clear(&m.stream_index)
 	return .None
 }

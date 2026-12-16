@@ -1223,3 +1223,16 @@ alloc_stream_takes_the_lowest_inactive_stream :: proc(t: ^testing.T) {
 
 	testing.expect(t, full, "the table never filled")
 }
+
+// recovery_init leaves no stream active, in the streams or in their mask
+// (stream_active), whatever the memory held: the first take is the first
+// stream.
+@(test)
+recovery_init_clears_the_active_streams :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	h.m.stream_active[0] = 0b111
+	h.m.stream_active[1] = 1
+	unit_boot(t, &h, .Client)
+	testing.expect(t, h.m.stream_active == {}, "a stream left active in the mask")
+	testing.expect_value(t, alloc_stream(&h.m, 40), 0)
+}
