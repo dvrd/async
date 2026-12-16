@@ -1100,6 +1100,18 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 		defer scratch_give(frame)
 		at, ok := encode_ack_if(c, frame[:], 0, req)
 
+		// The connection's limits ride in the stream packet, as nginx queues
+		// MAX_STREAMS with the STREAM frames, rather than in a packet (and a
+		// datagram) of their own before it. They take a journal entry of
+		// their own, so one more must be free.
+		limits := ok && limits_due(c) && journal_free(c) >= 2
+
+		if limits {
+			at, ok = encode_limits(c, frame[:], at)
+			// The peer may be waiting on the credit (send_connection_limits).
+			req.urgent = true
+		}
+
 		if !ok {
 			return 0, .Capacity, true
 		}
@@ -1136,7 +1148,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 		next := i + 1
 
 		if !reset && !full {
-			free := journal_free(c)
+			free := journal_free(c) - int(limits)
 
 			for step := used_step(c, i, 1); step < len(c.bufs); step = used_step(c, i, step + 1) {
 				j := (i + step) % len(c.bufs)
@@ -1203,6 +1215,10 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 
 		if e != .None {
 			return amount, e, true
+		}
+
+		if limits && !limits_sent(c, pn) {
+			return 0, .Failed, true
 		}
 
 		for f in frames[:count] {
@@ -1455,21 +1471,7 @@ send_connection_limits :: proc(
 	now: i64,
 	dst: []u8,
 ) -> (int, Connection_Error, bool) {
-	// A BLOCKED frame whose limit has since risen reports nothing.
-	if c.data_blocked_dirty && c.model.max_data != c.data_blocked_at {
-		c.data_blocked_dirty = false
-	}
-
-	for &due, kind in c.streams_blocked_dirty {
-		if due && streams_limit(c, kind) != c.streams_blocked_at[kind] {
-			due = false
-		}
-	}
-
-	if !c.max_data_dirty &&
-	   c.max_streams_dirty == {} &&
-	   !c.data_blocked_dirty &&
-	   c.streams_blocked_dirty == {} {
+	if !limits_due(c) {
 		return 0, .None, false
 	}
 
@@ -1488,24 +1490,8 @@ send_connection_limits :: proc(
 	frame: [ACK_FRAME_MAX + 64]u8
 	at, ok := encode_ack_if(c, frame[:], 0, req)
 
-	if ok && c.max_data_dirty {
-		at, ok = encode_limit(frame[:], at, 0x10, c.model.recv_max_data)
-	}
-
-	for due, kind in c.max_streams_dirty {
-		if ok && due {
-			at, ok = encode_limit(frame[:], at, 0x12 + u8(kind), c.recv_streams[kind])
-		}
-	}
-
-	if ok && c.data_blocked_dirty {
-		at, ok = encode_limit(frame[:], at, 0x14, c.data_blocked_at)
-	}
-
-	for due, kind in c.streams_blocked_dirty {
-		if ok && due {
-			at, ok = encode_limit(frame[:], at, 0x16 + u8(kind), c.streams_blocked_at[kind])
-		}
+	if ok {
+		at, ok = encode_limits(c, frame[:], at)
 	}
 
 	if !ok {
@@ -1519,6 +1505,66 @@ send_connection_limits :: proc(
 		return n, e, true
 	}
 
+	if !limits_sent(c, pn) {
+		return 0, .Failed, true
+	}
+
+	c.force_probe = false
+	return n, .None, true
+}
+
+// Whether a connection limit (MAX_DATA, MAX_STREAMS) or a report of one
+// (DATA_BLOCKED, STREAMS_BLOCKED) waits to be sent. A BLOCKED frame whose
+// limit has since risen reports nothing and is dropped here.
+limits_due :: proc(c: ^Connection) -> bool {
+	if c.data_blocked_dirty && c.model.max_data != c.data_blocked_at {
+		c.data_blocked_dirty = false
+	}
+
+	for &due, kind in c.streams_blocked_dirty {
+		if due && streams_limit(c, kind) != c.streams_blocked_at[kind] {
+			due = false
+		}
+	}
+
+	if c.max_data_dirty { return true }
+	if c.max_streams_dirty != {} { return true }
+	if c.data_blocked_dirty { return true }
+
+	return c.streams_blocked_dirty != {}
+}
+
+// The frames of the limits that wait (limits_due), at at in dst.
+encode_limits :: proc(c: ^Connection, dst: []u8, at: int) -> (int, bool) {
+	at, ok := at, true
+
+	if ok && c.max_data_dirty {
+		at, ok = encode_limit(dst, at, 0x10, c.model.recv_max_data)
+	}
+
+	for due, kind in c.max_streams_dirty {
+		if ok && due {
+			at, ok = encode_limit(dst, at, 0x12 + u8(kind), c.recv_streams[kind])
+		}
+	}
+
+	if ok && c.data_blocked_dirty {
+		at, ok = encode_limit(dst, at, 0x14, c.data_blocked_at)
+	}
+
+	for due, kind in c.streams_blocked_dirty {
+		if ok && due {
+			at, ok = encode_limit(dst, at, 0x16 + u8(kind), c.streams_blocked_at[kind])
+		}
+	}
+
+	return at, ok
+}
+
+// The limits encode_limits wrote went out in packet pn: the journal keeps
+// them for a resend should it be lost, and none waits any more. False, with
+// the connection failed, when the journal had no entry.
+limits_sent :: proc(c: ^Connection, pn: u64) -> bool {
 	sent := Tx_Packet {
 		pn              = pn,
 		max_data        = c.max_data_dirty,
@@ -1529,15 +1575,14 @@ send_connection_limits :: proc(
 
 	if !record_tx(c, sent) {
 		fail(c, "retention journal full", 0x1)
-		return 0, .Failed, true
+		return false
 	}
 
 	c.max_data_dirty = false
 	c.max_streams_dirty = {}
 	c.data_blocked_dirty = false
 	c.streams_blocked_dirty = {}
-	c.force_probe = false
-	return n, .None, true
+	return true
 }
 
 // The peer's limit on streams of this endpoint of one kind (0 bidirectional,

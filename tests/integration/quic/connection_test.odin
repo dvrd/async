@@ -4278,3 +4278,50 @@ conn_scratch_keeps_no_plaintext :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// The connection's limits ride in a stream packet: the server's MAX_STREAMS
+// and MAX_DATA, when due, go in the packet that carries its responses, as nginx queues MAX_STREAMS with the STREAM
+// frames, not in a packet and a datagram of their own before it.
+@(test)
+conn_limits_ride_in_the_stream_packet :: proc(t: ^testing.T) {
+	limits := wide_limits()
+	limits.max_streams = 128
+	limits.recv_max_streams = 128
+	p := open_pair(t, limits, false, bulk_windows())
+	defer close_pair(p)
+	settle(t, p)
+	STREAMS :: 4
+	body: [8]u8
+
+	for s in 0 ..< STREAMS {
+		n, e := quic.write(p.client, u64(4 * s), body[:], true)
+		testing.expect(t, n == len(body) && e == .None)
+	}
+
+	settle(t, p)
+	scratch: [16]u8
+
+	for s in 0 ..< STREAMS {
+		n, fin, e := quic.read(p.server, u64(4 * s), scratch[:])
+		testing.expect(t, n == len(body) && fin && e == .None)
+		n, e = quic.write(p.server, u64(4 * s), body[:], true)
+		testing.expect(t, n == len(body) && e == .None)
+	}
+
+	// The limits wait as reap and read leave them: MAX_STREAMS once a stream
+	// closes, MAX_DATA once read released enough credit.
+	p.server.max_streams_dirty[0] = true
+	p.server.max_data_dirty = true
+	tx := p.server.tx_used
+	sent, e := post(p, p.server, {})
+	testing.expect(t, sent > 0 && e == .None)
+	testing.expect(t, p.server.max_streams_dirty == {}, "the limit waits for a packet of its own")
+	testing.expect(t, !p.server.max_data_dirty, "MAX_DATA waits for a packet of its own")
+	// One journal entry for the limits, one for each response.
+	testing.expect_value(t, p.server.tx_used - tx, STREAMS + 1)
+
+	for s in 0 ..< STREAMS {
+		b := quic.find_buf(p.server, u64(4 * s))
+		testing.expect(t, b != nil && b.fin_sent, "a response was not in the packet")
+	}
+}

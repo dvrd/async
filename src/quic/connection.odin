@@ -1794,10 +1794,6 @@ pump_next :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error
 			return n, e
 		}
 
-		if n, e, sent := send_connection_limits(c, now, dst); sent {
-			return n, e
-		}
-
 		if n, e, sent := send_stop_progress(c, now, dst); sent {
 			return n, e
 		}
@@ -1806,8 +1802,15 @@ pump_next :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error
 			return n, e
 		}
 
+		// A stream packet takes the connection's limits along
+		// (send_owned_stream); they go in a packet of their own only when no
+		// stream has a frame to send.
 		if n, err, sent := send_stream_progress(c, now, dst); sent {
 			return n, err
+		}
+
+		if n, e, sent := send_connection_limits(c, now, dst); sent {
+			return n, e
 		}
 
 		if c.pings > 0 || c.force_probe {
