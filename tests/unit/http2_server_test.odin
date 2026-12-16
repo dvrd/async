@@ -2641,6 +2641,45 @@ h2_server_rate_accounts_skip_handler_time :: proc(t: ^testing.T) {
 	}
 }
 
+// The rate accounts read the clock only for an account the client is waited
+// on: one that is not charges nothing at its next tick, which sets its clock,
+// so neither ticking nor skipping it needs a read. A waiting account, the
+// connection's output or a request body's, is ticked on the pass's clock.
+@(test)
+h2_server_rate_accounts_read_the_clock_only_for_a_waiting_account :: proc(t: ^testing.T) {
+	o: H2_One
+	block := H2_ONE_GET
+	h2_one_init(&o, block[:], false)
+	defer h2_one_destroy(&o)
+	d := &o.s._driver
+	d.passing = true
+	defer d.passing, d.clock = false, {}
+	http.rate_begin(&d.output, 1000, time.Hour)
+	o.st.rate_begun = true
+	o.s._rated += 1
+	http.rate_begin(&o.st.rate, 1000, time.Hour)
+
+	h2_server_rate_accounts(o.s, false)
+	h2_server_rate_accounts(o.s, true)
+	testing.expect_value(t, d.clock, Deadline{})
+	testing.expect_value(t, d.output.last, 0)
+	testing.expect_value(t, o.st.rate.last, 0)
+
+	http.rate_tick(&o.st.rate, 1, true)
+	h2_server_rate_accounts(o.s, false)
+	testing.expect(t, d.clock != {}, "a waiting body: the clock is read")
+	testing.expect_value(t, o.st.rate.last, d.clock.at)
+	testing.expect_value(t, d.output.last, 0)
+
+	d.clock = {}
+	http.rate_tick(&o.st.rate, 1, false)
+	http.rate_tick(&d.output, 1, true)
+	h2_server_rate_accounts(o.s, true)
+	testing.expect(t, d.clock != {}, "a waiting output: the clock is read")
+	testing.expect_value(t, d.output.last, d.clock.at)
+	testing.expect_value(t, o.st.rate.last, 1)
+}
+
 // A deadline a handler sets within a pass counts from the handler's call, not
 // from the pass's clock: here the pass began a second before the handler ran
 // (as after slow handlers before it), and the handler's one-second deadline

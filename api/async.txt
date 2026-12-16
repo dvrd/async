@@ -3749,6 +3749,7 @@ internal	h2_limits_send_pool_valid	proc	proc(limits: H2_Limits) -> bool
 internal	h2_one_content_encoding	proc	proc(headers: []http.Header) -> bool
 internal	h2_output_room	proc	proc(output: http2.Stream_Output) -> bool
 internal	h2_output_writable	proc	proc(output: http2.Stream_Output) -> bool
+internal	h2_rate_step	proc	proc(account: ^HTTP_Rate_Account, now: i64, skip: bool)
 internal	h2_request_accept	proc	proc(ranged: bool, accept: string) -> string
 internal	h2_request_body_min_rate	proc	proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> Error
 internal	h2_request_defer	proc	proc(s: ^H2_Server, id: H2_Stream_Id) -> (Deferred_Producer, Error)

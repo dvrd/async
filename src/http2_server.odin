@@ -6873,15 +6873,19 @@ h2_server_next_deadline :: proc(s: ^H2_Server) -> Deadline {
 // Ticks the connection's output account and each request body's account up
 // to now, each gate as it is (before the handlers run), or skips the time
 // since that tick (after them): handler time is not charged to the client,
-// as HTTP/1.1's h1_transfer_resume keeps it out.
+// as HTTP/1.1's h1_transfer_resume keeps it out. Only an account the client
+// is waited on needs either: one that is not charges nothing at its next
+// tick, which sets its clock (http.rate_tick). So the clock is read only
+// when an account waits, and a pass whose handlers ran reads it again only
+// when something after them needs it.
 h2_server_rate_accounts :: proc(s: ^H2_Server, skip: bool) {
 	d := &s._driver
-	now := h2_driver_after(d, 0).at
+	now: i64
+	read := false
 
-	if skip {
-		http.rate_skip(&d.output, now)
-	} else {
-		http.rate_tick(&d.output, now, d.output.waiting)
+	if d.output.waiting {
+		now, read = h2_driver_after(d, 0).at, true
+		h2_rate_step(&d.output, now, skip)
 	}
 
 	if s._rated == 0 {
@@ -6889,15 +6893,27 @@ h2_server_rate_accounts :: proc(s: ^H2_Server, skip: bool) {
 	}
 
 	for st in h2_server_slots(s) {
-		if st == nil || !st.rate_begun {
+		if st == nil || !st.rate_begun || !st.rate.waiting {
 			continue
 		}
 
-		if skip {
-			http.rate_skip(&st.rate, now)
-		} else {
-			http.rate_tick(&st.rate, now, st.rate.waiting)
+		if !read {
+			now, read = h2_driver_after(d, 0).at, true
 		}
+
+		h2_rate_step(&st.rate, now, skip)
+	}
+}
+
+// An account the client is waited on: ticked to now with its gate as it is,
+// or, with skip, the time since its last tick left uncharged.
+h2_rate_step :: proc(account: ^HTTP_Rate_Account, now: i64, skip: bool) {
+	assert(account.waiting)
+
+	if skip {
+		http.rate_skip(account, now)
+	} else {
+		http.rate_tick(account, now, account.waiting)
 	}
 }
 
