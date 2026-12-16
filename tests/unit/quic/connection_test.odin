@@ -1584,8 +1584,10 @@ ecn_stays_validated_after_an_ack_of_many_frames :: proc(t: ^testing.T) {
 //   further run, the galloping search instead, at most S probes down and
 //   S - 1 between the last two: 13;
 // - a search of the kept runs (log2(ACK_RANGES) + 1 = 7);
-// - merging: a step for each kept run merged; every kept run was added by
-//   one run and is merged away at most once, so two a run;
+// - merging: a step for each kept run merged. A merge of k kept runs takes
+//   k steps and removes k - 1 of them: each removed run is paid for by the
+//   run that added it, and the step left over by the merging run, so two a
+//   run;
 // - the moves: an insertion among the kept runs, or the compaction after a
 //   merge, moves at most ACK_RANGES - 1 = 64 runs, once a run.
 // So a frame's first run costs at most 1 + 7 + 7 + 7 + 2 + 64 = 88 steps
@@ -1632,18 +1634,30 @@ Ack_Fuzz :: enum {
 	Merging,
 	// One-run frames in the middle of the packets held.
 	Middle,
-	// A new highest, then a run from below the packets held up to it, over
-	// and over: each moves the kept runs.
+	// A first frame of one run per packet held, as far as the gaps between
+	// runs allow, then a new highest and a run from near the top of the
+	// packets held up to it, over and over: each moves the dozens of kept
+	// runs below.
 	Cycles,
 }
 
 // Fills dst with ACK frames of the kind given, as far as whole frames go,
-// over packets held numbered up to held_top. Returns the length.
-ack_fuzz_frames :: proc(dst: []u8, kind: Ack_Fuzz, held_top: u64) -> int {
+// over the packets held, numbered ascending. Returns the length.
+ack_fuzz_frames :: proc(dst: []u8, kind: Ack_Fuzz, held: []u64) -> int {
+	held_top := held[len(held) - 1]
 	at := 0
 	rising := held_top + 1
 	pick :: proc(n: u64) -> u64 {
 		return u64(rand.int_max(int(n) + 1))
+	}
+
+	// Chosen for the whole datagram, so that some datagrams are only the
+	// costliest cycles: each merge in the next frame, without ACK Delay or
+	// ECN counts to lengthen it.
+	merge_in_frame := rand.int_max(2) == 0
+	plain := kind == .Cycles && rand.int_max(2) == 0
+	if kind == .Cycles {
+		at = ack_fuzz_seed(dst, held)
 	}
 
 	for {
@@ -1700,7 +1714,7 @@ ack_fuzz_frames :: proc(dst: []u8, kind: Ack_Fuzz, held_top: u64) -> int {
 
 			// The merge in the same frame, below the new highest, or in the
 			// next.
-			if rand.int_max(2) == 0 && rising >= low + 2 {
+			if merge_in_frame && rising >= low + 2 {
 				runs[1] = {low, rising - 2}
 				n = 2
 			} else {
@@ -1710,11 +1724,14 @@ ack_fuzz_frames :: proc(dst: []u8, kind: Ack_Fuzz, held_top: u64) -> int {
 
 		frame: [32 * 16 + 64]u8
 		ecn: Maybe(ECN_Counts)
-		if rand.int_max(4) == 0 {
+		delay := pick(100)
+		if plain {
+			delay = 0
+		} else if rand.int_max(4) == 0 {
 			ecn = ECN_Counts{pick(8), 0, pick(1)}
 		}
 
-		size := ack_frame_put(frame[:], 0, runs[:n], pick(100), ecn)
+		size := ack_frame_put(frame[:], 0, runs[:n], delay, ecn)
 
 		if next, ok := cycle_next.?; ok {
 			size = ack_frame_put(frame[:], size, [][2]u64{next})
@@ -1727,6 +1744,30 @@ ack_fuzz_frames :: proc(dst: []u8, kind: Ack_Fuzz, held_top: u64) -> int {
 		copy(dst[at:], frame[:size])
 		at += size
 	}
+}
+
+// Writes into dst, if it fits, an ACK frame of a run for each packet held
+// at least two below the last taken, from the highest down: one kept run
+// each. Returns the length, 0 if it does not fit.
+ack_fuzz_seed :: proc(dst: []u8, held: []u64) -> int {
+	runs: [CONNECTION_PACKETS][2]u64
+	n := 0
+
+	#reverse for pn in held {
+		if n == 0 || runs[n - 1][0] >= pn + 2 {
+			runs[n] = {pn, pn}
+			n += 1
+		}
+	}
+
+	frame: [CONNECTION_PACKETS * 16 + 64]u8
+	size := ack_frame_put(frame[:], 0, runs[:n])
+	if size > len(dst) {
+		return 0
+	}
+
+	copy(dst, frame[:size])
+	return size
 }
 
 // Whatever the frames, the parse takes at most ACK_WORK_PER_OCTET steps per
@@ -1848,17 +1889,33 @@ ack_work_per_octet_is_bounded :: proc(t: ^testing.T) {
 
 	measure(t, "new highest and merge cycles in one frame", pns[:], datagram[:at], &worst)
 	known := worst
+	fuzz := 0.0
 	state := rand.create(20261216)
 	context.random_generator = rand.default_random_generator(&state)
 
 	for case_ in 0 ..< 1500 {
 		kind := Ack_Fuzz(rand.int_max(len(Ack_Fuzz)))
-		dense := rand.int_max(2) == 0
+		// Packets held one apart, two apart (a kept run each in a cycle's
+		// first frame) or one to four apart.
+		spacing := rand.int_max(3)
+		// A full space a quarter of the time: the most kept runs.
 		held := 1 + rand.int_max(CONNECTION_PACKETS)
+		if rand.int_max(4) == 0 {
+			held = CONNECTION_PACKETS
+		}
+
 		next: u64 = 0
 
 		for i in 0 ..< held {
-			next += 1 if dense else 1 + u64(rand.int_max(4))
+			switch spacing {
+			case 0:
+				next += 1
+			case 1:
+				next += 2
+			case:
+				next += 1 + u64(rand.int_max(4))
+			}
+
 			pns[i] = next
 		}
 
@@ -1867,18 +1924,19 @@ ack_work_per_octet_is_bounded :: proc(t: ^testing.T) {
 			size = K_MAX_DATAGRAM
 		}
 
-		at = ack_fuzz_frames(datagram[:size], kind, next)
+		at = ack_fuzz_frames(datagram[:size], kind, pns[:held])
 		if at == 0 {
 			continue
 		}
 
-		measure(t, "", pns[:held], datagram[:at], &worst)
+		measure(t, "", pns[:held], datagram[:at], &fuzz)
 	}
 
 	log.infof(
-		"the parse took at most %.2f steps an octet (known shapes %.2f), against %d",
-		worst,
+		"the parse took at most %.2f steps an octet (known shapes %.2f, the fuzz %.2f), against %d",
+		max(known, fuzz),
 		known,
+		fuzz,
 		ACK_WORK_PER_OCTET,
 	)
 }
