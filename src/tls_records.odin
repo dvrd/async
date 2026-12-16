@@ -304,10 +304,8 @@ tls_record_unit_give :: proc(source: ^TLS_Record_Source) {
 	assert(source.unit_home == TLS_UNIT_RECORDS)
 	shard := tls_record_shard(source.pool, source.worker, TLS_RECORD_BYTES)
 
-	for &record in source.unit {
-		budget.block_give(shard, record)
-		record = nil
-	}
+	budget.block_give_all(shard, source.unit[:])
+	source.unit = {}
 
 	source.unit_home, source.unit_held = 0, false
 }

@@ -634,6 +634,44 @@ block_give :: proc(pool: ^Block_Pool, block: [^]u8) {
 	if pool.fixed && sync.atomic_load(&pool.waiting) > 0 do block_pool_wake(pool, 1)
 }
 
+block_give_all :: proc(pool: ^Block_Pool, blocks: [][^]u8) {
+	if len(blocks) == 0 do return
+	if !pool.fixed || sync.atomic_load(&pool.owner) != block_thread_identity() {
+		for block in blocks do block_give(pool, block)
+		return
+	}
+
+	first, last: ^Block_Link
+
+	for block in blocks {
+		assert(block != nil)
+		block_held_check(pool, block, false)
+		sanitizer.address_unpoison(block[:size_of(Block_Link)])
+		sanitizer.address_poison(block[size_of(Block_Link):pool.block_bytes])
+		link := cast(^Block_Link)block
+		link.next = first
+		if first == nil do last = link
+		first = link
+	}
+
+	count := len(blocks)
+	pool.stats.given_home += count
+	block_out_add(pool, -count)
+	waiting := sync.atomic_load(&pool.waiting)
+
+	if block_pool_lend(pool) {
+		pool.stats.spilled += count
+		block_overflow_put(pool.overflow, first, last, count)
+		return
+	}
+
+	last.next = pool.spare
+	pool.spare = first
+	pool.spares += count
+	if block_pool_spill(pool) > 0 do return
+	if waiting > 0 do block_pool_wake(pool, count)
+}
+
 block_pool_lend :: proc(pool: ^Block_Pool) -> bool {
 	if !pool.fixed || pool.overflow == nil do return false
 	if sync.atomic_load(&pool.waiting) > 0 do return false

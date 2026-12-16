@@ -1068,3 +1068,45 @@ a_hot_worker_reaches_all_but_the_idle_workers_caches :: proc(t: ^testing.T) {
 	testing.expect_value(t, sharded_pool_keep(1000, 8), 2 * BLOCK_STEAL_BATCH)
 	testing.expect_value(t, sharded_pool_keep(30, 8), 2)
 }
+
+@(test)
+a_shared_pool_takes_back_given_blocks_in_one_put :: proc(t: ^testing.T) {
+	COUNT :: 12
+	region := fixed_region(COUNT, 64)
+	defer fixed_region_free(region)
+	pools: [2]Block_Pool
+	sharded: Sharded_Pool
+	initialized := sharded_pool_init_shared(&sharded, region, 64, pools[:])
+	testing.expect_value(t, initialized, Allocator_Error.None)
+	testing.expect(t, block_pool_ready(&pools[0], 6), "the first pool gathers six blocks")
+	blocks: [6][^]u8
+	for &block in blocks {
+		taken, error := block_take(&pools[0])
+		testing.expect_value(t, error, nil)
+		block = taken
+	}
+	testing.expect_value(t, sharded.overflow.spares, COUNT - 6)
+	block_give_all(&pools[0], blocks[:])
+	testing.expect_value(t, sharded.overflow.spares, COUNT)
+	testing.expect_value(t, pools[0].spares, 0)
+	testing.expect_value(t, pools[0].stats.spilled, 6)
+	testing.expect_value(t, pools[0].stats.given_home, 6)
+	testing.expect_value(t, block_pool_out(&pools[0]), 0)
+	block_give_all(&pools[0], nil)
+	testing.expect_value(t, sharded.overflow.spares, COUNT)
+
+	seen: map[uintptr]bool
+	defer delete(seen)
+	every: [COUNT][^]u8
+	testing.expect(t, block_pool_ready(&pools[1], COUNT), "the second pool gathers every block")
+	for &block in every {
+		taken, error := block_take(&pools[1])
+		testing.expect_value(t, error, nil)
+		testing.expect(t, !(uintptr(taken) in seen), "each block is handed out once")
+		seen[uintptr(taken)] = true
+		block = taken
+	}
+	block_give_all(&pools[1], every[:])
+	testing.expect_value(t, sharded.overflow.spares, COUNT)
+	sharded_pool_destroy(&sharded)
+}
