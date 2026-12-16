@@ -501,6 +501,9 @@ Field_Section :: struct {
 	_allocator:    mem.Allocator,
 	_storage:      []u8,
 	_fields:       []Field,
+	// Each field's name token (field_token), by its index in _fields: the
+	// decoder looks a name up at most once, when it first reads it.
+	_tokens:       []u8,
 	_limits:       Limits,
 	_count, _used: int,
 	_ready, _busy: bool,
@@ -525,9 +528,10 @@ section_init :: proc(s: ^Field_Section, limits: Limits, allocator: mem.Allocator
 		return allocation
 	}
 
+	// The fields and their tokens, in one block.
 	metadata, metadata_error := block_allocate(
 		allocator,
-		int(limits.fields) * size_of(Field),
+		section_metadata_bytes(int(limits.fields)),
 		align_of(Field),
 	)
 
@@ -537,9 +541,12 @@ section_init :: proc(s: ^Field_Section, limits: Limits, allocator: mem.Allocator
 	}
 
 	fields: []Field
+	tokens: []u8
 
 	if len(metadata) > 0 {
-		fields = (cast([^]Field)raw_data(metadata))[:int(limits.fields)]
+		count := int(limits.fields)
+		fields = (cast([^]Field)raw_data(metadata))[:count]
+		tokens = metadata[count * size_of(Field):][:count]
 	}
 
 	s^ = {
@@ -547,6 +554,7 @@ section_init :: proc(s: ^Field_Section, limits: Limits, allocator: mem.Allocator
 		_allocator = allocator,
 		_storage   = storage,
 		_fields    = fields,
+		_tokens    = tokens,
 		_limits    = limits,
 	}
 
@@ -571,6 +579,20 @@ section_fields :: proc(s: ^Field_Section) -> ([]Field, bool) {
 	return s._fields[:s._count], true
 }
 
+// The tokens of section_fields' fields, one each (field_token).
+section_tokens :: proc(s: ^Field_Section) -> ([]u8, bool) {
+	if !section_owns(s) || !s._ready || s._busy {
+		return nil, false
+	}
+
+	return s._tokens[:s._count], true
+}
+
+// The octets of a section's metadata block: count fields and their tokens.
+section_metadata_bytes :: proc(count: int) -> int {
+	return count * (size_of(Field) + 1)
+}
+
 section_destroy :: proc(s: ^Field_Section) {
 	if !section_owns(s) || s._busy {
 		return
@@ -579,7 +601,7 @@ section_destroy :: proc(s: ^Field_Section) {
 	storage, metadata, allocator :=
 		s._storage, mem.byte_slice(
 			raw_data(s._fields),
-			len(s._fields) * size_of(Field),
+			section_metadata_bytes(len(s._fields)),
 		), s._allocator
 	s^ = {}
 	// No owner access after the first callback: it may physically free s.
@@ -629,6 +651,9 @@ Decoder :: struct {
 	_required_min:                          u32,
 	_updates:                               u8,
 	_copied:                                u64,
+	// Literal names looked up in the static table (field_token), ever: one
+	// per literal name, none for a name an index gives.
+	_lookups:                               u64,
 }
 
 // initial_table_bytes is explicit compression context, normally RFC7541's4096.
@@ -771,7 +796,9 @@ decoder_feed :: proc(d: ^Decoder, src: []u8, end: bool, work: u32) -> Block_Resu
 	if bytes.alias(src, d._wire) { return { status = .Failed, error = .Overlapping_Buffers } }
 	if bytes.alias(src, s._storage) { return { status = .Failed, error = .Overlapping_Buffers } }
 
-	if bytes.alias(src, mem.byte_slice(raw_data(s._fields), len(s._fields) * size_of(Field))) {
+	metadata := mem.byte_slice(raw_data(s._fields), section_metadata_bytes(len(s._fields)))
+
+	if bytes.alias(src, metadata) {
 		return { status = .Failed, error = .Overlapping_Buffers }
 	}
 
@@ -1049,6 +1076,7 @@ decoder_token_apply :: proc(d: ^Decoder) -> (oversized: bool, error: Error) {
 	used := s._used
 	held := true
 	name: string
+	token := FIELD_TOKEN_NONE
 	// The least the entry's name and value measure together. A string the
 	// scratch does not hold (discard mode only) is longer than what it
 	// could have held; whether the table could still take the entry is
@@ -1076,6 +1104,7 @@ decoder_token_apply :: proc(d: ^Decoder) -> (oversized: bool, error: Error) {
 			}
 
 			name, _ = table_name(&d._table, index, s._storage[used:])
+			token = table_token(&d._table, index)
 			used += name_size
 		}
 
@@ -1099,6 +1128,13 @@ decoder_token_apply :: proc(d: ^Decoder) -> (oversized: bool, error: Error) {
 		name = value
 		at += count
 		used += len(value)
+
+		// A literal name is looked up once, here: the table entry it may
+		// make keeps the token for every later field that uses it.
+		if fits {
+			token = field_token(name)
+			d._lookups += 1
+		}
 	}
 
 	value, count, fits, value_error := decoder_string(s._storage[used:], src[at:], d._limits)
@@ -1134,6 +1170,7 @@ decoder_token_apply :: proc(d: ^Decoder) -> (oversized: bool, error: Error) {
 
 		s._used = used
 		s._fields[s._count] = field
+		s._tokens[s._count] = token
 		s._count += 1
 	}
 
@@ -1149,7 +1186,7 @@ decoder_token_apply :: proc(d: ^Decoder) -> (oversized: bool, error: Error) {
 			table_empty(&d._table)
 		} else if !decoder_charge(d, len(name) + len(value)) {
 			return false, .Limit_Exceeded
-		} else if failure = table_insert(&d._table, field); failure != nil {
+		} else if failure = table_insert(&d._table, field, token); failure != nil {
 			return false, failure
 		}
 	}
@@ -1192,6 +1229,7 @@ decoder_append :: proc(d: ^Decoder, index: u64) -> (oversized: bool, error: Erro
 	}
 
 	s._fields[s._count], _ = table_get(&d._table, index, s._storage[s._used:])
+	s._tokens[s._count] = table_token(&d._table, index)
 	s._used += size
 	s._count += 1
 

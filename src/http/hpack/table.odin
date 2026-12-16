@@ -6,6 +6,8 @@ import "core:mem"
 // value right after, either of which may continue at offset 0.
 Table_Entry :: struct {
 	offset, name_size, value_size: u32,
+	// The token of the entry's name (field_token).
+	token:                         u8,
 }
 
 // Stable-address, serialized, single owner. Do not copy, relocate or edit fields.
@@ -228,6 +230,15 @@ table_get :: proc(table: ^Table, index: u64, dst: []u8) -> (Field, bool) {
 	return { name = string(dst[:name_size]), value = string(dst[name_size:size]) }, true
 }
 
+// The token of the name at a live index (field_token).
+table_token :: proc(table: ^Table, index: u64) -> u8 {
+	if index <= STATIC_TABLE_SIZE {
+		return HPACK_STATIC_TOKENS[index - 1]
+	}
+
+	return table._entries[table_slot(table, int(index - STATIC_TABLE_SIZE - 1))].token
+}
+
 // table_get for the name alone: dst needs only the name's octets.
 table_name :: proc(table: ^Table, index: u64, dst: []u8) -> (string, bool) {
 	name_size, _, found := table_sizes(table, index)
@@ -283,7 +294,8 @@ table_find :: proc(table: ^Table, field: Field) -> (full, name: u64) {
 // so is a name/value that overlaps table storage (nothing here hands one out).
 // A valid ordinary entry larger than current max empties the table and succeeds
 // (RFC7541 section4.4). Raw octets are not HTTP field-semantic validation here.
-table_insert :: proc(table: ^Table, field: Field) -> Error {
+// token is the name's (field_token), or FIELD_TOKEN_UNKNOWN to look it up.
+table_insert :: proc(table: ^Table, field: Field, token := FIELD_TOKEN_UNKNOWN) -> Error {
 	if !table_owns(table) || field.never_indexed {
 		return .Invalid_Input
 	}
@@ -323,7 +335,8 @@ table_insert :: proc(table: ^Table, field: Field) -> Error {
 		slot -= len(table._entries)
 	}
 
-	table._entries[slot] = { u32(table._tail), u32(name_size), u32(value_size) }
+	entry_token := token if token != FIELD_TOKEN_UNKNOWN else field_token(field.name)
+	table._entries[slot] = { u32(table._tail), u32(name_size), u32(value_size), entry_token }
 	table_write(table, field.name)
 	table_write(table, field.value)
 	table._count += 1
@@ -570,6 +583,32 @@ HPACK_STATIC_TABLE := [?]Field {
 	{ "vary", "", false },
 	{ "via", "", false },
 	{ "www-authenticate", "", false },
+}
+
+// What a field's name is, without comparing it again: the static table's
+// index of the first entry with that name (RFC 7541 Appendix A), or
+// FIELD_TOKEN_NONE for a name no entry has. FIELD_TOKEN_UNKNOWN is never a
+// token: it asks for this lookup.
+field_token :: proc(name: string) -> u8 {
+	_, index := static_find({ name = name })
+
+	if index == 0 {
+		return FIELD_TOKEN_NONE
+	}
+
+	return u8(index)
+}
+
+FIELD_TOKEN_UNKNOWN :: u8(0)
+FIELD_TOKEN_NONE :: u8(255)
+
+// The token of each static entry's name: the first index with that name.
+@(rodata)
+HPACK_STATIC_TOKENS := [STATIC_TABLE_SIZE]u8 {
+	1, 2, 2, 4, 4, 6, 6, 8, 8, 8, 8, 8, 8, 8, 15, 16, 17, 18, 19, 20,
+	21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+	41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60,
+	61,
 }
 
 // Static table lookup without scanning: name length selects a few candidates,

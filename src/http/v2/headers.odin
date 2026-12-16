@@ -28,6 +28,9 @@ DEFAULT_HEADER_OPTIONS :: Header_Options {
 // repeated field line is malformed (headers_length).
 Header_Summary :: struct {
 	fields:                                    []hpack.Field,
+	// The fields' name tokens (hpack.field_token), one each, when the
+	// decoder gave them; empty otherwise.
+	tokens:                                    []u8,
 	method, scheme, authority, path, protocol: string,
 	// Presence is independent of a possibly empty generic URI authority.
 	authority_present:                         bool,
@@ -47,7 +50,7 @@ headers_validate :: proc(
 	Header_Summary,
 	Error,
 ) {
-	return headers_validate_internal(fields, kind, options, false)
+	return headers_validate_internal(fields, nil, kind, options, false)
 }
 
 headers_protocol_error :: proc() -> Error {
@@ -146,8 +149,54 @@ headers_length :: proc(s: string, prior: Maybe(u64)) -> (Maybe(u64), bool) {
 	return value, true
 }
 
+// The tokens (hpack.Field.token) of the names validation looks for: their
+// indices in the static table (RFC 7541 Appendix A).
+HEADERS_TOKEN_AUTHORITY :: u8(1)
+HEADERS_TOKEN_METHOD :: u8(2)
+HEADERS_TOKEN_PATH :: u8(4)
+HEADERS_TOKEN_SCHEME :: u8(6)
+HEADERS_TOKEN_STATUS :: u8(8)
+HEADERS_TOKEN_CONTENT_LENGTH :: u8(28)
+HEADERS_TOKEN_HOST :: u8(38)
+HEADERS_TOKEN_TRANSFER_ENCODING :: u8(57)
+
+// A name no static entry has: its octets after an optional leading ':'.
+headers_name_valid :: proc(name: string, pseudo: bool) -> bool {
+	token := name[1:] if pseudo else name
+
+	if len(token) == 0 {
+		return false
+	}
+
+	for i in 0 ..< len(token) {
+		if !headers_name_octets[token[i]] {
+			return false
+		}
+	}
+
+	return true
+}
+
+// A :status value (RFC 9113 section 8.3.2): three digits. RFC 9110 section
+// 15 processes a status outside 100..599 like a 5xx, so any three digits
+// from 100 to 999 pass; 101 does not, as HTTP/2 has no upgrade.
+headers_status :: proc(value: string) -> (u16, bool) {
+	if len(value) != 3 { return 0, false }
+	if value[0] < '1' { return 0, false }
+	if value[0] > '9' { return 0, false }
+	if !http.is_digit(value[1]) { return 0, false }
+	if !http.is_digit(value[2]) { return 0, false }
+
+	status := u16(value[0] - '0') * 100 + u16(value[1] - '0') * 10 + u16(value[2] - '0')
+
+	return status, status != 101
+}
+
+// tokens: the fields' name tokens (hpack.field_token), or empty to look
+// each name up.
 headers_validate_internal :: proc(
 	fields: []hpack.Field,
+	tokens: []u8,
 	kind: Header_Kind,
 	options: Header_Options,
 	ignore_connect_framing: bool,
@@ -161,8 +210,10 @@ headers_validate_internal :: proc(
 		return {}, error
 	}
 
+	assert(len(tokens) == 0 || len(tokens) == len(fields))
 	summary := Header_Summary {
 		fields     = fields,
+		tokens     = tokens,
 		list_bytes = list_bytes,
 	}
 
@@ -171,28 +222,20 @@ headers_validate_internal :: proc(
 	host: string
 	host_seen := false
 
-	for field in fields {
+	for field, at in fields {
 		name, value := field.name, field.value
 
 		if len(name) == 0 {
 			return {}, headers_protocol_error()
 		}
 
+		// A name the static table has is valid as it is, and its token
+		// says which it is; any other is checked octet by octet.
+		token := tokens[at] if len(tokens) > 0 else hpack.field_token(name)
 		pseudo := name[0] == ':'
-		token := name
 
-		if pseudo {
-			token = name[1:]
-		}
-
-		if len(token) == 0 {
+		if token == hpack.FIELD_TOKEN_NONE && !headers_name_valid(name, pseudo) {
 			return {}, headers_protocol_error()
-		}
-
-		for i in 0 ..< len(token) {
-			if !headers_name_octets[token[i]] {
-				return {}, headers_protocol_error()
-			}
 		}
 
 		if len(value) > 0 && (http.is_blank(value[0]) || http.is_blank(value[len(value) - 1])) {
@@ -212,45 +255,38 @@ headers_validate_internal :: proc(
 
 			bit: u8
 
-			switch name {
-			case ":method":
+			switch token {
+			case HEADERS_TOKEN_METHOD:
 				bit = 1
 				summary.method = value
-			case ":scheme":
+			case HEADERS_TOKEN_SCHEME:
 				bit = 2
 				summary.scheme = value
-			case ":authority":
+			case HEADERS_TOKEN_AUTHORITY:
 				bit = 4
 				summary.authority = value
 				summary.authority_present = true
-			case ":path":
+			case HEADERS_TOKEN_PATH:
 				bit = 8
 				summary.path = value
-			case ":status":
+			case HEADERS_TOKEN_STATUS:
 				bit = 16
+				status, valid := headers_status(value)
 
-				// RFC 9110 15: a status outside 100..599 is processed like a
-				// 5xx, so any three digits from 100 to 999 pass; RFC 9113
-				// 8.1.1 makes only a value that is not three digits malformed.
-				if len(value) != 3 { return {}, headers_protocol_error() }
-				if value[0] < '1' { return {}, headers_protocol_error() }
-				if value[0] > '9' { return {}, headers_protocol_error() }
-				if !http.is_digit(value[1]) { return {}, headers_protocol_error() }
-				if !http.is_digit(value[2]) { return {}, headers_protocol_error() }
-
-				summary.status =
-					u16(value[0] - '0') * 100 +
-					u16(value[1] - '0') * 10 +
-					u16(value[2] - '0')
-
-				if summary.status == 101 {
+				if !valid {
 					return {}, headers_protocol_error()
 				}
-			case ":protocol":
+
+				summary.status = status
+			case hpack.FIELD_TOKEN_NONE:
+				if name != ":protocol" {
+					return {}, headers_protocol_error()
+				}
+
 				bit = 32
 				summary.protocol = value
 			case:
-				return {}, headers_protocol_error()
+				unreachable()
 			}
 
 			if seen & bit != 0 || kind == .Request && bit == 16 || kind == .Response && bit != 16 {
@@ -258,47 +294,51 @@ headers_validate_internal :: proc(
 			}
 
 			seen |= bit
-		} else {
-			regular = true
+			continue
+		}
 
-			// RFC 9110 section 6.5.1: no field that frames, routes,
-			// authenticates or carries cookies, in either direction (the
-			// rule HTTP/1.1 and HTTP/3 share).
-			if kind == .Trailers && http.trailer_field_forbidden(name) {
+		regular = true
+
+		// RFC 9110 section 6.5.1: no field that frames, routes,
+		// authenticates or carries cookies, in either direction (the
+		// rule HTTP/1.1 and HTTP/3 share).
+		if kind == .Trailers && http.trailer_field_forbidden(name) {
+			return {}, headers_protocol_error()
+		}
+
+		switch token {
+		case HEADERS_TOKEN_TRANSFER_ENCODING:
+			if !ignore_connect_framing {
+				return {}, headers_protocol_error()
+			}
+		case HEADERS_TOKEN_HOST:
+			if kind == .Trailers || host_seen {
 				return {}, headers_protocol_error()
 			}
 
+			host = value
+			host_seen = true
+		case HEADERS_TOKEN_CONTENT_LENGTH:
+			if kind == .Trailers {
+				return {}, headers_protocol_error()
+			}
+
+			if !ignore_connect_framing {
+				length, ok := headers_length(value, summary.content_length)
+
+				if !ok {
+					return {}, headers_protocol_error()
+				}
+
+				summary.content_length = length
+			}
+		case hpack.FIELD_TOKEN_NONE:
 			switch name {
 			case "connection", "proxy-connection", "keep-alive", "upgrade":
 				return {}, headers_protocol_error()
-			case "transfer-encoding":
-				if !ignore_connect_framing {
-					return {}, headers_protocol_error()
-				}
 			case "te":
 				if kind != .Request || !http.ascii_equal_fold(value, "trailers") {
 					return {}, headers_protocol_error()
-				}
-			case "host":
-				if kind == .Trailers || host_seen {
-					return {}, headers_protocol_error()
-				}
-
-				host = value
-				host_seen = true
-			case "content-length":
-				if kind == .Trailers {
-					return {}, headers_protocol_error()
-				}
-
-				if !ignore_connect_framing {
-					length, ok := headers_length(value, summary.content_length)
-
-					if !ok {
-						return {}, headers_protocol_error()
-					}
-
-					summary.content_length = length
 				}
 			}
 		}
@@ -311,6 +351,10 @@ headers_validate_internal :: proc(
 
 		connect := summary.method == "CONNECT"
 		extended := seen & 32 != 0
+		// An http or https target URI (RFC 9110 section 4.2).
+		web :=
+			http.ascii_equal_fold(summary.scheme, "http") ||
+			http.ascii_equal_fold(summary.scheme, "https")
 
 		if extended &&
 		   (!connect || !options.extended_connect_enabled || !headers_token(summary.protocol)) {
@@ -339,8 +383,7 @@ headers_validate_internal :: proc(
 					return {}, headers_protocol_error()
 				}
 
-				if http.ascii_equal_fold(summary.scheme, "http") ||
-				   http.ascii_equal_fold(summary.scheme, "https") {
+				if web {
 					if len(summary.path) == 0 || summary.path[0] != '/' {
 						return {}, headers_protocol_error()
 					}
@@ -352,14 +395,8 @@ headers_validate_internal :: proc(
 			}
 		}
 
-		allow_userinfo :=
-			!http.ascii_equal_fold(summary.scheme, "http") &&
-				!http.ascii_equal_fold(summary.scheme, "https") &&
-				!connect
-		allow_empty_host :=
-			!http.ascii_equal_fold(summary.scheme, "http") &&
-			!http.ascii_equal_fold(summary.scheme, "https") &&
-			!(connect && !extended)
+		allow_userinfo := !web && !connect
+		allow_empty_host := !web && !(connect && !extended)
 		authority: http.Field_Authority
 
 		if seen & 4 != 0 {
@@ -388,12 +425,7 @@ headers_validate_internal :: proc(
 
 		// HTTP(S) target URIs require a nonempty authority; Host fallback is
 		// accepted for translated requests. Other schemes may have none.
-		if (
-			http.ascii_equal_fold(summary.scheme, "http") ||
-				http.ascii_equal_fold(summary.scheme, "https")
-		) &&
-		   seen & 4 == 0 &&
-		   !host_seen {
+		if web && seen & 4 == 0 && !host_seen {
 			return {}, headers_protocol_error()
 		}
 	}
@@ -1176,11 +1208,13 @@ message_init :: proc(
 // owning section. On every rejection both state and input remain unchanged.
 // Resource failure does not imply HPACK synchronization: finish decoding or
 // close the connection before discarding an oversized compressed field block.
+// tokens: the fields' name tokens, as headers_validate_internal takes them.
 message_headers :: proc(
 	state: ^Message_State,
 	fields: []hpack.Field,
 	end_stream: bool,
 	options := DEFAULT_HEADER_OPTIONS,
+	tokens: []u8 = nil,
 ) -> (
 	Header_Summary,
 	Error,
@@ -1222,7 +1256,13 @@ message_headers :: proc(
 		}
 	}
 
-	summary, error := headers_validate_internal(fields, kind, options, ignore_connect_framing)
+	summary, error := headers_validate_internal(
+		fields,
+		tokens,
+		kind,
+		options,
+		ignore_connect_framing,
+	)
 
 	if error != nil {
 		return {}, error

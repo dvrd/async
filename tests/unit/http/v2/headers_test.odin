@@ -1284,3 +1284,68 @@ h2_promise_block_takes_what_its_fields_need :: proc(t: ^testing.T) {
 	testing.expectf(t, held < 2048, "%d octets held for one promise", held)
 	assert(connection_destroy(c) == nil)
 }
+
+// Validation reads a field's name through its token (hpack.field_token) when
+// the decoder gave one, and looks each name up otherwise: both give the same
+// verdict and the same summary, for sections that pass and for each way one
+// fails on a name.
+@(test)
+h2_headers_tokens_validate_as_names :: proc(t: ^testing.T) {
+	Case :: struct {
+		kind:   Header_Kind,
+		fields: []hpack.Field,
+	}
+	get := []hpack.Field{
+		{name = ":method", value = "GET"},
+		{name = ":scheme", value = "https"},
+		{name = ":path", value = "/a"},
+		{name = ":authority", value = "a.example"},
+		{name = "user-agent", value = "x"},
+		{name = "content-length", value = "0"},
+		{name = "x-custom", value = "1"},
+	}
+	cases := []Case{
+		{.Request, get},
+		{.Request, {{name = ":method", value = "GET"}, {name = ":scheme", value = "http"}, {name = ":path", value = "/"}, {name = "host", value = "b.example"}}},
+		{.Request, {{name = ":method", value = "CONNECT"}, {name = ":authority", value = "c.example:443"}}},
+		{.Request, {{name = ":method", value = "GET"}, {name = ":protocol", value = "websocket"}, {name = ":scheme", value = "https"}, {name = ":path", value = "/"}, {name = ":authority", value = "a"}}},
+		{.Request, {{name = ":method", value = "GET"}, {name = ":scheme", value = "https"}, {name = ":path", value = "/"}, {name = ":authority", value = "a"}, {name = "te", value = "trailers"}}},
+		{.Request, {{name = ":method", value = "GET"}, {name = ":scheme", value = "https"}, {name = ":path", value = "/"}, {name = ":authority", value = "a"}, {name = "te", value = "gzip"}}},
+		{.Request, {{name = ":method", value = "GET"}, {name = ":scheme", value = "https"}, {name = ":path", value = "/"}, {name = ":authority", value = "a"}, {name = "connection", value = "close"}}},
+		{.Request, {{name = ":method", value = "GET"}, {name = ":scheme", value = "https"}, {name = ":path", value = "/"}, {name = ":authority", value = "a"}, {name = "transfer-encoding", value = "chunked"}}},
+		{.Request, {{name = ":method", value = "GET"}, {name = ":scheme", value = "https"}, {name = ":path", value = "/"}, {name = ":authority", value = "a"}, {name = "Content-Length", value = "1"}}},
+		{.Request, {{name = ":method", value = "GET"}, {name = ":unknown", value = "1"}, {name = ":scheme", value = "https"}, {name = ":path", value = "/"}}},
+		{.Request, {{name = ":method", value = "GET"}, {name = ":status", value = "200"}, {name = ":scheme", value = "https"}, {name = ":path", value = "/"}}},
+		{.Request, {{name = ":method", value = "GET"}, {name = ":scheme", value = "https"}, {name = ":path", value = "/"}, {name = ":authority", value = "a"}, {name = "host", value = "a"}, {name = "host", value = "a"}}},
+		{.Response, {{name = ":status", value = "200"}, {name = "content-length", value = "5"}, {name = "date", value = "x"}}},
+		{.Response, {{name = ":status", value = "101"}}},
+		{.Response, {{name = ":status", value = "20"}}},
+		{.Trailers, {{name = "x-sum", value = "1"}}},
+		{.Trailers, {{name = "content-length", value = "1"}}},
+		{.Trailers, {{name = "host", value = "a"}}},
+	}
+	options := DEFAULT_HEADER_OPTIONS
+	options.extended_connect_enabled = true
+	for c, n in cases {
+		tokens := make([]u8, len(c.fields))
+		defer delete(tokens)
+		for field, i in c.fields {
+			tokens[i] = hpack.field_token(field.name)
+		}
+		looked, looked_error := headers_validate_internal(c.fields, nil, c.kind, options, false)
+		read, read_error := headers_validate_internal(c.fields, tokens, c.kind, options, false)
+		testing.expectf(t, looked_error == read_error, "case %d: %v against %v", n, looked_error, read_error)
+		same :=
+			len(looked.fields) == len(read.fields) &&
+			looked.method == read.method &&
+			looked.scheme == read.scheme &&
+			looked.authority == read.authority &&
+			looked.authority_present == read.authority_present &&
+			looked.path == read.path &&
+			looked.protocol == read.protocol &&
+			looked.status == read.status &&
+			looked.content_length == read.content_length &&
+			looked.list_bytes == read.list_bytes
+		testing.expectf(t, same, "case %d: the summaries differ", n)
+	}
+}

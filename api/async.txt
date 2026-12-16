@@ -1767,6 +1767,7 @@ internal	H2_Handler	type	#type proc(server: ^H2_Server, request: ^H2_Request, us
 internal	H2_Header_Summary	alias	http2_api.Header_Summary
 internal	H2_Header_Summary	target	struct
 internal	H2_Header_Summary.fields	field	[]hpack.Field
+internal	H2_Header_Summary.tokens	field	[]u8
 internal	H2_Header_Summary.method	field	string
 internal	H2_Header_Summary.scheme	field	string
 internal	H2_Header_Summary.authority	field	string

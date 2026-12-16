@@ -1744,7 +1744,6 @@ hpack_discard_mode_copy_is_bounded :: proc(t: ^testing.T) {
 
 	// One entry of 4000 + 0 + 32 octets whose name is 4000 octets.
 	first := make([dynamic]u8, 0, 4005, rt.heap_allocator())
-	defer delete(first)
 	append(&first, 0x40, 0x7f, 0xa1, 0x1e)
 	for _ in 0 ..< 4000 {
 		append(&first, 'a')
@@ -3080,4 +3079,62 @@ decoder_table_growth_refused_is_an_allocation_failure :: proc(t: ^testing.T) {
 	testing.expect_value(t, decoder_begin(&d, &s), Error(HPACK_Error.Poisoned))
 	decoder_destroy(&d)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
+}
+
+// Every decoded field carries its name's token (field_token): an indexed
+// field and a literal with an indexed name take it from the table, a literal
+// name is looked up once, and the entry it makes keeps the token, so a later
+// block that indexes those entries looks nothing up. Here the first block
+// looks up its two literal names ("content-length" sent as a string, and a
+// name no static entry has); the second, which indexes every entry the first
+// made, looks up none.
+@(test)
+hpack_decoded_fields_carry_their_tokens :: proc(t: ^testing.T) {
+	d: Decoder
+	s: Field_Section
+	testing.expect_value(t, decoder_init(&d, DEFAULT_LIMITS, 4096, rt.heap_allocator()), nil)
+	defer decoder_destroy(&d)
+	testing.expect_value(t, section_init(&s, DEFAULT_LIMITS, rt.heap_allocator()), nil)
+	defer section_destroy(&s)
+	first := [?]u8{
+		0x82, // :method GET
+		0x41, 3, 'a', '.', 'b', // :authority, indexed name, incremental
+		0x40, 14, 'c', 'o', 'n', 't', 'e', 'n', 't', '-', 'l', 'e', 'n', 'g', 't', 'h', 1, '2',
+		0x40, 3, 'x', '-', 'y', 1, 'z', // a literal name no static entry has
+	}
+	testing.expect_value(t, block_test_decode(&d, &s, first[:]).status, Block_Status.Ready)
+	tokens, ok := section_tokens(&s)
+	testing.expect(t, ok, "the section is ready")
+	testing.expect_value(t, len(tokens), 4)
+	want := [4]u8{2, 1, 28, FIELD_TOKEN_NONE}
+	for token, i in tokens {
+		testing.expectf(t, token == want[i], "field %d: token %d, want %d", i, token, want[i])
+	}
+	testing.expect_value(t, d._lookups, u64(2))
+	testing.expect_value(t, section_reset(&s), nil)
+
+	// The dynamic table, newest first: x-y (62), content-length (63), :authority (64).
+	second := []u8{0xbe, 0xbf, 0xc0}
+	testing.expect_value(t, block_test_decode(&d, &s, second).status, Block_Status.Ready)
+	tokens, ok = section_tokens(&s)
+	testing.expect(t, ok, "the section is ready")
+	again := [3]u8{FIELD_TOKEN_NONE, 28, 1}
+	for token, i in tokens {
+		testing.expectf(t, token == again[i], "field %d: token %d, want %d", i, token, again[i])
+	}
+	testing.expect_value(t, d._lookups, u64(2))
+}
+
+// field_token is the static table's first index with the name, whatever the
+// value, and FIELD_TOKEN_NONE for any other name, an upper-case one included.
+@(test)
+hpack_field_token_names_the_first_static_entry :: proc(t: ^testing.T) {
+	for entry, i in HPACK_STATIC_TABLE {
+		token := field_token(entry.name)
+		testing.expect_value(t, token, HPACK_STATIC_TOKENS[i])
+		testing.expect_value(t, HPACK_STATIC_TABLE[token - 1].name, entry.name)
+	}
+	testing.expect_value(t, field_token("Content-Length"), FIELD_TOKEN_NONE)
+	testing.expect_value(t, field_token(":protocol"), FIELD_TOKEN_NONE)
+	testing.expect_value(t, field_token(""), FIELD_TOKEN_NONE)
 }

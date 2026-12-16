@@ -2749,6 +2749,27 @@ headers_owner_fields :: proc(owner: ^Headers_Owner) -> ([]hpack.Field, bool) {
 	return hpack.section_fields(&slot.section)
 }
 
+// headers_owner_fields and the fields' name tokens (hpack.section_tokens).
+headers_owner_section :: proc(owner: ^Headers_Owner) -> ([]hpack.Field, []u8, bool) {
+	if owner == nil || owner._pool == nil {
+		return nil, nil, false
+	}
+
+	pool := owner._pool
+	sync.mutex_lock(&pool._mu)
+	defer sync.mutex_unlock(&pool._mu)
+	slot := pool_header_slot(pool, owner^)
+
+	if slot == nil {
+		return nil, nil, false
+	}
+
+	fields, ready := hpack.section_fields(&slot.section)
+	tokens, _ := hpack.section_tokens(&slot.section)
+
+	return fields, tokens, ready
+}
+
 // An internal decoder borrow must be aborted/completed first. Rejection keeps
 // the exact owner alive. Published immutable header owners have no busy decoder.
 headers_owner_destroy :: proc(owner: ^Headers_Owner) -> Error {
