@@ -1131,6 +1131,16 @@ ws_session_destroy :: proc(s: ^WS_Session) {
 	s^ = {}
 }
 
+// The transport the session ran over is gone with its connection, while
+// the handler still holds the session: the session forgets it and is
+// finished, so whatever is called on it later (its ws_session_destroy, from
+// any thread) touches only its own storage.
+ws_session_orphan :: proc(s: ^WS_Session) {
+	s._transport = .None
+	s._tunnel = nil
+	s._phase = .Finished
+}
+
 // ---------------------------------------------------------------------------
 // The engine.
 

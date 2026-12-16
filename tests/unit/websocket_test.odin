@@ -165,6 +165,27 @@ ws_test_runtime :: proc(t: ^testing.T, r: ^Runtime) {
 	testing.expect(t, init(r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 }
 
+// A session whose transport went with its connection forgets it: no task
+// owns it any more, it is finished, and its destroy, from any caller,
+// touches only its own storage.
+@(test)
+ws_session_orphan_forgets_the_transport :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer testing.expect(t, destroy(&r) == nil)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	ws_memory_session(t, &s, &r, &m, .Server, {})
+	testing.expect_value(t, s._transport, WS_Transport.Custom)
+	ws_session_orphan(&s)
+	testing.expect_value(t, s._transport, WS_Transport.None)
+	testing.expect(t, ws_owner_task(&s) == nil, "a task owns the orphan")
+	testing.expect_value(t, s._phase, WS_Phase.Finished)
+	ws_session_destroy(&s)
+	testing.expect(t, !ws_session_valid(&s), "the orphan was destroyed")
+}
+
 // What the peer sends while the session drains its side lands in the
 // input as any read does: the input's high-water mark covers it, so the
 // destroy's wipe reaches those octets too.
