@@ -11,6 +11,7 @@ import "core:strings"
 import "core:testing"
 import "core:time"
 import "shared:async/budget"
+import "shared:async/http"
 import "shared:async/quic"
 import sim "../../../tests/support/quic_sim"
 import "shared:async/tls"
@@ -3427,4 +3428,72 @@ wipe_block_serve :: proc(t: ^testing.T, answer: Wipe_Block_Answer) -> int {
 	link := size_of(budget.Block_Link)
 	testing.expectf(t, mem.check_zero(pool.region[link:]), "%v: the block went back holding the request's octets", answer)
 	return wire
+}
+
+// The walk over the response accounts that a handler's run brackets
+// (live_rate_accounts) is left out when it is at the millisecond of the last
+// one: a run of passes, handlers and per-response ticks in random order, over
+// a clock that moves by 0 or 1 ms, leaves every account as a walk made each
+// time leaves it.
+@(test)
+h3_rate_walk_at_the_same_millisecond_changes_nothing :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	defer live_slots_free(s)
+	slots: [LIVE_SLOT_PAGE]^In_Stream
+	shadow: [LIVE_SLOT_PAGE]http.Rate_Account
+
+	for i in 0 ..< LIVE_SLOT_PAGE {
+		slot, exhausted := live_slot_claim(s, u64(4 * i))
+		testing.expect(t, slot != nil && !exhausted)
+		slots[i] = slot
+	}
+
+	seed := u64(0x9e3779b97f4a7c15)
+	next :: proc(seed: ^u64) -> u64 {
+		seed^ = seed^ * 6364136223846793005 + 1442695040888963407
+		return seed^ >> 33
+	}
+
+	now := i64(1000)
+	skipped := 0
+
+	for _ in 0 ..< 20_000 {
+		switch next(&seed) % 4 {
+		case 0:
+			now += i64(next(&seed) % 2)
+		case 1, 2:
+			// A handler's run: ticked before, skipped after.
+			skip := next(&seed) % 2 == 1
+			walked := s.rate_walked && s.rate_walked_ms == now
+			if walked { skipped += 1 }
+			live_rate_accounts(s, now, skip)
+
+			for slot, i in slots {
+				if !slot.rate_started { continue }
+				if skip {
+					http.rate_skip(&shadow[i], now * i64(time.Millisecond))
+				} else {
+					http.rate_tick(&shadow[i], now * i64(time.Millisecond), shadow[i].waiting)
+				}
+			}
+		case 3:
+			// A response's own tick (live_response_rate): a refused write
+			// starts its account, as live_write_response does.
+			i := int(next(&seed) % LIVE_SLOT_PAGE)
+			blocked := next(&seed) % 2 == 1
+			if blocked { slots[i].rate_started = true }
+			http.rate_tick(&slots[i].rate, now * i64(time.Millisecond), blocked)
+			http.rate_tick(&shadow[i], now * i64(time.Millisecond), blocked)
+		}
+
+		for slot, i in slots {
+			if slot.rate != shadow[i] {
+				testing.expect_value(t, slot.rate, shadow[i])
+				return
+			}
+		}
+	}
+
+	testing.expect(t, skipped > 1000, "the run never repeated a millisecond")
 }

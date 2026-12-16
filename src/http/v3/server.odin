@@ -805,6 +805,10 @@ Live :: struct {
 	unproductive_left:                                         int,
 	unproductive_at:                                           i64,
 	unproductive_ready:                                        bool,
+	// The millisecond (transport_now) of the last walk over the response
+	// accounts (live_rate_accounts), once there was one.
+	rate_walked_ms:                                            i64,
+	rate_walked:                                               bool,
 	// Whether request_idle_timeout already sent GOAWAY for it.
 	request_idle_closing:                                      bool,
 	// max_connection_duration already sent GOAWAY for it.

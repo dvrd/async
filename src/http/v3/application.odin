@@ -2060,7 +2060,21 @@ live_pump_application :: proc(s: ^Live) {
 // is (before a handler runs), or skips the time since that tick (after it):
 // a handler's run is the server's time, not the client's, as HTTP/1.1
 // (h1_transfer_resume) and HTTP/2 (h2_server_rate_accounts) keep it out.
+//
+// A walk at the millisecond of the last walk changes nothing, and is not
+// made: an account the walk would change is one waited on (waiting) whose
+// last tick is before now. waiting is set only by a tick, which sets last to
+// its own time, and every tick since the last walk was at its millisecond or
+// later, as was the walk itself; so each waiting account was ticked at now or
+// later already. The handlers of one pass mostly run within one millisecond,
+// so the pass walks the slots about once, not twice a handler.
 live_rate_accounts :: proc(s: ^Live, now: i64, skip: bool) {
+	if s.rate_walked && now == s.rate_walked_ms {
+		return
+	}
+
+	s.rate_walked = true
+	s.rate_walked_ms = now
 	at := now * i64(time.Millisecond)
 
 	for slot_at in 0 ..< LIVE_STREAMS {
