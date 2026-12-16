@@ -2164,6 +2164,9 @@ live_pump_application :: proc(s: ^Live) {
 // later already. The handlers of one pass mostly run within one millisecond,
 // so the pass walks the slots about once, not twice a handler.
 live_rate_accounts :: proc(s: ^Live, now: i64, skip: bool) {
+	// The argument holds on a clock that never goes back.
+	assert(!s.rate_walked || now >= s.rate_walked_ms)
+
 	if s.rate_walked && now == s.rate_walked_ms {
 		return
 	}

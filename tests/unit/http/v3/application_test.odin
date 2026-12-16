@@ -3474,9 +3474,10 @@ wipe_block_serve :: proc(t: ^testing.T, answer: Wipe_Block_Answer) -> int {
 
 // The walk over the response accounts that a handler's run brackets
 // (live_rate_accounts) is left out when it is at the millisecond of the last
-// one: a run of passes, handlers and per-response ticks in random order, over
-// a clock that moves by 0 or 1 ms, leaves every account as a walk made each
-// time leaves it.
+// one: a run of passes, handlers, per-response ticks and payments, accounts
+// emptied, slots cleared and claimed again, in random order, over a clock that
+// stands, steps a millisecond or jumps but never goes back, leaves every
+// account charging as a walk made each time leaves it (rate_accounts_alike).
 @(test)
 h3_rate_walk_at_the_same_millisecond_changes_nothing :: proc(t: ^testing.T) {
 	s := new(Live)
@@ -3499,11 +3500,22 @@ h3_rate_walk_at_the_same_millisecond_changes_nothing :: proc(t: ^testing.T) {
 
 	now := i64(1000)
 	skipped := 0
+	next_id := u64(4 * LIVE_SLOT_PAGE)
 
-	for _ in 0 ..< 20_000 {
-		switch next(&seed) % 4 {
+	for _ in 0 ..< 40_000 {
+		switch next(&seed) % 7 {
 		case 0:
-			now += i64(next(&seed) % 2)
+			// The clock stands, steps a millisecond, or jumps (a stalled
+			// turn); it never goes back, which the walk's argument needs.
+			before := now
+			switch next(&seed) % 3 {
+			case 0:
+			case 1:
+				now += 1
+			case 2:
+				now += 2 + i64(next(&seed) % 2000)
+			}
+			testing.expect(t, now >= before)
 		case 1, 2:
 			// A handler's run: ticked before, skipped after.
 			skip := next(&seed) % 2 == 1
@@ -3521,16 +3533,42 @@ h3_rate_walk_at_the_same_millisecond_changes_nothing :: proc(t: ^testing.T) {
 			}
 		case 3:
 			// A response's own tick (live_response_rate): a refused write
-			// starts its account, as live_write_response does.
+			// starts its account, as live_write_response does, then the
+			// octets taken pay it down at its rate.
 			i := int(next(&seed) % LIVE_SLOT_PAGE)
 			blocked := next(&seed) % 2 == 1
 			if blocked { slots[i].rate_started = true }
+			slots[i].rate.rate, shadow[i].rate = 1000, 1000
+			slots[i].rate.grace, shadow[i].grace = time.Second, time.Second
 			http.rate_tick(&slots[i].rate, now * i64(time.Millisecond), blocked)
 			http.rate_tick(&shadow[i], now * i64(time.Millisecond), blocked)
+			octets := i64(next(&seed) % 3000)
+			http.rate_pay(&slots[i].rate, octets)
+			http.rate_pay(&shadow[i], octets)
+		case 4:
+			// The rule turned off for a response (a negative rate): its
+			// account is emptied, as live_response_rate does.
+			i := int(next(&seed) % LIVE_SLOT_PAGE)
+			slots[i].rate = {}
+			shadow[i] = {}
+		case 5:
+			// A slot cleared and claimed again for the next stream: the
+			// lowest free slot, the same one, with an empty account.
+			i := int(next(&seed) % LIVE_SLOT_PAGE)
+			live_slot_clear(s, slots[i])
+			slot, exhausted := live_slot_claim(s, next_id)
+			next_id += 4
+			testing.expect(t, slot == slots[i] && !exhausted, "not the slot cleared")
+			shadow[i] = {}
+		case 6:
+			// Another account's tick at the same time, refused or not.
+			i := int(next(&seed) % LIVE_SLOT_PAGE)
+			http.rate_tick(&slots[i].rate, now * i64(time.Millisecond), slots[i].rate_blocked)
+			http.rate_tick(&shadow[i], now * i64(time.Millisecond), slots[i].rate_blocked)
 		}
 
 		for slot, i in slots {
-			if slot.rate != shadow[i] {
+			if !rate_accounts_alike(slot.rate, shadow[i]) {
 				testing.expect_value(t, slot.rate, shadow[i])
 				return
 			}
@@ -3538,6 +3576,20 @@ h3_rate_walk_at_the_same_millisecond_changes_nothing :: proc(t: ^testing.T) {
 	}
 
 	testing.expect(t, skipped > 1000, "the run never repeated a millisecond")
+}
+
+// Whether two accounts charge alike from here on: the same rate, grace, debt,
+// charge and gate, and the same last tick while waiting. An account not
+// waiting is charged nothing at its next tick whatever its last tick was, and
+// the tick that starts a wait sets it.
+rate_accounts_alike :: proc(a, b: http.Rate_Account) -> bool {
+	if a.rate != b.rate { return false }
+	if a.grace != b.grace { return false }
+	if a.debt != b.debt { return false }
+	if a.charged != b.charged { return false }
+	if a.waiting != b.waiting { return false }
+
+	return !a.waiting || a.last == b.last
 }
 
 // A response's head, its body's DATA frames and the stream's end go to the
