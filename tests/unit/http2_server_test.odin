@@ -3879,6 +3879,32 @@ h2_server_release_does_not_remember_a_closed_stream_again :: proc(t: ^testing.T)
 	testing.expect_value(t, d.reap_count, 0)
 }
 
+// A stream the reap list cannot take when its request closes (the list at
+// reap_max) is not taken as remembered: the request's release tries again,
+// so the stream is still reaped.
+@(test)
+h2_server_release_remembers_a_stream_the_full_list_dropped :: proc(t: ^testing.T) {
+	f: H2_Sched
+	f.answer[0] = -1
+	h2_sched_init(&f, 1)
+	defer h2_sched_destroy(&f)
+	s := f.s
+	d := &s._driver
+	st := h2_sched_stream(&f, 1)
+	for i in 0 ..< d.reap_max {
+		d.reap[i] = {owner_id = 9, slot = u32(i), generation = 1, stream_id = u32(101 + 2 * i)}
+	}
+	d.reap_count = d.reap_max
+	h2_server_close(s, st, true)
+	testing.expect(t, !st.remembered, "the full list did not take it")
+
+	d.reap_count = 0
+	handle := st.handle
+	h2_server_release(s, st)
+	testing.expect_value(t, d.reap_count, 1)
+	testing.expect_value(t, d.reap[0], handle)
+}
+
 // A handler may keep a request the client reset (.Waiting). Its stream is
 // reaped meanwhile, and the engine gives its slot to the next stream; the
 // request is still found by its id, which names its slot in the server, and

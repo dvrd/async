@@ -2265,15 +2265,16 @@ h2_driver_date :: proc(d: ^H2_Driver) -> string {
 H2_DATE_SHAPE :: "Thu, 01 Jan 1970 00:00:00 GMT"
 #assert(len(H2_DATE_SHAPE) == http.DATE_LENGTH)
 
-// Remembers a finished stream for connection_reap (Saba 237-253).
-h2_driver_remember :: proc(d: ^H2_Driver, handle: http2.Stream_Handle) {
+// Remembers a finished stream for connection_reap (Saba 237-253): true when
+// the stream is on the list, false when the list could not take it.
+h2_driver_remember :: proc(d: ^H2_Driver, handle: http2.Stream_Handle) -> bool {
 	if handle.stream_id == 0 {
-		return
+		return false
 	}
 
 	for index in 0 ..< d.reap_count {
 		if d.reap[index] == handle {
-			return
+			return true
 		}
 	}
 
@@ -2291,14 +2292,17 @@ h2_driver_remember :: proc(d: ^H2_Driver, handle: http2.Stream_Handle) {
 
 			d.failed = true
 			h2_driver_record(d, failure)
-			return
+			return false
 		}
 	}
 
 	if d.reap_count < len(d.reap) {
 		d.reap[d.reap_count] = handle
 		d.reap_count += 1
+		return true
 	}
+
+	return false
 }
 
 // Returns finished streams' metadata to the engine (Saba h2_settle 257-290).
@@ -3597,8 +3601,9 @@ H2_Server_Stream :: struct {
 	// Answered within a handler's call (h2_server_answer): the deadline is
 	// set at the request's next visit, on the clock read after the handlers.
 	deadline_pending:         bool,
-	// The stream went to the driver's reap list when the request closed
-	// (h2_server_close), so its release does not look for it there again.
+	// The stream is on the driver's reap list since the request closed
+	// (h2_server_close), so its release does not look for it there again;
+	// false when the list could not take it, and the release tries again.
 	remembered:               bool,
 	// The response's chunks and frames the engine held, and the DATA octets
 	// it had framed, at the last output pass: fewer held or more framed now
@@ -4597,8 +4602,7 @@ h2_server_close :: proc(s: ^H2_Server, st: ^H2_Server_Stream, reset: bool) {
 		h2_input_discard(d, &state.input)
 	}
 
-	h2_driver_remember(d, st.handle)
-	st.remembered = true
+	st.remembered = h2_driver_remember(d, st.handle)
 	d.idle_deadline = h2_driver_idle(d)
 }
 

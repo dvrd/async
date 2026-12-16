@@ -3697,7 +3697,7 @@ internal	h2_driver_pump	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_read	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_reap	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_record	proc	proc(d: ^H2_Driver, error: Error)
-internal	h2_driver_remember	proc	proc(d: ^H2_Driver, handle: http2.Stream_Handle)
+internal	h2_driver_remember	proc	proc(d: ^H2_Driver, handle: http2.Stream_Handle) -> bool
 internal	h2_driver_response_fields	proc	proc(d: ^H2_Driver, status: int, headers: []http.Header, content_length: i64, with_length: bool, method := "", date := "") -> ([]hpack.Field, bool)
 internal	h2_driver_response_fields_settle	proc	proc(d: ^H2_Driver)
 internal	h2_driver_shutdown	proc	proc(d: ^H2_Driver, barrier := false)
