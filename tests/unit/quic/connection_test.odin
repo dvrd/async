@@ -1426,10 +1426,43 @@ ack_frames_spend_placements :: proc(dst: []u8, at: int, pn: u64) -> int {
 	return at
 }
 
-// A packet's ACK frames acknowledge 2, 5, 8, 11 and 20, then, past the ranges
-// it may place, 17. The list keeps the highest runs, 20 and 17, and gives up
-// the lower ones; the packets there, which the peer acknowledged, are not
-// declared lost by the packet threshold, so no congestion event follows.
+// Parses a packet's frames as ingest does, against the 1-RTT packets held.
+ack_parse :: proc(c: ^Connection, payload: []u8) -> (Parsed, bool) {
+	return parse_frames(payload, &c.model, int(Space.Application))
+}
+
+// What follows an ACK: the loss timer fires if it is armed, and the peer's
+// next ACK acknowledges next alone. Returns how many packets either
+// declared lost.
+ack_later_events :: proc(t: ^testing.T, c: ^Connection, now: i64, next: u64) -> int {
+	lost: [CONNECTION_PACKETS]u64
+	lost_n := 0
+	timer := recovery_loss_detection_timer(&c.model, now)
+
+	if timer.armed && timer.kind == .Loss {
+		n, _, err := recovery_on_timeout(&c.model, max(now, timer.at), lost[:])
+		testing.expect_value(t, err, Recovery_Error.None)
+		lost_n += n
+	}
+
+	live := c.model.live_packets
+	ack_drop_send(t, c, next)
+	c.model.spaces[int(Space.Application)].next_send = next + 1
+	payload: [64]u8
+	at := ack_frame_put(payload[:], 0, [][2]u64{{next, next}})
+	parsed, ok := ack_parse(c, payload[:at])
+	testing.expect(t, ok)
+	at_ack := max(now, timer.at) + 1
+	testing.expect_value(t, take_ack(c, at_ack, .One_RTT, .Application, &parsed), Connection_Error.None)
+	// The new packet acknowledged; anything else that left was lost.
+	lost_n += live - c.model.live_packets
+	return lost_n
+}
+
+// A packet's ACK frames acknowledge 2, 5, 8, 11 and 20, then, past the runs
+// a packet may place, 17: every one of them is acknowledged, so neither the
+// loss timer nor the peer's next ACK declares any lost, and the congestion
+// window stays.
 @(test)
 ack_of_a_middle_range_past_the_placements_loses_nothing :: proc(t: ^testing.T) {
 	c := new(Connection)
@@ -1440,19 +1473,18 @@ ack_of_a_middle_range_past_the_placements_loses_nothing :: proc(t: ^testing.T) {
 	at := ack_frame_put(payload[:], 0, [][2]u64{{20, 20}, {11, 11}, {8, 8}, {5, 5}, {2, 2}})
 	at = ack_frames_spend_placements(payload[:], at, 20)
 	at = ack_frame_put(payload[:], at, [][2]u64{{17, 17}})
-	parsed, ok := parse_frames(payload[:at])
+	parsed, ok := ack_parse(c, payload[:at])
 	testing.expect(t, ok)
 	testing.expect_value(t, take_ack(c, 1_000_000, .One_RTT, .Application, &parsed), Connection_Error.None)
-	// 20 and 17 acknowledged; 2, 5, 8 and 11 still held.
-	testing.expect_value(t, c.model.live_packets, 4)
-	testing.expect(t, recovery_find_packet(&c.model, 2, 17) < 0)
-	testing.expect(t, recovery_find_packet(&c.model, 2, 2) >= 0)
+	testing.expect_value(t, c.model.live_packets, 0)
+	testing.expect_value(t, ack_later_events(t, c, 1_000_000, 21), 0)
 	testing.expect(t, !c.model.in_recovery)
 	testing.expect_value(t, c.model.congestion_window, window)
 }
 
-// A single ACK frame of 70 runs keeps the highest ACK_RANGES; the packets
-// of the five lowest, which the peer acknowledged, are not declared lost.
+// A single ACK frame of 70 runs, the five highest above any packet sent:
+// every held packet it acknowledges is taken, so nothing is declared lost
+// then or later.
 @(test)
 ack_frame_of_more_ranges_than_kept_loses_nothing :: proc(t: ^testing.T) {
 	c := new(Connection)
@@ -1474,20 +1506,19 @@ ack_frame_of_more_ranges_than_kept_loses_nothing :: proc(t: ^testing.T) {
 
 	payload: [512]u8
 	at := ack_frame_put(payload[:], 0, ranges[:])
-	parsed, ok := parse_frames(payload[:at])
+	parsed, ok := ack_parse(c, payload[:at])
 	testing.expect(t, ok)
+	testing.expect_value(t, parsed.ack_ranges[0], [2]u64{138, 138})
 	// Too soon after the sends for the time threshold.
 	testing.expect_value(t, take_ack(c, 2000, .One_RTT, .Application, &parsed), Connection_Error.None)
-	// 10 through 126 acknowledged; 0 through 8 still held.
-	testing.expect_value(t, c.model.live_packets, 5)
-	testing.expect(t, recovery_find_packet(&c.model, 2, 0) >= 0)
-	testing.expect(t, recovery_find_packet(&c.model, 2, 8) >= 0)
+	testing.expect_value(t, c.model.live_packets, 0)
+	testing.expect_value(t, ack_later_events(t, c, 2000, 140), 0)
 	testing.expect(t, !c.model.in_recovery)
 	testing.expect_value(t, c.model.congestion_window, window)
 }
 
-// However many ranges a packet's earlier ACK frames placed, a later frame
-// whose largest is above them all keeps its range on top, so the largest
+// However many runs a packet's earlier ACK frames placed, a later frame
+// whose largest is above them all keeps its run on top, so the largest
 // acknowledged and the ACK Delay come from the frame that supplies it.
 @(test)
 ack_frames_keep_the_highest_range :: proc(t: ^testing.T) {
@@ -1509,17 +1540,15 @@ ack_frames_keep_the_highest_range :: proc(t: ^testing.T) {
 	testing.expect_value(t, parsed.ack_delay, u64(7))
 }
 
-// A packet of ACK frames whose lower ranges the list gives up still counts
-// the ECN marks consistently: its packets there are not counted as newly
-// acknowledged by a later ACK, whose ECN counts the peer already raised for
-// them, so validation holds.
+// A packet of many ACK frames acknowledges 0 to 8, 10 and 12 of packets 0 to
+// 12, the peer having missed 9 and 11: all of them are taken, so only 9 is
+// lost, nothing more later, and ECN stays validated through the next ACK.
 @(test)
-ecn_stays_validated_after_an_ack_gives_ranges_up :: proc(t: ^testing.T) {
+ecn_stays_validated_after_an_ack_of_many_frames :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
 	pns := [13]u64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
 	ack_drop_fixture(t, c, pns[:], 13)
-	// The peer got all but 9 and 11.
 	payload: [1024]u8
 	counts := ECN_Counts {
 		ect0 = 11,
@@ -1527,15 +1556,19 @@ ecn_stays_validated_after_an_ack_gives_ranges_up :: proc(t: ^testing.T) {
 	at := ack_frame_put(payload[:], 0, [][2]u64{{12, 12}, {0, 8}}, 0, counts)
 	at = ack_frames_spend_placements(payload[:], at, 12)
 	at = ack_frame_put(payload[:], at, [][2]u64{{10, 10}})
-	parsed, ok := parse_frames(payload[:at])
+	parsed, ok := ack_parse(c, payload[:at])
 	testing.expect(t, ok)
 	testing.expect_value(t, take_ack(c, 1_000_000, .One_RTT, .Application, &parsed), Connection_Error.None)
 	testing.expect_value(t, c.ecn.sender.state, ECN_State.Capable)
+	// 9 lost by the packet threshold, 11 still held.
+	testing.expect_value(t, c.model.live_packets, 1)
+	testing.expect(t, recovery_find_packet(&c.model, 2, 11) >= 0)
 	ack_drop_send(t, c, 13)
 	counts.ect0 = 12
 	at = ack_frame_put(payload[:], 0, [][2]u64{{12, 13}, {0, 10}}, 0, counts)
-	parsed, ok = parse_frames(payload[:at])
+	parsed, ok = ack_parse(c, payload[:at])
 	testing.expect(t, ok)
-	testing.expect_value(t, take_ack(c, 2_000_000, .One_RTT, .Application, &parsed), Connection_Error.None)
+	testing.expect_value(t, take_ack(c, 1_000_001, .One_RTT, .Application, &parsed), Connection_Error.None)
 	testing.expect_value(t, c.ecn.sender.state, ECN_State.Capable)
+	testing.expect_value(t, c.model.live_packets, 1)
 }

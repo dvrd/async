@@ -503,15 +503,11 @@ update_rtt :: proc(m: ^Recovery, now, ack_delay: i64, sent_at: i64) {
 	m.smoothed_rtt = (7 * m.smoothed_rtt + adjusted) / 8
 }
 
-// Declares lost the packets the packet or time threshold condemns (RFC 9002
-// section 6.1). Packets up to unknown_up_to, which an ACK may have
-// acknowledged in runs it gave up, are left to the time threshold.
 detect_lost :: proc(
 	m: ^Recovery,
 	now: i64,
 	space: int,
 	lost_out: []u64,
-	unknown_up_to: Maybe(u64) = nil,
 ) -> (n: int, err: Recovery_Error) {
 	if lost_out != nil && len(lost_out) < len(m.packets[space]) {
 		return 0, .Destination_Undersized
@@ -541,11 +537,9 @@ detect_lost :: proc(
 			break
 		}
 
-		unknown := unknown_up_to != nil && p.number <= unknown_up_to.?
 		by_pn :=
-			!unknown &&
 			p.number <= max(u64) - u64(K_PACKET_THRESHOLD) &&
-			sp.largest_acked >= p.number + u64(K_PACKET_THRESHOLD)
+				sp.largest_acked >= p.number + u64(K_PACKET_THRESHOLD)
 		by_time := p.sent_at <= lost_before
 
 		if by_pn || by_time {
@@ -622,10 +616,6 @@ recovery_acknowledge_ranges :: proc(
 	has_ecn: bool,
 	ecn_ce: u64,
 	lost_out: []u64,
-	// The highest packet number of the runs the frame's list gave up
-	// (Parsed.ack_dropped_high): the peer may have acknowledged any packet
-	// up to it, so none of them is declared lost by the packet threshold.
-	unknown_up_to: Maybe(u64) = nil,
 ) -> (
 	lost_n: int,
 	err: Recovery_Error,
@@ -718,7 +708,7 @@ recovery_acknowledge_ranges :: proc(
 		// A frame that newly acknowledges nothing keeps the PTO backoff (RFC
 		// 9002 Appendix A.7 returns before the reset), so a repeated old ACK
 		// cannot hold this endpoint at the base PTO.
-		return detect_lost(m, now, si, lost_out, unknown_up_to)
+		return detect_lost(m, now, si, lost_out)
 	}
 
 	note_acked_after(m, si, acked[:acked_n])
@@ -737,7 +727,7 @@ recovery_acknowledge_ranges :: proc(
 		update_rtt(m, now, ack_delay, acked[largest_i].sent_at)
 	}
 
-	lost_n, err = detect_lost(m, now, si, lost_out, unknown_up_to)
+	lost_n, err = detect_lost(m, now, si, lost_out)
 	if err != .None {
 		return lost_n, err
 	}

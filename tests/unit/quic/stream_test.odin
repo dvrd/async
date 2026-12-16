@@ -1962,37 +1962,49 @@ ack_frame_of_tiny_ranges_parses_in_a_step_each :: proc(t: ^testing.T) {
 		testing.expect_value(t, r, [2]u64{pn, pn})
 	}
 
-	// The runs below were given up, the highest just under the last kept.
-	testing.expect(t, parsed.ack_dropped)
-	testing.expect_value(t, parsed.ack_dropped_high, largest - 2 * ACK_RANGES)
 	// A step for each run.
 	testing.expectf(t, ack_steps <= int(count) + 1, "%d steps", ack_steps)
+
+	// Against the packets held, as ingest parses, the runs kept are the
+	// highest and every one that acknowledges a packet held, here 64 spread
+	// over the frame, at a step per run and per packet passed, after a search.
+	c := new(Connection)
+	defer free(c)
+	pns: [CONNECTION_PACKETS]u64
+
+	for &pn, i in pns {
+		pn = largest - 2 * 500 * u64(CONNECTION_PACKETS - 1 - i)
+	}
+
+	ack_drop_fixture(t, c, pns[:], largest + 1)
+	ack_steps = 0
+	parsed, pok = parse_frames(datagram[:at], &c.model, int(Space.Application))
+	testing.expect(t, pok && parsed.ack)
+	log.infof("against the packets held, %d steps", ack_steps)
+	testing.expect_value(t, parsed.ack_n, CONNECTION_PACKETS)
+	testing.expect_value(t, parsed.ack_ranges[0], [2]u64{largest, largest})
+
+	for i in 1 ..< CONNECTION_PACKETS {
+		pn := pns[CONNECTION_PACKETS - 1 - i]
+		testing.expect_value(t, parsed.ack_ranges[i], [2]u64{pn, pn})
+	}
+
+	search := int(bits.log2(uint(K_MAX_PACKETS_PER_SPACE))) + 1
+	bound := int(count) + 1 + CONNECTION_PACKETS + search
+	testing.expectf(t, ack_steps <= bound, "%d steps, bound %d", ack_steps, bound)
 }
 
-// Runs of later ACK frames of the same packet are placed among the kept ones
-// by search, moving the runs below, ACK_RANGES of them a packet; past that a
-// run placed gives up every run below it: here the largest datagram of
-// one-run ACK frames, five octets each, every one between the runs kept.
-//
-// The first frame keeps 260, 256, ..., 4. The next 64 place 258, 254, ...,
-// 6, each giving up the lowest kept run, and the 65th, 258 again, merges.
-// Then 254 merges and gives up every run below it, the runs that follow at
-// or below 252 are given up, and 258, when it comes round, gives up 256: the
-// list ends as 260 and 258, everything up to 256 given up.
-@(test)
-ack_frames_of_one_packet_place_a_bounded_number_of_runs :: proc(t: ^testing.T) {
-	datagram := make([]u8, K_MAX_DATAGRAM)
-	defer delete(datagram)
-	at := 0
-	ok: bool
-	// The first frame keeps ACK_RANGES runs, every fourth packet number.
+// The largest datagram of ACK frames: the first acknowledges ACK_RANGES runs
+// of one packet, every fourth number from 260 down; the others, five octets
+// each, acknowledge one packet between two of those runs, 258, 254, ..., 6,
+// over and over. Returns its length and how many one-run frames it holds.
+ack_frames_between_runs :: proc(datagram: []u8) -> (at, frames: int) {
 	top := u64(4 * ACK_RANGES)
 	datagram[at] = 0x02
 	at += 1
 
 	for v in ([4]u64{top, 0, ACK_RANGES - 1, 0}) {
-		at, ok = put_varint(datagram, at, v)
-		testing.expect(t, ok)
+		at, _ = put_varint(datagram, at, v)
 	}
 
 	for _ in 1 ..< ACK_RANGES {
@@ -2000,34 +2012,88 @@ ack_frames_of_one_packet_place_a_bounded_number_of_runs :: proc(t: ^testing.T) {
 		at, _ = put_varint(datagram, at, 0)
 	}
 
-	frames := 0
-
 	for at + 5 <= len(datagram) {
-		// One packet between two kept runs.
 		pn := top - 4 * u64(frames % (ACK_RANGES - 1)) - 2
 		datagram[at] = 0x02
 		at += 1
 
 		for v in ([4]u64{pn, 0, 0, 0}) {
-			at, ok = put_varint(datagram, at, v)
-			testing.expect(t, ok)
+			at, _ = put_varint(datagram, at, v)
 		}
 
 		frames += 1
 	}
 
+	return
+}
+
+// Without the packets held, runs of later ACK frames of the same packet are
+// placed among the kept ones by search, moving the runs below, ACK_RANGES of
+// them a packet; past that a run placed gives up every run below it.
+//
+// The first frame keeps 260, 256, ..., 4. The next 64 place 258, 254, ...,
+// 6, each giving up the lowest kept run, and the 65th, 258 again, merges.
+// From then on a placed run gives up the runs below it, and the runs after
+// it are appended below, a step each: the last time round, 258 gives up all
+// but 260, and the frames after it append 254 down to 210.
+@(test)
+ack_frames_of_one_packet_place_a_bounded_number_of_runs :: proc(t: ^testing.T) {
+	datagram := make([]u8, K_MAX_DATAGRAM)
+	defer delete(datagram)
+	at, frames := ack_frames_between_runs(datagram)
 	ack_steps = 0
 	parsed, pok := parse_frames(datagram[:at])
 	testing.expect(t, pok && parsed.ack)
 	log.infof("%d ACK frames parsed in %d steps", frames + 1, ack_steps)
 	testing.expect_value(t, parsed.ack_placed, ACK_RANGES)
-	testing.expect_value(t, parsed.ack_n, 2)
-	testing.expect_value(t, parsed.ack_ranges[0], [2]u64{top, top})
-	testing.expect_value(t, parsed.ack_ranges[1], [2]u64{top - 2, top - 2})
-	testing.expect(t, parsed.ack_dropped)
-	testing.expect_value(t, parsed.ack_dropped_high, top - 4)
+	testing.expect_value(t, parsed.ack_n, 14)
+	testing.expect_value(t, parsed.ack_ranges[0], [2]u64{260, 260})
+	testing.expect_value(t, parsed.ack_ranges[1], [2]u64{258, 258})
+
+	for i in 2 ..< parsed.ack_n {
+		pn := 254 - 4 * u64(i - 2)
+		testing.expect_value(t, parsed.ack_ranges[i], [2]u64{pn, pn})
+	}
+
 	// A step per run, and for each run placed a search and the runs it moves.
 	search := int(bits.log2(uint(ACK_RANGES))) + 1
 	bound := ACK_RANGES + frames + ACK_RANGES * (search + ACK_RANGES)
+	testing.expectf(t, ack_steps <= bound, "%d steps, bound %d", ack_steps, bound)
+}
+
+// Given the packets held, as ingest parses, the same frames keep every run
+// that acknowledges a packet held and the highest, and give up only runs
+// that hold none: here the 64 packets between the first frame's runs, 258
+// down to 6. A run costs a step, a search of the order for its frame and
+// one of the kept runs; each packet's run moves the others once.
+@(test)
+ack_frames_of_one_packet_keep_every_run_that_holds_a_packet :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	pns: [CONNECTION_PACKETS]u64
+
+	for &pn, i in pns {
+		pn = 6 + 4 * u64(i)
+	}
+
+	ack_drop_fixture(t, c, pns[:], 261)
+	datagram := make([]u8, K_MAX_DATAGRAM)
+	defer delete(datagram)
+	at, frames := ack_frames_between_runs(datagram)
+	ack_steps = 0
+	parsed, pok := parse_frames(datagram[:at], &c.model, int(Space.Application))
+	testing.expect(t, pok && parsed.ack)
+	log.infof("%d ACK frames parsed against the packets held in %d steps", frames + 1, ack_steps)
+	testing.expect_value(t, parsed.ack_n, ACK_RANGES)
+	testing.expect_value(t, parsed.ack_ranges[0], [2]u64{260, 260})
+
+	for i in 1 ..< ACK_RANGES {
+		pn := 262 - 4 * u64(i)
+		testing.expect_value(t, parsed.ack_ranges[i], [2]u64{pn, pn})
+	}
+
+	search := int(bits.log2(uint(ACK_RANGES))) + 1
+	runs := frames + ACK_RANGES
+	bound := runs * (2 + 2 * search) + CONNECTION_PACKETS * ACK_RANGES
 	testing.expectf(t, ack_steps <= bound, "%d steps, bound %d", ack_steps, bound)
 }

@@ -2536,14 +2536,17 @@ Parsed :: struct {
 	ack_delay:                                     u64,
 	ack_ranges:                                    [ACK_RANGES][2]u64,
 	ack_n:                                         int,
-	// The runs ack_range_add placed among the kept ones rather than below
-	// them, at most ACK_RANGES a packet.
+	// The packets the ACK may acknowledge, those ack_held holds in
+	// ack_space, when the parse is given them (ingest): ack_range_add keeps
+	// the runs that hold one, and the highest. ack_below is where the
+	// frame's runs, which descend, have reached in the space's order: its
+	// first entry above the last run, or -1 before the frame's first.
+	ack_held:                                      ^Recovery,
+	ack_space:                                     int,
+	ack_below:                                     int,
+	// Without the packets held, the runs ack_range_add placed among the
+	// kept ones rather than below them, at most ACK_RANGES a packet.
 	ack_placed:                                    int,
-	// Some acknowledged run was given up, the highest ending at
-	// ack_dropped_high, below every kept one: what the peer acknowledged up
-	// to there is not known (take_ack).
-	ack_dropped:                                   bool,
-	ack_dropped_high:                              u64,
 	max_stream_data:                               bool,
 	max_stream_id, max_stream_value:               u64,
 	max_streams_bidi, max_streams_uni:             bool,
@@ -2579,43 +2582,55 @@ ACK_RANGES :: 65
 
 // Adds the acknowledged run low..high to parsed.ack_ranges, which stay in
 // descending order and disjoint: a run that overlaps or touches kept ones is
-// merged with them. The list always holds the highest runs, so its first is
-// the frame's Largest Acknowledged; a run that does not fit is given up from
-// the bottom, and ack_dropped_high records the highest given up. Every kept
-// run stays above it, and a later run at or below it is given up too, since
-// the packets there are no longer all known.
+// merged with them, and the first is always the highest, which holds the
+// frame's Largest Acknowledged.
+//
+// Given the packets held (Parsed.ack_held), only the runs that hold one are
+// kept besides the highest: what else the peer acknowledges, packets
+// already retired or never sent, changes nothing. The space holds at most
+// K_MAX_PACKETS_PER_SPACE packets, each in one run at most, so with the
+// highest the list never holds more than ACK_RANGES runs and no run that
+// acknowledges a packet held is ever given up. A frame's runs descend, so
+// whether a run holds a packet is found by moving down the space's order,
+// a step per packet passed, after a search for the frame's first.
 //
 // A frame lists its runs descending with a gap between them, so each run
-// after a packet's first is below every kept one: it is appended, or given
-// up with the list full, in one step, however many runs the frame carries.
-// Only a later ACK frame of the same packet places runs among the kept ones:
-// a search, then the runs it merges and the ones that move down. Past
-// ACK_RANGES such placements a packet stops moving runs: a run placed then
-// gives up every kept run below it instead, a step.
+// after a packet's first is below every kept one: it is appended in one
+// step. Only a later ACK frame of the same packet places runs among the
+// kept ones: a search, then the runs it merges and the ones that move down.
+//
+// Without the packets held (a parse that does not take the ACK), the list
+// keeps the highest runs it can: one that does not fit is given up, and
+// past ACK_RANGES placements a placed run gives up the runs below it.
 ack_range_add :: proc(parsed: ^Parsed, low, high: u64) {
 	assert(low <= high)
 	ack_step()
-	low := low
+	n := parsed.ack_n
+	held := parsed.ack_held != nil
 
-	if parsed.ack_dropped {
-		if high <= parsed.ack_dropped_high {
+	if held {
+		// A new highest run that does not touch the old one: an old highest
+		// that holds no packet is only there for the Largest Acknowledged.
+		top := parsed.ack_ranges[0] if n > 0 else {}
+
+		if n > 0 && low > top[1] + 1 && !ack_run_holds(parsed, top) {
+			parsed.ack_ranges[0] = { low, high }
 			return
 		}
 
-		low = max(low, parsed.ack_dropped_high + 1)
+		if !ack_run_held(parsed, low, high) && n > 0 && high <= top[1] {
+			return
+		}
 	}
-
-	n := parsed.ack_n
 
 	// Packet numbers are below 2^62, so high + 1 cannot overflow.
 	if n == 0 || high + 1 < parsed.ack_ranges[n - 1][0] {
 		if n < len(parsed.ack_ranges) {
 			parsed.ack_ranges[n] = { low, high }
 			parsed.ack_n = n + 1
-		} else {
-			ack_range_drop(parsed, high)
 		}
 
+		assert(!held || parsed.ack_n > n, "more runs hold packets than the space holds")
 		return
 	}
 
@@ -2644,25 +2659,20 @@ ack_range_add :: proc(parsed: ^Parsed, low, high: u64) {
 		last += 1
 	}
 
-	if parsed.ack_placed == ACK_RANGES {
-		// The runs below the new one are given up rather than moved.
-		if last < n {
-			ack_range_drop(parsed, parsed.ack_ranges[last][1])
-		}
-
+	if !held && parsed.ack_placed == ACK_RANGES {
 		parsed.ack_ranges[first] = { lo, hi }
 		parsed.ack_n = first + 1
 		return
 	}
 
-	parsed.ack_placed += 1
+	parsed.ack_placed += 1 if !held else 0
 	if last == first {
 		if n == len(parsed.ack_ranges) {
+			assert(!held, "more runs hold packets than the space holds")
 			// The run is below every kept one only if it touches none, which
 			// the step above took.
 			assert(first < n)
 			n -= 1
-			ack_range_drop(parsed, parsed.ack_ranges[n][1])
 		}
 
 		ack_step(n - first)
@@ -2672,17 +2682,39 @@ ack_range_add :: proc(parsed: ^Parsed, low, high: u64) {
 		return
 	}
 
-	ack_step(n - last)
 	parsed.ack_ranges[first] = { lo, hi }
-	copy(parsed.ack_ranges[first + 1:], parsed.ack_ranges[last:n])
-	parsed.ack_n = n - (last - first - 1)
+	if last > first + 1 {
+		ack_step(n - last)
+		copy(parsed.ack_ranges[first + 1:], parsed.ack_ranges[last:n])
+		parsed.ack_n = n - (last - first - 1)
+	}
 }
 
-// Records that the run ending at high was given up: it is below every run
-// kept.
-ack_range_drop :: proc(parsed: ^Parsed, high: u64) {
-	parsed.ack_dropped_high = max(parsed.ack_dropped_high, high) if parsed.ack_dropped else high
-	parsed.ack_dropped = true
+// Whether the run low..high, at or below the frame's runs so far, holds a
+// packet held: ack_below moves down the space's order to it.
+ack_run_held :: proc(parsed: ^Parsed, low, high: u64) -> bool {
+	m, space := parsed.ack_held, parsed.ack_space
+
+	if parsed.ack_below < 0 {
+		parsed.ack_below = packet_order_search(m, space, 0, high + 1)
+	}
+
+	for parsed.ack_below > 0 && packet_order_number(m, space, parsed.ack_below - 1) > high {
+		ack_step()
+		parsed.ack_below -= 1
+	}
+
+	below := parsed.ack_below
+	assert(below == m.order_n[space] || packet_order_number(m, space, below) > high)
+	return below > 0 && packet_order_number(m, space, below - 1) >= low
+}
+
+// Whether a kept run holds a packet held: a search.
+ack_run_holds :: proc(parsed: ^Parsed, run: [2]u64) -> bool {
+	m, space := parsed.ack_held, parsed.ack_space
+	k := packet_order_search(m, space, 0, run[0])
+
+	return k < m.order_n[space] && packet_order_number(m, space, k) <= run[1]
 }
 
 take_varint :: proc(src: []u8, at: int) -> (u64, int, bool) {
@@ -2930,8 +2962,13 @@ encode_ping :: proc(dst: []u8, at: int) -> (int, bool) {
 // any number of frames of one kind (RFC 9000 section 12.4): those past a full
 // list are left in the payload for walk_next, so parsing stays free of
 // allocation.
-parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
+// Parses a packet's frames. Given held, the recovery model, and the space the
+// packet came in, its ACK frames keep only the runs that acknowledge a
+// packet held, and the highest (ack_range_add).
+parse_frames :: proc(src: []u8, held: ^Recovery = nil, space := 0) -> (parsed: Parsed, ok: bool) {
 	parsed.payload = src
+	parsed.ack_held = held
+	parsed.ack_space = space
 	at := 0
 
 	for at < len(src) {
@@ -2976,6 +3013,7 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 				return {}, false
 			}
 
+			parsed.ack_below = -1
 			ack_range_add(&parsed, largest - first, largest)
 			low := largest - first
 
@@ -3028,13 +3066,8 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 			}
 
 			// The list keeps its highest run, so the frame that lends the
-			// delay and the counts supplies it, and every run it keeps is
-			// above the ones it gave up.
+			// delay supplies it.
 			assert(parsed.ack_ranges[0][1] == parsed.ack_largest)
-			assert(
-				!parsed.ack_dropped ||
-				parsed.ack_ranges[parsed.ack_n - 1][0] > parsed.ack_dropped_high,
-			)
 			parsed.ack = true
 		case 0x04:
 			at += 1
