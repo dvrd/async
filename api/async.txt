@@ -4360,6 +4360,7 @@ internal	server_ticket_keys_rotate	target	proc(keys: ^Server_Ticket_Keys, now: t
 internal	server_valid	proc	proc(s: ^Server) -> bool
 internal	server_ws_end	proc	proc(conn: ^Server_Connection)
 internal	server_ws_refuse	proc	proc(w: ^Server_Response, answer: WS_Refusal) -> Error
+internal	server_ws_sessions_keep	proc	proc(p: ^Server_Record_Pools)
 internal	server_ws_sessions_leaked	var	int
 internal	server_ws_slots	proc	proc(s: ^Server) -> ^budget.Block_Pool
 internal	set_close_on_exec	alias	rt.set_close_on_exec

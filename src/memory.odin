@@ -791,8 +791,11 @@ server_record_pools_destroy :: proc(s: ^Server) {
 			// A handler kept a session past the server (it never called
 			// ws_session_destroy): its slot, and so the region, stay mapped,
 			// so the handler's session does not point into unmapped memory;
-			// the count says how many (server_leaked_ws_sessions).
+			// the count says how many (server_leaked_ws_sessions). The pool's
+			// overflow, which a late ws_session_destroy gives the slot back
+			// into, moves out of the Server with them, as the server goes.
 			sync.atomic_add(&server_ws_sessions_leaked, leaked)
+			server_ws_sessions_keep(p)
 			kept = true
 		} else {
 			budget.sharded_pool_destroy(&p.sessions)
@@ -802,6 +805,22 @@ server_record_pools_destroy :: proc(s: ^Server) {
 	if !kept do delete(p.storage, p.allocator)
 	sync.atomic_sub(&s._gauge.shards[0].bytes, p.counted)
 	p^ = {}
+}
+
+// Moves the sessions' pool out of the Server into storage of its own, kept
+// with the shards: each shard's overflow then points there, so a session
+// destroyed after the server's release gives its slot back into memory that
+// outlives the Server, never into the released Server.
+server_ws_sessions_keep :: proc(p: ^Server_Record_Pools) {
+	kept, error := new(budget.Sharded_Pool, p.allocator)
+	// The leak is the handler's: with no room for the pool's record, the
+	// late destroy would write into the released Server.
+	ensure(error == nil, "async: no room to keep the leaked websocket sessions' pool")
+	kept^ = p.sessions
+
+	for &shard in kept.pools {
+		shard.overflow = &kept.overflow
+	}
 }
 
 // A zeroed connection record: a slot of server.connection, taken by the

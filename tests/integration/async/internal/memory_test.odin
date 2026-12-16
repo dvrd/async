@@ -29,6 +29,8 @@ Pool_Server :: struct {
 	ws_config: WS_Session_Config,
 	ws_error:  Error,
 	ws_open:   bool,
+	// The handler keeps the session past its request (a leak).
+	ws_leak:   bool,
 	session:   WS_Session,
 	begun:  bool,
 	begin:  Error,
@@ -559,8 +561,10 @@ pool_server_ws :: proc(run: ^Pool_Server, request: ^Server_Request, response: ^S
 		if !request_closed(request) {
 			return .Waiting
 		}
-		ws_session_destroy(&run.session)
-		run.ws_open = false
+		if !run.ws_leak {
+			ws_session_destroy(&run.session)
+			run.ws_open = false
+		}
 		return .Done
 	}
 	config := run.ws_config
@@ -686,4 +690,66 @@ pool_ws_sessions_refuse_at_exhaustion_and_above_the_planned_slot :: proc(t: ^tes
 		time.sleep(10 * time.Millisecond)
 	}
 	testing.expect_value(t, server_memory(&run.s).pools[SERVER_POOL_WS_SESSION].used, 0)
+}
+
+// A handler that never destroys its session keeps its slot, and the region,
+// past the server's release (server_leaked_ws_sessions). Destroyed late, on a
+// worker as a handler's task would, the session gives its slot back into the
+// pool's own storage: the released Server's pools stay untouched.
+@(test)
+pool_ws_session_destroyed_after_the_server_leaves_the_server_alone :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	r: Runtime
+	if !testing.expect(t, init(&r, {workers = 1, task_capacity = 64, io_capacity = 128}) == nil) {
+		return
+	}
+	testing.expect(t, start(&r) == nil)
+	run := new(Pool_Server)
+	defer free(run)
+	run.ws, run.ws_leak = true, true
+	run.config = {protocols = {.HTTP1}}
+	if !pool_server_start(t, &r, run) {
+		return
+	}
+	if socket, ok := pool_plain_dial(t, run.port); ok {
+		testing.expect_value(t, pool_ws_upgrade(socket), 101)
+		testing.expect(t, pool_ws_echo(socket, "hello"), "echoed")
+		net.close(socket)
+	}
+	before := sync.atomic_load(&server_ws_sessions_leaked)
+	server_shutdown(&run.s, {})
+	testing.expect(t, sync.sema_wait_with_timeout(&run.done, 30 * time.Second), "the server retired")
+	testing.expect_value(t, sync.atomic_load(&server_ws_sessions_leaked) - before, 1)
+	testing.expect(t, ws_session_valid(&run.session), "the leaked session is still there")
+	// Its slot goes back through its shard to the shard's overflow: no longer
+	// the released Server's.
+	overflow := run.session._slot_pool.overflow
+	testing.expect(t, overflow != nil, "the session's shard has an overflow")
+	testing.expect(t, overflow != &run.s._records_pools.sessions.overflow, "the overflow is the released Server's")
+
+	Late :: struct {
+		task:    Task,
+		session: ^WS_Session,
+		done:    sync.Sema,
+	}
+	late := Late{session = &run.session}
+	late.task = {
+		data   = &late,
+		resume = proc(data: rawptr) -> Resume_Result {
+			late := cast(^Late)data
+			ws_session_destroy(late.session)
+			sync.post(&late.done)
+			return .Done
+		},
+	}
+	testing.expect(t, spawn(&r, &late.task) == nil, "the late destroy spawned")
+	testing.expect(t, sync.sema_wait_with_timeout(&late.done, 10 * time.Second), "the late destroy ran")
+	testing.expect(t, !ws_session_valid(&run.session), "the session ended")
+	pools := run.s._records_pools
+	testing.expect_value(t, pools.sessions.overflow.spares, 0)
+	testing.expect(t, pools.sessions.overflow.spare == nil, "the slot went into the released Server")
+	testing.expect(t, wait_idle(&r) == nil)
+	shutdown(&r)
+	testing.expect(t, join(&r) == nil)
+	testing.expect(t, destroy(&r) == nil)
 }
