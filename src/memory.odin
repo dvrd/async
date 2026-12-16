@@ -31,6 +31,8 @@ SERVER_WS_SESSION_SHARE_PERCENT :: 5
 
 SERVER_QUIC_STREAM_SHARE_PERCENT :: 10
 
+SERVER_QUIC_RING_SHARE_PERCENT :: 2
+
 SERVER_TLS_CONNECTION_BATCHES :: 2
 SERVER_TLS_CONTROL_BYTES :: 64
 #assert(SERVER_TLS_CONTROL_BYTES >= tls_api.SERVER_ASYNC_CONTROL_BYTES)
@@ -45,7 +47,8 @@ SERVER_POOL_H1_BUFFER :: 6
 SERVER_POOL_CONNECTION :: 7
 SERVER_POOL_WS_SESSION :: 8
 SERVER_POOL_QUIC_STREAM :: 9
-SERVER_POOLS :: 10
+SERVER_POOL_QUIC_RING :: 10
+SERVER_POOLS :: 11
 
 SERVER_MIN_BLOCKS_PER_SHARE :: 2
 SERVER_MIN_LARGE_PER_SHARE :: 1
@@ -54,6 +57,7 @@ SERVER_MIN_TLS_PER_SHARE :: 1
 SERVER_MIN_H1_BUFFERS_PER_SHARE :: 3
 SERVER_MIN_WS_SESSIONS :: 1
 SERVER_MIN_QUIC_STREAMS_PER_SHARE :: 4 * quic.STREAM_FLOOR_BLOCKS
+SERVER_MIN_QUIC_RINGS_PER_SHARE :: 4
 
 SERVER_MEMORY_SEARCH_MAX :: i64(1) << 62
 
@@ -179,6 +183,21 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 		name    = "quic.stream_block",
 		stride  = quic.STREAM_STORE_STRIDE,
 		count   = quic_blocks,
+		align   = budget.BLOCK_ALIGNMENT,
+		sharded = true,
+	}
+
+	quic_rings := 0
+	ring_bytes := quic.stream_ring_bytes(http3.SEND_STREAM_WINDOW, http3.RECEIVE_STREAM_WINDOW)
+
+	if .HTTP3 in needs.protocols {
+		quic_rings = int(rest / 100 * SERVER_QUIC_RING_SHARE_PERCENT / i64(ring_bytes))
+	}
+
+	plan.specs[SERVER_POOL_QUIC_RING] = {
+		name    = "quic.stream_ring",
+		stride  = ring_bytes,
+		count   = quic_rings,
 		align   = budget.BLOCK_ALIGNMENT,
 		sharded = true,
 	}
@@ -321,6 +340,9 @@ server_memory_plan_enough :: proc(plan: Server_Memory_Plan, needs: Server_Memory
 
 		if h3 / shares < SERVER_MIN_H3_PER_SHARE do return false
 		if streams / shares < SERVER_MIN_QUIC_STREAMS_PER_SHARE do return false
+		rings := plan.specs[SERVER_POOL_QUIC_RING].count
+
+		if rings / shares < SERVER_MIN_QUIC_RINGS_PER_SHARE do return false
 	}
 
 	if .HTTP1 in needs.protocols {
@@ -426,6 +448,7 @@ server_memory :: proc(s: ^Server) -> Server_Memory {
 		SERVER_POOL_H1_BUFFER     = &s._blocks.buffers,
 		SERVER_POOL_WS_SESSION    = &s._records_pools.sessions,
 		SERVER_POOL_QUIC_STREAM   = &s._h3_requests.streams,
+		SERVER_POOL_QUIC_RING     = &s._h3_requests.rings,
 	}
 
 	for pool, index in sharded {
@@ -496,6 +519,8 @@ server_memory_begin :: proc(s: ^Server, workers: int) -> Error {
 			plan.specs[SERVER_POOL_H3_REQUEST].stride,
 			budget.region_slice(&s._region, plan, SERVER_POOL_H3_PAGE),
 			budget.region_slice(&s._region, plan, SERVER_POOL_QUIC_STREAM),
+			budget.region_slice(&s._region, plan, SERVER_POOL_QUIC_RING),
+			plan.specs[SERVER_POOL_QUIC_RING].stride,
 			s._config.allocator,
 		)
 

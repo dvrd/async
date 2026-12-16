@@ -85,6 +85,7 @@ H3_Request_Pools :: struct {
 	requests:  budget.Sharded_Pool,
 	pages:     budget.Sharded_Pool,
 	streams:   budget.Sharded_Pool,
+	rings:     budget.Sharded_Pool,
 	region:    []u8,
 	storage:   []budget.Block_Pool,
 	allocator: mem.Allocator,
@@ -100,11 +101,13 @@ h3_request_pools_init :: proc(
 	stride: int,
 	pages: []u8,
 	streams: []u8,
+	rings: []u8,
+	ring_stride: int,
 	allocator: mem.Allocator,
 ) -> budget.Error {
 	assert(workers > 0)
 	assert(stride % budget.BLOCK_ALIGNMENT == 0)
-	storage := make([]budget.Block_Pool, 3 * workers, allocator) or_return
+	storage := make([]budget.Block_Pool, 4 * workers, allocator) or_return
 	p^ = { storage = storage, allocator = allocator, gauge = gauge, region = streams }
 	initialized := budget.sharded_pool_init(&p.requests, requests, stride, storage[:workers])
 
@@ -122,9 +125,13 @@ h3_request_pools_init :: proc(
 			&p.streams,
 			streams,
 			quic.STREAM_STORE_STRIDE,
-			storage[2 * workers:],
+			storage[2 * workers:3 * workers],
 			len(streams) / quic.STREAM_STORE_STRIDE,
 		)
+	}
+
+	if initialized == .None && len(rings) > 0 {
+		initialized = budget.sharded_pool_init(&p.rings, rings, ring_stride, storage[3 * workers:])
 	}
 
 	if initialized != .None {
@@ -133,7 +140,7 @@ h3_request_pools_init :: proc(
 		return initialized
 	}
 
-	p.counted = i64(len(requests) + len(pages) + len(streams))
+	p.counted = i64(len(requests) + len(pages) + len(streams) + len(rings))
 	sync.atomic_add(&gauge.shards[0].bytes, p.counted)
 	return nil
 }
@@ -147,6 +154,10 @@ h3_request_pools_destroy :: proc(p: ^H3_Request_Pools) {
 	budget.sharded_pool_destroy(&p.pages)
 	if p.streams.pools != nil {
 		budget.sharded_pool_destroy(&p.streams)
+	}
+
+	if p.rings.pools != nil {
+		budget.sharded_pool_destroy(&p.rings)
 	}
 
 	sync.atomic_sub(&p.gauge.shards[0].bytes, p.counted)
@@ -174,6 +185,10 @@ h3_request_pool_of :: proc(
 			base   = raw_data(p.region),
 			blocks = len(p.region) / quic.STREAM_STORE_STRIDE,
 		}
+	}
+
+	if p.streams.pools != nil && p.rings.pools != nil {
+		streams.rings = &p.rings.pools[worker - 1]
 	}
 
 	return &p.requests.pools[worker - 1], &p.pages.pools[worker - 1], streams

@@ -1,10 +1,12 @@
 package quic
 
+import "base:sanitizer"
 import "core:log"
 import "core:math/bits"
 import "core:mem"
 import "core:math/rand"
 import "core:testing"
+import "shared:async/budget"
 
 @(test)
 ack_frame_carries_the_ack_delay :: proc(t: ^testing.T) {
@@ -1990,4 +1992,60 @@ journal_bits_follow_the_entries :: proc(t: ^testing.T) {
 
 	journal_clear(c)
 	testing.expect(t, c.tx_active == {}, "a bit left by journal_clear")
+}
+
+@(test)
+stream_pool_rings_come_from_the_store_and_go_back :: proc(t: ^testing.T) {
+	BLOCKS :: 32
+	RINGS :: 2
+	windows := Stream_Windows {
+		send      = 4096,
+		recv      = 4096,
+		allocator = mem.panic_allocator(),
+	}
+	ring_bytes := stream_ring_bytes(windows.send, windows.recv)
+	region, failed := mem.alloc_bytes(BLOCKS * STREAM_STORE_STRIDE, budget.BLOCK_ALIGNMENT)
+	assert(failed == nil)
+	rings_region, rings_failed := mem.alloc_bytes(RINGS * ring_bytes, budget.BLOCK_ALIGNMENT)
+	assert(rings_failed == nil)
+	defer {
+		sanitizer.address_unpoison(region)
+		sanitizer.address_unpoison(rings_region)
+		_ = mem.free_bytes(region)
+		_ = mem.free_bytes(rings_region)
+	}
+	blocks, rings: budget.Block_Pool
+	assert(budget.block_pool_init_fixed(&blocks, region, STREAM_STORE_STRIDE, BLOCKS, nil) == .None)
+	assert(budget.block_pool_init_fixed(&rings, rings_region, ring_bytes, RINGS, nil) == .None)
+	defer budget.block_pool_destroy(&blocks)
+	defer budget.block_pool_destroy(&rings)
+	windows.store = { pool = &blocks, base = raw_data(region), blocks = BLOCKS, rings = &rings }
+
+	conns: [3]Connection
+	testing.expect_value(t, pool_setup(&conns[0], windows, 1 << 20), Connection_Error.None)
+	testing.expect_value(t, pool_setup(&conns[1], windows, 1 << 20), Connection_Error.None)
+	testing.expect_value(t, budget.block_pool_out(&rings), RINGS)
+	testing.expect_value(t, pool_setup(&conns[2], windows, 1 << 20), Connection_Error.Capacity)
+	testing.expect_value(t, budget.block_pool_out(&blocks), 2 * STREAM_FLOOR_BLOCKS)
+
+	c := &conns[0]
+	p := &c.streams
+	a := &c.bufs[3]
+	b := &c.bufs[POOL_RING_RECORDS + 1]
+	a.used, b.used = true, true
+	testing.expect(t, win_reserve(c, a, .Recv, 0, 2000), "the spare ring took the first group")
+	testing.expect(t, p.rings[0] != nil && p.ring_spare == nil)
+	testing.expect(t, !win_reserve(c, b, .Recv, 0, 2000), "a second group with no ring left")
+	testing.expect(t, p.rings[1] == nil && b.held[.Recv] == 0)
+	testing.expect_value(t, budget.block_pool_out(&rings), RINGS)
+
+	win_clear(c, a, .Recv)
+	testing.expect(t, p.rings[0] == nil && p.ring_spare != nil, "an empty group became the spare")
+	testing.expect(t, win_reserve(c, b, .Recv, 0, 2000), "the spare went to the second group")
+	testing.expect(t, p.rings[1] != nil && b.held[.Recv] == 2)
+
+	pool_release(c)
+	pool_release(&conns[1])
+	testing.expect_value(t, budget.block_pool_out(&rings), 0)
+	testing.expect_value(t, budget.block_pool_out(&blocks), 0)
 }

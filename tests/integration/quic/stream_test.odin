@@ -1059,9 +1059,13 @@ conn_no_max_stream_data_after_the_final_size_is_known :: proc(t: ^testing.T) {
 }
 
 Test_Stream_Store :: struct {
-	pool:   budget.Block_Pool,
-	region: []u8,
+	pool:        budget.Block_Pool,
+	rings:       budget.Block_Pool,
+	region:      []u8,
+	ring_region: []u8,
 }
+
+TEST_STREAM_RINGS :: 8
 
 test_stream_store :: proc(count: int) -> ^Test_Stream_Store {
 	store := new(Test_Stream_Store)
@@ -1070,22 +1074,33 @@ test_stream_store :: proc(count: int) -> ^Test_Stream_Store {
 	store.region = region
 	initialized := budget.block_pool_init_fixed(&store.pool, region, quic.STREAM_STORE_STRIDE, count, nil)
 	assert(initialized == .None)
+	ring_bytes := quic.stream_ring_bytes(BULK_WINDOW, BULK_WINDOW)
+	rings, rings_failed := mem.alloc_bytes(TEST_STREAM_RINGS * ring_bytes, budget.BLOCK_ALIGNMENT)
+	assert(rings_failed == nil)
+	store.ring_region = rings
+	ring_pool := budget.block_pool_init_fixed(&store.rings, rings, ring_bytes, TEST_STREAM_RINGS, nil)
+	assert(ring_pool == .None)
 	return store
 }
 
 test_stream_store_free :: proc(store: ^Test_Stream_Store) {
 	budget.block_pool_destroy(&store.pool)
+	budget.block_pool_destroy(&store.rings)
 	sanitizer.address_unpoison(store.region)
+	sanitizer.address_unpoison(store.ring_region)
 	_ = mem.free_bytes(store.region)
+	_ = mem.free_bytes(store.ring_region)
 	free(store)
 }
 
 test_store_windows :: proc(store: ^Test_Stream_Store) -> quic.Stream_Windows {
 	windows := bulk_windows()
+	windows.allocator = mem.panic_allocator()
 	windows.store = {
 		pool   = &store.pool,
 		base   = raw_data(store.region),
 		blocks = len(store.region) / quic.STREAM_STORE_STRIDE,
+		rings  = &store.rings,
 	}
 	return windows
 }
@@ -1109,6 +1124,7 @@ conn_stream_store_exhaustion_holds_data_back :: proc(t: ^testing.T) {
 	testing.expect(t, store.pool.peak <= STORE)
 	close_pair(p)
 	testing.expect_value(t, budget.block_pool_out(&store.pool), 0)
+	testing.expect_value(t, budget.block_pool_out(&store.rings), 0)
 }
 
 @(test)

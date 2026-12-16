@@ -1536,12 +1536,20 @@ Stream_Store :: struct {
 	pool:   ^budget.Block_Pool,
 	base:   [^]u8,
 	blocks: int,
+	rings:  ^budget.Block_Pool,
 }
 
 STREAM_STORE_STRIDE :: POOL_BLOCK + POOL_BLOCK / 4
 #assert(STREAM_STORE_STRIDE % budget.BLOCK_ALIGNMENT == 0)
 STREAM_FLOOR_BLOCKS :: CONNECTION_MAX_RECEIVE / POOL_BLOCK + 1
 STREAM_STORE_SHARE :: 4
+
+stream_ring_bytes :: proc(send, recv: int) -> int {
+	slots := (send + POOL_BLOCK - 1) / POOL_BLOCK + 1 + (recv + POOL_BLOCK - 1) / POOL_BLOCK + 1
+	bytes := POOL_RING_RECORDS * slots * size_of(u32)
+
+	return (bytes + budget.BLOCK_ALIGNMENT - 1) / budget.BLOCK_ALIGNMENT * budget.BLOCK_ALIGNMENT
+}
 
 Direction :: enum u8 {
 	Send,
@@ -1566,6 +1574,8 @@ Stream_Pool :: struct {
 	fresh:         u32,
 	free:          u32,
 	rings:         [POOL_RING_GROUPS][]u32,
+	ring_held:     [POOL_RING_GROUPS]int,
+	ring_spare:    []u32,
 	allocator:     mem.Allocator,
 	store:         Stream_Store,
 	floor:         [STREAM_FLOOR_BLOCKS]u32,
@@ -1672,6 +1682,11 @@ pool_setup :: proc(c: ^Connection, w: Stream_Windows, recv_max_data: u64) -> Con
 		if w.store.blocks >= int(max(u32)) { return .Invalid }
 	}
 
+	if w.store.rings != nil {
+		if w.store.pool == nil { return .Invalid }
+		if w.store.rings.block_bytes < stream_ring_bytes(send, recv) { return .Invalid }
+	}
+
 	p := &c.streams
 	p^ = {
 		block = POOL_BLOCK,
@@ -1724,7 +1739,46 @@ pool_setup :: proc(c: ^Connection, w: Stream_Windows, recv_max_data: u64) -> Con
 		}
 	}
 
+	if w.store.rings != nil {
+		p.ring_spare = pool_ring_take(p)
+
+		if p.ring_spare == nil {
+			pool_store_free(p)
+			p^ = {}
+			return .Capacity
+		}
+	}
+
 	return .None
+}
+
+pool_ring_take :: proc(p: ^Stream_Pool) -> []u32 {
+	block, e := budget.block_take(p.store.rings)
+
+	if e != nil {
+		return nil
+	}
+
+	rings := ([^]u32)(block)[:POOL_RING_RECORDS * (p.slots[.Send] + p.slots[.Recv])]
+	mem.zero(block, size_of(budget.Block_Link))
+
+	when ODIN_TEST {
+		for entry in rings {
+			assert(entry == 0)
+		}
+	}
+
+	return rings
+}
+
+pool_ring_give :: proc(p: ^Stream_Pool, rings: []u32) {
+	when ODIN_TEST {
+		for entry in rings {
+			assert(entry == 0)
+		}
+	}
+
+	budget.block_give(p.store.rings, ([^]u8)(raw_data(rings)))
 }
 
 pool_release :: proc(c: ^Connection) {
@@ -1798,10 +1852,25 @@ pool_store_free :: proc(p: ^Stream_Pool) {
 			}
 		}
 
-		delete(group, p.allocator)
+		if group == nil {
+			continue
+		}
+
+		if p.store.rings != nil {
+			pool_ring_give(p, group)
+		} else {
+			delete(group, p.allocator)
+		}
+
 		group = nil
 	}
 
+	if p.ring_spare != nil {
+		pool_ring_give(p, p.ring_spare)
+		p.ring_spare = nil
+	}
+
+	p.ring_held = {}
 	p.held = {}
 }
 
@@ -1992,6 +2061,19 @@ win_ring_claim :: proc(c: ^Connection, b: ^Buf, d: Direction) -> []u32 {
 	p := &c.streams
 	group := &p.rings[buf_index(c, b) / POOL_RING_RECORDS]
 
+	if group^ == nil && p.store.rings != nil {
+		group^ = p.ring_spare
+		p.ring_spare = nil
+
+		if group^ == nil {
+			group^ = pool_ring_take(p)
+		}
+
+		if group^ == nil {
+			return nil
+		}
+	}
+
 	if group^ == nil {
 		rings, failed := make(
 			[]u32,
@@ -2007,6 +2089,62 @@ win_ring_claim :: proc(c: ^Connection, b: ^Buf, d: Direction) -> []u32 {
 	}
 
 	return win_ring(c, b, d)
+}
+
+win_ring_count :: proc(c: ^Connection, b: ^Buf, d: Direction, delta: int) -> (dropped: bool) {
+	p := &c.streams
+	b.held[d] += delta
+
+	if p.store.rings == nil {
+		return false
+	}
+
+	group := buf_index(c, b) / POOL_RING_RECORDS
+	p.ring_held[group] += delta
+	assert(p.ring_held[group] >= 0)
+
+	if p.ring_held[group] > 0 {
+		return false
+	}
+
+	win_ring_drop(c, group)
+	return true
+}
+
+win_ring_unused :: proc(c: ^Connection, b: ^Buf) {
+	if c.streams.store.rings == nil {
+		return
+	}
+
+	group := buf_index(c, b) / POOL_RING_RECORDS
+
+	if c.streams.ring_held[group] == 0 {
+		win_ring_drop(c, group)
+	}
+}
+
+win_ring_drop :: proc(c: ^Connection, group: int) {
+	p := &c.streams
+	assert(p.ring_held[group] == 0)
+	rings := p.rings[group]
+
+	if rings == nil {
+		return
+	}
+
+	p.rings[group] = nil
+
+	for at in group * POOL_RING_RECORDS ..< (group + 1) * POOL_RING_RECORDS {
+		c.bufs[at].send_head = 0
+		c.bufs[at].recv_head = 0
+	}
+
+	if p.ring_spare == nil {
+		p.ring_spare = rings
+		return
+	}
+
+	pool_ring_give(p, rings)
 }
 
 win_base :: proc(b: ^Buf, d: Direction) -> (u64, ^int) {
@@ -2128,16 +2266,18 @@ win_reserve :: proc(c: ^Connection, b: ^Buf, d: Direction, lo, hi: u64, frontier
 		slot := win_slot(c, b, d, ring, k)
 
 		if slot < 0 {
+			win_ring_unused(c, b)
 			return false
 		}
 
 		if ring[slot] == 0 {
 			ring[slot] = pool_take(p, d, frontier)
 			if ring[slot] == 0 {
+				win_ring_unused(c, b)
 				return false
 			}
 
-			b.held[d] += 1
+			win_ring_count(c, b, d, 1)
 		}
 	}
 
@@ -2165,7 +2305,10 @@ win_advance :: proc(c: ^Connection, b: ^Buf, d: Direction, to: u64) {
 		if ring[head^] != 0 {
 			pool_give(p, d, ring[head^])
 			ring[head^] = 0
-			b.held[d] -= 1
+
+			if win_ring_count(c, b, d, -1) {
+				return
+			}
 		}
 
 		head^ = (head^ + 1) % len(ring)
@@ -2184,7 +2327,10 @@ win_clear :: proc(c: ^Connection, b: ^Buf, d: Direction) {
 		if entry != 0 {
 			pool_give(&c.streams, d, entry)
 			entry = 0
-			b.held[d] -= 1
+
+			if win_ring_count(c, b, d, -1) {
+				break
+			}
 		}
 	}
 

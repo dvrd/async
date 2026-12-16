@@ -16,12 +16,15 @@ Pool_Test_Blocks :: struct {
 	pool:    budget.Block_Pool,
 	pages:   budget.Block_Pool,
 	streams: budget.Block_Pool,
+	rings:   budget.Block_Pool,
 	region:  []u8,
 	regions: []u8,
 	stream_region: []u8,
+	ring_region: []u8,
 }
 
 POOL_TEST_STREAM_BLOCKS :: 2048
+POOL_TEST_STREAM_RINGS :: 64
 
 pool_test_blocks :: proc(count: int) -> ^Pool_Test_Blocks {
 	stride := request_block_bytes(listener_config_default())
@@ -42,6 +45,15 @@ pool_test_blocks :: proc(count: int) -> ^Pool_Test_Blocks {
 	stream_stride := quic.STREAM_STORE_STRIDE
 	stream_count := POOL_TEST_STREAM_BLOCKS
 	assert(budget.block_pool_init_fixed(&blocks.streams, streams, stream_stride, stream_count, nil) == .None)
+	ring_bytes := quic.stream_ring_bytes(SEND_STREAM_WINDOW, RECEIVE_STREAM_WINDOW)
+	rings, rings_failed := mem.alloc_bytes(
+		POOL_TEST_STREAM_RINGS * ring_bytes,
+		budget.BLOCK_ALIGNMENT,
+		runtime.heap_allocator(),
+	)
+	assert(rings_failed == nil)
+	blocks.ring_region = rings
+	assert(budget.block_pool_init_fixed(&blocks.rings, rings, ring_bytes, POOL_TEST_STREAM_RINGS, nil) == .None)
 	return blocks
 }
 
@@ -49,6 +61,9 @@ pool_test_blocks_free :: proc(blocks: ^Pool_Test_Blocks) {
 	budget.block_pool_destroy(&blocks.pool)
 	budget.block_pool_destroy(&blocks.pages)
 	budget.block_pool_destroy(&blocks.streams)
+	budget.block_pool_destroy(&blocks.rings)
+	sanitizer.address_unpoison(blocks.ring_region)
+	_ = mem.free_bytes(blocks.ring_region, runtime.heap_allocator())
 	sanitizer.address_unpoison(blocks.region)
 	sanitizer.address_unpoison(blocks.regions)
 	sanitizer.address_unpoison(blocks.stream_region)
@@ -72,6 +87,7 @@ pool_test_listen :: proc(t: ^testing.T, server: ^Abuse_Server, store: ^tls.Certi
 		pool   = &blocks.streams,
 		base   = raw_data(blocks.stream_region),
 		blocks = POOL_TEST_STREAM_BLOCKS,
+		rings  = &blocks.rings,
 	}
 	port, ok := listener_listen(&server.listener)
 	assert(ok)
@@ -213,6 +229,7 @@ h3_requests_allocate_nothing_once_warm :: proc(t: ^testing.T) {
 	)
 	testing.expect(t, budget.block_pool_out(&blocks.pool) <= REQUEST_STREAMS, "a block for each request in flight at most")
 	testing.expect(t, blocks.streams.stats.reused > 0, "the stream blocks did not come from the store")
+	testing.expect(t, blocks.rings.stats.reused > 0, "the stream rings did not come from the store")
 }
 
 @(test)
