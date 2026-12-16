@@ -6,8 +6,8 @@ import "core:mem"
 // value right after, either of which may continue at offset 0.
 Table_Entry :: struct {
 	offset, name_size, value_size: u32,
-	// The token of the entry's name (field_token).
-	token:                         u8,
+	// What the decoder learnt of the name and value when it read them.
+	facts:                         Field_Facts,
 }
 
 // Stable-address, serialized, single owner. Do not copy, relocate or edit fields.
@@ -230,31 +230,57 @@ table_get :: proc(table: ^Table, index: u64, dst: []u8) -> (Field, bool) {
 	return { name = string(dst[:name_size]), value = string(dst[name_size:size]) }, true
 }
 
-// The token of the name at a live index (field_token).
-table_token :: proc(table: ^Table, index: u64) -> u8 {
-	if index <= STATIC_TABLE_SIZE {
-		return HPACK_STATIC_TOKENS[index - 1]
-	}
-
-	return table._entries[table_slot(table, int(index - STATIC_TABLE_SIZE - 1))].token
+// A live index as the decoder reads it, found once: the sizes of its name
+// and value, what is known of them, and where they are. A static entry's
+// strings are the static table's own, which never change, so a field can
+// borrow them; a dynamic entry's are at offset in the ring (table_read).
+Table_Ref :: struct {
+	name_size, value_size: int,
+	facts:                 Field_Facts,
+	static:                bool,
+	name, value:           string,
+	offset:                int,
 }
 
-// table_get for the name alone: dst needs only the name's octets.
-table_name :: proc(table: ^Table, index: u64, dst: []u8) -> (string, bool) {
-	name_size, _, found := table_sizes(table, index)
-
-	if !found || len(dst) < name_size {
-		return "", false
+table_ref :: #force_inline proc(table: ^Table, index: u64) -> (Table_Ref, bool) {
+	if index == 0 {
+		return {}, false
 	}
 
 	if index <= STATIC_TABLE_SIZE {
-		copy(dst, HPACK_STATIC_TABLE[int(index) - 1].name)
-	} else {
-		entry := table._entries[table_slot(table, int(index - STATIC_TABLE_SIZE - 1))]
-		table_read(table, int(entry.offset), dst[:name_size])
+		field := HPACK_STATIC_TABLE[index - 1]
+		facts := Field_Facts {
+			token       = HPACK_STATIC_TOKENS[index - 1],
+			name_valid  = true,
+			value_valid = true,
+		}
+
+		return {
+				name_size = len(field.name),
+				value_size = len(field.value),
+				facts = facts,
+				static = true,
+				name = field.name,
+				value = field.value,
+			},
+			true
 	}
 
-	return string(dst[:name_size]), true
+	position := index - STATIC_TABLE_SIZE - 1
+
+	if position >= u64(table._count) {
+		return {}, false
+	}
+
+	entry := table._entries[table_slot(table, int(position))]
+
+	return {
+			name_size = int(entry.name_size),
+			value_size = int(entry.value_size),
+			facts = entry.facts,
+			offset = int(entry.offset),
+		},
+		true
 }
 
 // First full (name and value) match and first name match among the dynamic
@@ -294,8 +320,10 @@ table_find :: proc(table: ^Table, field: Field) -> (full, name: u64) {
 // so is a name/value that overlaps table storage (nothing here hands one out).
 // A valid ordinary entry larger than current max empties the table and succeeds
 // (RFC7541 section4.4). Raw octets are not HTTP field-semantic validation here.
-// token is the name's (field_token), or FIELD_TOKEN_UNKNOWN to look it up.
-table_insert :: proc(table: ^Table, field: Field, token := FIELD_TOKEN_UNKNOWN) -> Error {
+// facts are what the decoder learnt of the field, kept with the entry for
+// every field that indexes it later. An encoder's table never reads them, so
+// it passes none (token FIELD_TOKEN_UNKNOWN) and pays for no lookup.
+table_insert :: proc(table: ^Table, field: Field, facts := Field_Facts{}) -> Error {
 	if !table_owns(table) || field.never_indexed {
 		return .Invalid_Input
 	}
@@ -335,8 +363,7 @@ table_insert :: proc(table: ^Table, field: Field, token := FIELD_TOKEN_UNKNOWN) 
 		slot -= len(table._entries)
 	}
 
-	entry_token := token if token != FIELD_TOKEN_UNKNOWN else field_token(field.name)
-	table._entries[slot] = { u32(table._tail), u32(name_size), u32(value_size), entry_token }
+	table._entries[slot] = { u32(table._tail), u32(name_size), u32(value_size), facts }
 	table_write(table, field.name)
 	table_write(table, field.value)
 	table._count += 1
@@ -601,6 +628,98 @@ field_token :: proc(name: string) -> u8 {
 
 FIELD_TOKEN_UNKNOWN :: u8(0)
 FIELD_TOKEN_NONE :: u8(255)
+
+// What the decoder learns of a field as it reads it, kept with a dynamic
+// entry so that a field indexed later is not looked at again: its name's
+// token, and whether its name and value hold only the octets HTTP/2 allows
+// (field_name_valid, field_value_valid). Every static entry is valid.
+Field_Facts :: struct {
+	token:                   u8,
+	name_valid, value_valid: bool,
+}
+
+field_facts :: proc(field: Field) -> Field_Facts {
+	return {
+		token = field_token(field.name),
+		name_valid = field_name_valid(field.name),
+		value_valid = field_value_valid(field.value),
+	}
+}
+
+// A field name HTTP/2 allows (RFC 9113 section 8.2.1): not empty, and after
+// an optional leading ':' (a pseudo-header) one or more octets of
+// FIELD_NAME_OCTETS.
+field_name_valid :: proc(name: string) -> bool {
+	rest := name[1:] if len(name) > 0 && name[0] == ':' else name
+
+	if len(rest) == 0 {
+		return false
+	}
+
+	for i in 0 ..< len(rest) {
+		if !FIELD_NAME_OCTETS[rest[i]] {
+			return false
+		}
+	}
+
+	return true
+}
+
+// A field value HTTP/2 allows (RFC 9113 section 8.2.1): no octet of
+// FIELD_VALUE_REFUSED, and no blank (SP, HTAB) at either end.
+field_value_valid :: proc(value: string) -> bool {
+	if len(value) == 0 {
+		return true
+	}
+
+	if field_blank(value[0]) || field_blank(value[len(value) - 1]) {
+		return false
+	}
+
+	for i in 0 ..< len(value) {
+		if FIELD_VALUE_REFUSED[value[i]] {
+			return false
+		}
+	}
+
+	return true
+}
+
+field_blank :: proc(octet: u8) -> bool {
+	return octet == ' ' || octet == '\t'
+}
+
+// A field name's octets after an optional leading ':': RFC 9110 tchar
+// without the upper case letters RFC 9113 section 8.2.1 refuses.
+@(rodata)
+FIELD_NAME_OCTETS := [256]bool {
+	'0' ..= '9' = true,
+	'a' ..= 'z' = true,
+	'!'         = true,
+	'#'         = true,
+	'$'         = true,
+	'%'         = true,
+	'&'         = true,
+	'\''        = true,
+	'*'         = true,
+	'+'         = true,
+	'-'         = true,
+	'.'         = true,
+	'^'         = true,
+	'_'         = true,
+	'`'         = true,
+	'|'         = true,
+	'~'         = true,
+}
+
+// The octets a field value may not hold (RFC 9113 section 8.2.1): the
+// controls but HTAB, and DEL.
+@(rodata)
+FIELD_VALUE_REFUSED := [256]bool {
+	0x00 ..= 0x08 = true,
+	0x0a ..= 0x1f = true,
+	0x7f          = true,
+}
 
 // The token of each static entry's name: the first index with that name.
 @(rodata)

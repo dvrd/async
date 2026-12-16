@@ -5,6 +5,24 @@ import "core:testing"
 import "core:crypto/sha2"
 import "core:mem"
 
+// The name at a live index, read into dst through table_ref as the decoder
+// reads it.
+table_test_name :: proc(table: ^Table, index: u64, dst: []u8) -> (string, bool) {
+	ref, found := table_ref(table, index)
+
+	if !found || len(dst) < ref.name_size {
+		return "", false
+	}
+
+	if ref.static {
+		return ref.name, true
+	}
+
+	table_read(table, ref.offset, dst[:ref.name_size])
+
+	return string(dst[:ref.name_size]), true
+}
+
 // Original linear scan of indices 1..static+dynamic, the oracle for encoder_find.
 find_reference :: proc(table: ^Table, field: Field) -> (full, name: u64) {
 	scratch: [256]u8
@@ -208,17 +226,22 @@ table_test_alias_and_limits :: proc(t: ^testing.T) {
 	_, fits := table_get(&table, 62, short[:9])
 	testing.expect(t, !fits)
 	testing.expect_value(t, short, [10]u8{0 ..< 10 = 0xaa})
-	name, named := table_name(&table, 62, short[:1])
-	testing.expect(t, named)
-	testing.expect_value(t, name, "x")
-	testing.expect_value(t, short[1], u8(0xaa))
-	_, named = table_name(&table, 62, nil)
-	testing.expect(t, !named)
-	_, named = table_name(&table, 64, short[:])
-	testing.expect(t, !named)
-	name, named = table_name(&table, 2, short[:])
-	testing.expect(t, named)
-	testing.expect_value(t, name, ":method")
+	// One lookup gives what the decoder reads of an index: a dynamic
+	// entry's place in the ring, a static entry's own strings.
+	ref, referenced := table_ref(&table, 62)
+	testing.expect(t, referenced && !ref.static && ref.name_size == 1 && ref.value_size == 9)
+	// Inserted without facts, as an encoder inserts: none are worked out.
+	testing.expect_value(t, ref.facts, Field_Facts{})
+	table_read(&table, ref.offset, short[:1])
+	testing.expect_value(t, short[0], u8('x'))
+	_, referenced = table_ref(&table, 64)
+	testing.expect(t, !referenced)
+	_, referenced = table_ref(&table, 0)
+	testing.expect(t, !referenced)
+	ref, referenced = table_ref(&table, 2)
+	testing.expect(t, referenced && ref.static)
+	testing.expect_value(t, ref.name, ":method")
+	testing.expect_value(t, ref.value, "GET")
 	_, _, sized = table_sizes(&table, 64)
 	testing.expect(t, !sized)
 	_, _, sized = table_sizes(&table, 0)
@@ -700,7 +723,7 @@ ring_test_same :: proc(t: ^testing.T, table: ^Table, model: ^Ring_Model, scratch
 		index := STATIC_TABLE_SIZE + 1 + u64(position)
 		name_size, value_size, sized := table_sizes(table, index)
 		field, found := table_get(table, index, scratch)
-		name, named := table_name(table, index, scratch[len(scratch) / 2:])
+		name, named := table_test_name(table, index, scratch[len(scratch) / 2:])
 		same &&= sized && name_size == len(expected.name) && value_size == len(expected.value)
 		same &&= found && field == expected
 		same &&= named && name == expected.name
@@ -853,7 +876,7 @@ hpack_table_ring_wraps_names_and_values :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, table._tail, 120)
 	testing.expect_value(t, table_insert(&table, {name = "eeee", value = "EEEEEE"}), nil)
-	testing.expect_value(t, table._entries[table_slot(&table, 0)], Table_Entry{120, 4, 6, FIELD_TOKEN_NONE})
+	testing.expect_value(t, table._entries[table_slot(&table, 0)], Table_Entry{120, 4, 6, {}})
 	testing.expect_value(t, table._tail, 2)
 	testing.expect_value(t, string(table._storage[120:]), "eeeeEEEE")
 	testing.expect_value(t, string(table._storage[:2]), "EE")
@@ -878,10 +901,10 @@ hpack_table_ring_wraps_names_and_values :: proc(t: ^testing.T) {
 	testing.expect_value(t, table._tail, 126)
 	testing.expect_value(t, table_insert(&table, {name = "h", value = "H"}), nil)
 	testing.expect_value(t, table._tail, 0)
-	testing.expect_value(t, table._entries[table_slot(&table, 0)], Table_Entry{126, 1, 1, FIELD_TOKEN_NONE})
+	testing.expect_value(t, table._entries[table_slot(&table, 0)], Table_Entry{126, 1, 1, {}})
 	ring_test_field(t, &table, 62, "h", "H")
 	testing.expect_value(t, table_insert(&table, {}), nil)
-	testing.expect_value(t, table._entries[table_slot(&table, 0)], Table_Entry{0, 0, 0, FIELD_TOKEN_NONE})
+	testing.expect_value(t, table._entries[table_slot(&table, 0)], Table_Entry{0, 0, 0, {}})
 	ring_test_field(t, &table, 62, "", "")
 	ring_test_field(t, &table, 63, "h", "H")
 	full, name = table_find(&table, {})
@@ -901,7 +924,7 @@ hpack_table_ring_wraps_names_and_values :: proc(t: ^testing.T) {
 	ring_test_field(t, &table, 62, "gggg", "GGGGGG")
 	ring_test_field(t, &table, 63, "f", "F")
 	short: [4]u8
-	wrapped, named := table_name(&table, 62, short[:])
+	wrapped, named := table_test_name(&table, 62, short[:])
 	testing.expect(t, named)
 	testing.expect_value(t, wrapped, "gggg")
 	full, name = table_find(&table, {name = "gggg", value = "GGGGGG"})
@@ -1067,4 +1090,29 @@ encoder_and_decoder_agree_while_their_tables_grow :: proc(t: ^testing.T) {
 		decoded, seen := table_get(&d._table, STATIC_TABLE_SIZE + 1, scratch[:])
 		testing.expect(t, seen && decoded.value == fields[3].value, "the decoder indexed the same field")
 	}
+}
+
+// Every static entry is a field HTTP/2 allows, so a field that indexes one,
+// or takes its name, needs no look at its octets; and the facts of a field
+// are its token and those two checks.
+@(test)
+hpack_static_entries_are_well_formed :: proc(t: ^testing.T) {
+	for entry, i in HPACK_STATIC_TABLE {
+		testing.expectf(t, field_name_valid(entry.name), "static %d name", i + 1)
+		testing.expectf(t, field_value_valid(entry.value), "static %d value", i + 1)
+		facts := field_facts(entry)
+		testing.expect_value(t, facts, Field_Facts{HPACK_STATIC_TOKENS[i], true, true})
+		ref, found := table_ref(nil, u64(i + 1))
+		testing.expect(t, found && ref.static)
+		testing.expect_value(t, ref.facts, facts)
+	}
+	testing.expect_value(t, field_facts({name = "X-y", value = " z"}), Field_Facts{FIELD_TOKEN_NONE, false, false})
+	testing.expect(t, !field_name_valid(""))
+	testing.expect(t, !field_name_valid(":"))
+	testing.expect(t, field_name_valid(":x"))
+	testing.expect(t, !field_name_valid("::x"))
+	testing.expect(t, field_value_valid(""))
+	testing.expect(t, field_value_valid("a\tb"))
+	testing.expect(t, !field_value_valid("\ta"))
+	testing.expect(t, !field_value_valid("a\x7f"))
 }

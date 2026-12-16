@@ -3138,3 +3138,162 @@ hpack_field_token_names_the_first_static_entry :: proc(t: ^testing.T) {
 	testing.expect_value(t, field_token(":protocol"), FIELD_TOKEN_NONE)
 	testing.expect_value(t, field_token(""), FIELD_TOKEN_NONE)
 }
+
+// The cost of a block whose fields the tables already hold: a static field
+// is borrowed from the static table and copies nothing, and a dynamic one is
+// copied once, from the table into the section. Before, every indexed field
+// was copied into the section, so the section's storage held every octet.
+@(test)
+hpack_indexed_fields_copy_each_octet_at_most_once :: proc(t: ^testing.T) {
+	d: Decoder
+	s: Field_Section
+	testing.expect_value(t, decoder_init(&d, DEFAULT_LIMITS, 4096, rt.heap_allocator()), nil)
+	defer decoder_destroy(&d)
+	testing.expect_value(t, section_init(&s, DEFAULT_LIMITS, rt.heap_allocator()), nil)
+	defer section_destroy(&s)
+	// :authority (static name, borrowed) with a literal value, then a
+	// literal name and value; both are entered into the dynamic table.
+	first := [?]u8{0x41, 3, 'a', '.', 'b', 0x40, 3, 'x', '-', 'y', 1, 'z'}
+	testing.expect_value(t, block_test_decode(&d, &s, first[:]).status, Block_Status.Ready)
+	testing.expect_value(t, s._used, len("a.b") + len("x-yz"))
+	testing.expect_value(t, s._size, len(":authoritya.b") + len("x-yz"))
+	fields, _ := section_fields(&s)
+	testing.expect(t, raw_data(fields[0].name) == raw_data(HPACK_STATIC_TABLE[0].name))
+	testing.expect_value(t, section_reset(&s), nil)
+
+	// :method GET, :path /, then x-y (62) and :authority (63).
+	second := []u8{0x82, 0x84, 0xbe, 0xbf}
+	copied := d._copied
+	testing.expect_value(t, block_test_decode(&d, &s, second).status, Block_Status.Ready)
+	fields, _ = section_fields(&s)
+	testing.expect_value(t, len(fields), 4)
+	want := [4]Field{{":method", "GET", false}, {":path", "/", false}, {"x-y", "z", false}, {":authority", "a.b", false}}
+	for field, i in fields {
+		testing.expect_value(t, field, want[i])
+	}
+	testing.expect(t, raw_data(fields[0].name) == raw_data(HPACK_STATIC_TABLE[1].name))
+	testing.expect(t, raw_data(fields[1].value) == raw_data(HPACK_STATIC_TABLE[3].value))
+	// Only the dynamic entries were copied, and only once.
+	testing.expect_value(t, s._used, len("x-yz") + len(":authoritya.b"))
+	testing.expect_value(t, s._size, len(":methodGET:path/") + s._used)
+	testing.expect_value(t, d._copied, u64(s._used))
+	testing.expect(t, copied != d._copied)
+}
+
+// The decoder checks each literal name and value once, as it reads it, and
+// the facts go with a dynamic entry to every field that indexes it later:
+// a section is well formed until one of its fields is not.
+@(test)
+hpack_section_well_formed_follows_its_fields :: proc(t: ^testing.T) {
+	d: Decoder
+	s: Field_Section
+	testing.expect_value(t, decoder_init(&d, DEFAULT_LIMITS, 4096, rt.heap_allocator()), nil)
+	defer decoder_destroy(&d)
+	testing.expect_value(t, section_init(&s, DEFAULT_LIMITS, rt.heap_allocator()), nil)
+	defer section_destroy(&s)
+	Case :: struct {
+		block:       []u8,
+		well_formed: bool,
+	}
+	cases := []Case {
+		{{0x82, 0x84}, true},
+		// x-y: z, entered as 62.
+		{{0x40, 3, 'x', '-', 'y', 1, 'z'}, true},
+		// An upper-case name, without indexing.
+		{{0x00, 3, 'X', '-', 'y', 1, 'z'}, false},
+		// A value that ends with a blank, entered as 62 (x-y moves to 63).
+		{{0x40, 3, 'x', '-', 'b', 2, 'z', ' '}, false},
+		// A control octet in a value of a static name.
+		{{0x0f, 0x0b, 1, 0x01}, false},
+		// ":" alone, and a pseudo-header with an empty rest.
+		{{0x00, 1, ':', 1, 'z'}, false},
+		{{0x00, 0, 1, 'z'}, false},
+		// Indexing x-y (63) carries its facts: well formed.
+		{{0x82, 0xbf}, true},
+		// Indexing x-b (62) carries its facts: not.
+		{{0x82, 0xbe}, false},
+		// A literal that takes the name of x-b's entry and a good value.
+		{{0x00 | 0x0f, 0x2f, 1, 'v'}, true},
+	}
+	for c, n in cases {
+		result := block_test_decode(&d, &s, c.block)
+		testing.expectf(t, result.status == .Ready, "case %d: %v", n, result.status)
+		testing.expectf(t, section_well_formed(&s) == c.well_formed, "case %d", n)
+		testing.expect_value(t, section_reset(&s), nil)
+	}
+	testing.expect(t, !section_well_formed(&s), "a section that is not ready vouches for nothing")
+}
+
+// A Huffman string is decoded and checked in one pass. One the scratch cannot
+// hold is still checked to its end: an invalid one fails the block rather
+// than being skipped as too long.
+@(test)
+hpack_unheld_huffman_string_is_checked :: proc(t: ^testing.T) {
+	limits := DEFAULT_LIMITS
+	limits.decoded_field_bytes = 8
+	d: Decoder
+	s: Field_Section
+	testing.expect_value(t, decoder_init(&d, limits, 4096, rt.heap_allocator()), nil)
+	defer decoder_destroy(&d)
+	testing.expect_value(t, section_init(&s, limits, rt.heap_allocator()), nil)
+	defer section_destroy(&s)
+	// Sixteen 'a' (00011 each, 80 bits), then 0x00: a '0' (00000) and three
+	// zero bits of padding, which must be ones (RFC 7541 section 5.2).
+	bad := [?]u8{0x00, 1, 'v', 0x80 | 11, 0x18, 0xc6, 0x31, 0x8c, 0x63, 0x18, 0xc6, 0x31, 0x8c, 0x63, 0x00}
+	result := block_test_decode(&d, &s, bad[:])
+	testing.expect_value(t, result.status, Block_Status.Failed)
+	testing.expect_value(t, result.error, HPACK_Error.Invalid_Huffman)
+
+	// The same string with its padding right is merely too long: dropped.
+	good_d: Decoder
+	testing.expect_value(t, decoder_init(&good_d, limits, 4096, rt.heap_allocator()), nil)
+	defer decoder_destroy(&good_d)
+	testing.expect_value(t, section_reset(&s), nil)
+	good := bad
+	good[len(good) - 1] = 0x07
+	result = block_test_decode(&good_d, &s, good[:])
+	testing.expect_value(t, result.status, Block_Status.Ready)
+	testing.expect(t, result.oversized, "too long for the section")
+}
+
+// A block that comes whole in one feed is read in place, not copied into the
+// wire, and charged the same work. When the work runs out first, what is not
+// read yet is copied into the wire before the feed returns: the caller's
+// input is never kept, so overwriting it changes nothing.
+@(test)
+hpack_whole_block_is_read_in_place :: proc(t: ^testing.T) {
+	d: Decoder
+	s: Field_Section
+	testing.expect_value(t, decoder_init(&d, DEFAULT_LIMITS, 4096, rt.heap_allocator()), nil)
+	defer decoder_destroy(&d)
+	testing.expect_value(t, section_init(&s, DEFAULT_LIMITS, rt.heap_allocator()), nil)
+	defer section_destroy(&s)
+
+	block := [?]u8{0x82, 0x87, 0x84, 0x41, 3, 'a', '.', 'b'}
+	testing.expect_value(t, decoder_begin(&d, &s), nil)
+	whole := decoder_feed(&d, block[:], true, 64)
+	testing.expect_value(t, whole.status, Block_Status.Ready)
+	testing.expect_value(t, whole.consumed, len(block))
+	testing.expect_value(t, whole.work_used, u32(len(block) + 4))
+	testing.expect(t, d._input == nil, "the input is not kept")
+	// Nothing of the block reached the wire.
+	testing.expect(t, mem.check_zero(d._wire[:len(block)]), "the block was copied")
+	testing.expect_value(t, section_reset(&s), nil)
+
+	// Work for the input and two representations: the rest is kept.
+	again := [?]u8{0x82, 0x87, 0x84, 0xbe}
+	testing.expect_value(t, decoder_begin(&d, &s), nil)
+	first := decoder_feed(&d, again[:], true, u32(len(again) + 2))
+	testing.expect_value(t, first.status, Block_Status.Yield)
+	testing.expect_value(t, first.consumed, len(again))
+	testing.expect(t, d._input == nil, "the input is not kept")
+	again = {}
+	rest := decoder_feed(&d, nil, true, 64)
+	testing.expect_value(t, rest.status, Block_Status.Ready)
+	fields, _ := section_fields(&s)
+	want := [4]Field{{":method", "GET", false}, {":scheme", "https", false}, {":path", "/", false}, {":authority", "a.b", false}}
+	testing.expect_value(t, len(fields), 4)
+	for field, i in fields {
+		testing.expect_value(t, field, want[i])
+	}
+}
