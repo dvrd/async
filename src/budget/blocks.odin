@@ -1,5 +1,6 @@
 package budget
 
+import "base:intrinsics"
 import "base:sanitizer"
 import "core:mem"
 import "core:sync"
@@ -21,11 +22,40 @@ import "core:sync"
 // holds. An arena that charges a scope for a block takes it off the gauge
 // for as long as it holds it. The pool adds to it atomically, from any
 // thread.
+//
+// A fixed pool (block_pool_init_fixed) is the static form (plan 148): its
+// blocks are slots of a region reserved at startup, and it never calls an
+// allocator for one. When its spares and the returned blocks run out it
+// takes a batch from its overflow, the blocks a sharded pool shares among
+// its workers; with none there, block_take is .Exhausted. Spares past keep,
+// a worker's share, go to the overflow in one batch, so a worker caches at
+// most its share and every block past the shares is in the overflow, where
+// any worker reaches it. Its gauge counts nothing on its own: the region's
+// owner counts the region once, and an arena that charges a scope still
+// takes what it holds off the gauge.
+//
+// A fixed pool's taker that found it empty may wait for a block
+// (block_pool_wait). Each waiter holds a ticket, from its overflow's counter
+// when it has one, taken when its wait begins and kept until it ends
+// (block_pool_wait_end), so it keeps its place however often it is woken
+// and finds too few. Each block that comes back wakes the waiter with the
+// least ticket that can take it: given on the owner or on another thread,
+// the pool's own first; put into the overflow by any shard, the least across
+// the shards. One block, one waiter; a waiter whose wake finds its taker
+// gone passes the block to the next. No waiter polls.
 Block_Pool :: struct {
 	block_bytes: int,
 	keep:        int,
 	backing:     mem.Allocator,
 	gauge:       ^i64,
+	fixed:       bool,
+	overflow:    ^Block_Overflow,
+	// Fixed mode, with an overflow: the blocks taken from it, or given back
+	// to it, at once; at least one and at most keep / 2 (block_pool_batch).
+	batch:       int,
+	// Fixed mode: where an arena takes a block larger than block_bytes, one
+	// slot per block (arena_take_block). nil refuses such a block.
+	large:       ^Block_Pool,
 	// The owner thread's block_thread_identity; zero until the first take.
 	// Atomic.
 	owner:       uintptr,
@@ -33,13 +63,27 @@ Block_Pool :: struct {
 	spares:      int,
 	// Pushed by other threads, drained by the owner. Atomic.
 	returned:    ^Block_Link,
-	// Blocks taken, less those given back on the owner: the owner's alone,
-	// so its takes and gives lock nothing. away counts the blocks given back
-	// on other threads, atomically; out - away is what is out
-	// (block_pool_out).
+	// Blocks taken, less those given back on the owner: written by the owner
+	// alone, so its takes and gives lock nothing, with relaxed atomic stores
+	// so another thread may read them (block_pool_out, sharded_pool_view).
+	// away counts the blocks given back on other threads, atomically; out -
+	// away is what is out.
 	out:         int,
 	away:        int,
+	// The most blocks out at once, as the owner saw it at its takes. Written
+	// as out is.
+	peak:        int,
 	stats:       Block_Pool_Stats,
+	// The waiters for a block, least ticket first, under wait_mu; waiting is
+	// their count and first_ticket the first's ticket (max(u64) for none),
+	// both atomic, so a give, and an overflow choosing a pool, read them
+	// without the lock.
+	wait_mu:      sync.Mutex,
+	waiter:       ^Block_Waiter,
+	waiting:      int,
+	first_ticket: u64,
+	// Fixed mode without an overflow: the waiters' tickets.
+	tickets:      u64,
 	// Test builds only: the blocks out, so a block given back twice, or
 	// handed out while it is still out, fails at once (block_held_check).
 	held:        map[uintptr]bool,
@@ -55,14 +99,58 @@ Block_Pool_Stats :: struct {
 	given_home, given_away: int,
 	// Drained from returned into the spares, and freed to the backing.
 	drained, freed: int,
+	// Fixed mode: taken from the overflow and given to it, and the takes
+	// that found no block (.Exhausted).
+	stolen, spilled, exhausted: int,
 }
 
 Block_Link :: struct {
 	next: ^Block_Link,
 }
 
+// One taker waiting for a fixed pool's blocks (block_pool_wait). wake runs
+// once a block came back, from any thread and under the pool's wait_mu, so
+// it must only schedule the taker (a task wake), never take or give; false
+// says the taker cannot run (it is gone), and the block passes on. The
+// waiter belongs to its taker, which ends its wait (block_pool_wait_end) as
+// soon as it stops waiting, and before it goes. ticket is zero between
+// waits.
+Block_Waiter :: struct {
+	next:   ^Block_Waiter,
+	wake:   proc(user: rawptr) -> bool,
+	user:   rawptr,
+	ticket: u64,
+	queued: bool,
+}
+
 // Every block's alignment: a cache line.
 BLOCK_ALIGNMENT :: 64
+
+// The most blocks a fixed pool takes from its overflow at once, or gives
+// back past its keep: one lock per batch, not per block. A smaller pool's
+// batch is half its keep (block_pool_batch).
+BLOCK_STEAL_BATCH :: 16
+
+// The shared part of a sharded fixed pool: the blocks no worker caches. A
+// worker whose own ran out takes a batch at a time under mu (only what it
+// lacks while a waiter of another worker queues), and a worker past its
+// keep gives its surplus back here in one batch, which wakes the waiters
+// with the least tickets across the pools.
+Block_Overflow :: struct {
+	mu:          sync.Mutex,
+	block_bytes: int,
+	spare:       ^Block_Link,
+	// Its blocks now; written under mu, read without it (atomic) so an
+	// empty overflow costs a taker no lock.
+	spares:      int,
+	// The slots the overflow began with.
+	count:       int,
+	// The shards whose waiters a put wakes (sharded_pool_init).
+	pools:       []Block_Pool,
+	// The waiters' tickets, and how many wait across the shards. Atomic.
+	tickets:     u64,
+	waiting:     int,
+}
 
 Block_Pool_Config :: struct {
 	block_bytes: int,
@@ -93,11 +181,367 @@ block_pool_init :: proc(pool: ^Block_Pool, config: Block_Pool_Config) -> Allocat
 	return .None
 }
 
-// Frees every spare and returned block. No block may be out.
+// A fixed pool over region, a run of block_bytes slots (a Memory_Plan's
+// slice of a Region): every slot is a spare from the start. keep, at least
+// their count, is the most spares it caches: past it, the surplus goes to
+// overflow, which is then required. overflow, when set, is shared with the
+// other shards of one pool (block_overflow_init); region may then be empty.
+// Takes no allocator for a block: backing serves the test builds'
+// double-give check alone. .Invalid_Argument for a block size
+// block_pool_init refuses, a region that is not aligned to BLOCK_ALIGNMENT
+// or not a whole number of slots, or a keep below the slots or, without an
+// overflow, other than them.
+block_pool_init_fixed :: proc(
+	pool: ^Block_Pool,
+	region: []u8,
+	block_bytes: int,
+	keep: int,
+	overflow: ^Block_Overflow,
+) -> Allocator_Error {
+	if pool == nil do return .Invalid_Handle
+	if !block_region_valid(region, block_bytes) do return .Invalid_Argument
+	if overflow != nil && overflow.block_bytes != block_bytes do return .Invalid_Argument
+	count := len(region) / block_bytes
+
+	if keep < count do return .Invalid_Argument
+	if overflow == nil && keep != count do return .Invalid_Argument
+	spare, threaded := block_slots_thread(region, block_bytes)
+	pool^ = {
+		block_bytes  = block_bytes,
+		keep         = keep,
+		backing      = tree_backing({}),
+		fixed        = true,
+		overflow     = overflow,
+		batch        = block_pool_batch(keep),
+		spare        = spare,
+		spares       = threaded,
+		first_ticket = max(u64),
+	}
+
+	assert(pool.spares == count)
+	return .None
+}
+
+// A shard's batch: half its keep, at least one block, at most
+// BLOCK_STEAL_BATCH. A small pool's shard so never takes more than half its
+// share from the overflow at once.
+block_pool_batch :: proc(keep: int) -> int {
+	return clamp(keep / 2, 1, BLOCK_STEAL_BATCH)
+}
+
+// The overflow of a sharded fixed pool over region (see
+// block_pool_init_fixed). pools, the shards whose waiters its puts wake, may
+// be set after.
+block_overflow_init :: proc(
+	overflow: ^Block_Overflow,
+	region: []u8,
+	block_bytes: int,
+) -> Allocator_Error {
+	if overflow == nil do return .Invalid_Handle
+	if !block_region_valid(region, block_bytes) do return .Invalid_Argument
+	spare, count := block_slots_thread(region, block_bytes)
+	overflow^ = {
+		block_bytes = block_bytes,
+		spare       = spare,
+		spares      = count,
+		count       = count,
+	}
+
+	return .None
+}
+
+block_region_valid :: proc(region: []u8, block_bytes: int) -> bool {
+	if block_bytes < BLOCK_ALIGNMENT || block_bytes % BLOCK_ALIGNMENT != 0 do return false
+	if uintptr(raw_data(region)) % BLOCK_ALIGNMENT != 0 do return false
+	return len(region) % block_bytes == 0
+}
+
+// Threads a free list through region's slots, first slot first, and poisons
+// each slot but its link for the address sanitizer, as block_give does.
+block_slots_thread :: proc(region: []u8, block_bytes: int) -> (^Block_Link, int) {
+	count := len(region) / block_bytes
+	head: ^Block_Link
+
+	for index := count - 1; index >= 0; index -= 1 {
+		slot := region[index * block_bytes:][:block_bytes]
+		link := cast(^Block_Link)raw_data(slot)
+		sanitizer.address_unpoison(slot[:size_of(Block_Link)])
+		link.next = head
+		head = link
+		sanitizer.address_poison(slot[size_of(Block_Link):])
+	}
+
+	return head, count
+}
+
+// Moves up to want blocks from the overflow to the pool's spares, and
+// returns how many. An overflow that reads empty is not locked. On the
+// owner thread.
+block_pool_steal :: proc(pool: ^Block_Pool, want: int) -> int {
+	overflow := pool.overflow
+
+	if overflow == nil || want <= 0 do return 0
+	if sync.atomic_load(&overflow.spares) == 0 do return 0
+	sync.mutex_lock(&overflow.mu)
+	stolen := 0
+
+	for stolen < want {
+		link := overflow.spare
+
+		if link == nil do break
+		overflow.spare = link.next
+		link.next = pool.spare
+		pool.spare = link
+		stolen += 1
+	}
+
+	sync.atomic_store(&overflow.spares, overflow.spares - stolen)
+	assert(overflow.spares >= 0)
+	sync.mutex_unlock(&overflow.mu)
+	pool.spares += stolen
+	pool.stats.stolen += stolen
+	return stolen
+}
+
+// Puts count blocks, the chain first..last, into the overflow at once, then
+// wakes as many waiters, the least tickets across its pools first.
+block_overflow_put :: proc(
+	overflow: ^Block_Overflow,
+	first, last: ^Block_Link,
+	count: int,
+) {
+	assert(count > 0)
+	sync.mutex_lock(&overflow.mu)
+	last.next = overflow.spare
+	overflow.spare = first
+	sync.atomic_store(&overflow.spares, overflow.spares + count)
+	sync.mutex_unlock(&overflow.mu)
+	block_overflow_wake(overflow, count)
+}
+
+// Wakes up to count waiters across the overflow's pools, each time the one
+// whose first waiter holds the least ticket. A pool whose waiters all left
+// meanwhile wakes none and is passed over; the scan is bounded by the pools
+// times the wakes.
+block_overflow_wake :: proc(overflow: ^Block_Overflow, count: int) {
+	woken := 0
+
+	for _ in 0 ..< count * (len(overflow.pools) + 1) {
+		if woken == count do return
+		if sync.atomic_load(&overflow.waiting) == 0 do return
+		least: ^Block_Pool
+
+		for &pool in overflow.pools {
+			ticket := sync.atomic_load(&pool.first_ticket)
+
+			if ticket == max(u64) do continue
+			if least == nil || ticket < sync.atomic_load(&least.first_ticket) do least = &pool
+		}
+
+		if least == nil do return
+		woken += block_pool_wake(least, 1)
+	}
+}
+
+// One block's way back into the overflow (a test, or a host that keeps
+// blocks of its own).
+block_overflow_give :: proc(overflow: ^Block_Overflow, link: ^Block_Link) {
+	block_overflow_put(overflow, link, link, 1)
+}
+
+// Gives a fixed pool's spares past keep to its overflow in one batch,
+// keeping min(keep, batch): a burst's blocks go back where any worker takes
+// them, and the next take finds a batch here still. Returns how many went;
+// the overflow woke as many waiters for them.
+block_pool_spill :: proc(pool: ^Block_Pool) -> int {
+	if pool.spares <= pool.keep do return 0
+	assert(pool.overflow != nil)
+	kept := min(pool.keep, pool.batch)
+	count := pool.spares - kept
+	first := pool.spare
+	last := first
+
+	for _ in 1 ..< count {
+		last = last.next
+	}
+
+	pool.spare = last.next
+	pool.spares = kept
+	pool.stats.spilled += count
+	block_overflow_put(pool.overflow, first, last, count)
+	return count
+}
+
+// Whether need blocks are at hand: drains the returned ones and steals from
+// the overflow when the spares fall short, a batch, or only the shortfall
+// while a waiter of another shard queues for the rest. Takes nothing. On the
+// owner thread; a fixed pool that falls short counts it as exhausted.
+block_pool_ready :: proc(pool: ^Block_Pool, need: int) -> bool {
+	if block_pool_gather(pool, need) do return true
+	if pool.fixed do pool.stats.exhausted += 1
+	return false
+}
+
+// block_pool_ready for a taker that does not need the blocks (an
+// opportunistic look): a shortfall is not counted as exhausted.
+block_pool_has :: proc(pool: ^Block_Pool, need: int) -> bool {
+	return block_pool_gather(pool, need)
+}
+
+block_pool_gather :: proc(pool: ^Block_Pool, need: int) -> bool {
+	block_claim(pool)
+	if pool.spares < need do block_pool_drain(pool)
+	if pool.spares < need && pool.fixed && pool.overflow != nil {
+		shortfall := need - pool.spares
+		elsewhere := sync.atomic_load(&pool.overflow.waiting) - sync.atomic_load(&pool.waiting)
+		want := shortfall if elsewhere > 0 else max(pool.batch, shortfall)
+		stolen := block_pool_steal(pool, want)
+
+		// More than the taker needs: one of its own waiters for each block beyond.
+		surplus := pool.spares - need
+
+		if stolen > 0 && surplus > 0 && sync.atomic_load(&pool.waiting) > 0 {
+			block_pool_wake(pool, min(stolen, surplus))
+		}
+	}
+
+	return pool.spares >= need
+}
+
+// Queues waiter for the pool's next blocks, in ticket order: a waiter whose
+// wait begins takes the next ticket, one woken that found too few keeps
+// its own, and so its place. Then looks again for need blocks: a block
+// given back between the taker's look and the queueing would wake no one.
+// false: they are there and the waiter is not queued (its ticket stays
+// until block_pool_wait_end); take them now. On the owner thread.
+block_pool_wait :: proc(pool: ^Block_Pool, waiter: ^Block_Waiter, need: int) -> bool {
+	assert(pool.fixed)
+	assert(waiter.wake != nil)
+	sync.mutex_lock(&pool.wait_mu)
+	if !waiter.queued {
+		if waiter.ticket == 0 do waiter.ticket = block_pool_ticket(pool)
+		at := &pool.waiter
+
+		for at^ != nil && at^.ticket < waiter.ticket {
+			at = &at^.next
+		}
+
+		waiter.next = at^
+		at^ = waiter
+		waiter.queued = true
+		block_pool_waiting(pool, 1)
+	}
+
+	sync.mutex_unlock(&pool.wait_mu)
+
+	// waiting is visible before this look: a give that follows it wakes us.
+	if pool.spares >= need do return block_pool_unwait_ready(pool, waiter)
+	if sync.atomic_load(&pool.returned) != nil do return block_pool_unwait_ready(pool, waiter)
+	if pool.overflow != nil && sync.atomic_load(&pool.overflow.spares) > 0 {
+		return block_pool_unwait_ready(pool, waiter)
+	}
+
+	return true
+}
+
+// The next ticket: the overflow's, shared by its shards, or the pool's own.
+block_pool_ticket :: proc(pool: ^Block_Pool) -> u64 {
+	counter := &pool.tickets if pool.overflow == nil else &pool.overflow.tickets
+
+	return sync.atomic_add(counter, 1) + 1
+}
+
+// Under wait_mu: the counts after delta waiters came or went, and the first
+// ticket.
+block_pool_waiting :: proc(pool: ^Block_Pool, delta: int) {
+	sync.atomic_add(&pool.waiting, delta)
+	if pool.overflow != nil do sync.atomic_add(&pool.overflow.waiting, delta)
+	first := pool.waiter.ticket if pool.waiter != nil else max(u64)
+	sync.atomic_store(&pool.first_ticket, first)
+}
+
+block_pool_unwait_ready :: proc(pool: ^Block_Pool, waiter: ^Block_Waiter) -> bool {
+	_ = block_pool_unwait(pool, waiter)
+	return false
+}
+
+// Takes waiter out of the queue, if it is there, and says whether it was:
+// decided under wait_mu, the lock block_pool_wake dequeues under, so a wake
+// racing it is seen. Its ticket stays, for a wait that goes on. From the
+// waiter's thread.
+block_pool_unwait :: proc(pool: ^Block_Pool, waiter: ^Block_Waiter) -> (dequeued: bool) {
+	sync.mutex_lock(&pool.wait_mu)
+	defer sync.mutex_unlock(&pool.wait_mu)
+
+	if !waiter.queued do return false
+	at := &pool.waiter
+
+	for at^ != waiter {
+		assert(at^ != nil)
+		at = &at^.next
+	}
+
+	at^ = waiter.next
+	waiter.next, waiter.queued = nil, false
+	block_pool_waiting(pool, -1)
+	return true
+}
+
+// Ends a wait: out of the queue, and its ticket given up, so the next wait
+// queues behind those already waiting. The taker calls it as soon as it
+// stops waiting, whether it got its blocks or goes: a waiter left queued
+// would take a later block's wake from one that waits. From the waiter's
+// thread.
+block_pool_wait_end :: proc(pool: ^Block_Pool, waiter: ^Block_Waiter) {
+	// Woken for a block: out of the queue already when the unwait looked,
+	// under the lock the wake dequeued it under, its ticket still held. One
+	// that goes without taking would leave that block's wake with no one,
+	// so the wake passes on to the next waiter that blocks are left for.
+	dequeued := block_pool_unwait(pool, waiter)
+	woken := !dequeued && waiter.ticket != 0
+
+	waiter.ticket = 0
+	if !woken do return
+	if sync.atomic_load(&pool.waiting) > 0 {
+		home := pool.spares > 0 || sync.atomic_load(&pool.returned) != nil
+
+		if home do block_pool_wake(pool, 1)
+	}
+
+	overflow := pool.overflow
+
+	if overflow != nil && sync.atomic_load(&overflow.spares) > 0 {
+		block_overflow_wake(overflow, 1)
+	}
+}
+
+// Wakes up to count waiters, least ticket first, and returns how many. A
+// waiter whose wake fails (its taker is gone) leaves the queue and the block
+// goes to the next. From any thread.
+block_pool_wake :: proc(pool: ^Block_Pool, count: int) -> int {
+	sync.mutex_lock(&pool.wait_mu)
+	defer sync.mutex_unlock(&pool.wait_mu)
+	woken := 0
+
+	for woken < count && pool.waiter != nil {
+		waiter := pool.waiter
+		pool.waiter = waiter.next
+		waiter.next, waiter.queued = nil, false
+		block_pool_waiting(pool, -1)
+		if waiter.wake(waiter.user) do woken += 1
+	}
+
+	return woken
+}
+
+// Frees every spare and returned block. No block may be out, and no taker
+// wait. A fixed pool frees nothing: its blocks are the region's, which its
+// owner releases whole.
 block_pool_destroy :: proc(pool: ^Block_Pool) {
 	ensure(block_pool_out(pool) == 0, "budget: a block pool destroyed with blocks out")
+	ensure(sync.atomic_load(&pool.waiting) == 0, "budget: a block pool destroyed with waiters")
 	block_pool_drain(pool)
-	for pool.spare != nil {
+	for !pool.fixed && pool.spare != nil {
 		link := pool.spare
 		pool.spare = link.next
 		block_free(pool, link)
@@ -113,22 +557,29 @@ block_pool_destroy :: proc(pool: ^Block_Pool) {
 // A block of block_bytes, not zeroed: a spare, or a new one from backing.
 // On the owner thread only. Under the address sanitizer the whole block is
 // addressable: a spare an arena or another taker gave back poisoned
-// (block_give) is unpoisoned for whoever takes it next.
-block_take :: proc(pool: ^Block_Pool) -> ([^]u8, mem.Allocator_Error) {
-	block_claim(pool)
-	if pool.spare == nil do block_pool_drain(pool)
+// (block_give) is unpoisoned for whoever takes it next. A fixed pool takes
+// from its overflow next, and is .Exhausted when that is empty too.
+block_take :: proc(pool: ^Block_Pool) -> ([^]u8, Error) {
+	if pool.fixed {
+		if !block_pool_ready(pool, 1) do return nil, Allocator_Error.Exhausted
+	} else {
+		block_claim(pool)
+		if pool.spare == nil do block_pool_drain(pool)
+	}
+
 	if pool.spare != nil {
 		link := pool.spare
 		pool.spare = link.next
 		pool.spares -= 1
 		pool.stats.reused += 1
-		pool.out += 1
+		block_out_add(pool, 1)
 		block := cast([^]u8)link
 		sanitizer.address_unpoison(block[:pool.block_bytes])
 		block_held_check(pool, block, true)
 		return block, nil
 	}
 
+	assert(!pool.fixed)
 	storage, error := mem.alloc_bytes_non_zeroed(pool.block_bytes, BLOCK_ALIGNMENT, pool.backing)
 
 	if error != nil || len(storage) != pool.block_bytes || raw_data(storage) == nil {
@@ -139,14 +590,24 @@ block_take :: proc(pool: ^Block_Pool) -> ([^]u8, mem.Allocator_Error) {
 
 	gauge_add(pool.gauge, i64(pool.block_bytes))
 	pool.stats.fresh += 1
-	pool.out += 1
+	block_out_add(pool, 1)
 	block_held_check(pool, raw_data(storage), true)
 	return raw_data(storage), nil
 }
 
+// out and peak, written by the owner so other threads may read them.
+block_out_add :: proc(pool: ^Block_Pool, n: int) {
+	out := pool.out + n
+	intrinsics.atomic_store_explicit(&pool.out, out, .Relaxed)
+	now := out - sync.atomic_load(&pool.away)
+
+	if now > pool.peak do intrinsics.atomic_store_explicit(&pool.peak, now, .Relaxed)
+}
+
 // Gives back a block block_take returned, from any thread. Under the address
 // sanitizer all of it but the pool's link is poisoned until it is taken
-// again, so a pointer kept into it past the give fails.
+// again, so a pointer kept into it past the give fails. A fixed pool's
+// waiter, if any, is woken for it.
 block_give :: proc(pool: ^Block_Pool, block: [^]u8) {
 	assert(block != nil)
 	block_held_check(pool, block, false)
@@ -156,7 +617,48 @@ block_give :: proc(pool: ^Block_Pool, block: [^]u8) {
 
 	if sync.atomic_load(&pool.owner) == block_thread_identity() {
 		pool.stats.given_home += 1
-		pool.out -= 1
+		block_out_add(pool, -1)
+		block_give_home(pool, link)
+		return
+	}
+
+	// away grows only once the block is back, so a pool that reads zero out
+	// holds every block it took.
+	sync.atomic_add(&pool.stats.given_away, 1)
+	if block_pool_lend(pool) {
+		// No waiter here while another shard's waits: to the overflow, as a
+		// give home does.
+		block_overflow_put(pool.overflow, link, link, 1)
+		sync.atomic_add(&pool.away, 1)
+		return
+	}
+
+	head := sync.atomic_load(&pool.returned)
+
+	for {
+		link.next = head
+		previous, swapped := sync.atomic_compare_exchange_weak(&pool.returned, head, link)
+
+		if swapped do break
+		head = previous
+	}
+
+	sync.atomic_add(&pool.away, 1)
+	if pool.fixed && sync.atomic_load(&pool.waiting) > 0 do block_pool_wake(pool, 1)
+}
+
+// Whether a fixed shard gives a block back to its overflow rather than keep
+// it: it has no waiter of its own, and another shard's waits. Any thread.
+block_pool_lend :: proc(pool: ^Block_Pool) -> bool {
+	if !pool.fixed || pool.overflow == nil do return false
+	if sync.atomic_load(&pool.waiting) > 0 do return false
+	return sync.atomic_load(&pool.overflow.waiting) > 0
+}
+
+// A block back on the owner: a spare, or past keep the backing's, or a fixed
+// pool's surplus the overflow's; a fixed pool wakes a waiter for it.
+block_give_home :: proc(pool: ^Block_Pool, link: ^Block_Link) {
+	if !pool.fixed {
 		if pool.spares < pool.keep {
 			link.next = pool.spare
 			pool.spare = link
@@ -168,19 +670,22 @@ block_give :: proc(pool: ^Block_Pool, block: [^]u8) {
 		return
 	}
 
-	// away grows only once the block is back, so a pool that reads zero out
-	// holds every block it took.
-	defer sync.atomic_add(&pool.away, 1)
-	sync.atomic_add(&pool.stats.given_away, 1)
-	head := sync.atomic_load(&pool.returned)
+	// No waiter here while another shard's waits: the block goes where it
+	// can reach it, the overflow, whose put wakes the least ticket.
+	waiting := sync.atomic_load(&pool.waiting)
 
-	for {
-		link.next = head
-		previous, swapped := sync.atomic_compare_exchange_weak(&pool.returned, head, link)
-
-		if swapped do return
-		head = previous
+	if block_pool_lend(pool) {
+		pool.stats.spilled += 1
+		block_overflow_put(pool.overflow, link, link, 1)
+		return
 	}
+
+	link.next = pool.spare
+	pool.spare = link
+	pool.spares += 1
+	// A spill wakes waiters itself, through the overflow.
+	if block_pool_spill(pool) > 0 do return
+	if waiting > 0 do block_pool_wake(pool, 1)
 }
 
 // Test builds only: records a block handed out (taken) or given back, and
@@ -211,9 +716,12 @@ block_held_check :: proc(pool: ^Block_Pool, block: [^]u8, taken: bool) {
 }
 
 // Blocks taken and not given back. Exact on the owner thread, or on any
-// thread once the owner no longer takes or gives.
+// thread once the owner no longer takes or gives; from another thread
+// meanwhile, as the owner last wrote it.
 block_pool_out :: proc(pool: ^Block_Pool) -> int {
-	return pool.out - sync.atomic_load(&pool.away)
+	out := intrinsics.atomic_load_explicit(&pool.out, .Relaxed)
+
+	return out - sync.atomic_load(&pool.away)
 }
 
 block_claim :: proc(pool: ^Block_Pool) {
@@ -227,7 +735,8 @@ block_claim :: proc(pool: ^Block_Pool) {
 	ensure(claimed, "budget: a block pool taken from by a second thread")
 }
 
-// Moves the returned blocks to the spares, freeing what passes keep.
+// Moves the returned blocks to the spares, freeing what passes keep; a
+// fixed pool gives its surplus to the overflow.
 block_pool_drain :: proc(pool: ^Block_Pool) {
 	link := sync.atomic_exchange(&pool.returned, nil)
 
@@ -235,7 +744,7 @@ block_pool_drain :: proc(pool: ^Block_Pool) {
 		next := link.next
 		pool.stats.drained += 1
 
-		if pool.spares < pool.keep {
+		if pool.fixed || pool.spares < pool.keep {
 			link.next = pool.spare
 			pool.spare = link
 			pool.spares += 1
@@ -245,9 +754,14 @@ block_pool_drain :: proc(pool: ^Block_Pool) {
 
 		link = next
 	}
+
+	if pool.fixed do _ = block_pool_spill(pool)
 }
 
+// A spare past keep goes back to the backing (never a fixed pool's:
+// block_pool_spill).
 block_free :: proc(pool: ^Block_Pool, link: ^Block_Link) {
+	assert(!pool.fixed)
 	pool.stats.freed += 1
 	// An arena poisons what it gives back; the backing takes it whole.
 	sanitizer.address_unpoison((cast([^]u8)link)[:pool.block_bytes])

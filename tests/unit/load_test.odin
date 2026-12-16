@@ -1,5 +1,6 @@
 package async
 
+import "base:sanitizer"
 import "core:mem"
 import "core:sync"
 import "core:testing"
@@ -141,30 +142,64 @@ load_allocator_zeroes_a_reused_block :: proc(t: ^testing.T) {
 	testing.expect_value(t, load_gauge_bytes(&gauge), i64(0))
 }
 
-// Each worker's request pool counts its blocks on the gauge, once per block,
-// and the gauge returns to zero when the pools go.
+// The request pools are fixed pools over the region: the gauge counts the
+// region's bytes from init to destroy, once, whatever is taken, and an arena
+// that charges no scope takes nothing off it. Each worker's pool has its own
+// blocks and its large pool beside it, and takes from the overflow once its
+// own run out, then is .Exhausted.
 @(test)
-block_pools_count_their_blocks_on_the_gauge :: proc(t: ^testing.T) {
+block_pools_count_their_region_on_the_gauge :: proc(t: ^testing.T) {
 	gauge: Load_Gauge
 	pools: Block_Pools
-	assert(block_pools_init(&pools, &gauge, 3, context.allocator, context.allocator) == nil)
-	testing.expect_value(t, len(pools.pools), 3)
+	// 3 workers: 4 shares of 2 blocks, and 4 large slots of 2 blocks each.
+	blocks_bytes, large_bytes := 8 * REQUEST_BLOCK_BYTES, 4 * 2 * REQUEST_BLOCK_BYTES
+	region, allocated := mem.alloc_bytes(blocks_bytes + large_bytes, budget.BLOCK_ALIGNMENT)
+	assert(allocated == nil)
+	defer {
+		// The pools poison their free slots: the allocator gets it back whole.
+		sanitizer.address_unpoison(region)
+		mem.free_bytes(region)
+	}
+	blocks, large := region[:blocks_bytes], region[blocks_bytes:]
+	initialized := block_pools_init(&pools, &gauge, 3, blocks, large, 2 * REQUEST_BLOCK_BYTES, context.allocator)
+	assert(initialized == nil)
+	testing.expect_value(t, len(pools.blocks.pools), 3)
+	testing.expect_value(t, load_gauge_bytes(&gauge), i64(len(region)))
 	// The test thread is no worker.
 	testing.expect(t, block_pools_current(&pools) == nil)
-	pool := &pools.pools[1]
-	testing.expect_value(t, pool.block_bytes, REQUEST_BLOCK_BYTES)
-	block, error := budget.block_take(pool)
-	assert(error == nil)
-	testing.expect_value(t, load_gauge_bytes(&gauge), i64(REQUEST_BLOCK_BYTES))
-	// Worker 2's pool counts on worker 2's shard.
-	testing.expect_value(t, gauge.shards[2].bytes, i64(REQUEST_BLOCK_BYTES))
-	budget.block_give(pool, block)
+	pool := &pools.blocks.pools[1]
+	testing.expect(t, pool.fixed, "a fixed pool")
+	testing.expect(t, pool.large == &pools.large.pools[1], "the worker's large pool beside it")
+	testing.expect_value(t, pool.spares, 2)
+	testing.expect_value(t, pool.keep, 2)
+	testing.expect_value(t, pools.large.pools[1].block_bytes, 2 * REQUEST_BLOCK_BYTES)
+	// Its own 2, then the overflow's 2, then none.
+	taken: [4][^]u8
+	for &block in taken {
+		got, error := budget.block_take(pool)
+		assert(error == nil)
+		block = got
+	}
+	_, exhausted := budget.block_take(pool)
+	testing.expect_value(t, exhausted, budget.Error(budget.Allocator_Error.Exhausted))
+	testing.expect_value(t, pool.stats.stolen, 2)
+	testing.expect_value(t, load_gauge_bytes(&gauge), i64(len(region)))
+	for block in taken do budget.block_give(pool, block)
+	// Past its share (2) the surplus went back to the overflow, a batch kept.
+	testing.expect_value(t, pool.spares + pools.blocks.overflow.spares, 4)
+	testing.expect(t, pool.spares <= 2, "at most its share cached")
 	arena: budget.Arena
-	assert(budget.arena_init(&arena, pool) == .None)
-	_, allocated := budget.arena_alloc(&arena, 100)
-	assert(allocated == nil)
-	// The spare block went to the arena: counted once.
-	testing.expect_value(t, load_gauge_bytes(&gauge), i64(REQUEST_BLOCK_BYTES))
+	assert(budget.arena_init(&arena, pool, {}, 2 * REQUEST_BLOCK_BYTES) == .None)
+	_, small := budget.arena_alloc(&arena, 100)
+	assert(small == nil)
+	// A block too large for one request block takes a large slot.
+	_, big := budget.arena_alloc(&arena, REQUEST_BLOCK_BYTES)
+	testing.expect_value(t, big, budget.Error(budget.Scope_Error.Limit_Exceeded))
+	budget.arena_clear(&arena)
+	_, big = budget.arena_alloc(&arena, REQUEST_BLOCK_BYTES)
+	assert(big == nil)
+	testing.expect_value(t, budget.block_pool_out(&pools.large.pools[1]), 1)
+	testing.expect_value(t, load_gauge_bytes(&gauge), i64(len(region)))
 	budget.arena_destroy(&arena)
 	block_pools_destroy(&pools)
 	testing.expect_value(t, load_gauge_bytes(&gauge), i64(0))

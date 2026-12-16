@@ -21,6 +21,12 @@ import http2 "shared:async/http/v2"
 import tls "shared:async/tls"
 
 SIM_CONNECTIONS :: 1000
+// The servers' memory_limit. The gauge counts what the connections hold on
+// the heap, about 93 MB for SIM_CONNECTIONS idle HTTP/2 connections, past
+// the stop line of the suites' 64 MiB default; the HTTP/1.1 server adds its
+// prefaulted request pools, a quarter of the limit. Both stay under the 95%
+// shed line.
+SIM_MEMORY_LIMIT :: 256 * 1024 * 1024
 
 // What a block through the counting allocator (async.load_alloc) costs past
 // its own bytes: the header and the padding that aligns it.
@@ -182,7 +188,15 @@ sim_idle_bytes :: proc(t: ^testing.T, h2: bool, count: int) -> int {
 	app := new(US_App, runtime.heap_allocator())
 	defer free(app, runtime.heap_allocator())
 	protocol: async.Protocol = .HTTP2 if h2 else .HTTP1
-	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {protocol}, allocator = h2m_allocator(m), http1 = {idle_timeout = 5 * time.Minute}, http2 = {idle_timeout = 5 * time.Minute}}) {
+	config := async.Server_Config {
+		tls          = us_tls(app),
+		protocols    = {protocol},
+		allocator    = h2m_allocator(m),
+		memory_limit = SIM_MEMORY_LIMIT,
+		http1        = {idle_timeout = 5 * time.Minute},
+		http2        = {idle_timeout = 5 * time.Minute},
+	}
+	if !us_start(t, app, &r, config) {
 		us_stop(t, app)
 		us_end(t, app)
 		return 0
@@ -190,7 +204,7 @@ sim_idle_bytes :: proc(t: ^testing.T, h2: bool, count: int) -> int {
 	roots := usl_roots()
 	defer usl_roots_destroy(roots)
 	alpn := [1]string{"h2" if h2 else "http/1.1"}
-	config := tls.Config {
+	client_config := tls.Config {
 		server_name = "synthetic.invalid",
 		root_cas    = roots.roots[:roots.count],
 		next_protos = alpn[:],
@@ -209,7 +223,7 @@ sim_idle_bytes :: proc(t: ^testing.T, h2: bool, count: int) -> int {
 		}
 		_ = net.set_option(socket, .Receive_Timeout, 2 * time.Second)
 		c.transport.socket = socket
-		if tls.client(&c.conn, net.tcp_connection(&c.transport), config, runtime.heap_allocator()) != nil {
+		if tls.client(&c.conn, net.tcp_connection(&c.transport), client_config, runtime.heap_allocator()) != nil {
 			e2e_close_tcp(socket)
 			continue
 		}

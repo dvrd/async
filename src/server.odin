@@ -148,14 +148,34 @@ Server_Config :: struct {
 	// server. SERVER_ENCODERS_OFF turns the cap off; any other negative value
 	// is .Invalid_Config.
 	max_encoders:        int,
-	// Bytes the server may hold. The count is the uncharged gauge (TLS, Stream
-	// staging, an unmanaged HTTP/2 connection, HTTP/3) plus the root scope's
-	// used bytes when scope is managed; a managed connection's buffers are in
-	// that scope and are not counted again. Zero is off. Negative is
+	// Bytes the server may hold (plan 148). server_begin carves the pools of
+	// its plan from it (server_memory_plan), reserving and prefaulting them
+	// at once: a machine without the memory refuses the server at startup.
+	// .Invalid_Config when the limit cannot hold the least plan (the
+	// shortfall is server_memory_plan's), or when an explicit limit passes
+	// what the machine allows (budget.machine_memory_bytes). The count the lines
+	// below judge is the gauge (the prefaulted pools, TLS, Stream staging, an
+	// unmanaged HTTP/2 connection, HTTP/3) plus the root scope's used bytes
+	// when scope is managed; a managed connection's buffers are in that
+	// scope and are not counted again. Zero is three quarters of the least
+	// of the machine's bounds: its cgroup's memory.max and memory.high, its
+	// RLIMIT_AS and RLIMIT_DATA, its physical memory (or the build's
+	// ASYNC_MEMORY_LIMIT, server_memory_limit_default). Negative is
 	// .Invalid_Config. At 95% idle TCP connections are shed. At 98% a new TCP
 	// socket is closed and a new HTTP/3 Initial is refused. A request in
 	// progress is left to finish, and so is a handshake already under way.
+	// Each server plans its own: a process that begins several sets each
+	// one's. Other platforms than Linux and Darwin have no probe of their
+	// memory, so a zero limit there is usually .Invalid_Config: set it.
 	memory_limit:        i64,
+	// The most bytes one request's arena holds (plan 148, 4.5): HTTP/1.1's
+	// head table and path. A head past it is answered 503 and its connection
+	// closed. Also the size of the request.large slots, one per arena block
+	// larger than REQUEST_BLOCK_BYTES. Rounded up to whole
+	// REQUEST_BLOCK_BYTES; zero is SERVER_DEFAULT_REQUEST_BYTES (64 KiB);
+	// negative, or past H1_MAX_REQUEST_BYTES (1 GiB), is .Invalid_Config.
+	// It sets http1.request_bytes, which must be left zero.
+	request_bytes:       int,
 	// How long a connection, of any protocol, takes new requests, as Envoy's
 	// max_connection_duration: past it HTTP/1.1 answers with Connection:
 	// close and closes once the response was written (an idle connection at
@@ -332,8 +352,12 @@ Server :: struct {
 	_gauge:       Load_Gauge,
 	// The TLS connections' record buffers, counted on _gauge.
 	_records:     TLS_Record_Pool,
-	// The HTTP/1.1 requests' arena blocks, one pool per worker, counted on
-	// _gauge.
+	// The pools of the server's memory and the region they are carved
+	// from (memory.odin), reserved and prefaulted at server_begin.
+	_plan:        Server_Memory_Plan,
+	_region:      budget.Region,
+	// The HTTP/1.1 requests' arena blocks, fixed pools on _region, counted
+	// on _gauge.
 	_blocks:      Block_Pools,
 	// The HTTP/3 listener's counting allocator. A connection keeps its own.
 	_load:        Load_Source,
@@ -522,28 +546,45 @@ server_begin :: proc(
 		_coding    = { max_encoders = max(settings.max_encoders, 0) },
 	}
 
-	s._ws_load = { gauge = &s._gauge, backing = settings.allocator }
-	s._alpn, s._alpn_count = server_alpn(settings.protocols)
-	s._connections = make([dynamic]^Server_Connection, settings.allocator)
 	workers := rt.worker_count(r)
 
-	if error := tls_record_pool_init(&s._records, &s._gauge, workers, settings.allocator);
-	   error != nil {
-		delete(s._connections)
+	if s._config.memory_limit == 0 {
+		s._config.memory_limit = server_memory_limit_default()
+	} else if !server_memory_limit_allowed(s._config.memory_limit) {
+		s^ = {}
+		return General_Error.Invalid_Config
+	}
+
+	if s._config.memory_limit <= 0 {
+		s^ = {}
+		return General_Error.Invalid_Config
+	}
+
+	s._plan = server_memory_plan(
+		s._config.memory_limit,
+		workers,
+		settings.request_bytes,
+		settings.protocols,
+	)
+
+	if s._plan.shortfall_bytes > 0 {
+		s^ = {}
+		return General_Error.Invalid_Config
+	}
+
+	if error := server_memory_begin(s, workers); error != nil {
 		s^ = {}
 		return error
 	}
 
-	backing := settings.allocator
+	s._ws_load = { gauge = &s._gauge, backing = settings.allocator }
+	s._alpn, s._alpn_count = server_alpn(settings.protocols)
+	s._connections = make([dynamic]^Server_Connection, settings.allocator)
 
-	if backing.procedure == nil {
-		backing = context.allocator
-	}
-
-	if error := block_pools_init(&s._blocks, &s._gauge, workers, backing, settings.allocator);
+	if error := tls_record_pool_init(&s._records, &s._gauge, workers, settings.allocator);
 	   error != nil {
 		delete(s._connections)
-		tls_record_pool_destroy(&s._records)
+		server_memory_end(s)
 		s^ = {}
 		return error
 	}
@@ -553,7 +594,7 @@ server_begin :: proc(
 	if signal_error != nil {
 		delete(s._connections)
 		tls_record_pool_destroy(&s._records)
-		block_pools_destroy(&s._blocks)
+		server_memory_end(s)
 		s^ = {}
 		return signal_error
 	}
@@ -1851,6 +1892,15 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 		return result, false
 	}
 
+	if result.request_bytes < 0 || result.request_bytes > H1_MAX_REQUEST_BYTES {
+		return result, false
+	}
+
+	result.request_bytes = server_request_bytes(result.request_bytes)
+	if result.request_bytes == 0 {
+		result.request_bytes = SERVER_DEFAULT_REQUEST_BYTES
+	}
+
 	if result.max_handshakes < 0 && result.max_handshakes != SERVER_HANDSHAKES_OFF {
 		return result, false
 	}
@@ -1886,6 +1936,7 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 	if config.http1.connection_limits != {} { return result, false }
 	if budget.managed(config.http2.scope) { return result, false }
 	if config.http2.connection_limits != {} { return result, false }
+	if config.http1.request_bytes != 0 { return result, false }
 	if config.http3.endpoint.address != nil { return result, false }
 	if config.http3.endpoint.port != 0 { return result, false }
 
@@ -1911,6 +1962,7 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 
 	result.http1.scope = result.scope
 	result.http1.connection_limits = result.connection_limits
+	result.http1.request_bytes = result.request_bytes
 	if result.http1.allocator.procedure == nil {
 		result.http1.allocator = result.allocator
 	}
@@ -2551,7 +2603,7 @@ server_release :: proc(s: ^Server) {
 
 	delete(s._connections)
 	tls_record_pool_destroy(&s._records)
-	block_pools_destroy(&s._blocks)
+	server_memory_end(s)
 	any_thread_zero(s, offset_of(Server, _gate))
 }
 

@@ -282,3 +282,112 @@ a_cleared_arena_holds_no_block_and_keeps_its_scope :: proc(t: ^testing.T) {
 	}
 	arena_destroy(&arena)
 }
+
+// limit_bytes caps the bytes the arena holds in blocks: a block that would
+// pass it is refused as a scope's limit is (.Limit_Exceeded, counted), and
+// the arena serves again once cleared. A negative cap is refused.
+@(test)
+an_arena_refuses_a_block_past_its_cap :: proc(t: ^testing.T) {
+	f: Arena_Fixture
+	arena_fixture_init(&f)
+	arena: Arena
+	testing.expect_value(t, arena_init(&arena, &f.pool, {}, -1), Scope_Error.Invalid_Config)
+	assert(arena_init(&arena, &f.pool, {}, 2 * 4096) == .None)
+	_, first := arena_alloc(&arena, 3000)
+	_, second := arena_alloc(&arena, 3000)
+	testing.expect_value(t, first, nil)
+	testing.expect_value(t, second, nil)
+	before := thread_rejections().count
+	_, third := arena_alloc(&arena, 3000)
+	testing.expect_value(t, third, Error(Scope_Error.Limit_Exceeded))
+	testing.expect_value(t, arena.stats.rejected, u64(1))
+	testing.expect_value(t, thread_rejections().count, before + 1)
+	testing.expect_value(t, arena.stats.held_bytes, u64(2 * 4096))
+	// A large block counts whole: 8 KiB does not fit beside nothing more.
+	arena_clear(&arena)
+	_, large := arena_alloc(&arena, 8000)
+	testing.expect_value(t, large, nil)
+	_, more := arena_alloc(&arena, 200)
+	testing.expect_value(t, more, Error(Scope_Error.Limit_Exceeded))
+	arena_destroy(&arena)
+	arena_fixture_destroy(t, &f)
+}
+
+// Over a fixed pool, a block larger than the pool's takes one slot of its
+// large pool, and is .Exhausted when none is free or it does not fit one;
+// an empty pool is .Exhausted as well. Each is counted as a refusal. No
+// allocator is called and the gauge moves only for a scope's charge.
+@(test)
+an_arena_over_a_fixed_pool_takes_large_blocks_from_its_large_pool :: proc(t: ^testing.T) {
+	small_region := fixed_region(1, 4096)
+	defer mem.free_bytes(small_region, rt.heap_allocator())
+	large_region := fixed_region(1, 4 * 4096)
+	defer mem.free_bytes(large_region, rt.heap_allocator())
+	small, large: Block_Pool
+	assert(block_pool_init_fixed(&small, small_region, 4096, 1, nil) == .None)
+	assert(block_pool_init_fixed(&large, large_region, 4 * 4096, 1, nil) == .None)
+	small.large = &large
+	arena: Arena
+	assert(arena_init(&arena, &small) == .None)
+	_, first := arena_alloc(&arena, 100)
+	testing.expect_value(t, first, nil)
+	bytes, big := arena_alloc(&arena, 10_000)
+	testing.expect_value(t, big, nil)
+	testing.expect(t, raw_data(bytes) >= raw_data(large_region), "in the large slot")
+	testing.expect_value(t, arena.stats.large_blocks, 1)
+	testing.expect_value(t, arena.stats.held_bytes, u64(4096 + 3 * 4096))
+	// The large slot is taken, the small pool is empty.
+	before := thread_rejections().count
+	_, second_large := arena_alloc(&arena, 10_000)
+	testing.expect_value(t, second_large, Error(Allocator_Error.Exhausted))
+	_, another := arena_alloc(&arena, 3000)
+	testing.expect_value(t, another, Error(Allocator_Error.Exhausted))
+	testing.expect_value(t, thread_rejections().count, before + 2)
+	testing.expect_value(t, thread_rejections().last, Scope_Error.Limit_Exceeded)
+	arena_clear(&arena)
+	testing.expect_value(t, block_pool_out(&small), 0)
+	testing.expect_value(t, block_pool_out(&large), 0)
+	// Larger than a large slot.
+	_, too_large := arena_alloc(&arena, 5 * 4096)
+	testing.expect_value(t, too_large, Error(Allocator_Error.Exhausted))
+	small.large = nil
+	_, no_large := arena_alloc(&arena, 5000)
+	testing.expect_value(t, no_large, Error(Allocator_Error.Exhausted))
+	arena_destroy(&arena)
+	block_pool_destroy(&small)
+	block_pool_destroy(&large)
+}
+
+// A block taken from the pool beforehand seeds an arena that holds none: it
+// is the arena's first block, charged as one it took (the cap, the scope),
+// and goes back to the pool with the arena's. A refused seed stays the
+// caller's.
+@(test)
+an_arena_is_seeded_with_a_block_taken_beforehand :: proc(t: ^testing.T) {
+	region := fixed_region(2, 4096)
+	defer fixed_region_free(region)
+	pool: Block_Pool
+	assert(block_pool_init_fixed(&pool, region, 4096, 2, nil) == .None)
+	seed, _ := block_take(&pool)
+	arena: Arena
+	assert(arena_init(&arena, &pool) == .None)
+	testing.expect_value(t, arena_seed(&arena, seed), Scope_Error.None)
+	testing.expect(t, rawptr(arena.first) == rawptr(seed), "the first block")
+	bytes, error := arena_alloc(&arena, 100)
+	testing.expect_value(t, error, nil)
+	testing.expect(t, raw_data(bytes) > seed && raw_data(bytes) < seed[4096:], "in the seed")
+	testing.expect_value(t, block_pool_out(&pool), 1)
+	arena_clear(&arena)
+	testing.expect_value(t, block_pool_out(&pool), 0)
+	arena_destroy(&arena)
+
+	// A cap below a block refuses the seed: the caller gives it back.
+	capped: Arena
+	assert(arena_init(&capped, &pool, {}, 64) == .None)
+	other, _ := block_take(&pool)
+	testing.expect_value(t, arena_seed(&capped, other), Scope_Error.Limit_Exceeded)
+	testing.expect(t, capped.first == nil, "not adopted")
+	block_give(&pool, other)
+	arena_destroy(&capped)
+	block_pool_destroy(&pool)
+}

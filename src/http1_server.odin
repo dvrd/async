@@ -68,6 +68,15 @@ H1_CHUNK_LINE_BYTES :: 16 + len("\r\n")
 H1_LAST_CHUNK :: "0\r\n\r\n"
 // The default head, body and write timeouts.
 H1_DEFAULT_TIMEOUT :: 5 * time.Second
+// The most bytes a request's arena holds by default (plan 148, 4.5): 16
+// request blocks.
+H1_DEFAULT_REQUEST_BYTES :: 64 * mem.Kilobyte
+// The largest request_bytes: 1 GiB. Past it a configuration is refused, so
+// the plan's sizes stay far from overflow.
+H1_MAX_REQUEST_BYTES :: 1 << 30
+// The blocks a request takes from a fixed pool before its head is read: the
+// head block and its arena's first block (h1_head_open).
+H1_HEAD_BLOCKS :: 2
 // The minimum-rate rule's default (H1_Server_Config.min_transfer_rate): 500
 // octets a second once a transfer was measured for its stall window, the
 // HTTP/2 server's H2_DEFAULT_BODY_MIN_RATE.
@@ -180,6 +189,11 @@ H1_Server_Config :: struct {
 	// allocator, of REQUEST_BLOCK_BYTES blocks. The pool's owner thread is
 	// the connection task's.
 	blocks:                             ^Budget_Block_Pool,
+	// The most bytes the requests' arena holds in blocks for one request
+	// (its head's table and path): a head past it is answered 503 and the
+	// connection closed. Zero is H1_DEFAULT_REQUEST_BYTES; less than
+	// REQUEST_BLOCK_BYTES or more than H1_MAX_REQUEST_BYTES is invalid.
+	request_bytes:                      int,
 }
 
 // One request as the handler sees it. Strings borrow the connection's storage
@@ -238,6 +252,10 @@ H1_Upgrade :: struct {
 H1_Server_Stats :: struct {
 	// Request heads decoded; bytes read from and written to the Stream.
 	requests, bytes_received, bytes_sent: u64,
+	// Times the connection found its fixed request pool empty and waited,
+	// reading nothing, until a block came back (h1_head_starved): one per
+	// wait, however often it was woken before two blocks were free.
+	starved:                              u64,
 }
 
 // One server connection. Never copy or move it after h1_server_begin.
@@ -275,6 +293,14 @@ H1_Server :: struct {
 	// when a request is about to be read, given back zeroed when the
 	// connection waits for the next one with nothing unread.
 	_head_block:    [^]u8,
+	// A fixed pool's: the request arena's first block, taken with
+	// _head_block and seeded into the arena when the head is read
+	// (h1_request_seed), so a head read never finds the pool empty.
+	_seed_block:    [^]u8,
+	// A fixed pool's queue entry while the connection waits for its blocks,
+	// and whether it is waiting (one starved count per wait).
+	_waiter:        budget.Block_Waiter,
+	_starving:      bool,
 	// When the connection's scope is managed (_head_managed), _head_lease
 	// charges it _head_charged octets: the start buffers that are the
 	// block's or will be (h1_head_need), for the connection's life, as their
@@ -1222,6 +1248,7 @@ h1_server_stats :: proc(c: ^H1_Server) -> H1_Server_Stats {
 		requests = intrinsics.atomic_load_explicit(&c._stats.requests, .Relaxed),
 		bytes_received = intrinsics.atomic_load_explicit(&c._stats.bytes_received, .Relaxed),
 		bytes_sent = intrinsics.atomic_load_explicit(&c._stats.bytes_sent, .Relaxed),
+		starved = intrinsics.atomic_load_explicit(&c._stats.starved, .Relaxed),
 	}
 }
 
@@ -1269,6 +1296,10 @@ h1_server_config :: proc(config: H1_Server_Config) -> (H1_Server_Config, bool) {
 		result.max_request_body_bytes = http.DEFAULT_MAX_BODY_SIZE
 	}
 
+	if result.request_bytes == 0 {
+		result.request_bytes = H1_DEFAULT_REQUEST_BYTES
+	}
+
 	if result.allocator.procedure == nil {
 		result.allocator = context.allocator
 	}
@@ -1306,6 +1337,8 @@ h1_server_config :: proc(config: H1_Server_Config) -> (H1_Server_Config, bool) {
 		result.max_request_body_bytes > 0 &&
 		result.max_request_body_bytes <= http.MAX_BODY_SIZE &&
 		result.max_requests >= 0 &&
+		result.request_bytes >= REQUEST_BLOCK_BYTES &&
+		result.request_bytes <= H1_MAX_REQUEST_BYTES &&
 		result.max_connection_duration >= 0 &&
 		(result.max_drain_bytes == H1_DRAIN_OFF ||
 				result.max_drain_bytes > 0 && result.max_drain_bytes <= http.MAX_BODY_SIZE)
@@ -1327,8 +1360,12 @@ h1_server_config :: proc(config: H1_Server_Config) -> (H1_Server_Config, bool) {
 
 // One step of reading a request head. more: the loop goes on.
 h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
-	if cause := h1_head_open(c); cause != nil {
-		return h1_server_fail(c, cause), false
+	if cause := h1_head_acquire(c); cause != nil {
+		if cause == budget.Allocator_Error.Exhausted {
+			return h1_head_starved(c)
+		}
+
+		return h1_server_fail(c, budget_allocator_failure(cause)), false
 	}
 
 	raw := string(c._input[:c._used])
@@ -1438,6 +1475,115 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 	return h1_server_fail(c, error), false
 }
 
+// The fixed request pool has not H1_HEAD_BLOCKS blocks: the connection
+// reads nothing, so the peer waits in its own buffers (plan 148, 4.4), and
+// queues in the pool's FIFO of waiters, which a block coming back wakes,
+// longest waiter first. A waiter woken that still finds too few keeps its
+// turn at the front. Idle meanwhile when no request started: it closes as
+// an idle connection does at idle_timeout or a shutdown.
+h1_head_starved :: proc(c: ^H1_Server) -> (Resume_Result, bool) {
+	assert(c._blocks.fixed)
+
+	if !c._starving {
+		c._starving = true
+		intrinsics.atomic_add_explicit(&c._stats.starved, 1, .Relaxed)
+	}
+
+	idle := c._used == 0
+
+	if idle && (sync.atomic_load(&c._shutdown) || h1_server_aged(c)) {
+		return h1_server_close(c), false
+	}
+
+	if idle && c._idle == {} {
+		c._idle = deadline_after(c._runtime, c._config.idle_timeout)
+	} else if !idle && c._head == {} {
+		c._head = deadline_after(c._runtime, c._config.head_timeout)
+	}
+
+	limit := h1_head_deadline(c, idle)
+
+	if deadline_expired(c._runtime, limit) {
+		if !idle {
+			h1_server_record(c, .Deadline_Exceeded, .Deadline_Failed)
+		}
+
+		return h1_server_close(c), false
+	}
+
+	c._waiter.wake, c._waiter.user = h1_head_wake, c
+	if !budget.block_pool_wait(c._blocks, &c._waiter, h1_head_need_blocks(c)) {
+		// The blocks came back meanwhile: take them now.
+		return .Yield, true
+	}
+
+	result, _ := h1_server_wait_step(c, false, false, limit)
+
+	if result == .Done {
+		h1_head_wait_end(c)
+	}
+
+	return result, false
+}
+
+// A block came back to the pool: the connection tries again. false when its
+// task cannot run, so the block goes to the next waiter.
+h1_head_wake :: proc(user: rawptr) -> bool {
+	c := cast(^H1_Server)user
+
+	return wake(c._runtime, c._task)
+}
+
+// The start buffers, and with a fixed pool the arena's first block, for a
+// request about to be read; a connection that waited for them stops
+// waiting as soon as it has them, however it got them.
+h1_head_acquire :: proc(c: ^H1_Server) -> budget.Error {
+	if cause := h1_head_open(c); cause != nil {
+		return cause
+	}
+
+	h1_head_wait_end(c)
+	return nil
+}
+
+// Ends the connection's wait for blocks, if it waits: out of the pool's
+// queue, so no later block's wake lands on a connection that no longer
+// waits, and its ticket given up.
+h1_head_wait_end :: proc(c: ^H1_Server) {
+	if !c._starving {
+		return
+	}
+
+	budget.block_pool_wait_end(c._blocks, &c._waiter)
+	c._starving = false
+}
+
+// The blocks a fixed pool must have before the next head is read: the
+// arena's first, unless the connection holds it, and the head block, unless
+// it holds that or needs none (grown buffers of its own serve as both start
+// buffers).
+h1_head_need_blocks :: proc(c: ^H1_Server) -> int {
+	need := 0
+
+	if h1_head_block_wanted(c) {
+		need += 1
+	}
+
+	if c._seed_block == nil {
+		need += 1
+	}
+
+	return need
+}
+
+h1_head_block_wanted :: proc(c: ^H1_Server) -> bool {
+	if c._head_block != nil {
+		return false
+	}
+
+	return c._input == nil || c._out == nil
+}
+
 // The deadline of a read for the next head: idle_timeout (or the end of
 // max_connection_duration, if sooner) while no octet of a request line came,
 // head_timeout after. Zero while the timeout has not started.
@@ -1486,6 +1632,7 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 
 	// The request's own storage, which the connection frees when the
 	// request ends: the header table and the path.
+	h1_request_seed(c)
 	internal := budget.arena_allocator(&c._arena)
 	// Header entries follow the lines that arrived, not the maximum table.
 	count := min(strings.count(raw, "\n"), c._config.max_headers)
@@ -2368,6 +2515,7 @@ h1_server_fail :: proc(c: ^H1_Server, error: Error) -> Resume_Result {
 // more with request.closed and request.reset; the phase is already Closed then,
 // so nothing it does reaches the peer.
 h1_server_close :: proc(c: ^H1_Server) -> Resume_Result {
+	h1_head_wait_end(c)
 	holding := c._phase == .Request && !c._handler_done
 	c._phase = .Closed
 	if holding {
@@ -2441,7 +2589,10 @@ h1_server_free :: proc(c: ^H1_Server) {
 
 	c._kept = nil
 
+	h1_head_wait_end(c)
+
 	h1_head_block_give(c)
+	h1_seed_give(c)
 	budget.release(&c._head_lease)
 	c._head_charged = 0
 	c._input, c._staging, c._out, c._prefetched = nil, nil, nil, nil
@@ -2569,7 +2720,12 @@ h1_arena_begin :: proc(c: ^H1_Server) -> budget.Error {
 		return nil
 	}
 
-	if error := budget.arena_init(&c._arena, c._blocks, c._tree.connection); error != .None {
+	if error := budget.arena_init(
+		&c._arena,
+		c._blocks,
+		c._tree.connection,
+		c._config.request_bytes,
+	); error != .None {
 		return error
 	}
 
@@ -2590,7 +2746,12 @@ h1_request_arena :: proc(c: ^H1_Server) -> budget.Scope_Error {
 		return error
 	}
 
-	if error := budget.arena_init(&c._arena, c._blocks, c._tree.operation); error != .None {
+	if error := budget.arena_init(
+		&c._arena,
+		c._blocks,
+		c._tree.operation,
+		c._config.request_bytes,
+	); error != .None {
 		budget.scope_tree_close_operation(&c._tree)
 		return error
 	}
@@ -2694,14 +2855,34 @@ h1_refusing_allocator_proc :: proc(
 // request's own.
 h1_arena_end :: proc(c: ^H1_Server) {
 	if c._arena_per_request {
+		if h1_seed_kept(c) {
+			c._seed_block = budget.arena_unseed(&c._arena)
+		}
+
 		budget.arena_destroy(&c._arena)
 		c._arena_per_request = false
 		return
 	}
 
 	// An idle connection holds no request block: it goes back to the
-	// worker's pool, from which the next request takes it again.
+	// worker's pool, from which the next request takes it again. A fixed
+	// pool's connection that keeps its head block (a request pipelined or
+	// read already) keeps the arena's first block beside it for the next
+	// request, so that one, too, never finds the pool empty after its head.
+	if h1_seed_kept(c) {
+		c._seed_block = budget.arena_unseed(&c._arena)
+		return
+	}
+
 	budget.arena_clear(&c._arena)
+}
+
+h1_seed_kept :: proc(c: ^H1_Server) -> bool {
+	if c._blocks == nil || !c._blocks.fixed {
+		return false
+	}
+
+	return c._head_block != nil && c._seed_block == nil
 }
 
 // Replaces buffer with size octets from the connection's allocator that begin
@@ -2762,15 +2943,20 @@ h1_in_head_block :: proc(c: ^H1_Server, buffer: []u8) -> bool {
 // Gives the start buffers to a request about to be read: the head block's
 // regions for those the connection does not hold. A pool with no spare
 // takes a block from its backing, counted on the gauge; the scope was
-// charged for them at begin (_head_lease).
-h1_head_open :: proc(c: ^H1_Server) -> mem.Allocator_Error {
+// charged for them at begin (_head_lease). A fixed pool with none is
+// .Exhausted (h1_head_starved), the scope's refusal its Scope_Error.
+h1_head_open :: proc(c: ^H1_Server) -> budget.Error {
+	if c._blocks.fixed {
+		h1_head_blocks(c) or_return
+	}
+
 	if c._input != nil && c._out != nil {
 		return nil
 	}
 
 	if c._head_block == nil {
-		if h1_head_charge(c, h1_head_need(c)) != .None {
-			return .Out_Of_Memory
+		if refused := h1_head_charge(c, h1_head_need(c)); refused != .None {
+			return refused
 		}
 
 		c._head_block = budget.block_take(c._blocks) or_return
@@ -2783,6 +2969,46 @@ h1_head_open :: proc(c: ^H1_Server) -> mem.Allocator_Error {
 
 	if c._out == nil {
 		c._out = c._head_block[H1_HEAD_START_BYTES:][:H1_OUT_START_BYTES]
+	}
+
+	return nil
+}
+
+// A fixed pool: the head block and the arena's first block, whichever the
+// connection lacks, both at once or neither, so a head is never read only
+// to find no block for its arena (plan 148, 4.4: an empty pool is
+// backpressure before the head, never a 503 after). A connection that took
+// one and waited for the other would hold it from one that could run. The
+// head block is charged as h1_head_open charges it.
+h1_head_blocks :: proc(c: ^H1_Server) -> budget.Error {
+	need := h1_head_need_blocks(c)
+
+	if need == 0 {
+		return nil
+	}
+
+	if !budget.block_pool_ready(c._blocks, need) {
+		return budget.Allocator_Error.Exhausted
+	}
+
+	if h1_head_block_wanted(c) {
+		if refused := h1_head_charge(c, h1_head_need(c)); refused != .None {
+			return refused
+		}
+
+		head, taken := budget.block_take(c._blocks)
+
+		// block_pool_ready found them.
+		assert(taken == nil)
+		c._head_block = head
+		h1_head_gauge(c)
+	}
+
+	if c._seed_block == nil {
+		seed, taken := budget.block_take(c._blocks)
+
+		assert(taken == nil)
+		c._seed_block = seed
 	}
 
 	return nil
@@ -2890,6 +3116,33 @@ h1_head_block_give :: proc(c: ^H1_Server) {
 	budget.block_give(c._blocks, c._head_block)
 	c._head_block = nil
 	h1_head_gauge(c)
+	h1_seed_give(c)
+}
+
+// Gives back the arena's first block when no request took it.
+h1_seed_give :: proc(c: ^H1_Server) {
+	if c._seed_block == nil {
+		return
+	}
+
+	budget.block_give(c._blocks, c._seed_block)
+	c._seed_block = nil
+}
+
+// Seeds the request's arena, which holds no block yet, with the block taken
+// with the head's. A refusal of its charge (request_bytes, the scope) gives
+// it back: the allocation that follows meets the same refusal.
+h1_request_seed :: proc(c: ^H1_Server) {
+	if c._seed_block == nil || c._arena.first != nil {
+		return
+	}
+
+	if budget.arena_seed(&c._arena, c._seed_block) == .None {
+		c._seed_block = nil
+		return
+	}
+
+	h1_seed_give(c)
 }
 
 // Allocates the staging buffer for a chunked body's reads from the Stream. A
@@ -2925,10 +3178,7 @@ h1_buffers_shrink :: proc(c: ^H1_Server) {
 	start := min(H1_HEAD_START_BYTES, c._config.max_head_bytes)
 
 	if len(c._input) > start && c._used <= start && !h1_in_head_block(c, c._input) {
-		if c._head_block == nil {
-			c._head_block, _ = budget.block_take(c._blocks)
-			h1_head_gauge(c)
-		}
+		h1_shrink_block(c)
 
 		if c._head_block != nil && h1_head_charge(c, h1_head_need(c) + start) == .None {
 			region := c._head_block[:start]
@@ -2939,16 +3189,40 @@ h1_buffers_shrink :: proc(c: ^H1_Server) {
 	}
 
 	if len(c._out) > H1_OUT_START_BYTES && c._out_at == c._out_used {
-		if c._head_block == nil {
-			c._head_block, _ = budget.block_take(c._blocks)
-			h1_head_gauge(c)
-		}
+		h1_shrink_block(c)
 
 		if c._head_block != nil &&
 		   h1_head_charge(c, h1_head_need(c) + H1_OUT_START_BYTES) == .None {
 			h1_buffer_drop(c, &c._out)
 			c._out = c._head_block[H1_HEAD_START_BYTES:][:H1_OUT_START_BYTES]
 		}
+	}
+}
+
+// Takes the head block for h1_buffers_shrink when the connection holds none:
+// from a fixed pool only with the arena's first block beside it, as
+// h1_head_blocks does, and never waiting: a shrink that finds none keeps
+// the larger buffer.
+h1_shrink_block :: proc(c: ^H1_Server) {
+	if c._head_block != nil {
+		return
+	}
+
+	// The head block, and the arena's first unless held: an opportunistic
+	// look, which an empty pool does not count as exhausted.
+	need := 1 if c._seed_block != nil else 2
+
+	if c._blocks.fixed && !budget.block_pool_has(c._blocks, need) {
+		return
+	}
+
+	c._head_block, _ = budget.block_take(c._blocks)
+	h1_head_gauge(c)
+	if c._blocks.fixed && c._seed_block == nil {
+		seed, taken := budget.block_take(c._blocks)
+
+		assert(taken == nil)
+		c._seed_block = seed
 	}
 }
 

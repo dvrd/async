@@ -34,6 +34,9 @@ h1_server_config_defaults_and_bounds :: proc(t: ^testing.T) {
 	testing.expect_value(t, resolved.idle_timeout, H1_DEFAULT_TIMEOUT)
 	testing.expect_value(t, resolved.body_timeout, H1_DEFAULT_TIMEOUT)
 	testing.expect_value(t, resolved.write_timeout, H1_DEFAULT_TIMEOUT)
+	testing.expect_value(t, resolved.request_bytes, H1_DEFAULT_REQUEST_BYTES)
+	_, small := h1_server_config({request_bytes = REQUEST_BLOCK_BYTES - 1})
+	testing.expect(t, !small, "a request cap below one block")
 
 	// Configurable up to 64 KiB and 256 fields for sites with large heads.
 	large, large_ok := h1_server_config({max_head_bytes = http.MAX_RECEIVED_HEADER_SIZE, max_headers = http.MAX_RECEIVED_HEADERS, max_header_value_bytes = 4096})
@@ -960,4 +963,130 @@ h1_head_buffers_are_charged_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, used(scope), start)
 	testing.expect_value(t, int(gauge), REQUEST_BLOCK_BYTES)
 	budget.release(&c._head_lease)
+}
+
+// Over an empty fixed pool the start buffers are .Exhausted, and nothing is
+// taken or charged: the connection waits for a block (h1_head_starved).
+@(test)
+h1_head_open_is_exhausted_over_an_empty_fixed_pool :: proc(t: ^testing.T) {
+	overflow: budget.Block_Overflow
+	testing.expect_value(t, budget.block_overflow_init(&overflow, nil, REQUEST_BLOCK_BYTES), budget.Allocator_Error.None)
+	pool: budget.Block_Pool
+	testing.expect_value(t, budget.block_pool_init_fixed(&pool, nil, REQUEST_BLOCK_BYTES, 0, &overflow), budget.Allocator_Error.None)
+	defer budget.block_pool_destroy(&pool)
+	c := new(H1_Server)
+	defer free(c)
+	c._allocator = context.allocator
+	c._blocks = &pool
+	c._config.max_head_bytes = H1_DEFAULT_HEAD_BYTES
+	testing.expect_value(t, h1_head_open(c), budget.Error(budget.Allocator_Error.Exhausted))
+	testing.expect(t, c._head_block == nil && c._input == nil && c._out == nil, "nothing taken")
+	testing.expect_value(t, pool.stats.exhausted, 1)
+}
+
+// A test waiter's wake, which only counts.
+h1_test_wakes: int
+
+h1_test_waiter :: proc(w: ^budget.Block_Waiter) {
+	w^ = {}
+	w.wake = proc(user: rawptr) -> bool {
+		h1_test_wakes += 1
+		return true
+	}
+}
+
+// A connection that waited for its blocks leaves the queue as soon as it has
+// them, however it got them: here two waiters ahead were woken for the two
+// blocks, and the connection took them first. Left queued, it would take a
+// later block's wake from a connection that still waits.
+@(test)
+h1_head_acquire_ends_the_wait_however_the_blocks_came :: proc(t: ^testing.T) {
+	region := make([]u8, 2 * REQUEST_BLOCK_BYTES + budget.BLOCK_ALIGNMENT)
+	defer {
+		sanitizer.address_unpoison(region)
+		delete(region)
+	}
+	aligned := mem.align_forward_uint(uint(uintptr(raw_data(region))), budget.BLOCK_ALIGNMENT)
+	slots := ([^]u8)(uintptr(aligned))[:2 * REQUEST_BLOCK_BYTES]
+	overflow: budget.Block_Overflow
+	testing.expect_value(t, budget.block_overflow_init(&overflow, nil, REQUEST_BLOCK_BYTES), budget.Allocator_Error.None)
+	pool: budget.Block_Pool
+	testing.expect_value(t, budget.block_pool_init_fixed(&pool, nil, REQUEST_BLOCK_BYTES, 0, &overflow), budget.Allocator_Error.None)
+	overflow.pools = ([^]budget.Block_Pool)(&pool)[:1]
+	c := new(H1_Server)
+	defer free(c)
+	c._allocator = context.allocator
+	c._blocks = &pool
+	c._config.max_head_bytes = H1_DEFAULT_HEAD_BYTES
+	ahead: [2]budget.Block_Waiter
+	for &w in ahead {
+		h1_test_waiter(&w)
+		testing.expect(t, budget.block_pool_wait(&pool, &w, 2), "queued")
+	}
+	h1_test_waiter(&c._waiter)
+	c._starving = true
+	testing.expect(t, budget.block_pool_wait(&pool, &c._waiter, 2), "queued")
+	h1_test_wakes = 0
+	link, _ := budget.block_slots_thread(slots, REQUEST_BLOCK_BYTES)
+	budget.block_overflow_put(&overflow, link, link.next, 2)
+	testing.expect_value(t, h1_test_wakes, 2)
+	testing.expect(t, c._waiter.queued, "not woken")
+	testing.expect_value(t, h1_head_acquire(c), nil)
+	testing.expect(t, !c._waiter.queued, "out of the queue")
+	testing.expect_value(t, c._waiter.ticket, u64(0))
+	testing.expect(t, !c._starving, "no longer waiting")
+	testing.expect_value(t, pool.waiting, 0)
+	testing.expect(t, c._head_block != nil && c._seed_block != nil, "both blocks")
+	h1_head_close(c)
+	for &w in ahead do budget.block_pool_wait_end(&pool, &w)
+	budget.block_pool_destroy(&pool)
+}
+
+// A request that ends while its connection keeps the head block (a request
+// pipelined, or read already) hands its arena's first block back to the
+// connection, not the pool: the next request, too, has its arena's first
+// block before its head is read, however empty the pool.
+@(test)
+h1_arena_end_keeps_the_seed_beside_a_kept_head_block :: proc(t: ^testing.T) {
+	region := make([]u8, 4 * REQUEST_BLOCK_BYTES + budget.BLOCK_ALIGNMENT)
+	defer {
+		sanitizer.address_unpoison(region)
+		delete(region)
+	}
+	aligned := mem.align_forward_uint(uint(uintptr(raw_data(region))), budget.BLOCK_ALIGNMENT)
+	slots := ([^]u8)(uintptr(aligned))[:4 * REQUEST_BLOCK_BYTES]
+	pool: budget.Block_Pool
+	testing.expect_value(t, budget.block_pool_init_fixed(&pool, slots, REQUEST_BLOCK_BYTES, 4, nil), budget.Allocator_Error.None)
+	c := new(H1_Server)
+	defer free(c)
+	c._allocator = context.allocator
+	c._config.blocks = &pool
+	c._config.max_head_bytes = H1_DEFAULT_HEAD_BYTES
+	testing.expect_value(t, h1_arena_begin(c), nil)
+	testing.expect_value(t, h1_head_acquire(c), nil)
+	seed := c._seed_block
+	testing.expect(t, seed != nil, "taken with the head block")
+	h1_request_seed(c)
+	testing.expect(t, c._seed_block == nil, "seeded")
+	_, allocated := budget.arena_alloc(&c._arena, 100)
+	testing.expect_value(t, allocated, nil)
+	testing.expect_value(t, budget.block_pool_out(&pool), 2)
+	// The request ends; the head block stays for the pipelined next one.
+	h1_arena_end(c)
+	testing.expect(t, c._seed_block == seed, "the first block kept as the next seed")
+	testing.expect_value(t, budget.block_pool_out(&pool), 2)
+	testing.expect(t, c._arena.first == nil, "the arena holds none")
+	// The next request seeds from it, with the pool's other two taken.
+	other: [2][^]u8
+	for &block in other do block, _ = budget.block_take(&pool)
+	testing.expect_value(t, h1_head_acquire(c), nil)
+	h1_request_seed(c)
+	testing.expect(t, rawptr(c._arena.first) == rawptr(seed), "the kept block")
+	h1_arena_end(c)
+	h1_head_close(c)
+	testing.expect(t, c._seed_block == nil && c._head_block == nil, "both back")
+	for block in other do budget.block_give(&pool, block)
+	testing.expect_value(t, budget.block_pool_out(&pool), 0)
+	budget.arena_destroy(&c._arena)
+	budget.block_pool_destroy(&pool)
 }

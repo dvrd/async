@@ -28,6 +28,8 @@ budget_answers_map_to_their_rows :: proc(t: ^testing.T) {
 	)
 	testing.expect_value(t, budget_allocator_failure(budget.Allocator_Error.Invalid_Handle), General_Error.Invalid_Config)
 	testing.expect_value(t, budget_allocator_failure(.Unsupported_Mode), .Unsupported_Operation)
+	// An empty fixed pool is a limit reached, not the process out of memory.
+	testing.expect_value(t, budget_allocator_failure(budget.Allocator_Error.Exhausted), .Capacity)
 
 	testing.expect_value(t, protocol_failed(), net.Connection_Error.Protocol_Failed)
 	testing.expect_value(t, internal_fault(), net.Connection_Error.Invalid_Operation)

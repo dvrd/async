@@ -3030,15 +3030,19 @@ h1_server_requests_allocate_nothing_in_the_steady_state :: proc(t: ^testing.T) {
 
 		f := new(Fixture, runtime.heap_allocator())
 		f.status, f.length, f.body = 200, -2, "hello"
-		// A worker's pool, as the unified Server passes: its spares serve the
-		// requests. (A connection without one frees its block per request.)
+		// A worker's pool, as the unified Server passes: a fixed pool over
+		// its region, whose blocks serve the requests. (A connection without
+		// one frees its block per request.)
+		region, reserved := mem.alloc_bytes(
+			16 * REQUEST_BLOCK_BYTES,
+			budget.BLOCK_ALIGNMENT,
+			runtime.heap_allocator(),
+		)
+		assert(reserved == nil)
+		defer mem.free_bytes(region, runtime.heap_allocator())
 		blocks: budget.Block_Pool
-		pool_config := budget.Block_Pool_Config {
-			block_bytes = REQUEST_BLOCK_BYTES,
-			keep        = REQUEST_BLOCK_KEEP,
-			backing     = {counting_proc, &counting},
-		}
-		assert(budget.block_pool_init(&blocks, pool_config) == .None)
+		fixed := budget.block_pool_init_fixed(&blocks, region, REQUEST_BLOCK_BYTES, 16, nil)
+		assert(fixed == .None)
 		defer budget.block_pool_destroy(&blocks)
 		f.config = {scope = scope, allocator = {counting_proc, &counting}, blocks = &blocks}
 		with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
@@ -3330,4 +3334,114 @@ h1_server_end_gives_its_head_block_back_zeroed :: proc(t: ^testing.T) {
 		}
 		budget.block_pool_destroy(pool)
 	}
+}
+
+// A request's arena holds at most request_bytes (plan 148, 4.5): a head
+// whose header table needs a block past it is answered 503 and the
+// connection closed. Over a fixed pool with no large pool beside it, a
+// block larger than a request block is .Exhausted, answered the same way.
+// Both are refusals, as a scope's limit is.
+@(test)
+h1_server_answers_503_past_the_request_arena_cap :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	region, reserved := mem.alloc_bytes(
+		4 * REQUEST_BLOCK_BYTES,
+		budget.BLOCK_ALIGNMENT,
+		runtime.heap_allocator(),
+	)
+	assert(reserved == nil)
+	defer mem.free_bytes(region, runtime.heap_allocator())
+	Case :: struct {
+		request_bytes: int,
+	}
+	// One request block: the cap refuses the table's large block. The
+	// default cap: the pool has no large slot for it.
+	for test in ([]Case{{REQUEST_BLOCK_BYTES}, {0}}) {
+		blocks: budget.Block_Pool
+		fixed := budget.block_pool_init_fixed(&blocks, region, REQUEST_BLOCK_BYTES, 4, nil)
+		assert(fixed == .None)
+		f := new(Fixture, runtime.heap_allocator())
+		f.status, f.length, f.body = 200, -2, "hello"
+		f.config = {blocks = &blocks, request_bytes = test.request_bytes}
+		with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+			send_all(client, "GET /a HTTP/1.1\r\nHost: a\r\n\r\n")
+			expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello")
+			// 140 field lines: a table of HTTP_MAX_HEADERS entries, 4 KiB,
+			// which with its block header passes one request block.
+			fields := strings.repeat("X-F: v\r\n", 140, context.temp_allocator)
+			long := strings.concatenate({"GET /b HTTP/1.1\r\nHost: a\r\n", fields, "\r\n"}, context.temp_allocator)
+			send_all(client, long)
+			expect_bytes(t, client, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		})
+		testing.expect_value(t, f.requests, 1)
+		testing.expect_value(t, f.ended, .Capacity)
+		testing.expect_value(t, f.ended_budget, Budget_Scope_Error.Limit_Exceeded)
+		budget.block_pool_destroy(&blocks)
+		free(f, runtime.heap_allocator())
+	}
+}
+
+// A connection whose fixed request pool has fewer than its head block and
+// its arena's first block reads nothing and answers nothing (plan 148, 4.4:
+// backpressure, never a 503 once the head is read): it waits in the pool's
+// FIFO, woken by each block that comes back. One block wakes it and is not
+// enough: it waits on, in the same wait. The second serves the request.
+@(test)
+h1_server_waits_for_its_request_blocks :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	Starving :: struct {
+		overflow: budget.Block_Overflow,
+		pool:     budget.Block_Pool,
+		region:   []u8,
+		f:        ^Fixture,
+	}
+	@(static) starving: Starving
+	starving = {}
+	assert(budget.block_overflow_init(&starving.overflow, nil, REQUEST_BLOCK_BYTES) == .None)
+	empty := budget.block_pool_init_fixed(&starving.pool, nil, REQUEST_BLOCK_BYTES, 0, &starving.overflow)
+	assert(empty == .None)
+	starving.overflow.pools = ([^]budget.Block_Pool)(&starving.pool)[:1]
+	region, reserved := mem.alloc_bytes(
+		2 * REQUEST_BLOCK_BYTES,
+		budget.BLOCK_ALIGNMENT,
+		runtime.heap_allocator(),
+	)
+	assert(reserved == nil)
+	defer {
+		sanitizer.address_unpoison(region)
+		mem.free_bytes(region, runtime.heap_allocator())
+	}
+	starving.region = region
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	starving.f = f
+	f.status, f.length, f.body = 200, -2, "hello"
+	f.config = {blocks = &starving.pool}
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET /a HTTP/1.1\r\nHost: a\r\n\r\n")
+		for _ in 0 ..< 1000 {
+			if h1_server_stats(&starving.f.conn).starved >= 1 {
+				break
+			}
+			time.sleep(5 * time.Millisecond)
+		}
+		testing.expect_value(t, h1_server_stats(&starving.f.conn).starved, u64(1))
+		first, count := budget.block_slots_thread(starving.region, REQUEST_BLOCK_BYTES)
+		testing.expect_value(t, count, 2)
+		second := first.next
+		// One block: woken, too few, waiting on; no head was read.
+		budget.block_overflow_give(&starving.overflow, first)
+		time.sleep(50 * time.Millisecond)
+		stats := h1_server_stats(&starving.f.conn)
+		testing.expect_value(t, stats.requests, u64(0))
+		testing.expect_value(t, stats.starved, u64(1))
+		budget.block_overflow_give(&starving.overflow, second)
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello")
+		testing.expect_value(t, h1_server_stats(&starving.f.conn).starved, u64(1))
+	})
+	testing.expect_value(t, f.requests, 1)
+	testing.expect(t, starving.pool.stats.exhausted >= 2, "the pool counted its short looks")
+	budget.block_pool_drain(&starving.pool)
+	testing.expect_value(t, starving.pool.spares + starving.overflow.spares, 2)
+	budget.block_pool_destroy(&starving.pool)
 }

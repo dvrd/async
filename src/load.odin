@@ -306,65 +306,88 @@ load_allocator_proc :: proc(
 // request; a request that needs more spills into further blocks.
 REQUEST_BLOCK_BYTES :: 4096
 
-// The most spare request blocks one worker keeps: 1 MiB.
-REQUEST_BLOCK_KEEP :: 256
-
-// A server's request block pools, one per worker: pools[w - 1] is worker
-// w's. Each counts its blocks on the gauge shard of its worker, so the
-// gauge sees every block no scope charges, once per block.
+// A server's request pools (plan 148): request.block, the
+// REQUEST_BLOCK_BYTES blocks of the HTTP/1.1 head buffers and request arenas,
+// and request.large, one request_bytes slot for each arena block larger
+// than a block. Each is a fixed pool over the server's region, sharded:
+// blocks.pools[w - 1] and large.pools[w - 1] are worker w's, and an
+// overflow serves whichever worker ran out. Nothing is allocated for a
+// block; an empty pool is .Exhausted.
+//
+// The region's bytes are resident from startup (budget.region_reserve
+// prefaults them), so the gauge counts them all from init to destroy
+// (counted), on shard 0: the memory a host sees. An arena that charges a
+// scope takes what it holds off its worker's shard meanwhile, as before.
 Block_Pools :: struct {
-	pools:     []budget.Block_Pool,
+	blocks:    budget.Sharded_Pool,
+	large:     budget.Sharded_Pool,
+	storage:   []budget.Block_Pool,
 	allocator: mem.Allocator,
+	gauge:     ^Load_Gauge,
+	counted:   i64,
 }
 
+// blocks and large are the two pools' slices of the region (block_pools
+// must not outlive it), large of request_bytes slots. storage, for the
+// workers' pools, comes from allocator.
 block_pools_init :: proc(
 	p: ^Block_Pools,
 	gauge: ^Load_Gauge,
 	workers: int,
-	backing: mem.Allocator,
+	blocks, large: []u8,
+	request_bytes: int,
 	allocator: mem.Allocator,
-) -> mem.Allocator_Error {
-	pools, error := make([]budget.Block_Pool, workers, allocator)
+) -> budget.Error {
+	assert(workers > 0)
+	assert(request_bytes >= REQUEST_BLOCK_BYTES)
+	storage := make([]budget.Block_Pool, 2 * workers, allocator) or_return
+	p^ = { storage = storage, allocator = allocator, gauge = gauge }
+	own := storage[:workers]
+	initialized := budget.sharded_pool_init(&p.blocks, blocks, REQUEST_BLOCK_BYTES, own)
 
-	if error != nil {
-		return error
+	if initialized == .None {
+		initialized = budget.sharded_pool_init(&p.large, large, request_bytes, storage[workers:])
 	}
 
-	for &pool, i in pools {
-		config := budget.Block_Pool_Config {
-			block_bytes = REQUEST_BLOCK_BYTES,
-			keep        = REQUEST_BLOCK_KEEP,
-			backing     = backing,
-			gauge       = &gauge.shards[(i + 1) % LOAD_GAUGE_SHARDS].bytes,
-		}
-
-		// The constants make a valid config.
-		initialized := budget.block_pool_init(&pool, config)
-
-		assert(initialized == .None)
+	if initialized != .None {
+		delete(storage, allocator)
+		p^ = {}
+		return initialized
 	}
 
-	p^ = { pools = pools, allocator = allocator }
+	for &pool, index in p.blocks.pools {
+		shard := &gauge.shards[(index + 1) % LOAD_GAUGE_SHARDS].bytes
+		pool.gauge = shard
+		pool.large = &p.large.pools[index]
+		p.large.pools[index].gauge = shard
+	}
+
+	p.counted = i64(len(blocks) + len(large))
+	sync.atomic_add(&gauge.shards[0].bytes, p.counted)
 	return nil
 }
 
-// Frees every pool's spares. No block may be out.
+// Destroys the pools; the region stays its owner's. No block may be out.
 block_pools_destroy :: proc(p: ^Block_Pools) {
-	for &pool in p.pools {
-		budget.block_pool_destroy(&pool)
+	if p.storage == nil {
+		return
 	}
 
-	delete(p.pools, p.allocator)
+	budget.sharded_pool_destroy(&p.blocks)
+	budget.sharded_pool_destroy(&p.large)
+	sync.atomic_sub(&p.gauge.shards[0].bytes, p.counted)
+	delete(p.storage, p.allocator)
 	p^ = {}
 }
 
-// The calling worker's pool; nil on a thread that is no worker.
+// The calling worker's request.block pool; nil on a thread that is no
+// worker. Its large is the worker's request.large pool.
 block_pools_current :: proc(p: ^Block_Pools) -> ^budget.Block_Pool {
 	worker := int(rt.current_worker())
 
-	if worker < 1 || worker > len(p.pools) {
+	if worker < 1 || worker > len(p.blocks.pools) {
 		return nil
 	}
 
-	return &p.pools[worker - 1]
+	return &p.blocks.pools[worker - 1]
 }

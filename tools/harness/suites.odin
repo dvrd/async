@@ -31,6 +31,11 @@ SUITE_HANG_LIMIT :: 30 * time.Minute
 // stops one that blocks.
 SUITE_SANITIZER_SCALE :: 4
 #assert(SUITE_SANITIZER_SCALE > 1)
+// A root suite's server memory_limit when its test sets none (the library's
+// ASYNC_MEMORY_LIMIT): 64 MiB holds the least plan of a server of up to 40
+// workers (server_memory_required) and prefaults about 15 MiB of request
+// pools per server.
+SUITE_MEMORY_LIMIT :: 64 * 1024 * 1024
 
 // The CPU budget of a suite built with flags.
 suite_cpu_budget :: proc(flags: []string) -> time.Duration {
@@ -1093,6 +1098,13 @@ test_main :: proc() {
 		defer delete(command)
 		append(&command, compiler(), "test", strings.clone(target), fmt.aprintf("-collection:shared=%s", shared))
 		append(&command, ..flags[:])
+
+		// Every server prefaults its pools at startup, and a zero
+		// memory_limit is three quarters of the machine: the root's suites,
+		// which begin hundreds of servers, build with a small default.
+		if suite.owner == "" {
+			append(&command, fmt.aprintf("-define:ASYNC_MEMORY_LIMIT=%d", SUITE_MEMORY_LIMIT))
+		}
 
 		if !has_output {
 			append(&command, fmt.aprintf("-out:%s/tests", work))

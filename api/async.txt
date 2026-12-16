@@ -534,6 +534,7 @@ stable	Server_Config.max_connections_per_address	field	int
 stable	Server_Config.max_handshakes	field	int
 stable	Server_Config.max_encoders	field	int
 stable	Server_Config.memory_limit	field	i64
+stable	Server_Config.request_bytes	field	int
 stable	Server_Config.max_connection_duration	field	time.Duration
 stable	Server_Config.scope	field	Budget_Scope
 stable	Server_Config.connection_limits	field	Budget_Limits
@@ -1115,8 +1116,12 @@ internal	BODY_DECODER_MAX_BROTLI_WINDOW	target	untyped integer
 internal	BUDGET_MAX_DEPTH	alias	budget.MAX_DEPTH
 internal	BUDGET_MAX_DEPTH	target	untyped integer
 internal	Block_Pools	struct	struct
-internal	Block_Pools.pools	field	[]budget.Block_Pool
+internal	Block_Pools.blocks	field	budget.Sharded_Pool
+internal	Block_Pools.large	field	budget.Sharded_Pool
+internal	Block_Pools.storage	field	[]budget.Block_Pool
 internal	Block_Pools.allocator	field	mem.Allocator
+internal	Block_Pools.gauge	field	^Load_Gauge
+internal	Block_Pools.counted	field	i64
 internal	Body_Decoder	struct	struct
 internal	Body_Decoder_Config	struct	struct
 internal	Body_Decoder_Config.coding	field	Coding
@@ -1149,6 +1154,7 @@ internal	Budget_Allocator_Error.Invalid_Pointer	member	-
 internal	Budget_Allocator_Error.Invalid_Argument	member	-
 internal	Budget_Allocator_Error.Overflow	member	-
 internal	Budget_Allocator_Error.Unsupported_Mode	member	-
+internal	Budget_Allocator_Error.Exhausted	member	-
 internal	Budget_Binding	alias	budget.Binding
 internal	Budget_Binding	target	struct
 internal	Budget_Binding_Config	alias	budget.Config
@@ -1162,13 +1168,23 @@ internal	Budget_Block_Pool.block_bytes	field	int
 internal	Budget_Block_Pool.keep	field	int
 internal	Budget_Block_Pool.backing	field	mem.Allocator
 internal	Budget_Block_Pool.gauge	field	^i64
+internal	Budget_Block_Pool.fixed	field	bool
+internal	Budget_Block_Pool.overflow	field	^Block_Overflow
+internal	Budget_Block_Pool.batch	field	int
+internal	Budget_Block_Pool.large	field	^Block_Pool
 internal	Budget_Block_Pool.owner	field	uintptr
 internal	Budget_Block_Pool.spare	field	^Block_Link
 internal	Budget_Block_Pool.spares	field	int
 internal	Budget_Block_Pool.returned	field	^Block_Link
 internal	Budget_Block_Pool.out	field	int
 internal	Budget_Block_Pool.away	field	int
+internal	Budget_Block_Pool.peak	field	int
 internal	Budget_Block_Pool.stats	field	Block_Pool_Stats
+internal	Budget_Block_Pool.wait_mu	field	sync.Mutex
+internal	Budget_Block_Pool.waiter	field	^Block_Waiter
+internal	Budget_Block_Pool.waiting	field	int
+internal	Budget_Block_Pool.first_ticket	field	u64
+internal	Budget_Block_Pool.tickets	field	u64
 internal	Budget_Block_Pool.held	field	map[uintptr]bool
 internal	Budget_Block_Pool.held_mu	field	sync.Mutex
 internal	Budget_Block_Pool_Stats	alias	budget.Block_Pool_Stats
@@ -1179,6 +1195,9 @@ internal	Budget_Block_Pool_Stats.given_home	field	int
 internal	Budget_Block_Pool_Stats.given_away	field	int
 internal	Budget_Block_Pool_Stats.drained	field	int
 internal	Budget_Block_Pool_Stats.freed	field	int
+internal	Budget_Block_Pool_Stats.stolen	field	int
+internal	Budget_Block_Pool_Stats.spilled	field	int
+internal	Budget_Block_Pool_Stats.exhausted	field	int
 internal	Budget_Cost	alias	budget.Cost
 internal	Budget_Cost	target	struct
 internal	Budget_Cost.bytes	field	u64
@@ -1197,6 +1216,25 @@ internal	Budget_Job_Phase.Running	member	-
 internal	Budget_Job_Phase.Held	member	-
 internal	Budget_Lease	alias	budget.Lease
 internal	Budget_Lease	target	struct
+internal	Budget_Pool_Spec	alias	budget.Pool_Spec
+internal	Budget_Pool_Spec	target	struct
+internal	Budget_Pool_Spec.name	field	string
+internal	Budget_Pool_Spec.stride	field	int
+internal	Budget_Pool_Spec.count	field	int
+internal	Budget_Pool_Spec.align	field	int
+internal	Budget_Pool_Spec.sharded	field	bool
+internal	Budget_Pool_View	alias	budget.Pool_View
+internal	Budget_Pool_View	target	struct
+internal	Budget_Pool_View.name	field	string
+internal	Budget_Pool_View.stride	field	int
+internal	Budget_Pool_View.count	field	int
+internal	Budget_Pool_View.used	field	int
+internal	Budget_Pool_View.peak	field	int
+internal	Budget_Sharded_Pool	alias	budget.Sharded_Pool
+internal	Budget_Sharded_Pool	target	struct
+internal	Budget_Sharded_Pool.pools	field	[]Block_Pool
+internal	Budget_Sharded_Pool.overflow	field	Block_Overflow
+internal	Budget_Sharded_Pool.count	field	int
 internal	Budget_Snapshot	alias	budget.Snapshot
 internal	Budget_Snapshot	target	struct
 internal	Budget_Snapshot.limits	field	Limits
@@ -1446,6 +1484,7 @@ internal	H1_DEFAULT_HEAD_BYTES	const	type_of(mem.Kilobyte)
 internal	H1_DEFAULT_INFORMATIONAL	const	untyped integer
 internal	H1_DEFAULT_MAX_DRAIN_BYTES	const	type_of(mem.Kilobyte)
 internal	H1_DEFAULT_MIN_TRANSFER_RATE	const	untyped integer
+internal	H1_DEFAULT_REQUEST_BYTES	const	type_of(mem.Kilobyte)
 internal	H1_DEFAULT_TIMEOUT	const	type_of(time.Second)
 internal	H1_DRAIN_OFF	const	untyped integer
 internal	H1_ENCODED_BYTES	const	type_of(mem.Kilobyte)
@@ -1461,9 +1500,11 @@ internal	H1_Exchange_Config.max_drain_bytes	field	i64
 internal	H1_Exchange_Config.deadline	field	Deadline
 internal	H1_Exchange_Config.body_idle_timeout	field	time.Duration
 internal	H1_Exchange_Config.allocator	field	mem.Allocator
+internal	H1_HEAD_BLOCKS	const	untyped integer
 internal	H1_HEAD_START_BYTES	const	type_of(mem.Kilobyte)
 internal	H1_Handler	type	#type proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Resume_Result
 internal	H1_LAST_CHUNK	const	untyped string
+internal	H1_MAX_REQUEST_BYTES	const	untyped integer
 internal	H1_MAX_TIMEOUT	const	type_of(time.Hour)
 internal	H1_OUT_BYTES	const	type_of(HTTP_MAX_HEADER_SIZE)
 internal	H1_OUT_FIXED_BYTES	const	untyped integer
@@ -1512,6 +1553,7 @@ internal	H1_Server_Config.min_transfer_rate	field	int
 internal	H1_Server_Config.no_continue	field	bool
 internal	H1_Server_Config.allocator	field	mem.Allocator
 internal	H1_Server_Config.blocks	field	^Budget_Block_Pool
+internal	H1_Server_Config.request_bytes	field	int
 internal	H1_Server_Phase	enum	enum u8
 internal	H1_Server_Phase.Empty	member	-
 internal	H1_Server_Phase.Head	member	-
@@ -1523,6 +1565,7 @@ internal	H1_Server_Stats	struct	struct
 internal	H1_Server_Stats.requests	field	u64
 internal	H1_Server_Stats.bytes_received	field	u64
 internal	H1_Server_Stats.bytes_sent	field	u64
+internal	H1_Server_Stats.starved	field	u64
 internal	H1_Transfer	struct	struct
 internal	H1_Transfer.stall	field	time.Duration
 internal	H1_Transfer.account	field	http.Rate_Account
@@ -2658,7 +2701,6 @@ internal	QUIC_Retry_Token_Error.Limited	member	-
 internal	QUIC_Retry_Tokens	alias	quic_api.Retry_Tokens
 internal	QUIC_Retry_Tokens	target	struct
 internal	REQUEST_BLOCK_BYTES	const	untyped integer
-internal	REQUEST_BLOCK_KEEP	const	untyped integer
 internal	Reserve_Metrics	alias	rt.Reserve_Metrics
 internal	Reserve_Metrics	target	struct
 internal	Reserve_Metrics.before	field	Capacity
@@ -2698,14 +2740,25 @@ internal	Runtime_Snapshot.workers_configured	field	int
 internal	Runtime_Snapshot.bookkeeping_storage_bytes	field	u64
 internal	SERVER_ACCEPT_BATCH	const	untyped integer
 internal	SERVER_ACCEPT_RETRY	const	type_of(time.Millisecond)
+internal	SERVER_BUILD_MEMORY_LIMIT	const	type_of(config)
 internal	SERVER_CLOSE_TIMEOUT	const	type_of(time.Second)
 internal	SERVER_CODING_POLL	const	type_of(time.Millisecond)
 internal	SERVER_DEFAULT_BACKLOG	const	untyped integer
 internal	SERVER_DEFAULT_HANDSHAKES	const	untyped integer
+internal	SERVER_DEFAULT_REQUEST_BYTES	alias	H1_DEFAULT_REQUEST_BYTES
 internal	SERVER_HANDSHAKE_EVICT_QUIET	alias	time.Second
+internal	SERVER_LARGE_SHARE_PERCENT	const	untyped integer
 internal	SERVER_LOAD_SHED	const	untyped integer
 internal	SERVER_LOAD_STOP	const	untyped integer
+internal	SERVER_MEMORY_SEARCH_MAX	const	type_of(i64)
+internal	SERVER_MIN_BLOCKS_PER_SHARE	const	untyped integer
+internal	SERVER_MIN_LARGE_PER_SHARE	const	untyped integer
+internal	SERVER_POOLS	const	untyped integer
+internal	SERVER_POOL_REQUEST_BLOCK	const	untyped integer
+internal	SERVER_POOL_REQUEST_LARGE	const	untyped integer
+internal	SERVER_REQUEST_SHARE_PERCENT	const	untyped integer
 internal	SERVER_SEND_BUFFER	const	untyped integer
+internal	SERVER_WORKER_FIXED_BYTES	const	untyped integer
 internal	STREAM_CLOSE_LINGER	alias	time.Second
 internal	STREAM_DEFAULT_STAGING	const	type_of(mem.Kilobyte)
 internal	STREAM_TEARDOWN_TIMEOUT	alias	time.Second
@@ -2766,6 +2819,17 @@ internal	Server_H2.request	field	^H2_Request
 internal	Server_H3	struct	struct
 internal	Server_H3.listener	field	^H3_Server
 internal	Server_H3.request	field	^H3_Request
+internal	Server_Memory	struct	struct
+internal	Server_Memory.limit_bytes	field	i64
+internal	Server_Memory.reserved_bytes	field	i64
+internal	Server_Memory.prefaulted_bytes	field	i64
+internal	Server_Memory.prefault_duration	field	time.Duration
+internal	Server_Memory.used_bytes	field	i64
+internal	Server_Memory.pools	field	[SERVER_POOLS]budget.Pool_View
+internal	Server_Memory_Plan	struct	struct
+internal	Server_Memory_Plan.specs	field	[SERVER_POOLS]budget.Pool_Spec
+internal	Server_Memory_Plan.limit_bytes	field	i64
+internal	Server_Memory_Plan.shortfall_bytes	field	i64
 internal	Session.usable	field	bool
 internal	Session.alpn	field	[255]u8
 internal	Session.alpn_len	field	int
@@ -3151,7 +3215,7 @@ internal	begin_dns_connect	alias	rt.begin_dns_connect
 internal	begin_dns_connect	target	proc(d: ^DNS_Connect, q: ^DNS_Query, attempt_delay: time.Duration = 0) -> DNS_Error
 internal	block_pools_current	proc	proc(p: ^Block_Pools) -> ^budget.Block_Pool
 internal	block_pools_destroy	proc	proc(p: ^Block_Pools)
-internal	block_pools_init	proc	proc(p: ^Block_Pools, gauge: ^Load_Gauge, workers: int, backing: mem.Allocator, allocator: mem.Allocator) -> mem.Allocator_Error
+internal	block_pools_init	proc	proc(p: ^Block_Pools, gauge: ^Load_Gauge, workers: int, blocks, large: []u8, request_bytes: int, allocator: mem.Allocator) -> budget.Error
 internal	body_decoder_brotli_begin	proc	proc(d: ^Body_Decoder, input: []u8) -> Coding_Decode_Error
 internal	body_decoder_destroy	proc	proc(d: ^Body_Decoder)
 internal	body_decoder_identity	proc	proc(d: ^Body_Decoder, input, output: []u8, final_input: bool, work_limit: int) -> (r: Coding_Decode_Result)
@@ -3444,7 +3508,10 @@ internal	h1_exchange_wire	proc	proc(x: ^H1_Exchange, buffer: []u8) -> (int, Erro
 internal	h1_exchange_write	proc	proc(x: ^H1_Exchange, data: []u8) -> (int, Error)
 internal	h1_failure_cause	proc	proc(error: Error, failure: http.Error, decode: Coding_Decode_Error, refusal: budget.Scope_Error) -> Error
 internal	h1_final_step	proc	proc(c: ^H1_Server) -> (result: Resume_Result, more: bool)
+internal	h1_head_acquire	proc	proc(c: ^H1_Server) -> budget.Error
 internal	h1_head_block_give	proc	proc(c: ^H1_Server)
+internal	h1_head_block_wanted	proc	proc(c: ^H1_Server) -> bool
+internal	h1_head_blocks	proc	proc(c: ^H1_Server) -> budget.Error
 internal	h1_head_charge	proc	proc(c: ^H1_Server, bytes: int) -> budget.Scope_Error
 internal	h1_head_close	proc	proc(c: ^H1_Server)
 internal	h1_head_commit	proc	proc(c: ^H1_Server, head: http.Response_Head, n: int, close: bool)
@@ -3452,9 +3519,13 @@ internal	h1_head_deadline	proc	proc(c: ^H1_Server, idle: bool) -> Deadline
 internal	h1_head_encode	proc	proc(c: ^H1_Server, head: http.Response_Head) -> (n: int, close: bool, error: Error)
 internal	h1_head_gauge	proc	proc(c: ^H1_Server)
 internal	h1_head_need	proc	proc(c: ^H1_Server) -> int
+internal	h1_head_need_blocks	proc	proc(c: ^H1_Server) -> int
 internal	h1_head_not_started	proc	proc(raw: string) -> bool
-internal	h1_head_open	proc	proc(c: ^H1_Server) -> mem.Allocator_Error
+internal	h1_head_open	proc	proc(c: ^H1_Server) -> budget.Error
+internal	h1_head_starved	proc	proc(c: ^H1_Server) -> (Resume_Result, bool)
 internal	h1_head_step	proc	proc(c: ^H1_Server) -> (result: Resume_Result, more: bool)
+internal	h1_head_wait_end	proc	proc(c: ^H1_Server)
+internal	h1_head_wake	proc	proc(user: rawptr) -> bool
 internal	h1_in_head_block	proc	proc(c: ^H1_Server, buffer: []u8) -> bool
 internal	h1_in_mark	proc	proc(c: ^H1_Server)
 internal	h1_io_failure	proc	proc(error: Error) -> http.Error
@@ -3478,6 +3549,7 @@ internal	h1_request_keep	proc	proc(c: ^H1_Server) -> Error
 internal	h1_request_profile	proc	proc(request: ^http.Request, close: bool) -> v1.Request_Profile
 internal	h1_request_read	proc	proc(c: ^H1_Server, buffer: []u8) -> (int, Error)
 internal	h1_request_release	proc	proc(c: ^H1_Server)
+internal	h1_request_seed	proc	proc(c: ^H1_Server)
 internal	h1_request_step	proc	proc(c: ^H1_Server) -> (result: Resume_Result, more: bool)
 internal	h1_request_target	proc	proc(raw: string, allocator := context.allocator) -> (path: string, allocated: bool, err: mem.Allocator_Error)
 internal	h1_request_upgrade	proc	proc(version: string, headers: []http.Header) -> string
@@ -3492,6 +3564,8 @@ internal	h1_response_min_rate	proc	proc(c: ^H1_Server, rate: int) -> Error
 internal	h1_response_pump	proc	proc(c: ^H1_Server) -> (progress: bool, error: Error)
 internal	h1_response_switches	proc	proc(headers: []http.Header) -> bool
 internal	h1_response_take	proc	proc(c: ^H1_Server, x: ^Exchange_Body) -> (taken, skipped: bool)
+internal	h1_seed_give	proc	proc(c: ^H1_Server)
+internal	h1_seed_kept	proc	proc(c: ^H1_Server) -> bool
 internal	h1_server_abort	proc	proc(c: ^H1_Server)
 internal	h1_server_aged	proc	proc(c: ^H1_Server) -> bool
 internal	h1_server_begin	proc	proc(c: ^H1_Server, task: ^Task, stream: ^Stream, config: H1_Server_Config, handler: H1_Handler, user: rawptr) -> Error
@@ -3516,6 +3590,7 @@ internal	h1_server_stop_passed	proc	proc(c: ^H1_Server) -> bool
 internal	h1_server_task	proc	proc(c: ^H1_Server) -> ^Task
 internal	h1_server_valid	proc	proc(c: ^H1_Server) -> bool
 internal	h1_server_wait_step	proc	proc(c: ^H1_Server, read, write: bool, deadline: Deadline) -> (Resume_Result, bool)
+internal	h1_shrink_block	proc	proc(c: ^H1_Server)
 internal	h1_staging_open	proc	proc(c: ^H1_Server) -> Error
 internal	h1_transfer_begin	proc	proc(t: ^H1_Transfer, stall: time.Duration)
 internal	h1_transfer_expired	proc	proc(t: ^H1_Transfer, rate: i64) -> bool
@@ -4113,7 +4188,18 @@ internal	server_handshake_waits	proc	proc(conn: ^Server_Connection)
 internal	server_limit_send_buffer	proc	proc(socket: net.TCP_Socket)
 internal	server_load_admit	proc	proc(s: ^Server) -> bool
 internal	server_load_reached	proc	proc(used, limit: i64, percent: int) -> bool
+internal	server_memory	proc	proc(s: ^Server) -> Server_Memory
+internal	server_memory_begin	proc	proc(s: ^Server, workers: int) -> Error
+internal	server_memory_end	proc	proc(s: ^Server)
+internal	server_memory_enough_at	proc	proc(limit: i64, workers, request_bytes: int) -> bool
+internal	server_memory_limit_allowed	proc	proc(limit: i64) -> bool
+internal	server_memory_limit_default	proc	proc() -> i64
+internal	server_memory_plan	proc	proc(limit: i64, workers, request_bytes: int, protocols: bit_set[Protocol]) -> Server_Memory_Plan
+internal	server_memory_plan_counts	proc	proc(limit: i64, workers, request_bytes: int) -> Server_Memory_Plan
+internal	server_memory_plan_enough	proc	proc(plan: Server_Memory_Plan, workers: int) -> bool
+internal	server_memory_required	proc	proc(workers, request_bytes: int) -> i64
 internal	server_release	proc	proc(s: ^Server)
+internal	server_request_bytes	proc	proc(request_bytes: int) -> int
 internal	server_request_headers	proc	proc(r: ^Server_Request) -> []HTTP_Header
 internal	server_shed_idle	proc	proc(s: ^Server)
 internal	server_stopping	proc	proc(s: ^Server) -> bool

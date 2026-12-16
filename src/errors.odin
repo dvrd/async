@@ -352,7 +352,7 @@ budget_allocator_failure :: proc(error: budget.Error) -> Error {
 		switch cause {
 		case .None:
 			return {}
-		case .Overflow:
+		case .Overflow, .Exhausted:
 			return .Capacity
 		case .Invalid_Config, .Invalid_Handle, .Invalid_Argument, .Invalid_Pointer:
 			return General_Error.Invalid_Config

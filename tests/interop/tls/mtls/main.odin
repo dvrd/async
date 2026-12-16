@@ -107,6 +107,9 @@ serve :: proc(mode, dir, identity: string, auth: ^async.Client_Auth_Config, expe
 		endpoint  = {net.IP4_Loopback, 0},
 		tls       = async.Accept_TLS_Config{certificates = {server_store}, client_auth = auth},
 		protocols = {.HTTP1, .HTTP2},
+		// A test server: the pools prefault at startup, so a small explicit
+		// limit, not three quarters of the machine.
+		memory_limit = 64 * 1024 * 1024,
 	}
 	if mode == "server-h3" {
 		// The HTTP/3 listener takes tls.certificates and tls.client_auth.

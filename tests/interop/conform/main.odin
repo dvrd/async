@@ -167,7 +167,10 @@ resume :: proc(data: rawptr) -> async.Resume_Result {
 	if !site.begun {
 		site.begun = true
 		config := async.Server_Config {
-			endpoint = site.endpoint,
+			endpoint     = site.endpoint,
+			// A test server: the pools prefault at startup, so a small
+			// explicit limit, not three quarters of the machine.
+			memory_limit = 64 * 1024 * 1024,
 		}
 		handler: async.Handler = handle_ws
 		if site.mode == .H2 {

@@ -18,6 +18,13 @@ import "core:mem"
 // an allocation that does not fit one, a large block of its own from the
 // pool's backing, freed at reset.
 //
+// limit_bytes, when set, caps the bytes the arena holds in blocks: a block
+// that would pass it is refused with .Limit_Exceeded, as a scope's limit
+// is, so a request arena never holds more than its server's request_bytes.
+// Over a fixed pool (block_pool_init_fixed) a large block is one slot of the
+// pool's large pool, and an empty pool is .Exhausted: the arena calls no
+// allocator.
+//
 // Under the address sanitizer the bytes no allocation holds are poisoned, so
 // a use after reset or rewind fails there as a use after free does.
 //
@@ -33,6 +40,8 @@ Arena :: struct {
 	offset:  int,
 	// The last allocation, so a resize of it grows in place.
 	last:    rawptr,
+	// The most bytes held in blocks; zero is no cap.
+	limit_bytes: int,
 	// The arena's refusals and allocation failures.
 	stats:   Arena_Stats,
 }
@@ -61,10 +70,17 @@ Arena_Mark :: struct {
 }
 
 // scope may be zero: the arena is then unmanaged and counts on the pool's
-// gauge. Takes no block until the first allocation.
-arena_init :: proc(arena: ^Arena, pool: ^Block_Pool, scope: Scope = {}) -> Scope_Error {
+// gauge. limit_bytes caps the bytes it holds (zero: none; negative is
+// .Invalid_Config). Takes no block until the first allocation.
+arena_init :: proc(
+	arena: ^Arena,
+	pool: ^Block_Pool,
+	scope: Scope = {},
+	limit_bytes: int = 0,
+) -> Scope_Error {
 	if arena == nil || pool == nil do return .Invalid_Handle
-	arena^ = { pool = pool }
+	if limit_bytes < 0 do return .Invalid_Config
+	arena^ = { pool = pool, limit_bytes = limit_bytes }
 	if !managed(scope) do return .None
 	retained, error := retain_scope(scope)
 
@@ -96,6 +112,32 @@ arena_reset :: proc(arena: ^Arena) {
 // holds no memory. The next allocation takes a block from the pool again.
 arena_clear :: proc(arena: ^Arena) {
 	arena_release_after(arena, nil)
+}
+
+// Clears the arena and hands its first block back to the caller instead of
+// the pool, uncharged: the seed for its next use (arena_seed), which the
+// caller holds whole, addressable, as block_take hands one out. nil, and
+// the arena cleared, when its first block is a large one or it holds none.
+arena_unseed :: proc(arena: ^Arena) -> [^]u8 {
+	first := arena.first
+
+	if first == nil || first.large {
+		arena_clear(arena)
+		return nil
+	}
+
+	arena_release_after(arena, first)
+	bytes := first.bytes
+	assert(bytes == arena.pool.block_bytes)
+	arena.first, arena.current, arena.offset, arena.last = nil, nil, 0, nil
+	arena.stats.blocks -= 1
+	arena.stats.held_bytes -= u64(bytes)
+	// Back on the gauge, off the scope, as a block given to the pool is.
+	if managed(arena.scope) do gauge_add(arena.pool.gauge, i64(bytes))
+	arena_uncharge(arena, bytes)
+	storage := cast([^]u8)first
+	sanitizer.address_unpoison(storage[:bytes])
+	return storage
 }
 
 arena_mark :: proc(arena: ^Arena) -> Arena_Mark {
@@ -181,48 +223,102 @@ arena_take_block :: proc(arena: ^Arena, need: int) -> (^Arena_Block, Error) {
 		bytes = (need + pool.block_bytes - 1) / pool.block_bytes * pool.block_bytes
 	}
 
-	if managed(arena.scope) {
-		_, refused := extend(&arena.lease, arena.scope, u64(bytes), u64(bytes))
+	if refused := arena_charge(arena, bytes); refused != .None do return nil, refused
+	storage, error := arena_take_storage(arena, bytes, large)
 
-		if refused != .None {
-			arena_refused(arena, refused)
-			return nil, refused
-		}
+	if error != nil {
+		arena_uncharge(arena, bytes)
+		// An empty fixed pool is memory_limit's share reached: a refusal, as
+		// a scope's limit is, so the caller answers it as one.
+		if error == Allocator_Error.Exhausted do arena_refused(arena, .Limit_Exceeded)
+		return nil, error
 	}
 
-	storage: [^]u8
-	if large {
-		grant, error := mem.alloc_bytes_non_zeroed(bytes, BLOCK_ALIGNMENT, pool.backing)
+	return arena_block_begin(arena, storage, bytes, large), nil
+}
 
-		if error != nil || len(grant) != bytes || raw_data(grant) == nil {
-			if raw_data(grant) != nil do _ = mem.free_bytes(grant, pool.backing)
-			if error == nil do error = .Out_Of_Memory
-			arena_uncharge(arena, bytes)
-			return nil, error
-		}
-
-		storage = raw_data(grant)
-		if !managed(arena.scope) do gauge_add(pool.gauge, i64(bytes))
-		arena.stats.large_blocks += 1
-	} else {
-		grant, error := block_take(pool)
-
-		if error != nil {
-			arena_uncharge(arena, bytes)
-			return nil, error
-		}
-
-		storage = grant
-		// Charged to the scope now: off the gauge while the arena holds it.
-		if managed(arena.scope) do gauge_add(pool.gauge, -i64(bytes))
+// Charges a block of bytes before it is taken: refused past limit_bytes, or
+// by the scope, each counted as a refusal.
+arena_charge :: proc(arena: ^Arena, bytes: int) -> Scope_Error {
+	if arena.limit_bytes > 0 && bytes > arena.limit_bytes - int(arena.stats.held_bytes) {
+		arena_refused(arena, .Limit_Exceeded)
+		return .Limit_Exceeded
 	}
 
+	if !managed(arena.scope) do return .None
+	_, refused := extend(&arena.lease, arena.scope, u64(bytes), u64(bytes))
+
+	if refused != .None do arena_refused(arena, refused)
+	return refused
+}
+
+arena_block_begin :: proc(arena: ^Arena, storage: [^]u8, bytes: int, large: bool) -> ^Arena_Block {
 	block := cast(^Arena_Block)storage
 	block^ = { bytes = bytes, large = large }
 	arena_poison(block, ARENA_BLOCK_HEADER)
 	arena.stats.blocks += 1
 	arena.stats.held_bytes += u64(bytes)
-	return block, nil
+	return block
+}
+
+// Makes block, one the caller took from the arena's pool beforehand, the
+// first block of an arena that holds none, charged as a block it took itself
+// would be. A connection that takes it with its head buffers so never finds
+// the pool empty once a head is read (plan 148, 4.4: a fixed pool's empty
+// is backpressure before the head, not a 503 after). On a refusal (the cap,
+// the scope) the block is the caller's still.
+arena_seed :: proc(arena: ^Arena, block: [^]u8) -> Scope_Error {
+	assert(arena.first == nil)
+	assert(block != nil)
+	bytes := arena.pool.block_bytes
+
+	if refused := arena_charge(arena, bytes); refused != .None do return refused
+	// Charged to the scope now: off the gauge while the arena holds it.
+	if managed(arena.scope) do gauge_add(arena.pool.gauge, -i64(bytes))
+	first := arena_block_begin(arena, block, bytes, false)
+	arena.first, arena.current, arena.offset, arena.last = first, first, ARENA_BLOCK_HEADER, nil
+	return .None
+}
+
+// bytes for a block: one of the pool's, or a large block, from the pool's
+// large pool when it is fixed and from its backing otherwise. Counted on the
+// gauge as arena_take_block describes.
+arena_take_storage :: proc(arena: ^Arena, bytes: int, large: bool) -> ([^]u8, Error) {
+	pool := arena.pool
+
+	if !large || pool.fixed {
+		from := pool
+
+		if large {
+			if pool.large == nil || bytes > pool.large.block_bytes {
+				return nil, Allocator_Error.Exhausted
+			}
+
+			from = pool.large
+		}
+
+		storage, error := block_take(from)
+
+		if error != nil do return nil, error
+		// The slot past bytes is not the arena's: poisoned while it holds it.
+		sanitizer.address_poison(storage[bytes:from.block_bytes])
+		// Charged to the scope now: off the gauge while the arena holds it.
+		if managed(arena.scope) do gauge_add(pool.gauge, -i64(bytes))
+		if large do arena.stats.large_blocks += 1
+		return storage, nil
+	}
+
+	grant, error := mem.alloc_bytes_non_zeroed(bytes, BLOCK_ALIGNMENT, pool.backing)
+
+	if error != nil || len(grant) != bytes || raw_data(grant) == nil {
+		if raw_data(grant) != nil do _ = mem.free_bytes(grant, pool.backing)
+		if error == nil do error = .Out_Of_Memory
+		return nil, error
+	}
+
+	if !managed(arena.scope) do gauge_add(pool.gauge, i64(bytes))
+	arena.stats.large_blocks += 1
+	return raw_data(grant), nil
 }
 
 arena_uncharge :: proc(arena: ^Arena, bytes: int) {
@@ -260,7 +356,7 @@ arena_release_after :: proc(arena: ^Arena, keep: ^Arena_Block) {
 		next := block.next
 		bytes := block.bytes
 
-		if block.large {
+		if block.large && !pool.fixed {
 			// To the backing whole.
 			sanitizer.address_unpoison((cast([^]u8)block)[:bytes])
 			_ = mem.free_bytes((cast([^]u8)block)[:bytes], pool.backing)
@@ -273,7 +369,12 @@ arena_release_after :: proc(arena: ^Arena, keep: ^Arena_Block) {
 			// past the clear fails under the sanitizer.
 			sanitizer.address_unpoison((cast([^]u8)block)[:ARENA_BLOCK_HEADER])
 			arena_poison(block, ARENA_BLOCK_HEADER)
-			block_give(pool, cast([^]u8)block)
+			if block.large {
+				arena.stats.large_blocks -= 1
+				block_give(pool.large, cast([^]u8)block)
+			} else {
+				block_give(pool, cast([^]u8)block)
+			}
 		}
 
 		arena.stats.blocks -= 1

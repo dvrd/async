@@ -15,6 +15,10 @@ Allocator_Error :: enum {
 	Invalid_Argument,
 	Overflow,
 	Unsupported_Mode,
+	// A fixed pool (block_pool_init_fixed) has no free slot: the share of
+	// memory_limit planned for it is in use. A normal, counted event, never a
+	// failure of the process.
+	Exhausted,
 }
 
 // The package's error. The variant says who refused: the scope
@@ -755,6 +759,8 @@ allocator_error :: proc(error: Error) -> mem.Allocator_Error {
 			return nil
 		case .Invalid_Pointer:
 			return .Invalid_Pointer
+		case .Exhausted:
+			return .Out_Of_Memory
 		case .Unsupported_Mode:
 			return .Mode_Not_Implemented
 		case .Invalid_Argument, .Invalid_Config, .Invalid_Handle, .Overflow:
