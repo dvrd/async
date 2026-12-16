@@ -3520,6 +3520,9 @@ H2_Sched :: struct {
 	exchanges: [4]^Exchange_Body,
 	ended:     [4]bool,
 	reason:    [4]Error,
+	// The handler keeps its closed request (.Waiting), as the contract
+	// lets it.
+	linger:    [4]bool,
 }
 
 h2_sched_handler :: proc(server: ^H2_Server, request: ^H2_Request, user: rawptr) -> Resume_Result {
@@ -3529,10 +3532,13 @@ h2_sched_handler :: proc(server: ^H2_Server, request: ^H2_Request, user: rawptr)
 
 	// The handler API wants the connection's task, which this server has
 	// none of: the request is answered as h2_respond answers it.
-	st := h2_server_find(server, request.id._handle)
+	st := h2_server_request(server, request.id)
 	if request.closed {
 		f.reason[i] = h2_server_closed(st)
 		f.ended[i] = true
+		if f.linger[i] {
+			return .Waiting
+		}
 		if x := f.exchanges[i]; x != nil {
 			exchange_destroy(x)
 			free(x, heap)
@@ -3871,6 +3877,58 @@ h2_server_release_does_not_remember_a_closed_stream_again :: proc(t: ^testing.T)
 	d.reap_count = 0
 	h2_server_release(s, st)
 	testing.expect_value(t, d.reap_count, 0)
+}
+
+// A handler may keep a request the client reset (.Waiting). Its stream is
+// reaped meanwhile, and the engine gives its slot to the next stream; the
+// request is still found by its id, which names its slot in the server, and
+// it fails with .Peer_Reset, not .Not_Initialized. Looked up by the engine
+// slot, the next stream took its place (3300744c).
+@(test)
+h2_server_keeps_a_lingering_request_when_its_engine_slot_is_reused :: proc(t: ^testing.T) {
+	f: H2_Sched
+	f.answer[0] = -1
+	f.linger[0] = true
+	h2_sched_init(&f, 1)
+	defer h2_sched_destroy(&f)
+	s := f.s
+	d := &s._driver
+	a := h2_sched_stream(&f, 1)
+	assert(a != nil)
+	id := a.request.id
+	h2_sched_pass(&f)
+
+	heap := runtime.heap_allocator()
+	wire := make([dynamic]u8, heap)
+	defer delete(wire)
+	// RST_STREAM(1, CANCEL).
+	h2_pool_frame(&wire, 3, 0, 1, []u8{0, 0, 0, 8})
+	fed := http2.connection_feed(&d.engine, wire[:], 1 << 20)
+	assert(fed.error == nil && fed.consumed == len(wire))
+	for _ in 0 ..< 4 {
+		h2_sched_pass(&f)
+		_ = h2_driver_reap(d)
+	}
+	testing.expect(t, a.request.closed, "the reset closed the request")
+	testing.expect(t, f.ended[0], "its handler saw it closed")
+	testing.expect_value(t, d.reap_count, 0)
+
+	clear(&wire)
+	get := H2_ONE_GET
+	h2_pool_frame(&wire, 1, 5, 3, get[:])
+	fed = http2.connection_feed(&d.engine, wire[:], 1 << 20)
+	assert(fed.error == nil && fed.consumed == len(wire))
+	h2_sched_pass(&f)
+	b := h2_sched_stream(&f, 3)
+	testing.expect(t, b != nil, "the next request opened")
+	if b != nil {
+		testing.expect_value(t, b.handle.slot, a.handle.slot)
+	}
+
+	testing.expect(t, h2_server_request(s, id) == a, "the lingering request is found by its id")
+	testing.expect_value(t, h2_server_closed(a), Error(.Peer_Reset))
+	h2_sched_pass(&f)
+	testing.expect(t, h2_server_request(s, id) == a, "and after another pass")
 }
 
 // An extended CONNECT whose handler accepts the tunnel only after an output

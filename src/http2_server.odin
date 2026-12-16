@@ -384,6 +384,11 @@ H2_Server :: struct {
 // stream.
 H2_Stream_Id :: struct {
 	_handle: http2.Stream_Handle,
+	// The request's slot in the server (H2_Server._requests), which it keeps
+	// until it is released: the engine may reap a closed request's stream
+	// and give its slot to a later stream while the handler still holds the
+	// request, so the request is not looked up by its engine slot.
+	_slot:   int,
 }
 
 // One request as the handler sees it. Strings and headers belong to the
@@ -3794,12 +3799,27 @@ h2_server_stream :: proc(s: ^H2_Server, id: H2_Stream_Id) -> (^H2_Server_Stream,
 		return nil, .Wrong_Task
 	}
 
-	if st := h2_server_find(s, id._handle); st != nil {
+	if st := h2_server_request(s, id); st != nil {
 		return st, {}
 	}
 
 	// A stale id: the request was released (its handler returned .Done).
 	return nil, .Not_Initialized
+}
+
+// The request id names, by its slot in the server, or nil once it was
+// released: the slot's request must carry the id's stream handle, so a slot
+// given to a later request finds nothing.
+h2_server_request :: proc(s: ^H2_Server, id: H2_Stream_Id) -> ^H2_Server_Stream {
+	if id._handle.stream_id == 0 || id._slot < 0 || id._slot >= len(s._requests) {
+		return nil
+	}
+
+	if st := s._requests[id._slot]; st != nil && st.handle == id._handle {
+		return st
+	}
+
+	return nil
 }
 
 // Why a closed request closed: its reason when a reset closed it, .Handle_Closed
@@ -4065,7 +4085,7 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 
 	st.server = s
 	st.handle = event.stream
-	st.request.id = { event.stream }
+	st.request.id = { _handle = event.stream, _slot = slot }
 	st.request.content_length = -1
 	if length, present := summary.content_length.?; present && length <= u64(max(i64)) {
 		st.request.content_length = i64(length)
@@ -5900,8 +5920,15 @@ h2_server_ready_check :: proc(s: ^H2_Server) {
 		assert(st != nil, "every slot below _slot_from is in use")
 	}
 
-	for st in h2_server_slots(s) {
-		if st != nil && st.handle.stream_id != 0 {
+	for st, slot in h2_server_slots(s) {
+		if st == nil {
+			continue
+		}
+
+		assert(st.request.id._slot == slot || st.request.id == {}, "a request's id names its slot")
+		// A remembered stream may be reaped while its handler holds the
+		// request, and its engine slot given to another stream.
+		if st.handle.stream_id != 0 && !st.remembered {
 			assert(h2_server_find(s, st.handle) == st, "a request is found by its stream")
 		}
 	}
