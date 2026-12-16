@@ -4400,6 +4400,8 @@ internal	server_record_pools_init	proc	proc(s: ^Server, plan: Budget_Memory_Plan
 internal	server_record_pools_unwind	proc	proc(s: ^Server)
 internal	server_record_wait_admit	proc	proc(user: rawptr) -> bool
 internal	server_record_wait_begun	proc	proc(user: rawptr, begins: bool)
+internal	server_record_wait_shed	proc	proc(waiter: ^budget.Block_Waiter)
+internal	server_record_wait_shed_skip	proc	proc(waiter: ^budget.Block_Waiter) -> bool
 internal	server_records_tend	proc	proc(s: ^Server)
 internal	server_release	proc	proc(s: ^Server)
 internal	server_request_bytes	proc	proc(request_bytes: int) -> int

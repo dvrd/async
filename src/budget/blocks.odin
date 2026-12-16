@@ -568,6 +568,50 @@ block_pool_ticket :: proc(pool: ^Block_Pool, class: u8 = 0) -> u64 {
 	return u64(class) * BLOCK_CLASS_TICKETS + sync.atomic_add(counter, 1) + 1
 }
 
+// Finds the newest queued waiter of class across the pool and its
+// overflow's shards (the greatest ticket), passing over those skip says
+// to, and calls act with it under its pool's wait_mu, as a wake runs: act
+// must only schedule its taker (cancel it, say), never take or give. False
+// when there is none.
+block_pool_newest :: proc(
+	pool: ^Block_Pool,
+	class: u8,
+	skip: proc(waiter: ^Block_Waiter) -> bool,
+	act: proc(waiter: ^Block_Waiter),
+) -> bool {
+	pools := pool.overflow.pools if pool.overflow != nil else ([^]Block_Pool)(pool)[:1]
+
+	for _ in 0 ..< 2 {
+		newest: ^Block_Pool
+		ticket: u64
+
+		for &other in pools {
+			sync.mutex_lock(&other.wait_mu)
+			for w := other.waiter; w != nil; w = w.next {
+				if block_ticket_class(w.ticket) != class do continue
+				if w.ticket <= ticket || skip(w) do continue
+				newest, ticket = &other, w.ticket
+			}
+
+			sync.mutex_unlock(&other.wait_mu)
+		}
+
+		if newest == nil do return false
+		sync.mutex_lock(&newest.wait_mu)
+		defer sync.mutex_unlock(&newest.wait_mu)
+
+		// Still queued, and still the one: else look again, once.
+		for w := newest.waiter; w != nil; w = w.next {
+			if w.ticket == ticket && !skip(w) {
+				act(w)
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 // The classes of waiters (Block_Waiter.class), and the tickets each spans:
 // a class's tickets all sort after an earlier class's, so the one order of
 // tickets puts every waiter of class 0 ahead of class 1, FIFO within each.

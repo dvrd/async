@@ -192,10 +192,12 @@ Server_Config :: struct {
 	// of the units the record pool holds. Waiters queue in two classes
 	// (plan 148, 4.4): established connections, which completed a request or
 	// are in the middle of one, ahead of new ones, FIFO within each. Past
-	// this many, a new connection that would begin to wait is closed instead
-	// (it holds no unit, so closing it frees nothing and costs nothing),
-	// counted as Server_Memory.record_wait_sheds; established ones still
-	// queue. Zero is SERVER_RECORD_WAIT_SHED; negative is .Invalid_Config.
+	// this many, the newest waiter of the lowest class is closed (it holds no
+	// unit, so that costs nothing), counted as Server_Memory.record_wait_sheds:
+	// a new connection arriving is refused, and an established one arriving
+	// queues and closes the newest queued new connection; an established
+	// waiter is shed only when no new one is left. Zero is
+	// SERVER_RECORD_WAIT_SHED; negative is .Invalid_Config.
 	record_wait_shed:    int,
 	// Bytes the server may hold (plan 148). server_begin carves the pools of
 	// its plan from it (server_memory_plan), reserving and prefaulting them
@@ -2520,24 +2522,49 @@ server_record_wait_begun :: proc(user: rawptr, begins: bool) {
 	_ = signal_wake(conn.signal)
 }
 
-// Whether a connection may begin to wait for a unit of TLS records: not a
-// new connection when record_wait_shed times the pool's units queue
-// already; it is shed (closed, as a refused take closes it) and counted. An
-// established connection (one that completed a request, or is in the
-// middle of one) always queues, ahead of the new ones. On the connection's
-// task.
+// Whether a connection may begin to wait for a unit of TLS records. Past
+// record_wait_shed times the pool's units of queued waiters, the newest
+// waiter of the lowest class present is shed: a new connection arriving is
+// itself the newest new one, and is refused; an established one arriving
+// closes the newest queued new connection instead and queues, so new
+// demand cannot crowd out established connections. Only with no new
+// waiter left is an established one shed. Each shed is closed (it holds no
+// unit, so that is cheap) and counted. On the connection's task.
 server_record_wait_admit :: proc(user: rawptr) -> bool {
 	conn := cast(^Server_Connection)user
 	s := conn.server
-	units := s._records.records.count / TLS_UNIT_RECORDS
-	queued := sync.atomic_load(&s._records.records.overflow.waiting)
+	records := &s._records.records
+	units := records.count / TLS_UNIT_RECORDS
+	queued := sync.atomic_load(&records.overflow.waiting)
 
-	if queued < s._config.record_wait_shed * max(units, 1) || conn._records.established {
+	if queued < s._config.record_wait_shed * max(units, 1) {
 		return true
 	}
 
 	sync.atomic_add(&s._record_wait_sheds, 1)
-	return false
+
+	if !conn._records.established {
+		return false
+	}
+
+	// The newest new connection in the queue makes room.
+	shard := &records.pools[max(conn._records.worker, 1) - 1]
+
+	return budget.block_pool_newest(shard, 1, server_record_wait_shed_skip, server_record_wait_shed)
+}
+
+// A waiter already cut, or with no task to cut: not shed again.
+server_record_wait_shed_skip :: proc(waiter: ^budget.Block_Waiter) -> bool {
+	source := cast(^TLS_Record_Source)waiter.user
+
+	return source.task == nil || cancelled(source.task)
+}
+
+// Sheds a queued waiter: its connection is cut. Under its pool's wait_mu,
+// as a wake: it only schedules the cut.
+server_record_wait_shed :: proc(waiter: ^budget.Block_Waiter) {
+	source := cast(^TLS_Record_Source)waiter.user
+	_ = cancel(source.runtime, source.task)
 }
 
 // While connections wait for a unit of TLS records (plan 148, 4.4), frees

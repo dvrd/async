@@ -1064,3 +1064,56 @@ server_records_tend_scans_once_per_period :: proc(t: ^testing.T) {
 	server_record_wait_begun(&conn, true)
 	testing.expect_value(t, s._record_waits, 1)
 }
+
+// Past record_wait_shed times the units of queued waiters, the newest
+// waiter of the lowest class is shed: a new connection arriving is refused,
+// and an established one arriving queues and cuts the newest queued new
+// connection instead (not the older), so new demand cannot crowd out
+// established connections.
+@(test)
+server_record_wait_admit_sheds_the_newest_new_waiter :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 4, io_capacity = 4}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	s := new(Server)
+	defer free(s)
+	s._runtime = &r
+	s._config.record_wait_shed = 2
+	gauge: Load_Gauge
+	region := tls_records_test_pool(t, &s._records, &gauge, TLS_UNIT_RECORDS, 1)
+	defer pool_region_free(region)
+	defer tls_record_pool_destroy(&s._records)
+	saved := rt._worker_number
+	rt._worker_number = 1
+	defer rt._worker_number = saved
+	shard := &s._records.records.pools[0]
+	blocks: [TLS_UNIT_RECORDS][^]u8
+	for &block in blocks {
+		taken, error := budget.block_take(shard)
+		testing.expect_value(t, error, nil)
+		block = taken
+	}
+	defer for block in blocks do budget.block_give(shard, block)
+
+	// Two new connections queue: the line.
+	tasks: [2]Task
+	sources: [2]TLS_Record_Source
+	for &source, i in sources {
+		tasks[i] = {resume = proc(data: rawptr) -> Resume_Result { return .Waiting }}
+		testing.expect(t, spawn(&r, &tasks[i]) == nil)
+		source = {runtime = &r, task = &tasks[i], worker = 1}
+		source.waiter = {wake = proc(user: rawptr) -> bool { return true }, user = &source, class = 1}
+		testing.expect(t, budget.block_pool_wait(shard, &source.waiter, TLS_UNIT_RECORDS, ordered = true), "queued")
+	}
+	defer for &source in sources do budget.block_pool_wait_end(shard, &source.waiter)
+
+	newcomer, regular: Server_Connection
+	newcomer.server, regular.server = s, s
+	regular._records.established, regular._records.worker = true, 1
+	testing.expect(t, !server_record_wait_admit(&newcomer), "a new connection queued past the line")
+	testing.expect(t, !cancelled(&tasks[0]) && !cancelled(&tasks[1]), "a queued waiter cut for a newcomer")
+	testing.expect(t, server_record_wait_admit(&regular), "an established connection shed while new ones queue")
+	testing.expect(t, cancelled(&tasks[1]), "the newest new waiter kept its place")
+	testing.expect(t, !cancelled(&tasks[0]), "the older new waiter cut")
+	testing.expect_value(t, s._record_wait_sheds, 2)
+}
