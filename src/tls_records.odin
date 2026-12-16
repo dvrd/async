@@ -117,6 +117,9 @@ TLS_Record_Source :: struct {
 	// unit, begins saying whether the wait began then: the server looks for
 	// a unit to free (server_records_tend).
 	wait_begun:      proc(user: rawptr, begins: bool),
+	// Asked before a wait for a unit begins: false sheds the connection
+	// instead (the wait is .Refused). wait_begun_user is its user too.
+	wait_admit:      proc(user: rawptr) -> bool,
 	wait_begun_user: rawptr,
 	// The unit goes back at tls_record_source_settle, not as its last record
 	// comes home: the server's connections settle as each resume ends, so a
@@ -249,6 +252,10 @@ tls_record_wait :: proc(user: rawptr, size, count: int) -> TLS_Record_Wait {
 	}
 
 	begins := source.wait_since == 0
+
+	if begins && source.wait_admit != nil && !source.wait_admit(source.wait_begun_user) {
+		return .Refused
+	}
 
 	source.wait_pool = pool
 	source.waiter.wake, source.waiter.user = tls_record_source_wake, source

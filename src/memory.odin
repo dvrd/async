@@ -164,8 +164,9 @@ Server_Memory :: struct {
 	pools:             [SERVER_POOLS]budget.Pool_View,
 	// TLS record units (plan 148, 4.4): the waits for one begun, the
 	// connections cut to free one for the waiters (parked on their peer
-	// below record_min_rate), and those cut at record_wait_timeout.
-	record_waits, record_evictions, record_wait_cuts: int,
+	// below record_min_rate), those cut at record_wait_timeout, and those
+	// shed past record_wait_shed instead of queueing.
+	record_waits, record_evictions, record_wait_cuts, record_wait_sheds: int,
 }
 
 // The needs of a server with resolved settings and workers workers.
@@ -544,6 +545,7 @@ server_memory :: proc(s: ^Server) -> Server_Memory {
 		record_waits      = sync.atomic_load(&s._record_waits),
 		record_evictions  = sync.atomic_load(&s._record_evictions),
 		record_wait_cuts  = sync.atomic_load(&s._record_wait_cuts),
+		record_wait_sheds = sync.atomic_load(&s._record_wait_sheds),
 	}
 
 	sharded := [SERVER_POOLS]^budget.Sharded_Pool {

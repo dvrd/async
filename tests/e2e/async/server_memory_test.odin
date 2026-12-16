@@ -365,6 +365,8 @@ server_tls_record_units_cannot_deadlock_on_partial_frames :: proc(t: ^testing.T)
 		protocols       = {.HTTP1, .HTTP2},
 		memory_limit    = async.server_memory_required(shape),
 		max_connections = 64,
+		// Every client may queue: the test is about waits, not shedding.
+		record_wait_shed = 64,
 		http1           = {head_timeout = 120 * time.Second, idle_timeout = 120 * time.Second},
 		http2           = {idle_timeout = 120 * time.Second, settings_timeout = 120 * time.Second},
 	}

@@ -106,6 +106,10 @@ SERVER_RECORD_TEND :: 50 * time.Millisecond
 // Server_Config.record_wait_timeout's default.
 SERVER_DEFAULT_RECORD_WAIT_TIMEOUT :: 10 * time.Second
 
+// Server_Config.record_wait_shed's default: twice as many queued waiters as
+// the record pool holds units.
+SERVER_RECORD_WAIT_SHED :: 2
+
 // Settings of a Server. Zero values select the defaults named.
 Server_Config :: struct {
 	// The TCP endpoint to listen on; port 0 picks one (server_port). Its
@@ -184,6 +188,15 @@ Server_Config :: struct {
 	// transfer keeps its unit and a peer that dribbles loses it. Zero is
 	// SERVER_DEFAULT_RECORD_MIN_RATE; negative is .Invalid_Config.
 	record_min_rate:     int,
+	// How many connections may queue for a unit of TLS records, as a multiple
+	// of the units the record pool holds: past it a connection that would
+	// begin to wait is closed instead (it holds no unit, so closing it frees
+	// nothing and costs nothing), counted as Server_Memory.record_wait_sheds.
+	// A connection in the middle of an exchange keeps its unit across its
+	// steps (plan 148, 4.4), so established exchanges win over new demand
+	// rather than queue behind it. Zero is SERVER_RECORD_WAIT_SHED; negative
+	// is .Invalid_Config.
+	record_wait_shed:    int,
 	// Bytes the server may hold (plan 148). server_begin carves the pools of
 	// its plan from it (server_memory_plan), reserving and prefaulting them
 	// at once: a machine without the memory refuses the server at startup.
@@ -405,6 +418,7 @@ Server :: struct {
 	_record_waits:     int,
 	_record_evictions: int,
 	_record_wait_cuts: int,
+	_record_wait_sheds: int,
 	// The tick of the last tend that scanned (server_records_tend): one scan
 	// per SERVER_RECORD_TEND at most. Accept task only.
 	_tend_last:       time.Tick,
@@ -2044,6 +2058,14 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 		return result, false
 	}
 
+	if result.record_wait_shed == 0 {
+		result.record_wait_shed = SERVER_RECORD_WAIT_SHED
+	}
+
+	if result.record_wait_shed < 0 {
+		return result, false
+	}
+
 	if result.http1.max_connection_duration == 0 {
 		result.http1.max_connection_duration = result.max_connection_duration
 	}
@@ -2485,6 +2507,24 @@ server_record_wait_begun :: proc(user: rawptr, begins: bool) {
 	if !begins do return
 	sync.atomic_add(&s._record_waits, 1)
 	_ = signal_wake(conn.signal)
+}
+
+// Whether a connection may begin to wait for a unit of TLS records: not when
+// record_wait_shed times the pool's units queue already; the newcomer is
+// shed (closed, as a refused take closes it) and counted. On the
+// connection's task.
+server_record_wait_admit :: proc(user: rawptr) -> bool {
+	conn := cast(^Server_Connection)user
+	s := conn.server
+	units := s._records.records.count / TLS_UNIT_RECORDS
+	queued := sync.atomic_load(&s._records.records.overflow.waiting)
+
+	if queued < s._config.record_wait_shed * max(units, 1) {
+		return true
+	}
+
+	sync.atomic_add(&s._record_wait_sheds, 1)
+	return false
 }
 
 // While connections wait for a unit of TLS records (plan 148, 4.4), frees
@@ -2983,7 +3023,12 @@ server_connection_unparked :: proc(conn: ^Server_Connection) {
 // with it from now; holding none, its unit's park time and progress start
 // over.
 server_connection_parked :: proc(conn: ^Server_Connection, result: Resume_Result) {
-	tls_record_source_settle(&conn._records)
+	// In the middle of an exchange the unit stays, so each step of a
+	// transfer does not wait behind new demand again; it goes back once the
+	// exchange ended, or with the connection.
+	if !server_connection_in_exchange(conn) {
+		tls_record_source_settle(&conn._records)
+	}
 
 	moved := server_connection_moved(conn)
 
@@ -2998,6 +3043,20 @@ server_connection_parked :: proc(conn: ^Server_Connection, result: Resume_Result
 	if result == .Waiting && server_connection_on_peer(conn) {
 		sync.atomic_store(&conn.unit_parked_at, i64(rt.clock_tick()._nsec))
 	}
+}
+
+// Whether the connection is in the middle of an exchange: over HTTP/1.1 a
+// request read and not yet answered whole, or a response partly written;
+// over HTTP/2 a request open.
+server_connection_in_exchange :: proc(conn: ^Server_Connection) -> bool {
+	#partial switch conn.phase {
+	case .Serve_H1:
+		return conn.active || conn.h1._out_at < conn.h1._out_used
+	case .Serve_H2:
+		return conn.h2 != nil && conn.h2._high > 0
+	}
+
+	return false
 }
 
 // The record octets the connection's TLS stream moved so far.
@@ -3079,6 +3138,7 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 						server_connection_tls_control(conn),
 					)
 					conn._records.wait_begun = server_record_wait_begun
+					conn._records.wait_admit = server_record_wait_admit
 					conn._records.wait_begun_user = conn
 					conn._records.settles = true
 				}

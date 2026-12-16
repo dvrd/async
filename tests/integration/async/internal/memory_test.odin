@@ -954,6 +954,8 @@ pool_tls_partial_record_holders_cannot_keep_others_out :: proc(t: ^testing.T) {
 		memory_limit        = server_memory_required(shape),
 		max_connections     = 64,
 		record_wait_timeout = 5 * time.Minute,
+		// Every client may queue: the test is about the evictions.
+		record_wait_shed    = 64,
 		http1               = {head_timeout = time.Minute, idle_timeout = time.Minute},
 	}
 	if !pool_server_start(t, &r, run) {
@@ -1222,6 +1224,7 @@ pool_tls_record_eviction_spares_a_slow_transfer_above_the_floor :: proc(t: ^test
 		memory_limit        = server_memory_required(shape),
 		max_connections     = 64,
 		record_wait_timeout = 5 * time.Minute,
+		record_wait_shed    = 64,
 		http1               = {head_timeout = time.Minute, idle_timeout = time.Minute, body_timeout = time.Minute, min_transfer_rate = 1},
 	}
 	if !pool_server_start(t, &r, run) {
@@ -1267,6 +1270,90 @@ pool_tls_record_eviction_spares_a_slow_transfer_above_the_floor :: proc(t: ^test
 	server_shutdown(&run.s, deadline_after(&r, time.Second))
 	for i in 0 ..< len(attackers) {
 		testing.expect(t, sync.sema_wait_with_timeout(&attackers[i].done, 60 * time.Second), "a client ended")
+		thread.join(attack_threads[i])
+		thread.destroy(attack_threads[i])
+	}
+}
+
+// Plan 148, 4.4: new demand cannot stall exchanges under way. With an
+// honest upload in progress, a record every 20 ms that the handler reads as
+// it comes, many connections each send a record's header and nothing more:
+// each pins a unit until it is cut, and far more of them than units queue.
+// An exchange keeps its unit across its steps, so the upload never waits
+// for a unit between two records; connections past record_wait_shed times
+// the units are shed instead of queueing.
+@(test)
+pool_tls_exchanges_under_way_outlast_new_demand :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 180 * time.Second)
+	credentials: Pool_Credentials
+	if !pool_credentials_load(t, &credentials) {
+		return
+	}
+	defer pool_credentials_destroy(t, &credentials)
+	r: Runtime
+	if !testing.expect(t, init(&r, {workers = 2, task_capacity = 256, io_capacity = 512}) == nil) {
+		return
+	}
+	testing.expect(t, start(&r) == nil)
+	shape := Server_Memory_Shape {
+		workers        = 2,
+		request_bytes  = SERVER_DEFAULT_REQUEST_BYTES,
+		h3_block_bytes = h3_request_block_bytes({}),
+		protocols      = {.HTTP1},
+		tls            = true,
+		ws_session     = ws_session_slot_bytes({}) or_else 0,
+		connections    = 96,
+	}
+	run := new(Pool_Server)
+	defer free(run)
+	run.body = transmute([]u8)string("hello")
+	run.read_body = true
+	run.config = {
+		tls                 = Accept_TLS_Config {
+			certificates      = {credentials.store},
+			record_timeout    = 5 * time.Minute,
+			handshake_timeout = time.Minute,
+		},
+		protocols           = {.HTTP1},
+		memory_limit        = server_memory_required(shape),
+		max_connections     = 96,
+		record_wait_timeout = 5 * time.Minute,
+		http1               = {head_timeout = time.Minute, idle_timeout = time.Minute},
+	}
+	if !pool_server_start(t, &r, run) {
+		return
+	}
+	defer pool_server_stop(t, &r, run)
+	units := server_memory(&run.s).pools[SERVER_POOL_TLS_RECORD].count / TLS_UNIT_RECORDS
+
+	upload := new(Pool_Uploader)
+	defer free(upload)
+	upload^ = {port = run.port, roots = &credentials.roots, chunk = 16384, gap = 20 * time.Millisecond, body = 64 * 4096, piece = 4096}
+	upload_thread := thread.create_and_start_with_data(upload, pool_uploader_run)
+	time.sleep(200 * time.Millisecond)
+
+	ATTACKERS :: 80
+	testing.expectf(t, ATTACKERS > 3 * units, "%d units for %d attackers", units, ATTACKERS)
+	attackers := make([]Pool_Attack_Client, ATTACKERS)
+	defer delete(attackers)
+	attack_threads := make([]^thread.Thread, ATTACKERS)
+	defer delete(attack_threads)
+	for i in 0 ..< ATTACKERS {
+		attackers[i] = {port = run.port, roots = &credentials.roots, attacker = true}
+		attack_threads[i] = thread.create_and_start_with_data(&attackers[i], pool_attack_client_run)
+	}
+
+	STALL :: 500 * time.Millisecond
+	testing.expect(t, sync.sema_wait_with_timeout(&upload.done, 60 * time.Second), "the upload ended")
+	thread.join(upload_thread)
+	thread.destroy(upload_thread)
+	testing.expect(t, upload.served, "the upload was not answered")
+	testing.expectf(t, run.read_longest < STALL, "the upload stalled %v between two records", run.read_longest)
+	memory := server_memory(&run.s)
+	testing.expect(t, memory.record_wait_sheds > 0, "no newcomer was shed")
+	server_shutdown(&run.s, deadline_after(&r, time.Second))
+	for i in 0 ..< ATTACKERS {
+		testing.expect(t, sync.sema_wait_with_timeout(&attackers[i].done, 60 * time.Second), "an attacker ended")
 		thread.join(attack_threads[i])
 		thread.destroy(attack_threads[i])
 	}
