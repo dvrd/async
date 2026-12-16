@@ -419,7 +419,8 @@ empty_shards :: proc(e: ^Empty_Shards) {
 // One woken that finds too few keeps its ticket, so its place, however
 // often; one that ended its wait queues behind the others. A wake whose
 // taker is gone passes the block to the next. A wait that finds the blocks
-// there already does not queue.
+// there takes them only in its turn (block_pool_turn): behind other waiters
+// it queues, and the first of them is woken for the blocks.
 @(test)
 a_fixed_pools_waiters_are_woken_in_ticket_order :: proc(t: ^testing.T) {
 	shared := fixed_region(2, 64)
@@ -458,11 +459,19 @@ a_fixed_pools_waiters_are_woken_in_ticket_order :: proc(t: ^testing.T) {
 	block_give(pool, block)
 	testing.expect_value(t, log.count, 2)
 	testing.expect_value(t, log.order[1], 1)
-	// The block is in the overflow again (keep 0): a wait finds it, queues not.
-	testing.expect(t, !block_pool_wait(pool, &waiters[3].waiter, 1), "blocks there")
-	testing.expect(t, !waiters[3].waiter.queued, "not queued")
-	// Given from another thread: waiter 3, then 2 by ticket.
+	// The block is in the overflow again (keep 0), but waiters 3 and 2 came
+	// before waiter 4: its wait finds the block and queues behind them, and
+	// the first of them, 3, is woken for it.
+	testing.expect(t, block_pool_wait(pool, &waiters[3].waiter, 1), "queued behind")
+	testing.expect(t, waiters[3].waiter.queued, "queued")
+	testing.expect_value(t, log.count, 3)
+	testing.expect_value(t, log.order[2], 3)
+	// Waiter 3 takes it and ends its wait.
 	taken, _ := block_take(pool)
+	block_pool_wait_end(pool, &waiters[2].waiter)
+	// Given from another thread: waiter 2 by ticket, whose taker is gone, so
+	// the block passes to waiter 4.
+	waiters[1].gone = true
 	Elsewhere :: struct {
 		pool:  ^Block_Pool,
 		block: [^]u8,
@@ -473,19 +482,16 @@ a_fixed_pools_waiters_are_woken_in_ticket_order :: proc(t: ^testing.T) {
 	})
 	thread.join(giver)
 	thread.destroy(giver)
-	testing.expect_value(t, log.count, 3)
-	testing.expect_value(t, log.order[2], 3)
-	// Waiter 2's taker is gone: the block passes to waiter 4. Waiter 1,
-	// whose wait ended and began again, queues behind.
-	waiters[1].gone = true
-	held, _ := block_take(pool)
-	block_pool_wait_end(pool, &waiters[0].waiter)
-	testing.expect(t, block_pool_wait(pool, &waiters[3].waiter, 1), "queued")
-	testing.expect(t, block_pool_wait(pool, &waiters[0].waiter, 1), "queued")
-	block_overflow_give(&e.overflow, second)
 	testing.expect_value(t, log.count, 5)
 	testing.expect_value(t, log.order[3], 2)
 	testing.expect_value(t, log.order[4], 4)
+	// Waiter 4 holds its wake. Waiter 1, whose wait ended and began again,
+	// finds a block at hand but not its turn: waiter 4 was woken first.
+	held, _ := block_take(pool)
+	block_pool_wait_end(pool, &waiters[0].waiter)
+	block_overflow_give(&e.overflow, second)
+	testing.expect(t, block_pool_wait(pool, &waiters[0].waiter, 1), "queued")
+	testing.expect_value(t, log.count, 5)
 	testing.expect_value(t, pool.waiting, 1)
 	// Waiter 4 ends its wait without taking: its wake passes on to waiter 1.
 	block_pool_wait_end(pool, &waiters[3].waiter)
@@ -497,6 +503,39 @@ a_fixed_pools_waiters_are_woken_in_ticket_order :: proc(t: ^testing.T) {
 	block_give(pool, held)
 	for &w in waiters do block_pool_wait_end(pool, &w.waiter)
 	for &p in e.pools do block_pool_destroy(&p)
+}
+
+// Blocks that come back go to the longest waiter: while a waiter holds a
+// ticket (queued, or woken and not yet ended), a taker without one, such as
+// the giver of those blocks taking again, does not have the turn; the woken
+// waiter does, and once it ended its wait, anyone does again.
+@(test)
+a_fixed_pools_taker_without_a_ticket_comes_after_the_waiters :: proc(t: ^testing.T) {
+	region := fixed_region(6, 64)
+	defer fixed_region_free(region)
+	pool: Block_Pool
+	testing.expect_value(t, block_pool_init_fixed(&pool, region, 64, 6, nil), Allocator_Error.None)
+	log: Wake_Log
+	waiter, giver: Logged_Waiter
+	logged_waiter(&waiter, &log, 1)
+	logged_waiter(&giver, &log, 2)
+	testing.expect(t, block_pool_turn(&pool, &giver.waiter), "no waiter: anyone's turn")
+	blocks: [6][^]u8
+	for &block in blocks {
+		taken, error := block_take(&pool)
+		testing.expect_value(t, error, nil)
+		block = taken
+	}
+	testing.expect(t, block_pool_wait(&pool, &waiter.waiter, 6), "queued for six")
+	testing.expect(t, !block_pool_turn(&pool, &giver.waiter), "a taker without a ticket barged")
+	for block in blocks do block_give(&pool, block)
+	testing.expect(t, log.count >= 1 && log.order[0] == 1, "the waiter woken")
+	testing.expect(t, block_pool_has(&pool, 6), "six at hand")
+	testing.expect(t, !block_pool_turn(&pool, &giver.waiter), "the giver took the waiter's blocks")
+	testing.expect(t, block_pool_turn(&pool, &waiter.waiter), "the woken waiter's turn")
+	block_pool_wait_end(&pool, &waiter.waiter)
+	testing.expect(t, block_pool_turn(&pool, &giver.waiter), "no waiter left: anyone's turn")
+	block_pool_destroy(&pool)
 }
 
 // Across shards the least ticket goes first, whatever its shard: blocks

@@ -311,3 +311,47 @@ tls_record_wait_waits_only_for_an_empty_pool :: proc(t: ^testing.T) {
 	tls_record_source_end(&holder)
 	tls_record_source_end(&waiter)
 }
+
+// A unit that comes back goes to the connection that waited for it: one
+// that never waited (here a newcomer, as the giver taking again would be)
+// finds a unit at hand but not its turn, and is refused until the waiter
+// took it and ended its wait.
+@(test)
+tls_record_unit_goes_to_the_waiter_before_a_newcomer :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	gauge: Load_Gauge
+	pool: TLS_Record_Pool
+	region := tls_records_test_pool(t, &pool, &gauge, TLS_UNIT_RECORDS, 1)
+	defer pool_region_free(region)
+	defer tls_record_pool_destroy(&pool)
+	saved := rt._worker_number
+	rt._worker_number = 1
+	defer rt._worker_number = saved
+	holder, waiter, newcomer: TLS_Record_Source
+	held := tls_record_source_init(&holder, &pool, context.allocator)
+	waits := tls_record_source_init(&waiter, &pool, context.allocator)
+	late := tls_record_source_init(&newcomer, &pool, context.allocator)
+	// The waiter's task is none the runtime runs: its wake finds no one, as
+	// a woken task's that has yet to run takes nothing meanwhile.
+	task: Task
+	waiter.runtime, waiter.task = &r, &task
+	first := held.take(held.user, TLS_RECORD_BYTES)
+	testing.expect(t, first != nil, "the only unit")
+	testing.expect(t, waits.take(waits.user, TLS_RECORD_BYTES) == nil, "none left")
+	testing.expect_value(t, waits.wait(waits.user, TLS_RECORD_BYTES, 1), TLS_Record_Wait.Waiting)
+	held.give(held.user, first, TLS_RECORD_BYTES)
+	testing.expect(t, late.take(late.user, TLS_RECORD_BYTES) == nil, "the newcomer barged")
+	testing.expect(t, newcomer.exhausted, "the newcomer may wait")
+	mine := waits.take(waits.user, TLS_RECORD_BYTES)
+	testing.expect(t, mine != nil, "the waiter took its unit")
+	testing.expect(t, waiter.wait_pool == nil, "the wait ended with the take")
+	waits.give(waits.user, mine, TLS_RECORD_BYTES)
+	again := late.take(late.user, TLS_RECORD_BYTES)
+	testing.expect(t, again != nil, "the newcomer's turn once no one waits")
+	late.give(late.user, again, TLS_RECORD_BYTES)
+	tls_record_source_end(&holder)
+	tls_record_source_end(&waiter)
+	tls_record_source_end(&newcomer)
+}

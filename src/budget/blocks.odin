@@ -82,6 +82,10 @@ Block_Pool :: struct {
 	waiter:       ^Block_Waiter,
 	waiting:      int,
 	first_ticket: u64,
+	// The waiters that hold a ticket, queued or woken and not yet ended
+	// (block_pool_wait_end): while any does, a taker without one comes after
+	// them (block_pool_turn). Atomic, changed under wait_mu.
+	claims:       int,
 	// Fixed mode without an overflow: the waiters' tickets.
 	tickets:      u64,
 	// Test builds only: the blocks out, so a block given back twice, or
@@ -419,7 +423,11 @@ block_pool_wait :: proc(pool: ^Block_Pool, waiter: ^Block_Waiter, need: int) -> 
 	assert(waiter.wake != nil)
 	sync.mutex_lock(&pool.wait_mu)
 	if !waiter.queued {
-		if waiter.ticket == 0 do waiter.ticket = block_pool_ticket(pool)
+		if waiter.ticket == 0 {
+			waiter.ticket = block_pool_ticket(pool)
+			sync.atomic_add(&pool.claims, 1)
+		}
+
 		at := &pool.waiter
 
 		for at^ != nil && at^.ticket < waiter.ticket {
@@ -437,14 +445,43 @@ block_pool_wait :: proc(pool: ^Block_Pool, waiter: ^Block_Waiter, need: int) -> 
 	// waiting is visible before this look: a give that follows it wakes us.
 	// Blocks given back or put into the overflow between the taker's look
 	// and the queueing are gathered now: if need of them are here, the
-	// taker takes them; if fewer, it stays queued, so a wait for several
-	// blocks is never answered by fewer (the next give wakes it again).
+	// taker takes them when its turn has come (block_pool_turn); if fewer,
+	// it stays queued, so a wait for several blocks is never answered by
+	// fewer (the next give wakes it again). Blocks at hand that are another
+	// waiter's turn wake the first in the queue for them.
 	returned := sync.atomic_load(&pool.returned) != nil
 	overflowed := pool.overflow != nil && sync.atomic_load(&pool.overflow.spares) > 0
 
 	if pool.spares < need && (returned || overflowed) do _ = block_pool_gather(pool, need)
-	if pool.spares >= need do return block_pool_unwait_ready(pool, waiter)
+	if pool.spares < need do return true
+	if block_pool_turn(pool, waiter) do return block_pool_unwait_ready(pool, waiter)
+	if block_pool_head(pool) != waiter do block_pool_wake(pool, 1)
 	return true
+}
+
+// Whether the taker that waiter belongs to may take the pool's blocks now,
+// in ticket order: one without a ticket only while no waiter holds one; one
+// woken for blocks (out of the queue, its ticket kept) always; one still
+// queued only first in the queue with no woken waiter yet to take. So
+// blocks that come back go to the longest waiter, and a taker that never
+// waited, the giver of those blocks included, queues behind the waiters.
+// On the owner thread.
+block_pool_turn :: proc(pool: ^Block_Pool, waiter: ^Block_Waiter) -> bool {
+	// The common case, no waiter at all, locks nothing.
+	if waiter.ticket == 0 do return sync.atomic_load(&pool.claims) == 0
+	sync.mutex_lock(&pool.wait_mu)
+	defer sync.mutex_unlock(&pool.wait_mu)
+
+	if !waiter.queued do return true
+	return pool.waiter == waiter && sync.atomic_load(&pool.claims) == pool.waiting
+}
+
+// The first waiter in the queue; nil for none.
+block_pool_head :: proc(pool: ^Block_Pool) -> ^Block_Waiter {
+	sync.mutex_lock(&pool.wait_mu)
+	defer sync.mutex_unlock(&pool.wait_mu)
+
+	return pool.waiter
 }
 
 // The next ticket: the overflow's, shared by its shards, or the pool's own.
@@ -502,6 +539,12 @@ block_pool_wait_end :: proc(pool: ^Block_Pool, waiter: ^Block_Waiter) {
 	// so the wake passes on to the next waiter that blocks are left for.
 	dequeued := block_pool_unwait(pool, waiter)
 	woken := !dequeued && waiter.ticket != 0
+
+	if waiter.ticket != 0 {
+		sync.mutex_lock(&pool.wait_mu)
+		sync.atomic_sub(&pool.claims, 1)
+		sync.mutex_unlock(&pool.wait_mu)
+	}
 
 	waiter.ticket = 0
 	if !woken do return

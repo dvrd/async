@@ -354,11 +354,17 @@ tls_record_grant :: proc(source: ^TLS_Record_Source, size: int) -> [^]u8 {
 }
 
 // Takes the connection's unit of records at once, or none: false when the
-// worker's shard and the overflow have fewer. A wait ends with it.
+// worker's shard and the overflow have fewer, or when connections that
+// waited longer come first (budget.block_pool_turn: a connection that never
+// waited queues behind them). A wait ends with it.
 tls_record_unit_take :: proc(source: ^TLS_Record_Source) -> bool {
 	assert(!source.unit_held)
 	assert(source.unit_home == 0)
 	shard := tls_record_shard(source.pool, source.worker, TLS_RECORD_BYTES)
+
+	if !budget.block_pool_turn(shard, &source.waiter) {
+		return false
+	}
 
 	if !budget.block_pool_ready(shard, TLS_UNIT_RECORDS) {
 		return false

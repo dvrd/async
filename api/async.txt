@@ -1200,6 +1200,7 @@ internal	Budget_Block_Pool.wait_mu	field	sync.Mutex
 internal	Budget_Block_Pool.waiter	field	^Block_Waiter
 internal	Budget_Block_Pool.waiting	field	int
 internal	Budget_Block_Pool.first_ticket	field	u64
+internal	Budget_Block_Pool.claims	field	int
 internal	Budget_Block_Pool.tickets	field	u64
 internal	Budget_Block_Pool.held	field	map[uintptr]bool
 internal	Budget_Block_Pool.held_mu	field	sync.Mutex
