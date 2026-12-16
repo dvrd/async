@@ -95,19 +95,19 @@ tasks:
     desc: Run the load107 metrics qualification tests
     deps: [build:directory]
     cmds:
-      - '{{.COMPILER}} test tests/load/load107/metrics/tests -out:{{.BUILD}}/metrics-tests'
+      - '{{.COMPILER}} test tests/load/load107/metrics/tests -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:{{.BUILD}}/metrics-tests'
 
   test:release:
     desc: Run the release tool tests
     deps: [build:directory]
     cmds:
-      - '{{.COMPILER}} test tools/release/tests -vet -warnings-as-errors -out:{{.BUILD}}/release-tests'
+      - '{{.COMPILER}} test tools/release/tests -vet -warnings-as-errors -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:{{.BUILD}}/release-tests'
 
   test:harness:
     desc: Run the tests of the harness itself (tools/harness/tests)
     deps: [build:directory]
     cmds:
-      - '{{.COMPILER}} test tools/harness/tests -vet -warnings-as-errors -out:{{.BUILD}}/harness-tests'
+      - '{{.COMPILER}} test tools/harness/tests -vet -warnings-as-errors -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:{{.BUILD}}/harness-tests'
 
   test:vendor-project:
     desc: Build and exercise a project that vendors the runtime as a plain copy

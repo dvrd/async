@@ -57,6 +57,8 @@ CI (`.github/workflows/test.yml`) runs `task test` on macOS with Homebrew (job `
 | Docker (Docker Desktop or Colima on macOS) | `docker`, `colima` | `task interop:autobahn`, `task interop:autobahn-client`; no suite runs them |
 | `task` | `go-task` | the commands in this file |
 
+Every suite is built with `-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true`, `test:metrics`, `test:release` and `test:harness` included: a leak or a bad free that the test runner's tracking allocator sees fails the test instead of only being logged. The harness adds the define to each suite's flags and refuses a flag that turns it or `ODIN_TEST_TRACK_MEMORY` off.
+
 Each run gets its own temporary directory: the harness sets `TMPDIR` per run, and tests build every scratch path from it.
 
 The suites find curl and the nghttp libraries on any platform (`interop_tools_test.odin`: three copies, identical but for their `package` line, in `tests/integration/http/v3/internal`, `tests/e2e/async` and `tests/integration/http/v2/interop`; change all three together): a variable below first, then `pkg-config` (libraries) or Homebrew (`brew --prefix`), then `PATH` (curl). A curl must list the feature or protocol the test needs in `curl -V`. A variable that is set is the only candidate, so a wrong path fails or skips instead of falling back. Setting one to `none` declares the tool absent on purpose: its tests skip with the warning even under `CI`.

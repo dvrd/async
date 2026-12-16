@@ -1057,12 +1057,6 @@ test_main :: proc() {
 	// The library itself is vetted before any test file is staged into it.
 	vet_library(join(repository, "src"), repository, shared)
 
-	has_output := false
-
-	for flag in flags {
-		has_output ||= strings.has_prefix(flag, "-out:")
-	}
-
 	for suite in suites {
 		target := join(repository, suite.relative)
 		// An in-package suite is staged into its package for its own run
@@ -1094,20 +1088,11 @@ test_main :: proc() {
 			}
 		}
 
-		command: [dynamic]string
+		command, valid := suite_command(compiler(), target, shared, suite.owner, work, flags[:])
 		defer delete(command)
-		append(&command, compiler(), "test", strings.clone(target), fmt.aprintf("-collection:shared=%s", shared))
-		append(&command, ..flags[:])
 
-		// Every server prefaults its pools at startup, and a zero
-		// memory_limit is three quarters of the machine: the root's suites,
-		// which begin hundreds of servers, build with a small default.
-		if suite.owner == "" {
-			append(&command, fmt.aprintf("-define:ASYNC_MEMORY_LIMIT=%d", SUITE_MEMORY_LIMIT))
-		}
-
-		if !has_output {
-			append(&command, fmt.aprintf("-out:%s/tests", work))
+		if !valid {
+			stop(2, "A suite always fails on a tracked leak or bad free: drop the flag that turns it off")
 		}
 
 		fmt.printfln("Testing %s", suite.relative)
@@ -1117,6 +1102,60 @@ test_main :: proc() {
 			quit(status)
 		}
 	}
+}
+
+// Without this define the test runner of core:testing only logs a leak or a
+// bad free that its tracking allocator saw, and the suite passes.
+SUITE_BAD_MEMORY_DEFINE :: "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
+
+// suite_command builds the command with which odin compiles and runs one
+// suite, with flags and SUITE_BAD_MEMORY_DEFINE once. It is not valid when a
+// flag turns memory tracking or its failures off.
+suite_command :: proc(
+	odin, target, shared, owner, work: string,
+	flags: []string,
+	allocator := context.allocator,
+) -> (
+	command: [dynamic]string,
+	valid: bool,
+) {
+	command = make([dynamic]string, allocator)
+	collection := fmt.aprintf("-collection:shared=%s", shared, allocator = allocator)
+	append(&command, odin, "test", target, collection)
+	append(&command, ..flags)
+	has_output := false
+	has_define := false
+	valid = true
+
+	for flag in flags {
+		has_output ||= strings.has_prefix(flag, "-out:")
+		has_define ||= flag == SUITE_BAD_MEMORY_DEFINE
+
+		if strings.has_prefix(flag, "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=") {
+			valid &&= flag == SUITE_BAD_MEMORY_DEFINE
+		}
+
+		if strings.has_prefix(flag, "-define:ODIN_TEST_TRACK_MEMORY=") {
+			valid &&= flag == "-define:ODIN_TEST_TRACK_MEMORY=true"
+		}
+	}
+
+	if !has_define {
+		append(&command, SUITE_BAD_MEMORY_DEFINE)
+	}
+
+	// Every server prefaults its pools at startup, and a zero
+	// memory_limit is three quarters of the machine: the root's suites,
+	// which begin hundreds of servers, build with a small default.
+	if owner == "" {
+		append(&command, fmt.aprintf("-define:ASYNC_MEMORY_LIMIT=%d", SUITE_MEMORY_LIMIT, allocator = allocator))
+	}
+
+	if !has_output {
+		append(&command, fmt.aprintf("-out:%s/tests", work, allocator = allocator))
+	}
+
+	return command, valid
 }
 
 // vet_library checks every package under directory with -vet, tests excluded:
