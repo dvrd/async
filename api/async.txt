@@ -4423,6 +4423,7 @@ internal	server_ws_end	proc	proc(conn: ^Server_Connection)
 internal	server_ws_keep_has	proc	proc(keep: ^Server_WS_Keep, pool: ^budget.Block_Pool) -> bool
 internal	server_ws_keep_release	proc	proc(keep: ^Server_WS_Keep)
 internal	server_ws_keep_settle	proc	proc(keep: ^Server_WS_Keep, region: Budget_Region)
+internal	server_ws_keep_settle_hook	var	proc()
 internal	server_ws_keeps	var	^Server_WS_Keep
 internal	server_ws_keeps_mu	var	sync.Mutex
 internal	server_ws_orphan	proc	proc(rec: ^Server_Request)

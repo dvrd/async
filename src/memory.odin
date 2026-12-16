@@ -710,6 +710,10 @@ server_ws_keep_settle :: proc(keep: ^Server_WS_Keep, region: Budget_Region) {
 	sync.mutex_lock(&server_ws_keeps_mu)
 	held := budget.sharded_pool_view(&keep.sharded, "").used
 
+	when ODIN_TEST {
+		if server_ws_keep_settle_hook != nil do server_ws_keep_settle_hook()
+	}
+
 	if held == 0 {
 		sync.mutex_unlock(&server_ws_keeps_mu)
 		keep.region = region
@@ -758,6 +762,11 @@ Server_WS_Keep :: struct {
 
 server_ws_keeps: ^Server_WS_Keep
 server_ws_keeps_mu: sync.Mutex
+
+// Test builds only: run by server_ws_keep_settle once it counted the held
+// sessions, where a late destroy racing the release would come between the
+// count and the listing (a test runs one there).
+server_ws_keep_settle_hook: proc()
 
 // Gives a websocket session's slot back to pool, one of the sessions'
 // pool's shards. Under the keeps' lock, with the look for what a released
