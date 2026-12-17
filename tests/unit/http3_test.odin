@@ -1793,3 +1793,50 @@ h3_handler_table_counts_as_a_map_counts :: proc(t: ^testing.T) {
 
 	testing.expect(t, 2 * table.used <= len(table.entries))
 }
+
+@(test)
+h3_run_changed_frees_finished_records_in_one_pass_keeping_order :: proc(t: ^testing.T) {
+	l: H3_Server
+	l._self = &l
+	l._config.allocator = context.allocator
+	h3_test_record_blocks(&l)
+	defer budget.block_pool_destroy(&l._blocks)
+	l._handler = proc(_: ^H3_Server, request: ^H3_Request, _: rawptr) -> Resume_Result {
+		return .Done if request.closed else .Waiting
+	}
+	l._records = make([dynamic]^H3_Record)
+	defer {
+		for len(l._records) > 0 {
+			h3_record_free(&l, l._records[0])
+		}
+		delete(l._records)
+		h3_handler_table_destroy(&l._handlers, context.allocator)
+	}
+	COUNT :: 7
+	requests: [COUNT]http3.Server_Request
+	response: http3.Server_Response
+	for &r, i in requests {
+		r.connection = u64(i % 2 + 1)
+		testing.expect_value(t, h3_on_request(&l, &r, &response), http3.Response_Status.Pending)
+	}
+	testing.expect_value(t, len(l._records), COUNT)
+	testing.expect_value(t, l._started, COUNT)
+	opened: [COUNT]^H3_Record
+	copy(opened[:], l._records[:])
+	for i in ([?]int{0, 2, 3, 6}) {
+		h3_on_release(&l, &requests[i])
+	}
+	frees := l._frees
+
+	testing.expect(t, h3_run_changed(&l))
+	testing.expect_value(t, l._frees - frees, 4)
+	testing.expect_value(t, len(l._records), 3)
+	for kept, i in ([?]int{1, 4, 5}) {
+		testing.expect(t, l._records[i] == opened[kept], "the open records keep their order")
+	}
+	testing.expect_value(t, l._started, 3)
+	testing.expect_value(t, h3_connection_handlers(&l, 1), 1)
+	testing.expect_value(t, h3_connection_handlers(&l, 2), 2)
+	testing.expect(t, !h3_run_changed(&l))
+	testing.expect_value(t, len(l._records), 3)
+}

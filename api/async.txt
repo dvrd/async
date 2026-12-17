@@ -4206,6 +4206,7 @@ internal	h3_record_new	proc	proc(l: ^H3_Server) -> ^H3_Record
 internal	h3_record_open	proc	proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record
 internal	h3_record_pool	proc	proc(l: ^H3_Server) -> ^budget.Block_Pool
 internal	h3_record_readiness	proc	proc(rec: ^H3_Record, endpoint: ^http3.Connect_Stream) -> H3_Readiness
+internal	h3_record_release	proc	proc(l: ^H3_Server, rec: ^H3_Record)
 internal	h3_record_request_bytes	proc	proc(config: H3_Server_Config) -> int
 internal	h3_record_run	proc	proc(l: ^H3_Server, rec: ^H3_Record)
 internal	h3_release_error	proc	proc(l: ^H3_Server, r: ^http3.Server_Request) -> Error

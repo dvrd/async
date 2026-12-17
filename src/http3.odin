@@ -1996,12 +1996,6 @@ h3_record_closed :: proc(rec: ^H3_Record, reset: bool) {
 }
 
 h3_record_free :: proc(l: ^H3_Server, rec: ^H3_Record) {
-	if l._handling == rec {
-		l._handling = nil
-	}
-
-	l._frees += 1
-
 	for entry, i in l._records {
 		if entry == rec {
 			ordered_remove(&l._records, i)
@@ -2009,6 +2003,15 @@ h3_record_free :: proc(l: ^H3_Server, rec: ^H3_Record) {
 		}
 	}
 
+	h3_record_release(l, rec)
+}
+
+h3_record_release :: proc(l: ^H3_Server, rec: ^H3_Record) {
+	if l._handling == rec {
+		l._handling = nil
+	}
+
+	l._frees += 1
 	h3_handler_finished(l, rec)
 	h3_record_mark(rec)
 	if rec.deferred_begun {
@@ -2209,7 +2212,7 @@ h3_record_mark :: proc(rec: ^H3_Record) {
 h3_run_changed :: proc(l: ^H3_Server) -> bool {
 	ran := false
 
-	for i := 0; i < len(l._records); {
+	for i := 0; i < len(l._records); i += 1 {
 		rec := l._records[i]
 
 		if rec.deferred_begun && deferred_poll(&rec.deferred) {
@@ -2231,15 +2234,21 @@ h3_run_changed :: proc(l: ^H3_Server) -> bool {
 			rec.drained = false
 			h3_record_mark(rec)
 		}
+	}
 
+	kept := 0
+
+	for rec in l._records {
 		if rec.handler_done && rec.request.closed {
-			h3_record_free(l, rec)
+			h3_record_release(l, rec)
 			continue
 		}
 
-		i += 1
+		l._records[kept] = rec
+		kept += 1
 	}
 
+	resize(&l._records, kept)
 	return ran
 }
 
