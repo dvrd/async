@@ -2,9 +2,9 @@
 
 Each section lists the changes a consumer such as Saba or surf must make when it moves its pin past the release that carries them.
 
-## Unreleased
+## v0.14.0
 
-The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed after it, so a consumer moving its pin from `v0.13.2` to the next release needs those.
+A consumer moving its pin from `v0.13.x` to `v0.14.0` needs the sections down to the `v0.13.0` heading.
 
 ### An HTTP/2 connection's state lives in its connection slot, and its frame and header buffers are borrowed
 
