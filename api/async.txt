@@ -4197,7 +4197,7 @@ internal	h3_handler_remove	proc	proc(t: ^H3_Handler_Table, at: int)
 internal	h3_handler_started	proc	proc(l: ^H3_Server, rec: ^H3_Record) -> bool
 internal	h3_handler_table_destroy	proc	proc(t: ^H3_Handler_Table, allocator: mem.Allocator)
 internal	h3_handler_table_init	proc	proc(t: ^H3_Handler_Table, connections: int, allocator: mem.Allocator) -> mem.Allocator_Error
-internal	h3_handlers_max	proc	proc(config: H3_Server_Config) -> int
+internal	h3_handlers_max	proc	proc(l: ^H3_Server) -> int
 internal	h3_keeper_arm	proc	proc(p: ^H3_Pool, r: ^Runtime)
 internal	h3_keeper_cancel	proc	proc(data: rawptr) -> Resume_Result
 internal	h3_keeper_contended	proc	proc(k: ^H3_Keeper) -> Resume_Result
@@ -4211,6 +4211,7 @@ internal	h3_keeper_watch_close	proc	proc(w: ^H3_Keeper_Watch)
 internal	h3_keeper_watch_drop	proc	proc(w: ^H3_Keeper_Watch) -> (busy: bool)
 internal	h3_lane_fields	proc	proc(c: ^http3.Client, field: proc(c: ^http3.Client, index: int) -> (http3.Field, bool), allocator: mem.Allocator) -> ([]http.Header, []u8, bool)
 internal	h3_listen_config_resolve	proc	proc(config: H3_Server_Config) -> (http3.Live_Config, bool)
+internal	h3_listener_connections	proc	proc(settings: H3_Server_Config, listeners: int) -> int
 internal	h3_listener_count	proc	proc(settings: H3_Server_Config, runtime: ^Runtime) -> int
 internal	h3_listeners_for	proc	proc(workers: int) -> int
 internal	h3_on_early	proc	proc(data: rawptr, r: ^http3.Server_Request) -> bool

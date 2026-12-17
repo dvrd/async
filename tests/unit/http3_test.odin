@@ -1392,10 +1392,11 @@ h3_handlers_are_bounded_across_closed_connections :: proc(t: ^testing.T) {
 	l._config.allocator = context.allocator
 	l._config.max_connections = 2
 	l._config.max_request_streams = 3
+	l._live.config.max_connections = h3_listener_connections(l._config, 4)
 	h3_test_record_blocks(&l)
 	testing.expect(t, h3_handler_table_init(&l._handlers, 8, l._config.allocator) == nil)
 	defer budget.block_pool_destroy(&l._blocks)
-	testing.expect_value(t, h3_handlers_max(l._config), 6)
+	testing.expect_value(t, h3_handlers_max(&l), 6)
 	l._handler = proc(_: ^H3_Server, request: ^H3_Request, _: rawptr) -> Resume_Result {
 		return .Waiting
 	}
@@ -1901,4 +1902,18 @@ h3_handler_table_holds_the_planned_connections_and_refuses_past_them :: proc(t: 
 	testing.expect_value(t, h3_on_request(&l, last, &response), http3.Response_Status.Ready)
 	testing.expect_value(t, response.status, 503)
 	testing.expect(t, last.user_data == nil, "the refused request has no record")
+}
+
+@(test)
+h3_planned_listener_holds_every_planned_connection :: proc(t: ^testing.T) {
+	settings := H3_Server_Config {
+		max_connections = 12_500,
+	}
+	testing.expect_value(t, h3_listener_connections(settings, 4), 12_500)
+	pools: H3_Request_Pools
+	storage: [1]budget.Block_Pool
+	pools.connections.pools = storage[:]
+	settings.request_pools = &pools
+	testing.expect_value(t, h3_listener_connections(settings, 4), 50_000)
+	testing.expect_value(t, h3_listener_connections(settings, 1), 12_500)
 }

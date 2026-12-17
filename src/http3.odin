@@ -407,6 +407,19 @@ h3_listener_count :: proc(settings: H3_Server_Config, runtime: ^Runtime) -> int 
 	return settings.listeners
 }
 
+h3_listener_connections :: proc(settings: H3_Server_Config, listeners: int) -> int {
+	assert(listeners >= 1)
+	per_listener := settings.max_connections
+	per_listener = per_listener if per_listener != 0 else H3_DEFAULT_CONNECTIONS
+	pools := settings.request_pools
+
+	if pools == nil || pools.connections.pools == nil {
+		return per_listener
+	}
+
+	return per_listener * listeners
+}
+
 h3_default_listeners :: proc(runtime: ^Runtime) -> int {
 	return h3_listeners_for(rt.worker_count(runtime))
 }
@@ -448,8 +461,8 @@ h3_server_open :: proc(
 	}
 
 	l._records = make([dynamic]^H3_Record, settings.allocator)
-	connections := settings.max_connections if settings.max_connections != 0 else
-		H3_DEFAULT_CONNECTIONS
+	connections := h3_listener_connections(settings, count)
+	live.max_connections = connections
 
 	if failed := h3_handler_table_init(&l._handlers, connections, settings.allocator);
 	   failed != nil {
@@ -1715,11 +1728,14 @@ h3_request_streams :: proc(config: H3_Server_Config) -> int {
 		H3_DEFAULT_REQUEST_STREAMS
 }
 
-h3_handlers_max :: proc(config: H3_Server_Config) -> int {
-	connections :=
-		config.max_connections if config.max_connections != 0 else H3_DEFAULT_CONNECTIONS
+h3_handlers_max :: proc(l: ^H3_Server) -> int {
+	connections := l._live.config.max_connections
 
-	return connections * h3_request_streams(config)
+	if connections == 0 {
+		connections = h3_listener_connections(l._config, 1)
+	}
+
+	return connections * h3_request_streams(l._config)
 }
 
 h3_server_valid :: proc(l: ^H3_Server) -> bool {
@@ -2495,7 +2511,7 @@ h3_on_request :: proc(
 			return .Pending
 		}
 
-		if l._started >= h3_handlers_max(l._config) {
+		if l._started >= h3_handlers_max(l) {
 			response^ = { status = 503 }
 			return .Ready
 		}
