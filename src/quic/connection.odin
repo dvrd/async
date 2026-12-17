@@ -615,6 +615,7 @@ connection_destroy :: proc(c: ^Connection) {
 	spaces_release(c)
 	stream_extension_give(c)
 	flight_give(c)
+	early_controls_give(c)
 	c^ = {}
 }
 
@@ -3860,6 +3861,7 @@ reset_terminal :: proc(c: ^Connection) {
 	crypto.zero_explicit(&c.migration, size_of(c.migration))
 	spaces_release(c)
 	flight_give(c)
+	early_controls_give(c)
 	crypto.zero_explicit(&c.material.shared, size_of(c.material.shared))
 	c.stateless_reset = true
 }

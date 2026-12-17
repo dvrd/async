@@ -338,6 +338,10 @@ server_memory_plan_reserves_a_floor_per_h3_connection :: proc(t: ^testing.T) {
 	testing.expect(t, flights.count > 0, "flights are planned")
 	testing.expect(t, flights.stride >= size_of(quic.Connection_Flight))
 	testing.expect(t, flights.count < 100_000, "not one per connection")
+	early := plan.specs[SERVER_POOL_QUIC_EARLY_CONTROL]
+	testing.expect(t, early.count > 0, "early controls are planned")
+	testing.expect(t, early.stride >= size_of(quic.Early_Controls))
+	testing.expect(t, early.count < 100_000, "not one per connection")
 	floors := 100_000 * quic.STREAM_FLOOR_BLOCKS
 	testing.expect(t, plan.specs[SERVER_POOL_QUIC_STREAM].count >= floors, "a floor each")
 	testing.expect_value(t, server_memory_plan(required - 1, needs).shortfall_bytes, i64(1))

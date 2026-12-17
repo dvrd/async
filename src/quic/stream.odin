@@ -1705,6 +1705,7 @@ Stream_Store :: struct {
 	extensions: ^budget.Block_Pool,
 	post_handshakes: ^budget.Block_Pool,
 	flights:    ^budget.Block_Pool,
+	early_controls: ^budget.Block_Pool,
 }
 
 STREAM_STORE_STRIDE :: POOL_BLOCK + POOL_BLOCK / 4
@@ -1865,6 +1866,10 @@ pool_setup :: proc(c: ^Connection, w: Stream_Windows, recv_max_data: u64) -> Con
 
 	if w.store.flights != nil {
 		if w.store.flights.block_bytes < size_of(Connection_Flight) { return .Invalid }
+	}
+
+	if w.store.early_controls != nil {
+		if w.store.early_controls.block_bytes < size_of(Early_Controls) { return .Invalid }
 	}
 
 	p := &c.streams

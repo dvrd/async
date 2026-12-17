@@ -90,6 +90,7 @@ H3_Request_Pools :: struct {
 	extensions: budget.Sharded_Pool,
 	post_handshakes: budget.Sharded_Pool,
 	flights:   budget.Sharded_Pool,
+	early_controls: budget.Sharded_Pool,
 	region:    []u8,
 	storage:   []budget.Block_Pool,
 	allocator: mem.Allocator,
@@ -115,11 +116,13 @@ h3_request_pools_init :: proc(
 	post_handshake_stride: int,
 	flights: []u8,
 	flight_stride: int,
+	early_controls: []u8,
+	early_control_stride: int,
 	allocator: mem.Allocator,
 ) -> budget.Error {
 	assert(workers > 0)
 	assert(stride % budget.BLOCK_ALIGNMENT == 0)
-	storage := make([]budget.Block_Pool, 8 * workers, allocator) or_return
+	storage := make([]budget.Block_Pool, 9 * workers, allocator) or_return
 	p^ = { storage = storage, allocator = allocator, gauge = gauge, region = streams }
 	initialized := budget.sharded_pool_init(
 		&p.requests,
@@ -193,8 +196,18 @@ h3_request_pools_init :: proc(
 			&p.flights,
 			flights,
 			flight_stride,
-			storage[7 * workers:],
+			storage[7 * workers:8 * workers],
 			len(flights) / flight_stride,
+		)
+	}
+
+	if initialized == .None && len(early_controls) > 0 {
+		initialized = budget.sharded_pool_init(
+			&p.early_controls,
+			early_controls,
+			early_control_stride,
+			storage[8 * workers:],
+			len(early_controls) / early_control_stride,
 		)
 	}
 
@@ -206,7 +219,7 @@ h3_request_pools_init :: proc(
 
 	p.counted = i64(len(requests) + len(pages) + len(streams) + len(rings))
 	p.counted += i64(len(connections) + len(extensions) + len(post_handshakes))
-	p.counted += i64(len(flights))
+	p.counted += i64(len(flights) + len(early_controls))
 	sync.atomic_add(&gauge.shards[0].bytes, p.counted)
 	return nil
 }
@@ -240,6 +253,10 @@ h3_request_pools_destroy :: proc(p: ^H3_Request_Pools) {
 
 	if p.flights.pools != nil {
 		budget.sharded_pool_destroy(&p.flights)
+	}
+
+	if p.early_controls.pools != nil {
+		budget.sharded_pool_destroy(&p.early_controls)
 	}
 
 	sync.atomic_sub(&p.gauge.shards[0].bytes, p.counted)
@@ -284,6 +301,10 @@ h3_request_pool_of :: proc(
 
 	if p.streams.pools != nil && p.flights.pools != nil {
 		streams.flights = &p.flights.pools[worker - 1]
+	}
+
+	if p.streams.pools != nil && p.early_controls.pools != nil {
+		streams.early_controls = &p.early_controls.pools[worker - 1]
 	}
 
 	if p.connections.pools != nil {

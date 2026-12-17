@@ -179,8 +179,10 @@ early_owned_cid_and_challenge_defer_until_confirmation :: proc(t: ^testing.T) {
 	peer := net.Endpoint{net.IP4_Loopback, 4000}
 	packet: [CONNECTION_MAX_DATAGRAM]u8
 	n := early_protocol_packet(c, packet[:], frames[:], 0, false, false, original[:])
+	testing.expect(t, c.early_state.controls == nil, "no control is held before one is deferred")
 	testing.expect_value(t, ingest_early_ecn(c, 1, peer, packet[:n], .Not_ECT, false), .None)
 	testing.expect_value(t, c.early_state.control_n, 2)
+	testing.expect(t, c.early_state.controls != nil, "deferred controls are held")
 	testing.expect(t, !c.migration.enabled)
 	second := [?]u8{0x1a, 31, 32, 33, 34, 35, 36, 37, 38}
 	n = early_protocol_packet(c, packet[:], second[:], 1)
@@ -207,6 +209,7 @@ early_owned_cid_and_challenge_defer_until_confirmation :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.early_state.control_n, 3)
 	testing.expect_value(t, migration_enable(c, peer, 4), .None)
 	testing.expect_value(t, c.early_state.control_n, 0)
+	testing.expect(t, c.early_state.controls == nil, "applied controls are given back")
 	found := false
 	initial_kept := false
 	for entry in c.migration.peer {

@@ -3,6 +3,7 @@ package quic
 import "core:crypto"
 import "core:mem"
 import "core:net"
+import "shared:async/budget"
 
 Early_State :: struct {
 	active, confirmed, accepted, pumping: bool,
@@ -11,8 +12,72 @@ Early_State :: struct {
 	original_n:                           int,
 	retire_at:                            i64,
 	incoming, endpoint:                   net.Endpoint,
-	controls:                             [EARLY_CONTROL_CAP]Early_Control,
+	controls:                             ^Early_Controls,
 	control_n:                            int,
+	controls_pool:                        ^budget.Block_Pool,
+	controls_allocator:                   mem.Allocator,
+}
+
+Early_Controls :: struct {
+	items: [EARLY_CONTROL_CAP]Early_Control,
+}
+
+early_controls_take :: proc(c: ^Connection) -> bool {
+	state := &c.early_state
+
+	if state.controls != nil {
+		return true
+	}
+
+	if pool := c.streams.store.early_controls; pool != nil {
+		block, failed := budget.block_take(pool)
+
+		if failed != nil {
+			return false
+		}
+
+		mem.zero(block, size_of(Early_Controls))
+		state.controls = cast(^Early_Controls)block
+		state.controls_pool = pool
+		return true
+	}
+
+	allocator := c.streams.allocator
+
+	if allocator.procedure == nil {
+		allocator = context.allocator
+	}
+
+	made, failed := new(Early_Controls, allocator)
+
+	if failed != nil {
+		return false
+	}
+
+	state.controls = made
+	state.controls_allocator = allocator
+	return true
+}
+
+early_controls_give :: proc(c: ^Connection) {
+	state := &c.early_state
+	controls := state.controls
+
+	if controls == nil {
+		return
+	}
+
+	state.controls = nil
+	state.control_n = 0
+
+	if pool := state.controls_pool; pool != nil {
+		budget.block_give(pool, cast([^]u8)controls)
+	} else {
+		free(controls, state.controls_allocator)
+	}
+
+	state.controls_pool = nil
+	state.controls_allocator = {}
 }
 
 early :: proc(c: ^Connection) -> bool {
@@ -603,7 +668,6 @@ early_defer_control :: proc(c: ^Connection, p: ^Parsed, destination: []u8) -> Co
 	}
 
 	state := &c.early_state
-	pending := state.controls
 	n := state.control_n
 	new_ids_walk: Parsed_Walk = ---
 	walk_start(&new_ids_walk, p)
@@ -635,7 +699,7 @@ early_defer_control :: proc(c: ^Connection, p: ^Parsed, destination: []u8) -> Co
 		duplicate := false
 
 		for j in 0 ..< n {
-			if pending[j] == item {
+			if state.controls.items[j] == item {
 				duplicate = true
 				break
 			}
@@ -645,16 +709,19 @@ early_defer_control :: proc(c: ^Connection, p: ^Parsed, destination: []u8) -> Co
 			continue
 		}
 
-		if n == len(pending) {
+		if n == EARLY_CONTROL_CAP {
 			return .Protocol
 		}
 
-		pending[n] = item
+		if !early_controls_take(c) {
+			return .Capacity
+		}
+
+		state.controls.items[n] = item
 		n += 1
+		state.control_n = n
 	}
 
-	state.controls = pending
-	state.control_n = n
 	return early_flush_control(c)
 }
 
@@ -666,8 +733,12 @@ early_flush_control :: proc(c: ^Connection) -> Connection_Error {
 	state := &c.early_state
 	at := 0
 
+	defer if state.control_n == 0 {
+		early_controls_give(c)
+	}
+
 	for at < state.control_n {
-		item := &state.controls[at]
+		item := &state.controls.items[at]
 
 		if item.kind == .Challenge && !c.migration.enabled {
 			if c.local_cid_len != 0 && c.peer_cid_len != 0 {
@@ -736,9 +807,11 @@ early_flush_control :: proc(c: ^Connection) -> Connection_Error {
 			}
 		}
 
-		for j in at ..< state.control_n - 1 { state.controls[j] = state.controls[j + 1] }
+		items := &state.controls.items
+
+		for j in at ..< state.control_n - 1 { items[j] = items[j + 1] }
 		state.control_n -= 1
-		state.controls[state.control_n] = {}
+		items[state.control_n] = {}
 	}
 
 	return .None
