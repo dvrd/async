@@ -74,7 +74,7 @@ H3_Server_Config :: struct {
 	enable_connect_protocol:     bool,
 	no_continue:                 bool,
 	allocator:                   mem.Allocator,
-	handshake_admit:             proc(user: rawptr) -> bool,
+	handshake_admit:             proc(user: rawptr) -> QUIC_Handshake_Admission,
 	handshake_release:           proc(user: rawptr),
 	handshake_user:              rawptr,
 	request_pools:               ^H3_Request_Pools,

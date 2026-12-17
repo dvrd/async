@@ -2463,7 +2463,7 @@ internal	H3_Live_Config.response_min_rate	field	int
 internal	H3_Live_Config.response_rate_grace	field	time.Duration
 internal	H3_Live_Config.unproductive_frames	field	int
 internal	H3_Live_Config.unproductive_refill	field	int
-internal	H3_Live_Config.handshake_admit	field	proc(user: rawptr) -> bool
+internal	H3_Live_Config.handshake_admit	field	proc(user: rawptr) -> quic.Handshake_Admission
 internal	H3_Live_Config.handshake_release	field	proc(user: rawptr)
 internal	H3_Live_Config.handshake_user	field	rawptr
 internal	H3_Live_Config.marks_changes	field	bool
@@ -2617,7 +2617,7 @@ internal	H3_Server_Config.ecn	field	bool
 internal	H3_Server_Config.enable_connect_protocol	field	bool
 internal	H3_Server_Config.no_continue	field	bool
 internal	H3_Server_Config.allocator	field	mem.Allocator
-internal	H3_Server_Config.handshake_admit	field	proc(user: rawptr) -> bool
+internal	H3_Server_Config.handshake_admit	field	proc(user: rawptr) -> QUIC_Handshake_Admission
 internal	H3_Server_Config.handshake_release	field	proc(user: rawptr)
 internal	H3_Server_Config.handshake_user	field	rawptr
 internal	H3_Server_Config.request_pools	field	^H3_Request_Pools
@@ -2807,6 +2807,11 @@ internal	Owned_Error	target	enum
 internal	Owned_Error.None	member	-
 internal	Owned_Error.Invalid_Input	member	-
 internal	Owned_Error.Limit_Exceeded	member	-
+internal	QUIC_Handshake_Admission	alias	quic_api.Handshake_Admission
+internal	QUIC_Handshake_Admission	target	enum u8
+internal	QUIC_Handshake_Admission.Admitted	member	-
+internal	QUIC_Handshake_Admission.Deferred	member	-
+internal	QUIC_Handshake_Admission.Refused	member	-
 internal	QUIC_Reset_Config	alias	quic_api.Reset_Config
 internal	QUIC_Reset_Config	target	struct
 internal	QUIC_Reset_Config.retention_ms	field	i64
@@ -4498,7 +4503,7 @@ internal	server_h2_release_records	proc	proc(conn: ^Server_Connection)
 internal	server_h3_connections	proc	proc(settings: Server_Config, workers: int) -> int
 internal	server_h3_floor_bytes	proc	proc(needs: Server_Memory_Shape) -> i64
 internal	server_h3_handler	proc	proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result
-internal	server_h3_handshake_admit	proc	proc(user: rawptr) -> bool
+internal	server_h3_handshake_admit	proc	proc(user: rawptr) -> QUIC_Handshake_Admission
 internal	server_h3_handshake_release	proc	proc(user: rawptr)
 internal	server_h3_stats	proc	proc(s: ^Server) -> H3_Server_Stats
 internal	server_handler_run	proc	proc(s: ^Server, rec: ^Server_Request) -> Resume_Result

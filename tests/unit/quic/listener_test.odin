@@ -765,8 +765,8 @@ admit_listener :: proc(s: ^Listener, probe: ^Admit_Probe) {
 	) -> (Retry_Admission, bool) {
 		return {validated = admit_probe.validated}, true
 	}
-	s.hooks.may_admit = proc(user: rawptr, reserved: ^bool) -> bool {
-		return !admit_probe.refuse_admit
+	s.hooks.may_admit = proc(user: rawptr, reserved: ^bool) -> Handshake_Admission {
+		return .Refused if admit_probe.refuse_admit else .Admitted
 	}
 	s.hooks.accept = proc(user: rawptr, admission: Retry_Admission, relaxed, reserved: bool) -> ^Server_Conn {
 		if admit_probe.refuse_accept {

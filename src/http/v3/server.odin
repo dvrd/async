@@ -148,7 +148,7 @@ Live_Config :: struct {
 	response_rate_grace:     time.Duration,
 	unproductive_frames:     int,
 	unproductive_refill:     int,
-	handshake_admit:         proc(user: rawptr) -> bool,
+	handshake_admit:         proc(user: rawptr) -> quic.Handshake_Admission,
 	handshake_release:       proc(user: rawptr),
 	handshake_user:          rawptr,
 	marks_changes:           bool,
@@ -3481,7 +3481,7 @@ server_due_down :: proc(s: ^Server, at: int) {
 	}
 }
 
-server_may_admit :: proc(user: rawptr, reserved: ^bool) -> bool {
+server_may_admit :: proc(user: rawptr, reserved: ^bool) -> quic.Handshake_Admission {
 	return listener_may_admit(cast(^Server)user, reserved)
 }
 
@@ -3884,20 +3884,20 @@ live_due :: proc(p: ^Live, now: i64) -> i64 {
 	return earliest
 }
 
-listener_may_admit :: proc(s: ^Server, reserved: ^bool) -> bool {
+listener_may_admit :: proc(s: ^Server, reserved: ^bool) -> quic.Handshake_Admission {
 	admit := s.config.handshake_admit
 
 	if admit == nil {
-		return true
+		return .Admitted
 	}
 
-	if !admit(s.config.handshake_user) {
-		return false
+	verdict := admit(s.config.handshake_user)
+
+	if verdict == .Admitted {
+		reserved^ = true
 	}
 
-	reserved^ = true
-
-	return true
+	return verdict
 }
 
 live_hold :: proc(state: ^Live, hold: bool) {

@@ -652,8 +652,8 @@ server_stream_wait_reports_a_failed_wait :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, .Not_Initialized)
 }
 
-server_test_handshake_admit :: proc(_: rawptr) -> bool {
-	return false
+server_test_handshake_admit :: proc(_: rawptr) -> QUIC_Handshake_Admission {
+	return .Refused
 }
 
 @(test)
@@ -662,18 +662,18 @@ server_h3_handshakes_share_the_cap_and_the_memory_limit :: proc(t: ^testing.T) {
 	defer free(s)
 	s._config.max_handshakes = 1
 	s._handshakes = 1
-	testing.expect(t, !server_h3_handshake_admit(s), "a handshake past the cap")
+	testing.expect_value(t, server_h3_handshake_admit(s), QUIC_Handshake_Admission.Deferred)
 	testing.expect_value(t, s._handshakes, 1)
 
 	s._handshakes = 0
-	testing.expect(t, server_h3_handshake_admit(s), "a handshake under the cap")
+	testing.expect_value(t, server_h3_handshake_admit(s), QUIC_Handshake_Admission.Admitted)
 	testing.expect_value(t, s._handshakes, 1)
 	server_h3_handshake_release(s)
 	testing.expect_value(t, s._handshakes, 0)
 
 	s._config.max_handshakes = -1
 	s._handshakes = 7
-	testing.expect(t, server_h3_handshake_admit(s), "the cap off admits")
+	testing.expect_value(t, server_h3_handshake_admit(s), QUIC_Handshake_Admission.Admitted)
 	testing.expect_value(t, s._handshakes, 7)
 	server_h3_handshake_release(s)
 	testing.expect_value(t, s._handshakes, 7)
@@ -693,7 +693,7 @@ server_h3_handshakes_share_the_cap_and_the_memory_limit :: proc(t: ^testing.T) {
 	s._handshakes = 0
 	s._config.memory_limit = 10_000
 	sync.atomic_store(&s._gauge.shards[0].bytes, i64(9800))
-	testing.expect(t, !server_h3_handshake_admit(s), "an Initial past 98%")
+	testing.expect_value(t, server_h3_handshake_admit(s), QUIC_Handshake_Admission.Refused)
 	testing.expect_value(t, s._handshakes, 0)
 	testing.expect(t, sync.atomic_load(&idle.h1._shutdown), "an idle connection was shed for the Initial")
 }

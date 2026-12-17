@@ -11,7 +11,10 @@ Refusal_Probe :: struct {
 	next:         int,
 	datagram:     []u8,
 	from:         net.Endpoint,
-	refuse_admit: bool,
+	admission:    quic.Handshake_Admission,
+	refuse_accept: bool,
+	unvalidated:  bool,
+	size:         int,
 	tick:         time.Tick,
 	wall:         time.Time,
 	listeners:    []quic.Listener,
@@ -64,10 +67,10 @@ refusal_listen :: proc(s: ^quic.Listener, port: int) -> int {
 		reset: ^quic.Reset_Secrets,
 		shard: Maybe(u8),
 	) -> (quic.Retry_Admission, bool) {
-		return {validated = true}, true
+		return {validated = !refusal_probe.unvalidated}, true
 	}
-	s.hooks.may_admit = proc(user: rawptr, reserved: ^bool) -> bool {
-		return !refusal_probe.refuse_admit
+	s.hooks.may_admit = proc(user: rawptr, reserved: ^bool) -> quic.Handshake_Admission {
+		return refusal_probe.admission
 	}
 	s.hooks.accept = proc(
 		user: rawptr,
@@ -75,6 +78,11 @@ refusal_listen :: proc(s: ^quic.Listener, port: int) -> int {
 		relaxed, reserved: bool,
 	) -> ^quic.Server_Conn {
 		probe := refusal_probe
+
+		if probe.refuse_accept {
+			return nil
+		}
+
 		conn := &probe.conns[probe.next]
 		conn.scid[0], conn.scid[1] = u8(probe.next), 0xad
 		conn.adopted = true
@@ -125,7 +133,8 @@ refusal_feed :: proc(s: ^quic.Listener, from: net.Endpoint) {
 		0, 0x44, 0x96,
 	}
 	copy(packet[:], header)
-	refusal_probe.datagram = packet[:]
+	size := refusal_probe.size if refusal_probe.size > 0 else len(packet)
+	refusal_probe.datagram = packet[:size]
 	defer refusal_probe.datagram = nil
 	refusal_probe.from = from
 	_, _, _ = quic.listener_step_once(s, true)
@@ -195,7 +204,7 @@ listener_refusals_at_a_full_table_spend_the_address_budget :: proc(t: ^testing.T
 listener_refusals_of_a_refused_admission_spend_the_address_budget :: proc(t: ^testing.T) {
 	probe := refusal_probe_make()
 	defer free(probe)
-	probe.refuse_admit = true
+	probe.admission = .Refused
 	s := new(quic.Listener)
 	defer free(s)
 	refusal_listen(s, 0)
@@ -236,4 +245,72 @@ listener_refusals_at_a_port_wide_limit_spend_the_address_budget :: proc(t: ^test
 	testing.expect_value(t, quic.listener_port_address_count(refusing, REFUSAL_BUSY), SHARDS)
 	refusal_expect_own_budget(t, refusing)
 	testing.expect_value(t, refusing.refused_address, u64(quic.LISTENER_ADDRESS_REFUSAL_BURST) + 1)
+}
+
+@(test)
+listener_refuses_an_unvalidated_initial_at_the_memory_stop_line :: proc(t: ^testing.T) {
+	probe := refusal_probe_make()
+	defer free(probe)
+	probe.admission = .Refused
+	probe.unvalidated = true
+	s := new(quic.Listener)
+	defer free(s)
+	refusal_listen(s, 0)
+	defer quic.listener_close(s)
+
+	refusal_expect_own_budget(t, s)
+	refusal_expect_other_told(t, s)
+	testing.expect_value(t, quic.listener_occupied(s), 0)
+}
+
+@(test)
+listener_defers_an_unvalidated_initial_at_the_handshake_cap :: proc(t: ^testing.T) {
+	probe := refusal_probe_make()
+	defer free(probe)
+	probe.admission = .Deferred
+	probe.unvalidated = true
+	s := new(quic.Listener)
+	defer free(s)
+	refusal_listen(s, 0)
+	defer quic.listener_close(s)
+	refusal_feed(s, REFUSAL_BUSY)
+
+	testing.expect_value(t, s.refusals_sent, u64(0))
+	testing.expect_value(t, quic.listener_occupied(s), 0)
+
+	probe.unvalidated = false
+	refusal_feed(s, REFUSAL_BUSY)
+	testing.expect_value(t, s.refusals_sent, u64(1))
+}
+
+@(test)
+listener_refuses_an_initial_whose_connection_cannot_be_made :: proc(t: ^testing.T) {
+	probe := refusal_probe_make()
+	defer free(probe)
+	probe.refuse_accept = true
+	probe.unvalidated = true
+	s := new(quic.Listener)
+	defer free(s)
+	refusal_listen(s, 0)
+	defer quic.listener_close(s)
+
+	refusal_expect_own_budget(t, s)
+	testing.expect_value(t, quic.listener_occupied(s), 0)
+}
+
+@(test)
+listener_does_not_refuse_a_datagram_smaller_than_an_initial_must_be :: proc(t: ^testing.T) {
+	probe := refusal_probe_make()
+	defer free(probe)
+	probe.admission = .Refused
+	probe.unvalidated = true
+	probe.size = quic.K_MIN_INITIAL_DATAGRAM - 1
+	s := new(quic.Listener)
+	defer free(s)
+	refusal_listen(s, 0)
+	defer quic.listener_close(s)
+	refusal_feed(s, REFUSAL_BUSY)
+
+	testing.expect_value(t, s.refusals_sent, u64(0))
+	testing.expect_value(t, s.refusals_limited, u64(0))
 }

@@ -89,6 +89,12 @@ LISTENER_REFUSAL_ADDRESSES :: 64
 LISTENER_EVICT_QUIET :: time.Second
 LISTENER_RETRY_MAX_AGE :: i64(10)
 
+Handshake_Admission :: enum u8 {
+	Admitted,
+	Deferred,
+	Refused,
+}
+
 Retry_Admission :: struct {
 	validated: bool,
 	claims:    Retry_Claims,
@@ -121,7 +127,7 @@ Server_Conn :: struct {
 
 Listener_Hooks :: struct {
 	user:                rawptr,
-	may_admit:           proc(user: rawptr, reserved: ^bool) -> bool,
+	may_admit:           proc(user: rawptr, reserved: ^bool) -> Handshake_Admission,
 	release_reservation: proc(user: rawptr, reserved: bool),
 	accept:              proc(
 		user: rawptr,
@@ -1660,11 +1666,17 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 					}
 
 					reserved := false
+					verdict := Handshake_Admission.Admitted
 
-					if index >= 0 &&
-					   s.hooks.may_admit != nil &&
-					   !s.hooks.may_admit(s.hooks.user, &reserved) {
-						if admission.validated && s.hooks.refuse != nil {
+					if index >= 0 && s.hooks.may_admit != nil {
+						verdict = s.hooks.may_admit(s.hooks.user, &reserved)
+					}
+
+					if verdict != .Admitted {
+						assert(!reserved)
+						refusing := admission.validated || verdict == .Refused
+
+						if refusing && s.hooks.refuse != nil {
 							s.hooks.refuse(
 								s.hooks.user,
 								packet[:n],
@@ -1719,6 +1731,17 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 
 						if conn == nil {
 							listener_address_unreserve(s, address_mark)
+
+							if s.hooks.refuse != nil {
+								s.hooks.refuse(
+									s.hooks.user,
+									packet[:n],
+									from,
+									local,
+									metadata,
+									admission,
+								)
+							}
 
 							if !evict && index >= 0 {
 								append(&s.free, i32(index))
@@ -1965,6 +1988,10 @@ listener_refuse_stateless :: proc(
 		return false
 	}
 
+	if len(packet) < K_MIN_INITIAL_DATAGRAM {
+		return false
+	}
+
 	now_ms := i64(turn_clock_tick()._nsec / i64(time.Millisecond))
 
 	if !listener_refusal_take(s, from, now_ms) {
@@ -1977,6 +2004,7 @@ listener_refuse_stateless :: proc(
 	source := view.invariant.source_id
 	n, e := initial_close_seal(reply[:], destination, source, 0x02)
 	assert(e == .None)
+	assert(n < len(packet))
 	_, se := socket_send_from(s.socket, reply[:n], from, local, .Not_ECT)
 
 	if se != nil {

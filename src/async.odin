@@ -311,6 +311,7 @@ H3_Stream_Status :: http3_api.Stream_Status
 H3_Upload_Status :: http3_api.Upload_Status
 
 QUIC_Retry_Tokens :: quic_api.Retry_Tokens
+QUIC_Handshake_Admission :: quic_api.Handshake_Admission
 QUIC_Stream_Store :: quic_api.Stream_Store
 QUIC_STREAM_FLOOR_BLOCKS :: quic_api.STREAM_FLOOR_BLOCKS
 QUIC_Retry_Token_Error :: quic_api.Retry_Token_Error

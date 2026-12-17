@@ -1841,17 +1841,18 @@ server_load_admit :: proc(s: ^Server) -> bool {
 	return !server_load_reached(used, limit, SERVER_LOAD_STOP)
 }
 
-server_h3_handshake_admit :: proc(user: rawptr) -> bool {
+server_h3_handshake_admit :: proc(user: rawptr) -> QUIC_Handshake_Admission {
 	s := cast(^Server)user
+	assert(s != nil)
 
-	if s == nil || !server_load_admit(s) {
-		return false
+	if !server_load_admit(s) {
+		return .Refused
 	}
 
 	cap := s._config.max_handshakes
 
 	if cap == SERVER_HANDSHAKES_OFF {
-		return true
+		return .Admitted
 	}
 
 	sync.lock(&s._mutex)
@@ -1860,17 +1861,17 @@ server_h3_handshake_admit :: proc(user: rawptr) -> bool {
 		victim := server_handshake_victim(s, rt.clock_tick())
 
 		if victim == nil {
-			return false
+			return .Deferred
 		}
 
 		server_handshake_evict(s, victim)
 
-		return true
+		return .Admitted
 	}
 
 	s._handshakes += 1
 
-	return true
+	return .Admitted
 }
 
 server_h3_handshake_release :: proc(user: rawptr) {

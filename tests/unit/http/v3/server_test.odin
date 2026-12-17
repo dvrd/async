@@ -228,12 +228,16 @@ h3_quic_stream_request :: proc(t: ^testing.T) {
 	testing.expect(t, field_is(got[:reply.headers], ":status", "200"))
 }
 
-handshake_admit_no :: proc(_: rawptr) -> bool {
-	return false
+handshake_admit_no :: proc(_: rawptr) -> quic.Handshake_Admission {
+	return .Refused
 }
 
-handshake_admit_yes :: proc(_: rawptr) -> bool {
-	return true
+handshake_admit_later :: proc(_: rawptr) -> quic.Handshake_Admission {
+	return .Deferred
+}
+
+handshake_admit_yes :: proc(_: rawptr) -> quic.Handshake_Admission {
+	return .Admitted
 }
 
 handshake_release_count :: proc(user: rawptr) {
@@ -246,13 +250,16 @@ handshake_release_count :: proc(user: rawptr) {
 listener_handshake_admit_is_optional :: proc(t: ^testing.T) {
 	s: Server
 	reserved := false
-	testing.expect(t, listener_may_admit(&s, &reserved), "no hook admits")
+	testing.expect_value(t, listener_may_admit(&s, &reserved), quic.Handshake_Admission.Admitted)
 	testing.expect(t, !reserved, "no hook reserves nothing")
 	s.config.handshake_admit = handshake_admit_no
-	testing.expect(t, !listener_may_admit(&s, &reserved), "a refusing hook")
+	testing.expect_value(t, listener_may_admit(&s, &reserved), quic.Handshake_Admission.Refused)
 	testing.expect(t, !reserved, "a refusal reserves nothing")
+	s.config.handshake_admit = handshake_admit_later
+	testing.expect_value(t, listener_may_admit(&s, &reserved), quic.Handshake_Admission.Deferred)
+	testing.expect(t, !reserved, "a deferral reserves nothing")
 	s.config.handshake_admit = handshake_admit_yes
-	testing.expect(t, listener_may_admit(&s, &reserved), "an allowing hook")
+	testing.expect_value(t, listener_may_admit(&s, &reserved), quic.Handshake_Admission.Admitted)
 	testing.expect(t, reserved, "an allowance reserves")
 }
 
