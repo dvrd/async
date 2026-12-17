@@ -49,7 +49,6 @@ CERTIFICATE_VERIFY_PREFIX := [64]byte{
 
 @(rodata)
 SERVER_CERTIFICATE_VERIFY_PREFIX := [34]byte{
-	// "TLS 1.3, server CertificateVerify\0"
 	0x54, 0x4c, 0x53, 0x20, 0x31, 0x2e, 0x33, 0x2c,
 	0x20, 0x73, 0x65, 0x72, 0x76, 0x65, 0x72, 0x20,
 	0x43, 0x65, 0x72, 0x74, 0x69, 0x66, 0x69, 0x63,
@@ -71,41 +70,41 @@ Alert_Level :: enum u8 {
 }
 
 Alert_Description :: enum u8 {
-	Close_Notify                        = 0,   // Warning
-	Unexpected_Message                  = 10,  // Fatal
-	Bad_Record_Mac                      = 20,  // Fatal
+	Close_Notify                        = 0,
+	Unexpected_Message                  = 10,
+	Bad_Record_Mac                      = 20,
 	Decryption_Failed_RESERVED          = 21,
-	Record_Overflow                     = 22,  // Fatal
+	Record_Overflow                     = 22,
 	Decompression_Failure_RESERVED      = 30,
-	Handshake_Failure                   = 40,  // Fatal
+	Handshake_Failure                   = 40,
 	No_Certificate_RESERVED             = 41,
-	Bad_Certificate                     = 42,  // Fatal
-	Unsupported_Certificate             = 43,  // Fatal
-	Certificate_Revoked                 = 44,  // Fatal
-	Certificate_Expired                 = 45,  // Fatal
-	Certificate_Unknown                 = 46,  // Fatal
-	Illegal_Parameter                   = 47,  // Fatal
-	Unknown_Ca                          = 48,  // Fatal
-	Access_Denied                       = 49,  // Fatal
-	Decode_Error                        = 50,  // Fatal
-	Decrypt_Error                       = 51,  // Fatal
+	Bad_Certificate                     = 42,
+	Unsupported_Certificate             = 43,
+	Certificate_Revoked                 = 44,
+	Certificate_Expired                 = 45,
+	Certificate_Unknown                 = 46,
+	Illegal_Parameter                   = 47,
+	Unknown_Ca                          = 48,
+	Access_Denied                       = 49,
+	Decode_Error                        = 50,
+	Decrypt_Error                       = 51,
 	Export_Restriction_RESERVED         = 60,
-	Protocol_Version                    = 70,  // Fatal
-	Insufficient_Security               = 71,  // Fatal
-	Internal_Error                      = 80,  // Fatal
-	Inappropriate_Fallback              = 86,  // Fatal
-	User_Canceled                       = 90,  // Warning
-	Missing_Extension                   = 109, // Fatal
+	Protocol_Version                    = 70,
+	Insufficient_Security               = 71,
+	Internal_Error                      = 80,
+	Inappropriate_Fallback              = 86,
+	User_Canceled                       = 90,
+	Missing_Extension                   = 109,
 	No_Renegotiation_RESERVED           = 100,
-	Unsupported_Extension               = 110, // Fatal
+	Unsupported_Extension               = 110,
 	Certificate_Unobtainable_RESERVED   = 111,
-	Unrecognized_Name                   = 112, // Fatal
-	Bad_Certificate_Status_Response     = 113, // Fatal
+	Unrecognized_Name                   = 112,
+	Bad_Certificate_Status_Response     = 113,
 	Bad_Certificate_Hash_Value_RESERVED = 114,
-	Unknown_Psk_Identity                = 115, // Fatal (optional, use Decrypt_Error)
-	Certificate_Required                = 116, // Fatal
-	General_Error                       = 117, // Fatal
-	No_Application_Protocol             = 120, // Fatal
+	Unknown_Psk_Identity                = 115,
+	Certificate_Required                = 116,
+	General_Error                       = 117,
+	No_Application_Protocol             = 120,
 }
 
 Handshake_Type :: enum u8 {
@@ -132,41 +131,40 @@ Handshake_Type :: enum u8 {
 }
 
 Extension_Type :: enum u16 {
-	Server_Name                            = 0,  // RFC 6066, 9261
-	Status_Request                         = 5,  // RFC 6066, 9846
-	Supported_Groups                       = 10, // RFC 7919, 9846
-	Signature_Algorithms                   = 13, // RFC 9846
-	Use_Srtp                               = 14, // RFC 5764
-	Heartbeat                              = 15, // RFC 6520
-	Application_Layer_Protocol_Negotiation = 16, // RFC 7301
-	Client_Certificate_Type                = 19, // RFC 7250
-	Server_Certificate_Type                = 20, // RFC 7250
-	Padding                                = 21, // RFC 7685
-	Compress_Certificate                   = 27, // RFC 8879
-	Record_Size_Limit                      = 28, // RFC 8449
-	Delegated_Credential                   = 34, // RFC 9345
-	Supported_Ekt_Ciphers                  = 39, // RFC 8870
-	Pre_Shared_Key                         = 41, // RFC 9846
-	Early_Data                             = 42, // RFC 9846
-	Supported_Versions                     = 43, // RFC 9846
-	Cookie                                 = 44, // RFC 9846
-	Psk_Key_Exchange_Modes                 = 45, // RFC 9846
-	Certificate_Authorities                = 47, // RFC 9846
-	Oid_Filters                            = 48, // RFC 9846
-	Post_Handshake_Auth                    = 49, // RFC 9846
-	Signature_Algorithms_Cert              = 50, // RFC 9846
-	Key_Share                              = 51, // RFC 9846
-	Transparency_Info                      = 52, // RFC 9162
-	External_Id_Hash                       = 55, // RFC 8844
-	External_Session_Id                    = 56, // RFC 8844
-	Quic_Transport_Parameters              = 57, // RFC 9001
-	Ticket_Request                         = 58, // RFC 9149
-	Ech_Outer_Extensions                   = 64768, // RFC 9849
-	Encrypted_Client_Hello                 = 65037, // RFC 9849
+	Server_Name                            = 0,
+	Status_Request                         = 5,
+	Supported_Groups                       = 10,
+	Signature_Algorithms                   = 13,
+	Use_Srtp                               = 14,
+	Heartbeat                              = 15,
+	Application_Layer_Protocol_Negotiation = 16,
+	Client_Certificate_Type                = 19,
+	Server_Certificate_Type                = 20,
+	Padding                                = 21,
+	Compress_Certificate                   = 27,
+	Record_Size_Limit                      = 28,
+	Delegated_Credential                   = 34,
+	Supported_Ekt_Ciphers                  = 39,
+	Pre_Shared_Key                         = 41,
+	Early_Data                             = 42,
+	Supported_Versions                     = 43,
+	Cookie                                 = 44,
+	Psk_Key_Exchange_Modes                 = 45,
+	Certificate_Authorities                = 47,
+	Oid_Filters                            = 48,
+	Post_Handshake_Auth                    = 49,
+	Signature_Algorithms_Cert              = 50,
+	Key_Share                              = 51,
+	Transparency_Info                      = 52,
+	External_Id_Hash                       = 55,
+	External_Session_Id                    = 56,
+	Quic_Transport_Parameters              = 57,
+	Ticket_Request                         = 58,
+	Ech_Outer_Extensions                   = 64768,
+	Encrypted_Client_Hello                 = 65037,
 
-	// TLS 1.2
-	Ec_Point_Formats                       = 11,    // RFC 8422
-	Renegotiaton_Info                      = 65281, // RFC 5746
+	Ec_Point_Formats                       = 11,
+	Renegotiaton_Info                      = 65281,
 }
 
 Key_Update_Request :: enum u8 {
@@ -242,7 +240,6 @@ ALERT_TO_ERROR := #sparse [Alert_Description]Error {
 	.General_Error                   = Protocol_Error.General_Error,
 	.No_Application_Protocol         = Protocol_Error.No_Application_Protocol,
 
-	// TLS 1.2
 	.Decryption_Failed_RESERVED          = Protocol_Error.General_Error,
 	.Decompression_Failure_RESERVED      = Protocol_Error.General_Error,
 	.No_Certificate_RESERVED             = Protocol_Error.General_Error,
@@ -274,14 +271,12 @@ SIGNATURE_SCHEME_HASH := #sparse [Signature_Scheme]hash.Algorithm {
 
 	.Ecdsa_Secp256r1_Sha256 = .SHA256,
 	.Ecdsa_Secp384r1_Sha384 = .SHA384,
-	// .Ecdsa_Secp521r1_Sha512 = .SHA512,
 
 	.Rsa_Pss_Rsae_Sha256 = .SHA256,
 	.Rsa_Pss_Rsae_Sha384 = .SHA384,
 	.Rsa_Pss_Rsae_Sha512 = .SHA512,
 
 	.Ed25519 = .Invalid,
-	// .Ed448   = .Invalid,
 
 	.Rsa_Pss_Pss_Sha256 = .SHA256,
 	.Rsa_Pss_Pss_Sha384 = .SHA384,
@@ -299,14 +294,12 @@ SIGNATURE_SCHEME_TO_X509_PUBLIC_KEY := #sparse [Signature_Scheme]x509.Public_Key
 
 	.Ecdsa_Secp256r1_Sha256 = .ECDSA_P256,
 	.Ecdsa_Secp384r1_Sha384 = .ECDSA_P384,
-	// .Ecdsa_Secp521r1_Sha512 = .ECDSA_P521,
 
 	.Rsa_Pss_Rsae_Sha256 = .RSA,
 	.Rsa_Pss_Rsae_Sha384 = .RSA,
 	.Rsa_Pss_Rsae_Sha512 = .RSA,
 
 	.Ed25519 = .Ed25519,
-	// .Ed448   = .Invalid,
 
 	.Rsa_Pss_Pss_Sha256 = .RSA,
 	.Rsa_Pss_Pss_Sha384 = .RSA,
@@ -318,42 +311,41 @@ SIGNATURE_SCHEME_TO_X509_PUBLIC_KEY := #sparse [Signature_Scheme]x509.Public_Key
 
 @(rodata)
 CERTIFICATE_FORBIDDEN_EXTENSIONS := #sparse [Extension_Type]bool {
-	.Signature_Algorithms      = false, // RFC 9846
-	.Status_Request            = false, // RFC 6066, 9846
-	.Compress_Certificate      = false, // RFC 8879
-	.Delegated_Credential      = false, // RFC 9345
-	.Certificate_Authorities   = false, // RFC 9846
-	.Oid_Filters               = false, // RFC 9846
-	.Signature_Algorithms_Cert = false, // RFC 9846
-	.Transparency_Info         = false, // RFC 9162
+	.Signature_Algorithms      = false,
+	.Status_Request            = false,
+	.Compress_Certificate      = false,
+	.Delegated_Credential      = false,
+	.Certificate_Authorities   = false,
+	.Oid_Filters               = false,
+	.Signature_Algorithms_Cert = false,
+	.Transparency_Info         = false,
 
-	.Server_Name                            = true,  // RFC 6066, 9261
-	.Supported_Groups                       = true, // RFC 7919, 9846
-	.Use_Srtp                               = true, // RFC 5764
-	.Heartbeat                              = true, // RFC 6520
-	.Application_Layer_Protocol_Negotiation = true, // RFC 7301
-	.Client_Certificate_Type                = true, // RFC 7250
-	.Server_Certificate_Type                = true, // RFC 7250
-	.Padding                                = true, // RFC 7685
-	.Record_Size_Limit                      = true, // RFC 8449
-	.Supported_Ekt_Ciphers                  = true, // RFC 8870
-	.Pre_Shared_Key                         = true, // RFC 9846
-	.Early_Data                             = true, // RFC 9846
-	.Supported_Versions                     = true, // RFC 9846
-	.Cookie                                 = true, // RFC 9846
-	.Psk_Key_Exchange_Modes                 = true, // RFC 9846
-	.Post_Handshake_Auth                    = true, // RFC 9846
-	.Key_Share                              = true, // RFC 9846
-	.External_Id_Hash                       = true, // RFC 8844
-	.External_Session_Id                    = true, // RFC 8844
-	.Quic_Transport_Parameters              = true, // RFC 9001
-	.Ticket_Request                         = true, // RFC 9149
-	.Ech_Outer_Extensions                   = true, // RFC 9849
-	.Encrypted_Client_Hello                 = true, // RFC 9849
+	.Server_Name                            = true,
+	.Supported_Groups                       = true,
+	.Use_Srtp                               = true,
+	.Heartbeat                              = true,
+	.Application_Layer_Protocol_Negotiation = true,
+	.Client_Certificate_Type                = true,
+	.Server_Certificate_Type                = true,
+	.Padding                                = true,
+	.Record_Size_Limit                      = true,
+	.Supported_Ekt_Ciphers                  = true,
+	.Pre_Shared_Key                         = true,
+	.Early_Data                             = true,
+	.Supported_Versions                     = true,
+	.Cookie                                 = true,
+	.Psk_Key_Exchange_Modes                 = true,
+	.Post_Handshake_Auth                    = true,
+	.Key_Share                              = true,
+	.External_Id_Hash                       = true,
+	.External_Session_Id                    = true,
+	.Quic_Transport_Parameters              = true,
+	.Ticket_Request                         = true,
+	.Ech_Outer_Extensions                   = true,
+	.Encrypted_Client_Hello                 = true,
 
-	// TLS 1.2
-	.Ec_Point_Formats                       = true, // RFC 8422
-	.Renegotiaton_Info                      = true, // RFC 5746
+	.Ec_Point_Formats                       = true,
+	.Renegotiaton_Info                      = true,
 }
 
 @(rodata)
@@ -368,7 +360,6 @@ ALPN_STRINGS := [Alpn_Protocols]string {
 	.Turn                = "stun.turn",
 	.Stun                = "stun.nat-discovery",
 	.Http_2              = "h2",
-	// Http_2_Tcp        = "h2c", (Not valid for TLS ALPN)
 	.Webrtc              = "webrtc",
 	.Confidential_Webrtc = "c-webrtc",
 	.Ftp                 = "ftp",
@@ -414,10 +405,6 @@ alert_to_error :: proc(level: Alert_Level, alert: Alert_Description) -> Error {
 	return ALERT_TO_ERROR[alert]
 }
 
-// The alert a peer sent. `level` and `description` are the two bytes of the
-// alert as they arrived: a level that is neither warning nor fatal is a
-// decode error (RFC 8446 section 6), and a description this package has no
-// error for is an internal error.
 @(require_results)
 peer_alert_error :: proc(level, description: u8) -> Protocol_Error {
 	if level != u8(Alert_Level.Warning) && level != u8(Alert_Level.Fatal) {
@@ -428,7 +415,8 @@ peer_alert_error :: proc(level, description: u8) -> Protocol_Error {
 		return .Internal_Error
 	}
 
-	if known, is_protocol := ALERT_TO_ERROR[Alert_Description(description)].(Protocol_Error); is_protocol {
+	if known, is_protocol := ALERT_TO_ERROR[Alert_Description(description)].(Protocol_Error);
+	   is_protocol {
 		return known
 	}
 
@@ -455,85 +443,42 @@ alert_to_level :: proc(alert: Alert_Description) -> Alert_Level {
 }
 
 Cipher_Suite :: enum u16 {
-	// TLS 1.3
 	TLS_AES_128_GCM_SHA256       = 0x1301,
 	TLS_AES_256_GCM_SHA384       = 0x1302,
 	TLS_CHACHA20_POLY1305_SHA256 = 0x1303,
-
-	// TLS_AES_128_CCM_SHA256   { 0x13,0x04 }
-	// TLS_AES_128_CCM_8_SHA256 { 0x13, 0x05 }
 }
 
 Signature_Scheme :: enum u16 {
-	// RSASSA-PKCS1-v1_5 algorithms
 	Rsa_Pkcs1_Sha256 = 0x0401,
 	Rsa_Pkcs1_Sha384 = 0x0501,
 	Rsa_Pkcs1_Sha512 = 0x0601,
 
-	// ECDSA algorithms
 	Ecdsa_Secp256r1_Sha256 = 0x0403,
 	Ecdsa_Secp384r1_Sha384 = 0x0503,
-	// Ecdsa_Secp521r1_Sha512 = 0x0603,
 
-	// RSASSA-PSS algorithms with public key OID rsaEncryption
 	Rsa_Pss_Rsae_Sha256 = 0x0804,
 	Rsa_Pss_Rsae_Sha384 = 0x0805,
 	Rsa_Pss_Rsae_Sha512 = 0x0806,
 
-	// EdDSA algorithms (Not allowed by CAB forum)
 	Ed25519 = 0x0807,
-	// Ed448   = 0x0808,
 
-	// RSASSA-PSS algorithms with public key OID RSASSA-PSS
 	Rsa_Pss_Pss_Sha256 = 0x0809,
 	Rsa_Pss_Pss_Sha384 = 0x080A,
 	Rsa_Pss_Pss_Sha512 = 0x080B,
 
-	// Legacy algorithms (Prohibited in CertificateVerify)
 	Rsa_Pkcs1_Sha1 = 0x0201,
 	Ecdsa_Sha1     = 0x0203,
-
-	// Reserved Code Points
-	// obsolete_RESERVED(0x0000..0x0200),
-	// dsa_sha1_RESERVED(0x0202),
-	// obsolete_RESERVED(0x0204..0x0400),
-	// dsa_sha256_RESERVED(0x0402),
-	// obsolete_RESERVED(0x0404..0x0500),
-	// dsa_sha384_RESERVED(0x0502),
-	// obsolete_RESERVED(0x0504..0x0600),
-	// dsa_sha512_RESERVED(0x0602),
-	// obsolete_RESERVED(0x0604..0x06FF),
-	// private_use(0xFE00..0xFFFF),
 }
 
 Named_Group :: enum u16 {
 	Unallocated_RESERVED = 0x0000,
 
-	// Elliptic Curve Groups (ECDHE)
-	// obsolete_RESERVED(0x0001..0x0016),
 	Secp256r1 = 0x0017,
 	Secp384r1 = 0x0018,
-	// secp521r1(0x0019),
-	// obsolete_RESERVED(0x001A..0x001C),
 	X25519 = 0x001D,
 	X448   = 0x001E,
 
-	// Finite Field Groups (DHE)
-	// ffdhe2048(0x0100),
-	// ffdhe3072(0x0101),
-	// ffdhe4096(0x0102),
-	// ffdhe6144(0x0103),
-	// ffdhe8192(0x0104),
-
-	// PQ/T Hybrid Key Agreement (RFC 10024)
 	X25519MLKEM768     = 0x11EC,
-	// SecP256r1MLKEM768(0x11EB),
-	// SecP384r1MLKEM1024(0x11ED),
-
-	// Reserved Code Points
-	// ffdhe_private_use(0x01FC..0x01FF),
-	// ecdhe_private_use(0xFE00..0xFEFF),
-	// obsolete_RESERVED(0xFF01..0xFF02),
 }
 
 @(rodata)
@@ -577,9 +522,6 @@ CIPHER_SUITES := []Cipher_Suite {
 	.TLS_AES_256_GCM_SHA384,
 	.TLS_AES_128_GCM_SHA256,
 }
-
-// Everyone is doomed to re-implement `mbuf`/`sk_buf` in one form or
-// another, and we are no different.
 
 Buffer :: struct {
 	b:   []byte,
@@ -673,7 +615,6 @@ buffer_write_opaque_bytes :: proc(buf: ^Buffer, b: []byte, $LEN_BYTES: int) -> i
 
 		buffer_write_u16(buf, u16(n)) or_return
 	case:
-		// We write no individual field that exceeds 2^16-1 bytes.
 		return io.Error.Unsupported
 	}
 
@@ -689,14 +630,14 @@ AEAD_TAG_SIZE :: 16
 ZEROES: [hash.MAX_DIGEST_SIZE]byte
 
 AEAD_REKEY_SEQ := #partial [aead.Algorithm]u64 {
-	.AES_GCM_128      = 1 << 24, // < 2^24.5
-	.AES_GCM_256      = 1 << 24, // < 2^24.5
+	.AES_GCM_128      = 1 << 24,
+	.AES_GCM_256      = 1 << 24,
 	.CHACHA20POLY1305 = 1 << 63,
 }
 
 AEAD_ABORT_SEQ := #partial [aead.Algorithm]u64 {
-	.AES_GCM_128      = 23726566, // ~= 2^24.5
-	.AES_GCM_256      = 23726566, // ~= 2^24.5
+	.AES_GCM_128      = 23726566,
+	.AES_GCM_256      = 23726566,
 	.CHACHA20POLY1305 = 0,
 }
 
@@ -723,9 +664,8 @@ init_ephemeral_keys :: proc(keys: ^Ephemeral_Keys, supported_groups: []Named_Gro
 				return false
 			}
 
-			if !ecdh.private_key_generate(&keys.secp256r1_priv, .SECP256R1) {
-				return false
-			}
+			generated := ecdh.private_key_generate(&keys.secp256r1_priv, .SECP256R1)
+			ensure(generated, "tls: a key share cannot fail to generate")
 
 			did_generate = true
 		case .Secp384r1:
@@ -733,9 +673,8 @@ init_ephemeral_keys :: proc(keys: ^Ephemeral_Keys, supported_groups: []Named_Gro
 				return false
 			}
 
-			if !ecdh.private_key_generate(&keys.secp384r1_priv, .SECP384R1) {
-				return false
-			}
+			generated := ecdh.private_key_generate(&keys.secp384r1_priv, .SECP384R1)
+			ensure(generated, "tls: a key share cannot fail to generate")
 
 			did_generate = true
 		case .X25519:
@@ -743,9 +682,8 @@ init_ephemeral_keys :: proc(keys: ^Ephemeral_Keys, supported_groups: []Named_Gro
 				return false
 			}
 
-			if !ecdh.private_key_generate(&keys.x25519_priv, .X25519) {
-				return false
-			}
+			generated := ecdh.private_key_generate(&keys.x25519_priv, .X25519)
+			ensure(generated, "tls: a key share cannot fail to generate")
 
 			did_generate = true
 		case .X448:
@@ -753,9 +691,8 @@ init_ephemeral_keys :: proc(keys: ^Ephemeral_Keys, supported_groups: []Named_Gro
 				return false
 			}
 
-			if !ecdh.private_key_generate(&keys.x448_priv, .X448) {
-				return false
-			}
+			generated := ecdh.private_key_generate(&keys.x448_priv, .X448)
+			ensure(generated, "tls: a key share cannot fail to generate")
 
 			did_generate = true
 		case .X25519MLKEM768:
@@ -763,13 +700,14 @@ init_ephemeral_keys :: proc(keys: ^Ephemeral_Keys, supported_groups: []Named_Gro
 				return false
 			}
 
-			if !ecdh.private_key_generate(&keys.pqt_x25519_priv, .X25519) {
-				return false
-			}
+			generated := ecdh.private_key_generate(&keys.pqt_x25519_priv, .X25519)
+			ensure(generated, "tls: a key share cannot fail to generate")
 
-			if !mlkem.decapsulation_key_generate(&keys.pqt_x25519mlkem768_decaps, .ML_KEM_768) {
-				return false
-			}
+			generated = mlkem.decapsulation_key_generate(
+				&keys.pqt_x25519mlkem768_decaps,
+				.ML_KEM_768,
+			)
+			ensure(generated, "tls: a key share cannot fail to generate")
 
 			did_generate = true
 		case:
@@ -812,10 +750,8 @@ update_handshake_keys :: proc(keys: ^Handshake_Keys, entropy: []byte) {
 	secret := handshake_keys_secret(keys)
 	empty_transcript_hash := keys.zero_hash[:len(secret)]
 
-	// secret = Derive-Secret(secret, "derived", "")
 	schedule_expand(keys.hash, secret, LABEL_DERIVED, empty_transcript_hash, secret)
 
-	// secret = HKDF-Extract(secret, entropy)
 	hkdf.extract(keys.hash, secret, entropy, secret)
 }
 
@@ -829,7 +765,6 @@ update_handshake_keys_ephemeral :: proc(
 		return false
 	}
 
-	// This is large enough till we support SecP384r1MLKEM1024.
 	shared_secret_buf: [64]byte = ---
 	defer crypto.zero_explicit(&shared_secret_buf, size_of(shared_secret_buf))
 
@@ -847,7 +782,11 @@ update_handshake_keys_ephemeral :: proc(
 		shared_secret = shared_secret_buf[:]
 
 		kem_secret := shared_secret[:mlkem.SHARED_SECRET_SIZE]
-		mlkem.decaps(&private_keys.pqt_x25519mlkem768_decaps, public_key_bytes[:kem_sz], kem_secret) or_return
+		mlkem.decaps(
+			&private_keys.pqt_x25519mlkem768_decaps,
+			public_key_bytes[:kem_sz],
+			kem_secret,
+		) or_return
 
 		ecdh_secret := shared_secret[mlkem.SHARED_SECRET_SIZE:]
 		ecdh.public_key_set_bytes(&public_key, .X25519, public_key_bytes[kem_sz:]) or_return
@@ -898,7 +837,6 @@ Connection_Secrets :: struct {
 	hash: hash.Algorithm,
 	aead: aead.Algorithm,
 
-	// Debugging.
 	client_random:        [RANDOM_SIZE]byte,
 	unsafe_secret_logger: ^os.File,
 	allocator:            runtime.Allocator,
@@ -996,7 +934,6 @@ finished_connection_secrets :: proc(
 	transcript_hash := transcript_hash_buf[:hash_len]
 	hash.final(running_hash, transcript_hash)
 
-	// Derive the master secret.
 	update_handshake_keys(handshake_keys, zeroes)
 
 	secret_client := secrets.client_secret[:hash_len]
@@ -1029,7 +966,7 @@ can_update_connection_secret :: proc(
 	is_send: bool,
 ) -> bool {
 	AEAD_MAX_EPOCH := #partial [aead.Algorithm]u64 {
-		.AES_GCM_128 = (1 << 48), // 4.7.3
+		.AES_GCM_128 = (1 << 48),
 		.AES_GCM_256 = 0,
 		.CHACHA20POLY1305 = 0,
 	}
@@ -1142,7 +1079,12 @@ update_connection_aead :: proc(
 	aead_state.gen += 1
 }
 
-derive_connection_finished :: proc(secrets: ^Connection_Secrets, transcript_hash: ^hash.Context, dst: []byte, is_client: bool) {
+derive_connection_finished :: proc(
+	secrets: ^Connection_Secrets,
+	transcript_hash: ^hash.Context,
+	dst: []byte,
+	is_client: bool,
+) {
 	tmp: [hash.MAX_DIGEST_SIZE]byte
 	defer crypto.zero_explicit(&tmp, size_of(tmp))
 
@@ -1164,7 +1106,12 @@ derive_connection_finished :: proc(secrets: ^Connection_Secrets, transcript_hash
 }
 
 @(require_results)
-verify_connection_finished :: proc(secrets: ^Connection_Secrets, transcript_hash: ^hash.Context, verify_data: []byte, is_client: bool) -> bool {
+verify_connection_finished :: proc(
+	secrets: ^Connection_Secrets,
+	transcript_hash: ^hash.Context,
+	verify_data: []byte,
+	is_client: bool,
+) -> bool {
 	tmp: [hash.MAX_DIGEST_SIZE]byte
 
 	hash_len := hash.DIGEST_SIZES[secrets.hash]
@@ -1181,8 +1128,5 @@ clear_connection_secrets :: proc(secrets: ^Connection_Secrets) {
 	aead.reset(&secrets.client_aead.ctx)
 	aead.reset(&secrets.server_aead.ctx)
 
-	if secrets.unsafe_secret_logger != nil {
-		os.close(secrets.unsafe_secret_logger)
-		secrets.unsafe_secret_logger = nil
-	}
+	secrets.unsafe_secret_logger = nil
 }

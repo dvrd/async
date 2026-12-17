@@ -6,68 +6,6 @@ import "shared:async/budget"
 import "core:testing"
 import "shared:async/http/hpack"
 
-// DATA notifications own no bytes: they fold into an unborrowed tail event
-// of the same stream until one ends it, a borrowed head takes no more, and
-// releasing one returns only its stream lifetime.
-@(test)
-h2_event_data_folds_and_borrow :: proc(t: ^testing.T) {
-	root, re := budget.create_root({bytes = 1_000_000, streams = 1})
-	assert(re == .None)
-	resources: Resources
-	assert(resources_init(&resources, root, rt.heap_allocator()) == nil)
-	lifetime, le := stream_lifetime_create(&resources)
-	assert(le == nil)
-	state: Event_State
-	assert(events_init(&state, 77, 2, resources_allocator(&resources)) == nil)
-	one := Stream_Handle{77, 0, 1, 1}
-	three := Stream_Handle{77, 1, 1, 3}
-	assert(events_enqueue_data(&state, {stream = one, wire_stream_id = 1, octets = 3}, lifetime) == nil)
-	assert(events_enqueue_data(&state, {stream = one, wire_stream_id = 1, octets = 4}, lifetime) == nil)
-	stats, _ := events_stats(&state)
-	testing.expect_value(t, stats.count, 1)
-	testing.expect(t, events_enqueue_data(&state, {wire_stream_id = 0, octets = 1}) == .Invalid_Input)
-	view, ok := events_poll(&state)
-	testing.expect(t, ok)
-	payload, is_data := view.payload.(Data_Event)
-	testing.expect(t, is_data && payload.octets == 7 && payload.stream == one)
-	testing.expect(t, events_destroy(&state) != nil)
-	// The borrowed head takes no more octets; another stream's go behind it.
-	testing.expect(t, events_data_room(&state, one, 5))
-	assert(events_enqueue_data(&state, {stream = one, wire_stream_id = 1, octets = 5}, lifetime) == nil)
-	stats, _ = events_stats(&state)
-	testing.expect_value(t, stats.count, 2)
-	testing.expect(t, !events_data_room(&state, three, 1))
-	// The tail folds no octets whose sum passes u32: no room, and no fold.
-	testing.expect(t, !events_data_room(&state, one, max(u32)))
-	testing.expect(t, events_enqueue_data(&state, {stream = one, wire_stream_id = 1, octets = max(u32)}) == HTTP2_Error.Limit_Exceeded)
-	testing.expect(t, events_enqueue_data(&state, {stream = three, wire_stream_id = 3, octets = 1}) == HTTP2_Error.Limit_Exceeded)
-	assert(events_release(&state, view.token) == nil)
-	testing.expect(t, events_release(&state, view.token) != nil)
-	view, ok = events_poll(&state)
-	testing.expect(t, ok && view.payload.(Data_Event).octets == 5)
-	assert(events_release(&state, view.token) == nil)
-	assert(events_destroy(&state) == nil)
-	stream_lifetime_release(&lifetime)
-	resources_destroy(&resources)
-	snapshot, _ := budget.snapshot(root)
-	testing.expect_value(t, snapshot.used, budget.Usage{})
-	budget.release_scope(&root)
-	// Generic ring borrowing is also enforced at the public connection boundary.
-	connection: Connection
-	assert(
-		connection_init(&connection, connection_fixture_config(.Client), {header_sections = 1}, rt.heap_allocator()) ==
-		nil,
-	)
-	assert(events_enqueue(&connection._state._events, Ping_Ack_Event{}) == nil)
-	borrow, borrowed := connection_poll(&connection)
-	testing.expect(t, borrowed)
-	testing.expect(t, connection_destroy(&connection) != nil)
-	assert(connection_event_release(&connection, borrow.token) == nil)
-	assert(connection_destroy(&connection) == nil)
-}
-
-// Protocol initial values come from RFC9113 5.2/6.5.2, independently of local
-// finite admission. This gate tests actual pure normalization/validation only.
 @(test)
 h2_api_contract :: proc(t: ^testing.T) {
 	context.allocator = mem.panic_allocator()
@@ -95,7 +33,6 @@ h2_api_contract :: proc(t: ^testing.T) {
 	testing.expect_value(t, bad_role, HTTP2_Error.Invalid_Config)
 	_, bad_config_role := config_resolve({role = Role(255)})
 	testing.expect_value(t, bad_config_role, HTTP2_Error.Invalid_Config)
-	// Admission0 remains0 even if metadata capacity is much larger.
 	zero := DEFAULT_LIMITS
 	zero.streams, zero.reserved_streams, zero.header_fields = 0, 0, 0
 	zero.header_block_bytes, zero.header_list_bytes, zero.hpack_table_bytes = 0, 0, 0
@@ -114,8 +51,7 @@ h2_api_contract :: proc(t: ^testing.T) {
 		testing.expect_value(t, e, HTTP2_Error.Invalid_Config)
 	}
 
-	// Every configured dimension rejects signed/overflow-sized local values.
-	for dimension in 0 ..< 17 {
+	for dimension in 0 ..< 16 {
 		for value in ([2]int{-1, max(int)}) {
 			limits := DEFAULT_LIMITS
 
@@ -139,20 +75,18 @@ h2_api_contract :: proc(t: ^testing.T) {
 			case 8:
 				limits.body_chunks = value
 			case 9:
-				limits.events = value
-			case 10:
 				limits.control_frames = value
-			case 11:
+			case 10:
 				limits.pending_settings = value
-			case 12:
+			case 11:
 				limits.pending_pings = value
-			case 13:
+			case 12:
 				limits.continuation_frames = value
-			case 14:
+			case 13:
 				limits.work_per_feed = value
-			case 15:
+			case 14:
 				limits.unproductive_refund = value
-			case 16:
+			case 15:
 				limits.receive_window_bytes = value
 			}
 
@@ -173,7 +107,6 @@ h2_api_contract :: proc(t: ^testing.T) {
 		testing.expect_value(t, limits_validate(limits), HTTP2_Error.Invalid_Config)
 	}
 
-	// HPACK hard bounds must match outer config rather than fail much later.
 	limits := DEFAULT_LIMITS
 	limits.hpack_table_bytes = int(hpack.MAX_TABLE_BYTES) + 1
 	testing.expect_value(t, limits_validate(limits), HTTP2_Error.Invalid_Config)
@@ -209,128 +142,6 @@ h2_api_contract :: proc(t: ^testing.T) {
 	testing.expect_value(t, hpack.limits_validate(hp), .Invalid_Config)
 }
 
-@(private = "file")
-defer_window_updates :: proc(capture: ^Test_Receive_Capture) -> int {
-	count, at := 0, 0
-
-	for at + 9 <= capture.output_n {
-		wire := capture.output[at:]
-		n := int(wire[0]) << 16 | int(wire[1]) << 8 | int(wire[2])
-
-		if wire[3] == 8 {
-			count += 1
-		}
-
-		at += 9 + n
-	}
-
-	return count
-}
-
-// Feeds until the engine has nothing more to do without the event being taken.
-@(private = "file")
-defer_settle :: proc(c: ^Connection, capture: ^Test_Receive_Capture, wire: []u8) {
-	at := 0
-
-	for _ in 0 ..< 4096 {
-		fed := connection_feed(c, wire[at:], 0)
-		assert(fed.error == nil)
-		at += fed.consumed
-		flushed := connection_flush(c, 0)
-		assert(flushed.error == nil)
-		progress := test_receive_output(c, capture)
-
-		if at == len(wire) && fed.work_used == 0 && flushed.work_used == 0 && !progress {
-			return
-		}
-	}
-}
-
-@(test)
-h2_deferred_event_is_polled_again_and_keeps_its_credit :: proc(t: ^testing.T) {
-	c: Connection
-	config := test_receive_config(.Server)
-	limits, _ := config.limits.?
-	limits.events = 8
-	config.limits = limits
-	assert(connection_init(&c, config, {}, rt.heap_allocator()) == nil)
-	capture: Test_Receive_Capture
-	block: [64]u8
-	n := test_receive_request(block[:])
-	wire: Test_Receive_Wire
-	test_receive_preface(&wire, .Server)
-	test_receive_frame(&wire, 1, FLAG_END_HEADERS, 1, block[:n])
-	test_receive_frame(&wire, 0, FLAG_END_STREAM, 1, []u8{'a', 'b', 'c'})
-	defer_settle(&c, &capture, wire.bytes[:wire.n])
-
-	// Release everything ahead of the DATA event.
-	first: Event_View
-	found := false
-
-	for _ in 0 ..< 8 {
-		view, ok := connection_poll(&c)
-
-		if !ok {
-			break
-		}
-
-		if _, is_data := view.payload.(Data_Event); is_data {
-			first, found = view, true
-			break
-		}
-
-		assert(connection_event_release(&c, view.token) == nil)
-	}
-
-	if !testing.expect(t, found, "no DATA event") {
-		assert(connection_destroy(&c) == nil)
-		return
-	}
-
-	// While borrowed, nothing else can be polled.
-	_, again := connection_poll(&c)
-	testing.expect(t, !again)
-	stats, _ := connection_stats(&c)
-	testing.expect(t, stats.event_borrowed)
-	testing.expect_value(t, connection_event_defer(&c, first.token), nil)
-	stats, _ = connection_stats(&c)
-	testing.expect(t, !stats.event_borrowed)
-	// The borrow is over, so a second defer has nothing to end.
-	testing.expect_value(t, connection_event_defer(&c, first.token), HTTP2_Error.Invalid_State)
-
-	// Deferring returned no flow-control credit, nor held any.
-	capture.output_n = 0
-	defer_settle(&c, &capture, nil)
-	testing.expect_value(t, defer_window_updates(&capture), 0)
-	testing.expect_value(t, c._state._inbound._receive_held, i64(0))
-
-	second, polled := connection_poll(&c)
-	testing.expect(t, polled && second.token == first.token)
-	first_data, _ := first.payload.(Data_Event)
-	second_data, is_data := second.payload.(Data_Event)
-	testing.expect(t, is_data && second_data.stream == first_data.stream && second_data.octets == 3)
-
-	// Releasing it returns no credit: the octets wait in the stream's buffer
-	// until read. Reading them is what returns it: below half the connection
-	// window it is held for the next WINDOW_UPDATE (the stream ended, so it
-	// needs none).
-	assert(connection_event_release(&c, second.token) == nil)
-	defer_settle(&c, &capture, nil)
-	testing.expect_value(t, test_receive_credit_total(&c, &capture, .Server, 0), u64(0))
-	body: [8]u8
-	got, read := connection_read(&c, second_data.stream, body[:])
-	testing.expect(t, read == nil && string(body[:got]) == "abc")
-	defer_settle(&c, &capture, nil)
-	testing.expect_value(t, test_receive_credit_total(&c, &capture, .Server, 0), u64(3))
-	testing.expect_value(t, connection_event_defer(&c, second.token), HTTP2_Error.Invalid_State)
-	invalid: Connection
-	testing.expect_value(t, connection_event_defer(&invalid, second.token), HTTP2_Error.Invalid_State)
-	assert(connection_destroy(&c) == nil)
-}
-
-// The stream window defaults to 64 KiB and its maximum to a quarter of the
-// connection budget; both stay within the budget, and the maximum is never
-// below the window.
 @(test)
 h2_stream_receive_window_effective_bounds :: proc(t: ^testing.T) {
 	limits := DEFAULT_LIMITS
@@ -361,8 +172,6 @@ h2_stream_receive_window_effective_bounds :: proc(t: ^testing.T) {
 	}
 }
 
-// The smallest DATA frame a window may cut is 1 KiB by default, the
-// configured value otherwise, and at most the protocol's initial frame size.
 @(test)
 h2_data_frame_min_effective_bounds :: proc(t: ^testing.T) {
 	limits := DEFAULT_LIMITS
@@ -393,15 +202,9 @@ foundation_usage :: proc(scope: budget.Scope, streams: u64) {
 }
 
 foundation_scalar :: proc(a: mem.Allocator, track: ^mem.Tracking_Allocator) {
-	root, e := budget.create_root({bytes = 1_000_000, streams = 2}, a)
-	assert(e == .None)
-	resources: Resources
-	assert(resources_init(&resources, root, a) == nil)
-	life, le := stream_lifetime_create(&resources)
-	assert(le == nil)
 	owner_id := foundation_owner_id(a)
-	state: Event_State
-	assert(events_init(&state, owner_id, 1, a) == nil)
+	state: Connection_State
+	state._streams._owner_id = owner_id
 	valid := Not_Processed_Event {
 		stream         = {owner_id, 0, 1, 5},
 		wire_stream_id = 5,
@@ -425,50 +228,31 @@ foundation_scalar :: proc(a: mem.Allocator, track: ^mem.Tracking_Allocator) {
 	count := track.total_allocation_count
 
 	for value in bad {
-		assert(events_enqueue(&state, value, life) != nil)
-		stats, ok := events_stats(&state)
-		assert(ok && stats.count == 0)
-		foundation_usage(root, 1)
+		assert(sink_publish(&state, value) != nil)
+		assert(state._sink._pending == nil)
 	}
 
-	assert(events_enqueue(&state, valid, life) == nil)
-	assert(events_enqueue(&state, Ready_Event{}, life) != nil)
+	assert(sink_publish(&state, valid) == nil)
+	assert(sink_publish(&state, Ready_Event{}) != nil)
 	assert(track.total_allocation_count == count)
-	stream_lifetime_release(&life)
-	resources_destroy(&resources)
-	foundation_usage(root, 1)
-	view, ok := events_poll(&state)
-	assert(ok)
-	#partial switch value in view.payload {case Not_Processed_Event:
+	#partial switch value in state._sink._pending {case Not_Processed_Event:
 		assert(value == valid); case:
 		assert(false)
 	}
 
-	assert(events_release(&state, view.token) == nil)
-	foundation_usage(root, 0)
-	assert(events_release(&state, view.token) != nil)
+	state._sink._pending = nil
 	refused := valid
 	refused.reason = .Peer_Refused
 	refused.code = .Refused_Stream
 	refused.last_stream_id = 0
-	assert(events_enqueue(&state, refused, nil) == nil)
-	refused_view, rf := events_poll(&state)
-	assert(rf)
-	#partial switch value in refused_view.payload {case Not_Processed_Event:
+	assert(sink_publish(&state, refused) == nil)
+	#partial switch value in state._sink._pending {case Not_Processed_Event:
 		assert(value == refused); case:
 		assert(false)
 	}
 
-	assert(events_release(&state, refused_view.token) == nil)
-	// Existing omitted and explicit nil optional arguments keep legacy behavior.
-	assert(events_enqueue(&state, Ready_Event{}) == nil)
-	v, _ := events_poll(&state)
-	assert(events_release(&state, v.token) == nil)
-	assert(events_enqueue(&state, Reset_Event{}, nil) == nil)
-	assert(events_destroy(&state) == nil)
-	s, _ := budget.snapshot(root)
-	assert(s.used == budget.Usage{})
-	budget.release_scope(&root)
+	sink_destroy(&state._sink)
+	assert(state._sink._pending == nil)
 }
 
 foundation_promise_take :: proc(a: mem.Allocator, track: ^mem.Tracking_Allocator) {
@@ -514,8 +298,8 @@ foundation_promise_take :: proc(a: mem.Allocator, track: ^mem.Tracking_Allocator
 	summary, se := headers_validate(fields, .Request)
 	assert(se == nil)
 	owner_id := foundation_owner_id(a)
-	state: Event_State
-	assert(events_init(&state, owner_id, 1, a) == nil)
+	state: Connection_State
+	state._streams._owner_id = owner_id
 	event := Promise_Event {
 		parent             = {owner_id, 0, 1, 1},
 		wire_stream_id     = 1,
@@ -524,74 +308,30 @@ foundation_promise_take :: proc(a: mem.Allocator, track: ^mem.Tracking_Allocator
 	}
 
 	count := track.total_allocation_count
-	assert(events_enqueue(&state, Ready_Event{}) == nil)
-	assert(events_enqueue_headers(&state, event, &owner, parent) != nil)
+	assert(sink_publish(&state, Ready_Event{}) == nil)
+	assert(sink_publish_headers(&state, event, &owner) != nil)
 	intact, ir := headers_owner_fields(&owner)
 	assert(ir && len(intact) == 4)
-	full, _ := events_poll(&state)
-	assert(events_release(&state, full.token) == nil)
+	state._sink._pending = nil
 	malformed := event
 	malformed.summary.method = "NOT_BORROWED"
-	assert(events_enqueue_headers(&state, malformed, &owner, parent) != nil)
+	assert(sink_publish_headers(&state, malformed, &owner) != nil)
 	intact, ir = headers_owner_fields(&owner)
 	assert(ir && len(intact) == 4)
-	assert(events_enqueue_headers(&state, event, &owner, parent) == nil)
+	assert(sink_publish_headers(&state, event, &owner) == nil)
+	_, kept := headers_owner_fields(&owner)
+	assert(!kept)
 	assert(track.total_allocation_count == count)
 	stream_lifetime_release(&parent)
 	stream_lifetime_release(&child)
 	resources_destroy(&resources)
 	detached_pool_release(&pool)
 	hpack.decoder_destroy(&decoder)
-	foundation_usage(root, 2)
-	v, ok := events_poll(&state)
-	assert(ok)
-	taken: Headers_Owner
-	assert(events_headers_take(&state, v.token, &taken) == nil)
 	foundation_usage(root, 1)
-	assert(events_destroy(&state) == nil)
-	f, fr := headers_owner_fields(&taken)
-	assert(fr && len(f) == 4 && f[3].value == "a")
-	assert(headers_owner_destroy(&taken) == nil)
+	pending, published := state._sink._pending.(Promise_Event)
+	assert(published && len(pending.summary.fields) == 4 && pending.summary.fields[3].value == "a")
+	sink_destroy(&state._sink)
 	foundation_usage(root, 0)
-	s, _ := budget.snapshot(root)
-	assert(s.used == budget.Usage{})
-	budget.release_scope(&root)
-}
-
-// DATA notifications own no bytes (the stream's receive buffer does): a
-// released one gives back only its stream lifetime, and consecutive ones of
-// one stream fold into the queue's tail until one ends the stream.
-foundation_event_physical_free :: proc(a: mem.Allocator) {
-	root, e := budget.create_root({bytes = 1_000_000, streams = 2}, a)
-	assert(e == .None)
-	resources: Resources
-	assert(resources_init(&resources, root, a) == nil)
-	parent, pe := stream_lifetime_create(&resources)
-	assert(pe == nil)
-	child, ce := stream_lifetime_create(&resources)
-	assert(ce == nil)
-	owner_id := foundation_owner_id(a)
-	state := new(Event_State, a)
-	assert(events_init(state, owner_id, 2, a) == nil)
-	assert(events_enqueue_data(state, {wire_stream_id = 1, octets = 3}, child) == nil)
-	assert(events_enqueue_data(state, {wire_stream_id = 1, octets = 4, end_stream = true}, child) == nil)
-	folded, _ := events_stats(state)
-	assert(folded.count == 1)
-	assert(events_enqueue_data(state, {wire_stream_id = 1, octets = 5}, child) == nil)
-	assert(events_enqueue(state, Stream_End_Event{}, parent) == HTTP2_Error.Limit_Exceeded)
-	stream_lifetime_release(&parent)
-	stream_lifetime_release(&child)
-	resources_destroy(&resources)
-	view, ok := events_poll(state)
-	assert(ok)
-	first := view.payload.(Data_Event)
-	assert(first.octets == 7 && first.end_stream)
-	assert(events_release(state, view.token) == nil)
-	view, ok = events_poll(state)
-	assert(ok && view.payload.(Data_Event).octets == 5)
-	assert(events_release(state, view.token) == nil)
-	assert(events_destroy(state) == nil)
-	free(state, a)
 	s, _ := budget.snapshot(root)
 	assert(s.used == budget.Usage{})
 	budget.release_scope(&root)
@@ -614,8 +354,6 @@ h2_retained_event_ownership :: proc(t: ^testing.T) {
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	a := mem.tracking_allocator(&track)
 	foundation_promise_take(a, &track)
-	testing.expect_value(t, track.current_memory_allocated, i64(0))
-	foundation_event_physical_free(a)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 	testing.expect_value(t, len(track.bad_free_array), 0)
 	mem.tracking_allocator_destroy(&track)
@@ -662,4 +400,285 @@ h2_receive_window_effective_bounds :: proc(t: ^testing.T) {
 	testing.expect_value(t, receive_window_effective(limits), i64(1 << 20))
 	limits.retained_body_bytes = 300000
 	testing.expect_value(t, receive_window_effective(limits), i64(300000))
+}
+
+Event_Recorder :: struct {
+	events: [dynamic]Event_Payload,
+	next:   int,
+	owned:  [dynamic][]u8,
+	fields: [dynamic][]hpack.Field,
+}
+
+recorder_attach :: proc(c: ^Connection, r: ^Event_Recorder) {
+	heap := rt.heap_allocator()
+	r.events = make([dynamic]Event_Payload, 0, 16, heap)
+	r.owned = make([dynamic][]u8, 0, 16, heap)
+	r.fields = make([dynamic][]hpack.Field, 0, 4, heap)
+	assert(connection_sink(c, recorder_sink, r) == nil)
+}
+
+recorder_sink :: proc(user: rawptr, event: ^Event_Payload) {
+	r := cast(^Event_Recorder)user
+	recorded := event^
+
+	#partial switch &value in recorded {
+	case Headers_Event:
+		value.summary = recorder_summary(r, value.summary)
+	case Promise_Event:
+		value.summary = recorder_summary(r, value.summary)
+	case Goaway_Event:
+		value.debug = recorder_bytes(r, value.debug)
+	}
+
+	append(&r.events, recorded)
+}
+
+recorder_next :: proc(r: ^Event_Recorder) -> (Event_Payload, bool) {
+	if r.next == len(r.events) {
+		return nil, false
+	}
+
+	r.next += 1
+	return r.events[r.next - 1], true
+}
+
+recorder_destroy :: proc(r: ^Event_Recorder) {
+	for bytes in r.owned {
+		delete(bytes, rt.heap_allocator())
+	}
+
+	for fields in r.fields {
+		delete(fields, rt.heap_allocator())
+	}
+
+	delete(r.owned)
+	delete(r.fields)
+	delete(r.events)
+	r^ = {}
+}
+
+recorder_bytes :: proc(r: ^Event_Recorder, source: []u8) -> []u8 {
+	if len(source) == 0 {
+		return nil
+	}
+
+	copied := make([]u8, len(source), rt.heap_allocator())
+	copy(copied, source)
+	append(&r.owned, copied)
+	return copied
+}
+
+recorder_text :: proc(r: ^Event_Recorder, source: string) -> string {
+	return string(recorder_bytes(r, transmute([]u8)source))
+}
+
+recorder_summary :: proc(r: ^Event_Recorder, summary: Header_Summary) -> Header_Summary {
+	copied := summary
+	fields := make([]hpack.Field, len(summary.fields), rt.heap_allocator())
+	append(&r.fields, fields)
+
+	for field, i in summary.fields {
+		fields[i] = { recorder_text(r, field.name), recorder_text(r, field.value), field.never_indexed }
+	}
+
+	copied.fields = fields
+	copied.tokens = recorder_bytes(r, summary.tokens)
+
+	for text in ([5]^string{ &copied.method, &copied.scheme, &copied.authority, &copied.path, &copied.protocol }) {
+		text^ = recorder_rebind(r, summary.fields, fields, text^)
+	}
+
+	return copied
+}
+
+recorder_rebind :: proc(r: ^Event_Recorder, source, copied: []hpack.Field, text: string) -> string {
+	for field, i in source {
+		if raw_data(field.value) == raw_data(text) && len(field.value) == len(text) {
+			return copied[i].value
+		}
+	}
+
+	return recorder_text(r, text)
+}
+
+sink_fixture_config :: proc() -> Config {
+	config := connection_fixture_config(.Server)
+	limits := config.limits.?
+	limits.header_fields, limits.header_list_bytes = 8, 512
+	config.limits = limits
+	return config
+}
+
+sink_request_wire :: proc(wire: ^Test_Receive_Wire) {
+	block: [64]u8
+	n := test_receive_request(block[:])
+	test_receive_preface(wire, .Server)
+	test_receive_frame(wire, 1, FLAG_END_HEADERS, 1, block[:n])
+	test_receive_frame(wire, 0, FLAG_END_STREAM, 1, []u8{'a', 'b', 'c'})
+}
+
+@(test)
+h2_sink_delivers_each_event_as_the_frame_is_read :: proc(t: ^testing.T) {
+	c: Connection
+	assert(connection_init(&c, sink_fixture_config(), {}, rt.heap_allocator()) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	wire: Test_Receive_Wire
+	sink_request_wire(&wire)
+	fed := connection_feed(&c, wire.bytes[:wire.n], max(u32(MAX_LOCAL_ITEMS), 4096))
+	testing.expect_value(t, fed.error, nil)
+	testing.expect_value(t, fed.consumed, wire.n)
+
+	kinds: [dynamic]typeid
+	defer delete(kinds)
+	head: Headers_Event
+	data: Data_Event
+
+	for event in recorder.events {
+		append(&kinds, reflect_union_variant(event))
+		#partial switch value in event {
+		case Headers_Event:
+			head = value
+		case Data_Event:
+			data = value
+		}
+	}
+
+	testing.expect_value(t, len(kinds), 5)
+	if len(kinds) == 5 {
+		testing.expect_value(t, kinds[0], typeid_of(Peer_Settings_Event))
+		testing.expect_value(t, kinds[1], typeid_of(Ready_Event))
+		testing.expect_value(t, kinds[2], typeid_of(Headers_Event))
+		testing.expect_value(t, kinds[3], typeid_of(Data_Event))
+		testing.expect_value(t, kinds[4], typeid_of(Stream_End_Event))
+	}
+
+	testing.expect_value(t, head.summary.method, "CUSTOM")
+	testing.expect_value(t, len(head.summary.fields), 7)
+	testing.expect_value(t, data.octets, u32(3))
+	testing.expect(t, data.end_stream)
+	testing.expect_value(t, data.stream, head.stream)
+	recorder_destroy(&recorder)
+	assert(connection_destroy(&c) == nil)
+}
+
+reflect_union_variant :: proc(event: Event_Payload) -> typeid {
+	switch _ in event {
+	case Ready_Event:
+		return Ready_Event
+	case Headers_Event:
+		return Headers_Event
+	case Data_Event:
+		return Data_Event
+	case Stream_End_Event:
+		return Stream_End_Event
+	case Reset_Event:
+		return Reset_Event
+	case Promise_Event:
+		return Promise_Event
+	case Peer_Settings_Event:
+		return Peer_Settings_Event
+	case Ping_Ack_Event:
+		return Ping_Ack_Event
+	case Goaway_Event:
+		return Goaway_Event
+	case Terminal_Event:
+		return Terminal_Event
+	case Not_Processed_Event:
+		return Not_Processed_Event
+	}
+
+	return nil
+}
+
+Reentrant_Sink :: struct {
+	c:                                    ^Connection,
+	feed, lifecycle, destroy, sink, reset: Error,
+	read:                                 int,
+	read_error:                           Error,
+	headers:                              int,
+}
+
+reentrant_sink :: proc(user: rawptr, event: ^Event_Payload) {
+	r := cast(^Reentrant_Sink)user
+
+	#partial switch value in event {
+	case Headers_Event:
+		r.headers += 1
+		r.feed = connection_feed(r.c, nil).error
+		r.lifecycle = connection_lifecycle(r.c).error
+		r.destroy = connection_destroy(r.c)
+		r.sink = connection_sink(r.c, nil, nil)
+	case Data_Event:
+		body: [8]u8
+		r.read, r.read_error = connection_read(r.c, value.stream, body[:])
+		r.reset = connection_reset(r.c, value.stream, .Refused_Stream)
+	}
+}
+
+@(test)
+h2_sink_may_call_the_connection_but_not_feed_or_destroy_it :: proc(t: ^testing.T) {
+	c: Connection
+	assert(connection_init(&c, sink_fixture_config(), {}, rt.heap_allocator()) == nil)
+	sink := Reentrant_Sink{ c = &c }
+	assert(connection_sink(&c, reentrant_sink, &sink) == nil)
+	wire: Test_Receive_Wire
+	sink_request_wire(&wire)
+	fed := connection_feed(&c, wire.bytes[:wire.n], max(u32(MAX_LOCAL_ITEMS), 4096))
+	testing.expect_value(t, fed.error, nil)
+	testing.expect_value(t, sink.headers, 1)
+	testing.expect_value(t, sink.feed, Error(.Invalid_State))
+	testing.expect_value(t, sink.lifecycle, Error(.Invalid_State))
+	testing.expect_value(t, sink.destroy, Error(.Invalid_State))
+	testing.expect_value(t, sink.sink, Error(.Invalid_State))
+	testing.expect_value(t, sink.read, 3)
+	testing.expect_value(t, sink.read_error, nil)
+	testing.expect_value(t, sink.reset, nil)
+
+	capture: Test_Receive_Capture
+	for _ in 0 ..< 64 {
+		lived := connection_lifecycle(&c)
+		assert(lived.error == nil)
+		flushed := connection_flush(&c, 0)
+		assert(flushed.error == nil)
+		if !test_receive_output(&c, &capture) && lived.work_used == 0 && flushed.work_used == 0 {
+			break
+		}
+	}
+
+	testing.expect(t, sink_wire_has_reset(capture.output[:capture.output_n], 1, .Refused_Stream))
+	assert(connection_destroy(&c) == nil)
+}
+
+sink_wire_has_reset :: proc(wire: []u8, id: u32, code: Error_Code) -> bool {
+	at := 0
+
+	for at + 9 <= len(wire) {
+		n := int(wire[at]) << 16 | int(wire[at + 1]) << 8 | int(wire[at + 2])
+		stream := u32(wire[at + 5] & 0x7f) << 24 | u32(wire[at + 6]) << 16 | u32(wire[at + 7]) << 8 | u32(wire[at + 8])
+
+		if wire[at + 3] == 3 && stream == id && n == 4 && at + 13 <= len(wire) {
+			value := u32(wire[at + 9]) << 24 | u32(wire[at + 10]) << 16 | u32(wire[at + 11]) << 8 | u32(wire[at + 12])
+			if value == u32(code) {
+				return true
+			}
+		}
+
+		at += 9 + n
+	}
+
+	return false
+}
+
+@(test)
+h2_feed_and_lifecycle_without_a_sink_are_refused :: proc(t: ^testing.T) {
+	c: Connection
+	assert(connection_init(&c, sink_fixture_config(), {}, rt.heap_allocator()) == nil)
+	wire: Test_Receive_Wire
+	sink_request_wire(&wire)
+	fed := connection_feed(&c, wire.bytes[:wire.n])
+	testing.expect_value(t, fed.error, Error(.Invalid_State))
+	testing.expect_value(t, fed.consumed, 0)
+	testing.expect_value(t, connection_lifecycle(&c).error, Error(.Invalid_State))
+	assert(connection_destroy(&c) == nil)
 }

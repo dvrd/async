@@ -26,8 +26,6 @@ Invariant_View :: struct {
 	prefix_length:             int,
 }
 
-// All slices borrow src. Unknown versions permit invariant CID lengths through 255.
-// Short CID length is external context, never inferred from the wire.
 invariant_decode :: proc(
 	src: []u8,
 	short_destination_id_length: int = 0,
@@ -92,15 +90,10 @@ Packet_View :: struct {
 	kind:                       Packet_Kind,
 	bytes:                      []u8,
 	token, retry_tag, versions: []u8,
-	// Protected PN plus ciphertext; PN length cannot be read before HP removal.
 	protected_body:             []u8,
 	packet_number_offset:       int,
 }
 
-// Structural prefix decode only: no AEAD, HP sample, Retry integrity, role/token,
-// negotiation policy or 1200-byte Initial datagram validation is performed.
-// On success consumed delimits a long protected packet; short/Retry/VN consume
-// the remaining datagram. No protected PN/reserved/key-phase bits are interpreted.
 packet_decode_v1 :: proc(
 	src: []u8,
 	short_destination_id_length: int = 0,
@@ -221,9 +214,6 @@ Unprotected_Fields :: struct {
 	key_phase:            bool,
 }
 
-// Caller MUST remove header protection first. Reserved bits are exposed, not
-// validated: RFC 9000 permits validation only after packet authentication too.
-// This truncated PN is not reconstructed and conveys no authentication claim.
 unprotected_fields_decode :: proc(
 	packet: Packet_View,
 	unprotected_packet: []u8,
@@ -285,7 +275,6 @@ write_u32 :: proc(s: []u8, v: u32) {
 	}
 }
 
-// QUIC v1 wire primitives. All codecs borrow caller storage and allocate nothing.
 MAX_VARINT :: (u64(1) << 62) - 1
 Error :: enum {
 	None,
@@ -334,7 +323,6 @@ varint_size :: proc(value: u64, width: int = 0) -> (int, Error) {
 	return width, .None
 }
 
-// Nonminimal encodings are legal for general QUIC integers (RFC 9000 section 16).
 varint_decode :: proc(src: []u8) -> (value: u64, consumed: int, err: Error) {
 	if len(src) == 0 {
 		return 0, 0, .Truncated
@@ -351,7 +339,6 @@ varint_decode :: proc(src: []u8) -> (value: u64, consumed: int, err: Error) {
 	return value, n, .None
 }
 
-// Rejected encodes leave dst unchanged. width=0 selects the smallest encoding.
 varint_encode :: proc(dst: []u8, value: u64, width: int = 0) -> (int, Error) {
 	n, err := varint_size(value, width)
 
@@ -388,7 +375,6 @@ Long_Header :: struct {
 	destination_id, source_id, token: []u8,
 	packet_number:                    u32,
 	packet_number_length:             int,
-	// Ciphertext length including AEAD tag, excluding the PN encoded here.
 	ciphertext_length:                u64,
 	length_width, token_length_width: int,
 }
@@ -400,9 +386,6 @@ Short_Header :: struct {
 	spin, key_phase:      bool,
 }
 
-// Encodes an UNPROTECTED header only. Caller appends ciphertext and applies HP.
-// All rejection paths leave dst unchanged; source buffers must not overlap the
-// written prefix of dst. Nonminimal varint widths are explicitly supported.
 long_header_encode_v1 :: proc(
 	dst: []u8,
 	h: Long_Header,
@@ -447,7 +430,7 @@ long_header_encode_v1 :: proc(
 	}
 
 	base := 7 + len(h.destination_id) + len(h.source_id) + tw + lw + h.packet_number_length
-	// Avoid signed addition overflow even for an arbitrary caller token slice.
+
 	if len(h.token) > max(int) - base {
 		return 0, 0, .Invalid_Length
 	}
@@ -525,8 +508,6 @@ short_header_encode_v1 :: proc(
 	return need, p, .None
 }
 
-// tag must contain the externally computed 16-byte Retry integrity tag. This
-// codec neither computes nor verifies it. Low unused bits are caller-controlled.
 retry_encode_v1 :: proc(
 	dst, destination_id, source_id, token, tag: []u8,
 	unused: u8 = 0,
@@ -567,8 +548,6 @@ retry_encode_v1 :: proc(
 	return need, .None
 }
 
-// Version list policy (e.g. supported versions, grease, negotiation validity)
-// belongs to the caller. Invariant CID lengths through 255 are preserved.
 version_negotiation_encode :: proc(
 	dst, destination_id, source_id: []u8,
 	versions: []u32,
@@ -645,9 +624,6 @@ Aead :: enum {
 	ChaCha20_Poly1305,
 }
 
-// Packet protection keys for Handshake or 1-RTT. Initial keys stay Initial_Keys.
-// ChaCha is only for the published RFC 9001 A.5 vector; native TLS installs AES.
-// 1-RTT key update replaces secret, key, and IV. Header protection key stays.
 Packet_Keys :: struct {
 	aead:           Aead,
 	key:            [32]u8,
@@ -662,19 +638,10 @@ Packet_Keys :: struct {
 	one_rtt:        bool,
  zero_rtt:bool,
 	initialized:    bool,
-	// The next 1-RTT generation, derived when the current one is installed
-	// and kept until it is installed in turn (RFC 9001 section 6.3), so a
-	// packet with the other key phase costs one AEAD open and no HKDF.
 	next_secret:    [32]u8,
 	next_key:       [32]u8,
 	next_iv:        [12]u8,
 	has_next:       bool,
-	// The previous 1-RTT generation's packet key and IV, kept by read keys
-	// after a key update for packets reordered across it (RFC 9001 section
-	// 6.5): a packet with the other key phase and a packet number below
-	// phase_from, the lowest opened under the current keys, is opened with
-	// them. packet_keys_discard_previous drops them; the connection does so
-	// three PTOs after the update, and the next update replaces them.
 	prev_key:       [32]u8,
 	prev_iv:        [12]u8,
 	has_prev:       bool,
@@ -687,17 +654,266 @@ packet_keys_clear :: proc(keys: ^Packet_Keys) {
 	}
 }
 
-packet_keys_from_tls :: proc(dst: ^Packet_Keys, secret: [32]u8, level: tls.Quic_Secret_Level) -> Protection_Error {
+Packet_Cipher :: struct {
+	gcm:            aes.Context_GCM,
+	hp:             aes.Context_ECB,
+	key:            [16]u8,
+	hp_key:         [16]u8,
+	implementation: aes.Implementation,
+	keyed:          bool,
+}
+
+packet_cipher_key :: proc(
+	cipher: ^Packet_Cipher,
+	keys: ^Packet_Keys,
+	implementation := aes.DEFAULT_IMPLEMENTATION,
+) {
+	packet_cipher_wipe(cipher)
+
+	if !keys.initialized || keys.aead != .AES_128_GCM {
+		return
+	}
+
+	aes_keyed(2)
+	aes.init_gcm(&cipher.gcm, keys.key[:16], implementation)
+	aes.init_ecb(&cipher.hp, keys.hp[:16], implementation)
+	copy(cipher.key[:], keys.key[:16])
+	copy(cipher.hp_key[:], keys.hp[:16])
+	cipher.implementation = implementation
+	cipher.keyed = true
+}
+
+packet_cipher_wipe :: proc(cipher: ^Packet_Cipher) {
+	if cipher.keyed {
+		aes.reset_gcm(&cipher.gcm)
+		aes.reset_ecb(&cipher.hp)
+	}
+
+	crypto.zero_explicit(cipher, size_of(Packet_Cipher))
+}
+
+packet_cipher_ready :: proc(
+	cipher: ^Packet_Cipher,
+	keys: ^Packet_Keys,
+	implementation: aes.Implementation,
+) -> ^Packet_Cipher {
+	if cipher == nil || keys.aead != .AES_128_GCM {
+		return nil
+	}
+
+	current :=
+		cipher.keyed &&
+		cipher.implementation == implementation &&
+		bytes.equal(cipher.key[:], keys.key[:16]) &&
+		bytes.equal(cipher.hp_key[:], keys.hp[:16])
+
+	if !current {
+		aes_stale_keyed()
+		packet_cipher_key(cipher, keys, implementation)
+	}
+
+	return cipher
+}
+
+packet_cipher_context :: proc(
+	cipher: ^Packet_Cipher,
+	keys: ^Packet_Keys,
+	implementation: aes.Implementation,
+) -> ^aes.Context_GCM {
+	if ready := packet_cipher_ready(cipher, keys, implementation); ready != nil {
+		return &ready.gcm
+	}
+
+	return nil
+}
+
+Packet_Generations :: struct {
+	next, previous:         aes.Context_GCM,
+	next_key, previous_key: [16]u8,
+	implementation:         aes.Implementation,
+	has_next, has_previous: bool,
+}
+
+packet_generations_key :: proc(
+	g: ^Packet_Generations,
+	keys: ^Packet_Keys,
+	implementation := aes.DEFAULT_IMPLEMENTATION,
+) {
+	packet_generations_wipe(g)
+
+	if !keys.initialized || keys.aead != .AES_128_GCM {
+		return
+	}
+
+	g.implementation = implementation
+
+	if keys.has_next {
+		generation_key(&g.next, &g.next_key, &g.has_next, keys.next_key[:16], implementation)
+	}
+
+	if keys.has_prev {
+		generation_key(
+			&g.previous,
+			&g.previous_key,
+			&g.has_previous,
+			keys.prev_key[:16],
+			implementation,
+		)
+	}
+}
+
+generation_key :: proc(
+	ctx: ^aes.Context_GCM,
+	copy_of: ^[16]u8,
+	has: ^bool,
+	key: []u8,
+	implementation: aes.Implementation,
+) {
+	aes_keyed()
+	aes.init_gcm(ctx, key, implementation)
+	copy(copy_of[:], key)
+	has^ = true
+}
+
+packet_generations_wipe :: proc(g: ^Packet_Generations) {
+	if g.has_next {
+		aes.reset_gcm(&g.next)
+	}
+
+	if g.has_previous {
+		aes.reset_gcm(&g.previous)
+	}
+
+	crypto.zero_explicit(g, size_of(Packet_Generations))
+}
+
+packet_generations_discard_previous :: proc(g: ^Packet_Generations) {
+	if g.has_previous {
+		aes.reset_gcm(&g.previous)
+	}
+
+	crypto.zero_explicit(&g.previous, size_of(g.previous))
+	crypto.zero_explicit(&g.previous_key, size_of(g.previous_key))
+	g.has_previous = false
+}
+
+packet_generation_ready :: proc(
+	g: ^Packet_Generations,
+	keys: ^Packet_Keys,
+	implementation: aes.Implementation,
+	previous: bool,
+) -> ^aes.Context_GCM {
+	if g == nil || keys.aead != .AES_128_GCM {
+		return nil
+	}
+
+	ctx, copy_of, has := &g.next, &g.next_key, &g.has_next
+	key := keys.next_key[:16]
+
+	if previous {
+		ctx, copy_of, has, key = &g.previous, &g.previous_key, &g.has_previous, keys.prev_key[:16]
+	}
+
+	if !has^ || g.implementation != implementation || !bytes.equal(copy_of[:], key) {
+		aes_stale_keyed()
+
+		if has^ {
+			aes.reset_gcm(ctx)
+		}
+
+		g.implementation = implementation
+		generation_key(ctx, copy_of, has, key, implementation)
+	}
+
+	return ctx
+}
+
+packet_generations_advance :: proc(
+	g: ^Packet_Generations,
+	cipher: ^Packet_Cipher,
+	keys: ^Packet_Keys,
+	implementation: aes.Implementation,
+) {
+	swappable :=
+		cipher.keyed &&
+		g.has_next &&
+		cipher.implementation == implementation &&
+		g.implementation == implementation &&
+		bytes.equal(g.next_key[:], keys.key[:16]) &&
+		bytes.equal(cipher.key[:], keys.prev_key[:16])
+
+	if !swappable {
+		aes_stale_keyed()
+		packet_cipher_key(cipher, keys, implementation)
+		packet_generations_key(g, keys, implementation)
+		return
+	}
+
+	if g.has_previous {
+		aes.reset_gcm(&g.previous)
+	}
+
+	g.previous, g.previous_key, g.has_previous = cipher.gcm, cipher.key, true
+	cipher.gcm, cipher.key = g.next, g.next_key
+	crypto.zero_explicit(&g.next, size_of(g.next))
+	g.has_next = false
+
+	if keys.has_next {
+		generation_key(&g.next, &g.next_key, &g.has_next, keys.next_key[:16], implementation)
+	}
+}
+
+when ODIN_TEST {
+	@(thread_local)
+	aes_keyings: int
+}
+
+aes_keyed :: #force_inline proc(n := 1) {
+	when ODIN_TEST {
+		aes_keyings += n
+	}
+}
+
+when ODIN_TEST {
+	@(thread_local)
+	aes_stale_keyings: int
+}
+
+aes_stale_keyed :: #force_inline proc() {
+	when ODIN_TEST {
+		aes_stale_keyings += 1
+	}
+}
+
+packet_keys_from_tls :: proc(
+	dst: ^Packet_Keys,
+	secret: [32]u8,
+	level: tls.Quic_Secret_Level,
+) -> Protection_Error {
 	keys, e := tls.quic_packet_keys_derive(secret, level)
 	defer tls.quic_direction_keys_clear(&keys)
 	if e != nil || dst == nil {
 		return .Invalid_Keys
 	}
 
-	return packet_keys_set_aes(dst, keys.key[:], keys.iv[:], keys.hp[:], keys.secret[:], level == .Application)
+	return packet_keys_set_aes(
+		dst,
+		keys.key[:],
+		keys.iv[:],
+		keys.hp[:],
+		keys.secret[:],
+		level == .Application,
+	)
 }
 
-packet_keys_set_aes :: proc(dst: ^Packet_Keys, key, iv, hp, secret: []u8, one_rtt: bool) -> Protection_Error {
+packet_keys_set_aes :: proc(
+	dst: ^Packet_Keys,
+	key,
+	iv,
+	hp,
+	secret: []u8,
+	one_rtt: bool,
+) -> Protection_Error {
 	if dst == nil || len(key) != 16 || len(iv) != 12 || len(hp) != 16 || len(secret) != 32 {
 		return .Invalid_Keys
 	}
@@ -720,7 +936,6 @@ packet_keys_set_aes :: proc(dst: ^Packet_Keys, key, iv, hp, secret: []u8, one_rt
 	return .None
 }
 
-// RFC 9001 Appendix A.5 lengths. Not installed by the TLS seam.
 packet_keys_chacha :: proc(dst: ^Packet_Keys, secret: []u8) -> Protection_Error {
 	if dst == nil || len(secret) != 32 {
 		return .Invalid_Keys
@@ -749,14 +964,12 @@ packet_keys_chacha :: proc(dst: ^Packet_Keys, secret: []u8) -> Protection_Error 
 	return packet_keys_prepare_next(dst)
 }
 
-// RFC 9001 §5.4 and §6. secret_n+1 = HKDF-Expand-Label(secret_n, "quic ku", "", 32).
-// The next packet key and IV come from that secret. quic hp stays the connection key
-// so the key-phase bit can be read with the installed header protection key.
-// One unconfirmed generation at a time. A second update is Key_Update_Disabled.
 packet_keys_advance :: proc(keys: ^Packet_Keys) -> Protection_Error {
-	if keys == nil || !keys.initialized || !keys.has_secret || !keys.one_rtt || keys.update_pending {
-		return .Key_Update_Disabled
-	}
+	if keys == nil { return .Key_Update_Disabled }
+	if !keys.initialized { return .Key_Update_Disabled }
+	if !keys.has_secret { return .Key_Update_Disabled }
+	if !keys.one_rtt { return .Key_Update_Disabled }
+	if keys.update_pending { return .Key_Update_Disabled }
 
 	if e := packet_keys_prepare_next(keys); e != .None {
 		return e
@@ -766,8 +979,6 @@ packet_keys_advance :: proc(keys: ^Packet_Keys) -> Protection_Error {
 	return .None
 }
 
-// Derives the next 1-RTT generation into keys' next fields, unless they
-// already hold it.
 packet_keys_prepare_next :: proc(keys: ^Packet_Keys) -> Protection_Error {
 	if keys.has_next {
 		return .None
@@ -784,9 +995,6 @@ packet_keys_prepare_next :: proc(keys: ^Packet_Keys) -> Protection_Error {
 	return .None
 }
 
-// Makes the prepared next generation current, flips the key phase and
-// prepares the generation after it. Read keys retain the generation they
-// replace for reordered packets; write keys have no use for it.
 packet_keys_install_next :: proc(keys: ^Packet_Keys, retain_previous: bool) {
 	if retain_previous {
 		keys.prev_key = keys.key
@@ -808,9 +1016,6 @@ packet_keys_install_next :: proc(keys: ^Packet_Keys, retain_previous: bool) {
 	_ = packet_keys_prepare_next(keys)
 }
 
-// Drops the previous generation's read keys (RFC 9001 section 6.5: old read
-// keys are discarded after three PTOs). A packet of the old key phase is then
-// tried against the next generation, as any other flipped packet.
 packet_keys_discard_previous :: proc(keys: ^Packet_Keys) {
 	if keys == nil {
 		return
@@ -821,17 +1026,23 @@ packet_keys_discard_previous :: proc(keys: ^Packet_Keys) {
 	keys.has_prev = false
 }
 
-// Clears the one-update gate. This is not an ACK.
 packet_keys_confirm_update :: proc(keys: ^Packet_Keys) -> Protection_Error {
-	if keys == nil || !keys.initialized || !keys.has_secret || !keys.one_rtt || !keys.update_pending {
-		return .Key_Update_Disabled
-	}
+	if keys == nil { return .Key_Update_Disabled }
+	if !keys.initialized { return .Key_Update_Disabled }
+	if !keys.has_secret { return .Key_Update_Disabled }
+	if !keys.one_rtt { return .Key_Update_Disabled }
+	if !keys.update_pending { return .Key_Update_Disabled }
 
 	keys.update_pending = false
 	return .None
 }
 
-packet_keys_next :: proc(keys: ^Packet_Keys, secret: ^[32]u8, key: ^[32]u8, iv: ^[12]u8) -> Protection_Error {
+packet_keys_next :: proc(
+	keys: ^Packet_Keys,
+	secret: ^[32]u8,
+	key: ^[32]u8,
+	iv: ^[12]u8,
+) -> Protection_Error {
 	if keys == nil || secret == nil || key == nil || iv == nil || !keys.has_secret {
 		return .Invalid_Keys
 	}
@@ -877,8 +1088,6 @@ nonce_from_iv :: proc(iv: [12]u8, full_packet_number: u64) -> ([12]u8, Protectio
 	return nonce, .None
 }
 
-// RFC 9000 Appendix A.3. has_largest false means no packet has been authenticated
-// yet, so the next expected packet number is 0.
 packet_number_reconstruct :: proc(
 	has_largest: bool,
 	largest, truncated: u64,
@@ -913,7 +1122,9 @@ packet_number_reconstruct :: proc(
 
 	if expected >= pn_hwin && candidate <= expected - pn_hwin && candidate < limit {
 		candidate += pn_win
-	} else if expected <= max(u64) - pn_hwin && candidate > expected + pn_hwin && candidate >= pn_win {
+	} else if expected <= max(u64) - pn_hwin &&
+	          candidate > expected + pn_hwin &&
+	          candidate >= pn_win {
 		candidate -= pn_win
 	}
 
@@ -924,18 +1135,27 @@ packet_number_reconstruct :: proc(
 	return candidate, .None
 }
 
-// header is the complete unprotected header through the packet number.
-// Handshake long headers and 1-RTT short headers only. 0-RTT is refused.
 payload_seal :: proc(
 	dst, header, plaintext: []u8,
 	keys: ^Packet_Keys,
 	full_packet_number: u64,
 	implementation := aes.DEFAULT_IMPLEMENTATION,
+	cipher: ^Packet_Cipher = nil,
 ) -> (
 	int,
 	Protection_Error,
 ) {
-	return payload_aead(dst, header, plaintext, keys, full_packet_number, implementation, true)
+	return payload_aead(
+		dst,
+		header,
+		plaintext,
+		keys,
+		full_packet_number,
+		implementation,
+		true,
+		cipher,
+		nil,
+	)
 }
 
 payload_open :: proc(
@@ -943,23 +1163,34 @@ payload_open :: proc(
 	keys: ^Packet_Keys,
 	full_packet_number: u64,
 	implementation := aes.DEFAULT_IMPLEMENTATION,
+	cipher: ^Packet_Cipher = nil,
+	generations: ^Packet_Generations = nil,
 ) -> (
 	int,
 	Protection_Error,
 ) {
-	return payload_aead(dst, header, ciphertext_and_tag, keys, full_packet_number, implementation, false)
+	return payload_aead(
+		dst,
+		header,
+		ciphertext_and_tag,
+		keys,
+		full_packet_number,
+		implementation,
+		false,
+		cipher,
+		generations,
+	)
 }
 
-// dcid_len is the short-header Destination Connection ID length. Long headers
-// parse it. One packet only. The fixed bit is not masked; PN length is.
 header_protection_apply :: proc(
 	packet: []u8,
 	keys: ^Packet_Keys,
 	kind: Packet_Kind,
 	destination_id_len: int = 0,
 	implementation := aes.DEFAULT_IMPLEMENTATION,
+	cipher: ^Packet_Cipher = nil,
 ) -> Protection_Error {
-	return header_protection(packet, keys, kind, destination_id_len, false, implementation)
+	return header_protection(packet, keys, kind, destination_id_len, false, implementation, cipher)
 }
 
 header_protection_remove :: proc(
@@ -968,8 +1199,9 @@ header_protection_remove :: proc(
 	kind: Packet_Kind,
 	destination_id_len: int = 0,
 	implementation := aes.DEFAULT_IMPLEMENTATION,
+	cipher: ^Packet_Cipher = nil,
 ) -> Protection_Error {
-	return header_protection(packet, keys, kind, destination_id_len, true, implementation)
+	return header_protection(packet, keys, kind, destination_id_len, true, implementation, cipher)
 }
 
 payload_aead :: proc(
@@ -978,6 +1210,8 @@ payload_aead :: proc(
 	full_packet_number: u64,
 	implementation: aes.Implementation,
 	seal: bool,
+	cipher: ^Packet_Cipher,
+	generations: ^Packet_Generations,
 ) -> (
 	int,
 	Protection_Error,
@@ -1052,7 +1286,16 @@ payload_aead :: proc(
 			return 0, .Overlapping_Buffers
 		}
 
-		if seal_error := aead_seal(keys, out[:plain_len], out[plain_len:], nonce[:], header, text, implementation);
+		if seal_error := aead_seal(
+			keys,
+			out[:plain_len],
+			out[plain_len:],
+			nonce[:],
+			header,
+			text,
+			implementation,
+			cipher,
+		);
 		   seal_error != .None {
 			return 0, seal_error
 		}
@@ -1080,31 +1323,68 @@ payload_aead :: proc(
 			}
 
 			if keys.has_prev && full_packet_number < keys.phase_from {
-				// Sent before the update and reordered across it: the
-				// previous generation (RFC 9001 section 6.5). A packet
-				// numbered above the current phase's lowest is never tried
-				// with old keys (section 6.4).
-				return payload_open_previous(out, header, ciphertext, tag, keys, full_packet_number, implementation)
+				return payload_open_previous(
+					out,
+					header,
+					ciphertext,
+					tag,
+					keys,
+					full_packet_number,
+					implementation,
+					packet_generation_ready(generations, keys, implementation, true),
+				)
 			}
 
 			if keys.update_pending {
-				// A second update before the first is confirmed is refused,
-				// after an AEAD open with a random key, so the refusal takes
-				// as long as a trial of the next keys and tells nothing about
-				// the key phase bit (RFC 9001 section 6.3).
+				next := packet_generation_ready(generations, keys, implementation, false)
 				decoy: [32]u8
 				defer crypto.zero_explicit(&decoy, size_of(decoy))
-				crypto.rand_bytes(decoy[:])
-				_ = aead_open(keys.aead, decoy[:int(keys.key_len)], out, nonce[:], header, ciphertext, tag, implementation)
+
+				if next == nil {
+					crypto.rand_bytes(decoy[:])
+				}
+
+				_ = aead_open(
+					keys.aead,
+					decoy[:int(keys.key_len)],
+					out,
+					nonce[:],
+					header,
+					ciphertext,
+					tag,
+					implementation,
+					next,
+				)
 				crypto.zero_explicit(raw_data(out), len(out))
 				return 0, .Key_Update_Disabled
 			}
 
-			return payload_open_next(out, header, ciphertext, tag, keys, full_packet_number, implementation)
+			return payload_open_next(
+				out,
+				header,
+				ciphertext,
+				tag,
+				keys,
+				full_packet_number,
+				implementation,
+				cipher,
+				generations,
+			)
 		}
 	}
 
-	if open_error := aead_open(keys.aead, keys.key[:int(keys.key_len)], out, nonce[:], header, ciphertext, tag, implementation); open_error != .None {
+	if open_error := aead_open(
+		keys.aead,
+		keys.key[:int(keys.key_len)],
+		out,
+		nonce[:],
+		header,
+		ciphertext,
+		tag,
+		implementation,
+		packet_cipher_context(cipher, keys, implementation),
+	);
+	   open_error != .None {
 		return 0, open_error
 	}
 
@@ -1120,13 +1400,12 @@ payload_aead :: proc(
 	return need, .None
 }
 
-// Opens a packet of the previous key phase, reordered across a key update,
-// with the retained previous generation. Nothing about the keys changes.
 payload_open_previous :: proc(
 	dst, header, ciphertext, tag: []u8,
 	keys: ^Packet_Keys,
 	full_packet_number: u64,
 	implementation: aes.Implementation,
+	ctx: ^aes.Context_GCM,
 ) -> (
 	int,
 	Protection_Error,
@@ -1138,7 +1417,18 @@ payload_open_previous :: proc(
 	}
 
 	defer crypto.zero_explicit(&nonce, size_of(nonce))
-	if e := aead_open(keys.aead, keys.prev_key[:int(keys.key_len)], dst, nonce[:], header, ciphertext, tag, implementation); e != .None {
+	if e := aead_open(
+		keys.aead,
+		keys.prev_key[:int(keys.key_len)],
+		dst,
+		nonce[:],
+		header,
+		ciphertext,
+		tag,
+		implementation,
+		ctx,
+	);
+	   e != .None {
 		return 0, e
 	}
 
@@ -1150,15 +1440,13 @@ payload_open_previous :: proc(
 	return len(dst), .None
 }
 
-// Trial-opens the immediate next 1-RTT generation, prepared ahead. Installs it
-// only after AEAD success. A failure keeps the prepared generation (RFC 9001
-// section 6.3: once generated, the next keys are retained) and leaves the
-// current one, including its header protection key, unchanged.
 payload_open_next :: proc(
 	dst, header, ciphertext, tag: []u8,
 	keys: ^Packet_Keys,
 	full_packet_number: u64,
 	implementation: aes.Implementation,
+	cipher: ^Packet_Cipher,
+	generations: ^Packet_Generations,
 ) -> (
 	int,
 	Protection_Error,
@@ -1167,6 +1455,8 @@ payload_open_next :: proc(
 		return 0, e
 	}
 
+	next := packet_generation_ready(generations, keys, implementation, false)
+
 	nonce, ne := nonce_from_iv(keys.next_iv, full_packet_number)
 
 	if ne != .None {
@@ -1174,7 +1464,18 @@ payload_open_next :: proc(
 	}
 
 	defer crypto.zero_explicit(&nonce, size_of(nonce))
-	if e := aead_open(keys.aead, keys.next_key[:int(keys.key_len)], dst, nonce[:], header, ciphertext, tag, implementation); e != .None {
+	if e := aead_open(
+		keys.aead,
+		keys.next_key[:int(keys.key_len)],
+		dst,
+		nonce[:],
+		header,
+		ciphertext,
+		tag,
+		implementation,
+		next,
+	);
+	   e != .None {
 		return 0, e
 	}
 
@@ -1185,6 +1486,13 @@ payload_open_next :: proc(
 
 	packet_keys_install_next(keys, true)
 	keys.phase_from = full_packet_number
+
+	if cipher != nil && generations != nil && keys.aead == .AES_128_GCM {
+		packet_generations_advance(generations, cipher, keys, implementation)
+	} else if cipher != nil {
+		packet_cipher_key(cipher, keys, implementation)
+	}
+
 	return len(dst), .None
 }
 
@@ -1245,9 +1553,11 @@ protected_header_kind :: proc(
 
 	inv, e := invariant_decode(header)
 
-	if e != .None || !inv.long_header || inv.version != 1 || len(inv.destination_id) > 20 || len(inv.source_id) > 20 {
-		return {}, .Invalid_Header
-	}
+	if e != .None { return {}, .Invalid_Header }
+	if !inv.long_header { return {}, .Invalid_Header }
+	if inv.version != 1 { return {}, .Invalid_Header }
+	if len(inv.destination_id) > 20 { return {}, .Invalid_Header }
+	if len(inv.source_id) > 20 { return {}, .Invalid_Header }
 
 	kind := Packet_Kind((inv.first_byte >> 4) & 3)
 
@@ -1290,9 +1600,16 @@ aead_seal :: proc(
 	keys: ^Packet_Keys,
 	dst, tag, nonce, aad, plaintext: []u8,
 	implementation: aes.Implementation,
+	cipher: ^Packet_Cipher,
 ) -> Protection_Error {
 	switch keys.aead {
 	case .AES_128_GCM:
+		if keyed := packet_cipher_ready(cipher, keys, implementation); keyed != nil {
+			aes.seal_gcm(&keyed.gcm, dst, tag, nonce, aad, plaintext)
+			break
+		}
+
+		aes_keyed()
 		ctx: aes.Context_GCM
 		aes.init_gcm(&ctx, keys.key[:16], implementation)
 		defer aes.reset_gcm(&ctx)
@@ -1311,6 +1628,7 @@ aead_open :: proc(
 	aead: Aead,
 	key, dst, nonce, aad, ciphertext, tag: []u8,
 	implementation: aes.Implementation,
+	ctx: ^aes.Context_GCM = nil,
 ) -> Protection_Error {
 	ok := false
 
@@ -1320,19 +1638,25 @@ aead_open :: proc(
 			return .Invalid_Keys
 		}
 
-		ctx: aes.Context_GCM
-		aes.init_gcm(&ctx, key, implementation)
-		defer aes.reset_gcm(&ctx)
-		ok = aes.open_gcm(&ctx, dst, nonce, aad, ciphertext, tag)
+		if ctx != nil {
+			ok = aes.open_gcm(ctx, dst, nonce, aad, ciphertext, tag)
+			break
+		}
+
+		aes_keyed()
+		keyed: aes.Context_GCM
+		aes.init_gcm(&keyed, key, implementation)
+		defer aes.reset_gcm(&keyed)
+		ok = aes.open_gcm(&keyed, dst, nonce, aad, ciphertext, tag)
 	case .ChaCha20_Poly1305:
 		if len(key) != 32 {
 			return .Invalid_Keys
 		}
 
-		ctx: chacha20poly1305.Context
-		chacha20poly1305.init(&ctx, key)
-		defer crypto.zero_explicit(&ctx, size_of(ctx))
-		ok = chacha20poly1305.open(&ctx, dst, nonce, aad, ciphertext, tag)
+		chacha: chacha20poly1305.Context
+		chacha20poly1305.init(&chacha, key)
+		defer crypto.zero_explicit(&chacha, size_of(chacha))
+		ok = chacha20poly1305.open(&chacha, dst, nonce, aad, ciphertext, tag)
 	}
 
 	if !ok {
@@ -1353,6 +1677,7 @@ header_protection :: proc(
 	destination_id_len: int,
 	remove: bool,
 	implementation: aes.Implementation,
+	cipher: ^Packet_Cipher,
 ) -> Protection_Error {
 	if keys == nil || !keys.initialized {
 		return .Invalid_Keys
@@ -1395,7 +1720,8 @@ header_protection :: proc(
 		return .Overlapping_Buffers
 	}
 
-	mask, me := header_protection_mask(keys, packet[pn_offset + 4:pn_offset + 20], implementation)
+	sample := packet[pn_offset + 4:pn_offset + 20]
+	mask, me := header_protection_mask(keys, sample, implementation, cipher)
 
 	if me != .None {
 		return me
@@ -1425,6 +1751,7 @@ header_protection_mask :: proc(
 	keys: ^Packet_Keys,
 	sample: []u8,
 	implementation: aes.Implementation,
+	cipher: ^Packet_Cipher = nil,
 ) -> (
 	[5]u8,
 	Protection_Error,
@@ -1436,17 +1763,21 @@ header_protection_mask :: proc(
 	mask: [5]u8
 	switch keys.aead {
 	case .AES_128_GCM:
-		ctx: aes.Context_ECB
-		aes.init_ecb(&ctx, keys.hp[:16], implementation)
-		defer aes.reset_ecb(&ctx)
 		block: [16]u8
 		defer crypto.zero_explicit(&block, size_of(block))
-		aes.encrypt_ecb(&ctx, block[:], sample)
+
+		if keyed := packet_cipher_ready(cipher, keys, implementation); keyed != nil {
+			aes.encrypt_ecb(&keyed.hp, block[:], sample)
+		} else {
+			aes_keyed()
+			ctx: aes.Context_ECB
+			aes.init_ecb(&ctx, keys.hp[:16], implementation)
+			defer aes.reset_ecb(&ctx)
+			aes.encrypt_ecb(&ctx, block[:], sample)
+		}
+
 		copy(mask[:], block[:5])
 	case .ChaCha20_Poly1305:
-		// The first four sample bytes are the block counter, the rest the
-		// nonce (RFC 9001 section 5.4.4); every counter value is a valid
-		// block, the last one included.
 		counter := endian.unchecked_get_u32le(sample[:4])
 		ctx: chacha20.Context
 		chacha20.init(&ctx, keys.hp[:32], sample[4:16])
@@ -1477,8 +1808,6 @@ Protection_Error :: enum {
 	Unauthenticated,
 }
 
-// Caller owns this key material. Copies create additional secrets that the
-// caller must erase separately. Initial keys do not authenticate a peer.
 Initial_Keys :: struct {
 	secret:      [32]u8,
 	key:         [16]u8,
@@ -1528,7 +1857,6 @@ initial_keys_derive_v1 :: proc(
 	defer crypto.zero_explicit(&initial_secret, size_of(initial_secret))
 	hkdf.extract(.SHA256, salt[:], client_destination_id, initial_secret[:])
 	pair: Initial_Key_Pair
-	// Explicit returns copy the value before deferred local erasure.
 	defer initial_key_pair_clear(&pair)
 	expand_initial_label(pair.client.secret[:], initial_secret[:], "client in")
 	expand_initial_label(pair.server.secret[:], initial_secret[:], "server in")
@@ -1569,11 +1897,6 @@ initial_nonce :: proc(keys: ^Initial_Keys, full_packet_number: u64) -> ([12]u8, 
 	return nonce, .None
 }
 
-// Encrypts payload+tag into dst. Header is the complete UNPROTECTED Initial
-// header through PN. Its declared Length must agree with payload+tag+PN and its
-// truncated PN must agree with full_packet_number. Caller enforces PN uniqueness.
-// Input may alias dst exactly at plaintext start; other overlap is rejected.
-// Bounds/header/alias failures leave dst unchanged. No allocation/retention.
 initial_payload_seal :: proc(
 	dst, header, plaintext: []u8,
 	keys: ^Initial_Keys,
@@ -1600,7 +1923,8 @@ initial_payload_seal :: proc(
 
 	need := len(plaintext) + 16
 
-	if header_error := initial_header_check(header, u64(need), full_packet_number, true); header_error != .None {
+	if header_error := initial_header_check(header, u64(need), full_packet_number, true);
+	   header_error != .None {
 		return 0, header_error
 	}
 
@@ -1615,6 +1939,7 @@ initial_payload_seal :: proc(
 	if bytes.alias_inexactly(out[:len(plaintext)], plaintext) { return 0, .Overlapping_Buffers }
 	if bytes.alias(out[len(plaintext):], plaintext) { return 0, .Overlapping_Buffers }
 
+	aes_keyed()
 	ctx: aes.Context_GCM
 	aes.init_gcm(&ctx, keys.key[:], implementation)
 	defer aes.reset_gcm(&ctx)
@@ -1622,11 +1947,6 @@ initial_payload_seal :: proc(
 	return need, .None
 }
 
-// Requires already unmasked header and caller-reconstructed full PN. Success
-// verifies the GCM tag only, not peer identity, reserved bits or connection state.
-// On authentication failure produced plaintext is zeroed and written=0. On
-// preflight failure dst is unchanged. Exact ciphertext-start in-place open is
-// supported and invalidates that ciphertext even on authentication failure.
 initial_payload_open :: proc(
 	dst, header, ciphertext_and_tag: []u8,
 	keys: ^Initial_Keys,
@@ -1653,7 +1973,12 @@ initial_payload_open :: proc(
 
 	need := len(ciphertext_and_tag) - 16
 
-	if header_error := initial_header_check(header, u64(len(ciphertext_and_tag)), full_packet_number, false);
+	if header_error := initial_header_check(
+		header,
+		u64(len(ciphertext_and_tag)),
+		full_packet_number,
+		false,
+	);
 	   header_error != .None {
 		return 0, header_error
 	}
@@ -1671,6 +1996,7 @@ initial_payload_open :: proc(
 	if bytes.alias(out, initial_key_storage(keys)) { return 0, .Overlapping_Buffers }
 	if bytes.alias_inexactly(out, ciphertext) { return 0, .Overlapping_Buffers }
 
+	aes_keyed()
 	ctx: aes.Context_GCM
 	aes.init_gcm(&ctx, keys.key[:], implementation)
 	defer aes.reset_gcm(&ctx)
@@ -1681,9 +2007,6 @@ initial_payload_open :: proc(
 	return need, .None
 }
 
-// Operates on exactly one Initial packet, after payload encryption. Packet must
-// include the 16-byte sample at PN offset+4. Does not allocate or retain keys.
-// Applying twice is not defined as an undo; use the explicit remove procedure.
 initial_header_protection_apply :: proc(
 	packet: []u8,
 	keys: ^Initial_Keys,
@@ -1692,8 +2015,6 @@ initial_header_protection_apply :: proc(
 	return initial_header_protection(packet, keys, false, implementation)
 }
 
-// Removes HP in place; resulting header/PN remain unauthenticated until payload
-// open succeeds. Validate all structural/sample bounds before changing packet.
 initial_header_protection_remove :: proc(
 	packet: []u8,
 	keys: ^Initial_Keys,
@@ -1803,6 +2124,7 @@ initial_header_protection :: proc(
 		return .Overlapping_Buffers
 	}
 
+	aes_keyed()
 	ctx: aes.Context_ECB
 	aes.init_ecb(&ctx, keys.hp[:], implementation)
 	defer aes.reset_ecb(&ctx)
@@ -1816,7 +2138,6 @@ initial_header_protection :: proc(
 	}
 
 	n := int(first & 3) + 1
-	// The complete sample already guarantees space for every possible PN length.
 	packet[0] ~= mask[0] & 15
 	for i in 0 ..< n { packet[p + i] ~= mask[1 + i] }
 	return .None

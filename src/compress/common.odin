@@ -1,41 +1,3 @@
-/*
-`Brotli` (RFC 7932) compression and decompression of data held in memory.
-
-Example:
-	package main
-
-	import "core:bytes"
-	import compress "shared:async/compress"
-	import "core:fmt"
-
-	main :: proc() {
-		INPUT := "Brotli packs repeated text such as Brotli packs repeated text well."
-
-		packed: [dynamic]u8
-		defer delete(packed)
-
-		compress_err := compress.brotli_compress(&packed, transmute([]u8)INPUT, .Default)
-
-		if compress_err != nil {
-			fmt.printf("\nCompress error: %v\n", compress_err)
-			return
-		}
-
-		unpacked: [dynamic]u8
-		defer delete(unpacked)
-
-		decompress_err := compress.brotli_decompress(&unpacked, packed[:], expected_output_size = len(INPUT))
-
-		if decompress_err != nil {
-			fmt.printf("\nDecompress error: %v\n", decompress_err)
-			return
-		}
-
-		fmt.printf("Input: %v bytes, packed: %v bytes, unpacked: %v bytes\n", len(INPUT), len(packed), len(unpacked))
-		assert(bytes.equal(unpacked[:], transmute([]u8)INPUT))
-	}
-*/
-
 package async_compress
 
 import "base:runtime"
@@ -43,22 +5,6 @@ import "core:compress"
 import "core:io"
 import "core:math/bits"
 
-/*
-	Copyright 2021 Jeroen van Rijn <nom@duclavier.com>.
-	Made available under Odin's license.
-
-	List of contributors:
-		Jeroen van Rijn: Initial implementation.
-
-	Brotli decoder and encoder. `brotli_decompress` decodes, `brotli_compress`
-	encodes, and `Brotli_Level` selects the speed/ratio trade-off of the encoder.
-*/
-
-// The package's error, named as `core:compress` names its own: the general
-// errors every codec of `core:compress` shares, the ways a Brotli stream can be
-// wrong, and failures of its reader or allocator. The step codecs
-// (inflate_decoder.odin, gzip_decoder.odin, brotli_decoder.odin) report a
-// Decode_Error alone.
 Error :: union #shared_nil {
 	compress.General_Error,
 	Brotli_Error,
@@ -78,7 +24,6 @@ Brotli_Error :: enum {
 	Invalid_Dictionary_Reference,
 	Invalid_Padding,
 	Trailing_Data,
-	// The prefix codes a meta-block declares need more than `max_table_bytes`.
 	Table_Limit,
 }
 
@@ -87,7 +32,8 @@ E_Brotli  :: Brotli_Error
 
 @(rodata)
 INSERT_BASE := [24]u32 {
-	0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594,
+	0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210,
+		22594,
 }
 
 @(rodata)
@@ -103,14 +49,41 @@ COPY_EXTRA := [24]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7
 
 @(rodata)
 BLOCK_COUNT_BASE := [26]u32 {
-	1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433,
+	1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265,
+		2289, 4337, 8433,
 	16625,
 }
 
 @(rodata)
-BLOCK_COUNT_EXTRA := [26]u8{ 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24 }
+BLOCK_COUNT_EXTRA := [26]u8{
+	2,
+	2,
+	2,
+	2,
+	3,
+	3,
+	3,
+	3,
+	4,
+	4,
+	4,
+	4,
+	5,
+	5,
+	5,
+	5,
+	6,
+	6,
+	7,
+	8,
+	9,
+	10,
+	11,
+	12,
+	13,
+	24,
+}
 
-// Insert and copy code bases for each of the 11 cells of the command alphabet.
 @(rodata)
 COMMAND_INSERT_CELL := [11]u8{ 0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16 }
 
@@ -127,29 +100,16 @@ ALPHABET_MAX         :: 704
 BROTLI_CODE_LENGTH_MAX      :: 15
 ROOT_BITS            :: 8
 
-// Entries a two-level table needs for a complete code over up to 256, 272
-// (context maps, block types) and 704 symbols with an 8-bit root.
 BROTLI_LITERAL_TABLE_SIZE :: 630
 SMALL_TABLE_SIZE   :: 662
 LARGE_TABLE_SIZE   :: 1080
 
-// The most trees of one kind (literal, command, distance) a meta-block can
-// declare: NTREESL, NBLTYPESI and NTREESD are each 1 to 256 (RFC 7932 sections
-// 7.3 and 9.2).
 BROTLI_TREES_MAX :: 256
 
-// Default bound on the prefix-code tables of one meta-block, in bytes: the
-// tables of 256 trees of each kind, the most a meta-block can declare, so that
-// every conforming stream decodes. The reference encoder declares that many
-// on a few megabytes of mixed input, and a header of about 100 bytes can ask
-// for it all; the storage is allocated once per decoder and kept across
-// meta-blocks. A caller that must spend less lowers the bound and refuses
-// such streams.
-BROTLI_DEFAULT_MAX_TABLE_BYTES :: BROTLI_TREES_MAX * (BROTLI_LITERAL_TABLE_SIZE + 2 * LARGE_TABLE_SIZE) * size_of(Brotli_Entry)
+BROTLI_DEFAULT_MAX_TABLE_BYTES :: BROTLI_TREES_MAX *
+	(BROTLI_LITERAL_TABLE_SIZE + 2 * LARGE_TABLE_SIZE) *
+	size_of(Brotli_Entry)
 
-// Prefix code table entry. In the root table an entry with `bits` above
-// ROOT_BITS points at a second-level table that starts at `value` and is
-// indexed by the next `bits - ROOT_BITS` bits.
 Brotli_Entry :: struct {
 	bits:  u8,
 	value: u16,
@@ -171,19 +131,19 @@ Command_Entry :: struct {
 	copy_extra:   u8,
 }
 
-// Insert and copy parameters of command alphabet symbol `symbol`.
 command_entry :: proc(symbol: int) -> Command_Entry {
 	cell   := symbol >> 6
 	insert := int(COMMAND_INSERT_CELL[cell]) + symbol >> 3 & 7
 	copy   := int(COMMAND_COPY_CELL[cell]) + symbol & 7
 
-	return { u16(INSERT_BASE[insert]), u16(COPY_BASE[copy]), INSERT_EXTRA[insert], COPY_EXTRA[copy] }
+	return {
+		u16(INSERT_BASE[insert]),
+		u16(COPY_BASE[copy]),
+		INSERT_EXTRA[insert],
+		COPY_EXTRA[copy],
+	}
 }
 
-// --------------------------------------------------------------- prefix codes
-
-// Builds the two-level decoding table for the complete canonical code
-// `lengths`; false if `table` is too small for it.
 build_table :: proc(table: []Brotli_Entry, lengths: []u8) -> bool {
 	counts: [BROTLI_CODE_LENGTH_MAX + 1]int
 	offsets: [BROTLI_CODE_LENGTH_MAX + 2]int
@@ -234,7 +194,6 @@ build_table :: proc(table: []Brotli_Entry, lengths: []u8) -> bool {
 			root := key & (1 << ROOT_BITS - 1)
 
 			if root != sub_root {
-				// Size the next second-level table from the codes still unassigned.
 				next += sub_size
 				longest := length
 				left := 1 << uint(longest - ROOT_BITS)
@@ -271,16 +230,11 @@ build_table :: proc(table: []Brotli_Entry, lengths: []u8) -> bool {
 	return true
 }
 
-// A code with one symbol takes no bits.
 fill_table :: proc(table: []Brotli_Entry, symbol: int) {
 	for &entry in table[:1 << ROOT_BITS] {
 		entry = { 0, u16(symbol) }
 	}
 }
-
-// RFC 7932 section 7.1 literal context lookup: for mode m, the context id of
-// previous bytes p1 (last) and p2 is LOOKUP[m*512 + p1] | LOOKUP[m*512 + 256 + p2].
-// Modes: 0 LSB6, 1 MSB6, 2 UTF8, 3 Signed.
 
 @(rodata)
 CONTEXT_LOOKUP := [2048]u8 {
@@ -414,19 +368,6 @@ CONTEXT_LOOKUP := [2048]u8 {
 	6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 7,
 }
 
-/*
-Step-driven decoding for callers that cannot block or allocate: an event loop
-task that gets its input a packet at a time.
-
-A decoder here is a fixed-size value. Each step is given an input slice and an
-output slice, uses what it can of both within a work budget, and returns; it
-keeps neither slice. `core:compress/deflate` and the other codecs of
-`core:compress` pull their input through a blocking reader and are the simpler
-choice when the whole input is already in memory.
-*/
-
-// A step retains no input or output slices. Bytes produced before Done are
-// provisional: a later trailer or framing error can invalidate the stream.
 Decode_Status :: enum { Need_Input, Need_Output, Progress, Done }
 Decode_Error :: enum {
 	None,
@@ -452,12 +393,8 @@ Decode_Result :: struct {
 	err: Decode_Error,
 }
 
-// One work unit is a bounded parser action, symbol, output byte, or Huffman
-// table construction phase (at most two tables of at most 288 symbols each).
-// No step accepts an unbounded work budget.
 DECODE_MAX_WORK :: 65536
 
-// Empty slices never overlap. Neither buffer is retained by a decoder.
 decode_buffers_overlap :: proc(input, output: []u8) -> bool {
 	if len(input) == 0 || len(output) == 0 { return false }
 

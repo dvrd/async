@@ -15,16 +15,13 @@ import rt "shared:async/runtime"
 Exec_State :: struct {
 	runtime:   ^rt.Runtime,
 	task:      ^rt.Task,
-	// listener, accepted, connecting, datagram, then the control.
 	fds:       [5]i32,
-	// The child's answer, copied: the worker's allocator is not the test's.
 	inherited: [64]u8,
 	length:    int,
 	failure:   string,
 	done:      int,
 }
 
-// exec_inherited runs a shell that prints each of fds still open in it.
 exec_inherited :: proc(fds: []i32) -> (string, bool) {
 	command := make([dynamic]string, context.temp_allocator)
 	append(&command, "/bin/sh", "-c", `for fd in "$@"; do if [ -e /dev/fd/$fd ]; then echo $fd; fi; done`, "sh")
@@ -56,7 +53,6 @@ exec_resume :: proc(data: rawptr) -> rt.Resume_Result {
 		return .Done
 	}
 	defer net.close(peer)
-	// Until the connection is in the accept queue, so accept answers at once.
 	listener_fd, _ := rt.operation_socket(listener, {}, .Listener, .Read)
 	ready := [1]posix.pollfd{{fd = posix.FD(listener_fd), events = {.IN}}}
 	if posix.poll(raw_data(ready[:]), 1, 5000) != 1 {
@@ -81,7 +77,6 @@ exec_resume :: proc(data: rawptr) -> rt.Resume_Result {
 		return .Done
 	}
 	defer rt.close(datagram)
-	// The control: a descriptor without the flag, which the child must see.
 	control, create_error := net.make_unbound_udp_socket(.IP4)
 	if create_error != nil || posix.fcntl(posix.FD(control), .SETFD, i32(0)) != 0 {
 		s.failure = "control"
@@ -126,6 +121,5 @@ a_child_process_inherits_none_of_the_sockets_the_runtime_creates :: proc(t: ^tes
 	assert(rt.wait_idle(&r) == nil)
 
 	testing.expect_value(t, s.failure, "")
-	// Only the control descriptor reaches the child.
 	testing.expect_value(t, string(s.inherited[:s.length]), fmt.tprint(s.fds[4]))
 }

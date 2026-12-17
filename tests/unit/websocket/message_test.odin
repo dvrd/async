@@ -4,14 +4,12 @@ import rt "base:runtime"
 import "core:mem"
 import "core:testing"
 
-@(private)
 Websocket_Release_OOM :: struct {
 	backing: mem.Allocator,
 	calls:   int,
 	fail_at: int,
 }
 
-@(private)
 websocket_release_oom :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -34,7 +32,6 @@ websocket_release_oom :: proc(
 	return state.backing.procedure(state.backing.data, mode, size, alignment, old_memory, old_size, loc)
 }
 
-@(private)
 websocket_release_header_closed :: proc(src: []u8, masked: bool) -> bool {
 	_, consumed, error := frame_header_decode(src, masked)
 
@@ -271,18 +268,13 @@ message_finish_drops_bad_utf8 :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(text_out[:2]), "ok")
 }
 
-// Text must be well-formed UTF-8 (RFC 6455 §8.1, RFC 3629 §3): overlong
-// forms, surrogates and code points above U+10FFFF are refused, whole or split
-// across fragments; noncharacters are well-formed and pass. A split message
-// fails at the first fragment that holds the bad byte (D16), and a code point
-// left open fails only at the final fragment.
 @(test)
 message_text_utf8_well_formed :: proc(t: ^testing.T) {
 	cases := [?]struct {
 		name:   string,
 		bytes:  []u8,
 		want:   Error,
-		bad_at: int, // index of the first ill-formed byte; len(bytes) when only truncated
+		bad_at: int,
 	} {
 		{"overlong NUL in two bytes", {0xc0, 0x80}, .Invalid_UTF8, 0},
 		{"overlong NUL in three bytes", {0xe0, 0x80, 0x80}, .Invalid_UTF8, 1},
@@ -311,8 +303,6 @@ message_text_utf8_well_formed :: proc(t: ^testing.T) {
 		testing.expectf(t, whole.message_ready == (row.want == nil), "%s: one frame is ready only when valid", row.name)
 		message_release(&whole)
 
-		// Split at every point: the first fragment fails exactly when it holds
-		// the first ill-formed byte, before any continuation arrives.
 		for cut in 1 ..< len(row.bytes) {
 			split: Message_State
 			prepared, err = message_prepare(&split, {opcode = .Text, payload_length = u64(cut)}, 16)
@@ -342,7 +332,6 @@ message_text_utf8_well_formed :: proc(t: ^testing.T) {
 		}
 	}
 
-	// A code point spread one byte per fragment is carried across all of them.
 	state: Message_State
 	defer message_release(&state)
 	euro := [?]u8{0xe2, 0x82, 0xac}
@@ -356,7 +345,6 @@ message_text_utf8_well_formed :: proc(t: ^testing.T) {
 	testing.expect(t, state.message_ready)
 	testing.expect_value(t, string(state.message[:]), "€")
 
-	// A fresh message after a refused one starts its scan over.
 	reused: Message_State
 	defer message_release(&reused)
 	prepared, err := message_prepare(&reused, {opcode = .Text, payload_length = 1}, 16)
@@ -373,8 +361,6 @@ message_text_utf8_well_formed :: proc(t: ^testing.T) {
 	testing.expect_value(t, message_finish(&reused, true), nil)
 }
 
-// The scan stops at the first ill-formed byte and reports a code point left
-// open, so a caller can carry it across buffers.
 @(test)
 message_utf8_scan_states :: proc(t: ^testing.T) {
 	testing.expect_value(t, utf8_scan(.Accept, {}), UTF8_State.Accept)
@@ -387,10 +373,6 @@ message_utf8_scan_states :: proc(t: ^testing.T) {
 	testing.expect(t, !utf8_well_formed({0xe2, 0x82}))
 }
 
-// A text frame is checked chunk by chunk as it is filled: the chunk that holds
-// the first ill-formed byte fails while the rest of the frame is unread, a
-// code point split across chunks waits for its next byte, and binary chunks
-// are not scanned (RFC 6455 §8.1).
 @(test)
 message_receive_fails_at_the_first_bad_chunk :: proc(t: ^testing.T) {
 	state: Message_State

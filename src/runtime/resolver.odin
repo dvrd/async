@@ -25,8 +25,6 @@ DNS_Status :: enum {
 	No_Data,
 	Name_Error,
 	Response_Error,
-	// Every server asked answered SERVFAIL or REFUSED: a temporary failure of
-	// the servers, not of the deadline (Timeout) or of the name.
 	Server_Failure,
 	Malformed,
 	Truncated,
@@ -44,20 +42,14 @@ DNS_Error :: struct {
 
 DNS_Config :: struct {
 	nameservers:      []net.Endpoint,
-	// Immutable trusted cryptographic random values, consumed once per send.
 	ids:              []u16,
 	max_queries:      int,
 	rounds:           int,
 	attempt_timeout:  time.Duration,
 	max_messages:     int,
-	// For Both_A_First and Both_AAAA_First: once one family has answered with
-	// addresses, how long the query waits for the other before it completes
-	// without it (RFC 8305 section 3's Resolution Delay). Zero is
-	// DNS_RESOLUTION_DELAY; a negative value is invalid.
 	resolution_delay: time.Duration,
 }
 
-// RFC 8305 section 3's recommended Resolution Delay.
 DNS_RESOLUTION_DELAY :: 50 * time.Millisecond
 DNS_Workspace :: struct {
 	tx, rx:  []u8,
@@ -65,24 +57,14 @@ DNS_Workspace :: struct {
 	results: []net.Endpoint,
 }
 
-// One address family's question within a DNS_Query: its own walk over the
-// servers and rounds, its socket and attempt deadline, its place in the CNAME
-// chain and its outcome. Empty is a question not yet sent because its socket
-// found no free reactor slot; it starts when the other family's socket closes.
-// A truncated UDP answer moves the question to TCP on the same server
-// (Connecting, then Sending and Receiving over _tcp), as RFC 7766 section 5
-// asks; the family holds one socket either way.
 DNS_Lane :: struct {
 	_socket:                                       Datagram_Socket,
 	_tcp:                                          Connecting_Socket,
-	// Over TCP: the bytes of the message (its 2-byte length, then the question
-	// or the answer) sent or received so far, and the answer's length.
 	_tcp_at, _tcp_size:                            int,
 	_tcp_length:                                   [2]u8,
 	_server, _round:                               int,
 	_attempt:                                      Deadline,
 	_type, _tx_count, _aliases, _question_aliases: int,
-	// The addresses this family added to the results.
 	_first, _count:                                int,
 	_id:                                           u16,
 	_phase:                                        enum {
@@ -95,8 +77,6 @@ DNS_Lane :: struct {
 	_error:                                        DNS_Error,
 }
 
-// A query of both families asks them at once, each on its own socket (RFC 8305
-// section 3). _lanes[0] is the preferred family, whose addresses come first.
 DNS_Query :: struct {
 	_self:                                                 ^DNS_Query,
 	_runtime:                                              ^Runtime,
@@ -108,14 +88,10 @@ DNS_Query :: struct {
 	_server_count, _rounds:                                int,
 	_max_queries, _max_messages, _messages, _sent:         int,
 	_timeout, _delay:                                      time.Duration,
-	// _settle is when the query completes without a family still asking,
-	// zero until one family has addresses.
 	_deadline, _settle:                                    Deadline,
 	_family:                                               DNS_Family,
 	_lanes:                                                [2]DNS_Lane,
-	// The names in the workspace's alias chain, which both families share.
 	_lane_count, _alias_count, _port, _count:              int,
-	// Sending while any family's question is live.
 	_phase:                                                enum {
 		Empty,
 		Sending,
@@ -125,8 +101,6 @@ DNS_Query :: struct {
 	_error:                                                DNS_Error,
 }
 
-// Call before starting worker callbacks: the native entropy source may block
-// during boot and treats system entropy failure as fatal, matching core:crypto.
 prepare_dns_ids :: proc(ids: []u16) -> Error {
 	if _worker_runtime != nil || _current_task != nil {
 		return .Current_Worker_Active
@@ -150,13 +124,19 @@ dns_overlap :: proc(a, b: DNS_Region) -> bool {
 		return false
 	}
 
-	return (a.start <= b.start && b.start - a.start < a.size) || (b.start < a.start && a.start - b.start < b.size)
+	return (a.start <= b.start && b.start - a.start < a.size) ||
+		(b.start < a.start && a.start - b.start < b.size)
 }
 
 dns_workspace_valid :: proc(q: ^DNS_Query, c: DNS_Config, w: DNS_Workspace) -> bool {
-	if len(w.tx) < 271 || len(w.tx) > 4096 || len(w.rx) < 512 || len(w.rx) > 4096 || len(w.aliases) < 1 || len(w.aliases) > 9 || len(w.results) < 1 || len(w.results) > 64 {
-		return false
-	}
+	if len(w.tx) < 271 { return false }
+	if len(w.tx) > 4096 { return false }
+	if len(w.rx) < 512 { return false }
+	if len(w.rx) > 4096 { return false }
+	if len(w.aliases) < 1 { return false }
+	if len(w.aliases) > 9 { return false }
+	if len(w.results) < 1 { return false }
+	if len(w.results) > 64 { return false }
 
 	regions := [4]DNS_Region {
 		dns_region(raw_data(w.tx), len(w.tx)),
@@ -189,7 +169,6 @@ dns_workspace_valid :: proc(q: ^DNS_Query, c: DNS_Config, w: DNS_Workspace) -> b
 		}
 	}
 
-	// Query writes must not corrupt borrowed IDs or source nameservers.
 	for b in protected[1:] {
 		if dns_overlap(protected[0], b) {
 			return false
@@ -199,25 +178,6 @@ dns_workspace_valid :: proc(q: ^DNS_Query, c: DNS_Config, w: DNS_Workspace) -> b
 	return true
 }
 
-// Stable Query and exclusive backing storage are borrowed until terminal/close.
-// Numeric addresses, and "localhost" and the names under it (RFC 6761 section
-// 6.3: 127.0.0.1 and ::1 by the family, the preferred first), use results only
-// and require no nameservers or entropy. A name under "onion" ends at once with
-// Name_Error, without a question (RFC 7686 section 2).
-// Both_A_First and Both_AAAA_First ask A and AAAA at once, each on its own
-// socket (two reactor slots; with one free, the second family waits for the
-// first's to close) and over its own walk of the servers and rounds, as RFC
-// 8305 section 3 does. The query succeeds with every family that has answered
-// with addresses, the named family's first; once one has, the other gets
-// config.resolution_delay before the query completes without it. NXDOMAIN from
-// either family is Name_Error; see dns_failure for a query whose families all
-// failed. An answer with more addresses than work.results holds gives the
-// first of them; while the other family has not answered, the first to answer
-// leaves half of results to it. A UDP answer that is truncated (TC) or too large for rx is asked
-// again over TCP on the same server, in the family's one socket slot (RFC 7766
-// section 5); a TC bit over TCP is ignored, and the family ends with Truncated
-// only when the TCP answer is too large for rx or TCP connect is unsupported
-// here.
 begin_dns :: proc(
 	r: ^Runtime,
 	owner: ^Task,
@@ -245,12 +205,13 @@ begin_dns :: proc(
 		return { status = .Invalid_Config }
 	}
 
-	if family != .A_Only && family != .AAAA_Only && family != .Both_A_First && family != .Both_AAAA_First {
+	if family != .A_Only &&
+	   family != .AAAA_Only &&
+	   family != .Both_A_First &&
+	   family != .Both_AAAA_First {
 		return { status = .Invalid_Config }
 	}
 
-	// Parse before mutating any caller storage, including a hostname borrowed
-	// from a previous result/name buffer.
 	name: DNS_Name
 	a4, ip4 := dns_literal4(host)
 	a6, ip6 := dns_literal6(host)
@@ -263,9 +224,17 @@ begin_dns :: proc(
 	onion := !ip4 && !ip6 && dns_onion(&name)
 
 	if !ip4 && !ip6 && !localhost && !onion {
-		if len(config.nameservers) < 1 || len(config.nameservers) > 8 || config.rounds < 1 || config.rounds > 4 || config.max_queries < 1 || config.max_queries > 576 || len(config.ids) < config.max_queries || config.max_messages < 1 || config.max_messages > 1024 || config.attempt_timeout <= 0 || config.resolution_delay < 0 {
-			return { status = .Invalid_Config }
-		}
+		if len(config.nameservers) < 1 { return { status = .Invalid_Config } }
+		if len(config.nameservers) > 8 { return { status = .Invalid_Config } }
+		if config.rounds < 1 { return { status = .Invalid_Config } }
+		if config.rounds > 4 { return { status = .Invalid_Config } }
+		if config.max_queries < 1 { return { status = .Invalid_Config } }
+		if config.max_queries > 576 { return { status = .Invalid_Config } }
+		if len(config.ids) < config.max_queries { return { status = .Invalid_Config } }
+		if config.max_messages < 1 { return { status = .Invalid_Config } }
+		if config.max_messages > 1024 { return { status = .Invalid_Config } }
+		if config.attempt_timeout <= 0 { return { status = .Invalid_Config } }
+		if config.resolution_delay < 0 { return { status = .Invalid_Config } }
 
 		for ep in config.nameservers {
 			if ep.address == nil || ep.port <= 0 || ep.port > 65535 {
@@ -274,17 +243,18 @@ begin_dns :: proc(
 		}
 	}
 
-	sync.lock(&r.reactor.mu)
-	sync.lock(&r.scheduler.mu)
+	w, locked := lock_task_worker(r, owner)
 	valid :=
-		owner != nil &&
-		owner.owner == &r.scheduler &&
+		locked == nil &&
 		owner.state != .Done &&
 		owner.state != .Queued &&
 		(owner.state != .Running || owner == _current_task)
-	stopped := r.scheduler.stopping || (owner != nil && cancelled(owner))
-	sync.unlock(&r.scheduler.mu)
-	sync.unlock(&r.reactor.mu)
+	stopped := locked == nil && (w.stopping || cancelled(owner))
+
+	if locked == nil {
+		sync.unlock(&w.mu)
+	}
+
 	if !valid {
 		return { status = .Invalid_Config }
 	}
@@ -293,7 +263,7 @@ begin_dns :: proc(
 		return { status = .Cancelled }
 	}
 
-	if reactor_now(&r.reactor) >= deadline.at {
+	if runtime_now(r) >= deadline.at {
 		return { status = .Timeout }
 	}
 
@@ -319,7 +289,8 @@ begin_dns :: proc(
 		_max_queries  = config.max_queries,
 		_max_messages = config.max_messages,
 		_timeout      = config.attempt_timeout,
-		_delay        = config.resolution_delay if config.resolution_delay != 0 else DNS_RESOLUTION_DELAY,
+		_delay        =
+			config.resolution_delay if config.resolution_delay != 0 else DNS_RESOLUTION_DELAY,
 	}
 
 	if ip4 || ip6 {
@@ -345,9 +316,6 @@ begin_dns :: proc(
 	}
 
 	if localhost {
-		// RFC 6761 section 6.3: loopback, never asked of a nameserver. Both
-		// families give both addresses, the preferred first, as many as the
-		// results hold.
 		q._phase = .Done
 		v4 := net.Endpoint{ net.IP4_Loopback, port }
 		v6 := net.Endpoint{ net.IP6_Loopback, port }
@@ -368,8 +336,6 @@ begin_dns :: proc(
 	}
 
 	if onion {
-		// RFC 7686 section 2: a .onion name is never asked of a nameserver,
-		// so it does not leak to one; it does not exist here (NXDOMAIN).
 		q._phase = .Done
 		q._error = {
 			status = .Name_Error,
@@ -410,10 +376,6 @@ begin_dns :: proc(
 	return {}
 }
 
-// Only a plain address literal skips DNS. core:net also accepts a port
-// ("127.0.0.1:9999", "[::1]:9999"), which would be dropped here, and the
-// short and non-decimal IPv4 forms ("100.100" is 100.0.0.100), which a caller's
-// host filter would not read as that address. Those are host names or invalid.
 dns_literal4 :: proc(host: string) -> (net.IP4_Address, bool) {
 	parts, digits := 1, 0
 
@@ -427,7 +389,6 @@ dns_literal4 :: proc(host: string) -> (net.IP4_Address, bool) {
 			parts += 1
 			digits = 0
 		case '0' ..= '9':
-			// A leading zero selects octal in the permissive parser.
 			if digits == 1 && host[i - 1] == '0' {
 				return {}, false
 			}
@@ -445,8 +406,6 @@ dns_literal4 :: proc(host: string) -> (net.IP4_Address, bool) {
 	return net.parse_ip4_address(host)
 }
 
-// RFC 6761 section 6.3: "localhost" and every name under it are loopback.
-// name is as dns_host leaves it: lower case, without the root's dot.
 dns_localhost :: proc(name: ^DNS_Name) -> bool {
 	LOCALHOST :: "localhost"
 	n := name.count
@@ -458,11 +417,6 @@ dns_localhost :: proc(name: ^DNS_Name) -> bool {
 	return n == len(LOCALHOST) || name.bytes[n - len(LOCALHOST) - 1] == '.'
 }
 
-// RFC 7686 section 2: names whose last label is "onion" are Tor rendezvous
-// names, which resolvers answer with NXDOMAIN instead of asking a nameserver.
-// name is as dns_host leaves it: lower case, without the root's dot. The bare
-// name "onion" is the TLD itself, not a service, and goes to DNS as Go sends
-// it.
 dns_onion :: proc(name: ^DNS_Name) -> bool {
 	ONION :: ".onion"
 	n := name.count
@@ -488,9 +442,6 @@ dns_literal6 :: proc(host: string) -> (net.IP6_Address, bool) {
 	return net.parse_ip6_address(host)
 }
 
-// Ends the query: every family's socket closes, and a late answer is dropped.
-// On success the preferred family's addresses come first, whichever answered
-// first.
 dns_terminal :: proc(q: ^DNS_Query, error: DNS_Error) -> DNS_Error {
 	for &l in q._lanes {
 		dns_lane_close(&l)
@@ -512,15 +463,12 @@ dns_terminal :: proc(q: ^DNS_Query, error: DNS_Error) -> DNS_Error {
 	return error
 }
 
-// Moves s[:k] behind s[k:] in place.
 dns_rotate :: proc(s: []net.Endpoint, k: int) {
 	slice.reverse(s[:k])
 	slice.reverse(s[k:])
 	slice.reverse(s)
 }
 
-// Ends one family's question. The query goes on while another family's does;
-// dns_settle decides when it ends.
 dns_lane_end :: proc(q: ^DNS_Query, i: int, error: DNS_Error) {
 	l := &q._lanes[i]
 	dns_lane_close(l)
@@ -528,7 +476,6 @@ dns_lane_end :: proc(q: ^DNS_Query, i: int, error: DNS_Error) {
 	l._error = error
 }
 
-// Closes the family's socket, UDP or TCP.
 dns_lane_close :: proc(l: ^DNS_Lane) {
 	_ = close(l._socket)
 	l._socket = {}
@@ -540,27 +487,20 @@ dns_lane_close :: proc(l: ^DNS_Lane) {
 	l._tcp_at, l._tcp_size = 0, 0
 }
 
-// True while the family's question goes over TCP.
 dns_lane_tcp :: proc(l: ^DNS_Lane) -> bool {
 	return l._tcp._socket._runtime != nil
 }
 
-// True while the family's question is out: sent or about to be, on either
-// transport.
 dns_lane_live :: proc(l: ^DNS_Lane) -> bool {
 	return l._phase == .Sending || l._phase == .Receiving || l._phase == .Connecting
 }
 
-// True while the other family holds rx: part of its TCP answer is there, and
-// the rest is still to be read. Only one family's answer is in rx at a time,
-// whichever transport each reads it over.
 dns_rx_held :: proc(q: ^DNS_Query, i: int) -> bool {
 	other := &q._lanes[1 - i]
 
 	return dns_lane_tcp(other) && other._phase == .Receiving && other._tcp_at > 2
 }
 
-// The query's deadline passed: whatever a family has resolved is the answer.
 dns_expire :: proc(q: ^DNS_Query) -> DNS_Error {
 	for l in q._lanes[:q._lane_count] {
 		if l._phase == .Done && l._error.status == .Success {
@@ -571,11 +511,6 @@ dns_expire :: proc(q: ^DNS_Query) -> DNS_Error {
 	return dns_terminal(q, { status = .Timeout })
 }
 
-// Ends the query once its families allow it, and says whether it has ended.
-// NXDOMAIN from either family ends it: the name does not exist. With every
-// family done it succeeds if one has addresses, and fails with dns_failure
-// otherwise. Once one family has addresses the others get the Resolution
-// Delay, then the query completes without them (RFC 8305 section 3).
 dns_settle :: proc(q: ^DNS_Query) -> bool {
 	if q._phase == .Done {
 		return true
@@ -605,13 +540,11 @@ dns_settle :: proc(q: ^DNS_Query) -> bool {
 		return true
 	}
 
-	// A family still waiting for a socket slot has not been asked yet: its
-	// delay starts once it is.
 	if !succeeded || deferred {
 		return false
 	}
 
-	now := reactor_now(&q._runtime.reactor)
+	now := runtime_now(q._runtime)
 
 	if q._settle.at == 0 {
 		q._settle = {
@@ -628,10 +561,6 @@ dns_settle :: proc(q: ^DNS_Query) -> bool {
 	return false
 }
 
-// The error of a query whose every family failed: the preferred family's,
-// unless it only found no address of its family (No_Data), then the other's.
-// So No_Data means that neither family has an address, and a timeout or a
-// server failure of the other family is not hidden behind it.
 dns_failure :: proc(q: ^DNS_Query) -> DNS_Error {
 	error := q._lanes[0]._error
 
@@ -642,7 +571,6 @@ dns_failure :: proc(q: ^DNS_Query) -> DNS_Error {
 	return error
 }
 
-// Opens family i's current server, moving past servers that cannot be opened.
 dns_lane_open :: proc(q: ^DNS_Query, i: int) {
 	error, skip := dns_open_server(q, i)
 
@@ -651,14 +579,10 @@ dns_lane_open :: proc(q: ^DNS_Query, i: int) {
 	}
 }
 
-// A failure of this one server alone (skip) leaves the family's question live
-// for the next server. A family out of query IDs ends with Limit, and one that
-// finds no reactor slot once the other family has ended ends alone with
-// Capacity. Every other failure ends the query.
 dns_open_server :: proc(q: ^DNS_Query, i: int) -> (error: DNS_Error, skip: bool) {
 	l := &q._lanes[i]
 
-	if reactor_now(&q._runtime.reactor) >= q._deadline.at {
+	if runtime_now(q._runtime) >= q._deadline.at {
 		return dns_expire(q), false
 	}
 
@@ -668,15 +592,16 @@ dns_open_server :: proc(q: ^DNS_Query, i: int) -> (error: DNS_Error, skip: bool)
 	}
 
 	r := q._runtime
-	sync.lock(&r.reactor.mu)
-	sync.lock(&r.scheduler.mu)
-	admission := socket_admission_locked(r, q._owner)
-	sync.unlock(&r.scheduler.mu)
-	sync.unlock(&r.reactor.mu)
-	// Each family holds a socket. Without a free slot for the second, it waits
-	// for the first family's to close, and the families are asked in turn. A
-	// family that finds no slot once the other has ended ends alone: the
-	// addresses the other found stand, and dns_settle ends the query.
+	admission: Error = General_Error.Not_Registered
+
+	if rx := task_reactor(r, q._owner); rx != nil {
+		sync.lock(&rx.mu)
+		sync.lock(&rx.worker.mu)
+		admission = socket_admission_locked(r, rx, q._owner)
+		sync.unlock(&rx.worker.mu)
+		sync.unlock(&rx.mu)
+	}
+
 	if admission == General_Error.Capacity && q._lane_count == 2 {
 		other := &q._lanes[1 - i]
 
@@ -706,9 +631,6 @@ dns_open_server :: proc(q: ^DNS_Query, i: int) -> (error: DNS_Error, skip: bool)
 	socket, bind_error := bind_udp(q._runtime, q._owner, bind)
 
 	if bind_error != nil {
-		// For example no IPv6 on this host: a server of the other family may work.
-		// Any other failure (the task cancelled, the runtime without a reactor)
-		// ends the query, as the admission check above does.
 		if dns_server_failure(bind_error) {
 			return { status = .Network, cause = bind_error }, true
 		}
@@ -717,7 +639,7 @@ dns_open_server :: proc(q: ^DNS_Query, i: int) -> (error: DNS_Error, skip: bool)
 	}
 
 	l._socket = socket
-	now := reactor_now(&q._runtime.reactor)
+	now := runtime_now(q._runtime)
 	l._attempt = {
 		epoch = q._epoch,
 		at    = min(q._deadline.at, now + min(i64(q._timeout), max(i64) - now)),
@@ -731,17 +653,12 @@ dns_open_server :: proc(q: ^DNS_Query, i: int) -> (error: DNS_Error, skip: bool)
 	return {}, false
 }
 
-// True for an error that concerns the one server tried (unreachable, refused,
-// no route for its family), not the query, the task or the runtime.
 dns_server_failure :: proc(error: Error) -> bool {
 	_, system := error.(Platform_Error)
 
 	return system || is_network_error(error)
 }
 
-// Moves family i to the next server, and to the next round after the last one.
-// With every round spent the family ends with exhausted: Timeout unless the
-// last server failed in its own way.
 dns_lane_retry :: proc(q: ^DNS_Query, i: int, exhausted: DNS_Error = { status = .Timeout }) {
 	l := &q._lanes[i]
 	dns_lane_close(l)
@@ -770,10 +687,6 @@ dns_lane_retry :: proc(q: ^DNS_Query, i: int, exhausted: DNS_Error = { status = 
 	}
 }
 
-// The resolved addresses, visible only once the query has completed with
-// success: those of every family that answered before it completed, the
-// preferred family's first. A family that failed, or had not answered within
-// the Resolution Delay, adds none.
 dns_results :: proc(q: ^DNS_Query) -> []net.Endpoint {
 	if q == nil || q._self != q || q._phase != .Done || q._error.status != .Success {
 		return nil
@@ -805,12 +718,10 @@ finish_dns :: proc(q: ^DNS_Query) -> (Resume_Result, DNS_Error) {
 		return .Done, dns_terminal(q, { status = .Cancelled })
 	}
 
-	if reactor_now(&r.reactor) >= q._deadline.at {
+	if runtime_now(r) >= q._deadline.at {
 		return .Done, dns_expire(q)
 	}
 
-	// Each pass steps every live family once. Waiting needs every live family
-	// armed in this run: the scheduler clears the waits before each one.
 	for _ in 0 ..< 4 {
 		progress := false
 
@@ -836,10 +747,6 @@ finish_dns :: proc(q: ^DNS_Query) -> (Resume_Result, DNS_Error) {
 	return .Yield, { status = .Pending }
 }
 
-// One step of family i. True when it changed something (a datagram consumed,
-// a server moved past, the family or the query ended); false when it waits:
-// its socket armed, or (Empty) a socket slot that the other family holds, or
-// (over TCP) rx that the other family's TCP answer is being read into.
 dns_lane_step :: proc(q: ^DNS_Query, i: int) -> bool {
 	l := &q._lanes[i]
 
@@ -852,7 +759,6 @@ dns_lane_step :: proc(q: ^DNS_Query, i: int) -> bool {
 		return true
 	}
 
-	// After one family answered, the other's wait ends at the Resolution Delay.
 	wait := l._attempt
 
 	if q._settle.at != 0 && q._settle.at < wait.at {
@@ -864,7 +770,6 @@ dns_lane_step :: proc(q: ^DNS_Query, i: int) -> bool {
 	}
 
 	if l._phase == .Sending {
-		// The families share tx: write the question just before its send.
 		dns_encode(q, i)
 		_, error := send_udp(l._socket, q._servers[l._server], q._work.tx[:l._tx_count], wait)
 
@@ -889,18 +794,11 @@ dns_lane_step :: proc(q: ^DNS_Query, i: int) -> bool {
 		l._phase = .Receiving
 	}
 
-	// The message cap is the query's, but a family it stops ends alone, so the
-	// addresses another family already has still stand.
 	if q._messages >= q._max_messages {
 		dns_lane_end(q, i, { status = .Limit })
 		return true
 	}
 
-	// The families share rx. While the other family has part of its TCP answer
-	// there, the datagram arrives in tx, which is idle between sends (each
-	// send encodes its question first): left in the socket, it would be lost
-	// at this family's attempt deadline. One too large for tx is asked again
-	// over TCP, as one too large for rx is.
 	buffer := q._work.rx
 
 	if dns_rx_held(q, i) {
@@ -927,7 +825,6 @@ dns_lane_step :: proc(q: ^DNS_Query, i: int) -> bool {
 		return true
 	}
 
-	q._messages += 1
 	if peer != q._servers[l._server] {
 		return true
 	}
@@ -936,15 +833,18 @@ dns_lane_step :: proc(q: ^DNS_Query, i: int) -> bool {
 		return true
 	}
 
-	// An answer too large for the buffer, or one the server truncated (TC):
-	// ask again over TCP.
 	if error == .Datagram_Truncated {
+		q._messages += 1
 		dns_lane_tcp_open(q, i)
 		return true
 	}
 
 	before := q._count
 	status := dns_decode(q, buffer[:n], i)
+
+	if status != .Ignore {
+		q._messages += 1
+	}
 
 	if status == .Truncated {
 		dns_lane_tcp_open(q, i)
@@ -956,12 +856,10 @@ dns_lane_step :: proc(q: ^DNS_Query, i: int) -> bool {
 	return true
 }
 
-// Acts on the decoded answer p to family i's question.
 dns_lane_answer :: proc(q: ^DNS_Query, i: int, status: DNS_Status, before: int, p: []u8) {
 	l := &q._lanes[i]
 
 	if status != .Success {
-		// A decode that stopped part way (Limit) keeps none of its addresses.
 		q._count = before
 	}
 
@@ -979,24 +877,16 @@ dns_lane_answer :: proc(q: ^DNS_Query, i: int, status: DNS_Status, before: int, 
 		l._count = q._count - before
 		dns_lane_end(q, i, {} if l._count > 0 else { status = .No_Data })
 	case .Malformed:
-		// "Bizarre contents" from this server: ask the next one (RFC 1034
-		// section 5.3.3 step 4), as Go does. The family ends Malformed when
-		// none is left. Alias_Cycle and Limit are the data's, not one
-		// server's, and end it at once.
 		dns_lane_retry(q, i, { status = .Malformed })
 	case:
 		dns_lane_end(q, i, { status = status })
 	}
 }
 
-// Moves family i's question to TCP on the same server, after a truncated UDP
-// answer (RFC 7766 section 5, RFC 1123 section 6.1.3.2). The same question
-// and ID go out with a fresh attempt deadline, within the query's. Without TCP
-// connect on this platform the family ends with Truncated.
 dns_lane_tcp_open :: proc(q: ^DNS_Query, i: int) {
 	l := &q._lanes[i]
 	dns_lane_close(l)
-	now := reactor_now(&q._runtime.reactor)
+	now := runtime_now(q._runtime)
 
 	if now >= q._deadline.at {
 		dns_expire(q)
@@ -1023,8 +913,6 @@ dns_lane_tcp_open :: proc(q: ^DNS_Query, i: int) {
 	}
 }
 
-// One step of family i over TCP: connect, send the question with its 2-byte
-// length, read the answer's length and then the answer into rx.
 dns_lane_tcp_step :: proc(q: ^DNS_Query, i: int, wait: Deadline) -> bool {
 	l := &q._lanes[i]
 
@@ -1044,12 +932,15 @@ dns_lane_tcp_step :: proc(q: ^DNS_Query, i: int, wait: Deadline) -> bool {
 	}
 
 	if l._phase == .Sending {
-		// The families share tx: write the question before each send.
 		dns_encode(q, i)
 		length: [2]u8
 		dns_put16(length[:], 0, l._tx_count)
 		for l._tcp_at < 2 + l._tx_count {
-			parts := [2][]u8{ length[min(l._tcp_at, 2):], q._work.tx[max(l._tcp_at - 2, 0):l._tx_count] }
+			parts := [2][]u8{
+				length[min(l._tcp_at, 2):],
+				q._work.tx[max(l._tcp_at - 2, 0):l._tx_count],
+			}
+
 			n, error := write_parts(l._tcp._socket, parts[:], wait)
 
 			if error == .Pending {
@@ -1073,10 +964,6 @@ dns_lane_tcp_step :: proc(q: ^DNS_Query, i: int, wait: Deadline) -> bool {
 	}
 
 	for l._tcp_at < 2 || l._tcp_at - 2 < l._tcp_size {
-		// The 2-byte length has its own storage; the answer goes into rx,
-		// which the families share: it waits while the other family has part
-		// of its TCP answer there, as a datagram does. That family's socket
-		// wakes the task, and this family's bytes stay in its socket.
 		if l._tcp_at >= 2 && dns_rx_held(q, i) {
 			return false
 		}
@@ -1095,7 +982,6 @@ dns_lane_tcp_step :: proc(q: ^DNS_Query, i: int, wait: Deadline) -> bool {
 		l._tcp_at += n
 		if l._tcp_at == 2 {
 			l._tcp_size = dns_u16(l._tcp_length[:], 0)
-			// An answer that rx cannot hold stays truncated.
 			if l._tcp_size > len(q._work.rx) {
 				dns_lane_end(q, i, { status = .Truncated })
 				return true
@@ -1109,8 +995,6 @@ dns_lane_tcp_step :: proc(q: ^DNS_Query, i: int, wait: Deadline) -> bool {
 	status := dns_decode(q, q._work.rx[:n], i)
 	#partial switch status {
 	case .Ignore:
-		// Nothing else comes on this connection: the server answered another
-		// question.
 		q._count = before
 		dns_lane_retry(q, i, { status = .Malformed })
 		return true
@@ -1121,9 +1005,6 @@ dns_lane_tcp_step :: proc(q: ^DNS_Query, i: int, wait: Deadline) -> bool {
 	return true
 }
 
-// A TCP step of family i failed with error. A timeout is the attempt's, as on
-// UDP; a refused, reset or closed connection moves to the next server; any
-// other failure ends the query.
 dns_lane_tcp_failed :: proc(q: ^DNS_Query, i: int, error: Error) -> bool {
 	if is_timeout(error) {
 		return dns_lane_expired(q, i)
@@ -1139,11 +1020,6 @@ dns_lane_tcp_failed :: proc(q: ^DNS_Query, i: int, error: Error) -> bool {
 	return true
 }
 
-// What a family that this answer moved past ends with if no server is left: a
-// SERVFAIL or REFUSED is the servers' temporary trouble, Server_Failure (Go's
-// DNSError with IsTemporary, not IsTimeout); any other rcode (FORMERR, NOTIMP,
-// ...) and a lame referral are Response_Error. Timeout stays for attempts that
-// ran out of time.
 dns_retry_error :: proc(p: []u8) -> DNS_Error {
 	rcode := int(p[3]) & 15 if len(p) >= 4 else 0
 
@@ -1154,10 +1030,8 @@ dns_retry_error :: proc(p: []u8) -> DNS_Error {
 	return { status = .Response_Error }
 }
 
-// Family i's wait ran out. At the Resolution Delay that is the query's to
-// settle; at the attempt deadline the family moves to the next server.
 dns_lane_expired :: proc(q: ^DNS_Query, i: int) -> bool {
-	if q._settle.at != 0 && reactor_now(&q._runtime.reactor) >= q._settle.at {
+	if q._settle.at != 0 && runtime_now(q._runtime) >= q._settle.at {
 		return false
 	}
 
@@ -1166,8 +1040,6 @@ dns_lane_expired :: proc(q: ^DNS_Query, i: int) -> bool {
 	return true
 }
 
-// Publish abandonment while scheduler ownership is locked, before close wakes
-// a parked owner. A callback on another worker must leave Query untouched.
 close_dns :: proc(q: ^DNS_Query) -> DNS_Error {
 	if q == nil || q._self != q || q._runtime == nil {
 		return { status = .Invalid_Config }
@@ -1179,10 +1051,20 @@ close_dns :: proc(q: ^DNS_Query) -> DNS_Error {
 		return { status = .Network, cause = .Wrong_Task }
 	}
 
-	sync.lock(&r.reactor.mu)
-	defer sync.unlock(&r.reactor.mu)
-	sync.lock(&r.scheduler.mu)
-	defer sync.unlock(&r.scheduler.mu)
+	rx := task_reactor(r, q._owner)
+
+	if rx == nil {
+		if q._phase == .Done {
+			return q._error
+		}
+
+		return { status = .Network, cause = .Not_Registered }
+	}
+
+	sync.lock(&rx.mu)
+	defer sync.unlock(&rx.mu)
+	sync.lock(&rx.worker.mu)
+	defer sync.unlock(&rx.worker.mu)
 	if q._owner.state == .Running && q._owner != _current_task {
 		return { status = .Network, cause = .Task_Busy }
 	}
@@ -1190,8 +1072,6 @@ close_dns :: proc(q: ^DNS_Query) -> DNS_Error {
 	return dns_close_locked(q)
 }
 
-// Closes every family's socket. Both are checked before either is closed, so a
-// refusal leaves the query as it was.
 dns_close_locked :: proc(q: ^DNS_Query) -> DNS_Error {
 	if q._phase == .Done {
 		return q._error
@@ -1210,8 +1090,9 @@ dns_close_locked :: proc(q: ^DNS_Query) -> DNS_Error {
 		}
 
 		if error == nil {
-			// Over TCP the socket is connecting, or the stream it became.
-			kind := slot.kind == .Connecting || slot.kind == .Stream if tcp else slot.kind == .Datagram
+			kind :=
+				slot.kind == .Connecting ||
+				slot.kind == .Stream if tcp else slot.kind == .Datagram
 
 			if !kind || slot.task != q._owner {
 				return { status = .Network, cause = .Bad_Socket }
@@ -1237,14 +1118,16 @@ dns_close_locked :: proc(q: ^DNS_Query) -> DNS_Error {
 		status = .Cancelled,
 	}
 
+	rx := task_reactor(q._runtime, q._owner)
+
 	for index, i in indices {
 		if exists[i] {
-			close_slot_locked(&q._runtime.reactor, index)
+			close_slot_locked(rx, index)
 		}
 	}
 
 	if waiting && q._owner != _current_task && q._owner.state != .Done {
-		wake_locked(&q._runtime.scheduler, q._owner)
+		wake_locked(rx.worker, q._owner)
 	}
 
 	return q._error
@@ -1268,12 +1151,12 @@ dns_lower :: proc(c: u8) -> u8 {
 	return c + 32 if c >= 'A' && c <= 'Z' else c
 }
 
-// The bytes of a host name's labels: letters, digits, hyphen (RFC 1123) and
-// underscore, which service and attribute names carry (_srv.example.com,
-// RFC 8552), as Go's isDomainName allows. RFC 2181 section 11 lets a label hold
-// any byte; only a name the query asks for or follows must be a host name.
 dns_label_byte :: proc(c: u8) -> bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+	return (c >= 'a' && c <= 'z') ||
+		(c >= 'A' && c <= 'Z') ||
+		(c >= '0' && c <= '9') ||
+		c == '-' ||
+		c == '_'
 }
 
 dns_equal :: proc(a, b: ^DNS_Name) -> bool {
@@ -1290,11 +1173,6 @@ dns_equal :: proc(a, b: ^DNS_Name) -> bool {
 	return true
 }
 
-// Whether host is a host name, and its labels in out: lower case, without the
-// root's dot. RFC 1123 section 2.1: a label is letters, digits and hyphens
-// (dns_label_byte) and neither starts nor ends with a hyphen; a name of digits
-// and dots alone is not a host name but a failed IP literal, which the servers
-// would only answer NXDOMAIN. Go's isDomainName refuses both too.
 dns_host :: proc(host: string, out: ^DNS_Name) -> bool {
 	name := host
 
@@ -1337,11 +1215,6 @@ dns_host :: proc(host: string, out: ^DNS_Name) -> bool {
 	return non_numeric
 }
 
-// A bounded, allocation-free decoder. Backward pointers plus a step cap reject
-// indirect compression cycles and keep attacker-controlled work finite. ok
-// checks the wire structure only; host also says every label byte is one
-// dns_label_byte accepts, so the dotted text in out is the name's labels. A
-// name that is not a host name is never on the query's alias chain.
 dns_read_name :: proc(p: []u8, start: int, out: ^DNS_Name) -> (used: int, ok: bool, host: bool) {
 	if start < 0 || start >= len(p) {
 		return 0, false, false
@@ -1425,7 +1298,6 @@ dns_read_name :: proc(p: []u8, start: int, out: ^DNS_Name) -> (used: int, ok: bo
 	return 0, false, false
 }
 
-// Writes family i's question with its query ID into tx.
 dns_encode :: proc(q: ^DNS_Query, i: int) {
 	l := &q._lanes[i]
 	p := q._work.tx
@@ -1464,9 +1336,10 @@ dns_encode :: proc(q: ^DNS_Query, i: int) {
 DNS_RR :: struct {
 	owner:                  DNS_Name,
 	kind, class, data, end: int,
-	// The owner is a host name (dns_read_name), so it can be on the chain.
 	owner_host:             bool,
 }
+
+DNS_ANSWERS_SCANNED :: 64
 
 dns_rr :: proc(p: []u8, at: int) -> (DNS_RR, bool) {
 	r: DNS_RR
@@ -1491,15 +1364,19 @@ dns_rr :: proc(p: []u8, at: int) -> (DNS_RR, bool) {
 	return r, true
 }
 
-// Decodes an answer to family i's question. Ignore means the datagram does not
-// belong to this question. A matching but malformed response is Malformed:
-// none of it is used, and the family asks the next server.
-// Authority/additional records, and answers off the alias chain, get the
-// structural check only (any label bytes, RFC 2181 section 11) and never supply
-// addresses: one odd record does not fail the lookup. The families share one alias chain, as a CNAME applies to every
-// type: a link the other family already recorded must be the same name, and a
-// different one is Malformed for this family.
 dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
+	l := &q._lanes[i]
+	aliases, alias_count := l._aliases, q._alias_count
+	status := dns_decode_answer(q, p, i)
+
+	if status != .Success && status != .Follow_Alias {
+		l._aliases, q._alias_count = aliases, alias_count
+	}
+
+	return status
+}
+
+dns_decode_answer :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 	l := &q._lanes[i]
 
 	if len(p) < 2 || dns_u16(p, 0) != int(l._id) {
@@ -1516,11 +1393,6 @@ dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 		return .Malformed
 	}
 
-	// Every rcode but NOERROR and NXDOMAIN (SERVFAIL, REFUSED, FORMERR, NOTIMP
-	// and the rest) says this server cannot answer, not that the name lacks an
-	// address: try the next server (RFC 1034 section 5.3.3 step 4). Some
-	// servers and rate limiters answer so without the question, with the header
-	// alone or with an EDNS OPT record after it.
 	rcode := flags & 15
 	failed := rcode != 0 && rcode != 3
 
@@ -1535,13 +1407,10 @@ dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 		return .Retry if failed else .Malformed
 	}
 
-	if !dns_equal(&question, &q._work.aliases[l._aliases - 1]) || dns_u16(p, 12 + n) != l._type || dns_u16(p, 14 + n) != 1 {
-		return .Ignore
-	}
+	if !dns_equal(&question, &q._work.aliases[l._aliases - 1]) { return .Ignore }
+	if dns_u16(p, 12 + n) != l._type { return .Ignore }
+	if dns_u16(p, 14 + n) != 1 { return .Ignore }
 
-	// TC asks for the answer again over TCP. Over TCP itself RFC 7766 gives it
-	// no meaning and no transport is left: the answer that arrived is decoded,
-	// as Go and c-ares do.
 	if flags & 0x200 != 0 && !dns_lane_tcp(l) {
 		return .Truncated
 	}
@@ -1556,10 +1425,6 @@ dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 
 	answers, authority := dns_u16(p, 6), dns_u16(p, 8)
 	total := answers + authority + dns_u16(p, 10)
-
-	if total > 64 {
-		return .Limit
-	}
 
 	start := 16 + n
 	cur := start
@@ -1583,23 +1448,19 @@ dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 		return .Malformed
 	}
 
-	// No answer from a server that is neither authoritative (AA) nor recursive
-	// (RA), and no SOA to say the name has no record of this type: a lame
-	// referral to other servers, not NODATA (RFC 2308 section 2.2). Try the
-	// next server, as Go and libresolv do.
 	if answers == 0 && flags & 0x0480 == 0 && !soa {
 		return .Retry
 	}
 
-	// Re-scan the bounded answer section for each link: answer ordering is not
-	// trusted and no record table allocation is needed.
+	scanned := min(answers, DNS_ANSWERS_SCANNED)
+
 	for _ in 0 ..< 9 {
 		current := &q._work.aliases[l._aliases - 1]
 		alias: DNS_Name
 		have_alias, have_address, have_requested_address := false, false, false
 		cur = start
 
-		for _ in 0 ..< answers {
+		for _ in 0 ..< scanned {
 			rr, _ := dns_rr(p, cur)
 			cur = rr.end
 			if rr.class != 1 || !rr.owner_host || !dns_equal(&rr.owner, current) {
@@ -1608,7 +1469,6 @@ dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 
 			if rr.kind == 5 {
 				target: DNS_Name
-				// The target joins the chain: it must be a host name.
 				size, valid, target_host := dns_read_name(p, rr.data, &target)
 
 				if !valid || !target_host || rr.data + size != rr.end || target.count == 0 {
@@ -1623,8 +1483,6 @@ dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 				have_alias = true
 			}
 
-			// CNAME coexistence is invalid with either address family,
-			// independently of which family this question can collect.
 			if rr.kind == 1 || rr.kind == 28 {
 				expected := 4 if rr.kind == 1 else 16
 
@@ -1672,9 +1530,6 @@ dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 			return .Follow_Alias if l._aliases > l._question_aliases else .No_Data
 		}
 
-		// More addresses than the results hold: keep the first and succeed,
-		// as a connect needs only a few (Go and c-ares return them all). While
-		// the other family has not answered, half the results stay its room.
 		room := len(q._work.results)
 
 		if q._lane_count == 2 && q._lanes[1 - i]._phase != .Done {
@@ -1683,12 +1538,13 @@ dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 
 		cur = start
 
-		for _ in 0 ..< answers {
+		for _ in 0 ..< scanned {
 			rr, _ := dns_rr(p, cur)
 			cur = rr.end
-			if rr.class != 1 || rr.kind != l._type || !rr.owner_host || !dns_equal(&rr.owner, current) {
-				continue
-			}
+			if rr.class != 1 { continue }
+			if rr.kind != l._type { continue }
+			if !rr.owner_host { continue }
+			if !dns_equal(&rr.owner, current) { continue }
 
 			if q._count >= room {
 				break
@@ -1716,66 +1572,32 @@ dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 	return .Limit
 }
 
-// Borrows Query and its workspace through completion. Only numeric connect
-// attempts are made. No application reads/writes occur in this helper.
-//
-// The addresses race as RFC 8305 (Happy Eyeballs v2) sections 4 and 5 ask:
-// in the order dns_connect_order gives (the families interleaved, the
-// preferred one first), the first attempt starts at once and each next one a
-// Connection Attempt Delay after the one before, while the earlier ones are
-// still pending; a failed attempt starts the next at once. The first connect
-// to succeed wins, and every other attempt still in flight is closed. At most
-// DNS_CONNECT_RACE attempts are in flight together, so a dial holds up to that
-// many reactor slots (fewer when the runtime has fewer free: the next attempt
-// then waits for one of this dial's own to end). Each attempt is also bounded
-// by its share of the query's deadline (dns_connect_deadline), so a silent
-// address frees its slot for the next when the race cannot hold both.
 DNS_Connect :: struct {
 	_self:             ^DNS_Connect,
 	_query:            ^DNS_Query,
 	_attempts:         [DNS_CONNECT_RACE]DNS_Connect_Attempt,
-	// When the next attempt may start while others are pending.
 	_next:             Deadline,
 	_delay:            time.Duration,
-	// The attempts started (or that failed to start), in dns_connect_order.
 	_index:            int,
 	_query_generation: u64,
 	_done:             bool,
 	_error:            DNS_Error,
 }
 
-// One connect attempt of a DNS_Connect race.
 DNS_Connect_Attempt :: struct {
 	_connecting: Connecting_Socket,
 	_deadline:   Deadline,
 	_active:     bool,
 }
 
-// RFC 8305 section 5's recommended Connection Attempt Delay: how long an
-// attempt is pending before the next address is tried beside it.
 DNS_CONNECT_ATTEMPT_DELAY :: 250 * time.Millisecond
 
-// The shortest Connection Attempt Delay; a shorter one is raised to it (RFC
-// 8305 section 5: the delay MUST have a lower bound, which SHOULD be no less
-// than 10 ms).
 DNS_CONNECT_MIN_ATTEMPT_DELAY :: 10 * time.Millisecond
 
-// The most connect attempts one DNS_Connect has in flight at once, and so the
-// most reactor slots it holds.
 DNS_CONNECT_RACE :: 4
 
-// The shortest share of the deadline one connect attempt gets, unless less
-// than that is left.
 DNS_CONNECT_MIN_ATTEMPT :: 2 * time.Second
 
-// The deadline of a connect attempt started at now with remaining addresses
-// left to start, the current one included: an even share of what is left of
-// deadline, but at least DNS_CONNECT_MIN_ATTEMPT (all that is left when it is
-// less), as Go's partialDeadline gives. Racing does not need it while slots
-// are free, but an address whose SYNs are dropped (a broken IPv6 route, a
-// firewall) so ends its attempt and frees its slot for the next when the race
-// is full or the runtime has a single free slot, instead of spending the whole
-// deadline.
 dns_connect_deadline :: proc(now: i64, deadline: Deadline, remaining: int) -> Deadline {
 	left := deadline.at - now
 
@@ -1792,11 +1614,6 @@ dns_connect_deadline :: proc(now: i64, deadline: Deadline, remaining: int) -> De
 	return { epoch = deadline.epoch, at = now + share }
 }
 
-// The index in addresses of the k-th address to try, RFC 8305 section 4: the
-// two families interleaved, one address of each in turn (a First Address
-// Family Count of 1), the preferred family (IPv6 with prefer_ip6, else IPv4)
-// first, each family in its own order; the rest of the larger family follows.
-// -1 when k is past the end.
 dns_connect_order :: proc(addresses: []net.Endpoint, prefer_ip6: bool, k: int) -> int {
 	preferred :: proc(e: net.Endpoint, prefer_ip6: bool) -> bool {
 		_, ip6 := e.address.(net.IP6_Address)
@@ -1818,7 +1635,6 @@ dns_connect_order :: proc(addresses: []net.Endpoint, prefer_ip6: bool, k: int) -
 
 	second := len(addresses) - first
 	pairs := min(first, second)
-	// The family and the rank within it of the k-th attempt.
 	from_first: bool
 	rank: int
 	if k < 2 * pairs {
@@ -1842,10 +1658,11 @@ dns_connect_order :: proc(addresses: []net.Endpoint, prefer_ip6: bool, k: int) -
 	return -1
 }
 
-// attempt_delay is the Connection Attempt Delay: zero is
-// DNS_CONNECT_ATTEMPT_DELAY, a value below DNS_CONNECT_MIN_ATTEMPT_DELAY is
-// raised to it, and a negative one is invalid.
-begin_dns_connect :: proc(d: ^DNS_Connect, q: ^DNS_Query, attempt_delay: time.Duration = 0) -> DNS_Error {
+begin_dns_connect :: proc(
+	d: ^DNS_Connect,
+	q: ^DNS_Query,
+	attempt_delay: time.Duration = 0,
+) -> DNS_Error {
 	if d == nil || q == nil || q._self != q || attempt_delay < 0 {
 		return { status = .Invalid_Config }
 	}
@@ -1926,8 +1743,6 @@ finish_dns_connect :: proc(d: ^DNS_Connect) -> (Socket, Resume_Result, DNS_Error
 	}
 
 	for {
-		// Every attempt in flight is polled, which arms its socket again: the
-		// scheduler clears the waits before each run.
 		active := 0
 
 		for &a in d._attempts {
@@ -1949,8 +1764,6 @@ finish_dns_connect :: proc(d: ^DNS_Connect) -> (Socket, Resume_Result, DNS_Error
 				return socket, .Done, {}
 			}
 
-			// finish_connect closed it on a timeout or a refusal; any other
-			// failure leaves it to close here.
 			_ = close_connect(a._connecting)
 			a._active = false
 			if _, result, failure := dns_connect_failure(d, error); result == .Done {
@@ -1958,24 +1771,22 @@ finish_dns_connect :: proc(d: ^DNS_Connect) -> (Socket, Resume_Result, DNS_Error
 			}
 		}
 
-		now := reactor_now(&r.reactor)
+		now := runtime_now(r)
 
 		if now >= q._deadline.at {
 			return dns_connect_end(d, { status = .Timeout })
 		}
 
-		// The next address, once the one before has been pending for the
-		// delay, or at once when none is pending.
 		blocked := false
 
-		if d._index < len(results) && active < DNS_CONNECT_RACE && (active == 0 || now >= d._next.at) {
+		if d._index < len(results) &&
+		   active < DNS_CONNECT_RACE &&
+		   (active == 0 || now >= d._next.at) {
 			address := results[dns_connect_order(results, prefer_ip6, d._index)]
 			attempt := dns_connect_deadline(now, q._deadline, len(results) - d._index)
 			connecting, error := begin_connect(r, q._owner, address, attempt)
 
 			if error == General_Error.Capacity && active > 0 {
-				// No free reactor slot: wait for one of this dial's attempts
-				// to end.
 				blocked = true
 			} else {
 				d._index += 1
@@ -2009,7 +1820,6 @@ finish_dns_connect :: proc(d: ^DNS_Connect) -> (Socket, Resume_Result, DNS_Error
 		}
 
 		if active == 0 {
-			// Every address was tried and failed: the last failure.
 			if d._error.status == .Success {
 				d._error = { status = .No_Data }
 			}
@@ -2031,10 +1841,6 @@ finish_dns_connect :: proc(d: ^DNS_Connect) -> (Socket, Resume_Result, DNS_Error
 	}
 }
 
-// Records a failed attempt. A refused or unreachable address, or one whose
-// share of the deadline ran out while the query's has not, gives way to the
-// next at once: the result is .Yield while the dial goes on. Any other
-// failure ends the dial (.Done), closing every attempt still in flight.
 dns_connect_failure :: proc(d: ^DNS_Connect, error: Error) -> (Socket, Resume_Result, DNS_Error) {
 	d._error = {
 		status = .Network,
@@ -2048,7 +1854,7 @@ dns_connect_failure :: proc(d: ^DNS_Connect, error: Error) -> (Socket, Resume_Re
 	}
 
 	q := d._query
-	now := reactor_now(&q._runtime.reactor)
+	now := runtime_now(q._runtime)
 
 	if is_network_error(error) || (is_timeout(error) && now < q._deadline.at) {
 		d._next = {
@@ -2062,7 +1868,6 @@ dns_connect_failure :: proc(d: ^DNS_Connect, error: Error) -> (Socket, Resume_Re
 	return dns_connect_end(d, d._error)
 }
 
-// Ends the dial with error: every attempt still in flight is closed.
 dns_connect_end :: proc(d: ^DNS_Connect, error: DNS_Error) -> (Socket, Resume_Result, DNS_Error) {
 	for &a in d._attempts {
 		if a._active {
@@ -2093,10 +1898,20 @@ close_dns_connect :: proc(d: ^DNS_Connect) -> DNS_Error {
 	}
 
 	r := q._runtime
-	sync.lock(&r.reactor.mu)
-	defer sync.unlock(&r.reactor.mu)
-	sync.lock(&r.scheduler.mu)
-	defer sync.unlock(&r.scheduler.mu)
+	rx := task_reactor(r, q._owner)
+
+	if rx == nil {
+		if d._done {
+			return d._error
+		}
+
+		return { status = .Network, cause = .Not_Registered }
+	}
+
+	sync.lock(&rx.mu)
+	defer sync.unlock(&rx.mu)
+	sync.lock(&rx.worker.mu)
+	defer sync.unlock(&rx.worker.mu)
 	if q._owner.state == .Running && q._owner != _current_task {
 		return { status = .Network, cause = .Task_Busy }
 	}
@@ -2131,7 +1946,6 @@ close_dns_connect :: proc(d: ^DNS_Connect) -> DNS_Error {
 		}
 	}
 
-	// Publish dial state before either descriptor close can make the task runnable.
 	d._done = true
 	for &a in d._attempts {
 		a._active = false
@@ -2142,13 +1956,13 @@ close_dns_connect :: proc(d: ^DNS_Connect) -> DNS_Error {
 	}
 
 	for index in slots[:count] {
-		close_slot_locked(&r.reactor, index)
+		close_slot_locked(rx, index)
 	}
 
 	e := dns_close_locked(q)
 
 	if waiting && q._owner != _current_task && q._owner.state != .Done {
-		wake_locked(&r.scheduler, q._owner)
+		wake_locked(rx.worker, q._owner)
 	}
 
 	if e.status != .Success && e.status != .Cancelled {

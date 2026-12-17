@@ -1,99 +1,122 @@
 package async
 
-// Content codings for HTTP bodies: negotiation, one-shot encoding, and
-// streaming encoders and decoders that a task drives step by step. The
-// encoders and decoders never block and never read a codec's fields: a host
-// writes input, pulls output and asks the accessors below.
-
 import "base:runtime"
 import "core:compress/deflate"
 import "core:mem"
+import "core:net"
 import "core:sync"
 import compress_api "compress"
 import http_api "http"
 
-// The largest input coding_encode_smaller compresses; larger bodies go through
-// a Body_Encoder, which bounds the work of each step.
 CODING_ONE_SHOT_MAX_INPUT :: 1 << 20
 
-// Brotli levels for coding_encode_smaller: quick for a response compressed per
-// request, best for an asset compressed once.
 CODING_BROTLI_QUICK :: compress_api.Brotli_Level(4)
 CODING_BROTLI_BEST :: compress_api.Brotli_Level(11)
 CODING_GZIP_QUICK :: deflate.Deflate_Level.Level_4
 CODING_GZIP_BEST :: deflate.Deflate_Level.Best
 
-// The coding to answer a request with, given its Accept-Encoding value (empty
-// when the request had none) and the codings the response may use. The highest
-// q-value wins and Brotli wins a tie; Identity when the field is absent,
-// malformed or accepts none of offered. A server that negotiates also adds
-// "Vary: Accept-Encoding", unless the value was malformed.
-coding_negotiate :: proc(accept_encoding: string, offered := bit_set[Coding]{.Gzip, .Brotli}) -> Coding {
-	return http_api.accept_encoding_negotiate(http_api.accept_encoding_from_value(accept_encoding), offered)
+CODING_MAX_CALL_BYTES :: 16 * mem.Megabyte
+
+CODING_BROTLI_BEST_MAX_INPUT :: 112 * mem.Kilobyte
+
+coding_negotiate :: proc(
+	accept_encoding: string,
+	offered := bit_set[Coding]{ .Gzip, .Brotli },
+) -> Coding {
+	return http_api.accept_encoding_negotiate(
+		http_api.accept_encoding_from_value(accept_encoding),
+		offered,
+	)
 }
 
-// Encodes input whole with coding and returns the result in allocator, only if
-// it is smaller than input; nil otherwise, and for Identity, an empty input,
-// an input over CODING_ONE_SHOT_MAX_INPUT or any failure. best selects the
-// strongest level (for assets encoded once) over a quick one (per request).
-// The codec's scratch comes from allocator as well and is freed before the
-// call returns: up to about 3.2 MiB for Brotli and 530 KiB for gzip, so a
-// gauged or budgeted allocator, such as request_allocator, counts the whole
-// encoding. An arena keeps the scratch until it is reset. With limit the
-// call holds a place in it while it encodes, and returns nil when it is full.
-coding_encode_smaller :: proc(coding: Coding, input: []u8, allocator: mem.Allocator, best := false, limit: ^Coding_Limit = nil) -> []u8 {
-	if allocator.procedure == nil || len(input) == 0 || len(input) > CODING_ONE_SHOT_MAX_INPUT || coding == .Identity {
-		return nil
+coding_encode_smaller :: proc(
+	coding: Coding,
+	input: []u8,
+	allocator: mem.Allocator,
+	best := false,
+	limit: ^Coding_Limit = nil,
+) -> (encoded: []u8, error: Error) {
+	if allocator.procedure == nil {
+		return nil, General_Error.Invalid_Config
 	}
 
-	if coding_limit_acquire(limit) != nil {
-		return nil
+	if len(input) == 0 || len(input) > CODING_ONE_SHOT_MAX_INPUT || coding == .Identity {
+		return nil, nil
 	}
 
-	defer coding_limit_release(limit)
+	held := coding_limit_resolve(limit)
+
+	if acquired := coding_limit_acquire(held); acquired != nil {
+		return nil, acquired
+	}
+
+	defer coding_limit_release(held)
 	scratch := allocator
 	packed: [dynamic]u8
-	failed: bool
+	defer delete(packed)
 	switch coding {
 	case .Brotli:
-		level := CODING_BROTLI_BEST if best else CODING_BROTLI_QUICK
-		failed = compress_api.brotli_compress(&packed, input, level, scratch) != nil
+		level := CODING_BROTLI_QUICK
+
+		if best && len(input) <= CODING_BROTLI_BEST_MAX_INPUT {
+			level = CODING_BROTLI_BEST
+		}
+
+		if failure := compress_api.brotli_compress(&packed, input, level, scratch); failure != nil {
+			if allocation, refused := failure.(runtime.Allocator_Error); refused {
+				return nil, allocation
+			}
+
+			return nil, net.Connection_Error.Invalid_Operation
+		}
 	case .Gzip:
 		level := CODING_GZIP_BEST if best else CODING_GZIP_QUICK
-		failed = deflate.compress_gzip(&packed, input, level, allocator = scratch) != nil
+
+		if failure := deflate.compress_gzip(&packed, input, level, allocator = scratch);
+		   failure != nil {
+			if allocation, refused := failure.(runtime.Allocator_Error); refused {
+				return nil, allocation
+			}
+
+			return nil, net.Connection_Error.Invalid_Operation
+		}
 	case .Identity:
-		return nil
+		return nil, nil
 	}
 
-	defer delete(packed)
-	if failed || len(packed) == 0 || len(packed) >= len(input) {
-		return nil
+	if len(packed) == 0 || len(packed) >= len(input) {
+		return nil, nil
 	}
 
-	result, error := make([]u8, len(packed), allocator)
+	result, allocation := make([]u8, len(packed), allocator)
 
-	if error != nil || raw_data(result) == nil {
-		return nil
+	if allocation != nil {
+		return nil, allocation
+	}
+
+	if raw_data(result) == nil {
+		return nil, mem.Allocator_Error.Out_Of_Memory
 	}
 
 	copy(result, packed[:])
-	return result
+	return result, nil
 }
 
-// The encoders a Coding_Limit admits at once when max_encoders is zero.
 CODING_DEFAULT_MAX_ENCODERS :: 16
 
-// Caps how many encoders run at once: each Body_Encoder from init to destroy
-// and each coding_encode_smaller call while it encodes, which hold up to a few
-// MiB of codec state each. Share one among every task and worker that encodes,
-// such as one per server, and do not move it while an encoder holds it.
 Coding_Limit :: struct {
-	// Negative is refused. Zero is CODING_DEFAULT_MAX_ENCODERS.
 	max_encoders: int,
 	_active:      int,
+	_held:        int,
 }
 
-// The encoders that hold a place in l now.
+@(thread_local)
+coding_server_limit: ^Coding_Limit
+
+coding_limit_resolve :: proc(l: ^Coding_Limit) -> ^Coding_Limit {
+	return l if l != nil else coding_server_limit
+}
+
 coding_limit_active :: proc(l: ^Coding_Limit) -> int {
 	if l == nil {
 		return 0
@@ -102,8 +125,6 @@ coding_limit_active :: proc(l: ^Coding_Limit) -> int {
 	return sync.atomic_load(&l._active)
 }
 
-// Takes a place in l: .Capacity when it is full, .Invalid_Config for a
-// negative maximum. A nil l admits everything.
 coding_limit_acquire :: proc(l: ^Coding_Limit) -> Error {
 	if l == nil {
 		return nil
@@ -132,43 +153,37 @@ coding_limit_release :: proc(l: ^Coding_Limit) {
 	assert(left > 0)
 }
 
-// The gzip level a Body_Encoder_Config takes when it leaves gzip_level zero.
+coding_limit_hold :: proc(l: ^Coding_Limit) -> ^Coding_Limit {
+	if l != nil {
+		sync.atomic_add(&l._held, 1)
+	}
+
+	return l
+}
+
+coding_limit_drop :: proc(l: ^Coding_Limit) {
+	if l == nil {
+		return
+	}
+
+	left := sync.atomic_sub(&l._held, 1)
+	assert(left > 0)
+}
+
+coding_limit_busy :: proc(l: ^Coding_Limit) -> bool {
+	return sync.atomic_load(&l._held) > 0 || sync.atomic_load(&l._active) > 0
+}
+
 CODING_DEFAULT_GZIP_LEVEL :: 6
 
 Body_Encoder_Config :: struct {
-	// .Gzip or .Brotli.
 	coding:     Coding,
-	// 1 (fastest) to 10 (best). Brotli's stream encoder has one level and
-	// ignores it. Zero is CODING_DEFAULT_GZIP_LEVEL.
 	gzip_level: int,
-	// A ceiling on the whole encoded body: passing it fails the encoder with
-	// .Capacity (body_encoder_failure). Zero is unlimited, the one size limit
-	// whose zero is (docs/configs.md R1): the output is bounded by the input
-	// the caller supplies.
 	max_output: int,
-	// Holds the encoder's state, which stays allocated until
-	// body_encoder_destroy. Zero is the process heap (not context.allocator:
-	// an encoder may be created on one task and stepped from an offload
-	// worker).
 	allocator:  mem.Allocator,
-	// The cap the encoder counts against, borrowed: it holds a place from
-	// init to destroy, and init returns .Capacity when the cap is full. Nil
-	// is no cap.
 	limit:      ^Coding_Limit,
 }
 
-// A streaming gzip or brotli encoder. Write input, pull output, finish:
-//
-//     for consumed < len(input) {
-//         consumed += body_encoder_write(&e, input[consumed:])
-//         n := body_encoder_pull(&e, buffer[:]) // send buffer[:n]
-//         if body_encoder_failure(&e) != nil do break
-//     }
-//     for body_encoder_finish(&e) == .Pending { pull }
-//     for body_encoder_pending(&e) > 0 { pull }
-//
-// A write takes nothing while output waits to be pulled. Not thread-safe; one
-// task drives it.
 Body_Encoder :: struct {
 	_coding:    Coding,
 	_gzip:      ^compress_api.Deflate_Encoder,
@@ -177,12 +192,6 @@ Body_Encoder :: struct {
 	_limit:     ^Coding_Limit,
 }
 
-// .Already_Initialized for an encoder not destroyed since its last init, which
-// is left as it was; .Invalid_Config for Identity, a negative max_output, a
-// gzip_level outside 0-10 or a limit with a negative maximum; .Capacity when
-// the limit is full; the allocator's mem.Allocator_Error (.Out_Of_Memory when
-// it gave none) when the state cannot be allocated. Any other failure leaves
-// e zero.
 body_encoder_init :: proc(e: ^Body_Encoder, config: Body_Encoder_Config) -> Error {
 	if e == nil {
 		return General_Error.Invalid_Config
@@ -192,12 +201,15 @@ body_encoder_init :: proc(e: ^Body_Encoder, config: Body_Encoder_Config) -> Erro
 		return General_Error.Already_Initialized
 	}
 
-	if config.max_output < 0 || config.gzip_level < 0 || config.gzip_level > 10 || config.coding == .Identity {
-		return General_Error.Invalid_Config
-	}
+	if config.max_output < 0 { return General_Error.Invalid_Config }
+	if config.gzip_level < 0 { return General_Error.Invalid_Config }
+	if config.gzip_level > 10 { return General_Error.Invalid_Config }
+	if config.coding == .Identity { return General_Error.Invalid_Config }
 
 	e^ = {}
-	if error := coding_limit_acquire(config.limit); error != nil {
+	limit := coding_limit_resolve(config.limit)
+
+	if error := coding_limit_acquire(limit); error != nil {
 		return error
 	}
 
@@ -208,15 +220,19 @@ body_encoder_init :: proc(e: ^Body_Encoder, config: Body_Encoder_Config) -> Erro
 	}
 
 	if error := body_encoder_state(e, config, allocator); error != nil {
-		coding_limit_release(config.limit)
+		coding_limit_release(limit)
 		return error
 	}
 
-	e._coding, e._allocator, e._limit = config.coding, allocator, config.limit
+	e._coding, e._allocator, e._limit = config.coding, allocator, limit
 	return {}
 }
 
-body_encoder_state :: proc(e: ^Body_Encoder, config: Body_Encoder_Config, allocator: mem.Allocator) -> Error {
+body_encoder_state :: proc(
+	e: ^Body_Encoder,
+	config: Body_Encoder_Config,
+	allocator: mem.Allocator,
+) -> Error {
 	switch config.coding {
 	case .Gzip:
 		encoder, allocation := new(compress_api.Deflate_Encoder, allocator)
@@ -231,7 +247,14 @@ body_encoder_state :: proc(e: ^Body_Encoder, config: Body_Encoder_Config, alloca
 			level = deflate.Deflate_Level(config.gzip_level)
 		}
 
-		if failure := compress_api.deflate_encoder_init(encoder, .Gzip, level, config.max_output, allocator); failure != nil {
+		if failure := compress_api.deflate_encoder_init(
+			encoder,
+			.Gzip,
+			level,
+			config.max_output,
+			allocator,
+		);
+		   failure != nil {
 			compress_api.deflate_encoder_destroy(encoder)
 			free(encoder, allocator)
 			return coding_deflate_error(failure)
@@ -254,8 +277,6 @@ body_encoder_state :: proc(e: ^Body_Encoder, config: Body_Encoder_Config, alloca
 	return {}
 }
 
-// Takes a prefix of input and returns how many bytes. Zero while output waits
-// to be pulled, after body_encoder_finish and once the encoder has failed.
 body_encoder_write :: proc(e: ^Body_Encoder, input: []u8) -> int {
 	if e == nil {
 		return 0
@@ -271,7 +292,6 @@ body_encoder_write :: proc(e: ^Body_Encoder, input: []u8) -> int {
 	return 0
 }
 
-// Moves pending output into output and returns how many bytes.
 body_encoder_pull :: proc(e: ^Body_Encoder, output: []u8) -> int {
 	if e == nil {
 		return 0
@@ -287,7 +307,6 @@ body_encoder_pull :: proc(e: ^Body_Encoder, output: []u8) -> int {
 	return 0
 }
 
-// Bytes of output waiting for body_encoder_pull.
 body_encoder_pending :: proc(e: ^Body_Encoder) -> int {
 	if e == nil {
 		return 0
@@ -303,10 +322,6 @@ body_encoder_pending :: proc(e: ^Body_Encoder) -> int {
 	return 0
 }
 
-// Ends the body: .None once ended (output can still be pending), .Pending
-// while output must be pulled first (pull and call again), the encoder's
-// failure once it failed (body_encoder_failure), .Not_Initialized for an
-// encoder that was never initialized.
 body_encoder_finish :: proc(e: ^Body_Encoder) -> Error {
 	if e == nil || (e._gzip == nil && e._brotli == nil) {
 		return .Not_Initialized
@@ -332,7 +347,6 @@ body_encoder_finish :: proc(e: ^Body_Encoder) -> Error {
 	return .Pending
 }
 
-// body_encoder_finish has succeeded; output may still be pending.
 body_encoder_finished :: proc(e: ^Body_Encoder) -> bool {
 	if e == nil {
 		return false
@@ -348,10 +362,6 @@ body_encoder_finished :: proc(e: ^Body_Encoder) -> bool {
 	return false
 }
 
-// Why the encoder can make no more progress, zero while it can: .Capacity
-// once the body passed max_output, the allocator's mem.Allocator_Error when
-// the codec could not allocate, .Not_Initialized for an encoder that was never
-// initialized.
 body_encoder_failure :: proc(e: ^Body_Encoder) -> Error {
 	if e == nil || (e._gzip == nil && e._brotli == nil) {
 		return .Not_Initialized
@@ -367,7 +377,6 @@ body_encoder_failure :: proc(e: ^Body_Encoder) -> Error {
 			return coding_deflate_error(failure)
 		}
 	case e._brotli != nil:
-		// The stream encoder's only failure is its max_output.
 		if compress_api.brotli_stream_overflow(e._brotli) {
 			return .Capacity
 		}
@@ -376,8 +385,6 @@ body_encoder_failure :: proc(e: ^Body_Encoder) -> Error {
 	return {}
 }
 
-// A deflate failure as the runtime's Error: an allocation's cause, or a fault
-// in how the encoder was set up (docs/errors.md, row 21).
 coding_deflate_error :: proc(failure: deflate.Error) -> Error {
 	if allocation, ok := failure.(runtime.Allocator_Error); ok {
 		return allocation
@@ -386,7 +393,6 @@ coding_deflate_error :: proc(failure: deflate.Error) -> Error {
 	return internal_fault()
 }
 
-// Frees the encoder's state and leaves e zero. Idempotent.
 body_encoder_destroy :: proc(e: ^Body_Encoder) {
 	if e == nil {
 		return
@@ -408,75 +414,32 @@ body_encoder_destroy :: proc(e: ^Body_Encoder) {
 	e^ = {}
 }
 
-// The size limit a Body_Decoder_Config takes when it leaves one zero.
 BODY_DECODER_DEFAULT_LIMIT :: 64 << 20
-// The gzip members a Body_Decoder takes in one body (RFC 1952 section 2.2: a
-// gzip file is a series of members, as `cat a.gz b.gz` and pigz write). The
-// encoded and decoded limits count every member together and nothing is
-// allocated per member, so the count only bounds header parsing; a next
-// member past it fails with .Member_Limit.
 BODY_DECODER_GZIP_MEMBERS :: compress_api.GZIP_DECODER_MEMBERS_MAX
-// The most brotli history a Body_Decoder takes when Body_Decoder_Config
-// leaves brotli_window zero: the window of WBITS 24, the largest RFC 7932
-// section 9.1 defines, so every conforming stream decodes (section 1.4). The
-// decoder allocates only what a stream declares in its first byte, (1 <<
-// WBITS) - 16 bytes: 4 MiB for the brotli encoder's default of 22 bits, 16
-// MiB for 24.
-BODY_DECODER_BROTLI_WINDOW :: 1 << 24 - 16
-// The most the prefix-code tables of one brotli meta-block may take when
-// Body_Decoder_Config leaves max_table_bytes zero: the tables of 256 trees of
-// each kind, the most a meta-block can declare (RFC 7932 sections 7.3 and
-// 9.2), so every conforming stream decodes. The reference encoder declares
-// that many on a few megabytes of mixed input. The decoder allocates the
-// tables a stream declares, at most this, once and keeps them until
-// body_decoder_destroy.
-BODY_DECODER_BROTLI_TABLE_BYTES :: compress_api.BROTLI_DEFAULT_MAX_TABLE_BYTES
+BODY_DECODER_DEFAULT_BROTLI_WINDOW :: 1 << 23 - 16
+BODY_DECODER_MAX_BROTLI_WINDOW :: compress_api.BROTLI_DECODER_WINDOW_MAX
+BODY_DECODER_DEFAULT_BROTLI_TABLE_BYTES :: compress_api.BROTLI_DEFAULT_MAX_TABLE_BYTES
 
 Body_Decoder_Config :: struct {
-	// .Identity copies the body through the same limits.
 	coding:            Coding,
-	// Bounds on the encoded and the decoded body. Passing either fails the
-	// step with .Encoded_Limit or .Decoded_Limit. max_decoded_bytes is the
-	// guard against a decompression bomb: a small body that inflates past it
-	// fails as soon as the output crosses it, so it bounds the memory and the
-	// work one body costs exactly, whatever the compression ratio. No ratio
-	// limit is applied: a body that stays under max_decoded_bytes is decoded
-	// however far it inflates, so a host that decodes request bodies sets
-	// max_decoded_bytes to the most it will spend on one (docs/configs.md).
-	// Negative is refused. Zero is BODY_DECODER_DEFAULT_LIMIT.
 	max_encoded_bytes: i64,
 	max_decoded_bytes: i64,
-	// The most brotli history a stream may declare, from
-	// compress.BROTLI_DECODER_WINDOW_MIN (1008) to
-	// compress.BROTLI_DECODER_WINDOW_MAX. The decoder allocates the window the
-	// stream declares at its first step with input, and fails with
-	// .Invalid_Config, allocating nothing, when that is larger. Zero is
-	// BODY_DECODER_BROTLI_WINDOW.
 	brotli_window:     int,
-	// The most the prefix-code tables of one brotli meta-block may take, in
-	// bytes. A meta-block that declares more trees fails the step with
-	// .Memory_Limit before anything is allocated for them. Gzip and identity
-	// ignore it. Negative is refused. Zero is BODY_DECODER_BROTLI_TABLE_BYTES.
 	max_table_bytes:   int,
-	// Holds the decoder's state and window until body_decoder_destroy. Zero is
-	// the process heap, as for Body_Encoder_Config.
 	allocator:         mem.Allocator,
+	limit:             ^Coding_Limit,
+	uncounted:         bool,
 }
 
-// A streaming decoder for a gzip, brotli or identity body. Each step takes
-// what it can of input and output within a work budget and keeps neither.
-// Errors are sticky. Bytes produced before .Done are provisional: a later
-// framing or checksum error invalidates the body. Not thread-safe.
 Body_Decoder :: struct {
 	_coding:             Coding,
 	_gzip:               ^compress_api.Gzip_Decoder,
 	_brotli:             ^compress_api.Brotli_Decoder,
-	// The brotli history, allocated at the first step to the size the stream
-	// declares, at most _window_max.
 	_window:             []u8,
 	_window_max:         int,
 	_max_table:          int,
 	_allocator:          mem.Allocator,
+	_limit:              ^Coding_Limit,
 	_max_encoded:        u64,
 	_max_decoded:        u64,
 	_decoded:            u64,
@@ -484,12 +447,6 @@ Body_Decoder :: struct {
 	_done, _initialized: bool,
 }
 
-// .Already_Initialized for a decoder not destroyed since its last init, which
-// is left as it was; .Invalid_Config for a brotli_window outside its range or
-// a negative limit;
-// the allocator's mem.Allocator_Error (.Out_Of_Memory when it gave none) when
-// the state cannot be allocated. Any other failure
-// leaves d zero.
 body_decoder_init :: proc(d: ^Body_Decoder, config: Body_Decoder_Config) -> Error {
 	if d == nil {
 		return General_Error.Invalid_Config
@@ -503,20 +460,28 @@ body_decoder_init :: proc(d: ^Body_Decoder, config: Body_Decoder_Config) -> Erro
 		return General_Error.Invalid_Config
 	}
 
+	if config.uncounted && config.limit != nil {
+		return General_Error.Invalid_Config
+	}
+
 	d^ = {}
 	window := config.brotli_window
 
 	if window == 0 {
-		window = BODY_DECODER_BROTLI_WINDOW
+		window = BODY_DECODER_DEFAULT_BROTLI_WINDOW
 	}
 
 	table := config.max_table_bytes
 
 	if table == 0 {
-		table = BODY_DECODER_BROTLI_TABLE_BYTES
+		table = BODY_DECODER_DEFAULT_BROTLI_TABLE_BYTES
 	}
 
-	if config.coding == .Brotli && (window < compress_api.BROTLI_DECODER_WINDOW_MIN || window > compress_api.BROTLI_DECODER_WINDOW_MAX) {
+	if config.coding == .Brotli &&
+	   (
+	       window < compress_api.BROTLI_DECODER_WINDOW_MIN ||
+	           window > compress_api.BROTLI_DECODER_WINDOW_MAX
+	   ) {
 		return General_Error.Invalid_Config
 	}
 
@@ -554,14 +519,20 @@ body_decoder_init :: proc(d: ^Body_Decoder, config: Body_Decoder_Config) -> Erro
 
 		d._gzip = decoder
 	case .Brotli:
+		limit := nil if config.uncounted else coding_limit_resolve(config.limit)
+
+		if error := coding_limit_acquire(limit); error != nil {
+			return error
+		}
+
 		decoder, allocation := new(compress_api.Brotli_Decoder, allocator)
 
 		if allocation != nil || decoder == nil {
+			coding_limit_release(limit)
 			return allocation if allocation != nil else mem.Allocator_Error.Out_Of_Memory
 		}
 
-		// The window waits for the stream's first byte (body_decoder_brotli_begin).
-		d._brotli, d._window_max = decoder, window
+		d._brotli, d._window_max, d._limit = decoder, window, limit
 	case .Identity:
 	}
 
@@ -571,11 +542,6 @@ body_decoder_init :: proc(d: ^Body_Decoder, config: Body_Decoder_Config) -> Erro
 	return {}
 }
 
-// Decodes from input into output. final_input says input holds the rest of
-// the body; without it the decoder never reports .Done. work_limit bounds the
-// step, from 1 to compress.DECODE_MAX_WORK. The result says how much of each
-// buffer was used and whether the body needs more input, more output, or is
-// done.
 body_decoder_step :: proc(
 	d: ^Body_Decoder,
 	input, output: []u8,
@@ -588,7 +554,13 @@ body_decoder_step :: proc(
 
 	switch {
 	case d._gzip != nil:
-		return compress_api.inflate_gzip_decoder_step(d._gzip, input, output, final_input, work_limit)
+		return compress_api.inflate_gzip_decoder_step(
+			d._gzip,
+			input,
+			output,
+			final_input,
+			work_limit,
+		)
 	case d._brotli != nil:
 		if d._window == nil {
 			if d._error != .None {
@@ -611,7 +583,6 @@ body_decoder_step :: proc(
 	return body_decoder_identity(d, input, output, final_input, work_limit)
 }
 
-// Frees the decoder's state and leaves d zero. Idempotent.
 body_decoder_destroy :: proc(d: ^Body_Decoder) {
 	if d == nil {
 		return
@@ -624,6 +595,7 @@ body_decoder_destroy :: proc(d: ^Body_Decoder) {
 	if d._brotli != nil {
 		compress_api.brotli_decoder_destroy(d._brotli)
 		free(d._brotli, d._allocator)
+		coding_limit_release(d._limit)
 	}
 
 	if d._window != nil {
@@ -633,10 +605,6 @@ body_decoder_destroy :: proc(d: ^Body_Decoder) {
 	d^ = {}
 }
 
-// Allocates the brotli history the stream declares in its first byte (WBITS,
-// RFC 7932 section 9.1) and starts the decoder over it. A first byte that
-// declares no valid window, or no byte at all, gets the smallest history:
-// the decoder then reports the stream's own error.
 body_decoder_brotli_begin :: proc(d: ^Body_Decoder, input: []u8) -> Coding_Decode_Error {
 	bits := 0
 
@@ -665,13 +633,26 @@ body_decoder_brotli_begin :: proc(d: ^Body_Decoder, input: []u8) -> Coding_Decod
 		return .Invalid_Config
 	}
 
+	if d._limit != nil &&
+	   size + d._max_table + size_of(compress_api.Brotli_Decoder) > CODING_MAX_CALL_BYTES {
+		return .Memory_Limit
+	}
+
 	history, refused := make([]u8, size, d._allocator)
 
 	if refused != nil || raw_data(history) == nil {
 		return .Allocation_Failed
 	}
 
-	if failure := compress_api.brotli_decoder_init(d._brotli, history, d._max_encoded, d._max_decoded, d._allocator, d._max_table); failure != .None {
+	if failure := compress_api.brotli_decoder_init(
+		d._brotli,
+		history,
+		d._max_encoded,
+		d._max_decoded,
+		d._allocator,
+		d._max_table,
+	);
+	   failure != .None {
 		delete(history, d._allocator)
 		return failure
 	}
@@ -680,8 +661,6 @@ body_decoder_brotli_begin :: proc(d: ^Body_Decoder, input: []u8) -> Coding_Decod
 	return .None
 }
 
-// Identity: a bounded copy. Encoded and decoded bytes are the same bytes, so
-// the smaller limit applies and names the error.
 body_decoder_identity :: proc(
 	d: ^Body_Decoder,
 	input, output: []u8,

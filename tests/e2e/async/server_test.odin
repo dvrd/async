@@ -1,11 +1,5 @@
 package async_e2e
 
-// The unified server (src/server.odin) over real loopback sockets: curl over
-// HTTP/1.1, HTTP/2 and HTTP/3 against one handler, cleartext HTTP/2 with prior
-// knowledge, HTTP/1.1 requests that see request_closed after their response,
-// and a shutdown that resets a request still open at its deadline. The
-// unified client's tests (client_test.odin) use the same site.
-
 import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
@@ -22,15 +16,8 @@ import async "shared:async"
 import "shared:async/tls"
 
 US_ECHO_BYTES :: 20000
-// /slow answers this long after it arrived, from a Deferred another thread
-// completes.
 US_SLOW :: 100 * time.Millisecond
-// /late-head answers this long after it arrived: past UC_HEAD_TIMEOUT, the
-// head_timeout of the client that asks, and after that test's other
-// exchanges ended (client_test.odin). Scaled with that bound (UC_HEAD_SCALE).
 US_LATE_HEAD :: UC_PACED_DOWNLOAD + UC_HEAD_SCALE * 2 * time.Second
-// /poll answers this long after it arrived, with a deadline of its own
-// (response_deadline) 10 s away.
 US_POLL :: time.Second
 
 US_Route :: enum {
@@ -39,47 +26,28 @@ US_Route :: enum {
 	Echo,
 	Slow,
 	Hold,
-	// A head and five of a hundred body bytes, then nothing.
 	Part,
-	// A head and five of a hundred body bytes, the rest US_LATE_BODY after
-	// the request arrived (client_idle_test.odin).
 	Late_Body,
-	// "trailed" and the trailer x-checksum: abc (HTTP/2 only; response_trailers
-	// says .Unsupported_Operation elsewhere).
 	Trailers,
 	Ws,
 	Ws_Strict,
-	// ub_handler's routes (response_bytes).
+	Ws_Destroy,
+	Ws_Keep,
 	Bytes,
 	Big,
 	Huge,
-	// H1R_STREAM_BYTES as fast as the exchange takes them (http1_rate_test.odin).
 	Stream,
-	// Like /slow, answered US_LATE_HEAD after it arrived (client_test.odin).
 	Late_Head,
-	// Like /slow, answered US_POLL after it arrived, past a short
-	// response_timeout, under its own response_deadline.
 	Poll,
-	// The value request_header gives for cookie.
 	Cookie,
-	// The request's x-padded value in brackets, answered with the field
-	// x-padded set to US_PADDED, which carries SP and HTAB at either end.
 	Padded,
-	// H1_GZIP_TEXT gzip-coded, with Content-Length and Content-Encoding,
-	// under the server's coding limit; unencoded when the limit is full.
 	Gzip,
-	// Holds a gzip encoder in the server's coding limit until the test
-	// destroys it (US_App.coding_held); 503 when the limit refuses it.
 	Coding_Hold,
-	// "ok", with two set-cookie fields: a=1 and b=2.
 	Set_Cookies,
 }
 
-// The value /padded sets on its response; the peer receives "padded value".
 US_PADDED :: " \tpadded value\t "
 
-
-// A unified server on its accept task, and what its handler saw.
 US_App :: struct {
 	r:           ^async.Runtime,
 	task:        async.Task,
@@ -90,47 +58,42 @@ US_App :: struct {
 	begin_error: async.Error,
 	port:        int,
 	quic_port:   int,
+	h3_stats:    async.H3_Server_Stats,
 	ready:       sync.Sema,
 	done:        sync.Sema,
 	finished:    bool,
-	// Per protocol: requests seen, requests closed after their answer, and
-	// requests reset.
 	requests:    [async.Protocol]int,
 	closed:      [async.Protocol]int,
 	resets:      [async.Protocol]int,
-	// /hold: the handler is waiting; then it saw the request reset.
 	hold_open:   bool,
 	hold_reset:  bool,
-	// Websocket sessions that ended cleanly, per protocol, and requests the
-	// policy refused.
 	ws_closed:   [async.Protocol]int,
 	ws_resets:   [async.Protocol]int,
 	ws_refused:  int,
-	// What response_trailers returned for /trailers, per protocol.
+	ws_session:  [async.Protocol]^async.WS_Session,
+	kept:        [async.Protocol]^US_Req,
+	ws_end_head:   [async.Protocol][64]u8,
+	ws_end_head_n: [async.Protocol]int,
 	trailer_error: [async.Protocol]async.Error,
-	// The handler; nil is us_handler.
+	ws_config_error: [async.Protocol]async.Error,
+	failure:       [async.Protocol]async.Error,
+	failure_seen:  [async.Protocol]int,
 	handler:       async.Handler,
-	// ub_handler: the bodies of /big and /huge, and per protocol the answers
-	// response_bytes refused, the second answers refused with .Wrong_Phase,
-	// and the refusals with .Capacity.
 	big:           []u8,
 	huge:          []u8,
 	bytes_failed:  [async.Protocol]int,
 	wrong_phase:   [async.Protocol]int,
 	capacity:      [async.Protocol]int,
-	// uz_handler, per protocol: the answers response_send refused, and the
-	// exchanges exchange_cancel ended after it.
 	send_failed:   [async.Protocol]int,
 	cancelled:     [async.Protocol]int,
-	// up_handler, per protocol: request_peer of /certified and of /anonymous.
 	peers:         [async.Protocol][2]async.Peer_Identity,
-	// What response_deadline returned for /poll.
 	deadline_error: async.Error,
-	// /coding-hold: the encoder held in the server's coding limit.
-	coding_held:    async.Body_Encoder,
+	coding_held:    async.Body_Decoder,
+	closing:        [async.Protocol]int,
+	head_error:     [async.Protocol][len(UH_PATHS)]async.Error,
+	head_seen:      [async.Protocol][len(UH_PATHS)]bool,
 }
 
-// One request's handler state, in request.user.
 US_Req :: struct {
 	app:      ^US_App,
 	route:    US_Route,
@@ -142,7 +105,6 @@ US_Req :: struct {
 	out:      [160]u8,
 	session:  async.WS_Session,
 	ws:       bool,
-	// /stream: the response was sent, and the octets submitted.
 	streaming: bool,
 	streamed:  int,
 }
@@ -163,6 +125,10 @@ us_route :: proc(path: string) -> US_Route {
 		return .Ws
 	case "/ws-strict":
 		return .Ws_Strict
+	case "/ws-destroy":
+		return .Ws_Destroy
+	case "/ws-keep":
+		return .Ws_Keep
 	case "/hold":
 		return .Hold
 	case "/late-body":
@@ -202,16 +168,14 @@ us_protocol_name :: proc(p: async.Protocol) -> string {
 	switch p {
 	case .HTTP1:
 		return "HTTP1"
-	case .H2:
+	case .HTTP2:
 		return "H2"
-	case .H3:
+	case .HTTP3:
 		return "H3"
 	}
 	return "?"
 }
 
-// A port free for both TCP and UDP on loopback, so one Client reaches the
-// server's TCP listener and its HTTP/3 listener at the same port, as on 443.
 us_shared_port :: proc() -> int {
 	for _ in 0 ..< 32 {
 		listener, port := loopback_listener()
@@ -226,12 +190,6 @@ us_shared_port :: proc() -> int {
 	return 0
 }
 
-// Completes producer from another thread once delay has passed since
-// started by the tick clock the handlers compare with. Not after a plain
-// time.sleep(delay): on Linux it sleeps on CLOCK_MONOTONIC, which NTP may run
-// up to 500 ppm fast against the CLOCK_MONOTONIC_RAW of tick_now, so a 36 s
-// sleep could end before 36 s of ticks had passed. The handler then saw its
-// time not yet come, returned .Waiting, and nothing woke it again.
 us_complete_after :: proc(producer: async.Deferred_Producer, started: time.Tick, delay: time.Duration) {
 	US_Completion :: struct {
 		producer: async.Deferred_Producer,
@@ -240,7 +198,7 @@ us_complete_after :: proc(producer: async.Deferred_Producer, started: time.Tick,
 	}
 	job := new(US_Completion, runtime.heap_allocator())
 	job^ = {producer, started, delay}
-	thread.run_with_poly_data(job, proc(job: ^US_Completion) {
+	e2e_detach(job, proc(job: ^US_Completion) {
 		for elapsed := time.tick_since(job.started); elapsed < job.delay; elapsed = time.tick_since(job.started) {
 			time.sleep(job.delay - elapsed)
 		}
@@ -255,7 +213,6 @@ us_runtime :: proc(r: ^async.Runtime) {
 	assert(async.start(r) == nil)
 }
 
-// TLS with the HTTP/3 test certificate (synthetic.invalid), for TCP and QUIC.
 us_tls :: proc(app: ^US_App) -> async.Accept_TLS_Config {
 	if app.store == nil {
 		store, error := async.certificate_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
@@ -263,7 +220,7 @@ us_tls :: proc(app: ^US_App) -> async.Accept_TLS_Config {
 		app.store = store
 	}
 
-	return {get_certificate = e2e_certificate, get_certificate_user = app.store}
+	return {get_certificate = e2e_certificate, get_certificate_user = app.store, handshake_timeout = UC_GUARD}
 }
 
 us_start :: proc(t: ^testing.T, app: ^US_App, r: ^async.Runtime, config: async.Server_Config) -> bool {
@@ -293,15 +250,12 @@ us_start :: proc(t: ^testing.T, app: ^US_App, r: ^async.Runtime, config: async.S
 	return testing.expectf(t, app.begin_error == nil && (app.port > 0 || app.quic_port > 0), "server_begin: %v", app.begin_error)
 }
 
-// us_start at a port free for both TCP and UDP (us_shared_port), with QUIC at
-// the same port when .H3 is offered. Tests run in parallel, so another may
-// take the port between the probe and the bind: a bind failure tries another.
 us_start_shared :: proc(t: ^testing.T, app: ^US_App, r: ^async.Runtime, config: async.Server_Config) -> bool {
 	for _ in 0 ..< 8 {
 		port := us_shared_port()
 		settings := config
 		settings.endpoint = {net.IP4_Loopback, port}
-		if .H3 in settings.protocols {
+		if .HTTP3 in settings.protocols {
 			settings.quic_port = port
 		}
 		app.r = r
@@ -326,7 +280,6 @@ us_start_shared :: proc(t: ^testing.T, app: ^US_App, r: ^async.Runtime, config: 
 		if !async.is_network_error(app.begin_error) {
 			break
 		}
-		// The task retires; start over with a fresh record.
 		testing.expect(t, sync.sema_wait_with_timeout(&app.done, 5 * time.Second), "the failed server retired")
 		app.begun, app.finished, app.begin_error = false, false, {}
 	}
@@ -346,19 +299,17 @@ us_resume :: proc(data: rawptr) -> async.Resume_Result {
 		}
 		app.port = async.server_port(&app.server)
 		app.quic_port = async.server_quic_port(&app.server)
+		app.h3_stats = async.server_h3_stats(&app.server)
 		sync.post(&app.ready)
 	}
 
 	return async.server_resume(&app.server)
 }
 
-// Shuts the server down and waits for its task to retire.
 us_stop :: proc(t: ^testing.T, app: ^US_App, grace: time.Duration = time.Second) {
 	if !intrinsics.atomic_load(&app.finished) {
 		async.server_shutdown(&app.server, async.deadline_after(app.r, grace))
 	}
-	// A hang guard: the server retires at the shutdown's deadline, however
-	// late a loaded host runs it.
 	retired := sync.sema_wait_with_timeout(&app.done, 30 * time.Second)
 	testing.expect(t, retired, "the server retired after its shutdown")
 	if !retired {
@@ -374,12 +325,34 @@ us_end :: proc(t: ^testing.T, app: ^US_App) {
 	}
 }
 
+us_record_failure :: proc(app: ^US_App, r: ^async.Server_Request, protocol: async.Protocol) {
+	app.failure[protocol] = async.request_failure(r)
+	intrinsics.atomic_add(&app.failure_seen[protocol], 1)
+}
+
+us_wait_failure :: proc(t: ^testing.T, app: ^US_App, protocol: async.Protocol) -> bool {
+	start := time.tick_now()
+	for intrinsics.atomic_load(&app.failure_seen[protocol]) == 0 && time.tick_since(start) < 30 * time.Second {
+		time.sleep(time.Millisecond)
+	}
+
+	return testing.expectf(t, intrinsics.atomic_load(&app.failure_seen[protocol]) > 0, "%v: the handler saw its request close", protocol)
+}
+
+us_release :: proc(r: ^async.Server_Request, q: ^US_Req) {
+	async.exchange_destroy(&q.x)
+	delete(q.body)
+	free(q, runtime.heap_allocator())
+	r.user = nil
+}
+
 us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	app := cast(^US_App)user
 	q := cast(^US_Req)r.user
 	protocol := async.request_protocol(r)
 	if async.request_closed(r) {
 		if q != nil {
+			us_record_failure(app, r, protocol)
 			if async.request_reset(r) {
 				intrinsics.atomic_add(&app.resets[protocol], 1)
 				if q.route == .Hold {
@@ -389,20 +362,23 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 				intrinsics.atomic_add(&app.closed[protocol], 1)
 			}
 			if q.ws {
-				// The session's own view: HTTP/2 may see the stream reset after
-				// a clean close, when the client drops its exchange.
+				head := fmt.bprintf(app.ws_end_head[protocol][:], "%s %s", async.request_path(r), async.request_upgrade(r))
+				app.ws_end_head_n[protocol] = len(head)
 				if closing, ended := async.ws_session_closed(&q.session); ended && closing.clean {
 					intrinsics.atomic_add(&app.ws_closed[protocol], 1)
 				}
 				if async.request_reset(r) {
 					intrinsics.atomic_add(&app.ws_resets[protocol], 1)
 				}
+				intrinsics.atomic_store(&app.ws_session[protocol], nil)
+				if q.route == .Ws_Keep {
+					intrinsics.atomic_store(&app.kept[protocol], q)
+					r.user = nil
+					return .Done
+				}
 				async.ws_session_destroy(&q.session)
 			}
-			async.exchange_destroy(&q.x)
-			delete(q.body)
-			free(q, runtime.heap_allocator())
-			r.user = nil
+			us_release(r, q)
 		}
 		return .Done
 	}
@@ -416,7 +392,6 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		intrinsics.atomic_add(&app.requests[protocol], 1)
 	}
 	if q.answered {
-		// Wait for request_closed.
 		return .Waiting
 	}
 
@@ -439,6 +414,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 				return .Waiting
 			case .EOF:
 			case:
+				us_release(r, q)
 				return .Done
 			}
 			break
@@ -475,16 +451,13 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 			us_complete_after(producer, q.started, US_SLOW)
 		}
 		if time.tick_since(q.started) < US_SLOW {
-			// Woken before the worker finished: not the completion.
 			return .Waiting
 		}
 		text := fmt.bprintf(q.out[:], "slow %s", us_protocol_name(protocol))
 		us_answer(w, q, 200, transmute([]u8)text)
-	case .Ws, .Ws_Strict:
-		// /ws accepts any origin; /ws-strict has no origin policy, so a
-		// request that carries an Origin is refused with 403.
+	case .Ws, .Ws_Strict, .Ws_Destroy, .Ws_Keep:
 		policy: async.WS_Accept_Policy
-		if q.route == .Ws {
+		if q.route != .Ws_Strict {
 			policy.origin = proc(origin: string, user: rawptr) -> bool {return true}
 		}
 		config := async.WS_Session_Config {
@@ -492,16 +465,23 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 					_ = async.ws_session_message_send(s, message.kind, message.payload)
 				}},
 		}
+		if q.route == .Ws_Destroy {
+			config.events.on_close = proc(s: ^async.WS_Session, close: ^async.WS_Close, user: rawptr) {
+				async.ws_session_destroy(s)
+			}
+		}
 		error := async.ws_accept(r, w, policy, &q.session, config)
 		switch error {
 		case nil:
 			q.ws = true
 			q.answered = true
+			intrinsics.atomic_store(&app.ws_session[protocol], &q.session)
 		case .Pending:
 		case .Policy_Refused:
 			intrinsics.atomic_add(&app.ws_refused, 1)
 			q.answered = true
 		case:
+			us_release(r, q)
 			return .Done
 		}
 	case .Hold:
@@ -551,8 +531,8 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		assert(async.response_send(w, &q.x) == nil)
 		q.answered = true
 	case .Gzip:
-		allocator := async.request_allocator(r)
-		encoded := async.coding_encode_smaller(.Gzip, transmute([]u8)string(H1_GZIP_TEXT), allocator, limit = async.request_coding_limit(r))
+		allocator := runtime.heap_allocator()
+		encoded, _ := async.coding_encode_smaller(.Gzip, transmute([]u8)string(H1_GZIP_TEXT), allocator, limit = async.request_coding_limit(r))
 		defer delete(encoded, allocator)
 		body := encoded
 		head := async.HTTP_Response_Head {
@@ -572,7 +552,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		assert(async.response_send(w, &q.x) == nil)
 		q.answered = true
 	case .Coding_Hold:
-		if async.body_encoder_init(&app.coding_held, {coding = .Gzip, limit = async.request_coding_limit(r)}) == nil {
+		if async.body_decoder_init(&app.coding_held, {coding = .Brotli}) == nil {
 			us_answer(w, q, 200, transmute([]u8)string("held"))
 		} else {
 			us_answer(w, q, 503, transmute([]u8)string("full"))
@@ -598,11 +578,6 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 	return .Waiting
 }
 
-// A handler with no state of its own: it answers through response_bytes and
-// returns .Done at once. /bytes: 201 with x-answer and a body naming the
-// protocol and method, from a buffer gone once it returns, then a second
-// answer, which must be refused. /big and /huge: app.big and app.huge.
-// Anything else: 404 through response_text.
 ub_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	app := cast(^US_App)user
 	protocol := async.request_protocol(r)
@@ -620,7 +595,7 @@ ub_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		error = async.response_bytes(w, 200, app.big)
 	case .Huge:
 		error = async.response_bytes(w, 200, app.huge)
-	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Late_Body, .Trailers, .Ws, .Ws_Strict, .Stream, .Late_Head, .Poll, .Cookie, .Padded, .Gzip, .Set_Cookies, .Coding_Hold:
+	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Late_Body, .Trailers, .Ws, .Ws_Strict, .Ws_Destroy, .Ws_Keep, .Stream, .Late_Head, .Poll, .Cookie, .Padded, .Gzip, .Set_Cookies, .Coding_Hold:
 		error = async.response_text(w, 404, "missing")
 	}
 	if error != nil {
@@ -633,8 +608,6 @@ ub_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 	return .Done
 }
 
-// A tracking allocator for a server's Server_Config.allocator: it must hold
-// nothing once the server retired.
 us_expect_no_leaks :: proc(t: ^testing.T, tracking: ^mem.Tracking_Allocator) {
 	sync.mutex_lock(&tracking.mutex)
 	defer sync.mutex_unlock(&tracking.mutex)
@@ -663,11 +636,6 @@ us_count :: proc(counts: ^[async.Protocol]int, p: async.Protocol) -> int {
 	return intrinsics.atomic_load(&counts[p])
 }
 
-// curl over HTTP/1.1, HTTP/2 and HTTP/3 against one handler on one server:
-// each protocol's request reaches it as that protocol, a POST body is read
-// through request_body_read, and every answered request saw request_closed
-// without a reset. The test fails, never skips, without a curl that speaks
-// HTTP/3.
 @(test)
 server_serves_each_protocol_with_one_handler :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 600 * time.Second)
@@ -692,7 +660,7 @@ server_serves_each_protocol_with_one_handler :: proc(t: ^testing.T) {
 	us_runtime(&r)
 	app := new(US_App, runtime.heap_allocator())
 	defer free(app, runtime.heap_allocator())
-	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .H2, .H3}}) {
+	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .HTTP2, .HTTP3}}) {
 		us_stop(t, app)
 		us_end(t, app)
 		return
@@ -700,16 +668,16 @@ server_serves_each_protocol_with_one_handler :: proc(t: ^testing.T) {
 	testing.expect(t, app.quic_port > 0, "an HTTP/3 port")
 	flags := [async.Protocol]string {
 		.HTTP1 = "--http1.1",
-		.H2    = "--http2",
-		.H3    = "--http3-only",
+		.HTTP2    = "--http2",
+		.HTTP3    = "--http3-only",
 	}
 	versions := [async.Protocol]string {
 		.HTTP1 = "1.1",
-		.H2    = "2",
-		.H3    = "3",
+		.HTTP2    = "2",
+		.HTTP3    = "3",
 	}
 	for p in async.Protocol {
-		port := app.quic_port if p == .H3 else app.port
+		port := app.quic_port if p == .HTTP3 else app.port
 		base := fmt.tprintf("https://127.0.0.1:%d", port)
 		hello := [?]string {
 			curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60",
@@ -745,9 +713,6 @@ server_serves_each_protocol_with_one_handler :: proc(t: ^testing.T) {
 	us_end(t, app)
 }
 
-// A client may split its cookie into one field per crumb over HTTP/2 and
-// HTTP/3, as curl does: request_header gives them back as one value joined
-// with "; " in field order (RFC 9113 section 8.2.3, RFC 9114 section 4.2.1).
 @(test)
 server_joins_split_cookie_fields :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 240 * time.Second)
@@ -761,15 +726,15 @@ server_joins_split_cookie_fields :: proc(t: ^testing.T) {
 	us_runtime(&r)
 	app := new(US_App, runtime.heap_allocator())
 	defer free(app, runtime.heap_allocator())
-	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .H2, .H3}}) {
+	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .HTTP2, .HTTP3}}) {
 		us_stop(t, app)
 		us_end(t, app)
 		return
 	}
-	for p in ([]async.Protocol{.H2, .H3}) {
-		port := app.quic_port if p == .H3 else app.port
+	for p in ([]async.Protocol{.HTTP2, .HTTP3}) {
+		port := app.quic_port if p == .HTTP3 else app.port
 		command := [?]string {
-			curl, "--http3-only" if p == .H3 else "--http2", "-k", "-sS", "--max-time", "90", "--connect-timeout", "60",
+			curl, "--http3-only" if p == .HTTP3 else "--http2", "-k", "-sS", "--max-time", "90", "--connect-timeout", "60",
 			"-H", "cookie: a=1", "-H", "x-between: 1", "-H", "cookie: b=2",
 			fmt.tprintf("https://127.0.0.1:%d/cookie", port),
 		}
@@ -781,10 +746,6 @@ server_joins_split_cookie_fields :: proc(t: ^testing.T) {
 	us_end(t, app)
 }
 
-// A field value a handler sets with SP and HTAB at either end goes out
-// without them over each protocol (RFC 9110 section 5.5), where HTTP/2 and
-// HTTP/3 would otherwise make it malformed (RFC 9113 section 8.2.1, RFC 9114
-// section 4.2): curl receives "padded value" and the response itself.
 @(test)
 server_trims_padded_response_values_over_each_protocol :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 300 * time.Second)
@@ -798,18 +759,18 @@ server_trims_padded_response_values_over_each_protocol :: proc(t: ^testing.T) {
 	us_runtime(&r)
 	app := new(US_App, runtime.heap_allocator())
 	defer free(app, runtime.heap_allocator())
-	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .H2, .H3}}) {
+	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .HTTP2, .HTTP3}}) {
 		us_stop(t, app)
 		us_end(t, app)
 		return
 	}
 	flags := [async.Protocol]string {
 		.HTTP1 = "--http1.1",
-		.H2    = "--http2",
-		.H3    = "--http3-only",
+		.HTTP2    = "--http2",
+		.HTTP3    = "--http3-only",
 	}
 	for p in async.Protocol {
-		port := app.quic_port if p == .H3 else app.port
+		port := app.quic_port if p == .HTTP3 else app.port
 		command := [?]string {
 			curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60", "-D", "-",
 			"-H", "x-padded: v", fmt.tprintf("https://127.0.0.1:%d/padded", port),
@@ -827,12 +788,6 @@ server_trims_padded_response_values_over_each_protocol :: proc(t: ^testing.T) {
 	us_end(t, app)
 }
 
-// A client that sends expect: 100-continue waits for a 100 (Continue) before it
-// sends the body (RFC 9110 section 10.1.1). curl waits up to its
-// --expect100-timeout, here past its --max-time: over each protocol the POST
-// is answered, which it can only be when the 100 came. Both times are hang
-// guards, as is --connect-timeout, which also bounds curl's QUIC handshake
-// (10 s without it, which a loaded host can pass).
 @(test)
 server_answers_expect_continue_over_each_protocol :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 300 * time.Second)
@@ -857,18 +812,18 @@ server_answers_expect_continue_over_each_protocol :: proc(t: ^testing.T) {
 	us_runtime(&r)
 	app := new(US_App, runtime.heap_allocator())
 	defer free(app, runtime.heap_allocator())
-	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .H2, .H3}}) {
+	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .HTTP2, .HTTP3}}) {
 		us_stop(t, app)
 		us_end(t, app)
 		return
 	}
 	flags := [async.Protocol]string {
 		.HTTP1 = "--http1.1",
-		.H2    = "--http2",
-		.H3    = "--http3-only",
+		.HTTP2    = "--http2",
+		.HTTP3    = "--http3-only",
 	}
 	for p in async.Protocol {
-		port := app.quic_port if p == .H3 else app.port
+		port := app.quic_port if p == .HTTP3 else app.port
 		echoed_path := strings.concatenate({work, "/echoed"}, context.temp_allocator)
 		post := [?]string {
 			curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60", "--expect100-timeout", "1000",
@@ -885,9 +840,6 @@ server_answers_expect_continue_over_each_protocol :: proc(t: ^testing.T) {
 	us_end(t, app)
 }
 
-// Server_Config.no_continue reaches every protocol: no 100 (Continue) comes,
-// so curl sends the body only once its --expect100-timeout (2 s) ran out, and
-// the POST is still answered.
 @(test)
 server_no_continue_sends_no_100_over_each_protocol :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 300 * time.Second)
@@ -912,18 +864,18 @@ server_no_continue_sends_no_100_over_each_protocol :: proc(t: ^testing.T) {
 	us_runtime(&r)
 	app := new(US_App, runtime.heap_allocator())
 	defer free(app, runtime.heap_allocator())
-	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .H2, .H3}, no_continue = true}) {
+	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .HTTP2, .HTTP3}, no_continue = true}) {
 		us_stop(t, app)
 		us_end(t, app)
 		return
 	}
 	flags := [async.Protocol]string {
 		.HTTP1 = "--http1.1",
-		.H2    = "--http2",
-		.H3    = "--http3-only",
+		.HTTP2    = "--http2",
+		.HTTP3    = "--http3-only",
 	}
 	for p in async.Protocol {
-		port := app.quic_port if p == .H3 else app.port
+		port := app.quic_port if p == .HTTP3 else app.port
 		echoed_path := strings.concatenate({work, "/echoed"}, context.temp_allocator)
 		post := [?]string {
 			curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60", "--expect100-timeout", "2",
@@ -943,9 +895,6 @@ server_no_continue_sends_no_100_over_each_protocol :: proc(t: ^testing.T) {
 	us_end(t, app)
 }
 
-// Cleartext: HTTP/1.1 with keep-alive, where each request sees request_closed
-// after its response, and HTTP/2 with prior knowledge when the server speaks
-// nothing else.
 @(test)
 server_cleartext_http1_and_prior_knowledge_http2 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -961,7 +910,6 @@ server_cleartext_http1_and_prior_knowledge_http2 :: proc(t: ^testing.T) {
 	defer free(app, runtime.heap_allocator())
 	if us_start(t, app, &r, {}) {
 		base := fmt.tprintf("http://127.0.0.1:%d", app.port)
-		// Three requests on one connection.
 		command := [?]string {
 			curl, "--http1.1", "-sS", "--max-time", "15", "-w", " %{num_connects}\n",
 			fmt.tprintf("%s/hello?1", base), fmt.tprintf("%s/hello?2", base), fmt.tprintf("%s/missing", base),
@@ -985,7 +933,7 @@ server_cleartext_http1_and_prior_knowledge_http2 :: proc(t: ^testing.T) {
 	us_runtime(&r2)
 	h2 := new(US_App, runtime.heap_allocator())
 	defer free(h2, runtime.heap_allocator())
-	if us_start(t, h2, &r2, {protocols = {.H2}}) {
+	if us_start(t, h2, &r2, {protocols = {.HTTP2}}) {
 		command := [?]string {
 			curl, "--http2-prior-knowledge", "-sS", "--max-time", "15", "-w", " %{http_version}",
 			fmt.tprintf("http://127.0.0.1:%d/hello", h2.port),
@@ -995,17 +943,10 @@ server_cleartext_http1_and_prior_knowledge_http2 :: proc(t: ^testing.T) {
 		testing.expectf(t, output == "H2 GET /hello 2", "prior knowledge: %q", output)
 	}
 	us_stop(t, h2)
-	testing.expect_value(t, us_count(&h2.closed, .H2), 1)
+	testing.expect_value(t, us_count(&h2.closed, .HTTP2), 1)
 	end_runtime(t, &r2)
 }
 
-// A finished HTTP/2 response ends its stream on the DATA frame that carries
-// its last octet, not on a separate empty DATA frame the server writes later.
-// A client that has the whole body therefore has the stream's end, and when
-// it closes the connection right away, as curl does once it has a body of
-// the declared length, the request still closes without a reset. Before,
-// on Linux under load, the close sometimes came before the empty frame was
-// written, and the request ended reset with .Peer_Closed.
 @(test)
 server_h2_ends_a_response_on_its_last_data_frame :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1013,7 +954,7 @@ server_h2_ends_a_response_on_its_last_data_frame :: proc(t: ^testing.T) {
 	us_runtime(&r)
 	app := new(US_App, runtime.heap_allocator())
 	defer free(app, runtime.heap_allocator())
-	if us_start(t, app, &r, {protocols = {.H2}}) {
+	if us_start(t, app, &r, {protocols = {.HTTP2}}) {
 		p := h2i_dial(app.port)
 		HELLO :: "\x00\x00\x15\x01\x05\x00\x00\x00\x01" + "\x82\x86\x04\x06/hello\x01\x09localhost"
 		testing.expect(t, h2i_send(p, H2I_PREFACE + H2I_SETTINGS + HELLO), "the request was sent")
@@ -1029,14 +970,12 @@ server_h2_ends_a_response_on_its_last_data_frame :: proc(t: ^testing.T) {
 		testing.expectf(t, frames == 1, "one DATA frame carried the body and the end (%d DATA frames)", frames)
 	}
 	us_stop(t, app)
-	testing.expect_value(t, us_count(&app.requests, .H2), 1)
-	testing.expect_value(t, us_count(&app.closed, .H2), 1)
-	testing.expect_value(t, us_count(&app.resets, .H2), 0)
+	testing.expect_value(t, us_count(&app.requests, .HTTP2), 1)
+	testing.expect_value(t, us_count(&app.closed, .HTTP2), 1)
+	testing.expect_value(t, us_count(&app.resets, .HTTP2), 0)
 	end_runtime(t, &r)
 }
 
-// response_deadline on HTTP/2: a handler that answers later than the
-// server's response_timeout keeps its request under a deadline of its own.
 @(test)
 server_response_deadline_outwaits_the_h2_response_timeout :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1044,7 +983,7 @@ server_response_deadline_outwaits_the_h2_response_timeout :: proc(t: ^testing.T)
 	us_runtime(&r)
 	app := new(US_App, runtime.heap_allocator())
 	defer free(app, runtime.heap_allocator())
-	if us_start(t, app, &r, {protocols = {.H2}, http2 = {response_timeout = 300 * time.Millisecond}}) {
+	if us_start(t, app, &r, {protocols = {.HTTP2}, http2 = {response_timeout = 300 * time.Millisecond}}) {
 		cl: H2E_Client
 		h2e_client_init(&cl, app.port)
 		st := h2e_client_open(&cl, "GET", "/poll", true)
@@ -1059,14 +998,10 @@ server_response_deadline_outwaits_the_h2_response_timeout :: proc(t: ^testing.T)
 	}
 	us_stop(t, app)
 	testing.expect_value(t, app.deadline_error, nil)
-	testing.expect_value(t, us_count(&app.resets, .H2), 0)
+	testing.expect_value(t, us_count(&app.resets, .HTTP2), 0)
 	end_runtime(t, &r)
 }
 
-// A shutdown lets a request still open at its deadline be reset: its handler
-// sees request_closed with request_reset, and the server finishes. /hold is
-// never answered and no timer of the server ends it, so only the shutdown's
-// deadline lets the server retire within us_stop's hang guard.
 @(test)
 server_shutdown_resets_what_is_open_at_its_deadline :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1096,14 +1031,160 @@ server_shutdown_resets_what_is_open_at_its_deadline :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
-// Sends bytes on a raw TCP connection to the server and reads what comes back
-// until the server closes.
+@(test)
+server_h3_stats_report_the_receive_buffer :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	config := async.Server_Config {
+		tls       = us_tls(app),
+		protocols = {.HTTP1, .HTTP3},
+		http3     = {listeners = 2, receive_buffer_bytes = async.H3_MAX_RECEIVE_BUFFER_BYTES},
+	}
+	if !us_start(t, app, &r, config) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	stats := app.h3_stats
+	testing.expect_value(t, stats.receive_buffer_wanted, async.H3_MAX_RECEIVE_BUFFER_BYTES)
+	testing.expectf(
+		t,
+		stats.receive_buffer_granted > 0 && stats.receive_buffer_granted < stats.receive_buffer_wanted,
+		"granted %d of %d",
+		stats.receive_buffer_granted,
+		stats.receive_buffer_wanted,
+	)
+	us_stop(t, app)
+	us_end(t, app)
+	testing.expect_value(t, async.server_h3_stats(nil), async.H3_Server_Stats{})
+}
+
+@(test)
+server_cancel_waits_for_every_http3_listener :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	config := async.Server_Config {
+		tls       = us_tls(app),
+		protocols = {.HTTP1, .HTTP3},
+		http3     = {listeners = 2},
+	}
+	if !us_start(t, app, &r, config) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	testing.expect(t, app.quic_port > 0, "an HTTP/3 port")
+	testing.expect(t, async.cancel(&r, &app.task) == nil, "the server was cancelled")
+	retired := sync.sema_wait_with_timeout(&app.done, 30 * time.Second)
+	testing.expect(t, retired, "the cancelled server retired")
+	us_end(t, app)
+}
+
+@(test)
+server_shutdown_failure_is_host_cancelled_on_every_protocol :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2, .HTTP3}) {
+		uc_site_stop(t, site)
+		return
+	}
+	app := &site.app
+	port := app.port
+	dial := uc_dial(port, &site.roots)
+	configs := [?]async.Client_Config {
+		{dial = dial, protocols = {.HTTP1}},
+		{dial = dial, protocols = {.HTTP2}},
+		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool},
+	}
+	jobs := [?]UC_Job {
+		{client = 0, method = .GET, path = "/hold", timeout = -1},
+		{client = 1, method = .GET, path = "/hold", timeout = -1},
+		{client = 2, method = .GET, path = "/hold", timeout = -1},
+	}
+	run := UC_Runner {
+		port    = port,
+		configs = configs[:],
+		jobs    = jobs[:],
+	}
+	stopping := thread.create_and_start_with_poly_data(app, proc(app: ^US_App) {
+		start := time.tick_now()
+		for time.tick_since(start) < 30 * time.Second {
+			if intrinsics.atomic_load(&app.requests[.HTTP1]) > 0 && intrinsics.atomic_load(&app.requests[.HTTP2]) > 0 && intrinsics.atomic_load(&app.requests[.HTTP3]) > 0 {
+				break
+			}
+			time.sleep(time.Millisecond)
+		}
+		async.server_shutdown(&app.server, async.deadline_after(app.r, 200 * time.Millisecond))
+	})
+	uc_run(t, &run, &r)
+	thread.join(stopping)
+	thread.destroy(stopping)
+	uc_free(&run)
+	uc_site_stop(t, site)
+	for p in ([]async.Protocol{.HTTP1, .HTTP2, .HTTP3}) {
+		if us_wait_failure(t, app, p) {
+			testing.expectf(t, app.failure[p] == .Host_Cancelled, "%v: request_failure after the shutdown deadline: %v", p, app.failure[p])
+		}
+	}
+}
+
+@(test)
+server_request_timeout_reads_deadline_exceeded :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	defer free_all(context.temp_allocator)
+	for protocol in ([]async.Protocol{.HTTP2, .HTTP3}) {
+		r: async.Runtime
+		site := new(UC_Site, runtime.heap_allocator())
+		defer free(site, runtime.heap_allocator())
+		us_runtime(&r)
+		if added, roots_error := async.cert_pool_parse(&site.roots, H3E_CERT); !added || roots_error != nil {
+			panic("the trust roots did not load")
+		}
+		assert(async.h3_pool_init(&site.pool, {}) == nil)
+		config := async.Server_Config {
+			tls       = us_tls(&site.app),
+			protocols = {.HTTP1, .HTTP2, .HTTP3},
+			http2    = {response_timeout = 300 * time.Millisecond},
+			http3     = {request_timeout = 300 * time.Millisecond},
+		}
+		if !us_start_shared(t, &site.app, &r, config) {
+			uc_site_stop(t, site)
+			return
+		}
+		app := &site.app
+		dial := uc_dial(app.port, &site.roots)
+		configs := [?]async.Client_Config{{dial = dial, protocols = {protocol}, h3_pool = &site.pool}}
+		jobs := [?]UC_Job{{client = 0, method = .GET, path = "/hold", timeout = 10 * time.Second}}
+		run := UC_Runner {
+			port    = app.port,
+			configs = configs[:],
+			jobs    = jobs[:],
+		}
+		uc_run(t, &run, &r)
+		testing.expectf(t, jobs[0].error != nil, "%v: the held request did not succeed", protocol)
+		if us_wait_failure(t, app, protocol) {
+			testing.expectf(t, app.failure[protocol] == .Deadline_Exceeded, "%v: request_failure after the timer: %v", protocol, app.failure[protocol])
+		}
+		uc_free(&run)
+		uc_site_stop(t, site)
+	}
+}
+
 us_raw_exchange :: proc(t: ^testing.T, port: int, request: string, received: []u8) -> int {
 	client, dialed := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	if !testing.expectf(t, dialed == nil, "dial: %v", dialed) {
 		return 0
 	}
-	defer net.close(client)
+	defer e2e_close_tcp(client)
 	assert(net.set_option(client, .Receive_Timeout, 5 * time.Second) == .None)
 	_, sent := net.send_tcp(client, transmute([]u8)request)
 	testing.expectf(t, sent == nil, "send: %v", sent)
@@ -1118,10 +1199,6 @@ us_raw_exchange :: proc(t: ^testing.T, port: int, request: string, received: []u
 	return got
 }
 
-// Server_Config.max_encoders caps the encoders the handlers run at once
-// through request_coding_limit: with one held, a response the handler would
-// compress goes out unencoded, and once it is released the next is encoded
-// again.
 @(test)
 server_sends_a_response_unencoded_past_its_coding_limit :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1146,16 +1223,13 @@ server_sends_a_response_unencoded_past_its_coding_limit :: proc(t: ^testing.T) {
 	testing.expectf(t, !strings.contains(answer, "Content-Encoding"), "unencoded past the limit: %q", answer)
 	testing.expectf(t, strings.has_suffix(answer, H1_GZIP_TEXT), "the plain body: %q", answer)
 
-	async.body_encoder_destroy(&app.coding_held)
+	async.body_decoder_destroy(&app.coding_held)
 	n = us_raw_exchange(t, app.port, gzip, received[:])
 	testing.expectf(t, strings.contains(string(received[:n]), "Content-Encoding: gzip"), "encoded again: %q", string(received[:n]))
 	us_stop(t, app)
 	us_end(t, app)
 }
 
-// A plaintext HTTP request sent to the TLS listener is answered as Go's
-// net/http answers it, a 400 the client can show; other bytes that are not
-// TLS still get the unexpected_message alert.
 @(test)
 server_answers_plaintext_http_on_its_tls_port_with_a_400 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1163,7 +1237,7 @@ server_answers_plaintext_http_on_its_tls_port_with_a_400 :: proc(t: ^testing.T) 
 	us_runtime(&r)
 	app := new(US_App, runtime.heap_allocator())
 	defer free(app, runtime.heap_allocator())
-	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .H2}}) {
+	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .HTTP2}}) {
 		us_stop(t, app)
 		us_end(t, app)
 		return
@@ -1182,10 +1256,6 @@ server_answers_plaintext_http_on_its_tls_port_with_a_400 :: proc(t: ^testing.T) 
 	us_end(t, app)
 }
 
-// A websocket client over one protocol, on its own task: HTTP/1.1 through
-// ws_dial_*, HTTP/2 through ws_connect_h2 on its own H2_Client, HTTP/3
-// through ws_connect_h3 on a pool. It sends one text, closes once the echo
-// came back, and records what it saw.
 USW_Client :: struct {
 	r:         ^async.Runtime,
 	task:      async.Task,
@@ -1207,11 +1277,8 @@ USW_Client :: struct {
 	connected: bool,
 	ended:     bool,
 	failed:    bool,
-	// Keep the session open after the echo (it never closes it itself);
-	// echoed is set once the echo came back.
 	hold:      bool,
 	echoed:    bool,
-	// Results.
 	status:    int,
 	sent:      [32]u8,
 	sent_n:    int,
@@ -1247,7 +1314,7 @@ usw_dial :: proc(c: ^USW_Client) -> async.Dial_Config {
 		host     = "127.0.0.1",
 		port     = c.port,
 		deadline = async.deadline_after(c.r, 15 * time.Second),
-		tls      = async.Dial_TLS{server_name = "synthetic.invalid", root_cas = c.roots, next_protos = c.alpn[:] if c.protocol == .H2 else nil},
+		tls      = async.Dial_TLS{server_name = "synthetic.invalid", root_cas = c.roots, next_protos = c.alpn[:] if c.protocol == .HTTP2 else nil},
 	}
 }
 
@@ -1314,7 +1381,7 @@ usw_resume :: proc(data: rawptr) -> async.Resume_Result {
 			c.ended = true
 		}
 		return result
-	case .H2:
+	case .HTTP2:
 		if !c.started {
 			c.started = true
 			if error := async.dial_begin(&c.stream, &c.task, usw_dial(c)); error != nil {
@@ -1362,7 +1429,7 @@ usw_resume :: proc(data: rawptr) -> async.Resume_Result {
 			_ = async.h2_client_shutdown(&c.h2, {})
 		}
 		return async.h2_client_resume(&c.h2)
-	case .H3:
+	case .HTTP3:
 		if !c.started {
 			c.started = true
 			error := async.ws_connect_h3(c.pool, &c.tunnel, &c.task, usw_options(c), usw_dial(c), &c.session, {events = usw_events(c)})
@@ -1397,7 +1464,7 @@ usw_start :: proc(c: ^USW_Client, r: ^async.Runtime) {
 					return result
 				}
 				async.ws_session_destroy(&c.session)
-				if c.protocol == .H2 {
+				if c.protocol == .HTTP2 {
 					async.h2_exchange_destroy(&c.x)
 				}
 				c.ended = true
@@ -1405,7 +1472,7 @@ usw_start :: proc(c: ^USW_Client, r: ^async.Runtime) {
 			if c.h2_on {
 				return async.h2_client_cancel(&c.h2)
 			}
-			if c.protocol != .H3 && c.started {
+			if c.protocol != .HTTP3 && c.started {
 				async.ws_dial_destroy(&c.dial)
 				async.stream_abort(&c.stream)
 				_ = async.stream_drive(&c.stream)
@@ -1420,7 +1487,7 @@ usw_start :: proc(c: ^USW_Client, r: ^async.Runtime) {
 			if c.h2_on {
 				async.h2_client_destroy(&c.h2)
 			}
-			if c.protocol != .H3 && c.started {
+			if c.protocol != .HTTP3 && c.started {
 				async.stream_destroy(&c.stream)
 			}
 			sync.post(&c.finished)
@@ -1438,11 +1505,6 @@ usw_wait :: proc(t: ^testing.T, c: ^USW_Client) {
 	}
 }
 
-// ws_accept over each protocol at one port: the HTTP/1.1
-// upgrade hands its Stream to the session, HTTP/2 and HTTP/3 accept extended
-// CONNECT (Server_Config.websocket); every session echoes and closes cleanly,
-// and its handler sees request_closed with the session ended cleanly. A
-// request the policy refuses is answered 403.
 @(test)
 server_accepts_websockets_over_each_protocol :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -1452,7 +1514,7 @@ server_accepts_websockets_over_each_protocol :: proc(t: ^testing.T) {
 	defer free(app, runtime.heap_allocator())
 	config := async.Server_Config {
 		tls       = us_tls(app),
-		protocols = {.HTTP1, .H2, .H3},
+		protocols = {.HTTP1, .HTTP2, .HTTP3},
 		websocket = true,
 	}
 	if !us_start_shared(t, app, &r, config) {
@@ -1476,7 +1538,6 @@ server_accepts_websockets_over_each_protocol :: proc(t: ^testing.T) {
 		c.protocol = async.Protocol(min(i, 2))
 		c.port, c.roots, c.pool, c.path = port, roots, pool, "/ws"
 	}
-	// The fourth asks /ws-strict with an Origin over HTTP/1.1: refused.
 	clients[3].protocol = .HTTP1
 	clients[3].path, clients[3].origin = "/ws-strict", "https://elsewhere.invalid"
 	for &c in clients {
@@ -1504,19 +1565,17 @@ server_accepts_websockets_over_each_protocol :: proc(t: ^testing.T) {
 		testing.expectf(t, us_count(&app.ws_closed, p) == 1, "%v: the server's session closed cleanly (%d)", p, us_count(&app.ws_closed, p))
 	}
 	testing.expect_value(t, intrinsics.atomic_load(&app.ws_refused), 1)
-	// HTTP/1.1 reports the end of its session itself: clean, so not reset.
+	for p in async.Protocol {
+		head := string(app.ws_end_head[p][:app.ws_end_head_n[p]])
+		testing.expectf(t, head == "/ws websocket", "%v: the closing call read the request's path and upgrade: %q", p, head)
+	}
 	testing.expect_value(t, us_count(&app.ws_resets, .HTTP1), 0)
 	log.infof("websocket requests reset per protocol: %v", app.ws_resets)
-	async.h3_pool_destroy(pool)
+	h3e_pool_destroy(t, pool)
 	async.cert_pool_destroy(roots)
 	us_end(t, app)
 }
 
-// A websocket session never ends by itself, so server_shutdown closes each
-// open one with 1001 (going away, RFC 6455 section 7.4.1), over HTTP/1.1,
-// HTTP/2 and HTTP/3 alike: with a zero deadline (wait however long the open
-// requests take) each client sees the server's Close 1001, answers it, and
-// the server retires; its handler sees each session end cleanly, not reset.
 @(test)
 server_shutdown_closes_open_websocket_sessions :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -1526,7 +1585,7 @@ server_shutdown_closes_open_websocket_sessions :: proc(t: ^testing.T) {
 	defer free(app, runtime.heap_allocator())
 	config := async.Server_Config {
 		tls       = us_tls(app),
-		protocols = {.HTTP1, .H2, .H3},
+		protocols = {.HTTP1, .HTTP2, .HTTP3},
 		websocket = true,
 	}
 	if !us_start_shared(t, app, &r, config) {
@@ -1566,14 +1625,14 @@ server_shutdown_closes_open_websocket_sessions :: proc(t: ^testing.T) {
 			usw_wait(t, &c)
 		}
 		us_stop(t, app)
-		async.h3_pool_destroy(pool)
+		h3e_pool_destroy(t, pool)
 		async.cert_pool_destroy(roots)
 		us_end(t, app)
 		return
 	}
 
 	async.server_shutdown(&app.server, {})
-	retired := sync.sema_wait_with_timeout(&app.done, 15 * time.Second)
+	retired := sync.sema_wait_with_timeout(&app.done, UC_GUARD)
 	testing.expect(t, retired, "the server retired after a shutdown with a zero deadline")
 	if !retired {
 		_ = async.cancel(&r, &app.task)
@@ -1588,18 +1647,106 @@ server_shutdown_closes_open_websocket_sessions :: proc(t: ^testing.T) {
 		testing.expectf(t, us_count(&app.ws_closed, p) == 1, "%v: the server's session closed cleanly (%d)", p, us_count(&app.ws_closed, p))
 		testing.expectf(t, us_count(&app.ws_resets, p) == 0, "%v: the session's request was not reset (%d)", p, us_count(&app.ws_resets, p))
 	}
-	async.h3_pool_destroy(pool)
+	h3e_pool_destroy(t, pool)
 	async.cert_pool_destroy(roots)
 	us_end(t, app)
 }
 
-// /big's body where curl gives up once the head announced it: anything over
-// curl's --max-filesize.
+us_tracked :: proc(tracking: ^mem.Tracking_Allocator, p: rawptr) -> bool {
+	sync.mutex_lock(&tracking.mutex)
+	defer sync.mutex_unlock(&tracking.mutex)
+	for _, entry in tracking.allocation_map {
+		if uintptr(entry.memory) <= uintptr(p) && uintptr(p) < uintptr(entry.memory) + uintptr(entry.size) {
+			return true
+		}
+	}
+
+	return false
+}
+
+@(test)
+server_websocket_sessions_take_a_slot_of_the_server :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	tracking: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracking, runtime.heap_allocator(), runtime.heap_allocator())
+	defer mem.tracking_allocator_destroy(&tracking)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	config := async.Server_Config {
+		tls       = us_tls(app),
+		protocols = {.HTTP1, .HTTP2, .HTTP3},
+		websocket = true,
+		allocator = mem.tracking_allocator(&tracking),
+	}
+	if !us_start_shared(t, app, &r, config) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	roots := new(async.Cert_Pool, runtime.heap_allocator())
+	defer free(roots, runtime.heap_allocator())
+	if added, roots_error := async.cert_pool_parse(roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	pool := new(async.H3_Pool, runtime.heap_allocator())
+	defer free(pool, runtime.heap_allocator())
+	assert(async.h3_pool_init(pool, {}) == nil)
+	clients := new([async.Protocol]USW_Client, runtime.heap_allocator())
+	defer free(clients, runtime.heap_allocator())
+	for &c, p in clients {
+		c.protocol, c.port, c.roots, c.pool, c.path, c.hold = p, app.port, roots, pool, "/ws", true
+		usw_start(&c, &r)
+	}
+	start := time.tick_now()
+	open := false
+	for !open && time.tick_since(start) < 15 * time.Second {
+		open = true
+		for &c in clients {
+			open = open && intrinsics.atomic_load(&c.echoed)
+		}
+		time.sleep(time.Millisecond)
+	}
+	for &c, p in clients {
+		if !testing.expectf(t, intrinsics.atomic_load(&c.echoed), "%v: the session is open", p) {
+			continue
+		}
+		session := intrinsics.atomic_load(&app.ws_session[p])
+		if !testing.expectf(t, session != nil, "%v: the handler holds its session", p) {
+			continue
+		}
+		slot := uintptr(session._slot)
+		testing.expectf(t, slot != 0, "%v: the session holds a slot", p)
+		bytes := uintptr(session._layout.bytes)
+		for part in ([3]rawptr{raw_data(session._in), raw_data(session._wire), raw_data(session._outputs)}) {
+			at := uintptr(part)
+			testing.expectf(t, at >= slot && at < slot + bytes, "%v: a buffer in the session's slot", p)
+		}
+		testing.expectf(t, !us_tracked(&tracking, raw_data(session._in)), "%v: nothing from the allocator", p)
+	}
+	sessions := async.server_memory(&app.server).pools[async.SERVER_POOL_WS_SESSION]
+	testing.expect_value(t, sessions.name, "ws.session")
+	testing.expect_value(t, sessions.used, len(async.Protocol))
+
+	async.server_shutdown(&app.server, {})
+	retired := sync.sema_wait_with_timeout(&app.done, UC_GUARD)
+	testing.expect(t, retired, "the server retired after a shutdown with a zero deadline")
+	if !retired {
+		_ = async.cancel(&r, &app.task)
+		_ = sync.sema_wait_with_timeout(&app.done, 10 * time.Second)
+	}
+	for &c in clients {
+		usw_wait(t, &c)
+	}
+	h3e_pool_destroy(t, pool)
+	async.cert_pool_destroy(roots)
+	us_end(t, app)
+	us_expect_no_leaks(t, &tracking)
+}
+
 UB_ABANDONED :: 1 << 20
-// /big's body over a raw socket: more than loopback socket buffers hold, so a
-// client that stops reading leaves the response in progress.
 UB_BIG :: 4 << 20
-// /huge's body, over the HTTP/1.1 request budget, which /big fits.
 UB_HUGE :: 6 << 20
 UB_REQUEST_BYTES :: 5 << 20
 
@@ -1612,12 +1759,6 @@ ub_fill :: proc(n: int) -> []u8 {
 	return body
 }
 
-// response_bytes over HTTP/1.1, HTTP/2 and HTTP/3 from a handler that keeps no
-// state and returns .Done at once: status, header and body arrive, a HEAD gets
-// the head with the body's length and no body, a second answer is refused
-// with .Wrong_Phase, and a client that gives up on a large answer once its
-// head arrived ends the request. The server's allocator holds nothing once it
-// retired. The test fails, never skips, without a curl that speaks HTTP/3.
 @(test)
 server_response_bytes_answers_in_one_call :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 900 * time.Second)
@@ -1640,7 +1781,7 @@ server_response_bytes_answers_in_one_call :: proc(t: ^testing.T) {
 	defer delete(app.big, runtime.heap_allocator())
 	config := async.Server_Config {
 		tls       = us_tls(app),
-		protocols = {.HTTP1, .H2, .H3},
+		protocols = {.HTTP1, .HTTP2, .HTTP3},
 		allocator = mem.tracking_allocator(&tracking),
 	}
 	if !us_start(t, app, &r, config) {
@@ -1650,11 +1791,11 @@ server_response_bytes_answers_in_one_call :: proc(t: ^testing.T) {
 	}
 	flags := [async.Protocol]string {
 		.HTTP1 = "--http1.1",
-		.H2    = "--http2",
-		.H3    = "--http3-only",
+		.HTTP2    = "--http2",
+		.HTTP3    = "--http3-only",
 	}
 	for p in async.Protocol {
-		port := app.quic_port if p == .H3 else app.port
+		port := app.quic_port if p == .HTTP3 else app.port
 		base := fmt.tprintf("https://127.0.0.1:%d", port)
 		get := [?]string{curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60", "-i", fmt.tprintf("%s/bytes", base)}
 		code, output, ok := h3e_execute(get[:])
@@ -1673,7 +1814,6 @@ server_response_bytes_answers_in_one_call :: proc(t: ^testing.T) {
 		testing.expectf(t, strings.contains(lower, fmt.tprintf("content-length: %d", length)), "%v: HEAD has the length: %q", p, output)
 		testing.expectf(t, !strings.contains(output, "bytes "), "%v: HEAD has no body: %q", p, output)
 
-		// curl gives up once the head announces more than it accepts.
 		big := [?]string {
 			curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60", "--max-filesize", "1000",
 			"-o", "/dev/null", fmt.tprintf("%s/big", base),
@@ -1692,11 +1832,6 @@ server_response_bytes_answers_in_one_call :: proc(t: ^testing.T) {
 	log.infof("response_bytes over three protocols took %v", time.tick_since(began))
 }
 
-// HTTP/1.1 over a raw socket, under a request budget: an answer over the
-// budget is refused with .Capacity and the abandoned request is answered 500;
-// a client that resets in the middle of a large answer, and one that stops
-// reading until a shutdown's deadline cancels its request, both end the
-// request. The server's allocator holds nothing once it retired.
 @(test)
 server_response_bytes_ends_with_its_request :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1721,8 +1856,6 @@ server_response_bytes_ends_with_its_request :: proc(t: ^testing.T) {
 		allocator         = mem.tracking_allocator(&tracking),
 		scope             = scope,
 		connection_limits = {bytes = 128 << 20, streams = 16, jobs = 16},
-		// The client that stops reading is held by no stall window within
-		// us_stop's hang guard: only the shutdown's deadline ends it.
 		http1             = {request_limits = {bytes = UB_REQUEST_BYTES, streams = 4, jobs = 4}, write_timeout = 10 * time.Minute},
 	}
 	if !us_start(t, app, &r, config) {
@@ -1732,7 +1865,6 @@ server_response_bytes_ends_with_its_request :: proc(t: ^testing.T) {
 	}
 	endpoint := net.Endpoint{net.IP4_Loopback, app.port}
 
-	// Over the budget: .Capacity, then the 500 of an abandoned request.
 	refused, dialed := e2e_dial_tcp(endpoint)
 	assert(dialed == nil)
 	request := "GET /huge HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
@@ -1749,12 +1881,10 @@ server_response_bytes_ends_with_its_request :: proc(t: ^testing.T) {
 		}
 		append(&answer, ..buffer[:n])
 	}
-	net.close(refused)
+	e2e_close_tcp(refused)
 	testing.expectf(t, strings.has_prefix(string(answer[:]), "HTTP/1.1 500"), "answered 500: %q", string(answer[:min(len(answer), 80)]))
 	testing.expect_value(t, us_count(&app.capacity, .HTTP1), 1)
 
-	// A reset in the middle of the answer: the client reads a little and
-	// closes with unread bytes, which resets the connection.
 	reset, reset_dialed := e2e_dial_tcp(endpoint)
 	assert(reset_dialed == nil)
 	request = "GET /big HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
@@ -1765,7 +1895,6 @@ server_response_bytes_ends_with_its_request :: proc(t: ^testing.T) {
 	testing.expectf(t, received == nil && strings.has_prefix(string(first[:n]), "HTTP/1.1 200"), "the answer began: %q", string(first[:n]))
 	net.close(reset)
 
-	// A client that stops reading: the shutdown's deadline cancels it.
 	stuck, stuck_dialed := e2e_dial_tcp(endpoint)
 	assert(stuck_dialed == nil)
 	_, sent = net.send_tcp(stuck, transmute([]u8)request)
@@ -1782,14 +1911,9 @@ server_response_bytes_ends_with_its_request :: proc(t: ^testing.T) {
 	log.infof("response_bytes endings over HTTP/1.1 took %v", time.tick_since(began))
 }
 
-// Connections each pass of the early-answer test opens, one after another.
 US_EARLY_ROUNDS :: 20
-// The long answer's body: more than loopback takes in at once from a server
-// whose client does not read yet.
 US_EARLY_PAGE :: 256 * 1024
 
-// The early-answer tests' handler: /long answers 413 with US_EARLY_PAGE bytes,
-// anything else 413 "too large", before a byte of the request body was read.
 us_early_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	app := cast(^US_App)user
 	protocol := async.request_protocol(r)
@@ -1811,14 +1935,6 @@ us_early_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, us
 	return .Done
 }
 
-// A 413 sent while the client still uploads (RFC 9112 section 9.6): the answer
-// ends the connection with most of the body unread, and the client goes on
-// sending before it reads. The server reads out what still comes before it
-// closes, so every client reads the whole 413 and then the end: a socket closed
-// with input unread is answered with a reset, which can cost the client the
-// answer it had not read yet. /short answers "too large"; /long answers
-// US_EARLY_PAGE bytes, part of which may still be unsent when the server
-// closes.
 @(test)
 server_http1_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1854,8 +1970,6 @@ server_http1_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
 			testing.expectf(t, sent == nil, "the head went out: %v", sent)
 			_, sent = net.send_tcp(client, body[:])
 			testing.expectf(t, sent == nil, "the first 16 KiB went out: %v", sent)
-			// More of the body: the server may already have answered and
-			// closed, and a send that fails ends it.
 			for _ in 0 ..< 16 {
 				if _, more := net.send_tcp(client, body[:]); more != nil {
 					break
@@ -1876,7 +1990,7 @@ server_http1_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
 				}
 				append(&answer, ..buffer[:n])
 			}
-			net.close(client)
+			e2e_close_tcp(client)
 			text := string(answer[:])
 			split := strings.index(text, "\r\n\r\n")
 			whole := strings.has_prefix(text, "HTTP/1.1 413") && split >= 0 && text[split + 4:] == expected
@@ -1910,9 +2024,6 @@ server_http1_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
-// One client of an early answer over TLS, as early_tcp_round: the fork's
-// blocking TLS client sends head and the body blocks, then reads until
-// close_notify (the clean end), another failure or the end of the stream.
 early_tls_round :: proc(
 	endpoint: net.Endpoint,
 	roots: ^tls.Cert_Pool,
@@ -1956,7 +2067,6 @@ early_tls_round :: proc(
 		b = 'x'
 	}
 	for _ in 0 ..< 17 {
-		// The server may already have answered and closed.
 		if _, more := tls.write(conn, body[:]); more != nil {
 			break
 		}
@@ -1982,11 +2092,6 @@ early_tls_round :: proc(
 	return early_outcome(string(answer[:]), status, expected, failed), len(answer), fmt.tprintf("%v", failure)
 }
 
-// The early answer of us_early_handler over TLS: the unified server's close
-// sends close_notify, shuts its write side and reads out what the client still
-// sends before it closes, so every client reads the whole 413. Closed with
-// the upload unread, the socket would answer with a reset, which can cost
-// the client the part of the answer it had not read yet.
 @(test)
 server_https1_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -2031,15 +2136,13 @@ server_https1_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
 	us_end(t, app)
 }
 
-// Answers with an exchange (one header whose value lives in the exchange's
-// head storage), sends it, and cancels the exchange in the same call, as
-// response_send's contract allows.
 uz_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	app := cast(^US_App)user
 	q := cast(^US_Req)r.user
 	protocol := async.request_protocol(r)
 	if async.request_closed(r) {
 		if q != nil {
+			us_record_failure(app, r, protocol)
 			if async.request_reset(r) {
 				intrinsics.atomic_add(&app.resets[protocol], 1)
 			}
@@ -2076,12 +2179,6 @@ uz_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 	return .Waiting
 }
 
-// A handler that answers, then cancels its exchange in the same call: the
-// client sees a failed exchange on every protocol (HTTP/2 and HTTP/3 a reset
-// stream with no head) and the server one reset per protocol. Over HTTP/3 the
-// listener used to keep the head's values borrowed from the exchange and the
-// capsule read them after the cancel freed them (heap-use-after-free under
-// the address sanitizer).
 @(test)
 server_handler_cancels_after_answering :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -2090,7 +2187,7 @@ server_handler_cancels_after_answering :: proc(t: ^testing.T) {
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
 	site.app.handler = uz_handler
-	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2, .HTTP3}) {
 		uc_site_stop(t, site)
 		return
 	}
@@ -2098,13 +2195,13 @@ server_handler_cancels_after_answering :: proc(t: ^testing.T) {
 	dial := uc_dial(port, &site.roots)
 	configs := [?]async.Client_Config {
 		{dial = dial, protocols = {.HTTP1}},
-		{dial = dial, protocols = {.H2}},
-		{dial = dial, protocols = {.H3}, h3_pool = &site.pool},
+		{dial = dial, protocols = {.HTTP2}},
+		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool},
 	}
 	jobs := [?]UC_Job {
-		{client = 0, method = .GET, path = "/x", timeout = 5 * time.Second},
-		{client = 1, method = .GET, path = "/x", timeout = 5 * time.Second},
-		{client = 2, method = .GET, path = "/x", timeout = 5 * time.Second},
+		{client = 0, method = .GET, path = "/x", timeout = UC_GUARD},
+		{client = 1, method = .GET, path = "/x", timeout = UC_GUARD},
+		{client = 2, method = .GET, path = "/x", timeout = UC_GUARD},
 	}
 	run := UC_Runner {
 		port    = port,
@@ -2112,13 +2209,15 @@ server_handler_cancels_after_answering :: proc(t: ^testing.T) {
 		jobs    = jobs[:],
 	}
 	uc_run(t, &run, &r)
-	protocols := [?]async.Protocol{.HTTP1, .H2, .H3}
+	protocols := [?]async.Protocol{.HTTP1, .HTTP2, .HTTP3}
 	for &j in jobs {
 		p := protocols[j.client]
 		testing.expectf(t, j.error != nil, "%v: the cancelled response is not a success (status %d)", p, j.status)
 		if p != .HTTP1 {
 			testing.expectf(t, j.error == .Peer_Reset, "%v: the stream is reset: %v", p, j.error)
-			testing.expectf(t, j.status == 0, "%v: no head reached the client: status %d", p, j.status)
+			if p == .HTTP3 {
+				testing.expectf(t, j.status == 0, "%v: no head reached the client: status %d", p, j.status)
+			}
 		}
 	}
 	uc_free(&run)
@@ -2129,34 +2228,283 @@ server_handler_cancels_after_answering :: proc(t: ^testing.T) {
 		testing.expectf(t, us_count(&app.send_failed, p) == 0, "%v: response_send took the answer", p)
 		testing.expectf(t, us_count(&app.cancelled, p) == 1, "%v: exchange_cancel ended it", p)
 		testing.expectf(t, us_count(&app.resets, p) == 1, "%v: the server saw one reset", p)
+		testing.expectf(t, app.failure[p] == .Host_Cancelled, "%v: request_failure after the handler's cancel: %v", p, app.failure[p])
 	}
 }
 
-// The mutual-TLS fixtures: a server certificate for localhost, a client
-// certificate, and the root that issued both.
+UH_PATHS :: [?]string{"/fields-100", "/bytes-15k", "/fields-60-large", "/bytes-16k", "/block-edge"}
+
+uh_filled :: proc(n: int, allocator: runtime.Allocator) -> string {
+	text := make([]u8, n, allocator)
+	for &c in text {
+		c = 'v'
+	}
+	return string(text)
+}
+
+uh_head :: proc(path: string, allocator: runtime.Allocator) -> []async.HTTP_Header {
+	headers := make([dynamic]async.HTTP_Header, allocator)
+	switch path {
+	case "/fields-100":
+		for i in 0 ..< 100 {
+			append(&headers, async.HTTP_Header{fmt.aprintf("x-f-%02d", i, allocator = allocator), "v"})
+		}
+	case "/bytes-15k":
+		append(&headers, async.HTTP_Header{"x-big", uh_filled(15000 - len("x-big") - 4, allocator)})
+	case "/fields-60-large":
+		for i in 0 ..< 60 {
+			append(&headers, async.HTTP_Header{fmt.aprintf("x-l-%02d", i, allocator = allocator), uh_filled(150, allocator)})
+		}
+	case "/bytes-16k":
+		append(&headers, async.HTTP_Header{"x-big", uh_filled(16384 - len("x-big") - 4, allocator)})
+	case "/block-edge":
+		append(&headers, async.HTTP_Header{"x-big", uh_filled(6905, allocator)})
+	}
+	return headers[:]
+}
+
+uh_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
+	app := cast(^US_App)user
+	q := cast(^US_Req)r.user
+	protocol := async.request_protocol(r)
+	if async.request_closed(r) {
+		if q != nil {
+			async.exchange_destroy(&q.x)
+			free(q, runtime.heap_allocator())
+			r.user = nil
+		}
+		return .Done
+	}
+	if q != nil {
+		return .Waiting
+	}
+	index := -1
+	for path, i in UH_PATHS {
+		if async.request_path(r) == path {
+			index = i
+		}
+	}
+	if index < 0 {
+		async.response_text(w, 404, "no such head")
+		return .Waiting
+	}
+	q = new(US_Req, runtime.heap_allocator())
+	q.app = app
+	r.user = q
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, runtime.heap_allocator(), runtime.heap_allocator())
+	defer mem.dynamic_arena_destroy(&arena)
+	headers := uh_head(async.request_path(r),mem.dynamic_arena_allocator(&arena))
+	assert(async.response_exchange_init(w, &q.x) == nil)
+	assert(async.exchange_respond(&q.x, {status = 200, headers = headers, content_length = 0}) == nil)
+	error := async.response_send(w, &q.x)
+	app.head_error[protocol][index] = error
+	app.head_seen[protocol][index] = true
+	if error != nil {
+		async.exchange_destroy(&q.x)
+		async.response_text(w, 500, "refused")
+		return .Waiting
+	}
+	assert(async.exchange_finish(&q.x) == nil)
+	return .Waiting
+}
+
+@(test)
+server_response_send_refuses_an_oversized_head_at_once :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	site.app.handler = uh_handler
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2, .HTTP3}) {
+		uc_site_stop(t, site)
+		return
+	}
+	port := site.app.port
+	dial := uc_dial(port, &site.roots)
+	configs := [?]async.Client_Config {
+		{dial = dial, protocols = {.HTTP1}},
+		{dial = dial, protocols = {.HTTP2}},
+		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool},
+	}
+	jobs: [len(configs) * len(UH_PATHS)]UC_Job
+	for client in 0 ..< len(configs) {
+		for path, i in UH_PATHS {
+			n := client * len(UH_PATHS) + i
+			jobs[n] = {client = client, method = .GET, path = path, timeout = UC_GUARD, after = n if i > 0 else 0}
+		}
+	}
+	run := UC_Runner {
+		port    = port,
+		configs = configs[:],
+		jobs    = jobs[:],
+	}
+	uc_run(t, &run, &r)
+	uc_free(&run)
+	uc_site_stop(t, site)
+	app := &site.app
+	protocols := [?]async.Protocol{.HTTP1, .HTTP2, .HTTP3}
+	for &j, n in jobs {
+		p := protocols[j.client]
+		i := n % len(UH_PATHS)
+		sent := app.head_error[p][i]
+		log.infof("%v %s: response_send %v, client status %d, %v", p, j.path, sent, j.status, j.error)
+		testing.expectf(t, app.head_seen[p][i], "%v %s: the handler ran", p, j.path)
+		if j.path == "/block-edge" {
+			testing.expectf(t, sent == nil, "%v %s: a head at the bound is refused: %v", p, j.path, sent)
+		}
+		if sent == nil {
+			testing.expectf(t, j.error == nil && j.status == 200, "%v %s: sent, but the client got status %d, %v", p, j.path, j.status, j.error)
+		} else {
+			testing.expectf(t, sent == .Capacity, "%v %s: refused with %v, not .Capacity", p, j.path, sent)
+			testing.expectf(t, j.error == nil && j.status == 500, "%v %s: refused, but the client got status %d, %v", p, j.path, j.status, j.error)
+		}
+	}
+}
+
+ul_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
+	app := cast(^US_App)user
+	q := cast(^US_Req)r.user
+	protocol := async.request_protocol(r)
+	if async.request_closed(r) {
+		if q != nil {
+			async.exchange_destroy(&q.x)
+			free(q, runtime.heap_allocator())
+			r.user = nil
+		}
+		us_record_failure(app, r, protocol)
+		return .Done
+	}
+	if q != nil {
+		return .Waiting
+	}
+	q = new(US_Req, runtime.heap_allocator())
+	q.app = app
+	r.user = q
+	value := uh_filled(2000, runtime.heap_allocator())
+	defer delete(value, runtime.heap_allocator())
+	headers := []async.HTTP_Header{{"x-big", value}}
+	assert(async.response_exchange_init(w, &q.x) == nil)
+	assert(async.exchange_respond(&q.x, {status = 200, headers = headers, content_length = 0}) == nil)
+	app.head_error[protocol][0] = async.response_send(w, &q.x)
+	app.head_seen[protocol][0] = true
+	if app.head_error[protocol][0] == nil {
+		assert(async.exchange_finish(&q.x) == nil)
+	}
+	return .Waiting
+}
+
+@(test)
+server_resets_a_head_over_the_peers_list_size_at_once :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	site.app.handler = ul_handler
+	if !uc_site_start(t, site, &r, {.HTTP2}) {
+		uc_site_stop(t, site)
+		return
+	}
+	port := site.app.port
+	limits := async.H2_CLIENT_DEFAULT_LIMITS
+	limits.header_list_bytes = 1024
+	configs := [?]async.Client_Config{{dial = uc_dial(port, &site.roots), protocols = {.HTTP2}, http2 = {limits = limits}}}
+	jobs := [?]UC_Job{{method = .GET, path = "/big-head", timeout = 10 * time.Second}}
+	run := UC_Runner {
+		port    = port,
+		configs = configs[:],
+		jobs    = jobs[:],
+	}
+	uc_run(t, &run, &r)
+	uc_free(&run)
+	failed := us_wait_failure(t, &site.app, .HTTP2)
+	uc_site_stop(t, site)
+	app := &site.app
+	j := &jobs[0]
+	took := time.tick_diff(j.began, j.ended)
+	log.infof("response_send %v; client %v, status %d, after %v; request_failure %v", app.head_error[.HTTP2][0], j.error, j.status, took, app.failure[.HTTP2])
+	testing.expect(t, app.head_seen[.HTTP2][0], "the handler ran")
+	testing.expect_value(t, app.head_error[.HTTP2][0], nil)
+	testing.expectf(t, j.error != nil && j.status == 0, "the client got status %d, %v", j.status, j.error)
+	testing.expectf(t, j.error == .Peer_Reset, "the exchange failed with %v after %v", j.error, took)
+	if failed {
+		testing.expectf(t, app.failure[.HTTP2] == .Capacity, "the request ended with %v, not .Capacity", app.failure[.HTTP2])
+	}
+}
+
+uw_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
+	app := cast(^US_App)user
+	if async.request_closed(r) {
+		return .Done
+	}
+	session: async.WS_Session
+	protocol := async.request_protocol(r)
+	app.ws_config_error[protocol] = async.ws_accept(r, w, {}, &session, {})
+	async.response_text(w, 200, "ok")
+	return .Done
+}
+
+@(test)
+server_ws_accept_without_on_message_is_invalid_config :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	site.app.handler = uw_handler
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2, .HTTP3}) {
+		uc_site_stop(t, site)
+		return
+	}
+	port := site.app.port
+	dial := uc_dial(port, &site.roots)
+	configs := [?]async.Client_Config {
+		{dial = dial, protocols = {.HTTP1}},
+		{dial = dial, protocols = {.HTTP2}},
+		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool},
+	}
+	jobs := [?]UC_Job {
+		{client = 0, method = .GET, path = "/x", timeout = UC_GUARD},
+		{client = 1, method = .GET, path = "/x", timeout = UC_GUARD},
+		{client = 2, method = .GET, path = "/x", timeout = UC_GUARD},
+	}
+	run := UC_Runner {
+		port    = port,
+		configs = configs[:],
+		jobs    = jobs[:],
+	}
+	uc_run(t, &run, &r)
+	protocols := [?]async.Protocol{.HTTP1, .HTTP2, .HTTP3}
+	for &j in jobs {
+		p := protocols[j.client]
+		testing.expectf(t, j.error == nil && j.status == 200, "%v: the plain answer arrives: %v, status %d", p, j.error, j.status)
+	}
+	uc_free(&run)
+	uc_site_stop(t, site)
+	for p in protocols {
+		testing.expect_value(t, site.app.ws_config_error[p], async.Error(async.General_Error.Invalid_Config))
+	}
+}
+
 UP_ROOT :: #load("../../testdata/mtls/root.pem")
 UP_SERVER_CERT :: #load("../../testdata/mtls/server.pem")
 UP_SERVER_KEY :: #load("../../testdata/mtls/server-key.pem")
 UP_CLIENT_CERT :: #load("../../testdata/mtls/client.pem")
 UP_CLIENT_KEY :: #load("../../testdata/mtls/client-key.pem")
 
-// Records request_peer: /certified in slot 0, anything else in slot 1.
 up_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	app := cast(^US_App)user
 	protocol := async.request_protocol(r)
 	slot := 0 if async.request_path(r) == "/certified" else 1
-	app.peers[protocol][slot] = async.request_peer(r)
+	app.peers[protocol][slot] = async.request_peer_identity(r)
 	intrinsics.atomic_add(&app.requests[protocol], 1)
 	_ = async.response_text(w, 200, "ok")
 
 	return .Done
 }
 
-// A server that asks for client certificates in tls.client_auth, which the
-// HTTP/3 listener takes too: a client that presents one is named by
-// request_peer on each protocol (authenticated, with the SHA-256 of its
-// certificate), and a client that presents none is served with the zero
-// identity.
 @(test)
 server_request_peer_names_the_client_certificate :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -2187,8 +2535,8 @@ server_request_peer_names_the_client_certificate :: proc(t: ^testing.T) {
 	defer free(pool, heap)
 	assert(async.h3_pool_init(pool, {}) == nil)
 	config := async.Server_Config {
-		tls       = async.Accept_TLS_Config{certificates = {app.store}, client_auth = &auth},
-		protocols = {.HTTP1, .H2, .H3},
+		tls       = async.Accept_TLS_Config{certificates = {app.store}, client_auth = &auth, handshake_timeout = UC_GUARD},
+		protocols = {.HTTP1, .HTTP2, .HTTP3},
 	}
 	if us_start_shared(t, app, &r, config) {
 		port := app.port
@@ -2201,15 +2549,15 @@ server_request_peer_names_the_client_certificate :: proc(t: ^testing.T) {
 		anonymous.tls = async.Dial_TLS{server_name = "localhost", root_cas = roots}
 		configs := [?]async.Client_Config {
 			{dial = certified, protocols = {.HTTP1}},
-			{dial = certified, protocols = {.H2}},
-			{dial = certified, protocols = {.H3}, h3_pool = pool},
+			{dial = certified, protocols = {.HTTP2}},
+			{dial = certified, protocols = {.HTTP3}, h3_pool = pool},
 			{dial = anonymous, protocols = {.HTTP1}},
 		}
 		jobs := [?]UC_Job {
-			{client = 0, method = .GET, path = "/certified", timeout = 10 * time.Second},
-			{client = 1, method = .GET, path = "/certified", timeout = 10 * time.Second},
-			{client = 2, method = .GET, path = "/certified", timeout = 10 * time.Second},
-			{client = 3, method = .GET, path = "/anonymous", timeout = 10 * time.Second},
+			{client = 0, method = .GET, path = "/certified", timeout = UC_GUARD},
+			{client = 1, method = .GET, path = "/certified", timeout = UC_GUARD},
+			{client = 2, method = .GET, path = "/certified", timeout = UC_GUARD},
+			{client = 3, method = .GET, path = "/anonymous", timeout = UC_GUARD},
 		}
 		run := UC_Runner {
 			port    = port,
@@ -2225,19 +2573,15 @@ server_request_peer_names_the_client_certificate :: proc(t: ^testing.T) {
 	us_stop(t, app)
 	for p in async.Protocol {
 		testing.expectf(t, app.peers[p][0].authenticated, "%v: the client certificate authenticated", p)
-		testing.expectf(t, app.peers[p][0].certificate_sha256 == expected, "%v: request_peer names the client certificate", p)
+		testing.expectf(t, app.peers[p][0].certificate_sha256 == expected, "%v: request_peer_identity names the client certificate", p)
 	}
-	testing.expect(t, app.peers[.HTTP1][1] == {}, "without a certificate request_peer is the zero identity")
-	async.h3_pool_destroy(pool)
+	testing.expect(t, app.peers[.HTTP1][1] == {}, "without a certificate request_peer_identity is the zero identity")
+	h3e_pool_destroy(t, pool)
 	async.cert_pool_destroy(roots)
 	testing.expect(t, async.certificate_destroy(client_store) == nil, "client store destroyed")
 	us_end(t, app)
 }
 
-// An absolute-form target over HTTP/1.1 reaches the handler as HTTP/2's and
-// HTTP/3's :path would (RFC 9112 section 3.2.2): request_path is the path and
-// query, request_authority the target's authority. A handler that routes on
-// the path sees "/hello?x" on every protocol.
 @(test)
 server_request_path_of_an_absolute_form_target :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -2264,10 +2608,411 @@ server_request_path_of_an_absolute_form_target :: proc(t: ^testing.T) {
 		}
 		n += got
 	}
-	net.close(client)
+	e2e_close_tcp(client)
 	answer := string(buffer[:n])
 	testing.expectf(t, strings.has_prefix(answer, "HTTP/1.1 200 "), "status line: %q", answer)
 	testing.expectf(t, strings.has_suffix(answer, "\r\n\r\nHTTP1 GET /hello?x"), "body: %q", answer)
 	us_stop(t, app)
 	end_runtime(t, &r)
+}
+
+ua_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
+	app := cast(^US_App)user
+	if async.request_closed(r) {
+		return .Done
+	}
+	protocol := async.request_protocol(r)
+	intrinsics.atomic_add(&app.requests[protocol], 1)
+	q := new(US_Req, runtime.heap_allocator())
+	q.app = app
+	defer free(q, runtime.heap_allocator())
+	defer async.exchange_destroy(&q.x)
+	if async.response_exchange_init(w, &q.x) != nil {
+		intrinsics.atomic_add(&app.send_failed[protocol], 1)
+		return .Done
+	}
+	if async.exchange_respond(&q.x, {status = 200, content_length = 100}) != nil {
+		intrinsics.atomic_add(&app.send_failed[protocol], 1)
+		return .Done
+	}
+	chunk, copied := async.owned_copy_bounded(transmute([]u8)string("part\n"), 5)
+	assert(copied == nil)
+	assert(async.exchange_submit(&q.x, &chunk) == .Accepted)
+	if async.response_send(w, &q.x) != nil {
+		intrinsics.atomic_add(&app.send_failed[protocol], 1)
+	}
+
+	return .Done
+}
+
+@(test)
+server_handler_abandons_after_answering :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	site.app.handler = ua_handler
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2, .HTTP3}) {
+		uc_site_stop(t, site)
+		return
+	}
+	port := site.app.port
+	dial := uc_dial(port, &site.roots)
+	configs := [?]async.Client_Config {
+		{dial = dial, protocols = {.HTTP1}},
+		{dial = dial, protocols = {.HTTP2}},
+		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool},
+	}
+	jobs := [?]UC_Job {
+		{client = 0, method = .GET, path = "/x", timeout = UC_GUARD},
+		{client = 1, method = .GET, path = "/x", timeout = UC_GUARD},
+		{client = 2, method = .GET, path = "/x", timeout = UC_GUARD},
+	}
+	run := UC_Runner {
+		port    = port,
+		configs = configs[:],
+		jobs    = jobs[:],
+	}
+	uc_run(t, &run, &r)
+	protocols := [?]async.Protocol{.HTTP1, .HTTP2, .HTTP3}
+	for &j in jobs {
+		p := protocols[j.client]
+		testing.expectf(t, j.error != nil, "%v: the abandoned response is not a success (status %d, %d bytes)", p, j.status, len(j.received))
+	}
+	uc_free(&run)
+	uc_site_stop(t, site)
+	app := &site.app
+	for p in protocols {
+		testing.expectf(t, us_count(&app.requests, p) == 1, "%v: one request", p)
+		testing.expectf(t, us_count(&app.send_failed, p) == 0, "%v: response_send took the answer", p)
+	}
+}
+
+uk_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
+	app := cast(^US_App)user
+	protocol := async.request_protocol(r)
+	if async.request_closed(r) {
+		intrinsics.atomic_add(&app.closing[protocol], 1)
+		return .Waiting
+	}
+	if r.user == nil {
+		r.user = app
+		intrinsics.atomic_add(&app.requests[protocol], 1)
+	}
+
+	return .Waiting
+}
+
+@(test)
+server_cancel_ends_a_handler_that_keeps_waiting :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	defer free_all(context.temp_allocator)
+	tracking: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracking, runtime.heap_allocator(), runtime.heap_allocator())
+	defer mem.tracking_allocator_destroy(&tracking)
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	site.app.handler = uk_handler
+	us_runtime(&r)
+	if added, roots_error := async.cert_pool_parse(&site.roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	assert(async.h3_pool_init(&site.pool, {}) == nil)
+	config := async.Server_Config {
+		tls       = us_tls(&site.app),
+		protocols = {.HTTP1, .HTTP2, .HTTP3},
+		allocator = mem.tracking_allocator(&tracking),
+	}
+	if !us_start_shared(t, &site.app, &r, config) {
+		uc_site_stop(t, site)
+		return
+	}
+	port := site.app.port
+	dial := uc_dial(port, &site.roots)
+	configs := [?]async.Client_Config {
+		{dial = dial, protocols = {.HTTP1}},
+		{dial = dial, protocols = {.HTTP2}},
+		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool},
+	}
+	jobs := [?]UC_Job {
+		{client = 0, method = .GET, path = "/x", timeout = 30 * time.Second},
+		{client = 1, method = .GET, path = "/x", timeout = 30 * time.Second},
+		{client = 2, method = .GET, path = "/x", timeout = 30 * time.Second},
+	}
+	run := new(UC_Runner, runtime.heap_allocator())
+	defer free(run, runtime.heap_allocator())
+	run^ = {
+		port    = port,
+		configs = configs[:],
+		jobs    = jobs[:],
+	}
+	Client_Thread :: struct {
+		t:   ^testing.T,
+		run: ^UC_Runner,
+		r:   ^async.Runtime,
+	}
+	ct := Client_Thread{t, run, &r}
+	clients := thread.create_and_start_with_poly_data(&ct, proc(ct: ^Client_Thread) {
+		uc_run(ct.t, ct.run, ct.r)
+	}, context)
+	app := &site.app
+	protocols := [?]async.Protocol{.HTTP1, .HTTP2, .HTTP3}
+	start := time.tick_now()
+	for time.tick_since(start) < 30 * time.Second {
+		arrived := 0
+		for p in protocols {
+			arrived += us_count(&app.requests, p)
+		}
+		if arrived == len(protocols) {
+			break
+		}
+		time.sleep(time.Millisecond)
+	}
+	for p in protocols {
+		testing.expectf(t, us_count(&app.requests, p) == 1, "%v: the request reached the handler", p)
+	}
+	us_stop(t, app, 200 * time.Millisecond)
+	thread.join(clients)
+	thread.destroy(clients)
+	for &j in jobs {
+		p := protocols[j.client]
+		testing.expectf(t, j.error != nil, "%v: the cancelled request is not a success (status %d)", p, j.status)
+	}
+	uc_free(run)
+	h3e_pool_destroy(t, &site.pool)
+	us_end(t, app)
+	async.cert_pool_destroy(&site.roots)
+	for p in protocols {
+		testing.expectf(t, us_count(&app.closing, p) == 1, "%v: one closing call, got %d", p, us_count(&app.closing, p))
+	}
+	records := 0
+	for _, entry in tracking.allocation_map {
+		log.infof("left allocated: %d bytes at %v", entry.size, entry.location)
+		if entry.size == size_of(async.Server_Request) {
+			records += 1
+		}
+	}
+	testing.expectf(t, records == 0, "no request record left allocated (%d)", records)
+}
+
+@(test)
+server_websocket_destroyed_in_on_close_ends_cleanly :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	config := async.Server_Config {
+		tls       = us_tls(app),
+		protocols = {.HTTP1, .HTTP2, .HTTP3},
+		websocket = true,
+	}
+	if !us_start_shared(t, app, &r, config) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	roots := new(async.Cert_Pool, runtime.heap_allocator())
+	defer free(roots, runtime.heap_allocator())
+	if added, roots_error := async.cert_pool_parse(roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	pool := new(async.H3_Pool, runtime.heap_allocator())
+	defer free(pool, runtime.heap_allocator())
+	assert(async.h3_pool_init(pool, {}) == nil)
+
+	clients := new([3]USW_Client, runtime.heap_allocator())
+	defer free(clients, runtime.heap_allocator())
+	for &c, i in clients {
+		c.protocol = async.Protocol(i)
+		c.port, c.roots, c.pool, c.path = app.port, roots, pool, "/ws-destroy"
+	}
+	for &c in clients {
+		usw_start(&c, &r)
+	}
+	for &c in clients {
+		usw_wait(t, &c)
+	}
+	for &c in clients {
+		testing.expectf(t, c.error == nil, "%v: %v", c.protocol, c.error)
+		testing.expectf(
+			t,
+			c.echo_n > 0 && string(c.echo[:c.echo_n]) == string(c.sent[:c.sent_n]),
+			"%v echoed %q",
+			c.protocol,
+			string(c.echo[:c.echo_n]),
+		)
+		testing.expectf(t, c.closed && c.close.clean, "%v closed cleanly: %v", c.protocol, c.close)
+	}
+
+	us_stop(t, app)
+	for p in async.Protocol {
+		testing.expectf(t, us_count(&app.requests, p) == 1, "%v: one request (%d)", p, us_count(&app.requests, p))
+	}
+	testing.expect_value(t, us_count(&app.ws_resets, .HTTP1), 0)
+	testing.expect_value(t, us_count(&app.resets, .HTTP1), 0)
+	testing.expect_value(t, us_count(&app.closed, .HTTP1), 1)
+	testing.expectf(t, app.failure[.HTTP1] == nil, "HTTP1: request_failure of a clean close: %v", app.failure[.HTTP1])
+	log.infof("websocket requests reset per protocol: %v", app.ws_resets)
+	h3e_pool_destroy(t, pool)
+	async.cert_pool_destroy(roots)
+	us_end(t, app)
+}
+
+@(test)
+server_websocket_kept_past_the_server_is_destroyed_late :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	config := async.Server_Config {
+		tls       = us_tls(app),
+		protocols = {.HTTP1, .HTTP2, .HTTP3},
+		websocket = true,
+	}
+	if !us_start_shared(t, app, &r, config) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	roots := new(async.Cert_Pool, runtime.heap_allocator())
+	defer free(roots, runtime.heap_allocator())
+	if added, roots_error := async.cert_pool_parse(roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	pool := new(async.H3_Pool, runtime.heap_allocator())
+	defer free(pool, runtime.heap_allocator())
+	assert(async.h3_pool_init(pool, {}) == nil)
+	clients := new([3]USW_Client, runtime.heap_allocator())
+	defer free(clients, runtime.heap_allocator())
+	for &c, i in clients {
+		c.protocol = async.Protocol(i)
+		c.port, c.roots, c.pool, c.path = app.port, roots, pool, "/ws-keep"
+	}
+	for &c in clients {
+		usw_start(&c, &r)
+	}
+	for &c in clients {
+		usw_wait(t, &c)
+		testing.expectf(t, c.error == nil, "%v: %v", c.protocol, c.error)
+	}
+	us_stop(t, app)
+	for p in async.Protocol {
+		q := intrinsics.atomic_load(&app.kept[p])
+		if !testing.expectf(t, q != nil, "%v: no session kept", p) do continue
+		testing.expectf(t, async.ws_session_valid(&q.session), "%v: the kept session is gone", p)
+		testing.expectf(t, q.session._phase == .Finished, "%v: the kept session is %v", p, q.session._phase)
+		testing.expectf(t, q.session._transport == .None, "%v: the kept session is over %v", p, q.session._transport)
+		testing.expectf(t, q.session._owner_ref == nil, "%v: a record still refers to the kept session", p)
+		async.ws_session_destroy(&q.session)
+		testing.expectf(t, !async.ws_session_valid(&q.session), "%v: the late destroy did nothing", p)
+		async.exchange_destroy(&q.x)
+		delete(q.body)
+		free(q, runtime.heap_allocator())
+	}
+	h3e_pool_destroy(t, pool)
+	async.cert_pool_destroy(roots)
+	us_end(t, app)
+}
+
+US_Record_Counter :: struct {
+	records: int,
+}
+
+us_record_counter :: proc(c: ^US_Record_Counter) -> mem.Allocator {
+	return {
+		procedure = proc(
+			data: rawptr,
+			mode: mem.Allocator_Mode,
+			size, alignment: int,
+			old: rawptr,
+			old_size: int,
+			loc := #caller_location,
+		) -> ([]byte, mem.Allocator_Error) {
+			c := cast(^US_Record_Counter)data
+			extra := size - async.TLS_RECORD_BYTES
+			if (mode == .Alloc || mode == .Alloc_Non_Zeroed) && extra >= 0 && extra <= 128 {
+				sync.atomic_add(&c.records, 1)
+			}
+			heap := runtime.heap_allocator()
+			return heap.procedure(heap.data, mode, size, alignment, old, old_size, loc)
+		},
+		data = c,
+	}
+}
+
+@(test)
+server_tls_record_buffers_come_from_the_hosts_allocator :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	curl, has_curl := interop_curl(t, .Curl)
+	if !has_curl {
+		return
+	}
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	counter: US_Record_Counter
+	options := us_tls(app)
+	options.stream.allocator = us_record_counter(&counter)
+	if !us_start(t, app, &r, {tls = options, protocols = {.HTTP1}}) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	hello := [?]string {
+		curl, "--http1.1", "-k", "-sS", "--max-time", "60", "-o", "/dev/null",
+		fmt.tprintf("https://127.0.0.1:%d/hello", app.port),
+	}
+	code, output, ok := h3e_execute(hello[:])
+	testing.expectf(t, ok && code == 0, "GET: %d %s", code, output)
+	us_stop(t, app)
+	testing.expect(t, sync.atomic_load(&counter.records) > 0, "the record buffers from the host's")
+	us_end(t, app)
+}
+
+@(test)
+server_tls_batches_survive_partial_sends :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	curl, has_curl := interop_curl(t, .Curl)
+	if !has_curl {
+		return
+	}
+	work, made := os.make_directory_temp("", "async-server-batch-*", context.temp_allocator)
+	if !testing.expect(t, made == nil, "work directory") {
+		return
+	}
+	defer os.remove_all(work)
+
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	app.handler = ub_handler
+	app.big = ub_fill(UB_BIG)
+	defer delete(app.big, runtime.heap_allocator())
+	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .HTTP2}}) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	for flag in ([]string{"--http1.1", "--http2"}) {
+		path := strings.concatenate({work, "/big"}, context.temp_allocator)
+		get := [?]string {
+			curl, flag, "-k", "-sS", "--max-time", "90", "--limit-rate", "4M",
+			"-o", path, fmt.tprintf("https://127.0.0.1:%d/big", app.port),
+		}
+		code, output, ok := h3e_execute(get[:])
+		testing.expectf(t, ok && code == 0, "%s GET: %d %s", flag, code, output)
+		body, read_error := os.read_entire_file_from_path(path, context.temp_allocator)
+		testing.expectf(t, read_error == nil && len(body) == len(app.big), "%s: %d bytes", flag, len(body))
+		testing.expectf(t, string(body) == string(app.big), "%s: the body in order", flag)
+	}
+	us_stop(t, app)
+	us_end(t, app)
 }

@@ -62,7 +62,6 @@ h3_server_version_negotiation_is_stateless_and_version_independent :: proc(t: ^t
 		testing.expect(t, p == nil)
 	}
 
-	// No amplification reply to undersized datagrams, or even a valid padded VN.
 	_, _ = net.send_udp(socket, packet[:1199], {net.IP4_Loopback, port})
 	small, _ := retry_test_poll(server, socket, received[:])
 	testing.expect_value(t, small, 0)
@@ -80,7 +79,6 @@ h3_server_version_negotiation_is_stateless_and_version_independent :: proc(t: ^t
 	}
 }
 
-@(private)
 parameter_test_close :: proc(t: ^testing.T, packet: []u8, keys: ^quic.Initial_Keys) {
 	assert(quic.initial_header_protection_remove(packet, keys) == .None)
 	view, _, de := quic.packet_decode_v1(packet)
@@ -124,6 +122,7 @@ h3_parameter_errors_emit_protected_transport_close_before_teardown :: proc(t: ^t
 			c.crypto_buf[0][:],
 			c.crypto_buf[1][:],
 			c.crypto_buf[2][:],
+			client_crypto_coverage(c),
 		) ==
 		.None,
 	)
@@ -142,7 +141,9 @@ h3_parameter_errors_emit_protected_transport_close_before_teardown :: proc(t: ^t
 	assert(error == nil && rn == 1200)
 	parameter_test_close(t, packet[:rn], &c.hs.initial.client)
 	s := new(Live)
+	assert(live_handshake_claim(s))
 	defer free(s)
+	defer live_handshake_free(s)
 	s.client_scid_len = copy(s.client_scid[:], "clientid")
 	copy(s.scid[:], "server-id-16byte!")
 	assert(
@@ -173,9 +174,6 @@ h3_parameter_errors_emit_protected_transport_close_before_teardown :: proc(t: ^t
 	testing.expect_value(t, s.bytes_out, 1200)
 }
 
-// The frames of the first packet of datagram, at level, opened with h's keys
-// (the server's Initial keys for an Initial packet); the length of that packet.
-@(private)
 crypto_close_open :: proc(t: ^testing.T, h: ^quic.Handshake, keys: ^quic.Initial_Keys, datagram: []u8, plain: []u8) -> (frames: []u8, used: int) {
 	view, consumed, de := quic.packet_decode_v1(datagram)
 	if !testing.expect_value(t, de, quic.Error.None) {
@@ -204,12 +202,6 @@ crypto_close_open :: proc(t: ^testing.T, h: ^quic.Handshake, keys: ^quic.Initial
 	return plain[:got], consumed
 }
 
-// A handshake TLS refused is closed with CRYPTO_ERROR, 0x0100 plus the alert
-// (RFC 9001 section 4.8). Until a Handshake packet of the client arrived, the
-// server sends it in an Initial and a Handshake packet of one datagram, padded
-// to 1200 bytes, since it cannot know which keys the client has (RFC 9000
-// section 10.2.3); afterwards in a Handshake packet alone. The client sends it
-// at the level it has keys for.
 @(test)
 h3_tls_failure_closes_with_crypto_error_at_each_level_the_peer_reads :: proc(t: ^testing.T) {
 	receiver, re := net.make_unbound_udp_socket(.IP4)
@@ -229,6 +221,7 @@ h3_tls_failure_closes_with_crypto_error_at_each_level_the_peer_reads :: proc(t: 
 	for seen in ([2]bool{false, true}) {
 		s := grammar_test_live()
 		defer free(s)
+		defer live_handshake_free(s)
 		defer quic.handshake_fail(&s.hs)
 		pe, qe := quic.handshake_install_initial(&s.hs, transmute([]u8)odcid)
 		assert(pe == .None && qe == .None)
@@ -259,7 +252,6 @@ h3_tls_failure_closes_with_crypto_error_at_each_level_the_peer_reads :: proc(t: 
 		testing.expect_value(t, string(frames), string(want[:]))
 	}
 
-	// A client with Initial keys only closes in an Initial packet.
 	c := new(Client)
 	defer free(c)
 	c.scid_len = copy(c.scid[:], "clientid")
@@ -267,7 +259,7 @@ h3_tls_failure_closes_with_crypto_error_at_each_level_the_peer_reads :: proc(t: 
 	c.dcid_len = copy(c.dcid[:], "serverid")
 	c.have_dcid = true
 	assert(
-		quic.handshake_init(&c.hs, .Client, []string{"h3"}, c.crypto_buf[0][:], c.crypto_buf[1][:], c.crypto_buf[2][:]) ==
+		quic.handshake_init(&c.hs, .Client, []string{"h3"}, c.crypto_buf[0][:], c.crypto_buf[1][:], c.crypto_buf[2][:], client_crypto_coverage(c)) ==
 		.None,
 	)
 	defer quic.handshake_fail(&c.hs)
@@ -287,12 +279,7 @@ h3_tls_failure_closes_with_crypto_error_at_each_level_the_peer_reads :: proc(t: 
 	testing.expect(t, len(frames) >= len(expected) && string(frames[:len(expected)]) == string(expected[:]))
 }
 
-// A client Initial packet from h with plain as its frames (PADDING after
-// them), filling a 1200-byte datagram in dst.
-@(private)
 raw_client_initial :: proc(h: ^quic.Handshake, odcid: string, plain: []u8, pn: u64, dst: []u8) {
-	// The header: type, version, both connection IDs, an empty token, a
-	// 2-byte Length and a 4-byte packet number.
 	header_size := 7 + len(odcid) + 8 + 1 + 2 + 4
 	header_len, _, ee := quic.long_header_encode_v1(
 		dst,
@@ -315,9 +302,6 @@ raw_client_initial :: proc(h: ^quic.Handshake, odcid: string, plain: []u8, pn: u
 	assert(quic.handshake_header_protection_apply(h, dst[:1200], .Initial) == .None)
 }
 
-// A ClientHello without quic_transport_parameters is refused with
-// missing_extension, CRYPTO_ERROR 0x016d (RFC 9001 section 8.2), in an Initial
-// packet the client can read; the listener keeps no state for it.
 @(test)
 h3_client_hello_without_transport_parameters_is_refused :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -378,13 +362,6 @@ h3_client_hello_without_transport_parameters_is_refused :: proc(t: ^testing.T) {
 	}
 }
 
-// Bytes the listener sends to socket while it steps for wait.
-@(private)
-// Steps the listener and counts the bytes it sends to socket: until more
-// than at_least arrived (or deadline passes, a hang guard), then for after
-// more, the window in which anything past a limit would show. How soon the
-// bytes come is not the point: a loaded host signs the RSA 4096 flight
-// seconds late (2.8 s measured at load 300).
 amplification_drain :: proc(
 	server: ^Server,
 	socket: net.UDP_Socket,
@@ -411,17 +388,9 @@ amplification_drain :: proc(
 	return total
 }
 
-// RFC 9000 section 8: before it validates the client's address a server sends
-// at most three times the bytes it received. A spoofed client that sends one
-// 1200-byte Initial and nothing more gets at most 3600 bytes, however large
-// the certificate flight and however many probe timeouts pass; one more
-// 1200-byte datagram from the address raises the limit to 7200.
 @(test)
 h3_server_unvalidated_flight_stays_within_three_times :: proc(t: ^testing.T) {
-	// A hang guard for both drains, not a latency bound.
 	deadline := time.tick_add(time.tick_now(), 60 * time.Second)
-	// The RSA 4096 leaf with three more certificates behind it: the flight
-	// is several datagrams more than three.
 	chain := strings.concatenate(
 		{
 			string(#load("../../../tests/testdata/credentials/rsa4096-valid.pem")),
@@ -478,11 +447,9 @@ h3_server_unvalidated_flight_stays_within_three_times :: proc(t: ^testing.T) {
 	sent, sende := net.send_udp(socket, packet[:], {net.IP4_Loopback, port})
 	assert(sende == nil && sent == 1200)
 
-	// The flight, then past two probe timeouts of it.
 	first := amplification_drain(server, socket, 2 * 1200, deadline, 2500 * time.Millisecond)
 	testing.expectf(t, first > 2 * 1200 && first <= 3 * 1200, "%d bytes for one datagram", first)
 
-	// A PING from the same address: three times 2400 bytes in all.
 	ping := [?]u8{0x01}
 	raw_client_initial(&h, odcid, ping[:], 1, packet[:])
 	sent, sende = net.send_udp(socket, packet[:], {net.IP4_Loopback, port})

@@ -6,8 +6,6 @@ import "core:net"
 import "core:testing"
 import "shared:async/quic"
 
-// Every limit is checked against its own floor and ceiling; zero is never
-// read as a default.
 @(test)
 limits_validate_checks_each_bound :: proc(t: ^testing.T) {
 	testing.expect_value(t, limits_validate(DEFAULT_LIMITS), nil)
@@ -24,7 +22,6 @@ limits_validate_checks_each_bound :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, limits_validate(widest), nil)
 
-	// No dynamic table and no blocked streams are valid local choices.
 	narrowest := DEFAULT_LIMITS
 	narrowest.max_table_capacity = 0
 	narrowest.max_blocked_streams = 0
@@ -86,8 +83,6 @@ error_constructors_set_kind_scope_and_code :: proc(t: ^testing.T) {
 	testing.expect_value(t, error_code(stream, stream_scope), Error_Code.H3_Message_Error)
 }
 
-// The HTTP/2 frame types and settings RFC 9114 sections 7.2.8 and 7.2.4.1
-// reserve; the HTTP/3 ones of the same number are not among them.
 @(test)
 reserved_frame_types_and_settings_are_the_http2_ones :: proc(t: ^testing.T) {
 	for type in ([]u64{0x02, 0x06, 0x08, 0x09}) {
@@ -107,7 +102,6 @@ reserved_frame_types_and_settings_are_the_http2_ones :: proc(t: ^testing.T) {
 	}
 }
 
-// Before adoption only a dead client has no budget; no client has none.
 @(test)
 client_stream_budget_before_adoption :: proc(t: ^testing.T) {
 	testing.expect(t, !client_stream_budget(nil))
@@ -133,9 +127,6 @@ pool_allocator_is_the_pool_s_once_set :: proc(t: ^testing.T) {
 	testing.expect(t, pool_allocator(p).data == rawptr(&arena))
 }
 
-// A pool is initialized once, with a bounded lane count, valid idle and
-// receive-buffer settings, and an allocator that can free; a refused call
-// leaves it untouched.
 @(test)
 pool_init_admits_only_valid_configurations :: proc(t: ^testing.T) {
 	testing.expect_value(t, pool_init(nil), Client_Error.Invalid_Request)
@@ -153,7 +144,6 @@ pool_init_admits_only_valid_configurations :: proc(t: ^testing.T) {
 		{{idle = {disable = true, timeout = 1}}, context.allocator},
 		{{receive_buffer_bytes = -2}, context.allocator},
 		{{}, {}},
-		// An arena cannot free a lane on its own.
 		{{}, mem.arena_allocator(&arena)},
 	}
 
@@ -182,13 +172,10 @@ pool_init_admits_only_valid_configurations :: proc(t: ^testing.T) {
 	testing.expect_value(t, pool_init(p, config), Client_Error.None)
 	testing.expect(t, p.have_allocator && p.config == config)
 	testing.expect(t, p.allocator.procedure == context.allocator.procedure)
-	// Once only.
 	testing.expect_value(t, pool_init(p), Client_Error.Invalid_Request)
 	testing.expect(t, p.config == config)
 }
 
-// A lane retires while it is draining, held by nobody, carries no tunnel and
-// has not closed yet.
 @(test)
 pool_has_retiring_lane_needs_a_free_draining_lane :: proc(t: ^testing.T) {
 	p := new(Pool)
@@ -211,15 +198,11 @@ pool_has_retiring_lane_needs_a_free_draining_lane :: proc(t: ^testing.T) {
 	testing.expect(t, !pool_has_retiring_lane(p))
 	c.tunnels[0] = nil
 
-	// A dead lane has retired already.
 	c.dead = true
 	testing.expect(t, !pool_has_retiring_lane(p))
 }
 
-@(private = "file")
 vn_test_datagram :: proc(buffer: []u8, version: u32, size: int) -> []u8 {
-	// A long header: form bit, then the version, the destination and the
-	// source connection IDs (RFC 8999 section 5.1), padded to size.
 	buffer[0] = 0xc0
 	buffer[1] = u8(version >> 24)
 	buffer[2] = u8(version >> 16)
@@ -233,28 +216,24 @@ vn_test_datagram :: proc(buffer: []u8, version: u32, size: int) -> []u8 {
 	return buffer[:size]
 }
 
-// Only an unknown version in a long-header datagram of at least 1200 bytes
-// earns a reply; the refusals come before the socket is touched.
 @(test)
 version_negotiation_reply_refuses_what_needs_no_answer :: proc(t: ^testing.T) {
 	buffer: [1500]u8
 	unused := net.UDP_Socket(-1)
 	peer := net.Endpoint{net.IP4_Loopback, 4433}
 
-	testing.expect(t, !version_negotiation_reply(unused, peer, vn_test_datagram(buffer[:], 1, 1200)))
-	testing.expect(t, !version_negotiation_reply(unused, peer, vn_test_datagram(buffer[:], 0, 1200)))
-	testing.expect(t, !version_negotiation_reply(unused, peer, vn_test_datagram(buffer[:], 0x1a2a3a4a, 1199)))
-	testing.expect(t, !version_negotiation_reply(unused, peer, buffer[:4]))
+	testing.expect(t, !version_negotiation_reply(unused, peer, nil, vn_test_datagram(buffer[:], 1, 1200)))
+	testing.expect(t, !version_negotiation_reply(unused, peer, nil, vn_test_datagram(buffer[:], 0, 1200)))
+	testing.expect(t, !version_negotiation_reply(unused, peer, nil, vn_test_datagram(buffer[:], 0x1a2a3a4a, 1199)))
+	testing.expect(t, !version_negotiation_reply(unused, peer, nil, buffer[:4]))
 
 	short := vn_test_datagram(buffer[:], 0x1a2a3a4a, 1200)
 	short[0] = 0x40
-	testing.expect(t, !version_negotiation_reply(unused, peer, short))
+	testing.expect(t, !version_negotiation_reply(unused, peer, nil, short))
 
-	// An admissible datagram whose reply the socket refuses is no reply.
-	testing.expect(t, !version_negotiation_reply(unused, peer, vn_test_datagram(buffer[:], 0x1a2a3a4a, 1200)))
+	testing.expect(t, !version_negotiation_reply(unused, peer, nil, vn_test_datagram(buffer[:], 0x1a2a3a4a, 1200)))
 }
 
-@(private = "file")
 vn_test_view :: proc(packet: []u8, destination, source: []u8, versions: []u32) -> quic.Packet_View {
 	n, e := quic.version_negotiation_encode(packet, destination, source, versions, 0)
 	assert(e == .None)
@@ -264,9 +243,6 @@ vn_test_view :: proc(packet: []u8, destination, source: []u8, versions: []u32) -
 	return view
 }
 
-// A Version Negotiation packet ends the attempt only while nothing fixed it,
-// when it echoes this attempt's connection IDs and when it leaves out v1
-// (RFC 9000 section 6.2); otherwise it is ignored.
 @(test)
 client_receive_version_negotiation_ignores_all_but_an_admissible_list :: proc(t: ^testing.T) {
 	c := new(Client)
@@ -318,8 +294,6 @@ client_receive_version_negotiation_ignores_all_but_an_admissible_list :: proc(t:
 	testing.expect_value(t, string(c.reason_buf[:c.reason_len]), "version negotiation")
 }
 
-// The Error of a call that returns its Error_Scope after it, for an assertion
-// about the Error alone.
 test_error :: proc(error: Error, _: Error_Scope) -> Error {
 	return error
 }

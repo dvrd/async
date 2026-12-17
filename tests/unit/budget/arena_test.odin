@@ -1,0 +1,433 @@
+package budget
+
+import rt "base:runtime"
+import "base:sanitizer"
+import "core:mem"
+import "core:testing"
+
+Arena_Fixture :: struct {
+	track: mem.Tracking_Allocator,
+	gauge: i64,
+	pool:  Block_Pool,
+}
+
+arena_fixture_init :: proc(f: ^Arena_Fixture, block_bytes := 4096) {
+	mem.tracking_allocator_init(&f.track, rt.heap_allocator(), rt.heap_allocator())
+	config := Block_Pool_Config {
+		block_bytes = block_bytes,
+		keep        = 16,
+		backing     = mem.tracking_allocator(&f.track),
+		gauge       = &f.gauge,
+	}
+	assert(block_pool_init(&f.pool, config) == .None)
+}
+
+arena_fixture_destroy :: proc(t: ^testing.T, f: ^Arena_Fixture) {
+	block_pool_destroy(&f.pool)
+	testing.expect_value(t, f.gauge, i64(0))
+	testing.expect_value(t, f.track.current_memory_allocated, i64(0))
+	mem.tracking_allocator_destroy(&f.track)
+}
+
+@(test)
+a_reset_arena_serves_the_next_request_without_the_allocator :: proc(t: ^testing.T) {
+	f: Arena_Fixture
+	arena_fixture_init(&f)
+	defer arena_fixture_destroy(t, &f)
+	arena: Arena
+	assert(arena_init(&arena, &f.pool) == .None)
+	alloc := arena_allocator(&arena)
+	headers, error := make([]u64, 20, alloc)
+	assert(error == nil)
+	headers[0] = 7
+	testing.expect_value(t, arena.stats.blocks, 1)
+	testing.expect_value(t, f.gauge, i64(4096))
+	arena_reset(&arena)
+	allocations := f.track.total_allocation_count
+	for _ in 0 ..< 100 {
+		record, re := new(Arena_Stats, alloc)
+		assert(re == nil)
+		testing.expect_value(t, record^, Arena_Stats{})
+		path, pe := make([]u8, 300, alloc)
+		assert(pe == nil)
+		testing.expect_value(t, len(path), 300)
+		arena_reset(&arena)
+	}
+	testing.expect_value(t, f.track.total_allocation_count, allocations)
+	testing.expect_value(t, arena.stats.blocks, 1)
+	arena_destroy(&arena)
+	testing.expect_value(t, block_pool_out(&f.pool), 0)
+}
+
+@(test)
+an_arena_spills_into_more_blocks_and_gives_them_back_at_reset :: proc(t: ^testing.T) {
+	f: Arena_Fixture
+	arena_fixture_init(&f, 1024)
+	defer arena_fixture_destroy(t, &f)
+	arena: Arena
+	assert(arena_init(&arena, &f.pool) == .None)
+	for _ in 0 ..< 10 {
+		bytes, error := arena_alloc(&arena, 500)
+		assert(error == nil)
+		testing.expect_value(t, len(bytes), 500)
+	}
+	testing.expect_value(t, arena.stats.blocks, 10 / 1)
+	large, le := arena_alloc(&arena, 5000)
+	assert(le == nil)
+	testing.expect_value(t, len(large), 5000)
+	testing.expect_value(t, arena.stats.large_blocks, 1)
+	testing.expect_value(t, f.gauge, i64(arena.stats.held_bytes))
+	arena_reset(&arena)
+	testing.expect_value(t, arena.stats.blocks, 1)
+	testing.expect_value(t, arena.stats.large_blocks, 0)
+	testing.expect_value(t, block_pool_out(&f.pool), 1)
+	testing.expect_value(t, f.gauge, i64(10 * 1024))
+	arena_destroy(&arena)
+}
+
+@(test)
+a_managed_arena_charges_its_scope_per_block_and_refuses_at_the_limit :: proc(t: ^testing.T) {
+	f: Arena_Fixture
+	arena_fixture_init(&f, 1024)
+	defer arena_fixture_destroy(t, &f)
+	root, re := create_root({bytes = 3 * 1024})
+	assert(re == .None)
+	defer release_scope(&root)
+	arena: Arena
+	assert(arena_init(&arena, &f.pool, root) == .None)
+	held := 0
+	for {
+		_, error := arena_alloc(&arena, 100)
+		if error != nil {
+			testing.expect_value(t, error, Error(Scope_Error.Limit_Exceeded))
+			break
+		}
+		held += 100
+		view := usage(root)
+		testing.expect_value(t, view.used.bytes, arena.stats.held_bytes)
+		testing.expect_value(t, view.used.bytes, u64(arena.stats.blocks * 1024))
+	}
+	testing.expect_value(t, arena.stats.blocks, 3)
+	testing.expect_value(t, usage(root).rejected, u64(1))
+	testing.expect_value(t, arena.stats.last_rejection, Scope_Error.Limit_Exceeded)
+	testing.expect_value(t, f.gauge, i64(0))
+	arena_reset(&arena)
+	testing.expect_value(t, usage(root).used.bytes, u64(1024))
+	testing.expect_value(t, f.gauge, i64(2 * 1024))
+	arena_destroy(&arena)
+	testing.expect_value(t, usage(root).used.bytes, u64(0))
+}
+
+@(test)
+an_arena_rewinds_to_a_mark :: proc(t: ^testing.T) {
+	f: Arena_Fixture
+	arena_fixture_init(&f, 1024)
+	defer arena_fixture_destroy(t, &f)
+	arena: Arena
+	assert(arena_init(&arena, &f.pool) == .None)
+	kept, _ := arena_alloc(&arena, 100)
+	kept[0] = 42
+	mark := arena_mark(&arena)
+	for _ in 0 ..< 5 do _, _ = arena_alloc(&arena, 800)
+	testing.expect_value(t, arena.stats.blocks, 5)
+	arena_rewind(&arena, mark)
+	testing.expect_value(t, arena.stats.blocks, 1)
+	again, _ := arena_alloc(&arena, 100)
+	testing.expect_value(t, uintptr(raw_data(again)), uintptr(raw_data(kept)) + 112)
+	testing.expect_value(t, kept[0], u8(42))
+	arena_destroy(&arena)
+}
+
+@(test)
+the_arena_allocator_grows_the_last_allocation_in_place :: proc(t: ^testing.T) {
+	f: Arena_Fixture
+	arena_fixture_init(&f)
+	defer arena_fixture_destroy(t, &f)
+	arena: Arena
+	assert(arena_init(&arena, &f.pool) == .None)
+	alloc := arena_allocator(&arena)
+	list := make([dynamic]int, 0, 4, alloc)
+	first := raw_data(list)
+	for i in 0 ..< 64 do append(&list, i)
+	testing.expect(t, raw_data(list) == first)
+	for i in 0 ..< 64 do testing.expect_value(t, list[i], i)
+	delete(list)
+	again, _ := make([]int, 4, alloc)
+	testing.expect(t, raw_data(again) == first)
+	features := mem.query_features(alloc)
+	testing.expect(t, .Free_All in features)
+	testing.expect(t, is_cached_allocator(alloc))
+	free_all(alloc)
+	testing.expect_value(t, arena.offset, ARENA_BLOCK_HEADER)
+	arena_destroy(&arena)
+}
+
+@(test)
+arena_alloc_checks_its_arguments :: proc(t: ^testing.T) {
+	f: Arena_Fixture
+	arena_fixture_init(&f)
+	defer arena_fixture_destroy(t, &f)
+	arena: Arena
+	assert(arena_init(&arena, &f.pool) == .None)
+	_, e1 := arena_alloc(&arena, -1)
+	testing.expect_value(t, e1, Error(Allocator_Error.Invalid_Argument))
+	_, e2 := arena_alloc(&arena, 8, 3)
+	testing.expect_value(t, e2, Error(Allocator_Error.Invalid_Argument))
+	_, e3 := arena_alloc(&arena, 8, 128)
+	testing.expect_value(t, e3, Error(Allocator_Error.Invalid_Argument))
+	_, e4 := arena_alloc(&arena, max(int))
+	testing.expect_value(t, e4, Error(Allocator_Error.Overflow))
+	empty, e5 := arena_alloc(&arena, 0)
+	testing.expect(t, e5 == nil && empty == nil)
+	testing.expect_value(t, arena.stats.blocks, 0)
+	arena_destroy(&arena)
+}
+
+@(test)
+arena_storage_is_never_admitted_where_it_could_outlive_the_arena :: proc(t: ^testing.T) {
+	f: Arena_Fixture
+	arena_fixture_init(&f)
+	defer arena_fixture_destroy(t, &f)
+	root, re := create_root({bytes = 1 << 20})
+	assert(re == .None)
+	defer release_scope(&root)
+	request, ce := create_child(root, {bytes = 1 << 20})
+	assert(ce == .None)
+	defer release_scope(&request)
+	arena: Arena
+	assert(arena_init(&arena, &f.pool, request) == .None)
+	alloc := arena_allocator(&arena)
+	charged, is_arena := arena_allocator_scope(alloc)
+	testing.expect(t, is_arena && same_scope(charged, request))
+	bytes, error := allocate_pinned(alloc, 100)
+	assert(error == nil)
+	testing.expect_value(t, len(bytes), 100)
+	_, _, covered, _ := admit_chunk(root, bytes, alloc, false, {})
+	testing.expect_value(t, covered, Admission_Error.Invalid)
+	_, _, own, _ := admit_chunk(request, bytes, alloc, false, {})
+	testing.expect_value(t, own, Admission_Error.Invalid)
+	_, _, unmanaged, _ := admit_chunk({}, bytes, alloc, false, {})
+	testing.expect_value(t, unmanaged, Admission_Error.Invalid)
+	_, _, released, _ := admit_chunk(root, bytes, {}, true, {allocator = alloc})
+	testing.expect_value(t, released, Admission_Error.Invalid)
+	tree: Scope_Tree
+	_, refused := scope_tree_adopt_operation(&tree, root, alloc)
+	testing.expect_value(t, refused, Error(Allocator_Error.Invalid_Config))
+	arena_destroy(&arena)
+	testing.expect_value(t, usage(root).used.bytes, u64(0))
+}
+
+@(test)
+the_sanitizer_sees_reset_arena_memory_as_freed :: proc(t: ^testing.T) {
+	when .Address not_in ODIN_SANITIZER_FLAGS {
+		return
+	}
+
+	f: Arena_Fixture
+	arena_fixture_init(&f)
+	defer arena_fixture_destroy(t, &f)
+	arena: Arena
+	assert(arena_init(&arena, &f.pool) == .None)
+	kept, _ := arena_alloc(&arena, 64)
+	mark := arena_mark(&arena)
+	later, _ := arena_alloc(&arena, 64)
+	testing.expect(t, !sanitizer.address_is_poisoned(raw_data(later)))
+	arena_rewind(&arena, mark)
+	testing.expect(t, sanitizer.address_is_poisoned(raw_data(later)))
+	testing.expect(t, !sanitizer.address_is_poisoned(raw_data(kept)))
+	arena_reset(&arena)
+	testing.expect(t, sanitizer.address_is_poisoned(raw_data(kept)))
+	again, _ := arena_alloc(&arena, 64)
+	testing.expect(t, raw_data(again) == raw_data(kept))
+	testing.expect(t, !sanitizer.address_is_poisoned(raw_data(again)))
+	arena_clear(&arena)
+	testing.expect(t, sanitizer.address_is_poisoned(raw_data(again)))
+	testing.expect_value(t, f.pool.spares, 1)
+	arena_destroy(&arena)
+}
+
+@(test)
+a_cleared_arena_holds_no_block_and_keeps_its_scope :: proc(t: ^testing.T) {
+	f: Arena_Fixture
+	arena_fixture_init(&f, 1024)
+	defer arena_fixture_destroy(t, &f)
+	root, re := create_root({bytes = 1 << 20})
+	assert(re == .None)
+	defer release_scope(&root)
+	arena: Arena
+	assert(arena_init(&arena, &f.pool, root) == .None)
+	for _ in 0 ..< 3 {
+		_, error := arena_alloc(&arena, 500)
+		assert(error == nil)
+		testing.expect_value(t, usage(root).used.bytes, u64(1024))
+		arena_clear(&arena)
+		testing.expect_value(t, arena.stats.blocks, 0)
+		testing.expect_value(t, usage(root).used.bytes, u64(0))
+		testing.expect_value(t, block_pool_out(&f.pool), 0)
+		testing.expect_value(t, f.pool.spares, 1)
+	}
+	arena_destroy(&arena)
+}
+
+@(test)
+an_arena_refuses_a_block_past_its_cap :: proc(t: ^testing.T) {
+	f: Arena_Fixture
+	arena_fixture_init(&f)
+	arena: Arena
+	testing.expect_value(t, arena_init(&arena, &f.pool, {}, -1), Scope_Error.Invalid_Config)
+	assert(arena_init(&arena, &f.pool, {}, 2 * 4096) == .None)
+	_, first := arena_alloc(&arena, 3000)
+	_, second := arena_alloc(&arena, 3000)
+	testing.expect_value(t, first, nil)
+	testing.expect_value(t, second, nil)
+	before := thread_rejections().count
+	_, third := arena_alloc(&arena, 3000)
+	testing.expect_value(t, third, Error(Scope_Error.Limit_Exceeded))
+	testing.expect_value(t, arena.stats.rejected, u64(1))
+	testing.expect_value(t, thread_rejections().count, before + 1)
+	testing.expect_value(t, arena.stats.held_bytes, u64(2 * 4096))
+	arena_clear(&arena)
+	_, large := arena_alloc(&arena, 8000)
+	testing.expect_value(t, large, nil)
+	_, more := arena_alloc(&arena, 200)
+	testing.expect_value(t, more, Error(Scope_Error.Limit_Exceeded))
+	arena_destroy(&arena)
+	arena_fixture_destroy(t, &f)
+}
+
+@(test)
+an_arena_over_a_fixed_pool_takes_large_blocks_from_its_large_pool :: proc(t: ^testing.T) {
+	small_region := fixed_region(1, 4096)
+	defer mem.free_bytes(small_region, rt.heap_allocator())
+	large_region := fixed_region(1, 4 * 4096)
+	defer mem.free_bytes(large_region, rt.heap_allocator())
+	small, large: Block_Pool
+	assert(block_pool_init_fixed(&small, small_region, 4096, 1, nil) == .None)
+	assert(block_pool_init_fixed(&large, large_region, 4 * 4096, 1, nil) == .None)
+	small.large = &large
+	arena: Arena
+	assert(arena_init(&arena, &small) == .None)
+	_, first := arena_alloc(&arena, 100)
+	testing.expect_value(t, first, nil)
+	bytes, big := arena_alloc(&arena, 10_000)
+	testing.expect_value(t, big, nil)
+	testing.expect(t, raw_data(bytes) >= raw_data(large_region), "in the large slot")
+	testing.expect_value(t, arena.stats.large_blocks, 1)
+	testing.expect_value(t, arena.stats.held_bytes, u64(4096 + 3 * 4096))
+	before := thread_rejections().count
+	_, second_large := arena_alloc(&arena, 10_000)
+	testing.expect_value(t, second_large, Error(Allocator_Error.Exhausted))
+	_, another := arena_alloc(&arena, 3000)
+	testing.expect_value(t, another, Error(Allocator_Error.Exhausted))
+	testing.expect_value(t, thread_rejections().count, before + 2)
+	testing.expect_value(t, thread_rejections().last, Scope_Error.Limit_Exceeded)
+	arena_clear(&arena)
+	testing.expect_value(t, block_pool_out(&small), 0)
+	testing.expect_value(t, block_pool_out(&large), 0)
+	_, too_large := arena_alloc(&arena, 5 * 4096)
+	testing.expect_value(t, too_large, Error(Allocator_Error.Exhausted))
+	small.large = nil
+	_, no_large := arena_alloc(&arena, 5000)
+	testing.expect_value(t, no_large, Error(Allocator_Error.Exhausted))
+	arena_destroy(&arena)
+	block_pool_destroy(&small)
+	block_pool_destroy(&large)
+}
+
+@(test)
+an_arena_is_seeded_with_a_block_taken_beforehand :: proc(t: ^testing.T) {
+	region := fixed_region(2, 4096)
+	defer fixed_region_free(region)
+	pool: Block_Pool
+	assert(block_pool_init_fixed(&pool, region, 4096, 2, nil) == .None)
+	seed, _ := block_take(&pool)
+	arena: Arena
+	assert(arena_init(&arena, &pool) == .None)
+	testing.expect_value(t, arena_seed(&arena, seed), Scope_Error.None)
+	testing.expect(t, rawptr(arena.first) == rawptr(seed), "the first block")
+	bytes, error := arena_alloc(&arena, 100)
+	testing.expect_value(t, error, nil)
+	testing.expect(t, raw_data(bytes) > seed && raw_data(bytes) < seed[4096:], "in the seed")
+	testing.expect_value(t, block_pool_out(&pool), 1)
+	arena_clear(&arena)
+	testing.expect_value(t, block_pool_out(&pool), 0)
+	arena_destroy(&arena)
+
+	capped: Arena
+	assert(arena_init(&capped, &pool, {}, 64) == .None)
+	other, _ := block_take(&pool)
+	testing.expect_value(t, arena_seed(&capped, other), Scope_Error.Limit_Exceeded)
+	testing.expect(t, capped.first == nil, "not adopted")
+	block_give(&pool, other)
+	arena_destroy(&capped)
+	block_pool_destroy(&pool)
+}
+
+@(test)
+arena_guarded_allocator_is_an_arena_allocator_behind_its_guard :: proc(t: ^testing.T) {
+	region, error := mem.alloc_bytes(4 * 4096, BLOCK_ALIGNMENT)
+	testing.expect_value(t, error, nil)
+	defer {
+		sanitizer.address_unpoison(region)
+		mem.free_bytes(region)
+	}
+	pool: Block_Pool
+	testing.expect_value(t, block_pool_init_fixed(&pool, region, 4096, 4, nil), Allocator_Error.None)
+	defer block_pool_destroy(&pool)
+	arena: Arena
+	testing.expect_value(t, arena_init(&arena, &pool, {}, 4 * 4096), Scope_Error.None)
+	@(static) allowed: bool
+	allowed = true
+	guard := Arena_Guard {
+		arena = &arena,
+		check = proc(guard: ^Arena_Guard) -> bool { return allowed },
+	}
+	allocator := arena_guarded_allocator(&guard)
+	testing.expect(t, is_arena_allocator(allocator), "an arena allocator")
+	bytes, made := mem.alloc_bytes(100, allocator = allocator)
+	testing.expect_value(t, made, nil)
+	testing.expect_value(t, len(bytes), 100)
+	_, _, admitted, _ := admit_chunk({}, bytes, allocator, false, {})
+	testing.expect_value(t, admitted, Admission_Error.Invalid)
+	testing.expect_value(t, mem.free_all(allocator), mem.Allocator_Error.Mode_Not_Implemented)
+	testing.expect(t, arena.first != nil, "free_all left the arena as it was")
+	features := mem.query_features(allocator)
+	testing.expect(t, .Free_All not_in features, "free_all advertised")
+	testing.expect(t, .Alloc in features && .Free in features, "the arena's own modes advertised")
+	allowed = false
+	_, refused := mem.alloc_bytes(100, allocator = allocator)
+	testing.expect_value(t, refused, mem.Allocator_Error.Out_Of_Memory)
+	testing.expect_value(t, mem.free_bytes(bytes, allocator), nil)
+	allowed = true
+	arena_destroy(&arena)
+	_, gone := mem.alloc_bytes(100, allocator = allocator)
+	testing.expect_value(t, gone, mem.Allocator_Error.Out_Of_Memory)
+}
+
+@(test)
+arena_wipe_zeroes_every_byte_handed_out :: proc(t: ^testing.T) {
+	f: Arena_Fixture
+	arena_fixture_init(&f, 256)
+	defer arena_fixture_destroy(t, &f)
+	arena: Arena
+	testing.expect_value(t, arena_init(&arena, &f.pool), Scope_Error.None)
+	defer arena_destroy(&arena)
+	first, first_error := arena_alloc(&arena, 100, 1, false)
+	testing.expect_value(t, first_error, nil)
+	second, second_error := arena_alloc(&arena, 150, 1, false)
+	testing.expect_value(t, second_error, nil)
+	testing.expect_value(t, arena.stats.blocks, 2)
+	for &b in first do b = 0xa5
+	for &b in second do b = 0x5a
+	current, offset := arena.current, arena.offset
+	arena_wipe(&arena)
+	testing.expect(t, arena.current == current, "the arena keeps its place")
+	testing.expect_value(t, arena.offset, offset)
+	testing.expect_value(t, arena.stats.blocks, 2)
+	for b in first do testing.expect_value(t, b, u8(0))
+	for b in second do testing.expect_value(t, b, u8(0))
+	empty: Arena
+	testing.expect_value(t, arena_init(&empty, &f.pool), Scope_Error.None)
+	arena_wipe(&empty)
+	testing.expect(t, empty.first == nil, "an empty arena stays empty")
+}

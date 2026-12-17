@@ -54,7 +54,9 @@ h3_server_tickets_reach_owned_quic_session_cache :: proc(t: ^testing.T) {
 	defer tls.cert_pool_destroy(&roots)
 	pool: Pool
 	defer pool_close(&pool)
-	result := pool_exchange_request(
+	result: Client_Result
+	pool_exchange_request(
+		&result,
 		&pool,
 		{net.IP4_Loopback, port},
 		"synthetic.invalid",
@@ -72,8 +74,6 @@ h3_server_tickets_reach_owned_quic_session_cache :: proc(t: ^testing.T) {
 		return
 	}
 
-	// The live client now consumes authenticated NST bytes into its owned cache.
-	// Core's separate protected-packet tests cover raw peek/consume/loss replay.
 	session := tls.session_cache_lookup(&pool.sessions, "synthetic.invalid", time.now())
 
 	if testing.expect(t, session != nil) {

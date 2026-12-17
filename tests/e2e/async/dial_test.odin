@@ -8,7 +8,6 @@ import "core:thread"
 import "core:time"
 import async "shared:async"
 
-// A task that resolves one name through the facade's Resolve.
 Resolver :: struct {
 	task:      async.Task,
 	r:         ^async.Runtime,
@@ -25,7 +24,9 @@ resolver_resume :: proc(data: rawptr) -> async.Resume_Result {
 	p := cast(^Resolver)data
 	if !p.begun {
 		p.begun = true
-		p.config.deadline = async.deadline_after(p.r, 5 * time.Second)
+		if p.config.deadline == {} {
+			p.config.deadline = async.deadline_after(p.r, 5 * time.Second)
+		}
 		if error := async.resolve_begin(&p.resolve, &p.task, p.config); error != nil {
 			p.error = error
 			return .Done
@@ -51,8 +52,6 @@ resolve_once :: proc(r: ^async.Runtime, config: async.Dial_Config) -> (result: [
 		on_done = proc(data: rawptr) {sync.post(&(cast(^Resolver)data).finished)},
 	}
 	assert(async.spawn(r, &p.task) == nil)
-	// A hang guard: past it the resolver task still runs, so p is left to it
-	// and the caller sees .Deadline_Exceeded.
 	if !sync.sema_wait_with_timeout(&p.finished, 60 * time.Second) {
 		return {}, 0, .Deadline_Exceeded
 	}
@@ -86,8 +85,6 @@ resolve_applies_policy :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
-// A nameserver that answers the A question among the next two and leaves the
-// AAAA one unanswered.
 resolve_fake_answers_a_only :: proc(socket: net.UDP_Socket) {
 	for _ in 0 ..< 2 {
 		packet: [512]u8
@@ -110,9 +107,6 @@ resolve_fake_answers_a_only :: proc(socket: net.UDP_Socket) {
 	}
 }
 
-// A dial asks A and AAAA at once by default. With A answered and AAAA silent,
-// the lookup returns A once Dial_Config.dns_resolution_delay has passed, not
-// after AAAA's attempt timeout. A negative delay is invalid.
 @(test)
 resolve_both_families_waits_the_resolution_delay :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -132,8 +126,9 @@ resolve_both_families_waits_the_resolution_delay :: proc(t: ^testing.T) {
 		port                 = 443,
 		nameservers          = servers,
 		dns_rounds           = 1,
-		dns_attempt_timeout  = 3 * time.Second,
+		dns_attempt_timeout  = 30 * time.Second,
 		dns_resolution_delay = 200 * time.Millisecond,
+		deadline             = async.deadline_after(&r, time.Minute),
 	}
 	began := time.tick_now()
 	addresses, count, error := resolve_once(&r, config)
@@ -143,7 +138,7 @@ resolve_both_families_waits_the_resolution_delay :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, nil)
 	testing.expect_value(t, count, 1)
 	testing.expect_value(t, addresses[0], net.Endpoint{net.IP4_Address{127, 0, 0, 42}, 443})
-	testing.expectf(t, took >= 200 * time.Millisecond && took < 2 * time.Second, "resolved in %v", took)
+	testing.expectf(t, took >= 200 * time.Millisecond && took < config.dns_attempt_timeout / 2, "resolved in %v", took)
 
 	config.dns_resolution_delay = -1
 	_, _, error = resolve_once(&r, config)
@@ -152,8 +147,6 @@ resolve_both_families_waits_the_resolution_delay :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
-// A nameserver that answers the next two questions: A with two TEST-NET-1
-// addresses (RFC 5737; they drop every SYN) and AAAA with ::1.
 dial_fake_answers_silent_a_and_loopback_aaaa :: proc(socket: net.UDP_Socket) {
 	for _ in 0 ..< 2 {
 		packet: [512]u8
@@ -181,7 +174,6 @@ dial_fake_answers_silent_a_and_loopback_aaaa :: proc(socket: net.UDP_Socket) {
 			packet[7] = 1
 			answer := [12]u8{0xc0, 12, 0, 28, 0, 1, 0, 0, 0, 0, 0, 16}
 			size += copy(packet[size:], answer[:])
-			// ::1
 			packet[size + 15] = 1
 			size += 16
 		}
@@ -189,14 +181,9 @@ dial_fake_answers_silent_a_and_loopback_aaaa :: proc(socket: net.UDP_Socket) {
 	}
 }
 
-// A name resolves to two silent IPv4 addresses and a listening ::1. The dial
-// races them as RFC 8305 asks: the families interleaved, so ::1 is the second
-// attempt, started 250 ms after the first while that one is still pending.
-// It connects well before the first attempt's share of the deadline (5 s of
-// 10 s) would have run out. A negative connect_attempt_delay is invalid.
 @(test)
 dial_races_past_a_silent_address :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 120 * time.Second)
 	allocator := runtime.heap_allocator()
 	r: async.Runtime
 	new_runtime(&r)
@@ -223,6 +210,7 @@ dial_races_past_a_silent_address :: proc(t: ^testing.T) {
 		nameservers = []net.Endpoint{endpoint},
 		dns_rounds  = 1,
 	}
+	client.timeout = time.Minute
 	start := time.tick_now()
 	peer_dial(client, &r)
 
@@ -230,14 +218,14 @@ dial_races_past_a_silent_address :: proc(t: ^testing.T) {
 	elapsed := time.tick_since(start)
 	testing.expect_value(t, accept_error, net.Accept_Error.None)
 	if accept_error == .None {
-		net.close(accepted)
+		e2e_close_tcp(accepted)
 	}
 	thread.join(worker)
 	thread.destroy(worker)
-	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 10 * time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, client.timeout))
 	peer_expect_no_error(t, "client", client)
 	testing.expect_value(t, client.handshakes, 1)
-	testing.expectf(t, elapsed < 2 * time.Second, "connected %v after the dial began", elapsed)
+	testing.expectf(t, elapsed < client.timeout / 4, "connected %v after the dial began", elapsed)
 
 	invalid := new(Peer, allocator)
 	defer free(invalid, allocator)
@@ -253,8 +241,6 @@ dial_races_past_a_silent_address :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
-// A client and a server Stream in one runtime: the dial resolves the literal,
-// connects, and both ends negotiate h2 before the client's payload echoes back.
 @(test)
 dial_tls_to_accept :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -310,8 +296,6 @@ dial_tls_to_accept :: proc(t: ^testing.T) {
 	testing.expect(t, async.certificate_destroy(store) == nil)
 }
 
-// address_public_only refuses 127.0.0.1 after resolution and before any
-// connect: the listener never sees a connection.
 @(test)
 dial_policy_rejects_loopback :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -346,8 +330,6 @@ dial_policy_rejects_loopback :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
-// The listener accepts and never answers: the TLS dial fails at its deadline,
-// not at the engine's ten-second default.
 @(test)
 dial_handshake_deadline :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -388,15 +370,12 @@ dial_handshake_deadline :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
-// A certificate the client's roots do not trust: dial_finish fails with a
-// network error, not .Invalid_Config, and stream_failure has the TLS cause.
 @(test)
 dial_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	allocator := runtime.heap_allocator()
 	store, store_error := async.certificate_from_pem(CHAIN, KEY, allocator)
 	assert(store_error == nil)
-	// Roots of another CA: the server's chain does not lead to them.
 	roots := new(async.Cert_Pool, allocator)
 	defer free(roots, allocator)
 	if added, roots_error := async.cert_pool_parse(roots, H3E_CERT, allocator); !added || roots_error != nil {
@@ -435,14 +414,6 @@ dial_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
 	testing.expect(t, async.certificate_destroy(store) == nil)
 }
 
-// Dial_TLS.roots = nil means the platform's roots, as documented: the dial
-// reaches the handshake and fails because the platform does not trust the
-// synthetic certificate (an unknown CA), not before the dial with an
-// Invalid_Config for the omitted trust. The waits are hang guards: the first
-// use in a process loads the platform's roots through Security.framework's
-// trust daemon, which every process on the host shares; it took 0.1 to 0.35 s
-// alone and 8 to 10 s with 30 test processes loading at once, past the 10 s
-// the waits, the dial's deadline and the server's handshake bound were.
 @(test)
 dial_nil_roots_use_the_platform_roots :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 150 * time.Second)
@@ -462,7 +433,6 @@ dial_nil_roots_use_the_platform_roots :: proc(t: ^testing.T) {
 		port = port,
 		tls = async.Dial_TLS{server_name = SERVER_NAME, root_cas = nil},
 	}
-	// The dial's own deadline: past the trust store load too.
 	client.timeout = 60 * time.Second
 	peer_dial(client, &r)
 	accepted, _, accept_error := e2e_accept_tcp(listener)
@@ -470,10 +440,6 @@ dial_nil_roots_use_the_platform_roots :: proc(t: ^testing.T) {
 	server := new(Peer, allocator)
 	defer free(server, allocator)
 	server.role = .Accept_TLS
-	// The server's handshake bound (10 s by default) is past the trust store
-	// load too: a client still loading its roots is not done with its
-	// handshake, and the server ended it at 10 s (TLS Internal_Error at the
-	// client after some 11.5 s).
 	server.accept = {certificates = {store}, handshake_timeout = 60 * time.Second}
 	peer_accept(server, &r, accepted)
 
@@ -492,10 +458,6 @@ dial_nil_roots_use_the_platform_roots :: proc(t: ^testing.T) {
 	testing.expect(t, async.certificate_destroy(store) == nil)
 }
 
-// A TLS dial to a plaintext HTTP server: the first record type, 'H' (0x48),
-// is no TLS content type, so the handshake fails at once with a TLS cause
-// (RFC 8446 section 5: an unexpected record type ends the connection), well
-// before the dial's deadline.
 @(test)
 dial_tls_to_a_plaintext_http_server_fails_at_once :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)

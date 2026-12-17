@@ -5,8 +5,6 @@ import "core:mem"
 import "core:testing"
 import "core:thread"
 
-// Another thread's refusal on a shared Binding between the count and the
-// failure does not turn this thread's out-of-memory into a refusal.
 @(test)
 allocation_failure_ignores_another_threads_refusal :: proc(t: ^testing.T) {
 	scope, created := budget.create_root({bytes = 64})

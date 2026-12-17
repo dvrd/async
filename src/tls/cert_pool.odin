@@ -14,13 +14,10 @@ import "core:sync"
 MAX_ROOT_CERTIFICATES :: 512
 MAX_ROOT_BUNDLE_SIZE :: 4 << 20
 
-// Keep the pool at a stable address while TLS Config.root_cas refers to it.
-// Certificates borrow DER owned by the PEM blocks. Destroy after all clients.
 Cert_Pool :: struct {
 	certificates: [MAX_ROOT_CERTIFICATES]x509.Certificate,
 	roots:        [MAX_ROOT_CERTIFICATES]^x509.Certificate,
 	blocks:       [MAX_ROOT_CERTIFICATES]^pem.Block,
-	// DER copies for roots that did not arrive as PEM. Nil for PEM entries.
 	owned:        [MAX_ROOT_CERTIFICATES][]u8,
 	count:        int,
 	allocator:    mem.Allocator,
@@ -43,8 +40,6 @@ cert_pool_destroy :: proc(pool: ^Cert_Pool) {
 	pool^ = {}
 }
 
-// Copies one DER certificate into the pool. Unparseable inputs are refused
-// without disturbing certificates already admitted.
 cert_pool_add_der :: proc(
 	pool: ^Cert_Pool,
 	der: []u8,
@@ -89,10 +84,6 @@ cert_pool_add_der :: proc(
 	return {}
 }
 
-// Adds a bundle's certificates after those the pool holds, as Go's
-// AppendCertsFromPEM: a pool takes any number of bundles, all with the
-// allocator of its first. A bundle that fails adds none of its certificates
-// and leaves the earlier ones in place.
 engine_cert_pool_parse :: proc(
 	pool: ^Cert_Pool,
 	data: []u8,
@@ -106,7 +97,6 @@ engine_cert_pool_parse :: proc(
 	}
 
 	if pool.allocator.procedure != nil && pool.allocator != allocator {
-		// The pool frees every certificate with one allocator.
 		return false, .Invalid_State
 	}
 
@@ -167,17 +157,16 @@ engine_cert_pool_parse :: proc(
 		pool.count += 1
 	}
 
-	// A bundle without a certificate adds none: Go's AppendCertsFromPEM
-	// returns false, and so does this, without an error.
 	if pool.count == start do return false, nil
 
 	success = true
 	return true, nil
 }
 
-// The file's bundle, added with the pool's allocator, or context.allocator
-// for a pool that holds none yet.
-engine_cert_pool_load_file :: proc(pool: ^Cert_Pool, path: string) -> (added: bool, failure: Error) {
+engine_cert_pool_load_file :: proc(
+	pool: ^Cert_Pool,
+	path: string,
+) -> (added: bool, failure: Error) {
 	if pool == nil {
 		return false, .Invalid_State
 	}
@@ -192,7 +181,6 @@ engine_cert_pool_load_file :: proc(pool: ^Cert_Pool, path: string) -> (added: bo
 	return engine_cert_pool_parse(pool, data, allocator)
 }
 
-// Reads one bundle of at most MAX_ROOT_BUNDLE_SIZE bytes with context.allocator.
 root_bundle_read :: proc(path: string) -> (data: []u8, failure: Error) {
 	file, open_err := os.open(path)
 
@@ -228,21 +216,11 @@ root_bundle_read :: proc(path: string) -> (data: []u8, failure: Error) {
 	return buffer[:used], {}
 }
 
-// The DER bytes of the pool's certificate i.
 cert_pool_der :: proc(pool: ^Cert_Pool, i: int) -> []u8 {
 	if pool.blocks[i] != nil do return pem.block_bytes(pool.blocks[i])
 	return pool.owned[i]
 }
 
-// Appends the certificates of a PEM bundle of the system store. Unlike
-// engine_cert_pool_parse, which refuses an application's bundle whole, a
-// block that is not valid PEM, a certificate this parser cannot read, or a
-// certificate past MAX_ROOT_CERTIFICATES is skipped and counted, and the
-// others are kept: a distribution bundle with one odd entry must not leave
-// the process without roots. A certificate already in the pool (the same
-// DER) is dropped without being counted, so two files that hold the same
-// certificates do not fill the pool twice. Only an allocation failure is an
-// error; the certificates admitted before it stay in the pool.
 cert_pool_append_tolerant :: proc(
 	pool: ^Cert_Pool,
 	data: []u8,
@@ -268,8 +246,6 @@ cert_pool_append_tolerant :: proc(
 				return added, skipped, allocation
 			}
 
-			// pem.decode gives no position on failure. Step past the BEGIN
-			// line of the bad block and resume at the next one.
 			at := bytes.index(rest, begin)
 
 			if at < 0 do break
@@ -326,19 +302,11 @@ cert_pool_append_tolerant :: proc(
 	return added, skipped, {}
 }
 
-// Uses the platform trust store, without shell commands or a bundled frozen
-// CA list. An explicit application path can use load_file and is not merged
-// with this store. Darwin reads Security.framework anchors; other systems
-// read the conventional PEM bundle, or the SSL_CERT_FILE and SSL_CERT_DIR
-// the environment names (cert_pool_load_system_files).
-// Verification is never disabled.
 engine_cert_pool_load_system :: proc(pool: ^Cert_Pool) -> (added: bool, failure: Error) {
 	failure, _ = cert_pool_load_system_counted(pool)
 	return failure == nil && pool != nil && pool.count > 0, failure
 }
 
-// engine_cert_pool_load_system, also returning how many certificates of the
-// store were skipped as unreadable.
 cert_pool_load_system_counted :: proc(pool: ^Cert_Pool) -> (failure: Error, skipped: int) {
 	if pool == nil || pool.count != 0 || pool.allocator.procedure != nil {
 		return .Invalid_State, 0
@@ -361,9 +329,6 @@ cert_pool_load_system_counted :: proc(pool: ^Cert_Pool) -> (failure: Error, skip
 			return {}, 0
 		}
 
-		// As in Go's crypto/x509, SSL_CERT_FILE and SSL_CERT_DIR apply on
-		// Unix only: on Darwin the keychain is the store and the bundle
-		// paths only its fallback.
 		return cert_pool_load_system_files(pool)
 	} else {
 		cert_file, _ := os.lookup_env_alloc("SSL_CERT_FILE", context.allocator)
@@ -374,18 +339,6 @@ cert_pool_load_system_counted :: proc(pool: ^Cert_Pool) -> (failure: Error, skip
 	}
 }
 
-// Loads the system store from files, as Go's crypto/x509 does on Unix:
-// - cert_file (SSL_CERT_FILE) non-empty: that file replaces the bundle
-//   paths. Empty: the first bundle path that holds a certificate.
-// - cert_dir (SSL_CERT_DIR) non-empty: each directory it names, separated
-//   by ':', adds its `*.pem`, `*.crt` and hash-named (`5ad8a5d6.0`) files in
-//   name order, after the bundle. Empty: no directory is read. Go also reads
-//   /etc/ssl/certs then, which on the common distributions repeats the
-//   bundle.
-// The caller passes the environment's values; tests pass their own. An
-// entry that cannot be read is passed over, and a certificate that cannot be
-// parsed is skipped and counted (cert_pool_append_tolerant). The result is
-// an error only when no certificate was admitted.
 cert_pool_load_system_files :: proc(
 	pool: ^Cert_Pool,
 	cert_file := "",
@@ -453,34 +406,21 @@ cert_pool_load_system_files :: proc(
 		}
 	}
 
-	// A store that was read but held no certificate is no error: the pool
-	// stays empty, and the caller sees that it added none.
 	if pool.count > 0 || read_any do return {}, skipped
 	return last, skipped
 }
 
-// The platform roots that every client connection without its own roots
-// shares. Loaded on first use with the heap allocator and kept for the life
-// of the process: never written after the load and never freed, so each
-// connection only borrows it. A failed load is not kept; the next connection
-// tries again. A change to the store on disk is seen after a restart, as
-// with Go's SystemCertPool.
 System_Roots_Cache :: struct {
 	ready:    bool,
 	lock:     sync.Mutex,
 	pool:     Cert_Pool,
-	// Certificates of the store left out as unreadable.
 	skipped:  int,
-	// Loads attempted and loads that succeeded, for tests.
 	attempts: int,
 	loads:    int,
 }
 
 system_roots_cache: System_Roots_Cache
 
-// The cached pool, loaded with load on first use; nil when that load fails.
-// Once loaded this is one acquire load, with no lock on the connection path.
-// The lock serializes first uses, so concurrent first use loads once.
 system_roots_cache_get :: proc(
 	cache: ^System_Roots_Cache,
 	load: proc(pool: ^Cert_Pool) -> (Error, int) = cert_pool_load_system_counted,
@@ -505,8 +445,6 @@ system_roots_cache_get :: proc(
 	return &cache.pool
 }
 
-// Whether a file of an SSL_CERT_DIR directory is read: `*.pem`, `*.crt`, or
-// a subject hash link as c_rehash makes them (eight hex digits, '.', digits).
 root_file_name_admitted :: proc(name: string) -> bool {
 	if strings.has_suffix(name, ".pem") || strings.has_suffix(name, ".crt") do return true
 	if len(name) < 10 || name[8] != '.' do return false
@@ -525,8 +463,6 @@ root_file_name_admitted :: proc(name: string) -> bool {
 	return true
 }
 
-// Reads path and appends its certificates. A file that cannot be read sets
-// last; an oversized one also counts as skipped.
 cert_pool_append_file :: proc(
 	pool: ^Cert_Pool,
 	path: string,
@@ -550,37 +486,22 @@ cert_pool_append_file :: proc(
 	return cert_pool_append_tolerant(pool, data)
 }
 
-/*
-Trust roots behind the package's `Error`.
-*/
-
-// cert_pool_parse adds the certificates of a PEM bundle to the pool and says
-// whether it added any, as Go's AppendCertsFromPEM does: a bundle without a
-// certificate is false and no error. A pool takes any number of bundles; each
-// after the first uses the same allocator, else Invalid_State. The error is a
-// malformed bundle (pem.Error, x509.Error), a bound (Limit_Exceeded) or the
-// pool's state, and a bundle that fails adds none of its certificates.
 @(require_results)
-cert_pool_parse :: proc(pool: ^Cert_Pool, data: []u8, allocator := context.allocator) -> (added: bool, failure: Error) {
+cert_pool_parse :: proc(
+	pool: ^Cert_Pool,
+	data: []u8,
+	allocator := context.allocator,
+) -> (added: bool, failure: Error) {
 	added, failure = engine_cert_pool_parse(pool, data, allocator)
 	return added, root_error(failure)
 }
 
-// cert_pool_load_file adds the certificates of a PEM file to the pool and
-// says whether it added any, as cert_pool_parse; a file that cannot be read
-// is its os.Error.
 @(require_results)
 cert_pool_load_file :: proc(pool: ^Cert_Pool, path: string) -> (added: bool, failure: Error) {
 	added, failure = engine_cert_pool_load_file(pool, path)
 	return added, root_error(failure)
 }
 
-// cert_pool_load_system adds the trust roots of the operating system to the
-// pool: Security.framework on Darwin; elsewhere the distribution's bundle,
-// which SSL_CERT_FILE replaces and the directories of SSL_CERT_DIR
-// (colon-separated) add to, as in Go. A certificate of the store that cannot
-// be parsed is left out instead of failing the load. added says whether the
-// store gave any certificate; the error is a store that could not be read.
 @(require_results)
 cert_pool_load_system :: proc(pool: ^Cert_Pool) -> (added: bool, failure: Error) {
 	added, failure = engine_cert_pool_load_system(pool)
@@ -593,8 +514,6 @@ root_error :: proc(failure: Error) -> Error {
 		return failure
 	}
 
-	// The file's, the bundle's and a certificate's own causes stay
-	// themselves.
 	#partial switch _ in failure {
 	case os.Error, pem.Error, x509.Error:
 		return failure
@@ -609,6 +528,5 @@ root_error :: proc(failure: Error) -> Error {
 		return General_Error.Limit_Exceeded
 	}
 
-	// An unusable certificate of the system store.
 	return General_Error.Invalid_Trust_Roots
 }

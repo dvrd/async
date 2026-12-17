@@ -1,9 +1,5 @@
 package async
 
-// The session engine (src/websocket.odin) over a private in-memory tunnel:
-// what the peer sends is queued in inbound, what the session writes lands in
-// outbound, and each step is driven by hand.
-
 import "base:builtin"
 import "core:log"
 import "core:net"
@@ -15,30 +11,22 @@ import websocket "websocket"
 WS_Memory :: struct {
 	inbound:     [dynamic]u8,
 	in_at:       int,
-	// The peer ended its side after inbound.
 	inbound_end: bool,
-	// Bytes a read returns at most; zero returns everything queued.
 	read_limit:  int,
 	outbound:    [dynamic]u8,
 	out_at:      int,
-	// Bytes a write takes at most; zero takes everything.
 	write_limit: int,
-	// Bytes the tunnel takes in all before it reports .Pending; zero is
-	// unbounded.
 	write_budget: int,
-	// No write is taken.
 	blocked:     bool,
 	finished:    bool,
 	aborted:     bool,
 	armed:       Deadline,
 	armed_read:  bool,
-	// What the callbacks saw.
 	writable:    int,
 	messages:    [dynamic]WS_Message,
 	payloads:    [dynamic][]u8,
 	close:       WS_Close,
 	closes:      int,
-	// Echo every message back.
 	echo:        bool,
 }
 
@@ -126,7 +114,6 @@ ws_memory_free :: proc(m: ^WS_Memory) {
 	delete(m.messages)
 }
 
-// A session of role over m, bound to a runtime that only keeps time.
 ws_memory_session :: proc(t: ^testing.T, s: ^WS_Session, r: ^Runtime, m: ^WS_Memory, role: WS_Role, config: WS_Session_Config) {
 	config := config
 	if config.events == {} {
@@ -136,8 +123,6 @@ ws_memory_session :: proc(t: ^testing.T, s: ^WS_Session, r: ^Runtime, m: ^WS_Mem
 	testing.expect_value(t, ws_session_bind_ops(s, WS_MEMORY_OPS, m, r, .Custom, nil), nil)
 }
 
-// Queues one frame from the peer: masked when the peer is a client; version
-// is the peer's, for the Close codes it may send.
 ws_memory_send :: proc(m: ^WS_Memory, fin: bool, opcode: websocket.Opcode, payload: []u8, masked := true, version := websocket.VERSION_RFC) {
 	wire: [256]u8
 	n, error := websocket.frame_encode(wire[:], fin, opcode, payload, {1, 2, 3, 4}, masked, version)
@@ -145,7 +130,6 @@ ws_memory_send :: proc(m: ^WS_Memory, fin: bool, opcode: websocket.Opcode, paylo
 	append(&m.inbound, ..wire[:n])
 }
 
-// The next frame the session wrote, unmasked.
 ws_memory_next :: proc(m: ^WS_Memory, masked := false) -> (header: websocket.Frame_Header, payload: []u8, ok: bool) {
 	available := m.outbound[m.out_at:]
 	decoded, consumed, error := websocket.frame_header_decode(available[:], masked)
@@ -166,12 +150,50 @@ ws_test_runtime :: proc(t: ^testing.T, r: ^Runtime) {
 }
 
 @(test)
+ws_session_orphan_forgets_the_transport :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer testing.expect(t, destroy(&r) == nil)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	ws_memory_session(t, &s, &r, &m, .Server, {})
+	testing.expect_value(t, s._transport, WS_Transport.Custom)
+	ws_session_orphan(&s)
+	testing.expect_value(t, s._transport, WS_Transport.None)
+	testing.expect(t, ws_owner_task(&s) == nil, "a task owns the orphan")
+	testing.expect_value(t, s._phase, WS_Phase.Finished)
+	ws_session_destroy(&s)
+	testing.expect(t, !ws_session_valid(&s), "the orphan was destroyed")
+}
+
+@(test)
+ws_drain_raises_the_inputs_high_water_mark :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer testing.expect(t, destroy(&r) == nil)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	ws_memory_session(t, &s, &r, &m, .Server, {})
+	defer ws_session_destroy(&s)
+	for i in 0 ..< 300 {
+		append(&m.inbound, u8(i))
+	}
+	m.inbound_end = true
+	testing.expect_value(t, s._in_high, 0)
+	testing.expect(t, ws_drain(&s), "the drain read the peer's octets")
+	testing.expect_value(t, s._in_high, min(300, len(s._in)))
+}
+
+@(test)
 ws_config_defaults_and_bounds :: proc(t: ^testing.T) {
 	config, valid := ws_session_config_resolve({})
 	testing.expect(t, valid)
 	testing.expect_value(t, config.max_frame_bytes, WS_DEFAULT_FRAME_BYTES)
 	testing.expect_value(t, config.max_message_bytes, WS_DEFAULT_MESSAGE_BYTES)
 	testing.expect_value(t, config.max_output_bytes, WS_DEFAULT_MESSAGE_BYTES)
+	testing.expect_value(t, config.max_output_messages, WS_DEFAULT_OUTPUT_MESSAGES)
 	testing.expect_value(t, config.max_fragments, 1024)
 	testing.expect_value(t, config.idle_timeout, 60 * time.Second)
 	testing.expect_value(t, config.frame_timeout, 5 * time.Second)
@@ -185,6 +207,9 @@ ws_config_defaults_and_bounds :: proc(t: ^testing.T) {
 			{max_frame_bytes = WS_MAX_MESSAGE_BYTES + 1},
 			{max_message_bytes = -1},
 			{max_output_bytes = WS_MAX_MESSAGE_BYTES + 1},
+			{max_message_bytes = 4096, max_output_bytes = 1024},
+			{max_output_messages = -1},
+			{max_output_messages = WS_MAX_OUTPUT_MESSAGES + 1},
 			{max_message_bytes = 16, max_fragments = 65537},
 			{max_fragments = WS_DEFAULT_MESSAGE_BYTES + 1},
 			{max_message_bytes = 16 * 1024 * 1024, max_fragments = 16 * 1024 * 1024 + 1},
@@ -199,24 +224,19 @@ ws_config_defaults_and_bounds :: proc(t: ^testing.T) {
 	disabled, ok := ws_session_config_resolve({ping_interval = -1})
 	testing.expect(t, ok && disabled.ping_interval < 0)
 
-	// max_fragments reaches max(65536, max_message_bytes).
 	for fine in ([]WS_Session_Config {
 			{max_fragments = 65536},
 			{max_fragments = 65537},
 			{max_fragments = WS_DEFAULT_MESSAGE_BYTES},
 			{max_message_bytes = 16, max_fragments = 65536},
-			{max_message_bytes = 16 * 1024 * 1024, max_fragments = 70_000},
-			{max_message_bytes = 16 * 1024 * 1024, max_fragments = 16 * 1024 * 1024},
+			{max_message_bytes = 16 * 1024 * 1024, max_output_bytes = 16 * 1024 * 1024, max_fragments = 70_000},
+			{max_message_bytes = 16 * 1024 * 1024, max_output_bytes = 16 * 1024 * 1024, max_fragments = 16 * 1024 * 1024},
 		}) {
 		_, fine_ok := ws_session_config_resolve(fine)
 		testing.expectf(t, fine_ok, "%v is valid", fine)
 	}
 }
 
-// A 4 MiB message in 64-byte fragments, as Autobahn 9.3.1 sends it, then an
-// empty last one: 65,537 frames, past the old ceiling of 65536. With
-// max_fragments raised it arrives whole; with the default 1024 the session
-// closes with 1009 at the 1025th.
 @(test)
 ws_session_many_fragments :: proc(t: ^testing.T) {
 	r: Runtime
@@ -229,7 +249,7 @@ ws_session_many_fragments :: proc(t: ^testing.T) {
 		b = u8(i)
 	}
 	for raised in ([]bool{true, false}) {
-		config := WS_Session_Config{max_message_bytes = 16 * 1024 * 1024}
+		config := WS_Session_Config{max_message_bytes = 16 * 1024 * 1024, max_output_bytes = 16 * 1024 * 1024}
 		if raised {
 			config.max_fragments = 70_000
 		}
@@ -278,8 +298,6 @@ ws_session_many_fragments :: proc(t: ^testing.T) {
 	}
 }
 
-// A fragmented text message arrives whole; a long message is written in
-// frames of max_frame_bytes.
 @(test)
 ws_session_fragments_both_ways :: proc(t: ^testing.T) {
 	r: Runtime
@@ -321,12 +339,9 @@ ws_session_fragments_both_ways :: proc(t: ^testing.T) {
 	testing.expect_value(t, stats.frames_in, 3)
 	testing.expect_value(t, stats.frames_out, 3)
 
-	// A text message must be UTF-8, and one above the limit is refused.
 	testing.expect_value(t, ws_session_message_send(&s, .Text, []u8{0xff}), General_Error.Invalid_Config)
 }
 
-// A Ping is answered with its payload; ws_session_ping sends one, written at
-// once outside a step; a client masks.
 @(test)
 ws_session_answers_pings :: proc(t: ^testing.T) {
 	r: Runtime
@@ -350,9 +365,6 @@ ws_session_answers_pings :: proc(t: ^testing.T) {
 	testing.expect_value(t, ws_session_ping(&s, big[:]), General_Error.Invalid_Config)
 }
 
-// A Ping between the fragments of a message is answered at once and does not
-// break the message (RFC 6455 §5.4, §5.5); the same holds when the input
-// arrives one byte per read.
 @(test)
 ws_session_ping_between_fragments :: proc(t: ^testing.T) {
 	for read_limit in ([]int{0, 1}) {
@@ -367,7 +379,6 @@ ws_session_ping_between_fragments :: proc(t: ^testing.T) {
 		ws_memory_send(&m, false, .Text, transmute([]u8)string("Hel"))
 		ws_memory_send(&m, true, .Ping, transmute([]u8)string("x"))
 		ws_memory_send(&m, true, .Continuation, transmute([]u8)string("lo"))
-		// One byte per read can take more than one step's rounds.
 		for _ in 0 ..< len(m.inbound) + 1 {
 			testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 			if m.in_at == len(m.inbound) && len(m.messages) == 1 {
@@ -392,8 +403,6 @@ ws_session_ping_between_fragments :: proc(t: ^testing.T) {
 	}
 }
 
-// ws_session_close sends Close after queued messages; the peer's Close finishes the
-// handshake, the transport is finished and on_close reports a clean close.
 @(test)
 ws_session_close_handshake :: proc(t: ^testing.T) {
 	r: Runtime
@@ -420,7 +429,6 @@ ws_session_close_handshake :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, m.closes, 0)
 
-	// Data after the Close is dropped; the peer's Close ends the session.
 	ws_memory_send(&m, true, .Text, transmute([]u8)string("dropped"))
 	ws_memory_send(&m, true, .Close, []u8{0x03, 0xe8})
 	m.inbound_end = true
@@ -438,7 +446,6 @@ ws_session_close_handshake :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.closes, 1)
 }
 
-// The peer closes first: its code is echoed.
 @(test)
 ws_session_echoes_the_peers_close :: proc(t: ^testing.T) {
 	r: Runtime
@@ -463,11 +470,6 @@ ws_session_echoes_the_peers_close :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.close.peer_code, 1001)
 }
 
-// A Ping that arrives with the peer's Close, read in one pass, is answered
-// before the Close is echoed (RFC 6455 section 5.5.2: a Ping received before
-// the Close gets its Pong). The Close went first and the Pong was lost: a
-// pull-mode server that held a message read the client's Ping only once the
-// client's Close had arrived behind it.
 @(test)
 ws_session_answers_a_ping_that_arrived_with_the_close :: proc(t: ^testing.T) {
 	r: Runtime
@@ -508,7 +510,6 @@ ws_expect_close_code :: proc(t: ^testing.T, m: ^WS_Memory, code: u16, loc := #ca
 	}
 }
 
-// Text that is not UTF-8 closes with 1007.
 @(test)
 ws_session_invalid_utf8_closes_1007 :: proc(t: ^testing.T) {
 	r: Runtime
@@ -532,8 +533,6 @@ ws_session_invalid_utf8_closes_1007 :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.close.code, 1007)
 }
 
-// A first Text fragment that holds an ill-formed byte closes with 1007 at
-// once, before any continuation arrives (RFC 6455 §8.1, D16).
 @(test)
 ws_session_invalid_utf8_fragment_closes_1007 :: proc(t: ^testing.T) {
 	r: Runtime
@@ -557,8 +556,6 @@ ws_session_invalid_utf8_fragment_closes_1007 :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.close.code, 1007)
 }
 
-// A message above max_message_bytes, a frame above max_frame_bytes and too
-// many fragments each close with 1009.
 @(test)
 ws_session_oversize_closes_1009 :: proc(t: ^testing.T) {
 	r: Runtime
@@ -587,8 +584,6 @@ ws_session_oversize_closes_1009 :: proc(t: ^testing.T) {
 		_ = ws_session_resume(&s)
 		closed, done := ws_session_closed(&s)
 		testing.expectf(t, done && closed.reason == .Too_Big, "case %d: %v", i, closed)
-		// A limit reached is .Capacity (docs/errors.md, row 7), not a bare
-		// Too_Big with no Error.
 		testing.expectf(t, closed.error == .Capacity, "case %d: error %v", i, closed.error)
 		testing.expectf(t, len(m.messages) == 0, "case %d delivered nothing", i)
 		ws_session_destroy(&s)
@@ -596,8 +591,6 @@ ws_session_oversize_closes_1009 :: proc(t: ^testing.T) {
 	}
 }
 
-// A server reads masked frames only: an unmasked one closes with 1002, and
-// nothing after it is parsed.
 @(test)
 ws_session_protocol_error_closes_1002 :: proc(t: ^testing.T) {
 	r: Runtime
@@ -618,9 +611,6 @@ ws_session_protocol_error_closes_1002 :: proc(t: ^testing.T) {
 	testing.expect(t, !m.close.clean)
 }
 
-// A client fails the connection on a masked frame (RFC 6455 section 5.1: "A
-// client MUST close a connection if it detects a masked frame"): Close 1002,
-// masked as every frame a client writes.
 @(test)
 ws_session_client_refuses_a_masked_frame :: proc(t: ^testing.T) {
 	r: Runtime
@@ -644,18 +634,12 @@ ws_session_client_refuses_a_masked_frame :: proc(t: ^testing.T) {
 	testing.expect(t, !m.close.clean)
 }
 
-// A session a server accepted at version 8 or 7 (the hybi drafts) speaks
-// their close codes: a frame too big closes with 1004 in place of 1009, a
-// version 7 peer's invalid UTF-8 with 1002 in place of 1007, and a peer's
-// 1004 is a valid Close, echoed and reported as its code. WS_Close.code is
-// the code sent on the wire.
 @(test)
 ws_draft_session_speaks_the_drafts_close_codes :: proc(t: ^testing.T) {
 	r: Runtime
 	ws_test_runtime(t, &r)
 	defer destroy(&r)
 
-	// Too big, to a version 8 peer.
 	{
 		m: WS_Memory
 		defer ws_memory_free(&m)
@@ -669,7 +653,6 @@ ws_draft_session_speaks_the_drafts_close_codes :: proc(t: ^testing.T) {
 		testing.expect_value(t, s._close.reason, WS_Close_Reason.Too_Big)
 		testing.expect_value(t, s._sent_code, 1004)
 	}
-	// Invalid UTF-8, to a version 7 peer.
 	{
 		m: WS_Memory
 		defer ws_memory_free(&m)
@@ -682,7 +665,6 @@ ws_draft_session_speaks_the_drafts_close_codes :: proc(t: ^testing.T) {
 		ws_expect_close_code(t, &m, 1002)
 		testing.expect_value(t, s._close.reason, WS_Close_Reason.Invalid_Data)
 	}
-	// A version 8 peer's 1004 is a valid Close; a version 13 peer's is not.
 	for version in ([]int{websocket.VERSION_DRAFT_8, websocket.VERSION_RFC}) {
 		m: WS_Memory
 		defer ws_memory_free(&m)
@@ -690,7 +672,6 @@ ws_draft_session_speaks_the_drafts_close_codes :: proc(t: ^testing.T) {
 		ws_memory_session(t, &s, &r, &m, .Server, {})
 		defer ws_session_destroy(&s)
 		s._version = version
-		// The peer's Close 1004, as a draft peer frames it.
 		ws_memory_send(&m, true, .Close, []u8{0x03, 0xec}, true, websocket.VERSION_DRAFT_8)
 		m.inbound_end = true
 		for _ in 0 ..< 8 {
@@ -712,9 +693,6 @@ ws_draft_session_speaks_the_drafts_close_codes :: proc(t: ^testing.T) {
 	}
 }
 
-// on_close may destroy the session: the step returns .Done and touches it no
-// more. The run loop used to go on with the zeroed session, find it not
-// closed, and call its nil arm_wake.
 @(test)
 ws_session_destroy_in_on_close :: proc(t: ^testing.T) {
 	r: Runtime
@@ -746,11 +724,9 @@ ws_session_destroy_in_on_close :: proc(t: ^testing.T) {
 	testing.expect(t, m.close.clean)
 	testing.expect(t, s._self == nil, "the session was destroyed in on_close")
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
-	// A second destroy is harmless.
 	ws_session_destroy(&s)
 }
 
-// Pull mode: a message waits for ws_session_message_next and holds reading back.
 @(test)
 ws_session_pull_mode :: proc(t: ^testing.T) {
 	r: Runtime
@@ -773,8 +749,6 @@ ws_session_pull_mode :: proc(t: ^testing.T) {
 	testing.expect_value(t, ws_session_message_next(&s, &message), nil)
 	testing.expect(t, message.kind == .Binary && string(message.payload) == "two")
 
-	// Once the peer closed and nothing is left, ws_session_message_next says how the
-	// session ended instead of a false that looked like "nothing yet".
 	ws_memory_send(&m, true, .Close, []u8{0x03, 0xe8})
 	m.inbound_end = true
 	for _ in 0 ..< 8 {
@@ -785,11 +759,6 @@ ws_session_pull_mode :: proc(t: ^testing.T) {
 	testing.expect_value(t, ws_session_message_next(&s, &message), .EOF)
 }
 
-// Pull mode: the time the application holds a message, when the session reads
-// nothing, does not count against the peer's idle timeout; taking it starts
-// that timeout again. The step that holds the message arms nothing and
-// returns .Yield once, so the application's next resume can take it; a step
-// with the message still held waits.
 @(test)
 ws_session_pull_hold_is_not_idle :: proc(t: ^testing.T) {
 	r: Runtime
@@ -798,7 +767,7 @@ ws_session_pull_hold_is_not_idle :: proc(t: ^testing.T) {
 	m: WS_Memory
 	defer ws_memory_free(&m)
 	s: WS_Session
-	ws_memory_session(t, &s, &r, &m, .Server, {events = {user = &m}, idle_timeout = 30 * time.Millisecond, ping_interval = -1})
+	ws_memory_session(t, &s, &r, &m, .Server, {events = {user = &m}, idle_timeout = 60 * time.Second, ping_interval = -1})
 	defer ws_session_destroy(&s)
 
 	ws_memory_send(&m, true, .Text, transmute([]u8)string("one"))
@@ -807,7 +776,7 @@ ws_session_pull_hold_is_not_idle :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.armed, Deadline{})
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	testing.expect(t, s._held)
-	time.sleep(50 * time.Millisecond)
+	s._idle = Deadline{at = 1, epoch = r.epoch}
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	testing.expect_value(t, len(m.outbound), 0)
 	testing.expect_value(t, s._phase, WS_Phase.Open)
@@ -818,17 +787,11 @@ ws_session_pull_hold_is_not_idle :: proc(t: ^testing.T) {
 	testing.expect(t, !deadline_expired(&r, s._idle), "taking the message starts the idle timeout again")
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	testing.expect_value(t, m.armed, s._idle)
-	// Without a message held, silence is idle again.
-	time.sleep(40 * time.Millisecond)
+	s._idle = Deadline{at = 1, epoch = r.epoch}
 	_ = ws_session_resume(&s)
 	ws_expect_close_code(t, &m, 1001)
 }
 
-// A message sent from on_writable, which a flush outside a step fired (here a
-// Ping's), queues for the pump that is running: a nested pump framed it, the
-// tunnel took part of the frame, and the outer pump's bookkeeping lost the
-// frame's kind, so the message stayed queued and an empty FIN Continuation
-// went out for it afterwards.
 @(test)
 ws_on_writable_send_outside_a_step_joins_the_running_pump :: proc(t: ^testing.T) {
 	r: Runtime
@@ -843,17 +806,12 @@ ws_on_writable_send_outside_a_step_joins_the_running_pump :: proc(t: ^testing.T)
 		m.writable += 1
 		_ = ws_session_message_send(s, .Text, transmute([]u8)string("second"))
 	}
-	ws_memory_session(t, &s, &r, &m, .Server, {max_output_bytes = 8, events = events})
+	ws_memory_session(t, &s, &r, &m, .Server, {max_output_bytes = 8, max_message_bytes = 8, events = events})
 	defer ws_session_destroy(&s)
 
-	// The first message is framed but the tunnel takes nothing yet; the
-	// second has no room in the queue.
 	m.blocked = true
 	testing.expect_value(t, ws_session_message_send(&s, .Text, transmute([]u8)string("first")), nil)
 	testing.expect_value(t, ws_session_message_send(&s, .Text, transmute([]u8)string("second")), .Pending)
-	// The Ping flushes outside a step: the tunnel takes the first frame (7
-	// bytes), the Ping (2) and 3 bytes of the second message's frame, then
-	// stalls.
 	m.blocked = false
 	m.write_budget = 7 + 2 + 3
 	testing.expect_value(t, ws_session_ping(&s, nil), nil)
@@ -869,14 +827,59 @@ ws_on_writable_send_outside_a_step_joins_the_running_pump :: proc(t: ^testing.T)
 	testing.expect(t, ok && header.opcode == .Text && header.fin && string(payload) == "second", "the second message, whole")
 	_, _, ok = ws_memory_next(&m)
 	testing.expect(t, !ok, "nothing follows the second message")
-	testing.expect_value(t, len(s._outputs), 0)
+	testing.expect_value(t, s._output_count, 0)
 	testing.expect_value(t, s._queued, 0)
 	testing.expect_value(t, s._stats.messages_out, 2)
 }
 
-// The same with a close from on_writable: a nested pump framed the Close, the
-// tunnel took part of it, and the outer pump never recorded it as sent, so a
-// second Close followed.
+@(test)
+ws_output_queue_bounds_its_messages :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	events := ws_memory_events(&m)
+	events.on_writable = proc(s: ^WS_Session, user: rawptr) {
+		m := cast(^WS_Memory)user
+		m.writable += 1
+	}
+	ws_memory_session(t, &s, &r, &m, .Server, {max_output_messages = 3, events = events})
+	defer ws_session_destroy(&s)
+	testing.expect_value(t, len(s._outputs), 3)
+
+	m.blocked = true
+	for _ in 0 ..< 3 {
+		testing.expect_value(t, ws_session_message_send(&s, .Text, nil), nil)
+	}
+	testing.expect_value(t, ws_session_message_send(&s, .Text, nil), .Pending)
+	testing.expect_value(t, ws_session_message_send(&s, .Binary, []u8{1}), .Pending)
+	testing.expect_value(t, s._output_count, 3)
+	testing.expect_value(t, s._queued, 0)
+
+	m.blocked = false
+	m.write_budget = 2 * 2
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	testing.expect_value(t, m.writable, 1)
+	testing.expect_value(t, s._output_count, 1)
+	testing.expect_value(t, ws_session_message_send(&s, .Text, transmute([]u8)string("a")), nil)
+	testing.expect_value(t, ws_session_message_send(&s, .Text, transmute([]u8)string("b")), nil)
+	testing.expect_value(t, ws_session_message_send(&s, .Text, nil), .Pending)
+
+	m.write_budget = 0
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	want := [?]string{"", "", "", "a", "b"}
+	for text, i in want {
+		header, payload, ok := ws_memory_next(&m)
+		testing.expectf(t, ok && header.opcode == .Text && header.fin && string(payload) == text, "message %d is %q: %q", i, text, string(payload))
+	}
+	_, _, ok := ws_memory_next(&m)
+	testing.expect(t, !ok, "nothing follows")
+	testing.expect_value(t, s._output_count, 0)
+	testing.expect_value(t, s._stats.messages_out, 5)
+}
+
 @(test)
 ws_on_writable_close_outside_a_step_sends_one_close :: proc(t: ^testing.T) {
 	r: Runtime
@@ -889,13 +892,12 @@ ws_on_writable_close_outside_a_step_sends_one_close :: proc(t: ^testing.T) {
 	events.on_writable = proc(s: ^WS_Session, user: rawptr) {
 		_ = ws_session_close(s, 1000, "")
 	}
-	ws_memory_session(t, &s, &r, &m, .Server, {max_output_bytes = 8, events = events})
+	ws_memory_session(t, &s, &r, &m, .Server, {max_output_bytes = 8, max_message_bytes = 8, events = events})
 	defer ws_session_destroy(&s)
 
 	m.blocked = true
 	testing.expect_value(t, ws_session_message_send(&s, .Text, transmute([]u8)string("first")), nil)
 	testing.expect_value(t, ws_session_message_send(&s, .Text, transmute([]u8)string("second")), .Pending)
-	// The first frame (7 bytes) and half of the 4-byte Close.
 	m.blocked = false
 	m.write_budget = 7 + 2
 	testing.expect_value(t, ws_session_ping(&s, nil), nil)
@@ -911,9 +913,6 @@ ws_on_writable_close_outside_a_step_sends_one_close :: proc(t: ^testing.T) {
 	testing.expect(t, !ok, "one Close and nothing after it")
 }
 
-// A message above max_message_bytes is a bound reached (.Capacity), not the
-// caller's configuration; a full queue is .Pending, with on_writable as its
-// wake (docs/errors.md, rows 7 and 10).
 @(test)
 ws_message_send_kinds :: proc(t: ^testing.T) {
 	r: Runtime
@@ -930,8 +929,6 @@ ws_message_send_kinds :: proc(t: ^testing.T) {
 	testing.expect_value(t, ws_session_ping(&s, make([]u8, 126, context.temp_allocator)), General_Error.Invalid_Config)
 }
 
-// With no traffic the step arms the idle deadline; once it passed, the next
-// step closes with 1001 and on_close reports a timeout.
 @(test)
 ws_session_idle_timeout_via_wake :: proc(t: ^testing.T) {
 	r: Runtime
@@ -940,18 +937,17 @@ ws_session_idle_timeout_via_wake :: proc(t: ^testing.T) {
 	m: WS_Memory
 	defer ws_memory_free(&m)
 	s: WS_Session
-	ws_memory_session(t, &s, &r, &m, .Server, {idle_timeout = 30 * time.Millisecond, ping_interval = -1, close_timeout = 30 * time.Millisecond})
+	ws_memory_session(t, &s, &r, &m, .Server, {idle_timeout = 60 * time.Second, ping_interval = -1, close_timeout = 60 * time.Second})
 	defer ws_session_destroy(&s)
 
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	testing.expect_value(t, m.armed, s._idle)
 	testing.expect(t, m.armed != {})
-	time.sleep(40 * time.Millisecond)
+	s._idle = Deadline{at = 1, epoch = r.epoch}
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	ws_expect_close_code(t, &m, 1001)
 	testing.expect_value(t, m.armed, s._close_deadline)
-	// The peer never answers: the close timeout aborts the transport.
-	time.sleep(40 * time.Millisecond)
+	s._close_deadline = Deadline{at = 1, epoch = r.epoch}
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
 	testing.expect(t, m.aborted)
 	testing.expect_value(t, m.close.reason, WS_Close_Reason.Timeout)
@@ -959,12 +955,6 @@ ws_session_idle_timeout_via_wake :: proc(t: ^testing.T) {
 	testing.expect(t, !m.close.clean)
 }
 
-// The close timeout measures the peer's Close after ours, so it runs from the
-// moment the Close frame was written, not from ws_session_close, which writes
-// the queued messages first: a queue the tunnel drained slowly was aborted
-// before the Close ever went out. When the peer never answers, on_close
-// reports .Timeout as the reason, as the write timeout does, with
-// .Deadline_Exceeded as the error.
 @(test)
 ws_close_timeout_runs_from_the_close_frame :: proc(t: ^testing.T) {
 	r: Runtime
@@ -973,21 +963,18 @@ ws_close_timeout_runs_from_the_close_frame :: proc(t: ^testing.T) {
 	m: WS_Memory
 	defer ws_memory_free(&m)
 	s: WS_Session
-	ws_memory_session(t, &s, &r, &m, .Server, {ping_interval = -1, close_timeout = 30 * time.Millisecond})
+	ws_memory_session(t, &s, &r, &m, .Server, {ping_interval = -1, close_timeout = 10 * time.Second, write_timeout = time.Hour})
 	defer ws_session_destroy(&s)
 
-	// A message queued and a close asked for while the tunnel takes nothing.
 	m.blocked = true
 	testing.expect_value(t, ws_session_message_send(&s, .Text, transmute([]u8)string("queued")), nil)
 	testing.expect_value(t, ws_session_close(&s, 1000, "bye"), nil)
 	testing.expect_value(t, s._phase, WS_Phase.Closing)
-	time.sleep(40 * time.Millisecond)
+	r.started._nsec -= i64(20 * time.Second)
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	testing.expect(t, !m.aborted, "the queue is still draining: no close timeout runs yet")
 	testing.expect_value(t, s._phase, WS_Phase.Closing)
 
-	// The tunnel takes everything: the message, then the Close, which starts
-	// the timeout.
 	m.blocked = false
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	header, payload, ok := ws_memory_next(&m)
@@ -996,7 +983,7 @@ ws_close_timeout_runs_from_the_close_frame :: proc(t: ^testing.T) {
 	testing.expect(t, s._close_sent)
 	testing.expect(t, !deadline_expired(&r, s._close_deadline), "the close timeout runs from the Close frame")
 	testing.expect_value(t, m.armed, s._close_deadline)
-	time.sleep(40 * time.Millisecond)
+	r.started._nsec -= i64(20 * time.Second)
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
 	testing.expect(t, m.aborted)
 	testing.expect_value(t, m.close.reason, WS_Close_Reason.Timeout)
@@ -1006,9 +993,6 @@ ws_close_timeout_runs_from_the_close_frame :: proc(t: ^testing.T) {
 	testing.expect(t, !m.close.clean)
 }
 
-// The peer's Close that came while the task was not running is read before
-// the close deadline is judged: a step that runs only after the deadline
-// passed ends the session cleanly, not with .Timeout.
 @(test)
 ws_close_timeout_spares_a_close_that_waited_for_the_step :: proc(t: ^testing.T) {
 	r: Runtime
@@ -1041,44 +1025,21 @@ ws_close_timeout_spares_a_close_that_waited_for_the_step :: proc(t: ^testing.T) 
 	testing.expect(t, m.close.clean)
 }
 
-// Every received byte starts the idle timeout again, a byte that does not
-// yet complete a frame included: input at two thirds of the timeout keeps the
-// session open past the first deadline, and silence after it closes with 1001.
-// The test's thread can be descheduled past the second deadline too on a
-// loaded host, after which closing is right; "open past the first deadline"
-// is therefore asserted only for a step that ended before the second deadline
-// on the runtime's clock, and an attempt whose step ended later is run again.
 @(test)
 ws_session_idle_timeout_restarts_on_input :: proc(t: ^testing.T) {
-	judged := false
-	for attempt := 0; attempt < WS_IDLE_ATTEMPTS && !judged; attempt += 1 {
-		judged = ws_idle_restart_attempt(t)
-	}
-	testing.expectf(t, judged, "none of %d attempts stepped between the two deadlines", WS_IDLE_ATTEMPTS)
-}
-
-@(private = "file")
-WS_IDLE_ATTEMPTS :: 5
-
-// One attempt of ws_session_idle_timeout_restarts_on_input. False when the
-// step between the two deadlines ended after the second one.
-@(private = "file")
-ws_idle_restart_attempt :: proc(t: ^testing.T) -> bool {
 	r: Runtime
 	ws_test_runtime(t, &r)
 	defer destroy(&r)
 	m: WS_Memory
 	defer ws_memory_free(&m)
 	s: WS_Session
-	ws_memory_session(t, &s, &r, &m, .Server, {idle_timeout = 150 * time.Millisecond, ping_interval = -1})
+	ws_memory_session(t, &s, &r, &m, .Server, {idle_timeout = 60 * time.Second, frame_timeout = time.Hour, ping_interval = -1})
 	defer ws_session_destroy(&s)
 
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	first := m.armed
 	testing.expect(t, first != {} && first == s._idle)
-	time.sleep(100 * time.Millisecond)
-	// One octet of a Ping frame's header. It is read before the deadline is
-	// judged, so the step keeps the session open even when it ran late.
+	r.started._nsec -= i64(30 * time.Second)
 	at := len(m.inbound)
 	ws_memory_send(&m, true, .Ping, transmute([]u8)string("x"))
 	resize(&m.inbound, at + 1)
@@ -1087,32 +1048,19 @@ ws_idle_restart_attempt :: proc(t: ^testing.T) -> bool {
 	testing.expect(t, second.at > first.at, "the octet moved the idle deadline")
 	testing.expect_value(t, m.armed, second)
 
-	// Past the first deadline, within the second.
-	for !deadline_expired(&r, first) {
-		time.sleep(time.Millisecond)
-	}
+	r.started._nsec -= i64(40 * time.Second)
+	testing.expect(t, deadline_expired(&r, first), "the first deadline passed")
+	testing.expect(t, !deadline_expired(&r, second), "the second deadline did not")
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
-	if deadline_expired(&r, second) {
-		return false
-	}
 	testing.expect_value(t, len(m.outbound), 0)
 	testing.expect_value(t, s._phase, WS_Phase.Open)
 
-	// Silence past the second deadline closes with 1001.
-	for !deadline_expired(&r, second) {
-		time.sleep(time.Millisecond)
-	}
+	r.started._nsec -= i64(60 * time.Second)
+	testing.expect(t, deadline_expired(&r, second), "the second deadline passed")
 	_ = ws_session_resume(&s)
 	ws_expect_close_code(t, &m, 1001)
-
-	return true
 }
 
-// Input already queued is read before the idle deadline is judged: a session
-// whose task ran only after its deadline passed, while the peer's octet waited
-// in the tunnel, takes the octet in and stays open, as the handshake and
-// HTTP/3 deadlines do (docs/configs.md). Silence past the deadline still
-// closes with 1001.
 @(test)
 ws_session_reads_queued_input_before_its_idle_deadline :: proc(t: ^testing.T) {
 	r: Runtime
@@ -1125,8 +1073,6 @@ ws_session_reads_queued_input_before_its_idle_deadline :: proc(t: ^testing.T) {
 	defer ws_session_destroy(&s)
 
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
-	// One octet of a Ping frame's header waits, and the deadline passed before
-	// the session's task ran again.
 	at := len(m.inbound)
 	ws_memory_send(&m, true, .Ping, transmute([]u8)string("x"))
 	resize(&m.inbound, at + 1)
@@ -1137,13 +1083,11 @@ ws_session_reads_queued_input_before_its_idle_deadline :: proc(t: ^testing.T) {
 	testing.expect_value(t, s._phase, WS_Phase.Open)
 	testing.expect(t, !deadline_expired(&r, s._idle), "the octet started the idle deadline again")
 
-	// Nothing more comes: the passed deadline closes with 1001.
 	s._idle = passed
 	_ = ws_session_resume(&s)
 	ws_expect_close_code(t, &m, 1001)
 }
 
-// A ping interval sends a Ping when nothing arrived for that long.
 @(test)
 ws_session_pings_a_quiet_peer :: proc(t: ^testing.T) {
 	r: Runtime
@@ -1152,22 +1096,17 @@ ws_session_pings_a_quiet_peer :: proc(t: ^testing.T) {
 	m: WS_Memory
 	defer ws_memory_free(&m)
 	s: WS_Session
-	ws_memory_session(t, &s, &r, &m, .Server, {ping_interval = 20 * time.Millisecond})
+	ws_memory_session(t, &s, &r, &m, .Server, {ping_interval = 30 * time.Second})
 	defer ws_session_destroy(&s)
 
 	_ = ws_session_resume(&s)
 	testing.expect_value(t, m.armed, s._ping_at)
-	time.sleep(30 * time.Millisecond)
+	s._ping_at = Deadline{at = 1, epoch = r.epoch}
 	_ = ws_session_resume(&s)
 	header, _, ok := ws_memory_next(&m)
 	testing.expect(t, ok && header.opcode == .Ping, "a Ping went out")
 }
 
-// A peer that never answers the Pings: they keep going out while it stays
-// silent, and the idle deadline (a Ping sent does not move it) ends the
-// session with Close 1001; when the peer never answers that either, the close
-// timeout aborts the transport and on_close reports .Timeout as both the
-// reason and the error (docs/errors.md row 15).
 @(test)
 ws_session_ends_a_peer_that_answers_no_ping :: proc(t: ^testing.T) {
 	r: Runtime
@@ -1176,8 +1115,6 @@ ws_session_ends_a_peer_that_answers_no_ping :: proc(t: ^testing.T) {
 	m: WS_Memory
 	defer ws_memory_free(&m)
 	s: WS_Session
-	// The timeouts are far away and the test passes each deadline by hand, so
-	// no assertion depends on how fast the machine runs.
 	ws_memory_session(t, &s, &r, &m, .Server, {idle_timeout = 60 * time.Second, ping_interval = 30 * time.Second, close_timeout = 60 * time.Second})
 	defer ws_session_destroy(&s)
 
@@ -1205,8 +1142,6 @@ ws_session_ends_a_peer_that_answers_no_ping :: proc(t: ^testing.T) {
 	testing.expect(t, !m.close.clean)
 }
 
-// A write that takes nothing arms the write deadline and waits for room;
-// one byte at a time still gets the frame out.
 @(test)
 ws_session_waits_for_write_room :: proc(t: ^testing.T) {
 	r: Runtime
@@ -1215,7 +1150,7 @@ ws_session_waits_for_write_room :: proc(t: ^testing.T) {
 	m: WS_Memory
 	defer ws_memory_free(&m)
 	s: WS_Session
-	ws_memory_session(t, &s, &r, &m, .Server, {max_output_bytes = 8})
+	ws_memory_session(t, &s, &r, &m, .Server, {max_output_bytes = 8, max_message_bytes = 8})
 	defer ws_session_destroy(&s)
 
 	m.blocked = true
@@ -1231,8 +1166,6 @@ ws_session_waits_for_write_room :: proc(t: ^testing.T) {
 	testing.expect_value(t, ws_session_message_send(&s, .Binary, transmute([]u8)string("67890")), nil)
 }
 
-// Calls on a session that was never initialised or bound fail without
-// touching anything.
 @(test)
 ws_calls_on_an_unbound_session_fail :: proc(t: ^testing.T) {
 	s: WS_Session
@@ -1281,11 +1214,6 @@ ws_session_cancel_aborts_a_live_session :: proc(t: ^testing.T) {
 	testing.expect(t, m.aborted, "the memory transport was aborted")
 }
 
-// A valid 101 whose exchange will not hand its Stream over (here a body that
-// has not ended): ws_dial_finish fails as an internal fault and leaves the
-// session alone. Before, it ignored h1_exchange_detach's answer and bound the
-// session to a zero H1_Upgrade, which surfaced as .Invalid_Config, a caller's
-// configuration error.
 @(test)
 ws_dial_finish_checks_the_detach :: proc(t: ^testing.T) {
 	r: Runtime
@@ -1313,7 +1241,6 @@ ws_dial_finish_checks_the_detach :: proc(t: ^testing.T) {
 	testing.expect_value(t, d._phase, WS_Dial_Phase.Failed)
 }
 
-// A negative ping_interval other than WS_PING_OFF is refused.
 @(test)
 ws_config_refuses_other_negative_ping_intervals :: proc(t: ^testing.T) {
 	_, ok := ws_session_config_resolve({ping_interval = -2 * time.Second})
@@ -1322,9 +1249,6 @@ ws_config_refuses_other_negative_ping_intervals :: proc(t: ^testing.T) {
 	testing.expect(t, off_ok && off.ping_interval == time.Duration(-1))
 }
 
-// The upgrade offers ALPN http/1.1 itself: a dial configuration that names
-// its own ALPN list is refused before anything is dialed (docs/configs.md
-// section 4).
 @(test)
 ws_dial_refuses_a_dial_alpn :: proc(t: ^testing.T) {
 	r: Runtime
@@ -1348,7 +1272,6 @@ ws_dial_refuses_a_dial_alpn :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, ws_dial_begin(&d, &task, &s, config), General_Error.Invalid_Config)
 	testing.expect(t, d._self == nil, "nothing begun")
-	// The same dial without an ALPN list gets past the configuration check.
 	plain := config
 	plain_dial := config.dial.?
 	plain_tls := plain_dial.tls.?
@@ -1360,9 +1283,6 @@ ws_dial_refuses_a_dial_alpn :: proc(t: ^testing.T) {
 	ws_dial_destroy(&d)
 }
 
-// The HTTP/2 and HTTP/3 entry points check the caller's task before they read
-// the request or touch the session: a call from another task is .Wrong_Task
-// and leaves s as it was (never initialised here, so still not a session).
 @(test)
 ws_tunnel_entry_points_check_the_task_first :: proc(t: ^testing.T) {
 	other: Task
@@ -1389,8 +1309,6 @@ ws_tunnel_entry_points_check_the_task_first :: proc(t: ^testing.T) {
 	testing.expect(t, s._self == nil, "ws_connect_h2 left the session alone")
 }
 
-// A send the session's budget refuses is .Capacity, and WS_Close.budget names
-// the scope's reason (docs/errors.md row 8); the session goes on.
 @(test)
 ws_session_message_send_names_a_budget_refusal :: proc(t: ^testing.T) {
 	r: Runtime
@@ -1413,11 +1331,6 @@ ws_session_message_send_names_a_budget_refusal :: proc(t: ^testing.T) {
 	testing.expect_value(t, closed.budget, Budget_Scope_Error.Limit_Exceeded)
 }
 
-// The accept policy's refusals (RFC 6455 section 4.2.1): an Origin the policy
-// rejects, or any Origin without an origin callback, is 403; a subprotocol
-// choice that refuses, or names a subprotocol the client did not offer, is
-// 400. A request without Origin passes without a callback, and the choice
-// returned is the offered string.
 @(test)
 ws_policy_apply_refusals :: proc(t: ^testing.T) {
 	loopback :: proc(origin: string, user: rawptr) -> bool {
@@ -1458,9 +1371,6 @@ ws_policy_apply_refusals :: proc(t: ^testing.T) {
 	}
 }
 
-// A Text frame whose first bytes are not UTF-8 closes with 1007 as soon as
-// they arrive, while the rest of its payload is still on the wire (RFC 6455
-// §8.1, Autobahn 6.4.3 and 6.4.4).
 @(test)
 ws_session_invalid_utf8_fails_mid_frame :: proc(t: ^testing.T) {
 	r: Runtime
@@ -1480,11 +1390,37 @@ ws_session_invalid_utf8_fails_mid_frame :: proc(t: ^testing.T) {
 	wire: [128]u8
 	n, error := websocket.frame_encode(wire[:], true, .Text, payload[:], {1, 2, 3, 4}, true)
 	testing.expect_value(t, error, websocket.Frame_Error.None)
-	// The header (2 bytes + 4 of mask) and the first 8 payload bytes only.
 	testing.expect(t, n > 14)
 	append(&m.inbound, ..wire[:14])
 	_ = ws_session_resume(&s)
 	ws_expect_close_code(t, &m, 1007)
 	testing.expect_value(t, len(m.messages), 0)
 	testing.expect_value(t, s._close.message, websocket.Message_Error.Invalid_UTF8)
+}
+
+@(test)
+ws_end_error_maps_each_reason :: proc(t: ^testing.T) {
+	Row :: struct {
+		close: WS_Close,
+		want:  Error,
+	}
+	rows := []Row {
+		{{reason = .Peer_Close, clean = true}, .EOF},
+		{{reason = .Refused}, .Policy_Refused},
+		{{reason = .Protocol_Error}, protocol_failed()},
+		{{reason = .Invalid_Data}, protocol_failed()},
+		{{reason = .Too_Big}, .Capacity},
+		{{reason = .Timeout}, .Deadline_Exceeded},
+		{{reason = .Cancelled}, .Host_Cancelled},
+		{{reason = .Transport, error = .Peer_Reset}, .Peer_Reset},
+		{{reason = .Peer_Close, error = .Deadline_Exceeded}, .Deadline_Exceeded},
+		{{reason = .Local_Close, clean = true}, .Handle_Closed},
+		{{}, .Handle_Closed},
+	}
+	for row in rows {
+		testing.expectf(t, ws_end_error(row.close) == row.want, "%v: %v, want %v", row.close.reason, ws_end_error(row.close), row.want)
+	}
+	session: WS_Session
+	session._close = {reason = .Too_Big}
+	testing.expect_value(t, ws_session_end_error(&session), Error(.Capacity))
 }

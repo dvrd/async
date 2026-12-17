@@ -75,7 +75,9 @@ migration_pool_test :: proc(t: ^testing.T, ipv6: bool) {
 		authority = "synthetic.invalid",
 	}
 
-	first := pool_exchange_request(
+	first: Client_Result
+	pool_exchange_request(
+		&first,
 		&pool,
 		address,
 		"synthetic.invalid",
@@ -98,7 +100,6 @@ migration_pool_test :: proc(t: ^testing.T, ipv6: bool) {
 	testing.expect_value(t, pool_migrate(&pool, "synthetic.invalid", port), .None)
 	current, _ := net.bound_endpoint(pool.slots[0].client.socket)
 	testing.expect(t, udp_close_on_exec(pool.slots[0].client.socket), "the migrated client's socket is close-on-exec")
-	// The new socket asks for the receive buffer the first one asked for.
 	migrated_buffer, _ := receive_buffer_of(pool.slots[0].client.socket)
 	testing.expect_value(t, migrated_buffer, receive_buffer_granted(t, RECEIVE_BUFFER))
 	testing.expect_value(
@@ -107,7 +108,9 @@ migration_pool_test :: proc(t: ^testing.T, ipv6: bool) {
 		.Configured,
 	)
 	testing.expect(t, current.port != old.port)
-	second := pool_exchange_request(
+	second: Client_Result
+	pool_exchange_request(
+		&second,
 		&pool,
 		address,
 		"synthetic.invalid",
@@ -142,11 +145,13 @@ Migration_Server :: struct {
 	listener:        Server,
 	stop, validated: bool,
 	rebound_port:    int,
+	steps:           int,
 }
 Migration_Relay :: struct {
 	front, old_path, new_path: net.UDP_Socket,
 	server, client:            net.Endpoint,
 	stop, moved:               bool,
+	steps:                     int,
 }
 migration_relay_socket :: proc() -> net.UDP_Socket {
 	socket, e := net.make_unbound_udp_socket(.IP4)
@@ -162,7 +167,6 @@ migration_relay_step :: proc(r: ^Migration_Relay) {
 
 	if e == nil && n > 0 {
 		r.client = from
-		// Rebind only application traffic: the handshake source stays stable.
 		if buf[0] & 0x80 == 0 {
 			r.moved = true
 		}
@@ -188,7 +192,6 @@ migration_relay_step :: proc(r: ^Migration_Relay) {
 }
 @(test)
 h3_independent_curl_survives_real_udp_nat_rebinding :: proc(t: ^testing.T) {
-	// curl's --max-time is 90 s for each of its runs, a hang guard.
 	testing.set_fail_timeout(t, 240 * time.Second)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
@@ -235,7 +238,7 @@ h3_independent_curl_survives_real_udp_nat_rebinding :: proc(t: ^testing.T) {
 						s.validated = true
 					}
 				}
-			}; thread.yield()
+			}; sync.atomic_add(&s.steps, 1); thread.yield()
 		}
 	}); defer thread.destroy(worker)
 	joined := false
@@ -248,6 +251,7 @@ h3_independent_curl_survives_real_udp_nat_rebinding :: proc(t: ^testing.T) {
 	relay_worker := thread.create_and_start_with_poly_data(&relay, proc(r: ^Migration_Relay) {
 		for !sync.atomic_load(&r.stop) {
 			migration_relay_step(r)
+			sync.atomic_add(&r.steps, 1)
 			thread.yield()
 		}
 	}); defer thread.destroy(relay_worker)
@@ -258,8 +262,6 @@ h3_independent_curl_survives_real_udp_nat_rebinding :: proc(t: ^testing.T) {
 		thread.join(relay_worker)
 	}
 
-	// The relay's port names the file: another run of this suite on the host
-	// shares the temporary directory, and its O_TRUNC must not empty this one.
 	output_path := temp_path(fmt.tprintf("webtools-h3-migration-curl-%d.txt", relay_address.port))
 	defer os.remove(output_path)
 	output, oe := os.open(output_path, {.Read, .Write, .Create, .Trunc})
@@ -293,11 +295,11 @@ h3_independent_curl_survives_real_udp_nat_rebinding :: proc(t: ^testing.T) {
 	}
 
 	status, we := os.process_wait(process)
-	// Continue briefly to drain path-validation response packets after the body.
-	time.sleep(100 * time.Millisecond)
+	testing.expect(t, h3_test_wait_read(&relay.steps, relay.front, relay.old_path, relay.new_path), "the relay read what curl sent")
 	sync.atomic_store(&relay.stop, true)
 	thread.join(relay_worker)
 	relay_joined = true
+	testing.expect(t, h3_test_wait_read(&server.steps, server.listener.socket), "the server read what the relay passed on")
 	sync.atomic_store(&server.stop, true)
 	thread.join(worker)
 	joined = true

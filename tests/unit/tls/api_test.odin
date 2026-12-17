@@ -4,9 +4,6 @@ import "core:fmt"
 import "core:net"
 import "core:testing"
 
-// Every failure the engine can name reaches the caller as an error, and no
-// failure reaches it as nil: a mapping that forgot a case would report success.
-// The engine's causes are one union, so each mapping takes every cause.
 @(test)
 error_mappings_report_every_failure_and_only_failures :: proc(t: ^testing.T) {
 	check :: proc(t: ^testing.T, none: bool, err: Error, name: string, loc := #caller_location) {
@@ -58,7 +55,6 @@ error_mappings_report_every_failure_and_only_failures :: proc(t: ^testing.T) {
 	for kind in IO_Error {
 		every(t, kind)
 	}
-	// An alert the peer sent.
 	for kind in Protocol_Error {
 		every(t, kind)
 	}
@@ -73,7 +69,6 @@ error_mappings_report_every_failure_and_only_failures :: proc(t: ^testing.T) {
 	}
 }
 
-// The values a caller is most likely to branch on.
 @(test)
 error_mappings_name_the_conditions_callers_branch_on :: proc(t: ^testing.T) {
 	testing.expect_value(t, io_error(.Close_Notify), Error(Protocol_Error.Close_Notify))
@@ -85,14 +80,10 @@ error_mappings_name_the_conditions_callers_branch_on :: proc(t: ^testing.T) {
 	testing.expect_value(t, handshake_error(.Unexpected_Extension), Error(Protocol_Error.Unsupported_Extension))
 	testing.expect_value(t, transport_error(net.TCP_Recv_Error.Timeout), Error(net.TCP_Recv_Error.Timeout))
 	testing.expect_value(t, transport_error(net.Connection_Error.Cancelled), Error(General_Error.Cancelled))
-	// A Server_Async_Conn whose handshake deadline passed reports the
-	// timeout itself, not an internal error of the server's.
 	testing.expect_value(t, server_async_failure_error(IO_Error.Handshake_Timeout), Error(IO_Error.Handshake_Timeout))
 	testing.expect_value(t, server_async_failure_error(IO_Error.Invalid_Post_Handshake), Error(Protocol_Error.Decode_Error))
 }
 
-// read and write take a nil Conn as every other call of the Conn does: an
-// error, the same one, and no dereference.
 @(test)
 read_and_write_refuse_a_nil_conn :: proc(t: ^testing.T) {
 	buffer: [4]u8

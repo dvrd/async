@@ -1,17 +1,5 @@
 package http3
 
-// The HTTP/3 client against a response whose trailers redefine
-// content-length: Saba's former http3_trailers client case client-bad (an
-// aioquic server that sent such a trailer). The listener refuses to encode
-// that trailer, so the request handler, on the listener's thread, writes the
-// response on the request stream as raw frames: HEADERS (:status 200,
-// content-length 4), DATA "echo", HEADERS (content-length 4) and the end of
-// the stream, its field sections QPACK-encoded by hand from the static table.
-//
-// The malformed response fails that request only (RFC 9114 section 4.1.2:
-// a stream error); the connection stays up and the next request on it is
-// answered.
-
 import "core:net"
 import "core:sync"
 import "core:testing"
@@ -41,7 +29,6 @@ trailer_server_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Serv
 	}
 
 	if s.bad > 0 {
-		// Written once; the stream is the test's from here on.
 		return .Pending
 	}
 
@@ -59,8 +46,6 @@ trailer_server_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Serv
 		return .Failed
 	}
 
-	// Required Insert Count 0, Base 0; :status 200 is static index 25,
-	// content-length static name index 4 with a literal value.
 	head := []u8{0x01, 6, 0x00, 0x00, 0xc0 | 25, 0x50 | 4, 0x01, '4'}
 	data := []u8{0x00, 4, 'e', 'c', 'h', 'o'}
 	trailer := []u8{0x01, 5, 0x00, 0x00, 0x50 | 4, 0x01, '4'}
@@ -109,7 +94,9 @@ h3_client_rejects_content_length_in_trailers :: proc(t: ^testing.T) {
 	defer free(pool)
 	endpoint := net.Endpoint{net.IP4_Loopback, port}
 	start := time.tick_now()
-	bad := pool_exchange_request(
+	bad: Client_Result
+	pool_exchange_request(
+		&bad,
 		pool,
 		endpoint,
 		"synthetic.invalid",
@@ -130,7 +117,9 @@ h3_client_rejects_content_length_in_trailers :: proc(t: ^testing.T) {
 	testing.expectf(t, elapsed < E2E_PROMPT, "took %v", elapsed)
 
 	for _ in 0 ..< 2 {
-		good := pool_exchange_request(
+		good: Client_Result
+		pool_exchange_request(
+			&good,
 			pool,
 			endpoint,
 			"synthetic.invalid",
@@ -154,6 +143,5 @@ h3_client_rejects_content_length_in_trailers :: proc(t: ^testing.T) {
 	testing.expectf(t, s.failure == "", "server: %s", s.failure)
 	testing.expect_value(t, s.bad, 1)
 	testing.expect_value(t, s.good, 2)
-	// The stream error left the connection up: one connection served all.
 	testing.expect_value(t, s.listener.admitted, 1)
 }

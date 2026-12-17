@@ -5,6 +5,7 @@ import "core:crypto"
 import "core:crypto/aes"
 import "core:crypto/chacha20"
 import "core:fmt"
+import "core:log"
 import "core:mem"
 import "core:testing"
 import "core:time"
@@ -36,7 +37,6 @@ hex :: proc(dst: []u8, s: string) -> []u8 {
 
 @(test)
 rfc9000_varints :: proc(t: ^testing.T) {
-	// RFC 9000 Appendix A.1, including legal nonminimal 37.
 	values := [?]u64{37, 15293, 494878333, 151288809941952652, 37}
 	wires := [?]string{"25", "7bbd", "9d7f3e7d", "c2197c5eff14e88c", "4025"}
 	for value, i in values {
@@ -96,7 +96,7 @@ rejected_encoders_are_transactional :: proc(t: ^testing.T) {
 		dst[:],
 		{packet_number_length = 1, destination_id = dst[40:41]},
 	)
-	testing.expect_value(t, e, .None) // outside written prefix is allowed
+	testing.expect_value(t, e, .None)
 	dst = before
 	_, _, e = short_header_encode_v1(
 		dst[:],
@@ -124,7 +124,6 @@ rfc9001_initial_headers :: proc(t: ^testing.T) {
 	expected: [22]u8
 	want := hex(expected[:], "c300000001088394c8f03e5157080000449e00000002")
 	testing.expect(t, e == .None && n == 22 && p == 18 && bytes.equal(dst[:n], want))
-	// A protected header from RFC9001 A.2: protected PN length bits differ.
 	hex(dst[:], "c000000001088394c8f03e5157080000449e7b9aec34")
 	packet, used, de := packet_decode_v1(dst[:])
 	testing.expect(
@@ -138,7 +137,6 @@ rfc9001_initial_headers :: proc(t: ^testing.T) {
 		t,
 		packet.kind == .Initial && bytes.equal(packet.invariant.destination_id, dcid[:]),
 	)
-	// Explicitly remove HP only for this field-codec test; no AEAD claim.
 	copy(dst[:22], want)
 	fields, fe := unprotected_fields_decode(packet, dst[:])
 	testing.expect(
@@ -152,7 +150,6 @@ rfc9001_initial_headers :: proc(t: ^testing.T) {
 		_, consumed, err := packet_decode_v1(dst[:end])
 		testing.expect(t, err != .None && consumed == 0)
 	}
-	// Server A.3 header has zero DCID and a fresh SCID.
 	server: [135]u8
 	hex(server[:], "cf000000010008f067a5502a4262b5004075c0d9")
 	sp, sn, se := packet_decode_v1(server[:])
@@ -209,7 +206,6 @@ invariant_versions_and_cid_boundaries :: proc(t: ^testing.T) {
 	testing.expect(t, !ok)
 	_, ok = version_at(packet, 3)
 	testing.expect(t, !ok)
-	// Unknown-version invariants do not assume v1 type or fixed bit/CID bounds.
 	out[4] = 2
 	inv, ie := invariant_decode(out[:n])
 	testing.expect(t, ie == .None && inv.version == 2 && len(inv.source_id) == 255)
@@ -254,7 +250,7 @@ coalescing_and_protected_fields :: proc(t: ^testing.T) {
 		)
 		testing.expect_value(t, e, .None)
 		testing.expect_value(t, p, n - 1)
-		data[offset] = data[offset] | 0x0f // protected low bits must not affect prefix decode
+		data[offset] = data[offset] | 0x0f
 		offset += n + 3
 	}
 	n, _, e := short_header_encode_v1(data[offset:], {packet_number_length = 1})
@@ -268,13 +264,11 @@ coalescing_and_protected_fields :: proc(t: ^testing.T) {
 		cursor += used
 	}
 	testing.expect_value(t, cursor, offset)
-	// Structurally delimited but crypto-incomplete one-byte protected body.
 	minimal := []u8{0xc3, 0, 0, 0, 1, 0, 0, 0, 1, 0}
 	packet, used, err := packet_decode_v1(minimal)
 	testing.expect(t, err == .None && used == len(minimal) && len(packet.protected_body) == 1)
 	_, err = unprotected_fields_decode(packet, minimal)
 	testing.expect_value(t, err, .Truncated)
-	// Reserved bits are not rejected before authenticated packet processing.
 	short := []u8{0x5c, 9}
 	sp, _, serr := packet_decode_v1(short)
 	f, fe := unprotected_fields_decode(sp, short)
@@ -333,7 +327,6 @@ header_encoder_bounds_and_roundtrips :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, .Invalid_Connection_ID)
 	_, _, err = packet_decode_v1([]u8{0x00, 1})
 	testing.expect_value(t, err, .Invalid_Fixed_Bit)
-	// Length=0 cannot contain a PN, and oversized token/lengths fail boundedly.
 	for wire in ([]string {
 			"c00000000100000000",
 			"c00000000100003f",
@@ -359,7 +352,6 @@ seeded_bounded_prefix_inputs_allocate_nothing :: proc(t: ^testing.T) {
 			state = state * 6364136223846793005 + 1442695040888963407
 			b = u8(state >> 56)
 		}
-		// Exercise known-version type-specific paths as well as random invariants.
 		if length >= 10 && iteration % 3 == 0 {
 			storage[0] = 0xc0 | u8((iteration % 4) << 4) | (storage[0] & 15)
 			storage[1] = 0
@@ -440,7 +432,6 @@ all_packet_encoders_validate_before_writing :: proc(t: ^testing.T) {
 		{kind = .Handshake, destination_id = oversized[:21], packet_number_length = 1},
 	)
 	testing.expect_value(t, e, .Invalid_Connection_ID)
-	// All writers succeed with an allocator that cannot allocate.
 	context.allocator = mem.nil_allocator()
 	context.temp_allocator = mem.nil_allocator()
 	_, e = varint_encode(dst[:], MAX_VARINT)
@@ -455,8 +446,6 @@ all_packet_encoders_validate_before_writing :: proc(t: ^testing.T) {
 	testing.expect_value(t, e, .None)
 }
 
-// Published RFC9001 Appendix A.2/A.3 packet protection vectors, not generated
-// expected values. Whitespace is ignored by the test-only hex decoder.
 CLIENT_HEADER :: "c300000001088394c8f03e5157080000449e00000002"
 CLIENT_CRYPTO :: `
 060040f1010000ed0303ebf8fa56f12939b9584a3896472ec40bb863cfd3e868
@@ -611,7 +600,6 @@ rfc9001_full_initial_packets_both_aes_backends :: proc(t: ^testing.T) {
 				hp == .None && bytes.equal(packet, expected),
 				"full published protected packet",
 			)
-			// Open the independent published bytes, not merely our own generated output.
 			view, _, ve := packet_decode_v1(expected)
 			testing.expect_value(t, ve, .None)
 			testing.expect_value(t, view.packet_number_offset, 18)
@@ -646,7 +634,6 @@ initial_authentication_failures_zero_only_produced_plaintext :: proc(t: ^testing
 			initial_header_protection_remove(packet, &pair.client, implementation),
 			.None,
 		)
-		// Every protected byte (ciphertext or tag) is authenticated.
 		for index in 22 ..< len(packet) {
 			altered := original
 			altered[index] ~= 1
@@ -664,8 +651,6 @@ initial_authentication_failures_zero_only_produced_plaintext :: proc(t: ^testing
 			for b in out[:1162] {testing.expect_value(t, b, u8(0))}
 			testing.expect(t, out[1162] == 0xa5 && out[1163] == 0xa5)
 		}
-		// Each header byte is either structurally rejected before decryption or
-		// rejected by the GCM tag; no altered header produces usable plaintext.
 		for index in 0 ..< 22 {
 			altered := original
 			altered[index] ~= 1
@@ -687,7 +672,6 @@ initial_authentication_failures_zero_only_produced_plaintext :: proc(t: ^testing
 			for b in out {testing.expect_value(t, b, want)}
 		}
 		out: [1162]u8
-		// Same truncated32-bit PN, wrong reconstructed high bits: AEAD must fail.
 		_, e := initial_payload_open(
 			out[:],
 			packet[:22],
@@ -747,7 +731,6 @@ initial_preflight_truncation_and_alias_failures_preserve_storage :: proc(t: ^tes
 	testing.expect(t, e == .Overlapping_Buffers && out == initial)
 	_, e = initial_payload_seal(out[:], header, out[16:1178], &pair.client, 2)
 	testing.expect(t, e == .Overlapping_Buffers && out == initial)
-	// Dest overlapping live keys must never erase or encrypt those keys.
 	key_before := pair.client
 	key_bytes := (cast([^]u8)&pair.client)[:size_of(Initial_Keys)]
 	tiny_header: [32]u8
@@ -772,8 +755,6 @@ initial_hp_sample_boundaries_and_offset_are_explicit :: proc(t: ^testing.T) {
 		e := initial_header_protection_remove(candidate[:cut], &pair.client)
 		testing.expect(t, e != .None && candidate == before)
 	}
-	// Make validly delimited packets whose sample is either one byte short or
-	// exactly at the boundary. Structural Length, not trailing bytes, bounds HP.
 	for pnlen in 1 ..= 4 {
 		for bodylen in 19 ..= 20 {
 			packet: [64]u8
@@ -802,7 +783,6 @@ initial_hp_sample_boundaries_and_offset_are_explicit :: proc(t: ^testing.T) {
 			}
 		}
 	}
-	// Token and longer CIDs move the sample. Roundtrip must use decoded PN offset.
 	cid: [20]u8
 	token := []u8{4, 3, 2, 1, 0}
 	packet: [128]u8
@@ -834,7 +814,6 @@ initial_hp_sample_boundaries_and_offset_are_explicit :: proc(t: ^testing.T) {
 		.None,
 	)
 	testing.expect(t, packet == before)
-	// Coalesced tails are rejected by this single-packet API without mutation.
 	testing.expect_value(
 		t,
 		initial_header_protection_apply(packet[:n + 33], &pair.client),
@@ -848,7 +827,6 @@ initial_in_place_zero_length_and_key_erase_without_allocations :: proc(t: ^testi
 	context.allocator = mem.nil_allocator()
 	context.temp_allocator = mem.nil_allocator()
 	pair := vector_pair()
-	// Exact in-place seal/open retain caller storage without heap metadata.
 	header_storage: [22]u8
 	header := hex(header_storage[:], CLIENT_HEADER)
 	data: [1178]u8
@@ -859,7 +837,6 @@ initial_in_place_zero_length_and_key_erase_without_allocations :: proc(t: ^testi
 	testing.expect(t, e == .None && n == 1178)
 	n, e = initial_payload_open(data[:], header, data[:], &pair.client, 2)
 	testing.expect(t, e == .None && n == 1162 && bytes.equal(data[:n], expected[:]))
-	// Empty payloads still carry/verify a tag; PN4 allows HP's full sample.
 	empty_header: [32]u8
 	hn, _, he := long_header_encode_v1(
 		empty_header[:],
@@ -975,9 +952,6 @@ rfc9001_retry_and_packet_number_and_a5 :: proc(t: ^testing.T) {
 	testing.expect_value(t, header_protection_apply(again[:], &keys, .One_RTT, 0), .None)
 	testing.expect(t, bytes.equal(again[:], published))
 
-	// A sample whose counter is the last ChaCha20 block, 0xffffffff, is as
-	// valid as any other (RFC 9001 section 5.4.4): the mask is the first five
-	// bytes of that block, so one packet in 2^32 is not dropped.
 	last_block: [21]u8
 	last_block[0] = 0x42
 	for i in 5 ..< 9 {
@@ -1210,12 +1184,6 @@ one_rtt_key_update :: proc(t: ^testing.T) {
 	testing.expect(t, chacha.phase == 0 && chacha.update_pending && chacha.hp == a5_hp && !bytes.equal(chacha.secret[:], ku))
 }
 
-// RFC 9001 section 6.5: after a key update the read keys keep the generation
-// they replaced, so a packet of the old key phase numbered below the first
-// packet of the new one (sent before the update, reordered across it) still
-// opens. A packet of the old phase numbered above it is never tried with the
-// old keys (section 6.4). packet_keys_discard_previous ends the period; the
-// write keys retain nothing.
 @(test)
 one_rtt_previous_read_keys_open_reordered_packets :: proc(t: ^testing.T) {
 	traffic: [32]u8
@@ -1251,22 +1219,16 @@ one_rtt_previous_read_keys_open_reordered_packets :: proc(t: ^testing.T) {
 	testing.expect(t, oe == .None && got == 4 && out == plain)
 	testing.expect(t, read.phase == 1 && read.has_prev && read.phase_from == 7)
 
-	// Reordered across the update: opened with the previous keys, which
-	// stay, and the current phase is unchanged.
 	out = {}
 	got, oe = payload_open(out[:], old5_header[:], old5[:], &read, 5)
 	testing.expect(t, oe == .None && got == 4 && out == plain)
 	testing.expect(t, read.phase == 1 && read.has_prev && read.update_pending)
 
-	// A packet of the old phase numbered above the new one is not an old
-	// packet: refused while the update is pending, as before.
 	forged: [20]u8
 	forged_header := header_of(8, false)
 	_, oe = payload_open(out[:], forged_header[:], forged[:], &read, 8)
 	testing.expect_value(t, oe, .Key_Update_Disabled)
 
-	// A reordered packet of the new phase lowers the boundary, so an old
-	// packet above it is no longer tried with the previous keys.
 	testing.expect_value(t, packet_keys_confirm_update(&read), .None)
 	new4_header, new4 := seal(&write, 4, true, plain[:])
 	got, oe = payload_open(out[:], new4_header[:], new4[:], &read, 4)
@@ -1276,8 +1238,6 @@ one_rtt_previous_read_keys_open_reordered_packets :: proc(t: ^testing.T) {
 	testing.expect_value(t, oe, .Authentication_Failed)
 	testing.expect(t, read.phase == 1 && read.has_prev)
 
-	// After the period the old keys are gone: an old-phase packet below the
-	// boundary is tried against the next generation and fails.
 	packet_keys_discard_previous(&read)
 	testing.expect(t, !read.has_prev && crypto.is_zero_constant_time(read.prev_key[:]) == 1)
 	old2_header := header_of(2, false)
@@ -1286,10 +1246,6 @@ one_rtt_previous_read_keys_open_reordered_packets :: proc(t: ^testing.T) {
 	testing.expect(t, read.phase == 1 && !read.update_pending)
 }
 
-// RFC 9001 section 6.3: the next 1-RTT keys exist before any packet flips the
-// key phase, a forged flipped packet leaves them as they are (once generated
-// they are kept), and while an update is pending a flipped packet is still
-// refused, after an AEAD open, with the next keys untouched.
 @(test)
 one_rtt_next_keys_are_precomputed_and_retained :: proc(t: ^testing.T) {
 	traffic: [32]u8
@@ -1314,8 +1270,6 @@ one_rtt_next_keys_are_precomputed_and_retained :: proc(t: ^testing.T) {
 	testing.expect(t, read.phase == 0 && !read.update_pending && read.has_next)
 	testing.expect(t, read.next_secret == want_secret && read.next_key == want_key && read.next_iv == want_iv)
 
-	// A genuine packet of the next phase installs the prepared keys and
-	// prepares the generation after them.
 	write := read
 	testing.expect_value(t, packet_keys_advance(&write), .None)
 	sealed: [20]u8
@@ -1327,10 +1281,144 @@ one_rtt_next_keys_are_precomputed_and_retained :: proc(t: ^testing.T) {
 	testing.expect(t, read.phase == 1 && read.update_pending && read.secret == want_secret && read.has_next)
 	following := read.next_secret
 
-	// Pending: a packet back in phase 0 is refused and changes nothing.
 	header[0] = 0x40
 	_, e = payload_open(out[:], header[:], forged[:], &read, 1)
 	testing.expect_value(t, e, .Key_Update_Disabled)
 	testing.expect(t, out == [4]u8{})
 	testing.expect(t, read.phase == 1 && read.update_pending && read.has_next && read.next_secret == following)
+}
+
+FUZZ_ROUNDS :: 100_000
+
+fuzz_next :: proc(state: ^u64) -> u64 {
+	state^ ~= state^ << 13
+	state^ ~= state^ >> 7
+	state^ ~= state^ << 17
+	return state^
+}
+
+fuzz_inside :: proc(inner, outer: []u8) -> bool {
+	if len(inner) == 0 do return true
+	start := uintptr(raw_data(inner))
+	base := uintptr(raw_data(outer))
+	return start >= base && start + uintptr(len(inner)) <= base + uintptr(len(outer))
+}
+
+fuzz_mutate_bytes :: proc(state: ^u64, input: []u8) -> (out: []u8, mutated: bool) {
+	out = input
+	if len(input) == 0 do return
+	switch fuzz_next(state) % 5 {
+	case 0:
+		return input, false
+	case 1:
+		input[fuzz_next(state) % u64(len(input))] ~= u8(1) << (fuzz_next(state) % 8)
+	case 2:
+		input[fuzz_next(state) % u64(len(input))] = u8(fuzz_next(state))
+	case 3:
+		out = input[:fuzz_next(state) % u64(len(input) + 1)]
+	case:
+		for i in 0 ..< len(input) {
+			input[i] = u8(fuzz_next(state))
+		}
+		out = input[:fuzz_next(state) % u64(len(input) + 1)]
+	}
+	return out, true
+}
+
+@(test)
+packet_decode_v1_survives_mutated_and_random_packets :: proc(t: ^testing.T) {
+	state := u64(0xc2b2ae3d27d4eb4f)
+	accepted := 0
+	short_lengths := [3]int{0, 8, 20}
+	for _ in 0 ..< FUZZ_ROUNDS {
+		storage: [192]u8
+		cid: [20]u8
+		token: [24]u8
+		for &value in cid do value = u8(fuzz_next(&state))
+		for &value in token do value = u8(fuzz_next(&state))
+		dcid := cid[:fuzz_next(&state) % 21]
+		scid := cid[:fuzz_next(&state) % 21]
+		short_length := short_lengths[fuzz_next(&state) % 3]
+		long_kinds := [3]Packet_Kind{.Initial, .Zero_RTT, .Handshake}
+		pn_length := 1 + int(fuzz_next(&state) % 4)
+		payload := 1 + int(fuzz_next(&state) % 60)
+		kind := fuzz_next(&state) % 6
+		size: int
+		switch kind {
+		case 0, 1, 2:
+			header := Long_Header {
+				kind                 = long_kinds[kind],
+				destination_id       = dcid,
+				source_id            = scid,
+				packet_number_length = pn_length,
+				packet_number        = u32(fuzz_next(&state)) & (u32(1) << u32(8 * pn_length) - 1),
+				ciphertext_length    = u64(payload),
+			}
+			if kind == 0 do header.token = token[:fuzz_next(&state) % 25]
+			written, _, err := long_header_encode_v1(storage[:], header)
+			testing.expect_value(t, err, Error.None)
+			size = written + payload
+		case 3:
+			written, _, err := short_header_encode_v1(
+				storage[:],
+				{destination_id = cid[:short_length], packet_number_length = pn_length, packet_number = 1},
+			)
+			testing.expect_value(t, err, Error.None)
+			size = written + payload
+		case 4:
+			storage[0] = 0x80 | u8(fuzz_next(&state) & 0x7f)
+			storage[5] = u8(len(dcid))
+			at := 6 + copy(storage[6:], dcid)
+			storage[at] = u8(len(scid))
+			at += 1 + copy(storage[at + 1:], scid)
+			versions := 4 * (1 + int(fuzz_next(&state) % 4))
+			for i in 0 ..< versions do storage[at + i] = u8(fuzz_next(&state))
+			size = at + versions
+		case:
+			storage[0] = 0xf0 | u8(fuzz_next(&state) & 0x0f)
+			storage[4] = 1
+			storage[5] = u8(len(dcid))
+			at := 6 + copy(storage[6:], dcid)
+			storage[at] = u8(len(scid))
+			at += 1 + copy(storage[at + 1:], scid)
+			at += copy(storage[at:], token[:fuzz_next(&state) % 25])
+			for i in 0 ..< 16 do storage[at + i] = u8(fuzz_next(&state))
+			size = at + 16
+		}
+		if kind <= 3 {
+			for i in size - payload ..< size do storage[i] = u8(fuzz_next(&state))
+		}
+		built := size
+		wire := storage[:size]
+		input, mutated := fuzz_mutate_bytes(&state, wire)
+		if !mutated && kind == 3 {
+			_, consumed, err := packet_decode_v1(input, len(cid[:short_length]))
+			testing.expect_value(t, err, Error.None)
+			testing.expect_value(t, consumed, built)
+		}
+		if !mutated && kind <= 2 {
+			_, consumed, err := packet_decode_v1(input)
+			testing.expect_value(t, err, Error.None)
+			testing.expect_value(t, consumed, built)
+		}
+		for length in short_lengths {
+			packet, consumed, err := packet_decode_v1(input, length)
+			if err != .None {
+				testing.expect_value(t, consumed, 0)
+				continue
+			}
+			accepted += 1
+			testing.expect(t, consumed > 0 && consumed <= len(input))
+			testing.expect(t, fuzz_inside(packet.bytes, input))
+			testing.expect(t, fuzz_inside(packet.token, input))
+			testing.expect(t, fuzz_inside(packet.retry_tag, input))
+			testing.expect(t, fuzz_inside(packet.versions, input))
+			testing.expect(t, fuzz_inside(packet.protected_body, input))
+			testing.expect(t, fuzz_inside(packet.invariant.destination_id, input))
+			testing.expect(t, fuzz_inside(packet.invariant.source_id, input))
+			testing.expect(t, packet.packet_number_offset >= 0 && packet.packet_number_offset <= consumed)
+			testing.expect(t, len(packet.bytes) <= consumed)
+		}
+	}
+	log.infof("packet_decode_v1: %d of %d decodes accepted", accepted, 3 * FUZZ_ROUNDS)
 }

@@ -1,31 +1,13 @@
 package async
 
-// Deferred work: a task hands a job to another thread (an offload pool, a
-// coordinator, an upstream connection) and is woken once when it completes.
-//
-// Ownership:
-//
-// - The waiting task owns the Deferred. deferred_begin ties it to the task;
-//   deferred_destroy detaches it and must run before the task's on_done returns,
-//   and before its runtime is destroyed.
-// - Each producer owns its own Deferred_Producer, never task memory. A producer
-//   may outlive the task and the runtime: deferred_producer_complete after deferred_destroy
-//   wakes nothing. Release every producer with deferred_producer_release, on
-//   any thread.
-// - The task calls deferred_poll on each resume. It reports the completion
-//   once; wakes are coalesced and may be spurious, so a resume where it
-//   reports false is not a completion.
-
 import "base:intrinsics"
 import "base:runtime"
 
-// Shared by a Deferred and its producers; the last of them frees it.
 Deferred_State :: struct {
 	completed:  bool,
 	references: int,
 }
 
-// Owned by the waiting task; see the file comment. The zero value is idle.
 Deferred :: struct {
 	_runtime:  ^Runtime,
 	_signal:   Signal,
@@ -33,16 +15,11 @@ Deferred :: struct {
 	_observed: bool,
 }
 
-// Owned by one producer. It holds its own retained Signal and a reference to
-// the completion flag, so it stays valid after the Deferred has ended.
 Deferred_Producer :: struct {
 	_signal: Signal,
 	_state:  ^Deferred_State,
 }
 
-// Ties d to task on r. task must be the task that will poll d; it may still be
-// unregistered (a wake before registration is lost, but the completion is not).
-// .Already_Initialized if d has begun and not ended.
 deferred_begin :: proc(d: ^Deferred, r: ^Runtime, task: ^Task) -> Error {
 	if d == nil || r == nil || task == nil {
 		return General_Error.Invalid_Config
@@ -58,12 +35,11 @@ deferred_begin :: proc(d: ^Deferred, r: ^Runtime, task: ^Task) -> Error {
 		return allocation
 	}
 
-	s, created := signal_create(r, task)
+	s, signal_error := signal_create(r, task)
 
-	if !created {
-		// Its arguments were checked above: what is left is its allocation.
+	if signal_error != nil {
 		free(state, runtime.heap_allocator())
-		return runtime.Allocator_Error.Out_Of_Memory
+		return signal_error
 	}
 
 	state.references = 1
@@ -76,33 +52,28 @@ deferred_begin :: proc(d: ^Deferred, r: ^Runtime, task: ^Task) -> Error {
 	return {}
 }
 
-// A new producer for d, to hand to another thread. .Not_Initialized if d has
-// not begun or has ended.
 deferred_producer :: proc(d: ^Deferred) -> (Deferred_Producer, Error) {
 	if d == nil || d._state == nil {
 		return {}, .Not_Initialized
 	}
 
-	retained, ok := signal_retain(d._signal)
+	retained, retain_error := signal_retain(d._signal)
 
-	if !ok {
-		return {}, .Not_Initialized
+	if retain_error != nil {
+		return {}, retain_error
 	}
 
 	intrinsics.atomic_add(&d._state.references, 1)
 	return { _signal = retained, _state = d._state }, {}
 }
 
-// Marks the work complete and wakes the task. Any thread. True only for the
-// first completion of the Deferred, from whichever producer: a later call, or
-// a call on a released producer, changes nothing and returns false. It does
-// not release p.
 deferred_producer_complete :: proc(p: ^Deferred_Producer) -> bool {
 	if p == nil || p._state == nil {
 		return false
 	}
 
-	if _, first := intrinsics.atomic_compare_exchange_strong(&p._state.completed, false, true); !first {
+	if _, first := intrinsics.atomic_compare_exchange_strong(&p._state.completed, false, true);
+	   !first {
 		return false
 	}
 
@@ -110,7 +81,6 @@ deferred_producer_complete :: proc(p: ^Deferred_Producer) -> bool {
 	return true
 }
 
-// Releases p. Any thread; idempotent.
 deferred_producer_release :: proc(p: ^Deferred_Producer) {
 	if p == nil {
 		return
@@ -122,8 +92,6 @@ deferred_producer_release :: proc(p: ^Deferred_Producer) {
 	deferred_state_release(state)
 }
 
-// True exactly once: on the first call after the work has completed. Call it
-// on the waiting task.
 deferred_poll :: proc(d: ^Deferred) -> bool {
 	if d == nil || d._state == nil || d._observed {
 		return false
@@ -137,8 +105,6 @@ deferred_poll :: proc(d: ^Deferred) -> bool {
 	return true
 }
 
-// Detaches the task, so no producer can wake it any more, and returns d to the
-// zero value. Call it before the task's on_done returns. Idempotent.
 deferred_destroy :: proc(d: ^Deferred) {
 	if d == nil || d._state == nil {
 		return
@@ -151,13 +117,6 @@ deferred_destroy :: proc(d: ^Deferred) {
 	deferred_state_release(state)
 }
 
-// Submits work to p with a notification that completes d when the job reaches
-// an outcome (succeeded, failed, cancelled or expired). The task then reads the
-// outcome with offload_poll and releases the handle with offload_release.
-// deadline is a runtime Deadline of d's runtime, converted with
-// deadline_to_tick; zero means none. scope and unmanaged_bytes are passed to
-// offload_submit_scoped. On success work is transferred to the pool; on an
-// error both work and d are unchanged.
 offload_submit_deferred :: proc(
 	p: ^Offload_Pool,
 	d: ^Deferred,
@@ -167,23 +126,28 @@ offload_submit_deferred :: proc(
 	unmanaged_bytes: u64 = 0,
 ) -> (
 	Offload_Handle,
-	Offload_Error,
+	Error,
 ) {
 	if d == nil || d._state == nil {
-		return {}, .Invalid_Config
+		return {}, General_Error.Invalid_Config
 	}
 
 	producer, produced := deferred_producer(d)
 
 	if produced != nil {
-		return {}, .Invalid_Config
+		return {}, General_Error.Invalid_Config
 	}
 
 	box, allocation := new(Deferred_Producer, runtime.heap_allocator())
 
 	if allocation != nil || box == nil {
 		deferred_producer_release(&producer)
-		return {}, .Allocation_Failed
+
+		if allocation == nil {
+			return {}, runtime.Allocator_Error.Out_Of_Memory
+		}
+
+		return {}, allocation
 	}
 
 	box^ = producer
@@ -201,13 +165,12 @@ offload_submit_deferred :: proc(
 		scope,
 		unmanaged_bytes,
 	)
-	if error != .None {
-		// A rejected submission leaves the notification with the caller.
+	if error != nil {
 		deferred_notification_drop(box)
 		return {}, error
 	}
 
-	return handle, .None
+	return handle, nil
 }
 
 deferred_notification_wake :: proc(data: rawptr) {

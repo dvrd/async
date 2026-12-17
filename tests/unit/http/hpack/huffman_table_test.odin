@@ -32,9 +32,6 @@ huffman_fast_table_matches_codes :: proc(t: ^testing.T) {
 
 @(test)
 huffman_codes_are_a_complete_prefix_code :: proc(t: ^testing.T) {
-	// RFC 7541 Appendix B: widths 5 to 30, EOS (256) is thirty ones, and the
-	// lengths fill the code space exactly (Kraft equality), so every bit
-	// string is a code, a prefix of one, or padding.
 	space: u64
 	for code, symbol in HUFFMAN_CODES {
 		testing.expectf(t, code.width >= 5 && code.width <= 30, "symbol %d width %d", symbol, code.width)

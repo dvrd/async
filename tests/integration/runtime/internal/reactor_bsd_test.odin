@@ -7,7 +7,6 @@ import "core:sys/posix"
 import "core:testing"
 import "core:time"
 
-// kqueue_collect waits until one token has reported the wanted directions.
 kqueue_collect :: proc(t: ^testing.T, r: ^Reactor, token: u64, wanted: Directions) -> Directions {
 	seen: Directions
 	events: [128]Ready_Event
@@ -27,6 +26,20 @@ kqueue_collect :: proc(t: ^testing.T, r: ^Reactor, token: u64, wanted: Direction
 			testing.expect_value(t, event.token, token)
 			seen += event.directions
 		}
+	}
+
+	return seen
+}
+
+kqueue_drain :: proc(t: ^testing.T, r: ^Reactor, token: u64) -> Directions {
+	seen: Directions
+	events: [128]Ready_Event
+	count, error := reactor_kernel_wait(r, events[:], 100 * time.Millisecond)
+	testing.expect_value(t, error, nil)
+
+	for event in events[:count] {
+		testing.expect_value(t, event.token, token)
+		seen += event.directions
 	}
 
 	return seen
@@ -65,16 +78,30 @@ kqueue_reports_attached_socket_directions_with_its_token :: proc(t: ^testing.T) 
 	defer reactor_kernel_destroy(&r)
 	token := u64(0x1_0000_0007)
 	testing.expect_value(t, reactor_kernel_attach(&r, client, token), nil)
-	testing.expect(t, .Write in kqueue_collect(t, &r, token, {.Write}))
 	sent, send_error := net.send_tcp(peer, {1})
 	testing.expect_value(t, sent, 1)
 	testing.expect_value(t, send_error, nil)
-	testing.expect(t, .Read in kqueue_collect(t, &r, token, {.Read}))
+	seen := kqueue_collect(t, &r, token, {.Read})
+	testing.expect_value(t, seen, Directions{.Read})
+
+	for _ in 0 ..< 3 {
+		sent, send_error = net.send_tcp(client, {2})
+		testing.expect_value(t, sent, 1)
+		testing.expect_value(t, send_error, nil)
+		testing.expect_value(t, kqueue_drain(t, &r, token), Directions{})
+	}
+
+	testing.expect_value(t, reactor_kernel_arm_write(&r, client, token), nil)
+	testing.expect_value(t, kqueue_collect(t, &r, token, {.Write}), Directions{.Write})
+
+	sent, send_error = net.send_tcp(client, {3})
+	testing.expect_value(t, sent, 1)
+	testing.expect_value(t, send_error, nil)
+	testing.expect_value(t, kqueue_drain(t, &r, token), Directions{})
 	testing.expect(t, reactor_kernel_attach(&r, net.TCP_Socket(-1), token) != nil)
+	testing.expect(t, reactor_kernel_arm_write(&r, net.TCP_Socket(-1), token) != nil)
 }
 
-// kqueue drops a descriptor's filters when it closes, a dup included, so a
-// reused dup number attaches again with the new token; detach changes nothing.
 @(test)
 kqueue_reused_dup_number_attaches_again :: proc(t: ^testing.T) {
 	socket, socket_error := net.make_unbound_udp_socket(.IP4)

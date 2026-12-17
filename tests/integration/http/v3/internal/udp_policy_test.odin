@@ -28,6 +28,7 @@ h3_server_and_standalone_publish_nonfragmenting_sockets :: proc(t: ^testing.T) {
 		testing.expectf(t, udp_close_on_exec(listener.socket), "the listener's %v socket is close-on-exec", family)
 		live := new(Live)
 		defer free(live)
+		defer live_slots_free(live)
 		live.config = {
 			endpoint    = endpoint,
 			get_certificate = h3_test_get_certificate,
@@ -42,8 +43,6 @@ h3_server_and_standalone_publish_nonfragmenting_sockets :: proc(t: ^testing.T) {
 	}
 }
 
-// Whether socket is close-on-exec (FD_CLOEXEC), so a child process started
-// with exec does not inherit it. Every UDP socket the capsule creates is.
 udp_close_on_exec :: proc(socket: net.UDP_Socket) -> bool {
 	when ODIN_OS == .Windows {
 		return true

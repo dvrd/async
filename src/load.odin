@@ -1,28 +1,21 @@
 package async
 
-// A per-server count of bytes no budget scope charges: TLS, Stream staging,
-// an unmanaged HTTP/2 connection and HTTP/3. mem.free does not pass the size,
-// so each block carries its size in a header placed immediately before the
-// pointer the caller sees. Free is then one subtraction and one backing free.
-// A linked list of allocations would be the budget Binding's find_header walk,
-// which stays per connection and is not used here.
-//
-// The header records the backing allocator. A Load_Source's backing may change
-// after a block was allocated (a connection's stream and its HTTP/2 facade can
-// use different allocators); free follows the header, not the source.
-// The requested size is what the gauge counts, not the alignment padding.
-
 import "core:mem"
 import "core:sync"
+import "budget"
+import http2 "http/v2"
+import rt "runtime"
 
-// Bytes held. Adds and subtracts are atomic. Do not move it while a source
-// or a header still points at it.
+LOAD_GAUGE_SHARDS :: 16
+
 Load_Gauge :: struct {
+	shards: [LOAD_GAUGE_SHARDS]Load_Gauge_Shard,
+}
+
+Load_Gauge_Shard :: struct #align (64) {
 	bytes: i64,
 }
 
-// One counting allocator. Do not move it while an allocator's data points at
-// it. gauge is the server's counter; backing allocates the real blocks.
 Load_Source :: struct {
 	gauge:   ^Load_Gauge,
 	backing: mem.Allocator,
@@ -42,16 +35,25 @@ load_allocator :: proc(source: ^Load_Source) -> mem.Allocator {
 
 load_gauge_add :: proc(gauge: ^Load_Gauge, n: i64) {
 	if gauge != nil && n != 0 {
-		sync.atomic_add(&gauge.bytes, n)
+		shard := &gauge.shards[rt.current_worker() % LOAD_GAUGE_SHARDS]
+		sync.atomic_add(&shard.bytes, n)
 	}
+}
+
+load_gauge_bytes :: proc(gauge: ^Load_Gauge) -> i64 {
+	n: i64
+
+	for &shard in gauge.shards {
+		n += sync.atomic_load(&shard.bytes)
+	}
+
+	return max(n, 0)
 }
 
 load_header :: proc(user: rawptr) -> ^Load_Header {
 	return cast(^Load_Header)(uintptr(user) - size_of(Load_Header))
 }
 
-// total is the backing allocation: the header, the caller's bytes and enough
-// padding to align the pointer the caller sees (and, with it, the header).
 load_span :: proc(size, alignment: int) -> (total, user_align: int, ok: bool) {
 	if size < 0 || alignment < 1 || !mem.is_power_of_two(uintptr(alignment)) {
 		return 0, 0, false
@@ -67,7 +69,12 @@ load_span :: proc(size, alignment: int) -> (total, user_align: int, ok: bool) {
 	return size + overhead, user_align, true
 }
 
-load_alloc :: proc(source: ^Load_Source, size, alignment: int, zeroed: bool) -> ([]u8, mem.Allocator_Error) {
+load_alloc :: proc(
+	source: ^Load_Source,
+	size,
+	alignment: int,
+	zeroed: bool,
+) -> ([]u8, mem.Allocator_Error) {
 	if source == nil || source.backing.procedure == nil {
 		return nil, .Invalid_Argument
 	}
@@ -79,7 +86,9 @@ load_alloc :: proc(source: ^Load_Source, size, alignment: int, zeroed: bool) -> 
 	total, user_align, ok := load_span(size, alignment)
 
 	if !ok {
-		return nil, .Invalid_Argument if size < 0 || alignment < 1 || !mem.is_power_of_two(uintptr(alignment)) else .Out_Of_Memory
+		return nil, .Invalid_Argument if size < 0 ||
+			alignment < 1 ||
+			!mem.is_power_of_two(uintptr(alignment)) else .Out_Of_Memory
 	}
 
 	storage: []u8
@@ -87,7 +96,11 @@ load_alloc :: proc(source: ^Load_Source, size, alignment: int, zeroed: bool) -> 
 	if zeroed {
 		storage, allocation = mem.alloc_bytes(total, align_of(Load_Header), source.backing)
 	} else {
-		storage, allocation = mem.alloc_bytes_non_zeroed(total, align_of(Load_Header), source.backing)
+		storage, allocation = mem.alloc_bytes_non_zeroed(
+			total,
+			align_of(Load_Header),
+			source.backing,
+		)
 		if allocation == .Mode_Not_Implemented {
 			storage, allocation = mem.alloc_bytes(total, align_of(Load_Header), source.backing)
 		}
@@ -114,11 +127,6 @@ load_alloc :: proc(source: ^Load_Source, size, alignment: int, zeroed: bool) -> 
 	}
 
 	result := ([^]u8)(user)[:size]
-
-	if zeroed {
-		mem.zero_slice(result)
-	}
-
 	load_gauge_add(source.gauge, i64(size))
 
 	return result, nil
@@ -136,7 +144,6 @@ load_free :: proc(user: rawptr) -> mem.Allocator_Error {
 	backing := header.backing
 	load_gauge_add(gauge, -i64(size))
 	if error := mem.free(base, backing); error != nil {
-		// A backing free that fails does not take the block. Put the bytes back.
 		load_gauge_add(gauge, i64(size))
 		return error
 	}
@@ -144,7 +151,14 @@ load_free :: proc(user: rawptr) -> mem.Allocator_Error {
 	return nil
 }
 
-load_resize :: proc(source: ^Load_Source, old_memory: rawptr, old_size, size, alignment: int, zeroed: bool) -> ([]u8, mem.Allocator_Error) {
+load_resize :: proc(
+	source: ^Load_Source,
+	old_memory: rawptr,
+	old_size,
+	size,
+	alignment: int,
+	zeroed: bool,
+) -> ([]u8, mem.Allocator_Error) {
 	if old_memory == nil {
 		if old_size != 0 {
 			return nil, .Invalid_Argument
@@ -248,4 +262,184 @@ load_allocator_proc :: proc(
 	}
 
 	return nil, .Mode_Not_Implemented
+}
+
+REQUEST_BLOCK_BYTES :: 4096
+
+Block_Pools :: struct {
+	blocks:    budget.Sharded_Pool,
+	large:     budget.Sharded_Pool,
+	buffers:   budget.Sharded_Pool,
+	pairs:     budget.Sharded_Pool,
+	h2_buffers: budget.Sharded_Pool,
+	h2_extensions: budget.Sharded_Pool,
+	storage:   []budget.Block_Pool,
+	allocator: mem.Allocator,
+	gauge:     ^Load_Gauge,
+	counted:   i64,
+}
+
+Block_Pools_Regions :: struct {
+	blocks, large, buffers, pairs: []u8,
+	h2_buffers:                    []u8,
+	h2_extensions:                 []u8,
+	request_bytes, buffer_bytes:   int,
+	h2_buffer_bytes:               int,
+}
+
+block_pools_init :: proc(
+	p: ^Block_Pools,
+	gauge: ^Load_Gauge,
+	workers: int,
+	regions: Block_Pools_Regions,
+	allocator: mem.Allocator,
+) -> budget.Error {
+	assert(workers > 0)
+	assert(regions.request_bytes >= REQUEST_BLOCK_BYTES)
+	assert(regions.buffer_bytes >= H1_OUT_BYTES)
+	storage := make([]budget.Block_Pool, 6 * workers, allocator) or_return
+	p^ = { storage = storage, allocator = allocator, gauge = gauge }
+	initialized := budget.sharded_pool_init(
+		&p.blocks,
+		regions.blocks,
+		REQUEST_BLOCK_BYTES,
+		storage[:workers],
+		len(regions.blocks) / REQUEST_BLOCK_BYTES,
+	)
+
+	if initialized == .None {
+		initialized = budget.sharded_pool_init(
+			&p.large,
+			regions.large,
+			regions.request_bytes,
+			storage[workers:][:workers],
+		)
+	}
+
+	if initialized == .None {
+		initialized = budget.sharded_pool_init(
+			&p.buffers,
+			regions.buffers,
+			regions.buffer_bytes,
+			storage[2 * workers:][:workers],
+		)
+	}
+
+	if initialized == .None {
+		initialized = budget.sharded_pool_init(
+			&p.pairs,
+			regions.pairs,
+			http2.LIFETIME_PAIR_BYTES,
+			storage[3 * workers:][:workers],
+			len(regions.pairs) / http2.LIFETIME_PAIR_BYTES,
+		)
+	}
+
+	if initialized == .None && len(regions.h2_buffers) > 0 {
+		initialized = budget.sharded_pool_init(
+			&p.h2_buffers,
+			regions.h2_buffers,
+			regions.h2_buffer_bytes,
+			storage[4 * workers:][:workers],
+			len(regions.h2_buffers) / regions.h2_buffer_bytes,
+		)
+	}
+
+	if initialized == .None && len(regions.h2_extensions) > 0 {
+		initialized = budget.sharded_pool_init(
+			&p.h2_extensions,
+			regions.h2_extensions,
+			SERVER_H2_EXTENSION_BYTES,
+			storage[5 * workers:],
+			len(regions.h2_extensions) / SERVER_H2_EXTENSION_BYTES,
+		)
+	}
+
+	if initialized != .None {
+		delete(storage, allocator)
+		p^ = {}
+		return initialized
+	}
+
+	for &pool, index in p.blocks.pools {
+		shard := &gauge.shards[(index + 1) % LOAD_GAUGE_SHARDS].bytes
+		pool.gauge = shard
+		pool.large = &p.large.pools[index]
+		p.large.pools[index].gauge = shard
+		p.buffers.pools[index].gauge = shard
+		p.pairs.pools[index].gauge = shard
+		if p.h2_buffers.pools != nil do p.h2_buffers.pools[index].gauge = shard
+		if p.h2_extensions.pools != nil do p.h2_extensions.pools[index].gauge = shard
+	}
+
+	p.counted = i64(len(regions.blocks) + len(regions.large) + len(regions.buffers))
+	p.counted += i64(len(regions.pairs) + len(regions.h2_buffers) + len(regions.h2_extensions))
+	sync.atomic_add(&gauge.shards[0].bytes, p.counted)
+	return nil
+}
+
+block_pools_destroy :: proc(p: ^Block_Pools) {
+	if p.storage == nil {
+		return
+	}
+
+	budget.sharded_pool_destroy(&p.blocks)
+	budget.sharded_pool_destroy(&p.large)
+	budget.sharded_pool_destroy(&p.buffers)
+	budget.sharded_pool_destroy(&p.pairs)
+	if p.h2_buffers.pools != nil do budget.sharded_pool_destroy(&p.h2_buffers)
+	if p.h2_extensions.pools != nil do budget.sharded_pool_destroy(&p.h2_extensions)
+	sync.atomic_sub(&p.gauge.shards[0].bytes, p.counted)
+	delete(p.storage, p.allocator)
+	p^ = {}
+}
+
+block_pools_current :: proc(p: ^Block_Pools) -> ^budget.Block_Pool {
+	worker := int(rt.current_worker())
+
+	if worker < 1 || worker > len(p.blocks.pools) {
+		return nil
+	}
+
+	return &p.blocks.pools[worker - 1]
+}
+
+block_pools_pairs :: proc(p: ^Block_Pools) -> ^budget.Block_Pool {
+	worker := int(rt.current_worker())
+
+	if worker < 1 || worker > len(p.pairs.pools) {
+		return nil
+	}
+
+	return &p.pairs.pools[worker - 1]
+}
+
+block_pools_h2_buffers :: proc(p: ^Block_Pools) -> ^budget.Block_Pool {
+	worker := int(rt.current_worker())
+
+	if worker < 1 || worker > len(p.h2_buffers.pools) {
+		return nil
+	}
+
+	return &p.h2_buffers.pools[worker - 1]
+}
+
+block_pools_h2_extensions :: proc(p: ^Block_Pools) -> ^budget.Block_Pool {
+	worker := int(rt.current_worker())
+
+	if worker < 1 || worker > len(p.h2_extensions.pools) {
+		return nil
+	}
+
+	return &p.h2_extensions.pools[worker - 1]
+}
+
+block_pools_buffers :: proc(p: ^Block_Pools) -> ^budget.Block_Pool {
+	worker := int(rt.current_worker())
+
+	if worker < 1 || worker > len(p.buffers.pools) {
+		return nil
+	}
+
+	return &p.buffers.pools[worker - 1]
 }

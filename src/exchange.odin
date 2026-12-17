@@ -26,29 +26,24 @@ Exchange_Submit_Result :: enum {
 	Budget_Rejected,
 }
 
+EXCHANGE_DEFAULT_CHUNK_CAPACITY :: 4
+
+EXCHANGE_DEFAULT_MAX_RETAINED_BYTES :: 64 * 1024
+
 Exchange_Config :: struct {
-	// Zero selects four slots, 64 KiB retained backing, 8 MiB total body,
-	// 16 KiB header bytes and 128 headers. These are independent limits.
-	chunk_capacity:                int,
-	max_retained_bytes:            int,
-	max_body_bytes:                i64,
-	max_header_bytes, max_headers: int,
-	// Optional retained hierarchy; zero preserves unmanaged compatibility.
-	scope:                         budget.Scope,
+	chunk_capacity:         int,
+	max_retained_bytes:     int,
+	max_response_body_bytes: i64,
+	max_header_bytes:       int,
+	max_headers:            int,
+	scope:                  budget.Scope,
 }
 
-// A response body a handler produces. Named Exchange_Body because Exchange
-// alone would read as the client's exchange.
-//
-// One serialized application request/response lifetime. It stores only the
-// request method; no borrowed request arena, socket or stream table is retained.
-// Do not copy owning values, mutate internal fields or call concurrently.
 Exchange_Body :: struct {
 	state:            Exchange_State,
 	request_method:   http.Method,
 	response_status:  int,
 	produced_bytes:   i64,
-	// Why exchange_fail ended it: an HTTP_Error such as Invalid_Content_Length.
 	failure:          Error,
 	_config:          Exchange_Config,
 	_allocator:       mem.Allocator,
@@ -57,14 +52,32 @@ Exchange_Body :: struct {
 	_body:            owned.Queue,
 	_body_allowed:    bool,
 	_managed:         bool,
-	// The exchange's operation: its scope and the Binding that charges it.
 	_tree:            budget.Scope_Tree,
 	_stream:          budget.Lease,
 	_charges:         []budget.Lease,
 	_admission_error: budget.Scope_Error,
+	_notify:          Exchange_Notify,
+	_notify_user:     rawptr,
 }
 
-exchange_init :: proc(exchange: ^Exchange_Body, method: http.Method, config: Exchange_Config = {}, allocator := context.allocator) -> Error {
+Exchange_Notify :: #type proc(user: rawptr)
+
+exchange_notify_set :: proc(exchange: ^Exchange_Body, notify: Exchange_Notify, user: rawptr) {
+	exchange._notify, exchange._notify_user = notify, user
+}
+
+exchange_notify :: proc(exchange: ^Exchange_Body) {
+	if exchange._notify != nil {
+		exchange._notify(exchange._notify_user)
+	}
+}
+
+exchange_init :: proc(
+	exchange: ^Exchange_Body,
+	method: http.Method,
+	config: Exchange_Config = {},
+	allocator := context.allocator,
+) -> Error {
 	if exchange == nil || exchange.state != .Uninitialized {
 		return .Wrong_Phase
 	}
@@ -76,15 +89,15 @@ exchange_init :: proc(exchange: ^Exchange_Body, method: http.Method, config: Exc
 	limits := config
 
 	if limits.chunk_capacity == 0 {
-		limits.chunk_capacity = 4
+		limits.chunk_capacity = EXCHANGE_DEFAULT_CHUNK_CAPACITY
 	}
 
 	if limits.max_retained_bytes == 0 {
-		limits.max_retained_bytes = 64 * 1024
+		limits.max_retained_bytes = EXCHANGE_DEFAULT_MAX_RETAINED_BYTES
 	}
 
-	if limits.max_body_bytes == 0 {
-		limits.max_body_bytes = http.DEFAULT_MAX_BODY_SIZE
+	if limits.max_response_body_bytes == 0 {
+		limits.max_response_body_bytes = http.DEFAULT_MAX_BODY_SIZE
 	}
 
 	if limits.max_header_bytes == 0 {
@@ -97,7 +110,7 @@ exchange_init :: proc(exchange: ^Exchange_Body, method: http.Method, config: Exc
 
 	if limits.chunk_capacity < 1 { return General_Error.Invalid_Config }
 	if limits.max_retained_bytes < 0 { return General_Error.Invalid_Config }
-	if limits.max_body_bytes < 0 { return General_Error.Invalid_Config }
+	if limits.max_response_body_bytes < 0 { return General_Error.Invalid_Config }
 	if limits.max_header_bytes < 0 { return General_Error.Invalid_Config }
 	if limits.max_header_bytes > http.MAX_HEADER_SIZE { return General_Error.Invalid_Config }
 	if limits.max_headers < 0 { return General_Error.Invalid_Config }
@@ -137,7 +150,11 @@ exchange_init :: proc(exchange: ^Exchange_Body, method: http.Method, config: Exc
 	}
 
 	if candidate._managed {
-		charges, allocation := exchange_allocate_slice(&candidate, budget.Lease, limits.chunk_capacity)
+		charges, allocation := exchange_allocate_slice(
+			&candidate,
+			budget.Lease,
+			limits.chunk_capacity,
+		)
 
 		if allocation != nil {
 			exchange_release_storage(&candidate)
@@ -152,9 +169,6 @@ exchange_init :: proc(exchange: ^Exchange_Body, method: http.Method, config: Exc
 	return {}
 }
 
-// Commit one final response head. Both header table and strings are copied into
-// bounded storage, so the application's request/header arena can end afterward.
-// Invalid input or allocation failure leaves exchange Awaiting_Head, unchanged.
 exchange_respond :: proc(exchange: ^Exchange_Body, head: http.Response_Head) -> Error {
 	if exchange == nil || exchange.state != .Awaiting_Head {
 		return .Wrong_Phase
@@ -164,9 +178,6 @@ exchange_respond :: proc(exchange: ^Exchange_Body, head: http.Response_Head) -> 
 		return HTTP_Error.Invalid_Status
 	}
 
-	// A 426 names the protocols it requires in Upgrade (RFC 9110 section
-	// 15.5.22). The HTTP/1 encoders require the field and write it; an adapter
-	// for a later version leaves it out, as it does every connection field.
 	if error := http.response_head_validate(
 		head,
 		exchange._config.max_header_bytes,
@@ -176,13 +187,15 @@ exchange_respond :: proc(exchange: ^Exchange_Body, head: http.Response_Head) -> 
 		return http_cause(error)
 	}
 
-	body_allowed := http.response_body_allowed(head.status, http.method_text(exchange.request_method))
+	body_allowed := http.response_body_allowed(
+		head.status,
+		http.method_text(exchange.request_method),
+	)
 
-	if body_allowed && head.content_length > exchange._config.max_body_bytes {
+	if body_allowed && head.content_length > exchange._config.max_response_body_bytes {
 		return HTTP_Error.Body_Oversized
 	}
 
-	// Validation has bounded the sum to max_header_bytes, before any allocation.
 	bytes := 0
 
 	for header in head.headers {
@@ -222,17 +235,20 @@ exchange_respond :: proc(exchange: ^Exchange_Body, head: http.Response_Head) -> 
 	exchange._body_allowed = body_allowed
 	exchange.response_status = head.status
 	exchange.state = .Producing
+	exchange_notify(exchange)
 
 	return {}
 }
 
-// All rejection paths preserve the caller's owner. Total content length counts
-// payload bytes, while the underlying queue separately charges retained backing.
 exchange_submit :: proc(exchange: ^Exchange_Body, chunk: ^owned.Chunk) -> Exchange_Submit_Result {
 	return exchange_submit_backing(exchange, chunk, {})
 }
 
-exchange_submit_backing :: proc(exchange: ^Exchange_Body, chunk: ^owned.Chunk, backing: Exchange_Backing) -> Exchange_Submit_Result {
+exchange_submit_backing :: proc(
+	exchange: ^Exchange_Body,
+	chunk: ^owned.Chunk,
+	backing: Exchange_Backing,
+) -> Exchange_Submit_Result {
 	if exchange == nil || chunk == nil {
 		return .Invalid
 	}
@@ -253,11 +269,12 @@ exchange_submit_backing :: proc(exchange: ^Exchange_Body, chunk: ^owned.Chunk, b
 
 	bytes := i64(len(chunk.data))
 
-	if bytes > exchange._config.max_body_bytes - exchange.produced_bytes {
+	if bytes > exchange._config.max_response_body_bytes - exchange.produced_bytes {
 		return .Limit_Exceeded
 	}
 
-	if exchange._head.content_length >= 0 && bytes > exchange._head.content_length - exchange.produced_bytes {
+	if exchange._head.content_length >= 0 &&
+	   bytes > exchange._head.content_length - exchange.produced_bytes {
 		return .Length_Exceeded
 	}
 
@@ -267,15 +284,12 @@ exchange_submit_backing :: proc(exchange: ^Exchange_Body, chunk: ^owned.Chunk, b
 		return .Closed
 	}
 
-	// A chunk larger than the queue ever holds is refused outright: draining
-	// would never make room for it, so backpressure would never end.
 	if len(chunk.storage) > queue.byte_limit {
 		return .Limit_Exceeded
 	}
 
-	if queue.count == len(queue.slots) || len(chunk.storage) > queue.byte_limit - queue.retained_bytes {
-		return .Backpressure
-	}
+	if queue.count == len(queue.slots) { return .Backpressure }
+	if len(chunk.storage) > queue.byte_limit - queue.retained_bytes { return .Backpressure }
 
 	admission, result := exchange_admit_backing(exchange, chunk, backing)
 
@@ -283,12 +297,8 @@ exchange_submit_backing :: proc(exchange: ^Exchange_Body, chunk: ^owned.Chunk, b
 		return result
 	}
 
-	// No callback, allocation or fallible admission follows the budget change.
-	// Serialized ownership and the validated free slot make this move infallible.
 	index := (queue.head + queue.count) % len(queue.slots)
 	cost := len(chunk.storage)
-	// The move stays outside the assertion: a disabled assert drops its
-	// argument, and the chunk with it.
 	moved := owned.move(&queue.slots[index], chunk)
 	assert(moved)
 	queue.count += 1
@@ -298,13 +308,12 @@ exchange_submit_backing :: proc(exchange: ^Exchange_Body, chunk: ^owned.Chunk, b
 	}
 
 	exchange.produced_bytes += bytes
+	exchange_notify(exchange)
 	budget.release_scope(&admission.previous)
 
 	return .Accepted
 }
 
-// Production completion is distinct from transport completion. Retained chunks
-// are not released here; a consumer must explicitly release its final-use data.
 exchange_finish :: proc(exchange: ^Exchange_Body) -> Error {
 	if exchange == nil {
 		return .Wrong_Phase
@@ -326,13 +335,11 @@ exchange_finish :: proc(exchange: ^Exchange_Body) -> Error {
 	}
 
 	exchange.state = .Finishing
+	exchange_notify(exchange)
 
 	return {}
 }
 
-// These views are borrowed and immutable. They expire on exchange_complete, exchange_cancel, exchange_fail
-// or exchange_destroy; a body view additionally expires on exchange_release_body. Copying the
-// returned head does not transfer ownership of its headers/strings.
 exchange_head :: proc(exchange: ^Exchange_Body) -> (http.Response_Head, bool) {
 	if !exchange_serving(exchange) {
 		return {}, false
@@ -366,12 +373,56 @@ exchange_release_body :: proc(exchange: ^Exchange_Body) -> bool {
 		exchange._charges[index] = {}
 	}
 
-	// Release callbacks may reenter terminal teardown. Touch no exchange after
-	// invoking them; the detached charge persists through physical release.
 	released := owned.queue_release_front(&exchange._body)
 	budget.release(&charge)
 
 	return released
+}
+
+exchange_body_chunk :: proc(exchange: ^Exchange_Body) -> (^owned.Chunk, bool) {
+	if !exchange_serving(exchange) || exchange._body.count == 0 {
+		return nil, false
+	}
+
+	return &exchange._body.slots[exchange._body.head], true
+}
+
+exchange_take_body :: proc(
+	exchange: ^Exchange_Body,
+	destination: ^owned.Chunk,
+) -> (
+	charge: budget.Lease,
+	ok: bool,
+) {
+	if !exchange_serving(exchange) || exchange._body.count == 0 {
+		return {}, false
+	}
+
+	index := exchange._body.head
+
+	if !owned.queue_take_front(&exchange._body, destination) {
+		return {}, false
+	}
+
+	if exchange._managed {
+		charge = exchange._charges[index]
+		exchange._charges[index] = {}
+	}
+
+	return charge, true
+}
+
+exchange_return_body :: proc(
+	exchange: ^Exchange_Body,
+	source: ^owned.Chunk,
+	charge: budget.Lease,
+) {
+	returned := owned.queue_return_front(&exchange._body, source)
+	assert(returned == .Accepted)
+
+	if exchange._managed {
+		exchange._charges[exchange._body.head] = charge
+	}
 }
 
 exchange_serving :: proc(exchange: ^Exchange_Body) -> bool {
@@ -386,8 +437,6 @@ exchange_retained_bytes :: proc(exchange: ^Exchange_Body) -> int {
 	return exchange._body.retained_bytes
 }
 
-// The driver calls exchange_complete only after consuming the head and finishing final
-// use of all chunks. This is not itself evidence of remote application delivery.
 exchange_complete :: proc(exchange: ^Exchange_Body) -> Error {
 	if exchange == nil || exchange.state != .Finishing {
 		return .Wrong_Phase
@@ -409,6 +458,7 @@ exchange_cancel :: proc(exchange: ^Exchange_Body) -> bool {
 	}
 
 	exchange.state = .Cancelled
+	exchange_notify(exchange)
 	exchange_release_storage(exchange)
 
 	return true
@@ -421,6 +471,7 @@ exchange_fail :: proc(exchange: ^Exchange_Body, reason: Error) -> bool {
 
 	exchange.failure = reason
 	exchange.state = .Failed
+	exchange_notify(exchange)
 	exchange_release_storage(exchange)
 
 	return true
@@ -431,8 +482,6 @@ exchange_destroy :: proc(exchange: ^Exchange_Body) {
 		return
 	}
 
-	// Move ownership to locals before callbacks. Reentrant teardown sees an
-	// empty owner and cannot release accepted chunks or metadata twice.
 	old := exchange^
 	exchange^ = {}
 	exchange_release_storage(&old)
@@ -441,13 +490,18 @@ exchange_destroy :: proc(exchange: ^Exchange_Body) {
 exchange_active :: proc(exchange: ^Exchange_Body) -> bool {
 	return(
 		exchange != nil &&
-		(exchange.state == .Awaiting_Head || exchange.state == .Producing || exchange.state == .Finishing) \
+		(
+			exchange.state == .Awaiting_Head ||
+				exchange.state == .Producing ||
+				exchange.state == .Finishing
+		) \
 	)
 }
 
 exchange_release_storage :: proc(exchange: ^Exchange_Body) {
 	queue := exchange._body
-	headers, storage, allocator := exchange._head.headers, exchange._head_storage, exchange._allocator
+	headers, storage, allocator := exchange._head.headers, exchange._head_storage,
+		exchange._allocator
 	charges, tree, stream := exchange._charges, exchange._tree, exchange._stream
 	exchange._body = {}
 	exchange._head = {}
@@ -457,7 +511,6 @@ exchange_release_storage :: proc(exchange: ^Exchange_Body) {
 	exchange._tree = {}
 	exchange._stream = {}
 	exchange._managed = false
-	// All owners detach before callbacks; reentrant teardown is harmless.
 	owned.queue_destroy(&queue)
 
 	for &charge in charges {
@@ -474,10 +527,6 @@ exchange_release_storage :: proc(exchange: ^Exchange_Body) {
 	budget.release(&stream)
 }
 
-// Custom chunks identify individually charged whole backing, or assert that
-// release physically frees the entire storage. Return-to-pool is not a free.
-// Storage already charged within a scope covering the exchange's scope, such
-// as an arena charged to it, sets allocator_scope and is not charged again.
 Exchange_Backing :: budget.Chunk_Backing
 
 exchange_prepare_resources :: proc(item: ^Exchange_Body) -> Error {
@@ -493,9 +542,11 @@ exchange_prepare_resources :: proc(item: ^Exchange_Body) -> Error {
 	}
 
 	item._stream = lease
-	// A managed allocator must already charge a scope covering the exchange's;
-	// any other allocator gets a Binding on the exchange's scope.
-	allocator, allocation := budget.scope_tree_adopt_operation(&item._tree, item._config.scope, item._allocator)
+	allocator, allocation := budget.scope_tree_adopt_operation(
+		&item._tree,
+		item._config.scope,
+		item._allocator,
+	)
 
 	if allocation != nil {
 		return exchange_resource_error(allocation)
@@ -511,7 +562,6 @@ exchange_allocate_slice :: proc(item: ^Exchange_Body, $T: typeid, count: int) ->
 		return nil, General_Error.Invalid_Config
 	}
 
-	// A managed allocator reports the scope's refusal rather than Out_Of_Memory.
 	bytes, error := budget.allocate_pinned(item._allocator, count * size_of(T), align_of(T))
 
 	if error != nil {
@@ -524,8 +574,6 @@ exchange_allocate_slice :: proc(item: ^Exchange_Body, $T: typeid, count: int) ->
 exchange_resource_error :: proc(error: budget.Error) -> Error {
 	switch cause in error {
 	case budget.Scope_Error:
-		// A scope the caller configured wrongly is not a refusal, nor is the
-		// scope's own allocation.
 		#partial switch cause {
 		case .Invalid_Config, .Invalid_Handle, .Foreign_Root:
 			return General_Error.Invalid_Config
@@ -553,7 +601,11 @@ Exchange_Chunk_Admission :: struct {
 	previous: budget.Scope,
 }
 
-exchange_admit_backing :: proc(item: ^Exchange_Body, chunk: ^owned.Chunk, backing: Exchange_Backing) -> (Exchange_Chunk_Admission, Exchange_Submit_Result) {
+exchange_admit_backing :: proc(
+	item: ^Exchange_Body,
+	chunk: ^owned.Chunk,
+	backing: Exchange_Backing,
+) -> (Exchange_Chunk_Admission, Exchange_Submit_Result) {
 	scope: budget.Scope
 	if item._managed {
 		scope = item._config.scope
@@ -578,7 +630,6 @@ exchange_admit_backing :: proc(item: ^Exchange_Body, chunk: ^owned.Chunk, backin
 	return { lease = lease, previous = previous }, .Accepted
 }
 
-// Last scope rejection; local payload/queue limits remain separate results.
 exchange_admission_error :: proc(item: ^Exchange_Body) -> budget.Scope_Error {
 	if item == nil {
 		return .Invalid_Handle

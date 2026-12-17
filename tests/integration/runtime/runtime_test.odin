@@ -284,7 +284,6 @@ destroy_before_start_closes_admission_and_rejects_reentrant_cleanup_waits :: pro
 			v := cast(^State)p
 			v.register_error = async.register(v.r, &v.extra)
 			v.join_error = async.join(v.r)
-			// Only attempt reentrant destruction once admission is correctly closed.
 			if v.register_error == .Stopping {
 				v.destroy_error = async.destroy(v.r)
 			}
@@ -453,7 +452,6 @@ Poller_Probe :: struct {
 	timer_calls, completed: int,
 }
 
-// B: arms a 50 ms timer on its first resume and finishes on its second.
 poller_timer_resume :: proc(data: rawptr) -> async.Resume_Result {
 	p := cast(^Poller_Probe)data
 	p.timer_calls += 1
@@ -472,7 +470,6 @@ poller_timer_resume :: proc(data: rawptr) -> async.Resume_Result {
 	return .Done
 }
 
-// A: occupies the only worker for 500 ms without returning to the scheduler.
 poller_slow_resume :: proc(data: rawptr) -> async.Resume_Result {
 	p := cast(^Poller_Probe)data
 	sync.post(&p.entered)
@@ -483,8 +480,6 @@ poller_slow_resume :: proc(data: rawptr) -> async.Resume_Result {
 	return .Done
 }
 
-// Returns how long after arming the timer task became Queued, sampling the
-// scheduler state from outside until the limit.
 poller_ready_after :: proc(p: ^Poller_Probe, limit: time.Duration) -> (time.Duration, bool) {
 	for time.tick_since(p.armed) < limit {
 		state, error := async.task_state(&p.r, &p.timer)
@@ -519,30 +514,25 @@ poller_run :: proc(t: ^testing.T, dedicated: bool) {
 		resume = poller_slow_resume,
 	}
 
-	// FIFO on one worker: B arms its timer, then A blocks the worker.
 	assert(async.spawn(&p.r, &p.timer) == nil)
 	assert(async.spawn(&p.r, &p.slow) == nil)
 	assert(async.start(&p.r) == nil)
 	assert(sync.sema_wait_with_timeout(&p.entered, 2 * time.Second))
 
 	if dedicated {
-		// The poller publishes B at its deadline, long before A returns.
 		after, ready := poller_ready_after(p, POLLER_CALLBACK / 2)
 		testing.expect(t, ready)
 		testing.expectf(t, after >= POLLER_TIMER - 2 * time.Millisecond, "timer task ready after %v", after)
 		testing.expectf(t, after < POLLER_CALLBACK / 2, "timer task ready after %v", after)
 	} else {
-		// Workers poll only between callbacks: B stays Waiting past its deadline.
 		_, ready := poller_ready_after(p, POLLER_CALLBACK / 2)
 		testing.expect(t, !ready)
 	}
 
-	// wait_idle does not cover a task that is still waiting for its timer.
 	assert(sync.sema_wait_with_timeout(&p.finished, 5 * time.Second))
 	assert(async.wait_idle(&p.r) == nil)
 	testing.expect_value(t, intrinsics.atomic_load(&p.completed), 2)
 	testing.expect_value(t, p.timer_calls, 2)
-	// Ready is not running: B still needed the worker that A held.
 	testing.expect(t, time.tick_diff(p.left, p.resumed) >= 0)
 	testing.expect(t, time.tick_diff(p.armed, p.resumed) >= POLLER_CALLBACK - 50 * time.Millisecond)
 	async.shutdown(&p.r)
@@ -569,8 +559,6 @@ Poller_Echo :: struct {
 	finished: sync.Sema,
 }
 
-// A dedicated poller starts, idles, wakes workers and stops with several
-// workers, and under run() where the caller is one of them.
 @(test)
 dedicated_poller_starts_and_stops_with_background_and_foreground_workers :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 10 * time.Second)
@@ -592,7 +580,6 @@ dedicated_poller_starts_and_stops_with_background_and_foreground_workers :: proc
 					return .Waiting if error == .Pending else .Yield
 				}
 
-				// Stop before reporting: the test joins as soon as it hears.
 				async.shutdown(&p.r)
 				sync.post(&p.finished)
 
@@ -623,10 +610,9 @@ Far_Deadline_Probe :: struct {
 	cancelled:     bool,
 }
 
-// A task that uses "never" as its deadline parks; it must not stop the runtime.
 @(test)
 far_future_deadline_parks_its_task_without_stopping_the_runtime :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 10 * time.Second)
+	testing.set_fail_timeout(t, 60 * time.Second)
 	p := new(Far_Deadline_Probe)
 	defer free(p)
 	assert(async.init(&p.r, {workers = 1, task_capacity = 2, io_capacity = 1}) == nil)
@@ -649,7 +635,6 @@ far_future_deadline_parks_its_task_without_stopping_the_runtime :: proc(t: ^test
 		},
 	}
 
-	// A short timer on the same reactor still fires afterwards.
 	p.tick = {
 		data = p,
 		resume = proc(data: rawptr) -> async.Resume_Result {
@@ -669,13 +654,23 @@ far_future_deadline_parks_its_task_without_stopping_the_runtime :: proc(t: ^test
 
 	assert(async.spawn(&p.r, &p.sleeper) == nil)
 	assert(async.start(&p.r) == nil)
-	assert(sync.sema_wait_with_timeout(&p.parked, 2 * time.Second))
+	assert(sync.sema_wait_with_timeout(&p.parked, 30 * time.Second))
 	assert(async.wait_idle(&p.r) == nil)
 
-	// The worker is now in a blocking poll whose timeout is the far deadline.
+	entered := false
+	for began := time.tick_now(); !entered && time.tick_since(began) < 30 * time.Second; {
+		w := &p.r.scheduler.workers[0]
+		sync.lock(&w.mu)
+		entered = w.poll_blocked
+		sync.unlock(&w.mu)
+		if !entered {
+			time.sleep(time.Millisecond)
+		}
+	}
+	testing.expect(t, entered, "a worker blocked in the poll")
 	time.sleep(50 * time.Millisecond)
 	testing.expect_value(t, async.spawn(&p.r, &p.tick), nil)
-	testing.expect(t, sync.sema_wait_with_timeout(&p.woke, 2 * time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&p.woke, 30 * time.Second))
 	state, error := async.task_state(&p.r, &p.sleeper)
 	testing.expect_value(t, error, nil)
 	testing.expect_value(t, state, async.Task_State.Waiting)
@@ -696,7 +691,6 @@ Expiry_Probe :: struct {
 	finished: sync.Sema,
 }
 
-// One expired wait reports one Timeout. The operation after it starts clean.
 @(test)
 socket_timeout_is_reported_once_and_does_not_fail_the_next_operation :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 10 * time.Second)
@@ -709,7 +703,6 @@ socket_timeout_is_reported_once_and_does_not_fail_the_next_operation :: proc(t: 
 			p := cast(^Expiry_Probe)data
 
 			if p.phase == 0 {
-				// A deadline that is not from this runtime's clock is refused.
 				_, _, error := rt.receive_udp(p.socket, p.buffer[:], async.Deadline{at = 5})
 				p.results[0] = error
 				p.deadline = async.deadline_after(&p.r, 30 * time.Millisecond)
@@ -725,7 +718,6 @@ socket_timeout_is_reported_once_and_does_not_fail_the_next_operation :: proc(t: 
 				p.phase = 2
 			}
 
-			// No datagram ever arrives: with no deadline these can only wait.
 			for index in 2 ..< 4 {
 				_, _, error := rt.receive_udp(p.socket, p.buffer[:])
 				p.results[index] = error

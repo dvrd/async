@@ -2,12 +2,12 @@ package tls
 
 import "core:bytes"
 import "core:crypto/x509"
+import "core:log"
 import "core:mem"
 import "core:net"
 import "core:testing"
 import "core:time"
 
-@(private)
 layout_test_hello :: proc(conn: ^Conn, extended: bool) -> int {
 	hello := Client_Hello {
 		server_name    = "fixture.example",
@@ -17,8 +17,6 @@ layout_test_hello :: proc(conn: ^Conn, extended: bool) -> int {
 	size, error := engine_client_hello_encode(conn.client_hello[:], hello)
 	assert(error == nil)
 	if extended {
-		// Insert two legacy suites into the offered cipher vector, preserving
-		// every extension. This is a layout fixture, not a shipped dual offer.
 		copy(conn.client_hello[47:size + 4], conn.client_hello[43:size])
 		conn.client_hello[39], conn.client_hello[40] = 0, 6
 		conn.client_hello[43], conn.client_hello[44] = 0xc0, 0x2f
@@ -30,14 +28,12 @@ layout_test_hello :: proc(conn: ^Conn, extended: bool) -> int {
 	return size
 }
 
-@(private)
 layout_test_outputs_seed :: proc(conn: ^Conn) {
 	for &value in conn.retry_client_hello {value = 0xa5}
 	for &value in conn.retry_transcript {value = 0xb6}
 	conn.retry_client_hello_size = 7
 }
 
-@(private)
 layout_test_reject_preserves :: proc(t: ^testing.T, conn: ^Conn, retry, cookie: []byte, expected: Error) {
 	first := conn.client_hello
 	hello_output, transcript_output := conn.retry_client_hello, conn.retry_transcript
@@ -73,8 +69,6 @@ client_hello_layout_checks_all_prefixes_and_variable_vectors :: proc(t: ^testing
 		}
 		testing.expect_value(t, conn.client_hello, before)
 	}
-	// A session ID is structurally valid, while our no-resumption retry profile
-	// still requires the empty ID. The parser must locate all later vectors.
 	size := layout_test_hello(conn, false)
 	copy(conn.client_hello[40:size + 1], conn.client_hello[39:size])
 	conn.client_hello[38], conn.client_hello[39] = 1, 0x7e
@@ -160,7 +154,6 @@ alpn_transport_tcp_and_quic_offers_do_not_share_a_stack :: proc(t: ^testing.T) {
 	for protocols in ([?][]string{{"h2"}, {"http/1.1"}, {"h3", "h3"}, {"H3"}, {"h3", "http/1.1"}}) {
 		testing.expect_value(t, engine_alpn_transport_offers(.QUIC, protocols), .Invalid_ALPN)
 	}
-	// The codec stays opaque. Refusal is the TCP entry, not a replaced handshake.
 	wire: [MAX_CLIENT_HELLO_SIZE]u8
 	n, encode_error := engine_client_hello_encode(wire[:], {server_name = "localhost", alpn_protocols = h3[:]})
 	testing.expect_value(t, encode_error, nil)
@@ -210,7 +203,6 @@ alpn_transport_tcp_and_quic_offers_do_not_share_a_stack :: proc(t: ^testing.T) {
 
 	dial_conn := new(Conn)
 	defer free(dial_conn)
-	// Port 1 would be a TCP failure if this check regressed past dial_tcp.
 	dialed := engine_dial(dial_conn, "127.0.0.1", 1, h3_config)
 	testing.expect_value(t, dialed, Error(Client_Error.Invalid_ALPN))
 	testing.expect_value(t, dial_conn.phase, .Uninitialized)
@@ -231,8 +223,6 @@ alpn_transport_tcp_and_quic_offers_do_not_share_a_stack :: proc(t: ^testing.T) {
 	testing.expect(t, !async_conn.initialized)
 }
 
-// Without TLS 1.2 the Compatible hello offers TLS 1.3 alone: one suite, one
-// version, and none of the TLS 1.2 extensions.
 @(test)
 compatible_hello_without_tls12_offers_tls13_alone :: proc(t: ^testing.T) {
 	hello := Client_Hello {
@@ -262,9 +252,6 @@ compatible_hello_without_tls12_offers_tls13_alone :: proc(t: ^testing.T) {
 	}
 }
 
-// A TLS 1.3 ServerHello with an empty session id: suite, an X25519 share
-// unless share is false, and a pre_shared_key selecting psk_index when it is
-// not negative.
 sh_test_server_hello :: proc(dst: []u8, suite: u16 = 0x1301, share := true, psk_index := -1) -> []u8 {
 	at := 4
 	hello_put_u16(dst, &at, 0x0303)
@@ -295,9 +282,6 @@ sh_test_server_hello :: proc(dst: []u8, suite: u16 = 0x1301, share := true, psk_
 	return dst[:at]
 }
 
-// RFC 8446 §4.2.11: the server selects one of the identities the client
-// offered, and the client offers one; a PSK in psk_dhe_ke mode still carries
-// the server's key_share (§4.2.9).
 @(test)
 server_hello_pre_shared_key_selection_checks :: proc(t: ^testing.T) {
 	storage: [128]u8
@@ -312,18 +296,13 @@ server_hello_pre_shared_key_selection_checks :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, Error(.Missing_Key_Share))
 }
 
-// The server_name a ClientHello carries, or "" without the extension.
 sni_test_name :: proc(wire: []u8) -> string {
 	at := resumption_extension_offset(wire, u16(Extension_Type.Server_Name))
 	if at < 0 do return ""
-	// extension type, size, list size, name type, name size, name.
 	assert(wire[at + 6] == 0)
 	return string(wire[at + 9:][:hello_u16(wire, at + 7)])
 }
 
-// RFC 6066 section 3: HostName is a fully qualified name without the
-// trailing dot. A server name written with one is sent without it, by the
-// Compatible and the Upstream offers alike.
 @(test)
 client_hello_sends_a_trailing_dot_name_without_the_dot :: proc(t: ^testing.T) {
 	storage: [1024]u8
@@ -341,9 +320,6 @@ client_hello_sends_a_trailing_dot_name_without_the_dot :: proc(t: ^testing.T) {
 	}
 }
 
-// A host named with '_' (RFC 2181 section 11 lets a DNS label hold any byte)
-// can be dialed: the name goes into SNI and is verified against the
-// certificate. A space, an empty label or a bracketed address cannot.
 @(test)
 client_server_name_accepts_an_underscore :: proc(t: ^testing.T) {
 	for name in ([]string{"my_host.internal", "_srv.example", "a_b", "localhost", "127.0.0.1", "::1"}) {
@@ -354,13 +330,6 @@ client_server_name_accepts_an_underscore :: proc(t: ^testing.T) {
 	}
 }
 
-// The Compatible hello of every dial offers what Go's client offers for
-// the server's certificate and key exchange (RFC 8446 sections 4.2.3 and
-// 4.2.7): ECDSA P-256 and P-384, RSA-PSS-RSAE and PKCS#1 v1.5 with SHA-256,
-// SHA-384 and SHA-512, Ed25519, and the groups X25519, P-256 and P-384, still
-// with one X25519 share. A server with a P-384 or PSS-SHA384 key, or one that
-// takes only P-384, could not answer the narrower lists. The legacy session
-// id is the one given (middlebox compatibility mode, appendix D.4).
 @(test)
 compatible_hello_offers_the_wider_lists :: proc(t: ^testing.T) {
 	hello := Client_Hello {
@@ -401,10 +370,77 @@ compatible_hello_offers_the_wider_lists :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(shares), 4 + 32)
 		testing.expect_value(t, hello_u16(shares, 0), u16(Named_Group.X25519))
 	}
-	// The QUIC profile verifies the same schemes.
 	storage: [1024]u8
 	size, error := engine_client_hello_encode(storage[:], hello)
 	testing.expect_value(t, error, nil)
 	at := resumption_extension_offset(storage[:size], u16(Extension_Type.Signature_Algorithms))
 	testing.expect_value(t, int(hello_u16(storage[:], at + 4)), 2 * len(COMPATIBLE_SIGNATURE_SCHEMES))
+}
+
+@(test)
+engine_server_hello_decode_survives_mutated_and_random_hellos :: proc(t: ^testing.T) {
+	state := u64(0xd1b54a32d192ed03)
+	accepted := 0
+	for _ in 0 ..< FUZZ_ROUNDS {
+		storage: [128]u8
+		suite := u16(0x1301)
+		if fuzz_next(&state) % 4 == 0 do suite = u16(fuzz_next(&state))
+		psk_index := int(fuzz_next(&state) % 3) - 1
+		allow_psk := fuzz_next(&state) % 2 == 0
+		wire := sh_test_server_hello(storage[:], suite, true, psk_index)
+		input, mutated := fuzz_mutate_bytes(&state, wire)
+		hello, err := engine_server_hello_decode(input, allow_psk)
+		if !mutated && suite == 0x1301 && (psk_index < 0 || (psk_index == 0 && allow_psk)) {
+			testing.expect_value(t, err, nil)
+		}
+		if err != nil do continue
+		accepted += 1
+		suite_ok := false
+		for compatible in COMPATIBLE_CIPHER_SUITES {
+			suite_ok ||= hello.cipher_suite == compatible
+		}
+		testing.expect(t, suite_ok)
+		testing.expect(t, hello.key_share_size >= 0 && hello.key_share_size <= MAX_KEY_SHARE_SIZE)
+		testing.expect(t, allow_psk || !hello.psk_selected)
+	}
+	log.infof("engine_server_hello_decode: %d of %d rounds accepted", accepted, FUZZ_ROUNDS)
+}
+
+@(test)
+client_hello_layout_decode_survives_mutated_and_random_hellos :: proc(t: ^testing.T) {
+	state := u64(0xa0761d6478bd642f)
+	accepted := 0
+	conn := new(Conn)
+	defer free(conn)
+	for _ in 0 ..< FUZZ_ROUNDS {
+		size := layout_test_hello(conn, fuzz_next(&state) % 2 == 0)
+		input, mutated := fuzz_mutate_bytes(&state, conn.client_hello[:size])
+		layout, valid := client_hello_layout_decode(input)
+		if !mutated do testing.expect(t, valid)
+		if !valid do continue
+		accepted += 1
+		n := len(input)
+		testing.expect(t, layout.session_size >= 0 && layout.session_size <= 32)
+		testing.expect(t, layout.cipher_offset >= 0 && layout.cipher_offset + layout.cipher_size <= n)
+		testing.expect(t, layout.extensions_length_offset >= layout.cipher_offset + layout.cipher_size)
+		testing.expect(t, layout.extensions_offset >= layout.extensions_length_offset)
+		testing.expect(t, layout.extensions_offset + layout.extensions_size <= n)
+	}
+	log.infof("client_hello_layout_decode: %d of %d rounds accepted", accepted, FUZZ_ROUNDS)
+}
+
+@(test)
+server_hello_decode_reports_extension_length_mismatch :: proc(t: ^testing.T) {
+	storage: [128]u8
+	wire := sh_test_server_hello(storage[:])
+	extensions_length_at :: 42
+	retry_put_u16(wire, extensions_length_at, retry_u16(wire, extensions_length_at) + 1)
+	_, err := engine_server_hello_decode(wire, false)
+	testing.expect_value(t, err, Error(Hello_Error.Extension_Length_Mismatch))
+
+	wire = sh_test_server_hello(storage[:])
+	supported_versions_size_at :: 46
+	retry_put_u16(wire, supported_versions_size_at, 3)
+	_, err = engine_server_hello_decode(wire, false)
+	testing.expect_value(t, err, Error(Hello_Error.Extension_Length_Mismatch))
 }

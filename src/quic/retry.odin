@@ -7,7 +7,6 @@ import "core:encoding/endian"
 import "core:net"
 import "core:sync"
 
-// RFC 9001 section 5.8. v1 fixed key and nonce. Not a traffic secret.
 RETRY_INTEGRITY_KEY :: [16]u8 {
 	0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a, 0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e,
 }
@@ -18,8 +17,6 @@ RETRY_INTEGRITY_NONCE :: [12]u8 {
 
 RETRY_PSEUDO_CAP :: 2048
 
-// original_destination_id is the DCID of the Initial that triggered this Retry.
-// retry_without_tag is the Retry header and token, excluding the 16-byte tag.
 retry_integrity_tag :: proc(
 	dst_tag, original_destination_id, retry_without_tag: []u8,
 	implementation := aes.DEFAULT_IMPLEMENTATION,
@@ -59,7 +56,6 @@ retry_integrity_tag :: proc(
 	return .None
 }
 
-// retry_packet includes its 16-byte tag. Failure leaves no tag copy behind.
 retry_integrity_verify :: proc(
 	original_destination_id, retry_packet: []u8,
 	implementation := aes.DEFAULT_IMPLEMENTATION,
@@ -83,9 +79,6 @@ retry_integrity_verify :: proc(
 	return .None
 }
 
-// Retry tokens carry public connection metadata; the MAC authenticates it and
-// the exact remote endpoint. Keys are supplied by the application, never fixed.
-// A store must stay at a stable address. Do not copy it after initialization.
 RETRY_TOKEN_CAP :: 91
 RETRY_TOKEN_KEY_BYTES :: 32
 RETRY_TOKEN_MAX_AGE :: i64(3600)
@@ -97,12 +90,9 @@ Retry_Token_Error :: enum {
 	Authentication,
 	Expired,
 	Clock,
-	// retry_token_refuse: the store's budget of refusals is spent for now.
 	Limited,
 }
 
-// The budget of retry_token_refuse replies a store sends: a burst, then this
-// many a second.
 RETRY_REFUSAL_BURST :: 64
 RETRY_REFUSAL_PER_SECOND :: 64
 
@@ -129,10 +119,13 @@ Retry_Tokens :: struct {
 	_refusals:           Reset_Rate,
 }
 
-// now and max_age are Unix seconds. Callers must provide nondecreasing time.
-// One previous key is retained for max_age after rotation. Rotating again evicts
-// the older key; callers needing uninterrupted validity must space rotations.
-retry_tokens_init :: proc(store: ^Retry_Tokens, secret: []u8, key_id: u64, max_age, now: i64) -> Retry_Token_Error {
+retry_tokens_init :: proc(
+	store: ^Retry_Tokens,
+	secret: []u8,
+	key_id: u64,
+	max_age,
+	now: i64,
+) -> Retry_Token_Error {
 	if store == nil { return .Invalid }
 	if len(secret) != RETRY_TOKEN_KEY_BYTES { return .Invalid }
 	if max_age <= 0 { return .Invalid }
@@ -159,7 +152,12 @@ retry_tokens_init :: proc(store: ^Retry_Tokens, secret: []u8, key_id: u64, max_a
 	return .None
 }
 
-retry_tokens_rotate :: proc(store: ^Retry_Tokens, secret: []u8, key_id: u64, now: i64) -> Retry_Token_Error {
+retry_tokens_rotate :: proc(
+	store: ^Retry_Tokens,
+	secret: []u8,
+	key_id: u64,
+	now: i64,
+) -> Retry_Token_Error {
 	if store == nil || len(secret) != RETRY_TOKEN_KEY_BYTES {
 		return .Invalid
 	}
@@ -168,27 +166,26 @@ retry_tokens_rotate :: proc(store: ^Retry_Tokens, secret: []u8, key_id: u64, now
 	defer sync.mutex_unlock(&store._mutex)
 	if !store._initialized { return .Invalid }
 	if now < 0 { return .Invalid }
-	if now > max(i64) - store._max_age { return .Invalid }
+
+	clamped := max(now, store._last_now)
+
+	if clamped > max(i64) - store._max_age { return .Invalid }
 	if key_id == store._current.id { return .Invalid }
 	if store._previous.present && key_id == store._previous.id { return .Invalid }
-
-	if now < store._last_now {
-		return .Clock
-	}
 
 	replacement: [RETRY_TOKEN_KEY_BYTES]u8
 	copy(replacement[:], secret)
 	defer crypto.zero_explicit(&replacement, size_of(replacement))
 	crypto.zero_explicit(&store._previous, size_of(store._previous))
 	store._previous = store._current
-	store._previous.expires = now + store._max_age
+	store._previous.expires = clamped + store._max_age
 	store._current = {
 		present = true,
 		id      = key_id,
 	}
 
 	copy(store._current.secret[:], replacement[:])
-	store._last_now = now
+	store._last_now = clamped
 	return .None
 }
 
@@ -264,6 +261,7 @@ retry_token_issue :: proc(
 
 	key: Retry_Key
 	defer crypto.zero_explicit(&key, size_of(key))
+	clamped: i64
 	{
 		sync.mutex_lock(&store._mutex)
 		defer sync.mutex_unlock(&store._mutex)
@@ -271,18 +269,15 @@ retry_token_issue :: proc(
 			return 0, .Invalid
 		}
 
-		if now < store._last_now || now < 0 {
-			return 0, .Clock
-		}
-
-		store._last_now = now
+		clamped = max(now, store._last_now)
+		store._last_now = clamped
 		key = store._current
 	}
 
 	token: [RETRY_TOKEN_CAP]u8
 	token[0] = 1
 	endian.put_u64(token[1:9], .Big, key.id)
-	endian.put_u64(token[9:17], .Big, u64(now))
+	endian.put_u64(token[9:17], .Big, u64(clamped))
 	token[17] = u8(len(original_destination_id))
 	copy(token[18:], original_destination_id)
 	at := 18 + len(original_destination_id)
@@ -320,15 +315,17 @@ retry_token_open :: proc(
 
 	retry_n := int(token[at])
 	at += 1
-	if retry_n == 0 || retry_n > 20 || at + retry_n + 32 != len(token) || len(retry_source_id) != retry_n {
-		return {}, .Invalid
-	}
+	if retry_n == 0 { return {}, .Invalid }
+	if retry_n > 20 { return {}, .Invalid }
+	if at + retry_n + 32 != len(token) { return {}, .Invalid }
+	if len(retry_source_id) != retry_n { return {}, .Invalid }
 
 	key_id, _ := endian.get_u64(token[1:9], .Big)
 	issued, _ := endian.get_u64(token[9:17], .Big)
 	key: Retry_Key
 	defer crypto.zero_explicit(&key, size_of(key))
 	age: i64
+	clamped: i64
 	{
 		sync.mutex_lock(&store._mutex)
 		defer sync.mutex_unlock(&store._mutex)
@@ -336,15 +333,14 @@ retry_token_open :: proc(
 			return {}, .Invalid
 		}
 
-		if now < store._last_now || now < 0 {
-			return {}, .Clock
-		}
-
-		store._last_now = now
+		clamped = max(now, store._last_now)
+		store._last_now = clamped
 		age = store._max_age
 		if key_id == store._current.id {
 			key = store._current
-		} else if store._previous.present && key_id == store._previous.id && now < store._previous.expires {
+		} else if store._previous.present &&
+		          key_id == store._previous.id &&
+		          clamped < store._previous.expires {
 			key = store._previous
 		} else {
 			return {}, .Authentication
@@ -361,11 +357,11 @@ retry_token_open :: proc(
 		return {}, .Authentication
 	}
 
-	if issued > u64(now) {
+	if issued > u64(clamped) {
 		return {}, .Clock
 	}
 
-	if u64(now) - issued >= u64(age) {
+	if u64(clamped) - issued >= u64(age) {
 		return {}, .Expired
 	}
 
@@ -380,17 +376,6 @@ retry_token_open :: proc(
 	return claims, .None
 }
 
-// retry_token_refuse writes the reply to a client Initial whose token
-// retry_token_open authenticated as this store's but refused as .Expired: an
-// Initial packet with CONNECTION_CLOSE(INVALID_TOKEN), protected with the
-// Initial keys of the client's Destination Connection ID, sent without
-// keeping any state (RFC 9000 section 8.1.2: the server "SHOULD immediately
-// close ... the connection with an INVALID_TOKEN error"). The client stops at
-// once instead of waiting out its handshake timeout, since it must ignore a
-// second Retry. A token that does not authenticate is taken as absent
-// instead (section 8.1.3). Replies are limited to RETRY_REFUSAL_BURST, then
-// RETRY_REFUSAL_PER_SECOND; past that the result is .Limited and nothing is
-// written. now is Unix seconds, as for the other procedures of the store.
 retry_token_refuse :: proc(
 	store: ^Retry_Tokens,
 	dst: []u8,
@@ -404,9 +389,68 @@ retry_token_refuse :: proc(
 		return 0, .Invalid
 	}
 
-	// CONNECTION_CLOSE of type 0x1c: INVALID_TOKEN (0x0b), no frame type, no
-	// reason. Not ack-eliciting, so the datagram needs no padding (section 14.1).
-	frame := [4]u8{ 0x1c, 0x0b, 0x00, 0x00 }
+	if len(dst) < initial_close_size(client_destination_id, client_source_id) {
+		return 0, .Destination_Undersized
+	}
+
+	{
+		sync.mutex_lock(&store._mutex)
+		defer sync.mutex_unlock(&store._mutex)
+		if !store._initialized {
+			return 0, .Invalid
+		}
+
+		clamped := max(now, store._last_now)
+
+		if clamped > max(i64) / 1000 {
+			return 0, .Clock
+		}
+
+		store._last_now = clamped
+		if !reset_rate_take(
+			&store._refusals,
+			RETRY_REFUSAL_PER_SECOND,
+			RETRY_REFUSAL_BURST,
+			clamped * 1000,
+		) {
+			return 0, .Limited
+		}
+	}
+
+	return initial_close_seal(dst, client_destination_id, client_source_id, 0x0b)
+}
+
+initial_close_size :: proc(client_destination_id, client_source_id: []u8) -> int {
+	header: [64]u8
+	hn, _, he := long_header_encode_v1(
+		header[:],
+		{
+			kind = .Initial,
+			destination_id = client_source_id,
+			source_id = client_destination_id,
+			packet_number_length = 1,
+			ciphertext_length = 4 + 16,
+		},
+	)
+	assert(he == .None, "a long header of IDs within 20 octets")
+
+	return hn + 4 + 16
+}
+
+initial_close_seal :: proc(
+	dst, client_destination_id, client_source_id: []u8,
+	code: u8,
+) -> (
+	int,
+	Retry_Token_Error,
+) {
+	assert(code < 64, "a one-octet varint")
+
+	if len(client_destination_id) > 20 || len(client_source_id) > 20 {
+		return 0, .Invalid
+	}
+
+	frame := [4]u8{ 0x1c, code, 0x00, 0x00 }
 	header: [64]u8
 	hn, _, he := long_header_encode_v1(
 		header[:],
@@ -424,23 +468,6 @@ retry_token_refuse :: proc(
 
 	if len(dst) < hn + len(frame) + 16 {
 		return 0, .Destination_Undersized
-	}
-
-	{
-		sync.mutex_lock(&store._mutex)
-		defer sync.mutex_unlock(&store._mutex)
-		if !store._initialized {
-			return 0, .Invalid
-		}
-
-		if now < store._last_now || now < 0 || now > max(i64) / 1000 {
-			return 0, .Clock
-		}
-
-		store._last_now = now
-		if !reset_rate_take(&store._refusals, RETRY_REFUSAL_PER_SECOND, RETRY_REFUSAL_BURST, now * 1000) {
-			return 0, .Limited
-		}
 	}
 
 	pair, ke := initial_keys_derive_v1(client_destination_id)
@@ -604,27 +631,36 @@ reset_secrets_init :: proc(
 	return .None
 }
 
-reset_clock :: proc(s: ^Reset_Secrets, now: i64) -> Reset_Error {
+reset_clock :: proc(s: ^Reset_Secrets, now: i64) -> (i64, Reset_Error) {
 	if !s._initialized {
-		return .Invalid
+		return 0, .Invalid
 	}
 
-	if now < s._last_now || now > max(i64) - s._config.retention_ms {
-		return .Clock
+	clamped := max(now, s._last_now)
+
+	if clamped > max(i64) - s._config.retention_ms {
+		return 0, .Clock
 	}
 
-	s._last_now = now
-	return .None
+	s._last_now = clamped
+	return clamped, .None
 }
 
-reset_secrets_rotate :: proc(s: ^Reset_Secrets, secret: []u8, key_id: u16, now_unix_ms: i64) -> Reset_Error {
+reset_secrets_rotate :: proc(
+	s: ^Reset_Secrets,
+	secret: []u8,
+	key_id: u16,
+	now_unix_ms: i64,
+) -> Reset_Error {
 	if s == nil || len(secret) != 32 {
 		return .Invalid
 	}
 
 	sync.mutex_lock(&s._mutex)
 	defer sync.mutex_unlock(&s._mutex)
-	if e := reset_clock(s, now_unix_ms); e != .None {
+	now, e := reset_clock(s, now_unix_ms)
+
+	if e != .None {
 		return e
 	}
 
@@ -636,7 +672,7 @@ reset_secrets_rotate :: proc(s: ^Reset_Secrets, secret: []u8, key_id: u16, now_u
 		return .Invalid
 	}
 
-	if s._previous.present && (s._previous.refs > 0 || now_unix_ms < s._previous.retain_until) {
+	if s._previous.present && (s._previous.refs > 0 || now < s._previous.retain_until) {
 		return .Busy
 	}
 
@@ -645,7 +681,7 @@ reset_secrets_rotate :: proc(s: ^Reset_Secrets, secret: []u8, key_id: u16, now_u
 	defer crypto.zero_explicit(&replacement, size_of(replacement))
 	crypto.zero_explicit(&s._previous, size_of(s._previous))
 	s._previous = s._current
-	s._previous.retain_until = max(s._previous.retain_until, now_unix_ms + s._config.retention_ms)
+	s._previous.retain_until = max(s._previous.retain_until, now + s._config.retention_ms)
 	s._current = Reset_Key {
 		present    = true,
 		id         = key_id,
@@ -700,7 +736,9 @@ reset_key :: proc(s: ^Reset_Secrets, cid: []u8, now: i64) -> ^Reset_Key {
 		return &s._current
 	}
 
-	if s._previous.present && s._previous.id == id && (s._previous.refs > 0 || now <= s._previous.retain_until) {
+	if s._previous.present &&
+	   s._previous.id == id &&
+	   (s._previous.refs > 0 || now <= s._previous.retain_until) {
 		return &s._previous
 	}
 
@@ -729,29 +767,37 @@ reset_cid_random :: proc(s: ^Reset_Secrets, dst: []u8, now_unix_ms: i64) -> Rese
 
 	sync.mutex_lock(&s._mutex)
 	defer sync.mutex_unlock(&s._mutex)
-	if e := reset_clock(s, now_unix_ms); e != .None {
+	now, e := reset_clock(s, now_unix_ms)
+
+	if e != .None {
 		return e
 	}
 
 	crypto.rand_bytes(dst)
 	dst[0] = u8(s._current.id >> 8)
 	dst[1] = u8(s._current.id)
-	s._current.retain_until = max(s._current.retain_until, now_unix_ms + s._config.retention_ms)
+	s._current.retain_until = max(s._current.retain_until, now + s._config.retention_ms)
 	return .None
 }
 
-reset_cid_acquire :: proc(s: ^Reset_Secrets, cid: []u8, now_unix_ms: i64) -> (Reset_CID_Lease, Reset_Error) {
+reset_cid_acquire :: proc(
+	s: ^Reset_Secrets,
+	cid: []u8,
+	now_unix_ms: i64,
+) -> (Reset_CID_Lease, Reset_Error) {
 	if s == nil {
 		return {}, .Invalid
 	}
 
 	sync.mutex_lock(&s._mutex)
 	defer sync.mutex_unlock(&s._mutex)
-	if e := reset_clock(s, now_unix_ms); e != .None {
+	now, e := reset_clock(s, now_unix_ms)
+
+	if e != .None {
 		return {}, e
 	}
 
-	key := reset_key(s, cid, now_unix_ms)
+	key := reset_key(s, cid, now)
 
 	if key == nil {
 		return {}, .Unknown_Key
@@ -785,15 +831,26 @@ reset_cid_acquire :: proc(s: ^Reset_Secrets, cid: []u8, now_unix_ms: i64) -> (Re
 	return {}, .Capacity
 }
 
-reset_cid_issue :: proc(s: ^Reset_Secrets, dst: []u8, now_unix_ms: i64) -> (Reset_CID_Lease, Reset_Error) {
+reset_cid_issue :: proc(
+	s: ^Reset_Secrets,
+	dst: []u8,
+	now_unix_ms: i64,
+	shard: Maybe(u8) = nil,
+) -> (Reset_CID_Lease, Reset_Error) {
 	if e := reset_cid_random(s, dst, now_unix_ms); e != .None {
 		return {}, e
 	}
 
+	cid_mark(dst, shard)
+
 	return reset_cid_acquire(s, dst, now_unix_ms)
 }
 
-reset_cid_release :: proc(s: ^Reset_Secrets, lease: ^Reset_CID_Lease, now_unix_ms: i64) -> Reset_Error {
+reset_cid_release :: proc(
+	s: ^Reset_Secrets,
+	lease: ^Reset_CID_Lease,
+	now_unix_ms: i64,
+) -> Reset_Error {
 	if s == nil || lease == nil || !lease.held || lease.owner != s {
 		return .Invalid
 	}
@@ -833,7 +890,7 @@ reset_cid_release :: proc(s: ^Reset_Secrets, lease: ^Reset_CID_Lease, now_unix_m
 reset_rate_take :: proc(bucket: ^Reset_Rate, rate, burst: u32, now: i64) -> bool {
 	elapsed := u64(now - bucket.at)
 	ceiling := u64(burst) * 1000
-	// Saturate before multiplying elapsed by rate.
+
 	if elapsed >= ceiling / u64(rate) + 1 {
 		bucket.tokens = ceiling
 	} else {
@@ -869,17 +926,19 @@ reset_packet :: proc(
 	cid := trigger[1:1 + RESET_CID_LEN]
 	sync.mutex_lock(&s._mutex)
 	defer sync.mutex_unlock(&s._mutex)
-	if e := reset_clock(s, now_unix_ms); e != .None {
+	now, e := reset_clock(s, now_unix_ms)
+
+	if e != .None {
 		return 0, e
 	}
 
-	key := reset_key(s, cid, now_unix_ms)
+	key := reset_key(s, cid, now)
 
 	if key == nil {
 		return 0, .Unknown_Key
 	}
 
-	if !reset_rate_take(&s._global, s._config.per_second, s._config.burst, now_unix_ms) {
+	if !reset_rate_take(&s._global, s._config.per_second, s._config.burst, now) {
 		return 0, .Limited
 	}
 
@@ -905,11 +964,11 @@ reset_packet :: proc(
 			used   = true,
 			peer   = peer,
 			tokens = u64(s._config.peer_burst) * 1000,
-			at     = now_unix_ms,
+			at     = now,
 		}
 	}
 
-	if !reset_rate_take(&s._peers[index], s._config.peer_per_second, s._config.peer_burst, now_unix_ms) {
+	if !reset_rate_take(&s._peers[index], s._config.peer_per_second, s._config.peer_burst, now) {
 		return 0, .Limited
 	}
 

@@ -14,11 +14,8 @@ import quic_api "quic"
 import compress_api "compress"
 import websocket_api "websocket"
 
-// A name missing from src/async.odin fails to compile here; a name that
-// aliases a different declaration fails the type checks.
 @(test)
 root_reexports_the_runtime :: proc(t: ^testing.T) {
-	// runtime.odin
 	r: Runtime
 	runtime_view: ^rt.Runtime = &r
 	testing.expect(t, init(runtime_view, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
@@ -35,7 +32,6 @@ root_reexports_the_runtime :: proc(t: ^testing.T) {
 	_ = rt.spawn == spawn
 	_ = rt.runtime_snapshot == runtime_snapshot
 
-	// resolver.odin
 	family: rt.DNS_Family = DNS_Family.Both_A_First
 	testing.expect(t, family == .Both_A_First)
 	query: DNS_Query
@@ -44,7 +40,6 @@ root_reexports_the_runtime :: proc(t: ^testing.T) {
 	_ = rt.finish_dns == finish_dns
 	_ = rt.begin_dns_connect == begin_dns_connect
 
-	// socket.odin
 	socket: rt.Socket = Socket{}
 	datagram: rt.Datagram_Socket = Datagram_Socket{}
 	probe: rt.Stream_Probe = Stream_Probe.Empty
@@ -56,7 +51,6 @@ root_reexports_the_runtime :: proc(t: ^testing.T) {
 	_ = rt.wait_datagram == wait_datagram
 }
 
-// The transport facade's TLS names alias the capsules' declarations.
 @(test)
 root_aliases_the_transport_tls_names :: proc(t: ^testing.T) {
 	failure: tls_api.Error = TLS_Error(nil)
@@ -85,8 +79,6 @@ root_aliases_the_transport_tls_names :: proc(t: ^testing.T) {
 	_ = tls_api.cert_pool_destroy == cert_pool_destroy
 }
 
-// The budget, owned, signal and offload names alias the capsules'
-// declarations (plan 025's block of src/async.odin).
 @(test)
 root_aliases_the_budget_owned_signal_and_offload_names :: proc(t: ^testing.T) {
 	scope: budget.Scope = Budget_Scope{}
@@ -158,7 +150,7 @@ root_aliases_the_budget_owned_signal_and_offload_names :: proc(t: ^testing.T) {
 	work: Offload_Work = Offload_Work{}
 	notice: Offload_Notification = Offload_Notification{}
 	context_view: Offload_Work_Context = Offload_Work_Context{}
-	offload_failure: Offload_Error = Offload_Error.None
+	offload_failure: Error = nil
 	_, _, _, _, _ = handle, work, notice, context_view, offload_failure
 	testing.expect(t, pool == nil)
 	_ = offload_cancel == offload_cancel
@@ -172,8 +164,6 @@ root_aliases_the_budget_owned_signal_and_offload_names :: proc(t: ^testing.T) {
 	_ = offload_submit_scoped == offload_submit_scoped
 }
 
-// The HTTP names a handler or a client caller needs alias the http capsule's
-// declarations (plan 027); the exchange names are the root's own (exchange.odin).
 @(test)
 root_aliases_the_http_names :: proc(t: ^testing.T) {
 	request: http_api.Request = HTTP_Request{method = HTTP_Method.GET, url = "https://example.invalid/"}
@@ -205,9 +195,6 @@ root_aliases_the_http_names :: proc(t: ^testing.T) {
 	_ = exchange_fail == exchange_fail
 }
 
-// The limits, the status and method vocabulary, the validators and the TLS
-// error kinds a client built on the unified client needs alias their sources
-// (plan 032).
 @(test)
 root_aliases_the_http_vocabulary_and_tls_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, HTTP_MAX_HEADER_SIZE, 16384)
@@ -228,6 +215,10 @@ root_aliases_the_http_vocabulary_and_tls_errors :: proc(t: ^testing.T) {
 	testing.expect(t, http_status_text(.OK) != "")
 	testing.expect_value(t, http_method_text(.GET), "GET")
 	testing.expect_value(t, http_method_text(.OPTIONS), "OPTIONS")
+	answer: http_api.Response = HTTP_Response{status = .No_Content}
+	testing.expect_value(t, int(answer.status), 204)
+	parsed, parse_error := http_method_parse("PROPFIND")
+	testing.expect(t, parse_error == nil && parsed == .Other)
 
 	testing.expect(t, http_header_name_valid("content-type"))
 	testing.expect(t, !http_header_name_valid("bad name") && !http_header_name_valid(""))
@@ -239,8 +230,6 @@ root_aliases_the_http_vocabulary_and_tls_errors :: proc(t: ^testing.T) {
 	testing.expect(t, tls_api.General_Error.Invalid_Config == TLS_General_Error.Invalid_Config)
 }
 
-// The re-exports that moved into src/async.odin keep their targets; the two
-// renamed groups take their capsule's prefix.
 @(test)
 root_aliases_the_coding_http2_http3_and_quic_names :: proc(t: ^testing.T) {
 	result: compress_api.Decode_Result = Coding_Decode_Result{status = Coding_Decode_Status.Done, err = Coding_Decode_Error.None}
@@ -276,8 +265,6 @@ root_aliases_the_coding_http2_http3_and_quic_names :: proc(t: ^testing.T) {
 	_ = quic_api.reset_secrets_destroy == quic_reset_secrets_destroy
 }
 
-// The protocol causes the *_failure procedures, WS_Close and WS_Refusal
-// report have root names, and each is a variant of the root's Error.
 @(test)
 root_names_the_protocol_errors_of_its_failures :: proc(t: ^testing.T) {
 	engine: http2_api.HTTP2_Error = HTTP2_Error.Closed

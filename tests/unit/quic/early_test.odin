@@ -5,7 +5,6 @@ import "core:net"
 import "core:testing"
 import "shared:async/tls"
 
-@(private)
 early_protocol_fixture :: proc() -> ^Connection {
 	c := new(Connection)
 	h := Handshake {
@@ -48,7 +47,6 @@ early_protocol_fixture :: proc() -> ^Connection {
 	return c
 }
 
-@(private)
 early_protocol_packet :: proc(
 	c: ^Connection,
 	dst, plain: []u8,
@@ -98,6 +96,7 @@ early_authenticated_frame_admission_and_reserved_bits :: proc(t: ^testing.T) {
 		[]u8{6, 0, 0},
 		[]u8{7, 1, 9},
 		[]u8{0x1e},
+		[]u8{0x19, 0},
 		[]u8{0x1b, 1, 2, 3, 4, 5, 6, 7, 8},
 		nil,
 	}
@@ -132,10 +131,9 @@ early_padding_is_nonempty_and_not_ack_eliciting :: proc(t: ^testing.T) {
 }
 
 @(test)
-early_owned_cid_retirement_and_challenge_defer_until_confirmation :: proc(t: ^testing.T) {
+early_owned_cid_and_challenge_defer_until_confirmation :: proc(t: ^testing.T) {
 	c := early_protocol_fixture()
 	defer {connection_destroy(c); free(c)}
-	// NEW_CONNECTION_ID sequence1, RETIRE_CONNECTION_ID initial sequence0, challenge.
 	frames := [?]u8 {
 		0x18,
 		1,
@@ -165,8 +163,6 @@ early_owned_cid_retirement_and_challenge_defer_until_confirmation :: proc(t: ^te
 		14,
 		15,
 		16,
-		0x19,
-		0,
 		0x1a,
 		21,
 		22,
@@ -183,8 +179,10 @@ early_owned_cid_retirement_and_challenge_defer_until_confirmation :: proc(t: ^te
 	peer := net.Endpoint{net.IP4_Loopback, 4000}
 	packet: [CONNECTION_MAX_DATAGRAM]u8
 	n := early_protocol_packet(c, packet[:], frames[:], 0, false, false, original[:])
+	testing.expect(t, c.early_state.controls == nil, "no control is held before one is deferred")
 	testing.expect_value(t, ingest_early_ecn(c, 1, peer, packet[:n], .Not_ECT, false), .None)
-	testing.expect_value(t, c.early_state.control_n, 3)
+	testing.expect_value(t, c.early_state.control_n, 2)
+	testing.expect(t, c.early_state.controls != nil, "deferred controls are held")
 	testing.expect(t, !c.migration.enabled)
 	second := [?]u8{0x1a, 31, 32, 33, 34, 35, 36, 37, 38}
 	n = early_protocol_packet(c, packet[:], second[:], 1)
@@ -208,11 +206,12 @@ early_owned_cid_retirement_and_challenge_defer_until_confirmation :: proc(t: ^te
 		confirm_early(c, &owner, {role = .Server, local_cid = local[:8], peer_cid = remote[:8]}, true, 2),
 		.None,
 	)
-	testing.expect_value(t, c.early_state.control_n, 4)
+	testing.expect_value(t, c.early_state.control_n, 3)
 	testing.expect_value(t, migration_enable(c, peer, 4), .None)
 	testing.expect_value(t, c.early_state.control_n, 0)
+	testing.expect(t, c.early_state.controls == nil, "applied controls are given back")
 	found := false
-	retired := true
+	initial_kept := false
 	for entry in c.migration.peer {
 		if entry.used && entry.sequence == 1 {
 			found = true
@@ -223,10 +222,10 @@ early_owned_cid_retirement_and_challenge_defer_until_confirmation :: proc(t: ^te
 	}
 	for entry in c.migration.local {
 		if entry.used && entry.sequence == 0 {
-			retired = false
+			initial_kept = true
 		}
 	}
-	testing.expect(t, found && retired)
+	testing.expect(t, found && initial_kept)
 	path := c.migration.paths[0]
 	testing.expect(t, path.response_pending && path.validated && path.endpoint == peer)
 	testing.expect_value(t, path.response_n, 2)
@@ -278,7 +277,14 @@ early_deferred_controls_keep_destination_and_endpoint_constraints :: proc(t: ^te
 		}
 		packet: [CONNECTION_MAX_DATAGRAM]u8
 		n := early_protocol_packet(c, packet[:], frame, 0)
-		testing.expect_value(t, ingest_early_ecn(c, 1, {net.IP4_Loopback, 4000}, packet[:n], .Not_ECT, false), .None)
+		e := ingest_early_ecn(c, 1, {net.IP4_Loopback, 4000}, packet[:n], .Not_ECT, false)
+		if !challenge {
+			testing.expect_value(t, e, .Protocol)
+			connection_destroy(c)
+			free(c)
+			continue
+		}
+		testing.expect_value(t, e, .None)
 		owner := Handshake {
 			role                = .Server,
 			have_one_rtt        = true,
@@ -293,14 +299,8 @@ early_deferred_controls_keep_destination_and_endpoint_constraints :: proc(t: ^te
 			confirm_early(c, &owner, {role = .Server, local_cid = local[:8], peer_cid = remote[:8]}, true, 2),
 			.None,
 		)
-		endpoint := net.Endpoint{net.IP4_Loopback, 4000}
-		if challenge {
-			endpoint.port = 5000
-		}
-		e := migration_enable(c, endpoint, 4)
-		// Retiring the containing packet's destination remains invalid. A replayed
-		// challenge cannot cause a response on a newly admitted different endpoint.
-		testing.expect_value(t, e, .Protocol)
+		endpoint := net.Endpoint{net.IP4_Loopback, 5000}
+		testing.expect_value(t, migration_enable(c, endpoint, 4), .Protocol)
 		testing.expect(t, !c.migration.paths[0].response_pending)
 		testing.expect_value(t, c.migration.paths[0].endpoint, endpoint)
 		testing.expect_value(t, c.migration.active, 0)
@@ -331,7 +331,6 @@ early_zero_length_cids_cannot_gain_or_retire_connection_ids :: proc(t: ^testing.
 	}
 }
 
-@(private)
 early_protocol_expect_response :: proc(t: ^testing.T, c: ^Connection, peer: net.Endpoint, want: [8]u8, now: i64) {
 	packet: [CONNECTION_MAX_DATAGRAM]u8
 	n: int
@@ -403,7 +402,6 @@ early_zero_cid_challenges_respond_after_confirmation_without_migration :: proc(t
 	testing.expect(t, !c.migration.enabled)
 }
 
-@(private)
 early_protocol_application_packet :: proc(c: ^Connection, dst, plain: []u8, pn: u64) -> int {
 	hn, _, he := short_header_encode_v1(
 		dst,
@@ -413,4 +411,126 @@ early_protocol_application_packet :: proc(c: ^Connection, dst, plain: []u8, pn: 
 	assert(e == .None)
 	assert(header_protection_apply(dst[:hn + n], &c.hs.one_rtt_read, .One_RTT, c.local_cid_len) == .None)
 	return hn + n
+}
+
+@(test)
+early_ack_valid_sees_a_rejected_0rtt_run_the_parse_gave_up :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	testing.expect(t, flight_take(c))
+	defer flight_give(c)
+	ack_drop_fixture(t, c, []u64{10, 11, 12}, 13)
+	c.early_state.confirmed = true
+	c.early_state.first_pn = 0
+	c.early_state.rejected_end = 5
+	payload: [64]u8
+	at := ack_frame_put(payload[:], 0, [][2]u64{{12, 12}, {0, 3}})
+	refuse := early_refused(c)
+	testing.expect_value(t, refuse, [2]u64{0, 5})
+
+	held, ok := parse_frames(payload[:at], &c.model, int(Space.Application), refuse)
+	testing.expect(t, ok)
+	testing.expect_value(t, held.ack_n, 1)
+	testing.expect(t, held.ack_refused)
+	testing.expect(t, !early_ack_valid(c, held))
+
+	plain, pok := parse_frames(payload[:at])
+	testing.expect(t, pok)
+	testing.expect_value(t, plain.ack_n, 2)
+	testing.expect(t, !early_ack_valid(c, plain))
+
+	at = ack_frame_put(payload[:], 0, [][2]u64{{10, 12}})
+	held, ok = parse_frames(payload[:at], &c.model, int(Space.Application), refuse)
+	testing.expect(t, ok && early_ack_valid(c, held))
+	plain, pok = parse_frames(payload[:at])
+	testing.expect(t, pok && early_ack_valid(c, plain))
+}
+
+@(test)
+early_ack_valid_bounds_of_the_rejected_numbers :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	testing.expect(t, flight_take(c))
+	defer flight_give(c)
+	ack_drop_fixture(t, c, []u64{12, 13, 14}, 15)
+	c.early_state.confirmed = true
+	c.early_state.first_pn = 3
+	c.early_state.rejected_end = 8
+	refuse := early_refused(c)
+	cases := [?]struct {
+		run:   [2]u64,
+		valid: bool,
+	} {
+		{{0, 2}, true},
+		{{1, 3}, false},
+		{{6, 7}, false},
+		{{7, 9}, false},
+		{{8, 10}, true},
+	}
+
+	for item in cases {
+		payload: [64]u8
+		at := ack_frame_put(payload[:], 0, [][2]u64{{14, 14}, item.run})
+		held, ok := parse_frames(payload[:at], &c.model, int(Space.Application), refuse)
+		testing.expect(t, ok)
+		testing.expectf(t, early_ack_valid(c, held) == item.valid, "%v with the packets held", item.run)
+		plain, pok := parse_frames(payload[:at])
+		testing.expect(t, pok)
+		testing.expectf(t, early_ack_valid(c, plain) == item.valid, "%v without", item.run)
+	}
+}
+
+@(test)
+early_stream_packets_carry_no_limits :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	h := Handshake {
+		role          = .Client,
+		have_zero_rtt = true,
+	}
+	secret: [32]u8
+	secret[0] = 42
+	keys, e := tls.quic_packet_keys_derive(secret, .Application)
+	assert(e == nil)
+	assert(
+		packet_keys_set_aes(&h.zero_rtt_write, keys.key[:], keys.iv[:], keys.hp[:], keys.secret[:], false) ==
+		.None,
+	)
+	h.zero_rtt_write.zero_rtt = true
+	tls.quic_direction_keys_clear(&keys)
+	assert(
+		adopt_early(
+			c,
+			&h,
+			{
+				role = .Client,
+				local_cid = []u8{1, 2, 3, 4, 5, 6, 7, 8},
+				peer_cid = []u8{8, 7, 6, 5, 4, 3, 2, 1},
+				max_datagram = 1200,
+				limits = {
+					max_data = 8192,
+					max_stream_data = 8192,
+					max_streams = 16,
+					recv_max_data = 8192,
+					recv_max_stream_data = 256,
+					recv_max_streams = 16,
+				},
+			},
+		) ==
+		.None,
+	)
+	handshake_fail(&h)
+	defer connection_destroy(c)
+	testing.expect(t, early(c), "the client sends 0-RTT")
+
+	body := [8]u8{1, 2, 3, 4, 5, 6, 7, 8}
+	n, we := write(c, 0, body[:], true)
+	testing.expect(t, n == len(body) && we == .None)
+	c.max_data_dirty = true
+	tx := c.tx_used
+	packet: [CONNECTION_MAX_DATAGRAM]u8
+	sent, pe := early_pump(c, 1, packet[:])
+	testing.expect(t, sent > 0 && pe == .None, "the stream went in 0-RTT")
+	testing.expect(t, c.max_data_dirty, "MAX_DATA rode in a 0-RTT packet")
+	testing.expect_value(t, c.tx_used - tx, 1)
 }

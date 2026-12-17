@@ -30,7 +30,6 @@ persistence_response_literal_reuse_matrix :: proc(t: ^testing.T) {
 		{"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n", "GET", false},
 		{"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n", "HEAD", false},
 		{"HTTP/1.1 204 No Content\r\n\r\n", "GET", true},
-		// A 204 ends at its head; a Content-Length of 0 changes nothing.
 		{"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", "GET", true},
 		{"HTTP/1.1 304 Not Modified\r\n\r\n", "GET", true},
 		{"HTTP/1.1 100 Continue\r\n\r\n", "GET", false},
@@ -39,6 +38,8 @@ persistence_response_literal_reuse_matrix :: proc(t: ^testing.T) {
 		{"HTTP/1.1 200 Connected\r\nContent-Length: 0\r\n\r\n", "CONNECT", false},
 		{"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n", "CONNECT", true},
 		{"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", "CUSTOM", true},
+		{"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", "GET", false},
+		{"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\nContent-Length: 5\r\n\r\n", "GET", false},
 	}
 
 	for sample in cases {
@@ -104,9 +105,6 @@ persistence_allocation_free_and_connection_token_validation :: proc(t: ^testing.
 	_, error := request_encode_content(wire[:], {method = .GET, url = "http://example.test"}, .Keep_Alive, .Identity)
 	testing.expect_value(t, error, nil)
 
-	// A member that is not a token is a persistence signal the client cannot
-	// read: the response stands and the connection closes after it (RFC 9110
-	// section 5.6.1). A value that is no field value at all stays an error.
 	for value in ([]string {
 			"bad token",
 			"\"close\"",
@@ -151,8 +149,6 @@ persistence_allocation_free_and_connection_token_validation :: proc(t: ^testing.
 		testing.expect(t, !allowed && e != nil)
 	}
 
-	// 600-999 is a final response a client treats as a 5xx (RFC 9110
-	// section 15); below 100 and above 999 is no status.
 	for status in ([]int{600, 999}) {
 		head := Response_Head {
 			status  = status,
@@ -373,7 +369,6 @@ server_profile_bounds_and_aliasing_are_preflight_checks :: proc(t: ^testing.T) {
 		testing.expect(t, bytes.equal(buffer[:], before[:]))
 	}
 
-	// Historical server lists are byte bounded, not newly limited to128 fields.
 	fields: [129]http.Header
 	for &field in fields {
 		field = {"X", "y"}
@@ -466,7 +461,6 @@ matching_content_length_field_is_written_once :: proc(t: ^testing.T) {
 		"HTTP/1.1 200 OK\r\nX-A: 1\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n",
 	)
 
-	// A body-forbidden status drops the restated length instead of sending it.
 	n, error = response_head_encode_profile(
 		buffer[:],
 		{status = 204, headers = {{"Content-Length", "0"}}, content_length = 0},
@@ -482,7 +476,6 @@ matching_content_length_field_is_written_once :: proc(t: ^testing.T) {
 	)
 	testing.expect(t, n == 0 && error == .Reserved_Header)
 
-	// The exact byte limit excludes the skipped field.
 	n, error = response_head_encode_profile(
 		buffer[:],
 		{status = 200, headers = {{"Content-Length", "5"}}, content_length = 5},
@@ -492,8 +485,6 @@ matching_content_length_field_is_written_once :: proc(t: ^testing.T) {
 	testing.expect(t, error == nil && n > 0)
 }
 
-// RFC 9110 section 8.6: a 304 and the answer to HEAD may carry the length of
-// the representation they do not send.
 @(test)
 representation_length_is_accepted_on_304_and_head :: proc(t: ^testing.T) {
 	buffer: [256]u8
@@ -509,7 +500,6 @@ representation_length_is_accepted_on_304_and_head :: proc(t: ^testing.T) {
 		"HTTP/1.1 304 Not Modified\r\nETag: \"a\"\r\nContent-Length: 1234\r\nConnection: keep-alive\r\n\r\n",
 	)
 
-	// HEAD: the handler's length replaces the declared one instead of joining it.
 	n, error = response_head_encode_profile(
 		buffer[:],
 		{status = 200, headers = {{"content-length", "1234"}}, content_length = 0},
@@ -519,7 +509,6 @@ representation_length_is_accepted_on_304_and_head :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, nil)
 	testing.expect_value(t, string(buffer[:n]), "HTTP/1.1 200 OK\r\ncontent-length: 1234\r\nConnection: keep-alive\r\n\r\n")
 
-	// Without one, HEAD still states the declared length.
 	n, error = response_head_encode_profile(buffer[:], {status = 200, content_length = 7}, .Keep_Alive, .HEAD)
 	testing.expect_value(t, string(buffer[:n]), "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: keep-alive\r\n\r\n")
 
@@ -527,9 +516,7 @@ representation_length_is_accepted_on_304_and_head :: proc(t: ^testing.T) {
 			head:   http.Response_Head,
 			method: http.Method,
 		} {
-			// Still a mismatch where the response has a body of its own.
 			{{status = 200, headers = {{"Content-Length", "1234"}}, content_length = 0}, .GET},
-			// Not a number, stated twice, or on a status that forbids the field.
 			{{status = 304, headers = {{"Content-Length", "12x"}}, content_length = 0}, .GET},
 			{{status = 304, headers = {{"Content-Length", "1"}, {"content-length", "2"}}, content_length = 0}, .GET},
 			{{status = 204, headers = {{"Content-Length", "5"}}, content_length = 0}, .HEAD},
@@ -543,8 +530,6 @@ representation_length_is_accepted_on_304_and_head :: proc(t: ^testing.T) {
 	testing.expect(t, index == 1 && fault == .Content_Length_Mismatch)
 }
 
-// A 426 names the protocols it requires in Upgrade and lists Upgrade in
-// Connection (RFC 9110 sections 15.5.22 and 7.8), under any profile.
 @(test)
 response_426_carries_upgrade :: proc(t: ^testing.T) {
 	buffer: [256]u8
@@ -628,10 +613,6 @@ stream_response_framing_is_explicit_and_bounded :: proc(t: ^testing.T) {
 	}
 }
 
-// SP and HTAB at either end of a field value are not part of it (RFC 9110
-// section 5.5): the encoder writes each value without them, so a handler's
-// padded value goes out as HTTP/2 and HTTP/3 send it. Other control bytes
-// stay refused.
 @(test)
 server_profile_trims_padded_field_values :: proc(t: ^testing.T) {
 	buffer: [512]u8
@@ -647,7 +628,6 @@ server_profile_trims_padded_field_values :: proc(t: ^testing.T) {
 		string(buffer[:n]),
 		"HTTP/1.1 200 OK\r\nX-A: a\r\nX-B: b\r\nX-C: c d\r\nX-E: \r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n",
 	)
-	// The bound counts the trimmed value.
 	fit, fit_error := response_head_encode_profile(buffer[:n], head, .Keep_Alive, max_bytes = n)
 	testing.expect_value(t, fit_error, nil)
 	testing.expect_value(t, fit, n)
@@ -669,9 +649,6 @@ server_profile_trims_padded_field_values :: proc(t: ^testing.T) {
 	testing.expect_value(t, response_field_fault({"X", " \r "}, .Close, -1), Response_Field_Fault.Invalid_Value)
 }
 
-// date goes out as the Date field right after the status line of a final
-// response (RFC 9110 section 6.6.1); a 101 carries none, a handler's own Date
-// field replaces it, and a value that is no field value is refused.
 @(test)
 response_encoders_write_the_date_field :: proc(t: ^testing.T) {
 	DATE :: "Sun, 06 Nov 1994 08:49:37 GMT"
@@ -690,15 +667,11 @@ response_encoders_write_the_date_field :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(dst[:n]), "HTTP/1.1 200 OK\r\ndate: Mon, 07 Nov 1994 08:49:37 GMT\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 	_, e = response_head_encode_profile(dst[:], {status = 200, content_length = 0}, .Close, date = "a\r\nb")
 	testing.expect_value(t, e, http.Error(.Invalid_Header))
-	// The date counts toward max_bytes.
 	plain, _ := response_head_encode_profile(dst[:], {status = 200, content_length = 0}, .Close)
 	_, e = response_head_encode_profile(dst[:], {status = 200, content_length = 0}, .Close, max_bytes = plain, date = DATE)
 	testing.expect_value(t, e, http.Error(.Header_Oversized))
 }
 
-// A status without a reason phrase in status_text keeps the SP before the
-// empty reason (RFC 9112 section 4); a 205 carries no content (RFC 9110
-// section 15.3.6).
 @(test)
 response_encoders_status_without_reason_and_205 :: proc(t: ^testing.T) {
 	dst: [256]u8

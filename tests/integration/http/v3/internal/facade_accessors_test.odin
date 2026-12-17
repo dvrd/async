@@ -1,11 +1,5 @@
 package http3
 
-// The accessors and checks the root's HTTP/3 facade uses instead of the
-// capsule's raw fields: listener_config_default and live_config_valid,
-// listener_socket, listener_step_drained and listener_next_wait,
-// Server_Request.scheme, connect_stream_status and connect_reset_code, the
-// Client_Connect accessors and pool_lookup.
-
 import "shared:async/tls"
 import "core:net"
 import "core:sync"
@@ -54,7 +48,6 @@ listener_config_default_is_valid_once_credentials_and_endpoint_are_set :: proc(t
 	bad.qpack.blocked_streams = MAX_BLOCKED_STREAMS + 1
 	testing.expect(t, !live_config_valid(bad), "QPACK out of range")
 
-	// listener_listen refuses what the check refuses and accepts the default.
 	refused: Server
 	refused.config = bad
 	_, listened := listener_listen(&refused)
@@ -78,7 +71,6 @@ listener_config_default_is_valid_once_credentials_and_endpoint_are_set :: proc(t
 	testing.expect(t, !have, "no socket after listener_close")
 }
 
-@(private = "file")
 Facade_Seen :: struct {
 	f:      ^E2E,
 	mu:     sync.Mutex,
@@ -86,7 +78,6 @@ Facade_Seen :: struct {
 	length: int,
 }
 
-@(private = "file")
 facade_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
 	seen := cast(^Facade_Seen)user
 	sync.lock(&seen.mu)
@@ -95,7 +86,6 @@ facade_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Respo
 	return e2e_handler(seen.f, r, response)
 }
 
-@(private = "file")
 facade_release :: proc(user: rawptr, r: ^Server_Request) {
 	seen := cast(^Facade_Seen)user
 	e2e_release(seen.f, r)
@@ -112,7 +102,6 @@ pool_lookup_reads_the_pool_without_changing_it :: proc(t: ^testing.T) {
 		return
 	}
 	defer e2e_stop(f)
-	// Destroyed once the pool closed: the lanes keep the certificate.
 	identity := retry_test_store(t)
 	defer testing.expect_value(t, tls.certificate_destroy(identity), tls.Certificate_Error.None)
 	identities := [1]^tls.Certificate{identity}
@@ -153,7 +142,6 @@ pool_lookup_reads_the_pool_without_changing_it :: proc(t: ^testing.T) {
 		testing.expect(t, !lane.shutdown.local_draining, "the lane was not drained")
 	}
 
-	// A replaced certificate is a different lane.
 	replaced := tls.certificate_replace(
 		identity,
 		#load("../../../tests/testdata/credentials/rsa2048-valid.pem"),

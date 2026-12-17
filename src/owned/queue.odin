@@ -2,9 +2,6 @@ package owned
 
 import "core:mem"
 
-// A serialized-owner FIFO. No internal synchronization; callers serialize all
-// operations and keep the queue, allocators and release contexts alive until
-// teardown. Storage and bytes are bounded independently, including empty data.
 Queue :: struct {
 	slots: []Chunk,
 	head, count: int,
@@ -15,7 +12,12 @@ Queue :: struct {
 
 Submit_Result :: enum { Accepted, Backpressure, Closed, Invalid }
 
-queue_init :: proc(queue: ^Queue, capacity, byte_limit: int, allocator := context.allocator) -> Error {
+queue_init :: proc(
+	queue: ^Queue,
+	capacity,
+	byte_limit: int,
+	allocator := context.allocator,
+) -> Error {
 	if queue == nil { return .Invalid_Input }
 	if len(queue.slots) != 0 { return .Invalid_Input }
 	if capacity < 1 { return .Invalid_Input }
@@ -32,8 +34,6 @@ queue_init :: proc(queue: ^Queue, capacity, byte_limit: int, allocator := contex
 	return {}
 }
 
-// Whole-chunk admission. Rejection leaves source intact. Acceptance clears it
-// without another payload allocation/copy. Charge retained backing, not data len.
 queue_submit :: proc(queue: ^Queue, source: ^Chunk) -> Submit_Result {
 	if queue == nil || source == nil { return .Invalid }
 	if queue.closed || len(queue.slots) == 0 { return .Closed }
@@ -54,17 +54,12 @@ queue_submit :: proc(queue: ^Queue, source: ^Chunk) -> Submit_Result {
 	return .Accepted
 }
 
-// A borrowed payload: valid only until front release/clear/close/destroy. The
-// producer must not modify pending bytes or any aliases after submission. A
-// packet send does not release ownership; transport completion/ACK policy does.
 queue_front :: proc(queue: ^Queue) -> (data: []u8, ok: bool) {
 	if queue == nil || queue.count == 0 { return nil, false }
 
 	return queue.slots[queue.head].data, true
 }
 
-// Release only when the consumer no longer needs this backing storage. This is
-// a memory event, not proof of delivery; reset/cancel/failure may also release it.
 queue_release_front :: proc(queue: ^Queue) -> bool {
 	if queue == nil || queue.count == 0 { return false }
 
@@ -78,16 +73,47 @@ queue_release_front :: proc(queue: ^Queue) -> bool {
 	return true
 }
 
-// Cancels/discards pending owners while preserving the queue's allocated slots
-// and open/closed state. Reusable queues can accept new work after a clear.
+queue_take_front :: proc(queue: ^Queue, destination: ^Chunk) -> bool {
+	if queue == nil || queue.count == 0 { return false }
+
+	index := queue.head
+	cost := len(queue.slots[index].storage)
+
+	if !move(destination, &queue.slots[index]) { return false }
+
+	queue.head = (index + 1) % len(queue.slots)
+	queue.count -= 1
+	queue.retained_bytes -= cost
+	return true
+}
+
+queue_return_front :: proc(queue: ^Queue, source: ^Chunk) -> Submit_Result {
+	if queue == nil || source == nil { return .Invalid }
+	if queue.closed || len(queue.slots) == 0 { return .Closed }
+	if !valid(source) { return .Invalid }
+
+	cost := len(source.storage)
+
+	if queue.count == len(queue.slots) || cost > queue.byte_limit - queue.retained_bytes {
+		return .Backpressure
+	}
+
+	index := (queue.head + len(queue.slots) - 1) % len(queue.slots)
+
+	if !move(&queue.slots[index], source) { return .Invalid }
+
+	queue.head = index
+	queue.count += 1
+	queue.retained_bytes += cost
+	return .Accepted
+}
+
 queue_clear :: proc(queue: ^Queue) {
 	if queue == nil { return }
 
 	for queue_release_front(queue) {}
 }
 
-// Shutdown/reset/error paths can close repeatedly: no new admissions, and all
-// accepted owners are released. No transport delivery acknowledgment is implied.
 queue_close :: proc(queue: ^Queue) {
 	if queue == nil { return }
 

@@ -5,7 +5,6 @@ import "shared:async/quic"
 import "core:testing"
 import "core:time"
 
-@(private)
 grammar_test_keys :: proc(h: ^quic.Handshake) {
 	key := [16]u8 {
 		0 = 42,
@@ -21,7 +20,6 @@ grammar_test_keys :: proc(h: ^quic.Handshake) {
 	h.handshake_write = h.handshake_read
 	h.have_handshake = true
 }
-@(private)
 grammar_test_client :: proc() -> ^Client {
 	c := new(Client)
 	c.scid_len = copy(c.scid[:], "clientid")
@@ -36,6 +34,7 @@ grammar_test_client :: proc() -> ^Client {
 			c.crypto_buf[0][:],
 			c.crypto_buf[1][:],
 			c.crypto_buf[2][:],
+			client_crypto_coverage(c),
 		) ==
 		.None,
 	)
@@ -46,9 +45,9 @@ grammar_test_client :: proc() -> ^Client {
 
 	return c
 }
-@(private)
 grammar_test_live :: proc() -> ^Live {
 	s := new(Live)
+	assert(live_handshake_claim(s))
 	copy(s.scid[:], "serverid")
 	s.client_scid_len = copy(s.client_scid[:], "clientid")
 	s.installed = true
@@ -67,13 +66,12 @@ grammar_test_live :: proc() -> ^Live {
 	)
 	grammar_test_keys(&s.hs)
 
-	for i in 0 ..< 3 {
-		assert(quic.crypto_reassembly_init(&s.crypto_in[i], s.recv[i][:]) == .None)
-	}
-
 	return s
 }
-@(private)
+grammar_test_live_free :: proc(s: ^Live) {
+	live_release_application(s)
+	free(s)
+}
 grammar_test_packet :: proc(h: ^quic.Handshake, dst, source, plain, packet: []u8, pn: u64 = 0) -> int {
 	hn, _, he := quic.long_header_encode_v1(
 		packet,
@@ -94,7 +92,6 @@ grammar_test_packet :: proc(h: ^quic.Handshake, dst, source, plain, packet: []u8
 
 	return hn + n
 }
-@(private)
 grammar_test_var :: proc(dst: []u8, at: ^int, value: u64) {
 	n, e := quic.varint_encode(dst[at^:], value)
 	assert(e == .None)
@@ -158,9 +155,8 @@ handshake_empty_four_pn_packet_sends_well_formed_protected_close :: proc(t: ^tes
 		testing.expect_value(t, string(plain[:got]), string(expected[:]))
 		net.close(outbound)
 		quic.handshake_fail(&c.hs)
-		quic.handshake_fail(&s.hs)
+		grammar_test_live_free(s)
 		free(c)
-		free(s)
 	}
 }
 
@@ -173,8 +169,6 @@ handshake_valid_peer_close_stops_before_trailing_bytes_and_never_responds :: pro
 	assert(net.set_option(socket, .Receive_Timeout, 20 * time.Millisecond) == nil)
 	endpoint, be := net.bound_endpoint(socket)
 	assert(be == .None)
-	// Earlier valid CRYPTO stays uncommitted when a valid close selects draining.
-	// Bytes after that complete close do not provoke a competing error response.
 	plain := []u8{6, 0, 1, 65, 0x1c, 0, 0, 0, 0xff}
 
 	for server in ([]bool{false, true}) {
@@ -204,8 +198,7 @@ handshake_valid_peer_close_stops_before_trailing_bytes_and_never_responds :: pro
 		testing.expect(t, (re == .Timeout || re == .Would_Block) && n <= 0)
 		net.close(outbound)
 		quic.handshake_fail(&c.hs)
-		quic.handshake_fail(&s.hs)
+		grammar_test_live_free(s)
 		free(c)
-		free(s)
 	}
 }

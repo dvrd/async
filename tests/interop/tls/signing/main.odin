@@ -1,9 +1,3 @@
-/*
-Concurrent signing with one generation of a Certificate, verified by Go and
-OpenSSL. Signing is private to the tls package (a handshake signs with the
-generation it pinned), so `task interop:tls-signing` compiles this program
-inside a copy of src/tls.
-*/
 package tls
 import "core:crypto"
 import "core:fmt"

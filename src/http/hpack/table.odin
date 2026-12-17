@@ -2,39 +2,26 @@ package hpack
 
 import "core:mem"
 
-// One dynamic entry: its octets start at offset in the byte ring, name first,
-// value right after, either of which may continue at offset 0.
 Table_Entry :: struct {
 	offset, name_size, value_size: u32,
+	facts:                         Field_Facts,
 }
 
-// Stable-address, serialized, single owner. Do not copy, relocate or edit fields.
-// _self rejects copied owners; raw aliases to the same address remain a caller
-// obligation. Allocator storage must outlive destroy.
-// Two rings are reserved once: capacity octets and capacity/32 entry slots.
-// Insertion appends at _tail and at the slot after the newest; eviction drops
-// the oldest. Neither moves a live octet nor allocates. Entry octets can wrap,
-// so no procedure hands out a view of the storage: readers copy or compare.
 Table :: struct {
 	_self:                                   ^Table,
 	_allocator:                              mem.Allocator,
 	_storage:                                []u8,
 	_entries:                                []Table_Entry,
 	_capacity, _allowed, _maximum, _logical: u32,
-	// _oldest is the slot of the oldest live entry, _tail the next free octet.
 	_count, _oldest, _used, _tail:           int,
 }
 
 Table_Stats :: struct {
 	capacity_bytes, allowed_bytes, max_bytes, logical_bytes: u32,
 	entries, entry_capacity:                                 int,
-	// Requested allocation payloads; excludes owner/wrapper/alignment overhead
-	// that a charged allocator independently accounts. This is not process RSS.
 	storage_bytes, metadata_bytes, reserved_bytes:           u64,
 }
 
-// Publishes only after complete allocation. Failure/reinit preserves the owner.
-// Zero capacity needs no allocator/backing and still permits static lookups.
 table_init :: proc(table: ^Table, capacity_bytes: u32, allocator: mem.Allocator) -> Error {
 	if table == nil || table._self != nil || table._storage != nil || table._entries != nil {
 		return .Invalid_Input
@@ -44,35 +31,9 @@ table_init :: proc(table: ^Table, capacity_bytes: u32, allocator: mem.Allocator)
 		return .Invalid_Config
 	}
 
-	storage: []u8
-	entries: []Table_Entry
-
-	if capacity_bytes > 0 {
-		allocated, error := table_allocate_exact(allocator, int(capacity_bytes), align_of(u8))
-
-		if error != nil {
-			return error
-		}
-
-		storage = allocated
-	}
-
-	if slots := int(capacity_bytes / 32); slots > 0 {
-		allocated, error := table_allocate_exact(allocator, slots * size_of(Table_Entry), align_of(Table_Entry))
-
-		if error != nil {
-			delete(storage, allocator)
-			return error
-		}
-
-		entries = (cast([^]Table_Entry)raw_data(allocated))[:slots]
-	}
-
 	table^ = {
 		_self      = table,
 		_allocator = allocator,
-		_storage   = storage,
-		_entries   = entries,
 		_capacity  = capacity_bytes,
 		_allowed   = capacity_bytes,
 		_maximum   = capacity_bytes,
@@ -81,10 +42,96 @@ table_init :: proc(table: ^Table, capacity_bytes: u32, allocator: mem.Allocator)
 	return {}
 }
 
-// Changes only the negotiated ceiling. Preserve the old compression context
-// until the owning encoder/decoder applies its ordered wire/ACK size update.
-// A pending shrink may leave max>allowed; the block owner must require the
-// mandatory start-of-block update rather than accept missing-update fields.
+table_reserve :: proc(table: ^Table) -> Error {
+	capacity := int(table._capacity)
+
+	if capacity == 0 {
+		return {}
+	}
+
+	return table_grow(table, capacity, capacity / 32)
+}
+
+TABLE_INITIAL_BYTES :: 256
+TABLE_INITIAL_ENTRIES :: 8
+
+table_grow :: proc(table: ^Table, storage_need, entries_need: int) -> Error {
+	capacity := int(table._capacity)
+	storage: []u8
+	entries: []Table_Entry
+
+	if storage_need > len(table._storage) {
+		size := min(max(2 * len(table._storage), storage_need, TABLE_INITIAL_BYTES), capacity)
+		assert(size >= storage_need, "storage past the table size")
+		storage = table_allocate_exact(table._allocator, size, align_of(u8)) or_return
+	}
+
+	if entries_need > len(table._entries) {
+		slots := min(
+			max(2 * len(table._entries), entries_need, TABLE_INITIAL_ENTRIES),
+			capacity / 32,
+		)
+		assert(slots >= entries_need, "entries past the table size")
+		grant, error := table_allocate_exact(
+			table._allocator,
+			slots * size_of(Table_Entry),
+			align_of(Table_Entry),
+		)
+
+		if error != nil {
+			delete(storage, table._allocator)
+			return error
+		}
+
+		entries = (cast([^]Table_Entry)raw_data(grant))[:slots]
+	}
+
+	at := 0
+
+	for position in 0 ..< table._count {
+		slot := table._oldest + position
+
+		if slot >= len(table._entries) {
+			slot -= len(table._entries)
+		}
+
+		entry := table._entries[slot]
+
+		if storage != nil {
+			size := int(entry.name_size + entry.value_size)
+			table_read(table, int(entry.offset), storage[at:at + size])
+			entry.offset = u32(at)
+			at += size
+		}
+
+		if entries != nil {
+			entries[position] = entry
+		} else {
+			table._entries[slot] = entry
+		}
+	}
+
+	if storage != nil {
+		if len(table._storage) > 0 {
+			delete(table._storage, table._allocator)
+		}
+
+		table._storage = storage
+		table._tail = at if at < len(storage) else 0
+	}
+
+	if entries != nil {
+		if len(table._entries) > 0 {
+			delete(table._entries, table._allocator)
+		}
+
+		table._entries = entries
+		table._oldest = 0
+	}
+
+	return {}
+}
+
 table_set_allowed :: proc(table: ^Table, bytes: u32) -> Error {
 	if !table_owns(table) {
 		return .Invalid_Input
@@ -117,7 +164,6 @@ table_set_max :: proc(table: ^Table, bytes: u32) -> Error {
 	return {}
 }
 
-// Global indices:1..61 static,62 newest dynamic, then progressively older.
 table_sizes :: proc(table: ^Table, index: u64) -> (name_size, value_size: int, found: bool) {
 	if !table_owns(table) || index == 0 {
 		return
@@ -140,9 +186,6 @@ table_sizes :: proc(table: ^Table, index: u64) -> (name_size, value_size: int, f
 	return int(entry.name_size), int(entry.value_size), true
 }
 
-// Copies the name then the value into dst. The field borrows dst, never the
-// table, so it survives every later mutation. False when the index is not live
-// or dst is shorter than both strings together (see table_sizes).
 table_get :: proc(table: ^Table, index: u64, dst: []u8) -> (Field, bool) {
 	name_size, value_size, found := table_sizes(table, index)
 	size := name_size + value_size
@@ -163,26 +206,55 @@ table_get :: proc(table: ^Table, index: u64, dst: []u8) -> (Field, bool) {
 	return { name = string(dst[:name_size]), value = string(dst[name_size:size]) }, true
 }
 
-// table_get for the name alone: dst needs only the name's octets.
-table_name :: proc(table: ^Table, index: u64, dst: []u8) -> (string, bool) {
-	name_size, _, found := table_sizes(table, index)
+Table_Ref :: struct {
+	name_size, value_size: int,
+	facts:                 Field_Facts,
+	static:                bool,
+	name, value:           string,
+	offset:                int,
+}
 
-	if !found || len(dst) < name_size {
-		return "", false
+table_ref :: #force_inline proc(table: ^Table, index: u64) -> (Table_Ref, bool) {
+	if index == 0 {
+		return {}, false
 	}
 
 	if index <= STATIC_TABLE_SIZE {
-		copy(dst, HPACK_STATIC_TABLE[int(index) - 1].name)
-	} else {
-		entry := table._entries[table_slot(table, int(index - STATIC_TABLE_SIZE - 1))]
-		table_read(table, int(entry.offset), dst[:name_size])
+		field := HPACK_STATIC_TABLE[index - 1]
+		facts := Field_Facts {
+			token       = HPACK_STATIC_TOKENS[index - 1],
+			name_valid  = true,
+			value_valid = true,
+		}
+
+		return {
+				name_size = len(field.name),
+				value_size = len(field.value),
+				facts = facts,
+				static = true,
+				name = field.name,
+				value = field.value,
+			},
+			true
 	}
 
-	return string(dst[:name_size]), true
+	position := index - STATIC_TABLE_SIZE - 1
+
+	if position >= u64(table._count) {
+		return {}, false
+	}
+
+	entry := table._entries[table_slot(table, int(position))]
+
+	return {
+			name_size = int(entry.name_size),
+			value_size = int(entry.value_size),
+			facts = entry.facts,
+			offset = int(entry.offset),
+		},
+		true
 }
 
-// First full (name and value) match and first name match among the dynamic
-// entries, newest first, as global indices; 0 when there is none.
 table_find :: proc(table: ^Table, field: Field) -> (full, name: u64) {
 	entries := table._entries
 	slot := table_slot(table, 0)
@@ -190,7 +262,8 @@ table_find :: proc(table: ^Table, field: Field) -> (full, name: u64) {
 	for position in 0 ..< table._count {
 		entry := entries[slot]
 
-		if int(entry.name_size) == len(field.name) && table_equal(table, int(entry.offset), field.name) {
+		if int(entry.name_size) == len(field.name) &&
+		   table_equal(table, int(entry.offset), field.name) {
 			index := STATIC_TABLE_SIZE + 1 + u64(position)
 
 			if name == 0 {
@@ -213,20 +286,15 @@ table_find :: proc(table: ^Table, field: Field) -> (full, name: u64) {
 	return 0, name
 }
 
-// never_indexed is a local policy rejection, leaving the table unchanged, and
-// so is a name/value that overlaps table storage (nothing here hands one out).
-// A valid ordinary entry larger than current max empties the table and succeeds
-// (RFC7541 section4.4). Raw octets are not HTTP field-semantic validation here.
-table_insert :: proc(table: ^Table, field: Field) -> Error {
+table_insert :: proc(table: ^Table, field: Field, facts := Field_Facts{}) -> Error {
 	if !table_owns(table) || field.never_indexed {
 		return .Invalid_Input
 	}
 
 	name_size, value_size := len(field.name), len(field.value)
 
-	if name_size > 0 && raw_data(field.name) == nil || value_size > 0 && raw_data(field.value) == nil {
-		return .Invalid_Input
-	}
+	if name_size > 0 && raw_data(field.name) == nil { return .Invalid_Input }
+	if value_size > 0 && raw_data(field.value) == nil { return .Invalid_Input }
 
 	if table_overlaps(table, field.name) || table_overlaps(table, field.value) {
 		return .Overlapping_Buffers
@@ -243,13 +311,22 @@ table_insert :: proc(table: ^Table, field: Field) -> Error {
 		table_evict_last(table)
 	}
 
+	storage_need := table._used + name_size + value_size
+	entries_need := table._count + 1
+
+	if storage_need > len(table._storage) || entries_need > len(table._entries) {
+		if error := table_grow(table, storage_need, entries_need); error != nil {
+			return error
+		}
+	}
+
 	slot := table._oldest + table._count
 
 	if slot >= len(table._entries) {
 		slot -= len(table._entries)
 	}
 
-	table._entries[slot] = { u32(table._tail), u32(name_size), u32(value_size) }
+	table._entries[slot] = { u32(table._tail), u32(name_size), u32(value_size), facts }
 	table_write(table, field.name)
 	table_write(table, field.value)
 	table._count += 1
@@ -281,10 +358,6 @@ table_stats :: proc(table: ^Table) -> (Table_Stats, bool) {
 		true
 }
 
-// Clear before frees. Repeated/nil/copied-owner destruction is a no-op; no
-// allocation or owner access follows the first allocator callback. Destroying a
-// copied owner does not release the original. Same-address pointer aliases are
-// not separate owners and must not destroy or reinitialize each other's object.
 table_destroy :: proc(table: ^Table) {
 	if !table_owns(table) {
 		return
@@ -302,9 +375,6 @@ table_destroy :: proc(table: ^Table) {
 	}
 }
 
-// Use the raw grant, not make's requested-length slice. Even an allocation
-// error can accompany unpublished storage. Validate exact length/alignment
-// before zeroing or casting; otherwise a short success can corrupt memory.
 table_allocate_exact :: proc(
 	allocator: mem.Allocator,
 	size, alignment: int,
@@ -320,7 +390,15 @@ table_allocate_exact :: proc(
 	   len(grant) != size ||
 	   uintptr(raw_data(grant)) % uintptr(alignment) != 0 {
 		if raw_data(grant) != nil {
-			_, _ = allocator.procedure(allocator.data, .Free, 0, 0, raw_data(grant), len(grant), location)
+			_, _ = allocator.procedure(
+				allocator.data,
+				.Free,
+				0,
+				0,
+				raw_data(grant),
+				len(grant),
+				location,
+			)
 		}
 
 		if error == nil {
@@ -338,7 +416,6 @@ table_owns :: proc(table: ^Table) -> bool {
 	return table != nil && table._self == table
 }
 
-// Slot of the live entry at position (0 newest). Meaningless on an empty table.
 table_slot :: proc(table: ^Table, position: int) -> int {
 	slot := table._oldest + table._count - 1 - position
 
@@ -349,7 +426,6 @@ table_slot :: proc(table: ^Table, position: int) -> int {
 	return slot
 }
 
-// Ring offset of the octet `distance` after offset; distance <= capacity.
 table_advance :: proc(table: ^Table, offset, distance: int) -> int {
 	next := offset + distance
 
@@ -360,7 +436,6 @@ table_advance :: proc(table: ^Table, offset, distance: int) -> int {
 	return next
 }
 
-// Appends src at _tail, continuing at offset 0 past the end of the storage.
 table_write :: proc(table: ^Table, src: string) {
 	storage := table._storage
 	first := copy(storage[table._tail:], src)
@@ -368,15 +443,12 @@ table_write :: proc(table: ^Table, src: string) {
 	table._tail = table_advance(table, table._tail, len(src))
 }
 
-// Fills dst with the octets that start at offset, joining a wrapped run.
 table_read :: proc(table: ^Table, offset: int, dst: []u8) {
 	storage := table._storage
 	first := copy(dst, storage[offset:])
 	copy(dst[first:], storage)
 }
 
-// Compares value with the equally long run that starts at offset or, when
-// offset is past the end, at its wrapped position.
 table_equal :: proc(table: ^Table, offset: int, value: string) -> bool {
 	storage := table._storage
 	start := offset
@@ -391,13 +463,16 @@ table_equal :: proc(table: ^Table, offset: int, value: string) -> bool {
 		return string(storage[start:start + len(value)]) == value
 	}
 
-	return string(storage[start:]) == value[:first] && string(storage[:len(value) - first]) == value[first:]
+	return string(storage[start:]) == value[:first] &&
+		string(storage[:len(value) - first]) == value[first:]
 }
 
 table_overlaps :: proc(table: ^Table, value: string) -> bool {
 	start, base := uintptr(raw_data(value)), uintptr(raw_data(table._storage))
 
-	return len(value) > 0 && start < base + uintptr(len(table._storage)) && base < start + uintptr(len(value))
+	return len(value) > 0 &&
+		start < base + uintptr(len(table._storage)) &&
+		base < start + uintptr(len(value))
 }
 
 table_evict_last :: proc(table: ^Table) {
@@ -420,8 +495,8 @@ table_empty :: proc(table: ^Table) {
 	table._count, table._oldest, table._used, table._tail, table._logical = 0, 0, 0, 0, 0
 }
 
-// RFC7541 AppendixA protocol constants, not a mutable compression context.
 STATIC_TABLE_SIZE :: u64(61)
+STATIC_CONTENT_LENGTH :: u64(28)
 @(rodata)
 HPACK_STATIC_TABLE := [?]Field {
 	{ ":authority", "", false },
@@ -487,9 +562,106 @@ HPACK_STATIC_TABLE := [?]Field {
 	{ "www-authenticate", "", false },
 }
 
-// Static table lookup without scanning: name length selects a few candidates,
-// then a string switch finds the name. Returns the first full (name and value)
-// match and the first name match, exactly as a scan of indices 1..61 would.
+field_token :: proc(name: string) -> u8 {
+	_, index := static_find({ name = name })
+
+	if index == 0 {
+		return FIELD_TOKEN_NONE
+	}
+
+	return u8(index)
+}
+
+FIELD_TOKEN_UNKNOWN :: u8(0)
+FIELD_TOKEN_NONE :: u8(255)
+
+Field_Facts :: struct {
+	token:                   u8,
+	name_valid, value_valid: bool,
+}
+
+field_facts :: proc(field: Field) -> Field_Facts {
+	return {
+		token = field_token(field.name),
+		name_valid = field_name_valid(field.name),
+		value_valid = field_value_valid(field.value),
+	}
+}
+
+field_name_valid :: proc(name: string) -> bool {
+	rest := name[1:] if len(name) > 0 && name[0] == ':' else name
+
+	if len(rest) == 0 {
+		return false
+	}
+
+	for i in 0 ..< len(rest) {
+		if !FIELD_NAME_OCTETS[rest[i]] {
+			return false
+		}
+	}
+
+	return true
+}
+
+field_value_valid :: proc(value: string) -> bool {
+	if len(value) == 0 {
+		return true
+	}
+
+	if field_blank(value[0]) || field_blank(value[len(value) - 1]) {
+		return false
+	}
+
+	for i in 0 ..< len(value) {
+		if FIELD_VALUE_REFUSED[value[i]] {
+			return false
+		}
+	}
+
+	return true
+}
+
+field_blank :: proc(octet: u8) -> bool {
+	return octet == ' ' || octet == '\t'
+}
+
+@(rodata)
+FIELD_NAME_OCTETS := [256]bool {
+	'0' ..= '9' = true,
+	'a' ..= 'z' = true,
+	'!'         = true,
+	'#'         = true,
+	'$'         = true,
+	'%'         = true,
+	'&'         = true,
+	'\''        = true,
+	'*'         = true,
+	'+'         = true,
+	'-'         = true,
+	'.'         = true,
+	'^'         = true,
+	'_'         = true,
+	'`'         = true,
+	'|'         = true,
+	'~'         = true,
+}
+
+@(rodata)
+FIELD_VALUE_REFUSED := [256]bool {
+	0x00 ..= 0x08 = true,
+	0x0a ..= 0x1f = true,
+	0x7f          = true,
+}
+
+@(rodata)
+HPACK_STATIC_TOKENS := [STATIC_TABLE_SIZE]u8 {
+	1, 2, 2, 4, 4, 6, 6, 8, 8, 8, 8, 8, 8, 8, 15, 16, 17, 18, 19, 20,
+	21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+	41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60,
+	61,
+}
+
 static_find :: proc(field: Field) -> (full, name: u64) {
 	switch len(field.name) {
 	case 3:

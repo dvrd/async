@@ -2,7 +2,6 @@ package quic
 
 import "core:testing"
 
-// Caller storage for a model under test: init borrows the slices.
 Unit_Hold :: struct {
 	m:          Recovery,
 	ip, hp, ap: [8]Recovery_Packet,
@@ -21,9 +20,9 @@ init_sets_the_rfc_9002_defaults :: proc(t: ^testing.T) {
 	testing.expect(t, m.initialized)
 	testing.expect_value(t, m.congestion_window, 12000)
 	testing.expect_value(t, m.ssthresh, i64(-1))
-	testing.expect_value(t, m.smoothed_rtt, K_INITIAL_RTT_MS)
-	testing.expect_value(t, m.rttvar, K_INITIAL_RTT_MS / 2)
-	testing.expect_value(t, m.max_ack_delay, K_MAX_ACK_DELAY_MS)
+	testing.expect_value(t, m.smoothed_rtt, K_INITIAL_RTT)
+	testing.expect_value(t, m.rttvar, K_INITIAL_RTT / 2)
+	testing.expect_value(t, m.max_ack_delay, K_MAX_ACK_DELAY)
 	testing.expect_value(t, m.peer_ack_delay_exponent, K_ACK_DELAY_EXPONENT)
 	testing.expect_value(t, m.next_send_stream, u64(0))
 	testing.expect_value(t, m.next_recv_stream, u64(1))
@@ -88,7 +87,7 @@ stats_mirrors_the_model :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.pto_count, 2)
 	testing.expect_value(t, s.path_received, 5)
 	testing.expect_value(t, s.congestion_window, 12000)
-	testing.expect_value(t, s.smoothed_rtt, K_INITIAL_RTT_MS)
+	testing.expect_value(t, s.smoothed_rtt, K_INITIAL_RTT)
 }
 
 @(test)
@@ -100,6 +99,8 @@ audit_catches_inconsistent_counters :: proc(t: ^testing.T) {
 	h.m.peak_packets = 1
 	testing.expect(t, !recovery_audit(&h.m), "no active packet backs the count")
 	h.ip[0].active = true
+	testing.expect(t, !recovery_audit(&h.m), "the packet is not in the order")
+	order_injected(&h.m, 0)
 	testing.expect(t, recovery_audit(&h.m))
 	h.m.bytes_in_flight = -1
 	testing.expect(t, !recovery_audit(&h.m))
@@ -121,7 +122,7 @@ windows_follow_rfc_9002_section_7_2 :: proc(t: ^testing.T) {
 
 @(test)
 published_constants_and_self_check :: proc(t: ^testing.T) {
-	testing.expect_value(t, initial_handshake_pto(), i64(997))
+	testing.expect_value(t, initial_handshake_pto(), 999 * MICROS)
 	period, duration, persistent := persistent_congestion_example()
 	testing.expect_value(t, period, 7)
 	testing.expect_value(t, duration, 6)
@@ -162,7 +163,7 @@ pn_wire_length_follows_appendix_a_2 :: proc(t: ^testing.T) {
 	_, _, err = pn_wire_length(u64(1) << 62, false, 0)
 	testing.expect_value(t, err, Recovery_Error.Invalid_Input)
 	_, _, err = pn_wire_length(u64(1) << 33, true, 0)
-	testing.expect_value(t, err, Recovery_Error.Invalid_Input) // more than 4 bytes of gap
+	testing.expect_value(t, err, Recovery_Error.Invalid_Input)
 }
 
 @(test)
@@ -201,24 +202,32 @@ migrate_path_starts_a_new_congestion_epoch :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.bytes_in_flight, 0)
 	testing.expect_value(t, m.congestion_window, 12000)
 	testing.expect_value(t, m.ssthresh, i64(-1))
-	testing.expect_value(t, m.smoothed_rtt, K_INITIAL_RTT_MS)
+	testing.expect_value(t, m.smoothed_rtt, K_INITIAL_RTT)
 	testing.expect(t, !m.has_first_rtt && !m.in_recovery)
 	testing.expect_value(t, m.first_rtt_sample, i64(900))
 	testing.expect_value(t, m.pto_count, 0)
 }
 
 @(test)
-ecn_congestion_halves_once_per_epoch :: proc(t: ^testing.T) {
-	recovery_ecn_congestion(nil, 0, 0)
+ecn_congestion_halves_once_per_recovery_period :: proc(t: ^testing.T) {
+	testing.expect(t, !recovery_ecn_congestion(nil, 0, 2, 0))
 	h: Unit_Hold
 	unit_boot(t, &h, .Client)
-	recovery_ecn_congestion(&h.m, 100, 50)
+	h.m.spaces[2].next_send = 5
+	testing.expect(t, recovery_ecn_congestion(&h.m, 100, 2, 4))
 	testing.expect_value(t, h.m.congestion_window, 6000)
 	testing.expect(t, h.m.in_recovery)
-	recovery_ecn_congestion(&h.m, 120, 90)
-	testing.expect_value(t, h.m.congestion_window, 6000) // sent before recovery started
-	recovery_ecn_congestion(&h.m, 300, 200)
+	testing.expect(t, !recovery_ecn_congestion(&h.m, 120, 2, 4))
+	testing.expect_value(t, h.m.congestion_window, 6000)
+	h.m.recovery_first[2] = 5
+	testing.expect(t, recovery_ecn_congestion(&h.m, 300, 2, 5))
 	testing.expect_value(t, h.m.congestion_window, 3000)
+	testing.expect_value(t, h.m.ecn_congestion_events, 2)
+	h.m.spaces[2].next_send = 9
+	recovery_migrate_path(&h.m, 400)
+	testing.expect(t, !recovery_ecn_congestion(&h.m, 500, 2, 8))
+	testing.expect(t, recovery_ecn_congestion(&h.m, 500, 2, 9))
+	testing.expect_value(t, h.m.ecn_congestion_events, 3)
 }
 
 @(test)
@@ -229,6 +238,8 @@ reject_early_packets_retires_only_application_packets :: proc(t: ^testing.T) {
 	m := &h.m
 	h.ip[0] = {active = true, number = 0, in_flight = true, ack_eliciting = true, sent_bytes = 100, stream_slot = -1}
 	h.ap[0] = {active = true, number = 0, in_flight = true, ack_eliciting = true, sent_bytes = 200, stream_slot = -1}
+	order_injected(m, 0)
+	order_injected(m, 2)
 	m.live_packets = 2
 	m.peak_packets = 2
 	m.bytes_in_flight = 300
@@ -250,16 +261,10 @@ reject_early_packets_retires_only_application_packets :: proc(t: ^testing.T) {
 early_key_discard_at_is_three_ptos_and_saturates :: proc(t: ^testing.T) {
 	h: Unit_Hold
 	unit_boot(t, &h, .Client)
-	// 333 + 4 * 166 + 25 = 1022 per PTO in the application space.
-	testing.expect_value(t, recovery_early_key_discard_at(&h.m, 1000), i64(1000 + 3 * 1022))
+	testing.expect_value(t, recovery_early_key_discard_at(&h.m, 1000), 1000 + 3 * 1024 * MICROS)
 	testing.expect_value(t, recovery_early_key_discard_at(&h.m, max(i64) - 10), max(i64))
 }
 
-// The length rounds the logarithm up (RFC 9000 A.2): one byte carries up to
-// 128 unacknowledged packets, two up to 2^15, three up to 2^23. With the
-// logarithm rounded down, 129 to 255 unacknowledged packets took one byte,
-// and a peer that had seen nothing past the acknowledged packet decoded a
-// different number.
 @(test)
 pn_wire_length_rounds_the_logarithm_up :: proc(t: ^testing.T) {
 	Case :: struct {
@@ -275,7 +280,6 @@ pn_wire_length_rounds_the_logarithm_up :: proc(t: ^testing.T) {
 		full := largest_acked + c.unacked
 		n, truncated, err := pn_wire_length(full, true, largest_acked)
 		testing.expectf(t, err == .None && n == c.nbytes, "%d unacknowledged: %d bytes (%v), want %d", c.unacked, n, err, c.nbytes)
-		// The peer's largest received packet may be the acknowledged one.
 		decoded, ok := pn_decode(true, largest_acked, truncated, n * 8)
 		testing.expectf(t, ok && decoded == full, "%d unacknowledged in %d bytes decoded %d, sent %d", c.unacked, n, decoded, full)
 	}

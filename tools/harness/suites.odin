@@ -8,31 +8,13 @@ import "core:strings"
 import "core:sys/posix"
 import "core:time"
 
-// The suite runner tests the library in its src/ layout without modifying the
-// checkout. The staged src/ provides the shared:async self-imports; every
-// other shared:<dependency> is copied from the shared collection.
 LIBRARY :: "async"
-// A suite's deadline is a hang guard, not a speed bound, so it is counted in
-// the CPU time its process group uses (SUITE_CPU_BUDGET), which a loaded host
-// does not inflate the way it inflates wall time: the compress unit suite
-// used 113 s of CPU in 265 s of wall time at load 420-680, and the former
-// 300 s wall-time deadline failed it under such load. The heaviest suite of a
-// full run used 134 s of CPU (compress; next e2e/async at 67 s), so the
-// budget is about seven times that. A suite that spins exhausts it; one that
-// blocks uses little CPU (an idle test runner about a quarter of a core), so
-// SUITE_HANG_LIMIT, in awake time, stops it: about seven times the slowest
-// suite measured under load, and inside CI's 60 minute job.
 SUITE_CPU_BUDGET :: 15 * time.Minute
 SUITE_HANG_LIMIT :: 30 * time.Minute
-// A sanitizer makes the code 5 to 20 times slower: under the address
-// sanitizer on CI the compress and tls unit suites used SUITE_CPU_BUDGET in
-// 4 to 5 minutes of wall time, still running their tests, and were stopped.
-// A sanitized suite gets this many times the budget; SUITE_HANG_LIMIT still
-// stops one that blocks.
 SUITE_SANITIZER_SCALE :: 4
 #assert(SUITE_SANITIZER_SCALE > 1)
+SUITE_MEMORY_LIMIT :: 64 * 1024 * 1024
 
-// The CPU budget of a suite built with flags.
 suite_cpu_budget :: proc(flags: []string) -> time.Duration {
 	for flag in flags {
 		if strings.has_prefix(flag, "-sanitize:") {
@@ -43,9 +25,6 @@ suite_cpu_budget :: proc(flags: []string) -> time.Duration {
 	return SUITE_CPU_BUDGET
 }
 
-// Packages whose unit suite holds exactly one <source>_test.odin for each
-// source file (layout_valid); the harness and load107 metrics tests have
-// their own tasks.
 SUITE_OWNERS :: [?]string {
 	"",
 	"runtime",
@@ -63,10 +42,8 @@ SUITE_OWNERS :: [?]string {
 	"http/v2/interop",
 }
 
-// Test directories that no suite owner selects but another task runs.
-UNOWNED_TEST_DIRECTORIES :: [?]string{"tests/load/load107/metrics/tests"} // task test:metrics
+UNOWNED_TEST_DIRECTORIES :: [?]string{"tests/load/load107/metrics/tests"}
 
-// Capsule layers (docs/architecture.md). Only the root composes every layer.
 Layer :: struct {
 	name:  string,
 	layer: int,
@@ -89,19 +66,17 @@ LAYERS :: [?]Layer {
 Layer_Exception :: struct {from, to: string}
 LAYER_EXCEPTIONS :: [?]Layer_Exception{}
 
-// suite_owners lists every package that owns a suite.
 suite_owners :: proc() -> []string {
 	@(static) owners := SUITE_OWNERS
 
 	return owners[:]
 }
 
-// The kinds of suite (docs/testing.md), in the order a run takes them.
 Suite_Kind :: enum {
-	Unit,        // tests/unit/<package>/, compiled inside the package
-	Internal,    // tests/integration/<package>/internal/, compiled inside the package
-	Integration, // tests/integration/<package>/, a package over the capsule's public names
-	E2E,         // tests/e2e/async/ and tests/e2e/consumer/, over shared:async
+	Unit,
+	Internal,
+	Integration,
+	E2E,
 }
 Suite_Kinds :: bit_set[Suite_Kind]
 
@@ -111,18 +86,10 @@ Suite :: struct {
 	kind:     Suite_Kind,
 }
 
-// An in-package suite declares the package it tests and reaches its private
-// declarations: the runner compiles it inside a staged copy of src/<package>.
 in_package :: proc(kind: Suite_Kind) -> bool {
 	return kind == .Unit || kind == .Internal
 }
 
-// The job directory owns every temporary file of one tool invocation. TMPDIR
-// points at its tmp/ subdirectory for the invocation and every process it
-// starts, test runs included: two runs on one host (two worktrees, parallel
-// stress copies) then never share a scratch path, and the files a suite
-// leaves go with the job. The subdirectory keeps them apart from the staged
-// repository and the binaries beside it.
 job_directory: string
 job_begin :: proc() {
 	temporaries: string
@@ -130,8 +97,6 @@ job_begin :: proc() {
 	defer delete(temporaries)
 	require(os.set_env("TMPDIR", temporaries) == nil, "temporary directory selection failed")
 }
-// job_make creates a job directory and its tmp/ subdirectory and returns both
-// paths; it reads TMPDIR but does not change it.
 job_make :: proc() -> (path, temporaries: string) {
 	error: os.Error
 	path, error = os.make_directory_temp("", "async-native-tools-", context.allocator)
@@ -156,7 +121,6 @@ stop :: proc(code: int, format: string, args: ..any) -> ! {
 	quit(code)
 }
 
-// shared_root selects the collection that provides dependencies.
 shared_root :: proc(selected: string = "") -> string {
 	if selected != "" {
 		return selected
@@ -183,7 +147,6 @@ compiler_root :: proc() -> string {
 	return strings.trim_right(strings.trim_space(string(output)), "/")
 }
 
-// run_text runs a command and returns its trimmed standard output.
 run_text :: proc(command: []string) -> (string, bool) {
 	state, output, errors, error := os.process_exec({command = command}, context.allocator)
 	defer delete(errors)
@@ -195,7 +158,6 @@ run_text :: proc(command: []string) -> (string, bool) {
 	return strings.trim_space(string(output)), true
 }
 
-// binary_sha extracts the commit after the colon in `odin version`.
 binary_sha :: proc(version: string) -> string {
 	index := strings.last_index_byte(version, ':')
 
@@ -211,9 +173,6 @@ binary_matches :: proc(version, pin: string) -> bool {
 	return sha != "" && strings.has_prefix(pin, sha)
 }
 
-// odin_pin_check says whether the Odin fork and compiler match the commit in
-// <repository>/ODIN_COMMIT, which CI tests with. ASYNC_STRICT_ODIN=1 makes a
-// mismatch fatal.
 odin_pin_check :: proc(repository: string) {
 	strict := os.get_env("ASYNC_STRICT_ODIN", context.temp_allocator) == "1"
 
@@ -252,8 +211,6 @@ odin_pin_check :: proc(repository: string) {
 	}
 }
 
-// A child in its own process group, so a timeout or an interrupt also stops
-// the test binary that the compiler started.
 interrupt: posix.Signal
 group: posix.pid_t
 on_interrupt :: proc "c" (signal: posix.Signal) {
@@ -280,9 +237,6 @@ group_stop :: proc() {
 	posix.waitpid(group, &status, {})
 	group = 0
 }
-// group_run runs command in a process group of its own and waits for it: for
-// at most timeout of awake time and, when cpu_budget is positive, at most
-// cpu_budget of CPU time summed over the group's processes.
 group_run :: proc(command: []string, directory: string, timeout: time.Duration, label: string, cpu_budget: time.Duration = 0) -> int {
 	arguments := make([]cstring, len(command) + 1)
 	defer delete(arguments)
@@ -364,8 +318,6 @@ group_run :: proc(command: []string, directory: string, timeout: time.Duration, 
 	return 128 + int(posix.WTERMSIG(status))
 }
 
-// stage_tree copies the tracked and untracked unignored files of a Git
-// checkout, or every non-hidden file of a plain directory (an imported copy).
 stage_tree :: proc(source, target: string) {
 	if os.exists(join(source, ".git")) {
 		state, listing, errors, error := os.process_exec(
@@ -426,7 +378,6 @@ stage_tree :: proc(source, target: string) {
 	}
 }
 
-// import_path returns the quoted path of an import declaration.
 import_path :: proc(line: string) -> (string, bool) {
 	rest := strings.trim_left(line, " \t")
 
@@ -453,8 +404,6 @@ Import :: struct {
 	file, path: string,
 }
 
-// collect_imports gathers the import declarations of every Odin file in a
-// tree. An SDK scan skips its test packages.
 collect_imports :: proc(root: string, imports: ^[dynamic]Import, sdk := false) {
 	files, error := os.read_directory_by_path(root, -1, context.allocator)
 
@@ -506,7 +455,6 @@ imports_delete :: proc(imports: ^[dynamic]Import) {
 	delete(imports^)
 }
 
-// shared_name returns the library that a shared:<name> import selects.
 shared_name :: proc(path: string) -> (string, bool) {
 	if !strings.has_prefix(path, "shared:") {
 		return "", false
@@ -521,7 +469,6 @@ shared_name :: proc(path: string) -> (string, bool) {
 	return name, name != ""
 }
 
-// relative_target resolves a relative import lexically against its file.
 relative_target :: proc(item: Import) -> (string, bool) {
 	if !strings.has_prefix(item.path, "./") && !strings.has_prefix(item.path, "../") {
 		return "", false
@@ -535,8 +482,6 @@ inside :: proc(path, tree: string) -> bool {
 	return path == tree || (strings.has_prefix(path, tree) && path[len(tree)] == '/')
 }
 
-// escapes reports the relative imports of a scan that leave a tree. The
-// library's own sources must reach other libraries through shared:<name>.
 escapes :: proc(tree, scan: string) -> bool {
 	imports: [dynamic]Import
 	defer imports_delete(&imports)
@@ -557,13 +502,8 @@ escapes :: proc(tree, scan: string) -> bool {
 	return found
 }
 
-// The suite that imports the library as a consumer does.
 CONSUMER_SUITE :: "tests/e2e/consumer"
 
-// A consumer needs no subpackage: every import of the consumer suite is
-// shared:async itself, core: or base:. One of shared:async/<package>, or a
-// relative path into the library's sources, reports the file and fails the
-// run once the whole suite was scanned.
 consumer_imports_valid :: proc(repository, shared: string) -> bool {
 	imports: [dynamic]Import
 	defer imports_delete(&imports)
@@ -585,8 +525,6 @@ consumer_imports_valid :: proc(repository, shared: string) -> bool {
 	return valid
 }
 
-// stage_dependencies copies the transitive closure of shared:<name> imports
-// from the shared collection. The library itself resolves to its staged src/.
 stage_dependencies :: proc(repository, shared, source, sdk: string) -> string {
 	pending: [dynamic]string
 	seen: [dynamic]string
@@ -595,8 +533,6 @@ stage_dependencies :: proc(repository, shared, source, sdk: string) -> string {
 	imports: [dynamic]Import
 	collect_imports(join(repository, "src"), &imports)
 	collect_imports(join(repository, "tests"), &imports)
-	// The compiler's own packages may import shared:<name> too (core:net/quic
-	// imports shared:async); those dependencies are staged as well.
 	collect_imports(join(sdk, "core"), &imports, true)
 	collect_imports(join(sdk, "vendor"), &imports, true)
 
@@ -634,7 +570,6 @@ stage_dependencies :: proc(repository, shared, source, sdk: string) -> string {
 			if next, valid := shared_name(item.path); valid {
 				append(&pending, strings.clone(next))
 			} else if resolved, relative := relative_target(item); relative && !inside(resolved, target) {
-				// Old-layout libraries import their siblings as "../surf".
 				if !inside(resolved, shared) || resolved == shared {
 					stop(2, "shared:%s imports outside the collection: %s", name, resolved)
 				}
@@ -655,30 +590,18 @@ stage_dependencies :: proc(repository, shared, source, sdk: string) -> string {
 	return strings.to_string(names)
 }
 
-// unit_directory holds the unit tests of a package: one <source>_test.odin
-// for each source file of a runtime package. Unit tests compile inside their
-// package.
 unit_directory :: proc(owner: string) -> string {
 	return "tests/unit" if owner == "" else strings.concatenate({"tests/unit/", owner})
 }
 
-// integration_directory holds the integration suite of a capsule: a package
-// of its own over the capsule's public names, with real sockets, threads and
-// processes. The root package has none: its public API is tested in
-// tests/e2e/async (E2E_SUITE).
 integration_directory :: proc(owner: string) -> string {
 	return strings.concatenate({"tests/integration/", owner if owner != "" else LIBRARY})
 }
 
-// internal_directory holds the in-package integration suite of a package:
-// tests that need its private declarations and also sockets or threads. It
-// compiles inside the package like a unit suite, is exempt from the
-// one-test-file-per-source rule, and runs with the integration suites.
 internal_directory :: proc(owner: string) -> string {
 	return strings.concatenate({integration_directory(owner), "/internal"})
 }
 
-// The root package's public API suite.
 E2E_SUITE :: "tests/e2e/async"
 odin_files :: proc(directory: string, tests: bool) -> [dynamic]string {
 	names: [dynamic]string
@@ -701,8 +624,6 @@ odin_files :: proc(directory: string, tests: bool) -> [dynamic]string {
 	return names
 }
 
-// layout_valid requires exactly one unit test file for each source file of a
-// package in SUITE_OWNERS, which lists every package.
 layout_valid :: proc(root: string) -> bool {
 	valid := true
 
@@ -754,8 +675,6 @@ capsule_display :: proc(name: string) -> string {
 	return "(root)" if name == "" else name
 }
 
-// suites_complete fails when a directory under tests/ holds a *_test.odin file
-// that no suite owner selects: select_suites would never run it, silently.
 suites_complete :: proc(root: string) -> bool {
 	owned: [dynamic]string
 	defer delete(owned)
@@ -845,7 +764,7 @@ layers_valid :: proc(root: string) -> bool {
 		}
 
 		if reason == "" {
-			if to == from { // A doc-comment example can name its own package.
+			if to == from {
 				continue
 			}
 			to_layer := capsule_layer(to)
@@ -876,7 +795,6 @@ layers_valid :: proc(root: string) -> bool {
 	return violations == 0
 }
 
-// select_suites lists the test directories of the selected package.
 select_suites :: proc(root, selected: string, kinds: Suite_Kinds) -> [dynamic]Suite {
 	suites: [dynamic]Suite
 
@@ -898,8 +816,6 @@ select_suites :: proc(root, selected: string, kinds: Suite_Kinds) -> [dynamic]Su
 		}
 	}
 
-	// The consumer suite: a program that imports only shared:async, as Saba
-	// and surf will (consumer_imports_valid checks it).
 	if .E2E in kinds && (selected == "all" || selected == "consumer") {
 		append(&suites, Suite{CONSUMER_SUITE, "", .E2E})
 	}
@@ -912,7 +828,6 @@ package_directory :: proc(repository, owner: string) -> string {
 	return join(repository, "src" if owner == "" else strings.concatenate({"src/", owner}))
 }
 
-// test_main stages the checkout and runs the selected suites.
 test_main :: proc() {
 	root := strings.clone(ROOT)
 	selected := "all"
@@ -982,7 +897,7 @@ test_main :: proc() {
 		quit(2)
 	}
 
-	if !root_names_valid(root) || !api_snapshot_valid(root) {
+	if !zero_none_valid(root) || !root_names_valid(root) || !api_snapshot_valid(root) || !api_stable_names_valid(root) {
 		quit(2)
 	}
 
@@ -1000,9 +915,6 @@ test_main :: proc() {
 	posix.signal(.SIGTERM, on_interrupt)
 	posix.signal(.SIGHUP, on_interrupt)
 
-	// Stage the repository with its geometry intact (src/ beside tests/), so
-	// paths relative to tests/<package>/ resolve as they do in the checkout.
-	// Symbolic links are resolved first: the compiler reports resolved paths.
 	work, work_error := os.get_absolute_path(job_directory, context.allocator)
 	require(work_error == nil, "temporary directory path")
 
@@ -1012,10 +924,6 @@ test_main :: proc() {
 	}
 
 	repository := strings.concatenate({work, "/repository"})
-	// The collection is the staged repository itself, with the library linked
-	// beside src/ at the same depth. A unit test compiled through the
-	// collection (shared:async/<package>) then resolves a relative #load the
-	// same way it does when compiled through src/<package>.
 	shared := repository
 	stage_tree(root, repository)
 	require(
@@ -1035,8 +943,6 @@ test_main :: proc() {
 	fmt.printfln("Library %s from %s/src; dependencies from %s:%s", LIBRARY, root, dependency_source, names)
 	odin_pin_check(root)
 
-	// A suite that builds its own fixture programs invokes $ODIN: give it a
-	// compiler that sees the staged collection.
 	real := compiler()
 	wrapper := strings.concatenate({work, "/odin"})
 	script := fmt.aprintf(
@@ -1049,21 +955,10 @@ test_main :: proc() {
 	require(posix.chmod(strings.clone_to_cstring(wrapper), {.IRUSR, .IWUSR, .IXUSR}) == .OK, "compiler wrapper mode")
 	require(os.set_env("ODIN", wrapper) == nil, "compiler wrapper selection")
 
-	// The library itself is vetted before any test file is staged into it.
 	vet_library(join(repository, "src"), repository, shared)
-
-	has_output := false
-
-	for flag in flags {
-		has_output ||= strings.has_prefix(flag, "-out:")
-	}
 
 	for suite in suites {
 		target := join(repository, suite.relative)
-		// An in-package suite is staged into its package for its own run
-		// only, so a unit and an internal suite of one package build apart:
-		// tests/unit/ into src/, tests/unit/<package>/ and
-		// tests/integration/<package>/internal/ into src/<package>/.
 		staged: [dynamic]string
 		defer {
 			for path in staged {
@@ -1089,13 +984,11 @@ test_main :: proc() {
 			}
 		}
 
-		command: [dynamic]string
+		command, valid := suite_command(compiler(), target, shared, suite.owner, work, flags[:])
 		defer delete(command)
-		append(&command, compiler(), "test", strings.clone(target), fmt.aprintf("-collection:shared=%s", shared))
-		append(&command, ..flags[:])
 
-		if !has_output {
-			append(&command, fmt.aprintf("-out:%s/tests", work))
+		if !valid {
+			stop(2, "A suite always fails on a tracked leak or bad free: drop the flag that turns it off")
 		}
 
 		fmt.printfln("Testing %s", suite.relative)
@@ -1107,9 +1000,52 @@ test_main :: proc() {
 	}
 }
 
-// vet_library checks every package under directory with -vet, tests excluded:
-// an unused import or a shadowed declaration fails the run. The packages are
-// checked one by one because odin check takes a single package.
+SUITE_BAD_MEMORY_DEFINE :: "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
+
+suite_command :: proc(
+	odin, target, shared, owner, work: string,
+	flags: []string,
+	allocator := context.allocator,
+) -> (
+	command: [dynamic]string,
+	valid: bool,
+) {
+	command = make([dynamic]string, allocator)
+	collection := fmt.aprintf("-collection:shared=%s", shared, allocator = allocator)
+	append(&command, odin, "test", target, collection)
+	append(&command, ..flags)
+	has_output := false
+	has_define := false
+	valid = true
+
+	for flag in flags {
+		has_output ||= strings.has_prefix(flag, "-out:")
+		has_define ||= flag == SUITE_BAD_MEMORY_DEFINE
+
+		if strings.has_prefix(flag, "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=") {
+			valid &&= flag == SUITE_BAD_MEMORY_DEFINE
+		}
+
+		if strings.has_prefix(flag, "-define:ODIN_TEST_TRACK_MEMORY=") {
+			valid &&= flag == "-define:ODIN_TEST_TRACK_MEMORY=true"
+		}
+	}
+
+	if !has_define {
+		append(&command, SUITE_BAD_MEMORY_DEFINE)
+	}
+
+	if owner == "" {
+		append(&command, fmt.aprintf("-define:ASYNC_MEMORY_LIMIT=%d", SUITE_MEMORY_LIMIT, allocator = allocator))
+	}
+
+	if !has_output {
+		append(&command, fmt.aprintf("-out:%s/tests", work, allocator = allocator))
+	}
+
+	return command, valid
+}
+
 vet_library :: proc(directory, repository, shared: string) {
 	if len(odin_files(directory, false)) > 0 {
 		command := []string{compiler(), "check", directory, "-vet", "-no-entry-point", fmt.aprintf("-collection:shared=%s", shared)}
@@ -1137,8 +1073,6 @@ vet_library :: proc(directory, repository, shared: string) {
 	}
 }
 
-// compatibility_main proves that an older Core source root reports connect as
-// Unsupported while existing TCP and available UDP remain usable.
 compatibility_main :: proc() {
 	old_core := option("--old-core-root")
 

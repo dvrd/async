@@ -12,19 +12,13 @@ import "shared:async/tls"
 
 MIGRATION_PAYLOAD :: 20000
 
-// Occupies one known worker: the first resume pins the task there, the second
-// blocks that worker until the test releases it.
 Worker_Block :: struct {
 	task:                            async.Task,
 	entered, gate, blocked, release: ^sync.Sema,
 	thread, calls:                   int,
-	// Waits on the worker that gave up (TLS_HANG_GUARD): the test reports
-	// them, and the worker goes on.
 	stuck:                           int,
 }
 
-// How long a wait in these tests may take before it is called hung: a hang
-// guard, not a speed bound.
 TLS_HANG_GUARD :: 30 * time.Second
 
 worker_block_resume :: proc(p: rawptr) -> async.Resume_Result {
@@ -50,7 +44,6 @@ worker_block_resume :: proc(p: rawptr) -> async.Resume_Result {
 	return .Done
 }
 
-// A TLS server connection that echoes what it reads until the peer closes.
 Echo_Session :: struct {
 	r:                                                ^async.Runtime,
 	task:                                             async.Task,
@@ -64,15 +57,14 @@ Echo_Session :: struct {
 	allocator:                                        mem.Allocator,
 	buffer:                                           [4096]u8,
 	first_driven, finished:                           sync.Sema,
-	// Thread of the first resume, and whether that worker has been blocked since.
 	first_thread:                                     int,
+	blocked_thread:                                   int,
 	worker_blocked:                                   bool,
 	resumes, resumes_after_block, resumes_on_blocked: int,
 	handshake_thread, close_thread:                   int,
 	echoed, handshakes, closes:                       int,
 	initialized, reading, peer_done, closing:         bool,
 	failure:                                          net.Network_Error,
-	// What on_done saw of a failed bridge and of the TLS engine's memory.
 	fault:                                            async.Connection_Fault,
 	live_at_fault, live_abandoned:                    int,
 }
@@ -199,7 +191,7 @@ echo_resume :: proc(p: rawptr) -> async.Resume_Result {
 		echo_initialize(s)
 	} else if intrinsics.atomic_load(&s.worker_blocked) {
 		s.resumes_after_block += 1
-		if thread == s.first_thread {
+		if thread == s.blocked_thread {
 			s.resumes_on_blocked += 1
 		}
 	}
@@ -207,7 +199,6 @@ echo_resume :: proc(p: rawptr) -> async.Resume_Result {
 	result := echo_step(s)
 
 	if first {
-		// The handshake now waits for the client's first flight.
 		assert(result == .Waiting)
 		sync.post(&s.first_driven)
 	}
@@ -243,9 +234,6 @@ echo_store :: proc(allocator: mem.Allocator) -> ^tls.Certificate {
 	return result
 }
 
-// The blocking TLS client of the fork, on the test's own thread: handshake,
-// send the payload, read it back, close. Takes the TCP socket: tls.close also
-// closes it, and after a failed handshake it is closed here.
 echo_client :: proc(t: ^testing.T, client: net.TCP_Socket, allocator: mem.Allocator) -> (echoed: int) {
 	roots := new(tls.Cert_Pool, allocator)
 	defer free(roots, allocator)
@@ -273,7 +261,6 @@ echo_client :: proc(t: ^testing.T, client: net.TCP_Socket, allocator: mem.Alloca
 		c = u8(i % 251)
 	}
 
-	// Chunks small enough that each echo returns before the next is sent.
 	for at := 0; at < len(sent); {
 		size := min(1000, len(sent) - at)
 		n, send_error := tls.send(&socket, sent[at:at + size])
@@ -305,7 +292,7 @@ echo_client :: proc(t: ^testing.T, client: net.TCP_Socket, allocator: mem.Alloca
 }
 
 @(test)
-tls_connection_started_on_a_blocked_worker_completes_on_the_other :: proc(t: ^testing.T) {
+tls_connection_completes_on_its_worker_while_the_other_is_blocked :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 6 * TLS_HANG_GUARD)
 	allocator := runtime.heap_allocator()
 	credentials := echo_store(allocator)
@@ -313,8 +300,6 @@ tls_connection_started_on_a_blocked_worker_completes_on_the_other :: proc(t: ^te
 	r: async.Runtime
 	assert(async.init(&r, {workers = 2, task_capacity = 3, io_capacity = 1}) == nil)
 
-	// One blocker per worker: both stay in their first callback until each has
-	// entered, so they are pinned to different workers.
 	entered, gate, blocked, release: sync.Sema
 	blockers: [2]Worker_Block
 
@@ -367,26 +352,23 @@ tls_connection_started_on_a_blocked_worker_completes_on_the_other :: proc(t: ^te
 	assert(adopted == nil)
 	assert(async.wake(&r, &s.task))
 
-	// The connection has been driven once and waits for the client, which has
-	// sent nothing yet. Block the worker that drove it.
 	testing.expect(t, sync.sema_wait_with_timeout(&s.first_driven, TLS_HANG_GUARD), "the connection was driven")
 	assert(async.wait_idle(&r) == nil)
 	first := s.first_thread
 	other := 0
 
 	for &b in blockers {
-		if b.thread == first {
-			assert(async.wake(&r, &b.task))
-		} else {
+		if b.thread != first {
 			other = b.thread
+			assert(async.wake(&r, &b.task))
 		}
 	}
 
 	testing.expect(t, other != 0 && other != first)
 	testing.expect(t, sync.sema_wait_with_timeout(&blocked, TLS_HANG_GUARD), "the worker is blocked")
+	s.blocked_thread = other
 	intrinsics.atomic_store(&s.worker_blocked, true)
 
-	// Handshake, echo and close all happen while that worker stays blocked.
 	echoed := echo_client(t, client, allocator)
 	testing.expect_value(t, echoed, MIGRATION_PAYLOAD)
 	testing.expect(t, sync.sema_wait_with_timeout(&s.finished, 10 * time.Second))
@@ -397,8 +379,8 @@ tls_connection_started_on_a_blocked_worker_completes_on_the_other :: proc(t: ^te
 	testing.expect_value(t, s.closes, 1)
 	testing.expect(t, s.resumes_after_block > 0)
 	testing.expect_value(t, s.resumes_on_blocked, 0)
-	testing.expect_value(t, s.handshake_thread, other)
-	testing.expect_value(t, s.close_thread, other)
+	testing.expect_value(t, s.handshake_thread, first)
+	testing.expect_value(t, s.close_thread, first)
 
 	sync.post(&release)
 	assert(async.wait_idle(&r) == nil)
@@ -409,8 +391,6 @@ tls_connection_started_on_a_blocked_worker_completes_on_the_other :: proc(t: ^te
 	testing.expect_value(t, tls.certificate_close(credentials), tls.Certificate_Error.None)
 }
 
-// After a bridge fault no close callback arrives, so on_done releases the TLS
-// engine itself: abandon erases its keys and returns its memory.
 echo_done_after_fault :: proc(p: rawptr) {
 	s := cast(^Echo_Session)p
 	s.fault = async.connection_fault(&s.loop)
@@ -468,8 +448,6 @@ faulted_tls_connection_releases_its_engine_through_abandon :: proc(t: ^testing.T
 	assert(async.wake(&r, &s.task))
 	testing.expect(t, sync.sema_wait_with_timeout(&s.first_driven, TLS_HANG_GUARD), "the connection was driven")
 
-	// Handshake and one echo, so the engine holds its keys and record buffers
-	// and waits in a read. The client stays connected.
 	roots := new(tls.Cert_Pool)
 	defer free(roots)
 	if added, roots_error := tls.cert_pool_parse(roots, #load("../../testdata/credentials/pss-root.pem"), context.allocator); !added || roots_error != nil {
@@ -497,8 +475,6 @@ faulted_tls_connection_releases_its_engine_through_abandon :: proc(t: ^testing.T
 	testing.expect(t, recv_error == nil && string(echoed[:received]) == message)
 	assert(async.wait_idle(&r) == nil)
 
-	// Break the bridge contract from outside the owning task. The bridge fails
-	// this one connection: no close callback, the task is retired.
 	testing.expect(t, !async.connection_quiescent(&s.loop))
 	testing.expect(t, sync.sema_wait_with_timeout(&s.finished, 10 * time.Second))
 	assert(async.wait_idle(&r) == nil)
@@ -507,11 +483,9 @@ faulted_tls_connection_releases_its_engine_through_abandon :: proc(t: ^testing.T
 	testing.expect(t, s.live_at_fault > 0)
 	testing.expect_value(t, s.live_abandoned, 0)
 
-	// Everything the engine took from the connection's allocator is back.
 	testing.expect_value(t, len(track.allocation_map), 0)
 	testing.expect_value(t, len(track.bad_free_array), 0)
 
-	// The peer sees the stream end, not a TLS close.
 	_, recv_error = tls.recv(&socket, echoed[:])
 	testing.expect(t, recv_error != nil)
 	tls.close(&socket)

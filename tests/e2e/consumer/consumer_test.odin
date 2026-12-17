@@ -1,12 +1,5 @@
 package consumer_e2e
 
-// A consumer of the library: a program that imports shared:async and nothing
-// else of it (the harness fails the run when a file here imports
-// shared:async/... or reaches into src/). It runs the unified server over
-// HTTP/1.1, HTTP/2 and HTTP/3 at one port, the unified client against it over
-// each protocol with a GET and a pushed POST body, and a websocket echo over
-// each protocol (ws_dial_*, ws_connect_h2, ws_connect_h3).
-
 import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
@@ -20,12 +13,7 @@ CERT :: #load("../../testdata/credentials/rsa2048-valid.pem")
 KEY :: #load("../../testdata/credentials/rsa2048.pem")
 SERVER_NAME :: "synthetic.invalid"
 BODY_BYTES :: 30000
-// Each side's wait for the other's Close and end. The default (a second) is
-// a judgement on the peer; here it is only a hang guard, so a host that stalls
-// a task for longer still sees the exchange complete.
 WS_CLOSE_GUARD :: 20 * time.Second
-
-// ---- The server side ----
 
 Site :: struct {
 	r:           ^async.Runtime,
@@ -36,13 +24,10 @@ Site :: struct {
 	begin_error: async.Error,
 	ready:       sync.Sema,
 	done:        sync.Sema,
-	// Requests answered and then closed, per protocol.
 	closed:      [async.Protocol]int,
-	// Websocket sessions that ended cleanly, per protocol.
 	ws_closed:   [async.Protocol]int,
 }
 
-// One request's state, in request.user.
 Answer :: struct {
 	x:        async.Exchange_Body,
 	body:     [dynamic]u8,
@@ -56,9 +41,9 @@ protocol_name :: proc(p: async.Protocol) -> string {
 	switch p {
 	case .HTTP1:
 		return "HTTP/1.1"
-	case .H2:
+	case .HTTP2:
 		return "HTTP/2"
-	case .H3:
+	case .HTTP3:
 		return "HTTP/3"
 	}
 	return "?"
@@ -96,7 +81,6 @@ handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawpt
 	body: []u8
 	switch async.request_path(r) {
 	case "/ws":
-		// An echo session over whichever protocol carried the request.
 		config := async.WS_Session_Config {
 			close_timeout = WS_CLOSE_GUARD,
 			events = {on_message = proc(s: ^async.WS_Session, message: ^async.WS_Message, user: rawptr) {
@@ -159,8 +143,6 @@ site_resume :: proc(data: rawptr) -> async.Resume_Result {
 
 	return async.server_resume(&site.server)
 }
-
-// ---- The client side ----
 
 Job :: struct {
 	client:   int,
@@ -235,7 +217,7 @@ job_step :: proc(run: ^Runner, j: ^Job) {
 			url    = fmt.bprintf(j.url[:], "https://%s:%d%s", SERVER_NAME, run.port, j.path),
 		}
 		length := i64(len(j.body)) if j.method == .POST else -1
-		error := async.client_exchange_begin(c, &j.x, &j.request, length, async.deadline_after(run.r, 15 * time.Second))
+		error := async.client_exchange_begin(c, &j.x, &j.request, length, {deadline = async.deadline_after(run.r, 15 * time.Second)})
 		if error != nil {
 			j.error, j.done = error, true
 			return
@@ -300,8 +282,6 @@ job_end :: proc(j: ^Job, error: async.Error) {
 	j.done = true
 }
 
-// A port free for both TCP and UDP, so the client reaches HTTP/3 at the TCP
-// port, as on 443.
 shared_port :: proc() -> int {
 	for _ in 0 ..< 32 {
 		listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
@@ -318,8 +298,6 @@ shared_port :: proc() -> int {
 	return 0
 }
 
-// A TLS certificate failure is told apart by the Protocol_Error variant of
-// TLS_Error, which a type switch names through the root.
 @(test)
 consumer_names_the_tls_protocol_error :: proc(t: ^testing.T) {
 	e: async.TLS_Error = async.TLS_Protocol_Error.Bad_Certificate
@@ -331,8 +309,6 @@ consumer_names_the_tls_protocol_error :: proc(t: ^testing.T) {
 	testing.expect(t, rejected)
 }
 
-// The server answers each protocol, the client picks each, and every answered
-// request saw request_closed: all through shared:async alone.
 @(test)
 consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -344,7 +320,6 @@ consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 	assert(async.start(&r) == nil)
 	store, store_error := async.certificate_from_pem(CERT, KEY, allocator)
 	assert(store_error == nil)
-	// Borrowed by the server until it ends.
 	certificates := [1]^async.Certificate{store}
 	roots := new(async.Cert_Pool, allocator)
 	defer free(roots, allocator)
@@ -362,7 +337,7 @@ consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 	site.config = {
 		endpoint  = {net.IP4_Loopback, port},
 		tls       = async.Accept_TLS_Config{certificates = certificates[:]},
-		protocols = {.HTTP1, .H2, .H3},
+		protocols = {.HTTP1, .HTTP2, .HTTP3},
 		quic_port = port,
 		websocket = true,
 	}
@@ -390,10 +365,10 @@ consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 		}
 		configs := [3]async.Client_Config {
 			{dial = dial, protocols = {.HTTP1}},
-			{dial = dial, protocols = {.H2}},
-			{dial = dial, protocols = {.H3}, h3_pool = pool},
+			{dial = dial, protocols = {.HTTP2}},
+			{dial = dial, protocols = {.HTTP3}, h3_pool = pool},
 		}
-		expected := [3]async.Protocol{.HTTP1, .H2, .H3}
+		expected := [3]async.Protocol{.HTTP1, .HTTP2, .HTTP3}
 		body := make([]u8, BODY_BYTES, allocator)
 		defer delete(body, allocator)
 		for &c, i in body {
@@ -458,7 +433,6 @@ consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 	}
 
 	if site.begin_error == nil {
-		// A websocket echo over each protocol.
 		clients := new([3]WS_Client, allocator)
 		defer free(clients, allocator)
 		for &c, i in clients {
@@ -491,7 +465,12 @@ consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 		testing.expectf(t, intrinsics.atomic_load(&site.closed[p]) == 2, "%v: both requests closed after their answer", p)
 		testing.expectf(t, intrinsics.atomic_load(&site.ws_closed[p]) == 1, "%v: the server's websocket session closed cleanly", p)
 	}
-	async.h3_pool_destroy(pool)
+	destroyed := async.h3_pool_destroy(pool)
+	for tries := 0; destroyed == .Task_Busy && tries < 10000; tries += 1 {
+		time.sleep(time.Millisecond)
+		destroyed = async.h3_pool_destroy(pool)
+	}
+	testing.expect_value(t, destroyed, nil)
 	async.cert_pool_destroy(roots)
 	testing.expect_value(t, async.wait_idle(&r), nil)
 	async.shutdown(&r)
@@ -500,11 +479,6 @@ consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 	testing.expect(t, async.certificate_destroy(store) == nil, "store destroyed")
 }
 
-// ---- A websocket client ----
-// A websocket client over one protocol, on its own task: HTTP/1.1 through
-// ws_dial_*, HTTP/2 through ws_connect_h2 on its own H2_Client, HTTP/3
-// through ws_connect_h3 on a pool. It sends one text, closes once the echo
-// came back, and records what it saw.
 WS_Client :: struct {
 	r:         ^async.Runtime,
 	task:      async.Task,
@@ -526,7 +500,6 @@ WS_Client :: struct {
 	connected: bool,
 	ended:     bool,
 	failed:    bool,
-	// Results.
 	status:    int,
 	sent:      [32]u8,
 	sent_n:    int,
@@ -558,7 +531,7 @@ wsc_dial :: proc(c: ^WS_Client) -> async.Dial_Config {
 		host     = "127.0.0.1",
 		port     = c.port,
 		deadline = async.deadline_after(c.r, 15 * time.Second),
-		tls      = async.Dial_TLS{server_name = SERVER_NAME, root_cas = c.roots, next_protos = c.alpn[:] if c.protocol == .H2 else nil},
+		tls      = async.Dial_TLS{server_name = SERVER_NAME, root_cas = c.roots, next_protos = c.alpn[:] if c.protocol == .HTTP2 else nil},
 	}
 }
 
@@ -625,7 +598,7 @@ wsc_resume :: proc(data: rawptr) -> async.Resume_Result {
 			c.ended = true
 		}
 		return result
-	case .H2:
+	case .HTTP2:
 		if !c.started {
 			c.started = true
 			if error := async.dial_begin(&c.stream, &c.task, wsc_dial(c)); error != nil {
@@ -673,7 +646,7 @@ wsc_resume :: proc(data: rawptr) -> async.Resume_Result {
 			_ = async.h2_client_shutdown(&c.h2, {})
 		}
 		return async.h2_client_resume(&c.h2)
-	case .H3:
+	case .HTTP3:
 		if !c.started {
 			c.started = true
 			error := async.ws_connect_h3(c.pool, &c.tunnel, &c.task, wsc_options(c), wsc_dial(c), &c.session, {events = wsc_events(c), close_timeout = WS_CLOSE_GUARD})
@@ -708,7 +681,7 @@ ws_client_start :: proc(c: ^WS_Client, r: ^async.Runtime) {
 					return result
 				}
 				async.ws_session_destroy(&c.session)
-				if c.protocol == .H2 {
+				if c.protocol == .HTTP2 {
 					async.h2_exchange_destroy(&c.x)
 				}
 				c.ended = true
@@ -716,7 +689,7 @@ ws_client_start :: proc(c: ^WS_Client, r: ^async.Runtime) {
 			if c.h2_on {
 				return async.h2_client_cancel(&c.h2)
 			}
-			if c.protocol != .H3 && c.started {
+			if c.protocol != .HTTP3 && c.started {
 				async.ws_dial_destroy(&c.dial)
 				async.stream_abort(&c.stream)
 				_ = async.stream_drive(&c.stream)
@@ -731,7 +704,7 @@ ws_client_start :: proc(c: ^WS_Client, r: ^async.Runtime) {
 			if c.h2_on {
 				async.h2_client_destroy(&c.h2)
 			}
-			if c.protocol != .H3 && c.started {
+			if c.protocol != .HTTP3 && c.started {
 				async.stream_destroy(&c.stream)
 			}
 			sync.post(&c.finished)

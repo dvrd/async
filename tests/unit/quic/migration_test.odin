@@ -50,7 +50,6 @@ zero_cid_manager_supports_normal_application_and_nonzero_cid_retirement :: proc(
 			testing.expect_value(t, ingest_from(c, 3, {net.IP4_Loopback, 5000}, packet[:n]), .Discarded)
 			testing.expect_value(t, c.migration.active, 0)
 		} else {
-			// The peer can retire an ID only after an actual NEW_CONNECTION_ID emit.
 			for _ in 0 ..< 3 {
 				sent, se, ready := migration_control(c, 2, packet[:])
 				assert(se == .None && ready && sent > 0)
@@ -101,7 +100,7 @@ two_path_challenges_on_one_path_are_both_queued :: proc(t: ^testing.T) {
 	p.paths[0] = Path_Frame{token = first}
 	p.paths[1] = Path_Frame{token = second}
 	p.paths[2] = Path_Frame{response = true, token = third}
-	testing.expect_value(t, migration_receive(c, 0, 1, .One_RTT, 0, p, nil), Connection_Error.None)
+	testing.expect_value(t, migration_receive(c, 0, 1, .One_RTT, 0, &p, nil), Connection_Error.None)
 	path := c.migration.paths[0]
 	testing.expect_value(t, path.response_n, 2)
 	testing.expect(t, path.response_pending)
@@ -109,7 +108,6 @@ two_path_challenges_on_one_path_are_both_queued :: proc(t: ^testing.T) {
 	testing.expect_value(t, path.responses[1], second)
 }
 
-@(private)
 cid_fixture :: proc(c: ^Connection) {
 	c.initialized = true
 	c.phase = .Established
@@ -133,11 +131,11 @@ cid_retire_prior_rotates_and_rejects_conflicting_reuse :: proc(t: ^testing.T) {
 		id = []u8{9, 9, 9, 9, 9, 9, 9, 9},
 		token = {0 = 1},
 	}
-	testing.expect_value(t, apply_ids(&c, p, c.local_cid[:8]), .None)
+	testing.expect_value(t, apply_ids(&c, &p, c.local_cid[:8]), .None)
 	testing.expect_value(t, c.migration.peer_sequence, 1)
-	testing.expect_value(t, apply_ids(&c, p, c.local_cid[:8]), .None)
+	testing.expect_value(t, apply_ids(&c, &p, c.local_cid[:8]), .None)
 	p.new_ids[0].token[0] = 2
-	testing.expect_value(t, apply_ids(&c, p, c.local_cid[:8]), .Protocol)
+	testing.expect_value(t, apply_ids(&c, &p, c.local_cid[:8]), .Protocol)
 }
 
 @(test)
@@ -148,11 +146,11 @@ cid_retirement_rejects_unissued_and_packet_destination :: proc(t: ^testing.T) {
 		retire_id_n = 1,
 	}
 	p.retire_ids[0] = c.migration.local_next
-	testing.expect_value(t, apply_ids(&c, p, c.local_cid[:8]), .Protocol)
+	testing.expect_value(t, apply_ids(&c, &p, c.local_cid[:8]), .Protocol)
 	p.retire_ids[0] = 0
-	testing.expect_value(t, apply_ids(&c, p, c.local_cid[:8]), .Protocol)
+	testing.expect_value(t, apply_ids(&c, &p, c.local_cid[:8]), .Protocol)
 	current := c.migration.local[1].id
-	testing.expect_value(t, apply_ids(&c, p, current[:8]), .None)
+	testing.expect_value(t, apply_ids(&c, &p, current[:8]), .None)
 	testing.expect(t, !accepts_destination_id(&c, c.local_cid[:8]))
 	count := 0
 	for entry in c.migration.local {
@@ -172,7 +170,7 @@ cid_retirement_rejects_allocated_but_never_sent_sequence :: proc(t: ^testing.T) 
 	}
 	p.retire_ids[0] = 1
 	testing.expect(t, c.migration.local[1].used && !c.migration.local[1].sent_once)
-	testing.expect_value(t, apply_ids(&c, p, c.local_cid[:8]), .Protocol)
+	testing.expect_value(t, apply_ids(&c, &p, c.local_cid[:8]), .Protocol)
 	testing.expect(t, c.migration.local[1].used)
 }
 
@@ -210,7 +208,7 @@ preferred_address_decline_retires_without_selection_and_remembers_duplicates :: 
 		id       = id[:],
 		token    = token,
 	}
-	testing.expect_value(t, apply_ids(&c, p, c.local_cid[:8]), .None)
+	testing.expect_value(t, apply_ids(&c, &p, c.local_cid[:8]), .None)
 	testing.expect_value(t, peer_id_index(&c, 1), -1)
 	queued := false
 	for retired in c.migration.retire {
@@ -220,7 +218,7 @@ preferred_address_decline_retires_without_selection_and_remembers_duplicates :: 
 	}
 	testing.expect(t, queued)
 	p.new_ids[0].token[0] ~= 1
-	testing.expect_value(t, apply_ids(&c, p, c.local_cid[:8]), .Protocol)
+	testing.expect_value(t, apply_ids(&c, &p, c.local_cid[:8]), .Protocol)
 	testing.expect_value(t, c.peer_cid, before)
 	testing.expect_value(t, decline_preferred_address(&c, id[:], token[:]), .None)
 	id[0] ~= 1
@@ -262,28 +260,25 @@ cid_limit_and_stale_new_ids_are_bounded :: proc(t: ^testing.T) {
 			id = id[:],
 			token = {0 = u8(seq)},
 		}
-		testing.expect_value(t, apply_ids(&c, p, c.local_cid[:8]), .None)
+		testing.expect_value(t, apply_ids(&c, &p, c.local_cid[:8]), .None)
 	}
 	p.new_ids[0] = CID_Frame {
 		sequence = 4,
 		id = []u8{99},
 		token = {0 = 99},
 	}
-	testing.expect_value(t, apply_ids(&c, p, c.local_cid[:8]), .Protocol)
+	testing.expect_value(t, apply_ids(&c, &p, c.local_cid[:8]), .Protocol)
 	p.new_ids[0].retire_prior_to = 4
-	testing.expect_value(t, apply_ids(&c, p, c.local_cid[:8]), .None)
+	testing.expect_value(t, apply_ids(&c, &p, c.local_cid[:8]), .None)
 	p.new_ids[0] = CID_Frame {
 		sequence = 2,
 		id = []u8{2},
 		token = {0 = 2},
 	}
-	testing.expect_value(t, apply_ids(&c, p, c.local_cid[:8]), .None)
+	testing.expect_value(t, apply_ids(&c, &p, c.local_cid[:8]), .None)
 	testing.expect_value(t, c.migration.peer_sequence, 4)
 }
 
-// A NEW_CONNECTION_ID past active_connection_id_limit closes the connection
-// with CONNECTION_ID_LIMIT_ERROR (0x09), not PROTOCOL_VIOLATION (RFC 9000
-// section 5.1.1).
 @(test)
 cid_limit_violation_closes_with_connection_id_limit_error :: proc(t: ^testing.T) {
 	c: Connection
@@ -300,23 +295,18 @@ cid_limit_violation_closes_with_connection_id_limit_error :: proc(t: ^testing.T)
 			id = id[:],
 			token = {0 = u8(seq)},
 		}
-		testing.expect_value(t, migration_receive(&c, 10, 1, .One_RTT, u64(seq), p, c.local_cid[:8]), Connection_Error.None)
+		testing.expect_value(t, migration_receive(&c, 10, 1, .One_RTT, u64(seq), &p, c.local_cid[:8]), Connection_Error.None)
 	}
 	p.new_ids[0] = CID_Frame {
 		sequence = 4,
 		id = []u8{99},
 		token = {0 = 99},
 	}
-	testing.expect_value(t, migration_receive(&c, 10, 1, .One_RTT, 4, p, c.local_cid[:8]), Connection_Error.Protocol)
+	testing.expect_value(t, migration_receive(&c, 10, 1, .One_RTT, 4, &p, c.local_cid[:8]), Connection_Error.Protocol)
 	testing.expect_value(t, c.phase, Connection_Phase.Failed)
 	testing.expect_value(t, c.fail_code, u64(0x9))
 }
 
-// A peer that retires faster than this endpoint can acknowledge RETIRE_
-// CONNECTION_ID frames for exceeds the retirements it tracks (CID_CONTROL_
-// SLOTS, at least twice the active_connection_id_limit it advertises). RFC
-// 9000 section 5.1.2 lets that be CONNECTION_ID_LIMIT_ERROR (0x09), and it
-// was reported as PROTOCOL_VIOLATION.
 @(test)
 retirement_queue_overflow_closes_with_connection_id_limit_error :: proc(t: ^testing.T) {
 	c: Connection
@@ -333,7 +323,7 @@ retirement_queue_overflow_closes_with_connection_id_limit_error :: proc(t: ^test
 		id = []u8{9, 9, 9, 9, 9, 9, 9, 9},
 		token = {0 = 1},
 	}
-	testing.expect_value(t, migration_receive(&c, 10, 1, .One_RTT, 1, p, c.local_cid[:8]), Connection_Error.Protocol)
+	testing.expect_value(t, migration_receive(&c, 10, 1, .One_RTT, 1, &p, c.local_cid[:8]), Connection_Error.Protocol)
 	testing.expect_value(t, c.phase, Connection_Phase.Failed)
 	testing.expect_value(t, c.fail_code, u64(0x9))
 }
@@ -375,39 +365,36 @@ path_response_validates_sent_challenge_origin_on_any_arrival_path :: proc(t: ^te
 		response = true,
 		token = {0 = 4, 1 = 6},
 	}
-	testing.expect_value(t, migration_receive(&c, 10, 3, .One_RTT, 1, p, c.local_cid[:8]), .None)
+	testing.expect_value(t, migration_receive(&c, 10, 3, .One_RTT, 1, &p, c.local_cid[:8]), .None)
 	testing.expect_value(t, m.active, 0)
 	testing.expect(t, !m.paths[1].validated && !m.paths[2].validated)
 	p.paths[0].token = {
 		0 = 6,
 	}
-	_ = migration_receive(&c, 10, 3, .One_RTT, 2, p, c.local_cid[:8])
+	_ = migration_receive(&c, 10, 3, .One_RTT, 2, &p, c.local_cid[:8])
 	testing.expect(t, !m.paths[2].validated)
 	p.paths[0].token = {
 		0 = 7,
 	}
-	_ = migration_receive(&c, 10, 3, .One_RTT, 3, p, c.local_cid[:8])
+	_ = migration_receive(&c, 10, 3, .One_RTT, 3, &p, c.local_cid[:8])
 	testing.expect(t, !m.paths[3].validated)
 	p.paths[0].token = {
 		0 = 4,
 		1 = 5,
 	}
-	testing.expect_value(t, migration_receive(&c, 10, 3, .One_RTT, 4, p, c.local_cid[:8]), .None)
+	testing.expect_value(t, migration_receive(&c, 10, 3, .One_RTT, 4, &p, c.local_cid[:8]), .None)
 	testing.expect_value(t, m.active, 1)
 	testing.expect(t, m.paths[1].validated && !m.paths[1].challenge_pending)
 	testing.expect(t, !m.paths[2].validated)
 	testing.expect_value(t, m.paths[1].endpoint.port, 2345)
-	// A replay of the consumed token cannot validate its new arrival path.
-	_ = migration_receive(&c, 11, 3, .One_RTT, 5, p, c.local_cid[:8])
+	_ = migration_receive(&c, 11, 3, .One_RTT, 5, &p, c.local_cid[:8])
 	testing.expect(t, !m.paths[2].validated)
-	// A small initial probe validates only its origin address; a fresh expanded
-	// challenge is still necessary before promotion/MTU admission.
 	m.paths[3].expires_at = 100
 	m.paths[3].small_challenge = true
 	p.paths[0].token = {
 		0 = 7,
 	}
-	_ = migration_receive(&c, 12, 3, .One_RTT, 6, p, c.local_cid[:8])
+	_ = migration_receive(&c, 12, 3, .One_RTT, 6, &p, c.local_cid[:8])
 	testing.expect(t, m.paths[3].validated && m.paths[3].challenge_pending && !m.paths[3].small_challenge)
 	testing.expect_value(t, m.paths[3].attempts, 0)
 	testing.expect_value(t, m.active, 1)
@@ -432,7 +419,6 @@ path_candidate_budget_expiry_and_active_path_survive_exhaustion :: proc(t: ^test
 	testing.expect_value(t, active_endpoint(&c).port, 1234)
 }
 
-@(private)
 reset_token_cid_fixture :: proc(c: ^Connection) {
 	c.initialized = true
 	c.phase = .Established
@@ -459,10 +445,9 @@ reset_token_cid_fixture :: proc(c: ^Connection) {
 		id = []u8{9, 9, 9, 9, 9, 9, 9, 2},
 		token = {0 = 0xa2},
 	}
-	assert(apply_ids(c, p, c.local_cid[:8]) == .None)
+	assert(apply_ids(c, &p, c.local_cid[:8]) == .None)
 }
 
-@(private)
 reset_token_firsts :: proc(c: ^Connection) -> (firsts: [CID_SLOTS]u8, n: int) {
 	tokens: [CID_SLOTS][16]u8
 	n = peer_reset_tokens(c, tokens[:])
@@ -472,7 +457,6 @@ reset_token_firsts :: proc(c: ^Connection) -> (firsts: [CID_SLOTS]u8, n: int) {
 	return
 }
 
-@(private)
 reset_token_listed :: proc(firsts: [CID_SLOTS]u8, n: int, first: u8) -> bool {
 	for i in 0 ..< n {
 		if firsts[i] == first {
@@ -482,7 +466,6 @@ reset_token_listed :: proc(firsts: [CID_SLOTS]u8, n: int, first: u8) -> bool {
 	return false
 }
 
-// RFC 9000 section 10.3.1: only the tokens of IDs in use are checked.
 @(test)
 reset_tokens_cover_only_peer_ids_in_use :: proc(t: ^testing.T) {
 	c: Connection
@@ -513,10 +496,6 @@ reset_tokens_cover_the_id_of_a_probed_path :: proc(t: ^testing.T) {
 	testing.expect(t, !reset_token_listed(firsts, n, 0xa2), "an unused ID's token is checked")
 }
 
-// RFC 9000 section 18.2: a peer that sends disable_active_migration forbids
-// this endpoint to send from a new local address. migrate refuses, and no
-// path is probed; a new address of the peer (a NAT rebinding) is still
-// answered, since the parameter limits only this endpoint.
 @(test)
 migrate_refuses_when_the_peer_disables_migration :: proc(t: ^testing.T) {
 	c := new(Connection)
@@ -538,7 +517,7 @@ migrate_refuses_when_the_peer_disables_migration :: proc(t: ^testing.T) {
 		id = []u8{9, 9, 9, 9, 9, 9, 9, 1},
 		token = {0 = 0xa1},
 	}
-	assert(apply_ids(c, p, c.local_cid[:8]) == .None)
+	assert(apply_ids(c, &p, c.local_cid[:8]) == .None)
 	m := &c.migration
 	testing.expect(t, m.peer_disables)
 	testing.expect_value(t, migrate(c, 10, {net.IP4_Loopback, 5678}), Connection_Error.Invalid)
@@ -557,7 +536,7 @@ migrate_refuses_when_the_peer_disables_migration :: proc(t: ^testing.T) {
 	q.paths[0] = {
 		token = {0 = 3},
 	}
-	testing.expect_value(t, migration_receive(c, 10, 2, .One_RTT, 1, q, c.local_cid[:8]), Connection_Error.None)
+	testing.expect_value(t, migration_receive(c, 10, 2, .One_RTT, 1, &q, c.local_cid[:8]), Connection_Error.None)
 	testing.expect(t, m.paths[1].response_pending)
 	testing.expect_value(t, m.paths[1].response_n, 1)
 	testing.expect_value(t, m.paths[1].responses[0], [8]u8{0 = 3})

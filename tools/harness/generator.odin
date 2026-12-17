@@ -38,10 +38,6 @@ Generator :: struct {
 	origin:   i64,
 	peers:    [dynamic]^Generator_Peer,
 	next_id:  u64,
-	// Where measure acknowledges the start of its measurement window; nil is
-	// stdout, the controller's pipe. A test gives each generator its own
-	// file instead of swapping the process-wide os.stdout under tests that
-	// run in parallel.
 	control:  ^os.File,
 }
 Aggregate :: struct {
@@ -309,11 +305,6 @@ aggregate_summary :: proc(a: ^Aggregate, elapsed: i64) -> j.Object {
 		rate = f64(a.received) * 1e9 / f64(elapsed)
 	}; put(&out, "throughput_rps", N(rate)); return out
 }
-// A phase whose errors pass a tenth of its requests is aborted. The bound is
-// over the whole phase: while the phase runs it is checked only once this
-// many requests are in, so that one early error does not end it, and it is
-// checked again when the phase ends. A corrupt payload is no load error but a
-// wrong answer, and aborts at once.
 GENERATOR_ERROR_SAMPLE_MIN :: 100
 
 measure_should_abort :: proc(a: ^Aggregate, ended: bool) -> bool {
@@ -463,7 +454,6 @@ measure :: proc(g: ^Generator, options: j.Value) -> (j.Value, string) {
 	}
 
 	measure_workers(&m)
-	// Keep the denominator through the requested cutoff even during a think gap.
 	if !m.aborted {
 		if remaining := m.stop - now_ns(); remaining > 0 {
 			time.sleep(time.Duration(remaining))

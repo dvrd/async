@@ -7,12 +7,12 @@ import "core:crypto/sha2"
 import "core:crypto/x509"
 import "core:encoding/pem"
 import "core:fmt"
+import "core:log"
 import "core:mem"
 import "core:testing"
 import "core:time"
 import "shared:async/tls"
 
-@(private)
 tp_put :: proc(dst: []u8, at: ^int, id: u64, value: []u8) {
 	n, e := varint_encode(dst[at^:], id)
 	assert(e == .None)
@@ -23,18 +23,14 @@ tp_put :: proc(dst: []u8, at: ^int, id: u64, value: []u8) {
 	at^ += copy(dst[at^:], value)
 }
 
-@(private)
 tp_source := [?]u8{1, 2, 3, 4, 5, 6, 7, 8}
 
-@(private)
 tp_original := [?]u8{9, 9, 9, 9, 9, 9, 9, 9}
 
-@(private)
 tp_context :: proc(sender: Role) -> Transport_Parameter_Context {
 	return {sender = sender, initial_source_id = tp_source[:], original_destination_id = tp_original[:]}
 }
 
-@(private)
 tp_base :: proc(dst: []u8, ctx: Transport_Parameter_Context) -> int {
 	at := 0
 	if ctx.sender == .Server {
@@ -82,7 +78,6 @@ transport_parameters_duplicate_unknown_and_nonminimal_ids_are_rejected :: proc(t
 	n := tp_base(bytes[:], ctx)
 	tp_put(bytes[:], &n, 27, []u8{1, 2, 3})
 	testing.expect_value(t, transport_parameters_validate(bytes[:n], ctx), .None)
-	// Alternate-width encodings still identify the same parameter.
 	bytes[n] = 0x40
 	bytes[n + 1] = 27
 	bytes[n + 2] = 0
@@ -140,7 +135,6 @@ transport_parameters_malformed_bounds_and_unknown_capacity :: proc(t: ^testing.T
 	}
 	oversized: [TRANSPORT_PARAMETERS_MAX + 1]u8
 	testing.expect_value(t, transport_parameters_validate(oversized[:], ctx), .Limit)
-	// A dense unknown-parameter flight has bounded work and no allocation.
 	bytes: [TRANSPORT_PARAMETERS_MAX]u8
 	n := tp_base(bytes[:], ctx)
 	for id in 128 ..< 380 {tp_put(bytes[:], &n, u64(id), nil)}
@@ -210,7 +204,6 @@ early_allow_get :: proc(method: string) -> bool {
 	return method == "GET"
 }
 
-@(private)
 early_test_nst :: proc(dst: []u8, ticket: []u8) -> []u8 {
 	body := 4 + 4 + 1 + 1 + 2 + len(ticket) + 2 + 8
 	if len(dst) < 4 + body || len(ticket) != 4 {
@@ -251,7 +244,6 @@ zero_rtt_install_requires_policy :: proc(t: ^testing.T) {
 	session: tls.Session
 	defer tls.session_clear(&session)
 	testing.expect(t, tls.session_remember(&session, master, nst, "example.com", time.now()))
-	// As a connection that verified the server's chain marks it.
 	session.verified = true
 	session.peer_not_after = time.time_add(time.now(), time.Hour)
 
@@ -274,7 +266,6 @@ zero_rtt_install_requires_policy :: proc(t: ^testing.T) {
 	policy := tls.Early_Data_Policy {
 		allow = early_allow_get,
 	}
-	// Default resumption hello has no early_data, so a policy still does not install.
 	testing.expect_value(t, handshake_install_zero_rtt(&h, secret[:], &policy, default_buf[:default_n]), .Zero_RTT_Disabled)
 	testing.expect(t, !h.have_zero_rtt)
 
@@ -283,7 +274,6 @@ zero_rtt_install_requires_policy :: proc(t: ^testing.T) {
 	testing.expect_value(t, tls.client_hello_prepare(conn), nil)
 	testing.expect(t, conn.early_offered)
 	early_hello := conn.client_hello[:conn.client_hello_size]
-	// Opt-in unset on the install call still refuses, even if the hello offered early data.
 	testing.expect_value(t, handshake_install_zero_rtt(&h, secret[:], nil, early_hello), .Zero_RTT_Disabled)
 
 	testing.expect_value(t, handshake_install_zero_rtt(&h, secret[:], &policy, early_hello), .None)
@@ -569,7 +559,7 @@ quic_transcript_authentication_discards_keys :: proc(t: ^testing.T) {
 	testing.expect_value(t, big_err, tls.Error(tls.General_Error.Limit_Exceeded))
 
 	ee_storage: [64]u8
-	groups := [?]u8{0x00, 0x0a, 0x00, 0x02, 0x00, 0x1d}
+	groups := [?]u8{0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x1d}
 	ee := protect_extensions(ee_storage[:], 8, params[:], groups[:])
 	cert_storage: [1024]u8
 	cert := protect_certificate_message(cert_storage[:])
@@ -603,10 +593,7 @@ quic_transcript_authentication_discards_keys :: proc(t: ^testing.T) {
 	en, ee2 := tls.finished_encode(encoded[:], hs.client.secret, expect_finished)
 	testing.expect(t, ee2 == nil && en == len(encoded) && bytes.equal(encoded[:], client_finished[:]))
 	testing.expect(t, crypto.is_zero_constant_time(app.client.key[:]) == 0)
-	// The resumption master secret is derived, and is the one the variant
-	// for client authentication derives from the same flight.
 	testing.expect(t, crypto.is_zero_constant_time(app.resumption_master[:]) == 0)
-	// The verified leaf's expiry comes back for the tickets to carry.
 	testing.expect(t, time.to_unix_nanoseconds(app.peer_not_after) > time.to_unix_nanoseconds(now))
 	mutual, mutual_flight, me := tls.quic_application_secrets_mutual(hs.handshake_secret, ch, sh, flight, "localhost", roots, now, params[:], params[:], nil, context.allocator)
 	defer tls.quic_application_keys_clear(&mutual)
@@ -777,7 +764,6 @@ handshake_discard_directions_and_alpn :: proc(t: ^testing.T) {
 	testing.expect_value(t, failed, .Invalid_Keys)
 }
 
-@(private)
 crypto_owner_unchanged :: proc(a, b: ^Crypto_Reassembly) -> bool {
 	return raw_data(a.buf) == raw_data(b.buf) &&
 		len(a.buf) == len(b.buf) &&
@@ -793,6 +779,7 @@ crypto_owner_unchanged :: proc(a, b: ^Crypto_Reassembly) -> bool {
 @(test)
 crypto_minimum_sparse_bytes_bridge_and_overlap_without_allocation :: proc(t: ^testing.T) {
 	storage: [16384]u8
+	coverage: [16384 / 8]u8
 	r: Crypto_Reassembly
 	one := [1]u8{0xab}
 	prefix: [4096]u8
@@ -800,9 +787,7 @@ crypto_minimum_sparse_bytes_bridge_and_overlap_without_allocation :: proc(t: ^te
 	saved := context.allocator
 	context.allocator = mem.panic_allocator()
 	defer {context.allocator = saved}
-	assert(crypto_reassembly_init(&r, storage[:]) == .None)
-	// An odd permutation visits every one of4096 nonadjacent offsets. The old
-	// span table failed on byte33, although every offset is within this window.
+	assert(crypto_reassembly_init(&r, storage[:], coverage[:]) == .None)
 	for i in 0 ..< 4096 {
 		slot := (i * 2053) % 4096
 		assert(crypto_reassembly_write(&r, u64(4096 + slot * 2), one[:]) == .None)
@@ -911,8 +896,6 @@ crypto_inline_clone_owns_external_source_metadata_and_aliasing_payload_is_memmov
 	assert(crypto_reassembly_write(&preview, 0, []u8{9}) == .None)
 	testing.expect_value(t, bits[0], u8(0x1c))
 	testing.expect_value(t, source.contiguous, 0)
-	// Copying an overlapping unreceived source range must snapshot its bytes
-	// before coverage updates; the direct write has the same memmove semantics.
 	assert(crypto_reassembly_write(&source, 0, data[2:4]) == .None)
 	testing.expect_value(t, data[0], u8(1))
 	testing.expect_value(t, data[1], u8(2))
@@ -938,7 +921,8 @@ crypto_handshake_larger_explicit_coverage_and_size_accounting :: proc(t: ^testin
 	testing.expect_value(t, h.crypto[0].received_bytes, 1)
 	handshake_fail(&h)
 	testing.expect(t, crypto.is_zero_constant_time(window) == 1 && crypto.is_zero_constant_time(coverage) == 1)
-	testing.expect_value(t, CRYPTO_INLINE_COVERAGE_BYTES, 8320)
+	testing.expect_value(t, CRYPTO_INLINE_COVERAGE_BYTES, 512)
+	testing.expectf(t, size_of(Handshake) < 4096, "a Handshake is %d bytes", size_of(Handshake))
 	fmt.printf(
 		"CRYPTO bitmap metadata=%d owner=%d Handshake=%d external_74753_window_metadata=%d no-frame-allocation\n",
 		CRYPTO_INLINE_COVERAGE_BYTES,
@@ -946,4 +930,192 @@ crypto_handshake_larger_explicit_coverage_and_size_accounting :: proc(t: ^testin
 		size_of(Handshake),
 		crypto_reassembly_coverage_size(74753),
 	)
+}
+
+@(test)
+transport_parameters_validate_survives_mutated_and_random_parameters :: proc(t: ^testing.T) {
+	state := u64(0xff51afd7ed558ccd)
+	accepted := 0
+	for _ in 0 ..< FUZZ_ROUNDS {
+		ctx := tp_context(Role(fuzz_next(&state) % 2))
+		if ctx.sender == .Server && fuzz_next(&state) % 3 == 0 {
+			ctx.retry_used = true
+			ctx.retry_source_id = tp_source[:3]
+		}
+		storage: [256]u8
+		at := tp_base(storage[:], ctx)
+		if ctx.retry_used do tp_put(storage[:], &at, 0x10, ctx.retry_source_id)
+		numeric := [?]struct {
+			id:    u64,
+			limit: u64,
+			base:  u64,
+		}{{1, 100_000, 0}, {3, 60_000, 1200}, {4, 1 << 20, 0}, {5, 1 << 20, 0}, {6, 1 << 20, 0}, {7, 1 << 20, 0}, {8, 1000, 0}, {9, 1000, 0}, {0x0a, 20, 0}, {0x0b, 16_000, 0}, {0x0e, 60, 2}}
+		for parameter in numeric {
+			if fuzz_next(&state) % 2 == 0 do continue
+			value: [8]u8
+			n, _ := varint_encode(value[:], parameter.base + fuzz_next(&state) % (parameter.limit + 1))
+			tp_put(storage[:], &at, parameter.id, value[:n])
+		}
+		if fuzz_next(&state) % 2 == 0 do tp_put(storage[:], &at, 0x0c, nil)
+		if fuzz_next(&state) % 2 == 0 do tp_put(storage[:], &at, 0x2ab2, []u8{1, 2, 3})
+		input, mutated := fuzz_mutate_bytes(&state, storage[:at])
+		result := transport_parameters_validate(input, ctx)
+		if !mutated do testing.expect_value(t, result, Transport_Parameter_Error.None)
+		if result == .None do accepted += 1
+		other := ctx
+		other.sender = .Client if ctx.sender == .Server else .Server
+		_ = transport_parameters_validate(input, other)
+	}
+	log.infof("transport_parameters_validate: %d of %d rounds accepted", accepted, FUZZ_ROUNDS)
+}
+
+one_rtt_seal :: proc(
+	t: ^testing.T,
+	packet: []u8,
+	keys: ^Packet_Keys,
+	cipher: ^Packet_Cipher,
+	pn: u64,
+	phase: bool,
+) -> (n, hn: int) {
+	plain: [24]u8
+
+	for &b, i in plain {
+		b = u8(i) ~ u8(pn)
+	}
+
+	header := Short_Header {
+		packet_number        = u32(pn),
+		packet_number_length = 2,
+		key_phase            = phase,
+	}
+	he: Error
+	hn, _, he = short_header_encode_v1(packet, header)
+	testing.expect_value(t, he, Error.None)
+	sealed, se := payload_seal(packet[hn:], packet[:hn], plain[:], keys, pn, cipher = cipher)
+	testing.expect_value(t, se, Protection_Error.None)
+	n = hn + sealed
+	applied := header_protection_apply(packet[:n], keys, .One_RTT, cipher = cipher)
+	testing.expect_value(t, applied, Protection_Error.None)
+	return
+}
+
+one_rtt_open :: proc(
+	t: ^testing.T,
+	h: ^Handshake,
+	ciphers: ^One_RTT_Ciphers,
+	packet: []u8,
+	n, hn: int,
+	pn: u64,
+) -> (keyings: int, e: Protection_Error) {
+	before := aes_keyings
+	removed := handshake_header_protection_remove(h, packet[:n], .One_RTT, ciphers = ciphers)
+	testing.expect_value(t, removed, Protection_Error.None)
+	opened: [24]u8
+	_, e = handshake_payload_open(
+		h,
+		opened[:],
+		packet[:hn],
+		packet[hn:n],
+		.One_RTT,
+		pn,
+		ciphers = ciphers,
+	)
+
+	return aes_keyings - before, e
+}
+
+one_rtt_round_trip :: proc(
+	t: ^testing.T,
+	h: ^Handshake,
+	ciphers: ^One_RTT_Ciphers,
+	pn: u64,
+	phase: bool,
+) -> (int, Protection_Error) {
+	packet: [64]u8
+	write := &ciphers.write if ciphers != nil else nil
+	before := aes_keyings
+	n, hn := one_rtt_seal(t, packet[:], &h.one_rtt_write, write, pn, phase)
+	sealing := aes_keyings - before
+	opening, e := one_rtt_open(t, h, ciphers, packet[:], n, hn, pn)
+	return sealing + opening, e
+}
+
+@(test)
+one_rtt_packets_key_no_aes :: proc(t: ^testing.T) {
+	h: Handshake
+	defer handshake_fail(&h)
+	ciphers: One_RTT_Ciphers
+	defer one_rtt_ciphers_wipe(&ciphers)
+	key, hp: [16]u8
+	iv: [12]u8
+	secret: [32]u8
+
+	for i in 0 ..< 16 {
+		key[i] = u8(i + 1)
+		hp[i] = u8(0x40 + i)
+	}
+
+	for i in 0 ..< 32 {
+		secret[i] = u8(0x80 + i)
+	}
+
+	for keys in ([?]^Packet_Keys{&h.one_rtt_write, &h.one_rtt_read}) {
+		e := packet_keys_set_aes(keys, key[:], iv[:], hp[:], secret[:], true)
+		testing.expect_value(t, e, Protection_Error.None)
+	}
+
+	h.have_one_rtt = true
+	h.handshake_complete = true
+	keyed, opened := one_rtt_round_trip(t, &h, nil, 0, false)
+	testing.expect(t, keyed == 4 && opened == .None)
+	stale := aes_stale_keyings
+	before := aes_keyings
+	one_rtt_ciphers_key(&ciphers, &h)
+	testing.expect_value(t, aes_keyings - before, 5)
+
+	for pn in u64(1) ..< 8 {
+		keyed, opened = one_rtt_round_trip(t, &h, &ciphers, pn, false)
+		testing.expect(t, keyed == 0 && opened == .None)
+	}
+
+	forged := h.one_rtt_write
+	forged.key[0] ~= 0xff
+	forged.phase = 1
+	packet: [64]u8
+	n, hn := one_rtt_seal(t, packet[:], &forged, nil, 8, true)
+	keyed, opened = one_rtt_open(t, &h, &ciphers, packet[:], n, hn, 8)
+	testing.expect(t, keyed == 0 && opened == .Authentication_Failed)
+	old := h.one_rtt_write
+	before = aes_keyings
+	testing.expect_value(t, handshake_advance_one_rtt(&h), Session_Error.None)
+	packet_cipher_key(&ciphers.write, &h.one_rtt_write)
+	testing.expect_value(t, aes_keyings - before, 2)
+	keyed, opened = one_rtt_round_trip(t, &h, &ciphers, 9, true)
+	testing.expect(t, keyed == 1 && opened == .None)
+	testing.expect(t, h.one_rtt_read.phase == 1 && h.one_rtt_read.update_pending)
+	n, hn = one_rtt_seal(t, packet[:], &old, nil, 6, false)
+	keyed, opened = one_rtt_open(t, &h, &ciphers, packet[:], n, hn, 6)
+	testing.expect(t, keyed == 0 && opened == .None)
+	n, hn = one_rtt_seal(t, packet[:], &old, nil, 10, false)
+	keyed, opened = one_rtt_open(t, &h, &ciphers, packet[:], n, hn, 10)
+	testing.expect(t, keyed == 0 && opened == .Key_Update_Disabled)
+
+	for pn in u64(11) ..< 16 {
+		keyed, opened = one_rtt_round_trip(t, &h, &ciphers, pn, true)
+		testing.expect(t, keyed == 0 && opened == .None)
+	}
+
+	testing.expect_value(t, aes_stale_keyings, stale)
+	h.one_rtt_write.key[0] ~= 1
+	h.one_rtt_read.key[0] ~= 1
+	keyed, opened = one_rtt_round_trip(t, &h, &ciphers, 16, true)
+	testing.expect(t, keyed == 4 && opened == .None)
+	testing.expect_value(t, aes_stale_keyings - stale, 2)
+	keyed, opened = one_rtt_round_trip(t, &h, &ciphers, 17, true)
+	testing.expect(t, keyed == 0 && opened == .None)
+	one_rtt_ciphers_wipe(&ciphers)
+	testing.expect(t, !ciphers.read.keyed && !ciphers.write.keyed)
+	testing.expect(t, !ciphers.read_generations.has_next && !ciphers.read_generations.has_previous)
+	testing.expect(t, crypto.is_zero_constant_time(ciphers.write.key[:]) == 1)
+	testing.expect(t, crypto.is_zero_constant_time(ciphers.read_generations.next_key[:]) == 1)
 }

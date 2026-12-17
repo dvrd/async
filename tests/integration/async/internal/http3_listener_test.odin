@@ -5,7 +5,6 @@ import "core:sync"
 import "core:testing"
 import "core:time"
 
-@(private = "file")
 H3_Watch_Probe :: struct {
 	r:           Runtime,
 	task:        Task,
@@ -22,7 +21,6 @@ H3_Watch_Probe :: struct {
 	done:        sync.Sema,
 }
 
-@(private = "file")
 H3_Cancel_Probe :: struct {
 	r:           Runtime,
 	task:        Task,
@@ -38,9 +36,6 @@ H3_Cancel_Probe :: struct {
 	done:        sync.Sema,
 }
 
-// The listener's watched socket closed under it: the wait fails, and the
-// listener closes instead of yielding in a loop. It stays a listener until
-// h3_server_destroy, which clears h3_server_failure with the rest.
 @(test)
 h3_server_ends_when_its_wait_fails :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -120,9 +115,6 @@ h3_server_ends_when_its_wait_fails :: proc(t: ^testing.T) {
 	testing.expect(t, certificate_destroy(store) == nil)
 }
 
-// h3_server_cancel, the task's on_cancel, closes the listener at once and
-// leaves it for h3_server_destroy, which on_done calls: the listener stays
-// valid in between and its resume says .Done.
 @(test)
 h3_server_cancel_closes_and_destroy_frees :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -157,8 +149,6 @@ h3_server_cancel_closes_and_destroy_frees :: proc(t: ^testing.T) {
 				}
 			}
 			result := h3_server_resume(&p.l)
-			// Cancel once the listener waits on its socket: a cancelled task's
-			// wait fails, and the listener would close itself instead.
 			if result == .Waiting && !p.waiting {
 				p.waiting = true
 				sync.post(&p.began)
@@ -195,8 +185,6 @@ h3_server_cancel_closes_and_destroy_frees :: proc(t: ^testing.T) {
 	testing.expect(t, certificate_destroy(store) == nil)
 }
 
-// Serves the certificate get_certificate_user points at: the probes build
-// their listener config in a resume, which no slice of theirs outlives.
 probe_certificate :: proc(hello: ^Client_Hello_Info, user: rawptr) -> ^Certificate {
 	return cast(^Certificate)user
 }

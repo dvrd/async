@@ -10,6 +10,7 @@ import "core:crypto/rsa"
 import "core:crypto/sha2"
 import "core:crypto/x509"
 import "core:encoding/pem"
+import "core:log"
 import "core:mem"
 import "core:net"
 import "core:strings"
@@ -98,8 +99,6 @@ mutual_tls_recordless_authentication_and_rejection :: proc(t: ^testing.T) {
 		panic("the trust roots did not load")
 	}
 	defer cert_pool_destroy(&roots)
-	// What each failing mode fails with: the cause, which the server's alert
-	// follows (server_peer_failure_alert).
 	causes := [10]Error {
 		2  = Authentication_Error.Empty_Certificate_List,
 		3  = x509.Error.Incompatible_Usage,
@@ -135,7 +134,6 @@ mutual_tls_recordless_authentication_and_rejection :: proc(t: ^testing.T) {
 			auth[len(auth) - 1] ~= 1
 		}
 		if mode == 9 {
-			// A Finished where the Certificate is due.
 			delete(auth)
 			auth = make([]u8, 0)
 		}
@@ -221,7 +219,6 @@ mutual_tls_request_validation_and_identity_usage :: proc(t: ^testing.T) {
 mutual_tls_pinned_credential_generation_survives_rotation :: proc(t: ^testing.T) {
 	owner := mtls_store(t, #load("../../tests/testdata/mtls/client.pem"), #load("../../tests/testdata/mtls/client-key.pem"))
 	defer certificate_destroy(owner)
-	// A handshake pins the generation current when the server asked.
 	lease, pinned, e := certificate_pin(owner)
 	assert(e == nil)
 	defer _ = certificate_release(owner, &lease)
@@ -250,14 +247,11 @@ mutual_tls_pinned_credential_generation_survives_rotation :: proc(t: ^testing.T)
 	actual: [32]u8
 	sha2.final(&digest, actual[:])
 	testing.expect_value(t, actual, expected)
-	// A handshake that starts after the rotation gets the new chain, whose
-	// leaf may not authenticate a client.
 	transcript_init(&transcript)
 	rejected, rejection := mtls_flight(owner, []u16{0x0804}, &transcript)
 	testing.expect(t, rejection != nil && len(rejected) == 0)
 }
 
-// The client flight for one certificate, or for none.
 mtls_flight :: proc(
 	cert: ^Certificate,
 	schemes: []u16,
@@ -274,10 +268,6 @@ mtls_flight :: proc(
 	return client_certificates_flight(certificates, nil, nil, schemes, transcript, allocator)
 }
 
-// CertificateVerify under every scheme of upstream's SIGNATURE_SCHEMES, over
-// a SHA-256 and a SHA-384 transcript digest. The signer here is core:crypto
-// itself with fresh (EC, Ed25519) or RFC 9500 test (RSA) keys; the leaf is a
-// bare certificate value carrying only the public key the verifier reads.
 Scheme_Test_Keys :: struct {
 	rsa_key:     rsa.Private_Key,
 	rsa_n:       [512]u8,
@@ -308,8 +298,6 @@ scheme_test_keys_init :: proc(keys: ^Scheme_Test_Keys) {
 	ed25519.private_key_public_bytes(&keys.ed, keys.ed_point[:])
 }
 
-// Signs content under scheme and returns the CertificateVerify message and
-// the leaf whose key verifies it.
 scheme_test_sign :: proc(
 	keys: ^Scheme_Test_Keys,
 	scheme: Signature_Scheme,
@@ -384,8 +372,6 @@ certificate_verify_accepts_every_upstream_scheme_but_pkcs1 :: proc(t: ^testing.T
 			scheme_test_sign(keys, scheme, content, certs, &message)
 
 			accepted := verify_certificate_signature(certs, message[:], digest[:digest_size], true, SIGNATURE_SCHEMES)
-			// RFC 8446 section 4.4.3: an RSA CertificateVerify is PSS even
-			// though the offer lists PKCS#1 v1.5 for certificates.
 			#partial switch scheme {
 			case .Rsa_Pkcs1_Sha256, .Rsa_Pkcs1_Sha384, .Rsa_Pkcs1_Sha512:
 				testing.expectf(t, accepted == .Unsupported_Signature_Scheme, "%v in a CertificateVerify: %v", scheme, accepted)
@@ -395,17 +381,14 @@ certificate_verify_accepts_every_upstream_scheme_but_pkcs1 :: proc(t: ^testing.T
 			}
 			testing.expectf(t, accepted == nil, "%v over a %d-byte digest: %v", scheme, digest_size, accepted)
 
-			// The client role's context string is a different signed content.
 			swapped := verify_certificate_signature(certs, message[:], digest[:digest_size], false, SIGNATURE_SCHEMES)
 			testing.expectf(t, swapped == .Invalid_Signature, "%v role swap: %v", scheme, swapped)
 
-			// Another transcript.
 			digest[0] ~= 1
 			moved := verify_certificate_signature(certs, message[:], digest[:digest_size], true, SIGNATURE_SCHEMES)
 			digest[0] ~= 1
 			testing.expectf(t, moved == .Invalid_Signature, "%v transcript change: %v", scheme, moved)
 
-			// A scheme outside the verifier's offer never reaches the key.
 			compatible := verify_certificate_signature(certs, message[:], digest[:digest_size], true)
 			expected: Error = .Unsupported_Signature_Scheme
 			if signature_scheme_offered(COMPATIBLE_SIGNATURE_SCHEMES, scheme) {
@@ -413,7 +396,6 @@ certificate_verify_accepts_every_upstream_scheme_but_pkcs1 :: proc(t: ^testing.T
 			}
 			testing.expectf(t, compatible == expected, "%v under the Compatible offer: %v", scheme, compatible)
 
-			// The scheme must match the leaf's key type.
 			certs.chain[0].public_key_algorithm = .ECDSA_P521
 			mismatched := verify_certificate_signature(certs, message[:], digest[:digest_size], true, SIGNATURE_SCHEMES)
 			testing.expectf(t, mismatched == .Signature_Key_Mismatch, "%v key mismatch: %v", scheme, mismatched)
@@ -433,6 +415,40 @@ certificate_verify_rejects_schemes_never_offered :: proc(t: ^testing.T) {
 		message := [?]u8{u8(Handshake_Type.Certificate_Verify), 0, 0, 5, u8(scheme >> 8), u8(scheme), 0, 1, 0}
 		result := verify_certificate_signature(certs, message[:], digest[:], true, SIGNATURE_SCHEMES)
 		testing.expectf(t, result == .Unsupported_Signature_Scheme, "scheme %x: %v", scheme, result)
+	}
+}
+
+@(test)
+certificate_verify_refuses_rsa_under_2048_bits :: proc(t: ^testing.T) {
+	certs := new(Server_Certificates)
+	defer free(certs)
+	certs.count = 1
+	certs.chain[0].public_key_algorithm = .RSA
+	exponent := [?]u8{1, 0, 1}
+	certs.chain[0].rsa_e = exponent[:]
+	digest: [32]u8
+	for bits in ([?]int{1024, 2047, 2048}) {
+		modulus: [256]u8
+		size := (bits + 7) / 8
+		for i in 0 ..< size {
+			modulus[i] = 0x5a
+		}
+		modulus[0] = 0xc1 if bits % 8 == 0 else 0x7f
+		modulus[size - 1] = 0x01
+		certs.chain[0].rsa_n = modulus[:size]
+		message: [8 + 256]u8
+		message[0] = u8(Handshake_Type.Certificate_Verify)
+		body := 4 + size
+		message[1], message[2], message[3] = 0, u8(body >> 8), u8(body)
+		message[4], message[5] = 0x08, 0x04
+		message[6], message[7] = u8(size >> 8), u8(size)
+		message[8] = 1
+		result := verify_certificate_signature(certs, message[:8 + size], digest[:], true, SIGNATURE_SCHEMES)
+		if bits < 2048 {
+			testing.expectf(t, result == .Invalid_Public_Key, "%d bits: %v", bits, result)
+		} else {
+			testing.expectf(t, result == .Invalid_Signature, "%d bits: %v", bits, result)
+		}
 	}
 }
 
@@ -492,6 +508,25 @@ handshake_configured_limit_still_caps_absolute_budget :: proc(t: ^testing.T) {
 }
 
 @(test)
+handshake_explicit_deadline_is_not_cut_at_ten_seconds :: proc(t: ^testing.T) {
+	state: Deadline_Test_Transport
+	conn := deadline_test_conn(&state)
+	deadline := time.time_add(time.now(), time.Minute)
+	_ = engine_handshake_until(&conn, deadline)
+	testing.expect_value(t, state.first, deadline)
+}
+
+@(test)
+handshake_cutoff_takes_the_deadline_unless_a_timeout_ends_sooner :: proc(t: ^testing.T) {
+	now := time.now()
+	deadline := time.time_add(now, time.Minute)
+	testing.expect_value(t, handshake_cutoff(0, deadline, now), deadline)
+	testing.expect_value(t, handshake_cutoff(time.Second, deadline, now), time.time_add(now, time.Second))
+	testing.expect_value(t, handshake_cutoff(2 * time.Minute, deadline, now), deadline)
+	testing.expect_value(t, handshake_cutoff(time.Second, {}, now), time.Time{})
+}
+
+@(test)
 handshake_slow_deadline_callback_cannot_start_io_after_expiry :: proc(t: ^testing.T) {
 	state := Deadline_Test_Transport{delay=20*time.Millisecond}
 	conn := deadline_test_conn(&state)
@@ -517,12 +552,19 @@ handshake_until_requires_bounded_transport_and_preserves_old_signature :: proc(t
 }
 
 @(test)
-handshake_until_expired_terminal_success_cannot_expose_application_state :: proc(t: ^testing.T) {
-	conn := Conn{phase=.Established,handshake_complete=true}
-	error := engine_handshake_until(&conn,time.time_add(time.now(),-time.Second))
-	testing.expect_value(t,error,Error(net.Network_Error(net.TCP_Recv_Error.Timeout)))
-	testing.expect_value(t,conn.phase,.Failed)
-	testing.expect(t,!conn.handshake_complete)
+handshake_until_on_an_established_conn_is_a_no_op :: proc(t: ^testing.T) {
+	state: Deadline_Test_Transport
+	conn := deadline_test_conn(&state)
+	conn.phase = .Established
+	conn.handshake_complete = true
+	for deadline in ([?]time.Time{time.time_add(time.now(), -time.Second), {}, time.time_add(time.now(), time.Second)}) {
+		error := engine_handshake_until(&conn, deadline)
+		testing.expect_value(t, error, nil)
+		testing.expect_value(t, conn.phase, Conn_Phase.Established)
+		testing.expect(t, conn.handshake_complete)
+	}
+	testing.expect_value(t, state.writes, 0)
+	testing.expect_value(t, state.first, time.Time{})
 }
 
 Early_Alert_Transport :: struct {
@@ -551,8 +593,6 @@ early_alert_deadline :: proc(data: rawptr, deadline: time.Time) -> net.Network_E
 
 early_alert_close :: proc(data: rawptr) -> net.Network_Error {return {}}
 
-// The peer's alert is the error, through the same mapping as an alert after
-// the ServerHello, and the client sends no alert of its own in reply.
 @(test)
 handshake_alert_before_server_hello_keeps_its_meaning :: proc(t: ^testing.T) {
 	for entry in EARLY_ALERT_CASES {
@@ -574,12 +614,10 @@ handshake_alert_before_server_hello_keeps_its_meaning :: proc(t: ^testing.T) {
 		failure := engine_handshake_until(&conn, time.Time{})
 		testing.expect_value(t, failure, Error(peer_alert_error(2, entry.description)))
 		testing.expect_value(t, socket_handshake_error(failure), entry.expected)
-		// The ClientHello only.
 		testing.expect_value(t, state.writes, 1)
 	}
 }
 
-@(private)
 layout_test_retry :: proc(dst: []byte, cookie: []byte) -> []byte {
 	at := 4
 	hello_put_u16(dst, &at, 0x0303)
@@ -603,7 +641,6 @@ layout_test_retry :: proc(dst: []byte, cookie: []byte) -> []byte {
 	return dst[:at]
 }
 
-@(private)
 layout_test_prepare :: proc(t: ^testing.T, extended: bool) {
 	conn := new(Conn)
 	defer free(conn)
@@ -688,7 +725,6 @@ client_hello_retry_rejects_malformed_layout_without_writing :: proc(t: ^testing.
 	testing.expect_value(t, client_hello_retry_prepare(nil, nil, nil), .Invalid_Retry_Client_Hello)
 }
 
-@(private)
 layout_test_append_extension :: proc(conn: ^Conn, extension: []byte) {
 	at := conn.client_hello_size
 	copy(conn.client_hello[at:], extension)
@@ -702,7 +738,6 @@ client_hello_retry_rejects_duplicate_truncated_and_existing_cookie_extensions ::
 	conn := new(Conn)
 	defer free(conn)
 	layout_test_hello(conn, false)
-	// Duplicate an entire existing SNI extension at a different offset.
 	first_size := 4 + int(hello_u16(conn.client_hello[:], 49))
 	layout_test_append_extension(conn, conn.client_hello[47:47 + first_size])
 	layout_test_outputs_seed(conn)
@@ -751,17 +786,13 @@ client_hello_retry_rejects_input_output_aliases_and_accepts_read_only_aliases ::
 			layout_test_reject_preserves(t, conn, output[offset:offset + 2], []byte{1}, .Invalid_Retry_Client_Hello)
 		}
 	}
-	// Existing normal alias: cookie is a sub-slice of validated HRR input.
 	layout_test_prepare(t, true)
-	// Both immutable inputs may borrow CH1; neither destination overlaps it.
 	layout_test_hello(conn, false)
 	first := conn.client_hello
 	testing.expect_value(t, client_hello_retry_prepare(conn, conn.client_hello[:8], conn.client_hello[8:10]), nil)
 	testing.expect_value(t, conn.client_hello, first)
 }
 
-// A cookie-only HelloRetryRequest naming suite and echoing session_id, as
-// hello_retry_request_decode accepts it.
 schedule_suite_retry :: proc(dst: []u8, suite: Cipher_Suite, cookie: []u8, session_id: []u8) -> []u8 {
 	at := 4
 	hello_put_u16(dst, &at, u16(LEGACY_TLS_1_2))
@@ -800,7 +831,6 @@ schedule_retry_binds_the_transcript_to_the_retry_suite :: proc(t: ^testing.T) {
 	testing.expect_value(t, engine_client_hello_prepare(conn), nil)
 	conn.phase = .Awaiting_Server_Hello
 
-	// A retry for a suite outside the offer is refused before any state moves.
 	storage: [128]u8
 	session_id := handshake_session_id(conn)
 	testing.expect_value(t, len(session_id), LEGACY_SESSION_ID_SIZE)
@@ -808,7 +838,6 @@ schedule_retry_binds_the_transcript_to_the_retry_suite :: proc(t: ^testing.T) {
 	_, unoffered_error := hello_retry_request_decode(unoffered, config_cipher_suites(&conn.config), session_id)
 	testing.expect_value(t, unoffered_error, .Unoffered_Cipher)
 
-	// The retry has to echo the legacy session id of the ClientHello.
 	other: [LEGACY_SESSION_ID_SIZE]u8
 	copy(other[:], session_id)
 	other[0] ~= 1
@@ -834,8 +863,6 @@ schedule_retry_binds_the_transcript_to_the_retry_suite :: proc(t: ^testing.T) {
 	testing.expect_value(t, client_hello_retry_hash(conn.retry_transcript[52:conn.retry_transcript_size]), hash.Algorithm.SHA384)
 }
 
-// The extension types of a ClientHello message, in order, and the size of
-// its legacy session id.
 socket_test_hello_shape :: proc(hello: []u8, types: ^[dynamic]u16) -> (session_size: int) {
 	at := 4 + 2 + 32
 	session_size = int(hello[at])
@@ -852,7 +879,6 @@ socket_test_hello_shape :: proc(hello: []u8, types: ^[dynamic]u16) -> (session_s
 
 @(test)
 socket_offers_upstreams_client_hello :: proc(t: ^testing.T) {
-	// More protocols than the engine's own limit, and a name it would refuse.
 	protocols: [20]string
 	for &protocol in protocols {
 		protocol = "h2"
@@ -872,8 +898,6 @@ socket_offers_upstreams_client_hello :: proc(t: ^testing.T) {
 	testing.expect_value(t, socket_test_hello_shape(hello, &types), LEGACY_SESSION_ID_SIZE)
 	testing.expect_value(t, len(handshake_session_id(conn)), LEGACY_SESSION_ID_SIZE)
 
-	// supported_versions, server_name, signature_algorithms, supported_groups,
-	// key_share, ALPN, renegotiation_info, ec_point_formats.
 	expected := [?]u16{43, 0, 13, 10, 51, 16, 65281, 11}
 	testing.expect_value(t, len(types), len(expected))
 	for type, i in expected {
@@ -883,9 +907,6 @@ socket_offers_upstreams_client_hello :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, strings.contains(string(hello), "under_score.example"))
 
-	// The engine's own offer, behind every dial, is in middlebox
-	// compatibility mode too (RFC 8446 appendix D.4, as Go's client): a
-	// random session id and one compatibility ChangeCipherSpec.
 	compatible := new(Conn)
 	defer free(compatible)
 	defer handshake_keys_clear(compatible)
@@ -923,9 +944,6 @@ recording_close :: proc(data: rawptr) -> net.Network_Error {return {}}
 
 recording_deadline :: proc(data: rawptr, deadline: time.Time) -> net.Network_Error {return {}}
 
-// The early traffic key of psk over client_hello, derived here from RFC 8446
-// section 7.1 and not through the client's code.
-@(private)
 end_of_early_data_test_protection :: proc(state: ^Record_Protection, psk: [32]u8, client_hello: []u8) {
 	salt, ikm := [32]u8{}, psk
 	early: [32]u8
@@ -945,9 +963,6 @@ end_of_early_data_test_protection :: proc(state: ^Record_Protection, psk: [32]u8
 	record_protection_init_key(state, key16, iv)
 }
 
-// RFC 8446 section 4.5: a server that accepted 0-RTT reads early records until
-// EndOfEarlyData, so the client sends it under the early traffic key before
-// its Finished, and its Finished covers it.
 @(test)
 handshake_accepted_early_data_ends_with_end_of_early_data :: proc(t: ^testing.T) {
 	policy := Early_Data_Policy {
@@ -982,7 +997,6 @@ handshake_accepted_early_data_ends_with_end_of_early_data :: proc(t: ^testing.T)
 		through_server_finished := conn.server_finished_transcript
 
 		testing.expect_value(t, handshake_client_finished_send(conn), nil)
-		// The compatibility ChangeCipherSpec goes first (RFC 8446 appendix D.4).
 		ccs := CHANGE_CIPHER_SPEC_RECORD
 		testing.expect(t, bytes.equal(record.written[:len(ccs)], ccs[:]))
 		finished_record := RECORD_HEADER_SIZE + FINISHED_MESSAGE_SIZE + 1 + GCM_TAG_SIZE
@@ -1005,8 +1019,6 @@ handshake_accepted_early_data_ends_with_end_of_early_data :: proc(t: ^testing.T)
 			transcript_update(&expected_finished, []u8{5, 0, 0, 0})
 		}
 
-		// The Finished the client sent is the one over the transcript with
-		// EndOfEarlyData, when it was owed.
 		verify: [4 + 32]u8
 		finished_header_encode(verify[:], 32)
 		derive_connection_finished(&conn.secrets, &expected_finished, verify[4:], true)
@@ -1017,10 +1029,6 @@ handshake_accepted_early_data_ends_with_end_of_early_data :: proc(t: ^testing.T)
 	}
 }
 
-// A verifying client without a server name would accept any valid chain:
-// path validation checks no name for an empty one. The Socket takes its host
-// name as given, so the engine refuses it before the ClientHello, as Go
-// refuses a Config with neither ServerName nor InsecureSkipVerify.
 @(test)
 handshake_without_server_name_requires_insecure_skip_verify :: proc(t: ^testing.T) {
 	for skip in ([]bool{false, true}) {
@@ -1041,7 +1049,6 @@ handshake_without_server_name_requires_insecure_skip_verify :: proc(t: ^testing.
 		err := engine_handshake(conn)
 		testing.expect_value(t, conn.phase, Conn_Phase.Failed)
 		if skip {
-			// The handshake went on and failed on the closed transport.
 			testing.expectf(t, record.writes > 0, "%v", err)
 			testing.expect(t, err != Error(General_Error.Invalid_SNI_Hostname))
 		} else {
@@ -1052,9 +1059,6 @@ handshake_without_server_name_requires_insecure_skip_verify :: proc(t: ^testing.
 	}
 }
 
-// A CertificateRequest may list more signature schemes than the client keeps
-// (RFC 8446 section 4.2.3 allows 2^15-1): the client keeps the ones it signs
-// with first, in the server's order, instead of refusing the request.
 @(test)
 certificate_request_with_many_schemes_keeps_the_supported_ones :: proc(t: ^testing.T) {
 	supported := [?]u16{0x0403, 0x0804, 0x0807}
@@ -1082,7 +1086,6 @@ certificate_request_with_many_schemes_keeps_the_supported_ones :: proc(t: ^testi
 	testing.expect_value(t, conn.client_auth_schemes[3], u16(0xfe00))
 }
 
-// A peer whose bytes come from one buffer, for the blocking handshake reads.
 Bytes_Test_Transport :: struct {
 	input: []u8,
 	at:    int,
@@ -1109,9 +1112,6 @@ bytes_test_conn :: proc(conn: ^Conn, state: ^Bytes_Test_Transport) {
 	}
 }
 
-// RFC 8446 §5.1: a message that precedes a key change ends its record. A
-// ServerHello followed by the first bytes of EncryptedExtensions in the same
-// plaintext record fails before any handshake key exists.
 @(test)
 server_hello_sharing_its_record_with_encrypted_extensions_is_unaligned :: proc(t: ^testing.T) {
 	storage: [128]u8
@@ -1121,7 +1121,7 @@ server_hello_sharing_its_record_with_encrypted_extensions_is_unaligned :: proc(t
 	header := record_header_encode({content_type = .Handshake, legacy_version = LEGACY_TLS_1_2, length = u16(len(hello) + 4)})
 	append(&wire, ..header[:])
 	append(&wire, ..hello)
-	append(&wire, 8, 0, 0, 2) // EncryptedExtensions header.
+	append(&wire, 8, 0, 0, 2)
 	state := Bytes_Test_Transport {
 		input = wire[:],
 	}
@@ -1136,8 +1136,6 @@ server_hello_sharing_its_record_with_encrypted_extensions_is_unaligned :: proc(t
 	testing.expect(t, !conn.handshake_send.initialized)
 }
 
-// Finished precedes the application keys: one byte after it in the same
-// record ends the handshake, and the server Finished is never taken.
 @(test)
 server_finished_followed_by_a_byte_is_a_record_boundary_violation :: proc(t: ^testing.T) {
 	for extra in ([]int{0, 1}) {
@@ -1168,9 +1166,6 @@ server_finished_followed_by_a_byte_is_a_record_boundary_violation :: proc(t: ^te
 	}
 }
 
-// Sessions hold SHA-256 PSKs: a ServerHello that selects the PSK with a
-// SHA-384 suite fails before the key schedule starts; the same answer
-// without the PSK gets past that check.
 @(test)
 server_hello_selecting_a_psk_under_another_hash_is_unoffered :: proc(t: ^testing.T) {
 	for psk_index in ([]int{0, -1}) {
@@ -1179,7 +1174,6 @@ server_hello_selecting_a_psk_under_another_hash_is_unoffered :: proc(t: ^testing
 		conn := new(Conn)
 		defer free(conn)
 		conn.phase = .Awaiting_Server_Hello
-		// The Upstream offer carries TLS_AES_256_GCM_SHA384.
 		conn.config = {server_name = "fixture.invalid", offer = .Upstream}
 		conn.psk_offered = true
 		err := server_hello_accept(conn, hello)
@@ -1193,7 +1187,6 @@ server_hello_selecting_a_psk_under_another_hash_is_unoffered :: proc(t: ^testing
 	}
 }
 
-// A HelloRetryRequest for TLS_AES_128_GCM_SHA256 with the given extensions.
 hrr_test_message :: proc(dst: []u8, extensions: []u8) -> []u8 {
 	at := 4
 	hello_put_u16(dst, &at, 0x0303)
@@ -1208,12 +1201,6 @@ hrr_test_message :: proc(dst: []u8, extensions: []u8) -> []u8 {
 	return dst[:at]
 }
 
-// RFC 8446 §4.1.4: a HelloRetryRequest carries supported_versions with
-// TLS 1.3, must change the ClientHello, and carries nothing the client did
-// not offer. This hello (the QUIC profile) shares X25519 and lists P-256 and
-// P-384 beside it, so a key_share request may name only those two; with no
-// key_share a cookie is the only change, so it is required. A refused case
-// writes no second ClientHello.
 @(test)
 client_hello_retry_request_extension_matrix :: proc(t: ^testing.T) {
 	cases := []struct {
@@ -1257,10 +1244,6 @@ client_hello_retry_request_extension_matrix :: proc(t: ^testing.T) {
 	}
 }
 
-// RFC 8446 §4.2: EncryptedExtensions answers only what the ClientHello
-// offered. An empty server_name ack is allowed only after an SNI went out
-// (none goes out for an IP literal or an empty name), key_share belongs in
-// the ServerHello, and early_data only answers an early_data offer.
 @(test)
 encrypted_extensions_rejects_unsolicited_answers :: proc(t: ^testing.T) {
 	cases := []struct {
@@ -1297,12 +1280,6 @@ ccs_test_record :: proc(wire: ^[dynamic]u8, kind: TLS_Content_Type, body: []u8, 
 	append(wire, ..body)
 }
 
-// RFC 8446 section 5: before the ServerHello and inside the server's flight a
-// change_cipher_spec of the one byte 1 is dropped, up to
-// MAX_IGNORED_CHANGE_CIPHER_SPECS of them; any other change_cipher_spec, one
-// inside a fragmented message, a plaintext alert or handshake record inside
-// the flight and a record over its limit end the handshake, and the flight's
-// failures leave no key installed.
 @(test)
 client_handshake_change_cipher_spec_and_plaintext_record_matrix :: proc(t: ^testing.T) {
 	storage: [128]u8
@@ -1311,7 +1288,6 @@ client_handshake_change_cipher_spec_and_plaintext_record_matrix :: proc(t: ^test
 	defer delete(oversized)
 	ccs := []u8{1}
 
-	// Before the ServerHello.
 	{
 		Row :: struct {
 			name:  string,
@@ -1363,15 +1339,14 @@ client_handshake_change_cipher_spec_and_plaintext_record_matrix :: proc(t: ^test
 		}
 	}
 
-	// Inside the encrypted flight.
 	{
 		Row :: struct {
 			name:      string,
 			kind:      TLS_Content_Type,
 			body:      []u8,
-			length:    int, // The header's length when not the body's.
-			ccs:       int, // Change_cipher_spec records of 1 first.
-			fragment:  bool, // A handshake message is partway.
+			length:    int,
+			ccs:       int,
+			fragment:  bool,
 			error:     Error,
 		}
 		rows := [?]Row {
@@ -1422,9 +1397,6 @@ client_handshake_change_cipher_spec_and_plaintext_record_matrix :: proc(t: ^test
 	}
 }
 
-// The bound counts the whole handshake, not each record read: sixteen
-// change_cipher_spec records before one record of the flight and one more
-// before the next are seventeen, as the Async_Conn counts them.
 @(test)
 ignored_change_cipher_specs_are_counted_across_records :: proc(t: ^testing.T) {
 	peer: Record_Protection
@@ -1482,10 +1454,6 @@ alert_test_write :: proc(data: rawptr, src: []u8) -> (int, net.Network_Error) {
 	return len(src), nil
 }
 
-// RFC 8446 section 6.2: the client SHOULD tell the server why it gave up.
-// The Compatible offer of every dial does, as the Upstream one does: a
-// ServerHello that selects a suite the client never offered is answered
-// with a plaintext fatal alert after the ClientHello.
 @(test)
 handshake_compatible_offer_sends_its_fatal_alert :: proc(t: ^testing.T) {
 	storage: [128]u8
@@ -1519,8 +1487,6 @@ handshake_compatible_offer_sends_its_fatal_alert :: proc(t: ^testing.T) {
 	testing.expect(t, len(state.written) > 7 && bytes.equal(state.written[len(state.written) - 7:], alert[:]))
 }
 
-// A ServerHello or HelloRetryRequest (random) echoing session_id, with
-// TLS_AES_128_GCM_SHA256 and extensions.
 compat_test_server_hello :: proc(dst: []u8, random: []u8, session_id: []u8, extensions: []u8) -> []u8 {
 	at := 4
 	hello_put_u16(dst, &at, 0x0303)
@@ -1536,11 +1502,6 @@ compat_test_server_hello :: proc(dst: []u8, random: []u8, session_id: []u8, exte
 	return dst[:at]
 }
 
-// RFC 8446 section 4.1.4: the ServerHello after a HelloRetryRequest names the
-// suite of the retry, and a client aborts with illegal_parameter otherwise.
-// A suite of the same hash (TLS_CHACHA20_POLY1305_SHA256 after a retry for
-// TLS_AES_128_GCM_SHA256) keeps the transcript consistent and is still
-// refused; the retry's own suite is accepted.
 @(test)
 retry_binds_the_server_hello_to_the_suite_of_the_retry :: proc(t: ^testing.T) {
 	cookie := [?]u8{9, 8, 7}
@@ -1585,12 +1546,6 @@ retry_binds_the_server_hello_to_the_suite_of_the_retry :: proc(t: ^testing.T) {
 	}
 }
 
-// A HelloRetryRequest with every field at its largest, a 32-byte session id,
-// a key_share and a MAX_RETRY_COOKIE_SIZE cookie, is the size the constant
-// names, decodes, is read whole by the ServerHello reader and is accepted as
-// a retry: the bound counts the cookie extension's six framing bytes, not
-// only the cookie, so a cookie within the documented limit is never refused
-// as Retry_Cookie_Oversized.
 @(test)
 largest_hello_retry_request_is_accepted :: proc(t: ^testing.T) {
 	conn := new(Conn)
@@ -1642,7 +1597,6 @@ largest_hello_retry_request_is_accepted :: proc(t: ^testing.T) {
 	testing.expect_value(t, conn.retry_transcript_size, 4 + 32 + len(retry))
 }
 
-// compat_test_server_hello with the suite given.
 retry_suite_test_server_hello :: proc(dst: []u8, random: []u8, session_id: []u8, suite: Cipher_Suite, extensions: []u8) -> []u8 {
 	hello := compat_test_server_hello(dst, random, session_id, extensions)
 	at := 39 + len(session_id)
@@ -1650,12 +1604,6 @@ retry_suite_test_server_hello :: proc(dst: []u8, random: []u8, session_id: []u8,
 	return hello
 }
 
-// RFC 8446 section 4.1.4: a server that takes none of the client's shares
-// asks for one of a group the client listed with a HelloRetryRequest, and a
-// TLS 1.3 client must handle it. The Compatible hello lists P-256 and P-384
-// beside its X25519 share; the second ClientHello carries a fresh share of
-// the group asked for in place of the first, and the ServerHello must then
-// select that group. A group the hello shared or never listed is refused.
 @(test)
 client_hello_retry_shares_the_group_the_server_asks_for :: proc(t: ^testing.T) {
 	random: [32]u8
@@ -1694,7 +1642,6 @@ client_hello_retry_shares_the_group_the_server_asks_for :: proc(t: ^testing.T) {
 			testing.expect_value(t, int(hello_u16(second, shares + 8)), size)
 		}
 
-		// The ServerHello selects the group asked for, with a share of it.
 		curve := ecdh.Curve.SECP256R1 if group == .Secp256r1 else .SECP384R1
 		server_key: ecdh.Private_Key
 		defer ecdh.private_key_clear(&server_key)
@@ -1712,7 +1659,6 @@ client_hello_retry_shares_the_group_the_server_asks_for :: proc(t: ^testing.T) {
 		testing.expect_value(t, conn.server_parameters.group, group)
 	}
 
-	// After a retry for P-384 an X25519 ServerHello is refused.
 	conn := new(Conn)
 	defer free(conn)
 	defer handshake_keys_clear(conn)
@@ -1726,14 +1672,12 @@ client_hello_retry_shares_the_group_the_server_asks_for :: proc(t: ^testing.T) {
 	testing.expect_value(t, server_hello_retry_accept(conn, compat_test_server_hello(storage[:], HELLO_RETRY_REQUEST_RANDOM[:], session_id, {0, 43, 0, 2, 3, 4, 0, 51, 0, 2, 0, 24})), nil)
 	hello_storage: [256]u8
 	x25519_hello := sh_test_server_hello(hello_storage[:])
-	// sh_test_server_hello echoes no session id: rebuild it with ours.
 	extensions := x25519_hello[44:]
 	conn.phase = .Awaiting_Server_Hello
 	other: [256]u8
 	refused := server_hello_accept(conn, compat_test_server_hello(other[:], random[:], session_id, extensions))
 	testing.expect(t, refused != nil)
 
-	// A group the hello shared, or never listed, cannot be asked for.
 	for group in ([]u16{29, 25}) {
 		c := new(Conn)
 		defer free(c)
@@ -1769,8 +1713,6 @@ upstream_leaf_without_digital_signature_is_refused :: proc(t: ^testing.T) {
 	testing.expect_value(t, leaf_signature_usage(&certs), nil)
 }
 
-// rsa2048-valid passes the chain and fails only on the CertificateVerify
-// that this flight leaves out.
 @(test)
 upstream_flight_refuses_a_leaf_without_digital_signature :: proc(t: ^testing.T) {
 	Case :: struct {
@@ -1802,4 +1744,135 @@ upstream_flight_refuses_a_leaf_without_digital_signature :: proc(t: ^testing.T) 
 		usage := failure == Error(x509.Error.Incompatible_Usage)
 		testing.expectf(t, failure != nil && usage == entry.usage, "%v", failure)
 	}
+}
+
+@(test)
+encrypted_extensions_decode_survives_mutated_and_random_messages :: proc(t: ^testing.T) {
+	state := u64(0xe7037ed1a0b428db)
+	accepted := 0
+	offers := []string{"http/1.1", "h2"}
+	parts := [4][]u8 {
+		{0, 0, 0, 0},
+		{0, 10, 0, 6, 0, 4, 0, 29, 0, 23},
+		{0, 16, 0, 5, 0, 3, 2, 'h', '2'},
+		{0, 42, 0, 0},
+	}
+	for _ in 0 ..< FUZZ_ROUNDS {
+		message: [64]u8
+		at := 6
+		for part, i in parts {
+			if fuzz_next(&state) % 2 == 0 || i == 2 {
+				at += copy(message[at:], part)
+			}
+		}
+		message[0] = u8(Handshake_Type.Encrypted_Extensions)
+		retry_put_u24(message[:], 1, at - 4)
+		retry_put_u16(message[:], 4, u16(at - 6))
+		input, mutated := fuzz_mutate_bytes(&state, message[:at])
+		selected, _, err := encrypted_extensions_decode(input, "example.com", offers, true)
+		if !mutated do testing.expect_value(t, err, nil)
+		if err != nil do continue
+		accepted += 1
+		testing.expect(t, fuzz_inside(selected, input))
+	}
+	log.infof("encrypted_extensions_decode: %d of %d rounds accepted", accepted, FUZZ_ROUNDS)
+}
+
+@(test)
+hello_retry_request_decode_survives_mutated_and_random_messages :: proc(t: ^testing.T) {
+	state := u64(0x8ebc6af09c88c6e3)
+	accepted := 0
+	for _ in 0 ..< FUZZ_ROUNDS {
+		cookie_storage: [MAX_RETRY_COOKIE_SIZE]u8
+		cookie := cookie_storage[:1 + fuzz_next(&state) % 40]
+		for &value in cookie do value = u8(fuzz_next(&state))
+		storage: [MAX_HELLO_RETRY_REQUEST_SIZE]u8
+		wire := layout_test_retry(storage[:], cookie)
+		input, mutated := fuzz_mutate_bytes(&state, wire)
+		parsed, err := hello_retry_request_decode(input)
+		if !mutated do testing.expect_value(t, err, nil)
+		if err != nil do continue
+		accepted += 1
+		testing.expect(t, fuzz_inside(parsed, input))
+		testing.expect(t, len(parsed) <= MAX_RETRY_COOKIE_SIZE)
+	}
+	log.infof("hello_retry_request_decode: %d of %d rounds accepted", accepted, FUZZ_ROUNDS)
+}
+
+@(test)
+hello_retry_request_decode_reports_a_server_hello_as_invalid_retry :: proc(t: ^testing.T) {
+	storage: [128]u8
+	_, err := hello_retry_request_decode(sh_test_server_hello(storage[:]))
+	testing.expect_value(t, err, Error(Hello_Error.Invalid_Hello_Retry_Request))
+}
+
+@(test)
+hello_retry_request_decode_reports_extension_length_mismatch :: proc(t: ^testing.T) {
+	storage: [128]u8
+	cookie := [?]u8{1, 2, 3}
+	retry := schedule_suite_retry(storage[:], .TLS_AES_128_GCM_SHA256, cookie[:], nil)
+	extensions_length_at :: 42
+	retry_put_u16(retry, extensions_length_at, retry_u16(retry, extensions_length_at) + 1)
+	_, err := hello_retry_request_decode(retry)
+	testing.expect_value(t, err, Error(Hello_Error.Extension_Length_Mismatch))
+
+	retry = schedule_suite_retry(storage[:], .TLS_AES_128_GCM_SHA256, cookie[:], nil)
+	supported_versions_size_at :: 46
+	retry_put_u16(retry, supported_versions_size_at, 3)
+	_, err = hello_retry_request_decode(retry)
+	testing.expect_value(t, err, Error(Hello_Error.Extension_Length_Mismatch))
+}
+
+@(test)
+client_hello_retry_send_reports_invalid_retry :: proc(t: ^testing.T) {
+	conn := new(Conn)
+	defer free(conn)
+	conn.phase = .Hello_Retry_Received
+	_, err := client_hello_retry_send(conn)
+	testing.expect_value(t, err, Error(Hello_Error.Invalid_Retry))
+	testing.expect_value(t, conn.phase, Conn_Phase.Failed)
+
+	oversized := new(Conn)
+	defer free(oversized)
+	oversized.phase = .Hello_Retry_Received
+	oversized.retry_client_hello_size = MAX_RETRY_CLIENT_HELLO_SIZE + 1
+	_, err = client_hello_retry_send(oversized)
+	testing.expect_value(t, err, Error(Hello_Error.Invalid_Retry))
+
+	no_transcript := new(Conn)
+	defer free(no_transcript)
+	no_transcript.phase = .Hello_Retry_Received
+	no_transcript.retry_client_hello_size = 47
+	_, err = client_hello_retry_send(no_transcript)
+	testing.expect_value(t, err, Error(Hello_Error.Invalid_Retry))
+}
+
+@(test)
+handshake_server_flight_read_reports_server_flight_oversized :: proc(t: ^testing.T) {
+	peer: Record_Protection
+	record_protection_init(&peer, [16]u8{}, [12]u8{})
+	sealed: [RECORD_HEADER_SIZE + 64]u8
+	n, e := engine_record_seal(&peer, sealed[:], .Handshake, []u8{8, 0, 0, 2, 0, 0})
+	assert(e == nil)
+	state := Bytes_Test_Transport {
+		input = sealed[:n],
+	}
+	conn := new(Conn)
+	defer free(conn)
+	conn.phase = .Handshake_Keys_Ready
+	record_protection_init(&conn.handshake_receive, [16]u8{}, [12]u8{})
+	bytes_test_conn(conn, &state)
+	small: [5]u8
+	flight, err := handshake_server_flight_read(conn, small[:])
+	testing.expect_value(t, err, Error(Handshake_Error.Server_Flight_Oversized))
+	testing.expect_value(t, len(flight), 0)
+	testing.expect_value(t, conn.phase, Conn_Phase.Failed)
+}
+
+@(test)
+authentication_certificates_parse_into_reports_invalid_certificate_context :: proc(t: ^testing.T) {
+	certs: Server_Certificates
+	message := []u8{u8(Handshake_Type.Certificate), 0, 0, 4, 1, 0, 0, 0}
+	err := authentication_certificates_parse_into(&certs, message, context.allocator)
+	testing.expect_value(t, err, Error(Authentication_Error.Invalid_Certificate_Context))
 }

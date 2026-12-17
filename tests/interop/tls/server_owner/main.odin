@@ -1,11 +1,10 @@
-// A public-API shell consumer, deliberately without records or network I/O.
 package main
 
 import "shared:async/tls"
 import "core:fmt"
 
 main :: proc() {
-	wire := transmute([]u8)#load("../../../testdata/tls/server_go_client_hello.wire")
+	wire := #load("../../../testdata/tls/server_go_client_hello.wire", []u8)
 	owner: tls.Server_Handshake
 	assert(tls.server_handshake_init(&owner, tls.SERVER_HANDSHAKE_DEFAULT_CONFIG, context.allocator) == nil)
 	defer assert(tls.server_handshake_destroy(&owner) == nil)

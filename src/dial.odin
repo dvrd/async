@@ -1,8 +1,5 @@
 package async
 
-// Dialing: DNS, an address policy, TCP connect and an optional TLS client
-// handshake, all non-blocking, as one Stream.
-
 import "core:crypto"
 import "core:crypto/x509"
 import "core:mem"
@@ -10,111 +7,50 @@ import "core:net"
 import "core:time"
 import tls_api "tls"
 
-// What Dial_Config.tls offers when dialing TLS.
 Dial_TLS :: struct {
-	// The name sent as SNI and checked against the certificate. Empty uses
-	// Dial_Config.host, which must then be a name, not an address.
 	server_name:        string,
-	// Trust anchors (Go's RootCAs). Nil uses the platform's roots (on Unix
-	// other than Darwin, SSL_CERT_FILE and SSL_CERT_DIR override them, as in
-	// Go). Borrowed until the handshake completes.
 	root_cas:                    ^Cert_Pool,
-	// ALPN protocols in preference order (Go's NextProtos), such as
-	// { ALPN_H2, ALPN_HTTP1 }. Nil offers none. Borrowed until the handshake
-	// completes.
 	next_protos:                 []string,
-	// Resumption: a ticket to offer and, with remember_tickets, where new
-	// tickets are stored (Go's ClientSessionCache). Both borrowed and optional.
 	session:                     ^Session,
 	client_session_cache:        ^Session_Cache,
 	remember_tickets:            bool,
-	// The client's certificates (Go's Certificates): when the server asks for
-	// one, the first whose key signs with a scheme the server accepts is
-	// sent, else none. The list is borrowed as next_protos is: until the
-	// handshake completes, and for a Client's life when it is in its
-	// Client_Config (an HTTP/3 lane copies it). The certificates themselves
-	// must outlive every connection that may present them.
 	certificates:                []^Certificate,
-	// Chooses the certificate instead (Go's GetClientCertificate), called with
-	// what the server asked for and get_client_certificate_user; nil sends none.
 	get_client_certificate:      Get_Client_Certificate,
 	get_client_certificate_user: rawptr,
 }
 
 Dial_Config :: struct {
-	// A DNS name or an IP literal, and the TCP port.
 	host:                  string,
 	port:                  int,
-	// Bounds DNS, connect and the TLS handshake together. Required.
 	deadline:              Deadline,
-	// For a name: 1 to 8 nameservers. dns_ids are the query IDs, prepared
-	// beforehand with prepare_dns_ids (which may block, so not from a
-	// callback) and borrowed until the dial completes. Empty: the dial draws
-	// DIAL_DNS_IDS fresh IDs of its own from the system's CSPRNG, as a TLS
-	// handshake draws its random. Not needed for an IP literal.
 	nameservers:           []net.Endpoint,
 	dns_ids:               []u16,
-	// Rounds over the nameservers, and the wait for one answer. Zero is
-	// DIAL_DNS_ROUNDS and DIAL_DNS_ATTEMPT_TIMEOUT.
 	dns_rounds:            int,
 	dns_attempt_timeout:   time.Duration,
-	// With both families: how long the lookup waits for the second family
-	// once the first has answered with addresses. Zero is DNS_RESOLUTION_DELAY
-	// (50 ms, RFC 8305 section 3).
 	dns_resolution_delay:  time.Duration,
-	// Which address families to resolve. Nil means .Both_A_First; a caller who
-	// wants one family only says so (DNS_Family's own zero value is A_Only, so
-	// the field is a Maybe). .Both_A_First and .Both_AAAA_First ask A and AAAA
-	// at once, each over its own walk of the nameservers: the lookup succeeds
-	// with whichever families answered with addresses, the named family's
-	// first, and one family's failure (a timeout, SERVFAIL, a truncated answer)
-	// no longer fails it while the other has addresses. NXDOMAIN from either
-	// fails it. An address policy sees every resolved family.
 	family:                Maybe(DNS_Family),
-	// The TCP connect races the resolved addresses as RFC 8305 (Happy
-	// Eyeballs v2) sections 4 and 5 do: the families interleaved, the
-	// preferred one first; each next attempt starts once the one before has
-	// been pending for this delay, or at once when it fails; the first
-	// connection wins and the others are closed. Zero is
-	// DNS_CONNECT_ATTEMPT_DELAY (250 ms); below DNS_CONNECT_MIN_ATTEMPT_DELAY
-	// (10 ms) is raised to it; negative is invalid. A dial holds up to
-	// DNS_CONNECT_RACE sockets (reactor slots) while it races; the TLS
-	// handshake runs over the winner alone.
 	connect_attempt_delay: time.Duration,
-	// Refuses resolved addresses before any connect. Nil allows all.
 	address_policy:        Address_Policy,
-	policy_user:           rawptr,
-	// Nil dials plain TCP.
+	address_policy_user:   rawptr,
 	tls:                   Maybe(Dial_TLS),
 	stream:                Stream_Config,
 }
 
-// Backs the empty, non-nil root_cas that asks the TLS capsule for the platform's
-// roots. Nothing reads or writes it.
 dial_platform_roots: [1]^x509.Certificate
 
-// The query IDs a dial draws for itself when Dial_Config.dns_ids is empty:
-// enough for every round, nameserver and family it may query, and the CNAME
-// follow-ups.
 DIAL_DNS_IDS :: 64
 
-// Resolver defaults when Dial_Config leaves them zero (surf's values).
-DIAL_DNS_ROUNDS :: 2
-DIAL_DNS_ATTEMPT_TIMEOUT :: time.Second
+DIAL_DEFAULT_DNS_ROUNDS :: 2
+DIAL_DEFAULT_DNS_ATTEMPT_TIMEOUT :: time.Second
 DIAL_DNS_MESSAGES :: 64
 
-// The resolver workspace a Resolve allocates.
 DIAL_DNS_TX :: 512
 DIAL_DNS_RX :: 2048
 DIAL_DNS_ALIASES :: 8
 DIAL_DNS_RESULTS :: 16
 
-// The longest DNS name.
 DIAL_HOST_MAX :: 253
 
-// DNS plus the address policy without connecting, for transports that are not
-// TCP (the HTTP/3 client). Never copy or move it between resolve_begin and
-// resolve_destroy.
 Resolve :: struct {
 	_self:      ^Resolve,
 	_task:      ^Task,
@@ -125,18 +61,14 @@ Resolve :: struct {
 	_user:      rawptr,
 	_host:      string,
 	_error:     Error,
-	// The resolver's status when the query failed.
 	_dns_error: DNS_Error,
 	_addresses: []net.Endpoint,
-	// What the last finish_dns asked of the task, for resolve_wait.
 	_resume:    Resume_Result,
 	_done:      bool,
 	_host_data: [DIAL_HOST_MAX]u8,
-	// The fresh query IDs, when the config brought none.
 	_id_data:   [DIAL_DNS_IDS]u16,
 }
 
-// Dial state of a Stream between dial_begin and the end of the handshake.
 Stream_Dial :: struct {
 	resolve:     Resolve,
 	connect:     DNS_Connect,
@@ -144,19 +76,11 @@ Stream_Dial :: struct {
 	connecting:  bool,
 	delay:       time.Duration,
 	tls:         Maybe(Dial_TLS),
-	// Dial_Config.deadline as given: stored by dial_begin and read by
-	// nothing, since the per-attempt deadline in dial_finish and the
-	// Stream's own bound the dial. Known and kept as is (adversarial review
-	// 2026-12): removing it changes nothing a consumer sees.
 	deadline:    Deadline,
 	server_name: [DIAL_HOST_MAX]u8,
 	name_size:   int,
 }
 
-// Starts dialing config.host. task is the task running this call; with TLS it
-// must have on_cancel set. s becomes a TCP or TLS_Client Stream; never copy or
-// move it from here on (see transport.odin). Returns an error and leaves s
-// quiescent when the dial cannot start.
 dial_begin :: proc(s: ^Stream, task: ^Task, config: Dial_Config) -> Error {
 	if error := stream_begin_check(s, task); error != nil {
 		return error
@@ -213,13 +137,6 @@ dial_begin :: proc(s: ^Stream, task: ^Task, config: Dial_Config) -> Error {
 	return {}
 }
 
-// Advances the dial: DNS, the address policy, connect, then the TLS handshake.
-// Call it on each resume until it stops returning .Pending; it drives the
-// Stream itself (stream_drive). On .Pending call dial_wait and return what it
-// asks for. .None means connected (and handshaken: s.protocol holds the ALPN
-// result); later calls return .None again. An address policy refusal is
-// .Policy_Refused with no connection made; the deadline is .Deadline_Exceeded; a DNS failure
-// keeps the resolver's status for stream_dns_status.
 dial_finish :: proc(s: ^Stream) -> Error {
 	if !stream_valid(s) {
 		return .Not_Initialized
@@ -253,8 +170,8 @@ dial_finish :: proc(s: ^Stream) -> Error {
 			return stream_fail(s, error)
 		}
 
-		// Connect to the very set the policy accepted, racing its addresses.
-		if begin := begin_dns_connect(&d.connect, &d.resolve._query, d.delay); begin.status != .Success {
+		if begin := begin_dns_connect(&d.connect, &d.resolve._query, d.delay);
+		   begin.status != .Success {
 			s._dns_error = begin
 			stream_dial_release(s)
 			return stream_fail(s, error_from_dns(begin))
@@ -293,7 +210,7 @@ dial_finish :: proc(s: ^Stream) -> Error {
 			return error
 		}
 
-		s._yield = true
+		s._yield_requested = true
 		return .Pending
 	}
 
@@ -301,10 +218,6 @@ dial_finish :: proc(s: ^Stream) -> Error {
 		t, b := s._tls, s._bridge
 
 		if !t.handshake_done && deadline_expired(s._runtime, s._deadline) {
-			// I/O before timers, as accept_tls_finish: what the socket held
-			// when the deadline was found passed is taken in and the
-			// handshake driven with it; only one that still waits on the
-			// server fails.
 			for _ in 0 ..< HANDSHAKE_DEADLINE_PASSES {
 				if t.handshake_done || !connection_local_work(&b.executor) {
 					break
@@ -338,8 +251,6 @@ dial_finish :: proc(s: ^Stream) -> Error {
 	return stream_phase_error(s)
 }
 
-// Arms what dial_finish waits for, with the dial's deadline: .Pending means
-// return .Waiting, .None return .Yield, as every *_wait call.
 dial_wait :: proc(s: ^Stream) -> Error {
 	if !stream_valid(s) {
 		return .Not_Initialized
@@ -356,8 +267,6 @@ dial_wait :: proc(s: ^Stream) -> Error {
 	return stream_wait(s, false, false, s._deadline)
 }
 
-// Starts the TLS client over the connected socket.
-// A failure closes the socket and leaves the Stream failed and quiescent.
 stream_dial_tls :: proc(s: ^Stream) -> Error {
 	d := s._dial
 	options := d.tls.?
@@ -406,8 +315,7 @@ stream_dial_tls :: proc(s: ^Stream) -> Error {
 	}
 
 	config := tls_api.Config {
-		server_name        = string(d.server_name[:d.name_size]),
-		handshake_timeout  = left,
+		server_name                 = string(d.server_name[:d.name_size]),
 		next_protos                 = options.next_protos,
 		session                     = options.session,
 		client_session_cache        = options.client_session_cache,
@@ -421,8 +329,6 @@ stream_dial_tls :: proc(s: ^Stream) -> Error {
 		config.root_cas = options.root_cas.roots[:options.root_cas.count]
 		config.no_system_roots = true
 	} else {
-		// The TLS capsule loads the platform's anchors for a non-nil empty
-		// slice; a nil slice is omitted trust and fails the dial.
 		config.root_cas = dial_platform_roots[:0]
 	}
 
@@ -435,8 +341,6 @@ stream_dial_tls :: proc(s: ^Stream) -> Error {
 	); failure != nil {
 		free(t.client, s._allocator)
 		t.client = nil
-		// Trust roots, certificates, the server name: .Invalid_Config, and an
-		// allocation failure its own kind; stream_failure(s) says which.
 		return failed(s, stream_tls_error(s, failure), failure)
 	}
 
@@ -445,12 +349,13 @@ stream_dial_tls :: proc(s: ^Stream) -> Error {
 		user_data = s,
 	}
 
-	// The handshake's reads and writes end at the dial's deadline, but take
-	// in what the socket holds first: the client does not charge the server
-	// for the time its own task waited to be scheduled.
 	b.executor._input_first = true
 
-	if failure := tls_api.async_handshake(t.client, &t.client_handshake, deadline_to_time(s._runtime, s._deadline));
+	if failure := tls_api.async_handshake(
+		t.client,
+		&t.client_handshake,
+		deadline_to_time(s._runtime, s._deadline),
+	);
 	   failure != nil {
 		return failed(s, stream_tls_error(s, failure), failure)
 	}
@@ -464,13 +369,8 @@ stream_client_handshake_done :: proc(op: ^tls_api.Async_Handshake_Operation) {
 	t.handshake_done = true
 	t.handshake_error = op.err
 	t.handshake_failed = tls_api.async_handshake_error(op)
-	// A handshake that completed is not failed for completing past the
-	// deadline: it completed from input the socket held when the client
-	// looked (_input_first).
 }
 
-// Ends the dial's DNS query and connect attempts, if any, and frees the
-// resolver workspace. The Stream keeps its dial state for the server name.
 stream_dial_release :: proc(s: ^Stream) {
 	d := s._dial
 
@@ -489,9 +389,6 @@ stream_dial_release :: proc(s: ^Stream) {
 	}
 }
 
-// Starts resolving config.host with config's DNS settings, family and address
-// policy; config.tls and config.stream (but its allocator) are ignored. task is
-// the task running this call.
 resolve_begin :: proc(r: ^Resolve, task: ^Task, config: Dial_Config) -> Error {
 	if r == nil || task == nil || task.runtime == nil {
 		return General_Error.Invalid_Config
@@ -511,9 +408,10 @@ resolve_begin :: proc(r: ^Resolve, task: ^Task, config: Dial_Config) -> Error {
 		return General_Error.Invalid_Config
 	}
 
-	if len(config.host) == 0 || len(config.host) > DIAL_HOST_MAX || config.port <= 0 || config.port > 65535 {
-		return General_Error.Invalid_Config
-	}
+	if len(config.host) == 0 { return General_Error.Invalid_Config }
+	if len(config.host) > DIAL_HOST_MAX { return General_Error.Invalid_Config }
+	if config.port <= 0 { return General_Error.Invalid_Config }
+	if config.port > 65535 { return General_Error.Invalid_Config }
 
 	allocator := config.stream.allocator
 
@@ -526,7 +424,7 @@ resolve_begin :: proc(r: ^Resolve, task: ^Task, config: Dial_Config) -> Error {
 		_task      = task,
 		_allocator = allocator,
 		_policy    = config.address_policy,
-		_user      = config.policy_user,
+		_user      = config.address_policy_user,
 		_resume    = .Yield,
 	}
 
@@ -541,9 +439,6 @@ resolve_begin :: proc(r: ^Resolve, task: ^Task, config: Dial_Config) -> Error {
 	ids := config.dns_ids
 
 	if len(ids) == 0 {
-		// Unpredictable and new for every dial. crypto.rand_bytes does not
-		// block once the system's entropy pool is ready (only Linux's
-		// getrandom can, early in boot); TLS handshakes call it on tasks too.
 		crypto.rand_bytes(mem.slice_to_bytes(r._id_data[:]))
 		ids = r._id_data[:]
 	}
@@ -552,13 +447,25 @@ resolve_begin :: proc(r: ^Resolve, task: ^Task, config: Dial_Config) -> Error {
 		nameservers      = config.nameservers,
 		ids              = ids,
 		max_queries      = len(ids),
-		rounds           = config.dns_rounds if config.dns_rounds != 0 else DIAL_DNS_ROUNDS,
-		attempt_timeout  = config.dns_attempt_timeout if config.dns_attempt_timeout != 0 else DIAL_DNS_ATTEMPT_TIMEOUT,
+		rounds           = config.dns_rounds if config.dns_rounds != 0 else DIAL_DEFAULT_DNS_ROUNDS,
+		attempt_timeout  =
+			config.dns_attempt_timeout if config.dns_attempt_timeout != 0 else
+			DIAL_DEFAULT_DNS_ATTEMPT_TIMEOUT,
 		max_messages     = DIAL_DNS_MESSAGES,
 		resolution_delay = config.dns_resolution_delay,
 	}
 
-	if error := begin_dns(runtime, task, &r._query, r._host, config.port, family, dns, r._workspace, config.deadline);
+	if error := begin_dns(
+		runtime,
+		task,
+		&r._query,
+		r._host,
+		config.port,
+		family,
+		dns,
+		r._workspace,
+		config.deadline,
+	);
 	   error.status != .Success {
 		resolve_free(r)
 		return error_from_dns(error)
@@ -567,10 +474,6 @@ resolve_begin :: proc(r: ^Resolve, task: ^Task, config: Dial_Config) -> Error {
 	return {}
 }
 
-// .Pending until the query finished: call resolve_wait and return what it
-// says. On success the addresses passed the address policy; they borrow
-// the Resolve until resolve_destroy. A refusal is .Policy_Refused. On the resolving
-// task only: another task gets .Wrong_Task and the query goes on.
 resolve_finish :: proc(r: ^Resolve) -> (addresses: []net.Endpoint, error: Error) {
 	if r == nil || r._self != r {
 		return nil, .Not_Initialized
@@ -601,7 +504,6 @@ resolve_finish :: proc(r: ^Resolve) -> (addresses: []net.Endpoint, error: Error)
 
 	results := dns_results(&r._query)
 
-	// One refused address refuses the set.
 	if r._policy != nil && !r._policy(r._host, results, r._user) {
 		r._error = .Policy_Refused
 		return nil, r._error
@@ -612,8 +514,6 @@ resolve_finish :: proc(r: ^Resolve) -> (addresses: []net.Endpoint, error: Error)
 	return results, {}
 }
 
-// After resolve_finish returned .Pending: .Pending means the resolver armed its
-// wait, return .Waiting; .None means return .Yield and call resolve_finish again.
 resolve_wait :: proc(r: ^Resolve) -> Error {
 	if r == nil || r._self != r {
 		return .Not_Initialized
@@ -630,11 +530,6 @@ resolve_wait :: proc(r: ^Resolve) -> Error {
 	return .Pending
 }
 
-// Closes the query and frees the workspace. Call it once, also after a failure
-// or before completion, on the resolving task or on no task once that task no
-// longer runs (on_done). A call from another task, or while the task runs
-// elsewhere, panics (docs/errors.md, section 4): the query still borrows the
-// workspace, which cannot be freed under it.
 resolve_destroy :: proc(r: ^Resolve) {
 	if r == nil || r._self != r || !owner_or_idle(r._task, "resolve_destroy") {
 		return
@@ -683,10 +578,6 @@ resolve_free :: proc(r: ^Resolve) {
 	r^ = {}
 }
 
-// A resolver failure as the runtime's Error. A name without addresses, and
-// servers that all answered SERVFAIL or REFUSED (.Server_Failure, which
-// stream_dns_status tells apart), are net.Resolve_Error.Unable_To_Resolve;
-// only a lookup that ran out of time is .Deadline_Exceeded.
 error_from_dns :: proc(e: DNS_Error) -> Error {
 	#partial switch e.status {
 	case .Success:
@@ -700,7 +591,6 @@ error_from_dns :: proc(e: DNS_Error) -> Error {
 	case .Invalid_Config:
 		return General_Error.Invalid_Config
 	case .Busy:
-		// Every query slot is taken: a bound reached, not a wake to wait for.
 		return .Capacity
 	case .Network:
 		if e.cause != nil {
@@ -711,22 +601,6 @@ error_from_dns :: proc(e: DNS_Error) -> Error {
 	return net.Resolve_Error.Unable_To_Resolve
 }
 
-// An address policy that refuses every address the IANA special-purpose
-// registries do not mark globally reachable, and the forms that embed or
-// route to one, IPv4 and IPv6, so a dial reaches only the public internet. One
-// refused address refuses the whole set, and so does an empty set.
-//
-// IPv4: 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
-// 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24 (6to4 relays),
-// 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4
-// and 240.0.0.0/4.
-//
-// IPv6: ::/96 (unspecified, loopback and IPv4-compatible), ::ffff:0:0/96
-// (IPv4-mapped) and 2002::/16 (6to4) by the IPv4 address they carry,
-// ::ffff:0:0:0/96 (IPv4-translated), 64:ff9b::/96 and 64:ff9b:1::/48 (NAT64),
-// 100::/64 (discard), 100:0:0:1::/64 (dummy), 2001::/32 (Teredo), 2001:2::/48
-// (benchmarking), 2001:db8::/32 and 3fff::/20 (documentation), 5f00::/16
-// (SRv6), fc00::/7, fe80::/10, fec0::/10 and ff00::/8.
 address_public_only :: proc(host: string, addresses: []net.Endpoint, user: rawptr) -> bool {
 	ip4_refused :: proc(ip: net.IP4_Address) -> bool {
 		switch {
@@ -771,7 +645,6 @@ address_public_only :: proc(host: string, addresses: []net.Endpoint, user: rawpt
 		case w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == 0 && w[4] == 0:
 			switch w[5] {
 			case 0:
-				// ::/96: unspecified, loopback, IPv4-compatible.
 				return true
 			case 0xffff:
 				return ip4_refused(embedded(w[6], w[7]))
@@ -793,12 +666,10 @@ address_public_only :: proc(host: string, addresses: []net.Endpoint, user: rawpt
 		case w[0] == 0x2002:
 			return ip4_refused(embedded(w[1], w[2]))
 		case w[0] == 0x3fff && w[1] & 0xf000 == 0:
-			// 3fff::/20, documentation (RFC 9637).
 			return true
 		case w[0] == 0x5f00:
 			return true
 		case w[0] & 0xfe00 == 0xfc00 || w[0] & 0xff80 == 0xfe80 || w[0] & 0xff00 == 0xff00:
-			// fc00::/7; fe80::/10 and fec0::/10; ff00::/8.
 			return true
 		}
 

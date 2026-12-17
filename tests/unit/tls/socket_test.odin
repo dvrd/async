@@ -16,18 +16,14 @@ socket_errors_map_to_upstreams :: proc(t: ^testing.T) {
 		expected: Error,
 	}
 	handshakes := [?]Case {
-		{General_Error.Entropy_Unavailable, General_Error.Failed_Key_Share_Generation},
-		// A ClientHello or a Finished that could not be written.
+		{General_Error.Failed_Key_Share_Generation, General_Error.Failed_Key_Share_Generation},
 		{refused, net.TCP_Send_Error.Connection_Closed},
-		// The peer's alert keeps its meaning before the ServerHello.
 		{peer_alert_error(2, 40), Protocol_Error.Handshake_Failure},
 		{peer_alert_error(2, 120), Protocol_Error.No_Application_Protocol},
 		{peer_alert_error(2, 80), Protocol_Error.Internal_Error},
 		{Record_Error.Too_Many_Change_Cipher_Specs, Protocol_Error.Unexpected_Message},
-		// The header of a record, before the ServerHello or inside the flight.
 		{Record_Error.Record_Oversized, Protocol_Error.Record_Overflow},
 		{Record_Error.Unknown_Content_Type, Protocol_Error.Unexpected_Message},
-		// A read that failed, of the ServerHello or of the flight.
 		{reset, net.TCP_Recv_Error.Connection_Closed},
 		{net.Network_Error(net.Connection_Error.Peer_Closed), net.TCP_Recv_Error.Connection_Closed},
 		{Hello_Error.Invalid_Legacy_Version, Protocol_Error.Protocol_Version},
@@ -44,20 +40,19 @@ socket_errors_map_to_upstreams :: proc(t: ^testing.T) {
 		{Hello_Error.Missing_Key_Share, Protocol_Error.Missing_Extension},
 		{Hello_Error.Invalid_Key_Share, Protocol_Error.General_Error},
 		{Handshake_Error.Key_Derivation_Failed, Protocol_Error.Illegal_Parameter},
-		// A record of the flight that could not be opened.
 		{Record_Error.Tag_Mismatch, Protocol_Error.Bad_Record_Mac},
 		{Record_Error.Ciphertext_Too_Short, Protocol_Error.Decode_Error},
 		{Record_Error.Empty_Inner_Handshake, Protocol_Error.Unexpected_Message},
 		{Record_Error.Too_Many_Change_Cipher_Specs, Protocol_Error.Unexpected_Message},
 		{Record_Error.Invalid_Change_Cipher_Spec, Protocol_Error.Unexpected_Message},
 		{Hello_Error.Invalid_Compatibility_Record, Protocol_Error.Unexpected_Message},
+		{Hello_Error.Server_Hello_Unreadable, Protocol_Error.Decode_Error},
 		{Record_Error.Flight_Change_Cipher_Spec_Length, Protocol_Error.Decode_Error},
 		{Handshake_Error.Unexpected_Handshake_Message, Protocol_Error.Unexpected_Message},
 		{Handshake_Error.Malformed_Message, Protocol_Error.Decode_Error},
 		{Handshake_Error.Unexpected_Extension, Protocol_Error.Illegal_Parameter},
 		{Handshake_Error.Unoffered_ALPN, Protocol_Error.Illegal_Parameter},
 		{Handshake_Error.Client_Authentication_Unsupported, Protocol_Error.Unexpected_Message},
-		// A chain that did not verify.
 		{x509.Error.Expired, Protocol_Error.Certificate_Expired},
 		{x509.Error.Signature_Invalid, Protocol_Error.Bad_Certificate},
 		{x509.Error.Unsupported_Algorithm, Protocol_Error.Unsupported_Certificate},
@@ -80,7 +75,6 @@ socket_errors_map_to_upstreams :: proc(t: ^testing.T) {
 	transfers := [?]Case {
 		{Protocol_Error.Close_Notify, Protocol_Error.Close_Notify},
 		{io.Error.Closed, io.Error.Closed},
-		// An end of stream without close_notify.
 		{net.Network_Error(net.Connection_Error.Peer_Closed), net.TCP_Recv_Error.Connection_Closed},
 		{reset, net.TCP_Recv_Error.Connection_Closed},
 		{refused, net.TCP_Send_Error.Connection_Closed},
@@ -99,22 +93,16 @@ socket_errors_map_to_upstreams :: proc(t: ^testing.T) {
 		testing.expectf(t, socket_io_error(entry.failure) == entry.expected, "%v/%v: %v", entry.failure, entry.expected, socket_io_error(entry.failure))
 	}
 
-
-	// The alert that goes with each failure: the error's own, except where
-	// upstream sends none or another.
 	Alert_Case :: struct {
 		failure:   Error,
 		alert:     Alert_Description,
 		plaintext: bool,
 		send:      bool,
-		// The failure is an alert the peer sent (Conn.peer_alerted).
 		received:  bool,
 	}
 	alerts := [?]Alert_Case {
-		// A lost connection, in any step.
 		{refused, {}, false, false, false},
 		{reset, {}, false, false, false},
-		// The peer's alert, before the ServerHello or inside the flight.
 		{peer_alert_error(2, 40), {}, false, false, true},
 		{peer_alert_error(2, 80), {}, false, false, true},
 		{Hello_Error.Hello_Retry_Unsupported, .Unexpected_Message, false, true, false},
@@ -138,13 +126,11 @@ socket_errors_map_to_upstreams :: proc(t: ^testing.T) {
 		alert, plaintext, send := socket_handshake_alert(entry.failure, entry.received)
 		testing.expectf(t, send == entry.send && plaintext == entry.plaintext && (!send || alert == entry.alert), "%v: %v %v %v", entry.failure, alert, plaintext, send)
 	}
-	// The error of a CertificateVerify whose lengths disagree stays a decode error.
 	testing.expect_value(t, socket_handshake_error(.Certificate_Verify_Length_Mismatch), Error(Protocol_Error.Decode_Error))
 }
 
 @(test)
 socket_refuses_what_upstream_refuses :: proc(t: ^testing.T) {
-	// A protocol without a name cannot be encoded; nothing is sent.
 	socket: Socket
 	unnamed := [?]Alpn_Protocols{.Http_2, .None}
 	failure := client_handshake(&socket, net.TCP_Socket{}, "localhost", nil, unnamed[:])
@@ -157,7 +143,6 @@ socket_refuses_what_upstream_refuses :: proc(t: ^testing.T) {
 		plaintext:  bool,
 	}
 
-	// EncryptedExtensions, for the name "localhost" and an offer of h2.
 	offers := [?]string{"h2"}
 	encrypted := [?]Case {
 		{{}, nil, nil, false},
@@ -165,7 +150,6 @@ socket_refuses_what_upstream_refuses :: proc(t: ^testing.T) {
 		{{0, 16, 0, 5, 0, 3, 2, 'h', '2'}, nil, nil, false},
 		{{0, 0, 0, 0, 0, 0, 0, 0}, .Unexpected_Extension, Protocol_Error.Illegal_Parameter, false},
 		{{0, 0, 0, 1, 0}, .Unexpected_Extension, Protocol_Error.Illegal_Parameter, false},
-		// supported_groups is legal there, and upstream refuses it.
 		{{0, 10, 0, 4, 0, 2, 0, 29}, .Unexpected_Extension, Protocol_Error.Illegal_Parameter, false},
 		{{0, 16, 0, 5, 0, 3, 2, 'h', '3'}, .Unoffered_ALPN, Protocol_Error.Illegal_Parameter, false},
 		{{0, 16, 0, 2, 0, 0}, .Malformed_Message, Protocol_Error.Decode_Error, false},
@@ -181,9 +165,6 @@ socket_refuses_what_upstream_refuses :: proc(t: ^testing.T) {
 		testing.expectf(t, socket_handshake_error(got) == entry.expected, "%v: %v", entry.extensions, socket_handshake_error(got))
 	}
 
-	// CertificateRequest.
-	// Where upstream names an alert for a failure of its own checks, that alert
-	// is the failure.
 	requests := [?]Case {
 		{{0, 13, 0, 4, 0, 2, 8, 7}, nil, nil, false},
 		{{0, 13, 0, 4, 0, 2, 8, 7, 0, 47, 0, 0, 119, 119, 0, 0, 119, 119, 0, 0}, nil, nil, false},
@@ -201,8 +182,6 @@ socket_refuses_what_upstream_refuses :: proc(t: ^testing.T) {
 		testing.expectf(t, socket_handshake_error(got) == entry.expected, "%v: %v", entry.extensions, socket_handshake_error(got))
 	}
 
-	// A request context is accepted and comes back in the client's Certificate,
-	// as upstream's client sends it.
 	size := socket_test_message(message[:], .Certificate_Request, {3, 7, 8, 9}, {0, 13, 0, 4, 0, 2, 8, 7})
 	testing.expect_value(t, socket_certificate_request_check(message[:size]), nil)
 	transcript: Handshake_Transcript
@@ -219,7 +198,6 @@ socket_refuses_what_upstream_refuses :: proc(t: ^testing.T) {
 	}
 }
 
-// A handshake message of prefix and a vector of extensions.
 socket_test_message :: proc(dst: []u8, type: Handshake_Type, prefix: []u8, extensions: []u8) -> int {
 	at := 4
 	at += copy(dst[at:], prefix)
@@ -230,8 +208,6 @@ socket_test_message :: proc(dst: []u8, type: Handshake_Type, prefix: []u8, exten
 	return at
 }
 
-// Upstream's receiver prods a peer that has not replaced its key in good time,
-// once for each key, and never past the last key the suite allows.
 @(test)
 socket_asks_a_slow_peer_to_rekey_once_for_each_key :: proc(t: ^testing.T) {
 	state: Socket_State
@@ -251,17 +227,24 @@ socket_asks_a_slow_peer_to_rekey_once_for_each_key :: proc(t: ^testing.T) {
 	receive.seq = limit + 5
 	testing.expect(t, !socket_peer_rekey_due(&state, &receive), "asked twice about one key")
 
-	// The peer rekeyed and is slow again.
 	receive.gen += 1
 	receive.seq = 0
 	testing.expect(t, !socket_peer_rekey_due(&state, &receive))
 	receive.seq = limit
 	testing.expect(t, socket_peer_rekey_due(&state, &receive))
 
-	// AES-128-GCM has no key after its 2^48th.
 	receive.gen = 1 << 48 - 1
 	testing.expect(t, !socket_peer_rekey_due(&state, &receive))
 
 	unused: Record_Protection
 	testing.expect(t, !socket_peer_rekey_due(&state, &unused))
+}
+
+@(test)
+client_handshake_reports_a_socket_that_cannot_be_made_blocking :: proc(t: ^testing.T) {
+	socket: Socket
+	err := client_handshake(&socket, net.TCP_Socket(-1), "localhost", nil)
+
+	testing.expect(t, err != nil, "an invalid handle must not read as success")
+	testing.expect_value(t, err, Error(General_Error.Nonblocking_Socket))
 }

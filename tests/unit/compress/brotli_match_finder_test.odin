@@ -7,7 +7,6 @@ import "core:time"
 
 @(test)
 match_score_prefers_longer_and_nearer_copies :: proc(t: ^testing.T) {
-	// Four bytes below 2^15 beat SCORE_MIN; more than that is needed beyond.
 	testing.expect(t, match_score(4, 1) > SCORE_MIN)
 	testing.expect(t, match_score(4, 1 << 14) > SCORE_MIN)
 	testing.expect(t, match_score(4, 1 << 15) <= SCORE_MIN)
@@ -20,13 +19,9 @@ match_score_prefers_longer_and_nearer_copies :: proc(t: ^testing.T) {
 		}
 	}
 
-	// Only the bit length of the distance counts.
 	testing.expect_value(t, match_score(10, 8), match_score(10, 15))
 }
 
-// Decodes a static dictionary reference the way a decoder would: the word
-// index and transform behind `distance` past `reach`.
-@(private = "file")
 dictionary_reference :: proc(m: Match, reach: int) -> (word: []u8, omit: int, ok: bool) {
 	size := m.length + m.omit
 
@@ -50,7 +45,6 @@ dictionary_reference :: proc(m: Match, reach: int) -> (word: []u8, omit: int, ok
 dictionary_match_finds_whole_words_and_names_them :: proc(t: ^testing.T) {
 	reach := 1000
 	found, words := 0, 0
-	// The word, then bytes no word has, then the padding the finder may read.
 	src: [DICTIONARY_WORD_MAX + 16]u8
 
 	for size in 5 ..= DICTIONARY_WORD_MAX {
@@ -69,7 +63,6 @@ dictionary_match_finds_whole_words_and_names_them :: proc(t: ^testing.T) {
 				continue
 			}
 
-			// Whatever it found, the reference spells a prefix of the text.
 			spelled, omit, ok := dictionary_reference(m, reach)
 			if !testing.expectf(t, ok, "size %d index %d: reference %v does not decode", size, index, m) {
 				return
@@ -84,8 +77,6 @@ dictionary_match_finds_whole_words_and_names_them :: proc(t: ^testing.T) {
 		}
 	}
 
-	// The chains are cut after 64 words, so a word behind a long chain may
-	// be missed, but nearly every word is found whole.
 	testing.expectf(t, found * 100 >= words * 95, "found %d of %d words whole", found, words)
 }
 
@@ -93,7 +84,6 @@ dictionary_match_finds_whole_words_and_names_them :: proc(t: ^testing.T) {
 dictionary_match_drops_trailing_bytes_of_a_word :: proc(t: ^testing.T) {
 	reach := 1 << 16
 	src: [64]u8
-	// "information" is a word of 11 bytes; "informat" drops three.
 	text := "informat\x00\x00\x00"
 	copy(src[:], text)
 
@@ -113,19 +103,14 @@ dictionary_match_needs_four_bytes_within_the_limit :: proc(t: ^testing.T) {
 	whole := dictionary_match(src[:], 0, len(text), 100)
 	testing.expect(t, whole.length >= 4)
 
-	// Fewer than four bytes allowed: no word, the score floor unchanged.
 	for limit in 0 ..< 4 {
 		m := dictionary_match(src[:], 0, limit, 100)
 		testing.expect_value(t, m, Match{score = SCORE_MIN})
 	}
 
-	// Within the limit only.
 	limited := dictionary_match(src[:], 0, 6, 100)
 	testing.expect(t, limited.length <= 6)
 
-	// Text that no word starts with has no match. The dictionary holds binary
-	// words (a run of zero bytes among them), so look for four bytes no word
-	// starts with.
 	starts_a_word :: proc(lead: [4]u8) -> bool {
 		lead := lead
 		for size in DICTIONARY_WORD_MIN ..= DICTIONARY_WORD_MAX {
@@ -154,7 +139,6 @@ dictionary_match_needs_four_bytes_within_the_limit :: proc(t: ^testing.T) {
 	testing.expect(t, absent > 0)
 }
 
-@(private = "file")
 match_test_refuse :: proc(
 	data: rawptr,
 	mode: runtime.Allocator_Mode,
@@ -214,7 +198,6 @@ match_finder_tables_are_sized_from_the_input :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(track.allocation_map), 0)
 	testing.expect_value(t, len(track.bad_free_array), 0)
 
-	// A refused allocation is reported, not hidden.
 	refusing := runtime.Allocator{procedure = match_test_refuse}
 	f: Finder
 	testing.expect_value(t, finder_make(&f, 1 << 16, 4, refusing), runtime.Allocator_Error.Out_Of_Memory)
@@ -233,7 +216,6 @@ match_text_helpers :: proc(t: ^testing.T) {
 		testing.expect_value(t, to_lower(b), b + 32 if is_upper(b) else b)
 	}
 
-	// cased shows a lower-case word byte as the transform spells it.
 	testing.expect_value(t, cased('a', 0, .Plain), 'a')
 	testing.expect_value(t, cased('a', 0, .Capital), 'A')
 	testing.expect_value(t, cased('a', 1, .Capital), 'a')
@@ -259,7 +241,6 @@ match_text_helpers :: proc(t: ^testing.T) {
 	testing.expect_value(t, zero_bytes(0x0100_0000_0000_0080), 0b0111_1110)
 }
 
-@(private = "file")
 long_copy_bytes :: proc(state: ^u64, out: []u8) {
 	for &b in out {
 		state^ ~= state^ << 13
@@ -269,11 +250,6 @@ long_copy_bytes :: proc(state: ^u64, out: []u8) {
 	}
 }
 
-// Random bytes, then `n` random bytes s, three copies of s with a byte
-// flipped every 300 (so no cached match is longer than OPTIMAL_LONG), and s
-// again at a recent distance: a copy of n bytes that only the recent-distance
-// path finds whole. With `decoys` false the copies are fresh random bytes.
-@(private = "file")
 long_copy_input :: proc(n: int, decoys: bool) -> []u8 {
 	state := u64(0x9e3779b97f4a7c15)
 	data := make([]u8, 4096 + 6 * n + 400)
@@ -301,11 +277,6 @@ long_copy_input :: proc(n: int, decoys: bool) -> []u8 {
 	return data[:at + n]
 }
 
-// A long copy found only at a recent distance is taken whole, as a long
-// cached match is: measuring it again at every node inside it took time
-// quadratic in its length (an 816 KB input took 20 s instead of under one).
-// The input with the long copy must not cost much more than one of the same
-// size without it.
 @(test)
 optimal_parse_takes_a_long_recent_copy_whole :: proc(t: ^testing.T) {
 	timed :: proc(t: ^testing.T, input: []u8) -> time.Duration {
@@ -321,7 +292,48 @@ optimal_parse_takes_a_long_recent_copy_whole :: proc(t: ^testing.T) {
 	control := long_copy_input(12_000, false)
 	defer delete(control)
 
-	long_time := min(timed(t, long), timed(t, long))
-	control_time := min(timed(t, control), timed(t, control))
+	long_time, control_time := max(time.Duration), max(time.Duration)
+	for _ in 0 ..< 3 {
+		long_time = min(long_time, timed(t, long))
+		control_time = min(control_time, timed(t, control))
+	}
 	testing.expectf(t, long_time < 2 * control_time, "long copy %v, control %v", long_time, control_time)
+}
+
+collect_matches_expect_caps :: proc(t: ^testing.T, data: []u8, name: string) -> (widest: int) {
+	assert(len(data) <= OPTIMAL_BLOCK)
+	e: Brotli_Encoder
+	brotli_encoder_begin(&e, data, .Optimal)
+	e.allocator = context.allocator
+
+	o, make_error := optimal_make(&e, len(data), context.allocator)
+	defer optimal_destroy(o, context.allocator)
+
+	testing.expect_value(t, make_error, nil)
+	testing.expect_value(t, collect_matches(&e, o, 0, len(data)), nil)
+
+	budget := OPTIMAL_MATCHES_PER_BYTE * len(data) + OPTIMAL_MATCHES_PER_POSITION
+	testing.expectf(t, len(o.matches) <= budget, "%s: %d matches for %d bytes", name, len(o.matches), len(data))
+
+	for position in 0 ..< len(data) {
+		list := o.matches[o.match_start[position]:o.match_start[position + 1]]
+		widest = max(widest, len(list))
+
+		testing.expectf(t, len(list) <= OPTIMAL_MATCHES_PER_POSITION, "%s: %d matches at %d", name, len(list), position)
+
+		for index in 1 ..< len(list) {
+			testing.expectf(t, list[index].length > list[index - 1].length, "%s: matches at %d out of order", name, position)
+		}
+	}
+
+	return
+}
+
+@(test)
+collect_matches_stays_within_its_caps :: proc(t: ^testing.T) {
+	adversarial := brotli_adversarial_sample(1 << 18)
+	defer delete(adversarial)
+
+	testing.expect_value(t, collect_matches_expect_caps(t, adversarial, "adversarial"), OPTIMAL_MATCHES_PER_POSITION)
+	collect_matches_expect_caps(t, BROTLI_CORPUS[len(BROTLI_CORPUS) - 1].data[:OPTIMAL_BLOCK], "corpus")
 }

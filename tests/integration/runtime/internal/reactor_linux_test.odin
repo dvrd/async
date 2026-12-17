@@ -2,11 +2,11 @@
 package async_runtime
 
 import "core:net"
+import "core:slice"
 import linux "core:sys/linux"
 import "core:testing"
 import "core:time"
 
-// epoll_collect waits until one token has reported the wanted directions.
 epoll_collect :: proc(t: ^testing.T, r: ^Reactor, token: u64, wanted: Directions) -> Directions {
 	seen: Directions
 	events: [128]Ready_Event
@@ -69,12 +69,21 @@ epoll_reports_attached_socket_directions_with_its_token :: proc(t: ^testing.T) {
 	testing.expect_value(t, sent, 1)
 	testing.expect_value(t, send_error, nil)
 	testing.expect(t, .Read in epoll_collect(t, &r, token, {.Read}))
+
+	for _ in 0 ..< 3 {
+		sent, send_error = net.send_tcp(client, {2})
+		testing.expect_value(t, sent, 1)
+		testing.expect_value(t, send_error, nil)
+		events: [128]Ready_Event
+		count, error := reactor_kernel_wait(&r, events[:], 100 * time.Millisecond)
+		testing.expect_value(t, error, nil)
+		testing.expect_value(t, count, 0)
+	}
+
+	testing.expect_value(t, reactor_kernel_arm_write(&r, client, token), nil)
 	testing.expect(t, reactor_kernel_attach(&r, net.TCP_Socket(-1), token) != nil)
 }
 
-// A dup of a socket that stays open elsewhere keeps its epoll interest after
-// it closes. dup3 over the open dup closes and reuses its number in one step,
-// as a later dup that gets the same number would.
 @(test)
 epoll_detach_lets_a_reused_dup_number_attach_again :: proc(t: ^testing.T) {
 	socket, socket_error := net.make_unbound_udp_socket(.IP4)
@@ -104,7 +113,6 @@ epoll_detach_lets_a_reused_dup_number_attach_again :: proc(t: ^testing.T) {
 	first := u64(0x1_0000_0003)
 	second := u64(0x2_0000_0003)
 	testing.expect_value(t, reactor_kernel_attach(&r, net.TCP_Socket(duplicate), first), nil)
-	// Without the detach the interest survives the reuse: EEXIST.
 	_, reuse_error := linux.dup3(linux.Fd(socket), duplicate, {})
 	testing.expect_value(t, reuse_error, linux.Errno.NONE)
 	attach_error := reactor_kernel_attach(&r, net.TCP_Socket(duplicate), second)
@@ -123,9 +131,45 @@ epoll_detach_lets_a_reused_dup_number_attach_again :: proc(t: ^testing.T) {
 	sent, send_error := net.send_udp(sender, {1}, endpoint)
 	testing.expect_value(t, sent, 1)
 	testing.expect_value(t, send_error, nil)
-	// epoll_collect fails on any token but second: the first interest is gone.
 	testing.expect(t, .Read in epoll_collect(t, &r, second, {.Read}))
-	// Detaching twice, or a descriptor never attached, is harmless.
 	reactor_kernel_detach(&r, net.TCP_Socket(duplicate))
 	reactor_kernel_detach(&r, net.TCP_Socket(duplicate))
+}
+
+@(test)
+epoll_waits_under_the_millisecond :: proc(t: ^testing.T) {
+	r := Reactor {
+		kernel  = -1,
+		wake_fd = -1,
+	}
+
+	if !testing.expect_value(t, reactor_kernel_init(&r), nil) {
+		return
+	}
+
+	defer reactor_kernel_destroy(&r)
+	events: [128]Ready_Event
+	WAITS :: 51
+	took: [WAITS]time.Duration
+
+	measure :: proc(t: ^testing.T, r: ^Reactor, events: []Ready_Event, took: []time.Duration) {
+		for &d in took {
+			began := time.tick_now()
+			count, error := reactor_kernel_wait(r, events, 200 * time.Microsecond)
+			d = time.tick_since(began)
+			testing.expect_value(t, count, 0)
+			testing.expect_value(t, error, nil)
+		}
+
+		slice.sort(took)
+	}
+
+	measure(t, &r, events[:], took[:])
+	testing.expect(t, !r.pwait2_refused, "this kernel has epoll_pwait2")
+	testing.expectf(t, took[0] >= 200 * time.Microsecond, "a wait ended early: %v", took[0])
+	testing.expectf(t, took[WAITS / 10] < 900 * time.Microsecond, "the fastest tenth: %v", took[WAITS / 10])
+
+	r.pwait2_refused = true
+	measure(t, &r, events[:], took[:])
+	testing.expectf(t, took[0] >= time.Millisecond, "epoll_pwait waits whole milliseconds: %v", took[0])
 }

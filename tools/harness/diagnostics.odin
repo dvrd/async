@@ -42,11 +42,6 @@ echo_check :: proc(c: ^Echo_Check) {
 	count, valid := wire_read(socket, received, until)
 	c.valid = valid && count == len(payload) && slice.equal(payload, received)
 }
-// copy_runtime copies the whole library tree (src/): the root composes the
-// capsules (tls, quic and the rest), and those import each other as
-// shared:async/<capsule>, so a vendored copy is all of src/ under a shared
-// collection named async. Unit tests stay behind; data files a capsule loads
-// with #load come along.
 copy_runtime :: proc(source, destination: string) {
 	require(os.make_directory_all(destination) == nil, "cannot make runtime copy")
 	files, error := os.read_directory_by_path(source, -1, context.allocator)
@@ -64,8 +59,6 @@ copy_runtime :: proc(source, destination: string) {
 		}
 	}
 }
-// compiler returns the absolute path of the selected compiler: reports hash
-// it, and children run it from other working directories.
 compiler_path: string
 compiler :: proc() -> string {
 	if compiler_path != "" {
@@ -100,6 +93,17 @@ compiler :: proc() -> string {
 
 	return compiler_path
 }
+library_source :: proc(path: string) -> bool {
+	return os.exists(join(path, "async.odin")) && os.is_dir(join(path, "runtime"))
+}
+
+require_library_source :: proc(option_name, path: string) {
+	require(
+		library_source(path),
+		fmt.tprintf("%s %s is not a library source folder: give the src/ directory of a checkout", option_name, path),
+	)
+}
+
 workspace :: proc() -> string {
 	path, error := os.make_directory_temp("", "async-native-tools-", context.allocator)
 	require(error == nil, "temporary directory failed")
@@ -180,10 +184,11 @@ vendor_main :: proc() {
 	held, error := net.dial_tcp_until({net.IP4_Loopback, port}, {_nsec = time.now()._nsec + 5 * i64(time.Second)})
 	require(error == nil, "held client setup"); defer net.close(held)
 	require(socket_deadline(held, now_ns() + 5 * i64(time.Second)), "held client deadline")
+	probe: [1]u8 = {'x'}
+	require(wire_write(held, probe[:], now_ns() + 5 * i64(time.Second)), "held client write")
+	echoed, echo_error := net.recv_tcp(held, probe[:])
+	require(echoed == 1 && echo_error == nil, "held client echo")
 	child_send(c, "")
-	// Read while the server shuts down, before waiting for it to exit: once
-	// it has exited the OS has closed every socket it had, so a close seen
-	// then says nothing about the shutdown. A timeout is not a close.
 	byte: [1]u8
 	count, recv_error := net.recv_tcp(held, byte[:])
 	require(count == 0 && recv_error == nil, "shutdown left suspended connection alive")
@@ -201,9 +206,6 @@ connect_lifecycle_main :: proc() {
 	defer delete(work)
 	defer os.remove_all(work)
 	binary := join(work, "fixture")
-	// The program imports shared:async, and src imports its capsules as
-	// shared:async/<capsule>: a collection whose async is this checkout's src/
-	// gives both one copy of the library.
 	collection := join(work, "shared")
 	require(os.make_directory_all(collection) == nil, "shared collection folder")
 	require(os.symlink(SOURCE, join(collection, LIBRARY)) == nil, "library staging failed")
@@ -462,7 +464,6 @@ deadline_close :: proc(p: ^Deadline_Peer) {
 	socket_deadline(p.socket, now_ns() + 10 * i64(time.Second))
 	byte: [1]u8
 	n, error := net.recv_tcp(p.socket, byte[:])
-	// A receive timeout also returns no bytes: only an orderly end is a close.
 	require(n == 0 && error == nil, "server not active closer")
 	net.close(p.socket)
 }
@@ -552,6 +553,8 @@ deadline_cycle :: proc(binary, mode, work, path: string, repetition: int, loads:
 deadline_main :: proc() {
 	baseline, candidate, path := option("--baseline"), option("--candidate", SOURCE), option("--report")
 	require(baseline != "" && path != "", "--baseline and --report required")
+	require_library_source("--baseline", baseline)
+	require_library_source("--candidate", candidate)
 	repetitions := int(number("--repetitions", 3))
 	require(repetitions >= 3 && repetitions <= 100, "at least 3 bounded repetitions required")
 	words := argument_values("--loads", {"1", "16", "128", "1024", "4096"})
@@ -601,7 +604,6 @@ deadline_main :: proc() {
 
 	for source, index in ([]string{baseline, candidate}) {
 		name := "baseline" if index == 0 else "candidate"
-		// Each copy is its own shared collection, so its capsules resolve to it.
 		collection := join(work, name)
 		copied := join(collection, "async")
 		copy_runtime(source, copied)

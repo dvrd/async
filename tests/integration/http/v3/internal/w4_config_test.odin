@@ -15,7 +15,6 @@ W4_Config_Case :: struct {
 	config: Live_Config,
 }
 
-// Every configuration is either refused by listener_listen, or serves.
 @(test)
 w4_listener_config_is_refused_or_serves :: proc(t: ^testing.T) {
 	phases := Request_Phase_Policy {
@@ -153,7 +152,6 @@ w4_listener_config_is_refused_or_serves :: proc(t: ^testing.T) {
 	}
 }
 
-// Standalone Live: live_listen is the validation point.
 @(test)
 w4_live_listen_config :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -181,12 +179,13 @@ w4_live_listen_config :: proc(t: ^testing.T) {
 			testing.expect_value(t, port, 0)
 		}
 		fmt.printfln("W4L %-28s -> ok %v port %d dead %v reason %q", c.name, ok, port, s.dead, s.reason)
-		// A second listen on the same state, and steps and closes in any order.
 		port2, ok2 := live_listen(s)
 
 		if ok {
 			fmt.printfln("W4L %-28s    second live_listen -> ok %v port %d dead %v reason %q", c.name, ok2, port2, s.dead, s.reason)
 		}
+
+		testing.expectf(t, !ok2, "%s: a second live_listen on the same state succeeded", c.name)
 
 		_ = live_step(s)
 		live_close(s)
@@ -211,7 +210,6 @@ w4_live_listen_config :: proc(t: ^testing.T) {
 	listener_drain(nil)
 	_, ok := listener_listen(nil)
 	testing.expect(t, !ok)
-	// Listen twice; listen after close.
 	twice := new(Server)
 	defer free(twice)
 	twice.config = {
@@ -230,7 +228,6 @@ w4_live_listen_config :: proc(t: ^testing.T) {
 	listener_close(twice)
 }
 
-// Tracking allocator that can fail one chosen allocation.
 W4_Alloc :: struct {
 	lock:                                sync.Mutex,
 	backing:                             mem.Allocator,
@@ -332,8 +329,6 @@ w4_alloc_reset :: proc(a: ^W4_Alloc) -> (live: int) {
 	return
 }
 
-// One client lifecycle: exchanges with a dynamic table, an upload, a tunnel,
-// a drain and the close.
 w4_client_lifecycle :: proc(f: ^E2E, pool: ^Pool, result: ^Client_Result, budget: time.Duration) -> (first: Client_Error, opened: Client_Error) {
 	qpack := Qpack_Config {
 		table_capacity  = 4096,
@@ -395,8 +390,6 @@ w4_client_allocator_discipline :: proc(t: ^testing.T) {
 	defer delete(ambient.live)
 	total := 0
 
-	// The pool's allocator is the documented owner; context.allocator is a
-	// second tracker, so anything that goes to it instead is seen.
 	{
 		pool := new(Pool)
 		defer free(pool)
@@ -430,8 +423,6 @@ w4_client_allocator_discipline :: proc(t: ^testing.T) {
 		_ = w4_alloc_reset(&ambient)
 	}
 
-	// A zero-value pool takes context.allocator at its first lane; later calls
-	// under another context.allocator must still use the first.
 	{
 		pool := new(Pool)
 		defer free(pool)
@@ -463,7 +454,6 @@ w4_client_allocator_discipline :: proc(t: ^testing.T) {
 		_ = w4_alloc_reset(&ambient)
 	}
 
-	// Failure at the Nth allocation, for every N of the lifecycle.
 	for sticky in ([]bool{false, true}) {
 		for n in 1 ..= total + 1 {
 			pool := new(Pool)
@@ -496,6 +486,7 @@ W4_Server :: struct {
 	calls:    int,
 	releases: int,
 	worker:   ^thread.Thread,
+	steps:    int,
 }
 w4_static_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
 	s := cast(^W4_Server)user
@@ -547,6 +538,7 @@ w4_server_worker :: proc(s: ^W4_Server) {
 		sync.lock(&s.lock)
 		listener_step(&s.listener)
 		sync.unlock(&s.lock)
+		sync.atomic_add(&s.steps, 1)
 		thread.yield()
 	}
 }
@@ -555,7 +547,6 @@ w4_server_worker :: proc(s: ^W4_Server) {
 w4_server_allocator_discipline :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
-	// The fixture is used for its roots and exchange helpers only.
 	f := new(E2E)
 	defer free(f)
 
@@ -610,7 +601,6 @@ w4_server_allocator_discipline :: proc(t: ^testing.T) {
 			return
 		}
 
-		// The worker and the close run under another context.allocator.
 		context.allocator = ambient_allocator
 		s.worker = thread.create_and_start_with_poly_data(s, w4_server_worker, runtime.default_context())
 		saved := f.port
@@ -621,8 +611,6 @@ w4_server_allocator_discipline :: proc(t: ^testing.T) {
 			blocked_streams = 16,
 		}
 		fields := [2]Field{{"x-custom-one", "a-value-worth-indexing", false}, {"x-custom-two", "another-value-worth-indexing", false}}
-		// The handler echoes the body, and a response held inline is capped at
-		// 64 KiB: the upload stays below that.
 		data := make([]u8, 50000, runtime.heap_allocator())
 		tunnel := new(Client_Connect, runtime.heap_allocator())
 
@@ -650,7 +638,7 @@ w4_server_allocator_discipline :: proc(t: ^testing.T) {
 			pool_close(pool)
 		}
 
-		time.sleep(30 * time.Millisecond)
+		testing.expect(t, h3_test_wait_read(&s.steps, s.listener.socket), "the server read what the client sent")
 		f.port = saved
 		sync.atomic_store(&s.stop, true)
 		thread.join(s.worker)
@@ -720,8 +708,6 @@ w4_live_worker :: proc(r: ^W4_Live_Run) {
 	}
 }
 
-// A standalone Live listened, stepped and closed under three different
-// context.allocators: each allocation must return to the allocator it came from.
 @(test)
 w4_live_standalone_allocators :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -745,6 +731,7 @@ w4_live_standalone_allocators :: proc(t: ^testing.T) {
 	defer free(server)
 	s := new(Live)
 	defer free(s)
+	defer live_slots_free(s)
 	s.config = {
 		endpoint           = {net.IP4_Loopback, 0},
 		get_certificate        = h3_test_get_certificate,
@@ -784,7 +771,6 @@ w4_live_standalone_allocators :: proc(t: ^testing.T) {
 	first := result.error
 	e2e_exchange(f, pool, {method = "POST", target = "/b", qpack = qpack, headers = fields[:], body = data[:], trailers = {{"x-t", "v", false}}}, E2E_EXCHANGE_WAIT, result)
 	second := result.error
-	// A request left pending in its body when the connection is closed.
 	f.port = saved
 	sync.atomic_store(&run.stop, true)
 	thread.join(worker)
@@ -844,9 +830,6 @@ w4_path_worker :: proc(r: ^W4_Path_Run) {
 	for !sync.atomic_load(&r.stop) {
 		_ = live_step(r.live)
 
-		// "Borrowed return. The caller copies before the next live_step."
-		// So after the step that follows the one that took it, the handler's
-		// buffer is its own again.
 		if r.handed {
 			r.steps += 1
 

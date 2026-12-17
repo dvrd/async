@@ -1,13 +1,14 @@
 package tests
 
+import "base:sanitizer"
 import "core:mem"
+import "shared:async/budget"
 import "core:testing"
 import "core:time"
 import http3 "shared:async/http/v3"
 import "shared:async/quic"
 import sim "../../support/quic_sim"
 
-@(private)
 four_stream_limits :: proc() -> quic.Recovery_Limits {
 	limits := wide_limits()
 	limits.max_streams = 4
@@ -15,8 +16,6 @@ four_stream_limits :: proc() -> quic.Recovery_Limits {
 	return limits
 }
 
-// One round of traffic. When nothing moves, the earliest timer fires.
-@(private)
 pair_round :: proc(t: ^testing.T, p: ^Pair) {
 	cn, ce := post(p, p.client, {})
 	sn, se := post(p, p.server, {})
@@ -27,20 +26,18 @@ pair_round :: proc(t: ^testing.T, p: ^Pair) {
 	}
 	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
 	for c in ([2]^quic.Connection{p.client, p.server}) {
-		timer := quic.connection_timer(c, i64(p.link.now))
+		timer := quic.connection_timer(c, us(p.link.now))
 		if !timer.armed {
 			continue
 		}
-		p.link.now = max(p.link.now, sim.Tick(timer.at))
-		if n, e := quic.connection_on_timeout(c, i64(p.link.now), packet[:]); e == .None && n > 0 {
+		p.link.now = max(p.link.now, tick_of(timer.at))
+		if n, e := quic.connection_on_timeout(c, us(p.link.now), packet[:]); e == .None && n > 0 {
 			src, dst := endpoint(c, p)
 			_ = sim.send(&p.link, src, dst, packet[:n], {})
 		}
 	}
 }
 
-// A request and response on a client bidirectional stream, read to the end.
-@(private)
 exchange :: proc(t: ^testing.T, p: ^Pair, id: u64) -> bool {
 	got: [8]u8
 	n, e := quic.write(p.client, id, []u8{'q'}, true)
@@ -69,13 +66,11 @@ conn_stream_limit_is_for_life_unless_the_caller_asks_to_raise_it :: proc(t: ^tes
 		}
 	}
 	settle(t, p)
-	// Every record is free again, yet no MAX_STREAMS is sent and none is due.
 	testing.expect_value(t, quic.remaining_stream_records(p.server), quic.CONNECTION_STREAMS)
 	testing.expect(t, p.server.recv_streams == [2]u64{4, 4} && p.server.max_streams_dirty == {})
 	testing.expect_value(t, quic.stream_admission(p.client, 16), quic.Connection_Error.Flow_Control)
 	_, e := quic.write(p.client, 16, []u8{'q'}, true)
 	testing.expect_value(t, e, quic.Connection_Error.Flow_Control)
-	// A peer that opens a fifth stream anyway exceeds the limit.
 	frame: [16]u8
 	at, ok := quic.encode_stream(frame[:], 0, 16, 0, []u8{'q'}, true)
 	assert(ok)
@@ -87,7 +82,6 @@ conn_max_streams_is_emitted_lost_and_retransmitted :: proc(t: ^testing.T) {
 	p := open_pair(t, four_stream_limits(), false, {}, true)
 	defer close_pair(p)
 	settle(t, p)
-	// Use up the four streams; finish only the first.
 	for id in ([]u64{0, 4, 8, 12}) {
 		_, e := quic.write(p.client, id, nil, false)
 		testing.expect_value(t, e, quic.Connection_Error.None)
@@ -101,8 +95,6 @@ conn_max_streams_is_emitted_lost_and_retransmitted :: proc(t: ^testing.T) {
 	testing.expect(t, rn == 1 && fin && re == .None)
 	n, e = quic.write(p.server, 0, []u8{'r'}, true)
 	testing.expect(t, n == 1 && e == .None)
-	// The client's acknowledgment of the response releases the server's record
-	// and makes MAX_STREAMS due. Lose the packet that carries it.
 	lost := false
 	for _ in 0 ..< 200 {
 		if p.server.max_streams_dirty[0] && !lost {
@@ -111,7 +103,6 @@ conn_max_streams_is_emitted_lost_and_retransmitted :: proc(t: ^testing.T) {
 			testing.expect(t, sent > 0 && se == .None)
 			testing.expect(t, !p.server.max_streams_dirty[0])
 			lost = true
-			// The client has not heard of it.
 			testing.expect_value(t, quic.stream_admission(p.client, 16), quic.Connection_Error.Flow_Control)
 			continue
 		}
@@ -123,7 +114,6 @@ conn_max_streams_is_emitted_lost_and_retransmitted :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, lost, "MAX_STREAMS never became due")
 	testing.expect_value(t, quic.stream_admission(p.client, 16), quic.Connection_Error.None)
-	// Only the bidirectional limit moved, and only by the one closed stream.
 	testing.expect(t, p.server.recv_streams == [2]u64{5, 4})
 	testing.expect_value(t, quic.stream_admission(p.client, 20), quic.Connection_Error.Stream_Order)
 	if !exchange(t, p, 16) {
@@ -145,7 +135,6 @@ conn_raised_stream_limits_carry_many_streams_of_both_kinds :: proc(t: ^testing.T
 		if !exchange(t, p, id) {
 			return
 		}
-		// One-way streams from each side have their own limit.
 		n, e := quic.write(p.client, id + 2, []u8{'u'}, true)
 		testing.expect(t, n == 1 && e == .None, "client uni")
 		n, e = quic.write(p.server, id + 3, []u8{'v'}, true)
@@ -161,9 +150,6 @@ conn_raised_stream_limits_carry_many_streams_of_both_kinds :: proc(t: ^testing.T
 			return
 		}
 	}
-	// The peer never had more than four of a kind open, and may not now: the
-	// last stream within the limit is taken, and one past it closes the
-	// connection with STREAM_LIMIT_ERROR (RFC 9000 section 4.6).
 	frame: [16]u8
 	next := u64(3 * quic.CONNECTION_STREAMS)
 	at, ok := quic.encode_stream(frame[:], 0, (next + 3) * 4, 0, []u8{'q'}, true)
@@ -177,7 +163,6 @@ conn_raised_stream_limits_carry_many_streams_of_both_kinds :: proc(t: ^testing.T
 	testing.expect_value(t, p.server.fail_code, u64(0x4))
 }
 
-@(private)
 many_stream_limits :: proc() -> quic.Recovery_Limits {
 	limits := wide_limits()
 	limits.max_streams = 1000
@@ -185,9 +170,9 @@ many_stream_limits :: proc() -> quic.Recovery_Limits {
 	return limits
 }
 
-@(private)
 has_record :: proc(c: ^quic.Connection, id: u64) -> bool {
-	for b in c.bufs {
+	for record in 0 ..< quic.buf_slots(c) {
+		b := quic.buf_at(c, record)^
 		if b.used && b.id == id {
 			return true
 		}
@@ -195,19 +180,13 @@ has_record :: proc(c: ^quic.Connection, id: u64) -> bool {
 	return false
 }
 
-// A real protected packet from the client that the client's model never sent.
-@(private)
 inject_from_client :: proc(t: ^testing.T, p: ^Pair, content: []u8) -> quic.Connection_Error {
 	packet := raw_application_packet(t, p, content)
 	defer delete(packet)
 	p.client.model.spaces[2].next_send += 1
-	return quic.ingest(p.server, i64(p.link.now), p.server.model.path, packet)
+	return quic.ingest(p.server, us(p.link.now), p.server.model.path, packet)
 }
 
-// Stream scheduling is round-robin (RFC 9000 section 2.3 leaves it to the
-// sender): with two streams that each fill several packets, the second
-// stream's data goes out before the first has sent all of its own, so a long
-// response in a low slot does not starve the streams after it.
 @(test)
 conn_streams_share_packets_round_robin :: proc(t: ^testing.T) {
 	p := open_pair(t, wide_limits(), false, bulk_windows())
@@ -220,9 +199,9 @@ conn_streams_share_packets_round_robin :: proc(t: ^testing.T) {
 	}
 	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
 	for _ in 0 ..< 3 {
-		n, e := quic.pump(p.client, i64(p.link.now), packet[:])
+		n, e := quic.pump(p.client, us(p.link.now), packet[:])
 		testing.expect(t, n > 0 && e == .None)
-		testing.expect_value(t, quic.ingest(p.server, i64(p.link.now), p.server.model.path, packet[:n]), quic.Connection_Error.None)
+		testing.expect_value(t, quic.ingest(p.server, us(p.link.now), p.server.model.path, packet[:n]), quic.Connection_Error.None)
 	}
 	testing.expect(t, quic.recv_pending(p.server, 0))
 	testing.expect(t, quic.recv_pending(p.server, 4))
@@ -236,7 +215,6 @@ conn_closed_streams_release_their_records_for_new_streams :: proc(t: ^testing.T)
 	free := quic.remaining_stream_records(p.client)
 	testing.expect_value(t, free, quic.CONNECTION_STREAMS)
 	got: [16]u8
-	// Four times the record table, as request/response pairs and one-way streams.
 	for i in 0 ..< 4 * quic.CONNECTION_STREAMS {
 		id := u64(i) * 4
 		testing.expect_value(t, quic.stream_admission(p.client, id), quic.Connection_Error.None)
@@ -267,7 +245,6 @@ conn_closed_streams_release_their_records_for_new_streams :: proc(t: ^testing.T)
 		testing.expect(t, !readable)
 	}
 
-	// The table still bounds streams that are open at once.
 	next := u64(4 * quic.CONNECTION_STREAMS) * 4
 	for i in 0 ..< quic.CONNECTION_STREAMS {
 		_, e := quic.write(p.client, next + u64(i) * 4, []u8{'x'}, false)
@@ -278,7 +255,6 @@ conn_closed_streams_release_their_records_for_new_streams :: proc(t: ^testing.T)
 	testing.expect_value(t, quic.stream_admission(p.client, full), quic.Connection_Error.Capacity)
 	_, e := quic.write(p.client, full, []u8{'x'}, false)
 	testing.expect_value(t, e, quic.Connection_Error.Capacity)
-	// Capacity did not open the stream: it is still the next one.
 	testing.expect_value(t, quic.reset_stream_with_error(p.client, next, 7), quic.Connection_Error.None)
 	settle(t, p)
 	testing.expect(t, quic.receive_reset(p.server, next))
@@ -293,11 +269,6 @@ conn_closed_streams_release_their_records_for_new_streams :: proc(t: ^testing.T)
 	testing.expect_value(t, e, quic.Connection_Error.None)
 }
 
-// A RESET_STREAM that arrives once every byte up to the FIN is buffered
-// ("Data Recvd", RFC 9000 section 3.2, where the receiver may deliver the
-// data) leaves the data readable to its end: an HTTP/3 client MUST NOT
-// discard a complete response because the request was reset afterwards (RFC
-// 9114 section 4.1). A reset before the data is complete still wins.
 @(test)
 conn_reset_after_all_data_received_leaves_the_data_readable :: proc(t: ^testing.T) {
 	p := open_pair(t, many_stream_limits(), false)
@@ -316,8 +287,6 @@ conn_reset_after_all_data_received_leaves_the_data_readable :: proc(t: ^testing.
 	testing.expect(t, rn == 3 && fin && re == .None)
 	testing.expect_value(t, string(got[:rn]), "abc")
 
-	// Without its FIN the stream's data is not complete: the reset is
-	// delivered and the buffered bytes are dropped.
 	n, e = quic.write(p.client, 4, []u8{'d', 'e'}, false)
 	testing.expect(t, n == 2 && e == .None)
 	settle(t, p)
@@ -351,9 +320,6 @@ conn_stale_frames_for_a_released_stream_are_ignored :: proc(t: ^testing.T) {
 	limit := p.server.model.recv_max_data
 	received := p.server.model.recv_data
 
-	// A retransmitted STREAM frame, then RESET_STREAM, MAX_STREAM_DATA and
-	// STOP_SENDING, all for the stream that is gone. Even data that would have
-	// contradicted the stream is not looked at.
 	frame: [64]u8
 	at, ok := quic.encode_stream(frame[:], 0, 0, 0, []u8{'a', 'b'}, true)
 	assert(ok)
@@ -385,7 +351,6 @@ conn_stale_frames_for_a_released_stream_are_ignored :: proc(t: ^testing.T) {
 	testing.expect(t, !readable)
 	testing.expect(t, !quic.receive_reset(p.server, 0))
 
-	// Calls about the closed stream have defined answers and reopen nothing.
 	rn, fin, re = quic.read(p.server, 0, got[:])
 	testing.expect(t, rn == 0 && !fin && re == .None)
 	_, e = quic.write(p.server, 0, []u8{'x'}, false)
@@ -398,7 +363,6 @@ conn_stale_frames_for_a_released_stream_are_ignored :: proc(t: ^testing.T) {
 		testing.expect_value(t, quic.stop_sending_with_error(c, 0, 1), quic.Connection_Error.None)
 		testing.expect(t, !has_record(c, 0))
 	}
-	// The connection carries on with the next stream.
 	n, e = quic.write(p.client, 4, []u8{'n'}, true)
 	testing.expect(t, n == 1 && e == .None)
 	settle(t, p)
@@ -412,13 +376,11 @@ conn_local_streams_open_in_order_and_peer_streams_open_the_lower_ones :: proc(t:
 	defer close_pair(p)
 	settle(t, p)
 	free := quic.remaining_stream_records(p.client)
-	// Skipping an ID is refused by name and opens nothing.
 	testing.expect_value(t, quic.stream_admission(p.client, 4), quic.Connection_Error.Stream_Order)
 	_, e := quic.write(p.client, 4, []u8{'x'}, false)
 	testing.expect_value(t, e, quic.Connection_Error.Stream_Order)
 	testing.expect_value(t, quic.reset_stream_with_error(p.client, 6, 1), quic.Connection_Error.Stream_Order)
 	testing.expect_value(t, quic.remaining_stream_records(p.client), free)
-	// Each kind of stream counts on its own.
 	for id in ([]u64{0, 2, 4, 6}) {
 		_, e = quic.write(p.client, id, []u8{'x'}, false)
 		testing.expect_value(t, e, quic.Connection_Error.None)
@@ -428,8 +390,6 @@ conn_local_streams_open_in_order_and_peer_streams_open_the_lower_ones :: proc(t:
 	_, e = quic.write(p.server, 11, []u8{'x'}, false)
 	testing.expect_value(t, e, quic.Connection_Error.Stream_Order)
 
-	// The peer's packets can arrive in any order: stream 16 opens 8 and 12 too,
-	// so the late frame for 12 is new data, not a stale frame for a closed stream.
 	settle(t, p)
 	before := quic.remaining_stream_records(p.server)
 	frame: [64]u8
@@ -456,14 +416,12 @@ conn_released_reset_stream_returns_its_unread_connection_credit :: proc(t: ^test
 	testing.expect(t, n == 200 && e == .None)
 	settle(t, p)
 	limit := p.server.model.recv_max_data
-	// The client abandons the stream; the server never reads the 200 bytes.
 	testing.expect_value(t, quic.reset_stream_with_error(p.client, 0, 3), quic.Connection_Error.None)
 	testing.expect_value(t, quic.stop_sending_with_error(p.client, 0, 3), quic.Connection_Error.None)
 	settle(t, p)
 	testing.expect(t, quic.receive_reset(p.server, 0))
 	testing.expect_value(t, quic.stop_sending_with_error(p.server, 0, 3), quic.Connection_Error.None)
 	testing.expect_value(t, quic.reset_stream_with_error(p.server, 0, 3), quic.Connection_Error.None)
-	// The MAX_DATA that returns the credit is lost once and sent again.
 	lost := false
 	for _ in 0 ..< 200 {
 		if !has_record(p.server, 0) && p.server.max_data_dirty && !lost {
@@ -480,10 +438,10 @@ conn_released_reset_stream_returns_its_unread_connection_credit :: proc(t: ^test
 				break
 			}
 			for c in ([2]^quic.Connection{p.client, p.server}) {
-				if timer := quic.connection_timer(c, i64(p.link.now)); timer.armed {
+				if timer := quic.connection_timer(c, us(p.link.now)); timer.armed {
 					p.link.now = max(p.link.now, sim_tick(timer.at))
 					packet: [quic.CONNECTION_MAX_DATAGRAM]u8
-					if tn, te := quic.connection_on_timeout(c, i64(p.link.now), packet[:]); te == .None && tn > 0 {
+					if tn, te := quic.connection_on_timeout(c, us(p.link.now), packet[:]); te == .None && tn > 0 {
 						src, dst := endpoint(c, p)
 						_ = sim_send(p, src, dst, packet[:tn])
 					}
@@ -496,10 +454,8 @@ conn_released_reset_stream_returns_its_unread_connection_credit :: proc(t: ^test
 	testing.expect_value(t, p.client.model.max_data, limit + 200)
 }
 
-@(private)
-sim_tick :: proc(at: i64) -> sim.Tick {return sim.Tick(at)}
+sim_tick :: proc(at: i64) -> sim.Tick {return tick_of(at)}
 
-@(private)
 sim_send :: proc(p: ^Pair, src, dst: sim.Address, packet: []u8) -> sim.Error {
 	return sim.send(&p.link, src, dst, packet, {})
 }
@@ -513,13 +469,11 @@ conn_stream_waiting_for_credit_stays_open_and_keeps_later_streams_in_order :: pr
 	settle(t, p)
 	_, e := quic.write(p.client, 2, []u8{'a', 'b'}, false)
 	testing.expect_value(t, e, quic.Connection_Error.Flow_Control)
-	// The blocked stream counts as opened, so the next one is not out of order.
 	n: int
 	n, e = quic.write(p.client, 6, []u8{'c'}, false)
 	testing.expect(t, n == 1 && e == .None)
 	n, e = quic.write(p.client, 2, []u8{'a'}, false)
 	testing.expect(t, n == 1 && e == .None)
-	// A stream the peer's stream limit refuses is not opened.
 	limits.max_streams = 1
 	q := open_pair(t, limits, false)
 	defer close_pair(q)
@@ -536,17 +490,14 @@ conn_stream_waiting_for_credit_stays_open_and_keeps_later_streams_in_order :: pr
 BULK_WINDOW :: 64 * 1024
 BULK_BYTES :: 200_000
 
-@(private)
 bulk_windows :: proc() -> quic.Stream_Windows {
 	return {send = BULK_WINDOW, recv = BULK_WINDOW, allocator = context.allocator}
 }
 
-@(private)
 bulk_byte :: proc(seed, i: int) -> u8 {
 	return u8((i * 131 + i >> 9 + seed) % 251)
 }
 
-@(private)
 bulk_random :: proc(state: ^u64) -> u64 {
 	state^ ~= state^ << 13
 	state^ ~= state^ >> 7
@@ -554,8 +505,6 @@ bulk_random :: proc(state: ^u64) -> u64 {
 	return state^
 }
 
-// One direction of a bulk transfer on stream 0.
-@(private)
 Bulk_Side :: struct {
 	c:             ^quic.Connection,
 	seed:          int,
@@ -564,7 +513,6 @@ Bulk_Side :: struct {
 	largest_write: int,
 }
 
-@(private)
 bulk_step :: proc(t: ^testing.T, side, other: ^Bulk_Side) {
 	chunk: [4096]u8
 	for side.written < BULK_BYTES {
@@ -614,8 +562,6 @@ conn_wide_windows_carry_bulk_both_ways_through_loss_and_reordering :: proc(t: ^t
 	bulk_transfer(t, p)
 }
 
-// The connections a real TLS driver would hand over: both ends adopted, with
-// heap windows drawn from pools smaller than every stream's full window.
 @(test)
 conn_adopted_wide_windows_carry_bulk_both_ways_through_loss_and_reordering :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -651,19 +597,17 @@ conn_adopted_wide_windows_carry_bulk_both_ways_through_loss_and_reordering :: pr
 			free(adopted)
 			return
 		}
-		// The sim addresses each end by the path its first connection learned.
 		adopted.model.path = old^.model.path
 		quic.connection_destroy(old^)
 		free(old^)
 		old^ = adopted
 	}
 	settle(t, p)
-	testing.expect(t, p.client.streams.heap && p.server.streams.heap)
+	testing.expect(t, p.client.streams.block == quic.POOL_BLOCK && p.server.streams.block == quic.POOL_BLOCK)
 	testing.expect(t, p.client.streams.quota[.Send] < quic.CONNECTION_STREAMS * p.client.streams.slots[.Send])
 	bulk_transfer(t, p)
 }
 
-@(private)
 bulk_transfer :: proc(t: ^testing.T, p: ^Pair) {
 	send, recv := quic.stream_windows(p.client)
 	testing.expect(t, send == BULK_WINDOW && recv == BULK_WINDOW)
@@ -686,7 +630,7 @@ bulk_transfer :: proc(t: ^testing.T, p: ^Pair) {
 		sent := 0
 		for c in ([2]^quic.Connection{p.client, p.server}) {
 			for _ in 0 ..< 12 {
-				n, e := quic.pump(c, i64(p.link.now), packet[:])
+				n, e := quic.pump(c, us(p.link.now), packet[:])
 				if !testing.expect(t, e == .None || e == .Congestion, c.reason) {
 					return
 				}
@@ -709,16 +653,14 @@ bulk_transfer :: proc(t: ^testing.T, p: ^Pair) {
 					duplicated += 1
 				}
 				src, dst := endpoint(c, p)
-				// A full link is one more loss.
 				_ = sim.send(&p.link, src, dst, packet[:n], plan)
 			}
 		}
 		until := i64(p.link.now) + 1
 		if sent == 0 && p.link.stats.packets == 0 {
-			// Nothing moves until a timer does.
 			for c in ([2]^quic.Connection{p.client, p.server}) {
-				if timer := quic.connection_timer(c, i64(p.link.now)); timer.armed && timer.at > until {
-					until = timer.at
+				if timer := quic.connection_timer(c, us(p.link.now)); timer.armed && i64(tick_of(timer.at)) > until {
+					until = i64(tick_of(timer.at))
 				}
 			}
 		}
@@ -735,11 +677,11 @@ bulk_transfer :: proc(t: ^testing.T, p: ^Pair) {
 			return
 		}
 		for c in ([2]^quic.Connection{p.client, p.server}) {
-			timer := quic.connection_timer(c, i64(p.link.now))
-			if !timer.armed || timer.at > i64(p.link.now) {
+			timer := quic.connection_timer(c, us(p.link.now))
+			if !timer.armed || timer.at > us(p.link.now) {
 				continue
 			}
-			n, e := quic.connection_on_timeout(c, i64(p.link.now), packet[:])
+			n, e := quic.connection_on_timeout(c, us(p.link.now), packet[:])
 			if !testing.expect(t, e == .None || e == .Congestion, c.reason) {
 				return
 			}
@@ -753,12 +695,10 @@ bulk_transfer :: proc(t: ^testing.T, p: ^Pair) {
 	testing.expect_value(t, client.got, BULK_BYTES)
 	testing.expect_value(t, server.got, BULK_BYTES)
 	testing.expect(t, dropped > 20 && delayed > 60 && duplicated > 10)
-	// One write took far more than the old 256-byte window.
 	testing.expect(t, client.largest_write > quic.CONNECTION_STREAM_BYTES && server.largest_write > quic.CONNECTION_STREAM_BYTES)
-	// Let the last acknowledgments land; every block then returns to the pool.
 	for _ in 0 ..< 64 {
 		for c in ([2]^quic.Connection{p.client, p.server}) {
-			if n, e := quic.pump(c, i64(p.link.now), packet[:]); e == .None && n > 0 {
+			if n, e := quic.pump(c, us(p.link.now), packet[:]); e == .None && n > 0 {
 				src, dst := endpoint(c, p)
 				_ = sim.send(&p.link, src, dst, packet[:n], {})
 			}
@@ -772,7 +712,6 @@ bulk_transfer :: proc(t: ^testing.T, p: ^Pair) {
 	}
 }
 
-@(private)
 adopt_from :: proc(p: ^Pair, windows: quic.Stream_Windows, recv_max_stream_data: u64) -> quic.Adopt_Config {
 	limits := wide_limits()
 	limits.recv_max_stream_data = recv_max_stream_data
@@ -787,7 +726,7 @@ adopt_from :: proc(p: ^Pair, windows: quic.Stream_Windows, recv_max_stream_data:
 }
 
 @(test)
-conn_adoption_sizes_windows_from_config_and_default_allocates_nothing :: proc(t: ^testing.T) {
+conn_adoption_sizes_windows_from_config_and_allocates_on_demand :: proc(t: ^testing.T) {
 	p := open_pair(t, wide_limits(), false)
 	defer close_pair(p)
 	settle(t, p)
@@ -798,8 +737,6 @@ conn_adoption_sizes_windows_from_config_and_default_allocates_nothing :: proc(t:
 		recv = BULK_WINDOW,
 	}
 
-	// A window above the embedded one needs an allocator, and the advertised
-	// stream credit must fit the receive window. Neither failure moves the keys.
 	testing.expect_value(
 		t,
 		quic.adopt_established(candidate, &p.client.hs, adopt_from(p, wide, BULK_WINDOW)),
@@ -818,15 +755,13 @@ conn_adoption_sizes_windows_from_config_and_default_allocates_nothing :: proc(t:
 	)
 	testing.expect(t, p.client.hs.have_one_rtt && !candidate.initialized)
 
-	// A shared pool smaller than every stream's full window: one stream can
-	// fill its window, the next is refused until bytes are acknowledged.
 	wide.send_pool = BULK_WINDOW
 	testing.expect_value(
 		t,
 		quic.adopt_established(candidate, &p.client.hs, adopt_from(p, wide, BULK_WINDOW)),
 		quic.Connection_Error.None,
 	)
-	testing.expect(t, !p.client.hs.have_one_rtt && candidate.streams.heap)
+	testing.expect(t, !p.client.hs.have_one_rtt && candidate.streams.block == quic.POOL_BLOCK)
 	send, recv := quic.stream_windows(candidate)
 	testing.expect(t, send == BULK_WINDOW && recv == BULK_WINDOW)
 	previous := context.allocator
@@ -845,43 +780,43 @@ conn_adoption_sizes_windows_from_config_and_default_allocates_nothing :: proc(t:
 	testing.expect(t, n == 0 && e == .Capacity)
 	n, e = quic.write(candidate, 4, data[:quic.POOL_BLOCK], false)
 	testing.expect(t, n == quic.POOL_BLOCK && e == .None)
-	// The first packet carries a datagram's worth, not 256 bytes.
 	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
-	pn, pe := quic.pump(candidate, i64(p.link.now), packet[:])
+	pn, pe := quic.pump(candidate, us(p.link.now), packet[:])
 	testing.expect(t, pe == .None && pn > 1000 && pn <= 1200)
 	context.allocator = previous
 	quic.connection_destroy(candidate)
 
-	// The default takes nothing from any allocator and keeps the old bound.
 	q := open_pair(t, wide_limits(), false)
 	defer close_pair(q)
 	settle(t, q)
-	context.allocator = mem.panic_allocator()
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker, previous)
+	defer mem.tracking_allocator_destroy(&tracker)
+	context.allocator = mem.tracking_allocator(&tracker)
 	testing.expect_value(t, quic.adopt_established(candidate, &q.client.hs, adopt_from(q, {}, 256)), quic.Connection_Error.None)
+	context.allocator = previous
+	testing.expect_value(t, tracker.total_allocation_count, i64(0))
 	send, recv = quic.stream_windows(candidate)
-	testing.expect(t, send == quic.CONNECTION_STREAM_BYTES && recv == quic.CONNECTION_STREAM_BYTES && !candidate.streams.heap)
+	testing.expect(t, send == quic.CONNECTION_STREAM_BYTES && recv == quic.CONNECTION_STREAM_BYTES && candidate.streams.block == quic.SMALL_BLOCK)
 	n, e = quic.write(candidate, 0, data[:quic.CONNECTION_STREAM_BYTES + 1], false)
 	testing.expect(t, n == 0 && e == .Capacity)
 	n, e = quic.write(candidate, 0, data[:quic.CONNECTION_STREAM_BYTES], false)
 	testing.expect(t, n == quic.CONNECTION_STREAM_BYTES && e == .None)
+	testing.expect(t, tracker.total_allocation_count > 0)
+	testing.expect(t, tracker.current_memory_allocated > 0)
 	quic.connection_destroy(candidate)
-	context.allocator = previous
+	testing.expect_value(t, tracker.current_memory_allocated, i64(0))
 }
 
 POOL_STREAMS :: 16
 POOL_LEAD :: 100
 
-// A peer that keeps within the flow-control windows HTTP/3 advertises cannot
-// exhaust the receive pool: 16 streams, each read POOL_LEAD bytes in so that
-// its window starts inside a block, then filled to the window and left unread.
-// Together they take most of the connection window and one partial block more
-// per stream than the window's bytes. A pool without room for them drops each
-// packet that does not fit, unacknowledged, and the transfer never finishes.
 @(test)
 conn_http3_windows_hold_every_stream_full_at_unaligned_offsets :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
 	live := new(http3.Live)
 	defer free(live)
+	defer http3.live_slots_free(live)
 	adopt := http3.live_adopt_config(live)
 	client := new(http3.Client)
 	defer free(client)
@@ -912,7 +847,6 @@ conn_http3_windows_hold_every_stream_full_at_unaligned_offsets :: proc(t: ^testi
 	}
 	settle(t, p)
 
-	// Each stream may now hold [POOL_LEAD, POOL_LEAD + window) unread.
 	written: [POOL_STREAMS]int
 	total := POOL_STREAMS * int(window)
 	sent := 0
@@ -939,7 +873,7 @@ conn_http3_windows_hold_every_stream_full_at_unaligned_offsets :: proc(t: ^testi
 		moved := 0
 		for c in ([2]^quic.Connection{p.client, p.server}) {
 			for _ in 0 ..< 12 {
-				n, e := quic.pump(c, i64(p.link.now), packet[:])
+				n, e := quic.pump(c, us(p.link.now), packet[:])
 				if !testing.expectf(t, e == .None || e == .Congestion, "round %d pump on %s: %v, server %q, client %q", rounds, "client" if c == p.client else "server", e, p.server.reason, p.client.reason) {
 					return
 				}
@@ -957,8 +891,8 @@ conn_http3_windows_hold_every_stream_full_at_unaligned_offsets :: proc(t: ^testi
 				break
 			}
 			for c in ([2]^quic.Connection{p.client, p.server}) {
-				if timer := quic.connection_timer(c, i64(p.link.now)); timer.armed && timer.at > until {
-					until = timer.at
+				if timer := quic.connection_timer(c, us(p.link.now)); timer.armed && i64(tick_of(timer.at)) > until {
+					until = i64(tick_of(timer.at))
 				}
 			}
 		}
@@ -967,11 +901,11 @@ conn_http3_windows_hold_every_stream_full_at_unaligned_offsets :: proc(t: ^testi
 			return
 		}
 		for c in ([2]^quic.Connection{p.client, p.server}) {
-			timer := quic.connection_timer(c, i64(p.link.now))
-			if !timer.armed || timer.at > i64(p.link.now) {
+			timer := quic.connection_timer(c, us(p.link.now))
+			if !timer.armed || timer.at > us(p.link.now) {
 				continue
 			}
-			n, e := quic.connection_on_timeout(c, i64(p.link.now), packet[:])
+			n, e := quic.connection_on_timeout(c, us(p.link.now), packet[:])
 			if !testing.expectf(t, e == .None || e == .Congestion, "round %d timeout on %s: %v, server %q, client %q", rounds, "client" if c == p.client else "server", e, p.server.reason, p.client.reason) {
 				return
 			}
@@ -983,7 +917,6 @@ conn_http3_windows_hold_every_stream_full_at_unaligned_offsets :: proc(t: ^testi
 	}
 	testing.expect_value(t, sent, total)
 	testing.expect_value(t, p.server.reason, "")
-	// Every window is full and unread at once, one block past its bytes.
 	testing.expect_value(t, p.server.streams.held[.Recv], POOL_STREAMS * (int(window) / quic.POOL_BLOCK + 1))
 	for i in 0 ..< POOL_STREAMS {
 		got := 0
@@ -1004,10 +937,6 @@ conn_http3_windows_hold_every_stream_full_at_unaligned_offsets :: proc(t: ^testi
 	}
 }
 
-// Stream credit says nothing of the data waiting to be sent: the packet that
-// carries it leaves the sender's application-limited state as it was. A
-// receiver that only returns credit is otherwise marked application-limited,
-// and the ACKs of its own data stop growing its window.
 @(test)
 conn_stream_credit_leaves_application_limited_alone :: proc(t: ^testing.T) {
 	p := open_pair(t, wide_limits(), false)
@@ -1026,15 +955,12 @@ conn_stream_credit_leaves_application_limited_alone :: proc(t: ^testing.T) {
 	testing.expect(t, rn == 3 && re == .None)
 	p.client.model.app_limited = false
 	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
-	sent, pe := quic.pump(p.client, i64(p.link.now), buf[:])
+	sent, pe := quic.pump(p.client, us(p.link.now), buf[:])
 	testing.expect(t, sent > 0 && pe == .None)
 	testing.expect(t, p.client.model.live_packets > 0, "the credit went out")
 	testing.expect(t, !p.client.model.app_limited)
 }
 
-// Exchanges packets and fires due timers until neither side has anything to
-// send, so lost frames are sent again.
-@(private)
 run_out :: proc(t: ^testing.T, p: ^Pair) {
 	for _ in 0 ..< 200 {
 		cn, _ := post(p, p.client, {})
@@ -1045,10 +971,10 @@ run_out :: proc(t: ^testing.T, p: ^Pair) {
 		}
 		fired := false
 		for c in ([2]^quic.Connection{p.client, p.server}) {
-			if timer := quic.connection_timer(c, i64(p.link.now)); timer.armed && !timer.idle {
+			if timer := quic.connection_timer(c, us(p.link.now)); timer.armed && !timer.idle {
 				p.link.now = max(p.link.now, sim_tick(timer.at))
 				packet: [quic.CONNECTION_MAX_DATAGRAM]u8
-				if tn, te := quic.connection_on_timeout(c, i64(p.link.now), packet[:]); te == .None && tn > 0 {
+				if tn, te := quic.connection_on_timeout(c, us(p.link.now), packet[:]); te == .None && tn > 0 {
 					src, dst := endpoint(c, p)
 					_ = sim_send(p, src, dst, packet[:tn])
 					fired = true
@@ -1061,10 +987,6 @@ run_out :: proc(t: ^testing.T, p: ^Pair) {
 	}
 }
 
-// STOP_SENDING abandons the receive side but does not close it: the record,
-// the unread bytes' connection credit and the stream's slot in MAX_STREAMS
-// stay until the peer's RESET_STREAM fixes the final size (RFC 9000 sections
-// 3.5 and 4.5). Only then are the credit and the slot handed back.
 @(test)
 conn_stop_sending_frees_the_stream_only_when_the_reset_arrives :: proc(t: ^testing.T) {
 	p := open_pair(t, many_stream_limits(), false, {}, true)
@@ -1083,7 +1005,6 @@ conn_stop_sending_frees_the_stream_only_when_the_reset_arrives :: proc(t: ^testi
 	sent, se := post(p, p.server, {})
 	testing.expect(t, sent > 0 && se == .None)
 	testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
-	// The client's RESET_STREAM is lost.
 	sent, se = post(p, p.client, {drop = true})
 	testing.expect(t, sent > 0 && se == .None)
 	testing.expect(t, has_record(p.server, 0))
@@ -1098,9 +1019,9 @@ conn_stop_sending_frees_the_stream_only_when_the_reset_arrives :: proc(t: ^testi
 	testing.expect_value(t, p.client.model.max_data, limit + 200)
 }
 
-@(private)
 send_limit_of :: proc(c: ^quic.Connection, id: u64) -> u64 {
-	for b in c.bufs {
+	for record in 0 ..< quic.buf_slots(c) {
+		b := quic.buf_at(c, record)^
 		if b.used && b.id == id {
 			return b.send_limit
 		}
@@ -1108,11 +1029,6 @@ send_limit_of :: proc(c: ^quic.Connection, id: u64) -> u64 {
 	return 0
 }
 
-// RFC 9000 section 13.3: "An endpoint SHOULD stop sending MAX_STREAM_DATA
-// frames when the receiving part of the stream enters a 'Size Known' or
-// 'Reset Recvd' state." Once the FIN has arrived, neither a read nor the
-// loss of an earlier MAX_STREAM_DATA sends one; the connection credit the
-// read returns still goes out in MAX_DATA.
 @(test)
 conn_no_max_stream_data_after_the_final_size_is_known :: proc(t: ^testing.T) {
 	p := open_pair(t, many_stream_limits(), false)
@@ -1127,7 +1043,6 @@ conn_no_max_stream_data_after_the_final_size_is_known :: proc(t: ^testing.T) {
 	got: [50]u8
 	rn, _, re := quic.read(p.server, 0, got[:])
 	testing.expect(t, rn == 50 && re == .None)
-	// The MAX_STREAM_DATA for those 50 bytes is lost.
 	sent, se := post(p, p.server, {drop = true})
 	testing.expect(t, sent > 0 && se == .None)
 	n, e = quic.write(p.client, 0, []u8{'z'}, true)
@@ -1143,4 +1058,185 @@ conn_no_max_stream_data_after_the_final_size_is_known :: proc(t: ^testing.T) {
 	fin: bool
 	rn, fin, re = quic.read(p.server, 0, got[:])
 	testing.expect(t, rn == 1 && fin && re == .None)
+}
+
+Test_Stream_Store :: struct {
+	pool:        budget.Block_Pool,
+	rings:       budget.Block_Pool,
+	flights:     budget.Block_Pool,
+	region:      []u8,
+	ring_region: []u8,
+	flight_region: []u8,
+}
+
+TEST_STREAM_RINGS :: 8
+TEST_STREAM_FLIGHTS :: 4
+
+test_stream_store :: proc(count: int) -> ^Test_Stream_Store {
+	store := new(Test_Stream_Store)
+	region, failed := mem.alloc_bytes(count * quic.STREAM_STORE_STRIDE, budget.BLOCK_ALIGNMENT)
+	assert(failed == nil)
+	store.region = region
+	initialized := budget.block_pool_init_fixed(&store.pool, region, quic.STREAM_STORE_STRIDE, count, nil)
+	assert(initialized == .None)
+	ring_bytes := quic.stream_ring_bytes(BULK_WINDOW, BULK_WINDOW)
+	rings, rings_failed := mem.alloc_bytes(TEST_STREAM_RINGS * ring_bytes, budget.BLOCK_ALIGNMENT)
+	assert(rings_failed == nil)
+	store.ring_region = rings
+	ring_pool := budget.block_pool_init_fixed(&store.rings, rings, ring_bytes, TEST_STREAM_RINGS, nil)
+	assert(ring_pool == .None)
+	flight_bytes := (size_of(quic.Connection_Flight) + budget.BLOCK_ALIGNMENT - 1) &~ (budget.BLOCK_ALIGNMENT - 1)
+	flights, flights_failed := mem.alloc_bytes(TEST_STREAM_FLIGHTS * flight_bytes, budget.BLOCK_ALIGNMENT)
+	assert(flights_failed == nil)
+	store.flight_region = flights
+	flight_pool := budget.block_pool_init_fixed(&store.flights, flights, flight_bytes, TEST_STREAM_FLIGHTS, nil)
+	assert(flight_pool == .None)
+	return store
+}
+
+test_stream_store_free :: proc(store: ^Test_Stream_Store) {
+	budget.block_pool_destroy(&store.pool)
+	budget.block_pool_destroy(&store.rings)
+	budget.block_pool_destroy(&store.flights)
+	sanitizer.address_unpoison(store.region)
+	sanitizer.address_unpoison(store.ring_region)
+	sanitizer.address_unpoison(store.flight_region)
+	_ = mem.free_bytes(store.region)
+	_ = mem.free_bytes(store.ring_region)
+	_ = mem.free_bytes(store.flight_region)
+	free(store)
+}
+
+test_store_windows :: proc(store: ^Test_Stream_Store) -> quic.Stream_Windows {
+	windows := bulk_windows()
+	windows.allocator = mem.panic_allocator()
+	windows.store = {
+		pool   = &store.pool,
+		base   = raw_data(store.region),
+		blocks = len(store.region) / quic.STREAM_STORE_STRIDE,
+		rings  = &store.rings,
+		flights = &store.flights,
+	}
+	return windows
+}
+
+@(test)
+conn_stream_store_exhaustion_holds_data_back :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	STORE :: 24
+	store := test_stream_store(STORE)
+	defer test_stream_store_free(store)
+	limits := wide_limits()
+	limits.max_stream_data = BULK_WINDOW
+	limits.recv_max_stream_data = BULK_WINDOW
+	p := open_pair(t, limits, false, test_store_windows(store))
+	settle(t, p)
+	testing.expect_value(t, p.client.streams.floor_n, quic.STREAM_FLOOR_BLOCKS)
+	testing.expect_value(t, p.server.streams.floor_n, quic.STREAM_FLOOR_BLOCKS)
+	testing.expect_value(t, p.client.streams.quota[.Send], STORE / quic.STREAM_STORE_SHARE)
+	bulk_transfer(t, p)
+	testing.expect(t, store.pool.stats.exhausted > 0, "the store never ran out")
+	testing.expect(t, store.pool.peak <= STORE)
+	close_pair(p)
+	testing.expect_value(t, budget.block_pool_out(&store.pool), 0)
+	testing.expect_value(t, budget.block_pool_out(&store.rings), 0)
+}
+
+@(test)
+conn_stalled_connection_leaves_the_store_to_a_live_one :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	STORE :: 64
+	store := test_stream_store(STORE)
+	defer test_stream_store_free(store)
+	limits := wide_limits()
+	limits.max_stream_data = BULK_WINDOW
+	limits.recv_max_stream_data = BULK_WINDOW
+	stalled := open_pair(t, limits, false, test_store_windows(store))
+	settle(t, stalled)
+	live := open_pair(t, limits, false, test_store_windows(store))
+	settle(t, live)
+
+	chunk: [4096]u8
+	written := 0
+	for _ in 0 ..< 400 {
+		for {
+			n := min(quic.stream_send_room(stalled.client, 0), len(chunk))
+			if n == 0 do break
+			wn, e := quic.write(stalled.client, 0, chunk[:n], false)
+			if e != .None do break
+			written += wn
+		}
+		_, _ = post(stalled, stalled.client, {})
+		_, _ = post(stalled, stalled.server, {})
+		testing.expect_value(t, deliver(stalled, i64(stalled.link.now) + 2), quic.Connection_Error.None)
+	}
+
+	share := STORE / quic.STREAM_STORE_SHARE
+	testing.expect(t, written > 0, "the stalled stream sent nothing")
+	testing.expect(t, stalled.server.streams.held[.Recv] <= share, "the stalled reader took more than its share")
+	testing.expect(t, stalled.client.streams.held[.Send] <= share, "the stalled writer took more than its share")
+	testing.expect(t, quic.established(stalled.server) && quic.established(stalled.client), "the stall failed a connection")
+
+	bulk_transfer(t, live)
+	close_pair(live)
+	close_pair(stalled)
+	testing.expect_value(t, budget.block_pool_out(&store.pool), 0)
+}
+
+@(test)
+conn_flight_is_held_only_while_packets_are_in_flight :: proc(t: ^testing.T) {
+	store := test_stream_store(64)
+	defer test_stream_store_free(store)
+	p := open_pair(t, wide_limits(), false, test_store_windows(store))
+	settle(t, p)
+	testing.expect(t, p.client.flight == nil && p.server.flight == nil, "an idle pair holds no flight")
+	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
+	testing.expect_value(t, budget.block_pool_out(&store.rings), 2)
+	data: [2000]u8
+	for &v, i in data {v = u8(i)}
+	n, e := quic.write(p.client, 0, data[:], true)
+	testing.expect(t, n == len(data) && e == .None)
+	_, pe := post(p, p.client, {})
+	testing.expect_value(t, pe, quic.Connection_Error.None)
+	testing.expect(t, p.client.flight != nil, "a packet in flight holds the flight")
+	settle(t, p)
+	testing.expect(t, p.client.flight == nil && p.server.flight == nil, "acknowledged flights go back")
+	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
+	got: [2000]u8
+	r, fin, re := quic.read(p.server, 0, got[:])
+	testing.expect(t, re == .None && fin && r == len(data))
+	testing.expect(t, string(got[:]) == string(data[:]))
+	close_pair(p)
+}
+
+@(test)
+conn_a_send_with_no_flight_to_be_had_waits_for_one :: proc(t: ^testing.T) {
+	store := test_stream_store(64)
+	defer test_stream_store_free(store)
+	p := open_pair(t, wide_limits(), false, test_store_windows(store))
+	settle(t, p)
+	held: [TEST_STREAM_FLIGHTS][^]u8
+	for &block in held {
+		taken, failed := budget.block_take(&store.flights)
+		testing.expect_value(t, failed, nil)
+		block = taken
+	}
+	data: [2000]u8
+	for &v, i in data {v = u8(i * 7)}
+	n, e := quic.write(p.client, 0, data[:], true)
+	testing.expect(t, n == len(data) && e == .None)
+	sent, pe := post(p, p.client, {})
+	testing.expect_value(t, sent, 0)
+	testing.expect_value(t, pe, quic.Connection_Error.Capacity)
+	testing.expect(t, p.client.flight == nil && p.client.phase == .Established)
+	for block in held {
+		budget.block_give(&store.flights, block)
+	}
+	settle(t, p)
+	got: [2000]u8
+	r, fin, re := quic.read(p.server, 0, got[:])
+	testing.expect(t, re == .None && fin && r == len(data), "the held data is sent once a flight is free")
+	testing.expect(t, string(got[:]) == string(data[:]))
+	testing.expect(t, p.client.flight == nil, "and the flight goes back")
+	close_pair(p)
 }

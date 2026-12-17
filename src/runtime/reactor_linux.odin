@@ -3,9 +3,26 @@ package async_runtime
 
 import "core:net"
 import linux "core:sys/linux"
+import "core:sys/posix"
 import "core:time"
 
 _Platform_Error :: linux.Errno
+
+CLOCK_MONOTONIC_RAW :: posix.Clock(4)
+
+clock_tick :: proc "contextless" () -> time.Tick {
+	t: posix.timespec
+	posix.clock_gettime(CLOCK_MONOTONIC_RAW, &t)
+
+	return { _nsec = i64(t.tv_sec) * 1e9 + i64(t.tv_nsec) }
+}
+
+clock_wall :: proc "contextless" () -> time.Time {
+	t: posix.timespec
+	posix.clock_gettime(.REALTIME, &t)
+
+	return { _nsec = i64(t.tv_sec) * 1e9 + i64(t.tv_nsec) }
+}
 
 reactor_kernel_init :: proc(r: ^Reactor) -> Error {
 	fd, err := linux.epoll_create1({ .FDCLOEXEC })
@@ -55,12 +72,10 @@ reactor_kernel_attach :: proc(r: ^Reactor, socket: net.TCP_Socket, token: u64) -
 	}
 }
 
-// reactor_kernel_detach removes a descriptor before it is closed. epoll keeps
-// an interest until every descriptor of its open file description is closed,
-// so closing a dup of a socket that is still open elsewhere (the HTTP/3 client
-// watches its lane socket through one) would leave the interest behind: it
-// reports events with a stale token, and the next dup that reuses the number
-// fails to attach with EEXIST.
+reactor_kernel_arm_write :: proc(_: ^Reactor, _: net.TCP_Socket, _: u64) -> Error {
+	return {}
+}
+
 reactor_kernel_detach :: proc(r: ^Reactor, socket: net.TCP_Socket) {
 	for {
 		err := linux.epoll_ctl(linux.Fd(r.kernel), .DEL, linux.Fd(socket), nil)
@@ -91,29 +106,75 @@ reactor_kernel_interrupt :: proc(r: ^Reactor) -> Error {
 	}
 }
 
-reactor_kernel_wait :: proc(r: ^Reactor, output: []Ready_Event, timeout: time.Duration) -> (int, Error) {
+reactor_kernel_timespec :: proc(timeout: time.Duration) -> (ts: linux.Time_Spec, bounded: bool) {
+	if timeout < 0 {
+		return {}, false
+	}
+
+	rounded := timeout
+
+	part := timeout % time.Microsecond
+
+	if part != 0 && timeout <= max(time.Duration) - time.Microsecond {
+		rounded += time.Microsecond - part
+	}
+
+	return { time_sec = uint(rounded / time.Second), time_nsec = uint(rounded % time.Second) }, true
+}
+
+reactor_kernel_wait_ms :: proc(timeout: time.Duration) -> i32 {
+	if timeout < 0 {
+		return -1
+	}
+
+	ms := timeout / time.Millisecond
+
+	if timeout % time.Millisecond != 0 {
+		ms += 1
+	}
+
+	return i32(min(ms, time.Duration(max(i32))))
+}
+
+reactor_kernel_wait :: proc(
+	r: ^Reactor,
+	output: []Ready_Event,
+	timeout: time.Duration,
+) -> (int, Error) {
 	events: [128]linux.EPoll_Event
-	ms :=
-		i32(-1) if \
-			timeout < 0 else \
-			i32(min((timeout + time.Millisecond - 1) / time.Millisecond, time.Duration(max(i32))))
-	result := linux.syscall(
-		linux.SYS_epoll_pwait,
-		linux.Fd(r.kernel),
-		raw_data(events[:]),
-		i32(len(events)),
-		ms,
-		rawptr(nil),
-		uintptr(8),
-	)
+	result: i32
+	err: linux.Errno
 
-	if result < 0 {
-		err := linux.Errno(-result)
+	if !r.pwait2_refused {
+		ts, bounded := reactor_kernel_timespec(timeout)
+		result, err = linux.epoll_pwait2(
+			linux.Fd(r.kernel),
+			raw_data(events[:]),
+			i32(len(events)),
+			&ts if bounded else nil,
+			nil,
+		)
+		r.pwait2_refused = err == .ENOSYS || err == .EPERM
+	}
 
-		if err == .EINTR {
-			return 0, {}
-		}
+	if r.pwait2_refused {
+		raw := linux.syscall(
+			linux.SYS_epoll_pwait,
+			linux.Fd(r.kernel),
+			raw_data(events[:]),
+			i32(len(events)),
+			reactor_kernel_wait_ms(timeout),
+			rawptr(nil),
+			uintptr(8),
+		)
+		result, err = i32(max(raw, 0)), linux.Errno(-min(raw, 0))
+	}
 
+	if err == .EINTR {
+		return 0, {}
+	}
+
+	if err != nil {
 		return 0, err
 	}
 
@@ -122,17 +183,20 @@ reactor_kernel_wait :: proc(r: ^Reactor, output: []Ready_Event, timeout: time.Du
 	for event in events[:int(result)] {
 		if event.data.u64 == 0 {
 			value: u64
-			_, err := linux.read(linux.Fd(r.wake_fd), (cast(^[8]byte)&value)[:])
+			_, read_err := linux.read(linux.Fd(r.wake_fd), (cast(^[8]byte)&value)[:])
 
-			if err != nil && err != .EAGAIN && err != .EINTR {
-				return 0, err
+			if read_err != nil && read_err != .EAGAIN && read_err != .EINTR {
+				return 0, read_err
 			}
 
 			continue
 		}
 
 		directions: Directions
-		if .IN in event.events || .RDHUP in event.events || .HUP in event.events || .ERR in event.events {
+		if .IN in event.events ||
+		   .RDHUP in event.events ||
+		   .HUP in event.events ||
+		   .ERR in event.events {
 			directions += { .Read }
 		}
 
@@ -143,6 +207,7 @@ reactor_kernel_wait :: proc(r: ^Reactor, output: []Ready_Event, timeout: time.Du
 		output[count] = {
 			token      = event.data.u64,
 			directions = directions,
+			closed     = .RDHUP in event.events || .HUP in event.events || .ERR in event.events,
 		}; count += 1
 	}
 

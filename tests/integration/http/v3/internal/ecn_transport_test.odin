@@ -109,7 +109,9 @@ h3_native_ecn_wire_ce_bleaching_and_unmarked_fallback :: proc(t: ^testing.T) {
 		}
 
 		for _ in 0 ..< 2 {
-			result := pool_exchange_request(
+			result: Client_Result
+			pool_exchange_request(
+				&result,
 				&pool,
 				endpoint,
 				"synthetic.invalid",
@@ -130,7 +132,14 @@ h3_native_ecn_wire_ce_bleaching_and_unmarked_fallback :: proc(t: ^testing.T) {
 		if mode == 1 {
 			testing.expect(t, client.transport.ecn.received[2].ce > 0)
 			testing.expect_value(t, client.transport.ecn.sender.state, .Capable)
-			testing.expect(t, client.transport.model.in_recovery)
+			testing.expectf(
+				t,
+				client.transport.model.ecn_congestion_events > 0,
+				"no congestion event for the CE marks: window %d, ssthresh %d, recovery %v",
+				client.transport.model.congestion_window,
+				client.transport.model.ssthresh,
+				client.transport.model.in_recovery,
+			)
 		} else if mode == 2 {
 			testing.expect_value(t, client.transport.ecn.sender.state, .Failed)
 		} else if mode == 3 {
@@ -170,7 +179,6 @@ h3_native_ecn_wire_ce_bleaching_and_unmarked_fallback :: proc(t: ^testing.T) {
 
 @(test)
 h3_independent_curl_ecn_marked_handshake_and_payload :: proc(t: ^testing.T) {
-	// curl's --max-time is 90 s for each of its runs, a hang guard.
 	testing.set_fail_timeout(t, 240 * time.Second)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
@@ -222,8 +230,6 @@ h3_independent_curl_ecn_marked_handshake_and_payload :: proc(t: ^testing.T) {
 		thread.join(relay_worker)
 	}
 
-	// The relay's port names the file: another run of this suite on the host
-	// shares the temporary directory, and its O_TRUNC must not empty this one.
 	output_path := temp_path(fmt.tprintf("webtools388-curl-ecn-%d.txt", endpoint.port))
 	defer os.remove(output_path)
 	output, oe := os.open(output_path, {.Read, .Write, .Create, .Trunc})

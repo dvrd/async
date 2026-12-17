@@ -3,6 +3,7 @@ package async_compress
 import "base:runtime"
 import "core:bytes"
 import core_compress "core:compress"
+import "core:mem"
 import "core:testing"
 
 brotli_encode :: proc(data: []u8, level: Brotli_Level) -> (packed: []u8, err: Error) {
@@ -17,13 +18,14 @@ BROTLI_LEVELS := [?]Brotli_Level{.Fastest, .Fast, .Default, .Best, .Optimal}
 @(test)
 brotli_encode_round_trips_every_level :: proc(t: ^testing.T) {
 	sizes := [?]int{0, 1, 2, 3, 4, 5, 17, 258, 4096, 65535, 65536, 65537, 200000}
+	levels := [?]Brotli_Level{.Fastest, .Fast, .Default, .Best, Brotli_Level(10), .Optimal}
 
 	for kind in 0 ..< 5 {
 		for size in sizes {
 			data := deflate_sample(kind, size)
 			defer delete(data)
 
-			for level in BROTLI_LEVELS {
+			for level in levels {
 				packed, encode_error := brotli_encode(data, level)
 				defer delete(packed)
 
@@ -83,8 +85,6 @@ brotli_encode_levels_order_by_size :: proc(t: ^testing.T) {
 
 @(test)
 brotli_round_trips_across_meta_blocks :: proc(t: ^testing.T) {
-	// Every meta-block has its own prefix codes; nothing may leak from one
-	// to the next.
 	sample := #load(ODIN_ROOT + "core/unicode/tables.odin")
 
 	for level in 0 ..= 11 {
@@ -116,7 +116,6 @@ brotli_compress_to_slice_matches_every_level :: proc(t: ^testing.T) {
 			data := deflate_sample(kind, size)
 			defer delete(data)
 
-			// Bytes past the bound that no level may write.
 			GUARD :: 64
 			bound := brotli_compress_bound(size)
 			guarded := make([]u8, bound + GUARD)
@@ -143,7 +142,6 @@ brotli_compress_to_slice_matches_every_level :: proc(t: ^testing.T) {
 				slice_error: Error
 
 				if Brotli_Level(level) <= PLAIN_LEVEL_MAX {
-					// These levels work from the state alone.
 					context.allocator = runtime.panic_allocator()
 					written, slice_error = brotli_compress(state, output, data, Brotli_Level(level))
 				} else {
@@ -184,7 +182,6 @@ brotli_compress_checks_its_arguments :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, brotli_compress_to_dynamic(nil, data), Error(core_compress.General_Error.Incompatible_Options))
 
-	// The output is overwritten, not appended to.
 	packed: [dynamic]u8
 	defer delete(packed)
 
@@ -196,7 +193,6 @@ brotli_compress_checks_its_arguments :: proc(t: ^testing.T) {
 	testing.expect(t, bytes.equal(packed[:], output[:written]))
 }
 
-// Real files from this repository: text and binary, from a few hundred bytes to 2 MiB.
 Corpus_File :: struct {
 	name: string,
 	data: []u8,
@@ -211,7 +207,6 @@ BROTLI_CORPUS := [?]Corpus_File {
 	{name = "tests/testdata/compress/payload.bin", data = #load("../../tests/testdata/compress/payload.bin"), text = false},
 	{name = "core/unicode/tables.odin", data = #load(ODIN_ROOT + "core/unicode/tables.odin"), text = true},
 	{name = "src/compress/dictionary.bin", data = #load("../../src/compress/dictionary.bin"), text = false},
-	// No tracked file is near 2 MiB: the last entry is built by brotli_corpus_init from the sources below.
 	{name = "concatenated tracked sources", data = nil, text = true},
 }
 
@@ -260,7 +255,6 @@ brotli_corpus_init :: proc "contextless" () {
 	BROTLI_CORPUS[len(BROTLI_CORPUS) - 1].data = joined
 }
 
-// Above this size Optimal is too slow for the test budget.
 BROTLI_CORPUS_OPTIMAL_LIMIT :: 1 << 20
 
 @(test)
@@ -309,17 +303,253 @@ brotli_corpus_levels_stay_monotonic :: proc(t: ^testing.T) {
 	}
 }
 
-// The step decoder against streams from `core:compress/deflate`, with every
-// buffer boundary moved around. Input, output and work budget change on each
-// step, so the fast loop is entered and left at arbitrary points of a stream.
+BROTLI_LONG_TESTS :: #config(BROTLI_LONG_TESTS, false)
+BROTLI_OPTIMAL_LEVELS := [?]Brotli_Level{Brotli_Level(10), .Optimal}
 
-@(private = "file")
-GUARD :: 64
+brotli_adversarial_sample :: proc(size: int, allocator := context.allocator) -> []u8 {
+	data := make([]u8, size, allocator)
+	state := u64(0x9e3779b97f4a7c15)
+	record: [330]u8
+	index := 0
 
-@(private = "file")
-random :: proc(state: ^u64) -> u64 {
-	state^ ~= state^ << 13
-	state^ ~= state^ >> 7
-	state^ ~= state^ << 17
-	return state^
+	for index < size {
+		for _ in 0 ..< 1 << 16 {
+			if index == size {
+				break
+			}
+
+			data[index] = 'a' + u8(random(&state) & 1)
+			index += 1
+		}
+
+		for &value in record {
+			value = 0x80 | u8(random(&state) & 0x7f)
+		}
+
+		for length := 330; length >= 249 && index < size; length -= 1 {
+			whole := record[:330 if length == 249 else length]
+			index += copy(data[index:], whole)
+
+			if index < size {
+				data[index] = u8(random(&state) & 0x7f)
+				index += 1
+			}
+		}
+	}
+
+	return data
+}
+
+brotli_expect_round_trip :: proc(t: ^testing.T, data: []u8, level: Brotli_Level, name: string) {
+	packed, encode_error := brotli_encode(data, level)
+	defer delete(packed)
+
+	testing.expectf(t, encode_error == nil, "%s level %d: encode error %v", name, int(level), encode_error)
+
+	plain, decode_error := brotli_decode(packed)
+	defer delete(plain)
+
+	testing.expectf(t, decode_error == nil, "%s level %d: decode error %v", name, int(level), decode_error)
+	testing.expectf(t, bytes.equal(plain, data), "%s level %d did not round trip", name, int(level))
+}
+
+@(test)
+brotli_optimal_levels_round_trip_several_sub_blocks :: proc(t: ^testing.T) {
+	data := BROTLI_CORPUS[len(BROTLI_CORPUS) - 1].data[:OPTIMAL_BLOCK + OPTIMAL_BLOCK / 2]
+
+	for level in BROTLI_OPTIMAL_LEVELS {
+		brotli_expect_round_trip(t, data, level, "one and a half sub-blocks")
+	}
+}
+
+@(test)
+brotli_optimal_levels_round_trip_adversarial_input :: proc(t: ^testing.T) {
+	size := 1 << 20 if BROTLI_LONG_TESTS else 1 << 18
+	data := brotli_adversarial_sample(size)
+	defer delete(data)
+
+	for level in BROTLI_OPTIMAL_LEVELS {
+		brotli_expect_round_trip(t, data, level, "adversarial")
+	}
+}
+
+@(test)
+brotli_optimal_levels_past_the_window :: proc(t: ^testing.T) {
+	when !BROTLI_LONG_TESTS {
+		return
+	}
+
+	head :: 1 << 16
+	size := 1 << 24 + head
+	data := make([]u8, size)
+	defer delete(data)
+
+	state := u64(0x2545f4914f6cdd1d)
+	text := BROTLI_CORPUS[len(BROTLI_CORPUS) - 1].data
+
+	for &value in data[:head] {
+		value = u8(random(&state))
+	}
+
+	for index in head ..< size - head {
+		data[index] = text[index % len(text)]
+	}
+
+	copy(data[size - head:], data[:head])
+
+	for level in ([?]Brotli_Level{.Best, Brotli_Level(10), .Optimal}) {
+		brotli_expect_round_trip(t, data, level, "past the window")
+	}
+}
+
+@(test)
+brotli_split_signals_are_bounded_per_window :: proc(t: ^testing.T) {
+	text := BROTLI_CORPUS[len(BROTLI_CORPUS) - 1].data[:1 << 20]
+	literals := make([]u16, len(text))
+	defer delete(literals)
+
+	for value, index in text {
+		literals[index] = u16(value)
+	}
+
+	split: Split
+	defer delete(split.types)
+	defer delete(split.lengths)
+
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+
+	e: Brotli_Encoder
+	brotli_encoder_begin(&e, text, Brotli_Level(10))
+	e.allocator = mem.tracking_allocator(&track)
+
+	testing.expect_value(t, split_stream(&e, literals, LITERAL_ALPHABET, .Literal, &split), nil)
+	testing.expect(t, split.count > 1)
+
+	bound := len(literals) + SPLIT_SIGNAL_WINDOW * 13 + 1 << 19
+	testing.expectf(t, track.peak_memory_allocated <= i64(bound), "peak %d over %d", track.peak_memory_allocated, bound)
+}
+
+BROTLI_BEST_PEAK_MEASURED :: 124_625_779
+BROTLI_QUICK_PEAK_MEASURED :: 6_710_989
+
+@(test)
+brotli_best_stays_within_its_memory_bound :: proc(t: ^testing.T) {
+	adversarial := brotli_adversarial_sample(1 << 20)
+	defer delete(adversarial)
+
+	inputs := [?][]u8{adversarial, BROTLI_CORPUS[len(BROTLI_CORPUS) - 1].data[:1 << 20]}
+	levels := [?]Brotli_Level{.Optimal, Brotli_Level(4)}
+	bounds := [?]i64{BROTLI_BEST_PEAK_MEASURED * 105 / 100, BROTLI_QUICK_PEAK_MEASURED * 105 / 100}
+
+	for input, index in inputs {
+		for level, which in levels {
+			track: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&track, context.allocator)
+			defer mem.tracking_allocator_destroy(&track)
+
+			packed: [dynamic]u8
+			testing.expect_value(t, brotli_compress(&packed, input, level, mem.tracking_allocator(&track)), nil)
+			delete(packed)
+
+			testing.expectf(t, track.peak_memory_allocated <= bounds[which], "input %d level %d: peak %d over %d", index, int(level), track.peak_memory_allocated, bounds[which])
+		}
+	}
+}
+
+Brotli_Failing_Allocator :: struct {
+	backing:        mem.Allocator,
+	count, fail_at: int,
+}
+
+brotli_failing_allocate :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	loc := #caller_location,
+) -> (
+	[]u8,
+	mem.Allocator_Error,
+) {
+	state := (^Brotli_Failing_Allocator)(data)
+
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		state.count += 1
+
+		if state.count == state.fail_at {
+			return nil, .Out_Of_Memory
+		}
+	}
+
+	return state.backing.procedure(state.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+brotli_literals_split :: proc(t: ^testing.T, data: []u8, level: Brotli_Level) -> bool {
+	e: Brotli_Encoder
+	brotli_encoder_begin(&e, data, level)
+	e.allocator = context.allocator
+	e.huffman = new(Huffman_Scratch)
+	defer free(e.huffman)
+	defer delete(e.commands)
+
+	block, block_error := block_make(context.allocator)
+	defer block_destroy(block, context.allocator)
+
+	optimal, optimal_error := optimal_make(&e, len(data), context.allocator)
+	defer optimal_destroy(optimal, context.allocator)
+
+	testing.expect_value(t, block_error, nil)
+	testing.expect_value(t, optimal_error, nil)
+	testing.expect_value(t, parse_optimal(&e, optimal, block, 0, len(data)), nil)
+	testing.expect_value(t, gather_splits(&e, block, 0, len(data)), nil)
+
+	return block.splits[.Literal].count > 1
+}
+
+@(test)
+brotli_compress_frees_everything_when_an_allocation_fails :: proc(t: ^testing.T) {
+	noise := deflate_sample(0, 4096)
+	defer delete(noise)
+
+	input := make([]u8, 8192)
+	defer delete(input)
+
+	copy(input, BROTLI_CORPUS[2].data[:4096])
+	copy(input[4096:], noise)
+
+	for level in BROTLI_OPTIMAL_LEVELS {
+		testing.expectf(t, brotli_literals_split(t, input, level), "level %d: the literals did not split", int(level))
+	}
+
+	for level in ([?]Brotli_Level{.Fastest, Brotli_Level(4), .Default, Brotli_Level(10), .Optimal}) {
+		for fail_at := 1; ; fail_at += 1 {
+			track: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&track, context.allocator)
+			track.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
+
+			failing := Brotli_Failing_Allocator{backing = mem.tracking_allocator(&track), fail_at = fail_at}
+			packed: [dynamic]u8
+			err := brotli_compress(&packed, input, level, mem.Allocator{brotli_failing_allocate, &failing})
+			delete(packed)
+
+			leaked := len(track.allocation_map)
+			bad_frees := len(track.bad_free_array)
+			mem.tracking_allocator_destroy(&track)
+
+			testing.expectf(t, leaked == 0, "level %d, allocation %d refused: %d allocations leaked", int(level), fail_at, leaked)
+			testing.expectf(t, bad_frees == 0, "level %d, allocation %d refused: %d bad frees", int(level), fail_at, bad_frees)
+
+			if failing.count < fail_at {
+				testing.expect_value(t, err, nil)
+
+				break
+			}
+
+			testing.expectf(t, err == Error(runtime.Allocator_Error.Out_Of_Memory), "level %d, allocation %d refused: %v", int(level), fail_at, err)
+		}
+	}
 }

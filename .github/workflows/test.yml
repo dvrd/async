@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: test-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     runs-on: macos-15
@@ -19,6 +23,8 @@ jobs:
       NGHTTP3_SHA256: 228e17f5cc3d4de7bfced9912bd09de30e7f45741cc47503cf88d3fa9209e155
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Read the pinned Odin fork commit
         run: echo "ODIN_COMMIT=$(cat ODIN_COMMIT)" >> "$GITHUB_ENV"
@@ -30,16 +36,22 @@ jobs:
           ref: ${{ env.ODIN_COMMIT }}
           path: odin
           token: ${{ secrets.ODIN_FORK_TOKEN || github.token }}
+          persist-credentials: false
 
       - name: Install dependencies
-        run: brew install llvm go-task go openssl@3 curl libnghttp2 libngtcp2 brotli
+        run: |
+          for attempt in 1 2 3; do
+            brew install llvm go-task go openssl@3 curl libnghttp2 libngtcp2 brotli && break
+            [ "$attempt" = 3 ] && exit 1
+            sleep 10
+          done
 
       - name: Check curl supports HTTP/3
         run: /opt/homebrew/opt/curl/bin/curl -V | grep -q HTTP3
 
       - name: Build libnghttp3
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/nghttp3.tar.xz" \
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$RUNNER_TEMP/nghttp3.tar.xz" \
             "https://github.com/ngtcp2/nghttp3/releases/download/v$NGHTTP3_VERSION/nghttp3-$NGHTTP3_VERSION.tar.xz"
           echo "$NGHTTP3_SHA256  $RUNNER_TEMP/nghttp3.tar.xz" | shasum -a 256 -c -
           tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/nghttp3.tar.xz"
@@ -52,6 +64,26 @@ jobs:
       - name: Build the Odin compiler
         run: cd odin && PATH="$(brew --prefix llvm)/bin:$PATH" ./build_odin.sh release
 
+      - name: Record tool versions
+        run: |
+          set +e
+          echo "::group::kernel and sources"
+          uname -a
+          uname -r
+          cat ODIN_COMMIT
+          "$GITHUB_WORKSPACE/odin/odin" version
+          echo "::endgroup::"
+          echo "::group::toolchain"
+          clang --version
+          go version
+          task --version
+          echo "::endgroup::"
+          echo "::group::macOS packages"
+          sw_vers
+          /opt/homebrew/opt/curl/bin/curl -V
+          brew list --versions llvm go-task go openssl@3 curl libnghttp2 libngtcp2 brotli
+          echo "::endgroup::"
+
       - name: Create an empty shared collection
         run: mkdir -p "$RUNNER_TEMP/shared"
 
@@ -59,8 +91,9 @@ jobs:
         run: WEBTOOLS_SHARED="$RUNNER_TEMP/shared" ODIN="$GITHUB_WORKSPACE/odin/odin" task test
 
   # The same suites on Linux (epoll, io_uring through core:nbio). Ubuntu's curl
-  # has neither HTTP/3 nor the ws protocol, so those interop tests are declined
-  # with `none` and skip with a warning; everything else is strict (CI is set).
+  # has neither HTTP/3 nor the ws protocol, so the job builds one (OpenSSL 3.5,
+  # ngtcp2, nghttp3, curl; each pinned by SHA-256, cached by version) for the
+  # curl interop tests; CI is set, so a missing tool fails.
   # Ubuntu's libnghttp3 (0.8) predates the API the QPACK peer uses, so 1.x is
   # built from its release tarball.
   test-linux:
@@ -68,13 +101,19 @@ jobs:
     timeout-minutes: 60
     env:
       ASYNC_STRICT_ODIN: "1"
-      ASYNC_HTTP3_CURL: none
-      ASYNC_WS_CURL: none
+      OPENSSL_VERSION: 3.5.10
+      OPENSSL_SHA256: 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+      NGTCP2_VERSION: 1.26.0
+      NGTCP2_SHA256: 7804aa0fa1c39942ba322a90805824c37231f7675b08d0c3cc4332858a7b085e
+      CURL_VERSION: 8.23.0
+      CURL_SHA256: 8dadd7d2536a314f982ad05a651b713f426bf7d02cc2c76cffb9796f2218e6c5
       NGHTTP3_VERSION: 1.19.0
       NGHTTP3_SHA256: 228e17f5cc3d4de7bfced9912bd09de30e7f45741cc47503cf88d3fa9209e155
       TASK_VERSION: v3.40.1
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Read the pinned Odin fork commit
         run: echo "ODIN_COMMIT=$(cat ODIN_COMMIT)" >> "$GITHUB_ENV"
@@ -86,22 +125,27 @@ jobs:
           ref: ${{ env.ODIN_COMMIT }}
           path: odin
           token: ${{ secrets.ODIN_FORK_TOKEN || github.token }}
+          persist-credentials: false
 
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
             clang llvm llvm-dev lld pkg-config curl \
             libnghttp2-dev libngtcp2-dev libssl-dev libbrotli-dev golang-go python3
 
       - name: Install task
         run: |
-          GOBIN="$RUNNER_TEMP/bin" go install "github.com/go-task/task/v3/cmd/task@$TASK_VERSION"
+          for attempt in 1 2 3; do
+            GOBIN="$RUNNER_TEMP/bin" go install "github.com/go-task/task/v3/cmd/task@$TASK_VERSION" && break
+            [ "$attempt" = 3 ] && exit 1
+            sleep 10
+          done
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: Build libnghttp3
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/nghttp3.tar.xz" \
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$RUNNER_TEMP/nghttp3.tar.xz" \
             "https://github.com/ngtcp2/nghttp3/releases/download/v$NGHTTP3_VERSION/nghttp3-$NGHTTP3_VERSION.tar.xz"
           echo "$NGHTTP3_SHA256  $RUNNER_TEMP/nghttp3.tar.xz" | sha256sum -c -
           tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/nghttp3.tar.xz"
@@ -111,11 +155,84 @@ jobs:
           make install
           echo "ASYNC_NGHTTP3_PREFIX=$RUNNER_TEMP/nghttp3" >> "$GITHUB_ENV"
 
+      - name: Cache curl with HTTP/3 and ws
+        id: curl-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/curl-quic
+          key: curl-quic-${{ runner.os }}-${{ runner.arch }}-openssl-${{ env.OPENSSL_VERSION }}-ngtcp2-${{ env.NGTCP2_VERSION }}-nghttp3-${{ env.NGHTTP3_VERSION }}-curl-${{ env.CURL_VERSION }}
+
+      - name: Build curl with HTTP/3 and ws
+        if: steps.curl-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          P="$RUNNER_TEMP/curl-quic"
+          fetch() {
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$RUNNER_TEMP/$1" "$2"
+            echo "$3  $RUNNER_TEMP/$1" | sha256sum -c -
+            tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/$1"
+          }
+          export PKG_CONFIG_PATH="$P/lib/pkgconfig:$ASYNC_NGHTTP3_PREFIX/lib/pkgconfig"
+
+          fetch openssl.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz" "$OPENSSL_SHA256"
+          (
+            cd "$RUNNER_TEMP/openssl-$OPENSSL_VERSION"
+            ./Configure --prefix="$P" --libdir=lib no-shared no-tests
+            make -j"$(nproc)" build_libs
+            make install_dev
+          )
+
+          fetch ngtcp2.tar.xz "https://github.com/ngtcp2/ngtcp2/releases/download/v$NGTCP2_VERSION/ngtcp2-$NGTCP2_VERSION.tar.xz" "$NGTCP2_SHA256"
+          (
+            cd "$RUNNER_TEMP/ngtcp2-$NGTCP2_VERSION"
+            ./configure --prefix="$P" --enable-lib-only --with-openssl --disable-shared
+            make -j"$(nproc)"
+            make install
+          )
+
+          fetch curl.tar.xz "https://curl.se/download/curl-$CURL_VERSION.tar.xz" "$CURL_SHA256"
+          (
+            cd "$RUNNER_TEMP/curl-$CURL_VERSION"
+            ./configure --prefix="$P" --disable-shared --with-openssl="$P" --with-ngtcp2="$P" \
+              --with-nghttp3="$ASYNC_NGHTTP3_PREFIX" --with-nghttp2 --enable-websockets \
+              --without-libpsl --without-brotli --without-zstd --disable-docs --disable-manual
+            make -j"$(nproc)"
+            make install
+          )
+
+      - name: Use the curl with HTTP/3 and ws
+        run: |
+          curl_quic="$RUNNER_TEMP/curl-quic/bin/curl"
+          "$curl_quic" -V | grep -q HTTP3
+          "$curl_quic" -V | grep -qw ws
+          echo "ASYNC_HTTP3_CURL=$curl_quic" >> "$GITHUB_ENV"
+          echo "ASYNC_WS_CURL=$curl_quic" >> "$GITHUB_ENV"
+
       - name: Check curl supports HTTP/2
         run: curl -V | grep -q HTTP2
 
       - name: Build the Odin compiler
         run: cd odin && ./build_odin.sh release
+
+      - name: Record tool versions
+        run: |
+          set +e
+          echo "::group::kernel and sources"
+          uname -a
+          uname -r
+          cat ODIN_COMMIT
+          "$GITHUB_WORKSPACE/odin/odin" version
+          echo "::endgroup::"
+          echo "::group::toolchain"
+          clang --version
+          go version
+          task --version
+          echo "::endgroup::"
+          echo "::group::Ubuntu packages"
+          curl -V
+          dpkg-query -W clang llvm lld curl libnghttp2-dev libngtcp2-dev libssl-dev libbrotli-dev golang-go python3
+          ls "$ASYNC_NGHTTP3_PREFIX/lib"
+          echo "::endgroup::"
 
       - name: Create an empty shared collection
         run: mkdir -p "$RUNNER_TEMP/shared"
@@ -131,19 +248,28 @@ jobs:
   # use-after-free that a normal build survives silently (plan 088: the HTTP/3
   # listener read a cancelled exchange's freed head) fails here. A test whose
   # timing bound cannot hold under the sanitizer scales its bound when
-  # `.Address in ODIN_SANITIZER_FLAGS` (docs/testing.md).
+  # `.Address in ODIN_SANITIZER_FLAGS` (docs/testing.md). test:metrics,
+  # test:release, test:harness and examples are not run under the sanitizer:
+  # they test the repository's own tools and compile the examples, and no peer
+  # input reaches them.
   test-asan:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       ASYNC_STRICT_ODIN: "1"
-      ASYNC_HTTP3_CURL: none
-      ASYNC_WS_CURL: none
+      OPENSSL_VERSION: 3.5.10
+      OPENSSL_SHA256: 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+      NGTCP2_VERSION: 1.26.0
+      NGTCP2_SHA256: 7804aa0fa1c39942ba322a90805824c37231f7675b08d0c3cc4332858a7b085e
+      CURL_VERSION: 8.23.0
+      CURL_SHA256: 8dadd7d2536a314f982ad05a651b713f426bf7d02cc2c76cffb9796f2218e6c5
       NGHTTP3_VERSION: 1.19.0
       NGHTTP3_SHA256: 228e17f5cc3d4de7bfced9912bd09de30e7f45741cc47503cf88d3fa9209e155
       TASK_VERSION: v3.40.1
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Read the pinned Odin fork commit
         run: echo "ODIN_COMMIT=$(cat ODIN_COMMIT)" >> "$GITHUB_ENV"
@@ -155,22 +281,27 @@ jobs:
           ref: ${{ env.ODIN_COMMIT }}
           path: odin
           token: ${{ secrets.ODIN_FORK_TOKEN || github.token }}
+          persist-credentials: false
 
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
             clang llvm llvm-dev lld libclang-rt-18-dev pkg-config curl \
             libnghttp2-dev libngtcp2-dev libssl-dev libbrotli-dev golang-go python3
 
       - name: Install task
         run: |
-          GOBIN="$RUNNER_TEMP/bin" go install "github.com/go-task/task/v3/cmd/task@$TASK_VERSION"
+          for attempt in 1 2 3; do
+            GOBIN="$RUNNER_TEMP/bin" go install "github.com/go-task/task/v3/cmd/task@$TASK_VERSION" && break
+            [ "$attempt" = 3 ] && exit 1
+            sleep 10
+          done
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: Build libnghttp3
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/nghttp3.tar.xz" \
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$RUNNER_TEMP/nghttp3.tar.xz" \
             "https://github.com/ngtcp2/nghttp3/releases/download/v$NGHTTP3_VERSION/nghttp3-$NGHTTP3_VERSION.tar.xz"
           echo "$NGHTTP3_SHA256  $RUNNER_TEMP/nghttp3.tar.xz" | sha256sum -c -
           tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/nghttp3.tar.xz"
@@ -180,8 +311,81 @@ jobs:
           make install
           echo "ASYNC_NGHTTP3_PREFIX=$RUNNER_TEMP/nghttp3" >> "$GITHUB_ENV"
 
+      - name: Cache curl with HTTP/3 and ws
+        id: curl-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/curl-quic
+          key: curl-quic-${{ runner.os }}-${{ runner.arch }}-openssl-${{ env.OPENSSL_VERSION }}-ngtcp2-${{ env.NGTCP2_VERSION }}-nghttp3-${{ env.NGHTTP3_VERSION }}-curl-${{ env.CURL_VERSION }}
+
+      - name: Build curl with HTTP/3 and ws
+        if: steps.curl-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          P="$RUNNER_TEMP/curl-quic"
+          fetch() {
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$RUNNER_TEMP/$1" "$2"
+            echo "$3  $RUNNER_TEMP/$1" | sha256sum -c -
+            tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/$1"
+          }
+          export PKG_CONFIG_PATH="$P/lib/pkgconfig:$ASYNC_NGHTTP3_PREFIX/lib/pkgconfig"
+
+          fetch openssl.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz" "$OPENSSL_SHA256"
+          (
+            cd "$RUNNER_TEMP/openssl-$OPENSSL_VERSION"
+            ./Configure --prefix="$P" --libdir=lib no-shared no-tests
+            make -j"$(nproc)" build_libs
+            make install_dev
+          )
+
+          fetch ngtcp2.tar.xz "https://github.com/ngtcp2/ngtcp2/releases/download/v$NGTCP2_VERSION/ngtcp2-$NGTCP2_VERSION.tar.xz" "$NGTCP2_SHA256"
+          (
+            cd "$RUNNER_TEMP/ngtcp2-$NGTCP2_VERSION"
+            ./configure --prefix="$P" --enable-lib-only --with-openssl --disable-shared
+            make -j"$(nproc)"
+            make install
+          )
+
+          fetch curl.tar.xz "https://curl.se/download/curl-$CURL_VERSION.tar.xz" "$CURL_SHA256"
+          (
+            cd "$RUNNER_TEMP/curl-$CURL_VERSION"
+            ./configure --prefix="$P" --disable-shared --with-openssl="$P" --with-ngtcp2="$P" \
+              --with-nghttp3="$ASYNC_NGHTTP3_PREFIX" --with-nghttp2 --enable-websockets \
+              --without-libpsl --without-brotli --without-zstd --disable-docs --disable-manual
+            make -j"$(nproc)"
+            make install
+          )
+
+      - name: Use the curl with HTTP/3 and ws
+        run: |
+          curl_quic="$RUNNER_TEMP/curl-quic/bin/curl"
+          "$curl_quic" -V | grep -q HTTP3
+          "$curl_quic" -V | grep -qw ws
+          echo "ASYNC_HTTP3_CURL=$curl_quic" >> "$GITHUB_ENV"
+          echo "ASYNC_WS_CURL=$curl_quic" >> "$GITHUB_ENV"
+
       - name: Build the Odin compiler
         run: cd odin && ./build_odin.sh release
+
+      - name: Record tool versions
+        run: |
+          set +e
+          echo "::group::kernel and sources"
+          uname -a
+          uname -r
+          cat ODIN_COMMIT
+          "$GITHUB_WORKSPACE/odin/odin" version
+          echo "::endgroup::"
+          echo "::group::toolchain"
+          clang --version
+          go version
+          task --version
+          echo "::endgroup::"
+          echo "::group::Ubuntu packages"
+          curl -V
+          dpkg-query -W clang llvm lld curl libnghttp2-dev libngtcp2-dev libssl-dev libbrotli-dev golang-go python3 libclang-rt-18-dev
+          ls "$ASYNC_NGHTTP3_PREFIX/lib"
+          echo "::endgroup::"
 
       - name: Create an empty shared collection
         run: mkdir -p "$RUNNER_TEMP/shared"
@@ -189,7 +393,7 @@ jobs:
       - name: Run the suites under the address sanitizer
         run: |
           failed=""
-          for package in async runtime budget owned compress http http/hpack http/v1 websocket tls http/v2 quic http/v3; do
+          for package in async runtime budget owned compress http http/hpack http/v1 websocket tls http/v2 quic http/v3 http/v2/interop consumer; do
             echo "::group::$package"
             WEBTOOLS_SHARED="$RUNNER_TEMP/shared" ODIN="$GITHUB_WORKSPACE/odin/odin" \
               task test:odin -- --package "$package" -- \

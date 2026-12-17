@@ -1,14 +1,5 @@
 package http3
 
-// The HTTP/3 client against a scripted server whose transport parameters are
-// invalid: Saba's former http3_conformance cases invalid-server and
-// invalid-server-limit (an aioquic server with a faulted parameter list).
-// The listener cannot be made to send them and no relay can change them
-// (they travel inside the TLS flight), so the server is scripted: it runs the
-// library's TLS server handshake and packet protection by hand, answers the
-// client's first Initial with a flight whose parameters carry the fault, and
-// reads what the client sends back.
-
 import "core:net"
 import "core:sync"
 import "core:testing"
@@ -18,11 +9,7 @@ import "shared:async/quic"
 import "shared:async/tls"
 
 Parameter_Fault :: enum {
-	// ack_delay_exponent 21: values above 20 are invalid (RFC 9000 section
-	// 18.2). The client closes with TRANSPORT_PARAMETER_ERROR.
 	Ack_Delay_Exponent,
-	// A well-formed unknown parameter of 1200 bytes: more than the client
-	// keeps of a peer's parameters. It closes with CRYPTO_BUFFER_EXCEEDED.
 	Oversized,
 }
 
@@ -50,13 +37,6 @@ SCRIPT_SCID :: "scripted"
 SCRIPT_UNKNOWN :: 0x1234
 SCRIPT_OVERSIZED :: 1200
 
-// The library's TLS server sends at most SERVER_QUIC_PARAMETERS_CAP (1024)
-// bytes of transport parameters, so the scripted server grows its unknown
-// parameter from 512 to SCRIPT_OVERSIZED bytes in the EncryptedExtensions
-// after TLS wrote them. The client reads the parameters as soon as the four
-// messages of the flight are in, before it checks the signature and the
-// Finished that no longer match, as it would those of a server that sent
-// them so.
 script_grow_parameters :: proc(s: ^Script_Server) -> bool {
 	f := s.flight[1][:s.flight_n[1]]
 
@@ -173,7 +153,6 @@ script_drain :: proc(s: ^Script_Server, odcid: []u8) -> bool {
 			case .Ack_Delay_Exponent:
 				live_put_param_int(params[:], &n, 0x0a, 21)
 			case .Oversized:
-				// Grown to SCRIPT_OVERSIZED once TLS wrote the flight.
 				w, _ := quic.varint_encode(params[n:], SCRIPT_UNKNOWN)
 				n += w
 				w, _ = quic.varint_encode(params[n:], 512, 2)
@@ -241,7 +220,6 @@ script_seal :: proc(s: ^Script_Server, level: int, plain: []u8, dst: []u8) -> in
 	return hn + n
 }
 
-// Opens one of the client's long-header packets; n is 0 when it cannot.
 script_open :: proc(s: ^Script_Server, data: []u8, plain: []u8) -> (n, consumed, level: int) {
 	view, used, de := quic.packet_decode_v1(data, len(SCRIPT_SCID))
 
@@ -286,7 +264,6 @@ script_open :: proc(s: ^Script_Server, data: []u8, plain: []u8) -> (n, consumed,
 	return got, consumed, level
 }
 
-// Answers the client's first Initial with the whole flight.
 script_answer :: proc(s: ^Script_Server, data: []u8) {
 	view, _, de := quic.packet_decode_v1(data)
 
@@ -368,7 +345,6 @@ script_answer :: proc(s: ^Script_Server, data: []u8) {
 		return
 	}
 
-	// The ServerHello, padded to a full datagram, then the Handshake flight.
 	frames_buf: [1200]u8
 	fn := live_write_crypto(frames_buf[:], 0, s.flight[0][:s.flight_n[0]])
 	datagram: [1400]u8
@@ -386,7 +362,6 @@ script_answer :: proc(s: ^Script_Server, data: []u8) {
 	s.answered = true
 }
 
-// Records the CONNECTION_CLOSE frames in what the client sends.
 script_read :: proc(s: ^Script_Server, data: []u8) {
 	at := 0
 
@@ -426,7 +401,6 @@ script_read :: proc(s: ^Script_Server, data: []u8) {
 						s.close_code = code
 					}
 
-					// Counted last: the test thread polls the count, then reads the code.
 					sync.atomic_add(&s.closes, 1)
 				}
 
@@ -488,7 +462,9 @@ h3_client_rejects_invalid_server_transport_parameters :: proc(t: ^testing.T) {
 		}
 		pool := new(Pool)
 		start := time.tick_now()
-		result := pool_exchange_request(
+		result: Client_Result
+		pool_exchange_request(
+			&result,
 			pool,
 			endpoint,
 			"synthetic.invalid",
@@ -500,8 +476,6 @@ h3_client_rejects_invalid_server_transport_parameters :: proc(t: ^testing.T) {
 		pool_close(pool)
 		free(pool)
 		tls.cert_pool_destroy(&roots)
-		// The client sent its close before the request returned; the scripted
-		// server counts it when its thread next reads (FAULT_CLOSE_WAIT).
 		for until := time.tick_now(); sync.atomic_load(&s.closes) == 0 && time.tick_since(until) < FAULT_CLOSE_WAIT; {
 			time.sleep(time.Millisecond)
 		}
@@ -532,7 +506,6 @@ h3_client_rejects_invalid_server_transport_parameters :: proc(t: ^testing.T) {
 			s.close_code,
 			want,
 		)
-		// Refused on the parameters, not at the request's deadline.
 		testing.expectf(t, result.error != .Deadline, "%v: waited out the deadline (%v)", fault, elapsed)
 	}
 }

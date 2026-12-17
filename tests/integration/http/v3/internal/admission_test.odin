@@ -9,9 +9,6 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 
-// Sends count authenticated Initials, each for a connection of its own, from
-// one socket. Nothing ever answers the server's handshake flights.
-@(private = "file")
 admission_strangers :: proc(t: ^testing.T, sender: net.UDP_Socket, port, count: int, tag: u8) {
 	for index in 0 ..< count {
 		name: [8]u8
@@ -22,14 +19,8 @@ admission_strangers :: proc(t: ^testing.T, sender: net.UDP_Socket, port, count: 
 	}
 }
 
-// How long a test steps the listener for datagrams it sent: on a loaded
-// machine they may not have reached the listener's socket yet when the test
-// starts stepping, so a fixed number of steps can see none of them.
-@(private = "file")
 ADMISSION_WAIT :: 5 * time.Second
 
-// Reads what the listener sent to sender and counts the Retry packets among it.
-@(private = "file")
 admission_retries :: proc(server: ^Server, sender: net.UDP_Socket) -> int {
 	count := 0
 
@@ -49,9 +40,9 @@ admission_retries :: proc(server: ^Server, sender: net.UDP_Socket) -> int {
 	}
 }
 
-@(private = "file")
-admission_request :: proc(pool: ^Pool, port: int, roots: ^tls.Cert_Pool) -> Client_Result {
-	return pool_exchange_request(
+admission_request :: proc(pool: ^Pool, port: int, roots: ^tls.Cert_Pool) -> (result: Client_Result) {
+	pool_exchange_request(
+		&result,
 		pool,
 		{net.IP4_Loopback, port},
 		"synthetic.invalid",
@@ -59,12 +50,10 @@ admission_request :: proc(pool: ^Pool, port: int, roots: ^tls.Cert_Pool) -> Clie
 		roots.roots[:roots.count],
 		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
+
+	return result
 }
 
-// A table filled by handshakes that never finish does not shut out a client
-// that will finish its own. The listener's own Retry is off, so the strangers
-// fill the table; a newcomer waits until they are older than about one probe
-// timeout (LISTENER_EVICT_QUIET) and then takes the slot of one.
 @(test)
 h3_full_table_evicts_an_unfinished_handshake_for_a_new_client :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -114,8 +103,6 @@ h3_full_table_evicts_an_unfinished_handshake_for_a_new_client :: proc(t: ^testin
 	result := admission_request(pool, port, &roots)
 	testing.expect(t, result.error == .None && result.status == 200, "the new client was shut out of a full table")
 
-	// A second client takes another stale slot; the first, now established,
-	// is not the one given up.
 	other := new(Pool)
 	defer free(other)
 	second := admission_request(other, port, &roots)
@@ -150,8 +137,6 @@ h3_server_limits_connections_per_address :: proc(t: ^testing.T) {
 	defer listener_close(listener)
 	sender := batch_test_socket()
 	defer net.close(sender)
-	// Without Retry nothing proves an address, so every Initial counts and
-	// none is given up for another.
 	admission_strangers(t, sender, port, 5, 'b')
 	start := time.now()
 
@@ -177,9 +162,6 @@ h3_server_limits_connections_per_address :: proc(t: ^testing.T) {
 	testing.expect(t, !valid)
 }
 
-// Spoofed Initials cannot hold an address against its owner: at the limit the
-// address is challenged, and a client that returns the token replaces a
-// handshake that never proved the address. Connections that did are kept.
 @(test)
 h3_address_at_its_limit_yields_to_a_validated_client :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -208,8 +190,6 @@ h3_address_at_its_limit_yields_to_a_validated_client :: proc(t: ^testing.T) {
 	defer listener_close(&server.listener)
 	sender := batch_test_socket()
 	defer net.close(sender)
-	// Two strangers are admitted unchallenged and fill the address's limit.
-	// More of them are challenged: they displace nothing and hold nothing.
 	admission_strangers(t, sender, port, 5, 'e')
 	start := time.now()
 	retries := 0
@@ -236,7 +216,6 @@ h3_address_at_its_limit_yields_to_a_validated_client :: proc(t: ^testing.T) {
 	}
 	defer tls.cert_pool_destroy(&roots)
 
-	// Two real clients each answer the challenge and replace a stranger.
 	pools: [3]^Pool
 
 	for &pool in pools {
@@ -253,7 +232,6 @@ h3_address_at_its_limit_yields_to_a_validated_client :: proc(t: ^testing.T) {
 		testing.expect(t, result.error == .None && result.status == 200)
 	}
 
-	// Both held connections proved the address: a third is refused.
 	third := admission_request(pools[2], port, &roots)
 	testing.expect(t, third.error != .None)
 	sync.atomic_store(&server.stop, true)
@@ -264,8 +242,6 @@ h3_address_at_its_limit_yields_to_a_validated_client :: proc(t: ^testing.T) {
 	testing.expect(t, server.listener.refused_address >= 1)
 }
 
-// With a threshold, Retry is the answer to pressure and not a tax on every
-// connection: an idle listener admits directly, a busy one challenges first.
 @(test)
 h3_retry_is_required_only_above_the_pressure_threshold :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -293,7 +269,6 @@ h3_retry_is_required_only_above_the_pressure_threshold :: proc(t: ^testing.T) {
 	defer listener_close(&server.listener)
 	sender := batch_test_socket()
 	defer net.close(sender)
-	// Two strangers are admitted unchallenged; the table then holds two.
 	admission_strangers(t, sender, port, 2, 'c')
 	start := time.now()
 
@@ -314,13 +289,11 @@ h3_retry_is_required_only_above_the_pressure_threshold :: proc(t: ^testing.T) {
 	}
 	defer tls.cert_pool_destroy(&roots)
 
-	// The third connection is still below the threshold: no Retry.
 	direct := new(Pool)
 	defer free(direct)
 	first := admission_request(direct, port, &roots)
 	testing.expect(t, first.error == .None && first.status == 200)
 
-	// The table now holds three, so the next one is challenged and validated.
 	challenged := new(Pool)
 	defer free(challenged)
 	second := admission_request(challenged, port, &roots)
@@ -343,7 +316,6 @@ h3_retry_is_required_only_above_the_pressure_threshold :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, unchallenged, 1)
 	testing.expect_value(t, validated, 1)
-	// Strangers above the threshold are answered with a Retry and hold nothing.
 	admitted := server.listener.admitted
 	_ = admission_retries(&server.listener, sender)
 	admission_strangers(t, sender, port, 3, 'd')

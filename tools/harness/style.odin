@@ -5,25 +5,8 @@ import "core:os"
 import "core:slice"
 import "core:strings"
 
-// The source style of src/ (TIGER_STYLE.md), checked by `task style:check`
-// and applied by `task style`. Each rule is a pass over a file's lines:
-//
-// - private: no @(private) or #+private; every name stays public (AGENTS.md).
-// - guard: an if whose condition is wrapped at a top-level || and whose body
-//   is one return, break or continue becomes one guard per clause, in the
-//   same order, so a nil check still returns before the next field is read.
-//   A guard is written on one line when that fits STYLE_WIDTH columns.
-// - braces: an innermost single-line brace pair is spaced, { x }, and the
-//   fields of such a literal are written name = value.
-// - blank lines: one after a bare }, one between a one-line := declaration
-//   and the if, for, switch or return that follows, and one after a
-//   single-line guard; none doubled, none after { and none before a closing
-//   brace or a case.
-//
-// Block comments and multi-line raw strings are never touched. The root
-// package's top-level declarations keep their braces as written: the API
-// snapshot (api/async.txt) records them verbatim.
 STYLE_WIDTH :: 100
+STYLE_COLUMNS :: STYLE_WIDTH
 STYLE_TAB :: 4
 
 Style_Finding :: struct {
@@ -41,10 +24,17 @@ STYLE_RULE_DOUBLED :: "a doubled blank line"
 STYLE_RULE_AFTER_OPEN :: "a blank line after an opening brace"
 STYLE_RULE_BEFORE_CLOSE :: "a blank line before a closing brace"
 STYLE_RULE_BEFORE_CASE :: "a blank line before a case"
+STYLE_RULE_COLUMNS :: "a line is wider than 100 columns"
+STYLE_RULE_DETACHED :: "a self-cleaning thread starts only in a helper of STYLE_DETACH_HELPERS (async_e2e: e2e_detach); a new helper is added to that list"
+STYLE_RULE_COMMENT :: "a comment: code explains itself, and comments are not allowed (AGENTS.md)"
+STYLE_RULE_THREAD_ALIAS :: "core:thread is imported under another name: import it as thread, by which the detached rule knows thread.run"
 
 style_main :: proc(fix: bool) {
 	paths: [dynamic]string
 	style_collect("src", &paths)
+	style_collect("tests", &paths)
+	style_collect("tools", &paths)
+	style_collect("examples", &paths)
 	slice.sort(paths[:])
 	findings := 0
 	changed := 0
@@ -58,16 +48,20 @@ style_main :: proc(fix: bool) {
 
 		text := string(data)
 		root := style_root_file(path)
+		full := strings.has_prefix(path, "src/")
 
 		if fix {
-			fixed := style_fix_text(text, root)
+			uncommented, _ := style_comments(text)
+			fixed := style_fix_text(uncommented, root) if full else style_fix_private(uncommented)
 
 			if fixed != text {
 				require(os.write_entire_file(path, transmute([]u8)fixed) == nil, "style write")
 				changed += 1
 			}
 		} else {
-			for finding in style_check_text(text, root) {
+			found := style_check_file(path, text)
+
+			for finding in found {
 				fmt.eprintfln("%s:%d: %s", path, finding.line, finding.rule)
 				findings += 1
 			}
@@ -106,7 +100,6 @@ style_collect :: proc(directory: string, paths: ^[dynamic]string) {
 	}
 }
 
-// A file of the root package: src/<name>.odin.
 style_root_file :: proc(path: string) -> bool {
 	if !strings.has_prefix(path, "src/") {
 		return false
@@ -115,7 +108,6 @@ style_root_file :: proc(path: string) -> bool {
 	return !strings.contains(path[len("src/"):], "/")
 }
 
-// Every finding of every rule on text as it is.
 style_check_text :: proc(text: string, root: bool) -> [dynamic]Style_Finding {
 	lines := style_lines(text)
 	findings: [dynamic]Style_Finding
@@ -123,12 +115,434 @@ style_check_text :: proc(text: string, root: bool) -> [dynamic]Style_Finding {
 	style_guards(lines, &findings)
 	style_braces(lines, root, &findings)
 	style_blank_lines(lines, &findings)
+	style_columns(lines, &findings)
 	slice.sort_by(findings[:], proc(a, b: Style_Finding) -> bool { return a.line < b.line })
 
 	return findings
 }
 
-// text rewritten into the style; the rules apply in turn.
+style_check_private :: proc(text: string) -> [dynamic]Style_Finding {
+	findings: [dynamic]Style_Finding
+	style_private(style_lines(text), &findings)
+
+	return findings
+}
+
+style_check_file :: proc(path, text: string) -> [dynamic]Style_Finding {
+	found: [dynamic]Style_Finding
+
+	if strings.has_prefix(path, "src/") {
+		found = style_check_text(text, style_root_file(path))
+	} else {
+		found = style_check_private(text)
+	}
+
+	if strings.has_prefix(path, "tests/") {
+		style_detached(path, style_lines(text), &found)
+	}
+
+	_, commented := style_comments(text)
+
+	for line in commented {
+		append(&found, Style_Finding{ line = line, rule = STYLE_RULE_COMMENT })
+	}
+
+	return found
+}
+
+Style_Lex :: enum {
+	Code,
+	Quoted,
+	Rune,
+	Raw,
+	Line_Comment,
+	Block_Comment,
+}
+
+style_comments :: proc(text: string) -> (stripped: string, lines: [dynamic]int) {
+	out := strings.builder_make()
+	state := Style_Lex.Code
+	depth := 0
+	line := 1
+	i := 0
+
+	for i < len(text) {
+		c := text[i]
+		next: u8 = text[i + 1] if i + 1 < len(text) else 0
+
+		switch state {
+		case .Code:
+			if c == '/' && next == '/' {
+				state = .Line_Comment
+				style_mark(&lines, line)
+				i += 2
+				continue
+			}
+
+			if c == '/' && next == '*' {
+				state = .Block_Comment
+				depth = 1
+				style_mark(&lines, line)
+				i += 2
+				continue
+			}
+
+			if c == '"' {
+				state = .Quoted
+			} else if c == '\'' {
+				state = .Rune
+			} else if c == '`' {
+				state = .Raw
+			}
+		case .Quoted, .Rune:
+			quote: u8 = '"' if state == .Quoted else '\''
+
+			if c == '\\' && i + 1 < len(text) {
+				strings.write_byte(&out, c)
+				strings.write_byte(&out, next)
+				i += 2
+				continue
+			}
+
+			if c == quote || c == '\n' {
+				state = .Code
+			}
+		case .Raw:
+			if c == '`' {
+				state = .Code
+			}
+		case .Line_Comment:
+			if c != '\n' {
+				i += 1
+				continue
+			}
+
+			state = .Code
+		case .Block_Comment:
+			if c == '/' && next == '*' {
+				depth += 1
+				i += 2
+				continue
+			}
+
+			if c == '*' && next == '/' {
+				depth -= 1
+				i += 2
+
+				if depth == 0 {
+					state = .Code
+				}
+
+				continue
+			}
+
+			if c == '\n' {
+				line += 1
+				style_mark(&lines, line)
+				strings.write_byte(&out, c)
+			}
+
+			i += 1
+			continue
+		}
+
+		if c == '\n' {
+			line += 1
+		}
+
+		strings.write_byte(&out, c)
+		i += 1
+	}
+
+	if len(lines) == 0 {
+		return text, lines
+	}
+
+	return style_drop_emptied(text, strings.to_string(out), lines[:]), lines
+}
+
+style_mark :: proc(lines: ^[dynamic]int, line: int) {
+	if len(lines) == 0 || lines[len(lines) - 1] != line {
+		append(lines, line)
+	}
+}
+
+style_drop_emptied :: proc(before, after: string, commented: []int) -> string {
+	old := style_lines(before)
+	new := style_lines(after)
+	assert(len(old) == len(new))
+	touched := make([]bool, len(new))
+
+	for line in commented {
+		touched[line - 1] = true
+	}
+
+	dropped := make([]bool, len(new))
+
+	for text, i in new {
+		dropped[i] = touched[i] && strings.trim_space(text) == "" && strings.trim_space(old[i]) != ""
+	}
+
+	out: [dynamic]string
+
+	for text, i in new {
+		if dropped[i] {
+			continue
+		}
+
+		line := strings.trim_right_space(text) if touched[i] else text
+		near := (i > 0 && dropped[i - 1]) || (i + 1 < len(new) && dropped[i + 1])
+
+		if near && strings.trim_space(line) == "" && len(out) == 0 {
+			continue
+		}
+
+		if near && strings.trim_space(line) == "" && len(out) > 0 {
+			previous := strings.trim_space(out[len(out) - 1])
+			following := ""
+
+			for j := i + 1; j < len(new); j += 1 {
+				if !dropped[j] {
+					following = strings.trim_space(new[j])
+					break
+				}
+			}
+
+			if previous == "" || strings.has_suffix(previous, "{") || strings.has_prefix(following, "}") {
+				continue
+			}
+		}
+
+		append(&out, line)
+	}
+
+	return strings.join(out[:], "\n")
+}
+
+STYLE_DETACH_HELPERS := [?]struct {
+	path: string,
+	name: string,
+} {
+	{"tests/e2e/async/stream_test.odin", "e2e_detach"},
+}
+
+style_detached :: proc(path: string, lines: []string, findings: ^[dynamic]Style_Finding) {
+	for line, i in lines {
+		code, _ := style_code(line)
+		trimmed := strings.trim_space(code)
+
+		if trimmed == "" {
+			continue
+		}
+
+		if style_thread_aliased(trimmed) {
+			append(findings, Style_Finding{line = i + 1, rule = STYLE_RULE_THREAD_ALIAS})
+			continue
+		}
+
+		if !style_self_cleaning(trimmed) && !style_positional_self_cleanup(lines, i) {
+			continue
+		}
+
+		name := style_enclosing_procedure(lines, i)
+		allowed := false
+
+		for helper in STYLE_DETACH_HELPERS {
+			if path == helper.path && name == helper.name {
+				allowed = true
+			}
+		}
+
+		if !allowed {
+			append(findings, Style_Finding{line = i + 1, rule = STYLE_RULE_DETACHED})
+		}
+	}
+}
+
+style_thread_aliased :: proc(code: string) -> bool {
+	if !style_starts_word(code, "import") || !strings.contains(code, "\"core:thread\"") {
+		return false
+	}
+
+	name := strings.trim_space(code[len("import"):strings.index(code, "\"core:thread\"")])
+
+	return name != "" && name != "thread"
+}
+
+style_enclosing_procedure :: proc(lines: []string, index: int) -> string {
+	for row := index; row >= 0; row -= 1 {
+		code, _ := style_code(lines[row])
+
+		if len(code) == 0 || style_is_space(code[0]) || code[0] == ')' {
+			continue
+		}
+
+		at := strings.index(code, ":: proc")
+
+		if at < 0 {
+			return ""
+		}
+
+		return strings.trim_space(code[:at])
+	}
+
+	return ""
+}
+
+style_self_cleaning :: proc(code: string) -> bool {
+	if strings.contains(code, "thread.run(") || strings.contains(code, "thread.run_with_") {
+		return true
+	}
+
+	if at := strings.index(code, ".Self_Cleanup"); at >= 0 {
+		rest := strings.trim_left_space(code[at + len(".Self_Cleanup"):])
+
+		if !style_starts_word(rest, "in") && !style_starts_word(rest, "not_in") {
+			return true
+		}
+	}
+
+	at := strings.index(code, "self_cleanup")
+
+	if at < 0 {
+		return false
+	}
+
+	rest := strings.trim_left_space(code[at + len("self_cleanup"):])
+
+	if !strings.has_prefix(rest, "=") || strings.has_prefix(rest, "==") {
+		return false
+	}
+
+	value := strings.trim_left_space(rest[1:])
+
+	return !style_starts_word(value, "false")
+}
+
+STYLE_THREAD_STARTS := [?]struct {
+	name:  string,
+	place: int,
+} {
+	{"create_and_start_with_poly_data4(", 7},
+	{"create_and_start_with_poly_data3(", 6},
+	{"create_and_start_with_poly_data2(", 5},
+	{"create_and_start_with_poly_data(", 4},
+	{"create_and_start_with_data(", 4},
+	{"create_and_start(", 3},
+}
+
+style_positional_self_cleanup :: proc(lines: []string, index: int) -> bool {
+	first, _ := style_code(lines[index])
+	place := -1
+	at := -1
+
+	for start in STYLE_THREAD_STARTS {
+		if found := strings.index(first, start.name); found >= 0 {
+			place, at = start.place, found + len(start.name)
+			break
+		}
+	}
+
+	if place < 0 {
+		return false
+	}
+
+	args := style_call_arguments(lines, index, at)
+
+	if len(args) <= place {
+		return false
+	}
+
+	for arg in args[:place + 1] {
+		if style_named_argument(arg) {
+			return false
+		}
+	}
+
+	return !style_starts_word(strings.trim_space(args[place]), "false")
+}
+
+style_call_arguments :: proc(lines: []string, index, at: int) -> []string {
+	args := make([dynamic]string, context.temp_allocator)
+	current := strings.builder_make(context.temp_allocator)
+	depth := 1
+
+	for row := index; row < len(lines) && depth > 0; row += 1 {
+		code, _ := style_code(lines[row])
+		text := code[at:] if row == index else code
+		quote: u8
+
+		for j := 0; j < len(text) && depth > 0; j += 1 {
+			c := text[j]
+
+			if quote != 0 {
+				strings.write_byte(&current, c)
+
+				if c == '\\' && j + 1 < len(text) {
+					j += 1
+					strings.write_byte(&current, text[j])
+				} else if c == quote {
+					quote = 0
+				}
+
+				continue
+			}
+
+			switch c {
+			case '"', '\'', '`':
+				quote = c
+			case '(', '[', '{':
+				depth += 1
+			case ')', ']', '}':
+				depth -= 1
+			case ',':
+				if depth == 1 {
+					append(&args, strings.clone(strings.to_string(current), context.temp_allocator))
+					strings.builder_reset(&current)
+					continue
+				}
+			}
+
+			if depth > 0 {
+				strings.write_byte(&current, c)
+			}
+		}
+
+		strings.write_byte(&current, ' ')
+	}
+
+	if last := strings.trim_space(strings.to_string(current)); last != "" {
+		append(&args, strings.clone(last, context.temp_allocator))
+	}
+
+	return args[:]
+}
+
+style_named_argument :: proc(arg: string) -> bool {
+	trimmed := strings.trim_space(arg)
+	equals := strings.index(trimmed, "=")
+
+	if equals <= 0 || strings.has_prefix(trimmed[equals:], "==") {
+		return false
+	}
+
+	name := strings.trim_space(trimmed[:equals])
+
+	for c in transmute([]u8)name {
+		if !style_is_word(c) {
+			return false
+		}
+	}
+
+	return true
+}
+
+style_fix_private :: proc(text: string) -> string {
+	findings: [dynamic]Style_Finding
+
+	return strings.join(style_private(style_lines(text), &findings), "\n")
+}
+
 style_fix_text :: proc(text: string, root: bool) -> string {
 	findings: [dynamic]Style_Finding
 	lines := style_lines(text)
@@ -144,7 +558,13 @@ style_lines :: proc(text: string) -> []string {
 	return strings.split(text, "\n")
 }
 
-// ---------------------------------------------------------------- lexing
+style_columns :: proc(lines: []string, findings: ^[dynamic]Style_Finding) {
+	for line, i in lines {
+		if style_width(line) > STYLE_COLUMNS {
+			append(findings, Style_Finding{line = i + 1, rule = STYLE_RULE_COLUMNS})
+		}
+	}
+}
 
 style_is_space :: proc(c: u8) -> bool {
 	return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'
@@ -154,7 +574,6 @@ style_is_word :: proc(c: u8) -> bool {
 	return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
 }
 
-// s starts with the word w, not with a longer identifier.
 style_starts_word :: proc(s, w: string) -> bool {
 	if !strings.has_prefix(s, w) {
 		return false
@@ -163,7 +582,6 @@ style_starts_word :: proc(s, w: string) -> bool {
 	return len(s) == len(w) || !style_is_word(s[len(w)])
 }
 
-// The word w occurs in s at from or later, standing alone.
 style_has_word :: proc(s, w: string, from := 0) -> bool {
 	for at := from; at + len(w) <= len(s); at += 1 {
 		if s[at:at + len(w)] != w {
@@ -208,7 +626,6 @@ style_width :: proc(s: string) -> int {
 	return column
 }
 
-// Lines inside a block comment or a multi-line raw string.
 style_protected :: proc(lines: []string) -> []bool {
 	protected := make([]bool, len(lines))
 	block := 0
@@ -290,7 +707,6 @@ style_protected :: proc(lines: []string) -> []bool {
 	return protected
 }
 
-// line split at a // outside strings.
 style_code :: proc(line: string) -> (code, comment: string) {
 	quote: u8
 	j := 0
@@ -326,7 +742,6 @@ style_code :: proc(line: string) -> (code, comment: string) {
 	return line, ""
 }
 
-// text split at || outside brackets and strings, each part trimmed.
 style_split_or :: proc(text: string) -> [dynamic]string {
 	parts: [dynamic]string
 	depth := 0
@@ -373,7 +788,6 @@ style_split_or :: proc(text: string) -> [dynamic]string {
 	return parts
 }
 
-// text with everything inside brackets and strings blanked out.
 style_top_level :: proc(text: string) -> string {
 	out := make([]u8, len(text))
 	depth := 0
@@ -448,8 +862,6 @@ style_jump :: proc(s: string) -> bool {
 	return style_starts_word(s, "return") || style_starts_word(s, "break") || style_starts_word(s, "continue")
 }
 
-// ---------------------------------------------------------------- private
-
 style_private :: proc(lines: []string, findings: ^[dynamic]Style_Finding) -> []string {
 	protected := style_protected(lines)
 	out: [dynamic]string
@@ -469,7 +881,7 @@ style_private :: proc(lines: []string, findings: ^[dynamic]Style_Finding) -> []s
 
 		open := strings.index(code, "@(")
 
-		if open < 0 {
+		if open < 0 || strings.trim_space(code[:open]) != "" {
 			append(&out, line)
 			continue
 		}
@@ -519,8 +931,6 @@ style_private :: proc(lines: []string, findings: ^[dynamic]Style_Finding) -> []s
 	return out[:]
 }
 
-// ---------------------------------------------------------------- guards
-
 style_stop :: proc(s: string) -> bool {
 	for word in ([]string{ "if", "for", "switch", "return", "case" }) {
 		if style_starts_word(s, word) {
@@ -531,7 +941,6 @@ style_stop :: proc(s: string) -> bool {
 	return false
 }
 
-// The { that matches the } that ends code, or -1.
 style_matching_open :: proc(code: string) -> int {
 	depth := 0
 
@@ -551,7 +960,6 @@ style_matching_open :: proc(code: string) -> int {
 	return -1
 }
 
-// A clause too wide for one line, laid out by bracket depth.
 style_layout :: proc(parts: []string, indent: string) -> [dynamic]string {
 	out: [dynamic]string
 	depth := 0
@@ -628,8 +1036,6 @@ style_guards :: proc(lines: []string, findings: ^[dynamic]Style_Finding) -> []st
 	return out[:]
 }
 
-// The guards the if at lines[i] becomes, and the index after it; ok is false
-// when it is not a wrapped || guard.
 style_guard_split :: proc(lines: []string, protected: []bool, i: int) -> (next: int, emitted: [dynamic]string, ok: bool) {
 	n := len(lines)
 	indent := style_indent(lines[i])
@@ -802,10 +1208,6 @@ style_guard_split :: proc(lines: []string, protected: []bool, i: int) -> (next: 
 	return k + 1, emitted, true
 }
 
-// ---------------------------------------------------------------- braces
-
-// The end of the literal that starts at text[at], or -1 when it does not
-// close: a string, a raw string or a rune in code, a quoted run in a comment.
 style_literal_end :: proc(text: string, at: int, comment: bool) -> int {
 	c := text[at]
 
@@ -844,8 +1246,6 @@ style_literal_end :: proc(text: string, at: int, comment: bool) -> int {
 	return -1
 }
 
-// {a=b, c=d} written as {a = b, c = d}: a field name at the start of the
-// literal or after a comma.
 style_space_fields :: proc(content: string) -> string {
 	out := strings.builder_make()
 	start := true
@@ -913,7 +1313,6 @@ style_space_part :: proc(part: string, comment: bool) -> string {
 			continue
 		}
 
-		// The next brace outside literals: a } closes an innermost pair.
 		k := j + 1
 
 		for k < len(part) && part[k] != '{' && part[k] != '}' {
@@ -977,8 +1376,6 @@ style_braces :: proc(lines: []string, root: bool, findings: ^[dynamic]Style_Find
 	return out
 }
 
-// ---------------------------------------------------------------- blank lines
-
 style_closer :: proc(s: string) -> bool {
 	if s == "" || (s[0] != '}' && s[0] != ')' && s[0] != ']') {
 		return false
@@ -997,7 +1394,6 @@ style_case :: proc(s: string) -> bool {
 	return strings.has_prefix(s, "case ") || strings.has_prefix(s, "case:")
 }
 
-// A one-line := declaration.
 style_declaration :: proc(code: string) -> bool {
 	for word in ([]string{ "if", "for", "switch", "when", "case", "defer", "return", "else" }) {
 		if style_starts_word(code, word) {
@@ -1034,7 +1430,6 @@ style_step :: proc(s: string) -> bool {
 	return false
 }
 
-// A single-line if whose body is one return, break or continue.
 style_guard_line :: proc(code: string) -> bool {
 	if !style_starts_word(code, "if") || !strings.has_suffix(code, "}") {
 		return false

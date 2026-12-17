@@ -33,7 +33,6 @@ Client :: struct {
 	wrapped_signal:                                                  int,
 	handshake_finished:                                              bool,
 	hs_error, request_error:                                         Outcome,
-	// What the handshake reported: nil, or why the peer was not accepted.
 	tls_error:                                                       tls.Error,
 	coordinator:                                                     ^Coordinator,
 	read_submitting:                                                 bool,
@@ -60,7 +59,6 @@ Client :: struct {
 	elapsed:                                                         i64,
 }
 
-// How an operation ended, as the gate reads it.
 Outcome :: enum {
 	None,
 	Timeout,
@@ -101,7 +99,6 @@ handshake_done :: proc(op: ^tls.Async_Handshake_Operation) {
 		assert(!tls.async_connection_state(&s.protocol).handshake_complete)
 
 		if s.mode == .Wrong_Host || s.mode == .Wrong_Root {
-			// A name the certificate does not cover, or a chain to no trusted root.
 			expected := tls.Protocol_Error.Bad_Certificate if s.mode == .Wrong_Host else .Unknown_Ca
 			assert(s.tls_error == expected)
 		}

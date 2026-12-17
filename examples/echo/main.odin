@@ -89,7 +89,6 @@ echo :: proc(data: rawptr) -> async.Resume_Result {
 }
 
 dispose_connection :: proc(data: rawptr) {
-	// The library has already closed task-owned sockets and removed I/O watches.
 	free(cast(^Connection)data)
 }
 
@@ -142,7 +141,6 @@ main :: proc() {
 	fmt.printf("ready %d\n", endpoint.port)
 	os.flush(os.stdout)
 
-	// The controller can block; pool callbacks use nonblocking I/O only.
 	stop: [1]byte
 	os.read(os.stdin, stop[:])
 	async.shutdown(&runtime)

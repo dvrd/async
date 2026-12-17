@@ -42,7 +42,8 @@ raw_body_worker :: proc(s: ^Raw_Body_Server) {
 				continue
 			}
 
-			for &slot in p.in_streams {
+			for slot_at in 0 ..< LIVE_STREAMS {
+				slot := live_slot_at(p, slot_at) or_continue
 				if !slot.ready || slot.released || slot.response_at < slot.response_n {
 					continue
 				}
@@ -78,7 +79,7 @@ raw_body_worker :: proc(s: ^Raw_Body_Server) {
 				_, e := quic.write(&p.transport, slot.id, nil, true)
 
 				if e == .None {
-					slot.request.completed = true; slot.sent = true; live_release(p, &slot)
+					slot.request.completed = true; slot.sent = true; live_release(p, slot, .Completed)
 				}
 			}
 		}
@@ -108,13 +109,6 @@ large_sink_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, Body_S
 		}
 	}; p.bytes += u64(len(chunk)); return len(chunk), .Ready
 }
-// How long a 128 KiB exchange of these tests may take, and how long the
-// incremental upload may go without moving its body on: hang guards, not
-// throughput bounds. The incremental upload writes 256 octets a turn and a
-// turn waits up to the lane's receive timeout (40 ms) for the server's ACKs,
-// so a loaded host stretches its 512 turns from 1.6 s to over 20 s (at load
-// 330-390 it moved about 5.5 KiB/s, 45 ms a turn) while every turn makes
-// progress. curl gets 60 s (--max-time) for the same reason.
 LARGE_DATA_WAIT :: 30 * time.Second
 
 @(test)
@@ -161,7 +155,9 @@ h3_native_wire_streams_single_128k_data_frame_into_pending_sink :: proc(t: ^test
 		write = large_sink_write,
 	}
 
-	result := client_exchange_request(
+	result: Client_Result
+	client_exchange_request(
+		&result,
 		{net.IP4_Loopback, port},
 		"synthetic.invalid",
 		{
@@ -188,7 +184,6 @@ h3_native_wire_streams_single_128k_data_frame_into_pending_sink :: proc(t: ^test
 
 @(test)
 h3_independent_curl_reads_single_large_data_frame :: proc(t: ^testing.T) {
-	// curl's --max-time is 90 s for each of its runs, a hang guard.
 	testing.set_fail_timeout(t, 240 * time.Second)
 	peer_path, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
@@ -294,9 +289,6 @@ h3_native_wire_accepts_large_single_request_data_frame_incrementally :: proc(t: 
 		get_certificate      = h3_test_get_certificate,
 		get_certificate_user = store,
 		max_request_body = 256 * 1024,
-		// Not under test: the upload's own guard (LARGE_DATA_WAIT without
-		// progress) bounds it, and at 5.5 KiB/s or less under load it can
-		// outlast the default 30 s request budget.
 		request_timeout  = 10 * LARGE_DATA_WAIT,
 		on_request       = large_request_handler,
 		on_request_user  = s,
@@ -323,7 +315,9 @@ h3_native_wire_accepts_large_single_request_data_frame_incrementally :: proc(t: 
 	defer tls.cert_pool_destroy(&roots)
 	pool: Pool
 	defer pool_close(&pool)
-	first := pool_exchange_request(
+	first: Client_Result
+	pool_exchange_request(
+		&first,
 		&pool,
 		{net.IP4_Loopback, port},
 		"synthetic.invalid",
@@ -350,7 +344,7 @@ h3_native_wire_accepts_large_single_request_data_frame_incrementally :: proc(t: 
 		authority = "synthetic.invalid",
 	}
 
-	c.deadline = time.time_add(time.now(), LARGE_DATA_WAIT)
+	c.deadline = time.tick_add(time.tick_now(), LARGE_DATA_WAIT)
 	fields := []Field {
 		{":method", "POST", false},
 		{":scheme", "https", false},
@@ -397,9 +391,8 @@ h3_native_wire_accepts_large_single_request_data_frame_incrementally :: proc(t: 
 			}
 		}
 
-		// The guard counts from the last turn that moved the upload on.
 		if at + body + int(fin) != before {
-			c.deadline = time.time_add(time.now(), LARGE_DATA_WAIT)
+			c.deadline = time.tick_add(time.tick_now(), LARGE_DATA_WAIT)
 		}
 
 		if !client_pump(c) {

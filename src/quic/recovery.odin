@@ -1,5 +1,7 @@
 package quic
 
+import "base:intrinsics"
+
 peer_completed :: proc(m: ^Recovery) -> bool {
 	if m.role == .Server {
 		return true
@@ -60,16 +62,12 @@ recovery_saturating_add :: proc(a, b: i64) -> i64 {
 	return a + b
 }
 
-// Every event procedure that is handed a time records it, so an event that
-// is not (keys discarded, the handshake armed) happens at the latest one.
 observe_time :: proc(m: ^Recovery, now: i64) {
 	if now > m.clock {
 		m.clock = now
 	}
 }
 
-// The events at which RFC 9002 calls SetLossDetectionTimer anchor the
-// anti-deadlock timer, which then runs one PTO from that event.
 rearm_timer :: proc(m: ^Recovery) {
 	m.timer_anchor = m.clock
 	m.has_timer_anchor = true
@@ -131,7 +129,11 @@ pto_duration :: proc(m: ^Recovery, space: Space) -> i64 {
 	return duration
 }
 
-recovery_loss_detection_timer :: proc(m: ^Recovery, now: i64, allow_application_pto: bool = true) -> Recovery_Timer {
+recovery_loss_detection_timer :: proc(
+	m: ^Recovery,
+	now: i64,
+	allow_application_pto: bool = true,
+) -> Recovery_Timer {
 	if m == nil || !m.initialized || m.closed {
 		return {}
 	}
@@ -171,16 +173,18 @@ recovery_loss_detection_timer :: proc(m: ^Recovery, now: i64, allow_application_
 			sp = .Handshake
 		}
 
-		// From the event that armed it (RFC 9002 Appendix A.8), so a later
-		// query does not push it back. A model with no such event yet runs
-		// from the query.
 		from := now
 
 		if m.has_timer_anchor {
 			from = m.timer_anchor
 		}
 
-		return { armed = true, at = recovery_saturating_add(from, pto_duration(m, sp)), space = sp, kind = kind }
+		return {
+			armed = true,
+			at = recovery_saturating_add(from, pto_duration(m, sp)),
+			space = sp,
+			kind = kind,
+		}
 	}
 
 	best: i64
@@ -242,8 +246,22 @@ loss_delay :: proc(m: ^Recovery) -> i64 {
 }
 
 retire_packet :: proc(m: ^Recovery, space, index: int) -> Recovery_Packet {
+	assert(m.packets[space][index].active)
+	packet_order_remove(m, space, index)
+
+	return retire_held(m, space, index)
+}
+
+retire_held :: proc(m: ^Recovery, space, index: int) -> Recovery_Packet {
 	p := &m.packets[space][index]
+	assert(p.active)
 	copy := p^
+
+	if p.stream_slot >= 0 {
+		s := stream_at(m, p.stream_slot)
+		assert(s.active && s.packets > 0, "a stream lost count of its packets")
+		s.packets -= 1
+	}
 
 	if p.in_flight && p.path_epoch == m.path_epoch && p.path == m.path {
 		m.bytes_in_flight -= p.sent_bytes
@@ -264,7 +282,146 @@ retire_packet :: proc(m: ^Recovery, space, index: int) -> Recovery_Packet {
 
 	p^ = {}
 	p.stream_slot = -1
+	m.packet_active[space] &~= u64(1) << uint(index)
 	return copy
+}
+
+packet_order_add :: proc(m: ^Recovery, space, slot: int) {
+	n := m.order_n[space]
+	assert(slot >= 0 && slot < len(m.packets[space]) && m.packets[space][slot].active)
+	assert(n < len(m.packets[space]), "the order holds a packet no longer held")
+	assert(
+		n == 0 || packet_order_number(m, space, n - 1) < m.packets[space][slot].number,
+		"a packet numbered out of order",
+	)
+	m.order_slot[space][n] = u8(slot)
+	m.order_n[space] = n + 1
+}
+
+packet_order_remove :: proc(m: ^Recovery, space, slot: int) {
+	n := m.order_n[space]
+	k := packet_order_search(m, space, 0, m.packets[space][slot].number)
+	assert(k < n && int(m.order_slot[space][k]) == slot, "a packet held is not in the order")
+	ack_step(n - 1 - k)
+	copy(m.order_slot[space][k:n - 1], m.order_slot[space][k + 1:n])
+	m.order_n[space] = n - 1
+}
+
+packet_order_compact :: proc(m: ^Recovery, space, from: int) {
+	kept := from
+
+	for k in from ..< m.order_n[space] {
+		ack_step()
+		slot := m.order_slot[space][k]
+
+		if m.packets[space][slot].active {
+			m.order_slot[space][kept] = slot
+			kept += 1
+		}
+	}
+
+	m.order_n[space] = kept
+}
+
+packet_order_number :: proc(m: ^Recovery, space, k: int) -> u64 {
+	return m.packets[space][m.order_slot[space][k]].number
+}
+
+packet_order_search :: proc(m: ^Recovery, space, at: int, number: u64) -> int {
+	assert(at >= 0 && at <= m.order_n[space])
+	lo, hi := at, m.order_n[space]
+
+	for lo < hi {
+		ack_step()
+		mid := lo + (hi - lo) / 2
+
+		if packet_order_number(m, space, mid) < number {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+
+	assert(lo == m.order_n[space] || packet_order_number(m, space, lo) >= number)
+	return lo
+}
+
+packet_order_valid :: proc(m: ^Recovery, space: int) -> bool {
+	held := 0
+
+	for p in m.packets[space] {
+		held += 1 if p.active else 0
+	}
+
+	ok := m.order_n[space] == held
+
+	for k in 0 ..< m.order_n[space] {
+		ok = ok && m.packets[space][m.order_slot[space][k]].active
+		if k > 0 {
+			ok = ok && packet_order_number(m, space, k - 1) < packet_order_number(m, space, k)
+		}
+	}
+
+	return ok
+}
+
+recovery_find_packet :: proc(m: ^Recovery, space: int, number: u64) -> int {
+	k := packet_order_search(m, space, 0, number)
+
+	if k == m.order_n[space] || packet_order_number(m, space, k) != number {
+		return -1
+	}
+
+	return int(m.order_slot[space][k])
+}
+
+recovery_last_packet :: proc(m: ^Recovery, space: int, number: u64) -> int {
+	n := m.order_n[space]
+
+	if n == 0 || packet_order_number(m, space, n - 1) != number {
+		return -1
+	}
+
+	return int(m.order_slot[space][n - 1])
+}
+
+Packet_Walk :: struct {
+	space:  int,
+	ranges: [][2]u64,
+	next:   int,
+	at:     int,
+	high:   u64,
+	open:   bool,
+}
+
+packet_walk_start :: proc(space: int, ranges: [][2]u64) -> Packet_Walk {
+	return { space = space, ranges = ranges, next = len(ranges) - 1 }
+}
+
+packet_walk_next :: proc(m: ^Recovery, w: ^Packet_Walk) -> (slot: int, ok: bool) {
+	for {
+		if !w.open {
+			if w.next < 0 {
+				return -1, false
+			}
+
+			r := w.ranges[w.next]
+			assert(r[0] <= r[1])
+			assert(w.next == len(w.ranges) - 1 || r[0] > w.ranges[w.next + 1][1])
+			w.at = packet_order_search(m, w.space, w.at, r[0])
+			w.high = r[1]
+			w.open = true
+			w.next -= 1
+		}
+
+		if w.at < m.order_n[w.space] && packet_order_number(m, w.space, w.at) <= w.high {
+			ack_step()
+			w.at += 1
+			return int(m.order_slot[w.space][w.at - 1]), true
+		}
+
+		w.open = false
+	}
 }
 
 update_rtt :: proc(m: ^Recovery, now, ack_delay: i64, sent_at: i64) {
@@ -302,7 +459,6 @@ update_rtt :: proc(m: ^Recovery, now, ack_delay: i64, sent_at: i64) {
 		adjusted = m.latest_rtt - delay
 	}
 
-	// rttvar uses the previous smoothed_rtt, matching Appendix A.7's order.
 	diff := m.smoothed_rtt - adjusted
 
 	if diff < 0 {
@@ -313,7 +469,12 @@ update_rtt :: proc(m: ^Recovery, now, ack_delay: i64, sent_at: i64) {
 	m.smoothed_rtt = (7 * m.smoothed_rtt + adjusted) / 8
 }
 
-detect_lost :: proc(m: ^Recovery, now: i64, space: int, lost_out: []u64) -> (n: int, err: Recovery_Error) {
+detect_lost :: proc(
+	m: ^Recovery,
+	now: i64,
+	space: int,
+	lost_out: []u64,
+) -> (n: int, err: Recovery_Error) {
 	if lost_out != nil && len(lost_out) < len(m.packets[space]) {
 		return 0, .Destination_Undersized
 	}
@@ -326,20 +487,27 @@ detect_lost :: proc(m: ^Recovery, now: i64, space: int, lost_out: []u64) -> (n: 
 
 	delay := loss_delay(m)
 	lost_before := now - delay
-	lost: [K_MAX_PACKETS_PER_SPACE]int
+	lost: [K_MAX_PACKETS_PER_SPACE]u8
 	count := 0
+	from := 0
 
-	for p, i in m.packets[space] {
-		if !p.active || p.number > sp.largest_acked {
-			continue
+	for k in 0 ..< m.order_n[space] {
+		ack_step()
+		i := int(m.order_slot[space][k])
+		p := m.packets[space][i]
+
+		if p.number > sp.largest_acked {
+			break
 		}
 
 		by_pn :=
-			p.number <= max(u64) - u64(K_PACKET_THRESHOLD) && sp.largest_acked >= p.number + u64(K_PACKET_THRESHOLD)
+			p.number <= max(u64) - u64(K_PACKET_THRESHOLD) &&
+				sp.largest_acked >= p.number + u64(K_PACKET_THRESHOLD)
 		by_time := p.sent_at <= lost_before
 
 		if by_pn || by_time {
-			lost[count] = i
+			from = k if count == 0 else from
+			lost[count] = u8(i)
 			count += 1
 			continue
 		}
@@ -352,12 +520,16 @@ detect_lost :: proc(m: ^Recovery, now: i64, space: int, lost_out: []u64) -> (n: 
 		}
 	}
 
-	copies: [K_MAX_PACKETS_PER_SPACE]Recovery_Packet
+	copies: [K_MAX_PACKETS_PER_SPACE]Recovery_Packet = ---
 	for i in 0 ..< count {
-		copies[i] = retire_packet(m, space, lost[i])
+		copies[i] = retire_held(m, space, int(lost[i]))
 		if lost_out != nil {
 			lost_out[i] = copies[i].number
 		}
+	}
+
+	if count > 0 {
+		packet_order_compact(m, space, from)
 	}
 
 	on_packets_lost_cc(m, now, copies[:count])
@@ -379,16 +551,18 @@ recovery_acknowledge :: proc(
 ) {
 	ranges := [1][2]u64{{ smallest, largest }}
 
-	return recovery_acknowledge_ranges(m, now, space, ranges[:], ack_delay, has_ecn, ecn_ce, lost_out)
+	return recovery_acknowledge_ranges(
+		m,
+		now,
+		space,
+		ranges[:],
+		ack_delay,
+		has_ecn,
+		ecn_ce,
+		lost_out,
+	)
 }
 
-// Applies one ACK frame. ranges are its acknowledged intervals {smallest,
-// largest}, the one holding the frame's Largest Acknowledged first, as the
-// frame lists them. The frame takes at most one RTT sample: only when its
-// largest acknowledged packet is newly acknowledged and some packet it newly
-// acknowledges is ack-eliciting, with ack_delay (RFC 9002 section 5.1). Every
-// range is retired before loss detection runs, so a packet a lower range
-// acknowledges is never declared lost by the same frame.
 recovery_acknowledge_ranges :: proc(
 	m: ^Recovery,
 	now: i64,
@@ -416,12 +590,14 @@ recovery_acknowledge_ranges :: proc(
 
 	largest := ranges[0][1]
 
-	for r in ranges {
+	for r, i in ranges {
 		if r[1] < r[0] {
 			return 0, .Invalid_Input
 		}
 
-		largest = max(largest, r[1])
+		if i > 0 && r[1] >= ranges[i - 1][0] {
+			return 0, .Invalid_Input
+		}
 	}
 
 	si := int(space)
@@ -446,57 +622,51 @@ recovery_acknowledge_ranges :: proc(
 		m.peer_validated_us = true
 	}
 
-	acked: [K_MAX_PACKETS_PER_SPACE]Recovery_Packet
+	if has_ecn && ecn_ce > m.ecn_ce[si] {
+		m.ecn_ce[si] = ecn_ce
+		on_ecn_congestion(m, now, si, largest)
+	}
+
+	when ODIN_TEST {
+		expected := acked_by_scan(m, si, ranges)
+	}
+
+	acked: [K_MAX_PACKETS_PER_SPACE]Recovery_Packet = ---
+	slots: [K_MAX_PACKETS_PER_SPACE]u8 = ---
 	acked_n := 0
+	walk := packet_walk_start(si, ranges)
 
-	for p, i in m.packets[si] {
-		if !p.active {
-			continue
+	for slot in packet_walk_next(m, &walk) {
+		assert(acked_n < len(acked))
+		slots[acked_n] = u8(slot)
+		acked_n += 1
+	}
+
+	if acked_n > 0 {
+		from := packet_order_search(m, si, 0, m.packets[si][slots[0]].number)
+
+		for i in 0 ..< acked_n {
+			acked[i] = retire_held(m, si, int(slots[i]))
 		}
 
-		for r in ranges {
-			if p.number >= r[0] && p.number <= r[1] {
-				acked[acked_n] = p
-				acked_n += 1
-				retire_packet(m, si, i)
-				break
-			}
-		}
+		packet_order_compact(m, si, from)
+	}
+
+	when ODIN_TEST {
+		assert(acked_n == expected, "the order missed an acknowledged packet")
 	}
 
 	if acked_n == 0 {
-		// A frame that newly acknowledges nothing keeps the PTO backoff (RFC
-		// 9002 Appendix A.7 returns before the reset), so a repeated old ACK
-		// cannot hold this endpoint at the base PTO.
 		return detect_lost(m, now, si, lost_out)
 	}
 
-	for &p in m.packets[si] {
-		if !p.active {
-			continue
-		}
-
-		for i in 0 ..< acked_n {
-			a := acked[i]
-
-			if a.number > p.number && (!p.acked_after || a.sent_at < p.acked_after_at) {
-				p.acked_after = true
-				p.acked_after_at = a.sent_at
-			}
-		}
-	}
-
-	largest_i := 0
+	note_acked_after(m, si, acked[:acked_n])
+	largest_i := acked_n - 1
 	eliciting := false
 
 	for i in 0 ..< acked_n {
-		if acked[i].number >= acked[largest_i].number {
-			largest_i = i
-		}
-
-		if acked[i].ack_eliciting {
-			eliciting = true
-		}
+		ack_step()
+		eliciting ||= acked[i].ack_eliciting
 	}
 
 	if eliciting &&
@@ -506,22 +676,17 @@ recovery_acknowledge_ranges :: proc(
 		update_rtt(m, now, ack_delay, acked[largest_i].sent_at)
 	}
 
-	if has_ecn && (!m.has_ecn[si] || ecn_ce > m.ecn_ce[si]) {
-		m.has_ecn[si] = true
-		m.ecn_ce[si] = ecn_ce
-		if acked[largest_i].number == largest &&
-		   acked[largest_i].path_epoch == m.path_epoch &&
-		   acked[largest_i].path == m.path {
-			on_congestion_event(m, now, acked[largest_i].sent_at)
-		}
-	}
-
 	lost_n, err = detect_lost(m, now, si, lost_out)
 	if err != .None {
 		return lost_n, err
 	}
 
 	for i in 0 ..< acked_n {
+		ack_step()
+		if acked[i].sent_bytes > K_MIN_INITIAL_DATAGRAM {
+			m.oversize_lost = 0
+		}
+
 		if acked[i].path_epoch == m.path_epoch && acked[i].path == m.path {
 			on_packet_acked_cc(m, acked[i].sent_at, acked[i].sent_bytes)
 		}
@@ -535,6 +700,69 @@ recovery_acknowledge_ranges :: proc(
 
 	rearm_timer(m)
 	return lost_n, .None
+}
+
+note_acked_after :: proc(m: ^Recovery, space: int, acked: []Recovery_Packet) {
+	earliest: [K_MAX_PACKETS_PER_SPACE]i64 = ---
+	n := len(acked)
+	assert(n > 0 && n <= len(earliest))
+	earliest[n - 1] = acked[n - 1].sent_at
+
+	for i := n - 2; i >= 0; i -= 1 {
+		ack_step()
+		assert(acked[i].number < acked[i + 1].number)
+		earliest[i] = min(acked[i].sent_at, earliest[i + 1])
+	}
+
+	top := acked[n - 1].number
+	j := 0
+
+	for k in 0 ..< m.order_n[space] {
+		number := packet_order_number(m, space, k)
+
+		if number >= top {
+			break
+		}
+
+		ack_step()
+		for acked[j].number < number {
+			ack_step()
+			j += 1
+		}
+
+		p := &m.packets[space][m.order_slot[space][k]]
+
+		if !p.acked_after || earliest[j] < p.acked_after_at {
+			p.acked_after = true
+			p.acked_after_at = earliest[j]
+		}
+	}
+
+	when ODIN_TEST {
+		for p in m.packets[space] {
+			for a in acked {
+				if p.active && a.number > p.number {
+					assert(p.acked_after && p.acked_after_at <= a.sent_at)
+				}
+			}
+		}
+	}
+}
+
+when ODIN_TEST {
+	acked_by_scan :: proc(m: ^Recovery, space: int, ranges: [][2]u64) -> int {
+		count := 0
+
+		for p in m.packets[space] {
+			for r in ranges {
+				if p.active && p.number >= r[0] && p.number <= r[1] {
+					count += 1
+				}
+			}
+		}
+
+		return count
+	}
 }
 
 recovery_on_timeout :: proc(
@@ -564,34 +792,30 @@ recovery_on_timeout :: proc(
 		return lost_n, .Loss, err
 	}
 
-	m.pto_count += 1
-	probe_room(m, int(timer.space))
-	rearm_timer(m)
-	return 0, timer.kind, .None
-}
-
-// A PTO sends an ack-eliciting probe (RFC 9002 section 6.2.4), which needs a
-// free packet slot in its space. When every slot holds a packet in flight
-// whose acknowledgement was lost, the oldest gives its slot up as a lost
-// packet does, and its frames are sent again: otherwise no probe could go
-// out, the peer, which acknowledged those packets already, would have
-// nothing to answer, and the connection would wait out its idle timeout.
-probe_room :: proc(m: ^Recovery, space: int) {
-	if free_packet(m, space) >= 0 {
-		return
+	if lost_out != nil && len(lost_out) < len(m.packets[int(timer.space)]) {
+		return 0, timer.kind, .Destination_Undersized
 	}
 
-	oldest := -1
-
-	for p, i in m.packets[space] {
-		if p.active && (oldest < 0 || p.number < m.packets[space][oldest].number) {
-			oldest = i
+	m.pto_count += 1
+	if number, retired := probe_room(m, int(timer.space)); retired {
+		lost_n = 1
+		if lost_out != nil {
+			lost_out[0] = number
 		}
 	}
 
-	if oldest >= 0 {
-		_ = retire_packet(m, space, oldest)
+	rearm_timer(m)
+	return lost_n, timer.kind, .None
+}
+
+probe_room :: proc(m: ^Recovery, space: int) -> (number: u64, retired: bool) {
+	if m.order_n[space] < len(m.packets[space]) {
+		return 0, false
 	}
+
+	oldest := retire_packet(m, space, int(m.order_slot[space][0]))
+
+	return oldest.number, true
 }
 
 recovery_discard_space :: proc(m: ^Recovery, space: Space) -> Recovery_Error {
@@ -615,14 +839,14 @@ recovery_discard_space :: proc(m: ^Recovery, space: Space) -> Recovery_Error {
 			copy := retire_packet(m, si, i)
 
 			if copy.stream_slot >= 0 {
-				// Key discard abandons this space's payload count.
-				if copy.stream_slot < len(m.streams) && m.streams[copy.stream_slot].active {
-					sub_send_retained(m, &m.streams[copy.stream_slot], copy.stream_bytes)
+				if copy.stream_slot < stream_slots(m) && stream_at(m, copy.stream_slot).active {
+					sub_send_retained(m, stream_at(m, copy.stream_slot), copy.stream_bytes)
 				}
 			}
 		}
 	}
 
+	assert(m.order_n[si] == 0)
 	sp.discarded = true
 	sp.has_loss_at = false
 	sp.ack_eliciting_flight = 0
@@ -670,11 +894,6 @@ recovery_reject_zero_rtt :: proc(m: ^Recovery) -> Recovery_Error {
 	return .None
 }
 
-// RFC 9002 section 7.7: "Senders MUST either use pacing or limit such bursts.
-// Senders SHOULD limit bursts to the initial congestion window". The pacer is
-// a token bucket that holds the initial window and refills at N = 5/4 times
-// the congestion window per smoothed RTT, the rate section 7.7 suggests. A
-// sender that has been idle starts with a full bucket, one initial window.
 pacer_refill :: proc(m: ^Recovery, now: i64) {
 	if m.pacer_at < 0 || now < m.pacer_at {
 		m.pacer_at = max(m.pacer_at, now)
@@ -685,8 +904,7 @@ pacer_refill :: proc(m: ^Recovery, now: i64) {
 	elapsed := now - m.pacer_at
 	srtt := max(m.smoothed_rtt, 1)
 	cwnd := i64(max(m.congestion_window, 1))
-	// From 4/5 of an RTT on the refill is at least one window, so the bucket
-	// is full whatever the arithmetic would say.
+
 	if elapsed >= srtt || elapsed > max(i64) / (5 * cwnd) {
 		m.pacer_tokens = capacity
 		m.pacer_at = now
@@ -696,7 +914,6 @@ pacer_refill :: proc(m: ^Recovery, now: i64) {
 	add := elapsed * 5 * cwnd / (4 * srtt)
 
 	if add <= 0 {
-		// Keep the elapsed time: a slow rate still adds up.
 		return
 	}
 
@@ -704,14 +921,53 @@ pacer_refill :: proc(m: ^Recovery, now: i64) {
 	m.pacer_at = now
 }
 
-// When a packet the pacer held back may go: once a full datagram's worth of
-// tokens has come in. Not armed while nothing waits for the pacer.
+recovery_mtu_probe_ready :: proc(m: ^Recovery, now: i64, size: int) -> bool {
+	if m.bytes_in_flight > m.congestion_window - size {
+		return false
+	}
+
+	pacer_refill(m, now)
+
+	return m.pacer_tokens >= initial_window(m.max_datagram_size)
+}
+
+recovery_mtu_probe_wait :: proc(m: ^Recovery) {
+	if m.pacer_blocked {
+		return
+	}
+
+	m.pacer_blocked = true
+	m.pacer_need = initial_window(m.max_datagram_size)
+	m.pacer_probe = true
+}
+
+PACER_BATCH :: 10
+
+pacer_batch :: proc(m: ^Recovery, ready: int) {
+	if !m.pacer_blocked || m.pacer_urgent || m.pacer_probe {
+		return
+	}
+
+	batch := min(
+		PACER_BATCH * m.max_datagram_size,
+		initial_window(m.max_datagram_size),
+		m.congestion_window - m.bytes_in_flight,
+		ready,
+	)
+
+	if m.role == .Server && !m.address_validated {
+		batch = min(batch, recovery_amplification_budget(m))
+	}
+
+	m.pacer_need = max(m.pacer_need, batch)
+}
+
 recovery_pacing_timer :: proc(m: ^Recovery) -> (at: i64, armed: bool) {
 	if m == nil || !m.initialized || m.closed || !m.pacer_blocked || m.pacer_at < 0 {
 		return 0, false
 	}
 
-	need := i64(m.max_datagram_size - m.pacer_tokens)
+	need := i64(max(m.pacer_need, m.max_datagram_size) - m.pacer_tokens)
 
 	if need <= 0 {
 		return m.pacer_at, true
@@ -728,10 +984,9 @@ recovery_pacing_timer :: proc(m: ^Recovery) -> (at: i64, armed: bool) {
 	return recovery_saturating_add(m.pacer_at, max(wait, 1)), true
 }
 
-// The idle floor uses the current RTT-based PTO, independently of loss backoff.
 recovery_base_pto :: proc(m: ^Recovery, space: Space = .Application) -> i64 {
 	if m == nil || !m.initialized {
-		return 1000
+		return 1000 * MICROS
 	}
 
 	varied := max(m.granularity, 4 * min(m.rttvar, max(i64) / 4))
@@ -744,19 +999,45 @@ recovery_base_pto :: proc(m: ^Recovery, space: Space = .Application) -> i64 {
 	return max(result, m.granularity)
 }
 
+on_ecn_congestion :: proc(m: ^Recovery, now: i64, space: int, largest: u64) -> bool {
+	if largest < m.spaces[space].path_first {
+		return false
+	}
+
+	slot := recovery_find_packet(m, space, largest)
+
+	if slot >= 0 && m.packets[space][slot].off_network {
+		return false
+	}
+
+	if m.in_recovery && largest < m.recovery_first[space] {
+		return false
+	}
+
+	enter_recovery(m, now)
+	m.ecn_congestion_events += 1
+	return true
+}
+
 in_recovery_at :: proc(m: ^Recovery, sent_at: i64) -> bool {
 	return m.in_recovery && sent_at <= m.recovery_start
 }
 
-// RFC 9002 Appendix B.6. Half the congestion window, not bytes in flight.
-// in_recovery stays set so a later loss of an older packet does not reduce again.
-on_congestion_event :: proc(m: ^Recovery, now, sent_at: i64) {
+on_congestion_event :: proc(m: ^Recovery, now, sent_at: i64) -> bool {
 	if in_recovery_at(m, sent_at) {
-		return
+		return false
 	}
 
+	enter_recovery(m, now)
+	return true
+}
+
+enter_recovery :: proc(m: ^Recovery, now: i64) {
 	m.in_recovery = true
 	m.recovery_start = now
+
+	m.recovery_first = { RECOVERY_FIRST_UNSET, RECOVERY_FIRST_UNSET, RECOVERY_FIRST_UNSET }
+
 	half := m.congestion_window / 2
 	m.ssthresh = i64(half)
 	floor := minimum_window(m.max_datagram_size)
@@ -817,61 +1098,35 @@ persistent_duration :: proc(m: ^Recovery) -> i64 {
 	return base * K_PERSISTENT_CONGESTION_THRESHOLD
 }
 
-// RFC 9002 section 7.6.2: persistent congestion is two lost ack-eliciting
-// packets, sent after the first RTT sample, more than the persistent-congestion
-// duration apart, with no packet sent between them acknowledged. The lost
-// packets are walked in send order; an acknowledged packet between two of
-// them starts a new period at the later one.
 note_persistent :: proc(m: ^Recovery, lost: []Recovery_Packet) {
-	if !m.has_first_rtt || len(lost) == 0 {
-		return
-	}
-
-	order: [K_MAX_PACKETS_PER_SPACE]Recovery_Packet
-	count := 0
-
-	for p in lost {
-		if p.path_epoch != m.path_epoch || p.path != m.path || !p.ack_eliciting || p.sent_at <= m.first_rtt_sample {
-			continue
-		}
-
-		if count == len(order) {
-			break
-		}
-
-		at := count
-
-		for at > 0 && order[at - 1].sent_at > p.sent_at {
-			order[at] = order[at - 1]
-			at -= 1
-		}
-
-		order[at] = p
-		count += 1
-	}
-
-	if count < 2 {
+	if !m.has_first_rtt {
 		return
 	}
 
 	duration := persistent_duration(m)
-	start := 0
+	start, prev := -1, -1
 
-	for i in 1 ..< count {
-		prev := order[i - 1]
+	for p, i in lost {
+		ack_step()
+		if p.path_epoch != m.path_epoch { continue }
+		if p.path != m.path { continue }
+		if !p.ack_eliciting { continue }
+		if p.mtu_probe { continue }
+		if p.sent_at <= m.first_rtt_sample { continue }
 
-		if prev.acked_after && prev.acked_after_at < order[i].sent_at {
-			start = i
+		if prev < 0 || lost[prev].acked_after && lost[prev].acked_after_at < p.sent_at {
+			start, prev = i, i
 			continue
 		}
 
-		if order[i].sent_at - order[start].sent_at > duration {
+		if p.sent_at - lost[start].sent_at > duration {
 			m.congestion_window = minimum_window(m.max_datagram_size)
 			m.in_recovery = false
-			// RFC 9002 section 5.2: min_rtt restarts from the newest sample.
 			m.min_rtt = m.latest_rtt
 			return
 		}
+
+		prev = i
 	}
 }
 
@@ -879,6 +1134,14 @@ on_packets_lost_cc :: proc(m: ^Recovery, now: i64, lost: []Recovery_Packet) {
 	last := i64(-1)
 
 	for p in lost {
+		if p.mtu_probe {
+			continue
+		}
+
+		if p.sent_bytes > K_MIN_INITIAL_DATAGRAM {
+			m.oversize_lost += 1
+		}
+
 		if p.path_epoch == m.path_epoch && p.path == m.path && p.in_flight && p.sent_at > last {
 			last = p.sent_at
 		}
@@ -909,7 +1172,9 @@ recovery_configure :: proc(m: ^Recovery, limits: Recovery_Limits) -> Recovery_Er
 	m.recv_max_data = limits.recv_max_data
 	m.max_stream_data_recv = limits.recv_max_stream_data
 	m.max_streams_recv = limits.recv_max_streams
-	for &s in m.streams {
+	for slot in 0 ..< stream_slots(m) {
+		s := stream_at(m, slot)
+
 		if !s.active {
 			continue
 		}
@@ -977,55 +1242,106 @@ sub_recv_retained :: proc(m: ^Recovery, s: ^Recovery_Stream, n: int) {
 }
 
 find_stream :: proc(m: ^Recovery, id: u64) -> int {
-	for s, i in m.streams {
-		if s.active && s.id == id {
-			return i
-		}
-	}
+	slot := id_index_find(&m.stream_index, id)
+	assert(slot < 0 || stream_at(m, slot).active && stream_at(m, slot).id == id)
 
-	return -1
+	return slot
+}
+
+release_stream :: proc(m: ^Recovery, s: ^Recovery_Stream) {
+	assert(s.active)
+	assert(s.packets == 0, "a stream released with a packet in flight")
+	index := stream_slot_of(m, s)
+	assert(index >= 0 && index < stream_slots(m))
+	id_index_remove(&m.stream_index, s.id)
+	s^ = {}
+	m.stream_active[index / 64] &~= u64(1) << uint(index % 64)
+	m.live_streams -= 1
 }
 
 free_stream_slots :: proc(m: ^Recovery) -> int {
-	n := 0
-
-	for s in m.streams {
-		if !s.active {
-			n += 1
-		}
+	if m.live_streams == stream_slots(m) && len(m.streams_extension) == 0 {
+		stream_extend(m)
 	}
 
-	return n
+	return stream_slots(m) - m.live_streams
 }
 
-alloc_stream :: proc(m: ^Recovery) -> int {
-	for &s, i in m.streams {
-		if !s.active {
-			s = {}
-			s.active = true
-			m.live_streams += 1
-			note_peaks(m)
-			return i
+stream_extend :: proc(m: ^Recovery) {
+	if m.extend != nil {
+		_ = m.extend(m)
+	}
+}
+
+alloc_stream :: proc(m: ^Recovery, id: u64) -> int {
+	for w in 0 ..< STREAM_ACTIVE_WORDS {
+		free := ~m.stream_active[w]
+
+		if free == 0 {
+			continue
 		}
+
+		i := w * 64 + int(intrinsics.count_trailing_zeros(free))
+
+		if i >= stream_slots(m) && len(m.streams_extension) == 0 {
+			stream_extend(m)
+		}
+
+		if i >= stream_slots(m) {
+			break
+		}
+
+		s := stream_at(m, i)
+		assert(!s.active)
+		s^ = { active = true, id = id }
+		m.stream_active[w] |= u64(1) << uint(i % 64)
+		id_index_insert(&m.stream_index, id, i)
+		m.live_streams += 1
+		note_peaks(m)
+		return i
 	}
 
 	return -1
 }
 
-stream_in_flight :: proc(m: ^Recovery, index: int) -> bool {
+stream_detach_packets :: proc(m: ^Recovery, index: int) {
+	s := stream_at(m, index)
+
+	if s.packets == 0 {
+		return
+	}
+
 	for space in 0 ..< 3 {
-		for p in m.packets[space] {
-			if p.active && p.stream_slot == index {
-				return true
+		for &p in m.packets[space] {
+			if s.packets > 0 && p.active && p.stream_slot == index {
+				p.stream_slot = -1
+				s.packets -= 1
 			}
 		}
 	}
 
-	return false
+	assert(s.packets == 0)
+}
+
+stream_in_flight :: proc(m: ^Recovery, index: int) -> bool {
+	ack_step()
+	when ODIN_TEST {
+		held := 0
+
+		for space in 0 ..< 3 {
+			for p in m.packets[space] {
+				held += 1 if p.active && p.stream_slot == index else 0
+			}
+		}
+
+		assert(held == int(stream_at(m, index).packets), "a stream lost count of its packets")
+	}
+
+	return stream_at(m, index).packets > 0
 }
 
 maybe_free_stream :: proc(m: ^Recovery, index: int) {
-	s := &m.streams[index]
+	s := stream_at(m, index)
 
 	if !s.active || s.externally_owned || stream_in_flight(m, index) {
 		return
@@ -1035,8 +1351,7 @@ maybe_free_stream :: proc(m: ^Recovery, index: int) {
 	recv_done := s.recv == .Empty || s.recv == .Data_Recvd || s.recv == .Reset_Recvd
 
 	if send_done && recv_done && s.retained == 0 {
-		s^ = {}
-		m.live_streams -= 1
+		release_stream(m, s)
 	}
 }
 
@@ -1047,14 +1362,20 @@ release_all :: proc(m: ^Recovery) {
 			p.stream_slot = -1
 		}
 
+		m.packet_active[space] = 0
+
+		m.order_n[space] = 0
+
 		m.spaces[space].ack_eliciting_flight = 0
 		m.spaces[space].has_loss_at = false
 	}
 
-	for &s in m.streams {
-		s = {}
+	for slot in 0 ..< stream_slots(m) {
+		stream_at(m, slot)^ = {}
 	}
 
+	m.stream_active = {}
+	id_index_clear(&m.stream_index)
 	m.live_packets = 0
 	m.live_streams = 0
 	m.retained = 0
@@ -1070,7 +1391,6 @@ peer_bidi :: proc(role: Recovery_Role, id: u64) -> bool {
 	return id % 4 == (1 if role == .Client else 0)
 }
 
-// Dry-run. Does not allocate. Gaps are rejected; lower ids are not implied open.
 plan_send_stream :: proc(
 	m: ^Recovery,
 	id: u64,
@@ -1105,7 +1425,7 @@ plan_send_stream :: proc(
 	high := u64(0)
 
 	if slot >= 0 {
-		s := m.streams[slot]
+		s := stream_at(m, slot)^
 
 		if s.send == .Reset_Recvd { return -1, false, .Protocol }
 		if s.send == .Data_Recvd { return -1, false, .Protocol }
@@ -1142,8 +1462,8 @@ plan_send_stream :: proc(
 	end := high + add
 	limit := m.max_stream_data_send
 
-	if slot >= 0 && m.streams[slot].max_send > limit {
-		limit = m.streams[slot].max_send
+	if slot >= 0 && stream_at(m, slot).max_send > limit {
+		limit = stream_at(m, slot).max_send
 	}
 
 	if end > limit || m.data_sent > max(u64) - add || m.data_sent + add > m.max_data {
@@ -1153,20 +1473,26 @@ plan_send_stream :: proc(
 	return slot, fresh, .None
 }
 
-commit_send_stream :: proc(m: ^Recovery, id: u64, n: int, fin, reset: bool, reset_final: u64) -> int {
+commit_send_stream :: proc(
+	m: ^Recovery,
+	id: u64,
+	n: int,
+	fin,
+	reset: bool,
+	reset_final: u64,
+) -> int {
 	slot := find_stream(m, id)
 
 	if slot < 0 {
-		slot = alloc_stream(m)
-		s := &m.streams[slot]
-		s.id = id
+		slot = alloc_stream(m, id)
+		s := stream_at(m, slot)
 		s.max_send = m.max_stream_data_send
 		s.recv_max = m.max_stream_data_recv
 		s.send = .Send
 		m.next_send_stream = id + 4
 	}
 
-	s := &m.streams[slot]
+	s := stream_at(m, slot)
 
 	if reset {
 		extra := reset_final - s.next_offset
@@ -1196,7 +1522,7 @@ commit_send_stream :: proc(m: ^Recovery, id: u64, n: int, fin, reset: bool, rese
 }
 
 retire_stream_ack :: proc(m: ^Recovery, p: Recovery_Packet) {
-	if p.stream_slot < 0 || p.stream_slot >= len(m.streams) {
+	if p.stream_slot < 0 || p.stream_slot >= stream_slots(m) {
 		return
 	}
 
@@ -1230,8 +1556,6 @@ retire_stream_ack :: proc(m: ^Recovery, p: Recovery_Packet) {
 	}
 }
 
-// Local STOP_SENDING reaction: drop payload retention immediately. The RESET
-// frame is a later emit and is what the peer acknowledges.
 recovery_abandon_send :: proc(m: ^Recovery, id: u64) -> Recovery_Error {
 	if m == nil || !m.initialized || m.closed {
 		return .Invalid_State
@@ -1243,7 +1567,7 @@ recovery_abandon_send :: proc(m: ^Recovery, id: u64) -> Recovery_Error {
 		return .Invalid_Input
 	}
 
-	s := &m.streams[slot]
+	s := stream_at(m, slot)
 
 	if s.send == .Reset_Sent || s.send == .Reset_Recvd || s.send == .Data_Recvd {
 		return .None
@@ -1265,7 +1589,7 @@ recovery_consume_recv :: proc(m: ^Recovery, id: u64, n: int) -> Recovery_Error {
 		return .Invalid_Input
 	}
 
-	s := &m.streams[slot]
+	s := stream_at(m, slot)
 
 	if n > s.recv_retained {
 		return .Invalid_Input
@@ -1314,9 +1638,8 @@ open_recv_stream :: proc(m: ^Recovery, id: u64) -> int {
 		return slot
 	}
 
-	slot = alloc_stream(m)
-	s := &m.streams[slot]
-	s.id = id
+	slot = alloc_stream(m, id)
+	s := stream_at(m, slot)
 	s.max_send = m.max_stream_data_send
 	s.recv_max = m.max_stream_data_recv
 	s.recv = .Recv
@@ -1334,8 +1657,6 @@ commit_recv_data :: proc(m: ^Recovery, id: u64, offset: u64, n: int, fin: bool) 
 
 	if slot < 0 {
 		_, err := accept_recv_stream(m, id)
-		// Capacity is an admission. Injection wins over a full stream table.
-		// Flow-control and stream-id rejection above are not admissions.
 		when ODIN_TEST {
 			if err == .Capacity && m.allocation_failures > 0 {
 				m.allocation_failures -= 1
@@ -1365,7 +1686,7 @@ commit_recv_data :: proc(m: ^Recovery, id: u64, offset: u64, n: int, fin: bool) 
 		slot = open_recv_stream(m, id)
 	}
 
-	s := &m.streams[slot]
+	s := stream_at(m, slot)
 
 	if s.recv == .Reset_Recvd || s.recv == .Data_Recvd {
 		return .Protocol
@@ -1427,7 +1748,7 @@ commit_recv_reset :: proc(m: ^Recovery, id, final_size: u64) -> Recovery_Error {
 	}
 
 	if slot >= 0 {
-		s := m.streams[slot]
+		s := stream_at(m, slot)^
 
 		if s.recv == .Reset_Recvd {
 			if final_size != s.recv_final {
@@ -1459,7 +1780,7 @@ commit_recv_reset :: proc(m: ^Recovery, id, final_size: u64) -> Recovery_Error {
 	}
 
 	slot = open_recv_stream(m, id)
-	s := &m.streams[slot]
+	s := stream_at(m, slot)
 	extra := final_size - s.recv_got
 	m.recv_data += extra
 	s.recv_final = final_size

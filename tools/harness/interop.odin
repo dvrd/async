@@ -41,9 +41,6 @@ build_program :: proc(path, binary, work, label: string, flags: []string, others
 	delete(run(command[:], work, label))
 }
 
-// build_in_package builds a program that declares `name`, a package of src/,
-// to reach its private declarations: the program's files are compiled inside a
-// copy of src/<name>, and that copy's tree is the shared collection.
 build_in_package :: proc(path, name, binary, work, label: string, flags: []string) {
 	staged := join(work, "in-package")
 	library := join(staged, "async")
@@ -101,21 +98,12 @@ child_drain :: proc(c: ^Child, timeout: time.Duration) -> (stdout: string, exit_
 	return strings.clone(string(out[:])), int(state.exit_code)
 }
 
-// How a watched child ended (child_drain_watched).
 Drain_End :: enum {
 	Exited,
-	// Neither its output nor that of the watched companion grew for the
-	// stall limit.
 	Stalled,
-	// It kept making progress past the hang limit.
 	Hung,
 }
 
-// child_drain for a child that may run long but must keep making progress:
-// its stdout, its stderr or the stderr of companion (another child it talks
-// to) must grow within every stall interval, and the whole run must end
-// within hang. A child that stalls or hangs is stopped and its end says
-// which; the caller decides what that fails.
 child_drain_watched :: proc(
 	c: ^Child,
 	stall, hang: time.Duration,
@@ -439,13 +427,6 @@ INTEROP_TCP_CASES := [?]Interop_TCP_Case{
 	{"go-pss-ec-retry", "pss-ec-chain.pem", "p256.pem", "", "retry", 1},
 	{"go-pss-rsa-fragment", "pss-rsa-chain.pem", "rsa2048.pem", "", "fragment", 1},
 	{"go-pss-ec-key-update", "pss-ec-chain.pem", "p256.pem", "", "key-update", 1},
-	// The server sends a chain whatever signature_algorithms_cert names and
-	// the client's verification decides (RFC 8446 section 4.4.2.2, as Go's
-	// crypto/tls; commit 4a51291 "fix(tls): serve the certificate chain
-	// whatever signature_algorithms_cert names"). Go's x509 verifies
-	// PSS-SHA384, and refuses a salt other than the hash length, an MGF1
-	// digest other than the outer one, and a leaf its configured anchor (the
-	// file's last certificate) did not sign: those fail in verification.
 	{"go-pss-salt20", "pss-salt20-chain.pem", "rsa2048.pem", "", "bad-chain", 1},
 	{"go-pss-sha384", "pss-sha384-chain.pem", "rsa2048.pem", "", "normal", 1},
 	{"go-pss-mgf384", "pss-mgf384-chain.pem", "rsa2048.pem", "", "bad-chain", 1},
@@ -477,17 +458,10 @@ INTEROP_TCP_CASES := [?]Interop_TCP_Case{
 	{"openssl-pss-rsa-p256", "pss-rsa-chain.pem", "rsa2048.pem", "P-256", "normal", 1},
 	{"openssl-pss-ec-retry", "pss-ec-chain.pem", "p256.pem", "P-256:X25519", "normal", 1},
 	{"openssl-pss-ec-key-update", "pss-ec-chain.pem", "p256.pem", "X25519", "key-update-peer", 1},
-	// The same chains reach OpenSSL (commit 4a51291), which verifies PSS with
-	// a 20-byte salt and with SHA-384, builds the wrong-issuer leaf's path from
-	// its CA file (the PSS root) past the stray certificate, and fails the
-	// MGF384 signature.
 	{"openssl-pss-salt20", "pss-salt20-chain.pem", "rsa2048.pem", "X25519", "normal", 1},
 	{"openssl-pss-sha384", "pss-sha384-chain.pem", "rsa2048.pem", "X25519", "normal", 1},
 	{"openssl-pss-mgf384", "pss-mgf384-chain.pem", "rsa2048.pem", "X25519", "peer-reject", 1},
 	{"openssl-pss-wrong-issuer", "pss-wrong-issuer-chain.pem", "rsa2048.pem", "X25519", "normal", 1},
-	// The client lists ecdsa_secp256r1_sha256 alone, which signs the P-256
-	// leaf's CertificateVerify but not the RSA-PSS chain: the server sends the
-	// chain anyway (commit 4a51291) and OpenSSL verifies it.
 	{"openssl-pss-ec-no-offer", "pss-ec-chain.pem", "p256.pem", "X25519", "normal", 1},
 	{"openssl-pss-tampered", "pss-tampered-chain.pem", "rsa2048.pem", "X25519", "peer-reject", 1},
 }
@@ -1011,7 +985,6 @@ interop_verify :: proc(work: string, report: ^j.Object) {
 	put(report, "sanitizer", S(sanitize))
 	put(report, "compiler_version", S(interop_verify_check(report, work, "compiler", {compiler(), "version"})))
 	put(report, "openssl_version", S(interop_verify_check(report, work, "OpenSSL", {openssl, "version"})))
-	// The tls suites hold the credential and credential store tests.
 	server := interop_verify_check(report, work, "server", {os.args[0], "test", "--odin", compiler(), "--package", "tls", "--",
 		"-warnings-as-errors", flag, "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"})
 	interop_verify_check(report, work, "public-owner", {compiler(), "run", ROOT + "/tests/interop/tls/server_owner",
@@ -1078,8 +1051,6 @@ interop_zero_rtt :: proc(work: string, report: ^j.Object) {
 	peer := interop_quic_peer(work, source, report)
 	native := join(work, "native")
 	interop_matrix_build(report, source, native, work, true, 120*time.Second)
-	// Families name client/server: nativeHTTP3 is the http/v3 pool as a client
-	// and the async H3_Server as a server.
 	for family in ([]string{"nativeHTTP3/ngtcp2", "ngtcp2/nativeHTTP3", "nativeHTTP3/nativeHTTP3"}) {
 		scenarios: []string
 		switch family {

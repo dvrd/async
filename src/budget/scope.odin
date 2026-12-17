@@ -36,14 +36,10 @@ Scope_Error :: enum {
 	Overflow,
 }
 
-// Scope copies are aliases; retain_scope creates another owner. A child and
-// every lease retain their nodes independently of request/runtime storage.
 Scope :: struct {
 	_node: ^Node,
 }
 
-// Move-only by convention. Copies do not own another reservation. Mutating or
-// releasing aliases concurrently is unsupported, as with owned memory chunks.
 Lease :: struct {
 	_node:  ^Node,
 	_cost:  Cost,
@@ -56,7 +52,6 @@ Snapshot :: struct {
 	rejected:                          u64,
 	closed:                            bool,
 	depth:                             int,
-	// Whole-hierarchy control metadata, separate from charged payload bytes.
 	scope_nodes, scope_metadata_bytes: u64,
 }
 
@@ -70,12 +65,9 @@ Node :: struct {
 	closed:                            bool,
 	depth:                             int,
 	allocator:                         mem.Allocator,
-	// Only the root stores hierarchy-wide control-node accounting.
 	scope_nodes, scope_metadata_bytes: u64,
 }
 
-// Explicit zero limits permit no resource usage. The metadata allocator must
-// support thread-safe allocation/free and outlive every child, lease and owner.
 create_root :: proc(limits: Limits, allocator: mem.Allocator = {}) -> (Scope, Scope_Error) {
 	backing := allocator
 
@@ -100,26 +92,23 @@ create_child :: proc(parent: Scope, limits: Limits) -> (Scope, Scope_Error) {
 	if error != nil || node == nil do return {}, .Allocation_Failed
 	node.root, node.parent, node.references = root, source, 1
 	node.limits, node.depth, node.allocator = limits, source.depth + 1, root.allocator
-	sync.lock(&root.mu)
 	result: Scope_Error
-	identities_full := source.references == max(u64) || root.scope_nodes == max(u64)
-	metadata_full := root.scope_metadata_bytes > max(u64) - size_of(Node)
-
 	if path_closed(source) do result = .Closed
-	else if identities_full || metadata_full {
+	else if !references_add(&source.references) do result = .Overflow
+	else if !references_add(&root.scope_nodes) {
+		references_sub(&source.references)
+		result = .Overflow
+	} else if !counter_add(&root.scope_metadata_bytes, size_of(Node)) {
+		references_sub(&root.scope_nodes)
+		references_sub(&source.references)
 		result = .Overflow
 	}
 
 	if result != .None {
-		sync.unlock(&root.mu)
 		free(node, root.allocator)
 		return {}, result
 	}
 
-	source.references += 1
-	root.scope_nodes += 1
-	root.scope_metadata_bytes += size_of(Node)
-	sync.unlock(&root.mu)
 	return { node }, .None
 }
 
@@ -127,48 +116,56 @@ retain_scope :: proc(source: Scope) -> (Scope, Scope_Error) {
 	node := source._node
 
 	if node == nil do return {}, .Invalid_Handle
-	root := node.root
-	sync.lock(&root.mu)
-	defer sync.unlock(&root.mu)
-	if node.references == max(u64) do return {}, .Overflow
-	node.references += 1
+	if !references_add(&node.references) do return {}, .Overflow
 	return source, .None
 }
 
-// Clears before releasing. Final frees occur after unlocking; no allocator or
-// destructor executes under the hierarchy lock, including cascading parents.
+references_add :: proc(count: ^u64) -> bool {
+	return counter_add(count, 1)
+}
+
+counter_add :: proc(count: ^u64, n: u64) -> bool {
+	current := sync.atomic_load(count)
+
+	for {
+		if current > max(u64) - n do return false
+		previous, swapped := sync.atomic_compare_exchange_weak(count, current, current + n)
+
+		if swapped do return true
+		current = previous
+	}
+}
+
+references_sub :: proc(count: ^u64) -> u64 {
+	previous := sync.atomic_sub(count, 1)
+
+	assert(previous > 0)
+	return previous - 1
+}
+
 release_scope :: proc(owner: ^Scope) {
 	if owner == nil do return
 	node := owner._node
 	owner^ = {}
 	if node == nil do return
 	root := node.root
-	retired: [MAX_DEPTH]^Node
-	count := 0
-	sync.lock(&root.mu)
-	for node != nil {
-		assert(node.references > 0)
-		node.references -= 1
-		if node.references != 0 do break
-		assert(node.used == (Usage{}))
-		retired[count] = node
-		count += 1
-		root.scope_nodes -= 1
-		root.scope_metadata_bytes -= size_of(Node)
-		node = node.parent
-	}
 
-	sync.unlock(&root.mu)
-	for dead in retired[:count] do free(dead, dead.allocator)
+	for node != nil {
+		if references_sub(&node.references) != 0 do break
+		assert(node.used == (Usage{}))
+		parent := node.parent
+		references_sub(&root.scope_nodes)
+		sync.atomic_sub(&root.scope_metadata_bytes, size_of(Node))
+		free(node, node.allocator)
+		node = parent
+	}
 }
 
 close :: proc(scope: Scope) -> Scope_Error {
 	node := scope._node
 
 	if node == nil do return .Invalid_Handle
-	sync.lock(&node.root.mu)
-	node.closed = true
-	sync.unlock(&node.root.mu)
+	sync.atomic_store(&node.closed, true)
 	return .None
 }
 
@@ -186,25 +183,20 @@ snapshot :: proc(scope: Scope) -> (Snapshot, Scope_Error) {
 			rejected = node.rejected,
 			closed = path_closed(node),
 			depth = node.depth,
-			scope_nodes = root.scope_nodes,
-			scope_metadata_bytes = root.scope_metadata_bytes,
+			scope_nodes = sync.atomic_load(&root.scope_nodes),
+			scope_metadata_bytes = sync.atomic_load(&root.scope_metadata_bytes),
 		},
 		.None
 }
 
 same_scope :: proc(a, b: Scope) -> bool { return a._node != nil && a._node == b._node }
 
-// Whether scope refers to a scope node (not the zero Scope). release_scope
-// zeroes the Scope it releases; copies taken before the release are not
-// detected.
 managed :: proc(scope: Scope) -> bool { return same_scope(scope, scope) }
 
 same_root :: proc(a, b: Scope) -> bool {
 	return a._node != nil && b._node != nil && a._node.root == b._node.root
 }
 
-// True only when required is charged itself or an ancestor of charged. Merely
-// sharing a root is insufficient: sibling/descendant admission requires rebind.
 covers :: proc(charged, required: Scope) -> bool {
 	return same_root(charged, required) && in_path(required._node, charged._node)
 }
@@ -224,7 +216,7 @@ path_closed :: proc(start: ^Node) -> bool {
 	node := start
 
 	for node != nil {
-		if node.closed do return true
+		if sync.atomic_load(&node.closed) do return true
 		node = node.parent
 	}
 
@@ -241,14 +233,8 @@ reserve :: proc(scope: Scope, cost: Cost, phase: Job_Phase = .None) -> (Lease, S
 	defer sync.unlock(&root.mu)
 	error: Scope_Error
 	if path_closed(node) do error = .Closed
-	else if node.references == max(u64) do error = .Overflow
-	if error == .None {
-		for ancestor := node; ancestor != nil; ancestor = ancestor.parent {
-			error = admit(ancestor, {}, cost)
-			if error != .None do break
-		}
-	}
-
+	else do error = admit_path(node, nil, {}, cost)
+	if error == .None && !references_add(&node.references) do error = .Overflow
 	if error != .None {
 		reject(node)
 		return {}, error
@@ -258,12 +244,9 @@ reserve :: proc(scope: Scope, cost: Cost, phase: Job_Phase = .None) -> (Lease, S
 		change_usage(ancestor, {}, cost, .None, phase)
 	}
 
-	node.references += 1
 	return { node, cost, phase }, .None
 }
 
-// Atomically replace all three resource counts. Increasing costs after close
-// rejects; reducing/refunding remains possible. The existing job phase persists.
 replace :: proc(owner: ^Lease, cost: Cost) -> Scope_Error {
 	if owner == nil || owner._node == nil do return .Invalid_Handle
 	node := owner._node
@@ -275,17 +258,12 @@ replace :: proc(owner: ^Lease, cost: Cost) -> Scope_Error {
 	sync.lock(&node.root.mu)
 	defer sync.unlock(&node.root.mu)
 	error: Scope_Error
-	if (cost.bytes > old.bytes || cost.streams > old.streams || cost.jobs > old.jobs) && path_closed(node) {
+	if (cost.bytes > old.bytes || cost.streams > old.streams || cost.jobs > old.jobs) &&
+	   path_closed(node) {
 		error = .Closed
 	}
 
-	if error == .None {
-		for ancestor := node; ancestor != nil; ancestor = ancestor.parent {
-			error = admit(ancestor, old, cost)
-			if error != .None do break
-		}
-	}
-
+	if error == .None do error = admit_path(node, nil, old, cost)
 	if error != .None {
 		reject(node)
 		return error
@@ -299,8 +277,6 @@ replace :: proc(owner: ^Lease, cost: Cost) -> Scope_Error {
 	return .None
 }
 
-// Combined jobs were admitted once; phase changes never acquire capacity, even
-// after closure. The same lease persists through queue, execution and held result.
 set_job_phase :: proc(owner: ^Lease, phase: Job_Phase) -> Scope_Error {
 	if owner == nil || owner._node == nil do return .Invalid_Handle
 	if !phase_valid(owner._cost, phase) do return .Invalid_Config
@@ -315,8 +291,6 @@ set_job_phase :: proc(owner: ^Lease, phase: Job_Phase) -> Scope_Error {
 	return .None
 }
 
-// Destination admission excludes common ancestors, which already hold this
-// charge. Failure, including a foreign root, preserves the original lease.
 rebind :: proc(owner: ^Lease, destination: Scope) -> Scope_Error {
 	if owner == nil || owner._node == nil || destination._node == nil do return .Invalid_Handle
 	old, target := owner._node, destination._node
@@ -330,14 +304,8 @@ rebind :: proc(owner: ^Lease, destination: Scope) -> Scope_Error {
 	for !in_path(common, target) do common = common.parent
 	error: Scope_Error
 	if path_closed(target) do error = .Closed
-	else if target.references == max(u64) do error = .Overflow
-	if error == .None {
-		for ancestor := target; ancestor != common; ancestor = ancestor.parent {
-			error = admit(ancestor, {}, owner._cost)
-			if error != .None do break
-		}
-	}
-
+	else do error = admit_path(target, common, {}, owner._cost)
+	if error == .None && !references_add(&target.references) do error = .Overflow
 	if error != .None {
 		reject(target)
 		sync.unlock(&root.mu)
@@ -352,7 +320,6 @@ rebind :: proc(owner: ^Lease, destination: Scope) -> Scope_Error {
 		change_usage(ancestor, {}, owner._cost, .None, owner._phase)
 	}
 
-	target.references += 1
 	owner._node = target
 	sync.unlock(&root.mu)
 	previous := Scope{ old }
@@ -376,7 +343,77 @@ release :: proc(owner: ^Lease) {
 	release_scope(&scope)
 }
 
-// These return borrowed views; retaining scope_of explicitly creates an owner.
+extend :: proc(owner: ^Lease, scope: Scope, minimum, preferred: u64) -> (u64, Scope_Error) {
+	if owner == nil || scope._node == nil do return 0, .Invalid_Handle
+	if owner._node != nil && owner._node != scope._node do return 0, .Invalid_Config
+	if minimum > preferred do return 0, .Invalid_Config
+	node := scope._node
+	root := node.root
+	sync.lock(&root.mu)
+	defer sync.unlock(&root.mu)
+	error: Scope_Error
+	if path_closed(node) do error = .Closed
+	else if owner._node == nil && !references_add(&node.references) do error = .Overflow
+	if error != .None {
+		reject(node)
+		return 0, error
+	}
+
+	old := owner._cost
+	added := preferred
+
+	if admit_path(node, nil, {}, { bytes = preferred }) != .None {
+		added = minimum
+		error = admit_path(node, nil, {}, { bytes = minimum })
+	}
+
+	if error != .None {
+		if owner._node == nil do references_sub(&node.references)
+		reject(node)
+		return 0, error
+	}
+
+	for ancestor := node; ancestor != nil; ancestor = ancestor.parent {
+		change_usage(ancestor, {}, { bytes = added }, .None, .None)
+	}
+
+	owner._node = node
+	owner._cost = { bytes = old.bytes + added, streams = old.streams, jobs = old.jobs }
+	return added, .None
+}
+
+split :: proc(owner: ^Lease, cost: Cost) -> (Lease, Scope_Error) {
+	if owner == nil || owner._node == nil do return {}, .Invalid_Handle
+	held := owner._cost
+
+	if cost.jobs != 0 || owner._phase != .None do return {}, .Invalid_Config
+	if cost.bytes > held.bytes || cost.streams > held.streams do return {}, .Invalid_Config
+	node := owner._node
+	sync.lock(&node.root.mu)
+	defer sync.unlock(&node.root.mu)
+	if !references_add(&node.references) do return {}, .Overflow
+	owner._cost.bytes -= cost.bytes
+	owner._cost.streams -= cost.streams
+	return { node, cost, .None }, .None
+}
+
+join :: proc(owner, part: ^Lease) -> Scope_Error {
+	if owner == nil || part == nil do return .Invalid_Handle
+	if owner._node == nil || part._node == nil do return .Invalid_Handle
+	if owner._node != part._node do return .Invalid_Config
+	if part._phase != .None || owner._phase != .None do return .Invalid_Config
+	node := owner._node
+	sync.lock(&node.root.mu)
+	owner._cost.bytes += part._cost.bytes
+	owner._cost.streams += part._cost.streams
+	part^ = {}
+	sync.unlock(&node.root.mu)
+	left := references_sub(&node.references)
+
+	assert(left > 0)
+	return .None
+}
+
 scope_of :: proc(source: Lease) -> Scope {return { source._node }}
 cost_of :: proc(source: Lease) -> Cost { return source._cost }
 phase_of :: proc(source: Lease) -> Job_Phase { return source._phase }
@@ -384,6 +421,14 @@ phase_of :: proc(source: Lease) -> Job_Phase { return source._phase }
 phase_valid :: proc(cost: Cost, phase: Job_Phase) -> bool {
 	if cost.jobs == 0 do return phase == .None
 	return phase == .Queued || phase == .Running || phase == .Held
+}
+
+admit_path :: proc(start, stop: ^Node, remove, add: Cost) -> Scope_Error {
+	for ancestor := start; ancestor != stop; ancestor = ancestor.parent {
+		if error := admit(ancestor, remove, add); error != .None do return error
+	}
+
+	return .None
 }
 
 admit :: proc(node: ^Node, remove, add: Cost) -> Scope_Error {

@@ -53,8 +53,7 @@ published_vectors :: proc(t: ^testing.T) {
 	testing.expect_value(t, quic.initial_window(2000), 14720)
 	testing.expect_value(t, quic.initial_window(10000), 20000)
 	testing.expect_value(t, quic.minimum_window(1200), 2400)
-	// Integer assignment order. The RFC's real-valued 999 ms is not what the pseudocode stores.
-	testing.expect_value(t, quic.initial_handshake_pto(), i64(997))
+	testing.expect_value(t, quic.initial_handshake_pto(), 999 * quic.MICROS)
 	period, duration, persistent := quic.persistent_congestion_example()
 	testing.expect(t, period == 7 && duration == 6 && persistent)
 	testing.expect(t, quic.recovery_self_check())
@@ -68,7 +67,7 @@ initial_pto_and_anti_deadlock :: proc(t: ^testing.T) {
 	boot(t, &h, .Client, 1, 2)
 	defer quic.recovery_destroy(&h.m)
 	timer := quic.recovery_loss_detection_timer(&h.m, 0)
-	testing.expect(t, timer.armed && timer.kind == .Anti_Deadlock_Initial && timer.at == 997)
+	testing.expect(t, timer.armed && timer.kind == .Anti_Deadlock_Initial && timer.at == 999 * quic.MICROS)
 	testing.expect_value(t, quic.recovery_arm_handshake(&h.m), .None)
 	timer = quic.recovery_loss_detection_timer(&h.m, 0)
 	testing.expect(t, timer.armed && timer.kind == .Anti_Deadlock_Handshake && timer.space == .Handshake)
@@ -76,11 +75,11 @@ initial_pto_and_anti_deadlock :: proc(t: ^testing.T) {
 	n, err := quic.recovery_emit(&h.m, 0, dst[:], {space = .Initial, ping = true, more_data = true})
 	testing.expect(t, err == .None && n == 1200)
 	timer = quic.recovery_loss_detection_timer(&h.m, 0)
-	testing.expect(t, timer.armed && timer.kind == .Probe && timer.space == .Initial && timer.at == 997)
-	_, _, early := quic.recovery_on_timeout(&h.m, 996, nil)
+	testing.expect(t, timer.armed && timer.kind == .Probe && timer.space == .Initial && timer.at == 999 * quic.MICROS)
+	_, _, early := quic.recovery_on_timeout(&h.m, 999 * quic.MICROS - 1, nil)
 	testing.expect_value(t, early, .Invalid_Input)
 	testing.expect(t, active(&h.m, .Initial, 0) && h.m.pto_count == 0 && h.m.congestion_window == 12000)
-	lost_n, kind, te := quic.recovery_on_timeout(&h.m, 997, nil)
+	lost_n, kind, te := quic.recovery_on_timeout(&h.m, 999 * quic.MICROS, nil)
 	testing.expect(t, te == .None && kind == .Probe && lost_n == 0)
 	testing.expect(t, active(&h.m, .Initial, 0) && h.m.pto_count == 1 && h.m.congestion_window == 12000)
 }
@@ -95,7 +94,7 @@ application_pto_is_1022 :: proc(t: ^testing.T) {
 	_, err := quic.recovery_emit(&h.m, 0, dst[:], {space = .Application, ping = true, more_data = true})
 	testing.expect_value(t, err, .None)
 	timer := quic.recovery_loss_detection_timer(&h.m, 0)
-	testing.expect(t, timer.armed && timer.kind == .Probe && timer.at == 1022 && timer.space == .Application)
+	testing.expect(t, timer.armed && timer.kind == .Probe && timer.at == 1024 * quic.MICROS && timer.space == .Application)
 }
 
 @(test)
@@ -216,16 +215,12 @@ slow_start_app_limited_and_flow_limited :: proc(t: ^testing.T) {
 	testing.expect(t, err == .None && !flow.m.flow_limited && flow.m.retained == 4)
 }
 
-// A sender whose buffer is empty after each packet (more_data false) still uses
-// its window once half of it is in flight, and slow start grows it on the
-// ACKs; below half it is application-limited.
 @(test)
 slow_start_counts_half_the_window_in_flight_as_used :: proc(t: ^testing.T) {
 	h: Hold
 	boot(t, &h, .Client, 1, 2)
 	defer quic.recovery_destroy(&h.m)
 	dst: [1200]u8
-	// The initial window is 12000 bytes: five 1200-byte packets are half.
 	for i in 0 ..< 5 {
 		_, err := quic.recovery_emit(&h.m, 0, dst[:], {space = .Initial, ping = true, more_data = false, bytes = 1200})
 		testing.expect_value(t, err, .None)
@@ -243,25 +238,25 @@ loss_recovery_epochs :: proc(t: ^testing.T) {
 	defer quic.recovery_destroy(&h.m)
 	dst: [1200]u8
 	for _ in 0 ..< 4 {
-		_, err := quic.recovery_emit(&h.m, 1000, dst[:], {space = .Initial, ping = true, more_data = true, bytes = 1200})
+		_, err := quic.recovery_emit(&h.m, 1000 * quic.MICROS, dst[:], {space = .Initial, ping = true, more_data = true, bytes = 1200})
 		testing.expect_value(t, err, .None)
 	}
-	ln, err := quic.recovery_acknowledge(&h.m, 1100, .Initial, 3, 3, 0, false, 0, nil)
+	ln, err := quic.recovery_acknowledge(&h.m, 1100 * quic.MICROS, .Initial, 3, 3, 0, false, 0, nil)
 	testing.expect(t, err == .None && ln == 1)
 	testing.expect(t, !active(&h.m, .Initial, 0) && active(&h.m, .Initial, 1) && active(&h.m, .Initial, 2))
-	testing.expect(t, h.m.congestion_window == 6000 && h.m.ssthresh == 6000 && h.m.in_recovery && h.m.recovery_start == 1100)
-	_, err = quic.recovery_emit(&h.m, 1200, dst[:], {space = .Initial, ping = true, more_data = true, bytes = 1200})
+	testing.expect(t, h.m.congestion_window == 6000 && h.m.ssthresh == 6000 && h.m.in_recovery && h.m.recovery_start == 1100 * quic.MICROS)
+	_, err = quic.recovery_emit(&h.m, 1200 * quic.MICROS, dst[:], {space = .Initial, ping = true, more_data = true, bytes = 1200})
 	testing.expect_value(t, err, .None)
-	ln, err = quic.recovery_acknowledge(&h.m, 1300, .Initial, 4, 4, 0, false, 0, nil)
+	ln, err = quic.recovery_acknowledge(&h.m, 1300 * quic.MICROS, .Initial, 4, 4, 0, false, 0, nil)
 	testing.expect(t, err == .None && ln == 2 && !active(&h.m, .Initial, 1) && !active(&h.m, .Initial, 2))
-	testing.expect(t, h.m.congestion_window == 6240 && h.m.recovery_start == 1100)
+	testing.expect(t, h.m.congestion_window == 6240 && h.m.recovery_start == 1100 * quic.MICROS)
 	for _ in 0 ..< 4 {
-		_, err = quic.recovery_emit(&h.m, 1400, dst[:], {space = .Initial, ping = true, more_data = true, bytes = 1200})
+		_, err = quic.recovery_emit(&h.m, 1400 * quic.MICROS, dst[:], {space = .Initial, ping = true, more_data = true, bytes = 1200})
 		testing.expect_value(t, err, .None)
 	}
-	ln, err = quic.recovery_acknowledge(&h.m, 1500, .Initial, 8, 8, 0, false, 0, nil)
+	ln, err = quic.recovery_acknowledge(&h.m, 1500 * quic.MICROS, .Initial, 8, 8, 0, false, 0, nil)
 	testing.expect(t, err == .None && ln == 1 && !active(&h.m, .Initial, 5) && active(&h.m, .Initial, 6))
-	testing.expect(t, h.m.congestion_window == 3120 && h.m.ssthresh == 3120 && h.m.recovery_start == 1500 && h.m.in_recovery)
+	testing.expect(t, h.m.congestion_window == 3120 && h.m.ssthresh == 3120 && h.m.recovery_start == 1500 * quic.MICROS && h.m.in_recovery)
 }
 
 @(test)
@@ -274,6 +269,7 @@ ecn_and_loss_reduce_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, .None)
 	_, err = quic.recovery_acknowledge(&h.m, 100, .Initial, 0, 0, 0, true, 1, nil)
 	testing.expect(t, err == .None && h.m.congestion_window == 6000 && h.m.in_recovery)
+	testing.expect_value(t, h.m.ecn_congestion_events, 1)
 	both: Hold
 	boot(t, &both, .Client, 1, 2)
 	defer quic.recovery_destroy(&both.m)
@@ -283,13 +279,139 @@ ecn_and_loss_reduce_once :: proc(t: ^testing.T) {
 	}
 	_, err = quic.recovery_acknowledge(&both.m, 1100, .Initial, 3, 3, 0, true, 4, nil)
 	testing.expect(t, err == .None && both.m.congestion_window == 6000 && both.m.in_recovery)
+	testing.expect_value(t, both.m.ecn_congestion_events, 1)
+}
+
+@(test)
+ecn_counts_reported_with_an_ack_only_largest_reduce :: proc(t: ^testing.T) {
+	h: Hold
+	boot(t, &h, .Client, 1, 2)
+	defer quic.recovery_destroy(&h.m)
+	dst: [1200]u8
+	_, err := quic.recovery_emit(&h.m, 0, dst[:], {space = .Initial, ping = true, more_data = true})
+	testing.expect_value(t, err, .None)
+	_, err = quic.recovery_emit(&h.m, 10, dst[:], {space = .Initial, attach_ack = true})
+	testing.expect_value(t, err, .None)
+	testing.expect(t, active(&h.m, .Initial, 0) && !active(&h.m, .Initial, 1))
+	_, err = quic.recovery_acknowledge(&h.m, 100, .Initial, 0, 1, 0, true, 2, nil)
+	testing.expect_value(t, err, .None)
+	testing.expect(t, h.m.congestion_window == 6000 && h.m.in_recovery && h.m.recovery_start == 100)
+	testing.expect_value(t, h.m.ecn_congestion_events, 1)
+}
+
+@(test)
+ecn_counts_on_ack_only_packets_alone_reduce :: proc(t: ^testing.T) {
+	h: Hold
+	boot(t, &h, .Client, 1, 2)
+	defer quic.recovery_destroy(&h.m)
+	dst: [1200]u8
+	_, err := quic.recovery_emit(&h.m, 0, dst[:], {space = .Initial, ping = true, more_data = true})
+	testing.expect_value(t, err, .None)
+	_, err = quic.recovery_acknowledge(&h.m, 20, .Initial, 0, 0, 0, true, 0, nil)
+	testing.expect(t, err == .None && !h.m.in_recovery)
+	_, err = quic.recovery_emit(&h.m, 30, dst[:], {space = .Initial, attach_ack = true})
+	testing.expect_value(t, err, .None)
+	window := h.m.congestion_window
+	_, err = quic.recovery_acknowledge(&h.m, 100, .Initial, 1, 1, 0, true, 1, nil)
+	testing.expect_value(t, err, .None)
+	testing.expect(t, h.m.congestion_window == window / 2 && h.m.in_recovery && h.m.recovery_start == 100)
+	testing.expect_value(t, h.m.ecn_congestion_events, 1)
+}
+
+@(test)
+ecn_counts_on_an_ack_only_largest_long_sent_start_a_new_event :: proc(t: ^testing.T) {
+	h: Hold
+	boot(t, &h, .Client, 1, 2)
+	defer quic.recovery_destroy(&h.m)
+	dst: [1200]u8
+	_, err := quic.recovery_emit(&h.m, 0, dst[:], {space = .Initial, ping = true, more_data = true})
+	testing.expect_value(t, err, .None)
+	_, err = quic.recovery_emit(&h.m, 10, dst[:], {space = .Initial, attach_ack = true})
+	testing.expect_value(t, err, .None)
+	_, err = quic.recovery_acknowledge(&h.m, 100, .Initial, 0, 1, 0, true, 1, nil)
+	testing.expect(t, err == .None && h.m.ecn_congestion_events == 1)
+	window := h.m.congestion_window
+
+	for i in 0 ..< 8 {
+		_, err = quic.recovery_emit(&h.m, 110 + i64(i), dst[:], {space = .Initial, attach_ack = true})
+		testing.expect_value(t, err, .None)
+	}
+
+	_, err = quic.recovery_acknowledge(&h.m, 200, .Initial, 2, 3, 0, true, 2, nil)
+	testing.expect_value(t, err, .None)
+	testing.expect(t, h.m.congestion_window == window / 2 && h.m.recovery_start == 200)
+	testing.expect_value(t, h.m.ecn_congestion_events, 2)
+}
+
+@(test)
+ecn_counts_on_an_ack_only_largest_past_an_older_packet_start_a_new_event :: proc(t: ^testing.T) {
+	h: Hold
+	boot(t, &h, .Client, 1, 2)
+	defer quic.recovery_destroy(&h.m)
+	dst: [1200]u8
+
+	for at in ([2]i64{0, 5}) {
+		_, err := quic.recovery_emit(&h.m, at, dst[:], {space = .Initial, ping = true, more_data = true})
+		testing.expect_value(t, err, .None)
+	}
+
+	_, err := quic.recovery_acknowledge(&h.m, 50, .Initial, 1, 1, 0, true, 1, nil)
+	testing.expect(t, err == .None && h.m.recovery_start == 50 && active(&h.m, .Initial, 0))
+
+	for i in 0 ..< 6 {
+		_, err = quic.recovery_emit(&h.m, 60 + i64(i), dst[:], {space = .Initial, attach_ack = true})
+		testing.expect_value(t, err, .None)
+	}
+
+	_, err = quic.recovery_acknowledge(&h.m, 100, .Initial, 2, 2, 0, true, 2, nil)
+	testing.expect_value(t, err, .None)
+	testing.expect(t, h.m.recovery_start == 100)
+	testing.expect_value(t, h.m.ecn_congestion_events, 2)
+}
+
+@(test)
+ecn_counts_on_a_packet_sent_before_recovery_fold_in :: proc(t: ^testing.T) {
+	h: Hold
+	boot(t, &h, .Client, 1, 2)
+	defer quic.recovery_destroy(&h.m)
+	dst: [1200]u8
+	_, err := quic.recovery_emit(&h.m, 0, dst[:], {space = .Initial, ping = true, more_data = true})
+	testing.expect_value(t, err, .None)
+
+	for at in ([2]i64{10, 20}) {
+		_, err = quic.recovery_emit(&h.m, at, dst[:], {space = .Initial, attach_ack = true})
+		testing.expect_value(t, err, .None)
+	}
+
+	_, err = quic.recovery_acknowledge(&h.m, 50, .Initial, 0, 0, 0, true, 1, nil)
+	testing.expect(t, err == .None && h.m.ecn_congestion_events == 1)
+	window := h.m.congestion_window
+	_, err = quic.recovery_acknowledge(&h.m, 60, .Initial, 1, 2, 0, true, 2, nil)
+	testing.expect_value(t, err, .None)
+	testing.expect(t, h.m.congestion_window == window && h.m.recovery_start == 50)
+	testing.expect_value(t, h.m.ecn_congestion_events, 1)
+}
+
+@(test)
+ecn_counts_on_a_packet_of_the_previous_path_epoch_start_no_event :: proc(t: ^testing.T) {
+	h: Hold
+	boot(t, &h, .Client, 1, 2)
+	defer quic.recovery_destroy(&h.m)
+	testing.expect_value(t, quic.recovery_confirm_handshake(&h.m), .None)
+	dst: [1200]u8
+	_, err := quic.recovery_emit(&h.m, 0, dst[:], {space = .Application, ping = true, more_data = true})
+	testing.expect_value(t, err, .None)
+	_, err = quic.recovery_emit(&h.m, 10, dst[:], {space = .Application, attach_ack = true})
+	testing.expect_value(t, err, .None)
+	quic.recovery_migrate_path(&h.m, 50)
+	_, err = quic.recovery_acknowledge(&h.m, 100, .Application, 1, 1, 0, true, 1, nil)
+	testing.expect_value(t, err, .None)
+	testing.expect(t, !h.m.in_recovery)
+	testing.expect_value(t, h.m.ecn_congestion_events, 0)
 }
 
 @(test)
 persistent_congestion_scaled_replay :: proc(t: ^testing.T) {
-	// RFC 9002 §7.6.3 uses fractional example units where period 7 > duration 6.
-	// This replay scales those units by 10 and seeds a sample at tick 0, because
-	// tick 0 is a real send time and packets at or before the first sample are excluded.
 	h: Hold
 	boot(t, &h, .Client, 1, 2)
 	defer quic.recovery_destroy(&h.m)
@@ -315,8 +437,6 @@ persistent_congestion_scaled_replay :: proc(t: ^testing.T) {
 	ln: int
 	ln, err = quic.recovery_acknowledge(&h.m, 122, .Application, 9, 9, 0, false, 0, nil)
 	testing.expect(t, err == .None && ln == 7)
-	// Persistent congestion collapses the window to 2*1200 and ends recovery.
-	// The newly acked 1200 bytes are then applied in slow start, so the window is 3600.
 	testing.expect_value(t, h.m.ssthresh, i64(6600))
 	testing.expect_value(t, h.m.congestion_window, 3600)
 	testing.expect_value(t, h.m.bytes_in_flight, 0)
@@ -334,13 +454,12 @@ time_threshold_loss_timer :: proc(t: ^testing.T) {
 		_, err := quic.recovery_emit(&h.m, 0, dst[:], {space = .Initial, ping = true, more_data = true})
 		testing.expect_value(t, err, .None)
 	}
-	_, err := quic.recovery_acknowledge(&h.m, 10, .Initial, 1, 1, 0, false, 0, nil)
+	_, err := quic.recovery_acknowledge(&h.m, 10 * quic.MICROS, .Initial, 1, 1, 0, false, 0, nil)
 	testing.expect_value(t, err, .None)
-	timer := quic.recovery_loss_detection_timer(&h.m, 10)
-	testing.expect(t, timer.armed && timer.kind == .Loss && timer.at == 11 && active(&h.m, .Initial, 0))
-	lost_n, kind, te := quic.recovery_on_timeout(&h.m, 11, nil)
+	timer := quic.recovery_loss_detection_timer(&h.m, 10 * quic.MICROS)
+	testing.expect(t, timer.armed && timer.kind == .Loss && timer.at == 11250 && active(&h.m, .Initial, 0))
+	lost_n, kind, te := quic.recovery_on_timeout(&h.m, 11250, nil)
 	testing.expect(t, te == .None && kind == .Loss && lost_n == 1 && h.m.pto_count == 0)
-	// The earlier ACK grew the window to 13200. Loss then halves that window.
 	testing.expect(t, !active(&h.m, .Initial, 0) && h.m.in_recovery && h.m.congestion_window == 6600)
 }
 
@@ -586,7 +705,6 @@ allocation_failure_and_capacity :: proc(t: ^testing.T) {
 	testing.expect(t, recv.m.live_streams == 0 && recv.m.retained == 0 && recv.m.allocation_failures == 0)
 	pn1, e1 := quic.recovery_emit(&sender.m, 1, dst[:], {space = .Application, stream = true, stream_id = 0, stream_len = 3, more_data = true})
 	testing.expect_value(t, e1, .None)
-	// The failed admission consumed PN 0. A later packet at the same offset is a hole.
 	testing.expect_value(t, quic.recovery_receive(&recv.m, 2, 1, dst[:pn1]), .Protocol)
 	testing.expect_value(t, recv.m.live_streams, 0)
 }
@@ -625,8 +743,6 @@ nil_allocator_exchange :: proc(t: ^testing.T) {
 		n, err := quic.recovery_emit(&client.m, 0, dst[:], {space = .Application, ping = true, more_data = true})
 		assert(err == .None)
 		assert(quic.recovery_receive(&server.m, 1, 3, dst[:n]) == .None)
-		// The first datagram selects the path and clears validation. This loop
-		// is the retention stress test; anti-amplification has its own test.
 		server.m.address_validated = true
 		lo, hi, ok := quic.recovery_pending_ack(&server.m, .Application)
 		assert(ok)
@@ -670,7 +786,7 @@ sim_hosts_the_model :: proc(t: ^testing.T) {
 	n, err := quic.recovery_emit(&client.m, 0, dst[:], {space = .Initial, ping = true, more_data = true})
 	testing.expect(t, err == .None && n == 1200)
 	timer := quic.recovery_loss_detection_timer(&client.m, 0)
-	testing.expect(t, timer.armed && timer.at == 997 && timer.kind == .Probe)
+	testing.expect(t, timer.armed && timer.at == 999 * quic.MICROS && timer.kind == .Probe)
 	testing.expect_value(t, sim.send(&link, from, to, dst[:n]), .Allocation)
 	testing.expect_value(t, sim.stats(&link).packets, 0)
 	testing.expect_value(t, sim.send(&link, from, to, dst[:n], {drop = true}), .None)
@@ -689,17 +805,42 @@ sim_hosts_the_model :: proc(t: ^testing.T) {
 	event: sim.Event
 	event, ok, se = sim.step(&link, 0, out[:])
 	testing.expect(t, ok && se == .None && event.at == 0 && event.source.path == 11)
-	testing.expect_value(t, quic.recovery_receive(&server.m, i64(event.at), event.source.path, out[:event.size]), .None)
+	testing.expect_value(t, quic.recovery_receive(&server.m, us(event.at), event.source.path, out[:event.size]), .None)
 	event, ok, se = sim.step(&link, 0, out[:])
 	testing.expect(t, ok && se == .None)
-	testing.expect_value(t, quic.recovery_receive(&server.m, i64(event.at), event.source.path, out[:event.size]), .None)
+	testing.expect_value(t, quic.recovery_receive(&server.m, us(event.at), event.source.path, out[:event.size]), .None)
 	testing.expect_value(t, server.m.path_received, n2 * 2)
 	event, ok, se = sim.step(&link, 5, out[:])
 	testing.expect(t, ok && se == .None && event.at == 5 && event.source.path == 10)
-	testing.expect_value(t, quic.recovery_receive(&server.m, i64(event.at), event.source.path, out[:event.size]), .None)
+	testing.expect_value(t, quic.recovery_receive(&server.m, us(event.at), event.source.path, out[:event.size]), .None)
 	lo, hi, pending := quic.recovery_pending_ack(&server.m, .Initial)
 	testing.expect(t, pending && lo == 0 && hi == 1 && server.m.path == 10 && server.m.path_received == n)
-	_, ok, se = sim.step(&link, 997, out[:])
-	testing.expect(t, !ok && se == .None && sim.now(&link) == 997)
+	_, ok, se = sim.step(&link, 999, out[:])
+	testing.expect(t, !ok && se == .None && sim.now(&link) == 999)
 	testing.expect(t, quic.recovery_audit(&client.m) && quic.recovery_audit(&server.m))
+}
+
+@(test)
+ecn_counts_on_a_packet_sent_as_recovery_began_fold_in :: proc(t: ^testing.T) {
+	h: Hold
+	boot(t, &h, .Client, 1, 2)
+	defer quic.recovery_destroy(&h.m)
+	dst: [1200]u8
+	_, err := quic.recovery_emit(&h.m, 0, dst[:], {space = .Initial, ping = true, more_data = true})
+	testing.expect_value(t, err, .None)
+	_, err = quic.recovery_acknowledge(&h.m, 50, .Initial, 0, 0, 0, true, 1, nil)
+	testing.expect(t, err == .None && h.m.ecn_congestion_events == 1)
+	window := h.m.congestion_window
+	_, err = quic.recovery_emit(&h.m, 50, dst[:], {space = .Initial, attach_ack = true})
+	testing.expect_value(t, err, .None)
+	_, err = quic.recovery_acknowledge(&h.m, 60, .Initial, 1, 1, 0, true, 2, nil)
+	testing.expect_value(t, err, .None)
+	testing.expect(t, h.m.congestion_window == window && h.m.recovery_start == 50)
+	testing.expect_value(t, h.m.ecn_congestion_events, 1)
+	_, err = quic.recovery_emit(&h.m, 61, dst[:], {space = .Initial, attach_ack = true})
+	testing.expect_value(t, err, .None)
+	_, err = quic.recovery_acknowledge(&h.m, 70, .Initial, 2, 2, 0, true, 3, nil)
+	testing.expect_value(t, err, .None)
+	testing.expect(t, h.m.congestion_window == window / 2 && h.m.recovery_start == 70)
+	testing.expect_value(t, h.m.ecn_congestion_events, 2)
 }

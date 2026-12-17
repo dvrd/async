@@ -17,8 +17,6 @@ alt_svc_parse_reads_alternatives_and_parameters :: proc(t: ^testing.T) {
 	)
 	testing.expect_value(t, out[2], Alt_Svc{protocol = "h2", host = "::1", port = 443, max_age = 86400})
 
-	// Unknown parameters, quoted parameter values, upper-case names, an
-	// overflowing ma and empty list elements.
 	count, clear, error = alt_svc_parse(` , h3=":8443"; v="1,2"; MA=99999999999; Persist=0 ,`, out[:])
 	testing.expect_value(t, error, nil)
 	testing.expect_value(t, count, 1)
@@ -35,7 +33,6 @@ alt_svc_parse_reports_clear_and_drops_alternatives_past_out :: proc(t: ^testing.
 	testing.expect(t, !clear && count == 1 && error == nil)
 	testing.expect_value(t, one[0].port, 443)
 
-	// Alternatives past out are still validated.
 	count, clear, error = alt_svc_parse(`h3=":443", h3=":0"`, one[:])
 	testing.expect_value(t, error, HTTP_Error.Invalid_Header)
 	testing.expect_value(t, count, 0)
@@ -76,12 +73,8 @@ alt_svc_parse_refuses_malformed_values :: proc(t: ^testing.T) {
 	}
 }
 
-// Fixed seed, bounded rounds: valid field values, then flipped, inserted,
-// overwritten and truncated copies, and strings of the parsers' own
-// punctuation. The parsers must return an error or a value within bounds.
 FUZZ_ROUNDS :: 300_000
 
-@(private)
 fuzz_next :: proc(state: ^u64) -> u64 {
 	state^ ~= state^ << 13
 	state^ ~= state^ >> 7
@@ -89,7 +82,6 @@ fuzz_next :: proc(state: ^u64) -> u64 {
 	return state^
 }
 
-@(private)
 fuzz_mutate :: proc(state: ^u64, value: string, storage: []u8) -> string {
 	length := min(len(value), len(storage))
 	copy(storage[:length], value[:length])

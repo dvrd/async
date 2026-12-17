@@ -60,8 +60,6 @@ probe_done :: proc(data: rawptr) {
 	sync.post(&n.completed)
 }
 
-// Runnable-idle is not completion: a task may still borrow this node while
-// waiting for IO. Always retire that borrow before peer close or stack reuse.
 probe_wait_done :: proc(n: ^Probe_Node, timeout: time.Duration = time.Second) -> bool {
 	completed := sync.sema_wait_with_timeout(&n.completed, timeout)
 
@@ -75,8 +73,6 @@ probe_wait_done :: proc(n: ^Probe_Node, timeout: time.Duration = time.Second) ->
 	return completed
 }
 
-// None consumes an existing readiness hint; Pending is the armed wait. Neither
-// result proves that bytes/FIN have arrived, so retry only through the scheduler.
 probe_wait_readable :: proc(n: ^Probe_Node) -> Resume_Result {
 	error := wait_stream(n.socket, true, false)
 	assert(error == nil || error == .Pending)
@@ -101,20 +97,19 @@ probe_resume :: proc(data: rawptr) -> Resume_Result {
 
 	switch n.mode {
 	case 0:
-		// A real pending read and task timer are present before the observation.
 		deadline := deadline_after(n.runtime, time.Second)
 		scratch: [1]u8
 		count, error := read(n.socket, scratch[:], deadline)
 		assert(count == 0 && error == .Pending)
 		assert(sleep_until(n.runtime, deadline) == .Pending)
-		sync.lock(&n.runtime.reactor.mu)
+		sync.lock(&n.runtime.reactors[0].mu)
 		slot, _, lookup := lookup_socket_locked(n.socket)
 		assert(lookup == nil)
 		before: [size_of(Waiter)]u8
 		copy(before[:], (cast(^[size_of(Waiter)]u8)slot)[:])
 		active, at, heap_index := n.task.timer_active, n.task.timer_deadline, n.task.timer_heap_index
-		heap_length := n.runtime.reactor.timer_count
-		sync.unlock(&n.runtime.reactor.mu)
+		heap_length := n.runtime.reactors[0].timer_count
+		sync.unlock(&n.runtime.reactors[0].mu)
 		sync.lock(&n.track.mutex)
 		allocations, frees := n.track.total_allocation_count, n.track.total_free_count
 		sync.unlock(&n.track.mutex)
@@ -126,15 +121,15 @@ probe_resume :: proc(data: rawptr) -> Resume_Result {
 		sync.lock(&n.track.mutex)
 		assert(allocations == n.track.total_allocation_count && frees == n.track.total_free_count)
 		sync.unlock(&n.track.mutex)
-		sync.lock(&n.runtime.reactor.mu)
+		sync.lock(&n.runtime.reactors[0].mu)
 		assert(bytes.equal(before[:], (cast(^[size_of(Waiter)]u8)slot)[:]))
 		assert(
 			n.task.timer_active == active &&
 			n.task.timer_deadline == at &&
 			n.task.timer_heap_index == heap_index &&
-			n.runtime.reactor.timer_count == heap_length,
+			n.runtime.reactors[0].timer_count == heap_length,
 		)
-		sync.unlock(&n.runtime.reactor.mu)
+		sync.unlock(&n.runtime.reactors[0].mu)
 	case 1, 2:
 		if n.offset < n.length {
 			observed, error := probe_stream(n.socket)
@@ -226,9 +221,6 @@ datagram_wait_resume :: proc(data: rawptr) -> Resume_Result {
 	for {
 		switch n.phase {
 		case 0:
-			// No datagram yet: a short read wait parks, and its expiry is
-			// reported once by the next wait under the same deadline (a later
-			// one would drop it).
 			if n.deadline == {} {
 				n.deadline = deadline_after(n.runtime, 20 * time.Millisecond)
 			}
@@ -264,7 +256,6 @@ datagram_wait_resume :: proc(data: rawptr) -> Resume_Result {
 				return .Done
 			}
 			assert(cause == .Would_Block)
-			// Read and write together, as a capsule holding a pending datagram does.
 			wait := wait_datagram(n.socket, true, true, deadline_after(n.runtime, time.Second))
 			if wait == .Pending {
 				return .Waiting
@@ -274,11 +265,10 @@ datagram_wait_resume :: proc(data: rawptr) -> Resume_Result {
 	}
 }
 
-// socket_close_on_exec reports FD_CLOEXEC on the descriptor behind a handle.
 socket_close_on_exec :: proc(socket: Socket) -> bool {
-	sync.lock(&socket._runtime.reactor.mu)
+	sync.lock(&socket._runtime.reactors[0].mu)
 	slot, _, error := lookup_socket_locked(socket)
-	sync.unlock(&socket._runtime.reactor.mu)
+	sync.unlock(&socket._runtime.reactors[0].mu)
 	assert(error == nil)
 	flags := posix.fcntl(posix.FD(slot.socket), .GETFD)
 	assert(flags >= 0)
@@ -303,15 +293,11 @@ connect_earlier_finish_budget_survives_readiness_and_later_retry :: proc(t: ^tes
 	initial := deadline_after(&r, time.Second)
 	connecting, error := begin_connect(&r, &task, endpoint, initial)
 	assert(error == nil)
-	// Model a parked finish that selected an earlier1ms budget, followed by the
-	// reactor's readiness wake before the task resumes after that budget elapsed.
-	slot := &r.reactor.slots[0]
+	slot := &r.reactors[0].slots[0]
 	earlier := deadline_after(&r, time.Millisecond)
-	slot.deadline_ns = earlier.at
-	slot.waiting = {.Write}
-	set_wait_deadline_locked(&r.reactor, slot, slot.deadline_ns)
+	set_wait_locked(&r.reactors[0], slot, {.Write}, earlier.at)
 	time.sleep(2 * time.Millisecond)
-	reactor_prepare_task(&r.reactor, &task)
+	reactor_prepare_task(&r.reactors[0], &task)
 	previous := _current_task
 	previous_state := task.state
 	_current_task = &task
@@ -324,8 +310,8 @@ connect_earlier_finish_budget_survives_readiness_and_later_retry :: proc(t: ^tes
 	_, finish_error := finish_connect(connecting, deadline_after(&r, time.Second))
 	testing.expect_value(t, finish_error, .Deadline_Exceeded)
 	testing.expect_value(t, close_connect(connecting), .Handle_Closed)
-	testing.expect_value(t, r.reactor.deadline_waiters, 0)
-	testing.expect_value(t, r.reactor.slots[0].deadline_ns, i64(0))
+	testing.expect_value(t, r.reactors[0].deadline_waiters, 0)
+	testing.expect_value(t, r.reactors[0].slots[0].deadline_ns, i64(0))
 }
 
 @(test)
@@ -345,9 +331,8 @@ connect_zero_cutoff_retires_timed_waiter_once :: proc(t: ^testing.T) {
 	assert(register(&r, &task) == nil)
 	connecting, error := begin_connect(&r, &task, endpoint, deadline_after(&r, time.Second))
 	assert(error == nil)
-	slot := &r.reactor.slots[0]
-	slot.waiting = {.Write}
-	set_wait_deadline_locked(&r.reactor, slot, slot.deadline_ns)
+	slot := &r.reactors[0].slots[0]
+	set_wait_locked(&r.reactors[0], slot, {.Write}, slot.deadline_ns)
 	previous := _current_task
 	previous_state := task.state
 	_current_task = &task
@@ -360,7 +345,7 @@ connect_zero_cutoff_retires_timed_waiter_once :: proc(t: ^testing.T) {
 	_, finish_error := finish_connect(connecting, Deadline{at = 0, epoch = r.epoch})
 	testing.expect_value(t, finish_error, .Deadline_Exceeded)
 	testing.expect_value(t, close_connect(connecting), .Handle_Closed)
-	testing.expect_value(t, r.reactor.deadline_waiters, 0)
+	testing.expect_value(t, r.reactors[0].deadline_waiters, 0)
 }
 
 @(test)
@@ -539,7 +524,6 @@ stream_probe_reports_real_peer_reset_as_error_not_empty :: proc(t: ^testing.T) {
 	socket, error := adopt(&runtime, &n.task, peer)
 	assert(error == nil)
 	n.socket = socket
-	// Real OS abortive close generates ECONNRESET at the receiving endpoint.
 	linger := posix.linger {
 		l_onoff  = 1,
 		l_linger = 0,
@@ -576,23 +560,23 @@ stream_probe_completion_timeout_joins_before_node_and_peer_retire :: proc(t: ^te
 	socket, error := adopt(&runtime, &n.task, peer)
 	assert(error == nil)
 	n.socket = socket
-	sync.lock(&runtime.reactor.mu)
+	sync.lock(&runtime.reactors[0].mu)
 	hinted, _, hint_error := lookup_socket_locked(n.socket)
 	assert(hint_error == nil)
 	hinted.ready += {.Read}
-	sync.unlock(&runtime.reactor.mu)
+	sync.unlock(&runtime.reactors[0].mu)
 	assert(wake(&runtime, &n.task) && start(&runtime) == nil)
 	assert(wait_idle(&runtime) == nil)
-	sync.lock(&runtime.reactor.mu)
+	sync.lock(&runtime.reactors[0].mu)
 	slot, _, lookup := lookup_socket_locked(n.socket)
 	assert(lookup == nil)
 	waiting := slot.waiting
-	sync.unlock(&runtime.reactor.mu)
+	sync.unlock(&runtime.reactors[0].mu)
 	testing.expect(t, .Read in waiting)
 	testing.expect(t, !probe_wait_done(&n, time.Millisecond))
 	testing.expect_value(t, n.done, 1)
 	testing.expect(t, runtime.scheduler.joined)
-	testing.expect_value(t, runtime.reactor.free_count, 1)
+	testing.expect_value(t, runtime.reactors[0].free_count, 1)
 	net.close(client)
 	assert(destroy(&runtime) == nil)
 }
@@ -645,7 +629,6 @@ adopt_and_listen_refuse_a_missing_runtime_and_an_unusable_backlog :: proc(t: ^te
 	testing.expect_value(t, error, .Not_Initialized)
 	testing.expect_value(t, socket, Socket{})
 
-	// adopt consumes the descriptor even when it refuses it.
 	raw, create_error := net.create_socket(.IP4, .TCP)
 	assert(create_error == nil)
 	socket, error = adopt(nil, &task, raw.(net.TCP_Socket))
@@ -689,7 +672,6 @@ wait_datagram_arms_both_directions_on_an_owned_datagram_socket :: proc(t: ^testi
 	defer net.close(sender)
 	n.sender = sender
 
-	// Outside its task the socket refuses the wait.
 	testing.expect_value(t, wait_datagram(socket, true, false), .Wrong_Task)
 	assert(wake(&r, &n.task) && start(&r) == nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&n.completed, 5 * time.Second), "datagram wait timed out")
@@ -730,14 +712,12 @@ listen_accept_connect_and_bind_udp_create_close_on_exec_descriptors :: proc(t: ^
 	endpoint, endpoint_error := bound_endpoint(listener)
 	assert(endpoint_error == nil)
 
-	// A blocking dial, then a poll until the connection is in the accept
-	// queue, so accept answers at once.
 	peer, dial_error := net.dial_tcp(endpoint)
 	assert(dial_error == nil)
 	defer net.close(peer)
-	sync.lock(&r.reactor.mu)
+	sync.lock(&r.reactors[0].mu)
 	listener_slot, _, lookup_error := lookup_socket_locked(listener)
-	sync.unlock(&r.reactor.mu)
+	sync.unlock(&r.reactors[0].mu)
 	assert(lookup_error == nil)
 	ready := [1]posix.pollfd{{fd = posix.FD(listener_slot.socket), events = {.IN}}}
 	testing.expect_value(t, posix.poll(raw_data(ready[:]), 1, 5000), i32(1))
@@ -774,7 +754,6 @@ adopt_leaves_the_callers_close_on_exec_flag_as_it_was :: proc(t: ^testing.T) {
 	raw, create_error := net.create_socket(.IP4, .TCP)
 	assert(create_error == nil)
 	tcp := raw.(net.TCP_Socket)
-	// Clear the flag, as a caller handing a descriptor to a child would.
 	assert(posix.fcntl(posix.FD(tcp), .SETFD, i32(0)) == 0)
 	stream, adopt_error := adopt(&r, &task, tcp)
 	assert(adopt_error == nil)
@@ -790,10 +769,6 @@ adopt_leaves_the_callers_close_on_exec_flag_as_it_was :: proc(t: ^testing.T) {
 	assert(close(datagram) == nil)
 }
 
-// write_parts sends the parts as one byte stream: empty parts are skipped, at
-// most WRITE_PARTS_MAX go out per call, nothing at all is 0 with no error, an
-// expired deadline is .Timeout, and a peer that stops reading makes it
-// .Pending with nothing taken.
 @(test)
 write_parts_sends_the_concatenation_of_its_parts :: proc(t: ^testing.T) {
 	r: Runtime
@@ -821,10 +796,11 @@ write_parts_sends_the_concatenation_of_its_parts :: proc(t: ^testing.T) {
 	n, error := write_parts(socket, first[:])
 	testing.expect_value(t, n, 5)
 	testing.expect_value(t, error, nil)
-	letters := "0123456789ABCDEFGHIJ"
-	many: [20][]u8
+	letters: [WRITE_PARTS_MAX + 4]u8
+	many: [WRITE_PARTS_MAX + 4][]u8
 	for &part, i in many {
-		part = transmute([]u8)(letters[i:i + 1])
+		letters[i] = 'a' + u8(i % 26)
+		part = letters[i:i + 1]
 	}
 	n, error = write_parts(socket, many[:])
 	testing.expect_value(t, n, WRITE_PARTS_MAX)
@@ -837,7 +813,7 @@ write_parts_sends_the_concatenation_of_its_parts :: proc(t: ^testing.T) {
 	n, error = write_parts(socket, first[:], Deadline{at = 1, epoch = r.epoch})
 	testing.expect(t, n == 0 && error == .Deadline_Exceeded, "an expired deadline")
 
-	got: [21]u8
+	got: [5 + WRITE_PARTS_MAX]u8
 	have := 0
 	for have < len(got) {
 		count, received := net.recv_tcp(client, got[have:])
@@ -846,9 +822,9 @@ write_parts_sends_the_concatenation_of_its_parts :: proc(t: ^testing.T) {
 		}
 		have += count
 	}
-	testing.expect_value(t, string(got[:have]), "abcde0123456789ABCDEF")
+	testing.expect_value(t, string(got[:5]), "abcde")
+	testing.expect_value(t, string(got[5:have]), string(letters[:WRITE_PARTS_MAX]))
 
-	// The peer stops reading: the kernel's buffers fill.
 	chunk := make([]u8, 64 << 10)
 	defer delete(chunk)
 	big := [2][]u8{chunk, chunk[:1000]}
@@ -866,4 +842,509 @@ write_parts_sends_the_concatenation_of_its_parts :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, pending, "a full socket is .Pending")
 	assert(close(socket) == nil)
+}
+
+Write_Wait_Node :: struct {
+	task:              Task,
+	socket:            Socket,
+	chunk:             []u8,
+	sent, pendings:    int,
+	total:             int,
+	overran:           bool,
+	failure:           Error,
+	filled:            sync.Sema,
+	completed:         sync.Sema,
+}
+
+WRITE_WAIT_TOTAL :: 4 << 20
+WRITE_WAIT_FILL_MAX :: 256 << 20
+
+write_wait_resume :: proc(data: rawptr) -> Resume_Result {
+	n := cast(^Write_Wait_Node)data
+
+	for n.total == 0 || n.sent < n.total {
+		left := len(n.chunk) if n.total == 0 else n.total - n.sent
+		count, error := write(n.socket, n.chunk[:min(len(n.chunk), left)])
+
+		if error == .Pending {
+			n.pendings += 1
+
+			if n.total == 0 {
+				n.total = n.sent + WRITE_WAIT_TOTAL
+				sync.post(&n.filled)
+			}
+
+			return .Waiting
+		}
+
+		if n.total == 0 && n.sent >= WRITE_WAIT_FILL_MAX {
+			n.overran = true
+			sync.post(&n.filled)
+			return .Done
+		}
+
+		if error != nil {
+			n.failure = error
+			if n.total == 0 {
+				sync.post(&n.filled)
+			}
+			return .Done
+		}
+
+		n.sent += count
+	}
+
+	return .Done
+}
+
+@(test)
+write_pending_wakes_its_task_when_the_peer_reads :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 2, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	n := Write_Wait_Node {
+		chunk = make([]u8, 64 << 10),
+	}
+	defer delete(n.chunk)
+	n.task = {
+		data = &n,
+		resume = write_wait_resume,
+		on_done = proc(data: rawptr) {
+			sync.post(&(cast(^Write_Wait_Node)data).completed)
+		},
+	}
+	client, peer := probe_pair()
+	defer net.close(client)
+	_ = net.set_option(peer, .Send_Buffer_Size, 16 << 10)
+	assert(register(&r, &n.task) == nil)
+	socket, error := adopt(&r, &n.task, peer)
+	assert(error == nil)
+	n.socket = socket
+	assert(wake(&r, &n.task) && start(&r) == nil)
+	got := 0
+	buffer: [16 << 10]u8
+	filled := sync.sema_wait_with_timeout(&n.filled, 5 * time.Second)
+	testing.expect(t, filled, "the socket never filled")
+	testing.expect(t, !filled || !n.overran, "the socket took 256 MiB without refusing a write")
+	total := n.total if filled else 0
+
+	for got < total {
+		count, cause := net.recv_tcp(client, buffer[:])
+		if !testing.expect_value(t, cause, nil) || !testing.expect(t, count > 0) {
+			break
+		}
+		got += count
+	}
+
+	if !testing.expect(t, sync.sema_wait_with_timeout(&n.completed, 5 * time.Second), "the writer never finished") {
+		return
+	}
+
+	testing.expect_value(t, n.failure, nil)
+	testing.expect_value(t, got, total)
+	testing.expect_value(t, n.sent, total)
+}
+
+Write_Arm_Node :: struct {
+	task:      Task,
+	socket:    Socket,
+	calls:     int,
+	first:     Error,
+	second:    Error,
+	completed: sync.Sema,
+}
+
+@(test)
+write_wait_stream_arms_the_write_event :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	n := Write_Arm_Node{}
+	n.task = {
+		data = &n,
+		resume = proc(data: rawptr) -> Resume_Result {
+			n := cast(^Write_Arm_Node)data
+			n.calls += 1
+			if n.calls == 1 {
+				n.first = wait_stream(n.socket, false, true)
+				return .Waiting if n.first == .Pending else .Done
+			}
+			n.second = wait_stream(n.socket, false, true)
+			return .Done
+		},
+		on_done = proc(data: rawptr) {
+			sync.post(&(cast(^Write_Arm_Node)data).completed)
+		},
+	}
+	client, peer := probe_pair()
+	defer net.close(client)
+	assert(register(&r, &n.task) == nil)
+	socket, error := adopt(&r, &n.task, peer)
+	assert(error == nil)
+	n.socket = socket
+	assert(wake(&r, &n.task) && start(&r) == nil)
+	testing.expect(t, sync.sema_wait_with_timeout(&n.completed, 10 * time.Second), "the write event never came")
+	if n.first == nil {
+		testing.expect_value(t, n.calls, 1)
+	} else {
+		testing.expect_value(t, n.first, Error(General_Error.Pending))
+		testing.expect_value(t, n.calls, 2)
+		testing.expect_value(t, n.second, nil)
+	}
+}
+
+Drained_Node :: struct {
+	task:                   Task,
+	socket:                 Socket,
+	calls:                  int,
+	first, second, third:   Error,
+	drained, swapped_out:   bool,
+	got:                    [8]u8,
+	count:                  int,
+	completed:              sync.Sema,
+}
+
+drained_resume :: proc(data: rawptr) -> Resume_Result {
+	n := cast(^Drained_Node)data
+	n.calls += 1
+	buffer: [8]u8
+
+	if n.calls == 1 {
+		_, n.first = read(n.socket, buffer[:])
+		slot, _, _ := lookup_socket_locked(n.socket)
+		n.drained = .Read in slot.drained
+		fd := slot.socket
+		slot.socket = net.TCP_Socket(-1)
+		_, n.second = read(n.socket, buffer[:])
+		slot.socket = fd
+		intrinsics.atomic_store(&n.swapped_out, true)
+		return .Waiting
+	}
+
+	n.count, n.third = read(n.socket, n.got[:])
+
+	return .Done
+}
+
+@(test)
+a_read_after_an_empty_one_waits_without_a_system_call :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	n := Drained_Node{}
+	n.task = {
+		data = &n,
+		resume = drained_resume,
+		on_done = proc(data: rawptr) {
+			sync.post(&(cast(^Drained_Node)data).completed)
+		},
+	}
+	client, peer := probe_pair()
+	defer net.close(client)
+	assert(register(&r, &n.task) == nil)
+	socket, error := adopt(&r, &n.task, peer)
+	assert(error == nil)
+	n.socket = socket
+	assert(wake(&r, &n.task) && start(&r) == nil)
+
+	for !intrinsics.atomic_load(&n.swapped_out) {
+		time.sleep(time.Millisecond)
+	}
+
+	_, cause := net.send_tcp(client, transmute([]u8)string("hello"))
+	testing.expect_value(t, cause, nil)
+	testing.expect(t, sync.sema_wait_with_timeout(&n.completed, 10 * time.Second), "never woke")
+	testing.expect_value(t, n.first, General_Error.Pending)
+	testing.expect(t, n.drained, "an empty read drains the direction")
+	testing.expect_value(t, n.second, General_Error.Pending)
+	testing.expect_value(t, n.third, nil)
+	testing.expect_value(t, string(n.got[:n.count]), "hello")
+}
+
+short_read_resume :: proc(data: rawptr) -> Resume_Result {
+	n := cast(^Drained_Node)data
+	n.calls += 1
+
+	if n.calls == 1 {
+		n.count, n.first = read(n.socket, n.got[:])
+		n.drained = n.task.read_emptied == u32(n.socket._token)
+		slot, _, _ := lookup_socket_locked(n.socket)
+		fd := slot.socket
+		slot.socket = net.TCP_Socket(-1)
+		buffer: [8]u8
+		_, n.second = read(n.socket, buffer[:])
+		slot.socket = fd
+		intrinsics.atomic_store(&n.swapped_out, true)
+		return .Waiting
+	}
+
+	n.count, n.third = read(n.socket, n.got[:])
+
+	return .Done
+}
+
+@(test)
+a_short_read_drains_the_direction :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	n := Drained_Node{}
+	n.task = {
+		data = &n,
+		resume = short_read_resume,
+		on_done = proc(data: rawptr) {
+			sync.post(&(cast(^Drained_Node)data).completed)
+		},
+	}
+	client, peer := probe_pair()
+	defer net.close(client)
+	_, cause := net.send_tcp(client, transmute([]u8)string("hi"))
+	assert(cause == nil)
+	for {
+		state, _ := socket_probe_once(peer)
+		if state == .Data {
+			break
+		}
+		time.sleep(time.Millisecond)
+	}
+	assert(register(&r, &n.task) == nil)
+	socket, error := adopt(&r, &n.task, peer)
+	assert(error == nil)
+	n.socket = socket
+	assert(wake(&r, &n.task) && start(&r) == nil)
+
+	for !intrinsics.atomic_load(&n.swapped_out) {
+		time.sleep(time.Millisecond)
+	}
+
+	testing.expect_value(t, n.first, nil)
+	testing.expect_value(t, string(n.got[:n.count]), "hi")
+	_, cause = net.send_tcp(client, transmute([]u8)string("again"))
+	testing.expect_value(t, cause, nil)
+	testing.expect(t, sync.sema_wait_with_timeout(&n.completed, 10 * time.Second), "never woke")
+	testing.expect(t, n.drained, "a short read drains the direction")
+	testing.expect_value(t, n.second, General_Error.Pending)
+	testing.expect_value(t, n.third, nil)
+	testing.expect_value(t, string(n.got[:n.count]), "again")
+}
+
+Ended_Node :: struct {
+	task:         Task,
+	socket:       Socket,
+	first, second: Error,
+	count:        int,
+	got:          [8]u8,
+	completed:    sync.Sema,
+}
+
+@(test)
+a_short_read_before_the_peers_end_still_reads_the_end :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	n := Ended_Node{}
+	n.task = {
+		data = &n,
+		resume = proc(data: rawptr) -> Resume_Result {
+			n := cast(^Ended_Node)data
+			if n.count == 0 {
+				n.count, n.first = read(n.socket, n.got[:])
+				if n.first == .Pending {
+					n.count = 0
+					return .Waiting
+				}
+			}
+
+			buffer: [8]u8
+			_, n.second = read(n.socket, buffer[:])
+			if n.second == .Pending {
+				return .Waiting
+			}
+
+			return .Done
+		},
+		on_done = proc(data: rawptr) {
+			sync.post(&(cast(^Ended_Node)data).completed)
+		},
+	}
+	client, peer := probe_pair()
+	defer net.close(client)
+	_, cause := net.send_tcp(client, transmute([]u8)string("hi"))
+	assert(cause == nil)
+	assert(posix.shutdown(posix.FD(client), .WR) == .OK)
+	assert(register(&r, &n.task) == nil)
+	socket, error := adopt(&r, &n.task, peer)
+	assert(error == nil)
+	n.socket = socket
+	assert(wake(&r, &n.task) && start(&r) == nil)
+	testing.expect(t, sync.sema_wait_with_timeout(&n.completed, 10 * time.Second), "the end was never read")
+	testing.expect_value(t, n.first, nil)
+	testing.expect_value(t, string(n.got[:n.count]), "hi")
+	testing.expect_value(t, n.second, General_Error.EOF)
+}
+
+Catch_Up_Node :: struct {
+	task:                     Task,
+	runtime:                  ^Runtime,
+	socket:                   Socket,
+	calls:                    int,
+	first, second:            Error,
+	drained_before:           bool,
+	drained_after:            bool,
+	got:                      [8]u8,
+	count:                    int,
+	send, sent, completed:    sync.Sema,
+}
+
+catch_up_resume :: proc(data: rawptr) -> Resume_Result {
+	n := cast(^Catch_Up_Node)data
+	n.calls += 1
+	buffer: [8]u8
+
+	if n.calls == 1 {
+		_, n.first = read(n.socket, buffer[:])
+		return .Yield
+	}
+
+	sync.post(&n.send)
+	sync.wait(&n.sent)
+	time.sleep(2 * SCHEDULER_POLL_BUDGET)
+	sync.lock(&task_reactor(n.runtime, &n.task).mu)
+	slot, _, _ := lookup_socket_locked(n.socket)
+	n.drained_before = .Read in slot.drained
+	sync.unlock(&task_reactor(n.runtime, &n.task).mu)
+	_ = runtime_now(n.runtime)
+	sync.lock(&task_reactor(n.runtime, &n.task).mu)
+	slot, _, _ = lookup_socket_locked(n.socket)
+	n.drained_after = .Read in slot.drained
+	sync.unlock(&task_reactor(n.runtime, &n.task).mu)
+	n.count, n.second = read(n.socket, n.got[:])
+
+	return .Done
+}
+
+@(test)
+a_clock_read_overdue_for_a_poll_publishes_the_input_first :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	n := Catch_Up_Node{runtime = &r}
+	n.task = {
+		data = &n,
+		resume = catch_up_resume,
+		on_done = proc(data: rawptr) {
+			sync.post(&(cast(^Catch_Up_Node)data).completed)
+		},
+	}
+	client, peer := probe_pair()
+	defer net.close(client)
+	assert(register(&r, &n.task) == nil)
+	socket, error := adopt(&r, &n.task, peer)
+	assert(error == nil)
+	n.socket = socket
+	assert(wake(&r, &n.task) && start(&r) == nil)
+	sync.wait(&n.send)
+	_, cause := net.send_tcp(client, transmute([]u8)string("hello"))
+	testing.expect_value(t, cause, nil)
+	time.sleep(10 * time.Millisecond)
+	sync.post(&n.sent)
+	testing.expect(t, sync.sema_wait_with_timeout(&n.completed, 10 * time.Second), "never finished")
+	testing.expect_value(t, n.first, General_Error.Pending)
+	testing.expect(t, n.drained_before, "the empty read drained the direction")
+	testing.expect(t, !n.drained_after, "the clock read polled the reactor")
+	testing.expect_value(t, n.second, nil)
+	testing.expect_value(t, string(n.got[:n.count]), "hello")
+}
+
+Dry_Node :: struct {
+	task:                     Task,
+	socket:                   Socket,
+	calls:                    int,
+	count:                    int,
+	got:                      [8]u8,
+	first, written, waited:   Error,
+	after_read, after_write:  bool,
+	after_wait, after_resume: bool,
+	after_full:               bool,
+	swapped_out:              bool,
+	completed:                sync.Sema,
+}
+
+dry_resume :: proc(data: rawptr) -> Resume_Result {
+	n := cast(^Dry_Node)data
+	n.calls += 1
+
+	if n.calls == 1 {
+		n.count, n.first = read(n.socket, n.got[:])
+		n.after_read = read_would_block(n.socket)
+		_, n.written = write(n.socket, transmute([]u8)string("x"))
+		n.after_write = read_would_block(n.socket)
+		n.waited = wait_stream(n.socket, true, false)
+		n.after_wait = read_would_block(n.socket)
+		intrinsics.atomic_store(&n.swapped_out, true)
+		return .Waiting
+	}
+
+	n.after_resume = read_would_block(n.socket)
+	n.count, n.first = read(n.socket, n.got[:])
+	n.after_full = read_would_block(n.socket)
+
+	return .Done
+}
+
+@(test)
+read_would_block_lasts_from_a_short_read_to_the_next_wait :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	n := Dry_Node{}
+	n.task = {
+		data = &n,
+		resume = dry_resume,
+		on_done = proc(data: rawptr) {
+			sync.post(&(cast(^Dry_Node)data).completed)
+		},
+	}
+	client, peer := probe_pair()
+	defer net.close(client)
+	_, cause := net.send_tcp(client, transmute([]u8)string("hi"))
+	assert(cause == nil)
+	for {
+		state, _ := socket_probe_once(peer)
+		if state == .Data {
+			break
+		}
+		time.sleep(time.Millisecond)
+	}
+	assert(register(&r, &n.task) == nil)
+	socket, error := adopt(&r, &n.task, peer)
+	assert(error == nil)
+	n.socket = socket
+	assert(wake(&r, &n.task) && start(&r) == nil)
+
+	for !intrinsics.atomic_load(&n.swapped_out) {
+		time.sleep(time.Millisecond)
+	}
+
+	testing.expect_value(t, n.first, nil)
+	testing.expect(t, n.after_read, "a short read sets the hint")
+	testing.expect_value(t, n.written, nil)
+	testing.expect(t, n.after_write, "a write keeps it")
+	testing.expect_value(t, n.waited, General_Error.Pending)
+	testing.expect(t, !n.after_wait, "the wait for input ends it")
+
+	_, cause = net.send_tcp(client, transmute([]u8)string("12345678"))
+	testing.expect_value(t, cause, nil)
+	testing.expect(t, sync.sema_wait_with_timeout(&n.completed, 10 * time.Second), "never woke")
+	testing.expect(t, !n.after_resume)
+	testing.expect_value(t, n.first, nil)
+	testing.expect_value(t, n.count, 8)
+	testing.expect(t, !n.after_full, "a read that fills its buffer does not set it")
 }

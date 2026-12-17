@@ -15,8 +15,6 @@ import "core:time"
 certificate_test_fixture_key :: #load("../../tests/testdata/credentials/rsa2048.pem")
 certificate_test_fixture_cert :: #load("../../tests/testdata/credentials/rsa2048-valid.pem")
 
-// The generation operations through a lease, as a handshake reaches them:
-// certificate_borrow, then the generation's own procedure.
 certificate_test_certificate_count :: proc(store: ^Certificate, lease: Certificate_Lease) -> (int, Error) {
 	credential, error := certificate_borrow(store, lease)
 	if error != nil {
@@ -168,7 +166,6 @@ store_rotation_keeps_lease_borrows_and_signatures_until_release :: proc(t: ^test
 	snapshot, _ = certificate_stats(store)
 	testing.expect(t, snapshot.closed && snapshot.generations == 0 && snapshot.retained_bytes == 0)
 	testing.expect_value(t, certificate_destroy(store), nil)
-	// Destroy takes the handle, not the variable: a nil one is no error.
 	store = nil
 	testing.expect_value(t, certificate_destroy(store), nil)
 }
@@ -207,7 +204,6 @@ store_capacity_and_foreign_stale_handles_preserve_owners :: proc(t: ^testing.T) 
 	_, wrong := certificate_test_certificate_der(store, forged, 0)
 	testing.expect_value(t, wrong, .Invalid_Lease)
 	assert(certificate_release(store, &current) == nil)
-	// A zero-lease generation also requires overlap headroom until destruction.
 	one := certificate_test_make_store({max_generations = 1})
 	defer certificate_destroy(one)
 	first = certificate_test_make_credential()
@@ -349,9 +345,6 @@ certificate_test_audit_proc :: proc(
 		}
 		assert(slot >= 0)
 		grant := a.grants[slot]
-		// A concurrent allocation may reuse this address after the backing free
-		// returns but before our final bookkeeping lock. Do not mistake that new
-		// owner's subsequent free for this still-finishing record.
 		a.grants[slot].freeing = true
 		if grant.size != old_size || grant.alignment != alignment {
 			a.bad_frees += 1
@@ -624,8 +617,6 @@ certificate_test_race_reader :: proc(work: ^Certificate_Test_Race_Work) {
 		}
 		work.successes += 1
 	}
-	// Keep eight distinct pins live while close races half the final readers;
-	// the other half resumes only after close has completed.
 	final, error := certificate_acquire(work.store)
 	assert(error == nil)
 	sync.sema_post(work.held)
@@ -862,7 +853,6 @@ lease_procedures_reject_a_nil_store :: proc(t: ^testing.T) {
 	testing.expect_value(t, retain_error, Certificate_Error.Invalid_Handle)
 }
 
-// The public handle: load, read, replace, close and destroy.
 @(test)
 certificate_public_operations_read_the_current_generation :: proc(t: ^testing.T) {
 	audit := Certificate_Test_Audit {
@@ -886,7 +876,6 @@ certificate_public_operations_read_the_current_generation :: proc(t: ^testing.T)
 	_, index_error := certificate_der(cert, 1)
 	testing.expect_value(t, index_error, Certificate_Error.Invalid_Index)
 
-	// A chain or key that cannot be used leaves the certificate as it was.
 	testing.expect_value(t, certificate_replace(cert, certificate_test_fixture_cert, []u8{'x'}), Certificate_Error.No_Key_PEM)
 	testing.expect_value(
 		t,
@@ -911,7 +900,6 @@ certificate_public_operations_read_the_current_generation :: proc(t: ^testing.T)
 	)
 	replaced, _ := certificate_fingerprint(cert)
 	testing.expect(t, replaced != expected)
-	// The DER copied before the replacement is the caller's own.
 	again: [32]u8
 	hash.hash_bytes_to_buffer(.SHA256, der, again[:])
 	testing.expect_value(t, again, expected)
@@ -946,8 +934,6 @@ Certificate_Test_Signer :: struct {
 	handshakes, failures: int,
 }
 
-// One handshake's use of a certificate: pin the current generation, sign
-// with it and read its leaf, then end.
 certificate_test_signer :: proc(work: ^Certificate_Test_Signer) {
 	sync.sema_wait(work.start)
 	message := transmute([]u8)string("certificate replaced under load")
@@ -975,9 +961,6 @@ certificate_test_signer :: proc(work: ^Certificate_Test_Signer) {
 	sync.sema_post(work.stop)
 }
 
-// certificate_replace while handshakes run: a handshake keeps the generation
-// it started with until it ends, and a retired generation is wiped when its
-// last handshake has ended.
 @(test)
 certificate_replace_under_load_keeps_each_handshake_on_its_generation :: proc(t: ^testing.T) {
 	audit := Certificate_Test_Audit {
@@ -991,7 +974,6 @@ certificate_replace_under_load_keeps_each_handshake_on_its_generation :: proc(t:
 	assert(error == nil)
 	first, _ := certificate_fingerprint(cert)
 
-	// A server handshake in flight on the first generation.
 	a := Owner_Test_Audit {
 		backing = context.allocator,
 	}
@@ -1028,7 +1010,6 @@ certificate_replace_under_load_keeps_each_handshake_on_its_generation :: proc(t:
 	intrinsics.atomic_store(&running, false)
 	for _ in work {sync.sema_wait(&stop)}
 	for worker in threads {thread.join(worker); thread.destroy(worker)}
-	// Once the handshakes have ended, a replacement always fits.
 	testing.expect_value(t, certificate_replace(cert, chains[0], keys[0]), nil)
 	handshakes := 0
 	for w in work {
@@ -1037,8 +1018,6 @@ certificate_replace_under_load_keeps_each_handshake_on_its_generation :: proc(t:
 	}
 	testing.expect(t, replacements > 0 && handshakes > 0)
 
-	// The handshake in flight still holds the first generation: it is
-	// retired, not freed, and the flight sends its leaf.
 	stats, _ := certificate_stats(cert)
 	testing.expect_value(t, stats.retired_generations, 1)
 	testing.expect_value(t, stats.active_leases, 1)
@@ -1063,7 +1042,6 @@ certificate_replace_under_load_keeps_each_handshake_on_its_generation :: proc(t:
 	testing.expect(t, block != nil && bytes.contains(sent[:], block.data[:]))
 	pem.block_delete(block)
 
-	// The flight ended its pin: the first generation was wiped and freed.
 	stats, _ = certificate_stats(cert)
 	testing.expect_value(t, stats.retired_generations, 0)
 	testing.expect_value(t, stats.active_leases, 0)

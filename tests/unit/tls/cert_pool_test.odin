@@ -14,11 +14,17 @@ ROOTS_TEST_SERVER :: #load("../../tests/testdata/mtls/server.pem")
 
 ROOTS_TEST_CLIENT :: #load("../../tests/testdata/mtls/client.pem")
 
-// Not PEM: a body line whose length is not a multiple of four.
 ROOTS_TEST_BAD_PEM :: "-----BEGIN CERTIFICATE-----\nnot*base64\n-----END CERTIFICATE-----\n"
 
-// Valid PEM whose body ("hello") is no certificate.
 ROOTS_TEST_BAD_DER :: "-----BEGIN CERTIFICATE-----\naGVsbG8=\n-----END CERTIFICATE-----\n"
+
+trust_store_required :: proc() -> bool {
+	ci := os.get_env("CI", context.temp_allocator)
+	strict := os.get_env("ASYNC_STRICT", context.temp_allocator)
+	required := os.get_env("ASYNC_REQUIRE_INTEROP", context.temp_allocator)
+
+	return ci != "" || strict == "1" || required == "1"
+}
 
 roots_test_bundle :: proc(parts: ..string) -> []u8 {
 	size := 0
@@ -32,9 +38,6 @@ roots_test_bundle :: proc(parts: ..string) -> []u8 {
 	return out
 }
 
-// One malformed block between two good certificates: the good ones load,
-// the bad one is counted, and the strict application parser still refuses
-// the same bundle whole.
 @(test)
 system_bundle_skips_a_malformed_block :: proc(t: ^testing.T) {
 	for bad in ([]string{ROOTS_TEST_BAD_PEM, ROOTS_TEST_BAD_DER}) {
@@ -58,7 +61,6 @@ system_bundle_skips_a_malformed_block :: proc(t: ^testing.T) {
 	}
 }
 
-// The same certificate twice is kept once and is not counted as skipped.
 @(test)
 system_bundle_drops_duplicates :: proc(t: ^testing.T) {
 	bundle := roots_test_bundle(string(ROOTS_TEST_ROOT), string(ROOTS_TEST_CLIENT), string(ROOTS_TEST_ROOT))
@@ -72,7 +74,6 @@ system_bundle_drops_duplicates :: proc(t: ^testing.T) {
 	testing.expect_value(t, skipped, 0)
 }
 
-// A bundle with nothing usable leaves the pool fresh, so a later load into it works.
 @(test)
 system_bundle_without_certificates_leaves_the_pool_fresh :: proc(t: ^testing.T) {
 	bundle := roots_test_bundle(ROOTS_TEST_BAD_PEM, ROOTS_TEST_BAD_DER)
@@ -90,15 +91,12 @@ system_bundle_without_certificates_leaves_the_pool_fresh :: proc(t: ^testing.T) 
 	cert_pool_destroy(pool)
 }
 
-// The default bundle paths, where the system has one (macOS ships
-// /etc/ssl/cert.pem, Debian /etc/ssl/certs/ca-certificates.crt).
 @(test)
 system_bundle_paths_load :: proc(t: ^testing.T) {
 	pool := new(Cert_Pool)
 	defer free(pool)
 	defer cert_pool_destroy(pool)
 	failure, _ := cert_pool_load_system_files(pool)
-	// No bundle at any path, or one that could not be read.
 	if _, unread := failure.(os.Error); unread || (failure == nil && pool.count == 0) {
 		testing.expect_value(t, pool.count, 0)
 		return
@@ -118,8 +116,6 @@ roots_test_write :: proc(t: ^testing.T, dir, name: string, data: []u8) -> string
 	return path
 }
 
-// SSL_CERT_FILE replaces the bundle paths: only its certificates load, and
-// a missing file does not fall back to the distribution bundle.
 @(test)
 ssl_cert_file_replaces_the_bundle_paths :: proc(t: ^testing.T) {
 	dir, dir_err := os.make_directory_temp("", "roots-file-*", context.allocator)
@@ -149,9 +145,6 @@ ssl_cert_file_replaces_the_bundle_paths :: proc(t: ^testing.T) {
 	testing.expect(t, pool.allocator.procedure == nil)
 }
 
-// SSL_CERT_DIR names directories separated by ':'. Each adds its *.pem,
-// *.crt and hash-named files after the bundle; other names, a missing
-// directory and a hash link to a certificate already loaded add nothing.
 @(test)
 ssl_cert_dir_adds_its_certificate_files :: proc(t: ^testing.T) {
 	a, a_err := os.make_directory_temp("", "roots-dir-a-*", context.allocator)
@@ -186,8 +179,6 @@ ssl_cert_dir_adds_its_certificate_files :: proc(t: ^testing.T) {
 	failure, skipped := cert_pool_load_system_files(pool, file, dirs)
 	testing.expect_value(t, failure, nil)
 	testing.expect_value(t, skipped, 0)
-	// client (the file), then a in name order: wrong-eku (0a1b2c3d.1), root
-	// (5ad8a5d6.0; root.pem repeats it), then b: server.
 	testing.expect_value(t, pool.count, 4)
 	want := [?][]u8{ROOTS_TEST_CLIENT, ROOTS_TEST_WRONG_EKU, ROOTS_TEST_ROOT, ROOTS_TEST_SERVER}
 	for expected, i in want {
@@ -211,12 +202,10 @@ ssl_cert_dir_file_names :: proc(t: ^testing.T) {
 	}
 }
 
-// Calls of the loaders below. One counter per test: tests run in parallel.
 roots_cache_test_concurrent_calls: int
 
 roots_cache_test_retry_calls: int
 
-// A slow load, so that concurrent first uses overlap it.
 roots_cache_test_load_concurrent :: proc(pool: ^Cert_Pool) -> (Error, int) {
 	sync.atomic_add(&roots_cache_test_concurrent_calls, 1)
 	time.sleep(20 * time.Millisecond)
@@ -224,7 +213,6 @@ roots_cache_test_load_concurrent :: proc(pool: ^Cert_Pool) -> (Error, int) {
 	return failure, skipped
 }
 
-// Fails the first time, as a store that is not there yet.
 roots_cache_test_load_retry :: proc(pool: ^Cert_Pool) -> (Error, int) {
 	if sync.atomic_add(&roots_cache_test_retry_calls, 1) == 0 {
 		return os.Error(os.General_Error.Not_Exist), 0
@@ -239,8 +227,6 @@ Roots_Cache_Getter :: struct {
 	results: [64]^Cert_Pool,
 }
 
-// Eight threads ask for the roots at once, then 64 times each: one load,
-// and every caller gets the same pool.
 @(test)
 system_roots_load_once_under_concurrent_first_use :: proc(t: ^testing.T) {
 	cache: System_Roots_Cache
@@ -272,7 +258,6 @@ system_roots_load_once_under_concurrent_first_use :: proc(t: ^testing.T) {
 	}
 }
 
-// A failed load is not kept: the next use loads again, then keeps that.
 @(test)
 system_roots_failed_load_is_retried :: proc(t: ^testing.T) {
 	cache: System_Roots_Cache
@@ -286,9 +271,6 @@ system_roots_failed_load_is_retried :: proc(t: ^testing.T) {
 	testing.expect_value(t, sync.atomic_load(&roots_cache_test_retry_calls), 2)
 }
 
-// cert_pool_parse adds, as Go's AppendCertsFromPEM: a second bundle joins the
-// first, a bundle that fails leaves both in place, and only another
-// allocator is refused.
 @(test)
 cert_pool_parse_adds_bundle_after_bundle :: proc(t: ^testing.T) {
 	pool := new(Cert_Pool)
@@ -302,14 +284,12 @@ cert_pool_parse_adds_bundle_after_bundle :: proc(t: ^testing.T) {
 	testing.expect(t, added)
 	testing.expect_value(t, pool.count, 2)
 
-	// A bundle whose second certificate is malformed adds neither.
 	bad := roots_test_bundle(string(ROOTS_TEST_CLIENT), ROOTS_TEST_BAD_DER)
 	defer delete(bad)
 	added, failure = cert_pool_parse(pool, bad)
 	testing.expect(t, !added && failure != nil)
 	testing.expect_value(t, pool.count, 2)
 
-	// No certificate in it: false, no error, nothing changed.
 	added, failure = cert_pool_parse(pool, transmute([]u8)string("no pem here"))
 	testing.expect(t, !added && failure == nil)
 	testing.expect_value(t, pool.count, 2)
@@ -332,4 +312,23 @@ cert_pool_parse_adds_bundle_after_bundle :: proc(t: ^testing.T) {
 	for i in 0 ..< pool.count {
 		testing.expect(t, pool.roots[i] == &pool.certificates[i])
 	}
+}
+
+@(test)
+cert_pool_add_der_reports_invalid_certificate_for_an_empty_or_oversized_der :: proc(t: ^testing.T) {
+	pool: Cert_Pool
+	defer cert_pool_destroy(&pool)
+	oversized := make([]u8, (1 << 16) + 1)
+	defer delete(oversized)
+	testing.expect_value(t, cert_pool_add_der(&pool, nil), Error(Cert_Pool_Error.Invalid_Certificate))
+	testing.expect_value(t, cert_pool_add_der(&pool, oversized), Error(Cert_Pool_Error.Invalid_Certificate))
+	testing.expect_value(t, pool.count, 0)
+}
+
+@(test)
+cert_pool_add_der_reports_certificate_limit :: proc(t: ^testing.T) {
+	pool: Cert_Pool
+	pool.count = MAX_ROOT_CERTIFICATES
+	testing.expect_value(t, cert_pool_add_der(&pool, []u8{1, 2, 3}), Error(Cert_Pool_Error.Certificate_Limit))
+	testing.expect_value(t, pool.count, MAX_ROOT_CERTIFICATES)
 }

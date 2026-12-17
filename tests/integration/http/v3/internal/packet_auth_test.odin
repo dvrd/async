@@ -9,8 +9,6 @@ import "core:sync"
 import "core:thread"
 import "core:time"
 
-// Authenticated PING/PADDING avoids depending on a TLS peer. This exercises the
-// exact ingress path before any handshake state or connection ID is accepted.
 auth_test_initial :: proc(
 	t: ^testing.T,
 	role: quic.Role,
@@ -51,8 +49,6 @@ auth_test_initial :: proc(
 		copy(plain[:], payload)
 	}
 	if reserved {
-		// Production seal rejects reserved bits; craft the invalid peer packet with
-		// raw GCM so its tag still authenticates the deliberately invalid header.
 		keys := &h.initial.client
 
 		if role == .Server {
@@ -166,7 +162,9 @@ h3_forged_initials_on_real_udp_do_not_abort_exchange :: proc(t: ^testing.T) {
 	}
 	defer tls.cert_pool_destroy(&roots)
 	endpoint, _ := net.bound_endpoint(socket)
-	result := client_exchange_request(
+	result: Client_Result
+	client_exchange_request(
+		&result,
 		endpoint,
 		"synthetic.invalid",
 		{method = "GET", target = "/", authority = "synthetic.invalid"},

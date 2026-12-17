@@ -51,7 +51,6 @@ lost_ack_can_increase_feedback_more_than_newly_acked :: proc(t: ^testing.T) {
 	for _ in 0 ..< 5 {ecn_sent(&s, 2, .ECT_0)}
 	f := ecn_validate(&s, 2, 4, {ect0 = 1}, true, {ect0 = 5})
 	testing.expect(t, f.accepted && !f.disabled)
-	// Feedback is isolated by packet-number space.
 	ecn_sent(&s, 0, .ECT_0)
 	testing.expect(t, ecn_validate(&s, 0, 0, {ect0 = 1}, true, {ect0 = 1}).accepted)
 	ecn_reset_path(&s)
@@ -84,4 +83,29 @@ unmarked_acks_do_not_establish_capability_and_disabled_is_inert :: proc(t: ^test
 	testing.expect_value(t, ecn_mark(&s), .Not_ECT)
 	ecn_reset_path(&s)
 	testing.expect_value(t, s.state, .Disabled)
+}
+
+@(test)
+ecn_validate_reads_counts_only_when_it_says :: proc(t: ^testing.T) {
+	newly := ECN_Counts{ ect0 = 3, ect1 = 0, ce = 1 }
+	for state in ECN_State {
+		for has_largest in ([]bool{false, true}) {
+			for largest in ([]u64{5, 10, 15}) {
+				s: ECN_Sender
+				s.state = state
+				s.spaces[2].has_largest = has_largest
+				s.spaces[2].largest = 10
+				s.spaces[2].sent = { ect0 = 100 }
+				reads := ecn_validate_counts(&s, 2, largest)
+				expected := state != .Disabled && state != .Failed && (!has_largest || largest > 10)
+				testing.expectf(t, reads == expected, "%v %v %d: %v", state, has_largest, largest, reads)
+				if !reads {
+					before := s
+					feedback := ecn_validate(&s, 2, largest, newly, true, { ect0 = 3, ce = 1 })
+					testing.expect(t, feedback == {}, "feedback without counts read")
+					testing.expect(t, s == before, "a change without counts read")
+				}
+			}
+		}
+	}
 }

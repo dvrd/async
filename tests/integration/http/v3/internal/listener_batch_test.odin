@@ -9,7 +9,6 @@ import "core:testing"
 import "core:sys/posix"
 import "core:time"
 
-@(private)
 batch_test_socket :: proc() -> net.UDP_Socket {
 	socket, error := net.make_bound_udp_socket(net.IP4_Loopback, 0)
 	assert(error == nil)
@@ -19,7 +18,6 @@ batch_test_socket :: proc() -> net.UDP_Socket {
 	return socket
 }
 
-@(private)
 batch_test_queue :: proc(socket: net.UDP_Socket, port: int, count: int) {
 	for _ in 0 ..< count {
 		sent, error := net.send_udp(socket, []u8{0}, {net.IP4_Loopback, port})
@@ -27,7 +25,6 @@ batch_test_queue :: proc(socket: net.UDP_Socket, port: int, count: int) {
 	}
 }
 
-@(private)
 batch_test_ready :: proc(socket: net.UDP_Socket) {
 	descriptor := posix.pollfd {
 		fd     = posix.FD(socket),
@@ -37,35 +34,25 @@ batch_test_ready :: proc(socket: net.UDP_Socket) {
 	assert(posix.poll(&descriptor, 1, 1000) == 1 && .IN in descriptor.revents)
 }
 
-// Sends count copies of datagram from sender to socket and returns once every
-// one is queued on socket. Readability promises one datagram, and loopback
-// may deliver the rest late on a loaded machine; a receive turn that finds the
-// socket empty ends, so a datagram still in flight splits the turn. One copy
-// sent and read first gives what a datagram adds to the buffer
-// (batch_test_queued_units).
-@(private)
 batch_test_queue_settled :: proc(sender, socket: net.UDP_Socket, port: int, datagram: []u8, count: int) {
-	sent, error := net.send_udp(sender, datagram, {net.IP4_Loopback, port})
-	assert(error == nil && sent == len(datagram))
-	batch_test_ready(socket)
-	unit := batch_test_queued_units(socket)
-	assert(unit > 0)
-	assert(batch_test_remaining(socket) == 1)
-	base := batch_test_queued_units(socket)
+	until := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT)
 
 	for _ in 0 ..< count {
-		sent, error = net.send_udp(sender, datagram, {net.IP4_Loopback, port})
+		before := batch_test_queued_units(socket)
+		sent, error := net.send_udp(sender, datagram, {net.IP4_Loopback, port})
 		assert(error == nil && sent == len(datagram))
-	}
 
-	until := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT)
-	for batch_test_queued_units(socket) - base < count * unit {
-		assert(time.tick_diff(time.tick_now(), until) > 0, "the queued datagrams did not all arrive")
-		time.sleep(time.Millisecond)
+		for batch_test_queued_units(socket) == before {
+			assert(time.tick_diff(time.tick_now(), until) > 0, "a queued datagram did not arrive")
+			time.sleep(50 * time.Microsecond)
+		}
 	}
 }
 
-@(private)
+batch_test_unhandled :: proc(socket: net.UDP_Socket, held: ^quic.Receive_Batch) -> int {
+	return batch_test_remaining(socket) + held.count - held.next
+}
+
 batch_test_remaining :: proc(socket: net.UDP_Socket) -> int {
 	assert(net.set_option(socket, .Receive_Timeout, 10 * time.Millisecond) == nil)
 	assert(net.set_blocking(socket, true) == nil)
@@ -107,8 +94,6 @@ h3_server_receive_batch_stops_at_32_datagrams :: proc(t: ^testing.T) {
 	batch_test_queue(sender, port, 40)
 	batch_test_ready(listener.socket)
 	assert(listener_step(listener))
-	// A nonblocking empty/interrupted receive may yield before all32 slots.
-	// The contract is at most32 consumed, even if loopback delivery is delayed.
 	remaining := batch_test_remaining(listener.socket)
 	testing.expect(t, remaining >= 8 && remaining <= 40)
 
@@ -152,8 +137,6 @@ h3_server_receive_batch_answers_queued_version_negotiation :: proc(t: ^testing.T
 	}
 
 	batch_test_ready(listener.socket)
-	// Readability promises one datagram, not that the entire burst arrived.
-	// Keep stepping the same bounded owner until all eight replies arrive.
 	until := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT)
 	replies := 0
 
@@ -172,10 +155,10 @@ h3_server_receive_batch_answers_queued_version_negotiation :: proc(t: ^testing.T
 
 Batch_Release_Probe :: struct {
 	socket:        net.UDP_Socket,
+	held:          ^quic.Receive_Batch,
 	queued, calls: int,
 }
 
-@(private)
 batch_test_due_peer :: proc(t: ^testing.T, queued: int) {
 	identity := retry_test_store(t)
 	defer tls.certificate_destroy(identity)
@@ -195,6 +178,7 @@ batch_test_due_peer :: proc(t: ^testing.T, queued: int) {
 	defer net.close(sender)
 	probe := Batch_Release_Probe {
 		socket = listener.socket,
+		held   = listener.received,
 	}
 
 	peer := new(Live)
@@ -205,13 +189,13 @@ batch_test_due_peer :: proc(t: ^testing.T, queued: int) {
 	peer.on_request_release = proc(data: rawptr, _: ^Server_Request) {
 		probe := cast(^Batch_Release_Probe)data
 		probe.calls += 1
-		probe.queued = batch_test_remaining(probe.socket)
+		probe.queued = batch_test_unhandled(probe.socket, probe.held)
 	}
 
-	peer.in_streams[0].used = true
-	peer.in_streams[0].dispatched = true
+	_ = live_in_stream(peer, 0)
+	live_slot(peer, 0).dispatched = true
 	peer.conn.user = peer
-	listener.peers[0] = &peer.conn
+	listener_place(listener, peer)
 	batch_test_queue(sender, port, queued)
 
 	if queued > 0 {
@@ -219,7 +203,6 @@ batch_test_due_peer :: proc(t: ^testing.T, queued: int) {
 	}
 
 	assert(listener_step(listener))
-	// Timer retirement must run before a second datagram, even while input is queued.
 	testing.expect_value(t, probe.calls, 1)
 	testing.expect_value(t, probe.queued, max(0, queued - 1))
 	testing.expect(t, listener.peers[0] == nil)
@@ -288,7 +271,6 @@ Batch_Failed_Setup_Probe :: struct {
 	attempts, failures, releases, release_at_attempt: int,
 }
 
-@(private)
 batch_test_fail_setup :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -306,8 +288,7 @@ batch_test_fail_setup :: proc(
 			probe.attempts += 1
 		}
 
-		// Scratch allocation follows successful TLS and QUIC owner initialization.
-		if size == QPACK_PENDING_LIMIT {
+		if size == size_of(Live_Handshake) {
 			probe.failures += 1
 			return nil, .Out_Of_Memory
 		}
@@ -348,10 +329,10 @@ h3_server_receive_batch_yields_after_failed_authenticated_setup :: proc(t: ^test
 		probe.release_at_attempt = probe.attempts
 	}
 
-	peer.in_streams[0].used = true
-	peer.in_streams[0].dispatched = true
+	_ = live_in_stream(peer, 0)
+	live_slot(peer, 0).dispatched = true
 	peer.conn.user = peer
-	listener.peers[len(listener.peers) - 1] = &peer.conn
+	listener_place(listener, peer)
 
 	for original in ([]string{"original", "another!"}) {
 		id := transmute([]u8)original
@@ -369,7 +350,7 @@ h3_server_receive_batch_yields_after_failed_authenticated_setup :: proc(t: ^test
 	assert(listener_step(listener))
 	testing.expect_value(t, probe.attempts, 1)
 	testing.expect_value(t, probe.failures, 1)
-	testing.expect_value(t, batch_test_remaining(listener.socket), 1)
+	testing.expect_value(t, batch_test_unhandled(listener.socket, listener.received), 1)
 	testing.expect_value(t, probe.releases, 1)
 	testing.expect_value(t, probe.release_at_attempt, 1)
 
@@ -378,7 +359,6 @@ h3_server_receive_batch_yields_after_failed_authenticated_setup :: proc(t: ^test
 	}
 }
 
-@(private)
 batch_test_fail_live :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -401,8 +381,6 @@ batch_test_fail_live :: proc(
 	return probe.backing.procedure(probe.backing.data, mode, size, alignment, old_memory, old_size, location)
 }
 
-// The connection's own allocation failing refuses that peer and nothing else:
-// the listener keeps running and its table stays empty.
 @(test)
 h3_server_survives_a_failed_connection_allocation :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
@@ -443,11 +421,19 @@ h3_server_survives_a_failed_connection_allocation :: proc(t: ^testing.T) {
 		testing.expect(t, remaining == nil)
 	}
 
-	// With memory available again the same Initial is admitted.
 	listener.allocator = backing
 	sent, error = net.send_udp(sender, packet[:], {net.IP4_Loopback, port})
 	assert(error == nil && sent == len(packet))
 	batch_test_ready(listener.socket)
 	testing.expect(t, listener_step(listener))
 	testing.expect_value(t, listener.admitted, u64(1))
+}
+
+listener_place :: proc(s: ^Server, p: ^Live) -> int {
+	index := quic.listener_slot_take(&s.ln)
+	assert(index >= 0)
+	p.server = s
+	quic.listener_slot_fill(&s.ln, index, &p.conn)
+	server_ready_enter(p)
+	return index
 }

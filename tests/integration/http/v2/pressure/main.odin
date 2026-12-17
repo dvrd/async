@@ -77,7 +77,6 @@ config_for :: proc(role: h2.Role, scope: budget.Scope) -> h2.Config {
 	limits := h2.DEFAULT_LIMITS
 	limits.streams = 2
 	limits.reserved_streams = 0
-	limits.events = 1
 	limits.control_frames = 1
 	limits.body_chunks = 2
 	limits.retained_body_bytes = 64
@@ -125,7 +124,6 @@ constructor_faults :: proc(a: mem.Allocator, tracking: ^mem.Tracking_Allocator) 
 				assert(!valid)
 				snapshot, se := budget.snapshot(root)
 				assert(se == .None && snapshot.used == (budget.Usage{}))
-				// No fixture destructor hides an unpublished allocation or charge.
 				assert(tracking.current_memory_allocated == baseline && len(tracking.bad_free_array) == 0)
 				total += 1
 			}
@@ -148,8 +146,6 @@ constructor_faults :: proc(a: mem.Allocator, tracking: ^mem.Tracking_Allocator) 
 		)
 		budget_rejections += 1
 		budget.release_scope(&zero)
-		// Separate positive control: the same budget constructs successfully before
-		// closure. A zero quota cannot account for this subsequent admission denial.
 		closed_scope, cse := budget.create_child(root, {bytes = 8_000_000, streams = 2})
 		assert(cse == .None)
 		closed_baseline := tracking.current_memory_allocated
@@ -191,48 +187,37 @@ Pair :: struct {
 	steps:          int,
 }
 
-poll :: proc(h: ^Host) {
-	for {
-		event, available := h2.connection_poll(&h.connection)
+host_sink :: proc(user: rawptr, event: ^h2.Event_Payload) {
+	h := cast(^Host)user
 
-		if !available {
-			return
-		}
-
-		taken := false
-		#partial switch value in event.payload {
-		case h2.Ready_Event:
-			h.ready = true
-		case h2.Peer_Settings_Event:
-			h.peer_window = value.settings.initial_window_size
-		case h2.Headers_Event:
-			if h.role == .Server {
-				if value.wire_stream_id == 1 {
-					h.slow = value.stream
-				} else {
-					h.cheap = value.stream; h.reply = value.stream
-				}
+	#partial switch value in event {
+	case h2.Ready_Event:
+		h.ready = true
+	case h2.Peer_Settings_Event:
+		h.peer_window = value.settings.initial_window_size
+	case h2.Headers_Event:
+		if h.role == .Server {
+			if value.wire_stream_id == 1 {
+				h.slow = value.stream
 			} else {
-				if value.wire_stream_id == 1 {
-					h.slow_responses += 1
-				} else {
-					h.cheap_responses += 1
-				}
+				h.cheap = value.stream; h.reply = value.stream
 			}
-		case h2.Data_Event:
-			assert(h.role == .Server && value.wire_stream_id == 1 && h.body_bytes == 0)
-			h.body_bytes += int(value.octets)
-		case h2.Stream_End_Event:
-			if h.role == .Server && value.wire_stream_id == 1 {
-				h.reply = value.stream
+		} else {
+			if value.wire_stream_id == 1 {
+				h.slow_responses += 1
+			} else {
+				h.cheap_responses += 1
 			}
-		case h2.Reset_Event, h2.Terminal_Event, h2.Not_Processed_Event:
-			assert(false, "unexpected pressure terminal/reset")
 		}
-
-		if !taken {
-			assert(h2.connection_event_release(&h.connection, event.token) == nil)
+	case h2.Data_Event:
+		assert(h.role == .Server && value.wire_stream_id == 1 && h.body_bytes == 0)
+		h.body_bytes += int(value.octets)
+	case h2.Stream_End_Event:
+		if h.role == .Server && value.wire_stream_id == 1 {
+			h.reply = value.stream
 		}
+	case h2.Reset_Event, h2.Terminal_Event, h2.Not_Processed_Event:
+		assert(false, "unexpected pressure terminal/reset")
 	}
 }
 
@@ -274,8 +259,6 @@ transfer :: proc(from, to: ^Host, tap: ^Tap) {
 step :: proc(p: ^Pair) {
 	p.steps += 1
 	assert(p.steps < 1_000_000, "bounded pressure executor stalled")
-	poll(&p.client)
-	poll(&p.server)
 	reply(&p.server)
 	cf := h2.connection_flush(&p.client.connection, 8)
 	sf := h2.connection_flush(&p.server.connection, 1)
@@ -285,8 +268,6 @@ step :: proc(p: ^Pair) {
 	assert(cl.error == nil && sl.error == nil && cl.work_used <= 1 && sl.work_used <= 1)
 	transfer(&p.client, &p.server, &p.up)
 	transfer(&p.server, &p.client, &p.down)
-	poll(&p.client)
-	poll(&p.server)
 }
 
 settings_idle :: proc(h: ^Host) -> bool {
@@ -336,6 +317,8 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 		h2.connection_init(&p.server.connection, config_for(.Server, server_scope), {header_sections = 1}, a) ==
 		nil,
 	)
+	assert(h2.connection_sink(&p.client.connection, host_sink, &p.client) == nil)
+	assert(h2.connection_sink(&p.server.connection, host_sink, &p.server) == nil)
 
 	for {
 		step(&p)
@@ -373,7 +356,7 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 	oversized, oe := owned.take_custom(&rejected_storage, 8, rejected_release, &release_record)
 	assert(oe == nil)
 	oversized.data = oversized.storage[5:13]
-	original := oversized // Borrowed descriptor snapshot; it is never destroyed as an owner.
+	original := oversized
 	original_bytes: [128]u8
 	copy(original_bytes[:], oversized.storage)
 	before_send, bs := h2.connection_send_stats(&p.client.connection)
@@ -475,8 +458,6 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 		}
 	}
 
-	// The body waits in the stream's buffer, charged to the server's scope,
-	// until read; reading it returns its credit.
 	held: [16]u8
 	waiting, _ := h2.connection_stream_receive(&p.server.connection, p.server.slow)
 	assert(waiting.unread == 8 && waiting.allocated > 0)
@@ -492,8 +473,6 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 	}
 
 	for i in 0 ..< 128 {step(&p)}
-	// Its body read, the stream holds nothing: it is reaped at once (a receipt
-	// for an unconsumed frame used to keep it).
 	assert(h2.connection_reap(&p.server.connection, p.server.slow) == nil)
 	connection_credit, stream_credit := 0, 0
 	at := 0
@@ -518,8 +497,6 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 		at += n + 9
 	}
 
-	// Credit goes back in batches of half a window (control_credit_due): the
-	// eight octets are held, not yet written.
 	held_credit := int(p.server.connection._state._inbound._receive_held)
 	assert(connection_credit + held_credit == 8 && stream_credit == 0)
 	assert(

@@ -3,35 +3,11 @@ package async_compress
 import "core:compress"
 import "core:math/bits"
 
-/*
-	Copyright 2021 Jeroen van Rijn <nom@duclavier.com>.
-	Made available under Odin's license.
-
-	List of contributors:
-		Jeroen van Rijn: Initial implementation.
-*/
-
-/*
-	This package implements the Brotli compressed data format,
-	as specified in RFC 7932.
-
-	Decoding reads from a `compress.Context`, writes to its `[dynamic]u8`
-	output and reports `Error`. Input that ends before the stream does is
-	`General_Error.Stream_Too_Short` wherever it ends: a read past the end
-	yields zero bits and sets `short`, and every check that could take that
-	zero for a format error tests `short` first, so the one-shot decoder and
-	brotli_decoder_step (`.Truncated`) name the same cause.
-*/
-
-// Default bound on the output of `brotli_decompress`.
 BROTLI_DEFAULT_MAX_OUTPUT_SIZE :: 64 * 1024 * 1024
 
 Brotli_Load_Decoder :: struct {
-	// Set when a read ran past the end of the input.
 	short:         bool,
-	// Most bytes the output may hold.
 	limit:         int,
-	// Most bytes the prefix-code tables of one meta-block may hold.
 	table_limit:   int,
 	literal:       Block_State,
 	command:       Block_State,
@@ -46,32 +22,33 @@ Brotli_Load_Decoder :: struct {
 
 brotli_decompress :: proc{ brotli_decompress_from_bytes, brotli_decompress_from_context }
 
-// Decodes the complete Brotli stream `input` into `output`, which is
-// overwritten and grown as needed with `allocator`. The limits are those of
-// `brotli_decompress_from_context`; the output is at most 64 MiB unless a
-// positive `max_output_size` says otherwise.
-brotli_decompress_from_bytes :: proc(output: ^[dynamic]u8, input: []u8, expected_output_size := -1, max_output_size := BROTLI_DEFAULT_MAX_OUTPUT_SIZE, allocator := context.allocator, max_table_bytes := BROTLI_DEFAULT_MAX_TABLE_BYTES) -> (err: Error) {
+brotli_decompress_from_bytes :: proc(
+	output: ^[dynamic]u8,
+	input: []u8,
+	expected_output_size := -1,
+	max_output_size := BROTLI_DEFAULT_MAX_OUTPUT_SIZE,
+	allocator := context.allocator,
+	max_table_bytes := BROTLI_DEFAULT_MAX_TABLE_BYTES,
+) -> (err: Error) {
 	input := input
 	ctx := compress.init_context_from_slice(&input, output = output)
 
-	return brotli_decompress_from_context(&ctx, expected_output_size, max_output_size, allocator, max_table_bytes)
+	return brotli_decompress_from_context(
+		&ctx,
+		expected_output_size,
+		max_output_size,
+		allocator,
+		max_table_bytes,
+	)
 }
 
-// Decodes one complete Brotli stream from `z` into `z.output`, which is
-// overwritten. Bytes after the end of the stream are an error.
-//
-// The output never exceeds `max_output_size` (64 MiB unless given; zero
-// means that default, as an `Options` zero does in core:compress, and a
-// negative size is `.Incompatible_Options`), nor `expected_output_size` when
-// that is positive: a stream that holds more fails with `.Output_Too_Short`.
-// The output grows with the data decoded, not with the lengths the stream
-// declares. What was decoded before an error stays in `z.output`.
-//
-// The prefix-code tables of one meta-block never exceed `max_table_bytes`
-// (zero is BROTLI_DEFAULT_MAX_TABLE_BYTES, a negative value is
-// `.Incompatible_Options`): a meta-block that declares more trees fails with
-// `.Table_Limit`.
-brotli_decompress_from_context :: proc(z: ^compress.Context, expected_output_size := -1, max_output_size := BROTLI_DEFAULT_MAX_OUTPUT_SIZE, allocator := context.allocator, max_table_bytes := BROTLI_DEFAULT_MAX_TABLE_BYTES) -> (err: Error) {
+brotli_decompress_from_context :: proc(
+	z: ^compress.Context,
+	expected_output_size := -1,
+	max_output_size := BROTLI_DEFAULT_MAX_OUTPUT_SIZE,
+	allocator := context.allocator,
+	max_table_bytes := BROTLI_DEFAULT_MAX_TABLE_BYTES,
+) -> (err: Error) {
 	context.allocator = allocator
 
 	if z.output == nil || max_output_size < 0 || max_table_bytes < 0 {
@@ -109,14 +86,14 @@ brotli_decompress_from_context :: proc(z: ^compress.Context, expected_output_siz
 		entry = command_entry(symbol)
 	}
 
-	non_zero_resize(z.output, min(compress.output_reservation(expected, -1, compress.input_size(z)), limit)) or_return
+	non_zero_resize(
+		z.output,
+		min(compress.output_reservation(expected, -1, compress.input_size(z)), limit),
+	) or_return
 
 	return decode_stream(z, d)
 }
 
-// ------------------------------------------------------------------ bit input
-
-// Makes more input available in `z.window`; false at the end of the input.
 refill_input :: proc(z: ^compress.Context) -> bool {
 	if compress.is_memory_context(z) {
 		return false
@@ -125,8 +102,6 @@ refill_input :: proc(z: ^compress.Context) -> bool {
 	return compress.refill_window(z, 1) == nil && len(z.window) > 0
 }
 
-// Tops the LSB-first bit buffer of `z` up to more than `width` bits while
-// input remains.
 refill_bits :: proc(z: ^compress.Context, width := u64(48)) {
 	for z.num_bits <= width {
 		if z.code_buffer == 0 && z.num_bits > 63 {
@@ -134,7 +109,6 @@ refill_bits :: proc(z: ^compress.Context, width := u64(48)) {
 		}
 
 		if z.code_buffer >= 1 << uint(z.num_bits) {
-			// Code buffer is malformed.
 			z.num_bits = max(u64)
 			return
 		}
@@ -166,12 +140,10 @@ read_bits :: #force_inline proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, w
 	return value
 }
 
-// Discards the bits up to the next byte boundary; false if any was set.
 align_to_byte :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder) -> bool {
 	return read_bits(z, d, u8(z.num_bits & 7)) == 0
 }
 
-// Grows the output so that `extra` more bytes fit.
 reserve_output :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, extra: int) -> Error {
 	need := int(z.bytes_written) + extra
 
@@ -186,7 +158,11 @@ reserve_output :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, extra: int
 	return non_zero_resize(z.output, compress.output_grow_capacity(len(z.output), need, d.limit))
 }
 
-read_symbol :: #force_inline proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, table: []Brotli_Entry) -> u32 #no_bounds_check {
+read_symbol :: #force_inline proc(
+	z: ^compress.Context,
+	d: ^Brotli_Load_Decoder,
+	table: []Brotli_Entry,
+) -> u32 #no_bounds_check {
 	if z.num_bits < BROTLI_CODE_LENGTH_MAX {
 		refill_bits(z)
 	}
@@ -211,7 +187,12 @@ read_symbol :: #force_inline proc(z: ^compress.Context, d: ^Brotli_Load_Decoder,
 	return u32(entry.value)
 }
 
-read_prefix_code :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, table: []Brotli_Entry, alphabet: int) -> Error {
+read_prefix_code :: proc(
+	z: ^compress.Context,
+	d: ^Brotli_Load_Decoder,
+	table: []Brotli_Entry,
+	alphabet: int,
+) -> Error {
 	lengths: [ALPHABET_MAX]u8
 	skip := int(read_bits(z, d, 2))
 
@@ -219,7 +200,6 @@ read_prefix_code :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, table: [
 		return read_simple_code(z, d, table, alphabet, lengths[:alphabet])
 	}
 
-	// Lengths of the code that encodes the symbol lengths.
 	meta_lengths: [18]u8
 	space := 32
 	used := 0
@@ -265,7 +245,6 @@ read_prefix_code :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, table: [
 		return E_Brotli.Invalid_Prefix_Code
 	}
 
-	// The code-length code is at most 5 bits deep: a root table alone holds it.
 	meta: [1 << ROOT_BITS]Brotli_Entry
 
 	if used == 1 {
@@ -351,7 +330,13 @@ read_prefix_code :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, table: [
 	return nil
 }
 
-read_simple_code :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, table: []Brotli_Entry, alphabet: int, lengths: []u8) -> Error {
+read_simple_code :: proc(
+	z: ^compress.Context,
+	d: ^Brotli_Load_Decoder,
+	table: []Brotli_Entry,
+	alphabet: int,
+	lengths: []u8,
+) -> Error {
 	count := int(read_bits(z, d, 2)) + 1
 	width := u8(bits.len_u32(u32(alphabet - 1)))
 	symbols: [4]int
@@ -406,8 +391,6 @@ read_simple_code :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, table: [
 	return nil
 }
 
-// ---------------------------------------------------------------- block types
-
 read_variable_byte :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder) -> int {
 	if read_bits(z, d, 1) == 0 {
 		return 0
@@ -422,13 +405,21 @@ read_variable_byte :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder) -> int
 	return 1 << width + int(read_bits(z, d, width))
 }
 
-read_block_count :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, table: []Brotli_Entry) -> int {
+read_block_count :: proc(
+	z: ^compress.Context,
+	d: ^Brotli_Load_Decoder,
+	table: []Brotli_Entry,
+) -> int {
 	symbol := read_symbol(z, d, table)
 
 	return int(BLOCK_COUNT_BASE[symbol] + read_bits(z, d, BLOCK_COUNT_EXTRA[symbol]))
 }
 
-read_block_state :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, state: ^Block_State) -> Error {
+read_block_state :: proc(
+	z: ^compress.Context,
+	d: ^Brotli_Load_Decoder,
+	state: ^Block_State,
+) -> Error {
 	state.type_count = read_variable_byte(z, d) + 1
 	state.current = 0
 	state.previous = 1
@@ -472,7 +463,11 @@ switch_block :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, state: ^Bloc
 	state.remaining = read_block_count(z, d, state.count_table[:])
 }
 
-read_context_map :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, values: []u8) -> (trees: int, err: Error) {
+read_context_map :: proc(
+	z: ^compress.Context,
+	d: ^Brotli_Load_Decoder,
+	values: []u8,
+) -> (trees: int, err: Error) {
 	trees = read_variable_byte(z, d) + 1
 
 	for &value in values {
@@ -543,8 +538,6 @@ read_context_map :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, values: 
 	return trees, nil
 }
 
-// --------------------------------------------------------------------- stream
-
 decode_stream :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder) -> Error {
 	window_bits := 16
 
@@ -572,7 +565,9 @@ decode_stream :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder) -> Error {
 	dictionary_offsets: [DICTIONARY_WORD_MAX + 2]int
 
 	for length in DICTIONARY_WORD_MIN ..= DICTIONARY_WORD_MAX {
-		dictionary_offsets[length + 1] = dictionary_offsets[length] + length << DICTIONARY_SIZE_BITS[length]
+		dictionary_offsets[length + 1] =
+			dictionary_offsets[length] +
+			length << DICTIONARY_SIZE_BITS[length]
 	}
 
 	for last := false; !last; {
@@ -638,7 +633,6 @@ decode_stream :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder) -> Error {
 	return nil
 }
 
-// Bytes of input known to remain; unbounded for streams.
 input_remaining :: proc(z: ^compress.Context) -> int {
 	if compress.is_memory_context(z) {
 		return int(z.num_bits / 8) + len(z.window)
@@ -647,7 +641,6 @@ input_remaining :: proc(z: ^compress.Context) -> int {
 	return max(int)
 }
 
-// Metadata meta-block: its bytes carry no output.
 skip_metadata :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder) -> Error {
 	if read_bits(z, d, 1) != 0 {
 		return E_Brotli.Invalid_Meta_Block
@@ -746,15 +739,30 @@ decode_meta_block :: proc(
 	distance_alphabet := 16 + direct + 48 << postfix
 
 	for tree in 0 ..< literal_trees {
-		read_prefix_code(z, d, tables[tree * BROTLI_LITERAL_TABLE_SIZE:][:BROTLI_LITERAL_TABLE_SIZE], LITERAL_ALPHABET) or_return
+		read_prefix_code(
+			z,
+			d,
+			tables[tree * BROTLI_LITERAL_TABLE_SIZE:][:BROTLI_LITERAL_TABLE_SIZE],
+			LITERAL_ALPHABET,
+		) or_return
 	}
 
 	for tree in 0 ..< command_trees {
-		read_prefix_code(z, d, tables[command_base + tree * LARGE_TABLE_SIZE:][:LARGE_TABLE_SIZE], COMMAND_ALPHABET) or_return
+		read_prefix_code(
+			z,
+			d,
+			tables[command_base + tree * LARGE_TABLE_SIZE:][:LARGE_TABLE_SIZE],
+			COMMAND_ALPHABET,
+		) or_return
 	}
 
 	for tree in 0 ..< distance_trees {
-		read_prefix_code(z, d, tables[distance_base + tree * LARGE_TABLE_SIZE:][:LARGE_TABLE_SIZE], distance_alphabet) or_return
+		read_prefix_code(
+			z,
+			d,
+			tables[distance_base + tree * LARGE_TABLE_SIZE:][:LARGE_TABLE_SIZE],
+			distance_alphabet,
+		) or_return
 	}
 
 	if d.short {
@@ -783,13 +791,17 @@ decode_meta_block :: proc(
 
 		d.command.remaining -= 1
 
-		symbol := int(read_symbol(z, d, tables[command_base + d.command.current * LARGE_TABLE_SIZE:][:LARGE_TABLE_SIZE]))
+		symbol := int(
+			read_symbol(
+				z,
+				d,
+				tables[command_base + d.command.current * LARGE_TABLE_SIZE:][:LARGE_TABLE_SIZE],
+			),
+		)
 		command := d.commands[symbol]
 		insert_length := int(command.insert_base) + int(read_bits(z, d, command.insert_extra))
 		copy_length := int(command.copy_base) + int(read_bits(z, d, command.copy_extra))
 
-		// A length or distance read past the end is a zero that the checks
-		// below would take for a format error: the stream is short first.
 		if d.short {
 			return E_General.Stream_Too_Short
 		}
@@ -798,9 +810,6 @@ decode_meta_block :: proc(
 			return E_Brotli.Invalid_Command
 		}
 
-		// Output grows with the commands decoded, not with the length the
-		// header declares. The reservation covers the literals and any copy,
-		// which must fit in the meta-block; a longer copy is rejected below.
 		z.bytes_written = i64(position)
 		reserve_output(z, d, min(insert_length + copy_length, remaining)) or_return
 		out = z.output[:]
@@ -814,7 +823,8 @@ decode_meta_block :: proc(
 				literal_map = d.literal_map[d.literal.current * 64:][:64]
 
 				if !contextual {
-					literal_table = tables[int(literal_map[0]) * BROTLI_LITERAL_TABLE_SIZE:][:BROTLI_LITERAL_TABLE_SIZE]
+					literal_table = tables[int(literal_map[0]) *
+						BROTLI_LITERAL_TABLE_SIZE:][:BROTLI_LITERAL_TABLE_SIZE]
 				}
 			}
 
@@ -835,15 +845,22 @@ decode_meta_block :: proc(
 			p2 := int(out[position - 2]) if position > 1 else 0
 
 			for _ in 0 ..< run {
-				tree := int(literal_map[CONTEXT_LOOKUP[mode + p1] | CONTEXT_LOOKUP[mode + 256 + p2]])
+				tree := int(
+					literal_map[CONTEXT_LOOKUP[mode + p1] | CONTEXT_LOOKUP[mode + 256 + p2]],
+				)
 				p2 = p1
-				p1 = int(read_symbol(z, d, tables[tree * BROTLI_LITERAL_TABLE_SIZE:][:BROTLI_LITERAL_TABLE_SIZE]))
+				p1 = int(
+					read_symbol(
+						z,
+						d,
+						tables[tree * BROTLI_LITERAL_TABLE_SIZE:][:BROTLI_LITERAL_TABLE_SIZE],
+					),
+				)
 				out[position] = u8(p1)
 				position += 1
 			}
 		}
 
-		// Literals read past the end are zeros: short before the copy is judged.
 		if d.short {
 			return E_General.Stream_Too_Short
 		}
@@ -867,7 +884,13 @@ decode_meta_block :: proc(
 
 			slot := 3 if copy_length > 4 else copy_length - 2
 			tree := int(d.distance_map[d.distance.current * 4 + slot])
-			code := int(read_symbol(z, d, tables[distance_base + tree * LARGE_TABLE_SIZE:][:LARGE_TABLE_SIZE]))
+			code := int(
+				read_symbol(
+					z,
+					d,
+					tables[distance_base + tree * LARGE_TABLE_SIZE:][:LARGE_TABLE_SIZE],
+				),
+			)
 
 			switch {
 			case code == 0:
@@ -919,13 +942,16 @@ decode_meta_block :: proc(
 
 			start := dictionary_offsets[copy_length] + index * copy_length
 			word: [TRANSFORMED_WORD_MAX]u8
-			produced := transform_word(word[:], DICTIONARY[start:][:copy_length], TRANSFORMS[transform])
+			produced := transform_word(
+				word[:],
+				DICTIONARY[start:][:copy_length],
+				TRANSFORMS[transform],
+			)
 
 			if produced > remaining {
 				return E_Brotli.Invalid_Dictionary_Reference
 			}
 
-			// A transformed word can be longer than the copy length reserved above.
 			z.bytes_written = i64(position)
 			reserve_output(z, d, produced) or_return
 			out = z.output[:]

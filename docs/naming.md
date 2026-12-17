@@ -29,7 +29,7 @@ this file's prefix rule for procedures (`certificate_*` takes `^Certificate`,
 A proc's prefix names the handle it takes first: `h2_client_*` takes
 `^H2_Client`, `h2_exchange_*` takes `^H2_Exchange`, `request_*` takes
 `^Server_Request`. A config type is named after its handle
-(`H3_Listener` → `H3_Listener_Config`).
+(`H3_Server` → `H3_Server_Config`).
 
 The other first parameters, each by a rule of this file:
 
@@ -137,8 +137,8 @@ I/O procs to do so; before it they asked the caller to drive first.
 8. Optional parameters (`deadline: Deadline = {}`, `content_length: i64 = -1`).
 
 A per-exchange deadline lives in the per-call config when the begin takes one
-(`H1_Exchange_Config.deadline`, H3's `Dial_Config.deadline`, which also bounds
-DNS and the handshake); otherwise it is the last parameter. `content_length`
+(`H1_Exchange_Config.deadline`, `Client_Exchange_Config.deadline`, H3's
+`Dial_Config.deadline`, which also bounds DNS and the handshake); otherwise it is the last parameter. `content_length`
 comes right after the request in every exchange begin; it defaults to -1
 only where -1 (unknown length) is supported (HTTP/2, the unified client).
 
@@ -158,6 +158,14 @@ order of the rest: `H1_Request` is `method, scheme, authority, path`;
 `headers`, `content_length`; `version`, `expects_continue`, `upgrade`;
 `allocator`; `user`; `closed`, `reset`.
 
+### Error type names
+
+An enum that classifies one package's causes is named after the package, acronyms in capitals, as Odin's `PNG_Error`: `HTTP_Error`, `HTTP2_Error`, `Owned_Error`; an area of a package with several takes `<Prefix>_<Area>_Error` (`TLS_Handshake_Error`, `Budget_Scope_Error`). A package's union of causes takes the root name `<Prefix>_Error` when that name is free (`TLS_Error`, `Budget_Error`, `WS_Error`, `Runtime_Error`), and otherwise a name for what returns it (`HTTP_Parse_Error`, `Owned_Chunk_Error`, `H2_Error`). The root `Error` holds enums only (docs/errors.md, section 3).
+
+### `Protocol` and the per-protocol fields
+
+`Protocol` members repeat the field names of `Server_Config`: `.HTTP1`, `.HTTP2` and `.HTTP3` select `Server_Config.http1`, `http2` and `http3` (`H1_Server_Config`, `H2_Server_Config`, `H3_Server_Config`). Acronyms stay in capitals.
+
 ## 2. Renames
 
 Every public root name the rules changed; none of the old names exists any
@@ -169,6 +177,8 @@ it had left; their "Uses" are the files before that rename
 read only: their uses are listed for their owners. Saba uses none of these
 names (its `tls.server_ticket_keys_close` and `client.client_close` are a
 capsule's and its own upstream client's).
+
+Since v0.13.0 the HTTP/3 server's names in the tables below and in sections 3 and 4 (`H3_Listener`, `H3_Listener_Config`, `h3_listener_*`) are `H3_Server`, `H3_Server_Config` and `h3_server_*` (docs/migration.md, "The HTTP/3 server is `H3_Server`").
 
 ### Transport
 

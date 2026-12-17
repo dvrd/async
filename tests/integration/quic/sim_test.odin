@@ -37,8 +37,6 @@ codec_retransmission_driver :: proc(t: ^testing.T) {
 	link: sim.Link
 	testing.expect_value(t, sim.init(&link, packets[:], storage[:], 64, timers[:]), .None)
 	defer sim.destroy(&link)
-	// Real v1 header datagrams, with deliberately unauthenticated fake payload:
-	// this driver checks link/codec integration, not a QUIC connection handshake.
 	wire: [64]u8
 	cid := []u8{1, 2, 3}
 	n, _, error := quic.long_header_encode_v1(
@@ -61,7 +59,6 @@ codec_retransmission_driver :: proc(t: ^testing.T) {
 	event, ok, se := sim.step(&link, 10, out[:])
 	testing.expect(t, se == .None && ok && event.kind == .Timer && event.tag == 77 && event.timer == retry)
 	testing.expect(t, !sim.cancel(&link, retry))
-	// A retransmission is duplicated; the later-enqueued copy arrives first.
 	testing.expect_value(
 		t,
 		sim.send(&link, client, server, wire[:n + 16], {delay = 5, duplicate = true, duplicate_delay = 2}),
@@ -175,7 +172,7 @@ replay :: proc(t: ^testing.T, dst: []Trace) {
 			sim.send(&link, {peer = 1, path = path}, {peer = 2}, byte[:], {delay = sim.Tick(8 - i * 2)}),
 			.None,
 		)
-		byte[0] = 255 // Send copied source storage; no caller borrow is retained.
+		byte[0] = 255
 	}
 	zero: []u8
 	testing.expect_value(t, sim.send(&link, {}, {}, zero, {delay = 5}), .None)
@@ -282,8 +279,6 @@ exhaustion_never_reuses_identifiers :: proc(t: ^testing.T) {
 	link: sim.Link
 	testing.expect_value(t, sim.init(&link, p[:], b[:], 8, timers[:]), .None)
 	defer sim.destroy(&link)
-	// Set the caller-owned storage near its integer boundaries rather than
-	// relying on an impractically long run to reach wraparound.
 	timers[0].generation = max(u64) - 1
 	last, e := sim.schedule(&link, 1, 0)
 	testing.expect(t, e == .None && last.generation == max(u64))

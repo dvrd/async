@@ -1,9 +1,5 @@
 package tls
 
-// Upstream's Socket API against the server engine over loopback TCP. The
-// server runs on its own thread: a blocking pump between the accepted socket
-// and the test stream that the asynchronous server engine is driven through.
-
 import "base:runtime"
 import "core:crypto/x509"
 import "core:io"
@@ -11,26 +7,17 @@ import "core:mem"
 import "core:net"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 import "core:testing"
 import "core:thread"
 import "core:time"
 
-// Upstream's Socket API against the server engine over loopback TCP. The
-// server runs on its own thread: a blocking pump between the accepted socket
-// and the test stream that the asynchronous server engine is driven through.
-
 Socket_Test_Script :: enum {
-	// Return every read until the client closes.
 	Echo,
-	// As Echo, after asking the client for new keys.
 	Echo_After_Key_Update_Request,
-	// close_notify right after the handshake.
 	Close,
-	// Read until the client closes; never write.
 	Sink,
-	// Echo one read, then reset the connection (SO_LINGER 0) without
-	// close_notify.
 	Echo_Then_Reset,
 }
 
@@ -40,7 +27,6 @@ Socket_Test_Server :: struct {
 	worker:       ^thread.Thread,
 	script:       Socket_Test_Script,
 	alpn:         []string,
-	// Results, read after the join.
 	established:  bool,
 	server_name:  [64]u8,
 	name_size:    int,
@@ -48,9 +34,7 @@ Socket_Test_Server :: struct {
 	clean_close:  bool,
 	key_updates:  int,
 	echoed:       int,
-	// The alert the client ended the connection with, if any.
 	peer_alert:   u8,
-	// What the TLS server owned once its first echo went out; -1 until then.
 	echo_live_bytes: int,
 }
 
@@ -61,8 +45,6 @@ Socket_Test_Peer :: struct {
 	eof:    bool,
 }
 
-// Runs the server engine until an operation completes (calls > 0) or the
-// client is gone, moving bytes between the socket and the test stream.
 socket_test_pump :: proc(peer: ^Socket_Test_Peer, calls: ^int) {
 	buffer: [16 * 1024]u8
 	for {
@@ -136,8 +118,8 @@ socket_test_serve :: proc(server: ^Socket_Test_Server) {
 		server.name_size = copy(server.server_name[:], state.server_name)
 		socket_test_script(server, engine, peer)
 		if server.script == .Echo_Then_Reset {
-			// The deferred close sends the RST.
 			_ = net.set_option(fd, .Linger, time.Duration(0))
+			engine_server_async_abandon(engine)
 			return
 		}
 	}
@@ -217,8 +199,6 @@ socket_test_start :: proc(t: ^testing.T, server: ^Socket_Test_Server, script: So
 	testing.expect(t, endpoint_error == nil)
 	server.listener = listener
 	server.endpoint = endpoint
-	// The server thread keeps to its own heap: the test's tracking allocator
-	// belongs to the test thread.
 	server.worker = thread.create_and_start_with_poly_data(server, socket_test_serve, runtime.default_context())
 	return true
 }
@@ -235,7 +215,6 @@ socket_test_dial :: proc(t: ^testing.T, server: ^Socket_Test_Server) -> net.TCP_
 	return fd
 }
 
-// Sends request and reads exactly as many bytes back.
 socket_test_echo :: proc(t: ^testing.T, socket: ^Socket, request: string, loc := #caller_location) {
 	sent, send_error := send(socket, transmute([]u8)request)
 	testing.expect_value(t, send_error, nil, loc)
@@ -273,18 +252,15 @@ socket_handshake_transfers_and_closes :: proc(t: ^testing.T) {
 	testing.expect_value(t, socket_error(&socket), nil)
 	testing.expect_value(t, socket.alpn_protocol, Alpn_Protocols.Http_1_1)
 
-	// Upstream's order: the server engine takes the client's first suite.
 	expected := config_cipher_suites(&Config{offer = .Upstream})[0]
 	testing.expect_value(t, socket.cipher_suite, expected)
 
-	// An empty send is not a record.
 	empty, empty_error := send(&socket, nil)
 	testing.expect_value(t, empty, 0)
 	testing.expect_value(t, empty_error, nil)
 
 	socket_test_echo(t, &socket, "over the facade")
 
-	// A short destination keeps the rest of the record for the next call.
 	request := "partial reads"
 	_, send_error := send(&socket, transmute([]u8)request)
 	testing.expect_value(t, send_error, nil)
@@ -302,7 +278,6 @@ socket_handshake_transfers_and_closes :: proc(t: ^testing.T) {
 	testing.expect_value(t, socket.fd, net.TCP_Socket{})
 	testing.expect(t, socket._state.conn == nil)
 
-	// Closed is terminal and idempotent.
 	close(&socket)
 	_, after_close := send(&socket, transmute([]u8)request)
 	testing.expect_value(t, after_close, Error(io.Error.Closed))
@@ -313,7 +288,6 @@ socket_handshake_transfers_and_closes :: proc(t: ^testing.T) {
 	testing.expect(t, server.established)
 	testing.expect_value(t, server.suite, expected)
 	testing.expect_value(t, string(server.server_name[:server.name_size]), "localhost")
-	// close sent close_notify before the TCP connection went away.
 	testing.expect(t, server.clean_close)
 	testing.expect_value(t, server.echoed, len("over the facade") + len(request))
 }
@@ -343,7 +317,6 @@ socket_recv_reports_the_peers_close_notify :: proc(t: ^testing.T) {
 		testing.expect_value(t, err, Error(Protocol_Error.Close_Notify))
 	}
 
-	// The peer's close is not the socket's error, and a Stream reads it as EOF.
 	testing.expect_value(t, socket_error(&socket), nil)
 	_, stream_error := io.read(to_stream(&socket), storage[:])
 	testing.expect_value(t, stream_error, io.Error.EOF)
@@ -360,13 +333,10 @@ socket_verifies_the_chain_against_the_trust_roots :: proc(t: ^testing.T) {
 	matrix_roots(&roots, false)
 	defer cert_pool_destroy(&roots)
 
-	// The ECDSA fixture is a self-signed leaf: an authority the server's
-	// chain does not lead to.
 	strangers: Cert_Pool
 	matrix_roots(&strangers, true)
 	defer cert_pool_destroy(&strangers)
 
-	// alert is what the server is told: upstream names its error to the peer.
 	Case :: struct {
 		host:     string,
 		roots:    []^x509.Certificate,
@@ -377,7 +347,6 @@ socket_verifies_the_chain_against_the_trust_roots :: proc(t: ^testing.T) {
 		{"localhost", strangers.roots[:strangers.count], Protocol_Error.Unknown_Ca, .Unknown_Ca},
 		{"localhost", nil, Protocol_Error.Unknown_Ca, .Unknown_Ca},
 		{"other.example", roots.roots[:roots.count], Protocol_Error.Bad_Certificate, .Bad_Certificate},
-		// Refused before any I/O.
 		{strings.repeat("a", SNI_MAX_HOSTNAME_SIZE + 1, context.temp_allocator), roots.roots[:roots.count], General_Error.Invalid_SNI_Hostname, .Close_Notify},
 	}
 
@@ -394,14 +363,12 @@ socket_verifies_the_chain_against_the_trust_roots :: proc(t: ^testing.T) {
 		testing.expect_value(t, socket_error(&socket), entry.expected)
 		testing.expect(t, socket._state.conn == nil)
 
-		// A failed handshake leaves no connection to use.
 		storage: [8]u8
 		_, send_error := send(&socket, storage[:])
 		_, recv_error := recv(&socket, storage[:])
 		testing.expect_value(t, send_error, Error(io.Error.Closed))
 		testing.expect_value(t, recv_error, Error(io.Error.Closed))
 
-		// The caller's socket is closed by close alone; the error stays.
 		if socket.fd == {} {
 			net.close(fd)
 		}
@@ -422,8 +389,6 @@ socket_skips_verification_and_omits_sni_for_an_address :: proc(t: ^testing.T) {
 	Case :: struct {
 		host, sni: string,
 	}
-	// The name is upstream's to send as given: none for an address or an
-	// empty name, anything else verbatim.
 	for entry in ([?]Case{{"127.0.0.1", ""}, {"::1", ""}, {"", ""}, {"unknown.example", "unknown.example"}}) {
 		server: Socket_Test_Server
 		if !socket_test_start(t, &server, .Echo) {
@@ -510,9 +475,6 @@ socket_sends_and_receives_on_two_threads :: proc(t: ^testing.T) {
 	established := client_handshake(&socket, socket_test_dial(t, &server), "localhost", roots.roots[:roots.count])
 	testing.expect_value(t, established, nil)
 
-	// More than the loopback buffers hold: the send only finishes because
-	// this thread is receiving the echo meanwhile. The first record read is
-	// the server's KeyUpdate request, answered under the sender's lock.
 	payload := make([]u8, 4 * 1024 * 1024)
 	defer delete(payload)
 	for &b, i in payload {
@@ -542,22 +504,25 @@ socket_sends_and_receives_on_two_threads :: proc(t: ^testing.T) {
 
 	close(&socket)
 	socket_test_join(&server)
-	// The request was answered among the sender's records.
 	testing.expect_value(t, server.key_updates, 1)
 	testing.expect(t, server.clean_close)
 }
 
 Socket_Test_Receiver :: struct {
-	socket: ^Socket,
-	error:  Error,
-	done:   bool,
+	socket:  ^Socket,
+	error:   Error,
+	done:    bool,
+	entered: bool,
 }
 
 socket_test_recv_blocked :: proc(receiver: ^Socket_Test_Receiver) {
 	storage: [8]u8
+	sync.atomic_store(&receiver.entered, true)
 	_, receiver.error = recv(receiver.socket, storage[:])
-	receiver.done = true
+	sync.atomic_store(&receiver.done, true)
 }
+
+RECV_SETTLE :: 50 * time.Millisecond
 
 @(test)
 socket_close_wakes_a_blocked_recv :: proc(t: ^testing.T) {
@@ -579,9 +544,12 @@ socket_close_wakes_a_blocked_recv :: proc(t: ^testing.T) {
 	receiver := Socket_Test_Receiver{socket = &socket}
 	worker := thread.create_and_start_with_poly_data(&receiver, socket_test_recv_blocked, runtime.default_context())
 
-	// The server never writes: the receiver is inside the TCP stack by now.
-	time.sleep(50 * time.Millisecond)
-	testing.expect(t, !receiver.done)
+	for began := time.tick_now(); !sync.atomic_load(&receiver.entered) && time.tick_since(began) < 30 * time.Second; {
+		time.sleep(time.Millisecond)
+	}
+	testing.expect(t, sync.atomic_load(&receiver.entered), "the receiver called recv")
+	time.sleep(RECV_SETTLE)
+	testing.expect(t, !sync.atomic_load(&receiver.done))
 	close(&socket)
 
 	thread.join(worker)
@@ -611,6 +579,7 @@ socket_logs_secrets_to_the_callers_file :: proc(t: ^testing.T) {
 	path := strings.clone(os.name(logger))
 	defer delete(path)
 	defer os.remove(path)
+	defer os.close(logger)
 
 	socket: Socket
 	established := client_handshake(&socket, socket_test_dial(t, &server), "localhost", nil, unsafe_skip_verify = true, unsafe_secret_logger = logger)
@@ -621,8 +590,22 @@ socket_logs_secrets_to_the_callers_file :: proc(t: ^testing.T) {
 	close(&socket)
 	socket_test_join(&server)
 
-	// close closed the file. All four secrets of the handshake are in it,
-	// and as upstream logs them, those of the key updates that followed.
+	_, write_error := os.write_string(logger, "# still open\n")
+	testing.expect_value(t, write_error, nil)
+
+	second: Socket_Test_Server
+	if !socket_test_start(t, &second, .Echo_After_Key_Update_Request) {
+		return
+	}
+	other: Socket
+	established = client_handshake(&other, socket_test_dial(t, &second), "localhost", nil, unsafe_skip_verify = true, unsafe_secret_logger = logger)
+	testing.expect_value(t, established, nil)
+	if established == nil {
+		socket_test_echo(t, &other, "logged again")
+	}
+	close(&other)
+	socket_test_join(&second)
+
 	log, read_error := os.read_entire_file(path, context.allocator)
 	defer delete(log)
 	testing.expect(t, read_error == nil)
@@ -637,9 +620,9 @@ socket_logs_secrets_to_the_callers_file :: proc(t: ^testing.T) {
 	for label in labels {
 		testing.expectf(t, strings.contains(string(log), label), "missing %s", label)
 	}
+	testing.expect_value(t, strings.count(string(log), "CLIENT_HANDSHAKE_TRAFFIC_SECRET "), 2)
 }
 
-// close is one name for both connection types.
 @(test)
 close_resolves_for_socket_and_conn :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -648,7 +631,6 @@ close_resolves_for_socket_and_conn :: proc(t: ^testing.T) {
 	matrix_roots(&roots, false)
 	defer cert_pool_destroy(&roots)
 
-	// ^Socket, with and without upstream's max_close_wait.
 	for wait in ([?]time.Duration{0, 10 * time.Millisecond}) {
 		server: Socket_Test_Server
 		if !socket_test_start(t, &server, .Sink) {
@@ -669,7 +651,6 @@ close_resolves_for_socket_and_conn :: proc(t: ^testing.T) {
 		testing.expect(t, server.clean_close)
 	}
 
-	// ^Conn: conn_close under the shared name, result included.
 	server: Socket_Test_Server
 	if !socket_test_start(t, &server, .Sink) {
 		return
@@ -688,8 +669,6 @@ close_resolves_for_socket_and_conn :: proc(t: ^testing.T) {
 	testing.expect(t, server.clean_close)
 }
 
-// The client engine allocates from the allocator it was given and from no
-// other: the context's allocator panics for as long as the engine runs.
 @(test)
 client_allocates_only_from_the_allocator_it_was_given :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -703,7 +682,6 @@ client_allocates_only_from_the_allocator_it_was_given :: proc(t: ^testing.T) {
 	defer mem.tracking_allocator_destroy(&tracker)
 	given := mem.tracking_allocator(&tracker)
 
-	// A Socket.
 	{
 		server: Socket_Test_Server
 		if !socket_test_start(t, &server, .Echo) {
@@ -732,7 +710,6 @@ client_allocates_only_from_the_allocator_it_was_given :: proc(t: ^testing.T) {
 	testing.expect_value(t, tracker.current_memory_allocated, 0)
 	testing.expect_value(t, len(tracker.bad_free_array), 0)
 
-	// A Conn.
 	{
 		server: Socket_Test_Server
 		if !socket_test_start(t, &server, .Echo) {
@@ -772,8 +749,6 @@ client_allocates_only_from_the_allocator_it_was_given :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(tracker.bad_free_array), 0)
 }
 
-// Both blocking dials leave a close-on-exec socket: a child process started
-// with exec does not inherit the connection.
 @(test)
 dials_open_close_on_exec_sockets :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -804,9 +779,6 @@ dials_open_close_on_exec_sockets :: proc(t: ^testing.T) {
 	}
 }
 
-// A second close does nothing. After a failed handshake the first close
-// closes the descriptor and zeroes fd; a second one that went on would close
-// descriptor 0, the process's stdin, which here is a pipe the test watches.
 @(test)
 socket_close_twice_closes_one_descriptor :: proc(t: ^testing.T) {
 	fds: [2]posix.FD
@@ -832,7 +804,6 @@ socket_close_twice_closes_one_descriptor :: proc(t: ^testing.T) {
 	}
 	socket: Socket
 	socket.fd = created.(net.TCP_Socket)
-	// What a failed handshake leaves: an error that is not the close.
 	socket_set_error(&socket, Protocol_Error.Handshake_Failure)
 	close(&socket)
 	close(&socket)

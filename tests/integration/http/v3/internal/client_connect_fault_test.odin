@@ -1,17 +1,5 @@
 package http3
 
-// The HTTP/3 client's extended CONNECT against a server whose SETTINGS do
-// not allow it: Saba's former http3_connect client cases no-connect and
-// invalid-setting (an aioquic server whose SETTINGS left out, or set to 2,
-// SETTINGS_ENABLE_CONNECT_PROTOCOL). The server is this package's listener,
-// configured to accept CONNECT; before its control stream goes out, the test
-// rewrites the SETTINGS frame there on the listener's thread, which the
-// listener itself never sends so.
-//
-// no_connect: the tunnel fails without a CONNECT request reaching the server.
-// invalid_setting: a value other than 0 or 1 is H3_SETTINGS_ERROR (RFC 9220
-// section 3); the client closes the connection with it and sends no CONNECT.
-
 import "core:net"
 import "core:sync"
 import "core:testing"
@@ -31,6 +19,7 @@ Connect_Server :: struct {
 	rewritten: int,
 	connects:  int,
 	requests:  int,
+	steps:     int,
 }
 
 connect_server_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
@@ -50,7 +39,6 @@ connect_server_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Serv
 	return .Ready
 }
 
-// Replaces the SETTINGS a connection is about to send.
 connect_server_rewrite :: proc(s: ^Connect_Server, p: ^Live) {
 	settings := [4]Setting {
 		{SETTING_QPACK_MAX_TABLE_CAPACITY, u64(p.config.qpack.table_capacity)},
@@ -59,7 +47,6 @@ connect_server_rewrite :: proc(s: ^Connect_Server, p: ^Live) {
 		{SETTING_ENABLE_CONNECT_PROTOCOL, 2},
 	}
 	count := 4 if s.fault == .Invalid_Setting else 3
-	// Encoded by hand: the library's encoder refuses the value 2.
 	payload: [64]u8
 	pn := 0
 
@@ -101,6 +88,7 @@ connect_server_run :: proc(s: ^Connect_Server) {
 			connect_server_rewrite(s, p)
 		}
 
+		sync.atomic_add(&s.steps, 1)
 		thread.yield()
 	}
 }
@@ -159,8 +147,9 @@ h3_client_connect_needs_the_server_setting :: proc(t: ^testing.T) {
 				code,
 			)
 		} else {
-			// The lane is healthy: an ordinary request on it is answered.
-			result := pool_exchange_request(
+			result: Client_Result
+			pool_exchange_request(
+				&result,
 				pool,
 				{net.IP4_Loopback, port},
 				"synthetic.invalid",
@@ -171,8 +160,7 @@ h3_client_connect_needs_the_server_setting :: proc(t: ^testing.T) {
 			testing.expectf(t, result.error == .None && result.status == 200, "%v: GET error=%v", fault, result.error)
 		}
 
-		// Let the server read what the client sent last.
-		time.sleep(50 * time.Millisecond)
+		testing.expectf(t, h3_test_wait_read(&s.steps, s.listener.socket), "%v: the server read what the client sent", fault)
 		testing.expectf(t, s.connects == 0, "%v: %d CONNECT requests reached the server", fault, s.connects)
 		pool_close(pool)
 		free(tunnel)

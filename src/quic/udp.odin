@@ -1,17 +1,22 @@
 package quic
 
+import "core:crypto"
 import "core:net"
 import async "shared:async/runtime"
 
-// One call admits at most one datagram and receives at most one. A pending or
-// partial send retries udp_hold and does not admit another packet. send_udp
-// success is not a peer acknowledgment. Truncation consumes the message and
-// does not decode it. Caller owns recv_buf and send_buf for the call.
-// A different peer endpoint is a new path and restarts anti-amplification.
-// That restart is not connection migration.
+UDP_HOLD_BYTES :: 4096
+
+Udp_Hold :: struct {
+	bytes:     [UDP_HOLD_BYTES]u8,
+	len:       int,
+	eliciting: bool,
+	peer:      net.Endpoint,
+	ecn:       net.ECN_Codepoint,
+}
 
 exchange_udp :: proc(
 	c: ^Connection,
+	hold: ^Udp_Hold,
 	socket: async.Datagram_Socket,
 	peer: net.Endpoint,
 	recv_buf, send_buf: []u8,
@@ -22,23 +27,29 @@ exchange_udp :: proc(
 	int,
 	Connection_Error,
 ) {
-	if c == nil || !c.initialized || now < 0 || peer.address == nil {
+	if c == nil || hold == nil || !c.initialized || now < 0 || peer.address == nil {
 		return 0, 0, .Invalid
 	}
 
 	if c.cancelled {
+		crypto.zero_explicit(hold, size_of(hold^))
 		return 0, 0, .Cancelled
 	}
 
 	if idle_tick(c, now) {
+		crypto.zero_explicit(hold, size_of(hold^))
 		return 0, 0, .Closed
+	}
+
+	if c.phase == .Closed {
+		crypto.zero_explicit(hold, size_of(hold^))
 	}
 
 	if _, policy_error := configure_udp(socket); policy_error != .None {
 		return 0, 0, policy_error
 	}
 
-	sent, blocked, serr := flush_udp(c, socket, peer, send_buf, now, deadline)
+	sent, blocked, serr := flush_udp(c, hold, socket, peer, send_buf, now, deadline)
 
 	if blocked {
 		return sent, 0, serr
@@ -92,6 +103,7 @@ exchange_udp :: proc(
 
 flush_udp :: proc(
 	c: ^Connection,
+	hold: ^Udp_Hold,
 	socket: async.Datagram_Socket,
 	peer: net.Endpoint,
 	send_buf: []u8,
@@ -102,13 +114,14 @@ flush_udp :: proc(
 	bool,
 	Connection_Error,
 ) {
-	if c.udp_hold_len > 0 {
-		n, err := send_hold(c, socket, peer, deadline, now)
+	if hold.len > 0 {
+		n, err := send_hold(c, hold, socket, peer, deadline, now)
 
 		return n, err != .None, err
 	}
 
-	// A closing connection sends only the CONNECTION_CLOSE it owes.
+	pmtu_cap(c, UDP_HOLD_BYTES)
+
 	if len(send_buf) == 0 { return 0, false, .None }
 	if c.phase == .Closed { return 0, false, .None }
 
@@ -127,26 +140,28 @@ flush_udp :: proc(
 
 	if err != .None || n <= 0 {
 		soft :=
-			err == .None || err == .Congestion || err == .Anti_Amplification || err == .Discarded || err == .Not_Ready
+			err == .None ||
+				err == .Congestion ||
+				err == .Anti_Amplification ||
+				err == .Discarded ||
+				err == .Not_Ready
 		return 0, !soft, err
 	}
 
-	if n > len(c.udp_hold) {
-		return 0, true, .Capacity
-	}
-
-	copy(c.udp_hold[:n], send_buf[:n])
-	c.udp_hold_len = n
-	c.udp_hold_peer = target
-	c.udp_hold_ecn = output_ecn(c)
-	c.udp_hold_eliciting = output_ack_eliciting(c)
-	sent, serr := send_hold(c, socket, peer, deadline, now)
+	assert(n <= len(hold.bytes))
+	copy(hold.bytes[:n], send_buf[:n])
+	hold.len = n
+	hold.peer = target
+	hold.ecn = output_ecn(c)
+	hold.eliciting = output_ack_eliciting(c)
+	sent, serr := send_hold(c, hold, socket, peer, deadline, now)
 
 	return sent, serr != .None, serr
 }
 
 send_hold :: proc(
 	c: ^Connection,
+	hold: ^Udp_Hold,
 	socket: async.Datagram_Socket,
 	peer: net.Endpoint,
 	deadline: async.Deadline,
@@ -157,21 +172,19 @@ send_hold :: proc(
 ) {
 	target := peer
 
-	if c.udp_hold_peer.address != nil {
-		target = c.udp_hold_peer
+	if hold.peer.address != nil {
+		target = hold.peer
 	}
 
-	n, err := async.send_udp_ecn(socket, target, c.udp_hold[:c.udp_hold_len], c.udp_hold_ecn, deadline)
+	n, err := async.send_udp_ecn(socket, target, hold.bytes[:hold.len], hold.ecn, deadline)
 
 	switch err {
 	case nil:
-		output_sent(c, now, c.udp_hold_eliciting)
-		c.udp_hold_len = 0
+		output_sent(c, now, hold.eliciting)
+		hold.len = 0
 		return n, .None
 	case .Pending:
 		return 0, .Pending
-	case .Partial_Datagram:
-		return n, .Partial
 	case .Host_Cancelled:
 		return 0, .Cancelled
 	case .Deadline_Exceeded:
@@ -197,10 +210,9 @@ path_of :: proc(peer: net.Endpoint) -> u32 {
 	return h ~ u32(peer.port)
 }
 
-// The facade borrows caller-owned UDP sockets; it cannot assume that their
-// creation enabled QUIC's no-fragment requirement. Discover the socket family
-// (not the peer family) so mapped IPv4 retains an IPv6 dual-stack socket.
-configure_udp :: proc(socket: async.Datagram_Socket) -> (net.UDP_Fragmentation_Result, Connection_Error) {
+configure_udp :: proc(
+	socket: async.Datagram_Socket,
+) -> (net.UDP_Fragmentation_Result, Connection_Error) {
 	endpoint, error := async.udp_bound_endpoint(socket)
 
 	if error != nil {
@@ -257,15 +269,13 @@ ecn_enable :: proc(c: ^Connection, enabled: bool, now: i64 = 0) {
 	}
 }
 
-// Carries the ECN accounting of a handshake packet number space (Initial or
-// Handshake) that an owner ran before it adopted the connection: what it sent
-// and what its peer reported (sent), and what it received. The counts are
-// cumulative over the space (RFC 9000 §13.4.2.1), and an adopted connection
-// keeps numbering the space where the owner stopped, so an ACK it reads there
-// reports the owner's packets too: without them the counts exceed what this
-// side recorded as sent, and validation fails. Call after ecn_enable, which
-// starts the accounting over.
-ecn_continue_space :: proc(c: ^Connection, space: int, sent: ECN_Space, received: ECN_Counts, receive_valid: bool) {
+ecn_continue_space :: proc(
+	c: ^Connection,
+	space: int,
+	sent: ECN_Space,
+	received: ECN_Counts,
+	receive_valid: bool,
+) {
 	if c == nil || space < 0 || space >= 2 {
 		return
 	}
@@ -308,46 +318,43 @@ ecn_received :: proc(c: ^Connection, space: int) {
 	}
 }
 
-ecn_ack :: proc(c: ^Connection, now: i64, space: int, p: Parsed) {
+ecn_ack :: proc(c: ^Connection, now: i64, space: int, p: ^Parsed) {
 	if !p.ack {
 		return
 	}
 
-	newly: ECN_Counts
-	largest_sent: i64 = -1
-	epoch := c.model.path_epoch
+	if !ecn_validate_counts(&c.ecn.sender, space, p.ack_largest) {
+		return
+	}
 
-	for packet in c.model.packets[space] {
-		if !packet.active || !acked_number(p, packet.number) {
-			continue
-		}
+	newly: ECN_Counts
+	epoch := c.model.path_epoch
+	ranges := p.ack_ranges[:p.ack_n]
+	walk := packet_walk_start(space, ranges)
+	acked := 0
+
+	for slot in packet_walk_next(&c.model, &walk) {
+		packet := &c.model.packets[space][slot]
+		acked += 1
 
 		if packet.path_epoch == epoch && packet.path == c.model.path {
 			ecn_receive(&newly, net.ECN_Codepoint(packet.ecn_mark), true)
 		}
+	}
 
-		if packet.number == p.ack_largest && packet.path_epoch == epoch && packet.path == c.model.path {
-			largest_sent = packet.sent_at
-		}
+	when ODIN_TEST {
+		assert(acked == acked_by_scan(&c.model, space, ranges), "the order missed a packet")
 	}
 
 	feedback := ecn_validate(&c.ecn.sender, space, p.ack_largest, newly, p.ack_ecn, p.ecn_counts)
 
-	if feedback.congestion && largest_sent >= 0 {
-		recovery_ecn_congestion(&c.model, now, largest_sent)
+	if feedback.congestion {
+		recovery_ecn_congestion(&c.model, now, space, p.ack_largest)
 	}
 }
 
-// The largest ACK frame encode_transport_ack writes: type, Largest
-// Acknowledged, ACK Delay, the range count and the first range, at most one
-// octet each for the gaps and lengths of the 31 further ranges the receive
-// bitmap can hold, and the three ECN counts.
 ACK_FRAME_MAX :: 1 + 8 + 8 + 1 + 1 + 2 * (K_RECV_WINDOW / 2 - 1) + 3 * 8
 
-// encode_transport_ack writes the ACK for largest down to smallest and every
-// further run the space's receive bitmap holds below them (RFC 9000 section
-// 13.2.3), so packets past a gap are not acknowledged only by earlier ACKs
-// that may have been lost.
 encode_transport_ack :: proc(
 	c: ^Connection,
 	dst: []u8,
@@ -362,8 +369,7 @@ encode_transport_ack :: proc(
 	ranges: [K_RECV_WINDOW / 2][2]u64
 	count := 0
 	sp := &c.model.spaces[space]
-	// The runs below smallest, when smallest is the bottom of a run inside the
-	// bitmap: each bit below it is a packet received or not.
+
 	if sp.has_recv && smallest > sp.recv_base && smallest - sp.recv_base < K_RECV_WINDOW {
 		i := int(smallest - sp.recv_base) - 1
 

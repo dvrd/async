@@ -26,7 +26,9 @@ main :: proc() {
 		target    = "/cross-path",
 		authority = "localhost",
 	}
-	first := http3.pool_exchange_request(
+	first: http3.Client_Result
+	http3.pool_exchange_request(
+		&first,
 		&pool,
 		original,
 		"localhost",
@@ -38,9 +40,11 @@ main :: proc() {
 	c := pool.slots[0].client
 	assert(c != nil && c.transport.seen_done && c.transport.migration.declined_preferred.used)
 	for entry in c.transport.migration.peer {assert(!entry.used || entry.sequence != 1)}
-	clock := i64(time.tick_diff({}, time.tick_now())) / i64(time.Millisecond)
+	clock := http3.transport_now_us()
 	assert(quic.migrate(&c.transport, clock, candidate) == .None)
-	second := http3.pool_exchange_request(
+	second: http3.Client_Result
+	http3.pool_exchange_request(
+		&second,
 		&pool,
 		original,
 		"localhost",
@@ -52,9 +56,6 @@ main :: proc() {
 		fmt.printf("FAIL %v %s\n", second.error, string(second.reason[:second.reason_len]))
 	}
 	assert(second.error == .None && second.status == 200 && string(second.body[:second.body_len]) == "OK")
-	// The candidate path is validated when its PATH_RESPONSE arrives, which can
-	// be after the second response: keep driving the connection with further
-	// exchanges until it is, or the deadline passes.
 	validated := false
 	until := time.time_add(time.now(), 10 * time.Second)
 	for {
@@ -67,7 +68,9 @@ main :: proc() {
 			break
 		}
 		time.sleep(20 * time.Millisecond)
-		again := http3.pool_exchange_request(
+		again: http3.Client_Result
+		http3.pool_exchange_request(
+			&again,
 			&pool,
 			original,
 			"localhost",

@@ -1,8 +1,3 @@
-// Regenerates the gzip members of this directory from the incremental decoder's payload:
-//
-//	odin run tests/testdata/compress/vectors
-//
-// `check.sh` then decodes each one with the system `gzip`.
 package deflate_vectors
 
 import "core:compress/deflate"
@@ -25,7 +20,6 @@ write_vector :: proc(name: string, packed: []u8) {
 	fmt.printfln("%s: %d bytes", name, len(packed))
 }
 
-// One gzip member from the pull-style encoder, flushed every `flush_every` input bytes when not zero.
 stream_vector :: proc(e: ^compress_api.Deflate_Encoder, level: deflate.Deflate_Level, flush_every: int) -> []u8 {
 	packed: [dynamic]u8
 	buffer: [4096]u8
@@ -75,7 +69,4 @@ main :: proc() {
 	write_vector("stream-level-6.gz", stream_vector(&e, .Level_6, 0))
 	write_vector("stream-level-10.gz", stream_vector(&e, .Level_10, 0))
 	write_vector("stream-flushed.gz", stream_vector(&e, .Level_6, FLUSH_EVERY))
-
-	// `optimal.gz` came from an encoder this tree no longer has. It stays as a
-	// vector for the decoders and is not regenerated.
 }

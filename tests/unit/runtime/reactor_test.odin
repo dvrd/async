@@ -8,8 +8,6 @@ import "core:sync"
 import "core:testing"
 import "core:time"
 
-// Synthetic slots isolate index invariants; descriptor adoption and real wake
-// races are exercised separately by the public networking suites.
 @(test)
 deadline_index_survives_growth_and_all_unlink_positions :: proc(t: ^testing.T) {
 	r: Runtime
@@ -17,31 +15,25 @@ deadline_index_survives_growth_and_all_unlink_positions :: proc(t: ^testing.T) {
 	defer destroy(&r)
 	task: Task
 
-	for &slot in r.reactor.slots {
+	for &slot in r.reactors[0].slots {
 		slot.task = &task
-		slot.waiting = {.Read}
-		set_wait_deadline_locked(&r.reactor, &slot, reactor_now(&r.reactor) + i64(time.Hour))
+		set_wait_locked(&r.reactors[0], &slot, {.Read}, reactor_now(&r.reactors[0]) + i64(time.Hour))
 	}
 
-	testing.expect_value(t, r.reactor.deadline_head, u32(4))
-	testing.expect_value(t, r.reactor.deadline_waiters, 4)
+	testing.expect_value(t, r.reactors[0].deadline_head, u32(4))
+	testing.expect_value(t, r.reactors[0].deadline_waiters, 4)
 	assert(reserve(&r, {tasks = 1, io = 65536}) == nil)
-	// Remove middle, tail, head and final singleton after the backing moved.
 	for index in ([?]int{1, 0, 3, 2}) {
-		clear_wait_locked(&r.reactor, &r.reactor.slots[index])
-		r.reactor.slots[index].task = nil
+		clear_wait_locked(&r.reactors[0], &r.reactors[0].slots[index])
+		r.reactors[0].slots[index].task = nil
 	}
 
-	testing.expect_value(t, r.reactor.deadline_head, u32(0))
-	testing.expect_value(t, r.reactor.deadline_waiters, 0)
+	testing.expect_value(t, r.reactors[0].deadline_head, u32(0))
+	testing.expect_value(t, r.reactors[0].deadline_waiters, 0)
 
 	when size_of(rawptr) == 8 {
-		// 56 before it recorded the cutoff of an expiry (expired_at).
 		testing.expect_value(t, size_of(Waiter), 64)
-		// 328 before the scheduler gained its dedicated poller thread handle
-		// and its count of parked workers; 344 before last_error became a
-		// union; 352 before the workers' temp arenas.
-		testing.expect_value(t, size_of(Runtime), 376)
+		testing.expect_value(t, size_of(Runtime), 216)
 	}
 }
 
@@ -50,27 +42,25 @@ deadline_index_tracks_armed_interests_not_connecting_cutoffs :: proc(t: ^testing
 	r: Runtime
 	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 	defer destroy(&r)
-	slot := &r.reactor.slots[0]
+	slot := &r.reactors[0].slots[0]
 	task: Task
 	slot.task = &task
 	slot.kind = .Connecting
-	future := reactor_now(&r.reactor) + i64(time.Hour)
-	set_wait_deadline_locked(&r.reactor, slot, future)
-	testing.expect_value(t, r.reactor.deadline_waiters, 0)
-	slot.waiting = {.Write}
-	set_wait_deadline_locked(&r.reactor, slot, future)
-	set_wait_deadline_locked(&r.reactor, slot, future - 1)
-	testing.expect_value(t, r.reactor.deadline_waiters, 1)
-	clear_wait_locked(&r.reactor, slot)
+	future := reactor_now(&r.reactors[0]) + i64(time.Hour)
+	set_wait_deadline_locked(&r.reactors[0], slot, future)
+	testing.expect_value(t, r.reactors[0].deadline_waiters, 0)
+	set_wait_locked(&r.reactors[0], slot, {.Write}, future)
+	set_wait_deadline_locked(&r.reactors[0], slot, future - 1)
+	testing.expect_value(t, r.reactors[0].deadline_waiters, 1)
+	clear_wait_locked(&r.reactors[0], slot)
 	testing.expect_value(t, slot.deadline_ns, future - 1)
-	testing.expect_value(t, r.reactor.deadline_waiters, 0)
-	slot.waiting = {.Write}
-	set_wait_deadline_locked(&r.reactor, slot, future - 1)
-	set_wait_deadline_locked(&r.reactor, slot, 0)
-	testing.expect_value(t, r.reactor.deadline_head, u32(0))
-	testing.expect_value(t, r.reactor.deadline_waiters, 0)
-	clear_wait_locked(&r.reactor, slot)
-	clear_wait_locked(&r.reactor, slot)
+	testing.expect_value(t, r.reactors[0].deadline_waiters, 0)
+	set_wait_locked(&r.reactors[0], slot, {.Write}, future - 1)
+	set_wait_deadline_locked(&r.reactors[0], slot, 0)
+	testing.expect_value(t, r.reactors[0].deadline_head, u32(0))
+	testing.expect_value(t, r.reactors[0].deadline_waiters, 0)
+	clear_wait_locked(&r.reactors[0], slot)
+	clear_wait_locked(&r.reactors[0], slot)
 	slot.task = nil
 }
 
@@ -83,24 +73,23 @@ deadline_index_poll_expires_multiple_entries_without_skipping_neighbors :: proc(
 		assert(reserve(&r, {tasks = 1, io = capacity}) == nil)
 		tasks: [4]Task
 
-		for &slot, i in r.reactor.slots[:4] {
+		for &slot, i in r.reactors[0].slots[:4] {
 			slot.task = &tasks[i]
-			slot.waiting = {.Read}
-			set_wait_deadline_locked(&r.reactor, &slot, 1 if i != 2 else reactor_now(&r.reactor) + i64(time.Hour))
+			set_wait_locked(&r.reactors[0], &slot, {.Read}, 1 if i != 2 else reactor_now(&r.reactors[0]) + i64(time.Hour))
 		}
 
-		reactor_poll(&r.reactor, false)
-		testing.expect_value(t, r.reactor.deadline_waiters, 1)
-		testing.expect_value(t, r.reactor.deadline_head, u32(3))
+		reactor_poll(&r.reactors[0], false)
+		testing.expect_value(t, r.reactors[0].deadline_waiters, 1)
+		testing.expect_value(t, r.reactors[0].deadline_head, u32(3))
 
-		for &slot, i in r.reactor.slots[:4] {
+		for &slot, i in r.reactors[0].slots[:4] {
 			testing.expect(t, (.Read in slot.expired) == (i != 2))
 			testing.expect_value(t, slot.expired_at, i64(1) if i != 2 else 0)
-			clear_wait_locked(&r.reactor, &slot)
+			clear_wait_locked(&r.reactors[0], &slot)
 			slot.task = nil
 		}
 
-		testing.expect_value(t, r.reactor.deadline_waiters, 0)
+		testing.expect_value(t, r.reactors[0].deadline_waiters, 0)
 	}
 }
 
@@ -111,24 +100,82 @@ composed_timer_preserves_earlier_cutoff_and_io_state :: proc(t: ^testing.T) {
 	defer destroy(&r)
 	task, other: Task
 	task.io_head, other.io_head = -1, -1
-	first := reactor_now(&r.reactor) + i64(time.Hour)
-	assert(reactor_sleep(&r.reactor, &task, first, true) == .Pending)
-	assert(reactor_sleep(&r.reactor, &other, first + 100, true) == .Pending)
-	slot := r.reactor.slots[0]
-	testing.expect_value(t, reactor_sleep(&r.reactor, &task, first + 1, true), .Pending)
+	first := reactor_now(&r.reactors[0]) + i64(time.Hour)
+	assert(reactor_sleep(&r.reactors[0], &task, first, true) == .Pending)
+	assert(reactor_sleep(&r.reactors[0], &other, first + 100, true) == .Pending)
+	slot := r.reactors[0].slots[0]
+	testing.expect_value(t, reactor_sleep(&r.reactors[0], &task, first + 1, true), .Pending)
 	testing.expect_value(t, task.timer_deadline, first)
-	testing.expect_value(t, r.reactor.timer_heap[0], &task)
-	testing.expect_value(t, reactor_sleep(&r.reactor, &task, first - 1, true), .Pending)
+	testing.expect_value(t, r.reactors[0].timer_heap[0], &task)
+	testing.expect_value(t, reactor_sleep(&r.reactors[0], &task, first - 1, true), .Pending)
 	testing.expect_value(t, task.timer_deadline, first - 1)
-	testing.expect_value(t, r.reactor.timer_heap[0], &task)
-	testing.expect_value(t, r.reactor.slots[0], slot)
-	// Existing replacement semantics remain available explicitly.
-	assert(reactor_sleep(&r.reactor, &task, first + 50) == .Pending)
+	testing.expect_value(t, r.reactors[0].timer_heap[0], &task)
+	testing.expect_value(t, r.reactors[0].slots[0], slot)
+	assert(reactor_sleep(&r.reactors[0], &task, first + 50) == .Pending)
 	testing.expect_value(t, task.timer_deadline, first + 50)
-	reactor_prepare_task(&r.reactor, &task)
+	reactor_prepare_task(&r.reactors[0], &task)
 	testing.expect(t, !task.timer_active)
+	testing.expect_value(t, r.reactors[0].timer_heap[0], &task)
+	sync.lock(&r.reactors[0].mu)
+	expire_timers_locked(&r.reactors[0], first)
+	sync.unlock(&r.reactors[0].mu)
 	testing.expect_value(t, task.timer_heap_index, u32(0))
-	testing.expect_value(t, r.reactor.timer_heap[0], &other)
+	testing.expect_value(t, r.reactors[0].timer_heap[0], &other)
+	testing.expect_value(t, r.reactors[0].timer_count, 1)
+}
+
+@(test)
+task_timer_entry_follows_a_later_and_an_earlier_deadline :: proc(t: ^testing.T) {
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 2, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	rx := &r.reactors[0]
+	task, other: Task
+	task.io_head, other.io_head = -1, -1
+	base := reactor_now(rx) + i64(time.Hour)
+	expire :: proc(rx: ^Reactor, now: i64) {
+		sync.lock(&rx.mu)
+		expire_timers_locked(rx, now)
+		sync.unlock(&rx.mu)
+	}
+
+	assert(reactor_sleep(rx, &task, base + 10) == .Pending)
+	assert(reactor_sleep(rx, &other, base + 20) == .Pending)
+	index := task.timer_heap_index
+	reactor_prepare_task(rx, &task)
+	assert(reactor_sleep(rx, &task, base + 30) == .Pending)
+	testing.expect_value(t, task.timer_heap_index, index)
+	testing.expect_value(t, task.timer_key, base + 10)
+	testing.expect_value(t, rx.timer_count, 2)
+	expire(rx, base + 10)
+	testing.expect(t, task.timer_active, "not woken at the key it moved past")
+	testing.expect_value(t, task.timer_key, base + 30)
+	testing.expect_value(t, rx.timer_heap[0], &other)
+	expire(rx, base + 29)
+	testing.expect(t, task.timer_active, "not woken before its deadline")
+	testing.expect(t, !other.timer_active, "the other timer fired at its own deadline")
+	expire(rx, base + 30)
+	testing.expect(t, !task.timer_active, "woken at its deadline")
+	testing.expect_value(t, task.timer_heap_index, u32(0))
+	testing.expect_value(t, rx.timer_count, 0)
+
+	assert(reactor_sleep(rx, &other, base + 70) == .Pending)
+	assert(reactor_sleep(rx, &task, base + 100) == .Pending)
+	reactor_prepare_task(rx, &task)
+	assert(reactor_sleep(rx, &task, base + 50) == .Pending)
+	testing.expect_value(t, task.timer_key, base + 50)
+	testing.expect_value(t, rx.timer_heap[0], &task)
+	expire(rx, base + 49)
+	testing.expect(t, task.timer_active, "not woken before its deadline")
+	expire(rx, base + 50)
+	testing.expect(t, !task.timer_active, "woken at the earlier deadline")
+	testing.expect(t, other.timer_active)
+
+	reactor_prepare_task(rx, &other)
+	testing.expect_value(t, rx.timer_count, 1)
+	expire(rx, base + 70)
+	testing.expect_value(t, rx.timer_count, 0)
+	testing.expect_value(t, other.timer_heap_index, u32(0))
 }
 
 @(test)
@@ -137,19 +184,19 @@ task_timer_heap_expires_in_order_after_indexed_removal :: proc(t: ^testing.T) {
 	assert(init(&r, {workers = 1, task_capacity = 8, io_capacity = 1}) == nil)
 	defer destroy(&r)
 	tasks: [8]Task
-	base := reactor_now(&r.reactor) + i64(time.Hour)
+	base := reactor_now(&r.reactors[0]) + i64(time.Hour)
 	offsets := [?]i64{8, 1, 5, 2, 7, 3, 6, 4}
 
 	for &task, i in tasks {
 		task.io_head = -1
-		assert(reactor_sleep(&r.reactor, &task, base + offsets[i]) == .Pending)
+		assert(reactor_sleep(&r.reactors[0], &task, base + offsets[i]) == .Pending)
 	}
-	testing.expect_value(t, r.reactor.timer_heap[0], &tasks[1])
-	reactor_prepare_task(&r.reactor, &tasks[5])
+	testing.expect_value(t, r.reactors[0].timer_heap[0], &tasks[1])
+	reactor_prepare_task(&r.reactors[0], &tasks[5])
 	testing.expect(t, !tasks[5].timer_active)
-	sync.lock(&r.reactor.mu)
-	expire_timers_locked(&r.reactor, base + 4)
-	sync.unlock(&r.reactor.mu)
+	sync.lock(&r.reactors[0].mu)
+	expire_timers_locked(&r.reactors[0], base + 4)
+	sync.unlock(&r.reactors[0].mu)
 
 	for &task, i in tasks {
 		if offsets[i] == 1 || offsets[i] == 2 || offsets[i] == 4 || offsets[i] == 3 {
@@ -158,8 +205,8 @@ task_timer_heap_expires_in_order_after_indexed_removal :: proc(t: ^testing.T) {
 			testing.expect(t, task.timer_active)
 		}
 	}
-	testing.expect_value(t, r.reactor.timer_count, 4)
-	testing.expect_value(t, r.reactor.timer_heap[0], &tasks[2])
+	testing.expect_value(t, r.reactors[0].timer_count, 4)
+	testing.expect_value(t, r.reactors[0].timer_heap[0], &tasks[2])
 }
 
 @(test)
@@ -171,8 +218,9 @@ composed_timer_validates_owner_epoch_cancellation_and_backend :: proc(t: ^testin
 	defer destroy(&cpu)
 	testing.expect_value(t, sleep_until_earlier(&r, deadline_after(&r, time.Hour)), .Wrong_Task)
 	task := Task {
-		owner   = &r.scheduler,
-		io_head = -1,
+		owner           = &r.scheduler,
+		affinity_worker = 1,
+		io_head         = -1,
 	}
 
 	previous := _current_task
@@ -187,9 +235,6 @@ composed_timer_validates_owner_epoch_cancellation_and_backend :: proc(t: ^testin
 	testing.expect_value(t, sleep_until_earlier(&r, deadline_after(&cpu, time.Hour)), .Invalid_Config)
 	testing.expect_value(t, task.timer_deadline, original)
 	testing.expect_value(t, sleep_until_earlier(&r, {epoch = r.epoch, at = 0}), nil)
-	// A cancelled task may still sleep with a deadline: its on_cancel waits
-	// for teardown instead of yielding (docs/errors.md, section 5). Without
-	// one it is refused.
 	intrinsics.atomic_store(&task.cancel_requested, true)
 	testing.expect_value(t, sleep_until_earlier(&r, deadline), .Pending)
 	testing.expect_value(t, sleep_until_earlier(&r, {}), .Host_Cancelled)
@@ -278,7 +323,6 @@ Full_Sleep_Probe :: struct {
 every_admitted_task_sleeps_at_once :: proc(t: ^testing.T) {
 	p := new(Full_Sleep_Probe)
 	defer free(p)
-	// Once the runtime is up, its allocator refuses: no sleep may allocate.
 	refusing := mem.Allocator {
 		data = p,
 		procedure = proc(
@@ -322,9 +366,14 @@ every_admitted_task_sleeps_at_once :: proc(t: ^testing.T) {
 	for start := time.tick_now(); sync.atomic_load(&p.sleeping) < len(p.tasks) && time.tick_since(start) < time.Minute; {
 		time.sleep(time.Millisecond)
 	}
-	sync.lock(&p.r.reactor.mu)
-	sleeping := p.r.reactor.timer_count
-	sync.unlock(&p.r.reactor.mu)
+	sleeping := 0
+
+	for &rx in p.r.reactors {
+		sync.lock(&rx.mu)
+		sleeping += rx.timer_count
+		sync.unlock(&rx.mu)
+	}
+
 	testing.expect_value(t, sleeping, len(p.tasks))
 
 	for &task in p.tasks {
@@ -338,4 +387,48 @@ every_admitted_task_sleeps_at_once :: proc(t: ^testing.T) {
 	shutdown(&p.r)
 	testing.expect_value(t, join(&p.r), nil)
 	testing.expect_value(t, destroy(&p.r), nil)
+}
+
+@(test)
+deadline_interrupts_only_a_poller_sleeping_past_it :: proc(t: ^testing.T) {
+	r: Reactor
+	testing.expect(t, !reactor_deadline_needs_interrupt_locked(&r, 1))
+	testing.expect(t, !reactor_deadline_needs_interrupt_locked(&r, max(i64)))
+	r.poll_until = max(i64)
+	testing.expect(t, reactor_deadline_needs_interrupt_locked(&r, 1))
+	testing.expect(t, reactor_deadline_needs_interrupt_locked(&r, max(i64) - 1))
+	r.poll_until = 1000
+	testing.expect(t, reactor_deadline_needs_interrupt_locked(&r, 999))
+	testing.expect(t, !reactor_deadline_needs_interrupt_locked(&r, 1000))
+	testing.expect(t, !reactor_deadline_needs_interrupt_locked(&r, 1001))
+}
+
+@(test)
+prepare_task_locks_only_for_an_armed_task :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	task := Task {
+		io_head = 0,
+	}
+	slot := &r.reactors[0].slots[0]
+	slot.task = &task
+	defer slot.task = nil
+	sync.lock(&r.reactors[0].mu)
+	reactor_prepare_task(&r.reactors[0], &task)
+	sync.unlock(&r.reactors[0].mu)
+	set_wait_locked(&r.reactors[0], slot, {.Read}, reactor_now(&r.reactors[0]) + i64(time.Hour))
+	set_wait_locked(&r.reactors[0], slot, {.Read, .Write}, 0)
+	testing.expect_value(t, task.io_waiting, u32(1))
+	testing.expect(t, reactor_task_armed(&r.reactors[0], &task))
+	reactor_prepare_task(&r.reactors[0], &task)
+	testing.expect_value(t, task.io_waiting, u32(0))
+	testing.expect_value(t, slot.waiting, Directions{})
+	testing.expect(t, !reactor_task_armed(&r.reactors[0], &task))
+	set_wait_locked(&r.reactors[0], slot, {.Read}, 0)
+	testing.expect(t, reactor_publish_locked(&r.reactors[0], slot, {directions = {.Read}}))
+	testing.expect_value(t, task.io_waiting, u32(0))
+	clear_wait_locked(&r.reactors[0], slot)
+	testing.expect_value(t, task.io_waiting, u32(0))
 }

@@ -33,8 +33,9 @@ worktree branch ──rebase, fast-forward──▶ develop ──pull request, 
 - Packages under `src/` are capsules with layers (`docs/architecture.md`); `task test` fails on an import that breaks them.
 - Consumers such as Saba and surf import `shared:async` alone: the root re-exports what they need and composes the capsules into facades, up to one HTTP server (`src/server.odin`) and one HTTP client (`src/client.odin`). A name a consumer needs belongs in the root, not in a new `shared:async/<package>` import. `tests/e2e/consumer/` is a consumer program; `task test` fails when it imports `shared:async/<package>` or reaches into `src/`. `docs/migration.md` lists what Saba and surf still import.
 - The API rules (nothing public is made private; the root covers the common case) are in `docs/architecture.md`; the README is the consumer's entry point.
-- Never make a procedure, type, constant or file private (`@(private)`, `@(private="file")`). It has no benefit and only brings problems: tests and hosts lose access, code gets duplicated to work around it, and the next change has to undo it. If a name is confusing, rename, move or document it; never hide it.
-- The code style is `TIGER_STYLE.md` as this repository applies it: `task style:check` enforces it on `src/` (and `task test` runs it), and `task style` rewrites a file into it.
+- Write no comments, of any kind, anywhere in `src/`, `tests/` or `tools/`. The code explains itself through names, structure and assertions, and a commit message carries the why. `task style:check` fails on any comment, and `task style` removes them.
+- Never make a procedure, type, constant or file private (`@(private)`, `@(private="file")`). It has no benefit and only brings problems: tests and hosts lose access, code gets duplicated to work around it, and the next change has to undo it. If a name is confusing, rename, move or document it; never hide it. This covers `src/`, `tests/` and `tools/`, and `task style:check` enforces it in all three.
+- The code style is `TIGER_STYLE.md` as this repository applies it. `task style:check` (which `task test` runs) checks part of it on `src/`: no comments (in `tests/` and `tools/` too), no `@(private)`, a `||` guard one clause per line, spaced single-line braces, the blank-line rules and lines of at most 100 columns (`tools/harness/style.odin`); `task style` rewrites a file into that subset, except the line wrapping, which is written by hand. Its private check also covers `tests/` and `tools/`, and under `tests/` it also checks that a thread made to free itself (`thread.run*`, `self_cleanup`, or `.Self_Cleanup`) starts only in a helper listed in `STYLE_DETACH_HELPERS` (`e2e_detach` in the e2e suite), which makes it with the heap allocator so a test's tracked allocator never counts it as a leak; a new helper is added to that list, with a test that proves it. The 70-line function limit is guidance for new code and is not checked.
 - The library builds only against the Odin fork at `~/dev/oss/Odin`. `odin` on `PATH` must be that compiler, or set `ODIN` to it. The modules still take `core:net` (including its `Async_Connection` types), `core:crypto/x509` and `core:encoding/pem` from the fork, which changes often, uncommitted work included: when a suite stops compiling, look at the fork's `core/net` first.
 - Change only this repository. The fork, Saba, surf and other projects have their own owners: describe a change they need instead of making it.
 - `task test` runs every suite. `docs/testing.md` explains the layout and the narrower runs (`task test:odin -- --package tls`, `--unit`, `--integration`, `--e2e`).
@@ -101,11 +102,11 @@ The commits since the last tag choose the version. The largest change wins:
 | `feat: …` or `feat(scope): …` | minor | `v0.4.0` | `v1.3.0` |
 | Anything else (`fix:`, `test:`, `docs:`, `build:`, `ci:`, `chore:`) | patch | `v0.3.2` | `v1.2.1` |
 
-While the major number is 0 a breaking change bumps the minor number, so no release is v1.0.0 by accident. v1.0.0 is cut by changing this rule (`.github/workflows/release.yml` and `tools/release`) when the owner declares the API stable.
+While the major number is 0 a breaking change bumps the minor number, so no release is v1.0.0 by accident. v1.0.0 is cut when the owner declares the API stable, by a commit whose message ends with the footer `Release-As: 1.0.0` (its last paragraph); the next release is then v1.0.0 whatever the other commits are. The footer is refused after v1.0.0 and with any other version.
 
 Steps:
 
-1. Run `task version` on `develop`. It prints the current version, the number of pending commits and the version a release would publish. If that is not the version you intend, fix the commit subjects before going on.
+1. Run `task version` on `develop`. It prints the current version, the number of pending commits and the version a release would publish. It fails when the `stable` lines of `api/async.txt` changed since the last tag and no commit is marked breaking. If that is not the version you intend, fix the commit subjects before going on.
 2. Run `task test` on the exact commit you are about to release.
 3. Open the pull request. Its description says what changes, what hosts such as Saba must check before they bump their pin, and the test result.
 
@@ -135,6 +136,6 @@ Steps:
    git push origin develop
    ```
 
-If the workflow fails, rerun **Release async** in GitHub Actions. A later merge also publishes every commit that a failed run left unpublished.
+If publication fails, rerun **Release async** in GitHub Actions: a tag that exists without its Release gets one. A later merge also releases every commit that an earlier failed run left unpublished. A push to `main` that is not a merge commit from `develop` fails the run and publishes nothing.
 
 Merging into `main` publishes a version that consumers pin through KRS. Do it only when a release was asked for.

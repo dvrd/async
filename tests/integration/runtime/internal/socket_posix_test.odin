@@ -7,7 +7,6 @@ import "core:sys/posix"
 import "core:testing"
 import "core:time"
 
-// posix_pair returns a connected nonblocking client and its blocking peer.
 posix_pair :: proc(t: ^testing.T) -> (client, peer: net.TCP_Socket, valid: bool) {
 	listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
 	testing.expect_value(t, listen_error, nil) or_return
@@ -45,7 +44,6 @@ probe_reports_empty_data_and_closed_without_consuming :: proc(t: ^testing.T) {
 	testing.expect_value(t, send_error, nil)
 	net.close(peer)
 
-	// Loopback delivery is asynchronous: wait for the byte without reading it.
 	descriptor := posix.pollfd {
 		fd     = posix.FD(client),
 		events = {.IN},
@@ -65,7 +63,6 @@ probe_reports_empty_data_and_closed_without_consuming :: proc(t: ^testing.T) {
 	testing.expect_value(t, receive_error, nil)
 	testing.expect_value(t, byte[0], 42)
 
-	// The peer's close travels separately from its byte: wait for it as well.
 	testing.expect_value(t, posix.poll(&descriptor, 1, 5000), 1)
 	state, error = socket_probe_once(client)
 	testing.expect_value(t, state, Stream_Probe.Closed)
@@ -89,7 +86,6 @@ send_reports_progress_then_pending_when_the_peer_stops_reading :: proc(t: ^testi
 	testing.expect_value(t, error, nil)
 	pending := false
 
-	// The peer never reads, so bounded kernel buffers must fill.
 	for _ in 0 ..< 4096 {
 		count, error = socket_send_once(client, chunk)
 
@@ -122,10 +118,11 @@ send_parts_sends_up_to_the_vector_limit_in_one_call :: proc(t: ^testing.T) {
 	count, error := socket_send_parts_once(client, parts[:])
 	testing.expect_value(t, count, 9)
 	testing.expect_value(t, error, nil)
-	letters := "abcdefghijklmnopqrst"
-	many: [20][]u8
+	letters: [WRITE_PARTS_MAX + 4]u8
+	many: [WRITE_PARTS_MAX + 4][]u8
 	for &part, i in many {
-		part = transmute([]u8)(letters[i:i + 1])
+		letters[i] = 'a' + u8(i % 26)
+		part = letters[i:i + 1]
 	}
 	count, error = socket_send_parts_once(client, many[:])
 	testing.expect_value(t, count, WRITE_PARTS_MAX)
@@ -145,7 +142,6 @@ send_parts_sends_up_to_the_vector_limit_in_one_call :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, string(got[:have]), "headbody!abcdefghijklmnop")
 
-	// The peer never reads, so bounded kernel buffers must fill.
 	chunk := make([]u8, 64 << 10)
 	defer delete(chunk)
 	big := [3][]u8{chunk[:9], chunk, chunk[:100]}
@@ -181,7 +177,6 @@ set_close_on_exec_sets_the_flag_once_and_reports_a_bad_descriptor :: proc(t: ^te
 	testing.expect_value(t, set_close_on_exec(socket), nil)
 	flags := posix.fcntl(posix.FD(socket), .GETFD)
 	testing.expect(t, flags >= 0 && flags & posix.FD_CLOEXEC != 0)
-	// Setting it again leaves it set.
 	testing.expect_value(t, set_close_on_exec(socket), nil)
 	testing.expect_value(t, posix.fcntl(posix.FD(socket), .GETFD), flags)
 
@@ -189,8 +184,6 @@ set_close_on_exec_sets_the_flag_once_and_reports_a_bad_descriptor :: proc(t: ^te
 	testing.expect_value(t, error, Platform_Error.EBADF)
 }
 
-// A task that runs one operation on its adopted socket after the peer reset
-// the connection, and keeps what it got.
 Reset_Node :: struct {
 	runtime:   ^Runtime,
 	task:      Task,
@@ -230,7 +223,6 @@ reset_resume :: proc(p: rawptr) -> Resume_Result {
 			return .Done
 		}
 		if n.operation == .Read {
-			// Nothing was sent: a byte here is not the reset.
 			n.error = .Invalid_Config
 			return .Done
 		}
@@ -239,8 +231,6 @@ reset_resume :: proc(p: rawptr) -> Resume_Result {
 	return .Done
 }
 
-// Waits, without consuming it, until the peer's reset reached client: writes
-// made before it lands are buffered and succeed.
 reset_arrived :: proc(client: net.TCP_Socket) -> bool {
 	descriptor := posix.pollfd {
 		fd     = posix.FD(client),
@@ -249,12 +239,6 @@ reset_arrived :: proc(client: net.TCP_Socket) -> bool {
 	return posix.poll(&descriptor, 1, 60_000) == 1
 }
 
-// RFC 9293 section 3.10.7.4: an RST in ESTABLISHED makes outstanding receives
-// and sends fail with "reset". The peer aborts with SO_LINGER {1, 0}: a read
-// reports a connection error, not the orderly end (.EOF) and not a timeout; a
-// write and write_parts fail within a few calls with the socket's errno
-// (EPIPE or ECONNRESET), never by SIGPIPE (MSG_NOSIGNAL, and SO_NOSIGPIPE on
-// Darwin), which would end this process.
 @(test)
 operations_on_a_reset_connection_fail_without_a_signal :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 10 * time.Second)

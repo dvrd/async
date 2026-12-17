@@ -1,5 +1,3 @@
-// Monotonic millisecond idle lifetime, independent of request and handshake budgets.
-
 package quic
 
 Idle_State :: struct {
@@ -7,6 +5,15 @@ Idle_State :: struct {
 	local_ms, peer_ms:  u64,
 	last_activity:      i64,
 	sent_after_receive: bool,
+	units_per_ms:       i64,
+}
+
+idle_rescaled :: proc(state: Idle_State, units_per_ms: i64) -> Idle_State {
+	result := state
+	from := max(state.units_per_ms, 1)
+	result.last_activity = state.last_activity * units_per_ms / from
+	result.units_per_ms = units_per_ms
+	return result
 }
 
 idle_configure :: proc(s: ^Idle_State, local_ms, peer_ms: u64, now: i64) -> bool {
@@ -55,9 +62,11 @@ idle_period :: proc(s: ^Idle_State, base_pto: i64) -> i64 {
 		return 0
 	}
 
+	unit := max(s.units_per_ms, 1)
 	floor := max(i64) if base_pto > max(i64) / 3 else 3 * max(base_pto, 0)
+	period := max(i64) if value > u64(max(i64) / unit) else i64(value) * unit
 
-	return max(i64(min(value, u64(max(i64)))), floor)
+	return max(period, floor)
 }
 
 idle_deadline :: proc(s: ^Idle_State, base_pto: i64) -> (i64, bool) {
@@ -70,7 +79,11 @@ idle_deadline :: proc(s: ^Idle_State, base_pto: i64) -> (i64, bool) {
 	return idle_saturating_add(s.last_activity, delay), true
 }
 
-idle_expired :: proc(s: ^Idle_State, base_pto, now: i64) -> bool { at, armed := idle_deadline(s, base_pto); return armed && now >= at }
+idle_expired :: proc(
+	s: ^Idle_State,
+	base_pto,
+	now: i64,
+) -> bool { at, armed := idle_deadline(s, base_pto); return armed && now >= at }
 
 idle_received :: proc(s: ^Idle_State, now: i64) {
 	if s == nil || !s.initialized || now < s.last_activity {
@@ -82,9 +95,11 @@ idle_received :: proc(s: ^Idle_State, now: i64) {
 }
 
 idle_sent :: proc(s: ^Idle_State, now: i64, ack_eliciting: bool) {
-	if s == nil || !s.initialized || !ack_eliciting || s.sent_after_receive || now < s.last_activity {
-		return
-	}
+	if s == nil { return }
+	if !s.initialized { return }
+	if !ack_eliciting { return }
+	if s.sent_after_receive { return }
+	if now < s.last_activity { return }
 
 	s.last_activity = now
 	s.sent_after_receive = true

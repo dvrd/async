@@ -12,8 +12,6 @@ import "core:strconv"
 import "core:strings"
 import "core:time"
 
-// One program plays either side of the interop suite: the server curl drives,
-// or the client of the nghttp2 peer. The suite builds it once per role.
 ROLE :: h2.Role.Client when #config(HTTP2_CLIENT, false) else h2.Role.Server
 Record :: struct {
 	handle:       h2.Stream_Handle,
@@ -34,8 +32,6 @@ Record :: struct {
 	body_at,
 	received,
 	target:       int,
-	// Body octets received and not read yet (they wait in the engine), and
-	// all that arrived.
 	unread,
 	arrived:      int,
 	chunk:        owned.Chunk,
@@ -48,6 +44,7 @@ Record :: struct {
 	done_ms:      i64,
 }
 State :: struct {
+	delivered, counted: int,
 	c:                                                                   h2.Connection,
 	socket:                                                              net.TCP_Socket,
 	allocator:                                                           mem.Allocator,
@@ -63,14 +60,12 @@ State :: struct {
 	started:                                                             time.Tick,
 	large:                                                               []u8,
 	held_release_ms:                                                     i64,
-	// Stream 3 was done while stream 1's window was still held.
 	cheap_done_in_hold:                                                  bool,
 	cheap_done_ms:                                                       i64,
 	diagnostic_ms:                                                       i64,
 }
 method :: proc(r: ^Record) -> string {return string(r.method[:r.method_n])}
 path :: proc(r: ^Record) -> string {return string(r.path[:r.path_n])}
-// The ?bytes= of a path, as the nghttp2 peer reads it, or fallback.
 query_bytes :: proc(p: string, fallback: int) -> int {
 	at := strings.index(p, "bytes=")
 	if at < 0 {
@@ -117,22 +112,15 @@ finish_record :: proc(s: ^State, r: ^Record) {
 		}
 	}
 }
-// stream_gone reports a send refused because the peer already ended the
-// stream: curl resets a stream at --max-filesize, so a send racing that reset
-// finds the stream closed. The Reset_Event follows and finds the record done.
-// Only the server meets it: the nghttp2 peer never resets a stream mid-body.
 stream_gone :: proc(error: h2.Error) -> bool {
 	return ROLE == .Server && (error == h2.HTTP2_Error.Closed || error == .Invalid_State || error == .Invalid_Input)
 }
-// abandon_record drops what a record still holds once its stream is gone.
 abandon_record :: proc(s: ^State, r: ^Record) {
 	r.reset_sent = true
 	owned.destroy(&r.chunk)
 	_ = h2.connection_read_drop(&s.c, r.handle)
 	finish_record(s, r)
 }
-// Reads what a client record's stream holds, unless it is held, checking
-// the body's pattern.
 read_record :: proc(s: ^State, r: ^Record) {
 	when ROLE == .Client {
 		for !r.held {
@@ -146,7 +134,6 @@ read_record :: proc(s: ^State, r: ^Record) {
 		}
 	}
 }
-// Finishes a client record whose stream ended, once all of it was read.
 end_record :: proc(s: ^State, r: ^Record) {
 	when ROLE == .Client {
 		if !r.ended || r.held || r.cancel || r.done {
@@ -158,162 +145,150 @@ end_record :: proc(s: ^State, r: ^Record) {
 	}
 }
 poll_events :: proc(s: ^State) -> bool {
-	progress := false
+	progress := s.delivered != s.counted
+	s.counted = s.delivered
+	return progress
+}
 
-	for {
-		event, ok := h2.connection_poll(&s.c)
+endpoint_sink :: proc(user: rawptr, event: ^h2.Event_Payload) {
+	s := cast(^State)user
+	s.delivered += 1
 
-		if !ok {
-			break
+	switch value in event {
+	case h2.Ready_Event:
+		s.ready = true
+	case h2.Peer_Settings_Event:
+		s.settings_updates += 1
+	case h2.Ping_Ack_Event:
+		s.ping_acks += 1
+	case h2.Headers_Event:
+		r := lookup(s, value.stream)
+
+		when ROLE == .Server {
+			if value.kind != .Trailers && r == nil {
+				assert(s.count < len(s.records))
+				r = &s.records[s.count]
+				s.count += 1
+				s.headers_started += 1
+				r.handle = value.stream
+				r.opened = true
+				set_request(r, value.summary.method, value.summary.path, 0, 0)
+				p := path(r)
+
+				if strings.starts_with(p, "/stream") {
+					r.target = query_bytes(p, 262144)
+				}
+
+				if strings.starts_with(p, "/cancel") {
+					r.target = 8 * 1024 * 1024
+					r.cancel = true
+				}
+
+				if strings.starts_with(p, "/headers") {
+					r.large = 50000
+				}
+
+				if method(r) == "HEAD" {
+					r.target = 0
+				}
+
+				fmt.printf(
+					"{{\"event\":\"request\",\"stream\":%d,\"method\":\"%s\",\"path\":\"%s\"}}\n",
+					value.wire_stream_id,
+					method(r),
+					path(r),
+				)
+			}
 		}
 
-		progress = true
-		taken := false
+		assert(r != nil)
 
-		switch value in event.payload {
-		case h2.Ready_Event:
-			s.ready = true
-		case h2.Peer_Settings_Event:
-			s.settings_updates += 1
-		case h2.Ping_Ack_Event:
-			s.ping_acks += 1
-		case h2.Headers_Event:
-			r := lookup(s, value.stream)
+		if value.kind == .Trailers {
+			r.trailer_seen = true
+		} else {
+			when ROLE == .Client {
+				assert(value.summary.status == 200)
+				r.headers_sent = true
+			}
+		}
 
-			when ROLE == .Server {
-				if value.kind != .Trailers && r == nil {
-					assert(s.count < len(s.records))
-					r = &s.records[s.count]
-					s.count += 1
-					s.headers_started += 1
-					r.handle = value.stream
-					r.opened = true
-					set_request(r, value.summary.method, value.summary.path, 0, 0)
-					p := path(r)
-
-					if strings.starts_with(p, "/stream") {
-						r.target = query_bytes(p, 262144)
-					}
-
-					if strings.starts_with(p, "/cancel") {
-						r.target = 8 * 1024 * 1024
-						r.cancel = true
-					}
-
-					if strings.starts_with(p, "/headers") {
-						r.large = 50000
-					}
-
-					if method(r) == "HEAD" {
-						r.target = 0
-					}
-
-					fmt.printf(
-						"{{\"event\":\"request\",\"stream\":%d,\"method\":\"%s\",\"path\":\"%s\"}}\n",
-						value.wire_stream_id,
-						method(r),
-						path(r),
-					)
-				}
+		for field in value.summary.fields {
+			if field.name == "x-peer-large" {
+				r.large = len(field.value)
 			}
 
-			assert(r != nil)
-
-			if value.kind == .Trailers {
-				r.trailer_seen = true
-			} else {
-				when ROLE == .Client {
-					assert(value.summary.status == 200)
-					r.headers_sent = true
-				}
+			if field.name == "x-native-trailer" && field.value == "done" {
+				r.request_trailer = true
 			}
 
-			for field in value.summary.fields {
-				if field.name == "x-peer-large" {
-					r.large = len(field.value)
+			when ROLE == .Client {
+				if field.name == "x-peer-trailer" && field.value == "done" {
+					r.trailer_seen = true
 				}
 
-				if field.name == "x-native-trailer" && field.value == "done" {
+				if field.name == "x-seen-trailer" && field.value == "done" {
 					r.request_trailer = true
 				}
-
-				when ROLE == .Client {
-					if field.name == "x-peer-trailer" && field.value == "done" {
-						r.trailer_seen = true
-					}
-
-					if field.name == "x-seen-trailer" && field.value == "done" {
-						r.request_trailer = true
-					}
-				}
 			}
-		case h2.Data_Event:
-			r := lookup(s, value.stream)
-			assert(r != nil)
+		}
+	case h2.Data_Event:
+		r := lookup(s, value.stream)
+		assert(r != nil)
 
-			when ROLE == .Client {
-				r.arrived += int(value.octets)
+		when ROLE == .Client {
+			r.arrived += int(value.octets)
 
-				// Stream 1's first DATA starts a hold: nothing of the stream is
-				// read, so its credit stays with this side, for 200 ms.
-				if r.handle.stream_id == 1 && !r.hold_once {
-					r.hold_once = true
-					r.held = true
-					r.hold_started = time.tick_now()
-					r.held_amount = value.octets
-					fmt.printf(
-						"{{\"event\":\"window_hold\",\"stream\":1,\"bytes\":%d,\"ms\":%d}}\n",
-						r.held_amount,
-						elapsed(s),
-					)
-				}
-				read_record(s, r)
-
-				if r.cancel && !r.reset_sent {
-					error := h2.connection_reset(&s.c, r.handle, .Cancel)
-					assert(error == nil)
-					r.reset_sent = true
-				}
-			} else {
-				r.unread += int(value.octets)
-				r.received += int(value.octets)
+			if r.handle.stream_id == 1 && !r.hold_once {
+				r.hold_once = true
+				r.held = true
+				r.hold_started = time.tick_now()
+				r.held_amount = value.octets
+				fmt.printf(
+					"{{\"event\":\"window_hold\",\"stream\":1,\"bytes\":%d,\"ms\":%d}}\n",
+					r.held_amount,
+					elapsed(s),
+				)
 			}
-		case h2.Stream_End_Event:
-			r := lookup(s, value.stream)
-			assert(r != nil)
+			read_record(s, r)
 
-			when ROLE == .Client {
-				r.ended = true
-				end_record(s, r)
-			} else {
-				r.request_done = true
-			}
-		case h2.Reset_Event:
-			s.resets += 1
-			r := lookup(s, value.stream)
-
-			if r != nil {
+			if r.cancel && !r.reset_sent {
+				error := h2.connection_reset(&s.c, r.handle, .Cancel)
+				assert(error == nil)
 				r.reset_sent = true
-				owned.destroy(&r.chunk)
-				r.unread = 0
-				finish_record(s, r)
 			}
-		case h2.Goaway_Event:
-			s.goaways += 1
-		case h2.Not_Processed_Event:
-			assert(false, "independent peer did not process request")
-		case h2.Promise_Event:
-			assert(false, "push not requested by this transport fixture")
-		case h2.Terminal_Event:
-			fmt.eprintf("terminal %v\n", value.error); assert(false)
+		} else {
+			r.unread += int(value.octets)
+			r.received += int(value.octets)
 		}
+	case h2.Stream_End_Event:
+		r := lookup(s, value.stream)
+		assert(r != nil)
 
-		if !taken {
-			assert(h2.connection_event_release(&s.c, event.token) == nil)
+		when ROLE == .Client {
+			r.ended = true
+			end_record(s, r)
+		} else {
+			r.request_done = true
 		}
+	case h2.Reset_Event:
+		s.resets += 1
+		r := lookup(s, value.stream)
+
+		if r != nil {
+			r.reset_sent = true
+			owned.destroy(&r.chunk)
+			r.unread = 0
+			finish_record(s, r)
+		}
+	case h2.Goaway_Event:
+		s.goaways += 1
+	case h2.Not_Processed_Event:
+		assert(false, "independent peer did not process request")
+	case h2.Promise_Event:
+		assert(false, "push not requested by this transport fixture")
+	case h2.Terminal_Event:
+		fmt.eprintf("terminal %v\n", value.error); assert(false)
 	}
-
-	return progress
 }
 client_open :: proc(s: ^State, r: ^Record) -> bool {
 	number: [32]u8
@@ -411,10 +386,6 @@ app_step :: proc(s: ^State) -> bool {
 				}; continue
 			}
 
-			// The hold lasts until the sibling stream 3 is done, or 30 s (a
-			// hang guard): a held window that stalled the siblings ends at
-			// the guard with stream 3 not done. It was 200 ms, and on a
-			// loaded host stream 3 took 435 ms beside an unstalled hold.
 			if r.held && (s.cheap_done_ms > 0 || time.tick_since(r.hold_started) >= 30 * time.Second) {
 				r.held = false
 				s.cheap_done_in_hold = s.cheap_done_ms > 0
@@ -454,8 +425,6 @@ app_step :: proc(s: ^State) -> bool {
 				}; continue
 			}
 
-			// A chunk kept after .Limit_Exceeded is the echo's only when this
-			// record echoes (target 0); a download keeps its own and sends below.
 			if r.unread > 0 || r.target == 0 && len(r.chunk.storage) > 0 {
 				if strings.contains(path(&r), "delay=200") && elapsed(s) < 250 {
 					continue
@@ -486,7 +455,6 @@ app_step :: proc(s: ^State) -> bool {
 					r.body_at += n
 				}
 
-				// A body the server does not echo is read and dropped.
 				for r.target != 0 && r.unread > 0 {
 					n, read := h2.connection_read(&s.c, r.handle, s.scratch[:]); assert(read == nil && n > 0)
 					r.unread -= n
@@ -548,8 +516,6 @@ write_output :: proc(s: ^State) -> bool {
 
 		n, error := net.send_tcp(s.socket, view.bytes[:min(len(view.bytes), widths[s.writes % 3])])
 
-		// A partial write reports its octets with .Would_Block: advance by
-		// them, or the engine hands them out again and the wire repeats them.
 		if error == .Would_Block {
 			assert(h2.connection_output_advance(&s.c, view.token, max(n, 0)) == nil)
 			break
@@ -577,7 +543,6 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 	limits := h2.DEFAULT_LIMITS
 	limits.streams = 32
 	limits.reserved_streams = 0
-	limits.events = 16
 	limits.control_frames = 8
 	limits.pending_settings = 4
 	limits.pending_pings = 4
@@ -592,13 +557,12 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 		h2.connection_init(&s.c, {role = ROLE, scope = scope, limits = limits, initial_stream_capacity = 32}, {header_sections = 8, control_frame_bytes = 16384, enable_push = false}, allocator) ==
 		nil,
 	)
+	assert(h2.connection_sink(&s.c, endpoint_sink, s) == nil)
 	assert(net.set_blocking(socket, false) == .None)
 
 	when ROLE == .Client {
 		s.count = 6
 		s.expected = 6
-		// Large enough both ways for the receivers' batched WINDOW_UPDATEs
-		// (half a 1 MiB window) to go out several times.
 		set_request(&s.records[0], "GET", "/stream?bytes=8388608", 0, 8388608)
 		set_request(&s.records[1], "GET", "/echo", 0, 0)
 		set_request(&s.records[2], "CUSTOM", "/echo?delay=200", 1048576, 1048576)
@@ -714,9 +678,8 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 
 		if elapsed(s) - s.diagnostic_ms >= 1000 {
 			s.diagnostic_ms = elapsed(s)
-			stats, _ := h2.connection_stats(&s.c)
 			fmt.eprintf(
-				"diag role=%v ms=%d count=%d done=%d input=%d/%d pendingSettings=%d eventBorrow=%v r0_pending=%v r0_headers=%v r0_rx=%d r0_tx=%d flush=%v/%v life=%v/%v\n",
+				"diag role=%v ms=%d count=%d done=%d input=%d/%d pendingSettings=%d r0_pending=%v r0_headers=%v r0_rx=%d r0_tx=%d flush=%v/%v life=%v/%v\n",
 				ROLE,
 				s.diagnostic_ms,
 				s.count,
@@ -724,7 +687,6 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 				s.input_at,
 				s.input_n,
 				control.settings_pending,
-				stats.event_borrowed,
 				s.records[0].unread > 0,
 				s.records[0].headers_sent,
 				s.records[0].received,

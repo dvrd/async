@@ -2,6 +2,7 @@ package websocket
 
 import "core:encoding/base64"
 import "core:fmt"
+import "core:log"
 import "core:strings"
 import "core:testing"
 import "shared:async/http"
@@ -152,8 +153,6 @@ hex_digit_is_ascii_only :: proc(t: ^testing.T) {
 	testing.expect(t, !is_hex_digit(u8('g')) && !is_hex_digit(u8('G')) && !is_hex_digit(rune('é')))
 }
 
-// The request of RFC 6455 section 1.3, with a subprotocol offer.
-@(private)
 upgrade_sample_headers :: proc() -> [7]http.Header {
 	return {
 		{"Host", "server.example.com"},
@@ -183,7 +182,6 @@ upgrade_request_validate_accepts_a_valid_request :: proc(t: ^testing.T) {
 	accept := upgrade_accept_encoded(request.key)
 	testing.expect_value(t, string(accept[:]), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
 
-	// Extensions are ignored, and the request needs no Origin.
 	plain := [?]http.Header {
 		{"host", "127.0.0.1:8080"},
 		{"upgrade", "WebSocket"},
@@ -245,8 +243,6 @@ upgrade_request_validate_names_what_is_wrong :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, Upgrade_Error.Invalid_Key)
 }
 
-// Versions 8 and 7, the hybi drafts, are accepted as 13 is; any other version
-// is refused with 426 and the fields that name the versions accepted.
 @(test)
 upgrade_request_validate_answers_426_for_version_12 :: proc(t: ^testing.T) {
 	headers := upgrade_sample_headers()
@@ -280,10 +276,6 @@ upgrade_request_validate_answers_426_for_version_12 :: proc(t: ^testing.T) {
 	testing.expect_value(t, upgrade_refusal_headers(.Unsupported_Version, out[:1]), 1)
 }
 
-// The hybi drafts 07 to 10 (versions 7 and 8) carry the client's origin in
-// Sec-WebSocket-Origin: on a draft request it is the Origin the policy sees,
-// both fields at once are a duplicate, and an invalid one is refused; a
-// version 13 request's Sec-WebSocket-Origin is ignored, valid or not.
 @(test)
 upgrade_request_validate_reads_the_drafts_origin :: proc(t: ^testing.T) {
 	headers := upgrade_sample_headers()
@@ -307,7 +299,6 @@ upgrade_request_validate_reads_the_drafts_origin :: proc(t: ^testing.T) {
 	_, error = upgrade_request_validate("GET", "HTTP/1.1", headers[:], offered[:])
 	testing.expect_value(t, error, Upgrade_Error.Invalid_Origin)
 
-	// Both names on one draft request, in either order, and the draft name twice.
 	both := [?]http.Header {
 		{"Host", "server.example.com"},
 		{"Upgrade", "websocket"},
@@ -325,14 +316,12 @@ upgrade_request_validate_reads_the_drafts_origin :: proc(t: ^testing.T) {
 	both[4] = {"Sec-WebSocket-Origin", "http://draft.example"}
 	_, error = upgrade_request_validate("GET", "HTTP/1.1", both[:], offered[:])
 	testing.expect_value(t, error, Upgrade_Error.Duplicate_Origin)
-	// Version 13 with both: the Origin counts, the other is ignored.
 	both[6].value = "13"
 	both[5] = {"Origin", "http://rfc.example"}
 	request, error = upgrade_request_validate("GET", "HTTP/1.1", both[:], offered[:])
 	testing.expect_value(t, error, Upgrade_Error.None)
 	testing.expect_value(t, request.origin, "http://rfc.example")
 
-	// An extended CONNECT of a draft client.
 	connect := [?]http.Header{{"sec-websocket-version", "8"}, {"sec-websocket-origin", "https://draft.example"}}
 	request, error = extended_connect_validate("CONNECT", "websocket", "example.com", "/", connect[:], offered[:])
 	testing.expect_value(t, error, Upgrade_Error.None)
@@ -355,16 +344,12 @@ extended_connect_validate_checks_the_pseudo_headers :: proc(t: ^testing.T) {
 	testing.expect_value(t, request.origin, "https://example.com")
 	testing.expect_value(t, len(request.subprotocols), 1)
 
-	// :protocol carries an upgrade token, which compares without case (RFC
-	// 9110 section 7.8, RFC 8441 section 4).
 	_, error = extended_connect_validate("CONNECT", "WEBSOCKET", "example.com", "/chat", headers[:], offered[:])
 	testing.expect_value(t, error, Upgrade_Error.None)
 	_, error = extended_connect_validate("CONNECT", "WebSocket", "example.com", "/chat", headers[:], offered[:])
 	testing.expect_value(t, error, Upgrade_Error.None)
 	_, error = extended_connect_validate("CONNECT", "webtransport", "example.com", "/chat", headers[:], offered[:])
 	testing.expect_value(t, error, Upgrade_Error.Invalid_Protocol)
-	// A protocol this server does not implement is 501, not a bad request
-	// (RFC 9110 section 15.6.2), as Cowboy answers it.
 	testing.expect_value(t, upgrade_error_status(error), 501)
 	testing.expect_value(t, upgrade_refusal_headers(error, out_none[:]), 0)
 	_, error = extended_connect_validate("CONNECT", "", "example.com", "/chat", headers[:], offered[:])
@@ -376,9 +361,6 @@ extended_connect_validate_checks_the_pseudo_headers :: proc(t: ^testing.T) {
 	_, error = extended_connect_validate("CONNECT", "websocket", "example.com", "chat", headers[:], offered[:])
 	testing.expect_value(t, error, Upgrade_Error.Invalid_Target)
 
-	// RFC 8441 section 5 forbids Upgrade and Connection; Sec-WebSocket-Key
-	// is not processed, so a client that sends it anyway is not refused (it
-	// used to be).
 	keyed := [?]http.Header{{"sec-websocket-version", "13"}, {"sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="}}
 	request, error = extended_connect_validate("CONNECT", "websocket", "example.com", "/", keyed[:], offered[:])
 	testing.expect_value(t, error, Upgrade_Error.None)
@@ -398,10 +380,6 @@ extended_connect_validate_checks_the_pseudo_headers :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, Upgrade_Error.Missing_Version)
 }
 
-// An offer is bounded by MAX_SUBPROTOCOLS on every client path, raw HTTP/1.1
-// (upgrade_request_encode) and the response checks included, as
-// upgrade_request_headers already bounded it; the count used to be measured
-// against MAX_UPGRADE_HEADER_SIZE, a byte bound.
 @(test)
 upgrade_protocols_validate_bounds_the_offer :: proc(t: ^testing.T) {
 	names: [MAX_SUBPROTOCOLS + 1]string
@@ -444,8 +422,6 @@ subprotocols_parse_takes_a_token_list :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, Upgrade_Error.Too_Many_Subprotocols)
 }
 
-// The client's request fields and the server's response fields agree with the
-// validators on both sides.
 @(test)
 upgrade_header_builders_round_trip :: proc(t: ^testing.T) {
 	key := [16]u8{'t', 'h', 'e', ' ', 's', 'a', 'm', 'p', 'l', 'e', ' ', 'n', 'o', 'n', 'c', 'e'}
@@ -484,7 +460,6 @@ upgrade_header_builders_round_trip :: proc(t: ^testing.T) {
 	_, checked = upgrade_response_headers_validate(101, wrong[:1 + n], {}, {"chat"}, false)
 	testing.expect_value(t, checked, Upgrade_Error.Invalid_Accept)
 
-	// Extended CONNECT: lowercase fields without key or Upgrade, a 2xx answer.
 	count, error = upgrade_request_headers(key, "", {"chat"}, true, storage[:], fields[:])
 	testing.expect_value(t, error, Upgrade_Error.None)
 	testing.expect_value(t, count, 2)
@@ -507,10 +482,6 @@ upgrade_header_builders_round_trip :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, Upgrade_Error.Invalid_Origin)
 }
 
-// Over HTTP/2 and HTTP/3 (extended CONNECT) any 2xx accepts the websocket
-// (RFC 9110 section 9.3.6: a 2xx switches to tunnel mode; RFC 8441 section 5
-// shows 200); a 101 belongs to HTTP/1.1 and any other status refuses it.
-// Over HTTP/1.1 only 101 accepts.
 @(test)
 upgrade_response_headers_validate_takes_any_2xx_for_extended_connect :: proc(t: ^testing.T) {
 	key: [16]u8
@@ -525,5 +496,202 @@ upgrade_response_headers_validate_takes_any_2xx_for_extended_connect :: proc(t: 
 	for status in ([]int{200, 201}) {
 		_, error := upgrade_response_headers_validate(status, nil, key, nil, false)
 		testing.expectf(t, error == .Invalid_Status, "HTTP/1.1 %d: %v", status, error)
+	}
+}
+
+fuzz_mutate_bytes :: proc(state: ^u64, input: []u8) -> (out: []u8, mutated: bool) {
+	out = input
+	if len(input) == 0 do return
+	switch fuzz_next(state) % 5 {
+	case 0:
+		return input, false
+	case 1:
+		input[fuzz_next(state) % u64(len(input))] ~= u8(1) << (fuzz_next(state) % 8)
+	case 2:
+		input[fuzz_next(state) % u64(len(input))] = u8(fuzz_next(state))
+	case 3:
+		out = input[:fuzz_next(state) % u64(len(input) + 1)]
+	case:
+		for i in 0 ..< len(input) {
+			input[i] = u8(fuzz_next(state))
+		}
+		out = input[:fuzz_next(state) % u64(len(input) + 1)]
+	}
+	return out, true
+}
+
+fuzz_mutate_text :: proc(state: ^u64, value: string, storage: []u8) -> string {
+	length := min(len(value), len(storage))
+	copy(storage[:length], value[:length])
+
+	for _ in 0 ..< int(fuzz_next(state) % 4) {
+		punctuation := [16]u8{'"', '=', ';', ',', ':', '[', ']', '\\', '\t', ' ', '.', '*', 'q', '0', '1', 0}
+		switch fuzz_next(state) % 5 {
+		case 0:
+			if length > 0 {
+				storage[fuzz_next(state) % u64(length)] ~= u8(1) << (fuzz_next(state) % 8)
+			}
+		case 1:
+			if length < len(storage) {
+				at := int(fuzz_next(state) % u64(length + 1))
+				copy(storage[at + 1:length + 1], storage[at:length])
+				storage[at] = punctuation[fuzz_next(state) % 16]
+				length += 1
+			}
+		case 2:
+			if length > 0 {
+				length -= 1 + int(fuzz_next(state) % u64(min(length, 6)))
+			}
+		case 3:
+			if length > 0 {
+				storage[fuzz_next(state) % u64(length)] = punctuation[fuzz_next(state) % 16]
+			}
+		case:
+			if length > 0 {
+				storage[fuzz_next(state) % u64(length)] = u8(fuzz_next(state))
+			}
+		}
+	}
+
+	return string(storage[:length])
+}
+
+fuzz_text_inside :: proc(inner, outer: string) -> bool {
+	if len(inner) == 0 do return true
+	start := uintptr(raw_data(inner))
+	base := uintptr(raw_data(outer))
+	return start >= base && start + uintptr(len(inner)) <= base + uintptr(len(outer))
+}
+
+@(test)
+upgrade_response_validate_survives_mutated_and_random_responses :: proc(t: ^testing.T) {
+	state := u64(0xbf58476d1ce4e5b9)
+	key := [16]u8{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	accept := upgrade_accept(key)
+	offered := []string{"chat", "superchat"}
+	accepted := 0
+
+	for _ in 0 ..< FUZZ_ROUNDS {
+		storage: [512]u8
+		protocol := fuzz_next(&state) % 3
+		connection := "Upgrade" if fuzz_next(&state) % 2 == 0 else "keep-alive, Upgrade"
+		head := fmt.bprintf(
+			storage[:],
+			"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: %s\r\nSec-WebSocket-Accept: %s\r\n",
+			connection,
+			string(accept[:]),
+		)
+		length := len(head)
+		if protocol == 1 do length += len(fmt.bprintf(storage[length:], "Sec-WebSocket-Protocol: chat\r\n"))
+		if protocol == 2 do length += len(fmt.bprintf(storage[length:], "Sec-WebSocket-Protocol: superchat\r\n"))
+		length += copy(storage[length:], "\r\n")
+		head_size := length
+		if fuzz_next(&state) % 2 == 0 {
+			storage[length], storage[length + 1] = 0x81, 0x00
+			length += 2
+		}
+
+		input, mutated := fuzz_mutate_bytes(&state, storage[:length])
+		response, consumed, err := upgrade_response_validate(input, key, offered)
+		if !mutated {
+			testing.expect_value(t, err, Upgrade_Error.None)
+			testing.expect_value(t, consumed, head_size)
+		}
+
+		if err != .None {
+			testing.expect_value(t, consumed, 0)
+			continue
+		}
+
+		accepted += 1
+		testing.expect(t, consumed > 0 && consumed <= len(input))
+		testing.expect(t, string(input[consumed - 4:consumed]) == "\r\n\r\n")
+		testing.expect(t, fuzz_text_inside(response.subprotocol, string(input)))
+	}
+
+	log.infof("upgrade_response_validate: %d of %d rounds accepted", accepted, FUZZ_ROUNDS)
+}
+
+@(test)
+upgrade_request_validate_survives_mutated_and_random_requests :: proc(t: ^testing.T) {
+	state := u64(0x94d049bb133111eb)
+	accepted := 0
+	versions := [3]string{"13", "8", "7"}
+
+	for round in 0 ..< FUZZ_ROUNDS {
+		seed := upgrade_sample_headers()
+		seed[6].value = versions[round % 3]
+		if round % 3 != 0 do seed[4].name = "Sec-WebSocket-Origin"
+		headers := seed
+		text: [len(seed) * 2 + 2][96]u8
+		mutate_all := fuzz_next(&state) % 4 != 0
+		for header, i in seed {
+			if mutate_all && fuzz_next(&state) % 3 == 0 {
+				headers[i].name = fuzz_mutate_text(&state, header.name, text[2 * i][:])
+				headers[i].value = fuzz_mutate_text(&state, header.value, text[2 * i + 1][:])
+			}
+		}
+
+		count := len(headers)
+		if mutate_all && fuzz_next(&state) % 8 == 0 do count = int(fuzz_next(&state) % u64(len(headers) + 1))
+		method, version := "GET", "HTTP/1.1"
+		if mutate_all && fuzz_next(&state) % 16 == 0 {
+			method = fuzz_mutate_text(&state, method, text[len(seed) * 2][:])
+			version = fuzz_mutate_text(&state, version, text[len(seed) * 2 + 1][:])
+		}
+
+		unchanged := count == len(headers) && method == "GET" && version == "HTTP/1.1"
+		for header, i in seed {
+			unchanged &&= header == headers[i]
+		}
+
+		offered: [4]string
+		request, err := upgrade_request_validate(method, version, headers[:count], offered[:])
+		if unchanged do testing.expect_value(t, err, Upgrade_Error.None)
+		if err == .None {
+			accepted += 1
+			testing.expect(t, request.version == 13 || request.version == 8 || request.version == 7)
+			testing.expect(t, len(request.subprotocols) <= len(offered))
+			testing.expect(t, headers_contain(request.key, headers[:count]))
+			testing.expect(t, headers_contain(request.origin, headers[:count]))
+			for protocol in request.subprotocols {
+				testing.expect(t, headers_contain(protocol, headers[:count]))
+			}
+		}
+	}
+
+	testing.expectf(t, accepted > FUZZ_ROUNDS / 20, "too few mutated requests stayed valid: %d", accepted)
+	log.infof("upgrade_request_validate: %d of %d rounds accepted", accepted, FUZZ_ROUNDS)
+}
+
+headers_contain :: proc(value: string, headers: []http.Header) -> bool {
+	for header in headers {
+		if fuzz_text_inside(value, header.value) do return true
+	}
+
+	return false
+}
+
+@(test)
+upgrade_request_validate_reports_malformed_header_for_a_bad_token_list :: proc(t: ^testing.T) {
+	for field in ([]http.Header{{"Upgrade", "web socket"}, {"Connection", "Up grade"}}) {
+		_, error := upgrade_request_validate("GET", "HTTP/1.1", {field}, nil)
+		testing.expect_value(t, error, Upgrade_Error.Malformed_Header)
+	}
+}
+
+@(test)
+upgrade_response_validate_reports_malformed_header_for_a_bad_field_line :: proc(t: ^testing.T) {
+	key := [16]u8{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	STATUS :: "HTTP/1.1 101 Switching Protocols\r\n"
+	responses := [?]string {
+		STATUS + "no colon here\r\n\r\n",
+		STATUS + "Upgrade: web socket\r\n\r\n",
+		STATUS + "Connection: Up grade\r\n\r\n",
+	}
+	for response in responses {
+		_, consumed, error := upgrade_response_validate(transmute([]u8)response, key)
+		testing.expect_value(t, error, Upgrade_Error.Malformed_Header)
+		testing.expect_value(t, consumed, 0)
 	}
 }

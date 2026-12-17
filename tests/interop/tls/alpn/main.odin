@@ -146,7 +146,6 @@ async_case :: proc(c: Case) -> int {
 			assert(tls.async_connection_state(conn).negotiated_protocol == c.selected)
 			c.owned_offer[0] = 'h'
 		}
-		// The shared server-flight buffer has already been freed by this point.
 		written: IO_Completion
 		write_op := net.Async_Operation {
 			callback  = io_done,
@@ -272,13 +271,10 @@ main :: proc() {
 			)
 		}
 	}
-	// The unified Client offers ALPN from its protocols: http/1.1 alone, then
-	// h2 and http/1.1. A server that picks http/1.1, and one that negotiates
-	// nothing, are both spoken to as HTTP/1.1.
 	r: async.Runtime
 	assert(async.init(&r, {workers = 1, task_capacity = 8, io_capacity = 32}) == nil)
 	assert(async.start(&r) == nil)
-	offers := [?]bit_set[async.Protocol]{{.HTTP1}, {.HTTP1, .H2}}
+	offers := [?]bit_set[async.Protocol]{{.HTTP1}, {.HTTP1, .HTTP2}}
 	for endpoint in ([?]string{http1, none}) {
 		for protocols in offers {
 			client_case(&r, endpoint, pool, protocols)
@@ -291,7 +287,6 @@ main :: proc() {
 	fmt.println("14 sync/async native TLS +4 Client ALPN cases passed; h2 token is negotiation only")
 }
 
-// One GET through the unified Client on its own task.
 Client_Run :: struct {
 	r:        ^async.Runtime,
 	task:     async.Task,
@@ -323,7 +318,7 @@ client_run_step :: proc(run: ^Client_Run) {
 	if !run.begun {
 		run.begun = true
 		deadline := async.deadline_after(run.r, 4 * time.Second)
-		if error := async.client_exchange_begin(&run.client, &run.x, &run.request, -1, deadline); error != nil {
+		if error := async.client_exchange_begin(&run.client, &run.x, &run.request, -1, {deadline = deadline}); error != nil {
 			client_run_end(run, error)
 			return
 		}

@@ -8,7 +8,6 @@ import "core:os"
 import "core:strconv"
 import "core:time"
 
-// How long the peer waits for the stateless reset.
 RESET_PEER_ANSWER_WAIT :: 20 * time.Second
 
 main :: proc() {
@@ -41,8 +40,6 @@ main :: proc() {
 	socket, made := net.make_unbound_udp_socket(.IP4)
 	assert(made == nil)
 	defer net.close(socket)
-	// A hang guard, not a latency bound: the listener answers on a thread of
-	// the test process, which a loaded host may hold back for seconds.
 	first_timeout := net.set_option(socket, .Receive_Timeout, RESET_PEER_ANSWER_WAIT)
 	assert(first_timeout == nil)
 	trigger: [100]u8

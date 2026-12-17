@@ -75,7 +75,7 @@ storage_matches_the_configured_workers_and_capacity :: proc(t: ^testing.T) {
 		_allocator = context.allocator,
 	}
 
-	testing.expect_value(t, offload_allocate_storage(&p, {workers = 2, capacity = 3}), Offload_Error.None)
+	testing.expect_value(t, offload_allocate_storage(&p, {workers = 2, capacity = 3}), nil)
 	testing.expect_value(t, len(p._threads), 2)
 	testing.expect_value(t, len(p._slots), 3)
 	testing.expect_value(t, len(p._ready), 3)
@@ -92,24 +92,17 @@ Binding_Counters :: struct {
 	ran, dropped: int,
 }
 
-// A job whose charged allocator (budget.Binding) cannot be created is
-// refused at submission with the cause, Allocation_Failed here, and never
-// enters the queue: its lease is given back, the work stays the caller's
-// and drop never runs. Before, the pool queued it, skipped its function and
-// reported Failed as if the function had run. With an allocator the binding
-// is created at submission and waits in the slot for the worker.
 @(test)
 submit_refuses_a_job_whose_binding_cannot_be_created :: proc(t: ^testing.T) {
 	scope, se := budget.create_root({bytes = 1 << 20, jobs = 2})
 	assert(se == .None)
 	defer budget.release_scope(&scope)
-	// A pool as offload_init_scoped leaves it, without its threads.
 	p := Offload_Pool {
 		_allocator = context.allocator,
 		_epoch     = 1,
 	}
 	p._self = &p
-	assert(offload_allocate_storage(&p, {workers = 1, capacity = 2}) == .None)
+	assert(offload_allocate_storage(&p, {workers = 1, capacity = 2}) == nil)
 	defer offload_free_storage(&p)
 	for i in 0 ..< len(p._slots) {
 		p._free[i] = len(p._slots) - 1 - i
@@ -128,7 +121,7 @@ submit_refuses_a_job_whose_binding_cannot_be_created :: proc(t: ^testing.T) {
 	p._allocator = mem.nil_allocator()
 	handle, error := offload_submit_scoped(&p, &work, nil, {}, scope)
 	p._allocator = context.allocator
-	testing.expect_value(t, error, Offload_Error.Allocation_Failed)
+	testing.expect_value(t, error, Error(mem.Allocator_Error.Out_Of_Memory))
 	testing.expect_value(t, handle, Offload_Handle{})
 	testing.expect(t, work.run != nil && work.data == &counters, "the work stays the caller's")
 	testing.expect(t, counters.ran == 0 && counters.dropped == 0)
@@ -139,15 +132,14 @@ submit_refuses_a_job_whose_binding_cannot_be_created :: proc(t: ^testing.T) {
 	testing.expect(t, usage.used.jobs == 0 && usage.used.queued == 0, "the lease was given back")
 
 	handle, error = offload_submit_scoped(&p, &work, nil, {}, scope)
-	testing.expect_value(t, error, Offload_Error.None)
+	testing.expect_value(t, error, nil)
 	testing.expect(t, work.run == nil, "the work is the pool's")
 	slot := &p._slots[handle._index]
 	testing.expect(t, budget.allocator(slot.binding).procedure != nil, "the binding waits in the slot")
 	usage, _ = budget.snapshot(scope)
 	testing.expect_value(t, usage.used.jobs, u64(1))
 
-	// Give the handle back and take the job as a worker would.
-	testing.expect_value(t, offload_release(&handle), Offload_Error.None)
+	testing.expect_value(t, offload_release(&handle), nil)
 	sync.lock(&p._mu)
 	index := p._ready[p._head]
 	p._head = (p._head + 1) % len(p._ready)
@@ -164,4 +156,18 @@ submit_refuses_a_job_whose_binding_cannot_be_created :: proc(t: ^testing.T) {
 	usage, _ = budget.snapshot(scope)
 	testing.expect_value(t, usage.used, budget.Usage{})
 	testing.expect_value(t, p._free_count, 2)
+}
+
+@(test)
+offload_calls_on_a_stale_handle_are_not_initialized :: proc(t: ^testing.T) {
+	zero: Offload_Handle
+	_, polled := offload_poll({})
+	testing.expect_value(t, polled, Error(.Not_Initialized))
+	testing.expect_value(t, offload_cancel({}), Error(.Not_Initialized))
+	testing.expect_value(t, offload_release(&zero), Error(.Not_Initialized))
+}
+
+@(test)
+offload_init_of_a_nil_pool_is_invalid_config :: proc(t: ^testing.T) {
+	testing.expect_value(t, offload_init(nil, {workers = 1, capacity = 1}), Error(General_Error.Invalid_Config))
 }

@@ -65,15 +65,8 @@ require :: proc(condition: bool, message: string) {
 		quit(1)
 	}
 }
-// The harness's clock for deadlines and durations: time the machine was
-// awake. A suite's timeout bounds the time its tests ran, and nothing runs
-// while the machine sleeps; on macOS time.tick_now (CLOCK_MONOTONIC_RAW) keeps
-// counting through a sleep, so a suite that was running when the lid closed
-// was killed as a timeout the moment the machine woke, with its slowest tests
-// "left undone". CLOCK_UPTIME_RAW stops during a sleep. Linux's
-// CLOCK_MONOTONIC_RAW, which time.tick_now reads there, already does.
 when ODIN_OS == .Darwin {
-	AWAKE_CLOCK :: posix.Clock(8) // CLOCK_UPTIME_RAW
+	AWAKE_CLOCK :: posix.Clock(8)
 }
 
 now_ns :: proc() -> i64 {
@@ -85,8 +78,6 @@ now_ns :: proc() -> i64 {
 		return time.tick_now()._nsec
 	}
 }
-// Published report objects share a map value with their parent. Reserve their
-// bounded field set before publishing so later updates cannot invalidate it.
 OBJECT_FIELDS_MAX :: 64
 object :: proc() -> j.Object {
 	return make(j.Object, 2 * OBJECT_FIELDS_MAX)
@@ -210,7 +201,6 @@ json_bytes :: proc(value: j.Value) -> []u8 {
 
 	return bytes
 }
-// emit writes one control line, to stdout unless a destination is given.
 emit :: proc(prefix: string, value: j.Value, to: ^os.File = nil) {
 	bytes := json_bytes(value)
 	defer delete(bytes)
@@ -280,7 +270,7 @@ main :: proc() {
 
 	if flag("--help") || flag("-h") || os.args[1] == "help" {
 		fmt.println(
-			"Native async tools: test, api-update, style, style-check, connect-compatibility, generator, vendor-project, connect-lifecycle, profile-run, profile-report, deadline-growth-load, interop-tls-flight, interop-tls-tcp, interop-tls-offer, interop-tls-signing, interop-tls-hello, interop-tls-mtls, interop-tls-resumption, interop-tls-alpn, interop-tls-verify, interop-quic-ecn, interop-quic-cross-path, interop-quic-zero-rtt, interop-h2spec, interop-h2specd, interop-autobahn, interop-autobahn-client, tls-gate, outbound-gate, request-budget-gate, load107, validate.",
+			"Native async tools: test, api-update, style, style-check, connect-compatibility, generator, vendor-project, connect-lifecycle, profile-run, profile-report, deadline-growth-load, h3-server-cost, interop-tls-flight, interop-tls-tcp, interop-tls-offer, interop-tls-signing, interop-tls-hello, interop-tls-mtls, interop-tls-resumption, interop-tls-alpn, interop-tls-verify, interop-quic-ecn, interop-quic-cross-path, interop-quic-zero-rtt, interop-h2spec, interop-h2specd, interop-autobahn, interop-autobahn-client, tls-gate, outbound-gate, request-budget-gate, load107, validate.",
 		)
 		fmt.println(
 			"Test: [--package async|consumer|PACKAGE] [--unit] [--integration] [--e2e] [--shared DIR] [--root DIR] [-- Odin flags]. Connect compatibility: --old-core-root PATH.",
@@ -289,12 +279,11 @@ main :: proc() {
 			"Common: --odin PATH --report PATH [--sanitize address|thread]. TLS: --reference-server PATH --reference-client PATH [--counts 1,16,256]. Outbound: --reference-server PATH. References are independently supplied executables implementing the established owned TLS peer CLI.",
 		)
 		fmt.println(
-			"Load107: --reference-go PATH --reference-tokio PATH [--shared-root PATH] [--core-root PATH] [--smoke --smoke-all] [--repetitions 3 --duration-ms 2000 --warmup-ms 250]. Reference hosts implement --protocol, --payload, --workers, --capacity and ready/state/growth/stopped JSON controls. Deadline: --baseline PATH [--candidate PATH --loads 1 16 128 1024 4096 --repetitions 3].",
+			"Load107: --reference-go PATH --reference-tokio PATH [--shared-root PATH] [--core-root PATH] [--smoke --smoke-all] [--repetitions 3 --duration-ms 2000 --warmup-ms 250]. Reference hosts implement --protocol, --payload, --workers, --capacity and ready/state/growth/stopped JSON controls. Deadline: --baseline PATH [--candidate PATH --loads 1 16 128 1024 4096 --repetitions 3]. H3 server cost: --baseline PATH --report PATH [--candidate PATH --repetitions 3 --connections 1 64 256 --held 0 5 --phases off on --rates 200 2000 --seconds 10 --idle-seconds 5 --micro-streams 0,16,128 --micro-peers 1,64,256 --micro-records 16,256,1280 --micro-ms 1000].",
 		)
 		return
 	}
 
-	// Children inherit the selected Core source root and C toolchain.
 	if core := option("--core-root"); core != "" {
 		require(os.set_env("ODIN_ROOT", core) == nil, "Core source root selection failed")
 	}
@@ -345,6 +334,8 @@ main :: proc() {
 		validate_main()
 	case "deadline-growth-load":
 		deadline_main()
+	case "h3-server-cost":
+		h3_cost_main()
 	case:
 		require(false, "unknown native tool command")
 	}
@@ -385,7 +376,6 @@ child_start :: proc(command: []string, folder, label: string, feed: ^os.File = n
 	require(ee == nil, "stderr creation failed")
 	transcript, te := os.open(join(folder, fmt.tprintf("%s.stdout", label)), {.Create, .Excl, .Write})
 	require(te == nil, "stdout creation failed")
-	// os.pipe returns read,write. Parents retain the input writer/output reader.
 	process, error := os.process_start(
 		{command = command, stdin = input if feed == nil else feed, stdout = child_output, stderr = errors},
 	)
@@ -558,7 +548,6 @@ child_finish :: proc(c: ^Child) {
 	child_record(c, int(state.exit_code))
 }
 run :: proc(command: []string, folder, label: string, timeout := 120 * time.Second, feed: ^os.File = nil) -> string {
-	// Bounded pipe collection shares the same child and cleanup path as controllers.
 	c := child_start(command, folder, label, feed)
 	defer child_stop(c)
 	os.close(c.input)
@@ -602,10 +591,13 @@ run :: proc(command: []string, folder, label: string, timeout := 120 * time.Seco
 
 	require(len(out) < 8 << 20, "command output limit")
 	state, error := os.process_wait(c.process, time.Second)
-	require(
-		error == nil && state.exit_code == 0,
-		fmt.tprintf("command failed: %s (exit=%d, wait=%v)", label, state.exit_code, error),
-	)
+
+	if error != nil || state.exit_code != 0 {
+		child_record(c, int(state.exit_code))
+		stderr_path := join(folder, fmt.tprintf("%s.stderr", label))
+		require(false, command_failure(label, int(state.exit_code), error, stderr_path))
+	}
+
 	os.close(c.output)
 	os.close(c.errors)
 	os.close(c.transcript)
@@ -613,6 +605,21 @@ run :: proc(command: []string, folder, label: string, timeout := 120 * time.Seco
 	child_record(c, int(state.exit_code))
 
 	return strings.clone(string(out[:]))
+}
+
+COMMAND_FAILURE_STDERR :: 4096
+
+command_failure :: proc(label: string, exit_code: int, error: os.Error, stderr_path: string) -> string {
+	message := fmt.tprintf("command failed: %s (exit=%d, wait=%v)", label, exit_code, error)
+	data, read := os.read_entire_file(stderr_path, context.temp_allocator)
+
+	if read != nil || len(strings.trim_space(string(data))) == 0 {
+		return message
+	}
+
+	tail := string(data[max(len(data) - COMMAND_FAILURE_STDERR, 0):])
+
+	return fmt.tprintf("%s\n%s", message, strings.trim_right_space(tail))
 }
 
 source_extension :: proc(path: string) -> bool {
@@ -642,7 +649,6 @@ collect_sources :: proc(root: string, paths: ^[dynamic]string) {
 	defer os.file_info_slice_delete(files, context.allocator)
 
 	for file in files {
-		// Metrics qualification tests are not compiled into these controllers.
 		if strings.has_suffix(root, "/tests/load/load107/metrics") && file.name == "tests" {
 			continue
 		}
@@ -726,8 +732,6 @@ argument_values :: proc(name: string, fallback: []string) -> []string {
 		append(&values, ..fallback)
 	}; return values[:]
 }
-// The tests the request budget gate runs: src/connection.odin's in
-// tests/unit/connection_test.odin and tests/e2e/async/connection_test.odin.
 BUDGET_UNIT_TESTS ::
 	"async.fresh_operation_deadlines_follow_current_clock_pair," +
 	"async.request_and_lifetime_caps_compose_without_rebasing"
@@ -776,8 +780,6 @@ budget_main :: proc() {
 	for sanitizer in sanitizers {
 		require(sanitizer == "address" || sanitizer == "thread", "unsupported sanitizer")
 
-		// The bridge's request budget and raw transport tests, by name: they
-		// are part of the root package's unit and public API suites.
 		for names, index in ([]string{BUDGET_UNIT_TESTS, BUDGET_E2E_TESTS}) {
 			expected := 2 if index == 0 else 5
 			label := fmt.tprintf("%s-%d", sanitizer, index)
@@ -859,7 +861,6 @@ budget_main :: proc() {
 	verify_copy(ROOT, copy, source)
 	verify_manifest(standard)
 	require(sha(compiler()) == compiler_hash, "compiler changed")
-	// Preserve the complete source and standard-library witnesses in the report.
 	source_json := json_bytes(source)
 	standard_json := json_bytes(standard)
 	defer delete(source_json); defer delete(standard_json)

@@ -9,6 +9,14 @@ import "core:time"
 
 _Platform_Error :: posix.Errno
 
+clock_tick :: proc "contextless" () -> time.Tick {
+	return time.tick_now()
+}
+
+clock_wall :: proc "contextless" () -> time.Time {
+	return time.now()
+}
+
 when ODIN_OS == .Darwin {
 	KEvent64 :: struct {
 		ident:  u64,
@@ -23,7 +31,15 @@ when ODIN_OS == .Darwin {
 	foreign import system "system:System"
 	foreign system {
 		@(link_name = "kevent64")
-		kernel_kevent64 :: proc(fd: i32, changes: [^]KEvent64, nc: c.int, events: [^]KEvent64, ne: c.int, flags: c.uint, timeout: ^posix.timespec) -> c.int ---
+		kernel_kevent64 :: proc(
+			fd: i32,
+			changes: [^]KEvent64,
+			nc: c.int,
+			events: [^]KEvent64,
+			ne: c.int,
+			flags: c.uint,
+			timeout: ^posix.timespec,
+		) -> c.int ---
 	}
 }
 
@@ -51,7 +67,10 @@ reactor_kevent :: proc(
 				}
 			}
 
-			flags := c.uint(1) if timeout != nil && timeout.tv_sec == 0 && timeout.tv_nsec == 0 else c.uint(0)
+			flags :=
+				c.uint(1) if timeout != nil &&
+				timeout.tv_sec == 0 &&
+				timeout.tv_nsec == 0 else c.uint(0)
 			n := kernel_kevent64(
 				r.kernel,
 				raw_data(cb[:]),
@@ -115,7 +134,6 @@ reactor_kernel_init :: proc(r: ^Reactor) -> Error {
 	}
 
 	r.kernel = i32(fd)
-	// A kqueue is not inherited across fork, but it survives an exec.
 	if error := set_close_on_exec(net.TCP_Socket(fd)); error != nil {
 		return error
 	}
@@ -128,9 +146,13 @@ reactor_kernel_init :: proc(r: ^Reactor) -> Error {
 }
 
 reactor_kernel_attach :: proc(r: ^Reactor, socket: net.TCP_Socket, token: u64) -> Error {
-	changes := [2]kq.KEvent {
-		{ident = uintptr(socket), filter = .Read, flags = { .Add, .Clear }, udata = rawptr(uintptr(token))},
-		{ident = uintptr(socket), filter = .Write, flags = { .Add, .Clear }, udata = rawptr(uintptr(token))},
+	changes := [1]kq.KEvent {
+		{
+			ident = uintptr(socket),
+			filter = .Read,
+			flags = { .Add, .Clear },
+			udata = rawptr(uintptr(token)),
+		},
 	}
 
 	zero: posix.timespec
@@ -139,8 +161,22 @@ reactor_kernel_attach :: proc(r: ^Reactor, socket: net.TCP_Socket, token: u64) -
 	return err
 }
 
-// kqueue keys its filters on the descriptor and drops them when that
-// descriptor closes, a dup included: nothing to remove first.
+reactor_kernel_arm_write :: proc(r: ^Reactor, socket: net.TCP_Socket, token: u64) -> Error {
+	changes := [1]kq.KEvent {
+		{
+			ident = uintptr(socket),
+			filter = .Write,
+			flags = { .Add, .One_Shot },
+			udata = rawptr(uintptr(token)),
+		},
+	}
+
+	zero: posix.timespec
+	_, err := reactor_kevent(r, changes[:], nil, &zero)
+
+	return err
+}
+
 reactor_kernel_detach :: proc(_: ^Reactor, _: net.TCP_Socket) {}
 
 reactor_kernel_interrupt :: proc(r: ^Reactor) -> Error {
@@ -153,15 +189,16 @@ reactor_kernel_interrupt :: proc(r: ^Reactor) -> Error {
 
 REACTOR_KERNEL_WAIT_LIMIT :: 24 * time.Hour
 
-reactor_kernel_wait :: proc(r: ^Reactor, output: []Ready_Event, timeout: time.Duration) -> (int, Error) {
+reactor_kernel_wait :: proc(
+	r: ^Reactor,
+	output: []Ready_Event,
+	timeout: time.Duration,
+) -> (int, Error) {
 	events: [128]kq.KEvent
 	ts: posix.timespec
 	ptr: ^posix.timespec
 
 	if timeout >= 0 {
-		// The kernel rejects a timespec too far in the future (EINVAL from about
-		// 100 years), and a failed wait stops the runtime. A capped wait only
-		// returns early: the next poll computes its timeout again.
 		wait := min(timeout, REACTOR_KERNEL_WAIT_LIMIT)
 		ts = {
 			tv_sec  = posix.time_t(wait / time.Second),
@@ -198,6 +235,7 @@ reactor_kernel_wait :: proc(r: ^Reactor, output: []Ready_Event, timeout: time.Du
 		output[count] = {
 			token      = u64(uintptr(event.udata)),
 			directions = directions,
+			closed     = event.filter == .Read && .EOF in event.flags,
 		}
 
 		count += 1

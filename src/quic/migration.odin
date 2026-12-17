@@ -54,9 +54,6 @@ Migration :: struct {
 	have_nonprobing:                                     bool,
 }
 
-// Enable only after peer transport parameters have been authenticated. Arrays
-// and reset tokens remain connection-owned. Zero-length local CIDs use the
-// admitted endpoint tuple; nonzero local IDs still support peer rebinding.
 migration_enable :: proc(
 	c: ^Connection,
 	peer: net.Endpoint,
@@ -161,11 +158,6 @@ accepts_destination_id :: proc(c: ^Connection, id: []u8) -> bool {
 	return false
 }
 
-// The stateless reset tokens a reset may carry: those of the peer connection
-// IDs in use as a destination, on the active path or on a path being probed.
-// RFC 9000 section 10.3.1 forbids checking the token of an ID not yet used or
-// already retired. An ID is in use from the moment it is bound to a path until
-// it is retired, which clears its entry.
 peer_reset_tokens :: proc(c: ^Connection, dst: [][16]u8) -> int {
 	if c == nil {
 		return 0
@@ -223,7 +215,12 @@ replenish_ids :: proc(c: ^Connection) -> Connection_Error {
 		}
 
 		if m.reset_secrets != nil {
-			lease, e := reset_cid_issue(m.reset_secrets, entry.id[:entry.n], reset_now())
+			lease, e := reset_cid_issue(
+				m.reset_secrets,
+				entry.id[:entry.n],
+				reset_now(),
+				c.cid_shard,
+			)
 
 			if e != .None {
 				entry = {}
@@ -234,6 +231,7 @@ replenish_ids :: proc(c: ^Connection) -> Connection_Error {
 			entry.token = lease.token
 		} else {
 			crypto.rand_bytes(entry.id[:entry.n])
+			cid_mark(entry.id[:entry.n], c.cid_shard)
 			crypto.rand_bytes(entry.token[:])
 		}
 
@@ -281,7 +279,6 @@ select_peer_id :: proc(c: ^Connection, sequence: u64) -> bool {
 	return false
 }
 
-// Rotate the destination CID without losing packet number or retained streams.
 rotate_peer_id :: proc(c: ^Connection) -> Connection_Error {
 	if e := usable(c); e != .None {
 		return e
@@ -317,7 +314,7 @@ rotate_peer_id :: proc(c: ^Connection) -> Connection_Error {
 	return .None
 }
 
-apply_ids :: proc(c: ^Connection, p: Parsed, destination_id: []u8) -> Connection_Error {
+apply_ids :: proc(c: ^Connection, p: ^Parsed, destination_id: []u8) -> Connection_Error {
 	m := &c.migration
 
 	if !m.enabled {
@@ -328,9 +325,8 @@ apply_ids :: proc(c: ^Connection, p: Parsed, destination_id: []u8) -> Connection
 		return .Protocol
 	}
 
-	new_ids_walk := Parsed_Walk {
-		chunk = p,
-	}
+	new_ids_walk: Parsed_Walk = ---
+	walk_start(&new_ids_walk, p)
 
 	for frame in walk_new_ids(&new_ids_walk) {
 		f := frame
@@ -338,7 +334,10 @@ apply_ids :: proc(c: ^Connection, p: Parsed, destination_id: []u8) -> Connection
 
 		if f.sequence == 1 &&
 		   declined.used &&
-		   (string(f.id) != string(declined.id[:declined.n]) || !bytes.equal(f.token[:], declined.token[:])) {
+		   (
+			string(f.id) != string(declined.id[:declined.n]) ||
+				!bytes.equal(f.token[:], declined.token[:])
+		) {
 			return .Protocol
 		}
 
@@ -346,7 +345,6 @@ apply_ids :: proc(c: ^Connection, p: Parsed, destination_id: []u8) -> Connection
 			return .Protocol
 		}
 
-		// Conflicting reuse of either a sequence, a CID, or a token is a protocol error.
 		found := false
 
 		for &entry in m.peer {
@@ -357,15 +355,17 @@ apply_ids :: proc(c: ^Connection, p: Parsed, destination_id: []u8) -> Connection
 			same := entry.sequence == f.sequence
 
 			if same {
-				if !cid_equal(entry.id[:entry.n], f.id) || !bytes.equal(entry.token[:], f.token[:]) {
-					return .Protocol
-				}
+				if !cid_equal(entry.id[:entry.n], f.id) { return .Protocol }
+				if !bytes.equal(entry.token[:], f.token[:]) { return .Protocol }
 
 				found = true
 			}
 
 			if !same &&
-			   (cid_equal(entry.id[:entry.n], f.id) || entry.has_token && bytes.equal(entry.token[:], f.token[:])) {
+			   (
+				cid_equal(entry.id[:entry.n], f.id) ||
+					entry.has_token && bytes.equal(entry.token[:], f.token[:])
+			) {
 				return .Protocol
 			}
 		}
@@ -375,10 +375,6 @@ apply_ids :: proc(c: ^Connection, p: Parsed, destination_id: []u8) -> Connection
 		for &entry in m.peer {
 			if entry.used && entry.sequence < m.peer_prior {
 				if e := queue_retirement(c, entry.sequence); e != .None {
-					// Retirements owed past the CID_CONTROL_SLOTS this
-					// endpoint tracks, at least twice the limit it
-					// advertises, are CONNECTION_ID_LIMIT_ERROR (RFC 9000
-					// section 5.1.2), not a protocol violation.
 					c.reason = "connection id limit"
 					return .Protocol
 				}
@@ -426,9 +422,8 @@ apply_ids :: proc(c: ^Connection, p: Parsed, destination_id: []u8) -> Connection
 	}
 
 	ensure_current_peer_id(c)
-	retire_ids_walk := Parsed_Walk {
-		chunk = p,
-	}
+	retire_ids_walk: Parsed_Walk = ---
+	walk_start(&retire_ids_walk, p)
 
 	for seq in walk_retire_ids(&retire_ids_walk) {
 		if seq >= m.local_next {
@@ -456,23 +451,44 @@ apply_ids :: proc(c: ^Connection, p: Parsed, destination_id: []u8) -> Connection
 }
 
 packet_active :: proc(c: ^Connection, pn: u64) -> bool {
-	for packet in c.model.packets[2] {
-		if packet.active && packet.number == pn {
-			return true
-		}
-	}
-
-	return false
+	return recovery_find_packet(&c.model, 2, pn) >= 0
 }
 
 acked_number :: proc(p: Parsed, pn: u64) -> bool {
-	for i in 0 ..< p.ack_n {
-		if pn >= p.ack_ranges[i][0] && pn <= p.ack_ranges[i][1] {
-			return true
+	lo, hi := 0, p.ack_n
+
+	for lo < hi {
+		ack_step()
+		mid := lo + (hi - lo) / 2
+
+		if p.ack_ranges[mid][0] > pn {
+			lo = mid + 1
+		} else {
+			hi = mid
 		}
 	}
 
-	return false
+	acked := lo < p.ack_n && pn <= p.ack_ranges[lo][1]
+	when ODIN_TEST {
+		assert(acked == acked_number_by_scan(p, pn), "the search missed a range")
+	}
+
+	return acked
+}
+
+when ODIN_TEST {
+	acked_number_by_scan :: proc(p: Parsed, pn: u64) -> bool {
+		for i in 0 ..< p.ack_n {
+			r := p.ack_ranges[i]
+			assert(r[0] <= r[1])
+			assert(i == 0 || r[1] < p.ack_ranges[i - 1][0], "ranges out of order")
+			if pn >= r[0] && pn <= r[1] {
+				return true
+			}
+		}
+
+		return false
+	}
 }
 
 migration_ack :: proc(c: ^Connection, p: Parsed) {
@@ -529,7 +545,12 @@ migration_control :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			c,
 			now,
 			dst,
-			Recovery_Emit{ space = .Application, ping = true, probe = c.force_probe },
+			Recovery_Emit {
+				space = .Application,
+				ping = true,
+				probe = c.force_probe,
+				urgent = true,
+			},
 			frame[:at],
 			0,
 		)
@@ -560,7 +581,12 @@ migration_control :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			c,
 			now,
 			dst,
-			Recovery_Emit{ space = .Application, ping = true, probe = c.force_probe },
+			Recovery_Emit {
+				space = .Application,
+				ping = true,
+				probe = c.force_probe,
+				urgent = true,
+			},
 			frame[:at],
 			0,
 		)
@@ -598,9 +624,11 @@ candidate_slot :: proc(c: ^Connection) -> int {
 	oldest := -1
 
 	for path, i in m.paths {
-		if i == m.active || !path.validated || path.challenge_pending || path.response_pending || path.owns_peer_id {
-			continue
-		}
+		if i == m.active { continue }
+		if !path.validated { continue }
+		if path.challenge_pending { continue }
+		if path.response_pending { continue }
+		if path.owns_peer_id { continue }
 
 		if oldest < 0 || path.latest_nonprobing < m.paths[oldest].latest_nonprobing {
 			oldest = i
@@ -610,9 +638,12 @@ candidate_slot :: proc(c: ^Connection) -> int {
 	return oldest
 }
 
-// Called by the real UDP owner. A free candidate slot is reserved provisionally;
-// authentication must succeed before any bytes or validation state are changed.
-ingest_from :: proc(c: ^Connection, now: i64, from: net.Endpoint, datagram: []u8) -> Connection_Error {
+ingest_from :: proc(
+	c: ^Connection,
+	now: i64,
+	from: net.Endpoint,
+	datagram: []u8,
+) -> Connection_Error {
 	if idle_tick(c, now) {
 		return .Closed
 	}
@@ -710,8 +741,7 @@ migrate :: proc(c: ^Connection, now: i64, peer: net.Endpoint) -> Connection_Erro
 	}
 
 	path := &m.paths[index]
-	// A local socket rebind can retain the remote endpoint. Validation still runs
-	// on that socket, while the peer sees a new source and validates its new path.
+
 	if !path.used || path.endpoint != peer {
 		path^ = Path {
 			used     = true,
@@ -726,7 +756,7 @@ migrate :: proc(c: ^Connection, now: i64, peer: net.Endpoint) -> Connection_Erro
 	path.challenge_pending = true
 	path.challenge_at = now
 	path.attempts = 0
-	path.expires_at = now + max(i64(1000), c.model.smoothed_rtt * 9)
+	path.expires_at = now + max(1000 * MICROS, c.model.smoothed_rtt * 9)
 	path.activate = true
 	return .None
 }
@@ -737,7 +767,7 @@ migration_receive :: proc(
 	path_id: u32,
 	level: Encryption_Level,
 	pn: u64,
-	p: Parsed,
+	p: ^Parsed,
 	destination_id: []u8,
 ) -> Connection_Error {
 	m := &c.migration
@@ -763,8 +793,6 @@ migration_receive :: proc(
 	path := &m.paths[index]
 
 	if e := apply_ids(c, p, destination_id); e != .None {
-		// More connection IDs than active_connection_id_limit allows is
-		// CONNECTION_ID_LIMIT_ERROR (RFC 9000 section 5.1.1).
 		if c.reason == "connection id limit" {
 			fail(c, "connection id limit", 0x9)
 		} else {
@@ -794,7 +822,7 @@ migration_receive :: proc(
 		path.challenge_pending = true
 		path.challenge_at = now
 		path.attempts = 0
-		path.expires_at = now + max(i64(1000), c.model.smoothed_rtt * 9)
+		path.expires_at = now + max(1000 * MICROS, c.model.smoothed_rtt * 9)
 	}
 
 	if nonprobing && (!m.have_nonprobing || pn > m.latest_nonprobing) {
@@ -809,9 +837,8 @@ migration_receive :: proc(
 		}
 	}
 
-	paths_walk := Parsed_Walk {
-		chunk = p,
-	}
+	paths_walk: Parsed_Walk = ---
+	walk_start(&paths_walk, p)
 
 	for frame in walk_paths(&paths_walk) {
 		f := frame
@@ -824,8 +851,6 @@ migration_receive :: proc(
 			continue
 		}
 
-		// RFC9000 8.2.3: the response may arrive on any path. Only the
-		// origin of an actually sent, unexpired challenge gains validation.
 		for &origin, origin_index in m.paths {
 			if !origin.used { continue }
 			if !origin.challenge_pending { continue }
@@ -844,7 +869,7 @@ migration_receive :: proc(
 				origin.challenge_at = now
 				origin.attempts = 0
 				origin.small_challenge = false
-				origin.expires_at = now + max(i64(1000), c.model.smoothed_rtt * 9)
+				origin.expires_at = now + max(1000 * MICROS, c.model.smoothed_rtt * 9)
 			} else if origin.activate {
 				promote_path(c, origin_index, now)
 			}
@@ -880,17 +905,13 @@ promote_path :: proc(c: ^Connection, index: int, now: i64) {
 
 	c.model.path_received = m.paths[index].received
 	c.model.path_sent = m.paths[index].sent
-	// A port-only NAT rebind can retain congestion/RTT estimates. A different
-	// network starts fresh; old in-flight packets remain retained for recovery.
 	if old.address != next.address {
+		pmtu_reset(c)
 		recovery_migrate_path(&c.model, now)
 	}
 
 	ecn_reset_path(&c.ecn.sender)
 	c.ecn.started = now
-	// Local initiation reserved an unused CID before its first probe. Preserve
-	// that origin's CID when a cross-path response confirms it. Peer rebinding
-	// may keep the current CID (RFC9000 9.5); rotate when fresh credit exists.
 	path := &m.paths[index]
 
 	if path.owns_peer_id && path.has_peer_id {
@@ -935,7 +956,10 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 			continue
 		}
 
-		if i != m.active && path.challenge_pending && path.expires_at > 0 && now >= path.expires_at {
+		if i != m.active &&
+		   path.challenge_pending &&
+		   path.expires_at > 0 &&
+		   now >= path.expires_at {
 			if path.owns_peer_id && path.has_peer_id && path.peer_sequence != m.peer_sequence {
 				if e := retire_peer_id(c, path.peer_sequence); e != .None {
 					return 0, path.endpoint, e
@@ -950,7 +974,10 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 		challenge := path.challenge_pending && now >= path.challenge_at
 
 		if challenge && path.attempts >= 3 {
-			if i != m.active && path.owns_peer_id && path.has_peer_id && path.peer_sequence != m.peer_sequence {
+			if i != m.active &&
+			   path.owns_peer_id &&
+			   path.has_peer_id &&
+			   path.peer_sequence != m.peer_sequence {
 				if e := retire_peer_id(c, path.peer_sequence); e != .None {
 					return 0, path.endpoint, e
 				}
@@ -968,8 +995,6 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 			continue
 		}
 
-		// Validation datagrams are padded to the minimum QUIC path size. Until the
-		// server validates a candidate, its independent budget is at most 3x input.
 		budget := 1200
 
 		if c.role == .Server && !path.validated {
@@ -1051,11 +1076,17 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 		full := c.full_size
 		c.full_size = true
 		sent_before := c.model.path_sent
+		c.model.off_network = path.endpoint.address != m.paths[m.active].endpoint.address
 		n, e := seal_and_emit(
 			c,
 			now,
 			dst,
-			Recovery_Emit{ space = .Application, ping = true, probe = c.force_probe },
+			Recovery_Emit {
+				space = .Application,
+				ping = true,
+				probe = c.force_probe,
+				urgent = true,
+			},
 			frame[:9],
 			0,
 		)
@@ -1063,6 +1094,7 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 			c.force_probe = false
 		}
 
+		c.model.off_network = false
 		m.peer_override = saved_override
 		c.peer_cid = saved_cid
 		c.peer_cid_len = saved_n
@@ -1089,7 +1121,7 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 			} else {
 				path.small_challenge = n < 1200
 				path.attempts += 1
-				path.challenge_at = now + max(i64(100), c.model.smoothed_rtt * 3)
+				path.challenge_at = now + max(100 * MICROS, c.model.smoothed_rtt * 3)
 			}
 		}
 
@@ -1101,7 +1133,6 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 	return n, m.paths[m.active].endpoint, e
 }
 
-// Current validated remote endpoint; timer-generated output uses this path.
 active_endpoint :: proc(c: ^Connection) -> net.Endpoint {
 	if c == nil || !c.migration.enabled {
 		return {}
@@ -1272,8 +1303,6 @@ ensure_current_peer_id :: proc(c: ^Connection) {
 	active.peer_sequence = m.peer_sequence
 }
 
-// Decline only the optional address migration. The authenticated sequence1 CID
-// is still an issued CID and must be retired, including after duplicate offers.
 decline_preferred_address :: proc(c: ^Connection, id, token: []u8) -> Connection_Error {
 	if e := usable(c); e != .None {
 		return e
@@ -1290,9 +1319,8 @@ decline_preferred_address :: proc(c: ^Connection, id, token: []u8) -> Connection
 	declined := &m.declined_preferred
 
 	if declined.used {
-		if string(id) != string(declined.id[:declined.n]) || string(token) != string(declined.token[:]) {
-			return .Protocol
-		}
+		if string(id) != string(declined.id[:declined.n]) { return .Protocol }
+		if string(token) != string(declined.token[:]) { return .Protocol }
 
 		return queue_retirement(c, 1)
 	}
@@ -1317,7 +1345,7 @@ decline_preferred_address :: proc(c: ^Connection, id, token: []u8) -> Connection
 	}
 
 	copy(p.new_ids[0].token[:], token)
-	if e := apply_ids(c, p, c.local_cid[:c.local_cid_len]); e != .None {
+	if e := apply_ids(c, &p, c.local_cid[:c.local_cid_len]); e != .None {
 		return e
 	}
 

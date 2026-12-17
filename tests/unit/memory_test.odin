@@ -1,0 +1,461 @@
+package async
+
+import "base:sanitizer"
+import "core:mem"
+import "core:sync"
+import "core:testing"
+import "core:thread"
+import "core:time"
+import "budget"
+import "http/hpack"
+import http2 "http/v2"
+import http3 "http/v3"
+import "quic"
+
+H1_ONLY :: bit_set[Protocol]{.HTTP1}
+
+memory_shape :: proc(
+	workers: int,
+	protocols: bit_set[Protocol],
+	request_bytes := SERVER_DEFAULT_REQUEST_BYTES,
+) -> Server_Memory_Shape {
+	return {
+		workers        = workers,
+		request_bytes  = request_bytes,
+		h3_block_bytes = h3_request_block_bytes({}),
+		protocols      = protocols,
+	}
+}
+
+@(test)
+server_memory_plan_shares_the_limit :: proc(t: ^testing.T) {
+	limit := i64(1 << 30)
+	plan := server_memory_plan(limit, memory_shape(4, H1_ONLY))
+	rest := limit - 4 * SERVER_WORKER_FIXED_BYTES
+	request := rest / 100 * SERVER_REQUEST_SHARE_PERCENT
+	large := request / 100 * SERVER_LARGE_SHARE_PERCENT
+	blocks := plan.specs[SERVER_POOL_REQUEST_BLOCK]
+	slots := plan.specs[SERVER_POOL_REQUEST_LARGE]
+	testing.expect_value(t, plan.shortfall_bytes, i64(0))
+	testing.expect_value(t, plan.limit_bytes, limit)
+	testing.expect_value(t, blocks.name, "request.block")
+	testing.expect_value(t, blocks.stride, REQUEST_BLOCK_BYTES)
+	testing.expect_value(t, blocks.count, int((request - large) / REQUEST_BLOCK_BYTES))
+	testing.expect(t, blocks.sharded, "sharded")
+	testing.expect_value(t, slots.name, "request.large")
+	testing.expect_value(t, slots.stride, SERVER_DEFAULT_REQUEST_BYTES)
+	testing.expect_value(t, slots.count, int(large / SERVER_DEFAULT_REQUEST_BYTES))
+	carved, valid := budget.memory_plan_carved_bytes({specs = plan.specs[:SERVER_POOL_REQUEST_LARGE + 1]})
+	testing.expect(t, valid, "laid out")
+	testing.expect(t, carved <= request, "within the share")
+	testing.expect(t, carved > request - 2 * SERVER_DEFAULT_REQUEST_BYTES, "the share used")
+}
+
+@(test)
+server_memory_plan_reports_its_shortfall :: proc(t: ^testing.T) {
+	for workers in ([]int{1, 4, 16}) {
+		shape := memory_shape(workers, H1_ONLY)
+		required := server_memory_required(shape)
+		enough := server_memory_plan(required, shape)
+		testing.expect_value(t, enough.shortfall_bytes, i64(0))
+		testing.expect(t, enough.specs[SERVER_POOL_REQUEST_LARGE].count >= workers + 1, "a large slot each")
+		testing.expect(t, enough.specs[SERVER_POOL_REQUEST_BLOCK].count >= 2 * (workers + 1), "two blocks each")
+		short := server_memory_plan(required - 1, shape)
+		testing.expect_value(t, short.shortfall_bytes, i64(1))
+		tiny := server_memory_plan(10_000, shape)
+		testing.expect_value(t, tiny.shortfall_bytes, required - 10_000)
+	}
+	testing.expect(
+		t,
+		server_memory_required(memory_shape(4, H1_ONLY, REQUEST_BLOCK_BYTES)) <
+		server_memory_required(memory_shape(4, H1_ONLY)),
+		"a smaller cap, a smaller least plan",
+	)
+}
+
+@(test)
+server_request_bytes_rounds_up_to_blocks :: proc(t: ^testing.T) {
+	testing.expect_value(t, server_request_bytes(0), 0)
+	testing.expect_value(t, server_request_bytes(1), REQUEST_BLOCK_BYTES)
+	testing.expect_value(t, server_request_bytes(REQUEST_BLOCK_BYTES), REQUEST_BLOCK_BYTES)
+	testing.expect_value(t, server_request_bytes(REQUEST_BLOCK_BYTES + 1), 2 * REQUEST_BLOCK_BYTES)
+}
+
+@(test)
+server_memory_limit_default_is_the_builds :: proc(t: ^testing.T) {
+	when SERVER_BUILD_MEMORY_LIMIT > 0 {
+		testing.expect_value(t, server_memory_limit_default(), i64(SERVER_BUILD_MEMORY_LIMIT))
+	}
+}
+
+@(test)
+server_memory_of_no_server_is_zero :: proc(t: ^testing.T) {
+	testing.expect_value(t, server_memory(nil), Server_Memory{})
+	s: Server
+	testing.expect_value(t, server_memory(&s), Server_Memory{})
+}
+
+@(test)
+server_memory_plan_gives_every_protocol_request_blocks :: proc(t: ^testing.T) {
+	h2 := server_memory_plan(1 << 30, memory_shape(4, {.HTTP2}))
+	testing.expect_value(t, h2.shortfall_bytes, i64(0))
+	testing.expect_value(t, h2.specs[SERVER_POOL_H3_REQUEST].count, 0)
+	testing.expect_value(t, h2.specs[SERVER_POOL_H3_PAGE].count, 0)
+	pairs := h2.specs[SERVER_POOL_H2_PAIR]
+	rest := i64(1 << 30) - 4 * SERVER_WORKER_FIXED_BYTES - i64(server_connection_heap_bytes(memory_shape(4, {.HTTP2})))
+	testing.expect_value(t, pairs.name, "h2.lifetime_pair")
+	testing.expect_value(t, pairs.stride, http2.LIFETIME_PAIR_BYTES)
+	testing.expect_value(t, pairs.count, int(rest / 100 * SERVER_H2_PAIR_SHARE_PERCENT / i64(pairs.stride)))
+	testing.expect(t, pairs.sharded, "a shard a worker")
+	h1 := server_memory_plan(1 << 30, memory_shape(4, {.HTTP1}))
+	testing.expect_value(t, h1.specs[SERVER_POOL_H2_PAIR].count, 0)
+
+	for protocols in ([]bit_set[Protocol]{{.HTTP2}, {.HTTP1, .HTTP2}, {.HTTP3}, {.HTTP2, .HTTP3}}) {
+		plan := server_memory_plan(1 << 30, memory_shape(4, protocols))
+		testing.expect_value(t, plan.shortfall_bytes, i64(0))
+		testing.expect(t, plan.specs[SERVER_POOL_REQUEST_BLOCK].count > 0, "request blocks")
+		testing.expect(t, plan.specs[SERVER_POOL_REQUEST_LARGE].count > 0, "large slots")
+	}
+}
+
+@(test)
+server_memory_plan_gives_http3_its_request_blocks :: proc(t: ^testing.T) {
+	limit := i64(1 << 30)
+	shape := memory_shape(4, {.HTTP1, .HTTP2, .HTTP3})
+	plan := server_memory_plan(limit, shape)
+	rest := limit - 4 * SERVER_WORKER_FIXED_BYTES - server_h3_floor_bytes(shape)
+	h3 := plan.specs[SERVER_POOL_H3_REQUEST]
+	testing.expect_value(t, plan.shortfall_bytes, i64(0))
+	testing.expect_value(t, h3.name, "h3.request")
+	testing.expect_value(t, h3.stride, shape.h3_block_bytes)
+	pages := plan.specs[SERVER_POOL_H3_PAGE]
+	per_request := i64(h3.stride + http3.SLOT_PAGE_BYTES)
+	testing.expect_value(t, h3.count, int(rest / 100 * SERVER_H3_SHARE_PERCENT / per_request))
+	testing.expect(t, h3.sharded, "sharded")
+	testing.expect(t, h3.count > 1_800, "1,800 requests at 1 GiB")
+	testing.expect_value(t, pages.name, "h3.slot_page")
+	testing.expect_value(t, pages.stride, http3.SLOT_PAGE_BYTES)
+	testing.expect_value(t, pages.count, h3.count)
+	without := server_memory_plan(limit, memory_shape(4, {.HTTP1, .HTTP2}))
+	testing.expect_value(t, without.specs[SERVER_POOL_H3_REQUEST].count, 0)
+	testing.expect_value(t, without.specs[SERVER_POOL_H3_PAGE].count, 0)
+	only := memory_shape(4, {.HTTP3})
+	required := server_memory_required(only)
+	least := server_memory_plan(required, only)
+	testing.expect_value(t, least.shortfall_bytes, i64(0))
+	testing.expect(t, least.specs[SERVER_POOL_H3_REQUEST].count >= 5, "one each")
+	short := server_memory_plan(required - 1, only)
+	testing.expect_value(t, short.shortfall_bytes, i64(1))
+}
+
+@(test)
+server_memory_plan_shares_tls_records_by_connection :: proc(t: ^testing.T) {
+	limit := i64(1 << 30)
+	rest := limit - 4 * SERVER_WORKER_FIXED_BYTES
+	share := rest / 100 * SERVER_TLS_SHARE_PERCENT
+	for protocols in ([]bit_set[Protocol]{{.HTTP1}, {.HTTP2}, {.HTTP1, .HTTP2}}) {
+		plan := server_memory_plan(limit, {h3_block_bytes = h3_request_block_bytes({}), workers = 4, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = protocols, tls = true})
+		testing.expect_value(t, plan.shortfall_bytes, i64(0))
+		each := TLS_UNIT_RECORDS
+		unit := i64(each * TLS_RECORD_STRIDE + SERVER_TLS_CONNECTION_BATCHES * TLS_BATCH_STRIDE)
+		connections := int(share / unit)
+		records := plan.specs[SERVER_POOL_TLS_RECORD]
+		batches := plan.specs[SERVER_POOL_TLS_BATCH]
+		testing.expect_value(t, records.name, "tls.record")
+		testing.expect_value(t, records.stride, TLS_RECORD_STRIDE)
+		testing.expect_value(t, records.count, connections * each)
+		testing.expect_value(t, batches.name, "tls.batch")
+		testing.expect_value(t, batches.stride, TLS_BATCH_STRIDE)
+		testing.expect_value(t, batches.count, 2 * connections)
+		testing.expect(t, records.sharded && batches.sharded, "sharded")
+	}
+	for protocols in ([]bit_set[Protocol]{{.HTTP1}, {.HTTP3}}) {
+		secure := .HTTP3 in protocols
+		plan := server_memory_plan(limit, {h3_block_bytes = h3_request_block_bytes({}), workers = 4, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = protocols, tls = secure})
+		testing.expect_value(t, plan.specs[SERVER_POOL_TLS_RECORD].count, 0)
+		testing.expect_value(t, plan.specs[SERVER_POOL_TLS_BATCH].count, 0)
+	}
+}
+
+@(test)
+server_memory_plan_least_holds_a_tls_connection_per_share :: proc(t: ^testing.T) {
+	for workers in ([]int{1, 4}) {
+		needs := Server_Memory_Shape{h3_block_bytes = h3_request_block_bytes({}), workers = workers, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = {.HTTP1, .HTTP2}, tls = true}
+		required := server_memory_required(needs)
+		testing.expect(t, required > server_memory_required(memory_shape(workers, H1_ONLY)), "more over TLS")
+		enough := server_memory_plan(required, needs)
+		testing.expect_value(t, enough.shortfall_bytes, i64(0))
+		testing.expect(t, enough.specs[SERVER_POOL_TLS_BATCH].count >= 2 * (workers + 1), "two batches a share")
+		short := server_memory_plan(required - 1, needs)
+		testing.expect_value(t, short.shortfall_bytes, i64(1))
+	}
+}
+
+@(test)
+server_memory_plan_shares_h1_buffers :: proc(t: ^testing.T) {
+	limit := i64(1 << 30)
+	rest := limit - 4 * SERVER_WORKER_FIXED_BYTES
+	for head in ([]int{0, 64 * 1024}) {
+		needs := memory_shape(4, H1_ONLY)
+		needs.head_bytes = head
+		plan := server_memory_plan(limit, needs)
+		buffers := plan.specs[SERVER_POOL_H1_BUFFER]
+		stride := h1_buffer_bytes(head if head > 0 else H1_DEFAULT_HEAD_BYTES)
+		testing.expect_value(t, buffers.name, "h1.buffer")
+		testing.expect_value(t, buffers.stride, stride)
+		testing.expect_value(t, buffers.count, int(rest / 100 * SERVER_H1_BUFFER_SHARE_PERCENT / i64(stride)))
+		testing.expect(t, buffers.sharded, "sharded")
+	}
+	needs := memory_shape(4, H1_ONLY)
+	required := server_memory_required(needs)
+	least := server_memory_plan(required, needs)
+	testing.expect(t, least.specs[SERVER_POOL_H1_BUFFER].count >= 3 * 5, "three a share")
+	h2 := server_memory_plan(limit, {h3_block_bytes = h3_request_block_bytes({}), workers = 4, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = {.HTTP2}})
+	testing.expect_value(t, h2.specs[SERVER_POOL_H1_BUFFER].count, 0)
+	testing.expect(t, h2.specs[SERVER_POOL_REQUEST_BLOCK].count > 0, "HTTP/2 streams take request blocks")
+}
+
+@(test)
+server_memory_plan_holds_every_connection_record :: proc(t: ^testing.T) {
+	limit := i64(1 << 30)
+	for protocols in ([]bit_set[Protocol]{{.HTTP1}, {.HTTP1, .HTTP2}, {.HTTP3}}) {
+		needs := Server_Memory_Shape{h3_block_bytes = h3_request_block_bytes({}), workers = 4, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = protocols, connections = 1000}
+		plan := server_memory_plan(limit, needs)
+		testing.expect_value(t, plan.shortfall_bytes, i64(0))
+		connection := plan.specs[SERVER_POOL_CONNECTION]
+		blocks := plan.specs[SERVER_POOL_REQUEST_BLOCK]
+		tcp := protocols & {.HTTP1, .HTTP2} != {}
+		testing.expect_value(t, connection.name, "server.connection")
+		testing.expect_value(t, connection.count, 1000 if tcp else 0)
+		testing.expect(t, !connection.sharded, "the accept task's alone")
+		h2 := server_block_round(size_of(H2_Server)) + server_connection_heap_bytes(needs) if .HTTP2 in protocols else 0
+		testing.expect_value(t, connection.stride, server_block_round(size_of(Server_Connection)) + h2)
+		testing.expect_value(t, blocks.name, "request.block")
+		testing.expect(t, blocks.count > 0, "every protocol's requests take request blocks")
+	}
+	many := Server_Memory_Shape{h3_block_bytes = h3_request_block_bytes({}), workers = 4, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = {.HTTP1, .HTTP2}, connections = 1_000_000}
+	short := server_memory_plan(limit, many)
+	testing.expect(t, short.shortfall_bytes > 0, "a million connections need more than 1 GiB's share")
+	enough := server_memory_plan(limit + short.shortfall_bytes, many)
+	testing.expect_value(t, enough.shortfall_bytes, i64(0))
+}
+
+@(test)
+server_memory_plan_shares_ws_sessions :: proc(t: ^testing.T) {
+	limit := i64(1 << 30)
+	rest := limit - 4 * SERVER_WORKER_FIXED_BYTES
+	slot := ws_session_slot_bytes({}) or_else 0
+	needs := memory_shape(4, H1_ONLY)
+	needs.ws_session = slot
+	plan := server_memory_plan(limit, needs)
+	sessions := plan.specs[SERVER_POOL_WS_SESSION]
+	testing.expect_value(t, sessions.name, "ws.session")
+	testing.expect_value(t, sessions.stride, slot)
+	testing.expect_value(t, sessions.count, int(rest / 100 * SERVER_WS_SESSION_SHARE_PERCENT / i64(slot)))
+	testing.expect(t, sessions.sharded, "sharded")
+	least := server_memory_plan(server_memory_required(needs), needs)
+	testing.expect(t, least.specs[SERVER_POOL_WS_SESSION].count >= 1, "one in all")
+	many := memory_shape(32, H1_ONLY)
+	many.ws_session = slot
+	testing.expect(t, server_memory_required(many) < 128 << 20, "32 workers under 128 MiB")
+	layout := ws_session_slot_layout(ws_session_config_resolve({}) or_else {})
+	testing.expect_value(t, layout.bytes, slot)
+	testing.expect(t, slot >= 2 * WS_DEFAULT_MESSAGE_BYTES + WS_DEFAULT_FRAME_BYTES + WS_READ_BYTES, "every part")
+	testing.expect_value(t, WS_DEFAULT_MESSAGE_BYTES, 256 * 1024)
+}
+
+@(test)
+server_memory_connections_fit_the_connection_share :: proc(t: ^testing.T) {
+	limit := i64(256 << 20)
+	needs := Server_Memory_Shape{h3_block_bytes = h3_request_block_bytes({}), workers = 2, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = {.HTTP1, .HTTP2}, tls = true}
+	record := server_connection_record_bytes(needs.protocols, true)
+	state := server_connection_state_bytes(needs)
+	plain := server_connection_record_bytes(needs.protocols, false)
+	testing.expect_value(t, record, plain + SERVER_TLS_CONTROL_BYTES)
+	testing.expect_value(t, server_connection_stride(needs), record + state)
+	fit := server_memory_connections(limit, needs)
+	needs.connections = fit
+	rest := limit - 2 * SERVER_WORKER_FIXED_BYTES - i64(fit * state)
+	testing.expect_value(t, server_memory_rest(limit, needs), rest)
+	testing.expect(t, i64(fit * record) <= rest / 100 * SERVER_CONNECTION_SHARE_PERCENT, "the records in the share")
+	testing.expect_value(t, server_memory_plan(limit, needs).shortfall_bytes, i64(0))
+	needs.connections = fit + 1
+	testing.expect(t, server_memory_plan(limit, needs).shortfall_bytes > 0, "one more is short")
+}
+
+@(test)
+server_memory_derived_connections_cover_their_footprint :: proc(t: ^testing.T) {
+	needs := Server_Memory_Shape{h3_block_bytes = h3_request_block_bytes({}), workers = 4, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = {.HTTP1, .HTTP2}, tls = true, ws_session = ws_session_slot_bytes({}) or_else 0}
+	record := server_block_round(size_of(Server_Connection)) + server_block_round(size_of(H2_Server))
+	state := size_of(Stream_TLS) + size_of(Stream_Bridge) + size_of(TLS_Server_Async_Conn) + size_of(TLS_Server_Async_Keys)
+	stride := server_connection_stride(needs)
+	testing.expect(t, size_of(Stream_Slot) >= state, "the slot holds every TLS piece")
+	slot := record + size_of(Stream_Slot) + SERVER_TLS_CONTROL_BYTES + h2_server_heap_bytes({}, true)
+	testing.expect(t, stride >= slot, "the stride holds the TLS slot and the HTTP/2 heap")
+	hundred := needs
+	hundred.connections = 100_000
+	for limit in ([]i64{64 << 20, 1 << 30, server_memory_required(hundred)}) {
+		derived := needs
+		derived.connections = server_memory_connections(limit, needs)
+		plan := server_memory_plan(limit, derived)
+		testing.expect_value(t, plan.shortfall_bytes, i64(0))
+		testing.expect_value(t, plan.specs[SERVER_POOL_CONNECTION].count, derived.connections)
+		carved, valid := budget.memory_plan_carved_bytes({specs = plan.specs[:]})
+		testing.expect(t, valid, "laid out")
+		held := carved + 4 * SERVER_WORKER_FIXED_BYTES
+		testing.expectf(t, held < limit / 100 * SERVER_LOAD_SHED, "%d of %d held with every connection open", held, limit)
+		if limit > 1 << 30 {
+			testing.expect(t, derived.connections >= 100_000, "the required limit derives its connections")
+		}
+	}
+}
+
+@(test)
+server_memory_plan_reserves_a_floor_per_h3_connection :: proc(t: ^testing.T) {
+	settings := Server_Config {
+		protocols = {.HTTP3},
+		request_bytes = SERVER_DEFAULT_REQUEST_BYTES,
+		http3 = {max_connections = 25_000, listeners = 4},
+	}
+	needs := server_memory_shape(settings, 4)
+	testing.expect_value(t, needs.h3_connections, 100_000)
+	ring := quic.stream_ring_bytes(http3.SEND_STREAM_WINDOW, http3.RECEIVE_STREAM_WINDOW)
+	each := i64(quic.STREAM_FLOOR_BLOCKS * quic.STREAM_STORE_STRIDE + ring)
+	each += i64(server_h3_connection_bytes())
+	testing.expect(t, server_h3_connection_bytes() >= size_of(http3.Live))
+	side :: proc(needs: Server_Memory_Shape) -> i64 {
+		flights, post_handshakes, early_controls := server_h3_side_counts(needs)
+		bytes := i64(flights) * i64(server_quic_flight_bytes())
+		bytes += i64(post_handshakes) * i64(server_quic_post_handshake_bytes())
+		bytes += i64(early_controls) * i64(server_quic_early_control_bytes())
+		return bytes + i64(server_h3_pendings(needs)) * i64(server_h3_pending_bytes())
+	}
+	flights, post_handshakes, early_controls := server_h3_side_counts(needs)
+	testing.expect_value(t, flights, 100_000 / SERVER_H3_CONNECTIONS_PER_FLIGHT)
+	testing.expect_value(t, post_handshakes, (100_000 + 63) / SERVER_H3_CONNECTIONS_PER_POST_HANDSHAKE)
+	testing.expect_value(t, early_controls, (100_000 + 255) / SERVER_H3_CONNECTIONS_PER_EARLY_CONTROL)
+	testing.expect_value(t, needs.h3_listeners, 4)
+	testing.expect_value(t, h3_listener_reserve(25_000), 31_250)
+	tables := 4 * i64(http3.listener_reserve_bytes(31_250))
+	testing.expect_value(t, server_h3_table_bytes(needs), tables)
+	testing.expect_value(t, server_h3_floor_bytes(needs), 100_000 * each + side(needs) + tables)
+	least := needs
+	least.h3_connections = 0
+	shares := needs.workers + 1
+	least_flights, _, _ := server_h3_side_counts(least)
+	testing.expect_value(t, least_flights, SERVER_MIN_QUIC_FLIGHTS_PER_SHARE * shares)
+	required := server_memory_required(needs)
+	added := 100_000 * each + side(needs) - side(least) + tables - server_h3_table_bytes(least)
+	testing.expect_value(t, required, server_memory_required(least) + added)
+	plan := server_memory_plan(required, needs)
+	testing.expect_value(t, plan.shortfall_bytes, i64(0))
+	testing.expect(t, plan.specs[SERVER_POOL_QUIC_RING].count >= 100_000, "a ring group each")
+	testing.expect_value(t, plan.specs[SERVER_POOL_H3_CONNECTION].count, 100_000)
+	testing.expect(t, plan.specs[SERVER_POOL_QUIC_EXTENSION].count > 0, "extensions are planned")
+	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_FLIGHT].count, flights)
+	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_POST_HANDSHAKE].count, post_handshakes)
+	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_EARLY_CONTROL].count, early_controls)
+	pendings := plan.specs[SERVER_POOL_H3_PENDING]
+	testing.expect_value(t, pendings.count, (100_000 + 63) / SERVER_H3_CONNECTIONS_PER_PENDING)
+	testing.expect(t, pendings.stride >= http3.PENDING_INLINE)
+	testing.expect(t, plan.specs[SERVER_POOL_QUIC_FLIGHT].stride >= size_of(quic.Connection_Flight))
+	post_stride := plan.specs[SERVER_POOL_QUIC_POST_HANDSHAKE].stride
+	testing.expect(t, post_stride >= size_of(quic.Post_Handshake_Buffers))
+	early_stride := plan.specs[SERVER_POOL_QUIC_EARLY_CONTROL].stride
+	testing.expect(t, early_stride >= size_of(quic.Early_Controls))
+	floors := 100_000 * quic.STREAM_FLOOR_BLOCKS
+	testing.expect(t, plan.specs[SERVER_POOL_QUIC_STREAM].count >= floors, "a floor each")
+	testing.expect_value(t, server_memory_plan(required - 1, needs).shortfall_bytes, i64(1))
+}
+
+@(test)
+server_memory_required_is_the_documented_minimum :: proc(t: ^testing.T) {
+	slot := ws_session_slot_bytes({}) or_else 0
+	unit := i64(TLS_UNIT_RECORDS * TLS_RECORD_STRIDE + SERVER_TLS_CONNECTION_BATCHES * TLS_BATCH_STRIDE)
+	testing.expect_value(t, SERVER_WORKER_FIXED_BYTES, 524_571)
+	testing.expect_value(t, unit, i64(233_472))
+	testing.expect_value(t, slot, 614_464)
+	for workers in ([]int{1, 2, 4, 7, 8, 16, 32}) {
+		needs := memory_shape(workers, {.HTTP1, .HTTP2})
+		needs.tls = true
+		needs.ws_session = slot
+		w := i64(workers)
+		tls := (unit * (w + 1) + 14) / 15
+		ws := (i64(slot) + 4) / 5
+		h2 := (i64(SERVER_MIN_H2_BUFFERS_PER_SHARE * server_h2_buffer_bytes(needs)) * (w + 1) + 2) / 3
+		state := i64(server_connection_state_bytes(needs))
+		minimum := w * SERVER_WORKER_FIXED_BYTES + state + 100 * max(tls, ws, h2)
+		testing.expect_value(t, server_memory_required(needs), minimum)
+		testing.expect_value(t, server_memory_plan(minimum - 1, needs).shortfall_bytes, i64(1))
+		for limit in ([]i64{minimum, 64 << 20, 512 << 20}) {
+			derived := needs
+			derived.connections = server_memory_connections(limit, needs)
+			plan := server_memory_plan(limit, derived)
+			testing.expect_value(t, plan.shortfall_bytes == 0, limit >= minimum)
+			testing.expect(t, plan.specs[SERVER_POOL_CONNECTION].count > 0, "connections derived")
+		}
+	}
+}
+
+@(test)
+server_ws_keep_settles_once_against_a_racing_destroy :: proc(t: ^testing.T) {
+	STRIDE :: 4096
+	region, error := mem.alloc_bytes(STRIDE, budget.BLOCK_ALIGNMENT)
+	testing.expect_value(t, error, nil)
+	defer {
+		sanitizer.address_unpoison(region)
+		mem.free_bytes(region)
+	}
+	p: Server_Record_Pools
+	p.allocator = context.allocator
+	p.storage = make([]budget.Block_Pool, 1)
+	testing.expect_value(t, budget.sharded_pool_init_shared(&p.sessions, region, STRIDE, p.storage), budget.Allocator_Error.None)
+	p.keep = new(Server_WS_Keep)
+	slot, taken := budget.block_take(&p.storage[0])
+	testing.expect_value(t, taken, nil)
+	keep := server_ws_sessions_keep(&p)
+	smk_race = {pool = &keep.sharded.pools[0], slot = slot}
+	server_ws_keep_settle_hook = proc() {
+		smk_race.destroyer = thread.create_and_start_with_poly_data(&smk_race, proc(r: ^SMK_Race) {
+			server_ws_slot_give(r.pool, r.slot)
+			sync.post(&r.given)
+		})
+		_ = sync.sema_wait_with_timeout(&smk_race.given, 100 * time.Millisecond)
+	}
+	server_ws_keep_settle(keep, {})
+	server_ws_keep_settle_hook = nil
+	thread.join(smk_race.destroyer)
+	thread.destroy(smk_race.destroyer)
+	sync.mutex_lock(&server_ws_keeps_mu)
+	listed := server_ws_keeps != nil
+	sync.mutex_unlock(&server_ws_keeps_mu)
+	testing.expect(t, !listed, "the keep outlived its last session")
+}
+
+SMK_Race :: struct {
+	pool:      ^budget.Block_Pool,
+	slot:      [^]u8,
+	destroyer: ^thread.Thread,
+	given:     sync.Sema,
+}
+
+smk_race: SMK_Race
+
+@(test)
+server_memory_plan_shares_h2_buffers :: proc(t: ^testing.T) {
+	limit := i64(1 << 30)
+	needs := memory_shape(4, {.HTTP1, .HTTP2})
+	plan := server_memory_plan(limit, needs)
+	buffers := plan.specs[SERVER_POOL_H2_BUFFER]
+	stride := h2_server_buffer_bytes({})
+	testing.expect_value(t, buffers.name, "h2.buffer")
+	testing.expect_value(t, buffers.stride, stride)
+	testing.expect(t, stride >= 16_384 + 128 * (size_of(hpack.Field) + 1), "a frame payload or a header section")
+	rest := server_memory_rest(limit, needs)
+	testing.expect_value(t, buffers.count, int(rest / 100 * SERVER_H2_BUFFER_SHARE_PERCENT / i64(stride)))
+	testing.expect(t, buffers.sharded, "sharded")
+	h1 := server_memory_plan(limit, memory_shape(4, H1_ONLY))
+	testing.expect_value(t, h1.specs[SERVER_POOL_H2_BUFFER].count, 0)
+	least := server_memory_plan(server_memory_required(needs), needs)
+	testing.expect(t, least.specs[SERVER_POOL_H2_BUFFER].count >= 2 * 5, "two a share")
+}

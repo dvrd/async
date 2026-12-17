@@ -1,9 +1,5 @@
 package async_e2e
 
-// The HTTP/1.1 facades over the public interface: the server facade against
-// curl, the client facade against the server facade, and the client facade
-// against a raw TCP peer that sends malformed responses.
-
 import "base:runtime"
 import "core:fmt"
 import "core:log"
@@ -13,7 +9,6 @@ import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:testing"
-import "core:thread"
 import "core:time"
 import async "shared:async"
 import "shared:async/http"
@@ -23,7 +18,6 @@ H1_MAX_CONNECTIONS :: 16
 H1_UPLOAD_BYTES :: 300000
 H1_CHUNKED_PARTS :: [3]string{"chunked ", "response ", "body"}
 
-// The upload checksum both sides compute.
 h1_checksum :: proc(sum: u32, data: []u8) -> u32 {
 	result := sum
 	for b in data {
@@ -40,8 +34,6 @@ h1_upload_payload :: proc(size: int, allocator: runtime.Allocator) -> []u8 {
 	return data
 }
 
-// A server site: a listener task that serves every connection it accepts with
-// the HTTP/1.1 server facade.
 H1_Site :: struct {
 	r:           ^async.Runtime,
 	task:        async.Task,
@@ -51,16 +43,10 @@ H1_Site :: struct {
 	accepted:    int,
 	continues:   int,
 	upgrades:    int,
-	// Resumes of a /deferred handler that found its answer not ready yet.
 	deferred_waits: int,
-	// The thread that answered a /deferred request is not the connection's.
 	answered_elsewhere: bool,
-	// /deferred-slow: the connection's resumes while its handler waited.
 	slow_resumes: int,
-	// Handlers called once more because their connection ended the request.
 	closed_calls: int,
-	// Every connection's settings, and a send buffer size its socket asks
-	// for (zero: the system's).
 	config:      async.H1_Server_Config,
 	send_buffer: int,
 	ready:       sync.Sema,
@@ -88,20 +74,15 @@ H1_Site_Conn :: struct {
 	sum:        u32,
 	body:       [4096]u8,
 	reply:      [64]u8,
-	// After a 101: the bytes of "ping" seen so far, and "pong" written.
 	tunnel:     [4]u8,
 	tunnel_in:  int,
 	tunnel_out: int,
-	// /deferred: the answer another thread computes, and the Deferred that
-	// wakes this task when it is ready.
 	deferred:   async.Deferred,
 	waiting:    bool,
 	answer:     [64]u8,
 	answer_n:   int,
-	// Resumes of the connection task; their count when a wait began.
 	resumes:    int,
 	resumes_at: int,
-	// http1_rate_test.odin's routes: /late-upload waited, /stream's octets.
 	late:       bool,
 	streamed:   int,
 	finished:   sync.Sema,
@@ -234,7 +215,6 @@ h1_site_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 				return result
 			}
 			if up, upgraded := async.h1_server_detach(&c.conn); upgraded {
-				// Bytes the client sent behind the request start the tunnel.
 				c.tunnel_in = copy(c.tunnel[:], up.prefetched)
 				sync.atomic_add(&c.site.upgrades, 1)
 				c.step = .Tunnel
@@ -270,7 +250,6 @@ h1_site_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 	}
 }
 
-// After a 101: read "ping" (prefetched bytes first), answer "pong".
 h1_site_tunnel :: proc(c: ^H1_Site_Conn) -> (async.Resume_Result, bool) {
 	for c.tunnel_in < len(c.tunnel) {
 		n, error := async.stream_read(&c.stream, c.tunnel[c.tunnel_in:], {})
@@ -296,13 +275,9 @@ h1_site_tunnel :: proc(c: ^H1_Site_Conn) -> (async.Resume_Result, bool) {
 	return .Yield, true
 }
 
-// Routes: /upload reads the body and answers "<bytes> <checksum>"; /chunked
-// answers in three chunks of unknown length; /tunnel upgrades; any other path
-// answers with itself.
 h1_site_handler :: proc(conn: ^async.H1_Server, request: ^async.H1_Request, user: rawptr) -> async.Resume_Result {
 	c := cast(^H1_Site_Conn)user
 	if request.closed {
-		// The connection ended while the request was held: the last call.
 		c.in_request = false
 		sync.atomic_add(&c.site.closed_calls, 1)
 		return .Done
@@ -356,7 +331,7 @@ h1_site_handler :: proc(conn: ^async.H1_Server, request: ^async.H1_Request, user
 		return .Done
 	}
 	if path == "/gzip" {
-		encoded := async.coding_encode_smaller(.Gzip, transmute([]u8)string(H1_GZIP_TEXT), runtime.heap_allocator())
+		encoded, _ := async.coding_encode_smaller(.Gzip, transmute([]u8)string(H1_GZIP_TEXT), runtime.heap_allocator())
 		defer delete(encoded, runtime.heap_allocator())
 		assert(len(encoded) > 0)
 		h1_site_respond(conn, c, request, {string(encoded)}, i64(len(encoded)), {{"Content-Encoding", "gzip"}})
@@ -381,11 +356,6 @@ h1_site_handler :: proc(conn: ^async.H1_Server, request: ^async.H1_Request, user
 	return .Done
 }
 
-// The /gzip- routes, each H1_GZIP_TEXT gzip-coded with Content-Encoding:
-// gzip: -chunked in two chunks; -twice coded twice under one coding (the
-// client decodes once and reads the inner gzip); -short without its last
-// four octets (ISIZE), within its Content-Length; -corrupt with a CRC32
-// octet flipped.
 h1_site_gzip :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^async.H1_Request, path: string) {
 	allocator := runtime.heap_allocator()
 	encoded := h1_gzip(transmute([]u8)string(H1_GZIP_TEXT))
@@ -410,7 +380,6 @@ h1_site_gzip :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^async.H
 	}
 }
 
-// input gzip-coded by a Body_Encoder, smaller or not, on the process heap.
 h1_gzip :: proc(input: []u8) -> []u8 {
 	output := make([dynamic]u8, runtime.heap_allocator())
 	e: async.Body_Encoder
@@ -433,7 +402,6 @@ h1_gzip :: proc(input: []u8) -> []u8 {
 H1_GZIP_TEXT :: "a gzip body, decoded by the client facade; " + "a gzip body, decoded by the client facade; " + "a gzip body, decoded by the client facade; " + "a gzip body, decoded by the client facade."
 H1_DEFERRED_ANSWER :: "answered from another thread"
 
-// What the other thread of a /deferred request holds.
 H1_Deferred_Job :: struct {
 	producer: async.Deferred_Producer,
 	conn:     ^H1_Site_Conn,
@@ -441,10 +409,6 @@ H1_Deferred_Job :: struct {
 	pause:    time.Duration,
 }
 
-// /deferred: the answer is computed on another thread. The handler begins a
-// Deferred on the connection's task (h1_server_task) and returns .Waiting
-// until the thread completes it; the completion wakes the task, the
-// connection resumes the handler, and the handler answers.
 h1_site_deferred :: proc(
 	conn: ^async.H1_Server,
 	c: ^H1_Site_Conn,
@@ -460,7 +424,7 @@ h1_site_deferred :: proc(
 		assert(produced == nil)
 		job := new(H1_Deferred_Job, runtime.heap_allocator())
 		job^ = {producer, c, async.h1_server_task(conn), pause}
-		thread.run_with_poly_data(job, proc(job: ^H1_Deferred_Job) {
+		e2e_detach(job, proc(job: ^H1_Deferred_Job) {
 			time.sleep(job.pause)
 			c := job.conn
 			if !async.is_current_task(job.task) {
@@ -475,7 +439,6 @@ h1_site_deferred :: proc(
 		return .Waiting
 	}
 	if !async.deferred_poll(&c.deferred) {
-		// A spurious resume: the answer is not ready yet.
 		sync.atomic_add(&c.site.deferred_waits, 1)
 		return .Waiting
 	}
@@ -512,8 +475,6 @@ h1_site_respond :: proc(
 	assert(async.h1_respond(conn, &c.x) == nil)
 }
 
-// /early: a 413 with an H1_EARLY_PAGE body, answered before a byte of the
-// request body was read, so the connection closes after it.
 h1_site_early :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn) {
 	c.in_request = false
 	allocator := runtime.heap_allocator()
@@ -531,29 +492,20 @@ h1_site_early :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn) {
 	assert(async.h1_respond(conn, &c.x) == nil)
 }
 
-// The body of an /early answer: more than loopback takes in at once from a
-// server whose client does not read yet.
 H1_EARLY_PAGE :: 256 * 1024
 
-// What an early-answer client saw: the whole answer, then the end (clean),
-// the whole answer, then a failed read (reset), or less than the answer
-// (lost).
 Early_Outcome :: enum {
 	Clean,
 	Reset,
 	Lost,
 }
 
-// One client of an early answer over plain TCP: it sends head, then up to 17
-// blocks of 16 KiB of a body the server never reads (a send that fails ends
-// that), then reads until the end. The answer must be status with a body of
-// expected.
 early_tcp_round :: proc(endpoint: net.Endpoint, head: string, status: string, expected: string) -> (Early_Outcome, int, net.Network_Error) {
 	client, dialed := e2e_dial_tcp(endpoint)
 	if dialed != nil {
 		return .Lost, 0, dialed
 	}
-	defer net.close(client)
+	defer e2e_close_tcp(client)
 	_ = net.set_option(client, .Receive_Timeout, 10 * time.Second)
 	_ = net.set_option(client, .Send_Timeout, 10 * time.Second)
 	body: [16 * 1024]u8
@@ -564,7 +516,6 @@ early_tcp_round :: proc(endpoint: net.Endpoint, head: string, status: string, ex
 		return .Lost, 0, sent
 	}
 	for _ in 0 ..< 17 {
-		// The server may already have answered and closed.
 		if _, more := net.send_tcp(client, body[:]); more != nil {
 			break
 		}
@@ -598,12 +549,6 @@ early_outcome :: proc(text: string, status: string, expected: string, failed: bo
 	return .Reset if failed else .Clean
 }
 
-// A standalone H1_Server answers 413 while its client still
-// uploads (RFC 9112 section 9.6) and closes the Stream itself with
-// stream_close: the close reads out what the client still sends, so every
-// client reads the whole 413 and then the end. Closed with that input unread,
-// the socket would answer with a reset, which can cost the client the part of
-// the answer it had not read yet.
 @(test)
 h1_server_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -652,8 +597,6 @@ h1_end_runtime :: proc(t: ^testing.T, r: ^async.Runtime) {
 	free(r, runtime.heap_allocator())
 }
 
-// A handler that waits 200 ms on a Deferred over plain TCP: the connection
-// sleeps until the completion wakes it, rather than yielding all along.
 @(test)
 h1_server_sleeps_while_a_handler_waits :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -680,7 +623,7 @@ h1_server_sleeps_while_a_handler_waits :: proc(t: ^testing.T) {
 		}
 		answer := string(buffer[:total])
 		testing.expectf(t, strings.has_prefix(answer, "HTTP/1.1 200") && strings.has_suffix(answer, H1_DEFERRED_ANSWER), "answer: %q", answer)
-		net.close(socket)
+		e2e_close_tcp(socket)
 	}
 	h1_site_stop(t, site)
 	h1_site_free(site)
@@ -690,7 +633,6 @@ h1_server_sleeps_while_a_handler_waits :: proc(t: ^testing.T) {
 	testing.expectf(t, resumes >= 0 && resumes < 20, "%d connection resumes while the handler waited", resumes)
 }
 
-// curl fetches three URLs in one call over one kept-alive connection.
 @(test)
 h1_server_keeps_alive_for_curl :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -729,14 +671,12 @@ h1_server_keeps_alive_for_curl :: proc(t: ^testing.T) {
 	h1_end_runtime(t, r)
 }
 
-// One raw client of a site over plain TCP: sends request, then reads until the
-// server closes.
 h1_raw_round :: proc(t: ^testing.T, port: int, request: string, location := #caller_location) -> string {
 	socket, dialed := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	if !testing.expectf(t, dialed == nil, "dial: %v", dialed, loc = location) {
 		return ""
 	}
-	defer net.close(socket)
+	defer e2e_close_tcp(socket)
 	assert(net.set_option(socket, .Receive_Timeout, 5 * time.Second) == .None)
 	sent, send_error := net.send_tcp(socket, transmute([]u8)request)
 	testing.expect(t, send_error == nil && sent == len(request), "request sent", loc = location)
@@ -753,10 +693,6 @@ h1_raw_round :: proc(t: ^testing.T, port: int, request: string, location := #cal
 	return string(buffer[:h1_strip_dates(buffer, total)])
 }
 
-// Removes from buffer[:n], in place, the "Date: <IMF-fixdate>\r\n" line that
-// follows each status line (every final response carries one, RFC 9110
-// section 6.6.1), so a test can compare the rest byte for byte; a Date line
-// of another shape stays and fails the comparison. Returns the new length.
 h1_strip_dates :: proc(buffer: []u8, n: int) -> int {
 	DATE_LINE :: len("Date: Sun, 06 Nov 1994 08:49:37 GMT\r\n")
 	n := n
@@ -780,9 +716,6 @@ h1_strip_dates :: proc(buffer: []u8, n: int) -> int {
 	return n
 }
 
-// An h2c upgrade request (Upgrade: h2c with HTTP2-Settings) is served as plain
-// HTTP/1.1: the server never switches on its own, the handler answers it as
-// any request, and the connection serves the next request too.
 @(test)
 h1_server_serves_an_h2c_upgrade_request_as_http_1_1 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -811,8 +744,6 @@ h1_server_serves_an_h2c_upgrade_request_as_http_1_1 :: proc(t: ^testing.T) {
 	h1_end_runtime(t, r)
 }
 
-// Garbage ahead of a request line is answered 400 and closes that connection
-// alone: the listener goes on serving the next one.
 @(test)
 h1_server_survives_garbage_before_a_request :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -838,8 +769,6 @@ h1_server_survives_garbage_before_a_request :: proc(t: ^testing.T) {
 	h1_end_runtime(t, r)
 }
 
-// curl uploads a chunked body, then one behind Expect: 100-continue, which the
-// server releases with a 100 at its first body read.
 @(test)
 h1_server_reads_curl_uploads :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -865,13 +794,11 @@ h1_server_reads_curl_uploads :: proc(t: ^testing.T) {
 	data := fmt.tprintf("@%s", file)
 
 	exit, stdout, stderr, ran := h1_execute(
-		// An empty Expect stops curl from asking for a 100 itself.
 		{"curl", "--http1.1", "-sS", "--max-time", "30", "-H", "Transfer-Encoding: chunked", "-H", "Expect:", "--data-binary", data, url},
 	)
 	testing.expectf(t, ran && exit == 0, "chunked upload: %d %s", exit, stderr)
 	testing.expect_value(t, stdout, expected)
 
-	// A long expect100-timeout: without the server's 100 curl would stall.
 	exit, stdout, stderr, ran = h1_execute(
 		{
 			"curl",
@@ -899,7 +826,6 @@ h1_server_reads_curl_uploads :: proc(t: ^testing.T) {
 	h1_end_runtime(t, r)
 }
 
-// One exchange of the client script.
 H1_Spec :: struct {
 	method:  http.Method,
 	path:    string,
@@ -916,12 +842,9 @@ H1_Result :: struct {
 	body_n:   int,
 	reusable: bool,
 	error:    async.Error,
-	// h1_exchange_failure.
 	failure:  async.Error,
 }
 
-// A client task: dials, runs specs one after another on one Stream while it
-// stays reusable, and after a 101 sends "ping" and reads "pong".
 H1_Client :: struct {
 	task:       async.Task,
 	r:          ^async.Runtime,
@@ -1130,7 +1053,6 @@ h1_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 			return .Done
 		}
 
-		// An exchange call returned error.
 		if error == .Pending {
 			wait := async.h1_exchange_wait(&c.x)
 			switch wait {
@@ -1169,13 +1091,6 @@ h1_client_run :: proc(t: ^testing.T, c: ^H1_Client, r: ^async.Runtime) {
 	testing.expect(t, sync.sema_wait_with_timeout(&c.finished, 30 * time.Second))
 }
 
-// The client's gzip paths on the wire. A HEAD of a coded resource reads no
-// body (RFC 9110 section 9.3.2); a body coded twice under one Content-Encoding
-// is decoded once; a chunked coded body decodes and leaves the connection
-// reusable for the next request. A body cut short of its trailer fails
-// .Truncated and a CRC32 that does not match fails .Checksum_Mismatch (RFC
-// 1952 section 2.3.1), each as Content_Decoding_Failed with the connection
-// not reused.
 @(test)
 h1_client_gzip_bodies :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1245,9 +1160,6 @@ h1_client_gzip_bodies :: proc(t: ^testing.T) {
 	h1_end_runtime(t, r)
 }
 
-// The client facade against the server facade: a length response, a chunked
-// one and a pushed upload reuse one connection; an upgrade then hands both
-// sides the Stream, and bytes flow both ways after the 101.
 @(test)
 h1_client_against_server :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1286,8 +1198,6 @@ h1_client_against_server :: proc(t: ^testing.T) {
 		{200, 2, "/a", true, .Identity},
 		{200, -1, "chunked response body", true, .Identity},
 		{200, i64(len(upload_answer)), upload_answer, true, .Identity},
-		// Content-Length counts the gzip octets: a decoded body's length is
-		// unknown, as over HTTP/2 and HTTP/3.
 		{200, -1, H1_GZIP_TEXT, true, .Gzip},
 		{200, i64(len(H1_DEFERRED_ANSWER)), H1_DEFERRED_ANSWER, true, .Identity},
 		{101, 0, "", false, .Identity},
@@ -1316,8 +1226,6 @@ h1_client_against_server :: proc(t: ^testing.T) {
 	h1_end_runtime(t, r)
 }
 
-// Malformed responses from a raw TCP peer fail the exchange with
-// Protocol_Failed and the reason, and are never reusable.
 @(test)
 h1_client_rejects_malformed_responses :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1327,11 +1235,7 @@ h1_client_rejects_malformed_responses :: proc(t: ^testing.T) {
 		failure:  async.HTTP_Error,
 	} {
 		{"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", .Unsupported_Transfer_Encoding},
-		// Transfer-Encoding overrides Content-Length (RFC 9112 section 6.3):
-		// the body is read as chunked, and this one never ends.
 		{"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", .Unexpected_EOF},
-		// An obs-fold is unfolded (RFC 9112 section 5.2), but whitespace
-		// right after the status line folds into no field.
 		{"HTTP/1.1 200 OK\r\n folded\r\nX: a\r\n\r\n", .Invalid_Header},
 		{"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc", .Unexpected_EOF},
 		{"HTTP/1.1 200 OK\r\nContent-Length: 99999999999\r\n\r\n", .Body_Oversized},
@@ -1363,11 +1267,9 @@ h1_client_rejects_malformed_responses :: proc(t: ^testing.T) {
 			have += n
 		}
 		_, _ = net.send_tcp(peer, transmute([]u8)test.response)
-		net.close(peer)
+		e2e_close_tcp(peer)
 		testing.expect(t, sync.sema_wait_with_timeout(&c.finished, 10 * time.Second))
 		got := &c.results[0]
-		// A body over its limit is a bound reached (docs/errors.md, row 7); the
-		// rest is invalid peer data (row 19).
 		want := async.Error(.Capacity) if test.failure == .Body_Oversized else async.Error(net.Connection_Error.Protocol_Failed)
 		testing.expectf(t, got.error == want, "%q: error %v", test.response, got.error)
 		testing.expectf(t, got.failure == test.failure, "%q: failure %v", test.response, got.failure)

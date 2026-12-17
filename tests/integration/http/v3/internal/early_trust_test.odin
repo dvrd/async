@@ -55,7 +55,9 @@ early_pool_trust_policy_isolation_and_root_snapshot_lifetime :: proc(t: ^testing
 		authority = "synthetic.invalid",
 	}
 
-	result := pool_exchange_request(
+	result: Client_Result
+	pool_exchange_request(
+		&result,
 		&pool,
 		{net.IP4_Loopback, port},
 		"synthetic.invalid",
@@ -66,8 +68,6 @@ early_pool_trust_policy_isolation_and_root_snapshot_lifetime :: proc(t: ^testing
 	testing.expect_value(t, result.error, .None)
 	testing.expect_value(t, result.status, 200)
 	original := pool.slots[0].client
-	// Simulate the caller destroying its HTTPClient/root pool while a pooled
-	// transport survives. Session scope must use only its admitted digest.
 	scope_snapshot := client_session_scope(original)
 	tls.cert_pool_destroy(&first)
 	session := tls.Session {
@@ -80,7 +80,6 @@ early_pool_trust_policy_isolation_and_root_snapshot_lifetime :: proc(t: ^testing
 		alpn_len       = 2,
 		roots_identity = original.roots_identity,
 		quic_port      = u16(port),
-		// A QUIC session carries the expiry of the leaf its connection verified.
 		peer_not_after = time.time_add(time.now(), time.Hour),
 	}
 
@@ -89,7 +88,8 @@ early_pool_trust_policy_isolation_and_root_snapshot_lifetime :: proc(t: ^testing
 	session.ticket[0] = 1
 	testing.expect(t, tls.quic_session_scope_matches(&session, scope_snapshot, time.now()))
 	tls.session_clear(&session)
-	result = pool_exchange_request(
+	pool_exchange_request(
+		&result,
 		&pool,
 		{net.IP4_Loopback, port},
 		"synthetic.invalid",
@@ -100,7 +100,9 @@ early_pool_trust_policy_isolation_and_root_snapshot_lifetime :: proc(t: ^testing
 	testing.expect_value(t, result.error, .None)
 	testing.expect(t, pool.slots[0].client == original)
 	testing.expect_value(t, result.handshakes, 1)
-	denied := pool_exchange_request(
+	denied: Client_Result
+	pool_exchange_request(
+		&denied,
 		&pool,
 		{net.IP4_Loopback, port},
 		"synthetic.invalid",

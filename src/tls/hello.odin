@@ -7,32 +7,42 @@ import "core:crypto/mlkem"
 import "core:net"
 import "core:strings"
 
-// ClientHello wire format
-
-// Handshake_Type, Extension_Type, Cipher_Suite, Named_Group and
-// Signature_Scheme are the declarations in internal.odin. The values below are the ones this client needs that
-// those enumerations do not name.
-
-// extended_master_secret, RFC 7627. Offered only for the TLS 1.2 fallback.
 EXTENSION_EXTENDED_MASTER_SECRET :: Extension_Type(23)
 
 VERSION_TLS_1_3 :: cast(u16)0x0304
 MAX_SERVER_NAME_SIZE :: 253
-// Includes the four-byte handshake header; excludes the record header.
-// The extra 32 bytes cover the dual TLS 1.3/1.2 offer used by the live
-// handshake. client_hello_encode itself stays the TLS 1.3-only profile.
-// MAX_RESUMPTION_EXTENSION fits one psk_dhe_ke offer and no early_data.
-// The extra 4 bytes are the empty early_data extension used only when opted in.
-// The Upstream offer replaces the fixed 139-byte TLS 1.3 part by
-// MAX_UPSTREAM_OFFER_SIZE: three suites, every upstream signature scheme and
-// a key share for each of the five groups.
-MAX_CLIENT_HELLO_SIZE :: MAX_UPSTREAM_OFFER_SIZE + MAX_SERVER_NAME_SIZE + 6 + MAX_ALPN_OFFER_BYTES + 32 + MAX_RESUMPTION_EXTENSION + 4
+MAX_CLIENT_HELLO_SIZE :: MAX_UPSTREAM_OFFER_SIZE +
+	MAX_SERVER_NAME_SIZE +
+	6 +
+	MAX_ALPN_OFFER_BYTES +
+	32 +
+	MAX_RESUMPTION_EXTENSION +
+	4
 
-// Header, version, random, session id, suites, compression, extension
-// length, supported_versions, server_name framing, signature_algorithms,
-// supported_groups, key_share, renegotiation_info and ec_point_formats for
-// the Upstream offer.
-MAX_UPSTREAM_OFFER_SIZE :: 4 + 2 + 32 + 1 + LEGACY_SESSION_ID_SIZE + 2 + 2 * 3 + 2 + 2 + 7 + 9 + 6 + 2 * 16 + 6 + 2 * 5 + 6 + 5 * 4 + 1216 + 56 + 97 + 32 + 65 + 5 + 6
+MAX_UPSTREAM_OFFER_SIZE :: 4 +
+	2 +
+	32 +
+	1 +
+	LEGACY_SESSION_ID_SIZE +
+	2 +
+	2 * 3 +
+	2 +
+	2 +
+	7 +
+	9 +
+	6 +
+	2 * 16 +
+	6 +
+	2 * 5 +
+	6 +
+	5 * 4 +
+	1216 +
+	56 +
+	97 +
+	32 +
+	65 +
+	5 +
+	6
 
 Client_Hello :: struct {
 	server_name:       string,
@@ -41,17 +51,12 @@ Client_Hello :: struct {
 	alpn_protocols:    []string,
 }
 
-// Accept IP literals for certificate verification, but omit them from SNI.
-// DNS names must already be ASCII (use IDNA conversion before configuring).
-// A label may hold '_' as well as letters, digits and '-': hosts named
-// with one exist, and RFC 2181 section 11 lets a DNS label hold any byte.
 server_name_valid :: proc(server_name: string) -> bool {
 	name := server_name
 
 	if len(name) == 0 do return false
 
 	if strings.contains(name, ":") {
-		// Accept bare IPv6, excluding bracketed endpoints and IPv4:port.
 		_, valid_ipv6 := net.parse_ip6_address(name)
 
 		return valid_ipv6 && name[0] != '['
@@ -76,7 +81,11 @@ server_name_valid :: proc(server_name: string) -> bool {
 			continue
 		}
 
-		if !((c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') || c == '-' || c == '_') {
+		if !(
+			(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') ||
+				c == '-' ||
+				c == '_'
+		) {
 			return false
 		}
 
@@ -89,9 +98,6 @@ server_name_valid :: proc(server_name: string) -> bool {
 	return label_size > 0 && name[len(name) - 1] != '-'
 }
 
-// RFC 8446 sections 4.1.2 and 4.2. Pure encoding: randomness and key generation
-// belong to the connection. This initial profile has no resumption or
-// middlebox compatibility session ID. dst must not alias the hello fields.
 engine_client_hello_encode :: proc(
 	dst: []u8,
 	hello: Client_Hello,
@@ -117,8 +123,16 @@ engine_client_hello_encode :: proc(
 
 	if len(name) > 0 do sni_size = 9 + len(name)
 
-	// supported_versions, groups, signatures, certificate signatures, key_share.
-	extensions_size := sni_size + 7 + 6 + 2 * len(COMPATIBLE_GROUPS_LISTED) + 6 + 2 * len(COMPATIBLE_SIGNATURE_SCHEMES) + 6 + 2 * len(COMPATIBLE_HELLO_SIGNATURE_SCHEMES) + 42
+	extensions_size :=
+		sni_size +
+		7 +
+		6 +
+		2 * len(COMPATIBLE_GROUPS_LISTED) +
+		6 +
+		2 * len(COMPATIBLE_SIGNATURE_SCHEMES) +
+		6 +
+		2 * len(COMPATIBLE_HELLO_SIGNATURE_SCHEMES) +
+		42
 
 	if alpn_size > 0 { extensions_size += 6 + alpn_size }
 	body_size := 43 + extensions_size
@@ -135,11 +149,11 @@ engine_client_hello_encode :: proc(
 	hello_put_u16(dst, &written, cast(u16)LEGACY_TLS_1_2)
 	for value, i in hello.random do dst[written + i] = value
 	written += 32
-	dst[written] = 0 // Empty legacy_session_id.
+	dst[written] = 0
 	written += 1
 	hello_put_u16(dst, &written, 2)
 	hello_put_u16(dst, &written, cast(u16)Cipher_Suite.TLS_AES_128_GCM_SHA256)
-	dst[written] = 1 // One legacy compression method: null.
+	dst[written] = 1
 	dst[written + 1] = 0
 	written += 2
 	hello_put_u16(dst, &written, cast(u16)extensions_size)
@@ -174,13 +188,10 @@ client_hello_extensions_encode :: proc(dst: []u8, hello: Client_Hello, at: ^int)
 	dst[at^] = 2
 	at^ += 1
 	hello_put_u16(dst, at, VERSION_TLS_1_3)
-	// The groups of the TCP offer, with one X25519 share: a server that takes
-	// another asks for its share with a HelloRetryRequest.
 	hello_put_extension(dst, at, .Supported_Groups, 2 + 2 * len(COMPATIBLE_GROUPS_LISTED))
 	hello_put_u16(dst, at, u16(2 * len(COMPATIBLE_GROUPS_LISTED)))
 	for group in COMPATIBLE_GROUPS_LISTED do hello_put_u16(dst, at, u16(group))
 
-	// PKCS#1 is allowed for certificate signatures, but not CertificateVerify.
 	signature_extensions := [?]Extension_Type{ .Signature_Algorithms, .Signature_Algorithms_Cert }
 
 	for extension in signature_extensions {
@@ -203,15 +214,6 @@ client_hello_extensions_encode :: proc(dst: []u8, hello: Client_Hello, at: ^int)
 	at^ += 32
 }
 
-// First flight for the live client. TLS 1.3 stays preferred: supported_versions
-// lists 1.3 before 1.2, and the only key share is X25519; COMPATIBLE_GROUPS_LISTED
-// names the groups a HelloRetryRequest may ask a share for. TLS 1.2 is the
-// same connection when the peer selects one of the two AES-128-GCM ECDHE
-// suites. Without tls12 the hello offers TLS 1.3 alone: no TLS 1.2 suite,
-// version or extension (ec_point_formats, extended_master_secret,
-// renegotiation_info). session_id is the legacy session id (RFC 8446
-// appendix D.4, middlebox compatibility mode), at most 32 bytes. A resumption
-// PSK is appended later, without early_data. client_hello_encode is unchanged.
 compatible_client_hello_encode :: proc(
 	dst: []u8,
 	hello: Client_Hello,
@@ -249,14 +251,11 @@ compatible_client_hello_encode :: proc(
 
 	schemes := COMPATIBLE_HELLO_SIGNATURE_SCHEMES
 	groups := COMPATIBLE_GROUPS_LISTED
-	// versions, groups, points, signatures, certificate signatures, key share,
-	// extended master secret, renegotiation info.
 	signatures_size := 6 + 2 * len(schemes)
 	extensions_size := sni_size + 9 + 6 + 2 * len(groups) + 6 + 2 * signatures_size + 42 + 4 + 5
 	suites := 3
 
 	if !tls12 {
-		// One version, no points, extended master secret or renegotiation info.
 		extensions_size -= 2 + 6 + 4 + 5
 		suites = 1
 	}
@@ -265,7 +264,6 @@ compatible_client_hello_encode :: proc(
 		extensions_size += 6 + alpn_size
 	}
 
-	// version, random, session, the ciphers, null compression, extensions.
 	body_size := 41 + len(session_id) + 2 * suites + extensions_size
 
 	if len(dst) < 4+body_size {
@@ -377,16 +375,6 @@ compatible_client_hello_encode :: proc(
 	return at, nil
 }
 
-// First flight of the Upstream offer, laid out as upstream's ClientHello:
-// session_id as the legacy session id (middlebox compatibility), suites in
-// the given order, then supported_versions (1.3 only), server_name,
-// SIGNATURE_SCHEMES, every group of keys, its key share, ALPN,
-// renegotiation_info and ec_point_formats. hello.x25519_public_key is
-// ignored: the shares come from keys.
-//
-// verbatim is how upstream's client treats its arguments: the name is sent
-// as given unless it is an IP address (an empty name sends no server_name),
-// and the number of ALPN names is not limited.
 upstream_client_hello_encode :: proc(
 	dst: []u8,
 	hello: Client_Hello,
@@ -435,7 +423,16 @@ upstream_client_hello_encode :: proc(
 		shares_size += 4 + named_group_share_size(group, false)
 	}
 
-	extensions_size := 7 + 6 + 2 * len(SIGNATURE_SCHEMES) + 6 + 2 * len(groups) + 6 + shares_size + 5 + 6
+	extensions_size :=
+		7 +
+		6 +
+		2 * len(SIGNATURE_SCHEMES) +
+		6 +
+		2 * len(groups) +
+		6 +
+		shares_size +
+		5 +
+		6
 
 	if len(name) > 0 {
 		extensions_size += 9 + len(name)
@@ -469,7 +466,7 @@ upstream_client_hello_encode :: proc(
 		hello_put_u16(dst, &at, u16(suite))
 	}
 
-	dst[at] = 1 // One legacy compression method: null.
+	dst[at] = 1
 	dst[at + 1] = 0
 	at += 2
 	hello_put_u16(dst, &at, u16(extensions_size))
@@ -520,7 +517,6 @@ upstream_client_hello_encode :: proc(
 		}
 	}
 
-	// TLS 1.2 backward compatibility, as upstream sends it.
 	hello_put_extension(dst, &at, .Renegotiaton_Info, 1)
 	dst[at] = 0
 	at += 1
@@ -547,45 +543,33 @@ hello_put_extension :: proc(dst: []u8, at: ^int, extension: Extension_Type, size
 	hello_put_u16(dst, at, cast(u16)size)
 }
 
-// Offset of ClientHello.random in the handshake message: header, legacy_version.
 CLIENT_HELLO_RANDOM_OFFSET :: 4 + 2
 
-// ServerHello wire format
-
-// Our offer has an empty session ID, one cipher, and one key share. A full
-// handshake response is 90 bytes. Resumption adds a 6-byte pre_shared_key
-// extension and no early_data, so the cap is 96 including the handshake header.
 MAX_SERVER_HELLO_SIZE :: 96
-// The Compatible offer over TCP: the echoed 32-byte session id and, after a
-// HelloRetryRequest, a P-384 share (97 bytes) where X25519 has 32.
 MAX_COMPATIBLE_SERVER_HELLO_SIZE :: MAX_SERVER_HELLO_SIZE + LEGACY_SESSION_ID_SIZE + 97 - 32
-// The same message with the echoed session id and the largest key_share of
-// the Upstream offer.
-MAX_UPSTREAM_SERVER_HELLO_SIZE :: MAX_SERVER_HELLO_SIZE + LEGACY_SESSION_ID_SIZE - 32 + MAX_KEY_SHARE_SIZE
+MAX_UPSTREAM_SERVER_HELLO_SIZE :: MAX_SERVER_HELLO_SIZE +
+	LEGACY_SESSION_ID_SIZE -
+	32 +
+	MAX_KEY_SHARE_SIZE
 
 Server_Hello :: struct {
 	random:            [32]u8,
 	version:           u16,
 	cipher_suite:      Cipher_Suite,
-	// Set when the server selected X25519.
 	x25519_public_key: [32]u8,
-	// True only when decode was asked to allow resumption identity 0.
 	psk_selected:      bool,
-	// The selected group and the server's share for it.
 	group:             Named_Group,
 	key_share:         [MAX_KEY_SHARE_SIZE]u8,
 	key_share_size:    int,
 }
 
-// RFC 8446 sections 4.1.3, 4.1.4, 4.2.1, and 4.2.8. Validates against the
-// fixed offer in client_hello_encode. This does not authenticate the peer.
-engine_server_hello_decode :: proc(wire: []u8, allow_psk: bool = false) -> (hello: Server_Hello, err: Error) {
+engine_server_hello_decode :: proc(
+	wire: []u8,
+	allow_psk: bool = false,
+) -> (hello: Server_Hello, err: Error) {
 	return server_hello_decode_offered(wire, COMPATIBLE_CIPHER_SUITES, COMPATIBLE_GROUPS, allow_psk)
 }
 
-// The same validation against an offer: the suite and the group must be ones
-// the client offered, the share must have the size of its group, and the
-// legacy session id must echo session_id (empty for the Compatible offer).
 server_hello_decode_offered :: proc(
 	wire: []u8,
 	suites: []Cipher_Suite,
@@ -643,8 +627,6 @@ server_hello_decode_offered :: proc(
 	return server_hello_extensions_decode(wire, &hello, allow_psk, groups, at + 5)
 }
 
-// Whether a ServerHello or HelloRetryRequest of at least 39 bytes carries
-// exactly session_id as its legacy_session_id_echo.
 hello_session_echoed :: proc(wire: []u8, session_id: []u8) -> bool {
 	if int(wire[38]) != len(session_id) || len(wire) < 39 + len(session_id) {
 		return false
@@ -723,7 +705,7 @@ server_hello_extensions_decode :: proc(
 			if group == .X25519 {
 				copy(hello.x25519_public_key[:], hello.key_share[:share_size])
 			}
-		case 41: // pre_shared_key, identity 0 only. Early data is not accepted here.
+		case 41:
 			if !allow_psk || psk_seen || size != 2 || hello_u16(wire, at) != 0 {
 				return {}, .Unsolicited_Extension
 			}
@@ -756,9 +738,6 @@ hello_u16 :: proc(wire: []u8, at: int) -> u16 {
 	return cast(u16)wire[at] << 8 | cast(u16)wire[at + 1]
 }
 
-// Structural locations only: this does not authorize a version, suite or group.
-// Keep the public TLS1.3 encoder and its output unchanged. Future larger offers
-// require a separate sizing decision before changing Conn's fixed capacities.
 Client_Hello_Layout :: struct {
 	session_size:                                                 int,
 	cipher_offset, cipher_size:                                   int,
@@ -766,8 +745,6 @@ Client_Hello_Layout :: struct {
 	has_cookie:                                                   bool,
 }
 
-// Bounded, allocation-free and read-only. Session IDs are structurally bounded;
-// callers still enforce the session policy of their particular handshake.
 client_hello_layout_decode :: proc(wire: []u8) -> (layout: Client_Hello_Layout, valid: bool) {
 	if len(wire) < 47 || len(wire) > MAX_CLIENT_HELLO_SIZE do return
 	if wire[0] != u8(Handshake_Type.Client_Hello) { return }
@@ -781,14 +758,12 @@ client_hello_layout_decode :: proc(wire: []u8) -> (layout: Client_Hello_Layout, 
 	if len(wire) - at < 2 do return
 	layout.cipher_size = int(hello_u16(wire, at))
 	at += 2
-	if layout.cipher_size == 0 || layout.cipher_size % 2 != 0 || layout.cipher_size > len(wire) - at {
-		return
-	}
+	if layout.cipher_size == 0 { return }
+	if layout.cipher_size % 2 != 0 { return }
+	if layout.cipher_size > len(wire) - at { return }
 
 	layout.cipher_offset = at
 	at += layout.cipher_size
-	// TLS1.3 permits only null compression. This is also the existing native
-	// TLS1.2 compatibility profile; do not accept an unimplemented compressor.
 	if len(wire) - at < 2 || wire[at] != 1 || wire[at + 1] != 0 do return
 	at += 2
 	if len(wire) - at < 2 do return
@@ -815,7 +790,11 @@ client_hello_layout_decode :: proc(wire: []u8) -> (layout: Client_Hello_Layout, 
 	return layout, true
 }
 
-client_hello_layout_has_cipher :: proc(wire: []u8, layout: Client_Hello_Layout, suite: u16) -> bool {
+client_hello_layout_has_cipher :: proc(
+	wire: []u8,
+	layout: Client_Hello_Layout,
+	suite: u16,
+) -> bool {
 	for at := layout.cipher_offset; at < layout.cipher_offset + layout.cipher_size; at += 2 {
 		if hello_u16(wire, at) == suite do return true
 	}
@@ -823,10 +802,12 @@ client_hello_layout_has_cipher :: proc(wire: []u8, layout: Client_Hello_Layout, 
 	return false
 }
 
-// Cookie may borrow HRR or CH1. Inputs may overlap each other, but neither may
-// overlap either output range: output assembly would otherwise clobber a future
-// read. Reject exact and partial overlap before any state or output mutation.
-client_hello_retry_inputs_disjoint :: proc(conn: ^Conn, retry, cookie: []u8, new_size: int) -> bool {
+client_hello_retry_inputs_disjoint :: proc(
+	conn: ^Conn,
+	retry,
+	cookie: []u8,
+	new_size: int,
+) -> bool {
 	hello := conn.retry_client_hello[:new_size]
 	transcript := conn.retry_transcript[:MAX_MESSAGE_HASH_SIZE + len(retry)]
 
@@ -836,34 +817,20 @@ client_hello_retry_inputs_disjoint :: proc(conn: ^Conn, retry, cookie: []u8, new
 		!bytes.alias(transcript, cookie)
 }
 
-// What a client offers in its first flight. One engine serves both; the
-// offer only selects the ClientHello and the answers it accepts.
 Client_Offer :: enum u8 {
-	// TLS_AES_128_GCM_SHA256 over one X25519 share, with the TLS 1.2 ECDHE
-	// AES-128-GCM fallback in the same hello. The zero value: the first
-	// flight of every Conn and Async_Conn configured before offers existed.
 	Compatible,
-	// Upstream's client: its three suites in its hardware-dependent order,
-	// a key share for each of SUPPORTED_GROUPS, SIGNATURE_SCHEMES, and
-	// TLS 1.3 only. Socket uses this offer.
 	Upstream,
 }
 
 @(rodata)
 COMPATIBLE_CIPHER_SUITES := []Cipher_Suite{ .TLS_AES_128_GCM_SHA256 }
 
-// The groups the Compatible offer sends a share for.
 @(rodata)
 COMPATIBLE_GROUPS := []Named_Group{ .X25519 }
 
-// The groups its supported_groups lists: a server that takes none of the
-// shared ones asks for a share of another with a HelloRetryRequest (RFC 8446
-// section 4.1.4). P-384 is what some public CAs' servers use.
 @(rodata)
 COMPATIBLE_GROUPS_LISTED := []Named_Group{ .X25519, .Secp256r1, .Secp384r1 }
 
-// The schemes accepted in a CertificateVerify, as Go's client accepts them:
-// ECDSA P-256 and P-384, RSA-PSS-RSAE with SHA-256/384/512 and Ed25519.
 @(rodata)
 COMPATIBLE_SIGNATURE_SCHEMES := []Signature_Scheme {
 	.Ecdsa_Secp256r1_Sha256,
@@ -874,9 +841,6 @@ COMPATIBLE_SIGNATURE_SCHEMES := []Signature_Scheme {
 	.Rsa_Pss_Rsae_Sha512,
 }
 
-// signature_algorithms of the TCP hello and signature_algorithms_cert of
-// both: those and PKCS#1 v1.5, which signs certificates (and a TLS 1.2
-// ServerKeyExchange) but never a TLS 1.3 CertificateVerify.
 @(rodata)
 COMPATIBLE_HELLO_SIGNATURE_SCHEMES := []Signature_Scheme {
 	.Ecdsa_Secp256r1_Sha256,
@@ -890,8 +854,6 @@ COMPATIBLE_HELLO_SIGNATURE_SCHEMES := []Signature_Scheme {
 	.Rsa_Pkcs1_Sha512,
 }
 
-// The largest key_share a server returns: the X25519MLKEM768 ciphertext and
-// X25519 public key.
 MAX_KEY_SHARE_SIZE :: 1088 + 32
 
 client_offer_cipher_suites :: proc(offer: Client_Offer) -> []Cipher_Suite {
@@ -906,7 +868,6 @@ client_offer_cipher_suites :: proc(offer: Client_Offer) -> []Cipher_Suite {
 	return CIPHER_SUITES
 }
 
-// The groups offered, each with a key share.
 client_offer_groups :: proc(offer: Client_Offer) -> []Named_Group {
 	if offer == .Compatible {
 		return COMPATIBLE_GROUPS
@@ -915,7 +876,6 @@ client_offer_groups :: proc(offer: Client_Offer) -> []Named_Group {
 	return SUPPORTED_GROUPS
 }
 
-// The schemes accepted in the server's CertificateVerify.
 client_offer_signature_schemes :: proc(offer: Client_Offer) -> []Signature_Scheme {
 	if offer == .Compatible {
 		return COMPATIBLE_SIGNATURE_SCHEMES
@@ -954,8 +914,6 @@ signature_scheme_offered :: proc(schemes: []Signature_Scheme, scheme: Signature_
 	return false
 }
 
-// Size of a group's key_share: the client's share, or the server's answer.
-// Zero for a group this package does not implement.
 named_group_share_size :: proc(group: Named_Group, server: bool) -> int {
 	#partial switch group {
 	case .X25519:
@@ -977,8 +935,6 @@ named_group_share_size :: proc(group: Named_Group, server: bool) -> int {
 	return 0
 }
 
-// Writes the client's key_share for group from its ephemeral keys; the
-// result borrows dst, which must hold named_group_share_size(group, false).
 client_key_share_bytes :: proc(keys: ^Ephemeral_Keys, group: Named_Group, dst: []u8) -> []u8 {
 	size := named_group_share_size(group, false)
 	share := dst[:size]
@@ -1001,13 +957,8 @@ client_key_share_bytes :: proc(keys: ^Ephemeral_Keys, group: Named_Group, dst: [
 	return share
 }
 
-// What a server engine is willing to select.
 Server_Offer :: enum u8 {
-	// X25519 or P-256: the zero value. Over TCP any of the three TLS 1.3
-	// suites; for a QUIC ClientHello TLS_AES_128_GCM_SHA256, what QUIC hosts
-	// need (they derive AES-128-GCM packet keys from 32-byte secrets).
 	Compatible,
-	// Any of upstream's three suites over any of SUPPORTED_GROUPS.
 	Upstream,
 }
 
@@ -1030,7 +981,6 @@ server_offer_cipher_suites :: proc(offer: Server_Offer) -> []Cipher_Suite {
 	return CIPHER_SUITES
 }
 
-// The suites conn offers: the offer's list, or the configured restriction.
 config_cipher_suites :: proc(config: ^Config) -> []Cipher_Suite {
 	if config.offer == .Upstream && len(config._cipher_suites) > 0 {
 		return config._cipher_suites
@@ -1047,35 +997,32 @@ config_groups :: proc(config: ^Config) -> []Named_Group {
 	return client_offer_groups(config.offer)
 }
 
-// A restriction is a duplicate-free subset of upstream's lists, and belongs
-// to the Upstream offer: the Compatible first flight is fixed.
 config_offer_valid :: proc(config: Config) -> bool {
 	if config.offer != .Upstream {
 		return len(config._cipher_suites) == 0 && len(config._groups) == 0
 	}
 
 	for suite, i in config._cipher_suites {
-		if !cipher_suite_offered(CIPHER_SUITES, suite) || cipher_suite_offered(config._cipher_suites[:i], suite) {
-			return false
-		}
+		if !cipher_suite_offered(CIPHER_SUITES, suite) { return false }
+		if cipher_suite_offered(config._cipher_suites[:i], suite) { return false }
 	}
 
 	for group, i in config._groups {
-		if !named_group_offered(SUPPORTED_GROUPS, group) || named_group_offered(config._groups[:i], group) {
-			return false
-		}
+		if !named_group_offered(SUPPORTED_GROUPS, group) { return false }
+		if named_group_offered(config._groups[:i], group) { return false }
 	}
 
 	return true
 }
 
-// A bounded client profile, below the RFC7301 wire vector limit. Names are
-// opaque bytes; each length prefix and name counts toward the list-byte cap.
 MAX_ALPN_PROTOCOLS :: 16
 MAX_ALPN_PROTOCOL_SIZE :: 255
 MAX_ALPN_OFFER_BYTES :: 1024
 
-alpn_protocols_size :: proc(protocols: []string, max_protocols: int = MAX_ALPN_PROTOCOLS) -> (int, bool) {
+alpn_protocols_size :: proc(
+	protocols: []string,
+	max_protocols: int = MAX_ALPN_PROTOCOLS,
+) -> (int, bool) {
 	if len(protocols) > max_protocols {
 		return 0, false
 	}
@@ -1129,20 +1076,19 @@ alpn_clear :: proc(conn: ^Conn) {
 	conn.alpn_selected_size = 0
 }
 
-// Opaque HTTP tokens. Matching them does not implement HTTP/2 or HTTP/3.
 ALPN_HTTP11 :: "http/1.1"
 ALPN_H2 :: "h2"
 ALPN_H3 :: "h3"
 
-// TCP is the record stack. QUIC is offer policy only: no packets and no records.
 ALPN_Transport :: enum {
 	TCP,
 	QUIC,
 }
 
-// No socket and no handshake. TCP allows a missing list (HTTP/1 fallback, with
-// no implicit h2/h3) or only http/1.1 and h2. QUIC allows exactly one "h3".
-engine_alpn_transport_offers :: proc(transport: ALPN_Transport, protocols: []string) -> Client_Error {
+engine_alpn_transport_offers :: proc(
+	transport: ALPN_Transport,
+	protocols: []string,
+) -> Client_Error {
 	if _, valid := alpn_protocols_size(protocols); !valid {
 		return .Invalid_ALPN
 	}
@@ -1167,7 +1113,6 @@ engine_alpn_transport_offers :: proc(transport: ALPN_Transport, protocols: []str
 	unreachable()
 }
 
-// The QUIC token must not be written as TLS records. Other names stay opaque.
 alpn_tcp_rejects_h3 :: proc(protocols: []string) -> Client_Error {
 	for protocol in protocols {
 		if protocol == ALPN_H3 {

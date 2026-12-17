@@ -4,7 +4,6 @@ import "base:runtime"
 import "core:testing"
 import async "shared:async"
 
-// Text with repeats and some noise, so each coding has work to do.
 coding_sample :: proc(size: int) -> []u8 {
 	words := [?]string{"alpha ", "beta ", "gamma ", "delta ", "epsilon\n"}
 	data := make([]u8, size, runtime.heap_allocator())
@@ -24,7 +23,6 @@ coding_sample :: proc(size: int) -> []u8 {
 	return data
 }
 
-// Encodes input through a Body_Encoder in uneven writes and small pulls.
 coding_encode :: proc(t: ^testing.T, coding: async.Coding, input: []u8) -> [dynamic]u8 {
 	output := make([dynamic]u8, runtime.heap_allocator())
 	e: async.Body_Encoder
@@ -51,8 +49,6 @@ coding_encode :: proc(t: ^testing.T, coding: async.Coding, input: []u8) -> [dyna
 	return output
 }
 
-// Decodes encoded through a Body_Decoder in small steps. Returns what was
-// produced and the first error.
 coding_decode :: proc(
 	t: ^testing.T,
 	coding: async.Coding,
@@ -87,7 +83,6 @@ coding_decode :: proc(
 	return output, .Invalid_State
 }
 
-// gzip and brotli bodies round trip through Body_Encoder and Body_Decoder.
 @(test)
 body_round_trips_through_encoder_and_decoder :: proc(t: ^testing.T) {
 	input := coding_sample(200_000)
@@ -103,14 +98,14 @@ body_round_trips_through_encoder_and_decoder :: proc(t: ^testing.T) {
 	}
 }
 
-// A body from coding_encode_smaller decodes to its input.
 @(test)
 encode_smaller_decodes_through_body_decoder :: proc(t: ^testing.T) {
 	input := coding_sample(50_000)
 	defer delete(input, runtime.heap_allocator())
 	for coding in ([]async.Coding{.Gzip, .Brotli}) {
 		for best in ([]bool{false, true}) {
-			encoded := async.coding_encode_smaller(coding, input, runtime.heap_allocator(), best)
+			encoded, encode_error := async.coding_encode_smaller(coding, input, runtime.heap_allocator(), best)
+			testing.expect_value(t, encode_error, nil)
 			defer delete(encoded, runtime.heap_allocator())
 			testing.expect(t, encoded != nil)
 			decoded, error := coding_decode(t, coding, encoded)
@@ -121,8 +116,6 @@ encode_smaller_decodes_through_body_decoder :: proc(t: ^testing.T) {
 	}
 }
 
-// A decoder stops at its size limit: a small body that expands past it fails
-// with Decoded_Limit, having produced no more than the limit.
 @(test)
 body_decoder_stops_at_its_size_limit :: proc(t: ^testing.T) {
 	zeros := make([]u8, 1 << 20, runtime.heap_allocator())

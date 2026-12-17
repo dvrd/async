@@ -8,12 +8,6 @@ import "core:sync"
 import "core:testing"
 import "core:encoding/hex"
 
-// libnghttp3 is the peer. These bytes are either that library's output or
-// RFC 9204 appendix B literals. This package does not encode them first.
-
-// temp_path names a file in the run's own temporary directory. The harness
-// gives every run its own TMPDIR, so concurrent runs and worktrees never share
-// a file. The path lives in the temporary allocator.
 temp_path :: proc(name: string) -> string {
 	tmp := os.get_env("TMPDIR", context.temp_allocator)
 
@@ -65,11 +59,7 @@ hex_text :: proc(dst: []u8, src: []u8) -> string {
 	return string(dst[:len(src) * 2])
 }
 
-// The peer is one binary at one path: tests run concurrently, so one of them
-// builds it while the others wait, and none execs it while it is written.
-@(private = "file")
 peer_once: sync.Once
-@(private = "file")
 peer_built: bool
 
 peer_build :: proc(t: ^testing.T) -> bool {
@@ -82,7 +72,6 @@ peer_build :: proc(t: ^testing.T) -> bool {
 	return peer_built
 }
 
-@(private = "file")
 peer_build_once :: proc() {
 	flags, _ := interop_library(nil, .Nghttp3)
 	command: [dynamic]string
@@ -373,7 +362,6 @@ h3_nghttp3_peer :: proc(t: ^testing.T) {
 	}
 	expect_same_fields(t, peer[:peer_count], request[:])
 
-	// RFC 9204 appendix B.1 and B.2. Literals, not output from headers_encode.
 	b1 := [?]Field{{":path", "/index.html", false}}
 	b1_ours, b1_count, b1_ok := decode_peer_block(
 		t,
@@ -518,7 +506,6 @@ h3_nghttp3_peer :: proc(t: ^testing.T) {
 	expect_same_fields(t, back_fields[:back_count], custom_request[:])
 }
 
-@(private)
 qpack_feed :: proc(table: ^Table, src, scratch: []u8, limits: Limits) -> Error {
 	rest := src
 
@@ -536,7 +523,6 @@ qpack_feed :: proc(table: ^Table, src, scratch: []u8, limits: Limits) -> Error {
 	return {}
 }
 
-@(private)
 codec_hex :: proc(text: string, dst: []u8) -> []u8 {
 	decoded, ok := hex.decode_into_buffer(transmute([]u8)text, dst)
 	assert(ok)

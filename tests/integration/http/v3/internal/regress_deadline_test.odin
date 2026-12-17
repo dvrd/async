@@ -4,7 +4,6 @@ import "core:fmt"
 import "core:testing"
 import "core:time"
 
-// A request deadline shorter than the round trip, on a lane that carries a tunnel.
 @(test)
 probe_short_deadline_keeps_tunnels :: proc(t: ^testing.T) {
 	f := new(E2E)
@@ -35,7 +34,6 @@ probe_short_deadline_keeps_tunnels :: proc(t: ^testing.T) {
 
 	r := e2e_tunnel_run(tunnel, 100, 100, false, false, E2E_EXCHANGE_WAIT)
 	testing.expectf(t, r.error == .None && r.received == 100, "tunnel before: %v", r)
-	// Let the lane go quiet.
 	quiet := time.tick_now()
 
 	for time.tick_since(quiet) < 1500 * time.Millisecond {

@@ -70,13 +70,79 @@ retry_tokens_expiry_rotation_and_clock_are_bounded :: proc(t: ^testing.T) {
 	_, expired := retry_token_open(&store, token[:n], peer, retry[:], 130)
 	testing.expect_value(t, expired, .Expired)
 	_, rollback := retry_token_open(&store, token[:n], peer, retry[:], 129)
-	testing.expect_value(t, rollback, .Clock)
+	testing.expect_value(t, rollback, .Expired)
 	testing.expect_value(t, retry_tokens_rotate(&store, three[:], 3, 130), .None)
 	_, evicted := retry_token_open(&store, token[:n], peer, retry[:], 130)
 	testing.expect_value(t, evicted, .Authentication)
 	retry_tokens_destroy(&store)
 	_, destroyed := retry_token_open(&store, token[:n], peer, retry[:], 130)
 	testing.expect_value(t, destroyed, .Invalid)
+}
+
+@(test)
+retry_tokens_survive_a_backward_clock_step :: proc(t: ^testing.T) {
+	store: Retry_Tokens
+	one, two: [32]u8
+	one[0] = 1
+	two[0] = 2
+	testing.expect_value(t, retry_tokens_init(&store, one[:], 1, 30, 100), .None)
+	defer retry_tokens_destroy(&store)
+	original: [8]u8
+	original[0] = 1
+	retry: [8]u8
+	retry[0] = 2
+	peer := net.Endpoint{net.IP4_Loopback, 4242}
+	first, second: [RETRY_TOKEN_CAP]u8
+	n, e := retry_token_issue(&store, first[:], peer, original[:], retry[:], 120)
+	testing.expect_value(t, e, .None)
+	_, e = retry_token_issue(&store, second[:], peer, original[:], retry[:], 50)
+	testing.expect_value(t, e, .None)
+	_, opened := retry_token_open(&store, first[:n], peer, retry[:], 60)
+	testing.expect_value(t, opened, .None)
+	out: [64]u8
+	_, e = retry_token_refuse(&store, out[:], original[:], retry[:], 40)
+	testing.expect_value(t, e, .None)
+	testing.expect_value(t, retry_tokens_rotate(&store, two[:], 2, 10), .None)
+}
+
+@(test)
+reset_secrets_survive_a_backward_clock_step :: proc(t: ^testing.T) {
+	s: Reset_Secrets
+	k := reset_test_key()
+	assert(reset_secrets_init(&s, k[:], 4, {}, 1000) == .None)
+	defer reset_secrets_destroy(&s)
+	cid: [16]u8
+	_, e := reset_cid_issue(&s, cid[:], 2000)
+	testing.expect_value(t, e, .None)
+	random: [16]u8
+	testing.expect_value(t, reset_cid_random(&s, random[:], 500), .None)
+	_, e = reset_cid_acquire(&s, random[:], 500)
+	testing.expect_value(t, e, .None)
+	trigger: [100]u8
+	trigger[0] = 0x40
+	copy(trigger[1:17], cid[:])
+	out: [64]u8
+	_, e = reset_packet(&s, out[:], trigger[:], {net.IP4_Address{127, 0, 0, 9}, 1}, 500)
+	testing.expect_value(t, e, .None)
+}
+
+@(test)
+reset_packet_after_a_backward_clock_step_does_not_refill_the_peer_bucket :: proc(t: ^testing.T) {
+	s: Reset_Secrets
+	k := reset_test_key()
+	assert(reset_secrets_init(&s, k[:], 4, {peer_burst = 1, peer_per_second = 1}, 1000) == .None)
+	defer reset_secrets_destroy(&s)
+	cid: [16]u8
+	assert(reset_cid_random(&s, cid[:], 2000) == .None)
+	trigger: [100]u8
+	trigger[0] = 0x40
+	copy(trigger[1:17], cid[:])
+	out: [64]u8
+	peer := net.Endpoint{net.IP4_Loopback, 77}
+	_, e := reset_packet(&s, out[:], trigger[:], peer, 2000)
+	testing.expect_value(t, e, .None)
+	_, e = reset_packet(&s, out[:], trigger[:], peer, 500)
+	testing.expect_value(t, e, .Limited)
 }
 
 @(test)
@@ -172,7 +238,6 @@ retry_tokens_reject_authenticated_future_timestamp :: proc(t: ^testing.T) {
 	testing.expect_value(t, opened, .Clock)
 }
 
-@(private)
 reset_test_key :: proc() -> [32]u8 {return [32]u8{0 = 1, 31 = 7}}
 
 @(test)
@@ -253,7 +318,7 @@ reset_generation_limits_ports_and_rejects_loops_long_headers_and_clock_rollback 
 	testing.expect_value(t, e, .Discarded)
 	trigger[0] = 0x40
 	_, e = reset_packet(&s, out[:], trigger[:], {net.IP4_Loopback, 9999}, 99)
-	testing.expect_value(t, e, .Clock)
+	testing.expect_value(t, e, .Limited)
 	_, e = reset_packet(&s, out[:], trigger[:], {net.IP4_Loopback, 9999}, 1100)
 	testing.expect_value(t, e, .None)
 }
@@ -318,12 +383,6 @@ reset_global_budget_cannot_be_bypassed_by_new_addresses :: proc(t: ^testing.T) {
 	}
 }
 
-// RFC 9000 section 8.1.2: a server that receives a Retry token it issued but
-// can no longer accept SHOULD close with INVALID_TOKEN. The reply is an
-// Initial the client opens with the Initial keys of the Destination
-// Connection ID it used, addressed back to its Source Connection ID, holding
-// CONNECTION_CLOSE(0x0b). Replies are rate limited: past the burst nothing
-// is written until time refills the budget.
 @(test)
 retry_token_refuse_closes_with_invalid_token_within_a_budget :: proc(t: ^testing.T) {
 	store: Retry_Tokens
@@ -364,4 +423,25 @@ retry_token_refuse_closes_with_invalid_token_within_a_budget :: proc(t: ^testing
 	testing.expect_value(t, e, Retry_Token_Error.Destination_Undersized)
 	_, e = retry_token_refuse(nil, packet[:], destination[:], source[:], 101)
 	testing.expect_value(t, e, Retry_Token_Error.Invalid)
+}
+
+@(test)
+reset_cid_issue_marks_the_shard_and_keeps_its_token :: proc(t: ^testing.T) {
+	s: Reset_Secrets
+	k := reset_test_key()
+	assert(reset_secrets_init(&s, k[:], 17, {retention_ms = 1000}, 0) == .None)
+	defer reset_secrets_destroy(&s)
+	cid: [16]u8
+	lease, e := reset_cid_issue(&s, cid[:], 0, u8(5))
+	assert(e == .None)
+	defer reset_cid_release(&s, &lease, 0)
+	testing.expect_value(t, cid[LISTENER_SHARD_BYTE], u8(5))
+
+	trigger: [100]u8
+	trigger[0] = 0x40
+	copy(trigger[1:17], cid[:])
+	out: [64]u8
+	n, re := reset_packet(&s, out[:], trigger[:], {net.IP4_Loopback, 1234}, 1)
+	testing.expect_value(t, re, .None)
+	testing.expect(t, bytes.equal(out[n - 16:n], lease.token[:]))
 }

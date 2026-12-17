@@ -2,9 +2,6 @@ package async_compress
 
 import "core:testing"
 
-// Word id of the first word of each length, and the byte where the words of
-// that length start, from DICTIONARY_SIZE_BITS alone (RFC 7932 section 8).
-@(private = "file")
 index_layout :: proc() -> (first: [DICTIONARY_WORD_MAX + 2]int, offset: [DICTIONARY_WORD_MAX + 2]int) {
 	for size in DICTIONARY_WORD_MIN ..= DICTIONARY_WORD_MAX {
 		count := 1 << DICTIONARY_SIZE_BITS[size]
@@ -29,7 +26,6 @@ dictionary_index_counts_every_word_of_the_static_dictionary :: proc(t: ^testing.
 	testing.expect_value(t, len(WORD_NEXT), DICTIONARY_WORDS)
 	testing.expect_value(t, len(WORD_LENGTH), DICTIONARY_WORDS)
 
-	// Word ids run by length, then by index within the length.
 	for size in DICTIONARY_WORD_MIN ..= DICTIONARY_WORD_MAX {
 		for id in first[size] ..< first[size + 1] {
 			if int(WORD_LENGTH[id]) != size {
@@ -60,14 +56,11 @@ dictionary_index_chains_reach_each_word_once_under_its_hash :: proc(t: ^testing.
 
 			seen[id] = true
 			reached += 1
-			// A chain runs from the highest word id down: each word was
-			// entered at the head, in word id order.
 			testing.expectf(t, id < previous, "hash %d: word %d after %d", hash, id, previous)
 			previous = id
 
 			size := int(WORD_LENGTH[id])
 			start := offset[size] + (id - first[size]) * size
-			// The chain is the one of the word's first four bytes, as hash4 has it.
 			testing.expect_value(t, int(hash4(DICTIONARY[start:], 0) >> (32 - DICTIONARY_HASH_BITS)), hash)
 		}
 	}

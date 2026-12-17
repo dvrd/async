@@ -12,7 +12,6 @@ brotli_decode :: proc(data: []u8) -> (plain: []u8, err: Error) {
 	return output[:], err
 }
 
-// Stream from the reference test data: several meta-blocks and block switches.
 BROTLI_REFERENCE_TEXT :: "ukko nooa, ukko nooa oli kunnon mies, kun han meni saunaan, pisti laukun naulaan, ukko nooa, ukko nooa oli kunnon mies."
 
 BROTLI_REFERENCE_STREAM := [?]u8 {
@@ -22,7 +21,6 @@ BROTLI_REFERENCE_STREAM := [?]u8 {
 	0x7e, 0xa1, 0xb8, 0x45, 0x73, 0xab, 0xc4, 0x57, 0x1e,
 }
 
-// Reference encoder output that leans on the static dictionary and its transforms.
 BROTLI_DICTIONARY_TEXT :: "The quick brown fox jumps over the lazy dog. Information about the international development of language and government."
 
 BROTLI_DICTIONARY_STREAM := [?]u8 {
@@ -81,9 +79,6 @@ brotli_decode_rejects_damaged_streams :: proc(t: ^testing.T) {
 	testing.expect_value(t, trailing_error, Error(E_Brotli.Trailing_Data))
 }
 
-// A stream cut at any byte is short, never malformed: the one-shot decoder
-// agrees with brotli_decoder_step (.Truncated) on the cause, so a caller can
-// tell "more bytes needed" from "corrupt".
 @(test)
 brotli_decompress_reports_every_truncation_as_short :: proc(t: ^testing.T) {
 	vectors := brotli_vectors()
@@ -134,7 +129,6 @@ brotli_decompress_honours_its_limits :: proc(t: ^testing.T) {
 		{len(data) - 1, core_compress.COMPRESS_OUTPUT_ALLOCATE_MAX, core_compress.General_Error.Output_Too_Short},
 		{-1, len(data) - 1, core_compress.General_Error.Output_Too_Short},
 		{-1, len(data) / 2, core_compress.General_Error.Output_Too_Short},
-		// Zero is the default limit, as in core:compress.
 		{-1, 0, nil},
 		{len(data) - 1, 0, core_compress.General_Error.Output_Too_Short},
 		{len(data), len(data) - 1, core_compress.General_Error.Output_Too_Short},
@@ -152,7 +146,6 @@ brotli_decompress_honours_its_limits :: proc(t: ^testing.T) {
 		testing.expectf(t, err == limit.err, "expected %d limit %d: %v", limit.expected, limit.limit, err)
 
 		if limit.limit < 0 {
-			// Refused before the output is touched.
 			clear(&output)
 			continue
 		}
@@ -167,8 +160,6 @@ brotli_decompress_honours_its_limits :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, brotli_decompress_from_bytes(nil, packed), Error(core_compress.General_Error.Incompatible_Options))
 
-	// max_table_bytes follows the same convention: zero is the default and a
-	// negative value is refused before the output is touched.
 	clear(&output)
 	append(&output, "stale")
 	testing.expect_value(t, brotli_decompress(&output, packed, max_table_bytes = -1), Error(core_compress.General_Error.Incompatible_Options))
@@ -192,7 +183,6 @@ brotli_decompress_reads_a_stream_context :: proc(t: ^testing.T) {
 		output: [dynamic]u8
 		defer delete(output)
 
-		// A backing smaller than the stream: the window is refilled many times.
 		backing: [300]u8
 		z := core_compress.init_context(bytes.reader_init(&reader, packed), &output, buffer = backing[:])
 		defer core_compress.destroy_context(&z)
@@ -201,7 +191,6 @@ brotli_decompress_reads_a_stream_context :: proc(t: ^testing.T) {
 		testing.expect_value(t, z.bytes_written, i64(len(data)))
 		testing.expect(t, bytes.equal(output[:], data))
 
-		// One byte short, and one byte more.
 		bytes.reader_init(&reader, packed[:len(packed) - 1])
 		z = core_compress.init_context(bytes.reader_to_stream(&reader), &output, buffer = backing[:])
 		testing.expect(t, brotli_decompress(&z) != nil)
@@ -217,40 +206,25 @@ brotli_decompress_reads_a_stream_context :: proc(t: ^testing.T) {
 
 }
 
-// RFC 7932 section 9.2 VarLenUInt8 for 255: 1, width 7, 255 - 128.
 put_var_255 :: proc(w: ^Test_Bit_Writer) {
 	put_bits(w, 1, 1)
 	put_bits(w, 7, 3)
 	put_bits(w, 127, 7)
 }
 
-// A one-symbol simple prefix code whose symbol takes `width` bits.
 put_single_symbol_code :: proc(w: ^Test_Bit_Writer, width: uint, symbol: u64 = 0) {
 	put_bits(w, 1, 2)
 	put_bits(w, 0, 2)
 	put_bits(w, symbol, width)
 }
 
-// A valid stream of one compressed meta-block that declares 256 block types
-// of each category and 256 literal and distance trees, the most RFC 7932
-// allows, every tree a one-symbol code, and decodes to the byte 't'. The
-// reference `brotli` CLI (1.2.1) accepts it (`brotli -t`) and decodes the
-// same byte. put_tree_count_stream writes the same bytes.
 BROTLI_TREES256 := #load("../../tests/testdata/compress/trees256.br")
 
-// A compressed meta-block header that declares 256 block types of each
-// category and 256 literal and distance trees: about 100 bytes that ask for
-// 256 * (630 + 1080 + 1080) table entries before a single symbol is decoded,
-// then nothing.
 put_tree_count_bomb :: proc(w: ^Test_Bit_Writer) {
 	put_tree_count_header(w)
 	put_padding(w)
 }
 
-// The header of put_tree_count_bomb followed by its 768 one-symbol trees
-// (literals 't', the command "insert 1, copy 2", distance code 0), the one
-// command and literal of its MLEN 1, which take no bits, and an empty last
-// meta-block: BROTLI_TREES256.
 put_tree_count_stream :: proc(w: ^Test_Bit_Writer) {
 	put_tree_count_header(w)
 
@@ -270,16 +244,12 @@ put_tree_count_stream :: proc(w: ^Test_Bit_Writer) {
 }
 
 put_tree_count_header :: proc(w: ^Test_Bit_Writer) {
-	// WBITS 16, ISLAST 0, MNIBBLES 4, MLEN - 1 = 0, ISUNCOMPRESSED 0.
 	put_bits(w, 0, 1)
 	put_bits(w, 0, 1)
 	put_bits(w, 0, 2)
 	put_bits(w, 0, 16)
 	put_bits(w, 0, 1)
 
-	// Literal, command and distance block types: 256 each, one-symbol type
-	// code (alphabet 258, 9-bit symbols), one-symbol count code (alphabet 26,
-	// 5-bit symbols), first block count 1.
 	for _ in 0 ..< 3 {
 		put_var_255(w)
 		put_single_symbol_code(w, 9)
@@ -287,7 +257,6 @@ put_tree_count_header :: proc(w: ^Test_Bit_Writer) {
 		put_bits(w, 0, 2)
 	}
 
-	// NPOSTFIX 0, NDIRECT 0, then a context mode per literal block type.
 	put_bits(w, 0, 2)
 	put_bits(w, 0, 4)
 
@@ -295,8 +264,6 @@ put_tree_count_header :: proc(w: ^Test_Bit_Writer) {
 		put_bits(w, 0, 2)
 	}
 
-	// Literal, then distance context map: 256 trees, no run lengths, a
-	// one-symbol code (every value takes no bits), no inverse move-to-front.
 	for _ in 0 ..< 2 {
 		put_var_255(w)
 		put_bits(w, 0, 1)
@@ -316,8 +283,6 @@ brotli_declared_length_does_not_preallocate :: proc(t: ^testing.T) {
 	w: Test_Bit_Writer
 	defer delete(w.bytes)
 
-	// WBITS 22, ISLAST 0, MNIBBLES 6, MLEN - 1 = 16 MiB - 1, ISUNCOMPRESSED 0,
-	// then nothing: the stream ends before the first prefix code.
 	put_bits(&w, 1, 1)
 	put_bits(&w, 5, 3)
 	put_bits(&w, 0, 1)
@@ -334,10 +299,6 @@ brotli_declared_length_does_not_preallocate :: proc(t: ^testing.T) {
 	testing.expectf(t, track.peak_memory_allocated < 2 << 20, "peak %d bytes for %d input bytes", track.peak_memory_allocated, len(w.bytes))
 }
 
-// The default admits the most trees a meta-block can declare, so the header
-// of 256 trees of each kind is taken (and the stream fails for ending there)
-// at the cost of their tables; a lower max_table_bytes refuses it before
-// anything is allocated for them.
 @(test)
 brotli_tree_counts_are_bounded :: proc(t: ^testing.T) {
 	w: Test_Bit_Writer
@@ -368,10 +329,6 @@ brotli_tree_counts_are_bounded :: proc(t: ^testing.T) {
 	testing.expectf(t, bounded.peak_memory_allocated < 1 << 20, "peak %d bytes for %d input bytes", bounded.peak_memory_allocated, len(w.bytes))
 }
 
-// A valid stream that declares 256 trees of each kind, the RFC 7932 maximum
-// and what the reference encoder emits on a few megabytes of mixed input,
-// decodes with the default; the default is exact, and a lower bound refuses
-// the stream at its header.
 @(test)
 brotli_decodes_the_most_trees_a_meta_block_declares :: proc(t: ^testing.T) {
 	w: Test_Bit_Writer

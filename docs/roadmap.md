@@ -40,6 +40,8 @@ Items that change the unified server (`Server`) on every protocol are listed her
 
 **Decision (2026-12):** "server response_inform(w, status, headers) for 102-199 except 100/101 on h1/h2/h3 (suppressed for HTTP/1.0, refused after final head) AND client visibility of 1xx heads (callback or bounded list)".
 
+**Note:** The unified client's per-request setting goes in `Client_Exchange_Config`; `h2_exchange_begin` and `h3_exchange_begin` gain a config of their own when this is built (they are internal tier).
+
 **Elsewhere:**
 - Go: `WriteHeader(1xx)` on every version; client `Got1xxResponse`.
 - Cowboy/Gun: `cowboy_req:inform`; `gun_inform`.
@@ -63,7 +65,7 @@ Items that change the unified server (`Server`) on every protocol are listed her
 
 ### D2-41 The peer address on a request
 
-**Today:** `request_peer` (`src/server.odin`) returns the TLS `Peer_Identity` only; the remote address is read for `max_connections_per_address` but not kept for the handler.
+**Today:** `request_peer_identity` (`src/server.odin`) returns the TLS `Peer_Identity` only; the remote address is read for `max_connections_per_address` but not kept for the handler.
 
 **Decision (2026-12):** "request_peer_address(r) -> net.Endpoint on h1/h2/h3".
 
@@ -120,6 +122,8 @@ Items that change the unified server (`Server`) on every protocol are listed her
 **Today:** the `priority` field and PRIORITY_UPDATE are ignored, and DATA is sent round-robin on HTTP/2 and HTTP/3 (`src/http/v2/send.odin`, `src/http/v3/application.odin`).
 
 **Decision (2026-12):** "full RFC 9218: urgency buckets 0-7, round-robin among incremental, parse priority field + PRIORITY_UPDATE, h2 and h3 (and QUIC scheduling), send SETTINGS_NO_RFC7540_PRIORITIES=1".
+
+**Note:** The unified client's per-request setting goes in `Client_Exchange_Config`; `h2_exchange_begin` and `h3_exchange_begin` gain a config of their own when this is built (they are internal tier).
 
 **Elsewhere:**
 - Go: x/net's RFC 9218 scheduler is the h2 server default.
@@ -304,7 +308,7 @@ Items that change the unified server (`Server`) on every protocol are listed her
 
 ### D2-94 Path MTU discovery
 
-**Today:** datagrams are the configured `max_datagram` (default 1200, maximum 4096; `src/quic/connection.odin`); set 1452 for known paths.
+**Today:** datagrams start at the configured `max_datagram` (default 1200), and DPLPMTUD (`src/quic/pmtu.odin`) raises them toward the peer's `max_udp_payload_size`, at most 65527 (`K_MAX_DATAGRAM`); endpoints advertise 4096 (`CONNECTION_MAX_RECEIVE`).
 
 **Decision (2026-12):** "DPLPMTUD (probe upward, quic-go style)".
 
@@ -516,6 +520,8 @@ Items that change the unified server (`Server`) on every protocol are listed her
 
 **Decision (2026-12):** "opt-in expect_continue_timeout on exchange config h1/h2/h3: send Expect, body on 100 / on timeout / never on final answer".
 
+**Note:** The unified client's per-request setting goes in `Client_Exchange_Config`; `h2_exchange_begin` and `h3_exchange_begin` gain a config of their own when this is built (they are internal tier).
+
 **Elsewhere:**
 - Go: `ExpectContinueTimeout` (1 s).
 - Gun: left to the caller; `gun_inform`.
@@ -589,7 +595,7 @@ Items that change the unified server (`Server`) on every protocol are listed her
 
 ### D2-23 Public half-close
 
-**Today:** `stream_shutdown_write` (`src/transport.odin`) exists but is private and used by the close linger only.
+**Today:** `stream_close_write` (`src/transport.odin`) is public and half-closes a TCP Stream (SHUT_WR); a TLS Stream returns `.Wrong_Phase`. The close linger uses it.
 
 **Decision (2026-12):** "public stream_close_write: TCP SHUT_WR; TLS close_notify then SHUT_WR; later writes .Wrong_Phase; reads continue".
 
@@ -683,3 +689,4 @@ Audit observations, not decisions, that stay open:
 - **HTTP/1 encoder refusal:** when the HTTP/1 encoder refuses a request for a reason other than a connection-specific field (those are refused at `client_exchange_begin` with `.Reserved_Header` on every protocol since the consistency review), `client_exchange_failure` reports `.Invalid_Config` and records no detail.
 - **One request-head ceiling:** `Server_Config{}` serves a request head under three 16 KiB defaults in three units (docs/configs.md, "Request-head ceilings per protocol": raw head on HTTP/1.1, decoded list with 32 octets per field on HTTP/2, names and values on HTTP/3). Whether `Server_Config` should derive the three from one value is open; no RFC fixes one.
 - **Fork notes for `core:crypto` (TLS F5, F6):** an RSA modulus over 8192 bits must fail to parse rather than truncate, and a dNSName SAN with an embedded NUL must not match the name before the NUL. Both belong to the Odin fork's owner.
+- **HTTP/3 dials one address:** the HTTP/3 pool and tunnels try only the first resolved address (src/http3_client.odin, `h3_exchange_step` and `h3_tunnel_resume`); TCP races them all (RFC 8305). A host whose first address is unreachable over UDP fails its HTTP/3 request, which goes to TCP only through `client_fallback_allowed`: a GET or HEAD without a body, not yet on the wire.

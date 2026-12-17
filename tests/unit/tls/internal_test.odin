@@ -5,10 +5,11 @@ import "core:crypto/ecdh"
 import "core:crypto/hash"
 import "core:encoding/hex"
 import "core:io"
+import "core:os"
+import "core:strings"
+import "core:sys/posix"
 import "core:testing"
 
-// The Upstream ClientHello sends SIGNATURE_SCHEMES verbatim as its
-// signature_algorithms: a code point listed twice went out twice.
 @(test)
 signature_schemes_list_each_scheme_once :: proc(t: ^testing.T) {
 	for scheme, i in SIGNATURE_SCHEMES {
@@ -18,8 +19,6 @@ signature_schemes_list_each_scheme_once :: proc(t: ^testing.T) {
 	}
 }
 
-// Every protocol error names the alert of the same name, and that alert
-// maps back to it at either level; an unknown level is a decode error.
 @(test)
 alerts_and_protocol_errors_map_onto_each_other :: proc(t: ^testing.T) {
 	for p in Protocol_Error {
@@ -30,18 +29,15 @@ alerts_and_protocol_errors_map_onto_each_other :: proc(t: ^testing.T) {
 		testing.expectf(t, alert_to_error(.Fatal, alert) == Error(p), "%v -> %v -> %v", p, alert, alert_to_error(.Fatal, alert))
 		testing.expectf(t, alert_to_error(.Warning, alert) == Error(p), "%v at warning level", p)
 	}
-	// Error is #shared_nil: Protocol_Error.None is no error at all.
 	testing.expect_value(t, error_to_alert(Protocol_Error.None), Alert_Description.Internal_Error)
 
 	testing.expect_value(t, alert_to_error(Alert_Level(0), .Bad_Record_Mac), Error(Protocol_Error.Decode_Error))
 	testing.expect_value(t, alert_to_error(Alert_Level(3), .Close_Notify), Error(Protocol_Error.Decode_Error))
 
-	// The TLS 1.2 alerts that TLS 1.3 retired are general errors.
 	testing.expect_value(t, alert_to_error(.Fatal, .Decryption_Failed_RESERVED), Error(Protocol_Error.General_Error))
 	testing.expect_value(t, alert_to_error(.Fatal, .No_Renegotiation_RESERVED), Error(Protocol_Error.General_Error))
 }
 
-// An error that is not a protocol error has no alert of its own.
 @(test)
 non_protocol_errors_send_internal_error :: proc(t: ^testing.T) {
 	testing.expect_value(t, error_to_alert(io.Error.EOF), Alert_Description.Internal_Error)
@@ -49,7 +45,6 @@ non_protocol_errors_send_internal_error :: proc(t: ^testing.T) {
 	testing.expect_value(t, error_to_alert(nil), Alert_Description.Internal_Error)
 }
 
-// Only close_notify and user_canceled are warnings (RFC 8446 section 6).
 @(test)
 alert_level_is_warning_only_for_closure_alerts :: proc(t: ^testing.T) {
 	for alert in Alert_Description {
@@ -58,9 +53,6 @@ alert_level_is_warning_only_for_closure_alerts :: proc(t: ^testing.T) {
 	}
 }
 
-// A received alert is always an error: its own for a description RFC 8446
-// names, a decode error for a level that is neither warning nor fatal, and an
-// internal error for a description without a member, whatever its value.
 @(test)
 peer_alert_is_an_error_whatever_the_peer_sent :: proc(t: ^testing.T) {
 	testing.expect_value(t, peer_alert_error(2, 40), Protocol_Error.Handshake_Failure)
@@ -74,7 +66,6 @@ peer_alert_is_an_error_whatever_the_peer_sent :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, peer_alert_error(2, 1), Protocol_Error.Internal_Error)
 	testing.expect_value(t, peer_alert_error(2, 200), Protocol_Error.Internal_Error)
-	// The alert keeps its meaning as an error, and nothing answers it.
 	received: Error = peer_alert_error(2, 40)
 	testing.expect_value(t, handshake_error(received), Error(Protocol_Error.Handshake_Failure))
 	_, _, answered := socket_handshake_alert(received, true)
@@ -96,7 +87,6 @@ buffer_writes_fit_or_leave_the_buffer_unchanged :: proc(t: ^testing.T) {
 	want := [5]u8{0xab, 1, 2, 7, 8}
 	testing.expect_value(t, string(buffer_bytes(&buf)), string(want[:]))
 
-	// One byte left: a u16 or two bytes do not fit and write nothing.
 	testing.expect_value(t, buffer_write_u16(&buf, 0xffff), io.Error.Short_Buffer)
 	testing.expect_value(t, buffer_write_bytes(&buf, {1, 2}), io.Error.Short_Buffer)
 	testing.expect_value(t, buf.off, 5)
@@ -111,7 +101,6 @@ buffer_writes_fit_or_leave_the_buffer_unchanged :: proc(t: ^testing.T) {
 		testing.expect_value(t, b, 0)
 	}
 
-	// A pre-filled buffer holds its backing, and clearing empties it.
 	filled := [3]u8{1, 2, 3}
 	buffer_init(&buf, filled[:], true)
 	testing.expect_value(t, len(buffer_bytes(&buf)), 3)
@@ -132,8 +121,6 @@ buffer_opaque_vectors_carry_their_length_prefix :: proc(t: ^testing.T) {
 	want := [7]u8{2, 5, 6, 0, 1, 7, 0}
 	testing.expect_value(t, string(buffer_bytes(&buf)), string(want[:]))
 
-	// A vector longer than its one-byte prefix can say is refused, and so is
-	// a prefix size the package never writes.
 	long: [256]u8
 	buffer_clear(&buf)
 	testing.expect_value(t, buffer_write_opaque_bytes(&buf, long[:], 1), io.Error.Buffer_Full)
@@ -142,7 +129,6 @@ buffer_opaque_vectors_carry_their_length_prefix :: proc(t: ^testing.T) {
 	buffer_clear(&buf)
 	testing.expect_value(t, buffer_write_opaque_bytes(&buf, []u8{1}, 3), io.Error.Unsupported)
 
-	// The prefix and the vector must both fit.
 	small: [2]u8
 	buffer_init(&buf, small[:])
 	testing.expect_value(t, buffer_write_opaque_bytes(&buf, []u8{1, 2}, 1), io.Error.Short_Buffer)
@@ -164,7 +150,6 @@ ephemeral_keys_generate_each_offered_group_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, ecdh.curve(&keys.x448_priv), ecdh.Curve.Invalid)
 	testing.expect_value(t, len(keys.supported_groups), 2)
 
-	// A key is generated once: a second offer of the group is refused.
 	testing.expect(t, !init_ephemeral_keys(&keys, {.X25519}))
 
 	clear_ephemeral_keys(&keys)
@@ -173,8 +158,6 @@ ephemeral_keys_generate_each_offered_group_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, ecdh.curve(&keys.pqt_x25519_priv), ecdh.Curve.X25519)
 }
 
-// Two parties that share an X25519 exchange reach one handshake secret; a
-// group outside the offer or a share of the wrong size changes nothing.
 @(test)
 handshake_keys_agree_over_an_ephemeral_exchange :: proc(t: ^testing.T) {
 	alice, bob: Ephemeral_Keys
@@ -204,8 +187,6 @@ handshake_keys_agree_over_an_ephemeral_exchange :: proc(t: ^testing.T) {
 	testing.expect(t, a.secret != before)
 }
 
-// RFC 8448 section 3: the early secret of a handshake without a PSK, and the
-// handshake secret its X25519 exchange derives.
 @(test)
 handshake_keys_follow_rfc8448 :: proc(t: ^testing.T) {
 	keys: Handshake_Keys
@@ -237,8 +218,6 @@ internal_test_secrets :: proc(secrets: ^Connection_Secrets, is_client: bool, alg
 	hash.reset(&transcript)
 }
 
-// The two ends of one handshake derive the same traffic secrets, and a key
-// update on one side's sending key matches the other side's receiving key.
 @(test)
 connection_secrets_agree_and_update_in_step :: proc(t: ^testing.T) {
 	client, server: Connection_Secrets
@@ -269,8 +248,6 @@ connection_secrets_agree_and_update_in_step :: proc(t: ^testing.T) {
 	testing.expect_value(t, client.server_secret, [hash.MAX_DIGEST_SIZE]u8{})
 }
 
-// The key is due for an update past the rekey bound, and AES-128-GCM has no
-// key after its 2^48th (RFC 8446 section 5.5).
 @(test)
 connection_secret_update_bounds :: proc(t: ^testing.T) {
 	secrets: Connection_Secrets
@@ -282,7 +259,6 @@ connection_secret_update_bounds :: proc(t: ^testing.T) {
 	testing.expect(t, !should_update_connection_secret(&secrets, true))
 	secrets.client_aead.seq = AEAD_REKEY_SEQ[.AES_GCM_128]
 	testing.expect(t, should_update_connection_secret(&secrets, true))
-	// The receiving key is the server's, still fresh.
 	testing.expect(t, !should_update_connection_secret(&secrets, false))
 
 	secrets.client_aead.gen = 1 << 48 - 1
@@ -299,7 +275,6 @@ connection_secret_update_bounds :: proc(t: ^testing.T) {
 	testing.expect(t, can_update_connection_secret(&chacha, true))
 }
 
-// A Finished derived by one side verifies at the other, and only there.
 @(test)
 connection_finished_verifies_at_the_peer :: proc(t: ^testing.T) {
 	secrets: Connection_Secrets
@@ -318,4 +293,27 @@ connection_finished_verifies_at_the_peer :: proc(t: ^testing.T) {
 
 	client_finished[0] ~= 1
 	testing.expect(t, !verify_connection_finished(&secrets, &transcript, client_finished[:], false))
+}
+
+@(test)
+clear_connection_secrets_leaves_the_key_log_open :: proc(t: ^testing.T) {
+	logger, create_error := os.create_temp_file("", "odin-tls-keylog-*.txt")
+	if !testing.expect(t, create_error == nil) {
+		return
+	}
+	path := strings.clone(os.name(logger))
+	defer delete(path)
+	defer os.remove(path)
+	fd := posix.FD(os.fd(logger))
+
+	secrets: Connection_Secrets
+	secrets.unsafe_secret_logger = logger
+	clear_connection_secrets(&secrets)
+
+	testing.expect(t, secrets.unsafe_secret_logger == nil)
+	open := posix.fcntl(fd, .GETFD) != -1
+	testing.expect(t, open, "the key log was closed")
+	if open {
+		testing.expect_value(t, os.close(logger), nil)
+	}
 }

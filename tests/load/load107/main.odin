@@ -12,8 +12,6 @@ import "core:strings"
 import "core:sync"
 import "core:time"
 
-// Counts requested host/runtime grants. Headers, thread stacks, formatting and
-// libc caches are not mislabeled as live application bytes or known retention.
 Counter :: struct {
 	mu:         sync.Mutex,
 	backing:    mem.Allocator,
@@ -140,7 +138,7 @@ parse_http :: proc(p: ^Peer) -> (bool, bool) {
 
 	if end + 4 != p.used {
 		return false, false
-	} // No body/pipelining in this load profile.
+	}
 	first := strings.index(text, "\r\n")
 
 	if first < 0 {
@@ -253,8 +251,6 @@ serve_peer :: proc(data: rawptr) -> async.Resume_Result {
 				continue
 			}
 
-			// Core time.sleep calls POSIX nanosleep here: it blocks this OS worker,
-			// unlike an async timer or a job submitted to a separate blocking pool.
 			if p.blocking {
 				time.sleep(2 * time.Millisecond)
 			}
@@ -325,7 +321,6 @@ accept_peers :: proc(data: rawptr) -> async.Resume_Result {
 			continue
 		}
 
-		// Match the Go/Tokio hosts explicitly; do not rely on accept defaults.
 		assert(net.set_option(fd, .TCP_Nodelay, true) == nil)
 		p, cause := new(Peer, s.allocator)
 
@@ -347,7 +342,7 @@ accept_peers :: proc(data: rawptr) -> async.Resume_Result {
 			continue
 		}
 
-		p.socket, error = async.adopt(&s.runtime, &p.task, fd) // Consumes fd on every path.
+		p.socket, error = async.adopt(&s.runtime, &p.task, fd)
 
 		if error != nil {
 			async.unregister(&s.runtime, &p.task)

@@ -23,8 +23,6 @@ accept_declares_tcp_and_tls :: proc(t: ^testing.T) {
 	testing.expect(t, from_pem != nil && destroy != nil)
 }
 
-// The documented zero values are the TLS server's own defaults, and the
-// facade fills them itself.
 @(test)
 accept_defaults_are_the_tls_servers :: proc(t: ^testing.T) {
 	testing.expect_value(t, ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT, 10 * time.Second)

@@ -2,19 +2,15 @@ package tls
 
 import "core:crypto/aead"
 import "core:crypto/hash"
+import "core:log"
 import "core:crypto/sha2"
 import "core:encoding/hex"
 import "core:fmt"
 import "core:mem"
+import "core:net"
 import "core:testing"
+import "core:time"
 
-// The engine's schedule path (upstream's generic schedule driven the way the
-// client engine drives it) for the suites beyond TLS_AES_128_GCM_SHA256.
-// RFC 8448 has no SHA-384 or ChaCha20-Poly1305 trace; the expected values come
-// from an independent HKDF-Expand-Label implementation (Python hmac/hashlib)
-// over this fixed transcript: CH = 01000004 11111111, SH = 02000004 22222222,
-// EE = 080000020000, shared secret = 01..20. RFC 8448's own trace is covered
-// for TLS_AES_128_GCM_SHA256 in the transcript tests below.
 Schedule_Suite_Vector :: struct {
 	suite:                    Cipher_Suite,
 	client_handshake:         string,
@@ -71,7 +67,6 @@ schedule_suite_expect :: proc(t: ^testing.T, actual: []u8, expected: string, loc
 	testing.expect_value(t, string(text), expected, loc)
 }
 
-// A protection keyed directly from an expected key and IV: the peer's view.
 schedule_suite_peer :: proc(peer: ^Record_Protection, suite: Cipher_Suite, key_hex, iv_hex: string) {
 	key, key_err := hex.decode(transmute([]u8)key_hex)
 	defer delete(key)
@@ -134,7 +129,6 @@ schedule_suites_match_independent_vectors :: proc(t: ^testing.T) {
 		schedule_suite_peer(&peer, vector.suite, vector.client_handshake_key, vector.client_handshake_iv)
 		schedule_suite_roundtrip(t, &send, &peer)
 
-		// Server Finished verifies over CH..EE, then joins the transcript.
 		transcript_update(&transcript, extensions[:])
 		finished_storage: [MAX_FINISHED_MESSAGE_SIZE]u8
 		server_finished := finished_storage[:4 + size]
@@ -184,7 +178,6 @@ schedule_suites_match_independent_vectors :: proc(t: ^testing.T) {
 		record_protection_init(&state.send, &state.secrets.client_aead)
 		testing.expect_value(t, state.send.seq, u64(0))
 
-		// By-secret installation derives the same generation.
 		next: Record_Protection
 		record_protection_init(&next, vector.suite, state.secrets.client_secret[:size])
 		schedule_suite_roundtrip(t, &state.send, &next)
@@ -221,8 +214,6 @@ schedule_message_hash_follows_the_suite_hash :: proc(t: ^testing.T) {
 	}
 }
 
-// RFC 8448 section 3, exact handshake bytes, without record headers.
-// https://www.rfc-editor.org/rfc/rfc8448.html#section-3
 TRANSCRIPT_TEST_CH :: "010000c00303cb34ecb1e78163ba1c38c6dacb196a6dffa21a8d9912ec18a2ef6283024dece7000006130113031302010000910000000b0009000006736572766572ff01000100000a00140012001d0017001800190100010101020103010400230000003300260024001d002099381de560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529aaf2c002b0003020304000d0020001e040305030603020308040805080604010501060102010402050206020202002d00020101001c00024001"
 
 TRANSCRIPT_TEST_SH :: "020000560303a6af06a4121860dc5e6e60249cd34c95930c8ac5cb1434dac155772ed3e2692800130100002e00330024001d0020c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f002b00020304"
@@ -258,7 +249,6 @@ transcript_rfc8448_and_partitions :: proc(t: ^testing.T) {
 	transcript_update(&base, ch)
 	transcript_update(&base, sh)
 	testing.expect_value(t, transcript_snapshot(&base), expected_hello)
-	// Every two-piece partition crosses all headers, bodies and SHA blocks.
 	for split in 0 ..= len(flight) {
 		branch := base
 		transcript_update(&branch, flight[:split])
@@ -370,7 +360,6 @@ transcript_retry_context_and_allocator_independence :: proc(t: ^testing.T) {
 	message := transcript_message_hash(first_hash)
 	testing.expect(t, message[0] == 254 && message[1] == 0 && message[2] == 0 && message[3] == 32)
 	transcript_retry(&tr)
-	// Independent SHA invocation over the explicit RFC synthetic framing.
 	independent: sha2.Context_256
 	sha2.init_256(&independent)
 	sha2.update(&independent, message[:])
@@ -410,7 +399,6 @@ transcript_retry_context_and_allocator_independence :: proc(t: ^testing.T) {
 		transcript_test_hash("831def041e65ba4b71c1b4307f4cce819d2e774a414812cb83031fefa5b629fb"),
 	)
 	testing.expect(t, server_digest != certificate_verify_digest(first_hash, false))
-	// These helpers cannot depend on an allocation succeeding, including HKDF.
 	before := transcript_snapshot(&tr)
 	{
 		context.allocator = mem.panic_allocator()
@@ -457,10 +445,6 @@ transcript_public_validation_order :: proc(t: ^testing.T) {
 	testing.expect_value(t, zero, Handshake_Secrets{})
 }
 
-// RFC 8446 section 5: change_cipher_spec is ignored only during the
-// handshake. Under the application key every record is application_data on
-// the outside, so a plaintext change_cipher_spec record fails, and the key
-// is poisoned.
 @(test)
 record_open_refuses_change_cipher_spec_after_the_handshake :: proc(t: ^testing.T) {
 	state: Record_Protection
@@ -472,9 +456,6 @@ record_open_refuses_change_cipher_spec_after_the_handshake :: proc(t: ^testing.T
 	testing.expect(t, !state.initialized)
 }
 
-// engine_record_seal with any legacy_record_version in the header, which the
-// AEAD authenticates with the rest of it: a peer that sets the field to
-// something other than 0x0303.
 record_test_seal_version :: proc(
 	state: ^Record_Protection,
 	dst: []u8,
@@ -495,9 +476,6 @@ record_test_seal_version :: proc(
 	return n
 }
 
-// RFC 8446 section 5.1: legacy_record_version MUST be ignored for all
-// purposes. A protected record whose header carries another value opens
-// as one with 0x0303, for the client and the server alike.
 @(test)
 record_open_ignores_the_legacy_record_version :: proc(t: ^testing.T) {
 	sender, receiver: Record_Protection
@@ -515,8 +493,6 @@ record_open_ignores_the_legacy_record_version :: proc(t: ^testing.T) {
 	testing.expect(t, receiver.initialized && receiver.failure == nil)
 }
 
-// Seals inner, a whole TLSInnerPlaintext (content, type, zero padding), as
-// one application_data record under state, whatever it holds.
 record_test_seal_inner :: proc(state: ^Record_Protection, dst: []u8, inner: []u8) -> int {
 	encrypted_size := len(inner) + GCM_TAG_SIZE
 	header := record_header_encode({content_type = .Application_Data, legacy_version = LEGACY_TLS_1_2, length = u16(encrypted_size)})
@@ -535,16 +511,11 @@ record_test_seal_inner :: proc(state: ^Record_Protection, dst: []u8, inner: []u8
 	return RECORD_HEADER_SIZE + encrypted_size
 }
 
-// RFC 8446 sections 5.2 and 5.4: the type is the last non-zero byte of the
-// TLSInnerPlaintext, which holds at most 2^14 + 1 bytes padding included, a
-// ciphertext over 2^14 + 256 bytes or shorter than a tag and a type is
-// refused, and so is an inner type, alert or handshake record that cannot
-// occur. A refused record poisons the key: the next record fails too.
 @(test)
 record_open_inner_plaintext_padding_and_limits :: proc(t: ^testing.T) {
 	Row :: struct {
 		name:    string,
-		content: int, // Bytes of content, each 'x'.
+		content: int,
 		kind:    u8,
 		padding: int,
 		error:   Error,
@@ -595,7 +566,6 @@ record_open_inner_plaintext_padding_and_limits :: proc(t: ^testing.T) {
 		testing.expectf(t, again != nil, "%s: the next record opens", row.name)
 	}
 
-	// Header lengths: over 2^14 + 256, and too short for a tag and a type.
 	for c in ([]struct {
 			length: int,
 			error:  Error,
@@ -610,9 +580,6 @@ record_open_inner_plaintext_padding_and_limits :: proc(t: ^testing.T) {
 	}
 }
 
-// The first five bytes of a plaintext HTTP request are told from a record
-// header: a method and its space, or a long method's first five letters.
-// Anything else, and a record itself, is not.
 @(test)
 record_header_looks_like_http_names_request_lines :: proc(t: ^testing.T) {
 	http := []string{"GET /", "HEAD ", "POST ", "PUT /", "PUT h", "OPTIO", "DELET", "PATCH", "TRACE", "CONNE"}
@@ -626,5 +593,186 @@ record_header_looks_like_http_names_request_lines :: proc(t: ^testing.T) {
 		header: [5]u8
 		copy(header[:], line)
 		testing.expectf(t, !record_header_looks_like_http(header), "%q", line)
+	}
+}
+
+activation_test_schedule :: proc(_: rawptr, _: proc(rawptr), _: rawptr) {}
+
+activation_test_done :: proc(op: ^Async_Handshake_Operation) {
+	(cast(^int)op.user_data)^ += 1
+}
+
+activation_test_submit :: proc(
+	_: rawptr,
+	_: ^net.Async_Operation,
+	_: net.Async_Operation_Kind,
+	_: []u8,
+	_: time.Tick,
+) -> net.Network_Error {
+	return net.Connection_Error.Closed
+}
+
+@(test)
+async_finished_without_application_keys_fails_the_handshake :: proc(t: ^testing.T) {
+	c := idle_test_ready()
+	c.executor.schedule = activation_test_schedule
+	c.transport.submit = activation_test_submit
+	c.protocol.phase = .Handshake_Keys_Ready
+	c.protocol.handshake_complete = false
+	c.protocol.have_server_finished_transcript = false
+	calls := 0
+	op := Async_Handshake_Operation {
+		callback  = activation_test_done,
+		user_data = &calls,
+		pending   = true,
+	}
+	c.handshake_op = &op
+	c.tx_kind = .Finished
+	c.tx_size = 10
+	c.tx.result = {
+		count = 10,
+	}
+	async_send_process(&c)
+	testing.expect(t, c.failure != nil, "no failure recorded")
+	testing.expect_value(t, c.protocol.phase, Conn_Phase.Failed)
+	for _ in 0 ..< 8 {
+		if calls != 0 do break
+		async_pump(&c)
+	}
+
+	testing.expect_value(t, calls, 1)
+	testing.expect_value(t, op.err, net.Network_Error(net.Connection_Error.Protocol_Failed))
+	testing.expect_value(t, op.result, Error(General_Error.Invalid_State))
+	async_pump(&c)
+	testing.expect_value(t, calls, 1)
+	record_protection_clear(&c.protocol.application.send)
+	record_protection_clear(&c.protocol.application.receive)
+}
+
+FUZZ_ROUNDS :: 100_000
+
+fuzz_next :: proc(state: ^u64) -> u64 {
+	state^ ~= state^ << 13
+	state^ ~= state^ >> 7
+	state^ ~= state^ << 17
+	return state^
+}
+
+fuzz_inside :: proc(inner, outer: []u8) -> bool {
+	if len(inner) == 0 do return true
+	start := uintptr(raw_data(inner))
+	base := uintptr(raw_data(outer))
+	return start >= base && start + uintptr(len(inner)) <= base + uintptr(len(outer))
+}
+
+fuzz_mutate_bytes :: proc(state: ^u64, input: []u8) -> (out: []u8, mutated: bool) {
+	out = input
+	if len(input) == 0 do return
+	switch fuzz_next(state) % 5 {
+	case 0:
+		return input, false
+	case 1:
+		input[fuzz_next(state) % u64(len(input))] ~= u8(1) << (fuzz_next(state) % 8)
+	case 2:
+		input[fuzz_next(state) % u64(len(input))] = u8(fuzz_next(state))
+	case 3:
+		out = input[:fuzz_next(state) % u64(len(input) + 1)]
+	case:
+		for i in 0 ..< len(input) {
+			input[i] = u8(fuzz_next(state))
+		}
+		out = input[:fuzz_next(state) % u64(len(input) + 1)]
+	}
+	return out, true
+}
+
+@(test)
+record_header_decode_survives_mutated_and_random_headers :: proc(t: ^testing.T) {
+	state := u64(0x9e3779b97f4a7c15)
+	accepted := 0
+	kinds := [4]TLS_Content_Type{.Change_Cipher_Spec, .Alert, .Handshake, .Application_Data}
+	seed := Record_Header{.Handshake, LEGACY_TLS_1_2, 0}
+	valid, seed_err := record_header_decode(record_header_encode(seed))
+	testing.expect_value(t, seed_err, nil)
+	testing.expect_value(t, valid, seed)
+
+	for value in 0 ..< 256 {
+		bytes := record_header_encode(seed)
+		bytes[0] = u8(value)
+		header, err := record_header_decode(bytes)
+		expected := value >= 20 && value <= 23
+		testing.expect_value(t, err == nil, expected)
+		if err == nil {
+			testing.expect_value(t, u8(header.content_type), u8(value))
+		}
+	}
+
+	for _ in 0 ..< FUZZ_ROUNDS {
+		header := Record_Header {
+			content_type   = kinds[fuzz_next(&state) % 4],
+			legacy_version = LEGACY_TLS_1_2,
+			length         = u16(fuzz_next(&state) % (MAX_CIPHERTEXT_SIZE + 1)),
+		}
+		bytes := record_header_encode(header)
+		switch fuzz_next(&state) % 4 {
+		case 0:
+		case 1:
+			bytes[fuzz_next(&state) % 5] ~= u8(1) << (fuzz_next(&state) % 8)
+		case 2:
+			bytes[fuzz_next(&state) % 5] = u8(fuzz_next(&state))
+		case:
+			for i in 0 ..< 5 {
+				bytes[i] = u8(fuzz_next(&state))
+			}
+		}
+		decoded, err := record_header_decode(bytes)
+		if err != nil do continue
+		accepted += 1
+		is_kind := false
+		for kind in kinds {
+			is_kind ||= decoded.content_type == kind
+		}
+		testing.expect(t, is_kind)
+		testing.expect_value(t, decoded, Record_Header{
+			content_type   = TLS_Content_Type(bytes[0]),
+			legacy_version = TLS_Legacy_Record_Version(u16(bytes[1]) << 8 | u16(bytes[2])),
+			length         = u16(bytes[3]) << 8 | u16(bytes[4]),
+		})
+	}
+	log.infof("record_header_decode: %d of %d rounds accepted", accepted, FUZZ_ROUNDS)
+}
+
+@(test)
+record_header_validate_plaintext_reports_the_length_of_each_type :: proc(t: ^testing.T) {
+	cases := [?]struct {
+		kind:   TLS_Content_Type,
+		length: u16,
+		error:  Error,
+	} {
+		{.Handshake, 0, Record_Error.Empty_Handshake},
+		{.Alert, 1, Record_Error.Invalid_Alert_Length},
+		{.Alert, 3, Record_Error.Invalid_Alert_Length},
+		{.Change_Cipher_Spec, 0, Record_Error.Invalid_Change_Cipher_Spec_Length},
+		{.Change_Cipher_Spec, 2, Record_Error.Invalid_Change_Cipher_Spec_Length},
+		{.Handshake, 1, nil},
+		{.Alert, 2, nil},
+		{.Change_Cipher_Spec, 1, nil},
+	}
+	for c in cases {
+		header := Record_Header{c.kind, LEGACY_TLS_1_2, c.length}
+		testing.expect_value(t, record_header_validate_plaintext(header), c.error)
+	}
+}
+
+@(test)
+record_open_reports_a_wire_shorter_or_longer_than_the_header :: proc(t: ^testing.T) {
+	wire: [RECORD_HEADER_SIZE + 64]u8
+	header := record_header_encode({content_type = .Application_Data, legacy_version = LEGACY_TLS_1_2, length = 32})
+	copy(wire[:], header[:])
+	for size in ([]int{RECORD_HEADER_SIZE + 31, RECORD_HEADER_SIZE + 33}) {
+		receiver: Record_Protection
+		record_protection_init(&receiver, [16]u8{1 = 9}, [12]u8{5 = 4})
+		_, err := record_open_inner_size(&receiver, wire[:size])
+		testing.expect_value(t, err, Error(Record_Error.Record_Length_Mismatch))
 	}
 }

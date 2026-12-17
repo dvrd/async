@@ -5,8 +5,6 @@ import "core:mem"
 import "shared:async/budget"
 import "shared:async/http/hpack"
 
-// Pure RFC9113 envelope decoding. Caller checks error before status. Nothing is
-// allocated or retained; incomplete input consumes0, a complete header consumes9.
 frame_header_decode :: proc(src: []u8, max_frame_size: u32) -> (Frame_Header, Decode_Result) {
 	if max_frame_size < INITIAL_MAX_FRAME_SIZE || max_frame_size > MAX_FRAME_SIZE {
 		return {}, { error = HTTP2_Error.Invalid_Config }
@@ -34,9 +32,6 @@ frame_header_decode :: proc(src: []u8, max_frame_size: u32) -> (Frame_Header, De
 	return header, { consumed = FRAME_HEADER_SIZE }
 }
 
-// Writes only after every validation succeeds. Preserves raw flags, including
-// extension bits; typed frame encoders emit only their defined flags. The input
-// header is a value, and all output bytes are staged before touching dst.
 frame_header_encode :: proc(dst: []u8, header: Frame_Header) -> (written: int, error: Error) {
 	if header.length > MAX_FRAME_SIZE || header.stream_id > MAX_STREAM_ID {
 		return 0, .Invalid_Input
@@ -59,9 +54,6 @@ frame_header_encode :: proc(dst: []u8, header: Frame_Header) -> (written: int, e
 	return FRAME_HEADER_SIZE, {}
 }
 
-// A ready view borrows only the first complete frame, never subsequent bytes.
-// Frame-specific payload shape is checked; stream/role/continuation/SETTINGS
-// application and unknown-frame discard belong to the connection engine.
 frame_decode :: proc(src: []u8, max_frame_size: u32) -> (Frame_View, Decode_Result) {
 	header, result := frame_header_decode(src, max_frame_size)
 
@@ -87,12 +79,13 @@ frame_decode :: proc(src: []u8, max_frame_size: u32) -> (Frame_View, Decode_Resu
 	return view, { consumed = size }
 }
 
-frame_protocol_error :: proc(code: Error_Code, scope: Error_Scope = .Connection) -> (Error, Error_Scope) {
+frame_protocol_error :: proc(
+	code: Error_Code,
+	scope: Error_Scope = .Connection,
+) -> (Error, Error_Scope) {
 	return code, scope
 }
 
-// Only universal header constraints. Unknown types/unused flags are preserved.
-// A connection engine supplies all stateful or sender-role interpretation.
 frame_header_rules :: proc(header: Frame_Header) -> (Error, Error_Scope) {
 	length := header.length
 	#partial switch header.kind {
@@ -178,14 +171,11 @@ frame_put_u16 :: proc(dst: []u8, at: int, value: u16) {
 }
 
 frame_put_u32 :: proc(dst: []u8, at: int, value: u32) {
-	dst[at], dst[at + 1], dst[at + 2], dst[at + 3] = u8(value >> 24), u8(value >> 16), u8(value >> 8), u8(value)
+	dst[at], dst[at + 1], dst[at + 2], dst[at + 3] = u8(
+		value >> 24,
+	), u8(value >> 16), u8(value >> 8), u8(value)
 }
 
-// All slices borrow the complete input frame; no owner or allocation is created.
-// Each decoder returns, after its Error, whom a peer's malformed frame ends:
-// the connection, or the stream for a PRIORITY of the wrong size and a
-// WINDOW_UPDATE of zero on a stream (RFC 9113 sections 6.3 and 6.9).
-// Nil padding omits PadLength; explicit0 preserves PADDED with zero padding.
 Data_Payload :: struct {
 	data:       []u8,
 	flow_bytes: u32,
@@ -197,7 +187,8 @@ Priority_Payload :: struct {
 	dependency: u32,
 	exclusive:  bool,
 	weight:     u8,
-} 	// raw wire weight
+}
+
 Headers_Payload :: struct {
 	fragment:                []u8,
 	priority:                Maybe(Priority_Payload),
@@ -226,7 +217,6 @@ Ping_Payload :: struct {
 	ack:    bool,
 }
 
-// Debug is untrusted opaque peer data; no error/diagnostic automatically logs it.
 Goaway_Payload :: struct {
 	last_stream_id: u32,
 	code:           Error_Code,
@@ -276,9 +266,6 @@ headers_payload_decode :: proc(frame: Frame_View) -> (Headers_Payload, Error, Er
 
 	if frame.header.flags & FLAG_PRIORITY != 0 {
 		if len(data) < 5 {
-			// Padding that takes the room of the priority fields is
-			// PROTOCOL_ERROR (RFC 9113 section 6.2); a frame too short
-			// without it is a size error.
 			if pad, padded := padding.?; padded && len(data) + int(pad) >= 5 {
 				return {}, frame_protocol_error(.Protocol_Error)
 			}
@@ -338,10 +325,15 @@ settings_at :: proc(settings: Settings_Payload, index: int) -> (Setting, bool) {
 
 	at := index * 6
 
-	return { id = Setting_ID(frame_u16(settings.wire, at)), value = frame_u32(settings.wire, at + 2) }, true
+	return {
+		id = Setting_ID(frame_u16(settings.wire, at)),
+		value = frame_u32(settings.wire, at + 2),
+	}, true
 }
 
-push_promise_payload_decode :: proc(frame: Frame_View) -> (Push_Promise_Payload, Error, Error_Scope) {
+push_promise_payload_decode :: proc(
+	frame: Frame_View,
+) -> (Push_Promise_Payload, Error, Error_Scope) {
 	if error, scope := frame_payload_input(frame, .Push_Promise); error != nil {
 		return {}, error, scope
 	}
@@ -353,9 +345,6 @@ push_promise_payload_decode :: proc(frame: Frame_View) -> (Push_Promise_Payload,
 	}
 
 	if len(data) < 4 {
-		// Padding that takes the room of the promised stream ID is
-		// PROTOCOL_ERROR (RFC 9113 section 6.6); a frame too short without
-		// it is a size error.
 		if pad, padded := padding.?; padded && len(data) + int(pad) >= 4 {
 			return {}, frame_protocol_error(.Protocol_Error)
 		}
@@ -403,7 +392,9 @@ goaway_payload_decode :: proc(frame: Frame_View) -> (Goaway_Payload, Error, Erro
 	}, {}, .Local
 }
 
-window_update_payload_decode :: proc(frame: Frame_View) -> (Window_Update_Payload, Error, Error_Scope) {
+window_update_payload_decode :: proc(
+	frame: Frame_View,
+) -> (Window_Update_Payload, Error, Error_Scope) {
 	if error, scope := frame_payload_input(frame, .Window_Update); error != nil {
 		return {}, error, scope
 	}
@@ -422,15 +413,19 @@ window_update_payload_decode :: proc(frame: Frame_View) -> (Window_Update_Payloa
 	return { increment = increment }, {}, .Local
 }
 
-continuation_payload_decode :: proc(frame: Frame_View) -> (Continuation_Payload, Error, Error_Scope) {
+continuation_payload_decode :: proc(
+	frame: Frame_View,
+) -> (Continuation_Payload, Error, Error_Scope) {
 	if error, scope := frame_payload_input(frame, .Continuation); error != nil {
 		return {}, error, scope
 	}
 
-	return { fragment = frame.payload, end_headers = frame.header.flags & FLAG_END_HEADERS != 0 }, {}, .Local
+	return {
+		fragment = frame.payload,
+		end_headers = frame.header.flags & FLAG_END_HEADERS != 0,
+	}, {}, .Local
 }
 
-// flow_bytes is a decoder observation: encode recomputes cost from actual bytes.
 data_frame_encode :: proc(dst: []u8, stream_id: u32, value: Data_Payload) -> (int, Error) {
 	prefix: [1]u8
 	used, flags := 0, u8(0)
@@ -505,7 +500,11 @@ priority_frame_encode :: proc(dst: []u8, stream_id: u32, value: Priority_Payload
 	return frame_encode_parts(dst, { kind = .Priority, stream_id = stream_id }, prefix[:], nil, 0)
 }
 
-rst_stream_frame_encode :: proc(dst: []u8, stream_id: u32, value: Rst_Stream_Payload) -> (int, Error) {
+rst_stream_frame_encode :: proc(
+	dst: []u8,
+	stream_id: u32,
+	value: Rst_Stream_Payload,
+) -> (int, Error) {
 	prefix: [4]u8
 	frame_put_u32(prefix[:], 0, u32(value.code))
 
@@ -541,7 +540,10 @@ settings_frame_encode :: proc(dst: []u8, entries: []Setting, ack: bool = false) 
 	}
 
 	header: [FRAME_HEADER_SIZE]u8
-	_, error := frame_header_encode(header[:], { length = u32(len(entries) * 6), kind = .Settings, flags = flags })
+	_, error := frame_header_encode(
+		header[:],
+		{ length = u32(len(entries) * 6), kind = .Settings, flags = flags },
+	)
 
 	if error != nil {
 		return 0, error
@@ -559,7 +561,11 @@ settings_frame_encode :: proc(dst: []u8, entries: []Setting, ack: bool = false) 
 	return needed, {}
 }
 
-push_promise_frame_encode :: proc(dst: []u8, stream_id: u32, value: Push_Promise_Payload) -> (int, Error) {
+push_promise_frame_encode :: proc(
+	dst: []u8,
+	stream_id: u32,
+	value: Push_Promise_Payload,
+) -> (int, Error) {
 	if value.promised_stream_id == 0 || value.promised_stream_id > MAX_STREAM_ID {
 		return 0, .Invalid_Input
 	}
@@ -612,7 +618,11 @@ goaway_frame_encode :: proc(dst: []u8, value: Goaway_Payload) -> (int, Error) {
 	return frame_encode_parts(dst, { kind = .Goaway }, prefix[:], value.debug, 0)
 }
 
-window_update_frame_encode :: proc(dst: []u8, stream_id: u32, value: Window_Update_Payload) -> (int, Error) {
+window_update_frame_encode :: proc(
+	dst: []u8,
+	stream_id: u32,
+	value: Window_Update_Payload,
+) -> (int, Error) {
 	if value.increment == 0 || value.increment > MAX_STREAM_ID {
 		return 0, .Invalid_Input
 	}
@@ -620,10 +630,20 @@ window_update_frame_encode :: proc(dst: []u8, stream_id: u32, value: Window_Upda
 	prefix: [4]u8
 	frame_put_u32(prefix[:], 0, value.increment)
 
-	return frame_encode_parts(dst, { kind = .Window_Update, stream_id = stream_id }, prefix[:], nil, 0)
+	return frame_encode_parts(
+		dst,
+		{ kind = .Window_Update, stream_id = stream_id },
+		prefix[:],
+		nil,
+		0,
+	)
 }
 
-continuation_frame_encode :: proc(dst: []u8, stream_id: u32, value: Continuation_Payload) -> (int, Error) {
+continuation_frame_encode :: proc(
+	dst: []u8,
+	stream_id: u32,
+	value: Continuation_Payload,
+) -> (int, Error) {
 	flags: u8
 	if value.end_headers {
 		flags = FLAG_END_HEADERS
@@ -670,7 +690,6 @@ frame_unpad :: proc(frame: Frame_View) -> ([]u8, Maybe(u8), Error, Error_Scope) 
 		return frame.payload, nil, {}, .Local
 	}
 
-	// Header validation already required the PadLength octet.
 	padding := frame.payload[0]
 
 	if int(padding) >= len(frame.payload) {
@@ -680,10 +699,6 @@ frame_unpad :: proc(frame: Frame_View) -> ([]u8, Maybe(u8), Error, Error_Scope) 
 	return frame.payload[1:len(frame.payload) - int(padding)], padding, {}, .Local
 }
 
-// The deprecated RFC 7540 priority fields. A dependency on the stream
-// itself is read like any other: RFC 9113 keeps the fields only for
-// interoperability (sections 5.3.2, 6.3) and dropped RFC 7540's rule that
-// made it a stream error, so a self-dependency is no fault.
 frame_priority_read :: proc(src: []u8) -> Priority_Payload {
 	value := frame_u32(src, 0)
 
@@ -701,9 +716,13 @@ frame_priority_write :: proc(dst: []u8, value: Priority_Payload) {
 	dst[4] = value.weight
 }
 
-// Prefix bytes are already staged locally. Full encoded output may not alias a
-// borrowed source, even partially. Every failure preserves all caller bytes.
-frame_encode_parts :: proc(dst: []u8, base: Frame_Header, prefix, body: []u8, padding: u8) -> (int, Error) {
+frame_encode_parts :: proc(
+	dst: []u8,
+	base: Frame_Header,
+	prefix,
+	body: []u8,
+	padding: u8,
+) -> (int, Error) {
 	if len(prefix) > int(MAX_FRAME_SIZE) { return 0, HTTP2_Error.Limit_Exceeded }
 	if len(body) > int(MAX_FRAME_SIZE) - len(prefix) { return 0, HTTP2_Error.Limit_Exceeded }
 
@@ -768,9 +787,6 @@ Continuation_State :: struct {
 	_kind:                                                            Header_Kind,
 	_validated, _message_committed, _headers_enqueued, _end_enqueued: bool,
 	_failure:                                                         Maybe(Error_Code),
-	// The decoder dropped the section for its size, within its copy
-	// budget (continuation_fragment): _failure is Enhance_Your_Calm, unless
-	// a server's request head turns it into an oversized Headers_Event.
 	_oversized:                                                       bool,
 }
 
@@ -783,10 +799,15 @@ Continuation_Result :: struct {
 	scope:     Error_Scope,
 }
 
-// Called once for each completed frame header, before unknown-type skipping.
-continuation_frame_gate :: proc(block: ^Continuation_State, header: Frame_Header) -> (Error, Error_Scope) {
+continuation_frame_gate :: proc(
+	block: ^Continuation_State,
+	header: Frame_Header,
+) -> (Error, Error_Scope) {
 	if block._active {
-		if block._ready || header.kind != .Continuation || header.stream_id != block._input.wire_stream_id {
+		if block._ready { return flow_peer_error(.Protocol_Error, 0) }
+		if header.kind != .Continuation { return flow_peer_error(.Protocol_Error, 0) }
+
+		if header.stream_id != block._input.wire_stream_id {
 			return flow_peer_error(.Protocol_Error, 0)
 		}
 
@@ -814,6 +835,10 @@ continuation_begin :: proc(s: ^Connection_State, input: ^Header_Block_Input) -> 
 	if error != nil {
 		if error == HTTP2_Error.Limit_Exceeded {
 			return { status = .Backpressure, reason = .Metadata }
+		}
+
+		if error == HTTP2_Error.Buffer_Unavailable {
+			return { status = .Backpressure, reason = .Buffer }
 		}
 
 		return { status = .Ready, error = error }
@@ -879,10 +904,6 @@ continuation_fragment :: proc(
 		block._ready = true
 		result.status = .Ready
 
-		// A field section this endpoint will not hold fails its own stream:
-		// the block was decoded and dropped, so the compression context is
-		// still that of the peer (RFC 9113 section 10.5.1). It is one more
-		// frame that opens nothing.
 		if decoded.oversized {
 			if receive_unproductive_spend(s) {
 				result.error, result.scope = flow_peer_error(.Enhance_Your_Calm, 0)
@@ -949,7 +970,7 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				return result
 			}
 
-			fields, ready := headers_owner_fields(&block._owner)
+			fields, decoded, ready := headers_owner_section(&block._owner)
 
 			if !ready {
 				result.error, result.scope = control_internal_error()
@@ -982,8 +1003,6 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				return result
 			}
 
-			// A reset while a field section was in flight cannot erase compression
-			// effects or deliver a stale application message afterward.
 			if info.state == .Closed {
 				block._input.disposition = .Decode_And_Discard
 				continue
@@ -1006,14 +1025,10 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 					extended_connect_enabled = s._config.role == .Server &&
 					s._local_settings._advertised.enable_connect_protocol,
 				},
+				decoded,
 			)
 
 			if error != nil {
-				// A malformed message fails its stream (RFC 9113 section
-				// 8.1.1); any other error is this side's.
-				// The block opens nothing, so it spends the unproductive
-				// budget like a reset would: a peer cannot sidestep the
-				// rapid-reset defence by sending malformed requests instead.
 				if violation_scope(error, .Stream) == .Stream {
 					if receive_unproductive_spend(s) {
 						result.error, result.scope = flow_peer_error(.Enhance_Your_Calm, 0)
@@ -1060,9 +1075,6 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 
 				if failure != nil {
 					if failure == budget.Scope_Error.Closed {
-						// The scope closed: a local cause that ends the
-						// connection without blaming the peer (GOAWAY
-						// NO_ERROR).
 						result.error, result.scope = failure, .Connection
 						return result
 					}
@@ -1115,9 +1127,6 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			return result
 		}
 
-		// A publish that waited for room in the event queue may find its
-		// stream reset in the meantime. Nothing of a message follows the
-		// stream's Reset_Event: what is not yet published is dropped.
 		if info, found := stream_map_get(&s._streams, block._input.stream);
 		   found && info.state == .Closed && info.close_reason != .End_Stream {
 			handle := block._input.stream
@@ -1134,7 +1143,13 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 		}
 
 		if block._input.kind == .Push_Promise {
-			step := promise_receive_publish(s, &block._input, block._summary, block._response, &block._owner)
+			step := promise_receive_publish(
+				s,
+				&block._input,
+				block._summary,
+				block._response,
+				&block._owner,
+			)
 			result.work_used += step.work_used
 			result.status = step.status
 			result.reason = step.reason
@@ -1151,8 +1166,8 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 
 		if !block._headers_enqueued {
 			result.work_used += 1
-			error := events_enqueue_headers(
-				&s._events,
+			error := sink_publish_headers(
+				s,
 				Headers_Event {
 					stream = block._input.stream,
 					wire_stream_id = block._input.wire_stream_id,
@@ -1181,10 +1196,12 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 
 		if block._input.end_stream && !block._end_enqueued {
 			result.work_used += 1
-			error := events_enqueue(
-				&s._events,
-				Stream_End_Event{ stream = block._input.stream, wire_stream_id = block._input.wire_stream_id },
-				block._input.primary_lifetime,
+			error := sink_publish(
+				s,
+				Stream_End_Event{
+					stream = block._input.stream,
+					wire_stream_id = block._input.wire_stream_id,
+				},
 			)
 
 			if error != nil {
@@ -1204,24 +1221,12 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 	return result
 }
 
-// A server's request head that the decoder dropped for its size, within its
-// copy budget (the compression context is intact), becomes a Headers_Event
-// with oversized set and no fields instead of a reset: the stream opens as
-// any request's does, so the server can answer 431 (RFC 9113 section
-// 10.5.1, RFC 6585 section 5). Its body, if any, has no declared length.
-// A request's trailer section dropped the same way, ending the stream as
-// trailers must, becomes an oversized Headers_Event of kind Trailers with
-// no fields: the stream is half-closed and the server answers 431 when its
-// response head has not left, or resets the stream itself. Responses,
-// promises and trailers without END_STREAM keep the reset with
-// ENHANCE_YOUR_CALM; so does a stream the peer may not open (the failure
-// stays). The unproductive budget was already spent (continuation_fragment).
 continuation_oversized_request :: proc(s: ^Connection_State) -> Receive_Step {
 	block := &s._inbound._block
 
-	if s._config.role != .Server || block._input.kind != .Headers || block._input.disposition != .Process {
-		return {}
-	}
+	if s._config.role != .Server { return {} }
+	if block._input.kind != .Headers { return {} }
+	if block._input.disposition != .Process { return {} }
 
 	runtime := block._input.runtime
 
@@ -1253,7 +1258,12 @@ continuation_oversized_request :: proc(s: ^Connection_State) -> Receive_Step {
 	}
 
 	if trailers {
-		_, transition, _ := stream_map_step(&s._streams, block._input.stream, .Receive_Headers, true)
+		_, transition, _ := stream_map_step(
+			&s._streams,
+			block._input.stream,
+			.Receive_Headers,
+			true,
+		)
 		assert(transition == nil)
 		message.phase = .Ended
 		runtime._receive_message = message
@@ -1268,8 +1278,6 @@ continuation_oversized_request :: proc(s: ^Connection_State) -> Receive_Step {
 	outgoing := runtime._send_message
 
 	if !outgoing.initialized {
-		// The method went with the dropped fields: the response is framed
-		// as a GET's, and 431 carries no content anyway.
 		initialized, error := message_init(.Response, "GET", .Send)
 
 		if error != nil {
@@ -1281,12 +1289,16 @@ continuation_oversized_request :: proc(s: ^Connection_State) -> Receive_Step {
 		outgoing = initialized
 	}
 
-	_, transition, _ := stream_map_step(&s._streams, block._input.stream, .Receive_Headers, block._input.end_stream)
+	_, transition, _ := stream_map_step(
+		&s._streams,
+		block._input.stream,
+		.Receive_Headers,
+		block._input.end_stream,
+	)
 	assert(transition == nil)
 	message.phase = .Ended if block._input.end_stream else .Content
 	runtime._receive_message = message
 	runtime._send_message = outgoing
-	// The section is ready and empty (the decoder kept no field of it).
 	fields, _ := headers_owner_fields(&block._owner)
 	block._summary = { fields = fields }
 	block._kind = .Request
@@ -1311,7 +1323,8 @@ continuation_finish :: proc(s: ^Connection_State) {
 	}
 
 	if input.related_stream != input.stream {
-		if info, valid := stream_map_get(&s._streams, input.related_stream); valid && info.state == .Closed {
+		if info, valid := stream_map_get(&s._streams, input.related_stream);
+		   valid && info.state == .Closed {
 			lifecycle_stream_close_pending(s, input.related_stream)
 		}
 	}
@@ -1333,10 +1346,11 @@ continuation_hpack_error :: proc(error: hpack.Error) -> (Error, Error_Scope) {
 		return flow_peer_error(.Enhance_Your_Calm, 0)
 	}
 
-	// A truncated peer integer/string at END_HEADERS is normalized by the
-	// committed HPACK decoder from Need_Input to Invalid_Input. It is a wire
-	// compression failure here, not a local configuration error.
-	if _, allocation := error.(mem.Allocator_Error); allocation || error == .Invalid_Config {
+	if allocation, failed := error.(mem.Allocator_Error); failed {
+		return allocation, .Connection
+	}
+
+	if error == .Invalid_Config {
 		return control_internal_error()
 	}
 

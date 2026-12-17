@@ -5,8 +5,6 @@ import "core:compress/deflate"
 import "core:mem"
 import "core:testing"
 
-// Fixed gzip members written by `tests/testdata/compress/vectors/generate.odin`;
-// `check.sh` beside it decodes the same files with the system gzip.
 @(test)
 deflate_vectors_decode_to_their_payload :: proc(t: ^testing.T) {
 	payload := #load("../../tests/testdata/compress/payload.bin")
@@ -29,7 +27,6 @@ deflate_vectors_decode_to_their_payload :: proc(t: ^testing.T) {
 		testing.expectf(t, inflate_error == nil, "vector %d: inflate failed: %v", index, inflate_error)
 		testing.expectf(t, bytes.equal(unpacked[:], payload), "vector %d: inflate differs from the payload", index)
 
-		// One byte at a time in and out through the resumable decoder.
 		config := Gzip_Decoder_Config{u64(len(vector)), u64(len(payload)), 8192, 1}
 		testing.expect_value(t, inflate_gzip_decoder_init(decoder, config), Decode_Error.None)
 
@@ -71,8 +68,6 @@ optional_gzip := #load("../../tests/testdata/compress/optional.gz")
 
 empty_gzip := #load("../../tests/testdata/compress/empty.gz")
 
-// Input partitions, output capacity and work budgets vary independently.
-// Compare every successful output span against independent reference bytes.
 drive_gzip :: proc(encoded, expected: []u8, input_size, output_size, work: int,
 	config: Gzip_Decoder_Config) -> Decode_Error {
 	d: Gzip_Decoder
@@ -143,10 +138,6 @@ gzip_limits_metadata_members_and_zero_remaining_credit :: proc(t: ^testing.T) {
 	}
 }
 
-// The default config takes a stream of several members, each with content,
-// and returns their concatenation (RFC 1952 section 2.2, as Go's gzip.Reader
-// does by default); it refused the second member with .Member_Limit before.
-// An explicit max_members of 1 still refuses it.
 @(test)
 gzip_default_config_decodes_a_two_member_stream :: proc(t: ^testing.T) {
 	testing.expect_value(t, GZIP_DECODER_DEFAULT_CONFIG.max_members, u32(GZIP_DECODER_MEMBERS_MAX))
@@ -181,7 +172,7 @@ gzip_corrupt_trailers_headers_and_every_truncation :: proc(t: ^testing.T) {
 	}
 	d: Inflate_Decoder
 	_ = inflate_decoder_init(&d, 1, 10)
-	bad := [1]u8{7} // RFC1951 reserved BTYPE=11.
+	bad := [1]u8{7}
 	output: [8]u8
 	r := inflate_decoder_step(&d, bad[:], output[:], true, 1)
 	testing.expect_value(t, r.err, .Malformed)
@@ -218,14 +209,6 @@ gzip_argument_atomicity_sticky_failure_and_terminal_state :: proc(t: ^testing.T)
 	garbage := [1]u8{0}
 	r = inflate_gzip_decoder_step(&d, garbage[:], buffer[:], true)
 	testing.expect_value(t, r.err, .Trailing_Data)
-}
-
-@(private = "file")
-random :: proc(state: ^u64) -> u64 {
-	state^ ~= state^ << 13
-	state^ ~= state^ >> 7
-	state^ ~= state^ << 17
-	return state^
 }
 
 @(test)

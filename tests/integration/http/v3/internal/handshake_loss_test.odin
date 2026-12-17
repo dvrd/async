@@ -1,9 +1,5 @@
 package http3
 
-// One datagram of the server's first flight is lost on the way to the client.
-// The handshake recovers by retransmission well inside its deadline, with and
-// without Retry, instead of stalling until it expires.
-
 import "shared:async/tls"
 import "core:net"
 import "shared:async/quic"
@@ -19,6 +15,8 @@ Loss_Relay :: struct {
 	drop_kind:      quic.Packet_Kind,
 	dropped:        int,
 	seen_initial, seen_handshake: int,
+	client_handshake_sent: bool,
+	client_initial_after_handshake: int,
 }
 
 loss_relay_packet :: proc(r: ^Loss_Relay, packet: []u8, from: net.Endpoint) {
@@ -44,6 +42,16 @@ loss_relay_packet :: proc(r: ^Loss_Relay, packet: []u8, from: net.Endpoint) {
 
 		_, _ = net.send_udp(r.socket, packet, r.client)
 	} else {
+		sent, _, sent_error := quic.packet_decode_v1(packet, LIVE_SCID_LEN)
+
+		if sent_error == .None && sent.kind == .Handshake {
+			r.client_handshake_sent = true
+		}
+
+		if sent_error == .None && sent.kind == .Initial && r.client_handshake_sent {
+			r.client_initial_after_handshake += 1
+		}
+
 		r.client = from
 		r.have = true
 		_, _ = net.send_udp(r.socket, packet, r.server)
@@ -107,7 +115,9 @@ handshake_loss_exchange :: proc(t: ^testing.T, retry: bool, kind: quic.Packet_Ki
 	})
 	pool := new(Pool)
 	defer free(pool)
-	result := pool_exchange_request(
+	result: Client_Result
+	pool_exchange_request(
+		&result,
 		pool,
 		endpoint,
 		"synthetic.invalid",
@@ -132,6 +142,7 @@ h3_handshake_recovers_a_lost_server_initial :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.error, Client_Error.None)
 	testing.expect_value(t, r.status, 200)
 	testing.expect_value(t, relay.dropped, 1)
+	testing.expect_value(t, relay.client_initial_after_handshake, 0)
 }
 
 @(test)
@@ -140,6 +151,7 @@ h3_handshake_recovers_a_lost_server_initial_after_retry :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.error, Client_Error.None)
 	testing.expect_value(t, r.status, 200)
 	testing.expect_value(t, relay.dropped, 1)
+	testing.expect_value(t, relay.client_initial_after_handshake, 0)
 }
 
 @(test)
@@ -148,6 +160,7 @@ h3_handshake_recovers_a_lost_server_handshake_after_retry :: proc(t: ^testing.T)
 	testing.expect_value(t, r.error, Client_Error.None)
 	testing.expect_value(t, r.status, 200)
 	testing.expect_value(t, relay.dropped, 1)
+	testing.expect_value(t, relay.client_initial_after_handshake, 0)
 }
 
 @(test)
@@ -156,4 +169,5 @@ h3_handshake_recovers_a_lost_server_handshake :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.error, Client_Error.None)
 	testing.expect_value(t, r.status, 200)
 	testing.expect_value(t, relay.dropped, 1)
+	testing.expect_value(t, relay.client_initial_after_handshake, 0)
 }

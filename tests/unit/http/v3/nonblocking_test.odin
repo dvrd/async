@@ -7,7 +7,6 @@ import "core:testing"
 import "core:time"
 import "shared:async/tls"
 
-// Neither a missing nor a dead lane is pumped.
 @(test)
 client_pump_once_reports_a_missing_or_dead_lane :: proc(t: ^testing.T) {
 	alive, idle := client_pump_once(nil)
@@ -19,13 +18,10 @@ client_pump_once_reports_a_missing_or_dead_lane :: proc(t: ^testing.T) {
 	testing.expect(t, !alive && idle)
 }
 
-@(private = "file")
 nonblocking_test_next :: proc(data: rawptr, destination: []u8) -> (int, Upload_Status) {
 	return 0, .Pending
 }
 
-// A pushed body ran dry only when it moved since taken, its source pushes
-// (next) and it has not ended.
 @(test)
 client_upload_drained_needs_a_pushed_body_that_moved :: proc(t: ^testing.T) {
 	c := new(Client)
@@ -54,7 +50,6 @@ client_upload_drained_needs_a_pushed_body_that_moved :: proc(t: ^testing.T) {
 	testing.expect(t, !client_upload_drained(c, 40))
 }
 
-// The socket is lent only while the lane lives and has one.
 @(test)
 client_socket_lends_a_live_lane_s_socket :: proc(t: ^testing.T) {
 	_, ok := client_socket(nil)
@@ -76,9 +71,6 @@ client_socket_lends_a_live_lane_s_socket :: proc(t: ^testing.T) {
 	testing.expect(t, !ok)
 }
 
-// No timer without a live lane and its socket; the handshake's wait before
-// adoption; at most CLIENT_MAX_WAIT after it, less when the request's
-// deadline comes first; and a held datagram asks to wait for write.
 @(test)
 client_next_wait_bounds_the_sleep :: proc(t: ^testing.T) {
 	wait, armed, write := client_next_wait(nil)
@@ -97,22 +89,19 @@ client_next_wait_bounds_the_sleep :: proc(t: ^testing.T) {
 	wait, armed, write = client_next_wait(c)
 	testing.expect(t, wait == CLIENT_HANDSHAKE_WAIT && armed && write)
 
-	// Adopted with a held datagram: the transport's timers wait for the
-	// socket, so only the ceiling and the deadline count.
 	c.adopted = true
 	wait, armed, write = client_next_wait(c)
 	testing.expect(t, wait == CLIENT_MAX_WAIT && armed && write)
 
 	c.request_queued = true
-	c.deadline = time.time_add(time.now(), -time.Second)
+	c.deadline = time.tick_add(time.tick_now(), -time.Second)
 	wait, armed, write = client_next_wait(c)
 	testing.expect(t, wait == 0 && armed && write)
 
-	c.deadline = time.time_add(time.now(), 200 * time.Millisecond)
+	c.deadline = time.tick_add(time.tick_now(), 200 * time.Millisecond)
 	wait, armed, write = client_next_wait(c)
 	testing.expectf(t, wait > 0 && wait <= 200 * time.Millisecond && armed && write, "wait %v", wait)
 
-	// A response that arrived lifts the deadline.
 	c.response_ready = true
 	wait, armed, write = client_next_wait(c)
 	testing.expect(t, wait == CLIENT_MAX_WAIT && armed && write)
@@ -120,6 +109,39 @@ client_next_wait_bounds_the_sleep :: proc(t: ^testing.T) {
 	c.dead = true
 	wait, armed, write = client_next_wait(c)
 	testing.expect(t, wait == 0 && !armed && !write)
+}
+
+@(test)
+pool_next_wait_takes_the_earliest_idle_lane :: proc(t: ^testing.T) {
+	wait, armed := pool_next_wait(nil)
+	testing.expect(t, wait == 0 && !armed)
+
+	pool := new(Pool)
+	defer free(pool)
+	wait, armed = pool_next_wait(pool)
+	testing.expect(t, wait == 0 && !armed)
+
+	idle := new(Client)
+	defer free(idle)
+	idle.have_socket, idle.adopted = true, true
+	pool.slots[3].client = idle
+	wait, armed = pool_next_wait(pool)
+	testing.expect(t, wait == CLIENT_MAX_WAIT && armed)
+
+	early := new(Client)
+	defer free(early)
+	early.have_socket = true
+	pool.slots[7].client = early
+	wait, armed = pool_next_wait(pool)
+	testing.expect(t, wait == 0 && armed)
+
+	pool.slots[7].holds = 1
+	wait, armed = pool_next_wait(pool)
+	testing.expect(t, wait == CLIENT_MAX_WAIT && armed)
+
+	idle.dead = true
+	wait, armed = pool_next_wait(pool)
+	testing.expect(t, wait == 0 && !armed)
 }
 
 @(test)
@@ -170,12 +192,10 @@ client_response_and_trailer_fields_by_index :: proc(t: ^testing.T) {
 	}
 }
 
-@(private = "file")
 nonblocking_test_cancelled :: proc(data: rawptr) -> bool {
 	return true
 }
 
-@(private = "file")
 exchange_is_zero :: proc(x: ^Pool_Exchange) -> bool {
 	for b in mem.ptr_to_bytes(x) {
 		if b != 0 {
@@ -186,8 +206,6 @@ exchange_is_zero :: proc(x: ^Pool_Exchange) -> bool {
 	return true
 }
 
-// Every refusal pool_exchange_begin makes before it admits a lane: no
-// connection is touched and the exchange holds nothing.
 @(test)
 pool_exchange_begin_refuses_before_admission :: proc(t: ^testing.T) {
 	address := net.Endpoint{net.IP4_Loopback, 4433}
@@ -206,7 +224,6 @@ pool_exchange_begin_refuses_before_admission :: proc(t: ^testing.T) {
 	testing.expect_value(t, pool_exchange_begin(nil, &x, address, "example.test", request, nil, later, false, nil), Client_Error.Invalid_Request)
 	testing.expect(t, exchange_is_zero(&x))
 
-	// A blocking pool is refused.
 	testing.expect_value(t, pool_exchange_begin(pool, &x, address, "example.test", request, nil, later, false, nil), Client_Error.Invalid_Request)
 
 	pool.config.nonblocking = true
@@ -236,11 +253,6 @@ pool_exchange_begin_refuses_before_admission :: proc(t: ^testing.T) {
 	}
 }
 
-// An exchange without a lane is invalid; one whose lane died is done with
-// the lane's error, or Network when it has none, on its first step and on
-// every later one: a lane that died in silence is never read as a completed
-// response (error .None) on the next call. Both phases: the handshake (1)
-// and the request (0, a lane reused at once).
 @(test)
 pool_exchange_step_finishes_on_a_dead_lane :: proc(t: ^testing.T) {
 	done, idle, error := pool_exchange_step(nil)
@@ -269,8 +281,6 @@ pool_exchange_step_finishes_on_a_dead_lane :: proc(t: ^testing.T) {
 	}
 }
 
-// Ending an exchange abandons its request, gives back one hold of its
-// holder and leaves the exchange zero.
 @(test)
 pool_exchange_end_releases_the_request_and_one_hold :: proc(t: ^testing.T) {
 	pool_exchange_end(nil)
@@ -303,7 +313,6 @@ pool_exchange_end_releases_the_request_and_one_hold :: proc(t: ^testing.T) {
 	pool_exchange_end(&x)
 	testing.expect(t, slot.holds == 0 && slot.holder == nil)
 
-	// A dead lane is only released.
 	c.dead = true
 	c.request_queued = true
 	x = {slot = &slot, client = c}
@@ -311,7 +320,6 @@ pool_exchange_end_releases_the_request_and_one_hold :: proc(t: ^testing.T) {
 	testing.expect(t, exchange_is_zero(&x) && !c.request_queued)
 }
 
-// Every refusal pool_connect_begin makes before it admits a lane.
 @(test)
 pool_connect_begin_refuses_before_admission :: proc(t: ^testing.T) {
 	address := net.Endpoint{net.IP4_Loopback, 4433}
@@ -355,7 +363,6 @@ pool_connect_begin_refuses_before_admission :: proc(t: ^testing.T) {
 	}
 }
 
-// A tunnel that left its lane reports why: its own error, or Cancelled.
 @(test)
 client_connect_poll_reports_a_tunnel_without_a_lane :: proc(t: ^testing.T) {
 	later := time.time_add(time.now(), time.Minute)
@@ -376,9 +383,6 @@ client_connect_poll_reports_a_tunnel_without_a_lane :: proc(t: ^testing.T) {
 	testing.expect(t, ready && idle && error == .Protocol)
 }
 
-// A tunnel whose lane died, or whose deadline passed, reports that failure
-// on the poll that finds it and on every later one, though it has left its
-// lane: the first failure is kept, never turned into Cancelled.
 @(test)
 client_connect_poll_keeps_the_first_failure :: proc(t: ^testing.T) {
 	later := time.time_add(time.now(), time.Minute)
@@ -419,10 +423,6 @@ client_connect_poll_keeps_the_first_failure :: proc(t: ^testing.T) {
 	}
 }
 
-// A tunnel already answered whose lane dies under it fails with the lane's
-// error and leaves the lane, on that poll and on every later one, as the
-// blocking client_connect_step reports c.err. Before, the poll kept
-// reporting the tunnel open on a lane that no timer would wake again.
 @(test)
 client_connect_poll_fails_a_ready_tunnel_on_a_dead_lane :: proc(t: ^testing.T) {
 	later := time.time_add(time.now(), time.Minute)
@@ -451,19 +451,14 @@ client_connect_poll_fails_a_ready_tunnel_on_a_dead_lane :: proc(t: ^testing.T) {
 	}
 }
 
-@(private = "file")
 nonblocking_test_never :: proc(data: rawptr) -> bool {
 	return false
 }
 
-// A tunnel polled beside an exchange in flight on its lane leaves the
-// exchange's deadline and cancel alone; on a lane with no exchange it keeps
-// the lane's timer a second ahead and drops a finished request's cancel.
-// pool_connect_begin on such a lane leaves the exchange's deadline too.
 @(test)
 client_connect_poll_leaves_an_exchange_s_deadline_and_cancel :: proc(t: ^testing.T) {
 	later := time.time_add(time.now(), time.Minute)
-	exchange_deadline := time.time_add(time.now(), 30 * time.Second)
+	exchange_deadline := time.tick_add(time.tick_now(), 30 * time.Second)
 
 	for queued in ([]bool{true, false}) {
 		c := new(Client)
@@ -483,7 +478,7 @@ client_connect_poll_leaves_an_exchange_s_deadline_and_cancel :: proc(t: ^testing
 			testing.expect(t, c.deadline == exchange_deadline, "the tunnel moved the exchange's deadline")
 			testing.expect(t, c.request.cancel != nil, "the tunnel dropped the exchange's cancel")
 		} else {
-			testing.expect(t, c.deadline != exchange_deadline && time.diff(time.now(), c.deadline) <= time.Second, "the lane's timer was not moved ahead")
+			testing.expect(t, c.deadline != exchange_deadline && time.tick_diff(time.tick_now(), c.deadline) <= time.Second, "the lane's timer was not moved ahead")
 			testing.expect(t, c.request.cancel == nil, "a finished request's cancel was kept")
 		}
 	}
@@ -516,9 +511,6 @@ client_connect_poll_leaves_an_exchange_s_deadline_and_cancel :: proc(t: ^testing
 	client_connect_detach(&tunnel)
 }
 
-// A tunnel its lane's clean close detached with data left to read is not
-// reported ended until connect_read has taken the data; then the poll
-// reports the clean close.
 @(test)
 client_connect_poll_lets_a_clean_close_s_data_be_read :: proc(t: ^testing.T) {
 	later := time.time_add(time.now(), time.Minute)
@@ -539,9 +531,57 @@ client_connect_poll_lets_a_clean_close_s_data_be_read :: proc(t: ^testing.T) {
 	ready, idle, error = client_connect_poll(&tunnel, later)
 	testing.expect(t, ready && idle && error == .Peer_Closed, "the clean close once the data was read")
 
-	// A reset tunnel's data is not delivered.
 	tunnel.stream.input_n = 1
 	tunnel.stream.cancelled = true
 	_, _, error = client_connect_poll(&tunnel, later)
 	testing.expect_value(t, error, Client_Error.Peer_Closed)
+}
+
+@(test)
+deadline_tick_maps_zero_to_zero_and_keeps_the_offset :: proc(t: ^testing.T) {
+	testing.expect(t, deadline_tick({}) == time.Tick{})
+
+	span := 10 * time.Second
+	before := time.tick_now()
+	got := deadline_tick(time.time_add(time.now(), span))
+	after := time.tick_now()
+	testing.expect(t, time.tick_diff(before, got) >= span - time.Second)
+	testing.expect(t, time.tick_diff(after, got) <= span + time.Second)
+
+	far := deadline_tick(time.Time{_nsec = max(i64)})
+	testing.expect(t, time.tick_diff(time.tick_now(), far) > 0)
+
+	past := deadline_tick(time.time_add(time.now(), -time.Minute))
+	testing.expect(t, time.tick_diff(time.tick_now(), past) <= 0)
+	testing.expect(t, tick_passed(past))
+}
+
+@(test)
+client_due_reads_the_monotonic_deadline :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	c.deadline = time.tick_add(time.tick_now(), time.Hour)
+	testing.expect(t, !client_due(c))
+	c.deadline = {}
+	testing.expect(t, client_due(c))
+}
+
+@(test)
+client_next_wait_wakes_a_paced_lane_within_the_millisecond :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	c.have_socket = true
+	c.adopted = true
+	c.transport.initialized = true
+	c.transport.phase = .Established
+	c.transport.model.initialized = true
+	c.transport.model.max_datagram_size = 1200
+
+	wait_of :: proc(user: rawptr) -> (time.Duration, bool) {
+		wait, armed, _ := client_next_wait((^Client)(user))
+		return wait, armed
+	}
+
+	sent := pace_one_millisecond(t, &c.transport.model, wait_of, c)
+	testing.expectf(t, sent >= 12, "sent %d datagrams in 1 ms, want 12", sent)
 }

@@ -5,14 +5,19 @@ import "shared:async/tls"
 import "core:net"
 import "core:sys/posix"
 import "core:testing"
+import "shared:async/quic"
 import "core:time"
 
 Round_Probe :: struct {
 	socket:           net.UDP_Socket,
+	held:             ^quic.Receive_Batch,
 	calls, remaining: int,
 }
 
-@(private)
+round_test_unhandled :: proc(probe: ^Round_Probe) -> int {
+	return batch_test_unhandled(probe.socket, probe.held)
+}
+
 round_test_nonselected :: proc(t: ^testing.T, queued: int, admission: bool, fault: net.UDP_Recv_Error = nil, fault_after := 0) {
 	identity := retry_test_store(t)
 	defer tls.certificate_destroy(identity)
@@ -36,14 +41,13 @@ round_test_nonselected :: proc(t: ^testing.T, queued: int, admission: bool, faul
 	assert(endpoint_error == .None)
 	probe := Round_Probe {
 		socket = listener.socket,
+		held   = listener.received,
 	}
 
 	peer := new(Live)
 	peer.conn.user = peer
-	listener.peers[len(listener.peers) - 1] = &peer.conn
+	listener_place(listener, peer)
 	assert(qpack_transport_init(&peer.qpack, &peer.enc, &peer.dec, {}) == nil)
-	// Inject Core's existing draining state with a retained UDP output, without
-	// replacing protocol encryption tests. The socket still belongs to Server.
 	peer.socket = listener.socket
 	peer.peer = endpoint
 	peer.have_peer = true
@@ -51,19 +55,21 @@ round_test_nonselected :: proc(t: ^testing.T, queued: int, admission: bool, faul
 	peer.adopted = true
 	peer.transport.initialized = true
 	peer.transport.phase = .Draining
-	peer.transport.draining_until = transport_now() + 10000
+	peer.transport.draining_until = transport_now_us() + 10000 * quic.MICROS
 	peer.shutdown.close_started = true
 	peer.pending_output.n = 1
-	peer.pending_output.bytes[0] = 0x47
+	peer.pending_output.allocator = context.allocator
+	udp_keep_pending(&peer.pending_output, []u8{0x47})
 	peer.pending_output.peer = endpoint
-	peer.in_streams[0].used = true
-	peer.in_streams[0].dispatched = true
-	peer.in_streams[0].request.deadline = time.time_add(time.now(), 5 * time.Second)
+	_ = live_in_stream(peer, 0)
+	live_slot(peer, 0).dispatched = true
+	live_slot(peer, 0).request.deadline = time.time_add(time.now(), 5 * time.Second)
+	live_slot(peer, 0).deadline_us = transport_now_us() + duration_us(5 * time.Second)
 	peer.on_request_user = &probe
 	peer.on_request = proc(data: rawptr, _: ^Server_Request, _: ^Server_Response) -> Response_Status {
 		probe := cast(^Round_Probe)data
 		probe.calls += 1
-		probe.remaining = batch_test_remaining(probe.socket)
+		probe.remaining = round_test_unhandled(probe)
 		return .Pending
 	}
 
@@ -101,11 +107,6 @@ h3_server_nonselected_output_is_serviced_before_ingress_drains :: proc(t: ^testi
 	round_test_nonselected(t, 40, false)
 }
 
-// A receive that a transient failure interrupts (a signal, the kernel short
-// of buffers for the datagram's control data under memory pressure) says
-// nothing about whether the socket is empty: the turn tries it again and
-// still takes its 32 datagrams before it serves the connections. Before, the
-// failure ended the turn as an empty socket would, one datagram short.
 @(test)
 h3_listener_turn_outlasts_a_transient_receive_failure :: proc(t: ^testing.T) {
 	for fault in ([]net.UDP_Recv_Error{.Insufficient_Resources, .Interrupted}) {
@@ -143,24 +144,25 @@ h3_server_nonselected_adopted_drain_expires_during_queued_ingress :: proc(t: ^te
 	defer net.close(sender)
 	probe := Round_Probe {
 		socket = listener.socket,
+		held   = listener.received,
 	}
 
 	peer := new(Live)
 	peer.conn.user = peer
-	listener.peers[len(listener.peers) - 1] = &peer.conn
+	listener_place(listener, peer)
 	peer.have_peer = true
 	peer.installed = true
 	peer.adopted = true
 	peer.transport.initialized = true
 	peer.transport.phase = .Draining
-	peer.transport.draining_until = transport_now() - 1
-	peer.in_streams[0].used = true
-	peer.in_streams[0].dispatched = true
+	peer.transport.draining_until = transport_now_us() - 1
+	_ = live_in_stream(peer, 0)
+	live_slot(peer, 0).dispatched = true
 	peer.on_request_user = &probe
 	peer.on_request_release = proc(data: rawptr, _: ^Server_Request) {
 		probe := cast(^Round_Probe)data
 		probe.calls += 1
-		probe.remaining = batch_test_remaining(probe.socket)
+		probe.remaining = round_test_unhandled(probe)
 	}
 
 	batch_test_queue_settled(sender, listener.socket, port, []u8{0}, 40)
@@ -170,10 +172,6 @@ h3_server_nonselected_adopted_drain_expires_during_queued_ingress :: proc(t: ^te
 	testing.expect(t, listener.peers[len(listener.peers) - 1] == nil)
 }
 
-// Connects socket to sender's address, so the system drops datagrams from
-// anywhere else. Only for a socket that sends nothing: a connected socket
-// refuses a datagram addressed elsewhere.
-@(private)
 batch_test_only_from :: proc(socket, sender: net.UDP_Socket) {
 	from, error := net.bound_endpoint(sender)
 	assert(error == .None)
@@ -193,9 +191,6 @@ Round_Batch_Probe :: struct {
 	calls, first_remaining:   int,
 }
 
-// An established connection that takes datagrams is sent to once the turn has
-// taken them all in, so one ACK covers them: a send per datagram acknowledged
-// each alone. The handler runs in that send and sees the socket empty.
 @(test)
 h3_server_serves_an_established_peer_after_its_datagrams :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
@@ -221,7 +216,7 @@ h3_server_serves_an_established_peer_after_its_datagrams :: proc(t: ^testing.T) 
 
 	peer := new(Live)
 	peer.conn.user = peer
-	listener.peers[len(listener.peers) - 1] = &peer.conn
+	listener_place(listener, peer)
 	assert(qpack_transport_init(&peer.qpack, &peer.enc, &peer.dec, {}) == nil)
 	for &b, i in peer.scid {
 		b = u8(0xa0 + i)
@@ -232,11 +227,12 @@ h3_server_serves_an_established_peer_after_its_datagrams :: proc(t: ^testing.T) 
 	peer.adopted = true
 	peer.transport.initialized = true
 	peer.transport.phase = .Draining
-	peer.transport.draining_until = transport_now() + 10000
+	peer.transport.draining_until = transport_now_us() + 10000 * quic.MICROS
 	peer.shutdown.close_started = true
-	peer.in_streams[0].used = true
-	peer.in_streams[0].dispatched = true
-	peer.in_streams[0].request.deadline = time.time_add(time.now(), 5 * time.Second)
+	_ = live_in_stream(peer, 0)
+	live_slot(peer, 0).dispatched = true
+	live_slot(peer, 0).request.deadline = time.time_add(time.now(), 5 * time.Second)
+	live_slot(peer, 0).deadline_us = transport_now_us() + duration_us(5 * time.Second)
 	peer.on_request_user = &probe
 	peer.on_request = proc(data: rawptr, _: ^Server_Request, _: ^Server_Response) -> Response_Status {
 		probe := cast(^Round_Batch_Probe)data
@@ -247,18 +243,10 @@ h3_server_serves_an_established_peer_after_its_datagrams :: proc(t: ^testing.T) 
 		return .Pending
 	}
 
-	// Short-header datagrams for the peer's connection ID.
 	datagram: [1 + LIVE_SCID_LEN + 40]u8
 	datagram[0] = 0x40
 	copy(datagram[1:], peer.scid[:])
-	// Only the sender reaches the listener's socket. The package's other tests
-	// run beside this one, and a datagram one of them sends to a port it used
-	// before lands here when this listener took that port: counted as queued,
-	// it would end the wait below before the last datagram arrived, and the
-	// handler would count it as left over.
 	batch_test_only_from(listener.socket, sender)
-	// A turn ends when it finds the socket empty: every datagram is queued
-	// before the step, as a loaded machine may deliver them late.
 	batch_test_queue_settled(sender, listener.socket, port, datagram[:], 10)
 
 	assert(listener_step(listener))

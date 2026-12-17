@@ -4,6 +4,7 @@ import "base:intrinsics"
 import "core:bytes"
 import "core:fmt"
 import "core:mem"
+import "core:net"
 import "core:sync"
 import "core:testing"
 import "core:thread"
@@ -57,7 +58,7 @@ measured_reserve_reports_actual_copies_and_coherent_occupancy :: proc(t: ^testin
 		after.io_capacity == 8 &&
 		after.bookkeeping_storage_bytes > before.bookkeeping_storage_bytes,
 	)
-	testing.expect(t, r.scheduler.ready[0] == &tasks[0] && r.scheduler.ready[1] == &tasks[1])
+	testing.expect(t, r.scheduler.workers[0].ready[0] == &tasks[0] && r.scheduler.workers[1].ready[0] == &tasks[1])
 	no_growth_error, no_growth := reserve_measured(&r, {tasks = 8, io = 8})
 	testing.expect(
 		t,
@@ -78,27 +79,27 @@ reserve_grows_the_timer_heap_so_every_task_can_sleep :: proc(t: ^testing.T) {
 	assert(init(&r, {workers = 1, task_capacity = 2, io_capacity = 1}) == nil)
 	defer destroy(&r)
 	tasks: [8]Task
-	base := reactor_now(&r.reactor) + i64(time.Hour)
+	base := reactor_now(&r.reactors[0]) + i64(time.Hour)
 	offsets := [?]i64{8, 1, 5, 2, 7, 3, 6, 4}
 
 	for &task, i in tasks[:2] {
 		task.io_head = -1
-		assert(reactor_sleep(&r.reactor, &task, base + offsets[i]) == .Pending)
+		assert(reactor_sleep(&r.reactors[0], &task, base + offsets[i]) == .Pending)
 	}
 	assert(reserve(&r, {tasks = 8, io = 1}) == nil)
-	testing.expect_value(t, len(r.reactor.timer_heap), 8)
+	testing.expect_value(t, len(r.reactors[0].timer_heap), 8)
 
 	for &task, i in tasks[2:] {
 		task.io_head = -1
-		assert(reactor_sleep(&r.reactor, &task, base + offsets[i + 2]) == .Pending)
+		assert(reactor_sleep(&r.reactors[0], &task, base + offsets[i + 2]) == .Pending)
 	}
-	testing.expect_value(t, r.reactor.timer_count, 8)
+	testing.expect_value(t, r.reactors[0].timer_count, 8)
 
 	for offset in i64(1) ..= 8 {
-		sync.lock(&r.reactor.mu)
-		soonest := r.reactor.timer_heap[0]
-		remove_timer_locked(&r.reactor, soonest)
-		sync.unlock(&r.reactor.mu)
+		sync.lock(&r.reactors[0].mu)
+		soonest := r.reactors[0].timer_heap[0]
+		remove_timer_locked(&r.reactors[0], soonest)
+		sync.unlock(&r.reactors[0].mu)
 		testing.expect_value(t, soonest.timer_deadline, base + offset)
 	}
 }
@@ -123,10 +124,10 @@ metrics_test_allocate :: proc(
 ) {
 	p := cast(^Metrics_Test_Allocator)data
 	if p.armed && (mode == .Alloc || mode == .Alloc_Non_Zeroed || mode == .Free && old_memory != nil) {
-		reactor_free := sync.try_lock(&p.runtime.reactor.mu)
+		reactor_free := sync.try_lock(&p.runtime.reactors[0].mu)
 
 		if reactor_free {
-			sync.unlock(&p.runtime.reactor.mu)
+			sync.unlock(&p.runtime.reactors[0].mu)
 		}
 
 		scheduler_free := sync.try_lock(&p.runtime.scheduler.mu)
@@ -334,7 +335,7 @@ group_registration_rejections_are_atomic_and_allocate_nothing :: proc(t: ^testin
 
 		external_before := group_task_bytes(&external.task)
 		registered, head, count, first :=
-			runtime.scheduler.registered, runtime.scheduler.head, runtime.scheduler.count, runtime.scheduler.tasks
+			runtime.scheduler.registered, runtime.scheduler.workers[0].head, runtime.scheduler.workers[0].count, runtime.scheduler.tasks
 		old_allocations := guard.allocations
 		guard.forbid = true
 		failure := register_group(&runtime, members)
@@ -350,8 +351,8 @@ group_registration_rejections_are_atomic_and_allocate_nothing :: proc(t: ^testin
 		external_after := group_task_bytes(&external.task)
 		testing.expect(t, bytes.equal(external_before[:], external_after[:]))
 		testing.expect_value(t, runtime.scheduler.registered, registered)
-		testing.expect_value(t, runtime.scheduler.head, head)
-		testing.expect_value(t, runtime.scheduler.count, count)
+		testing.expect_value(t, runtime.scheduler.workers[0].head, head)
+		testing.expect_value(t, runtime.scheduler.workers[0].count, count)
 		testing.expect_value(t, runtime.scheduler.tasks, first)
 		assert(destroy(&runtime) == nil && destroy(&other) == nil)
 		testing.expect(t, track.current_memory_allocated == 0 && len(track.bad_free_array) == 0)
@@ -373,9 +374,7 @@ group_prestart_retirement_preserves_unrelated_fifo_and_has_no_callbacks :: proc(
 			init(&runtime, {workers = 1, task_capacity = 7, io_capacity = 0, allocator = {group_allocator, &guard}}) ==
 			nil,
 		)
-		// Local empty-ring index boundary injection; public wake/register and actual
-		// worker execution below validate compaction. This is not a claimed start.
-		runtime.scheduler.head = ring_head
+		runtime.scheduler.workers[0].head = ring_head
 		nodes: [5]Group_Node
 		order: Group_Order
 
@@ -401,7 +400,7 @@ group_prestart_retirement_preserves_unrelated_fifo_and_has_no_callbacks :: proc(
 		guard.forbid = false
 		testing.expect_value(t, guard.allocations, allocations)
 		testing.expect_value(t, runtime.scheduler.registered, 3)
-		testing.expect_value(t, runtime.scheduler.count, 3)
+		testing.expect_value(t, runtime.scheduler.workers[0].count, 3)
 
 		for index in ([2]int{1, 3}) {
 			testing.expect_value(t, nodes[index].task.state, .Done)
@@ -411,7 +410,7 @@ group_prestart_retirement_preserves_unrelated_fifo_and_has_no_callbacks :: proc(
 		expected := [3]int{0, 2, 4}
 
 		for index, i in expected {
-			testing.expect_value(t, runtime.scheduler.ready[(ring_head + i) % 7], all[index])
+			testing.expect_value(t, runtime.scheduler.workers[0].ready[(ring_head + i) % 7], all[index])
 		}
 
 		assert(start(&runtime) == nil && wait_idle(&runtime) == nil)
@@ -470,7 +469,7 @@ group_retirement_rejections_preserve_the_entire_owned_group :: proc(t: ^testing.
 		}
 
 		before := [2][size_of(Task)]u8{group_task_bytes(members[0]), group_task_bytes(members[1])}
-		count, registered := runtime.scheduler.count, runtime.scheduler.registered
+		count, registered := runtime.scheduler.workers[0].count, runtime.scheduler.registered
 		testing.expect_value(t, retire_group_unstarted(&runtime, list[:]), want)
 
 		if mode == 3 {
@@ -482,7 +481,7 @@ group_retirement_rejections_preserve_the_entire_owned_group :: proc(t: ^testing.
 			testing.expect(t, bytes.equal(before[i][:], after[:]))
 		}
 
-		testing.expect_value(t, runtime.scheduler.count, count)
+		testing.expect_value(t, runtime.scheduler.workers[0].count, count)
 		testing.expect_value(t, runtime.scheduler.registered, registered)
 	}
 
@@ -710,7 +709,7 @@ group_capacity_counts_registration_retiring_inside_on_done :: proc(t: ^testing.T
 @(test)
 affinity_retains_existing_hot_task_offsets_and_adds_one_pointer :: proc(t: ^testing.T) {
 	when size_of(rawptr) == 8 {
-		testing.expect_value(t, size_of(Task), 120)
+		testing.expect_value(t, size_of(Task), 128)
 		testing.expect_value(t, offset_of(Task, state), uintptr(24))
 		testing.expect_value(t, offset_of(Task, affinity_worker), uintptr(36))
 		testing.expect_value(t, offset_of(Task, cancel_requested), uintptr(56))
@@ -718,9 +717,6 @@ affinity_retains_existing_hot_task_offsets_and_adds_one_pointer :: proc(t: ^test
 	}
 }
 
-// task_caller tells a call from the task itself, from no task (the host's
-// thread, on_done) and from another task apart: the facades let the first two
-// tear a handle down and refuse the third.
 @(test)
 task_caller_names_owner_none_and_other :: proc(t: ^testing.T) {
 	owner, other: Task
@@ -734,4 +730,194 @@ task_caller_names_owner_none_and_other :: proc(t: ^testing.T) {
 	_current_task = &other
 	testing.expect_value(t, task_caller(&owner), Task_Caller.Other)
 	testing.expect_value(t, task_caller(nil), Task_Caller.Other)
+}
+
+@(test)
+wait_idle_reports_not_started_before_start :: proc(t: ^testing.T) {
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 2, io_capacity = 0}) == nil)
+	defer destroy(&r)
+	testing.expect_value(t, wait_idle(&r), General_Error.Not_Started)
+}
+
+@(test)
+operation_now_reuses_the_callbacks_clock_read :: proc(t: ^testing.T) {
+	previous_task, previous_runtime, previous_clock := _current_task, _worker_runtime, _worker_clock
+	defer {
+		_current_task, _worker_runtime, _worker_clock = previous_task, previous_runtime, previous_clock
+	}
+
+	r: Runtime
+	r.started = clock_tick()
+	task: Task
+	_current_task, _worker_runtime = &task, &r
+	_worker_clock = {}
+	first := operation_now(&r)
+	testing.expect(t, _worker_clock != {}, "the first read is a new one")
+	read := _worker_clock
+	time.sleep(time.Millisecond)
+	testing.expect_value(t, operation_now(&r), first)
+	testing.expect_value(t, _worker_clock, read)
+	_current_task = nil
+	testing.expect(t, operation_now(&r) > first)
+}
+
+@(test)
+register_on_places_a_task_on_the_worker_named :: proc(t: ^testing.T) {
+	r: Runtime
+	assert(init(&r, {workers = 2, task_capacity = 4, io_capacity = 0}) == nil)
+	defer destroy(&r)
+	testing.expect_value(t, worker_count(&r), 2)
+	tasks: [4]Task
+
+	for &task in tasks {
+		task.resume = proc(_: rawptr) -> Resume_Result {return .Done}
+	}
+
+	testing.expect_value(t, register_on(&r, &tasks[0], 2), Error(nil))
+	testing.expect_value(t, register_on(&r, &tasks[1], 2), Error(nil))
+	testing.expect_value(t, tasks[0].affinity_worker, u32(2))
+	testing.expect_value(t, tasks[1].affinity_worker, u32(2))
+	testing.expect_value(t, register_on(&r, &tasks[2], 2), Error(General_Error.Capacity))
+	testing.expect_value(t, register_on(&r, &tasks[2], 3), Error(General_Error.Invalid_Task))
+	testing.expect_value(t, register_on(&r, &tasks[2], -1), Error(General_Error.Invalid_Task))
+	testing.expect(t, tasks[2].owner == nil)
+	testing.expect_value(t, register(&r, &tasks[2]), Error(nil))
+	testing.expect_value(t, tasks[2].affinity_worker, u32(1))
+
+	for &task in tasks[:3] {
+		assert(unregister(&r, &task) == nil)
+	}
+}
+
+@(test)
+current_worker_is_zero_off_a_worker :: proc(t: ^testing.T) {
+	testing.expect_value(t, current_worker(), u32(0))
+	saved := _worker_number
+	defer _worker_number = saved
+	_worker_number = 2
+	testing.expect_value(t, current_worker(), u32(2))
+}
+
+@(test)
+operation_clock_is_one_read_that_judges_late_never_early :: proc(t: ^testing.T) {
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 0}) == nil)
+	defer destroy(&r)
+	task := Task {
+		owner           = &r.scheduler,
+		affinity_worker = 1,
+		io_head         = -1,
+	}
+	previous_task, previous_runtime := _current_task, _worker_runtime
+	_current_task, _worker_runtime = &task, &r
+	_worker_clock = {}
+	defer {
+		_current_task, _worker_runtime = previous_task, previous_runtime
+		_worker_clock = {}
+	}
+
+	at, tick := operation_clock(&r)
+	testing.expect_value(t, _worker_clock, tick)
+	testing.expect_value(t, at, i64(time.tick_diff(r.started, tick)))
+	soon := Deadline{ at = at + i64(time.Millisecond), epoch = r.epoch }
+	time.sleep(5 * time.Millisecond)
+	again, again_tick := operation_clock(&r)
+	testing.expect_value(t, again, at)
+	testing.expect_value(t, again_tick, tick)
+	testing.expect_value(t, operation_now(&r), at)
+	testing.expect(t, operation_now(&r) < soon.at, "the cached read judges the passed deadline late")
+
+	fresh := runtime_now(&r)
+	testing.expect(t, fresh >= soon.at, "a fresh read sees the deadline passed")
+	testing.expect_value(t, operation_now(&r), fresh)
+
+	later := Deadline{ at = fresh + i64(time.Second), epoch = r.epoch }
+	from_old := i128(tick._nsec) + i128(later.at) - i128(at)
+	now_at, now_tick := operation_clock(&r)
+	from_new := i128(now_tick._nsec) + i128(later.at) - i128(now_at)
+	testing.expect_value(t, from_old, from_new)
+}
+
+@(test)
+sleep_until_judges_by_the_callbacks_clock_read_late_never_early :: proc(t: ^testing.T) {
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	task := Task {
+		owner           = &r.scheduler,
+		affinity_worker = 1,
+		io_head         = -1,
+	}
+	previous_task, previous_runtime := _current_task, _worker_runtime
+	_current_task, _worker_runtime = &task, &r
+	_worker_clock = {}
+	rx := &r.reactors[0]
+	defer {
+		sync.lock(&rx.mu)
+		if task.timer_heap_index != 0 {
+			remove_timer_locked(rx, &task)
+		}
+		sync.unlock(&rx.mu)
+		_current_task, _worker_runtime = previous_task, previous_runtime
+		_worker_clock = {}
+	}
+
+	at := operation_now(&r)
+	testing.expect_value(t, sleep_until(&r, { at = at, epoch = r.epoch }), nil)
+	testing.expect(t, !task.timer_active, "a deadline the read saw pass arms no timer")
+
+	soon := Deadline{ at = at + i64(time.Millisecond), epoch = r.epoch }
+	time.sleep(5 * time.Millisecond)
+	testing.expect_value(t, sleep_until(&r, soon), General_Error.Pending)
+	testing.expect(t, task.timer_active, "the deadline that passed since the read arms the timer")
+	testing.expect_value(t, task.timer_deadline, soon.at)
+	testing.expect_value(t, operation_now(&r), at)
+
+	fresh := runtime_now(&r)
+	testing.expect(t, fresh >= soon.at, "a fresh read sees the deadline passed")
+	testing.expect_value(t, sleep_until(&r, soon), nil)
+}
+
+@(test)
+operation_clock_pairs_its_own_read_when_a_catch_up_poll_reads_again :: proc(t: ^testing.T) {
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	task := Task {
+		owner           = &r.scheduler,
+		affinity_worker = 1,
+		io_head         = -1,
+	}
+	previous_task, previous_runtime := _current_task, _worker_runtime
+	previous_polling, previous_polled := _worker_polling, _worker_polled
+	_current_task, _worker_runtime = &task, &r
+	_worker_polling, _worker_polled = &r.scheduler.workers[0], {}
+	_worker_clock = {}
+	defer {
+		_current_task, _worker_runtime = previous_task, previous_runtime
+		_worker_polling, _worker_polled = previous_polling, previous_polled
+		_worker_clock = {}
+	}
+
+	at, tick := operation_clock(&r)
+	testing.expect(t, _worker_polled != {}, "the read polled the overdue worker first")
+	testing.expect_value(t, tick, time.tick_add(r.started, time.Duration(at)))
+	testing.expect_value(t, i64(time.tick_diff(r.started, tick)), at)
+}
+
+@(test)
+is_error_matches_one_general_error :: proc(t: ^testing.T) {
+	testing.expect(t, is_error(General_Error.Pending, .Pending))
+	testing.expect(t, !is_error(General_Error.EOF, .Pending))
+	testing.expect(t, !is_error(nil, .Pending))
+	testing.expect(t, !is_error(net.TCP_Recv_Error.Timeout, .Pending))
+	testing.expect(t, !is_error(nil, .None))
+	for value in General_Error {
+		if value == .None {
+			continue
+		}
+		err: Error = value
+		testing.expect_value(t, is_error(err, value), err == value)
+	}
 }

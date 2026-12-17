@@ -83,7 +83,6 @@ asset_uses_real_v1_codec_after_request_arena_is_destroyed :: proc(t: ^testing.T)
 	chunk, copy_error := owned.copy_bounded(payload, 16, allocator)
 	testing.expect_value(t, copy_error, nil)
 	testing.expect_value(t, exchange_submit(&item, &chunk), .Accepted)
-	// Neither original response header table/strings nor request arena survives.
 	mem.dynamic_arena_destroy(&arena)
 	alive = false
 	head, ready := exchange_head(&item)
@@ -108,7 +107,7 @@ streaming_backpressure_retains_chunks_until_driver_final_use :: proc(t: ^testing
 	item: Exchange_Body
 	testing.expect_value(
 		t,
-		exchange_init(&item, .GET, {chunk_capacity = 1, max_retained_bytes = 3, max_body_bytes = 6}),
+		exchange_init(&item, .GET, {chunk_capacity = 1, max_retained_bytes = 3, max_response_body_bytes = 6}),
 		nil,
 	)
 	defer exchange_destroy(&item)
@@ -123,8 +122,6 @@ streaming_backpressure_retains_chunks_until_driver_final_use :: proc(t: ^testing
 	wire := make([dynamic]u8)
 	defer delete(wire)
 	write_head(t, &item, &wire)
-	// Delayed completion/loss does not release the front just because it was
-	// inspected or copied to packet storage. Driver explicitly releases later.
 	for _ in 0 ..< 3 {
 		data, ok := exchange_body(&item)
 		testing.expect(t, ok && string(data) == "abc" && a.releases == 0)
@@ -144,8 +141,6 @@ streaming_backpressure_retains_chunks_until_driver_final_use :: proc(t: ^testing
 
 @(test)
 fake_multiplexed_driver_isolates_reset_of_one_exchange :: proc(t: ^testing.T) {
-	// The fake host owns this table. Neither the exchange nor HTTP/1 packages
-	// allocate or know about connection-level stream tables/protocol flags.
 	streams: [2]Exchange_Body
 	slots: [2]Slot
 
@@ -183,7 +178,7 @@ head_and_status_body_rules_are_version_independent :: proc(t: ^testing.T) {
 			length: i64,
 		}{{.HEAD, 200, 1000}, {.GET, 304, 1000}, {.GET, 204, 0}}) {
 		item: Exchange_Body
-		testing.expect_value(t, exchange_init(&item, sample.method, {max_body_bytes = 4}), nil)
+		testing.expect_value(t, exchange_init(&item, sample.method, {max_response_body_bytes = 4}), nil)
 		defer exchange_destroy(&item)
 		testing.expect_value(
 			t,
@@ -239,7 +234,7 @@ length_mismatch_and_failure_release_without_implying_delivery :: proc(t: ^testin
 rejected_length_and_total_limits_preserve_producer_owner :: proc(t: ^testing.T) {
 	for declared in ([]i64{2, -1}) {
 		item: Exchange_Body
-		testing.expect_value(t, exchange_init(&item, .GET, {max_body_bytes = 3}), nil)
+		testing.expect_value(t, exchange_init(&item, .GET, {max_response_body_bytes = 3}), nil)
 		defer exchange_destroy(&item)
 		testing.expect_value(t, exchange_respond(&item, {status = 200, content_length = declared}), nil)
 		slot: Slot
@@ -336,7 +331,6 @@ invalid_head_and_allocation_failures_do_not_commit_partial_state :: proc(t: ^tes
 			{"X-Fixture", "way-too-long"},
 		}) {
 		list := []http.Header{header}
-		// A head the HTTP rules refuse is the HTTP_Error that says which.
 		_, invalid_head := exchange_respond(&item, {status = 200, headers = list, content_length = 0}).(HTTP_Error)
 		testing.expect(t, invalid_head && item.state == .Awaiting_Head)
 	}
@@ -430,8 +424,6 @@ silent_nil_allocator_results_fail_without_dereferencing_metadata :: proc(t: ^tes
 	}
 }
 
-// A chunk larger than the queue ever retains can never be admitted: it is
-// refused, not answered with a backpressure that no draining would lift.
 @(test)
 oversized_chunk_is_refused_not_backpressured :: proc(t: ^testing.T) {
 	item: Exchange_Body
@@ -446,7 +438,6 @@ oversized_chunk_is_refused_not_backpressured :: proc(t: ^testing.T) {
 	testing.expect_value(t, exchange_submit(&item, &chunk), Exchange_Submit_Result.Limit_Exceeded)
 }
 
-// A 426 carries the Upgrade field the HTTP/1 encoders then require.
 @(test)
 upgrade_required_response_names_its_protocols :: proc(t: ^testing.T) {
 	item: Exchange_Body
@@ -588,7 +579,7 @@ charged_rebind_is_exact_and_local_backpressure_preserves_the_source_scope :: pro
 	before = budget_view(root).used.bytes
 	assert(exchange_submit(&item, &second) == .Accepted)
 	testing.expect_value(t, budget_view(root).used.bytes, before)
-	testing.expect_value(t, budget_view(sender).used.bytes, u64(0))
+	testing.expect_value(t, budget_view(sender).used.bytes, budget.stats(from).spare_bytes)
 	assert(exchange_release_body(&item))
 	exchange_destroy(&item)
 	budget.binding_release(&from)
@@ -637,8 +628,9 @@ custom_reusable_backing_stays_charged_until_the_producer_physically_frees_it :: 
 	exchange_destroy(&item)
 	testing.expect(t, budget_view(root).used.bytes > 0)
 	delete(producer, allocator)
-	testing.expect_value(t, budget_view(root).used, budget.Usage{})
+	testing.expect_value(t, budget_view(root).used.bytes, budget.stats(binding).spare_bytes)
 	budget.binding_release(&binding)
+	testing.expect_value(t, budget_view(root).used, budget.Usage{})
 	budget.release_scope(&root)
 }
 
@@ -652,11 +644,17 @@ header_budget_rejection_frees_partial_allocations_and_preserves_head_state :: pr
 	item: Exchange_Body
 	assert(exchange_init(&item, .GET, {chunk_capacity = 1, scope = root}, rt.heap_allocator()) == nil)
 	before := budget_view(root).used
+	binding_before := budget.stats(item._tree.binding)
 	fields := []http.Header{{"X", "abc"}}
 	error := exchange_respond(&item, {status = 200, headers = fields, content_length = 0})
 	_, budget_rejected := error.(Budget_Scope_Error)
 	testing.expect(t, budget_rejected)
-	testing.expect_value(t, budget_view(root).used, before)
+	binding_after := budget.stats(item._tree.binding)
+	testing.expect_value(t, binding_after.allocations, binding_before.allocations)
+	testing.expect_value(t, binding_after.backing_bytes, binding_before.backing_bytes)
+	spare_moved := binding_after.spare_bytes - binding_before.spare_bytes
+	after := budget_view(root).used
+	testing.expect_value(t, after, budget.Usage{bytes = before.bytes + spare_moved, streams = before.streams})
 	testing.expect_value(t, item.state, .Awaiting_Head)
 	assert(exchange_respond(&item, {status = 200, content_length = 0}) == nil)
 	assert(exchange_finish(&item) == nil)
@@ -697,8 +695,9 @@ covered_arena_annotation_avoids_duplicate_backing_charge :: proc(t: ^testing.T) 
 	exchange_destroy(&item)
 	testing.expect(t, budget_view(root).used.bytes > 0)
 	mem.dynamic_arena_destroy(&arena)
-	testing.expect_value(t, budget_view(root).used, budget.Usage{})
+	testing.expect_value(t, budget_view(root).used.bytes, budget.stats(binding).spare_bytes)
 	budget.binding_release(&binding)
+	testing.expect_value(t, budget_view(root).used, budget.Usage{})
 	budget.release_scope(&root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
@@ -797,7 +796,6 @@ normal_backing_admission_does_not_call_allocator_query_callbacks :: proc(t: ^tes
 	assert(allocated == nil)
 	item: Exchange_Body
 	managed_exchange(&item, root, rt.heap_allocator())
-	// Compile and execute through the exact legacy two-argument procedure type.
 	legacy: proc(_: ^Exchange_Body, _: ^owned.Chunk) -> Exchange_Submit_Result = exchange_submit
 	assert(legacy(&item, &chunk) == .Accepted)
 	exchange_destroy(&item)
@@ -818,8 +816,6 @@ physical_free :: proc(storage: []u8, data: rawptr) {
 	assert(budget_view(state.scope).used.bytes >= u64(len(storage)))
 	delete(storage, rt.heap_allocator())
 	exchange_destroy(state.item)
-	// Queue metadata and stream are gone, but this detached charge must still
-	// protect the real callback lifetime until it returns to release_body.
 	assert(budget_view(state.scope).used.bytes == u64(len(storage)))
 }
 
@@ -903,7 +899,7 @@ last_old_scope_release_can_destroy_the_accepted_exchange_after_source_move :: pr
 	bytes, allocated := budget.allocate(binding, 64)
 	assert(allocated == nil)
 	assert(budget.rebind_allocation(budget.allocator(binding), raw_data(bytes), old) == nil)
-	budget.release_scope(&old) // Allocation lease is now the old node's sole owner.
+	budget.release_scope(&old)
 	chunk, adopted := owned.take_slice(&bytes, budget.allocator(binding))
 	assert(adopted == nil)
 	item := new(Exchange_Body, allocator)
@@ -913,8 +909,9 @@ last_old_scope_release_can_destroy_the_accepted_exchange_after_source_move :: pr
 	assert(exchange_submit(item, &chunk) == .Accepted)
 	testing.expect_value(t, callback.calls, 1)
 	testing.expect_value(t, callback.item, nil)
-	testing.expect_value(t, budget_view(root).used, budget.Usage{})
+	testing.expect_value(t, budget_view(root).used.bytes, budget.stats(binding).spare_bytes)
 	budget.binding_release(&binding)
+	testing.expect_value(t, budget_view(root).used, budget.Usage{})
 	budget.release_scope(&destination)
 	budget.release_scope(&root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
@@ -1030,7 +1027,7 @@ managed_empty_chunk_needs_no_backing_charge_and_keeps_normal_queue_semantics :: 
 	managed_exchange(&item, root, rt.heap_allocator())
 	chunk, allocated := owned.allocate(0, budget.allocator(binding))
 	assert(allocated == nil)
-	budget.binding_release(&binding) // Empty owner retains no allocation/header references.
+	budget.binding_release(&binding)
 	before := budget_view(root).used
 	live_binding, live := budget.create(root)
 	assert(live == nil)
@@ -1062,7 +1059,7 @@ exchange_lifetime_survives_original_scope_owner_release :: proc(t: ^testing.T) {
 	managed_exchange(&item, root, allocator)
 	chunk := plain_chunk(64)
 	assert(exchange_submit(&item, &chunk) == .Accepted)
-	borrowed := root // The committed stream/charge owners keep this borrow valid.
+	borrowed := root
 	budget.release_scope(&root)
 	assert(exchange_finish(&item) == nil)
 	testing.expect(t, budget_view(borrowed).used.bytes >= 64)
@@ -1102,6 +1099,180 @@ managed_cancel_failure_and_length_mismatch_release_retained_bytes_and_stream :: 
 		budget.release_scope(&root)
 		testing.expect_value(t, track.current_memory_allocated, i64(0))
 		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+}
+
+@(test)
+take_body_moves_the_front_chunk_and_return_body_puts_it_back :: proc(t: ^testing.T) {
+	item: Exchange_Body
+	testing.expect_value(t, exchange_init(&item, .GET, {chunk_capacity = 2}), nil)
+	defer exchange_destroy(&item)
+	taken: owned.Chunk
+	_, none := exchange_take_body(&item, &taken)
+	testing.expect(t, !none, "nothing to take before the head")
+	testing.expect_value(t, exchange_respond(&item, {status = 200, content_length = -1}), nil)
+	a, b: Slot
+	first, second := chunk_from(&a, "abc"), chunk_from(&b, "de")
+	testing.expect_value(t, exchange_submit(&item, &first), .Accepted)
+	testing.expect_value(t, exchange_submit(&item, &second), .Accepted)
+	front, waits := exchange_body_chunk(&item)
+	testing.expect(t, waits && string(front.data) == "abc")
+	charge, ok := exchange_take_body(&item, &taken)
+	testing.expect(t, ok && string(taken.data) == "abc" && a.releases == 0)
+	data, _ := exchange_body(&item)
+	testing.expect_value(t, string(data), "de")
+	exchange_return_body(&item, &taken, charge)
+	testing.expect(t, !owned.valid(&taken))
+	data, _ = exchange_body(&item)
+	testing.expect_value(t, string(data), "abc")
+	charge, ok = exchange_take_body(&item, &taken)
+	testing.expect(t, ok)
+	budget.release(&charge)
+	testing.expect_value(t, exchange_finish(&item), nil)
+	wire := make([dynamic]u8)
+	defer delete(wire)
+	write_body(t, &item, &wire)
+	testing.expect_value(t, string(wire[:]), "de")
+	testing.expect_value(t, exchange_complete(&item), nil)
+	testing.expect(t, a.releases == 0 && b.releases == 1)
+	owned.destroy(&taken)
+	testing.expect_value(t, a.releases, 1)
+}
+
+exchange_test_note :: proc(user: rawptr) {
+	(cast(^int)user)^ += 1
+}
+
+@(test)
+exchange_notify_hears_the_producer :: proc(t: ^testing.T) {
+	heap := rt.heap_allocator()
+	calls := 0
+	x: Exchange_Body
+	testing.expect_value(t, exchange_init(&x, .GET, {}, heap), nil)
+	exchange_notify_set(&x, exchange_test_note, &calls)
+	testing.expect_value(t, exchange_respond(&x, {status = 200, content_length = 4}), nil)
+	testing.expect_value(t, calls, 1)
+	body := [2]u8{'o', 'k'}
+	chunk, made := owned.copy_bounded(body[:], 2, heap)
+	assert(made == nil)
+	testing.expect_value(t, exchange_submit(&x, &chunk), Exchange_Submit_Result.Accepted)
+	testing.expect_value(t, calls, 2)
+	large := [8]u8{}
+	refused, copied := owned.copy_bounded(large[:], len(large), heap)
+	assert(copied == nil)
+	testing.expect_value(t, exchange_submit(&x, &refused), Exchange_Submit_Result.Length_Exceeded)
+	owned.destroy(&refused)
+	testing.expect_value(t, calls, 2)
+	testing.expect(t, exchange_release_body(&x))
+	testing.expect_value(t, calls, 2)
+	chunk, made = owned.copy_bounded(body[:], 2, heap)
+	assert(made == nil)
+	testing.expect_value(t, exchange_submit(&x, &chunk), Exchange_Submit_Result.Accepted)
+	testing.expect_value(t, exchange_finish(&x), nil)
+	testing.expect_value(t, calls, 4)
+	for exchange_release_body(&x) {}
+	testing.expect_value(t, exchange_complete(&x), nil)
+	testing.expect_value(t, calls, 4)
+	exchange_destroy(&x)
+	testing.expect(t, x._notify == nil, "destroy left the notify set")
+
+	for fail in ([]bool{false, true}) {
+		calls = 0
+		y: Exchange_Body
+		testing.expect_value(t, exchange_init(&y, .GET, {}, heap), nil)
+		exchange_notify_set(&y, exchange_test_note, &calls)
+		testing.expect_value(t, exchange_respond(&y, {status = 200, content_length = -1}), nil)
+		if fail {
+			testing.expect(t, exchange_fail(&y, .Capacity))
+		} else {
+			testing.expect(t, exchange_cancel(&y))
+		}
+		testing.expect_value(t, calls, 2)
+		exchange_notify_set(&y, nil, nil)
+		testing.expect(t, !exchange_cancel(&y))
+		testing.expect_value(t, calls, 2)
+		exchange_destroy(&y)
+	}
+}
+
+exchange_test_count :: proc(user: rawptr) {
+	(cast(^int)user)^ += 1
+}
+
+Exchange_Teardown :: enum {
+	Submit,
+	Cancel,
+	Fail,
+	Finish,
+}
+
+@(test)
+exchange_notify_runs_before_a_release_that_destroys_the_exchange :: proc(t: ^testing.T) {
+	for teardown in Exchange_Teardown {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+		allocator := mem.tracking_allocator(&track)
+		callback := Metadata_Reentry {
+			backing = allocator,
+		}
+		root, e := budget.create_root({bytes = 100_000, streams = 1}, {metadata_reentry, &callback})
+		assert(e == .None)
+		destination, d := budget.create_child(root, {bytes = 100_000, streams = 1})
+		assert(d == .None)
+		binding, created := budget.create(root, {backing = allocator, metadata_allocator = allocator})
+		assert(created == nil)
+		item := new(Exchange_Body, allocator)
+		empty: owned.Chunk
+		calls := 0
+
+		if teardown == .Submit {
+			old, o := budget.create_child(root, {bytes = 100_000})
+			assert(o == .None)
+			bytes, allocated := budget.allocate(binding, 64)
+			assert(allocated == nil)
+			assert(budget.rebind_allocation(budget.allocator(binding), raw_data(bytes), old) == nil)
+			budget.release_scope(&old)
+			chunk, adopted := owned.take_slice(&bytes, budget.allocator(binding))
+			assert(adopted == nil)
+			managed_exchange(item, destination, allocator)
+			exchange_notify_set(item, exchange_test_count, &calls)
+			callback.item, callback.input, callback.armed = item, &chunk, true
+			testing.expect_value(t, exchange_submit(item, &chunk), Exchange_Submit_Result.Accepted)
+		} else {
+			config := Exchange_Config {
+				chunk_capacity     = 1,
+				max_retained_bytes = 256,
+				scope              = destination,
+			}
+			assert(exchange_init(item, .GET, config, allocator) == nil)
+			length := i64(-1) if teardown != .Finish else 8
+			assert(exchange_respond(item, {status = 200, content_length = length}) == nil)
+			chunk := plain_chunk(16)
+			assert(exchange_submit(item, &chunk) == .Accepted)
+			exchange_notify_set(item, exchange_test_count, &calls)
+			budget.release_scope(&destination)
+			callback.item, callback.input, callback.armed = item, &empty, true
+			switch teardown {
+			case .Cancel:
+				testing.expect(t, exchange_cancel(item))
+			case .Fail:
+				testing.expect(t, exchange_fail(item, .Capacity))
+			case .Finish:
+				testing.expect(t, exchange_finish(item) != nil)
+			case .Submit:
+			}
+		}
+
+		testing.expectf(t, callback.calls == 1, "%v: the release did not destroy the exchange", teardown)
+		testing.expectf(t, calls == 1, "%v: the notify ran after the exchange was destroyed (%d calls)", teardown, calls)
+		exchange_destroy(item)
+		free(item, allocator)
+		budget.binding_release(&binding)
+		if teardown == .Submit {
+			budget.release_scope(&destination)
+		}
+		budget.release_scope(&root)
 		mem.tracking_allocator_destroy(&track)
 	}
 }

@@ -64,7 +64,7 @@ w4_at :: proc(f: ^E2E, pool: ^Pool, request: Client_Request, deadline: time.Time
 		r.authority = "synthetic.invalid"
 	}
 
-	result^ = pool_exchange_request(pool, e2e_endpoint(f), "synthetic.invalid", r, f.roots.roots[:f.roots.count], deadline)
+	pool_exchange_request(result, pool, e2e_endpoint(f), "synthetic.invalid", r, f.roots.roots[:f.roots.count], deadline)
 }
 
 @(test)
@@ -84,7 +84,6 @@ w4_client_pool_lifecycle_misuse :: proc(t: ^testing.T) {
 		target = "/fix/300",
 	}
 
-	// pool_init.
 	{
 		p := new(Pool)
 		defer free(p)
@@ -101,7 +100,6 @@ w4_client_pool_lifecycle_misuse :: proc(t: ^testing.T) {
 		fmt.printfln("W4C pool_init after pool_close -> %v", pool_init(p))
 	}
 
-	// Zero value pool calls.
 	{
 		p := new(Pool)
 		defer free(p)
@@ -121,11 +119,10 @@ w4_client_pool_lifecycle_misuse :: proc(t: ^testing.T) {
 		testing.expect_value(t, result.error, Client_Error.Invalid_Request)
 		used, _ := e2e_lanes(p)
 		testing.expect_value(t, used, 0)
-		result^ = pool_exchange_request(nil, e2e_endpoint(f), "synthetic.invalid", {method = "GET", target = "/", authority = "a"}, nil, time.time_add(time.now(), time.Second))
+		pool_exchange_request(result, nil, e2e_endpoint(f), "synthetic.invalid", {method = "GET", target = "/", authority = "a"}, nil, time.time_add(time.now(), time.Second))
 		fmt.printfln("W4C nil pool -> %v %q", result.error, e2e_reason(result))
 	}
 
-	// Close, then use again; drain, then use again.
 	{
 		p := new(Pool)
 		defer free(p)
@@ -152,7 +149,6 @@ w4_client_pool_lifecycle_misuse :: proc(t: ^testing.T) {
 		pool_close(p)
 	}
 
-	// Deadlines.
 	{
 		p := new(Pool)
 		defer free(p)
@@ -180,7 +176,6 @@ w4_client_pool_lifecycle_misuse :: proc(t: ^testing.T) {
 		pool_close(p)
 	}
 
-	// Callbacks after the exchange returned.
 	{
 		p := new(Pool)
 		defer free(p)
@@ -219,7 +214,6 @@ w4_client_pool_lifecycle_misuse :: proc(t: ^testing.T) {
 		e2e_exchange(f, p, get, E2E_EXCHANGE_WAIT, result)
 		testing.expect_value(t, result.error, Client_Error.None)
 		testing.expectf(t, counts == before, "callbacks after a completed exchange: %v then %v", before, counts)
-		// Deadline in the middle of the upload.
 		slow := W4_Counts {
 			total = 200000,
 			pause = 20 * time.Millisecond,
@@ -250,7 +244,6 @@ w4_client_pool_lifecycle_misuse :: proc(t: ^testing.T) {
 
 		testing.expectf(t, slow == before, "callbacks after a failed exchange: %v then %v", before, slow)
 		pool_close(p)
-		// A sink that fails is not called again.
 		p2 := new(Pool)
 		defer free(p2)
 		failing := W4_Counts {
@@ -262,7 +255,6 @@ w4_client_pool_lifecycle_misuse :: proc(t: ^testing.T) {
 		testing.expect_value(t, failing.after_fail, 0)
 		e2e_exchange(f, p2, get, E2E_EXCHANGE_WAIT, result)
 		testing.expect_value(t, failing.after_fail, 0)
-		// What a result holds after an error must not be the previous exchange's.
 		e2e_exchange(f, p2, {method = "GET", target = "/fix/2000/200/ta"}, E2E_EXCHANGE_WAIT, result)
 		testing.expect(t, result.error == .None && result.trailer_count == 2 && result.altsvc_len > 0)
 		e2e_exchange(f, p2, {method = "GET", target = "/fail"}, E2E_EXCHANGE_WAIT, result)
@@ -274,7 +266,6 @@ w4_client_pool_lifecycle_misuse :: proc(t: ^testing.T) {
 		pool_close(p2)
 	}
 
-	// Requests refused before a connection is involved.
 	{
 		p := new(Pool)
 		defer free(p)
@@ -318,11 +309,10 @@ w4_client_pool_lifecycle_misuse :: proc(t: ^testing.T) {
 
 		used, _ := e2e_lanes(p)
 		testing.expect_value(t, used, 0)
-		result^ = pool_exchange_request(p, {net.IP4_Loopback, 0}, "synthetic.invalid", {method = "GET", target = "/", authority = "a"}, nil, time.time_add(time.now(), time.Second))
+		pool_exchange_request(result, p, {net.IP4_Loopback, 0}, "synthetic.invalid", {method = "GET", target = "/", authority = "a"}, nil, time.time_add(time.now(), time.Second))
 		fmt.printfln("W4C port 0 -> %v %q", result.error, e2e_reason(result))
-		result^ = pool_exchange_request(p, e2e_endpoint(f), "", {method = "GET", target = "/", authority = "a"}, nil, time.time_add(time.now(), time.Second))
+		pool_exchange_request(result, p, e2e_endpoint(f), "", {method = "GET", target = "/", authority = "a"}, nil, time.time_add(time.now(), time.Second))
 		fmt.printfln("W4C empty name -> %v %q", result.error, e2e_reason(result))
-		// Qpack at its ceilings.
 		e2e_exchange(f, p, {method = "GET", target = "/fix/300", qpack = {table_capacity = MAX_TABLE_CAPACITY, blocked_streams = MAX_BLOCKED_STREAMS}}, E2E_EXCHANGE_WAIT, result)
 		fmt.printfln("W4C qpack ceilings -> %v %q", result.error, e2e_reason(result))
 		e2e_exchange(f, p, {method = "GET", target = "/fix/300", qpack = {table_capacity = 1, blocked_streams = 3}}, E2E_EXCHANGE_WAIT, result)
@@ -391,17 +381,14 @@ w4_client_tunnel_misuse :: proc(t: ^testing.T) {
 		client_connect_abort(a)
 	}
 
-	// Deadline already past.
 	started = time.now()
 	e = pool_connect_open(p, e2e_endpoint(f), "synthetic.invalid", connect, roots, {}, a)
 	fmt.printfln("W4T zero deadline -> %v after %v owner %v", e, time.since(started), a.owner != nil)
 	testing.expect(t, a.owner == nil)
 	testing.expect_value(t, pool_connect_open(p, e2e_endpoint(f), "synthetic.invalid", connect, roots, soon(), a), Client_Error.None)
-	// The handle is in use.
 	testing.expect_value(t, pool_connect_open(p, e2e_endpoint(f), "synthetic.invalid", connect, roots, soon(), a), Client_Error.Invalid_Request)
 	r := e2e_tunnel_run(a, 200, 200, false, false, E2E_EXCHANGE_WAIT)
 	testing.expect(t, r.received == 200 && r.bad_at < 0)
-	// The lane's tunnel table fills; the pool has one lane.
 	more: [CLIENT_TUNNELS]^Client_Connect
 
 	for &m, index in more {
@@ -420,14 +407,11 @@ w4_client_tunnel_misuse :: proc(t: ^testing.T) {
 		client_connect_abort(m)
 	}
 
-	// Finish twice.
 	testing.expect_value(t, client_connect_finish(a, soon()), Client_Error.None)
 	fmt.printfln("W4T second finish -> %v", client_connect_finish(a, soon()))
 	client_connect_detach(a)
 	client_connect_detach(a)
 	fmt.printfln("W4T finish after detach -> %v", client_connect_finish(a, soon()))
-	// The lane dies under an open tunnel: the server goes away, the lane's
-	// idle timeout ends it.
 	a^ = {}
 	testing.expect_value(t, pool_connect_open(p, e2e_endpoint(f), "synthetic.invalid", connect, roots, soon(), a), Client_Error.None)
 	e2e_stop(f)
@@ -456,7 +440,6 @@ w4_client_tunnel_misuse :: proc(t: ^testing.T) {
 	}
 }
 
-// The early flags of a result describe its own exchange.
 @(test)
 w4_client_early_flags_per_exchange :: proc(t: ^testing.T) {
 	keys: tls.Server_Ticket_Keys
@@ -511,15 +494,254 @@ w4_client_early_flags_per_exchange :: proc(t: ^testing.T) {
 	later := f.early_calls - early_calls
 	sync.unlock(&f.lock)
 	testing.expectf(t, !result.early_sent, "request 2 of the connection, sent after the handshake (server saw %d early): early_sent %v early_accepted %v", later, result.early_sent, result.early_accepted)
+	confirmed := 0
+	sync.lock(&f.lock)
+
+	for c in f.listener.peers {
+		if peer := live_of(c); peer != nil && peer.early_confirmed {
+			confirmed += 1
+			testing.expect(t, peer.handshake == nil, "an early-confirmed connection freed its handshake state")
+
+			for &r in peer.transport.hs.crypto {
+				testing.expect(t, r.released && r.buf == nil, "a reassembly still points into the handshake state")
+			}
+		}
+	}
+
+	sync.unlock(&f.lock)
+	testing.expect_value(t, confirmed, 1)
 	pool_close(pool)
+}
+
+@(test)
+w4_client_early_data_carries_safe_methods_only :: proc(t: ^testing.T) {
+	keys: tls.Server_Ticket_Keys
+	assert(tls.server_ticket_keys_init(&keys) == nil)
+	defer tls.server_ticket_keys_close(&keys)
+	replay: tls.Anti_Replay
+	assert(tls.anti_replay_init(&replay) == nil)
+	defer tls.anti_replay_close(&replay)
+	early := tls.Server_Early_Data_Config {
+		replay  = &replay,
+		max_age = 10 * time.Second,
+	}
+	tickets := tls.Server_Ticket_Config {
+		keys         = &keys,
+		lifetime     = time.Hour,
+		policy_epoch = 1,
+		early_data   = &early,
+	}
+	f := new(E2E)
+	defer free(f)
+
+	if !e2e_start(t, f, {tickets = &tickets, early_request_policy = e2e_early_policy, max_request_body = 1 << 20}) {
+		return
+	}
+
+	defer e2e_stop(f)
+	cache: tls.Session_Cache
+	defer tls.session_cache_clear(&cache)
+	result := new(Client_Result)
+	defer free(result)
+	data: [2000]u8
+	requests := [?]Client_Request {
+		{method = "GET", target = "/fix/300", session_cache = &cache},
+		{method = "POST", target = "/echo", body = data[:], session_cache = &cache, early_data = true},
+		{method = "GET", target = "/fix/300", session_cache = &cache, early_data = true},
+	}
+
+	for request, index in requests {
+		pool := new(Pool)
+		e2e_exchange(f, pool, request, E2E_EXCHANGE_WAIT, result)
+		testing.expectf(t, result.error == .None && result.status == 200, "request %d (%s): %v %q", index, request.method, result.error, e2e_reason(result))
+
+		switch index {
+		case 1:
+			testing.expect(t, result.resumed, "the POST resumed")
+			testing.expectf(t, !result.early_sent && !result.early_accepted, "the POST waited for the handshake: early_sent %v early_accepted %v", result.early_sent, result.early_accepted)
+		case 2:
+			testing.expectf(t, result.early_sent && result.early_accepted, "the GET went in 0-RTT: early_sent %v early_accepted %v", result.early_sent, result.early_accepted)
+		}
+
+		until := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
+
+		for tls.session_cache_lookup(&cache, "synthetic.invalid", time.now()) == nil && time.diff(time.now(), until) > 0 {
+			e2e_pump(pool)
+			time.sleep(2 * time.Millisecond)
+		}
+
+		for _ in 0 ..< 20 {
+			e2e_pump(pool)
+			time.sleep(2 * time.Millisecond)
+		}
+
+		pool_close(pool)
+		free(pool)
+	}
+}
+
+@(test)
+w4_client_early_exchange_ended_before_the_handshake_closes_its_lane :: proc(t: ^testing.T) {
+	keys: tls.Server_Ticket_Keys
+	assert(tls.server_ticket_keys_init(&keys) == nil)
+	defer tls.server_ticket_keys_close(&keys)
+	replay: tls.Anti_Replay
+	assert(tls.anti_replay_init(&replay) == nil)
+	defer tls.anti_replay_close(&replay)
+	early := tls.Server_Early_Data_Config {
+		replay  = &replay,
+		max_age = 10 * time.Second,
+	}
+	tickets := tls.Server_Ticket_Config {
+		keys         = &keys,
+		lifetime     = time.Hour,
+		policy_epoch = 1,
+		early_data   = &early,
+	}
+	f := new(E2E)
+	defer free(f)
+
+	if !e2e_start(t, f, {tickets = &tickets, early_request_policy = e2e_early_policy, max_request_body = 1 << 20}) {
+		return
+	}
+
+	defer e2e_stop(f)
+	cache: tls.Session_Cache
+	defer tls.session_cache_clear(&cache)
+	result := new(Client_Result)
+	defer free(result)
+	first := new(Pool)
+	defer free(first)
+	e2e_exchange(f, first, {method = "GET", target = "/fix/300", session_cache = &cache}, E2E_EXCHANGE_WAIT, result)
+	until := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
+
+	for tls.session_cache_lookup(&cache, "synthetic.invalid", time.now()) == nil && time.diff(time.now(), until) > 0 {
+		e2e_pump(first)
+		time.sleep(2 * time.Millisecond)
+	}
+
+	pool_close(first)
+	if !testing.expect(t, tls.session_cache_lookup(&cache, "synthetic.invalid", time.now()) != nil, "a ticket reached the cache") {
+		return
+	}
+
+	pool := new(Pool)
+	defer free(pool)
+	assert(pool_init(pool, {nonblocking = true}, context.allocator) == .None)
+	defer pool_close(pool)
+	roots := f.roots.roots[:f.roots.count]
+	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
+	a: Pool_Exchange
+	request := Client_Request {
+		method        = "GET",
+		target        = "/fix/300",
+		authority     = "synthetic.invalid",
+		session_cache = &cache,
+		early_data    = true,
+	}
+	begun := pool_exchange_begin(pool, &a, e2e_endpoint(f), "synthetic.invalid", request, roots, deadline, false, nil)
+	if !testing.expectf(t, begun == .None, "begin: %v", begun) {
+		return
+	}
+	lane := a.client
+	if !testing.expectf(t, lane.early_started && !lane.adopted, "the request went in 0-RTT before the handshake: early_started %v adopted %v", lane.early_started, lane.adopted) {
+		pool_exchange_end(&a)
+		return
+	}
+	pool_exchange_end(&a)
+	testing.expectf(t, lane.dead && lane.err == .Cancelled, "the abandoned lane closed: %v %q", lane.err, string(lane.reason_buf[:lane.reason_len]))
+	told := false
+	until = time.time_add(time.now(), 10 * time.Second)
+	for !told && time.diff(time.now(), until) > 0 {
+		sync.lock(&f.lock)
+		told = true
+		for c in f.listener.peers {
+			if peer := live_of(c); peer != nil && !peer.dead && !peer.complete {
+				told = false
+			}
+		}
+		sync.unlock(&f.lock)
+		time.sleep(2 * time.Millisecond)
+	}
+	testing.expect(t, told, "the server let the abandoned lane's connection go")
+
+	b: Pool_Exchange
+	request.target = "/fix/7"
+	request.early_data = false
+	begun = pool_exchange_begin(pool, &b, e2e_endpoint(f), "synthetic.invalid", request, roots, deadline, false, nil)
+	if !testing.expectf(t, begun == .None, "second begin: %v", begun) {
+		return
+	}
+	defer pool_exchange_end(&b)
+	finished, error := nb_run(&b)
+	testing.expectf(t, finished && error == .None, "second exchange: %v %v %q", finished, error, string(b.client.reason_buf[:b.client.reason_len]))
+	testing.expect_value(t, b.client.body_len, 7)
+}
+
+@(test)
+w4_client_blocking_tunnel_resumes_with_the_session_cache :: proc(t: ^testing.T) {
+	keys: tls.Server_Ticket_Keys
+	assert(tls.server_ticket_keys_init(&keys) == nil)
+	defer tls.server_ticket_keys_close(&keys)
+	tickets := tls.Server_Ticket_Config {
+		keys         = &keys,
+		lifetime     = time.Hour,
+		policy_epoch = 1,
+	}
+	f := new(E2E)
+	defer free(f)
+
+	if !e2e_start(t, f, {tickets = &tickets, enable_connect_protocol = true}) {
+		return
+	}
+
+	defer e2e_stop(f)
+	cache: tls.Session_Cache
+	defer tls.session_cache_clear(&cache)
+	roots := f.roots.roots[:f.roots.count]
+	connect := Client_Request {
+		method        = "CONNECT",
+		protocol      = "websocket",
+		target        = "/tunnel/echo",
+		authority     = "synthetic.invalid",
+		session_cache = &cache,
+	}
+
+	for round in 0 ..< 2 {
+		pool := new(Pool)
+		defer free(pool)
+		testing.expect_value(t, pool_init(pool, {}), Client_Error.None)
+		defer pool_close(pool)
+		tunnel := new(Client_Connect)
+		defer free(tunnel)
+		opened := pool_connect_open(pool, e2e_endpoint(f), "synthetic.invalid", connect, roots, time.time_add(time.now(), E2E_EXCHANGE_WAIT), tunnel)
+		if !testing.expectf(t, opened == .None, "round %d open: %v", round, opened) {
+			return
+		}
+		defer client_connect_abort(tunnel)
+
+		if round == 1 {
+			testing.expect(t, tunnel.owner.transport.hs.resumed, "the second lane resumed")
+			return
+		}
+
+		until := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
+
+		for tls.session_cache_lookup(&cache, "synthetic.invalid", time.now()) == nil && time.diff(time.now(), until) > 0 {
+			e2e_pump(pool)
+			time.sleep(2 * time.Millisecond)
+		}
+
+		if !testing.expect(t, tls.session_cache_lookup(&cache, "synthetic.invalid", time.now()) != nil, "a ticket reached the session cache") {
+			return
+		}
+	}
 }
 
 w4_cancel_now :: proc(data: rawptr) -> bool {
 	return true
 }
 
-// An open that is given up before anything was written for it (its deadline
-// has passed, or its cancel callback already says so) must cost only itself.
 @(test)
 w4_client_tunnel_open_given_up_at_once_keeps_the_lane :: proc(t: ^testing.T) {
 
@@ -557,11 +779,9 @@ w4_client_tunnel_open_given_up_at_once_keeps_the_lane :: proc(t: ^testing.T) {
 
 		switch mode {
 		case 2:
-			// An established tunnel: reset, then close.
 			connect_reset(&b.stream)
 			client_connect_abort(b)
 		case 3:
-			// An established tunnel whose step meets its deadline, then close.
 			e = client_connect_step(b, {})
 			client_connect_abort(b)
 		case 4:
@@ -602,4 +822,59 @@ w4_client_tunnel_open_given_up_at_once_keeps_the_lane :: proc(t: ^testing.T) {
 		free(p)
 		free(f)
 	}
+}
+
+@(test)
+w4_client_abandoned_handshake_tells_the_server :: proc(t: ^testing.T) {
+	f := new(E2E)
+	defer free(f)
+
+	if !e2e_start(t, f) {
+		return
+	}
+
+	defer e2e_stop(f)
+	pool := new(Pool)
+	defer free(pool)
+	assert(pool_init(pool, {nonblocking = true}, context.allocator) == .None)
+	defer pool_close(pool)
+	roots := f.roots.roots[:f.roots.count]
+	request := Client_Request {
+		method    = "GET",
+		target    = "/fix/300",
+		authority = "synthetic.invalid",
+	}
+	x: Pool_Exchange
+	begun := pool_exchange_begin(pool, &x, e2e_endpoint(f), "synthetic.invalid", request, roots, time.time_add(time.now(), E2E_EXCHANGE_WAIT), false, nil)
+	if !testing.expectf(t, begun == .None, "begin: %v", begun) {
+		return
+	}
+
+	admitted := false
+	until := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
+	for !admitted && time.diff(time.now(), until) > 0 {
+		sync.lock(&f.lock)
+		admitted = f.listener.admitted > 0
+		sync.unlock(&f.lock)
+		time.sleep(time.Millisecond)
+	}
+	testing.expect(t, admitted, "the server admitted the connection")
+	lane := x.client
+	pool_exchange_end(&x)
+	testing.expect(t, lane.dead, "the lane closed with its exchange")
+
+	freed := false
+	until = time.time_add(time.now(), 10 * time.Second)
+	for !freed && time.diff(time.now(), until) > 0 {
+		sync.lock(&f.lock)
+		freed = true
+		for c in f.listener.peers {
+			if peer := live_of(c); peer != nil && !peer.dead {
+				freed = false
+			}
+		}
+		sync.unlock(&f.lock)
+		time.sleep(2 * time.Millisecond)
+	}
+	testing.expect(t, freed, "the server freed the half-open connection")
 }

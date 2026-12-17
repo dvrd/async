@@ -7,8 +7,6 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 
-// A connection is not spent after sixteen requests: stream slots are reused
-// and the peer's stream limit is raised as its streams close.
 @(test)
 h3_one_connection_serves_a_hundred_sequential_requests :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -50,7 +48,9 @@ h3_one_connection_serves_a_hundred_sequential_requests :: proc(t: ^testing.T) {
 	handshakes := 0
 
 	for index in 0 ..< 100 {
-		result := pool_exchange_request(
+		result: Client_Result
+		pool_exchange_request(
+			&result,
 			pool,
 			{net.IP4_Loopback, port},
 			"synthetic.invalid",
@@ -83,14 +83,14 @@ h3_one_connection_serves_a_hundred_sequential_requests :: proc(t: ^testing.T) {
 
 		connections += 1
 
-		for slot in peer.in_streams {
+		for slot_at in 0 ..< LIVE_STREAMS {
+			slot := live_slot_at(peer, slot_at) or_continue
 			if slot.used {
 				used += 1
 			}
 		}
 	}
 
-	// One connection on the server, and its slot table did not fill up.
 	testing.expect_value(t, connections, 1)
 	testing.expect(t, used < LIVE_STREAMS / 2, "finished streams still hold their slots")
 }

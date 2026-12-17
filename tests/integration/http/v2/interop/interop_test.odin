@@ -8,23 +8,10 @@ import "core:strings"
 import "core:testing"
 import "core:time"
 
-// The engine against HTTP/2 implementations this package did not write: curl
-// (libcurl on nghttp2) as the client of tests/integration/http/v2/endpoint
-// built as a server, and a libnghttp2 server (peer_nghttp2.c) for the same
-// program built as a client. Both run cleartext
-// HTTP/2 with prior knowledge on loopback, so no TLS stands between the codecs.
-//
-// The suite needs a curl built with nghttp2, clang and libnghttp2;
-// interop_tools_test.odin finds them and names the variables that override
-// them. A missing tool skips its test with a warning, or fails it under CI.
-
-// Several times half a 1 MiB receive window each way, so the receivers'
-// batched WINDOW_UPDATEs go out more than once.
 UPLOAD_BYTES :: 8 << 20
 STREAM_BYTES :: 8 << 20
 LARGE_FIELD :: 50000
 
-@(private)
 setting :: proc(name, fallback: string) -> string {
 	if value, found := os.lookup_env(name, context.temp_allocator); found && value != "" {
 		return value
@@ -33,7 +20,6 @@ setting :: proc(name, fallback: string) -> string {
 	return fallback
 }
 
-@(private)
 execute :: proc(command: []string) -> (exit: int, output: string, ok: bool) {
 	state, stdout, stderr, err := os.process_exec({command = command}, context.temp_allocator)
 
@@ -44,9 +30,6 @@ execute :: proc(command: []string) -> (exit: int, output: string, ok: bool) {
 	return state.exit_code, strings.concatenate({string(stdout), string(stderr)}, context.temp_allocator), true
 }
 
-// Builds the endpoint program beside this suite in one role. The runner's
-// compiler wrapper supplies the staged shared collection.
-@(private)
 build_native :: proc(t: ^testing.T, role, binary: string) -> bool {
 	source := strings.concatenate({#directory, "/../endpoint"}, context.temp_allocator)
 	define := "-define:HTTP2_CLIENT=true" if role == "client" else "-define:HTTP2_CLIENT=false"
@@ -56,8 +39,6 @@ build_native :: proc(t: ^testing.T, role, binary: string) -> bool {
 	return testing.expectf(t, ok && exit == 0, "building tests/integration/http/v2/endpoint as the %s: %s", role, output)
 }
 
-// Starts a peer whose stdout, one JSON event per line, goes to log_path.
-@(private)
 spawn :: proc(t: ^testing.T, command: []string, log_path: string) -> (process: os.Process, ok: bool) {
 	events, created := os.create(log_path)
 
@@ -72,7 +53,6 @@ spawn :: proc(t: ^testing.T, command: []string, log_path: string) -> (process: o
 	return process, testing.expectf(t, started == nil, "starting %s: %v", command[0], started)
 }
 
-@(private)
 contents :: proc(path: string) -> string {
 	data, err := os.read_entire_file_from_path(path, context.temp_allocator)
 
@@ -83,8 +63,6 @@ contents :: proc(path: string) -> string {
 	return string(data)
 }
 
-// The port a peer announced in its ready event.
-@(private)
 ready_port :: proc(t: ^testing.T, log_path: string) -> (port: string, ok: bool) {
 	marker :: "\"address\":\"127.0.0.1:"
 
@@ -107,7 +85,6 @@ ready_port :: proc(t: ^testing.T, log_path: string) -> (port: string, ok: bool) 
 	return "", false
 }
 
-@(private)
 finish :: proc(t: ^testing.T, process: os.Process, name: string) -> bool {
 	state, err := os.process_wait(process, 30 * time.Second)
 
@@ -121,7 +98,6 @@ finish :: proc(t: ^testing.T, process: os.Process, name: string) -> bool {
 	return testing.expectf(t, state.exit_code == 0, "%s exited with %d", name, state.exit_code)
 }
 
-@(private)
 patterned :: proc(data: string) -> bool {
 	for octet, index in transmute([]u8)data {
 		if octet != u8('a' + index % 23) {
@@ -168,7 +144,6 @@ curl_client_exchanges_multiplexed_streams_with_the_native_server :: proc(t: ^tes
 		return
 	}
 
-	// The server takes one connection and exits once four streams have finished.
 	server, started := spawn(t, {path(work, "server"), "0", "matrix", "4"}, path(work, "server.log"))
 
 	if !started {
@@ -188,9 +163,6 @@ curl_client_exchanges_multiplexed_streams_with_the_native_server :: proc(t: ^tes
 		return strings.concatenate({base, target}, context.temp_allocator)
 	}
 
-	// --next resets the per-transfer options, so each transfer repeats them.
-	// One connection carries all four: an 8 MiB upload echoed back, a 50000
-	// octet response field, an 8 MiB download, and a download curl abandons.
 	command := [?]string {
 		curl, "--parallel", "--parallel-max", "4",
 		"-sS", "--http2-prior-knowledge", "--max-time", "30", "-X", "CUSTOM", "-H", "Content-Type:",
@@ -220,7 +192,6 @@ curl_client_exchanges_multiplexed_streams_with_the_native_server :: proc(t: ^tes
 	head := contents(path(work, "headers"))
 	testing.expectf(t, strings.has_prefix(head, "HTTP/2 200") && len(head) >= LARGE_FIELD, "response head of %d octets", len(head))
 	testing.expect(t, len(contents(path(work, "cancel"))) < 8 * 1024 * 1024, "the abandoned download completed")
-	// Curl exceeding --max-filesize resets its stream; the server counts it.
 	testing.expectf(
 		t,
 		strings.contains(events, "\"success\":true,\"completed\":4,\"expected\":4") &&
@@ -259,8 +230,6 @@ native_client_completes_its_matrix_against_an_nghttp2_server :: proc(t: ^testing
 		return
 	}
 
-	// The peer starts a graceful shutdown when the sixth request arrives, while
-	// the earlier exchanges are still in flight.
 	server, started := spawn(t, {peer, "server", "6"}, peer_log)
 
 	if !started {
@@ -275,9 +244,6 @@ native_client_completes_its_matrix_against_an_nghttp2_server :: proc(t: ^testing
 		return
 	}
 
-	// The client asserts its own matrix: body patterns and lengths, response
-	// trailers, the request trailer the peer saw, a 50000 octet field, a held
-	// flow-control window that does not stall a sibling stream, and a reset.
 	exit, output, ok = execute({client, port, "matrix"})
 	testing.expectf(t, ok && exit == 0, "the native client failed: %s", output)
 	finished := finish(t, server, "the nghttp2 peer")
@@ -298,7 +264,6 @@ native_client_completes_its_matrix_against_an_nghttp2_server :: proc(t: ^testing
 	)
 }
 
-@(private)
 goaways :: proc(output: string) -> int {
 	marker :: "\"goaways\":"
 	at := strings.index(output, marker)

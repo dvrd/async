@@ -6,14 +6,10 @@ import "core:mem"
 import "core:encoding/hex"
 import "core:os"
 
-// Ready plus a positive consume is acceptance. An oversize length is a frame
-// error even when the payload is absent; a short buffer is Need_Input, not a frame.
-@(private)
 h2_gate_accepted :: proc(result: Decode_Result) -> bool {
 	return result.error == nil && result.status == .Ready && result.consumed > 0
 }
 
-@(private)
 h2_gate_put :: proc(dst: []u8, length: u32, kind: u8, flags: u8, id: u32) {
 	dst[0], dst[1], dst[2] = u8(length >> 16), u8(length >> 8), u8(length)
 	dst[3], dst[4] = kind, flags
@@ -26,7 +22,6 @@ h2_bounded_frame_gate :: proc(t: ^testing.T) {
 	h2_gate_bounded_round_trip(t)
 }
 
-@(private)
 h2_gate_rejects_oversize_and_truncated :: proc(t: ^testing.T) {
 	header: [9]u8
 	h2_gate_put(header[:], INITIAL_MAX_FRAME_SIZE + 1, u8(Frame_Type.Data), 0, 1)
@@ -87,7 +82,6 @@ h2_gate_rejects_oversize_and_truncated :: proc(t: ^testing.T) {
 	testing.expect_value(t, out, out_before)
 }
 
-@(private)
 h2_gate_bounded_round_trip :: proc(t: ^testing.T) {
 	payload := [?]u8{'a', 'b', 'c'}
 	dst: [32]u8
@@ -122,14 +116,8 @@ h2_gate_bounded_round_trip :: proc(t: ^testing.T) {
 	testing.expect(t, h2_gate_accepted(result) && result.consumed == n)
 }
 
-// Fixed seed, bounded rounds: frames of every type with a plausible payload
-// shape, then flipped, inserted, overwritten and truncated copies, and raw
-// noise. The frame decoder and every typed payload decoder must return an
-// error or a value inside the input, and never consume more than they were
-// given.
 FUZZ_ROUNDS :: 300_000
 
-@(private)
 fuzz_next :: proc(state: ^u64) -> u64 {
 	state^ ~= state^ << 13
 	state^ ~= state^ >> 7
@@ -137,7 +125,6 @@ fuzz_next :: proc(state: ^u64) -> u64 {
 	return state^
 }
 
-@(private)
 fuzz_inside :: proc(inner, outer: []u8) -> bool {
 	if len(inner) == 0 {
 		return true
@@ -157,7 +144,7 @@ frame_decoders_survive_mutated_and_random_frames :: proc(t: ^testing.T) {
 	accepted := 0
 
 	for round in 0 ..< FUZZ_ROUNDS {
-		kind := u8(fuzz_next(&state) % 11) // Type 10 is unknown.
+		kind := u8(fuzz_next(&state) % 11)
 		length: int
 		switch Frame_Type(kind) {
 		case .Priority:
@@ -180,7 +167,6 @@ frame_decoders_survive_mutated_and_random_frames :: proc(t: ^testing.T) {
 			payload[i] = u8(fuzz_next(&state))
 		}
 
-		// Flags from the defined set, sometimes stray bits; stream 0 and others.
 		flags := u8(fuzz_next(&state))
 		if fuzz_next(&state) % 4 != 0 {
 			flags &= 0x2d
@@ -200,7 +186,6 @@ frame_decoders_survive_mutated_and_random_frames :: proc(t: ^testing.T) {
 
 		switch fuzz_next(&state) % 6 {
 		case 0:
-		// Left valid.
 		case 1:
 			input[fuzz_next(&state) % u64(total)] ~= u8(1) << (fuzz_next(&state) % 8)
 		case 2:
@@ -208,7 +193,6 @@ frame_decoders_survive_mutated_and_random_frames :: proc(t: ^testing.T) {
 		case 3:
 			input = input[:fuzz_next(&state) % u64(total + 1)]
 		case 4:
-			// A declared length that disagrees with the bytes present.
 			input[2] = u8(fuzz_next(&state))
 		case:
 			input = mutated[:fuzz_next(&state) % u64(len(mutated))]
@@ -219,7 +203,6 @@ frame_decoders_survive_mutated_and_random_frames :: proc(t: ^testing.T) {
 
 		max_size := INITIAL_MAX_FRAME_SIZE if round % 2 == 0 else u32(32)
 		if max_size < INITIAL_MAX_FRAME_SIZE {
-			// Below the protocol minimum the decoder rejects the configuration.
 			_, config := frame_decode(input, max_size)
 			testing.expect_value(t, config.error, HTTP2_Error.Invalid_Config)
 			max_size = INITIAL_MAX_FRAME_SIZE
@@ -240,8 +223,6 @@ frame_decoders_survive_mutated_and_random_frames :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(view.payload), int(view.header.length))
 		testing.expect_value(t, result.consumed, FRAME_HEADER_SIZE + len(view.payload))
 
-		// Every typed decoder on the same view: all but the one that matches
-		// must refuse, and none may read outside the payload.
 		if data, error, _ := data_payload_decode(view); error == nil {
 			testing.expect(t, fuzz_inside(data.data, input), "data outside the input")
 		}
@@ -281,7 +262,6 @@ h2_payload_conformance :: proc(t: ^testing.T) {
 	payload_test_maximum(t)
 }
 
-@(private)
 payload_test_encode :: proc(kind: Frame_Type, dst, source: []u8) -> (int, Error) {
 	#partial switch kind {
 	case .Data:
@@ -326,13 +306,10 @@ payload_test_encode :: proc(kind: Frame_Type, dst, source: []u8) -> (int, Error)
 	return 0, .Invalid_Input
 }
 
-@(private)
 payload_test_encoders :: proc(t: ^testing.T) {
 	original := context
 	defer context = original
 	context.allocator, context.temp_allocator = mem.panic_allocator(), mem.panic_allocator()
-	// Literal expected bytes are independent of header_encode, covering every
-	// core type and flags, zero PADDED, reserved bits and caller-owned fields.
 	for text, index in ([10]string {
 			"00000400090000000102880000",
 			"000007012d000000030080000001ff88",
@@ -364,7 +341,6 @@ payload_test_encoders :: proc(t: ^testing.T) {
 		}
 	}
 
-	// Zero padding is distinguishable from no padding, even for empty data.
 	output: [16]u8
 
 	for padded in ([2]bool{false, true}) {
@@ -382,7 +358,6 @@ payload_test_encoders :: proc(t: ^testing.T) {
 	}
 }
 
-@(private)
 payload_test_views :: proc(t: ^testing.T) {
 	original := context
 	defer context = original
@@ -469,7 +444,6 @@ payload_test_views :: proc(t: ^testing.T) {
 	payload_test_settings(t)
 }
 
-@(private)
 payload_test_settings :: proc(t: ^testing.T) {
 	entries := [4]Setting {
 		{.Header_Table_Size, 0},
@@ -507,7 +481,6 @@ payload_test_settings :: proc(t: ^testing.T) {
 	testing.expect(t, se == nil && settings.ack && settings_count(settings) == 0)
 }
 
-@(private)
 payload_test_errors :: proc(t: ^testing.T) {
 	original := context
 	defer context = original
@@ -519,9 +492,6 @@ payload_test_errors :: proc(t: ^testing.T) {
 			code:  Error_Code,
 		} {
 			{"00000100080000000101", .Connection, .Protocol_Error},
-			// Padding that takes the room of the priority fields or of the
-			// promised stream ID is PROTOCOL_ERROR (RFC 9113 6.2, 6.6); the
-			// same frames too short even without padding are size errors.
 			{"000006012800000001050000000000", .Connection, .Protocol_Error},
 			{"0000050508000000010400000000", .Connection, .Protocol_Error},
 			{"0000030128000000010000aa", .Connection, .Frame_Size_Error},
@@ -617,7 +587,6 @@ payload_test_errors :: proc(t: ^testing.T) {
 	}
 }
 
-@(private)
 payload_test_aliases :: proc(t: ^testing.T) {
 	original := context
 	defer context = original
@@ -635,8 +604,6 @@ payload_test_aliases :: proc(t: ^testing.T) {
 			testing.expect_value(t, buffer, before)
 		}
 
-		// A source beyond the actual written range may share the same larger
-		// caller buffer; spare destination capacity must not forbid it.
 		buffer: [128]u8
 		buffer[64], buffer[65] = 0x88, 0x87
 		_, disjoint := payload_test_encode(kind, buffer[:], buffer[64:66])
@@ -644,8 +611,6 @@ payload_test_aliases :: proc(t: ^testing.T) {
 		testing.expect(t, buffer[64] == 0x88 && buffer[65] == 0x87)
 	}
 
-	// A SETTINGS entry's in-memory layout is not the six-byte wire layout;
-	// detect full or partial source overlap before writing any header/entry.
 	entries: [8]Setting
 	entries[0] = {.Header_Table_Size, 4096}
 	source := (cast([^]u8)raw_data(entries[:]))[:size_of(entries)]
@@ -658,7 +623,6 @@ payload_test_aliases :: proc(t: ^testing.T) {
 	}
 }
 
-@(private)
 payload_test_maximum :: proc(t: ^testing.T) {
 	source := make([]u8, int(MAX_FRAME_SIZE) + 1)
 	defer delete(source)
@@ -685,10 +649,6 @@ payload_test_maximum :: proc(t: ^testing.T) {
 	testing.expect(t, padded_overflow == HTTP2_Error.Limit_Exceeded && output[0] == before)
 }
 
-// Numeric fixtures follow RFC9113 section6 frame layouts. SETTINGS is the
-// unchanged public Surf/system libcurl8.7.1+nghttp2 frame captured by the owned
-// TLS peer in native133/evidence/protocol-parity/receipt.json, not this encoder.
-@(private)
 FRAME_TEST_WIRES := [?]string {
 	"000003000100000001616263",
 	"00000101040000000188",
@@ -706,7 +666,6 @@ FRAME_TEST_WIRES := [?]string {
 	"00000100080000000100",
 }
 
-@(private)
 frame_test_bytes :: proc(text: string, buffer: []u8) -> []u8 {
 	decoded, valid := hex.decode_into_buffer(transmute([]u8)text, buffer)
 	assert(valid)
@@ -721,7 +680,6 @@ h2_frame_conformance :: proc(t: ^testing.T) {
 	frame_test_maximum(t)
 }
 
-@(private)
 frame_test_vectors :: proc(t: ^testing.T) {
 	original := context
 	defer context = original
@@ -746,7 +704,6 @@ frame_test_vectors :: proc(t: ^testing.T) {
 		if len(frame.payload) > 0 {
 			testing.expect(t, bytes.alias(frame.payload, wire))
 		}
-		// Additional complete data must not be read or consumed by one decode.
 		copy(buffer[len(wire):], []u8{0xff, 0xee})
 		_, with_tail := frame_decode(buffer[:len(wire) + 2], INITIAL_MAX_FRAME_SIZE)
 		testing.expect_value(t, with_tail.consumed, len(wire))
@@ -773,7 +730,6 @@ frame_test_vectors :: proc(t: ^testing.T) {
 	}
 }
 
-@(private)
 frame_test_errors :: proc(t: ^testing.T) {
 	original := context
 	defer context = original
@@ -801,10 +757,6 @@ frame_test_errors :: proc(t: ^testing.T) {
 			{"000003080000000001", .Connection, .Frame_Size_Error},
 			{"000000090000000000", .Connection, .Protocol_Error},
 			{"004001fe0000000001", .Connection, .Frame_Size_Error},
-			// Too long or too short for the frame's fixed layout (RFC 9113
-			// sections 6.1, 6.3, 6.4, 6.7, 6.9): a padded DATA with no room
-			// for its Pad Length, and PRIORITY, RST_STREAM, PING and
-			// WINDOW_UPDATE one octet over.
 			{"000000000800000001", .Connection, .Frame_Size_Error},
 			{"000006020000000001", .Stream, .Frame_Size_Error},
 			{"000005030000000001", .Connection, .Frame_Size_Error},
@@ -846,7 +798,6 @@ frame_test_errors :: proc(t: ^testing.T) {
 	}
 }
 
-@(private)
 frame_test_maximum :: proc(t: ^testing.T) {
 	wire := make([]u8, FRAME_HEADER_SIZE + int(MAX_FRAME_SIZE) + 1)
 	defer delete(wire)
@@ -876,14 +827,12 @@ Gate_Outcome :: enum {
 	Unsupported,
 }
 
-@(private)
 H2_Release_OOM :: struct {
 	backing: mem.Allocator,
 	calls:   int,
 	fail_at: int,
 }
 
-@(private)
 h2_release_oom :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -906,7 +855,6 @@ h2_release_oom :: proc(
 	return state.backing.procedure(state.backing.data, mode, size, alignment, old_memory, old_size, loc)
 }
 
-@(private)
 h2_release_frame_closed :: proc(src: []u8) -> bool {
 	_, result := frame_decode(src, INITIAL_MAX_FRAME_SIZE)
 
@@ -917,7 +865,6 @@ h2_release_frame_closed :: proc(src: []u8) -> bool {
 	return result.consumed > 0 && result.consumed <= len(src)
 }
 
-@(private)
 h2_release_tally :: proc(rows: []Gate_Outcome) -> (pass, skipped, unsupported: int) {
 	for row in rows {
 		switch row {
@@ -1003,10 +950,6 @@ h2_release_gate :: proc(t: ^testing.T) {
 	testing.expect(t, unsupported != .Pass)
 }
 
-// RFC 9113 §6.10: a field block continues in CONTINUATION frames on its own
-// stream and nothing else may interleave. Each CONTINUATION also counts
-// against continuation_frames, so a block that never ends (empty frames
-// without END_HEADERS, CVE-2024-27316) is cut off with ENHANCE_YOUR_CALM.
 @(test)
 h2_continuation_gate_counts_frames_up_to_the_limit :: proc(t: ^testing.T) {
 	LIMIT :: 32
@@ -1031,8 +974,6 @@ h2_continuation_gate_counts_frames_up_to_the_limit :: proc(t: ^testing.T) {
 	testing.expect_value(t, scope, Error_Scope.Connection)
 	testing.expect_value(t, block._continuation_frames, u32(LIMIT))
 
-	// Interleaving inside an open block, a CONTINUATION after a finished one,
-	// or one with no block open: PROTOCOL_ERROR on the connection.
 	open := Continuation_State {
 		_active             = true,
 		_input              = {wire_stream_id = 1},
@@ -1065,7 +1006,16 @@ h2_continuation_gate_counts_frames_up_to_the_limit :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, open._continuation_frames, 0)
 
-	// Outside a block, every other frame passes.
 	error, _ = continuation_frame_gate(&idle, ping)
 	testing.expect_value(t, error, nil)
+}
+
+@(test)
+continuation_hpack_error_keeps_an_allocation_failure :: proc(t: ^testing.T) {
+	error, scope := continuation_hpack_error(mem.Allocator_Error.Out_Of_Memory)
+	testing.expect_value(t, error, Error(mem.Allocator_Error.Out_Of_Memory))
+	testing.expect_value(t, scope, Error_Scope.Connection)
+	peer, peer_scope := continuation_hpack_error(.Invalid_Input)
+	testing.expect_value(t, peer, Error(Error_Code.Compression_Error))
+	testing.expect_value(t, peer_scope, Error_Scope.Connection)
 }

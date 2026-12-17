@@ -2,8 +2,6 @@ package quic
 
 import "core:testing"
 
-// The ACK Delay is the time since the largest packet arrived, in the
-// application space only: Initial and Handshake ACKs report 0.
 @(test)
 pending_ack_delay_counts_from_the_largest_arrival :: proc(t: ^testing.T) {
 	m: Recovery
@@ -27,10 +25,8 @@ pending_ack_delay_counts_from_the_largest_arrival :: proc(t: ^testing.T) {
 receive_window_keeps_the_largest_packet :: proc(t: ^testing.T) {
 	Case :: struct { pn: u64, duplicate: bool }
 	sequences := [][]Case {
-		// 0 is 100 below the largest: too old. The replayed 100 must be caught.
 		{{100, false}, {40, false}, {0, true}, {100, true}, {40, true}},
 		{{10, false}, {5, false}, {74, false}, {9, true}, {74, true}},
-		// Boundary: passes before and after the fix.
 		{{63, false}, {0, false}, {63, true}},
 	}
 	for sequence, i in sequences {
@@ -110,8 +106,6 @@ mem_bytes_of :: proc(p: ^Recovery_Packet) -> []u8 {
 	return (cast([^]u8)p)[:size_of(Recovery_Packet)]
 }
 
-// A packet sent in flight is an event that sets the loss detection timer
-// (RFC 9002 Appendix A.5), so it anchors the anti-deadlock timer.
 @(test)
 emit_in_flight_anchors_the_loss_detection_timer :: proc(t: ^testing.T) {
 	h: Unit_Hold
@@ -122,22 +116,15 @@ emit_in_flight_anchors_the_loss_detection_timer :: proc(t: ^testing.T) {
 	testing.expect(t, h.m.has_timer_anchor && h.m.timer_anchor == 50 && h.m.clock == 50)
 }
 
-// A unidirectional stream this endpoint opened has no receive side, so a
-// RESET_STREAM for it is refused even once the stream holds a slot.
 @(test)
 receive_reset_refuses_a_send_only_stream :: proc(t: ^testing.T) {
 	h: Unit_Hold
 	unit_boot(t, &h, .Client)
-	slot := alloc_stream(&h.m)
-	h.m.streams[slot].id = 2
+	slot := alloc_stream(&h.m, 2)
 	testing.expect_value(t, recovery_stream_receive_reset(&h.m, 2, 0), Recovery_Error.Protocol)
 	testing.expect(t, h.m.streams[slot].recv != .Reset_Recvd)
 }
 
-// RFC 9002 section 7.7: a packet in flight waits for the pacer, which holds
-// one initial window (10 Initial datagrams here) when the sender starts.
-// A PTO probe and the CONNECTION_CLOSE are not held back; an ACK-only packet
-// is not in flight and is not paced.
 @(test)
 emit_waits_for_the_pacer_but_not_probes_or_close :: proc(t: ^testing.T) {
 	h: Unit_Hold
@@ -160,11 +147,11 @@ emit_waits_for_the_pacer_but_not_probes_or_close :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, sent, 8)
 	testing.expect_value(t, m.pacer_tokens, 12000 - 8 * 1200)
-	// Two datagrams of tokens remain, but the packet table of this hold is
-	// full; free two slots, then the third packet waits.
 	h.ip[0].active = false
 	h.ip[1].active = false
 	h.ip[2].active = false
+	m.packet_active[0] &~= 0b111
+	order_injected(m, 0)
 	m.live_packets -= 3
 	_, err := recovery_emit(m, 50, buf[:], {space = .Initial, ping = true, more_data = true})
 	testing.expect_value(t, err, Recovery_Error.None)
@@ -175,23 +162,147 @@ emit_waits_for_the_pacer_but_not_probes_or_close :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, Recovery_Error.Congestion_Limited)
 	testing.expect(t, m.pacer_blocked)
 	at, armed := recovery_pacing_timer(m)
-	// 1200 bytes at 5/4 * 120000 bytes per 100 ms take 1 ms.
 	testing.expect(t, armed && at == 51)
-	// A probe goes now, and so does an ACK-only packet.
 	n, perr := recovery_emit(m, 50, buf[:], {space = .Initial, ping = true, probe = true})
 	testing.expect(t, perr == .None && n == 1200)
 	n, perr = recovery_emit(m, 50, buf[:], {space = .Initial, attach_ack = true, ack_largest = 0, ack_smallest = 0})
 	testing.expect(t, perr == .None && n == 1200)
-	// One millisecond later the held packet may go.
 	h.ip[3].active = false
+	m.packet_active[0] &~= 0b1000
+	order_injected(m, 0)
 	m.live_packets -= 1
 	n, perr = recovery_emit(m, 51, buf[:], {space = .Initial, ping = true, more_data = true})
 	testing.expect(t, perr == .None && n == 1200)
 	testing.expect(t, !m.pacer_blocked)
 	_, armed = recovery_pacing_timer(m)
 	testing.expect(t, !armed)
-	// The CONNECTION_CLOSE is never held back.
 	m.pacer_tokens = 0
 	n, perr = recovery_emit(m, 51, buf[:], {space = .Initial, connection_close = true})
 	testing.expect(t, perr == .None && n == 1200)
+}
+
+@(test)
+urgent_packets_do_not_wait_for_a_batch :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	m.congestion_window = 100 * 1200
+	m.smoothed_rtt = 100
+	m.pacer_tokens = 0
+	m.pacer_at = 50
+	buf: [1200]u8
+
+	_, err := recovery_emit(m, 50, buf[:], {space = .Initial, ping = true, more_data = true})
+	testing.expect_value(t, err, Recovery_Error.Congestion_Limited)
+	pacer_batch(m, max(int))
+	testing.expect_value(t, m.pacer_need, PACER_BATCH * 1200)
+
+	_, err = recovery_emit(m, 50, buf[:], {space = .Initial, ping = true, urgent = true})
+	testing.expect_value(t, err, Recovery_Error.Congestion_Limited)
+	pacer_batch(m, max(int))
+	testing.expect_value(t, m.pacer_need, 1200)
+	at, armed := recovery_pacing_timer(m)
+	testing.expect(t, armed && at == 51)
+
+	n, perr := recovery_emit(m, 51, buf[:], {space = .Initial, ping = true, urgent = true})
+	testing.expect(t, perr == .None && n == 1200)
+	testing.expect(t, !m.pacer_urgent && !m.pacer_blocked)
+}
+
+@(test)
+mtu_probe_is_not_paced_and_empties_the_bucket :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	m.congestion_window = 100 * 1200
+	m.smoothed_rtt = 100
+	m.pacer_at = 50
+	m.pacer_tokens = 2000
+	m.max_datagram_size = 3000
+	buf: [3000]u8
+
+	_, err := recovery_emit(m, 50, buf[:], {space = .Initial, ping = true, bytes = 3000})
+	testing.expect_value(t, err, Recovery_Error.Congestion_Limited)
+	m.pacer_blocked = false
+
+	n, perr := recovery_emit(m, 50, buf[:], {space = .Initial, ping = true, bytes = 3000, mtu_probe = true})
+	testing.expect(t, perr == .None && n == 3000)
+	testing.expect_value(t, m.pacer_tokens, 0)
+	testing.expect(t, !m.pacer_blocked)
+}
+
+@(test)
+emit_numbers_recovery_first_after_the_recovery_start :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	buf: [1200]u8
+	testing.expect(t, on_congestion_event(&h.m, 50, 40))
+	_, err := recovery_emit(&h.m, 50, buf[:], {space = .Initial, ping = true, more_data = true})
+	testing.expect_value(t, err, .None)
+	testing.expect(t, h.m.recovery_first[0] == RECOVERY_FIRST_UNSET)
+	testing.expect(t, !on_ecn_congestion(&h.m, 60, 0, 0))
+	_, err = recovery_emit(&h.m, 51, buf[:], {space = .Initial, attach_ack = true})
+	testing.expect_value(t, err, .None)
+	testing.expect_value(t, h.m.recovery_first[0], u64(1))
+	testing.expect(t, on_ecn_congestion(&h.m, 70, 0, 1))
+}
+
+@(test)
+stream_release_detaches_its_packets_in_flight :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	testing.expect_value(t, recovery_confirm_handshake(m), Recovery_Error.None)
+	limits := Recovery_Limits{1000, 1000, 4, 1000, 1000, 4}
+	testing.expect_value(t, recovery_configure(m, limits), Recovery_Error.None)
+	dst: [1200]u8
+	req := Recovery_Emit {
+		space      = .Application,
+		stream     = true,
+		stream_id  = 0,
+		stream_len = 10,
+		probe      = true,
+	}
+	_, e := recovery_emit(m, 10, dst[:], req)
+	testing.expect_value(t, e, Recovery_Error.None)
+	slot := find_stream(m, 0)
+	testing.expect(t, slot >= 0)
+	testing.expect_value(t, m.streams[slot].packets, u8(1))
+	_, re := recovery_stream_release(m, 0)
+	testing.expect_value(t, re, Recovery_Error.None)
+	testing.expect(t, !m.streams[slot].active)
+	testing.expect_value(t, h.ap[0].stream_slot, -1)
+	_, ae := recovery_acknowledge(m, 20, .Application, 0, 0, 0, false, 0, nil)
+	testing.expect_value(t, ae, Recovery_Error.None)
+	testing.expect_value(t, m.live_packets, 0)
+	testing.expect(t, recovery_audit(m))
+}
+
+@(test)
+emit_for_a_caller_that_writes_leaves_dst_alone :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	for i in 0 ..< len(h.ip) {
+		h.ip[i] = {stream_slot = -1}
+	}
+	written: [1200]u8
+	n, err := recovery_emit(m, 50, written[:], {space = .Initial, ping = true, more_data = true})
+	testing.expect_value(t, err, Recovery_Error.None)
+
+	left: [1200]u8
+	for &b in left {
+		b = 0xaa
+	}
+	k, kerr := recovery_emit(m, 60, left[:], {space = .Initial, ping = true, more_data = true, caller_writes = true})
+	testing.expect_value(t, kerr, Recovery_Error.None)
+	testing.expect_value(t, k, n)
+	for b in left {
+		if b != 0xaa {
+			testing.expect(t, false, "the model wrote into dst")
+			break
+		}
+	}
+	testing.expect_value(t, m.live_packets, 2)
+	testing.expect_value(t, m.packets[0][1].sent_bytes, k)
 }

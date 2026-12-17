@@ -1,9 +1,11 @@
 package http3
 
 import "core:crypto/aes"
+import "core:mem"
 import "core:testing"
 import "core:time"
 import "shared:async/quic"
+import "shared:async/tls"
 
 @(test)
 h3_client_hello_carries_quic_params :: proc(t: ^testing.T) {
@@ -120,7 +122,6 @@ h3_param_id :: proc(src: []u8, id: u64) -> bool {
 	return false
 }
 
-// A full pool drains one lane for a new origin and keeps the others serving.
 @(test)
 h3_pool_drains_one_lane_for_a_new_origin :: proc(t: ^testing.T) {
 	pool: Pool
@@ -154,15 +155,61 @@ h3_pool_drains_one_lane_for_a_new_origin :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, draining, 1)
 
-	// A lane that can be reclaimed at once is taken before any is drained.
 	clients[2].dead = true
 	index, reuse := pool_pick(&pool, "e.invalid", 443)
 	testing.expect(t, index == 2 && !reuse)
 	pool_close(&pool)
 }
 
-// The slot of a retired exchange that failed before its stream ended is
-// reused; a discarded stream of the server keeps its slot until it ends.
+@(test)
+pool_drain_patience_is_monotonic :: proc(t: ^testing.T) {
+	pool: Pool
+	origins := [?]string{"a.invalid", "b.invalid", "c.invalid", "d.invalid"}
+	clients: [4]^Client
+
+	for origin, i in origins {
+		index, _ := pool_pick(&pool, origin, 443)
+		slot := &pool.slots[index]
+		slot.used = true
+		slot.port = 443
+		slot.origin_len = copy(slot.origin[:], origin)
+		clients[i] = new(Client)
+		clients[i].authed = true
+		slot.client = clients[i]
+	}
+
+	index, _ := pool_pick(&pool, "e.invalid", 443)
+	testing.expect_value(t, index, -1)
+
+	draining := 0
+	first: ^Client
+
+	for c in clients {
+		if c.shutdown.local_draining {
+			draining += 1
+			first = c
+		}
+	}
+
+	testing.expect_value(t, draining, 1)
+
+	if first != nil {
+		first.drain_started = time.tick_add(time.tick_now(), -2 * POOL_DRAIN_PATIENCE)
+	}
+
+	_, _ = pool_pick(&pool, "e.invalid", 443)
+	draining = 0
+
+	for c in clients {
+		if c.shutdown.local_draining {
+			draining += 1
+		}
+	}
+
+	testing.expect_value(t, draining, 2)
+	pool_close(&pool)
+}
+
 @(test)
 h3_client_reclaims_slots_of_discarded_exchanges :: proc(t: ^testing.T) {
 	c := new(Client)
@@ -395,7 +442,6 @@ connect_stream_status_matches_connect_write :: proc(t: ^testing.T) {
 	testing.expect(t, status == 200 && len(headers) == 1 && headers[0].name == "sec-websocket-protocol", "the regular fields")
 }
 
-@(private)
 grammar_test_keys :: proc(h: ^quic.Handshake) {
 	key := [16]u8 {
 		0 = 42,
@@ -411,7 +457,6 @@ grammar_test_keys :: proc(h: ^quic.Handshake) {
 	h.handshake_write = h.handshake_read
 	h.have_handshake = true
 }
-@(private)
 grammar_test_client :: proc() -> ^Client {
 	c := new(Client)
 	c.scid_len = copy(c.scid[:], "clientid")
@@ -426,6 +471,7 @@ grammar_test_client :: proc() -> ^Client {
 			c.crypto_buf[0][:],
 			c.crypto_buf[1][:],
 			c.crypto_buf[2][:],
+			client_crypto_coverage(c),
 		) ==
 		.None,
 	)
@@ -436,9 +482,9 @@ grammar_test_client :: proc() -> ^Client {
 
 	return c
 }
-@(private)
 grammar_test_live :: proc() -> ^Live {
 	s := new(Live)
+	assert(live_handshake_claim(s))
 	copy(s.scid[:], "serverid")
 	s.client_scid_len = copy(s.client_scid[:], "clientid")
 	s.installed = true
@@ -457,13 +503,8 @@ grammar_test_live :: proc() -> ^Live {
 	)
 	grammar_test_keys(&s.hs)
 
-	for i in 0 ..< 3 {
-		assert(quic.crypto_reassembly_init(&s.crypto_in[i], s.recv[i][:]) == .None)
-	}
-
 	return s
 }
-@(private)
 grammar_test_packet :: proc(h: ^quic.Handshake, dst, source, plain, packet: []u8, pn: u64 = 0) -> int {
 	hn, _, he := quic.long_header_encode_v1(
 		packet,
@@ -502,7 +543,6 @@ handshake_protected_packet_rejection_is_atomic_and_bad_tag_allows_next_packet ::
 	c.flights[0].sent_pn[0] = 0
 	handshake_ecn_init(&c.handshake_ecn, true, true)
 	handshake_ecn_sent(&c.handshake_ecn, 1, 0, .ECT_0)
-	// A valid ACK followed by malformed CRYPTO cannot retire anything.
 	plain := []u8{2, 0, 0, 0, 0, 6, 0, 2, 65}
 	packet: [4096]u8
 	n := grammar_test_packet(&c.hs, c.scid[:c.scid_len], c.dcid[:c.dcid_len], plain, packet[:])
@@ -521,6 +561,7 @@ handshake_protected_packet_rejection_is_atomic_and_bad_tag_allows_next_packet ::
 	s := grammar_test_live()
 	defer {
 		quic.handshake_fail(&s.hs)
+		live_handshake_free(s)
 		free(s)
 	}
 
@@ -528,7 +569,7 @@ handshake_protected_packet_rejection_is_atomic_and_bad_tag_allows_next_packet ::
 	testing.expect(t, !live_open_protected(s, packet[:n], .Handshake, 0) && s.dead)
 	testing.expect(t, !s.hs.have_largest[1] && !s.ack_dirty[1])
 	testing.expect_value(t, s.recv_n[1], 0)
-	testing.expect_value(t, s.recv[1][0], u8(0))
+	testing.expect_value(t, s.crypto_in[1].received_bytes, 0)
 }
 
 @(test)
@@ -581,6 +622,7 @@ handshake_wide_ack_streaming_and_noneliciting_packets_do_not_schedule_ack :: pro
 	s := grammar_test_live()
 	defer {
 		quic.handshake_fail(&s.hs)
+		live_handshake_free(s)
 		free(s)
 	}
 
@@ -609,6 +651,7 @@ handshake_initial_rejects_before_cid_and_continues_coalesced_good_initial :: pro
 			c.crypto_buf[0][:],
 			c.crypto_buf[1][:],
 			c.crypto_buf[2][:],
+			client_crypto_coverage(c),
 		) ==
 		.None,
 	)
@@ -630,8 +673,10 @@ handshake_initial_rejects_before_cid_and_continues_coalesced_good_initial :: pro
 	testing.expect(t, client_ingest(c, coalesced[:]) && !c.dead && c.have_dcid)
 	testing.expect_value(t, string(c.dcid[:c.dcid_len]), "serverid")
 	s := new(Live)
+	assert(live_handshake_claim(s))
 	defer {
 		quic.handshake_fail(&s.hs)
+		live_handshake_free(s)
 		free(s)
 	}
 
@@ -771,6 +816,7 @@ h3_coalesced_client_discards_bad_tag_and_different_destination :: proc(t: ^testi
 			c.crypto_buf[0][:],
 			c.crypto_buf[1][:],
 			c.crypto_buf[2][:],
+			client_crypto_coverage(c),
 		) ==
 		.None,
 	)
@@ -814,14 +860,40 @@ h3_transport_parameter_admission_is_atomic :: proc(t: ^testing.T) {
 	testing.expect(t, c.peer_data == 0 && !c.saw_odcid)
 	s := new(Live)
 	defer free(s)
+	defer live_slots_free(s)
 	s.client_scid_len = copy(s.client_scid[:], "clientid")
 	n = client_transport_parameters(parameters[:], s.client_scid[:s.client_scid_len])
 	live_put_param_int(parameters[:], &n, 0x04, 1234)
 	testing.expect(t, !live_accept_peer_parameters(s, parameters[:n]) && s.dead)
-	testing.expect(t, s.peer_max_data == 0 && !s.limits_set && s.peer_raw_n == 0)
+	testing.expect(t, s.peer_max_data == 0 && !s.limits_set)
 }
 
-@(private)
+@(test)
+live_takes_transport_parameters_up_to_their_bound :: proc(t: ^testing.T) {
+	block :: proc(dst: []u8, scid: []u8, total: int) -> int {
+		n := client_transport_parameters(dst, scid)
+		value := total - n - 3
+		assert(value >= 0 && value < 1 << 14)
+		dst[n] = 27
+		dst[n + 1] = 0x40 | u8(value >> 8)
+		dst[n + 2] = u8(value)
+		return n + 3 + value
+	}
+
+	for total in ([]int{PEER_TRANSPORT_PARAMETERS_MAX, PEER_TRANSPORT_PARAMETERS_MAX + 1}) {
+		s := new(Live)
+		defer free(s)
+		defer live_slots_free(s)
+		s.client_scid_len = copy(s.client_scid[:], "clientid")
+		parameters: [PEER_TRANSPORT_PARAMETERS_MAX + 1]u8
+		n := block(parameters[:], s.client_scid[:s.client_scid_len], total)
+		testing.expect_value(t, n, total)
+		taken := live_accept_peer_parameters(s, parameters[:n])
+		testing.expectf(t, taken == (total <= PEER_TRANSPORT_PARAMETERS_MAX), "%d octets taken %v", total, taken)
+		testing.expect_value(t, s.dead, total > PEER_TRANSPORT_PARAMETERS_MAX)
+	}
+}
+
 negotiation_test_client :: proc() -> ^Client {
 	c := new(Client)
 	c.scid_len = copy(c.scid[:], "clientid")
@@ -834,6 +906,7 @@ negotiation_test_client :: proc() -> ^Client {
 			c.crypto_buf[0][:],
 			c.crypto_buf[1][:],
 			c.crypto_buf[2][:],
+			client_crypto_coverage(c),
 		) ==
 		.None,
 	)
@@ -922,8 +995,6 @@ h3_client_source_binding_survives_initial_key_discard :: proc(t: ^testing.T) {
 		c.odcid[:c.odcid_len],
 	)
 	assert(client_ingest(c, first[:]))
-	// Model the completed ServerHello and real Initial-key discard. Handshake
-	// traffic remains protected by independently installed deterministic keys.
 	c.accepted = true
 	c.hs.have_handshake = true
 	secret: [32]u8
@@ -958,8 +1029,6 @@ h3_client_source_binding_survives_initial_key_discard :: proc(t: ^testing.T) {
 			},
 		)
 		assert(he == .None)
-		// HANDSHAKE_DONE is forbidden at this level, so accepting this authenticated
-		// payload from a different source CID would terminate the valid connection.
 		payload := [4]u8{0x1e, 0, 0, 0}
 		n, e := quic.handshake_payload_seal(&peer, packet[header:], packet[:header], payload[:], .Handshake, 0)
 		assert(e == .None)
@@ -975,8 +1044,6 @@ h3_client_source_binding_survives_initial_key_discard :: proc(t: ^testing.T) {
 	}
 }
 
-// Authenticated PING/PADDING avoids depending on a TLS peer. This exercises the
-// exact ingress path before any handshake state or connection ID is accepted.
 auth_test_initial :: proc(
 	t: ^testing.T,
 	role: quic.Role,
@@ -1017,8 +1084,6 @@ auth_test_initial :: proc(
 		copy(plain[:], payload)
 	}
 	if reserved {
-		// Production seal rejects reserved bits; craft the invalid peer packet with
-		// raw GCM so its tag still authenticates the deliberately invalid header.
 		keys := &h.initial.client
 
 		if role == .Server {
@@ -1055,6 +1120,7 @@ h3_unauthenticated_initial_does_not_poison_client :: proc(t: ^testing.T) {
 			c.crypto_buf[0][:],
 			c.crypto_buf[1][:],
 			c.crypto_buf[2][:],
+			client_crypto_coverage(c),
 		) ==
 		.None,
 	)
@@ -1075,7 +1141,6 @@ h3_unauthenticated_initial_does_not_poison_client :: proc(t: ^testing.T) {
 	testing.expect(t, client_ingest(c, packet[:]))
 	testing.expect(t, !c.dead && c.have_dcid && c.hs.have_largest[0])
 	testing.expect_value(t, string(c.dcid[:c.dcid_len]), "serverid")
-	// A valid Initial from a different server CID cannot replace the accepted CID.
 	other := auth_test_initial(
 		t,
 		.Server,
@@ -1103,6 +1168,7 @@ h3_reserved_bits_checked_only_after_authentication :: proc(t: ^testing.T) {
 			c.crypto_buf[0][:],
 			c.crypto_buf[1][:],
 			c.crypto_buf[2][:],
+			client_crypto_coverage(c),
 		) ==
 		.None,
 	)
@@ -1123,9 +1189,6 @@ h3_reserved_bits_checked_only_after_authentication :: proc(t: ^testing.T) {
 	testing.expect(t, !client_ingest(c, packet[:]) && c.dead)
 }
 
-// A full pool where one lane is already draining because its server sent
-// GOAWAY: a request for a new origin waits for that lane and leaves the
-// healthy one alone.
 @(test)
 probe_pool_waits_for_a_server_drained_lane :: proc(t: ^testing.T) {
 	pool := new(Pool)
@@ -1144,7 +1207,6 @@ probe_pool_waits_for_a_server_drained_lane :: proc(t: ^testing.T) {
 		slot.client = c
 	}
 
-	// What client_goaway_frame does when the server's GOAWAY arrives.
 	client_begin_shutdown(a)
 	testing.expect(t, a.shutdown.local_draining)
 	index, reuse := pool_pick(pool, "c.example", 443)
@@ -1212,13 +1274,8 @@ h3_retry_malformed_packets_are_discarded_before_state_changes :: proc(t: ^testin
 	}
 }
 
-// A correctly tagged Retry is still discarded, with no state change, after
-// the client processed a server Initial, and when its token is empty (RFC
-// 9000 section 17.2.5.2: at most one Retry, none after progress, and never a
-// zero-length Retry Token).
 @(test)
 h3_retry_after_progress_or_without_a_token_is_discarded :: proc(t: ^testing.T) {
-	// A Retry to the client's source connection ID, tagged for odcid.
 	retry :: proc(dst: []u8, scid, odcid, token: string) -> []u8 {
 		at := 0
 		header := [5]u8{0xf0, 0, 0, 0, 1}
@@ -1252,7 +1309,6 @@ h3_retry_after_progress_or_without_a_token_is_discarded :: proc(t: ^testing.T) {
 		testing.expect_value(t, c.err, Client_Error.None)
 		testing.expect_value(t, c.dcid_len, 0)
 	}
-	// The same Retry with a token and before any progress is taken.
 	c := new(Client)
 	defer free(c)
 	defer quic.handshake_fail(&c.hs)
@@ -1263,8 +1319,6 @@ h3_retry_after_progress_or_without_a_token_is_discarded :: proc(t: ^testing.T) {
 	testing.expect(t, c.retry.accepted && string(c.dcid[:c.dcid_len]) == "retry-source")
 }
 
-// A frame over the client's own size cap on a tunnel stream is that tunnel's
-// failure. The connection and the other tunnels it carries live on.
 @(test)
 h3_client_tunnel_frame_over_the_local_cap_fails_only_the_tunnel :: proc(t: ^testing.T) {
 	for ready in ([]bool{true, false}) {
@@ -1285,7 +1339,6 @@ h3_client_tunnel_frame_over_the_local_cap_fails_only_the_tunnel :: proc(t: ^test
 			s.message.final_headers = true
 		}
 
-		// DATA, or an unknown type before the response, declaring 10000 octets.
 		wire := [5]u8{0x00 if ready else 0x21, 0x80, 0x00, 0x27, 0x10}
 		s.n = copy(s.buf[:], wire[:])
 		_, ok := extended_client_receive(c, s)
@@ -1294,11 +1347,6 @@ h3_client_tunnel_frame_over_the_local_cap_fails_only_the_tunnel :: proc(t: ^test
 	}
 }
 
-// A CONNECT response head that passes the 8192-octet cap but, with its
-// 3-octet frame header, cannot fit the 8192-octet stream buffer (8190 to 8192
-// octets) is decided on its header: the tunnel fails, as a larger head does,
-// instead of the buffer filling and the connection ending with Body_Limit.
-// One that fits (8189 octets) waits for its payload.
 @(test)
 h3_client_tunnel_head_that_cannot_fit_the_buffer_fails_only_the_tunnel :: proc(t: ^testing.T) {
 	for length in ([]int{8189, 8190, 8191, 8192}) {
@@ -1311,7 +1359,6 @@ h3_client_tunnel_head_that_cannot_fit_the_buffer_fails_only_the_tunnel :: proc(t
 		s := &c.streams[0]
 		s.used = true
 		s.message.class = .Request
-		// HEADERS, a two-octet length varint, and the first payload octets.
 		wire := [8]u8{u8(FRAME_HEADERS), 0x40 | u8(length >> 8), u8(length), 0, 0, 0, 0, 0}
 		s.n = copy(s.buf[:], wire[:])
 		handled, ok := extended_client_receive(c, s)
@@ -1322,13 +1369,8 @@ h3_client_tunnel_head_that_cannot_fit_the_buffer_fails_only_the_tunnel :: proc(t
 	}
 }
 
-// A PUSH_PROMISE on a CONNECT stream is refused on its type: this client
-// never sends MAX_PUSH_ID, so the connection closes with H3_ID_ERROR whatever
-// the frame's length (RFC 9114 section 7.2.5), a payload that would never fit
-// the stream buffer included.
 @(test)
 h3_client_tunnel_push_promise_closes_the_connection_before_its_payload :: proc(t: ^testing.T) {
-	// Length 2 with the whole payload, and length 16384 with its first octet.
 	for wire, i in ([][]u8{{u8(FRAME_PUSH_PROMISE), 0x02, 0x00, 0x00}, {u8(FRAME_PUSH_PROMISE), 0x80, 0x00, 0x40, 0x00, 0x00}}) {
 		c := new(Client)
 		defer free(c)
@@ -1346,9 +1388,6 @@ h3_client_tunnel_push_promise_closes_the_connection_before_its_payload :: proc(t
 	}
 }
 
-// A DATA frame header that ends exactly where the octets read so far end is
-// a wait for input, not a tunnel queue without room: reported as blocked, the
-// stream would never be read again.
 @(test)
 h3_tunnel_frame_header_at_the_end_of_input_is_not_backpressure :: proc(t: ^testing.T) {
 	tunnel := new(Connect_Stream)
@@ -1361,12 +1400,11 @@ h3_tunnel_frame_header_at_the_end_of_input_is_not_backpressure :: proc(t: ^testi
 	testing.expect_value(t, tunnel.frame_remaining, u64(5))
 }
 
-// Room for a frame header alone holds nothing of the content: the write waits
-// instead of queueing an empty frame and reporting no progress as success.
 @(test)
 h3_tunnel_write_without_room_for_content_waits :: proc(t: ^testing.T) {
 	s := new(Live)
 	defer free(s)
+	defer live_slots_free(s)
 	c := Connect_Stream {
 		transport = &s.transport,
 	}
@@ -1375,8 +1413,6 @@ h3_tunnel_write_without_room_for_content_waits :: proc(t: ^testing.T) {
 	testing.expectf(t, !(n == 0 && st == .None), "n %v status %v output grew by %v", n, st, c.output_n - (CONNECT_BUFFER - 4))
 }
 
-// A 2xx answer to CONNECT opens the tunnel even when it carries a
-// Content-Length: the client MUST ignore it (RFC 9110 section 9.3.6).
 @(test)
 h3_client_tunnel_ignores_content_length_in_a_2xx_connect_response :: proc(t: ^testing.T) {
 	for field in ([]Field{{"content-length", "0", false}, {"content-length", "12", false}}) {
@@ -1449,9 +1485,6 @@ h3_client_tunnel_rejects_status_101_before_a_later_success :: proc(t: ^testing.T
 	testing.expect(t, s.discard && s.parsed == s.n, "the later status 200 was not discarded")
 }
 
-// An exchange in flight holds its lane whether or not it was begun with a
-// holder: a second exchange for the origin never shares it (it would take
-// over the first's request and response), while a tunnel may.
 @(test)
 h3_pool_pick_never_shares_a_lane_with_an_exchange_in_flight :: proc(t: ^testing.T) {
 	pool := new(Pool)
@@ -1475,8 +1508,6 @@ h3_pool_pick_never_shares_a_lane_with_an_exchange_in_flight :: proc(t: ^testing.
 	testing.expect(t, index == 0 && reuse, "the lane is reused once its exchange ended")
 }
 
-// A lane that fails takes its tunnels with it, each with the lane's error,
-// so that the dead lane holds none and can be retired.
 @(test)
 h3_client_fail_detaches_tunnels_with_the_lane_error :: proc(t: ^testing.T) {
 	c := new(Client)
@@ -1509,9 +1540,6 @@ h3_client_fail_detaches_tunnels_with_the_lane_error :: proc(t: ^testing.T) {
 	testing.expect_value(t, status, Connect_IO_Status.Cancelled)
 }
 
-// A clean close of the peer's in the flight that carried a tunnel's last
-// data and FIN leaves the tunnel that data, then its end, as a response is
-// left its body; an error close ends the tunnel at once.
 @(test)
 h3_client_peer_close_leaves_a_tunnel_its_received_data :: proc(t: ^testing.T) {
 	for clean in ([]bool{true, false}) {
@@ -1554,8 +1582,6 @@ h3_client_peer_close_leaves_a_tunnel_its_received_data :: proc(t: ^testing.T) {
 	}
 }
 
-// A lane that already failed sends nothing more when a protocol error is
-// found: client_fail_code tells the server only on a live, adopted lane.
 @(test)
 h3_client_fail_code_sends_nothing_on_a_dead_or_unadopted_lane :: proc(t: ^testing.T) {
 	for dead in ([]bool{true, false}) {
@@ -1572,10 +1598,6 @@ h3_client_fail_code_sends_nothing_on_a_dead_or_unadopted_lane :: proc(t: ^testin
 	testing.expect_value(t, error_code_or(HTTP3_Error.Invalid_Input, .None, .H3_Frame_Error), Error_Code.H3_Frame_Error)
 }
 
-// A server that grants no bidirectional stream (initial_max_streams_bidi 0,
-// or credit not yet raised) leaves the client nothing to open (RFC 9000
-// section 4.6): the request is refused at once with .Capacity, without
-// waiting for its deadline, its stream ID is not taken and nothing is queued.
 @(test)
 h3_client_without_stream_credit_refuses_the_request_at_once :: proc(t: ^testing.T) {
 	c := new(Client)
@@ -1604,8 +1626,6 @@ h3_client_without_stream_credit_refuses_the_request_at_once :: proc(t: ^testing.
 	}
 }
 
-// pool_lanes_held: true only when every lane the pool may keep is in use and
-// held; a free slot, or one lane nobody holds, leaves room.
 @(test)
 pool_lanes_held_needs_every_lane_held :: proc(t: ^testing.T) {
 	pool := new(Pool)
@@ -1619,7 +1639,6 @@ pool_lanes_held_needs_every_lane_held :: proc(t: ^testing.T) {
 	testing.expect(t, !pool_lanes_held(pool), "a lane nobody holds")
 	pool.slots[1].holds = 2
 	testing.expect(t, pool_lanes_held(pool), "both lanes held")
-	// Slots past max_lanes do not count.
 	pool.config.max_lanes = 3
 	testing.expect(t, !pool_lanes_held(pool), "a third slot free")
 	pool.config.max_lanes = 0
@@ -1627,26 +1646,23 @@ pool_lanes_held_needs_every_lane_held :: proc(t: ^testing.T) {
 	testing.expect(t, !pool_lanes_held(pool), "the default of four lanes")
 }
 
-// A lane counts as stale for a new request once it has been quiet for the
-// negotiated idle timeout less one PTO (RFC 9000 section 10.1.2): with a PTO
-// of 325 ms (RTT 100 ms, deviation 50 ms, max_ack_delay 25 ms) a 400 ms
-// timeout leaves 75 ms. A PTO of the timeout or more makes every lane stale.
 @(test)
 client_idle_stale_leaves_a_pto_before_the_negotiated_timeout :: proc(t: ^testing.T) {
 	c := new(Client)
 	defer free(c)
 	c.adopted = true
 	testing.expect(t, quic.idle_configure(&c.transport.idle, 400, 30_000, 1000))
+	c.transport.idle = quic.idle_rescaled(c.transport.idle, quic.MICROS)
 	c.transport.model.initialized = true
-	c.transport.model.granularity = 1
-	c.transport.model.smoothed_rtt = 100
-	c.transport.model.rttvar = 50
-	c.transport.model.max_ack_delay = 25
-	testing.expect_value(t, quic.recovery_base_pto(&c.transport.model), i64(325))
+	c.transport.model.granularity = quic.K_GRANULARITY
+	c.transport.model.smoothed_rtt = 100 * quic.MICROS
+	c.transport.model.rttvar = 50 * quic.MICROS
+	c.transport.model.max_ack_delay = 25 * quic.MICROS
+	testing.expect_value(t, quic.recovery_base_pto(&c.transport.model), 325 * quic.MICROS)
 	testing.expect(t, !client_idle_stale(c, 1000 + 74), "quiet for 74 ms")
 	testing.expect(t, client_idle_stale(c, 1000 + 75), "quiet for 75 ms")
 
-	c.transport.model.smoothed_rtt = 400
+	c.transport.model.smoothed_rtt = 400 * quic.MICROS
 	testing.expect(t, client_idle_stale(c, 1000), "a PTO past the timeout")
 
 	c.transport.idle.local_ms = 0
@@ -1654,10 +1670,6 @@ client_idle_stale_leaves_a_pto_before_the_negotiated_timeout :: proc(t: ^testing
 	testing.expect(t, !client_idle_stale(c, 1_000_000), "no idle timeout")
 }
 
-// pool_exchange_retry_allowed sends a request again only from a reused lane
-// that was lost, before any response octet (an interim head included), when the request never reached
-// the wire, or reached it unacknowledged with an idempotent method and a body
-// that can be sent again, and only within its deadline and uncancelled.
 @(test)
 pool_exchange_retry_allowed_only_for_a_request_the_server_cannot_have_read :: proc(t: ^testing.T) {
 	c := new(Client)
@@ -1691,7 +1703,6 @@ pool_exchange_retry_allowed_only_for_a_request_the_server_cannot_have_read :: pr
 	testing.expect(t, !pool_exchange_retry_allowed(c, true, get, later, result), "a response arrived")
 	result.status = 0
 
-	// An interim head (100 or 103) shows the server read the request.
 	c.informational = 1
 	testing.expect(t, !pool_exchange_retry_allowed(c, true, get, later, result), "an interim response arrived")
 	c.informational = 0
@@ -1709,7 +1720,6 @@ pool_exchange_retry_allowed_only_for_a_request_the_server_cannot_have_read :: pr
 	testing.expect(t, !pool_exchange_retry_allowed(c, true, get, later, result), "a lane that failed otherwise")
 }
 
-// The methods RFC 9110 section 9.2.2 calls idempotent are, and no other.
 @(test)
 client_method_idempotent_follows_rfc_9110 :: proc(t: ^testing.T) {
 	for method in ([]string{"GET", "HEAD", "OPTIONS", "PUT", "DELETE", "TRACE"}) {
@@ -1721,8 +1731,6 @@ client_method_idempotent_follows_rfc_9110 :: proc(t: ^testing.T) {
 	}
 }
 
-// What the peer acknowledged of the request in flight is noted as packets
-// arrive, and stays noted once the transport has forgotten the stream.
 @(test)
 client_request_acknowledged_note_latches_the_acknowledgement :: proc(t: ^testing.T) {
 	c := new(Client)
@@ -1732,7 +1740,7 @@ client_request_acknowledged_note_latches_the_acknowledgement :: proc(t: ^testing
 	client_request_acknowledged_note(c)
 	testing.expect(t, !c.request_acknowledged, "no stream record")
 
-	c.transport.bufs[0] = {
+	quic.new_record(&c.transport, 4)^ = {
 		used = true,
 		id   = 4,
 		n    = 30,
@@ -1744,7 +1752,7 @@ client_request_acknowledged_note_latches_the_acknowledgement :: proc(t: ^testing
 	client_request_acknowledged_note(c)
 	testing.expect(t, c.request_acknowledged, "a prefix acknowledged")
 
-	c.transport.bufs[0] = {}
+	quic.release_record(&c.transport, &c.transport.bufs[0])
 	client_request_acknowledged_note(c)
 	testing.expect(t, c.request_acknowledged, "kept once the stream is forgotten")
 
@@ -1752,8 +1760,6 @@ client_request_acknowledged_note_latches_the_acknowledgement :: proc(t: ^testing
 	testing.expect(t, c.lost, "the lane is lost")
 }
 
-// A tunnel its lane's clean close detached with only the peer's FIN left is
-// not reported closed until connect_read has handed over the End.
 @(test)
 client_connect_step_lets_a_clean_close_s_end_be_read :: proc(t: ^testing.T) {
 	later := time.time_add(time.now(), time.Minute)
@@ -1770,4 +1776,100 @@ client_connect_step_lets_a_clean_close_s_end_be_read :: proc(t: ^testing.T) {
 	testing.expect_value(t, n, 0)
 	testing.expect_value(t, status, Connect_IO_Status.End)
 	testing.expect_value(t, client_connect_step(&tunnel, later), Client_Error.Cancelled)
+}
+
+@(test)
+client_certificates_key_survives_address_reuse :: proc(t: ^testing.T) {
+	buffer := make([]u8, 256 * mem.Kilobyte)
+	defer delete(buffer)
+	arena: mem.Arena
+	mem.arena_init(&arena, buffer)
+	alloc := mem.arena_allocator(&arena)
+
+	first, first_error := tls.certificate_from_pem(
+		#load("../../../tests/testdata/credentials/p256-valid.pem"),
+		#load("../../../tests/testdata/credentials/p256.pem"),
+		alloc,
+	)
+	if !testing.expectf(t, first_error == nil, "first certificate: %v", first_error) {
+		return
+	}
+	first_list := [1]^tls.Certificate{first}
+	first_key, first_key_error := client_certificates_key({certificates = first_list[:]})
+	testing.expect_value(t, first_key_error, Client_Error.None)
+	testing.expect_value(t, tls.certificate_destroy(first), tls.Error(nil))
+	mem.arena_free_all(&arena)
+
+	second, second_error := tls.certificate_from_pem(
+		#load("../../../tests/testdata/credentials/p256-other-valid.pem"),
+		#load("../../../tests/testdata/credentials/p256-other.pem"),
+		alloc,
+	)
+	if !testing.expectf(t, second_error == nil, "second certificate: %v", second_error) {
+		return
+	}
+	defer _ = tls.certificate_destroy(second)
+	if !testing.expect(t, second == first, "the second certificate takes the first one's address") {
+		return
+	}
+	second_list := [1]^tls.Certificate{second}
+	second_key, second_key_error := client_certificates_key({certificates = second_list[:]})
+	testing.expect_value(t, second_key_error, Client_Error.None)
+	testing.expect(t, first_key != second_key, "another leaf at the same address has another key")
+}
+
+@(test)
+h3_pool_reuse_only_touches_no_lane :: proc(t: ^testing.T) {
+	pool: Pool
+	origins := [?]string{"a.invalid", "b.invalid", "c.invalid", "d.invalid"}
+	clients: [4]^Client
+
+	for origin, i in origins {
+		index, reuse := pool_pick(&pool, origin, 443)
+		testing.expect(t, !reuse)
+		slot := &pool.slots[index]
+		slot.used = true
+		slot.port = 443
+		slot.origin_len = copy(slot.origin[:], origin)
+		clients[i] = new(Client)
+		clients[i].authed = true
+		slot.client = clients[i]
+	}
+
+	for _ in 0 ..< 3 {
+		index, _ := pool_pick(&pool, "e.invalid", 443, reuse_only = true)
+		testing.expect_value(t, index, -1)
+	}
+
+	for c in clients {
+		testing.expect(t, !c.shutdown.local_draining, "no lane is drained")
+	}
+
+	pool_close(&pool)
+
+	origin := "e.invalid"
+	stale := new(Client)
+	stale.authed = true
+	stale.idle = {
+		initialized   = true,
+		local_ms      = 1000,
+		last_activity = transport_now() - 2000,
+	}
+	dead := new(Client)
+	dead.dead = true
+
+	for c, i in ([]^Client{stale, dead}) {
+		slot := &pool.slots[i]
+		slot.used = true
+		slot.port = 443
+		slot.origin_len = copy(slot.origin[:], origin)
+		slot.client = c
+	}
+
+	testing.expect(t, client_idle_stale(stale, transport_now()), "the lane is stale")
+	index, reuse := pool_pick(&pool, origin, 443, reuse_only = true)
+	testing.expect(t, index == -1 && !reuse, "nothing is picked")
+	testing.expect(t, !stale.dead, "the stale lane is not closed")
+	testing.expect(t, !stale.shutdown.local_draining, "the stale lane is not drained")
+	pool_close(&pool)
 }

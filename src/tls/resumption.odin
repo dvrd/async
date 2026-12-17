@@ -7,16 +7,12 @@ import "core:mem"
 import "core:sync"
 import "core:time"
 
-// One TLS 1.3 resumption ticket (RFC 8446 §4.6.1 and §7.1). psk_dhe_ke only.
-// 0-RTT stays off unless the caller passes Early_Data_Policy. early_data_max is
-// the peer's advertisement, not permission to send early data by itself.
 SESSION_TICKET_MAX :: 4096
 SESSION_NONCE_MAX :: 255
 SESSION_CACHE_CAP :: 8
 RESUMPTION_BINDER_LEN :: 32
 RESUMPTION_BINDERS_TAIL :: 2 + 1 + RESUMPTION_BINDER_LEN
 
-// psk_key_exchange_modes plus one pre_shared_key identity and one SHA-256 binder.
 MAX_RESUMPTION_EXTENSION :: 6 + 4 + 2 + 2 + SESSION_TICKET_MAX + 4 + RESUMPTION_BINDERS_TAIL
 
 EXTENSION_PRE_SHARED_KEY :: u16(41)
@@ -48,27 +44,10 @@ Session :: struct {
 	received:            time.Time,
 	saw_early_data:      bool,
 	early_data_max:      u32,
-	// The connection that received the ticket verified the server's chain
-	// (Config.insecure_skip_verify was off). A verifying connection resumes
-	// only such a session, as Go's client does.
 	verified:            bool,
-	// When the server certificate that connection verified (the leaf) expires.
-	// A verified session, and every QUIC session (QUIC always verifies), is
-	// not offered after this time, nor without it, as Go's client stops
-	// resuming once the leaf has expired. An unverified session carries none:
-	// only a client that skips verification resumes it, and such a client
-	// checks no expiry.
 	peer_not_after:      time.Time,
 }
 
-// Caller-owned. Slots are copies, so clearing the source session does not
-// drop a stored ticket. One live ticket per server name. Expired slots are
-// erased on lookup of that name and when a put needs a free slot.
-//
-// Safe for concurrent use, as Go's ClientSessionCache: connections that share
-// a cache take a copy of the session they offer (session_cache_get), so a put,
-// an eviction or an expiry sweep by another connection never changes it. Do
-// not copy a cache that is in use.
 Session_Cache :: struct {
 	slots: [SESSION_CACHE_CAP]Session,
 	live:  [SESSION_CACHE_CAP]bool,
@@ -77,8 +56,6 @@ Session_Cache :: struct {
 	lock:  sync.Mutex,
 }
 
-// allow must be non-nil and must return true only for replay-safe methods.
-// It must not apply application effects.
 Early_Data_Policy :: struct {
 	allow: proc(method: string) -> bool,
 }
@@ -96,8 +73,6 @@ session_clear :: proc(session: ^Session) {
 	}
 }
 
-// Refuses 0-RTT unless policy is set and the session advertised early data.
-// The early secret is not retained. A nil policy produces no key bytes.
 session_early_keys :: proc(
 	session: ^Session,
 	policy: ^Early_Data_Policy = nil,
@@ -123,7 +98,6 @@ session_early_keys :: proc(
 	return engine_quic_early_packet_keys(secret, policy, client_hello)
 }
 
-// HKDF-Extract(0, PSK). Not an early traffic secret and not packet keys.
 session_early_secret :: proc(session: ^Session) -> (secret: [32]u8, ok: bool) {
 	if session == nil || !session.usable {
 		return
@@ -156,9 +130,6 @@ session_cache_clear :: proc(cache: ^Session_Cache) {
 	cache.clock = 0
 }
 
-// Copies session into the cache. Same server name replaces that slot. A full
-// cache drops the oldest live slot. An already-expired session is refused and
-// the cache is left unchanged.
 session_cache_put :: proc(cache: ^Session_Cache, session: ^Session) -> bool {
 	if cache == nil || session == nil || !session.usable {
 		return false
@@ -199,7 +170,11 @@ session_cache_put :: proc(cache: ^Session_Cache, session: ^Session) -> bool {
 			break
 		}
 
-		if !session_offerable(&cache.slots[i], string(cache.slots[i].name[:cache.slots[i].name_len]), time.now()) {
+		if !session_offerable(
+			&cache.slots[i],
+			string(cache.slots[i].name[:cache.slots[i].name_len]),
+			time.now(),
+		) {
 			session_clear(&cache.slots[i])
 			cache.live[i] = false
 			cache.order[i] = 0
@@ -224,8 +199,6 @@ session_cache_put :: proc(cache: ^Session_Cache, session: ^Session) -> bool {
 		return false
 	}
 
-	// session may be the slot itself, from session_cache_lookup: clearing
-	// it first would store the cleared copy and drop the ticket.
 	if session != &cache.slots[slot] {
 		if cache.live[slot] {
 			session_clear(&cache.slots[slot])
@@ -243,11 +216,11 @@ session_cache_put :: proc(cache: ^Session_Cache, session: ^Session) -> bool {
 	return true
 }
 
-// Returns the slot for server_name only. An expired ticket for that name is
-// erased. Another name's ticket is left in place. The slot stays the cache's:
-// a later put for the name, an eviction or an expiry sweep overwrites it, so
-// a cache shared between connections is read with session_cache_get.
-session_cache_lookup :: proc(cache: ^Session_Cache, server_name: string, now: time.Time) -> ^Session {
+session_cache_lookup :: proc(
+	cache: ^Session_Cache,
+	server_name: string,
+	now: time.Time,
+) -> ^Session {
 	if cache == nil {
 		return nil
 	}
@@ -256,10 +229,12 @@ session_cache_lookup :: proc(cache: ^Session_Cache, server_name: string, now: ti
 	return session_cache_slot(cache, server_name, now)
 }
 
-// Copies the session for server_name into out, under the cache's lock, and
-// reports whether there was one; out is cleared otherwise. The copy is the
-// caller's: nothing the cache does later changes it.
-session_cache_get :: proc(cache: ^Session_Cache, server_name: string, now: time.Time, out: ^Session) -> bool {
+session_cache_get :: proc(
+	cache: ^Session_Cache,
+	server_name: string,
+	now: time.Time,
+	out: ^Session,
+) -> bool {
 	if out == nil {
 		return false
 	}
@@ -280,7 +255,6 @@ session_cache_get :: proc(cache: ^Session_Cache, server_name: string, now: time.
 	return true
 }
 
-// session_cache_lookup with the cache's lock held.
 session_cache_slot :: proc(cache: ^Session_Cache, server_name: string, now: time.Time) -> ^Session {
 	if len(server_name) == 0 || len(server_name) > MAX_SERVER_NAME_SIZE {
 		return nil
@@ -292,7 +266,9 @@ session_cache_slot :: proc(cache: ^Session_Cache, server_name: string, now: time
 		}
 
 		slot := &cache.slots[i]
-		same := slot.name_len == len(server_name) && string(slot.name[:slot.name_len]) == server_name
+		same :=
+			slot.name_len == len(server_name) &&
+			string(slot.name[:slot.name_len]) == server_name
 
 		if !same {
 			continue
@@ -325,9 +301,8 @@ session_offerable :: proc(session: ^Session, server_name: string, now: time.Time
 		return false
 	}
 
-	if session.name_len != len(server_name) || string(session.name[:session.name_len]) != server_name {
-		return false
-	}
+	if session.name_len != len(server_name) { return false }
+	if string(session.name[:session.name_len]) != server_name { return false }
 
 	age := time.diff(session.received, now)
 
@@ -339,9 +314,6 @@ session_offerable :: proc(session: ^Session, server_name: string, now: time.Time
 		return false
 	}
 
-	// The certificate the session vouches for has expired: a new handshake
-	// must present and verify a current one.
-	// QUIC always verifies the chain, so a QUIC session always carries one.
 	if (session.verified || session.is_quic) &&
 	   time.to_unix_nanoseconds(now) > time.to_unix_nanoseconds(session.peer_not_after) {
 		return false
@@ -350,13 +322,6 @@ session_offerable :: proc(session: ^Session, server_name: string, now: time.Time
 	return true
 }
 
-// message is a full NewSessionTicket handshake message, including its header.
-// An oversized ticket or a bad name leaves session unchanged. Early data in the
-// ticket is recorded and then refused by session_early_keys. The session is
-// not verified: a connection that remembers its tickets marks the ones it got
-// after verifying the chain, and a caller that remembers one itself sets
-// verified only when its connection did, together with peer_not_after, the
-// verified leaf's expiry (a verified session without it is never offered).
 session_remember :: proc(
 	session: ^Session,
 	resumption_master: [32]u8,
@@ -432,7 +397,11 @@ session_remember :: proc(
 			}
 
 			saw_early = true
-			early_max = u32(body[at]) << 24 | u32(body[at + 1]) << 16 | u32(body[at + 2]) << 8 | u32(body[at + 3])
+			early_max =
+				u32(body[at]) << 24 |
+				u32(body[at + 1]) << 16 |
+				u32(body[at + 2]) << 8 |
+				u32(body[at + 3])
 		}
 
 		at += size
@@ -489,9 +458,6 @@ session_obfuscated_age :: proc(session: ^Session, now: time.Time) -> u32 {
 	return u32((u64(ms) + u64(session.age_add)) & 0xffffffff)
 }
 
-// Append psk_dhe_ke and pre_shared_key. early appends an empty early_data
-// extension before pre_shared_key, which stays last. Lengths count the binder,
-// which is then written over the truncated ClientHello.
 resumption_client_hello_offer :: proc(
 	dst: []u8,
 	hello_len: int,
@@ -584,9 +550,6 @@ resumption_client_hello_offer :: proc(
 	return at, true
 }
 
-// CH2 keeps pre_shared_key last. The binder covers message_hash(ClientHello1) ||
-// HRR || Truncate(CH2).
-// HelloRetryRequest rejects 0-RTT, so early_data is removed before the cookie insert.
 resumption_retry_prepare :: proc(
 	conn: ^Conn,
 	original, first, retry, cookie: []u8,
@@ -635,9 +598,9 @@ resumption_retry_prepare :: proc(
 	new_size := len(base) + insert
 	tail_n := len(base) - psk_at
 	tail: [8 + 2 + SESSION_TICKET_MAX + 4 + RESUMPTION_BINDERS_TAIL]u8
-	if tail_n > len(tail) || tail_n < RESUMPTION_BINDERS_TAIL || new_size > len(conn.retry_client_hello) {
-		return .Invalid_Retry_Client_Hello
-	}
+	if tail_n > len(tail) { return .Invalid_Retry_Client_Hello }
+	if tail_n < RESUMPTION_BINDERS_TAIL { return .Invalid_Retry_Client_Hello }
+	if new_size > len(conn.retry_client_hello) { return .Invalid_Retry_Client_Hello }
 
 	copy(conn.retry_client_hello[:len(base)], base)
 	copy(tail[:tail_n], conn.retry_client_hello[psk_at:][:tail_n])
@@ -672,8 +635,6 @@ resumption_retry_prepare :: proc(
 	ch2[age_at + 1] = u8(age >> 16)
 	ch2[age_at + 2] = u8(age >> 8)
 	ch2[age_at + 3] = u8(age)
-	// The binder transcript is the handshake transcript: ClientHello1 is
-	// replaced by message_hash (RFC 8446 sections 4.2.11.2 and 4.4.1).
 	client_hello_retry_transcript_prepare(conn, original, retry)
 	prefix := conn.retry_transcript[:conn.retry_transcript_size]
 
@@ -687,8 +648,6 @@ resumption_retry_prepare :: proc(
 	return nil
 }
 
-// Writes the PSK binder over the truncated ClientHello (RFC 8446 section
-// 4.2.11.2): a Finished MAC keyed from the PSK's early secret. SHA-256 PSKs.
 resumption_write_binder :: proc(hello: []u8, psk: [32]u8, prefix: [][]u8) -> bool {
 	if len(hello) < RESUMPTION_BINDERS_TAIL + 4 {
 		return false
@@ -723,10 +682,7 @@ resumption_binder_key :: proc(psk: [32]u8) -> (key: [32]u8) {
 	return
 }
 
-// Derives the resumption master secret once the schedule holds the master
-// secret and the digest through client Finished is known.
 resumption_capture :: proc(conn: ^Conn) {
-	// Tickets are scoped to negotiated ALPN and the exact configured client identity.
 	if conn == nil || !conn.config.remember_tickets || !conn.have_client_finished_hash {
 		return
 	}
@@ -844,14 +800,13 @@ resumption_strip_extension :: proc(dst, src: []u8, kind: u16) -> (int, bool) {
 }
 
 session_resume_candidate :: proc(conn: ^Conn, now: time.Time) -> ^Session {
-	// Scope selection before any PSK is put onto the wire.
-
 	if conn == nil {
 		return nil
 	}
 
 	conn.session_roots_identity = resumption_roots_identity(conn)
-	conn.session_identity, conn.session_identity_present, conn.session_identity_valid = resumption_client_identity(
+	conn.session_identity, conn.session_identity_present,
+		conn.session_identity_valid = resumption_client_identity(
 		conn,
 	)
 	if session_offerable(conn.config.session, conn.config.server_name, now) &&
@@ -863,9 +818,12 @@ session_resume_candidate :: proc(conn: ^Conn, now: time.Time) -> ^Session {
 		return nil
 	}
 
-	// A copy: another connection may replace or evict the cache's slot while
-	// this handshake still needs the PSK.
-	if !session_cache_get(conn.config.client_session_cache, conn.config.server_name, now, &conn.offered) {
+	if !session_cache_get(
+		conn.config.client_session_cache,
+		conn.config.server_name,
+		now,
+		&conn.offered,
+	) {
 		return nil
 	}
 
@@ -882,7 +840,6 @@ resumption_remember_ticket :: proc(conn: ^Conn, message: []u8) {
 		return
 	}
 
-	// A session holds a SHA-256 PSK. A SHA-384 connection remembers no ticket.
 	resumption_secret: [32]u8
 	defer crypto.zero_explicit(&resumption_secret, size_of(resumption_secret))
 	if conn.application.resumption_secret_size != len(resumption_secret) {
@@ -894,10 +851,13 @@ resumption_remember_ticket :: proc(conn: ^Conn, message: []u8) {
 	now := time.now()
 
 	if conn.config.session != nil {
-		// A refused ticket (lifetime 0, RFC 8446 section 4.6.1; a bad name;
-		// a malformed body) leaves the caller's session as it was: its trust
-		// and ALPN labels belong to the connection that stored it.
-		if session_remember(conn.config.session, resumption_secret, message, conn.config.server_name, now) {
+		if session_remember(
+			conn.config.session,
+			resumption_secret,
+			message,
+			conn.config.server_name,
+			now,
+		) {
 			resumption_scope_bind(conn, conn.config.session)
 			if conn.config.session.usable && conn.config.client_session_cache != nil {
 				_ = session_cache_put(conn.config.client_session_cache, conn.config.session)
@@ -928,9 +888,6 @@ early_data_usable :: proc(conn: ^Conn, method: string) -> bool {
 		conn.config.early_data.allow != nil
 }
 
-// One application effect for this handshake. Acceptance of a replay-safe method
-// applies it. Rejection or a method the policy refuses does not. A later call
-// does not apply it again.
 connection_early_data_apply :: proc(
 	conn: ^Conn,
 	method: string,
@@ -962,9 +919,6 @@ connection_early_data_apply :: proc(
 	return .Refused
 }
 
-// Fallback after rejected early data, or after a method the policy refused.
-// Does nothing when the effect was already applied, including an accepted
-// replay-safe 0-RTT attempt.
 connection_early_data_fallback :: proc(
 	conn: ^Conn,
 	method: string,
@@ -1002,15 +956,13 @@ resumption_client_identity :: proc(conn: ^Conn) -> (fingerprint: [32]u8, present
 	)
 }
 
-// Whether a client presents exactly one certificate, so a session is scoped by
-// the leaf it sent.
-client_certificates_single :: proc(certificates: []^Certificate, get_client_certificate: Get_Client_Certificate) -> bool {
+client_certificates_single :: proc(
+	certificates: []^Certificate,
+	get_client_certificate: Get_Client_Certificate,
+) -> bool {
 	return len(certificates) == 1 && get_client_certificate == nil
 }
 
-// The identity a client's sessions are scoped by: none without certificates;
-// the current leaf's SHA-256 for one certificate; otherwise the SHA-256 of
-// every certificate's leaf digest and of the callback that chooses among them.
 client_certificates_identity :: proc(
 	certificates: []^Certificate,
 	get_client_certificate: Get_Client_Certificate,
@@ -1054,8 +1006,6 @@ resumption_scope_matches :: proc(conn: ^Conn, session: ^Session) -> bool {
 		return false
 	}
 
-	// A session whose chain was never verified would let this connection
-	// skip a verification it asked for.
 	if !conn.config.insecure_skip_verify && !session.verified {
 		return false
 	}
@@ -1066,9 +1016,9 @@ resumption_scope_matches :: proc(conn: ^Conn, session: ^Session) -> bool {
 		return false
 	}
 
-	if !valid || session.has_client_identity != present || present && session.client_identity != identity {
-		return false
-	}
+	if !valid { return false }
+	if session.has_client_identity != present { return false }
+	if present && session.client_identity != identity { return false }
 
 	if session.alpn_len == 0 {
 		return len(conn.config.next_protos) == 0
@@ -1088,7 +1038,8 @@ resumption_scope_bind :: proc(conn: ^Conn, session: ^Session) {
 		return
 	}
 
-	identity, present, valid := conn.session_identity, conn.session_identity_present, conn.session_identity_valid
+	identity, present, valid := conn.session_identity, conn.session_identity_present,
+		conn.session_identity_valid
 
 	if !valid && len(conn.config.certificates) == 0 && conn.config.get_client_certificate == nil {
 		valid = true
@@ -1102,10 +1053,7 @@ resumption_scope_bind :: proc(conn: ^Conn, session: ^Session) {
 	}
 
 	session.roots_identity = conn.session_roots_identity
-	// A resumed connection that verifies resumed a verified session.
 	session.verified = !conn.config.insecure_skip_verify
-	// The leaf this connection verified, or the one the session it resumed
-	// had verified; none when verification was skipped.
 	session.peer_not_after = {}
 	if session.verified {
 		session.peer_not_after = conn.peer_not_after
@@ -1150,8 +1098,6 @@ Anti_Replay_Entry :: struct {
 	expires:  i64,
 }
 
-// Stable, bounded owner shared by every worker accepting tickets from a keyring.
-// Reservations are never undone on handshake failure: early effects may exist.
 Anti_Replay :: struct {
 	_mutex:                sync.Mutex,
 	_initialized, _closed: bool,
@@ -1195,7 +1141,10 @@ anti_replay_close :: proc(owner: ^Anti_Replay) {
 	sync.mutex_lock(&owner._mutex)
 	defer sync.mutex_unlock(&owner._mutex)
 	if raw_data(owner._entries) != nil {
-		crypto.zero_explicit(raw_data(owner._entries), len(owner._entries) * size_of(Anti_Replay_Entry))
+		crypto.zero_explicit(
+			raw_data(owner._entries),
+			len(owner._entries) * size_of(Anti_Replay_Entry),
+		)
 		delete(owner._entries, owner._allocator)
 	}
 
@@ -1203,7 +1152,12 @@ anti_replay_close :: proc(owner: ^Anti_Replay) {
 	owner._closed = true
 }
 
-anti_replay_reserve :: proc(owner: ^Anti_Replay, identity: [32]u8, expires: i64, now: i64) -> Anti_Replay_Error {
+anti_replay_reserve :: proc(
+	owner: ^Anti_Replay,
+	identity: [32]u8,
+	expires: i64,
+	now: i64,
+) -> Anti_Replay_Error {
 	if owner == nil || now < 0 || expires <= now {
 		return .Expired
 	}
@@ -1247,8 +1201,6 @@ anti_replay_reserve :: proc(owner: ^Anti_Replay, identity: [32]u8, expires: i64,
 	return .None
 }
 
-// QUIC transport/application context is authenticated inside the ticket. The
-// binding checks compatibility; absent policy/context/anti-replay rejects0RTT.
 Server_Early_Data_Config :: struct {
 	replay:     ^Anti_Replay,
 	profile:    []u8,

@@ -4,12 +4,6 @@ import "shared:async/quic"
 import "core:mem"
 import "core:net"
 
-// Sans-I/O HTTP/3 framing and QPACK codec (frame.odin, qpack.odin). Callers own
-// every buffer; the codec opens no socket and waits on no peer. A blocked field
-// section returns immediately; independent peers block only inside QUIC.
-
-// What this codec refuses or reports by itself: a bad argument, a buffer too
-// small, a bound of its own, input that is not complete yet.
 HTTP3_Error :: enum u8 {
 	None,
 	Need_Input,
@@ -20,8 +14,6 @@ HTTP3_Error :: enum u8 {
 	Limit_Exceeded,
 	Integer_Overflow,
 	Invalid_Huffman,
-	// Required Insert Count is not in the dynamic table yet. The decoder does
-	// not wait. Retry only after encoder-stream input or cancel the stream.
 	Blocked,
 }
 
@@ -49,33 +41,17 @@ Error_Code :: enum u64 {
 	Qpack_Decoder_Stream_Error = 0x0202,
 }
 
-// Whom an error ends. It travels beside the Error, never inside it: as the
-// last result of the procedure that judged the peer's input.
-//   None: nothing is sent; the Error is the caller's own.
-//   Stream: the stream is reset; the connection goes on.
-//   Connection: the connection closes.
 Error_Scope :: enum u8 {
 	None,
 	Stream,
 	Connection,
 }
 
-// Every failure of the codec. The variant says where it came from:
-//   HTTP3_Error: the codec's own checks.
-//   Error_Code: the peer broke RFC 9114 or RFC 9204, with the code the rules
-//     give it. The Error_Scope beside the Error says whether it ends the
-//     stream or the connection.
-// A HTTP3_Error.Limit_Exceeded whose scope is Stream or Connection is a
-// bound of this endpoint that the peer's input passed: error_code gives the
-// H3_EXCESSIVE_LOAD that tells the peer so.
 Error :: union #shared_nil {
 	HTTP3_Error,
 	Error_Code,
 }
 
-// The application error code that tells the peer about error: its own code
-// when the peer broke the protocol, H3_EXCESSIVE_LOAD when the peer's input
-// passed a bound of this endpoint, None when the error is local.
 error_code :: proc(error: Error, scope: Error_Scope) -> Error_Code {
 	if code, violation := error.(Error_Code); violation {
 		return code
@@ -88,7 +64,6 @@ error_code :: proc(error: Error, scope: Error_Scope) -> Error_Code {
 	return .None
 }
 
-// Absolute local ceilings. Zero is never rewritten into a default.
 MAX_FRAME_PAYLOAD :: u64(1 << 24)
 MAX_FIELD_SECTION :: u64(1 << 20)
 MAX_STRING_BYTES :: u32(1 << 20)
@@ -97,13 +72,8 @@ MAX_FIELDS :: int(4096)
 MAX_TABLE_CAPACITY :: u32(1 << 20)
 MAX_BLOCKED_STREAMS :: int(1024)
 MAX_SETTINGS :: int(64)
-// The interim (1xx) heads one message's receiver skips before the final head
-// when nothing else is configured (Stream.max_informational,
-// Client_Request.max_informational): sixteen interim heads pass, a
-// seventeenth fails the message.
 MAX_INFORMATIONAL :: int(16)
 MAX_INTEGER_OCTETS :: u8(16)
-// Also the bound of QPACK prefixed integers (RFC 9204 section 4.1.1).
 MAX_VARINT :: u64((u64(1) << 62) - 1)
 
 Limits :: struct {
@@ -117,8 +87,6 @@ Limits :: struct {
 	max_integer_octets:      u8,
 }
 
-// Local admission defaults, not the peer's RFC defaults. Peer QPACK capacity
-// and blocked-stream count stay zero until SETTINGS says otherwise.
 DEFAULT_LIMITS :: Limits {
 	max_frame_payload       = 64 * 1024,
 	max_field_section_size  = 64 * 1024,
@@ -166,7 +134,6 @@ Section_Kind :: enum u8 {
 	Trailer,
 }
 
-// RFC 9114 section 7.2 frame type identifiers. Unknown values stay raw u64s.
 FRAME_DATA :: u64(0x00)
 FRAME_HEADERS :: u64(0x01)
 FRAME_CANCEL_PUSH :: u64(0x03)
@@ -175,13 +142,11 @@ FRAME_PUSH_PROMISE :: u64(0x05)
 FRAME_GOAWAY :: u64(0x07)
 FRAME_MAX_PUSH_ID :: u64(0x0d)
 
-// RFC 9114 section 6.2 unidirectional stream types.
 STREAM_CONTROL :: u64(0x00)
 STREAM_PUSH :: u64(0x01)
 STREAM_ENCODER :: u64(0x02)
 STREAM_DECODER :: u64(0x03)
 
-// RFC 9114 section 7.2.4 and RFC 9204 section 5.
 SETTING_QPACK_MAX_TABLE_CAPACITY :: u64(0x01)
 SETTING_MAX_FIELD_SECTION_SIZE :: u64(0x06)
 SETTING_QPACK_BLOCKED_STREAMS :: u64(0x07)
@@ -191,8 +156,6 @@ Setting :: struct {
 	id, value: u64,
 }
 
-// Known settings only. Nil max_field_section means the RFC unlimited default.
-// Zero QPACK capacity and zero blocked streams are the RFC defaults.
 Peer_Settings :: struct {
 	enable_connect_protocol: bool,
 	max_field_section:       Maybe(u64),
@@ -221,8 +184,8 @@ client_stream_budget :: proc(c: ^Client) -> bool {
 		return c != nil && !c.dead
 	}
 
-	// Leave room for bounded peer/control bookkeeping before native metadata fills.
-	return quic.remaining_stream_records(&c.transport) > 2 && quic.stream_admission(&c.transport, c.next_bidi) == .None
+	return quic.remaining_stream_records(&c.transport) > 2 &&
+		quic.stream_admission(&c.transport, c.next_bidi) == .None
 }
 
 pool_allocator :: proc(p: ^Pool) -> mem.Allocator {
@@ -247,8 +210,11 @@ pool_has_retiring_lane :: proc(p: ^Pool) -> bool {
 	return false
 }
 
-// Pool and allocator must outlive all admitted lanes and their pinned tunnels.
-pool_init :: proc(p: ^Pool, config: Pool_Config = {}, allocator := context.allocator) -> Client_Error {
+pool_init :: proc(
+	p: ^Pool,
+	config: Pool_Config = {},
+	allocator := context.allocator,
+) -> Client_Error {
 	if p == nil { return .Invalid_Request }
 	if p.have_allocator { return .Invalid_Request }
 	if config.max_lanes < 0 { return .Invalid_Request }
@@ -271,15 +237,16 @@ pool_init :: proc(p: ^Pool, config: Pool_Config = {}, allocator := context.alloc
 	return .None
 }
 
-// Unknown versions use only invariant fields. No TLS/peer state is allocated,
-// and a response is smaller than the admitted 1200-byte request datagram.
-version_negotiation_reply :: proc(socket: net.UDP_Socket, peer: net.Endpoint, datagram: []u8) -> bool {
-	return quic.version_negotiation_reply(socket, peer, datagram)
+version_negotiation_reply :: proc(
+	socket: net.UDP_Socket,
+	peer: net.Endpoint,
+	local: net.Address,
+	datagram: []u8,
+) -> bool {
+	return quic.version_negotiation_reply(socket, peer, local, datagram)
 }
 
 client_receive_version_negotiation :: proc(c: ^Client, view: quic.Packet_View) -> bool {
-	// A processed Retry or authenticated packet fixes the current attempt. VN
-	// never changes its keys, CIDs, version or request delivery state afterward.
 	if c.retry.accepted { return true }
 	if c.accepted { return true }
 	if c.authed { return true }
@@ -299,7 +266,5 @@ client_receive_version_negotiation :: proc(c: ^Client, view: quic.Packet_View) -
 		}
 	}
 
-	// This transport implements v1. A matching, admissible VN cannot select a
-	// second supported version, so terminate with an explicit negotiation reason.
 	return client_fail(c, .Protocol, "version negotiation")
 }

@@ -54,13 +54,13 @@ tasks:
       - '{{.COMPILER}} doc src -collection:shared={{.BUILD}}/collection > {{.BUILD}}/api/async.txt'
 
   style:
-    desc: Rewrite src/ into the style of TIGER_STYLE.md (what style:check enforces)
+    desc: Rewrite src/ into the style of TIGER_STYLE.md, remove every comment, and drop private attributes from tests/ and tools/ (what style:check enforces)
     deps: [tools:build]
     cmds:
       - '{{.TOOLS}} style'
 
   style:check:
-    desc: Check that src/ follows the style; task style fixes what it reports
+    desc: Check that src/ follows the style, that src/, tests/ and tools/ hold no comments, that src/, tests/ and tools/ declare nothing private, and that tests/ start self-cleaning threads only in a helper of STYLE_DETACH_HELPERS; task style fixes what it can
     deps: [tools:build]
     cmds:
       - '{{.TOOLS}} style-check'
@@ -95,19 +95,19 @@ tasks:
     desc: Run the load107 metrics qualification tests
     deps: [build:directory]
     cmds:
-      - '{{.COMPILER}} test tests/load/load107/metrics/tests -out:{{.BUILD}}/metrics-tests'
+      - '{{.COMPILER}} test tests/load/load107/metrics/tests -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:{{.BUILD}}/metrics-tests'
 
   test:release:
     desc: Run the release tool tests
     deps: [build:directory]
     cmds:
-      - '{{.COMPILER}} test tools/release/tests -vet -warnings-as-errors -out:{{.BUILD}}/release-tests'
+      - '{{.COMPILER}} test tools/release/tests -vet -warnings-as-errors -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:{{.BUILD}}/release-tests'
 
   test:harness:
     desc: Run the tests of the harness itself (tools/harness/tests)
     deps: [build:directory]
     cmds:
-      - '{{.COMPILER}} test tools/harness/tests -vet -warnings-as-errors -out:{{.BUILD}}/harness-tests'
+      - '{{.COMPILER}} test tools/harness/tests -vet -warnings-as-errors -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:{{.BUILD}}/harness-tests'
 
   test:vendor-project:
     desc: Build and exercise a project that vendors the runtime as a plain copy
@@ -260,6 +260,12 @@ tasks:
     deps: [tools:build]
     cmds:
       - '{{.TOOLS}} deadline-growth-load --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  load:h3-server-cost:
+    desc: Run the HTTP/3 server cost benchmark (--baseline PATH --report PATH)
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} h3-server-cost --odin {{.COMPILER}} {{.CLI_ARGS}}'
 
   profile:deadline:
     desc: Profile the deadline fixture

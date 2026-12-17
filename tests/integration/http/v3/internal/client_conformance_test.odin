@@ -1,20 +1,5 @@
 package http3
 
-// The HTTP/3 client against a server whose datagrams are rewritten on the
-// way: Saba's former http3_conformance client cases (an aioquic server behind
-// a relay). The server is this package's listener; the relay runs on the
-// listener's thread between its steps.
-//
-// vn_ignore: Version Negotiation packets the client must ignore (a foreign
-// destination connection ID; a list that names the version it offered)
-// arrive before the server's answer, and the handshake completes.
-// vn_abort: a valid Version Negotiation without a version the client
-// supports ends the attempt with .Protocol "version negotiation" before any
-// request is sent; the server never hears of it.
-// coalesce: the server's Initial and Handshake packets arrive again in one
-// datagram, and again in front of its first 1-RTT packet; the client discards
-// the duplicates (and packets of levels it dropped) and completes.
-
 import "core:net"
 import "core:sync"
 import "core:testing"
@@ -37,13 +22,11 @@ Conformance_Relay :: struct {
 	have_client:    bool,
 	stop:           bool,
 	mode:           Conformance_Case,
-	// The client's first Initial, forwarded after the VN packets.
 	first:          [4096]u8,
 	first_n:        int,
 	first_at:       time.Tick,
 	vn_sent:        int,
 	forwarded:      int,
-	// The server's last Initial and Handshake packets, for coalescing.
 	initial:        [1500]u8,
 	initial_n:      int,
 	handshake:      [1500]u8,
@@ -51,6 +34,7 @@ Conformance_Relay :: struct {
 	coalesced:      bool,
 	prefixed:       bool,
 	prefixed_size:  int,
+	steps:          int,
 }
 
 conformance_server :: proc(r: ^Conformance_Relay, data: []u8) {
@@ -93,7 +77,6 @@ conformance_server :: proc(r: ^Conformance_Relay, data: []u8) {
 		pn += copy(pair[pn:], r.handshake[:r.handshake_n])
 
 		if have_handshake && !have_short && !r.coalesced {
-			// The Handshake packet goes out behind a duplicate Initial.
 			r.coalesced = true
 			_, _ = net.send_udp(r.socket, pair[:pn], r.client)
 			return
@@ -121,7 +104,6 @@ conformance_client :: proc(r: ^Conformance_Relay, data: []u8) {
 	}
 
 	if r.vn_sent > 0 {
-		// VN_Abort: nothing reaches the server.
 		return
 	}
 
@@ -176,7 +158,6 @@ conformance_step :: proc(r: ^Conformance_Relay) {
 		conformance_client(r, data[:n])
 	}
 
-	// The client's Initial reaches the server after the VN packets were read.
 	if r.first_n > 0 && time.tick_since(r.first_at) >= 20 * time.Millisecond {
 		_, _ = net.send_udp(r.socket, r.first[:r.first_n], r.server)
 		r.forwarded += 1
@@ -205,6 +186,7 @@ conformance_run :: proc(t: ^testing.T, r: ^Conformance_Relay) -> (result: Client
 		for !sync.atomic_load(&r.stop) {
 			listener_step(&r.listener)
 			conformance_step(r)
+			sync.atomic_add(&r.steps, 1)
 			thread.yield()
 		}
 	})
@@ -216,7 +198,8 @@ conformance_run :: proc(t: ^testing.T, r: ^Conformance_Relay) -> (result: Client
 	pool := new(Pool)
 	defer free(pool)
 	start := time.tick_now()
-	result = pool_exchange_request(
+	pool_exchange_request(
+		&result,
 		pool,
 		endpoint,
 		"synthetic.invalid",
@@ -226,7 +209,7 @@ conformance_run :: proc(t: ^testing.T, r: ^Conformance_Relay) -> (result: Client
 	)
 	elapsed = time.tick_since(start)
 	pool_close(pool)
-	time.sleep(50 * time.Millisecond)
+	testing.expect(t, h3_test_wait_read(&r.steps, r.socket, r.listener.socket), "the relay and the server read what the client sent")
 	sync.atomic_store(&r.stop, true)
 	thread.join(worker)
 	thread.destroy(worker)

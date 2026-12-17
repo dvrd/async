@@ -9,8 +9,6 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 
-// Independent HTTP/1.1 peer: system curl speaks the request, this package
-// decodes it and encodes the response curl reads back.
 H1_Curl_Job :: struct {
 	listener:  net.TCP_Socket,
 	decode_ok: bool,
@@ -18,7 +16,6 @@ H1_Curl_Job :: struct {
 	sent_ok:   bool,
 }
 
-@(private)
 h1_curl_serve :: proc(worker: ^thread.Thread) {
 	job := cast(^H1_Curl_Job)worker.data
 	_ = net.set_option(job.listener, .Receive_Timeout, 6 * time.Second)

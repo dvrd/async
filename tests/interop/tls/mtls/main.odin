@@ -1,15 +1,5 @@
 package main
 
-// The native side of the mutual-TLS matrix that peer.go drives: the unified
-// Server (TCP or HTTP/3) asking for client certificates, and the unified
-// Client and a bare async TLS client presenting them. Usage:
-//
-//	main <mode> <fixtures> <endpoint> <identity> <policy> <pass|fail>
-//
-// server, server-h3: print READY 127.0.0.1:<port>, serve until stdin closes,
-// then check what the handler saw. client, client-h3, async: one request to
-// endpoint.
-
 import "core:fmt"
 import "core:nbio"
 import "core:net"
@@ -49,8 +39,6 @@ stop_runtime :: proc(r: ^async.Runtime) {
 	assert(async.destroy(r) == nil)
 }
 
-// ---- server, server-h3: the unified Server ----
-
 App :: struct {
 	task:              async.Task,
 	server:            async.Server,
@@ -59,7 +47,6 @@ App :: struct {
 	begin_error:       async.Error,
 	port, quic_port:   int,
 	ready, done:       sync.Sema,
-	// What request_peer must say, and what the handler saw.
 	identity:          bool,
 	expected:          [32]u8,
 	requests, matched: int,
@@ -67,7 +54,7 @@ App :: struct {
 
 handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	app := cast(^App)user
-	peer := async.request_peer(r)
+	peer := async.request_peer_identity(r)
 	sync.atomic_add(&app.requests, 1)
 	if peer.authenticated == app.identity && (!app.identity || peer.certificate_sha256 == app.expected) {
 		sync.atomic_add(&app.matched, 1)
@@ -106,11 +93,11 @@ serve :: proc(mode, dir, identity: string, auth: ^async.Client_Auth_Config, expe
 	app.config = {
 		endpoint  = {net.IP4_Loopback, 0},
 		tls       = async.Accept_TLS_Config{certificates = {server_store}, client_auth = auth},
-		protocols = {.HTTP1, .H2},
+		protocols = {.HTTP1, .HTTP2},
+		memory_limit = 64 * 1024 * 1024,
 	}
 	if mode == "server-h3" {
-		// The HTTP/3 listener takes tls.certificates and tls.client_auth.
-		app.config.protocols = {.HTTP1, .H2, .H3}
+		app.config.protocols = {.HTTP1, .HTTP2, .HTTP3}
 	}
 	app.task = {
 		data      = app,
@@ -128,7 +115,6 @@ serve :: proc(mode, dir, identity: string, auth: ^async.Client_Auth_Config, expe
 	assert(sync.sema_wait_with_timeout(&app.ready, 5 * time.Second))
 	fmt.assertf(app.begin_error == nil, "server_begin: %v", app.begin_error)
 	fmt.printf("READY 127.0.0.1:%d\n", app.quic_port if mode == "server-h3" else app.port)
-	// The peer closes stdin once its client finished.
 	buffer: [64]u8
 	for {
 		n, e := os.read(os.stdin, buffer[:])
@@ -141,12 +127,10 @@ serve :: proc(mode, dir, identity: string, auth: ^async.Client_Auth_Config, expe
 	stop_runtime(&r)
 	requests, matched := sync.atomic_load(&app.requests), sync.atomic_load(&app.matched)
 	fmt.assertf(requests == (1 if expect else 0), "the handler ran %d times", requests)
-	fmt.assertf(matched == requests, "request_peer matched in %d of %d requests", matched, requests)
+	fmt.assertf(matched == requests, "request_peer_identity matched in %d of %d requests", matched, requests)
 	assert(async.certificate_destroy(server_store) == nil)
 	free(app)
 }
-
-// ---- client, client-h3: the unified Client ----
 
 Run :: struct {
 	r:        ^async.Runtime,
@@ -179,7 +163,7 @@ run_step :: proc(run: ^Run) {
 	if !run.begun {
 		run.begun = true
 		deadline := async.deadline_after(run.r, 4 * time.Second)
-		if error := async.client_exchange_begin(&run.client, &run.x, &run.request, -1, deadline); error != nil {
+		if error := async.client_exchange_begin(&run.client, &run.x, &run.request, -1, {deadline = deadline}); error != nil {
 			run_end(run, error)
 			return
 		}
@@ -260,9 +244,8 @@ request :: proc(mode, endpoint: string, roots: ^async.Cert_Pool, owner: ^async.C
 		},
 	}
 	if mode == "client-h3" {
-		// HTTP/3 alone: no fallback to TCP hides an HTTP/3 refusal.
 		assert(async.h3_pool_init(&pool, {}) == nil)
-		run.config.protocols = {.H3}
+		run.config.protocols = {.HTTP3}
 		run.config.h3_pool = &pool
 	}
 	run.request = {
@@ -301,13 +284,11 @@ request :: proc(mode, endpoint: string, roots: ^async.Cert_Pool, owner: ^async.C
 		fmt.assertf(run.error != nil, "succeeded: %d %q", run.status, string(run.body[:]))
 	}
 	if mode == "client-h3" {
-		fmt.assertf(run.protocol == .H3, "ran over %v", run.protocol)
+		fmt.assertf(run.protocol == .HTTP3, "ran over %v", run.protocol)
 	}
 	delete(run.body)
 	free(run)
 }
-
-// ---- async: a bare TLS client (shared:async/tls) over core:nbio ----
 
 Client :: struct {
 	owner:          tls.Async_Conn,

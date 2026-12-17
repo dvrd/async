@@ -7,9 +7,6 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 
-// A UDP relay between the pool and the listener that drops, duplicates and
-// delays (and so reorders) a seeded fraction of the datagrams in each
-// direction. It serves one client socket at a time: the latest to send.
 E2E_Relay_Held :: struct {
 	used:    bool,
 	release: time.Tick,
@@ -25,12 +22,10 @@ E2E_Relay :: struct {
 	stop:                                  bool,
 	worker:                                ^thread.Thread,
 	state:                                 u64,
-	// Per mille of datagrams.
 	drop, duplicate, delay:                int,
 	delay_min, delay_max:                  time.Duration,
 	held:                                  [64]E2E_Relay_Held,
 	forwarded, dropped, duplicated, delayed: int,
-	// Prints what happens to the first datagrams.
 	trace:                                 int,
 	started:                               time.Tick,
 }
@@ -156,8 +151,6 @@ E2E_Tally :: struct {
 	first_other:         string,
 	slowest:             time.Duration,
 }
-// An impaired exchange may complete or run out of time. Anything else, and
-// any wrong octet, is a defect.
 e2e_tally :: proc(t: ^testing.T, tally: ^E2E_Tally, what: string, error: Client_Error, reason: string, took, budget: time.Duration) -> bool {
 	tally.slowest = max(tally.slowest, took)
 	testing.expectf(t, took < budget + E2E_PROMPT, "%s: returned after %v with a budget of %v", what, took, budget)
@@ -209,7 +202,6 @@ e2e_relay_case :: proc(t: ^testing.T, seed: u64, drop, duplicate, delay: int) {
 	defer delete(tally.first_other)
 	BUDGET :: 10 * time.Second
 
-	// Scenario 1: sequential mixed requests and sized responses.
 	methods := [?]string{"GET", "POST", "PUT", "HEAD"}
 	sizes := [?]int{0, 1, 255, 256, 257, 1024, 1025, 8191, 8192, 8193, 20000, 65536}
 
@@ -241,7 +233,6 @@ e2e_relay_case :: proc(t: ^testing.T, seed: u64, drop, duplicate, delay: int) {
 		}
 	}
 
-	// Scenario 2: uploads through a source, and a source that fails.
 	for size, index in ([?]int{1, 1024, 1025, 8193, 65537, 70000, 3000, 20000}) {
 		source := E2E_Upload {
 			total    = size,
@@ -272,7 +263,6 @@ e2e_relay_case :: proc(t: ^testing.T, seed: u64, drop, duplicate, delay: int) {
 		}
 	}
 
-	// Scenario 8: tunnel echo, half-close, with requests between.
 	tunnel := new(Client_Connect)
 	defer free(tunnel)
 	defer client_connect_abort(tunnel)
