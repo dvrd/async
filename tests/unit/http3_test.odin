@@ -1917,3 +1917,70 @@ h3_planned_listener_holds_every_planned_connection :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_listener_connections(settings, 4), 50_000)
 	testing.expect_value(t, h3_listener_connections(settings, 1), 12_500)
 }
+
+@(test)
+h3_connection_pool_admits_every_planned_connection_across_shards :: proc(t: ^testing.T) {
+	PLANNED :: 40
+	WORKERS :: 4
+	STRIDE :: 128
+	region, error := mem.alloc_bytes(PLANNED * STRIDE, budget.BLOCK_ALIGNMENT)
+	testing.expect_value(t, error, nil)
+	defer {
+		sanitizer.address_unpoison(region)
+		mem.free_bytes(region)
+	}
+	gauge: Load_Gauge
+	pools: H3_Request_Pools
+	initialized := h3_request_pools_init(
+		&pools,
+		&gauge,
+		WORKERS,
+		nil,
+		budget.BLOCK_ALIGNMENT,
+		nil,
+		nil,
+		nil,
+		budget.BLOCK_ALIGNMENT,
+		region,
+		STRIDE,
+		nil,
+		budget.BLOCK_ALIGNMENT,
+		context.allocator,
+	)
+	testing.expect_value(t, initialized, nil)
+	shards := pools.connections.pools
+	taken: [PLANNED][^]u8
+	owner: [PLANNED]int
+	shares := [WORKERS]int{ 4, 12, 12, 12 }
+	n := 0
+
+	for share, shard in shares {
+		for _ in 0 ..< share {
+			block, failed := budget.block_take(&shards[shard])
+			testing.expectf(t, failed == nil, "connection %d on shard %d", n, shard)
+			taken[n], owner[n] = block, shard
+			n += 1
+		}
+	}
+
+	for k in 0 ..< shares[0] {
+		budget.block_give(&shards[0], taken[k])
+		block, failed := budget.block_take(&shards[1])
+		testing.expectf(t, failed == nil, "shard 1 takes a block shard 0 gave back (%d)", k)
+		taken[k], owner[k] = block, 1
+	}
+
+	for &shard in shards {
+		_, failed := budget.block_take(&shard)
+		testing.expect_value(t, failed, budget.Allocator_Error.Exhausted)
+	}
+
+	testing.expect_value(t, budget.sharded_pool_view(&pools.connections, "").used, PLANNED)
+
+	for block, k in taken {
+		budget.block_give(&shards[owner[k]], block)
+	}
+
+	testing.expect_value(t, pools.connections.overflow.spares, PLANNED)
+	h3_request_pools_destroy(&pools)
+}

@@ -154,12 +154,11 @@ h3_request_pools_init :: proc(
 	}
 
 	if initialized == .None && len(connections) > 0 {
-		initialized = budget.sharded_pool_init(
+		initialized = budget.sharded_pool_init_shared(
 			&p.connections,
 			connections,
 			connection_stride,
 			storage[4 * workers:5 * workers],
-			len(connections) / connection_stride,
 		)
 	}
 
