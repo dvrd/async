@@ -1222,7 +1222,7 @@ pool_tls_exchanges_under_way_outlast_new_demand :: proc(t: ^testing.T) {
 	defer free(upload)
 	upload^ = {port = run.port, roots = &credentials.roots, chunk = 16384, gap = 20 * time.Millisecond, body = 64 * 4096, piece = 4096}
 	upload_thread := thread.create_and_start_with_data(upload, pool_uploader_run)
-	time.sleep(200 * time.Millisecond)
+	testing.expect(t, pool_exchange_under_way(&run.s, 60 * time.Second), "the upload began its exchange")
 
 	ATTACKERS :: 80
 	testing.expectf(t, ATTACKERS > 3 * units, "%d units for %d attackers", units, ATTACKERS)
@@ -1247,6 +1247,22 @@ pool_tls_exchanges_under_way_outlast_new_demand :: proc(t: ^testing.T) {
 		thread.join(attack_threads[i])
 		thread.destroy(attack_threads[i])
 	}
+}
+
+pool_exchange_under_way :: proc(s: ^Server, limit: time.Duration) -> bool {
+	start := time.tick_now()
+	for time.tick_since(start) < limit {
+		sync.lock(&s._mutex)
+		under_way := false
+		for conn in s._connections {
+			under_way ||= conn._records.established
+		}
+		sync.unlock(&s._mutex)
+		if under_way do return true
+		time.sleep(5 * time.Millisecond)
+	}
+
+	return false
 }
 
 pool_wrong_task_calls: int
