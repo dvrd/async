@@ -1,11 +1,13 @@
 package quic
 
+import "base:sanitizer"
 import "core:log"
 import "core:math/bits"
 import "core:math/rand"
 import "core:mem"
 import "core:net"
 import "core:testing"
+import "shared:async/budget"
 
 @(test)
 stream_limit_violation_closes_with_stream_limit_error :: proc(t: ^testing.T) {
@@ -362,6 +364,7 @@ post_handshake_bytes_of_a_lost_packet_are_sent_again :: proc(t: ^testing.T) {
 	for named in ([2]bool{true, false}) {
 		c := new(Connection)
 		defer free(c)
+		defer post_handshake_clear(c)
 		c.initialized = true
 		c.model.packets[int(Space.Application)] = c.app_pkts[:]
 		bytes := [?]u8{1, 2, 3, 4, 5, 6, 7, 8, 9}
@@ -468,6 +471,7 @@ post_handshake_message_other_than_a_ticket_is_unexpected :: proc(t: ^testing.T) 
 	for role in Role {
 		c := new(Connection)
 		defer free(c)
+		defer post_handshake_clear(c)
 		c.initialized = true
 		c.role = role
 		want := Connection_Error.None if role == .Client else .Handshake
@@ -476,6 +480,7 @@ post_handshake_message_other_than_a_ticket_is_unexpected :: proc(t: ^testing.T) 
 	for message in ([2][]u8{key_update[:], certificate_request[:]}) {
 		c := new(Connection)
 		defer free(c)
+		defer post_handshake_clear(c)
 		c.initialized = true
 		c.role = .Client
 		testing.expect_value(t, post_handshake_received(c, u64(len(ticket)), message), Connection_Error.None)
@@ -483,6 +488,7 @@ post_handshake_message_other_than_a_ticket_is_unexpected :: proc(t: ^testing.T) 
 	}
 	c := new(Connection)
 	defer free(c)
+	defer post_handshake_clear(c)
 	cid_fixture(c)
 	p: Parsed
 	p.crypto_n = 1
@@ -496,6 +502,7 @@ post_handshake_message_other_than_a_ticket_is_unexpected :: proc(t: ^testing.T) 
 post_handshake_peek_withholds_a_partial_header :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
+	defer post_handshake_clear(c)
 	c.initialized = true
 	c.role = .Client
 	ticket := [?]u8{4, 0, 0, 1, 0}
@@ -1061,6 +1068,7 @@ ack_work_bound :: proc(ranges, packets, lost: int) -> int {
 ack_work_is_bounded_under_fragmented_ranges :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
+	defer post_handshake_clear(c)
 	ack_work_fixture(t, c)
 	defer pool_release(c)
 	parsed := Parsed {
@@ -1120,6 +1128,7 @@ ack_work_is_bounded_under_fragmented_ranges :: proc(t: ^testing.T) {
 ack_work_of_one_range_walks_only_its_packets :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
+	defer post_handshake_clear(c)
 	ack_work_fixture(t, c)
 	defer pool_release(c)
 	parsed := Parsed {
@@ -1154,6 +1163,7 @@ ack_work_of_one_range_walks_only_its_packets :: proc(t: ^testing.T) {
 post_handshake_acknowledged_bytes_move_only_when_needed :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
+	defer post_handshake_clear(c)
 	c.initialized = true
 	bytes := [?]u8{1, 2, 3, 4, 5, 6}
 	testing.expect_value(t, queue_post_handshake(c, bytes[:]), .None)
@@ -1867,4 +1877,82 @@ stream_room_drops_a_packet_that_opens_streams_past_a_missing_extension :: proc(
 	for i in 0 ..< STREAM_RESIDENT {
 		release_record(c, find_buf(c, 4 * u64(i)))
 	}
+}
+
+@(test)
+post_handshake_buffers_are_held_only_while_a_ticket_is_outstanding :: proc(t: ^testing.T) {
+	region, error := mem.alloc_bytes(size_of(Post_Handshake_Buffers), budget.BLOCK_ALIGNMENT)
+	testing.expect_value(t, error, nil)
+	defer {
+		sanitizer.address_unpoison(region)
+		mem.free_bytes(region)
+	}
+	pool: budget.Block_Pool
+	initialized := budget.block_pool_init_fixed(&pool, region, size_of(Post_Handshake_Buffers), 1, nil)
+	testing.expect_value(t, initialized, budget.Allocator_Error.None)
+	defer budget.block_pool_destroy(&pool)
+	c := new(Connection)
+	defer free(c)
+	defer post_handshake_clear(c)
+	c.initialized = true
+	c.role = .Server
+	c.streams.store.post_handshakes = &pool
+	ticket := [?]u8{4, 0, 0, 2, 7, 7}
+	testing.expect(t, c.post_handshake.buffers == nil, "an idle connection holds no ticket buffers")
+	testing.expect_value(t, queue_post_handshake(c, ticket[:]), Connection_Error.None)
+	testing.expect(t, c.post_handshake.buffers != nil, "a queued ticket takes its buffers")
+	testing.expect_value(t, pool.spares, 0)
+	second := new(Connection)
+	defer free(second)
+	second.initialized = true
+	second.role = .Server
+	second.streams.store.post_handshakes = &pool
+	testing.expect_value(t, queue_post_handshake(second, ticket[:]), Connection_Error.Allocation)
+	testing.expect(t, second.post_handshake.buffers == nil, "a refused ticket holds nothing")
+	post_handshake_settle(c)
+	testing.expect(t, c.post_handshake.buffers != nil, "an unacknowledged ticket keeps its buffers")
+	c.post_handshake.send_head = c.post_handshake.send_n
+	post_handshake_drop_head(&c.post_handshake)
+	post_handshake_settle(c)
+	testing.expect(t, c.post_handshake.buffers == nil, "an acknowledged ticket gives its buffers back")
+	testing.expect_value(t, c.post_handshake.send_base, u64(len(ticket)))
+	testing.expect_value(t, pool.spares, 1)
+	block, taken := budget.block_take(&pool)
+	testing.expect_value(t, taken, nil)
+	testing.expect(t, post_handshake_buffers_zero(cast(^Post_Handshake_Buffers)block), "given back wiped")
+	budget.block_give(&pool, block)
+}
+
+@(test)
+post_handshake_data_from_a_client_is_refused_before_it_is_held :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	defer post_handshake_clear(c)
+	c.initialized = true
+	c.role = .Server
+	testing.expect_value(t, post_handshake_received(c, 100, []u8{4, 0}), Connection_Error.Handshake)
+	testing.expect(t, c.post_handshake.buffers == nil, "nothing is held for a client's message")
+	c.role = .Client
+	testing.expect_value(t, post_handshake_received(c, 4, []u8{9}), Connection_Error.None)
+	testing.expect(t, c.post_handshake.buffers != nil, "a client holds a ticket's bytes")
+	post_handshake_settle(c)
+	testing.expect(t, c.post_handshake.buffers != nil, "bytes not yet read keep the buffers")
+	testing.expect_value(t, post_handshake_received(c, 0, []u8{4, 0, 0, 1}), Connection_Error.None)
+	testing.expect_value(t, consume_post_handshake(c, 5), Connection_Error.None)
+	post_handshake_settle(c)
+	testing.expect(t, c.post_handshake.buffers == nil, "a read ticket gives the buffers back")
+	testing.expect_value(t, c.post_handshake.receive_base, u64(5))
+}
+
+@(test)
+post_handshake_data_past_the_cap_exceeds_the_crypto_buffer :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	defer post_handshake_clear(c)
+	c.initialized = true
+	c.role = .Client
+	testing.expect_value(t, post_handshake_received(c, POST_HANDSHAKE_CAP - 1, []u8{1}), Connection_Error.None)
+	testing.expect_value(t, post_handshake_received(c, POST_HANDSHAKE_CAP, []u8{1}), Connection_Error.Capacity)
+	c.role = .Server
+	testing.expect_value(t, post_handshake_received(c, POST_HANDSHAKE_CAP, []u8{1}), Connection_Error.Capacity)
 }

@@ -36,6 +36,8 @@ SERVER_QUIC_RING_SHARE_PERCENT :: 2
 
 SERVER_QUIC_EXTENSION_SHARE_PERCENT :: 2
 
+SERVER_QUIC_POST_HANDSHAKE_SHARE_PERCENT :: 1
+
 SERVER_H2_PAIR_SHARE_PERCENT :: 2
 
 SERVER_TLS_CONNECTION_BATCHES :: 2
@@ -56,7 +58,8 @@ SERVER_POOL_QUIC_RING :: 10
 SERVER_POOL_H2_PAIR :: 11
 SERVER_POOL_H3_CONNECTION :: 12
 SERVER_POOL_QUIC_EXTENSION :: 13
-SERVER_POOLS :: 14
+SERVER_POOL_QUIC_POST_HANDSHAKE :: 14
+SERVER_POOLS :: 15
 
 SERVER_MIN_BLOCKS_PER_SHARE :: 2
 SERVER_MIN_LARGE_PER_SHARE :: 1
@@ -67,6 +70,7 @@ SERVER_MIN_WS_SESSIONS :: 1
 SERVER_MIN_QUIC_STREAMS_PER_SHARE :: 4 * quic.STREAM_FLOOR_BLOCKS
 SERVER_MIN_QUIC_RINGS_PER_SHARE :: 4
 SERVER_MIN_QUIC_EXTENSIONS_PER_SHARE :: 1
+SERVER_MIN_QUIC_POST_HANDSHAKES_PER_SHARE :: 1
 SERVER_MIN_H2_PAIRS_PER_SHARE :: 1
 
 SERVER_MEMORY_SEARCH_MAX :: i64(1) << 62
@@ -147,6 +151,10 @@ server_h3_connection_bytes :: proc() -> int {
 
 server_quic_extension_bytes :: proc() -> int {
 	return server_block_round(size_of(quic.Stream_Extension))
+}
+
+server_quic_post_handshake_bytes :: proc() -> int {
+	return server_block_round(size_of(quic.Post_Handshake_Buffers))
 }
 
 server_tcp_connections :: proc(needs: Server_Memory_Shape) -> int {
@@ -290,6 +298,21 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 		name    = "quic.stream_extension",
 		stride  = server_quic_extension_bytes(),
 		count   = quic_extensions,
+		align   = budget.BLOCK_ALIGNMENT,
+		sharded = true,
+	}
+
+	quic_post_handshakes := 0
+
+	if .HTTP3 in needs.protocols {
+		share := rest / 100 * SERVER_QUIC_POST_HANDSHAKE_SHARE_PERCENT
+		quic_post_handshakes = int(share / i64(server_quic_post_handshake_bytes()))
+	}
+
+	plan.specs[SERVER_POOL_QUIC_POST_HANDSHAKE] = {
+		name    = "quic.post_handshake",
+		stride  = server_quic_post_handshake_bytes(),
+		count   = quic_post_handshakes,
 		align   = budget.BLOCK_ALIGNMENT,
 		sharded = true,
 	}
@@ -485,6 +508,9 @@ server_memory_plan_enough :: proc(plan: Server_Memory_Plan, needs: Server_Memory
 		extensions := plan.specs[SERVER_POOL_QUIC_EXTENSION].count
 
 		if extensions / shares < SERVER_MIN_QUIC_EXTENSIONS_PER_SHARE do return false
+		post_handshakes := plan.specs[SERVER_POOL_QUIC_POST_HANDSHAKE].count
+
+		if post_handshakes / shares < SERVER_MIN_QUIC_POST_HANDSHAKES_PER_SHARE do return false
 		assert(plan.specs[SERVER_POOL_H3_CONNECTION].count == floors)
 	}
 
@@ -602,6 +628,7 @@ server_memory :: proc(s: ^Server) -> Server_Memory {
 		SERVER_POOL_H2_PAIR       = &s._blocks.pairs,
 		SERVER_POOL_H3_CONNECTION = &s._h3_requests.connections,
 		SERVER_POOL_QUIC_EXTENSION = &s._h3_requests.extensions,
+		SERVER_POOL_QUIC_POST_HANDSHAKE = &s._h3_requests.post_handshakes,
 	}
 
 	for pool, index in sharded {
@@ -679,6 +706,8 @@ server_memory_begin :: proc(s: ^Server, workers: int) -> Error {
 			plan.specs[SERVER_POOL_H3_CONNECTION].stride,
 			budget.region_slice(&s._region, plan, SERVER_POOL_QUIC_EXTENSION),
 			plan.specs[SERVER_POOL_QUIC_EXTENSION].stride,
+			budget.region_slice(&s._region, plan, SERVER_POOL_QUIC_POST_HANDSHAKE),
+			plan.specs[SERVER_POOL_QUIC_POST_HANDSHAKE].stride,
 			s._config.allocator,
 		)
 

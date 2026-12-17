@@ -2570,6 +2570,7 @@ internal	H3_Request_Pools.streams	field	budget.Sharded_Pool
 internal	H3_Request_Pools.rings	field	budget.Sharded_Pool
 internal	H3_Request_Pools.connections	field	budget.Sharded_Pool
 internal	H3_Request_Pools.extensions	field	budget.Sharded_Pool
+internal	H3_Request_Pools.post_handshakes	field	budget.Sharded_Pool
 internal	H3_Request_Pools.region	field	[]u8
 internal	H3_Request_Pools.storage	field	[]budget.Block_Pool
 internal	H3_Request_Pools.allocator	field	mem.Allocator
@@ -2854,6 +2855,7 @@ internal	QUIC_Stream_Store.base	field	[^]u8
 internal	QUIC_Stream_Store.blocks	field	int
 internal	QUIC_Stream_Store.rings	field	^budget.Block_Pool
 internal	QUIC_Stream_Store.extensions	field	^budget.Block_Pool
+internal	QUIC_Stream_Store.post_handshakes	field	^budget.Block_Pool
 internal	REQUEST_BLOCK_BYTES	const	untyped integer
 internal	Reserve_Metrics	alias	rt.Reserve_Metrics
 internal	Reserve_Metrics	target	struct
@@ -2918,6 +2920,7 @@ internal	SERVER_MIN_H2_PAIRS_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_H3_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_LARGE_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_QUIC_EXTENSIONS_PER_SHARE	const	untyped integer
+internal	SERVER_MIN_QUIC_POST_HANDSHAKES_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_QUIC_RINGS_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_QUIC_STREAMS_PER_SHARE	const	type_of(quic.STREAM_FLOOR_BLOCKS)
 internal	SERVER_MIN_TLS_PER_SHARE	const	untyped integer
@@ -2930,6 +2933,7 @@ internal	SERVER_POOL_H3_CONNECTION	const	untyped integer
 internal	SERVER_POOL_H3_PAGE	const	untyped integer
 internal	SERVER_POOL_H3_REQUEST	const	untyped integer
 internal	SERVER_POOL_QUIC_EXTENSION	const	untyped integer
+internal	SERVER_POOL_QUIC_POST_HANDSHAKE	const	untyped integer
 internal	SERVER_POOL_QUIC_RING	const	untyped integer
 internal	SERVER_POOL_QUIC_STREAM	const	untyped integer
 internal	SERVER_POOL_REQUEST_BLOCK	const	untyped integer
@@ -2938,6 +2942,7 @@ internal	SERVER_POOL_TLS_BATCH	const	untyped integer
 internal	SERVER_POOL_TLS_RECORD	const	untyped integer
 internal	SERVER_POOL_WS_SESSION	const	untyped integer
 internal	SERVER_QUIC_EXTENSION_SHARE_PERCENT	const	untyped integer
+internal	SERVER_QUIC_POST_HANDSHAKE_SHARE_PERCENT	const	untyped integer
 internal	SERVER_QUIC_RING_SHARE_PERCENT	const	untyped integer
 internal	SERVER_QUIC_STREAM_SHARE_PERCENT	const	untyped integer
 internal	SERVER_RECORD_EVICT_BATCH	const	untyped integer
@@ -4242,7 +4247,7 @@ internal	h3_request_block_bytes	proc	proc(config: H3_Server_Config) -> int
 internal	h3_request_defer	proc	proc(l: ^H3_Server, id: H3_Stream_Id) -> (Deferred_Producer, Error)
 internal	h3_request_pool_of	proc	proc(p: ^H3_Request_Pools, worker: int) -> (requests, pages: ^budget.Block_Pool, streams: quic.Stream_Store, connections: ^budget.Block_Pool)
 internal	h3_request_pools_destroy	proc	proc(p: ^H3_Request_Pools)
-internal	h3_request_pools_init	proc	proc(p: ^H3_Request_Pools, gauge: ^Load_Gauge, workers: int, requests: []u8, stride: int, pages: []u8, streams: []u8, rings: []u8, ring_stride: int, connections: []u8, connection_stride: int, extensions: []u8, extension_stride: int, allocator: mem.Allocator) -> budget.Error
+internal	h3_request_pools_init	proc	proc(p: ^H3_Request_Pools, gauge: ^Load_Gauge, workers: int, requests: []u8, stride: int, pages: []u8, streams: []u8, rings: []u8, ring_stride: int, connections: []u8, connection_stride: int, extensions: []u8, extension_stride: int, post_handshakes: []u8, post_handshake_stride: int, allocator: mem.Allocator) -> budget.Error
 internal	h3_request_read	proc	proc(l: ^H3_Server, id: H3_Stream_Id, buffer: []u8) -> (int, Error)
 internal	h3_request_streams	proc	proc(config: H3_Server_Config) -> int
 internal	h3_request_trailers	proc	proc(l: ^H3_Server, id: H3_Stream_Id) -> []http.Header
@@ -4541,6 +4546,7 @@ internal	server_memory_required	proc	proc(needs: Server_Memory_Shape) -> i64
 internal	server_memory_rest	proc	proc(limit: i64, needs: Server_Memory_Shape) -> i64
 internal	server_memory_shape	proc	proc(settings: Server_Config, workers: int) -> Server_Memory_Shape
 internal	server_quic_extension_bytes	proc	proc() -> int
+internal	server_quic_post_handshake_bytes	proc	proc() -> int
 internal	server_record_evict_floor	proc	proc(s: ^Server, waiting: int) -> f64
 internal	server_record_pools_destroy	proc	proc(s: ^Server) -> ^Server_WS_Keep
 internal	server_record_pools_init	proc	proc(s: ^Server, plan: Budget_Memory_Plan, workers: int) -> budget.Error

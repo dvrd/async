@@ -2690,15 +2690,26 @@ conn_post_handshake_crypto_past_the_cap_is_crypto_buffer_exceeded :: proc(t: ^te
 	defer close_pair(p)
 	settle(t, p)
 	frame: [32]u8
-	at, ok := quic.encode_crypto(frame[:], 0, quic.POST_HANDSHAKE_CAP - 1, []u8{1})
-	assert(ok)
-	testing.expect_value(t, inject_from_client(t, p, frame[:at]), quic.Connection_Error.None)
-	testing.expect(t, p.server.phase != .Failed)
-	at, ok = quic.encode_crypto(frame[:], 0, quic.POST_HANDSHAKE_CAP, []u8{1})
+	at, ok := quic.encode_crypto(frame[:], 0, quic.POST_HANDSHAKE_CAP, []u8{1})
 	assert(ok)
 	testing.expect_value(t, inject_from_client(t, p, frame[:at]), quic.Connection_Error.Capacity)
 	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Failed)
 	testing.expect_value(t, p.server.fail_code, u64(0xd))
+	testing.expect(t, p.server.post_handshake.buffers == nil, "nothing is held for the frame")
+}
+
+@(test)
+conn_post_handshake_crypto_from_a_client_is_unexpected_at_once :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	frame: [32]u8
+	at, ok := quic.encode_crypto(frame[:], 0, quic.POST_HANDSHAKE_CAP - 1, []u8{1})
+	assert(ok)
+	testing.expect_value(t, inject_from_client(t, p, frame[:at]), quic.Connection_Error.Handshake)
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Failed)
+	testing.expect_value(t, p.server.fail_code, u64(0x100 + 10))
+	testing.expect(t, p.server.post_handshake.buffers == nil, "nothing is held for the frame")
 }
 
 @(test)

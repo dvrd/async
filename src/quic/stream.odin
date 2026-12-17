@@ -1587,6 +1587,7 @@ Stream_Store :: struct {
 	blocks:     int,
 	rings:      ^budget.Block_Pool,
 	extensions: ^budget.Block_Pool,
+	post_handshakes: ^budget.Block_Pool,
 }
 
 STREAM_STORE_STRIDE :: POOL_BLOCK + POOL_BLOCK / 4
@@ -1739,6 +1740,10 @@ pool_setup :: proc(c: ^Connection, w: Stream_Windows, recv_max_data: u64) -> Con
 
 	if w.store.extensions != nil {
 		if w.store.extensions.block_bytes < size_of(Stream_Extension) { return .Invalid }
+	}
+
+	if w.store.post_handshakes != nil {
+		if w.store.post_handshakes.block_bytes < size_of(Post_Handshake_Buffers) { return .Invalid }
 	}
 
 	p := &c.streams

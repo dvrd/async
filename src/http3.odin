@@ -88,6 +88,7 @@ H3_Request_Pools :: struct {
 	rings:     budget.Sharded_Pool,
 	connections: budget.Sharded_Pool,
 	extensions: budget.Sharded_Pool,
+	post_handshakes: budget.Sharded_Pool,
 	region:    []u8,
 	storage:   []budget.Block_Pool,
 	allocator: mem.Allocator,
@@ -109,11 +110,13 @@ h3_request_pools_init :: proc(
 	connection_stride: int,
 	extensions: []u8,
 	extension_stride: int,
+	post_handshakes: []u8,
+	post_handshake_stride: int,
 	allocator: mem.Allocator,
 ) -> budget.Error {
 	assert(workers > 0)
 	assert(stride % budget.BLOCK_ALIGNMENT == 0)
-	storage := make([]budget.Block_Pool, 6 * workers, allocator) or_return
+	storage := make([]budget.Block_Pool, 7 * workers, allocator) or_return
 	p^ = { storage = storage, allocator = allocator, gauge = gauge, region = streams }
 	initialized := budget.sharded_pool_init(
 		&p.requests,
@@ -167,8 +170,18 @@ h3_request_pools_init :: proc(
 			&p.extensions,
 			extensions,
 			extension_stride,
-			storage[5 * workers:],
+			storage[5 * workers:6 * workers],
 			len(extensions) / extension_stride,
+		)
+	}
+
+	if initialized == .None && len(post_handshakes) > 0 {
+		initialized = budget.sharded_pool_init(
+			&p.post_handshakes,
+			post_handshakes,
+			post_handshake_stride,
+			storage[6 * workers:],
+			len(post_handshakes) / post_handshake_stride,
 		)
 	}
 
@@ -179,7 +192,7 @@ h3_request_pools_init :: proc(
 	}
 
 	p.counted = i64(len(requests) + len(pages) + len(streams) + len(rings))
-	p.counted += i64(len(connections) + len(extensions))
+	p.counted += i64(len(connections) + len(extensions) + len(post_handshakes))
 	sync.atomic_add(&gauge.shards[0].bytes, p.counted)
 	return nil
 }
@@ -205,6 +218,10 @@ h3_request_pools_destroy :: proc(p: ^H3_Request_Pools) {
 
 	if p.extensions.pools != nil {
 		budget.sharded_pool_destroy(&p.extensions)
+	}
+
+	if p.post_handshakes.pools != nil {
+		budget.sharded_pool_destroy(&p.post_handshakes)
 	}
 
 	sync.atomic_sub(&p.gauge.shards[0].bytes, p.counted)
@@ -241,6 +258,10 @@ h3_request_pool_of :: proc(
 
 	if p.streams.pools != nil && p.extensions.pools != nil {
 		streams.extensions = &p.extensions.pools[worker - 1]
+	}
+
+	if p.streams.pools != nil && p.post_handshakes.pools != nil {
+		streams.post_handshakes = &p.post_handshakes.pools[worker - 1]
 	}
 
 	if p.connections.pools != nil {

@@ -634,11 +634,11 @@ client_without_a_session_cache_drops_each_ticket :: proc(t: ^testing.T) {
 	defer free(c)
 	c.adopted = true
 	c.transport.initialized = true
+	c.transport.role = .Client
+	defer quic.post_handshake_clear(&c.transport)
 	stream := [?]u8{4, 0, 0, 2, 7, 7, 4, 0, 0, 3, 1}
-	for b, i in stream {
-		c.transport.post_handshake.receive[i] = b
-		c.transport.post_handshake.present[i] = true
-	}
+	received := quic.post_handshake_received(&c.transport, 0, stream[:])
+	testing.expect_value(t, received, quic.Connection_Error.None)
 	testing.expect(t, client_early_capture(c))
 	testing.expect_value(t, string(quic.peek_post_handshake(&c.transport)), string(stream[6:]))
 }
@@ -674,10 +674,10 @@ client_skips_a_ticket_it_cannot_keep :: proc(t: ^testing.T) {
 	stream: [64]u8
 	n := ticket(stream[:], 0)
 	n += ticket(stream[n:], 3600)
-	for i in 0 ..< n {
-		c.transport.post_handshake.receive[i] = stream[i]
-		c.transport.post_handshake.present[i] = true
-	}
+	c.transport.role = .Client
+	defer quic.post_handshake_clear(&c.transport)
+	received := quic.post_handshake_received(&c.transport, 0, stream[:n])
+	testing.expect_value(t, received, quic.Connection_Error.None)
 	testing.expect(t, client_early_capture(c))
 	testing.expect(t, !c.dead)
 	testing.expect_value(t, len(quic.peek_post_handshake(&c.transport)), 0)

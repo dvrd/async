@@ -334,7 +334,7 @@ pending_timers_serve :: proc(c: ^quic.Connection) -> bool {
 
 when ODIN_TEST {
 	@(thread_local)
-	adopt_ticket_fault: bool
+	adopt_ticket_fault: quic.Connection_Error
 }
 
 live_adopt :: proc(s: ^Live) -> bool {
@@ -360,15 +360,17 @@ live_adopt :: proc(s: ^Live) -> bool {
 	live_stream_limits(s)
 
 	if s.send_n[2] > 0 {
-		ticket_error := quic.queue_post_handshake(&s.transport, s.crypto.send[2][:s.send_n[2]])
+		ticket_error: quic.Connection_Error
 
 		when ODIN_TEST {
-			if adopt_ticket_fault {
-				ticket_error = .Capacity
-			}
+			ticket_error = adopt_ticket_fault
 		}
 
-		if ticket_error != .None {
+		if ticket_error == .None {
+			ticket_error = quic.queue_post_handshake(&s.transport, s.crypto.send[2][:s.send_n[2]])
+		}
+
+		if ticket_error != .None && ticket_error != .Allocation {
 			die(s, "ticket queue")
 			return false
 		}
@@ -3327,7 +3329,7 @@ live_early_confirm :: proc(s: ^Live) -> bool {
 	if s.send_n[2] > 0 {
 		tickets := s.crypto.send[2][:s.send_n[2]]
 
-		if e := quic.queue_post_handshake(&s.transport, tickets); e != .None {
+		if e := quic.queue_post_handshake(&s.transport, tickets); e != .None && e != .Allocation {
 			die(s, "early ticket queue"); return false
 		}; s.send_at[2] = s.send_n[2]
 	}

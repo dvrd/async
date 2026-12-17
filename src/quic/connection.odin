@@ -1207,6 +1207,7 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 
 	if c != nil {
 		stream_extension_settle(c)
+		post_handshake_settle(c)
 	}
 
 	return e
@@ -1615,6 +1616,7 @@ ingest_datagram :: proc(
 
 pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
 	stream_extension_settle(c)
+	post_handshake_settle(c)
 	blocked := c.model.pacer_blocked && !c.model.pacer_probe
 	n, e := pump_next(c, now, dst)
 
@@ -4272,15 +4274,106 @@ Post_Handshake_Packet :: struct {
 	n:          int,
 }
 
+Post_Handshake_Buffers :: struct {
+	send, receive:  [POST_HANDSHAKE_CAP]u8,
+	acked, present: [POST_HANDSHAKE_CAP]bool,
+	packets:        [CONNECTION_PACKETS]Post_Handshake_Packet,
+}
+
 Post_Handshake_State :: struct {
-	send, receive:           [POST_HANDSHAKE_CAP]u8,
-	acked, present:          [POST_HANDSHAKE_CAP]bool,
+	using buffers:           ^Post_Handshake_Buffers,
+	pool:                    ^budget.Block_Pool,
+	allocator:               mem.Allocator,
 	send_base, receive_base: u64,
+	receive_end:             u64,
 	send_n, send_off:        int,
 	send_head:               int,
-	packets:                 [CONNECTION_PACKETS]Post_Handshake_Packet,
 	packets_lo, packets_n:   int,
 	checked:                 u64,
+}
+
+post_handshake_take :: proc(c: ^Connection) -> bool {
+	state := &c.post_handshake
+
+	if state.buffers != nil {
+		return true
+	}
+
+	if pool := c.streams.store.post_handshakes; pool != nil {
+		block, failed := budget.block_take(pool)
+
+		if failed != nil {
+			return false
+		}
+
+		mem.zero(block, size_of(budget.Block_Link))
+		state.buffers = cast(^Post_Handshake_Buffers)block
+		state.pool = pool
+	} else {
+		allocator := c.streams.allocator
+
+		if allocator.procedure == nil {
+			allocator = context.allocator
+		}
+
+		made, failed := new(Post_Handshake_Buffers, allocator)
+
+		if failed != nil {
+			return false
+		}
+
+		state.buffers = made
+		state.allocator = allocator
+	}
+
+	when ODIN_TEST {
+		assert(post_handshake_buffers_zero(state.buffers))
+	}
+
+	return true
+}
+
+post_handshake_give :: proc(state: ^Post_Handshake_State) {
+	buffers := state.buffers
+
+	if buffers == nil {
+		return
+	}
+
+	state.buffers = nil
+	crypto.zero_explicit(buffers, size_of(Post_Handshake_Buffers))
+
+	if state.pool != nil {
+		budget.block_give(state.pool, cast([^]u8)buffers)
+	} else {
+		free(buffers, state.allocator)
+	}
+
+	state.pool = nil
+	state.allocator = {}
+}
+
+post_handshake_settle :: proc(c: ^Connection) {
+	state := &c.post_handshake
+
+	if state.buffers == nil { return }
+	if state.send_n > 0 { return }
+	if state.packets_n > 0 { return }
+	if state.receive_end > state.receive_base { return }
+
+	post_handshake_give(state)
+}
+
+post_handshake_buffers_zero :: proc(buffers: ^Post_Handshake_Buffers) -> bool {
+	bytes := (cast([^]u8)buffers)[:size_of(Post_Handshake_Buffers)]
+
+	for b in bytes {
+		if b != 0 {
+			return false
+		}
+	}
+
+	return true
 }
 
 queue_post_handshake :: proc(c: ^Connection, bytes: []u8) -> Connection_Error {
@@ -4296,6 +4389,7 @@ queue_post_handshake :: proc(c: ^Connection, bytes: []u8) -> Connection_Error {
 
 	if len(bytes) > POST_HANDSHAKE_CAP - (state.send_n - state.send_head) { return .Capacity }
 	if u64(len(bytes)) > max(u64) - state.send_base - u64(state.send_n) { return .Capacity }
+	if !post_handshake_take(c) { return .Allocation }
 
 	if len(bytes) > POST_HANDSHAKE_CAP - state.send_n {
 		post_handshake_drop_head(state)
@@ -4313,6 +4407,10 @@ peek_post_handshake :: proc(c: ^Connection) -> []u8 {
 
 	state := &c.post_handshake
 	n := 0
+
+	if state.buffers == nil {
+		return nil
+	}
 
 	for n < POST_HANDSHAKE_CAP && state.present[n] { n += 1 }
 	if state.checked >= state.receive_base {
@@ -4346,9 +4444,10 @@ consume_post_handshake :: proc(c: ^Connection, n: int) -> Connection_Error {
 	return .None
 }
 
-post_handshake_clear :: proc(
-	c: ^Connection,
-) { crypto.zero_explicit(&c.post_handshake, size_of(c.post_handshake)) }
+post_handshake_clear :: proc(c: ^Connection) {
+	post_handshake_give(&c.post_handshake)
+	c.post_handshake = {}
+}
 
 post_handshake_rewind :: proc(c: ^Connection) { c.post_handshake.send_off = 0 }
 
@@ -4373,8 +4472,11 @@ post_handshake_received :: proc(c: ^Connection, offset: u64, data: []u8) -> Conn
 
 	if off - state.receive_base > POST_HANDSHAKE_CAP { return .Capacity }
 	if u64(len(rest)) > POST_HANDSHAKE_CAP - (off - state.receive_base) { return .Capacity }
+	if c.role != .Client { return .Handshake }
+	if !post_handshake_take(c) { return .Capacity }
 
 	start := int(off - state.receive_base)
+	state.receive_end = max(state.receive_end, off + u64(len(rest)))
 
 	for b, i in rest {
 		at := start + i
@@ -4611,6 +4713,10 @@ when ODIN_TEST {
 
 	post_handshake_unheld :: proc(c: ^Connection) -> int {
 		count := 0
+
+		if c.post_handshake.buffers == nil {
+			return 0
+		}
 
 		for sent in c.post_handshake.packets {
 			held := false
