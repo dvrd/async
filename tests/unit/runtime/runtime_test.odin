@@ -763,6 +763,21 @@ operation_now_reuses_the_callbacks_clock_read :: proc(t: ^testing.T) {
 }
 
 @(test)
+is_worker_thread_names_only_the_runtime_this_thread_works_for :: proc(t: ^testing.T) {
+	previous := _worker_runtime
+	defer _worker_runtime = previous
+
+	r, other: Runtime
+	_worker_runtime = nil
+	testing.expect(t, !is_worker_thread(&r))
+	testing.expect(t, !is_worker_thread(nil))
+	_worker_runtime = &r
+	testing.expect(t, is_worker_thread(&r))
+	testing.expect(t, !is_worker_thread(&other))
+	testing.expect(t, !is_worker_thread(nil))
+}
+
+@(test)
 register_on_places_a_task_on_the_worker_named :: proc(t: ^testing.T) {
 	r: Runtime
 	assert(init(&r, {workers = 2, task_capacity = 4, io_capacity = 0}) == nil)

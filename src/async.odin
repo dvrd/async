@@ -74,6 +74,7 @@ runtime_snapshot :: rt.runtime_snapshot
 pin_current_task :: rt.pin_current_task
 is_current_task :: rt.is_current_task
 worker_thread_active :: rt.worker_thread_active
+is_worker_thread :: rt.is_worker_thread
 
 Socket :: rt.Socket
 adopt :: rt.adopt

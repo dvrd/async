@@ -1238,3 +1238,7 @@ task_caller :: proc(task: ^Task) -> Task_Caller {
 worker_thread_active :: proc() -> bool {
 	return _worker_runtime != nil
 }
+
+is_worker_thread :: proc(r: ^Runtime) -> bool {
+	return r != nil && _worker_runtime == r
+}
