@@ -283,15 +283,8 @@ tls_record_unit_take :: proc(source: ^TLS_Record_Source) -> bool {
 		return false
 	}
 
-	if !budget.block_pool_ready(shard, TLS_UNIT_RECORDS) {
+	if budget.block_take_all(shard, source.unit[:]) != nil {
 		return false
-	}
-
-	for &record in source.unit {
-		buffer, error := budget.block_take(shard)
-
-		assert(error == nil)
-		record = buffer
 	}
 
 	source.unit_home, source.unit_held = TLS_UNIT_RECORDS, true

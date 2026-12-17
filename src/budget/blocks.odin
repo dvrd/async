@@ -591,6 +591,39 @@ block_take :: proc(pool: ^Block_Pool) -> ([^]u8, Error) {
 	return raw_data(storage), nil
 }
 
+block_take_all :: proc(pool: ^Block_Pool, blocks: [][^]u8) -> Error {
+	if len(blocks) == 0 do return nil
+	if !pool.fixed {
+		for &block, index in blocks {
+			taken, error := block_take(pool)
+
+			if error != nil {
+				block_give_all(pool, blocks[:index])
+				return error
+			}
+
+			block = taken
+		}
+
+		return nil
+	}
+
+	if !block_pool_ready(pool, len(blocks)) do return Allocator_Error.Exhausted
+
+	for &block in blocks {
+		link := pool.spare
+		pool.spare = link.next
+		block = cast([^]u8)link
+		sanitizer.address_unpoison(block[:pool.block_bytes])
+		block_held_check(pool, block, true)
+	}
+
+	pool.spares -= len(blocks)
+	pool.stats.reused += len(blocks)
+	block_out_add(pool, len(blocks))
+	return nil
+}
+
 block_out_add :: proc(pool: ^Block_Pool, n: int) {
 	out := pool.out + n
 	intrinsics.atomic_store_explicit(&pool.out, out, .Relaxed)

@@ -1110,3 +1110,53 @@ a_shared_pool_takes_back_given_blocks_in_one_put :: proc(t: ^testing.T) {
 	testing.expect_value(t, sharded.overflow.spares, COUNT)
 	sharded_pool_destroy(&sharded)
 }
+
+@(test)
+a_shared_pool_hands_out_a_unit_of_blocks_in_one_take :: proc(t: ^testing.T) {
+	COUNT :: 12
+	region := fixed_region(COUNT, 64)
+	defer fixed_region_free(region)
+	pools: [2]Block_Pool
+	sharded: Sharded_Pool
+	initialized := sharded_pool_init_shared(&sharded, region, 64, pools[:])
+	testing.expect_value(t, initialized, Allocator_Error.None)
+
+	unit: [6][^]u8
+	testing.expect_value(t, block_take_all(&pools[0], unit[:]), nil)
+	testing.expect_value(t, sharded.overflow.spares, COUNT - 6)
+	testing.expect_value(t, pools[0].spares, 0)
+	testing.expect_value(t, pools[0].stats.reused, 6)
+	testing.expect_value(t, block_pool_out(&pools[0]), 6)
+	seen: map[uintptr]bool
+	defer delete(seen)
+	for block in unit {
+		testing.expect(t, block != nil, "every slot filled")
+		testing.expect(t, !(uintptr(block) in seen), "each block is handed out once")
+		seen[uintptr(block)] = true
+	}
+
+	rest: [7][^]u8
+	testing.expect_value(t, block_take_all(&pools[1], rest[:]), Allocator_Error.Exhausted)
+	testing.expect_value(t, sharded.overflow.spares + pools[1].spares, COUNT - 6)
+	testing.expect_value(t, block_pool_out(&pools[1]), 0)
+	testing.expect_value(t, block_take_all(&pools[1], rest[:6]), nil)
+	testing.expect_value(t, block_take_all(&pools[1], nil), nil)
+
+	block_give_all(&pools[0], unit[:])
+	block_give_all(&pools[1], rest[:6])
+	testing.expect_value(t, sharded.overflow.spares, COUNT)
+	sharded_pool_destroy(&sharded)
+}
+
+@(test)
+a_growing_pool_takes_a_unit_block_by_block :: proc(t: ^testing.T) {
+	pool: Block_Pool
+	testing.expect_value(t, block_pool_init(&pool, {block_bytes = 64, keep = 2}), Allocator_Error.None)
+	defer block_pool_destroy(&pool)
+	unit: [3][^]u8
+	testing.expect_value(t, block_take_all(&pool, unit[:]), nil)
+	testing.expect_value(t, pool.stats.fresh, 3)
+	testing.expect_value(t, block_pool_out(&pool), 3)
+	block_give_all(&pool, unit[:])
+	testing.expect_value(t, block_pool_out(&pool), 0)
+}
