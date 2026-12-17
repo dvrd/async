@@ -334,9 +334,9 @@ receive_stream :: proc(c: ^Connection, f: Stream_Frame) -> Connection_Error {
 		data = f.data[int(lo - f.offset):]
 	}
 
-	unique := 0
+	unique := len(data) if b.held[.Recv] == 0 else 0
 
-	for done := 0; done < len(data); {
+	for done := 0; b.held[.Recv] > 0 && done < len(data); {
 		block, at, count := win_segment(c, b, .Recv, lo + u64(done), len(data) - done)
 
 		if block == nil {
@@ -362,9 +362,11 @@ receive_stream :: proc(c: ^Connection, f: Stream_Frame) -> Connection_Error {
 	contiguous := frontier
 
 	if lo <= frontier && end > frontier {
-		contiguous =
-			end +
-			u64(win_run(c, b, .Recv, PRESENT, end, int(b.recv_base + window - end), true))
+		contiguous = end
+	}
+
+	if lo <= frontier && end > frontier && b.held[.Recv] > 0 {
+		contiguous += u64(win_run(c, b, .Recv, PRESENT, end, int(b.recv_base + window - end), true))
 	}
 
 	if !win_reserve(c, b, .Recv, lo, end, lo <= frontier && end > frontier) {
@@ -1885,7 +1887,7 @@ pool_next :: proc(block: []u8) -> u32 {
 	return u32(block[0]) | u32(block[1]) << 8 | u32(block[2]) << 16 | u32(block[3]) << 24
 }
 
-pool_block :: proc(p: ^Stream_Pool, entry: u32) -> []u8 {
+pool_block :: #force_inline proc(p: ^Stream_Pool, entry: u32) -> []u8 {
 	assert(entry != 0)
 
 	if p.store.pool != nil {
@@ -2039,7 +2041,7 @@ pool_spares :: proc(c: ^Connection, d: Direction) -> int {
 	return min(room, store.spares)
 }
 
-win_ring :: proc(c: ^Connection, b: ^Buf, d: Direction) -> []u32 {
+win_ring :: #force_inline proc(c: ^Connection, b: ^Buf, d: Direction) -> []u32 {
 	p := &c.streams
 	index := buf_index(c, b)
 	group := p.rings[index / POOL_RING_RECORDS]
@@ -2147,7 +2149,7 @@ win_ring_drop :: proc(c: ^Connection, group: int) {
 	pool_ring_give(p, rings)
 }
 
-win_base :: proc(b: ^Buf, d: Direction) -> (u64, ^int) {
+win_base :: #force_inline proc(b: ^Buf, d: Direction) -> (u64, ^int) {
 	if d == .Send {
 		return b.send_base, &b.send_head
 	}
@@ -2155,7 +2157,7 @@ win_base :: proc(b: ^Buf, d: Direction) -> (u64, ^int) {
 	return b.recv_base, &b.recv_head
 }
 
-win_slot :: proc(c: ^Connection, b: ^Buf, d: Direction, ring: []u32, k: u64) -> int {
+win_slot :: #force_inline proc(c: ^Connection, b: ^Buf, d: Direction, ring: []u32, k: u64) -> int {
 	base, head := win_base(b, d)
 	first := base >> c.streams.shift
 
@@ -2215,6 +2217,10 @@ win_missing :: proc(c: ^Connection, b: ^Buf, d: Direction, lo, hi: u64) -> int {
 		}
 
 		return missing
+	}
+
+	if b.held[d] == 0 {
+		return int(last - first + 1)
 	}
 
 	return win_missing_walk(c, b, d, first, last)
@@ -2316,6 +2322,13 @@ win_advance :: proc(c: ^Connection, b: ^Buf, d: Direction, to: u64) {
 }
 
 win_clear :: proc(c: ^Connection, b: ^Buf, d: Direction) {
+	_, head := win_base(b, d)
+
+	if b.held[d] == 0 {
+		head^ = 0
+		return
+	}
+
 	ring := win_ring(c, b, d)
 
 	for &entry in ring {
@@ -2335,8 +2348,6 @@ win_clear :: proc(c: ^Connection, b: ^Buf, d: Direction) {
 	}
 
 	assert(b.held[d] == 0)
-
-	_, head := win_base(b, d)
 	head^ = 0
 }
 
@@ -2370,7 +2381,7 @@ win_read :: proc(c: ^Connection, b: ^Buf, d: Direction, off: u64, dst: []u8) {
 	}
 }
 
-win_bitmap :: proc(c: ^Connection, block: []u8, which: Bits) -> []u8 {
+win_bitmap :: #force_inline proc(c: ^Connection, block: []u8, which: Bits) -> []u8 {
 	size := c.streams.block
 	at := size + int(which) * (size / 8)
 
