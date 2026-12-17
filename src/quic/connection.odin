@@ -171,7 +171,7 @@ Buf :: struct {
 	held:                                                           [Direction]int,
 	send_acked:                                                     int,
 	recv_held:                                                      int,
-	recv_base, recv_final:                                          u64,
+	recv_base, recv_final, recv_written:                            u64,
 	send_limit:                                                     u64,
 	recv_credit:                                                    u64,
 	blocked_at:                                                     u64,

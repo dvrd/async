@@ -1832,6 +1832,7 @@ pool_store_take :: proc(p: ^Stream_Pool) -> u32 {
 		return 0
 	}
 
+	mem.zero(block, size_of(budget.Block_Link))
 	at := intrinsics.ptr_sub(block, p.store.base)
 	assert(at >= 0 && at % p.stride == 0)
 	return u32(at / p.stride + 1)
@@ -1978,11 +1979,19 @@ pool_grow :: proc(p: ^Stream_Pool) -> u32 {
 	return p.fresh
 }
 
-pool_give :: proc(p: ^Stream_Pool, d: Direction, entry: u32) {
+pool_give :: proc(p: ^Stream_Pool, d: Direction, entry: u32, written: int) {
 	assert(p.held[d] > 0)
+	assert(written >= 0 && written <= p.block)
 
 	block := pool_block(p, entry)
-	crypto.zero_explicit(raw_data(block), len(block))
+	bits := (written + 7) / 8
+	intrinsics.mem_zero_volatile(raw_data(block), written)
+	intrinsics.mem_zero_volatile(&block[p.block], bits)
+	intrinsics.mem_zero_volatile(&block[p.block + p.block / 8], bits)
+	intrinsics.atomic_thread_fence(.Seq_Cst)
+	when ODIN_TEST {
+		assert(mem.check_zero(block), "a stream block was given back with octets past its writes")
+	}
 
 	if p.store.pool != nil {
 		p.held[d] -= 1
@@ -2309,7 +2318,7 @@ win_advance :: proc(c: ^Connection, b: ^Buf, d: Direction, to: u64) {
 	for _ in 0 ..< int(steps) {
 		ack_step()
 		if ring[head^] != 0 {
-			pool_give(p, d, ring[head^])
+			pool_give(p, d, ring[head^], p.block)
 			ring[head^] = 0
 
 			if win_ring_count(c, b, d, -1) {
@@ -2329,16 +2338,22 @@ win_clear :: proc(c: ^Connection, b: ^Buf, d: Direction) {
 		return
 	}
 
+	p := &c.streams
 	ring := win_ring(c, b, d)
+	base, _ := win_base(b, d)
+	top := b.send_base + u64(b.n) if d == .Send else b.recv_written
 
-	for &entry in ring {
+	for &entry, at in ring {
 		if b.held[d] == 0 {
 			break
 		}
 
 		ack_step()
 		if entry != 0 {
-			pool_give(&c.streams, d, entry)
+			k := (base >> p.shift) + u64((at - head^ + len(ring)) % len(ring))
+			start := k << p.shift
+			written := int(min(top - min(top, start), u64(p.block)))
+			pool_give(p, d, entry, written)
 			entry = 0
 
 			if win_ring_count(c, b, d, -1) {
@@ -2351,8 +2366,15 @@ win_clear :: proc(c: ^Connection, b: ^Buf, d: Direction) {
 	head^ = 0
 }
 
+win_written :: proc(b: ^Buf, d: Direction, end: u64) {
+	if d == .Recv {
+		b.recv_written = max(b.recv_written, end)
+	}
+}
+
 win_write :: proc(c: ^Connection, b: ^Buf, d: Direction, off: u64, src: []u8) {
 	done := 0
+	win_written(b, d, off + u64(len(src)))
 
 	for done < len(src) {
 		block, at, count := win_segment(c, b, d, off + u64(done), len(src) - done)
@@ -2471,6 +2493,10 @@ win_set :: proc(
 	n: int,
 	value: bool,
 ) -> int {
+	if value {
+		win_written(b, d, off + u64(n))
+	}
+
 	done, changed := 0, 0
 
 	for done < n {

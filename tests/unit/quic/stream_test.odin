@@ -2049,3 +2049,49 @@ stream_pool_rings_come_from_the_store_and_go_back :: proc(t: ^testing.T) {
 	testing.expect_value(t, budget.block_pool_out(&rings), 0)
 	testing.expect_value(t, budget.block_pool_out(&blocks), 0)
 }
+
+@(test)
+stream_blocks_are_wiped_up_to_their_highest_write :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	windows := Stream_Windows {
+		send      = 4 * POOL_BLOCK,
+		recv      = 4 * POOL_BLOCK,
+		send_pool = 4 * POOL_BLOCK,
+		recv_pool = 4 * POOL_BLOCK,
+		allocator = context.allocator,
+	}
+	testing.expect_value(t, pool_setup(c, windows, 1 << 20), Connection_Error.None)
+	defer pool_release(c)
+	b := &c.bufs[3]
+	b.used = true
+	block := u64(POOL_BLOCK)
+	data: [300]u8
+	for &v, i in data {
+		v = u8(i % 251 + 1)
+	}
+
+	testing.expect(t, win_reserve(c, b, .Recv, 0, 2 * block))
+	lo := block + 400
+	win_write(c, b, .Recv, lo, data[:])
+	win_set(c, b, .Recv, PRESENT, lo, len(data), true)
+	win_write(c, b, .Recv, 10, data[:20])
+	win_set(c, b, .Recv, PRESENT, 10, 20, true)
+	entries: [2]u32
+	ring := win_ring(c, b, .Recv)
+	copy(entries[:], ring[:2])
+	win_clear(c, b, .Recv)
+
+	for entry in entries {
+		raw := pool_block(&c.streams, entry)
+		testing.expect(t, mem.check_zero(raw[4:]), "a block given back keeps none of its octets")
+	}
+
+	testing.expect(t, win_reserve(c, b, .Send, 0, block))
+	win_write(c, b, .Send, 0, data[:100])
+	b.n = 100
+	win_set(c, b, .Send, .Retry, 0, 100, true)
+	send := win_ring(c, b, .Send)[0]
+	send_advance(c, b, 100)
+	testing.expect(t, mem.check_zero(pool_block(&c.streams, send)[4:]), "the send block is wiped")
+}
