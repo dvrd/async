@@ -227,7 +227,7 @@ H3_Server :: struct {
 	_records:    [dynamic]^H3_Record,
 	_handling:   ^H3_Record,
 	_frees:      u64,
-	_handlers:   map[u64]int,
+	_handlers:   H3_Handler_Table,
 	_started:    int,
 	_generation: u64,
 	_port:       int,
@@ -387,6 +387,16 @@ h3_server_open :: proc(
 	}
 
 	l._records = make([dynamic]^H3_Record, settings.allocator)
+	connections := settings.max_connections if settings.max_connections != 0 else
+		H3_DEFAULT_CONNECTIONS
+
+	if failed := h3_handler_table_init(&l._handlers, connections, settings.allocator);
+	   failed != nil {
+		delete(l._records)
+		l^ = {}
+		return failed
+	}
+
 	live.on_request = h3_on_request
 	live.on_request_user = l
 	live.on_request_release = h3_on_release
@@ -409,6 +419,7 @@ h3_server_open :: proc(
 	if !listening {
 		http3.listener_close(&l._live)
 		delete(l._records)
+		h3_handler_table_destroy(&l._handlers, settings.allocator)
 		l^ = {}
 		return net.Bind_Error.Unknown
 	}
@@ -424,6 +435,7 @@ h3_server_open :: proc(
 	if watched != nil {
 		http3.listener_close(&l._live)
 		delete(l._records)
+		h3_handler_table_destroy(&l._handlers, settings.allocator)
 		l^ = {}
 		return watched
 	}
@@ -433,6 +445,7 @@ h3_server_open :: proc(
 	if adopt_error != nil {
 		http3.listener_close(&l._live)
 		delete(l._records)
+		h3_handler_table_destroy(&l._handlers, settings.allocator)
 		l^ = {}
 		return error_from_runtime(adopt_error)
 	}
@@ -443,6 +456,7 @@ h3_server_open :: proc(
 		http3.listener_close(&l._live)
 		_ = close(adopted)
 		delete(l._records)
+		h3_handler_table_destroy(&l._handlers, settings.allocator)
 		l^ = {}
 		return signal_error
 	}
@@ -911,7 +925,7 @@ h3_server_destroy :: proc(l: ^H3_Server) {
 	context.allocator = l._config.allocator
 	budget.block_pool_destroy(&l._blocks)
 	delete(l._records)
-	delete(l._handlers)
+	h3_handler_table_destroy(&l._handlers, l._config.allocator)
 	delete(l._shards)
 	if l._signal != {} {
 		signal_detach(l._signal)
@@ -2245,8 +2259,130 @@ h3_exchange_moved :: proc(rec: ^H3_Record) -> bool {
 	return have
 }
 
+H3_Handler_Table :: struct {
+	entries: []H3_Handler_Count,
+	used:    int,
+}
+
+H3_Handler_Count :: struct {
+	connection: u64,
+	count:      int,
+}
+
+H3_HANDLER_TABLE_MIN :: 64
+H3_HANDLER_TABLE_RESERVED :: 4096
+
+h3_handler_table_init :: proc(
+	t: ^H3_Handler_Table,
+	connections: int,
+	allocator: mem.Allocator,
+) -> mem.Allocator_Error {
+	size := H3_HANDLER_TABLE_MIN
+
+	for size < 2 * min(connections, H3_HANDLER_TABLE_RESERVED) {
+		size *= 2
+	}
+
+	t.entries = make([]H3_Handler_Count, size, allocator) or_return
+	t.used = 0
+	return nil
+}
+
+h3_handler_table_destroy :: proc(t: ^H3_Handler_Table, allocator: mem.Allocator) {
+	delete(t.entries, allocator)
+	t^ = {}
+}
+
+h3_handler_home :: proc(t: ^H3_Handler_Table, connection: u64) -> int {
+	return int((connection * 0x9e3779b97f4a7c15) >> 32) & (len(t.entries) - 1)
+}
+
+h3_handler_find :: proc(t: ^H3_Handler_Table, connection: u64) -> int {
+	assert(connection != 0)
+	if t.used == 0 {
+		return -1
+	}
+
+	mask := len(t.entries) - 1
+
+	for at := h3_handler_home(t, connection); t.entries[at].connection != 0; at = (at + 1) & mask {
+		if t.entries[at].connection == connection {
+			return at
+		}
+	}
+
+	return -1
+}
+
+h3_handler_insert :: proc(
+	t: ^H3_Handler_Table,
+	connection: u64,
+	allocator: mem.Allocator,
+) -> (
+	int,
+	bool,
+) {
+	assert(connection != 0)
+	if 2 * (t.used + 1) > len(t.entries) {
+		grown: H3_Handler_Table
+		size := max(2 * len(t.entries), H3_HANDLER_TABLE_MIN)
+		entries, failed := make([]H3_Handler_Count, size, allocator)
+
+		if failed != nil {
+			return -1, false
+		}
+
+		grown.entries = entries
+		for entry in t.entries {
+			if entry.connection != 0 {
+				grown.entries[h3_handler_place(&grown, entry.connection)].count = entry.count
+			}
+		}
+
+		assert(grown.used == t.used)
+		delete(t.entries, allocator)
+		t^ = grown
+	}
+
+	return h3_handler_place(t, connection), true
+}
+
+h3_handler_place :: proc(t: ^H3_Handler_Table, connection: u64) -> int {
+	assert(2 * (t.used + 1) <= len(t.entries))
+	mask := len(t.entries) - 1
+	at := h3_handler_home(t, connection)
+
+	for t.entries[at].connection != 0 {
+		assert(t.entries[at].connection != connection)
+		at = (at + 1) & mask
+	}
+
+	t.entries[at] = { connection = connection }
+	t.used += 1
+	return at
+}
+
+h3_handler_remove :: proc(t: ^H3_Handler_Table, at: int) {
+	mask := len(t.entries) - 1
+	hole := at
+
+	for next := (hole + 1) & mask; t.entries[next].connection != 0; next = (next + 1) & mask {
+		home := h3_handler_home(t, t.entries[next].connection)
+
+		if (next - home) & mask >= (next - hole) & mask {
+			t.entries[hole] = t.entries[next]
+			hole = next
+		}
+	}
+
+	t.entries[hole] = {}
+	t.used -= 1
+}
+
 h3_connection_handlers :: proc(l: ^H3_Server, connection: u64) -> int {
-	return l._handlers[connection] if l._handlers != nil else 0
+	at := h3_handler_find(&l._handlers, connection)
+
+	return l._handlers.entries[at].count if at >= 0 else 0
 }
 
 h3_connection_handlers_scan :: proc(l: ^H3_Server, connection: u64) -> int {
@@ -2266,17 +2402,19 @@ h3_handler_started :: proc(l: ^H3_Server, rec: ^H3_Record) -> bool {
 		return true
 	}
 
-	if l._handlers == nil {
-		l._handlers = make(map[u64]int, l._config.allocator)
+	at := h3_handler_find(&l._handlers, rec.connection)
+
+	if at < 0 {
+		inserted, ok := h3_handler_insert(&l._handlers, rec.connection, l._config.allocator)
+
+		if !ok {
+			return false
+		}
+
+		at = inserted
 	}
 
-	_, count, _, entered := map_entry(&l._handlers, rec.connection)
-
-	if entered != nil {
-		return false
-	}
-
-	count^ += 1
+	l._handlers.entries[at].count += 1
 	l._started += 1
 	rec.counted = true
 
@@ -2291,12 +2429,14 @@ h3_handler_finished :: proc(l: ^H3_Server, rec: ^H3_Record) {
 	rec.counted = false
 	l._started -= 1
 	assert(l._started >= 0)
-	left := l._handlers[rec.connection] - 1
+	at := h3_handler_find(&l._handlers, rec.connection)
+	assert(at >= 0)
+	entry := &l._handlers.entries[at]
+	entry.count -= 1
+	assert(entry.count >= 0)
 
-	if left > 0 {
-		l._handlers[rec.connection] = left
-	} else {
-		delete_key(&l._handlers, rec.connection)
+	if entry.count == 0 {
+		h3_handler_remove(&l._handlers, at)
 	}
 }
 

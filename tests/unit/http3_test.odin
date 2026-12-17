@@ -299,9 +299,9 @@ h3_handlers_per_connection_stay_within_the_stream_limit :: proc(t: ^testing.T) {
 		for len(l._records) > 0 {
 			h3_record_free(&l, l._records[0])
 		}
-		testing.expect_value(t, len(l._handlers), 0)
+		testing.expect_value(t, l._handlers.used, 0)
 		delete(l._records)
-		delete(l._handlers)
+		h3_handler_table_destroy(&l._handlers, context.allocator)
 	}
 	requests := make([]http3.Server_Request, limit + 2)
 	defer delete(requests)
@@ -378,7 +378,7 @@ h3_server_stop_closes_and_frees_every_record :: proc(t: ^testing.T) {
 	testing.expect_value(t, closed, COUNT)
 	testing.expect_value(t, len(l._records), 0)
 	delete(l._records)
-	delete(l._handlers)
+	h3_handler_table_destroy(&l._handlers, context.allocator)
 	budget.block_pool_destroy(&l._blocks)
 	testing.expect_value(t, track.current_memory_allocated, 0)
 }
@@ -495,7 +495,7 @@ h3_bare_listener_free :: proc(l: ^H3_Server) {
 		h3_record_free(l, l._records[0])
 	}
 	delete(l._records)
-	delete(l._handlers)
+	h3_handler_table_destroy(&l._handlers, context.allocator)
 	budget.block_pool_destroy(&l._blocks)
 }
 
@@ -683,7 +683,7 @@ h3_record_open_survives_a_refused_append :: proc(t: ^testing.T) {
 	}
 	l._records = make([dynamic]^H3_Record, mem.Allocator{fail_allocate, &state})
 	defer delete(l._records)
-	defer delete(l._handlers)
+	defer h3_handler_table_destroy(&l._handlers, context.allocator)
 	r := http3.Server_Request {
 		connection = 7,
 		method     = "GET",
@@ -1248,7 +1248,7 @@ h3_request_refused_503_when_no_record_block_is_left :: proc(t: ^testing.T) {
 	defer budget.block_pool_destroy(&l._blocks)
 	l._records = make([dynamic]^H3_Record)
 	defer delete(l._records)
-	defer delete(l._handlers)
+	defer h3_handler_table_destroy(&l._handlers, context.allocator)
 	requests: [3]http3.Server_Request
 	response: http3.Server_Response
 
@@ -1290,7 +1290,7 @@ h3_record_blocks_go_back_wiped :: proc(t: ^testing.T) {
 	defer budget.block_pool_destroy(&l._blocks)
 	l._records = make([dynamic]^H3_Record)
 	defer delete(l._records)
-	defer delete(l._handlers)
+	defer h3_handler_table_destroy(&l._handlers, context.allocator)
 	r := http3.Server_Request {
 		connection = 1,
 		method     = "GET",
@@ -1399,7 +1399,7 @@ h3_handlers_are_bounded_across_closed_connections :: proc(t: ^testing.T) {
 		}
 		testing.expect_value(t, l._started, 0)
 		delete(l._records)
-		delete(l._handlers)
+		h3_handler_table_destroy(&l._handlers, context.allocator)
 	}
 	requests: [7]http3.Server_Request
 	response: http3.Server_Response
@@ -1742,4 +1742,54 @@ h3_record_marks_its_connection_through_the_request :: proc(t: ^testing.T) {
 		h3_record_mark(rec)
 		testing.expect(t, !live.marked, "a released request reached its connection")
 	})
+}
+
+@(test)
+h3_handler_table_counts_as_a_map_counts :: proc(t: ^testing.T) {
+	table: H3_Handler_Table
+	defer h3_handler_table_destroy(&table, context.allocator)
+	testing.expect(t, h3_handler_table_init(&table, 8, context.allocator) == nil)
+	testing.expect_value(t, len(table.entries), H3_HANDLER_TABLE_MIN)
+	model := make(map[u64]int)
+	defer delete(model)
+	state := u64(0x2545f4914f6cdd1d)
+
+	for step in 0 ..< 20_000 {
+		state ~= state << 13
+		state ~= state >> 7
+		state ~= state << 17
+		connection := state % 300 + 1
+		if step % 7 == 0 {
+			connection = u64(step % 5) << 32 + 1
+		}
+
+		at := h3_handler_find(&table, connection)
+		testing.expect_value(t, at >= 0, connection in model)
+		if state & 1 == 0 {
+			if at < 0 {
+				inserted, ok := h3_handler_insert(&table, connection, context.allocator)
+				testing.expect(t, ok)
+				at = inserted
+			}
+
+			table.entries[at].count += 1
+			model[connection] += 1
+		} else if at >= 0 {
+			table.entries[at].count -= 1
+			model[connection] -= 1
+			if table.entries[at].count == 0 {
+				h3_handler_remove(&table, at)
+				delete_key(&model, connection)
+			}
+		}
+
+		testing.expect_value(t, table.used, len(model))
+	}
+
+	for connection, count in model {
+		at := h3_handler_find(&table, connection)
+		testing.expect(t, at >= 0 && table.entries[at].count == count)
+	}
+
+	testing.expect(t, 2 * table.used <= len(table.entries))
 }

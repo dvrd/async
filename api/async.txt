@@ -2399,8 +2399,16 @@ internal	H3_Field	target	struct
 internal	H3_Field.name	field	string
 internal	H3_Field.value	field	string
 internal	H3_Field.never_indexed	field	bool
+internal	H3_HANDLER_TABLE_MIN	const	untyped integer
+internal	H3_HANDLER_TABLE_RESERVED	const	untyped integer
 internal	H3_HANDLER_YIELDS	const	untyped integer
 internal	H3_Handler	type	#type proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result
+internal	H3_Handler_Count	struct	struct
+internal	H3_Handler_Count.connection	field	u64
+internal	H3_Handler_Count.count	field	int
+internal	H3_Handler_Table	struct	struct
+internal	H3_Handler_Table.entries	field	[]H3_Handler_Count
+internal	H3_Handler_Table.used	field	int
 internal	H3_Held_Block	alias	http3_api.Held_Block
 internal	H3_Held_Block	target	struct
 internal	H3_Held_Block.request	field	^Server_Request
@@ -4155,8 +4163,15 @@ internal	h3_exchange_trailers	proc	proc(x: ^H3_Exchange) -> []http.Header
 internal	h3_exchange_write	proc	proc(x: ^H3_Exchange, data: []u8) -> (int, Error)
 internal	h3_failure_cause	proc	proc(f: H3_Failure_Detail) -> Error
 internal	h3_forward	proc	proc(user: rawptr, shard: int, packet: []u8, from: net.Endpoint, metadata: net.UDP_Metadata) -> bool
+internal	h3_handler_find	proc	proc(t: ^H3_Handler_Table, connection: u64) -> int
 internal	h3_handler_finished	proc	proc(l: ^H3_Server, rec: ^H3_Record)
+internal	h3_handler_home	proc	proc(t: ^H3_Handler_Table, connection: u64) -> int
+internal	h3_handler_insert	proc	proc(t: ^H3_Handler_Table, connection: u64, allocator: mem.Allocator) -> (int, bool)
+internal	h3_handler_place	proc	proc(t: ^H3_Handler_Table, connection: u64) -> int
+internal	h3_handler_remove	proc	proc(t: ^H3_Handler_Table, at: int)
 internal	h3_handler_started	proc	proc(l: ^H3_Server, rec: ^H3_Record) -> bool
+internal	h3_handler_table_destroy	proc	proc(t: ^H3_Handler_Table, allocator: mem.Allocator)
+internal	h3_handler_table_init	proc	proc(t: ^H3_Handler_Table, connections: int, allocator: mem.Allocator) -> mem.Allocator_Error
 internal	h3_handlers_max	proc	proc(config: H3_Server_Config) -> int
 internal	h3_keeper_arm	proc	proc(p: ^H3_Pool, r: ^Runtime)
 internal	h3_keeper_cancel	proc	proc(data: rawptr) -> Resume_Result
