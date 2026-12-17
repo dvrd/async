@@ -3020,8 +3020,14 @@ h1_server_waits_for_its_request_blocks :: proc(t: ^testing.T) {
 		first, count := budget.block_slots_thread(starving.region, REQUEST_BLOCK_BYTES)
 		testing.expect_value(t, count, 2)
 		second := first.next
+		looks := sync.atomic_load(&starving.pool.stats.exhausted)
 		budget.block_overflow_give(&starving.overflow, first)
-		time.sleep(50 * time.Millisecond)
+		for _ in 0 ..< 1000 {
+			if sync.atomic_load(&starving.pool.stats.exhausted) > looks {
+				break
+			}
+			time.sleep(5 * time.Millisecond)
+		}
 		stats := h1_server_stats(&starving.f.conn)
 		testing.expect_value(t, stats.requests, u64(0))
 		testing.expect_value(t, stats.starved, u64(1))

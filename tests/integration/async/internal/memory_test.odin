@@ -982,6 +982,7 @@ Pool_Trickle :: struct {
 	inner: net.Connection,
 	chunk: int,
 	gap:   time.Duration,
+	due:   time.Tick,
 	on:    bool,
 }
 
@@ -1004,7 +1005,9 @@ pool_trickle_connection :: proc(p: ^Pool_Trickle) -> net.Connection {
 					if error != nil do return at + sent, error
 					sent += n
 				}
-				time.sleep(p.gap)
+				if p.due == {} do p.due = time.tick_now()
+				p.due = time.tick_add(p.due, p.gap)
+				time.sleep(max(time.tick_diff(time.tick_now(), p.due), 0))
 			}
 			return len(src), nil
 		},
@@ -1144,6 +1147,10 @@ pool_pressure_run :: proc(
 		testing.expect(t, sync.sema_wait_with_timeout(&u.done, 90 * time.Second), "an uploader ended")
 		thread.join(threads[i])
 		thread.destroy(threads[i])
+	}
+	for _ in 0 ..< 6000 {
+		if server_memory(&run.s).record_evictions > 0 do break
+		time.sleep(10 * time.Millisecond)
 	}
 	testing.expect(t, server_memory(&run.s).record_evictions > 0, "no holder was cut")
 	server_shutdown(&run.s, deadline_after(&r, time.Second))
