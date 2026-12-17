@@ -42,6 +42,16 @@ table_init :: proc(table: ^Table, capacity_bytes: u32, allocator: mem.Allocator)
 	return {}
 }
 
+table_reserve :: proc(table: ^Table) -> Error {
+	capacity := int(table._capacity)
+
+	if capacity == 0 {
+		return {}
+	}
+
+	return table_grow(table, capacity, capacity / 32)
+}
+
 TABLE_INITIAL_BYTES :: 256
 TABLE_INITIAL_ENTRIES :: 8
 

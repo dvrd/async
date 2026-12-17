@@ -236,7 +236,7 @@ main :: proc() {
 		o.h3,
 		o.workers,
 		required,
-		async.server_connection_stride(shape.protocols, shape.tls),
+		async.server_connection_stride(shape),
 	)
 
 	if site.options.limit == 0 {

@@ -1,6 +1,7 @@
 package async
 
 import "base:intrinsics"
+import "base:sanitizer"
 import "core:crypto"
 import "core:mem"
 import "core:strconv"
@@ -73,7 +74,9 @@ H2_Server_Config :: struct {
 	blocks:                  ^budget.Block_Pool,
 	lifetime_pairs:          ^budget.Block_Pool,
 	buffers:                 ^budget.Block_Pool,
+	reserve_tables:          bool,
 	allocator:               mem.Allocator,
+	request_allocator:       mem.Allocator,
 }
 
 H2_Server :: struct {
@@ -224,6 +227,8 @@ h2_server_begin :: proc(
 		promise_policy          = .Decline,
 		enable_connect_protocol = settings.enable_connect_protocol,
 		lifetime_pairs          = settings.lifetime_pairs,
+		reserve_tables          = settings.reserve_tables,
+		stream_allocator        = settings.request_allocator,
 	}
 
 	driver := H2_Driver_Config {
@@ -241,6 +246,7 @@ h2_server_begin :: proc(
 		tunnels          = slots,
 		buffers          = settings.buffers,
 		allocator        = settings.allocator,
+		data_allocator   = settings.request_allocator,
 	}
 
 	hooks := H2_Driver_Hooks {
@@ -1087,7 +1093,7 @@ h2_tunnel_write :: proc(t: ^H2_Tunnel, data: []u8) -> (int, Error) {
 	}
 
 	amount := min(len(data), room)
-	chunk, copied := owned.copy_bounded(data[:amount], amount, d.allocator)
+	chunk, copied := owned.copy_bounded(data[:amount], amount, h2_driver_data_allocator(d))
 
 	if copied != nil {
 		cause, _ := copied.(mem.Allocator_Error)
@@ -1143,7 +1149,7 @@ h2_tunnel_finish :: proc(t: ^H2_Tunnel) -> Error {
 
 	d := state.driver
 	empty: owned.Chunk
-	empty, _ = owned.copy_bounded(nil, 0, d.allocator)
+	empty, _ = owned.copy_bounded(nil, 0, h2_driver_data_allocator(d))
 	sent := http2.connection_send_data(&d.engine, state.handle, &empty, true)
 
 	if sent != nil {
@@ -1279,6 +1285,7 @@ H2_Driver_Config :: struct {
 	tunnels:                                  int,
 	buffers:                                  ^budget.Block_Pool,
 	allocator:                                mem.Allocator,
+	data_allocator:                           mem.Allocator,
 }
 
 H2_Driver :: struct {
@@ -1288,6 +1295,7 @@ H2_Driver :: struct {
 	runtime:                                    ^Runtime,
 	task:                                       ^Task,
 	allocator:                                  mem.Allocator,
+	data_allocator:                             mem.Allocator,
 	limits:                                     H2_Limits,
 	hooks:                                      H2_Driver_Hooks,
 	signal:                                     Signal,
@@ -1394,6 +1402,7 @@ h2_driver_init :: proc(
 		runtime          = task.runtime,
 		task             = task,
 		allocator        = allocator,
+		data_allocator   = config.data_allocator,
 		limits           = config.limits,
 		hooks            = hooks,
 		idle_timeout     = config.idle_timeout,
@@ -1726,7 +1735,7 @@ h2_driver_remember :: proc(d: ^H2_Driver, handle: http2.Stream_Handle) -> bool {
 	if d.reap_count == len(d.reap) && len(d.reap) < d.reap_max {
 		rejected := budget_rejections(d.allocator)
 
-		if !h2_grow(&d.reap, min(2 * len(d.reap), d.reap_max), d.allocator) {
+		if !h2_grow(&d.reap, min(max(H2_REAP_INITIAL, 2 * len(d.reap)), d.reap_max), d.allocator) {
 			failure, refusal := allocation_failure_budget(d.allocator, .Out_Of_Memory, rejected)
 
 			if refusal != .None && d.budget_failure == .None {
@@ -1845,6 +1854,14 @@ h2_driver_ingress_take :: proc(d: ^H2_Driver) -> bool {
 	return true
 }
 
+h2_driver_data_allocator :: proc(d: ^H2_Driver) -> mem.Allocator {
+	if d.data_allocator.procedure != nil {
+		return d.data_allocator
+	}
+
+	return d.allocator
+}
+
 h2_driver_scratch_take :: proc(user: rawptr) -> []u8 {
 	d := cast(^H2_Driver)user
 
@@ -1955,6 +1972,91 @@ h2_server_buffer_bytes :: proc(config: H2_Server_Config) -> int {
 
 	return h2_buffer_bytes(limits)
 }
+
+h2_server_heap_bytes :: proc(config: H2_Server_Config, tls: bool) -> int {
+	_, limits, valid := h2_server_config_resolve(config)
+
+	if !valid {
+		return 0
+	}
+
+	slots := max(2, 2 * limits.streams)
+	engine := h2_engine_heap_bytes(limits, slots)
+	driver := h2_heap_block(min(H2_FIELDS_INITIAL, limits.header_fields + 3) * size_of(hpack.Field))
+	driver += h2_heap_block(min(H2_NAMES_INITIAL, max(limits.header_list_bytes, 256)))
+	driver += h2_heap_block(min(H2_REAP_INITIAL, slots) * size_of(http2.Stream_Handle))
+	server := h2_heap_block(min(H2_REQUESTS_INITIAL, slots) * size_of(^H2_Server_Stream))
+	server += h2_heap_block(2 * slots * size_of(^H2_Server_Stream))
+	ingress := 0
+
+	if !tls {
+		ingress = h2_heap_block(max(config.ingress_bytes, H2_DEFAULT_INGRESS))
+	}
+
+	bytes := engine + driver + server + ingress + H2_HEAP_HEADROOM
+
+	return (bytes + BUDGET_BLOCK_ALIGNMENT - 1) &~ (BUDGET_BLOCK_ALIGNMENT - 1)
+}
+
+H2_HEAP_HEADROOM :: 2 * mem.Kilobyte
+
+h2_heap_block :: proc(bytes: int) -> int {
+	return budget.SLOT_HEAP_HEADER + budget.slot_heap_round(max(bytes, 1))
+}
+
+h2_engine_heap_bytes :: proc(limits: H2_Limits, slots: int) -> int {
+	region, allocation := mem.alloc_bytes(
+		H2_ENGINE_PROBE_BYTES,
+		BUDGET_BLOCK_ALIGNMENT,
+		context.allocator,
+	)
+
+	if allocation != nil {
+		return 0
+	}
+
+	defer {
+		sanitizer.address_unpoison(region)
+		mem.free_bytes(region, context.allocator)
+	}
+
+	heap: budget.Slot_Heap
+	budget.slot_heap_init(&heap, region)
+	pairs: budget.Block_Pool
+	source := http2.Buffer_Source {
+		take = proc(user: rawptr) -> []u8 { return nil },
+		give = proc(user: rawptr, buffer: []u8, written: int) {},
+	}
+
+	options := http2.Engine_Options {
+		lifetime_pairs      = &pairs,
+		scratch             = source,
+		sections            = source,
+		max_stream_capacity = slots,
+		control_frame_bytes = 256,
+		header_sections     = 4,
+		enable_push         = false,
+		promise_policy      = .Decline,
+		reserve_tables      = true,
+	}
+
+	config := http2.Config {
+		role                    = .Server,
+		limits                  = limits,
+		initial_stream_capacity = min(H2_STREAMS_INITIAL, slots),
+	}
+
+	engine: http2.Connection
+
+	if http2.connection_init(&engine, config, options, budget.slot_heap_allocator(&heap)) != nil {
+		return 0
+	}
+
+	_ = http2.connection_destroy(&engine)
+	return heap.peak
+}
+
+H2_ENGINE_PROBE_BYTES :: 1 * mem.Megabyte
 
 h2_driver_ingress_give :: proc(d: ^H2_Driver) {
 	if d.ingress == nil {
@@ -2104,8 +2206,16 @@ h2_driver_feed :: proc(d: ^H2_Driver) -> bool {
 		d.fed_yield = true
 	}
 
-	if fed.status == .Backpressure && fed.reason == .Metadata && h2_driver_grow(d) {
-		progress = true
+	if fed.status == .Backpressure && fed.reason == .Metadata {
+		if h2_driver_grow(d) || h2_driver_reap(d) {
+			progress = true
+		} else if http2.connection_refuse_growth(&d.engine) {
+			progress = true
+		}
+	}
+
+	if fed.status == .Backpressure && fed.reason == .Buffer && d.buffer != nil {
+		d.yield = true
 	}
 
 	if fed.status == .Backpressure && fed.reason == .Buffer && d.buffer != nil {
@@ -2143,7 +2253,41 @@ h2_driver_grow :: proc(d: ^H2_Driver) -> bool {
 
 	capacity := min(stats.max_stream_capacity, max(2 * stats.metadata_capacity, 1))
 
+	reap := min(capacity, d.reap_max)
+
+	if len(d.reap) < reap && !h2_grow(&d.reap, reap, d.allocator) {
+		return false
+	}
+
 	return http2.connection_reserve_streams(&d.engine, capacity) == nil
+}
+
+h2_driver_trim :: proc(d: ^H2_Driver) {
+	_ = http2.connection_trim(&d.engine)
+
+	if d.reap_count == 0 && len(d.reap) > H2_REAP_INITIAL {
+		delete(d.reap, d.allocator)
+		d.reap, _ = make([]http2.Stream_Handle, min(H2_REAP_INITIAL, d.reap_max), d.allocator)
+	}
+
+	if d.tunnels_high == 0 && len(d.tunnels) > 0 {
+		delete(d.tunnels, d.allocator)
+		d.tunnels = nil
+	}
+}
+
+h2_server_trim :: proc(s: ^H2_Server) {
+	if s._high > 0 {
+		return
+	}
+
+	h2_driver_trim(&s._driver)
+
+	if len(s._requests) > H2_REQUESTS_INITIAL {
+		delete(s._requests, s._config.allocator)
+		s._requests, _ = make([]^H2_Server_Stream, H2_REQUESTS_INITIAL, s._config.allocator)
+		s._slot_from = 0
+	}
 }
 
 h2_driver_sink :: proc(user: rawptr, event: ^http2.Event_Payload) {
@@ -3325,7 +3469,9 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 
 	if slot < 0 && len(s._requests) < s._requests_max {
 		slot = len(s._requests)
-		if !h2_grow(&s._requests, min(2 * len(s._requests), s._requests_max), s._config.allocator) {
+		grown := min(max(H2_REQUESTS_INITIAL, 2 * len(s._requests)), s._requests_max)
+
+		if !h2_grow(&s._requests, grown, s._config.allocator) {
 			return false
 		}
 	}
@@ -3412,8 +3558,16 @@ h2_server_free_slot :: proc(s: ^H2_Server) -> int {
 	return -1
 }
 
+h2_server_request_allocator :: proc(s: ^H2_Server) -> mem.Allocator {
+	if s._config.request_allocator.procedure != nil {
+		return s._config.request_allocator
+	}
+
+	return s._config.allocator
+}
+
 h2_server_resources :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
-	st.request.allocator = s._config.allocator
+	st.request.allocator = h2_server_request_allocator(s)
 	scope := s._driver.scope
 
 	if !budget.managed(scope) {
@@ -3438,7 +3592,7 @@ h2_server_resources :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 		st.request.scope = retained
 	}
 
-	binding, error := budget.create(st.request.scope, { backing = s._config.allocator })
+	binding, error := budget.create(st.request.scope, { backing = h2_server_request_allocator(s) })
 
 	if error != nil {
 		return false
@@ -5277,8 +5431,8 @@ h2_server_body_movable :: proc(s: ^H2_Server, chunk: ^owned.Chunk) -> bool {
 
 	return(
 		!budget.is_managed_allocator(allocator) &&
-		allocator.procedure == d.allocator.procedure &&
-		allocator.data == d.allocator.data \
+		allocator.procedure == h2_driver_data_allocator(d).procedure &&
+		allocator.data == h2_driver_data_allocator(d).data \
 	)
 }
 
@@ -5458,7 +5612,7 @@ h2_server_output :: proc(
 
 		if !taken {
 			copied: owned.Error
-			chunk, copied = owned.copy_bounded(source[:amount], amount, d.allocator)
+			chunk, copied = owned.copy_bounded(source[:amount], amount, h2_driver_data_allocator(d))
 
 			if copied != nil {
 				_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)
@@ -5549,7 +5703,7 @@ h2_server_output :: proc(
 
 	} else {
 		empty: owned.Chunk
-		empty, _ = owned.copy_bounded(nil, 0, d.allocator)
+		empty, _ = owned.copy_bounded(nil, 0, h2_driver_data_allocator(d))
 		sent := http2.connection_send_data(&d.engine, st.handle, &empty, true)
 
 		if sent != nil {
@@ -5816,6 +5970,7 @@ h2_server_pass :: proc(s: ^H2_Server, last: bool) -> bool {
 	}
 
 	h2_driver_buffer_settle(d)
+	h2_server_trim(s)
 	return progress
 }
 

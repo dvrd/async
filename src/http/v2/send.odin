@@ -527,7 +527,7 @@ send_header_group :: proc(
 	}
 
 	cleanup.backing = {
-		chunk = { storage = storage, data = storage, allocator = s._allocator },
+		chunk = { storage = storage, data = storage, allocator = s._stream_allocator },
 	}
 
 	check, checked := output_group_preflight(s, handle, capacity)

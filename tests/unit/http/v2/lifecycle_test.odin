@@ -725,10 +725,9 @@ h2_owned_queue_refused_growth_is_a_full_queue :: proc(t: ^testing.T) {
 	}
 
 	b.refuse = true
-	testing.expect(t, !owned_queue_trim(&q))
-	testing.expect_value(t, len(q._slots), 4)
+	testing.expect(t, owned_queue_trim(&q), "a trim goes back to the first ring without allocating")
+	testing.expect_value(t, len(q._slots), 2)
 	b.refuse = false
-	testing.expect(t, owned_queue_trim(&q))
 	owned_queue_destroy(&q)
 	testing.expect_value(t, b.track.current_memory_allocated, i64(0))
 	testing.expect_value(t, len(b.track.bad_free_array), 0)

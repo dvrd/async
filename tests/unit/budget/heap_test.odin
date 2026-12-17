@@ -21,7 +21,7 @@ a_slot_heap_serves_from_its_region_and_coalesces_what_comes_back :: proc(t: ^tes
 	region := slot_heap_test_region(4096)
 	defer slot_heap_test_free(region)
 	heap: Slot_Heap
-	slot_heap_init(&heap, region, rt.heap_allocator())
+	slot_heap_init(&heap, region)
 	allocator := slot_heap_allocator(&heap)
 	a, ae := mem.alloc_bytes(1000, 8, allocator)
 	b, be := mem.alloc_bytes(1000, 16, allocator)
@@ -45,34 +45,32 @@ a_slot_heap_serves_from_its_region_and_coalesces_what_comes_back :: proc(t: ^tes
 	testing.expect_value(t, wholee, nil)
 	testing.expect(t, slot_heap_owns(&heap, raw_data(whole)), "the coalesced region serves one block")
 	mem.free_bytes(whole, allocator)
-	testing.expect_value(t, heap.spilled, 0)
 	testing.expect_value(t, heap.peak, 4096)
 }
 
 @(test)
-a_slot_heap_spills_what_does_not_fit_to_its_fallback :: proc(t: ^testing.T) {
+a_slot_heap_refuses_what_does_not_fit :: proc(t: ^testing.T) {
 	region := slot_heap_test_region(1024)
 	defer slot_heap_test_free(region)
-	track: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
-	defer mem.tracking_allocator_destroy(&track)
 	heap: Slot_Heap
-	slot_heap_init(&heap, region, mem.tracking_allocator(&track))
+	slot_heap_init(&heap, region)
 	allocator := slot_heap_allocator(&heap)
-	small, _ := mem.alloc_bytes(512, 16, allocator)
-	large, _ := mem.alloc_bytes(2048, 16, allocator)
-	wide, _ := mem.alloc_bytes(64, 64, allocator)
-	testing.expect(t, slot_heap_owns(&heap, raw_data(small)), "the small one fits")
-	testing.expect(t, !slot_heap_owns(&heap, raw_data(large)), "the large one spills")
-	testing.expect(t, !slot_heap_owns(&heap, raw_data(wide)), "a wide alignment spills")
-	testing.expect_value(t, heap.spilled, 2)
-	testing.expect_value(t, len(track.allocation_map), 2)
-	mem.free_bytes(large, allocator)
-	mem.free_bytes(wide, allocator)
+	small, small_error := mem.alloc_bytes(512, 16, allocator)
+	testing.expect_value(t, small_error, nil)
+	large, large_error := mem.alloc_bytes(2048, 16, allocator)
+	testing.expect_value(t, large_error, mem.Allocator_Error.Out_Of_Memory)
+	testing.expect(t, large == nil, "nothing granted past the region")
+	wide, wide_error := mem.alloc_bytes(64, 64, allocator)
+	testing.expect_value(t, wide_error, mem.Allocator_Error.Invalid_Argument)
+	testing.expect(t, wide == nil, "nothing granted at a wider alignment")
+	testing.expect_value(t, heap.refused, 1)
+	grown, grown_error := mem.resize_bytes(small, 2048, 16, allocator)
+	testing.expect_value(t, grown_error, mem.Allocator_Error.Out_Of_Memory)
+	testing.expect(t, grown == nil, "a resize past the region refused")
+	testing.expect_value(t, heap.live, 1)
 	mem.free_bytes(small, allocator)
-	testing.expect_value(t, heap.spilled, 0)
-	testing.expect_value(t, len(track.allocation_map), 0)
 	testing.expect_value(t, heap.live, 0)
+	testing.expect_value(t, heap.used, 0)
 }
 
 @(test)
@@ -80,7 +78,7 @@ a_slot_heap_resizes_in_place_while_its_block_holds_the_size :: proc(t: ^testing.
 	region := slot_heap_test_region(2048)
 	defer slot_heap_test_free(region)
 	heap: Slot_Heap
-	slot_heap_init(&heap, region, rt.heap_allocator())
+	slot_heap_init(&heap, region)
 	allocator := slot_heap_allocator(&heap)
 	a, _ := mem.alloc_bytes(100, 16, allocator)
 	a[99] = 7
@@ -101,7 +99,7 @@ a_slot_heap_calls_its_orphan_when_the_last_block_comes_back :: proc(t: ^testing.
 	region := slot_heap_test_region(1024)
 	defer slot_heap_test_free(region)
 	heap: Slot_Heap
-	slot_heap_init(&heap, region, rt.heap_allocator())
+	slot_heap_init(&heap, region)
 	allocator := slot_heap_allocator(&heap)
 	released := 0
 	testing.expect(t, !slot_heap_orphan(&heap, proc(user: rawptr) { (cast(^int)user)^ += 1 }, &released), "an empty heap is not orphaned")
@@ -116,13 +114,50 @@ a_slot_heap_calls_its_orphan_when_the_last_block_comes_back :: proc(t: ^testing.
 }
 
 @(test)
-a_slot_heap_without_a_region_spills_everything :: proc(t: ^testing.T) {
+a_slot_heap_without_a_region_refuses_everything :: proc(t: ^testing.T) {
 	heap: Slot_Heap
-	slot_heap_init(&heap, nil, rt.heap_allocator())
+	slot_heap_init(&heap, nil)
 	allocator := slot_heap_allocator(&heap)
 	a, error := mem.alloc_bytes(64, 16, allocator)
-	testing.expect_value(t, error, nil)
-	testing.expect_value(t, heap.spilled, 1)
+	testing.expect_value(t, error, mem.Allocator_Error.Out_Of_Memory)
+	testing.expect(t, a == nil, "nothing granted")
+	testing.expect_value(t, heap.refused, 1)
+}
+
+@(test)
+a_slot_heap_borrows_extensions_and_gives_each_back_when_it_empties :: proc(t: ^testing.T) {
+	region := slot_heap_test_region(1024)
+	defer slot_heap_test_free(region)
+	blocks := slot_heap_test_region(2 * 4096)
+	defer slot_heap_test_free(blocks)
+	pool: Block_Pool
+	testing.expect_value(t, block_pool_init_fixed(&pool, blocks, 4096, 2, nil), Allocator_Error.None)
+	heap: Slot_Heap
+	slot_heap_init(&heap, region, &pool)
+	allocator := slot_heap_allocator(&heap)
+	inline, _ := mem.alloc_bytes(800, 16, allocator)
+	testing.expect(t, slot_heap_owns(&heap, raw_data(inline)), "the first fits the region")
+	a, ae := mem.alloc_bytes(3000, 16, allocator)
+	b, be := mem.alloc_bytes(3000, 16, allocator)
+	testing.expect_value(t, ae, nil)
+	testing.expect_value(t, be, nil)
+	testing.expect_value(t, heap.held, 2)
+	testing.expect_value(t, block_pool_out(&pool), 2)
+	c, ce := mem.alloc_bytes(3000, 16, allocator)
+	testing.expect_value(t, ce, mem.Allocator_Error.Out_Of_Memory)
+	testing.expect(t, c == nil, "nothing past an empty pool")
+	wide, we := mem.alloc_bytes(8192, 16, allocator)
+	testing.expect_value(t, we, mem.Allocator_Error.Out_Of_Memory)
+	testing.expect(t, wide == nil, "nothing larger than an extension")
+	testing.expect_value(t, heap.refused, 2)
 	mem.free_bytes(a, allocator)
-	testing.expect_value(t, heap.spilled, 0)
+	testing.expect_value(t, heap.held, 1)
+	testing.expect_value(t, block_pool_out(&pool), 1)
+	mem.free_bytes(b, allocator)
+	mem.free_bytes(inline, allocator)
+	testing.expect_value(t, heap.held, 0)
+	testing.expect_value(t, heap.live, 0)
+	testing.expect_value(t, heap.used, 0)
+	testing.expect_value(t, block_pool_out(&pool), 0)
+	block_pool_destroy(&pool)
 }

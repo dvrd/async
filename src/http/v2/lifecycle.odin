@@ -3003,6 +3003,7 @@ Owned_Queue :: struct {
 	_self:                              ^Owned_Queue,
 	_resources:                         Resources,
 	_slots:                             []Owned_Buffer,
+	_first:                             []Owned_Buffer,
 	_head, _count, _bytes, _byte_limit: int,
 	_capacity:                          int,
 	_closed:                            bool,
@@ -3037,7 +3038,7 @@ owned_queue_init :: proc(
 	}
 
 	queue._self = queue
-	queue._slots = slots
+	queue._slots, queue._first = slots, slots
 	queue._capacity = capacity
 	queue._byte_limit = byte_limit
 	return {}
@@ -3045,9 +3046,17 @@ owned_queue_init :: proc(
 
 owned_queue_resize :: proc(queue: ^Owned_Queue, size: int) -> bool {
 	old := queue._slots
+
+	if size <= len(queue._first) {
+		assert(queue._count == 0)
+		queue._slots, queue._head = queue._first, 0
+		owned_queue_release_grown(queue, old)
+		return true
+	}
+
 	slots, allocation := stream_metadata_allocate(Owned_Buffer, size, queue._resources._allocator)
 
-	if allocation != nil || (size > 0 && slots == nil) {
+	if allocation != nil || slots == nil {
 		return false
 	}
 
@@ -3056,11 +3065,14 @@ owned_queue_resize :: proc(queue: ^Owned_Queue, size: int) -> bool {
 	}
 
 	queue._slots, queue._head = slots, 0
-	if len(old) > 0 {
-		delete(old, queue._resources._allocator)
-	}
-
+	owned_queue_release_grown(queue, old)
 	return true
+}
+
+owned_queue_release_grown :: proc(queue: ^Owned_Queue, slots: []Owned_Buffer) {
+	if len(slots) > 0 && raw_data(slots) != raw_data(queue._first) {
+		delete(slots, queue._resources._allocator)
+	}
 }
 
 owned_queue_trim :: proc(queue: ^Owned_Queue) -> bool {
@@ -3159,6 +3171,7 @@ owned_queue_destroy :: proc(queue: ^Owned_Queue) {
 	}
 
 	slots, head, count := queue._slots, queue._head, queue._count
+	first := queue._first
 	allocator, binding, scope := queue._resources._allocator, queue._resources._binding,
 		queue._resources._scope
 	queue^ = {}
@@ -3166,8 +3179,12 @@ owned_queue_destroy :: proc(queue: ^Owned_Queue) {
 		owned_buffer_destroy(&slots[(head + offset) % len(slots)])
 	}
 
-	if len(slots) > 0 {
+	if len(slots) > 0 && raw_data(slots) != raw_data(first) {
 		delete(slots, allocator)
+	}
+
+	if len(first) > 0 {
+		delete(first, allocator)
 	}
 
 	budget.binding_release(&binding)

@@ -142,6 +142,7 @@ Server :: struct {
 	_max:         int,
 	_handshakes:  int,
 	_orphans:     int,
+	_h2_heap_bytes: int,
 	_held:        bool,
 	_parked:      net.TCP_Socket,
 	_parked_on:   bool,
@@ -316,7 +317,9 @@ server_begin :: proc(
 		s._max = settings.max_connections
 	}
 
-	s._plan = server_memory_plan(s._config.memory_limit, server_memory_shape(settings, workers))
+	shape := server_memory_shape(settings, workers)
+	s._plan = server_memory_plan(s._config.memory_limit, shape)
+	s._h2_heap_bytes = server_connection_heap_bytes(shape)
 
 	if s._plan.shortfall_bytes > 0 {
 		s^ = {}
@@ -2666,6 +2669,11 @@ server_connection_h2 :: proc(conn: ^Server_Connection) -> bool {
 		config.allocator = backing
 	} else if config.allocator.procedure == nil {
 		config.allocator = server_connection_allocator(conn)
+		config.reserve_tables = conn._heap.region != nil
+		budget.slot_heap_extend(&conn._heap, block_pools_h2_extensions(&s._blocks))
+		conn._load.gauge = &s._gauge
+		conn._load.backing = backing
+		config.request_allocator = load_allocator(&conn._load)
 	} else {
 		conn._load.gauge = &s._gauge
 		conn._load.backing = backing

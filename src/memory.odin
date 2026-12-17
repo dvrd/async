@@ -18,7 +18,7 @@ SERVER_DEFAULT_REQUEST_BYTES :: H1_DEFAULT_REQUEST_BYTES
 
 SERVER_WORKER_FIXED_BYTES :: 65_536 + 327_635 + 131_400
 
-SERVER_REQUEST_SHARE_PERCENT :: 25
+SERVER_REQUEST_SHARE_PERCENT :: 23
 SERVER_LARGE_SHARE_PERCENT :: 25
 SERVER_H3_SHARE_PERCENT :: 10
 
@@ -45,6 +45,9 @@ SERVER_H2_PAIR_SHARE_PERCENT :: 2
 
 SERVER_H2_BUFFER_SHARE_PERCENT :: 3
 
+SERVER_H2_EXTENSION_SHARE_PERCENT :: 3
+SERVER_H2_EXTENSION_BYTES :: 32 * mem.Kilobyte
+
 #assert(
 	SERVER_REQUEST_SHARE_PERCENT +
 		SERVER_H3_SHARE_PERCENT +
@@ -56,11 +59,10 @@ SERVER_H2_BUFFER_SHARE_PERCENT :: 3
 		SERVER_QUIC_RING_SHARE_PERCENT +
 		SERVER_QUIC_EXTENSION_SHARE_PERCENT +
 		SERVER_H2_PAIR_SHARE_PERCENT +
-		SERVER_H2_BUFFER_SHARE_PERCENT <=
+		SERVER_H2_BUFFER_SHARE_PERCENT +
+		SERVER_H2_EXTENSION_SHARE_PERCENT <=
 	100,
 )
-
-SERVER_H2_HEAP_BYTES :: 26_624
 
 SERVER_TLS_CONNECTION_BATCHES :: 2
 SERVER_TLS_CONTROL_BYTES :: 64
@@ -85,7 +87,8 @@ SERVER_POOL_QUIC_FLIGHT :: 15
 SERVER_POOL_QUIC_EARLY_CONTROL :: 16
 SERVER_POOL_H3_PENDING :: 17
 SERVER_POOL_H2_BUFFER :: 18
-SERVER_POOLS :: 19
+SERVER_POOL_H2_EXTENSION :: 19
+SERVER_POOLS :: 20
 
 SERVER_MIN_BLOCKS_PER_SHARE :: 2
 SERVER_MIN_LARGE_PER_SHARE :: 1
@@ -102,6 +105,7 @@ SERVER_MIN_QUIC_EARLY_CONTROLS_PER_SHARE :: 1
 SERVER_MIN_H3_PENDINGS_PER_SHARE :: 4
 SERVER_MIN_H2_PAIRS_PER_SHARE :: 1
 SERVER_MIN_H2_BUFFERS_PER_SHARE :: 2
+SERVER_MIN_H2_EXTENSIONS_PER_SHARE :: 1
 
 SERVER_MEMORY_SEARCH_MAX :: i64(1) << 62
 
@@ -110,6 +114,7 @@ Server_Memory_Shape :: struct {
 	request_bytes:  int,
 	h3_block_bytes: int,
 	h2_buffer_bytes: int,
+	h2_heap_bytes:   int,
 	protocols:      bit_set[Protocol],
 	tls:           bool,
 	head_bytes:    int,
@@ -145,6 +150,7 @@ server_memory_shape :: proc(settings: Server_Config, workers: int) -> Server_Mem
 		request_bytes = settings.request_bytes,
 		h3_block_bytes = h3_request_block_bytes(settings.http3),
 		h2_buffer_bytes = h2_server_buffer_bytes(settings.http2),
+		h2_heap_bytes = h2_server_heap_bytes(settings.http2, secure),
 		protocols = settings.protocols,
 		tls = secure,
 		head_bytes = settings.http1.max_head_bytes,
@@ -272,7 +278,7 @@ server_tcp_connections :: proc(needs: Server_Memory_Shape) -> int {
 }
 
 server_connections_state_bytes :: proc(needs: Server_Memory_Shape) -> i64 {
-	state := server_connection_state_bytes(needs.protocols, needs.tls)
+	state := server_connection_state_bytes(needs)
 
 	return i64(server_tcp_connections(needs)) * i64(state)
 }
@@ -473,6 +479,21 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 		sharded = true,
 	}
 
+	h2_extensions := 0
+
+	if .HTTP2 in needs.protocols {
+		share := rest / 100 * SERVER_H2_EXTENSION_SHARE_PERCENT
+		h2_extensions = int(share / SERVER_H2_EXTENSION_BYTES)
+	}
+
+	plan.specs[SERVER_POOL_H2_EXTENSION] = {
+		name    = "h2.extension",
+		stride  = SERVER_H2_EXTENSION_BYTES,
+		count   = h2_extensions,
+		align   = budget.BLOCK_ALIGNMENT,
+		sharded = true,
+	}
+
 	connections := 0
 	records := TLS_UNIT_RECORDS
 
@@ -515,7 +536,7 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 
 	plan.specs[SERVER_POOL_CONNECTION] = {
 		name   = "server.connection",
-		stride = server_connection_stride(needs.protocols, needs.tls),
+		stride = server_connection_stride(needs),
 		count  = server_tcp_connections(needs),
 		align  = budget.BLOCK_ALIGNMENT,
 	}
@@ -543,23 +564,46 @@ server_block_round :: proc(size: int) -> int {
 	return (size + align - 1) &~ (align - 1)
 }
 
-server_connection_stride :: proc(protocols: bit_set[Protocol], tls: bool) -> int {
-	record := server_connection_record_bytes(protocols, tls)
+server_connection_stride :: proc(needs: Server_Memory_Shape) -> int {
+	record := server_connection_record_bytes(needs.protocols, needs.tls)
 
-	return record + server_connection_state_bytes(protocols, tls)
+	return record + server_connection_state_bytes(needs)
 }
 
-server_connection_state_bytes :: proc(protocols: bit_set[Protocol], tls: bool) -> int {
-	return server_connection_stream_bytes(tls) + server_connection_heap_bytes(protocols)
+server_connection_state_bytes :: proc(needs: Server_Memory_Shape) -> int {
+	return server_connection_stream_bytes(needs.tls) + server_connection_heap_bytes(needs)
 }
 
 server_connection_stream_bytes :: proc(tls: bool) -> int {
 	return server_block_round(size_of(Stream_Slot)) if tls else 0
 }
 
-server_connection_heap_bytes :: proc(protocols: bit_set[Protocol]) -> int {
-	return SERVER_H2_HEAP_BYTES if .HTTP2 in protocols else 0
+server_connection_heap_bytes :: proc(needs: Server_Memory_Shape) -> int {
+	if .HTTP2 not_in needs.protocols {
+		return 0
+	}
+
+	if needs.h2_heap_bytes > 0 {
+		return needs.h2_heap_bytes
+	}
+
+	return server_h2_default_heap_bytes(needs.tls)
 }
+
+server_h2_default_heap_bytes :: proc(tls: bool) -> int {
+	sync.mutex_lock(&server_h2_default_heap_mu)
+	defer sync.mutex_unlock(&server_h2_default_heap_mu)
+	cached := &server_h2_default_heap[int(tls)]
+
+	if cached^ == 0 {
+		cached^ = h2_server_heap_bytes({}, tls)
+	}
+
+	return cached^
+}
+
+server_h2_default_heap: [2]int
+server_h2_default_heap_mu: sync.Mutex
 
 server_connection_heap :: proc(s: ^Server, slot: [^]u8) -> []u8 {
 	protocols := s._config.protocols
@@ -570,7 +614,7 @@ server_connection_heap :: proc(s: ^Server, slot: [^]u8) -> []u8 {
 		at -= SERVER_TLS_CONTROL_BYTES
 	}
 
-	return slot[at:][:server_connection_heap_bytes(protocols)]
+	return slot[at:][:s._h2_heap_bytes]
 }
 
 server_secure :: proc(s: ^Server) -> bool {
@@ -642,7 +686,7 @@ server_memory_connections :: proc(limit: i64, needs: Server_Memory_Shape) -> int
 	shape.connections = 1
 	share := server_memory_rest(limit, shape) / 100 * SERVER_CONNECTION_SHARE_PERCENT
 	record := i64(server_connection_record_bytes(needs.protocols, needs.tls))
-	state := i64(server_connection_state_bytes(needs.protocols, needs.tls))
+	state := i64(server_connection_state_bytes(needs))
 	low := i64(1)
 	high := share * 100 / (100 * record + SERVER_CONNECTION_SHARE_PERCENT * state) + 1
 
@@ -704,6 +748,9 @@ server_memory_plan_enough :: proc(plan: Server_Memory_Plan, needs: Server_Memory
 
 		if pairs / shares < SERVER_MIN_H2_PAIRS_PER_SHARE do return false
 		if buffers / shares < SERVER_MIN_H2_BUFFERS_PER_SHARE do return false
+		extensions := plan.specs[SERVER_POOL_H2_EXTENSION].count
+
+		if extensions / shares < SERVER_MIN_H2_EXTENSIONS_PER_SHARE do return false
 	}
 
 	if .HTTP1 in needs.protocols {
@@ -819,6 +866,7 @@ server_memory :: proc(s: ^Server) -> Server_Memory {
 		SERVER_POOL_QUIC_EARLY_CONTROL = &s._h3_requests.early_controls,
 		SERVER_POOL_H3_PENDING = &s._h3_requests.pendings,
 		SERVER_POOL_H2_BUFFER     = &s._blocks.h2_buffers,
+		SERVER_POOL_H2_EXTENSION  = &s._blocks.h2_extensions,
 	}
 
 	for pool, index in sharded {
@@ -871,6 +919,7 @@ server_memory_begin :: proc(s: ^Server, workers: int) -> Error {
 				pairs = budget.region_slice(&s._region, plan, SERVER_POOL_H2_PAIR),
 				h2_buffers = budget.region_slice(&s._region, plan, SERVER_POOL_H2_BUFFER),
 				h2_buffer_bytes = plan.specs[SERVER_POOL_H2_BUFFER].stride,
+				h2_extensions = budget.region_slice(&s._region, plan, SERVER_POOL_H2_EXTENSION),
 				request_bytes = s._config.request_bytes,
 				buffer_bytes = plan.specs[SERVER_POOL_H1_BUFFER].stride,
 			},
@@ -1184,7 +1233,7 @@ server_connection_take :: proc(s: ^Server) -> (^Server_Connection, budget.Error)
 	conn := cast(^Server_Connection)slot
 
 	mem.zero_item(conn)
-	budget.slot_heap_init(&conn._heap, server_connection_heap(s, slot), load_allocator(&conn._load))
+	budget.slot_heap_init(&conn._heap, server_connection_heap(s, slot))
 	return conn, nil
 }
 

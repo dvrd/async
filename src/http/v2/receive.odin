@@ -135,7 +135,7 @@ inbound_destroy :: proc(s: ^Connection_State) {
 	r._scratch = nil
 
 	if len(storage) > 0 {
-		delete(storage, s._allocator)
+		delete(storage, s._stream_allocator)
 	}
 }
 
@@ -1099,12 +1099,17 @@ receive_headers_input :: proc(
 			return input, {}
 		}
 
+		reclaimable := stats.occupied > stats.active + stats.reserved
+		growable := stats.capacity < s._options.max_stream_capacity
+
 		if s._streams._free_count == 0 &&
-		   stats.capacity < s._options.max_stream_capacity &&
+		   !s._metadata_refused &&
+		   (growable || reclaimable) &&
 		   directional.remote_active < stats.max_active {
 			return {}, { status = .Backpressure, reason = .Metadata }
 		}
 
+		s._metadata_refused = false
 		created, error, scope := stream_map_remote(&s._streams, id, false, false)
 
 		if error != nil {
@@ -1913,7 +1918,26 @@ output_make_room :: proc(output: ^Output_State) -> bool {
 		return false
 	}
 
-	return output_grow(output, min(output._limit, 2 * len(output._entries))) == nil
+	grown := max(OUTPUT_INITIAL_FRAMES, 2 * len(output._entries))
+
+	return output_grow(output, min(output._limit, grown)) == nil
+}
+
+output_trim :: proc(output: ^Output_State) -> bool {
+	if len(output._entries) <= OUTPUT_INITIAL_FRAMES {
+		return false
+	}
+
+	if output._count > 0 || output._borrowed || output._reserved != 0 || output._lent != 0 {
+		return false
+	}
+
+	delete(output._entries, output._allocator)
+	delete(output._storage, output._allocator)
+	output._entries, output._storage, output._head = nil, nil, 0
+	_ = output_grow(output, min(output._limit, OUTPUT_INITIAL_FRAMES))
+
+	return true
 }
 
 output_grow :: proc(output: ^Output_State, capacity: int) -> Error {

@@ -102,7 +102,7 @@ server_memory_plan_gives_every_protocol_request_blocks :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2.specs[SERVER_POOL_H3_REQUEST].count, 0)
 	testing.expect_value(t, h2.specs[SERVER_POOL_H3_PAGE].count, 0)
 	pairs := h2.specs[SERVER_POOL_H2_PAIR]
-	rest := i64(1 << 30) - 4 * SERVER_WORKER_FIXED_BYTES - SERVER_H2_HEAP_BYTES
+	rest := i64(1 << 30) - 4 * SERVER_WORKER_FIXED_BYTES - i64(server_connection_heap_bytes(memory_shape(4, {.HTTP2})))
 	testing.expect_value(t, pairs.name, "h2.lifetime_pair")
 	testing.expect_value(t, pairs.stride, http2.LIFETIME_PAIR_BYTES)
 	testing.expect_value(t, pairs.count, int(rest / 100 * SERVER_H2_PAIR_SHARE_PERCENT / i64(pairs.stride)))
@@ -228,7 +228,7 @@ server_memory_plan_holds_every_connection_record :: proc(t: ^testing.T) {
 		testing.expect_value(t, connection.name, "server.connection")
 		testing.expect_value(t, connection.count, 1000 if tcp else 0)
 		testing.expect(t, !connection.sharded, "the accept task's alone")
-		h2 := server_block_round(size_of(H2_Server)) + SERVER_H2_HEAP_BYTES if .HTTP2 in protocols else 0
+		h2 := server_block_round(size_of(H2_Server)) + server_connection_heap_bytes(needs) if .HTTP2 in protocols else 0
 		testing.expect_value(t, connection.stride, server_block_round(size_of(Server_Connection)) + h2)
 		testing.expect_value(t, blocks.name, "request.block")
 		testing.expect(t, blocks.count > 0, "every protocol's requests take request blocks")
@@ -269,10 +269,10 @@ server_memory_connections_fit_the_connection_share :: proc(t: ^testing.T) {
 	limit := i64(256 << 20)
 	needs := Server_Memory_Shape{h3_block_bytes = h3_request_block_bytes({}), workers = 2, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = {.HTTP1, .HTTP2}, tls = true}
 	record := server_connection_record_bytes(needs.protocols, true)
-	state := server_connection_state_bytes(needs.protocols, true)
+	state := server_connection_state_bytes(needs)
 	plain := server_connection_record_bytes(needs.protocols, false)
 	testing.expect_value(t, record, plain + SERVER_TLS_CONTROL_BYTES)
-	testing.expect_value(t, server_connection_stride(needs.protocols, true), record + state)
+	testing.expect_value(t, server_connection_stride(needs), record + state)
 	fit := server_memory_connections(limit, needs)
 	needs.connections = fit
 	rest := limit - 2 * SERVER_WORKER_FIXED_BYTES - i64(fit * state)
@@ -288,9 +288,9 @@ server_memory_derived_connections_cover_their_footprint :: proc(t: ^testing.T) {
 	needs := Server_Memory_Shape{h3_block_bytes = h3_request_block_bytes({}), workers = 4, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = {.HTTP1, .HTTP2}, tls = true, ws_session = ws_session_slot_bytes({}) or_else 0}
 	record := server_block_round(size_of(Server_Connection)) + server_block_round(size_of(H2_Server))
 	state := size_of(Stream_TLS) + size_of(Stream_Bridge) + size_of(TLS_Server_Async_Conn) + size_of(TLS_Server_Async_Keys)
-	stride := server_connection_stride(needs.protocols, true)
+	stride := server_connection_stride(needs)
 	testing.expect(t, size_of(Stream_Slot) >= state, "the slot holds every TLS piece")
-	slot := record + size_of(Stream_Slot) + SERVER_TLS_CONTROL_BYTES + SERVER_H2_HEAP_BYTES
+	slot := record + size_of(Stream_Slot) + SERVER_TLS_CONTROL_BYTES + h2_server_heap_bytes({}, true)
 	testing.expect(t, stride >= slot, "the stride holds the TLS slot and the HTTP/2 heap")
 	hundred := needs
 	hundred.connections = 100_000
@@ -383,7 +383,7 @@ server_memory_required_is_the_documented_minimum :: proc(t: ^testing.T) {
 		tls := (unit * (w + 1) + 14) / 15
 		ws := (i64(slot) + 4) / 5
 		h2 := (i64(SERVER_MIN_H2_BUFFERS_PER_SHARE * server_h2_buffer_bytes(needs)) * (w + 1) + 2) / 3
-		state := i64(server_connection_state_bytes(needs.protocols, true))
+		state := i64(server_connection_state_bytes(needs))
 		minimum := w * SERVER_WORKER_FIXED_BYTES + state + 100 * max(tls, ws, h2)
 		testing.expect_value(t, server_memory_required(needs), minimum)
 		testing.expect_value(t, server_memory_plan(minimum - 1, needs).shortfall_bytes, i64(1))

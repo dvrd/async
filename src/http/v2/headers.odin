@@ -1032,7 +1032,7 @@ promise_send :: proc(
 	}
 
 	cleanup.wire = {
-		chunk = { data = storage, storage = storage, allocator = s._allocator },
+		chunk = { data = storage, storage = storage, allocator = s._stream_allocator },
 	}
 
 	check, checked := output_group_preflight(s, parent, capacity)

@@ -138,7 +138,7 @@ receive_buffer_advance :: proc(s: ^Connection_State, buffer: ^Receive_Buffer, oc
 
 receive_buffer_clear :: proc(s: ^Connection_State, buffer: ^Receive_Buffer) -> int {
 	unread := buffer._bytes
-	receive_buffer_destroy(buffer, s._allocator)
+	receive_buffer_destroy(buffer, s._stream_allocator)
 	return unread
 }
 
@@ -160,7 +160,7 @@ receive_buffer_destroy :: proc(buffer: ^Receive_Buffer, allocator: mem.Allocator
 }
 
 receive_chunk_free :: proc(s: ^Connection_State, buffer: ^Receive_Buffer, chunk: ^Receive_Chunk) {
-	receive_chunk_release(buffer, chunk, s._allocator)
+	receive_chunk_release(buffer, chunk, s._stream_allocator)
 }
 
 receive_chunk_release :: proc(

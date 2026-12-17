@@ -264,6 +264,24 @@ encoder_destroy :: proc(e: ^Encoder) {
 }
 
 encoder_owns :: proc(e: ^Encoder) -> bool { return e != nil && e._self == e }
+
+encoder_reserve :: proc(e: ^Encoder) -> Error {
+	if !encoder_owns(e) {
+		return .Invalid_Input
+	}
+
+	table_reserve(&e._table) or_return
+	return table_reserve(&e._shadow)
+}
+
+decoder_reserve :: proc(d: ^Decoder) -> Error {
+	if !decoder_owns(d) {
+		return .Invalid_Input
+	}
+
+	return table_reserve(&d._table)
+}
+
 block_table_copy :: proc(dst, src: ^Table, recent: int) -> Error {
 	assert(table_owns(dst) && table_owns(src) && dst._capacity == src._capacity)
 

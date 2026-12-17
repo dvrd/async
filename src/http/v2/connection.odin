@@ -17,6 +17,8 @@ Engine_Options :: struct {
 	lifetime_pairs:          ^budget.Block_Pool,
 	scratch:                 Buffer_Source,
 	sections:                Buffer_Source,
+	reserve_tables:          bool,
+	stream_allocator:        mem.Allocator,
 }
 
 Buffer_Source :: struct {
@@ -34,6 +36,8 @@ Resolved_Engine_Options :: struct {
 	lifetime_pairs:                                            ^budget.Block_Pool,
 	scratch:                                                   Buffer_Source,
 	sections:                                                  Buffer_Source,
+	reserve_tables:                                            bool,
+	stream_allocator:                                          mem.Allocator,
 }
 
 Connection :: struct {
@@ -46,10 +50,12 @@ Connection :: struct {
 Connection_State :: struct {
 	_resources:      Resources,
 	_allocator:      mem.Allocator,
+	_stream_allocator: mem.Allocator,
 	_config:         Resolved_Config,
 	_options:        Resolved_Engine_Options,
 	_streams:        Stream_Map,
 	_runtime:        []^Stream_Runtime,
+	_metadata_refused: bool,
 	_encoder:        hpack.Encoder,
 	_decoder:        hpack.Decoder,
 	_local_settings: Settings_Pending,
@@ -185,6 +191,8 @@ connection_options_resolve :: proc(
 		options.lifetime_pairs,
 		options.scratch,
 		options.sections,
+		options.reserve_tables,
+		options.stream_allocator,
 	}, {}
 }
 
@@ -232,6 +240,12 @@ connection_init :: proc(
 
 	state := &state_slice[0]
 	state._allocator = resources_allocator(&bootstrap)
+	state._stream_allocator = state._allocator
+
+	if selected.stream_allocator.procedure != nil {
+		state._stream_allocator = selected.stream_allocator
+	}
+
 	state._config = resolved
 	state._options = selected
 
@@ -288,6 +302,16 @@ connection_state_init :: proc(s: ^Connection_State) -> Error {
 	if error := hpack.decoder_init(&s._decoder, limits, INITIAL_HEADER_TABLE_SIZE, allocator);
 	   error != nil {
 		return connection_hpack_error(error)
+	}
+
+	if options.reserve_tables {
+		if error := hpack.encoder_reserve(&s._encoder); error != nil {
+			return connection_hpack_error(error)
+		}
+
+		if error := hpack.decoder_reserve(&s._decoder); error != nil {
+			return connection_hpack_error(error)
+		}
 	}
 
 	initial_choice := min(u32(config.limits.hpack_table_bytes), INITIAL_HEADER_TABLE_SIZE)
@@ -437,7 +461,7 @@ connection_runtime_reserve :: proc(s: ^Connection_State, capacity: int) -> Error
 
 	if failure != nil {
 		for runtime in next[len(old):created] {
-			connection_runtime_destroy(runtime, s._allocator)
+			connection_runtime_destroy(s, runtime)
 		}
 
 		delete(next, s._allocator)
@@ -450,7 +474,81 @@ connection_runtime_reserve :: proc(s: ^Connection_State, capacity: int) -> Error
 	return {}
 }
 
-connection_runtime_destroy :: proc(runtime: ^Stream_Runtime, allocator: mem.Allocator) {
+connection_refuse_growth :: proc(c: ^Connection) -> bool {
+	if !connection_valid(c) || c._busy {
+		return false
+	}
+
+	c._state._metadata_refused = true
+	return true
+}
+
+CONNECTION_TRIM_KEEP :: 16
+
+connection_trim :: proc(c: ^Connection) -> bool {
+	if !connection_valid(c) || c._busy {
+		return false
+	}
+
+	c._busy = true
+	trimmed := connection_runtime_trim(c._state)
+	trimmed = output_trim(&c._state._output) || trimmed
+	c._busy = false
+
+	return trimmed
+}
+
+connection_runtime_trim :: proc(s: ^Connection_State) -> bool {
+	keep := s._config.initial_stream_capacity
+
+	if len(s._runtime) <= keep || keep > CONNECTION_TRIM_KEEP || !stream_map_idle(&s._streams) {
+		return false
+	}
+
+	for runtime in s._runtime {
+		if !connection_runtime_quiet(runtime) {
+			return false
+		}
+	}
+
+	kept: [CONNECTION_TRIM_KEEP]^Stream_Runtime
+	copy(kept[:keep], s._runtime[:keep])
+
+	for runtime in s._runtime[keep:] {
+		connection_runtime_destroy(s, runtime)
+	}
+
+	delete(s._runtime, s._allocator)
+	s._runtime = nil
+	stream_map_release(&s._streams)
+	next, allocation := stream_metadata_allocate(^Stream_Runtime, keep, s._allocator)
+
+	if allocation == nil && stream_map_reserve(&s._streams, keep) == nil {
+		copy(next, kept[:keep])
+		s._runtime = next
+		return true
+	}
+
+	delete(next, s._allocator)
+
+	for runtime in kept[:keep] {
+		connection_runtime_destroy(s, runtime)
+	}
+
+	return true
+}
+
+connection_runtime_quiet :: proc(runtime: ^Stream_Runtime) -> bool {
+	return(
+		runtime._lifetime == nil &&
+		runtime._lifecycle.command_lifetime == nil &&
+		runtime._lifecycle.retirement == nil &&
+		runtime._send_queue._count == 0 &&
+		runtime._receive_buffer._bytes == 0 \
+	)
+}
+
+connection_runtime_destroy :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) {
 	if runtime == nil {
 		return
 	}
@@ -458,10 +556,10 @@ connection_runtime_destroy :: proc(runtime: ^Stream_Runtime, allocator: mem.Allo
 	lifetime := runtime._lifetime
 	runtime._lifetime = nil
 	owned_queue_destroy(&runtime._send_queue)
-	receive_buffer_destroy(&runtime._receive_buffer, allocator)
+	receive_buffer_destroy(&runtime._receive_buffer, s._stream_allocator)
 	stream_lifetime_release(&lifetime)
 	lifecycle_runtime_destroy(runtime)
-	free(runtime, allocator)
+	free(runtime, s._allocator)
 }
 
 connection_stats :: proc(c: ^Connection) -> (Connection_Stats, bool) {
@@ -543,7 +641,7 @@ connection_state_destroy :: proc(s: ^Connection_State) {
 	detached_pool_release(&s._pool)
 
 	for runtime in s._runtime {
-		connection_runtime_destroy(runtime, allocator)
+		connection_runtime_destroy(s, runtime)
 	}
 
 	delete(s._runtime, allocator)
@@ -583,7 +681,7 @@ connection_bytes :: proc(s: ^Connection_State, size, alignment: int) -> ([]u8, E
 		return nil, {}
 	}
 
-	storage, error := budget.allocate_pinned(s._allocator, size, alignment)
+	storage, error := budget.allocate_pinned(s._stream_allocator, size, alignment)
 
 	if error != nil {
 		return nil, resource_error(error)
@@ -1385,6 +1483,7 @@ Stream_Map :: struct {
 	_local_active, _remote_active: int,
 	_last_local, _last_remote:     u32,
 	_completed:                    u64,
+	_generation_floor:             u64,
 	_opened:                       u64,
 	_remote_opened:                [STREAM_REMOTE_WINDOW / 64]u64,
 	_remote_refused:               [STREAM_REMOTE_WINDOW / 64]u64,
@@ -1574,6 +1673,7 @@ stream_map_reserve :: proc(registry: ^Stream_Map, capacity: int) -> Error {
 
 	for i in old_capacity ..< capacity {
 		free[registry._free_count + capacity - 1 - i] = u32(i)
+		next[i].generation = registry._generation_floor
 	}
 
 	old_slots, old_index, old_free := registry._slots, registry._index, registry._free
@@ -1588,6 +1688,35 @@ stream_map_reserve :: proc(registry: ^Stream_Map, capacity: int) -> Error {
 	delete(old_slots, allocator)
 
 	return {}
+}
+
+stream_map_idle :: proc(registry: ^Stream_Map) -> bool {
+	return(
+		stream_map_valid(registry) &&
+		registry._occupied == 0 &&
+		registry._sweep_count == 0 &&
+		registry._fresh_count == 0 \
+	)
+}
+
+stream_map_release :: proc(registry: ^Stream_Map) {
+	assert(stream_map_idle(registry))
+	floor := registry._generation_floor
+
+	for slot in registry._slots {
+		floor = max(floor, slot.generation)
+	}
+
+	allocator := registry._allocator
+	delete(registry._fresh, allocator)
+	delete(registry._sweep, allocator)
+	delete(registry._free, allocator)
+	delete(registry._index, allocator)
+	delete(registry._slots, allocator)
+	registry._slots, registry._index, registry._free = nil, nil, nil
+	registry._sweep, registry._fresh = nil, nil
+	registry._free_count = 0
+	registry._generation_floor = floor
 }
 
 stream_map_stats :: proc(registry: ^Stream_Map) -> (Stream_Map_Stats, bool) {
