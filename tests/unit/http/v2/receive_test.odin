@@ -4645,6 +4645,39 @@ h2_malformed_priority_on_a_finished_stream_ends_the_connection :: proc(t: ^testi
 }
 
 @(test)
+h2_malformed_priority_split_across_the_stream_close_ends_the_connection :: proc(t: ^testing.T) {
+	for split in 0 ..< 13 {
+		c: Connection
+		capture: Test_Receive_Capture
+		recorder: Event_Recorder
+		defer recorder_destroy(&recorder)
+		test_unproductive_server(t, &c, &recorder, &capture, 8)
+		block: [64]u8
+		n := test_receive_request(block[:], '0')
+		wire: Test_Receive_Wire
+		test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
+		test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 1, block[:n])
+		late: Test_Receive_Wire
+		test_receive_frame(&late, 2, 0, 1, []u8{0x80, 0, 0, 1})
+		assert(late.n == 13)
+		assert(test_receive_drive(t, &c, &capture, wire.bytes[:wire.n]).error == nil)
+		assert(test_receive_drive(t, &c, &capture, late.bytes[:split]).error == nil)
+		handle, found := stream_map_find(&c._state._streams, 1)
+		assert(found)
+		response := [1]hpack.Field{{":status", "204", false}}
+		assert(connection_send_headers(&c, handle, response[:], true) == nil)
+		capture = {}
+		test_lifecycle_pump(t, &c, &capture)
+		result := test_receive_drive(t, &c, &capture, late.bytes[split:late.n])
+		code, _ := test_goaway_code(&capture)
+		testing.expectf(t, result.error == Error_Code.Frame_Size_Error, "split %d: %v", split, result.error)
+		testing.expectf(t, code == int(Error_Code.Frame_Size_Error), "split %d: GOAWAY %d", split, code)
+		testing.expect_value(t, capture.resets, 0)
+		assert(connection_destroy(&c) == nil)
+	}
+}
+
+@(test)
 h2_stream_error_on_an_idle_stream_ends_the_connection :: proc(t: ^testing.T) {
 	c: Connection
 	capture: Test_Receive_Capture

@@ -659,11 +659,6 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 					continue
 				}
 
-				if receive_priority_size_on_closed(s) {
-					receive_terminal(s, receive_connection_error(.Frame_Size_Error))
-					continue
-				}
-
 				r._phase = .Payload
 
 				if header.length == 0 {
@@ -960,6 +955,10 @@ receive_dispatch :: proc(s: ^Connection_State) -> Receive_Step {
 	frame := Frame_View{ r._header, r._scratch[:int(r._header.length)] }
 
 	if r._frame_error != nil {
+		if receive_priority_size_on_closed(s) {
+			return { work_used = 1, error = .Frame_Size_Error, scope = .Connection }
+		}
+
 		if !receive_frame_unproductive(r._header) && receive_unproductive_spend(s) {
 			return { work_used = 1, error = .Enhance_Your_Calm, scope = .Connection }
 		}
