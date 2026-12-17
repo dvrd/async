@@ -509,6 +509,10 @@ h3_listener_connections :: proc(settings: H3_Server_Config, listeners: int) -> i
 	return per_listener * listeners
 }
 
+h3_planned_connections :: proc(settings: H3_Server_Config) -> int {
+	return settings.max_connections if settings.max_connections != 0 else H3_DEFAULT_CONNECTIONS
+}
+
 h3_default_listeners :: proc(runtime: ^Runtime) -> int {
 	return h3_listeners_for(rt.worker_count(runtime))
 }
@@ -579,6 +583,11 @@ h3_server_open :: proc(
 
 	context.allocator = settings.allocator
 	port, listening := http3.listener_listen(&l._live)
+	planned := settings.request_pools != nil && settings.request_pools.connections.pools != nil
+
+	if listening && planned && !http3.listener_reserve(&l._live, h3_planned_connections(settings)) {
+		listening = false
+	}
 
 	if !listening {
 		http3.listener_close(&l._live)

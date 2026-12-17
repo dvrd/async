@@ -63,6 +63,61 @@ Listener_Index :: struct {
 	evacuating: int,
 	evacuated:  int,
 	live:       int,
+	reserved_pages:   int,
+	reserved_entries: int,
+	spare:            []Index_Entry,
+}
+
+index_reserve :: proc(ix: ^Listener_Index, records: int) -> bool {
+	pages := (records + 1 + INDEX_PAGE_RECORDS - 1) / INDEX_PAGE_RECORDS
+	entries := index_reserve_entries(records)
+
+	if reserve(&ix.pages, pages) != nil {
+		return false
+	}
+
+	for len(ix.pages) < pages {
+		if !pages_grow(ix) {
+			return false
+		}
+	}
+
+	if len(ix.current.entries) < entries && ix.old.entries == nil {
+		if !index_grow(ix, entries) {
+			return false
+		}
+	}
+
+	if ix.spare == nil {
+		spare, failed := make([]Index_Entry, entries, ix.allocator)
+
+		if failed != nil {
+			return false
+		}
+
+		ix.spare = spare
+	}
+
+	ix.reserved_pages = max(ix.reserved_pages, pages)
+	ix.reserved_entries = max(ix.reserved_entries, entries)
+	return true
+}
+
+index_reserve_entries :: proc(records: int) -> int {
+	entries := INDEX_MIN_ENTRIES
+
+	for entries < 2 * records {
+		entries *= 2
+	}
+
+	return entries
+}
+
+index_reserve_bytes :: proc(records: int) -> int {
+	pages := (records + 1 + INDEX_PAGE_RECORDS - 1) / INDEX_PAGE_RECORDS
+	entries := index_reserve_entries(records)
+
+	return pages * (size_of(Index_Page) + size_of(^Index_Page)) + 2 * entries * size_of(Index_Entry)
 }
 
 index_init :: proc(ix: ^Listener_Index, allocator: mem.Allocator) {
@@ -87,6 +142,9 @@ index_destroy :: proc(ix: ^Listener_Index) {
 	delete(ix.pages)
 	ix.pages = nil
 	ix.with_free, ix.evacuating, ix.evacuated, ix.live = 0, 0, 0, 0
+	delete(ix.spare, ix.allocator)
+	ix.spare = nil
+	ix.reserved_pages, ix.reserved_entries = 0, 0
 }
 
 page_free :: proc(ix: ^Listener_Index, page: ^Index_Page) {
@@ -97,7 +155,12 @@ page_free :: proc(ix: ^Listener_Index, page: ^Index_Page) {
 table_free :: proc(ix: ^Listener_Index, t: ^Index_Table) {
 	if t.entries != nil {
 		crypto.zero_explicit(raw_data(t.entries), len(t.entries) * size_of(Index_Entry))
-		delete(t.entries, ix.allocator)
+
+		if ix.spare == nil && len(t.entries) == ix.reserved_entries && ix.reserved_entries > 0 {
+			ix.spare = t.entries
+		} else {
+			delete(t.entries, ix.allocator)
+		}
 	}
 
 	crypto.zero_explicit(t, size_of(t^))
@@ -261,7 +324,10 @@ index_record_free :: proc(ix: ^Listener_Index, id: u32) {
 }
 
 index_compact_due :: proc(ix: ^Listener_Index) -> bool {
-	return len(ix.pages) > 1 && 4 * ix.live < len(ix.pages) * INDEX_PAGE_RECORDS
+	return(
+		len(ix.pages) > max(1, ix.reserved_pages) &&
+		4 * ix.live < len(ix.pages) * INDEX_PAGE_RECORDS \
+	)
 }
 
 index_compact :: proc(
@@ -450,7 +516,9 @@ index_leave :: proc(ix: ^Listener_Index, id: u32) {
 	assert(taken, "an indexed record is in a table")
 	size := len(ix.current.entries)
 
-	if ix.old.entries == nil && size > INDEX_MIN_ENTRIES && 8 * ix.current.count < size {
+	shrinks := size > max(INDEX_MIN_ENTRIES, ix.reserved_entries)
+
+	if ix.old.entries == nil && shrinks && 8 * ix.current.count < size {
 		_ = index_grow(ix, size / 2)
 	}
 }
@@ -517,10 +585,18 @@ index_find :: proc(ix: ^Listener_Index, kind: Index_Kind, key: []u8, dst: []u32)
 index_grow :: proc(ix: ^Listener_Index, size: int) -> bool {
 	assert(ix.old.entries == nil, "a move ends before the next starts")
 
-	entries, failed := make([]Index_Entry, max(INDEX_MIN_ENTRIES, size), ix.allocator)
+	entries: []Index_Entry
 
-	if failed != nil {
-		return false
+	if ix.spare != nil && len(ix.spare) == max(INDEX_MIN_ENTRIES, size) {
+		entries, ix.spare = ix.spare, nil
+	} else {
+		made, failed := make([]Index_Entry, max(INDEX_MIN_ENTRIES, size), ix.allocator)
+
+		if failed != nil {
+			return false
+		}
+
+		entries = made
 	}
 
 	next := Index_Table { entries = entries }

@@ -3058,6 +3058,7 @@ internal	Server_Memory_Shape.tls	field	bool
 internal	Server_Memory_Shape.head_bytes	field	int
 internal	Server_Memory_Shape.connections	field	int
 internal	Server_Memory_Shape.h3_connections	field	int
+internal	Server_Memory_Shape.h3_listeners	field	int
 internal	Server_Memory_Shape.ws_session	field	int
 internal	Server_Record_Pools	struct	struct
 internal	Server_Record_Pools.connections	field	^budget.Block_Pool
@@ -4240,6 +4241,7 @@ internal	h3_on_request	proc	proc(user: rawptr, r: ^http3.Server_Request, respons
 internal	h3_only_cookie	proc	proc(fields: []http3.Field) -> string
 internal	h3_pending_pool_of	proc	proc(p: ^H3_Request_Pools, worker: int) -> ^budget.Block_Pool
 internal	h3_pieces_next	proc	proc(data: rawptr, dst: []u8) -> (int, http3.Stream_Status)
+internal	h3_planned_connections	proc	proc(settings: H3_Server_Config) -> int
 internal	h3_pool_config_resolve	proc	proc(config: H3_Pool_Config) -> (H3_Pool_Config, bool)
 internal	h3_pool_unlock	proc	proc(p: ^H3_Pool)
 internal	h3_record_arena_free	proc	proc(rec: ^H3_Record)
@@ -4537,10 +4539,12 @@ internal	server_h3_floor_bytes	proc	proc(needs: Server_Memory_Shape) -> i64
 internal	server_h3_handler	proc	proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result
 internal	server_h3_handshake_admit	proc	proc(user: rawptr) -> QUIC_Handshake_Admission
 internal	server_h3_handshake_release	proc	proc(user: rawptr)
+internal	server_h3_listeners	proc	proc(settings: Server_Config, workers: int) -> int
 internal	server_h3_pending_bytes	proc	proc() -> int
 internal	server_h3_pendings	proc	proc(needs: Server_Memory_Shape) -> int
 internal	server_h3_side_counts	proc	proc(needs: Server_Memory_Shape) -> (flights, post_handshakes, early_controls: int)
 internal	server_h3_stats	proc	proc(s: ^Server) -> H3_Server_Stats
+internal	server_h3_table_bytes	proc	proc(needs: Server_Memory_Shape) -> i64
 internal	server_handler_run	proc	proc(s: ^Server, rec: ^Server_Request) -> Resume_Result
 internal	server_handshake_evict	proc	proc(s: ^Server, victim: ^Server_Connection)
 internal	server_handshake_release	proc	proc(conn: ^Server_Connection)

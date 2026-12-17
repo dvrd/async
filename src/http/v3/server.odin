@@ -3434,6 +3434,23 @@ server_serial_capacity :: proc(n: int) -> int {
 	return n * 4 / 3 + 2
 }
 
+listener_reserve :: proc(s: ^Server, connections: int) -> bool {
+	return quic.listener_table_reserve(&s.ln, connections)
+}
+
+listener_reserve_bytes :: proc(connections: int) -> int {
+	serial := uintptr(1)
+
+	for serial < uintptr(server_serial_capacity(connections)) {
+		serial *= 2
+	}
+
+	map_bytes := runtime.map_total_allocation_size(serial, runtime.map_info(map[u64]int))
+	per := size_of(bool) + 2 * size_of(i32) + size_of(Server_Due)
+
+	return quic.listener_reserve_bytes(connections) + connections * per + int(map_bytes)
+}
+
 server_due_take :: proc(s: ^Server, now: i64) {
 	for len(s.due) > 0 && s.due[0].at <= now {
 		server_ready_enter(live_of(s.peers[s.due[0].index]))

@@ -93,6 +93,7 @@ Server_Memory_Shape :: struct {
 	head_bytes:    int,
 	connections:   int,
 	h3_connections: int,
+	h3_listeners:  int,
 	ws_session:    int,
 }
 
@@ -126,8 +127,19 @@ server_memory_shape :: proc(settings: Server_Config, workers: int) -> Server_Mem
 		head_bytes = settings.http1.max_head_bytes,
 		connections = settings.max_connections,
 		h3_connections = server_h3_connections(settings, workers),
+		h3_listeners = server_h3_listeners(settings, workers),
 		ws_session = ws_slot if sessions else 0,
 	}
+}
+
+server_h3_listeners :: proc(settings: Server_Config, workers: int) -> int {
+	if .HTTP3 not_in settings.protocols {
+		return 0
+	}
+
+	h3 := settings.http3
+
+	return h3.listeners if h3.listeners > 0 else h3_listeners_for(workers)
 }
 
 server_h3_connections :: proc(settings: Server_Config, workers: int) -> int {
@@ -156,7 +168,17 @@ server_h3_floor_bytes :: proc(needs: Server_Memory_Shape) -> i64 {
 	side += i64(early_controls) * i64(server_quic_early_control_bytes())
 	side += i64(server_h3_pendings(needs)) * i64(server_h3_pending_bytes())
 
-	return i64(needs.h3_connections) * floor + side
+	return i64(needs.h3_connections) * floor + side + server_h3_table_bytes(needs)
+}
+
+server_h3_table_bytes :: proc(needs: Server_Memory_Shape) -> i64 {
+	if .HTTP3 not_in needs.protocols || needs.h3_listeners <= 0 {
+		return 0
+	}
+
+	per_listener := needs.h3_connections / needs.h3_listeners
+
+	return i64(needs.h3_listeners) * i64(http3.listener_reserve_bytes(per_listener))
 }
 
 server_h3_pendings :: proc(needs: Server_Memory_Shape) -> int {

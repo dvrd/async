@@ -1,5 +1,6 @@
 package http3
 
+import "base:runtime"
 import "base:sanitizer"
 import "core:bytes"
 import "core:mem"
@@ -1976,4 +1977,62 @@ h3_closing_connections_wait_for_their_drain_off_the_ready_set :: proc(t: ^testin
 	for c in s.peers {
 		testing.expect(t, c == nil, "every drained connection is retired")
 	}
+}
+
+@(test)
+h3_planned_listener_admits_connections_up_to_its_plan_without_allocating :: proc(t: ^testing.T) {
+	COUNT :: 600
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker, context.allocator)
+	defer mem.tracking_allocator_destroy(&tracker)
+	context.allocator = mem.tracking_allocator(&tracker)
+	s := new(Server)
+	defer free(s)
+	s.ln.max_connections = COUNT
+	quic.listener_table_init(&s.ln)
+	defer quic.listener_table_destroy(&s.ln)
+	s.ln.hooks = { user = s, grow = server_grow }
+	s.scheduled = true
+	s.ready = make([dynamic]i32)
+	s.serving = make([dynamic]i32)
+	s.due = make([dynamic]Server_Due)
+	s.by_serial = make(map[u64]int)
+	defer {
+		delete(s.ready)
+		delete(s.serving)
+		delete(s.queued)
+		delete(s.due)
+		delete(s.by_serial)
+	}
+	testing.expect(t, listener_reserve(s, COUNT))
+	reserved := listener_table_bytes(s)
+	testing.expectf(t, reserved <= listener_reserve_bytes(COUNT), "%d reserved, %d planned", reserved, listener_reserve_bytes(COUNT))
+	allocations := tracker.total_allocation_count
+	lives: [COUNT]^Live
+
+	for &p, i in lives {
+		p = new(Live, runtime.heap_allocator())
+		p.conn.user = p
+		p.server = s
+		p.serial = u64(i + 1)
+		p.conn.scid[0] = u8(i)
+		p.conn.scid[1] = u8(i >> 8)
+		at := quic.listener_slot_take(&s.ln)
+		testing.expect(t, at >= 0)
+		quic.listener_slot_fill(&s.ln, at, &p.conn)
+		_, error := map_insert(&s.by_serial, p.serial, at)
+		testing.expect_value(t, error, nil)
+		server_ready_enter(p)
+	}
+
+	testing.expect_value(t, tracker.total_allocation_count, allocations)
+	testing.expect_value(t, listener_table_bytes(s), reserved)
+
+	for p in lives {
+		server_ready_forget(s, p)
+		quic.listener_slot_leave(&s.ln, p.conn.index)
+		free(p, runtime.heap_allocator())
+	}
+
+	testing.expect_value(t, tracker.total_allocation_count, allocations)
 }

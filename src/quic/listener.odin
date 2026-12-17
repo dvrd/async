@@ -899,36 +899,29 @@ listener_slot_take :: proc(s: ^Listener) -> int {
 	return i
 }
 
+LISTENER_INDEX_RECORDS :: 1 + CID_SLOTS
+
+listener_table_reserve :: proc(s: ^Listener, connections: int) -> bool {
+	n := min(connections, s.capacity)
+
+	if n > s.table_size && !listener_table_resize(s, n) {
+		return false
+	}
+
+	return index_reserve(&s.index, n * LISTENER_INDEX_RECORDS)
+}
+
+listener_reserve_bytes :: proc(connections: int) -> int {
+	per_slot := size_of(^Server_Conn) + size_of(time.Tick) + size_of(Listener_Slot) + size_of(i32)
+
+	return connections * per_slot + index_reserve_bytes(connections * LISTENER_INDEX_RECORDS)
+}
+
 listener_table_grow :: proc(s: ^Listener) -> bool {
 	n := len(s.peers)
 
-	if n == s.table_size {
-		size := min(s.capacity, max(16, n + n / 2))
-		peers, pe := make([]^Server_Conn, size, s.allocator)
-		touched, te := make([]time.Tick, size, s.allocator)
-		slots, se := make([]Listener_Slot, size, s.allocator)
-
-		fe := reserve(&s.free, size)
-
-		refused := pe != nil || te != nil || se != nil || fe != nil
-
-		if !refused && s.hooks.grow != nil {
-			refused = !s.hooks.grow(s.hooks.user, size)
-		}
-
-		if refused {
-			delete(peers, s.allocator)
-			delete(touched, s.allocator)
-			delete(slots, s.allocator)
-			return false
-		}
-
-		copy(peers, s.peers)
-		copy(touched, s.touched)
-		copy(slots, s.slots)
-		listener_table_free(s)
-		s.peers, s.touched, s.slots = peers[:n], touched[:n], slots[:n]
-		s.table_size = size
+	if n == s.table_size && !listener_table_resize(s, min(s.capacity, max(16, n + n / 2))) {
+		return false
 	}
 
 	s.peers = mem.slice_ptr(raw_data(s.peers), n + 1)
@@ -941,6 +934,39 @@ listener_table_grow :: proc(s: ^Listener) -> bool {
 	for &links in s.slots[n].links {
 		links = { -1, -1 }
 	}
+
+	return true
+}
+
+listener_table_resize :: proc(s: ^Listener, size: int) -> bool {
+	n := len(s.peers)
+	assert(size > s.table_size)
+
+	peers, pe := make([]^Server_Conn, size, s.allocator)
+	touched, te := make([]time.Tick, size, s.allocator)
+	slots, se := make([]Listener_Slot, size, s.allocator)
+
+	fe := reserve(&s.free, size)
+
+	refused := pe != nil || te != nil || se != nil || fe != nil
+
+	if !refused && s.hooks.grow != nil {
+		refused = !s.hooks.grow(s.hooks.user, size)
+	}
+
+	if refused {
+		delete(peers, s.allocator)
+		delete(touched, s.allocator)
+		delete(slots, s.allocator)
+		return false
+	}
+
+	copy(peers, s.peers)
+	copy(touched, s.touched)
+	copy(slots, s.slots)
+	listener_table_free(s)
+	s.peers, s.touched, s.slots = peers[:n], touched[:n], slots[:n]
+	s.table_size = size
 
 	return true
 }
@@ -985,7 +1011,7 @@ listener_table_destroy :: proc(s: ^Listener) {
 
 listener_table_bytes :: proc(s: ^Listener) -> int {
 	per_slot := size_of(^Server_Conn) + size_of(time.Tick) + size_of(Listener_Slot)
-	entries := len(s.index.current.entries) + len(s.index.old.entries)
+	entries := len(s.index.current.entries) + len(s.index.old.entries) + len(s.index.spare)
 	index := entries * size_of(Index_Entry) + index_record_bytes(&s.index)
 
 	return s.table_size * per_slot + cap(s.free) * size_of(i32) + index

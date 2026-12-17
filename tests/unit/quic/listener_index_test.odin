@@ -770,3 +770,40 @@ index_reuses_freed_records_before_adding_a_page :: proc(t: ^testing.T) {
 	_, _ = index_record_make(&ix, .Connection_Id, key[:], 3)
 	testing.expect_value(t, len(ix.pages), pages + 1)
 }
+
+@(test)
+index_reserve_holds_its_records_and_tables_through_churn :: proc(t: ^testing.T) {
+	RECORDS :: 1000
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker, context.allocator)
+	defer mem.tracking_allocator_destroy(&tracker)
+	ix: Listener_Index
+	index_init(&ix, mem.tracking_allocator(&tracker))
+	defer index_destroy(&ix)
+	testing.expect(t, index_reserve(&ix, RECORDS))
+	pages, entries := len(ix.pages), len(ix.current.entries)
+	testing.expect_value(t, entries, index_reserve_entries(RECORDS))
+	testing.expect_value(t, len(ix.spare), entries)
+	allocations := tracker.total_allocation_count
+
+	for round in 0 ..< 3 {
+		for i in 0 ..< RECORDS {
+			key := [8]u8{u8(round), u8(i), u8(i >> 8), 1, 2, 3, 4, 5}
+			testing.expect_value(t, index_insert(&ix, .Connection_Id, key[:], u32(i)), Index_Error.None)
+		}
+
+		for i in 0 ..< RECORDS {
+			key := [8]u8{u8(round), u8(i), u8(i >> 8), 1, 2, 3, 4, 5}
+			testing.expect(t, index_remove(&ix, .Connection_Id, key[:], u32(i)))
+			index_compact_unchained(&ix)
+		}
+
+		testing.expect_value(t, len(ix.pages), pages)
+		testing.expect(t, len(ix.current.entries) >= entries, "the table keeps its reserved size")
+	}
+
+	testing.expect_value(t, tracker.total_allocation_count, allocations)
+	grown := index_grow(&ix, entries)
+	testing.expect(t, grown)
+	testing.expect_value(t, tracker.total_allocation_count, allocations)
+}

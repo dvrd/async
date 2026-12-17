@@ -331,14 +331,17 @@ server_memory_plan_reserves_a_floor_per_h3_connection :: proc(t: ^testing.T) {
 	testing.expect_value(t, flights, 100_000 / SERVER_H3_CONNECTIONS_PER_FLIGHT)
 	testing.expect_value(t, post_handshakes, (100_000 + 63) / SERVER_H3_CONNECTIONS_PER_POST_HANDSHAKE)
 	testing.expect_value(t, early_controls, (100_000 + 255) / SERVER_H3_CONNECTIONS_PER_EARLY_CONTROL)
-	testing.expect_value(t, server_h3_floor_bytes(needs), 100_000 * each + side(needs))
+	testing.expect_value(t, needs.h3_listeners, 4)
+	tables := 4 * i64(http3.listener_reserve_bytes(25_000))
+	testing.expect_value(t, server_h3_table_bytes(needs), tables)
+	testing.expect_value(t, server_h3_floor_bytes(needs), 100_000 * each + side(needs) + tables)
 	least := needs
 	least.h3_connections = 0
 	shares := needs.workers + 1
 	least_flights, _, _ := server_h3_side_counts(least)
 	testing.expect_value(t, least_flights, SERVER_MIN_QUIC_FLIGHTS_PER_SHARE * shares)
 	required := server_memory_required(needs)
-	added := 100_000 * each + side(needs) - side(least)
+	added := 100_000 * each + side(needs) - side(least) + tables - server_h3_table_bytes(least)
 	testing.expect_value(t, required, server_memory_required(least) + added)
 	plan := server_memory_plan(required, needs)
 	testing.expect_value(t, plan.shortfall_bytes, i64(0))
