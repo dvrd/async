@@ -186,6 +186,11 @@ report :: proc(site: ^Site, label: string, started: time.Tick) {
 		h3_connections(&site.server),
 	)
 
+	for shard, index in site.server._h3._shards {
+		separator := "," if index > 0 else " h3s="
+		fmt.sbprintf(&b, "%s%d", separator, sync.atomic_load(&shard._live.ln.occupied))
+	}
+
 	for pool in m.pools {
 		if pool.count == 0 {
 			continue
