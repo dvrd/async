@@ -5,6 +5,7 @@ import "core:log"
 import "core:math/bits"
 import "core:mem"
 import "core:math/rand"
+import "core:slice"
 import "core:testing"
 import "shared:async/budget"
 
@@ -930,6 +931,39 @@ readable_ids_lists_what_next_readable_gives :: proc(t: ^testing.T) {
 	testing.expect(t, !stream_readable(c, 9) && !stream_readable(c, 7), "9 and 7 are not")
 	release_record(c, find_buf(c, 4))
 	testing.expect(t, find_buf(c, 4) == nil && find_buf(c, 40) != nil, "4 released")
+}
+
+@(test)
+unsettled_ids_leave_out_streams_read_to_their_end :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	ids := [?]u64{40, 4, 9, 0, 13, 22, 8, 12}
+
+	for id in ids {
+		_ = new_record(c, id)
+	}
+
+	find_buf(c, 40).recv_n = 3
+	find_buf(c, 4).recv_fin = true
+	find_buf(c, 13).recv_reset = true
+	find_buf(c, 0).recv_n = 1
+	find_buf(c, 0).recv_fin = true
+	find_buf(c, 0).fin_read = true
+	find_buf(c, 9).recv_fin = true
+	find_buf(c, 9).fin_read = true
+	find_buf(c, 22).recv_reset = true
+	find_buf(c, 22).reset_read = true
+	find_buf(c, 8).recv_fin = true
+	find_buf(c, 8).fin_read = true
+	find_buf(c, 8).stop = true
+
+	dst: [CONNECTION_STREAMS]u64
+	listed := unsettled_ids(c, dst[:])
+	want := [?]u64{0, 4, 8, 13, 40}
+	testing.expectf(t, slice.equal(listed, want[:]), "unsettled %v", listed)
+
+	readable := readable_ids(c, dst[:])
+	testing.expect(t, len(readable) == 7, "the settled streams stay readable")
 }
 
 @(test)

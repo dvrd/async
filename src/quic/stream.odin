@@ -182,6 +182,31 @@ readable_ids :: proc(c: ^Connection, dst: []u64) -> []u64 {
 	return ids
 }
 
+buf_unsettled :: proc(b: ^Buf) -> bool {
+	if !b.used {
+		return false
+	}
+
+	return b.recv_n > 0 || b.recv_fin && !b.fin_read || b.recv_reset && !b.reset_read || b.stop
+}
+
+unsettled_ids :: proc(c: ^Connection, dst: []u64) -> []u64 {
+	assert(len(dst) >= len(c.bufs))
+	n := 0
+
+	for slot in used_records(c) {
+		if b := &c.bufs[slot]; buf_unsettled(b) {
+			dst[n] = b.id
+			n += 1
+		}
+	}
+
+	ids := dst[:n]
+	slice.sort(ids)
+
+	return ids
+}
+
 next_readable :: proc(c: ^Connection, after: Maybe(u64)) -> (u64, bool) {
 	best := max(u64)
 	found := false

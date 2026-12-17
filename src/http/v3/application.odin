@@ -487,7 +487,7 @@ live_receive_application :: proc(s: ^Live) {
 	live_recycle_streams(s)
 	readable: [quic.CONNECTION_STREAMS]u64 = ---
 
-	for id in quic.readable_ids(&s.transport, readable[:]) {
+	for id in quic.unsettled_ids(&s.transport, readable[:]) {
 		if !quic.stream_readable(&s.transport, id) {
 			continue
 		}
