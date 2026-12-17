@@ -1,5 +1,3 @@
-// Optional independent interoperability fixture; not required by the Odin tests.
-// Run with -generate to recreate the deterministic test-only certificate files.
 package main
 
 import (

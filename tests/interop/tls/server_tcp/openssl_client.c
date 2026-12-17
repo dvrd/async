@@ -1,4 +1,3 @@
-/* Independent standard OpenSSL client for the actual native async TCP driver. */
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/sslerr.h>

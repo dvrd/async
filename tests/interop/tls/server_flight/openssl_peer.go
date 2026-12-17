@@ -15,8 +15,6 @@ import (
 	"time"
 )
 
-// Test-owned synchronous record adapter for an independent OpenSSL client. It
-// owns one loopback listener/connection/process and has no production API.
 func runOpenSSL() {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -181,7 +179,6 @@ func runOpenSSL() {
 	writeRecord(conn, 22, hello)
 	hw := protect(secrets[0])
 	hr := protect(secrets[1])
-	// Deterministic record cuts cross handshake headers, certificate DER and CV.
 	for at := 0; at < len(flight); {
 		n := 1 + at%127
 		if n > len(flight)-at {
@@ -190,9 +187,6 @@ func runOpenSSL() {
 		hw.send(conn, 22, flight[at:at+n])
 		at += n
 	}
-	// OpenSSL 4 may send a cleartext fatal verification alert before its
-	// handshake finishes. Only negative fixtures allow that input, followed
-	// by a required exact independent verification-error code and abort.
 	kind, finished := hr.recvWithAlert(conn, negative)
 	if negative {
 		if kind != 21 || len(finished) != 2 || finished[0] != 2 {
@@ -255,8 +249,6 @@ func runOpenSSL() {
 	if kind != 23 || string(body) != "client\n" {
 		panic("OpenSSL client data")
 	}
-	// Complete the fixture's own close_notify exchange before waiting for the
-	// independent process; OpenSSL 4's SSL_shutdown can await peer shutdown.
 	aw.send(conn, 21, []byte{1, 0})
 	must(ci.Close())
 	kind, closed := ar.recv(conn)

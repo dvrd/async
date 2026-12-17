@@ -1,5 +1,3 @@
-// Independent crypto/tls client. The bounded record adapter is test-only;
-// it consumes public engine events, never implements production TCP integration.
 package main
 
 import (
@@ -354,7 +352,6 @@ func main() {
 	writeRecord(b, 22, sh)
 	hsWrite := protect(secrets[0])
 	hsRead := protect(secrets[1])
-	// Deliberately split encrypted handshake records inside headers, DER and CV.
 	if negative != "" {
 		hsWrite.send(b, 22, flight)
 	} else {

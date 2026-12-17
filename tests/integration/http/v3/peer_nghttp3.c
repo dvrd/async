@@ -1,4 +1,3 @@
-/* Independent QPACK peer: libnghttp3, not this package. No QUIC handshake. */
 #include <nghttp3/nghttp3.h>
 
 #include <errno.h>

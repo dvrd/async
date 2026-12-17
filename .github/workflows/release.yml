@@ -1,8 +1,5 @@
 name: Release async
 
-# A release pull request's merge commit reaching main. Not pull_request_target:
-# GitHub refuses that trigger on public repositories by default, and a run it
-# refuses fails at startup without publishing anything.
 on:
   push:
     branches: [main]

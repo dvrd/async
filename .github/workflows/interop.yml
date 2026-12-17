@@ -1,9 +1,5 @@
 name: Interop async
 
-# The TLS and QUIC interop commands (docs/testing.md) against Go, OpenSSL and
-# ngtcp2 peers, plus the vendored-copy and connect-lifecycle programs. They
-# take about twelve minutes, so they run nightly, on pull requests into main
-# and on demand instead of on every pull request (test.yml).
 on:
   schedule:
     - cron: "17 4 * * *"
@@ -47,9 +43,6 @@ jobs:
           token: ${{ secrets.ODIN_FORK_TOKEN || github.token }}
           persist-credentials: false
 
-      # libngtcp2_crypto_ossl links OpenSSL 4 (Homebrew's libngtcp2 depends on
-      # openssl@4), and the QUIC peer calls SSL_set1_dnsname, which only
-      # OpenSSL 4 declares. The TLS peers keep using openssl@3.
       - name: Install dependencies
         run: |
           for attempt in 1 2 3; do

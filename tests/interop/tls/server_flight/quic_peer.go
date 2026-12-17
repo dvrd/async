@@ -14,8 +14,6 @@ import (
 	"time"
 )
 
-// Independent recordless TLS oracle only: no QUIC packets, transport parameter
-// semantics, recovery or application delivery are implemented by this fixture.
 func runQUIC() {
 	cert, e := os.ReadFile(os.Args[2])
 	must(e)

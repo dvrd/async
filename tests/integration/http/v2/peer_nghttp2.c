@@ -1,13 +1,3 @@
-/* Independent HTTP/2 server: libnghttp2, not this package. Cleartext with
- * prior knowledge, one connection, then exit.
- *
- *   peer_nghttp2 version
- *   peer_nghttp2 server <requests before graceful shutdown>
- *
- * Every response carries trailers. /stream and /cancel send ?bytes= octets of
- * the repeating a..w pattern, /headers adds a 50000 octet field, and any other
- * path echoes the request body. Events are JSON lines on stdout.
- */
 #include <nghttp2/nghttp2.h>
 
 #include <arpa/inet.h>
@@ -175,8 +165,6 @@ static int on_frame_recv(nghttp2_session *session, const nghttp2_frame *frame, v
 		printf("{\"event\":\"request\",\"stream\":%d,\"method\":\"%s\",\"path\":\"%s\"}\n", stream->id, stream->method,
 		       stream->path);
 		fflush(stdout);
-		/* A graceful shutdown while exchanges are still active: the notice, then
-		 * the final GOAWAY naming the last stream this peer will finish. */
 		if (!peer->shutdown_sent && peer->shutdown_after > 0 && peer->requests >= peer->shutdown_after) {
 			peer->shutdown_sent = 1;
 			if (nghttp2_submit_shutdown_notice(session) != 0) return NGHTTP2_ERR_CALLBACK_FAILURE;

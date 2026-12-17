@@ -1,6 +1,3 @@
-/* Memory BIO ClientHello capture; no socket or external traffic.
- * cc $(pkg-config --cflags openssl) SOURCE -o OUTPUT $(pkg-config --libs openssl)
- */
 #include <openssl/ssl.h>
 #include <stdio.h>
 #include <stdlib.h>

@@ -1,6 +1,4 @@
 #!/bin/sh
-# Decodes the gzip members written by generate.odin with the system gzip and
-# compares each with the payload they were compressed from.
 set -eu
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 payload=$here/../payload.bin
