@@ -103,6 +103,8 @@ adopt_established :: proc(
 		return map_recovery(e)
 	}
 
+	stream_extension_wire(c)
+
 	if e := recovery_configure(&c.model, cfg.limits); e != .None {
 		recovery_destroy(&c.model)
 		return map_recovery(e)
@@ -184,11 +186,11 @@ stream_readable :: proc(c: ^Connection, id: u64) -> bool {
 }
 
 readable_ids :: proc(c: ^Connection, dst: []u64) -> []u64 {
-	assert(len(dst) >= len(c.bufs))
+	assert(len(dst) >= CONNECTION_STREAMS)
 	n := 0
 
 	for slot in used_records(c) {
-		if b := c.bufs[slot]; buf_readable(b) {
+		if b := buf_at(c, int(slot))^; buf_readable(b) {
 			dst[n] = b.id
 			n += 1
 		}
@@ -209,11 +211,11 @@ buf_unsettled :: proc(b: ^Buf) -> bool {
 }
 
 unsettled_ids :: proc(c: ^Connection, dst: []u64) -> []u64 {
-	assert(len(dst) >= len(c.bufs))
+	assert(len(dst) >= CONNECTION_STREAMS)
 	n := 0
 
 	for slot in used_records(c) {
-		if b := &c.bufs[slot]; buf_unsettled(b) {
+		if b := buf_at(c, int(slot)); buf_unsettled(b) {
 			dst[n] = b.id
 			n += 1
 		}
@@ -229,8 +231,8 @@ next_readable :: proc(c: ^Connection, after: Maybe(u64)) -> (u64, bool) {
 	best := max(u64)
 	found := false
 
-	for b in c.bufs {
-		if buf_readable(b) {
+	for slot in 0 ..< buf_slots(c) {
+		if b := buf_at(c, slot)^; buf_readable(b) {
 			if a, ok := after.?; ok && b.id <= a {
 				continue
 			}
@@ -916,10 +918,10 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 	}
 
 	for k := used_step(c, c.send_next, 0);
-	    k < len(c.bufs);
+	    k < CONNECTION_STREAMS;
 	    k = used_step(c, c.send_next, k + 1) {
-		i := (c.send_next + k) % len(c.bufs)
-		b := &c.bufs[i]
+		i := (c.send_next + k) % CONNECTION_STREAMS
+		b := buf_at(c, i)
 
 		if !b.used {
 			continue
@@ -1094,9 +1096,11 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 		if !reset && !full {
 			free := journal_free(c) - int(limits)
 
-			for step := used_step(c, i, 1); step < len(c.bufs); step = used_step(c, i, step + 1) {
-				j := (i + step) % len(c.bufs)
-				other := &c.bufs[j]
+			for step := used_step(c, i, 1);
+			    step < CONNECTION_STREAMS;
+			    step = used_step(c, i, step + 1) {
+				j := (i + step) % CONNECTION_STREAMS
+				other := buf_at(c, j)
 
 				if !other.used || other.reset || other.blocked_dirty || other.credit_dirty {
 					continue
@@ -1145,7 +1149,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 		req.more_data = full
 
 		for f in frames[:count] {
-			req.more_data = req.more_data || f.off + f.n < c.bufs[f.slot].n
+			req.more_data = req.more_data || f.off + f.n < buf_at(c, f.slot).n
 		}
 
 		pn := c.model.spaces[2].next_send
@@ -1160,7 +1164,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 		}
 
 		for f in frames[:count] {
-			sent := &c.bufs[f.slot]
+			sent := buf_at(c, f.slot)
 			assert(f.n >= 0 && f.n <= int(max(u16)))
 
 			if !record_tx(
@@ -1193,7 +1197,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 		}
 
 		c.force_probe = false
-		c.send_next = next % len(c.bufs)
+		c.send_next = next % CONNECTION_STREAMS
 		return amount, .None, true
 	}
 
@@ -1203,7 +1207,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 USED_WORDS :: (CONNECTION_STREAMS + 63) / 64
 
 used_mark :: proc(c: ^Connection, slot: int, used: bool) {
-	assert(slot >= 0 && slot < len(c.bufs))
+	assert(slot >= 0 && slot < buf_slots(c))
 	bit := u64(1) << uint(slot % 64)
 
 	if used {
@@ -1226,11 +1230,11 @@ used_from :: proc(c: ^Connection, slot: int) -> int {
 		}
 	}
 
-	return len(c.bufs)
+	return CONNECTION_STREAMS
 }
 
 used_step :: proc(c: ^Connection, start, k: int) -> int {
-	n := len(c.bufs)
+	n := CONNECTION_STREAMS
 	k := k
 
 	for k < n {
@@ -1289,7 +1293,7 @@ stream_frame_put :: proc(
 	at: int,
 	f: ^Packet_Stream_Frame,
 ) -> (int, bool) {
-	b := &c.bufs[f.slot]
+	b := buf_at(c, f.slot)
 	offset := b.send_base + u64(f.off)
 	start, ok := encode_stream_header(frame, at, b.id, offset, f.n, f.fin)
 
@@ -1578,10 +1582,11 @@ Stream_Windows :: struct {
 }
 
 Stream_Store :: struct {
-	pool:   ^budget.Block_Pool,
-	base:   [^]u8,
-	blocks: int,
-	rings:  ^budget.Block_Pool,
+	pool:       ^budget.Block_Pool,
+	base:       [^]u8,
+	blocks:     int,
+	rings:      ^budget.Block_Pool,
+	extensions: ^budget.Block_Pool,
 }
 
 STREAM_STORE_STRIDE :: POOL_BLOCK + POOL_BLOCK / 4
@@ -1732,6 +1737,10 @@ pool_setup :: proc(c: ^Connection, w: Stream_Windows, recv_max_data: u64) -> Con
 		if w.store.rings.block_bytes < stream_ring_bytes(send, recv) { return .Invalid }
 	}
 
+	if w.store.extensions != nil {
+		if w.store.extensions.block_bytes < size_of(Stream_Extension) { return .Invalid }
+	}
+
 	p := &c.streams
 	p^ = {
 		block = POOL_BLOCK,
@@ -1827,6 +1836,7 @@ pool_ring_give :: proc(p: ^Stream_Pool, rings: []u32) {
 }
 
 pool_release :: proc(c: ^Connection) {
+	stream_extension_give(c)
 	pool_free(&c.streams)
 	c.streams = {}
 }
@@ -2188,9 +2198,9 @@ win_ring_drop :: proc(c: ^Connection, group: int) {
 
 	p.rings[group] = nil
 
-	for at in group * POOL_RING_RECORDS ..< (group + 1) * POOL_RING_RECORDS {
-		c.bufs[at].send_head = 0
-		c.bufs[at].recv_head = 0
+	for at in group * POOL_RING_RECORDS ..< min((group + 1) * POOL_RING_RECORDS, buf_slots(c)) {
+		buf_at(c, at).send_head = 0
+		buf_at(c, at).recv_head = 0
 	}
 
 	if p.ring_spare == nil {
@@ -2691,12 +2701,14 @@ retransmit_unacknowledged :: proc(c: ^Connection) {
 		return
 	}
 
-	for &b in c.bufs {
+	for slot in 0 ..< buf_slots(c) {
+		b := buf_at(c, slot)
+
 		if !b.used {
 			continue
 		}
 
-		win_retry(c, &b, b.send_base, b.n)
+		win_retry(c, b, b.send_base, b.n)
 		b.fin_retry = b.fin && !b.fin_acked
 		b.reset_retry = b.reset && !b.reset_acked
 	}

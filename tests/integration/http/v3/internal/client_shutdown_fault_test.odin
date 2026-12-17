@@ -126,7 +126,8 @@ goaway_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Respo
 }
 
 goaway_control_unsent :: proc(live: ^Live) -> bool {
-	for b in live.transport.bufs {
+	for record in 0 ..< quic.buf_slots(&live.transport) {
+		b := quic.buf_at(&live.transport, record)^
 		if b.used && b.id == live.control.id {
 			return b.sent < b.n
 		}

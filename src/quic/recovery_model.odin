@@ -147,6 +147,9 @@ Recovery :: struct {
 	order_slot:               [3][K_MAX_PACKETS_PER_SPACE]u8,
 	order_n:                  [3]int,
 	streams:                  []Recovery_Stream,
+	streams_extension:        []Recovery_Stream,
+	streams_limit:            int,
+	extend:                   proc(m: ^Recovery) -> bool,
 	stream_index:             Id_Index,
 	stream_active:            [STREAM_ACTIVE_WORDS]u64,
 	packet_active:            [3]u64,
@@ -350,10 +353,40 @@ recovery_init :: proc(
 	m.packets[1] = handshake_packets
 	m.packets[2] = application_packets
 	m.streams = streams
+	m.streams_extension = nil
+	m.streams_limit = len(streams)
 	m.stream_active = {}
 	m.packet_active = {}
 	id_index_clear(&m.stream_index)
 	return .None
+}
+
+stream_slots :: #force_inline proc(m: ^Recovery) -> int {
+	return len(m.streams) + len(m.streams_extension)
+}
+
+stream_at :: #force_inline proc(m: ^Recovery, slot: int) -> ^Recovery_Stream {
+	if slot < len(m.streams) {
+		return &m.streams[slot]
+	}
+
+	return &m.streams_extension[slot - len(m.streams)]
+}
+
+stream_slot_of :: proc(m: ^Recovery, s: ^Recovery_Stream) -> int {
+	at := uintptr(s)
+	resident := uintptr(raw_data(m.streams))
+
+	if at >= resident && at < resident + uintptr(len(m.streams) * size_of(Recovery_Stream)) {
+		return int((at - resident) / size_of(Recovery_Stream))
+	}
+
+	extension := uintptr(raw_data(m.streams_extension))
+	assert(at >= extension)
+	slot := int((at - extension) / size_of(Recovery_Stream))
+	assert(slot < len(m.streams_extension))
+
+	return len(m.streams) + slot
 }
 
 recovery_destroy :: proc(m: ^Recovery) {
@@ -420,7 +453,7 @@ recovery_audit :: proc(m: ^Recovery) -> bool {
 	if m.peak_streams < m.live_streams { return false }
 	if m.peak_retained < m.retained { return false }
 
-	if m.live_packets > K_MAX_PACKETS_PER_SPACE * 3 || m.live_streams > len(m.streams) {
+	if m.live_packets > K_MAX_PACKETS_PER_SPACE * 3 || m.live_streams > stream_slots(m) {
 		return false
 	}
 
@@ -441,8 +474,8 @@ recovery_audit :: proc(m: ^Recovery) -> bool {
 		}
 	}
 
-	for s in m.streams {
-		if s.active {
+	for slot in 0 ..< stream_slots(m) {
+		if s := stream_at(m, slot); s.active {
 			streams += 1
 			if s.retained < 0 {
 				return false

@@ -76,7 +76,8 @@ max_stream_data_opens_a_peer_stream_as_stream_would :: proc(t: ^testing.T) {
 	testing.expect_value(t, apply_parsed(c, .One_RTT, &p), Connection_Error.None)
 	testing.expect_value(t, c.opened[1], u64(2))
 	records := 0
-	for b in c.bufs {
+	for record in 0 ..< buf_slots(c) {
+		b := buf_at(c, record)^
 		if b.used {
 			records += 1
 		}
@@ -86,7 +87,8 @@ max_stream_data_opens_a_peer_stream_as_stream_would :: proc(t: ^testing.T) {
 	testing.expect(t, buf != nil && !closed && err == .None)
 	testing.expect_value(t, buf.send_limit, u64(200))
 	records = 0
-	for b in c.bufs {
+	for record in 0 ..< buf_slots(c) {
+		b := buf_at(c, record)^
 		if b.used {
 			records += 1
 		}
@@ -337,6 +339,8 @@ stream_fits_recv_reports_bytes_past_the_granted_credit :: proc(t: ^testing.T) {
 stream_table_holds_the_streams_http3_allows :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
+	c.streams.allocator = context.allocator
+	defer stream_extension_give(c)
 	cid_fixture(c)
 	c.role = .Server
 	c.recv_streams = {16, 16}
@@ -349,7 +353,8 @@ stream_table_holds_the_streams_http3_allows :: proc(t: ^testing.T) {
 		testing.expect_value(t, e, Connection_Error.None)
 		testing.expect(t, !closed)
 	}
-	testing.expect_value(t, free_records(c), CONNECTION_STREAMS - 35)
+	testing.expect_value(t, CONNECTION_STREAMS - c.used_count, CONNECTION_STREAMS - 35)
+	testing.expect(t, c.extension != nil, "35 records reach past the resident ones")
 }
 
 @(test)
@@ -814,11 +819,11 @@ used_records_follow_claims_and_releases :: proc(t: ^testing.T) {
 	release_record(c, find_buf(c, 20))
 	release_record(c, find_buf(c, 36))
 	_ = new_record(c, 400)
-	testing.expect_value(t, free_records(c), CONNECTION_STREAMS - 8)
+	testing.expect_value(t, CONNECTION_STREAMS - c.used_count, CONNECTION_STREAMS - 8)
 
 	seen: [CONNECTION_STREAMS]bool
 	for slot in used_records(c) {
-		b := c.bufs[slot]
+		b := buf_at(c, int(slot))^
 		testing.expect(t, b.used && !seen[slot], "a used record, once")
 		testing.expect(t, b.id != 0 && b.id != 20 && b.id != 36, "not a released one")
 		seen[slot] = true
@@ -831,6 +836,8 @@ used_records_follow_claims_and_releases :: proc(t: ^testing.T) {
 reap_releases_the_marked_records_that_are_done :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
+	c.streams.allocator = context.allocator
+	defer stream_extension_give(c)
 
 	for id in 0 ..< u64(100) {
 		_ = new_record(c, 4 * id)
@@ -1696,27 +1703,168 @@ new_record_takes_the_lowest_free_record :: proc(t: ^testing.T) {
 	defer free(c)
 	seed := u64(0x9e3779b97f4a7c15)
 	next_id := u64(0)
+	c.streams.allocator = context.allocator
+	defer stream_extension_give(c)
 
 	for step in 0 ..< 5_000 {
 		seed = seed * 6364136223846793005 + 1442695040888963407
 		roll := seed >> 33
 
-		if roll % 3 != 0 && c.used_count < len(c.bufs) {
-			expected := -1
-			for &b, i in c.bufs {
-				if !b.used {
+		if roll % 3 != 0 && c.used_count < CONNECTION_STREAMS {
+			expected := c.used_count
+
+			for i in 0 ..< buf_slots(c) {
+				if !buf_at(c, i).used {
 					expected = i
 					break
 				}
 			}
+
 			b := new_record(c, next_id)
 			next_id += 4
-			if !testing.expectf(t, b == &c.bufs[expected], "step %d: not record %d", step, expected) {
+
+			if !testing.expectf(t, b == buf_at(c, expected), "step %d: not record %d", step, expected) {
 				return
 			}
 		} else if c.used_count > 0 {
 			slot := used_records(c)[int(roll / 3) % c.used_count]
-			release_record(c, &c.bufs[slot])
+			release_record(c, buf_at(c, int(slot)))
 		}
+	}
+}
+
+@(test)
+stream_extension_backs_records_past_the_resident_ones_until_they_are_released :: proc(
+	t: ^testing.T,
+) {
+	c := new(Connection)
+	defer free(c)
+	c.streams.allocator = context.allocator
+	defer stream_extension_give(c)
+	resident: [STREAM_RESIDENT]^Buf
+
+	for i in 0 ..< STREAM_RESIDENT {
+		resident[i] = new_record(c, 4 * u64(i))
+		testing.expect(t, resident[i] != nil)
+	}
+
+	testing.expect(t, c.extension == nil, "the resident records need no extension")
+	beyond := new_record(c, 4 * STREAM_RESIDENT)
+	testing.expect(t, beyond != nil && c.extension != nil)
+	testing.expect_value(t, buf_index(c, beyond), STREAM_RESIDENT)
+	testing.expect(t, find_buf(c, 0) == resident[0], "a resident record did not move")
+	testing.expect(t, find_buf(c, 4 * STREAM_RESIDENT) == beyond)
+
+	stream_extension_settle(c)
+	testing.expect(t, c.extension != nil, "a record in use keeps the extension")
+
+	release_record(c, beyond)
+	stream_extension_settle(c)
+	testing.expect(t, c.extension == nil, "an empty extension is given back")
+	testing.expect(t, find_buf(c, 0) == resident[0])
+	testing.expect_value(t, buf_slots(c), STREAM_RESIDENT)
+
+	for i in 0 ..< STREAM_RESIDENT {
+		release_record(c, resident[i])
+	}
+}
+
+@(test)
+stream_extension_follows_the_recovery_records :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	c.streams.allocator = context.allocator
+	defer stream_extension_give(c)
+	error := recovery_init(
+		&c.model,
+		.Server,
+		[]u8{1},
+		[]u8{2},
+		c.discarded_spaces[0][:],
+		c.discarded_spaces[1][:],
+		c.app_pkts[:],
+		c.model_streams[:],
+		1200,
+	)
+	testing.expect_value(t, error, Recovery_Error.None)
+	stream_extension_wire(c)
+
+	for i in 0 ..< STREAM_RESIDENT {
+		testing.expect_value(t, alloc_stream(&c.model, 4 * u64(i)), i)
+	}
+
+	testing.expect(t, c.extension == nil)
+	testing.expect_value(t, free_stream_slots(&c.model), STREAM_EXTENSION)
+	testing.expect(t, c.extension != nil, "a full resident table extends")
+	slot := alloc_stream(&c.model, 4 * STREAM_RESIDENT)
+	testing.expect_value(t, slot, STREAM_RESIDENT)
+	testing.expect(t, stream_at(&c.model, slot) == &c.extension.model[0])
+
+	stream_extension_settle(c)
+	testing.expect(t, c.extension != nil, "a recovery record in use keeps the extension")
+	release_stream(&c.model, stream_at(&c.model, slot))
+	stream_extension_settle(c)
+	testing.expect(t, c.extension == nil)
+	recovery_destroy(&c.model)
+}
+
+stream_room_failing_allocator :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	location := #caller_location,
+) -> (
+	[]byte,
+	mem.Allocator_Error,
+) {
+	return nil, .Out_Of_Memory
+}
+
+@(test)
+stream_room_drops_a_packet_that_opens_streams_past_a_missing_extension :: proc(
+	t: ^testing.T,
+) {
+	c := new(Connection)
+	defer free(c)
+	c.role = .Server
+	c.recv_streams = {100, 100}
+	c.streams.allocator = {stream_room_failing_allocator, nil}
+	error := recovery_init(
+		&c.model,
+		.Server,
+		[]u8{1},
+		[]u8{2},
+		c.discarded_spaces[0][:],
+		c.discarded_spaces[1][:],
+		c.app_pkts[:],
+		c.model_streams[:],
+		1200,
+	)
+	testing.expect_value(t, error, Recovery_Error.None)
+	stream_extension_wire(c)
+	defer recovery_destroy(&c.model)
+
+	for i in 0 ..< STREAM_RESIDENT {
+		_, closed, e := peer_record(c, 4 * u64(i))
+		testing.expect(t, e == .None && !closed)
+	}
+
+	parsed: Parsed
+	parsed.streams[0] = {id = 4 * (STREAM_RESIDENT - 1)}
+	parsed.stream_n = 1
+	testing.expect(t, stream_room_for(c, &parsed), "an open stream needs no room")
+
+	parsed.streams[1] = {id = 4 * STREAM_RESIDENT}
+	parsed.stream_n = 2
+	testing.expect(t, !stream_room_for(c, &parsed), "a new stream past the resident records")
+	testing.expect(t, c.extension == nil)
+
+	parsed.streams[1] = {id = 4 * 100}
+	testing.expect(t, stream_room_for(c, &parsed), "a stream past the credit is left to its check")
+
+	for i in 0 ..< STREAM_RESIDENT {
+		release_record(c, find_buf(c, 4 * u64(i)))
 	}
 }

@@ -496,7 +496,7 @@ e2e_close_watch :: proc(f: ^E2E) {
 			case .Records:
 				m := &peer.transport.model
 				w.streams = m.live_streams
-				m.live_streams = len(m.streams) - 4
+				m.live_streams = m.streams_limit - 4
 				listener_mark(&f.listener, peer.serial)
 			}
 

@@ -1,6 +1,7 @@
 package http3
 
 import "core:fmt"
+import "shared:async/quic"
 import "core:net"
 import "core:sync"
 import "core:testing"
@@ -438,7 +439,8 @@ e2e_phase_stall_delivered :: proc(data: rawptr) -> bool {
 	w := cast(^E2E_Phase_Stall)data
 	c := w.lane
 
-	for buffer in c.transport.bufs {
+	for record in 0 ..< quic.buf_slots(&c.transport) {
+		buffer := quic.buf_at(&c.transport, record)^
 		if buffer.used && buffer.id == c.want_id && buffer.fin_sent && c.pending_output.n == 0 {
 			sync.atomic_store(&w.delivered, true)
 		}

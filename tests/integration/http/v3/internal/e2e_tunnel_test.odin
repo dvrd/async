@@ -403,7 +403,8 @@ e2e_close_after_fin_hook :: proc(f: ^E2E) {
 			continue
 		}
 
-		for &b in p.transport.bufs {
+		for record in 0 ..< quic.buf_slots(&p.transport) {
+			b := quic.buf_at(&p.transport, record)
 			if b.used && b.id & 3 == 0 && b.fin && b.sent >= b.n {
 				fin_sent = true
 			}

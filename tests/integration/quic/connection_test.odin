@@ -1302,7 +1302,8 @@ conn_reset_ack_reclaims_retained_send_window :: proc(t: ^testing.T) {
 	testing.expect_value(t, quic.stop_sending_with_error(p.client, 1, 0x10c), .None)
 	migration_exchange(t, p, 4000, 40)
 	found := false
-	for b in p.server.bufs {
+	for record in 0 ..< quic.buf_slots(p.server) {
+		b := quic.buf_at(p.server, record)^
 		if b.used && b.id == 1 {
 			found = true
 			testing.expect(t, b.reset_acked)
@@ -1846,7 +1847,8 @@ conn_withdrawn_current_cid_waits_for_fresh_credit_without_cross_path_reuse :: pr
 	testing.expect_value(t, pe, .Not_Ready)
 	testing.expect_value(t, n, 0)
 	testing.expect_value(t, p.client.model.spaces[2].next_send, before)
-	for b in p.client.bufs {
+	for record in 0 ..< quic.buf_slots(p.client) {
+		b := quic.buf_at(p.client, record)^
 		if b.used && b.id == 0 {
 			testing.expect(t, b.n == 3 && b.sent == 0 && !b.fin_sent)
 		}
@@ -1869,7 +1871,8 @@ conn_withdrawn_current_cid_waits_for_fresh_credit_without_cross_path_reuse :: pr
 		testing.expect_value(t, ve, .None)
 		testing.expect_value(t, view.invariant.destination_id[0], u8(44))
 	}
-	for b in p.client.bufs {
+	for record in 0 ..< quic.buf_slots(p.client) {
+		b := quic.buf_at(p.client, record)^
 		if b.used && b.id == 0 {
 			testing.expect(t, b.sent == 3 && b.fin_sent)
 		}
@@ -2724,7 +2727,8 @@ conn_reset_after_unacknowledged_fin_replaces_the_data :: proc(t: ^testing.T) {
 	lost: [quic.CONNECTION_MAX_DATAGRAM]u8
 	ln, pe := quic.pump(p.client, us(p.link.now), lost[:])
 	testing.expect(t, ln > 0 && pe == .None)
-	for b in p.client.bufs {
+	for record in 0 ..< quic.buf_slots(p.client) {
+		b := quic.buf_at(p.client, record)^
 		if b.used && b.id == 0 {
 			testing.expect(t, b.fin_sent && !b.fin_acked)
 		}
@@ -2801,7 +2805,8 @@ conn_reset_of_a_flow_blocked_stream_carries_the_written_size :: proc(t: ^testing
 	code, reset = quic.receive_reset_error(q.server, 0)
 	testing.expect(t, reset && code == 7)
 	final: u64
-	for b in q.server.bufs {
+	for record in 0 ..< quic.buf_slots(q.server) {
+		b := quic.buf_at(q.server, record)^
 		if b.used && b.id == 0 {
 			final = b.recv_final
 		}
@@ -3140,7 +3145,8 @@ conn_packet_with_many_frames_of_one_kind_is_processed :: proc(t: ^testing.T) {
 		testing.expect_value(t, got[i], u8(i))
 	}
 	limit: u64
-	for b in p.server.bufs {
+	for record in 0 ..< quic.buf_slots(p.server) {
+		b := quic.buf_at(p.server, record)^
 		if b.used && b.id == 0 {
 			limit = b.send_limit
 		}

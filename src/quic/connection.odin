@@ -7,9 +7,17 @@ import "core:crypto"
 import "core:crypto/x509"
 import "core:mem"
 import "core:time"
+import "shared:async/budget"
 import "shared:async/tls"
 
 CONNECTION_STREAMS :: 152
+STREAM_RESIDENT :: 16
+STREAM_EXTENSION :: CONNECTION_STREAMS - STREAM_RESIDENT
+
+#assert(STREAM_RESIDENT > 6)
+#assert(STREAM_RESIDENT < 64)
+#assert(USED_WORDS == STREAM_ACTIVE_WORDS)
+#assert(STREAM_EXTENSION > 0)
 
 CONNECTION_STREAM_BYTES :: 256
 CONNECTION_PACKETS :: 64
@@ -213,9 +221,12 @@ Connection :: struct {
 	spaces_allocator:                            mem.Allocator,
 	discarded_spaces:                            [2][1]Recovery_Packet,
 	app_pkts:                                    [CONNECTION_PACKETS]Recovery_Packet,
-	model_streams:                               [CONNECTION_STREAMS]Recovery_Stream,
+	model_streams:                               [STREAM_RESIDENT]Recovery_Stream,
 	streams:                                     Stream_Pool,
-	bufs:                                        [CONNECTION_STREAMS]Buf,
+	bufs:                                        [STREAM_RESIDENT]Buf,
+	extension:                                   ^Stream_Extension,
+	extension_pool:                              ^budget.Block_Pool,
+	extension_allocator:                         mem.Allocator,
 	buf_index:                                   Id_Index,
 	used_slots:                                  [CONNECTION_STREAMS]u8,
 	used_mask:                                   [USED_WORDS]u64,
@@ -317,6 +328,129 @@ path_response_pop :: proc(queue: ^[PATH_RESPONSE_SLOTS][8]u8, n: ^int) -> (token
 	queue[n^ - 1] = {}
 	n^ -= 1
 	return token, true
+}
+
+Stream_Extension :: struct {
+	bufs:  [STREAM_EXTENSION]Buf,
+	model: [STREAM_EXTENSION]Recovery_Stream,
+}
+
+buf_slots :: #force_inline proc(c: ^Connection) -> int {
+	return STREAM_RESIDENT if c.extension == nil else CONNECTION_STREAMS
+}
+
+buf_at :: #force_inline proc(c: ^Connection, slot: int) -> ^Buf {
+	if slot < STREAM_RESIDENT {
+		return &c.bufs[slot]
+	}
+
+	return &c.extension.bufs[slot - STREAM_RESIDENT]
+}
+
+stream_extension_take :: proc(c: ^Connection) -> bool {
+	if c.extension != nil {
+		return true
+	}
+
+	extension: ^Stream_Extension
+
+	if pool := c.streams.store.extensions; pool != nil {
+		block, failed := budget.block_take(pool)
+
+		if failed != nil {
+			return false
+		}
+
+		mem.zero(block, size_of(budget.Block_Link))
+		extension = cast(^Stream_Extension)block
+		c.extension_pool = pool
+	} else {
+		allocator := c.streams.allocator
+		assert(allocator.procedure != nil)
+		made, failed := new(Stream_Extension, allocator)
+
+		if failed != nil {
+			return false
+		}
+
+		extension = made
+		c.extension_allocator = allocator
+	}
+
+	when ODIN_TEST {
+		assert(stream_extension_zero(extension))
+	}
+
+	c.extension = extension
+	c.model.streams_extension = extension.model[:]
+
+	return true
+}
+
+stream_extension_extend :: proc(m: ^Recovery) -> bool {
+	return stream_extension_take(container_of(m, Connection, "model"))
+}
+
+stream_extension_used :: proc(c: ^Connection) -> bool {
+	for w in 0 ..< USED_WORDS {
+		bits := c.used_mask[w] | c.model.stream_active[w]
+
+		if w == 0 {
+			bits &= ~(u64(1) << uint(STREAM_RESIDENT) - 1)
+		}
+
+		if bits != 0 {
+			return true
+		}
+	}
+
+	return false
+}
+
+stream_extension_settle :: proc(c: ^Connection) {
+	if c.extension == nil || stream_extension_used(c) {
+		return
+	}
+
+	stream_extension_give(c)
+}
+
+stream_extension_give :: proc(c: ^Connection) {
+	extension := c.extension
+
+	if extension == nil {
+		return
+	}
+
+	c.extension = nil
+	c.model.streams_extension = nil
+	mem.zero(extension, size_of(Stream_Extension))
+
+	if pool := c.extension_pool; pool != nil {
+		budget.block_give(pool, cast([^]u8)extension)
+	} else {
+		free(extension, c.extension_allocator)
+	}
+
+	c.extension_pool = nil
+	c.extension_allocator = {}
+}
+
+stream_extension_zero :: proc(extension: ^Stream_Extension) -> bool {
+	bytes := (cast([^]u8)extension)[:size_of(Stream_Extension)]
+
+	for b in bytes {
+		if b != 0 {
+			return false
+		}
+	}
+
+	return true
+}
+
+stream_extension_wire :: proc(c: ^Connection) {
+	c.model.extend = stream_extension_extend
+	c.model.streams_limit = CONNECTION_STREAMS
 }
 
 Handshake_Spaces :: struct {
@@ -438,6 +572,8 @@ connection_init :: proc(c: ^Connection, cfg: Connection_Config) -> (result: Conn
 		return map_recovery(err)
 	}
 
+	stream_extension_wire(c)
+
 	if err := recovery_configure(&c.model, cfg.limits); err != .None {
 		recovery_destroy(&c.model)
 		handshake_fail(&c.hs)
@@ -476,6 +612,7 @@ connection_destroy :: proc(c: ^Connection) {
 	crypto.zero_explicit(&c.material.shared, size_of(c.material.shared))
 	pool_release(c)
 	spaces_release(c)
+	stream_extension_give(c)
 	c^ = {}
 }
 
@@ -811,8 +948,8 @@ cancel :: proc(c: ^Connection) {
 	handshake_fail(&c.hs)
 	one_rtt_ciphers_wipe(&c.ciphers)
 	crypto.zero_explicit(&c.shared, size_of(c.shared))
-	for &buf in c.bufs {
-		buf = {}
+	for slot in 0 ..< buf_slots(c) {
+		buf_at(c, slot)^ = {}
 	}
 
 	id_index_clear(&c.buf_index)
@@ -1066,6 +1203,21 @@ level_permits_frames :: proc(level: Encryption_Level, parsed: Parsed) -> bool {
 }
 
 ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connection_Error {
+	e := ingest_datagram(c, now, path, datagram)
+
+	if c != nil {
+		stream_extension_settle(c)
+	}
+
+	return e
+}
+
+ingest_datagram :: proc(
+	c: ^Connection,
+	now: i64,
+	path: u32,
+	datagram: []u8,
+) -> Connection_Error {
 	if idle_tick(c, now) {
 		return .Closed
 	}
@@ -1307,6 +1459,10 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 		}
 	}
 
+	if !stream_room_for(c, &parsed) {
+		return .Discarded
+	}
+
 	dup := already_received(sp, full)
 
 	if !dup {
@@ -1458,6 +1614,7 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 }
 
 pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
+	stream_extension_settle(c)
 	blocked := c.model.pacer_blocked && !c.model.pacer_probe
 	n, e := pump_next(c, now, dst)
 
@@ -1472,7 +1629,7 @@ send_ready_bytes :: proc(c: ^Connection, limit: int) -> int {
 	ready := 0
 
 	for slot in used_records(c) {
-		b := &c.bufs[slot]
+		b := buf_at(c, int(slot))
 
 		if b.reset {
 			continue
@@ -1683,7 +1840,18 @@ our_stream :: proc(c: ^Connection, id: u64) -> bool {
 }
 
 buf_index :: proc(c: ^Connection, buf: ^Buf) -> int {
-	return int((uintptr(buf) - uintptr(&c.bufs[0])) / size_of(Buf))
+	at := uintptr(buf)
+	resident := uintptr(&c.bufs[0])
+
+	if at >= resident && at < resident + size_of(c.bufs) {
+		return int((at - resident) / size_of(Buf))
+	}
+
+	assert(c.extension != nil)
+	extension := uintptr(&c.extension.bufs[0])
+	assert(at >= extension && at < extension + size_of(c.extension.bufs))
+
+	return STREAM_RESIDENT + int((at - extension) / size_of(Buf))
 }
 
 find_buf :: proc(c: ^Connection, id: u64) -> ^Buf {
@@ -1693,7 +1861,7 @@ find_buf :: proc(c: ^Connection, id: u64) -> ^Buf {
 		return nil
 	}
 
-	buf := &c.bufs[slot]
+	buf := buf_at(c, slot)
 	assert(buf.used && buf.id == id)
 
 	return buf
@@ -1720,8 +1888,53 @@ used_records :: proc(c: ^Connection) -> []u8 {
 	return c.used_slots[:c.used_count]
 }
 
-free_records :: proc(c: ^Connection) -> int {
-	return len(c.bufs) - c.used_count
+stream_room_for :: proc(c: ^Connection, parsed: ^Parsed) -> bool {
+	if c.extension != nil {
+		return true
+	}
+
+	highest: [4]u64
+	streams_walk: Parsed_Walk = ---
+	walk_start(&streams_walk, parsed)
+
+	for f in walk_streams(&streams_walk) {
+		if f.id >= u64(1) << 62 || f.id % 2 == u64(c.role) {
+			continue
+		}
+
+		index := f.id >> 2
+
+		if index < c.recv_streams[f.id >> 1 & 1] {
+			highest[f.id & 3] = max(highest[f.id & 3], index + 1)
+		}
+	}
+
+	wanted := 0
+
+	for type in 0 ..< 4 {
+		if highest[type] > c.opened[type] {
+			wanted += int(highest[type] - c.opened[type])
+		}
+	}
+
+	if wanted == 0 {
+		return true
+	}
+
+	records := c.used_count + wanted <= STREAM_RESIDENT
+	streams := c.model.live_streams + wanted <= len(c.model.streams)
+
+	return records && streams || stream_extension_take(c)
+}
+
+records_reserve :: proc(c: ^Connection, wanted: int) -> bool {
+	assert(wanted > 0)
+
+	if c.used_count + wanted > buf_slots(c) {
+		_ = stream_extension_take(c)
+	}
+
+	return c.used_count + wanted <= buf_slots(c)
 }
 
 new_record :: proc(c: ^Connection, id: u64) -> ^Buf {
@@ -1734,11 +1947,15 @@ new_record :: proc(c: ^Connection, id: u64) -> ^Buf {
 
 		i := w * 64 + int(intrinsics.count_trailing_zeros(free))
 
-		if i >= len(c.bufs) {
+		if i >= buf_slots(c) && i < CONNECTION_STREAMS {
+			_ = stream_extension_take(c)
+		}
+
+		if i >= buf_slots(c) {
 			break
 		}
 
-		buf := &c.bufs[i]
+		buf := buf_at(c, i)
 		assert(!buf.used)
 		buf^ = { used = true, id = id }
 		id_index_insert(&c.buf_index, id, i)
@@ -1815,7 +2032,7 @@ peer_record :: proc(c: ^Connection, id: u64) -> (buf: ^Buf, closed: bool, err: C
 		return nil, false, .Flow_Control
 	}
 
-	if index - next >= u64(free_records(c)) {
+	if !records_reserve(c, int(index - next) + 1) {
 		return nil, false, .Capacity
 	}
 
@@ -1877,7 +2094,7 @@ reap :: proc(c: ^Connection) {
 	for i in 0 ..< c.reap_count {
 		slot := c.reap_slots[i]
 		c.reap_listed[slot] = false
-		b := &c.bufs[slot]
+		b := buf_at(c, int(slot))
 
 		if !b.used {
 			continue
@@ -1909,7 +2126,7 @@ reap :: proc(c: ^Connection) {
 
 	when ODIN_TEST {
 		for slot in used_records(c) {
-			assert(!reap_ready(c, &c.bufs[slot]), "a record ready to release was not marked")
+			assert(!reap_ready(c, buf_at(c, int(slot))), "a record ready to release was not marked")
 		}
 	}
 }
@@ -3339,7 +3556,10 @@ remaining_stream_records :: proc(c: ^Connection) -> int {
 		return 0
 	}
 
-	return min(free_records(c), free_stream_slots(&c.model))
+	records := CONNECTION_STREAMS - c.used_count
+	streams := c.model.streams_limit - c.model.live_streams
+
+	return min(records, streams)
 }
 
 stream_admission :: proc(c: ^Connection, id: u64) -> Connection_Error {
@@ -3470,7 +3690,9 @@ send_stop_progress :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connect
 		return 0, .None, false
 	}
 
-	for &b in c.bufs {
+	for slot in 0 ..< buf_slots(c) {
+		b := buf_at(c, slot)
+
 		if !b.used || !b.want_stop || b.stop_acked || b.stop_sent && !b.stop_retry {
 			continue
 		}

@@ -171,7 +171,8 @@ many_stream_limits :: proc() -> quic.Recovery_Limits {
 }
 
 has_record :: proc(c: ^quic.Connection, id: u64) -> bool {
-	for b in c.bufs {
+	for record in 0 ..< quic.buf_slots(c) {
+		b := quic.buf_at(c, record)^
 		if b.used && b.id == id {
 			return true
 		}
@@ -1019,7 +1020,8 @@ conn_stop_sending_frees_the_stream_only_when_the_reset_arrives :: proc(t: ^testi
 }
 
 send_limit_of :: proc(c: ^quic.Connection, id: u64) -> u64 {
-	for b in c.bufs {
+	for record in 0 ..< quic.buf_slots(c) {
+		b := quic.buf_at(c, record)^
 		if b.used && b.id == id {
 			return b.send_limit
 		}

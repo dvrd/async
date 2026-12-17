@@ -354,14 +354,17 @@ stream_pool_acknowledgment_and_retry_bits_stay_disjoint :: proc(t: ^testing.T) {
 	testing.expect_value(t, win_run(c, b, .Send, .Retry, 1090, 166, false), 40)
 	testing.expect_value(t, send_ack(c, b, 1000, 256), 216)
 	testing.expect(t, b.n == 0 && b.send_base == 1256 && p.held[.Send] == 0)
-	for &r in c.bufs {
-		r = {
+	testing.expect(t, stream_extension_take(c))
+
+	for record in 0 ..< buf_slots(c) {
+		r := buf_at(c, record)
+		r^ = {
 			used      = true,
 			send_base = 77,
 			recv_base = 131,
 		}
-		testing.expect(t, win_reserve(c, &r, .Send, 77, 77 + CONNECTION_STREAM_BYTES))
-		testing.expect(t, win_reserve(c, &r, .Recv, 131, 131 + CONNECTION_STREAM_BYTES))
+		testing.expect(t, win_reserve(c, r, .Send, 77, 77 + CONNECTION_STREAM_BYTES))
+		testing.expect(t, win_reserve(c, r, .Recv, 131, 131 + CONNECTION_STREAM_BYTES))
 	}
 	pool_reset(c)
 	testing.expect(t, p.held[.Send] == 0 && p.held[.Recv] == 0)
@@ -1945,7 +1948,10 @@ used_step_walks_the_used_records_in_round_robin_order :: proc(t: ^testing.T) {
 	defer free(c)
 	state := rand.create(20261216)
 	context.random_generator = rand.default_random_generator(&state)
-	n := len(c.bufs)
+	c.streams.allocator = context.allocator
+	testing.expect(t, stream_extension_take(c))
+	defer stream_extension_give(c)
+	n := CONNECTION_STREAMS
 
 	for round in 0 ..< 400 {
 		c.used_mask = {}
@@ -1953,7 +1959,7 @@ used_step_walks_the_used_records_in_round_robin_order :: proc(t: ^testing.T) {
 
 		for i in 0 ..< n {
 			used := round == 1 || round > 1 && rand.int_max(4) < density
-			c.bufs[i].used = used
+			buf_at(c, i).used = used
 			used_mark(c, i, used)
 		}
 
@@ -1963,7 +1969,7 @@ used_step_walks_the_used_records_in_round_robin_order :: proc(t: ^testing.T) {
 		count := 0
 
 		for k in at ..< n {
-			if c.bufs[(start + k) % n].used {
+			if buf_at(c, (start + k) % n).used {
 				expected[count] = k
 				count += 1
 			}

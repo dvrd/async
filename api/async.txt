@@ -2850,6 +2850,7 @@ internal	QUIC_Stream_Store.pool	field	^budget.Block_Pool
 internal	QUIC_Stream_Store.base	field	[^]u8
 internal	QUIC_Stream_Store.blocks	field	int
 internal	QUIC_Stream_Store.rings	field	^budget.Block_Pool
+internal	QUIC_Stream_Store.extensions	field	^budget.Block_Pool
 internal	REQUEST_BLOCK_BYTES	const	untyped integer
 internal	Reserve_Metrics	alias	rt.Reserve_Metrics
 internal	Reserve_Metrics	target	struct

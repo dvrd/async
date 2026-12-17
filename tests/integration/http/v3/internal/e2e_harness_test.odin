@@ -658,7 +658,8 @@ e2e_snapshot :: proc(f: ^E2E, pool: ^Pool) -> E2E_Idle {
 			}
 
 			if c.adopted {
-				for buffer in c.transport.bufs {
+				for record in 0 ..< quic.buf_slots(&c.transport) {
+					buffer := quic.buf_at(&c.transport, record)^
 					if buffer.used && buffer.id & 2 == 0 {
 						idle.transport_bufs_client += 1
 					}
@@ -701,7 +702,8 @@ e2e_snapshot :: proc(f: ^E2E, pool: ^Pool) -> E2E_Idle {
 		}
 
 		if peer.adopted {
-			for buffer in peer.transport.bufs {
+			for record in 0 ..< quic.buf_slots(&peer.transport) {
+				buffer := quic.buf_at(&peer.transport, record)^
 				if buffer.used && buffer.id & 2 == 0 {
 					idle.transport_bufs_server += 1
 				}

@@ -3409,7 +3409,9 @@ request_phase_begin :: proc(
 }
 
 request_phase_observe :: proc(s: ^Live, now: i64) -> bool {
-	for &buffer in s.transport.bufs {
+	for record in 0 ..< quic.buf_slots(&s.transport) {
+		buffer := quic.buf_at(&s.transport, record)
+
 		if !buffer.used || buffer.id % 4 != 0 {
 			continue
 		}
@@ -4009,7 +4011,9 @@ pool_pending :: proc(pool: ^Pool) -> bool {
 		}
 
 		if c.adopted {
-			for &b in c.transport.bufs {
+			for record in 0 ..< quic.buf_slots(&c.transport) {
+				b := quic.buf_at(&c.transport, record)
+
 				if b.used &&
 				   (
 					b.n > 0 ||
@@ -4095,7 +4099,9 @@ pool_maintain :: proc(pool: ^Pool, deadline: time.Time) -> Client_Error {
 
 			retained := false
 
-			for &b in c.transport.bufs {
+			for record in 0 ..< quic.buf_slots(&c.transport) {
+				b := quic.buf_at(&c.transport, record)
+
 				if b.used &&
 				   (b.n > 0 ||
 						   b.fin && !b.fin_acked ||
@@ -4211,7 +4217,9 @@ live_close_due :: proc(s: ^Live) -> bool {
 		}
 	}
 
-	for &b in s.transport.bufs {
+	for record in 0 ..< quic.buf_slots(&s.transport) {
+		b := quic.buf_at(&s.transport, record)
+
 		if b.used &&
 		   b.id == s.control.id &&
 		   b.sent >= b.n &&

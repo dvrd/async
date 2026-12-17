@@ -1048,7 +1048,8 @@ probe_rejected_stream_is_adopted_later :: proc(t: ^testing.T) {
 	testing.expect(t, !s.dead, "died on a full table")
 	rejected := false
 
-	for b in s.transport.bufs {
+	for record in 0 ..< quic.buf_slots(&s.transport) {
+		b := quic.buf_at(&s.transport, record)^
 		if b.used && b.id == 0 {
 			rejected = b.reset && b.want_stop
 		}
@@ -1507,7 +1508,8 @@ h3_phase_native_exact_credit_blocks_headers_body_and_connect_but_not_empty_fin :
 	assert(request_phase_tick_at(s, max(i64)))
 	testing.expect(t, !s.dead && !legacy.released && legacy.phase == .None)
 
-	for &buffer in s.transport.bufs {
+	for record in 0 ..< quic.buf_slots(&s.transport) {
+		buffer := quic.buf_at(&s.transport, record)
 		if buffer.id == 16 || buffer.id == 8 {
 			buffer.send_limit = 16
 		}
@@ -1647,7 +1649,8 @@ h3_phase_transport_blocked_qpack_feedback_retires_once_and_sibling_completes :: 
 	testing.expect(t, producer.released && !s.dead && probe.dropped == 2)
 	reset_seen := false
 
-	for buffer in s.transport.bufs {
+	for record in 0 ..< quic.buf_slots(&s.transport) {
+		buffer := quic.buf_at(&s.transport, record)^
 		if buffer.used && buffer.id == 8 {
 			reset_seen =
 				buffer.reset &&
@@ -2973,7 +2976,8 @@ h3_full_table_turns_a_unidirectional_stream_away_within_the_glitch_budget :: pro
 	testing.expect(t, !s.dead, s.reason)
 	stopped := false
 
-	for b in s.transport.bufs {
+	for record in 0 ..< quic.buf_slots(&s.transport) {
+		b := quic.buf_at(&s.transport, record)^
 		if b.used && b.id == 2 {
 			stopped = b.want_stop
 		}

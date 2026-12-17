@@ -643,8 +643,9 @@ micro_live :: proc(k: int, phases: bool) -> ^http3.Live {
 	for i in 0 ..< k {
 		slot := http3.live_in_stream(p, u64(4 * i))
 		assert(slot != nil)
-		p.transport.bufs[i].used = true
-		p.transport.bufs[i].id = u64(4 * i)
+		assert(quic.stream_extension_take(&p.transport))
+		quic.buf_at(&p.transport, i).used = true
+		quic.buf_at(&p.transport, i).id = u64(4 * i)
 	}
 
 	return p

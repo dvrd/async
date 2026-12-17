@@ -17,6 +17,8 @@ Pool_Test_Blocks :: struct {
 	pages:   budget.Block_Pool,
 	streams: budget.Block_Pool,
 	rings:   budget.Block_Pool,
+	extensions: budget.Block_Pool,
+	extension_region: []u8,
 	region:  []u8,
 	regions: []u8,
 	stream_region: []u8,
@@ -25,6 +27,7 @@ Pool_Test_Blocks :: struct {
 
 POOL_TEST_STREAM_BLOCKS :: 2048
 POOL_TEST_STREAM_RINGS :: 64
+POOL_TEST_EXTENSIONS :: 4
 
 pool_test_blocks :: proc(count: int) -> ^Pool_Test_Blocks {
 	stride := request_block_bytes(listener_config_default())
@@ -54,7 +57,29 @@ pool_test_blocks :: proc(count: int) -> ^Pool_Test_Blocks {
 	assert(rings_failed == nil)
 	blocks.ring_region = rings
 	assert(budget.block_pool_init_fixed(&blocks.rings, rings, ring_bytes, POOL_TEST_STREAM_RINGS, nil) == .None)
+	extension_bytes := pool_test_extension_bytes()
+	extensions, extensions_failed := mem.alloc_bytes(
+		POOL_TEST_EXTENSIONS * extension_bytes,
+		budget.BLOCK_ALIGNMENT,
+		runtime.heap_allocator(),
+	)
+	assert(extensions_failed == nil)
+	blocks.extension_region = extensions
+	extensions_made := budget.block_pool_init_fixed(
+		&blocks.extensions,
+		extensions,
+		extension_bytes,
+		POOL_TEST_EXTENSIONS,
+		nil,
+	)
+	assert(extensions_made == .None)
 	return blocks
+}
+
+pool_test_extension_bytes :: proc() -> int {
+	align := budget.BLOCK_ALIGNMENT
+
+	return (size_of(quic.Stream_Extension) + align - 1) &~ (align - 1)
 }
 
 pool_test_blocks_free :: proc(blocks: ^Pool_Test_Blocks) {
@@ -62,6 +87,9 @@ pool_test_blocks_free :: proc(blocks: ^Pool_Test_Blocks) {
 	budget.block_pool_destroy(&blocks.pages)
 	budget.block_pool_destroy(&blocks.streams)
 	budget.block_pool_destroy(&blocks.rings)
+	budget.block_pool_destroy(&blocks.extensions)
+	sanitizer.address_unpoison(blocks.extension_region)
+	_ = mem.free_bytes(blocks.extension_region, runtime.heap_allocator())
 	sanitizer.address_unpoison(blocks.ring_region)
 	_ = mem.free_bytes(blocks.ring_region, runtime.heap_allocator())
 	sanitizer.address_unpoison(blocks.region)
@@ -88,6 +116,7 @@ pool_test_listen :: proc(t: ^testing.T, server: ^Abuse_Server, store: ^tls.Certi
 		base   = raw_data(blocks.stream_region),
 		blocks = POOL_TEST_STREAM_BLOCKS,
 		rings  = &blocks.rings,
+		extensions = &blocks.extensions,
 	}
 	port, ok := listener_listen(&server.listener)
 	assert(ok)
@@ -230,6 +259,7 @@ h3_requests_allocate_nothing_once_warm :: proc(t: ^testing.T) {
 	testing.expect(t, budget.block_pool_out(&blocks.pool) <= REQUEST_STREAMS, "a block for each request in flight at most")
 	testing.expect(t, blocks.streams.stats.reused > 0, "the stream blocks did not come from the store")
 	testing.expect(t, blocks.rings.stats.reused > 0, "the stream rings did not come from the store")
+	testing.expect(t, blocks.extensions.stats.reused > 0, "the stream extensions did not come from the store")
 }
 
 @(test)

@@ -3168,7 +3168,7 @@ live_requests_in_flight :: proc(s: ^Live) -> bool {
 	}
 
 	for slot in quic.used_records(&s.transport) {
-		b := &s.transport.bufs[slot]
+		b := quic.buf_at(&s.transport, int(slot))
 
 		if b.id & 3 != 0 {
 			continue
@@ -4270,7 +4270,9 @@ listener_pending :: proc(s: ^Server) -> bool {
 		}
 
 		if p.adopted && !closed {
-			for &b in p.transport.bufs {
+			for record in 0 ..< quic.buf_slots(&p.transport) {
+				b := quic.buf_at(&p.transport, record)
+
 				if b.used && (b.n > 0 || b.fin && !b.fin_acked || b.reset && !b.reset_sent) {
 					return true
 				}

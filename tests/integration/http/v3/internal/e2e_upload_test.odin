@@ -443,7 +443,8 @@ response_reset_hook :: proc(f: ^E2E) {
 			continue
 		}
 
-		for buffer in peer.transport.bufs {
+		for record in 0 ..< quic.buf_slots(&peer.transport) {
+			buffer := quic.buf_at(&peer.transport, record)^
 			if buffer.used && buffer.id & 3 == 0 && !buffer.reset && buffer.recv_base + u64(buffer.recv_n) > 0 {
 				_ = quic.reset_stream_with_error(&peer.transport, buffer.id, u64(Error_Code.H3_Internal_Error))
 			}
@@ -492,7 +493,8 @@ e2e_response_reset_mid_upload_cancels_the_request :: proc(t: ^testing.T) {
 			continue
 		}
 
-		for buffer in slot.client.transport.bufs {
+		for record in 0 ..< quic.buf_slots(&slot.client.transport) {
+			buffer := quic.buf_at(&slot.client.transport, record)^
 			if !buffer.used || buffer.id != 0 {
 				continue
 			}
