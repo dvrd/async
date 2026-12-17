@@ -245,7 +245,7 @@ h3e_respond :: proc(l: ^async.H3_Server, request: ^async.H3_Request, q: ^H3E_Req
 		return false
 	}
 	headers := []http.Header{{"Content-Type", "application/octet-stream"}, {"X-Served-By", "h3"}}
-	if async.exchange_respond(&q.x, {status = status, headers = headers, content_length = length}) != nil {
+	if async.exchange_respond(&q.x, {status = async.HTTP_Status(status), headers = headers, content_length = length}) != nil {
 		return false
 	}
 	if async.h3_respond(l, request.id, &q.x) != nil {
@@ -377,7 +377,7 @@ h3e_handler :: proc(l: ^async.H3_Server, request: ^async.H3_Request, user: rawpt
 				return .Done
 			}
 			headers := []http.Header{{"Content-Encoding", "gzip"}}
-			if async.exchange_respond(&q.x, {status = 200, headers = headers, content_length = 100}) != nil {
+			if async.exchange_respond(&q.x, {status = .OK, headers = headers, content_length = 100}) != nil {
 				return .Done
 			}
 			if async.h3_respond(l, request.id, &q.x) != nil {
@@ -417,7 +417,7 @@ h3e_handler :: proc(l: ^async.H3_Server, request: ^async.H3_Request, user: rawpt
 			if request.path == "/br-wide" {
 				headers = []http.Header{{"Content-Encoding", "br"}}
 			}
-			if async.exchange_respond(&q.x, {status = status, headers = headers, content_length = i64(len(q.body))}) != nil {
+			if async.exchange_respond(&q.x, {status = async.HTTP_Status(status), headers = headers, content_length = i64(len(q.body))}) != nil {
 				return .Done
 			}
 			if async.h3_respond(l, request.id, &q.x) != nil {
@@ -449,7 +449,7 @@ h3e_handler :: proc(l: ^async.H3_Server, request: ^async.H3_Request, user: rawpt
 		h3e_submit(q, 5, transmute([]u8)string("slow\n"))
 	case .Bulk:
 		if !q.accepted {
-			if async.h3_tunnel_accept(l, request.id, 200, nil, &q.tunnel) != nil {
+			if async.h3_tunnel_accept(l, request.id, .OK, nil, &q.tunnel) != nil {
 				return .Done
 			}
 			q.accepted = true
@@ -457,7 +457,7 @@ h3e_handler :: proc(l: ^async.H3_Server, request: ^async.H3_Request, user: rawpt
 		}
 	case .Timer:
 		if !q.accepted {
-			if async.h3_tunnel_accept(l, request.id, 200, nil, &q.tunnel) != nil {
+			if async.h3_tunnel_accept(l, request.id, .OK, nil, &q.tunnel) != nil {
 				return .Done
 			}
 			q.accepted = true
@@ -491,7 +491,7 @@ h3e_handler :: proc(l: ^async.H3_Server, request: ^async.H3_Request, user: rawpt
 	case .Direct:
 		if !q.accepted {
 			headers := []http.Header{{"Sec-WebSocket-Protocol", "echo"}}
-			if async.h3_tunnel_accept(l, request.id, 200, headers, &q.tunnel) != nil {
+			if async.h3_tunnel_accept(l, request.id, .OK, headers, &q.tunnel) != nil {
 				return .Done
 			}
 			q.accepted = true
@@ -499,7 +499,7 @@ h3e_handler :: proc(l: ^async.H3_Server, request: ^async.H3_Request, user: rawpt
 		h3e_tunnel_echo(q, &app.direct)
 	case .Step:
 		if !q.accepted {
-			if async.h3_tunnel_accept(l, request.id, 200, nil, &q.tunnel) != nil {
+			if async.h3_tunnel_accept(l, request.id, .OK, nil, &q.tunnel) != nil {
 				return .Done
 			}
 			q.accepted = true
@@ -515,7 +515,7 @@ h3e_handler :: proc(l: ^async.H3_Server, request: ^async.H3_Request, user: rawpt
 		}
 	case .Reset:
 		if !q.accepted {
-			if async.h3_tunnel_accept(l, request.id, 200, nil, &q.tunnel) != nil {
+			if async.h3_tunnel_accept(l, request.id, .OK, nil, &q.tunnel) != nil {
 				return .Done
 			}
 			q.accepted = true
@@ -781,7 +781,7 @@ h3_server_serves_from_two_listeners_on_one_port :: proc(t: ^testing.T) {
 			roots.roots[:roots.count],
 			time.time_add(time.now(), 60 * time.Second),
 		)
-		testing.expectf(t, result.error == .None && result.status == 200, "GET /hello: %v %d", result.error, result.status)
+		testing.expectf(t, result.error == .None && result.status == .OK, "GET /hello: %v %d", result.error, result.status)
 		http3.pool_close(pool)
 		free(pool)
 	}
@@ -880,7 +880,7 @@ h3_server_tunnels_both_ways :: proc(t: ^testing.T) {
 			continue
 		}
 		status, headers := http3.client_connect_headers(tunnel)
-		testing.expectf(t, status == 200, "%s answered %d", target, status)
+		testing.expectf(t, status == .OK, "%s answered %d", target, status)
 		if target == "/direct" {
 			testing.expect(t, len(headers) == 2 && headers[0].name == "sec-websocket-protocol" && headers[0].value == "echo", "the accept headers, lowercased")
 			testing.expect(t, len(headers) == 2 && headers[1].name == "date" && len(headers[1].value) == len("Sun, 06 Nov 1994 08:49:37 GMT"), "the date field")

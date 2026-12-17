@@ -119,7 +119,7 @@ handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawpt
 		return .Done
 	}
 	assert(async.response_exchange_init(w, &a.x) == nil)
-	assert(async.exchange_respond(&a.x, {status = 200, content_length = i64(len(body))}) == nil)
+	assert(async.exchange_respond(&a.x, {status = .OK, content_length = i64(len(body))}) == nil)
 	chunk, copied := async.owned_copy_bounded(body, len(body))
 	assert(copied == nil)
 	assert(async.exchange_submit(&a.x, &chunk) == .Accepted)
@@ -255,7 +255,7 @@ job_step :: proc(run: ^Runner, j: ^Job) {
 			job_end(j, error)
 			return
 		}
-		j.head, j.status = true, head.status
+		j.head, j.status = true, int(head.status)
 	}
 	buffer: [4096]u8
 	for {
@@ -575,7 +575,7 @@ wsc_resume :: proc(data: rawptr) -> async.Resume_Result {
 				}
 				error = wait
 			}
-			c.status = async.ws_dial_status(&c.dial)
+			c.status = int(async.ws_dial_status(&c.dial))
 			async.ws_dial_destroy(&c.dial)
 			if error != nil {
 				c.error, c.failed = error, true

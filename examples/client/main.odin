@@ -12,7 +12,7 @@ Fetch :: struct {
 	exchange: async.Client_Exchange,
 	request:  async.HTTP_Request,
 	begun:    bool,
-	status:   int,
+	status:   async.HTTP_Status,
 	body:     [dynamic]u8,
 	error:    async.Error,
 	done:     sync.Sema,
@@ -38,7 +38,7 @@ resume :: proc(data: rawptr) -> async.Resume_Result {
 			return .Done
 		}
 	}
-	if f.status == 0 {
+	if f.status == .None {
 		head, err := async.client_exchange_head(&f.exchange)
 		if err == .Pending {
 			return async.client_resume(&f.client)

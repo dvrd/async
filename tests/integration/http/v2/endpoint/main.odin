@@ -207,7 +207,7 @@ endpoint_sink :: proc(user: rawptr, event: ^h2.Event_Payload) {
 			r.trailer_seen = true
 		} else {
 			when ROLE == .Client {
-				assert(value.summary.status == 200)
+				assert(value.summary.status == .OK)
 				r.headers_sent = true
 			}
 		}

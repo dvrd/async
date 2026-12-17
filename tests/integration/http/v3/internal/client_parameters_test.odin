@@ -489,7 +489,7 @@ h3_client_rejects_invalid_server_transport_parameters :: proc(t: ^testing.T) {
 		testing.expectf(t, s.answered && s.failure == "", "%v: scripted server: answered=%v %s", fault, s.answered, s.failure)
 		testing.expectf(
 			t,
-			result.error == .Protocol && reason == "transport parameters" && !result.sent && result.status == 0,
+			result.error == .Protocol && reason == "transport parameters" && !result.sent && result.status == .None,
 			"%v: error=%v reason=%s sent=%v status=%d",
 			fault,
 			result.error,

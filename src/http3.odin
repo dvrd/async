@@ -1237,7 +1237,7 @@ h3_respond :: proc(l: ^H3_Server, id: H3_Stream_Id, x: ^Exchange_Body) -> Error 
 		return .Wrong_Phase
 	}
 
-	if head.status < 200 || head.status > 599 {
+	if int(head.status) < 200 || int(head.status) > 599 {
 		return General_Error.Invalid_Config
 	}
 
@@ -1267,7 +1267,7 @@ H3_BODY_PIECE :: 1024
 h3_respond_bytes :: proc(
 	l: ^H3_Server,
 	id: H3_Stream_Id,
-	status: int,
+	status: HTTP_Status,
 	body: []u8,
 	headers: []http.Header,
 ) -> Error {
@@ -1285,11 +1285,11 @@ h3_respond_bytes :: proc(
 		return .Wrong_Phase
 	}
 
-	if status < 200 {
+	if int(status) < 200 {
 		return General_Error.Invalid_Config
 	}
 
-	if status > 599 {
+	if int(status) > 599 {
 		return General_Error.Invalid_Config
 	}
 
@@ -1299,7 +1299,9 @@ h3_respond_bytes :: proc(
 		content_length = i64(len(body)),
 	}
 
-	if invalid := http.response_head_validate(head, upgrade = status == 426); invalid != nil {
+	upgrade := status == .Upgrade_Required
+
+	if invalid := http.response_head_validate(head, upgrade = upgrade); invalid != nil {
 		return server_exchange_error(http_cause(invalid))
 	}
 
@@ -1397,7 +1399,7 @@ h3_pieces_next :: proc(data: rawptr, dst: []u8) -> (int, http3.Stream_Status) {
 h3_tunnel_accept :: proc(
 	l: ^H3_Server,
 	id: H3_Stream_Id,
-	status: int,
+	status: HTTP_Status,
 	headers: []http.Header,
 	out: ^H3_Server_Tunnel,
 ) -> Error {
@@ -1407,7 +1409,7 @@ h3_tunnel_accept :: proc(
 		return error
 	}
 
-	if out == nil || status < 200 || status > 299 {
+	if out == nil || int(status) < 200 || int(status) > 299 {
 		return General_Error.Invalid_Config
 	}
 
@@ -1685,7 +1687,7 @@ H3_Record :: struct {
 	pieces_at:           int,
 	fields:              []http3.Field,
 	names:               []u8,
-	status:              int,
+	status:              HTTP_Status,
 	answered:            bool,
 	ready:               bool,
 	exchange:            ^Exchange_Body,
@@ -2214,7 +2216,7 @@ h3_record_fields :: proc(
 	rec: ^H3_Record,
 	headers: []http.Header,
 	content_length: i64,
-	status: int,
+	status: HTTP_Status,
 	method: string,
 	with_length: bool,
 ) -> Error {
@@ -2298,7 +2300,7 @@ h3_response_fields :: proc(
 	names: []u8,
 	headers: []http.Header,
 	content_length: i64,
-	status: int,
+	status: HTTP_Status,
 	method: string,
 	with_length: bool,
 ) -> (
@@ -2340,9 +2342,9 @@ h3_response_fields :: proc(
 
 	if with_length &&
 	   content_length >= 0 &&
-	   status >= 200 &&
-	   status != 204 &&
-	   status != 304 &&
+	   int(status) >= 200 &&
+	   status != .No_Content &&
+	   status != .Not_Modified &&
 	   (http.response_body_allowed(status, method) || method == "HEAD") {
 		if count == len(fields) || len(names) - used < 20 {
 			return 0, false
@@ -2622,13 +2624,13 @@ h3_on_request :: proc(
 		}
 
 		if l._started >= h3_handlers_max(l) {
-			response^ = { status = 503 }
+			response^ = { status = .Service_Unavailable }
 			return .Ready
 		}
 
 		rec = h3_record_open(l, r)
 		if rec == nil {
-			response^ = { status = 503 }
+			response^ = { status = .Service_Unavailable }
 			return .Ready
 		}
 

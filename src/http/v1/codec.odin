@@ -14,7 +14,7 @@ Framing :: enum {
 }
 
 Response_Head :: struct {
-	status:         int,
+	status:         http.HTTP_Status,
 	headers:        [http.MAX_HEADERS]http.Header,
 	header_count:   int,
 	framing:        Framing,
@@ -79,24 +79,24 @@ response_header_decode :: proc(src: []u8) -> (head: Response_Head, consumed: int
 	return head, consumed, {}
 }
 
-response_status_decode :: proc(line: string) -> (int, http.Error) {
-	if len(line) < 12 { return 0, .Invalid_Status }
+response_status_decode :: proc(line: string) -> (http.HTTP_Status, http.Error) {
+	if len(line) < 12 { return .None, .Invalid_Status }
 
 	if (line[:8] != HTTP_VERSION_1_0 && !version_minor_above_0(line[:8])) {
-		return 0, .Invalid_Status
+		return .None, .Invalid_Status
 	}
 
-	if line[8] != ' ' { return 0, .Invalid_Status }
+	if line[8] != ' ' { return .None, .Invalid_Status }
 
 	if len(line) > 12 && line[12] != ' ' {
-		return 0, .Invalid_Status
+		return .None, .Invalid_Status
 	}
 
 	reason := line[13:] if len(line) > 13 else ""
 
 	for c in line[9:12] {
 		if !http.is_digit(c) {
-			return 0, .Invalid_Status
+			return .None, .Invalid_Status
 		}
 	}
 
@@ -106,10 +106,10 @@ response_status_decode :: proc(line: string) -> (int, http.Error) {
 		cast(int)(line[11] - '0')
 
 	if status < 100 || !http.header_value_valid(reason) {
-		return 0, .Invalid_Status
+		return .None, .Invalid_Status
 	}
 
-	return status, {}
+	return http.HTTP_Status(status), {}
 }
 
 response_fields_decode :: proc(head: ^Response_Head, src: []u8, start: int) -> http.Error {
@@ -1053,7 +1053,7 @@ response_head_encode :: proc(
 		return 0, .Invalid_Method
 	}
 
-	if validation := http.response_head_validate(head, upgrade = head.status == 426);
+	if validation := http.response_head_validate(head, upgrade = head.status == .Upgrade_Required);
 	   validation != nil {
 		return 0, validation
 	}
@@ -1064,7 +1064,7 @@ response_head_encode :: proc(
 
 	connection := "\r\nConnection: close\r\n"
 
-	if head.status == 426 {
+	if head.status == .Upgrade_Required {
 		named := false
 
 		for header in head.headers {
@@ -1079,7 +1079,7 @@ response_head_encode :: proc(
 	}
 
 	status_buffer, length_buffer: [32]u8
-	status_text := http.status_text(cast(http.HTTP_Status)head.status)
+	status_text := http.status_text(head.status)
 	extra_space := ""
 
 	if status_text == "" {
@@ -1087,7 +1087,7 @@ response_head_encode :: proc(
 		extra_space = " "
 	}
 
-	emit_length := head.content_length >= 0 && head.status >= 200 && head.status != 204
+	emit_length := head.content_length >= 0 && int(head.status) >= 200 && head.status != .No_Content
 	length_text := ""
 
 	if emit_length {

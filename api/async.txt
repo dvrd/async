@@ -111,7 +111,7 @@ stable	Client_Hello_Info.signature_schemes	field	[]u16
 stable	Client_Hello_Info.quic_transport_parameters	field	[]u8
 stable	Client_Response	struct	struct
 stable	Client_Response.protocol	field	Protocol
-stable	Client_Response.status	field	int
+stable	Client_Response.status	field	HTTP_Status
 stable	Client_Response.headers	field	[]HTTP_Header
 stable	Client_Response.content_length	field	i64
 stable	Client_Response.coding	field	Coding
@@ -226,7 +226,7 @@ stable	Error	variant	x509.Error
 stable	Exchange_Body	struct	struct
 stable	Exchange_Body.state	field	Exchange_State
 stable	Exchange_Body.request_method	field	http.Method
-stable	Exchange_Body.response_status	field	int
+stable	Exchange_Body.response_status	field	HTTP_Status
 stable	Exchange_Body.produced_bytes	field	i64
 stable	Exchange_Body.failure	field	Error
 stable	Exchange_Config	struct	struct
@@ -395,7 +395,7 @@ stable	HTTP_Request.trailers	field	[]Header
 stable	HTTP_Request.body	field	[]u8
 stable	HTTP_Response_Head	alias	http_api.Response_Head
 stable	HTTP_Response_Head	target	struct
-stable	HTTP_Response_Head.status	field	int
+stable	HTTP_Response_Head.status	field	HTTP_Status
 stable	HTTP_Response_Head.headers	field	[]Header
 stable	HTTP_Response_Head.content_length	field	i64
 stable	HTTP_Status	alias	http_api.HTTP_Status
@@ -408,6 +408,7 @@ stable	HTTP_Status.OK	member	= 200
 stable	HTTP_Status.Created	member	= 201
 stable	HTTP_Status.Accepted	member	= 202
 stable	HTTP_Status.No_Content	member	= 204
+stable	HTTP_Status.Reset_Content	member	= 205
 stable	HTTP_Status.Partial_Content	member	= 206
 stable	HTTP_Status.Moved_Permanently	member	= 301
 stable	HTTP_Status.Found	member	= 302
@@ -824,7 +825,7 @@ stable	WS_Close.reason	field	WS_Close_Reason
 stable	WS_Close.clean	field	bool
 stable	WS_Close.code	field	u16
 stable	WS_Close.peer_code	field	u16
-stable	WS_Close.status	field	int
+stable	WS_Close.status	field	HTTP_Status
 stable	WS_Close.error	field	Error
 stable	WS_Close.frame	field	websocket.Frame_Error
 stable	WS_Close.message	field	websocket.Error
@@ -1039,7 +1040,7 @@ stable	request_defer	proc	proc(r: ^Server_Request) -> (Deferred_Producer, Error)
 stable	request_failure	proc	proc(r: ^Server_Request) -> Error
 stable	request_header	proc	proc(r: ^Server_Request, name: string) -> (string, bool)
 stable	request_headers_next	proc	proc(r: ^Server_Request, iter: ^int) -> (HTTP_Header, bool)
-stable	request_method	proc	proc(r: ^Server_Request) -> string
+stable	request_method	proc	proc(r: ^Server_Request) -> HTTP_Method
 stable	request_path	proc	proc(r: ^Server_Request) -> string
 stable	request_peer_identity	proc	proc(r: ^Server_Request) -> Peer_Identity
 stable	request_protocol	proc	proc(r: ^Server_Request) -> Protocol
@@ -1047,12 +1048,12 @@ stable	request_reset	proc	proc(r: ^Server_Request) -> bool
 stable	request_scheme	proc	proc(r: ^Server_Request) -> string
 stable	request_trailers	proc	proc(r: ^Server_Request) -> []HTTP_Header
 stable	request_upgrade	proc	proc(r: ^Server_Request) -> string
-stable	response_bytes	proc	proc(w: ^Server_Response, status: int, body: []u8, headers: []HTTP_Header = nil) -> Error
+stable	response_bytes	proc	proc(w: ^Server_Response, status: HTTP_Status, body: []u8, headers: []HTTP_Header = nil) -> Error
 stable	response_deadline	proc	proc(w: ^Server_Response, deadline: Deadline) -> Error
 stable	response_exchange_init	proc	proc(w: ^Server_Response, x: ^Exchange_Body, config: Exchange_Config = {}) -> Error
 stable	response_min_rate	proc	proc(w: ^Server_Response, rate: int) -> Error
 stable	response_send	proc	proc(w: ^Server_Response, x: ^Exchange_Body) -> Error
-stable	response_text	proc	proc(w: ^Server_Response, status: int, text: string, headers: []HTTP_Header = nil) -> Error
+stable	response_text	proc	proc(w: ^Server_Response, status: HTTP_Status, text: string, headers: []HTTP_Header = nil) -> Error
 stable	response_trailers	proc	proc(w: ^Server_Response, trailers: []HTTP_Header) -> Error
 stable	run	alias	rt.run
 stable	run	target	proc(r: ^Runtime) -> Error
@@ -1091,7 +1092,7 @@ stable	ws_dial_begin	proc	proc(d: ^WS_Dial, task: ^Task, stream: ^Stream, config
 stable	ws_dial_destroy	proc	proc(d: ^WS_Dial)
 stable	ws_dial_failure	proc	proc(d: ^WS_Dial) -> Error
 stable	ws_dial_finish	proc	proc(d: ^WS_Dial, out: ^WS_Session) -> Error
-stable	ws_dial_status	proc	proc(d: ^WS_Dial) -> int
+stable	ws_dial_status	proc	proc(d: ^WS_Dial) -> HTTP_Status
 stable	ws_dial_wait	proc	proc(d: ^WS_Dial) -> Error
 stable	ws_session_cancel	proc	proc(s: ^WS_Session) -> Resume_Result
 stable	ws_session_close	proc	proc(s: ^WS_Session, code: u16, reason: string) -> Error
@@ -1607,7 +1608,7 @@ internal	H1_Request_Profile.Close	member	-
 internal	H1_Request_Profile.Keep_Alive	member	-
 internal	H1_Request_Profile.Upgrade	member	-
 internal	H1_Response	struct	struct
-internal	H1_Response.status	field	int
+internal	H1_Response.status	field	HTTP_Status
 internal	H1_Response.version	field	string
 internal	H1_Response.headers	field	[]http.Header
 internal	H1_Response.content_length	field	i64
@@ -1879,7 +1880,7 @@ internal	H2_Header_Summary.path	field	string
 internal	H2_Header_Summary.protocol	field	string
 internal	H2_Header_Summary.authority_present	field	bool
 internal	H2_Header_Summary.counted	field	bool
-internal	H2_Header_Summary.status	field	u16
+internal	H2_Header_Summary.status	field	http.HTTP_Status
 internal	H2_Header_Summary.content_length	field	Maybe(u64)
 internal	H2_Header_Summary.list_bytes	field	int
 internal	H2_Header_Summary.regular_fields	field	u32
@@ -1972,7 +1973,7 @@ internal	H2_Reset_Event.wire_stream_id	field	u32
 internal	H2_Reset_Event.code	field	Error_Code
 internal	H2_Reset_Event.remote	field	bool
 internal	H2_Response	struct	struct
-internal	H2_Response.status	field	int
+internal	H2_Response.status	field	HTTP_Status
 internal	H2_Response.headers	field	[]http.Header
 internal	H2_Response.content_length	field	i64
 internal	H2_Response.coding	field	Coding
@@ -2298,7 +2299,7 @@ internal	H3_Client.peer_uni_n	field	u64
 internal	H3_Client.want_id	field	u64
 internal	H3_Client.body	field	[CLIENT_BODY]u8
 internal	H3_Client.body_len	field	int
-internal	H3_Client.status	field	int
+internal	H3_Client.status	field	http.HTTP_Status
 internal	H3_Client.altsvc	field	[160]u8
 internal	H3_Client.altsvc_len	field	int
 internal	H3_Client.method_buf	field	[16]u8
@@ -2557,7 +2558,7 @@ internal	H3_Record.pieces	field	[][]u8
 internal	H3_Record.pieces_at	field	int
 internal	H3_Record.fields	field	[]http3.Field
 internal	H3_Record.names	field	[]u8
-internal	H3_Record.status	field	int
+internal	H3_Record.status	field	HTTP_Status
 internal	H3_Record.answered	field	bool
 internal	H3_Record.ready	field	bool
 internal	H3_Record.exchange	field	^Exchange_Body
@@ -2626,7 +2627,7 @@ internal	H3_Request_Pools.allocator	field	mem.Allocator
 internal	H3_Request_Pools.gauge	field	^Load_Gauge
 internal	H3_Request_Pools.counted	field	i64
 internal	H3_Response	struct	struct
-internal	H3_Response.status	field	int
+internal	H3_Response.status	field	HTTP_Status
 internal	H3_Response.headers	field	[]http.Header
 internal	H3_Response.content_length	field	i64
 internal	H3_Response.coding	field	Coding
@@ -2703,7 +2704,7 @@ internal	H3_Server_Response	target	struct
 internal	H3_Server_Response.response_timeout	field	time.Duration
 internal	H3_Server_Response.trailers	field	[]Field
 internal	H3_Server_Response.duplex	field	Duplex_Handler
-internal	H3_Server_Response.status	field	int
+internal	H3_Server_Response.status	field	http.HTTP_Status
 internal	H3_Server_Response.headers	field	[]Field
 internal	H3_Server_Response.body	field	[]u8
 internal	H3_Server_Response.stream	field	Response_Stream
@@ -3487,7 +3488,7 @@ internal	WS_Phase.Teardown	member	-
 internal	WS_Phase.Finished	member	-
 internal	WS_READ_BYTES	const	type_of(mem.Kilobyte)
 internal	WS_Refusal	struct	struct
-internal	WS_Refusal.status	field	int
+internal	WS_Refusal.status	field	HTTP_Status
 internal	WS_Refusal.upgrade	field	websocket.Upgrade_Error
 internal	WS_Refusal.headers	field	[2]http.Header
 internal	WS_Refusal.header_count	field	int
@@ -3907,7 +3908,7 @@ internal	h1_request_upgrade	proc	proc(version: string, headers: []http.Header) -
 internal	h1_request_wants_close	proc	proc(request: ^H1_Request) -> bool
 internal	h1_respond	proc	proc(c: ^H1_Server, x: ^Exchange_Body) -> Error
 internal	h1_respond_abandon	proc	proc(c: ^H1_Server) -> Error
-internal	h1_respond_bytes	proc	proc(c: ^H1_Server, status: int, headers: []http.Header, body: []u8) -> (fitted: bool, error: Error)
+internal	h1_respond_bytes	proc	proc(c: ^H1_Server, status: HTTP_Status, headers: []http.Header, body: []u8) -> (fitted: bool, error: Error)
 internal	h1_respond_upgrade	proc	proc(c: ^H1_Server, headers: []http.Header) -> Error
 internal	h1_response_deadline	proc	proc(c: ^H1_Server, deadline: Deadline) -> Error
 internal	h1_response_expired	proc	proc(c: ^H1_Server) -> (result: Resume_Result, more: bool)
@@ -4024,7 +4025,7 @@ internal	h2_driver_read	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_reap	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_record	proc	proc(d: ^H2_Driver, error: Error)
 internal	h2_driver_remember	proc	proc(d: ^H2_Driver, handle: http2.Stream_Handle) -> bool
-internal	h2_driver_response_fields	proc	proc(d: ^H2_Driver, status: int, headers: []http.Header, content_length: i64, with_length: bool, method := "", date := "") -> ([]hpack.Field, bool)
+internal	h2_driver_response_fields	proc	proc(d: ^H2_Driver, status: HTTP_Status, headers: []http.Header, content_length: i64, with_length: bool, method := "", date := "") -> ([]hpack.Field, bool)
 internal	h2_driver_response_fields_settle	proc	proc(d: ^H2_Driver)
 internal	h2_driver_scratch_give	proc	proc(user: rawptr, scratch: []u8, written: int)
 internal	h2_driver_scratch_take	proc	proc(user: rawptr) -> []u8
@@ -4094,10 +4095,10 @@ internal	h2_request_read	proc	proc(s: ^H2_Server, id: H2_Stream_Id, buffer: []u8
 internal	h2_request_regular_size	proc	proc(fields: []hpack.Field) -> (count, bytes: int)
 internal	h2_request_storage	proc	proc(request: ^H2_Request, size, alignment: int) -> rawptr
 internal	h2_respond	proc	proc(s: ^H2_Server, id: H2_Stream_Id, x: ^Exchange_Body) -> Error
-internal	h2_respond_bytes	proc	proc(s: ^H2_Server, id: H2_Stream_Id, status: int, body: []u8, headers: []http.Header) -> (fitted: bool, error: Error)
+internal	h2_respond_bytes	proc	proc(s: ^H2_Server, id: H2_Stream_Id, status: HTTP_Status, body: []u8, headers: []http.Header) -> (fitted: bool, error: Error)
 internal	h2_respond_trailers	proc	proc(s: ^H2_Server, id: H2_Stream_Id, trailers: []http.Header) -> Error
 internal	h2_response_deadline	proc	proc(s: ^H2_Server, id: H2_Stream_Id, deadline: Deadline) -> Error
-internal	h2_response_fields	proc	proc(fields: []hpack.Field, names: []u8, status: int, headers: []http.Header, content_length: i64, with_length: bool, method := "", date := "") -> ([]hpack.Field, bool)
+internal	h2_response_fields	proc	proc(fields: []hpack.Field, names: []u8, status: HTTP_Status, headers: []http.Header, content_length: i64, with_length: bool, method := "", date := "") -> ([]hpack.Field, bool)
 internal	h2_response_head_check	proc	proc(d: ^H2_Driver, head: http.Response_Head, method: string) -> Error
 internal	h2_response_min_rate	proc	proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> Error
 internal	h2_scope_streams	proc	proc(scope: Budget_Scope, limits: Budget_Limits) -> (streams: u64, managed: bool, ok: bool)
@@ -4208,7 +4209,7 @@ internal	h2_server_valid	proc	proc(s: ^H2_Server) -> bool
 internal	h2_server_visit	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool
 internal	h2_server_wake	proc	proc(st: ^H2_Server_Stream)
 internal	h2_terminal_error	proc	proc(error: http2.Error) -> Error
-internal	h2_tunnel_accept	proc	proc(s: ^H2_Server, id: H2_Stream_Id, status: int, headers: []http.Header, out: ^H2_Tunnel) -> Error
+internal	h2_tunnel_accept	proc	proc(s: ^H2_Server, id: H2_Stream_Id, status: HTTP_Status, headers: []http.Header, out: ^H2_Tunnel) -> Error
 internal	h2_tunnel_attach	proc	proc(t: ^H2_Tunnel, step: H2_Tunnel_Step, user: rawptr)
 internal	h2_tunnel_blocked	proc	proc(state: ^H2_Tunnel_State, output: http2.Stream_Output) -> bool
 internal	h2_tunnel_create	proc	proc(d: ^H2_Driver, handle: http2.Stream_Handle, owner: rawptr) -> (^H2_Tunnel_State, bool)
@@ -4217,7 +4218,7 @@ internal	h2_tunnel_failure	proc	proc(t: ^H2_Tunnel) -> Error
 internal	h2_tunnel_find	proc	proc(d: ^H2_Driver, handle: http2.Stream_Handle) -> ^H2_Tunnel_State
 internal	h2_tunnel_finish	proc	proc(t: ^H2_Tunnel) -> Error
 internal	h2_tunnel_get	proc	proc(t: ^H2_Tunnel) -> (^H2_Tunnel_State, Error)
-internal	h2_tunnel_head_received	proc	proc(state: ^H2_Tunnel_State, status: int)
+internal	h2_tunnel_head_received	proc	proc(state: ^H2_Tunnel_State, status: HTTP_Status)
 internal	h2_tunnel_open	proc	proc(c: ^H2_Client, x: ^H2_Exchange, authority, path, protocol: string, headers: []http.Header, out: ^H2_Tunnel) -> Error
 internal	h2_tunnel_owner_or_idle	proc	proc(t: ^H2_Tunnel, name: string) -> bool
 internal	h2_tunnel_peer_code	proc	proc(t: ^H2_Tunnel) -> u32
@@ -4273,7 +4274,7 @@ internal	h3_exchange_idle_arm	proc	proc(x: ^H3_Exchange)
 internal	h3_exchange_lane_lost	proc	proc(x: ^H3_Exchange, c: ^http3.Client) -> bool
 internal	h3_exchange_moved	proc	proc(rec: ^H3_Record) -> bool
 internal	h3_exchange_not_processed	proc	proc(x: ^H3_Exchange) -> bool
-internal	h3_exchange_on_head	proc	proc(x: ^H3_Exchange, c: ^http3.Client, status: int)
+internal	h3_exchange_on_head	proc	proc(x: ^H3_Exchange, c: ^http3.Client, status: HTTP_Status)
 internal	h3_exchange_on_trailers	proc	proc(x: ^H3_Exchange, c: ^http3.Client)
 internal	h3_exchange_peer_code	proc	proc(x: ^H3_Exchange) -> u64
 internal	h3_exchange_read	proc	proc(x: ^H3_Exchange, buffer: []u8) -> (int, Error)
@@ -4323,7 +4324,7 @@ internal	h3_record_arena_free	proc	proc(rec: ^H3_Record)
 internal	h3_record_body_free	proc	proc(rec: ^H3_Record)
 internal	h3_record_closed	proc	proc(rec: ^H3_Record, reset: bool)
 internal	h3_record_closed_error	proc	proc(rec: ^H3_Record) -> Error
-internal	h3_record_fields	proc	proc(rec: ^H3_Record, headers: []http.Header, content_length: i64, status: int, method: string, with_length: bool) -> Error
+internal	h3_record_fields	proc	proc(rec: ^H3_Record, headers: []http.Header, content_length: i64, status: HTTP_Status, method: string, with_length: bool) -> Error
 internal	h3_record_free	proc	proc(l: ^H3_Server, rec: ^H3_Record)
 internal	h3_record_get	proc	proc(l: ^H3_Server, id: H3_Stream_Id) -> (^H3_Record, Error)
 internal	h3_record_mark	proc	proc(rec: ^H3_Record)
@@ -4345,9 +4346,9 @@ internal	h3_request_read	proc	proc(l: ^H3_Server, id: H3_Stream_Id, buffer: []u8
 internal	h3_request_streams	proc	proc(config: H3_Server_Config) -> int
 internal	h3_request_trailers	proc	proc(l: ^H3_Server, id: H3_Stream_Id) -> []http.Header
 internal	h3_respond	proc	proc(l: ^H3_Server, id: H3_Stream_Id, x: ^Exchange_Body) -> Error
-internal	h3_respond_bytes	proc	proc(l: ^H3_Server, id: H3_Stream_Id, status: int, body: []u8, headers: []http.Header) -> Error
+internal	h3_respond_bytes	proc	proc(l: ^H3_Server, id: H3_Stream_Id, status: HTTP_Status, body: []u8, headers: []http.Header) -> Error
 internal	h3_response_block_bound	proc	proc(fields: []http3.Field) -> int
-internal	h3_response_fields	proc	proc(fields: []http3.Field, names: []u8, headers: []http.Header, content_length: i64, status: int, method: string, with_length: bool) -> (int, bool)
+internal	h3_response_fields	proc	proc(fields: []http3.Field, names: []u8, headers: []http.Header, content_length: i64, status: HTTP_Status, method: string, with_length: bool) -> (int, bool)
 internal	h3_response_min_rate	proc	proc(l: ^H3_Server, id: H3_Stream_Id, rate: int) -> Error
 internal	h3_run_changed	proc	proc(l: ^H3_Server) -> bool
 internal	h3_server_begin	proc	proc(l: ^H3_Server, task: ^Task, config: H3_Server_Config, handler: H3_Handler, user: rawptr) -> Error
@@ -4388,7 +4389,7 @@ internal	h3_target_free	proc	proc(target: ^H3_Target, allocator: mem.Allocator)
 internal	h3_target_init	proc	proc(target: ^H3_Target, p: ^H3_Pool, r: ^Runtime, dial: Dial_Config) -> (Error, TLS_Error)
 internal	h3_target_request	proc	proc(target: ^H3_Target, request: ^http3.Client_Request)
 internal	h3_thread_buffers_release	proc	proc()
-internal	h3_tunnel_accept	proc	proc(l: ^H3_Server, id: H3_Stream_Id, status: int, headers: []http.Header, out: ^H3_Server_Tunnel) -> Error
+internal	h3_tunnel_accept	proc	proc(l: ^H3_Server, id: H3_Stream_Id, status: HTTP_Status, headers: []http.Header, out: ^H3_Server_Tunnel) -> Error
 internal	h3_tunnel_attach	group	proc
 internal	h3_tunnel_attach	procedure	h3_server_tunnel_attach
 internal	h3_tunnel_attach	procedure	h3_client_tunnel_attach
@@ -4418,7 +4419,7 @@ internal	h3_tunnel_reset	group	proc
 internal	h3_tunnel_reset	procedure	h3_server_tunnel_reset
 internal	h3_tunnel_reset	procedure	h3_client_tunnel_reset
 internal	h3_tunnel_reset_as	proc	proc(t: ^H3_Client_Tunnel, code: u64, name: string)
-internal	h3_tunnel_response	proc	proc(t: ^H3_Client_Tunnel) -> (status: int, headers: []http.Header)
+internal	h3_tunnel_response	proc	proc(t: ^H3_Client_Tunnel) -> (status: HTTP_Status, headers: []http.Header)
 internal	h3_tunnel_resume	proc	proc(t: ^H3_Client_Tunnel) -> Resume_Result
 internal	h3_tunnel_wake_at	group	proc
 internal	h3_tunnel_wake_at	procedure	h3_server_tunnel_wake_at
@@ -4528,6 +4529,7 @@ internal	register	alias	rt.register
 internal	register	target	proc(r: ^Runtime, task: ^Task) -> Error
 internal	register_group	alias	rt.register_group
 internal	register_group	target	proc(r: ^Runtime, tasks: []^Task) -> Error
+internal	request_method_text	proc	proc(r: ^Server_Request) -> string
 internal	request_received	proc	proc(r: ^Server_Request, body: []u8) -> HTTP_Received_Request
 internal	request_storage_allocator	proc	proc(r: ^Server_Request) -> mem.Allocator
 internal	reserve	alias	rt.reserve
@@ -4566,7 +4568,7 @@ internal	server_accept_slot_wake	proc	proc(user: rawptr) -> bool
 internal	server_accounted_bytes	proc	proc(s: ^Server) -> i64
 internal	server_admit	proc	proc(s: ^Server, socket: net.TCP_Socket) -> (held: bool)
 internal	server_alpn	proc	proc(protocols: bit_set[Protocol]) -> (alpn: [2]string, count: int)
-internal	server_answer_fill	proc	proc(r: ^Server_Request, x: ^Exchange_Body, status: int, body: []u8, headers: []HTTP_Header) -> Error
+internal	server_answer_fill	proc	proc(r: ^Server_Request, x: ^Exchange_Body, status: HTTP_Status, body: []u8, headers: []HTTP_Header) -> Error
 internal	server_answer_release	proc	proc(rec: ^Server_Request)
 internal	server_block_round	proc	proc(size: int) -> int
 internal	server_call	proc	proc(s: ^Server, rec: ^Server_Request) -> Resume_Result

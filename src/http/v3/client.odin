@@ -1,5 +1,6 @@
 package http3
 
+import "shared:async/http"
 import "core:crypto"
 import async "shared:async/runtime"
 import "core:crypto/ecdh"
@@ -66,7 +67,7 @@ Client_Result :: struct {
 	header_count, header_bytes:          int,
 	header_offsets:                      [CLIENT_HEAD_FIELDS]Header_Offset,
 	header_storage:                      [CLIENT_HEAD_BYTES]u8,
-	status:                              int,
+	status:                              http.HTTP_Status,
 	body:                                [CLIENT_BODY]u8,
 	body_len:                            int,
 	sent:                                bool,
@@ -279,7 +280,7 @@ Client :: struct {
 	want_id:                                                                      u64,
 	body:                                                                         [CLIENT_BODY]u8,
 	body_len:                                                                     int,
-	status:                                                                       int,
+	status:                                                                       http.HTTP_Status,
 	altsvc:                                                                       [160]u8,
 	altsvc_len:                                                                   int,
 	method_buf:                                                                   [16]u8,
@@ -857,7 +858,7 @@ pool_exchange_retry_allowed :: proc(
 		return false
 	}
 
-	if result.received_bytes > 0 || result.status != 0 || result.header_count > 0 {
+	if result.received_bytes > 0 || result.status != .None || result.header_count > 0 {
 		return false
 	}
 
@@ -1370,7 +1371,7 @@ client_request_open_tick :: proc(c: ^Client, request: Client_Request, deadline: 
 	c.informational = 0
 	c.body_len = 0
 	c.received_bytes = 0
-	c.status = 0
+	c.status = .None
 	c.altsvc_len = 0
 	c.early_sent = false
 
@@ -1421,7 +1422,7 @@ client_request_open_tick :: proc(c: ^Client, request: Client_Request, deadline: 
 	c.informational = 0
 	c.body_len = 0
 	c.received_bytes = 0
-	c.status = 0
+	c.status = .None
 	stream := client_stream(c, c.want_id)
 
 	if stream == nil {
@@ -3056,7 +3057,7 @@ client_check_peer_params :: proc(c: ^Client, src: []u8) -> bool {
 Client_Connect :: struct {
 	stream:          Connect_Stream,
 	owner:           ^Client,
-	status:          int,
+	status:          http.HTTP_Status,
 	ready:           bool,
 	error:           Client_Error,
 	headers:         [64]Field,
@@ -3481,7 +3482,7 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 			}
 
 			if status >= 200 {
-				t.status = status
+				t.status = http.HTTP_Status(status)
 				t.header_count = count
 				t.ready = true
 				t.stream.accepted = status < 300
@@ -3757,9 +3758,9 @@ client_connect_stream :: proc(t: ^Client_Connect) -> ^Connect_Stream {
 	return &t.stream
 }
 
-client_connect_headers :: proc(t: ^Client_Connect) -> (status: int, headers: []Field) {
+client_connect_headers :: proc(t: ^Client_Connect) -> (status: http.HTTP_Status, headers: []Field) {
 	if t == nil || !t.ready {
-		return 0, nil
+		return .None, nil
 	}
 
 	fields := t.headers[:t.header_count]

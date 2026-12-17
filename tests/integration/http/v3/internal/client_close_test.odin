@@ -343,7 +343,7 @@ h3_client_close_wire_preserves_FIN_completion_and_ignores_forgery :: proc(t: ^te
 		testing.expect_value(t, sync.atomic_load(&server.auth_sent), 1)
 
 		if mode == .Complete {
-			testing.expect_value(t, client.result.status, 200)
+			testing.expect_value(t, client.result.status, .OK)
 			testing.expect_value(t, string(client.result.body[:client.result.body_len]), "abc")
 			testing.expect_value(t, client.result.header_count, 2)
 		}
@@ -376,7 +376,7 @@ closing_worker :: proc(s: ^Closing_Server) {
 
 closing_ok :: proc(_: rawptr, _: ^Server_Request, response: ^Server_Response) -> Response_Status {
 	response^ = {
-		status = 200,
+		status = .OK,
 		body   = transmute([]u8)string("ok"),
 	}
 	return .Ready
@@ -436,7 +436,7 @@ h3_client_closed_lane_resends_its_close_until_drained :: proc(t: ^testing.T) {
 	defer pool_close(pool)
 
 	first := closing_request(server, pool, port, roots)
-	if !testing.expectf(t, first.error == .None && first.status == 200, "setup request: %v %d", first.error, first.status) {
+	if !testing.expectf(t, first.error == .None && first.status == .OK, "setup request: %v %d", first.error, first.status) {
 		return
 	}
 	c := pool.slots[0].client
@@ -483,7 +483,7 @@ h3_client_closed_lane_resends_its_close_until_drained :: proc(t: ^testing.T) {
 	testing.expect(t, client_closing(c), "the closing lane left its state early")
 
 	second := closing_request(server, pool, port, roots)
-	testing.expectf(t, second.error == .None && second.status == 200, "second request: %v %d", second.error, second.status)
+	testing.expectf(t, second.error == .None && second.status == .OK, "second request: %v %d", second.error, second.status)
 	testing.expect(t, pool.slots[0].client == c && pool.slots[1].client != nil && pool.slots[1].client != c)
 	testing.expect(t, c.have_socket || !client_closing(c), "the closing lane gave up its socket early")
 
@@ -521,7 +521,7 @@ h3_client_closing_lane_reads_large_datagrams_and_skips_oversized_ones :: proc(t:
 	defer pool_close(pool)
 
 	first := closing_request(server, pool, port, roots)
-	if !testing.expectf(t, first.error == .None && first.status == 200, "setup request: %v %d", first.error, first.status) {
+	if !testing.expectf(t, first.error == .None && first.status == .OK, "setup request: %v %d", first.error, first.status) {
 		return
 	}
 	c := pool.slots[0].client
@@ -613,7 +613,7 @@ h3_standalone_live_resends_its_close_until_drained :: proc(t: ^testing.T) {
 	sync.atomic_store(&run.stop, true)
 	thread.join(worker)
 	thread.destroy(worker)
-	if !testing.expectf(t, r.error == .None && r.status == 200, "setup request: %v %d", r.error, r.status) {
+	if !testing.expectf(t, r.error == .None && r.status == .OK, "setup request: %v %d", r.error, r.status) {
 		return
 	}
 	c := pool.slots[0].client

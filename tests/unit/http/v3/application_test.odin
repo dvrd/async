@@ -95,7 +95,7 @@ h3_response_writer_fills_the_stream_on_one_drive :: proc(t: ^testing.T) {
 	defer live_slot_free(s, slot)
 	slot.ready = true
 	slot.dispatched = true
-	slot.response.status = 200
+	slot.response.status = .OK
 	slot.response.body = body
 	live_write_response(s, slot)
 	testing.expect(t, !s.dead && !slot.released)
@@ -898,7 +898,7 @@ qpack_cancel_probe_handler :: proc(data: rawptr, r: ^Server_Request, response: ^
 	probe := cast(^Qpack_Cancel_Probe)data
 	probe.handled += 1
 	response^ = {
-		status = 200,
+		status = .OK,
 		body   = transmute([]u8)string("unrelated request survives"),
 	}
 
@@ -980,7 +980,7 @@ Probe_Calls :: struct {
 
 probe_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
 	(^Probe_Calls)(user).calls += 1
-	response.status = 200
+	response.status = .OK
 	return .Ready
 }
 
@@ -1692,7 +1692,7 @@ h3_phase_explicit_response_budget_is_finite_total_and_invalid_releases_once :: p
 		}
 
 		out^ = {
-			status = 200,
+			status = .OK,
 			response_timeout = budget,
 			stream = {data = data, drop = qpack_cancel_probe_drop},
 		}
@@ -1820,7 +1820,7 @@ handler_failure_case :: proc(t: ^testing.T, phases: bool) {
 		}
 
 		out^ = {
-			status = 200,
+			status = .OK,
 			body   = transmute([]u8)string("healthy"),
 		}
 
@@ -1910,14 +1910,14 @@ fault_one: [3][1]Field
 
 fault_handler :: proc(data: rawptr, r: ^Server_Request, out: ^Server_Response) -> Response_Status {
 	out^ = {
-		status = 200,
+		status = .OK,
 	}
 
 	switch r.id {
 	case 0:
-		out.status = 99
+		out.status = http.HTTP_Status(99)
 	case 4:
-		out.status = 600
+		out.status = http.HTTP_Status(600)
 	case 8:
 		out.headers = fault_many[:]
 	case 12:
@@ -2142,7 +2142,7 @@ h3_server_tunnel_stays_open_until_the_handler_is_done :: proc(t: ^testing.T) {
 	slot := tunnel_state_slot(s)
 	state: Tunnel_State_Half
 	slot.ready = true
-	slot.response.status = 200
+	slot.response.status = .OK
 	slot.response.duplex = {
 		data = &state,
 		resume = proc(data: rawptr, c: ^Connect_Stream) -> Duplex_Status {
@@ -3102,7 +3102,7 @@ wipe_block_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_R
 	@(static) headers := [1]Field{{"x-answer", "synthetic-answer", false}}
 	@(static) trailers: [1]Field
 	trailers[0] = {"x-digest", string(wipe_block_trailer[:]), false}
-	response.status = 200
+	response.status = .OK
 	response.headers = headers[:]
 	if probe.answer == .Body || probe.answer == .Trailers do response.body = wipe_block_body[:]
 	if probe.answer == .Trailers do response.trailers = trailers[:]
@@ -3398,7 +3398,7 @@ h3_response_head_body_and_end_leave_in_one_write :: proc(t: ^testing.T) {
 		slot := live_in_stream(s, 0)
 		slot.ready = true
 		slot.dispatched = true
-		slot.response.status = 200
+		slot.response.status = .OK
 		slot.response.body = body
 		assert(live_slot_response_wire(s, slot))
 		head := []u8{0x01, 0x02, 0x00, 0x00}
@@ -3474,7 +3474,7 @@ h3_handler_refreshes_the_clock_only_for_a_waiting_account :: proc(t: ^testing.T)
 }
 
 ready_probe_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
-	response.status = 200
+	response.status = .OK
 	return .Ready
 }
 

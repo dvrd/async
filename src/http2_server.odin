@@ -753,7 +753,7 @@ h2_server_send_head :: proc(
 h2_respond_bytes :: proc(
 	s: ^H2_Server,
 	id: H2_Stream_Id,
-	status: int,
+	status: HTTP_Status,
 	body: []u8,
 	headers: []http.Header,
 ) -> (
@@ -778,7 +778,7 @@ h2_respond_bytes :: proc(
 		return false, .Wrong_Phase
 	}
 
-	if status < 200 {
+	if int(status) < 200 {
 		return false, General_Error.Invalid_Config
 	}
 
@@ -788,7 +788,9 @@ h2_respond_bytes :: proc(
 		content_length = i64(len(body)),
 	}
 
-	if invalid := http.response_head_validate(head, upgrade = status == 426); invalid != nil {
+	upgrade := status == .Upgrade_Required
+
+	if invalid := http.response_head_validate(head, upgrade = upgrade); invalid != nil {
 		return false, server_exchange_error(http_cause(invalid))
 	}
 
@@ -946,7 +948,7 @@ h2_respond_trailers :: proc(s: ^H2_Server, id: H2_Stream_Id, trailers: []http.He
 h2_tunnel_accept :: proc(
 	s: ^H2_Server,
 	id: H2_Stream_Id,
-	status: int,
+	status: HTTP_Status,
 	headers: []http.Header,
 	out: ^H2_Tunnel,
 ) -> Error {
@@ -956,7 +958,7 @@ h2_tunnel_accept :: proc(
 		return error
 	}
 
-	if out == nil || status < 200 || status > 299 {
+	if out == nil || int(status) < 200 || int(status) > 299 {
 		return General_Error.Invalid_Config
 	}
 
@@ -3055,9 +3057,9 @@ h2_tunnel_readiness :: proc(state: ^H2_Tunnel_State) -> H2_Tunnel_Readiness {
 	}
 }
 
-h2_tunnel_head_received :: proc(state: ^H2_Tunnel_State, status: int) {
+h2_tunnel_head_received :: proc(state: ^H2_Tunnel_State, status: HTTP_Status) {
 	state.head_pending = false
-	if status < 200 || status > 299 {
+	if int(status) < 200 || int(status) > 299 {
 		state.closed, state.refused = true, true
 	}
 
@@ -3627,7 +3629,7 @@ h2_server_continue :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> Error {
 	}
 
 	defer h2_driver_response_fields_settle(d)
-	fields, ok := h2_driver_response_fields(d, 100, nil, -1, false)
+	fields, ok := h2_driver_response_fields(d, .Continue, nil, -1, false)
 
 	if !ok {
 		st.expects_continue = false
@@ -5483,7 +5485,7 @@ h2_server_output :: proc(
 		defer h2_driver_response_fields_settle(d)
 		fields, built := h2_driver_response_fields(
 			d,
-			status,
+			HTTP_Status(status),
 			nil,
 			0,
 			true,
@@ -5684,7 +5686,7 @@ h2_server_output :: proc(
 
 	if len(st.response_trailers) > 0 {
 		defer h2_driver_response_fields_settle(d)
-		fields, built := h2_driver_response_fields(d, 0, st.response_trailers, -1, false)
+		fields, built := h2_driver_response_fields(d, .None, st.response_trailers, -1, false)
 
 		if !built {
 			_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)
@@ -5735,7 +5737,7 @@ h2_server_output :: proc(
 h2_response_fields :: proc(
 	fields: []hpack.Field,
 	names: []u8,
-	status: int,
+	status: HTTP_Status,
 	headers: []http.Header,
 	content_length: i64,
 	with_length: bool,
@@ -5748,14 +5750,14 @@ h2_response_fields :: proc(
 	dated := false
 	count, used := 0, 0
 
-	if status != 0 {
-		if status < 100 || status > 999 || len(names) < 3 {
+	if status != .None {
+		if int(status) < 100 || int(status) > 999 || len(names) < 3 {
 			return nil, false
 		}
 
-		names[0] = u8('0' + status / 100)
-		names[1] = u8('0' + status / 10 % 10)
-		names[2] = u8('0' + status % 10)
+		names[0] = u8('0' + int(status) / 100)
+		names[1] = u8('0' + int(status) / 10 % 10)
+		names[2] = u8('0' + int(status) % 10)
 		used = 3
 		fields[0] = { ":status", string(names[:3]), false }
 		count = 1
@@ -5787,9 +5789,9 @@ h2_response_fields :: proc(
 
 	if with_length &&
 	   content_length >= 0 &&
-	   status >= 200 &&
-	   status != 204 &&
-	   status != 304 &&
+	   int(status) >= 200 &&
+	   status != .No_Content &&
+	   status != .Not_Modified &&
 	   (http.response_body_allowed(status, method) || method == "HEAD") {
 		if count >= len(fields) || len(names) - used < 20 {
 			return nil, false
@@ -5801,7 +5803,7 @@ h2_response_fields :: proc(
 		count += 1
 	}
 
-	if date != "" && status >= 200 && !dated {
+	if date != "" && int(status) >= 200 && !dated {
 		assert(len(date) == http.DATE_LENGTH)
 		if count >= len(fields) || len(names) - used < http.DATE_LENGTH {
 			return nil, false
@@ -5818,7 +5820,7 @@ h2_response_fields :: proc(
 
 h2_driver_response_fields :: proc(
 	d: ^H2_Driver,
-	status: int,
+	status: HTTP_Status,
 	headers: []http.Header,
 	content_length: i64,
 	with_length: bool,
@@ -5828,7 +5830,7 @@ h2_driver_response_fields :: proc(
 	[]hpack.Field,
 	bool,
 ) {
-	if status != 0 && (status < 100 || status > 999) {
+	if status != .None && (int(status) < 100 || int(status) > 999) {
 		return nil, false
 	}
 

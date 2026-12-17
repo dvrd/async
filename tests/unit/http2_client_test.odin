@@ -254,10 +254,10 @@ h2_client_close_all_marks_streams_past_the_goaway_not_processed :: proc(t: ^test
 h2_client_head_takes_a_head_response_past_the_body_limit :: proc(t: ^testing.T) {
 	Case :: struct {
 		method: string,
-		status: u16,
+		status: http.HTTP_Status,
 		taken:  bool,
 	}
-	cases := []Case{{"HEAD", 200, true}, {"GET", 304, true}, {"GET", 200, false}}
+	cases := []Case{{"HEAD", .OK, true}, {"GET", .Not_Modified, true}, {"GET", .OK, false}}
 	for row in cases {
 		c: H2_Client
 		c._self = &c
@@ -278,7 +278,7 @@ h2_client_head_takes_a_head_response_past_the_body_limit :: proc(t: ^testing.T) 
 		if row.taken {
 			testing.expectf(t, x._error == nil, "%s %d: %v", row.method, row.status, x._error)
 			testing.expectf(t, x._head && x._input.end, "%s %d: the head was not taken", row.method, row.status)
-			testing.expect_value(t, x._response.status, int(row.status))
+			testing.expect_value(t, x._response.status, HTTP_Status(int(row.status)))
 			testing.expect_value(t, x._response.content_length, i64(4) << 30)
 		} else {
 			testing.expect_value(t, x._error, .Capacity)
@@ -294,7 +294,7 @@ h2_client_failure_after_a_head_is_not_unprocessed :: proc(t: ^testing.T) {
 		Not_Processed,
 		Closed,
 	}
-	for status in ([]u16{0, 103, 200}) {
+	for status in ([]http.HTTP_Status{.None, .Early_Hints, .OK}) {
 		for event in Event {
 			c := new(H2_Client)
 			defer free(c)
@@ -309,7 +309,7 @@ h2_client_failure_after_a_head_is_not_unprocessed :: proc(t: ^testing.T) {
 			x._allocator = context.allocator
 			exchanges := []^H2_Exchange{x}
 			c._exchanges = exchanges
-			if status != 0 {
+			if status != .None {
 				h2_client_head(c, x, http2.Headers_Event{stream = x._handle, kind = .Response, summary = {status = status}})
 				testing.expect(t, x._started, "a head did not start the response")
 			}
@@ -329,7 +329,7 @@ h2_client_failure_after_a_head_is_not_unprocessed :: proc(t: ^testing.T) {
 			testing.expectf(t, x._error != nil, "status %d, %v: the exchange did not fail", status, event)
 			testing.expectf(
 				t,
-				h2_exchange_not_processed(x) == (status == 0),
+				h2_exchange_not_processed(x) == (status == .None),
 				"status %d, %v: not processed was %v",
 				status,
 				event,
@@ -390,7 +390,7 @@ h2_client_keeps_a_complete_response_reset_with_a_code :: proc(t: ^testing.T) {
 		x._self, x._client, x._handle = x, c, {stream_id = 1}
 		x._method = "POST"
 		x._head, x._input.end = true, ended
-		x._response.status = 413
+		x._response.status = .Content_Too_Large
 		exchanges := []^H2_Exchange{x}
 		c._exchanges = exchanges
 		view: http2.Event_Payload = http2.Reset_Event{stream = x._handle, wire_stream_id = 1, code = .Cancel, remote = true}

@@ -140,7 +140,7 @@ handshake_loss_exchange :: proc(t: ^testing.T, retry: bool, kind: quic.Packet_Ki
 h3_handshake_recovers_a_lost_server_initial :: proc(t: ^testing.T) {
 	r, relay := handshake_loss_exchange(t, false, .Initial)
 	testing.expect_value(t, r.error, Client_Error.None)
-	testing.expect_value(t, r.status, 200)
+	testing.expect_value(t, r.status, .OK)
 	testing.expect_value(t, relay.dropped, 1)
 	testing.expect_value(t, relay.client_initial_after_handshake, 0)
 }
@@ -149,7 +149,7 @@ h3_handshake_recovers_a_lost_server_initial :: proc(t: ^testing.T) {
 h3_handshake_recovers_a_lost_server_initial_after_retry :: proc(t: ^testing.T) {
 	r, relay := handshake_loss_exchange(t, true, .Initial)
 	testing.expect_value(t, r.error, Client_Error.None)
-	testing.expect_value(t, r.status, 200)
+	testing.expect_value(t, r.status, .OK)
 	testing.expect_value(t, relay.dropped, 1)
 	testing.expect_value(t, relay.client_initial_after_handshake, 0)
 }
@@ -158,7 +158,7 @@ h3_handshake_recovers_a_lost_server_initial_after_retry :: proc(t: ^testing.T) {
 h3_handshake_recovers_a_lost_server_handshake_after_retry :: proc(t: ^testing.T) {
 	r, relay := handshake_loss_exchange(t, true, .Handshake)
 	testing.expect_value(t, r.error, Client_Error.None)
-	testing.expect_value(t, r.status, 200)
+	testing.expect_value(t, r.status, .OK)
 	testing.expect_value(t, relay.dropped, 1)
 	testing.expect_value(t, relay.client_initial_after_handshake, 0)
 }
@@ -167,7 +167,7 @@ h3_handshake_recovers_a_lost_server_handshake_after_retry :: proc(t: ^testing.T)
 h3_handshake_recovers_a_lost_server_handshake :: proc(t: ^testing.T) {
 	r, relay := handshake_loss_exchange(t, false, .Handshake)
 	testing.expect_value(t, r.error, Client_Error.None)
-	testing.expect_value(t, r.status, 200)
+	testing.expect_value(t, r.status, .OK)
 	testing.expect_value(t, relay.dropped, 1)
 	testing.expect_value(t, relay.client_initial_after_handshake, 0)
 }

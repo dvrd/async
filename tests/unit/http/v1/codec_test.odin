@@ -240,7 +240,7 @@ head_and_status_rules_override_content_length_framing :: proc(t: ^testing.T) {
 response_reason_phrase_and_field_count :: proc(t: ^testing.T) {
 	head, _, e := response_header_decode(transmute([]u8)string("HTTP/1.1 200 \tA \x80\xff\r\n\r\n"))
 	testing.expect_value(t, e, nil)
-	testing.expect_value(t, head.status, 200)
+	testing.expect_value(t, head.status, .OK)
 
 	for count in ([]int{http.MAX_HEADERS, http.MAX_HEADERS + 1}) {
 		builder := strings.builder_make(context.temp_allocator)
@@ -545,7 +545,7 @@ later_minor_version_is_served_as_1_1 :: proc(t: ^testing.T) {
 
 	wire := "HTTP/1.2 200 OK\r\nContent-Length: 2\r\n\r\nok"
 	response, consumed, error := response_header_decode(transmute([]u8)wire)
-	testing.expect(t, error == nil && consumed == len(wire) - 2 && response.status == 200)
+	testing.expect(t, error == nil && consumed == len(wire) - 2 && response.status == .OK)
 	testing.expect_value(t, response.version, "HTTP/1.1")
 	reusable, reuse_error := response_reuse_allowed(&response, "GET")
 	testing.expect(t, reusable && reuse_error == nil)
@@ -633,12 +633,12 @@ h1_gate_response_frames :: proc(t: ^testing.T) {
 
 	for line in ([]string{"HTTP/1.1 200\r\n\r\n", "HTTP/1.1 200 \r\n\r\n"}) {
 		bare, bare_consumed, bare_err := response_header_decode(transmute([]u8)line)
-		testing.expectf(t, bare_err == nil && bare_consumed == len(line) && bare.status == 200, "%q: %v", line, bare_err)
+		testing.expectf(t, bare_err == nil && bare_consumed == len(line) && bare.status == .OK, "%q: %v", line, bare_err)
 	}
 	for line in ([]string{"HTTP/1.1 600 Odd\r\nContent-Length: 2\r\n\r\n", "HTTP/1.1 999\r\nContent-Length: 2\r\n\r\n"}) {
 		high, high_consumed, high_err := response_header_decode(transmute([]u8)line)
 		testing.expectf(t, high_err == nil && high_consumed == len(line), "%q: %v", line, high_err)
-		testing.expect(t, (high.status == 600 || high.status == 999) && high.framing == .Length && high.content_length == 2)
+		testing.expect(t, (high.status == http.HTTP_Status(600) || high.status == http.HTTP_Status(999)) && high.framing == .Length && high.content_length == 2)
 	}
 	_, _, spaced_err := response_header_decode(transmute([]u8)string("HTTP/1.1  200 OK\r\n\r\n"))
 	testing.expect(t, spaced_err == .Invalid_Status, "two SP after the version")
@@ -650,15 +650,15 @@ h1_gate_response_frames :: proc(t: ^testing.T) {
 	ok := transmute([]u8)string("HTTP/1.1 204 No Content\r\n\r\n")
 	head: Response_Head
 	head, consumed, err = response_header_decode(ok)
-	testing.expect(t, err == nil && consumed == len(ok) && head.status == 204 && head.framing == .None)
+	testing.expect(t, err == nil && consumed == len(ok) && head.status == .No_Content && head.framing == .None)
 
 	encoded: [128]u8
 	for &b in encoded {
 		b = 0xa5
 	}
-	n, encode_err := response_head_encode(encoded[:8], {status = 204, content_length = -1})
+	n, encode_err := response_head_encode(encoded[:8], {status = .No_Content, content_length = -1})
 	testing.expect(t, encode_err == .Destination_Undersized && n == 0, "short response encode wrote bytes")
-	n, encode_err = response_head_encode(encoded[:], {status = 204, content_length = -1})
+	n, encode_err = response_head_encode(encoded[:], {status = .No_Content, content_length = -1})
 	testing.expect(t, encode_err == nil && n > 0 && n <= len(encoded))
 
 	huge_value: [http.MAX_HEADER_SIZE]u8
@@ -666,7 +666,7 @@ h1_gate_response_frames :: proc(t: ^testing.T) {
 		c = 'v'
 	}
 	huge := http.Response_Head {
-		status         = 200,
+		status         = .OK,
 		content_length = 0,
 		headers        = []http.Header{{name = "X-Pad", value = string(huge_value[:])}},
 	}
@@ -1307,7 +1307,7 @@ h1_release_header_closed :: proc(src: []u8) -> bool {
 		return consumed == 0
 	}
 
-	return consumed > 0 && consumed <= len(src) && head.status >= 100 && head.status <= 599
+	return consumed > 0 && consumed <= len(src) && int(head.status) >= 100 && int(head.status) <= 599
 }
 
 h1_release_tally :: proc(rows: []Gate_Outcome) -> (pass, skipped, unsupported: int) {
@@ -1716,7 +1716,7 @@ request_profile_accept_encoding_set :: proc(t: ^testing.T) {
 response_head_encode_trims_field_values :: proc(t: ^testing.T) {
 	buffer: [256]u8
 	head := http.Response_Head {
-		status         = 200,
+		status         = .OK,
 		content_length = 0,
 		headers        = []http.Header{{"X-Trace", " \tabc \t"}, {"X-Blank", "  "}},
 	}
@@ -1741,7 +1741,7 @@ response_head_encode_stays_within_the_decoders_field_limit :: proc(t: ^testing.T
 
 	for count in ([]int{http.MAX_HEADERS - RESPONSE_GENERATED_FIELDS, http.MAX_HEADERS - RESPONSE_GENERATED_FIELDS + 1}) {
 		accepted := count == http.MAX_HEADERS - RESPONSE_GENERATED_FIELDS
-		head := http.Response_Head{status = 200, headers = fields[:count], content_length = 5}
+		head := http.Response_Head{status = .OK, headers = fields[:count], content_length = 5}
 		n, error := response_head_encode(buffer[:], head)
 		testing.expect_value(t, error, http.HTTP_Error.None if accepted else http.HTTP_Error.Header_Limit)
 

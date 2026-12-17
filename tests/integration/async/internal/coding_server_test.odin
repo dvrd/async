@@ -101,7 +101,7 @@ coding_fetch_handler :: proc(r: ^Server_Request, w: ^Server_Response, user: rawp
 	_ = stream_close(&f.stream, {})
 	stream_destroy(&f.stream)
 	h1_exchange_destroy(&f.x)
-	_ = response_text(w, 200, "fetched")
+	_ = response_text(w, .OK, "fetched")
 
 	return .Done
 }

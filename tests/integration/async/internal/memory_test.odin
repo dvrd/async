@@ -60,7 +60,7 @@ pool_server_resume :: proc(data: rawptr) -> Resume_Result {
 					if error != nil do break
 				}
 			}
-			_ = response_bytes(response, 200, run.body)
+			_ = response_bytes(response, .OK, run.body)
 			return .Done
 		}
 		run.begin = server_begin(&run.s, &run.task, run.config, handler, run)
@@ -550,7 +550,7 @@ pool_server_ws :: proc(run: ^Pool_Server, request: ^Server_Request, response: ^S
 		run.ws_open = true
 		return .Waiting
 	}
-	_ = response_text(response, 503 if run.ws_error == .Capacity else 400, "")
+	_ = response_text(response, .Service_Unavailable if run.ws_error == .Capacity else .Bad_Request, "")
 	return .Done
 }
 

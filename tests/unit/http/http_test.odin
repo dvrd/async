@@ -335,9 +335,9 @@ received_request_carries_method_target_fields_and_body :: proc(t: ^testing.T) {
 
 @(test)
 response_body_allowed_keys_on_exact_head :: proc(t: ^testing.T) {
-	testing.expect(t, !response_body_allowed(200, "HEAD"))
+	testing.expect(t, !response_body_allowed(.OK, "HEAD"))
 	for method in ([]string{"head", "Head", "GET", "get", "PURGE", ""}) {
-		testing.expectf(t, response_body_allowed(200, method), "%q", method)
+		testing.expectf(t, response_body_allowed(.OK, method), "%q", method)
 	}
 }
 
@@ -411,11 +411,11 @@ date_cached_formats_once_per_second :: proc(t: ^testing.T) {
 @(test)
 response_head_validate_refuses_content_where_none_may_go :: proc(t: ^testing.T) {
 	for status in ([]int{100, 103, 204, 205}) {
-		testing.expectf(t, response_head_validate({status = status, content_length = 5}) == .Invalid_Content_Length, "%d with content", status)
-		testing.expectf(t, response_head_validate({status = status, content_length = 0}) == nil, "%d without content", status)
+		testing.expectf(t, response_head_validate({status = HTTP_Status(status), content_length = 5}) == .Invalid_Content_Length, "%d with content", status)
+		testing.expectf(t, response_head_validate({status = HTTP_Status(status), content_length = 0}) == nil, "%d without content", status)
 	}
-	testing.expect_value(t, response_head_validate({status = 206, content_length = 5}), nil)
-	testing.expect_value(t, response_head_validate({status = 428, content_length = 5}), nil)
+	testing.expect_value(t, response_head_validate({status = .Partial_Content, content_length = 5}), nil)
+	testing.expect_value(t, response_head_validate({status = HTTP_Status(428), content_length = 5}), nil)
 }
 
 @(test)
@@ -448,7 +448,7 @@ response_head_validate_refuses_invalid_and_reserved_fields :: proc(t: ^testing.T
 			{"x", "a\x01b"},
 		}) {
 		list := []Header{header}
-		error := response_head_validate({status = 200, headers = list, content_length = 0})
+		error := response_head_validate({status = .OK, headers = list, content_length = 0})
 		testing.expectf(t, error == HTTP_Error.Invalid_Header, "%q: %q: %v", header.name, header.value, error)
 	}
 
@@ -465,27 +465,27 @@ response_head_validate_refuses_invalid_and_reserved_fields :: proc(t: ^testing.T
 			"te",
 		}) {
 		list := []Header{{name, "x"}}
-		error := response_head_validate({status = 200, headers = list, content_length = 0})
+		error := response_head_validate({status = .OK, headers = list, content_length = 0})
 		testing.expectf(t, error == HTTP_Error.Reserved_Header, "%q: %v", name, error)
 	}
 
 	upgrade := []Header{{"Upgrade", "websocket"}}
-	testing.expect_value(t, response_head_validate({status = 426, headers = upgrade, content_length = 0}, upgrade = true), nil)
+	testing.expect_value(t, response_head_validate({status = .Upgrade_Required, headers = upgrade, content_length = 0}, upgrade = true), nil)
 	empty := []Header{{"Upgrade", " "}}
 	testing.expect_value(
 		t,
-		response_head_validate({status = 426, headers = empty, content_length = 0}, upgrade = true),
+		response_head_validate({status = .Upgrade_Required, headers = empty, content_length = 0}, upgrade = true),
 		HTTP_Error.Reserved_Header,
 	)
 	connection := []Header{{"Connection", "upgrade"}}
 	testing.expect_value(
 		t,
-		response_head_validate({status = 426, headers = connection, content_length = 0}, upgrade = true),
+		response_head_validate({status = .Upgrade_Required, headers = connection, content_length = 0}, upgrade = true),
 		HTTP_Error.Reserved_Header,
 	)
 
 	valid := []Header{{"x-trace", "caf\xc3\xa9"}, {"set-cookie", "a=1"}, {"set-cookie", "b=2"}, {"x", ""}}
-	testing.expect_value(t, response_head_validate({status = 200, headers = valid, content_length = 0}), nil)
+	testing.expect_value(t, response_head_validate({status = .OK, headers = valid, content_length = 0}), nil)
 }
 
 @(test)

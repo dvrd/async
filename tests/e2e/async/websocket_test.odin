@@ -396,11 +396,11 @@ wse_handler :: proc(conn: ^async.H1_Server, request: ^async.H1_Request, user: ra
 	}
 	refusal, error := async.ws_accept_h1(conn, request, WSE_POLICY, &c.session, config)
 	c.refusal = refusal
-	if error == nil && refusal.status == 0 {
+	if error == nil && refusal.status == .None {
 		c.accepted = true
 		return .Done
 	}
-	status := refusal.status if refusal.status != 0 else 500
+	status := refusal.status if refusal.status != .None else .Internal_Server_Error
 	assert(async.exchange_init(&c.x, .GET) == nil)
 	head := http.Response_Head {
 		status         = status,
@@ -477,7 +477,7 @@ wse_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 				error = wait
 			}
 			c.failure = async.ws_dial_failure(&c.dial)
-			c.status = async.ws_dial_status(&c.dial)
+			c.status = int(async.ws_dial_status(&c.dial))
 			async.ws_dial_destroy(&c.dial)
 			if error != nil {
 				c.error = error
@@ -720,7 +720,7 @@ ws_h1_prefetched_first_frame_and_refusal :: proc(t: ^testing.T) {
 	if site.accepted == 3 {
 		first := site.conns[0]
 		testing.expect(t, len(first.seen.texts) == 1 && first.seen.texts[0] == "early bird", "the server read the prefetched frame")
-		testing.expect_value(t, site.conns[2].refusal.status, 426)
+		testing.expect_value(t, site.conns[2].refusal.status, .Upgrade_Required)
 		testing.expect_value(t, site.conns[2].refusal.upgrade, websocket.Upgrade_Error.Unsupported_Version)
 	}
 	wse_site_free(site)
@@ -756,7 +756,7 @@ ws_h1_upgrade_refused_for_a_body_or_a_foreign_origin :: proc(t: ^testing.T) {
 	wse_site_stop(t, site)
 	testing.expect_value(t, site.accepted, len(bodies) + 2)
 	for i in 0 ..< min(site.accepted, len(bodies)) {
-		testing.expect_value(t, site.conns[i].refusal.status, 400)
+		testing.expect_value(t, site.conns[i].refusal.status, .Bad_Request)
 		testing.expect_value(t, site.conns[i].refusal.upgrade, websocket.Upgrade_Error.Unexpected_Field)
 	}
 	if site.accepted == len(bodies) + 2 {
@@ -935,13 +935,13 @@ wse_h2_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, use
 	if error == .Pending {
 		return .Waiting
 	}
-	if error == nil && refusal.status == 0 {
+	if error == nil && refusal.status == .None {
 		q.accepted = true
 		s.accepts += 1
 		return .Waiting
 	}
 	q.refused = true
-	status := refusal.status if refusal.status != 0 else 500
+	status := refusal.status if refusal.status != .None else .Internal_Server_Error
 	assert(async.exchange_init(&q.x, .GET) == nil)
 	assert(async.exchange_respond(&q.x, {status = status, headers = refusal.headers[:refusal.header_count], content_length = 0}) == nil)
 	assert(async.exchange_finish(&q.x) == nil)
@@ -1395,13 +1395,13 @@ wse_h3_handler :: proc(l: ^async.H3_Server, request: ^async.H3_Request, user: ra
 	config := s.config
 	config.events = wse_echo_events(&s.seen)
 	refusal, error := async.ws_accept_h3(l, request, WSE_POLICY, &q.session, config)
-	if error == nil && refusal.status == 0 {
+	if error == nil && refusal.status == .None {
 		q.accepted = true
 		sync.atomic_add(&s.accepts, 1)
 		return .Waiting
 	}
 	q.refused = true
-	status := refusal.status if refusal.status != 0 else 500
+	status := refusal.status if refusal.status != .None else .Internal_Server_Error
 	assert(async.exchange_init(&q.x, .GET) == nil)
 	assert(async.exchange_respond(&q.x, {status = status, headers = refusal.headers[:refusal.header_count], content_length = 0}) == nil)
 	assert(async.exchange_finish(&q.x) == nil)

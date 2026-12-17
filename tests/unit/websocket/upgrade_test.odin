@@ -264,14 +264,14 @@ upgrade_request_validate_answers_426_for_version_12 :: proc(t: ^testing.T) {
 	headers[6].value = "12"
 	_, error := upgrade_request_validate("GET", "HTTP/1.1", headers[:], offered[:])
 	testing.expect_value(t, error, Upgrade_Error.Unsupported_Version)
-	testing.expect_value(t, upgrade_error_status(error), 426)
+	testing.expect_value(t, upgrade_error_status(error), .Upgrade_Required)
 	out: [4]http.Header
 	count := upgrade_refusal_headers(error, out[:])
 	testing.expect_value(t, count, 2)
 	testing.expect_value(t, out[0], http.Header{"Upgrade", "websocket"})
 	testing.expect_value(t, out[1], http.Header{"Sec-WebSocket-Version", "13, 8, 7"})
 
-	testing.expect_value(t, upgrade_error_status(.Missing_Key), 400)
+	testing.expect_value(t, upgrade_error_status(.Missing_Key), .Bad_Request)
 	testing.expect_value(t, upgrade_refusal_headers(.Missing_Key, out[:]), 0)
 	testing.expect_value(t, upgrade_refusal_headers(.Unsupported_Version, out[:1]), 1)
 }
@@ -350,7 +350,7 @@ extended_connect_validate_checks_the_pseudo_headers :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, Upgrade_Error.None)
 	_, error = extended_connect_validate("CONNECT", "webtransport", "example.com", "/chat", headers[:], offered[:])
 	testing.expect_value(t, error, Upgrade_Error.Invalid_Protocol)
-	testing.expect_value(t, upgrade_error_status(error), 501)
+	testing.expect_value(t, upgrade_error_status(error), .Not_Implemented)
 	testing.expect_value(t, upgrade_refusal_headers(error, out_none[:]), 0)
 	_, error = extended_connect_validate("CONNECT", "", "example.com", "/chat", headers[:], offered[:])
 	testing.expect_value(t, error, Upgrade_Error.Invalid_Protocol)
@@ -394,7 +394,7 @@ upgrade_protocols_validate_bounds_the_offer :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, Upgrade_Error.Too_Many_Subprotocols)
 	_, _, error = upgrade_response_validate(transmute([]u8)string("HTTP/1.1 101 Switching Protocols\r\n\r\n"), key, names[:])
 	testing.expect_value(t, error, Upgrade_Error.Too_Many_Subprotocols)
-	_, error = upgrade_response_headers_validate(101, nil, key, names[:], false)
+	_, error = upgrade_response_headers_validate(.Switching_Protocols, nil, key, names[:], false)
 	testing.expect_value(t, error, Upgrade_Error.Too_Many_Subprotocols)
 }
 
@@ -447,17 +447,17 @@ upgrade_header_builders_round_trip :: proc(t: ^testing.T) {
 	answer: [4]http.Header
 	answer[0] = {"Connection", "Upgrade"}
 	copy(answer[1:], response[:n])
-	selected, checked := upgrade_response_headers_validate(101, answer[:1 + n], key, {"chat", "superchat"}, false)
+	selected, checked := upgrade_response_headers_validate(.Switching_Protocols, answer[:1 + n], key, {"chat", "superchat"}, false)
 	testing.expect_value(t, checked, Upgrade_Error.None)
 	testing.expect_value(t, selected.subprotocol, "chat")
 
-	_, checked = upgrade_response_headers_validate(200, answer[:1 + n], key, {"chat"}, false)
+	_, checked = upgrade_response_headers_validate(.OK, answer[:1 + n], key, {"chat"}, false)
 	testing.expect_value(t, checked, Upgrade_Error.Invalid_Status)
-	_, checked = upgrade_response_headers_validate(101, answer[:1 + n], key, {"superchat"}, false)
+	_, checked = upgrade_response_headers_validate(.Switching_Protocols, answer[:1 + n], key, {"superchat"}, false)
 	testing.expect_value(t, checked, Upgrade_Error.Unoffered_Subprotocol)
 	wrong := answer
 	wrong[2].value = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
-	_, checked = upgrade_response_headers_validate(101, wrong[:1 + n], {}, {"chat"}, false)
+	_, checked = upgrade_response_headers_validate(.Switching_Protocols, wrong[:1 + n], {}, {"chat"}, false)
 	testing.expect_value(t, checked, Upgrade_Error.Invalid_Accept)
 
 	count, error = upgrade_request_headers(key, "", {"chat"}, true, storage[:], fields[:])
@@ -467,13 +467,13 @@ upgrade_header_builders_round_trip :: proc(t: ^testing.T) {
 	testing.expect_value(t, validated, Upgrade_Error.None)
 	n = upgrade_response_headers("", "chat", response[:])
 	testing.expect_value(t, n, 1)
-	selected, checked = upgrade_response_headers_validate(200, response[:n], key, {"chat"}, true)
+	selected, checked = upgrade_response_headers_validate(.OK, response[:n], key, {"chat"}, true)
 	testing.expect_value(t, checked, Upgrade_Error.None)
 	testing.expect_value(t, selected.subprotocol, "chat")
-	_, checked = upgrade_response_headers_validate(404, nil, key, nil, true)
+	_, checked = upgrade_response_headers_validate(.Not_Found, nil, key, nil, true)
 	testing.expect_value(t, checked, Upgrade_Error.Invalid_Status)
 	extensions := [?]http.Header{{"sec-websocket-extensions", "permessage-deflate"}}
-	_, checked = upgrade_response_headers_validate(200, extensions[:], key, nil, true)
+	_, checked = upgrade_response_headers_validate(.OK, extensions[:], key, nil, true)
 	testing.expect_value(t, checked, Upgrade_Error.Unsupported_Extensions)
 
 	_, error = upgrade_request_headers(key, "", {"chat"}, false, storage[:8], fields[:])
@@ -486,15 +486,15 @@ upgrade_header_builders_round_trip :: proc(t: ^testing.T) {
 upgrade_response_headers_validate_takes_any_2xx_for_extended_connect :: proc(t: ^testing.T) {
 	key: [16]u8
 	for status in ([]int{200, 201, 204, 299}) {
-		_, error := upgrade_response_headers_validate(status, nil, key, nil, true)
+		_, error := upgrade_response_headers_validate(http.HTTP_Status(status), nil, key, nil, true)
 		testing.expectf(t, error == .None, "%d: %v", status, error)
 	}
 	for status in ([]int{101, 199, 300, 301, 404, 500}) {
-		_, error := upgrade_response_headers_validate(status, nil, key, nil, true)
+		_, error := upgrade_response_headers_validate(http.HTTP_Status(status), nil, key, nil, true)
 		testing.expectf(t, error == .Invalid_Status, "%d: %v", status, error)
 	}
 	for status in ([]int{200, 201}) {
-		_, error := upgrade_response_headers_validate(status, nil, key, nil, false)
+		_, error := upgrade_response_headers_validate(http.HTTP_Status(status), nil, key, nil, false)
 		testing.expectf(t, error == .Invalid_Status, "HTTP/1.1 %d: %v", status, error)
 	}
 }

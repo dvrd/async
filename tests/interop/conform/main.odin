@@ -58,7 +58,7 @@ handle_h2 :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: raw
 		}
 		break
 	}
-	if async.response_text(w, 200, H2_BODY) != nil {
+	if async.response_text(w, .OK, H2_BODY) != nil {
 		return .Done
 	}
 	return .Waiting

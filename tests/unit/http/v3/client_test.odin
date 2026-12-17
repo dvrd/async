@@ -252,7 +252,7 @@ h3_client_peer_terminal_detaches_borrowed_tunnels_preserves_metadata :: proc(t: 
 
 		c.response_ready = complete
 		c.handshakes = 2
-		c.status = 200
+		c.status = .OK
 		c.body_len = 3
 		copy(c.body[:], "abc")
 		assert(qpack_transport_init(&c.qpack, &c.enc, &c.dec, {}) == nil)
@@ -268,7 +268,7 @@ h3_client_peer_terminal_detaches_borrowed_tunnels_preserves_metadata :: proc(t: 
 		result := client_result(c)
 		testing.expect_value(t, result.error, .None if complete else .Network)
 		testing.expect_value(t, result.handshakes, 2)
-		testing.expect_value(t, result.status, 200)
+		testing.expect_value(t, result.status, .OK)
 		testing.expect_value(t, string(result.body[:result.body_len]), "abc")
 		pool_close(pool)
 		pool_close(pool)
@@ -432,14 +432,14 @@ connect_stream_status_matches_connect_write :: proc(t: ^testing.T) {
 	testing.expect(t, !client_connect_open(&tunnel) && !client_connect_open(nil), "a detached handle is not open")
 	testing.expect(t, client_connect_stream(&tunnel) == &tunnel.stream && client_connect_stream(nil) == nil)
 	status, headers := client_connect_headers(&tunnel)
-	testing.expect(t, status == 0 && headers == nil, "no answer yet")
+	testing.expect(t, status == .None && headers == nil, "no answer yet")
 	tunnel.ready = true
-	tunnel.status = 200
+	tunnel.status = .OK
 	tunnel.headers[0] = {":status", "200", false}
 	tunnel.headers[1] = {"sec-websocket-protocol", "chat", false}
 	tunnel.header_count = 2
 	status, headers = client_connect_headers(&tunnel)
-	testing.expect(t, status == 200 && len(headers) == 1 && headers[0].name == "sec-websocket-protocol", "the regular fields")
+	testing.expect(t, status == .OK && len(headers) == 1 && headers[0].name == "sec-websocket-protocol", "the regular fields")
 }
 
 grammar_test_keys :: proc(h: ^quic.Handshake) {
@@ -1328,7 +1328,7 @@ h3_client_tunnel_frame_over_the_local_cap_fails_only_the_tunnel :: proc(t: ^test
 		defer free(tunnel)
 		tunnel.owner = c
 		tunnel.ready = ready
-		tunnel.status = 403 if ready else 0
+		tunnel.status = .Forbidden if ready else .None
 		c.tunnels[0] = tunnel
 		s := &c.streams[0]
 		s.used = true
@@ -1438,7 +1438,7 @@ h3_client_tunnel_ignores_content_length_in_a_2xx_connect_response :: proc(t: ^te
 		testing.expectf(t, handled && ok && !c.dead, "%s: the connection ended", field.name)
 		testing.expectf(
 			t,
-			tunnel.ready && tunnel.status == 200 && tunnel.stream.accepted && !tunnel.stream.failed && !tunnel.stream.cancelled,
+			tunnel.ready && tunnel.status == .OK && tunnel.stream.accepted && !tunnel.stream.failed && !tunnel.stream.cancelled,
 			"%s: tunnel ready %v status %d accepted %v failed %v cancelled %v",
 			field.name,
 			tunnel.ready,
@@ -1554,7 +1554,7 @@ h3_client_peer_close_leaves_a_tunnel_its_received_data :: proc(t: ^testing.T) {
 			defer free(tunnel)
 			tunnel.owner = c
 			tunnel.ready = true
-			tunnel.status = 200
+			tunnel.status = .OK
 			tunnel.stream.transport = &c.transport
 			tunnel.stream.accepted = true
 			tunnel.stream.remote_fin = fin
@@ -1699,9 +1699,9 @@ pool_exchange_retry_allowed_only_for_a_request_the_server_cannot_have_read :: pr
 	testing.expect(t, !pool_exchange_retry_allowed(c, true, get, later, result), "the server acknowledged it")
 	c.request_acknowledged = false
 
-	result.status = 200
+	result.status = .OK
 	testing.expect(t, !pool_exchange_retry_allowed(c, true, get, later, result), "a response arrived")
-	result.status = 0
+	result.status = .None
 
 	c.informational = 1
 	testing.expect(t, !pool_exchange_retry_allowed(c, true, get, later, result), "an interim response arrived")

@@ -78,7 +78,7 @@ nonblocking_pool_exchanges_without_waiting_and_reuses_its_lane :: proc(t: ^testi
 	finished, error := nb_run(&x)
 	testing.expectf(t, finished && error == .None, "exchange: %v %v %q", finished, error, string(c.reason_buf[:c.reason_len]))
 	status, ready := client_response_status(c)
-	testing.expect(t, ready && status == 200, "status 200")
+	testing.expect(t, ready && status == .OK, "status 200")
 	testing.expect_value(t, nb_header(c, "x-method"), "GET")
 	testing.expect_value(t, c.body_len, 1000)
 	testing.expectf(t, time.tick_since(started) < E2E_PROMPT, "took %v", time.tick_since(started))

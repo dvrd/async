@@ -127,7 +127,7 @@ h1r_sleepy_stream :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^as
 		c.late = true
 		h1r_sleeps = 0
 		assert(async.exchange_init(&c.x, .GET) == nil)
-		assert(async.exchange_respond(&c.x, {status = 200, content_length = H1R_STREAM_BYTES}) == nil)
+		assert(async.exchange_respond(&c.x, {status = .OK, content_length = H1R_STREAM_BYTES}) == nil)
 		assert(async.h1_respond(conn, &c.x) == nil)
 	}
 	for c.streamed < H1R_STREAM_BYTES {
@@ -220,7 +220,7 @@ h1r_late_upload :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^asyn
 h1r_stream :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^async.H1_Request, free: bool) -> async.Resume_Result {
 	if c.streamed == 0 {
 		assert(async.exchange_init(&c.x, .GET) == nil)
-		assert(async.exchange_respond(&c.x, {status = 200, content_length = H1R_STREAM_BYTES}) == nil)
+		assert(async.exchange_respond(&c.x, {status = .OK, content_length = H1R_STREAM_BYTES}) == nil)
 		assert(async.h1_respond(conn, &c.x) == nil)
 		if free {
 			assert(async.h1_response_min_rate(conn, -1) == nil)
@@ -420,7 +420,7 @@ h1_server_rate_ignores_a_handler_that_reads_late :: proc(t: ^testing.T) {
 us_stream :: proc(r: ^async.Server_Request, w: ^async.Server_Response, q: ^US_Req) -> async.Resume_Result {
 	if !q.streaming {
 		assert(async.response_exchange_init(w, &q.x) == nil)
-		assert(async.exchange_respond(&q.x, {status = 200, content_length = H1R_STREAM_BYTES}) == nil)
+		assert(async.exchange_respond(&q.x, {status = .OK, content_length = H1R_STREAM_BYTES}) == nil)
 		assert(async.response_send(w, &q.x) == nil)
 		if strings.contains(async.request_path(r), "free") {
 			assert(async.response_min_rate(w, -1) == nil)

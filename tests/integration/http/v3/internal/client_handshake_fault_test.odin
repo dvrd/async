@@ -527,7 +527,7 @@ handshake_fault_check :: proc(t: ^testing.T, fault: Handshake_Fault) {
 	if fault in HANDSHAKE_FAULT_POSITIVE {
 		testing.expectf(
 			t,
-			r.error == .None && r.status == 200 && string(r.body[:r.body_len]) == "retry-validated",
+			r.error == .None && r.status == .OK && string(r.body[:r.body_len]) == "retry-validated",
 			"%v: error=%v status=%d reason=%s",
 			fault,
 			r.error,
@@ -539,7 +539,7 @@ handshake_fault_check :: proc(t: ^testing.T, fault: Handshake_Fault) {
 	} else {
 		testing.expectf(
 			t,
-			r.error == .Protocol && !r.sent && r.status == 0,
+			r.error == .Protocol && !r.sent && r.status == .None,
 			"%v: error=%v sent=%v status=%d reason=%s",
 			fault,
 			r.error,

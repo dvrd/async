@@ -24,7 +24,7 @@ H1_Exchange_Config :: struct {
 }
 
 H1_Response :: struct {
-	status:         int,
+	status:         HTTP_Status,
 	version:        string,
 	headers:        []http.Header,
 	content_length: i64,
@@ -1133,8 +1133,10 @@ h1_exchange_decode_head :: proc(x: ^H1_Exchange) -> (decoded: bool, error: Error
 			return false, h1_exchange_fail(x, .Capacity, .Header_Oversized)
 		}
 
-		if head.status < 200 && !(head.status == 101 && x._upgrade_requested) {
-			if head.status == 101 {
+		switching := head.status == .Switching_Protocols && x._upgrade_requested
+
+		if int(head.status) < 200 && !switching {
+			if head.status == .Switching_Protocols {
 				return false, h1_exchange_fail(x, protocol_failed(), .Invalid_Status)
 			}
 
@@ -1185,7 +1187,7 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 	h := &x._head
 	coding := Coding.Identity
 
-	if h.status == 101 {
+	if h.status == .Switching_Protocols {
 		if !h1_response_switches(h.headers[:h.header_count]) {
 			return h1_exchange_fail(x, protocol_failed(), .Invalid_Header)
 		}
@@ -1213,7 +1215,7 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 			}
 		}
 
-		if encodings != 1 || h.status == 206 {
+		if encodings != 1 || h.status == .Partial_Content {
 			coding = .Identity
 		}
 

@@ -67,7 +67,7 @@ H3_Keeper_Watch :: struct {
 }
 
 H3_Response :: struct {
-	status:         int,
+	status:         HTTP_Status,
 	headers:        []http.Header,
 	content_length: i64,
 	coding:         Coding,
@@ -174,7 +174,7 @@ H3_Client_Tunnel :: struct {
 	_request:        http3.Client_Request,
 	_watch:          Datagram_Socket,
 	_watched:        bool,
-	_status:         int,
+	_status:         HTTP_Status,
 	_headers:        []http.Header,
 	_header_storage: []u8,
 	_step:           H3_Client_Tunnel_Step,
@@ -1289,7 +1289,7 @@ h3_tunnel_resume :: proc(t: ^H3_Client_Tunnel) -> Resume_Result {
 			deadline_to_time(t._runtime, t._target.deadline),
 		)
 
-		if ready && t._headers == nil && t._status == 0 && !h3_tunnel_head(t) {
+		if ready && t._headers == nil && t._status == .None && !h3_tunnel_head(t) {
 			h3_pool_unlock(p)
 			h3_tunnel_close(t, mem.Allocator_Error.Out_Of_Memory, .None)
 			return .Done
@@ -1415,13 +1415,13 @@ h3_tunnel_pass_again :: proc(ready, idle, step_again, again: bool) -> bool {
 	return !idle || (ready && step_again) || again
 }
 
-h3_tunnel_response :: proc(t: ^H3_Client_Tunnel) -> (status: int, headers: []http.Header) {
+h3_tunnel_response :: proc(t: ^H3_Client_Tunnel) -> (status: HTTP_Status, headers: []http.Header) {
 	if t == nil {
-		return 0, nil
+		return .None, nil
 	}
 
 	if t._self == t && !owner_or_idle(t._task, "h3_tunnel_response") {
-		return 0, nil
+		return .None, nil
 	}
 
 	if t._self != t {
@@ -2003,7 +2003,7 @@ h3_exchange_deadline :: proc(x: ^H3_Exchange, deadline: Deadline) {
 	h3_pool_unlock(p)
 }
 
-h3_exchange_on_head :: proc(x: ^H3_Exchange, c: ^http3.Client, status: int) {
+h3_exchange_on_head :: proc(x: ^H3_Exchange, c: ^http3.Client, status: HTTP_Status) {
 	headers, storage, ok := h3_lane_fields(c, http3.client_response_field, x._allocator)
 
 	if !ok {
@@ -2036,7 +2036,7 @@ h3_exchange_on_head :: proc(x: ^H3_Exchange, c: ^http3.Client, status: int) {
 
 	if decode == {} { return }
 	if x._decode_off { return }
-	if status == 206 { return }
+	if status == .Partial_Content { return }
 	if !http.response_body_allowed(status, method) { return }
 	if !h2_one_content_encoding(headers) { return }
 

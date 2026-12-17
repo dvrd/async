@@ -116,7 +116,7 @@ persistence_allocation_free_and_connection_token_validation :: proc(t: ^testing.
 			"jndi{ldap127",
 		}) {
 		head := Response_Head {
-			status       = 200,
+			status       = .OK,
 			version      = "HTTP/1.1",
 			framing      = .Length,
 			header_count = 1,
@@ -127,7 +127,7 @@ persistence_allocation_free_and_connection_token_validation :: proc(t: ^testing.
 	}
 	{
 		head := Response_Head {
-			status       = 200,
+			status       = .OK,
 			version      = "HTTP/1.1",
 			framing      = .Length,
 			header_count = 1,
@@ -139,7 +139,7 @@ persistence_allocation_free_and_connection_token_validation :: proc(t: ^testing.
 
 	for count in ([]int{-1, http.MAX_HEADERS + 1}) {
 		head := Response_Head {
-			status       = 200,
+			status       = .OK,
 			version      = "HTTP/1.1",
 			framing      = .Length,
 			header_count = count,
@@ -151,7 +151,7 @@ persistence_allocation_free_and_connection_token_validation :: proc(t: ^testing.
 
 	for status in ([]int{600, 999}) {
 		head := Response_Head {
-			status  = status,
+			status  = http.HTTP_Status(status),
 			version = "HTTP/1.1",
 			framing = .Length,
 		}
@@ -162,7 +162,7 @@ persistence_allocation_free_and_connection_token_validation :: proc(t: ^testing.
 
 	for status in ([]int{99, 1000}) {
 		head := Response_Head {
-			status  = status,
+			status  = http.HTTP_Status(status),
 			version = "HTTP/1.1",
 			framing = .Length,
 		}
@@ -172,7 +172,7 @@ persistence_allocation_free_and_connection_token_validation :: proc(t: ^testing.
 	}
 
 	malformed := Response_Head {
-		status  = 200,
+		status  = .OK,
 		version = "HTTP/1.1",
 		framing = cast(Framing)99,
 	}
@@ -180,7 +180,7 @@ persistence_allocation_free_and_connection_token_validation :: proc(t: ^testing.
 	allowed_frame, frame_error := response_reuse_allowed(&malformed, "GET")
 	testing.expect(t, !allowed_frame && frame_error != nil)
 	malformed = Response_Head {
-		status       = 200,
+		status       = .OK,
 		version      = "HTTP/1.1",
 		framing      = .Length,
 		header_count = 1,
@@ -206,21 +206,21 @@ server_profiles_preserve_golden_wire_and_original_encoder :: proc(t: ^testing.T)
 			wire:    string,
 		} {
 			{
-				{status = 200, headers = {{"X-Test", "yes"}}, content_length = 3},
+				{status = .OK, headers = {{"X-Test", "yes"}}, content_length = 3},
 				.Close,
 				.GET,
 				"HTTP/1.1 200 OK\r\nX-Test: yes\r\nContent-Length: 3\r\nConnection: close\r\n\r\n",
 			},
 			{
-				{status = 200, content_length = 3},
+				{status = .OK, content_length = 3},
 				.Keep_Alive,
 				.HEAD,
 				"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: keep-alive\r\n\r\n",
 			},
-			{{status = 200, content_length = -1}, .Close, .GET, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"},
+			{{status = .OK, content_length = -1}, .Close, .GET, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"},
 			{
 				{
-					status = 101,
+					status = .Switching_Protocols,
 					headers = {{"Upgrade", "websocket"}, {"Sec-WebSocket-Accept", "test"}},
 					content_length = 0,
 				},
@@ -229,13 +229,13 @@ server_profiles_preserve_golden_wire_and_original_encoder :: proc(t: ^testing.T)
 				"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: test\r\nConnection: Upgrade\r\n\r\n",
 			},
 			{
-				{status = 204, content_length = 0},
+				{status = .No_Content, content_length = 0},
 				.Keep_Alive,
 				.GET,
 				"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n",
 			},
 			{
-				{status = 304, content_length = 0},
+				{status = .Not_Modified, content_length = 0},
 				.Close,
 				.GET,
 				"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n",
@@ -248,7 +248,7 @@ server_profiles_preserve_golden_wire_and_original_encoder :: proc(t: ^testing.T)
 	}
 
 	buffer: [512]u8
-	n, error := response_head_encode(buffer[:], {status = 200, headers = {{"X-Test", "yes"}}, content_length = 3})
+	n, error := response_head_encode(buffer[:], {status = .OK, headers = {{"X-Test", "yes"}}, content_length = 3})
 	testing.expect_value(t, error, nil)
 	testing.expect_value(
 		t,
@@ -265,26 +265,26 @@ server_profile_rejections_leave_destination_unchanged :: proc(t: ^testing.T) {
 			method:  http.Method,
 			kind:    http.HTTP_Error,
 		} {
-			{{status = 200, content_length = -1}, .Keep_Alive, .GET, .Invalid_Config},
-			{{status = 200, content_length = 0}, .Upgrade, .GET, .Invalid_Config},
-			{{status = 101, content_length = 0}, .Upgrade, .GET, .Invalid_Header},
-			{{status = 101, headers = {{"Upgrade", ""}}, content_length = 0}, .Upgrade, .GET, .Invalid_Header},
-			{{status = 101, headers = {{"Upgrade", " \t "}}, content_length = 0}, .Upgrade, .GET, .Invalid_Header},
-			{{status = 101, content_length = 0}, .Close, .GET, .Invalid_Config},
-			{{status = 101, content_length = 0}, .Keep_Alive, .GET, .Invalid_Config},
-			{{status = 200, content_length = 0}, cast(Response_Profile)99, .GET, .Invalid_Config},
-			{{status = 99, content_length = 0}, .Close, .GET, .Invalid_Status},
-			{{status = 204, content_length = 1}, .Close, .GET, .Invalid_Content_Length},
-			{{status = 200, content_length = -2}, .Close, .GET, .Invalid_Content_Length},
-			{{status = 200, content_length = 0}, .Close, cast(http.Method)99, .Invalid_Method},
-			{{status = 200, headers = {{"bad name", "value"}}, content_length = 0}, .Close, .GET, .Invalid_Header},
+			{{status = .OK, content_length = -1}, .Keep_Alive, .GET, .Invalid_Config},
+			{{status = .OK, content_length = 0}, .Upgrade, .GET, .Invalid_Config},
+			{{status = .Switching_Protocols, content_length = 0}, .Upgrade, .GET, .Invalid_Header},
+			{{status = .Switching_Protocols, headers = {{"Upgrade", ""}}, content_length = 0}, .Upgrade, .GET, .Invalid_Header},
+			{{status = .Switching_Protocols, headers = {{"Upgrade", " \t "}}, content_length = 0}, .Upgrade, .GET, .Invalid_Header},
+			{{status = .Switching_Protocols, content_length = 0}, .Close, .GET, .Invalid_Config},
+			{{status = .Switching_Protocols, content_length = 0}, .Keep_Alive, .GET, .Invalid_Config},
+			{{status = .OK, content_length = 0}, cast(Response_Profile)99, .GET, .Invalid_Config},
+			{{status = http.HTTP_Status(99), content_length = 0}, .Close, .GET, .Invalid_Status},
+			{{status = .No_Content, content_length = 1}, .Close, .GET, .Invalid_Content_Length},
+			{{status = .OK, content_length = -2}, .Close, .GET, .Invalid_Content_Length},
+			{{status = .OK, content_length = 0}, .Close, cast(http.Method)99, .Invalid_Method},
+			{{status = .OK, headers = {{"bad name", "value"}}, content_length = 0}, .Close, .GET, .Invalid_Header},
 			{
-				{status = 200, headers = {{"X-Test", "bad\r\nvalue"}}, content_length = 0},
+				{status = .OK, headers = {{"X-Test", "bad\r\nvalue"}}, content_length = 0},
 				.Close,
 				.GET,
 				.Invalid_Header,
 			},
-			{{status = 200, headers = {{"Upgrade", "websocket"}}, content_length = 0}, .Close, .GET, .Reserved_Header},
+			{{status = .OK, headers = {{"Upgrade", "websocket"}}, content_length = 0}, .Close, .GET, .Reserved_Header},
 		}) {
 		buffer: [512]u8
 		for &b in buffer {
@@ -313,7 +313,7 @@ server_profile_rejections_leave_destination_unchanged :: proc(t: ^testing.T) {
 		before := buffer
 		n, error := response_head_encode_profile(
 			buffer[:],
-			{status = 101, headers = {{field, "x"}}, content_length = 0},
+			{status = .Switching_Protocols, headers = {{field, "x"}}, content_length = 0},
 			.Upgrade,
 		)
 		testing.expect_value(t, n, 0)
@@ -326,7 +326,7 @@ server_profile_rejections_leave_destination_unchanged :: proc(t: ^testing.T) {
 server_profile_bounds_and_aliasing_are_preflight_checks :: proc(t: ^testing.T) {
 	buffer: [8192]u8
 	head := http.Response_Head {
-		status         = 200,
+		status         = .OK,
 		content_length = 0,
 	}
 
@@ -362,7 +362,7 @@ server_profile_bounds_and_aliasing_are_preflight_checks :: proc(t: ^testing.T) {
 
 		_, error = response_head_encode_profile(
 			buffer[:],
-			{status = 200, headers = {{name, value}}, content_length = 0},
+			{status = .OK, headers = {{name, value}}, content_length = 0},
 			.Close,
 		)
 		testing.expect_value(t, error, .Overlapping_Buffers)
@@ -375,7 +375,7 @@ server_profile_bounds_and_aliasing_are_preflight_checks :: proc(t: ^testing.T) {
 	}
 	_, error = response_head_encode_profile(
 		buffer[:],
-		{status = 200, headers = fields[:], content_length = 0},
+		{status = .OK, headers = fields[:], content_length = 0},
 		.Close,
 		max_bytes = 8192,
 	)
@@ -390,7 +390,7 @@ server_profile_bounds_and_aliasing_are_preflight_checks :: proc(t: ^testing.T) {
 	before = buffer
 	_, error = response_head_encode_profile(
 		buffer[:],
-		{status = 200, headers = {{"X", string(large[:])}}, content_length = 0},
+		{status = .OK, headers = {{"X", string(large[:])}}, content_length = 0},
 		.Close,
 		max_bytes = 8192,
 	)
@@ -451,7 +451,7 @@ matching_content_length_field_is_written_once :: proc(t: ^testing.T) {
 	buffer: [256]u8
 	n, error := response_head_encode_profile(
 		buffer[:],
-		{status = 200, headers = {{"X-A", "1"}, {"content-length", "5"}}, content_length = 5},
+		{status = .OK, headers = {{"X-A", "1"}, {"content-length", "5"}}, content_length = 5},
 		.Keep_Alive,
 	)
 	testing.expect_value(t, error, nil)
@@ -463,7 +463,7 @@ matching_content_length_field_is_written_once :: proc(t: ^testing.T) {
 
 	n, error = response_head_encode_profile(
 		buffer[:],
-		{status = 204, headers = {{"Content-Length", "0"}}, content_length = 0},
+		{status = .No_Content, headers = {{"Content-Length", "0"}}, content_length = 0},
 		.Keep_Alive,
 	)
 	testing.expect_value(t, error, nil)
@@ -471,14 +471,14 @@ matching_content_length_field_is_written_once :: proc(t: ^testing.T) {
 
 	n, error = response_head_encode_profile(
 		buffer[:],
-		{status = 200, headers = {{"Content-Length", "6"}}, content_length = 5},
+		{status = .OK, headers = {{"Content-Length", "6"}}, content_length = 5},
 		.Keep_Alive,
 	)
 	testing.expect(t, n == 0 && error == .Reserved_Header)
 
 	n, error = response_head_encode_profile(
 		buffer[:],
-		{status = 200, headers = {{"Content-Length", "5"}}, content_length = 5},
+		{status = .OK, headers = {{"Content-Length", "5"}}, content_length = 5},
 		.Close,
 		max_bytes = len("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"),
 	)
@@ -490,7 +490,7 @@ representation_length_is_accepted_on_304_and_head :: proc(t: ^testing.T) {
 	buffer: [256]u8
 	n, error := response_head_encode_profile(
 		buffer[:],
-		{status = 304, headers = {{"ETag", "\"a\""}, {"Content-Length", "1234"}}, content_length = 0},
+		{status = .Not_Modified, headers = {{"ETag", "\"a\""}, {"Content-Length", "1234"}}, content_length = 0},
 		.Keep_Alive,
 	)
 	testing.expect_value(t, error, nil)
@@ -502,24 +502,24 @@ representation_length_is_accepted_on_304_and_head :: proc(t: ^testing.T) {
 
 	n, error = response_head_encode_profile(
 		buffer[:],
-		{status = 200, headers = {{"content-length", "1234"}}, content_length = 0},
+		{status = .OK, headers = {{"content-length", "1234"}}, content_length = 0},
 		.Keep_Alive,
 		.HEAD,
 	)
 	testing.expect_value(t, error, nil)
 	testing.expect_value(t, string(buffer[:n]), "HTTP/1.1 200 OK\r\ncontent-length: 1234\r\nConnection: keep-alive\r\n\r\n")
 
-	n, error = response_head_encode_profile(buffer[:], {status = 200, content_length = 7}, .Keep_Alive, .HEAD)
+	n, error = response_head_encode_profile(buffer[:], {status = .OK, content_length = 7}, .Keep_Alive, .HEAD)
 	testing.expect_value(t, string(buffer[:n]), "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: keep-alive\r\n\r\n")
 
 	for sample in ([?]struct {
 			head:   http.Response_Head,
 			method: http.Method,
 		} {
-			{{status = 200, headers = {{"Content-Length", "1234"}}, content_length = 0}, .GET},
-			{{status = 304, headers = {{"Content-Length", "12x"}}, content_length = 0}, .GET},
-			{{status = 304, headers = {{"Content-Length", "1"}, {"content-length", "2"}}, content_length = 0}, .GET},
-			{{status = 204, headers = {{"Content-Length", "5"}}, content_length = 0}, .HEAD},
+			{{status = .OK, headers = {{"Content-Length", "1234"}}, content_length = 0}, .GET},
+			{{status = .Not_Modified, headers = {{"Content-Length", "12x"}}, content_length = 0}, .GET},
+			{{status = .Not_Modified, headers = {{"Content-Length", "1"}, {"content-length", "2"}}, content_length = 0}, .GET},
+			{{status = .No_Content, headers = {{"Content-Length", "5"}}, content_length = 0}, .HEAD},
 		}) {
 		n, error = response_head_encode_profile(buffer[:], sample.head, .Keep_Alive, sample.method)
 		testing.expectf(t, n == 0 && error == .Reserved_Header, "%v accepted", sample.head.headers)
@@ -534,28 +534,28 @@ representation_length_is_accepted_on_304_and_head :: proc(t: ^testing.T) {
 response_426_carries_upgrade :: proc(t: ^testing.T) {
 	buffer: [256]u8
 	fields := []http.Header{{"Upgrade", "h2c"}}
-	n, error := response_head_encode_profile(buffer[:], {status = 426, headers = fields, content_length = 0}, .Close, .GET)
+	n, error := response_head_encode_profile(buffer[:], {status = .Upgrade_Required, headers = fields, content_length = 0}, .Close, .GET)
 	testing.expect_value(t, error, nil)
 	testing.expect_value(
 		t,
 		string(buffer[:n]),
 		"HTTP/1.1 426 Upgrade Required\r\nUpgrade: h2c\r\nContent-Length: 0\r\nConnection: close, Upgrade\r\n\r\n",
 	)
-	n, error = response_head_encode_profile(buffer[:], {status = 426, headers = fields, content_length = 0}, .Keep_Alive, .GET)
+	n, error = response_head_encode_profile(buffer[:], {status = .Upgrade_Required, headers = fields, content_length = 0}, .Keep_Alive, .GET)
 	testing.expect(t, error == nil && strings.contains(string(buffer[:n]), "Connection: keep-alive, Upgrade\r\n"))
-	_, error = response_head_encode_profile(buffer[:], {status = 426, content_length = 0}, .Close, .GET)
+	_, error = response_head_encode_profile(buffer[:], {status = .Upgrade_Required, content_length = 0}, .Close, .GET)
 	testing.expect_value(t, error, http.HTTP_Error.Invalid_Header)
-	_, error = response_head_encode_profile(buffer[:], {status = 400, headers = fields, content_length = 0}, .Close, .GET)
+	_, error = response_head_encode_profile(buffer[:], {status = .Bad_Request, headers = fields, content_length = 0}, .Close, .GET)
 	testing.expect_value(t, error, http.HTTP_Error.Reserved_Header)
 	testing.expect_value(t, response_field_fault({"Upgrade", "h2c"}, .Close, 0, false, 426), Response_Field_Fault.None)
 	testing.expect_value(t, response_field_fault({"Upgrade", " "}, .Close, 0, false, 426), Response_Field_Fault.Upgrade_Empty)
 
-	n, error = response_head_encode(buffer[:], {status = 426, headers = fields, content_length = 0})
+	n, error = response_head_encode(buffer[:], {status = .Upgrade_Required, headers = fields, content_length = 0})
 	testing.expect(t, error == nil && strings.contains(string(buffer[:n]), "Connection: close, Upgrade\r\n"))
 	testing.expect(t, strings.contains(string(buffer[:n]), "Upgrade: h2c\r\n"))
-	_, error = response_head_encode(buffer[:], {status = 426, content_length = 0})
+	_, error = response_head_encode(buffer[:], {status = .Upgrade_Required, content_length = 0})
 	testing.expect_value(t, error, http.HTTP_Error.Invalid_Header)
-	_, error = response_head_encode(buffer[:], {status = 200, headers = fields, content_length = 0})
+	_, error = response_head_encode(buffer[:], {status = .OK, headers = fields, content_length = 0})
 	testing.expect_value(t, error, http.HTTP_Error.Reserved_Header)
 }
 
@@ -568,7 +568,7 @@ stream_response_framing_is_explicit_and_bounded :: proc(t: ^testing.T) {
 			for length in ([]i64{-1, 0, 4096}) {
 				n, e := response_stream_head_encode(
 					buffer[:],
-					{status = 200, content_length = length},
+					{status = .OK, content_length = length},
 					profile,
 					method,
 				)
@@ -582,7 +582,7 @@ stream_response_framing_is_explicit_and_bounded :: proc(t: ^testing.T) {
 				testing.expect_value(t, strings.contains(text, "Content-Length:"), length >= 0)
 				_, e = response_stream_head_encode(
 					buffer[:n - 1],
-					{status = 200, content_length = length},
+					{status = .OK, content_length = length},
 					profile,
 					method,
 				)
@@ -592,20 +592,20 @@ stream_response_framing_is_explicit_and_bounded :: proc(t: ^testing.T) {
 	}
 
 	for status in ([]int{204, 304}) {
-		n, e := response_stream_head_encode(buffer[:], {status = status, content_length = -1}, .Keep_Alive)
+		n, e := response_stream_head_encode(buffer[:], {status = http.HTTP_Status(status), content_length = -1}, .Keep_Alive)
 		testing.expect_value(t, e, nil)
 		testing.expect(t, !strings.contains(string(buffer[:n]), "Transfer-Encoding:"))
 		testing.expect(t, !strings.contains(string(buffer[:n]), "Content-Length:"))
 	}
 
-	_, e := response_head_encode_profile(buffer[:], {status = 200, content_length = -1}, .Keep_Alive)
+	_, e := response_head_encode_profile(buffer[:], {status = .OK, content_length = -1}, .Keep_Alive)
 	testing.expect_value(t, e, .Invalid_Config)
 
 	for field in ([]http.Header{{"Content-Length", "1"}, {"Transfer-Encoding", "chunked"}, {"Connection", "close"}}) {
 		buffer[0] = 42
 		_, e = response_stream_head_encode(
 			buffer[:],
-			{status = 200, content_length = -1, headers = {field}},
+			{status = .OK, content_length = -1, headers = {field}},
 			.Keep_Alive,
 		)
 		testing.expect_value(t, e, .Reserved_Header)
@@ -617,7 +617,7 @@ stream_response_framing_is_explicit_and_bounded :: proc(t: ^testing.T) {
 server_profile_trims_padded_field_values :: proc(t: ^testing.T) {
 	buffer: [512]u8
 	head := http.Response_Head {
-		status         = 200,
+		status         = .OK,
 		content_length = 2,
 		headers        = {{"X-A", " a"}, {"X-B", "b\t"}, {"X-C", " \tc d \t"}, {"X-E", "  "}, {"Content-Length", " 2 "}},
 	}
@@ -632,16 +632,16 @@ server_profile_trims_padded_field_values :: proc(t: ^testing.T) {
 	testing.expect_value(t, fit_error, nil)
 	testing.expect_value(t, fit, n)
 
-	streamed, stream_error := response_stream_head_encode(buffer[:], {status = 200, content_length = -1, headers = {{"X-A", "\ta "}}}, .Keep_Alive)
+	streamed, stream_error := response_stream_head_encode(buffer[:], {status = .OK, content_length = -1, headers = {{"X-A", "\ta "}}}, .Keep_Alive)
 	testing.expect_value(t, stream_error, nil)
 	testing.expect(t, strings.contains(string(buffer[:streamed]), "\r\nX-A: a\r\n"))
 
-	upgraded, upgrade_error := response_head_encode_profile(buffer[:], {status = 101, content_length = -1, headers = {{"Upgrade", " websocket "}}}, .Upgrade)
+	upgraded, upgrade_error := response_head_encode_profile(buffer[:], {status = .Switching_Protocols, content_length = -1, headers = {{"Upgrade", " websocket "}}}, .Upgrade)
 	testing.expect_value(t, upgrade_error, nil)
 	testing.expect(t, strings.contains(string(buffer[:upgraded]), "\r\nUpgrade: websocket\r\n"))
 
 	for value in ([]string{" a\r\n", "\x00 ", " a\x7f", "\nX"}) {
-		_, refused := response_head_encode_profile(buffer[:], {status = 200, content_length = 0, headers = {{"X-A", value}}}, .Close)
+		_, refused := response_head_encode_profile(buffer[:], {status = .OK, content_length = 0, headers = {{"X-A", value}}}, .Close)
 		testing.expectf(t, refused == http.HTTP_Error.Invalid_Header, "%q: %v", value, refused)
 	}
 	testing.expect_value(t, response_field_fault({"Content-Length", "\t7 "}, .Close, 7), Response_Field_Fault.None)
@@ -653,34 +653,34 @@ server_profile_trims_padded_field_values :: proc(t: ^testing.T) {
 response_encoders_write_the_date_field :: proc(t: ^testing.T) {
 	DATE :: "Sun, 06 Nov 1994 08:49:37 GMT"
 	dst: [256]u8
-	n, e := response_head_encode_profile(dst[:], {status = 200, content_length = 2}, .Keep_Alive, date = DATE)
+	n, e := response_head_encode_profile(dst[:], {status = .OK, content_length = 2}, .Keep_Alive, date = DATE)
 	testing.expect_value(t, e, nil)
 	testing.expect_value(t, string(dst[:n]), "HTTP/1.1 200 OK\r\nDate: " + DATE + "\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n")
-	n, e = response_stream_head_encode(dst[:], {status = 404, content_length = -1}, .Close, date = DATE)
+	n, e = response_stream_head_encode(dst[:], {status = .Not_Found, content_length = -1}, .Close, date = DATE)
 	testing.expect_value(t, e, nil)
 	testing.expect_value(t, string(dst[:n]), "HTTP/1.1 404 Not Found\r\nDate: " + DATE + "\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
-	n, e = response_head_encode_profile(dst[:], {status = 101, content_length = -1, headers = {{"Upgrade", "x"}}}, .Upgrade, date = DATE)
+	n, e = response_head_encode_profile(dst[:], {status = .Switching_Protocols, content_length = -1, headers = {{"Upgrade", "x"}}}, .Upgrade, date = DATE)
 	testing.expect_value(t, e, nil)
 	testing.expect_value(t, string(dst[:n]), "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\n")
-	n, e = response_head_encode_profile(dst[:], {status = 200, content_length = 0, headers = {{"date", "Mon, 07 Nov 1994 08:49:37 GMT"}}}, .Close, date = DATE)
+	n, e = response_head_encode_profile(dst[:], {status = .OK, content_length = 0, headers = {{"date", "Mon, 07 Nov 1994 08:49:37 GMT"}}}, .Close, date = DATE)
 	testing.expect_value(t, e, nil)
 	testing.expect_value(t, string(dst[:n]), "HTTP/1.1 200 OK\r\ndate: Mon, 07 Nov 1994 08:49:37 GMT\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-	_, e = response_head_encode_profile(dst[:], {status = 200, content_length = 0}, .Close, date = "a\r\nb")
+	_, e = response_head_encode_profile(dst[:], {status = .OK, content_length = 0}, .Close, date = "a\r\nb")
 	testing.expect_value(t, e, http.Error(.Invalid_Header))
-	plain, _ := response_head_encode_profile(dst[:], {status = 200, content_length = 0}, .Close)
-	_, e = response_head_encode_profile(dst[:], {status = 200, content_length = 0}, .Close, max_bytes = plain, date = DATE)
+	plain, _ := response_head_encode_profile(dst[:], {status = .OK, content_length = 0}, .Close)
+	_, e = response_head_encode_profile(dst[:], {status = .OK, content_length = 0}, .Close, max_bytes = plain, date = DATE)
 	testing.expect_value(t, e, http.Error(.Header_Oversized))
 }
 
 @(test)
 response_encoders_status_without_reason_and_205 :: proc(t: ^testing.T) {
 	dst: [256]u8
-	n, e := response_head_encode_profile(dst[:], {status = 428, content_length = 0}, .Close)
+	n, e := response_head_encode_profile(dst[:], {status = http.HTTP_Status(428), content_length = 0}, .Close)
 	testing.expect_value(t, e, nil)
 	testing.expect_value(t, string(dst[:n]), "HTTP/1.1 428 \r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-	_, e = response_head_encode_profile(dst[:], {status = 205, content_length = 3}, .Close)
+	_, e = response_head_encode_profile(dst[:], {status = .Reset_Content, content_length = 3}, .Close)
 	testing.expect_value(t, e, http.Error(.Invalid_Content_Length))
-	n, e = response_head_encode_profile(dst[:], {status = 205, content_length = 0}, .Close)
+	n, e = response_head_encode_profile(dst[:], {status = .Reset_Content, content_length = 0}, .Close)
 	testing.expect_value(t, e, nil)
-	testing.expect_value(t, string(dst[:n]), "HTTP/1.1 205 \r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+	testing.expect_value(t, string(dst[:n]), "HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 }

@@ -263,7 +263,7 @@ uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 			return
 		}
 		j.head = true
-		j.status, j.length, j.coding = head.status, head.content_length, head.coding
+		j.status, j.length, j.coding = int(head.status), head.content_length, head.coding
 		for field in head.headers {
 			if strings.equal_fold(field.name, "x-padded") {
 				j.padded_len = copy(j.padded[:], field.value)
@@ -1320,7 +1320,7 @@ UC_H3_Peer :: struct {
 uc_h3_trailers := [1]http3.Field{{"x-checksum", "abc", false}}
 
 uc_h3_handler :: proc(user: rawptr, request: ^http3.Server_Request, response: ^http3.Server_Response) -> http3.Response_Status {
-	response.status = 200
+	response.status = .OK
 	response.body = transmute([]u8)string("trailed")
 	response.trailers = uc_h3_trailers[:]
 
@@ -1654,7 +1654,7 @@ uc_queued_resume :: proc(data: rawptr) -> async.Resume_Result {
 				q.error, q.ended = error, true
 				break
 			}
-			q.status = head.status
+			q.status = int(head.status)
 		}
 		buffer: [256]u8
 		n, error := async.client_exchange_read(&q.second, buffer[:])

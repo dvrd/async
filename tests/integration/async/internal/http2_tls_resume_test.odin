@@ -74,7 +74,7 @@ h2tr_read_ends :: proc(conn: ^tls_api.Conn, buffer: ^[dynamic]u8, wanted: int) -
 h2tr_handler :: proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result {
 	run := cast(^H2TR_Run)user
 	if !run.hold {
-		_ = response_text(response, 200, "hello")
+		_ = response_text(response, .OK, "hello")
 		return .Done
 	}
 	if request_closed(request) {

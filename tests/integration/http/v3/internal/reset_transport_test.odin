@@ -21,7 +21,7 @@ reset_test_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_R
 	s := cast(^Reset_Server)user
 	s.calls += 1
 	response^ = {
-		status = 200,
+		status = .OK,
 		body   = transmute([]u8)string("reset-owned"),
 	}; return .Ready
 }

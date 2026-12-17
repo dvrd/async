@@ -26,7 +26,7 @@ retry_worker :: proc(r: ^Retry_Run) {
 
 retry_ok :: proc(_: rawptr, _: ^Server_Request, response: ^Server_Response) -> Response_Status {
 	response^ = {
-		status = 200,
+		status = .OK,
 		body   = transmute([]u8)string("ok"),
 	}
 	return .Ready
@@ -76,7 +76,7 @@ h3_client_answers_a_hello_retry_request :: proc(t: ^testing.T) {
 		thread.destroy(worker)
 
 		testing.expectf(t, result.error == .None, "%v: %v %s", curve, result.error, string(result.reason[:result.reason_len]))
-		testing.expectf(t, result.status == 200, "%v: status %d", curve, result.status)
+		testing.expectf(t, result.status == .OK, "%v: status %d", curve, result.status)
 		testing.expectf(t, string(result.body[:result.body_len]) == "ok", "%v: body %q", curve, string(result.body[:result.body_len]))
 		testing.expectf(t, run.retried, "%v: the server sent no HelloRetryRequest", curve)
 	}

@@ -165,7 +165,7 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 	if f.hold {
 		if f.head_first && !f.holding {
 			assert(exchange_init(&f.x, .GET) == nil)
-			assert(exchange_respond(&f.x, {status = 200, content_length = -1}) == nil)
+			assert(exchange_respond(&f.x, {status = .OK, content_length = -1}) == nil)
 			assert(h1_respond(c, &f.x) == nil)
 		}
 		sync.atomic_store(&f.holding, true)
@@ -182,7 +182,7 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 		if !f.duplex_on {
 			f.duplex_on = true
 			assert(exchange_init(&f.x, .GET) == nil)
-			assert(exchange_respond(&f.x, {status = 200, content_length = -1}) == nil)
+			assert(exchange_respond(&f.x, {status = .OK, content_length = -1}) == nil)
 			assert(h1_respond(c, &f.x) == nil)
 		}
 		for {
@@ -214,7 +214,7 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 		if !f.cut_sent {
 			f.cut_sent = true
 			assert(exchange_init(&f.x, .GET) == nil)
-			assert(exchange_respond(&f.x, {status = f.status, content_length = f.length}) == nil)
+			assert(exchange_respond(&f.x, {status = HTTP_Status(f.status), content_length = f.length}) == nil)
 			chunk, error := owned.copy_bounded(transmute([]u8)f.body, len(f.body))
 			assert(error == nil)
 			assert(exchange_submit(&f.x, &chunk) == .Accepted)
@@ -233,7 +233,7 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 		if !f.streaming {
 			f.streaming = true
 			assert(exchange_init(&f.x, .GET, {max_response_body_bytes = i64(f.stream_total)}) == nil)
-			assert(exchange_respond(&f.x, {status = 200, content_length = i64(f.stream_total)}) == nil)
+			assert(exchange_respond(&f.x, {status = .OK, content_length = i64(f.stream_total)}) == nil)
 			assert(h1_respond(c, &f.x) == nil)
 		}
 		for f.streamed < f.stream_total {
@@ -299,7 +299,7 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 	body := string(f.received[:f.received_n]) if f.echo else f.body
 	length := i64(len(body)) if f.length == -2 else f.length
 	if f.bytes && length == i64(len(body)) {
-		fitted, error := h1_respond_bytes(c, f.status, f.headers, transmute([]u8)body)
+		fitted, error := h1_respond_bytes(c, HTTP_Status(f.status), f.headers, transmute([]u8)body)
 		assert(error == nil)
 		if f.requests <= len(f.fitted) {
 			f.fitted[f.requests - 1] = fitted
@@ -313,8 +313,8 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 		}
 	}
 	assert(exchange_init(&f.x, method) == nil)
-	assert(exchange_respond(&f.x, {status = f.status, headers = f.headers, content_length = length}) == nil)
-	if len(body) > 0 && http.response_body_allowed(f.status, request.method) {
+	assert(exchange_respond(&f.x, {status = HTTP_Status(f.status), headers = f.headers, content_length = length}) == nil)
+	if len(body) > 0 && http.response_body_allowed(HTTP_Status(f.status), request.method) {
 		chunk, error := owned.copy_bounded(transmute([]u8)body, len(body))
 		assert(error == nil)
 		assert(exchange_submit(&f.x, &chunk) == .Accepted)

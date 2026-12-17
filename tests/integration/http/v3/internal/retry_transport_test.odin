@@ -33,7 +33,7 @@ retry_test_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_R
 	p := cast(^Retry_Probe)user
 	p.calls += 1
 	response^ = {
-		status = 200,
+		status = .OK,
 		body   = transmute([]u8)string("retry-validated"),
 	}
 
@@ -142,7 +142,7 @@ retry_test_loopback :: proc(t: ^testing.T, loss: bool) {
 	}
 
 	testing.expect_value(t, result.error, .None)
-	testing.expect_value(t, result.status, 200)
+	testing.expect_value(t, result.status, .OK)
 	testing.expect_value(t, string(result.body[:result.body_len]), "retry-validated")
 	testing.expect_value(t, probe.calls, 1)
 	testing.expect(

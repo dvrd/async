@@ -261,7 +261,7 @@ h1_server_finishes_a_partial_continue_before_the_response :: proc(t: ^testing.T)
 		switch commit {
 		case .Respond:
 			testing.expect_value(t, exchange_init(&x, .PUT), nil)
-			testing.expect_value(t, exchange_respond(&x, {status = 413, content_length = 0}), nil)
+			testing.expect_value(t, exchange_respond(&x, {status = .Content_Too_Large, content_length = 0}), nil)
 			testing.expect_value(t, h1_respond(c, &x), nil)
 		case .Upgrade:
 			testing.expect_value(t, h1_respond_upgrade(c, {{"Upgrade", "websocket"}}), nil)
@@ -335,7 +335,7 @@ h1_respond_upgrade_needs_an_open_upgrade_request :: proc(t: ^testing.T) {
 		x: Exchange_Body
 		if case_ == .After_Response {
 			testing.expect_value(t, exchange_init(&x, .GET), nil)
-			testing.expect_value(t, exchange_respond(&x, {status = 200, content_length = 0}), nil)
+			testing.expect_value(t, exchange_respond(&x, {status = .OK, content_length = 0}), nil)
 			testing.expect_value(t, h1_respond(c, &x), nil)
 		} else {
 			c._request.upgrade = ""
@@ -367,7 +367,7 @@ h1_respond_abandon_drops_the_exchange :: proc(t: ^testing.T) {
 	x: Exchange_Body
 	testing.expect_value(t, exchange_init(&x, .GET), nil)
 	defer exchange_destroy(&x)
-	testing.expect_value(t, exchange_respond(&x, {status = 200, content_length = 100}), nil)
+	testing.expect_value(t, exchange_respond(&x, {status = .OK, content_length = 100}), nil)
 	testing.expect_value(t, h1_respond(c, &x), nil)
 	body := []u8{'h', 'e', 'l', 'l', 'o'}
 	c._view, c._view_at = body, 2
@@ -395,7 +395,7 @@ h1_respond_refuses_a_head_past_the_wire_bound :: proc(t: ^testing.T) {
 	x: Exchange_Body
 	testing.expect_value(t, exchange_init(&x, .GET), nil)
 	defer exchange_destroy(&x)
-	testing.expect_value(t, exchange_respond(&x, {status = 200, headers = {{"x-big", value}}, content_length = 0}), nil)
+	testing.expect_value(t, exchange_respond(&x, {status = .OK, headers = {{"x-big", value}}, content_length = 0}), nil)
 	testing.expect_value(t, h1_respond(c, &x), Error(.Capacity))
 	testing.expect(t, !c._responded && c._exchange == nil, "nothing was committed")
 	testing.expect(t, c._out_used == 0, "nothing is left to write")
@@ -430,7 +430,7 @@ h1_respond_grows_the_head_buffer_for_a_long_head :: proc(t: ^testing.T) {
 		x: Exchange_Body
 		testing.expect_value(t, exchange_init(&x, .GET), nil)
 		defer exchange_destroy(&x)
-		testing.expect_value(t, exchange_respond(&x, {status = 200, headers = test.headers, content_length = 0}), nil)
+		testing.expect_value(t, exchange_respond(&x, {status = .OK, headers = test.headers, content_length = 0}), nil)
 		testing.expect_value(t, h1_respond(c, &x), nil)
 		testing.expect_value(t, len(c._out), test.size)
 		wire := string(c._out[:c._out_used])
@@ -476,7 +476,7 @@ h1_respond_grows_the_head_buffer_for_a_long_head :: proc(t: ^testing.T) {
 	x: Exchange_Body
 	testing.expect_value(t, exchange_init(&x, .GET), nil)
 	defer exchange_destroy(&x)
-	testing.expect_value(t, exchange_respond(&x, {status = 200, headers = {{"x-big", value}}, content_length = 0}), nil)
+	testing.expect_value(t, exchange_respond(&x, {status = .OK, headers = {{"x-big", value}}, content_length = 0}), nil)
 	testing.expect_value(t, h1_respond(c, &x), Error(mem.Allocator_Error.Out_Of_Memory))
 	testing.expect(t, !c._responded && c._exchange == nil, "nothing was committed")
 	testing.expect_value(t, len(c._out), H1_OUT_START_BYTES)
@@ -578,7 +578,7 @@ h1_response_take_frames_the_next_chunk_behind_the_head :: proc(t: ^testing.T) {
 	x: Exchange_Body
 	testing.expect_value(t, exchange_init(&x, .GET), nil)
 	defer exchange_destroy(&x)
-	testing.expect_value(t, exchange_respond(&x, {status = 200, content_length = -1}), nil)
+	testing.expect_value(t, exchange_respond(&x, {status = .OK, content_length = -1}), nil)
 	chunk, copied := owned.copy_bounded(transmute([]u8)string("hello"), 5)
 	testing.expect_value(t, copied, nil)
 	testing.expect_value(t, exchange_submit(&x, &chunk), Exchange_Submit_Result.Accepted)
@@ -609,7 +609,7 @@ h1_response_take_frames_the_next_chunk_behind_the_head :: proc(t: ^testing.T) {
 	y: Exchange_Body
 	testing.expect_value(t, exchange_init(&y, .GET), nil)
 	defer exchange_destroy(&y)
-	testing.expect_value(t, exchange_respond(&y, {status = 200, content_length = 5}), nil)
+	testing.expect_value(t, exchange_respond(&y, {status = .OK, content_length = 5}), nil)
 	body, body_copied := owned.copy_bounded(transmute([]u8)string("hello"), 5)
 	testing.expect_value(t, body_copied, nil)
 	testing.expect_value(t, exchange_submit(&y, &body), Exchange_Submit_Result.Accepted)

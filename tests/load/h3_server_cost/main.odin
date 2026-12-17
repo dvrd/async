@@ -187,7 +187,7 @@ server_handler :: proc(l: ^async.H3_Server, request: ^async.H3_Request, user: ra
 
 	if request.protocol != "" {
 		if !q.accepted {
-			if async.h3_tunnel_accept(l, request.id, 200, nil, &q.tunnel) != nil {
+			if async.h3_tunnel_accept(l, request.id, .OK, nil, &q.tunnel) != nil {
 				return .Done
 			}
 			q.accepted = true
@@ -203,7 +203,7 @@ server_handler :: proc(l: ^async.H3_Server, request: ^async.H3_Request, user: ra
 		return .Done
 	}
 	q.responded = true
-	if async.exchange_respond(&q.x, {status = 200, content_length = len(PROBE_BODY)}) != nil {
+	if async.exchange_respond(&q.x, {status = .OK, content_length = len(PROBE_BODY)}) != nil {
 		return .Done
 	}
 	if async.h3_respond(l, request.id, &q.x) != nil {
@@ -296,7 +296,7 @@ lane_exchange :: proc(c: ^Client, lane: ^Lane, path: string) -> bool {
 		if done {
 			status, _ := http3.client_response_status(x.client)
 			http3.pool_exchange_end(&x)
-			return failure == .None && status == 200
+			return failure == .None && status == .OK
 		}
 
 		if idle {

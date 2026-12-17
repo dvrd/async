@@ -24,13 +24,13 @@ h3_mutual_handler :: proc(data: rawptr, request: ^Server_Request, response: ^Ser
 		digest := request.peer_identity.certificate_sha256
 		p.valid = p.valid && (digest == p.allowed[0] || digest == p.allowed[1])
 		response^ = {
-			status = 200,
+			status = .OK,
 			body   = transmute([]u8)string("authenticated"),
 		}
 	} else {
 		p.anonymous += 1
 		response^ = {
-			status = 200,
+			status = .OK,
 			body   = transmute([]u8)string("anonymous"),
 		}
 	}

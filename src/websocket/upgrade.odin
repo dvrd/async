@@ -216,15 +216,15 @@ subprotocols_parse :: proc(value: string, out: []string) -> (int, Upgrade_Error)
 	return subprotocols_parse_into(value, out, 0)
 }
 
-upgrade_error_status :: proc(error: Upgrade_Error) -> int {
+upgrade_error_status :: proc(error: Upgrade_Error) -> http.HTTP_Status {
 	#partial switch error {
 	case .Unsupported_Version:
-		return 426
+		return .Upgrade_Required
 	case .Invalid_Protocol:
-		return 501
+		return .Not_Implemented
 	}
 
-	return 400
+	return .Bad_Request
 }
 
 upgrade_refusal_headers :: proc(error: Upgrade_Error, out: []http.Header) -> int {
@@ -337,7 +337,7 @@ upgrade_request_headers :: proc(
 }
 
 upgrade_response_headers_validate :: proc(
-	status: int,
+	status: http.HTTP_Status,
 	headers: []http.Header,
 	key: [16]u8,
 	offered: []string,
@@ -347,11 +347,11 @@ upgrade_response_headers_validate :: proc(
 	Upgrade_Error,
 ) {
 	if extended {
-		if status < 200 || status > 299 {
+		if int(status) < 200 || int(status) > 299 {
 			return {}, .Invalid_Status
 		}
 
-	} else if status != 101 {
+	} else if status != .Switching_Protocols {
 		return {}, .Invalid_Status
 	}
 

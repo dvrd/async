@@ -66,7 +66,7 @@ WS_Close :: struct {
 	clean:     bool,
 	code:      u16,
 	peer_code: u16,
-	status:    int,
+	status:    HTTP_Status,
 	error:     Error,
 	frame:     websocket.Frame_Error,
 	message:   websocket.Error,
@@ -2018,13 +2018,13 @@ ws_open_step :: proc(s: ^WS_Session) -> bool {
 		return true
 	}
 
-	status: int
+	status: HTTP_Status
 	headers: []http.Header
 	error: Error
 	if s._transport == .H3_Client {
 		t := s._h3c
 		status, headers = h3_tunnel_response(t)
-		if status == 0 {
+		if status == .None {
 			error = .Pending
 			if t._self != t {
 				error = t._error if t._error != nil else .Handle_Closed
@@ -2288,7 +2288,7 @@ WS_Accept_Policy :: struct {
 }
 
 WS_Refusal :: struct {
-	status:       int,
+	status:       HTTP_Status,
 	upgrade:      websocket.Upgrade_Error,
 	headers:      [2]http.Header,
 	header_count: int,
@@ -2326,7 +2326,7 @@ ws_accept_h1 :: proc(
 
 	protocol, refusal := ws_policy_apply(policy, upgrade)
 
-	if refusal.status != 0 {
+	if refusal.status != .None {
 		return refusal, {}
 	}
 
@@ -2381,7 +2381,7 @@ ws_accept_h2 :: proc(
 
 	protocol, refusal := ws_policy_apply(policy, upgrade)
 
-	if refusal.status != 0 {
+	if refusal.status != .None {
 		return refusal, {}
 	}
 
@@ -2401,7 +2401,7 @@ ws_accept_h2 :: proc(
 	headers: [1]http.Header
 	n := websocket.upgrade_response_headers("", ws_session_protocol(s), headers[:])
 	tunnel: H2_Tunnel
-	if error := h2_tunnel_accept(server, request.id, 200, headers[:n], &tunnel); error != nil {
+	if error := h2_tunnel_accept(server, request.id, .OK, headers[:n], &tunnel); error != nil {
 		if error != .Pending {
 			ws_session_destroy(s)
 		}
@@ -2451,7 +2451,7 @@ ws_accept_h3 :: proc(
 
 	protocol, refusal := ws_policy_apply(policy, upgrade)
 
-	if refusal.status != 0 {
+	if refusal.status != .None {
 		return refusal, {}
 	}
 
@@ -2464,7 +2464,7 @@ ws_accept_h3 :: proc(
 	headers: [1]http.Header
 	n := websocket.upgrade_response_headers("", ws_session_protocol(s), headers[:])
 	tunnel: H3_Server_Tunnel
-	if error := h3_tunnel_accept(l, request.id, 200, headers[:n], &tunnel); error != nil {
+	if error := h3_tunnel_accept(l, request.id, .OK, headers[:n], &tunnel); error != nil {
 		ws_session_destroy(s)
 		return {}, error
 	}
@@ -2504,7 +2504,7 @@ ws_policy_apply :: proc(
 	upgrade: websocket.Upgrade_Request,
 ) -> (string, WS_Refusal) {
 	if upgrade.has_origin && (policy.origin == nil || !policy.origin(upgrade.origin, policy.user)) {
-		return "", { status = 403, upgrade = .Invalid_Origin }
+		return "", { status = .Forbidden, upgrade = .Invalid_Origin }
 	}
 
 	if policy.choose_subprotocol == nil {
@@ -2514,7 +2514,7 @@ ws_policy_apply :: proc(
 	selected, ok := policy.choose_subprotocol(upgrade.subprotocols, policy.user)
 
 	if !ok {
-		return "", { status = 400, upgrade = .Unoffered_Subprotocol }
+		return "", { status = .Bad_Request, upgrade = .Unoffered_Subprotocol }
 	}
 
 	if selected == "" {
@@ -2527,7 +2527,7 @@ ws_policy_apply :: proc(
 		}
 	}
 
-	return "", { status = 400, upgrade = .Unoffered_Subprotocol }
+	return "", { status = .Bad_Request, upgrade = .Unoffered_Subprotocol }
 }
 
 WS_Client_Options :: struct {
@@ -2558,7 +2558,7 @@ WS_Dial :: struct {
 	_offered:  []string,
 	_phase:    WS_Dial_Phase,
 	_error:    Error,
-	_status:   int,
+	_status:   HTTP_Status,
 	_upgrade:  websocket.Upgrade_Error,
 	_failure:  http.Error,
 	_decode:   Coding_Decode_Error,
@@ -2783,7 +2783,7 @@ ws_dial_finish :: proc(d: ^WS_Dial, out: ^WS_Session) -> Error {
 	)
 	if failure != .None {
 		d._upgrade = failure
-		if response.status != 101 {
+		if response.status != .Switching_Protocols {
 			return ws_dial_fail(d, .Policy_Refused)
 		}
 
@@ -2858,9 +2858,9 @@ ws_dial_failure :: proc(d: ^WS_Dial) -> Error {
 	return d._error
 }
 
-ws_dial_status :: proc(d: ^WS_Dial) -> int {
+ws_dial_status :: proc(d: ^WS_Dial) -> HTTP_Status {
 	if d == nil || (d._self == d && !owner_or_idle(d._task, "ws_dial_status")) {
-		return 0
+		return .None
 	}
 
 	return d._status

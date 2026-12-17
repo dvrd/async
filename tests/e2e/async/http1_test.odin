@@ -463,7 +463,7 @@ h1_site_respond :: proc(
 	c.in_request = false
 	method := http.Method.HEAD if request.method == "HEAD" else .GET
 	assert(async.exchange_init(&c.x, method) == nil)
-	assert(async.exchange_respond(&c.x, {status = 200, headers = headers, content_length = length}) == nil)
+	assert(async.exchange_respond(&c.x, {status = .OK, headers = headers, content_length = length}) == nil)
 	if method != .HEAD {
 		for part in parts {
 			chunk, error := owned.copy_bounded(transmute([]u8)part, len(part))
@@ -479,7 +479,7 @@ h1_site_early :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn) {
 	c.in_request = false
 	allocator := runtime.heap_allocator()
 	assert(async.exchange_init(&c.x, .POST, {max_retained_bytes = 2 * H1_EARLY_PAGE}) == nil)
-	assert(async.exchange_respond(&c.x, {status = 413, content_length = H1_EARLY_PAGE}) == nil)
+	assert(async.exchange_respond(&c.x, {status = .Content_Too_Large, content_length = H1_EARLY_PAGE}) == nil)
 	page := make([]u8, H1_EARLY_PAGE, allocator)
 	defer delete(page, allocator)
 	for &b in page {
@@ -974,7 +974,7 @@ h1_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 		case .Head:
 			response: async.H1_Response
 			if response, error = async.h1_exchange_head(&c.x); error == nil {
-				result.status, result.length, result.coding = response.status, response.content_length, response.coding
+				result.status, result.length, result.coding = int(response.status), response.content_length, response.coding
 				c.step = .Body
 				continue
 			}

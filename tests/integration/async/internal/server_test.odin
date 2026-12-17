@@ -887,7 +887,7 @@ server_lockout_resume :: proc(data: rawptr) -> Resume_Result {
 	if !run.begun {
 		run.begun = true
 		handler :: proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result {
-			_ = response_text(response, 200, "hello")
+			_ = response_text(response, .OK, "hello")
 			return .Done
 		}
 		run.begin = server_begin(&run.s, &run.task, run.config, handler, run)
@@ -1021,7 +1021,7 @@ server_lockout_client_resume :: proc(data: rawptr) -> Resume_Result {
 		case 1:
 			head: Client_Response
 			if head, error = client_exchange_head(&run.x); error == nil {
-				run.status, run.protocol = head.status, head.protocol
+				run.status, run.protocol = int(head.status), head.protocol
 				run.stage = 2
 			}
 		case 2:

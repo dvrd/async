@@ -46,7 +46,7 @@ tls_h1_counter_handler :: proc(c: ^async.H1_Server, request: ^async.H1_Request, 
 		s.staging_held += 1
 	}
 	s.requests += 1
-	_, _ = async.h1_respond_bytes(c, 200, nil, transmute([]u8)string("hello"))
+	_, _ = async.h1_respond_bytes(c, .OK, nil, transmute([]u8)string("hello"))
 	return .Done
 }
 

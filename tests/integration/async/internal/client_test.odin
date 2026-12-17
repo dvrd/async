@@ -73,7 +73,7 @@ client_test_handler :: proc(r: ^Server_Request, w: ^Server_Response, user: rawpt
 		a = new(Client_Test_Answer)
 		r.user = a
 		assert(response_exchange_init(w, &a.x) == nil)
-		assert(exchange_respond(&a.x, {status = 200, content_length = 2}) == nil)
+		assert(exchange_respond(&a.x, {status = .OK, content_length = 2}) == nil)
 		chunk, copied := owned.copy_bounded(transmute([]u8)string("ok"), 2)
 		assert(copied == nil)
 		assert(exchange_submit(&a.x, &chunk) == .Accepted)
@@ -218,7 +218,7 @@ client_test_resume :: proc(data: rawptr) -> Resume_Result {
 			}
 			_ = n
 		}
-		run.statuses[run.round] = head.status
+		run.statuses[run.round] = int(head.status)
 		if run.x._conn != nil {
 			run.served[run.round] = run.x._conn.served
 		}
@@ -260,7 +260,7 @@ client_echo_handler :: proc(r: ^Server_Request, w: ^Server_Response, user: rawpt
 		case .Pending:
 			return .Waiting
 		case .EOF:
-			_ = response_bytes(w, 200, e.body[:e.n])
+			_ = response_bytes(w, .OK, e.body[:e.n])
 		}
 		free(e)
 		r.user = nil
@@ -330,7 +330,7 @@ client_upload_resume :: proc(data: rawptr) -> Resume_Result {
 		case .Head:
 			head: Client_Response
 			if head, error = client_exchange_head(&run.x); error == nil {
-				run.status, run.length = head.status, head.content_length
+				run.status, run.length = int(head.status), head.content_length
 				run.step = .Body
 			}
 		case .Body:
@@ -562,7 +562,7 @@ client_stale_resume :: proc(data: rawptr) -> Resume_Result {
 		if read == .Pending {
 			break
 		}
-		run.statuses[run.round] = head.status
+		run.statuses[run.round] = int(head.status)
 		run.errors[run.round] = read == .EOF ? nil : read
 		client_exchange_destroy(&run.x)
 		run.active = false
@@ -772,7 +772,7 @@ h3_reject_handler :: proc(user: rawptr, r: ^http3.Server_Request, response: ^htt
 	if live == s.first {
 		return .Pending
 	}
-	response^ = {status = 200, body = transmute([]u8)string("ok")}
+	response^ = {status = .OK, body = transmute([]u8)string("ok")}
 
 	return .Ready
 }
@@ -823,7 +823,7 @@ h3_retry_resume :: proc(data: rawptr) -> Resume_Result {
 		case 1:
 			head: Client_Response
 			if head, error = client_exchange_head(&run.x); error == nil {
-				run.status, run.h3 = head.status, head.protocol == .HTTP3
+				run.status, run.h3 = int(head.status), head.protocol == .HTTP3
 				run.stage = 2
 			}
 		case 2:

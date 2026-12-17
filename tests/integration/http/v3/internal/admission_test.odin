@@ -101,14 +101,14 @@ h3_full_table_evicts_an_unfinished_handshake_for_a_new_client :: proc(t: ^testin
 	pool := new(Pool)
 	defer free(pool)
 	result := admission_request(pool, port, &roots)
-	testing.expect(t, result.error == .None && result.status == 200, "the new client was shut out of a full table")
+	testing.expect(t, result.error == .None && result.status == .OK, "the new client was shut out of a full table")
 
 	other := new(Pool)
 	defer free(other)
 	second := admission_request(other, port, &roots)
-	testing.expect(t, second.error == .None && second.status == 200)
+	testing.expect(t, second.error == .None && second.status == .OK)
 	again := admission_request(pool, port, &roots)
-	testing.expect(t, again.error == .None && again.status == 200 && again.handshakes == 1)
+	testing.expect(t, again.error == .None && again.status == .OK && again.handshakes == 1)
 	pool_close(pool)
 	pool_close(other)
 	sync.atomic_store(&server.stop, true)
@@ -229,7 +229,7 @@ h3_address_at_its_limit_yields_to_a_validated_client :: proc(t: ^testing.T) {
 
 	for pool in pools[:2] {
 		result := admission_request(pool, port, &roots)
-		testing.expect(t, result.error == .None && result.status == 200)
+		testing.expect(t, result.error == .None && result.status == .OK)
 	}
 
 	third := admission_request(pools[2], port, &roots)
@@ -292,12 +292,12 @@ h3_retry_is_required_only_above_the_pressure_threshold :: proc(t: ^testing.T) {
 	direct := new(Pool)
 	defer free(direct)
 	first := admission_request(direct, port, &roots)
-	testing.expect(t, first.error == .None && first.status == 200)
+	testing.expect(t, first.error == .None && first.status == .OK)
 
 	challenged := new(Pool)
 	defer free(challenged)
 	second := admission_request(challenged, port, &roots)
-	testing.expect(t, second.error == .None && second.status == 200)
+	testing.expect(t, second.error == .None && second.status == .OK)
 	sync.atomic_store(&server.stop, true)
 	thread.join(worker)
 	unchallenged, validated := 0, 0

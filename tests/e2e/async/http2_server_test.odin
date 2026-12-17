@@ -442,7 +442,7 @@ h2e_respond :: proc(server: ^async.H2_Server, request: ^async.H2_Request, q: ^H2
 		return false
 	}
 	headers := []http.Header{{"Content-Type", "application/octet-stream"}}
-	if async.exchange_respond(&q.x, {status = status, headers = headers, content_length = length}) != nil {
+	if async.exchange_respond(&q.x, {status = async.HTTP_Status(status), headers = headers, content_length = length}) != nil {
 		return false
 	}
 	if async.h2_respond(server, request.id, &q.x) != nil {
@@ -818,7 +818,7 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 		}
 	case .Direct:
 		if !q.accepted {
-			error := async.h2_tunnel_accept(server, request.id, 200, []http.Header{{"Sec-WebSocket-Protocol", "echo"}}, &q.tunnel)
+			error := async.h2_tunnel_accept(server, request.id, .OK, []http.Header{{"Sec-WebSocket-Protocol", "echo"}}, &q.tunnel)
 			if error == .Pending {
 				return .Yield
 			}
@@ -830,7 +830,7 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 		h2e_tunnel_echo(q, &app.direct)
 	case .Step:
 		if !q.accepted {
-			error := async.h2_tunnel_accept(server, request.id, 200, nil, &q.tunnel)
+			error := async.h2_tunnel_accept(server, request.id, .OK, nil, &q.tunnel)
 			if error == .Pending {
 				return .Yield
 			}
@@ -842,7 +842,7 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 		}
 	case .Timer:
 		if !q.accepted {
-			error := async.h2_tunnel_accept(server, request.id, 200, nil, &q.tunnel)
+			error := async.h2_tunnel_accept(server, request.id, .OK, nil, &q.tunnel)
 			if error == .Pending {
 				return .Yield
 			}
@@ -1118,7 +1118,7 @@ h2e_client_sink :: proc(user: rawptr, event: ^http2.Event_Payload) {
 	#partial switch value in event {
 	case http2.Headers_Event:
 		if st := h2e_client_find(cl, value.stream); st != nil {
-			if value.kind == .Response && value.summary.status < 200 {
+			if value.kind == .Response && int(value.summary.status) < 200 {
 				st.interims += 1
 				st.interim = int(value.summary.status)
 			} else if value.kind == .Response {

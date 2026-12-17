@@ -190,7 +190,10 @@ server_request_accessors_read_each_protocol :: proc(t: ^testing.T) {
 	}
 	r := &record
 	testing.expect_value(t, request_protocol(r), Protocol.HTTP1)
-	testing.expect_value(t, request_method(r), "POST")
+	testing.expect_value(t, request_method(r), HTTP_Method.POST)
+	testing.expect_value(t, request_method_text(r), "POST")
+	testing.expect_value(t, request_method(nil), HTTP_Method.Other)
+	testing.expect_value(t, request_method(&Server_Request{}), HTTP_Method.Other)
 	testing.expect_value(t, request_path(r), "/upload?x=1")
 	testing.expect_value(t, request_authority(r), "example.invalid")
 	testing.expect_value(t, request_scheme(r), "http")
@@ -240,7 +243,7 @@ server_request_accessors_read_each_protocol :: proc(t: ^testing.T) {
 		_via = Server_H3{nil, &h3},
 	}
 	testing.expect_value(t, request_protocol(r), Protocol.HTTP3)
-	testing.expect_value(t, request_method(r), "HEAD")
+	testing.expect_value(t, request_method(r), HTTP_Method.HEAD)
 	testing.expect_value(t, request_path(r), "/h3")
 }
 
@@ -381,8 +384,8 @@ server_h1_adapter_reports_the_end_of_a_request :: proc(t: ^testing.T) {
 
 @(test)
 response_bytes_refuses_an_answered_or_closed_request :: proc(t: ^testing.T) {
-	testing.expect_value(t, response_bytes(nil, 200, nil), .Not_Initialized)
-	testing.expect_value(t, response_text(nil, 200, ""), .Not_Initialized)
+	testing.expect_value(t, response_bytes(nil, .OK, nil), .Not_Initialized)
+	testing.expect_value(t, response_text(nil, .OK, ""), .Not_Initialized)
 	testing.expect_value(t, response_trailers(nil, nil), .Not_Initialized)
 	body: Exchange_Body
 	testing.expect_value(t, response_send(nil, &body), .Not_Initialized)
@@ -391,32 +394,32 @@ response_bytes_refuses_an_answered_or_closed_request :: proc(t: ^testing.T) {
 	w := cast(^Server_Response)&record
 	testing.expect_value(t, response_send(w, nil), General_Error.Invalid_Config)
 	testing.expect_value(t, response_exchange_init(w, nil), General_Error.Invalid_Config)
-	testing.expect_value(t, response_bytes(w, 200, nil), .Not_Initialized)
+	testing.expect_value(t, response_bytes(w, .OK, nil), .Not_Initialized)
 
 	h2 := H2_Request{}
 	record = {
 		_via      = Server_H2{nil, &h2},
 		_answered = true,
 	}
-	testing.expect_value(t, response_bytes(w, 200, nil), .Wrong_Phase)
+	testing.expect_value(t, response_bytes(w, .OK, nil), .Wrong_Phase)
 	record = {
 		_via   = Server_H2{nil, &h2},
 		_owned = true,
 	}
-	testing.expect_value(t, response_text(w, 200, "again"), .Wrong_Phase)
+	testing.expect_value(t, response_text(w, .OK, "again"), .Wrong_Phase)
 	h1 := H1_Request{}
 	x: Exchange_Body
 	record = {
 		_via      = Server_H1{nil, &h1},
 		_exchange = &x,
 	}
-	testing.expect_value(t, response_bytes(w, 200, nil), .Wrong_Phase)
+	testing.expect_value(t, response_bytes(w, .OK, nil), .Wrong_Phase)
 
 	h2.closed = true
 	record = {
 		_via = Server_H2{nil, &h2},
 	}
-	testing.expect_value(t, response_text(w, 200, "late"), .Handle_Closed)
+	testing.expect_value(t, response_text(w, .OK, "late"), .Handle_Closed)
 	testing.expect(t, !record._owned && record._answer.state == .Uninitialized, "nothing was kept")
 }
 
@@ -868,7 +871,7 @@ server_ws_refuse_owns_only_what_it_sent :: proc(t: ^testing.T) {
 	record := Server_Request {
 		_via = Server_H2{nil, &h2},
 	}
-	sent := server_ws_refuse(cast(^Server_Response)&record, {status = 400})
+	sent := server_ws_refuse(cast(^Server_Response)&record, {status = .Bad_Request})
 	testing.expect(t, sent != nil, "h2_respond on no server refuses the answer")
 	testing.expect_value(t, sent, Error(.Not_Initialized))
 	testing.expect(t, !record._owned, "a refusal that was not sent is not owned")

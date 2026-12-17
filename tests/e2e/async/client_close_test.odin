@@ -596,7 +596,7 @@ cc_warm :: proc(run: ^CC_Runner, j: ^CC_Job) -> bool {
 		if error == .Pending {
 			return false
 		}
-		if error != nil || head.status != 204 {
+		if error != nil || head.status != .No_Content {
 			cc_warm_fail(j, error if error != nil else async.General_Error.Invalid_Config)
 			return false
 		}
@@ -689,7 +689,7 @@ cc_step :: proc(run: ^CC_Runner, j: ^CC_Job) {
 			cc_end(j, error)
 			return
 		}
-		j.head, j.status = true, head.status
+		j.head, j.status = true, int(head.status)
 		j.headed = time.tick_now()
 		if j.hold {
 			_, j.late_write = async.client_exchange_write(&j.x, run.upload[:1])
@@ -1008,7 +1008,7 @@ cs_resume :: proc(data: rawptr) -> async.Resume_Result {
 	for !run.ended {
 		head, error := async.client_exchange_head(&run.x)
 		if error == nil {
-			run.status = head.status
+			run.status = int(head.status)
 			n: int
 			n, error = async.client_exchange_read(&run.x, run.body[run.body_n:])
 			run.body_n += n

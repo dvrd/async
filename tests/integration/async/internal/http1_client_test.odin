@@ -191,7 +191,7 @@ h1_client_resume :: proc(data: rawptr) -> Resume_Result {
 			response: H1_Response
 			response, error = h1_exchange_head(&c.x)
 			if error == nil {
-				c.status, c.length, c.coding = response.status, response.content_length, response.coding
+				c.status, c.length, c.coding = int(response.status), response.content_length, response.coding
 				for header in response.headers {
 					if strings.equal_fold(header.name, "Content-Encoding") {
 						c.encodings += 1

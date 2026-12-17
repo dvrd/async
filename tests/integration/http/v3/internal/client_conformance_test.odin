@@ -232,7 +232,7 @@ h3_client_conformance_relay :: proc(t: ^testing.T) {
 		case .VN_Ignore:
 			testing.expectf(
 				t,
-				result.error == .None && result.status == 200 && r.vn_sent == 2 && r.forwarded > 0,
+				result.error == .None && result.status == .OK && r.vn_sent == 2 && r.forwarded > 0,
 				"%v: error=%v status=%d reason=%s vn=%d",
 				mode,
 				result.error,
@@ -244,7 +244,7 @@ h3_client_conformance_relay :: proc(t: ^testing.T) {
 		case .VN_Abort:
 			testing.expectf(
 				t,
-				result.error == .Protocol && reason == "version negotiation" && !result.sent && result.status == 0,
+				result.error == .Protocol && reason == "version negotiation" && !result.sent && result.status == .None,
 				"%v: error=%v reason=%s sent=%v status=%d",
 				mode,
 				result.error,
@@ -258,7 +258,7 @@ h3_client_conformance_relay :: proc(t: ^testing.T) {
 		case .Coalesce:
 			testing.expectf(
 				t,
-				result.error == .None && result.status == 200 && r.coalesced && r.prefixed,
+				result.error == .None && result.status == .OK && r.coalesced && r.prefixed,
 				"%v: error=%v status=%d reason=%s coalesced=%v prefixed=%v",
 				mode,
 				result.error,

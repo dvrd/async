@@ -48,7 +48,7 @@ application_handler :: proc(user: rawptr, r: ^Server_Request, out: ^Server_Respo
 
 		p.valid = p.valid && valid
 		out^ = {
-			status = 201,
+			status = .Created,
 			headers = p.headers[:],
 			stream = {data = p, next = proc(data: rawptr, dst: []u8) -> (int, Stream_Status) {
 					p := cast(^Application_Probe)data
@@ -65,7 +65,7 @@ application_handler :: proc(user: rawptr, r: ^Server_Request, out: ^Server_Respo
 	}
 
 	out^ = {
-		status  = 404,
+		status  = .Not_Found,
 		body    = transmute([]u8)string("not found"),
 		headers = p.headers[:],
 	}
@@ -270,7 +270,7 @@ application_loopback :: proc(t: ^testing.T, loss: bool, use_dynamic: bool = fals
 	sync.atomic_store(&server.stop, true)
 	thread.join(worker)
 	testing.expect_value(t, uploaded.error, .None)
-	testing.expect_value(t, uploaded.status, 201)
+	testing.expect_value(t, uploaded.status, .Created)
 	testing.expect_value(t, uploaded.body_len, 5000)
 	testing.expect_value(t, upload_at, 5000)
 
@@ -298,7 +298,7 @@ application_loopback :: proc(t: ^testing.T, loss: bool, use_dynamic: bool = fals
 	}
 
 	testing.expect_value(t, result.error, .None)
-	testing.expect_value(t, result.status, 404)
+	testing.expect_value(t, result.status, .Not_Found)
 	testing.expect(t, result.sent && string(result.body[:result.body_len]) == "not found")
 	cookies := 0
 

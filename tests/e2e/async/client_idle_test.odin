@@ -109,7 +109,7 @@ US_LATE_BODY :: 2500 * time.Millisecond
 us_late_body :: proc(r: ^async.Server_Request, w: ^async.Server_Response, q: ^US_Req) -> async.Resume_Result {
 	if !q.streaming {
 		assert(async.response_exchange_init(w, &q.x) == nil)
-		assert(async.exchange_respond(&q.x, {status = 200, content_length = 100}) == nil)
+		assert(async.exchange_respond(&q.x, {status = .OK, content_length = 100}) == nil)
 		chunk, copied := async.owned_copy_bounded(transmute([]u8)string("part\n"), 5)
 		assert(copied == nil)
 		assert(async.exchange_submit(&q.x, &chunk) == .Accepted)

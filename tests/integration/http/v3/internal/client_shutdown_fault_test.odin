@@ -118,7 +118,7 @@ goaway_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Respo
 	}
 
 	response^ = {
-		status = 200,
+		status = .OK,
 		body   = transmute([]u8)string("http-ok"),
 	}
 
@@ -275,7 +275,7 @@ h3_client_goaway_faults :: proc(t: ^testing.T) {
 			goaway, have := result.goaway.?
 			testing.expectf(
 				t,
-				result.error == .None && result.status == 200 && have && goaway == 4,
+				result.error == .None && result.status == .OK && have && goaway == 4,
 				"%v: error=%v status=%d goaway=%v reason=%s",
 				fault,
 				result.error,
@@ -284,7 +284,7 @@ h3_client_goaway_faults :: proc(t: ^testing.T) {
 				reason,
 			)
 		case .Graceful:
-			testing.expectf(t, result.error == .None && result.status == 200, "%v: error=%v", fault, result.error)
+			testing.expectf(t, result.error == .None && result.status == .OK, "%v: error=%v", fault, result.error)
 			pool_drain(pool)
 			deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 
