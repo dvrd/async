@@ -190,9 +190,6 @@ fn parse_args() -> Config {
 }
 
 fn target(c: &Config, i: usize) -> SocketAddr {
-    if c.proto == Proto::H3 {
-        return SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), c.port);
-    }
     let host = 1 + (i % c.targets as usize) as u8;
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, host)), c.port)
 }
