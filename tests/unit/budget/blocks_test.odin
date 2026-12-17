@@ -1160,3 +1160,78 @@ a_growing_pool_takes_a_unit_block_by_block :: proc(t: ^testing.T) {
 	block_give_all(&pool, unit[:])
 	testing.expect_value(t, block_pool_out(&pool), 0)
 }
+
+@(test)
+an_ordered_wait_wakes_no_one_while_the_waiter_whose_turn_it_is_is_woken :: proc(t: ^testing.T) {
+	shared := fixed_region(2, 64)
+	defer fixed_region_free(shared)
+	e := new(Empty_Shards, rt.heap_allocator())
+	defer free(e, rt.heap_allocator())
+	empty_shards(e)
+	log: Wake_Log
+	first, second, third: Logged_Waiter
+	logged_waiter(&first, &log, 1)
+	logged_waiter(&second, &log, 2)
+	logged_waiter(&third, &log, 3)
+	testing.expect(t, block_pool_wait(&e.pools[0], &first.waiter, 2, ordered = true), "first queued")
+	testing.expect(t, block_pool_wait(&e.pools[1], &second.waiter, 2, ordered = true), "second queued")
+	testing.expect(t, block_pool_wait(&e.pools[2], &third.waiter, 2, ordered = true), "third queued")
+
+	link, count := block_slots_thread(shared, 64)
+	testing.expect_value(t, count, 2)
+	block_overflow_put(&e.overflow, link, link.next, 2)
+	testing.expect_value(t, log.count, 1)
+	testing.expect_value(t, log.order[0], 1)
+
+	for _ in 0 ..< 8 {
+		testing.expect(t, block_pool_wait(&e.pools[1], &second.waiter, 2, ordered = true), "not its turn")
+		testing.expect(t, block_pool_wait(&e.pools[2], &third.waiter, 2, ordered = true), "nor this")
+	}
+	testing.expect_value(t, log.count, 1)
+	testing.expect_value(t, e.overflow.spares, 2)
+
+	testing.expect(t, block_pool_turn(&e.pools[0], &first.waiter), "the woken waiter's turn")
+	testing.expect(t, block_pool_has(&e.pools[0], 2), "both blocks within reach")
+	blocks: [2][^]u8
+	testing.expect_value(t, block_take_all(&e.pools[0], blocks[:]), nil)
+	block_pool_wait_end(&e.pools[0], &first.waiter)
+	testing.expect_value(t, log.count, 1)
+	block_give_all(&e.pools[0], blocks[:])
+	testing.expect_value(t, log.count, 2)
+	testing.expect_value(t, log.order[1], 2)
+	block_pool_wait_end(&e.pools[1], &second.waiter)
+	testing.expect_value(t, log.count, 3)
+	testing.expect_value(t, log.order[2], 3)
+	block_pool_wait_end(&e.pools[2], &third.waiter)
+	for &p in e.pools do block_pool_destroy(&p)
+}
+
+@(test)
+an_overflow_counts_its_queued_waiters_by_class :: proc(t: ^testing.T) {
+	e := new(Empty_Shards, rt.heap_allocator())
+	defer free(e, rt.heap_allocator())
+	empty_shards(e)
+	log: Wake_Log
+	waiters: [3]Logged_Waiter
+	for &w, i in waiters {
+		logged_waiter(&w, &log, i)
+		w.waiter.class = 0 if i < 2 else 1
+	}
+	testing.expect(t, block_pool_wait(&e.pools[0], &waiters[0].waiter, 1, ordered = true), "queued")
+	testing.expect(t, block_pool_wait(&e.pools[1], &waiters[1].waiter, 1, ordered = true), "queued")
+	testing.expect_value(t, e.overflow.classes, [BLOCK_WAIT_CLASSES]int{2, 0})
+	skip :: proc(waiter: ^Block_Waiter) -> bool { return false }
+	act :: proc(waiter: ^Block_Waiter) {}
+	testing.expect(t, !block_pool_newest(&e.pools[0], 1, skip, act), "no newcomer to shed")
+	testing.expect(t, block_pool_wait(&e.pools[2], &waiters[2].waiter, 1, ordered = true), "queued")
+	testing.expect_value(t, e.overflow.classes, [BLOCK_WAIT_CLASSES]int{2, 1})
+	testing.expect(t, block_pool_newest(&e.pools[0], 1, skip, act), "the newcomer found")
+	testing.expect_value(t, block_pool_wake(&e.pools[0], 1), 1)
+	testing.expect_value(t, e.overflow.classes, [BLOCK_WAIT_CLASSES]int{1, 1})
+	block_pool_wait_end(&e.pools[2], &waiters[2].waiter)
+	testing.expect_value(t, e.overflow.classes, [BLOCK_WAIT_CLASSES]int{1, 0})
+	block_pool_wait_end(&e.pools[0], &waiters[0].waiter)
+	block_pool_wait_end(&e.pools[1], &waiters[1].waiter)
+	testing.expect_value(t, e.overflow.classes, [BLOCK_WAIT_CLASSES]int{0, 0})
+	for &p in e.pools do block_pool_destroy(&p)
+}

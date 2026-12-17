@@ -68,6 +68,8 @@ Block_Overflow :: struct {
 	pools:       []Block_Pool,
 	tickets:     u64,
 	waiting:     int,
+	ordered:     bool,
+	classes:     [BLOCK_WAIT_CLASSES]int,
 }
 
 Block_Pool_Config :: struct {
@@ -218,6 +220,11 @@ block_overflow_put :: proc(
 }
 
 block_overflow_wake :: proc(overflow: ^Block_Overflow, count: int) {
+	if sync.atomic_load(&overflow.ordered) {
+		block_overflow_wake_turn(overflow)
+		return
+	}
+
 	woken := 0
 
 	for _ in 0 ..< count * (len(overflow.pools) + 1) {
@@ -235,6 +242,34 @@ block_overflow_wake :: proc(overflow: ^Block_Overflow, count: int) {
 		if least == nil do return
 		woken += block_pool_wake(least, 1)
 	}
+}
+
+block_overflow_wake_turn :: proc(overflow: ^Block_Overflow) {
+	if sync.atomic_load(&overflow.waiting) == 0 do return
+	least: ^Block_Pool
+	queued, woken := max(u64), max(u64)
+
+	for &pool in overflow.pools {
+		ticket := sync.atomic_load(&pool.first_ticket)
+
+		if ticket < queued {
+			queued, least = ticket, &pool
+		}
+
+		woken = min(woken, sync.atomic_load(&pool.first_woken))
+	}
+
+	if least == nil || woken < queued do return
+	block_pool_wake(least, 1)
+}
+
+block_pool_wake_more :: proc(pool: ^Block_Pool, count: int) {
+	if pool.overflow != nil && sync.atomic_load(&pool.overflow.ordered) {
+		block_overflow_wake_turn(pool.overflow)
+		return
+	}
+
+	block_pool_wake(pool, count)
 }
 
 block_overflow_give :: proc(overflow: ^Block_Overflow, link: ^Block_Link) {
@@ -287,7 +322,7 @@ block_pool_gather :: proc(pool: ^Block_Pool, need: int) -> bool {
 		surplus := pool.spares - need
 
 		if stolen > 0 && surplus > 0 && sync.atomic_load(&pool.waiting) > 0 {
-			block_pool_wake(pool, min(stolen, surplus))
+			block_pool_wake_more(pool, min(stolen, surplus))
 		}
 	}
 
@@ -302,6 +337,7 @@ block_pool_wait :: proc(
 ) -> bool {
 	assert(pool.fixed)
 	assert(waiter.wake != nil)
+	if ordered && pool.overflow != nil do sync.atomic_store(&pool.overflow.ordered, true)
 	sync.mutex_lock(&pool.wait_mu)
 	if !waiter.queued {
 		if waiter.ticket == 0 do waiter.ticket = block_pool_ticket(pool, waiter.class)
@@ -316,7 +352,7 @@ block_pool_wait :: proc(
 		waiter.next = at^
 		at^ = waiter
 		waiter.queued = true
-		block_pool_waiting(pool, 1)
+		block_pool_waiting(pool, 1, waiter.ticket)
 		block_pool_publish(pool)
 	}
 
@@ -340,23 +376,25 @@ block_pool_wake_ahead :: proc(
 	waiter: ^Block_Waiter,
 	returned, overflowed: bool,
 ) {
-	sync.mutex_lock(&pool.wait_mu)
-	behind := pool.waiter != nil && pool.waiter != waiter
-	sync.mutex_unlock(&pool.wait_mu)
+	if pool.overflow == nil {
+		sync.mutex_lock(&pool.wait_mu)
+		behind := pool.waiter != nil && pool.waiter != waiter
+		sync.mutex_unlock(&pool.wait_mu)
 
-	if behind && (pool.spares > 0 || returned) do block_pool_wake(pool, 1)
-	if pool.overflow == nil do return
+		if behind && (pool.spares > 0 || returned) do block_pool_wake(pool, 1)
+		return
+	}
 
 	for &other in pool.overflow.pools {
 		if &other != pool && sync.atomic_load(&other.least) < waiter.ticket {
 			block_pool_spill_gathered(pool)
-			if overflowed || sync.atomic_load(&pool.overflow.spares) > 0 {
-				block_overflow_wake(pool.overflow, 1)
-			}
-
-			return
+			break
 		}
 	}
+
+	spares := pool.spares > 0 || sync.atomic_load(&pool.overflow.spares) > 0
+
+	if spares || returned || overflowed do block_overflow_wake_turn(pool.overflow)
 }
 
 block_pool_turn :: proc(pool: ^Block_Pool, waiter: ^Block_Waiter) -> bool {
@@ -392,6 +430,10 @@ block_pool_newest :: proc(
 	act: proc(waiter: ^Block_Waiter),
 ) -> bool {
 	pools := pool.overflow.pools if pool.overflow != nil else ([^]Block_Pool)(pool)[:1]
+
+	if pool.overflow != nil && sync.atomic_load(&pool.overflow.classes[class]) == 0 {
+		return false
+	}
 
 	for _ in 0 ..< 2 {
 		newest: ^Block_Pool
@@ -430,9 +472,13 @@ block_ticket_class :: proc(ticket: u64) -> u8 {
 	return u8(ticket / BLOCK_CLASS_TICKETS)
 }
 
-block_pool_waiting :: proc(pool: ^Block_Pool, delta: int) {
+block_pool_waiting :: proc(pool: ^Block_Pool, delta: int, ticket: u64) {
 	sync.atomic_add(&pool.waiting, delta)
-	if pool.overflow != nil do sync.atomic_add(&pool.overflow.waiting, delta)
+	if pool.overflow != nil {
+		sync.atomic_add(&pool.overflow.waiting, delta)
+		sync.atomic_add(&pool.overflow.classes[block_ticket_class(ticket)], delta)
+	}
+
 	first := pool.waiter.ticket if pool.waiter != nil else max(u64)
 	sync.atomic_store(&pool.first_ticket, first)
 }
@@ -485,7 +531,7 @@ block_pool_unwait :: proc(pool: ^Block_Pool, waiter: ^Block_Waiter) -> (dequeued
 
 	at^ = waiter.next
 	waiter.next, waiter.queued = nil, false
-	block_pool_waiting(pool, -1)
+	block_pool_waiting(pool, -1, waiter.ticket)
 	return true
 }
 
@@ -496,6 +542,11 @@ block_pool_wait_end :: proc(pool: ^Block_Pool, waiter: ^Block_Waiter) {
 	waiter.ticket = 0
 	block_pool_spill_gathered(pool)
 	if !woken do return
+	if pool.overflow != nil && sync.atomic_load(&pool.overflow.ordered) {
+		if sync.atomic_load(&pool.overflow.spares) > 0 do block_overflow_wake_turn(pool.overflow)
+		return
+	}
+
 	if sync.atomic_load(&pool.waiting) > 0 {
 		home := pool.spares > 0 || sync.atomic_load(&pool.returned) != nil
 
@@ -519,7 +570,7 @@ block_pool_wake :: proc(pool: ^Block_Pool, count: int) -> int {
 		waiter := pool.waiter
 		pool.waiter = waiter.next
 		waiter.next, waiter.queued = nil, false
-		block_pool_waiting(pool, -1)
+		block_pool_waiting(pool, -1, waiter.ticket)
 		block_pool_woke(pool, waiter)
 		block_pool_publish(pool)
 		if waiter.wake(waiter.user) {
