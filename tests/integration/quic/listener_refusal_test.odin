@@ -45,7 +45,7 @@ refusal_listen :: proc(s: ^quic.Listener, port: int) -> int {
 
 		n := copy(batch[0].bytes, probe.datagram)
 		probe.datagram = nil
-		quic.receive_batch_put(&batch[0], n, probe.from, {}, nil)
+		quic.receive_batch_put(&batch[0], n, probe.from, nil, {}, nil)
 
 		return 1, nil
 	}
@@ -59,6 +59,7 @@ refusal_listen :: proc(s: ^quic.Listener, port: int) -> int {
 		socket: net.UDP_Socket,
 		view: quic.Packet_View,
 		peer: net.Endpoint,
+		local: net.Address,
 		datagram_size: int,
 		reset: ^quic.Reset_Secrets,
 		shard: Maybe(u8),
@@ -88,13 +89,14 @@ refusal_listen :: proc(s: ^quic.Listener, port: int) -> int {
 		user: rawptr,
 		packet: []u8,
 		from: net.Endpoint,
+		local: net.Address,
 		metadata: net.UDP_Metadata,
 		admission: quic.Retry_Admission,
 	) {
 		probe := refusal_probe
 		tick, wall := quic.turn_begin()
 		quic.turn_end(probe.tick, probe.wall)
-		_ = quic.listener_refuse_stateless(cast(^quic.Listener)user, packet, from)
+		_ = quic.listener_refuse_stateless(cast(^quic.Listener)user, packet, from, local)
 		quic.turn_end(tick, wall)
 	}
 	s.hooks.address_count = proc(user: rawptr, mark: u32) -> int {

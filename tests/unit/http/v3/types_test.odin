@@ -222,16 +222,16 @@ version_negotiation_reply_refuses_what_needs_no_answer :: proc(t: ^testing.T) {
 	unused := net.UDP_Socket(-1)
 	peer := net.Endpoint{net.IP4_Loopback, 4433}
 
-	testing.expect(t, !version_negotiation_reply(unused, peer, vn_test_datagram(buffer[:], 1, 1200)))
-	testing.expect(t, !version_negotiation_reply(unused, peer, vn_test_datagram(buffer[:], 0, 1200)))
-	testing.expect(t, !version_negotiation_reply(unused, peer, vn_test_datagram(buffer[:], 0x1a2a3a4a, 1199)))
-	testing.expect(t, !version_negotiation_reply(unused, peer, buffer[:4]))
+	testing.expect(t, !version_negotiation_reply(unused, peer, nil, vn_test_datagram(buffer[:], 1, 1200)))
+	testing.expect(t, !version_negotiation_reply(unused, peer, nil, vn_test_datagram(buffer[:], 0, 1200)))
+	testing.expect(t, !version_negotiation_reply(unused, peer, nil, vn_test_datagram(buffer[:], 0x1a2a3a4a, 1199)))
+	testing.expect(t, !version_negotiation_reply(unused, peer, nil, buffer[:4]))
 
 	short := vn_test_datagram(buffer[:], 0x1a2a3a4a, 1200)
 	short[0] = 0x40
-	testing.expect(t, !version_negotiation_reply(unused, peer, short))
+	testing.expect(t, !version_negotiation_reply(unused, peer, nil, short))
 
-	testing.expect(t, !version_negotiation_reply(unused, peer, vn_test_datagram(buffer[:], 0x1a2a3a4a, 1200)))
+	testing.expect(t, !version_negotiation_reply(unused, peer, nil, vn_test_datagram(buffer[:], 0x1a2a3a4a, 1200)))
 }
 
 vn_test_view :: proc(packet: []u8, destination, source: []u8, versions: []u32) -> quic.Packet_View {

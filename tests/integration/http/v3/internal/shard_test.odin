@@ -38,7 +38,7 @@ shard_receive :: proc(
 				sync.atomic_store(&pair.steer, 1 - steer)
 			}
 
-			quic.receive_batch_put(&batch[0], n, from, metadata, e)
+			quic.receive_batch_put(&batch[0], n, from, nil, metadata, e)
 			return 1, nil
 		}
 	}
@@ -51,11 +51,12 @@ shard_forward :: proc(
 	shard: int,
 	packet: []u8,
 	from: net.Endpoint,
+	local: net.Address,
 	metadata: net.UDP_Metadata,
 ) -> bool {
 	pair := shard_pair
 	sync.atomic_add(&pair.forwarded, 1)
-	_ = quic.listener_deliver(&pair.servers[shard].ln, packet, from, metadata)
+	_ = quic.listener_deliver(&pair.servers[shard].ln, packet, from, local, metadata)
 	return true
 }
 

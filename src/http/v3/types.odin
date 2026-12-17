@@ -240,9 +240,10 @@ pool_init :: proc(
 version_negotiation_reply :: proc(
 	socket: net.UDP_Socket,
 	peer: net.Endpoint,
+	local: net.Address,
 	datagram: []u8,
 ) -> bool {
-	return quic.version_negotiation_reply(socket, peer, datagram)
+	return quic.version_negotiation_reply(socket, peer, local, datagram)
 }
 
 client_receive_version_negotiation :: proc(c: ^Client, view: quic.Packet_View) -> bool {

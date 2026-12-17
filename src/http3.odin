@@ -599,6 +599,7 @@ h3_forward :: proc(
 	shard: int,
 	packet: []u8,
 	from: net.Endpoint,
+	local: net.Address,
 	metadata: net.UDP_Metadata,
 ) -> bool {
 	l := cast(^H3_Server)user
@@ -616,7 +617,7 @@ h3_forward :: proc(
 		return false
 	}
 
-	if quic.listener_deliver(&target._live.ln, packet, from, metadata) {
+	if quic.listener_deliver(&target._live.ln, packet, from, local, metadata) {
 		_ = signal_wake(target._signal)
 	}
 

@@ -1181,7 +1181,7 @@ live_step :: proc(state: ^Live) -> bool {
 	inv, ie := quic.invariant_decode(buf[:n])
 
 	if ie == .None && inv.long_header && inv.version != 0 && inv.version != 1 {
-		_ = version_negotiation_reply(state.socket, from, buf[:n])
+		_ = version_negotiation_reply(state.socket, from, state.local, buf[:n])
 		return !state.dead
 	}
 
@@ -1245,7 +1245,12 @@ live_ingest :: proc(state: ^Live, datagram: []u8) {
 
 		if err == .Unsupported_Version {
 			if state.have_peer {
-				_ = version_negotiation_reply(state.socket, state.peer, datagram[at:])
+				_ = version_negotiation_reply(
+					state.socket,
+					state.peer,
+					state.local,
+					datagram[at:],
+				)
 			}
 
 			return
@@ -2113,7 +2118,7 @@ live_send_datagram :: proc(state: ^Live, payload: []u8, budget: ^int) -> bool {
 	}
 
 	mark := handshake_ecn_mark(&state.handshake_ecn, level)
-	wrote, werr := net.send_udp_ecn(state.socket, payload, state.peer, mark)
+	wrote, werr := quic.socket_send_from(state.socket, payload, state.peer, state.local, mark)
 
 	if werr == .Would_Block {
 		return false
@@ -3185,8 +3190,8 @@ listener_evict_candidate :: proc(s: ^Server, newcomer_validated: bool = true) ->
 	return quic.listener_evict_candidate(&s.ln, newcomer_validated)
 }
 
-listener_refuse :: proc(s: ^Server, packet: []u8, from: net.Endpoint) {
-	_ = quic.listener_refuse_stateless(&s.ln, packet, from)
+listener_refuse :: proc(s: ^Server, packet: []u8, from: net.Endpoint, local: net.Address) {
+	_ = quic.listener_refuse_stateless(&s.ln, packet, from, local)
 }
 
 server_evict :: proc(user: rawptr, conn: ^quic.Server_Conn) {
@@ -3526,6 +3531,7 @@ server_accept :: proc(
 server_bound :: proc(conn: ^quic.Server_Conn) {
 	p := live_of(conn)
 	p.admitted_us = transport_now_us()
+	p.pending_output.local = conn.local
 	handshake_ecn_init(&p.handshake_ecn, p.config.ecn, p.ecn_capable)
 
 	if s := p.server; s != nil && s.by_serial != nil {
@@ -3550,10 +3556,11 @@ server_refuse :: proc(
 	user: rawptr,
 	packet: []u8,
 	from: net.Endpoint,
+	local: net.Address,
 	metadata: net.UDP_Metadata,
 	admission: quic.Retry_Admission,
 ) {
-	listener_refuse(cast(^Server)user, packet, from)
+	listener_refuse(cast(^Server)user, packet, from, local)
 }
 
 server_close_refused :: proc(conn: ^quic.Server_Conn) {

@@ -153,7 +153,7 @@ batch_send :: proc(
 
 	when ODIN_OS == .Linux {
 		if b.count > 1 && !sync.atomic_load(&udp_segmentation_refused) {
-			switch batch_send_segmented(socket, b) {
+			switch batch_send_segmented(socket, b, pending.local) {
 			case .Sent:
 				quic.output_sent(transport, transport_now_us(), b.eliciting)
 				return true
@@ -247,48 +247,35 @@ segmented_failure :: proc(errno: posix.Errno, segment: int) -> Segmented_Result 
 when ODIN_OS == .Linux {
 	SOL_UDP :: 17
 	UDP_SEGMENT :: 103
-	IP_TOS :: 1
-	IPV6_TCLASS :: 67
 
-	Control_Int :: struct {
-		length:      uint,
-		level, kind: i32,
-		value:       i32,
-		_:           i32,
-	}
-
-	batch_send_segmented :: proc(socket: net.UDP_Socket, b: ^Datagram_Batch) -> Segmented_Result {
+	batch_send_segmented :: proc(
+		socket: net.UDP_Socket,
+		b: ^Datagram_Batch,
+		local: net.Address,
+	) -> Segmented_Result {
 		address, length := batch_sockaddr(b.peer)
 		iov := posix.iovec {
 			iov_base = raw_data(b.bytes[:]),
 			iov_len  = uint(b.used),
 		}
 
-		control: [2]Control_Int
-		control[0] = {
-			length = 18,
-			level  = SOL_UDP,
-			kind   = UDP_SEGMENT,
-			value  = i32(b.sizes[0]),
-		}
-
-		controls := 1
+		control: [quic.CONTROL_RECEIVE_WORDS]u64
+		control_bytes := (cast([^]u8)(&control))[:size_of(control)]
+		segment := u16(b.sizes[0])
+		used := quic.control_put(
+			control_bytes,
+			0,
+			SOL_UDP,
+			UDP_SEGMENT,
+			(cast([^]u8)(&segment))[:size_of(segment)],
+		)
 
 		if b.ecn != .Not_ECT {
-			level, kind := i32(posix.IPPROTO_IP), i32(IP_TOS)
+			used += quic.control_put_ecn(control_bytes, used, b.peer, b.ecn)
+		}
 
-			if ip, is6 := b.peer.address.(net.IP6_Address); is6 && !ip6_mapped(ip) {
-				level, kind = i32(posix.IPPROTO_IPV6), i32(IPV6_TCLASS)
-			}
-
-			control[1] = {
-				length = 20,
-				level  = level,
-				kind   = kind,
-				value  = i32(b.ecn),
-			}
-
-			controls = 2
+		if local != nil {
+			used += quic.control_put_source(control_bytes, used, local, b.peer)
 		}
 
 		message := posix.msghdr {
@@ -297,7 +284,7 @@ when ODIN_OS == .Linux {
 			msg_iov        = &iov,
 			msg_iovlen     = 1,
 			msg_control    = &control,
-			msg_controllen = uint(controls * size_of(Control_Int)),
+			msg_controllen = uint(used),
 		}
 
 		sent := posix.sendmsg(posix.FD(socket), &message, {})
@@ -311,10 +298,6 @@ when ODIN_OS == .Linux {
 		}
 
 		return segmented_failure(posix.errno(), b.sizes[0])
-	}
-
-	ip6_mapped :: proc(ip: net.IP6_Address) -> bool {
-		return ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] == 0 && ip[4] == 0 && ip[5] == 0xffff
 	}
 
 	batch_sockaddr :: proc(peer: net.Endpoint) -> (posix.sockaddr_storage, posix.socklen_t) {

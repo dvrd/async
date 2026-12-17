@@ -1098,14 +1098,14 @@ h3_forward_refuses_a_listener_that_is_not_running :: proc(t: ^testing.T) {
 	defer free(first)
 	packet := [4]u8{0x40, 1, 2, 3}
 
-	testing.expect(t, !h3_forward(first, 1, packet[:], {}, {}), "no table yet")
+	testing.expect(t, !h3_forward(first, 1, packet[:], {}, nil, {}), "no table yet")
 
 	shards: [3]^H3_Server
 	first._first = first
 	first._shards = shards[:]
 	shards[0] = first
-	testing.expect(t, !h3_forward(first, 1, packet[:], {}, {}), "never started")
-	testing.expect(t, !h3_forward(first, 2, packet[:], {}, {}), "left")
+	testing.expect(t, !h3_forward(first, 1, packet[:], {}, nil, {}), "never started")
+	testing.expect(t, !h3_forward(first, 2, packet[:], {}, nil, {}), "left")
 }
 
 @(test)

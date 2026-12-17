@@ -222,28 +222,28 @@ listener_inbox_keeps_order_and_drops_when_full :: proc(t: ^testing.T) {
 	s.inbox = inbox
 	buf: [CONNECTION_MAX_DATAGRAM]u8
 
-	_, _, _, taken := listener_inbox_take(&s, buf[:])
+	_, _, _, _, taken := listener_inbox_take(&s, buf[:])
 	testing.expect(t, !taken)
 
 	for i in 0 ..< LISTENER_INBOX {
 		packet := [3]u8{u8(i), 1, 2}
 		from := net.Endpoint{net.IP4_Loopback, 1000 + i}
-		testing.expect(t, listener_deliver(&s, packet[:], from, {}))
+		testing.expect(t, listener_deliver(&s, packet[:], from, nil, {}))
 	}
 
-	testing.expect(t, !listener_deliver(&s, []u8{9}, {}, {}))
+	testing.expect(t, !listener_deliver(&s, []u8{9}, {}, nil, {}))
 	too_big: [CONNECTION_MAX_RECEIVE + 1]u8
-	_, _, _, taken = listener_inbox_take(&s, buf[:])
+	_, _, _, _, taken = listener_inbox_take(&s, buf[:])
 	testing.expect(t, taken)
-	testing.expect(t, !listener_deliver(&s, too_big[:], {}, {}))
+	testing.expect(t, !listener_deliver(&s, too_big[:], {}, nil, {}))
 
 	for i in 1 ..< LISTENER_INBOX {
-		n, from, _, ok := listener_inbox_take(&s, buf[:])
+		n, from, _, _, ok := listener_inbox_take(&s, buf[:])
 		testing.expect(t, ok && n == 3 && buf[0] == u8(i))
 		testing.expect_value(t, from.port, 1000 + i)
 	}
 
-	_, _, _, taken = listener_inbox_take(&s, buf[:])
+	_, _, _, _, taken = listener_inbox_take(&s, buf[:])
 	testing.expect(t, !taken)
 }
 
@@ -259,6 +259,7 @@ forward_probe :: proc(
 	shard: int,
 	packet: []u8,
 	from: net.Endpoint,
+	local: net.Address,
 	metadata: net.UDP_Metadata,
 ) -> bool {
 	probe := cast(^Forward_Probe)user
@@ -284,28 +285,28 @@ listener_forwards_ids_marked_for_another_shard :: proc(t: ^testing.T) {
 	view.invariant.destination_id = cid[:]
 	packet := [5]u8{}
 
-	testing.expect(t, listener_forward(&s, view, packet[:], {}, {}))
+	testing.expect(t, listener_forward(&s, view, packet[:], {}, nil, {}))
 	testing.expect(t, probe.calls == 1 && probe.shard == 2 && probe.n == 5)
 
 	cid[LISTENER_SHARD_BYTE] = 1
-	testing.expect(t, !listener_forward(&s, view, packet[:], {}, {}))
+	testing.expect(t, !listener_forward(&s, view, packet[:], {}, nil, {}))
 	cid[LISTENER_SHARD_BYTE] = 3
-	testing.expect(t, !listener_forward(&s, view, packet[:], {}, {}))
+	testing.expect(t, !listener_forward(&s, view, packet[:], {}, nil, {}))
 	cid[LISTENER_SHARD_BYTE] = 0
 	view.invariant.destination_id = cid[:8]
-	testing.expect(t, !listener_forward(&s, view, packet[:], {}, {}))
+	testing.expect(t, !listener_forward(&s, view, packet[:], {}, nil, {}))
 	view.invariant.destination_id = cid[:]
 	cid[LISTENER_SHARD_BYTE] = 2
 	view.kind = .Handshake
-	testing.expect(t, listener_forward(&s, view, packet[:], {}, {}))
+	testing.expect(t, listener_forward(&s, view, packet[:], {}, nil, {}))
 	view.kind = .Initial
-	testing.expect(t, listener_forward(&s, view, packet[:], {}, {}))
+	testing.expect(t, listener_forward(&s, view, packet[:], {}, nil, {}))
 	view.kind = .One_RTT
 	probe.missing = true
-	testing.expect(t, !listener_forward(&s, view, packet[:], {}, {}))
+	testing.expect(t, !listener_forward(&s, view, packet[:], {}, nil, {}))
 	probe.missing = false
 	s.shards = 1
-	testing.expect(t, !listener_forward(&s, view, packet[:], {}, {}))
+	testing.expect(t, !listener_forward(&s, view, packet[:], {}, nil, {}))
 	testing.expect_value(t, probe.calls, 4)
 }
 
@@ -343,7 +344,7 @@ feed_receive :: proc(
 ) -> (int, net.UDP_Recv_Error) {
 	n := copy(batch[0].bytes, fed_datagram)
 	fed_datagram = nil
-	receive_batch_put(&batch[0], n, {net.IP4_Loopback, 4433}, {}, nil)
+	receive_batch_put(&batch[0], n, {net.IP4_Loopback, 4433}, nil, {}, nil)
 	return 1, nil
 }
 
@@ -403,12 +404,12 @@ listener_receive_takes_inbox_and_socket_in_turn :: proc(t: ^testing.T) {
 
 		socket_left -= 1
 		batch[0].bytes[0] = 's'
-		receive_batch_put(&batch[0], 1, {}, {}, nil)
+		receive_batch_put(&batch[0], 1, {}, nil, {}, nil)
 		return 1, nil
 	}
 
 	for _ in 0 ..< LISTENER_INBOX {
-		assert(listener_deliver(&s, []u8{'i'}, {}, {}))
+		assert(listener_deliver(&s, []u8{'i'}, {}, nil, {}))
 	}
 
 	socket_left = 3
@@ -416,7 +417,7 @@ listener_receive_takes_inbox_and_socket_in_turn :: proc(t: ^testing.T) {
 	got: [8]u8
 
 	for &g in got {
-		n, _, _, e := listener_receive(&s, buf[:])
+		n, _, _, _, e := listener_receive(&s, buf[:])
 		assert(e == nil && n == 1)
 		g = buf[0]
 	}
@@ -426,11 +427,11 @@ listener_receive_takes_inbox_and_socket_in_turn :: proc(t: ^testing.T) {
 	testing.expect_value(t, int(inbox.count), refill)
 
 	for _ in 0 ..< refill {
-		n, _, _, e := listener_receive(&s, buf[:])
+		n, _, _, _, e := listener_receive(&s, buf[:])
 		testing.expect(t, e == nil && n == 1 && buf[0] == 'i')
 	}
 
-	_, _, _, e := listener_receive(&s, buf[:])
+	_, _, _, _, e := listener_receive(&s, buf[:])
 	testing.expect(t, e != nil, "nothing left anywhere")
 }
 
@@ -745,7 +746,7 @@ admit_listener :: proc(s: ^Listener, probe: ^Admit_Probe) {
 	s.hooks.receive = proc(socket: net.UDP_Socket, batch: []Received_Datagram) -> (int, net.UDP_Recv_Error) {
 		n := copy(batch[0].bytes, fed_datagram)
 		fed_datagram = nil
-		receive_batch_put(&batch[0], n, admit_probe.from, {}, nil)
+		receive_batch_put(&batch[0], n, admit_probe.from, nil, {}, nil)
 		return 1, nil
 	}
 	s.hooks.authenticated = proc(datagram: []u8) -> (Packet_View, bool) {
@@ -757,6 +758,7 @@ admit_listener :: proc(s: ^Listener, probe: ^Admit_Probe) {
 		socket: net.UDP_Socket,
 		view: Packet_View,
 		peer: net.Endpoint,
+		local: net.Address,
 		datagram_size: int,
 		reset: ^Reset_Secrets,
 		shard: Maybe(u8),

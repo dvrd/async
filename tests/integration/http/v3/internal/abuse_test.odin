@@ -2015,7 +2015,7 @@ h3_refusal_allocates_nothing :: proc(t: ^testing.T) {
 	defer mem.tracking_allocator_destroy(&tracker)
 	{
 		context.allocator = mem.tracking_allocator(&tracker)
-		server_refuse(server, initial[:], client_endpoint, {}, {})
+		server_refuse(server, initial[:], client_endpoint, nil, {}, {})
 	}
 	testing.expectf(t, tracker.total_allocation_count == 0, "a refusal allocated %d times, %d octets", tracker.total_allocation_count, tracker.total_memory_allocated)
 	testing.expect_value(t, server.ln.refusals_sent, u64(1))
@@ -2041,7 +2041,7 @@ h3_refusal_allocates_nothing :: proc(t: ^testing.T) {
 
 	for i in 0 ..< quic.LISTENER_REFUSAL_BURST {
 		other := net.Endpoint{net.IP4_Address{127, 0, 1, u8(i + 1)}, client_endpoint.port}
-		server_refuse(server, initial[:], other, {}, {})
+		server_refuse(server, initial[:], other, nil, {}, {})
 	}
 
 	testing.expect_value(t, server.ln.refusals_sent, u64(quic.LISTENER_REFUSAL_BURST))

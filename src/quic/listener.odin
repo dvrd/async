@@ -21,6 +21,7 @@ Listener_Datagram :: struct {
 	bytes:    [CONNECTION_MAX_RECEIVE]u8,
 	n:        int,
 	from:     net.Endpoint,
+	local:    net.Address,
 	metadata: net.UDP_Metadata,
 }
 
@@ -102,6 +103,7 @@ Server_Conn :: struct {
 	have_handshake, have_socket, ecn_capable:      bool,
 	handshake_held:                                bool,
 	peer, incoming_peer:                           net.Endpoint,
+	local:                                         net.Address,
 	incoming_metadata:                             net.UDP_Metadata,
 	scid:                                          [SERVER_CID_LEN]u8,
 	odcid:                                         [20]u8,
@@ -134,6 +136,7 @@ Listener_Hooks :: struct {
 		user: rawptr,
 		packet: []u8,
 		from: net.Endpoint,
+		local: net.Address,
 		metadata: net.UDP_Metadata,
 		admission: Retry_Admission,
 	),
@@ -146,6 +149,7 @@ Listener_Hooks :: struct {
 		socket: net.UDP_Socket,
 		view: Packet_View,
 		peer: net.Endpoint,
+		local: net.Address,
 		datagram_size: int,
 		reset: ^Reset_Secrets,
 		shard: Maybe(u8),
@@ -161,6 +165,7 @@ Listener_Hooks :: struct {
 		shard: int,
 		packet: []u8,
 		from: net.Endpoint,
+		local: net.Address,
 		metadata: net.UDP_Metadata,
 	) -> bool,
 	address_count: proc(user: rawptr, mark: u32) -> int,
@@ -242,6 +247,7 @@ listener_deliver :: proc(
 	s: ^Listener,
 	packet: []u8,
 	from: net.Endpoint,
+	local: net.Address,
 	metadata: net.UDP_Metadata,
 ) -> bool {
 	assert(s.inbox != nil)
@@ -261,6 +267,7 @@ listener_deliver :: proc(
 	slot := &inbox.slots[(inbox.head + inbox.count) % LISTENER_INBOX]
 	slot.n = copy(slot.bytes[:], packet)
 	slot.from = from
+	slot.local = local
 	slot.metadata = metadata
 	sync.atomic_store(&inbox.count, inbox.count + 1)
 
@@ -270,7 +277,13 @@ listener_deliver :: proc(
 listener_inbox_take :: proc(
 	s: ^Listener,
 	buf: []u8,
-) -> (n: int, from: net.Endpoint, metadata: net.UDP_Metadata, taken: bool) {
+) -> (
+	n: int,
+	from: net.Endpoint,
+	local: net.Address,
+	metadata: net.UDP_Metadata,
+	taken: bool,
+) {
 	inbox := s.inbox
 
 	if inbox == nil || sync.atomic_load(&inbox.count) == 0 {
@@ -288,11 +301,12 @@ listener_inbox_take :: proc(
 	assert(slot.n <= len(buf))
 	n = copy(buf, slot.bytes[:slot.n])
 	from = slot.from
+	local = slot.local
 	metadata = slot.metadata
 	inbox.head = (inbox.head + 1) % LISTENER_INBOX
 	sync.atomic_store(&inbox.count, inbox.count - 1)
 
-	return n, from, metadata, true
+	return n, from, local, metadata, true
 }
 
 listener_forward :: proc(
@@ -300,6 +314,7 @@ listener_forward :: proc(
 	view: Packet_View,
 	packet: []u8,
 	from: net.Endpoint,
+	local: net.Address,
 	metadata: net.UDP_Metadata,
 ) -> bool {
 	if s.shards < 2 || s.hooks.forward == nil {
@@ -318,7 +333,7 @@ listener_forward :: proc(
 		return false
 	}
 
-	return s.hooks.forward(s.hooks.user, target, packet, from, metadata)
+	return s.hooks.forward(s.hooks.user, target, packet, from, local, metadata)
 }
 
 listener_keys_of :: proc(p: ^Server_Conn, dst: ^[LISTENER_KEYS]Listener_Key) -> int {
@@ -1201,6 +1216,14 @@ listener_listen :: proc(s: ^Listener) -> (int, bool) {
 	}
 
 	s.ecn_capable = net.udp_enable_ecn(fd, family)
+
+	when ODIN_OS == .Linux || ODIN_OS == .Darwin {
+		if address_unspecified(s.endpoint.address) && !socket_local_address_enable(fd, family) {
+			listener_close(s)
+			return 0, false
+		}
+	}
+
 	s.auto_retry_ready = listener_auto_retry(s)
 
 	if s.receive_wanted > 0 {
@@ -1288,57 +1311,57 @@ listener_step_drained :: proc(s: ^Listener) -> (alive, drained: bool) {
 listener_receive :: proc(
 	s: ^Listener,
 	buf: []u8,
-) -> (int, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error) {
-	data, from, metadata, e := listener_receive_datagram(s, buf)
+) -> (int, net.Endpoint, net.Address, net.UDP_Metadata, net.UDP_Recv_Error) {
+	data, from, local, metadata, e := listener_receive_datagram(s, buf)
 
 	if raw_data(data) != raw_data(buf) {
 		copy(buf, data)
 	}
 
-	return len(data), from, metadata, e
+	return len(data), from, local, metadata, e
 }
 
 listener_receive_datagram :: proc(
 	s: ^Listener,
 	buf: []u8,
-) -> ([]u8, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error) {
+) -> ([]u8, net.Endpoint, net.Address, net.UDP_Metadata, net.UDP_Recv_Error) {
 	inbox_first := s.inbox_next
 	s.inbox_next = !s.inbox_next
 
 	if inbox_first {
-		if n, from, metadata, taken := listener_inbox_take(s, buf); taken {
-			return buf[:n], from, metadata, nil
+		if n, from, local, metadata, taken := listener_inbox_take(s, buf); taken {
+			return buf[:n], from, local, metadata, nil
 		}
 	}
 
-	data, from, metadata, e := listener_socket_datagram(s, buf)
+	data, from, local, metadata, e := listener_socket_datagram(s, buf)
 
 	if e != nil && !inbox_first {
-		if held, sender, held_metadata, taken := listener_inbox_take(s, buf); taken {
-			return buf[:held], sender, held_metadata, nil
+		if held, sender, held_local, held_metadata, taken := listener_inbox_take(s, buf); taken {
+			return buf[:held], sender, held_local, held_metadata, nil
 		}
 	}
 
-	return data, from, metadata, e
+	return data, from, local, metadata, e
 }
 
 listener_socket_receive :: proc(
 	s: ^Listener,
 	buf: []u8,
-) -> (int, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error) {
-	data, from, metadata, e := listener_socket_datagram(s, buf)
+) -> (int, net.Endpoint, net.Address, net.UDP_Metadata, net.UDP_Recv_Error) {
+	data, from, local, metadata, e := listener_socket_datagram(s, buf)
 
 	if raw_data(data) != raw_data(buf) {
 		copy(buf, data)
 	}
 
-	return len(data), from, metadata, e
+	return len(data), from, local, metadata, e
 }
 
 listener_socket_datagram :: proc(
 	s: ^Listener,
 	buf: []u8,
-) -> ([]u8, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error) {
+) -> ([]u8, net.Endpoint, net.Address, net.UDP_Metadata, net.UDP_Recv_Error) {
 	b := s.received
 
 	if b == nil {
@@ -1346,10 +1369,12 @@ listener_socket_datagram :: proc(
 		count, e := listener_receive_many(s, one[:])
 
 		if count == 0 {
-			return nil, {}, {}, e
+			return nil, {}, nil, {}, e
 		}
 
-		return buf[:one[0].n], one[0].from, one[0].metadata, one[0].error
+		first := one[0]
+
+		return buf[:first.n], first.from, first.local, first.metadata, first.error
 	}
 
 	if b.next == b.count {
@@ -1357,7 +1382,7 @@ listener_socket_datagram :: proc(
 		count, e := listener_receive_many(s, b.slots[:])
 
 		if count == 0 {
-			return nil, {}, {}, e
+			return nil, {}, nil, {}, e
 		}
 
 		assert(count <= len(b.slots))
@@ -1458,7 +1483,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 	index_compact(&s.index, s, listener_record_moved)
 
 	buffer: [CONNECTION_MAX_RECEIVE]u8 = ---
-	packet, from, metadata, e := listener_receive_datagram(s, buffer[:])
+	packet, from, local, metadata, e := listener_receive_datagram(s, buffer[:])
 	n := len(packet)
 	outer_tick, outer_wall := turn_begin()
 	defer turn_end(outer_tick, outer_wall)
@@ -1473,7 +1498,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 		view, _, de := packet_decode_v1(packet[:n], SERVER_CID_LEN)
 
 		if de == .Unsupported_Version {
-			_ = version_negotiation_reply(s.socket, from, packet[:n])
+			_ = version_negotiation_reply(s.socket, from, local, packet[:n])
 		} else if de == .None {
 			cid := view.invariant.destination_id
 			index, owned := listener_route(s, cid, view.kind, from)
@@ -1483,7 +1508,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 				index < 0 &&
 				!owned &&
 				!reset &&
-				listener_forward(s, view, packet[:n], from, metadata)
+				listener_forward(s, view, packet[:n], from, local, metadata)
 			refused := false
 
 			if index < 0 && !owned && !forwarded && !reset {
@@ -1528,6 +1553,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 							s.socket,
 							candidate,
 							from,
+							local,
 							n,
 							s.reset,
 							listener_cid_shard(s),
@@ -1557,6 +1583,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 								s.socket,
 								bare,
 								from,
+								local,
 								n,
 								s.reset,
 								listener_cid_shard(s),
@@ -1571,6 +1598,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 							s.socket,
 							view,
 							from,
+							local,
 							n,
 							s.reset,
 							listener_cid_shard(s),
@@ -1590,7 +1618,14 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 						s.refused_address += 1
 
 						if admission.validated && s.hooks.refuse != nil {
-							s.hooks.refuse(s.hooks.user, packet[:n], from, metadata, admission)
+							s.hooks.refuse(
+								s.hooks.user,
+								packet[:n],
+								from,
+								local,
+								metadata,
+								admission,
+							)
 						}
 					}
 				}
@@ -1614,7 +1649,14 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 					}
 
 					if index < 0 && admission.validated && s.hooks.refuse != nil {
-						s.hooks.refuse(s.hooks.user, packet[:n], from, metadata, admission)
+						s.hooks.refuse(
+							s.hooks.user,
+							packet[:n],
+							from,
+							local,
+							metadata,
+							admission,
+						)
 					}
 
 					reserved := false
@@ -1623,7 +1665,14 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 					   s.hooks.may_admit != nil &&
 					   !s.hooks.may_admit(s.hooks.user, &reserved) {
 						if admission.validated && s.hooks.refuse != nil {
-							s.hooks.refuse(s.hooks.user, packet[:n], from, metadata, admission)
+							s.hooks.refuse(
+								s.hooks.user,
+								packet[:n],
+								from,
+								local,
+								metadata,
+								admission,
+							)
 						}
 
 						if !evict {
@@ -1641,7 +1690,14 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 						}
 
 						if admission.validated && s.hooks.refuse != nil {
-							s.hooks.refuse(s.hooks.user, packet[:n], from, metadata, admission)
+							s.hooks.refuse(
+								s.hooks.user,
+								packet[:n],
+								from,
+								local,
+								metadata,
+								admission,
+							)
 						}
 
 						if !evict {
@@ -1678,6 +1734,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 							conn.have_socket = false
 							conn.ecn_capable = s.ecn_capable
 							conn.peer = from
+							conn.local = local
 							conn.have_peer = true
 							conn.retry = admission
 							conn.admitted = now
@@ -1706,7 +1763,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 			}
 
 			if index < 0 && !owned && !forwarded && !reset {
-				listener_reset_reply(s, packet[:n], from)
+				listener_reset_reply(s, packet[:n], from, local)
 			}
 
 			if index >= 0 {
@@ -1730,7 +1787,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 			}
 
 		} else {
-			listener_reset_unknown(s, packet[:n], from)
+			listener_reset_unknown(s, packet[:n], from, local)
 		}
 	}
 
@@ -1741,9 +1798,9 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 	return true, consumed, attempted
 }
 
-listener_reset_unknown :: proc(s: ^Listener, packet: []u8, peer: net.Endpoint) {
+listener_reset_unknown :: proc(s: ^Listener, packet: []u8, peer: net.Endpoint, local: net.Address) {
 	if !listener_observe_reset(s, packet) {
-		listener_reset_reply(s, packet, peer)
+		listener_reset_reply(s, packet, peer, local)
 	}
 }
 
@@ -1775,7 +1832,7 @@ listener_observe_reset :: proc(s: ^Listener, packet: []u8) -> bool {
 	return detected
 }
 
-listener_reset_reply :: proc(s: ^Listener, packet: []u8, peer: net.Endpoint) {
+listener_reset_reply :: proc(s: ^Listener, packet: []u8, peer: net.Endpoint, local: net.Address) {
 	if len(packet) < 21 || packet[0] & 0xc0 != 0x40 || s.reset == nil || s.draining {
 		return
 	}
@@ -1810,13 +1867,14 @@ listener_reset_reply :: proc(s: ^Listener, packet: []u8, peer: net.Endpoint) {
 	)
 
 	if err == .None && n > 0 {
-		_, _ = net.send_udp(s.socket, response[:n], peer)
+		_, _ = socket_send_from(s.socket, response[:n], peer, local, .Not_ECT)
 	}
 }
 
 version_negotiation_reply :: proc(
 	socket: net.UDP_Socket,
 	peer: net.Endpoint,
+	local: net.Address,
 	datagram: []u8,
 ) -> bool {
 	inv, e := invariant_decode(datagram)
@@ -1834,7 +1892,7 @@ version_negotiation_reply :: proc(
 		return false
 	}
 
-	written, se := net.send_udp(socket, packet[:n], peer)
+	written, se := socket_send_from(socket, packet[:n], peer, local, .Not_ECT)
 
 	return se == nil && written == n
 }
@@ -1895,7 +1953,12 @@ listener_refusal_address :: proc(s: ^Listener, address: net.Address, now_ms: i64
 	return entry
 }
 
-listener_refuse_stateless :: proc(s: ^Listener, packet: []u8, from: net.Endpoint) -> bool {
+listener_refuse_stateless :: proc(
+	s: ^Listener,
+	packet: []u8,
+	from: net.Endpoint,
+	local: net.Address,
+) -> bool {
 	view, _, de := packet_decode_v1(packet, SERVER_CID_LEN)
 
 	if de != .None || view.kind != .Initial {
@@ -1914,7 +1977,7 @@ listener_refuse_stateless :: proc(s: ^Listener, packet: []u8, from: net.Endpoint
 	source := view.invariant.source_id
 	n, e := initial_close_seal(reply[:], destination, source, 0x02)
 	assert(e == .None)
-	_, se := net.send_udp(s.socket, reply[:n], from)
+	_, se := socket_send_from(s.socket, reply[:n], from, local, .Not_ECT)
 
 	if se != nil {
 		return false

@@ -1100,6 +1100,7 @@ Pending_Datagram :: struct {
 	allocator: mem.Allocator,
 	n:         int,
 	peer:      net.Endpoint,
+	local:     net.Address,
 	ecn:       net.ECN_Codepoint,
 	transport: ^quic.Connection,
 	eliciting: bool,
@@ -1187,7 +1188,13 @@ udp_send_pending :: proc(
 		}
 	}
 
-	n, send_error := net.send_udp_ecn(socket, datagram, pending.peer, pending.ecn)
+	n, send_error := quic.socket_send_from(
+		socket,
+		datagram,
+		pending.peer,
+		pending.local,
+		pending.ecn,
+	)
 
 	return udp_sent(pending, datagram, n, send_error)
 }
@@ -1896,6 +1903,7 @@ retry_admit :: proc(
 	socket: net.UDP_Socket,
 	view: quic.Packet_View,
 	peer: net.Endpoint,
+	local: net.Address,
 	datagram_size: int,
 	reset: ^quic.Reset_Secrets = nil,
 	shard: Maybe(u8) = nil,
@@ -1934,7 +1942,7 @@ retry_admit :: proc(
 			)
 
 			if re == .None {
-				_, _ = net.send_udp(socket, reply[:rn], peer)
+				_, _ = quic.socket_send_from(socket, reply[:rn], peer, local, .Not_ECT)
 			}
 
 			return { refused = true }, false
@@ -1987,7 +1995,7 @@ retry_admit :: proc(
 	}
 
 	copy(packet[pn - 16:pn], tag[:])
-	_, _ = net.send_udp(socket, packet[:pn], peer)
+	_, _ = quic.socket_send_from(socket, packet[:pn], peer, local, .Not_ECT)
 	return {}, false
 }
 
@@ -2008,6 +2016,7 @@ live_retry_initial :: proc(state: ^Live, view: quic.Packet_View, datagram_size: 
 			state.socket,
 			view,
 			state.peer,
+			state.local,
 			datagram_size,
 			state.config.reset,
 			state.cid_shard,
