@@ -1705,3 +1705,63 @@ pool_h2_extensions_go_back_when_the_streams_close :: proc(t: ^testing.T) {
 	testing.expect_value(t, heap.refused, 0)
 	testing.expect_value(t, server_memory(&run.s).used_bytes, before)
 }
+
+@(test)
+pool_h2_a_connection_waiting_for_a_record_holds_no_h2_buffer :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	credentials: Pool_Credentials
+	if !pool_credentials_load(t, &credentials) {
+		return
+	}
+	defer pool_credentials_destroy(t, &credentials)
+	r: Runtime
+	if !testing.expect(t, init(&r, {workers = 1, task_capacity = 64, io_capacity = 128}) == nil) {
+		return
+	}
+	testing.expect(t, start(&r) == nil)
+	run := new(Pool_Server)
+	defer free(run)
+	run.body = transmute([]u8)string("hello")
+	run.config = {
+		tls       = Accept_TLS_Config{certificates = {credentials.store}},
+		protocols = {.HTTP1, .HTTP2},
+	}
+	if !pool_server_start(t, &r, run) {
+		return
+	}
+	defer pool_server_stop(t, &r, run)
+	c: Pool_Client
+	defer pool_client_close(&c)
+	if !pool_h2_open(t, &c, run, &credentials.roots) {
+		return
+	}
+	time.sleep(100 * time.Millisecond)
+
+	drain: Pool_Drain
+	drain.pools = []^budget.Sharded_Pool{&run.s._records.records}
+	defer pool_drain_destroy(&drain)
+	if !pool_drain_run(t, &r, &drain, false) {
+		return
+	}
+	testing.expect(t, len(drain.held[0]) > 0, "the records drained")
+
+	head := []u8{0x82, 0x87, 0x84, 0x41, 9, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'}
+	wire: [dynamic]u8
+	defer delete(wire)
+	pool_h2_frame(&wire, 1, 5, 1, head)
+	_, _ = tls_api.write(&c.conn, wire[:])
+	time.sleep(300 * time.Millisecond)
+
+	during := server_memory(&run.s)
+	testing.expect(t, sync.atomic_load(&run.s._connections[0].h2._driver.ingress_waits), "the connection waits for a record")
+	testing.expect_value(t, during.pools[SERVER_POOL_H2_BUFFER].used, 0)
+
+	if !pool_drain_run(t, &r, &drain, true) {
+		return
+	}
+	testing.expect(t, pool_h2_read_until(&c, 0, 1), "answered once the records came back")
+	time.sleep(100 * time.Millisecond)
+	after := server_memory(&run.s)
+	testing.expect_value(t, after.pools[SERVER_POOL_H2_BUFFER].used, 0)
+	testing.expect_value(t, after.pools[SERVER_POOL_TLS_RECORD].used, 0)
+}

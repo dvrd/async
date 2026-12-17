@@ -2115,6 +2115,10 @@ h2_driver_read :: proc(d: ^H2_Driver) -> bool {
 	}
 
 	if !h2_driver_buffer_ready(d) {
+		if d.ingress_lazy && d.ingress_len == 0 {
+			h2_driver_ingress_give(d)
+		}
+
 		return false
 	}
 
