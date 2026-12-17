@@ -48,7 +48,7 @@ E2E_After :: struct {
 e2e_after_abandon :: proc(t: ^testing.T, f: ^E2E, pool: ^Pool, result: ^Client_Result, what: string) -> E2E_After {
 	started := time.now()
 	e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, result = result)
-	ok := testing.expectf(t, result.error == .None && result.status == 200, "after %s: %v %q status %d (%v)", what, result.error, e2e_reason(result), result.status, time.since(started))
+	ok := testing.expectf(t, result.error == .None && result.status == .OK, "after %s: %v %q status %d (%v)", what, result.error, e2e_reason(result), result.status, time.since(started))
 
 	if ok {
 		ok &= testing.expectf(t, result.body_len == 300, "after %s: body of %d", what, result.body_len)

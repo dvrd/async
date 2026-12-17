@@ -223,7 +223,7 @@ e2e_relay_case :: proc(t: ^testing.T, seed: u64, drop, duplicate, delay: int) {
 		what := fmt.tprintf("%s: request %d %s %s with %d", profile, index, method, target, upload)
 
 		if e2e_tally(t, &tally, what, result.error, e2e_reason(result), time.since(started), BUDGET) {
-			testing.expectf(t, result.status == 200 && sink_state.bytes == want && sink_state.bad_at < 0 && sink_state.finals == 1, "%s: status %d body %d (want %d) bad at %d finals %d", what, result.status, sink_state.bytes, want, sink_state.bad_at, sink_state.finals)
+			testing.expectf(t, result.status == .OK && sink_state.bytes == want && sink_state.bad_at < 0 && sink_state.finals == 1, "%s: status %d body %d (want %d) bad at %d finals %d", what, result.status, sink_state.bytes, want, sink_state.bad_at, sink_state.finals)
 			length, _ := e2e_header(result, "x-len")
 			sum, _ := e2e_header(result, "x-sum")
 			testing.expectf(t, length == fmt.tprintf("%d", upload) && sum == fmt.tprintf("%x", e2e_sum(data[:upload])), "%s: the server saw x-len %q x-sum %q", what, length, sum)

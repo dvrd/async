@@ -59,7 +59,7 @@ handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawpt
 	if peer.authenticated == app.identity && (!app.identity || peer.certificate_sha256 == app.expected) {
 		sync.atomic_add(&app.matched, 1)
 	}
-	_ = async.response_text(w, 200, "OK")
+	_ = async.response_text(w, .OK, "OK")
 	return .Done
 }
 
@@ -189,7 +189,7 @@ run_step :: proc(run: ^Run) {
 			return
 		}
 		run.head = true
-		run.status = head.status
+		run.status = int(head.status)
 	}
 	buffer: [256]u8
 	for {

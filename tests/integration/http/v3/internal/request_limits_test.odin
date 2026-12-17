@@ -25,7 +25,7 @@ limits_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Respo
 	}
 
 	response^ = {
-		status = 200,
+		status = .OK,
 		body   = transmute([]u8)string("within-limits"),
 	}
 
@@ -120,7 +120,7 @@ h3_request_with_many_fields_or_a_large_cookie_is_served :: proc(t: ^testing.T) {
 
 	result := limits_exchange(&fixture, many[:])
 	testing.expect_value(t, result.error, Client_Error.None)
-	testing.expect_value(t, result.status, 200)
+	testing.expect_value(t, result.status, .OK)
 	testing.expect(t, probe.fields >= 40 && probe.fields <= 42)
 
 	cookie := make([]u8, 6000)
@@ -132,7 +132,7 @@ h3_request_with_many_fields_or_a_large_cookie_is_served :: proc(t: ^testing.T) {
 
 	result = limits_exchange(&fixture, {{"cookie", string(cookie), false}})
 	testing.expect_value(t, result.error, Client_Error.None)
-	testing.expect_value(t, result.status, 200)
+	testing.expect_value(t, result.status, .OK)
 	testing.expect_value(t, probe.cookie, 6000)
 	testing.expect_value(t, probe.calls, 2)
 	testing.expect_value(t, limits_connections(&fixture), 1)
@@ -146,7 +146,7 @@ h3_request_over_the_field_limits_fails_alone :: proc(t: ^testing.T) {
 	defer limits_stop(&fixture)
 
 	first := limits_exchange(&fixture, {{"x-one", "1", false}})
-	testing.expect(t, first.error == .None && first.status == 200 && probe.calls == 1)
+	testing.expect(t, first.error == .None && first.status == .OK && probe.calls == 1)
 
 	names: [12][8]u8
 	many: [12]Field
@@ -157,11 +157,11 @@ h3_request_over_the_field_limits_fails_alone :: proc(t: ^testing.T) {
 
 	refused := limits_exchange(&fixture, many[:])
 	testing.expect_value(t, refused.error, Client_Error.None)
-	testing.expect_value(t, refused.status, 431)
+	testing.expect_value(t, refused.status, .Request_Header_Fields_Too_Large)
 	testing.expect_value(t, probe.calls, 1)
 
 	after := limits_exchange(&fixture, {{"x-two", "2", false}})
-	testing.expect(t, after.error == .None && after.status == 200 && probe.calls == 2)
+	testing.expect(t, after.error == .None && after.status == .OK && probe.calls == 2)
 	testing.expect_value(t, limits_connections(&fixture), 1)
 	server := fixture.server.listener.peers[0]
 	testing.expect(t, server != nil && !server.dead)

@@ -67,7 +67,7 @@ h3_server_tickets_reach_owned_quic_session_cache :: proc(t: ^testing.T) {
 	sync.atomic_store(&server.stop, true)
 	thread.join(worker)
 	testing.expect_value(t, result.error, .None)
-	testing.expect_value(t, result.status, 200)
+	testing.expect_value(t, result.status, .OK)
 	client := pool.slots[0].client
 
 	if !testing.expect(t, client != nil && client.adopted) {

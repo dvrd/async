@@ -272,7 +272,7 @@ accessor of its own, named for the fact:
 | `H3_Exchange` | `h3_exchange_failure(x)` | `h3_exchange_peer_code(x) -> u64`, `h3_exchange_not_processed(x) -> bool` |
 | `H3_Client_Tunnel` | `h3_tunnel_failure(t)` | `h3_tunnel_peer_code(t) -> u64`, `h3_tunnel_not_processed(t) -> bool` |
 | `H3_Server` | `h3_server_failure(l)` | |
-| `WS_Dial` | `ws_dial_failure(d)` | `ws_dial_status(d) -> int`: the answer's HTTP status |
+| `WS_Dial` | `ws_dial_failure(d)` | `ws_dial_status(d) -> HTTP_Status`: the answer's HTTP status |
 | `WS_Session` | `ws_session_closed(s) -> (WS_Close, bool)`; `WS_Close.error` follows section 1 | `WS_Close`'s reason, codes, status, frame, message, upgrade and budget |
 | `Client_Exchange` | `client_exchange_failure(x)` | `client_exchange_failure_protocol(x) -> Protocol`, `client_exchange_fallback_failure(x) -> Error` (HTTP/3's failure when the request fell back to TCP), `client_exchange_peer_code(x) -> u64`, `client_exchange_not_processed(x) -> bool` |
 | `Server` | `server_failure(s)`: the listener's fatal accept error or the HTTP/3 listener's failure, the first | |

@@ -32,15 +32,15 @@ abuse_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Respon
 	}
 	switch r.target {
 	case "/big":
-		response^ = {status = 200, body = abuse_big_body[:]}
+		response^ = {status = .OK, body = abuse_big_body[:]}
 	case "/200k":
-		response^ = {status = 200, body = abuse_big_body[:200 * 1024]}
+		response^ = {status = .OK, body = abuse_big_body[:200 * 1024]}
 	case "/mid":
-		response^ = {status = 200, body = abuse_big_body[:1024 * 1024]}
+		response^ = {status = .OK, body = abuse_big_body[:1024 * 1024]}
 	case "/events":
 		r.response_min_rate = -1
 		response^ = {
-			status = 200,
+			status = .OK,
 			stream = {next = proc(data: rawptr, destination: []u8) -> (int, Stream_Status) {
 					return copy(destination, abuse_big_body[:256]), .Chunk
 				}},
@@ -55,9 +55,9 @@ abuse_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Respon
 		if s.slow_calls < ABUSE_SLOW_CALLS {
 			return .Pending
 		}
-		response^ = {status = 200, body = transmute([]u8)string("ok")}
+		response^ = {status = .OK, body = transmute([]u8)string("ok")}
 	case:
-		response^ = {status = 200, body = transmute([]u8)string("ok")}
+		response^ = {status = .OK, body = transmute([]u8)string("ok")}
 	}
 	return .Ready
 }
@@ -114,7 +114,7 @@ abuse_connect :: proc(t: ^testing.T, server: ^Abuse_Server, pool: ^Pool, port: i
 	sync.atomic_store(&server.stop, false)
 	worker := thread.create_and_start_with_poly_data(server, abuse_worker)
 	r := abuse_request(pool, port, roots)
-	testing.expectf(t, r.error == .None && r.status == 200, "setup request: %v %d", r.error, r.status)
+	testing.expectf(t, r.error == .None && r.status == .OK, "setup request: %v %d", r.error, r.status)
 	sync.atomic_store(&server.stop, true)
 	thread.join(worker)
 	thread.destroy(worker)
@@ -317,7 +317,7 @@ h3_initial_flood_does_not_evict_a_real_handshake :: proc(t: ^testing.T) {
 	}
 	thread.join(th)
 	thread.destroy(th)
-	testing.expectf(t, legit.result.error == .None && legit.result.status == 200, "the real client failed: %v", legit.result.error)
+	testing.expectf(t, legit.result.error == .None && legit.result.status == .OK, "the real client failed: %v", legit.result.error)
 	testing.expect(t, sent >= LISTENER_CONNECTIONS, "the flood ran")
 	testing.expect(t, abuse_retries(&server.listener, sender) > 0, "the flood was answered with Retry")
 }
@@ -528,7 +528,7 @@ h3_full_table_gives_up_a_quiet_connection_for_a_new_client :: proc(t: ^testing.T
 	thread.destroy(th)
 	testing.expectf(
 		t,
-		newcomer.result.error == .None && newcomer.result.status == 200,
+		newcomer.result.error == .None && newcomer.result.status == .OK,
 		"the newcomer was shut out: %v after %v",
 		newcomer.result.error,
 		newcomer.took,
@@ -620,7 +620,7 @@ h3_connection_with_periodic_requests_stays_open :: proc(t: ^testing.T) {
 	defer free(pool)
 	for index in 0 ..< 10 {
 		r := abuse_request(pool, port, roots)
-		if !testing.expectf(t, r.error == .None && r.status == 200, "request %d: %v", index, r.error) {
+		if !testing.expectf(t, r.error == .None && r.status == .OK, "request %d: %v", index, r.error) {
 			break
 		}
 		time.sleep(600 * time.Millisecond)
@@ -771,7 +771,7 @@ h3_slow_but_steady_download_completes :: proc(t: ^testing.T) {
 		roots.roots[:roots.count],
 		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
-	testing.expectf(t, r.error == .None && r.status == 200, "the slow download failed: %v", r.error)
+	testing.expectf(t, r.error == .None && r.status == .OK, "the slow download failed: %v", r.error)
 	testing.expect_value(t, slow.accepted, 1024 * 1024)
 	pool_close(pool)
 	sync.atomic_store(&server.stop, true)
@@ -902,7 +902,7 @@ h3_response_rate_spares_a_reader_while_the_listener_is_held :: proc(t: ^testing.
 	sync.atomic_store(&server.stop, true)
 	thread.join(worker)
 	thread.destroy(worker)
-	testing.expectf(t, r.error == .None && r.status == 200, "the reader at twice the rate failed: %v after %d octets", r.error, reader.slow.accepted)
+	testing.expectf(t, r.error == .None && r.status == .OK, "the reader at twice the rate failed: %v after %d octets", r.error, reader.slow.accepted)
 	testing.expect_value(t, reader.slow.accepted, 2 * 1024 * 1024)
 }
 
@@ -992,7 +992,7 @@ h3_quick_requests_refresh_the_quiet_clock :: proc(t: ^testing.T) {
 	defer free(pool)
 	for index in 0 ..< 8 {
 		r := abuse_request(pool, port, roots)
-		if !testing.expectf(t, r.error == .None && r.status == 200, "request %d: %v", index, r.error) {
+		if !testing.expectf(t, r.error == .None && r.status == .OK, "request %d: %v", index, r.error) {
 			break
 		}
 		time.sleep(900 * time.Millisecond)
@@ -1035,7 +1035,7 @@ h3_quiet_clock_waits_for_a_request_held_in_the_socket :: proc(t: ^testing.T) {
 
 	for index in 0 ..< 4 {
 		r := abuse_request(pool, port, roots)
-		if !testing.expectf(t, r.error == .None && r.status == 200, "request %d: %v", index, r.error) {
+		if !testing.expectf(t, r.error == .None && r.status == .OK, "request %d: %v", index, r.error) {
 			break
 		}
 		time.sleep(900 * time.Millisecond)
@@ -1468,7 +1468,7 @@ h3_client_reads_a_buffered_tail_after_a_clean_close :: proc(t: ^testing.T) {
 	defer pool_close(pool)
 	testing.expectf(
 		t,
-		r.error == .None && r.status == 200 && hold.got == 200 * 1024,
+		r.error == .None && r.status == .OK && hold.got == 200 * 1024,
 		"buffered tail: %v %q status %d got %d",
 		r.error,
 		string(r.reason[:r.reason_len]),

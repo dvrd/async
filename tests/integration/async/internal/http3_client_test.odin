@@ -231,7 +231,7 @@ h3_keeper_server_start :: proc(t: ^testing.T, s: ^H3_Keeper_Server) -> (port: in
 		r: ^http3.Server_Request,
 		response: ^http3.Server_Response,
 	) -> http3.Response_Status {
-		response^ = {status = 200, body = transmute([]u8)string("ok")}
+		response^ = {status = .OK, body = transmute([]u8)string("ok")}
 		return .Ready
 	}
 	port, ok = http3.listener_listen(&s.listener)
@@ -318,7 +318,7 @@ h3_keeper_run_resume :: proc(data: rawptr) -> Resume_Result {
 
 	for run.stage == 1 {
 		if head, error := h3_exchange_head(x); error == nil {
-			run.status = head.status
+			run.status = int(head.status)
 			for {
 				n, read := h3_exchange_read(x, run.body[run.body_n:])
 				run.body_n += n

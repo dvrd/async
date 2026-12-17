@@ -67,7 +67,7 @@ e2e_upload_next :: proc(data: rawptr, dst: []u8) -> (int, Upload_Status) {
 }
 
 e2e_upload_check :: proc(t: ^testing.T, result: ^Client_Result, what: string, size: int, want_sum: u64) -> bool {
-	ok := testing.expectf(t, result.error == .None && result.status == 200, "%s %d: %v %q status %d", what, size, result.error, e2e_reason(result), result.status)
+	ok := testing.expectf(t, result.error == .None && result.status == .OK, "%s %d: %v %q status %d", what, size, result.error, e2e_reason(result), result.status)
 
 	if !ok {
 		return false
@@ -192,7 +192,7 @@ e2e_uploads_at_size_boundaries_by_body_and_by_source :: proc(t: ^testing.T) {
 		}
 
 		e2e_exchange(f, pool, request, result = result)
-		testing.expectf(t, result.error == .None && result.status == 413, "over the limit (mode %d): error %v status %d", mode, result.error, result.status)
+		testing.expectf(t, result.error == .None && result.status == .Content_Too_Large, "over the limit (mode %d): error %v status %d", mode, result.error, result.status)
 		testing.expectf(t, result.error != .Deadline, "over the limit (mode %d): waited for the deadline, %q", mode, e2e_reason(result))
 		fmt.printf("over-limit mode %d: error %v %q status %d handshakes %d\n", mode, result.error, e2e_reason(result), result.status, result.handshakes)
 		e2e_exchange(f, pool, {method = "POST", target = "/sum", body = data[:100]}, result = result)
@@ -231,7 +231,7 @@ e2e_mebibyte_upload_and_download_use_the_advertised_windows :: proc(t: ^testing.
 		write = e2e_sink_write,
 	}
 	e2e_exchange(f, pool, {method = "POST", target = "/echo", body = data, body_sink = &echo_sink, max_response_bytes = 2 * SIZE}, result = result)
-	testing.expectf(t, result.error == .None && result.status == 200, "upload: %v %q status %d", result.error, e2e_reason(result), result.status)
+	testing.expectf(t, result.error == .None && result.status == .OK, "upload: %v %q status %d", result.error, e2e_reason(result), result.status)
 	length, _ := e2e_header(result, "x-len")
 	sum, _ := e2e_header(result, "x-sum")
 	seen, _ := strconv.parse_int(length, 10)
@@ -246,7 +246,7 @@ e2e_mebibyte_upload_and_download_use_the_advertised_windows :: proc(t: ^testing.
 		write = e2e_sink_write,
 	}
 	e2e_exchange(f, pool, {method = "GET", target = fmt.tprintf("/fix/%d", SIZE), body_sink = &download_sink, max_response_bytes = 2 * SIZE}, result = result)
-	testing.expectf(t, result.error == .None && result.status == 200, "download: %v %q status %d", result.error, e2e_reason(result), result.status)
+	testing.expectf(t, result.error == .None && result.status == .OK, "download: %v %q status %d", result.error, e2e_reason(result), result.status)
 	testing.expectf(t, sink.bytes == SIZE && sink.bad_at < 0, "download: %d bytes, first bad at %d", sink.bytes, sink.bad_at)
 	testing.expect_value(t, result.handshakes, 1)
 
@@ -371,7 +371,7 @@ e2e_handler_and_producer_failures_stay_on_their_stream :: proc(t: ^testing.T) {
 	for size in ([?]int{0, 5000, 200000}) {
 		for target in ([?]string{"/pend/1", "/pend/200", "/wait/150"}) {
 			e2e_exchange(f, pool, {method = "POST", target = target, body = data[:size]}, result = result)
-			testing.expectf(t, result.error == .None && result.status == 200 && string(result.body[:result.body_len]) == "late", "%s with %d: %v %q status %d body %q", target, size, result.error, e2e_reason(result), result.status, string(result.body[:result.body_len]))
+			testing.expectf(t, result.error == .None && result.status == .OK && string(result.body[:result.body_len]) == "late", "%s with %d: %v %q status %d body %q", target, size, result.error, e2e_reason(result), result.status, string(result.body[:result.body_len]))
 			length, _ := e2e_header(result, "x-len")
 			buf: [24]u8
 			testing.expectf(t, length == fmt.bprintf(buf[:], "%d", size), "%s with %d: x-len %q", target, size, length)
@@ -381,7 +381,7 @@ e2e_handler_and_producer_failures_stay_on_their_stream :: proc(t: ^testing.T) {
 
 	for size in ([?]int{0, 5000, 200000}) {
 		e2e_exchange(f, pool, {method = "POST", target = "/fail", body = data[:size]}, result = result)
-		testing.expectf(t, result.error == .Peer_Reset && result.status == 0, "failed handler with %d: %v %q status %d", size, result.error, e2e_reason(result), result.status)
+		testing.expectf(t, result.error == .Peer_Reset && result.status == .None, "failed handler with %d: %v %q status %d", size, result.error, e2e_reason(result), result.status)
 		testing.expectf(t, result.header_count == 0 && result.body_len == 0, "failed handler with %d: reported headers %d body %d", size, result.header_count, result.body_len)
 		follow(t, f, pool, result, data, "after a failed handler")
 		calls += 2
@@ -535,7 +535,7 @@ e2e_early_response_to_an_upload_is_delivered :: proc(t: ^testing.T) {
 
 	headers := [?]Field{{"x-large", string(value), false}}
 	e2e_exchange(f, pool, {method = "GET", target = "/sum"}, result = result)
-	testing.expect(t, result.error == .None && result.status == 200)
+	testing.expect(t, result.error == .None && result.status == .OK)
 
 	for size in ([?]int{0, 1, 5000, 70000, 1 << 20}) {
 		for mode in 0 ..< 2 {
@@ -563,7 +563,7 @@ e2e_early_response_to_an_upload_is_delivered :: proc(t: ^testing.T) {
 
 			started := time.now()
 			e2e_exchange(f, pool, request, result = result)
-			testing.expectf(t, result.error == .None && result.status == 431, "refused upload of %d (mode %d): %v %q status %d after %v", size, mode, result.error, e2e_reason(result), result.status, time.since(started))
+			testing.expectf(t, result.error == .None && result.status == .Request_Header_Fields_Too_Large, "refused upload of %d (mode %d): %v %q status %d after %v", size, mode, result.error, e2e_reason(result), result.status, time.since(started))
 			e2e_exchange(f, pool, {method = "POST", target = "/sum", body = data[:100]}, result = result)
 			e2e_upload_check(t, result, "after a refused upload", 100, e2e_sum(data[:100]))
 			testing.expectf(t, result.handshakes == 1, "refused upload of %d (mode %d) cost the connection: handshakes %d", size, mode, result.handshakes)
@@ -624,7 +624,7 @@ e2e_blocking_lane_pulls_a_ready_source_without_waiting_in_receive :: proc(t: ^te
 	result := new(Client_Result)
 	defer free(result)
 	e2e_exchange(f, pool, {method = "GET", target = "/fix/10"}, result = result)
-	testing.expectf(t, result.error == .None && result.status == 200, "warm-up: %v %d", result.error, result.status)
+	testing.expectf(t, result.error == .None && result.status == .OK, "warm-up: %v %d", result.error, result.status)
 	lane: ^Client
 	for &slot in pool.slots {
 		if slot.client != nil {

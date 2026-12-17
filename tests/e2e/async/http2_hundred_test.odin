@@ -50,7 +50,7 @@ h2h_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 			async.deferred_producer_release(&producer)
 		}
 	}
-	_ = async.response_bytes(w, 200, h2h_body[:min(n, len(h2h_body))])
+	_ = async.response_bytes(w, .OK, h2h_body[:min(n, len(h2h_body))])
 
 	return .Done
 }
@@ -166,7 +166,7 @@ H2H_SEQUENCE_STREAMS :: 20_000
 
 h2h_sequence_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	if !async.request_closed(r) {
-		_ = async.response_text(w, 200, "Hello, World!")
+		_ = async.response_text(w, .OK, "Hello, World!")
 	}
 	return .Done
 }

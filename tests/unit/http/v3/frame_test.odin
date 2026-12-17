@@ -327,7 +327,7 @@ h3_inline_body_limit_preserves_connection_for_later_exchange :: proc(t: ^testing
 	s := &c.streams[0]
 	s.used = true
 	c.have_status = true
-	c.status = 200
+	c.status = .OK
 	s.message = {
 		headers       = 1,
 		final_headers = true,
@@ -685,7 +685,7 @@ h3_response_trailers_with_and_without_data_preserve_final_headers :: proc(t: ^te
 		client_parse_response(client, stream)
 		testing.expect_value(t, client.err, .None)
 		testing.expect(t, client.response_ready && !client.dead)
-		testing.expect_value(t, client.status, 200)
+		testing.expect_value(t, client.status, .OK)
 		testing.expect_value(t, client.header_count, 1)
 		testing.expect_value(t, client.trailer_count, 1)
 		testing.expect_value(t, string(client.body[:client.body_len]), body)
@@ -1356,7 +1356,7 @@ h3_client_skips_interim_responses_before_the_final_one :: proc(t: ^testing.T) {
 		testing.expectf(t, !client.dead && client.response_ready, "%s: dead %v (%q)", label, client.dead, reason)
 
 		if sample.valid {
-			testing.expectf(t, client.err == .None && client.status == 200, "%s: %v %d %q", label, client.err, client.status, reason)
+			testing.expectf(t, client.err == .None && client.status == .OK, "%s: %v %d %q", label, client.err, client.status, reason)
 			testing.expect_value(t, string(client.body[:client.body_len]), "ab")
 			testing.expectf(t, !client_saved_header(client, "link") && client_saved_header(client, "content-length"), "%s: interim fields kept", label)
 		} else {
@@ -1487,7 +1487,7 @@ h3_client_response_ignores_unknown_frames_anywhere :: proc(t: ^testing.T) {
 			client_parse_response(client, stream)
 			reason := string(client.reason_buf[:client.reason_len])
 			testing.expectf(t, !client.dead && client.response_ready && client.err == .None, "type %x case %d: %v %q", type, index, client.err, reason)
-			testing.expect_value(t, client.status, 200)
+			testing.expect_value(t, client.status, .OK)
 			testing.expect_value(t, string(client.body[:client.body_len]), "ab")
 			testing.expect_value(t, client.trailer_count, 1)
 			qpack_transport_destroy(&client.qpack)
@@ -1543,7 +1543,7 @@ large_head_response :: proc(t: ^testing.T, octets: int, bound := CLIENT_HEAD_BYT
 h3_client_takes_a_response_head_up_to_its_bound :: proc(t: ^testing.T) {
 	c, _ := large_head_response(t, 40 * 1024)
 	testing.expectf(t, !c.dead && c.err == .None, "a 40 KiB head: dead %v error %v", c.dead, c.err)
-	testing.expect_value(t, c.status, 200)
+	testing.expect_value(t, c.status, .OK)
 	testing.expect_value(t, c.header_count, 11)
 	testing.expect_value(t, c.header_bytes, 11 * len("set-cookie") + 40 * 1024)
 	qpack_transport_destroy(&c.qpack)

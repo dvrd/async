@@ -161,7 +161,7 @@ client_retry_follows_gos_rule :: proc(t: ^testing.T) {
 		h1(x, &request)
 		testing.expectf(t, client_retry_allowed(&c, x), "%v is idempotent", method)
 	}
-	for method in ([]HTTP_Method{.POST, .PATCH, .CONNECT, .Other}) {
+	for method in ([]HTTP_Method{.POST, .PATCH, .CONNECT, .Unknown}) {
 		request := HTTP_Request {
 			method = method,
 		}

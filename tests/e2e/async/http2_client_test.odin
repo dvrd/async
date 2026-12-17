@@ -303,7 +303,7 @@ h2c_fetch_step :: proc(h: ^H2C, f: ^H2C_Fetch) -> bool {
 			return true
 		}
 		f.headed = true
-		f.status, f.coding = response.status, response.coding
+		f.status, f.coding = int(response.status), response.coding
 		h2c_clone_headers(&f.headers, response.headers)
 	}
 	buffer: [8192]u8
@@ -695,7 +695,7 @@ h2c_unread_step :: proc(h: ^H2C) -> bool {
 	}
 	response: async.H2_Response
 	response, s.idle.error = async.h2_exchange_head(&s.idle.x)
-	s.idle.status = response.status
+	s.idle.status = int(response.status)
 	async.h2_exchange_destroy(&s.idle.x)
 
 	return true
@@ -796,7 +796,7 @@ h2c_refused_step :: proc(h: ^H2C, s: ^H2C_Refused) {
 			s.done = true
 			return
 		}
-		s.status = response.status
+		s.status = int(response.status)
 		buffer: [8]u8
 		_, s.tunnel_err = async.h2_tunnel_read(&s.tunnel, buffer[:])
 	}
@@ -834,7 +834,7 @@ h2c_tunnel_step :: proc(h: ^H2C, s: ^H2C_Local) {
 			s.done = true
 			return
 		}
-		s.status = response.status
+		s.status = int(response.status)
 	}
 	if !s.wrote {
 		n, error := async.h2_tunnel_write(&s.tunnel, transmute([]u8)string("hello"))
@@ -1221,7 +1221,7 @@ h2c_server_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request,
 		if request.path == "/gzip-two" {
 			headers = []http.Header{{"Content-Encoding", "gzip"}, {"Content-Encoding", "gzip"}}
 		}
-		if async.exchange_respond(&q.x, {status = status, headers = headers, content_length = i64(len(body))}) != nil {
+		if async.exchange_respond(&q.x, {status = async.HTTP_Status(status), headers = headers, content_length = i64(len(body))}) != nil {
 			delete(encoded, q.allocator)
 			return .Done
 		}
@@ -2944,7 +2944,7 @@ h2c_duplex_step :: proc(h: ^H2C) -> bool {
 				s.error, s.ended = error, true
 				break
 			}
-			s.headed, s.status = true, response.status
+			s.headed, s.status = true, int(response.status)
 		}
 		buffer: [256]u8
 		n, error := async.h2_exchange_read(&s.x, buffer[:])

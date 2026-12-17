@@ -58,7 +58,7 @@ h1_curl_serve :: proc(worker: ^thread.Thread) {
 
 	body := "okami-h1-peer"
 	meta := http.Response_Head {
-		status         = 200,
+		status         = .OK,
 		content_length = i64(len(body)),
 	}
 

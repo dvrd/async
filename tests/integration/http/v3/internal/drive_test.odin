@@ -71,7 +71,7 @@ curl_get_fixture :: proc(t: ^testing.T, use_qpack: bool) {
 		server.config.on_request = proc(data: rawptr, r: ^Server_Request, out: ^Server_Response) -> Response_Status {
 			fields := cast(^[2]Field)data
 			out^ = {
-				status  = 200,
+				status  = .OK,
 				headers = fields[:],
 				body    = transmute([]u8)string(CURL_BODY),
 			}

@@ -39,7 +39,7 @@ e2e_tunnel_request :: proc(t: ^testing.T, x: ^E2E_Tunnel_Fixture, what: string, 
 		write = e2e_sink_write,
 	}
 	e2e_exchange(x.f, x.pool, {method = "GET", target = fmt.tprintf("/fix/%d", size), body_sink = &sink, max_response_bytes = 1 << 20}, result = x.result)
-	ok := testing.expectf(t, x.result.error == .None && x.result.status == 200 && sink_state.bytes == size && sink_state.bad_at < 0, "request %s: %v %q status %d body %d bad at %d", what, x.result.error, e2e_reason(x.result), x.result.status, sink_state.bytes, sink_state.bad_at)
+	ok := testing.expectf(t, x.result.error == .None && x.result.status == .OK && sink_state.bytes == size && sink_state.bad_at < 0, "request %s: %v %q status %d body %d bad at %d", what, x.result.error, e2e_reason(x.result), x.result.status, sink_state.bytes, sink_state.bad_at)
 	ok &= testing.expectf(t, x.result.handshakes == 1, "request %s: the lane was replaced (handshakes %d)", what, x.result.handshakes)
 
 	return ok
@@ -62,7 +62,7 @@ e2e_tunnel_echo_at_size_boundaries :: proc(t: ^testing.T) {
 		return
 	}
 
-	testing.expect_value(t, tunnel.status, 200)
+	testing.expect_value(t, tunnel.status, .OK)
 	position := 0
 
 	for size in ([?]int{1, 255, 256, 257, 1023, 1024, 1025, 4095, 4096, 4097, 8187, 8188, 8189, 8191, 8192, 8193, 16384, 65535, 65536, 65537, 200000}) {
@@ -261,7 +261,7 @@ e2e_tunnel_half_close_and_reset_each_way :: proc(t: ^testing.T) {
 
 	refused := e2e_tunnel_open(x.f, x.pool, "/tunnel/refuse", tunnel)
 	testing.expect_value(t, refused, Client_Error.Protocol)
-	testing.expect_value(t, tunnel.status, 403)
+	testing.expect_value(t, tunnel.status, .Forbidden)
 	testing.expect(t, tunnel.owner == nil)
 	e2e_tunnel_request(t, &x, "after a refused tunnel")
 	e2e_expect_idle(t, x.f, x.pool, "after a refused tunnel")

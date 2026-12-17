@@ -20,7 +20,7 @@ raw_body_handler :: proc(data: rawptr, r: ^Server_Request, response: ^Server_Res
 	s := cast(^Raw_Body_Server)data
 	s.headers = {{"content-length", "131072", false}}
 	response^ = {
-		status = 200,
+		status = .OK,
 		headers = s.headers[:],
 		stream = {
 			data = s,
@@ -272,7 +272,7 @@ large_request_handler :: proc(data: rawptr, r: ^Server_Request, response: ^Serve
 	}
 
 	response^ = {
-		status = 200,
+		status = .OK,
 		body   = transmute([]u8)string("upload-ok"),
 	}
 
@@ -333,7 +333,7 @@ h3_native_wire_accepts_large_single_request_data_frame_incrementally :: proc(t: 
 	c.request_queued = false
 	c.request_fin = true
 	c.have_status = false
-	c.status = 0
+	c.status = .None
 	c.header_count = 0
 	c.header_bytes = 0
 	c.body_len = 0

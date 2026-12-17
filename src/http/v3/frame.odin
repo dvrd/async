@@ -1385,7 +1385,7 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 				}
 
 				if status >= 200 {
-					c.status = status
+					c.status = http.HTTP_Status(status)
 					c.have_status = true
 					trial.final_headers = true
 

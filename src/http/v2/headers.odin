@@ -27,7 +27,7 @@ Header_Summary :: struct {
 	method, scheme, authority, path, protocol: string,
 	authority_present:                         bool,
 	counted:                                   bool,
-	status:                                    u16,
+	status:                                    http.HTTP_Status,
 	content_length:                            Maybe(u64),
 	list_bytes:                                int,
 	regular_fields, regular_bytes:             u32,
@@ -228,7 +228,7 @@ headers_validate_internal :: proc(
 					return {}, headers_protocol_error()
 				}
 
-				summary.status = status
+				summary.status = http.HTTP_Status(status)
 			case hpack.FIELD_TOKEN_NONE:
 				if name != ":protocol" {
 					return {}, headers_protocol_error()
@@ -1111,7 +1111,7 @@ Message_State :: struct {
 	initialized:                   bool,
 	request_head, request_connect: bool,
 	no_content, tunnel:            bool,
-	status:                        u16,
+	status:                        http.HTTP_Status,
 	content_length:                Maybe(u64),
 	content_bytes:                 u64,
 }
@@ -1199,18 +1199,22 @@ message_headers :: proc(
 
 	if kind == .Response &&
 	   state.direction == .Send &&
-	   (summary.status < 200 || summary.status == 204) {
+	   (int(summary.status) < 200 || summary.status == .No_Content) {
 		if _, present := summary.content_length.?; present {
 			return {}, headers_protocol_error()
 		}
 	}
 
 	if kind == .Trailers {
-		if !end_stream || state.tunnel || state.status == 204 || state.status == 304 {
+		if !end_stream || state.tunnel {
 			return {}, headers_protocol_error()
 		}
 
-	} else if kind == .Response && summary.status < 200 {
+		if state.status == .No_Content || state.status == .Not_Modified {
+			return {}, headers_protocol_error()
+		}
+
+	} else if kind == .Response && int(summary.status) < 200 {
 		if end_stream {
 			return {}, headers_protocol_error()
 		}
@@ -1224,12 +1228,14 @@ message_headers :: proc(
 			kind == .Request && summary.method == "CONNECT" ||
 			kind == .Response &&
 				state.request_connect &&
-				summary.status >= 200 &&
-				summary.status < 300
+				int(summary.status) >= 200 &&
+				int(summary.status) < 300
 		next.no_content =
 			!next.tunnel &&
 				kind == .Response &&
-				(state.request_head || summary.status == 204 || summary.status == 304)
+				(state.request_head ||
+						summary.status == .No_Content ||
+						summary.status == .Not_Modified)
 
 		if next.tunnel {
 			if kind == .Response && state.direction == .Send {
@@ -1267,7 +1273,8 @@ message_data :: proc(state: ^Message_State, content_bytes: u64, end_stream: bool
 
 	if state.phase != .Content { return headers_protocol_error() }
 
-	if (state.no_content || state.direction == .Send && state.status == 205 && !state.tunnel) &&
+	if (state.no_content ||
+		   state.direction == .Send && state.status == .Reset_Content && !state.tunnel) &&
 	   content_bytes != 0 {
 		return headers_protocol_error()
 	}

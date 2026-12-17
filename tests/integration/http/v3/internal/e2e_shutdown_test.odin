@@ -99,7 +99,7 @@ e2e_shutdown_case :: proc(t: ^testing.T, mode: E2E_Shutdown_Mode, in_flight: boo
 			write = e2e_sink_write,
 		}
 		e2e_exchange(f, pool, {method = "POST", target = "/wait/200", body = make([]u8, 5000, context.temp_allocator)}, result = result)
-		testing.expectf(t, result.error == .None && result.status == 200 && string(result.body[:result.body_len]) == "late", "%s: the request in flight: %v %q status %d after %v", what, result.error, e2e_reason(result), result.status, time.since(started))
+		testing.expectf(t, result.error == .None && result.status == .OK && string(result.body[:result.body_len]) == "late", "%s: the request in flight: %v %q status %d after %v", what, result.error, e2e_reason(result), result.status, time.since(started))
 		testing.expectf(t, result.handshakes == 1, "%s: the request in flight changed connection", what)
 		_ = sink
 
@@ -136,7 +136,7 @@ e2e_shutdown_case :: proc(t: ^testing.T, mode: E2E_Shutdown_Mode, in_flight: boo
 
 	switch mode {
 	case .Peer_Goaway:
-		testing.expectf(t, result.error == .None && result.status == 200 && result.body_len == 300, "%s: the request after GOAWAY: %v %q status %d (handshakes %d)", what, result.error, e2e_reason(result), result.status, result.handshakes)
+		testing.expectf(t, result.error == .None && result.status == .OK && result.body_len == 300, "%s: the request after GOAWAY: %v %q status %d (handshakes %d)", what, result.error, e2e_reason(result), result.status, result.handshakes)
 		sync.lock(&f.lock)
 		testing.expectf(t, f.listener.admitted == 2, "%s: %d connections admitted, want 2", what, f.listener.admitted)
 		sync.unlock(&f.lock)

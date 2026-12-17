@@ -649,7 +649,19 @@ request_protocol :: proc(r: ^Server_Request) -> Protocol {
 	return .HTTP1
 }
 
-request_method :: proc(r: ^Server_Request) -> string {
+request_method :: proc(r: ^Server_Request) -> HTTP_Method {
+	text := request_method_text(r)
+
+	if text == "" {
+		return .Unknown
+	}
+
+	method, parsed := http_api.method_parse(text)
+	assert(parsed == nil)
+	return method
+}
+
+request_method_text :: proc(r: ^Server_Request) -> string {
 	if r == nil {
 		return ""
 	}
@@ -722,7 +734,7 @@ request_received :: proc(r: ^Server_Request, body: []u8) -> HTTP_Received_Reques
 		return {}
 	}
 
-	text := request_method(r)
+	text := request_method_text(r)
 	method, parsed := http_api.method_parse(text)
 	assert(parsed == nil)
 	path := request_path(r)
@@ -1081,7 +1093,7 @@ response_exchange_init :: proc(
 	}
 
 	r := &w._request
-	method := HTTP_Method.HEAD if request_method(r) == "HEAD" else .GET
+	method := HTTP_Method.HEAD if request_method_text(r) == "HEAD" else .GET
 
 	return server_exchange_error(exchange_init(x, method, config, request_storage_allocator(r)))
 }
@@ -1141,7 +1153,7 @@ response_send :: proc(w: ^Server_Response, x: ^Exchange_Body) -> Error {
 
 response_bytes :: proc(
 	w: ^Server_Response,
-	status: int,
+	status: HTTP_Status,
 	body: []u8,
 	headers: []HTTP_Header = nil,
 ) -> Error {
@@ -1229,7 +1241,7 @@ response_bytes :: proc(
 
 response_text :: proc(
 	w: ^Server_Response,
-	status: int,
+	status: HTTP_Status,
 	text: string,
 	headers: []HTTP_Header = nil,
 ) -> Error {
@@ -1239,7 +1251,7 @@ response_text :: proc(
 server_answer_fill :: proc(
 	r: ^Server_Request,
 	x: ^Exchange_Body,
-	status: int,
+	status: HTTP_Status,
 	body: []u8,
 	headers: []HTTP_Header,
 ) -> Error {
@@ -1253,7 +1265,7 @@ server_answer_fill :: proc(
 		return server_exchange_error(error)
 	}
 
-	method := "HEAD" if request_method(r) == "HEAD" else "GET"
+	method := "HEAD" if request_method_text(r) == "HEAD" else "GET"
 
 	if len(body) > 0 && http_api.response_body_allowed(status, method) {
 		allocator := request_storage_allocator(r)
@@ -1341,7 +1353,7 @@ ws_accept :: proc(
 	switch via in r._via {
 	case Server_H1:
 		refusal, error = ws_accept_h1(via.connection, via.request, policy, out, session)
-		if error == nil && refusal.status == 0 {
+		if error == nil && refusal.status == .None {
 			r._ws = out
 			out._end_copy = &r._ws_end
 		}
@@ -1353,12 +1365,12 @@ ws_accept :: proc(
 		return .Not_Initialized
 	}
 
-	if error == nil && refusal.status == 0 {
+	if error == nil && refusal.status == .None {
 		r._ws = out
 		out._owner_ref = &r._ws
 	}
 
-	if error != nil || refusal.status == 0 {
+	if error != nil || refusal.status == .None {
 		return error
 	}
 

@@ -147,17 +147,17 @@ pool_next_wait_takes_the_earliest_idle_lane :: proc(t: ^testing.T) {
 @(test)
 client_response_status_once_the_head_arrived :: proc(t: ^testing.T) {
 	status, ready := client_response_status(nil)
-	testing.expect(t, status == 0 && !ready)
+	testing.expect(t, status == .None && !ready)
 
 	c := new(Client)
 	defer free(c)
-	c.status = 204
+	c.status = .No_Content
 	status, ready = client_response_status(c)
-	testing.expect(t, status == 0 && !ready)
+	testing.expect(t, status == .None && !ready)
 
 	c.have_status = true
 	status, ready = client_response_status(c)
-	testing.expect(t, status == 204 && ready)
+	testing.expect(t, status == .No_Content && ready)
 }
 
 @(test)
@@ -436,7 +436,7 @@ client_connect_poll_fails_a_ready_tunnel_on_a_dead_lane :: proc(t: ^testing.T) {
 		defer free(tunnel)
 		tunnel.owner = c
 		tunnel.ready = true
-		tunnel.status = 200
+		tunnel.status = .OK
 		tunnel.stream.accepted = true
 		tunnel.stream.id = 0
 		c.tunnels[0] = tunnel

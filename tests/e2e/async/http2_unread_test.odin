@@ -58,11 +58,11 @@ h2u_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 	path := async.request_path(r)
 	if strings.has_prefix(path, "/size/") {
 		n, _ := strconv.parse_int(path[len("/size/"):])
-		_ = async.response_bytes(w, 200, s.body[:min(n, len(s.body))])
+		_ = async.response_bytes(w, .OK, s.body[:min(n, len(s.body))])
 		return .Done
 	}
 	if path == "/ignore" {
-		_ = async.response_text(w, 200, "ignored")
+		_ = async.response_text(w, .OK, "ignored")
 		s.ignored += 1
 		return .Done
 	}
@@ -71,7 +71,7 @@ h2u_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 		for i in 0 ..< s.later_n {
 			h2u_wake(s, i)
 		}
-		_ = async.response_text(w, 200, "released")
+		_ = async.response_text(w, .OK, "released")
 		return .Done
 	}
 	if req == nil {
@@ -114,18 +114,18 @@ h2u_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 	switch path {
 	case "/later":
 		s.read[req.index] = req.received
-		_ = async.response_text(w, 200, fmt.bprint(out[:], req.received))
+		_ = async.response_text(w, .OK, fmt.bprint(out[:], req.received))
 	case "/trail":
 		trailers := async.request_trailers(r)
 		ok := len(trailers) == 1 && trailers[0].name == "x-t" && trailers[0].value == "1"
-		_ = async.response_text(w, 200, "trailers" if ok else "no trailers")
+		_ = async.response_text(w, .OK, "trailers" if ok else "no trailers")
 	case:
 		s.sunk = req.received
 		s.sink_done = true
 		for i in 0 ..< s.later_n {
 			h2u_wake(s, i)
 		}
-		_ = async.response_text(w, 200, fmt.bprint(out[:], req.received))
+		_ = async.response_text(w, .OK, fmt.bprint(out[:], req.received))
 	}
 	free(req, runtime.heap_allocator())
 	r.user = nil

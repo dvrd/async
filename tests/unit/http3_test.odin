@@ -114,7 +114,7 @@ h3_response_fields_filter_and_check :: proc(t: ^testing.T) {
 		{"X-Trace", "a b"},
 		{":status", "500"},
 	}
-	count, ok := h3_response_fields(fields[:], names[:], headers, 12, 200, "GET", true)
+	count, ok := h3_response_fields(fields[:], names[:], headers, 12, .OK, "GET", true)
 	testing.expect(t, ok)
 	testing.expect_value(t, count, 3)
 	testing.expect(t, fields[0].name == "content-type" && fields[0].value == "text/plain")
@@ -125,26 +125,26 @@ h3_response_fields_filter_and_check :: proc(t: ^testing.T) {
 		testing.expect(t, at >= uintptr(&names[0]) && at < uintptr(&names[0]) + uintptr(len(names)),"the value lies in names")
 	}
 
-	count, ok = h3_response_fields(fields[:], names[:], headers[:1], 12, 204, "GET", true)
+	count, ok = h3_response_fields(fields[:], names[:], headers[:1], 12, .No_Content, "GET", true)
 	testing.expect(t, ok && count == 1, "no content-length on a 204")
-	count, ok = h3_response_fields(fields[:], names[:], headers[:1], 12, 200, "HEAD", true)
+	count, ok = h3_response_fields(fields[:], names[:], headers[:1], 12, .OK, "HEAD", true)
 	testing.expect(t, ok && count == 2, "HEAD keeps the length of the body it does not carry")
-	count, ok = h3_response_fields(fields[:], names[:], headers[:1], -1, 200, "GET", true)
+	count, ok = h3_response_fields(fields[:], names[:], headers[:1], -1, .OK, "GET", true)
 	testing.expect(t, ok && count == 1, "no length without one")
-	count, ok = h3_response_fields(fields[:], names[:], headers[:1], 12, 200, "", false)
+	count, ok = h3_response_fields(fields[:], names[:], headers[:1], 12, .OK, "", false)
 	testing.expect(t, ok && count == 1, "a tunnel head takes no length")
 
 	for bad in ([]http.Header{{"bad name", "x"}, {"x-ok", "line\r\nbreak"}, {"", "x"}, {"x-nul", "a\x00b"}}) {
-		_, refused := h3_response_fields(fields[:], names[:], []http.Header{bad}, -1, 200, "GET", true)
+		_, refused := h3_response_fields(fields[:], names[:], []http.Header{bad}, -1, .OK, "GET", true)
 		testing.expectf(t, !refused, "refused %q: %q", bad.name, bad.value)
 	}
 	many: [9]http.Header
 	for &header in many {
 		header = {"x-many", "1"}
 	}
-	_, ok = h3_response_fields(fields[:], names[:], many[:], -1, 200, "GET", true)
+	_, ok = h3_response_fields(fields[:], names[:], many[:], -1, .OK, "GET", true)
 	testing.expect(t, !ok, "more fields than fit")
-	_, ok = h3_response_fields(fields[:], names[:20], headers[:1], -1, 200, "GET", true)
+	_, ok = h3_response_fields(fields[:], names[:20], headers[:1], -1, .OK, "GET", true)
 	testing.expect(t, !ok, "a value past the room in names")
 }
 
@@ -153,7 +153,7 @@ h3_response_fields_trim_padded_values :: proc(t: ^testing.T) {
 	fields: [8]http3.Field
 	names: [128]u8
 	headers := []http.Header{{"X-A", " a"}, {"X-B", "b\t"}, {"X-C", " \tc d\t "}, {"X-E", " "}}
-	count, ok := h3_response_fields(fields[:], names[:], headers, 3, 200, "GET", true)
+	count, ok := h3_response_fields(fields[:], names[:], headers, 3, .OK, "GET", true)
 	testing.expect(t, ok)
 	testing.expect_value(t, count, 5)
 	for want, i in ([]string{"a", "b", "c d", ""}) {
@@ -165,7 +165,7 @@ h3_response_fields_trim_padded_values :: proc(t: ^testing.T) {
 	checked, _ := http3.section_check(section[:count + 1], .Response)
 	testing.expect_value(t, checked, nil)
 	for bad in ([]string{" a\r\n", "\x00 ", " \x7f"}) {
-		_, refused := h3_response_fields(fields[:], names[:], []http.Header{{"x-a", bad}}, -1, 200, "GET", true)
+		_, refused := h3_response_fields(fields[:], names[:], []http.Header{{"x-a", bad}}, -1, .OK, "GET", true)
 		testing.expectf(t, !refused, "refused %q", bad)
 	}
 }
@@ -182,14 +182,14 @@ h3_record_fields_bound_their_copy :: proc(t: ^testing.T) {
 	short := strings.repeat("a", 6000)
 	defer delete(short)
 	fits := []http.Header{{"x", short}}
-	testing.expect_value(t, h3_record_fields(rec, fits, -1, 200, "", false), nil)
+	testing.expect_value(t, h3_record_fields(rec, fits, -1, .OK, "", false), nil)
 	testing.expect(t, len(rec.fields) == 1 && rec.fields[0].value == short)
 	testing.expect(t, raw_data(rec.fields[0].value) != raw_data(short), "the value is copied")
 	kept := rec.fields
 	long := strings.repeat("a", http.MAX_HEADER_SIZE - 1)
 	defer delete(long)
 	over := []http.Header{{"xy", long}}
-	testing.expect_value(t, h3_record_fields(rec, over, -1, 200, "", false), .Capacity)
+	testing.expect_value(t, h3_record_fields(rec, over, -1, .OK, "", false), .Capacity)
 	testing.expect(t, raw_data(rec.fields) == raw_data(kept) && len(rec.fields) == 1, "the record is unchanged")
 }
 
@@ -205,11 +205,11 @@ h3_record_fields_refuses_a_section_past_the_block :: proc(t: ^testing.T) {
 	under := strings.repeat("v", http3.RESPONSE_BLOCK_BYTES - 70)
 	defer delete(under)
 	testing.expect_value(t, h3_response_block_bound({{"x", under, false}}), http3.RESPONSE_BLOCK_BYTES)
-	testing.expect_value(t, h3_record_fields(rec, {{"x", under}}, -1, 200, "", false), nil)
+	testing.expect_value(t, h3_record_fields(rec, {{"x", under}}, -1, .OK, "", false), nil)
 	kept := rec.fields
 	over := strings.repeat("v", http3.RESPONSE_BLOCK_BYTES - 69)
 	defer delete(over)
-	testing.expect_value(t, h3_record_fields(rec, {{"x", over}}, -1, 200, "", false), .Capacity)
+	testing.expect_value(t, h3_record_fields(rec, {{"x", over}}, -1, .OK, "", false), .Capacity)
 	testing.expect(t, raw_data(rec.fields) == raw_data(kept) && rec.fields[0].value == under, "the record is unchanged")
 }
 
@@ -262,7 +262,7 @@ h3_response_min_rate_reaches_the_capsule :: proc(t: ^testing.T) {
 	defer free(rec)
 	rec.listener = &l
 	rec.answered = true
-	rec.status = 200
+	rec.status = .OK
 	rec.rate_override = -1
 	x: Exchange_Body
 	x.state = .Producing
@@ -272,7 +272,7 @@ h3_response_min_rate_reaches_the_capsule :: proc(t: ^testing.T) {
 	response: http3.Server_Response
 	testing.expect_value(t, h3_on_request(&l, &r, &response), http3.Response_Status.Ready)
 	testing.expect_value(t, r.response_min_rate, -1)
-	testing.expect_value(t, response.status, 200)
+	testing.expect_value(t, response.status, .OK)
 }
 
 @(test)
@@ -464,7 +464,7 @@ h3_end_handler :: proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Res
 	if c.runs == c.answer_at {
 		headers := []http.Header{{"X-Note", H3_END_NOTE}}
 		if exchange_init(&c.x, .GET) == nil &&
-		   exchange_respond(&c.x, {status = 200, headers = headers, content_length = 4}) == nil {
+		   exchange_respond(&c.x, {status = .OK, headers = headers, content_length = 4}) == nil {
 			c.lo = uintptr(raw_data(c.x._head_storage))
 			c.hi = c.lo + uintptr(len(c.x._head_storage))
 			c.respond = h3_respond(l, request.id, &c.x)
@@ -603,7 +603,7 @@ h3_tunnel_accept_owns_its_header_values :: proc(t: ^testing.T) {
 			copy(value, H3_TUNNEL_NOTE)
 			c.lo = uintptr(raw_data(value))
 			c.hi = c.lo + uintptr(len(value))
-			c.accept = h3_tunnel_accept(l, request.id, 200, []http.Header{{"X-Note", string(value)}}, &c.tunnel)
+			c.accept = h3_tunnel_accept(l, request.id, .OK, []http.Header{{"X-Note", string(value)}}, &c.tunnel)
 			delete(value)
 			return .Waiting
 		})
@@ -863,7 +863,7 @@ h3_answers_mark_their_connection :: proc(t: ^testing.T) {
 		x: Exchange_Body
 		defer exchange_destroy(&x)
 		testing.expect(t, exchange_init(&x, .GET) == nil, "init")
-		testing.expect(t, exchange_respond(&x, {status = 200, content_length = 0}) == nil, "head")
+		testing.expect(t, exchange_respond(&x, {status = .OK, content_length = 0}) == nil, "head")
 		testing.expect_value(t, h3_respond(l, rec.request.id, &x), nil)
 		testing.expect(t, h3_marked(l, &m), "an answer")
 
@@ -883,7 +883,7 @@ h3_answers_mark_their_connection :: proc(t: ^testing.T) {
 		accepted := cast(^H3_Record)tunnel.user_data
 		_ = h3_marked(l, &m)
 		view: H3_Server_Tunnel
-		testing.expect_value(t, h3_tunnel_accept(l, accepted.request.id, 200, nil, &view), nil)
+		testing.expect_value(t, h3_tunnel_accept(l, accepted.request.id, .OK, nil, &view), nil)
 		testing.expect(t, h3_marked(l, &m), "a tunnel accepted")
 	})
 }
@@ -952,7 +952,7 @@ h3_tunnel_calls_mark_their_connection :: proc(t: ^testing.T) {
 				return .Done
 			}
 			view: H3_Server_Tunnel
-			_ = h3_tunnel_accept(l, request.id, 200, nil, &view)
+			_ = h3_tunnel_accept(l, request.id, .OK, nil, &view)
 			return .Waiting
 		})
 		defer h3_bare_listener_free(l)
@@ -1046,7 +1046,7 @@ h3_response_bodies_mark_their_connection :: proc(t: ^testing.T) {
 		x: Exchange_Body
 		defer exchange_destroy(&x)
 		testing.expect(t, exchange_init(&x, .GET) == nil, "init")
-		testing.expect(t, exchange_respond(&x, {status = 200, content_length = 3}) == nil, "head")
+		testing.expect(t, exchange_respond(&x, {status = .OK, content_length = 3}) == nil, "head")
 		testing.expect_value(t, h3_respond(l, rec.request.id, &x), nil)
 		response: http3.Server_Response
 		testing.expect_value(t, h3_on_request(l, &r, &response), http3.Response_Status.Ready)
@@ -1265,7 +1265,7 @@ h3_request_refused_503_when_no_record_block_is_left :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_on_request(&l, &requests[0], &response), http3.Response_Status.Pending)
 	testing.expect(t, requests[0].user_data != nil, "the first request has its record")
 	testing.expect_value(t, h3_on_request(&l, &requests[1], &response), http3.Response_Status.Ready)
-	testing.expect_value(t, response.status, 503)
+	testing.expect_value(t, response.status, .Service_Unavailable)
 	testing.expect(t, requests[1].user_data == nil, "the refused request has no record")
 	testing.expect_value(t, len(l._records), 1)
 	testing.expect_value(t, l._blocks.stats.exhausted, 1)
@@ -1309,7 +1309,7 @@ h3_record_blocks_go_back_wiped :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_on_request(&l, &r, &response), http3.Response_Status.Pending)
 	rec := cast(^H3_Record)r.user_data
 	if !testing.expect(t, rec != nil, "a record") do return
-	testing.expect_value(t, h3_record_fields(rec, {{"Set-Cookie", "c=3"}}, 3, 200, "GET", true), nil)
+	testing.expect_value(t, h3_record_fields(rec, {{"Set-Cookie", "c=3"}}, 3, .OK, "GET", true), nil)
 	h3_record_free(&l, rec)
 	testing.expect_value(t, budget.block_pool_out(&l._blocks), 0)
 	sanitizer.address_unpoison(region)
@@ -1425,7 +1425,7 @@ h3_handlers_are_bounded_across_closed_connections :: proc(t: ^testing.T) {
 	third.method, third.target, third.authority, third.scheme = "GET", "/x", "synthetic.invalid", "https"
 	response = {}
 	testing.expect_value(t, h3_on_request(&l, third, &response), http3.Response_Status.Ready)
-	testing.expect_value(t, response.status, 503)
+	testing.expect_value(t, response.status, .Service_Unavailable)
 	testing.expect(t, third.user_data == nil, "the refused request has a record")
 	testing.expect_value(t, len(l._records), 6)
 
@@ -1633,7 +1633,7 @@ h3_bytes_handler :: proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> R
 	tracking := cast(^mem.Tracking_Allocator)l._config.allocator.data
 	p.before = int(tracking.total_allocation_count)
 	headers := []http.Header{{ name = "X-Answer", value = "whole" }}
-	p.error = h3_respond_bytes(l, request.id, 200, p.body, headers)
+	p.error = h3_respond_bytes(l, request.id, .OK, p.body, headers)
 	p.during = int(tracking.total_allocation_count) - p.before
 	return .Done
 }
@@ -1670,7 +1670,7 @@ h3_respond_bytes_holds_the_answer_in_the_record :: proc(t: ^testing.T) {
 		testing.expect_value(t, probe.error, nil)
 		testing.expect_value(t, probe.during, 0)
 		testing.expect_value(t, status, http3.Response_Status.Ready)
-		testing.expect_value(t, response.status, 200)
+		testing.expect_value(t, response.status, .OK)
 		rec := cast(^H3_Record)r.user_data
 		if !testing.expect(t, rec != nil && rec.whole && !rec.abandoned, "the answer is the record's") {
 			return
@@ -1900,7 +1900,7 @@ h3_handler_table_holds_the_planned_connections_and_refuses_past_them :: proc(t: 
 	last.connection = u64(len(requests))
 	response = {}
 	testing.expect_value(t, h3_on_request(&l, last, &response), http3.Response_Status.Ready)
-	testing.expect_value(t, response.status, 503)
+	testing.expect_value(t, response.status, .Service_Unavailable)
 	testing.expect(t, last.user_data == nil, "the refused request has no record")
 }
 

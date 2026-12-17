@@ -168,7 +168,7 @@ root_aliases_the_budget_owned_signal_and_offload_names :: proc(t: ^testing.T) {
 root_aliases_the_http_names :: proc(t: ^testing.T) {
 	request: http_api.Request = HTTP_Request{method = HTTP_Method.GET, url = "https://example.invalid/"}
 	header: http_api.Header = HTTP_Header{"accept", "*/*"}
-	head: http_api.Response_Head = HTTP_Response_Head{status = 204}
+	head: http_api.Response_Head = HTTP_Response_Head{status = .No_Content}
 	failure: http_api.Error = HTTP_Parse_Error(HTTP_Error.Invalid_URL)
 	url, parse_error := http_url_parse(request.url)
 	testing.expect(t, parse_error == nil && url.secure && url.host == "example.invalid")
@@ -185,7 +185,7 @@ root_aliases_the_http_names :: proc(t: ^testing.T) {
 	submitted: Exchange_Submit_Result = Exchange_Submit_Result.Accepted
 	_, _, _, _ = state, config, error, submitted
 	testing.expect(t, exchange_init(&x, .GET) == nil)
-	testing.expect(t, exchange_respond(&x, {status = 200, content_length = 0}) == nil)
+	testing.expect(t, exchange_respond(&x, {status = .OK, content_length = 0}) == nil)
 	testing.expect(t, exchange_finish(&x) == nil)
 	_, committed := exchange_head(&x)
 	testing.expect(t, committed)
@@ -218,7 +218,7 @@ root_aliases_the_http_vocabulary_and_tls_errors :: proc(t: ^testing.T) {
 	answer: http_api.Response = HTTP_Response{status = .No_Content}
 	testing.expect_value(t, int(answer.status), 204)
 	parsed, parse_error := http_method_parse("PROPFIND")
-	testing.expect(t, parse_error == nil && parsed == .Other)
+	testing.expect(t, parse_error == nil && parsed == .PROPFIND)
 
 	testing.expect(t, http_header_name_valid("content-type"))
 	testing.expect(t, !http_header_name_valid("bad name") && !http_header_name_valid(""))

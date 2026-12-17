@@ -133,7 +133,7 @@ h2_server_write_stall_spares_a_client_that_drained_while_the_server_was_held :: 
 				run.begun = true
 				handler :: proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result {
 					run := cast(^H2S_Run)user
-					_ = response_bytes(response, 200, run.body)
+					_ = response_bytes(response, .OK, run.body)
 					return .Done
 				}
 				config := Server_Config {
@@ -238,7 +238,7 @@ h2_server_reads_a_settings_ack_before_its_settings_deadline :: proc(t: ^testing.
 			if !run.begun {
 				run.begun = true
 				handler :: proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result {
-					_ = response_bytes(response, 200, transmute([]u8)string("ok"))
+					_ = response_bytes(response, .OK, transmute([]u8)string("ok"))
 					return .Done
 				}
 				config := Server_Config {
@@ -358,7 +358,7 @@ h2s_yield_case :: proc(t: ^testing.T, limits: H2_Limits) {
 					if request_path(request) == "/y" && !intrinsics.atomic_load(&run.stop) {
 						return .Yield
 					}
-					_ = response_bytes(response, 200, transmute([]u8)string("ok"))
+					_ = response_bytes(response, .OK, transmute([]u8)string("ok"))
 					return .Done
 				}
 				config := Server_Config {
@@ -512,7 +512,7 @@ h2s_moved_case :: proc(t: ^testing.T, end: H2S_Moved_End, size := H2S_MOVED_BODY
 					for &octet, i in body {
 						octet = u8('a' + i % 26)
 					}
-					_ = response_bytes(response, 200, body[:run.size])
+					_ = response_bytes(response, .OK, body[:run.size])
 					for &octet in body {
 						octet = 'X'
 					}

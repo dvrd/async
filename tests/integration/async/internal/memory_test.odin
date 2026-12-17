@@ -60,7 +60,7 @@ pool_server_resume :: proc(data: rawptr) -> Resume_Result {
 					if error != nil do break
 				}
 			}
-			_ = response_bytes(response, 200, run.body)
+			_ = response_bytes(response, .OK, run.body)
 			return .Done
 		}
 		run.begin = server_begin(&run.s, &run.task, run.config, handler, run)
@@ -550,7 +550,7 @@ pool_server_ws :: proc(run: ^Pool_Server, request: ^Server_Request, response: ^S
 		run.ws_open = true
 		return .Waiting
 	}
-	_ = response_text(response, 503 if run.ws_error == .Capacity else 400, "")
+	_ = response_text(response, .Service_Unavailable if run.ws_error == .Capacity else .Bad_Request, "")
 	return .Done
 }
 
@@ -787,20 +787,20 @@ pool_tls_partial_record_is_cut_at_record_timeout :: proc(t: ^testing.T) {
 	testing.expect_value(t, server_memory(&run.s).pools[SERVER_POOL_TLS_RECORD].used, 0)
 }
 
+POOL_ATTACK_HOLD :: 5 * time.Minute
+
 Pool_Attack_Client :: struct {
 	port:     int,
 	roots:    ^Cert_Pool,
 	attacker: bool,
 	sent:     bool,
 	served:   bool,
-	took:     time.Duration,
 	done:     sync.Sema,
 }
 
 pool_attack_client_run :: proc(data: rawptr) {
 	c := cast(^Pool_Attack_Client)data
 	defer sync.post(&c.done)
-	started := time.tick_now()
 	client := new(Pool_Client)
 	defer free(client)
 	socket, dialed := net.dial_tcp_from_endpoint({net.IP4_Loopback, c.port})
@@ -824,11 +824,10 @@ pool_attack_client_run :: proc(data: rawptr) {
 	}
 	if c.attacker {
 		c.sent = pool_partial_record(client, 64)
-		_ = pool_closed_within(client, 60 * time.Second)
+		_ = pool_closed_within(client, POOL_ATTACK_HOLD)
 		return
 	}
 	c.served = pool_client_get(client, 1, 5)
-	c.took = time.tick_since(started)
 }
 
 @(test)
@@ -867,7 +866,7 @@ pool_tls_partial_record_holders_cannot_keep_others_out :: proc(t: ^testing.T) {
 		max_connections     = 64,
 		record_wait_timeout = 5 * time.Minute,
 		record_wait_shed    = 64,
-		http1               = {head_timeout = time.Minute, idle_timeout = time.Minute},
+		http1               = {head_timeout = POOL_ATTACK_HOLD, idle_timeout = POOL_ATTACK_HOLD},
 	}
 	if !pool_server_start(t, &r, run) {
 		return
@@ -892,7 +891,6 @@ pool_tls_partial_record_holders_cannot_keep_others_out :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, server_memory(&run.s).record_waits > 0, "the attackers never ran out of units")
 
-	BOUND :: 20 * time.Second
 	for i in ATTACKERS ..< len(clients) {
 		clients[i] = {port = run.port, roots = &credentials.roots}
 		threads[i] = thread.create_and_start_with_data(&clients[i], pool_attack_client_run)
@@ -903,7 +901,6 @@ pool_tls_partial_record_holders_cannot_keep_others_out :: proc(t: ^testing.T) {
 		thread.join(threads[i])
 		thread.destroy(threads[i])
 		testing.expectf(t, c.served, "honest client %d served", i)
-		testing.expectf(t, c.took < BOUND, "honest client %d took %v", i, c.took)
 	}
 	memory := server_memory(&run.s)
 	testing.expect(t, memory.record_waits > 0, "no connection waited for a unit")

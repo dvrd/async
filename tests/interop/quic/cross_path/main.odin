@@ -36,7 +36,7 @@ main :: proc() {
 		roots.roots[:roots.count],
 		time.time_add(time.now(), 8 * time.Second),
 	)
-	assert(first.error == .None && first.status == 200 && string(first.body[:first.body_len]) == "OK")
+	assert(first.error == .None && first.status == .OK && string(first.body[:first.body_len]) == "OK")
 	c := pool.slots[0].client
 	assert(c != nil && c.transport.seen_done && c.transport.migration.declined_preferred.used)
 	for entry in c.transport.migration.peer {assert(!entry.used || entry.sequence != 1)}
@@ -55,7 +55,7 @@ main :: proc() {
 	if second.error != .None {
 		fmt.printf("FAIL %v %s\n", second.error, string(second.reason[:second.reason_len]))
 	}
-	assert(second.error == .None && second.status == 200 && string(second.body[:second.body_len]) == "OK")
+	assert(second.error == .None && second.status == .OK && string(second.body[:second.body_len]) == "OK")
 	validated := false
 	until := time.time_add(time.now(), 10 * time.Second)
 	for {
@@ -78,7 +78,7 @@ main :: proc() {
 			roots.roots[:roots.count],
 			time.time_add(time.now(), 8 * time.Second),
 		)
-		assert(again.error == .None && again.status == 200)
+		assert(again.error == .None && again.status == .OK)
 	}
 	assert(validated)
 	assert(c.handshakes == 1)

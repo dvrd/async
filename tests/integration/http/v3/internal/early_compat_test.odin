@@ -133,7 +133,7 @@ h3_client_early_compatibility_follows_the_rfcs :: proc(t: ^testing.T) {
 		)
 
 		if test_case.error == .None {
-			testing.expectf(t, result.status == 200, "word %d: status %d", test_case.word, result.status)
+			testing.expectf(t, result.status == .OK, "word %d: status %d", test_case.word, result.status)
 			pool_close(pool)
 			continue
 		}

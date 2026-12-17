@@ -103,7 +103,7 @@ h2_response_fields_filter_and_add_content_length :: proc(t: ^testing.T) {
 		{"Transfer-Encoding", "chunked"},
 		{"X-Custom", "Value"},
 	}
-	result, ok := h2_response_fields(fields[:], names[:], 200, headers, 5, true, "GET")
+	result, ok := h2_response_fields(fields[:], names[:], .OK, headers, 5, true, "GET")
 	testing.expect(t, ok)
 	testing.expect_value(t, len(result), 4)
 	if len(result) == 4 {
@@ -134,7 +134,7 @@ h2_response_fields_content_length_rules :: proc(t: ^testing.T) {
 			{204, 0, "GET", false},
 			{304, 10, "GET", false},
 		}) {
-		result, ok := h2_response_fields(fields[:], names[:], item.status, nil, item.length, true, item.method)
+		result, ok := h2_response_fields(fields[:], names[:], HTTP_Status(item.status), nil, item.length, true, item.method)
 		testing.expect(t, ok)
 		has := false
 		for field in result {
@@ -148,16 +148,16 @@ h2_response_fields_content_length_rules :: proc(t: ^testing.T) {
 h2_response_fields_trailers_and_overflow :: proc(t: ^testing.T) {
 	fields: [3]hpack.Field
 	names: [32]u8
-	result, ok := h2_response_fields(fields[:], names[:], 0, []http.Header{{"Grpc-Status", "0"}}, -1, false)
+	result, ok := h2_response_fields(fields[:], names[:], .None, []http.Header{{"Grpc-Status", "0"}}, -1, false)
 	testing.expect(t, ok)
 	testing.expect_value(t, len(result), 1)
 	if len(result) == 1 {
 		testing.expect_value(t, result[0].name, "grpc-status")
 	}
 
-	_, too_many := h2_response_fields(fields[:], names[:], 200, []http.Header{{"a", "1"}, {"b", "2"}, {"c", "3"}}, -1, false)
+	_, too_many := h2_response_fields(fields[:], names[:], .OK, []http.Header{{"a", "1"}, {"b", "2"}, {"c", "3"}}, -1, false)
 	testing.expect(t, !too_many)
-	_, too_long := h2_response_fields(fields[:], names[:], 200, []http.Header{{"a-very-long-header-name-indeed-yes", "1"}}, -1, false)
+	_, too_long := h2_response_fields(fields[:], names[:], .OK, []http.Header{{"a-very-long-header-name-indeed-yes", "1"}}, -1, false)
 	testing.expect(t, !too_long)
 }
 
@@ -167,7 +167,7 @@ h2_response_head_check_refuses_a_head_past_the_bounds :: proc(t: ^testing.T) {
 	defer free(d)
 	fields: [4]hpack.Field
 	names: [36]u8
-	head := http.Response_Head{status = 200, headers = {{"x-a", "1"}}, content_length = 0}
+	head := http.Response_Head{status = .OK, headers = {{"x-a", "1"}}, content_length = 0}
 	roomy := H2_Limits{header_fields = 128, header_list_bytes = 16384}
 
 	d.fields, d.names, d.limits = fields[:], names[:], roomy
@@ -194,25 +194,25 @@ h2_response_fields_add_date_to_final_responses :: proc(t: ^testing.T) {
 	fields: [6]hpack.Field
 	names: [128]u8
 	now := "Wed, 16 Dec 2026 08:49:37 GMT"
-	result, ok := h2_response_fields(fields[:], names[:], 200, nil, 2, true, "GET", now)
+	result, ok := h2_response_fields(fields[:], names[:], .OK, nil, 2, true, "GET", now)
 	testing.expect(t, ok)
 	testing.expect_value(t, len(result), 3)
 	if len(result) == 3 {
 		testing.expect_value(t, result[2].name, "date")
 		testing.expect_value(t, result[2].value, now)
 	}
-	result, ok = h2_response_fields(fields[:], names[:], 200, []http.Header{{"Date", "Sun, 06 Nov 1994 08:49:37 GMT"}}, -1, false, "GET", now)
+	result, ok = h2_response_fields(fields[:], names[:], .OK, []http.Header{{"Date", "Sun, 06 Nov 1994 08:49:37 GMT"}}, -1, false, "GET", now)
 	testing.expect(t, ok)
 	testing.expect_value(t, len(result), 2)
 	if len(result) == 2 {
 		testing.expect_value(t, result[1].value, "Sun, 06 Nov 1994 08:49:37 GMT")
 	}
-	result, ok = h2_response_fields(fields[:], names[:], 100, nil, -1, false, "GET", now)
+	result, ok = h2_response_fields(fields[:], names[:], .Continue, nil, -1, false, "GET", now)
 	testing.expect(t, ok && len(result) == 1)
-	result, ok = h2_response_fields(fields[:], names[:], 0, []http.Header{{"x", "1"}}, -1, false, "GET", now)
+	result, ok = h2_response_fields(fields[:], names[:], .None, []http.Header{{"x", "1"}}, -1, false, "GET", now)
 	testing.expect(t, ok && len(result) == 1)
 	tight: [1]hpack.Field
-	_, fits := h2_response_fields(tight[:], names[:], 200, nil, -1, false, "GET", now)
+	_, fits := h2_response_fields(tight[:], names[:], .OK, nil, -1, false, "GET", now)
 	testing.expect(t, !fits)
 }
 
@@ -274,7 +274,7 @@ h2_calls_on_an_unbegun_server_fail :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2_respond(&s, {}, nil), .Not_Initialized)
 	testing.expect_value(t, h2_respond_trailers(&s, {}, nil), .Not_Initialized)
 	tunnel: H2_Tunnel
-	testing.expect_value(t, h2_tunnel_accept(&s, {}, 200, nil, &tunnel), .Not_Initialized)
+	testing.expect_value(t, h2_tunnel_accept(&s, {}, .OK, nil, &tunnel), .Not_Initialized)
 	testing.expect_value(t, h2_server_resume(&s), Resume_Result.Done)
 	testing.expect_value(t, h2_server_cancel(&s), Resume_Result.Done)
 	testing.expect_value(t, h2_server_stats(&s), H2_Server_Stats{})
@@ -585,10 +585,10 @@ h2_driver_output_full_at_a_short_queue_limit :: proc(t: ^testing.T) {
 h2_tunnel_refused_head_returns_events_to_the_role :: proc(t: ^testing.T) {
 	state: H2_Tunnel_State
 	state.head_pending = true
-	h2_tunnel_head_received(&state, 200)
+	h2_tunnel_head_received(&state, .OK)
 	testing.expect(t, !state.head_pending && !state.closed && !state.refused, "a 2xx opens it")
 	state = {head_pending = true}
-	h2_tunnel_head_received(&state, 404)
+	h2_tunnel_head_received(&state, .Not_Found)
 	testing.expect(t, state.closed && state.refused, "a 404 closes and refuses it")
 }
 
@@ -1078,7 +1078,7 @@ h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
 		x := new(Exchange_Body, heap)
 		exchanges[i] = x
 		assert(exchange_init(x, .GET, {}, heap) == nil)
-		assert(exchange_respond(x, {status = 200, content_length = 2 * CHUNK}) == nil)
+		assert(exchange_respond(x, {status = .OK, content_length = 2 * CHUNK}) == nil)
 		chunk, made := owned.copy_bounded(body, 2 * CHUNK, heap)
 		assert(made == nil)
 		assert(exchange_submit(x, &chunk) == .Accepted)
@@ -1225,7 +1225,7 @@ h2_queued_init :: proc(q: ^H2_Queued) {
 			continue
 		}
 		st.exchange = x
-		assert(exchange_respond(x, {status = 200, content_length = -1}) == nil)
+		assert(exchange_respond(x, {status = .OK, content_length = -1}) == nil)
 		chunk, made := owned.copy_bounded(body, CHUNK, heap)
 		assert(made == nil)
 		assert(exchange_submit(x, &chunk) == .Accepted)
@@ -1281,7 +1281,7 @@ h2_server_response_timeout_ends_when_the_handler_answers :: proc(t: ^testing.T) 
 		testing.expect(t, s._pool_head == q.streams[1], "the refused stream leads the pool waiters")
 
 		if answers {
-			assert(exchange_respond(q.exchanges[2], {status = 204, content_length = 0}) == nil)
+			assert(exchange_respond(q.exchanges[2], {status = .No_Content, content_length = 0}) == nil)
 			assert(exchange_finish(q.exchanges[2]) == nil)
 			h2_server_answer(s, waiting, q.exchanges[2])
 		}
@@ -1587,7 +1587,7 @@ h2_response_fields_trim_padded_values :: proc(t: ^testing.T) {
 	fields: [8]hpack.Field
 	names: [128]u8
 	headers := []http.Header{{"X-A", " a"}, {"X-B", "b\t"}, {"X-C", " \tc d\t "}, {"X-E", " "}}
-	built, ok := h2_response_fields(fields[:], names[:], 200, headers, 3, true)
+	built, ok := h2_response_fields(fields[:], names[:], .OK, headers, 3, true)
 	testing.expect(t, ok)
 	testing.expect_value(t, len(built), 6)
 	if len(built) != 6 {
@@ -1601,7 +1601,7 @@ h2_response_fields_trim_padded_values :: proc(t: ^testing.T) {
 	_, invalid := http2.headers_validate(built, .Response)
 	testing.expect_value(t, invalid, nil)
 
-	trailers, trailed := h2_response_fields(fields[:], names[:], 0, []http.Header{{"X-Sum", "\tabc "}}, -1, false)
+	trailers, trailed := h2_response_fields(fields[:], names[:], .None, []http.Header{{"X-Sum", "\tabc "}}, -1, false)
 	testing.expect(t, trailed && len(trailers) == 1 && trailers[0].value == "abc")
 }
 
@@ -1699,7 +1699,7 @@ h2_server_sends_no_data_on_a_head_response :: proc(t: ^testing.T) {
 		free(x, heap)
 	}
 	assert(exchange_init(x, .GET, {}, heap) == nil)
-	assert(exchange_respond(x, {status = 200, content_length = 2}) == nil)
+	assert(exchange_respond(x, {status = .OK, content_length = 2}) == nil)
 	chunk, made := owned.copy_bounded(transmute([]u8)string("ok"), 2, heap)
 	assert(made == nil)
 	assert(exchange_submit(x, &chunk) == .Accepted)
@@ -1829,7 +1829,7 @@ h2_host_cancelled_case :: proc(t: ^testing.T, failed: bool) {
 			free(x, heap)
 		}
 		assert(exchange_init(x, .GET, {}, heap) == nil)
-		assert(exchange_respond(x, {status = 200, content_length = 2}) == nil)
+		assert(exchange_respond(x, {status = .OK, content_length = 2}) == nil)
 		if failed {
 			assert(exchange_fail(x, .Wrong_Phase))
 		} else {
@@ -2106,8 +2106,8 @@ h2_server_resets_a_head_over_the_peers_list_size :: proc(t: ^testing.T) {
 		c = 'v'
 	}
 	headers := []http.Header{{"x-big", string(value)}}
-	assert(exchange_respond(o.x, {status = 200, headers = headers, content_length = 0}) == nil)
-	head := http.Response_Head{status = 200, headers = headers, content_length = 0}
+	assert(exchange_respond(o.x, {status = .OK, headers = headers, content_length = 0}) == nil)
+	head := http.Response_Head{status = .OK, headers = headers, content_length = 0}
 	testing.expect_value(t, h2_response_head_check(&o.s._driver, head, "GET"), nil)
 
 	passes := 0
@@ -2141,7 +2141,7 @@ h2_server_resets_a_fixed_deadline_while_frames_keep_leaving :: proc(t: ^testing.
 	h2_one_init(&o, block[:], true)
 	defer h2_one_destroy(&o)
 	heap := runtime.heap_allocator()
-	assert(exchange_respond(o.x, {status = 200, content_length = -1}) == nil)
+	assert(exchange_respond(o.x, {status = .OK, content_length = -1}) == nil)
 	body := make([]u8, 2 * PASSES * CHUNK, heap)
 	defer delete(body, heap)
 	chunk, made := owned.copy_bounded(body, len(body), heap)
@@ -2181,7 +2181,7 @@ h2_server_judges_an_expired_deadline_on_the_next_pass :: proc(t: ^testing.T) {
 		h2_one_init(&o, block[:], true)
 		o.s._config.response_idle_timeout = time.Second
 		heap := runtime.heap_allocator()
-		assert(exchange_respond(o.x, {status = 200, content_length = -1}) == nil)
+		assert(exchange_respond(o.x, {status = .OK, content_length = -1}) == nil)
 		for _ in 0 ..< 4 {
 			h2_server_outputs(o.s)
 			h2_pool_drain(&o.s._driver.engine, &o.peer, 1 << 30)
@@ -2438,7 +2438,7 @@ h2_server_answer_in_a_handler_sets_its_deadline_at_the_visit :: proc(t: ^testing
 		return .Waiting
 	}
 	o.st.exchange = nil
-	assert(exchange_respond(o.x, {status = 200, content_length = 0}) == nil)
+	assert(exchange_respond(o.x, {status = .OK, content_length = 0}) == nil)
 	d := &o.s._driver
 	d.passing = true
 	testing.expect(t, h2_driver_now(d) != {}, "the pass's clock")
@@ -2915,7 +2915,7 @@ h2_server_sends_a_body_its_scope_does_not_cover :: proc(t: ^testing.T) {
 			storage   = source.storage[:min(c.storage, 16)],
 			allocator = budget.allocator(source.binding),
 		}
-		assert(exchange_respond(o.x, {status = 200, content_length = i64(c.size)}) == nil)
+		assert(exchange_respond(o.x, {status = .OK, content_length = i64(c.size)}) == nil)
 		assert(exchange_submit(o.x, &chunk) == .Accepted)
 		assert(exchange_finish(o.x) == nil)
 		for passes := 0; passes < 8 && !o.st.final_sent && !o.st.request.closed; passes += 1 {
@@ -3039,7 +3039,7 @@ h2_driver_response_fields_grow_to_their_bounds :: proc(t: ^testing.T) {
 	for &h in headers {
 		h = {"x-a-long-header-name", "value"}
 	}
-	fields, ok := h2_driver_response_fields(&d, 200, headers, -1, false)
+	fields, ok := h2_driver_response_fields(&d, .OK, headers, -1, false)
 	testing.expect(t, ok, "fits once grown")
 	testing.expect_value(t, len(fields), 31)
 	testing.expect(t, len(d.fields) <= d.fields_max && len(d.names) <= d.names_max, "within the bounds")
@@ -3049,7 +3049,7 @@ h2_driver_response_fields_grow_to_their_bounds :: proc(t: ^testing.T) {
 	for &h in more {
 		h = {"x-a-long-header-name", "value"}
 	}
-	_, past := h2_driver_response_fields(&d, 200, more, -1, false)
+	_, past := h2_driver_response_fields(&d, .OK, more, -1, false)
 	testing.expect(t, !past, "more fields than the bound")
 	testing.expectf(t, len(d.fields) == d.fields_max, "grew to its bound: %d", len(d.fields))
 }
@@ -3087,12 +3087,12 @@ h2_driver_response_fields_refuse_first_and_settle_after :: proc(t: ^testing.T) {
 		h = {"x-a-long-header-name-for-the-scratch", "value"}
 	}
 
-	_, refused := h2_driver_response_fields(&d, 42, headers, -1, false)
+	_, refused := h2_driver_response_fields(&d, HTTP_Status(42), headers, -1, false)
 	testing.expect(t, !refused, "no section carries status 42")
 	testing.expect_value(t, len(d.fields), H2_FIELDS_INITIAL)
 	testing.expect_value(t, len(d.names), H2_NAMES_INITIAL)
 
-	fields, built := h2_driver_response_fields(&d, 200, headers, -1, false)
+	fields, built := h2_driver_response_fields(&d, .OK, headers, -1, false)
 	testing.expect(t, built)
 	testing.expect_value(t, len(fields), 151)
 	testing.expect(t, len(d.fields) > H2_FIELDS_KEEP && len(d.names) > H2_NAMES_KEEP, "grown")
@@ -3157,7 +3157,7 @@ h2_sched_handler :: proc(server: ^H2_Server, request: ^H2_Request, user: rawptr)
 	f.exchanges[i] = x
 	assert(exchange_init(x, .GET, {max_retained_bytes = 1 << 20}, heap) == nil)
 	length := i64(-1) if f.open[i] else i64(f.answer[i] * f.chunk)
-	assert(exchange_respond(x, {status = 200, content_length = length}) == nil)
+	assert(exchange_respond(x, {status = .OK, content_length = length}) == nil)
 	body := make([]u8, f.chunk, heap)
 	defer delete(body, heap)
 	for _ in 0 ..< f.answer[i] {
@@ -3579,7 +3579,7 @@ h2_server_tunnel_accept_drops_the_body_rate_tick :: proc(t: ^testing.T) {
 	previous := rt._current_task
 	rt._current_task = &task
 	tunnel: H2_Tunnel
-	accepted := h2_tunnel_accept(s, st.request.id, 200, nil, &tunnel)
+	accepted := h2_tunnel_accept(s, st.request.id, .OK, nil, &tunnel)
 	rt._current_task = previous
 	s._driver.task = nil
 	testing.expect_value(t, accepted, nil)
@@ -3871,7 +3871,7 @@ h2_server_lookahead_lifted_by_another_stream_strands_nothing :: proc(t: ^testing
 	x := new(Exchange_Body, heap)
 	f.exchanges[1] = x
 	assert(exchange_init(x, .GET, {max_retained_bytes = 1 << 20}, heap) == nil)
-	assert(exchange_respond(x, {status = 200, content_length = 2 * CHUNK}) == nil)
+	assert(exchange_respond(x, {status = .OK, content_length = 2 * CHUNK}) == nil)
 	body := make([]u8, CHUNK, heap)
 	defer delete(body, heap)
 	for _ in 0 ..< 2 {
@@ -4018,7 +4018,7 @@ h2_server_tunnel_takes_its_turn_among_pool_waiters :: proc(t: ^testing.T) {
 
 	h2_sched_on_task(&f, proc(f: ^H2_Sched) {
 		st := h2_sched_stream(f, 1)
-		assert(h2_tunnel_accept(f.s, st.request.id, 200, nil, &f.tunnel) == nil)
+		assert(h2_tunnel_accept(f.s, st.request.id, .OK, nil, &f.tunnel) == nil)
 	})
 	tunnel := &f.tunnel
 	h2_sched_pass(&f)
@@ -4093,7 +4093,7 @@ h2_tunnel_sched_init :: proc(f: ^H2_Sched, streams, body_chunks: int) {
 	f.s._driver.tunnels_max = 2
 	h2_sched_on_task(f, proc(f: ^H2_Sched) {
 		st := h2_sched_stream(f, 1)
-		assert(h2_tunnel_accept(f.s, st.request.id, 200, nil, &f.tunnel) == nil)
+		assert(h2_tunnel_accept(f.s, st.request.id, .OK, nil, &f.tunnel) == nil)
 	})
 	h2_sched_pass(f)
 	h2_pool_drain(&f.s._driver.engine, &f.peer, 1 << 30)
@@ -4266,7 +4266,7 @@ h2_credit_init :: proc(
 		defer delete(body, heap)
 		x := new(Exchange_Body, heap)
 		assert(exchange_init(x, .GET, {}, heap) == nil)
-		assert(exchange_respond(x, {status = 200, content_length = i64(bodies[i])}) == nil)
+		assert(exchange_respond(x, {status = .OK, content_length = i64(bodies[i])}) == nil)
 		chunk, made := owned.copy_bounded(body, bodies[i], heap)
 		assert(made == nil)
 		assert(exchange_submit(x, &chunk) == .Accepted)
@@ -4669,7 +4669,7 @@ h2_server_sends_an_answers_head_once_as_it_is_given :: proc(t: ^testing.T) {
 	defer h2_one_destroy(&o)
 	s, st := o.s, o.st
 	d := &s._driver
-	assert(exchange_respond(o.x, {status = 200, content_length = 2}) == nil)
+	assert(exchange_respond(o.x, {status = .OK, content_length = 2}) == nil)
 	body := []u8{'h', 'i'}
 	chunk, made := owned.copy_bounded(body, len(body), runtime.heap_allocator())
 	assert(made == nil)

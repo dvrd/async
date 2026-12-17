@@ -65,7 +65,7 @@ Server_Response :: struct {
 	response_timeout: time.Duration,
 	trailers:         []Field,
 	duplex:           Duplex_Handler,
-	status:           int,
+	status:           http.HTTP_Status,
 	headers:          []Field,
 	body:             []u8,
 	stream:           Response_Stream,
@@ -661,7 +661,7 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 
 			if slot.frame_kind == FRAME_DATA {
 				if amount > live_request_body_limit(s) - len(slot.request_body) {
-					return live_refuse_request(s, slot, 413)
+					return live_refuse_request(s, slot, .Content_Too_Large)
 				}
 
 				if !wiped_append(&slot.request_body, slot.buf[slot.parsed:slot.parsed + amount]) {
@@ -692,7 +692,7 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 			}
 
 			if kind == FRAME_HEADERS && length > u64(len(slot.buf) - header) {
-				return live_refuse_request(s, slot, 431)
+				return live_refuse_request(s, slot, .Request_Header_Fields_Too_Large)
 			}
 
 			if normal_incremental(kind) {
@@ -802,7 +802,7 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 			}
 
 			if header_error == .Destination_Undersized || header_error == .Limit_Exceeded {
-				return live_refuse_request(s, slot, 431)
+				return live_refuse_request(s, slot, .Request_Header_Fields_Too_Large)
 			}
 
 			if header_error != nil {
@@ -861,11 +861,11 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 			}
 
 			if slot.request.method == "CONNECT" && slot.request.protocol == "" {
-				return live_refuse_request(s, slot, 501)
+				return live_refuse_request(s, slot, .Not_Implemented)
 			}
 
 			if summary.content_length > i64(live_request_body_limit(s)) {
-				return live_refuse_request(s, slot, 413)
+				return live_refuse_request(s, slot, .Content_Too_Large)
 			}
 
 			if live_owes_continue(s, slot) {
@@ -969,7 +969,7 @@ live_request_body_limit :: proc(s: ^Live) -> int {
 	return s.config.max_request_body if s.config.max_request_body > 0 else 64 * 1024
 }
 
-live_refuse_request :: proc(s: ^Live, slot: ^In_Stream, status: int) -> bool {
+live_refuse_request :: proc(s: ^Live, slot: ^In_Stream, status: http.HTTP_Status) -> bool {
 	if slot.dispatched || slot.ready || slot.extended {
 		return live_message_error(s, slot)
 	}
@@ -978,7 +978,7 @@ live_refuse_request :: proc(s: ^Live, slot: ^In_Stream, status: int) -> bool {
 		return live_message_error(s, slot)
 	}
 
-	slot.refused = status
+	slot.refused = int(status)
 	slot.discard = true
 	slot.qpack_waiting = false
 	slot.frame_active = false
@@ -1084,7 +1084,7 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 
 	if slot.refused != 0 {
 		slot.response = {
-			status = slot.refused,
+			status = http.HTTP_Status(slot.refused),
 		}
 
 	} else if s.on_request != nil {
@@ -1114,7 +1114,7 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 		}
 
 		slot.response = {
-			status = 200,
+			status = .OK,
 			body   = transmute([]u8)body,
 		}
 	}
@@ -1127,11 +1127,11 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 		return live_stream_error(s, slot, .H3_Internal_Error, .Handler)
 	}
 
-	if slot.response.status < 200 {
+	if int(slot.response.status) < 200 {
 		return live_stream_error(s, slot, .H3_Internal_Error, .Handler)
 	}
 
-	if slot.response.status > 599 {
+	if int(slot.response.status) > 599 {
 		return live_stream_error(s, slot, .H3_Internal_Error, .Handler)
 	}
 
@@ -1141,7 +1141,8 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 
 	fields: [RESPONSE_FIELDS + 1]Field = ---
 	code := slot.response.status
-	status := [3]u8{ '0' + u8(code / 100), '0' + u8(code / 10 % 10), '0' + u8(code % 10) }
+	value := int(code)
+	status := [3]u8{ '0' + u8(value / 100), '0' + u8(value / 10 % 10), '0' + u8(value % 10) }
 	fields[0] = { ":status", string(status[:]), false }
 	copy(fields[1:], slot.response.headers)
 	count := len(slot.response.headers) + 1
@@ -1207,7 +1208,7 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	slot.ready = true
 	s.response_built = true
 
-	if !slot.extended || slot.response.duplex.resume == nil || slot.response.status >= 300 {
+	if !slot.extended || slot.response.duplex.resume == nil || int(slot.response.status) >= 300 {
 		duration := s.config.request_phases.response
 
 		if slot.response.response_timeout > 0 {
@@ -1343,13 +1344,13 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 
 	slot.rate_blocked = false
 	if slot.request.method == "HEAD" ||
-	   slot.response.status == 204 ||
-	   slot.response.status == 304 {
+	   slot.response.status == .No_Content ||
+	   slot.response.status == .Not_Modified {
 		slot.body_at = len(slot.response.body)
 		slot.stream_done = true
 	}
 
-	duplex := slot.extended && slot.response.duplex.resume != nil && slot.response.status < 300
+	duplex := slot.extended && slot.response.duplex.resume != nil && int(slot.response.status) < 300
 
 	for _ in 0 ..< STREAM_WRITE_STEPS {
 		if !duplex {
@@ -1934,9 +1935,11 @@ live_response_rate :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
 
 		tail = quic.find_buf(&s.transport, slot.id)
 
-		if tail == nil { return true }
+		if tail == nil || tail.reset {
+			return true
+		}
 
-		if !(tail.n > 0 || tail.fin && !tail.fin_acked || tail.reset && !tail.reset_acked) {
+		if tail.n == 0 && (!tail.fin || tail.fin_acked) {
 			return true
 		}
 

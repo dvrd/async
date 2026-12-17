@@ -249,7 +249,7 @@ h2f_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 		return .Done
 	}
 	if us_route(async.request_path(r)) == .Big {
-		_ = async.response_bytes(w, 200, app.big)
+		_ = async.response_bytes(w, .OK, app.big)
 		return .Done
 	}
 	if received == nil {
@@ -272,7 +272,7 @@ h2f_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 		break
 	}
 	out: [32]u8
-	_ = async.response_text(w, 200, fmt.bprint(out[:], received^))
+	_ = async.response_text(w, .OK, fmt.bprint(out[:], received^))
 	free(received, runtime.heap_allocator())
 	r.user = nil
 

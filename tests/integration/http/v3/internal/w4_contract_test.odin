@@ -1,5 +1,6 @@
 package http3
 
+import "shared:async/http"
 import "base:runtime"
 import "core:fmt"
 import "core:strings"
@@ -152,11 +153,11 @@ w4_special :: proc(e: ^W4_Entry, r: ^Server_Request, response: ^Server_Response)
 		resume = w4_special_resume,
 		drop   = w4_special_drop,
 	}
-	response.status = 200
+	response.status = .OK
 
 	switch e.mode {
 	case "badstatus":
-		response.status = 99
+		response.status = http.HTTP_Status(99)
 		response.stream = producer
 	case "over", "neg", "zero", "pendn", "ok":
 		response.stream = producer
@@ -178,7 +179,7 @@ w4_special :: proc(e: ^W4_Entry, r: ^Server_Request, response: ^Server_Response)
 		response.duplex = duplex
 		response.body = transmute([]u8)string("x")
 	case "refusedup":
-		response.status = 403
+		response.status = .Forbidden
 		response.duplex = duplex
 	case "tfail", "tdone", "tread":
 		response.duplex = duplex
@@ -588,7 +589,7 @@ w4_callbacks_phases_and_refusals :: proc(t: ^testing.T) {
 
 	e2e_exchange(f, &pool, {method = "GET", target = "/fix/10", headers = fields[:]}, 3 * time.Second, result)
 	fmt.printfln("W4 too many fields -> %v status %d", result.error, result.status)
-	testing.expect_value(t, result.status, 431)
+	testing.expect_value(t, result.status, .Request_Header_Fields_Too_Large)
 	e := e2e_tunnel_open(f, &pool, "/w4/tpend", tunnel)
 	fmt.printfln("W4 phase tunnel pend -> %v", e)
 

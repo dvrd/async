@@ -177,7 +177,7 @@ h3_forged_initials_on_real_udp_do_not_abort_exchange :: proc(t: ^testing.T) {
 	thread.join(worker)
 	testing.expect(t, relay.bad_client && relay.bad_server)
 	testing.expect_value(t, result.error, .None)
-	testing.expect_value(t, result.status, 200)
+	testing.expect_value(t, result.status, .OK)
 	testing.expect_value(t, string(result.body[:result.body_len]), "retry-validated")
 	testing.expect_value(t, probe.calls, 1)
 }

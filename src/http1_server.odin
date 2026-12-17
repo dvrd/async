@@ -512,7 +512,7 @@ h1_respond :: proc(c: ^H1_Server, x: ^Exchange_Body) -> Error {
 
 h1_respond_bytes :: proc(
 	c: ^H1_Server,
-	status: int,
+	status: HTTP_Status,
 	headers: []http.Header,
 	body: []u8,
 ) -> (
@@ -537,7 +537,9 @@ h1_respond_bytes :: proc(
 		content_length = i64(len(body)),
 	}
 
-	if status < 200 || http.response_head_validate(head, upgrade = status == 426) != nil {
+	upgrade := status == .Upgrade_Required
+
+	if int(status) < 200 || http.response_head_validate(head, upgrade = upgrade) != nil {
 		return false, General_Error.Invalid_Config
 	}
 
@@ -739,7 +741,7 @@ h1_respond_upgrade :: proc(c: ^H1_Server, headers: []http.Header) -> Error {
 	interim := h1_continue_rest(c)
 	n, failure := v1.response_head_encode_profile(
 		c._out[len(interim):],
-		{ status = 101, headers = headers, content_length = -1 },
+		{ status = .Switching_Protocols, headers = headers, content_length = -1 },
 		.Upgrade,
 	)
 
@@ -1805,7 +1807,7 @@ h1_answer :: proc(c: ^H1_Server, status: http.HTTP_Status, error: Error, failure
 	date := server_date(date_buffer[:])
 	n, error := v1.response_head_encode_profile(
 		c._out[len(interim):],
-		{ status = int(status), content_length = 0 },
+		{ status = status, content_length = 0 },
 		.Close,
 		date = date,
 	)

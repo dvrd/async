@@ -66,7 +66,7 @@ early_pool_trust_policy_isolation_and_root_snapshot_lifetime :: proc(t: ^testing
 		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	testing.expect_value(t, result.error, .None)
-	testing.expect_value(t, result.status, 200)
+	testing.expect_value(t, result.status, .OK)
 	original := pool.slots[0].client
 	scope_snapshot := client_session_scope(original)
 	tls.cert_pool_destroy(&first)

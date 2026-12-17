@@ -1,5 +1,6 @@
 package http3
 
+import "shared:async/http"
 import "core:crypto/x509"
 import async "shared:async/runtime"
 import "core:net"
@@ -173,9 +174,9 @@ pool_next_wait :: proc(pool: ^Pool) -> (wait: time.Duration, armed: bool) {
 	return
 }
 
-client_response_status :: proc(c: ^Client) -> (status: int, ready: bool) {
+client_response_status :: proc(c: ^Client) -> (status: http.HTTP_Status, ready: bool) {
 	if c == nil || !c.have_status {
-		return 0, false
+		return .None, false
 	}
 
 	return c.status, true

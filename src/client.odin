@@ -59,7 +59,7 @@ Client :: struct {
 
 Client_Response :: struct {
 	protocol:       Protocol,
-	status:         int,
+	status:         HTTP_Status,
 	headers:        []HTTP_Header,
 	content_length: i64,
 	coding:         Coding,

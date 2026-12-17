@@ -141,7 +141,7 @@ h3c_resume :: proc(data: rawptr) -> async.Resume_Result {
 			head, error := async.h3_exchange_head(&c.x)
 			if error == nil {
 				c.have_head = true
-				j.status = head.status
+				j.status = int(head.status)
 				j.coding = head.coding
 			} else if error != .Pending {
 				h3c_end_job(c, j, error)
@@ -757,7 +757,7 @@ H3C_Tunnel :: struct {
 	tunnel:    async.H3_Client_Tunnel,
 	opened:    bool,
 	error:     async.Error,
-	status:    int,
+	status:    async.HTTP_Status,
 	header:    string,
 	wrote:     bool,
 	finished:  bool,
@@ -856,7 +856,7 @@ h3c_tunnel_resume :: proc(data: rawptr) -> async.Resume_Result {
 		}
 		async.h3_tunnel_attach(&c.tunnel, h3c_bulk_step if c.path == "/bulk" else h3c_tunnel_step, c)
 	}
-	if c.status == 0 {
+	if c.status == .None {
 		c.status, _ = async.h3_tunnel_response(&c.tunnel)
 	}
 	result := async.h3_tunnel_resume(&c.tunnel)
@@ -866,7 +866,7 @@ h3c_tunnel_resume :: proc(data: rawptr) -> async.Resume_Result {
 		if c.tunnel._error != .Handle_Closed {
 			c.error = c.tunnel._error
 		}
-		if c.status == 0 {
+		if c.status == .None {
 			c.status, _ = async.h3_tunnel_response(&c.tunnel)
 		}
 	}
@@ -918,7 +918,7 @@ h3_client_tunnel_both_ways :: proc(t: ^testing.T) {
 	h3c_tunnel_run(c, &app, pool, &roots, "/step")
 	if testing.expect(t, sync.sema_wait_with_timeout(&c.done, 90 * time.Second), "the tunnel task finished") {
 		testing.expectf(t, c.error == nil, "tunnel: %v", c.error)
-		testing.expect_value(t, c.status, 200)
+		testing.expect_value(t, c.status, .OK)
 		testing.expect(t, c.wrote, "the client wrote hello")
 		testing.expectf(t, string(c.received[:c.length]) == "echo:hello", "received %q", string(c.received[:c.length]))
 		testing.expectf(t, c.end == .EOF, "the server finished: %v", c.end)
@@ -954,7 +954,7 @@ h3_tunnel_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
 	defer free(c)
 	h3c_tunnel_run(c, &app, pool, &roots, "/reset")
 	if testing.expect(t, sync.sema_wait_with_timeout(&c.done, 90 * time.Second), "the tunnel task finished") {
-		testing.expect_value(t, c.status, 200)
+		testing.expect_value(t, c.status, .OK)
 		testing.expect(t, c.wrote, "the client wrote hello")
 		testing.expectf(t, c.end == .Peer_Reset, "the first end the client read: %v", c.end)
 		testing.expectf(t, c.failure == .Peer_Reset, "h3_tunnel_failure(...): %v", c.failure)
@@ -1027,7 +1027,7 @@ h3_tunnel_echoes_256_kib_without_polling :: proc(t: ^testing.T) {
 	log.infof("256 KiB each way through an HTTP/3 tunnel: finished %v in %v, %d sent, %d echoed back, %d client steps", finished, took, c.sent, len(c.echo), c.steps)
 	if testing.expectf(t, finished, "the tunnel task finished (%d of %d sent, %d echoed)", c.sent, H3C_BULK, len(c.echo)) {
 		testing.expectf(t, c.error == nil, "tunnel: %v", c.error)
-		testing.expect_value(t, c.status, 200)
+		testing.expect_value(t, c.status, .OK)
 		testing.expect_value(t, c.sent, H3C_BULK)
 		testing.expect(t, len(c.echo) == H3C_BULK && string(c.echo[:]) == string(bulk), "the echo is the bulk, whole")
 		testing.expectf(t, c.end == .EOF, "the server finished: %v", c.end)
@@ -1079,7 +1079,7 @@ h3_server_tunnel_wakes_at_its_deadline :: proc(t: ^testing.T) {
 		late := time.tick_diff(app.past_set, app.past_fired)
 		log.infof("a past deadline stepped the tunnel after %v", late)
 		testing.expectf(t, late < 2 * time.Second, "a past deadline stepped it after %v", late)
-		testing.expect_value(t, c.status, 200)
+		testing.expect_value(t, c.status, .OK)
 	}
 }
 

@@ -1232,7 +1232,7 @@ ws_dial_finish_checks_the_detach :: proc(t: ^testing.T) {
 	x._self = x
 	x._stream = &stream
 	x._have_head = true
-	x._response = {status = 101, headers = headers}
+	x._response = {status = .Switching_Protocols, headers = headers}
 	out: WS_Session
 
 	error := ws_dial_finish(d, &out)
@@ -1349,17 +1349,17 @@ ws_policy_apply_refusals :: proc(t: ^testing.T) {
 	rows := []struct {
 		policy:  WS_Accept_Policy,
 		request: websocket.Upgrade_Request,
-		status:  int,
+		status:  HTTP_Status,
 		upgrade: websocket.Upgrade_Error,
 		chosen:  string,
 	} {
-		{{origin = loopback}, {origin = "http://evil.example", has_origin = true}, 403, .Invalid_Origin, ""},
-		{{}, {origin = "http://127.0.0.1", has_origin = true}, 403, .Invalid_Origin, ""},
-		{{}, {}, 0, .None, ""},
-		{{origin = loopback}, {origin = "http://127.0.0.1", has_origin = true}, 0, .None, ""},
-		{{choose_subprotocol = refuse}, {subprotocols = offered}, 400, .Unoffered_Subprotocol, ""},
-		{{choose_subprotocol = unoffered}, {subprotocols = offered}, 400, .Unoffered_Subprotocol, ""},
-		{{choose_subprotocol = first}, {subprotocols = offered}, 0, .None, "chat"},
+		{{origin = loopback}, {origin = "http://evil.example", has_origin = true}, .Forbidden, .Invalid_Origin, ""},
+		{{}, {origin = "http://127.0.0.1", has_origin = true}, .Forbidden, .Invalid_Origin, ""},
+		{{}, {}, .None, .None, ""},
+		{{origin = loopback}, {origin = "http://127.0.0.1", has_origin = true}, .None, .None, ""},
+		{{choose_subprotocol = refuse}, {subprotocols = offered}, .Bad_Request, .Unoffered_Subprotocol, ""},
+		{{choose_subprotocol = unoffered}, {subprotocols = offered}, .Bad_Request, .Unoffered_Subprotocol, ""},
+		{{choose_subprotocol = first}, {subprotocols = offered}, .None, .None, "chat"},
 	}
 	for row, i in rows {
 		chosen, refusal := ws_policy_apply(row.policy, row.request)

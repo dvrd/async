@@ -186,12 +186,12 @@ capacity_echo :: proc(data: rawptr, s: ^Connect_Stream) -> Duplex_Status {
 capacity_ws_handler :: proc(data: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
 	if r.protocol == "websocket" {
 		response^ = {
-			status = 200,
+			status = .OK,
 			duplex = {resume = capacity_echo},
 		}
 	} else {
 		response^ = {
-			status = 200,
+			status = .OK,
 			body   = transmute([]u8)string("ok"),
 		}
 	}

@@ -1,5 +1,6 @@
 package http3
 
+import "shared:async/http"
 import "core:fmt"
 import "core:sync"
 import "core:testing"
@@ -36,11 +37,11 @@ e2e_request_field_limits_at_the_exact_boundaries :: proc(t: ^testing.T) {
 
 		before := f.calls
 		e2e_exchange(f, pool, {method = "GET", target = "/sum", headers = fields[:count]}, result = result)
-		want := 200 if delta <= 0 else 431
+		want := http.HTTP_Status.OK if delta <= 0 else .Request_Header_Fields_Too_Large
 		testing.expectf(t, result.error == .None && result.status == want, "%d fields (limit %d): %v %q status %d, want %d", count + OWN, FIELDS, result.error, e2e_reason(result), result.status, want)
 		testing.expectf(t, f.calls == before + (1 if delta <= 0 else 0), "%d fields: handler calls moved by %d", count + OWN, f.calls - before)
 		e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, result = result)
-		testing.expectf(t, result.error == .None && result.status == 200 && result.body_len == 300 && result.handshakes == 1, "after %d fields: %v status %d body %d handshakes %d", count + OWN, result.error, result.status, result.body_len, result.handshakes)
+		testing.expectf(t, result.error == .None && result.status == .OK && result.body_len == 300 && result.handshakes == 1, "after %d fields: %v status %d body %d handshakes %d", count + OWN, result.error, result.status, result.body_len, result.handshakes)
 	}
 
 	value := make([]u8, OCTETS + 64)
@@ -54,11 +55,11 @@ e2e_request_field_limits_at_the_exact_boundaries :: proc(t: ^testing.T) {
 		size := OCTETS + delta - own_octets - len("x-pad")
 		before := f.calls
 		e2e_exchange(f, pool, {method = "GET", target = "/sum", headers = {{"x-pad", string(value[:size]), false}}}, result = result)
-		want := 200 if delta <= 0 else 431
+		want := http.HTTP_Status.OK if delta <= 0 else .Request_Header_Fields_Too_Large
 		testing.expectf(t, result.error == .None && result.status == want, "%d field octets (limit %d): %v %q status %d, want %d", OCTETS + delta, OCTETS, result.error, e2e_reason(result), result.status, want)
 		testing.expectf(t, f.calls == before + (1 if delta <= 0 else 0), "%d field octets: handler calls moved by %d", OCTETS + delta, f.calls - before)
 		e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, result = result)
-		testing.expectf(t, result.error == .None && result.status == 200 && result.body_len == 300 && result.handshakes == 1, "after %d octets: %v status %d body %d handshakes %d", OCTETS + delta, result.error, result.status, result.body_len, result.handshakes)
+		testing.expectf(t, result.error == .None && result.status == .OK && result.body_len == 300 && result.handshakes == 1, "after %d octets: %v status %d body %d handshakes %d", OCTETS + delta, result.error, result.status, result.body_len, result.handshakes)
 	}
 
 	e2e_expect_idle(t, f, pool, "after request limits")
@@ -90,7 +91,7 @@ e2e_largest_request_the_client_accepts_is_served :: proc(t: ^testing.T) {
 
 	for count in ([?]int{59, 60}) {
 		e2e_exchange(f, pool, {method = "GET", target = "/sum", headers = fields[:count]}, result = result)
-		testing.expectf(t, result.error == .None && result.status == 200, "%d caller fields: %v %q status %d", count, result.error, e2e_reason(result), result.status)
+		testing.expectf(t, result.error == .None && result.status == .OK, "%d caller fields: %v %q status %d", count, result.error, e2e_reason(result), result.status)
 	}
 
 	e2e_exchange(f, pool, {method = "GET", target = "/sum", headers = fields[:61]}, result = result)
@@ -109,7 +110,7 @@ e2e_largest_request_the_client_accepts_is_served :: proc(t: ^testing.T) {
 		e2e_exchange(f, pool, {method = "GET", target = "/sum", headers = {{"cookie", string(value[:size]), false}}}, result = result)
 
 		if delta <= 0 {
-			testing.expectf(t, result.error == .None && result.status == 200, "single value of %d: %v %q status %d", size, result.error, e2e_reason(result), result.status)
+			testing.expectf(t, result.error == .None && result.status == .OK, "single value of %d: %v %q status %d", size, result.error, e2e_reason(result), result.status)
 		} else {
 			testing.expectf(t, result.error == .Invalid_Request, "single value of %d: %v", size, result.error)
 		}
@@ -139,7 +140,7 @@ e2e_response_field_limits_fail_only_the_exchange :: proc(t: ^testing.T) {
 	target_buf: [64]u8
 	after :: proc(t: ^testing.T, f: ^E2E, pool: ^Pool, result: ^Client_Result, what: string, count, size: int) {
 		e2e_exchange(f, pool, {method = "GET", target = "/fix/300/200/a"}, result = result)
-		testing.expectf(t, result.error == .None && result.status == 200 && result.body_len == 300, "after %s %d x %d: %v %q status %d body %d", what, count, size, result.error, e2e_reason(result), result.status, result.body_len)
+		testing.expectf(t, result.error == .None && result.status == .OK && result.body_len == 300, "after %s %d x %d: %v %q status %d body %d", what, count, size, result.error, e2e_reason(result), result.status, result.body_len)
 		testing.expectf(t, result.handshakes == 1, "after %s %d x %d: the lane was replaced (handshakes %d)", what, count, size, result.handshakes)
 		testing.expectf(t, result.header_count == 6, "after %s %d x %d: %d headers reported, want 6", what, count, size, result.header_count)
 	}
@@ -148,7 +149,7 @@ e2e_response_field_limits_fail_only_the_exchange :: proc(t: ^testing.T) {
 		e2e_exchange(f, pool, {method = "GET", target = fmt.bprintf(target_buf[:], "/hdr/%d/4", count)}, result = result)
 
 		if count <= 63 {
-			testing.expectf(t, result.error == .None && result.status == 200 && result.header_count == min(count + 1, 63), "%d response fields: %v %q status %d count %d", count, result.error, e2e_reason(result), result.status, result.header_count)
+			testing.expectf(t, result.error == .None && result.status == .OK && result.header_count == min(count + 1, 63), "%d response fields: %v %q status %d count %d", count, result.error, e2e_reason(result), result.status, result.header_count)
 
 			for index in 0 ..< result.header_count {
 				field, _ := client_result_header(result, index)

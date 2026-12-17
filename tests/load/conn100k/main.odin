@@ -40,7 +40,7 @@ handle :: proc(
 	w: ^async.Server_Response,
 	user: rawptr,
 ) -> async.Resume_Result {
-	_ = async.response_text(w, 200, BODY)
+	_ = async.response_text(w, .OK, BODY)
 	return .Done
 }
 

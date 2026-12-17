@@ -123,7 +123,7 @@ pool_lookup_reads_the_pool_without_changing_it :: proc(t: ^testing.T) {
 
 	testing.expect(t, !pool_lookup(pool, "synthetic.invalid", port, request, roots), "miss before any lane")
 	e2e_exchange(f, pool, request, result = result)
-	if !testing.expectf(t, result.error == .None && result.status == 200, "exchange: %v %d %q", result.error, result.status, e2e_reason(result)) {
+	if !testing.expectf(t, result.error == .None && result.status == .OK, "exchange: %v %d %q", result.error, result.status, e2e_reason(result)) {
 		return
 	}
 	before := pool.slots

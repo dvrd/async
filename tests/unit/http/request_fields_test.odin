@@ -159,7 +159,7 @@ request_fields_reports_each_error :: proc(t: ^testing.T) {
 	out: [8]Header
 	_, error := request_fields({method = .GET, url = "ftp://h/"}, scratch[:], out[:])
 	testing.expect_value(t, error, HTTP_Error.Invalid_URL)
-	for method in ([]Method{.CONNECT, .Other, Method(99)}) {
+	for method in ([]Method{.CONNECT, .Unknown, Method(99)}) {
 		_, error = request_fields({method = method, url = "https://h/"}, scratch[:], out[:])
 		testing.expectf(t, error == .Invalid_Method, "%v: %v", method, error)
 	}

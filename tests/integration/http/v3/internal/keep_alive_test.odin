@@ -59,7 +59,7 @@ h3_one_connection_serves_a_hundred_sequential_requests :: proc(t: ^testing.T) {
 			time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 		)
 
-		if !testing.expectf(t, result.error == .None && result.status == 200, "request %d: %v", index, result.error) {
+		if !testing.expectf(t, result.error == .None && result.status == .OK, "request %d: %v", index, result.error) {
 			break
 		}
 

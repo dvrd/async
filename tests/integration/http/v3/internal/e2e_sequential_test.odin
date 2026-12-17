@@ -1,5 +1,6 @@
 package http3
 
+import "shared:async/http"
 import "core:fmt"
 import "core:testing"
 import "core:time"
@@ -40,7 +41,7 @@ e2e_many_sequential_requests_share_one_connection :: proc(t: ^testing.T) {
 
 		if !testing.expectf(
 			t,
-			result.error == .None && result.status == 200,
+			result.error == .None && result.status == .OK,
 			"request %d %s %d: %v %q status %d",
 			index,
 			method,
@@ -86,7 +87,8 @@ e2e_response_case :: proc(
 	pool: ^Pool,
 	result: ^Client_Result,
 	op: string,
-	size, status: int,
+	size: int,
+	status: http.HTTP_Status,
 	flags: string,
 	method: string = "GET",
 ) -> bool {
@@ -99,7 +101,7 @@ e2e_response_case :: proc(
 	}
 
 	e2e_exchange(f, pool, {method = method, target = target, body_sink = &sink, max_response_bytes = 1 << 20}, result = result)
-	bodiless := method == "HEAD" || status == 204 || status == 304
+	bodiless := method == "HEAD" || status == .No_Content || status == .Not_Modified
 	want := size
 
 	if bodiless {
@@ -186,7 +188,7 @@ e2e_response_sizes_fixed_and_streamed_with_and_without_trailers :: proc(t: ^test
 		for size in E2E_SIZES {
 			for op in ([?]string{"fix", "str"}) {
 				for flags in ([?]string{"-", "t", "a", "ta"}) {
-					if !e2e_response_case(t, f, pool, result, op, size, 200, flags) {
+					if !e2e_response_case(t, f, pool, result, op, size, .OK, flags) {
 						failed += 1
 					}
 
@@ -229,13 +231,13 @@ e2e_bodiless_responses_drop_a_body_the_handler_supplied :: proc(t: ^testing.T) {
 	for size in ([?]int{0, 1, 1024, 1025, 8193, 70000}) {
 		for op in ([?]string{"fix", "str"}) {
 			for flags in ([?]string{"-", "t"}) {
-				e2e_response_case(t, f, pool, result, op, size, 200, flags, "HEAD")
+				e2e_response_case(t, f, pool, result, op, size, .OK, flags, "HEAD")
 				handshakes = max(handshakes, result.handshakes)
-				e2e_response_case(t, f, pool, result, op, size, 204, flags)
+				e2e_response_case(t, f, pool, result, op, size, .No_Content, flags)
 				handshakes = max(handshakes, result.handshakes)
-				e2e_response_case(t, f, pool, result, op, size, 304, flags)
+				e2e_response_case(t, f, pool, result, op, size, .Not_Modified, flags)
 				handshakes = max(handshakes, result.handshakes)
-				e2e_response_case(t, f, pool, result, "fix", 300, 200, "-")
+				e2e_response_case(t, f, pool, result, "fix", 300, .OK, "-")
 				handshakes = max(handshakes, result.handshakes)
 				count += 4
 			}

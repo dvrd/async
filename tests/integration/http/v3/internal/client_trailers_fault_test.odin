@@ -21,7 +21,7 @@ trailer_server_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Serv
 	if r.target != "/bad" {
 		s.good += 1
 		response^ = {
-			status = 200,
+			status = .OK,
 			body   = transmute([]u8)string("echo"),
 		}
 
@@ -129,7 +129,7 @@ h3_client_rejects_content_length_in_trailers :: proc(t: ^testing.T) {
 		)
 		testing.expectf(
 			t,
-			good.error == .None && good.status == 200 && string(good.body[:good.body_len]) == "echo",
+			good.error == .None && good.status == .OK && string(good.body[:good.body_len]) == "echo",
 			"after the malformed response: error=%v status=%d",
 			good.error,
 			good.status,

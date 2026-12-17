@@ -635,7 +635,7 @@ h3_tunnel_head_records_nothing_when_the_copy_fails :: proc(t: ^testing.T) {
 	connect := new(http3.Client_Connect)
 	defer free(connect)
 	connect.ready = true
-	connect.status = 200
+	connect.status = .OK
 	connect.headers[0] = {name = "x-answer", value = "1"}
 	connect.header_count = 1
 	tunnel := new(H3_Client_Tunnel)
@@ -645,12 +645,12 @@ h3_tunnel_head_records_nothing_when_the_copy_fails :: proc(t: ^testing.T) {
 		procedure = refuse_allocate,
 	}
 	testing.expect(t, !h3_tunnel_head(tunnel))
-	testing.expect_value(t, tunnel._status, 0)
+	testing.expect_value(t, tunnel._status, .None)
 	testing.expect(t, tunnel._headers == nil)
 
 	tunnel._allocator = context.allocator
 	testing.expect(t, h3_tunnel_head(tunnel))
-	testing.expect_value(t, tunnel._status, 200)
+	testing.expect_value(t, tunnel._status, .OK)
 	testing.expect_value(t, len(tunnel._headers), 1)
 	delete(tunnel._headers, context.allocator)
 	delete(tunnel._header_storage, context.allocator)

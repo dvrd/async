@@ -28,9 +28,9 @@ TD_Run :: struct {
 td_handler :: proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result {
 	run := cast(^TD_Run)user
 	if request_path(request) == "/big" {
-		_ = response_bytes(response, 200, run.big)
+		_ = response_bytes(response, .OK, run.big)
 	} else {
-		_ = response_text(response, 200, "hello")
+		_ = response_text(response, .OK, "hello")
 	}
 	return .Done
 }

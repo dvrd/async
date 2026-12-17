@@ -47,7 +47,7 @@ e2e_more_origins_than_lanes :: proc(t: ^testing.T) {
 		slowest = max(slowest, took)
 		requests[index] += 1
 
-		if !testing.expectf(t, result.error == .None && result.status == 200 && result.body_len == 300 + index, "step %d origin %d: %v %q status %d body %d after %v", step, index, result.error, e2e_reason(result), result.status, result.body_len, took) {
+		if !testing.expectf(t, result.error == .None && result.status == .OK && result.body_len == 300 + index, "step %d origin %d: %v %q status %d body %d after %v", step, index, result.error, e2e_reason(result), result.status, result.body_len, took) {
 			break
 		}
 
@@ -417,7 +417,7 @@ e2e_resumption_and_early_data_across_two_connections :: proc(t: ^testing.T) {
 		}
 		e2e_exchange(f, pool, request, budget = E2E_RESUMPTION_WAIT, result = result)
 		what := fmt.tprintf("resumed connection %d (%s, early %v)", index, c.method, c.early)
-		ok := testing.expectf(t, result.error == .None && result.status == 200, "%s: %v %q status %d", what, result.error, e2e_reason(result), result.status)
+		ok := testing.expectf(t, result.error == .None && result.status == .OK, "%s: %v %q status %d", what, result.error, e2e_reason(result), result.status)
 
 		if ok && c.method == "GET" {
 			bad := -1
@@ -514,7 +514,7 @@ pool_exchange_request_fits_a_small_thread_stack :: proc(t: ^testing.T) {
 		}, &run)
 		assert(created == .NONE)
 		assert(posix.pthread_join(thread, nil) == .NONE)
-		testing.expectf(t, result.error == .None && result.status == 200 && result.body_len == 300, "step %d: %v %q status %d body %d", step, result.error, e2e_reason(result), result.status, result.body_len)
+		testing.expectf(t, result.error == .None && result.status == .OK && result.body_len == 300, "step %d: %v %q status %d body %d", step, result.error, e2e_reason(result), result.status, result.body_len)
 	}
 
 	testing.expectf(t, result.requests == 2, "the second exchange reused the lane: %d requests on it", result.requests)

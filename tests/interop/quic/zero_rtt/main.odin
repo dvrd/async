@@ -60,7 +60,7 @@ handler :: proc(l: ^async.H3_Server, request: ^async.H3_Request, user: rawptr) -
 	if !q.responded {
 		q.responded = true
 		assert(async.exchange_init(&q.x, .GET, {}, runtime.heap_allocator()) == nil)
-		assert(async.exchange_respond(&q.x, http.Response_Head{status = 200, content_length = 2}) == nil)
+		assert(async.exchange_respond(&q.x, http.Response_Head{status = .OK, content_length = 2}) == nil)
 		assert(async.h3_respond(l, request.id, &q.x) == nil)
 		chunk, error := async.owned_allocate(2, runtime.heap_allocator())
 		assert(error == nil)
@@ -250,7 +250,7 @@ main :: proc() {
 			result.early_accepted,
 			result.status,
 		)
-		assert(result.error == .None && result.status == 200 && string(result.body[:result.body_len]) == "OK")
+		assert(result.error == .None && result.status == .OK && string(result.body[:result.body_len]) == "OK")
 		if i == 0 {
 			assert(!result.resumed)
 			saved := tls.session_cache_lookup(&cache, "localhost", time.now())

@@ -47,7 +47,7 @@ h2w_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 	path := async.request_path(r)
 	if strings.has_prefix(path, "/size/") {
 		n, _ := strconv.parse_int(path[len("/size/"):])
-		_ = async.response_bytes(w, 200, s.body[:min(n, len(s.body))])
+		_ = async.response_bytes(w, .OK, s.body[:min(n, len(s.body))])
 		return .Done
 	}
 	if req == nil {
@@ -93,7 +93,7 @@ h2w_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 		}
 	}
 	out: [32]u8
-	_ = async.response_text(w, 200, fmt.bprint(out[:], req.received))
+	_ = async.response_text(w, .OK, fmt.bprint(out[:], req.received))
 	free(req, runtime.heap_allocator())
 	r.user = nil
 

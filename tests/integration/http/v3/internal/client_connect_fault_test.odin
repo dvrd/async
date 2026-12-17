@@ -32,7 +32,7 @@ connect_server_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Serv
 	}
 
 	response^ = {
-		status = 200,
+		status = .OK,
 		body   = transmute([]u8)string("http-ok"),
 	}
 
@@ -157,7 +157,7 @@ h3_client_connect_needs_the_server_setting :: proc(t: ^testing.T) {
 				roots.roots[:roots.count],
 				time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 			)
-			testing.expectf(t, result.error == .None && result.status == 200, "%v: GET error=%v", fault, result.error)
+			testing.expectf(t, result.error == .None && result.status == .OK, "%v: GET error=%v", fault, result.error)
 		}
 
 		testing.expectf(t, h3_test_wait_read(&s.steps, s.listener.socket), "%v: the server read what the client sent", fault)

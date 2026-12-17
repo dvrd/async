@@ -489,7 +489,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		return .Waiting
 	case .Part:
 		assert(async.response_exchange_init(w, &q.x) == nil)
-		assert(async.exchange_respond(&q.x, {status = 200, content_length = 100}) == nil)
+		assert(async.exchange_respond(&q.x, {status = .OK, content_length = 100}) == nil)
 		chunk, copied := async.owned_copy_bounded(transmute([]u8)string("part\n"), 5)
 		assert(copied == nil)
 		assert(async.exchange_submit(&q.x, &chunk) == .Accepted)
@@ -498,7 +498,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 	case .Trailers:
 		body := "trailed"
 		assert(async.response_exchange_init(w, &q.x) == nil)
-		assert(async.exchange_respond(&q.x, {status = 200, content_length = i64(len(body))}) == nil)
+		assert(async.exchange_respond(&q.x, {status = .OK, content_length = i64(len(body))}) == nil)
 		chunk, copied := async.owned_copy_bounded(transmute([]u8)body, len(body))
 		assert(copied == nil)
 		assert(async.exchange_submit(&q.x, &chunk) == .Accepted)
@@ -519,7 +519,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		text := fmt.bprintf(q.out[:], "[%s]", value)
 		assert(async.response_exchange_init(w, &q.x) == nil)
 		head := async.HTTP_Response_Head {
-			status         = 200,
+			status         = .OK,
 			content_length = i64(len(text)),
 			headers        = {{"X-Padded", US_PADDED}},
 		}
@@ -536,7 +536,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		defer delete(encoded, allocator)
 		body := encoded
 		head := async.HTTP_Response_Head {
-			status  = 200,
+			status  = .OK,
 			headers = {{"Content-Encoding", "gzip"}},
 		}
 		if encoded == nil {
@@ -560,7 +560,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 	case .Set_Cookies:
 		assert(async.response_exchange_init(w, &q.x) == nil)
 		head := async.HTTP_Response_Head {
-			status         = 200,
+			status         = .OK,
 			content_length = 2,
 			headers        = {{"Set-Cookie", "a=1"}, {"Set-Cookie", "b=2"}},
 		}
@@ -587,16 +587,16 @@ ub_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 	case .Bytes:
 		out: [64]u8
 		text := fmt.bprintf(out[:], "bytes %s %s", us_protocol_name(protocol), async.request_method(r))
-		error = async.response_bytes(w, 201, transmute([]u8)text, {{"x-answer", "one-call"}})
-		if again := async.response_text(w, 200, "again"); again == .Wrong_Phase {
+		error = async.response_bytes(w, .Created, transmute([]u8)text, {{"x-answer", "one-call"}})
+		if again := async.response_text(w, .OK, "again"); again == .Wrong_Phase {
 			intrinsics.atomic_add(&app.wrong_phase[protocol], 1)
 		}
 	case .Big:
-		error = async.response_bytes(w, 200, app.big)
+		error = async.response_bytes(w, .OK, app.big)
 	case .Huge:
-		error = async.response_bytes(w, 200, app.huge)
+		error = async.response_bytes(w, .OK, app.huge)
 	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Late_Body, .Trailers, .Ws, .Ws_Strict, .Ws_Destroy, .Ws_Keep, .Stream, .Late_Head, .Poll, .Cookie, .Padded, .Gzip, .Set_Cookies, .Coding_Hold:
-		error = async.response_text(w, 404, "missing")
+		error = async.response_text(w, .Not_Found, "missing")
 	}
 	if error != nil {
 		intrinsics.atomic_add(&app.bytes_failed[protocol], 1)
@@ -620,7 +620,7 @@ us_expect_no_leaks :: proc(t: ^testing.T, tracking: ^mem.Tracking_Allocator) {
 
 us_answer :: proc(w: ^async.Server_Response, q: ^US_Req, status: int, body: []u8) {
 	assert(async.response_exchange_init(w, &q.x) == nil)
-	assert(async.exchange_respond(&q.x, {status = status, content_length = i64(len(body))}) == nil)
+	assert(async.exchange_respond(&q.x, {status = async.HTTP_Status(status), content_length = i64(len(body))}) == nil)
 	if len(body) > 0 {
 		chunk, copied := async.owned_copy_bounded(body, len(body))
 		assert(copied == nil)
@@ -1358,7 +1358,7 @@ usw_resume :: proc(data: rawptr) -> async.Resume_Result {
 				}
 				error = wait
 			}
-			c.status = async.ws_dial_status(&c.dial)
+			c.status = int(async.ws_dial_status(&c.dial))
 			async.ws_dial_destroy(&c.dial)
 			if error != nil {
 				c.error, c.failed = error, true
@@ -1925,9 +1925,9 @@ us_early_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, us
 		for &b in page {
 			b = 'e'
 		}
-		error = async.response_bytes(w, 413, page)
+		error = async.response_bytes(w, .Content_Too_Large, page)
 	} else {
-		error = async.response_text(w, 413, "too large")
+		error = async.response_text(w, .Content_Too_Large, "too large")
 	}
 	if error != nil {
 		intrinsics.atomic_add(&app.bytes_failed[protocol], 1)
@@ -2165,7 +2165,7 @@ uz_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		return .Done
 	}
 	headers := []async.HTTP_Header{{"X-Note", "a value the exchange copies into its head storage"}}
-	if async.exchange_respond(&q.x, {status = 200, headers = headers, content_length = 100}) != nil {
+	if async.exchange_respond(&q.x, {status = .OK, headers = headers, content_length = 100}) != nil {
 		intrinsics.atomic_add(&app.send_failed[protocol], 1)
 		return .Done
 	}
@@ -2285,7 +2285,7 @@ uh_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		}
 	}
 	if index < 0 {
-		async.response_text(w, 404, "no such head")
+		async.response_text(w, .Not_Found, "no such head")
 		return .Waiting
 	}
 	q = new(US_Req, runtime.heap_allocator())
@@ -2296,13 +2296,13 @@ uh_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 	defer mem.dynamic_arena_destroy(&arena)
 	headers := uh_head(async.request_path(r),mem.dynamic_arena_allocator(&arena))
 	assert(async.response_exchange_init(w, &q.x) == nil)
-	assert(async.exchange_respond(&q.x, {status = 200, headers = headers, content_length = 0}) == nil)
+	assert(async.exchange_respond(&q.x, {status = .OK, headers = headers, content_length = 0}) == nil)
 	error := async.response_send(w, &q.x)
 	app.head_error[protocol][index] = error
 	app.head_seen[protocol][index] = true
 	if error != nil {
 		async.exchange_destroy(&q.x)
-		async.response_text(w, 500, "refused")
+		async.response_text(w, .Internal_Server_Error, "refused")
 		return .Waiting
 	}
 	assert(async.exchange_finish(&q.x) == nil)
@@ -2386,7 +2386,7 @@ ul_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 	defer delete(value, runtime.heap_allocator())
 	headers := []async.HTTP_Header{{"x-big", value}}
 	assert(async.response_exchange_init(w, &q.x) == nil)
-	assert(async.exchange_respond(&q.x, {status = 200, headers = headers, content_length = 0}) == nil)
+	assert(async.exchange_respond(&q.x, {status = .OK, headers = headers, content_length = 0}) == nil)
 	app.head_error[protocol][0] = async.response_send(w, &q.x)
 	app.head_seen[protocol][0] = true
 	if app.head_error[protocol][0] == nil {
@@ -2442,7 +2442,7 @@ uw_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 	session: async.WS_Session
 	protocol := async.request_protocol(r)
 	app.ws_config_error[protocol] = async.ws_accept(r, w, {}, &session, {})
-	async.response_text(w, 200, "ok")
+	async.response_text(w, .OK, "ok")
 	return .Done
 }
 
@@ -2500,7 +2500,7 @@ up_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 	slot := 0 if async.request_path(r) == "/certified" else 1
 	app.peers[protocol][slot] = async.request_peer_identity(r)
 	intrinsics.atomic_add(&app.requests[protocol], 1)
-	_ = async.response_text(w, 200, "ok")
+	_ = async.response_text(w, .OK, "ok")
 
 	return .Done
 }
@@ -2631,7 +2631,7 @@ ua_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		intrinsics.atomic_add(&app.send_failed[protocol], 1)
 		return .Done
 	}
-	if async.exchange_respond(&q.x, {status = 200, content_length = 100}) != nil {
+	if async.exchange_respond(&q.x, {status = .OK, content_length = 100}) != nil {
 		intrinsics.atomic_add(&app.send_failed[protocol], 1)
 		return .Done
 	}

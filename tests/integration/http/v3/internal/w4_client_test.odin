@@ -259,10 +259,10 @@ w4_client_pool_lifecycle_misuse :: proc(t: ^testing.T) {
 		testing.expect(t, result.error == .None && result.trailer_count == 2 && result.altsvc_len > 0)
 		e2e_exchange(f, p2, {method = "GET", target = "/fail"}, E2E_EXCHANGE_WAIT, result)
 		fmt.printfln("W4C after /fail -> %v status %d headers %d trailers %d body %d altsvc %d received %d", result.error, result.status, result.header_count, result.trailer_count, result.body_len, result.altsvc_len, result.received_bytes)
-		testing.expect(t, result.status == 0 && result.header_count == 0 && result.trailer_count == 0 && result.body_len == 0 && result.altsvc_len == 0)
+		testing.expect(t, result.status == .None && result.header_count == 0 && result.trailer_count == 0 && result.body_len == 0 && result.altsvc_len == 0)
 		e2e_exchange(f, p2, {method = "GET", target = "/fix/2000/200/ta"}, E2E_EXCHANGE_WAIT, result)
 		w4_at(f, p2, get, {}, result)
-		testing.expect(t, result.status == 0 && result.header_count == 0 && result.trailer_count == 0 && result.body_len == 0 && result.altsvc_len == 0)
+		testing.expect(t, result.status == .None && result.header_count == 0 && result.trailer_count == 0 && result.body_len == 0 && result.altsvc_len == 0)
 		pool_close(p2)
 	}
 
@@ -553,7 +553,7 @@ w4_client_early_data_carries_safe_methods_only :: proc(t: ^testing.T) {
 	for request, index in requests {
 		pool := new(Pool)
 		e2e_exchange(f, pool, request, E2E_EXCHANGE_WAIT, result)
-		testing.expectf(t, result.error == .None && result.status == 200, "request %d (%s): %v %q", index, request.method, result.error, e2e_reason(result))
+		testing.expectf(t, result.error == .None && result.status == .OK, "request %d (%s): %v %q", index, request.method, result.error, e2e_reason(result))
 
 		switch index {
 		case 1:

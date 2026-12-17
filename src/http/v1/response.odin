@@ -17,8 +17,8 @@ response_reuse_allowed :: proc(head: ^Response_Head, method: string) -> (bool, h
 	}
 
 	if head.version != "HTTP/1.1" && head.version != "HTTP/1.0" { return false, .Invalid_Status }
-	if head.status < 100 { return false, .Invalid_Status }
-	if head.status > 999 { return false, .Invalid_Status }
+	if int(head.status) < 100 { return false, .Invalid_Status }
+	if int(head.status) > 999 { return false, .Invalid_Status }
 
 	if len(method) > http.MAX_HEADER_SIZE || !http.header_name_valid(method) {
 		return false, .Invalid_Method
@@ -85,7 +85,7 @@ response_reuse_allowed :: proc(head: ^Response_Head, method: string) -> (bool, h
 		}
 	}
 
-	if close || head.status < 200 || method == "CONNECT" && head.status < 300 {
+	if close || int(head.status) < 200 || method == "CONNECT" && int(head.status) < 300 {
 		return false, {}
 	}
 
@@ -137,7 +137,7 @@ response_stream_head_encode :: proc(
 	int,
 	http.Error,
 ) {
-	if head.status < 200 || profile == .Upgrade {
+	if int(head.status) < 200 || profile == .Upgrade {
 		return 0, .Invalid_Config
 	}
 
@@ -280,19 +280,19 @@ response_profile_encode :: proc(
 	connection: string
 	switch profile {
 	case .Close:
-		if head.status == 101 {
+		if head.status == .Switching_Protocols {
 			return 0, .Invalid_Config
 		}
 
 		connection = "close"
 	case .Keep_Alive:
-		if head.status == 101 || (head.content_length < 0 && !streaming) {
+		if head.status == .Switching_Protocols || (head.content_length < 0 && !streaming) {
 			return 0, .Invalid_Config
 		}
 
 		connection = "keep-alive"
 	case .Upgrade:
-		if head.status != 101 {
+		if head.status != .Switching_Protocols {
 			return 0, .Invalid_Config
 		}
 
@@ -301,7 +301,7 @@ response_profile_encode :: proc(
 		return 0, .Invalid_Config
 	}
 
-	if head.status == 426 {
+	if head.status == .Upgrade_Required {
 		named := false
 
 		for field in head.headers {
@@ -316,7 +316,7 @@ response_profile_encode :: proc(
 	}
 
 	status_buffer, length_buffer: [32]u8
-	status := http.status_text(cast(http.HTTP_Status)head.status)
+	status := http.status_text(head.status)
 	extra_space := ""
 
 	if status == "" {
@@ -325,7 +325,7 @@ response_profile_encode :: proc(
 	}
 
 	representation :=
-		head.status == 304 ||
+		head.status == .Not_Modified ||
 		(method == .HEAD && http.response_body_allowed(head.status))
 	stated := false
 
@@ -352,7 +352,7 @@ response_profile_encode :: proc(
 		length = strconv.write_int(length_buffer[:], head.content_length, 10)
 	}
 
-	emit_date := date != "" && head.status >= 200
+	emit_date := date != "" && int(head.status) >= 200
 
 	if emit_date {
 		if !http.header_value_valid(date) || http.header_value_trim(date) != date {
@@ -398,7 +398,7 @@ response_profile_encode :: proc(
 			profile,
 			head.content_length,
 			representation,
-			head.status,
+			int(head.status),
 		) {
 		case .None:
 		case .Invalid_Name, .Invalid_Value, .Upgrade_Empty:

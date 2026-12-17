@@ -2,6 +2,20 @@
 
 Each section lists the changes a consumer such as Saba or surf must make when it moves its pin past the release that carries them.
 
+## v0.16.0
+
+### Every status is an `HTTP_Status` and a request's method an `HTTP_Method` (breaking)
+
+v0.14.0 gave whole requests and responses shared types, but the rest of the API still took and returned a status as an `int` and the server's `request_method` returned text, so a consumer converted at every call.
+
+- **Taken as `HTTP_Status`:** `response_text`, `response_bytes`, `HTTP_Response_Head.status`, `WS_Refusal.status`, `http.response_body_allowed`.
+- **Returned as `HTTP_Status`:** `Client_Response.status`, `WS_Close.status`, `ws_dial_status`, the status of the per-protocol responses and tunnels (`H1_`, `H2_` and `H3_`), the decoded heads of `http/v1`, `http/v2` and `http/v3`, and `websocket.upgrade_error_status`. `.None` (0) means no answer arrived.
+- **`request_method(r)`** returns `HTTP_Method`. `request_method_text(r)` is new and returns the token as it arrived, which `.Unknown` needs.
+- **`HTTP_Method` has every registered method** (the IANA registry's, WebDAV's included, without `PRI`, which is the HTTP/2 preface's) and `PURGE`. `HTTP_Method.Other` is renamed `.Unknown`, and is left for a token nobody registered, such as `M-SEARCH`. A client can now send all of them; only the nine it had before are retried or sent as early data.
+- `HTTP_Status.Reset_Content` (205) is new, and an HTTP/1.1 answer with it carries its reason phrase.
+- A code the enum does not list is written `HTTP_Status(299)`, and a range is compared as `int(status) >= 200`.
+- **Hosts check:** replace the literals (`response_text(w, 200, body)` is `response_text(w, .OK, body)`) and drop the conversions around a status read from async. An exhaustive `switch` on `HTTP_Status` needs a case for `.Reset_Content`, and one on `HTTP_Method` needs `#partial`. A method that was `.Other` before, such as `PROPFIND`, now has its own member: a host that allows only some methods lists those it allows. Code that printed a status with `%v` prints the member's name: use `%d` for the number.
+
 ## v0.14.0
 
 A consumer moving its pin from `v0.13.x` to `v0.14.0` needs the sections down to the `v0.13.0` heading.

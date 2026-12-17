@@ -1,5 +1,6 @@
 package http3
 
+import "shared:async/http"
 import "shared:async/quic"
 import "shared:async/tls"
 import "core:fmt"
@@ -278,11 +279,11 @@ e2e_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response
 		call.tunnel_limit = e2e_number(r.target, 2)
 
 		if call.tunnel_mode == "refuse" {
-			response.status = 403
+			response.status = .Forbidden
 			return .Ready
 		}
 
-		response.status = 200
+		response.status = .OK
 		response.duplex = {
 			data   = call,
 			resume = e2e_tunnel_resume,
@@ -407,7 +408,7 @@ e2e_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response
 		response.trailers = call.trailers[:]
 	}
 
-	response.status = status
+	response.status = http.HTTP_Status(status)
 	response.headers = call.headers[:count]
 
 	return .Ready

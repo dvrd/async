@@ -344,7 +344,7 @@ client_run_step :: proc(run: ^Client_Run) {
 			return
 		}
 		run.head = true
-		run.status = head.status
+		run.status = int(head.status)
 	}
 	buffer: [64]u8
 	for {

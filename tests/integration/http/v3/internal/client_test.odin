@@ -36,7 +36,7 @@ h3_peer_get :: proc(t: ^testing.T) {
 	fmt.printf("h3-peer get status %d error %v sent %v body %s\n", result.status, result.error, result.sent, body)
 	testing.expect_value(t, result.error, Client_Error.None)
 	testing.expect(t, result.sent)
-	testing.expect_value(t, result.status, 200)
+	testing.expect_value(t, result.status, .OK)
 	testing.expect(t, body == want, body)
 }
 

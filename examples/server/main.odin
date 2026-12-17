@@ -17,7 +17,7 @@ Site :: struct {
 
 handle :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	body := fmt.tprintf("hello %s\n", async.request_path(r))
-	_ = async.response_text(w, 200, body)
+	_ = async.response_text(w, .OK, body)
 	return .Done
 }
 

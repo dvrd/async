@@ -126,7 +126,7 @@ e2e_request_phase_expiry_resets_only_its_stream :: proc(t: ^testing.T) {
 	position := 0
 	sibling :: proc(t: ^testing.T, f: ^E2E, pool: ^Pool, result: ^Client_Result, tunnel: ^Client_Connect, position: ^int, what: string) {
 		e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, budget = E2E_HANG, result = result)
-		testing.expectf(t, result.error == .None && result.status == 200 && result.body_len == 300, "after %s: %v %q status %d body %d", what, result.error, e2e_reason(result), result.status, result.body_len)
+		testing.expectf(t, result.error == .None && result.status == .OK && result.body_len == 300, "after %s: %v %q status %d body %d", what, result.error, e2e_reason(result), result.status, result.body_len)
 		testing.expectf(t, result.handshakes == 1, "after %s: lane replaced (handshakes %d)", what, result.handshakes)
 		echoed := e2e_tunnel_run(tunnel, 3000, 3000, false, false, E2E_HANG, position^, position^)
 		testing.expectf(t, echoed.error == .None && echoed.received == 3000 && echoed.bad_at < 0, "after %s: tunnel echo %v received %d bad at %d (cancelled %v failed %v)", what, echoed.error, echoed.received, echoed.bad_at, tunnel.stream.cancelled, tunnel.stream.failed)
@@ -183,7 +183,7 @@ e2e_request_phase_expiry_resets_only_its_stream :: proc(t: ^testing.T) {
 		what := fmt.tprintf("upload of %d at %v per KiB", c.size, c.delay)
 
 		if c.expire {
-			testing.expectf(t, result.error == .Peer_Reset && result.status == 0, "%s: %v %q status %d after %v, want a reset", what, result.error, e2e_reason(result), result.status, took)
+			testing.expectf(t, result.error == .Peer_Reset && result.status == .None, "%s: %v %q status %d after %v, want a reset", what, result.error, e2e_reason(result), result.status, took)
 			budget := 300 * time.Millisecond if c.size <= 20000 else 2500 * time.Millisecond
 			budget_ms := i64(budget / time.Millisecond)
 			testing.expectf(t, took >= budget - 20 * time.Millisecond, "%s: ended after %v, budget %v", what, took, budget)
@@ -195,7 +195,7 @@ e2e_request_phase_expiry_resets_only_its_stream :: proc(t: ^testing.T) {
 			testing.expectf(t, f.calls == before, "%s: the handler ran", what)
 			sync.unlock(&f.lock)
 		} else {
-			testing.expectf(t, result.error == .None && result.status == 200, "%s: %v %q status %d after %v", what, result.error, e2e_reason(result), result.status, took)
+			testing.expectf(t, result.error == .None && result.status == .OK, "%s: %v %q status %d after %v", what, result.error, e2e_reason(result), result.status, took)
 		}
 
 		sibling(t, f, pool, result, tunnel, &position, what)
@@ -213,10 +213,10 @@ e2e_request_phase_expiry_resets_only_its_stream :: proc(t: ^testing.T) {
 		what := fmt.tprintf("handler of %d ms", wait)
 
 		if wait > 400 {
-			testing.expectf(t, result.error == .Peer_Reset && result.status == 0, "%s: %v %q status %d after %v, want a reset", what, result.error, e2e_reason(result), result.status, took)
+			testing.expectf(t, result.error == .Peer_Reset && result.status == .None, "%s: %v %q status %d after %v, want a reset", what, result.error, e2e_reason(result), result.status, took)
 			testing.expectf(t, took >= 380 * time.Millisecond, "%s: ended after %v, budget 400ms", what, took)
 		} else {
-			testing.expectf(t, result.error == .None && result.status == 200, "%s: %v %q status %d after %v", what, result.error, e2e_reason(result), result.status, took)
+			testing.expectf(t, result.error == .None && result.status == .OK, "%s: %v %q status %d after %v", what, result.error, e2e_reason(result), result.status, took)
 		}
 
 		sibling(t, f, pool, result, tunnel, &position, what)
@@ -350,7 +350,7 @@ e2e_phase_reset_reaches_a_lane_behind_queued_datagrams :: proc(t: ^testing.T) {
 	defer free(result)
 	e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, budget = E2E_HANG, result = result)
 
-	if !testing.expectf(t, result.error == .None && result.status == 200, "warm-up: %v %q", result.error, e2e_reason(result)) {
+	if !testing.expectf(t, result.error == .None && result.status == .OK, "warm-up: %v %q", result.error, e2e_reason(result)) {
 		return
 	}
 
@@ -407,7 +407,7 @@ e2e_phase_reset_reaches_a_lane_behind_queued_datagrams :: proc(t: ^testing.T) {
 	sync.unlock(&f.lock)
 	testing.expectf(t, source.reads_after_reset < 100, "the source was read %d times after the server reset the stream (%v)", source.reads_after_reset, took)
 
-	testing.expectf(t, result.error == .Peer_Reset && result.status == 0, "%v %q status %d after %v (%d read, %d reads after the reset), want a reset", result.error, e2e_reason(result), result.status, took, source.upload.at, source.reads_after_reset)
+	testing.expectf(t, result.error == .Peer_Reset && result.status == .None, "%v %q status %d after %v (%d read, %d reads after the reset), want a reset", result.error, e2e_reason(result), result.status, took, source.upload.at, source.reads_after_reset)
 	testing.expectf(t, seen.seen && seen.left, "body phase seen %v, left %v", seen.seen, seen.left)
 	testing.expect(t, calls == before, "the handler ran")
 }
@@ -518,7 +518,7 @@ e2e_phase_budget_does_not_charge_the_servers_own_stall :: proc(t: ^testing.T) {
 	defer free(result)
 	e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, budget = E2E_HANG, result = result)
 
-	if !testing.expectf(t, result.error == .None && result.status == 200, "warm-up: %v %q", result.error, e2e_reason(result)) {
+	if !testing.expectf(t, result.error == .None && result.status == .OK, "warm-up: %v %q", result.error, e2e_reason(result)) {
 		return
 	}
 
@@ -563,5 +563,5 @@ e2e_phase_budget_does_not_charge_the_servers_own_stall :: proc(t: ^testing.T) {
 	sync.unlock(&f.lock)
 
 	testing.expectf(t, stalled && sync.atomic_load(&stall.delivered) && late > 0, "the listener never stalled past its deadline with the request delivered (stalled %v, delivered %v, %d ms past)", stalled, sync.atomic_load(&stall.delivered), late)
-	testing.expectf(t, result.error == .None && result.status == 200, "upload delivered before a listener stall %d ms past its %v deadline: %v %q status %d (%d read)", late, phase, result.error, e2e_reason(result), result.status, stall.upload.at)
+	testing.expectf(t, result.error == .None && result.status == .OK, "upload delivered before a listener stall %d ms past its %v deadline: %v %q status %d (%d read)", late, phase, result.error, e2e_reason(result), result.status, stall.upload.at)
 }

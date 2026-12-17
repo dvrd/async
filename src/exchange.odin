@@ -42,7 +42,7 @@ Exchange_Config :: struct {
 Exchange_Body :: struct {
 	state:            Exchange_State,
 	request_method:   http.Method,
-	response_status:  int,
+	response_status:  HTTP_Status,
 	produced_bytes:   i64,
 	failure:          Error,
 	_config:          Exchange_Config,
@@ -174,7 +174,7 @@ exchange_respond :: proc(exchange: ^Exchange_Body, head: http.Response_Head) -> 
 		return .Wrong_Phase
 	}
 
-	if head.status < 200 {
+	if int(head.status) < 200 {
 		return HTTP_Error.Invalid_Status
 	}
 
@@ -182,7 +182,7 @@ exchange_respond :: proc(exchange: ^Exchange_Body, head: http.Response_Head) -> 
 		head,
 		exchange._config.max_header_bytes,
 		exchange._config.max_headers,
-		head.status == 426,
+		head.status == .Upgrade_Required,
 	); error != nil {
 		return http_cause(error)
 	}

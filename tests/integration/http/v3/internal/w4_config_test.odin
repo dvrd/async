@@ -122,7 +122,7 @@ w4_listener_config_is_refused_or_serves :: proc(t: ^testing.T) {
 		e2e_exchange(f, pool, {method = "GET", target = "/fix/300", qpack = c.config.qpack if qpack_config_valid(c.config.qpack) else Qpack_Config{}}, wait, result)
 		first, first_status, first_reason := result.error, result.status, fmt.tprintf("%s", e2e_reason(result))
 		if c.name == "defaults" {
-			testing.expect(t, first == nil && first_status == 200)
+			testing.expect(t, first == nil && first_status == .OK)
 		}
 		e2e_exchange(f, pool, {method = "POST", target = "/echo", body = data, qpack = c.config.qpack if qpack_config_valid(c.config.qpack) else Qpack_Config{}}, 2 * time.Second, result)
 		sync.lock(&f.lock)
@@ -493,7 +493,7 @@ w4_static_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Re
 	s.calls += 1
 
 	if r.protocol != "" {
-		response.status = 200
+		response.status = .OK
 		response.duplex = {
 			data = s,
 			resume = proc(data: rawptr, c: ^Connect_Stream) -> Duplex_Status {
@@ -524,7 +524,7 @@ w4_static_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Re
 		return .Ready
 	}
 
-	response.status = 200
+	response.status = .OK
 	response.body = r.body if len(r.body) > 0 else transmute([]u8)string("static")
 
 	return .Ready

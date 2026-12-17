@@ -104,7 +104,7 @@ h2_failure_cause :: proc(f: H2_Failure_Detail) -> Error {
 }
 
 H2_Response :: struct {
-	status:         int,
+	status:         HTTP_Status,
 	headers:        []http.Header,
 	content_length: i64,
 	coding:         Coding,
@@ -1562,9 +1562,9 @@ h2_client_event :: proc(owner: rawptr, event: ^http2.Event_Payload) -> H2_Event_
 }
 
 h2_client_head :: proc(c: ^H2_Client, x: ^H2_Exchange, value: http2.Headers_Event) {
-	status := int(value.summary.status)
+	status := value.summary.status
 	x._started = true
-	if status < 200 {
+	if int(status) < 200 {
 		x._informational += 1
 		if x._informational > c._config.max_informational {
 			h2_exchange_fail(x, .Capacity, { http = .Too_Many_Informational }, true)
@@ -1620,7 +1620,7 @@ h2_client_head :: proc(c: ^H2_Client, x: ^H2_Exchange, value: http2.Headers_Even
 
 	if c._config.decode != {} &&
 	   !x._decode_off &&
-	   status != 206 &&
+	   status != .Partial_Content &&
 	   http.response_body_allowed(status, x._method) &&
 	   h2_one_content_encoding(headers) {
 		for header in headers {
@@ -1734,7 +1734,7 @@ h2_exchange_end :: proc(c: ^H2_Client, x: ^H2_Exchange, trailers: []http.Header)
 	}
 
 	if len(trailers) > 0 {
-		fields, built := h2_response_fields(d.fields, d.names, 0, trailers, -1, false)
+		fields, built := h2_response_fields(d.fields, d.names, .None, trailers, -1, false)
 
 		if !built {
 			return .Capacity

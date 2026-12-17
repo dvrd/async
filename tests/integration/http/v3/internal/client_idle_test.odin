@@ -42,7 +42,7 @@ idle_server_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_
 	}
 
 	response^ = {
-		status = 200,
+		status = .OK,
 		body   = transmute([]u8)string("idle-ok"),
 	}
 
@@ -144,7 +144,7 @@ h3_client_pool_reports_and_honours_the_negotiated_idle_timeout :: proc(t: ^testi
 	}
 	first := idle_exchange(pool, port, &roots, "/probe")
 	timing := first.timing
-	testing.expectf(t, first.error == .None && first.status == 200, "first: error=%v", first.error)
+	testing.expectf(t, first.error == .None && first.status == .OK, "first: error=%v", first.error)
 	testing.expectf(
 		t,
 		timing.negotiated_timeout_ms == 400 &&
@@ -156,7 +156,7 @@ h3_client_pool_reports_and_honours_the_negotiated_idle_timeout :: proc(t: ^testi
 	)
 	time.sleep(time.Duration(timing.effective_timeout_ms) * time.Millisecond + 300 * time.Millisecond)
 	second := idle_exchange(pool, port, &roots, "/probe")
-	testing.expectf(t, second.error == .None && second.status == 200, "second: error=%v", second.error)
+	testing.expectf(t, second.error == .None && second.status == .OK, "second: error=%v", second.error)
 	testing.expectf(t, second.requests == 1, "second: request %d of its connection", second.requests)
 	testing.expect_value(t, s.listener.admitted, 2)
 	testing.expect_value(t, s.calls, 2)
@@ -242,7 +242,7 @@ h3_client_stays_alive_on_server_pings_past_the_idle_timeout :: proc(t: ^testing.
 	defer free(slow)
 	testing.expectf(
 		t,
-		slow.error == .None && slow.status == 200 && string(slow.body[:slow.body_len]) == "idle-ok",
+		slow.error == .None && slow.status == .OK && string(slow.body[:slow.body_len]) == "idle-ok",
 		"slow: error=%v reason=%s",
 		slow.error,
 		string(slow.reason[:slow.reason_len]),
@@ -256,7 +256,7 @@ h3_client_stays_alive_on_server_pings_past_the_idle_timeout :: proc(t: ^testing.
 	pto_ms := quic.recovery_base_pto(&lane.transport.model) / quic.MICROS
 	next, _ := idle_nb_exchange(pool, port, &roots, "/probe")
 	defer free(next)
-	testing.expectf(t, next.error == .None && next.status == 200, "next: error=%v", next.error)
+	testing.expectf(t, next.error == .None && next.status == .OK, "next: error=%v", next.error)
 	if next.requests == 2 {
 		testing.expect_value(t, s.listener.admitted, 1)
 	} else {
@@ -318,7 +318,7 @@ h3_client_takes_queued_pings_before_its_idle_timer :: proc(t: ^testing.T) {
 	testing.expect(t, w.held, "the driving thread was held")
 	testing.expectf(
 		t,
-		slow.error == .None && slow.status == 200 && string(slow.body[:slow.body_len]) == "idle-ok",
+		slow.error == .None && slow.status == .OK && string(slow.body[:slow.body_len]) == "idle-ok",
 		"held %v past an idle period of %v with %d PINGs: error=%v reason=%s",
 		w.past,
 		w.period,

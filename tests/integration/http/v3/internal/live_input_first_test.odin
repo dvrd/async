@@ -10,7 +10,7 @@ LIVE_STALL_PAST :: 300 * time.Millisecond
 
 live_stall_ok :: proc(_: rawptr, _: ^Server_Request, response: ^Server_Response) -> Response_Status {
 	response^ = {
-		status = 200,
+		status = .OK,
 		body   = transmute([]u8)string("ok"),
 	}
 	return .Ready
@@ -228,7 +228,7 @@ live_idle_stall_run :: proc(t: ^testing.T, ask: bool) -> (answered, server_close
 			}
 			if done {
 				status, _ := client_response_status(x.client)
-				answered = e == .None && status == 200
+				answered = e == .None && status == .OK
 				break
 			}
 		}
