@@ -375,6 +375,12 @@ recovery_find_packet :: proc(m: ^Recovery, space: int, number: u64) -> int {
 	return int(m.order_slot[space][k])
 }
 
+recovery_unsent_packet :: proc(m: ^Recovery, space: int, number: u64) {
+	if slot := recovery_find_packet(m, space, number); slot >= 0 {
+		retire_packet(m, space, slot)
+	}
+}
+
 recovery_last_packet :: proc(m: ^Recovery, space: int, number: u64) -> int {
 	n := m.order_n[space]
 

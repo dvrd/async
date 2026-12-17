@@ -1289,6 +1289,7 @@ client_start_open :: proc(
 	handshake_ecn_init(&c.handshake_ecn, request.ecn, c.ecn_capable)
 	c.receive_buffer = client_receive_buffer(request^)
 	udp_ask_receive_buffer(socket, c.receive_buffer)
+	quic.udp_ask_send_buffer(socket)
 	bind_address: net.Endpoint = { net.IP4_Any, 0 }
 	if net.family_from_endpoint(address) == .IP6 {
 		bind_address.address = net.IP6_Any

@@ -181,3 +181,55 @@ pmtu_refused_probe_is_too_large_at_once :: proc(t: ^testing.T) {
 	pmtu_refused(c, 2000)
 	testing.expect_value(t, c.pmtu.high, 65527)
 }
+
+pmtu_test_probe_in_flight :: proc(c: ^Connection, packets: []Recovery_Packet, size: int, pn: u64) {
+	pmtu_test_probe(c, size, pn)
+	c.model.packets[2] = packets
+	c.model.packets[2][0] = {
+		active        = true,
+		number        = pn,
+		mtu_probe     = true,
+		in_flight     = true,
+		ack_eliciting = true,
+		sent_bytes    = size,
+		stream_slot   = -1,
+	}
+	c.model.packet_active[2] = 1
+	c.model.bytes_in_flight = size
+	c.model.spaces[2].ack_eliciting_flight = 1
+	c.model.live_packets = 1
+	order_injected(&c.model, 2)
+}
+
+pmtu_test_probe_left_the_flight :: proc(t: ^testing.T, c: ^Connection, pn: u64) {
+	testing.expect_value(t, recovery_find_packet(&c.model, 2, pn), -1)
+	testing.expect_value(t, c.model.bytes_in_flight, 0)
+	testing.expect_value(t, c.model.spaces[2].ack_eliciting_flight, 0)
+	testing.expect_value(t, c.model.live_packets, 0)
+	testing.expect_value(t, c.pmtu.probe, 0)
+}
+
+@(test)
+pmtu_probe_never_handed_to_the_socket_is_tried_again :: proc(t: ^testing.T) {
+	c := pmtu_test_connection()
+	defer free(c)
+	pmtu_configure(c, 1500)
+	packets: [1]Recovery_Packet
+	pmtu_test_probe_in_flight(c, packets[:], 1500, 4)
+	pmtu_unsent(c)
+	pmtu_test_probe_left_the_flight(t, c, 4)
+	testing.expect_value(t, c.pmtu.lost, 0)
+	testing.expect_value(t, pmtu_next(c), 1500)
+}
+
+@(test)
+pmtu_probe_refused_as_too_large_leaves_the_flight :: proc(t: ^testing.T) {
+	c := pmtu_test_connection()
+	defer free(c)
+	pmtu_configure(c, 9300)
+	packets: [1]Recovery_Packet
+	pmtu_test_probe_in_flight(c, packets[:], 9300, 5)
+	pmtu_refused(c, 9300)
+	pmtu_test_probe_left_the_flight(t, c, 5)
+	testing.expect_value(t, c.pmtu.high, 9300)
+}

@@ -1456,6 +1456,7 @@ client_migrate :: proc(c: ^Client) -> Client_Error {
 	}
 
 	udp_ask_receive_buffer(socket, c.receive_buffer)
+	quic.udp_ask_send_buffer(socket)
 
 	if net.bind(socket, local) != .None { return .Network }
 	if net.set_option(socket, .Receive_Timeout, 40 * time.Millisecond) != nil { return .Network }

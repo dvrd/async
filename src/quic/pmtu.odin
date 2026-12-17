@@ -189,6 +189,7 @@ pmtu_refused :: proc(c: ^Connection, size: int) {
 		return
 	}
 
+	recovery_unsent_packet(&c.model, 2, p.probe_pn)
 	p.high = min(p.high, size)
 	p.probe = 0
 	p.lost = 0
@@ -220,7 +221,14 @@ pmtu_black_hole :: proc(c: ^Connection) {
 }
 
 pmtu_unsent :: proc(c: ^Connection) {
-	c.pmtu.probe = 0
+	p := &c.pmtu
+
+	if p.probe == 0 {
+		return
+	}
+
+	recovery_unsent_packet(&c.model, 2, p.probe_pn)
+	p.probe = 0
 }
 
 output_mtu_probe :: proc(c: ^Connection) -> bool {
