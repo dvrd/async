@@ -4005,7 +4005,7 @@ server_service_one :: proc(s: ^Server, i: int, now: i64, complete: bool) {
 
 	live_hold(p, s.hold)
 
-	if live_service_skips(p, now) && !p.transport.idle_expired {
+	if !live_closing(p) && live_service_skips(p, now) && !p.transport.idle_expired {
 		server_ready_leave(s, p)
 		return
 	}
@@ -4032,6 +4032,7 @@ server_service_one :: proc(s: ^Server, i: int, now: i64, complete: bool) {
 	if live_closing(p) {
 		live_release_application(p)
 		live_closing_send(p)
+		live_closing_wait(s, p, i)
 		return
 	}
 
@@ -4088,7 +4089,25 @@ server_ready_check :: proc(s: ^Server, now: i64) {
 	}
 }
 
+live_closing_wait :: proc(s: ^Server, p: ^Live, i: int) {
+	p.sent_bytes_in = p.bytes_in
+	p.next_due_us = live_due(p, transport_now_us())
+	quic.listener_slot_update(&s.ln, i)
+
+	if live_service_skips(p, transport_now_us()) {
+		server_ready_leave(s, p)
+	}
+}
+
 live_service_skips :: proc(p: ^Live, now: i64) -> bool {
+	if live_closing(p) {
+		return(
+			p.bytes_in == p.sent_bytes_in &&
+			p.pending_output.n == 0 &&
+			now < p.next_due_us \
+		)
+	}
+
 	established := p.quiet || p.config.marks_changes && p.complete && !p.early_started
 	handshake := !p.adopted && !p.early_started
 

@@ -1903,3 +1903,77 @@ h3_held_request_block_outlives_its_slot :: proc(t: ^testing.T) {
 	live_slot_clear(s, next)
 	testing.expect_value(t, budget.block_pool_out(&pool.pool), 0)
 }
+
+@(test)
+h3_closing_connections_wait_for_their_drain_off_the_ready_set :: proc(t: ^testing.T) {
+	COUNT :: 32
+	s := new(Server)
+	defer free(s)
+	s.ln.allocator = context.allocator
+	quic.listener_table_init(&s.ln)
+	defer quic.listener_table_destroy(&s.ln)
+	s.scheduled = true
+	s.ready = make([dynamic]i32)
+	s.serving = make([dynamic]i32)
+	s.due = make([dynamic]Server_Due)
+	s.by_serial = make(map[u64]int)
+	defer {
+		delete(s.ready)
+		delete(s.serving)
+		delete(s.queued)
+		delete(s.due)
+		delete(s.by_serial)
+	}
+	assert(server_grow(s, COUNT))
+	drained := transport_now_us() + 10 * 1_000_000
+	lives: [COUNT]^Live
+
+	for &p, i in lives {
+		p = new(Live)
+		p.conn.user = p
+		p.conn.scid[0] = u8(i + 1)
+		p.server = s
+		p.dead = true
+		p.adopted = true
+		p.transport.initialized = true
+		p.transport.phase = .Draining
+		p.transport.draining_until = drained
+		at := quic.listener_slot_take(&s.ln)
+		quic.listener_slot_fill(&s.ln, at, &p.conn)
+		server_ready_enter(p)
+	}
+
+	testing.expect_value(t, len(s.ready), COUNT)
+	server_service(&s.ln, false)
+	testing.expect_value(t, len(s.ready), 0)
+	testing.expect_value(t, len(s.due), COUNT)
+
+	for p in lives {
+		testing.expect(t, p.due_at != 0, "a closing connection waits on the due heap")
+		testing.expect_value(t, p.next_due_us, drained)
+		testing.expect_value(t, s.ln.slots[p.conn.index].class, quic.Slot_Class.Dead)
+	}
+
+	visits := s.visits
+	server_service(&s.ln, false)
+	testing.expect_value(t, s.visits, visits)
+	lives[0].bytes_in += 1
+	server_ready_enter(lives[0])
+	server_service(&s.ln, false)
+	testing.expect_value(t, s.visits, visits + 1)
+	testing.expect_value(t, len(s.ready), 0)
+	testing.expect(t, lives[0].due_at != 0, "a datagram in the drain is answered, then it waits again")
+
+	for p in lives {
+		p.transport.draining_until = transport_now_us() - 1
+		server_ready_enter(p)
+	}
+
+	server_service(&s.ln, false)
+	testing.expect_value(t, len(s.due), 0)
+	testing.expect_value(t, len(s.ready), 0)
+
+	for c in s.peers {
+		testing.expect(t, c == nil, "every drained connection is retired")
+	}
+}
