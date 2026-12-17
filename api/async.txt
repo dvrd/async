@@ -2911,6 +2911,9 @@ internal	SERVER_DEFAULT_RECORD_WAIT_TIMEOUT	const	type_of(time.Second)
 internal	SERVER_DEFAULT_REQUEST_BYTES	alias	H1_DEFAULT_REQUEST_BYTES
 internal	SERVER_H1_BUFFER_SHARE_PERCENT	const	untyped integer
 internal	SERVER_H2_PAIR_SHARE_PERCENT	const	untyped integer
+internal	SERVER_H3_CONNECTIONS_PER_EARLY_CONTROL	const	untyped integer
+internal	SERVER_H3_CONNECTIONS_PER_FLIGHT	const	untyped integer
+internal	SERVER_H3_CONNECTIONS_PER_POST_HANDSHAKE	const	untyped integer
 internal	SERVER_H3_SHARE_PERCENT	const	untyped integer
 internal	SERVER_HANDSHAKE_EVICT_QUIET	alias	time.Second
 internal	SERVER_LARGE_SHARE_PERCENT	const	untyped integer
@@ -2949,10 +2952,7 @@ internal	SERVER_POOL_REQUEST_LARGE	const	untyped integer
 internal	SERVER_POOL_TLS_BATCH	const	untyped integer
 internal	SERVER_POOL_TLS_RECORD	const	untyped integer
 internal	SERVER_POOL_WS_SESSION	const	untyped integer
-internal	SERVER_QUIC_EARLY_CONTROL_SHARE_PERCENT	const	untyped integer
 internal	SERVER_QUIC_EXTENSION_SHARE_PERCENT	const	untyped integer
-internal	SERVER_QUIC_FLIGHT_SHARE_PERCENT	const	untyped integer
-internal	SERVER_QUIC_POST_HANDSHAKE_SHARE_PERCENT	const	untyped integer
 internal	SERVER_QUIC_RING_SHARE_PERCENT	const	untyped integer
 internal	SERVER_QUIC_STREAM_SHARE_PERCENT	const	untyped integer
 internal	SERVER_RECORD_EVICT_BATCH	const	untyped integer
@@ -4485,6 +4485,7 @@ internal	server_answer_fill	proc	proc(r: ^Server_Request, x: ^Exchange_Body, sta
 internal	server_answer_release	proc	proc(rec: ^Server_Request)
 internal	server_block_round	proc	proc(size: int) -> int
 internal	server_call	proc	proc(s: ^Server, rec: ^Server_Request) -> Resume_Result
+internal	server_ceil_div	proc	proc(n, d: int) -> int
 internal	server_choose	proc	proc(protocols: bit_set[Protocol], secure: bool, negotiated: string) -> Protocol
 internal	server_close_parked	proc	proc(s: ^Server)
 internal	server_codecs_step	proc	proc(s: ^Server) -> Resume_Result
@@ -4530,6 +4531,7 @@ internal	server_h3_floor_bytes	proc	proc(needs: Server_Memory_Shape) -> i64
 internal	server_h3_handler	proc	proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result
 internal	server_h3_handshake_admit	proc	proc(user: rawptr) -> QUIC_Handshake_Admission
 internal	server_h3_handshake_release	proc	proc(user: rawptr)
+internal	server_h3_side_counts	proc	proc(needs: Server_Memory_Shape) -> (flights, post_handshakes, early_controls: int)
 internal	server_h3_stats	proc	proc(s: ^Server) -> H3_Server_Stats
 internal	server_handler_run	proc	proc(s: ^Server, rec: ^Server_Request) -> Resume_Result
 internal	server_handshake_evict	proc	proc(s: ^Server, victim: ^Server_Connection)

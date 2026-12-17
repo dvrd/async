@@ -122,7 +122,7 @@ server_memory_plan_gives_http3_its_request_blocks :: proc(t: ^testing.T) {
 	limit := i64(1 << 30)
 	shape := memory_shape(4, {.HTTP1, .HTTP2, .HTTP3})
 	plan := server_memory_plan(limit, shape)
-	rest := limit - 4 * SERVER_WORKER_FIXED_BYTES
+	rest := limit - 4 * SERVER_WORKER_FIXED_BYTES - server_h3_floor_bytes(shape)
 	h3 := plan.specs[SERVER_POOL_H3_REQUEST]
 	testing.expect_value(t, plan.shortfall_bytes, i64(0))
 	testing.expect_value(t, h3.name, "h3.request")
@@ -320,28 +320,38 @@ server_memory_plan_reserves_a_floor_per_h3_connection :: proc(t: ^testing.T) {
 	each := i64(quic.STREAM_FLOOR_BLOCKS * quic.STREAM_STORE_STRIDE + ring)
 	each += i64(server_h3_connection_bytes())
 	testing.expect(t, server_h3_connection_bytes() >= size_of(http3.Live))
-	testing.expect_value(t, server_h3_floor_bytes(needs), 100_000 * each)
+	side :: proc(needs: Server_Memory_Shape) -> i64 {
+		flights, post_handshakes, early_controls := server_h3_side_counts(needs)
+		bytes := i64(flights) * i64(server_quic_flight_bytes())
+		bytes += i64(post_handshakes) * i64(server_quic_post_handshake_bytes())
+		return bytes + i64(early_controls) * i64(server_quic_early_control_bytes())
+	}
+	flights, post_handshakes, early_controls := server_h3_side_counts(needs)
+	testing.expect_value(t, flights, 100_000 / SERVER_H3_CONNECTIONS_PER_FLIGHT)
+	testing.expect_value(t, post_handshakes, (100_000 + 63) / SERVER_H3_CONNECTIONS_PER_POST_HANDSHAKE)
+	testing.expect_value(t, early_controls, (100_000 + 255) / SERVER_H3_CONNECTIONS_PER_EARLY_CONTROL)
+	testing.expect_value(t, server_h3_floor_bytes(needs), 100_000 * each + side(needs))
 	least := needs
 	least.h3_connections = 0
+	shares := needs.workers + 1
+	least_flights, _, _ := server_h3_side_counts(least)
+	testing.expect_value(t, least_flights, SERVER_MIN_QUIC_FLIGHTS_PER_SHARE * shares)
 	required := server_memory_required(needs)
-	testing.expect_value(t, required, server_memory_required(least) + 100_000 * each)
+	added := 100_000 * each + side(needs) - side(least)
+	testing.expect_value(t, required, server_memory_required(least) + added)
 	plan := server_memory_plan(required, needs)
 	testing.expect_value(t, plan.shortfall_bytes, i64(0))
 	testing.expect(t, plan.specs[SERVER_POOL_QUIC_RING].count >= 100_000, "a ring group each")
 	testing.expect_value(t, plan.specs[SERVER_POOL_H3_CONNECTION].count, 100_000)
 	testing.expect(t, plan.specs[SERVER_POOL_QUIC_EXTENSION].count > 0, "extensions are planned")
-	post_handshakes := plan.specs[SERVER_POOL_QUIC_POST_HANDSHAKE]
-	testing.expect(t, post_handshakes.count > 0, "post-handshake buffers are planned")
-	testing.expect(t, post_handshakes.stride >= size_of(quic.Post_Handshake_Buffers))
-	testing.expect(t, post_handshakes.count < 100_000, "not one per connection")
-	flights := plan.specs[SERVER_POOL_QUIC_FLIGHT]
-	testing.expect(t, flights.count > 0, "flights are planned")
-	testing.expect(t, flights.stride >= size_of(quic.Connection_Flight))
-	testing.expect(t, flights.count < 100_000, "not one per connection")
-	early := plan.specs[SERVER_POOL_QUIC_EARLY_CONTROL]
-	testing.expect(t, early.count > 0, "early controls are planned")
-	testing.expect(t, early.stride >= size_of(quic.Early_Controls))
-	testing.expect(t, early.count < 100_000, "not one per connection")
+	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_FLIGHT].count, flights)
+	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_POST_HANDSHAKE].count, post_handshakes)
+	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_EARLY_CONTROL].count, early_controls)
+	testing.expect(t, plan.specs[SERVER_POOL_QUIC_FLIGHT].stride >= size_of(quic.Connection_Flight))
+	post_stride := plan.specs[SERVER_POOL_QUIC_POST_HANDSHAKE].stride
+	testing.expect(t, post_stride >= size_of(quic.Post_Handshake_Buffers))
+	early_stride := plan.specs[SERVER_POOL_QUIC_EARLY_CONTROL].stride
+	testing.expect(t, early_stride >= size_of(quic.Early_Controls))
 	floors := 100_000 * quic.STREAM_FLOOR_BLOCKS
 	testing.expect(t, plan.specs[SERVER_POOL_QUIC_STREAM].count >= floors, "a floor each")
 	testing.expect_value(t, server_memory_plan(required - 1, needs).shortfall_bytes, i64(1))

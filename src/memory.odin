@@ -36,11 +36,9 @@ SERVER_QUIC_RING_SHARE_PERCENT :: 2
 
 SERVER_QUIC_EXTENSION_SHARE_PERCENT :: 2
 
-SERVER_QUIC_POST_HANDSHAKE_SHARE_PERCENT :: 1
-
-SERVER_QUIC_FLIGHT_SHARE_PERCENT :: 2
-
-SERVER_QUIC_EARLY_CONTROL_SHARE_PERCENT :: 1
+SERVER_H3_CONNECTIONS_PER_FLIGHT :: 16
+SERVER_H3_CONNECTIONS_PER_POST_HANDSHAKE :: 64
+SERVER_H3_CONNECTIONS_PER_EARLY_CONTROL :: 256
 
 SERVER_H2_PAIR_SHARE_PERCENT :: 2
 
@@ -149,8 +147,37 @@ server_h3_floor_bytes :: proc(needs: Server_Memory_Shape) -> i64 {
 	ring := quic.stream_ring_bytes(http3.SEND_STREAM_WINDOW, http3.RECEIVE_STREAM_WINDOW)
 	floor := i64(quic.STREAM_FLOOR_BLOCKS * quic.STREAM_STORE_STRIDE + ring)
 	floor += i64(server_h3_connection_bytes())
+	flights, post_handshakes, early_controls := server_h3_side_counts(needs)
+	side := i64(flights) * i64(server_quic_flight_bytes())
+	side += i64(post_handshakes) * i64(server_quic_post_handshake_bytes())
+	side += i64(early_controls) * i64(server_quic_early_control_bytes())
 
-	return i64(needs.h3_connections) * floor
+	return i64(needs.h3_connections) * floor + side
+}
+
+server_h3_side_counts :: proc(
+	needs: Server_Memory_Shape,
+) -> (
+	flights, post_handshakes, early_controls: int,
+) {
+	if .HTTP3 not_in needs.protocols {
+		return 0, 0, 0
+	}
+
+	shares := needs.workers + 1
+	n := needs.h3_connections
+	flights = server_ceil_div(n, SERVER_H3_CONNECTIONS_PER_FLIGHT)
+	flights = max(flights, SERVER_MIN_QUIC_FLIGHTS_PER_SHARE * shares)
+	post_handshakes = server_ceil_div(n, SERVER_H3_CONNECTIONS_PER_POST_HANDSHAKE)
+	post_handshakes = max(post_handshakes, SERVER_MIN_QUIC_POST_HANDSHAKES_PER_SHARE * shares)
+	early_controls = server_ceil_div(n, SERVER_H3_CONNECTIONS_PER_EARLY_CONTROL)
+	early_controls = max(early_controls, SERVER_MIN_QUIC_EARLY_CONTROLS_PER_SHARE * shares)
+
+	return flights, post_handshakes, early_controls
+}
+
+server_ceil_div :: proc(n, d: int) -> int {
+	return (n + d - 1) / d
 }
 
 server_h3_connection_bytes :: proc() -> int {
@@ -318,12 +345,7 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 		sharded = true,
 	}
 
-	quic_post_handshakes := 0
-
-	if .HTTP3 in needs.protocols {
-		share := rest / 100 * SERVER_QUIC_POST_HANDSHAKE_SHARE_PERCENT
-		quic_post_handshakes = int(share / i64(server_quic_post_handshake_bytes()))
-	}
+	quic_flights, quic_post_handshakes, quic_early_controls := server_h3_side_counts(needs)
 
 	plan.specs[SERVER_POOL_QUIC_POST_HANDSHAKE] = {
 		name    = "quic.post_handshake",
@@ -333,26 +355,12 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 		sharded = true,
 	}
 
-	quic_flights := 0
-
-	if .HTTP3 in needs.protocols {
-		share := rest / 100 * SERVER_QUIC_FLIGHT_SHARE_PERCENT
-		quic_flights = int(share / i64(server_quic_flight_bytes()))
-	}
-
 	plan.specs[SERVER_POOL_QUIC_FLIGHT] = {
 		name    = "quic.flight",
 		stride  = server_quic_flight_bytes(),
 		count   = quic_flights,
 		align   = budget.BLOCK_ALIGNMENT,
 		sharded = true,
-	}
-
-	quic_early_controls := 0
-
-	if .HTTP3 in needs.protocols {
-		share := rest / 100 * SERVER_QUIC_EARLY_CONTROL_SHARE_PERCENT
-		quic_early_controls = int(share / i64(server_quic_early_control_bytes()))
 	}
 
 	plan.specs[SERVER_POOL_QUIC_EARLY_CONTROL] = {
