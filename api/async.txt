@@ -2400,7 +2400,6 @@ internal	H3_Field.name	field	string
 internal	H3_Field.value	field	string
 internal	H3_Field.never_indexed	field	bool
 internal	H3_HANDLER_TABLE_MIN	const	untyped integer
-internal	H3_HANDLER_TABLE_RESERVED	const	untyped integer
 internal	H3_HANDLER_YIELDS	const	untyped integer
 internal	H3_Handler	type	#type proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result
 internal	H3_Handler_Count	struct	struct
@@ -4166,8 +4165,7 @@ internal	h3_forward	proc	proc(user: rawptr, shard: int, packet: []u8, from: net.
 internal	h3_handler_find	proc	proc(t: ^H3_Handler_Table, connection: u64) -> int
 internal	h3_handler_finished	proc	proc(l: ^H3_Server, rec: ^H3_Record)
 internal	h3_handler_home	proc	proc(t: ^H3_Handler_Table, connection: u64) -> int
-internal	h3_handler_insert	proc	proc(t: ^H3_Handler_Table, connection: u64, allocator: mem.Allocator) -> (int, bool)
-internal	h3_handler_place	proc	proc(t: ^H3_Handler_Table, connection: u64) -> int
+internal	h3_handler_insert	proc	proc(t: ^H3_Handler_Table, connection: u64) -> (int, bool)
 internal	h3_handler_remove	proc	proc(t: ^H3_Handler_Table, at: int)
 internal	h3_handler_started	proc	proc(l: ^H3_Server, rec: ^H3_Record) -> bool
 internal	h3_handler_table_destroy	proc	proc(t: ^H3_Handler_Table, allocator: mem.Allocator)

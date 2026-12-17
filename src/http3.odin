@@ -2292,7 +2292,6 @@ H3_Handler_Count :: struct {
 }
 
 H3_HANDLER_TABLE_MIN :: 64
-H3_HANDLER_TABLE_RESERVED :: 4096
 
 h3_handler_table_init :: proc(
 	t: ^H3_Handler_Table,
@@ -2301,7 +2300,7 @@ h3_handler_table_init :: proc(
 ) -> mem.Allocator_Error {
 	size := H3_HANDLER_TABLE_MIN
 
-	for size < 2 * min(connections, H3_HANDLER_TABLE_RESERVED) {
+	for size < 2 * connections {
 		size *= 2
 	}
 
@@ -2336,41 +2335,12 @@ h3_handler_find :: proc(t: ^H3_Handler_Table, connection: u64) -> int {
 	return -1
 }
 
-h3_handler_insert :: proc(
-	t: ^H3_Handler_Table,
-	connection: u64,
-	allocator: mem.Allocator,
-) -> (
-	int,
-	bool,
-) {
+h3_handler_insert :: proc(t: ^H3_Handler_Table, connection: u64) -> (int, bool) {
 	assert(connection != 0)
 	if 2 * (t.used + 1) > len(t.entries) {
-		grown: H3_Handler_Table
-		size := max(2 * len(t.entries), H3_HANDLER_TABLE_MIN)
-		entries, failed := make([]H3_Handler_Count, size, allocator)
-
-		if failed != nil {
-			return -1, false
-		}
-
-		grown.entries = entries
-		for entry in t.entries {
-			if entry.connection != 0 {
-				grown.entries[h3_handler_place(&grown, entry.connection)].count = entry.count
-			}
-		}
-
-		assert(grown.used == t.used)
-		delete(t.entries, allocator)
-		t^ = grown
+		return -1, false
 	}
 
-	return h3_handler_place(t, connection), true
-}
-
-h3_handler_place :: proc(t: ^H3_Handler_Table, connection: u64) -> int {
-	assert(2 * (t.used + 1) <= len(t.entries))
 	mask := len(t.entries) - 1
 	at := h3_handler_home(t, connection)
 
@@ -2381,7 +2351,7 @@ h3_handler_place :: proc(t: ^H3_Handler_Table, connection: u64) -> int {
 
 	t.entries[at] = { connection = connection }
 	t.used += 1
-	return at
+	return at, true
 }
 
 h3_handler_remove :: proc(t: ^H3_Handler_Table, at: int) {
@@ -2427,7 +2397,7 @@ h3_handler_started :: proc(l: ^H3_Server, rec: ^H3_Record) -> bool {
 	at := h3_handler_find(&l._handlers, rec.connection)
 
 	if at < 0 {
-		inserted, ok := h3_handler_insert(&l._handlers, rec.connection, l._config.allocator)
+		inserted, ok := h3_handler_insert(&l._handlers, rec.connection)
 
 		if !ok {
 			return false

@@ -282,6 +282,7 @@ h3_handlers_per_connection_stay_within_the_stream_limit :: proc(t: ^testing.T) {
 	l._self = &l
 	l._config.allocator = context.allocator
 	h3_test_record_blocks(&l)
+	testing.expect(t, h3_handler_table_init(&l._handlers, 8, l._config.allocator) == nil)
 	defer budget.block_pool_destroy(&l._blocks)
 	testing.expect_value(t, h3_request_streams(l._config), 100)
 	l._config.max_request_streams = 5
@@ -364,6 +365,7 @@ h3_server_stop_closes_and_frees_every_record :: proc(t: ^testing.T) {
 	}
 	l._records = make([dynamic]^H3_Record, allocator)
 	h3_test_record_blocks(&l)
+	testing.expect(t, h3_handler_table_init(&l._handlers, 8, l._config.allocator) == nil)
 	COUNT :: 5
 	requests: [COUNT]http3.Server_Request
 	response: http3.Server_Response
@@ -400,7 +402,7 @@ h3_early_policy_allocates_nothing :: proc(t: ^testing.T) {
 	l: H3_Server
 	l._self = &l
 	l._config.allocator = allocator
-	l._config.early_user = &probe
+		l._config.early_user = &probe
 	l._config.early = proc(request: ^H3_Request, user: rawptr) -> bool {
 		p := cast(^H3_Early_Probe)user
 		p.calls += 1
@@ -488,6 +490,7 @@ h3_bare_listener :: proc(l: ^H3_Server, p: ^Wait_Probe, user: rawptr, handler: H
 	l._user = user
 	l._records = make([dynamic]^H3_Record)
 	h3_test_record_blocks(l)
+	assert(h3_handler_table_init(&l._handlers, 8, context.allocator) == nil)
 }
 
 h3_bare_listener_free :: proc(l: ^H3_Server) {
@@ -676,6 +679,7 @@ h3_record_open_survives_a_refused_append :: proc(t: ^testing.T) {
 	l._self = &l
 	l._config.allocator = context.allocator
 	h3_test_record_blocks(&l)
+	testing.expect(t, h3_handler_table_init(&l._handlers, 8, l._config.allocator) == nil)
 	defer budget.block_pool_destroy(&l._blocks)
 	state := Fail_Allocator {
 		backing = context.allocator,
@@ -1236,6 +1240,7 @@ h3_request_refused_503_when_no_record_block_is_left :: proc(t: ^testing.T) {
 	l: H3_Server
 	l._self = &l
 	l._config.allocator = context.allocator
+	testing.expect(t, h3_handler_table_init(&l._handlers, 8, l._config.allocator) == nil)
 	l._handler = proc(_: ^H3_Server, request: ^H3_Request, _: rawptr) -> Resume_Result {
 		return .Waiting
 	}
@@ -1278,6 +1283,7 @@ h3_record_blocks_go_back_wiped :: proc(t: ^testing.T) {
 	l: H3_Server
 	l._self = &l
 	l._config.allocator = context.allocator
+	testing.expect(t, h3_handler_table_init(&l._handlers, 8, l._config.allocator) == nil)
 	l._handler = proc(_: ^H3_Server, request: ^H3_Request, _: rawptr) -> Resume_Result {
 		return .Waiting
 	}
@@ -1387,6 +1393,7 @@ h3_handlers_are_bounded_across_closed_connections :: proc(t: ^testing.T) {
 	l._config.max_connections = 2
 	l._config.max_request_streams = 3
 	h3_test_record_blocks(&l)
+	testing.expect(t, h3_handler_table_init(&l._handlers, 8, l._config.allocator) == nil)
 	defer budget.block_pool_destroy(&l._blocks)
 	testing.expect_value(t, h3_handlers_max(l._config), 6)
 	l._handler = proc(_: ^H3_Server, request: ^H3_Request, _: rawptr) -> Resume_Result {
@@ -1748,8 +1755,8 @@ h3_record_marks_its_connection_through_the_request :: proc(t: ^testing.T) {
 h3_handler_table_counts_as_a_map_counts :: proc(t: ^testing.T) {
 	table: H3_Handler_Table
 	defer h3_handler_table_destroy(&table, context.allocator)
-	testing.expect(t, h3_handler_table_init(&table, 8, context.allocator) == nil)
-	testing.expect_value(t, len(table.entries), H3_HANDLER_TABLE_MIN)
+	testing.expect(t, h3_handler_table_init(&table, 400, context.allocator) == nil)
+	testing.expect_value(t, len(table.entries), 1024)
 	model := make(map[u64]int)
 	defer delete(model)
 	state := u64(0x2545f4914f6cdd1d)
@@ -1767,7 +1774,7 @@ h3_handler_table_counts_as_a_map_counts :: proc(t: ^testing.T) {
 		testing.expect_value(t, at >= 0, connection in model)
 		if state & 1 == 0 {
 			if at < 0 {
-				inserted, ok := h3_handler_insert(&table, connection, context.allocator)
+				inserted, ok := h3_handler_insert(&table, connection)
 				testing.expect(t, ok)
 				at = inserted
 			}
@@ -1800,6 +1807,7 @@ h3_run_changed_frees_finished_records_in_one_pass_keeping_order :: proc(t: ^test
 	l._self = &l
 	l._config.allocator = context.allocator
 	h3_test_record_blocks(&l)
+	testing.expect(t, h3_handler_table_init(&l._handlers, 8, l._config.allocator) == nil)
 	defer budget.block_pool_destroy(&l._blocks)
 	l._handler = proc(_: ^H3_Server, request: ^H3_Request, _: rawptr) -> Resume_Result {
 		return .Done if request.closed else .Waiting
@@ -1839,4 +1847,58 @@ h3_run_changed_frees_finished_records_in_one_pass_keeping_order :: proc(t: ^test
 	testing.expect_value(t, h3_connection_handlers(&l, 2), 2)
 	testing.expect(t, !h3_run_changed(&l))
 	testing.expect_value(t, len(l._records), 3)
+}
+
+@(test)
+h3_handler_table_holds_the_planned_connections_and_refuses_past_them :: proc(t: ^testing.T) {
+	CONNECTIONS :: 100
+	table: H3_Handler_Table
+	defer h3_handler_table_destroy(&table, context.allocator)
+	testing.expect(t, h3_handler_table_init(&table, CONNECTIONS, context.allocator) == nil)
+	testing.expect_value(t, len(table.entries), 256)
+	entries := raw_data(table.entries)
+
+	for connection in u64(1) ..= u64(len(table.entries) / 2) {
+		at, ok := h3_handler_insert(&table, connection)
+		testing.expect(t, ok && table.entries[at].connection == connection)
+	}
+
+	testing.expect(t, table.used >= CONNECTIONS)
+	at, refused := h3_handler_insert(&table, 1 << 40)
+	testing.expect(t, !refused && at < 0, "a full table refuses, it does not grow")
+	testing.expect(t, raw_data(table.entries) == entries && len(table.entries) == 256)
+	h3_handler_remove(&table, h3_handler_find(&table, 7))
+	at, refused = h3_handler_insert(&table, 1 << 40)
+	testing.expect(t, refused && h3_handler_find(&table, 1 << 40) == at)
+
+	l: H3_Server
+	l._self = &l
+	l._config.allocator = context.allocator
+	l._config.max_connections = 1
+	h3_test_record_blocks(&l)
+	defer budget.block_pool_destroy(&l._blocks)
+	testing.expect(t, h3_handler_table_init(&l._handlers, 1, l._config.allocator) == nil)
+	defer h3_handler_table_destroy(&l._handlers, context.allocator)
+	l._handler = proc(_: ^H3_Server, _: ^H3_Request, _: rawptr) -> Resume_Result {
+		return .Waiting
+	}
+	l._records = make([dynamic]^H3_Record)
+	defer {
+		for len(l._records) > 0 {
+			h3_record_free(&l, l._records[0])
+		}
+		delete(l._records)
+	}
+	requests: [H3_HANDLER_TABLE_MIN / 2 + 1]http3.Server_Request
+	response: http3.Server_Response
+	for &r, i in requests[:len(requests) - 1] {
+		r.connection = u64(i + 1)
+		testing.expect_value(t, h3_on_request(&l, &r, &response), http3.Response_Status.Pending)
+	}
+	last := &requests[len(requests) - 1]
+	last.connection = u64(len(requests))
+	response = {}
+	testing.expect_value(t, h3_on_request(&l, last, &response), http3.Response_Status.Ready)
+	testing.expect_value(t, response.status, 503)
+	testing.expect(t, last.user_data == nil, "the refused request has no record")
 }

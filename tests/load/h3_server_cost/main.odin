@@ -684,6 +684,7 @@ micro_listener :: proc(task: ^async.Task, count: int) -> ^async.H3_Server {
 	l._self = l
 	l._task = task
 	l._config.allocator = context.allocator
+	assert(async.h3_handler_table_init(&l._handlers, 64, context.allocator) == nil)
 
 	for i in 0 ..< count {
 		request: http3.Server_Request
@@ -700,6 +701,6 @@ micro_listener_free :: proc(l: ^async.H3_Server) {
 	}
 
 	delete(l._records)
-	delete(l._handlers)
+	async.h3_handler_table_destroy(&l._handlers, context.allocator)
 	free(l)
 }
