@@ -667,7 +667,7 @@ Live :: struct {
 	decoder:                                                   Out_Stream,
 	in_first:                                                  Live_Slot_Page,
 	in_pages:                                                  [LIVE_SLOT_PAGES]^Live_Slot_Page,
-	slot_index:                                                [LIVE_SLOT_INDEX]Live_Slot_Entry,
+	slot_index:                                                #soa[LIVE_SLOT_INDEX]Live_Slot_Entry,
 	slot_used:                                                 [LIVE_SLOT_PAGES]u8,
 	open_requests:                                             int,
 	reason:                                                    string,
