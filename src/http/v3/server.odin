@@ -417,9 +417,11 @@ held_block_wipe_give :: proc(held: ^Held_Block) {
 	for part in parts {
 		assert(part[0] + part[1] <= layout.bytes)
 		if part[1] > 0 {
-			crypto.zero_explicit(&held.block[part[0]], part[1])
+			intrinsics.mem_zero_volatile(&held.block[part[0]], part[1])
 		}
 	}
+
+	intrinsics.atomic_thread_fence(.Seq_Cst)
 
 	if held.pool != nil {
 		budget.block_give(held.pool, held.block)
