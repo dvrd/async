@@ -71,6 +71,8 @@ Listener_Index :: struct {
 index_reserve :: proc(ix: ^Listener_Index, records: int) -> bool {
 	pages := (records + 1 + INDEX_PAGE_RECORDS - 1) / INDEX_PAGE_RECORDS
 	entries := index_reserve_entries(records)
+	ix.reserved_pages = max(ix.reserved_pages, pages)
+	ix.reserved_entries = max(ix.reserved_entries, entries)
 
 	if reserve(&ix.pages, pages) != nil {
 		return false
@@ -98,8 +100,6 @@ index_reserve :: proc(ix: ^Listener_Index, records: int) -> bool {
 		ix.spare = spare
 	}
 
-	ix.reserved_pages = max(ix.reserved_pages, pages)
-	ix.reserved_entries = max(ix.reserved_entries, entries)
 	return true
 }
 
@@ -219,6 +219,10 @@ pages_free_unlink :: proc(ix: ^Listener_Index, p: int) {
 }
 
 pages_grow :: proc(ix: ^Listener_Index) -> bool {
+	if ix.reserved_pages > 0 && len(ix.pages) >= ix.reserved_pages {
+		return false
+	}
+
 	page_size, page_align := size_of(Index_Page), align_of(Index_Page)
 	memory, failed := mem.alloc_bytes_non_zeroed(page_size, page_align, ix.allocator)
 
@@ -586,6 +590,10 @@ index_grow :: proc(ix: ^Listener_Index, size: int) -> bool {
 	assert(ix.old.entries == nil, "a move ends before the next starts")
 
 	entries: []Index_Entry
+
+	if ix.reserved_entries > 0 && max(INDEX_MIN_ENTRIES, size) > ix.reserved_entries {
+		return false
+	}
 
 	if ix.spare != nil && len(ix.spare) == max(INDEX_MIN_ENTRIES, size) {
 		entries, ix.spare = ix.spare, nil

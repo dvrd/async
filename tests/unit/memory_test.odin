@@ -332,7 +332,8 @@ server_memory_plan_reserves_a_floor_per_h3_connection :: proc(t: ^testing.T) {
 	testing.expect_value(t, post_handshakes, (100_000 + 63) / SERVER_H3_CONNECTIONS_PER_POST_HANDSHAKE)
 	testing.expect_value(t, early_controls, (100_000 + 255) / SERVER_H3_CONNECTIONS_PER_EARLY_CONTROL)
 	testing.expect_value(t, needs.h3_listeners, 4)
-	tables := 4 * i64(http3.listener_reserve_bytes(25_000))
+	testing.expect_value(t, h3_listener_reserve(25_000), 31_250)
+	tables := 4 * i64(http3.listener_reserve_bytes(31_250))
 	testing.expect_value(t, server_h3_table_bytes(needs), tables)
 	testing.expect_value(t, server_h3_floor_bytes(needs), 100_000 * each + side(needs) + tables)
 	least := needs

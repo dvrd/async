@@ -1,5 +1,6 @@
 package quic
 
+import "base:runtime"
 import "core:crypto"
 import "core:crypto/siphash"
 import async "shared:async/runtime"
@@ -194,6 +195,8 @@ Listener :: struct {
 	admitted:              u64,
 	evicted:               u64,
 	refused_address:       u64,
+	refused_capacity:      u64,
+	planned:               bool,
 	evicted_idle:          u64,
 	refusals_sent:         u64,
 	refusals_limited:      u64,
@@ -903,18 +906,41 @@ LISTENER_INDEX_RECORDS :: 1 + CID_SLOTS
 
 listener_table_reserve :: proc(s: ^Listener, connections: int) -> bool {
 	n := min(connections, s.capacity)
+	s.capacity = n
+	s.planned = true
 
 	if n > s.table_size && !listener_table_resize(s, n) {
+		return false
+	}
+
+	sync.mutex_lock(&s.addresses_lock)
+	reserved := reserve(&s.addresses, listener_address_capacity(n))
+	sync.mutex_unlock(&s.addresses_lock)
+
+	if reserved != nil {
 		return false
 	}
 
 	return index_reserve(&s.index, n * LISTENER_INDEX_RECORDS)
 }
 
+listener_address_capacity :: proc(connections: int) -> int {
+	return connections * 4 / 3 + 2
+}
+
 listener_reserve_bytes :: proc(connections: int) -> int {
 	per_slot := size_of(^Server_Conn) + size_of(time.Tick) + size_of(Listener_Slot) + size_of(i32)
+	addresses := uintptr(1)
 
-	return connections * per_slot + index_reserve_bytes(connections * LISTENER_INDEX_RECORDS)
+	for addresses < uintptr(listener_address_capacity(connections)) {
+		addresses *= 2
+	}
+
+	info := runtime.map_info(map[u32]Listener_Address)
+	map_bytes := int(runtime.map_total_allocation_size(addresses, info))
+	index := index_reserve_bytes(connections * LISTENER_INDEX_RECORDS)
+
+	return connections * per_slot + map_bytes + index
 }
 
 listener_table_grow :: proc(s: ^Listener) -> bool {
@@ -1675,12 +1701,16 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 						evict = true
 					}
 
-					if index < 0 && !s.draining {
+					if index < 0 && !s.draining && !s.planned {
 						index = listener_evict_candidate(s, admission.validated)
 						evict = index >= 0
 					}
 
-					if index < 0 && admission.validated && s.hooks.refuse != nil {
+					if index < 0 && s.planned {
+						s.refused_capacity += 1
+					}
+
+					if index < 0 && (admission.validated || s.planned) && s.hooks.refuse != nil {
 						s.hooks.refuse(
 							s.hooks.user,
 							packet[:n],

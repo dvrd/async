@@ -2423,6 +2423,8 @@ internal	H3_Idle_Config.timeout	field	time.Duration
 internal	H3_Idle_Config.disable	field	bool
 internal	H3_Keeper	struct	struct
 internal	H3_Keeper_Watch	struct	struct
+internal	H3_LISTENER_MARGIN_DENOMINATOR	const	untyped integer
+internal	H3_LISTENER_MARGIN_NUMERATOR	const	untyped integer
 internal	H3_Live_Config	alias	http3_api.Live_Config
 internal	H3_Live_Config	target	struct
 internal	H3_Live_Config.request_phases	field	Request_Phase_Policy
@@ -4234,6 +4236,7 @@ internal	h3_lane_fields	proc	proc(c: ^http3.Client, field: proc(c: ^http3.Client
 internal	h3_listen_config_resolve	proc	proc(config: H3_Server_Config) -> (http3.Live_Config, bool)
 internal	h3_listener_connections	proc	proc(settings: H3_Server_Config, listeners: int) -> int
 internal	h3_listener_count	proc	proc(settings: H3_Server_Config, runtime: ^Runtime) -> int
+internal	h3_listener_reserve	proc	proc(share: int) -> int
 internal	h3_listeners_for	proc	proc(workers: int) -> int
 internal	h3_on_early	proc	proc(data: rawptr, r: ^http3.Server_Request) -> bool
 internal	h3_on_release	proc	proc(user: rawptr, r: ^http3.Server_Request)

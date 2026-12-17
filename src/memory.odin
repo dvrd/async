@@ -176,7 +176,7 @@ server_h3_table_bytes :: proc(needs: Server_Memory_Shape) -> i64 {
 		return 0
 	}
 
-	per_listener := needs.h3_connections / needs.h3_listeners
+	per_listener := h3_listener_reserve(needs.h3_connections / needs.h3_listeners)
 
 	return i64(needs.h3_listeners) * i64(http3.listener_reserve_bytes(per_listener))
 }

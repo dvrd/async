@@ -1225,3 +1225,49 @@ turn_clocks_read_lazily_and_anchor_the_wall :: proc(t: ^testing.T) {
 	testing.expect(t, turn_anchor_tick == turn_tick, "the wall clock was not read again")
 	testing.expect(t, turn_wall == turn_anchor_wall)
 }
+
+@(test)
+listener_past_its_planned_reserve_refuses_and_allocates_nothing :: proc(t: ^testing.T) {
+	RESERVE :: 3
+	s: Listener
+	s.max_connections = 8
+	{
+		context.allocator = mem.Allocator{ table_gate, nil }
+		listener_table_init(&s)
+	}
+	defer listener_table_destroy(&s)
+	testing.expect(t, listener_table_reserve(&s, RESERVE))
+	testing.expect_value(t, s.capacity, RESERVE)
+	probe := Admit_Probe { conns = make([]Server_Conn, 8) }
+	defer delete(probe.conns)
+	admit_listener(&s, &probe)
+	refusals = 0
+	s.hooks.refuse = proc(
+		user: rawptr,
+		packet: []u8,
+		from: net.Endpoint,
+		local: net.Address,
+		metadata: net.UDP_Metadata,
+		admission: Retry_Admission,
+	) {
+		refusals += 1
+	}
+	packet: [1200]u8
+	table_refuse = true
+	defer table_refuse = false
+	table_refusals = 0
+
+	for i in 0 ..< RESERVE + 2 {
+		admit_probe.from = net.Endpoint{net.IP4_Address{10, 0, 1, u8(i + 1)}, 1000}
+		fed_datagram = admit_initial(packet[:], u8(i + 1))
+		_, _, _ = listener_step_once(&s, true)
+	}
+
+	testing.expect_value(t, listener_occupied(&s), RESERVE)
+	testing.expect_value(t, s.refused_capacity, u64(2))
+	testing.expect_value(t, refusals, 2)
+	testing.expect_value(t, table_refusals, 0)
+}
+
+@(thread_local)
+refusals: int

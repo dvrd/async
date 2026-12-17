@@ -186,10 +186,15 @@ report :: proc(site: ^Site, label: string, started: time.Tick) {
 		h3_connections(&site.server),
 	)
 
+	refused: u64
+
 	for shard, index in site.server._h3._shards {
 		separator := "," if index > 0 else " h3s="
 		fmt.sbprintf(&b, "%s%d", separator, sync.atomic_load(&shard._live.ln.occupied))
+		refused += shard._live.ln.refused_capacity
 	}
+
+	fmt.sbprintf(&b, " h3_refused=%d", refused)
 
 	for pool in m.pools {
 		if pool.count == 0 {

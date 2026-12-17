@@ -509,8 +509,19 @@ h3_listener_connections :: proc(settings: H3_Server_Config, listeners: int) -> i
 	return per_listener * listeners
 }
 
+H3_LISTENER_MARGIN_NUMERATOR :: 5
+H3_LISTENER_MARGIN_DENOMINATOR :: 4
+
 h3_planned_connections :: proc(settings: H3_Server_Config) -> int {
-	return settings.max_connections if settings.max_connections != 0 else H3_DEFAULT_CONNECTIONS
+	share := settings.max_connections if settings.max_connections != 0 else H3_DEFAULT_CONNECTIONS
+
+	return h3_listener_reserve(share)
+}
+
+h3_listener_reserve :: proc(share: int) -> int {
+	margin := H3_LISTENER_MARGIN_NUMERATOR
+
+	return (share * margin + H3_LISTENER_MARGIN_DENOMINATOR - 1) / H3_LISTENER_MARGIN_DENOMINATOR
 }
 
 h3_default_listeners :: proc(runtime: ^Runtime) -> int {
