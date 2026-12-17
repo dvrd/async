@@ -23,7 +23,7 @@ SIM_TLS_REQUIRED ::
 	size_of(tls.Server_Async_Conn) + SIM_BLOCK +
 	size_of(async.Stream_Bridge) + SIM_BLOCK +
 	size_of(async.Stream_TLS) + SIM_BLOCK
-SIM_H1_REQUIRED :: SIM_TLS_REQUIRED + size_of(async.Server_Connection)
+SIM_H1_REQUIRED :: 0
 SIM_H2_REQUIRED_BESIDE_ENGINE ::
 	SIM_TLS_REQUIRED +
 	size_of(async.Server_Connection) + size_of(async.H2_Server) + size_of(async.Server_Request) +

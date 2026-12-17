@@ -963,13 +963,14 @@ Changed after v0.10.0:
   minimum for any shape, and `server_memory_plan(limit, shape).shortfall_bytes`
   says by how much a limit misses it. Over TLS with HTTP/1.1 and HTTP/2 at
   the default limits it is
-  `W × 524,571 + 100 × max(⌈233,472 × (W + 1) / 15⌉, ⌈614,464 / 5⌉)`:
-  the workers' fixed cost (`SERVER_WORKER_FIXED_BYTES`) plus the larger of
+  `W × 524,571 + 10,624 + 100 × max(⌈233,472 × (W + 1) / 15⌉, ⌈614,464 / 5⌉)`:
+  the workers' fixed cost (`SERVER_WORKER_FIXED_BYTES`), one connection's TLS
+  state (`server_connection_state_bytes`), plus the larger of
   one TLS record unit (`TLS_UNIT_RECORDS` records and two batches) per share
-  out of 15% and one WebSocket session slot out of 5%. That is 12,813,871
-  bytes at W = 1, 14,387,584 at W = 4 and 68,150,172 at W = 32. Over
-  cleartext the TLS term becomes one large request slot per share,
-  16 × 65,536 × (W + 1).
+  out of 15% and one WebSocket session slot out of 5%. That is 12,824,495
+  bytes at W = 1, 14,398,208 at W = 4 and 68,160,796 at W = 32. Over
+  cleartext the TLS state is not there and the TLS term becomes one large
+  request slot per share, 16 × 65,536 × (W + 1).
 - **`request_peer_identity`** (the client certificate of the request's connection)
   returns a value, never an `Error`: the zero `Peer_Identity` over cleartext,
   without `client_auth`, or when the client sent no certificate.

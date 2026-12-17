@@ -287,6 +287,35 @@ server_gauge_counts_a_streams_staging :: proc(t: ^testing.T) {
 }
 
 @(test)
+stream_tls_state_comes_from_its_slot :: proc(t: ^testing.T) {
+	gauge: Load_Gauge
+	source := Load_Source {
+		gauge   = &gauge,
+		backing = context.allocator,
+	}
+	allocator := load_allocator(&source)
+	slot := new(Stream_Slot)
+	defer free(slot)
+	mem.set(slot, 0xAA, size_of(Stream_Slot))
+	stream: Stream
+	stream._allocator = allocator
+	stream._slot = slot
+	testing.expect_value(t, stream_tls_new(&stream, lazy_staging = true), nil)
+	testing.expect(t, stream._tls == &slot.tls, "the TLS state is the slot's")
+	testing.expect(t, stream._tls.slot == slot, "it knows its slot")
+	testing.expect_value(t, stream._tls.staging_lazy, true)
+	testing.expect_value(t, stream_tls_server_new(stream._tls, allocator), nil)
+	testing.expect(t, stream._tls.server == &slot.server, "the engine is the slot's")
+	testing.expect_value(t, slot.server._phase, tls_api.Server_Async_Phase.Uninitialized)
+	testing.expect_value(t, load_gauge_bytes(&gauge), i64(0))
+	stream_bridge_free(&stream, &slot.bridge)
+	testing.expect(t, mem.check_zero_ptr(&slot.bridge, size_of(Stream_Bridge)), "the bridge cleared")
+	stream_tls_free(stream._tls, allocator)
+	testing.expect(t, mem.check_zero_ptr(&slot.tls, size_of(Stream_TLS)), "the TLS state cleared")
+	testing.expect_value(t, load_gauge_bytes(&gauge), i64(0))
+}
+
+@(test)
 stream_tls_outgoing_is_taken_per_write :: proc(t: ^testing.T) {
 	gauge: Load_Gauge
 	source := Load_Source {

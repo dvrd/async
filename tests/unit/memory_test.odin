@@ -267,15 +267,44 @@ server_memory_plan_shares_ws_sessions :: proc(t: ^testing.T) {
 server_memory_connections_fit_the_connection_share :: proc(t: ^testing.T) {
 	limit := i64(256 << 20)
 	needs := Server_Memory_Shape{h3_block_bytes = h3_request_block_bytes({}), workers = 2, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = {.HTTP1, .HTTP2}, tls = true}
-	rest := limit - 2 * SERVER_WORKER_FIXED_BYTES
-	stride := server_connection_stride(needs.protocols, true)
-	testing.expect_value(t, stride, server_connection_stride(needs.protocols, false) + SERVER_TLS_CONTROL_BYTES)
+	record := server_connection_record_bytes(needs.protocols, true)
+	state := server_connection_state_bytes(true)
+	testing.expect_value(t, record, server_connection_stride(needs.protocols, false) + SERVER_TLS_CONTROL_BYTES)
+	testing.expect_value(t, server_connection_stride(needs.protocols, true), record + state)
 	fit := server_memory_connections(limit, needs)
-	testing.expect_value(t, fit, int(rest / 100 * SERVER_CONNECTION_SHARE_PERCENT / i64(stride)))
 	needs.connections = fit
+	rest := limit - 2 * SERVER_WORKER_FIXED_BYTES - i64(fit * state)
+	testing.expect_value(t, server_memory_rest(limit, needs), rest)
+	testing.expect(t, i64(fit * record) <= rest / 100 * SERVER_CONNECTION_SHARE_PERCENT, "the records in the share")
 	testing.expect_value(t, server_memory_plan(limit, needs).shortfall_bytes, i64(0))
 	needs.connections = fit + 1
 	testing.expect(t, server_memory_plan(limit, needs).shortfall_bytes > 0, "one more is short")
+}
+
+@(test)
+server_memory_derived_connections_cover_their_footprint :: proc(t: ^testing.T) {
+	needs := Server_Memory_Shape{h3_block_bytes = h3_request_block_bytes({}), workers = 4, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = {.HTTP1, .HTTP2}, tls = true, ws_session = ws_session_slot_bytes({}) or_else 0}
+	record := server_block_round(size_of(Server_Connection)) + server_block_round(size_of(H2_Server))
+	state := size_of(Stream_TLS) + size_of(Stream_Bridge) + size_of(TLS_Server_Async_Conn) + size_of(TLS_Server_Async_Keys)
+	stride := server_connection_stride(needs.protocols, true)
+	testing.expect(t, size_of(Stream_Slot) >= state, "the slot holds every TLS piece")
+	testing.expect(t, stride >= record + size_of(Stream_Slot) + SERVER_TLS_CONTROL_BYTES, "the stride holds the slot")
+	hundred := needs
+	hundred.connections = 100_000
+	for limit in ([]i64{64 << 20, 1 << 30, server_memory_required(hundred)}) {
+		derived := needs
+		derived.connections = server_memory_connections(limit, needs)
+		plan := server_memory_plan(limit, derived)
+		testing.expect_value(t, plan.shortfall_bytes, i64(0))
+		testing.expect_value(t, plan.specs[SERVER_POOL_CONNECTION].count, derived.connections)
+		carved, valid := budget.memory_plan_carved_bytes({specs = plan.specs[:]})
+		testing.expect(t, valid, "laid out")
+		held := carved + 4 * SERVER_WORKER_FIXED_BYTES
+		testing.expectf(t, held < limit / 100 * SERVER_LOAD_SHED, "%d of %d held with every connection open", held, limit)
+		if limit > 1 << 30 {
+			testing.expect(t, derived.connections >= 100_000, "the required limit derives its connections")
+		}
+	}
 }
 
 @(test)
@@ -316,7 +345,8 @@ server_memory_required_is_the_documented_minimum :: proc(t: ^testing.T) {
 		w := i64(workers)
 		tls := (unit * (w + 1) + 14) / 15
 		ws := (i64(slot) + 4) / 5
-		minimum := w * SERVER_WORKER_FIXED_BYTES + 100 * max(tls, ws)
+		state := i64(server_connection_state_bytes(true))
+		minimum := w * SERVER_WORKER_FIXED_BYTES + state + 100 * max(tls, ws)
 		testing.expect_value(t, server_memory_required(needs), minimum)
 		testing.expect_value(t, server_memory_plan(minimum - 1, needs).shortfall_bytes, i64(1))
 		for limit in ([]i64{minimum, 64 << 20, 512 << 20}) {

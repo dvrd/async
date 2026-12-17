@@ -6,6 +6,15 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed after it, so a consumer moving its pin from `v0.13.2` to the next release needs those.
 
+### A TLS connection's state lives in its connection slot, and the plan carves it per connection
+
+Each HTTP/1.1 or HTTP/2 connection over TLS allocated its `Stream_TLS` (480 B), `Stream_Bridge` (1,112 B), engine (`TLS_Server_Async_Conn`, 3,496 B) and, at its first traffic secret, its keys (`TLS_Server_Async_Keys`, 5,488 B) from the heap: 10,576 B the memory plan did not hold. The gauge counts the prefaulted pools plus that heap, so the connection count the plan derived could not be reached: at `memory_limit` = `server_memory_required` for 100,000 connections a server held about 68,000 HTTP/1.1 connections and shed the rest at 95%. Measured idle: a 6,272 B slot plus 10,560 B of heap.
+
+- The four now live in the connection's `server.connection` slot (`Stream_Slot`, 10,624 B rounded): nothing is allocated for them after `server_begin`. The plan carves that state per planned connection before the shares, as it does the HTTP/3 floor, and keeps the connection's record (6,272 B with HTTP/2) in the 20% connection share. The stride is 16,896 B over TLS with HTTP/1.1 and HTTP/2; an idle HTTP/1.1 TLS connection holds no heap.
+- `server_memory_required(shape)` grows by 10,624 B per connection over TLS (4,200,498,284 for 100,000 connections at 4 workers, from 3.14 GB, all of them reachable); a zero `max_connections` derives a little fewer connections from the same limit (130,952 at 5.5 GB, from 175,315), each of which fits. The least limit over TLS holds one connection's state more.
+- `tls.Server_Async_Config.keys`: storage the engine keeps its keys in instead of allocating them. `accept_tls_begin_records` takes an optional `slot: ^Stream_Slot`. Root: `Stream_Slot`, `TLS_Server_Async_Keys`, `server_connection_record_bytes`, `server_connection_state_bytes`, `server_connection_stream_slot`, `server_tcp_connections`, `server_tls_state_bytes`, `server_memory_fixed`.
+- **Hosts check:** Saba and surf: nothing to change. A host that sets `memory_limit` near `server_memory_required` for its TLS connections needs 10,624 B more per connection, and no longer has to add their heap by hand.
+
 ### Past 95% of `memory_limit` a server sheds two idle connections per admission, not all of them
 
 At 95% of `memory_limit` every admission closed every idle TCP connection, scanning them all under the server's lock. Measured at 100,000 idle HTTP/1.1 connections over TLS (plan 149): the gauge crossed 95% near 96,000 connections and the server closed 98,175 of them at once.

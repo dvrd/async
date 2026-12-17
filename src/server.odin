@@ -2469,6 +2469,8 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 					conn.socket,
 					options,
 					records,
+					{},
+					server_connection_stream_slot(conn),
 				);
 				   error != nil {
 					_ = close(conn.socket)

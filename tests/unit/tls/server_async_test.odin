@@ -580,6 +580,26 @@ tcp_test_early_records :: proc(dst: ^[dynamic]u8, sizes: []int) {
 }
 
 @(test)
+server_async_keys_live_in_the_callers_storage :: proc(t: ^testing.T) {
+	keys: Server_Async_Keys
+	mem.set(&keys, 0xAA, size_of(keys))
+	s: Server_Async_Conn
+	s._allocator = mem.panic_allocator()
+	s._config.keys = &keys
+	testing.expect(t, server_async_keys_grant(&s), "granted")
+	testing.expect(t, server_async_keys(&s) == &keys, "the caller's storage")
+	testing.expect(t, mem.check_zero_ptr(&keys, size_of(keys)), "granted zeroed")
+	testing.expect(t, server_async_keys_grant(&s), "granted again")
+	testing.expect(t, server_async_keys(&s) == &keys, "the same storage")
+	mem.set(&keys, 0x55, size_of(keys))
+	server_async_keys_free(&s)
+	testing.expect(t, s._key_grant == nil, "released")
+	testing.expect(t, mem.check_zero_ptr(&keys, size_of(keys)), "wiped")
+	testing.expect_value(t, s._stats.live_bytes, 0)
+	testing.expect_value(t, s._stats.allocation_attempts, 0)
+}
+
+@(test)
 server_async_initialization_size_and_deferred_close :: proc(t: ^testing.T) {
 	fmt.printf(
 		"async server owner=%d keys=%d record wire=%d default budget=%d\n",

@@ -34,6 +34,7 @@ Server_Async_Config :: struct {
 	try_read:   Server_Async_Try_Read,
 	read_buffer: Server_Async_Read_Buffer,
 	try_write:   Server_Async_Try_Write,
+	keys:        ^Server_Async_Keys,
 }
 
 Server_Async_Try_Write :: struct {
@@ -706,6 +707,35 @@ server_async_record_give :: proc(s: ^Server_Async_Conn, slot: ^[]u8, dirty: int)
 	records.give(records.user, buffer, class)
 }
 
+server_async_keys_grant :: proc(s: ^Server_Async_Conn) -> bool {
+	keys := s._config.keys
+
+	if len(s._key_grant) != 0 || keys == nil {
+		return server_async_grant(
+			s,
+			&s._key_grant,
+			size_of(Server_Async_Keys),
+			align_of(Server_Async_Keys),
+		)
+	}
+
+	s._key_grant = mem.ptr_to_bytes(keys)
+	crypto.zero_explicit(keys, size_of(Server_Async_Keys))
+	return true
+}
+
+server_async_keys_free :: proc(s: ^Server_Async_Conn) {
+	keys := s._config.keys
+
+	if keys == nil || raw_data(s._key_grant) != rawptr(keys) {
+		server_async_free(s, &s._key_grant, align_of(Server_Async_Keys))
+		return
+	}
+
+	crypto.zero_explicit(keys, size_of(Server_Async_Keys))
+	s._key_grant = nil
+}
+
 server_async_keys :: proc(s: ^Server_Async_Conn) -> ^Server_Async_Keys {
 	return cast(^Server_Async_Keys)raw_data(s._key_grant)
 }
@@ -953,7 +983,7 @@ server_async_cleanup :: proc(s: ^Server_Async_Conn) {
 
 	s._cleaned = true
 	_ = engine_server_handshake_destroy(&s._engine)
-	server_async_free(s, &s._key_grant, align_of(Server_Async_Keys))
+	server_async_keys_free(s)
 	server_async_record_give(s, &s._rx_wire, SERVER_ASYNC_BATCH_BYTES)
 	server_async_record_give(s, &s._rx_plain, SERVER_ASYNC_BATCH_BYTES)
 	s._plain_dirty = 0
@@ -1222,12 +1252,7 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 			server_async_fail(s, net.Connection_Error.Protocol_Failed, .Unsupported_Offer)
 			return
 		case .Traffic_Secret:
-			if !server_async_grant(
-				s,
-				&s._key_grant,
-				size_of(Server_Async_Keys),
-				align_of(Server_Async_Keys),
-			) {
+			if !server_async_keys_grant(s) {
 				return
 			}
 

@@ -55,6 +55,14 @@ Stream :: struct {
 	_linger:    Stream_Linger,
 	_dns_error: DNS_Error,
 	_begin_failed: bool,
+	_slot:      ^Stream_Slot,
+}
+
+Stream_Slot :: struct {
+	tls:    Stream_TLS,
+	bridge: Stream_Bridge,
+	server: tls_api.Server_Async_Conn,
+	keys:   tls_api.Server_Async_Keys,
 }
 
 STREAM_TEARDOWN_TIMEOUT :: time.Second
@@ -110,6 +118,7 @@ Stream_TLS :: struct {
 	handshake_done:   bool,
 	handshake_error:  net.Network_Error,
 	handshake_failed: TLS_Error,
+	slot:             ^Stream_Slot,
 }
 
 stream_drive :: proc(s: ^Stream) -> Error {
@@ -1006,7 +1015,7 @@ stream_destroy :: proc(s: ^Stream) {
 			_ = close_stream(s._socket)
 		}
 
-		free(b, allocator)
+		stream_bridge_free(s, b)
 	} else if s._phase == .Open || s._phase == .Closing {
 		_ = close_stream(s._socket)
 	}
@@ -1471,20 +1480,28 @@ stream_engine :: proc(s: ^Stream) -> net.Async_Connection {
 }
 
 stream_bind :: proc(s: ^Stream) -> Error {
-	b, allocation := new(Stream_Bridge, s._allocator)
+	b: ^Stream_Bridge
 
-	if allocation != nil {
-		return allocation
+	if s._slot != nil {
+		b = &s._slot.bridge
+		b^ = {}
+	} else {
+		allocation: mem.Allocator_Error
+		b, allocation = new(Stream_Bridge, s._allocator)
+
+		if allocation != nil {
+			return allocation
+		}
 	}
 
 	if error := connection_init_executor(&b.executor, s._runtime, s._task, s._config.lifetime);
 	   error != nil {
-		free(b, s._allocator)
+		stream_bridge_free(s, b)
 		return error_from_runtime(error)
 	}
 
 	if error := connection_init_transport(&b.transport, &b.executor, s._socket); error != nil {
-		free(b, s._allocator)
+		stream_bridge_free(s, b)
 		return error_from_runtime(error)
 	}
 
@@ -1498,12 +1515,29 @@ stream_bind :: proc(s: ^Stream) -> Error {
 	return {}
 }
 
+stream_bridge_free :: proc(s: ^Stream, b: ^Stream_Bridge) {
+	if s._slot != nil && b == &s._slot.bridge {
+		b^ = {}
+		return
+	}
+
+	free(b, s._allocator)
+}
+
 stream_tls_new :: proc(s: ^Stream, lazy_staging := false) -> Error {
 	allocator := s._allocator
-	t, allocation := new(Stream_TLS, allocator)
+	t: ^Stream_TLS
+	allocation: mem.Allocator_Error
 
-	if allocation != nil {
-		return allocation
+	if s._slot != nil {
+		t = &s._slot.tls
+		t^ = { slot = s._slot }
+	} else {
+		t, allocation = new(Stream_TLS, allocator)
+
+		if allocation != nil {
+			return allocation
+		}
 	}
 
 	t.staging_lazy = lazy_staging
@@ -1532,10 +1566,29 @@ stream_tls_new :: proc(s: ^Stream, lazy_staging := false) -> Error {
 	return {}
 }
 
-stream_tls_free :: proc(t: ^Stream_TLS, allocator: mem.Allocator) {
-	if t.server != nil {
+stream_tls_server_new :: proc(t: ^Stream_TLS, allocator: mem.Allocator) -> mem.Allocator_Error {
+	if t.slot != nil {
+		t.server = &t.slot.server
+		t.server^ = {}
+		return nil
+	}
+
+	allocation: mem.Allocator_Error
+	t.server, allocation = new(tls_api.Server_Async_Conn, allocator)
+
+	return allocation
+}
+
+stream_tls_server_free :: proc(t: ^Stream_TLS, allocator: mem.Allocator) {
+	if t.server != nil && t.slot == nil {
 		free(t.server, allocator)
 	}
+
+	t.server = nil
+}
+
+stream_tls_free :: proc(t: ^Stream_TLS, allocator: mem.Allocator) {
+	stream_tls_server_free(t, allocator)
 
 	if t.client != nil {
 		free(t.client, allocator)
@@ -1546,6 +1599,11 @@ stream_tls_free :: proc(t: ^Stream_TLS, allocator: mem.Allocator) {
 
 	if t.staging_lazy {
 		tls_record_unstand(t.records)
+	}
+
+	if t.slot != nil {
+		t^ = {}
+		return
 	}
 
 	free(t, allocator)
@@ -1568,7 +1626,7 @@ stream_unwind :: proc(s: ^Stream, error: Error, failure: TLS_Error = nil) -> Err
 	}
 
 	if b := s._bridge; b != nil {
-		free(b, allocator)
+		stream_bridge_free(s, b)
 	}
 
 	if d := s._dial; d != nil {

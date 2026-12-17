@@ -72,6 +72,7 @@ accept_tls_begin_records :: proc(
 	config: Accept_TLS_Config,
 	records: TLS_Records,
 	deadline: Deadline = {},
+	slot: ^Stream_Slot = nil,
 ) -> Error {
 	if error := stream_begin_check(s, task); error != nil {
 		return error
@@ -109,6 +110,7 @@ accept_tls_begin_records :: proc(
 		_allocator = settings.allocator,
 		_config    = settings,
 		_resume    = .Yield,
+		_slot      = slot,
 	}
 
 	lazy := settings.staging_bytes <= TLS_RECORD_BYTES && records.take != nil
@@ -130,10 +132,7 @@ accept_tls_begin_records :: proc(
 
 	t, b := s._tls, s._bridge
 	t.record_timeout = accept_default(config.record_timeout, ACCEPT_DEFAULT_RECORD_TIMEOUT)
-	allocation: mem.Allocator_Error
-	t.server, allocation = new(tls_api.Server_Async_Conn, s._allocator)
-
-	if allocation != nil {
+	if allocation := stream_tls_server_new(t, s._allocator); allocation != nil {
 		return stream_unwind(s, allocation)
 	}
 
@@ -163,6 +162,7 @@ accept_tls_begin_records :: proc(
 		},
 		try_write = { write = stream_tls_try_write, user = s },
 		read_buffer = { take = stream_tls_staging_take, user = s } if lazy else {},
+		keys = &slot.keys if slot != nil else nil,
 	}
 
 	if failure := tls_api.server_async_server(
@@ -172,8 +172,7 @@ accept_tls_begin_records :: proc(
 		server,
 		s._allocator,
 	); failure != nil {
-		free(t.server, s._allocator)
-		t.server = nil
+		stream_tls_server_free(t, s._allocator)
 		return stream_unwind(s, stream_tls_error(s, failure), failure)
 	}
 

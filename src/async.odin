@@ -153,6 +153,7 @@ Get_Client_Certificate :: tls_api.Get_Client_Certificate
 TLS_Async_Conn :: tls_api.Async_Conn
 TLS_Async_Handshake_Operation :: tls_api.Async_Handshake_Operation
 TLS_Server_Async_Conn :: tls_api.Server_Async_Conn
+TLS_Server_Async_Keys :: tls_api.Server_Async_Keys
 TLS_Server_Async_Handshake_Operation :: tls_api.Server_Async_Handshake_Operation
 
 Budget_Scope :: budget.Scope

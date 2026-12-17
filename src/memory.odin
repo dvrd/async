@@ -135,10 +135,26 @@ server_h3_floor_bytes :: proc(needs: Server_Memory_Shape) -> i64 {
 	return i64(needs.h3_connections) * floor
 }
 
-server_memory_rest :: proc(limit: i64, needs: Server_Memory_Shape) -> i64 {
-	fixed := i64(needs.workers) * SERVER_WORKER_FIXED_BYTES + server_h3_floor_bytes(needs)
+server_tcp_connections :: proc(needs: Server_Memory_Shape) -> int {
+	if needs.protocols & { .HTTP1, .HTTP2 } == {} {
+		return 0
+	}
 
-	return max(limit - fixed, 0)
+	return max(needs.connections, 1)
+}
+
+server_tls_state_bytes :: proc(needs: Server_Memory_Shape) -> i64 {
+	return i64(server_tcp_connections(needs)) * i64(server_connection_state_bytes(needs.tls))
+}
+
+server_memory_fixed :: proc(needs: Server_Memory_Shape) -> i64 {
+	workers := i64(needs.workers) * SERVER_WORKER_FIXED_BYTES
+
+	return workers + server_h3_floor_bytes(needs) + server_tls_state_bytes(needs)
+}
+
+server_memory_rest :: proc(limit: i64, needs: Server_Memory_Shape) -> i64 {
+	return max(limit - server_memory_fixed(needs), 0)
 }
 
 server_memory_plan :: proc(limit: i64, needs: Server_Memory_Shape) -> Server_Memory_Plan {
@@ -294,16 +310,10 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 		sharded = true,
 	}
 
-	connections_count := 0
-
-	if needs.protocols & { .HTTP1, .HTTP2 } != {} {
-		connections_count = needs.connections
-	}
-
 	plan.specs[SERVER_POOL_CONNECTION] = {
 		name   = "server.connection",
 		stride = server_connection_stride(needs.protocols, needs.tls),
-		count  = connections_count,
+		count  = server_tcp_connections(needs),
 		align  = budget.BLOCK_ALIGNMENT,
 	}
 
@@ -331,6 +341,14 @@ server_block_round :: proc(size: int) -> int {
 }
 
 server_connection_stride :: proc(protocols: bit_set[Protocol], tls: bool) -> int {
+	return server_connection_record_bytes(protocols, tls) + server_connection_state_bytes(tls)
+}
+
+server_connection_state_bytes :: proc(tls: bool) -> int {
+	return server_block_round(size_of(Stream_Slot)) if tls else 0
+}
+
+server_connection_record_bytes :: proc(protocols: bit_set[Protocol], tls: bool) -> int {
 	stride := server_block_round(size_of(Server_Connection))
 
 	if .HTTP2 in protocols {
@@ -359,6 +377,19 @@ server_connection_tls_control :: proc(conn: ^Server_Connection) -> []u8 {
 	return (cast([^]u8)conn)[at:][:SERVER_TLS_CONTROL_BYTES]
 }
 
+server_connection_stream_slot :: proc(conn: ^Server_Connection) -> ^Stream_Slot {
+	s := conn.server
+	_, secure := s._config.tls.?
+
+	if s._records_pools.connections == nil || !secure {
+		return nil
+	}
+
+	at := server_connection_record_bytes(s._config.protocols, true) - SERVER_TLS_CONTROL_BYTES
+
+	return cast(^Stream_Slot)(uintptr(conn) + uintptr(at))
+}
+
 server_h1_buffer_bytes :: proc(needs: Server_Memory_Shape) -> int {
 	head := needs.head_bytes if needs.head_bytes > 0 else H1_DEFAULT_HEAD_BYTES
 
@@ -368,18 +399,32 @@ server_h1_buffer_bytes :: proc(needs: Server_Memory_Shape) -> int {
 server_memory_connections :: proc(limit: i64, needs: Server_Memory_Shape) -> int {
 	assert(limit > 0)
 	assert(needs.workers > 0)
-	rest := server_memory_rest(limit, needs)
-	share := rest / 100 * SERVER_CONNECTION_SHARE_PERCENT
-	stride := i64(server_connection_stride(needs.protocols, needs.tls))
+	shape := needs
+	shape.connections = 1
+	share := server_memory_rest(limit, shape) / 100 * SERVER_CONNECTION_SHARE_PERCENT
+	record := i64(server_connection_record_bytes(needs.protocols, needs.tls))
+	state := i64(server_connection_state_bytes(needs.tls))
+	low := i64(1)
+	high := share * 100 / (100 * record + SERVER_CONNECTION_SHARE_PERCENT * state) + 1
 
-	return int(max(share / stride, 1))
+	for low < high {
+		middle := low + (high - low + 1) / 2
+		shape.connections = int(middle)
+
+		if server_memory_enough_at(limit, shape) {
+			low = middle
+		} else {
+			high = middle - 1
+		}
+	}
+
+	return int(low)
 }
 
 server_memory_plan_enough :: proc(plan: Server_Memory_Plan, needs: Server_Memory_Shape) -> bool {
 	shares := needs.workers + 1
-	fixed := i64(needs.workers) * SERVER_WORKER_FIXED_BYTES + server_h3_floor_bytes(needs)
 
-	if plan.limit_bytes < fixed do return false
+	if plan.limit_bytes < server_memory_fixed(needs) do return false
 
 	if needs.protocols & { .HTTP1, .HTTP2, .HTTP3 } != {} {
 		blocks := plan.specs[SERVER_POOL_REQUEST_BLOCK].count
@@ -422,8 +467,9 @@ server_memory_plan_enough :: proc(plan: Server_Memory_Plan, needs: Server_Memory
 	connection := plan.specs[SERVER_POOL_CONNECTION]
 	rest := server_memory_rest(plan.limit_bytes, needs)
 	share := rest / 100 * SERVER_CONNECTION_SHARE_PERCENT
+	record := i64(server_connection_record_bytes(needs.protocols, needs.tls))
 
-	if i64(connection.count) * i64(connection.stride) > share do return false
+	if i64(connection.count) * record > share do return false
 
 	if needs.tls && needs.protocols & { .HTTP1, .HTTP2 } != {} {
 		connections := plan.specs[SERVER_POOL_TLS_RECORD].count / TLS_UNIT_RECORDS

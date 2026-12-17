@@ -3118,6 +3118,11 @@ internal	Stream_Probe.Invalid	member	-
 internal	Stream_Probe.Empty	member	-
 internal	Stream_Probe.Data	member	-
 internal	Stream_Probe.Closed	member	-
+internal	Stream_Slot	struct	struct
+internal	Stream_Slot.tls	field	Stream_TLS
+internal	Stream_Slot.bridge	field	Stream_Bridge
+internal	Stream_Slot.server	field	tls_api.Server_Async_Conn
+internal	Stream_Slot.keys	field	tls_api.Server_Async_Keys
 internal	Stream_TLS	struct	struct
 internal	Stream_TLS.client	field	^tls_api.Async_Conn
 internal	Stream_TLS.server	field	^tls_api.Server_Async_Conn
@@ -3148,6 +3153,7 @@ internal	Stream_TLS.write_error	field	net.Network_Error
 internal	Stream_TLS.handshake_done	field	bool
 internal	Stream_TLS.handshake_error	field	net.Network_Error
 internal	Stream_TLS.handshake_failed	field	TLS_Error
+internal	Stream_TLS.slot	field	^Stream_Slot
 internal	TLS_Async_Conn	alias	tls_api.Async_Conn
 internal	TLS_Async_Conn	target	struct
 internal	TLS_Async_Conn.protocol	field	Conn
@@ -3267,6 +3273,11 @@ internal	TLS_Server_Async_Handshake_Operation.user_data	field	rawptr
 internal	TLS_Server_Async_Handshake_Operation.pending	field	bool
 internal	TLS_Server_Async_Handshake_Operation.err	field	net.Network_Error
 internal	TLS_Server_Async_Handshake_Operation.result	field	Error
+internal	TLS_Server_Async_Keys	alias	tls_api.Server_Async_Keys
+internal	TLS_Server_Async_Keys	target	struct
+internal	TLS_Server_Async_Keys.read	field	Record_Protection
+internal	TLS_Server_Async_Keys.write	field	Record_Protection
+internal	TLS_Server_Async_Keys.application	field	Connection_Secrets
 internal	TLS_Server_Early_Data_Config.replay	field	^Anti_Replay
 internal	TLS_Server_Early_Data_Config.profile	field	[]u8
 internal	TLS_Server_Early_Data_Config.compatible	field	proc(previous, current: []u8) -> bool
@@ -3438,7 +3449,7 @@ internal	accept	target	proc(listener: Socket, deadline: Deadline = {}) -> (net.T
 internal	accept_default	proc	proc(value, fallback: $T) -> T
 internal	accept_tcp	proc	proc(s: ^Stream, task: ^Task, socket: Socket, config: Stream_Config) -> Error
 internal	accept_tls_begin	proc	proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept_TLS_Config, deadline: Deadline = {}) -> Error
-internal	accept_tls_begin_records	proc	proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept_TLS_Config, records: TLS_Records, deadline: Deadline = {}) -> Error
+internal	accept_tls_begin_records	proc	proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept_TLS_Config, records: TLS_Records, deadline: Deadline = {}, slot: ^Stream_Slot = nil) -> Error
 internal	accept_tls_finish	proc	proc(s: ^Stream) -> Error
 internal	accept_tls_wait	proc	proc(s: ^Stream) -> Error
 internal	address_public_only	proc	proc(host: string, addresses: []net.Endpoint, user: rawptr) -> bool
@@ -4459,11 +4470,14 @@ internal	server_connection_in_exchange	proc	proc(conn: ^Server_Connection) -> bo
 internal	server_connection_moved	proc	proc(conn: ^Server_Connection) -> int
 internal	server_connection_on_peer	proc	proc(conn: ^Server_Connection) -> bool
 internal	server_connection_parked	proc	proc(conn: ^Server_Connection, result: Resume_Result)
+internal	server_connection_record_bytes	proc	proc(protocols: bit_set[Protocol], tls: bool) -> int
 internal	server_connection_resume	proc	proc(data: rawptr) -> Resume_Result
 internal	server_connection_serve	proc	proc(conn: ^Server_Connection) -> Resume_Result
 internal	server_connection_shed	proc	proc(conn: ^Server_Connection) -> bool
 internal	server_connection_shedding	proc	proc(conn: ^Server_Connection) -> bool
 internal	server_connection_shutdown	proc	proc(conn: ^Server_Connection)
+internal	server_connection_state_bytes	proc	proc(tls: bool) -> int
+internal	server_connection_stream_slot	proc	proc(conn: ^Server_Connection) -> ^Stream_Slot
 internal	server_connection_stride	proc	proc(protocols: bit_set[Protocol], tls: bool) -> int
 internal	server_connection_take	proc	proc(s: ^Server) -> (^Server_Connection, budget.Error)
 internal	server_connection_tls_control	proc	proc(conn: ^Server_Connection) -> []u8
@@ -4501,6 +4515,7 @@ internal	server_memory_begin	proc	proc(s: ^Server, workers: int) -> Error
 internal	server_memory_connections	proc	proc(limit: i64, needs: Server_Memory_Shape) -> int
 internal	server_memory_end	proc	proc(s: ^Server)
 internal	server_memory_enough_at	proc	proc(limit: i64, needs: Server_Memory_Shape) -> bool
+internal	server_memory_fixed	proc	proc(needs: Server_Memory_Shape) -> i64
 internal	server_memory_limit_allowed	proc	proc(limit: i64) -> bool
 internal	server_memory_limit_default	proc	proc() -> i64
 internal	server_memory_plan	proc	proc(limit: i64, needs: Server_Memory_Shape) -> Server_Memory_Plan
@@ -4524,12 +4539,14 @@ internal	server_request_headers	proc	proc(r: ^Server_Request) -> []HTTP_Header
 internal	server_shed_idle	proc	proc(s: ^Server) -> int
 internal	server_stopping	proc	proc(s: ^Server) -> bool
 internal	server_stream_wait	proc	proc(r: ^Runtime, stream: ^Stream) -> (Resume_Result, Error)
+internal	server_tcp_connections	proc	proc(needs: Server_Memory_Shape) -> int
 internal	server_ticket_keys_destroy	alias	tls_api.server_ticket_keys_close
 internal	server_ticket_keys_destroy	target	proc(keys: ^Server_Ticket_Keys)
 internal	server_ticket_keys_init	alias	tls_api.server_ticket_keys_init
 internal	server_ticket_keys_init	target	proc(keys: ^Server_Ticket_Keys, max_lifetime: time.Duration = 24 * time.Hour) -> Error
 internal	server_ticket_keys_rotate	alias	tls_api.server_ticket_keys_rotate
 internal	server_ticket_keys_rotate	target	proc(keys: ^Server_Ticket_Keys, now: time.Time) -> Error
+internal	server_tls_state_bytes	proc	proc(needs: Server_Memory_Shape) -> i64
 internal	server_valid	proc	proc(s: ^Server) -> bool
 internal	server_ws_end	proc	proc(conn: ^Server_Connection)
 internal	server_ws_keep_has	proc	proc(keep: ^Server_WS_Keep, pool: ^budget.Block_Pool) -> bool
@@ -4553,6 +4570,7 @@ internal	sleep_until_earlier	target	proc(r: ^Runtime, deadline: Deadline) -> Err
 internal	stream_abandon	proc	proc(s: ^Stream)
 internal	stream_begin_check	proc	proc(s: ^Stream, task: ^Task) -> Error
 internal	stream_bind	proc	proc(s: ^Stream) -> Error
+internal	stream_bridge_free	proc	proc(s: ^Stream, b: ^Stream_Bridge)
 internal	stream_client_handshake_done	proc	proc(op: ^tls_api.Async_Handshake_Operation)
 internal	stream_close_bare	proc	proc(s: ^Stream) -> Error
 internal	stream_close_done	proc	proc(op: ^net.Async_Operation)
@@ -4597,6 +4615,8 @@ internal	stream_tls_outgoing_take	proc	proc(s: ^Stream, size: int) -> Error
 internal	stream_tls_read_empty	proc	proc(user: rawptr) -> bool
 internal	stream_tls_record_deadline	proc	proc(s: ^Stream) -> (Deadline, bool)
 internal	stream_tls_sending	proc	proc(s: ^Stream) -> bool
+internal	stream_tls_server_free	proc	proc(t: ^Stream_TLS, allocator: mem.Allocator)
+internal	stream_tls_server_new	proc	proc(t: ^Stream_TLS, allocator: mem.Allocator) -> mem.Allocator_Error
 internal	stream_tls_staging_give	proc	proc(t: ^Stream_TLS, allocator: mem.Allocator)
 internal	stream_tls_staging_take	proc	proc(user: rawptr) -> []u8
 internal	stream_tls_submit_read	proc	proc(s: ^Stream) -> Error
