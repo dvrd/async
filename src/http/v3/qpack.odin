@@ -1919,6 +1919,8 @@ Qpack_Transport :: struct {
 	stats:                                 Qpack_Stats,
 }
 
+QPACK_SECTION_REFS :: 64
+
 QPACK_PENDING_LIMIT :: 2 * int(DEFAULT_LIMITS.max_string_bytes) + 128
 
 qpack_scratch_take :: proc(q: ^Qpack_Transport) -> bool {
@@ -2039,10 +2041,12 @@ qpack_transport_init :: proc(
 	)
 	q.pending_limit = qpack_pending_limit(string_bytes)
 
-	q.refs, error = make([]Section_Ref, 64, q.allocator)
+	if config.table_capacity > 0 {
+		q.refs, error = make([]Section_Ref, QPACK_SECTION_REFS, q.allocator)
 
-	if error != nil {
-		return .Limit_Exceeded
+		if error != nil {
+			return .Limit_Exceeded
+		}
 	}
 
 	q.blocked, error = make([]Blocked_Stream, config.blocked_streams, q.allocator)

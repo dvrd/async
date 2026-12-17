@@ -288,7 +288,7 @@ batch_test_fail_setup :: proc(
 			probe.attempts += 1
 		}
 
-		if size == 64 * size_of(Section_Ref) {
+		if size == size_of(Live_Handshake) {
 			probe.failures += 1
 			return nil, .Out_Of_Memory
 		}

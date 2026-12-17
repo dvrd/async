@@ -1792,3 +1792,24 @@ qpack_blocked_sections_resume_with_their_entries_facts :: proc(t: ^testing.T) {
 	_, _, _, _, malformed, _ := headers_decode(&dec, 4, block, fields[:], storage[:], .Request, true)
 	testing.expect_value(t, malformed, Error_Code.H3_Message_Error)
 }
+
+@(test)
+qpack_transport_without_a_dynamic_table_allocates_nothing :: proc(t: ^testing.T) {
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker, context.allocator)
+	defer mem.tracking_allocator_destroy(&tracker)
+	context.allocator = mem.tracking_allocator(&tracker)
+	q: Qpack_Transport
+	enc: Encoder
+	dec: Decoder
+	testing.expect_value(t, qpack_transport_init(&q, &enc, &dec, {}), nil)
+	testing.expect_value(t, len(tracker.allocation_map), 0)
+	testing.expect(t, q.refs == nil, "no section is tracked without a table")
+	qpack_transport_destroy(&q)
+	dynamic_q: Qpack_Transport
+	config := Qpack_Config{table_capacity = 4096, blocked_streams = 16}
+	testing.expect_value(t, qpack_transport_init(&dynamic_q, &enc, &dec, config), nil)
+	testing.expect_value(t, len(dynamic_q.refs), QPACK_SECTION_REFS)
+	qpack_transport_destroy(&dynamic_q)
+	testing.expect_value(t, len(tracker.allocation_map), 0)
+}
