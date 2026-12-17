@@ -218,7 +218,7 @@ root_aliases_the_http_vocabulary_and_tls_errors :: proc(t: ^testing.T) {
 	answer: http_api.Response = HTTP_Response{status = .No_Content}
 	testing.expect_value(t, int(answer.status), 204)
 	parsed, parse_error := http_method_parse("PROPFIND")
-	testing.expect(t, parse_error == nil && parsed == .Other)
+	testing.expect(t, parse_error == nil && parsed == .PROPFIND)
 
 	testing.expect(t, http_header_name_valid("content-type"))
 	testing.expect(t, !http_header_name_valid("bad name") && !http_header_name_valid(""))

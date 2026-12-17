@@ -243,7 +243,7 @@ url_parse_refuses_malformed_urls :: proc(t: ^testing.T) {
 @(test)
 method_parse_maps_exact_tokens :: proc(t: ^testing.T) {
 	for method in Method {
-		if method == .Other {
+		if method == .Unknown {
 			continue
 		}
 
@@ -251,24 +251,24 @@ method_parse_maps_exact_tokens :: proc(t: ^testing.T) {
 		testing.expectf(t, error == nil && parsed == method, "%v: %v %v", method, parsed, error)
 	}
 
-	for text in ([]string{"CONNECT", "TRACE"}) {
+	for text in ([]string{"CONNECT", "TRACE", "PROPFIND", "VERSION-CONTROL", "QUERY", "PURGE"}) {
 		parsed, error := method_parse(text)
 		testing.expectf(t, error == nil && method_text(parsed) == text, "%q: %v", text, parsed)
 	}
 
-	for text in ([]string{"get", "Get", "connect", "trace", "PROPFIND", "M-SEARCH", "!#$%&'*+-.^_`|~"}) {
+	for text in ([]string{"get", "Get", "connect", "trace", "propfind", "PRI", "VERSION_CONTROL", "M-SEARCH", "!#$%&'*+-.^_`|~"}) {
 		parsed, error := method_parse(text)
-		testing.expectf(t, error == nil && parsed == .Other, "%q: %v %v", text, parsed, error)
+		testing.expectf(t, error == nil && parsed == .Unknown, "%q: %v %v", text, parsed, error)
 	}
 
-	testing.expect_value(t, method_text(.Other), "")
+	testing.expect_value(t, method_text(.Unknown), "")
 }
 
 @(test)
 method_parse_refuses_invalid_tokens :: proc(t: ^testing.T) {
 	for text in ([]string{"", " GET", "GET ", "G ET", "GET\r", "GE\x00T", "(GET)", "GÉT", "GET/1"}) {
 		parsed, error := method_parse(text)
-		testing.expectf(t, error == .Invalid_Method && parsed == .Other, "%q: %v %v", text, parsed, error)
+		testing.expectf(t, error == .Invalid_Method && parsed == .Unknown, "%q: %v %v", text, parsed, error)
 	}
 }
 
@@ -310,8 +310,8 @@ received_request_carries_method_target_fields_and_body :: proc(t: ^testing.T) {
 	trailers := []Header{{"x-checksum", "abc"}}
 	body := []u8{'x'}
 	request := Received_Request {
-		method      = .Other,
-		method_text = "PROPFIND",
+		method      = .Unknown,
+		method_text = "M-SEARCH",
 		path        = "/dav",
 		query       = "depth=1",
 		authority   = "example.invalid",
@@ -320,8 +320,8 @@ received_request_carries_method_target_fields_and_body :: proc(t: ^testing.T) {
 		body        = body,
 	}
 
-	testing.expect_value(t, request.method, Method.Other)
-	testing.expect_value(t, request.method_text, "PROPFIND")
+	testing.expect_value(t, request.method, Method.Unknown)
+	testing.expect_value(t, request.method_text, "M-SEARCH")
 	testing.expect_value(t, request.path, "/dav")
 	testing.expect_value(t, request.query, "depth=1")
 	testing.expect_value(t, request.authority, "example.invalid")

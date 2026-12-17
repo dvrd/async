@@ -653,7 +653,7 @@ request_method :: proc(r: ^Server_Request) -> HTTP_Method {
 	text := request_method_text(r)
 
 	if text == "" {
-		return .Other
+		return .Unknown
 	}
 
 	method, parsed := http_api.method_parse(text)

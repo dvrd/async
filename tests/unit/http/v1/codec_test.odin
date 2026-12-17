@@ -202,7 +202,7 @@ native_methods_encode_with_explicit_body_policy :: proc(t: ^testing.T) {
 		testing.expect_value(t, err, http.request_body_allowed(method) ? http.HTTP_Error.None : .Invalid_Method)
 	}
 
-	for method in ([]http.Method{.CONNECT, .Other, cast(http.Method)999}) {
+	for method in ([]http.Method{.CONNECT, .Unknown, cast(http.Method)999}) {
 		request := http.Request {
 			method = method,
 			url    = "https://example.com/",

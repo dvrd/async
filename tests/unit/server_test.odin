@@ -192,8 +192,8 @@ server_request_accessors_read_each_protocol :: proc(t: ^testing.T) {
 	testing.expect_value(t, request_protocol(r), Protocol.HTTP1)
 	testing.expect_value(t, request_method(r), HTTP_Method.POST)
 	testing.expect_value(t, request_method_text(r), "POST")
-	testing.expect_value(t, request_method(nil), HTTP_Method.Other)
-	testing.expect_value(t, request_method(&Server_Request{}), HTTP_Method.Other)
+	testing.expect_value(t, request_method(nil), HTTP_Method.Unknown)
+	testing.expect_value(t, request_method(&Server_Request{}), HTTP_Method.Unknown)
 	testing.expect_value(t, request_path(r), "/upload?x=1")
 	testing.expect_value(t, request_authority(r), "example.invalid")
 	testing.expect_value(t, request_scheme(r), "http")
@@ -254,7 +254,7 @@ request_received_views_a_whole_request :: proc(t: ^testing.T) {
 
 	body := []u8{'h', 'i'}
 	h1 := H1_Request {
-		method    = "PROPFIND",
+		method    = "M-SEARCH",
 		path      = "/dav/a?depth=1&x=?",
 		authority = "example.invalid",
 		headers   = {{"Depth", "1"}},
@@ -263,8 +263,8 @@ request_received_views_a_whole_request :: proc(t: ^testing.T) {
 		_via = Server_H1{nil, &h1},
 	}
 	received := request_received(&record, body)
-	testing.expect_value(t, received.method, HTTP_Method.Other)
-	testing.expect_value(t, received.method_text, "PROPFIND")
+	testing.expect_value(t, received.method, HTTP_Method.Unknown)
+	testing.expect_value(t, received.method_text, "M-SEARCH")
 	testing.expect_value(t, received.path, "/dav/a")
 	testing.expect_value(t, received.query, "depth=1&x=?")
 	testing.expect_value(t, received.authority, "example.invalid")
@@ -297,7 +297,7 @@ request_received_views_a_whole_request :: proc(t: ^testing.T) {
 		_via = Server_H3{nil, &h3},
 	}
 	received = request_received(&record, nil)
-	testing.expect_value(t, received.method, HTTP_Method.Other)
+	testing.expect_value(t, received.method, HTTP_Method.Unknown)
 	testing.expect_value(t, received.method_text, "get")
 	testing.expect_value(t, received.path, "/")
 	testing.expect_value(t, received.query, "")

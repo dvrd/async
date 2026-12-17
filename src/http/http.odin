@@ -23,7 +23,83 @@ Method :: enum {
 	OPTIONS,
 	CONNECT,
 	TRACE,
-	Other,
+	ACL,
+	BASELINE_CONTROL,
+	BIND,
+	CHECKIN,
+	CHECKOUT,
+	COPY,
+	LABEL,
+	LINK,
+	LOCK,
+	MERGE,
+	MKACTIVITY,
+	MKCALENDAR,
+	MKCOL,
+	MKREDIRECTREF,
+	MKWORKSPACE,
+	MOVE,
+	ORDERPATCH,
+	PROPFIND,
+	PROPPATCH,
+	PURGE,
+	QUERY,
+	REBIND,
+	REPORT,
+	SEARCH,
+	UNBIND,
+	UNCHECKOUT,
+	UNLINK,
+	UNLOCK,
+	UPDATE,
+	UPDATEREDIRECTREF,
+	VERSION_CONTROL,
+	Unknown,
+}
+
+@(rodata)
+METHOD_TEXTS := [Method]string {
+	.GET               = "GET",
+	.POST              = "POST",
+	.PATCH             = "PATCH",
+	.HEAD              = "HEAD",
+	.PUT               = "PUT",
+	.DELETE            = "DELETE",
+	.OPTIONS           = "OPTIONS",
+	.CONNECT           = "CONNECT",
+	.TRACE             = "TRACE",
+	.ACL               = "ACL",
+	.BASELINE_CONTROL  = "BASELINE-CONTROL",
+	.BIND              = "BIND",
+	.CHECKIN           = "CHECKIN",
+	.CHECKOUT          = "CHECKOUT",
+	.COPY              = "COPY",
+	.LABEL             = "LABEL",
+	.LINK              = "LINK",
+	.LOCK              = "LOCK",
+	.MERGE             = "MERGE",
+	.MKACTIVITY        = "MKACTIVITY",
+	.MKCALENDAR        = "MKCALENDAR",
+	.MKCOL             = "MKCOL",
+	.MKREDIRECTREF     = "MKREDIRECTREF",
+	.MKWORKSPACE       = "MKWORKSPACE",
+	.MOVE              = "MOVE",
+	.ORDERPATCH        = "ORDERPATCH",
+	.PROPFIND          = "PROPFIND",
+	.PROPPATCH         = "PROPPATCH",
+	.PURGE             = "PURGE",
+	.QUERY             = "QUERY",
+	.REBIND            = "REBIND",
+	.REPORT            = "REPORT",
+	.SEARCH            = "SEARCH",
+	.UNBIND            = "UNBIND",
+	.UNCHECKOUT        = "UNCHECKOUT",
+	.UNLINK            = "UNLINK",
+	.UNLOCK            = "UNLOCK",
+	.UPDATE            = "UPDATE",
+	.UPDATEREDIRECTREF = "UPDATEREDIRECTREF",
+	.VERSION_CONTROL   = "VERSION-CONTROL",
+	.Unknown             = "",
 }
 
 Header :: struct {
@@ -211,44 +287,25 @@ header_value_trim :: proc(value: string) -> string {
 }
 
 method_text :: proc(method: Method) -> string {
-	switch method {
-	case .GET:
-		return "GET"
-	case .POST:
-		return "POST"
-	case .PATCH:
-		return "PATCH"
-	case .HEAD:
-		return "HEAD"
-	case .PUT:
-		return "PUT"
-	case .DELETE:
-		return "DELETE"
-	case .OPTIONS:
-		return "OPTIONS"
-	case .CONNECT:
-		return "CONNECT"
-	case .TRACE:
-		return "TRACE"
-	case .Other:
+	if method < min(Method) || method > max(Method) {
 		return ""
 	}
 
-	return ""
+	return METHOD_TEXTS[method]
 }
 
 method_parse :: proc(text: string) -> (method: Method, error: Error) {
 	if !header_name_valid(text) {
-		return .Other, .Invalid_Method
+		return .Unknown, .Invalid_Method
 	}
 
-	for known in Method {
-		if known != .Other && method_text(known) == text {
+	for known_text, known in METHOD_TEXTS {
+		if known_text == text {
 			return known, nil
 		}
 	}
 
-	return .Other, nil
+	return .Unknown, nil
 }
 
 request_body_allowed :: proc(method: Method) -> bool {
