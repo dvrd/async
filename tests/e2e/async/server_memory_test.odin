@@ -310,12 +310,15 @@ server_tls_record_units_cannot_deadlock_on_partial_frames :: proc(t: ^testing.T)
 	}
 	tls_config := us_tls(app)
 	tls_config.handshake_timeout = 120 * time.Second
+	tls_config.record_timeout = 120 * time.Second
 	config := async.Server_Config {
 		tls             = tls_config,
 		protocols       = {.HTTP1, .HTTP2},
 		memory_limit    = async.server_memory_required(shape),
 		max_connections = 64,
 		record_wait_shed = 64,
+		record_wait_timeout = 120 * time.Second,
+		record_min_rate = 1,
 		http1           = {head_timeout = 120 * time.Second, idle_timeout = 120 * time.Second},
 		http2           = {idle_timeout = 120 * time.Second, settings_timeout = 120 * time.Second},
 	}
@@ -352,13 +355,16 @@ server_tls_record_units_cannot_deadlock_on_partial_frames :: proc(t: ^testing.T)
 	}
 	memory = async.server_memory(&app.server)
 	log.infof(
-		"%d of %d clients served in %v; %d waits for a unit, %d holders cut",
+		"%d of %d clients served in %v; %d waits for a unit, %d holders cut, %d waiters cut",
 		served,
 		CLIENTS,
 		time.tick_since(started),
 		memory.record_waits,
 		memory.record_evictions,
+		memory.record_wait_cuts,
 	)
+	testing.expect_value(t, memory.record_wait_cuts, 0)
+	testing.expect_value(t, memory.record_evictions, 0)
 	testing.expect_value(t, served, CLIENTS)
 	testing.expect(t, memory.record_waits > 0, "no connection waited for a unit")
 	us_stop(t, app)
