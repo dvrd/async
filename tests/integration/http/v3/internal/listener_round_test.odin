@@ -58,7 +58,8 @@ round_test_nonselected :: proc(t: ^testing.T, queued: int, admission: bool, faul
 	peer.transport.draining_until = transport_now_us() + 10000 * quic.MICROS
 	peer.shutdown.close_started = true
 	peer.pending_output.n = 1
-	peer.pending_output.bytes[0] = 0x47
+	peer.pending_output.allocator = context.allocator
+	udp_keep_pending(&peer.pending_output, []u8{0x47})
 	peer.pending_output.peer = endpoint
 	_ = live_in_stream(peer, 0)
 	live_slot(peer, 0).dispatched = true

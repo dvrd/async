@@ -635,6 +635,7 @@ h3_pool_keeper_serves_past_a_failing_lane :: proc(t: ^testing.T) {
 		testing.expect(t, posix.dup2(null, posix.FD(failing.socket)) >= 0, "the lane's socket is replaced")
 		posix.close(null)
 		failing.pending_output.n = 1
+		http3.udp_keep_pending(&failing.pending_output, []u8{0})
 		failing.pending_output.peer = failing.peer
 		failing.shutdown.close_started = true
 	}
@@ -1131,6 +1132,7 @@ h3_pool_keeper_drops_the_watch_of_a_lane_its_pass_ended :: proc(t: ^testing.T) {
 		testing.expect(t, posix.dup2(null, posix.FD(failing.socket)) >= 0, "the lane's socket is replaced")
 		posix.close(null)
 		failing.pending_output.n = 1
+		http3.udp_keep_pending(&failing.pending_output, []u8{0})
 		failing.pending_output.peer = failing.peer
 		failing.shutdown.close_started = true
 	}

@@ -39,6 +39,7 @@ SERVER_QUIC_EXTENSION_SHARE_PERCENT :: 2
 SERVER_H3_CONNECTIONS_PER_FLIGHT :: 16
 SERVER_H3_CONNECTIONS_PER_POST_HANDSHAKE :: 64
 SERVER_H3_CONNECTIONS_PER_EARLY_CONTROL :: 256
+SERVER_H3_CONNECTIONS_PER_PENDING :: 64
 
 SERVER_H2_PAIR_SHARE_PERCENT :: 2
 
@@ -63,7 +64,8 @@ SERVER_POOL_QUIC_EXTENSION :: 13
 SERVER_POOL_QUIC_POST_HANDSHAKE :: 14
 SERVER_POOL_QUIC_FLIGHT :: 15
 SERVER_POOL_QUIC_EARLY_CONTROL :: 16
-SERVER_POOLS :: 17
+SERVER_POOL_H3_PENDING :: 17
+SERVER_POOLS :: 18
 
 SERVER_MIN_BLOCKS_PER_SHARE :: 2
 SERVER_MIN_LARGE_PER_SHARE :: 1
@@ -77,6 +79,7 @@ SERVER_MIN_QUIC_EXTENSIONS_PER_SHARE :: 1
 SERVER_MIN_QUIC_POST_HANDSHAKES_PER_SHARE :: 1
 SERVER_MIN_QUIC_FLIGHTS_PER_SHARE :: 4
 SERVER_MIN_QUIC_EARLY_CONTROLS_PER_SHARE :: 1
+SERVER_MIN_H3_PENDINGS_PER_SHARE :: 4
 SERVER_MIN_H2_PAIRS_PER_SHARE :: 1
 
 SERVER_MEMORY_SEARCH_MAX :: i64(1) << 62
@@ -151,8 +154,23 @@ server_h3_floor_bytes :: proc(needs: Server_Memory_Shape) -> i64 {
 	side := i64(flights) * i64(server_quic_flight_bytes())
 	side += i64(post_handshakes) * i64(server_quic_post_handshake_bytes())
 	side += i64(early_controls) * i64(server_quic_early_control_bytes())
+	side += i64(server_h3_pendings(needs)) * i64(server_h3_pending_bytes())
 
 	return i64(needs.h3_connections) * floor + side
+}
+
+server_h3_pendings :: proc(needs: Server_Memory_Shape) -> int {
+	if .HTTP3 not_in needs.protocols {
+		return 0
+	}
+
+	pendings := server_ceil_div(needs.h3_connections, SERVER_H3_CONNECTIONS_PER_PENDING)
+
+	return max(pendings, SERVER_MIN_H3_PENDINGS_PER_SHARE * (needs.workers + 1))
+}
+
+server_h3_pending_bytes :: proc() -> int {
+	return server_block_round(http3.PENDING_INLINE)
 }
 
 server_h3_side_counts :: proc(
@@ -367,6 +385,14 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 		name    = "quic.early_control",
 		stride  = server_quic_early_control_bytes(),
 		count   = quic_early_controls,
+		align   = budget.BLOCK_ALIGNMENT,
+		sharded = true,
+	}
+
+	plan.specs[SERVER_POOL_H3_PENDING] = {
+		name    = "h3.pending_datagram",
+		stride  = server_h3_pending_bytes(),
+		count   = server_h3_pendings(needs),
 		align   = budget.BLOCK_ALIGNMENT,
 		sharded = true,
 	}
@@ -691,6 +717,7 @@ server_memory :: proc(s: ^Server) -> Server_Memory {
 		SERVER_POOL_QUIC_POST_HANDSHAKE = &s._h3_requests.post_handshakes,
 		SERVER_POOL_QUIC_FLIGHT = &s._h3_requests.flights,
 		SERVER_POOL_QUIC_EARLY_CONTROL = &s._h3_requests.early_controls,
+		SERVER_POOL_H3_PENDING = &s._h3_requests.pendings,
 	}
 
 	for pool, index in sharded {
@@ -774,6 +801,8 @@ server_memory_begin :: proc(s: ^Server, workers: int) -> Error {
 			plan.specs[SERVER_POOL_QUIC_FLIGHT].stride,
 			budget.region_slice(&s._region, plan, SERVER_POOL_QUIC_EARLY_CONTROL),
 			plan.specs[SERVER_POOL_QUIC_EARLY_CONTROL].stride,
+			budget.region_slice(&s._region, plan, SERVER_POOL_H3_PENDING),
+			plan.specs[SERVER_POOL_H3_PENDING].stride,
 			s._config.allocator,
 		)
 

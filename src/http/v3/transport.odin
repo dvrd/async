@@ -1,6 +1,7 @@
 package http3
 
 import "shared:async/quic"
+import "shared:async/budget"
 import "core:crypto"
 import "core:mem"
 import "core:net"
@@ -1095,7 +1096,8 @@ client_decline_preferred_address :: proc(c: ^Client) -> bool {
 }
 
 Pending_Datagram :: struct {
-	bytes:     [PENDING_INLINE]u8,
+	bytes:     ^[PENDING_INLINE]u8,
+	pool:      ^budget.Block_Pool,
 	large:     []u8,
 	allocator: mem.Allocator,
 	n:         int,
@@ -1152,7 +1154,7 @@ udp_ask_receive_buffer :: proc(socket: net.UDP_Socket, wanted: int) {
 PENDING_INLINE :: quic.CONNECTION_MAX_RECEIVE
 
 pending_datagram :: proc(pending: ^Pending_Datagram) -> []u8 {
-	if pending.n > len(pending.bytes) {
+	if pending.n > PENDING_INLINE {
 		return pending.large[:pending.n]
 	}
 
@@ -1164,10 +1166,59 @@ pending_release :: proc(pending: ^Pending_Datagram) {
 		delete(pending.large, pending.allocator)
 		pending.large = nil
 	}
+
+	pending_settle(pending, true)
+}
+
+pending_hold :: proc(pending: ^Pending_Datagram) -> bool {
+	if pending.bytes != nil {
+		return true
+	}
+
+	if pending.pool != nil {
+		block, failed := budget.block_take(pending.pool)
+
+		if failed != nil {
+			return false
+		}
+
+		pending.bytes = cast(^[PENDING_INLINE]u8)block
+		return true
+	}
+
+	if pending.allocator.procedure == nil {
+		return false
+	}
+
+	held, failed := new([PENDING_INLINE]u8, pending.allocator)
+
+	if failed != nil {
+		return false
+	}
+
+	pending.bytes = held
+	return true
+}
+
+pending_settle :: proc(pending: ^Pending_Datagram, always := false) {
+	held := pending.bytes
+
+	if held == nil || pending.n > 0 && !always {
+		return
+	}
+
+	pending.bytes = nil
+
+	if pending.pool != nil {
+		budget.block_give(pending.pool, cast([^]u8)held)
+	} else {
+		free(held, pending.allocator)
+	}
 }
 
 udp_flush :: proc(socket: net.UDP_Socket, pending: ^Pending_Datagram) -> bool {
 	if pending.n == 0 {
+		pending_settle(pending)
 		return true
 	}
 
@@ -1251,7 +1302,7 @@ udp_sent :: proc(
 }
 
 udp_keep_pending :: proc(pending: ^Pending_Datagram, datagram: []u8) {
-	if raw_data(datagram) == raw_data(pending.bytes[:]) {
+	if pending.bytes != nil && raw_data(datagram) == raw_data(pending.bytes) {
 		return
 	}
 
@@ -1259,7 +1310,12 @@ udp_keep_pending :: proc(pending: ^Pending_Datagram, datagram: []u8) {
 		return
 	}
 
-	if len(datagram) <= len(pending.bytes) {
+	if len(datagram) <= PENDING_INLINE {
+		if !pending_hold(pending) {
+			pending.n = 0
+			return
+		}
+
 		copy(pending.bytes[:], datagram)
 		return
 	}

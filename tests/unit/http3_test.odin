@@ -1951,6 +1951,8 @@ h3_connection_pool_admits_every_planned_connection_across_shards :: proc(t: ^tes
 		budget.BLOCK_ALIGNMENT,
 		nil,
 		budget.BLOCK_ALIGNMENT,
+		nil,
+		budget.BLOCK_ALIGNMENT,
 		context.allocator,
 	)
 	testing.expect_value(t, initialized, nil)

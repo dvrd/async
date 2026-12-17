@@ -138,6 +138,7 @@ Live_Config :: struct {
 	max_request_streams:     int,
 	request_pool:            ^budget.Block_Pool,
 	page_pool:               ^budget.Block_Pool,
+	pending_pool:            ^budget.Block_Pool,
 	stream_store:            quic.Stream_Store,
 	connection_pool:         ^budget.Block_Pool,
 	max_connections_per_address: int,
@@ -229,6 +230,10 @@ request_pool_valid :: proc(config: Live_Config) -> bool {
 	}
 
 	if config.connection_pool != nil && config.connection_pool.block_bytes < size_of(Live) {
+		return false
+	}
+
+	if config.pending_pool != nil && config.pending_pool.block_bytes < PENDING_INLINE {
 		return false
 	}
 
@@ -3516,6 +3521,11 @@ server_accept :: proc(
 	p.config = s.config
 	p.release_reason = .Connection
 	p.config.endpoint.port = 0
+	p.pending_output.pool = s.config.pending_pool
+
+	if p.pending_output.pool == nil {
+		p.pending_output.allocator = live_allocator(p)
+	}
 
 	if admission.validated && s.config.retry == nil {
 		p.config.retry = &s.auto_retry

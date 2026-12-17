@@ -432,7 +432,10 @@ h3_pending_udp_failure_does_not_confirm_activity :: proc(t: ^testing.T) {
 		n         = 1,
 		transport = &c.transport,
 		eliciting = true,
+		allocator = context.allocator,
 	}
+	defer pending_release(&pending)
+	udp_keep_pending(&pending, []u8{7})
 
 	testing.expect(
 		t,
@@ -710,9 +713,16 @@ h3_pending_holds_a_large_datagram_in_a_buffer_taken_when_needed :: proc(t: ^test
 	}
 	small := [?]u8{1, 2, 3}
 	pending.n = len(small)
+	testing.expect(t, pending.bytes == nil, "nothing is held before a datagram waits")
 	udp_keep_pending(&pending, small[:])
-	testing.expect(t, pending.large == nil, "a small datagram waits inline")
+	testing.expect(t, pending.large == nil, "a small datagram waits in the small buffer")
+	testing.expect(t, pending.bytes != nil)
 	testing.expect_value(t, string(pending_datagram(&pending)), string(small[:]))
+	testing.expect_value(t, len(tracker.allocation_map), 1)
+	pending.n = 0
+	testing.expect(t, udp_flush(net.UDP_Socket(-1), &pending))
+	testing.expect(t, pending.bytes == nil, "a sent datagram gives its buffer back")
+	testing.expect_value(t, len(tracker.allocation_map), 0)
 
 	large: [PENDING_INLINE + 100]u8
 	for &octet, i in large {
@@ -774,6 +784,7 @@ h3_probe_send_failures_tell_room_from_size :: proc(t: ^testing.T) {
 			n         = len(datagram),
 			allocator = context.allocator,
 		}
+		defer pending_release(&data)
 		testing.expect(t, udp_sent(&data, datagram[:], 0, no_room))
 		testing.expect_value(t, data.n, len(datagram))
 		if no_room == .Insufficient_Resources {

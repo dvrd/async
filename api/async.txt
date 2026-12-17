@@ -2453,6 +2453,7 @@ internal	H3_Live_Config.max_request_field_bytes	field	int
 internal	H3_Live_Config.max_request_streams	field	int
 internal	H3_Live_Config.request_pool	field	^budget.Block_Pool
 internal	H3_Live_Config.page_pool	field	^budget.Block_Pool
+internal	H3_Live_Config.pending_pool	field	^budget.Block_Pool
 internal	H3_Live_Config.stream_store	field	quic.Stream_Store
 internal	H3_Live_Config.connection_pool	field	^budget.Block_Pool
 internal	H3_Live_Config.max_connections_per_address	field	int
@@ -2573,6 +2574,7 @@ internal	H3_Request_Pools.extensions	field	budget.Sharded_Pool
 internal	H3_Request_Pools.post_handshakes	field	budget.Sharded_Pool
 internal	H3_Request_Pools.flights	field	budget.Sharded_Pool
 internal	H3_Request_Pools.early_controls	field	budget.Sharded_Pool
+internal	H3_Request_Pools.pendings	field	budget.Sharded_Pool
 internal	H3_Request_Pools.region	field	[]u8
 internal	H3_Request_Pools.storage	field	[]budget.Block_Pool
 internal	H3_Request_Pools.allocator	field	mem.Allocator
@@ -2913,6 +2915,7 @@ internal	SERVER_H1_BUFFER_SHARE_PERCENT	const	untyped integer
 internal	SERVER_H2_PAIR_SHARE_PERCENT	const	untyped integer
 internal	SERVER_H3_CONNECTIONS_PER_EARLY_CONTROL	const	untyped integer
 internal	SERVER_H3_CONNECTIONS_PER_FLIGHT	const	untyped integer
+internal	SERVER_H3_CONNECTIONS_PER_PENDING	const	untyped integer
 internal	SERVER_H3_CONNECTIONS_PER_POST_HANDSHAKE	const	untyped integer
 internal	SERVER_H3_SHARE_PERCENT	const	untyped integer
 internal	SERVER_HANDSHAKE_EVICT_QUIET	alias	time.Second
@@ -2924,6 +2927,7 @@ internal	SERVER_MEMORY_SEARCH_MAX	const	type_of(i64)
 internal	SERVER_MIN_BLOCKS_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_H1_BUFFERS_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_H2_PAIRS_PER_SHARE	const	untyped integer
+internal	SERVER_MIN_H3_PENDINGS_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_H3_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_LARGE_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_QUIC_EARLY_CONTROLS_PER_SHARE	const	untyped integer
@@ -2940,6 +2944,7 @@ internal	SERVER_POOL_H1_BUFFER	const	untyped integer
 internal	SERVER_POOL_H2_PAIR	const	untyped integer
 internal	SERVER_POOL_H3_CONNECTION	const	untyped integer
 internal	SERVER_POOL_H3_PAGE	const	untyped integer
+internal	SERVER_POOL_H3_PENDING	const	untyped integer
 internal	SERVER_POOL_H3_REQUEST	const	untyped integer
 internal	SERVER_POOL_QUIC_EARLY_CONTROL	const	untyped integer
 internal	SERVER_POOL_QUIC_EXTENSION	const	untyped integer
@@ -4233,6 +4238,7 @@ internal	h3_on_early	proc	proc(data: rawptr, r: ^http3.Server_Request) -> bool
 internal	h3_on_release	proc	proc(user: rawptr, r: ^http3.Server_Request)
 internal	h3_on_request	proc	proc(user: rawptr, r: ^http3.Server_Request, response: ^http3.Server_Response) -> http3.Response_Status
 internal	h3_only_cookie	proc	proc(fields: []http3.Field) -> string
+internal	h3_pending_pool_of	proc	proc(p: ^H3_Request_Pools, worker: int) -> ^budget.Block_Pool
 internal	h3_pieces_next	proc	proc(data: rawptr, dst: []u8) -> (int, http3.Stream_Status)
 internal	h3_pool_config_resolve	proc	proc(config: H3_Pool_Config) -> (H3_Pool_Config, bool)
 internal	h3_pool_unlock	proc	proc(p: ^H3_Pool)
@@ -4257,7 +4263,7 @@ internal	h3_request_block_bytes	proc	proc(config: H3_Server_Config) -> int
 internal	h3_request_defer	proc	proc(l: ^H3_Server, id: H3_Stream_Id) -> (Deferred_Producer, Error)
 internal	h3_request_pool_of	proc	proc(p: ^H3_Request_Pools, worker: int) -> (requests, pages: ^budget.Block_Pool, streams: quic.Stream_Store, connections: ^budget.Block_Pool)
 internal	h3_request_pools_destroy	proc	proc(p: ^H3_Request_Pools)
-internal	h3_request_pools_init	proc	proc(p: ^H3_Request_Pools, gauge: ^Load_Gauge, workers: int, requests: []u8, stride: int, pages: []u8, streams: []u8, rings: []u8, ring_stride: int, connections: []u8, connection_stride: int, extensions: []u8, extension_stride: int, post_handshakes: []u8, post_handshake_stride: int, flights: []u8, flight_stride: int, early_controls: []u8, early_control_stride: int, allocator: mem.Allocator) -> budget.Error
+internal	h3_request_pools_init	proc	proc(p: ^H3_Request_Pools, gauge: ^Load_Gauge, workers: int, requests: []u8, stride: int, pages: []u8, streams: []u8, rings: []u8, ring_stride: int, connections: []u8, connection_stride: int, extensions: []u8, extension_stride: int, post_handshakes: []u8, post_handshake_stride: int, flights: []u8, flight_stride: int, early_controls: []u8, early_control_stride: int, pendings: []u8, pending_stride: int, allocator: mem.Allocator) -> budget.Error
 internal	h3_request_read	proc	proc(l: ^H3_Server, id: H3_Stream_Id, buffer: []u8) -> (int, Error)
 internal	h3_request_streams	proc	proc(config: H3_Server_Config) -> int
 internal	h3_request_trailers	proc	proc(l: ^H3_Server, id: H3_Stream_Id) -> []http.Header
@@ -4531,6 +4537,8 @@ internal	server_h3_floor_bytes	proc	proc(needs: Server_Memory_Shape) -> i64
 internal	server_h3_handler	proc	proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result
 internal	server_h3_handshake_admit	proc	proc(user: rawptr) -> QUIC_Handshake_Admission
 internal	server_h3_handshake_release	proc	proc(user: rawptr)
+internal	server_h3_pending_bytes	proc	proc() -> int
+internal	server_h3_pendings	proc	proc(needs: Server_Memory_Shape) -> int
 internal	server_h3_side_counts	proc	proc(needs: Server_Memory_Shape) -> (flights, post_handshakes, early_controls: int)
 internal	server_h3_stats	proc	proc(s: ^Server) -> H3_Server_Stats
 internal	server_handler_run	proc	proc(s: ^Server, rec: ^Server_Request) -> Resume_Result

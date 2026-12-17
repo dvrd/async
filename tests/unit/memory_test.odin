@@ -324,7 +324,8 @@ server_memory_plan_reserves_a_floor_per_h3_connection :: proc(t: ^testing.T) {
 		flights, post_handshakes, early_controls := server_h3_side_counts(needs)
 		bytes := i64(flights) * i64(server_quic_flight_bytes())
 		bytes += i64(post_handshakes) * i64(server_quic_post_handshake_bytes())
-		return bytes + i64(early_controls) * i64(server_quic_early_control_bytes())
+		bytes += i64(early_controls) * i64(server_quic_early_control_bytes())
+		return bytes + i64(server_h3_pendings(needs)) * i64(server_h3_pending_bytes())
 	}
 	flights, post_handshakes, early_controls := server_h3_side_counts(needs)
 	testing.expect_value(t, flights, 100_000 / SERVER_H3_CONNECTIONS_PER_FLIGHT)
@@ -347,6 +348,9 @@ server_memory_plan_reserves_a_floor_per_h3_connection :: proc(t: ^testing.T) {
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_FLIGHT].count, flights)
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_POST_HANDSHAKE].count, post_handshakes)
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_EARLY_CONTROL].count, early_controls)
+	pendings := plan.specs[SERVER_POOL_H3_PENDING]
+	testing.expect_value(t, pendings.count, (100_000 + 63) / SERVER_H3_CONNECTIONS_PER_PENDING)
+	testing.expect(t, pendings.stride >= http3.PENDING_INLINE)
 	testing.expect(t, plan.specs[SERVER_POOL_QUIC_FLIGHT].stride >= size_of(quic.Connection_Flight))
 	post_stride := plan.specs[SERVER_POOL_QUIC_POST_HANDSHAKE].stride
 	testing.expect(t, post_stride >= size_of(quic.Post_Handshake_Buffers))
