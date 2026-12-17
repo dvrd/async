@@ -2531,7 +2531,12 @@ live_slot_claim :: proc(state: ^Live, id: u64) -> (slot: ^In_Stream, exhausted: 
 
 	slot, _ = live_slot_at(state, index)
 	assert(!slot.used)
-	slot^ = { used = true, id = id }
+	when ODIN_TEST {
+		assert(mem.check_zero(mem.ptr_to_bytes(slot)), "a free slot holds state")
+	}
+
+	slot.used = true
+	slot.id = id
 	state.slot_used[index / LIVE_SLOT_PAGE] |= 1 << u8(index % LIVE_SLOT_PAGE)
 	live_slot_index(state, id, index)
 
