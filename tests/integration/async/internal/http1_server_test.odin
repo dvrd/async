@@ -3011,7 +3011,7 @@ h1_server_waits_for_its_request_blocks :: proc(t: ^testing.T) {
 	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
 		send_all(client, "GET /a HTTP/1.1\r\nHost: a\r\n\r\n")
 		for _ in 0 ..< 1000 {
-			if h1_server_stats(&starving.f.conn).starved >= 1 {
+			if sync.atomic_load(&starving.pool.waiting) >= 1 {
 				break
 			}
 			time.sleep(5 * time.Millisecond)
