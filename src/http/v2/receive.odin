@@ -1915,7 +1915,7 @@ control_init :: proc(
 	return {}
 }
 
-OUTPUT_INITIAL_FRAMES :: 8
+OUTPUT_INITIAL_FRAMES :: 4
 
 output_make_room :: proc(output: ^Output_State) -> bool {
 	if output._count < len(output._entries) {

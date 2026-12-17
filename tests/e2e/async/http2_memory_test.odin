@@ -88,6 +88,9 @@ h2m_settle_to_unpumped :: proc(m: ^H2M_Tracker, limit: int) -> int {
 	return h2m_settle_unpumped(m)
 }
 
+H2M_STREAMS_RESERVED_BEFORE :: 8
+H2M_STREAM_CELL_BYTES :: 1024
+
 @(test)
 h2_server_connection_memory :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -130,7 +133,8 @@ h2_server_connection_memory :: proc(t: ^testing.T) {
 		assert(h2i_send(p, h2m_reset(u32(201 + 2 * i))))
 	}
 	kept := async.H2_SPARE_BLOCKS * async.REQUEST_BLOCK_BYTES
-	after := h2m_settle_to(p, m, idle + 128 * 1024 + kept - 1)
+	grown := (H2M_STREAMS_RESERVED_BEFORE - async.H2_STREAMS_INITIAL) * H2M_STREAM_CELL_BYTES
+	after := h2m_settle_to(p, m, idle + 128 * 1024 + kept + grown - 1)
 
 	log.infof(
 		"an HTTP/2 connection through its allocator: idle %d, after 100 requests one by one %d, with 100 open %d, after they ended %d",
@@ -140,7 +144,7 @@ h2_server_connection_memory :: proc(t: ^testing.T) {
 	testing.expectf(t, sequential - idle < 32 * 1024, "100 requests one by one left %d bytes", sequential - idle)
 	testing.expectf(
 		t,
-		after - idle < 128 * 1024 + kept,
+		after - idle < 128 * 1024 + kept + grown,
 		"100 requests at once left %d bytes",
 		after - idle,
 	)

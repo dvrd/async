@@ -38,6 +38,7 @@ H2_FIELDS_KEEP :: 64
 H2_NAMES_KEEP :: 4096
 H2_REAP_INITIAL :: 4
 H2_REQUESTS_INITIAL :: 4
+H2_STREAMS_INITIAL :: 2
 
 H2_DEFAULT_INGRESS :: 16 * mem.Kilobyte
 H2_DEFAULT_INFORMATIONAL :: 7
@@ -1461,7 +1462,7 @@ h2_driver_init :: proc(
 	engine := http2.Config {
 		role                    = config.role,
 		limits                  = config.limits,
-		initial_stream_capacity = min(8, capacity),
+		initial_stream_capacity = min(H2_STREAMS_INITIAL, capacity),
 		scope                   = d.scope,
 	}
 

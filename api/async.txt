@@ -1954,6 +1954,7 @@ internal	H2_Role.Server	member	-
 internal	H2_SERVER_DEFAULT_LIMITS	const	H2_Limits
 internal	H2_SPARE_BLOCKS	const	untyped integer
 internal	H2_STEPS	const	untyped integer
+internal	H2_STREAMS_INITIAL	const	untyped integer
 internal	H2_Server	struct	struct
 internal	H2_Server_Config.limits	field	H2_Limits
 internal	H2_Server_Config.scope	field	Budget_Scope
