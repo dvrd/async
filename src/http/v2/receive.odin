@@ -47,6 +47,8 @@ Receive_Reset :: struct {
 
 Receive_State :: struct {
 	_scratch:                             []u8,
+	_scratch_written:                     int,
+	_scratch_owned:                       bool,
 	_preface_at, _header_at, _payload_at: int,
 	_header_bytes:                        [FRAME_HEADER_SIZE]u8,
 	_header:                              Frame_Header,
@@ -91,14 +93,18 @@ Receive_State :: struct {
 }
 
 inbound_init :: proc(s: ^Connection_State) -> Error {
-	storage, error := connection_bytes(s, s._config.limits.frame_payload_bytes, align_of(u8))
+	r := &s._inbound
 
-	if error != nil {
-		return error
+	if s._options.scratch.take == nil {
+		storage, error := connection_bytes(s, s._config.limits.frame_payload_bytes, align_of(u8))
+
+		if error != nil {
+			return error
+		}
+
+		r._scratch = storage
 	}
 
-	r := &s._inbound
-	r._scratch = storage
 	r._receive_window = INITIAL_WINDOW_SIZE
 	if w := receive_window_effective(s._config.limits); w > INITIAL_WINDOW_SIZE {
 		r._discard_credit += u64(w - INITIAL_WINDOW_SIZE)
@@ -120,12 +126,65 @@ inbound_destroy :: proc(s: ^Connection_State) {
 	continuation_abort(s)
 	receive_header_input_drop(s)
 	control_credit_cancel(s)
+
+	if s._options.scratch.take != nil {
+		inbound_scratch_give(s)
+		return
+	}
+
 	storage := r._scratch
 	r._scratch = nil
 
 	if len(storage) > 0 {
 		delete(storage, s._allocator)
 	}
+}
+
+inbound_scratch_take :: proc(s: ^Connection_State) -> Error {
+	r := &s._inbound
+	source := s._options.scratch
+
+	if r._scratch != nil || source.take == nil {
+		return {}
+	}
+
+	bytes := s._config.limits.frame_payload_bytes
+	scratch := source.take(source.user)
+	r._scratch_written = 0
+
+	if scratch == nil {
+		storage, error := connection_bytes(s, bytes, align_of(u8))
+
+		if error != nil {
+			return error
+		}
+
+		r._scratch, r._scratch_owned = storage, true
+		return {}
+	}
+
+	assert(len(scratch) >= bytes)
+	r._scratch = scratch[:bytes]
+	return {}
+}
+
+inbound_scratch_give :: proc(s: ^Connection_State) {
+	r := &s._inbound
+	source := s._options.scratch
+
+	if r._scratch == nil || source.give == nil {
+		return
+	}
+
+	scratch, written, owned := r._scratch, r._scratch_written, r._scratch_owned
+	r._scratch, r._scratch_written, r._scratch_owned = nil, 0, false
+
+	if owned {
+		delete(scratch, s._allocator)
+		return
+	}
+
+	source.give(source.user, scratch, written)
 }
 
 connection_feed :: proc(c: ^Connection, src: []u8, work: u32 = 0) -> Feed_Result {
@@ -630,6 +689,11 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 				return result
 			}
 
+			if error := inbound_scratch_take(s); error != nil {
+				result.error, result.scope = error, .Local
+				return result
+			}
+
 			amount := min(
 				len(src) - result.consumed,
 				int(r._header.length) - r._payload_at,
@@ -637,6 +701,7 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 			)
 			if u8(r._header.kind) <= u8(Frame_Type.Continuation) && r._frame_error == nil {
 				copy(r._scratch[r._payload_at:], src[result.consumed:result.consumed + amount])
+				r._scratch_written = max(r._scratch_written, r._payload_at + amount)
 			}
 
 			r._payload_at += amount
@@ -1634,6 +1699,7 @@ receive_finish_frame :: proc(s: ^Connection_State) {
 	r._fragment_at = 0
 	r._end_headers = false
 	r._header_input = {}
+	inbound_scratch_give(s)
 }
 
 FRAME_PRIORITY_UPDATE :: u8(0x10)

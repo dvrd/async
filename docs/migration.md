@@ -6,6 +6,13 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed after it, so a consumer moving its pin from `v0.13.2` to the next release needs those.
 
+### An HTTP/2 connection borrows its frame scratch and header sections
+
+Past its TLS state, an idle HTTP/2 connection over TLS held about 49.5 KB of heap the memory plan did not count, 72.7 KB after one request: the engine's 16 KiB frame payload scratch, the first request's header section (16 KiB of octets and 128 fields) kept for the next, metadata for 8 streams and 8 control frames, and the engine's own records. At 100,000 such connections the gauge reached 109% of `memory_limit` (plan 149, defect 5).
+
+- **Frame scratch and header sections are borrowed.** A new sharded pool, `h2.buffer` (`SERVER_POOL_H2_BUFFER`, 3% of the rest, stride `h2_server_buffer_bytes`: the larger of a frame payload and a header section, 21,632 B at the defaults), lends both: the engine takes a buffer as a frame's payload begins and gives it back as the frame ends (`http2.Engine_Options.scratch`), and takes one as a header block begins and gives it back, its decoded octets wiped, once the head is delivered (`Engine_Options.sections`). With the pool empty the engine allocates and frees instead; it never waits for one, so a peer holding a frame half sent holds no record unit. An engine without sources (a client, a hand-built server) keeps its scratch and sections as before. New: `http2.Buffer_Source` (root `H2_Buffer_Source`), `hpack.section_init_borrowed`, `hpack.section_release`, `hpack.section_bytes_used`, `hpack.section_borrowed_bytes`, `H2_Server_Config.buffers`.
+- **Hosts check:** Saba and surf: nothing to change. A server with HTTP/2 plans 3% of the rest for `h2.buffer`; the other shares are unchanged.
+
 ### A TLS connection's state lives in its connection slot, and the plan carves it per connection
 
 Each HTTP/1.1 or HTTP/2 connection over TLS allocated its `Stream_TLS` (480 B), `Stream_Bridge` (1,112 B), engine (`TLS_Server_Async_Conn`, 3,496 B) and, at its first traffic secret, its keys (`TLS_Server_Async_Keys`, 5,488 B) from the heap: 10,576 B the memory plan did not hold. The gauge counts the prefaulted pools plus that heap, so the connection count the plan derived could not be reached: at `memory_limit` = `server_memory_required` for 100,000 connections a server held about 68,000 HTTP/1.1 connections and shed the rest at 95%. Measured idle: a 6,272 B slot plus 10,560 B of heap.

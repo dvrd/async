@@ -71,6 +71,7 @@ H2_Server_Config :: struct {
 	request_bytes:           int,
 	blocks:                  ^budget.Block_Pool,
 	lifetime_pairs:          ^budget.Block_Pool,
+	buffers:                 ^budget.Block_Pool,
 	allocator:               mem.Allocator,
 }
 
@@ -202,6 +203,8 @@ h2_server_begin :: proc(
 		return General_Error.Invalid_Config
 	}
 
+	assert(settings.buffers == nil || settings.buffers.block_bytes >= h2_buffer_bytes(limits))
+
 	s^ = {}
 	slots := max(2, 2 * limits.streams)
 	requests, allocation := make(
@@ -222,6 +225,8 @@ h2_server_begin :: proc(
 		promise_policy          = .Decline,
 		enable_connect_protocol = settings.enable_connect_protocol,
 		lifetime_pairs          = settings.lifetime_pairs,
+		scratch                 = h2_buffer_source(settings.buffers),
+		sections                = h2_buffer_source(settings.buffers),
 	}
 
 	driver := H2_Driver_Config {
@@ -1813,6 +1818,48 @@ h2_driver_ingress_take :: proc(d: ^H2_Driver) -> bool {
 
 	d.ingress, d.ingress_seen = buffer[:d.ingress_bytes], 0
 	return true
+}
+
+h2_buffer_take :: proc(user: rawptr) -> []u8 {
+	pool := cast(^budget.Block_Pool)user
+	buffer, error := budget.block_take(pool)
+
+	if error != nil {
+		return nil
+	}
+
+	return buffer[:pool.block_bytes]
+}
+
+h2_buffer_give :: proc(user: rawptr, buffer: []u8, written: int) {
+	pool := cast(^budget.Block_Pool)user
+	crypto.zero_explicit(raw_data(buffer), written)
+	budget.block_give(pool, raw_data(buffer))
+}
+
+h2_buffer_bytes :: proc(limits: H2_Limits) -> int {
+	section := hpack.Limits {
+		decoded_field_bytes = u32(limits.header_list_bytes),
+		fields              = u32(limits.header_fields),
+	}
+
+	bytes := max(limits.frame_payload_bytes, hpack.section_borrowed_bytes(section))
+
+	return (bytes + BUDGET_BLOCK_ALIGNMENT - 1) &~ (BUDGET_BLOCK_ALIGNMENT - 1)
+}
+
+h2_server_buffer_bytes :: proc(config: H2_Server_Config) -> int {
+	_, limits, _ := h2_server_config_resolve(config)
+
+	return h2_buffer_bytes(limits)
+}
+
+h2_buffer_source :: proc(pool: ^budget.Block_Pool) -> http2.Buffer_Source {
+	if pool == nil {
+		return {}
+	}
+
+	return { take = h2_buffer_take, give = h2_buffer_give, user = pool }
 }
 
 h2_driver_ingress_give :: proc(d: ^H2_Driver) {

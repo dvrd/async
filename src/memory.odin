@@ -43,6 +43,23 @@ SERVER_H3_CONNECTIONS_PER_PENDING :: 64
 
 SERVER_H2_PAIR_SHARE_PERCENT :: 2
 
+SERVER_H2_BUFFER_SHARE_PERCENT :: 3
+
+#assert(
+	SERVER_REQUEST_SHARE_PERCENT +
+		SERVER_H3_SHARE_PERCENT +
+		SERVER_TLS_SHARE_PERCENT +
+		SERVER_H1_BUFFER_SHARE_PERCENT +
+		SERVER_CONNECTION_SHARE_PERCENT +
+		SERVER_WS_SESSION_SHARE_PERCENT +
+		SERVER_QUIC_STREAM_SHARE_PERCENT +
+		SERVER_QUIC_RING_SHARE_PERCENT +
+		SERVER_QUIC_EXTENSION_SHARE_PERCENT +
+		SERVER_H2_PAIR_SHARE_PERCENT +
+		SERVER_H2_BUFFER_SHARE_PERCENT <=
+	100,
+)
+
 SERVER_TLS_CONNECTION_BATCHES :: 2
 SERVER_TLS_CONTROL_BYTES :: 64
 #assert(SERVER_TLS_CONTROL_BYTES >= tls_api.SERVER_ASYNC_CONTROL_BYTES)
@@ -65,7 +82,8 @@ SERVER_POOL_QUIC_POST_HANDSHAKE :: 14
 SERVER_POOL_QUIC_FLIGHT :: 15
 SERVER_POOL_QUIC_EARLY_CONTROL :: 16
 SERVER_POOL_H3_PENDING :: 17
-SERVER_POOLS :: 18
+SERVER_POOL_H2_BUFFER :: 18
+SERVER_POOLS :: 19
 
 SERVER_MIN_BLOCKS_PER_SHARE :: 2
 SERVER_MIN_LARGE_PER_SHARE :: 1
@@ -81,6 +99,7 @@ SERVER_MIN_QUIC_FLIGHTS_PER_SHARE :: 4
 SERVER_MIN_QUIC_EARLY_CONTROLS_PER_SHARE :: 1
 SERVER_MIN_H3_PENDINGS_PER_SHARE :: 4
 SERVER_MIN_H2_PAIRS_PER_SHARE :: 1
+SERVER_MIN_H2_BUFFERS_PER_SHARE :: 2
 
 SERVER_MEMORY_SEARCH_MAX :: i64(1) << 62
 
@@ -88,6 +107,7 @@ Server_Memory_Shape :: struct {
 	workers:        int,
 	request_bytes:  int,
 	h3_block_bytes: int,
+	h2_buffer_bytes: int,
 	protocols:      bit_set[Protocol],
 	tls:           bool,
 	head_bytes:    int,
@@ -122,6 +142,7 @@ server_memory_shape :: proc(settings: Server_Config, workers: int) -> Server_Mem
 		workers = workers,
 		request_bytes = settings.request_bytes,
 		h3_block_bytes = h3_request_block_bytes(settings.http3),
+		h2_buffer_bytes = h2_server_buffer_bytes(settings.http2),
 		protocols = settings.protocols,
 		tls = secure,
 		head_bytes = settings.http1.max_head_bytes,
@@ -433,6 +454,21 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 		sharded = true,
 	}
 
+	h2_buffers := 0
+	buffer_bytes := server_h2_buffer_bytes(needs)
+
+	if .HTTP2 in needs.protocols {
+		h2_buffers = int(rest / 100 * SERVER_H2_BUFFER_SHARE_PERCENT / i64(buffer_bytes))
+	}
+
+	plan.specs[SERVER_POOL_H2_BUFFER] = {
+		name    = "h2.buffer",
+		stride  = buffer_bytes,
+		count   = h2_buffers,
+		align   = budget.BLOCK_ALIGNMENT,
+		sharded = true,
+	}
+
 	connections := 0
 	records := TLS_UNIT_RECORDS
 
@@ -553,6 +589,14 @@ server_connection_stream_slot :: proc(conn: ^Server_Connection) -> ^Stream_Slot 
 	return cast(^Stream_Slot)(uintptr(conn) + uintptr(at))
 }
 
+server_h2_buffer_bytes :: proc(needs: Server_Memory_Shape) -> int {
+	if needs.h2_buffer_bytes > 0 {
+		return needs.h2_buffer_bytes
+	}
+
+	return h2_server_buffer_bytes({})
+}
+
 server_h1_buffer_bytes :: proc(needs: Server_Memory_Shape) -> int {
 	head := needs.head_bytes if needs.head_bytes > 0 else H1_DEFAULT_HEAD_BYTES
 
@@ -624,8 +668,10 @@ server_memory_plan_enough :: proc(plan: Server_Memory_Plan, needs: Server_Memory
 
 	if .HTTP2 in needs.protocols {
 		pairs := plan.specs[SERVER_POOL_H2_PAIR].count
+		buffers := plan.specs[SERVER_POOL_H2_BUFFER].count
 
 		if pairs / shares < SERVER_MIN_H2_PAIRS_PER_SHARE do return false
+		if buffers / shares < SERVER_MIN_H2_BUFFERS_PER_SHARE do return false
 	}
 
 	if .HTTP1 in needs.protocols {
@@ -740,6 +786,7 @@ server_memory :: proc(s: ^Server) -> Server_Memory {
 		SERVER_POOL_QUIC_FLIGHT = &s._h3_requests.flights,
 		SERVER_POOL_QUIC_EARLY_CONTROL = &s._h3_requests.early_controls,
 		SERVER_POOL_H3_PENDING = &s._h3_requests.pendings,
+		SERVER_POOL_H2_BUFFER     = &s._blocks.h2_buffers,
 	}
 
 	for pool, index in sharded {
@@ -790,6 +837,8 @@ server_memory_begin :: proc(s: ^Server, workers: int) -> Error {
 				large = budget.region_slice(&s._region, plan, SERVER_POOL_REQUEST_LARGE),
 				buffers = budget.region_slice(&s._region, plan, SERVER_POOL_H1_BUFFER),
 				pairs = budget.region_slice(&s._region, plan, SERVER_POOL_H2_PAIR),
+				h2_buffers = budget.region_slice(&s._region, plan, SERVER_POOL_H2_BUFFER),
+				h2_buffer_bytes = plan.specs[SERVER_POOL_H2_BUFFER].stride,
 				request_bytes = s._config.request_bytes,
 				buffer_bytes = plan.specs[SERVER_POOL_H1_BUFFER].stride,
 			},

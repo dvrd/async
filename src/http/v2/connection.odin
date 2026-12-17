@@ -15,6 +15,14 @@ Engine_Options :: struct {
 	promise_policy:          Maybe(Promise_Policy),
 	enable_connect_protocol: bool,
 	lifetime_pairs:          ^budget.Block_Pool,
+	scratch:                 Buffer_Source,
+	sections:                Buffer_Source,
+}
+
+Buffer_Source :: struct {
+	take: proc(user: rawptr) -> []u8,
+	give: proc(user: rawptr, scratch: []u8, written: int),
+	user: rawptr,
 }
 
 Resolved_Engine_Options :: struct {
@@ -24,6 +32,8 @@ Resolved_Engine_Options :: struct {
 	promise_policy:                                            Promise_Policy,
 	enable_connect_protocol:                                   bool,
 	lifetime_pairs:                                            ^budget.Block_Pool,
+	scratch:                                                   Buffer_Source,
+	sections:                                                  Buffer_Source,
 }
 
 Connection :: struct {
@@ -151,6 +161,14 @@ connection_options_resolve :: proc(
 		return {}, HTTP2_Error.Invalid_Config
 	}
 
+	if (options.scratch.take == nil) != (options.scratch.give == nil) {
+		return {}, HTTP2_Error.Invalid_Config
+	}
+
+	if (options.sections.take == nil) != (options.sections.give == nil) {
+		return {}, HTTP2_Error.Invalid_Config
+	}
+
 	if sections < 1 { return {}, HTTP2_Error.Invalid_Config }
 	if sections > MAX_LOCAL_ITEMS { return {}, HTTP2_Error.Invalid_Config }
 	if config.role == .Server && push { return {}, HTTP2_Error.Invalid_Config }
@@ -165,6 +183,8 @@ connection_options_resolve :: proc(
 		policy,
 		options.enable_connect_protocol,
 		options.lifetime_pairs,
+		options.scratch,
+		options.sections,
 	}, {}
 }
 
@@ -301,6 +321,7 @@ connection_state_init :: proc(s: ^Connection_State) -> Error {
 	}
 
 	s._pool = pool
+	pool._sections = options.sections
 	s._pairs = options.lifetime_pairs
 
 	if s._pairs == nil {

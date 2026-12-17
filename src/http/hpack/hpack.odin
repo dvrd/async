@@ -514,6 +514,54 @@ section_metadata_bytes :: proc(count: int) -> int {
 	return count * (size_of(Field) + 1)
 }
 
+section_release :: proc(s: ^Field_Section) -> Error {
+	if !section_owns(s) || s._busy {
+		return .Invalid_Input
+	}
+
+	mem.zero_explicit(raw_data(s._storage), s._used)
+	section_destroy(s)
+	return {}
+}
+
+section_bytes_used :: proc(s: ^Field_Section) -> int {
+	return s._used if section_owns(s) else 0
+}
+
+section_borrowed_bytes :: proc(limits: Limits) -> int {
+	storage := (int(limits.decoded_field_bytes) + 15) &~ 15
+
+	return storage + section_metadata_bytes(int(limits.fields))
+}
+
+section_init_borrowed :: proc(s: ^Field_Section, limits: Limits, buffer: []u8) -> Error {
+	if s == nil || s._self != nil || s._storage != nil || s._fields != nil {
+		return .Invalid_Input
+	}
+
+	if error := limits_validate(limits); error != nil {
+		return error
+	}
+
+	if len(buffer) < section_borrowed_bytes(limits) {
+		return .Invalid_Config
+	}
+
+	at := (int(limits.decoded_field_bytes) + 15) &~ 15
+	count := int(limits.fields)
+	metadata := buffer[at:][:section_metadata_bytes(count)]
+	mem.zero_slice(metadata)
+	s^ = {
+		_self    = s,
+		_storage = buffer[:limits.decoded_field_bytes],
+		_fields  = (cast([^]Field)raw_data(metadata))[:count],
+		_tokens  = metadata[count * size_of(Field):][:count],
+		_limits  = limits,
+	}
+
+	return {}
+}
+
 section_destroy :: proc(s: ^Field_Section) {
 	if !section_owns(s) || s._busy {
 		return
@@ -525,6 +573,7 @@ section_destroy :: proc(s: ^Field_Section) {
 			section_metadata_bytes(len(s._fields)),
 		), s._allocator
 	s^ = {}
+	if allocator.procedure == nil do return
 	block_free(allocator, metadata)
 	block_free(allocator, storage)
 }

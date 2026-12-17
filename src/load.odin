@@ -271,6 +271,7 @@ Block_Pools :: struct {
 	large:     budget.Sharded_Pool,
 	buffers:   budget.Sharded_Pool,
 	pairs:     budget.Sharded_Pool,
+	h2_buffers: budget.Sharded_Pool,
 	storage:   []budget.Block_Pool,
 	allocator: mem.Allocator,
 	gauge:     ^Load_Gauge,
@@ -279,7 +280,9 @@ Block_Pools :: struct {
 
 Block_Pools_Regions :: struct {
 	blocks, large, buffers, pairs: []u8,
+	h2_buffers:                    []u8,
 	request_bytes, buffer_bytes:   int,
+	h2_buffer_bytes:               int,
 }
 
 block_pools_init :: proc(
@@ -292,7 +295,7 @@ block_pools_init :: proc(
 	assert(workers > 0)
 	assert(regions.request_bytes >= REQUEST_BLOCK_BYTES)
 	assert(regions.buffer_bytes >= H1_OUT_BYTES)
-	storage := make([]budget.Block_Pool, 4 * workers, allocator) or_return
+	storage := make([]budget.Block_Pool, 5 * workers, allocator) or_return
 	p^ = { storage = storage, allocator = allocator, gauge = gauge }
 	initialized := budget.sharded_pool_init(
 		&p.blocks,
@@ -325,8 +328,18 @@ block_pools_init :: proc(
 			&p.pairs,
 			regions.pairs,
 			http2.LIFETIME_PAIR_BYTES,
-			storage[3 * workers:],
+			storage[3 * workers:][:workers],
 			len(regions.pairs) / http2.LIFETIME_PAIR_BYTES,
+		)
+	}
+
+	if initialized == .None && len(regions.h2_buffers) > 0 {
+		initialized = budget.sharded_pool_init(
+			&p.h2_buffers,
+			regions.h2_buffers,
+			regions.h2_buffer_bytes,
+			storage[4 * workers:],
+			len(regions.h2_buffers) / regions.h2_buffer_bytes,
 		)
 	}
 
@@ -343,10 +356,11 @@ block_pools_init :: proc(
 		p.large.pools[index].gauge = shard
 		p.buffers.pools[index].gauge = shard
 		p.pairs.pools[index].gauge = shard
+		if p.h2_buffers.pools != nil do p.h2_buffers.pools[index].gauge = shard
 	}
 
 	p.counted = i64(len(regions.blocks) + len(regions.large) + len(regions.buffers))
-	p.counted += i64(len(regions.pairs))
+	p.counted += i64(len(regions.pairs) + len(regions.h2_buffers))
 	sync.atomic_add(&gauge.shards[0].bytes, p.counted)
 	return nil
 }
@@ -360,6 +374,7 @@ block_pools_destroy :: proc(p: ^Block_Pools) {
 	budget.sharded_pool_destroy(&p.large)
 	budget.sharded_pool_destroy(&p.buffers)
 	budget.sharded_pool_destroy(&p.pairs)
+	if p.h2_buffers.pools != nil do budget.sharded_pool_destroy(&p.h2_buffers)
 	sync.atomic_sub(&p.gauge.shards[0].bytes, p.counted)
 	delete(p.storage, p.allocator)
 	p^ = {}
@@ -383,6 +398,16 @@ block_pools_pairs :: proc(p: ^Block_Pools) -> ^budget.Block_Pool {
 	}
 
 	return &p.pairs.pools[worker - 1]
+}
+
+block_pools_h2_buffers :: proc(p: ^Block_Pools) -> ^budget.Block_Pool {
+	worker := int(rt.current_worker())
+
+	if worker < 1 || worker > len(p.h2_buffers.pools) {
+		return nil
+	}
+
+	return &p.h2_buffers.pools[worker - 1]
 }
 
 block_pools_buffers :: proc(p: ^Block_Pools) -> ^budget.Block_Pool {

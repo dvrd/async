@@ -1131,6 +1131,7 @@ internal	Block_Pools.blocks	field	budget.Sharded_Pool
 internal	Block_Pools.large	field	budget.Sharded_Pool
 internal	Block_Pools.buffers	field	budget.Sharded_Pool
 internal	Block_Pools.pairs	field	budget.Sharded_Pool
+internal	Block_Pools.h2_buffers	field	budget.Sharded_Pool
 internal	Block_Pools.storage	field	[]budget.Block_Pool
 internal	Block_Pools.allocator	field	mem.Allocator
 internal	Block_Pools.gauge	field	^Load_Gauge
@@ -1140,8 +1141,10 @@ internal	Block_Pools_Regions.blocks	field	[]u8
 internal	Block_Pools_Regions.large	field	[]u8
 internal	Block_Pools_Regions.buffers	field	[]u8
 internal	Block_Pools_Regions.pairs	field	[]u8
+internal	Block_Pools_Regions.h2_buffers	field	[]u8
 internal	Block_Pools_Regions.request_bytes	field	int
 internal	Block_Pools_Regions.buffer_bytes	field	int
+internal	Block_Pools_Regions.h2_buffer_bytes	field	int
 internal	Body_Decoder	struct	struct
 internal	Body_Decoder_Config	struct	struct
 internal	Body_Decoder_Config.coding	field	Coding
@@ -1635,6 +1638,11 @@ internal	H1_Transfer.deadline	field	Deadline
 internal	H1_Upgrade	struct	struct
 internal	H1_Upgrade.stream	field	^Stream
 internal	H1_Upgrade.prefetched	field	[]u8
+internal	H2_Buffer_Source	alias	http2_api.Buffer_Source
+internal	H2_Buffer_Source	target	struct
+internal	H2_Buffer_Source.take	field	proc(user: rawptr) -> []u8
+internal	H2_Buffer_Source.give	field	proc(user: rawptr, scratch: []u8, written: int)
+internal	H2_Buffer_Source.user	field	rawptr
 internal	H2_CLIENT_CLOSE_TIMEOUT	const	type_of(time.Second)
 internal	H2_CLIENT_DEFAULT_LIMITS	const	H2_Limits
 internal	H2_CLIENT_URL_BYTES	const	untyped integer
@@ -1778,6 +1786,8 @@ internal	H2_Engine_Options.enable_push	field	Maybe(bool)
 internal	H2_Engine_Options.promise_policy	field	Maybe(Promise_Policy)
 internal	H2_Engine_Options.enable_connect_protocol	field	bool
 internal	H2_Engine_Options.lifetime_pairs	field	^budget.Block_Pool
+internal	H2_Engine_Options.scratch	field	Buffer_Source
+internal	H2_Engine_Options.sections	field	Buffer_Source
 internal	H2_Error	alias	http2_api.Error
 internal	H2_Error	target	union #shared_nil
 internal	H2_Error	variant	HTTP2_Error
@@ -1966,6 +1976,7 @@ internal	H2_Server_Config.max_connection_duration	field	time.Duration
 internal	H2_Server_Config.request_bytes	field	int
 internal	H2_Server_Config.blocks	field	^budget.Block_Pool
 internal	H2_Server_Config.lifetime_pairs	field	^budget.Block_Pool
+internal	H2_Server_Config.buffers	field	^budget.Block_Pool
 internal	H2_Server_Config.allocator	field	mem.Allocator
 internal	H2_Server_Credit	enum	enum u8
 internal	H2_Server_Credit.None	member	-
@@ -2914,6 +2925,7 @@ internal	SERVER_DEFAULT_RECORD_MIN_RATE	const	untyped integer
 internal	SERVER_DEFAULT_RECORD_WAIT_TIMEOUT	const	type_of(time.Second)
 internal	SERVER_DEFAULT_REQUEST_BYTES	alias	H1_DEFAULT_REQUEST_BYTES
 internal	SERVER_H1_BUFFER_SHARE_PERCENT	const	untyped integer
+internal	SERVER_H2_BUFFER_SHARE_PERCENT	const	untyped integer
 internal	SERVER_H2_PAIR_SHARE_PERCENT	const	untyped integer
 internal	SERVER_H3_CONNECTIONS_PER_EARLY_CONTROL	const	untyped integer
 internal	SERVER_H3_CONNECTIONS_PER_FLIGHT	const	untyped integer
@@ -2928,6 +2940,7 @@ internal	SERVER_LOAD_STOP	const	untyped integer
 internal	SERVER_MEMORY_SEARCH_MAX	const	type_of(i64)
 internal	SERVER_MIN_BLOCKS_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_H1_BUFFERS_PER_SHARE	const	untyped integer
+internal	SERVER_MIN_H2_BUFFERS_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_H2_PAIRS_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_H3_PENDINGS_PER_SHARE	const	untyped integer
 internal	SERVER_MIN_H3_PER_SHARE	const	untyped integer
@@ -2943,6 +2956,7 @@ internal	SERVER_MIN_WS_SESSIONS	const	untyped integer
 internal	SERVER_POOLS	const	untyped integer
 internal	SERVER_POOL_CONNECTION	const	untyped integer
 internal	SERVER_POOL_H1_BUFFER	const	untyped integer
+internal	SERVER_POOL_H2_BUFFER	const	untyped integer
 internal	SERVER_POOL_H2_PAIR	const	untyped integer
 internal	SERVER_POOL_H3_CONNECTION	const	untyped integer
 internal	SERVER_POOL_H3_PAGE	const	untyped integer
@@ -3055,6 +3069,7 @@ internal	Server_Memory_Shape	struct	struct
 internal	Server_Memory_Shape.workers	field	int
 internal	Server_Memory_Shape.request_bytes	field	int
 internal	Server_Memory_Shape.h3_block_bytes	field	int
+internal	Server_Memory_Shape.h2_buffer_bytes	field	int
 internal	Server_Memory_Shape.protocols	field	bit_set[Protocol]
 internal	Server_Memory_Shape.tls	field	bool
 internal	Server_Memory_Shape.head_bytes	field	int
@@ -3509,6 +3524,7 @@ internal	begin_dns_connect	target	proc(d: ^DNS_Connect, q: ^DNS_Query, attempt_d
 internal	block_pools_buffers	proc	proc(p: ^Block_Pools) -> ^budget.Block_Pool
 internal	block_pools_current	proc	proc(p: ^Block_Pools) -> ^budget.Block_Pool
 internal	block_pools_destroy	proc	proc(p: ^Block_Pools)
+internal	block_pools_h2_buffers	proc	proc(p: ^Block_Pools) -> ^budget.Block_Pool
 internal	block_pools_init	proc	proc(p: ^Block_Pools, gauge: ^Load_Gauge, workers: int, regions: Block_Pools_Regions, allocator: mem.Allocator) -> budget.Error
 internal	block_pools_pairs	proc	proc(p: ^Block_Pools) -> ^budget.Block_Pool
 internal	body_decoder_brotli_begin	proc	proc(d: ^Body_Decoder, input: []u8) -> Coding_Decode_Error
@@ -3899,6 +3915,10 @@ internal	h1_transfer_wait	proc	proc(c: ^H1_Server, t: ^H1_Transfer, rate: i64) -
 internal	h1_write_refused	proc	proc(c: ^H1_Server, error: Error) -> Error
 internal	h1_written	proc	proc(c: ^H1_Server, n: int)
 internal	h2_accept_encoding	proc	proc(decode: bit_set[Coding]) -> string
+internal	h2_buffer_bytes	proc	proc(limits: H2_Limits) -> int
+internal	h2_buffer_give	proc	proc(user: rawptr, buffer: []u8, written: int)
+internal	h2_buffer_source	proc	proc(pool: ^budget.Block_Pool) -> http2.Buffer_Source
+internal	h2_buffer_take	proc	proc(user: rawptr) -> []u8
 internal	h2_client_begin	proc	proc(c: ^H2_Client, task: ^Task, stream: ^Stream, config: H2_Client_Config) -> Error
 internal	h2_client_can_open	proc	proc(c: ^H2_Client) -> bool
 internal	h2_client_can_open_now	proc	proc(c: ^H2_Client) -> bool
@@ -4041,6 +4061,7 @@ internal	h2_server_blocks_destroy	proc	proc(s: ^H2_Server)
 internal	h2_server_body_movable	proc	proc(s: ^H2_Server, chunk: ^owned.Chunk) -> bool
 internal	h2_server_body_rate	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool
 internal	h2_server_body_rated	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool
+internal	h2_server_buffer_bytes	proc	proc(config: H2_Server_Config) -> int
 internal	h2_server_busy	proc	proc(owner: rawptr) -> bool
 internal	h2_server_cancel	proc	proc(s: ^H2_Server) -> Resume_Result
 internal	h2_server_check_shutdown	proc	proc(s: ^H2_Server) -> bool
@@ -4534,6 +4555,7 @@ internal	server_h1_buffer_bytes	proc	proc(needs: Server_Memory_Shape) -> int
 internal	server_h1_closed	proc	proc(r: ^Server_Request) -> Error
 internal	server_h1_end	proc	proc(conn: ^Server_Connection)
 internal	server_h1_handler	proc	proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Resume_Result
+internal	server_h2_buffer_bytes	proc	proc(needs: Server_Memory_Shape) -> int
 internal	server_h2_handler	proc	proc(h2: ^H2_Server, request: ^H2_Request, user: rawptr) -> Resume_Result
 internal	server_h2_release_records	proc	proc(conn: ^Server_Connection)
 internal	server_h3_connection_bytes	proc	proc() -> int

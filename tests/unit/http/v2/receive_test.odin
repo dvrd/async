@@ -5624,3 +5624,66 @@ h2_output_status_counts_control_frames :: proc(t: ^testing.T) {
 		assert(connection_destroy(&connection) == nil)
 	}
 }
+
+Test_Buffer_Source :: struct {
+	buffer:              [16384]u8,
+	out:                 bool,
+	taken, given, peak:  int,
+	written:             int,
+}
+
+test_buffer_take :: proc(user: rawptr) -> []u8 {
+	source := cast(^Test_Buffer_Source)user
+	assert(!source.out)
+	source.out = true
+	source.taken += 1
+	return source.buffer[:]
+}
+
+test_buffer_give :: proc(user: rawptr, buffer: []u8, written: int) {
+	source := cast(^Test_Buffer_Source)user
+	assert(source.out && raw_data(buffer) == raw_data(source.buffer[:]))
+	source.out = false
+	source.given += 1
+	source.written = max(source.written, written)
+}
+
+@(test)
+h2_frame_scratch_and_header_sections_are_borrowed_and_given_back :: proc(t: ^testing.T) {
+	scratch, sections := new(Test_Buffer_Source), new(Test_Buffer_Source)
+	defer free(scratch)
+	defer free(sections)
+	options := Engine_Options {
+		scratch  = { take = test_buffer_take, give = test_buffer_give, user = scratch },
+		sections = { take = test_buffer_take, give = test_buffer_give, user = sections },
+	}
+	c: Connection
+	assert(connection_init(&c, test_receive_config(.Server), options, rt.heap_allocator()) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
+	capture: Test_Receive_Capture
+	preface: Test_Receive_Wire
+	test_receive_preface(&preface, .Server)
+	testing.expect_value(t, test_receive_drive(t, &c, &capture, preface.bytes[:preface.n]).error, nil)
+	testing.expect_value(t, scratch.taken, 0)
+	testing.expect(t, c._state._inbound._scratch == nil, "an idle connection holds no scratch")
+
+	block: [256]u8
+	n := test_receive_request(block[:])
+	wire: Test_Receive_Wire
+	test_receive_frame(&wire, 1, 4, 1, block[:n])
+	half := 9 + n / 2
+	testing.expect_value(t, test_receive_drive(t, &c, &capture, wire.bytes[:half]).error, nil)
+	testing.expect(t, scratch.out, "a frame read in part holds its scratch")
+	testing.expect_value(t, sections.taken, 0)
+	testing.expect_value(t, test_receive_drive(t, &c, &capture, wire.bytes[half:wire.n]).error, nil)
+	testing.expect_value(t, capture.headers, 1)
+	testing.expect(t, !scratch.out, "the scratch went back with its frame")
+	testing.expect_value(t, scratch.written, n)
+	testing.expect_value(t, sections.taken, 1)
+	testing.expect_value(t, sections.given, 1)
+	testing.expect(t, sections.written > 0, "the decoded octets are counted for their wipe")
+	testing.expect_value(t, connection_destroy(&c), nil)
+	testing.expect_value(t, scratch.taken, scratch.given)
+}

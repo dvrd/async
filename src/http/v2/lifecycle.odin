@@ -2413,6 +2413,7 @@ Pool_Slot_State :: enum {
 
 Header_Pool_Slot :: struct {
 	section:    hpack.Field_Section,
+	borrowed:   []u8,
 	lifetime:   ^Stream_Lifetime,
 	generation: u64,
 	next:       int,
@@ -2437,6 +2438,7 @@ Detached_Pool :: struct {
 	_header_free, _data_free:                                 int,
 	_headers_used, _data_used, _data_bytes, _data_byte_limit: int,
 	_header_limits:                                           hpack.Limits,
+	_sections:                                                Buffer_Source,
 }
 
 Detached_Pool_Stats :: struct {
@@ -2591,6 +2593,7 @@ detached_pool_destroy_final :: proc(pool: ^Detached_Pool) {
 	pool^ = {}
 
 	for &slot in headers {
+		assert(slot.borrowed == nil)
 		hpack.section_destroy(&slot.section)
 	}
 
@@ -2650,12 +2653,7 @@ detached_pool_headers_acquire :: proc(
 		section := &slot.section
 		sync.mutex_unlock(&pool._mu)
 		if !hpack.section_owns(section) {
-			if failure := hpack.section_init(
-				section,
-				pool._header_limits,
-				pool._resources._allocator,
-			);
-			   failure != nil {
+			if failure := detached_section_init(pool, slot); failure != nil {
 				sync.mutex_lock(&pool._mu)
 				slot.lifetime = nil
 				slot.state = .Free
@@ -2735,10 +2733,10 @@ headers_owner_destroy :: proc(owner: ^Headers_Owner) -> Error {
 	}
 
 	slot.state = .Returning
-	section, lifetime := &slot.section, slot.lifetime
+	lifetime := slot.lifetime
 	sync.mutex_unlock(&pool._mu)
 
-	if error := hpack.section_reset(section); error != nil {
+	if error := detached_section_end(pool, slot); error != nil {
 		sync.mutex_lock(&pool._mu)
 		slot.state = .Owned
 		sync.mutex_unlock(&pool._mu)
@@ -2757,6 +2755,49 @@ headers_owner_destroy :: proc(owner: ^Headers_Owner) -> Error {
 	detached_pool_release(&pool)
 
 	return {}
+}
+
+detached_section_init :: proc(pool: ^Detached_Pool, slot: ^Header_Pool_Slot) -> hpack.Error {
+	source := pool._sections
+	limits := pool._header_limits
+
+	if source.take != nil {
+		buffer := source.take(source.user)
+
+		if buffer != nil {
+			if hpack.section_init_borrowed(&slot.section, limits, buffer) == nil {
+				slot.borrowed = buffer
+				return nil
+			}
+
+			source.give(source.user, buffer, 0)
+		}
+	}
+
+	return hpack.section_init(&slot.section, limits, pool._resources._allocator)
+}
+
+detached_section_end :: proc(pool: ^Detached_Pool, slot: ^Header_Pool_Slot) -> hpack.Error {
+	section := &slot.section
+	source := pool._sections
+
+	if source.take == nil {
+		return hpack.section_reset(section)
+	}
+
+	used := hpack.section_bytes_used(section)
+
+	if error := hpack.section_release(section); error != nil {
+		return error
+	}
+
+	if slot.borrowed != nil {
+		buffer := slot.borrowed
+		slot.borrowed = nil
+		source.give(source.user, buffer, used)
+	}
+
+	return nil
 }
 
 pool_header_slot :: proc(pool: ^Detached_Pool, owner: Headers_Owner) -> ^Header_Pool_Slot {

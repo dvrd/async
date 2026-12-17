@@ -273,6 +273,7 @@ H2_Error_Code :: http2_api.Error_Code
 H2_Connection :: http2_api.Connection
 H2_Data_Event :: http2_api.Data_Event
 H2_Engine_Options :: http2_api.Engine_Options
+H2_Buffer_Source :: http2_api.Buffer_Source
 H2_Error :: http2_api.Error
 H2_Event_Payload :: http2_api.Event_Payload
 H2_Ready_Event :: http2_api.Ready_Event

@@ -7,6 +7,7 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import "budget"
+import "http/hpack"
 import http2 "http/v2"
 import http3 "http/v3"
 import "quic"
@@ -436,3 +437,22 @@ SMK_Race :: struct {
 }
 
 smk_race: SMK_Race
+
+@(test)
+server_memory_plan_shares_h2_buffers :: proc(t: ^testing.T) {
+	limit := i64(1 << 30)
+	needs := memory_shape(4, {.HTTP1, .HTTP2})
+	plan := server_memory_plan(limit, needs)
+	buffers := plan.specs[SERVER_POOL_H2_BUFFER]
+	stride := h2_server_buffer_bytes({})
+	testing.expect_value(t, buffers.name, "h2.buffer")
+	testing.expect_value(t, buffers.stride, stride)
+	testing.expect(t, stride >= 16_384 + 128 * (size_of(hpack.Field) + 1), "a frame payload or a header section")
+	rest := server_memory_rest(limit, needs)
+	testing.expect_value(t, buffers.count, int(rest / 100 * SERVER_H2_BUFFER_SHARE_PERCENT / i64(stride)))
+	testing.expect(t, buffers.sharded, "sharded")
+	h1 := server_memory_plan(limit, memory_shape(4, H1_ONLY))
+	testing.expect_value(t, h1.specs[SERVER_POOL_H2_BUFFER].count, 0)
+	least := server_memory_plan(server_memory_required(needs), needs)
+	testing.expect(t, least.specs[SERVER_POOL_H2_BUFFER].count >= 2 * 5, "two a share")
+}
