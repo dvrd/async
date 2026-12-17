@@ -32,7 +32,9 @@ adopt_established :: proc(
 	c: ^Connection,
 	owner: ^Handshake,
 	cfg: Adopt_Config,
-) -> Connection_Error {
+) -> (
+	result: Connection_Error,
+) {
 	if c == nil { return .Invalid }
 	if owner == nil { return .Invalid }
 	if c.initialized { return .Invalid }
@@ -71,13 +73,29 @@ adopt_established :: proc(
 		role = .Server
 	}
 
+	defer if result != .None {
+		spaces_release(c)
+	}
+
+	initial_pkts := c.discarded_spaces[0][:]
+	handshake_pkts := c.discarded_spaces[1][:]
+
+	if cfg.role == .Client && !owner.handshake_discarded {
+		if !spaces_take(c, context.allocator) {
+			return .Allocation
+		}
+
+		initial_pkts = c.spaces.initial_pkts[:]
+		handshake_pkts = c.spaces.handshake_pkts[:]
+	}
+
 	if e := recovery_init(
 		&c.model,
 		role,
 		cfg.local_cid,
 		cfg.peer_cid,
-		c.initial_pkts[:],
-		c.handshake_pkts[:],
+		initial_pkts,
+		handshake_pkts,
 		c.app_pkts[:],
 		c.model_streams[:],
 		size,

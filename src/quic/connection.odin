@@ -209,11 +209,11 @@ Connection :: struct {
 	hs:                                          Handshake,
 	ciphers:                                     One_RTT_Ciphers,
 	model:                                       Recovery,
-	initial_pkts:                                [CONNECTION_PACKETS]Recovery_Packet,
-	handshake_pkts:                              [CONNECTION_PACKETS]Recovery_Packet,
+	spaces:                                      ^Handshake_Spaces,
+	spaces_allocator:                            mem.Allocator,
+	discarded_spaces:                            [2][1]Recovery_Packet,
 	app_pkts:                                    [CONNECTION_PACKETS]Recovery_Packet,
 	model_streams:                               [CONNECTION_STREAMS]Recovery_Stream,
-	crypto_mem:                                  [3][CONNECTION_CRYPTO_BYTES]u8,
 	streams:                                     Stream_Pool,
 	bufs:                                        [CONNECTION_STREAMS]Buf,
 	buf_index:                                   Id_Index,
@@ -319,12 +319,46 @@ path_response_pop :: proc(queue: ^[PATH_RESPONSE_SLOTS][8]u8, n: ^int) -> (token
 	return token, true
 }
 
-connection_init :: proc(c: ^Connection, cfg: Connection_Config) -> Connection_Error {
+Handshake_Spaces :: struct {
+	initial_pkts:   [CONNECTION_PACKETS]Recovery_Packet,
+	handshake_pkts: [CONNECTION_PACKETS]Recovery_Packet,
+	crypto_mem:     [3][CONNECTION_CRYPTO_BYTES]u8,
+}
+
+spaces_take :: proc(c: ^Connection, allocator: mem.Allocator) -> bool {
+	assert(c.spaces == nil)
+	spaces, failed := new(Handshake_Spaces, allocator)
+
+	if failed != nil {
+		return false
+	}
+
+	c.spaces = spaces
+	c.spaces_allocator = allocator
+
+	return true
+}
+
+spaces_release :: proc(c: ^Connection) {
+	if c.spaces == nil {
+		return
+	}
+
+	crypto.zero_explicit(c.spaces, size_of(Handshake_Spaces))
+	free(c.spaces, c.spaces_allocator)
+	c.spaces = nil
+}
+
+connection_init :: proc(c: ^Connection, cfg: Connection_Config) -> (result: Connection_Error) {
 	if c == nil || c.initialized {
 		return .Invalid
 	}
 
 	c^ = {}
+	defer if result != .None {
+		spaces_release(c)
+	}
+
 	if cfg.role != .Client && cfg.role != .Server {
 		return .Invalid
 	}
@@ -360,13 +394,18 @@ connection_init :: proc(c: ^Connection, cfg: Connection_Config) -> Connection_Er
 	c.peer_cid_len = len(cfg.peer_cid)
 	copy(c.local_cid[:], cfg.local_cid)
 	copy(c.peer_cid[:], cfg.peer_cid)
+	if !spaces_take(c, context.allocator) {
+		c.reason = "handshake spaces"
+		return .Allocation
+	}
+
 	if handshake_init(
 		   &c.hs,
 		   cfg.role,
 		   []string{ "h3" },
-		   c.crypto_mem[0][:],
-		   c.crypto_mem[1][:],
-		   c.crypto_mem[2][:],
+		   c.spaces.crypto_mem[0][:],
+		   c.spaces.crypto_mem[1][:],
+		   c.spaces.crypto_mem[2][:],
 	   ) !=
 	   .None {
 		c.reason = "handshake init"
@@ -388,8 +427,8 @@ connection_init :: proc(c: ^Connection, cfg: Connection_Config) -> Connection_Er
 		hrole,
 		cfg.local_cid,
 		cfg.peer_cid,
-		c.initial_pkts[:],
-		c.handshake_pkts[:],
+		c.spaces.initial_pkts[:],
+		c.spaces.handshake_pkts[:],
 		c.app_pkts[:],
 		c.model_streams[:],
 		max_datagram,
@@ -436,6 +475,7 @@ connection_destroy :: proc(c: ^Connection) {
 	crypto.zero_explicit(&c.expected_finished, size_of(c.expected_finished))
 	crypto.zero_explicit(&c.material.shared, size_of(c.material.shared))
 	pool_release(c)
+	spaces_release(c)
 	c^ = {}
 }
 
@@ -3590,7 +3630,7 @@ reset_terminal :: proc(c: ^Connection) {
 	cancel(c)
 	recovery_destroy(&c.model)
 	crypto.zero_explicit(&c.migration, size_of(c.migration))
-	crypto.zero_explicit(&c.crypto_mem, size_of(c.crypto_mem))
+	spaces_release(c)
 	crypto.zero_explicit(&c.tx, size_of(c.tx))
 	c.tx_active = {}
 	c.tx_end = 0
