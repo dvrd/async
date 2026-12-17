@@ -1288,6 +1288,8 @@ listener_listen :: proc(s: ^Listener) -> (int, bool) {
 		_ = net.set_option(fd, .Receive_Buffer_Size, s.receive_wanted)
 	}
 
+	udp_ask_send_buffer(fd)
+
 	granted, read := socket_receive_buffer(fd)
 	assert(read, "getsockopt SO_RCVBUF on a UDP socket")
 	s.receive_granted = granted

@@ -1,4 +1,3 @@
-// Generates published certificate-admission fixtures with independent Go crypto.
 package main
 
 import (
@@ -75,8 +74,6 @@ func main() {
 	wrongIssuer, e := os.ReadFile(filepath.Join(dir, "p256-valid.pem"))
 	must(e)
 	must(os.WriteFile(filepath.Join(dir, "pss-wrong-issuer-chain.pem"), append(encode(normal), wrongIssuer...), 0600))
-	// Change both signature AlgorithmIdentifiers, and independently re-sign TBS
-	// for the valid but unsupported salt20 profile. No production crypto is copied.
 	type cert struct {
 		TBS       asn1.RawValue
 		Algorithm asn1.RawValue
@@ -103,8 +100,6 @@ func main() {
 	der, e := asn1.Marshal(salt)
 	must(e)
 	must(os.WriteFile(filepath.Join(dir, "pss-salt20-chain.pem"), append(encode(der), rootPEM...), 0600))
-	// Preserve the outer SHA256 but give MGF1 a different digest. This is a
-	// structurally valid negative profile, rejected before signature use.
 	changeMGF := func(data []byte) []byte {
 		oid := []byte{6, 9, 0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, 1}
 		at := bytes.Index(data, oid)
@@ -125,8 +120,6 @@ func main() {
 	der, e = asn1.Marshal(mgf)
 	must(e)
 	must(os.WriteFile(filepath.Join(dir, "pss-mgf384-chain.pem"), append(encode(der), rootPEM...), 0600))
-	// A hash AlgorithmIdentifier may have NULL or absent parameters, never
-	// an empty OCTET STRING. Change both copies without changing DER lengths.
 	changeHashParams := func(data []byte, which int) []byte {
 		marker := []byte{6, 9, 0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, 1, 5, 0}
 		at := 0

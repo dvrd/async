@@ -60,6 +60,7 @@ State :: struct {
 	started:                                                             time.Tick,
 	large:                                                               []u8,
 	held_release_ms:                                                     i64,
+	cheap_done,
 	cheap_done_in_hold:                                                  bool,
 	cheap_done_ms:                                                       i64,
 	diagnostic_ms:                                                       i64,
@@ -109,6 +110,7 @@ finish_record :: proc(s: ^State, r: ^Record) {
 	when ROLE == .Client {
 		if r.handle.stream_id == 3 {
 			s.cheap_done_ms = r.done_ms
+			s.cheap_done = true
 		}
 	}
 }
@@ -386,9 +388,9 @@ app_step :: proc(s: ^State) -> bool {
 				}; continue
 			}
 
-			if r.held && (s.cheap_done_ms > 0 || time.tick_since(r.hold_started) >= 30 * time.Second) {
+			if r.held && (s.cheap_done || time.tick_since(r.hold_started) >= 30 * time.Second) {
 				r.held = false
-				s.cheap_done_in_hold = s.cheap_done_ms > 0
+				s.cheap_done_in_hold = s.cheap_done
 				read_record(s, &r)
 				end_record(s, &r)
 				s.held_release_ms = elapsed(s)
@@ -737,7 +739,7 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 	when ROLE == .Client {
 		assert(s.records[3].large >= 50000)
 		assert(s.records[4].request_trailer)
-		assert(s.held_release_ms > 0 && s.cheap_done_ms > 0 && s.cheap_done_in_hold)
+		assert(s.cheap_done_in_hold)
 		assert(s.window_blocks > 0 && s.ping_acks > 0)
 	}
 

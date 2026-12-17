@@ -133,7 +133,6 @@ func invalidStreams() map[string][]byte {
 	return streams
 }
 
-// The historical zlib diagnostics and their order come from the original manifest.
 func adversarial(root string) {
 	streams := invalidStreams()
 	var files bytes.Buffer
@@ -187,7 +186,6 @@ func adversarial(root string) {
 	}{"Independent Python bitwriter; RFC1951 canonical fixed codes and explicit dynamic headers", "1.2.12", files.Bytes()})
 }
 
-// CPython seeds MT19937 with init_by_array, even for a one-word integer.
 type random struct {
 	mt    [624]uint32
 	index int
@@ -326,8 +324,6 @@ func brotli(root string) {
 				streams[filename] = stream{len(wire), len(plain), fmt.Sprintf("%x", sha256.Sum256(wire))}
 			}
 		}
-		// The largest window RFC 7932 defines (WBITS 24), at one quality:
-		// what a decoder with the default history must take.
 		cmd := exec.Command("brotli", "-c", "-q", "5", "--lgwin=24")
 		cmd.Stdin = bytes.NewReader(plain)
 		cmd.Stderr = os.Stderr

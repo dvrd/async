@@ -1,11 +1,3 @@
-// generate_p384_chain.go <directory> writes a chain shaped like Let's
-// Encrypt's ECDSA chains: a P-384 root signs a P-384 intermediate and the
-// intermediate signs the leaf, both with ecdsa-with-SHA384. The leaf's key is
-// the public P-256 scalar 1 of p256.pem. The root and intermediate keys are
-// fresh and discarded.
-//
-//	p384-chain.pem       leaf, intermediate
-//	p384-chain-root.pem  root
 package main
 
 import (

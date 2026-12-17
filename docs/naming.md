@@ -1,8 +1,5 @@
 # Facade naming
 
-> Approved in plan 035 (step 1 review), with the decisions recorded in
-> sections 2 and 3. Plan 035 applied it; docs/migration.md lists the renames.
-
 The root package (`shared:async`, `src/*.odin`) composes the capsules into
 facades: transport, HTTP/1.1, HTTP/2, HTTP/3, websocket, the unified server
 and client, coding and deferred work. This file fixes the verbs those facades
@@ -22,7 +19,7 @@ capsule's configuration names follow Go's `crypto/tls` (`next_protos`,
 this file's prefix rule for procedures (`certificate_*` takes `^Certificate`,
 `cert_pool_*` takes `^Cert_Pool`).
 
-## 1. Rules
+## Rules
 
 ### Prefix
 
@@ -142,7 +139,7 @@ A per-exchange deadline lives in the per-call config when the begin takes one
 comes right after the request in every exchange begin; it defaults to -1
 only where -1 (unknown length) is supported (HTTP/2, the unified client).
 
-Every signature already fitted these rules when plan 035 ran; it changed no
+Every signature already fitted these rules; they changed no
 order.
 
 ### Request struct fields
@@ -165,170 +162,3 @@ An enum that classifies one package's causes is named after the package, acronym
 ### `Protocol` and the per-protocol fields
 
 `Protocol` members repeat the field names of `Server_Config`: `.HTTP1`, `.HTTP2` and `.HTTP3` select `Server_Config.http1`, `http2` and `http3` (`H1_Server_Config`, `H2_Server_Config`, `H3_Server_Config`). Acronyms stay in capitals.
-
-## 2. Renames
-
-Every public root name the rules changed; none of the old names exists any
-more. "Uses" lists the files that named it before plan 035, the definition
-included; step 2 updated all of them in this repository. Rows marked
-*(later)* came after plan 035, when a sweep of the prefix rule found names
-it had left; their "Uses" are the files before that rename
-(docs/migration.md, "One prefix per handle"). Saba and surf are
-read only: their uses are listed for their owners. Saba uses none of these
-names (its `tls.server_ticket_keys_close` and `client.client_close` are a
-capsule's and its own upstream client's).
-
-Since v0.13.0 the HTTP/3 server's names in the tables below and in sections 3 and 4 (`H3_Listener`, `H3_Listener_Config`, `h3_listener_*`) are `H3_Server`, `H3_Server_Config` and `h3_server_*` (docs/migration.md, "The HTTP/3 server is `H3_Server`").
-
-### Transport
-
-| Old | New | Uses in async | Saba, surf |
-| --- | --- | --- | --- |
-| `resolve_end` | `resolve_destroy` | src/dial.odin, src/http3_client.odin, tests/unit/dial_test.odin, tests/e2e/async/dial_test.odin | — |
-
-### HTTP/1.1
-
-| Old | New | Uses in async | Saba, surf |
-| --- | --- | --- | --- |
-| `h1_request_write` | `h1_exchange_write` | src/http1_client.odin, src/client.odin, tests/unit/http1_client_test.odin, tests/e2e/async/http1_test.odin, docs/migration.md | — |
-| `h1_request_finish` | `h1_exchange_finish` | src/http1_client.odin, src/client.odin, tests/unit/http1_client_test.odin, tests/e2e/async/http1_test.odin, docs/migration.md | — |
-| `h1_response_head` | `h1_exchange_head` | src/http1_client.odin, src/client.odin, src/websocket.odin, tests/unit/http1_client_test.odin, tests/e2e/async/http1_test.odin, docs/migration.md | — |
-| `h1_response_read` | `h1_exchange_read` | src/http1_client.odin, src/client.odin, tests/unit/http1_client_test.odin, tests/e2e/async/http1_test.odin, docs/migration.md | — |
-| `h1_request_check` | `h1_exchange_check` | src/http1_client.odin, tests/unit/http1_client_test.odin, docs/migration.md | — |
-| `h1_server_take_upgrade` | `h1_server_detach` | src/http1_server.odin, src/server.odin, src/websocket.odin, tests/unit/http1_server_test.odin, tests/e2e/async/http1_test.odin, tests/e2e/async/websocket_test.odin, docs/migration.md | — |
-| `H1_Server_Connection` *(later)* | `H1_Server` (one connection, as `H2_Server`; `h1_server_*` names it, and `H1_Server_Config`, `H1_Server_Stats` already did) | src/http1_server.odin, src/server.odin, src/websocket.odin, tests/unit/http1_server_test.odin, tests/unit/server_test.odin, tests/e2e/async/http1_test.odin, tests/e2e/async/http1_rate_test.odin, tests/e2e/async/websocket_test.odin, docs/architecture.md, docs/errors.md | — |
-| `H1_Client_Config` *(later)* | `H1_Exchange_Config` (it configures one `H1_Exchange`; there is no `H1_Client`) | src/http1_client.odin, src/client.odin, src/websocket.odin, tests/unit/http1_client_test.odin, docs/configs.md | — |
-
-Plan 035 left `H1_Request.version` among the pseudo-header fields; a later
-change moved it after `content_length`, with the protocol's own fields. Every
-literal of `H1_Request` in this repository names its fields, so none changed.
-
-The private `h1_exchange_head` and `h1_exchange_read` in
-src/http1_client.odin take other names (`h1_exchange_decode_head`,
-`h1_exchange_read_input`).
-
-Shape changes under the same name (all three approved):
-
-| Name | Today | Proposed | Uses in async |
-| --- | --- | --- | --- |
-| `h1_exchange_sent` | `(request_bytes: u64, response_started: bool)` | `(on_wire: bool, response_started: bool)`, as H2, H3 and the client | src/http1_client.odin, src/client.odin, tests/unit/http1_client_test.odin, docs/migration.md |
-| `h1_exchange_failure` | `(http.Error, Coding_Decode_Error)` | `H1_Failure` (new struct: `http`, `decode`), as `H2_Failure`/`H3_Failure` | src/http1_client.odin, src/client.odin, src/websocket.odin, tests/unit/http1_client_test.odin, tests/e2e/async/http1_test.odin, docs/migration.md |
-| `h1_exchange_detach` | `-> H1_Upgrade` (zero before done) | `-> (H1_Upgrade, bool)`, as `h1_server_detach` | src/http1_client.odin, src/websocket.odin, tests/unit/http1_client_test.odin, tests/e2e/async/http1_test.odin |
-| `h1_server_take_upgrade` | `-> (H1_Upgrade, bool)` | renamed only (above) | |
-| `H1_Request` | `method, path, authority, scheme, version` first | field order of section 1 | src/http1_server.odin, src/server.odin, src/websocket.odin, tests/unit/server_test.odin, tests/unit/http1_server_test.odin, tests/e2e/async/http1_test.odin, tests/e2e/async/websocket_test.odin, docs/migration.md |
-
-### HTTP/2
-
-| Old | New | Uses in async | Saba, surf |
-| --- | --- | --- | --- |
-| `h2_request_begin` | `h2_exchange_begin` | src/http2_client.odin, src/client.odin, tests/unit/http2_client_test.odin, tests/e2e/async/http2_client_test.odin, docs/migration.md | — |
-| `h2_request_write` | `h2_exchange_write` | same files | — |
-| `h2_request_finish` | `h2_exchange_finish` | same files | — |
-| `h2_response_head` | `h2_exchange_head` | same files and src/websocket.odin | — |
-| `h2_response_read` | `h2_exchange_read` | same files | — |
-| `h2_response_trailers` | `h2_exchange_trailers` | same files | — |
-| `h2_client_close` | `h2_client_shutdown` | src/http2_client.odin, src/client.odin, tests/unit/http2_client_test.odin, tests/e2e/async/http2_client_test.odin, tests/e2e/async/server_test.odin, tests/e2e/async/websocket_test.odin, tests/e2e/consumer/consumer_test.odin, docs/migration.md | — |
-
-### HTTP/3
-
-| Old | New | Uses in async | Saba, surf |
-| --- | --- | --- | --- |
-| `h3_pool_close` | `h3_pool_destroy` | src/http3_client.odin, tests/unit/http3_client_test.odin, tests/e2e/async/http3_client_test.odin, tests/e2e/async/client_test.odin, tests/e2e/async/server_test.odin, tests/e2e/async/websocket_test.odin, tests/e2e/consumer/consumer_test.odin | surf src/client.odin:430 |
-| `h3_exchange_end` | `h3_exchange_destroy` | src/http3_client.odin, src/client.odin, tests/unit/http3_client_test.odin, tests/e2e/async/http3_client_test.odin, docs/migration.md | — |
-| `h3_request_write` | `h3_exchange_write` | src/http3_client.odin, src/client.odin, tests/e2e/async/http3_client_test.odin, docs/migration.md | — |
-| `h3_request_finish` | `h3_exchange_finish` | same files | — |
-| `h3_response_head` | `h3_exchange_head` | same files | — |
-| `h3_response_read` | `h3_exchange_read` | same files | — |
-| `h3_response_trailers` | `h3_exchange_trailers` | same files | — |
-| `h3_listen_begin` | `h3_listener_begin` | src/http3.odin, src/server.odin, tests/unit/http3_test.odin, tests/e2e/async/http3_listener_test.odin, tests/e2e/async/websocket_test.odin, docs/migration.md | — |
-| `H3_Listen_Config` | `H3_Listener_Config` | same files and src/async.odin | — |
-| `h3_listener_close` | `h3_listener_destroy` | src/http3.odin, src/server.odin, tests/unit/http3_test.odin, tests/e2e/async/http3_listener_test.odin, tests/e2e/async/websocket_test.odin, docs/migration.md | — |
-| `h3_client_tunnel_failure` | `h3_tunnel_failure` | src/http3_client.odin, tests/unit/http3_client_test.odin | — |
-
-The private `h3_exchange_head` and `h3_exchange_trailers` in
-src/http3_client.odin take other names (`h3_exchange_on_head`,
-`h3_exchange_on_trailers`). `H3_Request` takes the field order of section 1
-(today `method, path, authority, scheme`; used in src/http3.odin,
-src/server.odin, src/websocket.odin, tests/unit/server_test.odin,
-tests/unit/http3_test.odin, tests/e2e/async/http3_listener_test.odin,
-tests/e2e/async/websocket_test.odin, docs/migration.md).
-
-### WebSocket
-
-| Old | New | Uses in async | Saba, surf |
-| --- | --- | --- | --- |
-| `ws_session_step` | `ws_session_resume` | src/websocket.odin, src/server.odin, tests/unit/websocket_test.odin, tests/e2e/async/websocket_test.odin, tests/e2e/async/server_test.odin, tests/e2e/consumer/consumer_test.odin, docs/migration.md | surf src/websocket_async.odin:968 |
-| `ws_dial_end` | `ws_dial_destroy` | src/websocket.odin, tests/e2e/async/websocket_test.odin, tests/e2e/async/server_test.odin, tests/e2e/consumer/consumer_test.odin, docs/migration.md | surf src/websocket_async.odin:686, 882, 903 |
-| `ws_close` *(later)* | `ws_session_close` | src/websocket.odin, src/server.odin, tests/unit/websocket_test.odin, tests/e2e/async/websocket_test.odin, tests/e2e/async/server_test.odin, tests/e2e/consumer/consumer_test.odin, docs/errors.md | surf src/websocket.odin:769, 1002; Saba tests/e2e/http2_websocket/client/client.odin:467, tests/e2e/http3/websocket_client/client.odin:406 |
-| `ws_ping` *(later)* | `ws_session_ping` | src/websocket.odin, tests/unit/websocket_test.odin, tests/e2e/async/websocket_test.odin, docs/errors.md | — |
-| `ws_message_send` *(later)* | `ws_session_message_send` | src/websocket.odin, tests/unit/websocket_test.odin, tests/e2e/async/websocket_test.odin, tests/e2e/async/server_test.odin, tests/e2e/consumer/consumer_test.odin, examples/websocket/main.odin, README.md, docs/errors.md | surf src/websocket.odin:972; Saba tests/e2e/http2_websocket/client/client.odin:445, tests/e2e/http3/websocket_client/client.odin:386 |
-| `ws_message_next` *(later)* | `ws_session_message_next` | src/websocket.odin, tests/unit/websocket_test.odin, docs/errors.md | surf src/websocket.odin:948 (and a comment at 1036) |
-| `ws_end_error` *(later)* | `ws_session_end_error` | src/websocket.odin, src/server.odin, tests/e2e/async/websocket_test.odin | — |
-| `WS_Config` *(later)* | `WS_Session_Config` (a config type is named after its handle), and `ws_config_resolve` → `ws_session_config_resolve` | src/websocket.odin, src/server.odin, tests/unit/websocket_test.odin, tests/e2e/async/websocket_test.odin, tests/e2e/async/server_test.odin, tests/e2e/consumer/consumer_test.odin, docs/configs.md | surf src/websocket.odin:224; Saba tests/e2e/http2_websocket/client/client.odin:365, tests/e2e/http3/websocket_client/client.odin:260, 418 |
-
-`ws_session_init` keeps its name (a passive value: `*_init`). Plan 035 kept
-`ws_close` because it sends a Close frame; that justified the verb (`*_close`
-sends a conversation's closing message), not the prefix. It takes
-`^WS_Session` first, so it became `ws_session_close`, with the other procs on
-a session (`ping`, `message_send`, `message_next`, `end_error`). The types
-keep their names (`WS_Close`, `WS_Message`, ...): the prefix rule names procs.
-
-### Unified server and client
-
-| Old | New | Uses in async | Saba, surf |
-| --- | --- | --- | --- |
-| `client_close` | `client_shutdown` | src/client.odin, tests/unit/client_test.odin, tests/e2e/async/client_test.odin, tests/e2e/async/http3_client_test.odin, tests/e2e/consumer/consumer_test.odin | surf src/origin.odin:263 |
-| `client_request_begin` | `client_exchange_begin` | src/client.odin, tests/unit/client_test.odin, tests/e2e/async/client_test.odin, tests/e2e/consumer/consumer_test.odin, docs/migration.md | surf src/request.odin:176 |
-| `client_request_write` | `client_exchange_write` | src/client.odin, tests/e2e/async/client_test.odin, tests/e2e/consumer/consumer_test.odin, docs/migration.md | surf src/request.odin:218 |
-| `client_request_finish` | `client_exchange_finish` | src/client.odin, tests/unit/client_test.odin, tests/e2e/async/client_test.odin, tests/e2e/consumer/consumer_test.odin | surf src/request.odin:239 |
-| `client_response_head` | `client_exchange_head` | src/client.odin, tests/unit/client_test.odin, tests/e2e/async/client_test.odin, tests/e2e/consumer/consumer_test.odin, docs/migration.md | surf src/request.odin:267, 376 |
-| `client_response_read` | `client_exchange_read` | same files | surf src/request.odin:450, src/stream.odin:217 |
-| `client_response_trailers` | `client_exchange_trailers` | src/client.odin, docs/migration.md | surf src/request.odin:466 |
-| `server_websocket_accept` *(later)* | `ws_accept` (it takes `^Server_Request` first, not `^Server`; the unified form of `ws_accept_h1`, `ws_accept_h2`, `ws_accept_h3`, which it calls) | src/server.odin, tests/unit/server_test.odin, tests/e2e/async/server_test.odin, tests/e2e/consumer/consumer_test.odin, examples/websocket/main.odin, README.md, docs/architecture.md, docs/errors.md | — (docs/migration.md's Saba migration steps name it) |
-
-`src/http/v3` has its own `client_close`; it is a capsule name and stays.
-surf's `surf.client_close` is surf's own.
-
-### Coding, deferred, keys
-
-| Old | New | Uses in async | Saba, surf |
-| --- | --- | --- | --- |
-| `deferred_end` | `deferred_destroy` | src/deferred.odin, src/http2_server.odin, src/http3.odin, src/server.odin, tests/unit/deferred_test.odin, tests/e2e/async/deferred_test.odin, tests/e2e/async/http1_test.odin, docs/migration.md | — |
-| `deferred_complete` *(later)* | `deferred_producer_complete` (beside `deferred_producer_release`: both take `^Deferred_Producer`) | src/deferred.odin, src/http1_server.odin, src/http2_server.odin, src/http3.odin, src/server.odin, tests/unit/deferred_test.odin, tests/unit/http1_server_test.odin, tests/e2e/async/deferred_test.odin, tests/e2e/async/http1_test.odin, tests/e2e/async/http1_rate_test.odin, tests/e2e/async/http2_server_test.odin, tests/e2e/async/http2_crowd_test.odin, tests/e2e/async/http2_hundred_test.odin, tests/e2e/async/http2_unread_test.odin, tests/e2e/async/http3_listener_test.odin, tests/e2e/async/server_test.odin, docs/errors.md | — |
-| `server_ticket_keys_close` (root alias) | `server_ticket_keys_destroy` (alias of the same `tls.server_ticket_keys_close`) | src/async.odin, tests/unit/async_test.odin | — (Saba calls the capsule's `tls.server_ticket_keys_close`, unchanged) |
-
-Kept: `body_encoder_init`, `body_decoder_init` and `h3_pool_init` (passive:
-`*_init`), `deferred_producer_release` (drops a reference),
-`body_decoder_step` (a codec step).
-
-## 3. Additions for parity
-
-| Item | Decision | Why |
-| --- | --- | --- |
-| `dial_wait(s) -> Error`, `accept_tls_wait(s) -> Error` | **Add.** `stream_wait(s, false, false, s._deadline)`, the wait the two docs tell the caller to arm today. | Pairs every caller-facing `*_finish` with its `*_wait`. |
-| `dial_finish`, `accept_tls_finish`, `h1_exchange_*` drive the Stream | **Add.** One `stream_drive` at entry. | The `stream_drive` rule; harmless for callers that keep driving. |
-| `h1_server_cancel(c) -> Resume_Result` | **Add.** Runs the handler once more with `request.closed = request.reset = true` when it holds a request, aborts the Stream and drives it until quiescent, as `h2_server_cancel` does. Wires `stream_abort`/`stream_drive`/`stream_wait` and the abandon step `server.odin` already runs for its HTTP/1.1 connections. | Cancel coverage. |
-| `H1_Request.user`, `closed`, `reset` | **Add.** `user` is free for the handler, zero per request. `closed`/`reset` are set for a final handler call whenever the connection ends while the handler still holds a request: `h1_server_cancel`, a connection failure, the peer closing, or the shutdown deadline (approved behaviour change; before 035 the HTTP/1.1 handler was not called again then). The unified server's own emulation of that call goes where it became redundant; what `Server` handlers see stays the same. | Parity with `H2_Request`/`H3_Request`. |
-| `h1_request_defer(c) -> (Deferred_Producer, Error)` | **Add.** The request's one Deferred, begun on the connection task at the first call and ended with the request; as `request_defer`'s HTTP/1.1 branch in src/server.odin does it. The unified server keeps its own Deferred, which outlives the 101 into a websocket session; `h1_request_defer`'s ends with the HTTP/1.1 request. `h1_server_task` stays (nothing public is removed). | Parity with `h2_request_defer`/`h3_request_defer`. |
-| `h1_exchange_cancel(x)` | **Add.** Fails the exchange with `.Cancelled` through the existing `h1_exchange_fail`; the exchange is then not reusable and the caller aborts the Stream. | Cancel coverage for the H1 exchange. |
-| `h3_listener_cancel(l) -> Resume_Result` | **Add.** The first half of today's `h3_listener_close` (connections told and closed, each held request's handler run with `request.closed`, records freed), returning `.Done`. `h3_listener_destroy` (today's close) runs it first when it has not run, then frees the rest and zeroes. | Cancel coverage; `server_cancel` uses it. |
-| `h3_tunnel_destroy(t)` (client tunnel) | **Add.** Resets a tunnel that has not freed itself with RFC 9114's H3_REQUEST_CANCELLED (0x010c) and frees it now, through `h3_client_tunnel_reset`, which already closes and frees at once; does nothing on a tunnel that already freed itself. | Every handle has a destroy; a task cancelled mid-tunnel can free it from `on_done`. |
-| `H1_Failure` | **Add** (see the shape change above). | One failure shape per protocol. |
-| One `*_exchange_sent` shape | **Add** (see above). The byte count goes: src/client.odin reads only `bytes > 0`, surf does not call it, and the one unit test that checks the exact count (tests/unit/http1_client_test.odin) checks `on_wire` instead. | One retry rule for every protocol. |
-| `h1_server_shutdown(c, deadline)` | **Add** (owner's decision, against the draft's drop). The first call's deadline stands (instant and epoch, as `h2_server_shutdown`); every wait the connection arms ends by it, and once it passed with a request still open the connection aborts the way `h1_server_cancel` does. Zero: no deadline, the request's own timeouts bound the drain. | One `*_shutdown(handle, deadline)` shape. |
-| Moving `H1_Exchange_Config.deadline` to a parameter | **Drop.** `H1_Exchange_Config` is per exchange, and it is embedded in `Client_Config.http1` and `WS_Dial_Config.exchange`; moving it would add a deadline to `WS_Dial_Config` for no caller's benefit. The parameter-order rule states where the deadline lives. | — |
-| `h3_listener_stats` | **Drop.** `h3_listener_open_requests` answers what callers ask; the stats of each protocol count different things. | — |
-| `h3_listener_error` → `h3_listener_failure` | **Drop.** It returns the `Error` itself, not the detail behind one, which is what every `*_failure` returns. Plan 036 later made the rename: `h3_listener_failure` returns an `H3_Failure` ([errors.md](errors.md)). | — |
-
-## 4. How plan 035 applied it
-
-One commit per area (transport; deferred and keys; HTTP/2; websocket; the
-unified client; HTTP/3; the HTTP/1.1 client; the HTTP/1.1 server), each
-`refactor!:` or `feat!:` with a `BREAKING CHANGE:` footer naming its renames
-and surf's call sites. docs/migration.md's "One naming scheme (plan 035)"
-lists every change for consumers. The public snapshot (`api/async.txt`)
-changed by exactly the 36 renames of section 2, the four signature changes
-(`h1_exchange_sent`, `h1_exchange_failure`, `h1_exchange_detach`,
-`h1_server_shutdown`) and eight new names: `dial_wait`, `accept_tls_wait`,
-`h1_exchange_cancel`, `H1_Failure`, `h1_server_cancel`, `h1_request_defer`,
-`h3_listener_cancel`, `h3_tunnel_destroy`.

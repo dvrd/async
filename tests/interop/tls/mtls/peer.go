@@ -41,8 +41,6 @@ func main() {
 		cmd := exec.Command(binary, "server", dir, "-", c.identity, c.policy, want)
 		out, e := cmd.StdoutPipe()
 		must(e)
-		// The server serves until its stdin closes, then checks what its
-		// handler saw.
 		stdin, e := cmd.StdinPipe()
 		must(e)
 		cmd.Stderr = os.Stderr

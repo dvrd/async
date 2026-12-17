@@ -1,5 +1,3 @@
-/* Independent OpenSSL client with an explicit certificate-message budget.
- * Fixture only; no record/crypto implementation and no production interface. */
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <stdio.h>
@@ -19,7 +17,7 @@ int main(int argc, char **argv) {
     require(SSL_CTX_set1_sigalgs_list(ctx, "rsa_pss_rsae_sha256:rsa_pkcs1_sha256"), "signature algorithms");
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
     require(SSL_CTX_load_verify_locations(ctx, argv[2], NULL), "fixture roots");
-    SSL_CTX_set_max_cert_list(ctx, 1049088); /* 1MiB DER plus bounded wire overhead. */
+    SSL_CTX_set_max_cert_list(ctx, 1049088);
     X509_VERIFY_PARAM_set_time(SSL_CTX_get0_param(ctx), 1790000000);
     BIO *bio = BIO_new_ssl_connect(ctx); require(bio != NULL, "BIO_new_ssl_connect");
     SSL *ssl = NULL; BIO_get_ssl(bio, &ssl); require(ssl != NULL, "SSL handle");
@@ -37,6 +35,6 @@ int main(int argc, char **argv) {
     at = 0;
     while (at < sizeof(client)) {require(SSL_write_ex(ssl, client+at, sizeof(client)-at, &n) && n > 0, "client data"); at += n;}
     fprintf(stderr, "OpenSSL C client: %s max_cert_list=%ld\n", OpenSSL_version(OPENSSL_VERSION), SSL_CTX_get_max_cert_list(ctx));
-    (void)SSL_shutdown(ssl); /* First call sends close_notify, without waiting. */
+    (void)SSL_shutdown(ssl);
     BIO_free_all(bio); SSL_CTX_free(ctx); return 0;
 }

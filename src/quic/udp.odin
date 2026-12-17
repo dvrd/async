@@ -5,6 +5,7 @@ import "core:net"
 import async "shared:async/runtime"
 
 UDP_HOLD_BYTES :: 4096
+UDP_SEND_BUFFER :: 4 * CONNECTION_MAX_DATAGRAM
 
 Udp_Hold :: struct {
 	bytes:     [UDP_HOLD_BYTES]u8,
@@ -413,4 +414,8 @@ encode_transport_ack :: proc(
 	}
 
 	return at, true
+}
+
+udp_ask_send_buffer :: proc(socket: net.UDP_Socket) {
+	_ = net.set_option(socket, .Send_Buffer_Size, UDP_SEND_BUFFER)
 }

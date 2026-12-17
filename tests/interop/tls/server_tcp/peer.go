@@ -31,8 +31,6 @@ func must(e error) {
 	}
 }
 
-// Only the independently supplied final issuer is trusted, never the leaf of a
-// real chain. Repeated one-certificate padding fixtures retain their old anchor.
 func finalAnchor(data []byte) []byte {
 	var last *pem.Block
 	for len(bytes.TrimSpace(data)) > 0 {

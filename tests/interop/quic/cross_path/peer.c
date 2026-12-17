@@ -183,8 +183,6 @@ static void flush(Server *s) {
         int fin = 0;
         nghttp3_vec http_vec[8];
         ngtcp2_vec vec[8];
-        // Release the first response once ngtcp2 reports removal. This lets
-        // its CID grace period expire before the client initiates migration.
         int send_http = s->http && (s->requests != 1 || s->retired);
         nghttp3_ssize count = send_http ? nghttp3_conn_writev_stream(s->http, &stream, &fin, http_vec, 8) : 0;
         check(count >= 0, "HTTP/3 write");
