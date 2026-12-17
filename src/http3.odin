@@ -109,7 +109,13 @@ h3_request_pools_init :: proc(
 	assert(stride % budget.BLOCK_ALIGNMENT == 0)
 	storage := make([]budget.Block_Pool, 4 * workers, allocator) or_return
 	p^ = { storage = storage, allocator = allocator, gauge = gauge, region = streams }
-	initialized := budget.sharded_pool_init(&p.requests, requests, stride, storage[:workers])
+	initialized := budget.sharded_pool_init(
+		&p.requests,
+		requests,
+		stride,
+		storage[:workers],
+		len(requests) / stride,
+	)
 
 	if initialized == .None {
 		initialized = budget.sharded_pool_init(
@@ -117,6 +123,7 @@ h3_request_pools_init :: proc(
 			pages,
 			http3.SLOT_PAGE_BYTES,
 			storage[workers:2 * workers],
+			len(pages) / http3.SLOT_PAGE_BYTES,
 		)
 	}
 
@@ -131,7 +138,13 @@ h3_request_pools_init :: proc(
 	}
 
 	if initialized == .None && len(rings) > 0 {
-		initialized = budget.sharded_pool_init(&p.rings, rings, ring_stride, storage[3 * workers:])
+		initialized = budget.sharded_pool_init(
+			&p.rings,
+			rings,
+			ring_stride,
+			storage[3 * workers:],
+			len(rings) / ring_stride,
+		)
 	}
 
 	if initialized != .None {
