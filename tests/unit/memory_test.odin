@@ -382,8 +382,9 @@ server_memory_required_is_the_documented_minimum :: proc(t: ^testing.T) {
 		w := i64(workers)
 		tls := (unit * (w + 1) + 14) / 15
 		ws := (i64(slot) + 4) / 5
+		h2 := (i64(SERVER_MIN_H2_BUFFERS_PER_SHARE * server_h2_buffer_bytes(needs)) * (w + 1) + 2) / 3
 		state := i64(server_connection_state_bytes(needs.protocols, true))
-		minimum := w * SERVER_WORKER_FIXED_BYTES + state + 100 * max(tls, ws)
+		minimum := w * SERVER_WORKER_FIXED_BYTES + state + 100 * max(tls, ws, h2)
 		testing.expect_value(t, server_memory_required(needs), minimum)
 		testing.expect_value(t, server_memory_plan(minimum - 1, needs).shortfall_bytes, i64(1))
 		for limit in ([]i64{minimum, 64 << 20, 512 << 20}) {

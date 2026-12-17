@@ -338,6 +338,7 @@ stable	HTTP2_Error.Overlapping_Buffers	member	-
 stable	HTTP2_Error.Limit_Exceeded	member	-
 stable	HTTP2_Error.Closed	member	-
 stable	HTTP2_Error.Header_Section_Oversized	member	-
+stable	HTTP2_Error.Buffer_Unavailable	member	-
 stable	HTTP_Error	alias	http_api.HTTP_Error
 stable	HTTP_Error	target	enum
 stable	HTTP_Error.None	member	-
@@ -1706,6 +1707,12 @@ internal	H2_Driver.ingress	field	[]u8
 internal	H2_Driver.ingress_len	field	int
 internal	H2_Driver.ingress_lazy	field	bool
 internal	H2_Driver.ingress_waits	field	bool
+internal	H2_Driver.buffers	field	^budget.Block_Pool
+internal	H2_Driver.buffer	field	[]u8
+internal	H2_Driver.buffer_waiter	field	budget.Block_Waiter
+internal	H2_Driver.buffer_waits	field	bool
+internal	H2_Driver.scratch_out	field	bool
+internal	H2_Driver.section_out	field	bool
 internal	H2_Driver.ingress_lease	field	budget.Lease
 internal	H2_Driver.ingress_bytes	field	int
 internal	H2_Driver.ingress_seen	field	int
@@ -1778,6 +1785,7 @@ internal	H2_Driver_Config.close_timeout	field	time.Duration
 internal	H2_Driver_Config.output_rate	field	int
 internal	H2_Driver_Config.output_grace	field	time.Duration
 internal	H2_Driver_Config.tunnels	field	int
+internal	H2_Driver_Config.buffers	field	^budget.Block_Pool
 internal	H2_Driver_Config.allocator	field	mem.Allocator
 internal	H2_Driver_Hooks	struct	struct
 internal	H2_Driver_Hooks.owner	field	rawptr
@@ -3930,9 +3938,7 @@ internal	h1_write_refused	proc	proc(c: ^H1_Server, error: Error) -> Error
 internal	h1_written	proc	proc(c: ^H1_Server, n: int)
 internal	h2_accept_encoding	proc	proc(decode: bit_set[Coding]) -> string
 internal	h2_buffer_bytes	proc	proc(limits: H2_Limits) -> int
-internal	h2_buffer_give	proc	proc(user: rawptr, buffer: []u8, written: int)
-internal	h2_buffer_source	proc	proc(pool: ^budget.Block_Pool) -> http2.Buffer_Source
-internal	h2_buffer_take	proc	proc(user: rawptr) -> []u8
+internal	h2_buffer_scratch_bytes	proc	proc(limits: H2_Limits) -> int
 internal	h2_client_begin	proc	proc(c: ^H2_Client, task: ^Task, stream: ^Stream, config: H2_Client_Config) -> Error
 internal	h2_client_can_open	proc	proc(c: ^H2_Client) -> bool
 internal	h2_client_can_open_now	proc	proc(c: ^H2_Client) -> bool
@@ -3964,6 +3970,10 @@ internal	h2_client_tunnel_changed	proc	proc(owner: rawptr, state: ^H2_Tunnel_Sta
 internal	h2_client_valid	proc	proc(c: ^H2_Client) -> bool
 internal	h2_driver_abortive	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_after	proc	proc(d: ^H2_Driver, duration: time.Duration) -> Deadline
+internal	h2_driver_buffer_end	proc	proc(d: ^H2_Driver)
+internal	h2_driver_buffer_ready	proc	proc(d: ^H2_Driver) -> bool
+internal	h2_driver_buffer_settle	proc	proc(d: ^H2_Driver)
+internal	h2_driver_buffer_wake	proc	proc(user: rawptr) -> bool
 internal	h2_driver_date	proc	proc(d: ^H2_Driver) -> string
 internal	h2_driver_deadlines	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_destroy	proc	proc(d: ^H2_Driver)
@@ -3999,6 +4009,10 @@ internal	h2_driver_record	proc	proc(d: ^H2_Driver, error: Error)
 internal	h2_driver_remember	proc	proc(d: ^H2_Driver, handle: http2.Stream_Handle) -> bool
 internal	h2_driver_response_fields	proc	proc(d: ^H2_Driver, status: int, headers: []http.Header, content_length: i64, with_length: bool, method := "", date := "") -> ([]hpack.Field, bool)
 internal	h2_driver_response_fields_settle	proc	proc(d: ^H2_Driver)
+internal	h2_driver_scratch_give	proc	proc(user: rawptr, scratch: []u8, written: int)
+internal	h2_driver_scratch_take	proc	proc(user: rawptr) -> []u8
+internal	h2_driver_section_give	proc	proc(user: rawptr, section: []u8, written: int)
+internal	h2_driver_section_take	proc	proc(user: rawptr) -> []u8
 internal	h2_driver_shutdown	proc	proc(d: ^H2_Driver, barrier := false)
 internal	h2_driver_sink	proc	proc(user: rawptr, event: ^http2.Event_Payload)
 internal	h2_driver_stall_begin	proc	proc(d: ^H2_Driver)

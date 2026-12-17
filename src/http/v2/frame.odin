@@ -837,6 +837,10 @@ continuation_begin :: proc(s: ^Connection_State, input: ^Header_Block_Input) -> 
 			return { status = .Backpressure, reason = .Metadata }
 		}
 
+		if error == HTTP2_Error.Buffer_Unavailable {
+			return { status = .Backpressure, reason = .Buffer }
+		}
+
 		return { status = .Ready, error = error }
 	}
 

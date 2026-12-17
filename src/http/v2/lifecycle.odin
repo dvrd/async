@@ -2664,6 +2664,11 @@ detached_pool_headers_acquire :: proc(
 				stream_lifetime_release(&retained)
 				reference := pool
 				detached_pool_release(&reference)
+
+				if failure == hpack.HPACK_Error.Limit_Exceeded && pool._sections.take != nil {
+					return {}, nil, HTTP2_Error.Buffer_Unavailable
+				}
+
 				return {}, nil, allocation_error(failure.(mem.Allocator_Error) or_else .None)
 			}
 		}
@@ -2761,20 +2766,23 @@ detached_section_init :: proc(pool: ^Detached_Pool, slot: ^Header_Pool_Slot) -> 
 	source := pool._sections
 	limits := pool._header_limits
 
-	if source.take != nil {
-		buffer := source.take(source.user)
-
-		if buffer != nil {
-			if hpack.section_init_borrowed(&slot.section, limits, buffer) == nil {
-				slot.borrowed = buffer
-				return nil
-			}
-
-			source.give(source.user, buffer, 0)
-		}
+	if source.take == nil {
+		return hpack.section_init(&slot.section, limits, pool._resources._allocator)
 	}
 
-	return hpack.section_init(&slot.section, limits, pool._resources._allocator)
+	buffer := source.take(source.user)
+
+	if buffer == nil {
+		return .Limit_Exceeded
+	}
+
+	if error := hpack.section_init_borrowed(&slot.section, limits, buffer); error != nil {
+		source.give(source.user, buffer, 0)
+		return error
+	}
+
+	slot.borrowed = buffer
+	return nil
 }
 
 detached_section_end :: proc(pool: ^Detached_Pool, slot: ^Header_Pool_Slot) -> hpack.Error {

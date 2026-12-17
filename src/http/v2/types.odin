@@ -96,6 +96,7 @@ HTTP2_Error :: enum {
 	Limit_Exceeded,
 	Closed,
 	Header_Section_Oversized,
+	Buffer_Unavailable,
 }
 
 Error :: union #shared_nil {
@@ -128,6 +129,7 @@ Backpressure_Reason :: enum {
 	Bytes,
 	Metadata,
 	Control,
+	Buffer,
 }
 
 Stream_State :: enum u8 {

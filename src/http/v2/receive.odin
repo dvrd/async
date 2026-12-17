@@ -48,7 +48,6 @@ Receive_Reset :: struct {
 Receive_State :: struct {
 	_scratch:                             []u8,
 	_scratch_written:                     int,
-	_scratch_owned:                       bool,
 	_preface_at, _header_at, _payload_at: int,
 	_header_bytes:                        [FRAME_HEADER_SIZE]u8,
 	_header:                              Frame_Header,
@@ -153,14 +152,7 @@ inbound_scratch_take :: proc(s: ^Connection_State) -> Error {
 	r._scratch_written = 0
 
 	if scratch == nil {
-		storage, error := connection_bytes(s, bytes, align_of(u8))
-
-		if error != nil {
-			return error
-		}
-
-		r._scratch, r._scratch_owned = storage, true
-		return {}
+		return HTTP2_Error.Buffer_Unavailable
 	}
 
 	assert(len(scratch) >= bytes)
@@ -176,14 +168,8 @@ inbound_scratch_give :: proc(s: ^Connection_State) {
 		return
 	}
 
-	scratch, written, owned := r._scratch, r._scratch_written, r._scratch_owned
-	r._scratch, r._scratch_written, r._scratch_owned = nil, 0, false
-
-	if owned {
-		delete(scratch, s._allocator)
-		return
-	}
-
+	scratch, written := r._scratch, r._scratch_written
+	r._scratch, r._scratch_written = nil, 0
 	source.give(source.user, scratch, written)
 }
 
@@ -312,7 +298,8 @@ connection_receive_progress :: proc(c: ^Connection) -> (Receive_Progress, bool) 
 	case .Header:
 		receiving = r._header_at > 0 || open_block
 	case .Payload:
-		receiving = r._header.kind != .Data || open_block
+		borrowed := r._scratch != nil && c._state._options.scratch.take != nil
+		receiving = r._header.kind != .Data || open_block || borrowed
 	}
 
 	return { receiving = receiving, frames = r._frames_received }, true
@@ -689,8 +676,8 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 				return result
 			}
 
-			if error := inbound_scratch_take(s); error != nil {
-				result.error, result.scope = error, .Local
+			if inbound_scratch_take(s) != nil {
+				result.status, result.reason = .Backpressure, .Buffer
 				return result
 			}
 

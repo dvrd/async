@@ -5628,12 +5628,14 @@ h2_output_status_counts_control_frames :: proc(t: ^testing.T) {
 Test_Buffer_Source :: struct {
 	buffer:              [16384]u8,
 	out:                 bool,
+	refuse:              bool,
 	taken, given, peak:  int,
 	written:             int,
 }
 
 test_buffer_take :: proc(user: rawptr) -> []u8 {
 	source := cast(^Test_Buffer_Source)user
+	if source.refuse do return nil
 	assert(!source.out)
 	source.out = true
 	source.taken += 1
@@ -5686,4 +5688,92 @@ h2_frame_scratch_and_header_sections_are_borrowed_and_given_back :: proc(t: ^tes
 	testing.expect(t, sections.written > 0, "the decoded octets are counted for their wipe")
 	testing.expect_value(t, connection_destroy(&c), nil)
 	testing.expect_value(t, scratch.taken, scratch.given)
+}
+
+@(test)
+h2_an_unavailable_buffer_stops_the_input_without_allocating :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, rt.heap_allocator())
+	defer mem.tracking_allocator_destroy(&track)
+	scratch, sections := new(Test_Buffer_Source), new(Test_Buffer_Source)
+	defer free(scratch)
+	defer free(sections)
+	region, carved := mem.alloc_bytes(8 * LIFETIME_PAIR_BYTES, budget.BLOCK_ALIGNMENT, rt.heap_allocator())
+	assert(carved == nil)
+	defer mem.free_bytes(region, rt.heap_allocator())
+	pairs: budget.Block_Pool
+	assert(budget.block_pool_init_fixed(&pairs, region, LIFETIME_PAIR_BYTES, 8, nil) == .None)
+	defer budget.block_pool_destroy(&pairs)
+	options := Engine_Options {
+		scratch        = { take = test_buffer_take, give = test_buffer_give, user = scratch },
+		sections       = { take = test_buffer_take, give = test_buffer_give, user = sections },
+		lifetime_pairs = &pairs,
+	}
+	c: Connection
+	assert(connection_init(&c, test_receive_config(.Server), options, mem.tracking_allocator(&track)) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
+	capture: Test_Receive_Capture
+	preface: Test_Receive_Wire
+	test_receive_preface(&preface, .Server)
+	testing.expect_value(t, test_receive_drive(t, &c, &capture, preface.bytes[:preface.n]).error, nil)
+
+	block: [256]u8
+	n := test_receive_request(block[:])
+	wire: Test_Receive_Wire
+	test_receive_frame(&wire, 1, 4, 1, block[:n])
+	scratch.refuse = true
+	allocations := track.total_allocation_count
+	held := track.current_memory_allocated
+	taken := 0
+	for _ in 0 ..< 3 {
+		result := test_buffer_feed(&c, wire.bytes[taken:wire.n])
+		testing.expect_value(t, result.status, Status.Backpressure)
+		testing.expect_value(t, result.reason, Backpressure_Reason.Buffer)
+		testing.expect_value(t, result.error, nil)
+		taken += result.consumed
+	}
+	testing.expect_value(t, taken, 9)
+	copy(wire.bytes[:], wire.bytes[taken:wire.n])
+	wire.n -= taken
+	testing.expect_value(t, track.total_allocation_count, allocations)
+	testing.expect_value(t, track.current_memory_allocated, held)
+	testing.expect_value(t, capture.headers, 0)
+
+	scratch.refuse = false
+	testing.expect_value(t, test_receive_drive(t, &c, &capture, wire.bytes[:wire.n]).error, nil)
+	testing.expect_value(t, capture.headers, 1)
+	testing.expect_value(t, scratch.taken, scratch.given)
+	testing.expect_value(t, sections.taken, sections.given)
+
+	sections.refuse = true
+	next: Test_Receive_Wire
+	test_receive_frame(&next, 1, 4, 3, block[:n])
+	allocations = track.total_allocation_count
+	result := test_buffer_feed(&c, next.bytes[:next.n])
+	testing.expect_value(t, result.status, Status.Backpressure)
+	testing.expect_value(t, result.reason, Backpressure_Reason.Buffer)
+	testing.expect_value(t, track.total_allocation_count, allocations)
+	sections.refuse = false
+	rest := next.bytes[result.consumed:next.n]
+	testing.expect_value(t, test_receive_drive(t, &c, &capture, rest).error, nil)
+	testing.expect_value(t, capture.headers, 2)
+	testing.expect_value(t, connection_destroy(&c), nil)
+}
+
+test_buffer_feed :: proc(c: ^Connection, src: []u8) -> Feed_Result {
+	total: Feed_Result
+
+	for _ in 0 ..< 64 {
+		result := connection_feed(c, src[total.consumed:])
+		total.consumed += result.consumed
+		total.status, total.reason, total.error = result.status, result.reason, result.error
+
+		if result.status != .Yield || total.consumed == len(src) {
+			break
+		}
+	}
+
+	return total
 }

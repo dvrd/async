@@ -1417,3 +1417,95 @@ pool_h2_connection_over_tls_holds_no_heap_outside_its_slot :: proc(t: ^testing.T
 	testing.expect_value(t, memory.pools[SERVER_POOL_TLS_RECORD].used, 0)
 	testing.expect_value(t, memory.pools[SERVER_POOL_TLS_BATCH].used, 0)
 }
+
+@(test)
+pool_h2_buffers_at_exhaustion_stop_reading_until_one_comes_back :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	credentials: Pool_Credentials
+	if !pool_credentials_load(t, &credentials) {
+		return
+	}
+	defer pool_credentials_destroy(t, &credentials)
+	r: Runtime
+	if !testing.expect(t, init(&r, {workers = 1, task_capacity = 64, io_capacity = 128}) == nil) {
+		return
+	}
+	testing.expect(t, start(&r) == nil)
+	run := new(Pool_Server)
+	defer free(run)
+	run.body = transmute([]u8)string("hello")
+	run.config = {
+		tls       = Accept_TLS_Config{certificates = {credentials.store}},
+		protocols = {.HTTP1, .HTTP2},
+	}
+	if !pool_server_start(t, &r, run) {
+		return
+	}
+	defer pool_server_stop(t, &r, run)
+
+	c: Pool_Client
+	socket, dialed := net.dial_tcp_from_endpoint({net.IP4_Loopback, run.port})
+	if !testing.expectf(t, dialed == nil, "dial: %v", dialed) {
+		return
+	}
+	_ = net.set_option(socket, .Receive_Timeout, 10 * time.Second)
+	c.transport.socket = socket
+	config := tls_api.Config {
+		server_name = "synthetic.invalid",
+		root_cas    = credentials.roots.roots[:credentials.roots.count],
+		next_protos = []string{"h2"},
+	}
+	testing.expect(t, tls_api.client(&c.conn, net.tcp_connection(&c.transport), config) == nil)
+	handshake := tls_api.handshake_until(&c.conn, time.time_add(time.now(), 10 * time.Second))
+	if !testing.expectf(t, handshake == nil, "handshake: %v", handshake) {
+		return
+	}
+	defer pool_client_close(&c)
+	wire: [dynamic]u8
+	defer delete(wire)
+	append(&wire, ..transmute([]u8)string("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"))
+	pool_h2_frame(&wire, 4, 0, 0, nil)
+	_, _ = tls_api.write(&c.conn, wire[:])
+	testing.expect(t, pool_h2_read_until(&c, 4, 0), "the server's SETTINGS")
+	clear(&wire)
+	pool_h2_frame(&wire, 4, 1, 0, nil)
+	_, _ = tls_api.write(&c.conn, wire[:])
+	testing.expect(t, pool_h2_read_until(&c, 4, 1), "the ACK of ours")
+	time.sleep(100 * time.Millisecond)
+
+	drain: Pool_Drain
+	drain.pools = []^budget.Sharded_Pool{&run.s._blocks.h2_buffers}
+	defer pool_drain_destroy(&drain)
+	if !pool_drain_run(t, &r, &drain, false) {
+		return
+	}
+	testing.expect(t, len(drain.held[0]) > 0, "the pool drained")
+	before := server_memory(&run.s)
+
+	head := []u8{0x82, 0x87, 0x84, 0x41, 9, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'}
+	clear(&wire)
+	pool_h2_frame(&wire, 1, 5, 1, head)
+	_, _ = tls_api.write(&c.conn, wire[:])
+	time.sleep(300 * time.Millisecond)
+
+	during := server_memory(&run.s)
+	testing.expect_value(t, during.used_bytes, before.used_bytes)
+	testing.expect_value(t, during.pools[SERVER_POOL_TLS_RECORD].used, 0)
+	testing.expect_value(t, during.pools[SERVER_POOL_H2_BUFFER].used, before.pools[SERVER_POOL_H2_BUFFER].used)
+	testing.expect_value(t, sync.atomic_load(&run.s._connections[0]._heap.spilled), 0)
+	testing.expect(t, sync.atomic_load(&run.s._connections[0].h2._driver.buffer_waits), "the connection waits for a buffer")
+
+	if !pool_drain_run(t, &r, &drain, true, 1) {
+		return
+	}
+	testing.expect(t, pool_h2_read_until(&c, 0, 1), "answered once a buffer came back")
+	if !pool_drain_run(t, &r, &drain, true) {
+		return
+	}
+	time.sleep(100 * time.Millisecond)
+	after := server_memory(&run.s)
+	testing.expect_value(t, after.used_bytes, before.used_bytes)
+	testing.expect_value(t, after.pools[SERVER_POOL_H2_BUFFER].used, 0)
+	testing.expect_value(t, after.pools[SERVER_POOL_TLS_RECORD].used, 0)
+}
+

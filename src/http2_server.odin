@@ -204,8 +204,6 @@ h2_server_begin :: proc(
 		return General_Error.Invalid_Config
 	}
 
-	assert(settings.buffers == nil || settings.buffers.block_bytes >= h2_buffer_bytes(limits))
-
 	s^ = {}
 	slots := max(2, 2 * limits.streams)
 	requests, allocation := make(
@@ -226,8 +224,6 @@ h2_server_begin :: proc(
 		promise_policy          = .Decline,
 		enable_connect_protocol = settings.enable_connect_protocol,
 		lifetime_pairs          = settings.lifetime_pairs,
-		scratch                 = h2_buffer_source(settings.buffers),
-		sections                = h2_buffer_source(settings.buffers),
 	}
 
 	driver := H2_Driver_Config {
@@ -243,6 +239,7 @@ h2_server_begin :: proc(
 		output_rate      = settings.response_min_rate,
 		output_grace     = settings.response_rate_grace,
 		tunnels          = slots,
+		buffers          = settings.buffers,
 		allocator        = settings.allocator,
 	}
 
@@ -1280,6 +1277,7 @@ H2_Driver_Config :: struct {
 	output_rate:                              int,
 	output_grace:                             time.Duration,
 	tunnels:                                  int,
+	buffers:                                  ^budget.Block_Pool,
 	allocator:                                mem.Allocator,
 }
 
@@ -1297,6 +1295,11 @@ H2_Driver :: struct {
 	ingress_len:                                int,
 	ingress_lazy:                               bool,
 	ingress_waits:                              bool,
+	buffers:                                    ^budget.Block_Pool,
+	buffer:                                     []u8,
+	buffer_waiter:                              budget.Block_Waiter,
+	buffer_waits:                               bool,
+	scratch_out, section_out:                   bool,
 	ingress_lease:                              budget.Lease,
 	ingress_bytes:                              int,
 	ingress_seen:                               int,
@@ -1466,7 +1469,27 @@ h2_driver_init :: proc(
 		scope                   = d.scope,
 	}
 
-	if error := http2.connection_init(&d.engine, engine, config.options, allocator); error != nil {
+	options := config.options
+	d.buffers = config.buffers
+
+	if d.buffers != nil {
+		assert(d.buffers.block_bytes >= h2_buffer_bytes(config.limits))
+		options.scratch = {
+			take = h2_driver_scratch_take,
+			give = h2_driver_scratch_give,
+			user = d,
+		}
+
+		options.sections = {
+			take = h2_driver_section_take,
+			give = h2_driver_section_give,
+			user = d,
+		}
+
+		d.buffer_waiter = { wake = h2_driver_buffer_wake, user = d }
+	}
+
+	if error := http2.connection_init(&d.engine, engine, options, allocator); error != nil {
 		h2_driver_free(d)
 		return h2_engine_error(error)
 	}
@@ -1524,6 +1547,7 @@ h2_driver_free :: proc(d: ^H2_Driver) {
 		delete(d.ingress, allocator)
 	}
 
+	h2_driver_buffer_end(d)
 	delete(d.fields, allocator)
 	delete(d.names, allocator)
 	delete(d.tunnels, allocator)
@@ -1566,7 +1590,7 @@ h2_driver_fatal :: proc(error: http2.Error) -> bool {
 	switch cause in error {
 	case http2.HTTP2_Error:
 		switch cause {
-		case .None, .Limit_Exceeded, .Closed, .Header_Section_Oversized:
+		case .None, .Limit_Exceeded, .Closed, .Header_Section_Oversized, .Buffer_Unavailable:
 			return false
 		case .Invalid_Config, .Invalid_State, .Invalid_Input, .Destination_Undersized,
 			.Overlapping_Buffers:
@@ -1589,7 +1613,7 @@ h2_engine_error :: proc(error: http2.Error) -> Error {
 			return {}
 		case .Closed:
 			return .Handle_Closed
-		case .Limit_Exceeded, .Header_Section_Oversized:
+		case .Limit_Exceeded, .Header_Section_Oversized, .Buffer_Unavailable:
 			return .Capacity
 		case .Invalid_Config, .Invalid_Input:
 			return General_Error.Invalid_Config
@@ -1821,21 +1845,98 @@ h2_driver_ingress_take :: proc(d: ^H2_Driver) -> bool {
 	return true
 }
 
-h2_buffer_take :: proc(user: rawptr) -> []u8 {
-	pool := cast(^budget.Block_Pool)user
-	buffer, error := budget.block_take(pool)
+h2_driver_scratch_take :: proc(user: rawptr) -> []u8 {
+	d := cast(^H2_Driver)user
 
-	if error != nil {
+	if d.buffer == nil || d.scratch_out {
 		return nil
 	}
 
-	return buffer[:pool.block_bytes]
+	d.scratch_out = true
+	return d.buffer[:h2_buffer_scratch_bytes(d.limits)]
 }
 
-h2_buffer_give :: proc(user: rawptr, buffer: []u8, written: int) {
-	pool := cast(^budget.Block_Pool)user
-	crypto.zero_explicit(raw_data(buffer), written)
-	budget.block_give(pool, raw_data(buffer))
+h2_driver_scratch_give :: proc(user: rawptr, scratch: []u8, written: int) {
+	d := cast(^H2_Driver)user
+	assert(d.scratch_out && raw_data(scratch) == raw_data(d.buffer))
+	crypto.zero_explicit(raw_data(scratch), written)
+	d.scratch_out = false
+}
+
+h2_driver_section_take :: proc(user: rawptr) -> []u8 {
+	d := cast(^H2_Driver)user
+
+	if d.buffer == nil || d.section_out {
+		return nil
+	}
+
+	d.section_out = true
+	return d.buffer[h2_buffer_scratch_bytes(d.limits):]
+}
+
+h2_driver_section_give :: proc(user: rawptr, section: []u8, written: int) {
+	d := cast(^H2_Driver)user
+	assert(d.section_out)
+	crypto.zero_explicit(raw_data(section), written)
+	d.section_out = false
+}
+
+h2_driver_buffer_wake :: proc(user: rawptr) -> bool {
+	d := cast(^H2_Driver)user
+
+	return wake(d.runtime, d.task)
+}
+
+h2_driver_buffer_ready :: proc(d: ^H2_Driver) -> bool {
+	if d.buffers == nil || d.buffer != nil {
+		return true
+	}
+
+	for _ in 0 ..< 2 {
+		if block, error := budget.block_take(d.buffers); error == nil {
+			d.buffer = block[:d.buffers.block_bytes]
+			d.buffer_waits = false
+			budget.block_pool_wait_end(d.buffers, &d.buffer_waiter)
+			return true
+		}
+
+		if budget.block_pool_wait(d.buffers, &d.buffer_waiter, 1) {
+			d.buffer_waits = true
+			return false
+		}
+	}
+
+	d.buffer_waits = true
+	return false
+}
+
+h2_driver_buffer_settle :: proc(d: ^H2_Driver) {
+	if d.buffer == nil || d.scratch_out || d.section_out || d.ingress_len > 0 {
+		return
+	}
+
+	block := raw_data(d.buffer)
+	d.buffer = nil
+	budget.block_give(d.buffers, block)
+}
+
+h2_driver_buffer_end :: proc(d: ^H2_Driver) {
+	if d.buffers == nil {
+		return
+	}
+
+	budget.block_pool_wait_end(d.buffers, &d.buffer_waiter)
+	d.scratch_out, d.section_out = false, false
+
+	if d.buffer != nil {
+		block := raw_data(d.buffer)
+		d.buffer = nil
+		budget.block_give(d.buffers, block)
+	}
+}
+
+h2_buffer_scratch_bytes :: proc(limits: H2_Limits) -> int {
+	return (limits.frame_payload_bytes + BUDGET_BLOCK_ALIGNMENT - 1) &~ (BUDGET_BLOCK_ALIGNMENT - 1)
 }
 
 h2_buffer_bytes :: proc(limits: H2_Limits) -> int {
@@ -1844,7 +1945,7 @@ h2_buffer_bytes :: proc(limits: H2_Limits) -> int {
 		fields              = u32(limits.header_fields),
 	}
 
-	bytes := max(limits.frame_payload_bytes, hpack.section_borrowed_bytes(section))
+	bytes := h2_buffer_scratch_bytes(limits) + hpack.section_borrowed_bytes(section)
 
 	return (bytes + BUDGET_BLOCK_ALIGNMENT - 1) &~ (BUDGET_BLOCK_ALIGNMENT - 1)
 }
@@ -1853,14 +1954,6 @@ h2_server_buffer_bytes :: proc(config: H2_Server_Config) -> int {
 	_, limits, _ := h2_server_config_resolve(config)
 
 	return h2_buffer_bytes(limits)
-}
-
-h2_buffer_source :: proc(pool: ^budget.Block_Pool) -> http2.Buffer_Source {
-	if pool == nil {
-		return {}
-	}
-
-	return { take = h2_buffer_take, give = h2_buffer_give, user = pool }
 }
 
 h2_driver_ingress_give :: proc(d: ^H2_Driver) {
@@ -1916,6 +2009,10 @@ H2_INGRESS_WAIT_ROUNDS :: 16
 
 h2_driver_read :: proc(d: ^H2_Driver) -> bool {
 	if d.failed || d.peer_gone || d.closing {
+		return false
+	}
+
+	if !h2_driver_buffer_ready(d) {
 		return false
 	}
 
@@ -2009,6 +2106,10 @@ h2_driver_feed :: proc(d: ^H2_Driver) -> bool {
 
 	if fed.status == .Backpressure && fed.reason == .Metadata && h2_driver_grow(d) {
 		progress = true
+	}
+
+	if fed.status == .Backpressure && fed.reason == .Buffer && d.buffer != nil {
+		d.yield = true
 	}
 
 	d.fed = progress || fed.work_used > 0 && (fed.consumed > 0 || fed.status != .Need_Input)
@@ -2471,7 +2572,7 @@ h2_driver_wait :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result {
 
 h2_driver_wait_step :: proc(d: ^H2_Driver, deadline: Deadline) -> (Resume_Result, bool) {
 	room := d.ingress_len < len(d.ingress) || d.ingress_lazy && d.ingress == nil && !d.ingress_waits
-	read := room && !d.peer_gone && !d.failed
+	read := room && !d.peer_gone && !d.failed && !d.buffer_waits
 	write := !d.peer_gone && !d.write_failed && h2_driver_output_pending(d)
 
 	if read || write || d.stream._bridge != nil {
@@ -5714,6 +5815,7 @@ h2_server_pass :: proc(s: ^H2_Server, last: bool) -> bool {
 		}
 	}
 
+	h2_driver_buffer_settle(d)
 	return progress
 }
 
