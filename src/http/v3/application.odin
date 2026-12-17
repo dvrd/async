@@ -1935,9 +1935,11 @@ live_response_rate :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
 
 		tail = quic.find_buf(&s.transport, slot.id)
 
-		if tail == nil { return true }
+		if tail == nil || tail.reset {
+			return true
+		}
 
-		if !(tail.n > 0 || tail.fin && !tail.fin_acked || tail.reset && !tail.reset_acked) {
+		if tail.n == 0 && (!tail.fin || tail.fin_acked) {
 			return true
 		}
 

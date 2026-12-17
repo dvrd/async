@@ -2896,6 +2896,33 @@ h3_response_rate_resets_a_stalled_tail_whose_fin_left :: proc(t: ^testing.T) {
 }
 
 @(test)
+h3_response_rate_leaves_a_stream_whose_reset_is_unacknowledged :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	defer live_slots_free(s)
+	s.adopted = true
+	s.transport.initialized = true
+	s.transport.phase = .Established
+	quic.new_record(&s.transport, 0)^ = {
+		used       = true,
+		id         = 0,
+		n          = 100,
+		reset      = true,
+		reset_sent = true,
+	}
+	slot := live_in_stream(s, 0)
+	slot.ready = true
+	live_release(s, slot, .Peer_Reset)
+	slot.sent = true
+	slot.rate_tail = true
+	slot.rate.debt = RESPONSE_RATE_GRACE
+	slot.rate.last = 1000 * i64(time.Millisecond)
+	slot.rate.waiting = true
+	testing.expect(t, live_response_rate(s, slot, 2000), "the connection failed")
+	testing.expect(t, !s.timeout_closing && !s.dead, "a cancelled request closed the connection")
+}
+
+@(test)
 h3_response_rate_releases_an_unfinished_response_as_a_deadline :: proc(t: ^testing.T) {
 	s := new(Live)
 	defer free(s)
