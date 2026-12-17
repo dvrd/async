@@ -4459,6 +4459,8 @@ internal	internal_fault	proc	proc(cause := net.Connection_Error.Invalid_Operatio
 internal	is_current_task	alias	rt.is_current_task
 internal	is_current_task	target	proc(task: ^Task) -> bool
 internal	is_network_error	proc	proc(e: Error) -> bool
+internal	is_worker_thread	alias	rt.is_worker_thread
+internal	is_worker_thread	target	proc(r: ^Runtime) -> bool
 internal	linger_end_of_read	proc	proc(error: Runtime_Error) -> Linger_End
 internal	listen	alias	rt.listen
 internal	listen	target	proc(r: ^Runtime, owner: ^Task, endpoint: net.Endpoint, backlog: int = 128) -> (Socket, Error)
