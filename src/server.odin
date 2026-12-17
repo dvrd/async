@@ -141,6 +141,7 @@ Server :: struct {
 	_connections: [dynamic]^Server_Connection,
 	_max:         int,
 	_handshakes:  int,
+	_orphans:     int,
 	_held:        bool,
 	_parked:      net.TCP_Socket,
 	_parked_on:   bool,
@@ -214,6 +215,7 @@ Server_Connection :: struct {
 	waited_since: time.Tick,
 	hello:     bool,
 	_load:     Load_Source,
+	_heap:     Budget_Slot_Heap,
 	_records:  TLS_Record_Source,
 	unit_parked_at:  i64,
 	unit_parked_for: i64,
@@ -2662,6 +2664,8 @@ server_connection_h2 :: proc(conn: ^Server_Connection) -> bool {
 
 	if budget.managed(s._config.scope) {
 		config.allocator = backing
+	} else if config.allocator.procedure == nil {
+		config.allocator = server_connection_allocator(conn)
 	} else {
 		conn._load.gauge = &s._gauge
 		conn._load.backing = backing

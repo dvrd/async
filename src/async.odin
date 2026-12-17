@@ -208,6 +208,7 @@ Budget_Pool_Spec :: budget.Pool_Spec
 Budget_Pool_View :: budget.Pool_View
 Budget_Memory_Plan :: budget.Memory_Plan
 Budget_Region :: budget.Region
+Budget_Slot_Heap :: budget.Slot_Heap
 Budget_Sharded_Pool :: budget.Sharded_Pool
 
 Scope_Tree :: budget.Scope_Tree

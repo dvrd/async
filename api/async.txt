@@ -1298,6 +1298,18 @@ internal	Budget_Sharded_Pool	target	struct
 internal	Budget_Sharded_Pool.pools	field	[]Block_Pool
 internal	Budget_Sharded_Pool.overflow	field	Block_Overflow
 internal	Budget_Sharded_Pool.count	field	int
+internal	Budget_Slot_Heap	alias	budget.Slot_Heap
+internal	Budget_Slot_Heap	target	struct
+internal	Budget_Slot_Heap.mu	field	sync.Mutex
+internal	Budget_Slot_Heap.region	field	[]u8
+internal	Budget_Slot_Heap.fallback	field	mem.Allocator
+internal	Budget_Slot_Heap.live	field	int
+internal	Budget_Slot_Heap.used	field	int
+internal	Budget_Slot_Heap.peak	field	int
+internal	Budget_Slot_Heap.spilled	field	int
+internal	Budget_Slot_Heap.spills	field	int
+internal	Budget_Slot_Heap.orphan	field	proc(user: rawptr)
+internal	Budget_Slot_Heap.user	field	rawptr
 internal	Budget_Snapshot	alias	budget.Snapshot
 internal	Budget_Snapshot	target	struct
 internal	Budget_Snapshot.limits	field	Limits
@@ -2927,6 +2939,7 @@ internal	SERVER_DEFAULT_RECORD_WAIT_TIMEOUT	const	type_of(time.Second)
 internal	SERVER_DEFAULT_REQUEST_BYTES	alias	H1_DEFAULT_REQUEST_BYTES
 internal	SERVER_H1_BUFFER_SHARE_PERCENT	const	untyped integer
 internal	SERVER_H2_BUFFER_SHARE_PERCENT	const	untyped integer
+internal	SERVER_H2_HEAP_BYTES	const	untyped integer
 internal	SERVER_H2_PAIR_SHARE_PERCENT	const	untyped integer
 internal	SERVER_H3_CONNECTIONS_PER_EARLY_CONTROL	const	untyped integer
 internal	SERVER_H3_CONNECTIONS_PER_FLIGHT	const	untyped integer
@@ -4524,15 +4537,19 @@ internal	server_close_parked	proc	proc(s: ^Server)
 internal	server_codecs_step	proc	proc(s: ^Server) -> Resume_Result
 internal	server_combine	proc	proc(a, b: Resume_Result) -> Resume_Result
 internal	server_config_resolve	proc	proc(r: ^Runtime, config: Server_Config) -> (Server_Config, bool)
+internal	server_connection_allocator	proc	proc(conn: ^Server_Connection) -> mem.Allocator
 internal	server_connection_cancel	proc	proc(data: rawptr) -> Resume_Result
 internal	server_connection_done	proc	proc(data: rawptr)
 internal	server_connection_give	proc	proc(s: ^Server, conn: ^Server_Connection)
 internal	server_connection_h2	proc	proc(conn: ^Server_Connection) -> bool
 internal	server_connection_h2_record	proc	proc(conn: ^Server_Connection) -> ^H2_Server
+internal	server_connection_heap	proc	proc(s: ^Server, slot: [^]u8) -> []u8
+internal	server_connection_heap_bytes	proc	proc(protocols: bit_set[Protocol]) -> int
 internal	server_connection_idle	proc	proc(conn: ^Server_Connection) -> bool
 internal	server_connection_in_exchange	proc	proc(conn: ^Server_Connection) -> bool
 internal	server_connection_moved	proc	proc(conn: ^Server_Connection) -> int
 internal	server_connection_on_peer	proc	proc(conn: ^Server_Connection) -> bool
+internal	server_connection_orphan_give	proc	proc(user: rawptr)
 internal	server_connection_parked	proc	proc(conn: ^Server_Connection, result: Resume_Result)
 internal	server_connection_record_bytes	proc	proc(protocols: bit_set[Protocol], tls: bool) -> int
 internal	server_connection_resume	proc	proc(data: rawptr) -> Resume_Result
@@ -4540,12 +4557,14 @@ internal	server_connection_serve	proc	proc(conn: ^Server_Connection) -> Resume_R
 internal	server_connection_shed	proc	proc(conn: ^Server_Connection) -> bool
 internal	server_connection_shedding	proc	proc(conn: ^Server_Connection) -> bool
 internal	server_connection_shutdown	proc	proc(conn: ^Server_Connection)
-internal	server_connection_state_bytes	proc	proc(tls: bool) -> int
+internal	server_connection_state_bytes	proc	proc(protocols: bit_set[Protocol], tls: bool) -> int
+internal	server_connection_stream_bytes	proc	proc(tls: bool) -> int
 internal	server_connection_stream_slot	proc	proc(conn: ^Server_Connection) -> ^Stream_Slot
 internal	server_connection_stride	proc	proc(protocols: bit_set[Protocol], tls: bool) -> int
 internal	server_connection_take	proc	proc(s: ^Server) -> (^Server_Connection, budget.Error)
 internal	server_connection_tls_control	proc	proc(conn: ^Server_Connection) -> []u8
 internal	server_connection_unparked	proc	proc(conn: ^Server_Connection)
+internal	server_connections_state_bytes	proc	proc(needs: Server_Memory_Shape) -> i64
 internal	server_date	proc	proc(dst: []u8) -> string
 internal	server_date_cache	var	HTTP_Date_Cache
 internal	server_date_clock	proc	proc "contextless" () -> time.Time
@@ -4611,6 +4630,7 @@ internal	server_records_tend	proc	proc(s: ^Server)
 internal	server_release	proc	proc(s: ^Server)
 internal	server_request_bytes	proc	proc(request_bytes: int) -> int
 internal	server_request_headers	proc	proc(r: ^Server_Request) -> []HTTP_Header
+internal	server_secure	proc	proc(s: ^Server) -> bool
 internal	server_shed_idle	proc	proc(s: ^Server) -> int
 internal	server_stopping	proc	proc(s: ^Server) -> bool
 internal	server_stream_wait	proc	proc(r: ^Runtime, stream: ^Stream) -> (Resume_Result, Error)
@@ -4621,7 +4641,6 @@ internal	server_ticket_keys_init	alias	tls_api.server_ticket_keys_init
 internal	server_ticket_keys_init	target	proc(keys: ^Server_Ticket_Keys, max_lifetime: time.Duration = 24 * time.Hour) -> Error
 internal	server_ticket_keys_rotate	alias	tls_api.server_ticket_keys_rotate
 internal	server_ticket_keys_rotate	target	proc(keys: ^Server_Ticket_Keys, now: time.Time) -> Error
-internal	server_tls_state_bytes	proc	proc(needs: Server_Memory_Shape) -> i64
 internal	server_valid	proc	proc(s: ^Server) -> bool
 internal	server_ws_end	proc	proc(conn: ^Server_Connection)
 internal	server_ws_keep_has	proc	proc(keep: ^Server_WS_Keep, pool: ^budget.Block_Pool) -> bool

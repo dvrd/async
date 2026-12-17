@@ -1297,3 +1297,123 @@ pool_ws_bound_session_refuses_a_destroy_from_no_task :: proc(t: ^testing.T) {
 	testing.expect(t, pool_ws_echo(socket, "after"), "the session ended")
 	net.close(socket)
 }
+
+pool_h2_frame :: proc(out: ^[dynamic]u8, kind, flags: u8, stream: u32, payload: []u8) {
+	length := len(payload)
+	append(out, u8(length >> 16), u8(length >> 8), u8(length), kind, flags)
+	append(out, u8(stream >> 24), u8(stream >> 16), u8(stream >> 8), u8(stream))
+	append(out, ..payload)
+}
+
+pool_h2_read_until :: proc(c: ^Pool_Client, kind, flags: u8) -> bool {
+	buffer: [16384]u8
+	for {
+		at := 0
+		for len(c.text) - at >= 9 {
+			length := int(c.text[at]) << 16 | int(c.text[at + 1]) << 8 | int(c.text[at + 2])
+			if len(c.text) - at < 9 + length do break
+			if c.text[at + 3] == kind && c.text[at + 4] & flags == flags {
+				remove_range(&c.text, 0, at + 9 + length)
+				return true
+			}
+			at += 9 + length
+		}
+		n, error := tls_api.read(&c.conn, buffer[:])
+		if error != nil || n <= 0 {
+			return false
+		}
+		append(&c.text, ..buffer[:n])
+	}
+}
+
+pool_slot_heap :: proc(s: ^Server) -> (live, spilled: int, ok: bool) {
+	sync.lock(&s._mutex)
+	defer sync.unlock(&s._mutex)
+	if len(s._connections) != 1 {
+		return
+	}
+	heap := &s._connections[0]._heap
+	return budget.slot_heap_live(heap), sync.atomic_load(&heap.spilled), true
+}
+
+@(test)
+pool_h2_connection_over_tls_holds_no_heap_outside_its_slot :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	credentials: Pool_Credentials
+	if !pool_credentials_load(t, &credentials) {
+		return
+	}
+	defer pool_credentials_destroy(t, &credentials)
+	r: Runtime
+	if !testing.expect(t, init(&r, {workers = 1, task_capacity = 64, io_capacity = 128}) == nil) {
+		return
+	}
+	testing.expect(t, start(&r) == nil)
+	run := new(Pool_Server)
+	defer free(run)
+	run.body = transmute([]u8)string("hello")
+	run.config = {
+		tls       = Accept_TLS_Config{certificates = {credentials.store}},
+		protocols = {.HTTP1, .HTTP2},
+	}
+	if !pool_server_start(t, &r, run) {
+		return
+	}
+	defer pool_server_stop(t, &r, run)
+	stride := server_memory(&run.s).pools[SERVER_POOL_CONNECTION].stride
+	testing.expect_value(t, stride, server_connection_stride({.HTTP1, .HTTP2}, true))
+	before := server_memory(&run.s).used_bytes
+
+	c: Pool_Client
+	socket, dialed := net.dial_tcp_from_endpoint({net.IP4_Loopback, run.port})
+	if !testing.expectf(t, dialed == nil, "dial: %v", dialed) {
+		return
+	}
+	_ = net.set_option(socket, .Receive_Timeout, 10 * time.Second)
+	c.transport.socket = socket
+	config := tls_api.Config {
+		server_name = "synthetic.invalid",
+		root_cas    = credentials.roots.roots[:credentials.roots.count],
+		next_protos = []string{"h2"},
+	}
+	testing.expect(t, tls_api.client(&c.conn, net.tcp_connection(&c.transport), config) == nil)
+	handshake := tls_api.handshake_until(&c.conn, time.time_add(time.now(), 10 * time.Second))
+	if !testing.expectf(t, handshake == nil, "handshake: %v", handshake) {
+		return
+	}
+	defer pool_client_close(&c)
+	wire: [dynamic]u8
+	defer delete(wire)
+	append(&wire, ..transmute([]u8)string("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"))
+	pool_h2_frame(&wire, 4, 0, 0, nil)
+	_, _ = tls_api.write(&c.conn, wire[:])
+	testing.expect(t, pool_h2_read_until(&c, 4, 0), "the server's SETTINGS")
+	clear(&wire)
+	pool_h2_frame(&wire, 4, 1, 0, nil)
+	_, _ = tls_api.write(&c.conn, wire[:])
+	testing.expect(t, pool_h2_read_until(&c, 4, 1), "the ACK of ours")
+	time.sleep(100 * time.Millisecond)
+
+	live, spilled, found := pool_slot_heap(&run.s)
+	testing.expect(t, found, "one connection")
+	testing.expect(t, live > 0, "the connection's state lives in its slot")
+	testing.expect_value(t, spilled, 0)
+	testing.expect_value(t, server_memory(&run.s).used_bytes, before)
+
+	head := []u8{0x82, 0x87, 0x84, 0x41, 9, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'}
+	for i in 0 ..< 3 {
+		clear(&wire)
+		pool_h2_frame(&wire, 1, 5, u32(2 * i + 1), head)
+		_, _ = tls_api.write(&c.conn, wire[:])
+		testing.expectf(t, pool_h2_read_until(&c, 0, 1), "response %d", i)
+	}
+	time.sleep(100 * time.Millisecond)
+
+	live_after, spilled_after, _ := pool_slot_heap(&run.s)
+	testing.expect_value(t, spilled_after, 0)
+	testing.expect(t, live_after >= live, "the slot's heap serves the requests")
+	memory := server_memory(&run.s)
+	testing.expect_value(t, memory.used_bytes, before)
+	testing.expect_value(t, memory.pools[SERVER_POOL_TLS_RECORD].used, 0)
+	testing.expect_value(t, memory.pools[SERVER_POOL_TLS_BATCH].used, 0)
+}

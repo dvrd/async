@@ -6,13 +6,15 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed after it, so a consumer moving its pin from `v0.13.2` to the next release needs those.
 
-### An HTTP/2 connection borrows its frame scratch and header sections
+### An HTTP/2 connection's state lives in its connection slot, and its frame and header buffers are borrowed
 
 Past its TLS state, an idle HTTP/2 connection over TLS held about 49.5 KB of heap the memory plan did not count, 72.7 KB after one request: the engine's 16 KiB frame payload scratch, the first request's header section (16 KiB of octets and 128 fields) kept for the next, metadata for 8 streams and 8 control frames, and the engine's own records. At 100,000 such connections the gauge reached 109% of `memory_limit` (plan 149, defect 5).
 
 - **Frame scratch and header sections are borrowed.** A new sharded pool, `h2.buffer` (`SERVER_POOL_H2_BUFFER`, 3% of the rest, stride `h2_server_buffer_bytes`: the larger of a frame payload and a header section, 21,632 B at the defaults), lends both: the engine takes a buffer as a frame's payload begins and gives it back as the frame ends (`http2.Engine_Options.scratch`), and takes one as a header block begins and gives it back, its decoded octets wiped, once the head is delivered (`Engine_Options.sections`). With the pool empty the engine allocates and frees instead; it never waits for one, so a peer holding a frame half sent holds no record unit. An engine without sources (a client, a hand-built server) keeps its scratch and sections as before. New: `http2.Buffer_Source` (root `H2_Buffer_Source`), `hpack.section_init_borrowed`, `hpack.section_release`, `hpack.section_bytes_used`, `hpack.section_borrowed_bytes`, `H2_Server_Config.buffers`.
 - The engine reserves metadata for 2 streams (`H2_STREAMS_INITIAL`, was 8) and 4 control frames (`OUTPUT_INITIAL_FRAMES`, was 8); both still grow on demand.
-- **Hosts check:** Saba and surf: nothing to change. A server with HTTP/2 plans 3% of the rest for `h2.buffer`; the other shares are unchanged.
+- **The rest lives in the slot.** Each `server.connection` slot with HTTP/2 carries a 26,624-byte heap (`SERVER_H2_HEAP_BYTES`, `budget.Slot_Heap`: first fit, coalescing, with a fallback allocator through the gauge for what does not fit) that the HTTP/2 engine allocates from. The plan carves it per planned connection with the TLS state (`server_connection_state_bytes`). A slot whose heap is still in use when its connection ends goes back to the pool when its last block does; destroying the server before then is a fatal error.
+- Measured over TLS: an idle HTTP/2 connection uses 24,464 B of its slot's heap and holds no other heap (from 49.5 KB), 25,712 B after one request (from 72.7 KB). The slot is 43,648 B over TLS with HTTP/1.1 and HTTP/2 (from 16,896 B), all of it planned.
+- **Hosts check:** Saba and surf: nothing to change in code. With HTTP/2 enabled every connection's slot holds the HTTP/2 heap, so a zero `max_connections` derives fewer connections from the same `memory_limit`, each of which fits, and `server_memory_required` grows by 26,624 B per connection: 6,926,898,284 B for 100,000 connections over TLS with HTTP/1.1 and HTTP/2 at 4 workers (from 4,200,498,284), and 15,475 connections derived at 1 GiB.
 
 ### A TLS connection's state lives in its connection slot, and the plan carves it per connection
 
