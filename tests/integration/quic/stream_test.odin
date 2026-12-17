@@ -1191,6 +1191,7 @@ conn_flight_is_held_only_while_packets_are_in_flight :: proc(t: ^testing.T) {
 	settle(t, p)
 	testing.expect(t, p.client.flight == nil && p.server.flight == nil, "an idle pair holds no flight")
 	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
+	testing.expect_value(t, budget.block_pool_out(&store.rings), 2)
 	data: [2000]u8
 	for &v, i in data {v = u8(i)}
 	n, e := quic.write(p.client, 0, data[:], true)
