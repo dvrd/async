@@ -150,6 +150,7 @@ Recovery :: struct {
 	streams_extension:        []Recovery_Stream,
 	streams_limit:            int,
 	extend:                   proc(m: ^Recovery) -> bool,
+	packets_take:             proc(m: ^Recovery) -> bool,
 	stream_index:             Id_Index,
 	stream_active:            [STREAM_ACTIVE_WORDS]u64,
 	packet_active:            [3]u64,

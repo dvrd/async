@@ -220,7 +220,10 @@ Connection :: struct {
 	spaces:                                      ^Handshake_Spaces,
 	spaces_allocator:                            mem.Allocator,
 	discarded_spaces:                            [2][1]Recovery_Packet,
-	app_pkts:                                    [CONNECTION_PACKETS]Recovery_Packet,
+	idle_packets:                                [1]Recovery_Packet,
+	using flight:                                ^Connection_Flight,
+	flight_pool:                                 ^budget.Block_Pool,
+	flight_allocator:                            mem.Allocator,
 	model_streams:                               [STREAM_RESIDENT]Recovery_Stream,
 	streams:                                     Stream_Pool,
 	bufs:                                        [STREAM_RESIDENT]Buf,
@@ -280,11 +283,8 @@ Connection :: struct {
 	aead_sealed:                                 u64,
 	aead_sealed_phase:                           u8,
 	aead_failed:                                 u64,
-	tx:                                          [TX_FRAMES]Tx_Packet,
 	tx_active:                                   [TX_FRAMES / 64]u64,
 	tx_end, tx_used:                             int,
-	tx_order_pn:                                 [TX_ORDER]u64,
-	tx_order_slot:                               [TX_ORDER]u16,
 	tx_order_lo, tx_order_n:                     int,
 	path_response_pending:                       bool,
 	path_response_token:                         [8]u8,
@@ -563,7 +563,7 @@ connection_init :: proc(c: ^Connection, cfg: Connection_Config) -> (result: Conn
 		cfg.peer_cid,
 		c.spaces.initial_pkts[:],
 		c.spaces.handshake_pkts[:],
-		c.app_pkts[:],
+		c.idle_packets[:],
 		c.model_streams[:],
 		max_datagram,
 	); err != .None {
@@ -573,6 +573,7 @@ connection_init :: proc(c: ^Connection, cfg: Connection_Config) -> (result: Conn
 	}
 
 	stream_extension_wire(c)
+	flight_wire(c)
 
 	if err := recovery_configure(&c.model, cfg.limits); err != .None {
 		recovery_destroy(&c.model)
@@ -613,6 +614,7 @@ connection_destroy :: proc(c: ^Connection) {
 	pool_release(c)
 	spaces_release(c)
 	stream_extension_give(c)
+	flight_give(c)
 	c^ = {}
 }
 
@@ -1208,6 +1210,7 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 	if c != nil {
 		stream_extension_settle(c)
 		post_handshake_settle(c)
+		flight_settle(c)
 	}
 
 	return e
@@ -1617,6 +1620,7 @@ ingest_datagram :: proc(
 pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
 	stream_extension_settle(c)
 	post_handshake_settle(c)
+	flight_settle(c)
 	blocked := c.model.pacer_blocked && !c.model.pacer_probe
 	n, e := pump_next(c, now, dst)
 
@@ -3855,12 +3859,7 @@ reset_terminal :: proc(c: ^Connection) {
 	recovery_destroy(&c.model)
 	crypto.zero_explicit(&c.migration, size_of(c.migration))
 	spaces_release(c)
-	crypto.zero_explicit(&c.tx, size_of(c.tx))
-	c.tx_active = {}
-	c.tx_end = 0
-	c.tx_used = 0
-	c.tx_order_lo = 0
-	c.tx_order_n = 0
+	flight_give(c)
 	crypto.zero_explicit(&c.material.shared, size_of(c.material.shared))
 	c.stateless_reset = true
 }

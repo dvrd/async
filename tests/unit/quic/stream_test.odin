@@ -522,6 +522,8 @@ lost_blocked_frames_are_due_only_while_the_limit_holds :: proc(t: ^testing.T) {
 journal_keeps_its_entries_low_and_counted :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
+	testing.expect(t, flight_take(c))
+	defer flight_give(c)
 
 	for pn in 0 ..< 3 {
 		testing.expect(t, record_tx(c, {pn = u64(pn)}))
@@ -550,6 +552,8 @@ journal_keeps_its_entries_low_and_counted :: proc(t: ^testing.T) {
 retry_oldest_marks_every_frame_of_the_oldest_packet :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
+	testing.expect(t, flight_take(c))
+	defer flight_give(c)
 	cid_fixture(c)
 	c.role = .Client
 	c.model.max_data = 1000
@@ -1216,6 +1220,8 @@ Ack_Model_Stream :: struct {
 acknowledgment_frontier_agrees_with_a_byte_model :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
+	testing.expect(t, flight_take(c))
+	defer flight_give(c)
 	windows := Stream_Windows {
 		send      = ACK_MODEL_WINDOW,
 		recv      = 256,
@@ -1423,6 +1429,8 @@ acknowledgment_frontier_agrees_with_a_byte_model :: proc(t: ^testing.T) {
 acknowledgment_work_is_bounded_under_fragmented_ranges :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
+	testing.expect(t, flight_take(c))
+	defer flight_give(c)
 	pool_small(c, context.allocator)
 	defer pool_release(c)
 	b := new_record(c, 0)
@@ -1477,6 +1485,8 @@ acknowledgment_work_is_bounded_under_fragmented_ranges :: proc(t: ^testing.T) {
 acknowledgment_of_one_range_walks_only_its_entries :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
+	testing.expect(t, flight_take(c))
+	defer flight_give(c)
 
 	for pn in 0 ..< u64(TX_FRAMES) {
 		testing.expect(t, record_tx(c, {pn = pn, done = true}))
@@ -1501,6 +1511,8 @@ acknowledgment_of_one_range_walks_only_its_entries :: proc(t: ^testing.T) {
 journal_order_holds_every_entry_in_use_by_number :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
+	testing.expect(t, flight_take(c))
+	defer flight_give(c)
 	state := rand.create(20261215)
 	context.random_generator = rand.default_random_generator(&state)
 	pn: u64 = 0
@@ -1618,6 +1630,8 @@ win_count_counts_set_bits_across_blocks :: proc(t: ^testing.T) {
 acknowledged_reset_drops_the_out_of_order_count :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
+	testing.expect(t, flight_take(c))
+	defer flight_give(c)
 	pool_small(c, context.allocator)
 	defer pool_release(c)
 	b := new_record(c, 0)
@@ -1717,6 +1731,8 @@ journal_order_full_fixture :: proc(t: ^testing.T, c: ^Connection) -> (next: u64)
 journal_retry_finds_lost_entries_with_the_order_full :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
+	testing.expect(t, flight_take(c))
+	defer flight_give(c)
 	next := journal_order_full_fixture(t, c)
 	lost: [8]u64
 	n := 0
@@ -1759,6 +1775,8 @@ journal_retry_finds_lost_entries_with_the_order_full :: proc(t: ^testing.T) {
 journal_clear_after_a_rejected_0rtt_forgets_every_entry :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
+	testing.expect(t, flight_take(c))
+	defer flight_give(c)
 	c.model.initialized = true
 	c.model.packets[int(Space.Application)] = c.app_pkts[:]
 	next := journal_order_full_fixture(t, c)
@@ -1823,6 +1841,8 @@ ack_frame_of_tiny_ranges_parses_in_a_step_each :: proc(t: ^testing.T) {
 
 	c := new(Connection)
 	defer free(c)
+	testing.expect(t, flight_take(c))
+	defer flight_give(c)
 	pns: [CONNECTION_PACKETS]u64
 
 	for &pn, i in pns {
@@ -1898,6 +1918,8 @@ ack_frames_of_one_packet_place_a_bounded_number_of_runs :: proc(t: ^testing.T) {
 ack_frames_of_one_packet_keep_every_run_that_holds_a_packet :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
+	testing.expect(t, flight_take(c))
+	defer flight_give(c)
 	pns: [CONNECTION_PACKETS]u64
 
 	for &pn, i in pns {
@@ -1994,6 +2016,8 @@ used_step_walks_the_used_records_in_round_robin_order :: proc(t: ^testing.T) {
 journal_bits_follow_the_entries :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
+	testing.expect(t, flight_take(c))
+	defer flight_give(c)
 	seed := u64(0x9e3779b97f4a7c15)
 	pn := u64(0)
 

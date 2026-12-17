@@ -414,6 +414,8 @@ early_protocol_application_packet :: proc(c: ^Connection, dst, plain: []u8, pn: 
 early_ack_valid_sees_a_rejected_0rtt_run_the_parse_gave_up :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
+	testing.expect(t, flight_take(c))
+	defer flight_give(c)
 	ack_drop_fixture(t, c, []u64{10, 11, 12}, 13)
 	c.early_state.confirmed = true
 	c.early_state.first_pn = 0
@@ -445,6 +447,8 @@ early_ack_valid_sees_a_rejected_0rtt_run_the_parse_gave_up :: proc(t: ^testing.T
 early_ack_valid_bounds_of_the_rejected_numbers :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
+	testing.expect(t, flight_take(c))
+	defer flight_give(c)
 	ack_drop_fixture(t, c, []u64{12, 13, 14}, 15)
 	c.early_state.confirmed = true
 	c.early_state.first_pn = 3

@@ -1063,11 +1063,14 @@ conn_no_max_stream_data_after_the_final_size_is_known :: proc(t: ^testing.T) {
 Test_Stream_Store :: struct {
 	pool:        budget.Block_Pool,
 	rings:       budget.Block_Pool,
+	flights:     budget.Block_Pool,
 	region:      []u8,
 	ring_region: []u8,
+	flight_region: []u8,
 }
 
 TEST_STREAM_RINGS :: 8
+TEST_STREAM_FLIGHTS :: 4
 
 test_stream_store :: proc(count: int) -> ^Test_Stream_Store {
 	store := new(Test_Stream_Store)
@@ -1082,16 +1085,25 @@ test_stream_store :: proc(count: int) -> ^Test_Stream_Store {
 	store.ring_region = rings
 	ring_pool := budget.block_pool_init_fixed(&store.rings, rings, ring_bytes, TEST_STREAM_RINGS, nil)
 	assert(ring_pool == .None)
+	flight_bytes := (size_of(quic.Connection_Flight) + budget.BLOCK_ALIGNMENT - 1) &~ (budget.BLOCK_ALIGNMENT - 1)
+	flights, flights_failed := mem.alloc_bytes(TEST_STREAM_FLIGHTS * flight_bytes, budget.BLOCK_ALIGNMENT)
+	assert(flights_failed == nil)
+	store.flight_region = flights
+	flight_pool := budget.block_pool_init_fixed(&store.flights, flights, flight_bytes, TEST_STREAM_FLIGHTS, nil)
+	assert(flight_pool == .None)
 	return store
 }
 
 test_stream_store_free :: proc(store: ^Test_Stream_Store) {
 	budget.block_pool_destroy(&store.pool)
 	budget.block_pool_destroy(&store.rings)
+	budget.block_pool_destroy(&store.flights)
 	sanitizer.address_unpoison(store.region)
 	sanitizer.address_unpoison(store.ring_region)
+	sanitizer.address_unpoison(store.flight_region)
 	_ = mem.free_bytes(store.region)
 	_ = mem.free_bytes(store.ring_region)
+	_ = mem.free_bytes(store.flight_region)
 	free(store)
 }
 
@@ -1103,6 +1115,7 @@ test_store_windows :: proc(store: ^Test_Stream_Store) -> quic.Stream_Windows {
 		base   = raw_data(store.region),
 		blocks = len(store.region) / quic.STREAM_STORE_STRIDE,
 		rings  = &store.rings,
+		flights = &store.flights,
 	}
 	return windows
 }
@@ -1168,4 +1181,61 @@ conn_stalled_connection_leaves_the_store_to_a_live_one :: proc(t: ^testing.T) {
 	close_pair(live)
 	close_pair(stalled)
 	testing.expect_value(t, budget.block_pool_out(&store.pool), 0)
+}
+
+@(test)
+conn_flight_is_held_only_while_packets_are_in_flight :: proc(t: ^testing.T) {
+	store := test_stream_store(64)
+	defer test_stream_store_free(store)
+	p := open_pair(t, wide_limits(), false, test_store_windows(store))
+	settle(t, p)
+	testing.expect(t, p.client.flight == nil && p.server.flight == nil, "an idle pair holds no flight")
+	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
+	data: [2000]u8
+	for &v, i in data {v = u8(i)}
+	n, e := quic.write(p.client, 0, data[:], true)
+	testing.expect(t, n == len(data) && e == .None)
+	_, pe := post(p, p.client, {})
+	testing.expect_value(t, pe, quic.Connection_Error.None)
+	testing.expect(t, p.client.flight != nil, "a packet in flight holds the flight")
+	settle(t, p)
+	testing.expect(t, p.client.flight == nil && p.server.flight == nil, "acknowledged flights go back")
+	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
+	got: [2000]u8
+	r, fin, re := quic.read(p.server, 0, got[:])
+	testing.expect(t, re == .None && fin && r == len(data))
+	testing.expect(t, string(got[:]) == string(data[:]))
+	close_pair(p)
+}
+
+@(test)
+conn_a_send_with_no_flight_to_be_had_waits_for_one :: proc(t: ^testing.T) {
+	store := test_stream_store(64)
+	defer test_stream_store_free(store)
+	p := open_pair(t, wide_limits(), false, test_store_windows(store))
+	settle(t, p)
+	held: [TEST_STREAM_FLIGHTS][^]u8
+	for &block in held {
+		taken, failed := budget.block_take(&store.flights)
+		testing.expect_value(t, failed, nil)
+		block = taken
+	}
+	data: [2000]u8
+	for &v, i in data {v = u8(i * 7)}
+	n, e := quic.write(p.client, 0, data[:], true)
+	testing.expect(t, n == len(data) && e == .None)
+	sent, pe := post(p, p.client, {})
+	testing.expect_value(t, sent, 0)
+	testing.expect_value(t, pe, quic.Connection_Error.Capacity)
+	testing.expect(t, p.client.flight == nil && p.client.phase == .Established)
+	for block in held {
+		budget.block_give(&store.flights, block)
+	}
+	settle(t, p)
+	got: [2000]u8
+	r, fin, re := quic.read(p.server, 0, got[:])
+	testing.expect(t, re == .None && fin && r == len(data), "the held data is sent once a flight is free")
+	testing.expect(t, string(got[:]) == string(data[:]))
+	testing.expect(t, p.client.flight == nil, "and the flight goes back")
+	close_pair(p)
 }

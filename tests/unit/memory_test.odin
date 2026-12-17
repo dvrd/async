@@ -334,6 +334,10 @@ server_memory_plan_reserves_a_floor_per_h3_connection :: proc(t: ^testing.T) {
 	testing.expect(t, post_handshakes.count > 0, "post-handshake buffers are planned")
 	testing.expect(t, post_handshakes.stride >= size_of(quic.Post_Handshake_Buffers))
 	testing.expect(t, post_handshakes.count < 100_000, "not one per connection")
+	flights := plan.specs[SERVER_POOL_QUIC_FLIGHT]
+	testing.expect(t, flights.count > 0, "flights are planned")
+	testing.expect(t, flights.stride >= size_of(quic.Connection_Flight))
+	testing.expect(t, flights.count < 100_000, "not one per connection")
 	floors := 100_000 * quic.STREAM_FLOOR_BLOCKS
 	testing.expect(t, plan.specs[SERVER_POOL_QUIC_STREAM].count >= floors, "a floor each")
 	testing.expect_value(t, server_memory_plan(required - 1, needs).shortfall_bytes, i64(1))

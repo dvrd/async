@@ -473,6 +473,10 @@ recovery_emit :: proc(
 
 	packet_index := -1
 
+	if in_flight && req.space == .Application && m.packets_take != nil && !m.packets_take(m) {
+		return 0, .Capacity
+	}
+
 	if in_flight {
 		packet_index = free_packet(m, int(req.space))
 		if packet_index < 0 {

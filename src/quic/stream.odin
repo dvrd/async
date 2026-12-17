@@ -96,7 +96,7 @@ adopt_established :: proc(
 		cfg.peer_cid,
 		initial_pkts,
 		handshake_pkts,
-		c.app_pkts[:],
+		c.idle_packets[:],
 		c.model_streams[:],
 		size,
 	); e != .None {
@@ -104,6 +104,7 @@ adopt_established :: proc(
 	}
 
 	stream_extension_wire(c)
+	flight_wire(c)
 
 	if e := recovery_configure(&c.model, cfg.limits); e != .None {
 		recovery_destroy(&c.model)
@@ -560,7 +561,7 @@ journal_lost :: proc(c: ^Connection, lost: []u64) {
 sync_tx :: proc(c: ^Connection) {
 	held: Packet_Set
 
-	for p in c.app_pkts {
+	for p in c.model.packets[int(Space.Application)] {
 		if p.active {
 			packet_set_add(&held, p.number)
 		}
@@ -798,7 +799,7 @@ when ODIN_TEST {
 	journal_unheld :: proc(c: ^Connection) -> int {
 		held: Packet_Set
 
-		for p in c.app_pkts {
+		for p in c.model.packets[int(Space.Application)] {
 			if p.active {
 				packet_set_add(&held, p.number)
 			}
@@ -829,7 +830,7 @@ when ODIN_TEST {
 }
 
 record_tx :: proc(c: ^Connection, t: Tx_Packet) -> bool {
-	if c.tx_used == len(c.tx) {
+	if c.tx_used == TX_FRAMES || !flight_take(c) {
 		return false
 	}
 
@@ -866,7 +867,122 @@ TX_ORDER :: 2 * TX_FRAMES
 #assert(K_MAX_DATAGRAM < 1 << 16)
 #assert(size_of(Tx_Packet) == 40)
 
+Connection_Flight :: struct {
+	app_pkts:      [CONNECTION_PACKETS]Recovery_Packet,
+	tx:            [TX_FRAMES]Tx_Packet,
+	tx_order_pn:   [TX_ORDER]u64,
+	tx_order_slot: [TX_ORDER]u16,
+}
+
+flight_wire :: proc(c: ^Connection) {
+	c.model.packets_take = flight_packets_take
+}
+
+flight_packets_take :: proc(m: ^Recovery) -> bool {
+	return flight_take(container_of(m, Connection, "model"))
+}
+
+flight_take :: proc(c: ^Connection) -> bool {
+	if c.flight != nil {
+		return true
+	}
+
+	flight: ^Connection_Flight
+
+	if pool := c.streams.store.flights; pool != nil {
+		block, failed := budget.block_take(pool)
+
+		if failed != nil {
+			return false
+		}
+
+		mem.zero(block, size_of(budget.Block_Link))
+		flight = cast(^Connection_Flight)block
+		c.flight_pool = pool
+	} else {
+		allocator := c.streams.allocator
+
+		if allocator.procedure == nil {
+			allocator = context.allocator
+		}
+
+		made, failed := new(Connection_Flight, allocator)
+
+		if failed != nil {
+			return false
+		}
+
+		flight = made
+		c.flight_allocator = allocator
+	}
+
+	when ODIN_TEST {
+		assert(flight_zero(flight))
+	}
+
+	for &p in flight.app_pkts {
+		p.stream_slot = -1
+	}
+
+	assert(c.model.packet_active[int(Space.Application)] == 0)
+	c.flight = flight
+	c.model.packets[int(Space.Application)] = flight.app_pkts[:]
+
+	return true
+}
+
+flight_settle :: proc(c: ^Connection) {
+	if c.flight == nil { return }
+	if c.model.packet_active[int(Space.Application)] != 0 { return }
+	if c.tx_used > 0 { return }
+
+	flight_give(c)
+}
+
+flight_give :: proc(c: ^Connection) {
+	flight := c.flight
+
+	if flight == nil {
+		return
+	}
+
+	c.flight = nil
+	c.model.packets[int(Space.Application)] = c.idle_packets[:]
+	c.model.order_n[int(Space.Application)] = 0
+	c.tx_active = {}
+	c.tx_end = 0
+	c.tx_used = 0
+	c.tx_order_lo = 0
+	c.tx_order_n = 0
+	mem.zero(flight, size_of(Connection_Flight))
+
+	if pool := c.flight_pool; pool != nil {
+		budget.block_give(pool, cast([^]u8)flight)
+	} else {
+		free(flight, c.flight_allocator)
+	}
+
+	c.flight_pool = nil
+	c.flight_allocator = {}
+}
+
+flight_zero :: proc(flight: ^Connection_Flight) -> bool {
+	bytes := (cast([^]u8)flight)[:size_of(Connection_Flight)]
+
+	for b in bytes {
+		if b != 0 {
+			return false
+		}
+	}
+
+	return true
+}
+
 journal :: proc(c: ^Connection) -> []Tx_Packet {
+	if c.flight == nil {
+		return nil
+	}
+
 	return c.tx[:c.tx_end]
 }
 
@@ -895,8 +1011,8 @@ journal_trim :: proc(c: ^Connection) {
 }
 
 journal_clear :: proc(c: ^Connection) {
-	for &t in c.tx {
-		t = {}
+	if c.flight != nil {
+		mem.zero_slice(c.tx[:])
 	}
 
 	c.tx_active = {}
@@ -1345,7 +1461,7 @@ send_path_response :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connect
 }
 
 journal_free :: proc(c: ^Connection) -> int {
-	return len(c.tx) - c.tx_used
+	return TX_FRAMES - c.tx_used
 }
 
 journal_room :: proc(c: ^Connection) -> bool {
@@ -1353,7 +1469,7 @@ journal_room :: proc(c: ^Connection) -> bool {
 		assert(c.model.closed || journal_unheld(c) == 0, "an entry of a lost packet was kept")
 	}
 
-	return c.tx_used < len(c.tx)
+	return c.tx_used < TX_FRAMES
 }
 
 stream_frame_room :: proc(c: ^Connection, dst, used: int, id, offset: u64) -> int {
@@ -1588,6 +1704,7 @@ Stream_Store :: struct {
 	rings:      ^budget.Block_Pool,
 	extensions: ^budget.Block_Pool,
 	post_handshakes: ^budget.Block_Pool,
+	flights:    ^budget.Block_Pool,
 }
 
 STREAM_STORE_STRIDE :: POOL_BLOCK + POOL_BLOCK / 4
@@ -1744,6 +1861,10 @@ pool_setup :: proc(c: ^Connection, w: Stream_Windows, recv_max_data: u64) -> Con
 
 	if w.store.post_handshakes != nil {
 		if w.store.post_handshakes.block_bytes < size_of(Post_Handshake_Buffers) { return .Invalid }
+	}
+
+	if w.store.flights != nil {
+		if w.store.flights.block_bytes < size_of(Connection_Flight) { return .Invalid }
 	}
 
 	p := &c.streams

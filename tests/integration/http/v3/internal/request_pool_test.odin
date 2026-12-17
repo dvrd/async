@@ -21,6 +21,8 @@ Pool_Test_Blocks :: struct {
 	extension_region: []u8,
 	connections: budget.Block_Pool,
 	connection_region: []u8,
+	flights: budget.Block_Pool,
+	flight_region: []u8,
 	region:  []u8,
 	regions: []u8,
 	stream_region: []u8,
@@ -31,6 +33,7 @@ POOL_TEST_STREAM_BLOCKS :: 2048
 POOL_TEST_STREAM_RINGS :: 64
 POOL_TEST_EXTENSIONS :: 4
 POOL_TEST_CONNECTIONS :: 4
+POOL_TEST_FLIGHTS :: 4
 
 pool_test_blocks :: proc(count: int) -> ^Pool_Test_Blocks {
 	stride := request_block_bytes(listener_config_default())
@@ -92,6 +95,16 @@ pool_test_blocks :: proc(count: int) -> ^Pool_Test_Blocks {
 		nil,
 	)
 	assert(connections_made == .None)
+	flight_bytes := (size_of(quic.Connection_Flight) + budget.BLOCK_ALIGNMENT - 1) &~ (budget.BLOCK_ALIGNMENT - 1)
+	flights, flights_failed := mem.alloc_bytes(
+		POOL_TEST_FLIGHTS * flight_bytes,
+		budget.BLOCK_ALIGNMENT,
+		runtime.heap_allocator(),
+	)
+	assert(flights_failed == nil)
+	blocks.flight_region = flights
+	flights_made := budget.block_pool_init_fixed(&blocks.flights, flights, flight_bytes, POOL_TEST_FLIGHTS, nil)
+	assert(flights_made == .None)
 	return blocks
 }
 
@@ -108,6 +121,9 @@ pool_test_blocks_free :: proc(blocks: ^Pool_Test_Blocks) {
 	budget.block_pool_destroy(&blocks.rings)
 	budget.block_pool_destroy(&blocks.extensions)
 	budget.block_pool_destroy(&blocks.connections)
+	budget.block_pool_destroy(&blocks.flights)
+	sanitizer.address_unpoison(blocks.flight_region)
+	_ = mem.free_bytes(blocks.flight_region, runtime.heap_allocator())
 	sanitizer.address_unpoison(blocks.connection_region)
 	_ = mem.free_bytes(blocks.connection_region, runtime.heap_allocator())
 	sanitizer.address_unpoison(blocks.extension_region)
@@ -139,6 +155,7 @@ pool_test_listen :: proc(t: ^testing.T, server: ^Abuse_Server, store: ^tls.Certi
 		blocks = POOL_TEST_STREAM_BLOCKS,
 		rings  = &blocks.rings,
 		extensions = &blocks.extensions,
+		flights = &blocks.flights,
 	}
 	server.listener.config.connection_pool = &blocks.connections
 	port, ok := listener_listen(&server.listener)

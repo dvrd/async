@@ -1964,6 +1964,7 @@ conn_handshake_ack_leaves_application_frames_unacknowledged :: proc(t: ^testing.
 	testing.expect_value(t, ce, .None)
 	testing.expect(t, p.client.model.spaces[1].next_send > 0, "the client sent no Handshake packet")
 	testing.expect_value(t, p.client.model.spaces[2].next_send, 0)
+	testing.expect(t, quic.flight_take(p.client))
 	p.client.app_pkts[0] = {
 		active      = true,
 		number      = 0,
@@ -1977,7 +1978,7 @@ conn_handshake_ack_leaves_application_frames_unacknowledged :: proc(t: ^testing.
 	testing.expect_value(t, quic.ingest(p.client, us(p.link.now), 2, packet[:n]), .None)
 	held := false
 
-	for tx in p.client.tx {
+	for tx in quic.journal(p.client) {
 		held = held || tx.active && tx.pn == 0 && tx.n == 4
 	}
 
@@ -3599,7 +3600,7 @@ conn_multi_stream_packets_survive_loss_and_reordering :: proc(t: ^testing.T) {
 	}
 
 	shared_pn :: proc(c: ^quic.Connection) -> (pn: u64, frames: int) {
-		for tx in c.tx {
+		for tx in quic.journal(c) {
 			if tx.active && tx.pn >= pn {
 				if tx.pn > pn {
 					frames = 0
@@ -3668,9 +3669,11 @@ conn_multi_stream_packets_survive_loss_and_reordering :: proc(t: ^testing.T) {
 		testing.expectf(t, b == nil || b.fin_acked && b.n == 0, "stream %d: not acknowledged", id)
 	}
 
-	for tx in p.client.tx {
+	for tx in quic.journal(p.client) {
 		testing.expect(t, !tx.active, "the journal still holds a frame")
 	}
+
+	testing.expect(t, p.client.flight == nil, "the acknowledged flight was given back")
 }
 
 @(test)
