@@ -792,7 +792,10 @@ h2_respond_bytes :: proc(
 			return false, nil
 		}
 
-		if len(body) > st.arena.pool.block_bytes - budget.ARENA_BLOCK_HEADER {
+		pool := st.arena.pool
+		room := pool.large.block_bytes if pool.large != nil else pool.block_bytes
+
+		if len(body) > room - budget.ARENA_BLOCK_HEADER {
 			return false, nil
 		}
 

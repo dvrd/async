@@ -299,9 +299,7 @@ heap_count_h2c_requests :: proc(c: ^Heap_Count_H2c, count, batch: int, block: []
 	return true
 }
 
-@(test)
-heap_count_h2c_requests_allocate_nothing_once_warm :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+heap_count_h2c_serve :: proc(t: ^testing.T, body: []u8) -> (allocations: int, served: bool) {
 	r: Runtime
 	if !testing.expect(t, init(&r, {workers = 1, task_capacity = 64, io_capacity = 128}) == nil) {
 		return
@@ -309,7 +307,7 @@ heap_count_h2c_requests_allocate_nothing_once_warm :: proc(t: ^testing.T) {
 	testing.expect(t, start(&r) == nil)
 	run := new(Pool_Server)
 	defer free(run)
-	run.body = transmute([]u8)string("hello")
+	run.body = body
 	run.config = {protocols = {.HTTP2}}
 	if !pool_server_start(t, &r, run) {
 		return
@@ -323,8 +321,25 @@ heap_count_h2c_requests_allocate_nothing_once_warm :: proc(t: ^testing.T) {
 	block := []u8{0x82, 0x86, 0x84, 0x41, 0x01, 'a', 0x0f, 0x2b, 0x01, 'h'}
 	testing.expect(t, heap_count_h2c_requests(&c, 256, 16, block), "the warm-up fills the tables")
 	heap_count_begin(run.worker)
-	served := heap_count_h2c_requests(&c, 320, 16, block)
-	allocations := heap_count_end()
+	served = heap_count_h2c_requests(&c, 320, 16, block)
+	allocations = heap_count_end()
+	return
+}
+
+@(test)
+heap_count_h2c_requests_allocate_nothing_once_warm :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	allocations, served := heap_count_h2c_serve(t, transmute([]u8)string("hello"))
 	testing.expect(t, served, "320 requests served")
 	testing.expectf(t, allocations == 0, "%d heap allocations on the worker for 320 requests", allocations)
+}
+
+@(test)
+heap_count_h2c_16k_answers_allocate_nothing_once_warm :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	body := make([]u8, 16 * 1024)
+	defer delete(body)
+	allocations, served := heap_count_h2c_serve(t, body)
+	testing.expect(t, served, "320 requests of 16 KiB served")
+	testing.expectf(t, allocations == 0, "%d heap allocations on the worker for 320 answers of 16 KiB", allocations)
 }

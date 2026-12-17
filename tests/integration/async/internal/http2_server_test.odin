@@ -428,7 +428,7 @@ h2_server_writes_while_a_handler_keeps_yielding :: proc(t: ^testing.T) {
 	h2s_yield_case(t, short)
 }
 
-H2S_MOVED_BODY :: 12345
+H2S_MOVED_BODY :: H1_DEFAULT_REQUEST_BYTES + 12345
 H2S_INLINE_BODY :: 1234
 
 H2S_Moved_End :: enum {
@@ -495,7 +495,7 @@ H2S_RESET :: "\x00\x00\x04\x03\x00\x00\x00\x00\x01\x00\x00\x00\x08"
 h2s_moved_case :: proc(t: ^testing.T, end: H2S_Moved_End, size := H2S_MOVED_BODY) {
 	run := new(H2S_Moved_Run)
 	run.size = size
-	inline := size == H2S_INLINE_BODY
+	inline := size != H2S_MOVED_BODY
 	defer free(run)
 	defer delete(run.live)
 	testing.expect(t, init(&run.r, {workers = 1, task_capacity = 16, io_capacity = 32}) == nil)
@@ -635,8 +635,13 @@ h2s_moved_held :: proc(run: ^H2S_Moved_Run, inline: bool, want: int) -> int {
 
 	began := time.tick_now()
 	for {
-		used := server_memory(&run.s).pools[SERVER_POOL_REQUEST_BLOCK].used
-		if used == want || time.tick_since(began) > 5 * time.Second {
+		memory := server_memory(&run.s)
+		used := memory.pools[SERVER_POOL_REQUEST_BLOCK].used
+		large := memory.pools[SERVER_POOL_REQUEST_LARGE].used
+		if used == want && (want > 0 || large == 0) {
+			return used
+		}
+		if time.tick_since(began) > 5 * time.Second {
 			return used
 		}
 		time.sleep(time.Millisecond)
@@ -644,7 +649,7 @@ h2s_moved_held :: proc(run: ^H2S_Moved_Run, inline: bool, want: int) -> int {
 }
 
 @(test)
-h2_server_sends_a_one_frame_body_without_a_second_copy :: proc(t: ^testing.T) {
+h2_server_sends_a_moved_body_without_a_second_copy :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	h2s_moved_case(t, .Read)
 }
@@ -660,6 +665,14 @@ h2_server_frees_a_moved_body_on_reset_and_close :: proc(t: ^testing.T) {
 h2_server_sends_a_small_body_from_its_request_block :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	h2s_moved_case(t, .Read, H2S_INLINE_BODY)
+}
+
+@(test)
+h2_server_sends_a_body_past_a_block_from_a_large_request_block :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	h2s_moved_case(t, .Read, 20000)
+	h2s_moved_case(t, .Reset, 20000)
+	h2s_moved_case(t, .Close, 20000)
 }
 
 @(test)
