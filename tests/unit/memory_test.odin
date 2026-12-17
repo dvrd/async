@@ -318,6 +318,8 @@ server_memory_plan_reserves_a_floor_per_h3_connection :: proc(t: ^testing.T) {
 	testing.expect_value(t, needs.h3_connections, 100_000)
 	ring := quic.stream_ring_bytes(http3.SEND_STREAM_WINDOW, http3.RECEIVE_STREAM_WINDOW)
 	each := i64(quic.STREAM_FLOOR_BLOCKS * quic.STREAM_STORE_STRIDE + ring)
+	each += i64(server_h3_connection_bytes())
+	testing.expect(t, server_h3_connection_bytes() >= size_of(http3.Live))
 	testing.expect_value(t, server_h3_floor_bytes(needs), 100_000 * each)
 	least := needs
 	least.h3_connections = 0
@@ -326,6 +328,8 @@ server_memory_plan_reserves_a_floor_per_h3_connection :: proc(t: ^testing.T) {
 	plan := server_memory_plan(required, needs)
 	testing.expect_value(t, plan.shortfall_bytes, i64(0))
 	testing.expect(t, plan.specs[SERVER_POOL_QUIC_RING].count >= 100_000, "a ring group each")
+	testing.expect_value(t, plan.specs[SERVER_POOL_H3_CONNECTION].count, 100_000)
+	testing.expect(t, plan.specs[SERVER_POOL_QUIC_EXTENSION].count > 0, "extensions are planned")
 	floors := 100_000 * quic.STREAM_FLOOR_BLOCKS
 	testing.expect(t, plan.specs[SERVER_POOL_QUIC_STREAM].count >= floors, "a floor each")
 	testing.expect_value(t, server_memory_plan(required - 1, needs).shortfall_bytes, i64(1))

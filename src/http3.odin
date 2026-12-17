@@ -86,6 +86,8 @@ H3_Request_Pools :: struct {
 	pages:     budget.Sharded_Pool,
 	streams:   budget.Sharded_Pool,
 	rings:     budget.Sharded_Pool,
+	connections: budget.Sharded_Pool,
+	extensions: budget.Sharded_Pool,
 	region:    []u8,
 	storage:   []budget.Block_Pool,
 	allocator: mem.Allocator,
@@ -103,11 +105,15 @@ h3_request_pools_init :: proc(
 	streams: []u8,
 	rings: []u8,
 	ring_stride: int,
+	connections: []u8,
+	connection_stride: int,
+	extensions: []u8,
+	extension_stride: int,
 	allocator: mem.Allocator,
 ) -> budget.Error {
 	assert(workers > 0)
 	assert(stride % budget.BLOCK_ALIGNMENT == 0)
-	storage := make([]budget.Block_Pool, 4 * workers, allocator) or_return
+	storage := make([]budget.Block_Pool, 6 * workers, allocator) or_return
 	p^ = { storage = storage, allocator = allocator, gauge = gauge, region = streams }
 	initialized := budget.sharded_pool_init(
 		&p.requests,
@@ -142,8 +148,28 @@ h3_request_pools_init :: proc(
 			&p.rings,
 			rings,
 			ring_stride,
-			storage[3 * workers:],
+			storage[3 * workers:4 * workers],
 			len(rings) / ring_stride,
+		)
+	}
+
+	if initialized == .None && len(connections) > 0 {
+		initialized = budget.sharded_pool_init(
+			&p.connections,
+			connections,
+			connection_stride,
+			storage[4 * workers:5 * workers],
+			len(connections) / connection_stride,
+		)
+	}
+
+	if initialized == .None && len(extensions) > 0 {
+		initialized = budget.sharded_pool_init(
+			&p.extensions,
+			extensions,
+			extension_stride,
+			storage[5 * workers:],
+			len(extensions) / extension_stride,
 		)
 	}
 
@@ -154,6 +180,7 @@ h3_request_pools_init :: proc(
 	}
 
 	p.counted = i64(len(requests) + len(pages) + len(streams) + len(rings))
+	p.counted += i64(len(connections) + len(extensions))
 	sync.atomic_add(&gauge.shards[0].bytes, p.counted)
 	return nil
 }
@@ -173,6 +200,14 @@ h3_request_pools_destroy :: proc(p: ^H3_Request_Pools) {
 		budget.sharded_pool_destroy(&p.rings)
 	}
 
+	if p.connections.pools != nil {
+		budget.sharded_pool_destroy(&p.connections)
+	}
+
+	if p.extensions.pools != nil {
+		budget.sharded_pool_destroy(&p.extensions)
+	}
+
 	sync.atomic_sub(&p.gauge.shards[0].bytes, p.counted)
 	delete(p.storage, p.allocator)
 	p^ = {}
@@ -184,9 +219,10 @@ h3_request_pool_of :: proc(
 ) -> (
 	requests, pages: ^budget.Block_Pool,
 	streams: quic.Stream_Store,
+	connections: ^budget.Block_Pool,
 ) {
 	if p == nil || p.storage == nil {
-		return nil, nil, {}
+		return nil, nil, {}, nil
 	}
 
 	assert(worker >= 1)
@@ -204,7 +240,15 @@ h3_request_pool_of :: proc(
 		streams.rings = &p.rings.pools[worker - 1]
 	}
 
-	return &p.requests.pools[worker - 1], &p.pages.pools[worker - 1], streams
+	if p.streams.pools != nil && p.extensions.pools != nil {
+		streams.extensions = &p.extensions.pools[worker - 1]
+	}
+
+	if p.connections.pools != nil {
+		connections = &p.connections.pools[worker - 1]
+	}
+
+	return &p.requests.pools[worker - 1], &p.pages.pools[worker - 1], streams, connections
 }
 
 h3_record_request_bytes :: proc(config: H3_Server_Config) -> int {
@@ -422,7 +466,7 @@ h3_server_open :: proc(
 		live.early_request_data = l
 	}
 
-	live.request_pool, live.page_pool, live.stream_store = h3_request_pool_of(
+	live.request_pool, live.page_pool, live.stream_store, live.connection_pool = h3_request_pool_of(
 		settings.request_pools,
 		int(task.affinity_worker),
 	)

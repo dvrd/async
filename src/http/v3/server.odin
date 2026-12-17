@@ -139,6 +139,7 @@ Live_Config :: struct {
 	request_pool:            ^budget.Block_Pool,
 	page_pool:               ^budget.Block_Pool,
 	stream_store:            quic.Stream_Store,
+	connection_pool:         ^budget.Block_Pool,
 	max_connections_per_address: int,
 	retry_above:             int,
 	receive_buffer_bytes:    int,
@@ -224,6 +225,10 @@ live_config_valid :: proc(config: Live_Config) -> bool {
 
 request_pool_valid :: proc(config: Live_Config) -> bool {
 	if config.request_pool != nil && config.request_pool.block_bytes < request_block_bytes(config) {
+		return false
+	}
+
+	if config.connection_pool != nil && config.connection_pool.block_bytes < size_of(Live) {
 		return false
 	}
 
@@ -618,6 +623,7 @@ Live :: struct {
 	on_request_user:                                           rawptr,
 	on_request_release:                                        Request_Release,
 	allocator:                                                 mem.Allocator,
+	home:                                                      ^budget.Block_Pool,
 	using handshake:                                           ^Live_Handshake,
 	client_scid:                                               [20]u8,
 	client_scid_len:                                           int,
@@ -3210,7 +3216,7 @@ server_evict :: proc(user: rawptr, conn: ^quic.Server_Conn) {
 	}
 
 	live_close(p)
-	free(p)
+	live_free(p)
 }
 
 live_goaway_now :: proc(p: ^Live) {
@@ -3496,9 +3502,9 @@ server_accept :: proc(
 	reserved: bool,
 ) -> ^quic.Server_Conn {
 	s := cast(^Server)user
-	p, allocation := new(Live)
+	p := live_new(s.config.connection_pool)
 
-	if allocation != nil {
+	if p == nil {
 		listener_release_reservation(s, reserved)
 		return nil
 	}
@@ -3521,11 +3527,47 @@ server_accept :: proc(
 
 	if !live_prepare(p) {
 		live_close(p)
-		free(p)
+		live_free(p)
 		return nil
 	}
 
 	return &p.conn
+}
+
+live_new :: proc(pool: ^budget.Block_Pool) -> ^Live {
+	if pool == nil {
+		p, failed := new(Live)
+
+		if failed != nil {
+			return nil
+		}
+
+		return p
+	}
+
+	block, failed := budget.block_take(pool)
+
+	if failed != nil {
+		return nil
+	}
+
+	assert(pool.block_bytes >= size_of(Live))
+	mem.zero(block, size_of(Live))
+	p := cast(^Live)block
+	p.home = pool
+
+	return p
+}
+
+live_free :: proc(p: ^Live) {
+	pool := p.home
+
+	if pool == nil {
+		free(p)
+		return
+	}
+
+	budget.block_give(pool, cast([^]u8)p)
 }
 
 server_bound :: proc(conn: ^quic.Server_Conn) {
@@ -3660,7 +3702,7 @@ listener_close :: proc(s: ^Server) {
 		}
 
 		live_close(p)
-		free(p)
+		live_free(p)
 		c = nil
 	}
 
@@ -3999,7 +4041,7 @@ server_service_one :: proc(s: ^Server, i: int, now: i64, complete: bool) {
 		server_ready_forget(s, p)
 		quic.listener_slot_leave(&s.ln, i)
 		live_close(p)
-		free(p)
+		live_free(p)
 		return
 	}
 

@@ -19,6 +19,8 @@ Pool_Test_Blocks :: struct {
 	rings:   budget.Block_Pool,
 	extensions: budget.Block_Pool,
 	extension_region: []u8,
+	connections: budget.Block_Pool,
+	connection_region: []u8,
 	region:  []u8,
 	regions: []u8,
 	stream_region: []u8,
@@ -28,6 +30,7 @@ Pool_Test_Blocks :: struct {
 POOL_TEST_STREAM_BLOCKS :: 2048
 POOL_TEST_STREAM_RINGS :: 64
 POOL_TEST_EXTENSIONS :: 4
+POOL_TEST_CONNECTIONS :: 4
 
 pool_test_blocks :: proc(count: int) -> ^Pool_Test_Blocks {
 	stride := request_block_bytes(listener_config_default())
@@ -73,6 +76,22 @@ pool_test_blocks :: proc(count: int) -> ^Pool_Test_Blocks {
 		nil,
 	)
 	assert(extensions_made == .None)
+	connection_bytes := (size_of(Live) + budget.BLOCK_ALIGNMENT - 1) &~ (budget.BLOCK_ALIGNMENT - 1)
+	connections, connections_failed := mem.alloc_bytes(
+		POOL_TEST_CONNECTIONS * connection_bytes,
+		budget.BLOCK_ALIGNMENT,
+		runtime.heap_allocator(),
+	)
+	assert(connections_failed == nil)
+	blocks.connection_region = connections
+	connections_made := budget.block_pool_init_fixed(
+		&blocks.connections,
+		connections,
+		connection_bytes,
+		POOL_TEST_CONNECTIONS,
+		nil,
+	)
+	assert(connections_made == .None)
 	return blocks
 }
 
@@ -88,6 +107,9 @@ pool_test_blocks_free :: proc(blocks: ^Pool_Test_Blocks) {
 	budget.block_pool_destroy(&blocks.streams)
 	budget.block_pool_destroy(&blocks.rings)
 	budget.block_pool_destroy(&blocks.extensions)
+	budget.block_pool_destroy(&blocks.connections)
+	sanitizer.address_unpoison(blocks.connection_region)
+	_ = mem.free_bytes(blocks.connection_region, runtime.heap_allocator())
 	sanitizer.address_unpoison(blocks.extension_region)
 	_ = mem.free_bytes(blocks.extension_region, runtime.heap_allocator())
 	sanitizer.address_unpoison(blocks.ring_region)
@@ -118,6 +140,7 @@ pool_test_listen :: proc(t: ^testing.T, server: ^Abuse_Server, store: ^tls.Certi
 		rings  = &blocks.rings,
 		extensions = &blocks.extensions,
 	}
+	server.listener.config.connection_pool = &blocks.connections
 	port, ok := listener_listen(&server.listener)
 	assert(ok)
 	return port
@@ -260,6 +283,7 @@ h3_requests_allocate_nothing_once_warm :: proc(t: ^testing.T) {
 	testing.expect(t, blocks.streams.stats.reused > 0, "the stream blocks did not come from the store")
 	testing.expect(t, blocks.rings.stats.reused > 0, "the stream rings did not come from the store")
 	testing.expect(t, blocks.extensions.stats.reused > 0, "the stream extensions did not come from the store")
+	testing.expect_value(t, budget.block_pool_out(&blocks.connections), 1)
 }
 
 @(test)
