@@ -1981,9 +1981,7 @@ server_records_tend :: proc(s: ^Server) {
 			continue
 		}
 
-		since := sync.atomic_load(&conn._records.wait_since)
-
-		if since != 0 && now - since > limit {
+		if tls_record_wait_overdue(&conn._records, now, limit) {
 			if cancel(s._runtime, &conn.task) == nil {
 				sync.atomic_add(&s._record_wait_cuts, 1)
 			}

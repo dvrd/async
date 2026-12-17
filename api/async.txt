@@ -3246,6 +3246,7 @@ internal	TLS_Record_Source.runtime	field	^Runtime
 internal	TLS_Record_Source.task	field	^Task
 internal	TLS_Record_Source.ungauged	field	int
 internal	TLS_Record_Source.wait_since	field	i64
+internal	TLS_Record_Source.wait_woken	field	bool
 internal	TLS_Record_Source.wait_begun	field	proc(user: rawptr, begins: bool)
 internal	TLS_Record_Source.wait_admit	field	proc(user: rawptr) -> bool
 internal	TLS_Record_Source.admitted	field	bool
@@ -4663,6 +4664,7 @@ internal	tls_record_unit_take	proc	proc(source: ^TLS_Record_Source) -> bool
 internal	tls_record_unstand	proc	proc(records: TLS_Records)
 internal	tls_record_wait	proc	proc(user: rawptr, size, count: int) -> TLS_Record_Wait
 internal	tls_record_wait_end	proc	proc(source: ^TLS_Record_Source)
+internal	tls_record_wait_overdue	proc	proc(source: ^TLS_Record_Source, now, limit: i64) -> bool
 internal	unregister	alias	rt.unregister
 internal	unregister	target	proc(r: ^Runtime, task: ^Task) -> Error
 internal	wait_datagram	alias	rt.wait_datagram

@@ -3,6 +3,7 @@ package async
 import "base:sanitizer"
 import "core:mem"
 import "core:testing"
+import "core:time"
 import "budget"
 import rt "runtime"
 
@@ -30,6 +31,19 @@ tls_records_test_pool :: proc(
 	)
 	testing.expect_value(t, initialized, nil)
 	return region
+}
+
+@(test)
+tls_record_wait_is_overdue_until_woken :: proc(t: ^testing.T) {
+	source: TLS_Record_Source
+	limit := i64(10 * time.Second)
+	testing.expect(t, !tls_record_wait_overdue(&source, 2 * limit, limit), "no wait")
+	source.wait_since = 1
+	testing.expect(t, !tls_record_wait_overdue(&source, limit, limit), "not yet")
+	testing.expect(t, tls_record_wait_overdue(&source, limit + 2, limit), "past the limit")
+	testing.expect(t, !tls_record_source_wake(&source), "no task to wake")
+	testing.expect(t, source.wait_woken, "woken")
+	testing.expect(t, !tls_record_wait_overdue(&source, 2 * limit, limit), "its unit handed to it")
 }
 
 @(test)

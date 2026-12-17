@@ -1002,6 +1002,57 @@ server_records_tend_scans_once_per_period :: proc(t: ^testing.T) {
 }
 
 @(test)
+server_records_tend_cuts_an_overdue_waiter_but_not_a_woken_one :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 4, io_capacity = 4}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	s := new(Server)
+	defer free(s)
+	s._runtime = &r
+	s._config.record_wait_timeout = time.Second
+	gauge: Load_Gauge
+	region := tls_records_test_pool(t, &s._records, &gauge, TLS_UNIT_RECORDS, 1)
+	defer pool_region_free(region)
+	defer tls_record_pool_destroy(&s._records)
+	defer delete(s._connections)
+	saved := rt._worker_number
+	rt._worker_number = 1
+	defer rt._worker_number = saved
+	shard := &s._records.records.pools[0]
+	blocks: [TLS_UNIT_RECORDS][^]u8
+	for &block in blocks {
+		taken, error := budget.block_take(shard)
+		testing.expect_value(t, error, nil)
+		block = taken
+	}
+
+	conns: [2]Server_Connection
+	for &conn in conns {
+		conn.server = s
+		conn.task = {resume = proc(data: rawptr) -> Resume_Result { return .Waiting }}
+		testing.expect(t, spawn(&r, &conn.task) == nil)
+		source := &conn._records
+		source^ = {pool = &s._records, runtime = &r, task = &conn.task, worker = 1, wait_pool = shard}
+		source.waiter = {wake = tls_record_source_wake, user = source, class = 1}
+		testing.expect(t, budget.block_pool_wait(shard, &source.waiter, TLS_UNIT_RECORDS, ordered = true), "queued")
+		source.wait_since = i64(rt.clock_tick()._nsec) - i64(2 * time.Second)
+		append(&s._connections, &conn)
+	}
+
+	testing.expect_value(t, budget.block_pool_wake(shard, 1), 1)
+	testing.expect(t, conns[0]._records.waiter.woken, "the first waiter woken")
+	server_records_tend(s)
+	testing.expect(t, !cancelled(&conns[0].task), "the woken waiter cut while its unit is handed to it")
+	testing.expect(t, cancelled(&conns[1].task), "the queued waiter kept past record_wait_timeout")
+	testing.expect_value(t, s._record_wait_cuts, 1)
+	for &conn in conns {
+		tls_record_wait_end(&conn._records)
+		testing.expect(t, !conn._records.wait_woken && conn._records.wait_since == 0, "the wait ended")
+	}
+	for block in blocks do budget.block_give(shard, block)
+}
+
+@(test)
 server_record_wait_admit_sheds_the_newest_new_waiter :: proc(t: ^testing.T) {
 	r: Runtime
 	testing.expect(t, init(&r, {workers = 1, task_capacity = 4, io_capacity = 4}) == nil)

@@ -45,6 +45,7 @@ TLS_Record_Source :: struct {
 	task:      ^Task,
 	ungauged:  int,
 	wait_since: i64,
+	wait_woken: bool,
 	wait_begun:      proc(user: rawptr, begins: bool),
 	wait_admit:      proc(user: rawptr) -> bool,
 	admitted:        bool,
@@ -166,6 +167,7 @@ tls_record_wait :: proc(user: rawptr, size, count: int) -> TLS_Record_Wait {
 
 	source.wait_pool = pool
 	source.waiter.wake, source.waiter.user = tls_record_source_wake, source
+	sync.atomic_store(&source.wait_woken, false)
 
 	if !budget.block_pool_wait(pool, &source.waiter, TLS_UNIT_RECORDS, ordered = true) {
 		return .Retry
@@ -179,8 +181,19 @@ tls_record_wait :: proc(user: rawptr, size, count: int) -> TLS_Record_Wait {
 
 tls_record_source_wake :: proc(user: rawptr) -> bool {
 	source := cast(^TLS_Record_Source)user
+	sync.atomic_store(&source.wait_woken, true)
 
 	return wake(source.runtime, source.task)
+}
+
+tls_record_wait_overdue :: proc(source: ^TLS_Record_Source, now, limit: i64) -> bool {
+	since := sync.atomic_load(&source.wait_since)
+
+	if since == 0 || sync.atomic_load(&source.wait_woken) {
+		return false
+	}
+
+	return now - since > limit
 }
 
 tls_record_wait_end :: proc(source: ^TLS_Record_Source) {
@@ -192,6 +205,7 @@ tls_record_wait_end :: proc(source: ^TLS_Record_Source) {
 	source.wait_pool = nil
 	source.admitted = false
 	sync.atomic_store(&source.wait_since, 0)
+	sync.atomic_store(&source.wait_woken, false)
 }
 
 tls_record_source_end :: proc(source: ^TLS_Record_Source) {
