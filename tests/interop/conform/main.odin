@@ -38,6 +38,7 @@ WS_BYTES :: 16 * mem.Megabyte + 64 * mem.Kilobyte
 WS_FRAGMENTS :: WS_BYTES
 
 WS_TIMEOUT :: 10 * time.Minute
+WS_MEMORY :: 8 * mem.Gigabyte
 
 handle_h2 :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	if async.request_closed(r) {
@@ -127,7 +128,7 @@ resume :: proc(data: rawptr) -> async.Resume_Result {
 			},
 		}
 		if site.mode != .H2 {
-			config.memory_limit = 1024 * 1024 * 1024
+			config.memory_limit = WS_MEMORY
 		}
 		handler: async.Handler = handle_ws
 		if site.mode == .H2 {
