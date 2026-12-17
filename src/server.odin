@@ -1726,6 +1726,7 @@ server_limit_send_buffer :: proc(socket: net.TCP_Socket) {
 
 SERVER_LOAD_SHED :: 95
 SERVER_LOAD_STOP :: 98
+SERVER_LOAD_SHED_BATCH :: 2
 
 server_accounted_bytes :: proc(s: ^Server) -> i64 {
 	n := load_gauge_bytes(&s._gauge)
@@ -1769,9 +1770,9 @@ server_connection_idle :: proc(conn: ^Server_Connection) -> bool {
 	return false
 }
 
-server_connection_shed :: proc(conn: ^Server_Connection) {
+server_connection_shed :: proc(conn: ^Server_Connection) -> bool {
 	if !sync.atomic_load(&conn.serving) {
-		return
+		return false
 	}
 
 	switch conn.protocol {
@@ -1780,18 +1781,48 @@ server_connection_shed :: proc(conn: ^Server_Connection) {
 	case .HTTP2:
 		h2_server_shutdown(conn.h2, {})
 	case .HTTP3:
+		return false
 	}
+
+	return true
 }
 
-server_shed_idle :: proc(s: ^Server) {
+server_connection_shedding :: proc(conn: ^Server_Connection) -> bool {
+	switch conn.protocol {
+	case .HTTP1:
+		return sync.atomic_load(&conn.h1._shutdown)
+	case .HTTP2:
+		return conn.h2 != nil && sync.atomic_load(&conn.h2._shutdown)
+	case .HTTP3:
+	}
+
+	return false
+}
+
+server_shed_idle :: proc(s: ^Server) -> int {
+	shed := 0
 	sync.lock(&s._mutex)
+
 	for conn in s._connections {
-		if sync.atomic_load(&conn.idle) {
-			server_connection_shed(conn)
+		if shed >= SERVER_LOAD_SHED_BATCH {
+			break
+		}
+
+		if !sync.atomic_load(&conn.idle) {
+			continue
+		}
+
+		if server_connection_shedding(conn) {
+			continue
+		}
+
+		if server_connection_shed(conn) {
+			shed += 1
 		}
 	}
 
 	sync.unlock(&s._mutex)
+	return shed
 }
 
 server_load_admit :: proc(s: ^Server) -> bool {

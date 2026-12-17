@@ -887,6 +887,38 @@ server_connection_holds_http2_only_when_chosen :: proc(t: ^testing.T) {
 	server_connection_shed(conn)
 }
 
+@(test)
+server_shed_idle_sheds_a_batch_per_call :: proc(t: ^testing.T) {
+	s := new(Server)
+	defer free(s)
+	conns: [5]Server_Connection
+	s._connections = make([dynamic]^Server_Connection)
+	defer delete(s._connections)
+	for &conn in conns {
+		conn.phase = .Serve_H1
+		conn.protocol = .HTTP1
+		conn.serving = true
+		conn.h1._self = &conn.h1
+		conn.h1._phase = .Head
+		conn.idle = server_connection_idle(&conn)
+		append(&s._connections, &conn)
+	}
+	conns[0].idle = false
+	shed_count :: proc(conns: []Server_Connection) -> int {
+		n := 0
+		for &conn in conns {
+			n += 1 if server_connection_shedding(&conn) else 0
+		}
+		return n
+	}
+	testing.expect_value(t, server_shed_idle(s), SERVER_LOAD_SHED_BATCH)
+	testing.expect_value(t, shed_count(conns[:]), SERVER_LOAD_SHED_BATCH)
+	testing.expect(t, !server_connection_shedding(&conns[0]), "a busy connection is never shed")
+	testing.expect_value(t, server_shed_idle(s), SERVER_LOAD_SHED_BATCH)
+	testing.expect_value(t, shed_count(conns[:]), 2 * SERVER_LOAD_SHED_BATCH)
+	testing.expect_value(t, server_shed_idle(s), 0)
+}
+
 server_inline_handler :: proc(
 	r: ^Server_Request,
 	w: ^Server_Response,

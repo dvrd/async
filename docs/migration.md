@@ -6,6 +6,13 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed after it, so a consumer moving its pin from `v0.13.2` to the next release needs those.
 
+### Past 95% of `memory_limit` a server sheds two idle connections per admission, not all of them
+
+At 95% of `memory_limit` every admission closed every idle TCP connection, scanning them all under the server's lock. Measured at 100,000 idle HTTP/1.1 connections over TLS (plan 149): the gauge crossed 95% near 96,000 connections and the server closed 98,175 of them at once.
+
+- Each admission past 95% now sheds at most `SERVER_LOAD_SHED_BATCH` (2) idle connections, the longest open first, and skips one already shutting down. `server_shed_idle` returns how many it shed; `server_connection_shed` returns whether it shed; new `server_connection_shedding`.
+- **Hosts check:** Saba and surf: nothing to change.
+
 ### A server plans each HTTP/3 connection's stream floor and ring group
 
 Every HTTP/3 connection takes five stream blocks (its receive floor) and one ring group at adoption and is refused without them, but the memory plan sized `quic.stream_block` and `quic.stream_ring` from 10% and 2% of `memory_limit` alone. A `Server` held about one HTTP/3 connection per 820 KB of limit (3,813 at the limit `server_memory_required` gave for 100,000 connections), whatever `http3.max_connections` said.

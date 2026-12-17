@@ -2900,6 +2900,7 @@ internal	SERVER_H3_SHARE_PERCENT	const	untyped integer
 internal	SERVER_HANDSHAKE_EVICT_QUIET	alias	time.Second
 internal	SERVER_LARGE_SHARE_PERCENT	const	untyped integer
 internal	SERVER_LOAD_SHED	const	untyped integer
+internal	SERVER_LOAD_SHED_BATCH	const	untyped integer
 internal	SERVER_LOAD_STOP	const	untyped integer
 internal	SERVER_MEMORY_SEARCH_MAX	const	type_of(i64)
 internal	SERVER_MIN_BLOCKS_PER_SHARE	const	untyped integer
@@ -4460,7 +4461,8 @@ internal	server_connection_on_peer	proc	proc(conn: ^Server_Connection) -> bool
 internal	server_connection_parked	proc	proc(conn: ^Server_Connection, result: Resume_Result)
 internal	server_connection_resume	proc	proc(data: rawptr) -> Resume_Result
 internal	server_connection_serve	proc	proc(conn: ^Server_Connection) -> Resume_Result
-internal	server_connection_shed	proc	proc(conn: ^Server_Connection)
+internal	server_connection_shed	proc	proc(conn: ^Server_Connection) -> bool
+internal	server_connection_shedding	proc	proc(conn: ^Server_Connection) -> bool
 internal	server_connection_shutdown	proc	proc(conn: ^Server_Connection)
 internal	server_connection_stride	proc	proc(protocols: bit_set[Protocol], tls: bool) -> int
 internal	server_connection_take	proc	proc(s: ^Server) -> (^Server_Connection, budget.Error)
@@ -4519,7 +4521,7 @@ internal	server_records_tend	proc	proc(s: ^Server)
 internal	server_release	proc	proc(s: ^Server)
 internal	server_request_bytes	proc	proc(request_bytes: int) -> int
 internal	server_request_headers	proc	proc(r: ^Server_Request) -> []HTTP_Header
-internal	server_shed_idle	proc	proc(s: ^Server)
+internal	server_shed_idle	proc	proc(s: ^Server) -> int
 internal	server_stopping	proc	proc(s: ^Server) -> bool
 internal	server_stream_wait	proc	proc(r: ^Runtime, stream: ^Stream) -> (Resume_Result, Error)
 internal	server_ticket_keys_destroy	alias	tls_api.server_ticket_keys_close
