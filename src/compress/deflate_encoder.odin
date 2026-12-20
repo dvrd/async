@@ -72,7 +72,7 @@ deflate_encoder_reset :: proc(
 		format,
 		level,
 		{ buffer = e.window },
-		mem.arena_allocator(&e.arena),
+		allocator = mem.arena_allocator(&e.arena),
 	)
 	return e.err
 }
