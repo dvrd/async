@@ -574,6 +574,8 @@ e2e_sink :: proc() -> E2E_Sink {
 
 E2E_EXCHANGE_WAIT :: 60 * time.Second
 
+E2E_OUT_OF_REACH :: time.Hour
+
 E2E_PROMPT :: 15 * time.Second
 
 e2e_exchange :: proc(

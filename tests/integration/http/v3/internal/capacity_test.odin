@@ -107,6 +107,7 @@ h3_server_admits_more_than_eight_live_clients_with_explicit_bound :: proc(t: ^te
 		max_connections = 16,
 		on_request      = retry_test_handler,
 		on_request_user = &probe,
+		idle            = {timeout = E2E_OUT_OF_REACH},
 	}
 
 	port, ok := listener_listen(&server.listener)
@@ -135,7 +136,7 @@ h3_server_admits_more_than_eight_live_clients_with_explicit_bound :: proc(t: ^te
 	for &j, i in jobs {
 		j.endpoint = {net.IP4_Loopback, port}
 		j.roots = roots.roots[:roots.count]
-		assert(pool_init(&j.pool, {}, context.allocator) == .None)
+		assert(pool_init(&j.pool, {idle = {timeout = E2E_OUT_OF_REACH}}, context.allocator) == .None)
 		capacity_job(&j)
 		testing.expectf(t, j.result.error == .None, "client %d: %v %q", i, j.result.error, j.result.reason)
 	}
@@ -775,6 +776,7 @@ IDLE_TEST_CONNECTIONS :: 16
 idle_test_connect :: proc(t: ^testing.T, port: int, roots: []^x509.Certificate, pools: []^Pool) {
 	for &pool in pools {
 		pool = new(Pool)
+		pool.config.idle = {timeout = E2E_OUT_OF_REACH}
 		result: Client_Result
 		pool_exchange_request(
 			&result,
@@ -830,6 +832,7 @@ h3_idle_connection_memory_within_budget :: proc(t: ^testing.T) {
 		get_certificate_user = store,
 		on_request           = retry_test_handler,
 		on_request_user      = &probe,
+		idle                 = {timeout = E2E_OUT_OF_REACH},
 	}
 	tracker: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&tracker, context.allocator)
@@ -895,6 +898,8 @@ h3_turn_does_not_walk_the_table :: proc(t: ^testing.T) {
 		on_request           = retry_test_handler,
 		on_request_user      = &probe,
 		max_connections      = MAX_LISTENER_CONNECTIONS,
+		idle                 = {timeout = E2E_OUT_OF_REACH},
+		handshake_timeout    = E2E_OUT_OF_REACH,
 	}
 	port, ok := listener_listen(&server.listener)
 	assert(ok)
