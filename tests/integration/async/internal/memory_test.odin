@@ -978,6 +978,7 @@ pool_tls_record_wait_is_cut_at_record_wait_timeout :: proc(t: ^testing.T) {
 Pool_Trickle :: struct {
 	inner: net.Connection,
 	chunk: int,
+	lead:  int,
 	gap:   time.Duration,
 	due:   time.Tick,
 	on:    bool,
@@ -995,13 +996,15 @@ pool_trickle_connection :: proc(p: ^Pool_Trickle) -> net.Connection {
 			if !p.on {
 				return p.inner.write(p.inner.data, src)
 			}
-			for at := 0; at < len(src); at += p.chunk {
-				part := src[at:min(at + p.chunk, len(src))]
+			for at := 0; at < len(src); {
+				size := max(p.chunk, p.lead) if at == 0 else p.chunk
+				part := src[at:min(at + size, len(src))]
 				for sent := 0; sent < len(part); {
 					n, error := p.inner.write(p.inner.data, part[sent:])
 					if error != nil do return at + sent, error
 					sent += n
 				}
+				at += len(part)
 				if p.due == {} do p.due = time.tick_now()
 				p.due = time.tick_add(p.due, p.gap)
 				time.sleep(max(time.tick_diff(time.tick_now(), p.due), 0))
@@ -1027,9 +1030,13 @@ Pool_Uploader :: struct {
 	port:    int,
 	roots:   ^Cert_Pool,
 	chunk:   int,
+	lead:    int,
 	gap:     time.Duration,
 	body:    int,
 	piece:   int,
+	pad:     int,
+	gated:   bool,
+	gate:    sync.Sema,
 	served:  bool,
 	cut:     bool,
 	done:    sync.Sema,
@@ -1042,7 +1049,12 @@ pool_uploader_run :: proc(data: rawptr) {
 	if dialed != nil do return
 	_ = net.set_option(socket, .Receive_Timeout, 60 * time.Second)
 	transport := net.TCP_Connection{socket = socket}
-	trickle := Pool_Trickle{inner = net.tcp_connection(&transport), chunk = u.chunk, gap = u.gap}
+	trickle := Pool_Trickle {
+		inner = net.tcp_connection(&transport),
+		chunk = u.chunk,
+		lead  = u.lead,
+		gap   = u.gap,
+	}
 	conn: tls_api.Conn
 	config := tls_api.Config {
 		server_name = "synthetic.invalid",
@@ -1055,11 +1067,16 @@ pool_uploader_run :: proc(data: rawptr) {
 	}
 	defer tls_api.conn_close(&conn)
 	if tls_api.handshake_until(&conn, time.time_add(time.now(), 60 * time.Second)) != nil do return
-	head := fmt.tprintf("POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n", u.body)
+	pad := strings.repeat("p", u.pad, context.temp_allocator)
+	head := fmt.tprintf("POST /up?%s HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n", pad, u.body)
 	trickle.on = true
 	if _, error := tls_api.write(&conn, transmute([]u8)head); error != nil {
 		u.cut = true
 		return
+	}
+	if u.gated {
+		sync.wait(&u.gate)
+		trickle.due = {}
 	}
 	storage: [16384]u8
 	piece := storage[:u.piece if u.piece > 0 else 200]
@@ -1076,12 +1093,7 @@ pool_uploader_run :: proc(data: rawptr) {
 	u.cut = !u.served
 }
 
-pool_pressure_run :: proc(
-	t: ^testing.T,
-	uploaders: []^Pool_Uploader,
-	attackers_per_unit: int,
-	waves := 1,
-) {
+pool_pressure_run :: proc(t: ^testing.T, uploaders: []^Pool_Uploader) {
 	credentials: Pool_Credentials
 	if !pool_credentials_load(t, &credentials) {
 		return
@@ -1126,55 +1138,65 @@ pool_pressure_run :: proc(
 	threads := make([]^thread.Thread, len(uploaders))
 	defer delete(threads)
 	for u, i in uploaders {
-		u.port, u.roots = run.port, &credentials.roots
+		u.port, u.roots, u.gated = run.port, &credentials.roots, true
 		threads[i] = thread.create_and_start_with_data(u, pool_uploader_run)
 	}
-	time.sleep(500 * time.Millisecond)
-	wave := attackers_per_unit * units
-	attackers := make([]Pool_Attack_Client, wave * waves)
-	defer delete(attackers)
-	attack_threads := make([]^thread.Thread, len(attackers))
-	defer delete(attack_threads)
-	for i in 0 ..< len(attackers) {
-		if i > 0 && i % wave == 0 do time.sleep(time.Second)
-		attackers[i] = {port = run.port, roots = &credentials.roots, attacker = true}
-		attack_threads[i] = thread.create_and_start_with_data(&attackers[i], pool_attack_client_run)
+	under_way := pool_uploads_under_way(&run.s, len(uploaders), 60 * time.Second)
+	testing.expect(t, under_way, "an uploader had neither a unit nor an exchange before the pressure")
+	drain: Pool_Drain
+	pools := []^budget.Sharded_Pool{&run.s._records.records}
+	drain.pools = pools
+	defer pool_drain_destroy(&drain)
+	_ = pool_drain_run(t, &r, &drain, false)
+	newcomers := make([]Pool_Attack_Client, 3 * units)
+	defer delete(newcomers)
+	newcomer_threads := make([]^thread.Thread, len(newcomers))
+	defer delete(newcomer_threads)
+	for i in 0 ..< len(newcomers) {
+		newcomers[i] = {port = run.port, roots = &credentials.roots}
+		newcomer_threads[i] = thread.create_and_start_with_data(&newcomers[i], pool_attack_client_run)
 	}
+	pool_uploads_release(t, &run.s, uploaders)
 	for u, i in uploaders {
 		testing.expect(t, sync.sema_wait_with_timeout(&u.done, 90 * time.Second), "an uploader ended")
 		thread.join(threads[i])
 		thread.destroy(threads[i])
 	}
-	for _ in 0 ..< 6000 {
-		if server_memory(&run.s).record_evictions > 0 do break
-		time.sleep(10 * time.Millisecond)
-	}
 	testing.expect(t, server_memory(&run.s).record_evictions > 0, "no holder was cut")
+	_ = pool_drain_run(t, &r, &drain, true)
 	server_shutdown(&run.s, deadline_after(&r, time.Second))
-	for i in 0 ..< len(attackers) {
-		testing.expect(t, sync.sema_wait_with_timeout(&attackers[i].done, 60 * time.Second), "a client ended")
-		thread.join(attack_threads[i])
-		thread.destroy(attack_threads[i])
+	for i in 0 ..< len(newcomers) {
+		testing.expect(t, sync.sema_wait_with_timeout(&newcomers[i].done, 60 * time.Second), "a client ended")
+		thread.join(newcomer_threads[i])
+		thread.destroy(newcomer_threads[i])
 	}
 }
 
 @(test)
 pool_tls_record_eviction_spares_a_slow_transfer_above_the_floor :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 240 * time.Second)
-	steady := Pool_Uploader{chunk = 100, gap = 50 * time.Millisecond, body = 8 * 1024}
-	dribbler := Pool_Uploader{chunk = 1, gap = 200 * time.Millisecond, body = 8 * 1024}
+	steady := Pool_Uploader{chunk = 16384, gap = 100 * time.Millisecond, body = 8 * 1024}
+	dribbler := Pool_Uploader{chunk = 1, gap = 200 * time.Millisecond, body = 8 * 1024, pad = 1024}
 	uploaders := [2]^Pool_Uploader{&steady, &dribbler}
-	pool_pressure_run(t, uploaders[:], 4, waves = 4)
+	pool_pressure_run(t, uploaders[:])
 	testing.expect(t, dribbler.cut && !dribbler.served, "the dribbler below the floor kept its unit")
-	testing.expect(t, steady.served, "the steady uploader above the floor was cut")
+	testing.expect(t, steady.served && !steady.cut, "the steady uploader above the floor was cut")
 }
 
 @(test)
 pool_tls_record_eviction_counts_a_large_record_as_it_comes :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 240 * time.Second)
-	large := Pool_Uploader{chunk = 100, gap = 50 * time.Millisecond, body = 20 * 1024, piece = 16384}
-	uploaders := [1]^Pool_Uploader{&large}
-	pool_pressure_run(t, uploaders[:], 4, waves = 8)
+	large := Pool_Uploader {
+		chunk = 100,
+		lead  = 8192,
+		gap   = 50 * time.Millisecond,
+		body  = 20 * 1024,
+		piece = 16384,
+	}
+	dribbler := Pool_Uploader{chunk = 1, gap = 200 * time.Millisecond, body = 8 * 1024, pad = 1024}
+	uploaders := [2]^Pool_Uploader{&large, &dribbler}
+	pool_pressure_run(t, uploaders[:])
+	testing.expect(t, dribbler.cut && !dribbler.served, "the dribbler below the floor kept its unit")
 	testing.expect(t, large.served && !large.cut, "the large-record uploader was cut")
 }
 
@@ -1251,6 +1273,32 @@ pool_tls_exchanges_under_way_outlast_new_demand :: proc(t: ^testing.T) {
 		thread.join(attack_threads[i])
 		thread.destroy(attack_threads[i])
 	}
+}
+
+pool_uploads_under_way :: proc(s: ^Server, uploads: int, limit: time.Duration) -> bool {
+	start := time.tick_now()
+	for time.tick_since(start) < limit {
+		sync.lock(&s._mutex)
+		under_way := 0
+		for conn in s._connections {
+			holds := sync.atomic_load(&conn.unit_parked_at) != 0
+			if conn.phase == .Serve_H1 && (holds || conn._records.established) do under_way += 1
+		}
+		sync.unlock(&s._mutex)
+		if under_way == uploads do return true
+		time.sleep(5 * time.Millisecond)
+	}
+
+	return false
+}
+
+pool_uploads_release :: proc(t: ^testing.T, s: ^Server, uploaders: []^Pool_Uploader) {
+	for _ in 0 ..< 6000 {
+		if server_memory(s).record_waits > 0 do break
+		time.sleep(10 * time.Millisecond)
+	}
+	testing.expect(t, server_memory(s).record_waits > 0, "no newcomer waited for a unit")
+	for u in uploaders do sync.post(&u.gate)
 }
 
 pool_exchange_under_way :: proc(s: ^Server, limit: time.Duration) -> bool {
