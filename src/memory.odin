@@ -947,7 +947,7 @@ server_memory_begin :: proc(s: ^Server, workers: int) -> Error {
 		error := h3_request_pools_init(
 			&s._h3_requests,
 			&s._gauge,
-			workers,
+			server_h3_listeners(s._config, workers),
 			budget.region_slice(&s._region, plan, SERVER_POOL_H3_REQUEST),
 			plan.specs[SERVER_POOL_H3_REQUEST].stride,
 			budget.region_slice(&s._region, plan, SERVER_POOL_H3_PAGE),

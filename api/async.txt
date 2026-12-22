@@ -4398,7 +4398,7 @@ internal	h3_on_early	proc	proc(data: rawptr, r: ^http3.Server_Request) -> bool
 internal	h3_on_release	proc	proc(user: rawptr, r: ^http3.Server_Request)
 internal	h3_on_request	proc	proc(user: rawptr, r: ^http3.Server_Request, response: ^http3.Server_Response) -> http3.Response_Status
 internal	h3_only_cookie	proc	proc(fields: []http3.Field) -> string
-internal	h3_pending_pool_of	proc	proc(p: ^H3_Request_Pools, worker: int) -> ^budget.Block_Pool
+internal	h3_pending_pool_of	proc	proc(p: ^H3_Request_Pools, shard: int) -> ^budget.Block_Pool
 internal	h3_pieces_next	proc	proc(data: rawptr, dst: []u8) -> (int, http3.Stream_Status)
 internal	h3_planned_connections	proc	proc(settings: H3_Server_Config) -> int
 internal	h3_pool_config_resolve	proc	proc(config: H3_Pool_Config) -> (H3_Pool_Config, bool)
@@ -4422,9 +4422,9 @@ internal	h3_release_error	proc	proc(l: ^H3_Server, r: ^http3.Server_Request) -> 
 internal	h3_request_allocator	proc	proc(request: ^H3_Request) -> mem.Allocator
 internal	h3_request_block_bytes	proc	proc(config: H3_Server_Config) -> int
 internal	h3_request_defer	proc	proc(l: ^H3_Server, id: H3_Stream_Id) -> (Deferred_Producer, Error)
-internal	h3_request_pool_of	proc	proc(p: ^H3_Request_Pools, worker: int) -> (requests, pages: ^budget.Block_Pool, streams: quic.Stream_Store, connections: ^budget.Block_Pool)
+internal	h3_request_pool_of	proc	proc(p: ^H3_Request_Pools, shard: int) -> (requests, pages: ^budget.Block_Pool, streams: quic.Stream_Store, connections: ^budget.Block_Pool)
 internal	h3_request_pools_destroy	proc	proc(p: ^H3_Request_Pools)
-internal	h3_request_pools_init	proc	proc(p: ^H3_Request_Pools, gauge: ^Load_Gauge, workers: int, requests: []u8, stride: int, pages: []u8, streams: []u8, rings: []u8, ring_stride: int, connections: []u8, connection_stride: int, extensions: []u8, extension_stride: int, post_handshakes: []u8, post_handshake_stride: int, flights: []u8, flight_stride: int, early_controls: []u8, early_control_stride: int, pendings: []u8, pending_stride: int, allocator: mem.Allocator) -> budget.Error
+internal	h3_request_pools_init	proc	proc(p: ^H3_Request_Pools, gauge: ^Load_Gauge, listeners: int, requests: []u8, stride: int, pages: []u8, streams: []u8, rings: []u8, ring_stride: int, connections: []u8, connection_stride: int, extensions: []u8, extension_stride: int, post_handshakes: []u8, post_handshake_stride: int, flights: []u8, flight_stride: int, early_controls: []u8, early_control_stride: int, pendings: []u8, pending_stride: int, allocator: mem.Allocator) -> budget.Error
 internal	h3_request_read	proc	proc(l: ^H3_Server, id: H3_Stream_Id, buffer: []u8) -> (int, Error)
 internal	h3_request_streams	proc	proc(config: H3_Server_Config) -> int
 internal	h3_request_trailers	proc	proc(l: ^H3_Server, id: H3_Stream_Id) -> []http.Header
