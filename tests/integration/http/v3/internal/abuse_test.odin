@@ -90,7 +90,7 @@ abuse_roots_free :: proc(roots: ^tls.Cert_Pool) {
 	free(roots)
 }
 
-abuse_request :: proc(pool: ^Pool, port: int, roots: ^tls.Cert_Pool, target: string = "/", budget := 8 * time.Second) -> (result: Client_Result) {
+abuse_request :: proc(pool: ^Pool, port: int, roots: ^tls.Cert_Pool, target: string = "/", budget := E2E_EXCHANGE_WAIT) -> (result: Client_Result) {
 	pool_exchange_request(
 		&result,
 		pool,
