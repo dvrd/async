@@ -2232,6 +2232,9 @@ internal	H3_Client.client_certificates	field	[MAX_CLIENT_CERTIFICATES]^tls.Certi
 internal	H3_Client.client_certificate_count	field	int
 internal	H3_Client.get_client_certificate	field	tls.Get_Client_Certificate
 internal	H3_Client.get_client_certificate_user	field	rawptr
+internal	H3_Client.client_identity	field	[32]u8
+internal	H3_Client.client_identity_present	field	bool
+internal	H3_Client.client_identity_valid	field	bool
 internal	H3_Client.finished_at	field	int
 internal	H3_Client.finished_started	field	bool
 internal	H3_Client.handshake_probe_at	field	i64

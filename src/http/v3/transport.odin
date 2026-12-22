@@ -2359,14 +2359,15 @@ client_session_scope :: proc(c: ^Client, profile: []u8 = nil) -> tls.Quic_Sessio
 	return {
 		server_name = c.name,
 		roots = c.roots,
-		certificates = c.client_certificates[:c.client_certificate_count],
-		get_client_certificate = c.get_client_certificate,
-		get_client_certificate_user = c.get_client_certificate_user,
 		profile = profile,
 		local_profile = c.early_local_profile[:],
 		port = u16(c.peer.port),
 		has_roots_identity = true,
 		roots_identity = c.roots_identity,
+		has_client_identity = true,
+		client_identity = c.client_identity,
+		client_identity_present = c.client_identity_present,
+		client_identity_valid = c.client_identity_valid,
 	}
 }
 

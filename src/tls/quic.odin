@@ -1350,10 +1350,18 @@ Quic_Session_Scope :: struct {
 	port:                        u16,
 	roots_identity:              [32]u8,
 	has_roots_identity:          bool,
+	client_identity:             [32]u8,
+	client_identity_present:     bool,
+	client_identity_valid:       bool,
+	has_client_identity:         bool,
 	peer_not_after:              time.Time,
 }
 
 quic_scope_identity :: proc(scope: Quic_Session_Scope) -> (identity: [32]u8, present, valid: bool) {
+	if scope.has_client_identity {
+		return scope.client_identity, scope.client_identity_present, scope.client_identity_valid
+	}
+
 	return client_certificates_identity(
 		scope.certificates,
 		scope.get_client_certificate,

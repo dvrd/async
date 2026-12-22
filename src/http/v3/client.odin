@@ -189,6 +189,9 @@ Client :: struct {
 	client_certificate_count:    int,
 	get_client_certificate:      tls.Get_Client_Certificate,
 	get_client_certificate_user: rawptr,
+	client_identity:             [32]u8,
+	client_identity_present:     bool,
+	client_identity_valid:       bool,
 	finished_at:                 int,
 	finished_started:            bool,
 	handshake_probe_at:                                                           i64,
@@ -1233,6 +1236,12 @@ client_start_open :: proc(
 	c.client_certificate_count = copy(c.client_certificates[:], request.certificates)
 	c.get_client_certificate = request.get_client_certificate
 	c.get_client_certificate_user = request.get_client_certificate_user
+	c.client_identity, c.client_identity_present, c.client_identity_valid =
+		tls.client_certificates_identity(
+			c.client_certificates[:c.client_certificate_count],
+			c.get_client_certificate,
+			c.get_client_certificate_user,
+		)
 	c.peer = address
 	c.name = string(c.name_buf[:copy(c.name_buf[:], name)])
 	c.roots = roots
@@ -2836,6 +2845,10 @@ client_progress :: proc(c: ^Client) {
 	}
 
 	c.authed = true
+	c.client_certificates = {}
+	c.client_certificate_count = 0
+	c.get_client_certificate = nil
+	c.get_client_certificate_user = nil
 	c.server_flight_len = len(bytes)
 	c.handshakes += 1
 }

@@ -572,6 +572,7 @@ early_choose_offers_a_copy_the_cache_cannot_change :: proc(t: ^testing.T) {
 	c.session_cache = &cache
 	c.name = "example.test"
 	c.peer = {net.IP4_Loopback, 443}
+	c.client_identity_valid = true
 	testing.expect(t, client_early_choose(&c))
 	testing.expect(t, c.have_session)
 
@@ -669,6 +670,7 @@ client_skips_a_ticket_it_cannot_keep :: proc(t: ^testing.T) {
 	c.early_settings_ready = true
 	c.name = "example.test"
 	c.peer = {net.IP4_Loopback, 443}
+	c.client_identity_valid = true
 	c.transport.initialized = true
 	c.transport.hs.peer_authenticated = true
 	c.transport.hs.have_resumption_master = true
