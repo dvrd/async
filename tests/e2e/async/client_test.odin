@@ -214,6 +214,7 @@ uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 		}
 		length := i64(len(j.body)) if j.method == .POST else -1
 		timeout := j.timeout if j.timeout > 0 else 15 * time.Second
+		began := time.tick_now()
 		deadline := async.deadline_after(run.r, timeout)
 		if j.timeout < 0 {
 			deadline = {}
@@ -227,7 +228,7 @@ uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 			return
 		}
 		j.begun = true
-		j.began = time.tick_now()
+		j.began = began
 		j.sent_begin[0], j.sent_begin[1] = async.client_exchange_sent(&j.x)
 	}
 	for j.sent < len(j.body) {
