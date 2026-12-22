@@ -26,7 +26,11 @@ CC_Mode :: enum {
 	Refuse,
 	Hang_Up,
 	Reset,
+	Surplus,
 }
+
+CC_SURPLUS_BODY :: 40000
+CC_SURPLUS_FORGED :: "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil"
 
 CC_REFUSE_BODY :: "no!"
 CC_REFUSE_UPLOAD :: 32 * 1024 * 1024
@@ -86,6 +90,7 @@ CC_Peer :: struct {
 	accepted: int,
 	acceptor: ^thread.Thread,
 	block:    [16 * 1024]u8,
+	surplus:  []u8,
 	conns:    [CC_MAX_CONNS]CC_Conn,
 }
 
@@ -301,6 +306,8 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 				c.out = transmute([]u8)fmt.bprintf(c.head[:], "HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s", len(CC_REFUSE_BODY), CC_REFUSE_BODY)
 			case .Hang_Up:
 				c.out = nil
+			case .Surplus:
+				c.out, c.warming = p.surplus, true
 			case .Reset:
 				async.stream_abort(&c.stream)
 				c.ended = time.tick_now()
@@ -375,7 +382,7 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 				c.out, c.out_at, c.trickling = p.block[:1024], 0, true
 			case .Reset:
 				return cc_conn_end(c, async.General_Error.Invalid_Config)
-			case .Early, .Complete, .Refuse, .Hang_Up:
+			case .Early, .Complete, .Refuse, .Hang_Up, .Surplus:
 				if c.body_left == 0 {
 					c.step = .Drain if p.mode == .Complete else .Close
 					continue
@@ -1198,4 +1205,51 @@ client_shutdown_during_a_dial_ends_promptly :: proc(t: ^testing.T) {
 	testing.expect_value(t, run.error, async.Error(async.General_Error.Handle_Closed))
 	testing.expect_value(t, run.late, async.Error(async.General_Error.Handle_Closed))
 	end_runtime(t, &r)
+}
+
+@(test)
+client_does_not_reuse_a_tls_connection_that_holds_bytes_past_the_response :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	peer := new(CC_Peer, runtime.heap_allocator())
+	defer free(peer, runtime.heap_allocator())
+	head := fmt.aprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", CC_SURPLUS_BODY, allocator = runtime.heap_allocator())
+	defer delete(head, runtime.heap_allocator())
+	peer.surplus = make([]u8, len(head) + CC_SURPLUS_BODY + len(CC_SURPLUS_FORGED), runtime.heap_allocator())
+	defer delete(peer.surplus, runtime.heap_allocator())
+	copy(peer.surplus, head)
+	for &b in peer.surplus[len(head):][:CC_SURPLUS_BODY] {
+		b = 'b'
+	}
+	copy(peer.surplus[len(head) + CC_SURPLUS_BODY:], CC_SURPLUS_FORGED)
+	cc_peer_start(peer, .Surplus, true)
+	r: async.Runtime
+	us_runtime(&r)
+	roots := new(async.Cert_Pool, runtime.heap_allocator())
+	if added, roots_error := async.cert_pool_parse(roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	configs := [?]async.Client_Config{{dial = uc_dial(peer.port, roots), protocols = {.HTTP1}}}
+	jobs := [?]UC_Job {
+		{client = 0, method = .GET, path = "/first", timeout = 10 * time.Second},
+		{client = 0, method = .GET, path = "/second", timeout = 10 * time.Second, after = 1},
+	}
+	run := UC_Runner {
+		port    = peer.port,
+		configs = configs[:],
+		jobs    = jobs[:],
+		gap     = 50 * time.Millisecond,
+	}
+	uc_run(t, &run, &r)
+	end_runtime(t, &r)
+	cc_peer_stop(t, peer)
+	async.cert_pool_destroy(roots)
+	free(roots, runtime.heap_allocator())
+
+	for &j, i in jobs {
+		testing.expectf(t, j.error == nil && j.status == 200, "request %d: %v %d", i, j.error, j.status)
+		testing.expectf(t, len(j.received) == CC_SURPLUS_BODY, "request %d: %d body bytes", i, len(j.received))
+	}
+
+	testing.expect_value(t, peer.accepted, 2)
+	uc_free(&run)
 }
