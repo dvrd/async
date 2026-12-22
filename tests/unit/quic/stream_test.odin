@@ -2383,6 +2383,192 @@ stream_pool_rings_come_from_the_store_and_go_back :: proc(t: ^testing.T) {
 	testing.expect_value(t, budget.block_pool_out(&blocks), 0)
 }
 
+Resident_Store :: struct {
+	blocks, rings, extensions:               budget.Block_Pool,
+	region, rings_region, extensions_region: []u8,
+}
+
+resident_store_init :: proc(
+	store: ^Resident_Store,
+	windows: ^Stream_Windows,
+	blocks, rings, extensions: int,
+) {
+	ring_bytes := stream_ring_bytes(windows.send, windows.recv)
+	extension_bytes := (size_of(Stream_Extension) + budget.BLOCK_ALIGNMENT - 1) / budget.BLOCK_ALIGNMENT
+	extension_bytes *= budget.BLOCK_ALIGNMENT
+	failed: mem.Allocator_Error
+	store.region, failed = mem.alloc_bytes(blocks * STREAM_STORE_STRIDE, budget.BLOCK_ALIGNMENT)
+	assert(failed == nil)
+	store.rings_region, failed = mem.alloc_bytes(rings * ring_bytes, budget.BLOCK_ALIGNMENT)
+	assert(failed == nil)
+	assert(budget.block_pool_init_fixed(&store.blocks, store.region, STREAM_STORE_STRIDE, blocks, nil) == .None)
+	assert(budget.block_pool_init_fixed(&store.rings, store.rings_region, ring_bytes, rings, nil) == .None)
+	windows.store = {
+		pool   = &store.blocks,
+		base   = raw_data(store.region),
+		blocks = blocks,
+		rings  = &store.rings,
+	}
+	if extensions == 0 {
+		return
+	}
+	store.extensions_region, failed = mem.alloc_bytes(extensions * extension_bytes, budget.BLOCK_ALIGNMENT)
+	assert(failed == nil)
+	made := budget.block_pool_init_fixed(&store.extensions, store.extensions_region, extension_bytes, extensions, nil)
+	assert(made == .None)
+	windows.store.extensions = &store.extensions
+}
+
+resident_store_destroy :: proc(store: ^Resident_Store) {
+	budget.block_pool_destroy(&store.blocks)
+	budget.block_pool_destroy(&store.rings)
+	sanitizer.address_unpoison(store.region)
+	sanitizer.address_unpoison(store.rings_region)
+	_ = mem.free_bytes(store.region)
+	_ = mem.free_bytes(store.rings_region)
+	if store.extensions_region == nil {
+		return
+	}
+	budget.block_pool_destroy(&store.extensions)
+	sanitizer.address_unpoison(store.extensions_region)
+	_ = mem.free_bytes(store.extensions_region)
+}
+
+@(test)
+stream_pool_holds_its_resident_part_from_setup_to_release :: proc(t: ^testing.T) {
+	BLOCKS :: 48
+	RINGS :: 5
+	RESIDENT :: Stream_Resident{blocks = 14, ring_groups = 2}
+	windows := Stream_Windows {
+		send      = 4096,
+		recv      = 4096,
+		allocator = mem.panic_allocator(),
+		resident  = RESIDENT,
+	}
+	store: Resident_Store
+	resident_store_init(&store, &windows, BLOCKS, RINGS, 0)
+	defer resident_store_destroy(&store)
+
+	conns: [3]Connection
+	testing.expect_value(t, pool_setup(&conns[0], windows, 1 << 20), Connection_Error.None)
+	testing.expect_value(t, budget.block_pool_out(&store.blocks), RESIDENT.blocks)
+	testing.expect_value(t, budget.block_pool_out(&store.rings), RESIDENT.ring_groups)
+	testing.expect_value(t, conns[0].streams.reserve_n, RESIDENT.blocks)
+	testing.expect_value(t, conns[0].streams.ring_spare_n, RESIDENT.ring_groups)
+	testing.expect_value(t, pool_setup(&conns[1], windows, 1 << 20), Connection_Error.None)
+	testing.expect_value(t, budget.block_pool_out(&store.blocks), 2 * RESIDENT.blocks)
+	testing.expect_value(t, budget.block_pool_out(&store.rings), 2 * RESIDENT.ring_groups)
+	testing.expect_value(t, pool_setup(&conns[2], windows, 1 << 20), Connection_Error.Capacity)
+	testing.expect_value(t, budget.block_pool_out(&store.blocks), 2 * RESIDENT.blocks)
+	testing.expect_value(t, budget.block_pool_out(&store.rings), 2 * RESIDENT.ring_groups)
+	refused := &conns[2].streams
+	testing.expect(t, refused.reserve_n == 0 && refused.ring_spare == nil && refused.store.pool == nil)
+
+	c := &conns[0]
+	p := &c.streams
+	a := &c.bufs[1]
+	b := &c.bufs[POOL_RING_RECORDS + 2]
+	a.used, b.used = true, true
+	testing.expect(t, win_reserve(c, a, .Recv, 0, 4000, true), "four blocks of the reserve")
+	testing.expect_value(t, p.reserve_n, RESIDENT.blocks - 4)
+	testing.expect_value(t, budget.block_pool_out(&store.blocks), 2 * RESIDENT.blocks)
+	testing.expect(t, win_reserve(c, b, .Recv, 0, 3000), "three blocks of the store")
+	testing.expect_value(t, p.reserve_n, RESIDENT.blocks - 4)
+	testing.expect_value(t, budget.block_pool_out(&store.blocks), 2 * RESIDENT.blocks + 3)
+	testing.expect(t, p.rings[0] != nil && p.rings[1] != nil && p.ring_spare == nil)
+	testing.expect_value(t, budget.block_pool_out(&store.rings), 2 * RESIDENT.ring_groups)
+
+	win_clear(c, b, .Recv)
+	testing.expect_value(t, p.reserve_n, RESIDENT.blocks - 1)
+	testing.expect_value(t, budget.block_pool_out(&store.blocks), 2 * RESIDENT.blocks + 3)
+	win_clear(c, a, .Recv)
+	testing.expect_value(t, p.reserve_n, RESIDENT.blocks)
+	testing.expect_value(t, budget.block_pool_out(&store.blocks), 2 * RESIDENT.blocks)
+	testing.expect_value(t, p.ring_spare_n, RESIDENT.ring_groups)
+	testing.expect_value(t, budget.block_pool_out(&store.rings), 2 * RESIDENT.ring_groups)
+
+	pool_release(c)
+	testing.expect_value(t, budget.block_pool_out(&store.blocks), RESIDENT.blocks)
+	testing.expect_value(t, pool_setup(&conns[2], windows, 1 << 20), Connection_Error.None)
+	pool_release(&conns[1])
+	pool_release(&conns[2])
+	testing.expect_value(t, budget.block_pool_out(&store.rings), 0)
+	testing.expect_value(t, budget.block_pool_out(&store.blocks), 0)
+}
+
+@(test)
+stream_pool_holds_the_extension_its_resident_rings_reach :: proc(t: ^testing.T) {
+	GROUPS :: STREAM_RESIDENT / POOL_RING_RECORDS + 1
+	windows := Stream_Windows {
+		send      = 4096,
+		recv      = 4096,
+		allocator = mem.panic_allocator(),
+		resident  = {blocks = 8, ring_groups = GROUPS},
+	}
+	store: Resident_Store
+	resident_store_init(&store, &windows, 16, 2 * GROUPS, 1)
+	defer resident_store_destroy(&store)
+	blocks, ring_groups, extension := stream_resident_held(windows.resident)
+	testing.expect(t, blocks == 8 && ring_groups == GROUPS && extension)
+	_, _, within := stream_resident_held({blocks = 8, ring_groups = GROUPS - 1})
+	testing.expect(t, !within, "sixteen records are in the connection")
+	blocks, ring_groups, extension = stream_resident_held({})
+	testing.expect(t, blocks == STREAM_FLOOR_BLOCKS && ring_groups == 1 && !extension)
+
+	conns: [2]Connection
+	c := &conns[0]
+	testing.expect_value(t, pool_setup(c, windows, 1 << 20), Connection_Error.None)
+	testing.expect(t, c.extension != nil && buf_slots(c) == CONNECTION_STREAMS)
+	testing.expect_value(t, budget.block_pool_out(&store.extensions), 1)
+	stream_extension_settle(c)
+	testing.expect(t, c.extension != nil, "an unused resident extension went back")
+	testing.expect_value(t, pool_setup(&conns[1], windows, 1 << 20), Connection_Error.Capacity)
+	testing.expect_value(t, budget.block_pool_out(&store.blocks), 8)
+	testing.expect_value(t, budget.block_pool_out(&store.rings), GROUPS)
+	pool_release(c)
+	testing.expect_value(t, budget.block_pool_out(&store.extensions), 0)
+	testing.expect_value(t, budget.block_pool_out(&store.blocks), 0)
+	testing.expect_value(t, budget.block_pool_out(&store.rings), 0)
+
+	windows.store.extensions = nil
+	testing.expect_value(t, pool_setup(c, windows, 1 << 20), Connection_Error.Invalid)
+}
+
+@(test)
+stream_pool_refuses_a_resident_part_it_cannot_hold :: proc(t: ^testing.T) {
+	windows := Stream_Windows {
+		send      = 4096,
+		recv      = 4096,
+		allocator = mem.panic_allocator(),
+	}
+	store: Resident_Store
+	resident_store_init(&store, &windows, 16, 4, 0)
+	defer resident_store_destroy(&store)
+	c: Connection
+	for resident in ([]Stream_Resident {
+		{blocks = 8},
+		{ring_groups = 2},
+		{blocks = -1, ring_groups = 2},
+		{blocks = 8, ring_groups = POOL_RING_GROUPS + 1},
+	}) {
+		windows.resident = resident
+		testing.expect_value(t, pool_setup(&c, windows, 1 << 20), Connection_Error.Invalid)
+	}
+	windows.resident = {blocks = 8, ring_groups = 2}
+	unringed := windows
+	unringed.store.rings = nil
+	testing.expect_value(t, pool_setup(&c, unringed, 1 << 20), Connection_Error.Invalid)
+	heap := windows
+	heap.store = {}
+	heap.allocator = context.allocator
+	testing.expect_value(t, pool_setup(&c, heap, 1 << 20), Connection_Error.Invalid)
+	small := windows
+	small.send, small.recv = CONNECTION_STREAM_BYTES, CONNECTION_STREAM_BYTES
+	testing.expect_value(t, pool_setup(&c, small, 1 << 20), Connection_Error.Invalid)
+	testing.expect_value(t, budget.block_pool_out(&store.blocks), 0)
+	testing.expect_value(t, budget.block_pool_out(&store.rings), 0)
+}
+
 @(test)
 stream_ring_need_counts_each_group_without_a_ring_once :: proc(t: ^testing.T) {
 	BLOCKS :: 32

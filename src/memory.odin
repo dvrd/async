@@ -121,6 +121,7 @@ Server_Memory_Shape :: struct {
 	connections:   int,
 	h3_connections: int,
 	h3_listeners:  int,
+	h3_resident:   quic.Stream_Resident,
 	ws_session:    int,
 }
 
@@ -190,8 +191,13 @@ server_h3_floor_bytes :: proc(needs: Server_Memory_Shape) -> i64 {
 	}
 
 	ring := quic.stream_ring_bytes(http3.SEND_STREAM_WINDOW, http3.RECEIVE_STREAM_WINDOW)
-	floor := i64(quic.STREAM_FLOOR_BLOCKS * quic.STREAM_STORE_STRIDE + ring)
+	blocks, ring_groups, extension := quic.stream_resident_held(needs.h3_resident)
+	floor := i64(blocks) * quic.STREAM_STORE_STRIDE + i64(ring_groups) * i64(ring)
 	floor += i64(server_h3_connection_bytes())
+	if extension {
+		floor += i64(server_quic_extension_bytes())
+	}
+
 	flights, post_handshakes, early_controls := server_h3_side_counts(needs)
 	side := i64(flights) * i64(server_quic_flight_bytes())
 	side += i64(post_handshakes) * i64(server_quic_post_handshake_bytes())
@@ -362,11 +368,14 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 	}
 
 	quic_blocks := 0
+	resident_blocks, resident_rings, resident_extension := quic.stream_resident_held(
+		needs.h3_resident,
+	)
 
 	if .HTTP3 in needs.protocols {
 		quic_share := rest / 100 * SERVER_QUIC_STREAM_SHARE_PERCENT
 		quic_blocks = int(quic_share / quic.STREAM_STORE_STRIDE)
-		quic_blocks += needs.h3_connections * quic.STREAM_FLOOR_BLOCKS
+		quic_blocks += needs.h3_connections * resident_blocks
 	}
 
 	plan.specs[SERVER_POOL_QUIC_STREAM] = {
@@ -382,7 +391,7 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 
 	if .HTTP3 in needs.protocols {
 		quic_rings = int(rest / 100 * SERVER_QUIC_RING_SHARE_PERCENT / i64(ring_bytes))
-		quic_rings += needs.h3_connections
+		quic_rings += needs.h3_connections * resident_rings
 	}
 
 	plan.specs[SERVER_POOL_QUIC_RING] = {
@@ -399,6 +408,9 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 		h3_connections = needs.h3_connections
 		share := rest / 100 * SERVER_QUIC_EXTENSION_SHARE_PERCENT
 		quic_extensions = int(share / i64(server_quic_extension_bytes()))
+		if resident_extension {
+			quic_extensions += needs.h3_connections
+		}
 	}
 
 	plan.specs[SERVER_POOL_H3_CONNECTION] = {
@@ -721,14 +733,19 @@ server_memory_plan_enough :: proc(plan: Server_Memory_Plan, needs: Server_Memory
 	if .HTTP3 in needs.protocols {
 		h3 := plan.specs[SERVER_POOL_H3_REQUEST].count
 		floors := needs.h3_connections
-		streams := plan.specs[SERVER_POOL_QUIC_STREAM].count - floors * quic.STREAM_FLOOR_BLOCKS
+		blocks, ring_groups, extension := quic.stream_resident_held(needs.h3_resident)
+		streams := plan.specs[SERVER_POOL_QUIC_STREAM].count - floors * blocks
 
 		if h3 / shares < SERVER_MIN_H3_PER_SHARE do return false
 		if streams / shares < SERVER_MIN_QUIC_STREAMS_PER_SHARE do return false
-		rings := plan.specs[SERVER_POOL_QUIC_RING].count - floors
+		rings := plan.specs[SERVER_POOL_QUIC_RING].count - floors * ring_groups
 
 		if rings / shares < SERVER_MIN_QUIC_RINGS_PER_SHARE do return false
 		extensions := plan.specs[SERVER_POOL_QUIC_EXTENSION].count
+
+		if extension {
+			extensions -= floors
+		}
 
 		if extensions / shares < SERVER_MIN_QUIC_EXTENSIONS_PER_SHARE do return false
 		post_handshakes := plan.specs[SERVER_POOL_QUIC_POST_HANDSHAKE].count

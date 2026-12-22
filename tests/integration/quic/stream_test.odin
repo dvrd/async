@@ -1133,12 +1133,62 @@ conn_stream_store_exhaustion_holds_data_back :: proc(t: ^testing.T) {
 	limits.recv_max_stream_data = BULK_WINDOW
 	p := open_pair(t, limits, false, test_store_windows(store))
 	settle(t, p)
-	testing.expect_value(t, p.client.streams.floor_n, quic.STREAM_FLOOR_BLOCKS)
-	testing.expect_value(t, p.server.streams.floor_n, quic.STREAM_FLOOR_BLOCKS)
+	testing.expect_value(t, p.client.streams.reserve_n, quic.STREAM_FLOOR_BLOCKS)
+	testing.expect_value(t, p.server.streams.reserve_n, quic.STREAM_FLOOR_BLOCKS)
 	testing.expect_value(t, p.client.streams.quota[.Send], STORE / quic.STREAM_STORE_SHARE)
 	bulk_transfer(t, p)
 	testing.expect(t, store.pool.stats.exhausted > 0, "the store never ran out")
 	testing.expect(t, store.pool.peak <= STORE)
+	close_pair(p)
+	testing.expect_value(t, budget.block_pool_out(&store.pool), 0)
+	testing.expect_value(t, budget.block_pool_out(&store.rings), 0)
+}
+
+@(test)
+conn_resident_blocks_stay_with_their_connection_while_it_lives :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	STORE :: 256
+	RESIDENT :: quic.Stream_Resident{blocks = 14, ring_groups = 2}
+	store := test_stream_store(STORE)
+	defer test_stream_store_free(store)
+	limits := wide_limits()
+	limits.max_stream_data = BULK_WINDOW
+	limits.recv_max_stream_data = BULK_WINDOW
+	windows := test_store_windows(store)
+	windows.resident = RESIDENT
+	p := open_pair(t, limits, false, windows)
+	settle(t, p)
+	testing.expect_value(t, budget.block_pool_out(&store.pool), 2 * RESIDENT.blocks)
+	testing.expect_value(t, budget.block_pool_out(&store.rings), 2 * RESIDENT.ring_groups)
+	bulk_transfer(t, p)
+	testing.expect(t, store.pool.peak > 2 * RESIDENT.blocks, "the transfer took nothing past the resident parts")
+	testing.expect_value(t, budget.block_pool_out(&store.pool), 2 * RESIDENT.blocks)
+	testing.expect_value(t, budget.block_pool_out(&store.rings), 2 * RESIDENT.ring_groups)
+	for c in ([2]^quic.Connection{p.client, p.server}) {
+		testing.expect_value(t, c.streams.reserve_n, RESIDENT.blocks)
+		testing.expect_value(t, c.streams.ring_spare_n, RESIDENT.ring_groups)
+	}
+
+	candidate := new(quic.Connection)
+	defer free(candidate)
+	wanting := windows
+	wanting.resident.blocks = STORE - 2 * RESIDENT.blocks + 1
+	testing.expect_value(
+		t,
+		quic.adopt_established(candidate, &p.client.hs, adopt_from(p, wanting, BULK_WINDOW)),
+		quic.Connection_Error.Capacity,
+	)
+	testing.expect(t, !candidate.initialized, "a connection was adopted without its resident part")
+	testing.expect_value(t, budget.block_pool_out(&store.pool), 2 * RESIDENT.blocks)
+	testing.expect_value(t, budget.block_pool_out(&store.rings), 2 * RESIDENT.ring_groups)
+	wanting.resident.blocks = STORE - 2 * RESIDENT.blocks
+	testing.expect_value(
+		t,
+		quic.adopt_established(candidate, &p.client.hs, adopt_from(p, wanting, BULK_WINDOW)),
+		quic.Connection_Error.None,
+	)
+	testing.expect_value(t, budget.block_pool_out(&store.pool), STORE)
+	quic.connection_destroy(candidate)
 	close_pair(p)
 	testing.expect_value(t, budget.block_pool_out(&store.pool), 0)
 	testing.expect_value(t, budget.block_pool_out(&store.rings), 0)

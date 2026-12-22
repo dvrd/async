@@ -2952,6 +2952,10 @@ internal	QUIC_Retry_Tokens	alias	quic_api.Retry_Tokens
 internal	QUIC_Retry_Tokens	target	struct
 internal	QUIC_STREAM_FLOOR_BLOCKS	alias	quic_api.STREAM_FLOOR_BLOCKS
 internal	QUIC_STREAM_FLOOR_BLOCKS	target	type_of(CONNECTION_MAX_RECEIVE)
+internal	QUIC_Stream_Resident	alias	quic_api.Stream_Resident
+internal	QUIC_Stream_Resident	target	struct
+internal	QUIC_Stream_Resident.blocks	field	int
+internal	QUIC_Stream_Resident.ring_groups	field	int
 internal	QUIC_Stream_Store	alias	quic_api.Stream_Store
 internal	QUIC_Stream_Store	target	struct
 internal	QUIC_Stream_Store.pool	field	^budget.Block_Pool
@@ -3175,6 +3179,7 @@ internal	Server_Memory_Shape.head_bytes	field	int
 internal	Server_Memory_Shape.connections	field	int
 internal	Server_Memory_Shape.h3_connections	field	int
 internal	Server_Memory_Shape.h3_listeners	field	int
+internal	Server_Memory_Shape.h3_resident	field	quic.Stream_Resident
 internal	Server_Memory_Shape.ws_session	field	int
 internal	Server_Record_Pools	struct	struct
 internal	Server_Record_Pools.connections	field	^budget.Block_Pool

@@ -414,7 +414,7 @@ stream_extension_used :: proc(c: ^Connection) -> bool {
 }
 
 stream_extension_settle :: proc(c: ^Connection) {
-	if c.extension == nil || stream_extension_used(c) {
+	if c.extension == nil || c.streams.resident_extension || stream_extension_used(c) {
 		return
 	}
 

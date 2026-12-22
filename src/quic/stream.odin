@@ -1836,6 +1836,12 @@ Stream_Windows :: struct {
 	send_pool, recv_pool: int,
 	allocator:            mem.Allocator,
 	store:                Stream_Store,
+	resident:             Stream_Resident,
+}
+
+Stream_Resident :: struct {
+	blocks:      int,
+	ring_groups: int,
 }
 
 Stream_Store :: struct {
@@ -1853,6 +1859,21 @@ STREAM_STORE_STRIDE :: POOL_BLOCK + POOL_BLOCK / 4
 #assert(STREAM_STORE_STRIDE % budget.BLOCK_ALIGNMENT == 0)
 STREAM_FLOOR_BLOCKS :: CONNECTION_MAX_RECEIVE / POOL_BLOCK + 1
 STREAM_STORE_SHARE :: 4
+
+stream_resident_held :: proc(
+	resident: Stream_Resident,
+) -> (
+	blocks, ring_groups: int,
+	extension: bool,
+) {
+	if resident == {} {
+		return STREAM_FLOOR_BLOCKS, 1, false
+	}
+
+	extension = resident.ring_groups * POOL_RING_RECORDS > STREAM_RESIDENT
+
+	return resident.blocks, resident.ring_groups, extension
+}
 
 stream_ring_bytes :: proc(send, recv: int) -> int {
 	slots := (send + POOL_BLOCK - 1) / POOL_BLOCK + 1 + (recv + POOL_BLOCK - 1) / POOL_BLOCK + 1
@@ -1886,10 +1907,14 @@ Stream_Pool :: struct {
 	rings:         [POOL_RING_GROUPS][]u32,
 	ring_held:     [POOL_RING_GROUPS]int,
 	ring_spare:    []u32,
+	ring_spare_n:  int,
+	ring_keep:     int,
 	allocator:     mem.Allocator,
 	store:         Stream_Store,
-	floor:         [STREAM_FLOOR_BLOCKS]u32,
-	floor_n:       int,
+	reserve:       u32,
+	reserve_n:     int,
+	reserve_keep:  int,
+	resident_extension: bool,
 }
 
 stream_windows :: proc(c: ^Connection) -> (send, recv: int) {
@@ -1964,7 +1989,7 @@ pool_setup :: proc(c: ^Connection, w: Stream_Windows, recv_max_data: u64) -> Con
 	if w.recv_pool < 0 { return .Invalid }
 
 	if send <= CONNECTION_STREAM_BYTES && recv <= CONNECTION_STREAM_BYTES {
-		if w.send_pool != 0 || w.recv_pool != 0 {
+		if w.send_pool != 0 || w.recv_pool != 0 || w.resident != {} {
 			return .Invalid
 		}
 
@@ -2013,6 +2038,16 @@ pool_setup :: proc(c: ^Connection, w: Stream_Windows, recv_max_data: u64) -> Con
 		if w.store.early_controls.block_bytes < size_of(Early_Controls) { return .Invalid }
 	}
 
+	blocks, ring_groups, extension := stream_resident_held(w.resident)
+
+	if w.resident != {} {
+		if w.store.rings == nil { return .Invalid }
+		if blocks < 1 { return .Invalid }
+		if ring_groups < 1 { return .Invalid }
+		if ring_groups > POOL_RING_GROUPS { return .Invalid }
+		if extension && w.store.extensions == nil { return .Invalid }
+	}
+
 	p := &c.streams
 	p^ = {
 		block = POOL_BLOCK,
@@ -2050,8 +2085,9 @@ pool_setup :: proc(c: ^Connection, w: Stream_Windows, recv_max_data: u64) -> Con
 		share := max(w.store.blocks / STREAM_STORE_SHARE, 1)
 		p.quota[.Send] = min(p.quota[.Send], share)
 		p.quota[.Recv] = min(p.quota[.Recv], share)
+		p.reserve_keep = blocks
 
-		for p.floor_n < STREAM_FLOOR_BLOCKS {
+		for p.reserve_n < blocks {
 			entry := pool_store_take(p)
 
 			if entry == 0 {
@@ -2060,22 +2096,74 @@ pool_setup :: proc(c: ^Connection, w: Stream_Windows, recv_max_data: u64) -> Con
 				return .Capacity
 			}
 
-			p.floor[p.floor_n] = entry
-			p.floor_n += 1
+			reserve_push(p, entry)
 		}
 	}
 
 	if w.store.rings != nil {
-		p.ring_spare = pool_ring_take(p)
+		p.ring_keep = ring_groups
 
-		if p.ring_spare == nil {
-			pool_store_free(p)
-			p^ = {}
-			return .Capacity
+		for p.ring_spare_n < ring_groups {
+			rings := pool_ring_take(p)
+
+			if rings == nil {
+				pool_store_free(p)
+				p^ = {}
+				return .Capacity
+			}
+
+			ring_spare_push(p, rings)
 		}
 	}
 
+	if extension && !stream_extension_take(c) {
+		pool_store_free(p)
+		p^ = {}
+		return .Capacity
+	}
+
+	p.resident_extension = extension
+
 	return .None
+}
+
+reserve_push :: proc(p: ^Stream_Pool, entry: u32) {
+	pool_link(pool_block(p, entry), p.reserve)
+	p.reserve = entry
+	p.reserve_n += 1
+}
+
+reserve_pop :: proc(p: ^Stream_Pool) -> u32 {
+	assert(p.reserve_n > 0)
+	entry := p.reserve
+	block := pool_block(p, entry)
+	p.reserve = pool_next(block)
+	pool_link(block, 0)
+	p.reserve_n -= 1
+
+	return entry
+}
+
+ring_spare_push :: proc(p: ^Stream_Pool, rings: []u32) {
+	(^rawptr)(raw_data(rings))^ = raw_data(p.ring_spare)
+	p.ring_spare = rings
+	p.ring_spare_n += 1
+}
+
+ring_spare_pop :: proc(p: ^Stream_Pool) -> []u32 {
+	rings := p.ring_spare
+
+	if rings == nil {
+		return nil
+	}
+
+	link := (^rawptr)(raw_data(rings))
+	next := ([^]u32)(link^)
+	link^ = nil
+	p.ring_spare = next[:len(rings)] if next != nil else nil
+	p.ring_spare_n -= 1
+
+	return rings
 }
 
 pool_ring_take :: proc(p: ^Stream_Pool) -> []u32 {
@@ -2164,11 +2252,9 @@ pool_store_take :: proc(p: ^Stream_Pool) -> u32 {
 }
 
 pool_store_free :: proc(p: ^Stream_Pool) {
-	for entry in p.floor[:p.floor_n] {
-		budget.block_give(p.store.pool, raw_data(pool_block(p, entry)))
+	for p.reserve_n > 0 {
+		budget.block_give(p.store.pool, raw_data(pool_block(p, reserve_pop(p))))
 	}
-
-	p.floor_n = 0
 
 	for &group in p.rings {
 		for &entry in group {
@@ -2193,9 +2279,8 @@ pool_store_free :: proc(p: ^Stream_Pool) {
 		group = nil
 	}
 
-	if p.ring_spare != nil {
-		pool_ring_give(p, p.ring_spare)
-		p.ring_spare = nil
+	for p.ring_spare_n > 0 {
+		pool_ring_give(p, ring_spare_pop(p))
 	}
 
 	p.ring_held = {}
@@ -2233,9 +2318,8 @@ pool_take :: proc(p: ^Stream_Pool, d: Direction, frontier := false) -> u32 {
 	if p.store.pool != nil {
 		entry: u32
 
-		if frontier && p.floor_n > 0 {
-			p.floor_n -= 1
-			entry = p.floor[p.floor_n]
+		if frontier && p.reserve_n > 0 {
+			entry = reserve_pop(p)
 		} else if p.held[d] < p.quota[d] {
 			entry = pool_store_take(p)
 		}
@@ -2321,9 +2405,8 @@ pool_give :: proc(p: ^Stream_Pool, d: Direction, entry: u32, written: int) {
 	if p.store.pool != nil {
 		p.held[d] -= 1
 
-		if p.floor_n < STREAM_FLOOR_BLOCKS {
-			p.floor[p.floor_n] = entry
-			p.floor_n += 1
+		if p.reserve_n < p.reserve_keep {
+			reserve_push(p, entry)
 			return
 		}
 
@@ -2347,7 +2430,7 @@ pool_has :: proc(c: ^Connection, d: Direction, need: int, frontier := 0) -> bool
 		return need <= pool_room(c, d)
 	}
 
-	shared := need - min(frontier, c.streams.floor_n)
+	shared := need - min(frontier, c.streams.reserve_n)
 
 	if shared <= 0 {
 		return true
@@ -2398,8 +2481,7 @@ win_ring_claim :: proc(c: ^Connection, b: ^Buf, d: Direction) -> []u32 {
 	group := &p.rings[buf_index(c, b) / POOL_RING_RECORDS]
 
 	if group^ == nil && p.store.rings != nil {
-		group^ = p.ring_spare
-		p.ring_spare = nil
+		group^ = ring_spare_pop(p)
 
 		if group^ == nil {
 			group^ = pool_ring_take(p)
@@ -2461,11 +2543,7 @@ pool_rings_has :: proc(c: ^Connection, need: int) -> bool {
 		return true
 	}
 
-	shared := need
-
-	if p.ring_spare != nil {
-		shared -= 1
-	}
+	shared := need - p.ring_spare_n
 
 	return shared <= 0 || budget.block_pool_ready(p.store.rings, shared)
 }
@@ -2518,8 +2596,8 @@ win_ring_drop :: proc(c: ^Connection, group: int) {
 		buf_at(c, at).recv_head = 0
 	}
 
-	if p.ring_spare == nil {
-		p.ring_spare = rings
+	if p.ring_spare_n < p.ring_keep {
+		ring_spare_push(p, rings)
 		return
 	}
 
