@@ -501,7 +501,7 @@ h3_full_table_gives_up_a_quiet_connection_for_a_new_client :: proc(t: ^testing.T
 		on_request      = abuse_handler,
 		on_request_user = server,
 		max_connections = HELD,
-		idle            = {timeout = 10 * time.Second},
+		idle            = {timeout = E2E_OUT_OF_REACH},
 	}
 	port, ok := listener_listen(&server.listener)
 	assert(ok)
@@ -512,6 +512,7 @@ h3_full_table_gives_up_a_quiet_connection_for_a_new_client :: proc(t: ^testing.T
 	clients: [HELD]^Client
 	for i in 0 ..< HELD {
 		pools[i] = new(Pool)
+		pools[i].config.idle = {timeout = E2E_OUT_OF_REACH}
 		clients[i] = abuse_connect(t, server, pools[i], port, roots)
 	}
 	defer for pool in pools {
