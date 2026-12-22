@@ -2261,10 +2261,10 @@ h1_server_idle_and_head_timers_pause_during_a_request :: proc(t: ^testing.T) {
 	defer free(f, runtime.heap_allocator())
 	f.status, f.length, f.body, f.hold = 200, -2, "ok", true
 	f.config = {idle_timeout = 100 * time.Millisecond, head_timeout = 100 * time.Millisecond}
+	f.queued = "GET /held HTTP/1.1\r\nHost: a\r\n\r\n"
 	@(static) fixture: ^Fixture
 	fixture = f
 	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
-		send_all(client, "GET /held HTTP/1.1\r\nHost: a\r\n\r\n")
 		for !sync.atomic_load(&fixture.holding) {
 			time.sleep(time.Millisecond)
 		}
