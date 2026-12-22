@@ -431,8 +431,8 @@ post_handshake_bytes_of_a_lost_packet_are_sent_again :: proc(t: ^testing.T) {
 	for named in ([2]bool{true, false}) {
 		c := new(Connection)
 		defer free(c)
-		testing.expect(t, flight_take(c))
-		defer flight_give(c)
+		testing.expect(t, test_flight_take(c))
+		defer test_flight_give(c)
 		defer post_handshake_clear(c)
 		c.initialized = true
 		c.model.packets[int(Space.Application)] = c.flight.app_pkts[:]
@@ -1015,8 +1015,8 @@ handshake_crypto_after_release_is_dropped :: proc(t: ^testing.T) {
 reset_terminal_clears_the_journal_and_its_order :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 
 	for pn in 10 ..< u64(13) {
 		testing.expect(t, record_tx(c, {pn = pn, done = true}))
@@ -1139,8 +1139,8 @@ ack_work_bound :: proc(ranges, packets, lost: int) -> int {
 ack_work_is_bounded_under_fragmented_ranges :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	defer post_handshake_clear(c)
 	ack_work_fixture(t, c)
 	defer pool_release(c)
@@ -1201,8 +1201,8 @@ ack_work_is_bounded_under_fragmented_ranges :: proc(t: ^testing.T) {
 ack_work_of_one_range_walks_only_its_packets :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	defer post_handshake_clear(c)
 	ack_work_fixture(t, c)
 	defer pool_release(c)
@@ -1383,8 +1383,8 @@ ack_later_events :: proc(t: ^testing.T, c: ^Connection, now: i64, next: u64) -> 
 ack_of_a_middle_range_past_the_placements_loses_nothing :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	ack_drop_fixture(t, c, []u64{2, 5, 8, 11, 17, 20}, 21)
 	window := c.model.congestion_window
 	payload: [1024]u8
@@ -1404,8 +1404,8 @@ ack_of_a_middle_range_past_the_placements_loses_nothing :: proc(t: ^testing.T) {
 ack_frame_of_more_ranges_than_kept_loses_nothing :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	pns: [CONNECTION_PACKETS]u64
 
 	for &pn, i in pns {
@@ -1457,8 +1457,8 @@ ack_frames_keep_the_highest_range :: proc(t: ^testing.T) {
 ecn_stays_validated_after_an_ack_of_many_frames :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	pns := [13]u64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
 	ack_drop_fixture(t, c, pns[:], 13)
 	payload: [1024]u8
@@ -1642,8 +1642,8 @@ ack_work_per_octet_is_bounded :: proc(t: ^testing.T) {
 	measure :: proc(t: ^testing.T, name: string, pns: []u64, datagram: []u8, worst: ^f64) {
 		c := new(Connection)
 		defer free(c)
-		testing.expect(t, flight_take(c))
-		defer flight_give(c)
+		testing.expect(t, test_flight_take(c))
+		defer test_flight_give(c)
 		ack_drop_fixture(t, c, pns, ACK_WORK_TOP + 1)
 		steps, parse := ack_work_of(t, c, datagram)
 		octets := len(datagram)
@@ -1702,8 +1702,8 @@ ack_work_per_octet_is_bounded :: proc(t: ^testing.T) {
 
 	big := new(Connection)
 	defer free(big)
-	testing.expect(t, flight_take(big))
-	defer flight_give(big)
+	testing.expect(t, test_flight_take(big))
+	defer test_flight_give(big)
 	ack_drop_fixture(t, big, pns[:], largest + 1)
 	steps, parse := ack_work_of(t, big, datagram[:at])
 	log.infof("tiny runs: %d octets, %d steps, %d of them the parse", at, steps, parse)
@@ -1868,8 +1868,8 @@ stream_extension_backs_records_past_the_resident_ones_until_they_are_released ::
 stream_extension_follows_the_recovery_records :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	c.streams.allocator = context.allocator
 	defer stream_extension_give(c)
 	error := recovery_init(
@@ -1925,8 +1925,8 @@ stream_room_drops_a_packet_that_opens_streams_past_a_missing_extension :: proc(
 ) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	c.role = .Server
 	c.recv_streams = {100, 100}
 	c.streams.allocator = {stream_room_failing_allocator, nil}

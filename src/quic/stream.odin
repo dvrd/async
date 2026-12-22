@@ -96,7 +96,7 @@ adopt_established :: proc(
 		cfg.peer_cid,
 		initial_pkts,
 		handshake_pkts,
-		c.idle_packets[:],
+		c.floor.app_pkts[:],
 		c.model_streams[:],
 		size,
 	); e != .None {
@@ -830,7 +830,7 @@ when ODIN_TEST {
 }
 
 record_tx :: proc(c: ^Connection, t: Tx_Packet) -> bool {
-	if c.tx_used == TX_FRAMES || !flight_take(c) {
+	if !journal_reserve(c, 1) {
 		return false
 	}
 
@@ -842,6 +842,7 @@ record_tx :: proc(c: ^Connection, t: Tx_Packet) -> bool {
 		}
 
 		i := w * 64 + int(intrinsics.count_trailing_zeros(free))
+		assert(i < len(c.tx), "the journal has room past its capacity")
 		slot := &c.tx[i]
 		assert(!slot.active)
 		slot^ = t
@@ -874,11 +875,57 @@ Connection_Flight :: struct {
 	tx_order_slot: [TX_ORDER]u16,
 }
 
+FLOOR_PACKETS :: K_INITIAL_WINDOW_PACKETS
+FLOOR_FRAMES :: FLOOR_PACKETS * JOURNAL_PACKET_FRAMES
+FLOOR_ORDER :: 2 * FLOOR_FRAMES
+
+#assert(FLOOR_PACKETS >= 1)
+#assert(FLOOR_PACKETS < CONNECTION_PACKETS)
+#assert(FLOOR_FRAMES < TX_FRAMES)
+#assert(FLOOR_ORDER < TX_ORDER)
+#assert(
+	size_of(Connection_Floor) ==
+	FLOOR_PACKETS * size_of(Recovery_Packet) +
+		FLOOR_FRAMES * size_of(Tx_Packet) +
+		FLOOR_ORDER * (size_of(u64) + size_of(u16)),
+)
+
+Connection_Floor :: struct {
+	app_pkts:      [FLOOR_PACKETS]Recovery_Packet,
+	tx:            [FLOOR_FRAMES]Tx_Packet,
+	tx_order_pn:   [FLOOR_ORDER]u64,
+	tx_order_slot: [FLOOR_ORDER]u16,
+}
+
 flight_wire :: proc(c: ^Connection) {
+	assert(c.flight == nil)
 	c.model.packets_take = flight_packets_take
+	floor_address(c)
+}
+
+floor_address :: proc(c: ^Connection) {
+	assert(c.flight == nil)
+	c.model.packets[int(Space.Application)] = c.floor.app_pkts[:]
+	c.tx = c.floor.tx[:]
+	c.tx_order_pn = c.floor.tx_order_pn[:]
+	c.tx_order_slot = c.floor.tx_order_slot[:]
+}
+
+floor_clear :: proc(c: ^Connection) {
+	c.floor = {}
+
+	for &p in c.floor.app_pkts {
+		p.stream_slot = -1
+	}
 }
 
 flight_packets_take :: proc(m: ^Recovery) -> bool {
+	space := int(Space.Application)
+
+	if m.order_n[space] < len(m.packets[space]) {
+		return true
+	}
+
 	return flight_take(container_of(m, Connection, "model"))
 }
 
@@ -887,51 +934,75 @@ flight_take :: proc(c: ^Connection) -> bool {
 		return true
 	}
 
-	flight: ^Connection_Flight
+	flight := flight_block_take(c)
 
-	if pool := c.streams.store.flights; pool != nil {
-		block, failed := budget.block_take(pool)
-
-		if failed != nil {
-			return false
-		}
-
-		mem.zero(block, size_of(budget.Block_Link))
-		flight = cast(^Connection_Flight)block
-		c.flight_pool = pool
-	} else {
-		allocator := c.streams.allocator
-
-		if allocator.procedure == nil {
-			allocator = context.allocator
-		}
-
-		made, failed := new(Connection_Flight, allocator)
-
-		if failed != nil {
-			return false
-		}
-
-		flight = made
-		c.flight_allocator = allocator
+	if flight == nil {
+		return false
 	}
 
 	when ODIN_TEST {
 		assert(flight_zero(flight))
 	}
 
-	for &p in flight.app_pkts {
+	flight_adopt(c, flight)
+	return true
+}
+
+flight_block_take :: proc(c: ^Connection) -> ^Connection_Flight {
+	assert(c.flight == nil)
+	assert(c.flight_pool == nil)
+
+	if pool := c.streams.store.flights; pool != nil {
+		block, failed := budget.block_take(pool)
+
+		if failed != nil {
+			return nil
+		}
+
+		mem.zero(block, size_of(budget.Block_Link))
+		c.flight_pool = pool
+		return cast(^Connection_Flight)block
+	}
+
+	allocator := c.streams.allocator
+
+	if allocator.procedure == nil {
+		allocator = context.allocator
+	}
+
+	made, failed := new(Connection_Flight, allocator)
+
+	if failed != nil {
+		return nil
+	}
+
+	c.flight_allocator = allocator
+	return made
+}
+
+flight_adopt :: proc(c: ^Connection, flight: ^Connection_Flight) {
+	space := int(Space.Application)
+	assert(c.flight == nil)
+	assert(raw_data(c.tx) == raw_data(c.floor.tx[:]))
+	assert(raw_data(c.model.packets[space]) == raw_data(c.floor.app_pkts[:]))
+	assert(c.model.packet_active[space] >> FLOOR_PACKETS == 0)
+	assert(c.tx_end <= FLOOR_FRAMES)
+	assert(c.tx_order_n <= FLOOR_ORDER)
+
+	copy(flight.app_pkts[:], c.floor.app_pkts[:])
+	for &p in flight.app_pkts[FLOOR_PACKETS:] {
 		p.stream_slot = -1
 	}
 
-	assert(c.model.packet_active[int(Space.Application)] == 0)
+	copy(flight.tx[:], c.floor.tx[:c.tx_end])
+	copy(flight.tx_order_pn[:], c.floor.tx_order_pn[:c.tx_order_n])
+	copy(flight.tx_order_slot[:], c.floor.tx_order_slot[:c.tx_order_n])
+	floor_clear(c)
 	c.flight = flight
-	c.model.packets[int(Space.Application)] = flight.app_pkts[:]
+	c.model.packets[space] = flight.app_pkts[:]
 	c.tx = flight.tx[:]
 	c.tx_order_pn = flight.tx_order_pn[:]
 	c.tx_order_slot = flight.tx_order_slot[:]
-
-	return true
 }
 
 flight_settle :: proc(c: ^Connection) {
@@ -943,23 +1014,23 @@ flight_settle :: proc(c: ^Connection) {
 }
 
 flight_give :: proc(c: ^Connection) {
+	space := int(Space.Application)
+	assert(c.model.packet_active[space] == 0, "a flight given back with a packet in flight")
 	flight := c.flight
-
-	if flight == nil {
-		return
-	}
-
 	c.flight = nil
-	c.tx = nil
-	c.tx_order_pn = nil
-	c.tx_order_slot = nil
-	c.model.packets[int(Space.Application)] = c.idle_packets[:]
-	c.model.order_n[int(Space.Application)] = 0
+	c.model.order_n[space] = 0
 	c.tx_active = {}
 	c.tx_end = 0
 	c.tx_used = 0
 	c.tx_order_lo = 0
 	c.tx_order_n = 0
+	floor_clear(c)
+	floor_address(c)
+
+	if flight == nil {
+		return
+	}
+
 	mem.zero(flight, size_of(Connection_Flight))
 
 	if pool := c.flight_pool; pool != nil {
@@ -1031,7 +1102,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 
 	limits := !early(c) && limits_due(c)
 
-	if limits && journal_free(c) < 2 {
+	if limits && !journal_reserve(c, 2) {
 		return 0, .None, false
 	}
 
@@ -1463,7 +1534,28 @@ send_path_response :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connect
 }
 
 journal_free :: proc(c: ^Connection) -> int {
-	return TX_FRAMES - c.tx_used
+	assert(c.tx_used >= 0 && c.tx_used <= len(c.tx))
+
+	return len(c.tx) - c.tx_used
+}
+
+journal_reserve :: proc(c: ^Connection, entries: int) -> bool {
+	assert(entries >= 1 && entries <= FLOOR_FRAMES)
+
+	if journal_free(c) >= entries {
+		return true
+	}
+
+	if c.flight != nil {
+		return false
+	}
+
+	if !flight_take(c) {
+		return false
+	}
+
+	assert(journal_free(c) >= entries)
+	return true
 }
 
 journal_room :: proc(c: ^Connection) -> bool {
@@ -1471,7 +1563,7 @@ journal_room :: proc(c: ^Connection) -> bool {
 		assert(c.model.closed || journal_unheld(c) == 0, "an entry of a lost packet was kept")
 	}
 
-	return c.tx_used < TX_FRAMES
+	return journal_reserve(c, 1)
 }
 
 stream_frame_room :: proc(c: ^Connection, dst, used: int, id, offset: u64) -> int {

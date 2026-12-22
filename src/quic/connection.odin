@@ -220,7 +220,7 @@ Connection :: struct {
 	spaces:                                      ^Handshake_Spaces,
 	spaces_allocator:                            mem.Allocator,
 	discarded_spaces:                            [2][1]Recovery_Packet,
-	idle_packets:                                [1]Recovery_Packet,
+	floor:                                       Connection_Floor,
 	flight:                                      ^Connection_Flight,
 	tx:                                          []Tx_Packet,
 	tx_order_pn:                                 []u64,
@@ -566,7 +566,7 @@ connection_init :: proc(c: ^Connection, cfg: Connection_Config) -> (result: Conn
 		cfg.peer_cid,
 		c.spaces.initial_pkts[:],
 		c.spaces.handshake_pkts[:],
-		c.idle_packets[:],
+		c.floor.app_pkts[:],
 		c.model_streams[:],
 		max_datagram,
 	); err != .None {

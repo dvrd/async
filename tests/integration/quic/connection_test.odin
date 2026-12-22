@@ -1544,7 +1544,8 @@ conn_a_peer_that_sends_but_never_acknowledges_expires_like_a_silent_one :: proc(
 	packet: [1200]u8
 	n, pe := quic.pump(s, start * U, packet[:])
 	testing.expect(t, n > 0 && pe == .None)
-	testing.expect(t, s.flight != nil, "the unacknowledged packet holds a flight")
+	testing.expect(t, s.flight == nil, "a packet inside the floor took a flight")
+	testing.expect_value(t, s.model.order_n[int(quic.Space.Application)], 1)
 	deadline := (start + PERIOD) * U
 	now := start * U
 	ping_at := now + PING_EVERY * U
@@ -1580,9 +1581,8 @@ conn_a_peer_that_sends_but_never_acknowledges_expires_like_a_silent_one :: proc(
 	testing.expect(t, s.idle_expired, "the connection ends as an idle one does")
 	testing.expect(t, s.idle.last_activity > start * U, "the PINGs had restarted the idle timer")
 	testing.expect(t, probes >= 2, "probes went out before the connection expired")
-	testing.expect(t, s.flight == nil, "the flight went back")
-	testing.expect(t, p.client.flight != nil, "the client's PINGs hold the only flight out")
-	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS - 1)
+	testing.expect(t, s.flight == nil && p.client.flight == nil, "the floors held every packet")
+	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
 	close_pair(p)
 	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
 }
@@ -3985,13 +3985,13 @@ conn_full_journal_holds_stream_data_back :: proc(t: ^testing.T) {
 		}
 
 		for _ in 0 ..< 64 {
-			free := quic.journal_free(p.client)
+			free := quic.TX_FRAMES - p.client.tx_used
 			used := p.client.tx_used
 			sent, e := post(p, p.client, {drop = true})
 			testing.expect(t, e == .None || e == .Congestion)
 			recorded := p.client.tx_used - used
 			testing.expectf(t, recorded <= free, "%d entries recorded, %d free", recorded, free)
-			full = full || quic.journal_free(p.client) == 0
+			full = full || p.client.tx_used == quic.TX_FRAMES
 			capped = capped || recorded > 0 && recorded == free && free % 8 != 0
 
 			if sent == 0 {

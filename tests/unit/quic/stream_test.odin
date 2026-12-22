@@ -518,12 +518,136 @@ lost_blocked_frames_are_due_only_while_the_limit_holds :: proc(t: ^testing.T) {
 	testing.expect(t, c.max_data_dirty && !c.data_blocked_dirty)
 }
 
+test_flight_take :: proc(c: ^Connection) -> bool {
+	if c.tx == nil {
+		flight_wire(c)
+	}
+
+	return flight_take(c)
+}
+
+test_flight_give :: proc(c: ^Connection) {
+	recovery_destroy(&c.model)
+	flight_give(c)
+}
+
+@(test)
+flight_take_moves_the_floor_to_the_same_indices :: proc(t: ^testing.T) {
+	APP :: int(Space.Application)
+	c := new(Connection)
+	defer free(c)
+	flight_wire(c)
+	defer test_flight_give(c)
+	testing.expect(t, c.flight == nil)
+	testing.expect_value(t, len(c.tx), FLOOR_FRAMES)
+	testing.expect_value(t, len(c.tx_order_pn), FLOOR_ORDER)
+	testing.expect_value(t, len(c.model.packets[APP]), FLOOR_PACKETS)
+	testing.expect_value(t, journal_free(c), FLOOR_FRAMES)
+
+	for slot in 0 ..< FLOOR_PACKETS {
+		c.floor.app_pkts[slot] = {active = true, number = 100 + u64(slot), stream_slot = -1}
+		c.model.packet_active[APP] |= u64(1) << uint(slot)
+		c.model.order_slot[APP][slot] = u8(slot)
+	}
+
+	c.model.order_n[APP] = FLOOR_PACKETS
+
+	for k in 0 ..< u64(FLOOR_FRAMES) {
+		testing.expect(t, record_tx(c, {pn = 100 + k / JOURNAL_PACKET_FRAMES, id = k}))
+	}
+
+	testing.expect(t, c.flight == nil, "the journal left the floor with room in it")
+	testing.expect_value(t, journal_free(c), 0)
+	testing.expect(t, raw_data(c.tx) == raw_data(c.floor.tx[:]))
+	entries := c.floor.tx
+	order_pn := c.floor.tx_order_pn
+	order_slot := c.floor.tx_order_slot
+	testing.expect(t, record_tx(c, {pn = 110, id = 999}))
+	testing.expect(t, c.flight != nil, "a full floor did not take a flight")
+	testing.expect_value(t, len(c.tx), TX_FRAMES)
+	testing.expect_value(t, len(c.tx_order_pn), TX_ORDER)
+	testing.expect_value(t, len(c.model.packets[APP]), CONNECTION_PACKETS)
+	testing.expect_value(t, c.tx_used, FLOOR_FRAMES + 1)
+	testing.expect_value(t, c.tx_end, FLOOR_FRAMES + 1)
+	testing.expect_value(t, c.tx_order_n, FLOOR_FRAMES + 1)
+	testing.expect_value(t, c.tx[FLOOR_FRAMES].id, 999)
+
+	for entry, i in entries {
+		testing.expect_value(t, c.tx[i], entry)
+		testing.expect_value(t, c.tx_order_pn[i], order_pn[i])
+		testing.expect_value(t, c.tx_order_slot[i], order_slot[i])
+		testing.expect(t, journal_order_live(c, i))
+	}
+
+	for slot in 0 ..< FLOOR_PACKETS {
+		held := c.model.packets[APP][slot]
+		testing.expect(t, held.active && held.number == 100 + u64(slot))
+		testing.expect_value(t, recovery_find_packet(&c.model, APP, held.number), slot)
+	}
+
+	for p in c.model.packets[APP][FLOOR_PACKETS:] {
+		testing.expect(t, !p.active && p.stream_slot == -1)
+	}
+
+	for p in c.floor.app_pkts {
+		testing.expect(t, !p.active && p.stream_slot == -1)
+	}
+
+	testing.expect_value(t, c.floor.tx, [FLOOR_FRAMES]Tx_Packet{})
+	testing.expect_value(t, journal_unheld(c), 1)
+	journal_lost(c, []u64{100, 110})
+	testing.expect_value(t, c.tx_used, FLOOR_FRAMES - JOURNAL_PACKET_FRAMES)
+	testing.expect_value(t, journal_unheld(c), 0)
+}
+
+@(test)
+floor_holds_the_initial_window_in_3280_bytes :: proc(t: ^testing.T) {
+	testing.expect_value(t, FLOOR_PACKETS, K_INITIAL_WINDOW_PACKETS)
+	testing.expect_value(t, FLOOR_FRAMES, 40)
+	testing.expect_value(t, size_of(Connection_Floor), 3280)
+	testing.expect_value(t, size_of(Connection_Flight), 20992)
+	testing.expect(t, FLOOR_PACKETS * K_MIN_INITIAL_DATAGRAM >= initial_window(K_MIN_INITIAL_DATAGRAM))
+}
+
+@(test)
+flight_give_returns_the_journal_to_the_floor :: proc(t: ^testing.T) {
+	APP :: int(Space.Application)
+	c := new(Connection)
+	defer free(c)
+	flight_wire(c)
+	defer test_flight_give(c)
+
+	for k in 0 ..= u64(FLOOR_FRAMES) {
+		testing.expect(t, record_tx(c, {pn = k}))
+	}
+
+	testing.expect(t, c.flight != nil)
+	flight_settle(c)
+	testing.expect(t, c.flight != nil, "a flight with entries in use was given back")
+
+	for &entry in journal(c) {
+		journal_drop(c, &entry)
+	}
+
+	journal_trim(c)
+	flight_settle(c)
+	testing.expect(t, c.flight == nil, "an empty flight was kept")
+	testing.expect(t, raw_data(c.tx) == raw_data(c.floor.tx[:]))
+	testing.expect(t, raw_data(c.tx_order_pn) == raw_data(c.floor.tx_order_pn[:]))
+	testing.expect(t, raw_data(c.tx_order_slot) == raw_data(c.floor.tx_order_slot[:]))
+	testing.expect(t, raw_data(c.model.packets[APP]) == raw_data(c.floor.app_pkts[:]))
+	testing.expect_value(t, journal_free(c), FLOOR_FRAMES)
+	testing.expect(t, c.tx_end == 0 && c.tx_order_lo == 0 && c.tx_order_n == 0)
+	testing.expect(t, record_tx(c, {pn = 500}))
+	testing.expect(t, c.flight == nil && c.floor.tx[0].active && c.floor.tx[0].pn == 500)
+}
+
 @(test)
 journal_keeps_its_entries_low_and_counted :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 
 	for pn in 0 ..< 3 {
 		testing.expect(t, record_tx(c, {pn = u64(pn)}))
@@ -552,8 +676,8 @@ journal_keeps_its_entries_low_and_counted :: proc(t: ^testing.T) {
 retry_oldest_marks_every_frame_of_the_oldest_packet :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	cid_fixture(c)
 	c.role = .Client
 	c.model.max_data = 1000
@@ -1349,8 +1473,8 @@ Ack_Model_Stream :: struct {
 acknowledgment_frontier_agrees_with_a_byte_model :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	windows := Stream_Windows {
 		send      = ACK_MODEL_WINDOW,
 		recv      = 256,
@@ -1558,8 +1682,8 @@ acknowledgment_frontier_agrees_with_a_byte_model :: proc(t: ^testing.T) {
 acknowledgment_work_is_bounded_under_fragmented_ranges :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	pool_small(c, context.allocator)
 	defer pool_release(c)
 	b := new_record(c, 0)
@@ -1614,8 +1738,8 @@ acknowledgment_work_is_bounded_under_fragmented_ranges :: proc(t: ^testing.T) {
 acknowledgment_of_one_range_walks_only_its_entries :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 
 	for pn in 0 ..< u64(TX_FRAMES) {
 		testing.expect(t, record_tx(c, {pn = pn, done = true}))
@@ -1640,8 +1764,8 @@ acknowledgment_of_one_range_walks_only_its_entries :: proc(t: ^testing.T) {
 journal_order_holds_every_entry_in_use_by_number :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	state := rand.create(20261215)
 	context.random_generator = rand.default_random_generator(&state)
 	pn: u64 = 0
@@ -1759,8 +1883,8 @@ win_count_counts_set_bits_across_blocks :: proc(t: ^testing.T) {
 acknowledged_reset_drops_the_out_of_order_count :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	pool_small(c, context.allocator)
 	defer pool_release(c)
 	b := new_record(c, 0)
@@ -1860,8 +1984,8 @@ journal_order_full_fixture :: proc(t: ^testing.T, c: ^Connection) -> (next: u64)
 journal_retry_finds_lost_entries_with_the_order_full :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	next := journal_order_full_fixture(t, c)
 	lost: [8]u64
 	n := 0
@@ -1904,8 +2028,8 @@ journal_retry_finds_lost_entries_with_the_order_full :: proc(t: ^testing.T) {
 journal_clear_after_a_rejected_0rtt_forgets_every_entry :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	c.model.initialized = true
 	c.model.packets[int(Space.Application)] = c.flight.app_pkts[:]
 	next := journal_order_full_fixture(t, c)
@@ -1970,8 +2094,8 @@ ack_frame_of_tiny_ranges_parses_in_a_step_each :: proc(t: ^testing.T) {
 
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	pns: [CONNECTION_PACKETS]u64
 
 	for &pn, i in pns {
@@ -2047,8 +2171,8 @@ ack_frames_of_one_packet_place_a_bounded_number_of_runs :: proc(t: ^testing.T) {
 ack_frames_of_one_packet_keep_every_run_that_holds_a_packet :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	pns: [CONNECTION_PACKETS]u64
 
 	for &pn, i in pns {
@@ -2145,8 +2269,8 @@ used_step_walks_the_used_records_in_round_robin_order :: proc(t: ^testing.T) {
 journal_bits_follow_the_entries :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	seed := u64(0x9e3779b97f4a7c15)
 	pn := u64(0)
 

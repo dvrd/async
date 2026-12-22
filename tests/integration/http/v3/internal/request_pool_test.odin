@@ -372,6 +372,58 @@ h3_request_refused_when_the_pool_is_empty :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.transport.phase, quic.Connection_Phase.Established)
 }
 
+@(test)
+h3_a_connection_is_served_from_its_floor_when_no_flight_is_to_be_had :: proc(t: ^testing.T) {
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	blocks := pool_test_blocks(3)
+	defer pool_test_blocks_free(blocks)
+	held: [POOL_TEST_FLIGHTS][^]u8
+	for &block in held {
+		taken, failed := budget.block_take(&blocks.flights)
+		assert(failed == nil)
+		block = taken
+	}
+	sync.atomic_store(&blocks.flights.owner, 0)
+	defer {
+		sync.atomic_store(&blocks.flights.owner, 0)
+		budget.block_claim(&blocks.flights)
+		for block in held {
+			budget.block_give(&blocks.flights, block)
+		}
+	}
+	for &v, i in abuse_kilobyte {
+		v = u8(i * 13 + i / 255)
+	}
+	server := new(Abuse_Server)
+	defer free(server)
+	port := pool_test_listen(t, server, store, blocks)
+	defer listener_close(&server.listener)
+	worker := thread.create_and_start_with_poly_data(server, abuse_worker, context)
+	defer {
+		sync.atomic_store(&server.stop, true)
+		thread.join(worker)
+		thread.destroy(worker)
+	}
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	result := new(Client_Result)
+	defer free(result)
+	result^ = abuse_request(pool, port, roots, "/1k")
+	testing.expectf(t, result.error == .None && result.status == .OK, "request: %v %d", result.error, result.status)
+	testing.expect_value(t, result.body_len, len(abuse_kilobyte))
+	testing.expect(t, string(result.body[:result.body_len]) == string(abuse_kilobyte[:]), "the response changed")
+	c := abuse_client(pool)
+	assert(c != nil)
+	testing.expect(t, c.transport.model.handshake_confirmed, "the client saw no HANDSHAKE_DONE")
+	testing.expect(t, client_connect_settings(c), "the client saw no SETTINGS")
+	testing.expect_value(t, blocks.flights.spares, 0)
+	testing.expect_value(t, budget.block_pool_out(&blocks.flights), POOL_TEST_FLIGHTS)
+}
+
 pool_test_until :: proc(c: ^Client, done: proc(s: ^Abuse_Server) -> bool, server: ^Abuse_Server) {
 	until := time.tick_add(time.tick_now(), 5 * time.Second)
 	for !done(server) && time.tick_diff(time.tick_now(), until) > 0 {

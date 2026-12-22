@@ -33,7 +33,18 @@ A connection expires, as an idle one does, when its oldest ack-eliciting 1-RTT p
 
 ### A QUIC connection that cannot get a flight still acknowledges (`shared:async/quic`)
 
-When a 1-RTT send fails with `.Capacity` (no `Connection_Flight` in the shared pool, or no packet record left) and an acknowledgment is owed, `pump` now writes a packet that carries only the ACK frame and returns `.None`; the next `pump` returns `.Capacity` as before. Such a packet takes a packet number and nothing else: no flight, no packet record, no congestion or pacing charge, no RTT sample. At most one is sent for each ack-eliciting packet received, and never one for a packet that is not ack-eliciting; the anti-amplification limit still applies. Data, PING, HANDSHAKE_DONE and the other ack-eliciting frames still wait for a flight. The steps of an established connection moved from `pump_next` into `pump_established`.
+When a 1-RTT send fails with `.Capacity` (no `Connection_Flight` in the shared pool, or no packet record left) and an acknowledgment is owed, `pump` now writes a packet that carries only the ACK frame and returns `.None`; the next `pump` returns `.Capacity` as before. Such a packet takes a packet number and nothing else: no flight, no packet record, no congestion or pacing charge, no RTT sample. At most one is sent for each ack-eliciting packet received, and never one for a packet that is not ack-eliciting; the anti-amplification limit still applies. Data, PING, HANDSHAKE_DONE and the other ack-eliciting frames still wait for a packet record (see the resident send floor below). The steps of an established connection moved from `pump_next` into `pump_established`.
+
+### A QUIC connection sends its first ten packets from records of its own (`shared:async/quic`)
+
+Sent-packet state (the packet records and the retention journal) came only from a `Connection_Flight` of the pool every connection of a listener shares, one flight for each 16 connections. A connection that found the pool empty sent nothing that needs an acknowledgment: no HANDSHAKE_DONE, no SETTINGS, no response.
+
+- Every `quic.Connection` now holds a floor of its own, `Connection_Floor`: 10 packet records (`FLOOR_PACKETS`, the initial congestion window) and 40 journal entries. It sends from the floor first, so a handshake, the HTTP/3 control streams and a response inside the initial window (about 11 KB) never touch the pool, and a connection that finds the pool empty goes on at ten packets in flight.
+- A connection takes a pool flight when its floor is full and gives it back when nothing is in flight, as before. Its records keep their indices when they move into the flight.
+- `quic.Connection` grows by 3,240 B (30,504 to 33,744) and `http3.Live` with it (47,008 to 50,248; the `h3.connection` stride goes from 47,040 to 50,304). `server_memory_required` grows by 3,264 B per HTTP/3 connection: 80,948,846 B for 1,000 connections at 4 workers, from 77,684,846. The flight pool is unchanged.
+- `Connection.flight` is a plain field (it was `using`): the flight's packet records are `c.flight.app_pkts`, and the journal is reached through the slices `c.tx`, `c.tx_order_pn` and `c.tx_order_slot`, which point at the floor or at the flight. `idle_packets` is gone. `journal_room` and the new `journal_reserve` take a flight when the floor's journal is full; `journal_free` counts the entries free where the journal is now.
+- `exchange_udp` goes on to receive when `pump` returns `.Capacity` and reports `.Capacity` after the receive; it returned before reading the socket.
+- **Hosts check:** a host that sets `memory_limit` near `server_memory_required` needs 3,264 B more per HTTP/3 connection. A host that drives `quic.Connection` itself sees `.Capacity` from `pump` when ten packets are unacknowledged and no flight is to be had; it is a wait, like `.Congestion`.
 
 ### Per-address limits count an IPv6 /64 as one address
 

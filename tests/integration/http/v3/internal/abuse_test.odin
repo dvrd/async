@@ -23,6 +23,7 @@ ABUSE_SLOW_HANDLER :: 300 * time.Millisecond
 ABUSE_SLOW_CALLS :: 10
 
 abuse_big_body: [2 * 1024 * 1024]u8
+abuse_kilobyte: [1024]u8
 
 abuse_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
 	s := cast(^Abuse_Server)user
@@ -33,6 +34,8 @@ abuse_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Respon
 	switch r.target {
 	case "/big":
 		response^ = {status = .OK, body = abuse_big_body[:]}
+	case "/1k":
+		response^ = {status = .OK, body = abuse_kilobyte[:]}
 	case "/200k":
 		response^ = {status = .OK, body = abuse_big_body[:200 * 1024]}
 	case "/mid":
