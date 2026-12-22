@@ -2,7 +2,7 @@
 
 Each section lists the changes a consumer such as Saba or surf must make when it moves its pin past the release that carries them.
 
-## v0.16.3
+## v0.17.0
 
 The fixes of the 2026-12-21 security audit. The stable tier gains one field, `Server_Config.min_handshake_timeout`, and nothing in it changes; the points below are what a host can observe.
 
