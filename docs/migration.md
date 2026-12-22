@@ -31,6 +31,10 @@ The server handshake bounds the client Certificate message by this field (defaul
 
 A connection expires, as an idle one does, when its oldest ack-eliciting 1-RTT packet has gone unacknowledged for the idle period, even if the peer keeps sending. Its reason is `"no acknowledgment"`. A stream that needs a ring the store cannot give now waits (`write` returns `.Capacity`, a received packet is discarded and sent again) instead of failing the connection. `stream_fits_recv` takes a `^Ring_Need`.
 
+### A QUIC connection that cannot get a flight still acknowledges (`shared:async/quic`)
+
+When a 1-RTT send fails with `.Capacity` (no `Connection_Flight` in the shared pool, or no packet record left) and an acknowledgment is owed, `pump` now writes a packet that carries only the ACK frame and returns `.None`; the next `pump` returns `.Capacity` as before. Such a packet takes a packet number and nothing else: no flight, no packet record, no congestion or pacing charge, no RTT sample. At most one is sent for each ack-eliciting packet received, and never one for a packet that is not ack-eliciting; the anti-amplification limit still applies. Data, PING, HANDSHAKE_DONE and the other ack-eliciting frames still wait for a flight. The steps of an established connection moved from `pump_next` into `pump_established`.
+
 ### Per-address limits count an IPv6 /64 as one address
 
 `max_connections_per_address` on the TCP and the HTTP/3 side, and the per-peer stateless reset and refusal budgets, key an IPv6 address on its first 64 bits (`runtime.address_limit_key`). IPv4 and IPv4-mapped addresses are unchanged. **Hosts check:** a limit sized for single IPv6 hosts now applies to a whole prefix.

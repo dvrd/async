@@ -1242,6 +1242,96 @@ conn_a_send_with_no_flight_to_be_had_waits_for_one :: proc(t: ^testing.T) {
 }
 
 @(test)
+conn_a_connection_with_no_flight_to_be_had_still_acknowledges :: proc(t: ^testing.T) {
+	ROUNDS :: 4 * quic.K_RECV_WINDOW
+	APP :: int(quic.Space.Application)
+	store := test_stream_store(64)
+	defer test_stream_store_free(store)
+	p := open_pair(t, wide_limits(), false, test_store_windows(store))
+	settle(t, p)
+	c, s := p.client, p.server
+	held: [TEST_STREAM_FLIGHTS - 1][^]u8
+	for &block in held {
+		taken, failed := budget.block_take(&store.flights)
+		testing.expect_value(t, failed, nil)
+		block = taken
+	}
+	data: [2000]u8
+	for &v, i in data {v = u8(i * 5)}
+	n, e := quic.write(c, 0, data[:], true)
+	testing.expect(t, n == len(data) && e == .None)
+	rtt := [4]i64{c.model.latest_rtt, c.model.smoothed_rtt, c.model.rttvar, c.model.min_rtt}
+	first := c.model.spaces[APP].next_send
+	widest := 0
+
+	for round in 0 ..< ROUNDS {
+		p.link.now += 1
+		wn, we := quic.write(s, 1, []u8{u8(round)}, false)
+		testing.expect(t, wn == 1 && we == .None)
+		s.model.ack_pending[APP] = true
+		sn, se := post(p, s, {})
+		testing.expect(t, sn > 0 && se == .None)
+		testing.expect(t, s.flight != nil, "the peer holds the last flight")
+		testing.expect_value(t, store.flights.spares, 0)
+		testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+		pn := c.model.spaces[APP].next_send
+		cn, ce := post(p, c, {})
+		if !testing.expect(t, cn > 0 && ce == .None, "a starved connection did not acknowledge") {
+			break
+		}
+		widest = max(widest, cn)
+		testing.expect_value(t, c.model.spaces[APP].next_send, pn + 1)
+		testing.expect(t, c.flight == nil, "the acknowledgment took a flight")
+		testing.expect_value(t, c.model.packet_active[APP], 0)
+		testing.expect(t, quic.recovery_find_packet(&c.model, APP, pn) < 0)
+		testing.expect_value(t, c.model.bytes_in_flight, 0)
+		again, ae := post(p, c, {})
+		testing.expect_value(t, again, 0)
+		testing.expect_value(t, ae, quic.Connection_Error.Capacity)
+		testing.expect_value(t, c.model.spaces[APP].next_send, pn + 1)
+		testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+		testing.expect_value(t, s.model.packet_active[APP], 0)
+		received := c.model.spaces[APP]
+		testing.expect(t, received.largest_recv - received.recv_base < quic.K_RECV_WINDOW)
+	}
+
+	last := c.model.spaces[APP].next_send
+	testing.expect_value(t, last, first + ROUNDS)
+	testing.expect(t, widest <= 64, "the acknowledgment grew with the rounds")
+	testing.expect(t, c.model.spaces[APP].has_largest_acked)
+	testing.expect_value(t, c.model.spaces[APP].largest_acked, last - 2)
+	testing.expect_value(
+		t,
+		[4]i64{c.model.latest_rtt, c.model.smoothed_rtt, c.model.rttvar, c.model.min_rtt},
+		rtt,
+	)
+	testing.expect(t, c.phase == .Established && s.phase == .Established)
+	s.model.ack_pending[APP] = true
+	bare, be := post(p, s, {})
+	testing.expect(t, bare > 0 && be == .None)
+	testing.expect(t, s.flight == nil, "a bare acknowledgment holds no flight")
+	spare, spare_failed := budget.block_take(&store.flights)
+	testing.expect_value(t, spare_failed, nil)
+	testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+	quiet, qe := post(p, c, {})
+	testing.expect_value(t, quiet, 0)
+	testing.expect_value(t, qe, quic.Connection_Error.Capacity)
+	testing.expect_value(t, c.model.spaces[APP].next_send, last)
+	budget.block_give(&store.flights, spare)
+	for block in held {
+		budget.block_give(&store.flights, block)
+	}
+	settle(t, p)
+	got: [2000]u8
+	r, fin, re := quic.read(s, 0, got[:])
+	testing.expect(t, re == .None && fin && r == len(data), "the held data is sent once a flight is free")
+	testing.expect(t, string(got[:]) == string(data[:]))
+	testing.expect(t, c.flight == nil && s.flight == nil)
+	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
+	close_pair(p)
+}
+
+@(test)
 conn_unacknowledged_stream_data_goes_back_to_the_store_when_its_connection_expires :: proc(t: ^testing.T) {
 	U :: quic.MICROS
 	PERIOD :: 1000

@@ -1800,55 +1800,79 @@ pump_next :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error
 		}
 	}
 
+	starved := false
+
 	if c.phase == .Established || c.model.handshake_confirmed {
-		if !c.migration.enabled && c.path_response_pending {
-			return send_path_response(c, now, dst)
-		}
-
-		if n, e, sent := migration_control(c, now, dst); sent {
+		n, e, sent := pump_established(c, now, dst)
+		starved = sent && n == 0 && e == .Capacity && c.phase != .Failed
+		if sent && !starved {
 			return n, e
-		}
-
-		if c.role == .Server && !c.done_sent {
-			return send_done(c, now, dst)
-		}
-
-		if n, e, sent := post_handshake_pump(c, now, dst); sent {
-			return n, e
-		}
-
-		if n, e, sent := send_stop_progress(c, now, dst); sent {
-			return n, e
-		}
-
-		if n, e, sent := pmtu_send(c, now, dst); sent {
-			return n, e
-		}
-
-		if n, err, sent := send_stream_progress(c, now, dst); sent {
-			if err == .Congestion && limits_due(c) {
-				if ln, le, alone := send_connection_limits(c, now, dst); alone {
-					return ln, le
-				}
-			}
-
-			return n, err
-		}
-
-		if n, e, sent := send_connection_limits(c, now, dst); sent {
-			return n, e
-		}
-
-		if c.pings > 0 || c.force_probe {
-			return send_ping(c, now, dst)
 		}
 	}
 
-	if n, err, sent := send_ack_only(c, now, dst); sent {
+	n, err, sent := send_ack_only(c, now, dst)
+
+	if starved && (!sent || err != .None) {
+		return 0, .Capacity
+	}
+
+	if sent {
 		return n, err
 	}
 
 	return 0, .None
+}
+
+pump_established :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error, bool) {
+	if !c.migration.enabled && c.path_response_pending {
+		n, e := send_path_response(c, now, dst)
+
+		return n, e, true
+	}
+
+	if n, e, sent := migration_control(c, now, dst); sent {
+		return n, e, true
+	}
+
+	if c.role == .Server && !c.done_sent {
+		n, e := send_done(c, now, dst)
+
+		return n, e, true
+	}
+
+	if n, e, sent := post_handshake_pump(c, now, dst); sent {
+		return n, e, true
+	}
+
+	if n, e, sent := send_stop_progress(c, now, dst); sent {
+		return n, e, true
+	}
+
+	if n, e, sent := pmtu_send(c, now, dst); sent {
+		return n, e, true
+	}
+
+	if n, err, sent := send_stream_progress(c, now, dst); sent {
+		if err == .Congestion && limits_due(c) {
+			if ln, le, alone := send_connection_limits(c, now, dst); alone {
+				return ln, le, true
+			}
+		}
+
+		return n, err, true
+	}
+
+	if n, e, sent := send_connection_limits(c, now, dst); sent {
+		return n, e, true
+	}
+
+	if c.pings > 0 || c.force_probe {
+		n, e := send_ping(c, now, dst)
+
+		return n, e, true
+	}
+
+	return 0, .None, false
 }
 
 usable :: proc(c: ^Connection) -> Connection_Error {
@@ -3223,6 +3247,8 @@ send_ack_only :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_E
 		if !ready {
 			continue
 		}
+
+		assert(hi >= lo && hi - lo < K_RECV_WINDOW)
 
 		if space == .Application && !c.model.handshake_confirmed {
 			continue
