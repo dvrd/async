@@ -1562,7 +1562,7 @@ retire_stream_ack :: proc(m: ^Recovery, p: Recovery_Packet) {
 		return
 	}
 
-	s := &m.streams[p.stream_slot]
+	s := stream_at(m, p.stream_slot)
 
 	if !s.active {
 		return

@@ -1232,3 +1232,39 @@ recovery_init_clears_the_active_streams :: proc(t: ^testing.T) {
 	testing.expect(t, h.m.stream_active == {}, "a stream left active in the mask")
 	testing.expect_value(t, alloc_stream(&h.m, 40), 0)
 }
+
+@(test)
+an_acknowledged_stream_packet_of_an_extension_slot_is_retired :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	testing.expect_value(t, recovery_confirm_handshake(m), Recovery_Error.None)
+	limits := Recovery_Limits{1000, 1000, 8, 1000, 1000, 8}
+	testing.expect_value(t, recovery_configure(m, limits), Recovery_Error.None)
+	extension: [2]Recovery_Stream
+	m.streams_extension = extension[:]
+	dst: [1200]u8
+
+	for id := u64(0); id <= 16; id += 4 {
+		req := Recovery_Emit {
+			space      = .Application,
+			stream     = true,
+			stream_id  = id,
+			stream_len = 10,
+			probe      = true,
+		}
+		_, e := recovery_emit(m, 10, dst[:], req)
+		testing.expect_value(t, e, Recovery_Error.None)
+	}
+
+	testing.expect_value(t, find_stream(m, 16), len(h.st))
+	testing.expect_value(t, h.ap[4].stream_slot, len(h.st))
+	testing.expect_value(t, extension[0].packets, u8(1))
+	testing.expect_value(t, extension[0].send_retained, 10)
+	_, ae := recovery_acknowledge(m, 20, .Application, 4, 4, 0, false, 0, nil)
+	testing.expect_value(t, ae, Recovery_Error.None)
+	testing.expect_value(t, extension[0].packets, u8(0))
+	testing.expect_value(t, extension[0].send_retained, 0)
+	testing.expect_value(t, extension[0].acked, u64(10))
+	testing.expect(t, recovery_audit(m))
+}
