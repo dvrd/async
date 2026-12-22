@@ -2103,6 +2103,47 @@ h3_pass_that_holds_the_idle_timers_files_the_acknowledgment_deadline :: proc(t: 
 }
 
 @(test)
+h3_connection_closed_outside_a_pass_is_filed_from_the_ready_set :: proc(t: ^testing.T) {
+	U :: quic.MICROS
+	IDLE :: 3_000
+	SERVICED :: 100 * U
+	CLOSED :: 200 * U
+	STEPPED :: 300 * U
+
+	for drained in ([2]i64{2_000 * U, 4_000 * U}) {
+		tick, wall := quic.turn_begin()
+		defer quic.turn_end(tick, wall)
+		s := scheduled_server_open(1)
+		defer scheduled_server_close(s)
+		p := scheduled_live_open(s, IDLE)
+
+		turn_at(SERVICED)
+		server_service(&s.ln, true)
+		testing.expect(t, p.due_at != 0, "a quiet connection waits for its due time")
+		testing.expect_value(t, p.next_due_us, IDLE * U)
+		testing.expect_value(t, s.ln.slots[0].class, quic.Slot_Class.Idle)
+		testing.expect_value(t, listener_occupied(s), 1)
+
+		turn_at(CLOSED)
+		server_ready_enter(p)
+		p.dead = true
+		p.transport.phase = .Draining
+		p.transport.draining_until = drained
+
+		turn_at(STEPPED)
+		server_service(&s.ln, true)
+		testing.expect_value(t, s.ln.slots[0].class, quic.Slot_Class.Dead)
+		testing.expect_value(t, listener_occupied(s), 0)
+		testing.expect(t, p.due_at != 0, "a closing connection waits for its drain")
+		testing.expect_value(t, p.next_due_us, drained)
+
+		turn_at(drained)
+		server_service(&s.ln, true)
+		testing.expect(t, s.peers[0] == nil, "the drained connection is retired")
+	}
+}
+
+@(test)
 h3_planned_listener_admits_connections_up_to_its_plan_without_allocating :: proc(t: ^testing.T) {
 	COUNT :: 600
 	tracker: mem.Tracking_Allocator

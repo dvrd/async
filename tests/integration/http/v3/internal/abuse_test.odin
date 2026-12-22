@@ -1886,6 +1886,7 @@ h3_closed_connection_resends_its_close_until_drained :: proc(t: ^testing.T) {
 	}
 	peer.transport.model.smoothed_rtt = 500 * quic.MICROS
 	peer.transport.model.rttvar = 0
+	server_ready_enter(peer)
 	die(peer, "test close")
 
 	buf: [4096]u8
