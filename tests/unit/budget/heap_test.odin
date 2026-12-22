@@ -161,3 +161,22 @@ a_slot_heap_borrows_extensions_and_gives_each_back_when_it_empties :: proc(t: ^t
 	testing.expect_value(t, block_pool_out(&pool), 0)
 	block_pool_destroy(&pool)
 }
+
+@(test)
+a_slot_heap_refuses_a_size_whose_rounding_would_wrap :: proc(t: ^testing.T) {
+	region := slot_heap_test_region(1024)
+	defer slot_heap_test_free(region)
+	blocks := slot_heap_test_region(2 * 4096)
+	defer slot_heap_test_free(blocks)
+	pool: Block_Pool
+	testing.expect_value(t, block_pool_init_fixed(&pool, blocks, 4096, 2, nil), Allocator_Error.None)
+	heap: Slot_Heap
+	slot_heap_init(&heap, region, &pool)
+
+	for size in ([]int{ max(int), max(int) - 1, max(int) - 15 }) {
+		testing.expect(t, slot_heap_take(&heap, size, false) == nil, "nothing granted")
+	}
+
+	testing.expect_value(t, heap.held, 0)
+	testing.expect_value(t, heap.live, 0)
+}

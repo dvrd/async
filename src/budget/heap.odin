@@ -265,7 +265,9 @@ slot_heap_take :: proc(heap: ^Slot_Heap, size: int, zeroed: bool) -> []u8 {
 
 	room := slot_heap_extension_bytes(heap)
 
-	if payload == nil && size > 0 && SLOT_HEAP_HEADER + slot_heap_round(size) <= room {
+	fits := size > 0 && size <= room && SLOT_HEAP_HEADER + slot_heap_round(size) <= room
+
+	if payload == nil && fits {
 		extension := slot_heap_extension_take(heap)
 
 		if extension != nil {
