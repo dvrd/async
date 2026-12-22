@@ -437,15 +437,15 @@ w4_callbacks_normal_and_handler_statuses :: proc(t: ^testing.T) {
 		fmt.printfln("W4 %s -> error %v status %d reason %q body %d", target, result.error, result.status, e2e_reason(result), result.body_len)
 	}
 
-	w4_get(f, &pool, result, "/str/4000", method = "HEAD")
+	w4_get(f, &pool, result, "/str/4000", E2E_EXCHANGE_WAIT, "HEAD")
 	testing.expect(t, result.error == .None && result.body_len == 0)
-	e2e_exchange(f, &pool, {method = "GET", target = "/str/200000", max_response_bytes = 1000}, 4 * time.Second, result)
+	e2e_exchange(f, &pool, {method = "GET", target = "/str/200000", max_response_bytes = 1000}, E2E_EXCHANGE_WAIT, result)
 	testing.expect_value(t, result.error, Client_Error.Body_Limit)
 	w4_get(f, &pool, result, "/wait/3000", 300 * time.Millisecond)
 	testing.expect_value(t, result.error, Client_Error.Deadline)
 	w4_get(f, &pool, result, "/slow/100000/40", 300 * time.Millisecond)
 	fmt.printfln("W4 slow deadline -> %v", result.error)
-	w4_get(f, &pool, result, "/fix/10")
+	w4_get(f, &pool, result, "/fix/10", E2E_EXCHANGE_WAIT)
 	testing.expect_value(t, result.error, Client_Error.None)
 	_ = e2e_settle(f, &pool)
 	pool_close(&pool)
@@ -491,7 +491,7 @@ w4_callbacks_tunnels :: proc(t: ^testing.T) {
 		client_connect_abort(tunnel)
 	}
 
-	w4_get(f, &pool, result, "/fix/10")
+	w4_get(f, &pool, result, "/fix/10", E2E_EXCHANGE_WAIT)
 	testing.expect_value(t, result.error, Client_Error.None)
 	tunnel^ = {}
 	testing.expect_value(t, e2e_tunnel_open(f, &pool, "/tunnel/echo", tunnel), Client_Error.None)
@@ -587,7 +587,7 @@ w4_callbacks_phases_and_refusals :: proc(t: ^testing.T) {
 		field = {"x-many", "v", false}
 	}
 
-	e2e_exchange(f, &pool, {method = "GET", target = "/fix/10", headers = fields[:]}, 3 * time.Second, result)
+	e2e_exchange(f, &pool, {method = "GET", target = "/fix/10", headers = fields[:]}, E2E_EXCHANGE_WAIT, result)
 	fmt.printfln("W4 too many fields -> %v status %d", result.error, result.status)
 	testing.expect_value(t, result.status, .Request_Header_Fields_Too_Large)
 	e := e2e_tunnel_open(f, &pool, "/w4/tpend", tunnel)
@@ -612,7 +612,7 @@ w4_callbacks_phases_and_refusals :: proc(t: ^testing.T) {
 		client_connect_abort(tunnel)
 	}
 
-	w4_get(f, &pool, result, "/fix/10")
+	w4_get(f, &pool, result, "/fix/10", E2E_EXCHANGE_WAIT)
 	testing.expect_value(t, result.error, Client_Error.None)
 	_ = e2e_settle(f, &pool)
 	pool_close(&pool)
