@@ -2089,11 +2089,16 @@ live_adopt_config :: proc(s: ^Live) -> quic.Adopt_Config {
 	credit := live_credit(s.config)
 	own: [^]u8
 	own_bytes := 0
+	counted: ^quic.Credit_Stats
 
 	if credit.resident != {} {
 		assert(s.home != nil)
 		own = ([^]u8)(s)[live_record_bytes():]
 		own_bytes = s.home.block_bytes - live_record_bytes()
+	}
+
+	if s.server != nil {
+		counted = &s.server.credit
 	}
 
 	return {
@@ -2109,6 +2114,8 @@ live_adopt_config :: proc(s: ^Live) -> quic.Adopt_Config {
 			recv_max_streams = max(credit.request_streams, credit.uni_streams),
 		},
 		recv_streams = { credit.request_streams, credit.uni_streams },
+		lease = credit.lease,
+		credit_stats = counted,
 		windows = {
 			send = SEND_STREAM_WINDOW,
 			recv = RECEIVE_STREAM_WINDOW,

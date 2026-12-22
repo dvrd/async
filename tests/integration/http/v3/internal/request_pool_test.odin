@@ -169,6 +169,7 @@ pool_test_listen :: proc(
 	server.listener.config.resident_window_bytes = shape.window
 	server.listener.config.resident_request_streams = shape.requests
 	server.listener.config.resident_uni_streams = shape.uni
+	server.listener.config.max_request_streams = shape.most_requests
 	server.listener.config.endpoint = {net.IP4_Loopback, 0}
 	server.listener.config.get_certificate = h3_test_get_certificate
 	server.listener.config.get_certificate_user = store
@@ -513,16 +514,19 @@ pool_test_until :: proc(c: ^Client, done: proc(s: ^Abuse_Server) -> bool, server
 
 Credit_Test_Shape :: struct {
 	window, requests, uni: int,
+	most_requests:         int,
 }
 
 CREDIT_TEST_HOLDERS :: 4
 CREDIT_TEST_STEPS :: 256
-CREDIT_TEST_M :: Credit_Test_Shape{15 * 1024, 9, 4}
+CREDIT_TEST_M :: Credit_Test_Shape{15 * 1024, 9, 4, 0}
+CREDIT_TEST_M_ALONE :: Credit_Test_Shape{15 * 1024, 9, 4, 9}
 
 Credit_Test_Result :: struct {
 	advertised:    u64,
 	streams:       u64,
 	idle, out:     int,
+	lent:          int,
 	most:          int,
 	discarded:     u64,
 	answered:      bool,
@@ -652,6 +656,7 @@ credit_test_run :: proc(t: ^testing.T, shape: Credit_Test_Shape) -> Credit_Test_
 	}
 
 	result.out = budget.block_pool_out(&blocks.streams)
+	result.lent = server.listener.credit.lent
 	calls := sync.atomic_load(&server.calls)
 	id := u64(4)
 	posted := abuse_post_head(victim, id)
@@ -687,13 +692,14 @@ credit_test_run :: proc(t: ^testing.T, shape: Credit_Test_Shape) -> Credit_Test_
 @(test)
 h3_resident_connections_keep_the_store_for_a_victim :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
-	resident := credit_test_resident(CREDIT_TEST_M)
-	backed := credit_test_run(t, CREDIT_TEST_M)
+	resident := credit_test_resident(CREDIT_TEST_M_ALONE)
+	backed := credit_test_run(t, CREDIT_TEST_M_ALONE)
 	testing.expect_value(t, backed.advertised, u64(CREDIT_TEST_M.window))
 	testing.expect_value(t, backed.streams, u64(CREDIT_TEST_M.requests))
 	testing.expect_value(t, backed.alive, CREDIT_TEST_HOLDERS + 1)
 	testing.expect_value(t, backed.idle, 0)
 	testing.expect_value(t, backed.out, 0)
+	testing.expect_value(t, backed.lent, 0)
 	testing.expect_value(t, backed.most, CREDIT_TEST_M.requests - 1)
 	testing.expect(t, backed.most <= resident.blocks, "a holder held more than its resident part")
 	testing.expect(t, backed.handled, "the victim's request was not dispatched")
@@ -706,10 +712,131 @@ h3_connections_without_a_resident_part_take_the_store_from_a_victim :: proc(t: ^
 	today := credit_test_run(t, {})
 	testing.expect_value(t, today.advertised, u64(RECEIVE_CONNECTION_WINDOW))
 	testing.expect_value(t, today.streams, u64(REQUEST_STREAMS))
+	testing.expect_value(t, today.lent, 0)
 	testing.expect_value(t, today.alive, CREDIT_TEST_HOLDERS + 1)
 	testing.expect_value(t, today.idle, (CREDIT_TEST_HOLDERS + 1) * quic.STREAM_FLOOR_BLOCKS)
 	testing.expect_value(t, today.out, POOL_TEST_STREAM_BLOCKS)
 	testing.expect_value(t, today.most, POOL_TEST_STREAM_BLOCKS / quic.STREAM_STORE_SHARE)
 	testing.expect(t, today.handled, "the victim's request was not dispatched")
 	testing.expect(t, !today.answered, "the victim was answered from an empty store")
+}
+
+CREDIT_TEST_OPEN :: 20
+CREDIT_TEST_ALLOWED :: 41
+
+credit_test_peer :: proc(server: ^Abuse_Server) -> ^Live {
+	for c in server.listener.peers {
+		if p := live_of(c); p != nil && p.adopted && !p.dead {
+			return p
+		}
+	}
+
+	return nil
+}
+
+credit_test_open :: proc(server: ^Abuse_Server, clients: []^Client, from, to: int) -> int {
+	opened := from
+
+	for _ in 0 ..< CREDIT_TEST_STEPS {
+		for opened < to && abuse_get(clients[0], u64(opened) << 2, "/hold") {
+			opened += 1
+		}
+
+		credit_test_step(server, clients)
+		thread.yield()
+	}
+
+	return opened
+}
+
+@(test)
+h3_request_streams_are_lent_and_counted_by_the_listener :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	resident := credit_test_resident(CREDIT_TEST_M)
+	blocks := pool_test_blocks(2 * CREDIT_TEST_OPEN, resident, 2)
+	defer pool_test_blocks_free(blocks)
+	server := new(Abuse_Server)
+	defer free(server)
+	port := pool_test_listen(t, server, store, blocks, CREDIT_TEST_M)
+	defer listener_close(&server.listener)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	pool := new(Pool)
+	worker := thread.create_and_start_with_poly_data(server, abuse_worker, context)
+	r := abuse_request(pool, port, roots)
+	testing.expectf(t, r.error == .None && r.status == .OK, "setup: %v %d", r.error, r.status)
+	clients := [1]^Client{abuse_client(pool)}
+	assert(clients[0] != nil)
+	assert(net.set_blocking(clients[0].socket, false) == nil)
+	sync.atomic_store(&server.stop, true)
+	thread.join(worker)
+	thread.destroy(worker)
+	pool_test_handover(blocks)
+
+	for _ in 0 ..< CREDIT_TEST_STEPS {
+		credit_test_step(server, clients[:])
+	}
+
+	credit := &server.listener.credit
+	peer := credit_test_peer(server)
+	assert(peer != nil)
+	testing.expect_value(t, credit^, quic.Credit_Stats{})
+	testing.expect_value(t, peer.transport.recv_streams[0], u64(CREDIT_TEST_M.requests) + 1)
+	testing.expect_value(t, budget.block_pool_out(&blocks.streams), 0)
+
+	opened := credit_test_open(server, clients[:], 1, 1 + CREDIT_TEST_OPEN)
+	testing.expect_value(t, opened, 1 + CREDIT_TEST_OPEN)
+	lent := 2 * (CREDIT_TEST_ALLOWED - CREDIT_TEST_M.requests)
+	records := CREDIT_TEST_ALLOWED + CREDIT_TEST_M.uni + SERVER_UNI_STREAMS
+	groups := (records + quic.POOL_RING_RECORDS - 1) / quic.POOL_RING_RECORDS - resident.ring_groups
+	testing.expect_value(t, peer.transport.recv_streams[0], u64(1 + CREDIT_TEST_ALLOWED))
+	testing.expect_value(t, u64(clients[0].transport.peer_bidi_streams), u64(1 + CREDIT_TEST_ALLOWED))
+	testing.expect_value(t, credit^, quic.Credit_Stats{refused = 0, lent = lent})
+	testing.expect_value(t, peer.transport.streams.lent, lent)
+	testing.expect_value(t, budget.block_pool_out(&blocks.streams), lent)
+	testing.expect_value(t, budget.block_pool_out(&blocks.rings), groups)
+	testing.expect_value(t, budget.block_pool_out(&blocks.extensions), 1)
+
+	rings: [POOL_TEST_STREAM_RINGS][^]u8
+	taken := 0
+
+	for {
+		ring, failed := budget.block_take(&blocks.rings)
+
+		if failed != nil {
+			break
+		}
+
+		rings[taken] = ring
+		taken += 1
+	}
+
+	testing.expect_value(t, taken, POOL_TEST_STREAM_RINGS - groups)
+	opened = credit_test_open(server, clients[:], opened, opened + 2)
+	testing.expect_value(t, opened, 3 + CREDIT_TEST_OPEN)
+	testing.expect(t, credit.refused > 0, "a lease with no ring group to be had was not counted")
+	testing.expect_value(t, credit.lent, lent)
+	testing.expect_value(t, peer.transport.recv_streams[0], u64(1 + CREDIT_TEST_ALLOWED))
+	testing.expect(t, !peer.dead && quic.established(&peer.transport), "a refused lease closed the connection")
+
+	for ring in rings[:taken] {
+		budget.block_give(&blocks.rings, ring)
+	}
+
+	pool_close(pool)
+	free(pool)
+	closed := time.tick_now()
+
+	for budget.block_pool_out(&blocks.connections) > 0 && time.tick_since(closed) < 60 * time.Second {
+		listener_step(&server.listener)
+		thread.yield()
+	}
+
+	testing.expect_value(t, budget.block_pool_out(&blocks.connections), 0)
+	testing.expect_value(t, credit.lent, 0)
+	testing.expect_value(t, budget.block_pool_out(&blocks.streams), 0)
+	testing.expect_value(t, budget.block_pool_out(&blocks.rings), 0)
+	testing.expect_value(t, budget.block_pool_out(&blocks.extensions), 0)
 }

@@ -142,6 +142,7 @@ Live_Config :: struct {
 	resident_window_bytes:   int,
 	resident_request_streams: int,
 	resident_uni_streams:    int,
+	max_window_bytes:        int,
 	request_pool:            ^budget.Block_Pool,
 	page_pool:               ^budget.Block_Pool,
 	pending_pool:            ^budget.Block_Pool,
@@ -268,6 +269,7 @@ Live_Credit :: struct {
 	request_streams: u64,
 	uni_streams:     u64,
 	resident:        quic.Stream_Resident,
+	lease:           quic.Credit_Limits,
 }
 
 live_credit :: proc(config: Live_Config) -> Live_Credit {
@@ -290,6 +292,10 @@ live_credit :: proc(config: Live_Config) -> Live_Credit {
 			blocks      = quic.credit_need(u64(config.resident_window_bytes), receivers),
 			ring_groups = (records + quic.POOL_RING_RECORDS - 1) / quic.POOL_RING_RECORDS,
 		},
+		lease           = {
+			window  = u64(config.max_window_bytes),
+			streams = { u64(request_stream_limit(config)), 0 },
+		},
 	}
 }
 
@@ -297,19 +303,23 @@ live_credit_valid :: proc(config: Live_Config) -> bool {
 	window := config.resident_window_bytes
 	requests := config.resident_request_streams
 	uni := config.resident_uni_streams
+	most := config.max_window_bytes
 
-	if window == 0 && requests == 0 && uni == 0 {
+	if window == 0 && requests == 0 && uni == 0 && most == 0 {
 		return true
 	}
 
 	if window < quic.POOL_BLOCK { return false }
 	if window > MAX_RESIDENT_WINDOW { return false }
+	if most != 0 && most < window { return false }
+	if most > MAX_RESIDENT_WINDOW { return false }
 	if requests < 1 { return false }
 	if requests > request_stream_limit(config) { return false }
 	if uni < MIN_PEER_UNI_STREAMS { return false }
 	if uni > PEER_UNI_STREAMS { return false }
 	if config.stream_store.pool == nil { return false }
 	if config.stream_store.rings == nil { return false }
+	if config.stream_store.extensions == nil { return false }
 
 	return config.connection_pool != nil
 }
@@ -3202,6 +3212,7 @@ Server :: struct {
 	passes:      u64,
 	visits:      u64,
 	reset_leases: int,
+	credit:      quic.Credit_Stats,
 }
 
 Server_Due :: struct {
