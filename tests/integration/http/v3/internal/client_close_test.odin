@@ -495,6 +495,20 @@ h3_client_closed_lane_resends_its_close_until_drained :: proc(t: ^testing.T) {
 	testing.expect(t, !c.adopted)
 }
 
+closing_loopback_settle :: proc(sender: net.UDP_Socket) {
+	mark, mark_error := net.make_bound_udp_socket(net.IP4_Loopback, 0)
+	assert(mark_error == nil)
+	defer net.close(mark)
+	to, to_error := net.bound_endpoint(mark)
+	assert(to_error == nil)
+	to.address = net.IP4_Loopback
+	_, send_error := net.send_udp(sender, []u8{1}, to)
+	assert(send_error == nil)
+	got: [8]u8
+	n, _, receive_error := net.recv_udp(mark, got[:])
+	assert(receive_error == nil && n == 1)
+}
+
 @(test)
 h3_client_closing_lane_reads_large_datagrams_and_skips_oversized_ones :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -536,14 +550,15 @@ h3_client_closing_lane_reads_large_datagrams_and_skips_oversized_ones :: proc(t:
 		return
 	}
 
-	client_closing_service(c)
-	before := c.transport.closing_received
 	local, endpoint_error := net.bound_endpoint(c.socket)
 	assert(endpoint_error == nil)
 	local.address = net.IP4_Loopback
 	sender, sender_error := net.make_unbound_udp_socket(.IP4)
 	assert(sender_error == nil)
 	defer net.close(sender)
+	closing_loopback_settle(sender)
+	client_closing_service(c)
+	before := c.transport.closing_received
 	datagram: [5000]u8
 
 	for size in ([]int{3000, 5000, 1200}) {
