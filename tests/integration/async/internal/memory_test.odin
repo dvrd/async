@@ -788,11 +788,13 @@ pool_tls_partial_record_is_cut_at_record_timeout :: proc(t: ^testing.T) {
 }
 
 POOL_ATTACK_HOLD :: 5 * time.Minute
+POOL_HONEST_PATIENCE :: POOL_ATTACK_HOLD - time.Minute
 
 Pool_Attack_Client :: struct {
 	port:     int,
 	roots:    ^Cert_Pool,
 	attacker: bool,
+	patience: time.Duration,
 	sent:     bool,
 	served:   bool,
 	done:     sync.Sema,
@@ -801,13 +803,14 @@ Pool_Attack_Client :: struct {
 pool_attack_client_run :: proc(data: rawptr) {
 	c := cast(^Pool_Attack_Client)data
 	defer sync.post(&c.done)
+	assert(c.patience > 0)
 	client := new(Pool_Client)
 	defer free(client)
 	socket, dialed := net.dial_tcp_from_endpoint({net.IP4_Loopback, c.port})
 	if dialed != nil {
 		return
 	}
-	_ = net.set_option(socket, .Receive_Timeout, 60 * time.Second)
+	_ = net.set_option(socket, .Receive_Timeout, c.patience)
 	client.transport.socket = socket
 	config := tls_api.Config {
 		server_name = "synthetic.invalid",
@@ -819,7 +822,7 @@ pool_attack_client_run :: proc(data: rawptr) {
 		return
 	}
 	defer pool_client_close(client)
-	if tls_api.handshake_until(&client.conn, time.time_add(time.now(), 60 * time.Second)) != nil {
+	if tls_api.handshake_until(&client.conn, time.time_add(time.now(), c.patience)) != nil {
 		return
 	}
 	if c.attacker {
@@ -832,7 +835,7 @@ pool_attack_client_run :: proc(data: rawptr) {
 
 @(test)
 pool_tls_partial_record_holders_cannot_keep_others_out :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 180 * time.Second)
+	testing.set_fail_timeout(t, 2 * POOL_ATTACK_HOLD)
 	credentials: Pool_Credentials
 	if !pool_credentials_load(t, &credentials) {
 		return
@@ -859,7 +862,7 @@ pool_tls_partial_record_holders_cannot_keep_others_out :: proc(t: ^testing.T) {
 		tls                 = Accept_TLS_Config {
 			certificates      = {credentials.store},
 			record_timeout    = 5 * time.Minute,
-			handshake_timeout = time.Minute,
+			handshake_timeout = POOL_ATTACK_HOLD,
 		},
 		protocols           = {.HTTP1},
 		memory_limit        = server_memory_required(shape),
@@ -882,7 +885,7 @@ pool_tls_partial_record_holders_cannot_keep_others_out :: proc(t: ^testing.T) {
 	threads := make([]^thread.Thread, len(clients))
 	defer delete(threads)
 	for i in 0 ..< ATTACKERS {
-		clients[i] = {port = run.port, roots = &credentials.roots, attacker = true}
+		clients[i] = {port = run.port, roots = &credentials.roots, attacker = true, patience = POOL_ATTACK_HOLD}
 		threads[i] = thread.create_and_start_with_data(&clients[i], pool_attack_client_run)
 	}
 	for _ in 0 ..< 3000 {
@@ -891,13 +894,15 @@ pool_tls_partial_record_holders_cannot_keep_others_out :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, server_memory(&run.s).record_waits > 0, "the attackers never ran out of units")
 
+	honest_began := time.tick_now()
 	for i in ATTACKERS ..< len(clients) {
-		clients[i] = {port = run.port, roots = &credentials.roots}
+		clients[i] = {port = run.port, roots = &credentials.roots, patience = POOL_HONEST_PATIENCE}
 		threads[i] = thread.create_and_start_with_data(&clients[i], pool_attack_client_run)
 	}
 	for i in ATTACKERS ..< len(clients) {
 		c := &clients[i]
-		testing.expect(t, sync.sema_wait_with_timeout(&c.done, 60 * time.Second), "an honest client ended")
+		left := max(POOL_HONEST_PATIENCE - time.tick_since(honest_began), time.Millisecond)
+		testing.expect(t, sync.sema_wait_with_timeout(&c.done, left), "an honest client ended")
 		thread.join(threads[i])
 		thread.destroy(threads[i])
 		testing.expectf(t, c.served, "honest client %d served", i)
@@ -1153,7 +1158,7 @@ pool_pressure_run :: proc(t: ^testing.T, uploaders: []^Pool_Uploader) {
 	newcomer_threads := make([]^thread.Thread, len(newcomers))
 	defer delete(newcomer_threads)
 	for i in 0 ..< len(newcomers) {
-		newcomers[i] = {port = run.port, roots = &credentials.roots}
+		newcomers[i] = {port = run.port, roots = &credentials.roots, patience = time.Minute}
 		newcomer_threads[i] = thread.create_and_start_with_data(&newcomers[i], pool_attack_client_run)
 	}
 	pool_uploads_release(t, &run.s, uploaders)
@@ -1257,7 +1262,7 @@ pool_tls_exchanges_under_way_outlast_new_demand :: proc(t: ^testing.T) {
 	attack_threads := make([]^thread.Thread, ATTACKERS)
 	defer delete(attack_threads)
 	for i in 0 ..< ATTACKERS {
-		attackers[i] = {port = run.port, roots = &credentials.roots, attacker = true}
+		attackers[i] = {port = run.port, roots = &credentials.roots, attacker = true, patience = time.Minute}
 		attack_threads[i] = thread.create_and_start_with_data(&attackers[i], pool_attack_client_run)
 	}
 
