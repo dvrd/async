@@ -2176,10 +2176,11 @@ h1_server_unused_connection_ends_at_max_connection_duration :: proc(t: ^testing.
 	f := new(Fixture, runtime.heap_allocator())
 	defer free(f, runtime.heap_allocator())
 	f.config = h1_server_test_far_timeouts({max_connection_duration = 150 * time.Millisecond})
+	@(static) start: time.Tick
 	@(static) elapsed: time.Duration
+	start = time.tick_now()
 	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
 		h1_server_test_guard_reads(client)
-		start := time.tick_now()
 		buffer: [64]u8
 		testing.expect_value(t, read_to_end(client, buffer[:]), "")
 		elapsed = time.tick_since(start)
@@ -2219,9 +2220,9 @@ h1_server_body_that_never_follows_100_continue_answers_408 :: proc(t: ^testing.T
 	@(static) elapsed: time.Duration
 	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
 		h1_server_test_guard_reads(client)
+		start := time.tick_now()
 		send_all(client, "PUT /u HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n")
 		expect_bytes(t, client, "HTTP/1.1 100 Continue\r\n\r\n")
-		start := time.tick_now()
 		buffer: [256]u8
 		got := read_to_end(client, buffer[:])
 		elapsed = time.tick_since(start)
@@ -2238,10 +2239,11 @@ h1_server_fresh_silent_connection_closes_at_idle_timeout :: proc(t: ^testing.T) 
 	f := new(Fixture, runtime.heap_allocator())
 	defer free(f, runtime.heap_allocator())
 	f.config = h1_server_test_far_timeouts({idle_timeout = 150 * time.Millisecond})
+	@(static) start: time.Tick
 	@(static) elapsed: time.Duration
+	start = time.tick_now()
 	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
 		h1_server_test_guard_reads(client)
-		start := time.tick_now()
 		buffer: [64]u8
 		testing.expect_value(t, read_to_end(client, buffer[:]), "")
 		elapsed = time.tick_since(start)
