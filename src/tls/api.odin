@@ -281,6 +281,11 @@ Socket_State :: struct {
 	rx_dead: bool,
 	tx_dead: bool,
 
+	read_deadline:        time.Time,
+	write_deadline:       time.Time,
+	read_timeout_caller:  time.Duration,
+	write_timeout_caller: time.Duration,
+
 	tx_lock: sync.Mutex,
 	rx_lock: sync.Mutex,
 

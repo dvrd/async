@@ -810,3 +810,190 @@ socket_close_twice_closes_one_descriptor :: proc(t: ^testing.T) {
 	testing.expect_value(t, socket_error(&socket), Error(Protocol_Error.Handshake_Failure))
 	testing.expect(t, posix.fcntl(0, .GETFD) != -1)
 }
+
+Socket_Test_Silent_Peer :: struct {
+	listener: net.TCP_Socket,
+	client:   net.TCP_Socket,
+	accepted: net.TCP_Socket,
+}
+
+socket_test_silent_peer :: proc(t: ^testing.T, peer: ^Socket_Test_Silent_Peer) -> bool {
+	listener, listen_error := net.listen_tcp({address = net.IP4_Loopback, port = 0})
+	if !testing.expect_value(t, listen_error, nil) {
+		return false
+	}
+	peer.listener = listener
+
+	endpoint, endpoint_error := net.bound_endpoint(listener)
+	testing.expect_value(t, endpoint_error, nil)
+
+	client, dial_error := net.dial_tcp_from_endpoint(endpoint)
+	if !testing.expect_value(t, dial_error, nil) {
+		net.close(listener)
+		return false
+	}
+	peer.client = client
+
+	accepted, _, accept_error := net.accept_tcp(listener)
+	if !testing.expect_value(t, accept_error, nil) {
+		net.close(client)
+		net.close(listener)
+		return false
+	}
+	peer.accepted = accepted
+	return true
+}
+
+socket_test_silent_peer_close :: proc(peer: ^Socket_Test_Silent_Peer) {
+	net.close(peer.accepted)
+	net.close(peer.listener)
+}
+
+@(test)
+socket_handshake_with_a_silent_server_times_out :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+
+	peer: Socket_Test_Silent_Peer
+	if !socket_test_silent_peer(t, &peer) {
+		return
+	}
+	defer socket_test_silent_peer_close(&peer)
+
+	timeout := 200 * time.Millisecond
+	started := time.tick_now()
+
+	socket: Socket
+	failure := client_handshake(
+		&socket,
+		peer.client,
+		"localhost",
+		nil,
+		unsafe_skip_verify = true,
+		handshake_timeout = timeout,
+	)
+	waited := time.tick_since(started)
+
+	testing.expect_value(t, failure, Error(net.TCP_Recv_Error.Timeout))
+	testing.expect_value(t, socket_error(&socket), Error(net.TCP_Recv_Error.Timeout))
+	testing.expect(t, waited >= timeout, "the handshake gave up before its deadline")
+	testing.expect(t, socket._state.conn == nil)
+	testing.expect_value(t, socket._state.read_deadline, time.Time{})
+	testing.expect_value(t, socket._state.write_deadline, time.Time{})
+	testing.expect_value(t, socket_timeout_read(peer.client, .RCVTIMEO), time.Duration(0))
+	testing.expect_value(t, socket_timeout_read(peer.client, .SNDTIMEO), time.Duration(0))
+
+	hello: [5]u8
+	n, recv_error := net.recv_tcp(peer.accepted, hello[:])
+	testing.expect_value(t, recv_error, nil)
+	testing.expect_value(t, n, len(hello))
+	testing.expect_value(t, hello[0], u8(22))
+
+	close(&socket)
+}
+
+@(test)
+socket_handshake_with_a_stalled_server_flight_times_out :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+
+	peer: Socket_Test_Silent_Peer
+	if !socket_test_silent_peer(t, &peer) {
+		return
+	}
+	defer socket_test_silent_peer_close(&peer)
+
+	partial_header := [3]u8{ 22, 3, 3 }
+	sent, send_error := net.send_tcp(peer.accepted, partial_header[:])
+	testing.expect_value(t, send_error, nil)
+	testing.expect_value(t, sent, len(partial_header))
+
+	socket: Socket
+	failure := client_handshake(
+		&socket,
+		peer.client,
+		"localhost",
+		nil,
+		unsafe_skip_verify = true,
+		handshake_timeout = 200 * time.Millisecond,
+	)
+
+	testing.expect_value(t, failure, Error(net.TCP_Recv_Error.Timeout))
+	close(&socket)
+}
+
+@(test)
+socket_handshake_keeps_the_callers_shorter_receive_timeout :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+
+	peer: Socket_Test_Silent_Peer
+	if !socket_test_silent_peer(t, &peer) {
+		return
+	}
+	defer socket_test_silent_peer_close(&peer)
+
+	caller_timeout := 100 * time.Millisecond
+	testing.expect(t, net.set_option(peer.client, .Receive_Timeout, caller_timeout) == .None)
+
+	socket: Socket
+	failure := client_handshake(&socket, peer.client, "localhost", nil, unsafe_skip_verify = true)
+
+	testing.expect_value(t, failure, Error(net.TCP_Recv_Error.Would_Block))
+	testing.expect_value(t, socket_timeout_read(peer.client, .RCVTIMEO), caller_timeout)
+	close(&socket)
+}
+
+@(test)
+socket_handshake_restores_the_callers_socket_timeouts :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+
+	roots: Cert_Pool
+	matrix_roots(&roots, false)
+	defer cert_pool_destroy(&roots)
+
+	server: Socket_Test_Server
+	if !socket_test_start(t, &server, .Echo) {
+		return
+	}
+
+	receive_timeout := 15 * time.Second
+	send_timeout := 12 * time.Second
+	fd := socket_test_dial(t, &server)
+	testing.expect(t, net.set_option(fd, .Receive_Timeout, receive_timeout) == .None)
+	testing.expect(t, net.set_option(fd, .Send_Timeout, send_timeout) == .None)
+
+	socket: Socket
+	established := client_handshake(&socket, fd, "localhost", roots.roots[:roots.count])
+	testing.expect_value(t, established, nil)
+	testing.expect_value(t, socket._state.read_deadline, time.Time{})
+	testing.expect_value(t, socket._state.write_deadline, time.Time{})
+	testing.expect_value(t, socket_timeout_read(fd, .RCVTIMEO), receive_timeout)
+	testing.expect_value(t, socket_timeout_read(fd, .SNDTIMEO), send_timeout)
+
+	socket_test_echo(t, &socket, "after the handshake")
+	close(&socket)
+	socket_test_join(&server)
+}
+
+@(test)
+socket_handshake_leaves_a_socket_without_timeouts_blocking :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+
+	roots: Cert_Pool
+	matrix_roots(&roots, false)
+	defer cert_pool_destroy(&roots)
+
+	server: Socket_Test_Server
+	if !socket_test_start(t, &server, .Echo) {
+		return
+	}
+
+	fd := socket_test_dial(t, &server)
+	socket: Socket
+	established := client_handshake(&socket, fd, "localhost", roots.roots[:roots.count])
+	testing.expect_value(t, established, nil)
+	testing.expect_value(t, socket_timeout_read(fd, .RCVTIMEO), time.Duration(0))
+	testing.expect_value(t, socket_timeout_read(fd, .SNDTIMEO), time.Duration(0))
+
+	socket_test_echo(t, &socket, "after the handshake")
+	close(&socket)
+	socket_test_join(&server)
+}
