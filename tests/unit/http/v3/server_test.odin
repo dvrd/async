@@ -2004,6 +2004,104 @@ h3_closing_connections_wait_for_their_drain_off_the_ready_set :: proc(t: ^testin
 	}
 }
 
+scheduled_server_open :: proc(connections: int) -> ^Server {
+	s := new(Server)
+	quic.listener_table_init(&s.ln)
+	s.scheduled = true
+	s.ready = make([dynamic]i32)
+	s.serving = make([dynamic]i32)
+	s.due = make([dynamic]Server_Due)
+	s.by_serial = make(map[u64]int)
+	assert(server_grow(s, connections))
+
+	return s
+}
+
+scheduled_server_close :: proc(s: ^Server) {
+	for c, i in s.peers {
+		if p := live_of(c); p != nil {
+			server_ready_forget(s, p)
+			quic.listener_slot_leave(&s.ln, i)
+			live_close(p)
+			free(p)
+		}
+	}
+
+	delete(s.ready)
+	delete(s.serving)
+	delete(s.queued)
+	delete(s.due)
+	delete(s.by_serial)
+	quic.listener_table_destroy(&s.ln)
+	free(s)
+}
+
+scheduled_live_open :: proc(s: ^Server, idle_ms: u64) -> ^Live {
+	p := new(Live)
+	p.conn.user = p
+	p.conn.scid[0] = 1
+	p.server = s
+	p.adopted = true
+	p.complete = true
+	p.have_peer = true
+	p.peer = {net.IP4_Loopback, 4433}
+	p.transport.initialized = true
+	p.transport.phase = .Established
+	p.transport.role = .Server
+	p.transport.model.handshake_confirmed = true
+	clock: quic.Idle_State
+	assert(quic.idle_configure(&clock, idle_ms, 0, 0))
+	p.transport.idle = quic.idle_rescaled(clock, quic.MICROS)
+	at := quic.listener_slot_take(&s.ln)
+	quic.listener_slot_fill(&s.ln, at, &p.conn)
+	server_ready_enter(p)
+
+	return p
+}
+
+turn_at :: proc(us: i64) {
+	quic.turn_tick = {_nsec = us * i64(time.Microsecond)}
+}
+
+@(test)
+h3_pass_that_holds_the_idle_timers_files_the_acknowledgment_deadline :: proc(t: ^testing.T) {
+	U :: quic.MICROS
+	IDLE :: 30_000
+	SENT :: 1_000 * U
+	RECEIVED :: 11_000 * U
+	SERVICED :: 12_000 * U
+	DEADLINE :: SENT + IDLE * U
+	tick, wall := quic.turn_begin()
+	defer quic.turn_end(tick, wall)
+	s := scheduled_server_open(1)
+	defer scheduled_server_close(s)
+	p := scheduled_live_open(s, IDLE)
+	unacknowledged := [1]quic.Recovery_Packet {
+		{active = true, number = 1, sent_at = SENT, ack_eliciting = true},
+	}
+	application := int(quic.Space.Application)
+	p.transport.model.packets[application] = unacknowledged[:]
+	p.transport.model.order_n[application] = 1
+	quic.idle_received(&p.transport.idle, RECEIVED)
+
+	turn_at(SERVICED)
+	server_received(s, true)
+	server_service(&s.ln, true)
+	testing.expect(t, p.due_at != 0, "a quiet connection waits for its due time")
+	testing.expect(t, !p.transport.idle_hold, "a waiting connection holds no timer")
+	testing.expect_value(t, p.next_due_us, DEADLINE)
+	testing.expect_value(t, s.due[0].at, DEADLINE)
+
+	turn_at(DEADLINE - 1)
+	server_received(s, false)
+	server_service(&s.ln, true)
+	testing.expect(t, live_of(s.peers[0]) == p, "the connection lives until its deadline")
+
+	turn_at(DEADLINE)
+	server_service(&s.ln, true)
+	testing.expect(t, s.peers[0] == nil, "the connection expired at its acknowledgment deadline")
+}
+
 @(test)
 h3_planned_listener_admits_connections_up_to_its_plan_without_allocating :: proc(t: ^testing.T) {
 	COUNT :: 600

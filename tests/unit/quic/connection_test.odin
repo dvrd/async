@@ -340,8 +340,9 @@ ack_deadline_follows_the_oldest_ack_eliciting_packet_held :: proc(t: ^testing.T)
 	testing.expect_value(t, at, 200 * U + period)
 
 	c.idle_hold = true
-	_, armed = ack_deadline(c)
-	testing.expect(t, !armed, "a held idle timer holds the deadline too")
+	at, armed = ack_deadline(c)
+	testing.expect(t, armed, "a held idle timer still reports the deadline")
+	testing.expect_value(t, at, 200 * U + period)
 	c.idle_hold = false
 
 	c.model.handshake_confirmed = false
@@ -366,6 +367,40 @@ ack_deadline_follows_the_oldest_ack_eliciting_packet_held :: proc(t: ^testing.T)
 	testing.expect(t, armed)
 	testing.expect_value(t, at, 200 * U + 3 * recovery_base_pto(&c.model))
 	c.model.packets[space] = nil
+}
+
+@(test)
+ack_deadline_is_reported_under_the_idle_hold_and_judged_after_it :: proc(t: ^testing.T) {
+	U :: MICROS
+	c := new(Connection)
+	defer free(c)
+	c.initialized = true
+	c.phase = .Established
+	c.role = .Server
+	c.model.handshake_confirmed = true
+	clock: Idle_State
+	assert(idle_configure(&clock, 5000, 0, 0))
+	c.idle = idle_rescaled(clock, U)
+	held := [1]Recovery_Packet {
+		{active = true, number = 5, sent_at = 200 * U, ack_eliciting = true},
+	}
+	space := int(Space.Application)
+	c.model.packets[space] = held[:]
+	c.model.order_n[space] = 1
+	idle_received(&c.idle, 900 * U)
+	deadline := 200 * U + idle_period(&c.idle, recovery_base_pto(&c.model))
+	unheld := connection_timer(c, 1000 * U)
+	testing.expect_value(t, unheld, Connection_Timer{idle = true, armed = true, at = deadline})
+
+	c.idle_hold = true
+	testing.expect_value(t, connection_timer(c, 1000 * U), unheld)
+	testing.expect_value(t, connection_timer(c, deadline), unheld)
+	testing.expect_value(t, c.phase, Connection_Phase.Established)
+	c.idle_hold = false
+
+	testing.expect_value(t, connection_timer(c, deadline), Connection_Timer{})
+	testing.expect(t, c.idle_expired, "the deadline is judged once the hold ends")
+	testing.expect_value(t, c.reason, "no acknowledgment")
 }
 
 @(test)

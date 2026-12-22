@@ -1039,7 +1039,6 @@ ack_deadline :: proc(c: ^Connection) -> (at: i64, armed: bool) {
 	space := int(Space.Application)
 
 	if m.order_n[space] == 0 { return 0, false }
-	if c.idle_hold { return 0, false }
 	if !m.handshake_confirmed { return 0, false }
 	if !connection_confirmed(c) { return 0, false }
 
