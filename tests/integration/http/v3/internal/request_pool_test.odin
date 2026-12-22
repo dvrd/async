@@ -424,6 +424,57 @@ h3_a_connection_is_served_from_its_floor_when_no_flight_is_to_be_had :: proc(t: 
 	testing.expect_value(t, budget.block_pool_out(&blocks.flights), POOL_TEST_FLIGHTS)
 }
 
+@(test)
+h3_a_connection_without_its_floor_blocks_is_refused_aloud_and_counted :: proc(t: ^testing.T) {
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	blocks := pool_test_blocks(3)
+	defer pool_test_blocks_free(blocks)
+	held := make([][^]u8, POOL_TEST_STREAM_BLOCKS - quic.STREAM_FLOOR_BLOCKS + 1, runtime.heap_allocator())
+	defer delete(held, runtime.heap_allocator())
+	for &block in held {
+		taken, failed := budget.block_take(&blocks.streams)
+		assert(failed == nil)
+		block = taken
+	}
+	sync.atomic_store(&blocks.streams.owner, 0)
+	defer {
+		sync.atomic_store(&blocks.streams.owner, 0)
+		budget.block_claim(&blocks.streams)
+		for block in held {
+			budget.block_give(&blocks.streams, block)
+		}
+	}
+	server := new(Abuse_Server)
+	defer free(server)
+	port := pool_test_listen(t, server, store, blocks)
+	defer listener_close(&server.listener)
+	worker := thread.create_and_start_with_poly_data(server, abuse_worker, context)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	result := new(Client_Result)
+	defer free(result)
+	result^ = abuse_request(pool, port, roots, "/", 4 * time.Second)
+	reason := string(result.reason[:result.reason_len])
+	testing.expectf(t, result.error == .Network && reason == "peer closed", "request: %v %q", result.error, reason)
+	testing.expect(t, !result.retried, "the refused connection was dialled again")
+	c := abuse_client(pool)
+
+	if testing.expect(t, c != nil, "the pool dropped the refused lane") {
+		code, application, closed := quic.peer_close(&c.transport)
+		testing.expectf(t, closed && !application && code == 0x02, "close: %v application %v code %d", closed, application, code)
+	}
+
+	sync.atomic_store(&server.stop, true)
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expect_value(t, server.listener.ln.refused_capacity, u64(1))
+	testing.expect_value(t, budget.block_pool_out(&blocks.streams), len(held))
+}
+
 pool_test_until :: proc(c: ^Client, done: proc(s: ^Abuse_Server) -> bool, server: ^Abuse_Server) {
 	until := time.tick_add(time.tick_now(), 5 * time.Second)
 	for !done(server) && time.tick_diff(time.tick_now(), until) > 0 {

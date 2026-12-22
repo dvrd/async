@@ -344,6 +344,23 @@ when ODIN_TEST {
 	adopt_ticket_fault: quic.Connection_Error
 }
 
+CONNECTION_REFUSED :: 0x02
+INTERNAL_ERROR :: 0x01
+
+live_adoption_refused :: proc(s: ^Live, failure: quic.Connection_Error, reason: string) {
+	assert(failure != .None)
+	assert(!s.adopted)
+	code: u8 = CONNECTION_REFUSED if failure == .Capacity else INTERNAL_ERROR
+	frames := [4]u8{ 0x1c, code, 0, 0 }
+	_ = live_send_close(s, frames[:])
+
+	if failure == .Capacity && s.server != nil {
+		s.server.ln.refused_capacity += 1
+	}
+
+	die(s, reason)
+}
+
 live_adopt :: proc(s: ^Live) -> bool {
 	if s.early_started && s.complete {
 		return live_early_confirm(s)
@@ -360,7 +377,7 @@ live_adopt :: proc(s: ^Live) -> bool {
 	adoption_error := quic.adopt_established(&s.transport, &s.hs, live_adopt_config(s))
 
 	if adoption_error != .None {
-		die(s, "application adoption")
+		live_adoption_refused(s, adoption_error, "application adoption")
 		return false
 	}
 
@@ -3250,7 +3267,7 @@ live_early_start :: proc(s: ^Live, secret: []u8) -> bool {
 	}
 
 	if e := quic.adopt_early(&s.transport, &s.hs, live_adopt_config(s), destination); e != .None {
-		die(s, "early receive adoption")
+		live_adoption_refused(s, e, "early receive adoption")
 		return false
 	}
 
