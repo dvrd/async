@@ -2,6 +2,7 @@
 package async
 
 import "base:intrinsics"
+import "core:log"
 import "core:sync"
 import "core:net"
 import "core:sys/posix"
@@ -45,6 +46,11 @@ heap_count_end :: proc() -> int {
 
 @(test)
 heap_count_h1_over_tls_keep_alive_allocates_nothing :: proc(t: ^testing.T) {
+	when .Address in ODIN_SANITIZER_FLAGS {
+		log.info("skipped: the address sanitizer replaces malloc, so malloc_logger sees nothing")
+		return
+	}
+
 	testing.set_fail_timeout(t, 120 * time.Second)
 	credentials: Pool_Credentials
 	if !pool_credentials_load(t, &credentials) {
