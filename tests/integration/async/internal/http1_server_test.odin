@@ -40,6 +40,7 @@ Fixture :: struct {
 	deadline:    time.Duration,
 	deadline_error: Error,
 	slow_first:  time.Duration,
+	queued:      string,
 	defer_it:    bool,
 	stream_total: int,
 	streamed:    int,
@@ -389,6 +390,12 @@ fixture_start :: proc(f: ^Fixture, r: ^Runtime) -> net.TCP_Socket {
 	if f.stream_total > 0 {
 		assert(net.set_option(client, .Receive_Buffer_Size, 4096) == .None)
 		assert(net.set_option(accepted, .Send_Buffer_Size, 4096) == .None)
+	}
+	if f.queued != "" {
+		send_all(client, f.queued)
+		for client_test_tcp_queued(accepted) < len(f.queued) {
+			time.sleep(time.Millisecond)
+		}
 	}
 
 	f.r = r
@@ -1686,12 +1693,13 @@ h1_server_idle_timeout_closes_silently :: proc(t: ^testing.T) {
 	defer free(f, runtime.heap_allocator())
 	f.status, f.length, f.body = 200, -2, "ok"
 	f.config = {idle_timeout = 100 * time.Millisecond, head_timeout = time.Hour, body_timeout = time.Hour, write_timeout = time.Hour}
+	f.queued = "GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+	@(static) start: time.Tick
 	@(static) elapsed: time.Duration
+	start = time.tick_now()
 	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
-		send_all(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+		h1_server_test_guard_reads(client)
 		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
-		assert(net.set_option(client, .Receive_Timeout, 30 * time.Second) == .None)
-		start := time.tick_now()
 		buffer: [256]u8
 		testing.expect_value(t, read_to_end(client, buffer[:]), "")
 		elapsed = time.tick_since(start)
