@@ -1308,6 +1308,25 @@ server_h3_stats_outlive_the_listener :: proc(t: ^testing.T) {
 	testing.expect_value(t, server_h3_stats(nil), H3_Server_Stats{})
 }
 
+Tending_Task :: struct {
+	task:             Task,
+	previous_task:    ^Task,
+	previous_runtime: ^Runtime,
+}
+
+tending_task_begin :: proc(t: ^testing.T, tending: ^Tending_Task, r: ^Runtime) {
+	tending.task = {resume = proc(data: rawptr) -> Resume_Result { return .Waiting }}
+	testing.expect(t, register(r, &tending.task) == nil)
+	tending.previous_task, tending.previous_runtime = rt._current_task, rt._worker_runtime
+	rt._current_task, rt._worker_runtime = &tending.task, r
+	rt._worker_clock = {}
+}
+
+tending_task_end :: proc(tending: ^Tending_Task) {
+	rt._current_task, rt._worker_runtime = tending.previous_task, tending.previous_runtime
+	rt._worker_clock = {}
+}
+
 @(test)
 server_records_tend_scans_once_per_period :: proc(t: ^testing.T) {
 	r: Runtime
@@ -1322,9 +1341,13 @@ server_records_tend_scans_once_per_period :: proc(t: ^testing.T) {
 	defer pool_region_free(region)
 	defer tls_record_pool_destroy(&s._records)
 	defer delete(s._connections)
+	tending: Tending_Task
+	tending_task_begin(t, &tending, &r)
+	defer tending_task_end(&tending)
 
-	server_records_tend(s)
+	testing.expect_value(t, server_records_tend(s), Resume_Result.Waiting)
 	testing.expect_value(t, s._tend_last, time.Tick{})
+	testing.expect(t, !tending.task.timer_active, "a turn of the tend armed with nobody waiting")
 
 	waiter := budget.Block_Waiter{wake = proc(user: rawptr) -> bool { return true }}
 	shard := &s._records.records.pools[0]
@@ -1338,10 +1361,11 @@ server_records_tend_scans_once_per_period :: proc(t: ^testing.T) {
 		block = taken
 	}
 	testing.expect(t, budget.block_pool_wait(shard, &waiter, TLS_UNIT_RECORDS), "queued")
-	server_records_tend(s)
+	testing.expect_value(t, server_records_tend(s), Resume_Result.Waiting)
 	scanned := s._tend_last
 	testing.expect(t, scanned != {}, "a waiter, and no scan")
-	for _ in 0 ..< 100 do server_records_tend(s)
+	testing.expect(t, tending.task.timer_active, "a waiter, and no turn of the tend ahead")
+	for _ in 0 ..< 100 do testing.expect_value(t, server_records_tend(s), Resume_Result.Waiting)
 	testing.expect_value(t, s._tend_last, scanned)
 	budget.block_pool_wait_end(shard, &waiter)
 	for block in blocks do budget.block_give(shard, block)
@@ -1368,6 +1392,9 @@ server_records_tend_cuts_an_overdue_waiter_but_not_a_woken_one :: proc(t: ^testi
 	defer pool_region_free(region)
 	defer tls_record_pool_destroy(&s._records)
 	defer delete(s._connections)
+	tending: Tending_Task
+	tending_task_begin(t, &tending, &r)
+	defer tending_task_end(&tending)
 	saved := rt._worker_number
 	rt._worker_number = 1
 	defer rt._worker_number = saved
@@ -1394,7 +1421,7 @@ server_records_tend_cuts_an_overdue_waiter_but_not_a_woken_one :: proc(t: ^testi
 
 	testing.expect_value(t, budget.block_pool_wake(shard, 1), 1)
 	testing.expect(t, conns[0]._records.waiter.woken, "the first waiter woken")
-	server_records_tend(s)
+	testing.expect_value(t, server_records_tend(s), Resume_Result.Waiting)
 	testing.expect(t, !cancelled(&conns[0].task), "the woken waiter cut while its unit is handed to it")
 	testing.expect(t, cancelled(&conns[1].task), "the queued waiter kept past record_wait_timeout")
 	testing.expect_value(t, s._record_wait_cuts, 1)
@@ -1561,6 +1588,43 @@ server_record_wait_admit_sheds_an_established_connection_when_no_new_one_queues 
 	testing.expect(t, !cancelled(&line.tasks[0]) && !cancelled(&line.tasks[1]), "an established waiter cut")
 	testing.expect_value(t, record_wait_line_queued(line), 2)
 	testing.expect_value(t, line.s._record_wait_sheds, 1)
+}
+
+Slow_Poll :: struct {
+	driver: rt.Driver,
+	delay:  time.Duration,
+}
+
+slow_poll_once :: proc(data: rawptr, block: bool) {
+	slow := cast(^Slow_Poll)data
+	delay := slow.delay
+	slow.delay = 0
+	time.sleep(delay)
+	slow.driver.poll(slow.driver.data, block)
+}
+
+@(test)
+server_records_tend_runs_again_when_its_next_turn_passed_while_the_worker_polled :: proc(t: ^testing.T) {
+	line := new(Record_Wait_Line)
+	defer free(line)
+	record_wait_line_begin(t, line, {1, 1})
+	defer record_wait_line_end(t, line)
+	tending: Tending_Task
+	tending_task_begin(t, &tending, &line.r)
+	defer tending_task_end(&tending)
+
+	worker := &line.r.scheduler.workers[0]
+	slow := Slow_Poll{driver = worker.driver, delay = 2 * SERVER_RECORD_TEND}
+	worker.driver = {data = &slow, poll = slow_poll_once, interrupt = slow.driver.interrupt}
+	defer worker.driver = slow.driver
+	previous_polling, previous_polled := rt._worker_polling, rt._worker_polled
+	rt._worker_polling, rt._worker_polled = worker, {}
+	defer rt._worker_polling, rt._worker_polled = previous_polling, previous_polled
+
+	result := server_records_tend(&line.s)
+	testing.expect_value(t, slow.delay, time.Duration(0))
+	testing.expect(t, !tending.task.timer_active, "a turn of the tend armed for a time that had passed")
+	testing.expect_value(t, result, Resume_Result.Yield)
 }
 
 @(test)

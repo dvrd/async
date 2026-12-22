@@ -4750,7 +4750,8 @@ internal	server_record_pools_unwind	proc	proc(s: ^Server)
 internal	server_record_wait_admit	proc	proc(user: rawptr) -> bool
 internal	server_record_wait_begun	proc	proc(user: rawptr, begins: bool)
 internal	server_record_wait_shed	proc	proc(waiter: ^budget.Block_Waiter)
-internal	server_records_tend	proc	proc(s: ^Server)
+internal	server_records_tend	proc	proc(s: ^Server) -> Resume_Result
+internal	server_records_tend_again	proc	proc(s: ^Server, after: time.Duration) -> Resume_Result
 internal	server_release	proc	proc(s: ^Server)
 internal	server_request_bytes	proc	proc(request_bytes: int) -> int
 internal	server_request_headers	proc	proc(r: ^Server_Request) -> []HTTP_Header

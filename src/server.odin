@@ -440,7 +440,7 @@ server_resume :: proc(s: ^Server) -> Resume_Result {
 		server_drain(s)
 	}
 
-	server_records_tend(s)
+	result = server_combine(result, server_records_tend(s))
 
 	if !sync.atomic_load(&s._draining) && s._listening {
 		result = server_combine(result, server_accept(s))
@@ -1997,9 +1997,9 @@ server_record_evict_floor :: proc(s: ^Server, waiting: int) -> f64 {
 	return f64(s._config.record_min_rate) * (1 + f64(queued) / f64(units))
 }
 
-server_records_tend :: proc(s: ^Server) {
+server_records_tend :: proc(s: ^Server) -> Resume_Result {
 	if s._records.storage == nil {
-		return
+		return .Waiting
 	}
 
 	records := &s._records.records
@@ -2010,16 +2010,14 @@ server_records_tend :: proc(s: ^Server) {
 	}
 
 	if waiting == 0 {
-		return
+		return .Waiting
 	}
 
 	tick := rt.clock_tick()
 	next := time.tick_add(s._tend_last, SERVER_RECORD_TEND)
 
 	if s._tend_last != {} && time.tick_diff(tick, next) > 0 {
-		wait := time.tick_diff(tick, next)
-		_ = sleep_until_earlier(s._runtime, deadline_after(s._runtime, wait))
-		return
+		return server_records_tend_again(s, time.tick_diff(tick, next))
 	}
 
 	s._tend_last = tick
@@ -2090,7 +2088,20 @@ server_records_tend :: proc(s: ^Server) {
 	}
 
 	sync.unlock(&s._mutex)
-	_ = sleep_until_earlier(s._runtime, deadline_after(s._runtime, SERVER_RECORD_TEND))
+
+	return server_records_tend_again(s, SERVER_RECORD_TEND)
+}
+
+server_records_tend_again :: proc(s: ^Server, after: time.Duration) -> Resume_Result {
+	error := sleep_until_earlier(s._runtime, deadline_after(s._runtime, after))
+
+	if error == .Pending {
+		return .Waiting
+	}
+
+	assert(error == nil, "the accept task sleeps on its own runtime")
+
+	return .Yield
 }
 
 server_handshake_room :: proc(s: ^Server) -> bool {
