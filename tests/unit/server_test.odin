@@ -1117,3 +1117,30 @@ server_record_evict_floor_rises_with_contention :: proc(t: ^testing.T) {
 	testing.expect(t, 1024 < server_record_evict_floor(s, 20), "1 KB/s kept with the queue at the line")
 	testing.expect(t, 2048 > server_record_evict_floor(s, 1000), "2 KB/s cut under any queue")
 }
+
+@(test)
+server_address_count_takes_an_ipv6_prefix_as_one_address :: proc(t: ^testing.T) {
+	first := net.IP6_Address{0x2001, 0xdb8, 1, 2, 0, 0, 0, 1}
+	second := net.IP6_Address{0x2001, 0xdb8, 1, 2, 9, 9, 9, 9}
+	elsewhere := net.IP6_Address{0x2001, 0xdb8, 1, 3, 0, 0, 0, 1}
+	v4 := net.IP4_Address{10, 0, 0, 1}
+	neighbour := net.IP4_Address{10, 0, 0, 2}
+	mapped := net.IP6_Address{0, 0, 0, 0, 0, 0xffff, 0x0a00, 0x0001}
+	mapped_neighbour := net.IP6_Address{0, 0, 0, 0, 0, 0xffff, 0x0a00, 0x0002}
+	conns := [4]Server_Connection{{peer = first}, {peer = second}, {peer = v4}, {peer = mapped}}
+	s: Server
+	s._connections = make([dynamic]^Server_Connection)
+	defer delete(s._connections)
+
+	for &conn in conns {
+		append(&s._connections, &conn)
+	}
+
+	testing.expect_value(t, server_address_count(&s, first), 2)
+	testing.expect_value(t, server_address_count(&s, second), 2)
+	testing.expect_value(t, server_address_count(&s, elsewhere), 0)
+	testing.expect_value(t, server_address_count(&s, v4), 1)
+	testing.expect_value(t, server_address_count(&s, neighbour), 0)
+	testing.expect_value(t, server_address_count(&s, mapped), 1)
+	testing.expect_value(t, server_address_count(&s, mapped_neighbour), 0)
+}

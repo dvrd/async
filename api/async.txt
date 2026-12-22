@@ -4600,6 +4600,7 @@ internal	server_accept_hold	proc	proc(s: ^Server) -> Resume_Result
 internal	server_accept_slot	proc	proc(s: ^Server) -> bool
 internal	server_accept_slot_wake	proc	proc(user: rawptr) -> bool
 internal	server_accounted_bytes	proc	proc(s: ^Server) -> i64
+internal	server_address_count	proc	proc(s: ^Server, peer: net.Address) -> int
 internal	server_admit	proc	proc(s: ^Server, socket: net.TCP_Socket) -> (held: bool)
 internal	server_alpn	proc	proc(protocols: bit_set[Protocol]) -> (alpn: [2]string, count: int)
 internal	server_answer_fill	proc	proc(r: ^Server_Request, x: ^Exchange_Body, status: HTTP_Status, body: []u8, headers: []HTTP_Header) -> Error

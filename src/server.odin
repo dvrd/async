@@ -2135,6 +2135,19 @@ server_handshake_evict :: proc(s: ^Server, victim: ^Server_Connection) {
 	_ = cancel(s._runtime, &victim.task)
 }
 
+server_address_count :: proc(s: ^Server, peer: net.Address) -> int {
+	key := rt.address_limit_key(peer)
+	same := 0
+
+	for conn in s._connections {
+		if rt.address_limit_key(conn.peer) == key {
+			same += 1
+		}
+	}
+
+	return same
+}
+
 server_admit :: proc(s: ^Server, socket: net.TCP_Socket) -> (held: bool) {
 	per_address := s._config.max_connections_per_address
 	peer: net.Address
@@ -2160,15 +2173,7 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) -> (held: bool) {
 	full := len(s._connections) >= s._max
 
 	if !full && peer != nil {
-		same := 0
-
-		for conn in s._connections {
-			if conn.peer == peer {
-				same += 1
-			}
-		}
-
-		full = same >= per_address
+		full = server_address_count(s, peer) >= per_address
 	}
 
 	handshake := false
