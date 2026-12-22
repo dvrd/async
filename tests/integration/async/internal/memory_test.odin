@@ -1236,7 +1236,7 @@ pool_tls_exchanges_under_way_outlast_new_demand :: proc(t: ^testing.T) {
 		memory_limit        = server_memory_required(shape),
 		max_connections     = 96,
 		record_wait_timeout = 5 * time.Minute,
-		http1               = {head_timeout = time.Minute, idle_timeout = time.Minute},
+		http1               = {head_timeout = time.Minute, idle_timeout = time.Minute, body_timeout = time.Minute, min_transfer_rate = 1},
 	}
 	if !pool_server_start(t, &r, run) {
 		return
@@ -1246,7 +1246,7 @@ pool_tls_exchanges_under_way_outlast_new_demand :: proc(t: ^testing.T) {
 
 	upload := new(Pool_Uploader)
 	defer free(upload)
-	upload^ = {port = run.port, roots = &credentials.roots, chunk = 16384, gap = 20 * time.Millisecond, body = 64 * 4096, piece = 4096}
+	upload^ = {port = run.port, roots = &credentials.roots, chunk = 16384, gap = 20 * time.Millisecond, body = 64 * 4096, piece = 4096, gated = true}
 	upload_thread := thread.create_and_start_with_data(upload, pool_uploader_run)
 	testing.expect(t, pool_exchange_under_way(&run.s, 60 * time.Second), "the upload began its exchange")
 
@@ -1261,12 +1261,12 @@ pool_tls_exchanges_under_way_outlast_new_demand :: proc(t: ^testing.T) {
 		attack_threads[i] = thread.create_and_start_with_data(&attackers[i], pool_attack_client_run)
 	}
 
+	testing.expect(t, pool_sheds_begun(&run.s, 60 * time.Second), "no newcomer was shed")
+	sync.post(&upload.gate)
 	testing.expect(t, sync.sema_wait_with_timeout(&upload.done, 60 * time.Second), "the upload ended")
 	thread.join(upload_thread)
 	thread.destroy(upload_thread)
 	testing.expect(t, upload.served && !upload.cut, "the upload was cut or shed")
-	memory := server_memory(&run.s)
-	testing.expect(t, memory.record_wait_sheds > 0, "no newcomer was shed")
 	server_shutdown(&run.s, deadline_after(&r, time.Second))
 	for i in 0 ..< ATTACKERS {
 		testing.expect(t, sync.sema_wait_with_timeout(&attackers[i].done, 60 * time.Second), "an attacker ended")
@@ -1299,6 +1299,16 @@ pool_uploads_release :: proc(t: ^testing.T, s: ^Server, uploaders: []^Pool_Uploa
 	}
 	testing.expect(t, server_memory(s).record_waits > 0, "no newcomer waited for a unit")
 	for u in uploaders do sync.post(&u.gate)
+}
+
+pool_sheds_begun :: proc(s: ^Server, limit: time.Duration) -> bool {
+	start := time.tick_now()
+	for time.tick_since(start) < limit {
+		if server_memory(s).record_wait_sheds > 0 do return true
+		time.sleep(5 * time.Millisecond)
+	}
+
+	return false
 }
 
 pool_exchange_under_way :: proc(s: ^Server, limit: time.Duration) -> bool {
