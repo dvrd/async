@@ -2510,8 +2510,13 @@ win_ring_claim :: proc(c: ^Connection, b: ^Buf, d: Direction) -> []u32 {
 }
 
 Ring_Need :: struct {
-	groups: bit_set[0 ..< POOL_RING_GROUPS],
-	count:  int,
+	groups:  bit_set[0 ..< POOL_RING_GROUPS],
+	opening: bit_set[0 ..< POOL_RING_GROUPS],
+	highest: [4]u64,
+	records: int,
+	cursor:  int,
+	frames:  int,
+	count:   int,
 }
 
 ring_need_note :: proc(c: ^Connection, b: ^Buf, need: ^Ring_Need) {
@@ -2522,18 +2527,47 @@ ring_need_note :: proc(c: ^Connection, b: ^Buf, need: ^Ring_Need) {
 	}
 
 	if b == nil {
-		need.count += 1
-		return
+		need.frames += 1
+	} else if group := buf_index(c, b) / POOL_RING_RECORDS; p.rings[group] == nil {
+		need.groups += { group }
+		need.opening -= { group }
 	}
 
-	group := buf_index(c, b) / POOL_RING_RECORDS
+	need.count = card(need.groups) + min(need.frames, card(need.opening))
+}
 
-	if p.rings[group] != nil || group in need.groups {
-		return
+ring_need_open :: proc(c: ^Connection, id: u64, need: ^Ring_Need) {
+	p := &c.streams
+
+	if p.store.rings == nil { return }
+	if id >= u64(1) << 62 { return }
+	if id % 2 == u64(c.role) { return }
+	if id >> 2 >= c.recv_streams[id >> 1 & 1] { return }
+
+	need.highest[id & 3] = max(need.highest[id & 3], id >> 2 + 1)
+	records := 0
+
+	for highest, type in need.highest {
+		if highest > c.opened[type] {
+			records += int(highest - c.opened[type])
+		}
 	}
 
-	need.groups += { group }
-	need.count += 1
+	for need.records < records && need.cursor < CONNECTION_STREAMS {
+		slot := need.cursor
+		need.cursor += 1
+
+		if c.used_mask[slot / 64] & (u64(1) << uint(slot % 64)) != 0 {
+			continue
+		}
+
+		need.records += 1
+		group := slot / POOL_RING_RECORDS
+
+		if p.rings[group] == nil && group not_in need.groups {
+			need.opening += { group }
+		}
+	}
 }
 
 pool_rings_has :: proc(c: ^Connection, need: int) -> bool {

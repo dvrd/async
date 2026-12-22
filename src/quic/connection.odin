@@ -2703,6 +2703,8 @@ stream_fits_recv :: proc(
 	base: u64
 	if buf != nil {
 		base = buf.recv_base
+	} else {
+		ring_need_open(c, f.id, rings)
 	}
 
 	end := f.offset + u64(len(f.data))

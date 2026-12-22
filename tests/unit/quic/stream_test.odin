@@ -2611,9 +2611,6 @@ stream_ring_need_counts_each_group_without_a_ring_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, need.count, 1)
 	ring_need_note(c, d, &need)
 	testing.expect_value(t, need.count, 2)
-	ring_need_note(c, nil, &need)
-	ring_need_note(c, nil, &need)
-	testing.expect_value(t, need.count, 4)
 	testing.expect(t, pool_rings_has(c, 3), "the spare and the two rings of the store")
 	testing.expect(t, !pool_rings_has(c, 4))
 
@@ -2633,6 +2630,96 @@ stream_ring_need_counts_each_group_without_a_ring_once :: proc(t: ^testing.T) {
 	ring_need_note(plain, nil, &unpooled)
 	testing.expect_value(t, unpooled.count, 0)
 	testing.expect(t, pool_rings_has(plain, 1), "rings outside a store are not counted")
+}
+
+ring_need_frame :: proc(c: ^Connection, id: u64, need: ^Ring_Need) {
+	ring_need_open(c, id, need)
+	ring_need_note(c, nil, need)
+}
+
+@(test)
+stream_ring_need_counts_the_groups_a_packet_s_new_streams_land_in :: proc(t: ^testing.T) {
+	BLOCKS :: 32
+	RINGS :: 8
+	STREAMS :: 16
+	windows := Stream_Windows {
+		send      = 4096,
+		recv      = 4096,
+		allocator = mem.panic_allocator(),
+	}
+	store: Resident_Store
+	resident_store_init(&store, &windows, BLOCKS, RINGS, 0)
+	defer resident_store_destroy(&store)
+
+	c := new(Connection)
+	defer free(c)
+	testing.expect_value(t, pool_setup(c, windows, 1 << 20), Connection_Error.None)
+	defer pool_release(c)
+	c.recv_streams = { 100, 100 }
+
+	opened: Ring_Need
+
+	for stream in 0 ..< STREAMS {
+		ring_need_frame(c, u64(stream) << 2 | 1, &opened)
+	}
+
+	testing.expect_value(t, opened.records, STREAMS)
+	testing.expect_value(t, opened.count, STREAMS / POOL_RING_RECORDS)
+	testing.expect(t, pool_rings_has(c, opened.count), "sixteen streams fit four groups")
+
+	twice: Ring_Need
+	ring_need_frame(c, 1, &twice)
+	ring_need_frame(c, 1, &twice)
+	testing.expect_value(t, twice.count, 1)
+
+	skipped: Ring_Need
+	ring_need_frame(c, 15 << 2 | 1, &skipped)
+	testing.expect_value(t, skipped.records, 16)
+	testing.expect_value(t, skipped.count, 1)
+
+	empty: Ring_Need
+	ring_need_open(c, 15 << 2 | 1, &empty)
+	testing.expect_value(t, empty.count, 0)
+
+	limited: Ring_Need
+	ring_need_frame(c, 100 << 2 | 1, &limited)
+	ring_need_frame(c, 4, &limited)
+	testing.expect_value(t, limited.records, 0)
+	testing.expect_value(t, limited.count, 0)
+
+	for local in 0 ..< 3 {
+		testing.expect(t, new_record(c, u64(local) << 2) != nil)
+	}
+
+	spread: Ring_Need
+
+	for stream in 0 ..< POOL_RING_RECORDS {
+		ring_need_frame(c, u64(stream) << 2 | 1, &spread)
+	}
+
+	testing.expect_value(t, spread.count, 2)
+
+	shared: Ring_Need
+	ring_need_note(c, &c.bufs[0], &shared)
+	testing.expect_value(t, shared.count, 1)
+	ring_need_frame(c, 1, &shared)
+	testing.expect_value(t, shared.count, 1)
+	ring_need_frame(c, 5, &shared)
+	testing.expect_value(t, shared.count, 2)
+
+	late: Ring_Need
+	ring_need_frame(c, 1, &late)
+	testing.expect_value(t, late.count, 1)
+	ring_need_note(c, &c.bufs[0], &late)
+	testing.expect_value(t, late.count, 1)
+
+	testing.expect(t, win_reserve(c, &c.bufs[0], .Recv, 0, 2000))
+	ringed: Ring_Need
+	ring_need_frame(c, 1, &ringed)
+	testing.expect_value(t, ringed.count, 0)
+	ring_need_frame(c, 5, &ringed)
+	testing.expect_value(t, ringed.count, 1)
+	win_clear(c, &c.bufs[0], .Recv)
 }
 
 @(test)

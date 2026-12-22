@@ -8,6 +8,7 @@ import "core:testing"
 import "core:time"
 import http3 "shared:async/http/v3"
 import "shared:async/quic"
+import raw "../../support/quic_raw"
 import sim "../../support/quic_sim"
 
 four_stream_limits :: proc() -> quic.Recovery_Limits {
@@ -2642,4 +2643,32 @@ conn_stream_data_with_no_ring_to_be_had_is_discarded_and_sent_again :: proc(t: ^
 
 	close_pair(p)
 	testing.expect_value(t, budget.block_pool_out(&store.rings), 0)
+}
+
+@(test)
+conn_a_packet_that_opens_sixteen_streams_takes_the_four_ring_groups_they_share :: proc(
+	t: ^testing.T,
+) {
+	OPENED :: 16
+	testing.set_fail_timeout(t, 30 * time.Second)
+	store := test_stream_store(RAW_STORE)
+	defer test_stream_store_free(store)
+	p := raw_pair(t, store)
+	defer close_pair(p)
+
+	idle := budget.block_pool_out(&store.rings)
+	testing.expect(t, TEST_STREAM_RINGS - idle < OPENED, "the store holds a ring group for each stream")
+	hold := raw.hold_streams(OPENED)
+	packet: [quic.K_MIN_INITIAL_DATAGRAM]u8
+	n, frames := raw.hold_packet(p.client, &hold, packet[:], OPENED)
+	testing.expect_value(t, frames, OPENED)
+	accepted := quic.ingest(p.server, us(p.link.now), p.server.model.path, packet[:n])
+	testing.expect_value(t, accepted, quic.Connection_Error.None)
+	testing.expect_value(t, p.server.streams.held[.Recv], OPENED)
+	testing.expect_value(
+		t,
+		budget.block_pool_out(&store.rings),
+		idle + OPENED / quic.POOL_RING_RECORDS - 1,
+	)
+	testing.expect(t, quic.established(p.server), p.server.reason)
 }
