@@ -805,13 +805,64 @@ h3_short_original_destination_is_dropped_without_state :: proc(t: ^testing.T) {
 	}
 }
 
+Flight_Server :: struct {
+	listener:   Server,
+	stop:       bool,
+	reopen:     bool,
+	resent:     bool,
+	passed_due: int,
+}
+
+Flight_Timer :: struct {
+	armed, due: bool,
+	at, pto:    i64,
+}
+
+flight_server_timer :: proc(s: ^Flight_Server) -> Flight_Timer {
+	for c in s.listener.peers {
+		p := live_of(c)
+
+		if p == nil || p.adopted || p.dead || p.timeout_closing || !p.validated || p.flight_at == 0 {
+			continue
+		}
+
+		unsent := p.send_at[0] < p.send_n[0] || p.send_at[1] < p.send_n[1]
+
+		return {
+			armed = true,
+			due = !unsent && transport_now() - p.flight_at >= p.flight_pto,
+			at = p.flight_at,
+			pto = p.flight_pto,
+		}
+	}
+
+	return {}
+}
+
+flight_server_run :: proc(s: ^Flight_Server) {
+	for !sync.atomic_load(&s.stop) {
+		before := flight_server_timer(s)
+		listener_step(&s.listener)
+		after := flight_server_timer(s)
+
+		if after.pto > LIVE_FLIGHT_PTO {
+			sync.atomic_store(&s.resent, true)
+			sync.atomic_store(&s.reopen, true)
+		}
+
+		if before.due && after.armed && after.at == before.at {
+			sync.atomic_add(&s.passed_due, 1)
+		}
+
+		thread.yield()
+	}
+}
+
 Flight_Relay :: struct {
 	socket:         net.UDP_Socket,
 	server, client: net.Endpoint,
 	stop, cut:      bool,
-	last_at:        time.Tick,
-	resent:         bool,
-	cut_at:         time.Tick,
+	reopen:         ^bool,
 }
 
 flight_relay_run :: proc(r: ^Flight_Relay) {
@@ -823,25 +874,19 @@ flight_relay_run :: proc(r: ^Flight_Relay) {
 			continue
 		}
 
-		view, _, de := quic.packet_decode_v1(buf[:n], CLIENT_CID)
+		open := !r.cut || sync.atomic_load(r.reopen)
 
 		if from == r.server {
-			if !r.cut {
-				if de == .None && view.kind != .Retry {
-					r.cut_at = time.tick_now()
-					r.last_at = r.cut_at
-					sync.atomic_store(&r.cut, true)
-				}
-
+			if open {
 				_, _ = net.send_udp(r.socket, buf[:n], r.client)
-			} else {
-				if time.tick_since(r.last_at) >= 500 * time.Millisecond {
-					sync.atomic_store(&r.resent, true)
-				}
-
-				r.last_at = time.tick_now()
 			}
-		} else if !r.cut {
+
+			view, _, de := quic.packet_decode_v1(buf[:n], CLIENT_CID)
+
+			if de == .None && view.kind != .Retry {
+				sync.atomic_store(&r.cut, true)
+			}
+		} else if open {
 			r.client = from
 			_, _ = net.send_udp(r.socket, buf[:n], r.server)
 		}
@@ -855,7 +900,7 @@ h3_passed_over_handshake_resends_its_flight :: proc(t: ^testing.T) {
 	tokens: quic.Retry_Tokens
 	retry_test_tokens(&tokens)
 	defer quic.retry_tokens_destroy(&tokens)
-	server := new(Retry_Server)
+	server := new(Flight_Server)
 	defer free(server)
 	server.listener.config = {
 		endpoint             = {net.IP4_Loopback, 0},
@@ -866,12 +911,7 @@ h3_passed_over_handshake_resends_its_flight :: proc(t: ^testing.T) {
 	port, ok := listener_listen(&server.listener)
 	assert(ok)
 	defer listener_close(&server.listener)
-	worker := thread.create_and_start_with_poly_data(server, proc(s: ^Retry_Server) {
-		for !sync.atomic_load(&s.stop) {
-			listener_step(&s.listener)
-			thread.yield()
-		}
-	})
+	worker := thread.create_and_start_with_poly_data(server, flight_server_run)
 	defer thread.destroy(worker)
 	defer {
 		sync.atomic_store(&server.stop, true)
@@ -886,6 +926,7 @@ h3_passed_over_handshake_resends_its_flight :: proc(t: ^testing.T) {
 	defer net.close(socket)
 	relay.socket = socket
 	relay.server = {net.IP4_Loopback, port}
+	relay.reopen = &server.reopen
 	through, _ := net.bound_endpoint(socket)
 	relay_worker := thread.create_and_start_with_poly_data(&relay, flight_relay_run)
 	defer thread.destroy(relay_worker)
@@ -909,17 +950,11 @@ h3_passed_over_handshake_resends_its_flight :: proc(t: ^testing.T) {
 		"synthetic.invalid",
 		{method = "GET", target = "/", authority = "synthetic.invalid"},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 2500 * time.Millisecond),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 
-	cut := sync.atomic_load(&relay.cut)
-	testing.expect(t, cut, "the server sent a flight after its Retry")
-
-	if cut {
-		for time.tick_since(relay.cut_at) < 2500 * time.Millisecond {
-			time.sleep(10 * time.Millisecond)
-		}
-	}
-
-	testing.expect(t, sync.atomic_load(&relay.resent), "the server sent again after half a second of silence")
+	testing.expect(t, sync.atomic_load(&relay.cut), "the server sent a flight after its Retry")
+	testing.expect(t, sync.atomic_load(&server.resent), "the server sent its flight again")
+	testing.expect_value(t, sync.atomic_load(&server.passed_due), 0)
+	testing.expectf(t, result.error == .None, "the flight sent again completed the handshake: %v", result.error)
 }
