@@ -228,6 +228,7 @@ linger_probe_resume :: proc(p: rawptr) -> rt.Resume_Result {
 		s.began = true
 		assert(connection_init_executor(&s.loop, r, &s.task) == nil)
 		assert(connection_init_transport(&s.backend, &s.loop, s.socket) == nil)
+		s.began_at = time.tick_now()
 		if s.until > 0 {
 			s.linger_error = connection_linger(&s.backend, rt.deadline_after(r, s.until))
 		}
@@ -235,7 +236,6 @@ linger_probe_resume :: proc(p: rawptr) -> rt.Resume_Result {
 			callback  = linger_probe_closed,
 			user_data = s,
 		}
-		s.began_at = time.tick_now()
 		assert(net.async_close(connection_stream(&s.backend), &s.close_op) == nil)
 		if s.abort_after > 0 {
 			s.abort_at = rt.deadline_after(r, s.abort_after)
