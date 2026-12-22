@@ -2,6 +2,46 @@
 
 Each section lists the changes a consumer such as Saba or surf must make when it moves its pin past the release that carries them.
 
+## v0.16.3
+
+The fixes of the 2026-12-21 security audit. Nothing in the stable tier changes; the points below are what a host can observe.
+
+### The HTTP/2 encoder no longer sends an older header for a new one
+
+With its dynamic table exactly full, an HPACK encoder that had to encode a header block a second time (a block over 247 octets) restored the entry records of its table without their octets, and later sent the index of an old entry for a new field of the same sizes. Servers and clients are both affected; there is nothing for a host to change.
+
+### An HTTP/1.1 response whose exchange failed mid-chunk ends at once
+
+A handler that called `exchange_fail`, `exchange_cancel` or `exchange_destroy` while a chunk was partly written, and then yielded, had the rest of that chunk written from released storage. The connection now ends with `Host_Cancelled` as soon as the exchange stops serving. **Hosts check:** nothing; a custom chunk's release procedure may now run before the peer read the whole chunk, as it already could on HTTP/2 and HTTP/3.
+
+### `tls.Server_Handshake_Config.max_client_certificate_bytes` (`shared:async/tls`)
+
+The server handshake bounds the client Certificate message by this field (default `MAX_CERTIFICATE_MESSAGE_SIZE`, 1 MiB; 8 to 1 MiB). `Server_Async_Config.handshake` takes the default for a zero. The HTTP/3 server sets it to what QUIC can deliver at the Handshake level. **Hosts check:** a positional `Server_Handshake_Config` literal needs the seventh value, and a config for `server_handshake_init` built field by field sets it or starts from `SERVER_HANDSHAKE_DEFAULT_CONFIG`.
+
+### The blocking TLS client has a handshake deadline and answers a KeyUpdate at its next write (`shared:async/tls`)
+
+- `tls.client_handshake` on a `tls.Socket` now fails with `Timeout` when the handshake takes longer than ten seconds; the new trailing `handshake_timeout` parameter sets another bound. The caller's own socket timeouts are kept during the handshake and restored after it.
+- A blocking `Conn` no longer writes from inside `read` when the peer asks for a key update: the answer goes out before the next application write (RFC 8446 section 4.6.3). A host that only reads never answers.
+
+### Reset leases are reserved per listener (`shared:async/quic`)
+
+`Reset_Secrets` held 256 leases for the whole server, which a few dozen connections could exhaust. An HTTP/3 listener now reserves `max_connections * (CID_SLOTS + 1)` leases when it starts listening (`reset_secrets_reserve`) and returns them when it closes (`reset_secrets_unreserve`). `Reset_CID_Lease` carries its slot. **Hosts check:** a host that drives `quic.Listener` without `http3.listener_listen` calls `reset_secrets_reserve` itself; `reset_secrets_destroy` frees the reserved table.
+
+### A QUIC connection whose peer never acknowledges expires (`shared:async/quic`)
+
+A connection expires, as an idle one does, when its oldest ack-eliciting 1-RTT packet has gone unacknowledged for the idle period, even if the peer keeps sending. Its reason is `"no acknowledgment"`. A stream that needs a ring the store cannot give now waits (`write` returns `.Capacity`, a received packet is discarded and sent again) instead of failing the connection. `stream_fits_recv` takes a `^Ring_Need`.
+
+### Per-address limits count an IPv6 /64 as one address
+
+`max_connections_per_address` on the TCP and the HTTP/3 side, and the per-peer stateless reset and refusal budgets, key an IPv6 address on its first 64 bits (`runtime.address_limit_key`). IPv4 and IPv4-mapped addresses are unchanged. **Hosts check:** a limit sized for single IPv6 hosts now applies to a whole prefix.
+
+### Smaller changes
+
+- An HTTP/3 listener tries at most two Initial packets of a datagram before any admission control, and refuses one too short to carry a header protection sample.
+- The unified client does not reuse a pooled TLS connection that holds bytes past its response.
+- An HTTP/3 pool closes a lane that has been draining for `POOL_DRAIN_PATIENCE`, whatever it still retains, and a lane drops its client certificate pointers once authenticated (`tls.Quic_Session_Scope` can carry a precomputed client identity).
+- An HTTP/2 tunnel released from inside a tunnel step is freed when the pass ends.
+
 ## v0.16.0
 
 ### Every status is an `HTTP_Status` and a request's method an `HTTP_Method` (breaking)
