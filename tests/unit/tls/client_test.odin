@@ -1475,3 +1475,218 @@ application_record_write_reports_seal_failed_at_the_key_usage_bound :: proc(t: ^
 	_, at_bound := application_record_write(conn, .Application_Data, []u8{1})
 	testing.expect_value(t, at_bound, Error(Record_Error.Seal_Failed))
 }
+
+Key_Update_Test_Transport :: struct {
+	input:       []u8,
+	at:          int,
+	output:      [dynamic]u8,
+	writes:      int,
+	write_error: net.Network_Error,
+}
+
+key_update_test_read :: proc(data: rawptr, dst: []u8) -> (int, net.Network_Error) {
+	s := cast(^Key_Update_Test_Transport)data
+	if s.at == len(s.input) {
+		return 0, net.Connection_Error.Peer_Closed
+	}
+	n := copy(dst, s.input[s.at:])
+	s.at += n
+	return n, nil
+}
+
+key_update_test_write :: proc(data: rawptr, src: []u8) -> (int, net.Network_Error) {
+	s := cast(^Key_Update_Test_Transport)data
+	s.writes += 1
+	if s.write_error != nil {
+		return 0, s.write_error
+	}
+	append(&s.output, ..src)
+	return len(src), nil
+}
+
+key_update_test_close :: proc(data: rawptr) -> net.Network_Error {
+	return nil
+}
+
+Key_Update_Test_Peer :: struct {
+	secrets: Connection_Secrets,
+	send:    Record_Protection,
+	receive: Record_Protection,
+	input:   [dynamic]u8,
+}
+
+key_update_test_peer_init :: proc(peer: ^Key_Update_Test_Peer) {
+	internal_test_secrets(&peer.secrets, true)
+	record_protection_init(&peer.send, &peer.secrets.server_aead)
+	record_protection_init(&peer.receive, &peer.secrets.client_aead)
+}
+
+key_update_test_peer_destroy :: proc(peer: ^Key_Update_Test_Peer) {
+	clear_connection_secrets(&peer.secrets)
+	delete(peer.input)
+}
+
+key_update_test_peer_data :: proc(peer: ^Key_Update_Test_Peer, data: string) {
+	wire: [RECORD_HEADER_SIZE + 64]u8
+	n, e := engine_record_seal(&peer.send, wire[:], .Application_Data, transmute([]u8)data)
+	assert(e == nil)
+	append(&peer.input, ..wire[:n])
+}
+
+key_update_test_peer_request :: proc(peer: ^Key_Update_Test_Peer) {
+	wire: [RECORD_HEADER_SIZE + 64]u8
+	request := [?]u8{ u8(Handshake_Type.Key_Update), 0, 0, 1, u8(Key_Update_Request.Update_Requested) }
+	n, e := engine_record_seal(&peer.send, wire[:], .Handshake, request[:])
+	assert(e == nil)
+	append(&peer.input, ..wire[:n])
+	update_connection_secret(&peer.secrets, false)
+	record_protection_init(&peer.send, &peer.secrets.server_aead)
+}
+
+key_update_test_peer_rotate_receive :: proc(peer: ^Key_Update_Test_Peer) {
+	update_connection_secret(&peer.secrets, true)
+	record_protection_init(&peer.receive, &peer.secrets.client_aead)
+}
+
+key_update_test_peer_open :: proc(
+	t: ^testing.T,
+	peer: ^Key_Update_Test_Peer,
+	output: []u8,
+	at: ^int,
+	plain: []u8,
+	loc := #caller_location,
+) -> (
+	TLS_Content_Type,
+	[]u8,
+) {
+	if !testing.expect(t, len(output) - at^ >= RECORD_HEADER_SIZE, "no record left", loc = loc) {
+		return {}, nil
+	}
+	size := RECORD_HEADER_SIZE + int(output[at^ + 3]) << 8 + int(output[at^ + 4])
+	if !testing.expect(t, len(output) - at^ >= size, "a torn record", loc = loc) {
+		return {}, nil
+	}
+	kind, body, e := engine_record_open(&peer.receive, plain, output[at^:][:size])
+	testing.expect_value(t, e, nil, loc)
+	at^ += size
+	return kind, body
+}
+
+key_update_test_conn :: proc(conn: ^Conn, transport: ^Key_Update_Test_Transport) {
+	secrets: Connection_Secrets
+	defer clear_connection_secrets(&secrets)
+	internal_test_secrets(&secrets, true)
+	application_init(&conn.application, &secrets)
+	conn.phase = .Established
+	conn.transport = {
+		data  = transport,
+		read  = key_update_test_read,
+		write = key_update_test_write,
+		close = key_update_test_close,
+	}
+}
+
+key_update_test_read_expect :: proc(
+	t: ^testing.T,
+	conn: ^Conn,
+	expected: string,
+	loc := #caller_location,
+) {
+	storage: [8]u8
+	received, err := engine_read(conn, storage[:])
+	testing.expect_value(t, err, nil, loc)
+	testing.expect_value(t, string(storage[:received]), expected, loc)
+}
+
+@(test)
+blocking_read_of_a_key_update_request_writes_nothing_and_the_next_write_answers_first :: proc(
+	t: ^testing.T,
+) {
+	peer: Key_Update_Test_Peer
+	key_update_test_peer_init(&peer)
+	defer key_update_test_peer_destroy(&peer)
+	key_update_test_peer_data(&peer, "a")
+	key_update_test_peer_request(&peer)
+	key_update_test_peer_data(&peer, "b")
+	key_update_test_peer_request(&peer)
+	key_update_test_peer_request(&peer)
+	key_update_test_peer_data(&peer, "c")
+
+	transport := Key_Update_Test_Transport {
+		input = peer.input[:],
+	}
+	defer delete(transport.output)
+	conn := new(Conn)
+	defer free(conn)
+	defer application_clear(&conn.application)
+	key_update_test_conn(conn, &transport)
+
+	key_update_test_read_expect(t, conn, "a")
+	testing.expect(t, !conn.application.key_update_pending)
+	key_update_test_read_expect(t, conn, "b")
+	testing.expect(t, conn.application.key_update_pending)
+	key_update_test_read_expect(t, conn, "c")
+	testing.expect(t, conn.application.key_update_pending)
+	testing.expect_value(t, transport.writes, 0)
+	testing.expect_value(t, len(transport.output), 0)
+	testing.expect_value(t, conn.application.send.gen, peer.receive.gen)
+
+	written, write_error := engine_write(conn, transmute([]u8)string("hi"))
+	testing.expect_value(t, write_error, nil)
+	testing.expect_value(t, written, 2)
+	testing.expect(t, !conn.application.key_update_pending)
+	testing.expect_value(t, transport.writes, 2)
+
+	plain: [128]u8
+	at := 0
+	kind, body := key_update_test_peer_open(t, &peer, transport.output[:], &at, plain[:])
+	testing.expect_value(t, kind, TLS_Content_Type.Handshake)
+	answer := [?]u8{ u8(Handshake_Type.Key_Update), 0, 0, 1, 0 }
+	testing.expect(t, string(body) == string(answer[:]), "the answer asks for nothing back")
+
+	key_update_test_peer_rotate_receive(&peer)
+	kind, body = key_update_test_peer_open(t, &peer, transport.output[:], &at, plain[:])
+	testing.expect_value(t, kind, TLS_Content_Type.Application_Data)
+	testing.expect_value(t, string(body), "hi")
+	testing.expect_value(t, at, len(transport.output))
+
+	written, write_error = engine_write(conn, transmute([]u8)string("again"))
+	testing.expect_value(t, write_error, nil)
+	testing.expect_value(t, written, 5)
+	testing.expect_value(t, transport.writes, 3)
+	kind, body = key_update_test_peer_open(t, &peer, transport.output[:], &at, plain[:])
+	testing.expect_value(t, kind, TLS_Content_Type.Application_Data)
+	testing.expect_value(t, string(body), "again")
+	testing.expect_value(t, at, len(transport.output))
+}
+
+@(test)
+blocking_write_that_cannot_send_the_owed_key_update_fails_the_connection :: proc(t: ^testing.T) {
+	peer: Key_Update_Test_Peer
+	key_update_test_peer_init(&peer)
+	defer key_update_test_peer_destroy(&peer)
+	key_update_test_peer_request(&peer)
+	key_update_test_peer_data(&peer, "a")
+
+	transport := Key_Update_Test_Transport {
+		input       = peer.input[:],
+		write_error = net.TCP_Send_Error.Timeout,
+	}
+	defer delete(transport.output)
+	conn := new(Conn)
+	defer free(conn)
+	defer application_clear(&conn.application)
+	key_update_test_conn(conn, &transport)
+
+	key_update_test_read_expect(t, conn, "a")
+	testing.expect_value(t, transport.writes, 0)
+
+	written, write_error := engine_write(conn, transmute([]u8)string("hi"))
+	testing.expect_value(t, write_error, Error(net.Network_Error(net.TCP_Send_Error.Timeout)))
+	testing.expect_value(t, written, 0)
+	testing.expect_value(t, transport.writes, 1)
+	testing.expect_value(t, conn.phase, Conn_Phase.Failed)
+
+	_, read_error := engine_read(conn, transmute([]u8)string("x"))
+	testing.expect_value(t, read_error, Error(net.Network_Error(net.TCP_Send_Error.Timeout)))
+}

@@ -1047,6 +1047,14 @@ engine_write :: proc(conn: ^Conn, src: []u8) -> (written: int, error: Error) {
 
 	if conn.tls12.negotiated do return tls12_application_write(conn, src)
 
+	if conn.application.key_update_pending {
+		if err := application_send_key_update(conn); err != nil {
+			return 0, application_fail(conn, err)
+		}
+
+		conn.application.key_update_pending = false
+	}
+
 	written, error = application_write_records(conn, src)
 	if error != nil {
 		return written, application_fail(conn, error)
@@ -1280,14 +1288,7 @@ application_post_message :: proc(conn: ^Conn, message: []u8, record_ended: bool)
 		update_connection_secret(&state.secrets, false)
 		record_protection_init(&state.receive, &state.secrets.server_aead)
 		if message[4] == u8(Key_Update_Request.Update_Requested) {
-			if conn.defer_key_updates {
-				state.key_update_pending = true
-				return {}
-			}
-
-			if err := application_send_key_update(conn); err != nil {
-				return err
-			}
+			state.key_update_pending = true
 		}
 
 	} else if !application_ticket_valid(message[4:]) {
