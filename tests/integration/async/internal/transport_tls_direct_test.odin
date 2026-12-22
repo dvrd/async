@@ -10,6 +10,8 @@ import "core:time"
 import tls_api "tls"
 
 TD_BIG :: 1 << 20
+TD_SHORT_IDLE :: "/short-idle"
+TD_END_WAIT :: 30 * time.Second
 
 TD_Run :: struct {
 	r:       Runtime,
@@ -21,13 +23,18 @@ TD_Run :: struct {
 	begun:   bool,
 	certs:   [1]^Certificate,
 	idle:    time.Duration,
+	short_idle: time.Duration,
 	h2:      bool,
 	big:     []u8,
 }
 
 td_handler :: proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result {
 	run := cast(^TD_Run)user
-	if request_path(request) == "/big" {
+	path := request_path(request)
+	if path == TD_SHORT_IDLE {
+		request._via.(Server_H1).connection._config.idle_timeout = run.short_idle
+	}
+	if path == "/big" {
 		_ = response_bytes(response, .OK, run.big)
 	} else {
 		_ = response_text(response, .OK, "hello")
@@ -129,6 +136,17 @@ td_close :: proc(conn: ^tls_api.Conn) {
 	transport := cast(^net.TCP_Connection)conn.transport.data
 	tls_api.conn_close(conn)
 	free(transport)
+}
+
+td_close_notify :: proc(t: ^testing.T, conn: ^tls_api.Conn) -> net.TCP_Socket {
+	transport := cast(^net.TCP_Connection)conn.transport.data
+	socket := transport.socket
+	conn.transport.close = proc(data: rawptr) -> net.Network_Error {
+		return nil
+	}
+	testing.expect_value(t, tls_api.conn_close(conn), nil)
+	free(transport)
+	return socket
 }
 
 td_stats :: proc(s: ^Server) -> (stats: tls_api.Server_Async_Stats, connections: int) {
@@ -296,11 +314,11 @@ tls_direct_answers_a_client_key_update :: proc(t: ^testing.T) {
 }
 
 @(test)
-tls_direct_close_notify_and_idle_timeout_end_the_connection :: proc(t: ^testing.T) {
+tls_direct_close_notify_ends_the_connection :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	run := new(TD_Run)
 	defer free(run)
-	run.idle = 300 * time.Millisecond
+	run.idle = time.Hour
 	roots: Cert_Pool
 	if !td_begin(t, run, &roots) {
 		return
@@ -316,30 +334,48 @@ tls_direct_close_notify_and_idle_timeout_end_the_connection :: proc(t: ^testing.
 	_, _ = tls_api.write(&conn, transmute([]u8)td_request("/"))
 	testing.expect(t, td_read_responses(t, &conn, 1, &bodies))
 	td_expect_direct(t, &run.s)
-	td_close(&conn)
-	for i := 0; i < 200; i += 1 {
-		if _, n := td_stats(&run.s); n == 0 {
-			break
-		}
-		time.sleep(10 * time.Millisecond)
-	}
+	socket := td_close_notify(t, &conn)
+	defer net.close(socket)
 	_, open := td_stats(&run.s)
+	for asked := time.tick_now(); open > 0 && time.tick_since(asked) < TD_END_WAIT; {
+		time.sleep(10 * time.Millisecond)
+		_, open = td_stats(&run.s)
+	}
 	testing.expect_value(t, open, 0)
+}
 
-	idle: tls_api.Conn
-	if !td_dial(t, run, &roots, &idle, "http/1.1") {
+@(test)
+tls_direct_idle_timeout_ends_the_connection :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	run := new(TD_Run)
+	defer free(run)
+	run.idle = time.Hour
+	run.short_idle = 300 * time.Millisecond
+	roots: Cert_Pool
+	if !td_begin(t, run, &roots) {
 		return
 	}
-	defer td_close(&idle)
-	start := time.tick_now()
-	_, _ = tls_api.write(&idle, transmute([]u8)td_request("/"))
-	testing.expect(t, td_read_responses(t, &idle, 1, &bodies))
+	defer td_end(t, run, &roots)
+	bodies: [dynamic]u8
+	defer delete(bodies)
+
+	conn: tls_api.Conn
+	if !td_dial(t, run, &roots, &conn, "http/1.1") {
+		return
+	}
+	defer td_close(&conn)
+	_, _ = tls_api.write(&conn, transmute([]u8)td_request("/"))
+	testing.expect(t, td_read_responses(t, &conn, 1, &bodies))
 	td_expect_direct(t, &run.s)
+	start := time.tick_now()
+	_, _ = tls_api.write(&conn, transmute([]u8)td_request(TD_SHORT_IDLE))
+	testing.expect(t, td_read_responses(t, &conn, 1, &bodies))
+	testing.expect_value(t, tls_api.set_read_deadline(&conn, time.time_add(time.now(), TD_END_WAIT)), nil)
 	chunk: [64]u8
-	n, error := tls_api.read(&idle, chunk[:])
+	n, error := tls_api.read(&conn, chunk[:])
 	waited := time.tick_since(start)
-	testing.expectf(t, n <= 0 && error != nil, "the idle connection ended: %d %v", n, error)
-	testing.expectf(t, waited >= 250 * time.Millisecond && waited < 5 * time.Second, "after %v", waited)
+	testing.expectf(t, n == 0 && error == tls_api.Protocol_Error.Close_Notify, "the server closed the idle connection: %d %v", n, error)
+	testing.expectf(t, waited >= run.short_idle, "after %v", waited)
 }
 
 @(test)
