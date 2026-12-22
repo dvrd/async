@@ -1,5 +1,6 @@
 package quic
 
+import "base:runtime"
 import "core:crypto"
 import "core:crypto/aes"
 import "core:crypto/hmac"
@@ -502,6 +503,7 @@ retry_tokens_max_age :: proc(store: ^Retry_Tokens) -> i64 {
 
 RESET_CID_LEN :: 16
 RESET_LEASES :: 256
+RESET_RESERVE_MAX :: 1 << 26
 RESET_PEERS :: 32
 
 Reset_Error :: enum {
@@ -526,6 +528,7 @@ Reset_CID_Lease :: struct {
 	held:           bool,
 	token:          [16]u8,
 	owner:          rawptr,
+	slot:           int,
 }
 
 Reset_Key :: struct {
@@ -540,6 +543,7 @@ Reset_Key :: struct {
 Reset_Lease_Record :: struct {
 	used:           bool,
 	id, generation: u64,
+	next_free:      int,
 }
 
 Reset_Rate :: struct {
@@ -556,6 +560,8 @@ Reset_Secrets :: struct {
 	_current, _previous:           Reset_Key,
 	_next_generation, _next_lease: u64,
 	_leases:                       [RESET_LEASES]Reset_Lease_Record,
+	_reserved_leases:              []Reset_Lease_Record,
+	_reserved, _free:              int,
 	_peers:                        [RESET_PEERS]Reset_Rate,
 	_global:                       Reset_Rate,
 	_last_now:                     i64,
@@ -619,6 +625,8 @@ reset_secrets_init :: proc(
 	s._next_generation = 2
 	s._next_lease = 1
 	s._leases = {}
+	s._reserved_leases, s._reserved = nil, 0
+	reset_leases_chain(s, 0)
 	s._peers = {}
 	s._global = Reset_Rate {
 		used   = true,
@@ -707,7 +715,78 @@ reset_secrets_destroy :: proc(s: ^Reset_Secrets) -> Reset_Error {
 	crypto.zero_explicit(&s._current, size_of(s._current))
 	crypto.zero_explicit(&s._previous, size_of(s._previous))
 	crypto.zero_explicit(&s._leases, size_of(s._leases))
+	delete(s._reserved_leases, runtime.heap_allocator())
+	s._reserved_leases, s._reserved, s._free = nil, 0, 0
 	s._initialized = false
+	return .None
+}
+
+reset_leases :: proc(s: ^Reset_Secrets) -> []Reset_Lease_Record {
+	if s._reserved_leases != nil {
+		return s._reserved_leases
+	}
+
+	return s._leases[:]
+}
+
+reset_leases_chain :: proc(s: ^Reset_Secrets, from: int) {
+	records := reset_leases(s)
+
+	for &record, i in records[from:] {
+		record = { next_free = from + i + 2 }
+	}
+
+	records[len(records) - 1].next_free = s._free if from > 0 else 0
+	s._free = from + 1
+}
+
+reset_secrets_reserve :: proc(s: ^Reset_Secrets, leases: int) -> Reset_Error {
+	if s == nil || leases <= 0 || leases > RESET_RESERVE_MAX {
+		return .Invalid
+	}
+
+	sync.mutex_lock(&s._mutex)
+	defer sync.mutex_unlock(&s._mutex)
+	if !s._initialized {
+		return .Invalid
+	}
+
+	if s._reserved > RESET_RESERVE_MAX - leases {
+		return .Capacity
+	}
+
+	held := reset_leases(s)
+	need := RESET_LEASES + s._reserved + leases
+
+	if need > len(held) {
+		grown, failed := make([]Reset_Lease_Record, need, runtime.heap_allocator())
+
+		if failed != nil {
+			return .Capacity
+		}
+
+		before := copy(grown, held)
+		delete(s._reserved_leases, runtime.heap_allocator())
+		s._reserved_leases = grown
+		reset_leases_chain(s, before)
+	}
+
+	s._reserved += leases
+	return .None
+}
+
+reset_secrets_unreserve :: proc(s: ^Reset_Secrets, leases: int) -> Reset_Error {
+	if s == nil || leases <= 0 {
+		return .Invalid
+	}
+
+	sync.mutex_lock(&s._mutex)
+	defer sync.mutex_unlock(&s._mutex)
+	if !s._initialized || leases > s._reserved {
+		return .Invalid
+	}
+
+	s._reserved -= leases
 	return .None
 }
 
@@ -803,32 +882,31 @@ reset_cid_acquire :: proc(
 		return {}, .Unknown_Key
 	}
 
-	for &record in s._leases {
-		if !record.used {
-			if s._next_lease == 0 {
-				return {}, .Capacity
-			}
-
-			record = Reset_Lease_Record {
-				used       = true,
-				id         = s._next_lease,
-				generation = key.generation,
-			}
-
-			s._next_lease += 1
-			key.refs += 1
-			return Reset_CID_Lease {
-					owner = s,
-					id = record.id,
-					generation = record.generation,
-					held = true,
-					token = reset_token(key, cid),
-				},
-				.None
-		}
+	if s._free == 0 || s._next_lease == 0 {
+		return {}, .Capacity
 	}
 
-	return {}, .Capacity
+	slot := s._free - 1
+	record := &reset_leases(s)[slot]
+	assert(!record.used)
+	s._free = record.next_free
+	record^ = Reset_Lease_Record {
+		used       = true,
+		id         = s._next_lease,
+		generation = key.generation,
+	}
+
+	s._next_lease += 1
+	key.refs += 1
+	return Reset_CID_Lease {
+			owner = s,
+			id = record.id,
+			generation = record.generation,
+			held = true,
+			token = reset_token(key, cid),
+			slot = slot,
+		},
+		.None
 }
 
 reset_cid_issue :: proc(
@@ -863,28 +941,35 @@ reset_cid_release :: proc(
 
 	now := min(max(now_unix_ms, s._last_now), max(i64) - s._config.retention_ms)
 	s._last_now = now
-	for &record in s._leases {
-		if record.used && record.id == lease.id && record.generation == lease.generation {
-			key: ^Reset_Key
-			if record.generation == s._current.generation {
-				key = &s._current
-			} else if record.generation == s._previous.generation {
-				key = &s._previous
-			}
+	records := reset_leases(s)
 
-			if key == nil || key.refs <= 0 {
-				return .Invalid
-			}
-
-			key.refs -= 1
-			key.retain_until = max(key.retain_until, now + s._config.retention_ms)
-			record = {}
-			crypto.zero_explicit(lease, size_of(lease^))
-			return .None
-		}
+	if lease.slot < 0 || lease.slot >= len(records) {
+		return .Invalid
 	}
 
-	return .Invalid
+	record := &records[lease.slot]
+
+	if !record.used || record.id != lease.id || record.generation != lease.generation {
+		return .Invalid
+	}
+
+	key: ^Reset_Key
+	if record.generation == s._current.generation {
+		key = &s._current
+	} else if record.generation == s._previous.generation {
+		key = &s._previous
+	}
+
+	if key == nil || key.refs <= 0 {
+		return .Invalid
+	}
+
+	key.refs -= 1
+	key.retain_until = max(key.retain_until, now + s._config.retention_ms)
+	record^ = { next_free = s._free }
+	s._free = lease.slot + 1
+	crypto.zero_explicit(lease, size_of(lease^))
+	return .None
 }
 
 reset_rate_take :: proc(bucket: ^Reset_Rate, rate, burst: u32, now: i64) -> bool {

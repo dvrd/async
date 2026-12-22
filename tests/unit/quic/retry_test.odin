@@ -445,3 +445,58 @@ reset_cid_issue_marks_the_shard_and_keeps_its_token :: proc(t: ^testing.T) {
 	testing.expect_value(t, re, .None)
 	testing.expect(t, bytes.equal(out[n - 16:n], lease.token[:]))
 }
+
+@(test)
+reset_leases_follow_what_listeners_reserve :: proc(t: ^testing.T) {
+	s: Reset_Secrets
+	k := reset_test_key()
+	assert(reset_secrets_init(&s, k[:], 4, {}, 0) == .None)
+	testing.expect_value(t, reset_secrets_reserve(&s, 0), .Invalid)
+	testing.expect_value(t, reset_secrets_reserve(&s, RESET_RESERVE_MAX + 1), .Invalid)
+	testing.expect_value(t, reset_secrets_unreserve(&s, 1), .Invalid)
+	cid: [16]u8
+	first: [RESET_LEASES]Reset_CID_Lease
+
+	for &lease in first {
+		e: Reset_Error
+		lease, e = reset_cid_issue(&s, cid[:], 0)
+		assert(e == .None)
+	}
+
+	testing.expect_value(t, reset_secrets_reserve(&s, 1000), .None)
+	testing.expect_value(t, reset_secrets_reserve(&s, 500), .None)
+	more := make([]Reset_CID_Lease, 1500)
+	defer delete(more)
+
+	for &lease in more {
+		e: Reset_Error
+		lease, e = reset_cid_issue(&s, cid[:], 0)
+		testing.expect_value(t, e, .None)
+	}
+
+	_, full := reset_cid_issue(&s, cid[:], 0)
+	testing.expect_value(t, full, .Capacity)
+	copied := first[7]
+	testing.expect_value(t, reset_cid_release(&s, &first[7], 0), .None)
+	testing.expect_value(t, reset_cid_release(&s, &copied, 0), .Invalid)
+	again, reissued := reset_cid_issue(&s, cid[:], 0)
+	testing.expect_value(t, reissued, .None)
+	testing.expect_value(t, again.slot, copied.slot)
+	testing.expect_value(t, reset_cid_release(&s, &copied, 0), .Invalid)
+	testing.expect_value(t, reset_cid_release(&s, &again, 0), .None)
+	testing.expect_value(t, reset_secrets_unreserve(&s, 1500), .None)
+	testing.expect_value(t, reset_secrets_unreserve(&s, 1), .Invalid)
+	testing.expect_value(t, reset_secrets_destroy(&s), .Busy)
+
+	for &lease, i in first {
+		if i != 7 {
+			testing.expect_value(t, reset_cid_release(&s, &lease, 0), .None)
+		}
+	}
+
+	for &lease in more {
+		testing.expect_value(t, reset_cid_release(&s, &lease, 0), .None)
+	}
+
+	testing.expect_value(t, reset_secrets_destroy(&s), .None)
+}

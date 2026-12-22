@@ -460,3 +460,48 @@ h3_independent_curl_accepts_reset_transport_parameter_and_keyed_cid :: proc(t: ^
 	testing.expect_value(t, server.calls, 1)
 	testing.expect_value(t, server.releases, 1)
 }
+
+@(test)
+h3_listener_reserves_reset_leases_for_its_connections :: proc(t: ^testing.T) {
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	secrets: quic.Reset_Secrets
+	key: [32]u8
+
+	for &value, i in key {
+		value = u8(i + 1)
+	}
+
+	assert(quic.reset_secrets_init(&secrets, key[:], 57, {}, reset_wall_now()) == .None)
+	server := new(Reset_Server)
+	defer free(server)
+	server.listener.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = store,
+		reset                = &secrets,
+		max_connections      = 100,
+	}
+
+	_, ok := listener_listen(&server.listener)
+	assert(ok)
+	wanted := 100 * (quic.CID_SLOTS + 1)
+	testing.expect_value(t, secrets._reserved, wanted)
+	leases := make([]quic.Reset_CID_Lease, wanted)
+	defer delete(leases)
+	cid: [16]u8
+
+	for &lease in leases {
+		e: quic.Reset_Error
+		lease, e = quic.reset_cid_issue(&secrets, cid[:], reset_wall_now())
+		testing.expect_value(t, e, quic.Reset_Error.None)
+	}
+
+	for &lease in leases {
+		testing.expect_value(t, quic.reset_cid_release(&secrets, &lease, reset_wall_now()), quic.Reset_Error.None)
+	}
+
+	listener_close(&server.listener)
+	testing.expect_value(t, secrets._reserved, 0)
+	testing.expect_value(t, quic.reset_secrets_destroy(&secrets), quic.Reset_Error.None)
+}

@@ -3131,6 +3131,7 @@ Server :: struct {
 	by_serial:   map[u64]int,
 	passes:      u64,
 	visits:      u64,
+	reset_leases: int,
 }
 
 Server_Due :: struct {
@@ -3679,6 +3680,17 @@ listener_listen :: proc(s: ^Server) -> (int, bool) {
 		return port, false
 	}
 
+	if s.reset != nil {
+		leases := listener_reset_leases(s.config)
+
+		if quic.reset_secrets_reserve(s.reset, leases) != .None {
+			quic.listener_close(&s.ln)
+			return port, false
+		}
+
+		s.reset_leases = leases
+	}
+
 	s.ready = make([dynamic]i32, s.allocator)
 	s.serving = make([dynamic]i32, s.allocator)
 	s.due = make([dynamic]Server_Due, s.allocator)
@@ -3741,7 +3753,19 @@ listener_close :: proc(s: ^Server) {
 	delete(s.by_serial)
 	s.ready, s.serving, s.queued, s.due, s.by_serial = nil, nil, nil, nil, nil
 	s.scheduled = false
+
+	if s.reset_leases > 0 {
+		_ = quic.reset_secrets_unreserve(s.reset, s.reset_leases)
+		s.reset_leases = 0
+	}
+
 	quic.listener_close(&s.ln)
+}
+
+listener_reset_leases :: proc(config: Live_Config) -> int {
+	connections := config.max_connections if config.max_connections > 0 else LISTENER_CONNECTIONS
+
+	return connections * (quic.CID_SLOTS + 1)
 }
 
 PHASE_RECEIVE_BACKLOG :: 1024
