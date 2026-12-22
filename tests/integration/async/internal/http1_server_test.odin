@@ -40,6 +40,7 @@ Fixture :: struct {
 	deadline:    time.Duration,
 	deadline_error: Error,
 	slow_first:  time.Duration,
+	slow_until:  time.Tick,
 	queued:      string,
 	defer_it:    bool,
 	stream_total: int,
@@ -85,6 +86,7 @@ Fixture :: struct {
 	begin_error: Error,
 	failure:     http.Error,
 	ended:       Error,
+	ended_at:    time.Tick,
 	ended_budget: Budget_Scope_Error,
 	stats:       H1_Server_Stats,
 	upgraded:    bool,
@@ -178,6 +180,7 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 	if f.slow_first > 0 && f.requests == 1 {
 		time.sleep(f.slow_first)
 		f.slow_first = 0
+		f.slow_until = time.tick_now()
 	}
 	if f.duplex {
 		if !f.duplex_on {
@@ -360,6 +363,7 @@ fixture_resume :: proc(data: rawptr) -> Resume_Result {
 		if result != .Done {
 			return result
 		}
+		f.ended_at = time.tick_now()
 		f.failure, f.ended, f.ended_budget = f.conn._failure, f.conn._error, f.conn._budget_failure
 		f.stats = h1_server_stats(&f.conn)
 		if up, ok := h1_server_detach(&f.conn); ok {
@@ -574,32 +578,63 @@ h1_server_serves_a_later_minor_version_as_1_1 :: proc(t: ^testing.T) {
 @(test)
 h1_server_slow_handler_does_not_time_out_a_buffered_pipelined_request :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
-	for partial in ([]bool{false, true}) {
-		f := new(Fixture, runtime.heap_allocator())
-		defer free(f, runtime.heap_allocator())
-		f.status, f.length, f.body = 200, -2, "hello"
-		f.slow_first = 300 * time.Millisecond
-		f.config = {idle_timeout = 100 * time.Millisecond, head_timeout = 100 * time.Millisecond}
-		run := proc(t: ^testing.T, client: net.TCP_Socket) {
-			send_all(client, "GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\nHost: a\r\n\r\n")
-			response := "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello"
-			expect_bytes(t, client, response)
-			expect_bytes(t, client, response)
-		}
-		if partial {
-			run = proc(t: ^testing.T, client: net.TCP_Socket) {
-				send_all(client, "GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\n")
-				response := "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello"
-				expect_bytes(t, client, response)
-				send_all(client, "Host: a\r\n\r\n")
-				expect_bytes(t, client, response)
-			}
-		}
-		with_server(t, f, run)
-		testing.expectf(t, f.requests == 2, "partial %v: %d requests", partial, f.requests)
-		testing.expect_value(t, f.paths[1], "/two")
-		testing.expect_value(t, f.stats.requests, u64(2))
-	}
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "hello"
+	f.slow_first = 300 * time.Millisecond
+	f.config = {idle_timeout = 100 * time.Millisecond, head_timeout = 100 * time.Millisecond}
+	f.queued = "GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\nHost: a\r\n\r\n"
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		response := "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello"
+		expect_bytes(t, client, response)
+		expect_bytes(t, client, response)
+	})
+	testing.expect_value(t, f.requests, 2)
+	testing.expect_value(t, f.paths[1], "/two")
+	testing.expect_value(t, f.stats.requests, u64(2))
+}
+
+@(test)
+h1_server_head_timeout_of_a_partly_buffered_pipelined_request_starts_after_a_slow_handler :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	HEAD_TIMEOUT :: 100 * time.Millisecond
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "hello"
+	f.slow_first = 3 * HEAD_TIMEOUT
+	f.config = {idle_timeout = HEAD_TIMEOUT, head_timeout = HEAD_TIMEOUT}
+	f.queued = "GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\n"
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		h1_server_test_guard_reads(client)
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello")
+		buffer: [256]u8
+		got := read_to_end(client, buffer[:])
+		testing.expectf(t, strings.has_prefix(got, "HTTP/1.1 408"), "got %q", got)
+	})
+	waited := time.tick_diff(f.slow_until, f.ended_at)
+	testing.expectf(t, waited >= HEAD_TIMEOUT, "answered 408 %v after the slow handler ended", waited)
+	testing.expect_value(t, f.requests, 1)
+	testing.expect_value(t, f.ended, .Deadline_Exceeded)
+	testing.expect_value(t, f.failure, http.HTTP_Error.Deadline_Failed)
+}
+
+@(test)
+h1_server_serves_a_pipelined_request_whose_head_ends_after_the_first_response :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "hello"
+	f.config = h1_server_test_far_timeouts({})
+	f.queued = "GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\n"
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		response := "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello"
+		expect_bytes(t, client, response)
+		send_all(client, "Host: a\r\n\r\n")
+		expect_bytes(t, client, response)
+	})
+	testing.expect_value(t, f.requests, 2)
+	testing.expect_value(t, f.paths[1], "/two")
+	testing.expect_value(t, f.stats.requests, u64(2))
 }
 
 @(test)
