@@ -369,10 +369,10 @@ server_memory_plan_reserves_a_floor_per_h3_connection :: proc(t: ^testing.T) {
 }
 
 when ODIN_ARCH == .amd64 {
-	MEMORY_PIN_LIVE :: 49_848
+	MEMORY_PIN_LIVE :: 49_872
 	MEMORY_PIN_CONNECTION :: 33_344
 } else {
-	MEMORY_PIN_LIVE :: 50_360
+	MEMORY_PIN_LIVE :: 50_384
 	MEMORY_PIN_CONNECTION :: 33_856
 }
 
@@ -411,7 +411,7 @@ server_memory_pins_the_sizes_an_h3_connection_is_planned_from :: proc(t: ^testin
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_RING].count, rings + 1000)
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_FLIGHT].count, 63)
 	when ODIN_ARCH != .amd64 {
-		testing.expect_value(t, lendable, 78_449)
+		testing.expect_value(t, lendable, 78_444)
 		testing.expect_value(t, rings, 2_432)
 		testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_EXTENSION].count, 439)
 	}

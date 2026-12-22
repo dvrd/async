@@ -970,3 +970,53 @@ h3_probe_send_failures_tell_room_from_size :: proc(t: ^testing.T) {
 	testing.expect_value(t, transport.pmtu.high, len(datagram))
 	testing.expect_value(t, transport.pmtu.probe, 0)
 }
+
+@(test)
+early_profile_of_a_smaller_resident_part_refuses_a_ticket_that_remembers_more :: proc(
+	t: ^testing.T,
+) {
+	settings := Peer_Settings {
+		qpack_max_table       = 4096,
+		qpack_blocked_streams = 4,
+		max_field_section     = u64(8192),
+	}
+	profile :: proc(config: Live_Config, settings: Peer_Settings) -> [EARLY_PROFILE_SIZE]u8 {
+		credit := live_credit(config)
+		parameters: [256]u8
+		n := live_transport_parameters(
+			parameters[:],
+			nil,
+			nil,
+			30000,
+			credit.request_streams,
+			credit.window,
+			credit.uni_streams,
+		)
+		context_bytes: [EARLY_PROFILE_SIZE]u8
+		_, ok := early_profile_context(parameters[:n], settings, context_bytes[:])
+		assert(ok)
+		return context_bytes
+	}
+
+	today := profile({}, settings)
+	small := profile(
+		{resident_window_bytes = 4 * 1024, resident_request_streams = 1, resident_uni_streams = 4},
+		settings,
+	)
+	medium := profile(
+		{resident_window_bytes = 15 * 1024, resident_request_streams = 9, resident_uni_streams = 4},
+		settings,
+	)
+	testing.expect_value(t, early_get64(today[3 * 8:]), u64(RECEIVE_CONNECTION_WINDOW))
+	testing.expect_value(t, early_get64(small[3 * 8:]), u64(4 * 1024))
+	testing.expect_value(t, early_get64(small[7 * 8:]), u64(1))
+	testing.expect_value(t, early_get64(small[8 * 8:]), u64(4))
+	testing.expect(t, !early_profile_compatible(today[:], small[:]), "a ticket of today's limits")
+	testing.expect(t, !early_profile_transport_compatible(today[:], small[:]))
+	testing.expect(t, early_profile_settings_compatible(today[:], small[:]))
+	testing.expect(t, !early_profile_compatible(today[:], medium[:]))
+	testing.expect(t, !early_profile_compatible(medium[:], small[:]), "a ticket of a larger shape")
+	testing.expect(t, early_profile_compatible(small[:], medium[:]), "a ticket of a smaller shape")
+	testing.expect(t, early_profile_compatible(small[:], today[:]), "a ticket that remembers less")
+	testing.expect(t, early_profile_compatible(small[:], small[:]))
+}

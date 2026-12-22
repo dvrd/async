@@ -350,6 +350,8 @@ INTERNAL_ERROR :: 0x01
 live_adoption_refused :: proc(s: ^Live, failure: quic.Connection_Error, reason: string) {
 	assert(failure != .None)
 	assert(!s.adopted)
+	owned := live_credit(s.config).resident != {}
+	assert(failure != .Capacity || !owned, "a connection with a resident part found no blocks")
 	code: u8 = CONNECTION_REFUSED if failure == .Capacity else INTERNAL_ERROR
 	frames := [4]u8{ 0x1c, code, 0, 0 }
 	_ = live_send_close(s, frames[:])
@@ -380,8 +382,6 @@ live_adopt :: proc(s: ^Live) -> bool {
 		live_adoption_refused(s, adoption_error, "application adoption")
 		return false
 	}
-
-	live_stream_limits(s)
 
 	if s.send_n[2] > 0 {
 		ticket_error: quic.Connection_Error
@@ -2085,11 +2085,17 @@ live_cancel_request :: proc(s: ^Live, slot: ^In_Stream, reason: Release_Reason) 
 	return true
 }
 
-live_stream_limits :: proc(s: ^Live) {
-	s.transport.recv_streams = { u64(request_stream_limit(s.config)), PEER_UNI_STREAMS }
-}
-
 live_adopt_config :: proc(s: ^Live) -> quic.Adopt_Config {
+	credit := live_credit(s.config)
+	own: [^]u8
+	own_bytes := 0
+
+	if credit.resident != {} {
+		assert(s.home != nil)
+		own = ([^]u8)(s)[live_record_bytes():]
+		own_bytes = s.home.block_bytes - live_record_bytes()
+	}
+
 	return {
 		role = .Server,
 		local_cid = s.scid[:],
@@ -2098,10 +2104,11 @@ live_adopt_config :: proc(s: ^Live) -> quic.Adopt_Config {
 			max_data = s.peer_max_data,
 			max_stream_data = s.peer_bidi_local,
 			max_streams = 32,
-			recv_max_data = RECEIVE_CONNECTION_WINDOW,
+			recv_max_data = credit.window,
 			recv_max_stream_data = RECEIVE_STREAM_WINDOW,
-			recv_max_streams = u64(max(request_stream_limit(s.config), PEER_UNI_STREAMS)),
+			recv_max_streams = max(credit.request_streams, credit.uni_streams),
 		},
+		recv_streams = { credit.request_streams, credit.uni_streams },
 		windows = {
 			send = SEND_STREAM_WINDOW,
 			recv = RECEIVE_STREAM_WINDOW,
@@ -2109,6 +2116,9 @@ live_adopt_config :: proc(s: ^Live) -> quic.Adopt_Config {
 			recv_pool = 0,
 			allocator = live_allocator(s),
 			store = s.config.stream_store,
+			resident = credit.resident,
+			resident_memory = own,
+			resident_bytes = own_bytes,
 		},
 		max_datagram = 1200,
 		next_send_pn = s.next_pn[2],
@@ -3219,12 +3229,15 @@ live_early_configure :: proc(s: ^Live) -> ^tls.Server_Ticket_Config {
 
 	s.early_policy = s.config.tickets.early_data^
 	parameters: [256]u8
+	credit := live_credit(s.config)
 	n := live_transport_parameters(
 		parameters[:],
 		nil,
 		nil,
 		idle_config_ms(s.config.idle),
-		u64(request_stream_limit(s.config)),
+		credit.request_streams,
+		credit.window,
+		credit.uni_streams,
 	)
 	settings := Peer_Settings {
 		qpack_max_table         = u64(s.config.qpack.table_capacity),
@@ -3270,8 +3283,6 @@ live_early_start :: proc(s: ^Live, secret: []u8) -> bool {
 		live_adoption_refused(s, e, "early receive adoption")
 		return false
 	}
-
-	live_stream_limits(s)
 
 	s.early_started = true
 
@@ -3349,8 +3360,6 @@ live_early_confirm :: proc(s: ^Live) -> bool {
 		die(s, "early receive confirmation")
 		return false
 	}
-
-	live_stream_limits(s)
 
 	s.adopted = true
 

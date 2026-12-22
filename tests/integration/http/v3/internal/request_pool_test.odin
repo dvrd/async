@@ -11,6 +11,7 @@ import "core:time"
 import "shared:async/budget"
 import "shared:async/quic"
 import "shared:async/tls"
+import raw "../../../tests/support/quic_raw"
 
 Pool_Test_Blocks :: struct {
 	pool:    budget.Block_Pool,
@@ -35,7 +36,11 @@ POOL_TEST_EXTENSIONS :: 4
 POOL_TEST_CONNECTIONS :: 4
 POOL_TEST_FLIGHTS :: 4
 
-pool_test_blocks :: proc(count: int) -> ^Pool_Test_Blocks {
+pool_test_blocks :: proc(
+	count: int,
+	resident := quic.Stream_Resident{},
+	live_connections := POOL_TEST_CONNECTIONS,
+) -> ^Pool_Test_Blocks {
 	stride := request_block_bytes(listener_config_default())
 	blocks := new(Pool_Test_Blocks, runtime.heap_allocator())
 	region, failed := mem.alloc_bytes(count * stride, budget.BLOCK_ALIGNMENT, runtime.heap_allocator())
@@ -79,9 +84,9 @@ pool_test_blocks :: proc(count: int) -> ^Pool_Test_Blocks {
 		nil,
 	)
 	assert(extensions_made == .None)
-	connection_bytes := (size_of(Live) + budget.BLOCK_ALIGNMENT - 1) &~ (budget.BLOCK_ALIGNMENT - 1)
+	connection_bytes := live_slot_bytes(resident)
 	connections, connections_failed := mem.alloc_bytes(
-		POOL_TEST_CONNECTIONS * connection_bytes,
+		live_connections * connection_bytes,
 		budget.BLOCK_ALIGNMENT,
 		runtime.heap_allocator(),
 	)
@@ -91,7 +96,7 @@ pool_test_blocks :: proc(count: int) -> ^Pool_Test_Blocks {
 		&blocks.connections,
 		connections,
 		connection_bytes,
-		POOL_TEST_CONNECTIONS,
+		live_connections,
 		nil,
 	)
 	assert(connections_made == .None)
@@ -139,8 +144,31 @@ pool_test_blocks_free :: proc(blocks: ^Pool_Test_Blocks) {
 	free(blocks, runtime.heap_allocator())
 }
 
-pool_test_listen :: proc(t: ^testing.T, server: ^Abuse_Server, store: ^tls.Certificate, blocks: ^Pool_Test_Blocks) -> int {
+pool_test_handover :: proc(blocks: ^Pool_Test_Blocks) {
+	for pool in ([]^budget.Block_Pool {
+		&blocks.pool,
+		&blocks.pages,
+		&blocks.streams,
+		&blocks.rings,
+		&blocks.extensions,
+		&blocks.connections,
+		&blocks.flights,
+	}) {
+		sync.atomic_store(&pool.owner, 0)
+	}
+}
+
+pool_test_listen :: proc(
+	t: ^testing.T,
+	server: ^Abuse_Server,
+	store: ^tls.Certificate,
+	blocks: ^Pool_Test_Blocks,
+	shape := Credit_Test_Shape{},
+) -> int {
 	server.listener.config = listener_config_default()
+	server.listener.config.resident_window_bytes = shape.window
+	server.listener.config.resident_request_streams = shape.requests
+	server.listener.config.resident_uni_streams = shape.uni
 	server.listener.config.endpoint = {net.IP4_Loopback, 0}
 	server.listener.config.get_certificate = h3_test_get_certificate
 	server.listener.config.get_certificate_user = store
@@ -481,4 +509,207 @@ pool_test_until :: proc(c: ^Client, done: proc(s: ^Abuse_Server) -> bool, server
 		abuse_drive(c, false)
 		thread.yield()
 	}
+}
+
+Credit_Test_Shape :: struct {
+	window, requests, uni: int,
+}
+
+CREDIT_TEST_HOLDERS :: 4
+CREDIT_TEST_STEPS :: 256
+CREDIT_TEST_M :: Credit_Test_Shape{15 * 1024, 9, 4}
+
+Credit_Test_Result :: struct {
+	advertised:    u64,
+	streams:       u64,
+	idle, out:     int,
+	most:          int,
+	discarded:     u64,
+	answered:      bool,
+	handled:       bool,
+	alive:         int,
+}
+
+credit_test_resident :: proc(shape: Credit_Test_Shape) -> quic.Stream_Resident {
+	config := Live_Config {
+		resident_window_bytes    = shape.window,
+		resident_request_streams = shape.requests,
+		resident_uni_streams     = shape.uni,
+	}
+
+	return live_credit(config).resident
+}
+
+credit_test_step :: proc(server: ^Abuse_Server, clients: []^Client) {
+	for c in clients {
+		abuse_drive(c, false)
+	}
+
+	listener_step(&server.listener)
+}
+
+credit_test_send :: proc(c: ^Client, packet: []u8) {
+	to := application_destination(&c.transport, c.migration_ready, c.peer)
+	_, _ = net.send_udp(c.socket, packet, to)
+}
+
+credit_test_hold :: proc(server: ^Abuse_Server, clients: []^Client, c: ^Client, shape: Credit_Test_Shape) {
+	streams := 16
+	window := u64(RECEIVE_CONNECTION_WINDOW)
+
+	if shape.window != 0 {
+		streams = shape.requests
+		window = u64(shape.window)
+	}
+
+	hold := raw.hold_blocks(streams, RECEIVE_STREAM_WINDOW, window)
+	hold.each = min(hold.each, POOL_TEST_STREAM_BLOCKS / streams)
+	packet: [quic.K_MIN_INITIAL_DATAGRAM]u8
+
+	for !raw.hold_done(hold) {
+		n, _ := raw.hold_packet(&c.transport, &hold, packet[:], 1)
+		credit_test_send(c, packet[:n])
+
+		if hold.sent % 16 == 0 {
+			credit_test_step(server, clients)
+		}
+	}
+
+	sent := &c.transport.model.spaces[int(quic.Space.Application)]
+	last := sent.next_send - 1
+	assert(quic.queue_ping(&c.transport) == .None)
+
+	for _ in 0 ..< CREDIT_TEST_STEPS {
+		if sent.has_largest_acked && sent.largest_acked > last {
+			break
+		}
+
+		credit_test_step(server, clients)
+		thread.yield()
+	}
+}
+
+credit_test_run :: proc(t: ^testing.T, shape: Credit_Test_Shape) -> Credit_Test_Result {
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	blocks := pool_test_blocks(8, credit_test_resident(shape), CREDIT_TEST_HOLDERS + 1)
+	defer pool_test_blocks_free(blocks)
+	server := new(Abuse_Server)
+	defer free(server)
+	port := pool_test_listen(t, server, store, blocks, shape)
+	defer listener_close(&server.listener)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	pools: [CREDIT_TEST_HOLDERS + 1]^Pool
+	clients: [CREDIT_TEST_HOLDERS + 1]^Client
+	result: Credit_Test_Result
+
+	defer for pool in pools {
+		if pool != nil {
+			pool_close(pool)
+			free(pool)
+		}
+	}
+
+	worker := thread.create_and_start_with_poly_data(server, abuse_worker, context)
+
+	for &pool, index in pools {
+		pool = new(Pool)
+		r := abuse_request(pool, port, roots)
+		testing.expectf(t, r.error == .None && r.status == .OK, "setup %d: %v %d", index, r.error, r.status)
+		clients[index] = abuse_client(pool)
+		assert(clients[index] != nil)
+		assert(net.set_blocking(clients[index].socket, false) == nil)
+	}
+
+	sync.atomic_store(&server.stop, true)
+	thread.join(worker)
+	thread.destroy(worker)
+	pool_test_handover(blocks)
+
+	for _ in 0 ..< CREDIT_TEST_STEPS {
+		credit_test_step(server, clients[:])
+	}
+
+	victim := clients[0]
+	result.advertised = u64(victim.peer_data)
+	result.streams = u64(victim.peer_bidi_n)
+	result.idle = budget.block_pool_out(&blocks.streams)
+
+	for c in clients[1:] {
+		credit_test_hold(server, clients[:], c, shape)
+	}
+
+	for c in server.listener.peers {
+		p := live_of(c)
+
+		if p == nil || !p.adopted || p.dead {
+			continue
+		}
+
+		result.alive += 1
+		result.most = max(result.most, p.transport.streams.held[.Recv])
+	}
+
+	result.out = budget.block_pool_out(&blocks.streams)
+	calls := sync.atomic_load(&server.calls)
+	id := u64(4)
+	posted := abuse_post_head(victim, id)
+	body := [?]u8{0x00, 5, 'h', 'e', 'l', 'l', 'o'}
+	n, e := quic.write(&victim.transport, id, body[:], true)
+	testing.expect(t, posted && e == .None && n == len(body), "the victim could not queue its upload")
+	scratch: [512]u8
+	after := 0
+
+	for after < CREDIT_TEST_STEPS && !result.answered {
+		credit_test_step(server, clients[:])
+		result.handled = sync.atomic_load(&server.calls) > calls
+
+		if result.handled {
+			after += 1
+		}
+
+		for {
+			got, fin, read_error := quic.read(&victim.transport, id, scratch[:])
+			result.answered = result.answered || fin && read_error == .None
+
+			if read_error != .None || fin || got == 0 {
+				break
+			}
+		}
+
+		thread.yield()
+	}
+
+	return result
+}
+
+@(test)
+h3_resident_connections_keep_the_store_for_a_victim :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	resident := credit_test_resident(CREDIT_TEST_M)
+	backed := credit_test_run(t, CREDIT_TEST_M)
+	testing.expect_value(t, backed.advertised, u64(CREDIT_TEST_M.window))
+	testing.expect_value(t, backed.streams, u64(CREDIT_TEST_M.requests))
+	testing.expect_value(t, backed.alive, CREDIT_TEST_HOLDERS + 1)
+	testing.expect_value(t, backed.idle, 0)
+	testing.expect_value(t, backed.out, 0)
+	testing.expect_value(t, backed.most, CREDIT_TEST_M.requests - 1)
+	testing.expect(t, backed.most <= resident.blocks, "a holder held more than its resident part")
+	testing.expect(t, backed.handled, "the victim's request was not dispatched")
+	testing.expect(t, backed.answered, "the victim got no response")
+}
+
+@(test)
+h3_connections_without_a_resident_part_take_the_store_from_a_victim :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	today := credit_test_run(t, {})
+	testing.expect_value(t, today.advertised, u64(RECEIVE_CONNECTION_WINDOW))
+	testing.expect_value(t, today.streams, u64(REQUEST_STREAMS))
+	testing.expect_value(t, today.alive, CREDIT_TEST_HOLDERS + 1)
+	testing.expect_value(t, today.idle, (CREDIT_TEST_HOLDERS + 1) * quic.STREAM_FLOOR_BLOCKS)
+	testing.expect_value(t, today.out, POOL_TEST_STREAM_BLOCKS)
+	testing.expect_value(t, today.most, POOL_TEST_STREAM_BLOCKS / quic.STREAM_STORE_SHARE)
+	testing.expect(t, today.handled, "the victim's request was not dispatched")
+	testing.expect(t, !today.answered, "the victim was answered from an empty store")
 }

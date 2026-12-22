@@ -22,11 +22,14 @@ LIVE_SCID_LEN :: 16
 REQUEST_STREAMS :: 100
 MAX_REQUEST_STREAMS :: 128
 PEER_UNI_STREAMS :: 16
+MIN_PEER_UNI_STREAMS :: 3
+SERVER_UNI_STREAMS :: 3
 LIVE_STREAMS :: MAX_REQUEST_STREAMS + PEER_UNI_STREAMS
-#assert(LIVE_STREAMS + 3 <= quic.CONNECTION_STREAMS)
+#assert(LIVE_STREAMS + SERVER_UNI_STREAMS <= quic.CONNECTION_STREAMS)
 SERVER_REQUEST_STREAM_LIMIT :: u64(REQUEST_STREAMS)
 RECEIVE_STREAM_WINDOW :: 256 * 1024
 RECEIVE_CONNECTION_WINDOW :: 4 * 1024 * 1024
+MAX_RESIDENT_WINDOW :: 1 << 30
 SEND_STREAM_WINDOW :: 256 * 1024
 LIVE_STREAM_BUF :: 8192
 LIVE_SLOT_INDEX :: 2 * LIVE_STREAMS
@@ -136,6 +139,9 @@ Live_Config :: struct {
 	max_request_fields:      int,
 	max_request_field_bytes: int,
 	max_request_streams:     int,
+	resident_window_bytes:   int,
+	resident_request_streams: int,
+	resident_uni_streams:    int,
 	request_pool:            ^budget.Block_Pool,
 	page_pool:               ^budget.Block_Pool,
 	pending_pool:            ^budget.Block_Pool,
@@ -203,6 +209,7 @@ live_config_valid :: proc(config: Live_Config) -> bool {
 		request_field_limits_valid(config) &&
 		config.max_request_streams >= 0 &&
 		config.max_request_streams <= MAX_REQUEST_STREAMS &&
+		live_credit_valid(config) &&
 		request_pool_valid(config) &&
 		config.max_connections >= 0 &&
 		config.max_connections <= MAX_LISTENER_CONNECTIONS &&
@@ -230,7 +237,9 @@ request_pool_valid :: proc(config: Live_Config) -> bool {
 		return false
 	}
 
-	if config.connection_pool != nil && config.connection_pool.block_bytes < size_of(Live) {
+	slot := live_slot_bytes(live_credit(config).resident)
+
+	if config.connection_pool != nil && config.connection_pool.block_bytes < slot {
 		return false
 	}
 
@@ -252,6 +261,57 @@ request_field_limits_valid :: proc(config: Live_Config) -> bool {
 
 request_stream_limit :: proc(config: Live_Config) -> int {
 	return config.max_request_streams if config.max_request_streams > 0 else REQUEST_STREAMS
+}
+
+Live_Credit :: struct {
+	window:          u64,
+	request_streams: u64,
+	uni_streams:     u64,
+	resident:        quic.Stream_Resident,
+}
+
+live_credit :: proc(config: Live_Config) -> Live_Credit {
+	if config.resident_window_bytes == 0 {
+		return {
+			window          = RECEIVE_CONNECTION_WINDOW,
+			request_streams = u64(request_stream_limit(config)),
+			uni_streams     = PEER_UNI_STREAMS,
+		}
+	}
+
+	receivers := config.resident_request_streams + config.resident_uni_streams
+	records := receivers + SERVER_UNI_STREAMS
+
+	return {
+		window          = u64(config.resident_window_bytes),
+		request_streams = u64(config.resident_request_streams),
+		uni_streams     = u64(config.resident_uni_streams),
+		resident        = {
+			blocks      = quic.credit_need(u64(config.resident_window_bytes), receivers),
+			ring_groups = (records + quic.POOL_RING_RECORDS - 1) / quic.POOL_RING_RECORDS,
+		},
+	}
+}
+
+live_credit_valid :: proc(config: Live_Config) -> bool {
+	window := config.resident_window_bytes
+	requests := config.resident_request_streams
+	uni := config.resident_uni_streams
+
+	if window == 0 && requests == 0 && uni == 0 {
+		return true
+	}
+
+	if window < quic.POOL_BLOCK { return false }
+	if window > MAX_RESIDENT_WINDOW { return false }
+	if requests < 1 { return false }
+	if requests > request_stream_limit(config) { return false }
+	if uni < MIN_PEER_UNI_STREAMS { return false }
+	if uni > PEER_UNI_STREAMS { return false }
+	if config.stream_store.pool == nil { return false }
+	if config.stream_store.rings == nil { return false }
+
+	return config.connection_pool != nil
 }
 
 request_field_limit :: proc(config: Live_Config) -> int {
@@ -1859,12 +1919,15 @@ live_drain :: proc(state: ^Live) -> bool {
 			}
 
 			params: [256]u8
+			credit := live_credit(state.config)
 			n := live_transport_parameters(
 				params[:],
 				state.odcid[:state.odcid_len],
 				state.scid[:],
 				idle_config_ms(state.config.idle),
-				u64(request_stream_limit(state.config)),
+				credit.request_streams,
+				credit.window,
+				credit.uni_streams,
 			)
 			n = live_retry_parameters(state, params[:], n)
 			n = live_reset_parameters(state, params[:], n)
@@ -3047,10 +3110,14 @@ live_put_param_int :: proc(dst: []u8, at: ^int, id, value: u64) {
 	live_put_param(dst, at, id, tmp[:n])
 }
 
-live_put_limits :: proc(dst: []u8, at: ^int, local_idle_ms, bidi_streams, uni_streams: u64) {
+live_put_limits :: proc(
+	dst: []u8,
+	at: ^int,
+	local_idle_ms, window, bidi_streams, uni_streams: u64,
+) {
 	live_put_param_int(dst, at, 0x01, local_idle_ms)
 	live_put_param_int(dst, at, 0x03, RECEIVE_DATAGRAM_CAP)
-	live_put_param_int(dst, at, 0x04, RECEIVE_CONNECTION_WINDOW)
+	live_put_param_int(dst, at, 0x04, window)
 	live_put_param_int(dst, at, 0x05, RECEIVE_STREAM_WINDOW)
 	live_put_param_int(dst, at, 0x06, RECEIVE_STREAM_WINDOW)
 	live_put_param_int(dst, at, 0x07, RECEIVE_STREAM_WINDOW)
@@ -3063,10 +3130,12 @@ live_transport_parameters :: proc(
 	dst, odcid, scid: []u8,
 	local_idle_ms: u64 = 30000,
 	request_streams: u64 = SERVER_REQUEST_STREAM_LIMIT,
+	window: u64 = RECEIVE_CONNECTION_WINDOW,
+	uni_streams: u64 = PEER_UNI_STREAMS,
 ) -> int {
 	at := 0
 	live_put_param(dst, &at, 0x00, odcid)
-	live_put_limits(dst, &at, local_idle_ms, request_streams, PEER_UNI_STREAMS)
+	live_put_limits(dst, &at, local_idle_ms, window, request_streams, uni_streams)
 	live_put_param(dst, &at, 0x0f, scid)
 
 	return at
