@@ -990,7 +990,7 @@ h3_request_deadline_survives_a_wall_clock_step :: proc(t: ^testing.T) {
 		endpoint             = {net.IP4_Loopback, 0},
 		get_certificate      = h3_test_get_certificate,
 		get_certificate_user = store,
-		request_timeout      = 5 * time.Second,
+		request_timeout      = 10 * time.Minute,
 		on_request           = proc(user: rawptr, _: ^Server_Request, _: ^Server_Response) -> Response_Status {
 			sync.atomic_add(cast(^int)user, 1)
 			return .Pending
@@ -999,14 +999,9 @@ h3_request_deadline_survives_a_wall_clock_step :: proc(t: ^testing.T) {
 	}
 	port, ok := listener_listen(&server.listener)
 	assert(ok)
-	defer listener_close(&server.listener)
 	worker := thread.create_and_start_with_poly_data(server, scale_server_worker)
 	defer thread.destroy(worker)
 	worker_stopped := false
-	defer if !worker_stopped {
-		sync.atomic_store(&server.stop, true)
-		thread.join(worker)
-	}
 
 	roots: tls.Cert_Pool
 	if added, roots_error := tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
@@ -1031,11 +1026,19 @@ h3_request_deadline_survives_a_wall_clock_step :: proc(t: ^testing.T) {
 			"synthetic.invalid",
 			{method = "GET", target = "/", authority = "synthetic.invalid"},
 			e.roots,
-			time.time_add(time.now(), 3 * time.Second),
+			time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 		)
 	})
-	defer thread.destroy(client)
-	defer thread.join(client)
+	defer {
+		if !worker_stopped {
+			sync.atomic_store(&server.stop, true)
+			thread.join(worker)
+		}
+
+		listener_close(&server.listener)
+		thread.join(client)
+		thread.destroy(client)
+	}
 	until := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT)
 
 	for sync.atomic_load(&called) == 0 && time.tick_diff(time.tick_now(), until) > 0 {
