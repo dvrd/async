@@ -254,6 +254,10 @@ engine_server_async_server :: proc(
 		config.handshake.max_extensions = SERVER_CLIENT_HELLO_MAX_ENTRIES
 	}
 
+	if config.handshake.max_client_certificate_bytes == 0 {
+		config.handshake.max_client_certificate_bytes = MAX_CERTIFICATE_MESSAGE_SIZE
+	}
+
 	_, valid := alpn_protocols_size(config.parameters.next_protos)
 
 	for cert in config.certificates {

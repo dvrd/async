@@ -969,6 +969,7 @@ live_prepare :: proc(state: ^Live) -> bool {
 	handshake_config := tls.SERVER_HANDSHAKE_DEFAULT_CONFIG
 	handshake_config.client_auth = state.config.client_auth
 	handshake_config.tickets = live_early_configure(state)
+	handshake_config.max_client_certificate_bytes = LIVE_CAP
 
 	if tls.server_handshake_init(&state.owner, handshake_config, context.allocator) != nil {
 		die(state, "server handshake")
