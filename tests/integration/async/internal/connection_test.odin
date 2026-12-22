@@ -735,11 +735,11 @@ readable_probe_resume :: proc(p: rawptr) -> rt.Resume_Result {
 		if s.write {
 			assert(net.async_write(connection_stream(&s.backend), &s.write_op, s.output) == nil)
 		}
+		s.waited_at = time.tick_now()
 		deadline: time.Tick
 		if s.deadline > 0 {
-			deadline = time.tick_add(time.tick_now(), s.deadline)
+			deadline = time.tick_add(s.waited_at, s.deadline)
 		}
-		s.waited_at = time.tick_now()
 		assert(connection_wait_readable(&s.backend, deadline, readable_probe_done, s) == nil)
 	} else if s.take && !s.took {
 		s.took = true
