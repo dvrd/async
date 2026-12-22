@@ -303,6 +303,72 @@ new_token_from_a_client_fails_the_connection :: proc(t: ^testing.T) {
 }
 
 @(test)
+ack_deadline_follows_the_oldest_ack_eliciting_packet_held :: proc(t: ^testing.T) {
+	U :: MICROS
+	c := new(Connection)
+	defer free(c)
+	c.initialized = true
+	c.phase = .Established
+	c.role = .Server
+	c.model.handshake_confirmed = true
+	clock: Idle_State
+	assert(idle_configure(&clock, 1000, 0, 0))
+	c.idle = idle_rescaled(clock, U)
+	held: [3]Recovery_Packet
+	space := int(Space.Application)
+	c.model.packets[space] = held[:]
+
+	_, armed := ack_deadline(c)
+	testing.expect(t, !armed, "nothing held, no deadline")
+
+	held[0] = { active = true, number = 4, sent_at = 100 * U }
+	held[1] = { active = true, number = 5, sent_at = 200 * U, ack_eliciting = true }
+	held[2] = { active = true, number = 6, sent_at = 300 * U, ack_eliciting = true }
+	c.model.order_slot[space][0] = 0
+	c.model.order_n[space] = 1
+	_, armed = ack_deadline(c)
+	testing.expect(t, !armed, "a packet that asks for no acknowledgment sets no deadline")
+
+	c.model.order_slot[space][1] = 1
+	c.model.order_slot[space][2] = 2
+	c.model.order_n[space] = 3
+	at: i64
+	at, armed = ack_deadline(c)
+	testing.expect(t, armed)
+	period := idle_period(&c.idle, recovery_base_pto(&c.model))
+	testing.expect(t, period >= 1000 * U)
+	testing.expect_value(t, at, 200 * U + period)
+
+	c.idle_hold = true
+	_, armed = ack_deadline(c)
+	testing.expect(t, !armed, "a held idle timer holds the deadline too")
+	c.idle_hold = false
+
+	c.model.handshake_confirmed = false
+	_, armed = ack_deadline(c)
+	testing.expect(t, !armed, "no deadline before the handshake is confirmed")
+	c.model.handshake_confirmed = true
+
+	c.role = .Client
+	_, armed = ack_deadline(c)
+	testing.expect(t, !armed, "a client waits for HANDSHAKE_DONE")
+	c.seen_done = true
+	_, armed = ack_deadline(c)
+	testing.expect(t, armed)
+
+	c.idle = {}
+	_, armed = ack_deadline(c)
+	testing.expect(t, !armed, "no idle timeout, no deadline")
+
+	assert(idle_configure(&clock, 10, 0, 0))
+	c.idle = idle_rescaled(clock, U)
+	at, armed = ack_deadline(c)
+	testing.expect(t, armed)
+	testing.expect_value(t, at, 200 * U + 3 * recovery_base_pto(&c.model))
+	c.model.packets[space] = nil
+}
+
+@(test)
 stream_fits_recv_reports_bytes_past_the_granted_credit :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)

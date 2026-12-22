@@ -66,7 +66,8 @@ idle_server_run :: proc(s: ^Idle_Server) {
 		if s.keep_open {
 			for p in s.listener.peers {
 				if p != nil && p.adopted {
-					p.transport.idle.last_activity = transport_now_us()
+					p.transport.idle.local_ms = 0
+					p.transport.idle.peer_ms = 0
 				}
 			}
 		}

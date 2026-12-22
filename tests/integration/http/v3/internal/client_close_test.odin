@@ -633,7 +633,7 @@ h3_standalone_live_resends_its_close_until_drained :: proc(t: ^testing.T) {
 
 	_ = quic.queue_ping(&c.transport)
 	out: [1200]u8
-	if n, to, e := application_pump(&c.transport, c.migration_ready, c.peer, transport_now(), out[:]); e == .None && n > 0 {
+	if n, to, e := application_pump(&c.transport, c.migration_ready, c.peer, transport_now_us(), out[:]); e == .None && n > 0 {
 		_, _ = net.send_udp(c.socket, out[:n], to)
 	}
 	closed := false

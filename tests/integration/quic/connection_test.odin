@@ -1508,6 +1508,157 @@ conn_idle_output_preparation_is_not_successful_transmission :: proc(t: ^testing.
 	testing.expect(t, c.idle_expired && c.phase == .Closed && c.idle.last_activity == 1700 * U)
 }
 
+silent_ping :: proc(t: ^testing.T, p: ^Pair, now: i64) {
+	packet: [1200]u8
+	testing.expect_value(t, quic.queue_ping(p.client), quic.Connection_Error.None)
+	n, e := quic.pump(p.client, now, packet[:])
+	testing.expect(t, n > 0 && e == .None, "the client sent no PING")
+	testing.expect_value(t, quic.ingest(p.server, now, 1, packet[:n]), quic.Connection_Error.None)
+
+	for _ in 0 ..< 8 {
+		answer: [1200]u8
+		an, ae := quic.pump(p.server, now, answer[:])
+
+		if an == 0 || ae != .None {
+			break
+		}
+	}
+}
+
+@(test)
+conn_a_peer_that_sends_but_never_acknowledges_expires_like_a_silent_one :: proc(t: ^testing.T) {
+	U :: quic.MICROS
+	PERIOD :: 1000
+	PING_EVERY :: 300
+	store := test_stream_store(64)
+	defer test_stream_store_free(store)
+	p := open_pair(t, wide_limits(), false, test_store_windows(store))
+	settle(t, p)
+	s := p.server
+	start := i64(p.link.now) + 1
+	clock: quic.Idle_State
+	assert(quic.idle_configure(&clock, PERIOD, 0, start))
+	assert(quic.configure_timing(s, clock) == .None)
+	_, we := quic.write(s, 1, []u8{1, 2, 3}, true)
+	testing.expect_value(t, we, quic.Connection_Error.None)
+	packet: [1200]u8
+	n, pe := quic.pump(s, start * U, packet[:])
+	testing.expect(t, n > 0 && pe == .None)
+	testing.expect(t, s.flight != nil, "the unacknowledged packet holds a flight")
+	deadline := (start + PERIOD) * U
+	now := start * U
+	ping_at := now + PING_EVERY * U
+	probes := 0
+	last: quic.Connection_Error
+
+	for _ in 0 ..< 64 {
+		if s.phase != .Established {
+			break
+		}
+
+		timer := quic.connection_timer(s, now)
+		testing.expect(t, timer.armed && timer.at <= deadline, "no timer by the acknowledgment deadline")
+		testing.expect(t, timer.idle == (timer.at == deadline), "the deadline is an idle timer")
+
+		if timer.at > ping_at {
+			now = ping_at
+			ping_at += PING_EVERY * U
+			silent_ping(t, p, now)
+			continue
+		}
+
+		now = max(now, timer.at)
+		tn: int
+		tn, last = quic.connection_on_timeout(s, now, packet[:])
+		probes += 1 if tn > 0 else 0
+	}
+
+	testing.expect_value(t, last, quic.Connection_Error.Closed)
+	testing.expect_value(t, s.phase, quic.Connection_Phase.Closed)
+	testing.expect_value(t, s.reason, "no acknowledgment")
+	testing.expect_value(t, now, deadline)
+	testing.expect(t, s.idle_expired, "the connection ends as an idle one does")
+	testing.expect(t, s.idle.last_activity > start * U, "the PINGs had restarted the idle timer")
+	testing.expect(t, probes >= 2, "probes went out before the connection expired")
+	testing.expect(t, s.flight == nil, "the flight went back")
+	testing.expect(t, p.client.flight != nil, "the client's PINGs hold the only flight out")
+	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS - 1)
+	close_pair(p)
+	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
+}
+
+@(test)
+conn_an_idle_connection_with_nothing_outstanding_has_no_acknowledgment_deadline :: proc(t: ^testing.T) {
+	U :: quic.MICROS
+	PERIOD :: 1000
+	PING_EVERY :: 300
+	store := test_stream_store(64)
+	defer test_stream_store_free(store)
+	p := open_pair(t, wide_limits(), false, test_store_windows(store))
+	settle(t, p)
+	s := p.server
+	start := i64(p.link.now) + 1
+	clock: quic.Idle_State
+	assert(quic.idle_configure(&clock, PERIOD, 0, start))
+	assert(quic.configure_timing(s, clock) == .None)
+	testing.expect(t, s.flight == nil, "nothing is outstanding")
+	_, armed := quic.ack_deadline(s)
+	testing.expect(t, !armed)
+	now := start * U
+
+	for _ in 0 ..< 3 * PERIOD / PING_EVERY {
+		now += PING_EVERY * U
+		silent_ping(t, p, now)
+		timer := quic.connection_timer(s, now)
+		testing.expect(t, timer.armed && timer.idle, "only the idle timer is armed")
+		testing.expect_value(t, timer.at, now + PERIOD * U)
+		testing.expect_value(t, s.phase, quic.Connection_Phase.Established)
+	}
+
+	close_pair(p)
+}
+
+@(test)
+conn_an_acknowledged_packet_moves_the_acknowledgment_deadline :: proc(t: ^testing.T) {
+	U :: quic.MICROS
+	PERIOD :: 1000
+	store := test_stream_store(64)
+	defer test_stream_store_free(store)
+	p := open_pair(t, wide_limits(), false, test_store_windows(store))
+	settle(t, p)
+	s := p.server
+	start := i64(p.link.now) + 1
+	clock: quic.Idle_State
+	assert(quic.idle_configure(&clock, PERIOD, 0, start))
+	assert(quic.configure_timing(s, clock) == .None)
+	packet: [1200]u8
+	now := start * U
+
+	for round in 0 ..< 4 {
+		_, we := quic.write(s, 1, []u8{u8(round)}, false)
+		testing.expect_value(t, we, quic.Connection_Error.None)
+		n, pe := quic.pump(s, now, packet[:])
+		testing.expect(t, n > 0 && pe == .None)
+		at, armed := quic.ack_deadline(s)
+		testing.expect(t, armed, "a packet in flight has a deadline")
+		testing.expect_value(t, at, now + PERIOD * U)
+		now += 5 * U
+		testing.expect_value(t, quic.ingest(p.client, now, 2, packet[:n]), quic.Connection_Error.None)
+		an, ae := quic.pump(p.client, now + 30 * U, packet[:])
+		testing.expect(t, an > 0 && ae == .None, "the client acknowledges")
+		now += 35 * U
+		testing.expect_value(t, quic.ingest(s, now, 1, packet[:an]), quic.Connection_Error.None)
+		_, armed = quic.ack_deadline(s)
+		testing.expect(t, !armed, "an acknowledged packet leaves no deadline")
+		now += (PERIOD - 100) * U
+		testing.expect_value(t, quic.connection_timer(s, now).idle, true)
+		testing.expect_value(t, s.phase, quic.Connection_Phase.Established)
+	}
+
+	testing.expect(t, now > (start + 3 * PERIOD) * U)
+	close_pair(p)
+}
+
 Idle_UDP_Node :: struct {
 	connection: ^quic.Connection,
 	hold:       ^quic.Udp_Hold,

@@ -1011,12 +1011,47 @@ connection_timer :: proc(c: ^Connection, now: i64) -> Connection_Timer {
 		got = { armed = true, at = at, kind = .Pacing, space = .Application }
 	}
 
-	if at, armed := idle_deadline(&c.idle, recovery_base_pto(&c.model));
-	   armed && (!got.armed || at < got.at) {
+	if at, armed := liveness_deadline(c); armed && (!got.armed || at < got.at) {
 		return { armed = true, at = at, idle = true }
 	}
 
 	return { armed = got.armed, at = got.at, kind = got.kind, space = got.space }
+}
+
+liveness_deadline :: proc(c: ^Connection) -> (at: i64, armed: bool) {
+	at, armed = idle_deadline(&c.idle, recovery_base_pto(&c.model))
+
+	if unacknowledged, held := ack_deadline(c); held && (!armed || unacknowledged < at) {
+		return unacknowledged, true
+	}
+
+	return at, armed
+}
+
+ack_deadline :: proc(c: ^Connection) -> (at: i64, armed: bool) {
+	m := &c.model
+	space := int(Space.Application)
+
+	if m.order_n[space] == 0 { return 0, false }
+	if c.idle_hold { return 0, false }
+	if !m.handshake_confirmed { return 0, false }
+	if !connection_confirmed(c) { return 0, false }
+
+	period := idle_period(&c.idle, recovery_base_pto(m))
+
+	if period == 0 {
+		return 0, false
+	}
+
+	for k in 0 ..< m.order_n[space] {
+		p := &m.packets[space][m.order_slot[space][k]]
+
+		if p.ack_eliciting {
+			return idle_saturating_add(p.sent_at, period), true
+		}
+	}
+
+	return 0, false
 }
 
 connection_held_timer :: proc(c: ^Connection, now: i64) -> Connection_Timer {
@@ -1034,8 +1069,7 @@ connection_held_timer :: proc(c: ^Connection, now: i64) -> Connection_Timer {
 		space = got.space,
 	}
 
-	if at, armed := idle_deadline(&c.idle, recovery_base_pto(&c.model));
-	   armed && (!held.armed || at < held.at) {
+	if at, armed := liveness_deadline(c); armed && (!held.armed || at < held.at) {
 		return { armed = true, at = at, idle = true }
 	}
 
@@ -3837,9 +3871,16 @@ idle_tick :: proc(c: ^Connection, now: i64) -> bool {
 	}
 
 	pto := recovery_base_pto(&c.model)
+	reason := "idle timeout"
 
 	if !idle_expired(&c.idle, pto, now) {
-		return false
+		at, armed := ack_deadline(c)
+
+		if !armed || now < at {
+			return false
+		}
+
+		reason = "no acknowledgment"
 	}
 
 	clock := c.idle
@@ -3849,7 +3890,7 @@ idle_tick :: proc(c: ^Connection, now: i64) -> bool {
 	c.idle_expiry_pto = pto
 	c.initialized = true
 	c.phase = .Closed
-	c.reason = "idle timeout"
+	c.reason = reason
 	return true
 }
 

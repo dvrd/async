@@ -1136,7 +1136,7 @@ h3_foreign_token_under_pressure_gets_a_fresh_retry :: proc(t: ^testing.T) {
 abuse_flush :: proc(c: ^Client) {
 	out: [1500]u8
 	for _ in 0 ..< 8 {
-		n, to, e := application_pump(&c.transport, c.migration_ready, c.peer, transport_now(), out[:1200])
+		n, to, e := application_pump(&c.transport, c.migration_ready, c.peer, transport_now_us(), out[:1200])
 		if e != .None || n == 0 {
 			break
 		}
@@ -1326,7 +1326,7 @@ h3_unread_request_is_in_flight_and_eviction_sends_goaway :: proc(t: ^testing.T) 
 	testing.expect_value(t, listener_evict_candidate(&server.listener, true), 0)
 	testing.expect(t, abuse_get(c, 4, "/"))
 	out: [1500]u8
-	n, _, e := application_pump(&c.transport, c.migration_ready, c.peer, transport_now(), out[:1200])
+	n, _, e := application_pump(&c.transport, c.migration_ready, c.peer, transport_now_us(), out[:1200])
 	assert(e == .None && n > 0)
 	testing.expect_value(t, quic.ingest_from_ecn(&p.transport, transport_now_us(), p.peer, out[:n], .Not_ECT, false), quic.Connection_Error.None)
 	testing.expect(t, live_requests_in_flight(p), "unread request octets are in flight")
