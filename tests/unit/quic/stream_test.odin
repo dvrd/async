@@ -2244,6 +2244,72 @@ stream_pool_rings_come_from_the_store_and_go_back :: proc(t: ^testing.T) {
 }
 
 @(test)
+stream_ring_need_counts_each_group_without_a_ring_once :: proc(t: ^testing.T) {
+	BLOCKS :: 32
+	RINGS :: 3
+	windows := Stream_Windows {
+		send      = 4096,
+		recv      = 4096,
+		allocator = mem.panic_allocator(),
+	}
+	ring_bytes := stream_ring_bytes(windows.send, windows.recv)
+	region, failed := mem.alloc_bytes(BLOCKS * STREAM_STORE_STRIDE, budget.BLOCK_ALIGNMENT)
+	assert(failed == nil)
+	rings_region, rings_failed := mem.alloc_bytes(RINGS * ring_bytes, budget.BLOCK_ALIGNMENT)
+	assert(rings_failed == nil)
+	defer {
+		sanitizer.address_unpoison(region)
+		sanitizer.address_unpoison(rings_region)
+		_ = mem.free_bytes(region)
+		_ = mem.free_bytes(rings_region)
+	}
+	blocks, rings: budget.Block_Pool
+	assert(budget.block_pool_init_fixed(&blocks, region, STREAM_STORE_STRIDE, BLOCKS, nil) == .None)
+	assert(budget.block_pool_init_fixed(&rings, rings_region, ring_bytes, RINGS, nil) == .None)
+	defer budget.block_pool_destroy(&blocks)
+	defer budget.block_pool_destroy(&rings)
+	windows.store = { pool = &blocks, base = raw_data(region), blocks = BLOCKS, rings = &rings }
+
+	c := new(Connection)
+	defer free(c)
+	testing.expect_value(t, pool_setup(c, windows, 1 << 20), Connection_Error.None)
+	defer pool_release(c)
+	a := &c.bufs[0]
+	b := &c.bufs[1]
+	d := &c.bufs[POOL_RING_RECORDS]
+	a.used, b.used, d.used = true, true, true
+
+	need: Ring_Need
+	ring_need_note(c, a, &need)
+	ring_need_note(c, b, &need)
+	testing.expect_value(t, need.count, 1)
+	ring_need_note(c, d, &need)
+	testing.expect_value(t, need.count, 2)
+	ring_need_note(c, nil, &need)
+	ring_need_note(c, nil, &need)
+	testing.expect_value(t, need.count, 4)
+	testing.expect(t, pool_rings_has(c, 3), "the spare and the two rings of the store")
+	testing.expect(t, !pool_rings_has(c, 4))
+
+	testing.expect(t, win_reserve(c, a, .Recv, 0, 2000))
+	held: Ring_Need
+	ring_need_note(c, b, &held)
+	testing.expect_value(t, held.count, 0)
+	testing.expect(t, pool_rings_has(c, 2), "the spare is gone and the store has two")
+	testing.expect(t, !pool_rings_has(c, 3))
+	win_clear(c, a, .Recv)
+
+	plain := new(Connection)
+	defer free(plain)
+	pool_small(plain, context.allocator)
+	defer pool_release(plain)
+	unpooled: Ring_Need
+	ring_need_note(plain, nil, &unpooled)
+	testing.expect_value(t, unpooled.count, 0)
+	testing.expect(t, pool_rings_has(plain, 1), "rings outside a store are not counted")
+}
+
+@(test)
 stream_blocks_are_wiped_up_to_their_highest_write :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)

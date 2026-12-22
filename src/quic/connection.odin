@@ -739,8 +739,16 @@ write :: proc(c: ^Connection, id: u64, data: []u8, fin: bool) -> (int, Connectio
 	assert(send_frontier_open(c, buf))
 	end := buf.send_base + u64(buf.n)
 
+	missing := win_missing(c, buf, .Send, end, end + u64(len(data)))
+	rings: Ring_Need
+
+	if missing > 0 {
+		ring_need_note(c, buf, &rings)
+	}
+
 	if len(data) > c.streams.window[.Send] - buf.n ||
-	   !pool_has(c, .Send, win_missing(c, buf, .Send, end, end + u64(len(data)))) {
+	   !pool_has(c, .Send, missing) ||
+	   !pool_rings_has(c, rings.count) {
 		if fresh {
 			unopen(c, buf)
 		}
@@ -1448,11 +1456,12 @@ ingest_datagram :: proc(
 
 	recv_blocks := 0
 	frontier_blocks := 0
+	recv_rings: Ring_Need
 	streams_walk: Parsed_Walk = ---
 	walk_start(&streams_walk, &parsed)
 
 	for f in walk_streams(&streams_walk) {
-		fits, beyond_credit := stream_fits_recv(c, f, &recv_blocks, &frontier_blocks)
+		fits, beyond_credit := stream_fits_recv(c, f, &recv_blocks, &recv_rings, &frontier_blocks)
 
 		if beyond_credit {
 			fail(c, "stream flow control", 0x3)
@@ -2580,6 +2589,7 @@ stream_fits_recv :: proc(
 	c: ^Connection,
 	f: Stream_Frame,
 	need: ^int,
+	rings: ^Ring_Need,
 	frontier_need: ^int = nil,
 ) -> (fits: bool, beyond_credit: bool) {
 	if u64(len(f.data)) > max(u64) - f.offset {
@@ -2616,6 +2626,14 @@ stream_fits_recv :: proc(
 
 	missing := win_missing(c, buf, .Recv, max(f.offset, base), end)
 	need^ += missing
+	if missing > 0 {
+		ring_need_note(c, buf, rings)
+	}
+
+	if !pool_rings_has(c, rings.count) {
+		return false, false
+	}
+
 	frontier := base
 
 	if buf != nil {

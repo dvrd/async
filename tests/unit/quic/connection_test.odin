@@ -313,27 +313,28 @@ stream_fits_recv_reports_bytes_past_the_granted_credit :: proc(t: ^testing.T) {
 	c.model.max_stream_data_recv = 100
 	data: [CONNECTION_STREAM_BYTES + 1]u8
 	need := 0
-	fits, beyond := stream_fits_recv(c, {id = 1, data = data[:100]}, &need)
+	rings: Ring_Need
+	fits, beyond := stream_fits_recv(c, {id = 1, data = data[:100]}, &need, &rings)
 	testing.expect(t, fits && !beyond)
 	need = 0
-	fits, beyond = stream_fits_recv(c, {id = 1, data = data[:101]}, &need)
+	fits, beyond = stream_fits_recv(c, {id = 1, data = data[:101]}, &need, &rings)
 	testing.expect(t, !fits && beyond)
 	buf, _, _ := peer_record(c, 1)
 	buf.recv_base = 50
 	buf.recv_credit = 150
 	need = 0
-	fits, beyond = stream_fits_recv(c, {id = 1, offset = 50, data = data[:100]}, &need)
+	fits, beyond = stream_fits_recv(c, {id = 1, offset = 50, data = data[:100]}, &need, &rings)
 	testing.expect(t, fits && !beyond)
 	need = 0
-	fits, beyond = stream_fits_recv(c, {id = 1, offset = 50, data = data[:101]}, &need)
+	fits, beyond = stream_fits_recv(c, {id = 1, offset = 50, data = data[:101]}, &need, &rings)
 	testing.expect(t, !fits && beyond)
 	c.model.max_stream_data_recv = 1000
 	buf.recv_credit = 1000
 	need = 0
-	fits, beyond = stream_fits_recv(c, {id = 1, offset = 50, data = data[:]}, &need)
+	fits, beyond = stream_fits_recv(c, {id = 1, offset = 50, data = data[:]}, &need, &rings)
 	testing.expect(t, !fits && !beyond)
 	need = 0
-	fits, beyond = stream_fits_recv(c, {id = 1, data = data[:50]}, &need)
+	fits, beyond = stream_fits_recv(c, {id = 1, data = data[:50]}, &need, &rings)
 	testing.expect(t, fits && !beyond)
 }
 

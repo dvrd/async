@@ -525,11 +525,12 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 
 	duplicate := already_received(sp, full)
 	recv_blocks := 0
+	recv_rings: Ring_Need
 	streams_walk: Parsed_Walk = ---
 	walk_start(&streams_walk, &parsed)
 
 	for stream in walk_streams(&streams_walk) {
-		fits, beyond_credit := stream_fits_recv(c, stream, &recv_blocks)
+		fits, beyond_credit := stream_fits_recv(c, stream, &recv_blocks, &recv_rings)
 
 		if beyond_credit {
 			fail(c, "early stream flow control", 0x3)

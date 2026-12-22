@@ -1240,3 +1240,94 @@ conn_a_send_with_no_flight_to_be_had_waits_for_one :: proc(t: ^testing.T) {
 	testing.expect(t, p.client.flight == nil, "and the flight goes back")
 	close_pair(p)
 }
+
+test_rings_hold :: proc(t: ^testing.T, store: ^Test_Stream_Store) -> (held: [TEST_STREAM_RINGS][^]u8) {
+	for &block in held {
+		taken, failed := budget.block_take(&store.rings)
+
+		if failed != nil {
+			break
+		}
+
+		block = taken
+	}
+
+	testing.expect_value(t, store.rings.spares, 0)
+	return held
+}
+
+test_rings_give :: proc(store: ^Test_Stream_Store, held: [TEST_STREAM_RINGS][^]u8) {
+	for block in held {
+		if block != nil {
+			budget.block_give(&store.rings, block)
+		}
+	}
+}
+
+@(test)
+conn_a_write_with_no_ring_to_be_had_waits_for_one :: proc(t: ^testing.T) {
+	store := test_stream_store(64)
+	defer test_stream_store_free(store)
+	p := open_pair(t, wide_limits(), false, test_store_windows(store))
+	settle(t, p)
+	held := test_rings_hold(t, store)
+	data: [100]u8
+	for &v, i in data {v = u8(i * 3)}
+
+	for i in 0 ..< quic.POOL_RING_RECORDS {
+		n, e := quic.write(p.client, u64(i * 4), data[:], false)
+		testing.expect(t, n == len(data) && e == .None, "the spare ring holds the first group")
+	}
+
+	second := u64(quic.POOL_RING_RECORDS * 4)
+	n, e := quic.write(p.client, second, data[:], true)
+	testing.expect_value(t, n, 0)
+	testing.expect_value(t, e, quic.Connection_Error.Capacity)
+	testing.expect_value(t, p.client.phase, quic.Connection_Phase.Established)
+	test_rings_give(store, held)
+	n, e = quic.write(p.client, second, data[:], true)
+	testing.expect(t, n == len(data) && e == .None, "the write goes through once a ring is free")
+	settle(t, p)
+	got: [100]u8
+	r, fin, re := quic.read(p.server, second, got[:])
+	testing.expect(t, re == .None && fin && r == len(data))
+	testing.expect(t, string(got[:]) == string(data[:]))
+	close_pair(p)
+	testing.expect_value(t, budget.block_pool_out(&store.rings), 0)
+}
+
+@(test)
+conn_stream_data_with_no_ring_to_be_had_is_discarded_and_sent_again :: proc(t: ^testing.T) {
+	store := test_stream_store(64)
+	defer test_stream_store_free(store)
+	p := open_pair(t, wide_limits(), false, test_store_windows(store))
+	settle(t, p)
+	data: [100]u8
+	for &v, i in data {v = u8(i * 5)}
+	streams := quic.POOL_RING_RECORDS + 1
+
+	for i in 0 ..< streams {
+		n, e := quic.write(p.client, u64(i * 4), data[:], true)
+		testing.expect(t, n == len(data) && e == .None)
+	}
+
+	held := test_rings_hold(t, store)
+	sent, pe := post(p, p.client, {})
+	testing.expect(t, sent > 0 && pe == .None)
+	testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Established)
+	testing.expect_value(t, p.server.streams.held[.Recv], 0)
+	test_rings_give(store, held)
+	run_out(t, p)
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Established)
+
+	for i in 0 ..< streams {
+		got: [100]u8
+		r, fin, re := quic.read(p.server, u64(i * 4), got[:])
+		testing.expect(t, re == .None && fin && r == len(data), "the discarded data arrived again")
+		testing.expect(t, string(got[:]) == string(data[:]))
+	}
+
+	close_pair(p)
+	testing.expect_value(t, budget.block_pool_out(&store.rings), 0)
+}

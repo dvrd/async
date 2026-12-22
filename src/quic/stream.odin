@@ -2286,6 +2286,49 @@ win_ring_claim :: proc(c: ^Connection, b: ^Buf, d: Direction) -> []u32 {
 	return win_ring(c, b, d)
 }
 
+Ring_Need :: struct {
+	groups: bit_set[0 ..< POOL_RING_GROUPS],
+	count:  int,
+}
+
+ring_need_note :: proc(c: ^Connection, b: ^Buf, need: ^Ring_Need) {
+	p := &c.streams
+
+	if p.store.rings == nil {
+		return
+	}
+
+	if b == nil {
+		need.count += 1
+		return
+	}
+
+	group := buf_index(c, b) / POOL_RING_RECORDS
+
+	if p.rings[group] != nil || group in need.groups {
+		return
+	}
+
+	need.groups += { group }
+	need.count += 1
+}
+
+pool_rings_has :: proc(c: ^Connection, need: int) -> bool {
+	p := &c.streams
+
+	if p.store.rings == nil {
+		return true
+	}
+
+	shared := need
+
+	if p.ring_spare != nil {
+		shared -= 1
+	}
+
+	return shared <= 0 || budget.block_pool_ready(p.store.rings, shared)
+}
+
 win_ring_count :: proc(c: ^Connection, b: ^Buf, d: Direction, delta: int) -> (dropped: bool) {
 	p := &c.streams
 	b.held[d] += delta
