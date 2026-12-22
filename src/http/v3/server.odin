@@ -4125,11 +4125,19 @@ server_service_one :: proc(s: ^Server, i: int, now: i64, complete: bool) {
 	}
 }
 
-server_ready_check :: proc(s: ^Server, now: i64) {
+server_ready_check :: proc(s: ^Server, began: i64) {
+	now := transport_now_us()
+
 	for c, i in s.peers {
 		p := live_of(c)
 
 		if p == nil || server_ready_has(s, i) {
+			continue
+		}
+
+		assert(began < p.next_due_us, "a connection waits past its due time")
+
+		if p.next_due_us <= now {
 			continue
 		}
 

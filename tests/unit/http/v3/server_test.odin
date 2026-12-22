@@ -2144,6 +2144,38 @@ h3_connection_closed_outside_a_pass_is_filed_from_the_ready_set :: proc(t: ^test
 }
 
 @(test)
+h3_clock_read_again_during_a_pass_leaves_an_ended_drain_to_the_next_pass :: proc(t: ^testing.T) {
+	U :: quic.MICROS
+	IDLE :: 30_000
+	CLOSED :: 100 * U
+	BEGAN :: 300 * U
+	DRAINED :: 400 * U
+	READ_AGAIN :: 500 * U
+	tick, wall := quic.turn_begin()
+	defer quic.turn_end(tick, wall)
+	s := scheduled_server_open(1)
+	defer scheduled_server_close(s)
+	p := scheduled_live_open(s, IDLE)
+
+	turn_at(CLOSED)
+	p.dead = true
+	p.transport.phase = .Draining
+	p.transport.draining_until = DRAINED
+	server_service(&s.ln, true)
+	testing.expect(t, p.due_at != 0, "a closing connection waits for its drain")
+	testing.expect_value(t, p.next_due_us, DRAINED)
+
+	turn_at(BEGAN)
+	server_service(&s.ln, true)
+	turn_at(READ_AGAIN)
+	server_ready_check(s, BEGAN)
+	testing.expect(t, live_of(s.peers[0]) == p, "a pass that began before the drain ended keeps it")
+
+	server_service(&s.ln, true)
+	testing.expect(t, s.peers[0] == nil, "the next pass retires the drained connection")
+}
+
+@(test)
 h3_planned_listener_admits_connections_up_to_its_plan_without_allocating :: proc(t: ^testing.T) {
 	COUNT :: 600
 	tracker: mem.Tracking_Allocator
