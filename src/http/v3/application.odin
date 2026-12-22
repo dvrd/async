@@ -3976,6 +3976,10 @@ client_begin_shutdown :: proc(c: ^Client) {
 	}
 }
 
+client_drain_overdue :: proc(c: ^Client) -> bool {
+	return time.tick_diff(c.drain_started, quic.turn_clock_tick()) >= POOL_DRAIN_PATIENCE
+}
+
 client_retire_ready :: proc(c: ^Client) -> bool {
 	return(
 		c == nil ||
@@ -4095,16 +4099,15 @@ pool_maintain :: proc(pool: ^Pool, deadline: time.Time) -> Client_Error {
 		}
 
 		if c.shutdown.local_draining &&
-		   !c.shutdown.pending &&
 		   !client_has_tunnels(c) &&
 		   !c.shutdown.close_started {
-			if c.control.sent < c.control.n {
-				continue
-			}
-
-			retained := false
+			retained := c.shutdown.pending || c.control.sent < c.control.n
 
 			for record in 0 ..< quic.buf_slots(&c.transport) {
+				if retained {
+					break
+				}
+
 				b := quic.buf_at(&c.transport, record)
 
 				if b.used &&
@@ -4114,11 +4117,10 @@ pool_maintain :: proc(pool: ^Pool, deadline: time.Time) -> Client_Error {
 						   b.want_stop && !b.stop_acked ||
 						   b.id & 3 == 0 && (b.fin || b.reset) && !b.recv_fin && !b.recv_reset) {
 					retained = true
-					break
 				}
 			}
 
-			if !retained {
+			if !retained || client_drain_overdue(c) {
 				if quic.close_with_application_error(
 					&c.transport,
 					u64(Error_Code.H3_No_Error),

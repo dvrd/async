@@ -442,11 +442,11 @@ pool_pick :: proc(
 		}
 
 		if c.shutdown.local_draining {
-			waiting = true
-
-			if time.tick_diff(waiting_since, c.drain_started) > 0 {
+			if !waiting || time.tick_diff(c.drain_started, waiting_since) > 0 {
 				waiting_since = c.drain_started
 			}
+
+			waiting = true
 
 			continue
 		}

@@ -162,6 +162,42 @@ h3_pool_drains_one_lane_for_a_new_origin :: proc(t: ^testing.T) {
 }
 
 @(test)
+pool_drain_patience_counts_from_the_earliest_drain :: proc(t: ^testing.T) {
+	pool: Pool
+	origins := [?]string{"a.invalid", "b.invalid", "c.invalid", "d.invalid"}
+	clients: [4]^Client
+
+	for origin, i in origins {
+		index, _ := pool_pick(&pool, origin, 443)
+		slot := &pool.slots[index]
+		slot.used = true
+		slot.port = 443
+		slot.origin_len = copy(slot.origin[:], origin)
+		clients[i] = new(Client)
+		clients[i].authed = true
+		slot.client = clients[i]
+	}
+
+	client_begin_shutdown(clients[0])
+	client_begin_shutdown(clients[1])
+	clients[0].drain_started = time.tick_add(time.tick_now(), -2 * POOL_DRAIN_PATIENCE)
+	clients[1].drain_started = time.tick_now()
+
+	index, _ := pool_pick(&pool, "e.invalid", 443)
+	testing.expect_value(t, index, -1)
+	draining := 0
+
+	for c in clients {
+		if c.shutdown.local_draining {
+			draining += 1
+		}
+	}
+
+	testing.expect_value(t, draining, 3)
+	pool_close(&pool)
+}
+
+@(test)
 pool_drain_patience_is_monotonic :: proc(t: ^testing.T) {
 	pool: Pool
 	origins := [?]string{"a.invalid", "b.invalid", "c.invalid", "d.invalid"}
