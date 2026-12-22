@@ -1754,6 +1754,75 @@ conn_a_flight_holder_whose_peer_goes_silent_gives_the_flight_back_at_the_third_p
 }
 
 @(test)
+conn_control_frames_wait_for_the_floor_journal_and_go_out_when_it_has_room :: proc(t: ^testing.T) {
+	LATER :: 50
+	STREAMS :: quic.PACKET_STREAM_FRAMES
+	ENTRIES :: STREAMS
+	PACKETS :: quic.FLOOR_FRAMES / ENTRIES
+	STOP :: 0x10c
+	APP :: int(quic.Space.Application)
+	#assert(quic.FLOOR_FRAMES % ENTRIES == 0)
+	#assert(PACKETS < quic.FLOOR_PACKETS)
+	p := open_pair(t, wide_limits(), false, bulk_windows())
+	defer close_pair(p)
+	settle(t, p)
+	c, s := p.client, p.server
+	testing.expect(t, !quic.flight_earned(c), "the client may take a flight")
+
+	for round in 0 ..< PACKETS {
+		for k in 0 ..< STREAMS {
+			n, e := quic.write(c, u64(4 * k), []u8{u8(16 * round + k)}, false)
+			testing.expect(t, n == 1 && e == .None)
+		}
+
+		used := c.tx_used
+		n, e := post(p, c, {delay = LATER})
+		testing.expect(t, n > 0 && e == .None)
+		testing.expect_value(t, c.tx_used - used, ENTRIES)
+	}
+
+	testing.expect_value(t, c.tx_used, quic.FLOOR_FRAMES)
+	testing.expect_value(t, quic.journal_free(c), 0)
+	testing.expect_value(t, c.model.order_n[APP], PACKETS)
+	testing.expect(t, c.flight == nil)
+	testing.expect_value(t, quic.stop_sending_with_error(c, 0, STOP), quic.Connection_Error.None)
+	credited := quic.find_buf(c, 4)
+	credited.credit_dirty = true
+	wn, we := quic.write(c, 8, []u8{0xee}, false)
+	testing.expect(t, wn == 1 && we == .None)
+	next := c.model.spaces[APP].next_send
+
+	for round in 0 ..< 8 {
+		c.max_data_dirty = round >= 4
+		n, e := post(p, c, {})
+		testing.expectf(t, n == 0 && (e == .None || e == .Capacity), "sent %d, %v, %q", n, e, c.reason)
+		p.link.now += 1
+	}
+
+	testing.expect_value(t, c.phase, quic.Connection_Phase.Established)
+	testing.expect_value(t, c.model.spaces[APP].next_send, next)
+	testing.expect(t, c.stop_pending && credited.credit_dirty && c.max_data_dirty)
+	testing.expect_value(t, c.tx_used, quic.FLOOR_FRAMES)
+	testing.expect(t, c.flight == nil)
+	_, stopped := quic.receive_stop_error(s, 0)
+	testing.expect(t, !stopped)
+	p.link.now += LATER
+	testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+	settle(t, p)
+	testing.expect_value(t, c.phase, quic.Connection_Phase.Established)
+	testing.expect_value(t, s.phase, quic.Connection_Phase.Established)
+	testing.expect(t, !c.stop_pending && !credited.credit_dirty && !c.max_data_dirty)
+	testing.expect_value(t, c.tx_used, 0)
+	code, found := quic.receive_stop_error(s, 0)
+	testing.expect(t, found && code == STOP, "the STOP_SENDING never reached the peer")
+	got: [PACKETS + 2]u8
+	n, _, e := quic.read(s, 8, got[:])
+	testing.expect(t, e == .None && n == PACKETS + 1, "the stream data that waited did not arrive")
+	testing.expect_value(t, got[PACKETS], 0xee)
+	testing.expect(t, c.flight == nil)
+}
+
+@(test)
 conn_a_send_past_the_floor_with_no_flight_to_be_had_waits_for_one :: proc(t: ^testing.T) {
 	APP :: int(quic.Space.Application)
 	store := test_stream_store(64)

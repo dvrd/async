@@ -3150,10 +3150,8 @@ send_done :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error
 		return 0, err
 	}
 
-	if !record_tx(c, { pn = pn, done = true }) {
-		fail(c, "retention journal full", 0x1)
-		return 0, .Failed
-	}
+	recorded := record_tx(c, { pn = pn, done = true })
+	assert(recorded, "a packet was sealed with no journal entry reserved for it")
 
 	c.done_sent = true
 	c.force_probe = false
@@ -3846,10 +3844,8 @@ send_stop_progress :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connect
 		}
 
 		c.force_probe = false
-		if !record_tx(c, { pn = pn, id = b.id, stop = true }) {
-			fail(c, "stop retention", 0x1)
-			return 0, .Failed, true
-		}
+		recorded := record_tx(c, { pn = pn, id = b.id, stop = true })
+		assert(recorded, "a packet was sealed with no journal entry reserved for it")
 
 		b.stop_sent = true
 		b.stop_retry = false

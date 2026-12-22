@@ -1215,14 +1215,12 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 				return amount, e, true
 			}
 
-			if limits && !limits_sent(c, pn) {
-				return 0, .Failed, true
+			if limits {
+				limits_sent(c, pn)
 			}
 
-			if !record_tx(c, { pn = pn, id = b.id, stream_blocked = true }) {
-				fail(c, "retention journal full", 0x1)
-				return 0, .Failed, true
-			}
+			recorded := record_tx(c, { pn = pn, id = b.id, stream_blocked = true })
+			assert(recorded, "a packet was sealed with no journal entry reserved for it")
 
 			b.blocked_dirty = false
 			c.force_probe = false
@@ -1268,14 +1266,12 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 				return amount, e, true
 			}
 
-			if limits && !limits_sent(c, pn) {
-				return 0, .Failed, true
+			if limits {
+				limits_sent(c, pn)
 			}
 
-			if !record_tx(c, { pn = pn, id = b.id, credit = true }) {
-				fail(c, "retention journal full", 0x1)
-				return 0, .Failed, true
-			}
+			recorded := record_tx(c, { pn = pn, id = b.id, credit = true })
+			assert(recorded, "a packet was sealed with no journal entry reserved for it")
 
 			b.credit_dirty = false
 			c.force_probe = false
@@ -1407,15 +1403,15 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			return amount, e, true
 		}
 
-		if limits && !limits_sent(c, pn) {
-			return 0, .Failed, true
+		if limits {
+			limits_sent(c, pn)
 		}
 
 		for f in frames[:count] {
 			sent := buf_at(c, f.slot)
 			assert(f.n >= 0 && f.n <= int(max(u16)))
 
-			if !record_tx(
+			recorded := record_tx(
 				c,
 				{
 					pn = pn,
@@ -1425,10 +1421,8 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 					fin = f.fin,
 					reset = f.reset,
 				},
-			) {
-				fail(c, "retention journal full", 0x1)
-				return 0, .Failed, true
-			}
+			)
+			assert(recorded, "a packet was sealed with no journal entry reserved for it")
 
 			win_set(c, sent, .Send, .Retry, sent.send_base + u64(f.off), f.n, false)
 			sent.sent = max(sent.sent, f.off + f.n)
@@ -1686,9 +1680,7 @@ send_connection_limits :: proc(
 		return n, e, true
 	}
 
-	if !limits_sent(c, pn) {
-		return 0, .Failed, true
-	}
+	limits_sent(c, pn)
 
 	c.force_probe = false
 	return n, .None, true
@@ -1740,7 +1732,7 @@ encode_limits :: proc(c: ^Connection, dst: []u8, at: int) -> (int, bool) {
 	return at, ok
 }
 
-limits_sent :: proc(c: ^Connection, pn: u64) -> bool {
+limits_sent :: proc(c: ^Connection, pn: u64) {
 	sent := Tx_Packet {
 		pn              = pn,
 		max_data        = c.max_data_dirty,
@@ -1749,16 +1741,12 @@ limits_sent :: proc(c: ^Connection, pn: u64) -> bool {
 		streams_blocked = c.streams_blocked_dirty,
 	}
 
-	if !record_tx(c, sent) {
-		fail(c, "retention journal full", 0x1)
-		return false
-	}
-
+	recorded := record_tx(c, sent)
+	assert(recorded, "a packet was sealed with no journal entry reserved for it")
 	c.max_data_dirty = false
 	c.max_streams_dirty = {}
 	c.data_blocked_dirty = false
 	c.streams_blocked_dirty = {}
-	return true
 }
 
 streams_limit :: proc(c: ^Connection, kind: int) -> u64 {
