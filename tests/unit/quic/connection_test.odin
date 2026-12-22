@@ -435,7 +435,7 @@ post_handshake_bytes_of_a_lost_packet_are_sent_again :: proc(t: ^testing.T) {
 		defer flight_give(c)
 		defer post_handshake_clear(c)
 		c.initialized = true
-		c.model.packets[int(Space.Application)] = c.app_pkts[:]
+		c.model.packets[int(Space.Application)] = c.flight.app_pkts[:]
 		bytes := [?]u8{1, 2, 3, 4, 5, 6, 7, 8, 9}
 		testing.expect_value(t, queue_post_handshake(c, bytes[:]), .None)
 		c.post_handshake.send_off = 9
@@ -445,8 +445,8 @@ post_handshake_bytes_of_a_lost_packet_are_sent_again :: proc(t: ^testing.T) {
 			post_handshake_add(&c.post_handshake, {active = true, pn = pn, offset = 3 * u64(i), n = 3})
 		}
 
-		c.app_pkts[0] = {active = true, number = 7, stream_slot = -1}
-		c.app_pkts[1] = {active = true, number = 9, stream_slot = -1}
+		c.flight.app_pkts[0] = {active = true, number = 7, stream_slot = -1}
+		c.flight.app_pkts[1] = {active = true, number = 9, stream_slot = -1}
 		order_injected(&c.model, int(Space.Application))
 		if named {
 			post_handshake_lost(c, []u64{8})
@@ -1052,7 +1052,7 @@ ack_work_fixture :: proc(t: ^testing.T, c: ^Connection) {
 			[]u8{2},
 			c.discarded_spaces[0][:],
 			c.discarded_spaces[1][:],
-			c.app_pkts[:],
+			c.flight.app_pkts[:],
 			c.model_streams[:],
 			1200,
 		),
@@ -1281,7 +1281,7 @@ ack_drop_fixture :: proc(t: ^testing.T, c: ^Connection, pns: []u64, next: u64) {
 			[]u8{2},
 			c.discarded_spaces[0][:],
 			c.discarded_spaces[1][:],
-			c.app_pkts[:],
+			c.flight.app_pkts[:],
 			c.model_streams[:],
 			1200,
 		),
@@ -1879,7 +1879,7 @@ stream_extension_follows_the_recovery_records :: proc(t: ^testing.T) {
 		[]u8{2},
 		c.discarded_spaces[0][:],
 		c.discarded_spaces[1][:],
-		c.app_pkts[:],
+		c.flight.app_pkts[:],
 		c.model_streams[:],
 		1200,
 	)
@@ -1937,7 +1937,7 @@ stream_room_drops_a_packet_that_opens_streams_past_a_missing_extension :: proc(
 		[]u8{2},
 		c.discarded_spaces[0][:],
 		c.discarded_spaces[1][:],
-		c.app_pkts[:],
+		c.flight.app_pkts[:],
 		c.model_streams[:],
 		1200,
 	)

@@ -2116,7 +2116,7 @@ conn_handshake_ack_leaves_application_frames_unacknowledged :: proc(t: ^testing.
 	testing.expect(t, p.client.model.spaces[1].next_send > 0, "the client sent no Handshake packet")
 	testing.expect_value(t, p.client.model.spaces[2].next_send, 0)
 	testing.expect(t, quic.flight_take(p.client))
-	p.client.app_pkts[0] = {
+	p.client.flight.app_pkts[0] = {
 		active      = true,
 		number      = 0,
 		stream_slot = -1,
@@ -3985,13 +3985,13 @@ conn_full_journal_holds_stream_data_back :: proc(t: ^testing.T) {
 		}
 
 		for _ in 0 ..< 64 {
-			free := len(p.client.tx) - p.client.tx_used
+			free := quic.journal_free(p.client)
 			used := p.client.tx_used
 			sent, e := post(p, p.client, {drop = true})
 			testing.expect(t, e == .None || e == .Congestion)
 			recorded := p.client.tx_used - used
 			testing.expectf(t, recorded <= free, "%d entries recorded, %d free", recorded, free)
-			full = full || p.client.tx_used == len(p.client.tx)
+			full = full || quic.journal_free(p.client) == 0
 			capped = capped || recorded > 0 && recorded == free && free % 8 != 0
 
 			if sent == 0 {

@@ -927,6 +927,9 @@ flight_take :: proc(c: ^Connection) -> bool {
 	assert(c.model.packet_active[int(Space.Application)] == 0)
 	c.flight = flight
 	c.model.packets[int(Space.Application)] = flight.app_pkts[:]
+	c.tx = flight.tx[:]
+	c.tx_order_pn = flight.tx_order_pn[:]
+	c.tx_order_slot = flight.tx_order_slot[:]
 
 	return true
 }
@@ -947,6 +950,9 @@ flight_give :: proc(c: ^Connection) {
 	}
 
 	c.flight = nil
+	c.tx = nil
+	c.tx_order_pn = nil
+	c.tx_order_slot = nil
 	c.model.packets[int(Space.Application)] = c.idle_packets[:]
 	c.model.order_n[int(Space.Application)] = 0
 	c.tx_active = {}
@@ -979,9 +985,7 @@ flight_zero :: proc(flight: ^Connection_Flight) -> bool {
 }
 
 journal :: proc(c: ^Connection) -> []Tx_Packet {
-	if c.flight == nil {
-		return nil
-	}
+	assert(c.tx_end >= 0 && c.tx_end <= len(c.tx))
 
 	return c.tx[:c.tx_end]
 }
@@ -1011,9 +1015,7 @@ journal_trim :: proc(c: ^Connection) {
 }
 
 journal_clear :: proc(c: ^Connection) {
-	if c.flight != nil {
-		mem.zero_slice(c.tx[:])
-	}
+	mem.zero_slice(c.tx)
 
 	c.tx_active = {}
 	c.tx_end = 0

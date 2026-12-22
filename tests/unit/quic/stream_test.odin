@@ -1812,11 +1812,11 @@ journal_send_held :: proc(t: ^testing.T, c: ^Connection, slot: int, pn: u64) {
 		testing.expect(t, record_tx(c, {pn = pn, done = true}))
 	}
 
-	c.app_pkts[slot] = {active = true, number = pn, stream_slot = -1}
+	c.flight.app_pkts[slot] = {active = true, number = pn, stream_slot = -1}
 }
 
 journal_acknowledge_every_other :: proc(c: ^Connection) {
-	for &p, slot in c.app_pkts {
+	for &p, slot in c.flight.app_pkts {
 		if !p.active || slot % 2 == 0 {
 			continue
 		}
@@ -1843,7 +1843,7 @@ journal_order_full_fixture :: proc(t: ^testing.T, c: ^Connection) -> (next: u64)
 		journal_acknowledge_every_other(c)
 
 		for slot in 0 ..< CONNECTION_PACKETS {
-			if !c.app_pkts[slot].active {
+			if !c.flight.app_pkts[slot].active {
 				journal_send_held(t, c, slot, next)
 				next += 1
 			}
@@ -1866,7 +1866,7 @@ journal_retry_finds_lost_entries_with_the_order_full :: proc(t: ^testing.T) {
 	lost: [8]u64
 	n := 0
 
-	for &p in c.app_pkts {
+	for &p in c.flight.app_pkts {
 		if n == len(lost) {
 			break
 		}
@@ -1883,7 +1883,7 @@ journal_retry_finds_lost_entries_with_the_order_full :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.tx_order_n, TX_ORDER)
 	testing.expect(t, journal_order_valid(c))
 
-	for &p in c.app_pkts[CONNECTION_PACKETS - 8:] {
+	for &p in c.flight.app_pkts[CONNECTION_PACKETS - 8:] {
 		p = {}
 	}
 
@@ -1907,7 +1907,7 @@ journal_clear_after_a_rejected_0rtt_forgets_every_entry :: proc(t: ^testing.T) {
 	testing.expect(t, flight_take(c))
 	defer flight_give(c)
 	c.model.initialized = true
-	c.model.packets[int(Space.Application)] = c.app_pkts[:]
+	c.model.packets[int(Space.Application)] = c.flight.app_pkts[:]
 	next := journal_order_full_fixture(t, c)
 	order_injected(&c.model, int(Space.Application))
 	testing.expect_value(t, recovery_reject_early_packets(&c.model), Recovery_Error.None)
@@ -1915,7 +1915,7 @@ journal_clear_after_a_rejected_0rtt_forgets_every_entry :: proc(t: ^testing.T) {
 	testing.expect(t, c.tx_used == 0 && c.tx_end == 0 && len(journal(c)) == 0)
 	testing.expect(t, c.tx_order_lo == 0 && c.tx_order_n == 0)
 
-	for p in c.app_pkts {
+	for p in c.flight.app_pkts {
 		testing.expect(t, !p.active)
 	}
 
