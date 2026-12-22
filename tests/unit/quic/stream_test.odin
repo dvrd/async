@@ -1138,6 +1138,135 @@ parsed_walk_reads_past_a_full_list_in_place :: proc(t: ^testing.T) {
 	testing.expect_value(t, parsed.retire_ids[0], u64(0))
 }
 
+frame_walk_count :: proc(parsed: ^Parsed, list: Parsed_List) -> (seen: int) {
+	walk: Parsed_Walk = ---
+	walk_start(&walk, parsed)
+
+	switch list {
+	case .New_ID:
+		for _ in walk_new_ids(&walk) {
+			seen += 1
+		}
+	case .Retire_ID:
+		for _ in walk_retire_ids(&walk) {
+			seen += 1
+		}
+	case .Path:
+		for _ in walk_paths(&walk) {
+			seen += 1
+		}
+	case .Stream:
+		for _ in walk_streams(&walk) {
+			seen += 1
+		}
+	case .Credit:
+		for _ in walk_credits(&walk) {
+			seen += 1
+		}
+	case .Crypto:
+		for _ in walk_cryptos(&walk) {
+			seen += 1
+		}
+	case .Reset:
+		for _ in walk_resets(&walk) {
+			seen += 1
+		}
+	case .Stop:
+		for _ in walk_stops(&walk) {
+			seen += 1
+		}
+	case .Data_Blocked:
+		for _ in walk_data_blocked(&walk) {
+			seen += 1
+		}
+	}
+
+	return seen
+}
+
+Frame_Work_Shape :: struct {
+	name:  string,
+	frame: []u8,
+	lists: []Parsed_List,
+}
+
+@(test)
+frame_walk_work_per_octet_is_bounded :: proc(t: ^testing.T) {
+	shapes := [?]Frame_Work_Shape {
+		{"empty STREAM", {0x0a, 0x00, 0x00}, {.Stream}},
+		{"RETIRE_CONNECTION_ID", {0x19, 0x01}, {.Retire_ID}},
+		{"MAX_STREAM_DATA", {0x11, 0x00, 0x00}, {.Credit}},
+		{"STREAM_DATA_BLOCKED", {0x15, 0x00, 0x00}, {.Data_Blocked}},
+		{"STOP_SENDING", {0x05, 0x00, 0x00}, {.Stop}},
+		{"RESET_STREAM", {0x04, 0x00, 0x00, 0x00}, {.Reset}},
+		{"empty CRYPTO", {0x06, 0x00, 0x00}, {.Crypto}},
+		{"PATH_RESPONSE", {0x1b, 1, 2, 3, 4, 5, 6, 7, 8}, {.Path}},
+		{
+			"mixed",
+			{0x19, 0x01, 0x02, 0x05, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x01, 0x11, 0x00, 0x00},
+			{.Retire_ID, .Stream, .Credit},
+		},
+	}
+
+	payload: [CONNECTION_MAX_RECEIVE]u8
+
+	for shape in shapes {
+		frames := len(payload) / len(shape.frame)
+		octets := frames * len(shape.frame)
+
+		for i in 0 ..< frames {
+			copy(payload[i * len(shape.frame):], shape.frame)
+		}
+
+		frame_steps = 0
+		parsed, ok := parse_frames(payload[:octets])
+		testing.expectf(t, ok, "%s: parse", shape.name)
+		testing.expectf(t, frame_steps <= octets, "%s: parse %d steps", shape.name, frame_steps)
+
+		for list in shape.lists {
+			frame_steps = 0
+			seen := frame_walk_count(&parsed, list)
+			testing.expectf(t, seen == frames, "%s: %v walked %d of %d", shape.name, list, seen, frames)
+			testing.expectf(
+				t,
+				frame_steps <= octets,
+				"%s: %v walk of %d octets took %d steps",
+				shape.name,
+				list,
+				octets,
+				frame_steps,
+			)
+		}
+	}
+}
+
+@(test)
+parsed_walk_keeps_each_frame_once_across_chunks :: proc(t: ^testing.T) {
+	FRAMES :: 1000
+	payload: [4 * FRAMES]u8
+
+	for i in 0 ..< FRAMES {
+		payload[4 * i] = 0x11
+		payload[4 * i + 1] = u8(i % 64)
+		payload[4 * i + 2] = 0x40 | u8(i >> 8)
+		payload[4 * i + 3] = u8(i)
+	}
+
+	parsed, ok := parse_frames(payload[:])
+	testing.expect(t, ok)
+	walk: Parsed_Walk = ---
+	walk_start(&walk, &parsed)
+	seen := 0
+
+	for f in walk_credits(&walk) {
+		testing.expect_value(t, f.id, u64(seen % 64))
+		testing.expect_value(t, f.value, u64(seen))
+		seen += 1
+	}
+
+	testing.expect_value(t, seen, FRAMES)
+}
+
 @(test)
 encode_stream_header_leaves_room_for_the_data :: proc(t: ^testing.T) {
 	data := [?]u8{1, 2, 3, 4, 5}

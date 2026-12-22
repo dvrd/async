@@ -3333,13 +3333,23 @@ parse_frames :: proc(
 	parsed: Parsed,
 	ok: bool,
 ) {
-	parsed.payload = src
 	parsed.ack_held = held
 	parsed.ack_space = space
 	parsed.ack_refuse = refuse
+	if !parse_frames_into(&parsed, src) {
+		return { datagram = parsed.datagram }, false
+	}
+
+	return parsed, true
+}
+
+parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) = nil) -> bool {
+	parsed.payload = src
+	ok: bool
 	at := 0
 
 	for at < len(src) {
+		frame_step()
 		ok = true
 		start := at
 		kind := src[at]
@@ -3358,61 +3368,61 @@ parse_frames :: proc(
 			largest, delay, count, first: u64
 			largest, at, ok = take_varint(src, at)
 			if !ok {
-				return {}, false
+				return false
 			}
 
 			delay, at, ok = take_varint(src, at)
 			if !ok {
-				return {}, false
+				return false
 			}
 
 			count, at, ok = take_varint(src, at)
 			if !ok {
-				return {}, false
+				return false
 			}
 
 			first, at, ok = take_varint(src, at)
 			if !ok || first > largest {
-				return {}, false
+				return false
 			}
 
 			parsed.ack_below = -1
 
-			ack_range_add(&parsed, largest - first, largest)
+			ack_range_add(parsed, largest - first, largest)
 			low := largest - first
 
 			for _ in 0 ..< count {
 				gap, span: u64
 				gap, at, ok = take_varint(src, at)
 				if !ok || low < 2 || gap > low - 2 {
-					return {}, false
+					return false
 				}
 
 				hi := low - gap - 2
 				span, at, ok = take_varint(src, at)
 				if !ok || span > hi {
-					return {}, false
+					return false
 				}
 
 				low = hi - span
-				ack_range_add(&parsed, low, hi)
+				ack_range_add(parsed, low, hi)
 			}
 
 			counts: ECN_Counts
 			if kind == 0x03 {
 				counts.ect0, at, ok = take_varint(src, at)
 				if !ok {
-					return {}, false
+					return false
 				}
 
 				counts.ect1, at, ok = take_varint(src, at)
 				if !ok {
-					return {}, false
+					return false
 				}
 
 				counts.ce, at, ok = take_varint(src, at)
 				if !ok {
-					return {}, false
+					return false
 				}
 			}
 
@@ -3440,17 +3450,17 @@ parse_frames :: proc(
 			id, app, final: u64
 			id, at, ok = take_varint(src, at)
 			if !ok {
-				return {}, false
+				return false
 			}
 
 			app, at, ok = take_varint(src, at)
 			if !ok {
-				return {}, false
+				return false
 			}
 
 			final, at, ok = take_varint(src, at)
 			if !ok {
-				return {}, false
+				return false
 			}
 
 			if parsed.reset_n < len(parsed.resets) {
@@ -3471,12 +3481,12 @@ parse_frames :: proc(
 			id, app: u64
 			id, at, ok = take_varint(src, at)
 			if !ok {
-				return {}, false
+				return false
 			}
 
 			app, at, ok = take_varint(src, at)
 			if !ok {
-				return {}, false
+				return false
 			}
 
 			if parsed.stop_n < len(parsed.stops) {
@@ -3496,12 +3506,12 @@ parse_frames :: proc(
 			off, n: u64
 			off, at, ok = take_varint(src, at)
 			if !ok {
-				return {}, false
+				return false
 			}
 
 			n, at, ok = take_varint(src, at)
 			if !ok || n > u64(len(src) - at) {
-				return {}, false
+				return false
 			}
 
 			data := src[at:at + int(n)]
@@ -3528,13 +3538,13 @@ parse_frames :: proc(
 			id, off, n: u64
 			id, at, ok = take_varint(src, at)
 			if !ok {
-				return {}, false
+				return false
 			}
 
 			if has_off {
 				off, at, ok = take_varint(src, at)
 				if !ok {
-					return {}, false
+					return false
 				}
 			}
 
@@ -3542,7 +3552,7 @@ parse_frames :: proc(
 			if has_len {
 				n, at, ok = take_varint(src, at)
 				if !ok || n > u64(len(src) - at) {
-					return {}, false
+					return false
 				}
 
 				data = src[at:at + int(n)]
@@ -3572,7 +3582,7 @@ parse_frames :: proc(
 			value: u64
 			value, at, ok = take_varint(src, at)
 			if !ok {
-				return {}, false
+				return false
 			}
 
 			parsed.max_data_v = max(parsed.max_data_v, value)
@@ -3583,7 +3593,7 @@ parse_frames :: proc(
 			n: u64
 			n, at, ok = take_varint(src, at)
 			if !ok || n == 0 || n > u64(len(src) - at) {
-				return {}, false
+				return false
 			}
 
 			at += int(n)
@@ -3593,7 +3603,7 @@ parse_frames :: proc(
 			value: u64
 			value, at, ok = take_varint(src, at)
 			if !ok || kind != 0x14 && value > u64(1) << 60 {
-				return {}, false
+				return false
 			}
 
 			if kind == 0x14 {
@@ -3608,12 +3618,12 @@ parse_frames :: proc(
 			id: u64
 			id, at, ok = take_varint(src, at)
 			if !ok {
-				return {}, false
+				return false
 			}
 
 			_, at, ok = take_varint(src, at)
 			if !ok {
-				return {}, false
+				return false
 			}
 
 			if parsed.data_blocked_n < len(parsed.data_blocked) {
@@ -3629,18 +3639,18 @@ parse_frames :: proc(
 			seq, prior: u64
 			seq, at, ok = take_varint(src, at)
 			if !ok {
-				return {}, false
+				return false
 			}
 
 			prior, at, ok = take_varint(src, at)
 			if !ok || prior > seq || at >= len(src) {
-				return {}, false
+				return false
 			}
 
 			n := int(src[at])
 			at += 1
 			if n == 0 || n > 20 || n + 16 > len(src) - at {
-				return {}, false
+				return false
 			}
 
 			if parsed.new_id_n < len(parsed.new_ids) {
@@ -3661,7 +3671,7 @@ parse_frames :: proc(
 			seq: u64
 			seq, at, ok = take_varint(src, at)
 			if !ok {
-				return {}, false
+				return false
 			}
 
 			if parsed.retire_id_n < len(parsed.retire_ids) {
@@ -3675,7 +3685,7 @@ parse_frames :: proc(
 		case 0x1a, 0x1b:
 			at += 1
 			if len(src) - at < 8 {
-				return {}, false
+				return false
 			}
 
 			f := Path_Frame {
@@ -3702,12 +3712,12 @@ parse_frames :: proc(
 			id, value: u64
 			id, at, ok = take_varint(src, at)
 			if !ok {
-				return {}, false
+				return false
 			}
 
 			value, at, ok = take_varint(src, at)
 			if !ok {
-				return {}, false
+				return false
 			}
 
 			if parsed.credit_n < len(parsed.credits) {
@@ -3725,7 +3735,7 @@ parse_frames :: proc(
 			value: u64
 			value, at, ok = take_varint(src, at)
 			if !ok || value > u64(1) << 60 {
-				return {}, false
+				return false
 			}
 
 			if kind == 0x12 {
@@ -3740,7 +3750,7 @@ parse_frames :: proc(
 			code: u64
 			code, at, ok = take_varint(src, at)
 			if !ok {
-				return {}, false
+				return false
 			}
 
 			parsed.close = true
@@ -3749,14 +3759,14 @@ parse_frames :: proc(
 			if kind == 0x1c {
 				_, at, ok = take_varint(src, at)
 				if !ok {
-					return {}, false
+					return false
 				}
 			}
 
 			n: u64
 			n, at, ok = take_varint(src, at)
 			if !ok || n > u64(len(src) - at) {
-				return {}, false
+				return false
 			}
 
 			at += int(n)
@@ -3764,17 +3774,33 @@ parse_frames :: proc(
 			parsed.handshake_done = true
 			at += 1
 		case 0x30, 0x31:
-			return { datagram = true }, false
+			parsed.datagram = true
+			return false
 		case:
-			return {}, false
+			return false
 		}
 
 		if !ok {
-			return {}, false
+			return false
+		}
+
+		if list, stopping := stop.?; stopping && parsed.rest[list] != 0 {
+			return true
 		}
 	}
 
-	return parsed, true
+	return true
+}
+
+when ODIN_TEST {
+	@(thread_local)
+	frame_steps: int
+}
+
+frame_step :: #force_inline proc() {
+	when ODIN_TEST {
+		frame_steps += 1
+	}
 }
 
 Parsed_Walk :: struct {
@@ -3795,16 +3821,30 @@ walk_next :: proc(walk: ^Parsed_Walk, list: Parsed_List) -> bool {
 		return false
 	}
 
-	next, ok := parse_frames(walk.chunk.payload[at:])
+	tail := walk.chunk.payload[at:]
+	spare := &walk.spare
 
-	if !ok {
-		return false
+	if walk.chunk != spare {
+		spare^ = {}
 	}
 
-	walk.spare = next
-	walk.chunk = &walk.spare
+	parsed_lists_clear(spare)
+	walk.chunk = spare
 	walk.i = 0
-	return true
+	return parse_frames_into(spare, tail, list)
+}
+
+parsed_lists_clear :: proc(parsed: ^Parsed) {
+	parsed.rest = {}
+	parsed.new_id_n = 0
+	parsed.retire_id_n = 0
+	parsed.path_n = 0
+	parsed.stream_n = 0
+	parsed.credit_n = 0
+	parsed.crypto_n = 0
+	parsed.reset_n = 0
+	parsed.stop_n = 0
+	parsed.data_blocked_n = 0
 }
 
 walk_new_ids :: proc(walk: ^Parsed_Walk) -> (CID_Frame, bool) {
