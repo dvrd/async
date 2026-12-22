@@ -4712,6 +4712,7 @@ internal	server_h3_listeners	proc	proc(settings: Server_Config, workers: int) ->
 internal	server_h3_pending_bytes	proc	proc() -> int
 internal	server_h3_pendings	proc	proc(needs: Server_Memory_Shape) -> int
 internal	server_h3_side_counts	proc	proc(needs: Server_Memory_Shape) -> (flights, post_handshakes, early_controls: int)
+internal	server_h3_slot_bytes	proc	proc(needs: Server_Memory_Shape) -> int
 internal	server_h3_stats	proc	proc(s: ^Server) -> H3_Server_Stats
 internal	server_h3_table_bytes	proc	proc(needs: Server_Memory_Shape) -> i64
 internal	server_handler_run	proc	proc(s: ^Server, rec: ^Server_Request) -> Resume_Result

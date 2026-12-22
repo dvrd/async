@@ -1145,6 +1145,16 @@ conn_stream_store_exhaustion_holds_data_back :: proc(t: ^testing.T) {
 	testing.expect_value(t, budget.block_pool_out(&store.rings), 0)
 }
 
+test_resident_memory :: proc(windows: ^quic.Stream_Windows) -> []u8 {
+	bytes := quic.stream_resident_bytes(windows.resident, windows.send, windows.recv)
+	memory, failed := mem.alloc_bytes(bytes, budget.BLOCK_ALIGNMENT)
+	assert(failed == nil)
+	windows.resident_memory = raw_data(memory)
+	windows.resident_bytes = len(memory)
+
+	return memory
+}
+
 @(test)
 conn_resident_blocks_stay_with_their_connection_while_it_lives :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1157,42 +1167,60 @@ conn_resident_blocks_stay_with_their_connection_while_it_lives :: proc(t: ^testi
 	limits.recv_max_stream_data = BULK_WINDOW
 	windows := test_store_windows(store)
 	windows.resident = RESIDENT
-	p := open_pair(t, limits, false, windows)
-	settle(t, p)
-	testing.expect_value(t, budget.block_pool_out(&store.pool), 2 * RESIDENT.blocks)
-	testing.expect_value(t, budget.block_pool_out(&store.rings), 2 * RESIDENT.ring_groups)
-	bulk_transfer(t, p)
-	testing.expect(t, store.pool.peak > 2 * RESIDENT.blocks, "the transfer took nothing past the resident parts")
-	testing.expect_value(t, budget.block_pool_out(&store.pool), 2 * RESIDENT.blocks)
-	testing.expect_value(t, budget.block_pool_out(&store.rings), 2 * RESIDENT.ring_groups)
-	for c in ([2]^quic.Connection{p.client, p.server}) {
-		testing.expect_value(t, c.streams.reserve_n, RESIDENT.blocks)
-		testing.expect_value(t, c.streams.ring_spare_n, RESIDENT.ring_groups)
+	sides := [3]quic.Stream_Windows{windows, windows, windows}
+	memories: [3][]u8
+
+	for &side, index in sides {
+		memories[index] = test_resident_memory(&side)
 	}
 
-	candidate := new(quic.Connection)
-	defer free(candidate)
-	wanting := windows
-	wanting.resident.blocks = STORE - 2 * RESIDENT.blocks + 1
+	defer for memory in memories {
+		_ = mem.free_bytes(memory)
+	}
+
+	p := open_pair(t, limits, false, sides[0], server_windows = &sides[1])
+	settle(t, p)
+	testing.expect_value(t, budget.block_pool_out(&store.pool), 0)
+	testing.expect_value(t, budget.block_pool_out(&store.rings), 0)
+	bulk_transfer(t, p)
+	testing.expect(t, store.pool.peak > 0, "the transfer took nothing from the store")
+	testing.expect_value(t, budget.block_pool_out(&store.pool), 0)
+	testing.expect_value(t, budget.block_pool_out(&store.rings), 0)
+
+	for c in ([2]^quic.Connection{p.client, p.server}) {
+		testing.expect_value(t, c.streams.reserve_n, RESIDENT.blocks)
+		testing.expect(t, c.streams.rings[0] != nil && c.streams.rings[1] != nil)
+	}
+
+	held := make([][^]u8, STORE)
+	defer delete(held)
+	testing.expect(t, budget.block_take_all(&store.pool, held) == nil)
+	floored := new(quic.Connection)
+	defer free(floored)
 	testing.expect_value(
 		t,
-		quic.adopt_established(candidate, &p.client.hs, adopt_from(p, wanting, BULK_WINDOW)),
+		quic.adopt_established(floored, &p.client.hs, adopt_from(p, test_store_windows(store), BULK_WINDOW)),
 		quic.Connection_Error.Capacity,
 	)
-	testing.expect(t, !candidate.initialized, "a connection was adopted without its resident part")
-	testing.expect_value(t, budget.block_pool_out(&store.pool), 2 * RESIDENT.blocks)
-	testing.expect_value(t, budget.block_pool_out(&store.rings), 2 * RESIDENT.ring_groups)
-	wanting.resident.blocks = STORE - 2 * RESIDENT.blocks
+	testing.expect(t, !floored.initialized, "a connection was adopted without its floor")
+	candidate := new(quic.Connection)
+	defer free(candidate)
 	testing.expect_value(
 		t,
-		quic.adopt_established(candidate, &p.client.hs, adopt_from(p, wanting, BULK_WINDOW)),
+		quic.adopt_established(candidate, &p.client.hs, adopt_from(p, sides[2], BULK_WINDOW)),
 		quic.Connection_Error.None,
 	)
+	testing.expect_value(t, candidate.streams.reserve_n, RESIDENT.blocks)
 	testing.expect_value(t, budget.block_pool_out(&store.pool), STORE)
+	budget.block_give_all(&store.pool, held)
 	quic.connection_destroy(candidate)
 	close_pair(p)
 	testing.expect_value(t, budget.block_pool_out(&store.pool), 0)
 	testing.expect_value(t, budget.block_pool_out(&store.rings), 0)
+
+	for memory in memories {
+		testing.expect(t, mem.check_zero(memory), "a resident part came back with octets in it")
+	}
 }
 
 @(test)

@@ -414,9 +414,9 @@ stream_extension_used :: proc(c: ^Connection) -> bool {
 }
 
 stream_extension_settle :: proc(c: ^Connection) {
-	if c.extension == nil || c.streams.resident_extension || stream_extension_used(c) {
-		return
-	}
+	if c.extension == nil { return }
+	if stream_resident_extension(c.streams.resident) { return }
+	if stream_extension_used(c) { return }
 
 	stream_extension_give(c)
 }
@@ -431,6 +431,10 @@ stream_extension_give :: proc(c: ^Connection) {
 	c.extension = nil
 	c.model.streams_extension = nil
 	mem.zero(extension, size_of(Stream_Extension))
+
+	if stream_resident_extension(c.streams.resident) {
+		return
+	}
 
 	if pool := c.extension_pool; pool != nil {
 		budget.block_give(pool, cast([^]u8)extension)

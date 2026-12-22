@@ -369,11 +369,11 @@ server_memory_plan_reserves_a_floor_per_h3_connection :: proc(t: ^testing.T) {
 }
 
 when ODIN_ARCH == .amd64 {
-	MEMORY_PIN_LIVE :: 49_800
-	MEMORY_PIN_CONNECTION :: 33_296
+	MEMORY_PIN_LIVE :: 49_808
+	MEMORY_PIN_CONNECTION :: 33_304
 } else {
-	MEMORY_PIN_LIVE :: 50_312
-	MEMORY_PIN_CONNECTION :: 33_808
+	MEMORY_PIN_LIVE :: 50_320
+	MEMORY_PIN_CONNECTION :: 33_816
 }
 
 memory_pin_shape :: proc(http3: H3_Server_Config) -> Server_Memory_Shape {
@@ -436,12 +436,16 @@ server_memory_plan_carves_the_resident_part_of_each_h3_connection :: proc(t: ^te
 	}) {
 		needs := today
 		needs.h3_resident = entry.resident
-		blocks, ring_groups, extension := quic.stream_resident_held(entry.resident)
-		added := i64(blocks - 5) * quic.STREAM_STORE_STRIDE + i64(ring_groups - 1) * i64(ring)
-		if extension {
-			added += i64(extension_bytes)
-		}
+		own := quic.stream_resident_bytes(
+			entry.resident,
+			http3.SEND_STREAM_WINDOW,
+			http3.RECEIVE_STREAM_WINDOW,
+		)
+		blocks, ring_groups := quic.stream_store_floor(entry.resident)
+		floor := i64(blocks) * quic.STREAM_STORE_STRIDE + i64(ring_groups) * i64(ring)
+		added := i64(own) + floor - (5 * quic.STREAM_STORE_STRIDE + i64(ring))
 		testing.expect_value(t, added, entry.added)
+		testing.expect_value(t, server_h3_slot_bytes(needs), server_h3_connection_bytes() + own)
 		fixed := server_memory_fixed(needs)
 		testing.expect_value(t, fixed, server_memory_fixed(today) + 1000 * added)
 		required := server_memory_required(needs)
@@ -449,15 +453,14 @@ server_memory_plan_carves_the_resident_part_of_each_h3_connection :: proc(t: ^te
 		testing.expect_value(t, server_memory_plan(required - 1, needs).shortfall_bytes, i64(1))
 		plan := server_memory_plan(LIMIT, needs)
 		testing.expect_value(t, plan.shortfall_bytes, i64(0))
+		testing.expect_value(t, plan.specs[SERVER_POOL_H3_CONNECTION].count, 1000)
+		testing.expect_value(t, plan.specs[SERVER_POOL_H3_CONNECTION].stride, server_h3_slot_bytes(needs))
 		rest := LIMIT - fixed
 		lendable := int(rest / 100 * SERVER_QUIC_STREAM_SHARE_PERCENT / quic.STREAM_STORE_STRIDE)
 		testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_STREAM].count, lendable + 1000 * blocks)
 		rings := int(rest / 100 * SERVER_QUIC_RING_SHARE_PERCENT / i64(ring))
 		testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_RING].count, rings + 1000 * ring_groups)
 		extensions := int(rest / 100 * SERVER_QUIC_EXTENSION_SHARE_PERCENT / i64(extension_bytes))
-		if extension {
-			extensions += 1000
-		}
 		testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_EXTENSION].count, extensions)
 		carved, valid := budget.memory_plan_carved_bytes({specs = plan.specs[:]})
 		testing.expect(t, valid, "laid out")

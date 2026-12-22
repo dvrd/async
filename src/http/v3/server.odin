@@ -3564,6 +3564,18 @@ server_accept :: proc(
 	return &p.conn
 }
 
+live_record_bytes :: proc() -> int {
+	bytes := size_of(Live) + budget.BLOCK_ALIGNMENT - 1
+
+	return bytes / budget.BLOCK_ALIGNMENT * budget.BLOCK_ALIGNMENT
+}
+
+live_slot_bytes :: proc(resident: quic.Stream_Resident) -> int {
+	own := quic.stream_resident_bytes(resident, SEND_STREAM_WINDOW, RECEIVE_STREAM_WINDOW)
+
+	return live_record_bytes() + own
+}
+
 live_new :: proc(pool: ^budget.Block_Pool) -> ^Live {
 	if pool == nil {
 		p, failed := new(Live)
