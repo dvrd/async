@@ -431,3 +431,24 @@ a_short_read_drains_until_the_peer_ended_its_side :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.task.read_emptied, u32(0))
 	testing.expect_value(t, f.slot.drained, Directions{})
 }
+
+@(test)
+address_limit_key_groups_an_ipv6_address_by_its_first_64_bits :: proc(t: ^testing.T) {
+	one := net.IP6_Address{0x2001, 0xdb8, 1, 2, 0, 0, 0, 1}
+	two := net.IP6_Address{0x2001, 0xdb8, 1, 2, 0xffff, 0xffff, 0xffff, 0xfffe}
+	other := net.IP6_Address{0x2001, 0xdb8, 1, 3, 0, 0, 0, 1}
+	prefix := net.IP6_Address{0x2001, 0xdb8, 1, 2, 0, 0, 0, 0}
+	testing.expect_value(t, address_limit_key(one), net.Address(prefix))
+	testing.expect_value(t, address_limit_key(two), net.Address(prefix))
+	testing.expect(t, address_limit_key(other) != address_limit_key(one))
+
+	v4 := net.IP4_Address{10, 0, 0, 1}
+	testing.expect_value(t, address_limit_key(v4), net.Address(v4))
+	testing.expect(t, address_limit_key(net.IP4_Address{10, 0, 0, 2}) != address_limit_key(v4))
+
+	mapped := net.IP6_Address{0, 0, 0, 0, 0, 0xffff, 0x0a00, 0x0001}
+	neighbour := net.IP6_Address{0, 0, 0, 0, 0, 0xffff, 0x0a00, 0x0002}
+	testing.expect_value(t, address_limit_key(mapped), net.Address(mapped))
+	testing.expect(t, address_limit_key(neighbour) != address_limit_key(mapped))
+	testing.expect_value(t, address_limit_key(nil), net.Address(nil))
+}

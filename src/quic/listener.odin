@@ -630,10 +630,10 @@ listener_address_mark :: proc(address: net.Address) -> u32 {
 		crypto.rand_bytes(listener_address_key[:])
 	})
 
-	address := address
+	key := async.address_limit_key(address)
 	bytes: []u8
 
-	switch &a in address {
+	switch &a in key {
 	case net.IP4_Address:
 		bytes = a[:]
 	case net.IP6_Address:
@@ -695,10 +695,13 @@ listener_address_victim :: proc(s: ^Listener, from: net.Endpoint) -> int {
 		return -1
 	}
 
+	key := async.address_limit_key(from.address)
+
 	for i := list_front(entry.unvalidated); i >= 0; i = s.slots[i].links[.Address].next {
 		listener_table_visit()
+		p := s.peers[i]
 
-		if p := s.peers[i]; p != nil && p.have_peer && p.peer.address == from.address {
+		if p != nil && p.have_peer && async.address_limit_key(p.peer.address) == key {
 			return int(i)
 		}
 	}
@@ -2006,6 +2009,7 @@ listener_refusal_take :: proc(s: ^Listener, from: net.Endpoint, now_ms: i64) -> 
 
 listener_refusal_address :: proc(s: ^Listener, address: net.Address, now_ms: i64) -> ^Reset_Rate {
 	assert(address != nil)
+	key := async.address_limit_key(address)
 	oldest := 0
 
 	for &entry, i in s.refusal_addresses {
@@ -2014,7 +2018,7 @@ listener_refusal_address :: proc(s: ^Listener, address: net.Address, now_ms: i64
 			break
 		}
 
-		if entry.peer.address == address {
+		if entry.peer.address == key {
 			return &entry
 		}
 
@@ -2026,7 +2030,7 @@ listener_refusal_address :: proc(s: ^Listener, address: net.Address, now_ms: i64
 	entry := &s.refusal_addresses[oldest]
 	entry^ = {
 		used   = true,
-		peer   = { address = address },
+		peer   = { address = key },
 		tokens = u64(LISTENER_ADDRESS_REFUSAL_BURST) * 1000,
 		at     = now_ms,
 	}

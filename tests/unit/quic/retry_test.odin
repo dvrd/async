@@ -146,6 +146,35 @@ reset_packet_after_a_backward_clock_step_does_not_refill_the_peer_bucket :: proc
 }
 
 @(test)
+reset_packet_limits_an_ipv6_prefix_as_one_peer :: proc(t: ^testing.T) {
+	s: Reset_Secrets
+	k := reset_test_key()
+	assert(reset_secrets_init(&s, k[:], 4, {peer_burst = 1, peer_per_second = 1}, 1000) == .None)
+	defer reset_secrets_destroy(&s)
+	cid: [16]u8
+	assert(reset_cid_random(&s, cid[:], 2000) == .None)
+	trigger: [100]u8
+	trigger[0] = 0x40
+	copy(trigger[1:17], cid[:])
+	out: [64]u8
+	first := net.Endpoint{net.IP6_Address{0x2001, 0xdb8, 1, 2, 0, 0, 0, 1}, 77}
+	second := net.Endpoint{net.IP6_Address{0x2001, 0xdb8, 1, 2, 5, 6, 7, 8}, 78}
+	elsewhere := net.Endpoint{net.IP6_Address{0x2001, 0xdb8, 1, 3, 0, 0, 0, 1}, 77}
+	_, e := reset_packet(&s, out[:], trigger[:], first, 2000)
+	testing.expect_value(t, e, .None)
+	_, e = reset_packet(&s, out[:], trigger[:], second, 2000)
+	testing.expect_value(t, e, .Limited)
+	_, e = reset_packet(&s, out[:], trigger[:], elsewhere, 2000)
+	testing.expect_value(t, e, .None)
+	_, e = reset_packet(&s, out[:], trigger[:], {net.IP4_Address{10, 0, 0, 1}, 77}, 2000)
+	testing.expect_value(t, e, .None)
+	_, e = reset_packet(&s, out[:], trigger[:], {net.IP4_Address{10, 0, 0, 2}, 77}, 2000)
+	testing.expect_value(t, e, .None)
+	_, e = reset_packet(&s, out[:], trigger[:], {net.IP4_Address{10, 0, 0, 1}, 78}, 2000)
+	testing.expect_value(t, e, .Limited)
+}
+
+@(test)
 retry_tokens_reject_invalid_input_without_writing :: proc(t: ^testing.T) {
 	store: Retry_Tokens
 	secret: [32]u8

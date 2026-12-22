@@ -5,6 +5,7 @@ import "core:crypto"
 import "core:crypto/aes"
 import "core:crypto/hmac"
 import "core:encoding/endian"
+import async "shared:async/runtime"
 import "core:net"
 import "core:sync"
 
@@ -1027,11 +1028,12 @@ reset_packet :: proc(
 		return 0, .Limited
 	}
 
+	limited := net.Endpoint{ async.address_limit_key(peer.address), peer.port }
 	index := -1
 	oldest := 0
 
 	for bucket, i in s._peers {
-		if bucket.used && bucket.peer.address == peer.address {
+		if bucket.used && bucket.peer.address == limited.address {
 			index = i
 			break
 		}
@@ -1047,7 +1049,7 @@ reset_packet :: proc(
 		index = oldest
 		s._peers[index] = Reset_Rate {
 			used   = true,
-			peer   = peer,
+			peer   = limited,
 			tokens = u64(s._config.peer_burst) * 1000,
 			at     = now,
 		}

@@ -592,6 +592,24 @@ close_socket_kind :: proc(socket: Socket, kind: Socket_Kind, check_kind: bool) -
 	return {}
 }
 
+address_limit_key :: proc(address: net.Address) -> net.Address {
+	ip, is6 := address.(net.IP6_Address)
+
+	if !is6 {
+		return address
+	}
+
+	mapped := ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] == 0 && ip[4] == 0 && ip[5] == 0xffff
+
+	if mapped {
+		return address
+	}
+
+	ip[4], ip[5], ip[6], ip[7] = 0, 0, 0, 0
+
+	return ip
+}
+
 bound_endpoint :: proc(socket: Socket) -> (net.Endpoint, Error) {
 	rx := socket_reactor(socket)
 
