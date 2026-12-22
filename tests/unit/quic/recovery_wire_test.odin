@@ -102,6 +102,42 @@ emit_and_receive_refuse_an_uninitialised_model :: proc(t: ^testing.T) {
 	testing.expect_value(t, free_packet(&h.m, 0), 0)
 }
 
+@(test)
+receive_refuses_a_body_shorter_than_its_flags :: proc(t: ^testing.T) {
+	Case :: struct {
+		flag: u8,
+		size: int,
+	}
+
+	cases := [?]Case{{RECOVERY_FLAG_ACK, 33}, {RECOVERY_FLAG_STREAM, 19}, {RECOVERY_FLAG_RESET, 16}}
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	pn := u32(0)
+
+	for c in cases {
+		for extra in 0 ..< c.size {
+			datagram: [96]u8
+			n, _, err := long_header_encode_v1(datagram[:], {
+				kind = .Initial,
+				destination_id = []u8{1},
+				source_id = []u8{2},
+				packet_number = pn,
+				packet_number_length = 1,
+				ciphertext_length = u64(6 + extra),
+			})
+			testing.expect_value(t, err, Error.None)
+			put_u32(datagram[n:], RECOVERY_WIRE_MAGIC)
+			datagram[n + 4] = RECOVERY_WIRE_VERSION
+			datagram[n + 5] = c.flag
+			got := recovery_receive(&h.m, i64(pn), 1, datagram[:n + 6 + extra])
+			testing.expectf(t, got == .Protocol, "flag %d with %d octets: %v", c.flag, extra, got)
+			pn += 1
+		}
+	}
+
+	testing.expect(t, !h.m.ack_pending[0])
+}
+
 mem_bytes_of :: proc(p: ^Recovery_Packet) -> []u8 {
 	return (cast([^]u8)p)[:size_of(Recovery_Packet)]
 }

@@ -821,21 +821,20 @@ recovery_receive :: proc(m: ^Recovery, now: i64, path: u32, datagram: []u8) -> R
 	has_ecn := false
 	ecn: u64
 	if has_ack {
+		if len(body) < at + 33 {
+			return .Protocol
+		}
+
 		a, aok := get_u64(body[at:])
 		b, bok := get_u64(body[at + 8:])
 		d, dok := get_u64(body[at + 16:])
-
-		if !aok || !bok || !dok || len(body) < at + 33 || d > u64(max(i64)) {
+		e, eok := get_u64(body[at + 25:])
+		assert(aok && bok && dok && eok)
+		if d > u64(max(i64)) {
 			return .Protocol
 		}
 
 		has_ecn = body[at + 24] != 0
-		e, eok := get_u64(body[at + 25:])
-
-		if !eok {
-			return .Protocol
-		}
-
 		ack_largest, ack_smallest, ack_delay, ecn = a, b, i64(d), e
 		at += 33
 	}
@@ -845,11 +844,15 @@ recovery_receive :: proc(m: ^Recovery, now: i64, path: u32, datagram: []u8) -> R
 	fin := false
 
 	if flags & RECOVERY_FLAG_STREAM != 0 {
+		if len(body) < at + 19 {
+			return .Protocol
+		}
+
 		id, idok := get_u64(body[at:])
 		off, ook := get_u64(body[at + 8:])
 		ln, lok := get_u16(body[at + 16:])
-
-		if !idok || !ook || !lok || len(body) < at + 19 + int(ln) {
+		assert(idok && ook && lok)
+		if len(body) < at + 19 + int(ln) {
 			return .Protocol
 		}
 
@@ -859,12 +862,13 @@ recovery_receive :: proc(m: ^Recovery, now: i64, path: u32, datagram: []u8) -> R
 	}
 
 	if flags & RECOVERY_FLAG_RESET != 0 {
-		id, idok := get_u64(body[at:])
-		final, fok := get_u64(body[at + 8:])
-
-		if !idok || !fok {
+		if len(body) < at + 16 {
 			return .Protocol
 		}
+
+		id, idok := get_u64(body[at:])
+		final, fok := get_u64(body[at + 8:])
+		assert(idok && fok)
 
 		stream_id, reset_final = id, final
 		at += 16
