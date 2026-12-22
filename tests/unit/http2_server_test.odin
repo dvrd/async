@@ -4909,3 +4909,199 @@ h2_server_answers_a_head_past_the_request_bytes_431 :: proc(t: ^testing.T) {
 		h2_server_free_stream(s, st)
 	}
 }
+
+H2_Quarantined :: struct {
+	memory: []u8,
+	image:  []u8,
+}
+
+H2_Quarantine :: struct {
+	live:   [16][]u8,
+	freed:  [16]H2_Quarantined,
+	count:  int,
+	fill:   rawptr,
+}
+
+h2_quarantine_allocator :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	loc := #caller_location,
+) -> (
+	[]u8,
+	mem.Allocator_Error,
+) {
+	q := cast(^H2_Quarantine)data
+	heap := runtime.heap_allocator()
+	if mode == .Alloc || mode == .Alloc_Non_Zeroed {
+		memory, error := heap.procedure(heap.data, mode, size, alignment, nil, 0, loc)
+		for &slot in q.live {
+			if slot == nil {
+				slot = memory
+				return memory, error
+			}
+		}
+		panic("the quarantine tracks no more live blocks")
+	}
+	assert(mode == .Free)
+	if old_memory == nil {
+		return nil, nil
+	}
+	memory: []u8
+	for &slot in q.live {
+		if raw_data(slot) == old_memory {
+			memory, slot = slot, nil
+			break
+		}
+	}
+	assert(memory != nil, "freed twice, or never allocated here")
+	if q.fill != nil {
+		words := (cast([^]rawptr)raw_data(memory))[:len(memory) / size_of(rawptr)]
+		for &word in words {
+			word = q.fill
+		}
+	}
+	image := make([]u8, len(memory), heap)
+	copy(image, memory)
+	sanitizer.address_poison(memory)
+	q.freed[q.count] = {memory, image}
+	q.count += 1
+
+	return nil, nil
+}
+
+h2_quarantine_end :: proc(t: ^testing.T, q: ^H2_Quarantine) {
+	heap := runtime.heap_allocator()
+	for block, i in q.freed[:q.count] {
+		sanitizer.address_unpoison(block.memory)
+		testing.expectf(t, string(block.memory) == string(block.image), "freed block %d was written", i)
+		delete(block.memory, heap)
+		delete(block.image, heap)
+	}
+	for slot, i in q.live {
+		testing.expectf(t, slot == nil, "block %d was never freed", i)
+	}
+	q^ = {}
+}
+
+H2_Tunnel_Pass :: struct {
+	d:       ^H2_Driver,
+	steps:   int,
+	changed: int,
+	victim:  ^H2_Tunnel_State,
+	opened:  ^H2_Tunnel_State,
+}
+
+h2_tunnel_pass_step :: proc(t: ^H2_Tunnel, user: rawptr) -> Resume_Result {
+	(cast(^H2_Tunnel_Pass)user).steps += 1
+
+	return .Waiting
+}
+
+h2_tunnel_pass_changed :: proc(owner: rawptr, state: ^H2_Tunnel_State) {
+	(cast(^H2_Tunnel_Pass)owner).changed += 1
+}
+
+h2_tunnel_pass_closed :: proc(
+	p: ^H2_Tunnel_Pass,
+	stream: u32,
+	step: H2_Tunnel_Step,
+) -> ^H2_Tunnel_State {
+	state, ok := h2_tunnel_create(p.d, {stream_id = stream}, nil)
+	assert(ok)
+	state.closed = true
+	state.step, state.step_user = step, p
+
+	return state
+}
+
+@(test)
+h2_driver_tunnels_survives_a_step_that_releases_tunnels :: proc(t: ^testing.T) {
+	q: H2_Quarantine
+	d: H2_Driver
+	d.allocator = {h2_quarantine_allocator, &q}
+	d.tunnels_max = 4
+	pass := H2_Tunnel_Pass {
+		d = &d,
+	}
+	d.hooks = {
+		owner  = &pass,
+		tunnel = h2_tunnel_pass_changed,
+	}
+	release :: proc(t: ^H2_Tunnel, user: rawptr) -> Resume_Result {
+		p := cast(^H2_Tunnel_Pass)user
+		p.steps += 1
+		h2_tunnel_release(p.d, p.victim)
+		h2_tunnel_release(p.d, t._state)
+		_, gone := h2_tunnel_get(t)
+		assert(gone == .Not_Initialized)
+
+		return .Done
+	}
+	own := h2_tunnel_pass_closed(&pass, 1, release)
+	pass.victim = h2_tunnel_pass_closed(&pass, 3, h2_tunnel_pass_step)
+	last := h2_tunnel_pass_closed(&pass, 5, h2_tunnel_pass_step)
+
+	testing.expect(t, h2_driver_tunnels(&d))
+	testing.expect_value(t, pass.steps, 2)
+	testing.expect_value(t, pass.changed, 1)
+	testing.expect(t, d.tunnels[0] == nil && d.tunnels[1] == nil && d.tunnels[2] == last)
+	testing.expect(t, own != last)
+	testing.expect_value(t, q.count, 3)
+	testing.expect_value(t, d.tunnels_stepping, 0)
+	testing.expect(t, d.tunnels_released == nil, "both were freed when the pass ended")
+
+	h2_tunnel_release(&d, last)
+	delete(d.tunnels, d.allocator)
+	h2_quarantine_end(t, &q)
+}
+
+@(test)
+h2_driver_tunnels_follows_slots_that_a_step_regrows :: proc(t: ^testing.T) {
+	q: H2_Quarantine
+	d: H2_Driver
+	d.allocator = {h2_quarantine_allocator, &q}
+	d.tunnels_max = 4
+	pass := H2_Tunnel_Pass {
+		d = &d,
+	}
+	d.hooks = {
+		owner  = &pass,
+		tunnel = h2_tunnel_pass_changed,
+	}
+	stale: H2_Tunnel_Pass
+	decoy := H2_Tunnel_State {
+		driver    = &d,
+		closed    = true,
+		dirty     = true,
+		step      = h2_tunnel_pass_step,
+		step_user = &stale,
+	}
+	open :: proc(t: ^H2_Tunnel, user: rawptr) -> Resume_Result {
+		p := cast(^H2_Tunnel_Pass)user
+		p.steps += 1
+		p.opened = h2_tunnel_pass_closed(p, 5, h2_tunnel_pass_step)
+
+		return .Waiting
+	}
+	first := h2_tunnel_pass_closed(&pass, 1, open)
+	second := h2_tunnel_pass_closed(&pass, 3, h2_tunnel_pass_step)
+	testing.expect_value(t, len(d.tunnels), 2)
+
+	q.fill = &decoy
+	testing.expect(t, h2_driver_tunnels(&d))
+	q.fill = nil
+	testing.expect_value(t, len(d.tunnels), 4)
+	testing.expect_value(t, stale.steps, 0)
+	testing.expect_value(t, pass.steps, 3)
+	testing.expect_value(t, pass.changed, 3)
+	testing.expect(t, !first.dirty && !second.dirty && !pass.opened.dirty, "all three were visited")
+
+	h2_tunnel_release(&d, first)
+	h2_tunnel_release(&d, second)
+	h2_tunnel_release(&d, pass.opened)
+	delete(d.tunnels, d.allocator)
+	h2_quarantine_end(t, &q)
+}

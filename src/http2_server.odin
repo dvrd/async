@@ -1319,6 +1319,8 @@ H2_Driver :: struct {
 	tunnels:                                    []^H2_Tunnel_State,
 	tunnels_high:                               int,
 	tunnels_max:                                int,
+	tunnels_stepping:                           int,
+	tunnels_released:                           ^H2_Tunnel_State,
 	reap:                                       []http2.Stream_Handle,
 	reap_count:                                 int,
 	reap_max:                                   int,
@@ -1388,6 +1390,8 @@ H2_Tunnel_State :: struct {
 	readiness:                                  H2_Tunnel_Readiness,
 	wake_at:                                    Deadline,
 	write_need:                                 int,
+	released:                                   bool,
+	released_next:                              ^H2_Tunnel_State,
 }
 
 h2_driver_init :: proc(
@@ -2644,7 +2648,12 @@ h2_driver_finished :: proc(d: ^H2_Driver) -> bool {
 h2_driver_tunnels :: proc(d: ^H2_Driver) -> bool {
 	progress := false
 
-	for state in h2_driver_tunnel_slots(d) {
+	d.tunnels_stepping += 1
+	defer h2_driver_tunnels_stepped(d)
+
+	for index := 0; index < d.tunnels_high; index += 1 {
+		state := d.tunnels[index]
+
 		if state == nil {
 			continue
 		}
@@ -2684,6 +2693,10 @@ h2_driver_tunnels :: proc(d: ^H2_Driver) -> bool {
 		for call in 0 ..< H2_HANDLER_YIELDS {
 			result := state.step(&state.view, state.step_user)
 
+			if state.released {
+				break
+			}
+
 			if result == .Done {
 				state.step, state.step_user = nil, nil
 				state.wake_at = {}
@@ -2700,6 +2713,10 @@ h2_driver_tunnels :: proc(d: ^H2_Driver) -> bool {
 			}
 		}
 
+		if state.released {
+			continue
+		}
+
 		if state.closed && state.step != nil {
 			state.step, state.step_user = nil, nil
 			state.wake_at = {}
@@ -2712,6 +2729,20 @@ h2_driver_tunnels :: proc(d: ^H2_Driver) -> bool {
 	}
 
 	return progress
+}
+
+h2_driver_tunnels_stepped :: proc(d: ^H2_Driver) {
+	assert(d.tunnels_stepping > 0, "a tunnel step destroyed its own connection")
+	d.tunnels_stepping -= 1
+	if d.tunnels_stepping > 0 {
+		return
+	}
+
+	for d.tunnels_released != nil {
+		state := d.tunnels_released
+		d.tunnels_released = state.released_next
+		free(state, d.allocator)
+	}
 }
 
 h2_driver_wait :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result {
@@ -2916,6 +2947,14 @@ h2_tunnel_release :: proc(d: ^H2_Driver, state: ^H2_Tunnel_State) {
 	}
 
 	h2_driver_remember(d, state.handle)
+	if d.tunnels_stepping > 0 {
+		assert(!state.released)
+		state.released = true
+		state.released_next = d.tunnels_released
+		d.tunnels_released = state
+		return
+	}
+
 	free(state, d.allocator)
 }
 

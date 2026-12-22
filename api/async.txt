@@ -1759,6 +1759,8 @@ internal	H2_Driver.names_max	field	int
 internal	H2_Driver.tunnels	field	[]^H2_Tunnel_State
 internal	H2_Driver.tunnels_high	field	int
 internal	H2_Driver.tunnels_max	field	int
+internal	H2_Driver.tunnels_stepping	field	int
+internal	H2_Driver.tunnels_released	field	^H2_Tunnel_State
 internal	H2_Driver.reap	field	[]http2.Stream_Handle
 internal	H2_Driver.reap_count	field	int
 internal	H2_Driver.reap_max	field	int
@@ -2170,6 +2172,8 @@ internal	H2_Tunnel_State.dirty	field	bool
 internal	H2_Tunnel_State.readiness	field	H2_Tunnel_Readiness
 internal	H2_Tunnel_State.wake_at	field	Deadline
 internal	H2_Tunnel_State.write_need	field	int
+internal	H2_Tunnel_State.released	field	bool
+internal	H2_Tunnel_State.released_next	field	^H2_Tunnel_State
 internal	H2_Tunnel_Step	type	#type proc(t: ^H2_Tunnel, user: rawptr) -> Resume_Result
 internal	H3_BODY_PIECE	const	untyped integer
 internal	H3_Body_Status	alias	http3_api.Body_Status
@@ -4072,6 +4076,7 @@ internal	h2_driver_stall_end	proc	proc(d: ^H2_Driver)
 internal	h2_driver_trim	proc	proc(d: ^H2_Driver)
 internal	h2_driver_tunnel_slots	proc	proc(d: ^H2_Driver) -> []^H2_Tunnel_State
 internal	h2_driver_tunnels	proc	proc(d: ^H2_Driver) -> bool
+internal	h2_driver_tunnels_stepped	proc	proc(d: ^H2_Driver)
 internal	h2_driver_wait	proc	proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result
 internal	h2_driver_wait_closing	proc	proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result
 internal	h2_driver_wait_step	proc	proc(d: ^H2_Driver, deadline: Deadline) -> (Resume_Result, bool)
