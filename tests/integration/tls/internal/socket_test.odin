@@ -849,6 +849,9 @@ socket_test_silent_peer_close :: proc(peer: ^Socket_Test_Silent_Peer) {
 	net.close(peer.listener)
 }
 
+SOCKET_TEST_HANDSHAKE_BOUND ::
+	3 * time.Second when .Address in ODIN_SANITIZER_FLAGS else 200 * time.Millisecond
+
 @(test)
 socket_handshake_with_a_silent_server_times_out :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
@@ -859,7 +862,7 @@ socket_handshake_with_a_silent_server_times_out :: proc(t: ^testing.T) {
 	}
 	defer socket_test_silent_peer_close(&peer)
 
-	timeout := 200 * time.Millisecond
+	timeout := SOCKET_TEST_HANDSHAKE_BOUND
 	started := time.tick_now()
 
 	socket: Socket
@@ -913,7 +916,7 @@ socket_handshake_with_a_stalled_server_flight_times_out :: proc(t: ^testing.T) {
 		"localhost",
 		nil,
 		unsafe_skip_verify = true,
-		handshake_timeout = 200 * time.Millisecond,
+		handshake_timeout = SOCKET_TEST_HANDSHAKE_BOUND,
 	)
 
 	testing.expect_value(t, failure, Error(net.TCP_Recv_Error.Timeout))
