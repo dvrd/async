@@ -1159,12 +1159,19 @@ test_resident_memory :: proc(windows: ^quic.Stream_Windows) -> []u8 {
 conn_resident_blocks_stay_with_their_connection_while_it_lives :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	STORE :: 256
-	RESIDENT :: quic.Stream_Resident{blocks = 14, ring_groups = 2}
+	WINDOW :: 16 * 1024
+	STREAMS :: 2
+	RESIDENT :: quic.Stream_Resident{blocks = 16 + 2 * (2 * STREAMS + 1), ring_groups = 2}
 	store := test_stream_store(STORE)
 	defer test_stream_store_free(store)
-	limits := wide_limits()
-	limits.max_stream_data = BULK_WINDOW
-	limits.recv_max_stream_data = BULK_WINDOW
+	limits := quic.Recovery_Limits {
+		max_data             = WINDOW,
+		max_stream_data      = BULK_WINDOW,
+		max_streams          = STREAMS,
+		recv_max_data        = WINDOW,
+		recv_max_stream_data = BULK_WINDOW,
+		recv_max_streams     = STREAMS,
+	}
 	windows := test_store_windows(store)
 	windows.resident = RESIDENT
 	sides := [3]quic.Stream_Windows{windows, windows, windows}
@@ -1205,11 +1212,9 @@ conn_resident_blocks_stay_with_their_connection_while_it_lives :: proc(t: ^testi
 	testing.expect(t, !floored.initialized, "a connection was adopted without its floor")
 	candidate := new(quic.Connection)
 	defer free(candidate)
-	testing.expect_value(
-		t,
-		quic.adopt_established(candidate, &p.client.hs, adopt_from(p, sides[2], BULK_WINDOW)),
-		quic.Connection_Error.None,
-	)
+	backed := adopt_from(p, sides[2], BULK_WINDOW)
+	backed.limits = limits
+	testing.expect_value(t, quic.adopt_established(candidate, &p.client.hs, backed), quic.Connection_Error.None)
 	testing.expect_value(t, candidate.streams.reserve_n, RESIDENT.blocks)
 	testing.expect_value(t, budget.block_pool_out(&store.pool), STORE)
 	budget.block_give_all(&store.pool, held)
@@ -2699,4 +2704,470 @@ conn_a_packet_that_opens_sixteen_streams_takes_the_four_ring_groups_they_share :
 		idle + OPENED / quic.POOL_RING_RECORDS - 1,
 	)
 	testing.expect(t, quic.established(p.server), p.server.reason)
+}
+
+Test_Shard_Store :: struct {
+	blocks:        budget.Sharded_Pool,
+	rings:         budget.Sharded_Pool,
+	block_pools:   []budget.Block_Pool,
+	ring_pools:    []budget.Block_Pool,
+	flights:       budget.Block_Pool,
+	region:        []u8,
+	ring_region:   []u8,
+	flight_region: []u8,
+	window:        int,
+}
+
+Test_Shard_Cut :: struct {
+	blocks, rings, shards, keep, window: int,
+}
+
+TEST_SHARD_FLIGHTS :: 64
+
+test_shard_store :: proc(cut: Test_Shard_Cut) -> ^Test_Shard_Store {
+	store := new(Test_Shard_Store)
+	store.window = cut.window
+	store.block_pools = make([]budget.Block_Pool, cut.shards)
+	store.ring_pools = make([]budget.Block_Pool, cut.shards)
+	region, failed := mem.alloc_bytes(cut.blocks * quic.STREAM_STORE_STRIDE, budget.BLOCK_ALIGNMENT)
+	assert(failed == nil)
+	store.region = region
+	split := budget.sharded_pool_init(
+		&store.blocks,
+		region,
+		quic.STREAM_STORE_STRIDE,
+		store.block_pools,
+		cut.keep,
+	)
+	assert(split == .None)
+	ring_bytes := quic.stream_ring_bytes(cut.window, cut.window)
+	ring_region, rings_failed := mem.alloc_bytes(cut.rings * ring_bytes, budget.BLOCK_ALIGNMENT)
+	assert(rings_failed == nil)
+	store.ring_region = ring_region
+	ring_split := budget.sharded_pool_init(&store.rings, ring_region, ring_bytes, store.ring_pools, cut.rings)
+	assert(ring_split == .None)
+	flight_bytes := (size_of(quic.Connection_Flight) + budget.BLOCK_ALIGNMENT - 1) &~ (budget.BLOCK_ALIGNMENT - 1)
+	flights, flights_failed := mem.alloc_bytes(TEST_SHARD_FLIGHTS * flight_bytes, budget.BLOCK_ALIGNMENT)
+	assert(flights_failed == nil)
+	store.flight_region = flights
+	flight_pool := budget.block_pool_init_fixed(&store.flights, flights, flight_bytes, TEST_SHARD_FLIGHTS, nil)
+	assert(flight_pool == .None)
+	return store
+}
+
+test_shard_store_free :: proc(store: ^Test_Shard_Store) {
+	budget.sharded_pool_destroy(&store.blocks)
+	budget.sharded_pool_destroy(&store.rings)
+	budget.block_pool_destroy(&store.flights)
+	sanitizer.address_unpoison(store.region)
+	sanitizer.address_unpoison(store.ring_region)
+	sanitizer.address_unpoison(store.flight_region)
+	_ = mem.free_bytes(store.region)
+	_ = mem.free_bytes(store.ring_region)
+	_ = mem.free_bytes(store.flight_region)
+	delete(store.block_pools)
+	delete(store.ring_pools)
+	free(store)
+}
+
+test_shard_windows :: proc(store: ^Test_Shard_Store, shard: int) -> quic.Stream_Windows {
+	return {
+		send = store.window,
+		recv = store.window,
+		allocator = mem.panic_allocator(),
+		store = {
+			pool    = &store.block_pools[shard],
+			base    = raw_data(store.region),
+			blocks  = len(store.region) / quic.STREAM_STORE_STRIDE,
+			rings   = &store.ring_pools[shard],
+			flights = &store.flights,
+		},
+	}
+}
+
+test_shard_used :: proc(store: ^Test_Shard_Store) -> int {
+	return budget.sharded_pool_view(&store.blocks, "blocks").used
+}
+
+test_shard_reach :: proc(store: ^Test_Shard_Store, shard: int) -> int {
+	return store.block_pools[shard].keep + store.blocks.overflow.count
+}
+
+Backed_Shape :: struct {
+	window:        u64,
+	requests, uni: int,
+}
+
+BACKED_LOCAL_STREAMS :: 3
+BACKED_SHAPE :: Backed_Shape{16 * 1024, 4, 4}
+BACKED_HELD :: 15
+SHAPE_S :: Backed_Shape{4 * 1024, 1, 4}
+SHAPE_M :: Backed_Shape{15 * 1024, 9, 4}
+SHAPE_L :: Backed_Shape{256 * 1024, 100, 16}
+
+backed_resident :: proc(shape: Backed_Shape) -> quic.Stream_Resident {
+	receivers := shape.requests + shape.uni
+	records := receivers + BACKED_LOCAL_STREAMS
+	return {
+		blocks = quic.credit_need(shape.window, receivers),
+		ring_groups = (records + quic.POOL_RING_RECORDS - 1) / quic.POOL_RING_RECORDS,
+	}
+}
+
+backed_pair :: proc(
+	t: ^testing.T,
+	client: quic.Stream_Windows,
+	shape: Backed_Shape,
+	memory: ^[]u8,
+) -> ^Pair {
+	server := client
+	server.resident = backed_resident(shape)
+	memory^ = test_resident_memory(&server)
+	streams := u64(max(shape.requests, shape.uni))
+	limits := quic.Recovery_Limits {
+		max_data = shape.window,
+		max_stream_data = u64(client.recv),
+		max_streams = streams,
+		recv_max_data = shape.window,
+		recv_max_stream_data = u64(client.recv),
+		recv_max_streams = streams,
+	}
+	p := open_pair(
+		t,
+		limits,
+		false,
+		client,
+		raise_stream_limits = true,
+		server_windows = &server,
+		server_streams = {u64(shape.requests), u64(shape.uni)},
+	)
+	settle(t, p)
+	testing.expect(t, quic.established(p.client) && quic.established(p.server))
+	return p
+}
+
+backed_hold :: proc(t: ^testing.T, p: ^Pair, shape: Backed_Shape) -> int {
+	window := u64(p.server.streams.window[.Recv])
+	across := raw.hold_blocks(shape.requests, window, shape.window)
+	frames := raw.hold_frames(across)
+	raw_inject(t, p, &across, 1)
+	used := u64(shape.requests) * (u64(across.each) * quic.POOL_BLOCK + 1)
+	along := raw.Hold {
+		streams = 1,
+		each    = int((shape.window - used) / quic.POOL_BLOCK),
+		first   = u64(across.each + 1) * quic.POOL_BLOCK,
+		step    = quic.POOL_BLOCK,
+	}
+
+	if along.each > 0 {
+		raw_inject(t, p, &along, 1)
+	}
+
+	return frames + along.each
+}
+
+@(test)
+conn_a_backed_connection_holds_a_byte_a_block_in_blocks_of_its_own :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	store := test_stream_store(256)
+	defer test_stream_store_free(store)
+	memory: []u8
+	p := backed_pair(t, test_store_windows(store), BACKED_SHAPE, &memory)
+	defer _ = mem.free_bytes(memory)
+	defer close_pair(p)
+
+	resident := backed_resident(BACKED_SHAPE)
+	sent := &p.client.model.spaces[int(quic.Space.Application)]
+	idle := budget.block_pool_out(&store.pool)
+	rings := budget.block_pool_out(&store.rings)
+	testing.expect_value(t, idle, quic.STREAM_FLOOR_BLOCKS)
+	testing.expect_value(t, p.server.streams.quota[.Recv], 0)
+	testing.expect_value(t, p.server.streams.reserve_n, resident.blocks)
+	testing.expect_value(t, backed_hold(t, p, BACKED_SHAPE), BACKED_HELD)
+	testing.expect_value(t, p.server.streams.held[.Recv], BACKED_HELD)
+	testing.expect_value(t, p.server.streams.reserve_n, resident.blocks - BACKED_HELD)
+	testing.expect_value(t, budget.block_pool_out(&store.pool), idle)
+	testing.expect_value(t, budget.block_pool_out(&store.rings), rings)
+	testing.expect(t, raw_acknowledged(t, p, sent.next_send - 1), "a packet was not acknowledged")
+	testing.expect(t, quic.established(p.client), p.client.reason)
+	testing.expect(t, quic.established(p.server), p.server.reason)
+	testing.expect_value(t, p.server.model.recv_max_data, BACKED_SHAPE.window)
+
+	one := [1]u8{raw.HOLD_BYTE}
+	past := inject_stream(t, p, 0, 7 * quic.POOL_BLOCK, one[:], false)
+	testing.expect(t, past != .None, "a frame past the connection's credit was accepted")
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Failed)
+	testing.expect_value(t, p.server.fail_code, u64(0x3))
+	testing.expect_value(t, budget.block_pool_out(&store.pool), idle)
+}
+
+@(test)
+conn_a_backed_connection_closes_a_peer_past_its_streams :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	store := test_stream_store(256)
+	defer test_stream_store_free(store)
+	memory: []u8
+	p := backed_pair(t, test_store_windows(store), BACKED_SHAPE, &memory)
+	defer _ = mem.free_bytes(memory)
+	defer close_pair(p)
+
+	one := [1]u8{raw.HOLD_BYTE}
+	last := u64(BACKED_SHAPE.requests - 1) * raw.CLIENT_BIDI_STEP
+	testing.expect_value(t, inject_stream(t, p, last, 0, one[:], false), quic.Connection_Error.None)
+	testing.expect_value(t, p.server.streams.held[.Recv], 1)
+	past := inject_stream(t, p, last + raw.CLIENT_BIDI_STEP, 0, one[:], false)
+	testing.expect(t, past != .None, "a stream past the limit was accepted")
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Failed)
+	testing.expect_value(t, p.server.fail_code, u64(0x4))
+}
+
+@(test)
+conn_a_backed_connection_grants_a_stream_again_when_one_is_reaped :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	store := test_stream_store(256)
+	defer test_stream_store_free(store)
+	memory: []u8
+	p := backed_pair(t, test_store_windows(store), BACKED_SHAPE, &memory)
+	defer _ = mem.free_bytes(memory)
+	defer close_pair(p)
+
+	resident := backed_resident(BACKED_SHAPE)
+	idle := budget.block_pool_out(&store.pool)
+	bulk_transfer(t, p)
+
+	for _ in 0 ..< RAW_ROUNDS {
+		pair_round(t, p)
+	}
+
+	requests := u64(BACKED_SHAPE.requests)
+	testing.expect_value(t, p.server.credit.reaped[0], u64(1))
+	testing.expect_value(t, p.server.recv_streams, [2]u64{requests + 1, u64(BACKED_SHAPE.uni)})
+	testing.expect_value(t, p.client.model.max_data, p.server.model.recv_max_data)
+	testing.expect_value(t, p.server.model.recv_max_data, BACKED_SHAPE.window + BULK_BYTES)
+	testing.expect_value(t, p.server.streams.held[.Recv], 0)
+	testing.expect_value(t, p.server.streams.reserve_n, resident.blocks)
+	testing.expect_value(t, budget.block_pool_out(&store.pool), idle)
+}
+
+HOLDERS :: 16
+HOLDERS_UNSPLIT :: 21
+HOLDER_STREAMS :: 16
+HOLDER_WINDOW :: 256 * 1024
+HOLDER_CREDIT :: 4 << 20
+HOLDER_BLOCKS :: HOLDER_STREAMS * (HOLDER_WINDOW / quic.POOL_BLOCK - 1)
+HOLDER_STORE :: 83_707
+HOLDER_RINGS :: 512
+HOLDER_SPLIT :: Test_Shard_Cut{HOLDER_STORE, HOLDER_RINGS, 4, HOLDER_STORE, HOLDER_WINDOW}
+HOLDER_CACHED :: Test_Shard_Cut{HOLDER_STORE, HOLDER_RINGS, 4, 0, HOLDER_WINDOW}
+HOLDER_WHOLE :: Test_Shard_Cut{HOLDER_STORE, HOLDER_RINGS, 1, HOLDER_STORE, HOLDER_WINDOW}
+HOLDER_SPARE :: 2 * HOLDER_STREAMS
+VICTIM_CHUNK :: quic.POOL_BLOCK
+VICTIM_WRITE :: HOLDER_SPARE * quic.POOL_BLOCK
+VICTIM_BYTES :: 2 * VICTIM_WRITE
+VICTIM_ROUNDS :: 4096
+
+Holder_Result :: struct {
+	idle, used, reach, most, discarded: int,
+	upload:                             quic.Connection_Error,
+	completed:                          bool,
+}
+
+holders_run :: proc(
+	t: ^testing.T,
+	cut: Test_Shard_Cut,
+	holders: int,
+	shape: Maybe(Backed_Shape) = nil,
+) -> Holder_Result {
+	store := test_shard_store(cut)
+	defer test_shard_store_free(store)
+	pairs := make([]^Pair, holders + 1)
+	defer delete(pairs)
+	memories := make([][]u8, holders + 1)
+	defer delete(memories)
+	result := Holder_Result{reach = test_shard_reach(store, 0)}
+
+	defer for memory in memories {
+		_ = mem.free_bytes(memory)
+	}
+
+	defer for p in pairs {
+		close_pair(p)
+	}
+
+	for &p, index in pairs {
+		windows := test_shard_windows(store, 0)
+
+		if backed, owned := shape.?; owned {
+			p = backed_pair(t, windows, backed, &memories[index])
+			continue
+		}
+
+		limits := quic.Recovery_Limits {
+			max_data = HOLDER_CREDIT,
+			max_stream_data = HOLDER_WINDOW,
+			max_streams = 100,
+			recv_max_data = HOLDER_CREDIT,
+			recv_max_stream_data = HOLDER_WINDOW,
+			recv_max_streams = 100,
+		}
+		p = open_pair(t, limits, false, windows)
+		settle(t, p)
+	}
+
+	result.idle = test_shard_used(store)
+	packet: [quic.K_MIN_INITIAL_DATAGRAM]u8
+
+	for p in pairs[1:] {
+		if backed, owned := shape.?; owned {
+			backed_hold(t, p, backed)
+			result.most = max(result.most, p.server.streams.held[.Recv])
+			continue
+		}
+
+		hold := raw.hold_blocks(HOLDER_STREAMS, HOLDER_WINDOW, HOLDER_CREDIT)
+		testing.expect_value(t, raw.hold_frames(hold), HOLDER_BLOCKS)
+
+		for !raw.hold_done(hold) {
+			n, _ := raw.hold_packet(p.client, &hold, packet[:], HOLDER_STREAMS)
+			accepted := quic.ingest(p.server, us(p.link.now), p.server.model.path, packet[:n])
+
+			if accepted != .None {
+				testing.expect_value(t, accepted, quic.Connection_Error.Discarded)
+				result.discarded += 1
+			}
+		}
+
+		testing.expect(t, quic.established(p.server), p.server.reason)
+		result.most = max(result.most, p.server.streams.held[.Recv])
+	}
+
+	result.used = test_shard_used(store)
+	_, owned := shape.?
+	result.upload, result.completed = victim_exchange(
+		t,
+		pairs[0],
+		VICTIM_CHUNK if owned else VICTIM_WRITE,
+	)
+	return result
+}
+
+victim_exchange :: proc(t: ^testing.T, p: ^Pair, write: int) -> (quic.Connection_Error, bool) {
+	storage: [VICTIM_WRITE]u8
+	chunk := storage[:write]
+	uploaded, arrived, answered, returned := 0, 0, 0, 0
+	asked, done := false, false
+
+	for round := 0; round < VICTIM_ROUNDS && !done; round += 1 {
+		for uploaded < VICTIM_BYTES {
+			wrote, e := quic.write(p.client, 0, chunk[:], uploaded + len(chunk) == VICTIM_BYTES)
+
+			if e == .Flow_Control {
+				break
+			}
+
+			if e != .None {
+				return e, false
+			}
+
+			uploaded += wrote
+		}
+
+		for !asked {
+			n, fin, e := quic.read(p.server, 0, chunk[:])
+			testing.expect_value(t, e, quic.Connection_Error.None)
+			arrived += n
+			asked = fin
+
+			if n == 0 {
+				break
+			}
+		}
+
+		for asked && answered < VICTIM_BYTES {
+			wrote, e := quic.write(p.server, 0, chunk[:], answered + len(chunk) == VICTIM_BYTES)
+
+			if e == .Flow_Control {
+				break
+			}
+
+			if e != .None {
+				return e, false
+			}
+
+			answered += wrote
+		}
+
+		for !done {
+			n, fin, e := quic.read(p.client, 0, chunk[:])
+			testing.expect_value(t, e, quic.Connection_Error.None)
+			returned += n
+			done = fin
+
+			if n == 0 {
+				break
+			}
+		}
+
+		pair_round(t, p)
+	}
+
+	testing.expect_value(t, arrived, uploaded)
+	testing.expect_value(t, returned, answered)
+	return .None, done && arrived == VICTIM_BYTES && returned == VICTIM_BYTES
+}
+
+@(test)
+conn_sixteen_backed_holders_leave_the_store_to_a_victim :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 300 * time.Second)
+	Run :: struct {
+		cut:   Test_Shard_Cut,
+		shape: Backed_Shape,
+		held:  int,
+	}
+
+	for run in ([]Run {
+		{HOLDER_SPLIT, SHAPE_S, 3},
+		{HOLDER_SPLIT, SHAPE_M, 14},
+		{HOLDER_SPLIT, SHAPE_L, 255},
+		{HOLDER_CACHED, SHAPE_M, 14},
+		{HOLDER_WHOLE, SHAPE_M, 14},
+	}) {
+		result := holders_run(t, run.cut, HOLDERS, run.shape)
+		resident := backed_resident(run.shape)
+		testing.expect_value(t, result.idle, (HOLDERS + 1) * quic.STREAM_FLOOR_BLOCKS)
+		testing.expect_value(t, result.used, result.idle)
+		testing.expect_value(t, result.most, run.held)
+		testing.expect(t, result.most <= resident.blocks, "a holder held more than its resident part")
+		testing.expect_value(t, result.discarded, 0)
+		testing.expect_value(t, result.upload, quic.Connection_Error.None)
+		testing.expectf(t, result.completed, "the victim did not finish: %v", run)
+	}
+}
+
+@(test)
+conn_holders_without_a_resident_part_take_what_their_worker_reaches :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 300 * time.Second)
+	floors := 2 * quic.STREAM_FLOOR_BLOCKS
+
+	split := holders_run(t, HOLDER_SPLIT, HOLDERS)
+	testing.expect_value(t, split.idle, (HOLDERS + 1) * floors)
+	testing.expect_value(t, split.reach, 2 * (HOLDER_STORE / 5) + HOLDER_STORE % 5)
+	testing.expect(t, split.reach - split.used < HOLDER_SPARE, "blocks were left in reach")
+	testing.expect_value(t, split.most, HOLDER_BLOCKS)
+	testing.expect(t, split.discarded > 0, "every packet found its blocks")
+	testing.expect_value(t, split.upload, quic.Connection_Error.Capacity)
+	testing.expect(t, !split.completed)
+
+	cached := holders_run(t, HOLDER_CACHED, HOLDERS)
+	testing.expect(t, cached.reach > HOLDERS * HOLDER_BLOCKS, "sixteen holders reach the whole store")
+	testing.expect_value(t, cached.used, cached.idle + HOLDERS * HOLDER_BLOCKS)
+	testing.expect_value(t, cached.discarded, 0)
+	testing.expect_value(t, cached.upload, quic.Connection_Error.None)
+	testing.expect(t, cached.completed, "the victim did not finish beside sixteen holders")
+
+	drained := holders_run(t, HOLDER_CACHED, HOLDERS_UNSPLIT)
+	testing.expect(t, drained.reach - drained.used < HOLDER_SPARE, "blocks were left in reach")
+	testing.expect(t, drained.discarded > 0, "every packet found its blocks")
+	testing.expect_value(t, drained.upload, quic.Connection_Error.Capacity)
+	testing.expect(t, !drained.completed)
 }

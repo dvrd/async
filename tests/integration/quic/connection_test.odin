@@ -271,6 +271,7 @@ open_pair :: proc(
 	raise_stream_limits := false,
 	zero_client_cid := false,
 	server_windows: ^quic.Stream_Windows = nil,
+	server_streams := [2]u64{},
 ) -> ^Pair {
 	p := new(Pair)
 	p.flight = build_flight(t)
@@ -309,6 +310,7 @@ open_pair :: proc(
 				limits = limits,
 				windows = windows if server_windows == nil else server_windows^,
 				raise_stream_limits = raise_stream_limits,
+				recv_streams = server_streams,
 				max_datagram = 1200,
 				full_size = full_size,
 			},

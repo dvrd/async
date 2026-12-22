@@ -155,6 +155,7 @@ Connection_Config :: struct {
 	limits:              Recovery_Limits,
 	windows:             Stream_Windows,
 	raise_stream_limits: bool,
+	recv_streams:        [2]u64,
 	max_datagram:        int,
 	full_size:           bool,
 }
@@ -303,6 +304,7 @@ Connection :: struct {
 	max_data_dirty:                              bool,
 	raise_stream_limits:                         bool,
 	recv_streams:                                [2]u64,
+	credit:                                      Credit,
 	max_streams_dirty:                           [2]bool,
 	data_blocked_at:                             u64,
 	data_blocked, data_blocked_dirty:            bool,
@@ -592,15 +594,23 @@ connection_init :: proc(c: ^Connection, cfg: Connection_Config) -> (result: Conn
 		return map_recovery(err)
 	}
 
-	if err := pool_setup(c, cfg.windows, cfg.limits.recv_max_data); err != .None {
+	streams, valid := credit_stream_limits(cfg.recv_streams, cfg.limits.recv_max_streams)
+	setup := Connection_Error.Invalid
+
+	if valid {
+		setup = pool_setup(c, cfg.windows, cfg.limits.recv_max_data, streams)
+	}
+
+	if setup != .None {
 		recovery_destroy(&c.model)
 		handshake_fail(&c.hs)
 		c.reason = "stream windows"
-		return err
+		return setup
 	}
 
 	c.raise_stream_limits = cfg.raise_stream_limits
-	c.recv_streams = cfg.limits.recv_max_streams
+	c.recv_streams = streams
+	c.credit = { window = cfg.limits.recv_max_data }
 	c.initialized = true
 	return .None
 }
@@ -846,6 +856,7 @@ read :: proc(c: ^Connection, id: u64, dst: []u8) -> (int, bool, Connection_Error
 		}
 
 		buf.recv_base += u64(n)
+		assert(credit_covered(c), "a connection grants credit it holds no blocks for")
 		if released {
 			buf.recv_credit += u64(n)
 			if buf.recv_fin || buf.recv_reset {
@@ -1544,6 +1555,10 @@ ingest_datagram :: proc(
 		}
 
 		if !fits {
+			when ODIN_TEST {
+				assert(!credit_backed(c), "a packet inside its credit was discarded")
+			}
+
 			return .Discarded
 		}
 	}
@@ -2047,7 +2062,13 @@ stream_room_for :: proc(c: ^Connection, parsed: ^Parsed) -> bool {
 	records := c.used_count + wanted <= STREAM_RESIDENT
 	streams := c.model.live_streams + wanted <= len(c.model.streams)
 
-	return records && streams || stream_extension_take(c)
+	room := records && streams || stream_extension_take(c)
+
+	when ODIN_TEST {
+		assert(room || !credit_backed(c), "a backed connection lacks a record its limits allow")
+	}
+
+	return room
 }
 
 records_reserve :: proc(c: ^Connection, wanted: int) -> bool {
@@ -2111,6 +2132,10 @@ open_local :: proc(c: ^Connection, id: u64) -> (^Buf, Connection_Error) {
 
 	if id >> 2 > next {
 		return nil, .Stream_Order
+	}
+
+	if buf == nil && !credit_opens(c, id) {
+		return nil, .Capacity
 	}
 
 	if buf == nil {
@@ -2242,7 +2267,9 @@ reap :: proc(c: ^Connection) {
 
 		win_clear(c, b, .Send)
 		win_clear(c, b, .Recv)
+		c.credit.reaped[b.id & 3] += 1
 		release_record(c, b)
+		assert(credit_covered(c), "a connection grants credit it holds no blocks for")
 	}
 
 	c.reap_count = 0
@@ -2731,6 +2758,10 @@ stream_fits_recv :: proc(
 
 	if end - base > u64(c.streams.window[.Recv]) {
 		return false, false
+	}
+
+	if credit_backed(c) {
+		return true, false
 	}
 
 	missing := win_missing(c, buf, .Recv, max(f.offset, base), end)

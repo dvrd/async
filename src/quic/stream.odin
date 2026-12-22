@@ -18,6 +18,7 @@ Adopt_Config :: struct {
 	peer_bidi_streams, peer_uni_streams:                              u64,
 	windows:                                                          Stream_Windows,
 	raise_stream_limits:                                              bool,
+	recv_streams:                                                     [2]u64,
 	cid_shard:                                                        Maybe(u8),
 }
 
@@ -111,7 +112,14 @@ adopt_established :: proc(
 		return map_recovery(e)
 	}
 
-	if e := pool_setup(c, cfg.windows, cfg.limits.recv_max_data); e != .None {
+	streams, valid := credit_stream_limits(cfg.recv_streams, cfg.limits.recv_max_streams)
+
+	if !valid {
+		recovery_destroy(&c.model)
+		return .Invalid
+	}
+
+	if e := pool_setup(c, cfg.windows, cfg.limits.recv_max_data, streams); e != .None {
 		recovery_destroy(&c.model)
 		return e
 	}
@@ -122,7 +130,8 @@ adopt_established :: proc(
 	c.model.has_path = true
 	c.raise_stream_limits = cfg.raise_stream_limits
 	c.cid_shard = cfg.cid_shard
-	c.recv_streams = cfg.limits.recv_max_streams
+	c.recv_streams = streams
+	c.credit = { window = cfg.limits.recv_max_data }
 	c.directional_limits = cfg.directional_limits
 	c.peer_bidi_local = cfg.peer_bidi_local
 	c.peer_bidi_remote = cfg.peer_bidi_remote
@@ -415,11 +424,6 @@ receive_stream :: proc(c: ^Connection, f: Stream_Frame) -> Connection_Error {
 		contiguous += u64(win_run(c, b, .Recv, PRESENT, end, int(b.recv_base + window - end), true))
 	}
 
-	if !win_reserve(c, b, .Recv, lo, end, lo <= frontier && end > frontier) {
-		c.reason = "stream receive pool"
-		return .Capacity
-	}
-
 	if e := recovery_stream_receive_admit(
 		&c.model,
 		f.id,
@@ -428,19 +432,25 @@ receive_stream :: proc(c: ^Connection, f: Stream_Frame) -> Connection_Error {
 		unique,
 		contiguous,
 		f.fin,
-	); e != .None {
-		if !c.model.closed {
-			if b.recv_held == 0 {
-				win_clear(c, b, .Recv)
-			}
-
-			c.reason = "stream receive accounting"
-			if e == .Protocol && f.fin {
-				fail(c, "final size", 0x6)
-			}
-
-			return map_recovery(e)
+	); e != .None && !c.model.closed {
+		c.reason = "stream receive accounting"
+		if e == .Protocol && f.fin {
+			fail(c, "final size", 0x6)
 		}
+
+		return map_recovery(e)
+	}
+
+	owned := credit_backed(c)
+	reserved := win_reserve(c, b, .Recv, lo, end, owned || lo <= frontier && end > frontier)
+
+	when ODIN_TEST {
+		assert(reserved || !owned, "a frame inside its credit found no block")
+	}
+
+	if !reserved {
+		c.reason = "stream receive pool"
+		return .Capacity
 	}
 
 	win_write(c, b, .Recv, lo, data)
@@ -1992,7 +2002,12 @@ pool_small :: proc(c: ^Connection, allocator: mem.Allocator) {
 #assert(1 << 7 == SMALL_BLOCK)
 #assert(1 << 10 == POOL_BLOCK)
 
-pool_setup :: proc(c: ^Connection, w: Stream_Windows, recv_max_data: u64) -> Connection_Error {
+pool_setup :: proc(
+	c: ^Connection,
+	w: Stream_Windows,
+	recv_max_data: u64,
+	recv_streams := [2]u64{},
+) -> Connection_Error {
 	send := w.send if w.send != 0 else CONNECTION_STREAM_BYTES
 	recv := w.recv if w.recv != 0 else CONNECTION_STREAM_BYTES
 
@@ -2064,6 +2079,13 @@ pool_setup :: proc(c: ^Connection, w: Stream_Windows, recv_max_data: u64) -> Con
 		if w.resident_memory == nil { return .Invalid }
 		if w.resident_bytes < own { return .Invalid }
 		if uintptr(w.resident_memory) % budget.BLOCK_ALIGNMENT != 0 { return .Invalid }
+		if recv_streams[0] > CONNECTION_STREAMS { return .Invalid }
+		if recv_streams[1] > CONNECTION_STREAMS { return .Invalid }
+
+		receivers := int(recv_streams[0] + recv_streams[1])
+
+		if credit_need(recv_max_data, receivers) > w.resident.blocks { return .Invalid }
+		if receivers > w.resident.ring_groups * POOL_RING_RECORDS { return .Invalid }
 	}
 
 	p := &c.streams
@@ -2106,6 +2128,7 @@ pool_setup :: proc(c: ^Connection, w: Stream_Windows, recv_max_data: u64) -> Con
 	}
 
 	if w.resident != {} {
+		p.quota[.Recv] = 0
 		pool_own(c, w.resident, w.resident_memory[:own])
 		return .None
 	}
@@ -2365,6 +2388,8 @@ pool_block :: #force_inline proc(p: ^Stream_Pool, entry: u32) -> []u8 {
 }
 
 pool_take :: proc(p: ^Stream_Pool, d: Direction, frontier := false) -> u32 {
+	assert(!frontier || d == .Recv, "the reserve is the receive side's")
+
 	if p.store.pool != nil {
 		entry: u32
 
