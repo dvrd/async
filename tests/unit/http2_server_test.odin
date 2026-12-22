@@ -5105,3 +5105,69 @@ h2_driver_tunnels_follows_slots_that_a_step_regrows :: proc(t: ^testing.T) {
 	delete(d.tunnels, d.allocator)
 	h2_quarantine_end(t, &q)
 }
+
+h2_parked_tunnel_reset_case :: proc(t: ^testing.T, local: bool) {
+	f: H2_Sched
+	h2_tunnel_sched_init(&f, 3, 1)
+	defer h2_sched_destroy(&f)
+	f.linger[0] = true
+	s := f.s
+	d := &s._driver
+	holder, st := h2_sched_stream(&f, 3), h2_sched_stream(&f, 1)
+	handle := st.handle
+	h2_sched_submit(&f, 1)
+	h2_sched_pass(&f)
+	testing.expect(t, holder.sent == 16384, "stream 3 took the pool's chunk")
+	_, refused := h2_tunnel_try(&f)
+	testing.expect_value(t, refused, Error(.Pending))
+	testing.expect(t, st.pool_wait && s._pool_head == st, "the tunnel heads the pool waiters")
+	testing.expect_value(t, d.reap_count, 0)
+
+	if local {
+		h2_sched_on_task(&f, proc(f: ^H2_Sched) {
+			h2_tunnel_reset(&f.tunnel, 8)
+		})
+		testing.expect(t, st.tunnel.reset_sent, "the tunnel was reset by its host")
+	} else {
+		wire: [dynamic]u8
+		defer delete(wire)
+		h2_pool_frame(&wire, 3, 0, 1, []u8{0, 0, 0, 8})
+		fed := http2.connection_feed(&d.engine, wire[:], 1 << 20)
+		testing.expect(t, fed.error == nil && fed.consumed == len(wire))
+		testing.expect(t, st.tunnel.remote_reset, "the tunnel took its RST_STREAM")
+	}
+	testing.expect(t, st.tunnel.closed && !st.request.closed, "the request is still open")
+	testing.expect(t, st.pool_wait && s._pool_head == st, "and still heads the pool waiters")
+	testing.expect_value(t, d.reap_count, 0)
+
+	for _ in 0 ..< 4 {
+		_ = h2_driver_reap(d)
+		_ = h2_driver_engine(d)
+		h2_pool_drain(&d.engine, &f.peer, 1 << 30)
+	}
+	_, known := http2.connection_stream_output(&d.engine, handle)
+	testing.expect(t, known, "no reap takes the stream while its request waits for the pool")
+
+	h2_sched_pass(&f)
+	testing.expect(t, st.request.closed && st.request.reset, "the next outputs closed the request")
+	testing.expect(t, !st.pool_wait && s._pool_head != st, "which left the pool waiters")
+	testing.expect(t, d.reap_count == 1 && d.reap[0] == handle, "and only then asked for the reap")
+
+	for _ in 0 ..< 4 {
+		_ = h2_driver_reap(d)
+		_ = h2_driver_engine(d)
+		h2_pool_drain(&d.engine, &f.peer, 1 << 30)
+	}
+	_, known = http2.connection_stream_output(&d.engine, handle)
+	testing.expect(t, !known && d.reap_count == 0, "the stream was reaped after its request closed")
+}
+
+@(test)
+h2_server_reaps_a_tunnel_its_peer_reset_after_the_request_closed :: proc(t: ^testing.T) {
+	h2_parked_tunnel_reset_case(t, false)
+}
+
+@(test)
+h2_server_reaps_a_tunnel_its_host_reset_after_the_request_closed :: proc(t: ^testing.T) {
+	h2_parked_tunnel_reset_case(t, true)
+}

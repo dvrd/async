@@ -1184,7 +1184,6 @@ h2_tunnel_reset :: proc(t: ^H2_Tunnel, code: u32) {
 	_ = http2.connection_reset(&d.engine, state.handle, http2.Error_Code(code))
 	state.reset_sent, state.closed = true, true
 	h2_input_discard(d, &state.input)
-	h2_driver_remember(d, state.handle)
 }
 
 h2_tunnel_readable :: proc(t: ^H2_Tunnel) -> (bytes: int, remote_fin: bool) {
@@ -3031,7 +3030,6 @@ h2_tunnel_event :: proc(
 		state.remote_reset, state.closed = true, true
 		state.reset_code = u32(value.code)
 		h2_input_discard(d, &state.input)
-		h2_driver_remember(d, state.handle)
 	}
 
 	return .Release
