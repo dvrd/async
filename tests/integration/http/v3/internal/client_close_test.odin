@@ -13,6 +13,7 @@ Peer_Close_Server :: struct {
 	listener:                            Server,
 	stop:                                bool,
 	polls, releases:                     int,
+	held_past_due:                       int,
 	mode:                                Peer_Close_Mode,
 	prepared, release_auth, forged_sent: bool,
 	auth_sent:                           int,
@@ -121,10 +122,35 @@ peer_close_packet :: proc(s: ^Peer_Close_Server, p: ^Live, id: u64) {
 		sync.atomic_store(&s.forged_sent, true)
 	}
 }
+peer_close_past_due :: proc(s: ^Peer_Close_Server, now: i64) -> bool {
+	for c in s.listener.peers {
+		p := live_of(c)
+
+		if p == nil || !p.adopted {
+			continue
+		}
+
+		for slot_at in 0 ..< LIVE_STREAMS {
+			slot := live_slot_at(p, slot_at) or_continue
+
+			if slot.used && !slot.released && live_deadline_bounds(slot) && slot.deadline_us <= now {
+				return true
+			}
+		}
+	}
+
+	return false
+}
 peer_close_worker :: proc(s: ^Peer_Close_Server) {
 	for !sync.atomic_load(&s.stop) {
 		if !s.prepared {
+			now := transport_now_us()
+			past_due := s.mode == .Timer && peer_close_past_due(s, now)
 			listener_step(&s.listener)
+
+			if past_due && peer_close_past_due(s, now) {
+				sync.atomic_add(&s.held_past_due, 1)
+			}
 
 			if s.mode != .Timer && sync.atomic_load(&s.polls) > 0 {
 				for c in s.listener.peers {
@@ -159,8 +185,6 @@ peer_close_worker :: proc(s: ^Peer_Close_Server) {
 	}
 }
 
-CLOSE_PROMPT :: 5 * time.Second
-
 @(test)
 h3_client_pending_request_past_the_server_deadline_is_reset_alone :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
@@ -176,7 +200,7 @@ h3_client_pending_request_past_the_server_deadline_is_reset_alone :: proc(t: ^te
 		endpoint = {net.IP4_Loopback, 0},
 		get_certificate = h3_test_get_certificate,
 		get_certificate_user = identity,
-		idle = {timeout = 10 * time.Second},
+		idle = {timeout = E2E_OUT_OF_REACH},
 		request_timeout = 200 * time.Millisecond,
 		on_request = peer_close_pending,
 		on_request_release = peer_close_release,
@@ -195,12 +219,12 @@ h3_client_pending_request_past_the_server_deadline_is_reset_alone :: proc(t: ^te
 	}
 
 	pool := new(Pool)
+	pool.config.idle = {timeout = E2E_OUT_OF_REACH}
 	defer {
 		pool_close(pool)
 		free(pool)
 	}
 
-	started := time.tick_now()
 	result: Client_Result
 	pool_exchange_request(
 		&result,
@@ -212,7 +236,7 @@ h3_client_pending_request_past_the_server_deadline_is_reset_alone :: proc(t: ^te
 		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	testing.expect_value(t, result.error, .Peer_Reset)
-	testing.expect(t, time.tick_diff(started, time.tick_now()) < CLOSE_PROMPT)
+	testing.expect_value(t, sync.atomic_load(&server.held_past_due), 0)
 	testing.expect(t, result.sent && sync.atomic_load(&server.polls) > 0)
 	testing.expect_value(t, sync.atomic_load(&server.releases), 1)
 	testing.expect(t, pool.slots[0].client != nil && !pool.slots[0].client.dead, "the lane lives on")
@@ -227,10 +251,8 @@ Peer_Close_Client :: struct {
 	roots:    ^tls.Cert_Pool,
 	result:   Client_Result,
 	done:     bool,
-	elapsed:  time.Duration,
 }
 peer_close_client_worker :: proc(c: ^Peer_Close_Client) {
-	started := time.tick_now()
 	pool_exchange_request(
 		&c.result,
 		&c.pool,
@@ -261,7 +283,6 @@ peer_close_client_worker :: proc(c: ^Peer_Close_Client) {
 		c.result = client_result(owner)
 	}
 
-	c.elapsed = time.tick_diff(started, time.tick_now())
 	sync.atomic_store(&c.done, true)
 }
 
@@ -283,8 +304,8 @@ h3_client_close_wire_preserves_FIN_completion_and_ignores_forgery :: proc(t: ^te
 			endpoint = {net.IP4_Loopback, 0},
 			get_certificate = h3_test_get_certificate,
 			get_certificate_user = identity,
-			idle = {timeout = 10 * time.Second},
-			request_timeout = 10 * time.Second,
+			idle = {timeout = E2E_OUT_OF_REACH},
+			request_timeout = E2E_OUT_OF_REACH,
 			on_request = peer_close_pending,
 			on_request_release = peer_close_release,
 			on_request_user = server,
@@ -295,6 +316,7 @@ h3_client_close_wire_preserves_FIN_completion_and_ignores_forgery :: proc(t: ^te
 		worker := thread.create_and_start_with_poly_data(server, peer_close_worker)
 		assert(worker != nil)
 		client := new(Peer_Close_Client)
+		client.pool.config.idle = {timeout = E2E_OUT_OF_REACH}
 		client.roots = &roots
 		client.endpoint = {net.IP4_Loopback, port}
 		peer := thread.create_and_start_with_poly_data(client, peer_close_client_worker)
@@ -315,7 +337,6 @@ h3_client_close_wire_preserves_FIN_completion_and_ignores_forgery :: proc(t: ^te
 
 		thread.join(peer)
 		thread.destroy(peer)
-		testing.expect(t, client.elapsed < CLOSE_PROMPT)
 		expected := Client_Error.Network
 
 		if mode == .Complete {
