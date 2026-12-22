@@ -391,7 +391,9 @@ deliver :: proc(p: ^Pair, until: i64) -> quic.Connection_Error {
 }
 
 settle :: proc(t: ^testing.T, p: ^Pair) {
-	sent_ok :: proc(e: quic.Connection_Error) -> bool {return e == .None || e == .Congestion}
+	sent_ok :: proc(e: quic.Connection_Error) -> bool {
+		return e == .None || e == .Congestion || e == .Capacity
+	}
 	for _ in 0 ..< 256 {
 		if quic.established(p.client) && quic.established(p.server) && p.link.stats.packets == 0 {
 			cn, ce := post(p, p.client, {})
@@ -418,6 +420,13 @@ settle :: proc(t: ^testing.T, p: ^Pair) {
 		}
 	}
 	testing.expect(t, false, "settle")
+}
+
+flight_earn :: proc(t: ^testing.T, p: ^Pair, c: ^quic.Connection) {
+	testing.expect_value(t, quic.queue_ping(c), quic.Connection_Error.None)
+	settle(t, p)
+	testing.expect(t, quic.flight_earned(c), "an acknowledged PING earned no flight")
+	testing.expect(t, c.flight == nil)
 }
 
 pace :: proc(p: ^Pair) -> bool {
@@ -906,6 +915,7 @@ conn_pto_probe_goes_out_with_every_packet_slot_in_flight :: proc(t: ^testing.T) 
 	p := open_pair(t, wide_limits(), false, {send = 256 * 1024, recv = 1 << 20, allocator = context.allocator})
 	defer close_pair(p)
 	settle(t, p)
+	flight_earn(t, p, p.client)
 	data := make([]u8, 1 << 20)
 	defer delete(data)
 	written := 0
@@ -1588,6 +1598,79 @@ conn_a_peer_that_sends_but_never_acknowledges_expires_like_a_silent_one :: proc(
 }
 
 @(test)
+conn_a_connection_that_gave_its_flight_back_expires_by_its_oldest_unacknowledged_packet :: proc(
+	t: ^testing.T,
+) {
+	U :: quic.MICROS
+	PERIOD :: 1000
+	PING_EVERY :: 300
+	APP :: int(quic.Space.Application)
+	store := test_stream_store(64)
+	defer test_stream_store_free(store)
+	p := open_pair(t, wide_limits(), false, test_store_windows(store))
+	settle(t, p)
+	s := p.server
+	testing.expect(t, quic.flight_earned(s), "the acknowledged HANDSHAKE_DONE earned no flight")
+	start := i64(p.link.now) + 1
+	clock: quic.Idle_State
+	assert(quic.idle_configure(&clock, PERIOD, 0, start))
+	assert(quic.configure_timing(s, clock) == .None)
+	packet: [1200]u8
+
+	for k in 0 ..= quic.FLOOR_PACKETS {
+		_, we := quic.write(s, 1, []u8{u8(k)}, false)
+		testing.expect_value(t, we, quic.Connection_Error.None)
+		n, pe := quic.pump(s, start * U, packet[:])
+		testing.expect(t, n > 0 && pe == .None)
+	}
+
+	testing.expect(t, s.flight != nil, "a packet past the floor took no flight")
+	testing.expect_value(t, s.model.order_n[APP], quic.FLOOR_PACKETS + 1)
+	deadline := (start + PERIOD) * U
+	now := start * U
+	ping_at := now + PING_EVERY * U
+	gave_back: i64
+	last: quic.Connection_Error
+
+	for _ in 0 ..< 256 {
+		if s.phase != .Established {
+			break
+		}
+
+		timer := quic.connection_timer(s, now)
+		testing.expect(t, timer.armed && timer.at <= deadline, "no timer by the acknowledgment deadline")
+
+		if timer.at > ping_at {
+			now = ping_at
+			ping_at += PING_EVERY * U
+			silent_ping(t, p, now)
+			continue
+		}
+
+		now = max(now, timer.at)
+		_, last = quic.connection_on_timeout(s, now, packet[:])
+
+		if gave_back == 0 && s.flight == nil && s.phase == .Established {
+			gave_back = now
+			testing.expect_value(t, s.model.pto_count, quic.K_PERSISTENT_CONGESTION_THRESHOLD)
+			testing.expect(t, s.model.order_n[APP] >= 1, "nothing was sent again from the floor")
+			held := s.model.packets[APP][s.model.order_slot[APP][0]]
+			testing.expect(t, held.sent_at == now, "a packet sent before the flight went back is held")
+			testing.expect(t, s.unacked_held && s.unacked_since == start * U)
+		}
+	}
+
+	testing.expect(t, gave_back > start * U && gave_back < deadline, "the flight never went back")
+	testing.expect_value(t, last, quic.Connection_Error.Closed)
+	testing.expect_value(t, s.phase, quic.Connection_Phase.Closed)
+	testing.expect_value(t, s.reason, "no acknowledgment")
+	testing.expect_value(t, now, deadline)
+	testing.expect(t, s.idle.last_activity > start * U, "the PINGs had restarted the idle timer")
+	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
+	close_pair(p)
+}
+
+@(test)
 conn_an_idle_connection_with_nothing_outstanding_has_no_acknowledgment_deadline :: proc(t: ^testing.T) {
 	U :: quic.MICROS
 	PERIOD :: 1000
@@ -2115,7 +2198,7 @@ conn_handshake_ack_leaves_application_frames_unacknowledged :: proc(t: ^testing.
 	testing.expect_value(t, ce, .None)
 	testing.expect(t, p.client.model.spaces[1].next_send > 0, "the client sent no Handshake packet")
 	testing.expect_value(t, p.client.model.spaces[2].next_send, 0)
-	testing.expect(t, quic.flight_take(p.client))
+	testing.expect(t, quic.flight_claim(p.client))
 	p.client.flight.app_pkts[0] = {
 		active      = true,
 		number      = 0,
@@ -3077,6 +3160,7 @@ conn_burst_is_limited_to_the_initial_window :: proc(t: ^testing.T) {
 	p := open_pair(t, wide_limits(), true, bulk_windows())
 	defer close_pair(p)
 	settle(t, p)
+	flight_earn(t, p, p.client)
 	m := &p.client.model
 	m.congestion_window = 64 * 1200
 	m.ssthresh = i64(m.congestion_window)
@@ -3897,6 +3981,7 @@ conn_journal_holds_the_frames_of_every_packet_in_flight :: proc(t: ^testing.T) {
 	p := open_pair(t, limits, false, bulk_windows())
 	defer close_pair(p)
 	settle(t, p)
+	flight_earn(t, p, p.client)
 	STREAMS :: 100
 	body: [40]u8
 
@@ -3968,6 +4053,7 @@ conn_full_journal_holds_stream_data_back :: proc(t: ^testing.T) {
 	p := open_pair(t, limits, false, bulk_windows())
 	defer close_pair(p)
 	settle(t, p)
+	flight_earn(t, p, p.client)
 	STREAMS :: 99
 	ROUNDS :: 2 * quic.TX_FRAMES / STREAMS + 1
 	body: [4]u8

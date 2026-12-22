@@ -225,6 +225,9 @@ Connection :: struct {
 	tx:                                          []Tx_Packet,
 	tx_order_pn:                                 []u64,
 	tx_order_slot:                               []u16,
+	flight_earn_from:                            u64,
+	unacked_since:                               i64,
+	unacked_held:                                bool,
 	flight_pool:                                 ^budget.Block_Pool,
 	flight_allocator:                            mem.Allocator,
 	model_streams:                               [STREAM_RESIDENT]Recovery_Stream,
@@ -1046,11 +1049,28 @@ ack_deadline :: proc(c: ^Connection) -> (at: i64, armed: bool) {
 		return 0, false
 	}
 
+	oldest, held := ack_eliciting_oldest(c)
+
+	if !held {
+		return 0, false
+	}
+
+	if c.unacked_held {
+		oldest = min(oldest, c.unacked_since)
+	}
+
+	return idle_saturating_add(oldest, period), true
+}
+
+ack_eliciting_oldest :: proc(c: ^Connection) -> (sent_at: i64, held: bool) {
+	m := &c.model
+	space := int(Space.Application)
+
 	for k in 0 ..< m.order_n[space] {
 		p := &m.packets[space][m.order_slot[space][k]]
 
 		if p.ack_eliciting {
-			return idle_saturating_add(p.sent_at, period), true
+			return p.sent_at, true
 		}
 	}
 
@@ -1123,7 +1143,7 @@ connection_on_timeout :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Conn
 	}
 
 	lost: [CONNECTION_PACKETS]u64
-	lost_n, _, err := recovery_on_timeout(&c.model, now, lost[:], connection_confirmed(c))
+	lost_n, kind, err := recovery_on_timeout(&c.model, now, lost[:], connection_confirmed(c))
 
 	if err == .Invalid_Input || err == .Invalid_State {
 		return 0, .Not_Ready
@@ -1133,9 +1153,20 @@ connection_on_timeout :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Conn
 		return 0, map_recovery(err)
 	}
 
+	demoted := kind == .Probe && due.space == .Application && flight_silent(c)
+
+	if demoted {
+		lost_n += recovery_abandon_application(&c.model, now, lost[lost_n:])
+	}
+
 	app_lost := lost[:lost_n] if due.space == .Application else nil
 	journal_lost(c, app_lost)
 	post_handshake_lost(c, app_lost)
+
+	if demoted {
+		flight_demote(c)
+	}
+
 	if due.space == .Application {
 		retry_oldest(c)
 		if c.role == .Client && !c.seen_done {
@@ -1164,6 +1195,10 @@ take_ack :: proc(
 
 	if space == .Application {
 		acknowledge_tx(c, parsed^)
+	}
+
+	defer if space == .Application && c.unacked_held && flight_earned(c) {
+		c.unacked_held = false
 	}
 
 	peer_delay := ack_sample_delay(c, space, parsed^)

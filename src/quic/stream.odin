@@ -934,6 +934,22 @@ flight_take :: proc(c: ^Connection) -> bool {
 		return true
 	}
 
+	if !flight_earned(c) {
+		return false
+	}
+
+	return flight_claim(c)
+}
+
+flight_earned :: proc(c: ^Connection) -> bool {
+	app := &c.model.spaces[int(Space.Application)]
+	assert(app.acked_eliciting_end <= app.next_send)
+
+	return app.acked_eliciting_end > c.flight_earn_from
+}
+
+flight_claim :: proc(c: ^Connection) -> bool {
+	assert(c.flight == nil)
 	flight := flight_block_take(c)
 
 	if flight == nil {
@@ -1003,6 +1019,49 @@ flight_adopt :: proc(c: ^Connection, flight: ^Connection_Flight) {
 	c.tx = flight.tx[:]
 	c.tx_order_pn = flight.tx_order_pn[:]
 	c.tx_order_slot = flight.tx_order_slot[:]
+}
+
+flight_silent :: proc(c: ^Connection) -> bool {
+	m := &c.model
+
+	if m.pto_count < K_PERSISTENT_CONGESTION_THRESHOLD {
+		return false
+	}
+
+	if c.flight == nil && !flight_earned(c) {
+		return false
+	}
+
+	c.flight_earn_from = m.spaces[int(Space.Application)].next_send
+	assert(!flight_earned(c))
+
+	if c.flight == nil {
+		return false
+	}
+
+	if at, held := ack_eliciting_oldest(c); held && (!c.unacked_held || at < c.unacked_since) {
+		c.unacked_since = at
+		c.unacked_held = true
+	}
+
+	return true
+}
+
+flight_demote :: proc(c: ^Connection) {
+	space := int(Space.Application)
+	assert(c.flight != nil)
+	assert(!flight_earned(c))
+	assert(c.model.order_n[space] == 0, "a packet outlived the flight that held its record")
+	assert(c.model.packet_active[space] == 0, "a packet outlived the flight that held its record")
+	assert(c.tx_used == 0, "a journal entry outlived its packet")
+
+	for p in c.flight.app_pkts {
+		assert(!p.active, "a record given back in use")
+	}
+
+	flight_give(c)
+	assert(c.flight == nil)
+	assert(len(c.model.packets[space]) == FLOOR_PACKETS)
 }
 
 flight_settle :: proc(c: ^Connection) {

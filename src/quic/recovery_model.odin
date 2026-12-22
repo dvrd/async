@@ -118,6 +118,7 @@ Recovery_Space_State :: struct {
 	next_send:             u64,
 	largest_acked:         u64,
 	has_largest_acked:     bool,
+	acked_eliciting_end:   u64,
 	largest_recv:          u64,
 	has_largest_recv:      bool,
 	largest_recv_at:       i64,

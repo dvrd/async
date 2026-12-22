@@ -1192,6 +1192,7 @@ conn_flight_is_held_only_while_packets_are_in_flight :: proc(t: ^testing.T) {
 	testing.expect(t, p.client.flight == nil && p.server.flight == nil, "an idle pair holds no flight")
 	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
 	testing.expect_value(t, budget.block_pool_out(&store.rings), 2)
+	flight_earn(t, p, p.client)
 	floor_fill(t, p, p.client, 0, {})
 	testing.expect(t, p.client.flight == nil, "the packets inside the floor took a flight")
 	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
@@ -1273,85 +1274,192 @@ floor_due :: proc(p: ^Pair, c: ^quic.Connection, plan: sim.Plan) -> bool {
 	return true
 }
 
+Floor_Transfer :: struct {
+	p:             ^Pair,
+	id:            u64,
+	data, got:     []u8,
+	plan:          sim.Plan,
+	written, read: int,
+	run:           Floor_Run,
+}
+
+floor_step :: proc(t: ^testing.T, x: ^Floor_Transfer) -> bool {
+	APP :: int(quic.Space.Application)
+	assert(len(x.got) == len(x.data))
+	p := x.p
+	c, s := p.client, p.server
+
+	for x.written < len(x.data) {
+		n := min(quic.stream_send_room(s, x.id), len(x.data) - x.written, 4096)
+
+		if n == 0 {
+			break
+		}
+
+		last := x.written + n == len(x.data)
+		wn, e := quic.write(s, x.id, x.data[x.written:x.written + n], last)
+
+		if e == .Flow_Control || e == .Capacity {
+			break
+		}
+
+		if !testing.expectf(t, e == .None && wn == n, "write: %d of %d, %v", wn, n, e) {
+			return false
+		}
+
+		x.written += n
+	}
+
+	floor_due(p, s, x.plan)
+	sent, ok := floor_send(t, p, s, x.plan)
+
+	if !ok {
+		return false
+	}
+
+	x.run.held ||= s.flight != nil
+	x.run.records = max(x.run.records, s.model.order_n[APP])
+
+	if !testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None) {
+		return false
+	}
+
+	for x.read < len(x.got) {
+		n, fin, e := quic.read(c, x.id, x.got[x.read:])
+		x.read += n
+		x.run.done ||= fin
+
+		if n == 0 || e != .None {
+			break
+		}
+	}
+
+	if x.read == len(x.got) && !x.run.done {
+		_, fin, _ := quic.read(c, x.id, nil)
+		x.run.done = fin
+	}
+
+	floor_due(p, c, x.plan)
+	answered, answer_ok := floor_send(t, p, c, x.plan)
+
+	if !answer_ok {
+		return false
+	}
+
+	if !testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None) {
+		return false
+	}
+
+	if sent == 0 && answered == 0 {
+		p.link.now += 1
+	}
+
+	x.run.rounds += 1
+	return true
+}
+
 floor_download :: proc(
 	t: ^testing.T,
 	p: ^Pair,
 	id: u64,
 	data, got: []u8,
 	plan: sim.Plan,
-) -> (run: Floor_Run) {
-	APP :: int(quic.Space.Application)
-	assert(len(got) == len(data))
-	c, s := p.client, p.server
-	written, read := 0, 0
+) -> Floor_Run {
+	x := Floor_Transfer{p = p, id = id, data = data, got = got, plan = plan}
 
-	for ; run.rounds < 60_000 && !run.done; run.rounds += 1 {
-		for written < len(data) {
-			n := min(quic.stream_send_room(s, id), len(data) - written, 4096)
-
-			if n == 0 {
-				break
-			}
-
-			wn, e := quic.write(s, id, data[written:written + n], written + n == len(data))
-
-			if e == .Flow_Control || e == .Capacity {
-				break
-			}
-
-			if !testing.expectf(t, e == .None && wn == n, "write: %d of %d, %v", wn, n, e) {
-				return
-			}
-
-			written += n
-		}
-
-		floor_due(p, s, plan)
-		sent, ok := floor_send(t, p, s, plan)
-
-		if !ok {
-			return
-		}
-
-		run.held ||= s.flight != nil
-		run.records = max(run.records, s.model.order_n[APP])
-
-		if !testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None) {
-			return
-		}
-
-		for read < len(got) {
-			n, fin, e := quic.read(c, id, got[read:])
-			read += n
-			run.done ||= fin
-
-			if n == 0 || e != .None {
-				break
-			}
-		}
-
-		if read == len(got) && !run.done {
-			_, fin, _ := quic.read(c, id, nil)
-			run.done = fin
-		}
-
-		floor_due(p, c, plan)
-		answered, answer_ok := floor_send(t, p, c, plan)
-
-		if !answer_ok {
-			return
-		}
-
-		if !testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None) {
-			return
-		}
-
-		if sent == 0 && answered == 0 {
-			p.link.now += 1
+	for x.run.rounds < 60_000 && !x.run.done {
+		if !floor_step(t, &x) {
+			break
 		}
 	}
 
-	return run
+	return x.run
+}
+
+silent_open :: proc(t: ^testing.T, p: ^Pair) {
+	buf := make([]u8, quic.CONNECTION_MAX_DATAGRAM)
+	defer delete(buf)
+
+	for _ in 0 ..< 256 {
+		n, _ := quic.pump(p.client, us(p.link.now), buf[:])
+
+		if n > 0 && buf[0] & 0x80 != 0 {
+			src, dst := endpoint(p.client, p)
+			testing.expect_value(t, sim.send(&p.link, src, dst, buf[:n], {}), sim.Error.None)
+		}
+
+		sn, _ := post(p, p.server, {})
+		testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+
+		if n == 0 && sn == 0 {
+			break
+		}
+	}
+
+	testing.expect(t, quic.established(p.server), "the handshake did not complete")
+	testing.expect(t, p.server.done_sent, "the server sent no HANDSHAKE_DONE")
+	testing.expect(t, !quic.flight_earned(p.server), "a 1-RTT packet of the client arrived")
+}
+
+silent_write :: proc(t: ^testing.T, s: ^quic.Connection, id: u64, bytes: int) {
+	chunk: [4096]u8
+	written := 0
+
+	for written < bytes {
+		n := min(quic.stream_send_room(s, id), bytes - written, len(chunk))
+
+		if n == 0 {
+			break
+		}
+
+		wn, e := quic.write(s, id, chunk[:n], false)
+		testing.expect(t, e == .None && wn == n)
+		written += n
+	}
+
+	testing.expect(t, written >= 4 * quic.FLOOR_PACKETS * 1200, "too little written to fill a floor")
+}
+
+silent_send :: proc(t: ^testing.T, p: ^Pair, s: ^quic.Connection) -> (cause: quic.Connection_Error) {
+	for _ in 0 ..< 2 * quic.CONNECTION_PACKETS {
+		n, e := post(p, s, {drop = true})
+		waits := e == .Congestion || e == .Capacity
+		testing.expectf(t, e == .None || waits, "post: %v, %q", e, s.reason)
+
+		if n == 0 || e != .None {
+			return e
+		}
+	}
+
+	return .None
+}
+
+silent_probe :: proc(t: ^testing.T, p: ^Pair, s: ^quic.Connection) -> bool {
+	count := s.model.pto_count
+	buf := make([]u8, quic.CONNECTION_MAX_DATAGRAM)
+	defer delete(buf)
+
+	for _ in 0 ..< 4 * quic.CONNECTION_PACKETS {
+		timer := quic.connection_timer(s, us(p.link.now))
+
+		if !testing.expect(t, timer.armed, "a connection with packets in flight has no timer") {
+			return false
+		}
+
+		p.link.now = max(p.link.now, tick_of(timer.at))
+		_, e := quic.connection_on_timeout(s, us(p.link.now), buf[:])
+
+		if e != .None && e != .Congestion && e != .Capacity {
+			return false
+		}
+
+		if s.model.pto_count > count {
+			return true
+		}
+	}
+
+	testing.expect(t, false, "no probe timeout came")
+	return false
 }
 
 floor_drain :: proc(t: ^testing.T, p: ^Pair, plan: sim.Plan) {
@@ -1452,6 +1560,200 @@ conn_a_response_past_the_floor_goes_at_floor_pace_with_no_flight_to_be_had :: pr
 }
 
 @(test)
+conn_peers_that_never_acknowledge_take_no_flight :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	APP :: int(quic.Space.Application)
+	SILENT :: 2 * TEST_STREAM_FLIGHTS
+	store := test_stream_store(512)
+	defer test_stream_store_free(store)
+	stores: [SILENT]^Test_Stream_Store
+	silent: [SILENT]^Pair
+
+	for &p, k in silent {
+		stores[k] = test_stream_store(256)
+		windows := test_store_windows(stores[k])
+		windows.store.flights = &store.flights
+		p = open_pair(t, wide_limits(), false, windows)
+		silent_open(t, p)
+		s := p.server
+		s.model.congestion_window = 1 << 20
+		silent_write(t, s, 1, 128 * 1024)
+		full := false
+		silent_send(t, p, s)
+		testing.expect(t, s.flight == nil, "a peer that acknowledged nothing was given a flight")
+
+		for s.model.pto_count < 2 * quic.K_PERSISTENT_CONGESTION_THRESHOLD {
+			if !silent_probe(t, p, s) {
+				break
+			}
+
+			waited := silent_send(t, p, s)
+			full ||= waited == .Capacity && s.model.order_n[APP] == quic.FLOOR_PACKETS
+			testing.expect(t, s.flight == nil, "a probe timeout gave a silent peer a flight")
+			testing.expect(t, s.model.order_n[APP] <= quic.FLOOR_PACKETS)
+			testing.expect_value(t, len(s.model.packets[APP]), quic.FLOOR_PACKETS)
+		}
+
+		testing.expect(t, full, "the floor never filled")
+		testing.expect_value(t, s.phase, quic.Connection_Phase.Established)
+		testing.expect(t, !quic.flight_earned(s))
+		testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
+		testing.expect_value(t, store.flights.stats.reused, 0)
+	}
+
+	honest := open_pair(t, wide_limits(), false, test_store_windows(store))
+	settle(t, honest)
+	data := make([]u8, 96 * 1024)
+	defer delete(data)
+	got := make([]u8, len(data))
+	defer delete(got)
+	floor_data(data, 7)
+	run := floor_download(t, honest, 1, data, got, {delay = 20})
+	testing.expect(t, run.done, "the honest response did not complete")
+	testing.expect(t, run.held, "the honest connection got no flight")
+	testing.expect(t, string(got) == string(data), "the honest response changed on the way")
+	floor_drain(t, honest, {delay = 20})
+	close_pair(honest)
+
+	for p, k in silent {
+		close_pair(p)
+		test_stream_store_free(stores[k])
+	}
+
+	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
+}
+
+@(test)
+conn_a_flight_holder_whose_peer_goes_silent_gives_the_flight_back_at_the_third_probe_timeout :: proc(
+	t: ^testing.T,
+) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	APP :: int(quic.Space.Application)
+	PLAN :: sim.Plan{delay = 20}
+	store := test_stream_store(512)
+	defer test_stream_store_free(store)
+	p := open_pair(t, wide_limits(), false, test_store_windows(store))
+	settle(t, p)
+	c, s := p.client, p.server
+	data := make([]u8, 192 * 1024)
+	defer delete(data)
+	got := make([]u8, len(data))
+	defer delete(got)
+	floor_data(data, 11)
+	x := Floor_Transfer{p = p, id = 1, data = data, got = got, plan = PLAN}
+
+	for x.run.rounds < 60_000 {
+		if !floor_step(t, &x) {
+			return
+		}
+
+		in_flight := s.model.order_n[APP] > quic.FLOOR_PACKETS
+		answers := p.link.stats.packets > 0
+
+		if s.flight != nil && in_flight && answers && x.read > 0 {
+			break
+		}
+	}
+
+	if !testing.expect(t, s.flight != nil && !x.run.done, "the transfer never held a flight") {
+		return
+	}
+
+	spares := store.flights.spares
+	acked := s.model.spaces[APP].largest_acked
+	window := s.model.congestion_window
+	rtt := [4]i64{s.model.latest_rtt, s.model.smoothed_rtt, s.model.rttvar, s.model.min_rtt}
+	before: [quic.CONNECTION_PACKETS]u64
+	before_n := s.model.order_n[APP]
+
+	for k in 0 ..< before_n {
+		before[k] = s.model.packets[APP][s.model.order_slot[APP][k]].number
+	}
+
+	testing.expect(t, window > quic.minimum_window(s.max_datagram))
+	silent_send(t, p, s)
+
+	for probe in 1 ..< quic.K_PERSISTENT_CONGESTION_THRESHOLD {
+		if !silent_probe(t, p, s) {
+			return
+		}
+
+		testing.expect_value(t, s.model.pto_count, probe)
+		testing.expectf(t, s.flight != nil, "the flight went back at probe timeout %d", probe)
+		testing.expect(t, quic.flight_earned(s))
+		testing.expect_value(t, store.flights.spares, spares)
+		silent_send(t, p, s)
+	}
+
+	sent_before := s.model.spaces[APP].next_send
+	if !silent_probe(t, p, s) {
+		return
+	}
+
+	testing.expect_value(t, s.model.pto_count, quic.K_PERSISTENT_CONGESTION_THRESHOLD)
+	testing.expect(t, s.flight == nil, "the flight did not go back at the third probe timeout")
+	testing.expect_value(t, store.flights.spares, spares + 1)
+	testing.expect_value(t, s.flight_earn_from, sent_before)
+	testing.expect(t, !quic.flight_earned(s), "a silent peer stayed eligible")
+	testing.expect_value(t, len(s.model.packets[APP]), quic.FLOOR_PACKETS)
+	testing.expect_value(t, len(s.tx), quic.FLOOR_FRAMES)
+	testing.expect_value(t, s.model.congestion_window, quic.minimum_window(s.max_datagram))
+	testing.expect(
+		t,
+		[4]i64{s.model.latest_rtt, s.model.smoothed_rtt, s.model.rttvar, s.model.min_rtt} == rtt,
+		"the demotion changed the RTT state",
+	)
+	testing.expect_value(t, s.phase, quic.Connection_Phase.Established)
+
+	for number in before[:before_n] {
+		testing.expect(t, quic.recovery_find_packet(&s.model, APP, number) < 0, "a retired packet is still held")
+	}
+
+	in_flight := 0
+
+	for k in 0 ..< s.model.order_n[APP] {
+		held := s.model.packets[APP][s.model.order_slot[APP][k]]
+		testing.expect(t, held.number >= sent_before, "a packet sent before the demotion is still held")
+		in_flight += held.sent_bytes
+	}
+
+	testing.expect(t, s.model.order_n[APP] >= 1, "nothing was sent again from the floor")
+	testing.expect_value(t, s.model.bytes_in_flight, in_flight)
+	silent_send(t, p, s)
+	testing.expect(t, s.flight == nil && s.model.order_n[APP] <= quic.FLOOR_PACKETS)
+	testing.expect(t, p.link.stats.packets > 0, "no packet sent before the silence was still on the way")
+	p.link.now += PLAN.delay
+	testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+	_, answered := floor_send(t, p, c, {})
+	testing.expect(t, answered)
+	testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+	testing.expect(t, s.model.spaces[APP].largest_acked > acked, "the peer acknowledged no old packet")
+	testing.expect(t, s.model.spaces[APP].largest_acked < sent_before)
+	testing.expect(t, !quic.flight_earned(s), "an acknowledgment of an old packet earned a flight")
+	testing.expect_value(t, s.model.pto_count, quic.K_PERSISTENT_CONGESTION_THRESHOLD)
+	silent_send(t, p, s)
+	testing.expect(t, s.flight == nil, "an acknowledgment of an old packet gave the flight back")
+	testing.expect(t, s.model.order_n[APP] <= quic.FLOOR_PACKETS)
+	testing.expect_value(t, store.flights.spares, spares + 1)
+
+	for x.run.rounds < 120_000 && !x.run.done {
+		if !floor_step(t, &x) {
+			return
+		}
+	}
+
+	testing.expect(t, x.run.done, "the transfer did not complete after the peer came back")
+	testing.expect(t, string(got) == string(data), "the response changed on the way")
+	testing.expect(t, quic.flight_earned(s), "an acknowledgment of a new packet earned nothing")
+	testing.expect_value(t, s.model.data_sent, u64(len(data)))
+	testing.expect_value(t, c.model.recv_data, u64(len(data)))
+	floor_drain(t, p, PLAN)
+	testing.expect(t, s.flight == nil && c.flight == nil)
+	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
+	close_pair(p)
+}
+
+@(test)
 conn_a_send_past_the_floor_with_no_flight_to_be_had_waits_for_one :: proc(t: ^testing.T) {
 	APP :: int(quic.Space.Application)
 	store := test_stream_store(64)
@@ -1465,6 +1767,7 @@ conn_a_send_past_the_floor_with_no_flight_to_be_had_waits_for_one :: proc(t: ^te
 		testing.expect_value(t, failed, nil)
 		block = taken
 	}
+	flight_earn(t, p, c)
 	floor_fill(t, p, c, 0, {})
 	testing.expect(t, c.flight == nil, "the floor's packets took a flight")
 	data: [2000]u8

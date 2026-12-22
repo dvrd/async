@@ -213,6 +213,110 @@ pto_frees_a_slot_for_its_probe_only_when_the_space_is_full :: proc(t: ^testing.T
 }
 
 @(test)
+abandon_application_retires_every_packet_and_collapses_the_window :: proc(t: ^testing.T) {
+	APP :: int(Space.Application)
+	HELD :: 5
+	h: Unit_Hold
+	unit_boot(t, &h, .Server)
+	m := &h.m
+	m.handshake_confirmed = true
+
+	for i in 0 ..< HELD {
+		m.packets[APP][i] = {
+			active        = true,
+			ack_eliciting = i != 2,
+			in_flight     = true,
+			number        = u64(34 - i),
+			sent_at       = i64(100 - i),
+			sent_bytes    = 1200,
+			path          = m.path,
+			path_epoch    = m.path_epoch,
+			stream_slot   = -1,
+		}
+		m.packet_active[APP] |= u64(1) << uint(i)
+	}
+
+	order_injected(m, APP)
+	m.spaces[APP].next_send = 35
+	m.spaces[APP].ack_eliciting_flight = HELD - 1
+	m.spaces[APP].has_loss_at = true
+	m.bytes_in_flight = HELD * 1200
+	m.live_packets = HELD
+	m.pto_count = K_PERSISTENT_CONGESTION_THRESHOLD
+	m.congestion_window = 40 * 1200
+	rtt := [4]i64{m.latest_rtt, m.smoothed_rtt, m.rttvar, m.min_rtt}
+	lost: [len(h.ap)]u64
+	n := recovery_abandon_application(m, 1000, lost[:])
+	testing.expect_value(t, n, HELD)
+	testing.expect_value(t, lost, [len(h.ap)]u64{30, 31, 32, 33, 34, 0, 0, 0})
+	testing.expect_value(t, m.order_n[APP], 0)
+	testing.expect_value(t, m.packet_active[APP], 0)
+	testing.expect_value(t, m.live_packets, 0)
+	testing.expect_value(t, m.bytes_in_flight, 0)
+	testing.expect_value(t, m.spaces[APP].ack_eliciting_flight, 0)
+	testing.expect(t, !m.spaces[APP].has_loss_at)
+
+	for p in m.packets[APP] {
+		testing.expect(t, !p.active && p.stream_slot == -1)
+	}
+
+	testing.expect_value(t, m.congestion_window, minimum_window(1200))
+	testing.expect_value(t, m.ssthresh, 20 * 1200)
+	testing.expect(t, !m.in_recovery)
+	testing.expect_value(t, m.pto_count, K_PERSISTENT_CONGESTION_THRESHOLD)
+	testing.expect_value(t, [4]i64{m.latest_rtt, m.smoothed_rtt, m.rttvar, m.min_rtt}, rtt)
+
+	late, err := recovery_acknowledge(m, 2000, .Application, 30, 34, 0, false, 0, lost[:])
+	testing.expect(t, err == .None && late == 0)
+	testing.expect_value(t, m.pto_count, K_PERSISTENT_CONGESTION_THRESHOLD)
+	testing.expect_value(t, [4]i64{m.latest_rtt, m.smoothed_rtt, m.rttvar, m.min_rtt}, rtt)
+	testing.expect_value(t, m.congestion_window, minimum_window(1200))
+	testing.expect_value(t, m.order_n[APP], 0)
+	testing.expect_value(t, m.spaces[APP].largest_acked, 34)
+	testing.expect_value(t, m.spaces[APP].acked_eliciting_end, 0)
+	testing.expect_value(t, recovery_abandon_application(m, 3000, lost[:]), 0)
+}
+
+@(test)
+acknowledge_records_the_largest_ack_eliciting_packet_acknowledged :: proc(t: ^testing.T) {
+	APP :: int(Space.Application)
+	h: Unit_Hold
+	unit_boot(t, &h, .Server)
+	m := &h.m
+	m.handshake_confirmed = true
+
+	for i in 0 ..< 3 {
+		m.packets[APP][i] = {
+			active        = true,
+			ack_eliciting = i == 1,
+			in_flight     = true,
+			number        = u64(5 + i),
+			sent_at       = 10,
+			sent_bytes    = 100,
+			path          = m.path,
+			path_epoch    = m.path_epoch,
+			stream_slot   = -1,
+		}
+		m.packet_active[APP] |= u64(1) << uint(i)
+	}
+
+	order_injected(m, APP)
+	m.spaces[APP].next_send = 8
+	m.spaces[APP].ack_eliciting_flight = 1
+	m.bytes_in_flight = 300
+	m.live_packets = 3
+	lost: [len(h.ap)]u64
+	_, err := recovery_acknowledge(m, 20, .Application, 7, 7, 0, false, 0, lost[:])
+	testing.expect_value(t, err, Recovery_Error.None)
+	testing.expect_value(t, m.spaces[APP].largest_acked, 7)
+	testing.expect_value(t, m.spaces[APP].acked_eliciting_end, 0)
+	_, err = recovery_acknowledge(m, 30, .Application, 5, 6, 0, false, 0, lost[:])
+	testing.expect_value(t, err, Recovery_Error.None)
+	testing.expect_value(t, m.spaces[APP].acked_eliciting_end, 7)
+	testing.expect_value(t, m.live_packets, 0)
+}
+
+@(test)
 anti_deadlock_timer_runs_from_the_event_that_armed_it :: proc(t: ^testing.T) {
 	h: Unit_Hold
 	unit_boot(t, &h, .Client)

@@ -523,7 +523,7 @@ test_flight_take :: proc(c: ^Connection) -> bool {
 		flight_wire(c)
 	}
 
-	return flight_take(c)
+	return flight_claim(c)
 }
 
 test_flight_give :: proc(c: ^Connection) {
@@ -562,6 +562,20 @@ flight_take_moves_the_floor_to_the_same_indices :: proc(t: ^testing.T) {
 	entries := c.floor.tx
 	order_pn := c.floor.tx_order_pn
 	order_slot := c.floor.tx_order_slot
+	testing.expect(t, !journal_room(c), "a peer that acknowledged nothing was given a flight")
+	testing.expect(t, !record_tx(c, {pn = 110, id = 999}))
+	testing.expect(t, c.flight == nil && c.tx_used == FLOOR_FRAMES)
+	testing.expect_value(t, c.floor.tx, entries)
+	c.model.spaces[APP].has_largest_acked = true
+	c.model.spaces[APP].largest_acked = 99
+	testing.expect(t, !flight_earned(c), "an acknowledgment of no ack-eliciting packet earned a flight")
+	c.model.spaces[APP].next_send = 111
+	c.model.spaces[APP].acked_eliciting_end = 100
+	testing.expect(t, flight_earned(c))
+	c.flight_earn_from = 100
+	testing.expect(t, !flight_earned(c), "a packet sent before the flight went back earned it again")
+	c.flight_earn_from = 99
+	testing.expect(t, flight_earned(c))
 	testing.expect(t, record_tx(c, {pn = 110, id = 999}))
 	testing.expect(t, c.flight != nil, "a full floor did not take a flight")
 	testing.expect_value(t, len(c.tx), TX_FRAMES)
@@ -616,6 +630,8 @@ flight_give_returns_the_journal_to_the_floor :: proc(t: ^testing.T) {
 	defer free(c)
 	flight_wire(c)
 	defer test_flight_give(c)
+	c.model.spaces[APP].next_send = 1
+	c.model.spaces[APP].acked_eliciting_end = 1
 
 	for k in 0 ..= u64(FLOOR_FRAMES) {
 		testing.expect(t, record_tx(c, {pn = k}))

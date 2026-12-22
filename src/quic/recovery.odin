@@ -644,6 +644,8 @@ recovery_acknowledge_ranges :: proc(
 
 	for slot in packet_walk_next(m, &walk) {
 		assert(acked_n < len(acked))
+		assert(m.packets[si][slot].active, "an acknowledgment reached a retired record")
+		assert(m.packets[si][slot].number <= largest)
 		slots[acked_n] = u8(slot)
 		acked_n += 1
 	}
@@ -673,6 +675,11 @@ recovery_acknowledge_ranges :: proc(
 	for i in 0 ..< acked_n {
 		ack_step()
 		eliciting ||= acked[i].ack_eliciting
+
+		if acked[i].ack_eliciting {
+			assert(sp.acked_eliciting_end != acked[i].number + 1, "a packet acknowledged twice")
+			sp.acked_eliciting_end = max(sp.acked_eliciting_end, acked[i].number + 1)
+		}
 	}
 
 	if eliciting &&
@@ -812,6 +819,29 @@ recovery_on_timeout :: proc(
 
 	rearm_timer(m)
 	return lost_n, timer.kind, .None
+}
+
+recovery_abandon_application :: proc(m: ^Recovery, now: i64, lost_out: []u64) -> int {
+	space := int(Space.Application)
+	assert(m.initialized && !m.closed)
+	count := m.order_n[space]
+	assert(count <= len(lost_out))
+
+	for k in 0 ..< count {
+		slot := int(m.order_slot[space][k])
+		lost_out[k] = retire_held(m, space, slot).number
+		assert(k == 0 || lost_out[k - 1] < lost_out[k])
+	}
+
+	m.order_n[space] = 0
+	assert(m.packet_active[space] == 0, "a packet record held outside the order")
+	sp := &m.spaces[space]
+	assert(sp.ack_eliciting_flight == 0, "a space counts a packet it no longer holds")
+	sp.has_loss_at = false
+	enter_recovery(m, now)
+	m.congestion_window = minimum_window(m.max_datagram_size)
+	m.in_recovery = false
+	return count
 }
 
 probe_room :: proc(m: ^Recovery, space: int) -> (number: u64, retired: bool) {
