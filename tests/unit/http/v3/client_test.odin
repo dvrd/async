@@ -2,6 +2,7 @@ package http3
 
 import "core:crypto/aes"
 import "core:mem"
+import "core:net"
 import "core:testing"
 import "core:time"
 import "shared:async/quic"
@@ -41,6 +42,7 @@ h3_pool_evicts_fifth :: proc(t: ^testing.T) {
 		slot.used = true
 		slot.port = 443
 		slot.origin_len = copy(slot.origin[:], origin)
+		slot.host_len = copy(slot.host[:], origin)
 	}
 
 	index, reuse := pool_pick(&pool, "e.invalid", 443)
@@ -135,6 +137,7 @@ h3_pool_drains_one_lane_for_a_new_origin :: proc(t: ^testing.T) {
 		slot.used = true
 		slot.port = 443
 		slot.origin_len = copy(slot.origin[:], origin)
+		slot.host_len = copy(slot.host[:], origin)
 		clients[i] = new(Client)
 		clients[i].authed = true
 		slot.client = clients[i]
@@ -173,6 +176,7 @@ pool_drain_patience_counts_from_the_earliest_drain :: proc(t: ^testing.T) {
 		slot.used = true
 		slot.port = 443
 		slot.origin_len = copy(slot.origin[:], origin)
+		slot.host_len = copy(slot.host[:], origin)
 		clients[i] = new(Client)
 		clients[i].authed = true
 		slot.client = clients[i]
@@ -209,6 +213,7 @@ pool_drain_patience_is_monotonic :: proc(t: ^testing.T) {
 		slot.used = true
 		slot.port = 443
 		slot.origin_len = copy(slot.origin[:], origin)
+		slot.host_len = copy(slot.host[:], origin)
 		clients[i] = new(Client)
 		clients[i].authed = true
 		slot.client = clients[i]
@@ -1240,6 +1245,7 @@ probe_pool_waits_for_a_server_drained_lane :: proc(t: ^testing.T) {
 		slot.used = true
 		slot.port = 443
 		slot.origin_len = copy(slot.origin[:], "a.example" if i == 0 else "b.example")
+		slot.host_len = copy(slot.host[:], "a.example" if i == 0 else "b.example")
 		slot.client = c
 	}
 
@@ -1533,6 +1539,7 @@ h3_pool_pick_never_shares_a_lane_with_an_exchange_in_flight :: proc(t: ^testing.
 	slot.used = true
 	slot.port = 443
 	slot.origin_len = copy(slot.origin[:], "a.example")
+	slot.host_len = copy(slot.host[:], "a.example")
 	slot.client = busy
 	index, reuse := pool_pick(pool, "a.example", 443)
 	testing.expectf(t, !(index == 0 && reuse), "a second exchange took the busy lane")
@@ -1867,6 +1874,7 @@ h3_pool_reuse_only_touches_no_lane :: proc(t: ^testing.T) {
 		slot.used = true
 		slot.port = 443
 		slot.origin_len = copy(slot.origin[:], origin)
+		slot.host_len = copy(slot.host[:], origin)
 		clients[i] = new(Client)
 		clients[i].authed = true
 		slot.client = clients[i]
@@ -1899,6 +1907,7 @@ h3_pool_reuse_only_touches_no_lane :: proc(t: ^testing.T) {
 		slot.used = true
 		slot.port = 443
 		slot.origin_len = copy(slot.origin[:], origin)
+		slot.host_len = copy(slot.host[:], origin)
 		slot.client = c
 	}
 
@@ -1907,5 +1916,87 @@ h3_pool_reuse_only_touches_no_lane :: proc(t: ^testing.T) {
 	testing.expect(t, index == -1 && !reuse, "nothing is picked")
 	testing.expect(t, !stale.dead, "the stale lane is not closed")
 	testing.expect(t, !stale.shutdown.local_draining, "the stale lane is not drained")
+	pool_close(&pool)
+}
+
+H3_Lane_Policy_Seen :: struct {
+	host:    string,
+	address: net.Endpoint,
+	calls:   int,
+	admit:   bool,
+}
+
+h3_lane_policy :: proc(host: string, addresses: []net.Endpoint, user: rawptr) -> bool {
+	seen := cast(^H3_Lane_Policy_Seen)user
+	seen.host = host
+	seen.address = addresses[0]
+	seen.calls += len(addresses)
+
+	return seen.admit
+}
+
+@(test)
+h3_pool_pick_keys_a_lane_by_its_dial_host :: proc(t: ^testing.T) {
+	pool: Pool
+	lane := new(Client)
+	lane.authed = true
+	slot := &pool.slots[0]
+	slot.used = true
+	slot.port = 443
+	slot.origin_len = copy(slot.origin[:], "a.example")
+	slot.host_len = copy(slot.host[:], "a.example")
+	slot.client = lane
+
+	index, reuse := pool_pick(&pool, "a.example", 443, reuse_only = true)
+	testing.expect(t, index == 0 && reuse, "an empty dial host is the server name")
+	index, reuse = pool_pick(&pool, "a.example", 443, reuse_only = true, route = {host = "a.example"})
+	testing.expect(t, index == 0 && reuse, "the same dial host shares the lane")
+	index, reuse = pool_pick(&pool, "a.example", 443, reuse_only = true, route = {host = "10.0.0.1"})
+	testing.expect(t, index == -1 && !reuse, "another dial host does not ride the lane")
+	index, reuse = pool_pick(&pool, "a.example", 443, route = {host = "10.0.0.1"})
+	testing.expect(t, index == 1 && !reuse, "another dial host opens its own lane")
+	testing.expect(t, !lane.shutdown.local_draining, "the first lane is left alone")
+	pool_close(&pool)
+}
+
+@(test)
+h3_pool_pick_asks_the_address_policy_about_the_lane :: proc(t: ^testing.T) {
+	pool: Pool
+	lane := new(Client)
+	lane.authed = true
+	lane.peer = {net.IP4_Address{10, 0, 0, 1}, 443}
+	slot := &pool.slots[0]
+	slot.used = true
+	slot.port = 443
+	slot.origin_len = copy(slot.origin[:], "a.example")
+	slot.host_len = copy(slot.host[:], "dial.example")
+	slot.client = lane
+
+	seen := H3_Lane_Policy_Seen{admit = true}
+	route := Lane_Route {
+		host                = "dial.example",
+		address_policy      = h3_lane_policy,
+		address_policy_user = &seen,
+	}
+	index, reuse := pool_pick(&pool, "a.example", 443, reuse_only = true, route = route)
+	testing.expect(t, index == 0 && reuse, "an admitted lane is reused")
+	testing.expect_value(t, seen.calls, 1)
+	testing.expect_value(t, seen.host, "dial.example")
+	testing.expect_value(t, seen.address, lane.peer)
+
+	seen.admit = false
+	index, reuse = pool_pick(&pool, "a.example", 443, reuse_only = true, route = route)
+	testing.expect(t, index == -1 && !reuse, "a refused lane is not reused")
+	testing.expect_value(t, seen.calls, 2)
+	index, reuse = pool_pick(&pool, "a.example", 443, route = route)
+	testing.expect(t, index == 1 && !reuse, "a refused lane leaves the dial a slot of its own")
+	testing.expect(t, !lane.shutdown.local_draining, "the refused lane is left alone")
+	testing.expect_value(t, seen.calls, 3)
+
+	mismatch := route
+	mismatch.host = "other.example"
+	index, reuse = pool_pick(&pool, "a.example", 443, reuse_only = true, route = mismatch)
+	testing.expect(t, index == -1 && !reuse, "another dial host is not asked about the lane")
+	testing.expect_value(t, seen.calls, 3)
 	pool_close(&pool)
 }

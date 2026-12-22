@@ -35,6 +35,10 @@ A connection expires, as an idle one does, when its oldest ack-eliciting 1-RTT p
 
 `max_connections_per_address` on the TCP and the HTTP/3 side, and the per-peer stateless reset and refusal budgets, key an IPv6 address on its first 64 bits (`runtime.address_limit_key`). IPv4 and IPv4-mapped addresses are unchanged. **Hosts check:** a limit sized for single IPv6 hosts now applies to a whole prefix.
 
+### An HTTP/3 lane belongs to its dial host and asks the address policy before each reuse
+
+Two users of one `H3_Pool` with the same server name, port, roots and client certificate shared a lane even when their `Dial_Config.host` differed or one of them set `address_policy`: the second request went to the first user's address, unresolved and unchecked. A lane is now also keyed by `Dial_Config.host` (users whose host and server name are both equal still share one; in `shared:async/http/v3` an empty `Lane_Route.host` means the server name), and `address_policy` is called with the lane's one address before a request or tunnel rides it. A lane the policy refuses is left to its other users and the request dials as a first one does: it resolves, the policy sees the fresh addresses, and it fails with `Policy_Refused` or opens a lane of its own. `http3.Client_Request.route` (`http3.Lane_Route`) carries the host and the policy to `pool_pick`, and `http3.Pool_Slot` stores the host. **Hosts check:** an `address_policy` given to `h3_exchange_begin`, `h3_tunnel_open` or the unified client now runs once per reused lane as well as once per resolution, on the calling task with the pool locked, so it must not call into the same `H3_Pool`; a test that counts its calls sees more. A host that fills `http3.Pool_Slot` by hand sets `host` beside `origin`.
+
 ### Smaller changes
 
 - An HTTP/3 listener tries at most two Initial packets of a datagram before any admission control, and refuses one too short to carry a header protection sample.

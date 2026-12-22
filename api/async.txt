@@ -2376,6 +2376,7 @@ internal	H3_Client_Error.Peer_Reset	member	-
 internal	H3_Client_Error.Peer_Closed	member	-
 internal	H3_Client_Request	alias	http3_api.Client_Request
 internal	H3_Client_Request	target	struct
+internal	H3_Client_Request.route	field	Lane_Route
 internal	H3_Client_Request.body_sink	field	^Body_Sink
 internal	H3_Client_Request.early_data	field	bool
 internal	H3_Client_Request.session_cache	field	^tls.Session_Cache
@@ -2768,6 +2769,9 @@ internal	H3_Target.port	field	int
 internal	H3_Target.deadline	field	Deadline
 internal	H3_Target.roots	field	[]^x509.Certificate
 internal	H3_Target.tls	field	Dial_TLS
+internal	H3_Target.host	field	string
+internal	H3_Target.address_policy	field	Address_Policy
+internal	H3_Target.address_policy_user	field	rawptr
 internal	H3_Target.storage	field	[]u8
 internal	H3_Target.fields	field	[]http3.Field
 internal	H3_Target.method	field	string

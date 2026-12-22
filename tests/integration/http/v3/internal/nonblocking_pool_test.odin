@@ -228,6 +228,7 @@ nonblocking_pool_reuse_only_sends_nothing_for_a_dead_lane :: proc(t: ^testing.T)
 	slot.used = true
 	slot.port = port
 	slot.origin_len = copy(slot.origin[:], "sink.invalid")
+	slot.host_len = copy(slot.host[:], "sink.invalid")
 	slot.roots_identity = tls.quic_roots_identity(nil)
 	slot.client = new(Client, pool_allocator(pool))
 	slot.client.dead = true

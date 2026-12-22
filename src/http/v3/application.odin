@@ -93,7 +93,14 @@ Upload_Source :: struct {
 	trailers:       proc(data: rawptr) -> []Field,
 }
 
+Lane_Route :: struct {
+	host:                string,
+	address_policy:      tls.Address_Policy,
+	address_policy_user: rawptr,
+}
+
 Client_Request :: struct {
+	route:                     Lane_Route,
 	body_sink:                 ^Body_Sink,
 	early_data:                bool,
 	session_cache:             ^tls.Session_Cache,

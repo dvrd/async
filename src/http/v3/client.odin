@@ -91,6 +91,8 @@ Pool_Slot :: struct {
 	port:                  int,
 	origin:                [256]u8,
 	origin_len:            int,
+	host:                  [256]u8,
+	host_len:              int,
 	client:                ^Client,
 	lane:                  u64,
 	holder:                rawptr,
@@ -307,6 +309,28 @@ Client :: struct {
 	upload_ended:                                                                 bool,
 }
 
+lane_route_host :: proc(route: Lane_Route, name: string) -> string {
+	if route.host == "" {
+		return name
+	}
+
+	return route.host
+}
+
+lane_route_admits :: proc(route: Lane_Route, name: string, c: ^Client) -> bool {
+	if route.address_policy == nil {
+		return true
+	}
+
+	addresses := [1]net.Endpoint{ c.peer }
+
+	return route.address_policy(
+		lane_route_host(route, name),
+		addresses[:],
+		route.address_policy_user,
+	)
+}
+
 pool_pick :: proc(
 	pool: ^Pool,
 	origin: string,
@@ -318,6 +342,7 @@ pool_pick :: proc(
 	tunnel: bool = false,
 	holder: rawptr = nil,
 	reuse_only := false,
+	route: Lane_Route = {},
 ) -> (
 	index: int,
 	reuse: bool,
@@ -325,6 +350,8 @@ pool_pick :: proc(
 	if pool == nil || pool.draining {
 		return -1, false
 	}
+
+	host := lane_route_host(route, origin)
 
 	limit := pool.config.max_lanes
 
@@ -348,6 +375,7 @@ pool_pick :: proc(
 		if slot.roots_identity != roots_identity { continue }
 		if slot.client_certificates != client_certificates { continue }
 		if string(slot.origin[:slot.origin_len]) != origin { continue }
+		if string(slot.host[:slot.host_len]) != host { continue }
 
 		if slot.holds > 0 && (holder == nil || slot.holder != holder) {
 			continue
@@ -367,6 +395,10 @@ pool_pick :: proc(
 		stale := alive && client_idle_stale(c, transport_now())
 
 		if alive && !stale && c.authed && client_accepts_new(c) && client_stream_budget(c) {
+			if !lane_route_admits(route, origin, c) {
+				continue
+			}
+
 			return i, true
 		}
 
@@ -482,6 +514,12 @@ pool_lookup :: proc(
 		return false
 	}
 
+	host := lane_route_host(request.route, name)
+
+	if len(host) > 256 {
+		return false
+	}
+
 	limit := pool.config.max_lanes
 
 	if limit == 0 {
@@ -511,6 +549,7 @@ pool_lookup :: proc(
 		if slot.roots_identity != roots_identity { continue }
 		if slot.client_certificates != client_certificates { continue }
 		if string(slot.origin[:slot.origin_len]) != name { continue }
+		if string(slot.host[:slot.host_len]) != host { continue }
 
 		c := slot.client
 
@@ -651,6 +690,11 @@ pool_admit :: proc(
 	}
 
 	roots_identity := tls.quic_roots_identity(roots)
+	host := lane_route_host(request.route, name)
+
+	if len(host) > 256 {
+		return nil, false, .Protocol
+	}
 
 	if pool.config.max_lanes < 0 { return nil, false, .Invalid_Request }
 	if pool.config.max_lanes > POOL_CAP { return nil, false, .Invalid_Request }
@@ -677,6 +721,7 @@ pool_admit :: proc(
 		tunnel,
 		holder,
 		reuse_only,
+		request.route,
 	)
 
 	if reuse_only && (index < 0 || !picked) {
@@ -701,6 +746,7 @@ pool_admit :: proc(
 			roots_identity,
 			tunnel,
 			holder,
+			route = request.route,
 		)
 	}
 
@@ -738,6 +784,7 @@ pool_admit :: proc(
 	}
 
 	slot.origin_len = copy(slot.origin[:], name)
+	slot.host_len = copy(slot.host[:], host)
 	slot.port = address.port
 	slot.roots_identity = roots_identity
 	slot.qpack = request.qpack

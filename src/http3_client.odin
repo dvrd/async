@@ -1661,6 +1661,9 @@ H3_Target :: struct {
 	deadline: Deadline,
 	roots:    []^x509.Certificate,
 	tls:      Dial_TLS,
+	host:     string,
+	address_policy:      Address_Policy,
+	address_policy_user: rawptr,
 	storage:  []u8,
 	fields:   []http3.Field,
 	method:   string,
@@ -1680,6 +1683,7 @@ h3_target_init :: proc(
 	if dial.port <= 0 { return General_Error.Invalid_Config, nil }
 	if dial.port > 65535 { return General_Error.Invalid_Config, nil }
 	if dial.host == "" { return General_Error.Invalid_Config, nil }
+	if len(dial.host) > DIAL_HOST_MAX { return General_Error.Invalid_Config, nil }
 
 	settings := dial.tls.? or_else Dial_TLS{}
 	name := settings.server_name if settings.server_name != "" else dial.host
@@ -1689,6 +1693,9 @@ h3_target_init :: proc(
 	}
 
 	target.tls = settings
+	target.host = dial.host
+	target.address_policy = dial.address_policy
+	target.address_policy_user = dial.address_policy_user
 	target.port = dial.port
 	target.deadline = dial.deadline
 	if settings.root_cas != nil {
@@ -1832,6 +1839,11 @@ h3_target_request :: proc(target: ^H3_Target, request: ^http3.Client_Request) {
 	request.get_client_certificate = target.tls.get_client_certificate
 	request.get_client_certificate_user = target.tls.get_client_certificate_user
 	request.session_cache = target.tls.client_session_cache
+	request.route = {
+		host                = target.host,
+		address_policy      = target.address_policy,
+		address_policy_user = target.address_policy_user,
+	}
 }
 
 h3_target_free :: proc(target: ^H3_Target, allocator: mem.Allocator) {
