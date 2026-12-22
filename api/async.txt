@@ -1713,6 +1713,13 @@ internal	H2_Copy	enum	enum u8
 internal	H2_Copy.Copied	member	-
 internal	H2_Copy.Oversized	member	-
 internal	H2_Copy.Refused	member	-
+internal	H2_Credit_Wait	struct	struct
+internal	H2_Credit_Wait.parked_at	field	i64
+internal	H2_Credit_Wait.awaited	field	H2_Server_Credit
+internal	H2_Credit_Wait.waited	field	time.Duration
+internal	H2_Credit_Wait.waited_stream	field	time.Duration
+internal	H2_Credit_Wait.sent_stream	field	i64
+internal	H2_Credit_Wait.sent_connection	field	i64
 internal	H2_DATE_SHAPE	const	untyped string
 internal	H2_DEFAULT_BODY_MIN_RATE	const	untyped integer
 internal	H2_DEFAULT_BODY_RATE_GRACE	const	type_of(time.Second)
@@ -2108,6 +2115,7 @@ internal	H2_Server_Stream.credit	field	H2_Server_Credit
 internal	H2_Server_Stream.credit_prev	field	^H2_Server_Stream
 internal	H2_Server_Stream.credit_next	field	^H2_Server_Stream
 internal	H2_Server_Stream.credit_least	field	i64
+internal	H2_Server_Stream.credit_wait	field	H2_Credit_Wait
 internal	H2_Server_Stream.due_at	field	int
 internal	H2_Server_Stream.due	field	Deadline
 internal	H2_Server_Stream.expects_continue	field	bool
@@ -2139,6 +2147,7 @@ internal	H2_Stream_Output.chunks	field	int
 internal	H2_Stream_Output.end	field	bool
 internal	H2_Stream_Output.frames	field	int
 internal	H2_Stream_Output.data_sent	field	i64
+internal	H2_Stream_Output.connection_data_sent	field	i64
 internal	H2_Stream_Output.lookahead	field	bool
 internal	H2_Stream_Output.room	field	bool
 internal	H2_Stream_Output.pool_free	field	int
@@ -4038,6 +4047,9 @@ internal	h2_client_sent_code	proc	proc(c: ^H2_Client) -> u32
 internal	h2_client_shutdown	proc	proc(c: ^H2_Client, deadline: Deadline) -> Error
 internal	h2_client_tunnel_changed	proc	proc(owner: rawptr, state: ^H2_Tunnel_State)
 internal	h2_client_valid	proc	proc(c: ^H2_Client) -> bool
+internal	h2_credit_wait_leave	proc	proc(w: ^H2_Credit_Wait, now: i64)
+internal	h2_credit_wait_paid	proc	proc(w: H2_Credit_Wait, rate, sent_stream, sent_connection: i64) -> bool
+internal	h2_credit_wait_park	proc	proc(w: ^H2_Credit_Wait, awaited: H2_Server_Credit, now, sent_stream, sent_connection: i64)
 internal	h2_driver_abortive	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_after	proc	proc(d: ^H2_Driver, duration: time.Duration) -> Deadline
 internal	h2_driver_buffer_end	proc	proc(d: ^H2_Driver)
@@ -4141,6 +4153,7 @@ internal	h2_limits_send_pool_valid	proc	proc(limits: H2_Limits) -> bool
 internal	h2_one_content_encoding	proc	proc(headers: []http.Header) -> bool
 internal	h2_output_room	proc	proc(output: http2.Stream_Output) -> bool
 internal	h2_output_writable	proc	proc(output: http2.Stream_Output) -> bool
+internal	h2_rate_covers	proc	proc(rate, octets: i64, waited: time.Duration) -> bool
 internal	h2_rate_step	proc	proc(account: ^HTTP_Rate_Account, now: i64, skip: bool)
 internal	h2_request_accept	proc	proc(ranged: bool, accept: string) -> string
 internal	h2_request_body_min_rate	proc	proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> Error
@@ -4164,6 +4177,7 @@ internal	h2_server_blocks_destroy	proc	proc(s: ^H2_Server)
 internal	h2_server_body_movable	proc	proc(s: ^H2_Server, chunk: ^owned.Chunk) -> bool
 internal	h2_server_body_rate	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool
 internal	h2_server_body_rated	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool
+internal	h2_server_body_waits	proc	proc(st: ^H2_Server_Stream) -> bool
 internal	h2_server_buffer_bytes	proc	proc(config: H2_Server_Config) -> int
 internal	h2_server_busy	proc	proc(owner: rawptr) -> bool
 internal	h2_server_cancel	proc	proc(s: ^H2_Server) -> Resume_Result
@@ -4175,6 +4189,7 @@ internal	h2_server_closed	proc	proc(st: ^H2_Server_Stream) -> Error
 internal	h2_server_config_resolve	proc	proc(config: H2_Server_Config) -> (H2_Server_Config, H2_Limits, bool)
 internal	h2_server_continue	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> Error
 internal	h2_server_copy_request	proc	proc(st: ^H2_Server_Stream, summary: http2.Header_Summary, request_bytes: int) -> H2_Copy
+internal	h2_server_credit_awaits	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, awaited: H2_Server_Credit, output: http2.Stream_Output)
 internal	h2_server_credit_check	proc	proc(s: ^H2_Server)
 internal	h2_server_credit_leave	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_credit_park	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
@@ -4204,6 +4219,7 @@ internal	h2_server_next_deadline	proc	proc(s: ^H2_Server) -> Deadline
 internal	h2_server_open	proc	proc(s: ^H2_Server, event: http2.Headers_Event) -> bool
 internal	h2_server_output	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, wait: ^H2_Server_Wait, known: ^http2.Stream_Output = nil) -> bool
 internal	h2_server_output_failed	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, sent: http2.Error)
+internal	h2_server_output_held	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, output: http2.Stream_Output)
 internal	h2_server_output_inline	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, output: http2.Stream_Output, wait: ^H2_Server_Wait) -> bool
 internal	h2_server_output_moved	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> (output: http2.Stream_Output, read: bool)
 internal	h2_server_output_watch	proc	proc(user: rawptr, stream: http2.Stream_Handle)
@@ -4221,6 +4237,7 @@ internal	h2_server_pool_park	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_pool_took	proc	proc(owner: rawptr, state: ^H2_Tunnel_State)
 internal	h2_server_pool_unwake	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_pool_wake	proc	proc(s: ^H2_Server, reclaim: bool) -> bool
+internal	h2_server_progress_rate	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> i64
 internal	h2_server_publish_stats	proc	proc(s: ^H2_Server)
 internal	h2_server_rate_accounts	proc	proc(s: ^H2_Server, skip: bool)
 internal	h2_server_rated	proc	proc(owner: rawptr) -> bool
@@ -4234,6 +4251,8 @@ internal	h2_server_request_allocator	proc	proc(s: ^H2_Server) -> mem.Allocator
 internal	h2_server_request_bytes	proc	proc(s: ^H2_Server) -> int
 internal	h2_server_reserve	proc	proc(s: ^H2_Server, slots: int, allocator: mem.Allocator) -> mem.Allocator_Error
 internal	h2_server_resources	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool
+internal	h2_server_response_moved	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, output: http2.Stream_Output)
+internal	h2_server_response_starved	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, output: http2.Stream_Output) -> bool
 internal	h2_server_resume	proc	proc(s: ^H2_Server) -> Resume_Result
 internal	h2_server_run_handlers	proc	proc(s: ^H2_Server) -> bool
 internal	h2_server_schedule	proc	proc(s: ^H2_Server)

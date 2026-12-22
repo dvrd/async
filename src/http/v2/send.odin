@@ -23,6 +23,7 @@ Send_State :: struct {
 	sweep_pending, sweep_done: bool,
 	blocked:                   bool,
 	data_frames:               u64,
+	data_framed:               i64,
 	watch:                     Output_Watch,
 	watch_user:                rawptr,
 	watched:                   ^Connection,
@@ -1539,6 +1540,8 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 		runtime._output_frames += 1
 		runtime._send.offset += payload
 		runtime._send.framed += i64(payload)
+		send.data_framed += i64(payload)
+		assert(send.data_framed >= runtime._send.framed)
 		send.data_frames += u64(
 			max(1, (payload + int(INITIAL_MAX_FRAME_SIZE) - 1) / int(INITIAL_MAX_FRAME_SIZE)),
 		)
@@ -1573,6 +1576,7 @@ Stream_Output :: struct {
 	end:    bool,
 	frames: int,
 	data_sent: i64,
+	connection_data_sent: i64,
 	lookahead: bool,
 	room:      bool,
 	pool_free: int,
@@ -1596,6 +1600,7 @@ connection_stream_output :: proc(c: ^Connection, handle: Stream_Handle) -> (Stre
 		chunks    = runtime._send_queue._count,
 		end               = runtime._send.final_queued && runtime._handle == handle,
 		data_sent         = runtime._send.framed,
+		connection_data_sent = s._send.data_framed,
 		window            = runtime._send_window,
 		connection_window = s._inbound._send_window,
 	}

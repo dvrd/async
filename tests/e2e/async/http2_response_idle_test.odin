@@ -268,3 +268,40 @@ h2_server_resets_a_response_whose_client_dribbles_credit :: proc(t: ^testing.T) 
 	h2e_app_stop(t, &app)
 	end_runtime(t, &r)
 }
+
+@(test)
+h2_server_resets_a_response_whose_credit_comes_under_the_rate :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	IDLE :: 400 * time.Millisecond
+	PIECE :: 2000
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {response_timeout = 5 * time.Second, response_idle_timeout = IDLE, response_min_rate = 1 << 20})
+
+	p := h2i_dial(app.port)
+	assert(h2i_send(p, H2I_PREFACE + H2O_SETTINGS_SHUT + H2O_WINDOW_WIDE) && h2i_send(p, h2i_get(1, "/big")))
+	began := time.tick_now()
+	for p.frames[1] == 0 && !p.eof && time.tick_since(began) < 10 * time.Second {
+		h2i_pump(p)
+	}
+	headed := time.tick_now()
+	testing.expect(t, p.frames[1] == 1, "the head came")
+	for !h2i_ended(p, 1) && !p.eof && time.tick_since(headed) < 5 * time.Second {
+		assert(h2i_send(p, h2q_window_update(1, PIECE)))
+		wait := time.tick_now()
+		for time.tick_since(wait) < IDLE / 4 && !h2i_ended(p, 1) {
+			h2i_pump(p)
+		}
+	}
+	testing.expect(t, p.frames[3] == 1, "the stream was reset")
+	testing.expect_value(t, p.reset, u32(http2.Error_Code.Cancel))
+	testing.expectf(t, p.data >= PIECE && p.data < H2E_BIG, "its grants let %d octets out", p.data)
+	h2q_reset_after_head(t, &app, IDLE)
+	testing.expect(t, !p.eof, "the connection stayed open")
+	h2i_close(p)
+
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}

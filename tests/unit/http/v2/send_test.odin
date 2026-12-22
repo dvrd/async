@@ -1240,6 +1240,7 @@ h2_data_frames_wait_for_a_window_of_the_minimum_size :: proc(t: ^testing.T) {
 	testing.expect_value(t, test_send_data_sizes(tape, stream.stream_id, sizes[:]), 0)
 	output, _ := connection_stream_output(&c, stream)
 	testing.expect_value(t, output.data_sent, 0)
+	testing.expect_value(t, output.connection_data_sent, 0)
 
 	test_send_grant(t, &c, tape, stream.stream_id, 924)
 	testing.expect_value(t, test_send_data_sizes(tape, stream.stream_id, sizes[:]), 1)
@@ -1260,6 +1261,7 @@ h2_data_frames_wait_for_a_window_of_the_minimum_size :: proc(t: ^testing.T) {
 	testing.expect(t, ended, "the tail carried END_STREAM")
 	output, _ = connection_stream_output(&c, stream)
 	testing.expect_value(t, output.data_sent, 1500)
+	testing.expect_value(t, output.connection_data_sent, 1500)
 }
 
 @(test)

@@ -3150,6 +3150,7 @@ H2_Server_Stream :: struct {
 	credit:                   H2_Server_Credit,
 	credit_prev, credit_next: ^H2_Server_Stream,
 	credit_least:             i64,
+	credit_wait:              H2_Credit_Wait,
 	due_at:                   int,
 	due:                      Deadline,
 	expects_continue:         bool,
@@ -3171,6 +3172,68 @@ H2_Server_Wait :: enum u8 {
 	None,
 	Pool,
 	Credit,
+}
+
+H2_Credit_Wait :: struct {
+	parked_at:       i64,
+	awaited:         H2_Server_Credit,
+	waited:          time.Duration,
+	waited_stream:   time.Duration,
+	sent_stream:     i64,
+	sent_connection: i64,
+}
+
+h2_credit_wait_park :: proc(
+	w: ^H2_Credit_Wait,
+	awaited: H2_Server_Credit,
+	now, sent_stream, sent_connection: i64,
+) {
+	assert(awaited != .None, "a request waits for the window of its stream or of its connection")
+	assert(w.parked_at == 0 && w.awaited == .None, "a request waits for one window at a time")
+	assert(now >= 0 && sent_stream >= 0 && sent_connection >= sent_stream)
+
+	if w.waited == 0 {
+		w.sent_stream, w.sent_connection = sent_stream, sent_connection
+	}
+
+	w.parked_at, w.awaited = now, awaited
+}
+
+h2_credit_wait_leave :: proc(w: ^H2_Credit_Wait, now: i64) {
+	assert(w.awaited != .None, "a request that waited knows which window it awaited")
+	assert(now >= w.parked_at, "the clock went back under a credit wait")
+	parked := time.Duration(now - w.parked_at)
+	assert(w.waited <= max(time.Duration) - parked, "credit waits outlast the clock")
+	w.waited += parked
+
+	if w.awaited == .Stream {
+		w.waited_stream += parked
+	}
+
+	w.parked_at, w.awaited = 0, .None
+	assert(w.waited_stream >= 0 && w.waited_stream <= w.waited)
+}
+
+h2_credit_wait_paid :: proc(w: H2_Credit_Wait, rate, sent_stream, sent_connection: i64) -> bool {
+	assert(rate > 0, "a request without a rate owes nothing for its credit waits")
+	assert(w.waited_stream >= 0 && w.waited_stream <= w.waited)
+
+	if w.waited == 0 {
+		return true
+	}
+
+	own := sent_stream - w.sent_stream
+	shared := sent_connection - w.sent_connection
+	assert(own >= 0, "a request took octets back")
+	assert(shared >= own, "a connection moved less than one of its requests")
+
+	return h2_rate_covers(rate, own, w.waited_stream) && h2_rate_covers(rate, shared, w.waited)
+}
+
+h2_rate_covers :: proc(rate, octets: i64, waited: time.Duration) -> bool {
+	assert(rate > 0 && octets >= 0 && waited >= 0)
+
+	return i128(octets) * i128(time.Second) >= i128(rate) * i128(waited)
 }
 
 h2_server_config_resolve :: proc(config: H2_Server_Config) -> (H2_Server_Config, H2_Limits, bool) {
@@ -4563,7 +4626,20 @@ h2_server_visit :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 		}
 	}
 
+	if read && !st.request.closed {
+		h2_server_output_held(s, st, output)
+	}
+
 	return progress
+}
+
+h2_server_output_held :: proc(s: ^H2_Server, st: ^H2_Server_Stream, output: http2.Stream_Output) {
+	assert(st.sent >= output.data_sent, "more of a response left than it queued")
+
+	if st.credit_wait.awaited != .None { return }
+	if st.sent == output.data_sent { return }
+
+	h2_server_credit_awaits(s, st, .Connection, output)
 }
 
 h2_server_body_rated :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
@@ -4842,8 +4918,11 @@ h2_server_credit_park :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 
 	if output.window < st.credit_least {
 		st.credit = .Stream
+		h2_server_credit_awaits(s, st, .Stream, output)
 		return
 	}
+
+	h2_server_credit_awaits(s, st, .Connection, output)
 
 	if s._credit_count == 0 || st.credit_least < s._credit_least {
 		s._credit_least = st.credit_least
@@ -4865,6 +4944,10 @@ h2_server_credit_park :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 h2_server_credit_leave :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 	credit := st.credit
 	st.credit = .None
+
+	if st.credit_wait.awaited != .None {
+		h2_credit_wait_leave(&st.credit_wait, h2_driver_now(&s._driver).at)
+	}
 
 	if credit != .Connection {
 		assert(st.credit_prev == nil && st.credit_next == nil)
@@ -5259,6 +5342,11 @@ h2_server_ready_check :: proc(s: ^H2_Server) {
 
 		assert(st.tunnel == nil || !st.pool_wait || !st.tunnel.closed, "a closed tunnel waits")
 
+		assert(
+			st.credit_wait.awaited != .Stream || st.credit == .Stream,
+			"a request is charged for a stream window it does not wait for",
+		)
+
 		switch st.credit {
 		case .None:
 		case .Stream:
@@ -5414,7 +5502,7 @@ h2_server_output_inline :: proc(
 	st.inline = source[amount:]
 	st.sent += i64(amount)
 	st.final_sent = last
-	st.deadline = h2_server_stream_deadline(s, st)
+	h2_server_response_moved(s, st, output)
 	return true
 }
 
@@ -5440,12 +5528,89 @@ h2_server_output_moved :: proc(
 	moved := held < st.output_held || output.data_sent > st.output_sent
 
 	if moved && !st.deadline_set {
-		st.deadline = h2_server_stream_deadline(s, st)
+		h2_server_response_moved(s, st, output)
 	}
 
 	st.output_held = held
 	st.output_sent = output.data_sent
 	return output, true
+}
+
+h2_server_response_moved :: proc(
+	s: ^H2_Server,
+	st: ^H2_Server_Stream,
+	output: http2.Stream_Output,
+) {
+	assert(st.head_sent, "a response moved before its head")
+
+	if h2_server_response_starved(s, st, output) {
+		return
+	}
+
+	assert(st.credit_wait.awaited == .None, "a request that waits for credit made progress")
+	st.credit_wait = {}
+	st.deadline = h2_server_stream_deadline(s, st)
+}
+
+h2_server_response_starved :: proc(
+	s: ^H2_Server,
+	st: ^H2_Server_Stream,
+	output: http2.Stream_Output,
+) -> bool {
+	rate := h2_server_progress_rate(s, st)
+	assert(st.sent >= output.data_sent, "more of a response left than it queued")
+
+	if rate == 0 { return false }
+	if st.deadline_set { return false }
+	if !h2_server_body_waits(st) && st.sent == output.data_sent { return false }
+
+	return !h2_credit_wait_paid(
+		st.credit_wait,
+		rate,
+		output.data_sent,
+		output.connection_data_sent,
+	)
+}
+
+h2_server_credit_awaits :: proc(
+	s: ^H2_Server,
+	st: ^H2_Server_Stream,
+	awaited: H2_Server_Credit,
+	output: http2.Stream_Output,
+) {
+	if h2_server_progress_rate(s, st) == 0 {
+		return
+	}
+
+	h2_credit_wait_park(
+		&st.credit_wait,
+		awaited,
+		h2_driver_now(&s._driver).at,
+		output.data_sent,
+		output.connection_data_sent,
+	)
+}
+
+h2_server_progress_rate :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> i64 {
+	rate := s._config.response_min_rate if st.response_rate == 0 else st.response_rate
+
+	return i64(max(rate, 0))
+}
+
+h2_server_body_waits :: proc(st: ^H2_Server_Stream) -> bool {
+	if len(st.inline) > 0 {
+		return true
+	}
+
+	x := st.exchange
+
+	if x == nil {
+		return false
+	}
+
+	body, have := exchange_body(x)
+
+	return have && len(body) > st.offset
 }
 
 h2_server_output_failed :: proc(s: ^H2_Server, st: ^H2_Server_Stream, sent: http2.Error) {
@@ -5709,7 +5874,7 @@ h2_server_output :: proc(
 			st.final_sent = true
 		}
 
-		st.deadline = h2_server_stream_deadline(s, st)
+		h2_server_response_moved(s, st, output)
 		return true
 	} else if have && len(body) == 0 {
 		_ = exchange_release_body(x)

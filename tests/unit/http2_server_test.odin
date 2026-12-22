@@ -5171,3 +5171,360 @@ h2_server_reaps_a_tunnel_its_peer_reset_after_the_request_closed :: proc(t: ^tes
 h2_server_reaps_a_tunnel_its_host_reset_after_the_request_closed :: proc(t: ^testing.T) {
 	h2_parked_tunnel_reset_case(t, true)
 }
+
+@(test)
+h2_credit_wait_is_paid_at_the_rate_and_not_an_octet_under :: proc(t: ^testing.T) {
+	START :: i64(7 * time.Second)
+	RATE :: i64(500)
+	w: H2_Credit_Wait
+	testing.expect(t, h2_credit_wait_paid(w, RATE, 0, 0), "a request that waited for no credit owes octets")
+
+	h2_credit_wait_park(&w, .Stream, START, 100, 1000)
+	testing.expect_value(t, w, H2_Credit_Wait{parked_at = START, awaited = .Stream, sent_stream = 100, sent_connection = 1000})
+	h2_credit_wait_leave(&w, START + i64(2 * time.Second))
+	testing.expect_value(t, w, H2_Credit_Wait{waited = 2 * time.Second, waited_stream = 2 * time.Second, sent_stream = 100, sent_connection = 1000})
+	testing.expect(t, !h2_credit_wait_paid(w, RATE, 100 + 999, 1000 + 999), "999 octets paid 2 s of its own window at 500 a second")
+	testing.expect(t, h2_credit_wait_paid(w, RATE, 100 + 1000, 1000 + 1000), "1000 octets did not pay 2 s of its own window at 500 a second")
+	testing.expect(t, !h2_credit_wait_paid(w, RATE, 100 + 999, 1000 + 1_000_000), "a sibling's octets paid the wait for the request's own window")
+
+	h2_credit_wait_park(&w, .Connection, START + i64(3 * time.Second), 600, 7000)
+	testing.expect(t, w.sent_stream == 100 && w.sent_connection == 1000, "a later wait moved the count's start")
+	h2_credit_wait_leave(&w, START + i64(5 * time.Second))
+	testing.expect_value(t, w.waited_stream, 2 * time.Second)
+	testing.expect_value(t, w.waited, 4 * time.Second)
+	testing.expect(t, !h2_credit_wait_paid(w, RATE, 100 + 1000, 1000 + 1999), "1999 octets on the connection paid 4 s of waiting")
+	testing.expect(t, h2_credit_wait_paid(w, RATE, 100 + 1000, 1000 + 2000), "2000 octets on the connection did not pay 4 s of waiting")
+	testing.expect(t, !h2_credit_wait_paid(w, RATE, 100 + 999, 1000 + 2000), "the connection's octets paid the wait for the request's own window")
+
+	h2_credit_wait_park(&w, .Connection, START + i64(5 * time.Second), 1100, 3000)
+	h2_credit_wait_leave(&w, START + i64(5 * time.Second) + 1)
+	testing.expect(t, !h2_credit_wait_paid(w, RATE, 100 + 1000, 1000 + 2000), "a nanosecond more of waiting cost nothing")
+	testing.expect(t, h2_credit_wait_paid(w, RATE, 100 + 1000, 1000 + 2001), "2001 octets did not pay 4 s and a nanosecond")
+
+	w = {}
+	h2_credit_wait_park(&w, .Connection, START, 1100, 3001)
+	testing.expect(t, w.sent_stream == 1100 && w.sent_connection == 3001, "the first wait after a restart did not start the count")
+	h2_credit_wait_leave(&w, START)
+	testing.expect(t, h2_credit_wait_paid(w, RATE, 1100, 3001), "a wait of no time owes octets")
+}
+
+@(test)
+h2_rate_covers_the_whole_range_without_overflow :: proc(t: ^testing.T) {
+	LONGEST :: time.Duration(max(i64))
+	testing.expect(t, h2_rate_covers(1, 0, 0), "nothing does not cover no wait")
+	testing.expect(t, !h2_rate_covers(1, 0, 1), "nothing covers a nanosecond")
+	testing.expect(t, h2_rate_covers(1, 1, time.Second), "an octet does not cover a second at one a second")
+	testing.expect(t, !h2_rate_covers(1, 1, time.Second + 1), "an octet covers more than a second at one a second")
+	testing.expect(t, !h2_rate_covers(max(i64), max(i64), LONGEST), "the largest count covers the longest wait at the highest rate")
+	testing.expect(t, h2_rate_covers(max(i64), max(i64), time.Second), "the largest count does not cover a second at its own rate")
+	testing.expect(t, !h2_rate_covers(max(i64), max(i64) - 1, time.Second), "one octet under the highest rate covers a second")
+	testing.expect(t, h2_rate_covers(1, max(i64), LONGEST), "the largest count does not cover the longest wait at one a second")
+}
+
+h2_credit_advance :: proc(q: ^H2_Credit, d: time.Duration) {
+	q.r.started._nsec -= i64(d)
+}
+
+h2_credit_resets :: proc(q: ^H2_Credit, stream: u32) -> (count: int) {
+	at := 0
+	out := q.peer.out[:]
+	for at + 9 <= len(out) {
+		length := int(out[at]) << 16 | int(out[at + 1]) << 8 | int(out[at + 2])
+		id := (u32(out[at + 5]) & 0x7f) << 24 | u32(out[at + 6]) << 16 | u32(out[at + 7]) << 8 | u32(out[at + 8])
+		if out[at + 3] == 3 && id == stream && length == 4 && at + 13 <= len(out) && out[at + 12] == u8(http2.Error_Code.Cancel) {
+			count += 1
+		}
+		at += 9 + length
+	}
+	return
+}
+
+h2_credit_framed :: proc(q: ^H2_Credit, st: ^H2_Server_Stream) -> (own, connection: i64) {
+	output, ok := http2.connection_stream_output(&q.s._driver.engine, st.handle)
+	assert(ok)
+	return output.data_sent, output.connection_data_sent
+}
+
+H2_Dribble_Case :: struct {
+	config_rate: int,
+	stream_rate: int,
+	reset:       bool,
+}
+
+@(test)
+h2_server_resets_a_stream_whose_window_dribbles_under_the_rate :: proc(t: ^testing.T) {
+	cases := []H2_Dribble_Case{{500, 0, true}, {-1, 0, false}, {0, 0, false}, {500, -1, false}, {-1, 500, true}}
+	for c in cases {
+		q: H2_Credit
+		h2_credit_init(&q, 0, {false, false, true})
+		s := q.s
+		s._config.response_min_rate = c.config_rate
+		st := q.streams[0]
+		st.response_rate = c.stream_rate
+
+		h2_credit_passes(&q, 4)
+		testing.expect_value(t, st.credit, H2_Server_Credit.Stream)
+		armed := st.deadline
+		testing.expect_value(t, st.credit_wait.awaited, H2_Server_Credit.Stream if c.reset else H2_Server_Credit.None)
+
+		h2_credit_advance(&q, 50 * time.Second)
+		h2_credit_send(&q, 8, 0, 1, []u8{0, 0, 0x04, 0})
+		h2_credit_passes(&q, 4)
+		own, _ := h2_credit_framed(&q, st)
+		testing.expectf(t, own == 1024 && st.sent == 1024 && !st.request.closed, "%v: the grant let %v octets out, closed %v", c, own, st.request.closed)
+		testing.expect_value(t, st.credit, H2_Server_Credit.Stream)
+		if c.reset {
+			testing.expectf(t, st.deadline == armed, "%v: 1024 octets after 50 s restarted the idle deadline", c)
+			testing.expectf(t, st.credit_wait.waited_stream >= 50 * time.Second, "%v: the wait was forgotten: %v", c, st.credit_wait.waited_stream)
+		} else {
+			testing.expectf(t, st.deadline.at >= armed.at + i64(50 * time.Second), "%v: without a rate a frame restarts the idle deadline", c)
+			testing.expect_value(t, st.credit_wait, H2_Credit_Wait{})
+		}
+
+		h2_credit_advance(&q, 15 * time.Second)
+		h2_credit_passes(&q, 4)
+		if c.reset {
+			testing.expectf(t, st.request.closed && st.request.reset, "%v: the dribbled stream outlived its idle timeout", c)
+			testing.expect_value(t, st.reason, Error(.Deadline_Exceeded))
+			testing.expect_value(t, h2_credit_resets(&q, 1), 1)
+		} else {
+			testing.expectf(t, !st.request.closed, "%v: reset without a rate", c)
+			testing.expect_value(t, h2_credit_resets(&q, 1), 0)
+		}
+		testing.expect(t, q.streams[1].request.closed && q.streams[1].request.reset, "the stream granted nothing outlived its idle timeout")
+		testing.expect(t, !s._driver.failed && !s._driver.peer_gone, "the connection went with its stream")
+		h2_credit_destroy(&q)
+	}
+}
+
+@(test)
+h2_server_keeps_a_stream_whose_window_opens_at_the_rate :: proc(t: ^testing.T) {
+	q: H2_Credit
+	h2_credit_init(&q, 0, {false, false, true}, {4 * H2_CREDIT_CHUNK, H2_CREDIT_CHUNK, H2_CREDIT_CHUNK})
+	defer h2_credit_destroy(&q)
+	q.s._config.response_min_rate = 500
+	st := q.streams[0]
+	grant := []u8{0, 0, 0x40, 0}
+
+	h2_credit_passes(&q, 4)
+	armed := st.deadline
+
+	h2_credit_advance(&q, 20 * time.Second)
+	h2_credit_send(&q, 8, 0, 1, grant)
+	h2_credit_passes(&q, 4)
+	testing.expect_value(t, st.sent, i64(H2_CREDIT_CHUNK))
+	testing.expectf(t, st.deadline.at >= armed.at + i64(20 * time.Second), "16384 octets after 20 s did not restart the idle deadline")
+	testing.expect_value(t, st.credit_wait.waited, time.Duration(0))
+	testing.expect(t, st.credit == .Stream && st.credit_wait.awaited == .Stream, "the stream does not wait for its window again")
+	armed = st.deadline
+
+	h2_credit_advance(&q, 50 * time.Second)
+	h2_credit_send(&q, 8, 0, 1, grant)
+	h2_credit_passes(&q, 4)
+	testing.expect_value(t, st.sent, i64(2 * H2_CREDIT_CHUNK))
+	testing.expect(t, st.deadline == armed, "16384 octets after 50 s restarted the idle deadline")
+
+	h2_credit_advance(&q, time.Second)
+	h2_credit_send(&q, 8, 0, 1, grant)
+	h2_credit_passes(&q, 4)
+	testing.expect_value(t, st.sent, i64(3 * H2_CREDIT_CHUNK))
+	testing.expectf(t, st.deadline.at >= armed.at + i64(51 * time.Second), "32768 octets after 51 s did not restart the idle deadline")
+	testing.expect_value(t, st.credit_wait.waited, time.Duration(0))
+
+	h2_credit_advance(&q, 55 * time.Second)
+	h2_credit_passes(&q, 4)
+	testing.expect(t, !st.request.closed, "a stream that kept the rate was reset")
+
+	h2_credit_send(&q, 8, 0, 1, grant)
+	h2_credit_passes(&q, 6)
+	octets, ended := h2_credit_received(&q, 1)
+	testing.expectf(t, octets == 4 * H2_CREDIT_CHUNK && ended, "stream 1 received %v octets, end %v", octets, ended)
+	testing.expect(t, st.request.closed && !st.request.reset, "stream 1 did not complete")
+	testing.expect_value(t, h2_credit_resets(&q, 1), 0)
+}
+
+@(test)
+h2_server_keeps_a_stream_while_the_connections_window_moves_at_the_rate :: proc(t: ^testing.T) {
+	q: H2_Credit
+	h2_credit_init(&q, 65535, {false, false, false})
+	defer h2_credit_destroy(&q)
+	s := q.s
+	s._config.response_min_rate = 500
+	s._driver.engine._state._inbound._send_window = 0
+	first, second, third := q.streams[0], q.streams[1], q.streams[2]
+
+	h2_credit_passes(&q, 2)
+	testing.expect_value(t, s._credit_count, 3)
+	testing.expect_value(t, second.credit_wait.awaited, H2_Server_Credit.Connection)
+	armed, idle := second.deadline, third.deadline
+
+	h2_credit_advance(&q, 50 * time.Second)
+	h2_credit_send(&q, 8, 0, 0, []u8{0, 0, 0x75, 0x30})
+	h2_credit_passes(&q, 6)
+	testing.expect(t, first.request.closed && !first.request.reset, "stream 1 did not complete")
+	own, connection := h2_credit_framed(&q, second)
+	testing.expect_value(t, own, i64(30000 - H2_CREDIT_CHUNK))
+	testing.expect_value(t, connection, i64(30000))
+	left, _ := h2_credit_framed(&q, third)
+	testing.expect_value(t, left, i64(0))
+	testing.expectf(t, second.deadline.at >= armed.at + i64(50 * time.Second), "stream 3 was held to the octets its sibling took: the connection moved 30000 in 50 s")
+	testing.expect_value(t, second.credit_wait.waited_stream, time.Duration(0))
+	testing.expect_value(t, second.credit_wait.awaited, H2_Server_Credit.Connection)
+	testing.expect(t, third.deadline == idle, "a stream none of whose octets left restarted its idle deadline")
+
+	h2_credit_advance(&q, 15 * time.Second)
+	h2_credit_passes(&q, 4)
+	testing.expect(t, !second.request.closed, "a stream was reset for the credit its sibling took")
+	testing.expect(t, third.request.closed && third.request.reset, "the stream none of whose octets left outlived its idle timeout")
+	testing.expect_value(t, third.reason, Error(.Deadline_Exceeded))
+}
+
+@(test)
+h2_server_resets_the_streams_of_a_connection_whose_window_dribbles :: proc(t: ^testing.T) {
+	for rate in ([]int{500, -1}) {
+		q: H2_Credit
+		h2_credit_init(&q, 65535, {false, false, false})
+		s := q.s
+		s._config.response_min_rate = rate
+		s._driver.engine._state._inbound._send_window = 0
+		first := q.streams[0]
+
+		h2_credit_passes(&q, 2)
+		testing.expect_value(t, s._credit_count, 3)
+		armed := first.deadline
+
+		h2_credit_advance(&q, 50 * time.Second)
+		h2_credit_send(&q, 8, 0, 0, []u8{0, 0, 0x04, 0})
+		h2_credit_passes(&q, 4)
+		own, connection := h2_credit_framed(&q, first)
+		testing.expect_value(t, own, i64(1024))
+		testing.expect_value(t, connection, i64(1024))
+		testing.expectf(t, (first.deadline == armed) == (rate > 0), "rate %v: the idle deadline moved from %v to %v", rate, armed.at, first.deadline.at)
+
+		h2_credit_advance(&q, 15 * time.Second)
+		h2_credit_passes(&q, 4)
+		testing.expectf(t, first.request.closed == (rate > 0), "rate %v: stream 1 closed %v", rate, first.request.closed)
+		if rate > 0 {
+			testing.expect(t, first.request.reset, "stream 1 was not reset")
+			testing.expect_value(t, first.reason, Error(.Deadline_Exceeded))
+			testing.expect_value(t, h2_credit_resets(&q, 1), 1)
+			for st in q.streams[1:] {
+				testing.expectf(t, st.request.closed && st.request.reset, "stream %v, none of whose octets left, outlived its idle timeout", st.handle.stream_id)
+			}
+		}
+		testing.expect(t, !s._driver.failed && !s._driver.peer_gone, "the connection went with its streams")
+		h2_credit_destroy(&q)
+	}
+}
+
+h2_one_send :: proc(o: ^H2_One, kind, flags: u8, stream: u32, payload: []u8) {
+	at := len(o.wire)
+	h2_pool_frame(&o.wire, kind, flags, stream, payload)
+	for _ in 0 ..< 100 {
+		fed := http2.connection_feed(&o.s._driver.engine, o.wire[at:], 1 << 20)
+		assert(fed.error == nil)
+		at += fed.consumed
+		if at == len(o.wire) && fed.status != .Yield {
+			h2_server_ready(o.st)
+			return
+		}
+	}
+	assert(false, "the frame was not read")
+}
+
+h2_one_passes :: proc(o: ^H2_One, passes: int) {
+	for _ in 0 ..< passes {
+		h2_server_outputs(o.s)
+		h2_pool_drain(&o.s._driver.engine, &o.peer, 1 << 30)
+	}
+}
+
+h2_one_submit :: proc(o: ^H2_One, octets: int) {
+	heap := runtime.heap_allocator()
+	body := make([]u8, octets, heap)
+	defer delete(body, heap)
+	chunk, made := owned.copy_bounded(body, len(body), heap)
+	assert(made == nil)
+	assert(exchange_submit(o.x, &chunk) == .Accepted)
+	h2_server_ready(o.st)
+}
+
+@(test)
+h2_server_forgives_the_wait_of_a_stream_that_took_all_its_handler_produced :: proc(t: ^testing.T) {
+	o: H2_One
+	block := H2_ONE_GET
+	h2_one_init(&o, block[:], true, []u8{0, 4, 0, 0, 0, 0})
+	defer h2_one_destroy(&o)
+	o.s._config.response_min_rate = 500
+	o.s._config.response_idle_timeout = time.Minute
+	st := o.st
+	assert(exchange_respond(o.x, {status = .OK, content_length = -1}) == nil)
+	h2_one_passes(&o, 4)
+	testing.expect(t, st.head_sent && st.credit == .None, "the head left and nothing waits")
+
+	h2_one_submit(&o, 9)
+	h2_one_passes(&o, 2)
+	testing.expect_value(t, st.credit, H2_Server_Credit.Stream)
+	armed := st.deadline
+
+	h2_one_advance(&o, 10 * time.Second)
+	h2_one_send(&o, 8, 0, 1, []u8{0, 0, 0, 9})
+	h2_one_passes(&o, 3)
+	testing.expect_value(t, st.sent, i64(9))
+	testing.expectf(t, st.deadline.at >= armed.at + i64(10 * time.Second), "an event that left whole after 10 s did not restart the idle deadline")
+	testing.expect_value(t, st.credit_wait, H2_Credit_Wait{})
+	testing.expect_value(t, st.credit, H2_Server_Credit.None)
+
+	h2_one_submit(&o, 3000)
+	h2_one_passes(&o, 2)
+	testing.expect_value(t, st.credit, H2_Server_Credit.Stream)
+	armed = st.deadline
+	h2_one_advance(&o, 10 * time.Second)
+	h2_one_send(&o, 8, 0, 1, []u8{0, 0, 0x04, 0})
+	h2_one_passes(&o, 3)
+	testing.expect_value(t, st.sent, i64(9 + 1024))
+	testing.expect(t, st.deadline == armed, "1024 octets of 3000 after 10 s restarted the idle deadline")
+
+	h2_one_advance(&o, 55 * time.Second)
+	h2_one_passes(&o, 3)
+	testing.expect(t, st.request.closed && st.request.reset, "the stream that owes octets outlived its idle timeout")
+	testing.expect_value(t, st.reason, Error(.Deadline_Exceeded))
+}
+
+@(test)
+h2_server_charges_its_handler_nothing_and_a_stalled_write_to_the_connection :: proc(t: ^testing.T) {
+	CHUNK :: 16384
+	o: H2_One
+	block := H2_ONE_GET
+	h2_one_init(&o, block[:], true)
+	defer h2_one_destroy(&o)
+	o.s._config.response_min_rate = 500
+	o.s._config.response_idle_timeout = time.Minute
+	st := o.st
+	assert(exchange_respond(o.x, {status = .OK, content_length = -1}) == nil)
+	h2_one_passes(&o, 4)
+	testing.expect(t, st.head_sent && st.sent == 0, "the head left alone")
+	armed := st.deadline
+
+	h2_one_advance(&o, 50 * time.Second)
+	h2_one_submit(&o, 8 * CHUNK)
+	h2_server_outputs(o.s)
+	held := st.sent
+	testing.expectf(t, held > 0 && held < 8 * CHUNK, "the write that takes nothing held %v octets back", held)
+	testing.expectf(t, st.deadline.at >= armed.at + i64(50 * time.Second), "a frame queued after the handler's 50 s did not restart the idle deadline")
+	testing.expect_value(t, st.credit, H2_Server_Credit.None)
+	testing.expect_value(t, st.credit_wait.awaited, H2_Server_Credit.Connection)
+	testing.expect_value(t, st.credit_wait.waited, time.Duration(0))
+	armed = st.deadline
+
+	h2_one_advance(&o, 50 * time.Second)
+	h2_one_passes(&o, 4)
+	testing.expectf(t, st.sent > held && !st.request.closed, "the frames left and %v octets followed", st.sent - held)
+	testing.expectf(t, st.deadline.at >= armed.at + i64(50 * time.Second), "frames that left after the write's 50 s did not restart the idle deadline")
+	testing.expect_value(t, st.credit_wait.waited_stream, time.Duration(0))
+
+	h2_one_advance(&o, 50 * time.Second)
+	h2_one_passes(&o, 16)
+	testing.expect_value(t, st.sent, i64(8 * CHUNK))
+	testing.expect(t, !st.request.closed, "a stream that waited on its handler and its write was reset")
+}
