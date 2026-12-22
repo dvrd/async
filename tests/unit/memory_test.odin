@@ -368,6 +368,55 @@ server_memory_plan_reserves_a_floor_per_h3_connection :: proc(t: ^testing.T) {
 	testing.expect_value(t, server_memory_plan(required - 1, needs).shortfall_bytes, i64(1))
 }
 
+when ODIN_ARCH == .amd64 {
+	MEMORY_PIN_LIVE :: 49_784
+	MEMORY_PIN_CONNECTION :: 33_280
+} else {
+	MEMORY_PIN_LIVE :: 50_296
+	MEMORY_PIN_CONNECTION :: 33_792
+}
+
+memory_pin_shape :: proc(http3: H3_Server_Config) -> Server_Memory_Shape {
+	settings := Server_Config {
+		protocols = {.HTTP3},
+		request_bytes = SERVER_DEFAULT_REQUEST_BYTES,
+		http3 = http3,
+	}
+	settings.http3.max_connections = 1000
+	settings.http3.listeners = 1
+	return server_memory_shape(settings, 4)
+}
+
+@(test)
+server_memory_pins_the_sizes_an_h3_connection_is_planned_from :: proc(t: ^testing.T) {
+	ring := quic.stream_ring_bytes(http3.SEND_STREAM_WINDOW, http3.RECEIVE_STREAM_WINDOW)
+	testing.expect_value(t, size_of(http3.Live), MEMORY_PIN_LIVE)
+	testing.expect_value(t, size_of(quic.Connection), MEMORY_PIN_CONNECTION)
+	testing.expect_value(t, size_of(quic.Connection_Flight), 20_992)
+	testing.expect_value(t, size_of(quic.Stream_Extension), 45_696)
+	testing.expect_value(t, ring, 8_256)
+	testing.expect_value(t, quic.STREAM_STORE_STRIDE, 1_280)
+	testing.expect_value(t, quic.STREAM_FLOOR_BLOCKS, 5)
+	live := server_h3_connection_bytes()
+	testing.expect_value(t, live, (MEMORY_PIN_LIVE + 63) / 64 * 64)
+	needs := memory_pin_shape({})
+	testing.expect_value(t, needs.h3_connections, 1000)
+	fixed := server_memory_fixed(needs)
+	testing.expect_value(t, fixed - 1000 * i64(live), i64(19_220_846))
+	testing.expect_value(t, server_memory_required(needs) - fixed, i64(11_424_000))
+	plan := server_memory_plan(1 << 30, needs)
+	lendable := int((1 << 30 - fixed) / 100 * SERVER_QUIC_STREAM_SHARE_PERCENT / 1280)
+	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_STREAM].count, lendable + 1000 * 5)
+	rings := int((1 << 30 - fixed) / 100 * SERVER_QUIC_RING_SHARE_PERCENT / 8256)
+	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_RING].count, rings + 1000)
+	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_FLIGHT].count, 63)
+	when ODIN_ARCH != .amd64 {
+		testing.expect_value(t, lendable, 78_454)
+		testing.expect_value(t, rings, 2_432)
+		testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_EXTENSION].count, 439)
+	}
+}
+
 @(test)
 server_memory_required_is_the_documented_minimum :: proc(t: ^testing.T) {
 	slot := ws_session_slot_bytes({}) or_else 0
