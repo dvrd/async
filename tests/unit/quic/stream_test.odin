@@ -658,6 +658,58 @@ flight_give_returns_the_journal_to_the_floor :: proc(t: ^testing.T) {
 	testing.expect(t, c.flight == nil && c.floor.tx[0].active && c.floor.tx[0].pn == 500)
 }
 
+test_journal_full :: proc(t: ^testing.T, c: ^Connection) {
+	APP :: int(Space.Application)
+	flight_wire(c)
+	c.model.spaces[APP].next_send = 1
+	c.model.spaces[APP].acked_eliciting_end = 1
+	c.model.max_datagram_size = K_MIN_INITIAL_DATAGRAM
+	c.model.congestion_window = initial_window(K_MIN_INITIAL_DATAGRAM)
+
+	for k in 0 ..< u64(FLOOR_FRAMES) {
+		testing.expect(t, record_tx(c, {pn = k / JOURNAL_PACKET_FRAMES}))
+	}
+
+	testing.expect(t, flight_earned(c))
+	testing.expect_value(t, journal_free(c), 0)
+	testing.expect(t, c.flight == nil)
+}
+
+@(test)
+journal_claim_with_a_full_window_is_not_demand :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	test_journal_full(t, c)
+	defer test_flight_give(c)
+	window := c.model.congestion_window
+	c.model.bytes_in_flight = window
+	testing.expect(t, !journal_reserve(c, 1), "a full window was given a journal entry")
+	testing.expect(t, c.flight == nil, "a connection that may send nothing took a flight")
+	c.model.bytes_in_flight = window - K_MIN_INITIAL_DATAGRAM + 1
+	testing.expect(t, !journal_reserve(c, 2))
+	testing.expect(t, c.flight == nil, "a window without room for a datagram took a flight")
+	testing.expect(t, !record_tx(c, {pn = 99}))
+	testing.expect_value(t, c.tx_used, FLOOR_FRAMES)
+	c.model.bytes_in_flight = window - K_MIN_INITIAL_DATAGRAM
+	testing.expect(t, journal_reserve(c, 2), "a window with room for a datagram took no flight")
+	testing.expect(t, c.flight != nil)
+	testing.expect_value(t, journal_free(c), TX_FRAMES - FLOOR_FRAMES)
+}
+
+@(test)
+journal_claim_of_a_probe_does_not_wait_for_the_window :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	test_journal_full(t, c)
+	defer test_flight_give(c)
+	c.model.bytes_in_flight = 2 * c.model.congestion_window
+	testing.expect(t, !journal_reserve(c, 1))
+	testing.expect(t, c.flight == nil)
+	c.force_probe = true
+	testing.expect(t, journal_reserve(c, 1), "a probe waited for the congestion window")
+	testing.expect(t, c.flight != nil)
+}
+
 @(test)
 journal_keeps_its_entries_low_and_counted :: proc(t: ^testing.T) {
 	c := new(Connection)

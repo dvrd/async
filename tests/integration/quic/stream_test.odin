@@ -1962,6 +1962,71 @@ conn_control_frames_wait_for_the_floor_journal_and_go_out_when_it_has_room :: pr
 }
 
 @(test)
+conn_a_full_floor_journal_takes_no_flight_while_the_congestion_window_is_full :: proc(t: ^testing.T) {
+	LATER :: 50
+	STREAMS :: quic.PACKET_STREAM_FRAMES
+	PACKETS :: quic.FLOOR_FRAMES / STREAMS
+	APP :: int(quic.Space.Application)
+	#assert(quic.FLOOR_FRAMES % STREAMS == 0)
+	#assert(PACKETS < quic.FLOOR_PACKETS)
+	store := test_stream_store(1)
+	defer test_stream_store_free(store)
+	windows := bulk_windows()
+	windows.store.flights = &store.flights
+	p := open_pair(t, wide_limits(), false, windows)
+	settle(t, p)
+	c, s := p.client, p.server
+	flight_earn(t, p, c)
+
+	for round in 0 ..< PACKETS {
+		for k in 0 ..< STREAMS {
+			n, e := quic.write(c, u64(4 * k), []u8{u8(16 * round + k)}, false)
+			testing.expect(t, n == 1 && e == .None)
+		}
+
+		n, e := post(p, c, {delay = LATER})
+		testing.expect(t, n > 0 && e == .None)
+	}
+
+	testing.expect_value(t, quic.journal_free(c), 0)
+	testing.expect_value(t, c.model.order_n[APP], PACKETS)
+	testing.expect(t, quic.flight_earned(c) && c.flight == nil)
+	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
+	window := c.model.congestion_window
+	testing.expect(t, c.model.bytes_in_flight + c.model.max_datagram_size <= window)
+	c.model.congestion_window = c.model.bytes_in_flight
+	wn, we := quic.write(c, 0, []u8{0xee}, false)
+	testing.expect(t, wn == 1 && we == .None)
+	next := c.model.spaces[APP].next_send
+
+	for _ in 0 ..< 4 {
+		n, e := post(p, c, {})
+		testing.expectf(t, n == 0 && (e == .None || e == .Congestion), "sent %d, %v, %q", n, e, c.reason)
+		p.link.now += 1
+	}
+
+	testing.expect_value(t, c.model.spaces[APP].next_send, next)
+	testing.expect(t, c.flight == nil, "a connection whose congestion window is full took a flight")
+	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
+	testing.expect_value(t, store.flights.stats.reused, 0)
+	c.model.congestion_window = window
+	n, e := post(p, c, {})
+	testing.expect(t, n > 0 && e == .None, "the send did not go on once the window had room")
+	testing.expect(t, c.flight != nil, "a full floor journal with room in the window took no flight")
+	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS - 1)
+	p.link.now += LATER
+	testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+	settle(t, p)
+	got: [PACKETS + 2]u8
+	rn, _, re := quic.read(s, 0, got[:])
+	testing.expect(t, re == .None && rn == PACKETS + 1, "the stream data that waited did not arrive")
+	testing.expect_value(t, got[PACKETS], 0xee)
+	testing.expect(t, c.flight == nil)
+	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
+	close_pair(p)
+}
+
+@(test)
 conn_a_send_past_the_floor_with_no_flight_to_be_had_waits_for_one :: proc(t: ^testing.T) {
 	APP :: int(quic.Space.Application)
 	store := test_stream_store(64)

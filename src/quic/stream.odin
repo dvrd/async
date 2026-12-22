@@ -1647,12 +1647,26 @@ journal_reserve :: proc(c: ^Connection, entries: int) -> bool {
 		return false
 	}
 
+	if !flight_window_room(c) {
+		return false
+	}
+
 	if !flight_take(c) {
 		return false
 	}
 
 	assert(journal_free(c) >= entries)
 	return true
+}
+
+flight_window_room :: proc(c: ^Connection) -> bool {
+	m := &c.model
+
+	if c.force_probe {
+		return true
+	}
+
+	return m.bytes_in_flight <= m.congestion_window - m.max_datagram_size
 }
 
 journal_room :: proc(c: ^Connection) -> bool {
