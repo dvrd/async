@@ -2450,6 +2450,56 @@ stream_ring_need_counts_each_group_without_a_ring_once :: proc(t: ^testing.T) {
 }
 
 @(test)
+stream_pool_spares_count_what_the_shared_part_of_the_store_holds :: proc(t: ^testing.T) {
+	BLOCKS :: 400
+	LEFT :: budget.BLOCK_STEAL_BATCH
+	windows := Stream_Windows {
+		send      = 128 * POOL_BLOCK,
+		recv      = 128 * POOL_BLOCK,
+		allocator = context.allocator,
+	}
+	region, failed := mem.alloc_bytes(BLOCKS * STREAM_STORE_STRIDE, budget.BLOCK_ALIGNMENT)
+	assert(failed == nil)
+	defer {
+		sanitizer.address_unpoison(region)
+		_ = mem.free_bytes(region)
+	}
+	pools: [2]budget.Block_Pool
+	sharded: budget.Sharded_Pool
+	assert(budget.sharded_pool_init(&sharded, region, STREAM_STORE_STRIDE, pools[:]) == .None)
+	defer budget.sharded_pool_destroy(&sharded)
+	windows.store = { pool = &pools[0], base = raw_data(region), blocks = BLOCKS }
+
+	c := new(Connection)
+	defer free(c)
+	testing.expect_value(t, pool_setup(c, windows, 1 << 20), Connection_Error.None)
+	defer pool_release(c)
+	share := BLOCKS / STREAM_STORE_SHARE
+	testing.expect_value(t, pool_room(c, .Send), share)
+	testing.expect(t, pools[0].spares < share, "the worker's own cache holds less than a connection may take")
+	testing.expect_value(t, pool_spares(c, .Send), share)
+
+	elsewhere: [BLOCKS][^]u8
+	taken := 0
+	for sharded.overflow.spares > LEFT {
+		block, error := budget.block_take(&pools[1])
+		assert(error == nil)
+		elsewhere[taken] = block
+		taken += 1
+	}
+	defer for block in elsewhere[:taken] do budget.block_give(&pools[1], block)
+
+	reach := pools[0].spares + LEFT
+	testing.expect_value(t, pool_spares(c, .Send), reach)
+	b := &c.bufs[3]
+	b.used = true
+	more := u64(reach + 1) * POOL_BLOCK
+	testing.expect(t, !win_reserve(c, b, .Send, 0, more), "a block more than the store could give")
+	testing.expect(t, win_reserve(c, b, .Send, 0, u64(reach) * POOL_BLOCK), "the spares that were counted")
+	testing.expect_value(t, pool_spares(c, .Send), 0)
+}
+
+@(test)
 stream_blocks_are_wiped_up_to_their_highest_write :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)

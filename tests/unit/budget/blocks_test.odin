@@ -1070,6 +1070,42 @@ a_hot_worker_reaches_all_but_the_idle_workers_caches :: proc(t: ^testing.T) {
 }
 
 @(test)
+a_pool_reaches_its_spares_and_what_the_overflow_holds :: proc(t: ^testing.T) {
+	COUNT :: 100
+	region := fixed_region(COUNT, 64)
+	defer fixed_region_free(region)
+	pools: [2]Block_Pool
+	sharded: Sharded_Pool
+	testing.expect_value(t, sharded_pool_init(&sharded, region, 64, pools[:]), Allocator_Error.None)
+	keep := sharded_pool_keep(COUNT, 2)
+	testing.expect_value(t, block_pool_reach(&pools[0]), COUNT - keep)
+	testing.expect_value(t, block_pool_reach(&pools[1]), COUNT - keep)
+	taken: [COUNT][^]u8
+	count := 0
+	for block_pool_reach(&pools[0]) > 0 {
+		block, error := block_take(&pools[0])
+		testing.expect_value(t, error, nil)
+		taken[count] = block
+		count += 1
+	}
+	testing.expect_value(t, count, COUNT - keep)
+	_, exhausted := block_take(&pools[0])
+	testing.expect_value(t, exhausted, Allocator_Error.Exhausted)
+	testing.expect_value(t, block_pool_reach(&pools[1]), keep)
+	for block in taken[:count] do block_give(&pools[0], block)
+	testing.expect_value(t, block_pool_reach(&pools[0]), COUNT - keep)
+	sharded_pool_destroy(&sharded)
+
+	alone: Block_Pool
+	testing.expect_value(t, block_pool_init_fixed(&alone, region, 64, COUNT, nil), Allocator_Error.None)
+	testing.expect_value(t, block_pool_reach(&alone), COUNT)
+	block, _ := block_take(&alone)
+	testing.expect_value(t, block_pool_reach(&alone), COUNT - 1)
+	block_give(&alone, block)
+	block_pool_destroy(&alone)
+}
+
+@(test)
 a_shared_pool_takes_back_given_blocks_in_one_put :: proc(t: ^testing.T) {
 	COUNT :: 12
 	region := fixed_region(COUNT, 64)

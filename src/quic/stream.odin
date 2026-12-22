@@ -2372,7 +2372,7 @@ pool_spares :: proc(c: ^Connection, d: Direction) -> int {
 		_ = budget.block_pool_has(store, 1)
 	}
 
-	return min(room, store.spares)
+	return min(room, budget.block_pool_reach(store))
 }
 
 win_ring :: #force_inline proc(c: ^Connection, b: ^Buf, d: Direction) -> []u32 {

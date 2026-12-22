@@ -310,6 +310,11 @@ block_pool_has :: proc(pool: ^Block_Pool, need: int) -> bool {
 	return block_pool_gather(pool, need)
 }
 
+block_pool_reach :: proc(pool: ^Block_Pool) -> int {
+	if pool.overflow == nil do return pool.spares
+	return pool.spares + sync.atomic_load(&pool.overflow.spares)
+}
+
 block_pool_gather :: proc(pool: ^Block_Pool, need: int) -> bool {
 	block_claim(pool)
 	if pool.spares < need do block_pool_drain(pool)

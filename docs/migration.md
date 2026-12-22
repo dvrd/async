@@ -93,6 +93,7 @@ What it does not close: 64 stalled handshakes a second (128 / 2 s) still fill a 
 - The unified client does not reuse a pooled TLS connection that holds bytes past its response.
 - An HTTP/3 pool closes a lane that has been draining for `POOL_DRAIN_PATIENCE`, whatever it still retains, and a lane drops its client certificate pointers once authenticated (`tls.Quic_Session_Scope` can carry a precomputed client identity).
 - An HTTP/2 tunnel released from inside a tunnel step is freed when the pass ends.
+- `quic.stream_send_room` counts the blocks the shared part of a sharded stream store holds, not only what its worker holds (`budget.block_pool_reach`, new): it reported the worker's own blocks, or the one batch of 16 it fetches once those are used, however much the shared part held.
 
 ## v0.16.0
 
