@@ -1374,3 +1374,44 @@ a_shed_in_a_pool_of_its_own_takes_its_newest_waiter :: proc(t: ^testing.T) {
 	block_pool_wait_end(&pool, &waiters[1].waiter)
 	block_pool_destroy(&pool)
 }
+
+@(test)
+a_fixed_pool_s_capacity_is_its_own_blocks_and_the_overflow_s :: proc(t: ^testing.T) {
+	whole := fixed_region(4, 64)
+	defer fixed_region_free(whole)
+	own := fixed_region(4, 64)
+	defer fixed_region_free(own)
+	shared := fixed_region(10, 64)
+	defer fixed_region_free(shared)
+	alone: Block_Pool
+	assert(block_pool_init_fixed(&alone, whole, 64, 4, nil) == .None)
+	testing.expect_value(t, block_pool_capacity(&alone), 4)
+	overflow: Block_Overflow
+	assert(block_overflow_init(&overflow, shared, 64) == .None)
+	pools: [2]Block_Pool
+	overflow.pools = pools[:]
+	assert(block_pool_init_fixed(&pools[0], own, 64, 4, &overflow) == .None)
+	assert(block_pool_init_fixed(&pools[1], nil, 64, 8, &overflow) == .None)
+	testing.expect_value(t, block_pool_capacity(&pools[0]), 14)
+	testing.expect_value(t, block_pool_capacity(&pools[1]), 10)
+	taken: [6][^]u8
+
+	for &block in taken {
+		got, error := block_take(&pools[1])
+		assert(error == nil)
+		block = got
+	}
+
+	testing.expect_value(t, block_pool_capacity(&pools[0]), 14)
+	testing.expect_value(t, block_pool_capacity(&pools[1]), 10)
+
+	for block in taken {
+		block_give(&pools[1], block)
+	}
+
+	block_pool_destroy(&alone)
+
+	for &pool in pools {
+		block_pool_destroy(&pool)
+	}
+}

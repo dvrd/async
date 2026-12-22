@@ -2140,7 +2140,7 @@ pool_setup :: proc(
 	}
 
 	if w.store.pool != nil {
-		share := max(w.store.blocks / STREAM_STORE_SHARE, 1)
+		share := max(budget.block_pool_capacity(w.store.pool) / STREAM_STORE_SHARE, 1)
 		p.quota[.Send] = min(p.quota[.Send], share)
 		p.quota[.Recv] = min(p.quota[.Recv], share)
 	}

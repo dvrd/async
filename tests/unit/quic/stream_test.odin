@@ -2824,7 +2824,7 @@ stream_pool_spares_count_what_the_shared_part_of_the_store_holds :: proc(t: ^tes
 	defer free(c)
 	testing.expect_value(t, pool_setup(c, windows, 1 << 20), Connection_Error.None)
 	defer pool_release(c)
-	share := BLOCKS / STREAM_STORE_SHARE
+	share := budget.block_pool_capacity(&pools[0]) / STREAM_STORE_SHARE
 	testing.expect_value(t, pool_room(c, .Send), share)
 	testing.expect(t, pools[0].spares < share, "the worker's own cache holds less than a connection may take")
 	testing.expect_value(t, pool_spares(c, .Send), share)
@@ -2893,4 +2893,63 @@ stream_blocks_are_wiped_up_to_their_highest_write :: proc(t: ^testing.T) {
 	send := win_ring(c, b, .Send)[0]
 	send_advance(c, b, 100)
 	testing.expect(t, mem.check_zero(pool_block(&c.streams, send)[4:]), "the send block is wiped")
+}
+
+@(test)
+stream_pool_share_is_a_quarter_of_what_its_worker_reaches :: proc(t: ^testing.T) {
+	COUNT :: 900
+	WINDOW :: 1 << 30
+	STREAMS :: [2]u64{100, 16}
+
+	Cut :: struct {
+		pools, keep_each: int,
+		reach:            int,
+	}
+
+	windows := Stream_Windows {
+		send      = 256 << 10,
+		recv      = 256 << 10,
+		allocator = mem.panic_allocator(),
+	}
+	store: Resident_Store
+	resident_store_init(&store, &windows, COUNT, 2, 0)
+	defer resident_store_destroy(&store)
+	c: Connection
+	testing.expect_value(t, budget.block_pool_capacity(&store.blocks), COUNT)
+	testing.expect_value(t, pool_setup(&c, windows, WINDOW, STREAMS), Connection_Error.None)
+	testing.expect_value(t, c.streams.quota, [Direction]int{.Send = COUNT / 4, .Recv = COUNT / 4})
+	pool_release(&c)
+	budget.block_pool_destroy(&store.blocks)
+
+	for cut in ([]Cut{{1, COUNT, 900}, {4, COUNT, 360}, {8, COUNT, 200}, {8, 0, 676}, {8, 1, 893}}) {
+		pools: [8]budget.Block_Pool
+		sharded: budget.Sharded_Pool
+		sanitizer.address_unpoison(store.region)
+		made := budget.sharded_pool_init(
+			&sharded,
+			store.region,
+			STREAM_STORE_STRIDE,
+			pools[:cut.pools],
+			cut.keep_each,
+		)
+		assert(made == .None)
+		windows.store.pool = &pools[cut.pools - 1]
+		testing.expect_value(t, budget.block_pool_capacity(windows.store.pool), cut.reach)
+		testing.expect_value(t, pool_setup(&c, windows, WINDOW, STREAMS), Connection_Error.None)
+		testing.expectf(
+			t,
+			c.streams.quota == [Direction]int{.Send = cut.reach / 4, .Recv = cut.reach / 4},
+			"%v: a connection may hold %v of the %d blocks its worker reaches",
+			cut,
+			c.streams.quota,
+			cut.reach,
+		)
+		pool_release(&c)
+		testing.expect_value(t, budget.block_pool_out(windows.store.pool), 0)
+		budget.sharded_pool_destroy(&sharded)
+	}
+
+	sanitizer.address_unpoison(store.region)
+	again := budget.block_pool_init_fixed(&store.blocks, store.region, STREAM_STORE_STRIDE, COUNT, nil)
+	assert(again == .None)
 }

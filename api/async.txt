@@ -1242,6 +1242,7 @@ internal	Budget_Block_Pool	alias	budget.Block_Pool
 internal	Budget_Block_Pool	target	struct
 internal	Budget_Block_Pool.block_bytes	field	int
 internal	Budget_Block_Pool.keep	field	int
+internal	Budget_Block_Pool.own	field	int
 internal	Budget_Block_Pool.backing	field	mem.Allocator
 internal	Budget_Block_Pool.gauge	field	^i64
 internal	Budget_Block_Pool.fixed	field	bool

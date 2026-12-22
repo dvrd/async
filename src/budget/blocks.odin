@@ -8,6 +8,7 @@ import "core:sync"
 Block_Pool :: struct {
 	block_bytes: int,
 	keep:        int,
+	own:         int,
 	backing:     mem.Allocator,
 	gauge:       ^i64,
 	fixed:       bool,
@@ -114,6 +115,7 @@ block_pool_init_fixed :: proc(
 	pool^ = {
 		block_bytes  = block_bytes,
 		keep         = keep,
+		own          = count,
 		backing      = tree_backing({}),
 		fixed        = true,
 		overflow     = overflow,
@@ -304,6 +306,16 @@ block_pool_ready :: proc(pool: ^Block_Pool, need: int) -> bool {
 	if block_pool_gather(pool, need) do return true
 	if pool.fixed do pool.stats.exhausted += 1
 	return false
+}
+
+block_pool_capacity :: proc(pool: ^Block_Pool) -> int {
+	assert(pool.fixed, "only a pool over a region has a capacity")
+
+	if pool.overflow == nil {
+		return pool.own
+	}
+
+	return pool.own + pool.overflow.count
 }
 
 block_pool_has :: proc(pool: ^Block_Pool, need: int) -> bool {
