@@ -1535,6 +1535,13 @@ h1_response_pump :: proc(c: ^H1_Server) -> (progress: bool, error: Error) {
 	x := c._exchange
 	h1_transfer_resume(c, &c._write)
 
+	if c._view != nil && x.state != .Producing && x.state != .Finishing {
+		c._view, c._view_at = nil, 0
+		reason, _ := x.failure.(HTTP_Error)
+		h1_server_record(c, .Host_Cancelled, reason if reason != .None else .Unexpected_EOF)
+		return false, .Host_Cancelled
+	}
+
 	for {
 		if c._view == nil && x != nil {
 			if c._out_at == c._out_used {

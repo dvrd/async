@@ -13,6 +13,7 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import async "shared:async"
+import "shared:async/owned"
 import "shared:async/tls"
 
 US_ECHO_BYTES :: 20000
@@ -3015,4 +3016,99 @@ server_tls_batches_survive_partial_sends :: proc(t: ^testing.T) {
 	}
 	us_stop(t, app)
 	us_end(t, app)
+}
+
+UV_BYTES :: 8 << 20
+
+UV_App :: struct {
+	using app: US_App,
+	x:         async.Exchange_Body,
+	storage:   []u8,
+	calls:     int,
+	released:  bool,
+	failed:    sync.Sema,
+}
+
+uv_release :: proc(storage: []u8, user: rawptr) {
+	mem.set(raw_data(storage), 'Z', len(storage))
+	intrinsics.atomic_store(&(cast(^UV_App)user).released, true)
+}
+
+uv_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
+	v := cast(^UV_App)user
+	v.calls += 1
+	if v.calls == 1 {
+		config := async.Exchange_Config {
+			chunk_capacity          = 1,
+			max_retained_bytes      = UV_BYTES,
+			max_response_body_bytes = UV_BYTES,
+		}
+		assert(async.response_exchange_init(w, &v.x, config) == nil)
+		assert(async.exchange_respond(&v.x, {status = .OK, content_length = -1}) == nil)
+		assert(async.response_send(w, &v.x) == nil)
+		source := v.storage
+		chunk, taken := owned.take_custom(&source, UV_BYTES, uv_release, v)
+		assert(taken == nil)
+		assert(async.exchange_submit(&v.x, &chunk) == .Accepted)
+		return .Yield
+	}
+
+	if async.request_closed(r) {
+		async.exchange_destroy(&v.x)
+		return .Done
+	}
+
+	if v.calls == 3 {
+		assert(async.exchange_fail(&v.x, async.Error(.Host_Cancelled)))
+		sync.post(&v.failed)
+	}
+
+	return .Yield
+}
+
+@(test)
+server_http1_sends_nothing_of_a_chunk_its_handler_released :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	v := new(UV_App, runtime.heap_allocator())
+	defer free(v, runtime.heap_allocator())
+	v.storage = make([]u8, UV_BYTES, runtime.heap_allocator())
+	defer delete(v.storage, runtime.heap_allocator())
+	mem.set(raw_data(v.storage), 'A', UV_BYTES)
+	v.handler = uv_handler
+	if !us_start(t, &v.app, &r, {protocols = {.HTTP1}}) {
+		us_stop(t, &v.app)
+		end_runtime(t, &r)
+		return
+	}
+
+	client, dialed := e2e_dial_tcp({net.IP4_Loopback, v.port})
+	testing.expectf(t, dialed == nil, "dial: %v", dialed)
+	_, sent := net.send_tcp(client, transmute([]u8)string("GET / HTTP/1.1\r\nHost: a\r\n\r\n"))
+	testing.expectf(t, sent == nil, "the request went out: %v", sent)
+	testing.expect(t, sync.sema_wait_with_timeout(&v.failed, 30 * time.Second), "the handler failed its exchange")
+	testing.expect(t, intrinsics.atomic_load(&v.released), "the chunk was released")
+	scratch := make([]u8, 1 << 16, runtime.heap_allocator())
+	defer delete(scratch, runtime.heap_allocator())
+	total, kept, stale := 0, 0, 0
+
+	for {
+		n, error := net.recv_tcp(client, scratch)
+		if n <= 0 || error != nil {
+			break
+		}
+
+		total += n
+		for b in scratch[:n] {
+			kept += int(b == 'A')
+			stale += int(b == 'Z')
+		}
+	}
+
+	e2e_close_tcp(client)
+	testing.expect_value(t, stale, 0)
+	testing.expectf(t, kept > 0 && kept < UV_BYTES, "the body stopped short: %d of %d", kept, total)
+	us_stop(t, &v.app)
+	end_runtime(t, &r)
 }
