@@ -538,7 +538,8 @@ recovery_emit :: proc(
 		p^ = {}
 		p.active = true
 		m.packet_active[int(req.space)] |= u64(1) << uint(packet_index)
-        p.path_epoch=m.path_epoch;p.path=m.path
+		p.path_epoch = m.path_epoch
+		p.path = m.path
 		p.number = sp.next_send
 		p.sent_at = now
 		p.sent_bytes = target

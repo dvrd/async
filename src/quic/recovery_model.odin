@@ -74,7 +74,9 @@ Recovery_Recv_State :: enum u8 {
 }
 
 Recovery_Packet :: struct {
- path_epoch:u64, path:u32, ecn_mark:u8,
+	path_epoch:    u64,
+	path:          u32,
+	ecn_mark:      u8,
 	active:        bool,
 	number:        u64,
 	sent_at:       i64,
@@ -134,7 +136,7 @@ Recovery_Space_State :: struct {
 }
 
 Recovery :: struct {
- path_epoch:u64,
+	path_epoch:               u64,
 	initialized:              bool,
 	role:                     Recovery_Role,
 	local_cid, peer_cid:      [20]u8,
