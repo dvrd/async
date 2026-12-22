@@ -1838,20 +1838,24 @@ pump_next :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error
 		}
 	}
 
-	starved := false
+	held := Connection_Error.None
 
 	if c.phase == .Established || c.model.handshake_confirmed {
 		n, e, sent := pump_established(c, now, dst)
-		starved = sent && n == 0 && e == .Capacity && c.phase != .Failed
-		if sent && !starved {
+
+		if sent && send_held(c, n, e) {
+			held = e
+		}
+
+		if sent && held == .None {
 			return n, e
 		}
 	}
 
 	n, err, sent := send_ack_only(c, now, dst)
 
-	if starved && (!sent || err != .None) {
-		return 0, .Capacity
+	if held != .None && (!sent || err != .None) {
+		return 0, held
 	}
 
 	if sent {
@@ -1859,6 +1863,10 @@ pump_next :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error
 	}
 
 	return 0, .None
+}
+
+send_held :: proc(c: ^Connection, n: int, e: Connection_Error) -> bool {
+	return n == 0 && c.phase != .Failed && (e == .Capacity || e == .Congestion)
 }
 
 pump_established :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error, bool) {

@@ -2,6 +2,7 @@ package tests
 
 import "base:sanitizer"
 import "core:mem"
+import "core:net"
 import "shared:async/budget"
 import "core:testing"
 import "core:time"
@@ -508,6 +509,7 @@ bulk_random :: proc(state: ^u64) -> u64 {
 Bulk_Side :: struct {
 	c:             ^quic.Connection,
 	seed:          int,
+	out, into:     u64,
 	written, got:  int,
 	fin:           bool,
 	largest_write: int,
@@ -516,12 +518,12 @@ Bulk_Side :: struct {
 bulk_step :: proc(t: ^testing.T, side, other: ^Bulk_Side) {
 	chunk: [4096]u8
 	for side.written < BULK_BYTES {
-		n := min(quic.stream_send_room(side.c, 0), BULK_BYTES - side.written, len(chunk))
+		n := min(quic.stream_send_room(side.c, side.out), BULK_BYTES - side.written, len(chunk))
 		if n == 0 {
 			break
 		}
 		for &v, i in chunk[:n] {v = bulk_byte(side.seed, side.written + i)}
-		wn, e := quic.write(side.c, 0, chunk[:n], side.written + n == BULK_BYTES)
+		wn, e := quic.write(side.c, side.out, chunk[:n], side.written + n == BULK_BYTES)
 		if e == .Flow_Control {
 			break
 		}
@@ -532,7 +534,7 @@ bulk_step :: proc(t: ^testing.T, side, other: ^Bulk_Side) {
 		side.largest_write = max(side.largest_write, n)
 	}
 	for !side.fin {
-		n, fin, e := quic.read(side.c, 0, chunk[:])
+		n, fin, e := quic.read(side.c, side.into, chunk[:])
 		if !testing.expect_value(t, e, quic.Connection_Error.None) {
 			return
 		}
@@ -1971,6 +1973,467 @@ conn_a_connection_with_no_flight_to_be_had_still_acknowledges :: proc(t: ^testin
 	testing.expect(t, c.flight == nil && s.flight == nil)
 	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
 	close_pair(p)
+}
+
+congestion_fill :: proc(t: ^testing.T, p: ^Pair, c: ^quic.Connection, plan: sim.Plan) -> (packets: int) {
+	for _ in 0 ..< 2 * quic.CONNECTION_PACKETS {
+		n, e := post(p, c, plan)
+
+		if n == 0 || e != .None {
+			testing.expect_value(t, e, quic.Connection_Error.Congestion)
+			return packets
+		}
+
+		packets += 1
+	}
+
+	testing.expect(t, false, "nothing held the data back")
+	return packets
+}
+
+acknowledgment_alone :: proc(
+	t: ^testing.T,
+	to: ^quic.Connection,
+	datagram: []u8,
+) -> (
+	largest: u64,
+	delay: i64,
+	alone: bool,
+) {
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+	n := copy(packet[:], datagram)
+	dcid := to.local_cid_len
+
+	if quic.handshake_header_protection_remove(&to.hs, packet[:n], .One_RTT, dcid) != .None {
+		testing.expect(t, false, "header protection")
+		return
+	}
+
+	view, _, verr := quic.packet_decode_v1(packet[:n], dcid)
+	fields, ferr := quic.unprotected_fields_decode(view, packet[:n])
+
+	if verr != .None || ferr != .None {
+		testing.expect(t, false, "packet header")
+		return
+	}
+
+	received := to.model.spaces[int(quic.Space.Application)]
+	number, _ := quic.pn_decode(
+		received.has_largest_recv,
+		received.largest_recv,
+		u64(fields.packet_number),
+		fields.packet_number_length * 8,
+	)
+	header := view.packet_number_offset + fields.packet_number_length
+	plain: [quic.CONNECTION_MAX_DATAGRAM]u8
+	size, oerr := quic.handshake_payload_open(
+		&to.hs,
+		plain[:],
+		packet[:header],
+		packet[header:n],
+		.One_RTT,
+		number,
+	)
+
+	if oerr != .None {
+		testing.expect(t, false, "packet protection")
+		return
+	}
+
+	frames := plain[:size]
+
+	if len(frames) == 0 || frames[0] != 0x02 && frames[0] != 0x03 {
+		return
+	}
+
+	next :: proc(src: []u8, at: ^int) -> (u64, bool) {
+		v, used, err := quic.varint_decode(src[at^:])
+		at^ += used
+		return v, err == .None
+	}
+
+	at := 1
+	largest = next(frames, &at) or_return
+	field := next(frames, &at) or_return
+	ranges := next(frames, &at) or_return
+	_ = next(frames, &at) or_return
+
+	for _ in 0 ..< 2 * ranges {
+		_ = next(frames, &at) or_return
+	}
+
+	if frames[0] == 0x03 {
+		for _ in 0 ..< 3 {
+			_ = next(frames, &at) or_return
+		}
+	}
+
+	for octet in frames[at:] {
+		if octet != 0x00 {
+			return
+		}
+	}
+
+	return largest, quic.ack_delay_micros(field, quic.K_ACK_DELAY_EXPONENT), true
+}
+
+@(test)
+conn_a_connection_with_a_full_congestion_window_still_acknowledges :: proc(t: ^testing.T) {
+	ROUNDS :: quic.K_RECV_WINDOW / 2
+	STEP :: 10
+	HELD :: 1000
+	SIZE :: 16 * 1024
+	APP :: int(quic.Space.Application)
+	#assert(ROUNDS * STEP < HELD)
+	#assert(quic.K_INITIAL_WINDOW_PACKETS + ROUNDS < quic.K_RECV_WINDOW)
+	p := open_pair(t, wide_limits(), false, bulk_windows())
+	defer close_pair(p)
+	settle(t, p)
+	c, s := p.client, p.server
+	flight_earn(t, p, c)
+	p.link.now += 1000
+	data: [SIZE]u8
+	for &v, i in data {v = u8(i * 5)}
+	n, e := quic.write(c, 0, data[:], true)
+	testing.expect(t, n == len(data) && e == .None)
+	testing.expect(t, congestion_fill(t, p, c, {delay = HELD}) > 0, "nothing was sent")
+	window := c.model.congestion_window
+	in_flight := c.model.bytes_in_flight
+	records := c.model.packet_active[APP]
+	testing.expect(t, in_flight + c.max_datagram > window, "the window still takes a packet")
+	testing.expect(t, !c.model.pacer_blocked, "the pacer holds the data, not the window")
+	rtt := [4]i64{c.model.latest_rtt, c.model.smoothed_rtt, c.model.rttvar, c.model.min_rtt}
+	first := c.model.spaces[APP].next_send
+	acked := c.model.spaces[APP].largest_acked
+	closed := p.link.now
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+
+	for round in 0 ..< ROUNDS {
+		p.link.now += STEP
+		wn, we := quic.write(s, 1, []u8{u8(round)}, false)
+		testing.expect(t, wn == 1 && we == .None)
+		eliciting := s.model.spaces[APP].next_send
+		sn, se := post(p, s, {})
+		testing.expect(t, sn > 0 && se == .None)
+		testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+		pn := c.model.spaces[APP].next_send
+		timer := quic.connection_timer(c, us(p.link.now))
+		cn, ce := quic.pump(c, us(p.link.now), packet[:])
+		if !testing.expect(t, cn > 0 && ce == .None, "a connection with a full window did not acknowledge") {
+			return
+		}
+		largest, delay, alone := acknowledgment_alone(t, s, packet[:cn])
+		testing.expect(t, alone, "the packet carries more than an acknowledgment")
+		testing.expect_value(t, largest, eliciting)
+		testing.expect(t, delay <= quic.K_MAX_ACK_DELAY, "the acknowledgment waited past the advertised delay")
+		testing.expect(t, !quic.output_ack_eliciting(c))
+		testing.expect_value(t, quic.connection_timer(c, us(p.link.now)), timer)
+		testing.expect_value(t, c.model.spaces[APP].next_send, pn + 1)
+		testing.expect(t, quic.recovery_find_packet(&c.model, APP, pn) < 0)
+		testing.expect_value(t, c.model.packet_active[APP], records)
+		testing.expect_value(t, c.model.bytes_in_flight, in_flight)
+		testing.expect_value(t, c.model.congestion_window, window)
+		src, dst := endpoint(c, p)
+		testing.expect_value(t, sim.send(&p.link, src, dst, packet[:cn], {}), sim.Error.None)
+		again, ae := quic.pump(c, us(p.link.now), packet[:])
+		testing.expect_value(t, again, 0)
+		testing.expect_value(t, ae, quic.Connection_Error.Congestion)
+		testing.expect_value(t, c.model.spaces[APP].next_send, pn + 1)
+		testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+		testing.expect_value(t, s.model.packet_active[APP], 0)
+	}
+
+	testing.expect(t, us(p.link.now - closed) > 10 * quic.K_MAX_ACK_DELAY, "the window was not held long enough")
+	testing.expect_value(t, c.model.spaces[APP].next_send, first + ROUNDS)
+	testing.expect_value(t, c.model.spaces[APP].largest_acked, acked)
+	testing.expect_value(
+		t,
+		[4]i64{c.model.latest_rtt, c.model.smoothed_rtt, c.model.rttvar, c.model.min_rtt},
+		rtt,
+	)
+	testing.expect(t, c.phase == .Established && s.phase == .Established)
+	p.link.now += HELD
+	settle(t, p)
+	got: [SIZE]u8
+	r, fin, re := quic.read(s, 0, got[:])
+	testing.expect(t, re == .None && fin && r == len(data), "the held data is sent once the window opens")
+	testing.expect(t, string(got[:]) == string(data[:]))
+}
+
+@(test)
+conn_a_connection_held_by_its_pacer_still_acknowledges :: proc(t: ^testing.T) {
+	RTT :: 100 * quic.MICROS
+	APP :: int(quic.Space.Application)
+	p := open_pair(t, wide_limits(), false, bulk_windows())
+	defer close_pair(p)
+	settle(t, p)
+	c, s := p.client, p.server
+	flight_earn(t, p, c)
+	m := &c.model
+	m.congestion_window = quic.CONNECTION_PACKETS * c.max_datagram
+	m.smoothed_rtt = RTT
+	p.link.now += 1000
+	data: [32 * 1024]u8
+	n, e := quic.write(c, 0, data[:], false)
+	testing.expect(t, n == len(data) && e == .None)
+	testing.expect(t, congestion_fill(t, p, c, {drop = true}) > 0, "nothing was sent")
+	now := us(p.link.now)
+	testing.expect(t, m.pacer_blocked, "the pacer does not hold the data")
+	testing.expect(t, m.bytes_in_flight + c.max_datagram <= m.congestion_window, "the window holds the data")
+	timer := quic.connection_timer(c, now)
+	testing.expect(t, timer.armed && timer.kind == .Pacing && timer.at > now)
+	window, in_flight := m.congestion_window, m.bytes_in_flight
+	tokens, need := m.pacer_tokens, m.pacer_need
+	wn, we := quic.write(s, 1, []u8{'a'}, false)
+	testing.expect(t, wn == 1 && we == .None)
+	eliciting := s.model.spaces[APP].next_send
+	sn, se := post(p, s, {})
+	testing.expect(t, sn > 0 && se == .None)
+	testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+	pn := m.spaces[APP].next_send
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+	cn, ce := quic.pump(c, now, packet[:])
+	if !testing.expect(t, cn > 0 && ce == .None, "a connection held by its pacer did not acknowledge") {
+		return
+	}
+	largest, delay, alone := acknowledgment_alone(t, s, packet[:cn])
+	testing.expect(t, alone, "the packet carries more than an acknowledgment")
+	testing.expect_value(t, largest, eliciting)
+	testing.expect(t, delay <= quic.K_MAX_ACK_DELAY, "the acknowledgment waited past the advertised delay")
+	testing.expect(t, quic.recovery_find_packet(m, APP, pn) < 0)
+	testing.expect_value(t, m.bytes_in_flight, in_flight)
+	testing.expect_value(t, m.congestion_window, window)
+	testing.expect(t, m.pacer_blocked)
+	testing.expect_value(t, m.pacer_tokens, tokens)
+	testing.expect_value(t, m.pacer_need, need)
+	testing.expect_value(t, quic.connection_timer(c, now), timer)
+	again, ae := quic.pump(c, now, packet[:])
+	testing.expect_value(t, again, 0)
+	testing.expect_value(t, ae, quic.Connection_Error.Congestion)
+	testing.expect_value(t, m.spaces[APP].next_send, pn + 1)
+	paced, pe := quic.connection_on_timeout(c, timer.at, packet[:])
+	testing.expect(t, paced > 0 && pe == .None, "the data did not go on at the pacing timer")
+	testing.expect(t, quic.output_ack_eliciting(c))
+}
+
+PATH_CLIENT :: net.Endpoint{net.IP4_Loopback, 4000}
+PATH_SERVER :: net.Endpoint{net.IP4_Loopback, 4001}
+
+path_response_held :: proc(t: ^testing.T, p: ^Pair, now: i64, wait: quic.Connection_Error) -> bool {
+	APP :: int(quic.Space.Application)
+	c, s := p.client, p.server
+	m := &s.model
+	testing.expect_value(t, quic.migrate(c, now, PATH_SERVER), quic.Connection_Error.None)
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+	challenge := c.model.spaces[APP].next_send
+	cn, _, ce := quic.pump_to(c, now, packet[:])
+	testing.expect(t, cn > 0 && ce == .None)
+	testing.expect_value(t, quic.ingest_from(s, now, PATH_CLIENT, packet[:cn]), quic.Connection_Error.None)
+	active := s.migration.active
+	testing.expect(t, s.migration.paths[active].response_pending, "no path response is owed")
+	testing.expect(t, m.ack_pending[APP], "no acknowledgment is owed")
+	window, in_flight := m.congestion_window, m.bytes_in_flight
+	records := m.packet_active[APP]
+	pn := m.spaces[APP].next_send
+	an, to, ae := quic.pump_to(s, now, packet[:])
+	if !testing.expect(t, an > 0 && ae == .None, "a held path response held the acknowledgment") {
+		return false
+	}
+	testing.expect_value(t, to, PATH_CLIENT)
+	largest, delay, alone := acknowledgment_alone(t, c, packet[:an])
+	testing.expect(t, alone, "the packet carries more than an acknowledgment")
+	testing.expect_value(t, largest, challenge)
+	testing.expect(t, delay <= quic.K_MAX_ACK_DELAY, "the acknowledgment waited past the advertised delay")
+	testing.expect(t, quic.recovery_find_packet(m, APP, pn) < 0)
+	testing.expect_value(t, m.packet_active[APP], records)
+	testing.expect_value(t, m.bytes_in_flight, in_flight)
+	testing.expect_value(t, m.congestion_window, window)
+	testing.expect(t, s.migration.paths[active].response_pending, "the path response was dropped")
+	again, _, re := quic.pump_to(s, now, packet[:])
+	testing.expect_value(t, again, 0)
+	testing.expect_value(t, re, wait)
+	testing.expect_value(t, m.spaces[APP].next_send, pn + 1)
+	return true
+}
+
+@(test)
+conn_a_path_response_held_by_the_congestion_window_does_not_hold_the_acknowledgment :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false, bulk_windows())
+	defer close_pair(p)
+	settle(t, p)
+	testing.expect_value(t, quic.migration_enable(p.client, PATH_SERVER, 4), quic.Connection_Error.None)
+	testing.expect_value(t, quic.migration_enable(p.server, PATH_CLIENT, 4), quic.Connection_Error.None)
+	migration_exchange(t, p, PATH_CLIENT.port, 20)
+	c, s := p.client, p.server
+	p.link.now += 1000
+	now := us(p.link.now)
+	data: [16 * 1024]u8
+	n, e := quic.write(s, 1, data[:], false)
+	testing.expect(t, n == len(data) && e == .None)
+	datagrams: [2 * quic.K_INITIAL_WINDOW_PACKETS][1200]u8
+	sizes: [2 * quic.K_INITIAL_WINDOW_PACKETS]int
+	sent := 0
+
+	for sent < len(datagrams) {
+		size, _, pe := quic.pump_to(s, now, datagrams[sent][:])
+
+		if size == 0 || pe != .None {
+			testing.expect_value(t, pe, quic.Connection_Error.Congestion)
+			break
+		}
+
+		sizes[sent] = size
+		sent += 1
+	}
+
+	m := &s.model
+	testing.expect(t, sent > 0 && sent < len(datagrams), "the window never filled")
+	testing.expect(t, m.bytes_in_flight + s.max_datagram > m.congestion_window, "the window still takes a packet")
+	testing.expect(t, !m.pacer_blocked, "the pacer holds the data, not the window")
+	if !path_response_held(t, p, now, .Congestion) {
+		return
+	}
+
+	for i in 0 ..< sent {
+		testing.expect_value(t, quic.ingest_from(c, now, PATH_SERVER, datagrams[i][:sizes[i]]), quic.Connection_Error.None)
+	}
+
+	migration_exchange(t, p, PATH_CLIENT.port, 40)
+	testing.expect(t, !s.migration.paths[s.migration.active].response_pending, "the path response never went")
+	testing.expect(t, quic.established(c) && quic.established(s))
+}
+
+@(test)
+conn_a_path_response_with_no_flight_to_be_had_does_not_hold_the_acknowledgment :: proc(t: ^testing.T) {
+	store := test_stream_store(64)
+	defer test_stream_store_free(store)
+	p := open_pair(t, wide_limits(), false, test_store_windows(store))
+	defer close_pair(p)
+	settle(t, p)
+	testing.expect_value(t, quic.migration_enable(p.client, PATH_SERVER, 4), quic.Connection_Error.None)
+	testing.expect_value(t, quic.migration_enable(p.server, PATH_CLIENT, 4), quic.Connection_Error.None)
+	migration_exchange(t, p, PATH_CLIENT.port, 20)
+	c, s := p.client, p.server
+	held: [TEST_STREAM_FLIGHTS][^]u8
+
+	for &block in held {
+		taken, failed := budget.block_take(&store.flights)
+		testing.expect_value(t, failed, nil)
+		block = taken
+	}
+
+	p.link.now += 1000
+	floor_fill(t, p, s, 1, {drop = true})
+	testing.expect(t, s.flight == nil)
+	answered := path_response_held(t, p, us(p.link.now), .Capacity)
+
+	for block in held {
+		budget.block_give(&store.flights, block)
+	}
+
+	if !answered {
+		return
+	}
+
+	migration_exchange(t, p, PATH_CLIENT.port, 40)
+	testing.expect(t, !s.migration.paths[s.migration.active].response_pending, "the path response never went")
+	testing.expect(t, quic.established(c) && quic.established(s))
+}
+
+@(test)
+conn_two_connections_with_full_congestion_windows_acknowledge_each_other :: proc(t: ^testing.T) {
+	WAY :: 5
+	ROUNDS :: 10_000
+	SLOTS :: 4 * quic.CONNECTION_PACKETS
+	limits := wide_limits()
+	limits.max_stream_data = BULK_WINDOW
+	limits.recv_max_stream_data = BULK_WINDOW
+	p := open_pair(t, limits, false, bulk_windows())
+	defer close_pair(p)
+	sim.destroy(&p.link)
+	delete(p.slots)
+	delete(p.payloads)
+	p.slots = make([]sim.Packet_Slot, SLOTS)
+	p.payloads = make([]u8, SLOTS * 1200)
+	testing.expect_value(t, sim.init(&p.link, p.slots, p.payloads, 1200, p.timers), sim.Error.None)
+	settle(t, p)
+	p.link.now += 1000
+	sides := [2]Bulk_Side {
+		{c = p.client, seed = 1, out = 0, into = 1},
+		{c = p.server, seed = 2, out = 1, into = 0},
+	}
+	held: [2]int
+	together := 0
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+
+	for round := 0; round < ROUNDS && !(sides[0].fin && sides[1].fin); round += 1 {
+		if !testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None) {
+			return
+		}
+
+		bulk_step(t, &sides[0], &sides[1])
+		bulk_step(t, &sides[1], &sides[0])
+		now := us(p.link.now)
+		sent := 0
+		acknowledged: [2]bool
+
+		for side, k in sides {
+			c := side.c
+			src, dst := endpoint(c, p)
+
+			if timer := quic.connection_timer(c, now); timer.armed && timer.at <= now {
+				if !testing.expectf(t, timer.kind == .Pacing, "%d ms: a %v timer came due", i64(p.link.now), timer.kind) {
+					return
+				}
+
+				n, e := quic.connection_on_timeout(c, now, packet[:])
+
+				if !testing.expectf(t, e == .None || e == .Congestion || e == .Capacity, "timeout: %v, %q", e, c.reason) {
+					return
+				}
+
+				if n > 0 {
+					testing.expect_value(t, sim.send(&p.link, src, dst, packet[:n], {delay = WAY}), sim.Error.None)
+					sent += 1
+				}
+			}
+
+			alone := false
+
+			for _ in 0 ..< 2 * quic.CONNECTION_PACKETS {
+				n, e := quic.pump(c, now, packet[:])
+
+				if !testing.expectf(t, e == .None || e == .Congestion || e == .Capacity, "pump: %v, %q", e, c.reason) {
+					return
+				}
+
+				full := c.model.bytes_in_flight + c.max_datagram > c.model.congestion_window
+				acknowledged[k] ||= alone && e == .Congestion && full
+
+				if n == 0 || e != .None {
+					break
+				}
+
+				alone = !quic.output_ack_eliciting(c)
+				testing.expect_value(t, sim.send(&p.link, src, dst, packet[:n], {delay = WAY}), sim.Error.None)
+				sent += 1
+			}
+
+			held[k] += int(acknowledged[k])
+		}
+
+		together += int(acknowledged[0] && acknowledged[1])
+
+		if sent == 0 {
+			p.link.now += 1
+		}
+	}
+
+	testing.expect(t, sides[0].fin && sides[1].fin, "the transfer did not finish")
+	testing.expect_value(t, sides[0].got, BULK_BYTES)
+	testing.expect_value(t, sides[1].got, BULK_BYTES)
+	testing.expect(t, held[0] > 0 && held[1] > 0, "a side never acknowledged with its window full")
+	testing.expect(t, together > 0, "the two windows were never full together")
 }
 
 @(test)

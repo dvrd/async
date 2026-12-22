@@ -1125,6 +1125,13 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 			}
 		}
 
+		if send_held(c, n, e) {
+			if an, ae, acked := send_ack_only(c, now, dst); acked && ae == .None {
+				m.output = m.active
+				return an, m.paths[m.active].endpoint, .None
+			}
+		}
+
 		return n, path.endpoint, e
 	}
 
