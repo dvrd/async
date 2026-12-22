@@ -1241,6 +1241,73 @@ conn_a_send_with_no_flight_to_be_had_waits_for_one :: proc(t: ^testing.T) {
 	close_pair(p)
 }
 
+@(test)
+conn_unacknowledged_stream_data_goes_back_to_the_store_when_its_connection_expires :: proc(t: ^testing.T) {
+	U :: quic.MICROS
+	PERIOD :: 1000
+	STORE :: 64
+	store := test_stream_store(STORE)
+	defer test_stream_store_free(store)
+	limits := wide_limits()
+	limits.max_stream_data = BULK_WINDOW
+	limits.recv_max_stream_data = BULK_WINDOW
+	p := open_pair(t, limits, false, test_store_windows(store))
+	settle(t, p)
+	s := p.server
+	idle := budget.block_pool_out(&store.pool)
+	testing.expect_value(t, idle, 2 * quic.STREAM_FLOOR_BLOCKS)
+	start := i64(p.link.now) + 1
+	clock: quic.Idle_State
+	assert(quic.idle_configure(&clock, PERIOD, 0, start))
+	assert(quic.configure_timing(s, clock) == .None)
+	chunk: [4096]u8
+	written := 0
+
+	for {
+		n := min(quic.stream_send_room(s, 1), len(chunk))
+
+		if n == 0 {
+			break
+		}
+
+		wn, e := quic.write(s, 1, chunk[:n], false)
+		testing.expect_value(t, e, quic.Connection_Error.None)
+		written += wn
+	}
+
+	share := STORE / quic.STREAM_STORE_SHARE
+	testing.expect_value(t, s.streams.held[.Send], share)
+	testing.expect_value(t, budget.block_pool_out(&store.pool), idle + share)
+	packet: [1200]u8
+	now := start * U
+	n, pe := quic.pump(s, now, packet[:])
+	testing.expect(t, n > 0 && pe == .None)
+	last: quic.Connection_Error
+
+	for _ in 0 ..< 64 {
+		if s.phase != .Established {
+			break
+		}
+
+		timer := quic.connection_timer(s, now)
+		testing.expect(t, timer.armed && timer.at <= (start + PERIOD) * U)
+		now = max(now, timer.at)
+		ping: [1200]u8
+		testing.expect_value(t, quic.queue_ping(p.client), quic.Connection_Error.None)
+		cn, ce := quic.pump(p.client, now, ping[:])
+		testing.expect(t, cn > 0 && ce == .None)
+		_ = quic.ingest(s, now, 1, ping[:cn])
+		_, last = quic.connection_on_timeout(s, now, packet[:])
+	}
+
+	testing.expect_value(t, last, quic.Connection_Error.Closed)
+	testing.expect_value(t, s.reason, "no acknowledgment")
+	testing.expect_value(t, now, (start + PERIOD) * U)
+	testing.expect_value(t, budget.block_pool_out(&store.pool), quic.STREAM_FLOOR_BLOCKS)
+	close_pair(p)
+	testing.expect_value(t, budget.block_pool_out(&store.pool), 0)
+}
+
 test_rings_hold :: proc(t: ^testing.T, store: ^Test_Stream_Store) -> (held: [TEST_STREAM_RINGS][^]u8) {
 	for &block in held {
 		taken, failed := budget.block_take(&store.rings)
