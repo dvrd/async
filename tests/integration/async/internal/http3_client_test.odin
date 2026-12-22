@@ -187,7 +187,7 @@ h3_tunnel_destroy_from_another_task_is_refused :: proc(t: ^testing.T) {
 }
 
 H3_KEEPER_GUARD :: 45 * time.Second
-H3_KEEPER_LATE :: 20_000
+H3_KEEPER_PINGS :: 16
 
 h3_keeper_pool_destroy :: proc(t: ^testing.T, pool: ^H3_Pool) {
 	start := time.tick_now()
@@ -803,57 +803,70 @@ h3_pool_keeper_keeps_an_idle_lane_s_rtt :: proc(t: ^testing.T) {
 	}
 	defer h3_keeper_server_stop(server)
 
-	r: Runtime
-	testing.expect(t, init(&r, {workers = 2, task_capacity = 4, io_capacity = 8}) == nil)
-	testing.expect(t, start(&r) == nil)
-	roots: Cert_Pool
-	added, roots_error := cert_pool_parse(&roots, #load("../tests/testdata/credentials/rsa2048-valid.pem"))
-	testing.expect(t, added && roots_error == nil, "the trust roots loaded")
-	defer cert_pool_destroy(&roots)
-	pool := new(H3_Pool)
-	defer free(pool)
-	testing.expect_value(t, h3_pool_init(pool, {}), nil)
+	site := new(H3_Keeper_Site)
+	defer free(site)
+	h3_keeper_site_start(t, site)
+	defer h3_keeper_site_stop(t, site)
 
-	rounds :: 6
-	smoothed: [rounds]i64
+	rounds :: 2
+	pings: [rounds]int
 	latest: [rounds]i64
-	least: i64
+	smoothed: [rounds]i64
 	for round in 0 ..< rounds {
-		run := new(H3_Keeper_Run)
-		defer free(run)
-		run.r, run.pool, run.roots, run.port = &r, pool, &roots, port
-		run.task = {
-			data    = run,
-			resume  = h3_keeper_run_resume,
-			on_done = proc(data: rawptr) {sync.post(&(cast(^H3_Keeper_Run)data).done)},
+		if !h3_keeper_site_get(t, site, port) {
+			return
 		}
-		testing.expect(t, spawn(&r, &run.task) == nil)
-		finished := sync.sema_wait_with_timeout(&run.done, H3_KEEPER_GUARD)
-		if !testing.expectf(t, finished && run.status == 200, "round %d: %v %d", round, run.error, run.status) {
-			break
-		}
-		time.sleep(300 * time.Millisecond)
-		sync.lock(&pool._mutex)
-		for slot in pool._pool.slots {
-			if c := slot.client; c != nil && !c.dead {
-				smoothed[round] = c.transport.model.smoothed_rtt
-				latest[round] = c.transport.model.latest_rtt
-				least = c.transport.model.min_rtt
+		arrived := false
+		for !arrived && pings[round] < H3_KEEPER_PINGS {
+			pings[round] += 1
+			acknowledged: bool
+			arrived, acknowledged = h3_keeper_ping(site, port)
+			if !testing.expectf(t, acknowledged, "round %d: the idle lane took in the acknowledgment of ping %d", round, pings[round]) {
+				return
 			}
 		}
-		sync.unlock(&pool._mutex)
+		sync.lock(&site.pool._mutex)
+		if lane := h3_keeper_lane(site, port); lane != nil {
+			latest[round] = lane.transport.model.latest_rtt
+			smoothed[round] = lane.transport.model.smoothed_rtt
+		}
+		sync.unlock(&site.pool._mutex)
+		if !testing.expectf(t, arrived, "round %d: the keeper served the idle lane only at its timers while %d pings were acknowledged, so the lane's RTT takes in the wait for a timer: latest %d us, smoothed %d us", round, pings[round], latest[round], smoothed[round]) {
+			return
+		}
 	}
-	log.infof("min RTT %d us; after each gap, smoothed %v us, latest %v us", least, smoothed, latest)
-	for round in 0 ..< rounds {
-		testing.expectf(t, latest[round] < least + H3_KEEPER_LATE, "round %d: an RTT sample of %d us against a least of %d us", round, latest[round], least)
-	}
-	testing.expectf(t, smoothed[rounds - 1] < least + H3_KEEPER_LATE, "the smoothed RTT reached %d us against a least of %d us", smoothed[rounds - 1], least)
+	log.infof("after each exchange the keeper served the idle lane's input as it arrived within %v pings; the lane's RTT then: latest %v us, smoothed %v us", pings, latest, smoothed)
+}
 
-	h3_keeper_pool_destroy(t, pool)
-	testing.expect(t, wait_idle(&r) == nil)
-	shutdown(&r)
-	testing.expect(t, join(&r) == nil)
-	testing.expect(t, destroy(&r) == nil)
+h3_keeper_ping :: proc(site: ^H3_Keeper_Site, port: int) -> (arrived, acknowledged: bool) {
+	application :: int(quic.Space.Application)
+	sync.lock(&site.pool._mutex)
+	lane := h3_keeper_lane(site, port)
+	keeper := site.pool._keeper
+	if lane == nil || keeper == nil || quic.queue_ping(&lane.transport) != .None {
+		sync.unlock(&site.pool._mutex)
+		return false, false
+	}
+	first := lane.transport.model.spaces[application].next_send
+	arrivals := keeper._arrivals
+	keeper._at = rt.clock_tick()
+	_ = wake(keeper._runtime, &keeper._task)
+	sync.unlock(&site.pool._mutex)
+
+	start := time.tick_now()
+	for lane != nil && !acknowledged && time.tick_since(start) < H3_KEEPER_GUARD {
+		time.sleep(time.Millisecond)
+		sync.lock(&site.pool._mutex)
+		lane = h3_keeper_lane(site, port)
+		if lane != nil {
+			space := lane.transport.model.spaces[application]
+			acknowledged = space.has_largest_acked && space.largest_acked >= first
+		}
+		arrived = keeper._arrivals > arrivals
+		sync.unlock(&site.pool._mutex)
+	}
+
+	return
 }
 
 @(test)

@@ -55,6 +55,7 @@ H3_Keeper :: struct {
 	_parked:  bool,
 	_passes:     int,
 	_contended:  int,
+	_arrivals:   int,
 	_backoff:    time.Duration,
 	_watches: [http3.POOL_CAP]H3_Keeper_Watch,
 }
@@ -405,13 +406,18 @@ h3_keeper_resume :: proc(data: rawptr) -> Resume_Result {
 	}
 
 	now := rt.clock_tick()
+	due := time.tick_diff(k._at, now) >= 0
 	served := false
 	input := h3_keeper_watch(k)
 
-	if input || time.tick_diff(k._at, now) >= 0 {
+	if input || due {
 		bound := time.time_add(rt.clock_wall(), http3.CLIENT_MAX_WAIT)
 		_ = http3.pool_maintain(&p._pool, bound)
 		served = true
+	}
+
+	if served && !due {
+		k._arrivals += 1
 	}
 
 	wait, armed := http3.pool_next_wait(&p._pool)
