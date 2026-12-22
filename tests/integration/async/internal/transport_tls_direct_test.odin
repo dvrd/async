@@ -331,10 +331,10 @@ tls_direct_close_notify_and_idle_timeout_end_the_connection :: proc(t: ^testing.
 		return
 	}
 	defer td_close(&idle)
+	start := time.tick_now()
 	_, _ = tls_api.write(&idle, transmute([]u8)td_request("/"))
 	testing.expect(t, td_read_responses(t, &idle, 1, &bodies))
 	td_expect_direct(t, &run.s)
-	start := time.tick_now()
 	chunk: [64]u8
 	n, error := tls_api.read(&idle, chunk[:])
 	waited := time.tick_since(start)
