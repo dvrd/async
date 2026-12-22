@@ -3252,3 +3252,87 @@ hpack_encoder_keeps_its_newest_entries :: proc(t: ^testing.T) {
 	testing.expect_value(t, e._table._count, ENCODER_MAX_ENTRIES)
 	testing.expect(t, d._table._count > ENCODER_MAX_ENTRIES, "the decoder keeps more")
 }
+
+Full_Ring_Peer :: struct {
+	e: Encoder,
+	d: Decoder,
+	s: Field_Section,
+}
+
+full_ring_send :: proc(t: ^testing.T, peer: ^Full_Ring_Peer, fields: []Field, label: string) {
+	small: [247]u8
+	big: [8192]u8
+	written, error := encoder_encode(&peer.e, small[:], fields)
+	block := small[:written]
+
+	if error == .Destination_Undersized {
+		written, error = encoder_encode(&peer.e, big[:], fields)
+		block = big[:written]
+	}
+
+	testing.expectf(t, error == nil, "%s: encode %v", label, error)
+	result := block_test_decode(&peer.d, &peer.s, block, 7)
+	testing.expectf(t, result.status == .Ready, "%s: decode %v", label, result.status)
+	decoded, _ := section_fields(&peer.s)
+	block_test_fields(t, decoded, fields)
+	testing.expect_value(t, section_reset(&peer.s), nil)
+	scratch: [2][512]u8
+	same := peer.e._shadow._count == peer.e._table._count
+
+	for position in 0 ..< min(peer.e._table._count, peer.d._table._count, peer.e._shadow._count) {
+		index := STATIC_TABLE_SIZE + 1 + u64(position)
+		sent, _ := table_get(&peer.e._table, index, scratch[0][:])
+		received, _ := table_get(&peer.d._table, index, scratch[1][:])
+		same &&= sent == received
+		staged, _ := table_get(&peer.e._shadow, index, scratch[1][:])
+		same &&= sent == staged
+	}
+
+	testing.expectf(t, same, "%s: the tables differ", label)
+}
+
+@(test)
+hpack_encoder_restores_and_commits_a_ring_that_is_exactly_full :: proc(t: ^testing.T) {
+	limits := DEFAULT_LIMITS
+	limits.fields = 64
+	peer: Full_Ring_Peer
+	testing.expect_value(t, encoder_init(&peer.e, limits, 4096, rt.heap_allocator()), nil)
+	testing.expect_value(t, decoder_init(&peer.d, limits, 4096, rt.heap_allocator()), nil)
+	testing.expect_value(t, section_init(&peer.s, limits, rt.heap_allocator()), nil)
+	defer encoder_destroy(&peer.e)
+	defer decoder_destroy(&peer.d)
+	defer section_destroy(&peer.s)
+	values: [2][ENCODER_MAX_ENTRIES][12]u8
+	fields: [ENCODER_MAX_ENTRIES]Field
+
+	for &value, i in values[0] {
+		copy(value[:], "user-0000000")
+		value[10], value[11] = '0' + u8(i / 10), '0' + u8(i % 10)
+		full_ring_send(t, &peer, {{name = "x-id", value = string(value[:])}}, "warm")
+	}
+
+	testing.expect_value(t, peer.e._table._count, ENCODER_MAX_ENTRIES)
+	testing.expect_value(t, peer.e._table._used, len(peer.e._table._storage))
+	filler: [600]u8
+
+	for &octet, i in filler {
+		octet = 'A' + u8(i % 26)
+	}
+
+	retried := []Field{{name = "x-id", value = "user-VICTIMS"}, {name = "x-filler", value = string(filler[:])}}
+	full_ring_send(t, &peer, retried, "retried")
+	full_ring_send(t, &peer, retried[:1], "after the retry")
+
+	for &value, i in values[1] {
+		copy(value[:], "next-0000000")
+		value[10], value[11] = '0' + u8(i / 10), '0' + u8(i % 10)
+		fields[i] = {name = "x-id", value = string(value[:])}
+	}
+
+	full_ring_send(t, &peer, fields[:], "every entry replaced")
+	full_ring_send(t, &peer, retried, "retried after the replacement")
+
+	for i in 0 ..< ENCODER_MAX_ENTRIES {
+		full_ring_send(t, &peer, {{name = "x-id", value = string(values[0][i][:])}}, "the first values again")
+	}
+}

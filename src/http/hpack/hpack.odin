@@ -292,10 +292,11 @@ block_table_copy :: proc(dst, src: ^Table, recent: int) -> Error {
 	if count := min(recent, src._count); count > 0 {
 		slot := table_slot(src, count - 1)
 		start := int(src._entries[slot].offset)
-		size := src._tail - start
+		size := 0
 
-		if size < 0 {
-			size += len(src._storage)
+		for position in 0 ..< count {
+			entry := src._entries[table_slot(src, position)]
+			size += int(entry.name_size + entry.value_size)
 		}
 
 		first := copy(
