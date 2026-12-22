@@ -6,6 +6,7 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
+import "core:sys/posix"
 import "core:time"
 import async "shared:async"
 
@@ -47,6 +48,7 @@ Site :: struct {
 	resource:     [RESOURCE_BYTES]u8,
 	uploads:      i64,
 	upload_bytes: i64,
+	requests:     i64,
 }
 
 handle :: proc(
@@ -68,6 +70,7 @@ handle :: proc(
 		_ = async.response_text(w, .OK, BODY)
 	}
 
+	sync.atomic_add(&site.requests, 1)
 	return .Done
 }
 
@@ -88,6 +91,7 @@ upload :: proc(
 			return .Waiting
 		case .EOF:
 			sync.atomic_add(&site.uploads, 1)
+			sync.atomic_add(&site.requests, 1)
 			_ = async.response_text(w, .OK, BODY)
 			return .Done
 		case:
@@ -242,6 +246,37 @@ rss_bytes :: proc() -> i64 {
 	return pages * 4096
 }
 
+cpu_microseconds :: proc() -> i64 {
+	usage: posix.rusage
+
+	if posix.getrusage(.SELF, &usage) != .OK {
+		return 0
+	}
+
+	user := i64(usage.ru_utime.tv_sec) * 1_000_000 + i64(usage.ru_utime.tv_usec)
+	system := i64(usage.ru_stime.tv_sec) * 1_000_000 + i64(usage.ru_stime.tv_usec)
+
+	return user + system
+}
+
+Store_Traffic :: struct {
+	taken, stolen, spilled, exhausted, given_away: int,
+}
+
+store_traffic :: proc(s: ^async.Server) -> Store_Traffic {
+	traffic: Store_Traffic
+
+	for &pool in s._h3_requests.streams.pools {
+		traffic.taken += pool.stats.reused
+		traffic.stolen += pool.stats.stolen
+		traffic.spilled += pool.stats.spilled
+		traffic.exhausted += pool.stats.exhausted
+		traffic.given_away += sync.atomic_load(&pool.stats.given_away)
+	}
+
+	return traffic
+}
+
 h3_connections :: proc(s: ^async.Server) -> int {
 	total := 0
 	h3 := &s._h3
@@ -298,6 +333,22 @@ report :: proc(site: ^Site, label: string, started: time.Tick) {
 		m.record_wait_sheds,
 		sync.atomic_load(&site.uploads),
 		sync.atomic_load(&site.upload_bytes),
+	)
+	traffic := store_traffic(&site.server)
+	fmt.sbprintf(
+		&b,
+		" requests=%d cpu_us=%d store_taken=%d store_stolen=%d store_spilled=%d",
+		sync.atomic_load(&site.requests),
+		cpu_microseconds(),
+		traffic.taken,
+		traffic.stolen,
+		traffic.spilled,
+	)
+	fmt.sbprintf(
+		&b,
+		" store_exhausted=%d store_given_away=%d",
+		traffic.exhausted,
+		traffic.given_away,
 	)
 	fmt.println(strings.to_string(b))
 	free_all(context.temp_allocator)
