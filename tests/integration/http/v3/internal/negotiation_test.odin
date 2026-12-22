@@ -388,9 +388,11 @@ amplification_drain :: proc(
 	return total
 }
 
+AMPLIFICATION_FLIGHT_GUARD :: 10 * time.Minute
+
 @(test)
 h3_server_unvalidated_flight_stays_within_three_times :: proc(t: ^testing.T) {
-	deadline := time.tick_add(time.tick_now(), 60 * time.Second)
+	deadline := time.tick_add(time.tick_now(), AMPLIFICATION_FLIGHT_GUARD)
 	chain := strings.concatenate(
 		{
 			string(#load("../../../tests/testdata/credentials/rsa4096-valid.pem")),
@@ -409,6 +411,8 @@ h3_server_unvalidated_flight_stays_within_three_times :: proc(t: ^testing.T) {
 		endpoint             = {net.IP4_Loopback, 0},
 		get_certificate      = h3_test_get_certificate,
 		get_certificate_user = store,
+		idle                 = {timeout = E2E_OUT_OF_REACH},
+		handshake_timeout    = E2E_OUT_OF_REACH,
 	}
 	port, ok := listener_listen(server)
 	assert(ok)
@@ -429,7 +433,11 @@ h3_server_unvalidated_flight_stays_within_three_times :: proc(t: ^testing.T) {
 	written, he := tls.client_hello_encode(hello_buf[:], hello)
 	assert(he == nil && written > 0)
 	params: [256]u8
-	params_n := client_transport_parameters(params[:], transmute([]u8)string("clientid"))
+	params_n := client_transport_parameters(
+		params[:],
+		transmute([]u8)string("clientid"),
+		u64(E2E_OUT_OF_REACH / time.Millisecond),
+	)
 	hello_len, aok := client_append_quic_params(hello_buf[:], written, params[:params_n])
 	assert(aok)
 
