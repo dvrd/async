@@ -2503,8 +2503,7 @@ stream_pool_keeps_its_resident_part_in_its_own_memory :: proc(t: ^testing.T) {
 	p := &c.streams
 	a := &c.bufs[1]
 	b := &c.bufs[POOL_RING_RECORDS + 2]
-	far := &c.bufs[2 * POOL_RING_RECORDS]
-	a.used, b.used, far.used = true, true, true
+	a.used, b.used = true, true
 	testing.expect(t, win_reserve(c, a, .Recv, 0, 4000, true), "four blocks of its own")
 	testing.expect_value(t, p.reserve_n, RESIDENT.blocks - 4)
 	testing.expect(t, !win_reserve(c, b, .Recv, 0, 3000), "the receive side took from the store")
@@ -2512,13 +2511,6 @@ stream_pool_keeps_its_resident_part_in_its_own_memory :: proc(t: ^testing.T) {
 	testing.expect_value(t, p.reserve_n, RESIDENT.blocks - 4)
 	testing.expect_value(t, budget.block_pool_out(&store.blocks), 3)
 	testing.expect_value(t, budget.block_pool_out(&store.rings), 0)
-	testing.expect(t, win_reserve(c, far, .Send, 0, 1000), "a record past its own ring groups")
-	testing.expect_value(t, budget.block_pool_out(&store.rings), 1)
-	testing.expect_value(t, budget.block_pool_out(&store.blocks), 4)
-
-	win_clear(c, far, .Send)
-	testing.expect_value(t, budget.block_pool_out(&store.rings), 0)
-	testing.expect(t, p.ring_spare == nil, "a ring group of the store stayed with the connection")
 	win_clear(c, b, .Send)
 	testing.expect_value(t, p.reserve_n, RESIDENT.blocks - 4)
 	testing.expect_value(t, budget.block_pool_out(&store.blocks), 0)

@@ -2712,9 +2712,11 @@ Test_Shard_Store :: struct {
 	block_pools:   []budget.Block_Pool,
 	ring_pools:    []budget.Block_Pool,
 	flights:       budget.Block_Pool,
+	extensions:    budget.Block_Pool,
 	region:        []u8,
 	ring_region:   []u8,
 	flight_region: []u8,
+	extension_region: []u8,
 	window:        int,
 }
 
@@ -2723,6 +2725,7 @@ Test_Shard_Cut :: struct {
 }
 
 TEST_SHARD_FLIGHTS :: 64
+TEST_SHARD_EXTENSIONS :: 2
 
 test_shard_store :: proc(cut: Test_Shard_Cut) -> ^Test_Shard_Store {
 	store := new(Test_Shard_Store)
@@ -2752,6 +2755,21 @@ test_shard_store :: proc(cut: Test_Shard_Cut) -> ^Test_Shard_Store {
 	store.flight_region = flights
 	flight_pool := budget.block_pool_init_fixed(&store.flights, flights, flight_bytes, TEST_SHARD_FLIGHTS, nil)
 	assert(flight_pool == .None)
+	extension_bytes := (size_of(quic.Stream_Extension) + budget.BLOCK_ALIGNMENT - 1) &~ (budget.BLOCK_ALIGNMENT - 1)
+	extensions, extensions_failed := mem.alloc_bytes(
+		TEST_SHARD_EXTENSIONS * extension_bytes,
+		budget.BLOCK_ALIGNMENT,
+	)
+	assert(extensions_failed == nil)
+	store.extension_region = extensions
+	extension_pool := budget.block_pool_init_fixed(
+		&store.extensions,
+		extensions,
+		extension_bytes,
+		TEST_SHARD_EXTENSIONS,
+		nil,
+	)
+	assert(extension_pool == .None)
 	return store
 }
 
@@ -2759,12 +2777,15 @@ test_shard_store_free :: proc(store: ^Test_Shard_Store) {
 	budget.sharded_pool_destroy(&store.blocks)
 	budget.sharded_pool_destroy(&store.rings)
 	budget.block_pool_destroy(&store.flights)
+	budget.block_pool_destroy(&store.extensions)
 	sanitizer.address_unpoison(store.region)
 	sanitizer.address_unpoison(store.ring_region)
 	sanitizer.address_unpoison(store.flight_region)
+	sanitizer.address_unpoison(store.extension_region)
 	_ = mem.free_bytes(store.region)
 	_ = mem.free_bytes(store.ring_region)
 	_ = mem.free_bytes(store.flight_region)
+	_ = mem.free_bytes(store.extension_region)
 	delete(store.block_pools)
 	delete(store.ring_pools)
 	free(store)
@@ -2781,6 +2802,7 @@ test_shard_windows :: proc(store: ^Test_Shard_Store, shard: int) -> quic.Stream_
 			blocks  = len(store.region) / quic.STREAM_STORE_STRIDE,
 			rings   = &store.ring_pools[shard],
 			flights = &store.flights,
+			extensions = &store.extensions,
 		},
 	}
 }
@@ -2819,8 +2841,11 @@ backed_pair :: proc(
 	client: quic.Stream_Windows,
 	shape: Backed_Shape,
 	memory: ^[]u8,
+	lease := quic.Credit_Limits{},
+	stats: ^quic.Credit_Stats = nil,
+	store: ^quic.Stream_Windows = nil,
 ) -> ^Pair {
-	server := client
+	server := client if store == nil else store^
 	server.resident = backed_resident(shape)
 	memory^ = test_resident_memory(&server)
 	streams := u64(max(shape.requests, shape.uni))
@@ -2840,6 +2865,8 @@ backed_pair :: proc(
 		raise_stream_limits = true,
 		server_windows = &server,
 		server_streams = {u64(shape.requests), u64(shape.uni)},
+		server_lease = lease,
+		server_credit = stats,
 	)
 	settle(t, p)
 	testing.expect(t, quic.established(p.client) && quic.established(p.server))
@@ -3170,4 +3197,363 @@ conn_holders_without_a_resident_part_take_what_their_worker_reaches :: proc(t: ^
 	testing.expect(t, drained.discarded > 0, "every packet found its blocks")
 	testing.expect_value(t, drained.upload, quic.Connection_Error.Capacity)
 	testing.expect(t, !drained.completed)
+}
+
+LEASE_WINDOW :: 256 * 1024
+LEASE_LIMIT :: 16 * 15 * 1024
+LEASE_STORE :: 2048
+LEASE_RINGS :: 64
+LEASE_PACKETS :: 1024
+LEASE_ROUNDS :: 200_000
+LEASE_DELAY :: sim.Plan{delay = 500}
+LEASE_UPLOAD :: 512 * 1024
+LEASE_ROW :: 16
+LEASE_SPLIT :: Test_Shard_Cut{LEASE_STORE, LEASE_RINGS, 4, LEASE_STORE, LEASE_WINDOW}
+LEASE_CACHED :: Test_Shard_Cut{LEASE_STORE, LEASE_RINGS, 4, 0, LEASE_WINDOW}
+LEASE_WHOLE :: Test_Shard_Cut{LEASE_STORE, LEASE_RINGS, 1, LEASE_STORE, LEASE_WINDOW}
+LEASE_CLIENT :: Test_Shard_Cut{LEASE_STORE, LEASE_RINGS, 1, LEASE_STORE, LEASE_WINDOW}
+
+Lease_Pair :: struct {
+	p:      ^Pair,
+	store:  ^Test_Shard_Store,
+	client: ^Test_Shard_Store,
+	memory: []u8,
+	stats:  quic.Credit_Stats,
+}
+
+lease_pair :: proc(t: ^testing.T, cut: Test_Shard_Cut, lease: quic.Credit_Limits) -> ^Lease_Pair {
+	x := new(Lease_Pair)
+	x.store = test_shard_store(cut)
+	x.client = test_shard_store(LEASE_CLIENT)
+	server := test_shard_windows(x.store, 0)
+	client := test_shard_windows(x.client, 0)
+	x.p = backed_pair(t, client, SHAPE_M, &x.memory, lease, &x.stats, &server)
+	p := x.p
+	sim.destroy(&p.link)
+	delete(p.slots)
+	delete(p.payloads)
+	p.slots = make([]sim.Packet_Slot, LEASE_PACKETS)
+	p.payloads = make([]u8, LEASE_PACKETS * 1200)
+	testing.expect_value(t, sim.init(&p.link, p.slots, p.payloads, 1200, p.timers), sim.Error.None)
+	p.link.now = tick_of(max(p.client.model.clock, p.server.model.clock))
+
+	return x
+}
+
+lease_pair_free :: proc(x: ^Lease_Pair) {
+	close_pair(x.p)
+	_ = mem.free_bytes(x.memory)
+	test_shard_store_free(x.store)
+	test_shard_store_free(x.client)
+	free(x)
+}
+
+lease_step :: proc(t: ^testing.T, p: ^Pair, plan: sim.Plan) {
+	sent := 0
+
+	for c in ([2]^quic.Connection{p.client, p.server}) {
+		floor_due(p, c, plan)
+		posted, ok := floor_send(t, p, c, plan)
+		testing.expect(t, ok)
+		sent += posted
+	}
+
+	testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+
+	if sent != 0 {
+		return
+	}
+
+	next := max(sim.Tick)
+
+	for slot in p.link.packets {
+		if slot.active {
+			next = min(next, slot.at)
+		}
+	}
+
+	for c in ([2]^quic.Connection{p.client, p.server}) {
+		if timer := quic.connection_timer(c, us(p.link.now)); timer.armed {
+			next = min(next, tick_of(timer.at))
+		}
+	}
+
+	next = max(next, p.link.now + 1) if next != max(sim.Tick) else p.link.now + 1
+	testing.expect_value(t, deliver(p, i64(next)), quic.Connection_Error.None)
+}
+
+lease_upload :: proc(t: ^testing.T, p: ^Pair, id: u64, bytes: int, pause := sim.Tick(0)) -> bool {
+	chunk: [quic.POOL_BLOCK]u8
+	written, read := 0, 0
+
+	for round := 0; round < LEASE_ROUNDS && read < bytes; round += 1 {
+		for written < bytes && (pause == 0 || written == read) {
+			wrote, e := quic.write(p.client, id, chunk[:min(len(chunk), bytes - written)], false)
+
+			if e == .Flow_Control || e == .Capacity {
+				break
+			}
+
+			if !testing.expect_value(t, e, quic.Connection_Error.None) {
+				return false
+			}
+
+			written += wrote
+		}
+
+		lease_step(t, p, LEASE_DELAY)
+
+		for {
+			n, _, e := quic.read(p.server, id, chunk[:])
+			testing.expect_value(t, e, quic.Connection_Error.None)
+			read += n
+
+			if n == 0 {
+				break
+			}
+		}
+
+		if pause != 0 && written == read {
+			p.link.now += pause
+		}
+	}
+
+	return read == bytes
+}
+
+lease_quiet :: proc(t: ^testing.T, p: ^Pair) {
+	for _ in 0 ..< 64 {
+		lease_step(t, p, LEASE_DELAY)
+	}
+}
+
+lease_blocks :: proc(window: u64) -> int {
+	receivers := SHAPE_M.requests + SHAPE_M.uni
+	return quic.credit_need(window, receivers) - backed_resident(SHAPE_M).blocks
+}
+
+lease_grows_and_returns :: proc(t: ^testing.T, cut: Test_Shard_Cut) {
+	x := lease_pair(t, cut, {window = LEASE_LIMIT})
+	p := x.p
+	s := p.server
+	idle := test_shard_used(x.store)
+	testing.expect_value(t, idle, 0)
+	testing.expect_value(t, s.credit.window, SHAPE_M.window)
+
+	testing.expect(t, lease_upload(t, p, 0, LEASE_UPLOAD), "the fast upload did not arrive")
+	lease_quiet(t, p)
+	lent := lease_blocks(LEASE_LIMIT)
+	testing.expect_value(t, s.credit.window, u64(LEASE_LIMIT))
+	testing.expect_value(t, s.model.recv_withheld, u64(0))
+	testing.expect_value(t, s.streams.lent, lent)
+	testing.expect_value(t, x.stats, quic.Credit_Stats{refused = 0, lent = lent})
+	testing.expect_value(t, test_shard_used(x.store), lent)
+	testing.expect_value(t, s.model.recv_max_data, u64(LEASE_UPLOAD + LEASE_LIMIT))
+	testing.expect_value(t, p.client.model.max_data, s.model.recv_max_data)
+
+	slow := (LEASE_LIMIT + LEASE_LIMIT / 2) / quic.POOL_BLOCK * quic.POOL_BLOCK
+	testing.expect(t, lease_upload(t, p, 0, slow, 20_000), "the slow upload did not arrive")
+	lease_quiet(t, p)
+	testing.expect_value(t, s.credit.window, SHAPE_M.window)
+	testing.expect_value(t, s.model.recv_withheld, u64(0))
+	testing.expect_value(t, s.streams.lent, 0)
+	testing.expect_value(t, x.stats, quic.Credit_Stats{})
+	testing.expect_value(t, test_shard_used(x.store), 0)
+	testing.expect_value(t, s.model.recv_max_data, u64(LEASE_UPLOAD + slow) + SHAPE_M.window)
+	testing.expect_value(t, p.client.model.max_data, s.model.recv_max_data)
+
+	testing.expect(t, lease_upload(t, p, 0, LEASE_UPLOAD), "the second fast upload did not arrive")
+	lease_quiet(t, p)
+	testing.expect_value(t, s.credit.window, u64(LEASE_LIMIT))
+	testing.expect_value(t, s.streams.lent, lent)
+
+	sent := u64(2 * LEASE_UPLOAD + slow)
+	along := raw.Hold {
+		streams = 1,
+		each    = (LEASE_LIMIT / quic.POOL_BLOCK - 1) / LEASE_ROW * LEASE_ROW,
+		first   = sent + quic.POOL_BLOCK,
+		step    = quic.POOL_BLOCK,
+	}
+	raw_inject(t, p, &along, LEASE_ROW)
+	testing.expect_value(t, s.streams.held[.Recv], along.each)
+	testing.expect(t, along.each > backed_resident(SHAPE_M).blocks, "the held octets fit the resident part")
+	testing.expect_value(t, test_shard_used(x.store), lent)
+	testing.expect(t, quic.established(s) && s.fail_code == 0, "the held octets closed the connection")
+	past := raw.Hold{streams = 1, each = 1, first = sent + LEASE_LIMIT, step = quic.POOL_BLOCK}
+	packet: [quic.K_MIN_INITIAL_DATAGRAM]u8
+	n, _ := raw.hold_packet(p.client, &past, packet[:], 1)
+	_ = quic.ingest(s, us(p.link.now), s.model.path, packet[:n])
+	testing.expect_value(t, s.fail_code, u64(0x3))
+	lease_pair_free(x)
+}
+
+@(test)
+conn_a_fast_upload_is_lent_a_larger_window_and_a_slow_one_gives_it_back :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+
+	for cut in ([]Test_Shard_Cut{LEASE_WHOLE, LEASE_SPLIT, LEASE_CACHED}) {
+		lease_grows_and_returns(t, cut)
+	}
+}
+
+LEASE_NARROW :: Test_Shard_Cut{500, LEASE_RINGS, 4, 500, LEASE_WINDOW}
+LEASE_NARROW_CACHED :: Test_Shard_Cut{500, LEASE_RINGS, 4, 0, LEASE_WINDOW}
+LEASE_EMPTY :: Test_Shard_Cut{10, LEASE_RINGS, 1, 10, LEASE_WINDOW}
+
+Lease_Reach :: struct {
+	cut:     Test_Shard_Cut,
+	window:  u64,
+	refused: bool,
+}
+
+@(test)
+conn_an_upload_is_lent_only_what_its_worker_reaches :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+
+	for entry in ([]Lease_Reach {
+		{LEASE_NARROW, LEASE_LIMIT / 2, true},
+		{LEASE_NARROW_CACHED, LEASE_LIMIT, false},
+		{LEASE_EMPTY, SHAPE_M.window, true},
+	}) {
+		x := lease_pair(t, entry.cut, {window = LEASE_LIMIT})
+		p := x.p
+		s := p.server
+		reach := test_shard_reach(x.store, 0)
+		lent := lease_blocks(entry.window)
+		next := lease_blocks(min(2 * entry.window, LEASE_LIMIT))
+		testing.expect(t, lease_upload(t, p, 0, LEASE_UPLOAD), "the upload did not arrive")
+		lease_quiet(t, p)
+		testing.expect_value(t, s.credit.window, entry.window)
+		testing.expect_value(t, s.streams.lent, lent)
+		testing.expect_value(t, x.stats.lent, lent)
+		testing.expect_value(t, x.stats.refused > 0, entry.refused)
+		testing.expect_value(t, test_shard_used(x.store), lent)
+		testing.expect_value(t, next > reach, entry.refused)
+		testing.expect(t, quic.established(s) && s.fail_code == 0, "a refused lease closed the connection")
+		testing.expect_value(t, s.model.recv_max_data, u64(LEASE_UPLOAD) + entry.window)
+		testing.expect_value(t, p.client.model.max_data, s.model.recv_max_data)
+
+		if entry.cut == LEASE_NARROW {
+			idle := entry.cut.blocks - test_shard_used(x.store)
+			testing.expect(t, idle >= next - lent, "the store as a whole could not have lent it either")
+			testing.expect_value(t, reach, 2 * (entry.cut.blocks / 5))
+		}
+
+		lease_pair_free(x)
+	}
+}
+
+LEASE_REQUESTS :: 100
+LEASE_OPEN :: 50
+
+lease_streams_step :: proc(t: ^testing.T, p: ^Pair, opened: ^int, most: int, finish: bool) {
+	byte := [1]u8{'q'}
+	scratch: [8]u8
+
+	for opened^ < most {
+		_, e := quic.write(p.client, u64(opened^) << 2, byte[:], finish)
+
+		if e == .Flow_Control {
+			break
+		}
+
+		testing.expect_value(t, e, quic.Connection_Error.None)
+		opened^ += 1
+	}
+
+	lease_step(t, p, LEASE_DELAY)
+
+	for index in 0 ..< opened^ {
+		id := u64(index) << 2
+		_, fin, _ := quic.read(p.server, id, scratch[:])
+
+		if fin {
+			_, _ = quic.write(p.server, id, byte[:], true)
+		}
+
+		_, _, _ = quic.read(p.client, id, scratch[:])
+	}
+}
+
+lease_streams_finish :: proc(t: ^testing.T, p: ^Pair, from, to: int) {
+	for index in from ..< to {
+		_, e := quic.write(p.client, u64(index) << 2, nil, true)
+		testing.expect_value(t, e, quic.Connection_Error.None)
+	}
+
+	opened := to
+
+	for _ in 0 ..< 256 {
+		lease_streams_step(t, p, &opened, to, true)
+	}
+}
+
+lease_streams_grow_and_return :: proc(t: ^testing.T, cut: Test_Shard_Cut) {
+	x := lease_pair(t, cut, {streams = {LEASE_REQUESTS, 0}})
+	p := x.p
+	s := p.server
+	resident := backed_resident(SHAPE_M)
+	rings := &x.store.rings
+	opened := 0
+
+	for round := 0; round < 4096 && opened < LEASE_OPEN; round += 1 {
+		lease_streams_step(t, p, &opened, LEASE_OPEN, false)
+	}
+
+	lease_quiet(t, p)
+	testing.expect_value(t, opened, LEASE_OPEN)
+	testing.expect_value(t, s.recv_streams, [2]u64{LEASE_REQUESTS, u64(SHAPE_M.uni)})
+	testing.expect_value(t, p.client.peer_bidi_streams, u64(LEASE_REQUESTS))
+	lent := 2 * (LEASE_REQUESTS - SHAPE_M.requests)
+	groups := (LEASE_REQUESTS + SHAPE_M.uni + quic.POOL_RING_RECORDS - 1) / quic.POOL_RING_RECORDS
+	testing.expect_value(t, s.streams.lent, lent)
+	testing.expect_value(t, s.streams.ring_kept, groups)
+	testing.expect(t, s.extension != nil, "a hundred streams without the extension")
+	testing.expect_value(t, x.stats, quic.Credit_Stats{refused = 0, lent = lent})
+	testing.expect_value(t, test_shard_used(x.store), lent)
+	testing.expect_value(t, budget.sharded_pool_view(rings, "rings").used, groups - resident.ring_groups)
+	testing.expect_value(t, budget.block_pool_out(&x.store.extensions), 1)
+
+	lease_streams_finish(t, p, 0, LEASE_OPEN)
+	lease_quiet(t, p)
+	testing.expect_value(t, s.credit.reaped[0], u64(LEASE_OPEN))
+	testing.expect_value(t, s.recv_streams, [2]u64{LEASE_REQUESTS, u64(SHAPE_M.uni)})
+	lent = 2 * (LEASE_REQUESTS - LEASE_OPEN - SHAPE_M.requests)
+	groups = (LEASE_REQUESTS - LEASE_OPEN + SHAPE_M.uni + quic.POOL_RING_RECORDS - 1) / quic.POOL_RING_RECORDS
+	testing.expect_value(t, s.streams.lent, lent)
+	testing.expect_value(t, s.streams.ring_kept, groups)
+	testing.expect_value(t, test_shard_used(x.store), lent)
+	testing.expect_value(t, budget.sharded_pool_view(rings, "rings").used, groups - resident.ring_groups)
+	testing.expect(t, s.extension != nil, "fifty streams without the extension")
+
+	for index in LEASE_OPEN ..< LEASE_REQUESTS - SHAPE_M.requests {
+		opened = index
+		lease_streams_step(t, p, &opened, index + 1, true)
+
+		for _ in 0 ..< 16 {
+			lease_streams_step(t, p, &opened, index + 1, true)
+		}
+	}
+
+	lease_quiet(t, p)
+	testing.expect_value(t, s.credit.reaped[0], u64(LEASE_REQUESTS - SHAPE_M.requests))
+	testing.expect_value(t, s.recv_streams, [2]u64{LEASE_REQUESTS, u64(SHAPE_M.uni)})
+	testing.expect_value(t, s.streams.lent, 0)
+	testing.expect_value(t, s.streams.ring_kept, resident.ring_groups)
+	testing.expect(t, s.extension == nil, "nine streams kept the extension")
+	testing.expect_value(t, x.stats, quic.Credit_Stats{})
+	testing.expect_value(t, test_shard_used(x.store), 0)
+	testing.expect_value(t, budget.sharded_pool_view(rings, "rings").used, 0)
+	testing.expect_value(t, budget.block_pool_out(&x.store.extensions), 0)
+	testing.expect(t, quic.established(s) && s.fail_code == 0, "the streams closed the connection")
+	lease_pair_free(x)
+}
+
+@(test)
+conn_request_streams_are_lent_to_a_peer_that_uses_them_and_come_back_as_it_stops :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+
+	for cut in ([]Test_Shard_Cut{LEASE_WHOLE, LEASE_SPLIT, LEASE_CACHED}) {
+		lease_streams_grow_and_return(t, cut)
+	}
 }

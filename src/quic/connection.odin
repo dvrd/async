@@ -156,6 +156,8 @@ Connection_Config :: struct {
 	windows:             Stream_Windows,
 	raise_stream_limits: bool,
 	recv_streams:        [2]u64,
+	lease:               Credit_Limits,
+	credit_stats:        ^Credit_Stats,
 	max_datagram:        int,
 	full_size:           bool,
 }
@@ -419,6 +421,7 @@ stream_extension_settle :: proc(c: ^Connection) {
 	if c.extension == nil { return }
 	if stream_resident_extension(c.streams.resident) { return }
 	if stream_extension_used(c) { return }
+	if credit_backed(c) && credit_records(c) > STREAM_RESIDENT { return }
 
 	stream_extension_give(c)
 }
@@ -595,7 +598,17 @@ connection_init :: proc(c: ^Connection, cfg: Connection_Config) -> (result: Conn
 	}
 
 	streams, valid := credit_stream_limits(cfg.recv_streams, cfg.limits.recv_max_streams)
+	credit: Credit
 	setup := Connection_Error.Invalid
+
+	if valid {
+		credit, valid = credit_begin(
+			cfg.limits.recv_max_data,
+			streams,
+			cfg.lease,
+			cfg.windows.resident,
+		)
+	}
 
 	if valid {
 		setup = pool_setup(c, cfg.windows, cfg.limits.recv_max_data, streams)
@@ -610,7 +623,9 @@ connection_init :: proc(c: ^Connection, cfg: Connection_Config) -> (result: Conn
 
 	c.raise_stream_limits = cfg.raise_stream_limits
 	c.recv_streams = streams
-	c.credit = { window = cfg.limits.recv_max_data }
+	c.credit = credit
+	c.credit.round_at = c.model.clock
+	c.credit.stats = cfg.credit_stats
 	c.initialized = true
 	return .None
 }
@@ -856,6 +871,12 @@ read :: proc(c: ^Connection, id: u64, dst: []u8) -> (int, bool, Connection_Error
 		}
 
 		buf.recv_base += u64(n)
+
+		if released {
+			credit_read(c, n)
+		}
+
+		credit_settle(c)
 		assert(credit_covered(c), "a connection grants credit it holds no blocks for")
 		if released {
 			buf.recv_credit += u64(n)
@@ -2189,6 +2210,7 @@ peer_record :: proc(c: ^Connection, id: u64) -> (buf: ^Buf, closed: bool, err: C
 	}
 
 	c.opened[id & 3] = index + 1
+	credit_opened(c, int(id >> 1 & 1))
 	return buf, false, .None
 }
 
@@ -2253,13 +2275,18 @@ reap :: proc(c: ^Connection) {
 		}
 
 		local := b.id % 2 == u64(c.role)
+		kind := int(b.id >> 1 & 1)
 
 		if credit, _ := recovery_stream_release(&c.model, b.id); credit > 0 {
 			c.max_data_dirty = true
 		}
 
-		if kind := b.id >> 1 & 1;
-		   c.raise_stream_limits && !local && c.recv_streams[kind] < u64(1) << 60 {
+		c.credit.reaped[b.id & 3] += 1
+
+		if c.raise_stream_limits &&
+		   !local &&
+		   c.recv_streams[kind] < u64(1) << 60 &&
+		   credit_streams_short(c, kind) {
 			c.recv_streams[kind] += 1
 			c.max_streams_dirty[kind] = true
 			c.model.max_streams_recv = max(c.recv_streams[0], c.recv_streams[1])
@@ -2267,12 +2294,12 @@ reap :: proc(c: ^Connection) {
 
 		win_clear(c, b, .Send)
 		win_clear(c, b, .Recv)
-		c.credit.reaped[b.id & 3] += 1
 		release_record(c, b)
 		assert(credit_covered(c), "a connection grants credit it holds no blocks for")
 	}
 
 	c.reap_count = 0
+	credit_settle(c)
 
 	when ODIN_TEST {
 		for slot in used_records(c) {

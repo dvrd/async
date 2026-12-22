@@ -190,6 +190,7 @@ Recovery :: struct {
 	max_data:                 u64,
 	data_sent:                u64,
 	recv_max_data:            u64,
+	recv_withheld:            u64,
 	recv_data:                u64,
 	max_streams_send:         u64,
 	max_streams_recv:         u64,

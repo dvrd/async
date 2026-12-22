@@ -1295,12 +1295,24 @@ recovery_stream_receive_release :: proc(m: ^Recovery, id: u64, n: int) -> Recove
 		return e
 	}
 
-	m.recv_max_data += u64(n)
+	_ = recovery_receive_grant(m, u64(n))
 	if resumed_slot := find_stream(m, id); resumed_slot >= 0 {
 		stream_at(m, resumed_slot).recv_max = stream_limit
 	}
 
 	return .None
+}
+
+recovery_receive_grant :: proc(m: ^Recovery, n: u64) -> (granted: u64) {
+	paid := min(n, m.recv_withheld)
+	m.recv_withheld -= paid
+	m.recv_max_data += n - paid
+
+	return n - paid
+}
+
+recovery_receive_withhold :: proc(m: ^Recovery, n: u64) {
+	m.recv_withheld += n
 }
 
 recovery_stream_release :: proc(m: ^Recovery, id: u64) -> (credit: u64, err: Recovery_Error) {
@@ -1320,7 +1332,7 @@ recovery_stream_release :: proc(m: ^Recovery, id: u64) -> (credit: u64, err: Rec
 		credit = min(s.recv_highest - s.consumed, (u64(1) << 62) - 1 - m.recv_max_data)
 	}
 
-	m.recv_max_data += credit
+	credit = recovery_receive_grant(m, credit)
 	sub_send_retained(m, s, s.send_retained)
 	sub_recv_retained(m, s, s.recv_retained)
 	stream_detach_packets(m, slot)

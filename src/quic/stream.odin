@@ -19,6 +19,8 @@ Adopt_Config :: struct {
 	windows:                                                          Stream_Windows,
 	raise_stream_limits:                                              bool,
 	recv_streams:                                                     [2]u64,
+	lease:                                                            Credit_Limits,
+	credit_stats:                                                     ^Credit_Stats,
 	cid_shard:                                                        Maybe(u8),
 }
 
@@ -113,6 +115,16 @@ adopt_established :: proc(
 	}
 
 	streams, valid := credit_stream_limits(cfg.recv_streams, cfg.limits.recv_max_streams)
+	credit: Credit
+
+	if valid {
+		credit, valid = credit_begin(
+			cfg.limits.recv_max_data,
+			streams,
+			cfg.lease,
+			cfg.windows.resident,
+		)
+	}
 
 	if !valid {
 		recovery_destroy(&c.model)
@@ -131,7 +143,9 @@ adopt_established :: proc(
 	c.raise_stream_limits = cfg.raise_stream_limits
 	c.cid_shard = cfg.cid_shard
 	c.recv_streams = streams
-	c.credit = { window = cfg.limits.recv_max_data }
+	c.credit = credit
+	c.credit.round_at = c.model.clock
+	c.credit.stats = cfg.credit_stats
 	c.directional_limits = cfg.directional_limits
 	c.peer_bidi_local = cfg.peer_bidi_local
 	c.peer_bidi_remote = cfg.peer_bidi_remote
@@ -1938,6 +1952,10 @@ Stream_Pool :: struct {
 	reserve:       u32,
 	reserve_n:     int,
 	reserve_keep:  int,
+	lease:         u32,
+	lease_n:       int,
+	lent:          int,
+	ring_kept:     int,
 	resident:      Stream_Resident,
 	own:           []u8,
 }
@@ -2170,6 +2188,7 @@ pool_own :: proc(c: ^Connection, resident: Stream_Resident, memory: []u8) {
 	}
 
 	p.resident = resident
+	p.ring_kept = resident.ring_groups
 	p.own = memory
 
 	for index in 0 ..< resident.blocks {
@@ -2197,21 +2216,37 @@ pool_owns :: #force_inline proc(p: ^Stream_Pool, entry: u32) -> bool {
 	return int(entry) > p.store.blocks && p.own != nil
 }
 
+parked_push :: proc(p: ^Stream_Pool, top: ^u32, count: ^int, entry: u32) {
+	pool_link(pool_block(p, entry), top^)
+	top^ = entry
+	count^ += 1
+}
+
+parked_pop :: proc(p: ^Stream_Pool, top: ^u32, count: ^int) -> u32 {
+	assert(count^ > 0)
+	entry := top^
+	block := pool_block(p, entry)
+	top^ = pool_next(block)
+	pool_link(block, 0)
+	count^ -= 1
+
+	return entry
+}
+
 reserve_push :: proc(p: ^Stream_Pool, entry: u32) {
-	pool_link(pool_block(p, entry), p.reserve)
-	p.reserve = entry
-	p.reserve_n += 1
+	parked_push(p, &p.reserve, &p.reserve_n, entry)
 }
 
 reserve_pop :: proc(p: ^Stream_Pool) -> u32 {
-	assert(p.reserve_n > 0)
-	entry := p.reserve
-	block := pool_block(p, entry)
-	p.reserve = pool_next(block)
-	pool_link(block, 0)
-	p.reserve_n -= 1
+	return parked_pop(p, &p.reserve, &p.reserve_n)
+}
 
-	return entry
+lease_push :: proc(p: ^Stream_Pool, entry: u32) {
+	parked_push(p, &p.lease, &p.lease_n, entry)
+}
+
+lease_pop :: proc(p: ^Stream_Pool) -> u32 {
+	return parked_pop(p, &p.lease, &p.lease_n)
 }
 
 pool_ring_take :: proc(p: ^Stream_Pool) -> []u32 {
@@ -2245,6 +2280,7 @@ pool_ring_give :: proc(p: ^Stream_Pool, rings: []u32) {
 
 pool_release :: proc(c: ^Connection) {
 	stream_extension_give(c)
+	credit_release(c)
 	pool_free(&c.streams)
 
 	when ODIN_TEST {
@@ -2255,6 +2291,7 @@ pool_release :: proc(c: ^Connection) {
 }
 
 pool_reset :: proc(c: ^Connection) {
+	credit_release(c)
 	pool_free(&c.streams)
 }
 
@@ -2313,6 +2350,10 @@ pool_store_free :: proc(p: ^Stream_Pool) {
 		}
 	}
 
+	for p.lease_n > 0 {
+		budget.block_give(p.store.pool, raw_data(pool_block(p, lease_pop(p))))
+	}
+
 	for &group, index in p.rings {
 		for &entry in group {
 			if entry == 0 {
@@ -2350,6 +2391,8 @@ pool_store_free :: proc(p: ^Stream_Pool) {
 	}
 
 	p.ring_held = {}
+	p.ring_kept = 0
+	p.lent = 0
 	p.held = {}
 }
 
@@ -2395,6 +2438,8 @@ pool_take :: proc(p: ^Stream_Pool, d: Direction, frontier := false) -> u32 {
 
 		if frontier && p.reserve_n > 0 {
 			entry = reserve_pop(p)
+		} else if frontier && p.lease_n > 0 {
+			entry = lease_pop(p)
 		} else if p.held[d] < p.quota[d] {
 			entry = pool_store_take(p)
 		}
@@ -2485,6 +2530,11 @@ pool_give :: proc(p: ^Stream_Pool, d: Direction, entry: u32, written: int) {
 			return
 		}
 
+		if d == .Recv && p.resident != {} {
+			lease_push(p, entry)
+			return
+		}
+
 		budget.block_give(p.store.pool, raw_data(block))
 		return
 	}
@@ -2505,7 +2555,7 @@ pool_has :: proc(c: ^Connection, d: Direction, need: int, frontier := 0) -> bool
 		return need <= pool_room(c, d)
 	}
 
-	shared := need - min(frontier, c.streams.reserve_n)
+	shared := need - min(frontier, c.streams.reserve_n + c.streams.lease_n)
 
 	if shared <= 0 {
 		return true
@@ -2556,6 +2606,10 @@ win_ring_claim :: proc(c: ^Connection, b: ^Buf, d: Direction) -> []u32 {
 	group := &p.rings[buf_index(c, b) / POOL_RING_RECORDS]
 
 	if group^ == nil && p.store.rings != nil {
+		when ODIN_TEST {
+			assert(!credit_backed(c), "a record of a backed connection lies past its ring groups")
+		}
+
 		group^ = p.ring_spare
 		p.ring_spare = nil
 
@@ -2699,7 +2753,7 @@ win_ring_drop :: proc(c: ^Connection, group: int) {
 	assert(p.ring_held[group] == 0)
 	rings := p.rings[group]
 
-	if rings == nil || group < p.resident.ring_groups {
+	if rings == nil || group < p.ring_kept {
 		return
 	}
 
