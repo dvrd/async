@@ -1579,6 +1579,10 @@ encoder_one :: proc(
 	return n, {}, .None
 }
 
+encoder_instruction_stages :: proc(head: u8) -> bool {
+	return head & 0xe0 != 0x20
+}
+
 encoder_stream_decode :: proc(
 	table: ^Table,
 	src,
@@ -2325,16 +2329,17 @@ qpack_drain_encoder :: proc(
 	out: ^Out_Stream,
 ) -> (Error, Error_Scope) {
 	at := 0
+	starved := false
 	defer qpack_input_settle(&q.encoder_input)
-
-	if len(q.encoder_input) > 0 && !qpack_scratch_take(q) {
-		return .Limit_Exceeded, .None
-	}
-
 	defer qpack_scratch_give(q)
 
 	for at < len(q.encoder_input) {
 		if !qpack_out_room(out, 32) {
+			break
+		}
+
+		if encoder_instruction_stages(q.encoder_input[at]) && !qpack_scratch_take(q) {
+			starved = true
 			break
 		}
 
@@ -2381,6 +2386,10 @@ qpack_drain_encoder :: proc(
 	}
 
 	q.stats.decoded_inserts = dec.table.insert_count
+
+	if starved {
+		return .Limit_Exceeded, .None
+	}
 
 	return {}, .None
 }

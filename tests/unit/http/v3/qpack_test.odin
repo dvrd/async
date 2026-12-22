@@ -988,6 +988,52 @@ qpack_transport_feedback_backpressure_preserves_unconsumed_bytes :: proc(t: ^tes
 }
 
 @(test)
+qpack_set_capacity_instructions_take_no_field_scratch :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	context.allocator = mem.tracking_allocator(&track)
+
+	q: Qpack_Transport
+	enc: Encoder
+	dec: Decoder
+	assert(qpack_transport_init(&q, &enc, &dec, {table_capacity = 4096, blocked_streams = 1}) == nil)
+	defer qpack_transport_destroy(&q)
+	feedback: Out_Stream
+	before := track.total_memory_allocated
+	ROUNDS :: 64
+	instruction := [1]u8{0x20}
+
+	for _ in 0 ..< ROUNDS {
+		used, e, _ := qpack_feed_encoder(&q, &dec, &feedback, instruction[:])
+		testing.expect(t, e == nil && used == 1 && len(q.encoder_input) == 0)
+		testing.expect(t, q.scratch == nil)
+	}
+
+	spent := int(track.total_memory_allocated - before)
+	testing.expectf(
+		t,
+		spent < q.pending_limit,
+		"%d instructions that stage no field allocated %d bytes, a scratch is %d",
+		ROUNDS,
+		spent,
+		q.pending_limit,
+	)
+
+	capacity := [?]u8{0x3f, 0xe1, 0x1f}
+	used, e, _ := qpack_feed_encoder(&q, &dec, &feedback, capacity[:])
+	testing.expect(t, e == nil && used == len(capacity) && dec.table.capacity == 4096)
+	testing.expect(t, int(track.total_memory_allocated - before) < q.pending_limit)
+
+	insert := [?]u8{0x41, 'a', 0x01, 'b'}
+	before = track.total_memory_allocated
+	used, e, _ = qpack_feed_encoder(&q, &dec, &feedback, insert[:])
+	testing.expect(t, e == nil && used == len(insert) && dec.table.insert_count == 1)
+	testing.expect(t, int(track.total_memory_allocated - before) >= q.pending_limit)
+	testing.expect(t, q.scratch == nil, "the scratch an insert staged its field in is wiped and given back")
+}
+
+@(test)
 h3_qpack_encoder_takes_the_configured_field_count :: proc(t: ^testing.T) {
 	FIELDS :: 200
 	q: Qpack_Transport
