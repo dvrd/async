@@ -48,6 +48,12 @@ SERVER_ENCODERS_OFF :: -1
 
 SERVER_HANDSHAKE_EVICT_QUIET :: time.Second
 
+SERVER_DEFAULT_MIN_HANDSHAKE_TIMEOUT :: 2 * time.Second
+
+SERVER_HANDSHAKE_SCALE_FROM :: 50
+
+SERVER_HANDSHAKE_SWEEP :: 100 * time.Millisecond
+
 SERVER_RECORD_EVICT_QUIET :: time.Second
 
 SERVER_DEFAULT_RECORD_MIN_RATE :: 500
@@ -67,6 +73,7 @@ Server_Config :: struct {
 	max_connections:   int,
 	max_connections_per_address: int,
 	max_handshakes:      int,
+	min_handshake_timeout: time.Duration,
 	max_encoders:        int,
 	record_wait_timeout: time.Duration,
 	record_min_rate:     int,
@@ -141,6 +148,8 @@ Server :: struct {
 	_connections: [dynamic]^Server_Connection,
 	_max:         int,
 	_handshakes:  int,
+	_handshake_swept: time.Tick,
+	_handshake_cuts:  int,
 	_orphans:     int,
 	_h2_heap_bytes: int,
 	_held:        bool,
@@ -215,6 +224,9 @@ Server_Connection :: struct {
 	waited:       bool,
 	waited_since: time.Tick,
 	hello:     bool,
+	awaiting:       bool,
+	awaiting_since: time.Tick,
+	awaited:        time.Duration,
 	_load:     Load_Source,
 	_heap:     Budget_Slot_Heap,
 	_records:  TLS_Record_Source,
@@ -392,6 +404,7 @@ server_begin :: proc(
 		h3.allocator = load_allocator(&s._load)
 		h3.handshake_admit = server_h3_handshake_admit
 		h3.handshake_release = server_h3_handshake_release
+		h3.handshake_limit = server_h3_handshake_limit
 		h3.handshake_user = s
 		h3.request_pools = &s._h3_requests
 		h3.record_blocks = &s._blocks
@@ -1430,6 +1443,10 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 		result.max_handshakes = SERVER_DEFAULT_HANDSHAKES
 	}
 
+	if result.min_handshake_timeout == 0 {
+		result.min_handshake_timeout = SERVER_DEFAULT_MIN_HANDSHAKE_TIMEOUT
+	}
+
 	if result.max_encoders == 0 {
 		result.max_encoders = CODING_DEFAULT_MAX_ENCODERS
 	}
@@ -1471,6 +1488,10 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 	}
 
 	if result.max_handshakes < 0 && result.max_handshakes != SERVER_HANDSHAKES_OFF {
+		return result, false
+	}
+
+	if result.min_handshake_timeout < 0 {
 		return result, false
 	}
 
@@ -1544,6 +1565,7 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 
 	if config.http3.handshake_admit != nil { return result, false }
 	if config.http3.handshake_release != nil { return result, false }
+	if config.http3.handshake_limit != nil { return result, false }
 	if config.http3.handshake_user != nil { return result, false }
 	if config.http3.request_pools != nil { return result, false }
 	if config.http3.record_blocks != nil { return result, false }
@@ -1873,22 +1895,44 @@ server_h3_handshake_admit :: proc(user: rawptr) -> QUIC_Handshake_Admission {
 	}
 
 	sync.lock(&s._mutex)
-	defer sync.unlock(&s._mutex)
-	if s._handshakes >= cap {
-		victim := server_handshake_victim(s, rt.clock_tick())
+	now := rt.clock_tick()
+	held := server_handshake_expire(s, now) > 0 && s._held
+	verdict := QUIC_Handshake_Admission.Admitted
 
-		if victim == nil {
-			return .Deferred
-		}
-
-		server_handshake_evict(s, victim)
-
-		return .Admitted
+	if held {
+		s._held = false
 	}
 
-	s._handshakes += 1
+	if s._handshakes < cap {
+		s._handshakes += 1
+	} else if victim := server_handshake_victim(s, now); victim != nil {
+		server_handshake_evict(s, victim)
+	} else {
+		verdict = .Deferred
+	}
 
-	return .Admitted
+	sync.unlock(&s._mutex)
+	if held {
+		_ = signal_wake(s._signal)
+	}
+
+	return verdict
+}
+
+server_h3_handshake_limit :: proc(user: rawptr, timeout: time.Duration) -> time.Duration {
+	s := cast(^Server)user
+	assert(s != nil)
+	cap := s._config.max_handshakes
+
+	if cap == SERVER_HANDSHAKES_OFF || timeout <= 0 {
+		return timeout
+	}
+
+	sync.lock(&s._mutex)
+	held := s._handshakes
+	sync.unlock(&s._mutex)
+
+	return server_handshake_timeout(timeout, s._config.min_handshake_timeout, held, cap)
 }
 
 server_h3_handshake_release :: proc(user: rawptr) {
@@ -2063,7 +2107,9 @@ server_handshake_room :: proc(s: ^Server) -> bool {
 
 	sync.lock(&s._mutex)
 	defer sync.unlock(&s._mutex)
-	if s._handshakes < cap || server_handshake_victim(s, rt.clock_tick()) != nil {
+	now := rt.clock_tick()
+	_ = server_handshake_expire(s, now)
+	if s._handshakes < cap || server_handshake_victim(s, now) != nil {
 		s._held = false
 
 		return true
@@ -2119,20 +2165,123 @@ server_handshake_victim :: proc(s: ^Server, now: time.Tick) -> ^Server_Connectio
 	return victim
 }
 
-server_handshake_waits :: proc(conn: ^Server_Connection) {
+server_handshake_waits :: proc(conn: ^Server_Connection, on_client: bool, now: time.Tick) {
 	s := conn.server
 	sync.lock(&s._mutex)
-	if !conn.waited {
+	if !conn.waited && !sync.atomic_load(&conn.hello) {
 		conn.waited = true
-		conn.waited_since = rt.clock_tick()
+		conn.waited_since = now
+	}
+
+	if on_client && !conn.awaiting {
+		conn.awaiting = true
+		conn.awaiting_since = now
 	}
 
 	sync.unlock(&s._mutex)
 }
 
+server_handshake_runs :: proc(conn: ^Server_Connection, now: time.Tick) {
+	if !conn.awaiting {
+		return
+	}
+
+	s := conn.server
+	sync.lock(&s._mutex)
+	conn.awaited += max(time.tick_diff(conn.awaiting_since, now), 0)
+	conn.awaiting = false
+	sync.unlock(&s._mutex)
+}
+
+server_handshake_awaits_client :: proc(conn: ^Server_Connection) -> bool {
+	tls := conn.stream._tls
+
+	return tls != nil && tls_api.server_async_awaits_peer(tls.server)
+}
+
 server_handshake_evict :: proc(s: ^Server, victim: ^Server_Connection) {
 	victim.handshake = false
 	_ = cancel(s._runtime, &victim.task)
+}
+
+server_handshake_quiet :: proc(cap: int) -> int {
+	assert(cap > 0)
+
+	return cap / 100 * SERVER_HANDSHAKE_SCALE_FROM + cap % 100 * SERVER_HANDSHAKE_SCALE_FROM / 100
+}
+
+server_handshake_timeout :: proc(full, least: time.Duration, held, cap: int) -> time.Duration {
+	assert(cap > 0)
+	assert(held >= 0)
+	assert(full > 0)
+	assert(least >= 0)
+	quiet := server_handshake_quiet(cap)
+	assert(quiet < cap)
+
+	if least >= full || held <= quiet {
+		return full
+	}
+
+	if held >= cap {
+		return least
+	}
+
+	step := (full - least) / time.Duration(cap - quiet)
+	scaled := least + step * time.Duration(cap - held)
+	assert(scaled >= least)
+	assert(scaled < full)
+
+	return scaled
+}
+
+server_handshake_full_timeout :: proc(s: ^Server) -> time.Duration {
+	accept, _ := s._config.tls.?
+
+	return accept_default(accept.handshake_timeout, ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT)
+}
+
+server_handshake_expire :: proc(s: ^Server, now: time.Tick) -> (cut: int) {
+	cap := s._config.max_handshakes
+	assert(cap > 0)
+	full, least := server_handshake_full_timeout(s), s._config.min_handshake_timeout
+
+	if least >= full || s._handshakes <= server_handshake_quiet(cap) {
+		return 0
+	}
+
+	if time.tick_diff(s._handshake_swept, now) < SERVER_HANDSHAKE_SWEEP {
+		return 0
+	}
+
+	s._handshake_swept = now
+	limit := server_handshake_timeout(full, least, s._handshakes, cap)
+
+	for conn in s._connections {
+		if !conn.handshake || !conn.awaiting {
+			continue
+		}
+
+		if conn.awaited + time.tick_diff(conn.awaiting_since, now) < limit {
+			continue
+		}
+
+		if state, error := task_state(s._runtime, &conn.task); error != nil || state != .Waiting {
+			continue
+		}
+
+		if cancel(s._runtime, &conn.task) != nil {
+			continue
+		}
+
+		conn.handshake = false
+		s._handshakes -= 1
+		cut += 1
+	}
+
+	assert(s._handshakes >= 0)
+	sync.atomic_add(&s._handshake_cuts, cut)
+
+	return cut
 }
 
 server_address_count :: proc(s: ^Server, peer: net.Address) -> int {
@@ -2179,8 +2328,10 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) -> (held: bool) {
 	handshake := false
 
 	if !full && secure && cap != SERVER_HANDSHAKES_OFF {
+		now := rt.clock_tick()
+		_ = server_handshake_expire(s, now)
 		if s._handshakes >= cap {
-			if victim := server_handshake_victim(s, rt.clock_tick()); victim != nil {
+			if victim := server_handshake_victim(s, now); victim != nil {
 				server_handshake_evict(s, victim)
 				handshake = true
 			} else {
@@ -2517,6 +2668,7 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 
 			conn.phase = .Choose
 		case .Handshake:
+			server_handshake_runs(conn, rt.clock_tick())
 			if error := stream_drive(&conn.stream); error != nil {
 				server_handshake_release(conn)
 				conn.phase = .Abort
@@ -2533,9 +2685,7 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 			}
 
 			if error == .Pending {
-				if !sync.atomic_load(&conn.hello) {
-					server_handshake_waits(conn)
-				}
+				server_handshake_waits(conn, server_handshake_awaits_client(conn), rt.clock_tick())
 
 				result, failed := server_stream_wait(s._runtime, &conn.stream)
 

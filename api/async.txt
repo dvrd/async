@@ -569,6 +569,7 @@ stable	Server_Config.quic_port	field	int
 stable	Server_Config.max_connections	field	int
 stable	Server_Config.max_connections_per_address	field	int
 stable	Server_Config.max_handshakes	field	int
+stable	Server_Config.min_handshake_timeout	field	time.Duration
 stable	Server_Config.max_encoders	field	int
 stable	Server_Config.record_wait_timeout	field	time.Duration
 stable	Server_Config.record_min_rate	field	int
@@ -2552,6 +2553,7 @@ internal	H3_Live_Config.unproductive_frames	field	int
 internal	H3_Live_Config.unproductive_refill	field	int
 internal	H3_Live_Config.handshake_admit	field	proc(user: rawptr) -> quic.Handshake_Admission
 internal	H3_Live_Config.handshake_release	field	proc(user: rawptr)
+internal	H3_Live_Config.handshake_limit	field	proc(user: rawptr, timeout: time.Duration) -> time.Duration
 internal	H3_Live_Config.handshake_user	field	rawptr
 internal	H3_Live_Config.marks_changes	field	bool
 internal	H3_MAX_LISTENERS	const	untyped integer
@@ -2712,6 +2714,7 @@ internal	H3_Server_Config.no_continue	field	bool
 internal	H3_Server_Config.allocator	field	mem.Allocator
 internal	H3_Server_Config.handshake_admit	field	proc(user: rawptr) -> QUIC_Handshake_Admission
 internal	H3_Server_Config.handshake_release	field	proc(user: rawptr)
+internal	H3_Server_Config.handshake_limit	field	proc(user: rawptr, timeout: time.Duration) -> time.Duration
 internal	H3_Server_Config.handshake_user	field	rawptr
 internal	H3_Server_Config.request_pools	field	^H3_Request_Pools
 internal	H3_Server_Config.record_blocks	field	^Block_Pools
@@ -2996,6 +2999,7 @@ internal	SERVER_CODING_POLL	const	type_of(time.Millisecond)
 internal	SERVER_CONNECTION_SHARE_PERCENT	const	untyped integer
 internal	SERVER_DEFAULT_BACKLOG	const	untyped integer
 internal	SERVER_DEFAULT_HANDSHAKES	const	untyped integer
+internal	SERVER_DEFAULT_MIN_HANDSHAKE_TIMEOUT	const	type_of(time.Second)
 internal	SERVER_DEFAULT_RECORD_MIN_RATE	const	untyped integer
 internal	SERVER_DEFAULT_RECORD_WAIT_TIMEOUT	const	type_of(time.Second)
 internal	SERVER_DEFAULT_REQUEST_BYTES	alias	H1_DEFAULT_REQUEST_BYTES
@@ -3010,6 +3014,8 @@ internal	SERVER_H3_CONNECTIONS_PER_PENDING	const	untyped integer
 internal	SERVER_H3_CONNECTIONS_PER_POST_HANDSHAKE	const	untyped integer
 internal	SERVER_H3_SHARE_PERCENT	const	untyped integer
 internal	SERVER_HANDSHAKE_EVICT_QUIET	alias	time.Second
+internal	SERVER_HANDSHAKE_SCALE_FROM	const	untyped integer
+internal	SERVER_HANDSHAKE_SWEEP	const	type_of(time.Millisecond)
 internal	SERVER_LARGE_SHARE_PERCENT	const	untyped integer
 internal	SERVER_LOAD_SHED	const	untyped integer
 internal	SERVER_LOAD_SHED_BATCH	const	untyped integer
@@ -3095,6 +3101,9 @@ internal	Server_Connection.handshake	field	bool
 internal	Server_Connection.waited	field	bool
 internal	Server_Connection.waited_since	field	time.Tick
 internal	Server_Connection.hello	field	bool
+internal	Server_Connection.awaiting	field	bool
+internal	Server_Connection.awaiting_since	field	time.Tick
+internal	Server_Connection.awaited	field	time.Duration
 internal	Server_Connection.unit_parked_at	field	i64
 internal	Server_Connection.unit_parked_for	field	i64
 internal	Server_Connection.unit_moved	field	i64
@@ -3140,6 +3149,7 @@ internal	Server_Memory.record_waits	field	int
 internal	Server_Memory.record_evictions	field	int
 internal	Server_Memory.record_wait_cuts	field	int
 internal	Server_Memory.record_wait_sheds	field	int
+internal	Server_Memory.handshake_cuts	field	int
 internal	Server_Memory_Plan	struct	struct
 internal	Server_Memory_Plan.specs	field	[SERVER_POOLS]budget.Pool_Spec
 internal	Server_Memory_Plan.limit_bytes	field	i64
@@ -4672,6 +4682,7 @@ internal	server_h3_connections	proc	proc(settings: Server_Config, workers: int) 
 internal	server_h3_floor_bytes	proc	proc(needs: Server_Memory_Shape) -> i64
 internal	server_h3_handler	proc	proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result
 internal	server_h3_handshake_admit	proc	proc(user: rawptr) -> QUIC_Handshake_Admission
+internal	server_h3_handshake_limit	proc	proc(user: rawptr, timeout: time.Duration) -> time.Duration
 internal	server_h3_handshake_release	proc	proc(user: rawptr)
 internal	server_h3_listeners	proc	proc(settings: Server_Config, workers: int) -> int
 internal	server_h3_pending_bytes	proc	proc() -> int
@@ -4680,11 +4691,17 @@ internal	server_h3_side_counts	proc	proc(needs: Server_Memory_Shape) -> (flights
 internal	server_h3_stats	proc	proc(s: ^Server) -> H3_Server_Stats
 internal	server_h3_table_bytes	proc	proc(needs: Server_Memory_Shape) -> i64
 internal	server_handler_run	proc	proc(s: ^Server, rec: ^Server_Request) -> Resume_Result
+internal	server_handshake_awaits_client	proc	proc(conn: ^Server_Connection) -> bool
 internal	server_handshake_evict	proc	proc(s: ^Server, victim: ^Server_Connection)
+internal	server_handshake_expire	proc	proc(s: ^Server, now: time.Tick) -> (cut: int)
+internal	server_handshake_full_timeout	proc	proc(s: ^Server) -> time.Duration
+internal	server_handshake_quiet	proc	proc(cap: int) -> int
 internal	server_handshake_release	proc	proc(conn: ^Server_Connection)
 internal	server_handshake_room	proc	proc(s: ^Server) -> bool
+internal	server_handshake_runs	proc	proc(conn: ^Server_Connection, now: time.Tick)
+internal	server_handshake_timeout	proc	proc(full, least: time.Duration, held, cap: int) -> time.Duration
 internal	server_handshake_victim	proc	proc(s: ^Server, now: time.Tick) -> ^Server_Connection
-internal	server_handshake_waits	proc	proc(conn: ^Server_Connection)
+internal	server_handshake_waits	proc	proc(conn: ^Server_Connection, on_client: bool, now: time.Tick)
 internal	server_leaked_ws_sessions	proc	proc() -> int
 internal	server_limit_send_buffer	proc	proc(socket: net.TCP_Socket)
 internal	server_load_admit	proc	proc(s: ^Server) -> bool

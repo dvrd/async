@@ -76,6 +76,7 @@ H3_Server_Config :: struct {
 	allocator:                   mem.Allocator,
 	handshake_admit:             proc(user: rawptr) -> QUIC_Handshake_Admission,
 	handshake_release:           proc(user: rawptr),
+	handshake_limit:             proc(user: rawptr, timeout: time.Duration) -> time.Duration,
 	handshake_user:              rawptr,
 	request_pools:               ^H3_Request_Pools,
 	record_blocks:               ^Block_Pools,
@@ -1818,6 +1819,7 @@ h3_listen_config_resolve :: proc(config: H3_Server_Config) -> (http3.Live_Config
 	live.no_continue = config.no_continue
 	live.handshake_admit = config.handshake_admit
 	live.handshake_release = config.handshake_release
+	live.handshake_limit = config.handshake_limit
 	live.handshake_user = config.handshake_user
 	live.marks_changes = true
 	if config.early != nil {

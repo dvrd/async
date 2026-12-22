@@ -152,6 +152,7 @@ Live_Config :: struct {
 	unproductive_refill:     int,
 	handshake_admit:         proc(user: rawptr) -> quic.Handshake_Admission,
 	handshake_release:       proc(user: rawptr),
+	handshake_limit:         proc(user: rawptr, timeout: time.Duration) -> time.Duration,
 	handshake_user:          rawptr,
 	marks_changes:           bool,
 }

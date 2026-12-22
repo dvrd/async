@@ -626,6 +626,22 @@ server_async_records_stalled :: proc(s: ^Server_Async_Conn) -> bool {
 	return s._records_stalled
 }
 
+server_async_awaits_peer :: proc(s: ^Server_Async_Conn) -> bool {
+	if !server_async_valid(s) || s._phase != .Handshaking {
+		return false
+	}
+
+	if s._abandoned || s._closing || s._failure != nil {
+		return false
+	}
+
+	if s._queued || s._records_stalled || s._tx_done {
+		return false
+	}
+
+	return s._rx.pending || s._tx.pending
+}
+
 server_async_records_ready :: proc(s: ^Server_Async_Conn) {
 	if !server_async_valid(s) || !s._records_stalled {
 		return

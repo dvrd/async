@@ -608,6 +608,56 @@ early_choose_clears_a_session_out_of_scope :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.offered_session.ticket_len, 0)
 }
 
+Handshake_Limit_Probe :: struct {
+	calls: int,
+	asked: time.Duration,
+	gives: time.Duration,
+}
+
+handshake_limit_probe :: proc(user: rawptr, timeout: time.Duration) -> time.Duration {
+	probe := cast(^Handshake_Limit_Probe)user
+	probe.calls += 1
+	probe.asked = timeout
+	return probe.gives
+}
+
+@(test)
+live_timing_start_arms_the_handshake_deadline_the_limit_hook_gives :: proc(t: ^testing.T) {
+	NOW :: i64(70_000)
+	plain := new(Live)
+	defer free(plain)
+	defer live_slots_free(plain)
+	plain.config.handshake_timeout = 30 * time.Second
+	live_timing_start(plain, NOW)
+	testing.expect_value(t, plain.handshake_deadline, NOW + 30_000)
+
+	probe := Handshake_Limit_Probe{gives = 3625 * time.Millisecond}
+	scaled := new(Live)
+	defer free(scaled)
+	defer live_slots_free(scaled)
+	scaled.config.handshake_timeout = 30 * time.Second
+	scaled.config.handshake_limit = handshake_limit_probe
+	scaled.config.handshake_user = &probe
+	live_timing_start(scaled, NOW)
+	testing.expect_value(t, probe.calls, 1)
+	testing.expect_value(t, probe.asked, 30 * time.Second)
+	testing.expect_value(t, scaled.handshake_deadline, NOW + 3625)
+
+	probe.gives = 30 * time.Second
+	live_timing_start(scaled, NOW + 5000)
+	testing.expect_value(t, probe.calls, 1)
+	testing.expect_value(t, scaled.handshake_deadline, NOW + 3625)
+
+	unset := new(Live)
+	defer free(unset)
+	defer live_slots_free(unset)
+	unset.config.handshake_limit = handshake_limit_probe
+	unset.config.handshake_user = &probe
+	live_timing_start(unset, NOW)
+	testing.expect_value(t, probe.calls, 1)
+	testing.expect_value(t, unset.handshake_deadline, NOW + 30_000)
+}
+
 @(test)
 live_duration_tick_drains_an_old_connection :: proc(t: ^testing.T) {
 	s := new(Live)

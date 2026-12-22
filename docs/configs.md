@@ -232,6 +232,7 @@ Zero meanings at b20905e, checked in code:
 | TLS async client (`Stream`, `Client`, the TLS `Socket`) | none: the answer to a peer's KeyUpdate, or the request for one at the peer's rekey bound | the deadline of the write in progress, else 1 s (src/tls/client.odin, the application drive) | kept (adversarial review 2026-12): RFC 8446 section 4.6.3 only orders the answer before the next application record; the second is the backstop against a peer that requested the update and stopped taking records, and a send that misses it fails the connection as a torn control record does. Not configurable |
 | `client_exchange_begin` | `deadline` | zero: `CLIENT_DEFAULT_TIMEOUT` (30 s) from the call, or from the fallback to TCP after HTTP/3 failed, until the final response head arrived, then none, over HTTP/1.1 and HTTP/2 (was: none); `CLIENT_NO_DEADLINE` is none at all | a deadline the caller passes bounds the whole exchange; HTTP/3 bounds its attempt by 30 s (`CLIENT_H3_TIMEOUT`) without one, zero or `CLIENT_NO_DEADLINE`, until the head arrived and then not at all, the body idle bound guarding the body (was: the whole exchange); with one, by half the remaining deadline while the request may still go to TCP (`client_tcp_allowed`) and by the whole of it otherwise (from the moment it no longer may, such as once it is on the wire), absolute |
 | `Client_Config` | `head_timeout` | `CLIENT_DEFAULT_TIMEOUT` | the head bound of an exchange begun with a zero deadline (the row above); a negative value is `.Invalid_Config` |
+| `Server_Config` | `min_handshake_timeout` | `SERVER_DEFAULT_MIN_HANDSHAKE_TIMEOUT` (2 s); a negative value is `.Invalid_Config`; at or above `tls.handshake_timeout` there is no scaling | **new**: the time a TLS handshake may wait on its client at a full `max_handshakes` table ("The handshake timeout scales with the handshake table" below). `Server_Memory.handshake_cuts` counts the handshakes it ended |
 | `Server_Config`, `H1_Server_Config`, `H2_Server_Config`, `H3_Server_Config`, `Client_Config` | `max_connection_duration` | off; a negative value is `.Invalid_Config` | **new**, as Envoy's `max_connection_duration`: how long a connection takes new requests. Off by default, an exception to R1: a bound that only spreads load needs no default. Server: HTTP/1.1 answers with `Connection: close` and closes once the response was written (an idle connection at once); HTTP/2 drains as an idle or peer-GOAWAY close does: one GOAWAY (NO_ERROR) with the highest request it processed, at once and without the PING barrier `h2_server_shutdown` runs (a client that reads an aged connection may not answer a PING; a request racing the GOAWAY comes back not processed and is retried), open requests finish under their own timeouts, a later shutdown's deadline still applies; HTTP/3 sends GOAWAY and closes with H3_NO_ERROR once nothing is in flight (`http3.Live_Config.max_connection_duration`, measured from admission). Client: from the end of the dial, no new request goes to the connection, an idle HTTP/1.1 one closes (a busy one when its exchange ends), an HTTP/2 one shuts down (GOAWAY); HTTP/3 lanes belong to the shared pool and are not covered |
 | `Client_Config`, `H1_Exchange_Config`, `H2_Client_Config`, `H3_Pool_Config` | `body_idle_timeout` | `CLIENT_DEFAULT_BODY_IDLE_TIMEOUT` (30 s); `CLIENT_BODY_IDLE_OFF` (-1) is off; any other negative value `.Invalid_Config` | **new**, as Envoy's `per_try_idle_timeout`: the silence a response body may keep once its head arrived, whatever the exchange's deadline. A body read that finds nothing starts it and every body octet received stops it, so only time the caller waits on the server counts; a caller that does not read holds the server back by flow control and is never failed for it (over HTTP/2 the timer also starts over while the server has no stream or connection window). Expiry fails the exchange with `.Deadline_Exceeded`: HTTP/2 resets the stream (CANCEL), HTTP/3 resets the request, HTTP/1.1 is not reusable and the client aborts the connection. `Client_Config` owns `http1.body_idle_timeout` and `http2.body_idle_timeout` (section 4) and sets its own on its HTTP/3 exchanges in place of the pool's |
 
@@ -352,6 +353,36 @@ This read-first rule covers the protocol layers (WebSocket, the TLS handshake,
 HTTP/2, HTTP/3); raw runtime socket operations (`read`, `write`, `finish_connect`)
 judge a passed deadline first, as Go's do.
 
+### The handshake timeout scales with the handshake table (decided 2026-12-22)
+
+`Accept_TLS_Config.handshake_timeout` (10 s) is what a handshake gets while
+at most half of `Server_Config.max_handshakes` is held
+(`SERVER_HANDSHAKE_SCALE_FROM`, 50%). Above it the time a handshake may wait
+on its client shrinks linearly to `Server_Config.min_handshake_timeout`
+(`SERVER_DEFAULT_MIN_HANDSHAKE_TIMEOUT`, 2 s) at a full table: with 128
+slots, 10 s at 64 held, 6 s at 96, 3.6 s at 115, 2 s at 128. This is Envoy's
+scaled-timer model with the table's occupancy as the pressure. Running
+handshakes are measured against the current value: when a connection asks
+for a slot and the table is above half, at most once per
+`SERVER_HANDSHAKE_SWEEP` (100 ms), every TCP handshake whose waits on its
+client add up to the scaled timeout is ended, whatever it has sent, and
+`Server_Memory.handshake_cuts` counts it. A wait is on the client when the
+TLS engine has a read or a write outstanding on the socket and nothing of its
+own to do (`tls.server_async_awaits_peer`): time before the connection first
+ran and time spent waiting for the server's record pool is not counted, and a
+connection that was woken and waits behind busy workers is not ended (a wait
+is measured until the task next runs, so that delay is part of the wait it
+ends once the handshake waits on its client again). The
+armed `handshake_timeout` deadline is untouched, and so is the 1 s rule for a
+silent handshake at a full table. An HTTP/3 handshake shares the table but
+belongs to its listener's worker: its deadline is scaled once, when it is
+armed, through `H3_Server_Config.handshake_limit`, which the server sets.
+`min_handshake_timeout` at or above `handshake_timeout` turns the scaling
+off. What remains: `max_handshakes / min_handshake_timeout` stalled
+handshakes a second (64 at the defaults) still fill the table;
+`max_handshakes` moves that rate linearly and `max_connections_per_address`
+separates a single source.
+
 ## 4. Fields a parent overwrites or ignores (ARCH-09, ARCH-11)
 
 Checked in code at b20905e. "Reject" means R9: the parent's begin returns
@@ -365,7 +396,7 @@ Checked in code at b20905e. "Reject" means R9: the parent's begin returns
 | `Server_Config` | `http2.connection_limits` | - | **reject** | as `http1.connection_limits`; the server passes `scope` and `connection_limits` to both facades |
 | `Server_Config` | `http1.request_limits`, `http2.request_limits` | passed through (H1); `stream_limits` passed through (H2) | **pass through** | per-protocol choice, no conflict |
 | `Server_Config` | `http3.endpoint` | overwritten from `endpoint.address` and `quic_port` (server.odin:335) | **reject** | `quic_port` is the field; a second endpoint would disagree with `server_quic_port` |
-| `Server_Config` | `http3.handshake_admit`, `http3.handshake_release`, `http3.handshake_user` | the server sets them | **reject** | unfinished HTTP/3 handshakes share `max_handshakes`, and a new Initial is refused at 98% of `memory_limit`; a host leaves them zero. A listener begun on its own may set them |
+| `Server_Config` | `http3.handshake_admit`, `http3.handshake_release`, `http3.handshake_limit`, `http3.handshake_user` | the server sets them | **reject** | unfinished HTTP/3 handshakes share `max_handshakes`, a new Initial is refused at 98% of `memory_limit`, and `handshake_limit` scales an HTTP/3 handshake's deadline by the table's occupancy when it is armed; a host leaves them zero. A listener begun on its own may set them |
 | `Server_Config` | `http3.certificates`, `http3.get_certificate`, `http3.get_certificate_user` | both nil take `tls.certificates`, `tls.get_certificate` and `tls.get_certificate_user` (server.odin) | **derived default** | a separate QUIC certificate is legitimate; "both nil are `tls`'s." (`credentials`/`tls.store` before "One Certificate, chosen per handshake") |
 | `Server_Config` | `http3.client_auth` | nil takes `tls.client_auth` (server.odin:405-409 at 6a8b2ff) | **derived default** | a server that asks TCP clients for a certificate asks HTTP/3 clients too, unless `http3.client_auth` says otherwise |
 | `Server_Config` | `http3.tickets` | nil takes `tls.tickets` (server.odin:410-413 at 6a8b2ff) | **derived default** | HTTP/3 resumes with the tickets TCP uses; early data also needs `http3.early`. TCP ignores `tickets.early_data`: its tickets resume and allow no early data |

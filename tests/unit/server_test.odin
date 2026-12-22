@@ -100,6 +100,14 @@ server_config_fills_defaults_and_refuses_http3_without_tls :: proc(t: ^testing.T
 	testing.expect(t, valid && resolved.max_handshakes == SERVER_HANDSHAKES_OFF, "SERVER_HANDSHAKES_OFF turns the handshake cap off")
 	_, valid = server_config_resolve(nil, {max_handshakes = -2})
 	testing.expect(t, !valid, "a negative handshake cap other than SERVER_HANDSHAKES_OFF")
+	testing.expect_value(t, resolved.min_handshake_timeout, SERVER_DEFAULT_MIN_HANDSHAKE_TIMEOUT)
+	testing.expect_value(t, SERVER_DEFAULT_MIN_HANDSHAKE_TIMEOUT, 2 * time.Second)
+	resolved, valid = server_config_resolve(nil, {min_handshake_timeout = 30 * time.Second})
+	testing.expect(t, valid && resolved.min_handshake_timeout == 30 * time.Second, "a minimum above the timeout is kept: no scaling")
+	_, valid = server_config_resolve(nil, {min_handshake_timeout = -1})
+	testing.expect(t, !valid, "a negative minimum handshake timeout")
+	_, valid = server_config_resolve(nil, {http3 = {handshake_limit = server_test_handshake_limit}})
+	testing.expect(t, !valid, "the server sets the HTTP/3 handshake limit hook")
 	_, valid = server_config_resolve(nil, {max_connections_per_address = -1})
 	testing.expect(t, !valid, "a negative per-address limit")
 	testing.expect_value(t, resolved.max_encoders, CODING_DEFAULT_MAX_ENCODERS)
@@ -809,6 +817,348 @@ server_handshake_release_counts_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, s._handshakes, 1)
 	server_handshake_release(nil)
 	testing.expect_value(t, s._handshakes, 1)
+}
+
+server_test_handshake_limit :: proc(_: rawptr, timeout: time.Duration) -> time.Duration {
+	return timeout
+}
+
+@(test)
+server_handshake_timeout_scales_with_the_table :: proc(t: ^testing.T) {
+	FULL :: 10 * time.Second
+	LEAST :: 2 * time.Second
+	testing.expect_value(t, server_handshake_quiet(128), 64)
+	testing.expect_value(t, server_handshake_quiet(1), 0)
+	testing.expect_value(t, server_handshake_quiet(2), 1)
+	testing.expect_value(t, server_handshake_quiet(3), 1)
+	testing.expect_value(t, server_handshake_quiet(4), 2)
+	testing.expect_value(t, server_handshake_quiet(max(int)), max(int) / 2)
+	rows := [?]struct {
+		held: int,
+		want: time.Duration,
+	}{
+		{0, FULL},
+		{64, FULL},
+		{65, 9875 * time.Millisecond},
+		{96, 6 * time.Second},
+		{115, 3625 * time.Millisecond},
+		{127, 2125 * time.Millisecond},
+		{128, LEAST},
+		{129, LEAST},
+	}
+	for row in rows {
+		testing.expectf(
+			t,
+			server_handshake_timeout(FULL, LEAST, row.held, 128) == row.want,
+			"held %d of 128: %v, want %v",
+			row.held,
+			server_handshake_timeout(FULL, LEAST, row.held, 128),
+			row.want,
+		)
+	}
+
+	testing.expect_value(t, server_handshake_timeout(FULL, FULL, 128, 128), FULL)
+	testing.expect_value(t, server_handshake_timeout(FULL, 3 * FULL, 128, 128), FULL)
+	testing.expect_value(t, server_handshake_timeout(FULL, LEAST, 0, 1), FULL)
+	testing.expect_value(t, server_handshake_timeout(FULL, LEAST, 1, 1), LEAST)
+	testing.expect_value(t, server_handshake_timeout(FULL, LEAST, 1, 2), FULL)
+	testing.expect_value(t, server_handshake_timeout(FULL, LEAST, 2, 2), LEAST)
+	testing.expect_value(t, server_handshake_timeout(FULL, LEAST, 3, 4), 6 * time.Second)
+	testing.expect_value(t, server_handshake_timeout(30 * time.Second, LEAST, 96, 128), 16 * time.Second)
+	testing.expect_value(t, server_handshake_timeout(LEAST + 5, LEAST, 100, 128), LEAST)
+	testing.expect_value(
+		t,
+		server_handshake_timeout(max(time.Duration), LEAST, max(int) - 1, max(int)),
+		LEAST + (max(time.Duration) - LEAST) / time.Duration(max(int) - max(int) / 2),
+	)
+}
+
+Handshake_Table :: struct {
+	r:     Runtime,
+	s:     Server,
+	conns: [12]Server_Connection,
+	now:   time.Tick,
+}
+
+handshake_table_begin :: proc(t: ^testing.T, table: ^Handshake_Table, cap, held: int) -> bool {
+	if !testing.expect(t, init(&table.r, {workers = 1, task_capacity = 16, io_capacity = 0}) == nil) {
+		return false
+	}
+
+	table.now = time.Tick{_nsec = i64(1000 * time.Second)}
+	table.s._runtime = &table.r
+	table.s._config.tls = Accept_TLS_Config{}
+	table.s._config.max_handshakes = cap
+	table.s._config.min_handshake_timeout = SERVER_DEFAULT_MIN_HANDSHAKE_TIMEOUT
+	table.s._handshakes = held
+	table.s._connections = make([dynamic]^Server_Connection)
+	for &conn in table.conns {
+		conn.server = &table.s
+		conn.task.resume = proc(data: rawptr) -> Resume_Result {return .Done}
+		testing.expect(t, register(&table.r, &conn.task) == nil)
+		append(&table.s._connections, &conn)
+	}
+
+	return true
+}
+
+handshake_table_end :: proc(table: ^Handshake_Table) {
+	for &conn in table.conns {
+		_ = unregister(&table.r, &conn.task)
+	}
+
+	delete(table.s._connections)
+	destroy(&table.r)
+}
+
+handshake_table_stall :: proc(table: ^Handshake_Table, index: int, waited: time.Duration, before := time.Duration(0)) -> ^Server_Connection {
+	conn := &table.conns[index]
+	conn.handshake = true
+	conn.hello = true
+	conn.awaiting = true
+	conn.awaiting_since = time.Tick{_nsec = table.now._nsec - i64(waited)}
+	conn.awaited = before
+	return conn
+}
+
+handshake_table_cut :: proc(table: ^Handshake_Table, conn: ^Server_Connection) -> bool {
+	state, error := task_state(&table.r, &conn.task)
+	return !conn.handshake && error == nil && state != .Waiting
+}
+
+@(test)
+server_handshake_expire_cuts_a_handshake_whose_wait_reached_the_scaled_timeout :: proc(t: ^testing.T) {
+	table := new(Handshake_Table)
+	defer free(table)
+	if !handshake_table_begin(t, table, 128, 128) {
+		return
+	}
+	defer handshake_table_end(table)
+	s := &table.s
+
+	at_limit := handshake_table_stall(table, 0, 2 * time.Second)
+	under := handshake_table_stall(table, 1, 2 * time.Second - 1)
+	summed := handshake_table_stall(table, 2, 500 * time.Millisecond, 1500 * time.Millisecond)
+	summed_under := handshake_table_stall(table, 3, 500 * time.Millisecond, 1500 * time.Millisecond - 1)
+	silent := handshake_table_stall(table, 4, 3 * time.Second)
+	silent.hello = false
+	unrun := &table.conns[5]
+	unrun.handshake = true
+	on_server := &table.conns[6]
+	on_server.handshake = true
+	on_server.hello = true
+	on_server.awaited = 9 * time.Second
+	queued := handshake_table_stall(table, 7, 9 * time.Second)
+	testing.expect(t, wake(&table.r, &queued.task), "woken: queued behind busy workers")
+	established := handshake_table_stall(table, 8, 9 * time.Second)
+	established.handshake = false
+
+	testing.expect_value(t, server_handshake_expire(s, table.now), 3)
+	testing.expect(t, handshake_table_cut(table, at_limit), "a wait of exactly T(128) = 2 s is cut")
+	testing.expect(t, handshake_table_cut(table, summed), "waits on the client add up")
+	testing.expect(t, handshake_table_cut(table, silent), "a handshake is cut whatever it sent")
+	testing.expect(t, under.handshake, "a wait just under T(128) is kept")
+	testing.expect(t, summed_under.handshake, "summed waits just under T(128) are kept")
+	testing.expect(t, unrun.handshake, "a handshake that never waited is kept")
+	testing.expect(t, on_server.handshake, "a handshake that waits on the server is kept")
+	testing.expect(t, queued.handshake, "a woken handshake is kept")
+	testing.expect_value(t, s._handshakes, 125)
+	testing.expect_value(t, sync.atomic_load(&s._handshake_cuts), 3)
+	s._self = s
+	testing.expect_value(t, server_memory(s).handshake_cuts, 3)
+
+	server_handshake_release(at_limit)
+	testing.expect_value(t, s._handshakes, 125)
+	server_handshake_release(under)
+	testing.expect_value(t, s._handshakes, 124)
+}
+
+@(test)
+server_handshake_expire_follows_the_occupancy :: proc(t: ^testing.T) {
+	table := new(Handshake_Table)
+	defer free(table)
+	if !handshake_table_begin(t, table, 128, 96) {
+		return
+	}
+	defer handshake_table_end(table)
+	s := &table.s
+
+	at_limit := handshake_table_stall(table, 0, 6 * time.Second)
+	under := handshake_table_stall(table, 1, 6 * time.Second - 1)
+	testing.expect_value(t, server_handshake_expire(s, table.now), 1)
+	testing.expect(t, handshake_table_cut(table, at_limit), "a wait of exactly T(96) = 6 s is cut")
+	testing.expect(t, under.handshake, "a wait just under T(96) is kept")
+	testing.expect_value(t, s._handshakes, 95)
+
+	s._handshakes = 64
+	s._handshake_swept = {}
+	old := handshake_table_stall(table, 2, 9 * time.Second)
+	testing.expect_value(t, server_handshake_expire(s, table.now), 0)
+	testing.expect(t, old.handshake, "at half the table every handshake keeps the full timeout")
+	testing.expect(t, s._handshake_swept == {}, "a quiet table is not swept")
+
+	s._handshakes = 65
+	testing.expect_value(t, server_handshake_expire(s, table.now), 0)
+	testing.expect(t, old.handshake, "9 s is under T(65) = 9.875 s")
+	later := time.Tick{_nsec = table.now._nsec + i64(875 * time.Millisecond)}
+	testing.expect_value(t, server_handshake_expire(s, later), 1)
+	testing.expect(t, handshake_table_cut(table, old), "the same handshake reaches T(65) later")
+}
+
+@(test)
+server_handshake_expire_sweeps_once_per_interval :: proc(t: ^testing.T) {
+	table := new(Handshake_Table)
+	defer free(table)
+	if !handshake_table_begin(t, table, 128, 128) {
+		return
+	}
+	defer handshake_table_end(table)
+	s := &table.s
+
+	testing.expect_value(t, server_handshake_expire(s, table.now), 0)
+	testing.expect(t, s._handshake_swept == table.now, "the sweep was recorded")
+	stalled := handshake_table_stall(table, 0, 5 * time.Second)
+	soon := time.Tick{_nsec = table.now._nsec + i64(SERVER_HANDSHAKE_SWEEP) - 1}
+	testing.expect_value(t, server_handshake_expire(s, soon), 0)
+	testing.expect(t, stalled.handshake, "a second sweep inside the interval cuts nothing")
+	due := time.Tick{_nsec = table.now._nsec + i64(SERVER_HANDSHAKE_SWEEP)}
+	testing.expect_value(t, server_handshake_expire(s, due), 1)
+	testing.expect(t, handshake_table_cut(table, stalled), "the next sweep cuts it")
+}
+
+@(test)
+server_handshake_expire_is_off_without_scaling :: proc(t: ^testing.T) {
+	table := new(Handshake_Table)
+	defer free(table)
+	if !handshake_table_begin(t, table, 128, 128) {
+		return
+	}
+	defer handshake_table_end(table)
+	s := &table.s
+	stalled := handshake_table_stall(table, 0, 9 * time.Second)
+
+	s._config.min_handshake_timeout = ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT
+	testing.expect_value(t, server_handshake_expire(s, table.now), 0)
+	testing.expect(t, stalled.handshake, "a minimum at the timeout: no scaling")
+	s._config.tls = Accept_TLS_Config{handshake_timeout = time.Second}
+	s._config.min_handshake_timeout = SERVER_DEFAULT_MIN_HANDSHAKE_TIMEOUT
+	testing.expect_value(t, server_handshake_expire(s, table.now), 0)
+	testing.expect(t, stalled.handshake, "a timeout under the minimum: no scaling")
+
+	s._config.tls = Accept_TLS_Config{}
+	s._config.max_handshakes = SERVER_HANDSHAKES_OFF
+	stalled.awaiting_since = time.Tick{_nsec = rt.clock_tick()._nsec - i64(9 * time.Second)}
+	testing.expect(t, server_handshake_room(s), "the cap off")
+	testing.expect_value(t, server_h3_handshake_admit(s), QUIC_Handshake_Admission.Admitted)
+	testing.expect(t, stalled.handshake, "the cap off: no sweep")
+	testing.expect_value(t, s._handshakes, 128)
+	testing.expect_value(t, sync.atomic_load(&s._handshake_cuts), 0)
+}
+
+@(test)
+server_admissions_sweep_the_handshake_table :: proc(t: ^testing.T) {
+	table := new(Handshake_Table)
+	defer free(table)
+	if !handshake_table_begin(t, table, 2, 2) {
+		return
+	}
+	defer handshake_table_end(table)
+	s := &table.s
+	ago :: proc(waited: time.Duration) -> time.Tick {
+		return time.Tick{_nsec = rt.clock_tick()._nsec - i64(waited)}
+	}
+
+	young := handshake_table_stall(table, 0, 0)
+	young.awaiting_since = ago(time.Second)
+	testing.expect(t, !server_handshake_room(s), "a full table of young handshakes holds the accept")
+	testing.expect(t, s._held)
+	testing.expect_value(t, server_h3_handshake_admit(s), QUIC_Handshake_Admission.Deferred)
+
+	s._handshake_swept = {}
+	first := handshake_table_stall(table, 1, 0)
+	first.awaiting_since = ago(3 * time.Second)
+	testing.expect(t, server_handshake_room(s), "the accept task finds room by cutting a stalled handshake")
+	testing.expect(t, !s._held)
+	testing.expect(t, handshake_table_cut(table, first))
+	testing.expect_value(t, s._handshakes, 1)
+
+	s._handshakes = 2
+	s._held = true
+	s._handshake_swept = {}
+	second := handshake_table_stall(table, 2, 0)
+	second.awaiting_since = ago(3 * time.Second)
+	testing.expect_value(t, server_h3_handshake_admit(s), QUIC_Handshake_Admission.Admitted)
+	testing.expect(t, handshake_table_cut(table, second))
+	testing.expect_value(t, s._handshakes, 2)
+	testing.expect(t, !s._held, "a cut made for an HTTP/3 Initial ends the accept task's hold")
+	testing.expect(t, young.handshake, "the young handshake kept its slot throughout")
+	testing.expect_value(t, sync.atomic_load(&s._handshake_cuts), 2)
+}
+
+@(test)
+server_handshake_waits_charge_only_the_time_on_the_client :: proc(t: ^testing.T) {
+	s := new(Server)
+	defer free(s)
+	conn := new(Server_Connection)
+	defer free(conn)
+	conn.server = s
+	tick :: proc(ms: i64) -> time.Tick {
+		return time.Tick{_nsec = ms * i64(time.Millisecond)}
+	}
+
+	server_handshake_runs(conn, tick(50))
+	testing.expect_value(t, conn.awaited, 0)
+	server_handshake_waits(conn, false, tick(100))
+	testing.expect(t, conn.waited && conn.waited_since == tick(100), "the first wait of a silent handshake")
+	testing.expect(t, !conn.awaiting, "a wait on the server is not charged")
+	server_handshake_runs(conn, tick(400))
+	testing.expect_value(t, conn.awaited, 0)
+
+	server_handshake_waits(conn, true, tick(500))
+	testing.expect(t, conn.awaiting && conn.awaiting_since == tick(500))
+	server_handshake_waits(conn, true, tick(600))
+	testing.expect(t, conn.awaiting_since == tick(500), "a wait already charged keeps its start")
+	testing.expect(t, conn.waited_since == tick(100), "the first wait keeps its start")
+	server_handshake_runs(conn, tick(800))
+	testing.expect(t, !conn.awaiting)
+	testing.expect_value(t, conn.awaited, 300 * time.Millisecond)
+
+	server_handshake_waits(conn, false, tick(900))
+	server_handshake_runs(conn, tick(1900))
+	testing.expect_value(t, conn.awaited, 300 * time.Millisecond)
+	server_handshake_waits(conn, true, tick(2000))
+	server_handshake_runs(conn, tick(2200))
+	testing.expect_value(t, conn.awaited, 500 * time.Millisecond)
+
+	greeted := new(Server_Connection)
+	defer free(greeted)
+	greeted.server = s
+	greeted.hello = true
+	server_handshake_waits(greeted, true, tick(100))
+	testing.expect(t, !greeted.waited, "the silent rule's clock is for handshakes that sent no record")
+	testing.expect(t, greeted.awaiting)
+	testing.expect(t, !server_handshake_awaits_client(greeted), "a connection without a TLS engine waits on no client")
+}
+
+@(test)
+server_h3_handshake_limit_scales_the_listener_timeout :: proc(t: ^testing.T) {
+	s := new(Server)
+	defer free(s)
+	s._config.max_handshakes = 128
+	s._config.min_handshake_timeout = SERVER_DEFAULT_MIN_HANDSHAKE_TIMEOUT
+	H3 :: 30 * time.Second
+	s._handshakes = 64
+	testing.expect_value(t, server_h3_handshake_limit(s, H3), H3)
+	s._handshakes = 96
+	testing.expect_value(t, server_h3_handshake_limit(s, H3), 16 * time.Second)
+	s._handshakes = 128
+	testing.expect_value(t, server_h3_handshake_limit(s, H3), 2 * time.Second)
+	testing.expect_value(t, server_h3_handshake_limit(s, time.Second), time.Second)
+	s._config.min_handshake_timeout = H3
+	testing.expect_value(t, server_h3_handshake_limit(s, H3), H3)
+	s._config.max_handshakes = SERVER_HANDSHAKES_OFF
+	s._config.min_handshake_timeout = SERVER_DEFAULT_MIN_HANDSHAKE_TIMEOUT
+	testing.expect_value(t, server_h3_handshake_limit(s, H3), H3)
 }
 
 GATE_OBSERVATION :: 50 * time.Millisecond

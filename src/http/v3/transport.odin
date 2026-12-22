@@ -1626,9 +1626,24 @@ live_timing_start :: proc(s: ^Live, now: i64) {
 		_ = quic.idle_configure(&s.idle, idle_config_ms(s.config.idle), s.peer_idle_ms, now)
 		s.handshake_deadline = quic.idle_saturating_add(
 			now,
-			handshake_budget_ms(s.config.handshake_timeout),
+			handshake_budget_ms(live_handshake_timeout(s)),
 		)
 	}
+}
+
+live_handshake_timeout :: proc(s: ^Live) -> time.Duration {
+	timeout := s.config.handshake_timeout
+	limit := s.config.handshake_limit
+
+	if limit == nil || timeout <= 0 {
+		return timeout
+	}
+
+	limited := limit(s.config.handshake_user, timeout)
+	assert(limited > 0)
+	assert(limited <= timeout)
+
+	return limited
 }
 
 live_timing_tick :: proc(s: ^Live) -> bool {

@@ -3336,3 +3336,36 @@ server_async_application_data_inside_a_split_key_update_fails_both_paths :: proc
 		tcp_test_close(t, &s, &stream, &a)
 	}
 }
+
+@(test)
+server_async_awaits_peer_only_with_a_transfer_outstanding :: proc(t: ^testing.T) {
+	s := new(Server_Async_Conn)
+	defer free(s)
+	testing.expect(t, !server_async_awaits_peer(nil))
+	testing.expect(t, !server_async_awaits_peer(s), "not initialized")
+	s._self = s
+	s._phase = .Handshaking
+	testing.expect(t, !server_async_awaits_peer(s), "nothing asked of the peer")
+	s._rx.pending = true
+	testing.expect(t, server_async_awaits_peer(s), "a read is outstanding")
+	s._records_stalled = true
+	testing.expect(t, !server_async_awaits_peer(s), "the record pool owes the handshake a block")
+	s._records_stalled = false
+	s._queued = true
+	testing.expect(t, !server_async_awaits_peer(s), "a pump is queued on the executor")
+	s._queued = false
+	s._tx_done = true
+	testing.expect(t, !server_async_awaits_peer(s), "a finished write is not processed yet")
+	s._tx_done = false
+	s._failure = net.Connection_Error.Closed
+	testing.expect(t, !server_async_awaits_peer(s), "a failed handshake")
+	s._failure = nil
+	s._closing = true
+	testing.expect(t, !server_async_awaits_peer(s), "a closing connection")
+	s._closing = false
+	s._rx.pending = false
+	s._tx.pending = true
+	testing.expect(t, server_async_awaits_peer(s), "a flight is being written")
+	s._phase = .Established
+	testing.expect(t, !server_async_awaits_peer(s), "the handshake is over")
+}

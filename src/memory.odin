@@ -138,6 +138,7 @@ Server_Memory :: struct {
 	used_bytes:        i64,
 	pools:             [SERVER_POOLS]budget.Pool_View,
 	record_waits, record_evictions, record_wait_cuts, record_wait_sheds: int,
+	handshake_cuts:    int,
 }
 
 server_memory_shape :: proc(settings: Server_Config, workers: int) -> Server_Memory_Shape {
@@ -845,6 +846,7 @@ server_memory :: proc(s: ^Server) -> Server_Memory {
 		record_evictions  = sync.atomic_load(&s._record_evictions),
 		record_wait_cuts  = sync.atomic_load(&s._record_wait_cuts),
 		record_wait_sheds = sync.atomic_load(&s._record_wait_sheds),
+		handshake_cuts    = sync.atomic_load(&s._handshake_cuts),
 	}
 
 	sharded := [SERVER_POOLS]^budget.Sharded_Pool {
