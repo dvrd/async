@@ -3548,3 +3548,47 @@ h3_response_head_is_encoded_in_the_wire :: proc(t: ^testing.T) {
 	testing.expect_value(t, fields[0].name, ":status")
 	testing.expect_value(t, fields[0].value, "200")
 }
+
+@(test)
+h3_early_data_without_the_anti_replay_table_requires_a_request_policy :: proc(t: ^testing.T) {
+	keys: tls.Server_Ticket_Keys
+	assert(tls.server_ticket_keys_init(&keys) == nil)
+	defer tls.server_ticket_keys_close(&keys)
+	replay: tls.Anti_Replay
+	assert(tls.anti_replay_init(&replay, 1) == nil)
+	defer tls.anti_replay_close(&replay)
+	early := tls.Server_Early_Data_Config {
+		no_anti_replay = true,
+		max_age        = 10 * time.Second,
+	}
+	tickets := tls.Server_Ticket_Config {
+		keys         = &keys,
+		lifetime     = time.Hour,
+		policy_epoch = 1,
+		early_data   = &early,
+	}
+	policy := proc(_: rawptr, _: ^Server_Request) -> bool {
+		return true
+	}
+	testing.expect(t, live_early_policy_valid(&tickets, policy))
+	testing.expect(t, !live_early_policy_valid(&tickets, nil), "no table and no policy")
+	early.replay = &replay
+	testing.expect(t, !live_early_policy_valid(&tickets, policy), "a table that is turned off")
+	early.no_anti_replay = false
+	testing.expect(t, live_early_policy_valid(&tickets, policy))
+	testing.expect(t, live_early_policy_valid(&tickets, nil), "a table without a policy serves no early data")
+	early = {}
+	testing.expect(t, !live_early_policy_valid(&tickets, policy), "a zero config")
+	early = {
+		no_anti_replay = true,
+		max_age        = 10 * time.Second,
+	}
+	s := new(Live)
+	defer free(s)
+	s.config.tickets = &tickets
+	configured := live_early_configure(s)
+	testing.expect(t, configured != nil && configured.early_data == nil, "no policy leaves the tickets without early data")
+	s.config.early_request_policy = policy
+	configured = live_early_configure(s)
+	testing.expect(t, configured.early_data != nil && configured.early_data.no_anti_replay && configured.early_data.replay == nil)
+}

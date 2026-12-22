@@ -43,6 +43,15 @@ When a 1-RTT send fails with `.Capacity` (no `Connection_Flight` in the shared p
 
 Two users of one `H3_Pool` with the same server name, port, roots and client certificate shared a lane even when their `Dial_Config.host` differed or one of them set `address_policy`: the second request went to the first user's address, unresolved and unchecked. A lane is now also keyed by `Dial_Config.host` (users whose host and server name are both equal still share one; in `shared:async/http/v3` an empty `Lane_Route.host` means the server name), and `address_policy` is called with the lane's one address before a request or tunnel rides it. A lane the policy refuses is left to its other users and the request dials as a first one does: it resolves, the policy sees the fresh addresses, and it fails with `Policy_Refused` or opens a lane of its own. `http3.Client_Request.route` (`http3.Lane_Route`) carries the host and the policy to `pool_pick`, and `http3.Pool_Slot` stores the host. **Hosts check:** an `address_policy` given to `h3_exchange_begin`, `h3_tunnel_open` or the unified client now runs once per reused lane as well as once per resolution, on the calling task with the pool locked, so it must not call into the same `H3_Pool`; a test that counts its calls sees more. A host that fills `http3.Pool_Slot` by hand sets `host` beside `origin`.
 
+### `Server_Early_Data_Config.no_anti_replay`: 0-RTT without the anti-replay table (`shared:async/tls`)
+
+Each accepted early-data resumption holds one entry of the `Anti_Replay` table until its ticket's `max_age` has passed, so one client with as many tickets as the table has entries (1,024 by default) keeps every other client's early data out; those clients fall back to 1-RTT and nothing is replayed. The default is unchanged: the table is on, a ticket carries early data once, and a full table refuses. Two things are new:
+
+- **The sizing rule.** A host that keeps the table gives `anti_replay_init` a capacity of at least its early-data resumptions per second times (`max_age` in seconds + 11).
+- **`no_anti_replay`.** Set to true, with `replay` nil, the server keeps no table (no allocation, no lock on the 0-RTT path), as BoringSSL, Go, picotls, nginx and HAProxy do. The 10 s ticket-age check still applies. A recorded early flight can then be replayed for about 10 s and each copy reaches `Server_Config.http3.early`, so the at-most-once of RFC 8446 section 8 becomes the host's job: approve only requests that are safe to repeat (RFC 8470). The HTTP/3 server refuses `no_anti_replay` without that policy (`.Invalid_Config`).
+
+`docs/configs.md` ("The 0-RTT anti-replay table") has both in full. **Hosts check:** nothing for a host that leaves the field false; a positional `Server_Early_Data_Config` literal needs the new second value.
+
 ### Smaller changes
 
 - An HTTP/3 listener tries at most two Initial packets of a datagram before any admission control, and refuses one too short to carry a header protection sample.

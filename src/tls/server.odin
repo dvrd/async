@@ -3052,13 +3052,12 @@ server_resumption_prepare :: proc(owner: ^Server_Handshake, now: time.Time) -> E
 			   actual_age <= max_age &&
 			   abs(actual_age - reported_age) <= 10000 &&
 			   early.compatible(opened.early_context[:opened.early_context_len], early.profile) &&
-			   anti_replay_reserve(
-				   early.replay,
-				   ticket_hash(ticket),
+			   server_early_data_admit(
+				   early,
+				   ticket,
 				   opened.issued + i64(early.max_age / time.Second) + 11,
 				   sec,
-			   ) ==
-				   .None {
+			   ) {
 				state.early_accepted = true
 				early_psk: Session
 				early_psk.usable = true

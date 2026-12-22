@@ -1202,10 +1202,11 @@ anti_replay_reserve :: proc(
 }
 
 Server_Early_Data_Config :: struct {
-	replay:     ^Anti_Replay,
-	profile:    []u8,
-	compatible: proc(previous, current: []u8) -> bool,
-	max_age:    time.Duration,
+	replay:         ^Anti_Replay,
+	no_anti_replay: bool,
+	profile:        []u8,
+	compatible:     proc(previous, current: []u8) -> bool,
+	max_age:        time.Duration,
 }
 
 SERVER_EARLY_CONTEXT_MAX :: 192
@@ -1215,15 +1216,37 @@ server_early_data_config_valid :: proc(config: ^Server_Early_Data_Config) -> boo
 		return true
 	}
 
-	if config.replay == nil { return false }
 	if config.compatible == nil { return false }
 	if len(config.profile) < 1 { return false }
 	if len(config.profile) > SERVER_EARLY_CONTEXT_MAX { return false }
 	if config.max_age < time.Second { return false }
 	if config.max_age > time.Hour { return false }
 
+	if config.no_anti_replay {
+		return config.replay == nil
+	}
+
 	owner := config.replay
+
+	if owner == nil {
+		return false
+	}
+
 	sync.mutex_lock(&owner._mutex)
 	defer sync.mutex_unlock(&owner._mutex)
 	return owner._initialized && !owner._closed
+}
+
+server_early_data_admit :: proc(
+	config: ^Server_Early_Data_Config,
+	ticket: []u8,
+	expires: i64,
+	now: i64,
+) -> bool {
+	if config.no_anti_replay {
+		assert(config.replay == nil)
+		return true
+	}
+
+	return anti_replay_reserve(config.replay, ticket_hash(ticket), expires, now) == .None
 }

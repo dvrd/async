@@ -3411,6 +3411,7 @@ internal	TLS_Server_Async_Keys.read	field	Record_Protection
 internal	TLS_Server_Async_Keys.write	field	Record_Protection
 internal	TLS_Server_Async_Keys.application	field	Connection_Secrets
 internal	TLS_Server_Early_Data_Config.replay	field	^Anti_Replay
+internal	TLS_Server_Early_Data_Config.no_anti_replay	field	bool
 internal	TLS_Server_Early_Data_Config.profile	field	[]u8
 internal	TLS_Server_Early_Data_Config.compatible	field	proc(previous, current: []u8) -> bool
 internal	TLS_Server_Early_Data_Config.max_age	field	time.Duration

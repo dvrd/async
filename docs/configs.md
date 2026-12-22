@@ -369,6 +369,7 @@ Checked in code at b20905e. "Reject" means R9: the parent's begin returns
 | `Server_Config` | `http3.certificates`, `http3.get_certificate`, `http3.get_certificate_user` | both nil take `tls.certificates`, `tls.get_certificate` and `tls.get_certificate_user` (server.odin) | **derived default** | a separate QUIC certificate is legitimate; "both nil are `tls`'s." (`credentials`/`tls.store` before "One Certificate, chosen per handshake") |
 | `Server_Config` | `http3.client_auth` | nil takes `tls.client_auth` (server.odin:405-409 at 6a8b2ff) | **derived default** | a server that asks TCP clients for a certificate asks HTTP/3 clients too, unless `http3.client_auth` says otherwise |
 | `Server_Config` | `http3.tickets` | nil takes `tls.tickets` (server.odin:410-413 at 6a8b2ff) | **derived default** | HTTP/3 resumes with the tickets TCP uses; early data also needs `http3.early`. TCP ignores `tickets.early_data`: its tickets resume and allow no early data |
+| `Server_Config` | `tls.tickets.early_data.replay`, `.no_anti_replay` (`http3.tickets` likewise) | passed through to the HTTP/3 server; TCP ignores both | **pass through** | the anti-replay table is on by default and a zero value never turns it off: with `http3.early` set, `replay` nil without `no_anti_replay` is `.Invalid_Config`, and so are both together. Without `http3.early` no early data is served, and `no_anti_replay` is `.Invalid_Config`: it names the request policy as the only replay defence. See "The 0-RTT anti-replay table" below |
 | `Server_Config` | `http1.max_connection_duration`, `http2.max_connection_duration`, `http3.max_connection_duration` | - | **derived default** | zero takes `max_connection_duration`; a protocol may set its own |
 | `Server_Config` | `http2.allocator`, `http3.allocator`, `http1.allocator` | nil takes `allocator` (server.odin:1409, 339) | **derived default** | "Zero is `Server_Config.allocator`." |
 | `Server_Config` | `tls.next_protos` (`tls.alpn` before) | overwritten from `protocols` (server.odin:1273) | **reject** | the server chooses the facade from the negotiated ALPN (`server_choose`); a caller's list could negotiate a protocol nothing serves |
@@ -388,6 +389,30 @@ Moving a field out of the nested struct instead (the plan's second option) was
 considered for `dial.deadline`/`dns_ids`/`tls.alpn`: `Dial_Config` is used by
 `dial_begin` directly, where all three are needed, so it cannot lose them.
 Rejection keeps one `Dial_Config` type.
+
+### The 0-RTT anti-replay table (decided 2026-12)
+
+`Server_Early_Data_Config` (`TLS_Server_Early_Data_Config` in the root) decides how the HTTP/3 server accepts early data. TCP tickets allow no early data whatever it says.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `replay` | required unless `no_anti_replay` | the `tls.Anti_Replay` table (`tls.anti_replay_init`, 1,024 entries by default, 1 to 65,536). Each accepted early-data resumption takes one entry until its ticket's `max_age` has passed, so a ticket carries early data once (RFC 8446 section 8.1). A full table refuses early data and the handshake continues in 1-RTT |
+| `no_anti_replay` | false | true runs 0-RTT without the table: nothing is allocated for it and the handshake takes no lock for it. `replay` must then be nil |
+| `max_age` | required, 1 s to 1 h | the oldest ticket that may carry early data |
+
+With either setting a ticket carries early data only when the age its client reports is within 10 s of the age the server computes (RFC 8446 section 8.3), and each early request is put to `Server_Config.http3.early` (`early_request_policy` on a `shared:async/http/v3` listener) before a handler sees it.
+
+**Keeping the table (the default): size it.** One client that holds as many tickets as the table has entries fills it, and every other client's early data falls back to 1-RTT until entries expire; nothing is replayed. `capacity` must be at least
+
+```
+early-data resumptions per second x (max_age in seconds + 11)
+```
+
+so 1,024 entries with a `max_age` of 10 s serve 48 early-data resumptions per second, and a `max_age` of one hour serves 0.28. A shorter `max_age` buys more than a larger table.
+
+**Turning it off: the request policy is the whole defence.** An attacker who records a client's early flight can send it again any number of times for about 10 s, and each copy reaches the request policy as a new early request. RFC 8446 section 8 requires a server to accept one 0-RTT handshake at most once; without the table that guarantee is the host's to give, by approving in its policy only requests that are safe to repeat (RFC 8470: safe methods with no side effect, or an answer of 425 Too Early). BoringSSL, Go, picotls, nginx and HAProxy run this way. Nothing can fill, so one client cannot deny early data to another. The HTTP/3 server refuses `no_anti_replay` without a request policy.
+
+A host of `shared:async/tls` that drives `Server_Handshake` itself has no request policy below it: with `no_anti_replay` every byte it reads under the early traffic secret may be a replay inside that window, and the idempotence check is its own to write.
 
 ## 5. Stable configs before v1
 

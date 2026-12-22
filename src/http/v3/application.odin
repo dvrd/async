@@ -3168,6 +3168,10 @@ live_early_policy_valid :: proc(
 		return true
 	}
 
+	if policy == nil && tickets.early_data != nil && tickets.early_data.no_anti_replay {
+		return false
+	}
+
 	copy := tickets^
 	early: tls.Server_Early_Data_Config
 	profile := [1]u8{ 1 }

@@ -1566,3 +1566,140 @@ session_remember_drops_tickets_of_zero_or_over_seven_days :: proc(t: ^testing.T)
 		testing.expectf(t, session.usable == c.kept, "%d", c.lifetime)
 	}
 }
+
+Early_Replay_Server :: struct {
+	keys:    Server_Ticket_Keys,
+	replay:  Anti_Replay,
+	profile: [1]u8,
+	early:   Server_Early_Data_Config,
+	tickets: Server_Ticket_Config,
+	config:  Server_Handshake_Config,
+	scope:   Quic_Session_Scope,
+	session: Session,
+	bytes:   [4096]u8,
+	hello:   []u8,
+}
+
+early_replay_server :: proc(s: ^Early_Replay_Server, identity: ^Certificate, no_anti_replay: bool) {
+	assert(engine_server_ticket_keys_init(&s.keys) == .None)
+	s.profile = {1}
+	s.early = {
+		no_anti_replay = no_anti_replay,
+		profile        = s.profile[:],
+		compatible     = early_test_compatible,
+		max_age        = time.Minute,
+	}
+	if !no_anti_replay {
+		assert(engine_anti_replay_init(&s.replay) == .None)
+		s.early.replay = &s.replay
+	}
+	s.tickets = {
+		keys         = &s.keys,
+		lifetime     = time.Hour,
+		policy_epoch = 1,
+		early_data   = &s.early,
+	}
+	s.config = SERVER_HANDSHAKE_DEFAULT_CONFIG
+	s.config.tickets = &s.tickets
+	s.scope = {
+		server_name = "localhost",
+		profile     = s.profile[:],
+	}
+	s.session = early_test_ticket(identity, s.config, s.scope)
+	s.hello = early_test_hello(s.bytes[:], &s.session, s.scope, true)
+}
+
+early_replay_server_close :: proc(s: ^Early_Replay_Server) {
+	session_clear(&s.session)
+	anti_replay_close(&s.replay)
+	server_ticket_keys_close(&s.keys)
+}
+
+early_replay_admit :: proc(t: ^testing.T, s: ^Early_Replay_Server, identity: ^Certificate, now: time.Time) -> (resumed, early: bool) {
+	owner: Server_Handshake
+	defer engine_server_handshake_destroy(&owner)
+	defer engine_server_handshake_abort(&owner)
+	testing.expect_value(t, early_test_admit(&owner, s.config, identity, s.hello, now), nil)
+	return owner._resumed, server_handshake_early_accepted(&owner)
+}
+
+@(test)
+quic_early_ticket_without_anti_replay_is_accepted_again_inside_the_freshness_window :: proc(t: ^testing.T) {
+	identity := mtls_store(t, #load("../../tests/testdata/mtls/server.pem"), #load("../../tests/testdata/mtls/server-key.pem"))
+	defer certificate_destroy(identity)
+	s := new(Early_Replay_Server)
+	defer free(s)
+	early_replay_server(s, identity, true)
+	defer early_replay_server_close(s)
+	testing.expect(t, server_ticket_config_valid(&s.tickets))
+	testing.expect(t, s.early.replay == nil)
+	testing.expect(t, !s.replay._initialized && s.replay._entries == nil)
+	now := time.now()
+	for attempt in 0 ..< 3 {
+		resumed, early := early_replay_admit(t, s, identity, now)
+		testing.expectf(t, resumed && early, "use %d of one ticket: resumed %v early %v", attempt, resumed, early)
+	}
+	resumed, early := early_replay_admit(t, s, identity, time.time_add(now, 20 * time.Second))
+	testing.expectf(t, resumed && !early, "an age 20 s off: resumed %v early %v", resumed, early)
+	resumed, early = early_replay_admit(t, s, identity, time.time_add(now, 80 * time.Second))
+	testing.expectf(t, resumed && !early, "a ticket past max_age: resumed %v early %v", resumed, early)
+}
+
+@(test)
+quic_early_ticket_with_the_default_anti_replay_table_is_accepted_once :: proc(t: ^testing.T) {
+	identity := mtls_store(t, #load("../../tests/testdata/mtls/server.pem"), #load("../../tests/testdata/mtls/server-key.pem"))
+	defer certificate_destroy(identity)
+	s := new(Early_Replay_Server)
+	defer free(s)
+	early_replay_server(s, identity, false)
+	defer early_replay_server_close(s)
+	testing.expect(t, server_ticket_config_valid(&s.tickets))
+	testing.expect_value(t, len(s.replay._entries), 1024)
+	now := time.now()
+	resumed, early := early_replay_admit(t, s, identity, now)
+	testing.expectf(t, resumed && early, "the first use: resumed %v early %v", resumed, early)
+	for attempt in 1 ..< 3 {
+		resumed, early = early_replay_admit(t, s, identity, now)
+		testing.expectf(t, resumed && !early, "use %d of one ticket: resumed %v early %v", attempt, resumed, early)
+	}
+}
+
+@(test)
+server_early_data_config_turns_the_anti_replay_table_off_only_by_name :: proc(t: ^testing.T) {
+	replay: Anti_Replay
+	assert(engine_anti_replay_init(&replay, 1) == .None)
+	defer anti_replay_close(&replay)
+	unopened: Anti_Replay
+	profile := [1]u8{1}
+	Row :: struct {
+		replay:         ^Anti_Replay,
+		no_anti_replay: bool,
+		valid:          bool,
+	}
+	rows := [?]Row {
+		{&replay, false, true},
+		{nil, false, false},
+		{&unopened, false, false},
+		{nil, true, true},
+		{&replay, true, false},
+		{&unopened, true, false},
+	}
+	for row, index in rows {
+		config := Server_Early_Data_Config {
+			replay         = row.replay,
+			no_anti_replay = row.no_anti_replay,
+			profile        = profile[:],
+			compatible     = early_test_compatible,
+			max_age        = time.Minute,
+		}
+		testing.expectf(t, server_early_data_config_valid(&config) == row.valid, "row %d", index)
+	}
+	zero: Server_Early_Data_Config
+	testing.expect(t, !server_early_data_config_valid(&zero))
+	testing.expect(t, server_early_data_admit(&Server_Early_Data_Config{no_anti_replay = true}, profile[:], 2, 1))
+	once := Server_Early_Data_Config {
+		replay = &replay,
+	}
+	testing.expect(t, server_early_data_admit(&once, profile[:], 20, 10))
+	testing.expect(t, !server_early_data_admit(&once, profile[:], 20, 10))
+}
