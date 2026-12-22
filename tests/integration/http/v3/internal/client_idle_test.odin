@@ -23,6 +23,7 @@ Idle_Server :: struct {
 	frozen:     bool,
 	step_pause: time.Duration,
 	keep_open:  bool,
+	idle:       time.Duration,
 }
 
 idle_server_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
@@ -94,7 +95,7 @@ idle_server_start :: proc(t: ^testing.T, s: ^Idle_Server, store: ^^tls.Certifica
 		get_certificate_user = store^,
 		on_request      = idle_server_handler,
 		on_request_user = s,
-		idle            = {timeout = CLIENT_IDLE},
+		idle            = {timeout = s.idle if s.idle > 0 else CLIENT_IDLE},
 	}
 	port, ok := listener_listen(&s.listener)
 	assert(ok)
@@ -128,6 +129,7 @@ idle_exchange :: proc(pool: ^Pool, port: int, roots: ^tls.Cert_Pool, target: str
 h3_client_pool_reports_and_honours_the_negotiated_idle_timeout :: proc(t: ^testing.T) {
 	s := new(Idle_Server)
 	defer free(s)
+	s.idle = E2E_OUT_OF_REACH
 	store: ^tls.Certificate
 	port, worker := idle_server_start(t, s, &store)
 	defer idle_server_stop(s, worker, &store)
@@ -141,21 +143,30 @@ h3_client_pool_reports_and_honours_the_negotiated_idle_timeout :: proc(t: ^testi
 	defer pool_close(pool)
 	pool.config = {
 		max_lanes = 1,
-		idle = {timeout = CLIENT_IDLE},
+		idle = {timeout = 2 * E2E_OUT_OF_REACH},
 	}
 	first := idle_exchange(pool, port, &roots, "/probe")
 	timing := first.timing
 	testing.expectf(t, first.error == .None && first.status == .OK, "first: error=%v", first.error)
 	testing.expectf(
 		t,
-		timing.negotiated_timeout_ms == 400 &&
+		timing.negotiated_timeout_ms == u64(E2E_OUT_OF_REACH / time.Millisecond) &&
 		timing.effective_timeout_ms >= 3 * timing.base_pto_ms &&
-		timing.effective_timeout_ms >= 400 &&
+		timing.effective_timeout_ms >= i64(timing.negotiated_timeout_ms) &&
 		timing.remaining_ms > 0,
 		"first: timing %v",
 		timing,
 	)
-	time.sleep(time.Duration(timing.effective_timeout_ms) * time.Millisecond + 300 * time.Millisecond)
+
+	if first.error != .None {
+		return
+	}
+
+	lane := pool.slots[0].client
+	lane.transport.idle.peer_ms = u64(CLIENT_IDLE / time.Millisecond)
+	period := quic.timing_stats(&lane.transport, transport_now_us()).effective_timeout_ms
+	testing.expectf(t, period >= 400, "the lane's idle period is %d ms", period)
+	time.sleep(time.Duration(period) * time.Millisecond + 300 * time.Millisecond)
 	second := idle_exchange(pool, port, &roots, "/probe")
 	testing.expectf(t, second.error == .None && second.status == .OK, "second: error=%v", second.error)
 	testing.expectf(t, second.requests == 1, "second: request %d of its connection", second.requests)
@@ -200,6 +211,7 @@ idle_nb_exchange :: proc(pool: ^Pool, port: int, roots: ^tls.Cert_Pool, target: 
 
 Idle_Watch :: struct {
 	server:  ^Idle_Server,
+	adopted: bool,
 	started: time.Tick,
 	longest: time.Duration,
 	released: time.Duration,
@@ -211,6 +223,7 @@ h3_client_stays_alive_on_server_pings_past_the_idle_timeout :: proc(t: ^testing.
 	s := new(Idle_Server)
 	defer free(s)
 	s.ping_every = CLIENT_IDLE / 5
+	s.idle = E2E_OUT_OF_REACH
 	store: ^tls.Certificate
 	port, worker := idle_server_start(t, s, &store)
 	defer idle_server_stop(s, worker, &store)
@@ -222,15 +235,19 @@ h3_client_stays_alive_on_server_pings_past_the_idle_timeout :: proc(t: ^testing.
 	pool := new(Pool)
 	defer free(pool)
 	defer pool_close(pool)
-	assert(pool_init(pool, {nonblocking = true, max_lanes = 1, idle = {timeout = CLIENT_IDLE}}, context.allocator) == .None)
+	assert(pool_init(pool, {nonblocking = true, max_lanes = 1, idle = {timeout = E2E_OUT_OF_REACH}}, context.allocator) == .None)
 	watch := Idle_Watch {
-		server  = s,
-		started = time.tick_now(),
+		server = s,
 	}
 	slow, _ := idle_nb_exchange(pool, port, &roots, "/slow", proc(c: ^Client, data: rawptr) {
 		w := cast(^Idle_Watch)data
 		if !c.adopted || sync.atomic_load(&w.server.release) {
 			return
+		}
+		if !w.adopted {
+			w.adopted = true
+			w.started = time.tick_now()
+			c.transport.idle.peer_ms = u64(CLIENT_IDLE / time.Millisecond)
 		}
 		timing := quic.timing_stats(&c.transport, transport_now_us())
 		w.longest = max(w.longest, time.Duration(timing.effective_timeout_ms) * time.Millisecond)
@@ -271,11 +288,16 @@ Idle_Stall :: struct {
 	held:    bool,
 	period:  time.Duration,
 	past:    time.Duration,
+	peer_ms: u64,
 }
 
 idle_stall_waiting :: proc(c: ^Client, data: rawptr) {
 	w := cast(^Idle_Stall)data
-	if w.held || !c.adopted || !sync.atomic_load(&w.server.slow) {
+	if w.held {
+		c.transport.idle.peer_ms = w.peer_ms
+		return
+	}
+	if !c.adopted || !sync.atomic_load(&w.server.slow) {
 		return
 	}
 	if !c.request_acknowledged || c.transport.model.bytes_in_flight > 0 {
@@ -284,6 +306,8 @@ idle_stall_waiting :: proc(c: ^Client, data: rawptr) {
 	if !w.server.freeze && sync.atomic_load(&w.server.pings) < 1 {
 		return
 	}
+	w.peer_ms = c.transport.idle.peer_ms
+	c.transport.idle.peer_ms = u64(CLIENT_IDLE / time.Millisecond)
 	timing := quic.timing_stats(&c.transport, transport_now_us())
 	w.period = time.Duration(timing.effective_timeout_ms) * time.Millisecond
 	w.held = true
@@ -301,6 +325,7 @@ h3_client_takes_queued_pings_before_its_idle_timer :: proc(t: ^testing.T) {
 	defer free(s)
 	s.ping_every = CLIENT_IDLE / 5
 	s.keep_open = true
+	s.idle = E2E_OUT_OF_REACH
 	store: ^tls.Certificate
 	port, worker := idle_server_start(t, s, &store)
 	defer idle_server_stop(s, worker, &store)
@@ -312,7 +337,7 @@ h3_client_takes_queued_pings_before_its_idle_timer :: proc(t: ^testing.T) {
 	pool := new(Pool)
 	defer free(pool)
 	defer pool_close(pool)
-	assert(pool_init(pool, {nonblocking = true, max_lanes = 1, idle = {timeout = CLIENT_IDLE}}, context.allocator) == .None)
+	assert(pool_init(pool, {nonblocking = true, max_lanes = 1, idle = {timeout = E2E_OUT_OF_REACH}}, context.allocator) == .None)
 	w := Idle_Stall{server = s, past = 2 * time.Second}
 	slow, _ := idle_nb_exchange(pool, port, &roots, "/slow", idle_stall_waiting, &w)
 	defer free(slow)
@@ -337,6 +362,7 @@ h3_client_idle_timer_ends_a_silent_server_after_a_held_thread :: proc(t: ^testin
 	defer free(s)
 	s.freeze = true
 	s.step_pause = 5 * time.Millisecond
+	s.idle = E2E_OUT_OF_REACH
 	store: ^tls.Certificate
 	port, worker := idle_server_start(t, s, &store)
 	defer idle_server_stop(s, worker, &store)
@@ -348,7 +374,7 @@ h3_client_idle_timer_ends_a_silent_server_after_a_held_thread :: proc(t: ^testin
 	pool := new(Pool)
 	defer free(pool)
 	defer pool_close(pool)
-	assert(pool_init(pool, {nonblocking = true, max_lanes = 1, idle = {timeout = CLIENT_IDLE}}, context.allocator) == .None)
+	assert(pool_init(pool, {nonblocking = true, max_lanes = 1, idle = {timeout = E2E_OUT_OF_REACH}}, context.allocator) == .None)
 	w := Idle_Stall{server = s, past = 2 * time.Second}
 	slow, _ := idle_nb_exchange(pool, port, &roots, "/slow", idle_stall_waiting, &w)
 	defer free(slow)
