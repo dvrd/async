@@ -13,26 +13,40 @@ CERT :: #load("../../testdata/credentials/p256-valid.pem")
 KEY :: #load("../../testdata/credentials/p256.pem")
 BODY :: "hello, world 16\n"
 IDLE :: 30 * time.Minute
+PAGE_BYTES :: 30 * 1024
+PAGE_RESOURCES :: 30
+PAGE_HEAD :: "<!doctype html><html><head><title>page</title></head><body>\n"
+PAGE_TAIL :: "</p></body></html>\n"
+RESOURCE_BYTES :: 2 * 1024
+RESOURCE_PREFIX :: "/r/"
+UPLOAD_CHUNK :: 16 * 1024
 
 Options :: struct {
-	port:        int,
-	workers:     int,
-	connections: int,
-	h3:          int,
-	limit:       i64,
-	stop:        string,
-	protocols:   bit_set[async.Protocol],
-	derive:      bool,
+	port:            int,
+	workers:         int,
+	connections:     int,
+	h3:              int,
+	limit:           i64,
+	stop:            string,
+	protocols:       bit_set[async.Protocol],
+	derive:          bool,
+	idle:            time.Duration,
+	request_timeout: time.Duration,
+	body:            i64,
 }
 
 Site :: struct {
-	task:        async.Task,
-	server:      async.Server,
-	options:     Options,
-	certificate: [1]^async.Certificate,
-	begun:       bool,
-	error:       async.Error,
-	ready, done: sync.Sema,
+	task:         async.Task,
+	server:       async.Server,
+	options:      Options,
+	certificate:  [1]^async.Certificate,
+	begun:        bool,
+	error:        async.Error,
+	ready, done:  sync.Sema,
+	page:         [PAGE_BYTES]u8,
+	resource:     [RESOURCE_BYTES]u8,
+	uploads:      i64,
+	upload_bytes: i64,
 }
 
 handle :: proc(
@@ -40,8 +54,68 @@ handle :: proc(
 	w: ^async.Server_Response,
 	user: rawptr,
 ) -> async.Resume_Result {
-	_ = async.response_text(w, .OK, BODY)
+	site := cast(^Site)user
+	path := async.request_path(r)
+
+	switch {
+	case path == "/page":
+		_ = async.response_bytes(w, .OK, site.page[:], { { "content-type", "text/html" } })
+	case strings.has_prefix(path, RESOURCE_PREFIX):
+		_ = async.response_bytes(w, .OK, site.resource[:])
+	case path == "/up":
+		return upload(site, r, w)
+	case:
+		_ = async.response_text(w, .OK, BODY)
+	}
+
 	return .Done
+}
+
+upload :: proc(
+	site: ^Site,
+	r: ^async.Server_Request,
+	w: ^async.Server_Response,
+) -> async.Resume_Result {
+	chunk: [UPLOAD_CHUNK]u8
+
+	for {
+		n, error := async.request_body_read(r, chunk[:])
+
+		switch error {
+		case nil:
+			sync.atomic_add(&site.upload_bytes, i64(n))
+		case .Pending:
+			return .Waiting
+		case .EOF:
+			sync.atomic_add(&site.uploads, 1)
+			_ = async.response_text(w, .OK, BODY)
+			return .Done
+		case:
+			return .Done
+		}
+	}
+}
+
+page_fill :: proc(site: ^Site) {
+	b := strings.builder_from_bytes(site.page[:])
+	strings.write_string(&b, PAGE_HEAD)
+
+	for index in 0 ..< PAGE_RESOURCES {
+		fmt.sbprintf(&b, "<img src=\"%s%d\" alt=\"\">\n", RESOURCE_PREFIX, index)
+	}
+
+	strings.write_string(&b, "<p>")
+
+	for strings.builder_len(b) < PAGE_BYTES - len(PAGE_TAIL) {
+		strings.write_byte(&b, 'p')
+	}
+
+	strings.write_string(&b, PAGE_TAIL)
+	assert(strings.builder_len(b) == PAGE_BYTES)
+
+	for &octet in site.resource {
+		octet = 'r'
+	}
 }
 
 options_parse :: proc() -> Options {
@@ -52,6 +126,7 @@ options_parse :: proc() -> Options {
 		h3          = 100_000,
 		stop        = "/tmp/conn100k.stop",
 		protocols   = { .HTTP1, .HTTP2, .HTTP3 },
+		idle        = IDLE,
 	}
 
 	for arg in os.args[1:] {
@@ -73,6 +148,12 @@ options_parse :: proc() -> Options {
 			o.stop = value
 		case "derive":
 			o.derive = number != 0
+		case "idle":
+			o.idle = time.Duration(number) * time.Second
+		case "request_timeout":
+			o.request_timeout = time.Duration(number) * time.Second
+		case "body":
+			o.body = number
 		case "protocols":
 			o.protocols = {}
 			if strings.contains(value, "h1") do o.protocols += { .HTTP1 }
@@ -102,9 +183,13 @@ server_config :: proc(site: ^Site) -> async.Server_Config {
 		memory_limit = o.limit,
 	}
 
-	config.http1.idle_timeout = IDLE
-	config.http2.idle_timeout = IDLE
-	config.http3.idle = { timeout = IDLE }
+	config.http1.idle_timeout = o.idle
+	config.http2.idle_timeout = o.idle
+	config.http3.idle = { timeout = o.idle }
+	config.http1.max_request_body_bytes = o.body
+	config.http2.max_request_body_bytes = o.body
+	config.http3.max_request_body_bytes = o.body
+	config.http3.request_timeout = o.request_timeout
 	config.http3.max_connections = per_listener * 5 / 4
 	config.http3.listeners = listeners
 
@@ -206,11 +291,13 @@ report :: proc(site: ^Site, label: string, started: time.Tick) {
 
 	fmt.sbprintf(
 		&b,
-		" waits=%d evictions=%d cuts=%d sheds=%d",
+		" waits=%d evictions=%d cuts=%d sheds=%d uploads=%d upload_bytes=%d",
 		m.record_waits,
 		m.record_evictions,
 		m.record_wait_cuts,
 		m.record_wait_sheds,
+		sync.atomic_load(&site.uploads),
+		sync.atomic_load(&site.upload_bytes),
 	)
 	fmt.println(strings.to_string(b))
 	free_all(context.temp_allocator)
@@ -219,6 +306,7 @@ report :: proc(site: ^Site, label: string, started: time.Tick) {
 main :: proc() {
 	site := new(Site)
 	site.options = options_parse()
+	page_fill(site)
 	o := site.options
 	certificate, cert_error := async.certificate_from_pem(CERT, KEY)
 
