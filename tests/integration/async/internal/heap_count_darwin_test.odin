@@ -20,6 +20,10 @@ foreign heap_count_system {
 }
 
 HEAP_COUNT_ALLOCATE :: 2
+HEAP_COUNT_TIME_LIMIT :: 120 * time.Second
+HEAP_COUNT_IDLE_TIMEOUT :: time.Hour
+
+#assert(HEAP_COUNT_IDLE_TIMEOUT > HEAP_COUNT_TIME_LIMIT)
 
 heap_count_mutex: sync.Mutex
 heap_count_thread: posix.pthread_t
@@ -52,7 +56,7 @@ heap_count_h1_over_tls_keep_alive_allocates_nothing :: proc(t: ^testing.T) {
 		return
 	}
 
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, HEAP_COUNT_TIME_LIMIT)
 	credentials: Pool_Credentials
 	if !pool_credentials_load(t, &credentials) {
 		return
@@ -73,6 +77,7 @@ heap_count_h1_over_tls_keep_alive_allocates_nothing :: proc(t: ^testing.T) {
 		run.config = {
 			tls       = Accept_TLS_Config{certificates = {credentials.store}},
 			protocols = {.HTTP1},
+			http1     = {idle_timeout = HEAP_COUNT_IDLE_TIMEOUT},
 		}
 		if !pool_server_start(t, &r, run) {
 			return
@@ -95,7 +100,7 @@ heap_count_h1_over_tls_keep_alive_allocates_nothing :: proc(t: ^testing.T) {
 
 @(test)
 heap_count_h1_long_heads_and_chunked_bodies_allocate_nothing :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, HEAP_COUNT_TIME_LIMIT)
 	long := pool_long_request()
 	defer delete(long)
 	r: Runtime
@@ -106,7 +111,7 @@ heap_count_h1_long_heads_and_chunked_bodies_allocate_nothing :: proc(t: ^testing
 	run := new(Pool_Server)
 	defer free(run)
 	run.body = transmute([]u8)string("hello")
-	run.config = {protocols = {.HTTP1}}
+	run.config = {protocols = {.HTTP1}, http1 = {idle_timeout = HEAP_COUNT_IDLE_TIMEOUT}}
 	if !pool_server_start(t, &r, run) {
 		return
 	}
@@ -134,7 +139,7 @@ heap_count_h1_long_heads_and_chunked_bodies_allocate_nothing :: proc(t: ^testing
 
 @(test)
 heap_count_h1_fresh_connections_allocate_nothing :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, HEAP_COUNT_TIME_LIMIT)
 	r: Runtime
 	if !testing.expect(t, init(&r, {workers = 1, task_capacity = 64, io_capacity = 128}) == nil) {
 		return
@@ -181,7 +186,7 @@ heap_count_h1_fresh_connections_allocate_nothing :: proc(t: ^testing.T) {
 
 @(test)
 heap_count_ws_echo_allocates_nothing :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, HEAP_COUNT_TIME_LIMIT)
 	r: Runtime
 	if !testing.expect(t, init(&r, {workers = 1, task_capacity = 64, io_capacity = 128}) == nil) {
 		return
@@ -190,6 +195,7 @@ heap_count_ws_echo_allocates_nothing :: proc(t: ^testing.T) {
 	run := new(Pool_Server)
 	defer free(run)
 	run.ws = true
+	run.ws_config = {idle_timeout = HEAP_COUNT_IDLE_TIMEOUT, ping_interval = WS_PING_OFF}
 	run.config = {protocols = {.HTTP1}}
 	if !pool_server_start(t, &r, run) {
 		return
@@ -362,7 +368,7 @@ heap_count_h2c_serve :: proc(t: ^testing.T, body: []u8) -> (allocations: int, se
 	run := new(Pool_Server)
 	defer free(run)
 	run.body = body
-	run.config = {protocols = {.HTTP2}}
+	run.config = {protocols = {.HTTP2}, http2 = {idle_timeout = HEAP_COUNT_IDLE_TIMEOUT}}
 	if !pool_server_start(t, &r, run) {
 		return
 	}
@@ -382,7 +388,7 @@ heap_count_h2c_serve :: proc(t: ^testing.T, body: []u8) -> (allocations: int, se
 
 @(test)
 heap_count_h2c_requests_allocate_nothing_once_warm :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, HEAP_COUNT_TIME_LIMIT)
 	allocations, served := heap_count_h2c_serve(t, transmute([]u8)string("hello"))
 	testing.expect(t, served, "320 requests served")
 	testing.expectf(t, allocations == 0, "%d heap allocations on the worker for 320 requests", allocations)
@@ -390,7 +396,7 @@ heap_count_h2c_requests_allocate_nothing_once_warm :: proc(t: ^testing.T) {
 
 @(test)
 heap_count_h2c_16k_answers_allocate_nothing_once_warm :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, HEAP_COUNT_TIME_LIMIT)
 	body := make([]u8, 16 * 1024)
 	defer delete(body)
 	allocations, served := heap_count_h2c_serve(t, body)
