@@ -331,6 +331,31 @@ h3_coalesced_bad_initial_does_not_hide_later_packet :: proc(t: ^testing.T) {
 }
 
 @(test)
+h3_initial_authentication_tries_a_bounded_number_of_packets :: proc(t: ^testing.T) {
+	original := transmute([]u8)string("original")
+	client := transmute([]u8)string("clientid")
+	packet := auth_test_initial(t, .Client, original, client, original)
+	damaged := packet
+	damaged[len(damaged) - 1] ~= 1
+	datagram: [3600]u8
+	copy(datagram[:], damaged[:])
+	copy(datagram[1200:], damaged[:])
+	copy(datagram[2400:], packet[:])
+	_, admitted := initial_datagram_authenticated(datagram[:])
+	testing.expect(t, !admitted, "the third Initial packet is not tried")
+	short := [?]u8{0xc0, 0, 0, 0, 1, 8, 'o', 'r', 'i', 'g', 'i', 'n', 'a', 'l', 0, 0, 1, 0}
+	testing.expect(t, !initial_packet_authenticated(short[:], 1200), "too short to sample")
+	flood: [1206]u8
+
+	for at := 0; at < len(flood); at += len(short) {
+		copy(flood[at:], short[:])
+	}
+
+	_, flooded := initial_datagram_authenticated(flood[:])
+	testing.expect(t, !flooded)
+}
+
+@(test)
 h3_server_discards_changed_initial_source_before_frame_effects :: proc(t: ^testing.T) {
 	s := new(Live)
 	assert(live_handshake_claim(s))

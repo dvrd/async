@@ -918,6 +918,7 @@ initial_packet_authenticated :: proc(packet: []u8, datagram_size: int) -> bool {
 	if consumed != len(packet) { return false }
 	if view.kind != .Initial { return false }
 	if len(view.invariant.destination_id) < 8 { return false }
+	if len(packet) - view.packet_number_offset < INITIAL_PROTECTED_LEAST { return false }
 
 	handshake: quic.Handshake
 	buffers: [3][1]u8
@@ -988,6 +989,8 @@ initial_packet_authenticated :: proc(packet: []u8, datagram_size: int) -> bool {
 	return open_error == .None
 }
 
+INITIAL_PROTECTED_LEAST :: 4 + 16
+INITIAL_ATTEMPTS :: 2
 RECEIVE_DATAGRAM_CAP :: quic.CONNECTION_MAX_RECEIVE
 PEER_MAX_UDP_PAYLOAD :: 65527
 initial_datagram_authenticated :: proc(datagram: []u8) -> (quic.Packet_View, bool) {
@@ -996,6 +999,7 @@ initial_datagram_authenticated :: proc(datagram: []u8) -> (quic.Packet_View, boo
 	}
 
 	at := 0
+	attempts := 0
 	first_destination: []u8
 
 	for at < len(datagram) {
@@ -1016,8 +1020,18 @@ initial_datagram_authenticated :: proc(datagram: []u8) -> (quic.Packet_View, boo
 			continue
 		}
 
-		if view.kind == .Initial && initial_packet_authenticated(packet, len(datagram)) {
+		if view.kind != .Initial {
+			continue
+		}
+
+		if initial_packet_authenticated(packet, len(datagram)) {
 			return view, true
+		}
+
+		attempts += 1
+
+		if attempts == INITIAL_ATTEMPTS {
+			return {}, false
 		}
 	}
 
