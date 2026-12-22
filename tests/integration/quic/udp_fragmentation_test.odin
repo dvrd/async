@@ -71,3 +71,35 @@ conn_udp_exchange_holds_datagrams_to_its_hold :: proc(t: ^testing.T) {
 	assert(async.unregister(&r, &owner) == nil)
 	assert(async.destroy(&r) == nil)
 }
+
+@(test)
+conn_udp_exchange_goes_on_to_receive_when_no_packet_record_is_free :: proc(t: ^testing.T) {
+	APP :: int(quic.Space.Application)
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	c := p.client
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+	cause := quic.Connection_Error.None
+
+	for k in 0 ..= quic.CONNECTION_PACKETS {
+		n, we := quic.write(c, 0, []u8{u8(k)}, false)
+		testing.expect(t, n == 1 && we == .None)
+		_, cause = quic.pump(c, us(p.link.now), packet[:])
+
+		if cause != .None {
+			break
+		}
+	}
+
+	testing.expect_value(t, cause, quic.Connection_Error.Capacity)
+	testing.expect_value(t, c.model.order_n[APP], len(c.model.packets[APP]))
+	hold: quic.Udp_Hold
+	peer := net.Endpoint{net.IP4_Loopback, 4433}
+	sent, blocked, waited := quic.flush_udp(c, &hold, {}, peer, packet[:], us(p.link.now), {})
+	testing.expect_value(t, sent, 0)
+	testing.expect_value(t, waited, quic.Connection_Error.Capacity)
+	testing.expect(t, !blocked, "a send that waits for a packet record kept the exchange from receiving")
+	testing.expect_value(t, hold.len, 0)
+	testing.expect_value(t, c.phase, quic.Connection_Phase.Established)
+}
