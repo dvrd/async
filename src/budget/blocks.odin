@@ -428,10 +428,9 @@ block_pool_ticket :: proc(pool: ^Block_Pool, class: u8 = 0) -> u64 {
 	return u64(class) * BLOCK_CLASS_TICKETS + sync.atomic_add(counter, 1) + 1
 }
 
-block_pool_newest :: proc(
+block_pool_shed :: proc(
 	pool: ^Block_Pool,
 	class: u8,
-	skip: proc(waiter: ^Block_Waiter) -> bool,
 	act: proc(waiter: ^Block_Waiter),
 ) -> bool {
 	pools := pool.overflow.pools if pool.overflow != nil else ([^]Block_Pool)(pool)[:1]
@@ -440,34 +439,25 @@ block_pool_newest :: proc(
 		return false
 	}
 
-	for _ in 0 ..< 2 {
-		newest: ^Block_Pool
-		ticket: u64
+	for &other in pools do sync.mutex_lock(&other.wait_mu)
+	defer for &other in pools do sync.mutex_unlock(&other.wait_mu)
 
-		for &other in pools {
-			sync.mutex_lock(&other.wait_mu)
-			for w := other.waiter; w != nil; w = w.next {
-				if block_ticket_class(w.ticket) != class do continue
-				if w.ticket <= ticket || skip(w) do continue
-				newest, ticket = &other, w.ticket
-			}
+	home: ^Block_Pool
+	newest: ^Block_Waiter
 
-			sync.mutex_unlock(&other.wait_mu)
-		}
-
-		if newest == nil do return false
-		sync.mutex_lock(&newest.wait_mu)
-		defer sync.mutex_unlock(&newest.wait_mu)
-
-		for w := newest.waiter; w != nil; w = w.next {
-			if w.ticket == ticket && !skip(w) {
-				act(w)
-				return true
-			}
+	for &other in pools {
+		for w := other.waiter; w != nil; w = w.next {
+			if block_ticket_class(w.ticket) != class do continue
+			if newest != nil && w.ticket < newest.ticket do continue
+			home, newest = &other, w
 		}
 	}
 
-	return false
+	if newest == nil do return false
+	block_pool_unqueue(home, newest)
+	block_pool_publish(home)
+	act(newest)
+	return true
 }
 
 BLOCK_WAIT_CLASSES :: 2
@@ -527,6 +517,12 @@ block_pool_unwait :: proc(pool: ^Block_Pool, waiter: ^Block_Waiter) -> (dequeued
 	defer block_pool_publish(pool)
 	if waiter.woken do block_pool_unwoken(pool, waiter)
 	if !waiter.queued do return false
+	block_pool_unqueue(pool, waiter)
+	return true
+}
+
+block_pool_unqueue :: proc(pool: ^Block_Pool, waiter: ^Block_Waiter) {
+	assert(waiter.queued)
 	at := &pool.waiter
 
 	for at^ != waiter {
@@ -537,7 +533,6 @@ block_pool_unwait :: proc(pool: ^Block_Pool, waiter: ^Block_Waiter) -> (dequeued
 	at^ = waiter.next
 	waiter.next, waiter.queued = nil, false
 	block_pool_waiting(pool, -1, waiter.ticket)
-	return true
 }
 
 block_pool_wait_end :: proc(pool: ^Block_Pool, waiter: ^Block_Waiter) {

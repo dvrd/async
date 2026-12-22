@@ -1256,12 +1256,8 @@ an_overflow_counts_its_queued_waiters_by_class :: proc(t: ^testing.T) {
 	testing.expect(t, block_pool_wait(&e.pools[0], &waiters[0].waiter, 1, ordered = true), "queued")
 	testing.expect(t, block_pool_wait(&e.pools[1], &waiters[1].waiter, 1, ordered = true), "queued")
 	testing.expect_value(t, e.overflow.classes, [BLOCK_WAIT_CLASSES]int{2, 0})
-	skip :: proc(waiter: ^Block_Waiter) -> bool { return false }
-	act :: proc(waiter: ^Block_Waiter) {}
-	testing.expect(t, !block_pool_newest(&e.pools[0], 1, skip, act), "no newcomer to shed")
 	testing.expect(t, block_pool_wait(&e.pools[2], &waiters[2].waiter, 1, ordered = true), "queued")
 	testing.expect_value(t, e.overflow.classes, [BLOCK_WAIT_CLASSES]int{2, 1})
-	testing.expect(t, block_pool_newest(&e.pools[0], 1, skip, act), "the newcomer found")
 	testing.expect_value(t, block_pool_wake(&e.pools[0], 1), 1)
 	testing.expect_value(t, e.overflow.classes, [BLOCK_WAIT_CLASSES]int{1, 1})
 	block_pool_wait_end(&e.pools[2], &waiters[2].waiter)
@@ -1270,4 +1266,111 @@ an_overflow_counts_its_queued_waiters_by_class :: proc(t: ^testing.T) {
 	block_pool_wait_end(&e.pools[1], &waiters[1].waiter)
 	testing.expect_value(t, e.overflow.classes, [BLOCK_WAIT_CLASSES]int{0, 0})
 	for &p in e.pools do block_pool_destroy(&p)
+}
+
+logged_shed :: proc(waiter: ^Block_Waiter) {
+	w := cast(^Logged_Waiter)waiter.user
+	index := sync.atomic_add(&w.log.count, 1)
+	w.log.order[index] = w.id
+}
+
+@(test)
+a_shed_takes_the_newest_waiter_of_a_class_out_of_the_queue :: proc(t: ^testing.T) {
+	e := new(Empty_Shards, rt.heap_allocator())
+	defer free(e, rt.heap_allocator())
+	empty_shards(e)
+	log: Wake_Log
+	waiters: [4]Logged_Waiter
+	homes := [4]int{0, 1, 2, 1}
+	for &w, i in waiters {
+		logged_waiter(&w, &log, i)
+		w.waiter.class = 0 if i == 0 else 1
+		testing.expect(t, block_pool_wait(&e.pools[homes[i]], &w.waiter, 1, ordered = true), "queued")
+	}
+	testing.expect_value(t, e.overflow.waiting, 4)
+	testing.expect_value(t, e.overflow.classes, [BLOCK_WAIT_CLASSES]int{1, 3})
+
+	testing.expect(t, block_pool_shed(&e.pools[0], 1, logged_shed), "the newest newcomer shed")
+	testing.expect_value(t, log.count, 1)
+	testing.expect_value(t, log.order[0], 3)
+	testing.expect(t, !waiters[3].waiter.queued && !waiters[3].waiter.woken, "the shed waiter left the queue")
+	testing.expect(t, waiters[1].waiter.queued, "an older waiter of the shard shed with it")
+	testing.expect_value(t, e.overflow.waiting, 3)
+	testing.expect_value(t, e.overflow.classes, [BLOCK_WAIT_CLASSES]int{1, 2})
+	testing.expect_value(t, e.pools[1].waiting, 1)
+	testing.expect_value(t, block_pool_least(&e.pools[1]), waiters[1].waiter.ticket)
+
+	testing.expect(t, block_pool_shed(&e.pools[0], 1, logged_shed), "the next newest shed")
+	testing.expect_value(t, log.order[1], 2)
+	testing.expect_value(t, block_pool_least(&e.pools[2]), max(u64))
+	testing.expect(t, block_pool_shed(&e.pools[0], 1, logged_shed), "the last newcomer shed")
+	testing.expect_value(t, log.order[2], 1)
+	testing.expect_value(t, e.overflow.classes, [BLOCK_WAIT_CLASSES]int{1, 0})
+	testing.expect(t, !block_pool_shed(&e.pools[0], 1, logged_shed), "no newcomer to shed")
+	testing.expect_value(t, log.count, 3)
+	testing.expect(t, waiters[0].waiter.queued, "a waiter of another class shed")
+	testing.expect(t, block_pool_turn(&e.pools[0], &waiters[0].waiter), "the waiter left has the turn")
+
+	block_pool_wait_end(&e.pools[1], &waiters[3].waiter)
+	testing.expect_value(t, waiters[3].waiter.ticket, u64(0))
+	testing.expect_value(t, e.overflow.waiting, 1)
+	block_pool_wait_end(&e.pools[2], &waiters[2].waiter)
+	block_pool_wait_end(&e.pools[1], &waiters[1].waiter)
+	block_pool_wait_end(&e.pools[0], &waiters[0].waiter)
+	testing.expect_value(t, e.overflow.waiting, 0)
+	testing.expect_value(t, log.count, 3)
+	for &p in e.pools do block_pool_destroy(&p)
+}
+
+@(test)
+a_shed_waiter_that_waits_again_takes_its_old_place :: proc(t: ^testing.T) {
+	e := new(Empty_Shards, rt.heap_allocator())
+	defer free(e, rt.heap_allocator())
+	empty_shards(e)
+	log: Wake_Log
+	waiters: [2]Logged_Waiter
+	for &w, i in waiters {
+		logged_waiter(&w, &log, i)
+		w.waiter.class = 1
+	}
+	testing.expect(t, block_pool_wait(&e.pools[0], &waiters[0].waiter, 1, ordered = true), "queued")
+	testing.expect(t, block_pool_shed(&e.pools[1], 1, logged_shed), "shed")
+	ticket := waiters[0].waiter.ticket
+	testing.expect(t, block_pool_wait(&e.pools[1], &waiters[1].waiter, 1, ordered = true), "queued")
+	testing.expect(t, block_pool_wait(&e.pools[0], &waiters[0].waiter, 1, ordered = true), "queued again")
+	testing.expect_value(t, waiters[0].waiter.ticket, ticket)
+	testing.expect_value(t, e.overflow.waiting, 2)
+	testing.expect(t, block_pool_turn(&e.pools[0], &waiters[0].waiter), "the older ticket lost its turn")
+	testing.expect(t, block_pool_shed(&e.pools[0], 1, logged_shed), "shed")
+	testing.expect_value(t, log.order[1], 1)
+	block_pool_wait_end(&e.pools[0], &waiters[0].waiter)
+	block_pool_wait_end(&e.pools[1], &waiters[1].waiter)
+	testing.expect_value(t, e.overflow.waiting, 0)
+	for &p in e.pools do block_pool_destroy(&p)
+}
+
+@(test)
+a_shed_in_a_pool_of_its_own_takes_its_newest_waiter :: proc(t: ^testing.T) {
+	region := fixed_region(1, 64)
+	defer fixed_region_free(region)
+	pool: Block_Pool
+	testing.expect_value(t, block_pool_init_fixed(&pool, region, 64, 1, nil), Allocator_Error.None)
+	block, error := block_take(&pool)
+	testing.expect_value(t, error, nil)
+	log: Wake_Log
+	waiters: [2]Logged_Waiter
+	for &w, i in waiters {
+		logged_waiter(&w, &log, i)
+		testing.expect(t, block_pool_wait(&pool, &w.waiter, 1), "queued")
+	}
+	testing.expect(t, !block_pool_shed(&pool, 1, logged_shed), "a waiter of another class shed")
+	testing.expect(t, block_pool_shed(&pool, 0, logged_shed), "shed")
+	testing.expect_value(t, log.order[0], 1)
+	testing.expect_value(t, pool.waiting, 1)
+	block_give(&pool, block)
+	testing.expect_value(t, log.count, 2)
+	testing.expect_value(t, log.order[1], 0)
+	block_pool_wait_end(&pool, &waiters[0].waiter)
+	block_pool_wait_end(&pool, &waiters[1].waiter)
+	block_pool_destroy(&pool)
 }

@@ -1405,51 +1405,162 @@ server_records_tend_cuts_an_overdue_waiter_but_not_a_woken_one :: proc(t: ^testi
 	for block in blocks do budget.block_give(shard, block)
 }
 
-@(test)
-server_record_wait_admit_sheds_the_newest_new_waiter :: proc(t: ^testing.T) {
-	r: Runtime
-	testing.expect(t, init(&r, {workers = 1, task_capacity = 4, io_capacity = 4}) == nil)
-	defer testing.expect(t, destroy(&r) == nil)
-	s := new(Server)
-	defer free(s)
-	s._runtime = &r
+Record_Wait_Line :: struct {
+	r:       Runtime,
+	s:       Server,
+	gauge:   Load_Gauge,
+	region:  []u8,
+	worker:  u32,
+	blocks:  [TLS_UNIT_RECORDS][^]u8,
+	tasks:   [2]Task,
+	sources: [2]TLS_Record_Source,
+	regular: Server_Connection,
+}
+
+record_wait_line_begin :: proc(t: ^testing.T, line: ^Record_Wait_Line, classes: [2]u8) {
+	testing.expect(t, init(&line.r, {workers = 1, task_capacity = 4, io_capacity = 4}) == nil)
+	s := &line.s
+	s._runtime = &line.r
 	s._config.record_wait_shed = 2
-	gauge: Load_Gauge
-	region := tls_records_test_pool(t, &s._records, &gauge, TLS_UNIT_RECORDS, 1)
-	defer pool_region_free(region)
-	defer tls_record_pool_destroy(&s._records)
-	saved := rt._worker_number
+	line.region = tls_records_test_pool(t, &s._records, &line.gauge, TLS_UNIT_RECORDS, 1)
+	line.worker = rt._worker_number
 	rt._worker_number = 1
-	defer rt._worker_number = saved
 	shard := &s._records.records.pools[0]
-	blocks: [TLS_UNIT_RECORDS][^]u8
-	for &block in blocks {
+	for &block in line.blocks {
 		taken, error := budget.block_take(shard)
 		testing.expect_value(t, error, nil)
 		block = taken
 	}
-	defer for block in blocks do budget.block_give(shard, block)
-
-	tasks: [2]Task
-	sources: [2]TLS_Record_Source
-	for &source, i in sources {
-		tasks[i] = {resume = proc(data: rawptr) -> Resume_Result { return .Waiting }}
-		testing.expect(t, spawn(&r, &tasks[i]) == nil)
-		source = {runtime = &r, task = &tasks[i], worker = 1}
-		source.waiter = {wake = proc(user: rawptr) -> bool { return true }, user = &source, class = 1}
+	for &source, i in line.sources {
+		line.tasks[i] = {resume = proc(data: rawptr) -> Resume_Result { return .Waiting }}
+		testing.expect(t, register(&line.r, &line.tasks[i]) == nil)
+		source = {runtime = &line.r, task = &line.tasks[i], worker = 1}
+		source.waiter = {wake = proc(user: rawptr) -> bool { return true }, user = &source, class = classes[i]}
 		testing.expect(t, budget.block_pool_wait(shard, &source.waiter, TLS_UNIT_RECORDS, ordered = true), "queued")
 	}
-	defer for &source in sources do budget.block_pool_wait_end(shard, &source.waiter)
+	line.regular.server = s
+	line.regular._records.established, line.regular._records.worker = true, 1
+}
 
-	newcomer, regular: Server_Connection
-	newcomer.server, regular.server = s, s
-	regular._records.established, regular._records.worker = true, 1
+record_wait_line_end :: proc(t: ^testing.T, line: ^Record_Wait_Line) {
+	shard := &line.s._records.records.pools[0]
+	for &source in line.sources do budget.block_pool_wait_end(shard, &source.waiter)
+	for block in line.blocks do budget.block_give(shard, block)
+	rt._worker_number = line.worker
+	tls_record_pool_destroy(&line.s._records)
+	pool_region_free(line.region)
+	testing.expect(t, destroy(&line.r) == nil)
+}
+
+record_wait_line_queued :: proc(line: ^Record_Wait_Line) -> int {
+	return sync.atomic_load(&line.s._records.records.overflow.waiting)
+}
+
+@(test)
+server_record_wait_admit_sheds_the_newest_new_waiter :: proc(t: ^testing.T) {
+	line := new(Record_Wait_Line)
+	defer free(line)
+	record_wait_line_begin(t, line, {1, 1})
+	defer record_wait_line_end(t, line)
+	s, tasks := &line.s, &line.tasks
+
+	newcomer: Server_Connection
+	newcomer.server = s
 	testing.expect(t, !server_record_wait_admit(&newcomer), "a new connection queued past the line")
 	testing.expect(t, !cancelled(&tasks[0]) && !cancelled(&tasks[1]), "a queued waiter cut for a newcomer")
-	testing.expect(t, server_record_wait_admit(&regular), "an established connection shed while new ones queue")
+	testing.expect(t, server_record_wait_admit(&line.regular), "an established connection shed while new ones queue")
 	testing.expect(t, cancelled(&tasks[1]), "the newest new waiter kept its place")
 	testing.expect(t, !cancelled(&tasks[0]), "the older new waiter cut")
 	testing.expect_value(t, s._record_wait_sheds, 2)
+}
+
+@(test)
+server_record_wait_admit_takes_the_shed_waiter_out_of_the_queue :: proc(t: ^testing.T) {
+	line := new(Record_Wait_Line)
+	defer free(line)
+	record_wait_line_begin(t, line, {1, 1})
+	defer record_wait_line_end(t, line)
+	s, tasks := &line.s, &line.tasks
+
+	testing.expect(t, server_record_wait_admit(&line.regular), "an established connection shed while new ones queue")
+	testing.expect(t, cancelled(&tasks[1]), "the newest new waiter kept its place")
+	testing.expect(t, !line.sources[1].waiter.queued, "the shed waiter queued until its task runs")
+	testing.expect_value(t, record_wait_line_queued(line), 1)
+	for arrival in 1 ..< 4 {
+		admitted := server_record_wait_admit(&line.regular)
+		testing.expectf(t, admitted, "established arrival %d shed while its worker held the shed waiter", arrival)
+	}
+	testing.expect(t, !cancelled(&tasks[0]), "a new waiter shed with the queue under the line")
+	testing.expect_value(t, record_wait_line_queued(line), 1)
+	testing.expect_value(t, s._record_wait_sheds, 1)
+}
+
+@(test)
+server_record_wait_admit_sheds_a_new_waiter_that_was_cut_and_has_not_run :: proc(t: ^testing.T) {
+	line := new(Record_Wait_Line)
+	defer free(line)
+	record_wait_line_begin(t, line, {1, 1})
+	defer record_wait_line_end(t, line)
+
+	for &task in line.tasks do testing.expect(t, cancel(&line.r, &task) == nil)
+	testing.expect_value(t, record_wait_line_queued(line), 2)
+	testing.expect(t, server_record_wait_admit(&line.regular), "an established connection shed while new ones queue")
+	testing.expect(t, !line.sources[1].waiter.queued, "the newest new waiter kept its place")
+	testing.expect(t, line.sources[0].waiter.queued, "the older new waiter lost its place")
+	testing.expect_value(t, record_wait_line_queued(line), 1)
+}
+
+Record_Wait_Ended_Task :: struct {
+	in_done: sync.Sema,
+	leave:   sync.Sema,
+}
+
+record_wait_ended_task_done :: proc(data: rawptr) {
+	ended := cast(^Record_Wait_Ended_Task)data
+	sync.post(&ended.in_done)
+	sync.wait(&ended.leave)
+}
+
+@(test)
+server_record_wait_admit_sheds_a_new_waiter_whose_task_has_ended :: proc(t: ^testing.T) {
+	line := new(Record_Wait_Line)
+	defer free(line)
+	record_wait_line_begin(t, line, {1, 1})
+	defer record_wait_line_end(t, line)
+	s, tasks := &line.s, &line.tasks
+
+	ended: Record_Wait_Ended_Task
+	tasks[1].data = &ended
+	tasks[1].resume = proc(data: rawptr) -> Resume_Result { return .Done }
+	tasks[1].on_done = record_wait_ended_task_done
+	testing.expect(t, start(&line.r) == nil)
+	testing.expect(t, wake(&line.r, &tasks[1]), "the task of the newest waiter could not be woken")
+	defer sync.post(&ended.leave)
+
+	if !testing.expect(t, sync.sema_wait_with_timeout(&ended.in_done, 30 * time.Second), "the task never ended") {
+		return
+	}
+
+	testing.expect(t, cancel(&line.r, &tasks[1]) == .Not_Registered, "a task in its on_done can be cancelled")
+	testing.expect(t, line.sources[1].waiter.queued, "the wait of the ended task ended before its on_done did")
+	testing.expect(t, server_record_wait_admit(&line.regular), "an established connection shed while new ones queue")
+	testing.expect(t, !line.sources[1].waiter.queued, "the newest new waiter kept its place")
+	testing.expect(t, !cancelled(&tasks[0]), "the older new waiter cut")
+	testing.expect_value(t, record_wait_line_queued(line), 1)
+	testing.expect_value(t, s._record_wait_sheds, 1)
+}
+
+@(test)
+server_record_wait_admit_sheds_an_established_connection_when_no_new_one_queues :: proc(t: ^testing.T) {
+	line := new(Record_Wait_Line)
+	defer free(line)
+	record_wait_line_begin(t, line, {0, 0})
+	defer record_wait_line_end(t, line)
+
+	testing.expect(t, !server_record_wait_admit(&line.regular), "an established connection queued past the line")
+	testing.expect(t, !cancelled(&line.tasks[0]) && !cancelled(&line.tasks[1]), "an established waiter cut")
+	testing.expect_value(t, record_wait_line_queued(line), 2)
+	testing.expect_value(t, line.s._record_wait_sheds, 1)
 }
 
 @(test)

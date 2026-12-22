@@ -1980,18 +1980,14 @@ server_record_wait_admit :: proc(user: rawptr) -> bool {
 
 	shard := &records.pools[max(conn._records.worker, 1) - 1]
 
-	return budget.block_pool_newest(shard, 1, server_record_wait_shed_skip, server_record_wait_shed)
-}
-
-server_record_wait_shed_skip :: proc(waiter: ^budget.Block_Waiter) -> bool {
-	source := cast(^TLS_Record_Source)waiter.user
-
-	return source.task == nil || cancelled(source.task)
+	return budget.block_pool_shed(shard, 1, server_record_wait_shed)
 }
 
 server_record_wait_shed :: proc(waiter: ^budget.Block_Waiter) {
 	source := cast(^TLS_Record_Source)waiter.user
-	_ = cancel(source.runtime, source.task)
+	error := cancel(source.runtime, source.task)
+	task_ended := error == .Not_Registered
+	assert(error == nil || task_ended)
 }
 
 server_record_evict_floor :: proc(s: ^Server, waiting: int) -> f64 {
