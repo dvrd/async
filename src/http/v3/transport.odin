@@ -1681,7 +1681,7 @@ live_timing_tick :: proc(s: ^Live) -> bool {
 		return true
 	}
 
-	if s.phase_hold {
+	if s.phase_hold && !s.transport.idle_expired {
 		live_duration_tick(s)
 		return true
 	}

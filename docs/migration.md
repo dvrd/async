@@ -95,6 +95,7 @@ What it does not close: 64 stalled handshakes a second (128 / 2 s) still fill a 
 - An HTTP/2 tunnel released from inside a tunnel step is freed when the pass ends.
 - `quic.stream_send_room` counts the blocks the shared part of a sharded stream store holds, not only what its worker holds (`budget.block_pool_reach`, new): it reported the worker's own blocks, or the one batch of 16 it fetches once those are used, however much the shared part held.
 - An HTTP/3 server connection closed while a datagram the socket had refused still waited kept that datagram's length without its buffer, and a later flush copied from a nil pointer and ended the process (since v0.14.0; seen when a connection's idle timer expired between two passes). `http3.pending_release` now leaves no datagram waiting, and `http3.pending_settle` loses its `always` parameter.
+- An HTTP/3 server pass that holds the idle timers (one that read datagrams) retires a connection whose idle timer had already expired as the idle timeout it is: its requests are released with `Deadline` (`Deadline_Exceeded` in the root), as in any other pass, where they were released with `Connection` after a control write failed on the expired connection.
 
 ## v0.16.0
 

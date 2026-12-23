@@ -878,6 +878,52 @@ h3_held_pass_sends_no_datagram_of_a_connection_expired_between_passes :: proc(t:
 	testing.expect(t, s.peers[0] == nil, "the pass retires the expired connection")
 }
 
+Expired_Release :: struct {
+	count:  int,
+	reason: Release_Reason,
+}
+
+expired_release_note :: proc(user: rawptr, r: ^Server_Request) {
+	note := cast(^Expired_Release)user
+	note.count += 1
+	note.reason = r.release_reason
+}
+
+@(test)
+h3_pass_ends_the_requests_of_a_connection_expired_between_passes_as_its_idle_timeout :: proc(
+	t: ^testing.T,
+) {
+	for held in ([2]bool{false, true}) {
+		tick, wall := quic.turn_begin()
+		defer quic.turn_end(tick, wall)
+		defer send_fault_sends = 0
+		s := scheduled_server_open(1)
+		defer scheduled_server_close(s)
+		p := refused_datagram_live_open(t, s)
+		released: Expired_Release
+		p.on_request_release = expired_release_note
+		p.on_request_user = &released
+		request := live_in_stream(p, 0)
+		request.opened = true
+		request.msg.class = .Request
+		request.dispatched = true
+		request.deadline_us = duration_us(time.Hour)
+		idle_expiry_between_passes(t, s, p)
+
+		server_received(s, held)
+		server_service(&s.ln, true)
+		testing.expect(t, s.peers[0] == nil, "the pass retires the expired connection")
+		testing.expect_value(t, released.count, 1)
+		testing.expectf(
+			t,
+			released.reason == .Deadline,
+			"a pass that holds the idle timers (%v) released the request as %v",
+			held,
+			released.reason,
+		)
+	}
+}
+
 @(test)
 h3_probe_send_failures_tell_room_from_size :: proc(t: ^testing.T) {
 	datagram: [2000]u8
