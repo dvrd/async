@@ -5,7 +5,6 @@ import "core:testing"
 import "core:time"
 import "shared:async/tls"
 
-LIVE_STALL_HANDSHAKE :: 5 * time.Second
 LIVE_STALL_PAST :: 300 * time.Millisecond
 
 live_stall_ok :: proc(_: rawptr, _: ^Server_Request, response: ^Server_Response) -> Response_Status {
@@ -32,7 +31,7 @@ live_stall_run :: proc(t: ^testing.T, finish: bool) -> (server_complete, server_
 		get_certificate      = h3_test_get_certificate,
 		get_certificate_user = store,
 		on_request           = live_stall_ok,
-		handshake_timeout    = LIVE_STALL_HANDSHAKE,
+		handshake_timeout    = E2E_OUT_OF_REACH,
 	}
 	port, ok := live_listen(s)
 	if !testing.expect(t, ok, s.reason) {
@@ -59,7 +58,7 @@ live_stall_run :: proc(t: ^testing.T, finish: bool) -> (server_complete, server_
 		"synthetic.invalid",
 		request,
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 10 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 		false,
 		holder,
 	)
@@ -69,7 +68,6 @@ live_stall_run :: proc(t: ^testing.T, finish: bool) -> (server_complete, server_
 	defer pool_exchange_end(&x)
 	c := x.client
 	started := time.tick_now()
-	first: time.Tick
 
 	reached := false
 	for {
@@ -83,14 +81,11 @@ live_stall_run :: proc(t: ^testing.T, finish: bool) -> (server_complete, server_
 		}
 		bytes := s.bytes_out
 		_ = live_step(s)
-		if first == {} && s.have_peer {
-			first = time.tick_now()
-		}
 		if !finish && s.bytes_out > bytes && s.have_peer {
 			reached = true
 			break
 		}
-		if time.tick_since(started) > LIVE_STALL_HANDSHAKE {
+		if time.tick_since(started) > E2E_EXCHANGE_WAIT {
 			break
 		}
 	}
@@ -99,10 +94,8 @@ live_stall_run :: proc(t: ^testing.T, finish: bool) -> (server_complete, server_
 	}
 	testing.expect(t, !s.complete, "the server has not completed its handshake yet")
 
-	past := LIVE_STALL_HANDSHAKE + LIVE_STALL_PAST - time.tick_since(first)
-	if past > 0 {
-		time.sleep(past)
-	}
+	s.handshake_deadline = transport_now()
+	time.sleep(LIVE_STALL_PAST)
 	for _ in 0 ..< 32 {
 		if !live_step(s) || s.complete || s.timeout_closing {
 			break
