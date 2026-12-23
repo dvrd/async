@@ -341,12 +341,20 @@ UC_Site :: struct {
 	roots: async.Cert_Pool,
 }
 
-uc_site_start :: proc(t: ^testing.T, site: ^UC_Site, r: ^async.Runtime, protocols: bit_set[async.Protocol], http1: async.H1_Server_Config = {}, http2: async.H2_Server_Config = {}) -> bool {
+uc_site_start :: proc(
+	t: ^testing.T,
+	site: ^UC_Site,
+	r: ^async.Runtime,
+	protocols: bit_set[async.Protocol],
+	http1: async.H1_Server_Config = {},
+	http2: async.H2_Server_Config = {},
+	pool: async.H3_Pool_Config = {},
+) -> bool {
 	us_runtime(r)
 	if added, roots_error := async.cert_pool_parse(&site.roots, H3E_CERT); !added || roots_error != nil {
 		panic("the trust roots did not load")
 	}
-	assert(async.h3_pool_init(&site.pool, {}) == nil)
+	assert(async.h3_pool_init(&site.pool, pool) == nil)
 	config := async.Server_Config {
 		tls       = us_tls(&site.app),
 		protocols = protocols,
@@ -537,22 +545,31 @@ client_drops_connection_fields_on_each_protocol :: proc(t: ^testing.T) {
 	uc_site_stop(t, site)
 }
 
+UC_QUIC_SILENCE :: time.Second
+
 @(test)
 client_falls_back_from_http3_to_tcp :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 90 * time.Second)
+	testing.set_fail_timeout(t, 3 * UC_GUARD)
 	defer free_all(context.temp_allocator)
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
-	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2}) {
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2}, pool = {idle = {timeout = UC_QUIC_SILENCE}}) {
 		uc_site_stop(t, site)
 		return
 	}
 	port := site.app.port
-	configs := [?]async.Client_Config{{dial = uc_dial(port, &site.roots), protocols = {.HTTP1, .HTTP2, .HTTP3}, h3_pool = &site.pool}}
+	configs := [?]async.Client_Config {
+		{
+			dial         = uc_dial(port, &site.roots),
+			dial_timeout = UC_GUARD,
+			protocols    = {.HTTP1, .HTTP2, .HTTP3},
+			h3_pool      = &site.pool,
+		},
+	}
 	jobs := [?]UC_Job {
-		{client = 0, method = .GET, path = "/hello", timeout = 6 * time.Second},
-		{client = 0, method = .POST, path = "/echo", body = uc_payload(64), timeout = 6 * time.Second},
+		{client = 0, method = .GET, path = "/hello", timeout = UC_GUARD},
+		{client = 0, method = .POST, path = "/echo", body = uc_payload(64), timeout = UC_GUARD},
 	}
 	run := UC_Runner {
 		port    = port,
