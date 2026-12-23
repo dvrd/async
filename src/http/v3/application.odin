@@ -1350,6 +1350,16 @@ live_write_out :: proc(s: ^Live, out: ^Out_Stream) {
 	out.sent += n
 }
 
+live_write_critical :: proc(s: ^Live) {
+	for out in ([3]^Out_Stream{ &s.control, &s.encoder, &s.decoder }) {
+		live_write_out(s, out)
+
+		if s.dead || out.sent == 0 {
+			return
+		}
+	}
+}
+
 STREAM_WRITE_STEPS :: 320
 
 live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
@@ -1661,9 +1671,7 @@ live_send_application :: proc(s: ^Live) {
 		return
 	}
 
-	live_write_out(s, &s.control)
-	live_write_out(s, &s.encoder)
-	live_write_out(s, &s.decoder)
+	live_write_critical(s)
 
 	order: [LIVE_STREAMS]int = ---
 	count := 0

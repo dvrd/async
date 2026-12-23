@@ -840,3 +840,99 @@ h3_request_streams_are_lent_and_counted_by_the_listener :: proc(t: ^testing.T) {
 	testing.expect_value(t, budget.block_pool_out(&blocks.rings), 0)
 	testing.expect_value(t, budget.block_pool_out(&blocks.extensions), 0)
 }
+
+POOL_TEST_NEWCOMER_WAIT :: 30 * time.Second
+
+Pool_Test_Newcomer :: struct {
+	port:   int,
+	roots:  ^tls.Cert_Pool,
+	pool:   ^Pool,
+	result: Client_Result,
+	done:   bool,
+}
+
+pool_test_newcomer :: proc(n: ^Pool_Test_Newcomer) {
+	n.result = abuse_request(n.pool, n.port, n.roots, "/", POOL_TEST_NEWCOMER_WAIT)
+	sync.atomic_store(&n.done, true)
+}
+
+@(test)
+h3_a_connection_adopted_without_a_block_to_send_from_waits_for_one :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 180 * time.Second)
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	blocks := pool_test_blocks(8)
+	defer pool_test_blocks_free(blocks)
+	server := new(Abuse_Server)
+	defer free(server)
+	port := pool_test_listen(t, server, store, blocks)
+	defer listener_close(&server.listener)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	held := make([][^]u8, POOL_TEST_STREAM_BLOCKS)
+	defer delete(held)
+	taken := 0
+
+	for budget.block_pool_out(&blocks.streams) < POOL_TEST_STREAM_BLOCKS - quic.STREAM_FLOOR_BLOCKS {
+		block, failed := budget.block_take(&blocks.streams)
+		assert(failed == nil)
+		held[taken] = block
+		taken += 1
+	}
+
+	newcomer := new(Pool_Test_Newcomer)
+	defer free(newcomer)
+	newcomer^ = {port = port, roots = roots, pool = new(Pool)}
+	arriving := thread.create_and_start_with_poly_data(newcomer, pool_test_newcomer, context)
+	started := time.tick_now()
+
+	for sync.atomic_load(&server.calls) == 0 && !sync.atomic_load(&newcomer.done) {
+		if time.tick_since(started) > POOL_TEST_NEWCOMER_WAIT {
+			break
+		}
+
+		listener_step(&server.listener)
+		thread.yield()
+	}
+
+	for _ in 0 ..< CREDIT_TEST_STEPS {
+		listener_step(&server.listener)
+	}
+
+	peer := credit_test_peer(server)
+	testing.expect_value(t, sync.atomic_load(&server.calls), 1)
+	testing.expect(t, !sync.atomic_load(&newcomer.done), "a connection with no block to send from was answered or closed")
+	testing.expect_value(t, budget.block_pool_out(&blocks.streams), POOL_TEST_STREAM_BLOCKS)
+
+	if testing.expect(t, peer != nil, "the connection did not outlive its wait") {
+		testing.expect_value(t, peer.control.sent, 0)
+		testing.expect(t, quic.established(&peer.transport) && peer.transport.fail_code == 0)
+	}
+
+	for block in held[:taken] {
+		budget.block_give(&blocks.streams, block)
+	}
+
+	for !sync.atomic_load(&newcomer.done) {
+		listener_step(&server.listener)
+		thread.yield()
+	}
+
+	thread.join(arriving)
+	thread.destroy(arriving)
+	result := &newcomer.result
+	testing.expectf(t, result.error == .None && result.status == .OK, "the newcomer: %v %d", result.error, result.status)
+	testing.expect(t, peer != nil && live_streams_sent(peer), "the control streams did not go out once a block came")
+	pool_close(newcomer.pool)
+	free(newcomer.pool)
+	closed := time.tick_now()
+
+	for budget.block_pool_out(&blocks.connections) > 0 && time.tick_since(closed) < 60 * time.Second {
+		listener_step(&server.listener)
+		thread.yield()
+	}
+
+	testing.expect_value(t, budget.block_pool_out(&blocks.connections), 0)
+	testing.expect_value(t, budget.block_pool_out(&blocks.streams), 0)
+	testing.expect_value(t, budget.block_pool_out(&blocks.rings), 0)
+}
