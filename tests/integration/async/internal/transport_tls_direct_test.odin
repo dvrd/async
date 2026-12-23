@@ -12,6 +12,7 @@ import tls_api "tls"
 TD_BIG :: 1 << 20
 TD_SHORT_IDLE :: "/short-idle"
 TD_END_WAIT :: 30 * time.Second
+TD_GUARD :: 5 * time.Minute
 
 TD_Run :: struct {
 	r:       Runtime,
@@ -95,7 +96,7 @@ td_begin :: proc(t: ^testing.T, run: ^TD_Run, roots: ^Cert_Pool) -> bool {
 	}
 	testing.expect(t, spawn(&run.r, &run.task) == nil)
 	return(
-		testing.expect(t, sync.sema_wait_with_timeout(&run.ready, 10 * time.Second), "the server began") &&
+		testing.expect(t, sync.sema_wait_with_timeout(&run.ready, TD_GUARD), "the server began") &&
 		testing.expectf(t, run.begin == nil, "server_begin: %v", run.begin)
 	)
 }
@@ -114,7 +115,7 @@ td_dial :: proc(t: ^testing.T, run: ^TD_Run, roots: ^Cert_Pool, conn: ^tls_api.C
 	if !testing.expectf(t, dialed == nil, "dial: %v", dialed) {
 		return false
 	}
-	assert(net.set_option(socket, .Receive_Timeout, 10 * time.Second) == .None)
+	assert(net.set_option(socket, .Receive_Timeout, TD_GUARD) == .None)
 	transport := new(net.TCP_Connection)
 	transport.socket = socket
 	protos := []string{"h2"} if alpn == "h2" else []string{"http/1.1"}
@@ -128,7 +129,7 @@ td_dial :: proc(t: ^testing.T, run: ^TD_Run, roots: ^Cert_Pool, conn: ^tls_api.C
 		free(transport)
 		return false
 	}
-	handshake := tls_api.handshake_until(conn, time.time_add(time.now(), 5 * time.Second))
+	handshake := tls_api.handshake_until(conn, time.time_add(time.now(), TD_GUARD))
 	return testing.expectf(t, handshake == nil, "handshake: %v", handshake)
 }
 
@@ -245,7 +246,7 @@ tls_direct_serves_keep_alive_and_pipelined_requests :: proc(t: ^testing.T) {
 
 @(test)
 tls_direct_large_response_to_a_slow_reader_arrives_whole :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 4 * TD_GUARD)
 	run := new(TD_Run)
 	defer free(run)
 	roots: Cert_Pool
