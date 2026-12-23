@@ -371,24 +371,32 @@ server_tls_record_units_cannot_deadlock_on_partial_frames :: proc(t: ^testing.T)
 	us_end(t, app)
 }
 
+SMH_GUARD :: 5 * time.Minute
+SMH_TEST_GUARD :: 3 * SMH_GUARD
+SMH_OUT_OF_REACH :: time.Hour
+
 SMH_Client :: struct {
-	port:   int,
-	h2:     bool,
-	roots:  ^async.Cert_Pool,
-	attack: bool,
-	path:   string,
-	hold:   time.Duration,
-	served: bool,
-	done:   sync.Sema,
+	port:    int,
+	h2:      bool,
+	roots:   ^async.Cert_Pool,
+	attack:  bool,
+	path:    string,
+	release: ^bool,
+	holding: bool,
+	settled: sync.Sema,
+	served:  bool,
+	done:    sync.Sema,
 }
 
 smh_client_run :: proc(data: rawptr) {
 	c := cast(^SMH_Client)data
 	defer sync.post(&c.done)
-	started := time.tick_now()
+	defer if !sync.atomic_load(&c.holding) {
+		sync.post(&c.settled)
+	}
 	socket, dialed := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, c.port})
 	if dialed != nil do return
-	_ = net.set_option(socket, .Receive_Timeout, 60 * time.Second)
+	_ = net.set_option(socket, .Receive_Timeout, SMH_GUARD)
 	client: Sim_Client
 	client.transport.socket = socket
 	alpn := [1]string{"h2" if c.h2 else "http/1.1"}
@@ -402,7 +410,7 @@ smh_client_run :: proc(data: rawptr) {
 		return
 	}
 	defer tls.abort(&client.conn)
-	if tls.handshake_until(&client.conn, time.time_add(time.now(), 60 * time.Second)) != nil do return
+	if tls.handshake_until(&client.conn, time.time_add(time.now(), SMH_GUARD)) != nil do return
 	if !c.attack {
 		request := "GET /hello HTTP/1.1\r\nHost: x\r\nAccept: */*\r\n\r\n"
 		_, _ = tls.write(&client.conn, transmute([]u8)request)
@@ -420,10 +428,12 @@ smh_client_run :: proc(data: rawptr) {
 	} else {
 		first = fmt.tprintf("POST %s HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n", c.path)
 	}
-	_, _ = tls.write(&client.conn, transmute([]u8)first)
+	if _, sent := tls.write(&client.conn, transmute([]u8)first); sent != nil do return
+	sync.atomic_store(&c.holding, true)
+	sync.post(&c.settled)
 	buffer: [4096]u8
 	acked := false
-	for time.tick_since(started) < c.hold {
+	for !sync.atomic_load(c.release) {
 		n, error := tls.read(&client.conn, buffer[:])
 		if error == nil && n > 0 && !acked && c.h2 {
 			_, _ = tls.write(&client.conn, transmute([]u8)string(H2I_SETTINGS_ACK))
@@ -433,6 +443,9 @@ smh_client_run :: proc(data: rawptr) {
 			text := fmt.tprintf("%v", error)
 			if !strings.contains(text, "Timeout") && !strings.contains(text, "Would_Block") do break
 		}
+	}
+	if !sync.atomic_load(c.release) {
+		sync.atomic_store(&c.holding, false)
 	}
 	free_all(context.temp_allocator)
 }
@@ -457,8 +470,12 @@ server_tls_open_requests_hold_no_record_unit_h2_hold :: proc(t: ^testing.T) {
 	smh_run(t, true, "/hold")
 }
 
+smh_records_out :: proc(server: ^async.Server) -> int {
+	return async.server_memory(server).pools[async.SERVER_POOL_TLS_RECORD].used
+}
+
 smh_run :: proc(t: ^testing.T, h2: bool, path: string) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, SMH_TEST_GUARD)
 	r: async.Runtime
 	assert(async.init(&r, {workers = 2, task_capacity = 256, io_capacity = 512}) == nil)
 	assert(async.start(&r) == nil)
@@ -473,11 +490,28 @@ smh_run :: proc(t: ^testing.T, h2: bool, path: string) {
 		ws_session     = async.ws_session_slot_bytes({}) or_else 0,
 		connections    = 64,
 	}
+	tls_config := us_tls(app)
+	tls_config.handshake_timeout = SMH_OUT_OF_REACH
+	tls_config.record_timeout = SMH_OUT_OF_REACH
 	config := async.Server_Config {
-		tls             = us_tls(app),
-		protocols       = {.HTTP1, .HTTP2},
-		memory_limit    = async.server_memory_required(shape),
-		max_connections = 64,
+		tls                 = tls_config,
+		protocols           = {.HTTP1, .HTTP2},
+		memory_limit        = async.server_memory_required(shape),
+		max_connections     = 64,
+		record_wait_timeout = SMH_OUT_OF_REACH,
+		http1               = {
+			head_timeout = SMH_OUT_OF_REACH,
+			body_timeout = SMH_OUT_OF_REACH,
+			idle_timeout = SMH_OUT_OF_REACH,
+		},
+		http2               = {
+			idle_timeout          = SMH_OUT_OF_REACH,
+			settings_timeout      = SMH_OUT_OF_REACH,
+			body_timeout          = SMH_OUT_OF_REACH,
+			body_rate_grace       = SMH_OUT_OF_REACH,
+			response_timeout      = SMH_OUT_OF_REACH,
+			response_idle_timeout = SMH_OUT_OF_REACH,
+		},
 	}
 	if !us_start(t, app, &r, config) {
 		us_stop(t, app)
@@ -491,19 +525,59 @@ smh_run :: proc(t: ^testing.T, h2: bool, path: string) {
 	defer delete(attackers, runtime.heap_allocator())
 	threads := make([]^thread.Thread, len(attackers), runtime.heap_allocator())
 	defer delete(threads, runtime.heap_allocator())
+	protocol: async.Protocol = .HTTP2 if h2 else .HTTP1
+	release := false
+	started := 0
+	open := 0
 	for &c, i in attackers {
-		c = {port = app.port, h2 = h2, attack = true, path = path, roots = roots, hold = 20 * time.Second}
+		c = {port = app.port, h2 = h2, attack = true, path = path, roots = roots, release = &release}
 		threads[i] = thread.create_and_start_with_data(&c, smh_client_run)
+		started += 1
+		sync.sema_wait(&c.settled)
+		if !testing.expectf(t, sync.atomic_load(&c.holding), "attacker %d of %d sent its open request", i + 1, len(attackers)) {
+			break
+		}
+		began := time.tick_now()
+		for us_count(&app.requests, protocol) < started && time.tick_since(began) < SMH_GUARD {
+			time.sleep(time.Millisecond)
+		}
+		if !testing.expect_value(t, us_count(&app.requests, protocol), started) {
+			break
+		}
+		open += 1
 	}
-	time.sleep(2 * time.Second)
-	honest := SMH_Client{port = app.port, roots = roots}
-	honest_thread := thread.create_and_start_with_data(&honest, smh_client_run)
-	testing.expect(t, sync.sema_wait_with_timeout(&honest.done, 15 * time.Second), "the honest client ended")
-	thread.join(honest_thread)
-	thread.destroy(honest_thread)
-	testing.expectf(t, honest.served, "h2 %v %s: the honest client was not served", h2, path)
-	for &c, i in attackers {
-		testing.expect(t, sync.sema_wait_with_timeout(&c.done, 60 * time.Second), "an attacker ended")
+	if open == len(attackers) {
+		began := time.tick_now()
+		for smh_records_out(&app.server) != 0 && time.tick_since(began) < SMH_GUARD {
+			time.sleep(time.Millisecond)
+		}
+		testing.expect_value(t, smh_records_out(&app.server), 0)
+		testing.expect_value(t, sync.atomic_load(&app.failure_seen[protocol]), 0)
+		honest := SMH_Client{port = app.port, roots = roots}
+		honest_thread := thread.create_and_start_with_data(&honest, smh_client_run)
+		thread.join(honest_thread)
+		thread.destroy(honest_thread)
+		testing.expectf(t, honest.served, "h2 %v %s: the honest client was not served", h2, path)
+		holding := 0
+		for &c in attackers {
+			holding += int(sync.atomic_load(&c.holding))
+		}
+		memory := async.server_memory(&app.server)
+		log.infof(
+			"h2 %v %s: the honest client was served past %d open requests on %d record units; %d waits for a unit",
+			h2,
+			path,
+			holding,
+			units,
+			memory.record_waits,
+		)
+		testing.expect_value(t, holding, len(attackers))
+		testing.expect_value(t, memory.record_evictions, 0)
+		testing.expect_value(t, memory.record_wait_cuts, 0)
+	}
+	sync.atomic_store(&release, true)
+	for &c, i in attackers[:started] {
+		sync.sema_wait(&c.done)
 		thread.join(threads[i])
 		thread.destroy(threads[i])
 	}
