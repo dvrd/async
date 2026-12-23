@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:log"
 import "core:net"
 import "core:strings"
+import "core:sys/posix"
 import "core:testing"
 import "core:thread"
 import "core:time"
@@ -185,9 +186,30 @@ server_holds_a_tls_burst_past_the_handshake_cap_in_the_listen_queue :: proc(t: ^
 	us_end(t, app)
 }
 
+USL_OUT_OF_REACH :: time.Hour
+
+usl_given_up :: proc(sockets: []net.TCP_Socket, guard: time.Duration) -> (closed: int) {
+	watched := make([]posix.pollfd, len(sockets), runtime.heap_allocator())
+	defer delete(watched, runtime.heap_allocator())
+
+	for socket, i in sockets {
+		watched[i] = {fd = posix.FD(socket), events = {.IN}}
+	}
+
+	if posix.poll(raw_data(watched), posix.nfds_t(len(watched)), i32(guard / time.Millisecond)) <= 0 {
+		return 0
+	}
+
+	for w in watched {
+		closed += int(w.revents != {})
+	}
+
+	return closed
+}
+
 @(test)
 server_evicts_silent_handshakes_holding_the_cap_for_a_held_newcomer :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 3 * USL_BURST_GUARD)
 	CAP :: 4
 	allocator := runtime.heap_allocator()
 	r: async.Runtime
@@ -195,14 +217,21 @@ server_evicts_silent_handshakes_holding_the_cap_for_a_held_newcomer :: proc(t: ^
 	app := new(US_App, allocator)
 	defer free(app, allocator)
 	accept := us_tls(app)
-	accept.handshake_timeout = 30 * time.Second
-	if !us_start(t, app, &r, {tls = accept, protocols = {.HTTP1}, max_handshakes = CAP}) {
+	accept.handshake_timeout = USL_OUT_OF_REACH
+	config := async.Server_Config {
+		tls                   = accept,
+		protocols             = {.HTTP1},
+		max_handshakes        = CAP,
+		min_handshake_timeout = USL_OUT_OF_REACH,
+	}
+	if !us_start(t, app, &r, config) {
 		us_stop(t, app)
 		us_end(t, app)
 		return
 	}
 	roots := usl_roots()
 	defer usl_roots_destroy(roots)
+	started := time.tick_now()
 	silent: [CAP]net.TCP_Socket
 	for &c in silent {
 		c = usl_dial(app.port)
@@ -210,12 +239,17 @@ server_evicts_silent_handshakes_holding_the_cap_for_a_held_newcomer :: proc(t: ^
 	defer for c in silent {
 		e2e_close_tcp(c)
 	}
-	started := time.tick_now()
-	served, failure := usl_tls_get(usl_dial(app.port), roots, 20 * time.Second)
+	served, failure := usl_tls_get(usl_dial(app.port), roots, USL_BURST_GUARD)
 	took := time.tick_since(started)
 	testing.expectf(t, served, "the newcomer was served (failure %v)", failure)
-	bound := async.SERVER_HANDSHAKE_EVICT_QUIET + async.SERVER_ACCEPT_RETRY + 3 * time.Second
-	testing.expectf(t, took < bound, "served after %v; bound %v", took, bound)
+	testing.expectf(
+		t,
+		took >= async.SERVER_HANDSHAKE_EVICT_QUIET,
+		"served after %v, before a handshake had been quiet for %v",
+		took,
+		async.SERVER_HANDSHAKE_EVICT_QUIET,
+	)
+	testing.expect_value(t, usl_given_up(silent[:], USL_BURST_GUARD), 1)
 	log.infof("a newcomer past %d silent handshakes was served after %v", CAP, took)
 	us_stop(t, app)
 	us_end(t, app)
