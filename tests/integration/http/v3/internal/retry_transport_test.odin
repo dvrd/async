@@ -752,7 +752,7 @@ h3_short_original_destination_is_dropped_without_state :: proc(t: ^testing.T) {
 			received: [1500]u8
 			rn := 0
 
-			guard := time.tick_add(time.tick_now(), 5 * time.Second)
+			guard := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT)
 			taken := false
 
 			for time.tick_diff(time.tick_now(), guard) > 0 {
