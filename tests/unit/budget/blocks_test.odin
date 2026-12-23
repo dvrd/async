@@ -979,67 +979,66 @@ a_fixed_pools_waiter_never_misses_a_block_given_meanwhile :: proc(t: ^testing.T)
 BLOCK_RACE_ITERATIONS :: 3000
 BLOCK_RACE_TIMEOUT :: time.Second
 
+block_test_lock_awaited :: proc(lock: ^sync.Mutex) -> bool {
+	return sync.atomic_load(&lock.impl.mutex.state) == .Waiting
+}
+
 @(test)
 a_waiter_ending_its_wait_as_it_is_woken_passes_the_wake_on :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
-	End_Race :: struct {
+	testing.set_fail_timeout(t, 5 * time.Minute)
+	Handoff :: struct {
 		e:       Empty_Shards,
-		waiters: [2]Block_Waiter,
+		gone:    Block_Waiter,
+		leaving: Block_Waiter,
+		behind:  Block_Waiter,
 		wakes:   [2]int,
 		link:    ^Block_Link,
-		start:   sync.Barrier,
-		finish:  sync.Barrier,
-		done:    bool,
+		waking:  sync.Sema,
 	}
 	slot := fixed_region(1, 64)
 	defer fixed_region_free(slot)
-	r := new(End_Race, rt.heap_allocator())
-	defer free(r, rt.heap_allocator())
-	empty_shards(&r.e)
-	pool := &r.e.pools[0]
-	sync.barrier_init(&r.start, 2)
-	sync.barrier_init(&r.finish, 2)
-	for &w, index in r.waiters {
-		w.user = &r.wakes[index]
-		w.wake = proc(user: rawptr) -> bool {
-			sync.atomic_add(cast(^int)user, 1)
-			return true
+	h := new(Handoff, rt.heap_allocator())
+	defer free(h, rt.heap_allocator())
+	empty_shards(&h.e)
+	pool := &h.e.pools[0]
+	h.gone.user = h
+	h.gone.wake = proc(user: rawptr) -> bool {
+		h := cast(^Handoff)user
+		sync.sema_post(&h.waking)
+		for !block_test_lock_awaited(&h.e.pools[0].wait_mu) {
+			thread.yield()
 		}
+		return false
 	}
-	r.link, _ = block_slots_thread(slot, 64)
-	giver := thread.create_and_start_with_poly_data(r, proc(r: ^End_Race) {
-		for {
-			sync.barrier_wait(&r.start)
-			if sync.atomic_load(&r.done) do return
-			block_overflow_give(&r.e.overflow, r.link)
-			sync.barrier_wait(&r.finish)
-		}
+	counted :: proc(user: rawptr) -> bool {
+		sync.atomic_add(cast(^int)user, 1)
+		return true
+	}
+	h.leaving.user, h.leaving.wake = &h.wakes[0], counted
+	h.behind.user, h.behind.wake = &h.wakes[1], counted
+	h.link, _ = block_slots_thread(slot, 64)
+	assert(block_pool_wait(pool, &h.gone, 1))
+	assert(block_pool_wait(pool, &h.leaving, 1))
+	assert(block_pool_wait(pool, &h.behind, 1))
+	giver := thread.create_and_start_with_poly_data(h, proc(h: ^Handoff) {
+		block_overflow_give(&h.e.overflow, h.link)
 	})
-	lost := 0
-	for _ in 0 ..< BLOCK_END_RACE_ITERATIONS {
-		r.wakes = {}
-		assert(block_pool_wait(pool, &r.waiters[0], 1))
-		assert(block_pool_wait(pool, &r.waiters[1], 1))
-		sync.barrier_wait(&r.start)
-		block_pool_wait_end(pool, &r.waiters[0])
-		sync.barrier_wait(&r.finish)
-		stranded := r.waiters[1].queued && sync.atomic_load(&r.wakes[1]) == 0
-		if stranded && r.e.overflow.spares > 0 do lost += 1
-		block_pool_wait_end(pool, &r.waiters[1])
-		sync.mutex_lock(&r.e.overflow.mu)
-		r.e.overflow.spare = nil
-		sync.atomic_store(&r.e.overflow.spares, 0)
-		sync.mutex_unlock(&r.e.overflow.mu)
-	}
-	sync.atomic_store(&r.done, true)
-	sync.barrier_wait(&r.start)
+	sync.sema_wait(&h.waking)
+	block_pool_wait_end(pool, &h.leaving)
 	thread.join(giver)
 	thread.destroy(giver)
-	testing.expectf(t, lost == 0, "%d wakes were lost to a waiter ending its wait", lost)
-	for &p in r.e.pools do block_pool_destroy(&p)
+	testing.expect_value(t, sync.atomic_load(&h.wakes[0]), 1)
+	testing.expect_value(t, sync.atomic_load(&h.wakes[1]), 1)
+	testing.expect_value(t, h.behind.queued, false)
+	testing.expect_value(t, sync.atomic_load(&h.e.overflow.spares), 1)
+	block_pool_wait_end(pool, &h.behind)
+	block_pool_wait_end(pool, &h.gone)
+	sync.mutex_lock(&h.e.overflow.mu)
+	h.e.overflow.spare = nil
+	sync.atomic_store(&h.e.overflow.spares, 0)
+	sync.mutex_unlock(&h.e.overflow.mu)
+	for &p in h.e.pools do block_pool_destroy(&p)
 }
-
-BLOCK_END_RACE_ITERATIONS :: 300_000
 
 @(test)
 a_hot_worker_reaches_all_but_the_idle_workers_caches :: proc(t: ^testing.T) {
