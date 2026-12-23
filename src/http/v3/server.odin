@@ -4141,12 +4141,45 @@ server_ready_check :: proc(s: ^Server, began: i64) {
 			continue
 		}
 
-		assert(live_service_skips(p, now), "a connection with due work is out of the ready set")
+		fmt.assertf(
+			live_service_skips(p, now),
+			"a connection with due work is out of the ready set: due in %d us, %v",
+			p.next_due_us - now,
+			server_ready_state(s, p),
+		)
 		assert(p.due_at != 0, "a connection out of the ready set has no due entry")
 		due := live_due(p, now)
-		assert(p.next_due_us <= due, "a timer comes before its due time")
-		filed := s.ln.slots[i].class
-		assert(filed == quic.listener_class_of(&s.ln, i), "a connection waits misfiled")
+		fmt.assertf(
+			p.next_due_us <= due,
+			"a timer comes before its due time: filed %d us after it, %v",
+			p.next_due_us - due,
+			server_ready_state(s, p),
+		)
+		filed, class := s.ln.slots[i].class, quic.listener_class_of(&s.ln, i)
+		fmt.assertf(
+			filed == class,
+			"a connection waits misfiled: as %v, is %v, %v",
+			filed,
+			class,
+			server_ready_state(s, p),
+		)
+	}
+}
+
+Server_Ready_State :: struct {
+	quiet, marked, held, dead: bool,
+	reason:                    string,
+	phase:                     quic.Connection_Phase,
+}
+
+server_ready_state :: proc(s: ^Server, p: ^Live) -> Server_Ready_State {
+	return {
+		quiet = p.quiet,
+		marked = p.marked,
+		held = s.hold,
+		dead = p.dead,
+		reason = p.reason,
+		phase = p.transport.phase,
 	}
 }
 
