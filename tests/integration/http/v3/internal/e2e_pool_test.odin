@@ -150,12 +150,58 @@ pool_maintain_does_not_wait_on_an_idle_blocking_lane :: proc(t: ^testing.T) {
 	testing.expect(t, e2e_live_lane(pool) != nil, "the lanes stayed open")
 }
 
+E2E_LANE_IDLE :: 400 * time.Millisecond
+
+e2e_lane_idles_out :: proc(t: ^testing.T, f: ^E2E, pool: ^Pool, round: int) -> bool {
+	lane := e2e_live_lane(pool)
+
+	if !testing.expectf(t, lane != nil, "round %d: the pool keeps the lane it used", round) {
+		return false
+	}
+
+	idle_ms := u64(E2E_LANE_IDLE / time.Millisecond)
+	sync.lock(&f.lock)
+
+	for c in f.listener.peers {
+		peer := live_of(c)
+
+		if peer != nil && peer.adopted && !peer.dead {
+			peer.transport.idle.peer_ms = idle_ms
+		}
+	}
+
+	sync.unlock(&f.lock)
+	lane.transport.idle.peer_ms = idle_ms
+	testing.expect_value(t, quic.queue_ping(&lane.transport), quic.Connection_Error.None)
+	testing.expectf(t, client_pump(lane), "round %d: the lane sent its last packet", round)
+	testing.expectf(t, e2e_wait_read(f), "round %d: the server read the lane's last packet", round)
+	time.sleep(E2E_LANE_IDLE + 500 * time.Millisecond)
+	waited := time.now()
+	occupied := 0
+
+	for {
+		sync.lock(&f.lock)
+		occupied = listener_occupied(&f.listener)
+		sync.unlock(&f.lock)
+
+		if occupied == 0 || time.since(waited) >= E2E_EXCHANGE_WAIT {
+			break
+		}
+
+		time.sleep(25 * time.Millisecond)
+	}
+
+	fmt.eprintfln("round %d: the server let go %v after the minimum wait", round, time.since(waited))
+
+	return testing.expectf(t, occupied == 0, "round %d: the server still holds %d connections %v after its idle timeout", round, occupied, E2E_EXCHANGE_WAIT)
+}
+
 @(test)
 e2e_lane_is_replaced_after_the_server_idle_timeout :: proc(t: ^testing.T) {
 	f := new(E2E)
 	defer free(f)
 
-	if !e2e_start(t, f, {idle = {timeout = 400 * time.Millisecond}}) {
+	if !e2e_start(t, f, {idle = {timeout = E2E_OUT_OF_REACH}}) {
 		return
 	}
 
@@ -163,60 +209,37 @@ e2e_lane_is_replaced_after_the_server_idle_timeout :: proc(t: ^testing.T) {
 	pool := new(Pool)
 	defer free(pool)
 	defer pool_close(pool)
+	assert(pool_init(pool, {idle = {timeout = E2E_OUT_OF_REACH}}, context.allocator) == .None)
 	result := new(Client_Result)
 	defer free(result)
 
 	want_admitted := u64(0)
 
 	for round in 0 ..< 7 {
-		first_began := time.now()
 		e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, result = result)
 		testing.expectf(t, result.error == .None && result.body_len == 300, "round %d first: %v %q", round, result.error, e2e_reason(result))
+		testing.expectf(t, result.requests == 1, "round %d first: served as request %d of its lane", round, result.requests)
 		time.sleep(100 * time.Millisecond)
-		lane := e2e_live_lane(pool)
-		window := time.Duration(0)
-
-		if lane != nil && !client_idle_stale(lane, transport_now()) {
-			pto_ms := quic.recovery_base_pto(&lane.transport.model) / quic.MICROS
-			window = time.Duration(400 - pto_ms) * time.Millisecond
-		}
-
 		e2e_exchange(f, pool, {method = "GET", target = "/fix/301"}, result = result)
 		testing.expectf(t, result.error == .None && result.body_len == 301, "round %d second: %v %q", round, result.error, e2e_reason(result))
-		gap := time.since(first_began)
+		testing.expectf(t, result.requests == 2, "round %d reuse within the idle timeout: requests %d", round, result.requests)
 
-		if gap < window && !result.retried {
-			testing.expectf(t, result.requests == 2, "round %d reuse within the idle timeout (%v after the first began, window %v): requests %d", round, gap, window, result.requests)
-		} else if result.requests != 2 {
-			fmt.eprintfln("round %d: the second request went to a new lane (%v after the first began, window %v, retried %v)", round, gap, window, result.retried)
+		if !e2e_lane_idles_out(t, f, pool, round) {
+			return
 		}
 
-		want_admitted += 2 if result.requests == 2 else 3
-		time.sleep(900 * time.Millisecond)
-		waited := time.now()
-		occupied := 0
-
-		for {
-			sync.lock(&f.lock)
-			occupied = listener_occupied(&f.listener)
-			sync.unlock(&f.lock)
-
-			if occupied == 0 || time.since(waited) >= E2E_EXCHANGE_WAIT {
-				break
-			}
-
-			time.sleep(25 * time.Millisecond)
-		}
-
-		fmt.eprintfln("round %d: the server let go %v after the minimum wait", round, time.since(waited))
-		testing.expectf(t, occupied == 0, "round %d: the server still holds %d connections %v after its idle timeout", round, occupied, E2E_EXCHANGE_WAIT)
-		timing := e2e_lane_timing(pool)
+		lane := e2e_lane_timing(pool)
 		fmt.eprintfln("round %d before the request: %s", round, lane)
 		started := time.now()
 		e2e_exchange(f, pool, {method = "GET", target = "/fix/302"}, result = result)
 		testing.expectf(t, result.error == .None && result.body_len == 302, "round %d after the idle timeout: %v %q after %v; %s", round, result.error, e2e_reason(result), time.since(started), lane)
 		testing.expectf(t, result.requests == 1, "round %d after the idle timeout: served as request %d of its lane; %s", round, result.requests, lane)
-		time.sleep(900 * time.Millisecond)
+
+		if !e2e_lane_idles_out(t, f, pool, round) {
+			return
+		}
+
+		want_admitted += 2
 		used, alive := e2e_lanes(pool)
 		fmt.eprintfln("round %d: pool slots used %d, clients not dead %d", round, used, alive)
 	}
