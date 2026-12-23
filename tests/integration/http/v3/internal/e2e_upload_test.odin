@@ -654,6 +654,7 @@ e2e_blocking_lane_pulls_a_ready_source_without_waiting_in_receive :: proc(t: ^te
 E2E_Close_Under_Upload :: struct {
 	step:   int,
 	closed: bool,
+	seen:   time.Tick,
 	turns:  int,
 }
 
@@ -697,6 +698,7 @@ e2e_close_under_upload_hook :: proc(f: ^E2E) {
 }
 
 E2E_CLOSED_TURNS_MAX :: 1000
+E2E_CLOSED_WINDOW :: time.Second
 
 @(test)
 e2e_blocking_lane_waits_once_the_peer_closed_under_an_upload :: proc(t: ^testing.T) {
@@ -735,13 +737,17 @@ e2e_blocking_lane_waits_once_the_peer_closed_under_an_upload :: proc(t: ^testing
 		cancel_data = &server,
 		cancel      = proc(data: rawptr) -> bool {
 			s := cast(^E2E_Close_Under_Upload)data
-			if sync.atomic_load(&s.closed) {
-				s.turns += 1
+			if !sync.atomic_load(&s.closed) {
+				return false
 			}
-			return false
+			if s.turns == 0 {
+				s.seen = time.tick_now()
+			}
+			s.turns += 1
+			return time.tick_since(s.seen) >= E2E_CLOSED_WINDOW
 		},
 	}
-	e2e_exchange(f, pool, request, budget = 5 * time.Second, result = result)
+	e2e_exchange(f, pool, request, result = result)
 	fmt.eprintfln("closed under an upload: %d turns after the close, %v", server.turns, result.error)
 	testing.expect(t, sync.atomic_load(&server.closed), "the server closed under the upload")
 	testing.expectf(t, result.error != .None, "the exchange ended without its response: %v %q status %d", result.error, e2e_reason(result), result.status)
