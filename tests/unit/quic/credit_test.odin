@@ -751,6 +751,28 @@ credit_a_frame_on_a_send_only_stream_reaches_the_check_that_refuses_it :: proc(t
 }
 
 @(test)
+credit_a_frame_after_the_peer_s_close_that_finds_no_block_is_dropped :: proc(t: ^testing.T) {
+	f: Credit_Fixture
+	credit_fixture(&f, {blocks = 30, ring_groups = 4}, 16, 3)
+	defer credit_fixture_destroy(&f)
+	c := f.c
+	c.role = .Server
+	testing.expect_value(t, credit_setup(&f, CREDIT_WINDOW, {4, 4}), Connection_Error.None)
+	defer pool_release(c)
+	c.model.closed = true
+	octet := [1]u8{1}
+
+	for id in ([8]u64{0, 4, 8, 12, 2, 6, 10, 14}) {
+		for block in 0 ..< 4 {
+			frame := Stream_Frame{id = id, offset = u64(block) * 1024, data = octet[:]}
+			testing.expect_value(t, receive_stream(c, frame), Connection_Error.None)
+		}
+	}
+
+	testing.expect_value(t, c.streams.reserve_n, 0)
+}
+
+@(test)
 credit_a_connection_opens_its_own_streams_in_ring_groups_its_limits_fill :: proc(t: ^testing.T) {
 	f: Credit_Fixture
 	credit_fixture(&f, {blocks = credit_need(CREDIT_WINDOW, 9), ring_groups = 3}, 16, 3)

@@ -440,7 +440,7 @@ receive_stream :: proc(c: ^Connection, f: Stream_Frame) -> Connection_Error {
 		contiguous += u64(win_run(c, b, .Recv, PRESENT, end, int(b.recv_base + window - end), true))
 	}
 
-	if e := recovery_stream_receive_admit(
+	admitted := recovery_stream_receive_admit(
 		&c.model,
 		f.id,
 		f.offset,
@@ -448,17 +448,23 @@ receive_stream :: proc(c: ^Connection, f: Stream_Frame) -> Connection_Error {
 		unique,
 		contiguous,
 		f.fin,
-	); e != .None && !c.model.closed {
+	)
+
+	if admitted != .None && !c.model.closed {
 		c.reason = "stream receive accounting"
-		if e == .Protocol && f.fin {
+		if admitted == .Protocol && f.fin {
 			fail(c, "final size", 0x6)
 		}
 
-		return map_recovery(e)
+		return map_recovery(admitted)
 	}
 
 	owned := credit_backed(c)
 	reserved := win_reserve(c, b, .Recv, lo, end, owned || lo <= frontier && end > frontier)
+
+	if !reserved && admitted != .None {
+		return .None
+	}
 
 	when ODIN_TEST {
 		assert(reserved || !owned, "a frame inside its credit found no block")
