@@ -438,7 +438,7 @@ h3_pool_destroy_waits_for_the_keeper_from_a_task :: proc(t: ^testing.T) {
 
 @(test)
 h3_pool_keeper_serves_an_idle_lane :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 2 * H3_KEEPER_GUARD)
+	testing.set_fail_timeout(t, 4 * H3_KEEPER_GUARD)
 	server := new(H3_Keeper_Server)
 	defer free(server)
 	port, listening := h3_keeper_server_start(t, server)
@@ -457,10 +457,18 @@ h3_pool_keeper_serves_an_idle_lane :: proc(t: ^testing.T) {
 	pool := new(H3_Pool)
 	defer free(pool)
 	idle :: 1500 * time.Millisecond
-	testing.expect_value(t, h3_pool_init(pool, {idle = {timeout = idle}}), nil)
+	out_of_reach :: time.Hour
+	testing.expect_value(t, h3_pool_init(pool, {idle = {timeout = out_of_reach}}), nil)
 
 	run := new(H3_Keeper_Run)
 	defer free(run)
+	defer {
+		h3_keeper_pool_destroy(t, pool)
+		testing.expect(t, wait_idle(&r) == nil)
+		shutdown(&r)
+		testing.expect(t, join(&r) == nil)
+		testing.expect(t, destroy(&r) == nil)
+	}
 	run.r, run.pool, run.roots, run.port = &r, pool, &roots, port
 	run.task = {
 		data    = run,
@@ -468,8 +476,8 @@ h3_pool_keeper_serves_an_idle_lane :: proc(t: ^testing.T) {
 		on_done = proc(data: rawptr) {sync.post(&(cast(^H3_Keeper_Run)data).done)},
 	}
 	testing.expect(t, spawn(&r, &run.task) == nil)
-	finished := sync.sema_wait_with_timeout(&run.done, H3_KEEPER_GUARD)
-	testing.expect(t, finished, "the exchange finished")
+	sync.sema_wait(&run.done)
+	testing.expect_value(t, run.error, nil)
 	testing.expect_value(t, run.status, 200)
 
 	h3_keeper_server_silence(server)
@@ -482,6 +490,7 @@ h3_pool_keeper_serves_an_idle_lane :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, lane != nil, "the exchange left an open lane")
 	if lane != nil {
+		lane.transport.idle.peer_ms = u64(out_of_reach / time.Millisecond)
 		testing.expect_value(t, quic.queue_ping(&lane.transport), quic.Connection_Error.None)
 	}
 	if k := pool._keeper; k != nil {
@@ -490,44 +499,55 @@ h3_pool_keeper_serves_an_idle_lane :: proc(t: ^testing.T) {
 	}
 	sync.unlock(&pool._mutex)
 	if lane == nil {
-		shutdown(&r)
-		_ = join(&r)
-		_ = destroy(&r)
 		return
 	}
 
 	probes := 0
-	closed := false
-	ended := false
+	open := true
 	start := time.tick_now()
-	for time.tick_since(start) < H3_KEEPER_GUARD {
+	for probes == 0 && open && time.tick_since(start) < H3_KEEPER_GUARD {
+		time.sleep(time.Millisecond)
 		sync.lock(&pool._mutex)
-		open := false
+		open = false
 		for slot in pool._pool.slots {
 			if slot.client == lane && !lane.dead {
 				open = true
-				probes = max(probes, lane.transport.model.pto_count)
+				probes = lane.transport.model.pto_count
 			}
 		}
 		sync.unlock(&pool._mutex)
-		closed = !open
-		sync.lock(&pool._mutex)
-		ended = pool._keeper != nil && pool._keeper._live && pool._keeper._parked
-		sync.unlock(&pool._mutex)
-		if closed && ended {
-			break
-		}
-		time.sleep(10 * time.Millisecond)
 	}
 	testing.expect(t, probes > 0, "the lane's probe timeout fired with no exchange on it")
+	testing.expect(t, open, "the lane stayed open under an idle timeout out of its reach")
+	if probes == 0 || !open {
+		return
+	}
+
+	sync.lock(&pool._mutex)
+	lane.transport.idle.peer_ms = u64(idle / time.Millisecond)
+	if k := pool._keeper; k != nil {
+		k._at = rt.clock_tick()
+		_ = wake(k._runtime, &k._task)
+	}
+	sync.unlock(&pool._mutex)
+
+	closed := false
+	ended := false
+	start = time.tick_now()
+	for !(closed && ended) && time.tick_since(start) < H3_KEEPER_GUARD {
+		time.sleep(time.Millisecond)
+		sync.lock(&pool._mutex)
+		closed = true
+		for slot in pool._pool.slots {
+			if slot.client == lane && !lane.dead {
+				closed = false
+			}
+		}
+		ended = pool._keeper != nil && pool._keeper._live && pool._keeper._parked
+		sync.unlock(&pool._mutex)
+	}
 	testing.expect(t, closed, "the idle timeout closed the lane")
 	testing.expect(t, ended, "the keeper parked once no lane was open")
-
-	h3_keeper_pool_destroy(t, pool)
-	testing.expect(t, wait_idle(&r) == nil)
-	shutdown(&r)
-	testing.expect(t, join(&r) == nil)
-	testing.expect(t, destroy(&r) == nil)
 }
 
 H3_Keeper_Site :: struct {
