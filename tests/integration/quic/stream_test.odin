@@ -2844,9 +2844,11 @@ backed_pair :: proc(
 	lease := quic.Credit_Limits{},
 	stats: ^quic.Credit_Stats = nil,
 	store: ^quic.Stream_Windows = nil,
+	send_blocks := 0,
 ) -> ^Pair {
 	server := client if store == nil else store^
 	server.resident = backed_resident(shape)
+	server.resident.send_blocks = send_blocks
 	memory^ = test_resident_memory(&server)
 	streams := u64(max(shape.requests, shape.uni))
 	limits := quic.Recovery_Limits {
@@ -3555,5 +3557,209 @@ conn_request_streams_are_lent_to_a_peer_that_uses_them_and_come_back_as_it_stops
 
 	for cut in ([]Test_Shard_Cut{LEASE_WHOLE, LEASE_SPLIT, LEASE_CACHED}) {
 		lease_streams_grow_and_return(t, cut)
+	}
+}
+
+FLOOR_REQUEST :: 100
+FLOOR_RESPONSE :: 300
+FLOOR_STEPS :: 4096
+FLOOR_LIMITS :: quic.Recovery_Limits {
+	max_data             = 1 << 20,
+	max_stream_data      = LEASE_WINDOW,
+	max_streams          = 16,
+	recv_max_data        = 1 << 20,
+	recv_max_stream_data = LEASE_WINDOW,
+	recv_max_streams     = 16,
+}
+
+Floor_Pair :: struct {
+	p:      ^Pair,
+	store:  ^Test_Shard_Store,
+	client: ^Test_Shard_Store,
+	memory: []u8,
+	held:   [LEASE_STORE][^]u8,
+	taken:  int,
+}
+
+floor_pair :: proc(t: ^testing.T, cut: Test_Shard_Cut, floor: int, backed: bool) -> ^Floor_Pair {
+	x := new(Floor_Pair)
+	x.store = test_shard_store(cut)
+	x.client = test_shard_store(LEASE_CLIENT)
+	server := test_shard_windows(x.store, 0)
+	client := test_shard_windows(x.client, 0)
+
+	if backed {
+		x.p = backed_pair(t, client, SHAPE_M, &x.memory, store = &server, send_blocks = floor)
+		return x
+	}
+
+	server.resident = {send_blocks = floor}
+	x.memory = test_resident_memory(&server)
+	x.p = open_pair(t, FLOOR_LIMITS, false, client, raise_stream_limits = true, server_windows = &server)
+	settle(t, x.p)
+	testing.expect(t, quic.established(x.p.client) && quic.established(x.p.server))
+	return x
+}
+
+floor_pair_free :: proc(x: ^Floor_Pair) {
+	close_pair(x.p)
+	_ = mem.free_bytes(x.memory)
+	test_shard_store_free(x.store)
+	test_shard_store_free(x.client)
+	free(x)
+}
+
+floor_store_empty :: proc(x: ^Floor_Pair) {
+	for {
+		block, failed := budget.block_take(&x.store.block_pools[0])
+
+		if failed != nil {
+			return
+		}
+
+		x.held[x.taken] = block
+		x.taken += 1
+	}
+}
+
+floor_store_fill :: proc(x: ^Floor_Pair) {
+	for block in x.held[:x.taken] {
+		budget.block_give(&x.store.block_pools[0], block)
+	}
+
+	x.taken = 0
+}
+
+floor_request :: proc(t: ^testing.T, p: ^Pair, id: u64) -> bool {
+	request: [FLOOR_REQUEST]u8
+	got: [2 * FLOOR_REQUEST]u8
+	n, e := quic.write(p.client, id, request[:], true)
+
+	if !testing.expect(t, n == len(request) && e == .None, "the request was not written") {
+		return false
+	}
+
+	read := 0
+
+	for _ in 0 ..< FLOOR_STEPS {
+		lease_step(t, p, LEASE_DELAY)
+		m, fin, failed := quic.read(p.server, id, got[read:])
+
+		if failed != .None {
+			continue
+		}
+
+		read += m
+
+		if fin {
+			break
+		}
+	}
+
+	return testing.expect_value(t, read, FLOOR_REQUEST)
+}
+
+floor_respond :: proc(t: ^testing.T, p: ^Pair, id: u64, bytes, piece: int) -> (waits: int, done: bool) {
+	response: [quic.POOL_BLOCK]u8
+	got: [quic.POOL_BLOCK]u8
+	written, read := 0, 0
+	finished := false
+
+	for _ in 0 ..< FLOOR_STEPS {
+		for written < bytes {
+			size := min(piece, bytes - written)
+			n, e := quic.write(p.server, id, response[:size], written + size == bytes)
+
+			if e == .Capacity {
+				waits += 1
+				break
+			}
+
+			if !testing.expect_value(t, e, quic.Connection_Error.None) {
+				return waits, false
+			}
+
+			written += n
+		}
+
+		lease_step(t, p, LEASE_DELAY)
+		m, fin, failed := quic.read(p.client, id, got[:])
+
+		if failed == .None {
+			read += m
+			finished ||= fin
+		}
+
+		if finished {
+			break
+		}
+	}
+
+	return waits, read == bytes && finished
+}
+
+floor_serves :: proc(t: ^testing.T, cut: Test_Shard_Cut, floor: int, backed: bool) {
+	x := floor_pair(t, cut, floor, backed)
+	defer floor_pair_free(x)
+	p := x.p
+	s := p.server
+	testing.expect_value(t, s.streams.send_n, floor)
+	floor_store_empty(x)
+	defer floor_store_fill(x)
+	out := budget.block_pool_out(&x.store.block_pools[0])
+	testing.expect(t, x.taken > 0, "the store had nothing to take")
+
+	if !floor_request(t, p, 0) {
+		return
+	}
+
+	one := [1]u8{}
+	more := make([]u8, (floor + 1) * quic.POOL_BLOCK)
+	defer delete(more)
+	n, e := quic.write(s, 0, more, true)
+	testing.expectf(t, n == 0 && e == .Capacity, "a write of a block past the floor: %d %v", n, e)
+	testing.expect(t, quic.established(s) && s.fail_code == 0, "a write past the floor ended the connection")
+
+	if floor == 0 {
+		n, e = quic.write(s, 0, one[:], true)
+		testing.expectf(t, n == 0 && e == .Capacity, "a write with no floor and an empty store: %d %v", n, e)
+		lease_quiet(t, p)
+		testing.expect(t, quic.established(s) && s.fail_code == 0, "the wait ended the connection")
+		floor_store_fill(x)
+		waits, done := floor_respond(t, p, 0, FLOOR_RESPONSE, FLOOR_RESPONSE)
+		testing.expect(t, done, "the response did not arrive once the store had blocks")
+		testing.expect_value(t, waits, 0)
+		return
+	}
+
+	waits, done := floor_respond(t, p, 0, FLOOR_RESPONSE, FLOOR_RESPONSE)
+	testing.expectf(t, done, "floor %d backed %v: a small response did not arrive", floor, backed)
+	testing.expect_value(t, waits, 0)
+	testing.expect_value(t, budget.block_pool_out(&x.store.block_pools[0]), out)
+
+	if !floor_request(t, p, 4) {
+		return
+	}
+
+	long := 3 * floor * quic.POOL_BLOCK
+	waits, done = floor_respond(t, p, 4, long, quic.POOL_BLOCK)
+	testing.expectf(t, done, "floor %d backed %v: a response of three floors did not arrive", floor, backed)
+	testing.expect(t, waits > 0, "a response past the floor never waited")
+	testing.expect(t, quic.established(s) && s.fail_code == 0, "the waits ended the connection")
+	lease_quiet(t, p)
+	testing.expect_value(t, s.streams.send_n, floor)
+	testing.expect_value(t, s.streams.held[.Send], 0)
+	testing.expect_value(t, budget.block_pool_out(&x.store.block_pools[0]), out)
+}
+
+@(test)
+conn_a_connection_sends_from_blocks_of_its_own_when_the_store_is_empty :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+
+	for cut in ([]Test_Shard_Cut{LEASE_WHOLE, LEASE_SPLIT, LEASE_CACHED}) {
+		for floor in ([]int{0, 1, 4}) {
+			floor_serves(t, cut, floor, true)
+			floor_serves(t, cut, floor, false)
+		}
 	}
 }

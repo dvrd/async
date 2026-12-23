@@ -60,7 +60,7 @@ credit_begin :: proc(
 	credit = { window = window, floor = floor, limit = limit }
 
 	if limit == floor { return credit, true }
-	if resident == {} { return {}, false }
+	if !stream_resident_backs(resident) { return {}, false }
 	if limit.window < floor.window { return {}, false }
 	if limit.window >= u64(1) << 62 { return {}, false }
 
@@ -73,7 +73,7 @@ credit_begin :: proc(
 }
 
 credit_backed :: proc(c: ^Connection) -> bool {
-	return c.streams.resident != {}
+	return stream_resident_backs(c.streams.resident)
 }
 
 credit_peer :: proc(c: ^Connection, kind: int) -> int {

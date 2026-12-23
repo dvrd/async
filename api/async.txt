@@ -2961,6 +2961,7 @@ internal	QUIC_Stream_Resident	alias	quic_api.Stream_Resident
 internal	QUIC_Stream_Resident	target	struct
 internal	QUIC_Stream_Resident.blocks	field	int
 internal	QUIC_Stream_Resident.ring_groups	field	int
+internal	QUIC_Stream_Resident.send_blocks	field	int
 internal	QUIC_Stream_Store	alias	quic_api.Stream_Store
 internal	QUIC_Stream_Store	target	struct
 internal	QUIC_Stream_Store.pool	field	^budget.Block_Pool

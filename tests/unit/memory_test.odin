@@ -369,11 +369,11 @@ server_memory_plan_reserves_a_floor_per_h3_connection :: proc(t: ^testing.T) {
 }
 
 when ODIN_ARCH == .amd64 {
-	MEMORY_PIN_LIVE :: 49_992
-	MEMORY_PIN_CONNECTION :: 33_456
+	MEMORY_PIN_LIVE :: 50_016
+	MEMORY_PIN_CONNECTION :: 33_480
 } else {
-	MEMORY_PIN_LIVE :: 50_504
-	MEMORY_PIN_CONNECTION :: 33_968
+	MEMORY_PIN_LIVE :: 50_528
+	MEMORY_PIN_CONNECTION :: 33_992
 }
 
 memory_pin_shape :: proc(http3: H3_Server_Config) -> Server_Memory_Shape {
