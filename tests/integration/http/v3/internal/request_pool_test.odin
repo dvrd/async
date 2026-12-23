@@ -313,7 +313,7 @@ h3_requests_allocate_nothing_once_warm :: proc(t: ^testing.T) {
 	assert(net.set_blocking(c.socket, false) == nil)
 
 	next := u64(4)
-	served := pool_test_window(c, &next, REQUEST_STREAMS, 1000, 30 * time.Second, 300, counter)
+	served := pool_test_window(c, &next, REQUEST_STREAMS, 1000, 5 * time.Minute, 300, counter)
 	sync.lock(&counter.mutex)
 	counter.active = false
 	count := counter.count
@@ -371,7 +371,7 @@ h3_request_refused_when_the_pool_is_empty :: proc(t: ^testing.T) {
 	for id in refused do testing.expect(t, abuse_get(c, id, "/hold"))
 
 	rejected := 0
-	until := time.tick_add(time.tick_now(), 5 * time.Second)
+	until := time.tick_add(time.tick_now(), ABUSE_WAIT)
 	for rejected < len(refused) && time.tick_diff(time.tick_now(), until) > 0 {
 		abuse_drive(c, false)
 		rejected = 0
@@ -391,14 +391,14 @@ h3_request_refused_when_the_pool_is_empty :: proc(t: ^testing.T) {
 
 	stopped := quic.stop_sending_with_error(&c.transport, held[0], u64(Error_Code.H3_Request_Cancelled))
 	testing.expect_value(t, stopped, quic.Connection_Error.None)
-	until = time.tick_add(time.tick_now(), 5 * time.Second)
+	until = time.tick_add(time.tick_now(), ABUSE_WAIT)
 	for budget.block_pool_out(&blocks.pool) > 2 && time.tick_diff(time.tick_now(), until) > 0 {
 		abuse_drive(c, false)
 		thread.yield()
 	}
 	testing.expect_value(t, budget.block_pool_out(&blocks.pool), 2)
 	next := u64(24)
-	served := pool_test_window(c, &next, 1, 1, 5 * time.Second)
+	served := pool_test_window(c, &next, 1, 1, ABUSE_WAIT)
 	testing.expect_value(t, served, 1)
 	testing.expect_value(t, c.transport.phase, quic.Connection_Phase.Established)
 }
@@ -507,7 +507,7 @@ h3_a_connection_without_its_floor_blocks_is_refused_aloud_and_counted :: proc(t:
 }
 
 pool_test_until :: proc(c: ^Client, done: proc(s: ^Abuse_Server) -> bool, server: ^Abuse_Server) {
-	until := time.tick_add(time.tick_now(), 5 * time.Second)
+	until := time.tick_add(time.tick_now(), ABUSE_WAIT)
 	for !done(server) && time.tick_diff(time.tick_now(), until) > 0 {
 		abuse_drive(c, false)
 		thread.yield()

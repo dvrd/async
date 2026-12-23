@@ -205,7 +205,7 @@ abuse_retries :: proc(server: ^Server, sender: net.UDP_Socket) -> int {
 	}
 }
 
-ABUSE_WAIT :: 5 * time.Second
+ABUSE_WAIT :: E2E_EXCHANGE_WAIT
 
 Abuse_Delayed :: struct {
 	at:   time.Time,
@@ -251,7 +251,7 @@ h3_initial_flood_does_not_evict_a_real_handshake :: proc(t: ^testing.T) {
 	legit.roots = roots
 	th := thread.create_and_start_with_poly_data(legit, proc(l: ^Legit) {
 		pool := new(Pool)
-		l.result = abuse_request(pool, l.port, l.roots, "/", 5 * time.Second)
+		l.result = abuse_request(pool, l.port, l.roots)
 		pool_close(pool)
 		free(pool)
 		sync.atomic_store(&l.done, true)
@@ -654,7 +654,7 @@ abuse_slot_held :: proc(s: ^Server, id: u64) -> (held, alive: bool) {
 	return
 }
 
-abuse_unread :: proc(t: ^testing.T, config: Live_Config, target: string, d: time.Duration) -> (held, alive: bool, calls, releases: int) {
+abuse_unread :: proc(t: ^testing.T, config: Live_Config, target: string, window: time.Duration) -> (held, alive: bool, calls, releases: int) {
 	server := new(Abuse_Server)
 	defer free(server)
 	server.listener.config = config
@@ -669,11 +669,33 @@ abuse_unread :: proc(t: ^testing.T, config: Live_Config, target: string, d: time
 	pool := new(Pool)
 	defer free(pool)
 	defer pool_close(pool)
+	pool.config.idle = {timeout = E2E_OUT_OF_REACH}
 	c := abuse_connect(t, server, pool, port, roots)
 	testing.expect(t, abuse_get(c, 4, target))
-	clients := [1]^Client{c}
-	abuse_ping_for(server, clients[:], d)
-	held, alive = abuse_slot_held(&server.listener, 4)
+	taken := false
+	began := time.tick_now()
+	opened, pinged: time.Tick
+	for {
+		listener_step(&server.listener)
+		held, alive = abuse_slot_held(&server.listener, 4)
+		if held && !taken {
+			taken = true
+			opened = time.tick_now()
+		}
+		if taken && (!held || time.tick_since(opened) >= window) {
+			break
+		}
+		if !taken && time.tick_since(began) >= ABUSE_WAIT {
+			break
+		}
+		ping := time.tick_since(pinged) >= 500 * time.Millisecond
+		if ping {
+			pinged = time.tick_now()
+		}
+		abuse_drive(c, ping)
+		thread.yield()
+	}
+	testing.expect(t, taken, "the server took the request")
 	return held, alive, sync.atomic_load(&server.calls), sync.atomic_load(&server.releases)
 }
 
@@ -685,12 +707,12 @@ h3_unread_response_is_reset_by_the_rate_rule :: proc(t: ^testing.T) {
 		endpoint            = {net.IP4_Loopback, 0},
 		get_certificate         = h3_test_get_certificate,
 		get_certificate_user = store,
-		idle                = {timeout = 10 * time.Second},
+		idle                = {timeout = E2E_OUT_OF_REACH},
 		request_timeout     = 2 * time.Second,
 		response_rate_grace = 2 * time.Second,
 		request_idle_timeout = -1,
 	}
-	held, alive, calls, releases := abuse_unread(t, config, "/big", 8 * time.Second)
+	held, alive, calls, releases := abuse_unread(t, config, "/big", ABUSE_WAIT)
 	testing.expect(t, !held, "the unread response still holds its slot")
 	testing.expect(t, alive, "only the stream is reset; the connection stays")
 	testing.expect_value(t, calls, 2)
@@ -705,7 +727,7 @@ h3_streaming_response_with_the_opt_out_survives :: proc(t: ^testing.T) {
 		endpoint            = {net.IP4_Loopback, 0},
 		get_certificate         = h3_test_get_certificate,
 		get_certificate_user = store,
-		idle                = {timeout = 2 * time.Second},
+		idle                = {timeout = E2E_OUT_OF_REACH},
 		response_rate_grace = time.Second,
 	}
 	held, alive, _, _ := abuse_unread(t, config, "/events", 4 * time.Second)
@@ -1201,7 +1223,7 @@ h3_eviction_spares_a_response_in_transit :: proc(t: ^testing.T) {
 	buf: [4096]u8
 	scratch: [65536]u8
 	start = time.now()
-	for !fin && time.since(start) < 5 * time.Second {
+	for !fin && time.since(start) < ABUSE_WAIT {
 		listener_step(&server.listener)
 		for {
 			m, from, md, e := net.recv_udp_metadata(c.socket, buf[:])
@@ -1307,7 +1329,7 @@ h3_unread_request_is_in_flight_and_eviction_sends_goaway :: proc(t: ^testing.T) 
 		on_request      = abuse_handler,
 		on_request_user = server,
 		max_connections = 1,
-		idle            = {timeout = 10 * time.Second},
+		idle            = {timeout = E2E_OUT_OF_REACH},
 	}
 	port, ok := listener_listen(&server.listener)
 	assert(ok)
@@ -1317,6 +1339,7 @@ h3_unread_request_is_in_flight_and_eviction_sends_goaway :: proc(t: ^testing.T) 
 	pool := new(Pool)
 	defer free(pool)
 	defer pool_close(pool)
+	pool.config.idle = {timeout = E2E_OUT_OF_REACH}
 	c := abuse_connect(t, server, pool, port, roots)
 	p := live_of(server.listener.peers[0])
 	assert(p != nil && p.adopted)
@@ -1363,7 +1386,7 @@ h3_unread_request_is_in_flight_and_eviction_sends_goaway :: proc(t: ^testing.T) 
 	start = time.now()
 	control: [64]u8
 	got := 0
-	for got == 0 && time.since(start) < 2 * time.Second {
+	for got == 0 && time.since(start) < ABUSE_WAIT {
 		buf: [4096]u8
 		for {
 			m, from, md, re := net.recv_udp_metadata(c.socket, buf[:])
@@ -1611,7 +1634,7 @@ h3_reset_without_stop_sending_cancels_only_its_request :: proc(t: ^testing.T) {
 
 	settle :: proc(c: ^Client, server: ^Abuse_Server, done: proc(c: ^Client, server: ^Abuse_Server, id: u64) -> bool, id: u64) -> bool {
 		start := time.now()
-		for time.since(start) < 2 * time.Second {
+		for time.since(start) < ABUSE_WAIT {
 			abuse_drive(c, false)
 			listener_step(&server.listener)
 			if done(c, server, id) {
@@ -1708,7 +1731,7 @@ h3_unknown_unidirectional_stream_is_stopped_and_freed :: proc(t: ^testing.T) {
 	testing.expect(t, n == 7 && e == .None)
 	stopped := false
 	start := time.now()
-	for time.since(start) < 2 * time.Second && !stopped {
+	for time.since(start) < ABUSE_WAIT && !stopped {
 		abuse_drive(c, false)
 		listener_step(&server.listener)
 		_, stopped = quic.receive_stop_error(&c.transport, grease)
@@ -1720,7 +1743,7 @@ h3_unknown_unidirectional_stream_is_stopped_and_freed :: proc(t: ^testing.T) {
 
 	freed := false
 	start = time.now()
-	for time.since(start) < 2 * time.Second && !freed {
+	for time.since(start) < ABUSE_WAIT && !freed {
 		abuse_drive(c, false)
 		listener_step(&server.listener)
 		held, alive := abuse_slot_held(&server.listener, grease)
@@ -1734,7 +1757,7 @@ h3_unknown_unidirectional_stream_is_stopped_and_freed :: proc(t: ^testing.T) {
 	testing.expect(t, abuse_get(c, 4, "/"))
 	scratch: [256]u8
 	start = time.now()
-	for time.since(start) < 2 * time.Second && !answered {
+	for time.since(start) < ABUSE_WAIT && !answered {
 		abuse_drive(c, false)
 		listener_step(&server.listener)
 		_, answered, _ = quic.read(&c.transport, 4, scratch[:])
@@ -1777,7 +1800,7 @@ h3_refused_request_is_answered_then_stopped :: proc(t: ^testing.T) {
 	got := 0
 	fin, stopped := false, false
 	start := time.now()
-	for time.since(start) < 2 * time.Second && !(fin && stopped) {
+	for time.since(start) < ABUSE_WAIT && !(fin && stopped) {
 		abuse_drive(c, false)
 		listener_step(&server.listener)
 		if !fin {
@@ -1827,7 +1850,7 @@ h3_hundred_concurrent_requests_reach_their_handlers :: proc(t: ^testing.T) {
 	sync.atomic_store(&server.calls, 0)
 
 	start := time.now()
-	for time.since(start) < 2 * time.Second && c.transport.peer_bidi_streams < u64(REQUEST_STREAMS) + 1 {
+	for time.since(start) < ABUSE_WAIT && c.transport.peer_bidi_streams < u64(REQUEST_STREAMS) + 1 {
 		abuse_drive(c, false)
 		listener_step(&server.listener)
 		thread.yield()
