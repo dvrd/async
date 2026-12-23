@@ -340,7 +340,7 @@ w4_client_tunnel_misuse :: proc(t: ^testing.T) {
 	defer free(result)
 	p := new(Pool)
 	defer free(p)
-	testing.expect_value(t, pool_init(p, {max_lanes = 1, idle = {timeout = 700 * time.Millisecond}}), Client_Error.None)
+	testing.expect_value(t, pool_init(p, {max_lanes = 1, idle = {timeout = E2E_OUT_OF_REACH}}), Client_Error.None)
 	roots := f.roots.roots[:f.roots.count]
 	connect := Client_Request {
 		method    = "CONNECT",
@@ -414,6 +414,11 @@ w4_client_tunnel_misuse :: proc(t: ^testing.T) {
 	fmt.printfln("W4T finish after detach -> %v", client_connect_finish(a, soon()))
 	a^ = {}
 	testing.expect_value(t, pool_connect_open(p, e2e_endpoint(f), "synthetic.invalid", connect, roots, soon(), a), Client_Error.None)
+	for &slot in p.slots {
+		if slot.used && slot.client != nil {
+			slot.client.transport.idle.peer_ms = 700
+		}
+	}
 	e2e_stop(f)
 	stopped = true
 	started = time.now()
