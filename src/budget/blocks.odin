@@ -18,6 +18,8 @@ Block_Pool :: struct {
 	owner:       uintptr,
 	spare:       ^Block_Link,
 	spares:      int,
+	idle:        int,
+	idle_due:    i64,
 	returned:    ^Block_Link,
 	out:         int,
 	away:        int,
@@ -39,7 +41,7 @@ Block_Pool_Stats :: struct {
 	fresh, reused: int,
 	given_home, given_away: int,
 	drained, freed: int,
-	stolen, spilled, exhausted: int,
+	stolen, spilled, spilled_idle, exhausted: int,
 }
 
 Block_Link :: struct {
@@ -122,6 +124,7 @@ block_pool_init_fixed :: proc(
 		batch        = block_pool_batch(keep),
 		spare        = spare,
 		spares       = threaded,
+		idle         = threaded,
 		first_ticket = max(u64),
 		first_woken  = max(u64),
 		least        = max(u64),
@@ -281,25 +284,54 @@ block_overflow_give :: proc(overflow: ^Block_Overflow, link: ^Block_Link) {
 block_pool_spill :: proc(pool: ^Block_Pool) -> int {
 	if pool.spares <= pool.keep do return 0
 	assert(pool.overflow != nil)
-	kept := block_pool_spill_kept(pool)
-	count := pool.spares - kept
-	first := pool.spare
-	last := first
+	count := pool.spares - block_pool_spill_kept(pool)
+	first, last := block_pool_cut(pool, count)
+	pool.idle = min(pool.idle, pool.spares)
+	pool.stats.spilled += count
+	block_overflow_put(pool.overflow, first, last, count)
+	return count
+}
+
+block_pool_cut :: proc(pool: ^Block_Pool, count: int) -> (first, last: ^Block_Link) {
+	first = pool.spare
+	last = first
 
 	for _ in 1 ..< count {
 		last = last.next
 	}
 
 	pool.spare = last.next
-	pool.spares = kept
-	pool.stats.spilled += count
-	block_overflow_put(pool.overflow, first, last, count)
-	return count
+	pool.spares -= count
+	return first, last
 }
 
 block_pool_spill_kept :: proc(pool: ^Block_Pool) -> int {
 	if pool.keep > 2 * BLOCK_STEAL_BATCH do return pool.keep - pool.batch
 	return min(pool.keep, pool.batch)
+}
+
+BLOCK_IDLE_PERIOD :: 1_000_000
+
+block_pool_spill_idle :: proc(pool: ^Block_Pool, now_us: i64, vacant: bool) -> int {
+	if !pool.fixed || pool.overflow == nil do return 0
+	block_claim(pool)
+	assert(pool.idle >= 0 && pool.idle <= pool.spares)
+	if !vacant && now_us < pool.idle_due do return 0
+	if sync.atomic_load(&pool.returned) != nil do block_pool_drain(pool)
+	unused := pool.spares if vacant else (pool.idle + 1) / 2
+	count := min(unused, pool.spares - pool.batch)
+	pool.idle_due = now_us + BLOCK_IDLE_PERIOD
+
+	if count <= 0 || sync.atomic_load(&pool.waiting) > 0 {
+		pool.idle = pool.spares
+		return 0
+	}
+
+	first, last := block_pool_cut(pool, count)
+	pool.idle = pool.spares
+	pool.stats.spilled_idle += count
+	block_overflow_put(pool.overflow, first, last, count)
+	return count
 }
 
 block_pool_spill_gathered :: proc(pool: ^Block_Pool) {
@@ -620,8 +652,11 @@ block_pool_destroy :: proc(pool: ^Block_Pool) {
 
 block_take :: proc(pool: ^Block_Pool) -> ([^]u8, Error) {
 	if pool.fixed {
-		if pool.spares > 0 {
+		if pool.spares > pool.idle {
 			block_claim(pool)
+		} else if pool.spares > 0 {
+			block_claim(pool)
+			pool.idle = pool.spares - 1
 		} else if !block_pool_ready(pool, 1) {
 			return nil, Allocator_Error.Exhausted
 		}
@@ -687,6 +722,7 @@ block_take_all :: proc(pool: ^Block_Pool, blocks: [][^]u8) -> Error {
 	}
 
 	pool.spares -= len(blocks)
+	pool.idle = min(pool.idle, pool.spares)
 	pool.stats.reused += len(blocks)
 	block_out_add(pool, len(blocks))
 	return nil
