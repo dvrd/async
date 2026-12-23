@@ -281,7 +281,7 @@ block_overflow_give :: proc(overflow: ^Block_Overflow, link: ^Block_Link) {
 block_pool_spill :: proc(pool: ^Block_Pool) -> int {
 	if pool.spares <= pool.keep do return 0
 	assert(pool.overflow != nil)
-	kept := min(pool.keep, pool.batch)
+	kept := block_pool_spill_kept(pool)
 	count := pool.spares - kept
 	first := pool.spare
 	last := first
@@ -295,6 +295,11 @@ block_pool_spill :: proc(pool: ^Block_Pool) -> int {
 	pool.stats.spilled += count
 	block_overflow_put(pool.overflow, first, last, count)
 	return count
+}
+
+block_pool_spill_kept :: proc(pool: ^Block_Pool) -> int {
+	if pool.keep > 2 * BLOCK_STEAL_BATCH do return pool.keep - pool.batch
+	return min(pool.keep, pool.batch)
 }
 
 block_pool_spill_gathered :: proc(pool: ^Block_Pool) {
