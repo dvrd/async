@@ -733,3 +733,24 @@ credit_a_connection_without_a_resident_part_takes_no_lease_for_limits_set_after_
 	credit_test_finish(c, buf)
 	testing.expect_value(t, c.recv_streams, [2]u64{4, 3})
 }
+
+@(test)
+credit_a_connection_opens_its_own_streams_in_ring_groups_its_limits_fill :: proc(t: ^testing.T) {
+	f: Credit_Fixture
+	credit_fixture(&f, {blocks = credit_need(CREDIT_WINDOW, 9), ring_groups = 3}, 16, 3)
+	defer credit_fixture_destroy(&f)
+	c := f.c
+	c.role = .Server
+	testing.expect_value(t, credit_setup(&f, CREDIT_WINDOW, {5, 4}, {}, 3), Connection_Error.None)
+	defer pool_release(c)
+	testing.expect_value(t, credit_records(c), 12)
+
+	for stream in 0 ..< 3 {
+		_, e := open_local(c, u64(stream) << 2 | 3)
+		testing.expect_value(t, e, Connection_Error.None)
+	}
+
+	testing.expect_value(t, credit_records(c), 12)
+	_, e := open_local(c, 3 << 2 | 3)
+	testing.expect_value(t, e, Connection_Error.Capacity)
+}

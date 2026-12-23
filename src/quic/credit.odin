@@ -146,7 +146,14 @@ credit_opens :: proc(c: ^Connection, id: u64) -> bool {
 		receivers += 1
 	}
 
-	return credit_covers(c, credit_outstanding(c), receivers, credit_records(c) + 1)
+	records := credit_records(c)
+	reserved := id & 2 != 0 && c.opened[2 + int(c.role)] < c.credit.local_uni
+
+	if !reserved {
+		records += 1
+	}
+
+	return credit_covers(c, credit_outstanding(c), receivers, records)
 }
 
 credit_count :: proc(c: ^Connection, refused: u64, lent: int) {
