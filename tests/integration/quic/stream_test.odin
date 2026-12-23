@@ -3883,3 +3883,57 @@ conn_a_connection_sends_from_blocks_of_its_own_when_the_store_is_empty :: proc(t
 		}
 	}
 }
+
+closing_holder :: proc(t: ^testing.T, store: ^Test_Stream_Store) -> ^Pair {
+	windows := bulk_windows()
+	windows.store.flights = &store.flights
+	p := open_pair(t, wide_limits(), false, windows)
+	settle(t, p)
+	c := p.client
+	flight_earn(t, p, c)
+	floor_fill(t, p, c, 0, {drop = true})
+	data: [2000]u8
+	n, e := quic.write(c, 4, data[:], true)
+	testing.expect(t, n == len(data) && e == .None)
+	sent, pe := post(p, c, {drop = true})
+	testing.expect(t, sent > 0 && pe == .None)
+	testing.expect(t, c.flight != nil, "the holder took no flight")
+	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS - 1)
+	return p
+}
+
+@(test)
+conn_a_connection_that_closes_gives_its_flight_back_with_the_close :: proc(t: ^testing.T) {
+	store := test_stream_store(1)
+	defer test_stream_store_free(store)
+	p := closing_holder(t, store)
+	c := p.client
+	testing.expect_value(t, quic.close_with_application_error(c, 0x100), quic.Connection_Error.None)
+	sent, pe := post(p, c, {drop = true})
+	testing.expect(t, sent > 0 && pe == .None, "the close was not sent")
+	testing.expect(t, c.close_sent && c.model.closed)
+	testing.expect(t, c.flight == nil, "a connection that sent its close kept its flight")
+	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
+	_, pe = post(p, c, {drop = true})
+	testing.expect(t, c.flight == nil, "a closed connection kept its flight after another pump")
+	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
+	close_pair(p)
+}
+
+@(test)
+conn_a_connection_that_fails_gives_its_flight_back_with_the_close :: proc(t: ^testing.T) {
+	store := test_stream_store(1)
+	defer test_stream_store_free(store)
+	p := closing_holder(t, store)
+	c := p.client
+	quic.fail(c, "a test failed it")
+	sent, pe := post(p, c, {drop = true})
+	testing.expect(t, sent > 0 && pe == .None, "the close was not sent")
+	testing.expect(t, c.close_sent && c.model.closed)
+	testing.expect(t, c.flight == nil, "a connection that sent its close kept its flight")
+	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
+	_, pe = post(p, c, {drop = true})
+	testing.expect(t, c.flight == nil, "a failed connection kept its flight after another pump")
+	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
+	close_pair(p)
+}

@@ -3334,6 +3334,8 @@ send_close_with :: proc(
 	}
 
 	c.close_sent = true
+	sync_tx(c)
+	flight_settle(c)
 	closing_wipe(c)
 	assert(n <= len(c.closing_packet))
 	c.closing_len = copy(c.closing_packet[:], dst[:n])
