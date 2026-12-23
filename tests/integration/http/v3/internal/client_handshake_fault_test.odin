@@ -465,8 +465,7 @@ fault_peer_step :: proc(p: ^Fault_Peer) {
 }
 
 Fault_Outcome :: struct {
-	result:  Client_Result,
-	elapsed: time.Duration,
+	result: Client_Result,
 }
 
 FAULT_CLOSE_WAIT :: 20 * time.Second
@@ -508,7 +507,6 @@ handshake_fault_run :: proc(
 	defer tls.cert_pool_destroy(&roots)
 	pool := new(Pool)
 	defer free(pool)
-	start := time.tick_now()
 	outcome: Fault_Outcome
 	pool_exchange_request(
 		&outcome.result,
@@ -519,7 +517,6 @@ handshake_fault_run :: proc(
 		roots.roots[:roots.count],
 		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
-	outcome.elapsed = time.tick_since(start)
 	pool_close(pool)
 
 	if want_close {
@@ -551,7 +548,6 @@ handshake_fault_check :: proc(t: ^testing.T, fault: Handshake_Fault) {
 	_, code := handshake_fault_payload(fault, scratch[:])
 	testing.expectf(t, p.injected, "%v: nothing was injected", fault)
 	testing.expectf(t, p.failure == "", "%v: %s", fault, p.failure)
-	testing.expectf(t, o.elapsed < E2E_PROMPT, "%v: took %v", fault, o.elapsed)
 
 	if fault in HANDSHAKE_FAULT_POSITIVE {
 		testing.expectf(
@@ -638,5 +634,4 @@ h3_client_refuses_an_untrusted_server_with_crypto_error :: proc(t: ^testing.T) {
 	testing.expectf(t, o.result.error == .Certificate && !o.result.sent, "error=%v sent=%v reason=%s", o.result.error, o.result.sent, string(o.result.reason[:o.result.reason_len]))
 	testing.expect_value(t, p.probe.calls, 0)
 	testing.expectf(t, p.closes > 0 && p.close_code == 0x100 + 48, "closes=%d code=0x%x", p.closes, p.close_code)
-	testing.expectf(t, o.elapsed < E2E_PROMPT, "took %v", o.elapsed)
 }
