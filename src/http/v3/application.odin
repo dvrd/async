@@ -2080,6 +2080,7 @@ live_cancel_request :: proc(s: ^Live, slot: ^In_Stream, reason: Release_Reason) 
 	slot.qpack_waiting = false
 	slot.discard = true
 	live_release(s, slot, reason)
+	assert(slot.released, "a request that waits for its cancellation is released")
 	e := qpack_cancel_section(&s.qpack, &s.dec, &s.decoder, slot.id)
 
 	if e == .Destination_Undersized {

@@ -4132,18 +4132,14 @@ live_due :: proc(p: ^Live, now: i64) -> i64 {
 			continue
 		}
 
-		if p.config.request_phases.enabled {
-			if slot.phase != .None && slot.phase != .Tunnel && slot.phase != .Terminal {
-				note(&earliest, transport_us(slot.phase_until))
-			}
-
-		} else if live_deadline_bounds(slot) {
-			note(&earliest, slot.deadline_us)
+		if p.config.request_phases.enabled &&
+		   slot.phase != .None &&
+		   slot.phase != .Tunnel &&
+		   slot.phase != .Terminal {
+			note(&earliest, transport_us(slot.phase_until))
 		}
 
-		if slot.connect != nil && slot.connect.closing_us != 0 {
-			note(&earliest, slot.connect.closing_us)
-		}
+		note(&earliest, live_slot_due(p, slot))
 	}
 
 	return earliest
@@ -4317,7 +4313,6 @@ server_ready_check :: proc(s: ^Server, began: i64) {
 			p.next_due_us - now,
 			server_ready_state(s, p),
 		)
-		assert(p.due_at != 0, "a connection out of the ready set has no due entry")
 		due := live_due(p, now)
 		fmt.assertf(
 			p.next_due_us <= due,
@@ -4496,7 +4491,7 @@ live_next_due :: proc(p: ^Live, now: i64) -> i64 {
 }
 
 live_deadline_bounds :: proc(slot: ^In_Stream) -> bool {
-	if slot.cancel_pending || slot.id & 3 != 0 || !slot.opened {
+	if slot.id & 3 != 0 || !slot.opened {
 		return false
 	}
 
@@ -4515,16 +4510,22 @@ live_held_due :: proc(p: ^Live, now: i64) -> i64 {
 
 		if !slot.used { continue }
 		if slot.released { continue }
-		if slot.cancel_pending { continue }
 
-		if !p.config.request_phases.enabled && live_deadline_bounds(slot) {
-			due = min(due, slot.deadline_us)
-		}
+		due = min(due, live_slot_due(p, slot))
+	}
 
-		if endpoint := slot.connect;
-		   endpoint != nil && endpoint.app_done && endpoint.closing_us != 0 {
-			due = min(due, endpoint.closing_us)
-		}
+	return due
+}
+
+live_slot_due :: #force_inline proc(p: ^Live, slot: ^In_Stream) -> i64 {
+	due := max(i64)
+
+	if !p.config.request_phases.enabled && live_deadline_bounds(slot) {
+		due = slot.deadline_us
+	}
+
+	if endpoint := slot.connect; endpoint != nil && endpoint.closing_us != 0 {
+		due = min(due, endpoint.closing_us)
 	}
 
 	return due

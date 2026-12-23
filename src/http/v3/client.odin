@@ -4134,6 +4134,7 @@ extended_server_step :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 					duration = 30 * time.Second
 				}
 
+				assert(endpoint.app_done, "a tunnel closes once its application is done")
 				endpoint.closing_us = transport_now_us() + duration_us(duration)
 			}
 		case .Failed:

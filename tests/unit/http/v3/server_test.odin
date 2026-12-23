@@ -1069,9 +1069,6 @@ h3_live_held_due_counts_every_held_timer :: proc(t: ^testing.T) {
 	slot.extended = true
 	testing.expect_value(t, live_held_due(p, now), tick)
 	slot.extended = false
-	slot.cancel_pending = true
-	testing.expect_value(t, live_held_due(p, now), tick)
-	slot.cancel_pending = false
 
 	slot.deadline_us = now - 1_000_000
 	testing.expectf(t, live_held_due(p, now) <= now - 999_000, "a passed deadline keeps its time: %d", live_held_due(p, now) - now)
@@ -1087,9 +1084,9 @@ h3_live_held_due_counts_every_held_timer :: proc(t: ^testing.T) {
 	tunnel.dispatched = true
 	tunnel.ready = true
 	tunnel.connect = new(Connect_Stream)
-	tunnel.connect.closing_us = now + 300_000
 	testing.expect_value(t, live_held_due(p, now), tick)
 	tunnel.connect.app_done = true
+	tunnel.connect.closing_us = now + 300_000
 	testing.expect(t, live_held_due(p, now) <= now + 300_000, "a done tunnel closing")
 }
 
