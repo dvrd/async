@@ -1176,14 +1176,14 @@ h3_failed_adoption_releases_and_destroys_the_transport :: proc(t: ^testing.T) {
 	defer free(holder)
 	request := Client_Request { method = "GET", target = "/", authority = "synthetic.invalid" }
 	x: Pool_Exchange
-	begun := pool_exchange_begin(pool, &x, {net.IP4_Loopback, port}, "synthetic.invalid", request, roots.roots[:roots.count], time.time_add(time.now(), 5 * time.Second), false, holder)
+	begun := pool_exchange_begin(pool, &x, {net.IP4_Loopback, port}, "synthetic.invalid", request, roots.roots[:roots.count], time.time_add(time.now(), E2E_EXCHANGE_WAIT), false, holder)
 	assert(begun == .None)
 	defer pool_exchange_end(&x)
 	adopt_ticket_fault = .Capacity
 	defer adopt_ticket_fault = .None
 	started := time.tick_now()
 
-	for !s.dead && time.tick_since(started) < 5 * time.Second {
+	for !s.dead && time.tick_since(started) < E2E_EXCHANGE_WAIT {
 		_, _, _ = pool_exchange_step(&x)
 		_ = live_step(s)
 	}
