@@ -2551,6 +2551,7 @@ internal	H3_Live_Config.resident_window_bytes	field	int
 internal	H3_Live_Config.resident_request_streams	field	int
 internal	H3_Live_Config.resident_uni_streams	field	int
 internal	H3_Live_Config.max_window_bytes	field	int
+internal	H3_Live_Config.send_floor_blocks	field	int
 internal	H3_Live_Config.request_pool	field	^budget.Block_Pool
 internal	H3_Live_Config.page_pool	field	^budget.Block_Pool
 internal	H3_Live_Config.pending_pool	field	^budget.Block_Pool

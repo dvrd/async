@@ -369,10 +369,10 @@ server_memory_plan_reserves_a_floor_per_h3_connection :: proc(t: ^testing.T) {
 }
 
 when ODIN_ARCH == .amd64 {
-	MEMORY_PIN_LIVE :: 50_016
+	MEMORY_PIN_LIVE :: 50_024
 	MEMORY_PIN_CONNECTION :: 33_480
 } else {
-	MEMORY_PIN_LIVE :: 50_528
+	MEMORY_PIN_LIVE :: 50_536
 	MEMORY_PIN_CONNECTION :: 33_992
 }
 

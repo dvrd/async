@@ -30,6 +30,7 @@ SERVER_REQUEST_STREAM_LIMIT :: u64(REQUEST_STREAMS)
 RECEIVE_STREAM_WINDOW :: 256 * 1024
 RECEIVE_CONNECTION_WINDOW :: 4 * 1024 * 1024
 MAX_RESIDENT_WINDOW :: 1 << 30
+MAX_SEND_FLOOR_BLOCKS :: quic.CONNECTION_STREAMS * (SEND_STREAM_WINDOW / quic.POOL_BLOCK + 1)
 SEND_STREAM_WINDOW :: 256 * 1024
 LIVE_STREAM_BUF :: 8192
 LIVE_SLOT_INDEX :: 2 * LIVE_STREAMS
@@ -143,6 +144,7 @@ Live_Config :: struct {
 	resident_request_streams: int,
 	resident_uni_streams:    int,
 	max_window_bytes:        int,
+	send_floor_blocks:       int,
 	request_pool:            ^budget.Block_Pool,
 	page_pool:               ^budget.Block_Pool,
 	pending_pool:            ^budget.Block_Pool,
@@ -278,6 +280,7 @@ live_credit :: proc(config: Live_Config) -> Live_Credit {
 			window          = RECEIVE_CONNECTION_WINDOW,
 			request_streams = u64(request_stream_limit(config)),
 			uni_streams     = PEER_UNI_STREAMS,
+			resident        = { send_blocks = config.send_floor_blocks },
 		}
 	}
 
@@ -291,6 +294,7 @@ live_credit :: proc(config: Live_Config) -> Live_Credit {
 		resident        = {
 			blocks      = quic.credit_need(u64(config.resident_window_bytes), receivers),
 			ring_groups = (records + quic.POOL_RING_RECORDS - 1) / quic.POOL_RING_RECORDS,
+			send_blocks = config.send_floor_blocks,
 		},
 		lease           = {
 			window  = u64(config.max_window_bytes),
@@ -304,8 +308,20 @@ live_credit_valid :: proc(config: Live_Config) -> bool {
 	requests := config.resident_request_streams
 	uni := config.resident_uni_streams
 	most := config.max_window_bytes
+	floor := config.send_floor_blocks
+	backed := window != 0 || requests != 0 || uni != 0 || most != 0
 
-	if window == 0 && requests == 0 && uni == 0 && most == 0 {
+	if floor < 0 { return false }
+	if floor > MAX_SEND_FLOOR_BLOCKS { return false }
+
+	if !backed && floor == 0 {
+		return true
+	}
+
+	if config.stream_store.pool == nil { return false }
+	if config.connection_pool == nil { return false }
+
+	if !backed {
 		return true
 	}
 
@@ -317,11 +333,9 @@ live_credit_valid :: proc(config: Live_Config) -> bool {
 	if requests > request_stream_limit(config) { return false }
 	if uni < MIN_PEER_UNI_STREAMS { return false }
 	if uni > PEER_UNI_STREAMS { return false }
-	if config.stream_store.pool == nil { return false }
 	if config.stream_store.rings == nil { return false }
-	if config.stream_store.extensions == nil { return false }
 
-	return config.connection_pool != nil
+	return config.stream_store.extensions != nil
 }
 
 request_field_limit :: proc(config: Live_Config) -> int {

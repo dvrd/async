@@ -350,8 +350,8 @@ INTERNAL_ERROR :: 0x01
 live_adoption_refused :: proc(s: ^Live, failure: quic.Connection_Error, reason: string) {
 	assert(failure != .None)
 	assert(!s.adopted)
-	owned := live_credit(s.config).resident != {}
-	assert(failure != .Capacity || !owned, "a connection with a resident part found no blocks")
+	backed := quic.stream_resident_backs(live_credit(s.config).resident)
+	assert(failure != .Capacity || !backed, "a connection with a resident part found no blocks")
 	code: u8 = CONNECTION_REFUSED if failure == .Capacity else INTERNAL_ERROR
 	frames := [4]u8{ 0x1c, code, 0, 0 }
 	_ = live_send_close(s, frames[:])

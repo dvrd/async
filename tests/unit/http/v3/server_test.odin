@@ -2405,3 +2405,72 @@ h3_credit_refuses_a_resident_part_that_cannot_work :: proc(t: ^testing.T) {
 	short[2].block_bytes -= budget.BLOCK_ALIGNMENT
 	testing.expect(t, !live_config_valid(cramped), "a connection slot too small for the resident part")
 }
+
+@(test)
+h3_send_floor_is_blocks_in_the_connection_s_slot :: proc(t: ^testing.T) {
+	for floor in ([]int{0, 1, 4, 9}) {
+		pools: [4]budget.Block_Pool
+		alone := credit_config(&pools, 0, 0, 0)
+		alone.send_floor_blocks = floor
+		pools[2].block_bytes = live_slot_bytes(live_credit(alone).resident)
+		credit := live_credit(alone)
+		testing.expect_value(t, credit.window, u64(RECEIVE_CONNECTION_WINDOW))
+		testing.expect_value(t, credit.request_streams, u64(REQUEST_STREAMS))
+		testing.expect_value(t, credit.uni_streams, u64(PEER_UNI_STREAMS))
+		testing.expect_value(t, credit.resident, quic.Stream_Resident{send_blocks = floor})
+		testing.expect_value(t, credit.lease, quic.Credit_Limits{})
+		testing.expect_value(t, quic.stream_resident_backs(credit.resident), false)
+		testing.expect_value(
+			t,
+			live_slot_bytes(credit.resident) - live_record_bytes(),
+			floor * quic.STREAM_STORE_STRIDE,
+		)
+		testing.expectf(t, live_config_valid(alone), "a send floor of %d alone", floor)
+
+		shaped: [4]budget.Block_Pool
+		backed := credit_config(&shaped, 15 * 1024, 9, 4)
+		backed.send_floor_blocks = floor
+		shaped[2].block_bytes = live_slot_bytes(live_credit(backed).resident)
+		credit = live_credit(backed)
+		resident := quic.Stream_Resident{blocks = 41, ring_groups = 4, send_blocks = floor}
+		testing.expect_value(t, credit.resident, resident)
+		testing.expect_value(t, quic.stream_resident_backs(credit.resident), true)
+		testing.expect_value(
+			t,
+			live_slot_bytes(credit.resident) - live_record_bytes(),
+			85_504 + floor * quic.STREAM_STORE_STRIDE,
+		)
+		testing.expectf(t, live_config_valid(backed), "a send floor of %d with a resident part", floor)
+	}
+
+	pools: [4]budget.Block_Pool
+	valid := credit_config(&pools, 0, 0, 0)
+	valid.send_floor_blocks = 4
+	pools[2].block_bytes = live_slot_bytes(live_credit(valid).resident)
+	testing.expect(t, live_config_valid(valid))
+	negative := valid
+	negative.send_floor_blocks = -1
+	testing.expect(t, !live_config_valid(negative), "a negative send floor")
+	most := valid
+	most.send_floor_blocks = MAX_SEND_FLOOR_BLOCKS
+	pools[2].block_bytes = live_slot_bytes(live_credit(most).resident)
+	testing.expect(t, live_config_valid(most), "the largest send floor")
+	most.send_floor_blocks = MAX_SEND_FLOOR_BLOCKS + 1
+	pools[2].block_bytes = live_slot_bytes(live_credit(most).resident)
+	testing.expect(t, !live_config_valid(most), "a send floor past what a connection sends from")
+	pools[2].block_bytes = live_slot_bytes(live_credit(valid).resident)
+	storeless := valid
+	storeless.stream_store = {}
+	testing.expect(t, !live_config_valid(storeless), "a send floor without a stream store")
+	slotless := valid
+	slotless.connection_pool = nil
+	testing.expect(t, !live_config_valid(slotless), "a send floor without a connection slot")
+	cramped := valid
+	pools[2].block_bytes -= budget.BLOCK_ALIGNMENT
+	testing.expect(t, !live_config_valid(cramped), "a connection slot too small for the send floor")
+	ringless := valid
+	pools[2].block_bytes += budget.BLOCK_ALIGNMENT
+	ringless.stream_store.rings = nil
+	ringless.stream_store.extensions = nil
+	testing.expect(t, live_config_valid(ringless), "a send floor alone needs no ring groups of its own")
+}

@@ -164,8 +164,10 @@ pool_test_listen :: proc(
 	store: ^tls.Certificate,
 	blocks: ^Pool_Test_Blocks,
 	shape := Credit_Test_Shape{},
+	send_floor := 0,
 ) -> int {
 	server.listener.config = listener_config_default()
+	server.listener.config.send_floor_blocks = send_floor
 	server.listener.config.resident_window_bytes = shape.window
 	server.listener.config.resident_request_streams = shape.requests
 	server.listener.config.resident_uni_streams = shape.uni
@@ -534,11 +536,12 @@ Credit_Test_Result :: struct {
 	alive:         int,
 }
 
-credit_test_resident :: proc(shape: Credit_Test_Shape) -> quic.Stream_Resident {
+credit_test_resident :: proc(shape: Credit_Test_Shape, send_floor := 0) -> quic.Stream_Resident {
 	config := Live_Config {
 		resident_window_bytes    = shape.window,
 		resident_request_streams = shape.requests,
 		resident_uni_streams     = shape.uni,
+		send_floor_blocks        = send_floor,
 	}
 
 	return live_credit(config).resident
@@ -935,4 +938,305 @@ h3_a_connection_adopted_without_a_block_to_send_from_waits_for_one :: proc(t: ^t
 	testing.expect_value(t, budget.block_pool_out(&blocks.connections), 0)
 	testing.expect_value(t, budget.block_pool_out(&blocks.streams), 0)
 	testing.expect_value(t, budget.block_pool_out(&blocks.rings), 0)
+}
+
+FLOOR_TEST_HOLDERS :: quic.STREAM_STORE_SHARE + 1
+FLOOR_TEST_PEERS :: FLOOR_TEST_HOLDERS + 1
+FLOOR_TEST_STREAMS :: 3
+FLOOR_TEST_REQUESTS :: 32
+FLOOR_TEST_WAIT :: POOL_TEST_NEWCOMER_WAIT
+FLOOR_TEST_STREAM :: 4
+
+Floor_Test :: struct {
+	floor:    int,
+	backed:   bool,
+	store:    ^tls.Certificate,
+	blocks:   ^Pool_Test_Blocks,
+	server:   ^Abuse_Server,
+	roots:    ^tls.Cert_Pool,
+	pools:    [FLOOR_TEST_PEERS]^Pool,
+	clients:  [FLOOR_TEST_PEERS]^Client,
+	driven:   [2]^Client,
+	driven_n: int,
+	asked:    int,
+	answered: bool,
+	newcomer: Pool_Test_Newcomer,
+	arriving: ^thread.Thread,
+}
+
+floor_test_open :: proc(t: ^testing.T, shape: Credit_Test_Shape, floor: int) -> ^Floor_Test {
+	x := new(Floor_Test)
+	x.floor = floor
+	x.backed = shape.window != 0
+	x.store = retry_test_store(t)
+	x.blocks = pool_test_blocks(FLOOR_TEST_REQUESTS, credit_test_resident(shape, floor), FLOOR_TEST_PEERS + 1)
+	x.server = new(Abuse_Server)
+	x.newcomer.port = pool_test_listen(t, x.server, x.store, x.blocks, shape, floor)
+	x.roots = abuse_roots()
+	x.newcomer.roots = x.roots
+	worker := thread.create_and_start_with_poly_data(x.server, abuse_worker, context)
+
+	for &pool, index in x.pools {
+		pool = new(Pool)
+		r := abuse_request(pool, x.newcomer.port, x.roots)
+		testing.expectf(t, r.error == .None && r.status == .OK, "setup %d: %v %d", index, r.error, r.status)
+		x.clients[index] = abuse_client(pool)
+		assert(x.clients[index] != nil)
+		assert(net.set_blocking(x.clients[index].socket, false) == nil)
+	}
+
+	sync.atomic_store(&x.server.stop, true)
+	thread.join(worker)
+	thread.destroy(worker)
+	pool_test_handover(x.blocks)
+	x.driven[0] = x.clients[0]
+	x.driven_n = 1
+
+	for _ in 0 ..< CREDIT_TEST_STEPS {
+		credit_test_step(x.server, x.clients[:])
+	}
+
+	return x
+}
+
+floor_test_release :: proc(x: ^Floor_Test, from: int) {
+	for &pool in x.pools[from:] {
+		if pool == nil {
+			continue
+		}
+
+		pool_close(pool)
+		free(pool)
+		pool = nil
+	}
+}
+
+floor_test_arrived :: proc(x: ^Floor_Test) {
+	if x.arriving == nil {
+		return
+	}
+
+	thread.join(x.arriving)
+	thread.destroy(x.arriving)
+	x.arriving = nil
+	c := abuse_client(x.newcomer.pool)
+
+	if c == nil {
+		return
+	}
+
+	assert(net.set_blocking(c.socket, false) == nil)
+	x.driven[x.driven_n] = c
+	x.driven_n += 1
+}
+
+floor_test_close :: proc(t: ^testing.T, x: ^Floor_Test) {
+	floor_test_arrived(x)
+	floor_test_release(x, 0)
+
+	if x.newcomer.pool != nil {
+		pool_close(x.newcomer.pool)
+		free(x.newcomer.pool)
+	}
+
+	x.driven_n = 0
+	testing.expect(t, floor_test_until(x, floor_test_reaped), "the connections were not reaped")
+	testing.expect_value(t, budget.block_pool_out(&x.blocks.connections), 0)
+	testing.expect_value(t, budget.block_pool_out(&x.blocks.streams), 0)
+	testing.expect_value(t, budget.block_pool_out(&x.blocks.rings), 0)
+	testing.expect_value(t, x.server.listener.credit, quic.Credit_Stats{})
+	listener_close(&x.server.listener)
+	abuse_roots_free(x.roots)
+	pool_test_blocks_free(x.blocks)
+	tls.certificate_destroy(x.store)
+	free(x.server)
+	free(x)
+}
+
+floor_test_step :: proc(x: ^Floor_Test) {
+	scratch: [512]u8
+	credit_test_step(x.server, x.driven[:x.driven_n])
+
+	if x.clients[0] == nil || x.pools[0] == nil {
+		return
+	}
+
+	for !x.answered {
+		got, fin, failed := quic.read(&x.clients[0].transport, FLOOR_TEST_STREAM, scratch[:])
+		x.answered = fin && failed == .None
+
+		if failed != .None || got == 0 {
+			break
+		}
+	}
+}
+
+floor_test_until :: proc(x: ^Floor_Test, reached: proc(x: ^Floor_Test) -> bool) -> bool {
+	started := time.tick_now()
+
+	for !reached(x) {
+		if time.tick_since(started) > 2 * FLOOR_TEST_WAIT {
+			return false
+		}
+
+		floor_test_step(x)
+		thread.yield()
+	}
+
+	return true
+}
+
+floor_test_reaped :: proc(x: ^Floor_Test) -> bool {
+	return budget.block_pool_out(&x.blocks.connections) == 0
+}
+
+floor_test_full :: proc(x: ^Floor_Test) -> bool {
+	return budget.block_pool_out(&x.blocks.streams) == POOL_TEST_STREAM_BLOCKS
+}
+
+floor_test_asked :: proc(x: ^Floor_Test) -> bool {
+	return sync.atomic_load(&x.server.calls) >= x.asked
+}
+
+floor_test_served :: proc(x: ^Floor_Test) -> bool {
+	return x.answered && (!x.backed || sync.atomic_load(&x.newcomer.done))
+}
+
+floor_test_light :: proc(x: ^Floor_Test, skip: ^Live) -> ^Live {
+	for c in x.server.listener.peers {
+		p := live_of(c)
+
+		if p == nil || !p.adopted || p.dead || p == skip {
+			continue
+		}
+
+		if p.transport.streams.held[quic.Direction.Send] > x.floor {
+			continue
+		}
+
+		return p
+	}
+
+	return nil
+}
+
+floor_test_home :: proc(x: ^Floor_Test) -> bool {
+	first := floor_test_light(x, nil)
+	second := floor_test_light(x, first)
+
+	for p in ([2]^Live{first, second}) {
+		if p != nil && p.transport.streams.send_n != x.floor {
+			return false
+		}
+	}
+
+	return first != nil && (!x.backed || second != nil)
+}
+
+floor_test_empty :: proc(t: ^testing.T, x: ^Floor_Test) {
+	for c in x.clients[1:] {
+		for stream in 1 ..= FLOOR_TEST_STREAMS {
+			testing.expect(t, abuse_get(c, u64(stream) << 2, "/big"), "a holder could not queue its request")
+		}
+
+		abuse_flush(c)
+	}
+
+	testing.expect(t, floor_test_until(x, floor_test_full), "the holders did not empty the store")
+	testing.expect_value(t, budget.block_pool_out(&x.blocks.streams), POOL_TEST_STREAM_BLOCKS)
+}
+
+floor_test_ask :: proc(t: ^testing.T, x: ^Floor_Test) {
+	x.asked = sync.atomic_load(&x.server.calls) + 1
+	testing.expect(t, abuse_get(x.clients[0], FLOOR_TEST_STREAM, "/"), "the victim could not queue its request")
+
+	if !x.backed {
+		return
+	}
+
+	x.asked += 1
+	x.newcomer.pool = new(Pool)
+	x.arriving = thread.create_and_start_with_poly_data(&x.newcomer, pool_test_newcomer, context)
+}
+
+floor_test_said :: proc(t: ^testing.T, x: ^Floor_Test, p: ^Live) {
+	for out in ([3]^Out_Stream{&p.control, &p.encoder, &p.decoder}) {
+		testing.expectf(t, out.n > 0 && out.sent == out.n, "stream %d: %d of %d octets written", out.id, out.sent, out.n)
+	}
+
+	testing.expect_value(t, p.transport.streams.send_n, x.floor)
+	testing.expect_value(t, p.transport.streams.held[quic.Direction.Send], 0)
+	testing.expect_value(t, p.transport.streams.lent, 0)
+}
+
+floor_test_serves :: proc(t: ^testing.T, shape: Credit_Test_Shape, floor: int) {
+	x := floor_test_open(t, shape, floor)
+	defer floor_test_close(t, x)
+	peers := FLOOR_TEST_PEERS + int(x.backed)
+	floor_test_empty(t, x)
+	victim := floor_test_light(x, nil)
+
+	if !testing.expect(t, victim != nil, "no connection was left without blocks of the store") {
+		return
+	}
+
+	floor_test_ask(t, x)
+
+	if floor == 0 {
+		testing.expect(t, floor_test_until(x, floor_test_asked), "the requests did not reach the handler")
+
+		for _ in 0 ..< CREDIT_TEST_STEPS {
+			floor_test_step(x)
+		}
+
+		testing.expect(t, !x.answered, "a response left a connection that had no block to send from")
+		testing.expect(t, !sync.atomic_load(&x.newcomer.done), "a newcomer was answered without a block to send from")
+		testing.expect_value(t, budget.block_pool_out(&x.blocks.streams), POOL_TEST_STREAM_BLOCKS)
+		testing.expect_value(t, abuse_held(&x.server.listener), peers)
+
+		if late := floor_test_light(x, victim); x.backed && testing.expect(t, late != nil, "the newcomer is gone") {
+			testing.expect_value(t, late.control.sent, 0)
+		}
+
+		floor_test_release(x, 1)
+		testing.expect(t, floor_test_until(x, floor_test_served), "no response once the store had blocks again")
+		floor_test_arrived(x)
+		return
+	}
+
+	testing.expectf(t, floor_test_until(x, floor_test_served), "floor %d: no response from blocks of its own", floor)
+	floor_test_arrived(x)
+	testing.expectf(t, floor_test_until(x, floor_test_home), "floor %d: the blocks to send from did not come back", floor)
+	testing.expect_value(t, budget.block_pool_out(&x.blocks.streams), POOL_TEST_STREAM_BLOCKS)
+	testing.expect_value(t, abuse_held(&x.server.listener), peers)
+	floor_test_said(t, x, victim)
+
+	if !x.backed {
+		return
+	}
+
+	result := &x.newcomer.result
+	testing.expectf(t, result.error == .None && result.status == .OK, "the newcomer: %v %d", result.error, result.status)
+
+	if late := floor_test_light(x, victim); testing.expect(t, late != nil, "the newcomer is gone") {
+		floor_test_said(t, x, late)
+	}
+}
+
+@(test)
+h3_a_connection_answers_from_its_send_floor_when_the_store_is_empty :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 300 * time.Second)
+
+	for floor in ([]int{0, 1, 4}) {
+		floor_test_serves(t, CREDIT_TEST_M_ALONE, floor)
+	}
+}
+
+@(test)
+h3_a_send_floor_serves_a_connection_that_grants_what_was_always_advertised :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 300 * time.Second)
+
+	for floor in ([]int{0, 1, 4}) {
+		floor_test_serves(t, Credit_Test_Shape{}, floor)
+	}
 }
