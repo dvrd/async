@@ -2138,8 +2138,8 @@ early_tls_round :: proc(
 	if dialed != nil {
 		return .Lost, 0, fmt.tprintf("dial: %v", dialed)
 	}
-	_ = net.set_option(socket, .Receive_Timeout, 10 * time.Second)
-	_ = net.set_option(socket, .Send_Timeout, 10 * time.Second)
+	_ = net.set_option(socket, .Receive_Timeout, UC_GUARD)
+	_ = net.set_option(socket, .Send_Timeout, UC_GUARD)
 	transport := new(net.TCP_Connection, allocator)
 	defer free(transport, allocator)
 	transport.socket = socket
@@ -2154,7 +2154,7 @@ early_tls_round :: proc(
 		return .Lost, 0, fmt.tprintf("client: %v", error)
 	}
 	defer tls.conn_close(conn)
-	if error := tls.handshake_until(conn, time.time_add(time.now(), 10 * time.Second)); error != nil {
+	if error := tls.handshake_until(conn, time.time_add(time.now(), UC_GUARD)); error != nil {
 		return .Lost, 0, fmt.tprintf("handshake: %v", error)
 	}
 	if _, error := tls.write(conn, transmute([]u8)head); error != nil {
@@ -2190,9 +2190,11 @@ early_tls_round :: proc(
 	return early_outcome(string(answer[:]), status, expected, failed), len(answer), fmt.tprintf("%v", failure)
 }
 
+US_EARLY_TLS_GUARD :: 2 * US_EARLY_ROUNDS * UC_GUARD
+
 @(test)
 server_https1_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 90 * time.Second)
+	testing.set_fail_timeout(t, US_EARLY_TLS_GUARD)
 	r: async.Runtime
 	us_runtime(&r)
 	app := new(US_App, runtime.heap_allocator())
