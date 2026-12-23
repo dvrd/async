@@ -905,7 +905,7 @@ a_fixed_pools_waiter_never_misses_a_block_given_meanwhile :: proc(t: ^testing.T)
 	Race :: struct {
 		pool:   Block_Pool,
 		waiter: Block_Waiter,
-		woken:  sync.Sema,
+		wakes:  int,
 		go_:    sync.Sema,
 		given:  sync.Sema,
 		block:  [^]u8,
@@ -923,33 +923,30 @@ a_fixed_pools_waiter_never_misses_a_block_given_meanwhile :: proc(t: ^testing.T)
 	assert(block_pool_init_fixed(&race.pool, region, 64, 1, nil) == .None)
 	race.waiter.user = race
 	race.waiter.wake = proc(user: rawptr) -> bool {
-		sync.sema_post(&(cast(^Race)user).woken)
+		sync.atomic_add(&(cast(^Race)user).wakes, 1)
 		return true
 	}
 	giver := thread.create_and_start_with_poly_data(race, proc(r: ^Race) {
-		for sync.sema_wait_with_timeout(&r.go_, BLOCK_RACE_TIMEOUT) {
+		for {
+			sync.sema_wait(&r.go_)
 			if sync.atomic_load(&r.done) do return
 			block_give(&r.pool, r.block)
 			sync.sema_post(&r.given)
 		}
 	})
-	give :: proc(r: ^Race) -> bool {
+	give :: proc(r: ^Race) {
 		sync.sema_post(&r.go_)
-		return sync.sema_wait_with_timeout(&r.given, BLOCK_RACE_TIMEOUT)
+		sync.sema_wait(&r.given)
 	}
 	for iteration in 0 ..< BLOCK_RACE_ITERATIONS {
 		at := Give_At(iteration % len(Give_At))
 		block, error := block_take(&race.pool)
 		assert(error == nil)
 		race.block = block
-		if at == .Before_Look {
-			if !testing.expectf(t, give(race), "%v: the giver did not give", at) do break
-		}
+		if at == .Before_Look do give(race)
 		found := block_pool_ready(&race.pool, 1)
 		if !testing.expectf(t, found == (at == .Before_Look), "%v: found %v", at, found) do break
-		if at == .Before_Queueing {
-			if !testing.expectf(t, give(race), "%v: the giver did not give", at) do break
-		}
+		if at == .Before_Queueing do give(race)
 		if at == .Before_Queueing {
 			queued := block_pool_wait(&race.pool, &race.waiter, 1)
 			message := "%v: queued, though the block given meanwhile is back: its wake is lost"
@@ -960,8 +957,9 @@ a_fixed_pools_waiter_never_misses_a_block_given_meanwhile :: proc(t: ^testing.T)
 			if !testing.expectf(t, queued, "%v: not queued while the block is out", at) do break
 		}
 		if at == .After_Queueing {
-			if !testing.expectf(t, give(race), "%v: the giver did not give", at) do break
-			woken := sync.sema_wait_with_timeout(&race.woken, BLOCK_RACE_TIMEOUT)
+			wakes := sync.atomic_load(&race.wakes)
+			give(race)
+			woken := sync.atomic_load(&race.wakes) == wakes + 1
 			if !testing.expectf(t, woken, "%v: the give did not wake the waiter", at) do break
 		}
 		block_pool_wait_end(&race.pool, &race.waiter)
@@ -977,7 +975,6 @@ a_fixed_pools_waiter_never_misses_a_block_given_meanwhile :: proc(t: ^testing.T)
 }
 
 BLOCK_RACE_ITERATIONS :: 3000
-BLOCK_RACE_TIMEOUT :: time.Second
 
 block_test_lock_awaited :: proc(lock: ^sync.Mutex) -> bool {
 	return sync.atomic_load(&lock.impl.mutex.state) == .Waiting
