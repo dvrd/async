@@ -1240,3 +1240,210 @@ h3_a_send_floor_serves_a_connection_that_grants_what_was_always_advertised :: pr
 		floor_test_serves(t, Credit_Test_Shape{}, floor)
 	}
 }
+
+TICKET_TEST_S :: Credit_Test_Shape{4 * 1024, 1, 4, 1}
+TICKET_TEST_WAIT :: 30 * time.Second
+
+Ticket_Test_Stage :: struct {
+	shape:    Credit_Test_Shape,
+	accepted: bool,
+}
+
+Ticket_Test_Seen :: struct {
+	window:  u64,
+	streams: [2]u64,
+	peers:   int,
+}
+
+ticket_test_hook :: proc(f: ^E2E) {
+	seen := cast(^Ticket_Test_Seen)f.hook_data
+
+	for c in f.listener.peers {
+		p := live_of(c)
+
+		if p == nil || !quic.established(&p.transport) {
+			continue
+		}
+
+		credit := &p.transport.credit
+		seen.window = credit.window
+		seen.streams[0] = p.transport.recv_streams[0] - credit.reaped[0]
+		seen.streams[1] = p.transport.recv_streams[1] - credit.reaped[2]
+		seen.peers += 1
+	}
+}
+
+ticket_test_window :: proc(shape: Credit_Test_Shape) -> u64 {
+	if shape.window == 0 {
+		return RECEIVE_CONNECTION_WINDOW
+	}
+
+	return u64(shape.window)
+}
+
+ticket_test_streams :: proc(shape: Credit_Test_Shape) -> [2]u64 {
+	if shape.window == 0 {
+		return {REQUEST_STREAMS, PEER_UNI_STREAMS}
+	}
+
+	return {u64(shape.requests), u64(shape.uni)}
+}
+
+ticket_test_fresh :: proc(cache: ^tls.Session_Cache, used: []u8, window: u64) -> bool {
+	session := tls.session_cache_lookup(cache, "synthetic.invalid", time.now())
+
+	if session == nil {
+		return false
+	}
+
+	if string(session.ticket[:session.ticket_len]) == string(used) {
+		return false
+	}
+
+	if session.quic_profile_len != EARLY_PROFILE_SIZE {
+		return false
+	}
+
+	return early_get64(session.quic_profile[3 * 8:]) == window
+}
+
+@(test)
+h3_a_ticket_that_remembers_more_credit_carries_no_early_data :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 180 * time.Second)
+	keys: tls.Server_Ticket_Keys
+	assert(tls.server_ticket_keys_init(&keys) == nil)
+	defer tls.server_ticket_keys_close(&keys)
+	replay: tls.Anti_Replay
+	assert(tls.anti_replay_init(&replay) == nil)
+	defer tls.anti_replay_close(&replay)
+	early := tls.Server_Early_Data_Config {
+		replay  = &replay,
+		max_age = 10 * time.Second,
+	}
+	tickets := tls.Server_Ticket_Config {
+		keys         = &keys,
+		lifetime     = time.Hour,
+		policy_epoch = 1,
+		early_data   = &early,
+	}
+	cache := new(tls.Session_Cache)
+	defer free(cache)
+	defer tls.session_cache_clear(cache)
+	result := new(Client_Result)
+	defer free(result)
+	used := make([]u8, tls.SESSION_TICKET_MAX)
+	defer delete(used)
+	used_len := 0
+	port := 0
+	stages := [?]Ticket_Test_Stage {
+		{{}, false},
+		{CREDIT_TEST_M_ALONE, false},
+		{CREDIT_TEST_M_ALONE, true},
+		{TICKET_TEST_S, false},
+		{CREDIT_TEST_M_ALONE, true},
+		{{}, true},
+	}
+
+	for stage, index in stages {
+		blocks := pool_test_blocks(8, credit_test_resident(stage.shape))
+		defer pool_test_blocks_free(blocks)
+		seen := new(Ticket_Test_Seen)
+		defer free(seen)
+		f := new(E2E)
+		defer free(f)
+		f.hook = ticket_test_hook
+		f.hook_data = seen
+		config := listener_config_default()
+		config.endpoint.port = port
+		config.tickets = &tickets
+		config.early_request_policy = e2e_early_policy
+		config.resident_window_bytes = stage.shape.window
+		config.resident_request_streams = stage.shape.requests
+		config.resident_uni_streams = stage.shape.uni
+		config.max_request_streams = stage.shape.most_requests
+		config.request_pool = &blocks.pool
+		config.page_pool = &blocks.pages
+		config.stream_store = {
+			pool       = &blocks.streams,
+			base       = raw_data(blocks.stream_region),
+			blocks     = POOL_TEST_STREAM_BLOCKS,
+			rings      = &blocks.rings,
+			extensions = &blocks.extensions,
+			flights    = &blocks.flights,
+		}
+		config.connection_pool = &blocks.connections
+
+		if !e2e_start(t, f, config) {
+			return
+		}
+
+		port = f.port
+		pool := new(Pool)
+		defer free(pool)
+		e2e_exchange(
+			f,
+			pool,
+			{method = "GET", target = "/fix/300", session_cache = cache, early_data = true},
+			TICKET_TEST_WAIT,
+			result,
+		)
+		testing.expectf(
+			t,
+			result.error == .None && result.status == .OK && result.body_len == 300,
+			"stage %d: %v %q status %d, %d octets",
+			index,
+			result.error,
+			e2e_reason(result),
+			result.status,
+			result.body_len,
+		)
+		testing.expectf(
+			t,
+			result.resumed == (index > 0) && result.early_sent == (index > 0),
+			"stage %d: resumed %v, early data sent %v",
+			index,
+			result.resumed,
+			result.early_sent,
+		)
+		testing.expectf(
+			t,
+			result.early_accepted == stage.accepted,
+			"stage %d: early data accepted %v",
+			index,
+			result.early_accepted,
+		)
+		window := ticket_test_window(stage.shape)
+		until := time.tick_add(time.tick_now(), TICKET_TEST_WAIT)
+
+		for !ticket_test_fresh(cache, used[:used_len], window) && time.tick_diff(time.tick_now(), until) > 0 {
+			e2e_pump(pool)
+			time.sleep(time.Millisecond)
+		}
+
+		fresh := testing.expectf(
+			t,
+			ticket_test_fresh(cache, used[:used_len], window),
+			"stage %d: no ticket of this listener's limits reached the cache",
+			index,
+		)
+		sync.lock(&f.lock)
+		granted := seen^
+		early_calls := f.early_calls
+		deaths := f.death_count
+		sync.unlock(&f.lock)
+		testing.expectf(t, granted.peers > 0, "stage %d: the listener saw no connection", index)
+		testing.expect_value(t, granted.window, window)
+		testing.expect_value(t, granted.streams, ticket_test_streams(stage.shape))
+		testing.expect_value(t, early_calls, 1 if stage.accepted else 0)
+		testing.expectf(t, deaths == 0, "stage %d: the server ended a connection: %v", index, f.deaths[:deaths])
+		pool_close(pool)
+		e2e_stop(f)
+
+		if !fresh {
+			return
+		}
+
+		session := tls.session_cache_lookup(cache, "synthetic.invalid", time.now())
+		used_len = copy(used, session.ticket[:session.ticket_len])
+	}
+}
