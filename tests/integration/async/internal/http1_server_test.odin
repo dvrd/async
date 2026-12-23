@@ -582,7 +582,7 @@ h1_server_slow_handler_does_not_time_out_a_buffered_pipelined_request :: proc(t:
 	defer free(f, runtime.heap_allocator())
 	f.status, f.length, f.body = 200, -2, "hello"
 	f.slow_first = 300 * time.Millisecond
-	f.config = {idle_timeout = 100 * time.Millisecond, head_timeout = 100 * time.Millisecond}
+	f.config = h1_server_test_far_timeouts({head_timeout = 100 * time.Millisecond})
 	f.queued = "GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\nHost: a\r\n\r\n"
 	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
 		response := "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello"
@@ -602,7 +602,7 @@ h1_server_head_timeout_of_a_partly_buffered_pipelined_request_starts_after_a_slo
 	defer free(f, runtime.heap_allocator())
 	f.status, f.length, f.body = 200, -2, "hello"
 	f.slow_first = 3 * HEAD_TIMEOUT
-	f.config = {idle_timeout = HEAD_TIMEOUT, head_timeout = HEAD_TIMEOUT}
+	f.config = h1_server_test_far_timeouts({head_timeout = HEAD_TIMEOUT})
 	f.queued = "GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\n"
 	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
 		h1_server_test_guard_reads(client)
@@ -1619,8 +1619,9 @@ h1_server_head_timeout_answers_408_inside_the_request_line :: proc(t: ^testing.T
 	f := new(Fixture, runtime.heap_allocator())
 	defer free(f, runtime.heap_allocator())
 	f.status = 200
-	f.config = {head_timeout = 100 * time.Millisecond}
+	f.config = h1_server_test_far_timeouts({head_timeout = 100 * time.Millisecond})
 	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		h1_server_test_guard_reads(client)
 		send_all(client, "GET /par")
 		buffer: [256]u8
 		got := read_to_end(client, buffer[:])
@@ -1727,7 +1728,10 @@ h1_server_idle_timeout_closes_silently :: proc(t: ^testing.T) {
 	f := new(Fixture, runtime.heap_allocator())
 	defer free(f, runtime.heap_allocator())
 	f.status, f.length, f.body = 200, -2, "ok"
-	f.config = {idle_timeout = 100 * time.Millisecond, head_timeout = time.Hour, body_timeout = time.Hour, write_timeout = time.Hour}
+	f.config = h1_server_test_far_timeouts({})
+	f.on_request = proc(c: ^H1_Server) {
+		c._config.idle_timeout = 100 * time.Millisecond
+	}
 	f.queued = "GET / HTTP/1.1\r\nHost: a\r\n\r\n"
 	@(static) start: time.Tick
 	@(static) elapsed: time.Duration
@@ -2295,7 +2299,11 @@ h1_server_idle_and_head_timers_pause_during_a_request :: proc(t: ^testing.T) {
 	f := new(Fixture, runtime.heap_allocator())
 	defer free(f, runtime.heap_allocator())
 	f.status, f.length, f.body, f.hold = 200, -2, "ok", true
-	f.config = {idle_timeout = 100 * time.Millisecond, head_timeout = 100 * time.Millisecond}
+	f.config = h1_server_test_far_timeouts({})
+	f.on_request = proc(c: ^H1_Server) {
+		c._idle = deadline_after(c._runtime, 100 * time.Millisecond)
+		c._head = deadline_after(c._runtime, 100 * time.Millisecond)
+	}
 	f.queued = "GET /held HTTP/1.1\r\nHost: a\r\n\r\n"
 	@(static) fixture: ^Fixture
 	fixture = f
