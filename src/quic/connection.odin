@@ -2773,7 +2773,11 @@ stream_fits_recv :: proc(
 		return true, false
 	}
 
-	if !(f.id % 2 == u64(c.role) && f.id & 2 != 0) {
+	if f.id % 2 == u64(c.role) && f.id & 2 != 0 {
+		return true, false
+	}
+
+	{
 		credit := c.model.max_stream_data_recv
 
 		if buf != nil && buf.recv_credit != 0 {

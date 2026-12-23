@@ -735,6 +735,22 @@ credit_a_connection_without_a_resident_part_takes_no_lease_for_limits_set_after_
 }
 
 @(test)
+credit_a_frame_on_a_send_only_stream_reaches_the_check_that_refuses_it :: proc(t: ^testing.T) {
+	f: Credit_Fixture
+	credit_fixture(&f, {blocks = 30, ring_groups = 4}, 16, 3)
+	defer credit_fixture_destroy(&f)
+	c := f.c
+	c.role = .Server
+	testing.expect_value(t, credit_setup(&f, CREDIT_WINDOW, {4, 4}), Connection_Error.None)
+	defer pool_release(c)
+	need := 0
+	rings: Ring_Need
+	octet := [1]u8{1}
+	fits, beyond := stream_fits_recv(c, {id = 3, offset = 1 << 20, data = octet[:]}, &need, &rings)
+	testing.expect(t, fits && !beyond, "the packet is applied, and the frame ends the connection")
+}
+
+@(test)
 credit_a_connection_opens_its_own_streams_in_ring_groups_its_limits_fill :: proc(t: ^testing.T) {
 	f: Credit_Fixture
 	credit_fixture(&f, {blocks = credit_need(CREDIT_WINDOW, 9), ring_groups = 3}, 16, 3)
