@@ -1172,6 +1172,8 @@ pending_datagram :: proc(pending: ^Pending_Datagram) -> []u8 {
 		return pending.large[:pending.n]
 	}
 
+	assert(pending.n == 0 || pending.bytes != nil, "a waiting datagram has no buffer")
+
 	return pending.bytes[:pending.n]
 }
 
@@ -1181,7 +1183,8 @@ pending_release :: proc(pending: ^Pending_Datagram) {
 		pending.large = nil
 	}
 
-	pending_settle(pending, true)
+	pending.n = 0
+	pending_settle(pending)
 }
 
 pending_hold :: proc(pending: ^Pending_Datagram) -> bool {
@@ -1214,10 +1217,10 @@ pending_hold :: proc(pending: ^Pending_Datagram) -> bool {
 	return true
 }
 
-pending_settle :: proc(pending: ^Pending_Datagram, always := false) {
+pending_settle :: proc(pending: ^Pending_Datagram) {
 	held := pending.bytes
 
-	if held == nil || pending.n > 0 && !always {
+	if held == nil || pending.n > 0 {
 		return
 	}
 

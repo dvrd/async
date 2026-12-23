@@ -94,6 +94,7 @@ What it does not close: 64 stalled handshakes a second (128 / 2 s) still fill a 
 - An HTTP/3 pool closes a lane that has been draining for `POOL_DRAIN_PATIENCE`, whatever it still retains, and a lane drops its client certificate pointers once authenticated (`tls.Quic_Session_Scope` can carry a precomputed client identity).
 - An HTTP/2 tunnel released from inside a tunnel step is freed when the pass ends.
 - `quic.stream_send_room` counts the blocks the shared part of a sharded stream store holds, not only what its worker holds (`budget.block_pool_reach`, new): it reported the worker's own blocks, or the one batch of 16 it fetches once those are used, however much the shared part held.
+- An HTTP/3 server connection closed while a datagram the socket had refused still waited kept that datagram's length without its buffer, and a later flush copied from a nil pointer and ended the process (since v0.14.0; seen when a connection's idle timer expired between two passes). `http3.pending_release` now leaves no datagram waiting, and `http3.pending_settle` loses its `always` parameter.
 
 ## v0.16.0
 

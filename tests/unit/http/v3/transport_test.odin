@@ -812,6 +812,73 @@ h3_pending_holds_a_large_datagram_in_a_buffer_taken_when_needed :: proc(t: ^test
 }
 
 @(test)
+h3_pending_release_leaves_no_datagram_waiting :: proc(t: ^testing.T) {
+	small: [54]u8
+	large: [PENDING_INLINE + 100]u8
+
+	for refused in ([2][]u8{small[:], large[:]}) {
+		pending := Pending_Datagram {
+			n         = len(refused),
+			allocator = context.allocator,
+		}
+		udp_keep_pending(&pending, refused)
+		testing.expect_value(t, len(pending_datagram(&pending)), len(refused))
+
+		pending_release(&pending)
+		testing.expect(t, pending.bytes == nil && pending.large == nil, "the buffer is given back")
+
+		if !testing.expect_value(t, pending.n, 0) {
+			continue
+		}
+
+		testing.expect(t, udp_flush(net.UDP_Socket(-1), &pending), "nothing is left to send")
+	}
+}
+
+REFUSED_LIVE_IDLE :: 3_000
+
+refused_datagram_live_open :: proc(t: ^testing.T, s: ^Server) -> ^Live {
+	p := scheduled_live_open(s, REFUSED_LIVE_IDLE)
+	p.installed = true
+	p.release_reason = .Connection
+	p.pending_output.allocator = context.allocator
+	assert(qpack_transport_init(&p.qpack, &p.enc, &p.dec, {}) == nil)
+	refused: [54]u8
+
+	turn_at(100 * quic.MICROS)
+	send_fault, send_fault_sends = .Would_Block, max(int) / 2
+	submitted := udp_submit_as(p.socket, &p.pending_output, refused[:], p.peer, .Not_ECT, nil, false, false)
+	testing.expect(t, submitted, "a refused datagram waits")
+	testing.expect_value(t, p.pending_output.n, len(refused))
+
+	return p
+}
+
+idle_expiry_between_passes :: proc(t: ^testing.T, s: ^Server, p: ^Live) {
+	turn_at(REFUSED_LIVE_IDLE * quic.MICROS)
+	s.have_socket = true
+	_, _, _ = listener_next_due(s)
+	s.have_socket = false
+	testing.expect(t, p.transport.idle_expired, "reading the timers between passes expires the connection")
+	testing.expect(t, !p.dead, "a pass retires the connection")
+}
+
+@(test)
+h3_held_pass_sends_no_datagram_of_a_connection_expired_between_passes :: proc(t: ^testing.T) {
+	tick, wall := quic.turn_begin()
+	defer quic.turn_end(tick, wall)
+	defer send_fault_sends = 0
+	s := scheduled_server_open(1)
+	defer scheduled_server_close(s)
+	p := refused_datagram_live_open(t, s)
+	idle_expiry_between_passes(t, s, p)
+
+	server_received(s, true)
+	server_service(&s.ln, true)
+	testing.expect(t, s.peers[0] == nil, "the pass retires the expired connection")
+}
+
+@(test)
 h3_probe_send_failures_tell_room_from_size :: proc(t: ^testing.T) {
 	datagram: [2000]u8
 	transport := new(quic.Connection)
