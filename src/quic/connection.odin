@@ -885,7 +885,7 @@ read :: proc(c: ^Connection, id: u64, dst: []u8) -> (int, bool, Connection_Error
 			buf.recv_credit += u64(n)
 			max_data_mark(c)
 
-			if !stream_size_known(buf) {
+			if !stream_size_known(buf) && stream_credit_due(c, buf.recv_credit, n) {
 				buf.credit_dirty = true
 			}
 		}
@@ -2281,7 +2281,7 @@ reap :: proc(c: ^Connection) {
 		kind := int(b.id >> 1 & 1)
 
 		if credit, _ := recovery_stream_release(&c.model, b.id); credit > 0 {
-			max_data_mark(c)
+			max_data_owe(c)
 		}
 
 		c.credit.reaped[b.id & 3] += 1

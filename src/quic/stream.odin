@@ -4487,10 +4487,29 @@ max_data_told :: proc(c: ^Connection) -> u64 {
 	return max(c.max_data_sent, c.credit.floor.window)
 }
 
-max_data_mark :: proc(c: ^Connection) {
+max_data_owe :: proc(c: ^Connection) {
 	if c.model.recv_max_data > max_data_told(c) {
 		c.max_data_dirty = true
 	}
+}
+
+max_data_mark :: proc(c: ^Connection) {
+	told := max_data_told(c)
+	limit := c.model.recv_max_data
+
+	if limit > told && limit - told >= c.credit.window / 2 {
+		c.max_data_dirty = true
+	}
+}
+
+stream_credit_due :: proc(c: ^Connection, credit: u64, read: int) -> bool {
+	half := c.model.max_stream_data_recv / 2
+
+	if half == 0 {
+		return true
+	}
+
+	return (credit - u64(read)) / half != credit / half
 }
 
 credit_carries_data :: proc(c: ^Connection, limits: bool) -> bool {

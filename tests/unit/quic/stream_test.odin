@@ -3126,18 +3126,40 @@ stream_credit_packet_carries_the_connection_limit_once :: proc(t: ^testing.T) {
 }
 
 @(test)
-stream_connection_limit_already_sent_is_not_marked_again :: proc(t: ^testing.T) {
+stream_connection_limit_is_announced_once_half_a_window_was_read :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
 	c.credit.floor.window = 4096
+	c.credit.window = 4096
 	c.model.recv_max_data = 4096
-	max_data_mark(c)
+	max_data_owe(c)
 	testing.expect(t, !c.max_data_dirty, "the peer holds this limit from the handshake")
-	c.model.recv_max_data = 4097
+	c.model.recv_max_data = 4096 + 2047
+	max_data_mark(c)
+	testing.expect(t, !c.max_data_dirty, "the peer still holds more than half a window")
+	max_data_owe(c)
+	testing.expect(t, c.max_data_dirty, "credit a reaped stream gave back is announced at once")
+	c.max_data_dirty = false
+	c.model.recv_max_data = 4096 + 2048
 	max_data_mark(c)
 	testing.expect(t, c.max_data_dirty)
 	c.max_data_dirty = false
-	c.max_data_sent = 4097
+	c.max_data_sent = 4096 + 2048
 	max_data_mark(c)
+	max_data_owe(c)
 	testing.expect(t, !c.max_data_dirty, "a limit already sent is not marked again")
+}
+
+@(test)
+stream_credit_is_announced_when_a_read_crosses_half_a_stream_window :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	c.model.max_stream_data_recv = 1000
+	testing.expect(t, !stream_credit_due(c, 1000 + 499, 499))
+	testing.expect(t, stream_credit_due(c, 1000 + 500, 500))
+	testing.expect(t, !stream_credit_due(c, 1000 + 900, 400))
+	testing.expect(t, stream_credit_due(c, 1000 + 1001, 101))
+	testing.expect(t, stream_credit_due(c, 1000 + 2500, 2500))
+	c.model.max_stream_data_recv = 0
+	testing.expect(t, stream_credit_due(c, 1, 1))
 }

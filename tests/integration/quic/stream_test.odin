@@ -859,7 +859,9 @@ conn_http3_windows_hold_every_stream_full_at_unaligned_offsets :: proc(t: ^testi
 	for i in 0 ..< POOL_STREAMS {
 		n, _, e := quic.read(p.server, u64(4 * i), chunk[:])
 		testing.expect(t, n == POOL_LEAD && e == .None)
+		quic.find_buf(p.server, u64(4 * i)).credit_dirty = true
 	}
+	p.server.max_data_dirty = true
 	settle(t, p)
 
 	written: [POOL_STREAMS]int
@@ -968,6 +970,7 @@ conn_stream_credit_leaves_application_limited_alone :: proc(t: ^testing.T) {
 	settle(t, p)
 	rn, _, re = quic.read(p.client, 0, got[:])
 	testing.expect(t, rn == 3 && re == .None)
+	quic.find_buf(p.client, 0).credit_dirty = true
 	p.client.model.app_limited = false
 	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
 	sent, pe := quic.pump(p.client, us(p.link.now), buf[:])
@@ -1046,7 +1049,12 @@ send_limit_of :: proc(c: ^quic.Connection, id: u64) -> u64 {
 
 @(test)
 conn_no_max_stream_data_after_the_final_size_is_known :: proc(t: ^testing.T) {
-	p := open_pair(t, many_stream_limits(), false)
+	limits := many_stream_limits()
+	limits.max_data = 110
+	limits.recv_max_data = 110
+	limits.max_stream_data = 110
+	limits.recv_max_stream_data = 110
+	p := open_pair(t, limits, false)
 	defer close_pair(p)
 	settle(t, p)
 	data: [100]u8
@@ -1055,9 +1063,9 @@ conn_no_max_stream_data_after_the_final_size_is_known :: proc(t: ^testing.T) {
 	settle(t, p)
 	initial := send_limit_of(p.client, 0)
 	limit := p.client.model.max_data
-	got: [50]u8
+	got: [60]u8
 	rn, _, re := quic.read(p.server, 0, got[:])
-	testing.expect(t, rn == 50 && re == .None)
+	testing.expect(t, rn == 60 && re == .None)
 	sent, se := post(p, p.server, {drop = true})
 	testing.expect(t, sent > 0 && se == .None)
 	n, e = quic.write(p.client, 0, []u8{'z'}, true)
@@ -1065,8 +1073,8 @@ conn_no_max_stream_data_after_the_final_size_is_known :: proc(t: ^testing.T) {
 	sent, se = post(p, p.client, {})
 	testing.expect(t, sent > 0 && se == .None)
 	testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
-	rn, _, re = quic.read(p.server, 0, got[:])
-	testing.expect(t, rn == 50 && re == .None)
+	rn, _, re = quic.read(p.server, 0, got[:40])
+	testing.expect(t, rn == 40 && re == .None)
 	run_out(t, p)
 	testing.expect_value(t, send_limit_of(p.client, 0), initial)
 	testing.expect_value(t, p.client.model.max_data, limit + 100)
@@ -1077,7 +1085,12 @@ conn_no_max_stream_data_after_the_final_size_is_known :: proc(t: ^testing.T) {
 
 @(test)
 conn_a_stream_credit_still_unsent_is_dropped_when_the_final_size_arrives :: proc(t: ^testing.T) {
-	p := open_pair(t, many_stream_limits(), false)
+	limits := many_stream_limits()
+	limits.max_data = 110
+	limits.recv_max_data = 110
+	limits.max_stream_data = 110
+	limits.recv_max_stream_data = 110
+	p := open_pair(t, limits, false)
 	defer close_pair(p)
 	settle(t, p)
 	data: [100]u8
@@ -1086,9 +1099,9 @@ conn_a_stream_credit_still_unsent_is_dropped_when_the_final_size_arrives :: proc
 	settle(t, p)
 	initial := send_limit_of(p.client, 0)
 	limit := p.client.model.max_data
-	got: [50]u8
+	got: [60]u8
 	rn, _, re := quic.read(p.server, 0, got[:])
-	testing.expect(t, rn == 50 && re == .None)
+	testing.expect(t, rn == 60 && re == .None)
 	b := quic.find_buf(p.server, 0)
 	testing.expect(t, b != nil && b.credit_dirty, "the read owes the stream its credit")
 	n, e = quic.write(p.client, 0, []u8{'z'}, true)
@@ -1100,7 +1113,7 @@ conn_a_stream_credit_still_unsent_is_dropped_when_the_final_size_arrives :: proc
 	run_out(t, p)
 	testing.expect(t, !b.credit_dirty)
 	testing.expect_value(t, send_limit_of(p.client, 0), initial)
-	testing.expect_value(t, p.client.model.max_data, limit + 50)
+	testing.expect_value(t, p.client.model.max_data, limit + 60)
 }
 
 Test_Stream_Store :: struct {
@@ -3011,7 +3024,8 @@ conn_a_backed_connection_grants_a_stream_again_when_one_is_reaped :: proc(t: ^te
 	requests := u64(BACKED_SHAPE.requests)
 	testing.expect_value(t, p.server.credit.reaped[0], u64(1))
 	testing.expect_value(t, p.server.recv_streams, [2]u64{requests + 1, u64(BACKED_SHAPE.uni)})
-	testing.expect_value(t, p.client.model.max_data, p.server.model.recv_max_data)
+	unsent := p.server.model.recv_max_data - p.client.model.max_data
+	testing.expect(t, unsent < p.server.credit.window / 2, "more than half a window was never announced")
 	testing.expect_value(t, p.server.model.recv_max_data, BACKED_SHAPE.window + BULK_BYTES)
 	testing.expect_value(t, p.server.streams.held[.Recv], 0)
 	testing.expect_value(t, p.server.streams.reserve_n, resident.blocks)
@@ -3402,7 +3416,8 @@ lease_grows_and_returns :: proc(t: ^testing.T, cut: Test_Shard_Cut) {
 	testing.expect_value(t, x.stats, quic.Credit_Stats{})
 	testing.expect_value(t, test_shard_used(x.store), 0)
 	testing.expect_value(t, s.model.recv_max_data, u64(LEASE_UPLOAD + slow) + SHAPE_M.window)
-	testing.expect_value(t, p.client.model.max_data, s.model.recv_max_data)
+	unsent := s.model.recv_max_data - p.client.model.max_data
+	testing.expect(t, unsent < s.credit.window / 2, "more than half a window was never announced")
 
 	testing.expect(t, lease_upload(t, p, 0, LEASE_UPLOAD), "the second fast upload did not arrive")
 	lease_quiet(t, p)
