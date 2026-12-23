@@ -1362,11 +1362,18 @@ server_records_tend_scans_once_per_period :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, budget.block_pool_wait(shard, &waiter, TLS_UNIT_RECORDS), "queued")
 	testing.expect_value(t, server_records_tend(s), Resume_Result.Waiting)
-	scanned := s._tend_last
-	testing.expect(t, scanned != {}, "a waiter, and no scan")
+	testing.expect(t, s._tend_last != {}, "a waiter, and no scan")
 	testing.expect(t, tending.task.timer_active, "a waiter, and no turn of the tend ahead")
-	for _ in 0 ..< 100 do testing.expect_value(t, server_records_tend(s), Resume_Result.Waiting)
-	testing.expect_value(t, s._tend_last, scanned)
+	for _ in 0 ..< 100 {
+		last := s._tend_last
+		testing.expect_value(t, server_records_tend(s), Resume_Result.Waiting)
+		early := s._tend_last != last && time.tick_diff(last, s._tend_last) < SERVER_RECORD_TEND
+		testing.expect(t, !early, "a scan before a period had passed since the last one")
+	}
+	s._tend_last = time.tick_add(s._tend_last, -SERVER_RECORD_TEND)
+	due := s._tend_last
+	testing.expect_value(t, server_records_tend(s), Resume_Result.Waiting)
+	testing.expect(t, s._tend_last != due, "a period after the last scan, and no scan")
 	budget.block_pool_wait_end(shard, &waiter)
 	for block in blocks do budget.block_give(shard, block)
 
