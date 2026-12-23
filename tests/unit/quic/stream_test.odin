@@ -3093,3 +3093,51 @@ stream_pool_refuses_blocks_of_its_own_that_cannot_work :: proc(t: ^testing.T) {
 	small := Stream_Windows{resident = {send_blocks = 1}}
 	testing.expect_value(t, pool_setup(&c, small, 4096, {1, 4}), Connection_Error.Invalid)
 }
+
+@(test)
+stream_credit_packet_carries_the_connection_limit_once :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	c.credit.floor.window = 4096
+	c.credit.window = 4096
+	c.model.recv_max_data = 4096
+	testing.expect(t, !credit_carries_data(c, false), "the peer already holds this limit")
+	c.model.recv_max_data = 5000
+	testing.expect(t, credit_carries_data(c, false))
+	testing.expect(t, credit_carries_data(c, true))
+	c.max_data_dirty = true
+	testing.expect(t, credit_carries_data(c, false), "limits that stay behind leave the frame to the credit")
+	testing.expect(t, !credit_carries_data(c, true), "the limits already put MAX_DATA in this packet")
+	c.max_data_dirty = false
+	c.max_data_sent = 5000
+	testing.expect(t, !credit_carries_data(c, false), "a limit already sent is not sent again")
+
+	frame: [32]u8
+	at, ok := encode_credit(frame[:], 0, 8, 300, 5000)
+	testing.expect(t, ok)
+	testing.expect_value(t, at, 7)
+	testing.expect_value(t, frame[0], u8(0x10))
+	testing.expect_value(t, frame[3], u8(0x11))
+	at, ok = encode_credit(frame[:], 0, 8, 300, 5000, false)
+	testing.expect(t, ok)
+	testing.expect_value(t, at, 4)
+	testing.expect_value(t, frame[0], u8(0x11))
+	testing.expect_value(t, frame[1], u8(8))
+}
+
+@(test)
+stream_connection_limit_already_sent_is_not_marked_again :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	c.credit.floor.window = 4096
+	c.model.recv_max_data = 4096
+	max_data_mark(c)
+	testing.expect(t, !c.max_data_dirty, "the peer holds this limit from the handshake")
+	c.model.recv_max_data = 4097
+	max_data_mark(c)
+	testing.expect(t, c.max_data_dirty)
+	c.max_data_dirty = false
+	c.max_data_sent = 4097
+	max_data_mark(c)
+	testing.expect(t, !c.max_data_dirty, "a limit already sent is not marked again")
+}

@@ -707,6 +707,18 @@ bulk_transfer :: proc(t: ^testing.T, p: ^Pair) {
 			}
 		}
 		testing.expect_value(t, deliver(p, i64(p.link.now) + 30), quic.Connection_Error.None)
+		for c in ([2]^quic.Connection{p.client, p.server}) {
+			timer := quic.connection_timer(c, us(p.link.now))
+			if !timer.armed || timer.at > us(p.link.now) {
+				continue
+			}
+			n, e := quic.connection_on_timeout(c, us(p.link.now), packet[:])
+			testing.expect(t, e == .None || e == .Congestion, c.reason)
+			if n > 0 {
+				src, dst := endpoint(c, p)
+				_ = sim.send(&p.link, src, dst, packet[:n], {})
+			}
+		}
 	}
 	for c in ([2]^quic.Connection{p.client, p.server}) {
 		testing.expect_value(t, c.streams.held[.Send], 0)
@@ -1061,6 +1073,34 @@ conn_no_max_stream_data_after_the_final_size_is_known :: proc(t: ^testing.T) {
 	fin: bool
 	rn, fin, re = quic.read(p.server, 0, got[:])
 	testing.expect(t, rn == 1 && fin && re == .None)
+}
+
+@(test)
+conn_a_stream_credit_still_unsent_is_dropped_when_the_final_size_arrives :: proc(t: ^testing.T) {
+	p := open_pair(t, many_stream_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	data: [100]u8
+	n, e := quic.write(p.client, 0, data[:], false)
+	testing.expect(t, n == 100 && e == .None)
+	settle(t, p)
+	initial := send_limit_of(p.client, 0)
+	limit := p.client.model.max_data
+	got: [50]u8
+	rn, _, re := quic.read(p.server, 0, got[:])
+	testing.expect(t, rn == 50 && re == .None)
+	b := quic.find_buf(p.server, 0)
+	testing.expect(t, b != nil && b.credit_dirty, "the read owes the stream its credit")
+	n, e = quic.write(p.client, 0, []u8{'z'}, true)
+	testing.expect(t, n == 1 && e == .None)
+	sent, se := post(p, p.client, {})
+	testing.expect(t, sent > 0 && se == .None)
+	testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+	testing.expect(t, b.recv_fin && b.credit_dirty)
+	run_out(t, p)
+	testing.expect(t, !b.credit_dirty)
+	testing.expect_value(t, send_limit_of(p.client, 0), initial)
+	testing.expect_value(t, p.client.model.max_data, limit + 50)
 }
 
 Test_Stream_Store :: struct {

@@ -305,6 +305,7 @@ Connection :: struct {
 	peer_bidi_streams, peer_uni_streams:         u64,
 	opened:                                      [4]u64,
 	max_data_dirty:                              bool,
+	max_data_sent:                               u64,
 	raise_stream_limits:                         bool,
 	recv_streams:                                [2]u64,
 	credit:                                      Credit,
@@ -882,9 +883,9 @@ read :: proc(c: ^Connection, id: u64, dst: []u8) -> (int, bool, Connection_Error
 		assert(credit_covered(c), "a connection grants credit it holds no blocks for")
 		if released {
 			buf.recv_credit += u64(n)
-			if buf.recv_fin || buf.recv_reset {
-				c.max_data_dirty = true
-			} else {
+			max_data_mark(c)
+
+			if !stream_size_known(buf) {
 				buf.credit_dirty = true
 			}
 		}
@@ -2280,7 +2281,7 @@ reap :: proc(c: ^Connection) {
 		kind := int(b.id >> 1 & 1)
 
 		if credit, _ := recovery_stream_release(&c.model, b.id); credit > 0 {
-			c.max_data_dirty = true
+			max_data_mark(c)
 		}
 
 		c.credit.reaped[b.id & 3] += 1

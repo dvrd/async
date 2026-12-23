@@ -1260,6 +1260,11 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			return amount, .None, true
 		}
 
+		if b.credit_dirty && stream_size_known(b) {
+			b.credit_dirty = false
+			max_data_mark(c)
+		}
+
 		if b.credit_dirty {
 			req := Recovery_Emit {
 				space     = .Application,
@@ -1279,12 +1284,15 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			defer scratch_give(frame)
 			at, ok := encode_ack_if(c, frame[:], 0, req)
 
+			data := credit_carries_data(c, limits)
+
 			if ok && limits {
 				at, ok = encode_limits(c, frame[:], at)
 			}
 
 			if ok {
-				at, ok = encode_credit(frame[:], at, b.id, b.recv_credit, c.model.recv_max_data)
+				limit := c.model.recv_max_data
+				at, ok = encode_credit(frame[:], at, b.id, b.recv_credit, limit, data)
 			}
 
 			if !ok {
@@ -1300,6 +1308,10 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 
 			if limits {
 				limits_sent(c, pn)
+			}
+
+			if data {
+				c.max_data_sent = c.model.recv_max_data
 			}
 
 			recorded := record_tx(c, { pn = pn, id = b.id, credit = true })
@@ -1775,6 +1787,11 @@ limits_sent :: proc(c: ^Connection, pn: u64) {
 
 	recorded := record_tx(c, sent)
 	assert(recorded, "a packet was sealed with no journal entry reserved for it")
+
+	if c.max_data_dirty {
+		c.max_data_sent = c.model.recv_max_data
+	}
+
 	c.max_data_dirty = false
 	c.max_streams_dirty = {}
 	c.data_blocked_dirty = false
@@ -4462,17 +4479,41 @@ walk_data_blocked :: proc(walk: ^Parsed_Walk) -> (u64, bool) {
 	return walk.chunk.data_blocked[walk.i - 1], true
 }
 
-encode_credit :: proc(dst: []u8, at: int, id, stream_limit, data_limit: u64) -> (int, bool) {
-	p := at
+stream_size_known :: proc(b: ^Buf) -> bool {
+	return b.recv_fin || b.recv_reset
+}
 
-	if p >= len(dst) {
-		return p, false
+max_data_told :: proc(c: ^Connection) -> u64 {
+	return max(c.max_data_sent, c.credit.floor.window)
+}
+
+max_data_mark :: proc(c: ^Connection) {
+	if c.model.recv_max_data > max_data_told(c) {
+		c.max_data_dirty = true
+	}
+}
+
+credit_carries_data :: proc(c: ^Connection, limits: bool) -> bool {
+	if limits && c.max_data_dirty {
+		return false
 	}
 
-	dst[p] = 0x10
-	p += 1
-	ok: bool
-	p, ok = put_varint(dst, p, data_limit)
+	return c.model.recv_max_data > max_data_told(c)
+}
+
+encode_credit :: proc(
+	dst: []u8,
+	at: int,
+	id, stream_limit, data_limit: u64,
+	data := true,
+) -> (int, bool) {
+	p := at
+	ok := true
+
+	if data {
+		p, ok = encode_limit(dst, p, 0x10, data_limit)
+	}
+
 	if !ok || p >= len(dst) {
 		return p, false
 	}
