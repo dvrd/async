@@ -4237,7 +4237,7 @@ server_service_one :: proc(s: ^Server, i: int, now: i64, complete: bool) {
 
 	if !p.dead && !ready {
 		at, armed := transport_timer_us(&p.transport)
-		ready = armed && at <= now
+		ready = armed && at <= now || p.transport.idle_expired
 	}
 
 	serviced := !p.dead && ready

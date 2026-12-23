@@ -2175,6 +2175,65 @@ h3_clock_read_again_during_a_pass_leaves_an_ended_drain_to_the_next_pass :: proc
 	testing.expect(t, s.peers[0] == nil, "the next pass retires the drained connection")
 }
 
+request_in_flight_open :: proc(s: ^Server, idle_ms: u64, released: ^Expired_Release) -> ^Live {
+	p := scheduled_live_open(s, idle_ms)
+	p.release_reason = .Connection
+	p.on_request_release = expired_release_note
+	p.on_request_user = released
+	request := live_in_stream(p, 0)
+	request.opened = true
+	request.msg.class = .Request
+	request.dispatched = true
+	request.deadline_us = duration_us(time.Hour)
+
+	return p
+}
+
+@(test)
+h3_pass_that_only_probes_ends_the_requests_of_an_expired_connection_as_its_idle_timeout :: proc(
+	t: ^testing.T,
+) {
+	U :: quic.MICROS
+	IDLE :: 3_000
+	EXPIRED :: IDLE * U
+
+	for backlog in ([2]bool{false, true}) {
+		tick, wall := quic.turn_begin()
+		defer quic.turn_end(tick, wall)
+		s := scheduled_server_open(1)
+		defer scheduled_server_close(s)
+		released: Expired_Release
+		p := request_in_flight_open(s, IDLE, &released)
+		turn_at(EXPIRED)
+
+		if backlog {
+			for _ in 0 ..= PHASE_RECEIVE_BACKLOG {
+				server_received(s, true)
+			}
+
+			testing.expect(t, !s.hold, "a receive backlog lets a pass judge the idle timers")
+		} else {
+			s.have_socket = true
+			_, _, _ = listener_next_due(s)
+			s.have_socket = false
+			testing.expect(t, p.transport.idle_expired, "a timer read expires the connection")
+			server_received(s, true)
+			testing.expect(t, s.hold, "a pass that read a datagram holds the idle timers")
+		}
+
+		server_service(&s.ln, false)
+		testing.expect(t, s.peers[0] == nil, "the pass retires the expired connection")
+		testing.expect_value(t, released.count, 1)
+		testing.expectf(
+			t,
+			released.reason == .Deadline,
+			"a pass that only probes (behind a receive backlog: %v) released the request as %v",
+			backlog,
+			released.reason,
+		)
+	}
+}
+
 @(test)
 h3_planned_listener_admits_connections_up_to_its_plan_without_allocating :: proc(t: ^testing.T) {
 	COUNT :: 600
