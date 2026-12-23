@@ -4052,10 +4052,6 @@ live_due :: proc(p: ^Live, now: i64) -> i64 {
 		}
 	}
 
-	if p.transport.idle_expired {
-		return now
-	}
-
 	if live_closing(p) {
 		if at, timer_armed := transport_timer_us(&p.transport); timer_armed {
 			return at
@@ -4095,6 +4091,10 @@ live_due :: proc(p: ^Live, now: i64) -> i64 {
 		if at, idle_armed := quic.idle_deadline(&p.idle, 1000); idle_armed {
 			note(&earliest, transport_us(at))
 		}
+	}
+
+	if p.transport.idle_expired {
+		return now
 	}
 
 	if !p.complete && p.idle.initialized && !p.timeout_closing {

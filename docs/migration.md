@@ -170,6 +170,7 @@ Fixed for every configuration, the default included:
 - `quic.stream_send_room` counts the blocks the shared part of a sharded stream store holds, not only what its worker holds (`budget.block_pool_reach`, new): it reported the worker's own blocks, or the one batch of 16 it fetches once those are used, however much the shared part held.
 - An HTTP/3 server connection closed while a datagram the socket had refused still waited kept that datagram's length without its buffer, and a later flush copied from a nil pointer and ended the process (since v0.14.0; seen when a connection's idle timer expired between two passes). `http3.pending_release` now leaves no datagram waiting, and `http3.pending_settle` loses its `always` parameter.
 - An HTTP/3 server ends the requests of a connection whose idle timer has expired as the idle timeout it is, whichever pass finds the expiry: they are released with `Deadline` (`Deadline_Exceeded` in the root). A pass that had just read a datagram released them with `Connection`: one that held the idle timers, after a control write failed on the expired connection, and one that only looked at the transport timers, because the transport was closed.
+- An HTTP/3 listener is due at once when reading its timers finds a connection's idle timer expired. That read reported no due time for the connection, so the listener could wait up to `LISTENER_MAX_WAIT` (one second) before the pass that retires it, and the connection kept its place in the table for that long.
 
 ## v0.16.0
 

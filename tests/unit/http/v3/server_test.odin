@@ -2235,6 +2235,36 @@ h3_pass_that_only_probes_ends_the_requests_of_an_expired_connection_as_its_idle_
 }
 
 @(test)
+h3_timer_read_that_expires_a_connection_arms_the_listener_to_pass_at_once :: proc(t: ^testing.T) {
+	U :: quic.MICROS
+	IDLE :: 3_000
+	EXPIRED :: IDLE * U
+	tick, wall := quic.turn_begin()
+	defer quic.turn_end(tick, wall)
+	s := scheduled_server_open(1)
+	defer scheduled_server_close(s)
+	released: Expired_Release
+	p := request_in_flight_open(s, IDLE, &released)
+	s.have_socket = true
+	defer s.have_socket = false
+
+	turn_at(EXPIRED - 1)
+	wait, armed, _ := listener_next_wait(s)
+	testing.expect(t, armed && !p.transport.idle_expired, "the connection lives until its deadline")
+	testing.expect_value(t, wait, time.Microsecond)
+
+	turn_at(EXPIRED)
+	wait, armed, _ = listener_next_wait(s)
+	testing.expect(t, armed && p.transport.idle_expired, "the timer read expires the connection")
+	testing.expect_value(t, wait, 0)
+
+	server_received(s, false)
+	server_service(&s.ln, true)
+	testing.expect(t, s.peers[0] == nil, "the pass retires the expired connection")
+	testing.expect_value(t, released.reason, Release_Reason.Deadline)
+}
+
+@(test)
 h3_planned_listener_admits_connections_up_to_its_plan_without_allocating :: proc(t: ^testing.T) {
 	COUNT :: 600
 	tracker: mem.Tracking_Allocator
