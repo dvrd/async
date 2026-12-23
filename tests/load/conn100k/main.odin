@@ -297,6 +297,17 @@ store_traffic :: proc(s: ^async.Server) -> Store_Traffic {
 	return traffic
 }
 
+store_free :: proc(b: ^strings.Builder, s: ^async.Server) {
+	streams := &s._h3_requests.streams
+
+	for &pool, index in streams.pools {
+		separator := "," if index > 0 else " store_spares="
+		fmt.sbprintf(b, "%s%d", separator, sync.atomic_load(&pool.spares))
+	}
+
+	fmt.sbprintf(b, " store_shared=%d", sync.atomic_load(&streams.overflow.spares))
+}
+
 h3_connections :: proc(s: ^async.Server) -> int {
 	total := 0
 	h3 := &s._h3
@@ -377,6 +388,7 @@ report :: proc(site: ^Site, label: string, started: time.Tick) {
 		leases.leases_refused,
 		leases.lease_blocks,
 	)
+	store_free(&b, &site.server)
 	fmt.println(strings.to_string(b))
 	free_all(context.temp_allocator)
 }
