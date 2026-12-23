@@ -710,3 +710,26 @@ credit_a_lease_taken_before_the_local_streams_open_leaves_them_their_records :: 
 
 	testing.expect(t, credit_covered(c))
 }
+
+@(test)
+credit_a_connection_without_a_resident_part_takes_no_lease_for_limits_set_after_setup :: proc(
+	t: ^testing.T,
+) {
+	c := new(Connection)
+	defer free(c)
+	pool_small(c, context.allocator)
+	defer pool_release(c)
+	c.initialized = true
+	c.role = .Server
+	credit, valid := credit_begin(CREDIT_WINDOW, {4, 4}, {}, {})
+	testing.expect(t, valid)
+	c.credit = credit
+	c.raise_stream_limits = true
+	c.recv_streams = {4, 2}
+
+	buf, closed, e := peer_record(c, 2)
+	testing.expect(t, buf != nil && !closed && e == .None, "a stream inside the limit set after setup")
+	testing.expect_value(t, c.recv_streams, [2]u64{4, 2})
+	credit_test_finish(c, buf)
+	testing.expect_value(t, c.recv_streams, [2]u64{4, 3})
+}

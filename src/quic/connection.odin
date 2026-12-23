@@ -2288,7 +2288,7 @@ reap :: proc(c: ^Connection) {
 		if c.raise_stream_limits &&
 		   !local &&
 		   c.recv_streams[kind] < u64(1) << 60 &&
-		   credit_streams_short(c, kind) {
+		   credit_reap_grants(c, kind) {
 			c.recv_streams[kind] += 1
 			c.max_streams_dirty[kind] = true
 			c.model.max_streams_recv = max(c.recv_streams[0], c.recv_streams[1])

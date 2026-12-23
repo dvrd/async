@@ -322,12 +322,15 @@ credit_streams_short :: proc(c: ^Connection, kind: int) -> bool {
 	return allowed < clamp(2 * open, k.floor.streams[kind], k.limit.streams[kind])
 }
 
+credit_reap_grants :: proc(c: ^Connection, kind: int) -> bool {
+	return !credit_backed(c) || credit_streams_short(c, kind)
+}
+
 credit_opened :: proc(c: ^Connection, kind: int) {
 	k := &c.credit
 
-	if !c.raise_stream_limits {
-		return
-	}
+	if !c.raise_stream_limits { return }
+	if !credit_backed(c) { return }
 
 	for credit_streams_short(c, kind) {
 		allowed := c.recv_streams[kind] - k.reaped[credit_peer(c, kind)]
