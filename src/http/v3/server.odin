@@ -309,19 +309,11 @@ live_credit_valid :: proc(config: Live_Config) -> bool {
 	uni := config.resident_uni_streams
 	most := config.max_window_bytes
 	floor := config.send_floor_blocks
-	backed := window != 0 || requests != 0 || uni != 0 || most != 0
 
 	if floor < 0 { return false }
 	if floor > MAX_SEND_FLOOR_BLOCKS { return false }
 
-	if !backed && floor == 0 {
-		return true
-	}
-
-	if config.stream_store.pool == nil { return false }
-	if config.connection_pool == nil { return false }
-
-	if !backed {
+	if window == 0 && requests == 0 && uni == 0 && most == 0 {
 		return true
 	}
 
@@ -332,7 +324,24 @@ live_credit_valid :: proc(config: Live_Config) -> bool {
 	if requests < 1 { return false }
 	if requests > request_stream_limit(config) { return false }
 	if uni < MIN_PEER_UNI_STREAMS { return false }
-	if uni > PEER_UNI_STREAMS { return false }
+
+	return uni <= PEER_UNI_STREAMS
+}
+
+live_resident_housed :: proc(config: Live_Config) -> bool {
+	resident := live_credit(config).resident
+
+	if resident == {} {
+		return true
+	}
+
+	if config.stream_store.pool == nil { return false }
+	if config.connection_pool == nil { return false }
+
+	if !quic.stream_resident_backs(resident) {
+		return true
+	}
+
 	if config.stream_store.rings == nil { return false }
 
 	return config.stream_store.extensions != nil
@@ -1028,6 +1037,10 @@ live_listen :: proc(state: ^Live) -> (port: int, ok: bool) {
 
 live_prepare :: proc(state: ^Live) -> bool {
 	if state == nil || !live_config_valid(state.config) {
+		return false
+	}
+
+	if !live_resident_housed(state.config) {
 		return false
 	}
 
@@ -3770,6 +3783,10 @@ server_reset_terminal :: proc(conn: ^quic.Server_Conn) {
 
 listener_listen :: proc(s: ^Server) -> (int, bool) {
 	if s == nil || !live_config_valid(s.config) || s.have_socket {
+		return 0, false
+	}
+
+	if !live_resident_housed(s.config) {
 		return 0, false
 	}
 

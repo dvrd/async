@@ -159,8 +159,17 @@ server_memory_shape :: proc(settings: Server_Config, workers: int) -> Server_Mem
 		connections = settings.max_connections,
 		h3_connections = server_h3_connections(settings, workers),
 		h3_listeners = server_h3_listeners(settings, workers),
+		h3_resident = server_h3_resident(settings),
 		ws_session = ws_slot if sessions else 0,
 	}
+}
+
+server_h3_resident :: proc(settings: Server_Config) -> quic.Stream_Resident {
+	if .HTTP3 not_in settings.protocols {
+		return {}
+	}
+
+	return h3_resident(settings.http3)
 }
 
 server_h3_listeners :: proc(settings: Server_Config, workers: int) -> int {

@@ -642,7 +642,13 @@ server_h3_stats :: proc(s: ^Server) -> H3_Server_Stats {
 		return {}
 	}
 
-	return s._h3_stats
+	stats := s._h3_stats
+
+	if s._h3_on {
+		stats.leases_refused, stats.lease_blocks = h3_leases(&s._h3)
+	}
+
+	return stats
 }
 
 request_protocol :: proc(r: ^Server_Request) -> Protocol {
@@ -1484,6 +1490,10 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 
 	if .HTTP3 in result.protocols &&
 	   result.request_bytes < h3_record_request_bytes(result.http3) {
+		return result, false
+	}
+
+	if .HTTP3 in result.protocols && !h3_credit_valid(result.http3) {
 		return result, false
 	}
 

@@ -1,5 +1,6 @@
 package quic
 
+import "core:sync"
 import "shared:async/budget"
 
 CREDIT_STREAM_STEP :: POOL_RING_RECORDS
@@ -144,8 +145,12 @@ credit_count :: proc(c: ^Connection, refused: u64, lent: int) {
 		return
 	}
 
-	stats.refused += refused
-	stats.lent += lent
+	sync.atomic_add(&stats.refused, refused)
+	sync.atomic_add(&stats.lent, lent)
+}
+
+credit_stats_read :: proc(stats: ^Credit_Stats) -> Credit_Stats {
+	return { refused = sync.atomic_load(&stats.refused), lent = sync.atomic_load(&stats.lent) }
 }
 
 credit_lends :: proc(c: ^Connection, blocks, groups, records: int) -> bool {

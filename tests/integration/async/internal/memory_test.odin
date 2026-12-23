@@ -27,6 +27,8 @@ Pool_Server :: struct {
 	ws_open:   bool,
 	ws_leak:   bool,
 	read_body: bool,
+	hold:      bool,
+	held:      int,
 	read_last:    time.Tick,
 	read_longest: time.Duration,
 	session:   WS_Session,
@@ -47,6 +49,16 @@ pool_server_resume :: proc(data: rawptr) -> Resume_Result {
 			run.worker = posix.pthread_self()
 			if run.ws {
 				return pool_server_ws(run, request, response)
+			}
+			if run.hold && request_path(request) == "/hold" {
+				if request_closed(request) {
+					return .Done
+				}
+				if request.user == nil {
+					request.user = run
+					sync.atomic_add(&run.held, 1)
+				}
+				return .Waiting
 			}
 			if run.read_body {
 				buffer: [4096]u8
@@ -2023,4 +2035,146 @@ h3_listeners_each_reach_the_floor_of_their_share_of_connections :: proc(t: ^test
 
 	testing.expect(t, seen[0] != seen[1], "two listeners take from one pool")
 	testing.expect_value(t, len(run.s._h3_requests.streams.pools), LISTENERS)
+}
+
+LEASE_COUNT_HELD :: 6
+LEASE_COUNT_BLOCKS :: 8
+LEASE_COUNT_WAIT :: 30 * time.Second
+
+lease_count_client :: proc(pool: ^http3.Pool) -> ^http3.Client {
+	for &slot in pool.slots {
+		if slot.used && slot.client != nil {
+			return slot.client
+		}
+	}
+	return nil
+}
+
+lease_count_get :: proc(c: ^http3.Client, id: u64, target: string) -> bool {
+	block: [64]u8
+	at := copy(block[:], []u8{0x00, 0x00, 0xd1, 0xd7, 0x51, u8(len(target))})
+	at += copy(block[at:], target)
+	at += copy(block[at:], []u8{0x50, 0x01, 'a'})
+	frame: [80]u8
+	frame[0] = 0x01
+	frame[1] = u8(at)
+	copy(frame[2:], block[:at])
+	n, e := quic.write(&c.transport, id, frame[:2 + at], true)
+	return e == .None && n == 2 + at
+}
+
+lease_count_drive :: proc(c: ^http3.Client) {
+	now := http3.transport_now_us()
+	buf: [4096]u8
+	for {
+		n, from, md, e := net.recv_udp_metadata(c.socket, buf[:])
+		if e != nil || n <= 0 {
+			break
+		}
+		_ = quic.ingest_from_ecn(&c.transport, now, from, buf[:n], md.ecn, md.ecn_valid)
+	}
+	out: [1500]u8
+	if timer := quic.connection_timer(&c.transport, now); timer.armed && timer.at <= now {
+		n, _ := quic.connection_on_timeout(&c.transport, now, out[:1200])
+		if n > 0 {
+			_, _ = net.send_udp(c.socket, out[:n], http3.application_destination(&c.transport, c.migration_ready, c.peer))
+		}
+	}
+	for _ in 0 ..< 32 {
+		n, to, e := http3.application_pump(&c.transport, c.migration_ready, c.peer, now, out[:1200])
+		if e != .None || n == 0 {
+			break
+		}
+		_, _ = net.send_udp(c.socket, out[:n], to)
+	}
+}
+
+@(test)
+h3_stats_count_the_leases_of_every_listener :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 180 * time.Second)
+	LISTENERS :: 2
+	credentials: Pool_Credentials
+	if !pool_credentials_load(t, &credentials) {
+		return
+	}
+	defer pool_credentials_destroy(t, &credentials)
+	r: Runtime
+	if !testing.expect(t, init(&r, {workers = LISTENERS, task_capacity = 16, io_capacity = 32}) == nil) {
+		return
+	}
+	testing.expect(t, start(&r) == nil)
+	run := new(Pool_Server)
+	defer free(run)
+	run.hold = true
+	run.body = transmute([]u8)string("ok")
+	run.config = {
+		endpoint  = {net.IP4_Loopback, 0},
+		tls       = Accept_TLS_Config{certificates = {credentials.store}},
+		protocols = {.HTTP3},
+		http3     = {
+			listeners                = LISTENERS,
+			resident_window_bytes    = 15 * 1024,
+			resident_request_streams = 9,
+			resident_uni_streams     = 4,
+		},
+	}
+	if !pool_server_start(t, &r, run) {
+		return
+	}
+	defer pool_server_stop(t, &r, run)
+	testing.expect_value(t, len(run.s._h3._shards), LISTENERS)
+	testing.expect_value(t, server_h3_stats(&run.s).lease_blocks, 0)
+	testing.expect_value(t, server_h3_stats(&run.s).leases_refused, 0)
+	pool := new(http3.Pool)
+	defer free(pool)
+	assert(http3.pool_init(pool, {max_lanes = 1}, context.allocator) == .None)
+	result := new(http3.Client_Result)
+	defer free(result)
+	http3.pool_exchange_request(
+		result,
+		pool,
+		{net.IP4_Loopback, server_quic_port(&run.s)},
+		"synthetic.invalid",
+		{method = "GET", target = "/", authority = "synthetic.invalid"},
+		credentials.roots.roots[:credentials.roots.count],
+		time.time_add(time.now(), LEASE_COUNT_WAIT),
+	)
+	testing.expectf(t, result.error == .None && result.status == .OK, "setup: %v %d", result.error, result.status)
+	c := lease_count_client(pool)
+	if !testing.expect(t, c != nil, "the lane kept no connection") {
+		http3.pool_close(pool)
+		return
+	}
+	assert(net.set_blocking(c.socket, false) == nil)
+
+	for index in 1 ..= LEASE_COUNT_HELD {
+		testing.expect(t, lease_count_get(c, u64(index) << 2, "/hold"), "a held request was not queued")
+	}
+
+	started := time.tick_now()
+
+	for sync.atomic_load(&run.held) < LEASE_COUNT_HELD && time.tick_since(started) < LEASE_COUNT_WAIT {
+		lease_count_drive(c)
+		thread.yield()
+	}
+
+	testing.expect_value(t, sync.atomic_load(&run.held), LEASE_COUNT_HELD)
+	stats := server_h3_stats(&run.s)
+	testing.expect_value(t, stats.lease_blocks, LEASE_COUNT_BLOCKS)
+	testing.expect_value(t, stats.leases_refused, 0)
+	testing.expect_value(t, h3_server_stats(&run.s._h3).lease_blocks, LEASE_COUNT_BLOCKS)
+
+	for shard, index in run.s._h3._shards {
+		sync.atomic_add(&shard._live.credit.refused, u64(index + 1))
+	}
+
+	testing.expect_value(t, server_h3_stats(&run.s).leases_refused, 3)
+	http3.pool_close(pool)
+	started = time.tick_now()
+
+	for server_h3_stats(&run.s).lease_blocks > 0 && time.tick_since(started) < LEASE_COUNT_WAIT {
+		thread.yield()
+	}
+
+	testing.expect_value(t, server_h3_stats(&run.s).lease_blocks, 0)
 }

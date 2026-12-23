@@ -95,6 +95,26 @@ Once `record_wait_shed` times the pool's units of connections wait for a TLS rec
 
 While connections wait for a TLS record unit, the accept task tends the pool every 50 ms: it closes the connections that hold a unit under `record_min_rate` and the waits older than `record_wait_timeout`. It asked the runtime for its next turn and ignored the answer. When its worker lost the processor for 50 ms or more at that point, the runtime answered that the time had already passed and armed no timer, and the pool went untended, with no eviction and no wait timeout, until something else woke the accept task, such as a new connection. On a quiet listener nothing did, and the waiting connections stayed queued behind holders that nobody closed. The accept task now runs again at once when its next turn has already passed (`server_records_tend` answers `.Yield`). **Hosts check:** nothing.
 
+### HTTP/3 receive credit can be backed by memory, and a connection can own blocks to send from
+
+Every HTTP/3 connection advertises 4 MiB of connection credit and 100 + 16 streams but owns five stream blocks; the rest comes from the listener's stream store on demand, so a few dozen peers that send one octet per block inside their credit emptied it for every other connection. Five new settings of `H3_Server_Config` (`Server_Config.http3`) let a host bound that: `resident_window_bytes`, `resident_request_streams`, `resident_uni_streams`, `max_window_bytes` and `send_floor_blocks`. **All five zero is the behaviour of v0.16.0 and stays the default.** `docs/configs.md` ("HTTP/3 receive credit and the send floor") has the rule, the costs and the lease rules in full.
+
+- With a resident window set, a connection advertises only the credit it holds blocks for, in its own slot from adoption to release, and is lent more by the store when the application reads fast (the window, up to `max_window_bytes`) or the peer uses more than half its streams (request streams, up to `max_request_streams`). A lease the store cannot serve is a wait, never a close.
+- `send_floor_blocks` gives each connection that many blocks of its own to send from, so it answers at floor pace when the store is empty.
+- `server_memory_required` and `Server_Memory_Shape.h3_resident` (set by `server_memory_shape`) count both; `H3_Server_Stats` gains `leases_refused` and `lease_blocks`.
+- Root: `H3_MAX_WINDOW_BYTES`, `H3_MAX_SEND_FLOOR_BLOCKS`, `QUIC_Stream_Resident`, `h3_credit_valid`, `h3_resident`, `h3_resident_housed`, `h3_leases`, `server_h3_resident`, `server_h3_slot_bytes`.
+- `shared:async/http/v3`: `Live_Config` gains the same five fields, `Live_Credit`, `live_credit`, `live_credit_valid` and `live_resident_housed`; `live_slot_bytes` takes the resident part, and a `connection_pool` must be made with it. `shared:async/quic`: `Stream_Resident`, `Stream_Windows.resident`, `resident_memory` and `resident_bytes`, `Credit_Limits`, `Credit_Stats`, `Adopt_Config.recv_streams`, `lease` and `credit_stats`, `credit_need`, `stream_resident_bytes`, `stream_store_floor`. `shared:async/budget`: `block_pool_capacity` and `Block_Pool.own`.
+
+Fixed for every configuration, the default included:
+
+- A connection's share of the stream store, for sending and again for receiving, is a quarter of what its worker can reach (its own part and the shared part), not a quarter of the whole store: at four workers a worker reaches two fifths of the store, so one connection could hold more than all of it.
+- The pools of HTTP/3 are split over its listeners, not over every worker. Off Linux, where there is one listener, it reached two parts in `workers + 1` of each pool, so at the least `memory_limit` most planned connections were refused at adoption (115 of 256 found their floor at four workers). `h3_request_pools_init` takes the listener count and `h3_request_pool_of` and `h3_pending_pool_of` a listener's index from 0.
+- A connection adopted while the store had its five floor blocks and nothing to send from was closed by its server ("control write"); it now waits for a block.
+- A connection refused at adoption for lack of its floor is told so with CONNECTION_CLOSE (CONNECTION_REFUSED) instead of silence, and counted in `quic.Listener.refused_capacity`.
+- A packet whose new streams fall in ring groups the connection already holds no longer counts them as needed again, so it is not discarded for want of groups it does not need.
+
+**Hosts check:** a host that leaves the five settings zero changes nothing, but the slot of an HTTP/3 connection (`h3.connection`) grew by 256 B (`size_of(http3.Live)` by 240) and `server_memory_required` with it: a `memory_limit` set to the least v0.16 accepted needs 256 B more per planned HTTP/3 connection (80,948,846 to 81,204,846 B for 1,000 connections at four workers). The v0.14.0 notes below gave the floor and ring group of a connection as 22,848 B; it has been 14,656 B (5 x 1,280 + 8,256) since that release, and they now say so. A host that sets them raises `memory_limit` by the added octets per planned HTTP/3 connection (`server_memory_required` gives the figure) and expects peers to see the smaller initial limits; tickets issued before the change are refused early data once. A host that builds its own HTTP/3 pools passes the listener count to `h3_request_pools_init`.
+
 ### Smaller changes
 
 - An HTTP/3 listener tries at most two Initial packets of a datagram before any admission control, and refuses one too short to carry a header protection sample.
@@ -153,9 +173,9 @@ At 95% of `memory_limit` every admission closed every idle TCP connection, scann
 
 Every HTTP/3 connection takes five stream blocks (its receive floor) and one ring group at adoption and is refused without them, but the memory plan sized `quic.stream_block` and `quic.stream_ring` from 10% and 2% of `memory_limit` alone. A `Server` held about one HTTP/3 connection per 820 KB of limit (3,813 at the limit `server_memory_required` gave for 100,000 connections), whatever `http3.max_connections` said.
 
-- The plan now reserves both per connection: `quic.stream_block` and `quic.stream_ring` hold `http3.max_connections` (32 when zero) times the listener count more, 22,848 B a connection, and the shares are taken from what is left. `server_memory_required(shape)` grows by that much.
+- The plan now reserves both per connection: `quic.stream_block` and `quic.stream_ring` hold `http3.max_connections` (32 when zero) times the listener count more, 14,656 B a connection (five blocks of 1,280 B and one ring group of 8,256 B), and the shares are taken from what is left. `server_memory_required(shape)` grows by that much.
 - Root: `Server_Memory_Shape.h3_connections` (set by `server_memory_shape`), `server_h3_connections`, `server_h3_floor_bytes`, `server_memory_rest`, `h3_listeners_for`.
-- **Hosts check:** Saba and surf: nothing to change. A host that serves HTTP/3 with a `memory_limit` near `server_memory_required` needs 22,848 B more per HTTP/3 connection it allows.
+- **Hosts check:** Saba and surf: nothing to change. A host that serves HTTP/3 with a `memory_limit` near `server_memory_required` needs 14,656 B more per HTTP/3 connection it allows.
 
 ### Shared HTTP types: every method, `http.Response` and `http.Received_Request` (`shared:async/http`)
 

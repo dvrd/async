@@ -35,6 +35,8 @@ H3_DEFAULT_UNPRODUCTIVE_FRAMES :: http3.UNPRODUCTIVE_FRAMES
 H3_DEFAULT_UNPRODUCTIVE_REFILL :: http3.UNPRODUCTIVE_REFILL
 H3_DEFAULT_REQUEST_STREAMS :: http3.REQUEST_STREAMS
 H3_MAX_REQUEST_STREAMS :: http3.MAX_REQUEST_STREAMS
+H3_MAX_WINDOW_BYTES :: http3.MAX_RESIDENT_WINDOW
+H3_MAX_SEND_FLOOR_BLOCKS :: http3.MAX_SEND_FLOOR_BLOCKS
 H3_CONNECTION_HANDLERS :: H3_DEFAULT_REQUEST_STREAMS
 
 H3_MAX_LISTENERS :: 256
@@ -55,6 +57,11 @@ H3_Server_Config :: struct {
 	unproductive_frames:         int,
 	unproductive_refill:         int,
 	max_request_streams:         int,
+	resident_window_bytes:       int,
+	resident_request_streams:    int,
+	resident_uni_streams:        int,
+	max_window_bytes:            int,
+	send_floor_blocks:           int,
 	max_connections:             int,
 	listeners:                   int,
 	max_connections_per_address: int,
@@ -360,6 +367,22 @@ h3_request_block_bytes :: proc(config: H3_Server_Config) -> int {
 	return http3.request_block_bytes(live)
 }
 
+h3_credit_valid :: proc(config: H3_Server_Config) -> bool {
+	live, _ := h3_listen_config_resolve(config)
+
+	return http3.live_credit_valid(live)
+}
+
+h3_resident :: proc(config: H3_Server_Config) -> quic.Stream_Resident {
+	live, _ := h3_listen_config_resolve(config)
+
+	if !http3.live_credit_valid(live) {
+		return {}
+	}
+
+	return http3.live_credit(live).resident
+}
+
 H3_Server :: struct {
 	_live:       http3.Server,
 	_self:       ^H3_Server,
@@ -472,6 +495,10 @@ h3_server_begin :: proc(
 		return General_Error.Invalid_Config
 	}
 
+	if !h3_resident_housed(settings, live) {
+		return General_Error.Invalid_Config
+	}
+
 	if error := h3_server_open(l, task, settings, live, handler, user, 0, count); error != nil {
 		return error
 	}
@@ -481,6 +508,18 @@ h3_server_begin :: proc(
 	}
 
 	return {}
+}
+
+h3_resident_housed :: proc(settings: H3_Server_Config, live: http3.Live_Config) -> bool {
+	if http3.live_credit(live).resident == {} {
+		return true
+	}
+
+	housed := live
+	housed.request_pool, housed.page_pool, housed.stream_store, housed.connection_pool =
+		h3_request_pool_of(settings.request_pools, 0)
+
+	return http3.live_resident_housed(housed) && http3.request_pool_valid(housed)
 }
 
 h3_listener_count :: proc(settings: H3_Server_Config, runtime: ^Runtime) -> int {
@@ -816,6 +855,8 @@ h3_address_count :: proc(user: rawptr, mark: u32) -> int {
 H3_Server_Stats :: struct {
 	receive_buffer_wanted:  int,
 	receive_buffer_granted: int,
+	leases_refused:         int,
+	lease_blocks:           int,
 }
 
 h3_server_stats :: proc(l: ^H3_Server) -> H3_Server_Stats {
@@ -823,10 +864,38 @@ h3_server_stats :: proc(l: ^H3_Server) -> H3_Server_Stats {
 		return {}
 	}
 
+	refused, lent := h3_leases(l)
+
 	return {
 		receive_buffer_wanted = l._live.ln.receive_wanted,
 		receive_buffer_granted = l._granted,
+		leases_refused = refused,
+		lease_blocks = lent,
 	}
+}
+
+h3_leases :: proc(l: ^H3_Server) -> (refused, lent: int) {
+	own := quic.credit_stats_read(&l._live.credit)
+	refused, lent = int(own.refused), own.lent
+
+	if l._shards == nil {
+		return refused, lent
+	}
+
+	sync.lock(&l._mutex)
+	defer sync.unlock(&l._mutex)
+
+	for shard in l._shards {
+		if shard == nil || shard == l {
+			continue
+		}
+
+		other := quic.credit_stats_read(&shard._live.credit)
+		refused += int(other.refused)
+		lent += other.lent
+	}
+
+	return refused, lent
 }
 
 h3_server_port :: proc(l: ^H3_Server) -> int {
@@ -1809,6 +1878,11 @@ h3_listen_config_resolve :: proc(config: H3_Server_Config) -> (http3.Live_Config
 	live.max_request_streams =
 		config.max_request_streams if config.max_request_streams != 0 else
 		H3_DEFAULT_REQUEST_STREAMS
+	live.resident_window_bytes = config.resident_window_bytes
+	live.resident_request_streams = config.resident_request_streams
+	live.resident_uni_streams = config.resident_uni_streams
+	live.max_window_bytes = config.max_window_bytes
+	live.send_floor_blocks = config.send_floor_blocks
 	live.tickets = config.tickets
 	live.client_auth = config.client_auth
 	live.reset = config.reset

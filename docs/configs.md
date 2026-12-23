@@ -445,6 +445,54 @@ so 1,024 entries with a `max_age` of 10 s serve 48 early-data resumptions per se
 
 A host of `shared:async/tls` that drives `Server_Handshake` itself has no request policy below it: with `no_anti_replay` every byte it reads under the early traffic secret may be a replay inside that window, and the idempotence check is its own to write.
 
+### HTTP/3 receive credit and the send floor (decided 2026-12-22)
+
+A QUIC peer may send what the connection's credit allows before the application reads any of it: the connection window in octets, and a number of streams it may open. Every octet inside that credit has to be stored until it is read, in blocks of 1,024 octets, and every stream needs a record in a ring group. By default an HTTP/3 connection advertises 4 MiB, `max_request_streams` request streams (100) and 16 unidirectional streams, owns five blocks and one ring group, and takes the rest on demand from the listener's part of the stream store (`quic.stream_block`, `quic.stream_ring`). A few dozen peers that send one octet per block inside their credit empty that store for everybody else.
+
+Five fields of `H3_Server_Config` (`Server_Config.http3`) change that. All five zero is the behaviour above, and it stays the default.
+
+| Field | Zero is | Bounds |
+| --- | --- | --- |
+| `resident_window_bytes` | no resident part: 4 MiB advertised, five blocks and one ring group taken from the store | 1,024 to `H3_MAX_WINDOW_BYTES` (1 GiB); set with the two stream fields |
+| `resident_request_streams` | with no resident window, `max_request_streams` advertised | 1 to `max_request_streams` |
+| `resident_uni_streams` | with no resident window, 16 advertised | 3 (`http3.MIN_PEER_UNI_STREAMS`: control and the two QPACK streams) to 16 (`http3.PEER_UNI_STREAMS`) |
+| `max_window_bytes` | the resident window: the connection window never grows | the resident window to `H3_MAX_WINDOW_BYTES`; needs a resident window |
+| `send_floor_blocks` | no block of its own to send from: every response and control stream waits for a block of the store | 0 to `H3_MAX_SEND_FLOOR_BLOCKS`; independent of the other four |
+
+**The rule.** A connection with a resident part advertises only credit it holds blocks for. A window of W octets and A streams the peer may have open need
+
+```
+need(W, A) = ceil(W / 1,024) + 2 x A   blocks
+```
+
+and `ceil((A + 3) / 4)` ring groups (the 3 are the server's own control and QPACK streams), plus one record extension of 45,696 octets when more than 16 stream records are allowed. The resident part is `need(resident_window_bytes, resident_request_streams + resident_uni_streams)` blocks and those ring groups. It lies in the connection's own slot (`h3.connection`), from adoption to release, so a connection under `max_connections` is never refused for lack of it and no other connection can take it. A frame inside the advertised credit always finds a block; a frame outside it is a peer's protocol error, as before.
+
+**What it costs.** `server_memory_required` counts the resident part and the send floor for each planned connection, in place of the five blocks and the ring group of the default (14,656 octets). Three shapes the measurement of plan 152 compares:
+
+| Shape | Window | Request streams | Unidirectional | Blocks | Ring groups | Added per connection |
+| --- | --- | --- | --- | --- | --- | --- |
+| default | 4 MiB advertised | 100 advertised | 16 advertised | 5 from the store | 1 from the store | 0 |
+| S | 4 KiB | 1 | 4 | 14 | 2 | 19,776 |
+| M | 15 KiB | 9 | 4 | 41 | 4 | 70,848 |
+| L | 256 KiB | 100 | 16 | 488 | 30 | 903,360 |
+
+Each block of `send_floor_blocks` adds 1,280 octets per connection.
+
+**Leases.** Past its resident part a connection is lent blocks by the store, all the blocks a step needs or none:
+
+- *The window* is looked at each time the application has read more than half of it since the last look. It doubles, up to `max_window_bytes`, when that reading went faster than one window per four smoothed round-trip times (quic-go's auto-tuning rule), and halves, down to the resident window, when it went slower than one window per sixteen. Credit already granted cannot be taken back, so the window shrinks by not granting again what is read. Nothing is decided before the first round-trip sample.
+- *Request streams* grow four at a time, up to `max_request_streams`, while the peer has more than half of the streams it is allowed open. A stream that ends is granted again only while that holds or the allowance is at the resident number, so the allowance falls back to the resident number one finished request at a time. Unidirectional streams are never lent.
+- A lease the store cannot serve is refused: the limit stays where it is, no frame is sent and nothing is closed; the peer is blocked by its own credit and the next read or stream tries again. `H3_Server_Stats.leases_refused` counts them and `lease_blocks` is the number of blocks on lease now (`h3_server_stats`, `server_h3_stats`), over every listener.
+- Lent blocks go back as the window shrinks and the streams end, and all of them when the connection is released.
+
+A peer keeps a window it earned by not using it: the largest a connection can pin is `need(max_window_bytes, max_request_streams + resident_uni_streams)` blocks, so `max_window_bytes` times the number of connections that can earn it is what the lendable part of the store has to be weighed against.
+
+**The send floor.** With `send_floor_blocks` at F, a connection holds F blocks of its own to send from, used before any block of the store and never lent. With the store empty it still sends its SETTINGS and QPACK streams and answers, F KiB per round trip: a block is free again when its octets are acknowledged. A response larger than the floor is written as far as the blocks reach and continues when they come back; nothing is closed. The receive part and the send floor are separate blocks: the receive side never takes a send block and the send side never takes a receive block.
+
+**Refused with `.Invalid_Config`** by `server_begin` and `h3_server_begin`: a resident window without both stream fields or the reverse, a `max_window_bytes` without a resident window or under it, more resident request streams than `max_request_streams`, a value outside the bounds above, and, for a listener begun on its own, a resident part or a send floor without the server's pools (`request_pools`) to hold it. A plan that does not fit `memory_limit` is refused as any other.
+
+**What a host can observe.** Peers see `initial_max_data` and the stream limits of the resident part instead of 4 MiB and 100, growing on demand: an upload starts with the resident window and reaches `max_window_bytes` after one doubling per two round trips at best. A session ticket issued under larger limits is refused early data once (the handshake continues in 1-RTT) and the new ticket carries the new limits. Lending is per listener: a listener lends from its own part of the store and the shared part, not from another listener's part.
+
 ## 5. Stable configs before v1
 
 The configs v1 promises (`Server_Config`, `Client_Config`, `Dial_Config`, `Stream_Config`, `Accept_TLS_Config`, `WS_Session_Config`, `Offload_Config`, `Body_Encoder_Config`, `Body_Decoder_Config`, `Exchange_Config`) were checked against R2, R3 and R6. Changed: `SERVER_HANDSHAKES_OFF` and `SERVER_ENCODERS_OFF` (other negatives `.Invalid_Config`), `Dial_Config.address_policy_user`, the four `*_DEFAULT_*` renames, `Offload_Config`'s field docs, and `Exchange_Config` (`max_response_body_bytes`, a "Zero is X." comment per field, `EXCHANGE_DEFAULT_CHUNK_CAPACITY` and `EXCHANGE_DEFAULT_MAX_RETAINED_BYTES`; `max_header_bytes` and `max_headers` bound the response's header fields, not a head, so no R2 row renames them). Kept: `Stream_Config.lifetime` (R2 above). Open: the per-protocol configs nested in `Server_Config` (`H1_`, `H2_` and `H3_Server_Config`, whose rate and timeout fields still take a bare negative as off) are opaque in the v1 snapshot, so their field shapes are deferred.

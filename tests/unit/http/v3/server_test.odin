@@ -2390,16 +2390,16 @@ h3_credit_refuses_a_resident_part_that_cannot_work :: proc(t: ^testing.T) {
 	testing.expect(t, !live_config_valid(raised), "more resident request streams than max_request_streams")
 	storeless := valid
 	storeless.stream_store = {}
-	testing.expect(t, !live_config_valid(storeless), "a resident part without a stream store")
+	testing.expect(t, live_config_valid(storeless) && !live_resident_housed(storeless), "a resident part without a stream store")
 	ringless := valid
 	ringless.stream_store.rings = nil
-	testing.expect(t, !live_config_valid(ringless), "a resident part without ring groups in the store")
+	testing.expect(t, live_config_valid(ringless) && !live_resident_housed(ringless), "a resident part without ring groups in the store")
 	unextended := valid
 	unextended.stream_store.extensions = nil
-	testing.expect(t, !live_config_valid(unextended), "a resident part without record extensions in the store")
+	testing.expect(t, live_config_valid(unextended) && !live_resident_housed(unextended), "a resident part without record extensions in the store")
 	slotless := valid
 	slotless.connection_pool = nil
-	testing.expect(t, !live_config_valid(slotless), "a resident part without a connection slot")
+	testing.expect(t, live_config_valid(slotless) && !live_resident_housed(slotless), "a resident part without a connection slot")
 	short: [4]budget.Block_Pool
 	cramped := credit_config(&short, 15 * 1024, 9, 4)
 	short[2].block_bytes -= budget.BLOCK_ALIGNMENT
@@ -2461,10 +2461,10 @@ h3_send_floor_is_blocks_in_the_connection_s_slot :: proc(t: ^testing.T) {
 	pools[2].block_bytes = live_slot_bytes(live_credit(valid).resident)
 	storeless := valid
 	storeless.stream_store = {}
-	testing.expect(t, !live_config_valid(storeless), "a send floor without a stream store")
+	testing.expect(t, live_config_valid(storeless) && !live_resident_housed(storeless), "a send floor without a stream store")
 	slotless := valid
 	slotless.connection_pool = nil
-	testing.expect(t, !live_config_valid(slotless), "a send floor without a connection slot")
+	testing.expect(t, live_config_valid(slotless) && !live_resident_housed(slotless), "a send floor without a connection slot")
 	cramped := valid
 	pools[2].block_bytes -= budget.BLOCK_ALIGNMENT
 	testing.expect(t, !live_config_valid(cramped), "a connection slot too small for the send floor")
@@ -2473,4 +2473,7 @@ h3_send_floor_is_blocks_in_the_connection_s_slot :: proc(t: ^testing.T) {
 	ringless.stream_store.rings = nil
 	ringless.stream_store.extensions = nil
 	testing.expect(t, live_config_valid(ringless), "a send floor alone needs no ring groups of its own")
+	testing.expect(t, live_resident_housed(ringless), "a send floor alone needs no ring groups of its own")
+	testing.expect(t, live_resident_housed(valid), "a send floor with its store and its slot")
+	testing.expect(t, live_resident_housed(Live_Config{}), "nothing resident needs no pool")
 }

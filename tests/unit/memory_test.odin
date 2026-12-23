@@ -418,6 +418,50 @@ server_memory_pins_the_sizes_an_h3_connection_is_planned_from :: proc(t: ^testin
 }
 
 @(test)
+server_memory_shape_takes_the_resident_part_from_the_h3_settings :: proc(t: ^testing.T) {
+	Settings_Case :: struct {
+		http3:    H3_Server_Config,
+		resident: quic.Stream_Resident,
+		added:    i64,
+	}
+	S :: H3_Server_Config{resident_window_bytes = 4 * 1024, resident_request_streams = 1, resident_uni_streams = 4}
+	M :: H3_Server_Config{resident_window_bytes = 15 * 1024, resident_request_streams = 9, resident_uni_streams = 4}
+	L :: H3_Server_Config{resident_window_bytes = 256 * 1024, resident_request_streams = 100, resident_uni_streams = 16}
+	today := memory_pin_shape({})
+	testing.expect_value(t, today.h3_resident, quic.Stream_Resident{})
+	leased := M
+	leased.max_window_bytes = 4 * 1024 * 1024
+	floored := M
+	floored.send_floor_blocks = 4
+	for entry in ([]Settings_Case {
+		{S, {blocks = 14, ring_groups = 2}, 19_776},
+		{M, {blocks = 41, ring_groups = 4}, 70_848},
+		{L, {blocks = 488, ring_groups = 30}, 903_360},
+		{leased, {blocks = 41, ring_groups = 4}, 70_848},
+		{{send_floor_blocks = 1}, {send_blocks = 1}, 1_280},
+		{{send_floor_blocks = 4}, {send_blocks = 4}, 5_120},
+		{floored, {blocks = 41, ring_groups = 4, send_blocks = 4}, 70_848 + 5_120},
+	}) {
+		needs := memory_pin_shape(entry.http3)
+		testing.expect_value(t, needs.h3_resident, entry.resident)
+		testing.expect_value(t, server_memory_required(needs), server_memory_required(today) + 1000 * entry.added)
+		own := quic.stream_resident_bytes(entry.resident, http3.SEND_STREAM_WINDOW, http3.RECEIVE_STREAM_WINDOW)
+		testing.expect_value(t, server_h3_slot_bytes(needs), server_h3_connection_bytes() + own)
+	}
+
+	for refused in ([]H3_Server_Config {
+		{resident_window_bytes = 15 * 1024},
+		{max_window_bytes = 1024 * 1024},
+		{send_floor_blocks = -1},
+	}) {
+		testing.expect_value(t, memory_pin_shape(refused).h3_resident, quic.Stream_Resident{})
+	}
+
+	without := Server_Config{protocols = {.HTTP1}, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, http3 = M}
+	testing.expect_value(t, server_memory_shape(without, 4).h3_resident, quic.Stream_Resident{})
+}
+
+@(test)
 server_memory_plan_carves_the_resident_part_of_each_h3_connection :: proc(t: ^testing.T) {
 	Resident_Case :: struct {
 		resident: quic.Stream_Resident,
