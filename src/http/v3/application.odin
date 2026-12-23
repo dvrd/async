@@ -2122,6 +2122,7 @@ live_adopt_config :: proc(s: ^Live) -> quic.Adopt_Config {
 			recv_max_streams = max(credit.request_streams, credit.uni_streams),
 		},
 		recv_streams = { credit.request_streams, credit.uni_streams },
+		local_uni_streams = SERVER_UNI_STREAMS,
 		lease = credit.lease,
 		credit_stats = counted,
 		windows = {

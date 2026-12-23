@@ -19,6 +19,7 @@ Adopt_Config :: struct {
 	windows:                                                          Stream_Windows,
 	raise_stream_limits:                                              bool,
 	recv_streams:                                                     [2]u64,
+	local_uni_streams:                                                u64,
 	lease:                                                            Credit_Limits,
 	credit_stats:                                                     ^Credit_Stats,
 	cid_shard:                                                        Maybe(u8),
@@ -123,6 +124,7 @@ adopt_established :: proc(
 			streams,
 			cfg.lease,
 			cfg.windows.resident,
+			cfg.local_uni_streams,
 		)
 	}
 

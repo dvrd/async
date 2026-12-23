@@ -24,6 +24,7 @@ Credit :: struct {
 	limit:      Credit_Limits,
 	round_at:   i64,
 	round_read: u64,
+	local_uni:  u64,
 	stats:      ^Credit_Stats,
 }
 
@@ -44,6 +45,7 @@ credit_begin :: proc(
 	streams: [2]u64,
 	lease: Credit_Limits,
 	resident: Stream_Resident,
+	local_uni: u64 = 0,
 ) -> (credit: Credit, valid: bool) {
 	floor := Credit_Limits{ window, streams }
 	limit := floor
@@ -58,7 +60,14 @@ credit_begin :: proc(
 		}
 	}
 
-	credit = { window = window, floor = floor, limit = limit }
+	credit = { window = window, floor = floor, limit = limit, local_uni = local_uni }
+	records := streams[0] + streams[1] + local_uni
+
+	if local_uni > CONNECTION_STREAMS { return {}, false }
+
+	if stream_resident_backs(resident) && records > u64(resident.ring_groups * POOL_RING_RECORDS) {
+		return {}, false
+	}
 
 	if limit == floor { return credit, true }
 	if !stream_resident_backs(resident) { return {}, false }
@@ -93,7 +102,9 @@ credit_receivers :: proc(c: ^Connection) -> int {
 credit_records :: proc(c: ^Connection) -> int {
 	role := int(c.role)
 
-	return credit_receivers(c) + int(c.opened[2 + role] - c.credit.reaped[2 + role])
+	local := max(c.opened[2 + role], c.credit.local_uni) - c.credit.reaped[2 + role]
+
+	return credit_receivers(c) + int(local)
 }
 
 credit_outstanding :: proc(c: ^Connection) -> u64 {

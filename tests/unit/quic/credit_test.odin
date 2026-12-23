@@ -44,8 +44,9 @@ credit_setup :: proc(
 	window: u64,
 	streams: [2]u64,
 	lease := Credit_Limits{},
+	local_uni: u64 = 0,
 ) -> Connection_Error {
-	credit, valid := credit_begin(window, streams, lease, f.windows.resident)
+	credit, valid := credit_begin(window, streams, lease, f.windows.resident, local_uni)
 
 	if !valid {
 		return .Invalid
@@ -680,4 +681,32 @@ credit_a_connection_without_a_resident_part_is_granted_each_stream_again :: proc
 	credit_test_read(plain, CREDIT_WINDOW, 0)
 	testing.expect_value(t, plain.credit.window, u64(CREDIT_WINDOW))
 	testing.expect_value(t, plain.credit.round_read, u64(0))
+}
+
+@(test)
+credit_a_lease_taken_before_the_local_streams_open_leaves_them_their_records :: proc(
+	t: ^testing.T,
+) {
+	f: Credit_Fixture
+	resident := Stream_Resident{blocks = credit_need(CREDIT_WINDOW, 12), ring_groups = 4}
+	credit_fixture(&f, resident, 400, 30, 1)
+	defer credit_fixture_destroy(&f)
+	c := f.c
+	c.role = .Server
+	lease := Credit_Limits{streams = {100, 0}}
+	testing.expect_value(t, credit_setup(&f, CREDIT_WINDOW, {8, 4}, lease, 3), Connection_Error.None)
+	defer pool_release(c)
+
+	for index in 0 ..< 5 {
+		_ = credit_test_open(t, c, u64(index))
+	}
+
+	testing.expect_value(t, c.recv_streams, [2]u64{12, 4})
+
+	for stream in 0 ..< 3 {
+		_, e := open_local(c, u64(stream) << 2 | 3)
+		testing.expect_value(t, e, Connection_Error.None)
+	}
+
+	testing.expect(t, credit_covered(c))
 }
