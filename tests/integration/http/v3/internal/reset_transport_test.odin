@@ -165,10 +165,18 @@ h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t
 	}
 
 	lane := pool.slots[0].client
-	for flushed := time.tick_now(); time.tick_since(flushed) < 200 * time.Millisecond; {
+	settled := false
+	for began := time.tick_now(); !settled && time.tick_since(began) < E2E_EXCHANGE_WAIT; {
 		_ = client_pump(lane)
-		thread.yield()
+		_, unacknowledged := quic.ack_eliciting_oldest(&lane.transport)
+		owed := lane.transport.model.ack_pending[int(quic.Space.Application)]
+		if unacknowledged || owed || batch_test_queued_units(lane.socket) > 0 {
+			time.sleep(time.Millisecond)
+			continue
+		}
+		settled = h3_test_wait_read(&server.steps, server.listener.socket) && batch_test_queued_units(lane.socket) == 0
 	}
+	testing.expect(t, settled, "nothing is in flight between the lane and the server")
 	sync.atomic_store(&server.forget, true)
 	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 	for !sync.atomic_load(&server.forgotten) && time.diff(time.now(), deadline) > 0 {thread.yield()}
