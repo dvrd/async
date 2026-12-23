@@ -637,6 +637,8 @@ h3_pool_keeper_serves_past_a_failing_lane :: proc(t: ^testing.T) {
 		failing.pending_output.n = 1
 		http3.udp_keep_pending(&failing.pending_output, []u8{0})
 		failing.pending_output.peer = failing.peer
+		failing.pending_output.mtu_probe = false
+		testing.expect_value(t, failing.pending_output.n, 1)
 		failing.shutdown.close_started = true
 	}
 	probes := probed.transport.model.pto_count
