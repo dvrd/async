@@ -12,6 +12,7 @@ import "core:sync"
 import "core:sys/posix"
 import "core:time"
 import async "shared:async"
+import budget "shared:async/budget"
 import http3 "shared:async/http/v3"
 import owned "shared:async/owned"
 import quic "shared:async/quic"
@@ -552,10 +553,11 @@ micro_main :: proc() {
 		micro_print("h3_record_get", count, false, ns)
 		ns = micro_time(span, l, proc(l: rawptr, i: int) {
 			l := cast(^async.H3_Server)l
-			async.h3_record_free(l, l._records[micro_random(i, len(l._records))])
-			request: http3.Server_Request
-			request.connection = u64(i % 64 + 1)
-			assert(async.h3_record_open(l, &request) != nil)
+			rec := l._records[micro_random(i, len(l._records))]
+			request := rec.capsule
+			async.h3_record_free(l, rec)
+			request^ = { connection = u64(i % 64 + 1) }
+			assert(async.h3_record_open(l, request) != nil)
 		})
 		micro_print("h3_record_free_open", count, false, ns)
 		ns = micro_time(span, l, proc(l: rawptr, i: int) {
@@ -639,6 +641,7 @@ micro_live :: proc(k: int, phases: bool) -> ^http3.Live {
 	p.transport.idle_hold = true
 	p.request_quiet_at = http3.transport_now()
 	p.user = p
+	p.transport.streams.allocator = context.allocator
 
 	for i in 0 ..< k {
 		slot := http3.live_in_stream(p, u64(4 * i))
@@ -652,6 +655,7 @@ micro_live :: proc(k: int, phases: bool) -> ^http3.Live {
 }
 
 micro_live_free :: proc(p: ^http3.Live) {
+	quic.stream_extension_give(&p.transport)
 	free(p)
 }
 
@@ -672,7 +676,7 @@ micro_server :: proc(count, k: int) -> ^http3.Server {
 micro_server_free :: proc(s: ^http3.Server) {
 	for c in s.peers {
 		if c != nil {
-			free(http3.live_of(c))
+			micro_live_free(http3.live_of(c))
 		}
 	}
 
@@ -686,11 +690,17 @@ micro_listener :: proc(task: ^async.Task, count: int) -> ^async.H3_Server {
 	l._task = task
 	l._config.allocator = context.allocator
 	assert(async.h3_handler_table_init(&l._handlers, 64, context.allocator) == nil)
+	blocks := budget.Block_Pool_Config {
+		block_bytes = async.REQUEST_BLOCK_BYTES,
+		keep        = async.H3_RECORD_SPARES,
+		backing     = context.allocator,
+	}
+	assert(budget.block_pool_init(&l._blocks, blocks) == .None)
 
 	for i in 0 ..< count {
-		request: http3.Server_Request
+		request := new(http3.Server_Request)
 		request.connection = u64(i % 64 + 1)
-		assert(async.h3_record_open(l, &request) != nil)
+		assert(async.h3_record_open(l, request) != nil)
 	}
 
 	return l
@@ -698,10 +708,14 @@ micro_listener :: proc(task: ^async.Task, count: int) -> ^async.H3_Server {
 
 micro_listener_free :: proc(l: ^async.H3_Server) {
 	for len(l._records) > 0 {
-		async.h3_record_free(l, l._records[len(l._records) - 1])
+		rec := l._records[len(l._records) - 1]
+		request := rec.capsule
+		async.h3_record_free(l, rec)
+		free(request)
 	}
 
 	delete(l._records)
 	async.h3_handler_table_destroy(&l._handlers, context.allocator)
+	budget.block_pool_destroy(&l._blocks)
 	free(l)
 }
