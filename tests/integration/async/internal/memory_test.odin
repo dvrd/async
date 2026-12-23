@@ -1860,7 +1860,34 @@ Listener_Reach :: struct {
 	slots:         [][^]u8,
 	opened:        int,
 	blocks, rings: int,
+	drained:       bool,
+	slot_bytes:    int,
+	slots_reached: int,
+	own_blocks:    int,
+	send_blocks:   int,
+	taken:         [dynamic][^]u8,
+	groups:        [dynamic][^]u8,
 	done:          sync.Sema,
+}
+
+listener_reach_drain :: proc(pool: ^budget.Block_Pool, into: ^[dynamic][^]u8) {
+	for {
+		block, failed := budget.block_take(pool)
+
+		if failed != nil {
+			return
+		}
+
+		append(into, block)
+	}
+}
+
+listener_reach_refill :: proc(pool: ^budget.Block_Pool, from: ^[dynamic][^]u8) {
+	for block in from {
+		budget.block_give(pool, block)
+	}
+
+	clear(from)
 }
 
 listener_reach_resume :: proc(data: rawptr) -> Resume_Result {
@@ -1873,31 +1900,47 @@ listener_reach_resume :: proc(data: rawptr) -> Resume_Result {
 		return .Done
 	}
 	live := p.s._h3._live.config
+	credit := http3.live_credit(live)
 	p.blocks = budget.block_pool_capacity(live.stream_store.pool)
 	p.rings = budget.block_pool_capacity(live.stream_store.rings)
+	p.slot_bytes = live.connection_pool.block_bytes
+	p.slots_reached = budget.block_pool_capacity(live.connection_pool)
+	if p.drained {
+		listener_reach_drain(live.stream_store.pool, &p.taken)
+		listener_reach_drain(live.stream_store.rings, &p.groups)
+	}
 	windows := quic.Stream_Windows {
 		send      = http3.SEND_STREAM_WINDOW,
 		recv      = http3.RECEIVE_STREAM_WINDOW,
 		store     = live.stream_store,
 		allocator = mem.panic_allocator(),
+		resident  = credit.resident,
 	}
-	streams := [2]u64{http3.REQUEST_STREAMS, http3.PEER_UNI_STREAMS}
+	streams := [2]u64{credit.request_streams, credit.uni_streams}
 	for &c, index in p.conns {
 		slot, failed := budget.block_take(live.connection_pool)
 		if failed != nil {
 			break
 		}
-		if quic.pool_setup(&c, windows, http3.RECEIVE_CONNECTION_WINDOW, streams) != .None {
+		if credit.resident != {} {
+			windows.resident_memory = slot[http3.live_record_bytes():]
+			windows.resident_bytes = p.slot_bytes - http3.live_record_bytes()
+		}
+		if quic.pool_setup(&c, windows, credit.window, streams) != .None {
 			budget.block_give(live.connection_pool, slot)
 			break
 		}
 		p.slots[index] = slot
 		p.opened += 1
+		p.own_blocks += c.streams.reserve_n
+		p.send_blocks += c.streams.send_n
 	}
 	for &c, index in p.conns[:p.opened] {
 		quic.pool_release(&c)
 		budget.block_give(live.connection_pool, p.slots[index])
 	}
+	listener_reach_refill(live.stream_store.pool, &p.taken)
+	listener_reach_refill(live.stream_store.rings, &p.groups)
 	server_destroy(&p.s)
 	return .Done
 }
@@ -1972,6 +2015,81 @@ h3_listener_reaches_the_floor_of_every_connection_planned_for_it :: proc(t: ^tes
 }
 
 @(test)
+h3_listener_holds_the_resident_part_of_every_connection_planned_for_it :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	credentials: Pool_Credentials
+	if !pool_credentials_load(t, &credentials) {
+		return
+	}
+	defer pool_credentials_destroy(t, &credentials)
+
+	for workers in ([]int{4, 8}) {
+		p := new(Listener_Reach)
+		defer free(p)
+		p.conns = make([]quic.Connection, LISTENER_REACH_CONNECTIONS)
+		defer delete(p.conns)
+		p.slots = make([][^]u8, LISTENER_REACH_CONNECTIONS)
+		defer delete(p.slots)
+		defer delete(p.taken)
+		defer delete(p.groups)
+		p.drained = true
+		testing.expect(t, init(&p.r, {workers = workers, task_capacity = 8, io_capacity = 16}) == nil)
+		testing.expect(t, start(&p.r) == nil)
+		p.config = Server_Config {
+			endpoint  = {net.IP4_Loopback, 0},
+			tls       = Accept_TLS_Config{certificates = {credentials.store}},
+			protocols = {.HTTP3},
+			http3     = {
+				listeners                = 1,
+				max_connections          = LISTENER_REACH_CONNECTIONS,
+				resident_window_bytes    = 15 * 1024,
+				resident_request_streams = 9,
+				resident_uni_streams     = 4,
+				send_floor_blocks        = 1,
+			},
+		}
+		settings, valid := server_config_resolve(&p.r, p.config)
+		assert(valid)
+		shape := server_memory_shape(settings, workers)
+		testing.expect_value(t, shape.h3_connections, LISTENER_REACH_CONNECTIONS)
+		testing.expect_value(t, shape.h3_resident, quic.Stream_Resident{blocks = 41, ring_groups = 4, send_blocks = 1})
+		p.config.memory_limit = server_memory_required(shape)
+		p.task = {
+			data = p,
+			resume = listener_reach_resume,
+			on_done = proc(data: rawptr) {sync.post(&(cast(^Listener_Reach)data).done)},
+		}
+		testing.expect(t, spawn(&p.r, &p.task) == nil)
+		testing.expect(t, sync.sema_wait_with_timeout(&p.done, 60 * time.Second), "the server began")
+		testing.expect(t, wait_idle(&p.r) == nil)
+		shutdown(&p.r)
+		testing.expect(t, join(&p.r) == nil)
+		testing.expect(t, destroy(&p.r) == nil)
+		testing.expectf(t, p.begin == nil, "server_begin: %v", p.begin)
+		testing.expect_value(t, p.slot_bytes, server_h3_slot_bytes(shape))
+		testing.expect_value(t, p.slot_bytes, server_h3_connection_bytes() + 42 * 1280 + 4 * 8256)
+		testing.expectf(
+			t,
+			p.slots_reached >= LISTENER_REACH_CONNECTIONS,
+			"%d workers: the listener reaches %d slots for %d connections",
+			workers,
+			p.slots_reached,
+			LISTENER_REACH_CONNECTIONS,
+		)
+		testing.expectf(
+			t,
+			p.opened == LISTENER_REACH_CONNECTIONS,
+			"%d workers: %d of %d planned connections found their resident part with the store empty",
+			workers,
+			p.opened,
+			LISTENER_REACH_CONNECTIONS,
+		)
+		testing.expect_value(t, p.own_blocks, LISTENER_REACH_CONNECTIONS * 41)
+		testing.expect_value(t, p.send_blocks, LISTENER_REACH_CONNECTIONS)
+	}
+}
+
+@(test)
 h3_listeners_each_reach_the_floor_of_their_share_of_connections :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
 	WORKERS :: 4
@@ -2014,6 +2132,15 @@ h3_listeners_each_reach_the_floor_of_their_share_of_connections :: proc(t: ^test
 		seen[index] = store.pool
 		blocks := budget.block_pool_capacity(store.pool)
 		rings := budget.block_pool_capacity(store.rings)
+		slots := budget.block_pool_capacity(shard._live.config.connection_pool)
+		testing.expectf(
+			t,
+			slots >= LISTENER_REACH_CONNECTIONS,
+			"listener %d reaches %d slots for its %d connections",
+			index,
+			slots,
+			LISTENER_REACH_CONNECTIONS,
+		)
 		testing.expectf(
 			t,
 			blocks >= LISTENER_REACH_CONNECTIONS * quic.STREAM_FLOOR_BLOCKS,
