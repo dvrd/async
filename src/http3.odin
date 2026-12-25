@@ -29,6 +29,10 @@ H3_DEFAULT_RECEIVE_BUFFER_BYTES :: http3.LISTENER_RECEIVE_BUFFER
 H3_MAX_RECEIVE_BUFFER_BYTES :: http3.LISTENER_RECEIVE_BUFFER_MAX
 H3_RECEIVE_BUFFER_OFF :: http3.LISTENER_RECEIVE_BUFFER_OFF
 H3_DEFAULT_REQUEST_BODY_BYTES :: 64 * mem.Kilobyte
+H3_DEFAULT_RESIDENT_WINDOW_BYTES :: 15 * mem.Kilobyte
+H3_DEFAULT_RESIDENT_REQUEST_STREAMS :: 9
+H3_DEFAULT_RESIDENT_UNI_STREAMS :: 4
+H3_DEFAULT_MAX_WINDOW_BYTES :: mem.Megabyte
 H3_DEFAULT_RESPONSE_MIN_RATE :: http3.RESPONSE_MIN_RATE
 H3_DEFAULT_RESPONSE_RATE_GRACE :: http3.RESPONSE_RATE_GRACE
 H3_DEFAULT_UNPRODUCTIVE_FRAMES :: http3.UNPRODUCTIVE_FRAMES
@@ -365,6 +369,15 @@ h3_request_block_bytes :: proc(config: H3_Server_Config) -> int {
 	live, _ := h3_listen_config_resolve(config)
 
 	return http3.request_block_bytes(live)
+}
+
+h3_credit_unset :: proc(config: H3_Server_Config) -> bool {
+	return(
+		config.resident_window_bytes == 0 &&
+		config.resident_request_streams == 0 &&
+		config.resident_uni_streams == 0 &&
+		config.max_window_bytes == 0 \
+	)
 }
 
 h3_credit_valid :: proc(config: H3_Server_Config) -> bool {

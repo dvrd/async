@@ -445,11 +445,17 @@ so 1,024 entries with a `max_age` of 10 s serve 48 early-data resumptions per se
 
 A host of `shared:async/tls` that drives `Server_Handshake` itself has no request policy below it: with `no_anti_replay` every byte it reads under the early traffic secret may be a replay inside that window, and the idempotence check is its own to write.
 
-### HTTP/3 receive credit and the send floor (decided 2026-12-22)
+### HTTP/3 receive credit and the send floor (decided 2026-12-22, defaults 2026-12-24)
 
-A QUIC peer may send what the connection's credit allows before the application reads any of it: the connection window in octets, and a number of streams it may open. Every octet inside that credit has to be stored until it is read, in blocks of 1,024 octets, and every stream needs a record in a ring group. By default an HTTP/3 connection advertises 4 MiB, `max_request_streams` request streams (100) and 16 unidirectional streams, owns five blocks and one ring group, and takes the rest on demand from the listener's part of the stream store (`quic.stream_block`, `quic.stream_ring`). A few dozen peers that send one octet per block inside their credit empty that store for everybody else.
+A QUIC peer may send what the connection's credit allows before the application reads any of it: the connection window in octets, and a number of streams it may open. Every octet inside that credit has to be stored until it is read, in blocks of 1,024 octets, and every stream needs a record in a ring group. Without a resident part an HTTP/3 connection advertises 4 MiB, `max_request_streams` request streams (100) and 16 unidirectional streams, owns five blocks and one ring group, and takes the rest on demand from the listener's part of the stream store (`quic.stream_block`, `quic.stream_ring`). A few dozen peers that send one octet per block inside their credit empty that store for everybody else.
 
-Five fields of `H3_Server_Config` (`Server_Config.http3`) change that. All five zero is the behaviour above, and it stays the default.
+Five fields of `H3_Server_Config` (`Server_Config.http3`) change that.
+
+**Defaults.** A server begun with `server_begin` whose first four fields are all zero takes a resident part: `resident_window_bytes` 15 KiB (`H3_DEFAULT_RESIDENT_WINDOW_BYTES`), `resident_request_streams` 9 or `max_request_streams` if that is less, `resident_uni_streams` 4 and `max_window_bytes` 1 MiB (`H3_DEFAULT_MAX_WINDOW_BYTES`): the row M below, 70,848 octets more per planned connection. A host that sets any of the four sets the group itself and none is filled in. `send_floor_blocks` stays 0. A listener begun on its own with `h3_server_begin` has no pools to hold a resident part and keeps the behaviour above; the "Zero is" column describes it.
+
+The numbers were chosen on measurements (50 ms round trip, 1 GiB, 1,000 planned connections). With 15 KiB a 64 KiB upload takes about one round trip more than with the 4 MiB window, pages are unchanged, and 24 peers that sent one octet per block held 576 blocks of the store where they had held 74,569 of 83,432. With a 1 MiB cap four parallel 4 MiB uploads took as long as with the 4 MiB window; a cap of 271 KiB made them 2.8 times slower; with a 4 MiB cap 48 connections uploading without pause took the whole lendable store.
+
+**What the defaults leave open.** A connection keeps a window it earned while it stays open. At the 1 MiB cap that is up to 1,232 blocks (1,024 and two for each of 104 streams), so about 59 quiet connections can hold the 72,897 lendable blocks of a 1 GiB server, and with no send floor a connection then has no block to answer from until one comes back. `send_floor_blocks` closes that at 1,280 octets a block per planned connection; a smaller `max_window_bytes` raises the number of connections it takes.
 
 | Field | Zero is | Bounds |
 | --- | --- | --- |

@@ -2453,6 +2453,7 @@ internal	H3_DEFAULT_INFORMATIONAL	alias	http3.MAX_INFORMATIONAL
 internal	H3_DEFAULT_INFORMATIONAL	target	int
 internal	H3_DEFAULT_LANES	alias	http3.DEFAULT_POOL_LANES
 internal	H3_DEFAULT_LANES	target	untyped integer
+internal	H3_DEFAULT_MAX_WINDOW_BYTES	alias	mem.Megabyte
 internal	H3_DEFAULT_RECEIVE_BUFFER_BYTES	alias	http3.LISTENER_RECEIVE_BUFFER
 internal	H3_DEFAULT_RECEIVE_BUFFER_BYTES	target	untyped integer
 internal	H3_DEFAULT_REQUEST_BODY_BYTES	const	type_of(mem.Kilobyte)
@@ -2462,6 +2463,9 @@ internal	H3_DEFAULT_REQUEST_FIELD_BYTES	alias	http3.REQUEST_FIELD_BYTES
 internal	H3_DEFAULT_REQUEST_FIELD_BYTES	target	untyped integer
 internal	H3_DEFAULT_REQUEST_STREAMS	alias	http3.REQUEST_STREAMS
 internal	H3_DEFAULT_REQUEST_STREAMS	target	untyped integer
+internal	H3_DEFAULT_RESIDENT_REQUEST_STREAMS	const	untyped integer
+internal	H3_DEFAULT_RESIDENT_UNI_STREAMS	const	untyped integer
+internal	H3_DEFAULT_RESIDENT_WINDOW_BYTES	const	type_of(mem.Kilobyte)
 internal	H3_DEFAULT_RESPONSE_MIN_RATE	alias	http3.RESPONSE_MIN_RATE
 internal	H3_DEFAULT_RESPONSE_MIN_RATE	target	untyped integer
 internal	H3_DEFAULT_RESPONSE_RATE_GRACE	alias	http3.RESPONSE_RATE_GRACE
@@ -4346,6 +4350,7 @@ internal	h3_client_tunnel_writable	proc	proc(t: ^H3_Client_Tunnel) -> int
 internal	h3_client_tunnel_write	proc	proc(t: ^H3_Client_Tunnel, data: []u8) -> (int, Error)
 internal	h3_connection_handlers	proc	proc(l: ^H3_Server, connection: u64) -> int
 internal	h3_connection_handlers_scan	proc	proc(l: ^H3_Server, connection: u64) -> int
+internal	h3_credit_unset	proc	proc(config: H3_Server_Config) -> bool
 internal	h3_credit_valid	proc	proc(config: H3_Server_Config) -> bool
 internal	h3_deadline_left	proc	proc(r: ^Runtime, d: Deadline) -> time.Duration
 internal	h3_default_listeners	proc	proc(runtime: ^Runtime) -> int

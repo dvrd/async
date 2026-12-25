@@ -1973,6 +1973,7 @@ h3_listener_reaches_the_floor_of_every_connection_planned_for_it :: proc(t: ^tes
 		assert(valid)
 		shape := server_memory_shape(settings, workers)
 		testing.expect_value(t, shape.h3_connections, LISTENER_REACH_CONNECTIONS)
+		floor, groups := quic.stream_store_floor(shape.h3_resident)
 		p.config.memory_limit = server_memory_required(shape)
 		p.task = {
 			data = p,
@@ -1988,16 +1989,16 @@ h3_listener_reaches_the_floor_of_every_connection_planned_for_it :: proc(t: ^tes
 		testing.expectf(t, p.begin == nil, "server_begin: %v", p.begin)
 		testing.expectf(
 			t,
-			p.blocks >= LISTENER_REACH_CONNECTIONS * quic.STREAM_FLOOR_BLOCKS,
+			p.blocks >= LISTENER_REACH_CONNECTIONS * floor,
 			"%d workers: the listener reaches %d stream blocks, %d connections need %d",
 			workers,
 			p.blocks,
 			LISTENER_REACH_CONNECTIONS,
-			LISTENER_REACH_CONNECTIONS * quic.STREAM_FLOOR_BLOCKS,
+			LISTENER_REACH_CONNECTIONS * floor,
 		)
 		testing.expectf(
 			t,
-			p.rings >= LISTENER_REACH_CONNECTIONS,
+			p.rings >= LISTENER_REACH_CONNECTIONS * groups,
 			"%d workers: the listener reaches %d ring groups for %d connections",
 			workers,
 			p.rings,
@@ -2116,6 +2117,8 @@ h3_listeners_each_reach_the_floor_of_their_share_of_connections :: proc(t: ^test
 	assert(valid)
 	shape := server_memory_shape(settings, WORKERS)
 	testing.expect_value(t, shape.h3_connections, LISTENERS * LISTENER_REACH_CONNECTIONS)
+	floor, groups := quic.stream_store_floor(shape.h3_resident)
+	testing.expect_value(t, shape.h3_resident, h3_resident(settings.http3))
 	run.config.memory_limit = server_memory_required(shape)
 	if !pool_server_start(t, &r, run) {
 		return
@@ -2143,16 +2146,16 @@ h3_listeners_each_reach_the_floor_of_their_share_of_connections :: proc(t: ^test
 		)
 		testing.expectf(
 			t,
-			blocks >= LISTENER_REACH_CONNECTIONS * quic.STREAM_FLOOR_BLOCKS,
+			blocks >= LISTENER_REACH_CONNECTIONS * floor,
 			"listener %d reaches %d stream blocks, its %d connections need %d",
 			index,
 			blocks,
 			LISTENER_REACH_CONNECTIONS,
-			LISTENER_REACH_CONNECTIONS * quic.STREAM_FLOOR_BLOCKS,
+			LISTENER_REACH_CONNECTIONS * floor,
 		)
 		testing.expectf(
 			t,
-			rings >= LISTENER_REACH_CONNECTIONS,
+			rings >= LISTENER_REACH_CONNECTIONS * groups,
 			"listener %d reaches %d ring groups for its %d connections",
 			index,
 			rings,

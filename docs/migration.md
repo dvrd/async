@@ -6,6 +6,20 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The fixes of the 2026-12-21 security audit. The stable tier gains one field, `Server_Config.min_handshake_timeout`, and nothing in it changes; the points below are what a host can observe.
 
+### An HTTP/3 server advertises the credit it holds memory for
+
+A server begun with `server_begin` that leaves `http3.resident_window_bytes`, `resident_request_streams`, `resident_uni_streams` and `max_window_bytes` at zero now takes 15 KiB, 9 request streams, 4 unidirectional streams and a 1 MiB cap, where it advertised 4 MiB and `max_request_streams` + 16 streams backed by five blocks. A host checks three things before it moves its pin:
+
+- **Memory.** Each planned HTTP/3 connection needs 70,848 octets more (`server_memory_required`). A `memory_limit` that only just fitted `http3.max_connections` is refused with the shortfall; raise it, lower the connections, or set a smaller resident part (4 KiB, 1 and 4 costs 19,776).
+- **What peers see.** `initial_max_data` 15,360 and 9 bidirectional streams, growing on demand. An upload takes about one round trip more to start; a client that opens more than 9 requests at once waits for MAX_STREAMS, four streams at a time. A session ticket issued under the old limits is refused early data once.
+- **To keep the old numbers with memory behind them**, set 256 KiB, `max_request_streams` and 16: 903,360 octets per connection. The unbacked 4 MiB is no longer reachable through `server_begin`; `h3_server_begin` on its own is unchanged.
+
+`send_floor_blocks` stays 0. `docs/configs.md` section 4 says what that leaves open. Root: `H3_DEFAULT_RESIDENT_WINDOW_BYTES`, `H3_DEFAULT_RESIDENT_REQUEST_STREAMS`, `H3_DEFAULT_RESIDENT_UNI_STREAMS`, `H3_DEFAULT_MAX_WINDOW_BYTES`, `h3_credit_unset`.
+
+### HTTP/3 stream credit is announced once half a window was read (`shared:async/quic`)
+
+A receiver sent MAX_STREAM_DATA after every read. ngtcp2 counts such a frame when it arrives after the end of the stream and closes the connection after 1,000 of them, so curl and h2load were cut off after about 1,000 uploads of 64 KiB on one connection. Credit is now announced when the limit crosses half a window. One upload over a 50 ms path that the 256 KiB stream window limits is about 17% slower.
+
 ### The HTTP/2 encoder no longer sends an older header for a new one
 
 With its dynamic table exactly full, an HPACK encoder that had to encode a header block a second time (a block over 247 octets) restored the entry records of its table without their octets, and later sent the index of an old entry for a new field of the same sizes. Servers and clients are both affected; there is nothing for a host to change.
@@ -97,7 +111,7 @@ While connections wait for a TLS record unit, the accept task tends the pool eve
 
 ### HTTP/3 receive credit can be backed by memory, and a connection can own blocks to send from
 
-Every HTTP/3 connection advertises 4 MiB of connection credit and 100 + 16 streams but owns five stream blocks; the rest comes from the listener's stream store on demand, so a few dozen peers that send one octet per block inside their credit emptied it for every other connection. Five new settings of `H3_Server_Config` (`Server_Config.http3`) let a host bound that: `resident_window_bytes`, `resident_request_streams`, `resident_uni_streams`, `max_window_bytes` and `send_floor_blocks`. **All five zero is the behaviour of v0.16.0 and stays the default.** `docs/configs.md` ("HTTP/3 receive credit and the send floor") has the rule, the costs and the lease rules in full.
+Every HTTP/3 connection advertises 4 MiB of connection credit and 100 + 16 streams but owns five stream blocks; the rest comes from the listener's stream store on demand, so a few dozen peers that send one octet per block inside their credit emptied it for every other connection. Five new settings of `H3_Server_Config` (`Server_Config.http3`) let a host bound that: `resident_window_bytes`, `resident_request_streams`, `resident_uni_streams`, `max_window_bytes` and `send_floor_blocks`. **A listener begun on its own with all five at zero behaves as v0.16 did; a server begun with `server_begin` takes the defaults of the entry above.** `docs/configs.md` ("HTTP/3 receive credit and the send floor") has the rule, the costs and the lease rules in full.
 
 - With a resident window set, a connection advertises only the credit it holds blocks for, in its own slot from adoption to release, and is lent more by the store when the application reads fast (the window, up to `max_window_bytes`) or the peer uses more than half its streams (request streams, up to `max_request_streams`). A lease the store cannot serve is a wait, never a close.
 - `send_floor_blocks` gives each connection that many blocks of its own to send from, so it answers at floor pace when the store is empty.

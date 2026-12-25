@@ -1349,6 +1349,47 @@ h3_record_request_bytes_bound_the_server_config :: proc(t: ^testing.T) {
 }
 
 @(test)
+h3_credit_settings_left_unset_take_the_default_resident_part :: proc(t: ^testing.T) {
+	r: Runtime
+	config := Server_Config {
+		protocols = {.HTTP3},
+		tls       = Accept_TLS_Config{get_certificate = h3_test_no_certificate},
+	}
+	settings, valid := server_config_resolve(&r, config)
+	testing.expect(t, valid)
+	testing.expect_value(t, settings.http3.resident_window_bytes, 15 * 1024)
+	testing.expect_value(t, settings.http3.resident_request_streams, 9)
+	testing.expect_value(t, settings.http3.resident_uni_streams, 4)
+	testing.expect_value(t, settings.http3.max_window_bytes, 1024 * 1024)
+	testing.expect_value(t, settings.http3.send_floor_blocks, 0)
+	testing.expect_value(t, h3_resident(settings.http3), quic.Stream_Resident{blocks = 41, ring_groups = 4})
+
+	config.http3.max_request_streams = 4
+	settings, valid = server_config_resolve(&r, config)
+	testing.expect(t, valid)
+	testing.expect_value(t, settings.http3.resident_request_streams, 4)
+
+	config.http3 = {resident_window_bytes = 4 * 1024, resident_request_streams = 1, resident_uni_streams = 4}
+	settings, valid = server_config_resolve(&r, config)
+	testing.expect(t, valid)
+	testing.expect_value(t, settings.http3.resident_window_bytes, 4 * 1024)
+	testing.expect_value(t, settings.http3.max_window_bytes, 0)
+
+	config.http3 = {send_floor_blocks = 2}
+	settings, valid = server_config_resolve(&r, config)
+	testing.expect(t, valid)
+	testing.expect_value(t, settings.http3.resident_window_bytes, 15 * 1024)
+	testing.expect_value(t, settings.http3.send_floor_blocks, 2)
+
+	config.protocols = {.HTTP1}
+	config.http3 = {}
+	settings, valid = server_config_resolve(&r, config)
+	testing.expect(t, valid)
+	testing.expect_value(t, h3_credit_unset(H3_Server_Config{}), true)
+	testing.expect_value(t, h3_credit_unset(H3_Server_Config{max_window_bytes = 1}), false)
+}
+
+@(test)
 h3_credit_settings_are_checked_when_the_server_begins :: proc(t: ^testing.T) {
 	Credit_Case :: struct {
 		http3: H3_Server_Config,
