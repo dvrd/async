@@ -276,7 +276,7 @@ server_memory_connections_fit_the_connection_share :: proc(t: ^testing.T) {
 	fit := server_memory_connections(limit, needs)
 	needs.connections = fit
 	rest := limit - 2 * SERVER_WORKER_FIXED_BYTES - i64(fit * state)
-	testing.expect_value(t, server_memory_rest(limit, needs), rest)
+	testing.expect_value(t, server_memory_rest(limit, needs), rest / 100 * 100)
 	testing.expect(t, i64(fit * record) <= rest / 100 * SERVER_CONNECTION_SHARE_PERCENT, "the records in the share")
 	testing.expect_value(t, server_memory_plan(limit, needs).shortfall_bytes, i64(0))
 	needs.connections = fit + 1
@@ -307,6 +307,95 @@ server_memory_derived_connections_cover_their_footprint :: proc(t: ^testing.T) {
 		if limit > 1 << 30 {
 			testing.expect(t, derived.connections >= 100_000, "the required limit derives its connections")
 		}
+	}
+}
+
+MEMORY_PROTOCOL_SETS :: [?]bit_set[Protocol]{{.HTTP1}, {.HTTP2}, {.HTTP1, .HTTP2}, {.HTTP3}, {.HTTP1, .HTTP2, .HTTP3}}
+
+memory_full_shape :: proc(protocols: bit_set[Protocol], workers, connections, h3_connections: int) -> Server_Memory_Shape {
+	settings := Server_Config {
+		protocols = protocols,
+		tls = Accept_TLS_Config{},
+		request_bytes = SERVER_DEFAULT_REQUEST_BYTES,
+		max_connections = connections,
+		http3 = {max_connections = max(h3_connections / workers, 1), listeners = workers},
+	}
+	return server_memory_shape(settings, workers)
+}
+
+memory_expect_least_rest :: proc(t: ^testing.T, needs: Server_Memory_Shape, least: i64, loc := #caller_location) {
+	STEP :: 200
+	rest := server_memory_rest(server_memory_required(needs), needs)
+	testing.expectf(t, rest >= least && rest < least + STEP, "the least rest is %d, not %d", rest, least, loc = loc)
+}
+
+memory_held_bytes :: proc(t: ^testing.T, plan: Server_Memory_Plan, needs: Server_Memory_Shape) -> i64 {
+	plan := plan
+	carved, valid := budget.memory_plan_carved_bytes({specs = plan.specs[:]})
+	testing.expect(t, valid, "laid out")
+	return carved + i64(needs.workers) * SERVER_WORKER_FIXED_BYTES + server_h3_table_bytes(needs)
+}
+
+memory_most_held :: proc(protocols: bit_set[Protocol], limit: i64) -> i64 {
+	return limit / 100 * (SERVER_H3_PLAN_PERCENT if .HTTP3 in protocols else SERVER_LOAD_SHED)
+}
+
+@(test)
+server_memory_plan_leaves_the_heap_its_part_of_the_limit :: proc(t: ^testing.T) {
+	for protocols in MEMORY_PROTOCOL_SETS {
+		for workers in ([]int{1, 4, 8}) {
+			for limit in ([]i64{128 << 20, 256 << 20, 1 << 30, 12 << 30}) {
+				derived := memory_full_shape(protocols, workers, 0, 128)
+				derived.connections = server_memory_connections(limit, derived)
+				plan := server_memory_plan(limit, derived)
+				testing.expectf(t, plan.shortfall_bytes == 0, "%v %d workers %d", protocols, workers, limit)
+				held := memory_held_bytes(t, plan, derived)
+				most := memory_most_held(protocols, limit)
+				testing.expectf(t, held <= most, "%v %d workers: %d of %d held", protocols, workers, held, limit)
+			}
+
+			for count in ([]int{1000, 10_000}) {
+				asked := memory_full_shape(protocols, workers, count, count)
+				least := server_memory_required(asked)
+				plan := server_memory_plan(least, asked)
+				testing.expect_value(t, plan.shortfall_bytes, i64(0))
+				held := memory_held_bytes(t, plan, asked)
+				most := memory_most_held(protocols, least)
+				testing.expectf(t, held <= most, "%v %d workers: %d of the least %d", protocols, workers, held, least)
+				testing.expect_value(t, server_memory_plan(least - 1, asked).shortfall_bytes, i64(1))
+			}
+		}
+	}
+}
+
+@(test)
+server_memory_plan_holds_at_the_largest_limits :: proc(t: ^testing.T) {
+	for protocols in MEMORY_PROTOCOL_SETS {
+		for secure in ([]bool{false, true}) {
+			needs := memory_full_shape(protocols, 1, 1, 1)
+			needs.tls = secure
+			needs.ws_session = 0
+			for limit in ([]i64{SERVER_MEMORY_SEARCH_MAX, max(i64) / 2, max(i64)}) {
+				rest := server_memory_rest(limit, needs)
+				testing.expectf(t, rest > limit / 2 && rest < limit, "%v tls %v: %d of %d", protocols, secure, rest, limit)
+				testing.expect(t, server_memory_enough_at(limit, needs), "enough")
+			}
+		}
+	}
+}
+
+@(test)
+server_memory_shares_are_what_the_pools_take :: proc(t: ^testing.T) {
+	LIMIT :: i64(1) << 40
+	ROUNDING :: i64(1) << 22
+	for protocols in MEMORY_PROTOCOL_SETS {
+		needs := memory_full_shape(protocols, 4, 1000, 1000)
+		rest := server_memory_rest(LIMIT, needs)
+		testing.expect_value(t, rest, (LIMIT - server_memory_fixed(needs)) / 100 * 100)
+		pools := rest / 100 * server_memory_shares(needs)
+		planned := server_memory_fixed(needs) + server_connections_record_bytes(needs) + pools
+		held := memory_held_bytes(t, server_memory_plan(LIMIT, needs), needs)
+		testing.expectf(t, abs(planned - held) < ROUNDING, "%v: %d planned, %d held", protocols, planned, held)
 	}
 }
 
@@ -346,7 +435,9 @@ server_memory_plan_reserves_a_floor_per_h3_connection :: proc(t: ^testing.T) {
 	testing.expect_value(t, least_flights, SERVER_MIN_QUIC_FLIGHTS_PER_SHARE * shares)
 	required := server_memory_required(needs)
 	added := 100_000 * each + side(needs) - side(least) + tables - server_h3_table_bytes(least)
-	testing.expect_value(t, required, server_memory_required(least) + added)
+	testing.expect_value(t, server_memory_fixed(needs), server_memory_fixed(least) + added)
+	memory_expect_least_rest(t, needs, 11_424_000)
+	memory_expect_least_rest(t, least, 11_424_000)
 	plan := server_memory_plan(required, needs)
 	testing.expect_value(t, plan.shortfall_bytes, i64(0))
 	testing.expect(t, plan.specs[SERVER_POOL_QUIC_RING].count >= 100_000, "a ring group each")
@@ -403,7 +494,7 @@ server_memory_pins_the_sizes_an_h3_connection_is_planned_from :: proc(t: ^testin
 	testing.expect_value(t, needs.h3_connections, 1000)
 	fixed := server_memory_fixed(needs)
 	testing.expect_value(t, fixed - 1000 * i64(live), i64(19_220_846))
-	testing.expect_value(t, server_memory_required(needs) - fixed, i64(11_424_000))
+	memory_expect_least_rest(t, needs, 11_424_000)
 	plan := server_memory_plan(1 << 30, needs)
 	lendable := int((1 << 30 - fixed) / 100 * SERVER_QUIC_STREAM_SHARE_PERCENT / 1280)
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_STREAM].count, lendable + 1000 * 5)
@@ -444,7 +535,8 @@ server_memory_shape_takes_the_resident_part_from_the_h3_settings :: proc(t: ^tes
 	}) {
 		needs := memory_pin_shape(entry.http3)
 		testing.expect_value(t, needs.h3_resident, entry.resident)
-		testing.expect_value(t, server_memory_required(needs), server_memory_required(today) + 1000 * entry.added)
+		testing.expect_value(t, server_memory_fixed(needs), server_memory_fixed(today) + 1000 * entry.added)
+		memory_expect_least_rest(t, needs, 11_424_000)
 		own := quic.stream_resident_bytes(entry.resident, http3.SEND_STREAM_WINDOW, http3.RECEIVE_STREAM_WINDOW)
 		testing.expect_value(t, server_h3_slot_bytes(needs), server_h3_connection_bytes() + own)
 	}
@@ -467,7 +559,7 @@ server_memory_plan_carves_the_resident_part_of_each_h3_connection :: proc(t: ^te
 		resident: quic.Stream_Resident,
 		added:    i64,
 	}
-	LIMIT :: i64(1) << 30
+	LIMIT :: i64(2) << 30
 	today := memory_pin_shape({})
 	ring := quic.stream_ring_bytes(http3.SEND_STREAM_WINDOW, http3.RECEIVE_STREAM_WINDOW)
 	extension_bytes := server_quic_extension_bytes()
@@ -493,13 +585,14 @@ server_memory_plan_carves_the_resident_part_of_each_h3_connection :: proc(t: ^te
 		fixed := server_memory_fixed(needs)
 		testing.expect_value(t, fixed, server_memory_fixed(today) + 1000 * added)
 		required := server_memory_required(needs)
-		testing.expect_value(t, required, server_memory_required(today) + 1000 * added)
+		memory_expect_least_rest(t, needs, 11_424_000)
 		testing.expect_value(t, server_memory_plan(required - 1, needs).shortfall_bytes, i64(1))
 		plan := server_memory_plan(LIMIT, needs)
 		testing.expect_value(t, plan.shortfall_bytes, i64(0))
 		testing.expect_value(t, plan.specs[SERVER_POOL_H3_CONNECTION].count, 1000)
 		testing.expect_value(t, plan.specs[SERVER_POOL_H3_CONNECTION].stride, server_h3_slot_bytes(needs))
-		rest := LIMIT - fixed
+		rest := server_memory_rest(LIMIT, needs)
+		testing.expect(t, rest > 0 && rest <= LIMIT - fixed, "the pools' part")
 		lendable := int(rest / 100 * SERVER_QUIC_STREAM_SHARE_PERCENT / quic.STREAM_STORE_STRIDE)
 		testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_STREAM].count, lendable + 1000 * blocks)
 		rings := int(rest / 100 * SERVER_QUIC_RING_SHARE_PERCENT / i64(ring))

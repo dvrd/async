@@ -48,6 +48,9 @@ SERVER_H2_BUFFER_SHARE_PERCENT :: 3
 SERVER_H2_EXTENSION_SHARE_PERCENT :: 3
 SERVER_H2_EXTENSION_BYTES :: 32 * mem.Kilobyte
 
+SERVER_H3_PLAN_PERCENT :: 88
+#assert(SERVER_H3_PLAN_PERCENT < SERVER_LOAD_SHED)
+
 #assert(
 	SERVER_REQUEST_SHARE_PERCENT +
 		SERVER_H3_SHARE_PERCENT +
@@ -300,14 +303,60 @@ server_connections_state_bytes :: proc(needs: Server_Memory_Shape) -> i64 {
 	return i64(server_tcp_connections(needs)) * i64(state)
 }
 
+server_connections_record_bytes :: proc(needs: Server_Memory_Shape) -> i64 {
+	record := server_connection_record_bytes(needs.protocols, needs.tls)
+
+	return i64(server_tcp_connections(needs)) * i64(record)
+}
+
 server_memory_fixed :: proc(needs: Server_Memory_Shape) -> i64 {
 	workers := i64(needs.workers) * SERVER_WORKER_FIXED_BYTES
 
 	return workers + server_h3_floor_bytes(needs) + server_connections_state_bytes(needs)
 }
 
+server_memory_shares :: proc(needs: Server_Memory_Shape) -> i64 {
+	shares := i64(SERVER_REQUEST_SHARE_PERCENT)
+
+	if .HTTP1 in needs.protocols {
+		shares += SERVER_H1_BUFFER_SHARE_PERCENT
+	}
+
+	if .HTTP2 in needs.protocols {
+		shares += SERVER_H2_PAIR_SHARE_PERCENT
+		shares += SERVER_H2_BUFFER_SHARE_PERCENT
+		shares += SERVER_H2_EXTENSION_SHARE_PERCENT
+	}
+
+	if .HTTP3 in needs.protocols {
+		shares += SERVER_H3_SHARE_PERCENT
+		shares += SERVER_QUIC_STREAM_SHARE_PERCENT
+		shares += SERVER_QUIC_RING_SHARE_PERCENT
+		shares += SERVER_QUIC_EXTENSION_SHARE_PERCENT
+	}
+
+	if needs.tls && needs.protocols & { .HTTP1, .HTTP2 } != {} {
+		shares += SERVER_TLS_SHARE_PERCENT
+	}
+
+	if needs.ws_session > 0 {
+		shares += SERVER_WS_SESSION_SHARE_PERCENT
+	}
+
+	return shares
+}
+
 server_memory_rest :: proc(limit: i64, needs: Server_Memory_Shape) -> i64 {
-	return max(limit - server_memory_fixed(needs), 0)
+	fixed := server_memory_fixed(needs)
+	percent := (limit - fixed) / 100
+
+	if .HTTP3 in needs.protocols {
+		planned := limit / 100 * SERVER_H3_PLAN_PERCENT
+		pooled := planned - fixed - server_connections_record_bytes(needs)
+		percent = min(percent, pooled / server_memory_shares(needs))
+	}
+
+	return max(percent, 0) * 100
 }
 
 server_memory_plan :: proc(limit: i64, needs: Server_Memory_Shape) -> Server_Memory_Plan {
@@ -787,9 +836,9 @@ server_memory_plan_enough :: proc(plan: Server_Memory_Plan, needs: Server_Memory
 	connection := plan.specs[SERVER_POOL_CONNECTION]
 	rest := server_memory_rest(plan.limit_bytes, needs)
 	share := rest / 100 * SERVER_CONNECTION_SHARE_PERCENT
-	record := i64(server_connection_record_bytes(needs.protocols, needs.tls))
 
-	if i64(connection.count) * record > share do return false
+	assert(connection.count == server_tcp_connections(needs))
+	if server_connections_record_bytes(needs) > share do return false
 
 	if needs.tls && needs.protocols & { .HTTP1, .HTTP2 } != {} {
 		connections := plan.specs[SERVER_POOL_TLS_RECORD].count / TLS_UNIT_RECORDS

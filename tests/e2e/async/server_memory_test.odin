@@ -597,6 +597,40 @@ server_memory_limit_of_64_mib_serves :: proc(t: ^testing.T) {
 }
 
 @(test)
+server_memory_limit_of_64_mib_leaves_every_protocol_room :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	TASKS :: 4096
+	limit := i64(64 << 20)
+	r: async.Runtime
+	assert(async.init(&r, {workers = 2, task_capacity = TASKS, io_capacity = 2 * TASKS}) == nil)
+	assert(async.start(&r) == nil)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	config := sml_config(app, limit, 0)
+	config.protocols = {.HTTP1, .HTTP2, .HTTP3}
+	if !us_start(t, app, &r, config) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	memory := async.server_memory(&app.server)
+	connections := memory.pools[async.SERVER_POOL_CONNECTION].count
+	testing.expectf(t, connections > 0 && connections < TASKS, "%d connections: the limit is the tighter bound", connections)
+	shed := limit / 100 * i64(async.SERVER_LOAD_SHED)
+	testing.expectf(t, memory.used_bytes < shed, "an idle server uses %d of %d", memory.used_bytes, limit)
+	roots := usl_roots()
+	defer usl_roots_destroy(roots)
+	client := SMH_Client{port = app.port, roots = roots}
+	worker := thread.create_and_start_with_data(&client, smh_client_run)
+	testing.expect(t, sync.sema_wait_with_timeout(&client.done, 60 * time.Second), "the client ended")
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expect(t, client.served, "one HTTP/1.1 request over TLS")
+	us_stop(t, app)
+	us_end(t, app)
+}
+
+@(test)
 server_memory_limit_at_the_minimum_serves :: proc(t: ^testing.T) {
 	sml_serves_one(t, async.server_memory_required(sml_shape(0)))
 }

@@ -3047,6 +3047,7 @@ internal	SERVER_H3_CONNECTIONS_PER_EARLY_CONTROL	const	untyped integer
 internal	SERVER_H3_CONNECTIONS_PER_FLIGHT	const	untyped integer
 internal	SERVER_H3_CONNECTIONS_PER_PENDING	const	untyped integer
 internal	SERVER_H3_CONNECTIONS_PER_POST_HANDSHAKE	const	untyped integer
+internal	SERVER_H3_PLAN_PERCENT	const	untyped integer
 internal	SERVER_H3_SHARE_PERCENT	const	untyped integer
 internal	SERVER_HANDSHAKE_EVICT_QUIET	alias	time.Second
 internal	SERVER_HANDSHAKE_SCALE_FROM	const	untyped integer
@@ -4711,6 +4712,7 @@ internal	server_connection_stride	proc	proc(needs: Server_Memory_Shape) -> int
 internal	server_connection_take	proc	proc(s: ^Server) -> (^Server_Connection, budget.Error)
 internal	server_connection_tls_control	proc	proc(conn: ^Server_Connection) -> []u8
 internal	server_connection_unparked	proc	proc(conn: ^Server_Connection)
+internal	server_connections_record_bytes	proc	proc(needs: Server_Memory_Shape) -> i64
 internal	server_connections_state_bytes	proc	proc(needs: Server_Memory_Shape) -> i64
 internal	server_date	proc	proc(dst: []u8) -> string
 internal	server_date_cache	var	HTTP_Date_Cache
@@ -4773,6 +4775,7 @@ internal	server_memory_plan_enough	proc	proc(plan: Server_Memory_Plan, needs: Se
 internal	server_memory_required	proc	proc(needs: Server_Memory_Shape) -> i64
 internal	server_memory_rest	proc	proc(limit: i64, needs: Server_Memory_Shape) -> i64
 internal	server_memory_shape	proc	proc(settings: Server_Config, workers: int) -> Server_Memory_Shape
+internal	server_memory_shares	proc	proc(needs: Server_Memory_Shape) -> i64
 internal	server_quic_early_control_bytes	proc	proc() -> int
 internal	server_quic_extension_bytes	proc	proc() -> int
 internal	server_quic_flight_bytes	proc	proc() -> int

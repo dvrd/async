@@ -10,11 +10,20 @@ The fixes of the 2026-12-21 security audit. The stable tier gains one field, `Se
 
 A server begun with `server_begin` that leaves `http3.resident_window_bytes`, `resident_request_streams`, `resident_uni_streams` and `max_window_bytes` at zero now takes 15 KiB, 9 request streams, 4 unidirectional streams and a 1 MiB cap, where it advertised 4 MiB and `max_request_streams` + 16 streams backed by five blocks. A host checks three things before it moves its pin:
 
-- **Memory.** Each planned HTTP/3 connection needs 70,848 octets more (`server_memory_required`). A `memory_limit` that only just fitted `http3.max_connections` is refused with the shortfall; raise it, lower the connections, or set a smaller resident part (4 KiB, 1 and 4 costs 19,776).
+- **Memory.** Each planned HTTP/3 connection needs 70,848 octets more, and `server_memory_required` grows by 80,509 for each (the plan holds at most 88% of the limit, see below). A `memory_limit` that only just fitted `http3.max_connections` is refused with the shortfall; raise it, lower the connections, or set a smaller resident part (4 KiB, 1 and 4 costs 19,776).
 - **What peers see.** `initial_max_data` 15,360 and 9 bidirectional streams, growing on demand. The first upload of a connection takes one to two round trips more to start; a client that opens more than 9 requests at once waits for MAX_STREAMS, four streams at a time (60 at once: two round trips more); more than four uploads in parallel share the 1 MiB cap (twelve of 1 MiB: about 1.5 times as long), which `max_window_bytes` raises. A session ticket issued under the old limits is refused early data once.
 - **To keep the old numbers with memory behind them**, set 256 KiB, `max_request_streams` and 16: 903,360 octets per connection. The unbacked 4 MiB is no longer reachable through `server_begin`; `h3_server_begin` on its own is unchanged.
 
 `send_floor_blocks` stays 0. `docs/configs.md` section 4 says what that leaves open. Root: `H3_DEFAULT_RESIDENT_WINDOW_BYTES`, `H3_DEFAULT_RESIDENT_REQUEST_STREAMS`, `H3_DEFAULT_RESIDENT_UNI_STREAMS`, `H3_DEFAULT_MAX_WINDOW_BYTES`, `h3_credit_unset`.
+
+### A memory plan with HTTP/3 leaves the heap its part of `memory_limit`
+
+HTTP/3 takes its unfinished handshakes and its request bodies from the heap, beside the pools the server plans at startup, and the plan left no room for them. With all three protocols it could hold 99.8% of `memory_limit`, and a server admits nobody at 98% and closes two idle connections at every accept from 95%. A server whose `max_connections` was left at zero, on a runtime with more tasks than the memory fits, refused every client from its first second (measured at 256 MiB, 512 MiB and 1 GiB; v0.16.2 does the same). So did a server given the limit `server_memory_required` returned.
+
+A plan with HTTP/3 now holds at most `SERVER_H3_PLAN_PERCENT` (88%) of the limit: its shared pools divide less when they would pass that. The rest is for the unfinished handshakes and the bodies: with a full default body (64 KiB) on every request the plan can hold open, a server reaches 96% at worst, where new TCP clients are still let in. Root: `server_memory_shares`, `server_connections_record_bytes`.
+
+- **Nothing changes** for a server without HTTP/3, whose plan never passes 91.1%, nor for one with HTTP/3 whose plan was under 88%.
+- **Hosts check:** with HTTP/3 and a plan above 88%, the pools shrink to fit, a derived `max_connections` is lower (9,092 instead of 10,549 at 1 GiB with 1,000 HTTP/3 connections, where none was served before), and `server_memory_required` returns up to 14% more. A `memory_limit` written down from the old figure is refused with `.Invalid_Config`: compute it again.
 
 ### HTTP/3 stream credit is announced once half a window was read (`shared:async/quic`)
 
