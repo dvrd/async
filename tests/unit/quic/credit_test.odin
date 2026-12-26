@@ -488,6 +488,80 @@ credit_a_slow_round_halves_the_window_and_the_blocks_return :: proc(t: ^testing.
 	testing.expect_value(t, c.model.recv_max_data, limit + CREDIT_WINDOW)
 }
 
+credit_test_receive :: proc(c: ^Connection, n: int) {
+	c.model.recv_data += u64(n)
+	assert(c.model.recv_data <= c.model.recv_max_data)
+}
+
+@(test)
+credit_octets_a_handler_leaves_unread_do_not_use_up_the_window :: proc(t: ^testing.T) {
+	f: Credit_Fixture
+	credit_fixture(&f, CREDIT_RESIDENT, 48, 3)
+	defer credit_fixture_destroy(&f)
+	c := f.c
+	c.role = .Server
+	testing.expect_value(t, credit_test_paced(&f, CREDIT_LEASE), Connection_Error.None)
+	defer pool_release(c)
+	p := &c.streams
+
+	testing.expect_value(t, credit_room(c), u64(CREDIT_WINDOW))
+	credit_test_receive(c, CREDIT_WINDOW / 2)
+	testing.expect_value(t, credit_room(c), u64(CREDIT_WINDOW / 2))
+	testing.expect(t, !credit_window_short(c), "half a window left is not short")
+	credit_test_receive(c, 1)
+	testing.expect(t, credit_window_short(c))
+
+	parked := u64(CREDIT_WINDOW / 2 + 1)
+	credit_window_spare(c, parked)
+	testing.expect_value(t, c.credit.window, CREDIT_WINDOW + parked)
+	testing.expect_value(t, c.model.recv_max_data - c.model.recv_data, u64(CREDIT_WINDOW))
+	testing.expect(t, c.max_data_dirty, "the larger window was not announced")
+	testing.expect(t, !credit_window_short(c), "a whole floor is left beside the parked octets")
+	testing.expect(t, credit_covered(c))
+	testing.expect_value(t, credit_room(c), u64(CREDIT_WINDOW / 2 - 1))
+	lent := p.lent
+	testing.expect_value(t, f.stats, Credit_Stats{refused = 0, lent = lent})
+
+	credit_window_spare(c, parked / 2)
+	testing.expect_value(t, c.credit.window, CREDIT_WINDOW + parked)
+	testing.expect_value(t, p.lent, lent)
+
+	credit_window_spare(c, 100 * CREDIT_WINDOW)
+	testing.expect_value(t, c.credit.window, u64(4 * CREDIT_WINDOW))
+	testing.expect_value(t, p.lent, 12)
+	testing.expect(t, credit_covered(c))
+	credit_test_receive(c, int(c.model.recv_max_data - c.model.recv_data))
+	testing.expect(t, !credit_window_short(c), "a window at its limit cannot be raised")
+}
+
+@(test)
+credit_an_empty_store_leaves_no_window_for_octets_nobody_reads :: proc(t: ^testing.T) {
+	f: Credit_Fixture
+	credit_fixture(&f, CREDIT_RESIDENT, 8, 3)
+	defer credit_fixture_destroy(&f)
+	c := f.c
+	c.role = .Server
+	testing.expect_value(t, credit_test_paced(&f, CREDIT_LEASE), Connection_Error.None)
+	defer pool_release(c)
+	credit_test_receive(c, CREDIT_WINDOW)
+	testing.expect(t, credit_window_short(c))
+	credit_window_spare(c, 3 * CREDIT_WINDOW)
+	testing.expect_value(t, c.credit.window, u64(CREDIT_WINDOW))
+	testing.expect_value(t, c.model.recv_max_data, u64(CREDIT_WINDOW))
+	testing.expect_value(t, f.stats, Credit_Stats{refused = 1, lent = 0})
+	testing.expect(t, !c.max_data_dirty && !c.model.closed && credit_covered(c))
+
+	unleased: Credit_Fixture
+	credit_fixture(&unleased, CREDIT_RESIDENT, 48, 3)
+	defer credit_fixture_destroy(&unleased)
+	c = unleased.c
+	c.role = .Server
+	testing.expect_value(t, credit_test_paced(&unleased, {}), Connection_Error.None)
+	defer pool_release(c)
+	credit_test_receive(c, CREDIT_WINDOW)
+	testing.expect(t, !credit_window_short(c), "a window that cannot grow is not short")
+}
+
 credit_test_open :: proc(t: ^testing.T, c: ^Connection, index: u64) -> ^Buf {
 	buf, closed, e := peer_record(c, index << 2)
 	testing.expect(t, buf != nil && !closed && e == .None, "a request stream inside the limit")

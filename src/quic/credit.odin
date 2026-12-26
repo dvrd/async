@@ -286,6 +286,28 @@ credit_window_raise :: proc(c: ^Connection, next: u64) {
 	c.max_data_dirty = true
 }
 
+credit_room :: proc(c: ^Connection) -> u64 {
+	received := c.model.recv_data
+
+	return max(max_data_told(c), received) - received
+}
+
+credit_window_short :: proc(c: ^Connection) -> bool {
+	k := &c.credit
+
+	return k.window < k.limit.window &&
+		c.model.recv_max_data - c.model.recv_data < k.floor.window / 2
+}
+
+credit_window_spare :: proc(c: ^Connection, parked: u64) {
+	k := &c.credit
+	next := min(k.floor.window + parked, k.limit.window)
+
+	if next > k.window {
+		credit_window_raise(c, next)
+	}
+}
+
 credit_read :: proc(c: ^Connection, n: int) {
 	k := &c.credit
 
