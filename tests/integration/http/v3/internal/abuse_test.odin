@@ -859,27 +859,56 @@ abuse_held_worker :: proc(h: ^Abuse_Held) {
 	}
 }
 
-Abuse_Paced_Sink :: struct {
-	slow:  Abuse_Slow_Sink,
-	until: time.Duration,
+Abuse_Rate_Hold :: struct {
+	server: ^Abuse_Server,
+	held:   bool,
 }
 
-abuse_paced_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, Body_Status) {
-	s := cast(^Abuse_Paced_Sink)data
-	if !final && s.slow.start != {} && time.since(s.slow.start) >= s.until {
-		s.slow.accepted += len(chunk)
-		return len(chunk), .Ready
+abuse_rate_hold :: proc(s: ^Server) -> bool {
+	for c in s.peers {
+		p := live_of(c)
+
+		if p == nil || p.rate_waiting == 0 {
+			continue
+		}
+
+		for slot_at in 0 ..< LIVE_STREAMS {
+			slot := live_slot_at(p, slot_at) or_continue
+
+			if slot.used && slot.rate.waiting {
+				slot.rate.last -= i64(ABUSE_HELD_HOLD)
+				return true
+			}
+		}
 	}
-	return abuse_slow_write(&s.slow, chunk, final)
+
+	return false
+}
+
+abuse_rate_hold_worker :: proc(h: ^Abuse_Rate_Hold) {
+	for !sync.atomic_load(&h.server.stop) {
+		listener_step(&h.server.listener)
+
+		if !h.held {
+			h.held = abuse_rate_hold(&h.server.listener)
+		}
+
+		thread.yield()
+	}
+}
+
+abuse_count_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, Body_Status) {
+	(cast(^int)data)^ += len(chunk)
+
+	return len(chunk), .Ready
 }
 
 ABUSE_HELD_RATE :: 64 * 1024
-ABUSE_HELD_GRACE :: 2 * time.Second
-ABUSE_HELD_HOLD :: 10 * time.Second
+ABUSE_HELD_GRACE :: 2 * time.Minute
+ABUSE_HELD_HOLD :: 10 * time.Minute
 
 @(test)
 h3_response_rate_spares_a_reader_while_the_listener_is_held :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	server := new(Abuse_Server)
@@ -898,21 +927,16 @@ h3_response_rate_spares_a_reader_while_the_listener_is_held :: proc(t: ^testing.
 	defer listener_close(&server.listener)
 	roots := abuse_roots()
 	defer abuse_roots_free(roots)
-	held := Abuse_Held {
+	hold := Abuse_Rate_Hold {
 		server = server,
-		at     = 1500 * time.Millisecond,
-		hold   = ABUSE_HELD_HOLD,
 	}
-	worker := thread.create_and_start_with_poly_data(&held, abuse_held_worker)
+	worker := thread.create_and_start_with_poly_data(&hold, abuse_rate_hold_worker)
 	pool := new(Pool)
 	defer free(pool)
-	reader := Abuse_Paced_Sink {
-		slow = {rate = 2 * ABUSE_HELD_RATE},
-		until = held.at + held.hold + 2 * ABUSE_HELD_GRACE,
-	}
+	received: int
 	sink := Body_Sink {
-		data  = &reader,
-		write = abuse_paced_write,
+		data  = &received,
+		write = abuse_count_write,
 	}
 	r: Client_Result
 	pool_exchange_request(
@@ -920,16 +944,17 @@ h3_response_rate_spares_a_reader_while_the_listener_is_held :: proc(t: ^testing.
 		pool,
 		{net.IP4_Loopback, port},
 		"synthetic.invalid",
-		{method = "GET", target = "/big", authority = "synthetic.invalid", body_sink = &sink},
+		{method = "GET", target = "/mid", authority = "synthetic.invalid", body_sink = &sink},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 60 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	pool_close(pool)
 	sync.atomic_store(&server.stop, true)
 	thread.join(worker)
 	thread.destroy(worker)
-	testing.expectf(t, r.error == .None && r.status == .OK, "the reader at twice the rate failed: %v after %d octets", r.error, reader.slow.accepted)
-	testing.expect_value(t, reader.slow.accepted, 2 * 1024 * 1024)
+	testing.expect(t, hold.held, "no response waited for its reader while the listener stood still")
+	testing.expectf(t, r.error == .None && r.status == .OK, "the reader failed: %v after %d octets", r.error, received)
+	testing.expect_value(t, received, 1024 * 1024)
 }
 
 RAPID_RESET_BURST :: 20
