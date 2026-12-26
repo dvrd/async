@@ -490,48 +490,66 @@ W4_Server :: struct {
 }
 w4_static_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
 	s := cast(^W4_Server)user
-	s.calls += 1
 
-	if r.protocol != "" {
-		response.status = .OK
-		response.duplex = {
-			data = s,
-			resume = proc(data: rawptr, c: ^Connect_Stream) -> Duplex_Status {
-				buffer: [256]u8
+	if r.protocol == "" {
+		body := cast(^[dynamic]u8)r.user_data
 
-				for {
-					n, status := connect_read(c, buffer[:])
-
-					if status == .End {
-						return .Done
-					}
-
-					if status == .Pending {
-						return .Pending
-					}
-
-					if status != .None {
-						return .Failed
-					}
-
-					if _, ws := connect_write(c, buffer[:n]); ws != .None {
-						return .Failed
-					}
-				}
-			},
+		if body == nil {
+			s.calls += 1
+			body = new([dynamic]u8, runtime.heap_allocator())
+			body.allocator = runtime.heap_allocator()
+			r.user_data = body
 		}
+
+		if status := e2e_collect(r, body); status != .Done {
+			return .Pending if status == .Pending else .Failed
+		}
+
+		response.status = .OK
+		response.body = body[:] if len(body) > 0 else transmute([]u8)string("static")
 
 		return .Ready
 	}
 
+	s.calls += 1
 	response.status = .OK
-	response.body = r.body if len(r.body) > 0 else transmute([]u8)string("static")
+	response.duplex = {
+		data = s,
+		resume = proc(data: rawptr, c: ^Connect_Stream) -> Duplex_Status {
+			buffer: [256]u8
+
+			for {
+				n, status := connect_read(c, buffer[:])
+
+				if status == .End {
+					return .Done
+				}
+
+				if status == .Pending {
+					return .Pending
+				}
+
+				if status != .None {
+					return .Failed
+				}
+
+				if _, ws := connect_write(c, buffer[:n]); ws != .None {
+					return .Failed
+				}
+			}
+		},
+	}
 
 	return .Ready
 }
 w4_static_release :: proc(user: rawptr, r: ^Server_Request) {
 	s := cast(^W4_Server)user
 	s.releases += 1
+
+	if body := cast(^[dynamic]u8)r.user_data; body != nil {
+		delete(body^)
+		free(body, runtime.heap_allocator())
+	}
 }
 w4_server_worker :: proc(s: ^W4_Server) {
 	for !sync.atomic_load(&s.stop) {

@@ -13,7 +13,7 @@ W4_Entry :: struct {
 	request:                                                   ^Server_Request,
 	id:                                                        u64,
 	target:                                                    string,
-	sum:                                                       u64,
+	sum, tail:                                                 u64,
 	calls, releases, nexts, resumes, stream_drops, duplex_drops: int,
 	ready, failed:                                             bool,
 	stream_set, duplex_set:                                    bool,
@@ -47,12 +47,15 @@ w4_sum :: proc(r: ^Server_Request) -> u64 {
 		h = e2e_sum(transmute([]u8)field.value, h)
 	}
 
+	return h
+}
+w4_tail :: proc(r: ^Server_Request) -> u64 {
+	h := u64(0)
+
 	for field in r.trailers {
 		h = e2e_sum(transmute([]u8)field.name, h)
 		h = e2e_sum(transmute([]u8)field.value, h)
 	}
-
-	h = e2e_sum(r.body, h)
 
 	return h
 }
@@ -80,6 +83,14 @@ w4_check :: proc(e: ^W4_Entry, what: string) {
 
 	if e.request.id != e.id || w4_sum(e.request) != e.sum {
 		w4_fault(e.w, "%s: request views changed before %s", e.target, what)
+	}
+
+	if tail := w4_tail(e.request); tail != e.tail {
+		if e.tail != 0 {
+			w4_fault(e.w, "%s: trailers changed before %s", e.target, what)
+		}
+
+		e.tail = tail
 	}
 }
 

@@ -91,7 +91,7 @@ In_Stream :: struct {
 	request_fields:                                 []Field,
 	request_storage:                                []u8,
 	refused:                                        int,
-	request_body:                                   [dynamic]u8,
+	request_body:                                   Request_Body,
 	response:                                       Server_Response,
 	dispatched, ready, released, sent, stream_done: bool,
 	unhandled:                                      bool,
@@ -99,13 +99,12 @@ In_Stream :: struct {
 	response_n, response_at, body_at:               int,
 	interim:                                        [16]u8,
 	interim_n, interim_at:                          int,
-	rate_blocked, rate_started:                     bool,
+	rate_blocked:                                   bool,
 	rate:                                           http.Rate_Account,
 	rate_paid:                                      u64,
 	buf:                                            []u8,
 	contig:                                         int,
 	fin:                                            bool,
-	final:                                          int,
 	parsed:                                         int,
 	opened:                                         bool,
 	discard:                                        bool,
@@ -135,6 +134,7 @@ Live_Config :: struct {
 	on_request:                  Request_Handler,
 	on_request_user:             rawptr,
 	on_request_release:          Request_Release,
+	on_request_body:             Request_Arrival,
 	max_request_body:            int,
 	request_timeout:             time.Duration,
 	max_request_fields:          int,
@@ -157,6 +157,8 @@ Live_Config :: struct {
 	max_connection_duration:     time.Duration,
 	response_min_rate:           int,
 	response_rate_grace:         time.Duration,
+	body_min_rate:               int,
+	body_rate_grace:             time.Duration,
 	unproductive_frames:         int,
 	unproductive_refill:         int,
 	handshake_admit:             proc(user: rawptr) -> quic.Handshake_Admission,
@@ -219,6 +221,7 @@ live_config_valid :: proc(config: Live_Config) -> bool {
 		config.max_connections_per_address >= 0 &&
 		(config.retry_above >= 0 || config.retry == nil) &&
 		config.response_rate_grace >= 0 &&
+		config.body_rate_grace >= 0 &&
 		config.max_connection_duration >= 0 &&
 		config.unproductive_refill >= 0 &&
 		config.unproductive_refill <= MAX_UNPRODUCTIVE_REFILL &&
@@ -2843,6 +2846,7 @@ live_slot_clear :: proc(state: ^Live, slot: ^In_Stream) {
 	}
 
 	live_rate_counted(state, slot.rate.waiting, false)
+	live_rate_counted(state, slot.request_body.rate.waiting, false)
 
 	if slot.used {
 		index := live_slot_unindex(state, slot.id)

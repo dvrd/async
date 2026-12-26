@@ -21,10 +21,11 @@ Server_Request :: struct {
 	method, target, authority: string,
 	scheme:                    string,
 	headers:                   []Field,
-	body:                      []u8,
+	refusal:                   http.HTTP_Status,
 	user_data:                 rawptr,
 	connection:                u64,
 	response_min_rate:         int,
+	body_min_rate:             int,
 	release_reason:            Release_Reason,
 	hold:                      ^Held_Block,
 	live:                      ^Live,
@@ -77,6 +78,7 @@ Request_Handler :: #type proc(
 	response: ^Server_Response,
 ) -> Response_Status
 Request_Release :: #type proc(user: rawptr, request: ^Server_Request)
+Request_Arrival :: #type proc(user: rawptr, request: ^Server_Request)
 
 Upload_Status :: enum {
 	Data,
@@ -475,9 +477,10 @@ live_stream_abandoned :: proc(s: ^Live, id: u64) -> bool {
 }
 
 live_stream_drop :: proc(s: ^Live, id: u64) {
-	discarded: [1024]u8
+	discarded: [4096]u8 = ---
+	#assert(64 * size_of(discarded) >= RECEIVE_STREAM_WINDOW)
 
-	for _ in 0 ..< 8 {
+	for _ in 0 ..< 64 {
 		n, fin, e := quic.read(&s.transport, id, discarded[:])
 
 		if e != .None || n == 0 || fin {
@@ -552,15 +555,7 @@ live_receive_application :: proc(s: ^Live) {
 
 		if slot.released {
 			if id & 2 == 0 {
-				scratch: [1024]u8
-
-				for _ in 0 ..< 64 {
-					n, fin, e := quic.read(&s.transport, id, scratch[:])
-
-					if e != .None || fin || n == 0 {
-						break
-					}
-				}
+				live_stream_drop(s, id)
 			}
 
 			continue
@@ -595,6 +590,14 @@ live_receive_application :: proc(s: ^Live) {
 			_ = quic.reset_stream_with_error(&s.transport, id, u64(Error_Code.H3_Request_Cancelled))
 			taken: [1]u8
 			_, _, _ = quic.read(&s.transport, id, taken[:])
+			continue
+		}
+
+		if live_body_open(slot) {
+			if live_body_grew(s, slot) {
+				live_body_arrived(s, slot)
+			}
+
 			continue
 		}
 
@@ -639,7 +642,6 @@ live_receive_application :: proc(s: ^Live) {
 
 			slot.contig += n
 			slot.fin = fin
-			slot.final = slot.contig
 			used_mark(&slot.buf_used, slot.contig)
 
 			if !live_h3_stream(s, slot) {
@@ -647,6 +649,10 @@ live_receive_application :: proc(s: ^Live) {
 			}
 
 			if slot.qpack_waiting || slot.connect_backpressure || n == 0 || fin {
+				break
+			}
+
+			if live_body_open(slot) {
 				break
 			}
 		}
@@ -668,93 +674,79 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 		slot.request.peer = s.peer
 		slot.request.early = s.early_started && !s.complete
 		slot.request.peer_identity = s.peer_identity
-		duration := s.config.request_timeout
-
-		if duration <= 0 {
-			duration = 30 * time.Second
-		}
-
-		slot.request.deadline = time.time_add(quic.turn_clock_wall(), duration)
-		slot.deadline_us = transport_now_us() + duration_us(duration)
-		request_phase_handler_start(s, slot, duration, transport_now())
+		live_request_deadline(s, slot)
 	}
 
+	if !slot.dispatched && !live_request_head(s, slot) {
+		return false
+	}
+
+	if !slot.extended || slot.released {
+		return true
+	}
+
+	if slot.parsed < slot.contig && !extended_server_frames(s, slot) {
+		return false
+	}
+
+	if slot.fin && slot.parsed == slot.contig {
+		if slot.connect.frame_remaining != 0 {
+			die_h3(s, "truncated frame", connection_error(.H3_Frame_Error))
+			return false
+		}
+
+		slot.connect.remote_fin = true
+	}
+
+	return true
+}
+
+live_request_head :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	for slot.parsed < slot.contig {
-		if !slot.extended && slot.frame_active {
+		if slot.frame_active {
 			amount := int(min(slot.frame_remaining, u64(slot.contig - slot.parsed)))
-
-			if slot.frame_kind == FRAME_DATA {
-				most := live_request_body_limit(s)
-				data := slot.buf[slot.parsed:slot.parsed + amount]
-
-				if amount > most - len(slot.request_body) {
-					return live_refuse_request(s, slot, .Content_Too_Large)
-				}
-
-				if !wiped_append(&slot.request_body, data, most) {
-					return live_stream_error(s, slot, .H3_Internal_Error, .Local)
-				}
-			}
-
 			slot.parsed += amount
 			slot.frame_remaining -= u64(amount)
-
-			if slot.frame_remaining == 0 {
-				slot.frame_active = false
-			}
-
+			slot.frame_active = slot.frame_remaining > 0
 			continue
 		}
 
-		if !slot.extended {
-			kind, length, header, he := normal_frame_header(slot.buf[slot.parsed:slot.contig])
+		kind, length, header, he := normal_frame_header(slot.buf[slot.parsed:slot.contig])
 
-			if he == .Need_Input {
-				break
-			}
-
-			if he != nil {
-				die_h3(s, "request frame", he, .None)
-				return false
-			}
-
-			if kind == FRAME_HEADERS && length > u64(len(slot.buf) - header) {
-				return live_refuse_request(s, slot, .Request_Header_Fields_Too_Large)
-			}
-
-			if normal_incremental(kind) {
-				trial := slot.msg
-
-				if e, e_scope := stream_frame(&trial, .Client, kind); e != nil {
-					die_h3(s, "request sequence", e, e_scope)
-					return false
-				}
-
-				slot.msg = trial
-				slot.parsed += header
-				slot.frame_kind = kind
-				slot.frame_remaining = length
-				slot.frame_active = length > 0
-				continue
-			}
-
-			probe := slot.msg
-
-			if e, e_scope := stream_frame(&probe, .Client, kind); e != nil {
-				die_h3(s, "request sequence", e, e_scope)
-				return false
-			}
-		}
-
-		if slot.extended {
-			if !extended_server_frames(s, slot) {
-				return false
-			}
-
+		if he == .Need_Input {
 			break
 		}
 
-		frame, n, e, e_scope := frame_decode(slot.buf[slot.parsed:slot.contig], u64(len(slot.buf)))
+		if he != nil {
+			die_h3(s, "request frame", he, .None)
+			return false
+		}
+
+		if kind == FRAME_HEADERS && length > u64(len(slot.buf) - header) {
+			return live_refuse_request(s, slot, .Request_Header_Fields_Too_Large)
+		}
+
+		message := slot.msg
+
+		if e, e_scope := stream_frame(&message, .Client, kind); e != nil {
+			die_h3(s, "request sequence", e, e_scope)
+			return false
+		}
+
+		if normal_incremental(kind) {
+			slot.msg = message
+			slot.parsed += header
+			slot.frame_kind = kind
+			slot.frame_remaining = length
+			slot.frame_active = length > 0
+			continue
+		}
+
+		assert(kind == FRAME_HEADERS, "the frames a request starts with are its header section")
+		frame, n, e, e_scope := frame_decode(
+			slot.buf[slot.parsed:slot.contig],
+			u64(len(slot.buf)),
+		)
 
 		if e == .Need_Input {
 			break
@@ -765,235 +757,156 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 			return false
 		}
 
-		trial := slot.msg
-
-		if e, e_scope = stream_frame(&trial, .Client, frame.type); e != nil {
-			die_h3(s, "request sequence", e, e_scope)
-			return false
-		}
-
-		switch frame.type {
-		case FRAME_HEADERS:
-			if !qpack_out_room(&s.decoder, 16) {
-				slot.qpack_waiting = true
-				return true
-			}
-
-			kind := Section_Kind.Request
-
-			if slot.request.method != "" {
-				kind = .Trailer
-			}
-
-			if !live_slot_fields(s, slot, kind == .Trailer) {
-				return live_stream_error(s, slot, .H3_Internal_Error, .Local)
-			}
-
-			fields := slot.request_fields
-			storage := slot.request_storage
-
-			if kind == .Trailer {
-				fields = slot.request_trailers
-				storage = slot.trailer_storage
-			}
-
-			if slot.extended && kind == .Trailer {
-				die_h3(s, "tunnel trailers", connection_error(.H3_Frame_Unexpected))
-				return false
-			}
-
-			section, summary, header_error, header_error_scope := headers_decode_section(
-				&s.dec,
-				slot.id,
-				frame.payload,
-				fields,
-				storage,
-				kind,
-				true,
-				s.config.enable_connect_protocol,
-			)
-			count, stored, ack := section.count, section.stored, section.acknowledge
-
-			if kind == .Request {
-				used_mark(&slot.fields_used, count)
-				used_mark(&slot.storage_used, stored)
-			}
-
-			if header_error == .Blocked {
-				if !slot.qpack_waiting {
-					s.qpack.stats.blocked_sections += 1
-				}
-
-				slot.qpack_waiting = true
-				return true
-			}
-
-			if header_error == .Destination_Undersized || header_error == .Limit_Exceeded {
-				return live_refuse_request(s, slot, .Request_Header_Fields_Too_Large)
-			}
-
-			if header_error != nil {
-				if header_error_scope == .Stream {
-					return live_message_error(s, slot)
-				}
-
-				die_h3(s, "request headers", header_error, header_error_scope)
-				return false
-			}
-
-			slot.qpack_waiting = false
-
-			if ack {
-				if feedback_error := qpack_ack_section(&s.qpack, &s.decoder, slot.id);
-				   feedback_error != nil {
-					die_h3(s, "header ack", feedback_error, .None)
-					return false
-				}
-			}
-
-			if kind == .Trailer {
-				if checked, _ := trailers_check(
-					fields[:count],
-					request_field_limit(s.config),
-					request_field_bytes(s.config),
-				);
-				   checked != nil {
-					return live_message_error(s, slot)
-				}
-
-				slot.request.trailers = fields[:count]
-				slot.msg = trial
-				slot.parsed += n
-				continue
-			}
-
-			trial.final_headers = true
-			slot.request.method = summary.method
-			slot.request.target = summary.path
-			slot.request.authority = summary.authority
-			slot.request.scheme = summary.scheme
-			slot.request.protocol = summary.protocol
-			slot.request.headers = slot.request_fields[summary.pseudo:count]
-
-			if slot.request.authority == "" && summary.host_present {
-				slot.request.authority = summary.host
-			}
-
-			if !request_phase_headers(s, slot, transport_now()) {
-				return false
-			}
-
-			if slot.released {
-				return true
-			}
-
-			if slot.request.method == "CONNECT" && slot.request.protocol == "" {
-				return live_refuse_request(s, slot, .Not_Implemented)
-			}
-
-			if summary.content_length > i64(live_request_body_limit(s)) {
-				return live_refuse_request(s, slot, .Content_Too_Large)
-			}
-
-			if live_owes_continue(s, slot) {
-				if !live_interim_continue(s, slot) {
-					return false
-				}
-			}
-
-			if slot.request.protocol != "" {
-				tunnel, failed := new(Connect_Stream, live_allocator(s))
-
-				if failed != nil {
-					return live_stream_error(s, slot, .H3_Internal_Error, .Local)
-				}
-
-				tunnel.transport = &s.transport
-				tunnel.id = slot.id
-				tunnel.peer_known = true
-				slot.extended = true
-				slot.connect = tunnel
-				slot.request.connect = tunnel
-				slot.dispatched = true
-				slot.unhandled = true
-				s.request_decoded = true
-				request_phase_begin(
-					s,
-					slot,
-					.Connect_Accept,
-					s.config.request_phases.connect_accept,
-					transport_now(),
-				)
-			}
-		}
-
-		slot.msg = trial
-		slot.parsed += n
+		return live_request_section(s, slot, message, frame.payload, n)
 	}
 
-	if slot.extended {
-		if slot.fin && slot.parsed == slot.contig {
-			if slot.connect.frame_remaining != 0 {
-				die_h3(s, "truncated frame", connection_error(.H3_Frame_Error))
-				return false
-			}
-
-			slot.connect.remote_fin = true
-		}
-
+	if !slot.fin {
 		return true
 	}
 
-	if slot.fin {
-		if slot.frame_active || slot.parsed != slot.contig {
-			die_h3(s, "incomplete request", connection_error(.H3_Frame_Error))
+	if slot.frame_active || slot.parsed != slot.contig {
+		die_h3(s, "incomplete request", connection_error(.H3_Frame_Error))
+		return false
+	}
+
+	return live_stream_error(s, slot, .H3_Request_Incomplete, .Malformed)
+}
+
+live_request_section :: proc(
+	s: ^Live,
+	slot: ^In_Stream,
+	message: Stream,
+	payload: []u8,
+	consumed: int,
+) -> bool {
+	if !qpack_out_room(&s.decoder, 16) {
+		slot.qpack_waiting = true
+		return true
+	}
+
+	if !live_slot_fields(s, slot, false) {
+		return live_stream_error(s, slot, .H3_Internal_Error, .Local)
+	}
+
+	fields := slot.request_fields
+	section, summary, header_error, header_error_scope := headers_decode_section(
+		&s.dec,
+		slot.id,
+		payload,
+		fields,
+		slot.request_storage,
+		.Request,
+		true,
+		s.config.enable_connect_protocol,
+	)
+	used_mark(&slot.fields_used, section.count)
+	used_mark(&slot.storage_used, section.stored)
+
+	if header_error == .Blocked {
+		if !slot.qpack_waiting {
+			s.qpack.stats.blocked_sections += 1
+		}
+
+		slot.qpack_waiting = true
+		return true
+	}
+
+	if header_error == .Destination_Undersized || header_error == .Limit_Exceeded {
+		return live_refuse_request(s, slot, .Request_Header_Fields_Too_Large)
+	}
+
+	if header_error != nil {
+		if header_error_scope == .Stream {
+			return live_message_error(s, slot)
+		}
+
+		die_h3(s, "request headers", header_error, header_error_scope)
+		return false
+	}
+
+	slot.qpack_waiting = false
+
+	if section.acknowledge {
+		if unsent := qpack_ack_section(&s.qpack, &s.decoder, slot.id); unsent != nil {
+			die_h3(s, "header ack", unsent, .None)
 			return false
 		}
-
-		if slot.request.method == "" || slot.request.target == "" {
-			return live_stream_error(s, slot, .H3_Request_Incomplete, .Malformed)
-		}
-
-		slot.request.body = slot.request_body[:]
-
-		for h in slot.request.headers {
-			if h.name == "content-length" {
-				value, valid := content_length_value(h.value)
-
-				if !valid || value != i64(len(slot.request.body)) {
-					slot.request.body = nil
-					return live_message_error(s, slot)
-				}
-			}
-		}
-
-		if s.config.request_phases.enabled && !slot.dispatched {
-			duration := s.config.request_timeout
-
-			if duration <= 0 {
-				duration = 30 * time.Second
-			}
-
-			slot.request.deadline = time.time_add(quic.turn_clock_wall(), duration)
-			slot.deadline_us = transport_now_us() + duration_us(duration)
-			request_phase_handler_start(s, slot, duration, transport_now())
-			slot.phase = .Handler
-			slot.phase_until = slot.handler_until
-		}
-
-		if !slot.dispatched {
-			slot.unhandled = true
-		}
-
-		slot.dispatched = true
-		s.request_decoded = true
 	}
+
+	slot.msg = message
+	slot.msg.final_headers = true
+	slot.parsed += consumed
+	slot.request.method = summary.method
+	slot.request.target = summary.path
+	slot.request.authority = summary.authority
+	slot.request.scheme = summary.scheme
+	slot.request.protocol = summary.protocol
+	slot.request.headers = fields[summary.pseudo:section.count]
+
+	if slot.request.authority == "" && summary.host_present {
+		slot.request.authority = summary.host
+	}
+
+	if !request_phase_headers(s, slot, transport_now()) {
+		return false
+	}
+
+	if slot.released {
+		return true
+	}
+
+	if slot.request.method == "CONNECT" && slot.request.protocol == "" {
+		return live_refuse_request(s, slot, .Not_Implemented)
+	}
+
+	if summary.content_length > i64(live_request_body_limit(s)) {
+		return live_refuse_request(s, slot, .Content_Too_Large)
+	}
+
+	if slot.request.protocol != "" {
+		return live_tunnel_begin(s, slot)
+	}
+
+	if slot.request.target == "" {
+		return live_stream_error(s, slot, .H3_Request_Incomplete, .Malformed)
+	}
+
+	live_body_begin(s, slot, summary.content_length)
+
+	return live_body_settle(s, slot)
+}
+
+live_tunnel_begin :: proc(s: ^Live, slot: ^In_Stream) -> bool {
+	tunnel, failed := new(Connect_Stream, live_allocator(s))
+
+	if failed != nil {
+		return live_stream_error(s, slot, .H3_Internal_Error, .Local)
+	}
+
+	tunnel.transport = &s.transport
+	tunnel.id = slot.id
+	tunnel.peer_known = true
+	slot.extended = true
+	slot.connect = tunnel
+	slot.request.connect = tunnel
+	slot.dispatched = true
+	slot.unhandled = true
+	s.request_decoded = true
+	request_phase_begin(
+		s,
+		slot,
+		.Connect_Accept,
+		s.config.request_phases.connect_accept,
+		transport_now(),
+	)
 
 	return true
 }
 
 live_request_body_limit :: proc(s: ^Live) -> int {
-	return s.config.max_request_body if s.config.max_request_body > 0 else 64 * 1024
+	limit := s.config.max_request_body
+
+	return limit if limit > 0 else http.DEFAULT_MAX_BODY_SIZE
 }
 
 live_refuse_request :: proc(s: ^Live, slot: ^In_Stream, status: http.HTTP_Status) -> bool {
@@ -1010,7 +923,6 @@ live_refuse_request :: proc(s: ^Live, slot: ^In_Stream, status: http.HTTP_Status
 	slot.qpack_waiting = false
 	slot.frame_active = false
 	slot.parsed = slot.contig
-	wiped_delete_dynamic(&slot.request_body)
 
 	return true
 }
@@ -1046,8 +958,6 @@ live_release :: proc(s: ^Live, slot: ^In_Stream, reason: Release_Reason) {
 	if slot.dispatched && !slot.unhandled && s.on_request_release != nil {
 		s.on_request_release(s.on_request_user, &slot.request)
 	}
-
-	wiped_delete_dynamic(&slot.request_body)
 }
 
 RESPONSE_FIELDS :: 63
@@ -1121,6 +1031,14 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 
 		if s.rate_waiting > 0 {
 			quic.turn_refresh()
+		}
+
+		if !live_body_settle(s, slot) {
+			return false
+		}
+
+		if slot.released {
+			return true
 		}
 
 		switch verdict {
@@ -1296,12 +1214,19 @@ live_interim_continue :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 }
 
 live_write_interim :: proc(s: ^Live, slot: ^In_Stream) -> bool {
+	if slot.request_body.sends_continue && !slot.ready {
+		slot.request_body.sends_continue = false
+
+		if !live_interim_continue(s, slot) {
+			return false
+		}
+	}
+
 	if slot.interim_at >= slot.interim_n {
 		return true
 	}
 
-	if slot.interim_at == 0 &&
-	   (slot.ready || slot.fin || slot.discard || len(slot.request_body) > 0) {
+	if slot.interim_at == 0 && (slot.ready || slot.discard) {
 		slot.interim_n = 0
 		return true
 	}
@@ -1424,7 +1349,6 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 
 			if slot.response_at < to {
 				slot.rate_blocked = true
-				slot.rate_started = true
 				return
 			}
 
@@ -1465,7 +1389,6 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 
 		if stream_write_wait(e) {
 			slot.rate_blocked = true
-			slot.rate_started = true
 			return
 		}
 
@@ -1608,13 +1531,23 @@ live_response_fill :: proc(s: ^Live, slot: ^In_Stream) -> Response_Fill {
 }
 
 live_response_sent :: proc(s: ^Live, slot: ^In_Stream) {
-	if slot.refused != 0 && !slot.fin {
+	unread := !slot.extended && !slot.request_body.done
+
+	if unread && live_body_unsent(s, slot) {
 		_ = quic.stop_sending_with_error(&s.transport, slot.id, u64(Error_Code.H3_No_Error))
 	}
 
 	slot.request.completed = true
 	slot.sent = true
 	live_release(s, slot, .Completed)
+
+	if unread {
+		live_stream_drop(s, slot.id)
+	}
+
+	if unread && slot.refused == 0 {
+		_ = live_cancel_request(s, slot, .Completed)
+	}
 }
 
 live_send_application :: proc(s: ^Live) {
@@ -1646,10 +1579,18 @@ live_send_application :: proc(s: ^Live) {
 			continue
 		}
 
-		if slot.qpack_waiting {
+		if slot.qpack_waiting && !slot.dispatched {
 			if !live_request_frames(s, slot) {
 				return
 			}
+		}
+
+		if slot.qpack_waiting && live_body_open(slot) {
+			live_body_unblock(s, slot)
+		}
+
+		if !live_body_settle(s, slot) {
+			return
 		}
 
 		if slot.connect_backpressure {
@@ -1725,14 +1666,20 @@ live_send_application :: proc(s: ^Live) {
 
 		live_write_response(s, slot)
 
-		if s.dead {
+		if s.dead || !live_body_settle(s, slot) {
 			return
 		}
 
 		if !live_response_rate(s, slot, LIVE_NOW_LAZY) {
 			return
 		}
+
+		if !live_body_rate(s, slot, LIVE_NOW_LAZY) {
+			return
+		}
 	}
+
+	live_body_spare(s)
 
 	server_shutdown_progress(s)
 
@@ -1899,9 +1846,9 @@ live_pump_application :: proc(s: ^Live) {
 
 LIVE_NOW_LAZY :: min(i64)
 
-live_rate_tick :: proc(s: ^Live, slot: ^In_Stream, at: i64, waiting: bool) {
-	before := slot.rate.waiting
-	http.rate_tick(&slot.rate, at, waiting)
+live_rate_tick :: proc(s: ^Live, account: ^http.Rate_Account, at: i64, waiting: bool) {
+	before := account.waiting
+	http.rate_tick(account, at, waiting)
 	live_rate_counted(s, before, waiting)
 }
 
@@ -1917,9 +1864,9 @@ live_rate_pay :: proc(s: ^Live, slot: ^In_Stream) {
 	slot.rate_paid = buf.send_base
 }
 
-live_rate_clear :: proc(s: ^Live, slot: ^In_Stream) {
-	live_rate_counted(s, slot.rate.waiting, false)
-	slot.rate = {}
+live_rate_clear :: proc(s: ^Live, account: ^http.Rate_Account) {
+	live_rate_counted(s, account.waiting, false)
+	account^ = {}
 }
 
 live_rate_counted :: proc(s: ^Live, before, after: bool) {
@@ -1952,14 +1899,12 @@ live_rate_accounts :: proc(s: ^Live, now: i64, skip: bool) {
 	for slot_at in 0 ..< LIVE_STREAMS {
 		slot := live_slot_at(s, slot_at) or_continue
 
-		if !slot.used || !slot.rate_started {
-			continue
-		}
-
-		if skip {
-			http.rate_skip(&slot.rate, at)
-		} else {
-			http.rate_tick(&slot.rate, at, slot.rate.waiting)
+		for account in ([2]^http.Rate_Account{ &slot.rate, &slot.request_body.rate }) {
+			if skip {
+				http.rate_skip(account, at)
+			} else if account.waiting {
+				http.rate_tick(account, at, true)
+			}
 		}
 	}
 }
@@ -1987,7 +1932,6 @@ live_response_rate :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
 		}
 
 		slot.rate_blocked = true
-		slot.rate_started = true
 	}
 
 	rate := i64(s.config.response_min_rate)
@@ -2001,7 +1945,7 @@ live_response_rate :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
 	}
 
 	if rate < 0 {
-		live_rate_clear(s, slot)
+		live_rate_clear(s, &slot.rate)
 		return true
 	}
 
@@ -2013,7 +1957,7 @@ live_response_rate :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
 	}
 
 	at := transport_now() if now == LIVE_NOW_LAZY else now
-	live_rate_tick(s, slot, at * i64(time.Millisecond), slot.rate_blocked)
+	live_rate_tick(s, &slot.rate, at * i64(time.Millisecond), slot.rate_blocked)
 	live_rate_pay(s, slot)
 
 	if !http.rate_failed(slot.rate) {

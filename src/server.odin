@@ -1011,7 +1011,7 @@ request_body_min_rate :: proc(r: ^Server_Request, rate: int) -> Error {
 	case Server_H2:
 		return h2_request_body_min_rate(via.server, via.request.id, rate)
 	case Server_H3:
-		return {}
+		return h3_request_body_min_rate(via.listener, via.request.id, rate)
 	}
 
 	return .Not_Initialized

@@ -35,6 +35,8 @@ e2e_sum :: proc(src: []u8, state: u64 = 0xcbf29ce484222325) -> u64 {
 
 E2E_Call :: struct {
 	owner:        ^E2E,
+	upload:       [dynamic]u8,
+	received:     bool,
 	body:         []u8,
 	total, at:    int,
 	fail_at:      int,
@@ -251,6 +253,19 @@ e2e_tunnel_drop :: proc(data: rawptr) {
 	call.owner.tunnel_drops += 1
 }
 
+e2e_collect :: proc(r: ^Server_Request, body: ^[dynamic]u8) -> Request_Body_Status {
+	chunk: [16 * 1024]u8 = ---
+
+	for {
+		taken, status := request_body_read(r, chunk[:])
+		append(body, ..chunk[:taken])
+
+		if status != .Chunk {
+			return status
+		}
+	}
+}
+
 e2e_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
 	f := cast(^E2E)user
 	call := cast(^E2E_Call)r.user_data
@@ -260,16 +275,33 @@ e2e_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response
 		call.owner = f
 		call.fail_at = -1
 		call.pend = -1
+		call.received = r.protocol != ""
 		r.user_data = call
-		f.calls += 1
 		f.live += 1
-		f.last_len = len(r.body)
-		f.last_sum = e2e_sum(r.body)
-		f.last_trailers = len(r.trailers)
+		f.calls += int(call.received)
 
 		if r.early {
 			f.early_calls += 1
 		}
+	}
+
+	if !call.received {
+		switch e2e_collect(r, &call.upload) {
+		case .Chunk, .Pending:
+			return .Pending
+		case .Failed:
+			return .Failed
+		case .Refused:
+			response.status = r.refusal
+			return .Ready
+		case .Done:
+		}
+
+		call.received = true
+		f.calls += 1
+		f.last_len = len(call.upload)
+		f.last_sum = e2e_sum(call.upload[:])
+		f.last_trailers = len(r.trailers)
 	}
 
 	op := e2e_segment(r.target, 0)
@@ -293,9 +325,9 @@ e2e_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response
 		return .Ready
 	}
 	count := 0
-	call.headers[count] = {"x-len", fmt.bprintf(call.text[0][:], "%d", len(r.body)), false}
+	call.headers[count] = {"x-len", fmt.bprintf(call.text[0][:], "%d", len(call.upload)), false}
 	count += 1
-	call.headers[count] = {"x-sum", fmt.bprintf(call.text[1][:], "%x", e2e_sum(r.body)), false}
+	call.headers[count] = {"x-sum", fmt.bprintf(call.text[1][:], "%x", e2e_sum(call.upload[:])), false}
 	count += 1
 	call.headers[count] = {"x-method", r.method, false}
 	count += 1
@@ -325,12 +357,7 @@ e2e_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response
 			}
 		}
 	case "echo":
-		if call.body == nil && len(r.body) > 0 {
-			call.body = make([]u8, len(r.body))
-			copy(call.body, r.body)
-		}
-
-		response.body = call.body
+		response.body = call.upload[:]
 	case "pend":
 		if call.pend < 0 {
 			call.pend = e2e_number(r.target, 1)
@@ -420,6 +447,7 @@ e2e_release :: proc(user: rawptr, r: ^Server_Request) {
 
 	if call != nil {
 		f.live -= 1
+		delete(call.upload)
 		delete(call.body)
 		delete(call.value)
 		free(call)

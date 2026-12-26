@@ -1755,15 +1755,14 @@ h3_request_storage_is_wiped_when_given_back :: proc(t: ^testing.T) {
 
 	body: [300]u8
 	mem.set(&body, 0xd8, len(body))
-	slot := slots[0]
-	slot.request_body = make([dynamic]u8, p.allocator)
+	input := make([dynamic]u8, p.allocator)
 
 	for at := 0; at < len(body); at += 30 {
-		testing.expect(t, wiped_append(&slot.request_body, body[at:at + 30]))
+		testing.expect(t, wiped_append(&input, body[at:at + 30]))
 	}
 
-	testing.expect_value(t, len(slot.request_body), len(body))
-	wiped_delete_dynamic(&slot.request_body)
+	testing.expect_value(t, len(input), len(body))
+	wiped_delete_dynamic(&input)
 
 	for slot in slots[1:6] {
 		live_slot_free(p, slot)

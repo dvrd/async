@@ -255,20 +255,35 @@ Large_Request_Server :: struct {
 	listener: Server,
 	stop:     bool,
 	calls:    int,
+	received: int,
+	wrong:    int,
 	valid:    bool,
 }
 large_request_handler :: proc(data: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
 	s := cast(^Large_Request_Server)data
+	chunk: [4096]u8
+
+	for {
+		taken, status := request_body_read(r, chunk[:])
+		s.received += taken
+
+		for value in chunk[:taken] {
+			s.wrong += int(value != 1)
+		}
+
+		if status == .Done {
+			break
+		}
+
+		if status != .Chunk {
+			return .Pending
+		}
+	}
+
 	s.calls += 1
 
 	if r.method == "POST" {
-		s.valid = len(r.body) == 128 * 1024
-
-		for value in r.body {
-			if value != 1 {
-				s.valid = false
-			}
-		}
+		s.valid = s.received == 128 * 1024 && s.wrong == 0
 	}
 
 	response^ = {

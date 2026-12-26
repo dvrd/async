@@ -30,7 +30,7 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 	testing.expect_value(t, H3_DEFAULT_TIMEOUT, want.request_timeout)
 	testing.expect_value(t, live.max_connections, H3_DEFAULT_CONNECTIONS)
 	testing.expect_value(t, live.max_request_body, H3_DEFAULT_REQUEST_BODY_BYTES)
-	testing.expect_value(t, H3_DEFAULT_REQUEST_BODY_BYTES, 64 * 1024)
+	testing.expect_value(t, H3_DEFAULT_REQUEST_BODY_BYTES, http.DEFAULT_MAX_BODY_SIZE)
 	testing.expect_value(t, live.receive_buffer_bytes, 0)
 	testing.expect_value(t, http3.listener_receive_buffer(live), H3_DEFAULT_RECEIVE_BUFFER_BYTES)
 	testing.expect_value(t, H3_DEFAULT_RECEIVE_BUFFER_BYTES, 4 * 1024 * 1024)
@@ -58,14 +58,19 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 			request_idle_timeout = 7 * time.Second,
 			response_min_rate = 2048,
 			response_rate_grace = 3 * time.Second,
+			body_min_rate = 4096,
+			body_rate_grace = 5 * time.Second,
 		},
 	)
 	testing.expect(t, valid)
 	testing.expect_value(t, live.receive_buffer_bytes, 1 << 20)
 	testing.expect_value(t, live.request_idle_timeout, 7 * time.Second)
 	testing.expect(t, live.response_min_rate == 2048 && live.response_rate_grace == 3 * time.Second)
+	testing.expect(t, live.body_min_rate == 4096 && live.body_rate_grace == 5 * time.Second)
 	testing.expect_value(t, H3_DEFAULT_RESPONSE_MIN_RATE, 500)
 	testing.expect_value(t, H3_DEFAULT_RESPONSE_RATE_GRACE, 20 * time.Second)
+	testing.expect_value(t, H3_DEFAULT_BODY_MIN_RATE, 500)
+	testing.expect_value(t, H3_DEFAULT_BODY_RATE_GRACE, 20 * time.Second)
 	testing.expect(t, live.idle.timeout == 5 * time.Second && live.handshake_timeout == 2 * time.Second && live.request_timeout == 3 * time.Second)
 	testing.expect(t, live.max_connections == 8 && live.max_connections_per_address == 2 && live.retry_above == 4)
 	testing.expect(t, live.max_request_body == 1 << 20 && live.max_request_fields == 64 && live.max_request_field_bytes == 8192)
@@ -94,6 +99,7 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 			{endpoint = endpoint, certificates = certs, receive_buffer_bytes = -2},
 			{endpoint = endpoint, certificates = certs, receive_buffer_bytes = H3_MAX_RECEIVE_BUFFER_BYTES + 1},
 			{endpoint = endpoint, certificates = certs, response_rate_grace = -time.Second},
+			{endpoint = endpoint, certificates = certs, body_rate_grace = -time.Second},
 			{endpoint = endpoint, certificates = certs, max_connection_duration = -time.Second},
 			{endpoint = endpoint, certificates = certs, max_request_streams = -1},
 			{endpoint = endpoint, certificates = certs, max_request_streams = H3_MAX_REQUEST_STREAMS + 1},
@@ -857,6 +863,8 @@ h3_answers_mark_their_connection :: proc(t: ^testing.T) {
 		}
 		testing.expect(t, !h3_marked(l, &m), "a handler polled in the capsule's look marks nothing")
 
+		testing.expect_value(t, h3_request_body_min_rate(l, rec.request.id, -1), nil)
+		testing.expect_value(t, r.body_min_rate, -1)
 		testing.expect_value(t, h3_response_min_rate(l, rec.request.id, -1), nil)
 		testing.expect(t, h3_marked(l, &m), "a response rate")
 
@@ -885,6 +893,160 @@ h3_answers_mark_their_connection :: proc(t: ^testing.T) {
 		view: H3_Server_Tunnel
 		testing.expect_value(t, h3_tunnel_accept(l, accepted.request.id, .OK, nil, &view), nil)
 		testing.expect(t, h3_marked(l, &m), "a tunnel accepted")
+	})
+}
+
+H3_Body_Probe :: struct {
+	mark:    H3_Mark_Probe,
+	slot:    http3.In_Stream,
+	octets:  [64]u8,
+	x:       Exchange_Body,
+	answers: bool,
+	respond: Error,
+	read:    Error,
+	taken:   int,
+}
+
+h3_body_probe_open :: proc(l: ^H3_Server, b: ^H3_Body_Probe, body: string) -> ^H3_Record {
+	h3_mark_probe_open(l, &b.mark)
+	slot := &b.slot
+	slot.id = 4
+	slot.used, slot.dispatched = true, true
+	slot.buf = b.octets[:]
+	slot.request.live = b.mark.live
+	slot.request_body.length = -1
+	refused, _ := http3.stream_frame(&slot.msg, .Client, http3.FRAME_HEADERS)
+	slot.msg.final_headers = true
+	n, failed := http3.frame_encode(slot.buf, http3.FRAME_DATA, transmute([]u8)body)
+	assert(refused == nil && failed == nil)
+	slot.contig = n
+
+	return h3_mark_request(l, &slot.request)
+}
+
+h3_body_probe_close :: proc(l: ^H3_Server, b: ^H3_Body_Probe) {
+	h3_on_release(l, &b.slot.request)
+	h3_mark_probe_close(l, &b.mark)
+}
+
+h3_body_probe_handler :: proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result {
+	b := cast(^H3_Body_Probe)user
+
+	if request.closed {
+		return .Done
+	}
+
+	if b.answers {
+		assert(exchange_init(&b.x, .POST) == nil)
+		assert(exchange_respond(&b.x, {status = .OK, content_length = -1}) == nil)
+		b.respond = h3_respond(l, request.id, &b.x)
+		buffer: [8]u8
+		b.taken, b.read = h3_request_read(l, request.id, buffer[:])
+	}
+
+	return .Waiting
+}
+
+@(test)
+h3_body_reads_outside_the_handler_mark_their_connection :: proc(t: ^testing.T) {
+	run_on_task(t, proc(p: ^Wait_Probe) {
+		t := p.t
+		b := new(H3_Body_Probe)
+		defer free(b)
+		l := new(H3_Server)
+		defer free(l)
+		h3_bare_listener(l, p, b, h3_body_probe_handler)
+		defer h3_bare_listener_free(l)
+		rec := h3_body_probe_open(l, b, "abc")
+		defer h3_body_probe_close(l, b)
+		_ = h3_marked(l, &b.mark)
+		buffer: [8]u8
+
+		n, error := h3_request_read(l, rec.request.id, buffer[:])
+		testing.expect(t, string(buffer[:n]) == "abc" && error == nil)
+		testing.expect(t, h3_marked(l, &b.mark), "octets taken give credit back")
+
+		n, error = h3_request_read(l, rec.request.id, buffer[:])
+		testing.expect(t, n == 0 && error == .Pending)
+		testing.expect(t, h3_marked(l, &b.mark), "a first wait may owe a 100")
+		n, error = h3_request_read(l, rec.request.id, buffer[:])
+		testing.expect(t, n == 0 && error == .Pending)
+		testing.expect(t, !h3_marked(l, &b.mark), "a wait that goes on marks nothing")
+
+	})
+}
+
+@(test)
+h3_octets_that_arrive_run_the_handler_once :: proc(t: ^testing.T) {
+	run_on_task(t, proc(p: ^Wait_Probe) {
+		t := p.t
+		b := new(H3_Body_Probe)
+		defer free(b)
+		l := new(H3_Server)
+		defer free(l)
+		h3_bare_listener(l, p, b, h3_body_probe_handler)
+		defer h3_bare_listener_free(l)
+		rec := h3_body_probe_open(l, b, "abc")
+		defer h3_body_probe_close(l, b)
+		rec.dirty = false
+		testing.expect(t, !h3_run_changed(l), "nothing arrived")
+
+		h3_on_body(l, &b.slot.request)
+		testing.expect(t, h3_run_changed(l), "octets that came before the first read run the handler")
+		testing.expect(t, !h3_run_changed(l), "octets it leaves unread do not run it again")
+
+		buffer: [2]u8
+		n, error := h3_request_read(l, rec.request.id, buffer[:])
+		testing.expect(t, n == 2 && error == nil)
+		testing.expect(t, !h3_run_changed(l), "what it left is no arrival")
+
+		h3_on_body(l, &b.slot.request)
+		testing.expect(t, h3_run_changed(l), "octets that arrive after a read run the handler")
+
+		h3_on_release(l, &b.slot.request)
+		rec.dirty = false
+		h3_on_body(l, &b.slot.request)
+		testing.expect(t, !rec.dirty, "a released request is told of nothing")
+	})
+}
+
+@(test)
+h3_a_body_refused_after_the_answer_takes_the_answer_back :: proc(t: ^testing.T) {
+	run_on_task(t, proc(p: ^Wait_Probe) {
+		t := p.t
+		b := new(H3_Body_Probe)
+		defer free(b)
+		b.answers = true
+		l := new(H3_Server)
+		defer free(l)
+		h3_bare_listener(l, p, b, h3_body_probe_handler)
+		defer h3_bare_listener_free(l)
+		defer exchange_destroy(&b.x)
+		b.slot.request.method = "POST"
+		rec := h3_body_probe_open(l, b, "abc")
+		defer h3_body_probe_close(l, b)
+		testing.expect(t, b.respond == nil && b.read == nil && b.taken == 3)
+		testing.expect(t, rec.exchange == &b.x)
+		exchange_destroy(&b.x)
+		b.x = {}
+		rec.exchange, rec.answered = nil, false
+
+		n, failed := http3.frame_encode(b.slot.buf, http3.FRAME_DATA, transmute([]u8)string("defg"))
+		assert(failed == nil)
+		b.slot.parsed, b.slot.contig = 0, n
+		b.mark.live.config.max_request_body = 6
+		response: http3.Server_Response
+		testing.expect_value(t, h3_on_request(l, &b.slot.request, &response), http3.Response_Status.Ready)
+		testing.expect(t, b.respond == nil && b.read == .Capacity && b.taken == 0)
+		testing.expect_value(t, response.status, HTTP_Status.Content_Too_Large)
+		testing.expect(t, response.stream.next == nil && response.body == nil && rec.exchange == nil)
+		testing.expect_value(t, h3_respond(l, rec.request.id, &b.x), .Capacity)
+		testing.expect_value(t, h3_respond_bytes(l, rec.request.id, .OK, nil, nil), .Capacity)
+
+		b.slot.request.completed = true
+		h3_on_release(l, &b.slot.request)
+		testing.expect(t, rec.request.closed && rec.request.reset && rec.dirty)
+		testing.expect_value(t, h3_respond(l, rec.request.id, &b.x), .Capacity)
 	})
 }
 

@@ -28,13 +28,15 @@ H3_DEFAULT_REQUEST_FIELD_BYTES :: http3.REQUEST_FIELD_BYTES
 H3_DEFAULT_RECEIVE_BUFFER_BYTES :: http3.LISTENER_RECEIVE_BUFFER
 H3_MAX_RECEIVE_BUFFER_BYTES :: http3.LISTENER_RECEIVE_BUFFER_MAX
 H3_RECEIVE_BUFFER_OFF :: http3.LISTENER_RECEIVE_BUFFER_OFF
-H3_DEFAULT_REQUEST_BODY_BYTES :: 64 * mem.Kilobyte
+H3_DEFAULT_REQUEST_BODY_BYTES :: http.DEFAULT_MAX_BODY_SIZE
 H3_DEFAULT_RESIDENT_WINDOW_BYTES :: 15 * mem.Kilobyte
 H3_DEFAULT_RESIDENT_REQUEST_STREAMS :: 9
 H3_DEFAULT_RESIDENT_UNI_STREAMS :: 4
 H3_DEFAULT_MAX_WINDOW_BYTES :: mem.Megabyte
 H3_DEFAULT_RESPONSE_MIN_RATE :: http3.RESPONSE_MIN_RATE
 H3_DEFAULT_RESPONSE_RATE_GRACE :: http3.RESPONSE_RATE_GRACE
+H3_DEFAULT_BODY_MIN_RATE :: http3.BODY_MIN_RATE
+H3_DEFAULT_BODY_RATE_GRACE :: http3.BODY_RATE_GRACE
 H3_DEFAULT_UNPRODUCTIVE_FRAMES :: http3.UNPRODUCTIVE_FRAMES
 H3_DEFAULT_UNPRODUCTIVE_REFILL :: http3.UNPRODUCTIVE_REFILL
 H3_DEFAULT_REQUEST_STREAMS :: http3.REQUEST_STREAMS
@@ -58,6 +60,8 @@ H3_Server_Config :: struct {
 	max_connection_duration:     time.Duration,
 	response_min_rate:           int,
 	response_rate_grace:         time.Duration,
+	body_min_rate:               int,
+	body_rate_grace:             time.Duration,
 	unproductive_frames:         int,
 	unproductive_refill:         int,
 	max_request_streams:         int,
@@ -632,6 +636,7 @@ h3_server_open :: proc(
 	live.on_request = h3_on_request
 	live.on_request_user = l
 	live.on_request_release = h3_on_release
+	live.on_request_body = h3_on_body
 	if settings.early != nil {
 		live.early_request_policy = h3_on_early
 		live.early_request_data = l
@@ -1140,6 +1145,22 @@ h3_server_shutdown :: proc(l: ^H3_Server, deadline: Deadline) {
 	}
 }
 
+h3_request_body_min_rate :: proc(l: ^H3_Server, id: H3_Stream_Id, rate: int) -> Error {
+	rec, error := h3_record_get(l, id)
+
+	if error != nil {
+		return error
+	}
+
+	if rec.request.closed || rec.capsule == nil {
+		return h3_record_closed_error(rec)
+	}
+
+	rec.capsule.body_min_rate = rate
+
+	return {}
+}
+
 h3_response_min_rate :: proc(l: ^H3_Server, id: H3_Stream_Id, rate: int) -> Error {
 	rec, error := h3_record_get(l, id)
 
@@ -1245,16 +1266,62 @@ h3_request_read :: proc(l: ^H3_Server, id: H3_Stream_Id, buffer: []u8) -> (int, 
 		return 0, .Wrong_Phase
 	}
 
-	body := rec.capsule.body
+	waited := rec.body_waiting && !http3.request_body_ready(rec.capsule)
+	taken, status := http3.request_body_read(rec.capsule, buffer)
+	rec.body_waiting = status == .Pending
 
-	if rec.body_at >= len(body) {
-		return 0, .EOF
+	if l._handling != rec && !(waited && rec.body_waiting) {
+		h3_record_mark(rec)
 	}
 
-	n := copy(buffer, body[rec.body_at:])
-	rec.body_at += n
+	switch status {
+	case .Chunk:
+		return taken, {}
+	case .Pending:
+		return 0, .Pending
+	case .Refused:
+		return 0, .Capacity
+	case .Failed:
+		return 0, h3_release_error(l, rec.capsule)
+	case .Done:
+	}
 
-	return n, {}
+	if copied := h3_record_trailers(rec); copied != nil {
+		return 0, copied
+	}
+
+	return 0, .EOF
+}
+
+h3_record_trailers :: proc(rec: ^H3_Record) -> Error {
+	fields := rec.capsule.trailers
+
+	if len(fields) == len(rec.request.trailers) {
+		return nil
+	}
+
+	allocator := budget.arena_allocator(&rec._arena)
+	bytes := 0
+
+	for field in fields {
+		bytes += len(field.name) + len(field.value)
+	}
+
+	storage := make([]u8, bytes, allocator) or_return
+	trailers := make([]http.Header, len(fields), allocator) or_return
+	at := 0
+
+	for field, i in fields {
+		name := storage[at:][:copy(storage[at:], field.name)]
+		at += len(name)
+		value := storage[at:][:copy(storage[at:], field.value)]
+		at += len(value)
+		trailers[i] = { string(name), string(value) }
+	}
+
+	rec.request.trailers = trailers
+
+	return nil
 }
 
 h3_request_trailers :: proc(l: ^H3_Server, id: H3_Stream_Id) -> []http.Header {
@@ -1306,6 +1373,10 @@ h3_respond :: proc(l: ^H3_Server, id: H3_Stream_Id, x: ^Exchange_Body) -> Error 
 
 	if rec.request.closed || rec.capsule == nil {
 		return h3_record_closed_error(rec)
+	}
+
+	if rec.capsule.refusal != {} {
+		return .Capacity
 	}
 
 	if rec.exchange != nil || rec.answered {
@@ -1364,6 +1435,10 @@ h3_respond_bytes :: proc(
 
 	if rec.request.closed || rec.capsule == nil {
 		return h3_record_closed_error(rec)
+	}
+
+	if rec.capsule.refusal != {} {
+		return .Capacity
 	}
 
 	if rec.exchange != nil || rec.answered {
@@ -1764,8 +1839,7 @@ H3_Record :: struct {
 	held:                http3.Held_Block,
 	storage:             []u8,
 	headers:             []http.Header,
-	trailers:            []http.Header,
-	body_at:             int,
+	body_waiting:        bool,
 	whole:               bool,
 	inline:              []u8,
 	pieces:              [][]u8,
@@ -1791,9 +1865,9 @@ H3_Record :: struct {
 	drained:             bool,
 	handler_done:        bool,
 	abandoned:           bool,
-	deferred:            Deferred,
 	deferred_begun:      bool,
 	wake_at:             Deadline,
+	deferred:            Deferred,
 	rate_override:       int,
 	connection:          u64,
 	counted:             bool,
@@ -1874,6 +1948,8 @@ h3_listen_config_resolve :: proc(config: H3_Server_Config) -> (http3.Live_Config
 	live.max_connection_duration = config.max_connection_duration
 	live.response_min_rate = config.response_min_rate
 	live.response_rate_grace = config.response_rate_grace
+	live.body_min_rate = config.body_min_rate
+	live.body_rate_grace = config.body_rate_grace
 	live.unproductive_frames = config.unproductive_frames
 	live.unproductive_refill = config.unproductive_refill
 	live.max_connections =
@@ -1998,6 +2074,10 @@ h3_record_closed_error :: proc(rec: ^H3_Record) -> Error {
 }
 
 h3_release_error :: proc(l: ^H3_Server, r: ^http3.Server_Request) -> Error {
+	if r.refusal != {} {
+		return .Capacity
+	}
+
 	switch r.release_reason {
 	case .Completed:
 		return nil
@@ -2103,28 +2183,15 @@ h3_record_open :: proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record {
 		count += 1
 	}
 
-	bytes := joined if cookies > 1 else 0
-
-	for field in r.trailers {
-		bytes += len(field.name) + len(field.value)
-	}
-
-	storage, storage_failed := make([]u8, bytes, allocator)
+	storage, storage_failed := make([]u8, joined if cookies > 1 else 0, allocator)
 	headers, headers_failed := make([]http.Header, count, allocator)
-	trailers, trailers_failed := make([]http.Header, len(r.trailers), allocator)
 
-	if storage_failed != nil || headers_failed != nil || trailers_failed != nil {
+	if storage_failed != nil || headers_failed != nil {
 		h3_record_arena_free(rec)
 		return nil
 	}
 
 	at := 0
-	clone :: proc(storage: []u8, at: ^int, value: string) -> string {
-		start := at^
-		at^ += copy(storage[start:], value)
-		return string(storage[start:at^])
-	}
-
 	l._generation += 1
 	rec.listener = l
 	rec.generation = l._generation
@@ -2137,7 +2204,7 @@ h3_record_open :: proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record {
 
 	rec.capsule = r
 	rec.connect = r.connect
-	rec.storage, rec.headers, rec.trailers = storage, headers, trailers
+	rec.storage, rec.headers = storage, headers
 	rec.request = {
 		id             = { rec, rec.generation },
 		method         = r.method,
@@ -2183,14 +2250,7 @@ h3_record_open :: proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record {
 		}
 	}
 
-	for field, i in r.trailers {
-		trailers[i] = { clone(storage, &at, field.name), clone(storage, &at, field.value) }
-	}
-
 	rec.request.headers = headers
-	if len(trailers) > 0 {
-		rec.request.trailers = trailers
-	}
 
 	if _, listed := append(&l._records, rec); listed != nil {
 		h3_handler_finished(l, rec)
@@ -2733,6 +2793,12 @@ h3_on_request :: proc(
 		h3_record_run(l, rec)
 	}
 
+	if r.refusal != {} {
+		rec.exchange = nil
+		response^ = { status = r.refusal }
+		return .Ready
+	}
+
 	if rec.abandoned {
 		return .Failed
 	}
@@ -2780,6 +2846,12 @@ h3_on_request :: proc(
 	return .Ready
 }
 
+h3_on_body :: proc(user: rawptr, r: ^http3.Server_Request) {
+	if rec := cast(^H3_Record)r.user_data; rec != nil {
+		rec.dirty = true
+	}
+}
+
 h3_on_release :: proc(user: rawptr, r: ^http3.Server_Request) {
 	l := cast(^H3_Server)user
 	rec := cast(^H3_Record)r.user_data
@@ -2788,10 +2860,8 @@ h3_on_release :: proc(user: rawptr, r: ^http3.Server_Request) {
 		return
 	}
 
-	h3_record_closed(rec, !r.completed)
-	if !r.completed {
-		rec.reason = h3_release_error(l, r)
-	}
+	h3_record_closed(rec, !r.completed || r.refusal != {})
+	rec.reason = h3_release_error(l, r)
 
 	l._again = true
 }

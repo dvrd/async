@@ -50,6 +50,19 @@ abuse_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Respon
 		}
 	case "/hold":
 		return .Pending
+	case "/upload":
+		octets: [64]u8
+		_, status := request_body_read(r, octets[:])
+
+		for status == .Chunk {
+			_, status = request_body_read(r, octets[:])
+		}
+
+		if status != .Done {
+			return .Pending
+		}
+
+		response^ = {status = .OK, body = transmute([]u8)string("ok")}
 	case "/slow-handler":
 		started := time.tick_now()
 		time.sleep(ABUSE_SLOW_HANDLER)
@@ -1687,8 +1700,8 @@ h3_reset_without_stop_sending_cancels_only_its_request :: proc(t: ^testing.T) {
 	_, _, _ = quic.read(&c.transport, 4, scratch[:])
 	held, alive := abuse_slot_held(&server.listener, 4)
 	testing.expect(t, !held && alive, "the cancelled request kept its slot, or the connection ended")
-	testing.expect_value(t, sync.atomic_load(&server.calls), 0)
-	testing.expect_value(t, sync.atomic_load(&server.releases), 0)
+	testing.expect_value(t, sync.atomic_load(&server.calls), 1)
+	testing.expect_value(t, sync.atomic_load(&server.releases), 1)
 
 	answered :: proc(c: ^Client, server: ^Abuse_Server, id: u64) -> bool {
 		scratch: [256]u8
@@ -1697,7 +1710,7 @@ h3_reset_without_stop_sending_cancels_only_its_request :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, abuse_get(c, 8, "/"))
 	testing.expect(t, settle(c, server, answered, 8), "the next request was not answered")
-	testing.expect_value(t, sync.atomic_load(&server.calls), 1)
+	testing.expect_value(t, sync.atomic_load(&server.calls), 2)
 	_, reset := quic.receive_reset_error(&c.transport, 8)
 	testing.expect(t, !reset, "the next request was reset")
 
@@ -1723,8 +1736,7 @@ h3_reset_without_stop_sending_cancels_only_its_request :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expectf(t, abuse_held(&server.listener) == 0, "the connection survived %d resets", (next - 12) / 4)
-	testing.expect_value(t, sync.atomic_load(&server.calls), 1)
-	testing.expect_value(t, sync.atomic_load(&server.releases), 1)
+	testing.expect_value(t, sync.atomic_load(&server.releases), sync.atomic_load(&server.calls))
 }
 
 @(test)
@@ -1983,7 +1995,7 @@ abuse_response_rate :: proc(s: ^Server, id: u64) -> (charged: time.Duration, sta
 		for slot_at in 0 ..< LIVE_STREAMS {
 			slot := live_slot_at(p, slot_at) or_continue
 			if slot.used && slot.id == id {
-				return slot.rate.charged, slot.rate_started
+				return slot.rate.charged, slot.rate.last != 0
 			}
 		}
 	}

@@ -4,13 +4,36 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 ## v0.17.0
 
-The fixes of the 2026-12-21 security audit. The stable tier gains one field, `Server_Config.min_handshake_timeout`, and nothing in it changes; the points below are what a host can observe.
+The fixes of the 2026-12-21 security audit. The stable tier gains one field, `Server_Config.min_handshake_timeout`, and nothing in it changes; the points below are what a host can observe. A host that drives `shared:async/http/v3` itself must change its code for the first one.
+
+### An HTTP/3 handler starts at the headers and reads the body as it arrives (breaking in `shared:async/http/v3`)
+
+The HTTP/3 server kept every request body whole on the heap and called the handler after the last octet. Only the body limit bounded that memory: with 4 MiB bodies allowed, 64 connections took a server with a `memory_limit` of 256 MiB to 2.2 GiB. The handler now starts once the headers are decoded, as over HTTP/1.1 and HTTP/2. The body stays in the blocks of its stream, which the server plans at startup, until the handler reads it, and the client waits for credit while nobody reads.
+
+**Through `server_begin` and `h3_server_begin`**, what a handler written for HTTP/1.1 and HTTP/2 expects now holds over HTTP/3 too:
+
+- `request_body_read` answers `.Pending` while no octets wait, and the handler runs again when some arrive. `request_trailers` is empty before `.EOF`.
+- The default limit is 8 MiB (`HTTP_DEFAULT_MAX_BODY_SIZE`), as over the other protocols; it was 64 KiB. Set `http3.max_request_body_bytes` to keep the old one. A declared length over the limit is answered 413 before the handler runs, as before. A body that passes the limit while it is read gives `.Capacity`: the server answers 413, or resets the request when its answer had begun.
+- A body slower than 500 octets a second is reset once it is 20 seconds behind. Only the time the handler waits for octets counts. `http3.body_min_rate` and `http3.body_rate_grace` set it for the server and `request_body_min_rate`, which did nothing over HTTP/3, for one request.
+- `http3.request_timeout` starts again whenever the handler takes octets, so it no longer bounds a whole upload.
+- 100 (Continue) goes out with the first read that has to wait. A handler that answers without reading sends none.
+- A handler may answer before the body ended. The client is told to stop (STOP_SENDING with H3_NO_ERROR) once the answer was sent, and the connection goes on.
+
+**A host that drives `shared:async/http/v3` itself (Saba) must change:**
+
+- `Server_Request.body` is gone. `request_body_read(request, destination)` returns octets with `.Chunk`, or `.Pending`, `.Done` (`request.trailers` is set from then on), `.Refused` (answer `request.refusal`, 413 or 431) or `.Failed` (return `.Failed`; the server ends the request or the connection once `on_request` returned).
+- `on_request` is called at the headers. A handler that wants the whole body reads until `.Done` and returns `.Pending` before that; it is polled again when octets arrive. Where the body is kept is now the host's choice: Saba can charge it to the request's budget while it reads, and answer 503 or 413 as soon as it does not fit. Octets nobody reads are bounded by the connection's window: 4 MiB, on the heap, for a listener without the pools of `server_begin`.
+- `on_request_release` may follow an `on_request` that never saw the end of the body: the client reset it, fell silent or broke the framing.
+- `on_request` is polled only until it answered. A host that goes on reading after its answer began sets `Live_Config.on_request_body`, which is called for each arrival. The octets may have come with none after them, so it reads until `.Pending`.
+- A read outside `on_request` needs a `request_mark(request)` after it, so that the credit goes back to the client.
+- A `Server_Request` that a test builds itself came from no connection (`live` is nil) and cannot be read: `request_body_read` asserts it. A handler that such tests call checks `live` first, or the test sends its body through a listener.
+- `Server_Request.deadline` moves with the reads. A `Live_Config.max_request_body` of zero is 8 MiB; it was 64 KiB. `Live_Config.body_min_rate` and `body_rate_grace` are new.
 
 ### An HTTP/3 server advertises the credit it holds memory for
 
 A server begun with `server_begin` that leaves `http3.resident_window_bytes`, `resident_request_streams`, `resident_uni_streams` and `max_window_bytes` at zero now takes 15 KiB, 9 request streams, 4 unidirectional streams and a 1 MiB cap, where it advertised 4 MiB and `max_request_streams` + 16 streams backed by five blocks. A host checks three things before it moves its pin:
 
-- **Memory.** Each planned HTTP/3 connection needs 70,848 octets more, and `server_memory_required` grows by 80,509 for each (the plan holds at most 88% of the limit, see below). A `memory_limit` that only just fitted `http3.max_connections` is refused with the shortfall; raise it, lower the connections, or set a smaller resident part (4 KiB, 1 and 4 costs 19,776).
+- **Memory.** The resident part takes 70,848 octets for each planned HTTP/3 connection, and `server_memory_required` grows by 93,824 for each, from 64,043 to 157,867 (the plan holds at most 88% of the limit, see below). A `memory_limit` that only just fitted `http3.max_connections` is refused with the shortfall; raise it, lower the connections, or set a smaller resident part (4 KiB, 1 and 4 costs 19,776).
 - **What peers see.** `initial_max_data` 15,360 and 9 bidirectional streams, growing on demand. The first upload of a connection takes one to two round trips more to start; a client that opens more than 9 requests at once waits for MAX_STREAMS, four streams at a time (60 at once: two round trips more); more than four uploads in parallel share the 1 MiB cap (twelve of 1 MiB: about 1.5 times as long), which `max_window_bytes` raises. A session ticket issued under the old limits is refused early data once.
 - **To keep the old numbers with memory behind them**, set 256 KiB, `max_request_streams` and 16: 903,360 octets per connection. The unbacked 4 MiB is no longer reachable through `server_begin`; `h3_server_begin` on its own is unchanged.
 
@@ -18,12 +41,12 @@ A server begun with `server_begin` that leaves `http3.resident_window_bytes`, `r
 
 ### A memory plan with HTTP/3 leaves the heap its part of `memory_limit`
 
-HTTP/3 takes its unfinished handshakes and its request bodies from the heap, beside the pools the server plans at startup, and the plan left no room for them. With all three protocols it could hold 99.8% of `memory_limit`, and a server admits nobody at 98% and closes two idle connections at every accept from 95%. A server whose `max_connections` was left at zero, on a runtime with more tasks than the memory fits, refused every client from its first second (measured at 256 MiB, 512 MiB and 1 GiB; v0.16.2 does the same). So did a server given the limit `server_memory_required` returned.
+HTTP/3 took its unfinished handshakes and its request bodies from the heap, beside the pools the server plans at startup, and the plan left no room for them. With all three protocols it could hold 99.8% of `memory_limit`, and a server admits nobody at 98% and closes two idle connections at every accept from 95%. A server whose `max_connections` was left at zero, on a runtime with more tasks than the memory fits, refused every client from its first second (measured at 256 MiB, 512 MiB and 1 GiB; v0.16.2 does the same). So did a server given the limit `server_memory_required` returned.
 
-A plan with HTTP/3 now holds at most `SERVER_H3_PLAN_PERCENT` (88%) of the limit: its shared pools divide less when they would pass that. The rest is for the unfinished handshakes and the bodies: with a full default body (64 KiB) on every request the plan can hold open, a server reaches 96% at worst, where new TCP clients are still let in. Root: `server_memory_shares`, `server_connections_record_bytes`.
+A plan with HTTP/3 now holds at most `SERVER_H3_PLAN_PERCENT` (88%) of the limit: its shared pools divide less when they would pass that. The rest is for the unfinished handshakes and for what handlers allocate; request bodies now wait in planned blocks (above). Root: `server_memory_shares`, `server_connections_record_bytes`.
 
 - **Nothing changes** for a server without HTTP/3, whose plan never passes 91.1%, nor for one with HTTP/3 whose plan was under 88%.
-- **Hosts check:** with HTTP/3 and a plan above 88%, the pools shrink to fit, a derived `max_connections` is lower (9,092 instead of 10,549 at 1 GiB with 1,000 HTTP/3 connections, where none was served before), and `server_memory_required` returns up to 14% more. A `memory_limit` written down from the old figure is refused with `.Invalid_Config`: compute it again.
+- **Hosts check:** with HTTP/3 and a plan above 88%, the pools shrink to fit, a derived `max_connections` is lower (9,087 instead of 11,432 at 1 GiB with 1,000 HTTP/3 connections, where a server that held them all let no new client in), and `server_memory_required` returns up to 14% more for the same pools. A `memory_limit` written down from the old figure is refused with `.Invalid_Config`: compute it again.
 
 ### An unfinished HTTP/3 handshake holds 56 KB, and stops short of the memory TCP needs
 
@@ -42,10 +65,6 @@ The listener now also asks the server, which says yes from half of `max_handshak
 
 - **Behaviour.** While the table is half full a new HTTP/3 client needs one round trip more. Established connections are not touched.
 - **New.** `H3_Server_Config.handshake_pressed`, `http3.Server.pressed` and `quic.Listener_Hooks.pressed`, which the server sets; `Server_Config` refuses a host's, as it does `http3.handshake_limit`.
-
-### An HTTP/3 request body holds no more memory than its limit (`shared:async/http/v3`)
-
-The buffer of a request body doubled whenever it was full, so a body within the default limit of 64 KiB could hold almost twice that: received in pieces of 1,023 octets, which is the client's choice, it ended in a buffer of 130,944. It now stops growing at `http3.max_request_body_bytes`. `http3.wiped_append` takes that bound as an optional last argument. **Hosts check:** nothing.
 
 ### The HTTP/3 minimum rate credits a reader for every octet it took
 

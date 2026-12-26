@@ -2447,6 +2447,10 @@ internal	H3_Connect_Stream.peer_known	field	bool
 internal	H3_Connect_Stream.frame_remaining	field	u64
 internal	H3_Connect_Stream.frame_type	field	u64
 internal	H3_Connect_Stream.closing_us	field	i64
+internal	H3_DEFAULT_BODY_MIN_RATE	alias	http3.BODY_MIN_RATE
+internal	H3_DEFAULT_BODY_MIN_RATE	target	untyped integer
+internal	H3_DEFAULT_BODY_RATE_GRACE	alias	http3.BODY_RATE_GRACE
+internal	H3_DEFAULT_BODY_RATE_GRACE	target	type_of(time.Second)
 internal	H3_DEFAULT_CONNECTIONS	alias	http3.LISTENER_CONNECTIONS
 internal	H3_DEFAULT_CONNECTIONS	target	untyped integer
 internal	H3_DEFAULT_INFORMATIONAL	alias	http3.MAX_INFORMATIONAL
@@ -2456,7 +2460,8 @@ internal	H3_DEFAULT_LANES	target	untyped integer
 internal	H3_DEFAULT_MAX_WINDOW_BYTES	alias	mem.Megabyte
 internal	H3_DEFAULT_RECEIVE_BUFFER_BYTES	alias	http3.LISTENER_RECEIVE_BUFFER
 internal	H3_DEFAULT_RECEIVE_BUFFER_BYTES	target	untyped integer
-internal	H3_DEFAULT_REQUEST_BODY_BYTES	const	type_of(mem.Kilobyte)
+internal	H3_DEFAULT_REQUEST_BODY_BYTES	alias	http.DEFAULT_MAX_BODY_SIZE
+internal	H3_DEFAULT_REQUEST_BODY_BYTES	target	untyped integer
 internal	H3_DEFAULT_REQUEST_FIELDS	alias	http3.REQUEST_FIELDS
 internal	H3_DEFAULT_REQUEST_FIELDS	target	untyped integer
 internal	H3_DEFAULT_REQUEST_FIELD_BYTES	alias	http3.REQUEST_FIELD_BYTES
@@ -2546,6 +2551,7 @@ internal	H3_Live_Config.get_certificate_user	field	rawptr
 internal	H3_Live_Config.on_request	field	Request_Handler
 internal	H3_Live_Config.on_request_user	field	rawptr
 internal	H3_Live_Config.on_request_release	field	Request_Release
+internal	H3_Live_Config.on_request_body	field	Request_Arrival
 internal	H3_Live_Config.max_request_body	field	int
 internal	H3_Live_Config.request_timeout	field	time.Duration
 internal	H3_Live_Config.max_request_fields	field	int
@@ -2568,6 +2574,8 @@ internal	H3_Live_Config.request_idle_timeout	field	time.Duration
 internal	H3_Live_Config.max_connection_duration	field	time.Duration
 internal	H3_Live_Config.response_min_rate	field	int
 internal	H3_Live_Config.response_rate_grace	field	time.Duration
+internal	H3_Live_Config.body_min_rate	field	int
+internal	H3_Live_Config.body_rate_grace	field	time.Duration
 internal	H3_Live_Config.unproductive_frames	field	int
 internal	H3_Live_Config.unproductive_refill	field	int
 internal	H3_Live_Config.handshake_admit	field	proc(user: rawptr) -> quic.Handshake_Admission
@@ -2614,8 +2622,7 @@ internal	H3_Record.connect	field	^http3.Connect_Stream
 internal	H3_Record.held	field	http3.Held_Block
 internal	H3_Record.storage	field	[]u8
 internal	H3_Record.headers	field	[]http.Header
-internal	H3_Record.trailers	field	[]http.Header
-internal	H3_Record.body_at	field	int
+internal	H3_Record.body_waiting	field	bool
 internal	H3_Record.whole	field	bool
 internal	H3_Record.inline	field	[]u8
 internal	H3_Record.pieces	field	[][]u8
@@ -2641,9 +2648,9 @@ internal	H3_Record.dirty	field	bool
 internal	H3_Record.drained	field	bool
 internal	H3_Record.handler_done	field	bool
 internal	H3_Record.abandoned	field	bool
-internal	H3_Record.deferred	field	Deferred
 internal	H3_Record.deferred_begun	field	bool
 internal	H3_Record.wake_at	field	Deadline
+internal	H3_Record.deferred	field	Deferred
 internal	H3_Record.rate_override	field	int
 internal	H3_Record.connection	field	u64
 internal	H3_Record.counted	field	bool
@@ -2713,6 +2720,8 @@ internal	H3_Server_Config.request_idle_timeout	field	time.Duration
 internal	H3_Server_Config.max_connection_duration	field	time.Duration
 internal	H3_Server_Config.response_min_rate	field	int
 internal	H3_Server_Config.response_rate_grace	field	time.Duration
+internal	H3_Server_Config.body_min_rate	field	int
+internal	H3_Server_Config.body_rate_grace	field	time.Duration
 internal	H3_Server_Config.unproductive_frames	field	int
 internal	H3_Server_Config.unproductive_refill	field	int
 internal	H3_Server_Config.max_request_streams	field	int
@@ -2763,10 +2772,11 @@ internal	H3_Server_Request.target	field	string
 internal	H3_Server_Request.authority	field	string
 internal	H3_Server_Request.scheme	field	string
 internal	H3_Server_Request.headers	field	[]Field
-internal	H3_Server_Request.body	field	[]u8
+internal	H3_Server_Request.refusal	field	http.HTTP_Status
 internal	H3_Server_Request.user_data	field	rawptr
 internal	H3_Server_Request.connection	field	u64
 internal	H3_Server_Request.response_min_rate	field	int
+internal	H3_Server_Request.body_min_rate	field	int
 internal	H3_Server_Request.release_reason	field	Release_Reason
 internal	H3_Server_Request.hold	field	^Held_Block
 internal	H3_Server_Request.live	field	^Live
@@ -4418,6 +4428,7 @@ internal	h3_listener_connections	proc	proc(settings: H3_Server_Config, listeners
 internal	h3_listener_count	proc	proc(settings: H3_Server_Config, runtime: ^Runtime) -> int
 internal	h3_listener_reserve	proc	proc(share: int) -> int
 internal	h3_listeners_for	proc	proc(workers: int) -> int
+internal	h3_on_body	proc	proc(user: rawptr, r: ^http3.Server_Request)
 internal	h3_on_early	proc	proc(data: rawptr, r: ^http3.Server_Request) -> bool
 internal	h3_on_release	proc	proc(user: rawptr, r: ^http3.Server_Request)
 internal	h3_on_request	proc	proc(user: rawptr, r: ^http3.Server_Request, response: ^http3.Server_Response) -> http3.Response_Status
@@ -4442,9 +4453,11 @@ internal	h3_record_readiness	proc	proc(rec: ^H3_Record, endpoint: ^http3.Connect
 internal	h3_record_release	proc	proc(l: ^H3_Server, rec: ^H3_Record)
 internal	h3_record_request_bytes	proc	proc(config: H3_Server_Config) -> int
 internal	h3_record_run	proc	proc(l: ^H3_Server, rec: ^H3_Record)
+internal	h3_record_trailers	proc	proc(rec: ^H3_Record) -> Error
 internal	h3_release_error	proc	proc(l: ^H3_Server, r: ^http3.Server_Request) -> Error
 internal	h3_request_allocator	proc	proc(request: ^H3_Request) -> mem.Allocator
 internal	h3_request_block_bytes	proc	proc(config: H3_Server_Config) -> int
+internal	h3_request_body_min_rate	proc	proc(l: ^H3_Server, id: H3_Stream_Id, rate: int) -> Error
 internal	h3_request_defer	proc	proc(l: ^H3_Server, id: H3_Stream_Id) -> (Deferred_Producer, Error)
 internal	h3_request_pool_of	proc	proc(p: ^H3_Request_Pools, shard: int) -> (requests, pages: ^budget.Block_Pool, streams: quic.Stream_Store, connections: ^budget.Block_Pool)
 internal	h3_request_pools_destroy	proc	proc(p: ^H3_Request_Pools)
