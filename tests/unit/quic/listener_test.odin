@@ -135,6 +135,68 @@ listener_table_grows_to_capacity_and_reuses_slots :: proc(t: ^testing.T) {
 }
 
 @(test)
+listener_pressure_counts_its_own_table_and_what_the_host_holds :: proc(t: ^testing.T) {
+	s: Listener
+	s.max_connections = 4
+	listener_table_init(&s)
+	defer listener_table_destroy(&s)
+	conns: [4]Server_Conn
+	host := false
+
+	testing.expect(t, !listener_pressed(&s), "an empty table without a host")
+	s.hooks.user = &host
+	s.hooks.pressed = proc(user: rawptr) -> bool {
+		return (cast(^bool)user)^
+	}
+	testing.expect(t, !listener_pressed(&s), "the host has room")
+	host = true
+	testing.expect(t, listener_pressed(&s), "the host ran short with the listener's table empty")
+	host = false
+
+	for &c, i in conns[:3] {
+		c.scid[0] = u8(i + 1)
+		listener_test_place(&s, &c)
+		testing.expect_value(t, listener_pressed(&s), i == 2)
+	}
+
+	conns[0].validated = true
+	listener_slot_update(&s, 0)
+	testing.expect(t, !listener_pressed(&s), "one of the three proved its address")
+	conns[3].scid[0], conns[3].validated = 4, true
+	listener_test_place(&s, &conns[3])
+	testing.expect(t, listener_pressed(&s), "a full table")
+}
+
+@(test)
+listener_retry_above_yields_to_a_pressed_host :: proc(t: ^testing.T) {
+	s: Listener
+	s.max_connections = 8
+	listener_table_init(&s)
+	defer listener_table_destroy(&s)
+	conns: [2]Server_Conn
+	host := false
+
+	testing.expect(t, !listener_below_retry(&s), "zero asks everyone")
+	s.retry_above = 2
+	testing.expect(t, listener_below_retry(&s), "below the host's threshold")
+	s.hooks.user = &host
+	s.hooks.pressed = proc(user: rawptr) -> bool {
+		return (cast(^bool)user)^
+	}
+	testing.expect(t, listener_below_retry(&s), "the host has room")
+	host = true
+	testing.expect(t, !listener_below_retry(&s), "the host ran short below the threshold")
+	host = false
+
+	for &c, i in conns {
+		c.scid[0] = u8(i + 1)
+		listener_test_place(&s, &c)
+	}
+
+	testing.expect(t, !listener_below_retry(&s), "at the threshold")
+}
+
+@(test)
 listener_classes_order_eviction :: proc(t: ^testing.T) {
 	s: Listener
 	listener_table_init(&s)

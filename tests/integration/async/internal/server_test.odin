@@ -1129,26 +1129,90 @@ server_lockout_settled :: proc(s: ^Server, guard: time.Duration) -> i64 {
 	return used
 }
 
-@(test)
-server_unfinished_http3_handshakes_leave_tcp_its_memory :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
-	WORKERS :: 2
-	STRANGERS :: 400
+Server_Lockout_Site :: struct {
+	r:            Runtime,
+	begun:        bool,
+	certificates: [1]^Certificate,
+	roots:        Cert_Pool,
+	pool:         H3_Pool,
+	run:          ^Server_Lockout_Run,
+}
+
+SERVER_LOCKOUT_WORKERS :: 2
+
+server_lockout_credentials :: proc(t: ^testing.T, site: ^Server_Lockout_Site) -> bool {
 	pem := #load("../tests/testdata/credentials/rsa2048-valid.pem")
 	store, loaded := certificate_from_pem(pem, #load("../tests/testdata/credentials/rsa2048.pem"), context.allocator)
 	if !testing.expectf(t, loaded == nil, "credentials: %v", loaded) {
-		return
+		return false
 	}
-	defer testing.expect(t, certificate_destroy(store) == nil)
-	roots: Cert_Pool
-	if added, roots_error := cert_pool_parse(&roots, pem); !added || roots_error != nil {
-		testing.expectf(t, false, "the trust roots did not load: %v", roots_error)
-		return
-	}
-	defer cert_pool_destroy(&roots)
+	site.certificates = {store}
+	added, roots_error := cert_pool_parse(&site.roots, pem)
+	return testing.expectf(t, added && roots_error == nil, "the trust roots did not load: %v", roots_error)
+}
 
+server_lockout_open :: proc(t: ^testing.T, site: ^Server_Lockout_Site, config: Server_Config) -> bool {
+	if !testing.expect(t, h3_pool_init(&site.pool, {}) == nil, "the HTTP/3 pool began") {
+		return false
+	}
+	if !testing.expect(t, init(&site.r, {workers = SERVER_LOCKOUT_WORKERS, task_capacity = 512, io_capacity = 1024}) == nil, "the runtime began") {
+		return false
+	}
+	site.begun = true
+	testing.expect(t, start(&site.r) == nil)
+	site.run = server_lockout_start(t, &site.r, config)
+	return site.run != nil
+}
+
+server_lockout_close :: proc(t: ^testing.T, site: ^Server_Lockout_Site) {
+	if site.run != nil {
+		server_shutdown(&site.run.s, deadline_after(&site.r, 100 * time.Millisecond))
+		testing.expect(t, sync.sema_wait_with_timeout(&site.run.done, 30 * time.Second), "the server retired")
+		free(site.run)
+	}
+	if site.begun {
+		testing.expect(t, wait_idle(&site.r) == nil)
+		shutdown(&site.r)
+		testing.expect(t, join(&site.r) == nil)
+		testing.expect(t, destroy(&site.r) == nil)
+	}
+	_ = h3_pool_destroy(&site.pool)
+	cert_pool_destroy(&site.roots)
+	if site.certificates[0] != nil {
+		testing.expect(t, certificate_destroy(site.certificates[0]) == nil)
+	}
+	free(site)
+}
+
+server_lockout_expect_served :: proc(t: ^testing.T, site: ^Server_Lockout_Site, wanted: Protocol, loc := #caller_location) {
+	dial := Dial_Config {
+		host = "127.0.0.1",
+		port = site.run.port,
+		tls  = Dial_TLS{server_name = "synthetic.invalid", root_cas = &site.roots},
+	}
+	config := Client_Config{dial = dial, protocols = {wanted}}
+	if wanted == .HTTP3 {
+		config.h3_pool = &site.pool
+	}
+	began := time.tick_now()
+	protocol, answered := server_lockout_get(&site.r, site.run.port, config, 10 * time.Second)
+	log.infof("%v beside the unfinished handshakes: answered %v after %v", wanted, answered, time.tick_since(began))
+	if testing.expectf(t, answered, "%v was served beside the unfinished handshakes", wanted, loc = loc) {
+		testing.expect_value(t, protocol, wanted, loc = loc)
+	}
+}
+
+@(test)
+server_unfinished_http3_handshakes_leave_tcp_its_memory :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	STRANGERS :: 400
+	site := new(Server_Lockout_Site)
+	defer server_lockout_close(t, site)
+	if !server_lockout_credentials(t, site) {
+		return
+	}
 	config := Server_Config {
-		tls             = Accept_TLS_Config{certificates = {store}},
+		tls             = Accept_TLS_Config{certificates = site.certificates[:]},
 		protocols       = {.HTTP1, .HTTP2, .HTTP3},
 		max_connections = 16,
 		max_handshakes  = SERVER_HANDSHAKES_OFF,
@@ -1158,48 +1222,50 @@ server_unfinished_http3_handshakes_leave_tcp_its_memory :: proc(t: ^testing.T) {
 	if !testing.expect(t, valid, "the configuration is valid") {
 		return
 	}
-	config.memory_limit = server_memory_required(server_memory_shape(settings, WORKERS))
-
-	r: Runtime
-	if !testing.expect(t, init(&r, {workers = WORKERS, task_capacity = 512, io_capacity = 1024}) == nil, "the runtime began") {
-		return
-	}
-	testing.expect(t, start(&r) == nil)
-	run := server_lockout_start(t, &r, config)
-	defer {
-		if run != nil {
-			server_shutdown(&run.s, deadline_after(&r, 100 * time.Millisecond))
-			testing.expect(t, sync.sema_wait_with_timeout(&run.done, 30 * time.Second), "the server retired")
-			free(run)
-		}
-		testing.expect(t, wait_idle(&r) == nil)
-		shutdown(&r)
-		testing.expect(t, join(&r) == nil)
-		testing.expect(t, destroy(&r) == nil)
-	}
-	if run == nil {
+	limit := server_memory_required(server_memory_shape(settings, SERVER_LOCKOUT_WORKERS))
+	config.memory_limit = limit
+	if !server_lockout_open(t, site, config) {
 		return
 	}
 
-	limit := config.memory_limit
-	idle := server_accounted_bytes(&run.s)
-	if !server_lockout_strangers(t, run.port, STRANGERS) {
+	idle := server_accounted_bytes(&site.run.s)
+	if !server_lockout_strangers(t, site.run.port, STRANGERS) {
 		return
 	}
-	used := server_lockout_settled(&run.s, 10 * time.Second)
+	used := server_lockout_settled(&site.run.s, 10 * time.Second)
 	log.infof("a limit of %d: %d idle, %d under %d unfinished handshakes", limit, idle, used, STRANGERS)
-	testing.expectf(t, server_load_reached(used, limit, SERVER_LOAD_H3_STOP), "the strangers took all an Initial may: %d of %d", used, limit)
+	testing.expectf(t, used > idle, "the strangers took memory: %d idle, %d under them", idle, used)
 	testing.expectf(t, !server_load_reached(used, limit, SERVER_LOAD_SHED), "%d of %d, where a TCP client costs an idle one its connection", used, limit)
+	server_lockout_expect_served(t, site, .HTTP2)
+	server_lockout_expect_served(t, site, .HTTP3)
+}
 
-	dial := Dial_Config {
-		host = "127.0.0.1",
-		port = run.port,
-		tls  = Dial_TLS{server_name = "synthetic.invalid", root_cas = &roots},
+@(test)
+server_unfinished_http3_handshakes_leave_half_the_table :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	CAP :: 16
+	STRANGERS :: 4 * CAP
+	site := new(Server_Lockout_Site)
+	defer server_lockout_close(t, site)
+	if !server_lockout_credentials(t, site) {
+		return
 	}
-	protocol, answered := server_lockout_get(&r, run.port, {dial = dial, protocols = {.HTTP2}}, 10 * time.Second)
-	if testing.expect(t, answered, "an HTTP/2 client was served beside the unfinished handshakes") {
-		testing.expect_value(t, protocol, Protocol.HTTP2)
+	config := Server_Config {
+		tls                   = Accept_TLS_Config{certificates = site.certificates[:], handshake_timeout = 60 * time.Second},
+		protocols             = {.HTTP1, .HTTP2, .HTTP3},
+		max_handshakes        = CAP,
+		min_handshake_timeout = 60 * time.Second,
+		http3                 = {handshake_timeout = 60 * time.Second},
 	}
+	if !server_lockout_open(t, site, config) || !server_lockout_strangers(t, site.run.port, STRANGERS) {
+		return
+	}
+
+	_ = server_lockout_settled(&site.run.s, 10 * time.Second)
+	held := server_lockout_handshakes(&site.run.s)
+	testing.expectf(t, held >= CAP / 2 && held < CAP / 2 + SERVER_LOCKOUT_WORKERS, "%d strangers hold %d of %d slots", STRANGERS, held, CAP)
+	server_lockout_expect_served(t, site, .HTTP3)
+	server_lockout_expect_served(t, site, .HTTP2)
 }
 
 @(test)

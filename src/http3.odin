@@ -88,6 +88,7 @@ H3_Server_Config :: struct {
 	handshake_admit:             proc(user: rawptr) -> QUIC_Handshake_Admission,
 	handshake_release:           proc(user: rawptr),
 	handshake_limit:             proc(user: rawptr, timeout: time.Duration) -> time.Duration,
+	handshake_pressed:           proc(user: rawptr) -> bool,
 	handshake_user:              rawptr,
 	request_pools:               ^H3_Request_Pools,
 	record_blocks:               ^Block_Pools,
@@ -642,6 +643,7 @@ h3_server_open :: proc(
 	)
 	live.pending_pool = h3_pending_pool_of(settings.request_pools, shard)
 	l._live.config = live
+	l._live.pressed = l._config.handshake_pressed
 	l._live.shard = shard
 	l._live.shards = count
 

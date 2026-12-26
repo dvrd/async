@@ -378,10 +378,14 @@ silent handshake at a full table. An HTTP/3 handshake shares the table but
 belongs to its listener's worker: its deadline is scaled once, when it is
 armed, through `H3_Server_Config.handshake_limit`, which the server sets.
 `min_handshake_timeout` at or above `handshake_timeout` turns the scaling
-off. What remains: `max_handshakes / min_handshake_timeout` stalled
-handshakes a second (64 at the defaults) still fill the table;
-`max_handshakes` moves that rate linearly and `max_connections_per_address`
-separates a single source.
+off. A new HTTP/3 client is asked to prove its address with a Retry, one round
+trip more, while half of `max_handshakes` is held or `memory_limit` is 91%
+used (`SERVER_LOAD_H3_RETRY`), also below `http3.retry_above`: Initial packets
+from forged addresses hold at most half of the table. A negative
+`http3.retry_above` turns that Retry off. What remains: from addresses that
+answer, `max_handshakes / min_handshake_timeout` stalled handshakes a second
+(64 at the defaults) still fill the table; `max_handshakes` moves that rate
+linearly and `max_connections_per_address` separates a single source.
 
 ## 4. Fields a parent overwrites or ignores (ARCH-09, ARCH-11)
 
@@ -396,7 +400,7 @@ Checked in code at b20905e. "Reject" means R9: the parent's begin returns
 | `Server_Config` | `http2.connection_limits` | - | **reject** | as `http1.connection_limits`; the server passes `scope` and `connection_limits` to both facades |
 | `Server_Config` | `http1.request_limits`, `http2.request_limits` | passed through (H1); `stream_limits` passed through (H2) | **pass through** | per-protocol choice, no conflict |
 | `Server_Config` | `http3.endpoint` | overwritten from `endpoint.address` and `quic_port` (server.odin:335) | **reject** | `quic_port` is the field; a second endpoint would disagree with `server_quic_port` |
-| `Server_Config` | `http3.handshake_admit`, `http3.handshake_release`, `http3.handshake_limit`, `http3.handshake_user` | the server sets them | **reject** | unfinished HTTP/3 handshakes share `max_handshakes`, a new Initial is refused from 94% of `memory_limit` (`SERVER_LOAD_H3_STOP`), before a TCP client is at 98%, and closes no idle connection, and `handshake_limit` scales an HTTP/3 handshake's deadline by the table's occupancy when it is armed; a host leaves them zero. A listener begun on its own may set them |
+| `Server_Config` | `http3.handshake_admit`, `http3.handshake_release`, `http3.handshake_limit`, `http3.handshake_pressed`, `http3.handshake_user` | the server sets them | **reject** | unfinished HTTP/3 handshakes share `max_handshakes`, a new Initial is refused from 94% of `memory_limit` (`SERVER_LOAD_H3_STOP`), before a TCP client is at 98%, and closes no idle connection, and `handshake_limit` scales an HTTP/3 handshake's deadline by the table's occupancy when it is armed; a host leaves them zero. A listener begun on its own may set them |
 | `Server_Config` | `http3.certificates`, `http3.get_certificate`, `http3.get_certificate_user` | both nil take `tls.certificates`, `tls.get_certificate` and `tls.get_certificate_user` (server.odin) | **derived default** | a separate QUIC certificate is legitimate; "both nil are `tls`'s." (`credentials`/`tls.store` before "One Certificate, chosen per handshake") |
 | `Server_Config` | `http3.client_auth` | nil takes `tls.client_auth` (server.odin:405-409 at 6a8b2ff) | **derived default** | a server that asks TCP clients for a certificate asks HTTP/3 clients too, unless `http3.client_auth` says otherwise |
 | `Server_Config` | `http3.tickets` | nil takes `tls.tickets` (server.odin:410-413 at 6a8b2ff) | **derived default** | HTTP/3 resumes with the tickets TCP uses; early data also needs `http3.early`. TCP ignores `tickets.early_data`: its tickets resume and allow no early data |

@@ -108,6 +108,8 @@ server_config_fills_defaults_and_refuses_http3_without_tls :: proc(t: ^testing.T
 	testing.expect(t, !valid, "a negative minimum handshake timeout")
 	_, valid = server_config_resolve(nil, {http3 = {handshake_limit = server_test_handshake_limit}})
 	testing.expect(t, !valid, "the server sets the HTTP/3 handshake limit hook")
+	_, valid = server_config_resolve(nil, {http3 = {handshake_pressed = server_test_handshake_pressed}})
+	testing.expect(t, !valid, "the server sets the HTTP/3 handshake pressure hook")
 	_, valid = server_config_resolve(nil, {max_connections_per_address = -1})
 	testing.expect(t, !valid, "a negative per-address limit")
 	testing.expect_value(t, resolved.max_encoders, CODING_DEFAULT_MAX_ENCODERS)
@@ -833,6 +835,10 @@ server_test_handshake_limit :: proc(_: rawptr, timeout: time.Duration) -> time.D
 	return timeout
 }
 
+server_test_handshake_pressed :: proc(_: rawptr) -> bool {
+	return false
+}
+
 @(test)
 server_handshake_timeout_scales_with_the_table :: proc(t: ^testing.T) {
 	FULL :: 10 * time.Second
@@ -1148,6 +1154,30 @@ server_handshake_waits_charge_only_the_time_on_the_client :: proc(t: ^testing.T)
 	testing.expect(t, !greeted.waited, "the silent rule's clock is for handshakes that sent no record")
 	testing.expect(t, greeted.awaiting)
 	testing.expect(t, !server_handshake_awaits_client(greeted), "a connection without a TLS engine waits on no client")
+}
+
+@(test)
+server_h3_handshakes_are_pressed_at_half_the_table_or_short_of_memory :: proc(t: ^testing.T) {
+	s := new(Server)
+	defer free(s)
+	halves := [][2]int{{1, 1}, {2, 1}, {3, 2}, {4, 2}, {127, 64}, {128, 64}, {max(int), 1 << 62}}
+
+	for half in halves {
+		s._config.max_handshakes = half[0]
+		s._handshakes = half[1] - 1
+		testing.expectf(t, !server_h3_handshake_pressed(s), "%d of %d held", s._handshakes, half[0])
+		s._handshakes = half[1]
+		testing.expectf(t, server_h3_handshake_pressed(s), "%d of %d held", s._handshakes, half[0])
+	}
+
+	s._config.max_handshakes = SERVER_HANDSHAKES_OFF
+	testing.expect(t, !server_h3_handshake_pressed(s), "no table and no memory limit")
+	s._config.memory_limit = 10_000
+	sync.atomic_store(&s._gauge.shards[0].bytes, i64(9_099))
+	testing.expect(t, !server_h3_handshake_pressed(s), "below 91% of the limit")
+	sync.atomic_store(&s._gauge.shards[0].bytes, i64(9_100))
+	testing.expect(t, server_h3_handshake_pressed(s), "at 91% of the limit")
+	testing.expect_value(t, server_h3_handshake_admit(s), QUIC_Handshake_Admission.Admitted)
 }
 
 @(test)

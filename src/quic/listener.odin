@@ -129,6 +129,7 @@ Server_Conn :: struct {
 Listener_Hooks :: struct {
 	user:                rawptr,
 	may_admit:           proc(user: rawptr, reserved: ^bool) -> Handshake_Admission,
+	pressed:             proc(user: rawptr) -> bool,
 	release_reservation: proc(user: rawptr, reserved: bool),
 	accept:              proc(
 		user: rawptr,
@@ -709,8 +710,24 @@ listener_address_victim :: proc(s: ^Listener, from: net.Endpoint) -> int {
 	return -1
 }
 
+listener_handshakes_pressed :: proc(s: ^Listener) -> bool {
+	return s.hooks.pressed != nil && s.hooks.pressed(s.hooks.user)
+}
+
 listener_pressed :: proc(s: ^Listener) -> bool {
-	return listener_occupied(s) >= s.capacity || 2 * listener_unvalidated(s) > s.capacity
+	if listener_occupied(s) >= s.capacity {
+		return true
+	}
+
+	return 2 * listener_unvalidated(s) > s.capacity || listener_handshakes_pressed(s)
+}
+
+listener_below_retry :: proc(s: ^Listener) -> bool {
+	if s.retry_above <= 0 || listener_occupied(s) >= min(s.retry_above, s.capacity) {
+		return false
+	}
+
+	return !listener_handshakes_pressed(s)
 }
 
 listener_class_of :: proc(s: ^Listener, i: int) -> Slot_Class {
@@ -1592,11 +1609,10 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 
 				relaxed :=
 					s.retry != nil &&
-					s.retry_above > 0 &&
 					authenticated &&
 					!at_limit &&
 					len(candidate.token) == 0 &&
-					listener_occupied(s) < min(s.retry_above, s.capacity)
+					listener_below_retry(s)
 
 				tokens := s.retry
 
@@ -1627,9 +1643,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 						unpressed := false
 
 						if !at_limit && s.retry != nil {
-							unpressed =
-								s.retry_above > 0 &&
-								listener_occupied(s) < min(s.retry_above, s.capacity)
+							unpressed = listener_below_retry(s)
 						} else if !at_limit {
 							unpressed = !listener_pressed(s)
 						}

@@ -3277,6 +3277,7 @@ Server :: struct {
 	visits:      u64,
 	reset_leases: int,
 	credit:      quic.Credit_Stats,
+	pressed:     proc(user: rawptr) -> bool,
 }
 
 Server_Due :: struct {
@@ -3414,6 +3415,7 @@ server_install :: proc(s: ^Server) {
 	s.hooks = {
 		user = s,
 		may_admit = server_may_admit,
+		pressed = server_pressed,
 		release_reservation = server_release,
 		accept = server_accept,
 		evict = server_evict,
@@ -3654,6 +3656,12 @@ server_due_down :: proc(s: ^Server, at: int) {
 		server_due_set(s, least, entry)
 		i = least
 	}
+}
+
+server_pressed :: proc(user: rawptr) -> bool {
+	s := cast(^Server)user
+
+	return s.pressed != nil && s.pressed(s.config.handshake_user)
 }
 
 server_may_admit :: proc(user: rawptr, reserved: ^bool) -> quic.Handshake_Admission {

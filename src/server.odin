@@ -405,6 +405,7 @@ server_begin :: proc(
 		h3.handshake_admit = server_h3_handshake_admit
 		h3.handshake_release = server_h3_handshake_release
 		h3.handshake_limit = server_h3_handshake_limit
+		h3.handshake_pressed = server_h3_handshake_pressed
 		h3.handshake_user = s
 		h3.request_pools = &s._h3_requests
 		h3.record_blocks = &s._blocks
@@ -1586,6 +1587,7 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 	if config.http3.handshake_admit != nil { return result, false }
 	if config.http3.handshake_release != nil { return result, false }
 	if config.http3.handshake_limit != nil { return result, false }
+	if config.http3.handshake_pressed != nil { return result, false }
 	if config.http3.handshake_user != nil { return result, false }
 	if config.http3.request_pools != nil { return result, false }
 	if config.http3.record_blocks != nil { return result, false }
@@ -1783,10 +1785,12 @@ server_limit_send_buffer :: proc(socket: net.TCP_Socket) {
 	_ = net.set_option(socket, .Send_Buffer_Size, SERVER_SEND_BUFFER)
 }
 
+SERVER_LOAD_H3_RETRY :: 91
 SERVER_LOAD_H3_STOP :: 94
 SERVER_LOAD_SHED :: 95
 SERVER_LOAD_STOP :: 98
-#assert(SERVER_LOAD_H3_STOP < SERVER_LOAD_SHED && SERVER_LOAD_SHED < SERVER_LOAD_STOP)
+#assert(SERVER_LOAD_H3_RETRY < SERVER_LOAD_H3_STOP && SERVER_LOAD_H3_STOP < SERVER_LOAD_SHED)
+#assert(SERVER_LOAD_SHED < SERVER_LOAD_STOP)
 SERVER_LOAD_SHED_BATCH :: 2
 
 server_accounted_bytes :: proc(s: ^Server) -> i64 {
@@ -1940,6 +1944,28 @@ server_h3_handshake_admit :: proc(user: rawptr) -> QUIC_Handshake_Admission {
 	}
 
 	return verdict
+}
+
+server_h3_handshake_pressed :: proc(user: rawptr) -> bool {
+	s := cast(^Server)user
+	assert(s != nil)
+	used := server_accounted_bytes(s)
+
+	if server_load_reached(used, s._config.memory_limit, SERVER_LOAD_H3_RETRY) {
+		return true
+	}
+
+	cap := s._config.max_handshakes
+
+	if cap == SERVER_HANDSHAKES_OFF {
+		return false
+	}
+
+	sync.lock(&s._mutex)
+	held := s._handshakes
+	sync.unlock(&s._mutex)
+
+	return held >= cap - held
 }
 
 server_h3_handshake_limit :: proc(user: rawptr, timeout: time.Duration) -> time.Duration {

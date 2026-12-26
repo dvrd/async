@@ -34,6 +34,15 @@ A handshake now holds 56,416 octets, 112,864 when the server asks for client cer
 - **Behaviour.** A ClientHello over 16 KiB ends an HTTP/3 connection with `CRYPTO_BUFFER_EXCEEDED`; the limit was 64 KiB. RFC 9000 asks for 4 KiB, and this library's client already stopped at 16 KiB. TCP keeps 64 KiB.
 - **`shared:async/http/v3`.** `Live_Handshake` no longer carries its buffers: `crypto.recv` and `crypto_in` have the two levels a client sends on, and `crypto.send` is three dynamic arrays.
 
+### HTTP/3 asks a new client to prove its address once half of the handshake table is held
+
+A listener without `retry` answers new Initials with a Retry when handshakes that never proved their address hold more than half of its connection slots. Since HTTP/3 shares `max_handshakes` (128) with TCP, a listener of more than 256 connections could not get there: the table was full first. Its slots then went to whoever sent Initials fastest, from any address. 200 packets a second (2 Mbit/s) kept 7 of 8 new HTTP/3 clients out; at 2,000 a second none got in, and a TCP client waited up to 2 s for a slot.
+
+The listener now also asks the server, which says yes from half of `max_handshakes`, and from 91% of `memory_limit` (`SERVER_LOAD_H3_RETRY`). Forged addresses hold at most half of the table, and a client that answers the Retry finds a slot. This applies below a host's own `http3.retry_above` too; a negative `retry_above` still turns the automatic Retry off.
+
+- **Behaviour.** While the table is half full a new HTTP/3 client needs one round trip more. Established connections are not touched.
+- **New.** `H3_Server_Config.handshake_pressed`, `http3.Server.pressed` and `quic.Listener_Hooks.pressed`, which the server sets; `Server_Config` refuses a host's, as it does `http3.handshake_limit`.
+
 ### HTTP/3 stream credit is announced once half a window was read (`shared:async/quic`)
 
 A receiver sent MAX_STREAM_DATA after every read. ngtcp2 counts such a frame when it arrives after the end of the stream and closes the connection after 1,000 of them, so curl and h2load were cut off after about 1,000 uploads of 64 KiB on one connection. Credit is now announced when the limit crosses half a window. One upload over a 50 ms path that the 256 KiB stream window limits is about 17% slower.
