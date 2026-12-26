@@ -4413,6 +4413,7 @@ internal	h3_handler_started	proc	proc(l: ^H3_Server, rec: ^H3_Record) -> bool
 internal	h3_handler_table_destroy	proc	proc(t: ^H3_Handler_Table, allocator: mem.Allocator)
 internal	h3_handler_table_init	proc	proc(t: ^H3_Handler_Table, connections: int, allocator: mem.Allocator) -> mem.Allocator_Error
 internal	h3_handlers_max	proc	proc(l: ^H3_Server) -> int
+internal	h3_idle_blocks_return	proc	proc(l: ^H3_Server)
 internal	h3_keeper_arm	proc	proc(p: ^H3_Pool, r: ^Runtime)
 internal	h3_keeper_cancel	proc	proc(data: rawptr) -> Resume_Result
 internal	h3_keeper_contended	proc	proc(k: ^H3_Keeper) -> Resume_Result

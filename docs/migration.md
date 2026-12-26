@@ -48,6 +48,12 @@ A plan with HTTP/3 now holds at most `SERVER_H3_PLAN_PERCENT` (88%) of the limit
 - **Nothing changes** for a server without HTTP/3, whose plan never passes 91.1%, nor for one with HTTP/3 whose plan was under 88%.
 - **Hosts check:** with HTTP/3 and a plan above 88%, the pools shrink to fit, a derived `max_connections` is lower (9,087 instead of 11,432 at 1 GiB with 1,000 HTTP/3 connections, where a server that held them all let no new client in), and `server_memory_required` returns up to 14% more for the same pools. A `memory_limit` written down from the old figure is refused with `.Invalid_Config`: compute it again.
 
+### An HTTP/3 listener hands back the stream blocks it leaves unused
+
+`quic.stream_block` is cut into one private part per listener, `count / (listeners + 1)` blocks each (80% of the store at four listeners), and a shared rest. Nothing moved a block out of a part that stayed within its size: at 1 GiB and four workers one listener refused new connections for want of 5 blocks while 8,571 were free on another. A listener now hands the shared rest what it left unused: half of the fewest spare blocks it had in the last second, once a second, and all but one batch of 16 at once while it holds no connection. A loaded listener reaches every block of the store but 16 for each idle one.
+
+**Hosts check:** nothing to change, and a loaded server pays nothing for it: over six loads (16-octet answers with one, four and eight workers, 30 KiB pages, uploads of 64 KiB and 1 MiB) the pool and its lock took between 0.8% less and 0.2% more of the server's CPU. `server_memory(s).pools[SERVER_POOL_QUIC_STREAM]` reads as before, but `used` comes closer to `count` before a connection is refused for want of a block, because the connections of one listener can take nearly the whole store. What each other connection keeps is what it owns: its resident part and its floor.
+
 ### An unfinished HTTP/3 handshake holds 56 KB, and stops short of the memory TCP needs
 
 One Initial packet of 1,200 octets, from an address nobody had checked, made the server hold 444 KB until that handshake finished or timed out: six buffers of 65 KiB, whatever the client sent. On a 256 MiB server 78 such packets took `memory_limit` to 98%, where every new client is refused, over TCP too, for as long as someone kept sending them.

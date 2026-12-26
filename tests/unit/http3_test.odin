@@ -2287,3 +2287,127 @@ h3_connection_pool_admits_every_planned_connection_across_shards :: proc(t: ^tes
 	testing.expect_value(t, pools.connections.overflow.spares, PLANNED)
 	h3_request_pools_destroy(&pools)
 }
+
+H3_STORE_WORKERS :: 4
+H3_STORE_BLOCKS :: 2000
+H3_STORE_PART :: H3_STORE_BLOCKS / (H3_STORE_WORKERS + 1)
+
+H3_Store :: struct {
+	region:    []u8,
+	gauge:     Load_Gauge,
+	pools:     H3_Request_Pools,
+	listeners: []H3_Server,
+}
+
+h3_store_open :: proc(t: ^testing.T, s: ^H3_Store) -> bool {
+	region, error := mem.alloc_bytes(H3_STORE_BLOCKS * quic.STREAM_STORE_STRIDE, budget.BLOCK_ALIGNMENT)
+	assert(error == nil)
+	s.region = region
+	s.listeners = make([]H3_Server, H3_STORE_WORKERS)
+	none :: budget.BLOCK_ALIGNMENT
+	initialized := h3_request_pools_init(
+		&s.pools,
+		&s.gauge,
+		H3_STORE_WORKERS,
+		nil,
+		none,
+		nil,
+		region,
+		nil,
+		none,
+		nil,
+		none,
+		nil,
+		none,
+		nil,
+		none,
+		nil,
+		none,
+		nil,
+		none,
+		nil,
+		none,
+		context.allocator,
+	)
+
+	for &l, index in s.listeners {
+		l._live.config.stream_store.pool = &s.pools.streams.pools[index]
+	}
+
+	return testing.expect_value(t, initialized, nil)
+}
+
+h3_store_close :: proc(s: ^H3_Store) {
+	h3_request_pools_destroy(&s.pools)
+	delete(s.listeners)
+	sanitizer.address_unpoison(s.region)
+	mem.free_bytes(s.region)
+}
+
+@(test)
+h3_a_loaded_listener_reaches_the_stream_blocks_the_others_leave_unused :: proc(t: ^testing.T) {
+	HELD :: 100
+	s: H3_Store
+	defer h3_store_close(&s)
+	if !h3_store_open(t, &s) { return }
+	testing.expect_value(t, s.pools.streams.pools[0].keep, H3_STORE_PART)
+	held: [H3_STORE_BLOCKS / HELD][HELD][^]u8
+	idle := (H3_STORE_WORKERS - 1) * budget.BLOCK_STEAL_BATCH
+
+	for &loaded, turn in s.listeners {
+		for &l, index in s.listeners {
+			if index != turn { h3_idle_blocks_return(&l) }
+		}
+
+		store := loaded._live.config.stream_store.pool
+		served := 0
+
+		for &blocks in held {
+			if budget.block_take_all(store, blocks[:]) != nil { break }
+			served += 1
+		}
+
+		testing.expectf(
+			t,
+			served == (H3_STORE_BLOCKS - idle) / HELD,
+			"listener %d held %d connections of %d blocks out of %d",
+			turn,
+			served,
+			HELD,
+			H3_STORE_BLOCKS,
+		)
+
+		for &blocks in held[:served] {
+			budget.block_give_all(store, blocks[:])
+		}
+	}
+}
+
+@(test)
+h3_a_listener_with_a_connection_hands_back_half_of_its_unused_blocks_when_due :: proc(t: ^testing.T) {
+	s: H3_Store
+	defer h3_store_close(&s)
+	if !h3_store_open(t, &s) { return }
+	l := &s.listeners[0]
+	store := l._live.config.stream_store.pool
+	l._live.ln.occupied = 1
+	h3_idle_blocks_return(l)
+	testing.expect_value(t, store.spares, H3_STORE_PART / 2)
+	testing.expect_value(t, s.pools.streams.overflow.spares, H3_STORE_PART + H3_STORE_PART / 2)
+
+	store.idle_due = max(i64)
+	h3_idle_blocks_return(l)
+	testing.expect_value(t, store.spares, H3_STORE_PART / 2)
+
+	l._live.ln.occupied = 0
+	h3_idle_blocks_return(l)
+	testing.expect_value(t, store.spares, budget.BLOCK_STEAL_BATCH)
+}
+
+@(test)
+h3_a_listener_without_a_planned_store_has_no_blocks_to_hand_back :: proc(t: ^testing.T) {
+	l := new(H3_Server)
+	defer free(l)
+	h3_idle_blocks_return(l)
+	testing.expect(t, l._live.config.stream_store.pool == nil)
+}

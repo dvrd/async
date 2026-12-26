@@ -973,6 +973,7 @@ h3_server_resume :: proc(l: ^H3_Server) -> Resume_Result {
 			return h3_server_finish(l)
 		}
 
+		h3_idle_blocks_return(l)
 		ran := h3_run_changed(l)
 
 		if h3_tunnels_due(l) {
@@ -1882,6 +1883,17 @@ h3_tunnel_listener_draining :: proc(t: ^H3_Server_Tunnel) -> bool {
 	rec, error := h3_tunnel_record(t)
 
 	return error == nil && rec.listener._draining
+}
+
+h3_idle_blocks_return :: proc(l: ^H3_Server) {
+	store := l._live.config.stream_store.pool
+
+	if store == nil {
+		return
+	}
+
+	vacant := http3.listener_occupied(&l._live) == 0
+	_ = budget.block_pool_spill_idle(store, http3.transport_now_us(), vacant)
 }
 
 h3_due_again :: proc(l: ^H3_Server, due: i64) -> bool {

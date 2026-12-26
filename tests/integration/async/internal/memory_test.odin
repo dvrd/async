@@ -2308,3 +2308,93 @@ h3_stats_count_the_leases_of_every_listener :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, server_h3_stats(&run.s).lease_blocks, 0)
 }
+
+IDLE_BLOCKS_WAIT :: 60 * time.Second
+IDLE_BLOCKS_PAGE :: 30 * 1024
+
+idle_blocks_rest :: proc(run: ^Pool_Server, client: ^http3.Client) -> bool {
+	started := time.tick_now()
+
+	for time.tick_since(started) < IDLE_BLOCKS_WAIT {
+		most := 0
+
+		for &pool in run.s._h3_requests.streams.pools {
+			most = max(most, sync.atomic_load(&pool.spares))
+		}
+
+		if most <= budget.BLOCK_STEAL_BATCH {
+			return true
+		}
+
+		if client != nil { lease_count_drive(client) }
+		time.sleep(time.Millisecond)
+	}
+
+	return false
+}
+
+idle_blocks_connections :: proc(run: ^Pool_Server) -> (count: int) {
+	for shard in run.s._h3._shards {
+		count += sync.atomic_load(&shard._live.ln.occupied)
+	}
+
+	return count
+}
+
+@(test)
+h3_listeners_hand_back_the_stream_blocks_they_leave_unused :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 180 * time.Second)
+	LISTENERS :: 2
+	credentials: Pool_Credentials
+	if !pool_credentials_load(t, &credentials) {
+		return
+	}
+	defer pool_credentials_destroy(t, &credentials)
+	r: Runtime
+	if !testing.expect(t, init(&r, {workers = LISTENERS, task_capacity = 16, io_capacity = 32}) == nil) {
+		return
+	}
+	testing.expect(t, start(&r) == nil)
+	run := new(Pool_Server)
+	defer free(run)
+	run.body = make([]u8, IDLE_BLOCKS_PAGE)
+	defer delete(run.body)
+	run.config = {
+		tls       = Accept_TLS_Config{certificates = {credentials.store}},
+		protocols = {.HTTP3},
+		http3     = {listeners = LISTENERS},
+	}
+	if !pool_server_start(t, &r, run) {
+		return
+	}
+	defer pool_server_stop(t, &r, run)
+	streams := &run.s._h3_requests.streams
+	testing.expect_value(t, len(streams.pools), LISTENERS)
+	testing.expect(t, streams.pools[0].keep > 4 * budget.BLOCK_STEAL_BATCH, "each listener has a large part")
+	testing.expect(t, idle_blocks_rest(run, nil), "listeners without a connection keep their parts")
+	testing.expect_value(t, idle_blocks_connections(run), 0)
+
+	pool := new(http3.Pool)
+	defer free(pool)
+	assert(http3.pool_init(pool, {max_lanes = 1}, context.allocator) == .None)
+	defer http3.pool_close(pool)
+	result := new(http3.Client_Result)
+	defer free(result)
+	http3.pool_exchange_request(
+		result,
+		pool,
+		{net.IP4_Loopback, server_quic_port(&run.s)},
+		"synthetic.invalid",
+		{method = "GET", target = "/", authority = "synthetic.invalid"},
+		credentials.roots.roots[:credentials.roots.count],
+		time.time_add(time.now(), LEASE_COUNT_WAIT),
+	)
+	testing.expectf(t, result.error == .None && result.status == .OK, "page: %v %d", result.error, result.status)
+	c := lease_count_client(pool)
+	if !testing.expect(t, c != nil, "the lane kept no connection") {
+		return
+	}
+	assert(net.set_blocking(c.socket, false) == nil)
+	testing.expect(t, idle_blocks_rest(run, c), "a listener with an idle connection keeps what the page used")
+	testing.expect_value(t, idle_blocks_connections(run), 1)
+}
