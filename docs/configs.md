@@ -289,10 +289,11 @@ every response of the connection around each request's handler); a late check
 charges at most one tick. A host that leaves the
 server unscheduled, or a task that holds its worker or its poller, costs a
 client that keeps the rate one tick, not the time lost, and a client below
-the rate is still cut. The balance banks at most one grace of credit and
-fails once it passes the grace. tests/unit/http/rate_test.odin pins the
-account; each protocol's e2e suite stalls the server under a client at twice
-the rate.
+the rate is still cut. Every octet counts, from the first: over HTTP/1.1 and
+HTTP/2 once the socket took it, over HTTP/3 once the peer acknowledged it. The
+balance banks at most one grace of credit and fails once it passes the grace.
+tests/unit/http/rate_test.odin pins the account; each protocol's e2e suite
+stalls the server under a client at twice the rate.
 
 The clients' `body_idle_timeout` (HTTP/1.1, HTTP/2, HTTP/3) is measured the
 same way: a check charges the time since the last one, at most one tick, and

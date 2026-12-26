@@ -2936,7 +2936,6 @@ h3_response_rate_resets_a_stalled_tail_whose_fin_left :: proc(t: ^testing.T) {
 	slot.ready = true
 	live_release(s, slot, .Completed)
 	slot.sent = true
-	slot.rate_tail = true
 	slot.rate.debt = RESPONSE_RATE_GRACE
 	slot.rate.last = 1000 * i64(time.Millisecond)
 	slot.rate.waiting = true
@@ -2964,7 +2963,6 @@ h3_response_rate_leaves_a_stream_whose_reset_is_unacknowledged :: proc(t: ^testi
 	slot.ready = true
 	live_release(s, slot, .Peer_Reset)
 	slot.sent = true
-	slot.rate_tail = true
 	slot.rate.debt = RESPONSE_RATE_GRACE
 	slot.rate.last = 1000 * i64(time.Millisecond)
 	slot.rate.waiting = true
@@ -3001,6 +2999,58 @@ h3_response_rate_releases_an_unfinished_response_as_a_deadline :: proc(t: ^testi
 	testing.expect(t, slot.released && !s.dead, "the response was not released alone")
 	testing.expect_value(t, probe.released, 1)
 	testing.expect_value(t, probe.reason, Release_Reason.Deadline)
+}
+
+rate_seconds_until_reset :: proc(t: ^testing.T, taken: u64, finished: bool) -> int {
+	s := new(Live)
+	defer free(s)
+	defer live_slots_free(s)
+	s.adopted = true
+	s.transport.initialized = true
+	s.transport.phase = .Established
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	buf := quic.new_record(&s.transport, 0)
+	buf^ = {
+		used      = true,
+		id        = 0,
+		send_base = taken,
+		fin       = finished,
+		fin_sent  = finished,
+	}
+	slot := live_in_stream(s, 0)
+	slot.dispatched = true
+	slot.ready = true
+
+	if finished {
+		live_release(s, slot, .Completed)
+		slot.sent = true
+	}
+
+	for second in 0 ..= 120 {
+		slot.rate_blocked = true
+		slot.rate_started = true
+		testing.expect(t, live_response_rate(s, slot, i64(1 + second) * 1000), "the connection failed")
+
+		if buf.reset {
+			return second
+		}
+	}
+
+	return -1
+}
+
+@(test)
+h3_response_rate_credits_a_reader_for_all_it_acknowledged :: proc(t: ^testing.T) {
+	grace := int(RESPONSE_RATE_GRACE / time.Second)
+	covered := u64(RESPONSE_MIN_RATE * grace)
+
+	for finished in ([]bool{false, true}) {
+		testing.expect_value(t, rate_seconds_until_reset(t, 0, finished), grace + 1)
+		testing.expect_value(t, rate_seconds_until_reset(t, covered / 2, finished), grace + grace / 2 + 1)
+		testing.expect_value(t, rate_seconds_until_reset(t, covered, finished), 2 * grace + 1)
+		testing.expect_value(t, rate_seconds_until_reset(t, 256 * 1024, finished), 2 * grace + 1)
+	}
 }
 
 @(test)

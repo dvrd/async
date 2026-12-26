@@ -123,7 +123,7 @@ server_memory_plan_gives_http3_its_request_blocks :: proc(t: ^testing.T) {
 	limit := i64(1 << 30)
 	shape := memory_shape(4, {.HTTP1, .HTTP2, .HTTP3})
 	plan := server_memory_plan(limit, shape)
-	rest := limit - 4 * SERVER_WORKER_FIXED_BYTES - server_h3_floor_bytes(shape)
+	rest := limit - server_memory_fixed(shape)
 	h3 := plan.specs[SERVER_POOL_H3_REQUEST]
 	testing.expect_value(t, plan.shortfall_bytes, i64(0))
 	testing.expect_value(t, h3.name, "h3.request")
@@ -460,10 +460,10 @@ server_memory_plan_reserves_a_floor_per_h3_connection :: proc(t: ^testing.T) {
 }
 
 when ODIN_ARCH == .amd64 {
-	MEMORY_PIN_LIVE :: 50_048
+	MEMORY_PIN_LIVE :: 49_920
 	MEMORY_PIN_CONNECTION :: 33_504
 } else {
-	MEMORY_PIN_LIVE :: 50_560
+	MEMORY_PIN_LIVE :: 50_432
 	MEMORY_PIN_CONNECTION :: 34_016
 }
 
@@ -502,7 +502,7 @@ server_memory_pins_the_sizes_an_h3_connection_is_planned_from :: proc(t: ^testin
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_RING].count, rings + 1000)
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_FLIGHT].count, 63)
 	when ODIN_ARCH != .amd64 {
-		testing.expect_value(t, lendable, 78_434)
+		testing.expect_value(t, lendable, 78_444)
 		testing.expect_value(t, rings, 2_432)
 		testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_EXTENSION].count, 439)
 	}

@@ -1410,10 +1410,6 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 				fin,
 			)
 
-			if slot.rate_started {
-				slot.rate_octets += i64(n)
-			}
-
 			if e != .None && !stream_write_wait(e) {
 				if _, stopped := quic.receive_stop_error(&s.transport, slot.id); stopped {
 					_ = live_cancel_request(s, slot, .Peer_Reset)
@@ -1909,6 +1905,18 @@ live_rate_tick :: proc(s: ^Live, slot: ^In_Stream, at: i64, waiting: bool) {
 	live_rate_counted(s, before, waiting)
 }
 
+live_rate_pay :: proc(s: ^Live, slot: ^In_Stream) {
+	buf := quic.find_buf(&s.transport, slot.id)
+
+	if buf == nil {
+		return
+	}
+
+	assert(buf.send_base >= slot.rate_paid)
+	http.rate_pay(&slot.rate, i64(buf.send_base - slot.rate_paid))
+	slot.rate_paid = buf.send_base
+}
+
 live_rate_clear :: proc(s: ^Live, slot: ^In_Stream) {
 	live_rate_counted(s, slot.rate.waiting, false)
 	slot.rate = {}
@@ -1978,13 +1986,6 @@ live_response_rate :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
 			return true
 		}
 
-		if !slot.rate_tail {
-			slot.rate_tail = true
-			slot.rate_held = i64(tail.n)
-		}
-
-		slot.rate_octets += max(slot.rate_held - i64(tail.n), 0)
-		slot.rate_held = i64(tail.n)
 		slot.rate_blocked = true
 		slot.rate_started = true
 	}
@@ -2001,20 +2002,19 @@ live_response_rate :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
 
 	if rate < 0 {
 		live_rate_clear(s, slot)
-		slot.rate_octets = 0
 		return true
 	}
 
 	slot.rate.rate = rate
 	slot.rate.grace =
 		s.config.response_rate_grace if s.config.response_rate_grace > 0 else RESPONSE_RATE_GRACE
-	if slot.rate_blocked || slot.rate.waiting {
-		at := transport_now() if now == LIVE_NOW_LAZY else now
-		live_rate_tick(s, slot, at * i64(time.Millisecond), slot.rate_blocked)
+	if !slot.rate_blocked && !slot.rate.waiting {
+		return true
 	}
 
-	http.rate_pay(&slot.rate, slot.rate_octets)
-	slot.rate_octets = 0
+	at := transport_now() if now == LIVE_NOW_LAZY else now
+	live_rate_tick(s, slot, at * i64(time.Millisecond), slot.rate_blocked)
+	live_rate_pay(s, slot)
 
 	if !http.rate_failed(slot.rate) {
 		return true
