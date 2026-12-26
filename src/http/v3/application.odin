@@ -684,11 +684,14 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 			amount := int(min(slot.frame_remaining, u64(slot.contig - slot.parsed)))
 
 			if slot.frame_kind == FRAME_DATA {
-				if amount > live_request_body_limit(s) - len(slot.request_body) {
+				most := live_request_body_limit(s)
+				data := slot.buf[slot.parsed:slot.parsed + amount]
+
+				if amount > most - len(slot.request_body) {
 					return live_refuse_request(s, slot, .Content_Too_Large)
 				}
 
-				if !wiped_append(&slot.request_body, slot.buf[slot.parsed:slot.parsed + amount]) {
+				if !wiped_append(&slot.request_body, data, most) {
 					return live_stream_error(s, slot, .H3_Internal_Error, .Local)
 				}
 			}

@@ -43,6 +43,10 @@ The listener now also asks the server, which says yes from half of `max_handshak
 - **Behaviour.** While the table is half full a new HTTP/3 client needs one round trip more. Established connections are not touched.
 - **New.** `H3_Server_Config.handshake_pressed`, `http3.Server.pressed` and `quic.Listener_Hooks.pressed`, which the server sets; `Server_Config` refuses a host's, as it does `http3.handshake_limit`.
 
+### An HTTP/3 request body holds no more memory than its limit (`shared:async/http/v3`)
+
+The buffer of a request body doubled whenever it was full, so a body within the default limit of 64 KiB could hold almost twice that: received in pieces of 1,023 octets, which is the client's choice, it ended in a buffer of 130,944. It now stops growing at `http3.max_request_body_bytes`. `http3.wiped_append` takes that bound as an optional last argument. **Hosts check:** nothing.
+
 ### HTTP/3 stream credit is announced once half a window was read (`shared:async/quic`)
 
 A receiver sent MAX_STREAM_DATA after every read. ngtcp2 counts such a frame when it arrives after the end of the stream and closes the connection after 1,000 of them, so curl and h2load were cut off after about 1,000 uploads of 64 KiB on one connection. Credit is now announced when the limit crosses half a window. One upload over a 50 ms path that the 256 KiB stream window limits is about 17% slower.

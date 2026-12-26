@@ -575,8 +575,9 @@ wiped_free :: proc(p: ^$T, allocator: mem.Allocator) {
 	free(p, allocator)
 }
 
-wiped_append :: proc(d: ^[dynamic]u8, octets: []u8) -> bool {
+wiped_append :: proc(d: ^[dynamic]u8, octets: []u8, most := max(int)) -> bool {
 	need := len(d^) + len(octets)
+	assert(need <= most)
 
 	if need > cap(d^) {
 		allocator := d.allocator
@@ -585,7 +586,8 @@ wiped_append :: proc(d: ^[dynamic]u8, octets: []u8) -> bool {
 			allocator = context.allocator
 		}
 
-		grown, error := make([dynamic]u8, len(d^), max(need, 2 * cap(d^), 64), allocator)
+		size := min(max(need, 2 * cap(d^), 64), most)
+		grown, error := make([dynamic]u8, len(d^), size, allocator)
 
 		if error != nil {
 			return false
@@ -2136,7 +2138,7 @@ live_queue_send :: proc(state: ^Live, level: Live_Level, bytes: []u8) -> bool {
 		return false
 	}
 
-	if !wiped_append(&state.crypto.send[i], bytes) {
+	if !wiped_append(&state.crypto.send[i], bytes, LIVE_CAP) {
 		die(state, "send memory")
 		return false
 	}

@@ -2272,6 +2272,56 @@ w4_release_without_on_request :: proc(t: ^testing.T) {
 }
 
 @(test)
+h3_request_body_holds_no_more_than_its_limit :: proc(t: ^testing.T) {
+	CHUNK :: 1023
+	s := new(Live)
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer free(s)
+	defer qpack_transport_destroy(&s.qpack)
+	peer: Qpack_Transport
+	peer_enc: Encoder
+	peer_dec: Decoder
+	assert(qpack_transport_init(&peer, &peer_enc, &peer_dec, {}) == nil)
+	defer qpack_transport_destroy(&peer)
+	fields := []Field {
+		{":method", "POST", false},
+		{":scheme", "https", false},
+		{":authority", "example.org", false},
+		{":path", "/upload", false},
+	}
+	block: [256]u8
+	n, encoded := block_encode(&peer_enc, 0, block[:], fields)
+	assert(encoded == nil)
+	slot := live_in_stream(s, 0)
+	assert(live_slot_buffer(s, slot))
+	defer {
+		live_release(s, slot, .Connection)
+		live_slot_free(s, slot)
+	}
+	at, framed := frame_encode(slot.buf, FRAME_HEADERS, block[:n])
+	assert(framed == nil)
+	slot.contig = at
+	testing.expect(t, live_request_frames(s, slot))
+
+	limit := live_request_body_limit(s)
+	chunk: [CHUNK]u8
+	most := 0
+
+	for sent := 0; sent < limit; {
+		part := chunk[:min(CHUNK, limit - sent)]
+		written, data_error := frame_encode(slot.buf, FRAME_DATA, part)
+		assert(data_error == nil)
+		slot.parsed, slot.contig = 0, written
+		testing.expect(t, live_request_frames(s, slot))
+		sent += len(part)
+		most = max(most, cap(slot.request_body))
+	}
+
+	testing.expect_value(t, len(slot.request_body), limit)
+	testing.expectf(t, most <= limit, "a body of at most %d octets held %d", limit, most)
+}
+
+@(test)
 h3_request_body_must_match_its_content_length :: proc(t: ^testing.T) {
 	Case :: struct {
 		lengths: []string,
