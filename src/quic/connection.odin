@@ -1320,7 +1320,10 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 	if c != nil {
 		stream_extension_settle(c)
 		post_handshake_settle(c)
-		flight_settle(c)
+
+		if c.model.closed {
+			flight_settle(c)
+		}
 	}
 
 	return e
@@ -1735,9 +1738,12 @@ ingest_datagram :: proc(
 pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
 	stream_extension_settle(c)
 	post_handshake_settle(c)
-	flight_settle(c)
 	blocked := c.model.pacer_blocked && !c.model.pacer_probe
 	n, e := pump_next(c, now, dst)
+
+	if n == 0 && e != .Congestion {
+		flight_settle(c)
+	}
 
 	if c.initialized && c.model.pacer_blocked && !c.model.pacer_probe && !blocked {
 		pacer_batch(&c.model, send_ready_bytes(c, PACER_BATCH * c.model.max_datagram_size))

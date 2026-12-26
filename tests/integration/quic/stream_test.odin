@@ -1618,13 +1618,13 @@ floor_drain :: proc(t: ^testing.T, p: ^Pair, plan: sim.Plan) {
 			sent += n
 		}
 
-		if !testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None) {
-			return
-		}
-
 		held := p.client.model.order_n[APP] + p.server.model.order_n[APP]
 
 		if sent == 0 && held == 0 && p.link.stats.packets == 0 {
+			return
+		}
+
+		if !testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None) {
 			return
 		}
 
@@ -1664,6 +1664,152 @@ conn_a_response_past_the_floor_takes_a_flight_and_gives_it_back :: proc(t: ^test
 	testing.expect(t, p.server.flight == nil && p.client.flight == nil, "the flight did not go back")
 	testing.expect_value(t, len(p.server.model.packets[APP]), quic.FLOOR_PACKETS)
 	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
+	close_pair(p)
+}
+
+flight_acknowledge_all :: proc(t: ^testing.T, x: ^Floor_Transfer) -> bool {
+	p := x.p
+	s := p.server
+
+	for s.flight == nil && x.run.rounds < 60_000 {
+		if !floor_step(t, x) {
+			return false
+		}
+	}
+
+	for _ in 0 ..< 200 {
+		floor_due(p, p.client, x.plan)
+
+		if _, ok := floor_send(t, p, p.client, x.plan); !ok {
+			return false
+		}
+
+		p.link.now += 1
+
+		if !testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None) {
+			return false
+		}
+
+		if s.model.bytes_in_flight == 0 {
+			break
+		}
+	}
+
+	testing.expect_value(t, s.model.bytes_in_flight, 0)
+	return testing.expect(t, quic.send_ready_bytes(s, 1) > 0, "the download has nothing left")
+}
+
+@(test)
+conn_a_server_that_finds_a_whole_flight_acknowledged_keeps_it_for_the_rest_of_the_download :: proc(
+	t: ^testing.T,
+) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	store := test_stream_store(256)
+	defer test_stream_store_free(store)
+	p := open_pair(t, wide_limits(), false, test_store_windows(store))
+	settle(t, p)
+	data := make([]u8, 512 * 1024)
+	defer delete(data)
+	got := make([]u8, len(data))
+	defer delete(got)
+	floor_data(data, 11)
+	x := Floor_Transfer{p = p, id = 1, data = data, got = got, plan = {delay = 20}}
+
+	if !flight_acknowledge_all(t, &x) {
+		return
+	}
+
+	n, e := post(p, p.server, x.plan)
+	testing.expect(t, n > 0 && e == .None, "the server had nothing to send")
+	testing.expect(t, p.server.flight != nil, "a download gave its flight away between two packets")
+
+	for x.run.rounds < 60_000 && !x.run.done {
+		if !floor_step(t, &x) {
+			return
+		}
+	}
+
+	testing.expect(t, x.run.done && string(got) == string(data), "the download changed on the way")
+	testing.expect_value(t, store.flights.stats.reused, 1)
+	floor_drain(t, p, x.plan)
+	testing.expect_value(t, store.flights.stats.reused, 1)
+	testing.expect(t, p.server.flight == nil && p.client.flight == nil, "the flight did not go back")
+	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
+	close_pair(p)
+}
+
+@(test)
+conn_a_peer_that_gives_no_more_credit_holds_no_flight :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	CREDIT :: 64 * 1024
+	limits := wide_limits()
+	limits.max_stream_data = CREDIT
+	limits.recv_max_stream_data = CREDIT
+	store := test_stream_store(256)
+	defer test_stream_store_free(store)
+	p := open_pair(t, limits, false, test_store_windows(store))
+	settle(t, p)
+	s := p.server
+	chunk: [4096]u8
+	written, held, refused := 0, false, false
+
+	for _ in 0 ..< 400 {
+		for !refused {
+			n, e := quic.write(s, 1, chunk[:], false)
+			refused = e == .Flow_Control
+			written += n
+
+			if e != .None {
+				break
+			}
+		}
+
+		_, ok := floor_send(t, p, s, {delay = 20})
+		testing.expect(t, ok)
+		held ||= s.flight != nil
+		testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+		_, ok = floor_send(t, p, p.client, {delay = 20})
+		testing.expect(t, ok)
+		p.link.now += 1
+	}
+
+	testing.expect(t, refused, "the peer's credit never ran out")
+	testing.expect_value(t, written, CREDIT)
+	testing.expect(t, held, "the response took no flight")
+	testing.expect(t, quic.established(s))
+	testing.expect_value(t, s.model.bytes_in_flight, 0)
+	testing.expect(t, s.flight == nil, "a peer that gives no more credit kept a flight")
+	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
+	close_pair(p)
+}
+
+@(test)
+conn_a_connection_that_waits_for_its_pacer_keeps_its_flight :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	store := test_stream_store(256)
+	defer test_stream_store_free(store)
+	p := open_pair(t, wide_limits(), false, test_store_windows(store))
+	settle(t, p)
+	s := p.server
+	data := make([]u8, 512 * 1024)
+	defer delete(data)
+	got := make([]u8, len(data))
+	defer delete(got)
+	x := Floor_Transfer{p = p, id = 1, data = data, got = got, plan = {delay = 20}}
+
+	if !flight_acknowledge_all(t, &x) {
+		return
+	}
+
+	s.model.pacer_tokens = 0
+	s.model.pacer_at = us(p.link.now)
+	n, e := post(p, s, x.plan)
+	testing.expect(t, n == 0 && e == .Congestion, "the pacer let the connection send")
+	testing.expect(t, s.flight != nil, "a connection that waits for its pacer lost its flight")
+	p.link.now += 20
+	n, e = post(p, s, x.plan)
+	testing.expect(t, n > 0 && e == .None, "the pacer held the connection for good")
+	testing.expect_value(t, store.flights.stats.reused, 1)
 	close_pair(p)
 }
 
@@ -3916,6 +4062,27 @@ conn_a_connection_that_closes_gives_its_flight_back_with_the_close :: proc(t: ^t
 	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
 	_, pe = post(p, c, {drop = true})
 	testing.expect(t, c.flight == nil, "a closed connection kept its flight after another pump")
+	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
+	close_pair(p)
+}
+
+@(test)
+conn_a_connection_whose_peer_closes_gives_its_flight_back :: proc(t: ^testing.T) {
+	store := test_stream_store(1)
+	defer test_stream_store_free(store)
+	p := closing_holder(t, store)
+	c := p.client
+	testing.expect_value(
+		t,
+		quic.close_with_application_error(p.server, 0x100),
+		quic.Connection_Error.None,
+	)
+	sent, pe := post(p, p.server, {})
+	testing.expect(t, sent > 0 && pe == .None, "the peer's close was not sent")
+	testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+	testing.expect(t, c.peer_closed)
+	testing.expect_value(t, c.phase, quic.Connection_Phase.Draining)
+	testing.expect(t, c.flight == nil, "a connection whose peer closed kept its flight")
 	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
 	close_pair(p)
 }
