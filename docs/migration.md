@@ -25,11 +25,11 @@ A plan with HTTP/3 now holds at most `SERVER_H3_PLAN_PERCENT` (88%) of the limit
 - **Nothing changes** for a server without HTTP/3, whose plan never passes 91.1%, nor for one with HTTP/3 whose plan was under 88%.
 - **Hosts check:** with HTTP/3 and a plan above 88%, the pools shrink to fit, a derived `max_connections` is lower (9,092 instead of 10,549 at 1 GiB with 1,000 HTTP/3 connections, where none was served before), and `server_memory_required` returns up to 14% more. A `memory_limit` written down from the old figure is refused with `.Invalid_Config`: compute it again.
 
-### An unfinished HTTP/3 handshake holds 56 KB (`shared:async/http/v3`)
+### An unfinished HTTP/3 handshake holds 56 KB, and stops short of the memory TCP needs
 
 One Initial packet of 1,200 octets, from an address nobody had checked, made the server hold 444 KB until that handshake finished or timed out: six buffers of 65 KiB, whatever the client sent. On a 256 MiB server 78 such packets took `memory_limit` to 98%, where every new client is refused, over TCP too, for as long as someone kept sending them.
 
-A handshake now holds 56,416 octets, 112,864 when the server asks for client certificates (`live_handshake_bytes`): 16 KiB for what the client sends at each level, 65 KiB for its certificates, and its output grows with what the server sends.
+A handshake now holds 56,416 octets, 112,864 when the server asks for client certificates (`live_handshake_bytes`): 16 KiB for what the client sends at each level, 65 KiB for its certificates, and its output grows with what the server sends. HTTP/3 also stops taking new handshakes at 94% of `memory_limit` (`SERVER_LOAD_H3_STOP`), below the 95% where a TCP client costs an idle one its connection and the 98% where it is refused, and an Initial no longer closes idle connections.
 
 - **Behaviour.** A ClientHello over 16 KiB ends an HTTP/3 connection with `CRYPTO_BUFFER_EXCEEDED`; the limit was 64 KiB. RFC 9000 asks for 4 KiB, and this library's client already stopped at 16 KiB. TCP keeps 64 KiB.
 - **`shared:async/http/v3`.** `Live_Handshake` no longer carries its buffers: `crypto.recv` and `crypto_in` have the two levels a client sends on, and `crypto.send` is three dynamic arrays.

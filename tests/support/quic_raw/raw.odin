@@ -6,6 +6,11 @@ PACKET_NUMBER_BYTES :: 4
 TAG_BYTES :: 16
 HOLD_BYTE :: 0x68
 CLIENT_BIDI_STEP :: 4
+INITIAL_BYTES :: 1200
+INITIAL_ID_BYTES :: 8
+INITIAL_NUMBER_BYTES :: 2
+INITIAL_LENGTH_BYTES :: 2
+INITIAL_HEADER_BYTES :: 8 + 2 * INITIAL_ID_BYTES + INITIAL_LENGTH_BYTES + INITIAL_NUMBER_BYTES
 
 Hold :: struct {
 	streams: int,
@@ -13,6 +18,59 @@ Hold :: struct {
 	first:   u64,
 	step:    u64,
 	sent:    int,
+}
+
+initial_ping :: proc(id: [INITIAL_ID_BYTES]u8) -> (packet: [INITIAL_BYTES]u8) {
+	PING :: 1
+	id := id
+	h: quic.Handshake
+	memory: [3][64]u8
+	began := quic.handshake_init(
+		&h,
+		.Client,
+		[]string{"h3"},
+		memory[0][:],
+		memory[1][:],
+		memory[2][:],
+	)
+
+	assert(began == .None)
+	defer quic.handshake_fail(&h)
+
+	protection, installed := quic.handshake_install_initial(&h, id[:])
+	assert(protection == .None && installed == .None)
+	header, _, encoded := quic.long_header_encode_v1(
+		packet[:],
+		{
+			kind = .Initial,
+			destination_id = id[:],
+			source_id = id[:],
+			packet_number_length = INITIAL_NUMBER_BYTES,
+			ciphertext_length = INITIAL_BYTES - INITIAL_HEADER_BYTES,
+			length_width = INITIAL_LENGTH_BYTES,
+			token_length_width = 1,
+		},
+	)
+
+	assert(encoded == .None)
+	assert(header == INITIAL_HEADER_BYTES)
+	frames: [INITIAL_BYTES - INITIAL_HEADER_BYTES - TAG_BYTES]u8
+	frames[0] = PING
+	sealed, seal_error := quic.handshake_payload_seal(
+		&h,
+		packet[header:],
+		packet[:header],
+		frames[:],
+		.Initial,
+		0,
+	)
+
+	assert(seal_error == .None)
+	assert(header + sealed == INITIAL_BYTES)
+	protected := quic.handshake_header_protection_apply(&h, packet[:], .Initial)
+	assert(protected == .None)
+
+	return packet
 }
 
 application_overhead :: proc(c: ^quic.Connection) -> int {

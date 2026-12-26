@@ -1783,8 +1783,10 @@ server_limit_send_buffer :: proc(socket: net.TCP_Socket) {
 	_ = net.set_option(socket, .Send_Buffer_Size, SERVER_SEND_BUFFER)
 }
 
+SERVER_LOAD_H3_STOP :: 94
 SERVER_LOAD_SHED :: 95
 SERVER_LOAD_STOP :: 98
+#assert(SERVER_LOAD_H3_STOP < SERVER_LOAD_SHED && SERVER_LOAD_SHED < SERVER_LOAD_STOP)
 SERVER_LOAD_SHED_BATCH :: 2
 
 server_accounted_bytes :: proc(s: ^Server) -> i64 {
@@ -1903,8 +1905,9 @@ server_load_admit :: proc(s: ^Server) -> bool {
 server_h3_handshake_admit :: proc(user: rawptr) -> QUIC_Handshake_Admission {
 	s := cast(^Server)user
 	assert(s != nil)
+	used := server_accounted_bytes(s)
 
-	if !server_load_admit(s) {
+	if server_load_reached(used, s._config.memory_limit, SERVER_LOAD_H3_STOP) {
 		return .Refused
 	}
 

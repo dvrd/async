@@ -3053,6 +3053,7 @@ internal	SERVER_HANDSHAKE_EVICT_QUIET	alias	time.Second
 internal	SERVER_HANDSHAKE_SCALE_FROM	const	untyped integer
 internal	SERVER_HANDSHAKE_SWEEP	const	type_of(time.Millisecond)
 internal	SERVER_LARGE_SHARE_PERCENT	const	untyped integer
+internal	SERVER_LOAD_H3_STOP	const	untyped integer
 internal	SERVER_LOAD_SHED	const	untyped integer
 internal	SERVER_LOAD_SHED_BATCH	const	untyped integer
 internal	SERVER_LOAD_STOP	const	untyped integer

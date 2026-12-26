@@ -703,10 +703,20 @@ server_h3_handshakes_share_the_cap_and_the_memory_limit :: proc(t: ^testing.T) {
 	s._config.max_handshakes = 4
 	s._handshakes = 0
 	s._config.memory_limit = 10_000
-	sync.atomic_store(&s._gauge.shards[0].bytes, i64(9800))
-	testing.expect_value(t, server_h3_handshake_admit(s), QUIC_Handshake_Admission.Refused)
-	testing.expect_value(t, s._handshakes, 0)
-	testing.expect(t, sync.atomic_load(&idle.h1._shutdown), "an idle connection was shed for the Initial")
+	sync.atomic_store(&s._gauge.shards[0].bytes, i64(9_399))
+	testing.expect_value(t, server_h3_handshake_admit(s), QUIC_Handshake_Admission.Admitted)
+	server_h3_handshake_release(s)
+
+	for used in ([]i64{9_400, 9_500, 9_800}) {
+		sync.atomic_store(&s._gauge.shards[0].bytes, used)
+		testing.expect_value(t, server_h3_handshake_admit(s), QUIC_Handshake_Admission.Refused)
+		testing.expect_value(t, s._handshakes, 0)
+		testing.expect(t, !sync.atomic_load(&idle.h1._shutdown), "an Initial closes nobody's connection")
+	}
+
+	sync.atomic_store(&s._gauge.shards[0].bytes, i64(9_499))
+	testing.expect(t, server_load_admit(s), "a TCP client is let in where an Initial is refused")
+	testing.expect(t, !sync.atomic_load(&idle.h1._shutdown), "and nobody is shed for it")
 }
 
 @(test)

@@ -10,6 +10,7 @@ import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
+import raw "../tests/support/quic_raw"
 
 server_send_buffer_of :: proc(socket: net.TCP_Socket) -> (int, bool) {
 	value: i32
@@ -1090,6 +1091,115 @@ server_lockout_closed :: proc(socket: net.TCP_Socket) -> bool {
 	buffer: [64]u8
 	n, error := net.recv_tcp(socket, buffer[:])
 	return error == nil && n == 0 || error != nil && error != .Would_Block && error != .Timeout && error != .Interrupted
+}
+
+server_lockout_strangers :: proc(t: ^testing.T, port, count: int) -> bool {
+	BURST :: 16
+	sender, sender_error := net.make_unbound_udp_socket(.IP4)
+	if !testing.expectf(t, sender_error == nil, "a UDP socket: %v", sender_error) {
+		return false
+	}
+	defer net.close(sender)
+
+	for i in 0 ..< count {
+		packet := raw.initial_ping(transmute([8]u8)(u64(1) << 63 | u64(i)))
+		_, send_error := net.send_udp(sender, packet[:], {net.IP4_Loopback, port})
+		if !testing.expectf(t, send_error == nil, "Initial %d: %v", i, send_error) {
+			return false
+		}
+		if i % BURST == BURST - 1 {
+			time.sleep(time.Millisecond)
+		}
+	}
+
+	return true
+}
+
+server_lockout_settled :: proc(s: ^Server, guard: time.Duration) -> i64 {
+	QUIET :: 500 * time.Millisecond
+	began, moved := time.tick_now(), time.tick_now()
+	used := server_accounted_bytes(s)
+	for time.tick_since(moved) < QUIET && time.tick_since(began) < guard {
+		time.sleep(10 * time.Millisecond)
+		if now := server_accounted_bytes(s); now != used {
+			used, moved = now, time.tick_now()
+		}
+	}
+
+	return used
+}
+
+@(test)
+server_unfinished_http3_handshakes_leave_tcp_its_memory :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	WORKERS :: 2
+	STRANGERS :: 400
+	pem := #load("../tests/testdata/credentials/rsa2048-valid.pem")
+	store, loaded := certificate_from_pem(pem, #load("../tests/testdata/credentials/rsa2048.pem"), context.allocator)
+	if !testing.expectf(t, loaded == nil, "credentials: %v", loaded) {
+		return
+	}
+	defer testing.expect(t, certificate_destroy(store) == nil)
+	roots: Cert_Pool
+	if added, roots_error := cert_pool_parse(&roots, pem); !added || roots_error != nil {
+		testing.expectf(t, false, "the trust roots did not load: %v", roots_error)
+		return
+	}
+	defer cert_pool_destroy(&roots)
+
+	config := Server_Config {
+		tls             = Accept_TLS_Config{certificates = {store}},
+		protocols       = {.HTTP1, .HTTP2, .HTTP3},
+		max_connections = 16,
+		max_handshakes  = SERVER_HANDSHAKES_OFF,
+		http3           = {max_connections = STRANGERS, handshake_timeout = 60 * time.Second},
+	}
+	settings, valid := server_config_resolve(nil, config)
+	if !testing.expect(t, valid, "the configuration is valid") {
+		return
+	}
+	config.memory_limit = server_memory_required(server_memory_shape(settings, WORKERS))
+
+	r: Runtime
+	if !testing.expect(t, init(&r, {workers = WORKERS, task_capacity = 512, io_capacity = 1024}) == nil, "the runtime began") {
+		return
+	}
+	testing.expect(t, start(&r) == nil)
+	run := server_lockout_start(t, &r, config)
+	defer {
+		if run != nil {
+			server_shutdown(&run.s, deadline_after(&r, 100 * time.Millisecond))
+			testing.expect(t, sync.sema_wait_with_timeout(&run.done, 30 * time.Second), "the server retired")
+			free(run)
+		}
+		testing.expect(t, wait_idle(&r) == nil)
+		shutdown(&r)
+		testing.expect(t, join(&r) == nil)
+		testing.expect(t, destroy(&r) == nil)
+	}
+	if run == nil {
+		return
+	}
+
+	limit := config.memory_limit
+	idle := server_accounted_bytes(&run.s)
+	if !server_lockout_strangers(t, run.port, STRANGERS) {
+		return
+	}
+	used := server_lockout_settled(&run.s, 10 * time.Second)
+	log.infof("a limit of %d: %d idle, %d under %d unfinished handshakes", limit, idle, used, STRANGERS)
+	testing.expectf(t, server_load_reached(used, limit, SERVER_LOAD_H3_STOP), "the strangers took all an Initial may: %d of %d", used, limit)
+	testing.expectf(t, !server_load_reached(used, limit, SERVER_LOAD_SHED), "%d of %d, where a TCP client costs an idle one its connection", used, limit)
+
+	dial := Dial_Config {
+		host = "127.0.0.1",
+		port = run.port,
+		tls  = Dial_TLS{server_name = "synthetic.invalid", root_cas = &roots},
+	}
+	protocol, answered := server_lockout_get(&r, run.port, {dial = dial, protocols = {.HTTP2}}, 10 * time.Second)
+	if testing.expect(t, answered, "an HTTP/2 client was served beside the unfinished handshakes") {
+		testing.expect_value(t, protocol, Protocol.HTTP2)
+	}
 }
 
 @(test)
