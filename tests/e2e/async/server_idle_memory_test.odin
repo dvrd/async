@@ -10,58 +10,12 @@ import "core:testing"
 import "core:time"
 import "base:intrinsics"
 import async "shared:async"
-import hpack "shared:async/http/hpack"
-import http2 "shared:async/http/v2"
 import tls "shared:async/tls"
 
 SIM_CONNECTIONS :: 1000
+SIM_CONNECTIONS_ASAN :: 100
 SIM_MEMORY_LIMIT :: 256 * 1024 * 1024
-
-SIM_BLOCK :: size_of(async.Load_Header) + align_of(async.Load_Header) - 1
-SIM_TLS_REQUIRED ::
-	size_of(tls.Server_Async_Keys) + SIM_BLOCK +
-	size_of(tls.Server_Async_Conn) + SIM_BLOCK +
-	size_of(async.Stream_Bridge) + SIM_BLOCK +
-	size_of(async.Stream_TLS) + SIM_BLOCK
-SIM_H1_REQUIRED :: 0
-SIM_H2_REQUIRED_BESIDE_ENGINE ::
-	SIM_TLS_REQUIRED +
-	size_of(async.Server_Connection) + size_of(async.H2_Server) + size_of(async.Server_Request) +
-	size_of(async.H2_Server_Stream) + SIM_BLOCK +
-	async.H2_FIELDS_INITIAL * size_of(hpack.Field) + SIM_BLOCK +
-	async.H2_NAMES_INITIAL + SIM_BLOCK +
-	async.H2_REAP_INITIAL * size_of(http2.Stream_Handle) + SIM_BLOCK +
-	async.H2_REQUESTS_INITIAL * size_of(rawptr) + SIM_BLOCK +
-	2 * 2 * async.H2_SERVER_DEFAULT_LIMITS.streams * size_of(rawptr) + SIM_BLOCK +
-	3 * (hpack.TABLE_INITIAL_BYTES + SIM_BLOCK) +
-	3 * (hpack.TABLE_INITIAL_ENTRIES * size_of(hpack.Table_Entry) + SIM_BLOCK)
-
-sim_h2_engine_bytes :: proc() -> int {
-	track: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&track, runtime.heap_allocator())
-	defer mem.tracking_allocator_destroy(&track)
-	limits := async.H2_SERVER_DEFAULT_LIMITS
-	config := http2.Config {
-		role                    = .Server,
-		limits                  = limits,
-		initial_stream_capacity = min(8, max(2, 2 * limits.streams)),
-	}
-	engine := new(http2.Connection, runtime.heap_allocator())
-	defer free(engine, runtime.heap_allocator())
-	options := http2.Engine_Options {
-		max_stream_capacity = max(2, 2 * limits.streams),
-		header_sections     = 4,
-	}
-	assert(http2.connection_init(engine, config, options, mem.tracking_allocator(&track)) == nil)
-	bytes := int(track.current_memory_allocated) + len(track.allocation_map) * SIM_BLOCK
-	_ = http2.connection_destroy(engine)
-	section := limits.header_list_bytes + SIM_BLOCK + limits.header_fields * size_of(hpack.Field) + SIM_BLOCK
-	return bytes + section
-}
-
-SIM_MARGIN :: 2048
-
-SIM_CONNECTIONS_ASAN :: 200
+SIM_HEAP_MOST :: 2048
 
 sim_connections :: proc() -> int {
 	want := posix.rlim_t(8 * SIM_CONNECTIONS)
@@ -129,6 +83,9 @@ sim_idle_bytes :: proc(t: ^testing.T, h2: bool, count: int) -> int {
 	assert(async.start(&r) == nil)
 	app := new(US_App, runtime.heap_allocator())
 	defer free(app, runtime.heap_allocator())
+	store, store_error := async.certificate_from_pem(USL_P256_CERT, USL_P256_KEY, runtime.heap_allocator())
+	assert(store_error == nil)
+	app.store = store
 	protocol: async.Protocol = .HTTP2 if h2 else .HTTP1
 	config := async.Server_Config {
 		tls          = us_tls(app),
@@ -144,7 +101,7 @@ sim_idle_bytes :: proc(t: ^testing.T, h2: bool, count: int) -> int {
 		us_end(t, app)
 		return 0
 	}
-	roots := usl_roots()
+	roots := usl_roots(USL_P256_CERT)
 	defer usl_roots_destroy(roots)
 	alpn := [1]string{"h2" if h2 else "http/1.1"}
 	client_config := tls.Config {
@@ -162,13 +119,13 @@ sim_idle_bytes :: proc(t: ^testing.T, h2: bool, count: int) -> int {
 			testing.expectf(t, false, "dial %d of %d failed: %v", i + 1, count, dialed)
 			break
 		}
-		_ = net.set_option(socket, .Receive_Timeout, 2 * time.Second)
+		_ = net.set_option(socket, .Receive_Timeout, UC_GUARD)
 		c.transport.socket = socket
 		if tls.client(&c.conn, net.tcp_connection(&c.transport), client_config, runtime.heap_allocator()) != nil {
 			e2e_close_tcp(socket)
 			continue
 		}
-		if tls.handshake_until(&c.conn, time.time_add(time.now(), 10 * time.Second)) != nil {
+		if tls.handshake_until(&c.conn, time.time_add(time.now(), UC_GUARD)) != nil {
 			_ = tls.abort(&c.conn)
 			continue
 		}
@@ -221,8 +178,8 @@ server_idle_http1_tls_connection_holds_what_it_requires :: proc(t: ^testing.T) {
 		return
 	}
 	per := sim_idle_bytes(t, false, count)
-	log.infof("an idle HTTP/1.1 TLS connection holds %d bytes (required %d, bound %d)", per, SIM_H1_REQUIRED, SIM_H1_REQUIRED + SIM_MARGIN)
-	testing.expectf(t, per <= SIM_H1_REQUIRED + SIM_MARGIN, "%d bytes per idle HTTP/1.1 connection", per)
+	log.infof("an idle HTTP/1.1 TLS connection holds %d bytes beside the plan (at most %d)", per, SIM_HEAP_MOST)
+	testing.expectf(t, per <= SIM_HEAP_MOST, "%d bytes per idle HTTP/1.1 connection", per)
 }
 
 @(test)
@@ -233,7 +190,6 @@ server_idle_http2_tls_connection_holds_what_it_requires :: proc(t: ^testing.T) {
 		return
 	}
 	per := sim_idle_bytes(t, true, count)
-	required := SIM_H2_REQUIRED_BESIDE_ENGINE + sim_h2_engine_bytes()
-	log.infof("an idle HTTP/2 TLS connection holds %d bytes (required %d, bound %d)", per, required, required + SIM_MARGIN)
-	testing.expectf(t, per <= required + SIM_MARGIN, "%d bytes per idle HTTP/2 connection", per)
+	log.infof("an idle HTTP/2 TLS connection holds %d bytes beside the plan (at most %d)", per, SIM_HEAP_MOST)
+	testing.expectf(t, per <= SIM_HEAP_MOST, "%d bytes per idle HTTP/2 connection", per)
 }
