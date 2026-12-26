@@ -221,8 +221,8 @@ server_config :: proc(site: ^Site) -> async.Server_Config {
 }
 
 memory_shape :: proc(site: ^Site) -> async.Server_Memory_Shape {
-	config := server_config(site)
-	config.request_bytes = async.SERVER_DEFAULT_REQUEST_BYTES
+	config, valid := async.server_config_resolve(nil, server_config(site))
+	fmt.assertf(valid, "the options make no valid configuration: %v", site.options)
 
 	return async.server_memory_shape(config, site.options.workers)
 }
