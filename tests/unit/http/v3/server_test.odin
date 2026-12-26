@@ -1959,6 +1959,7 @@ h3_closing_connections_wait_for_their_drain_off_the_ready_set :: proc(t: ^testin
 		p.adopted = true
 		p.transport.initialized = true
 		p.transport.phase = .Draining
+		p.transport.model.closed = true
 		p.transport.draining_until = drained
 		at := quic.listener_slot_take(&s.ln)
 		quic.listener_slot_fill(&s.ln, at, &p.conn)
@@ -2124,6 +2125,7 @@ h3_connection_closed_outside_a_pass_is_filed_from_the_ready_set :: proc(t: ^test
 		server_ready_enter(p)
 		p.dead = true
 		p.transport.phase = .Draining
+		p.transport.model.closed = true
 		p.transport.draining_until = drained
 
 		turn_at(STEPPED)
@@ -2156,6 +2158,7 @@ h3_clock_read_again_during_a_pass_leaves_an_ended_drain_to_the_next_pass :: proc
 	turn_at(CLOSED)
 	p.dead = true
 	p.transport.phase = .Draining
+	p.transport.model.closed = true
 	p.transport.draining_until = DRAINED
 	server_service(&s.ln, true)
 	testing.expect(t, p.due_at != 0, "a closing connection waits for its drain")

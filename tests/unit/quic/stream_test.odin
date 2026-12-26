@@ -2604,6 +2604,49 @@ stream_pool_keeps_its_resident_part_in_its_own_memory :: proc(t: ^testing.T) {
 }
 
 @(test)
+a_closed_connection_that_releases_its_streams_holds_no_shared_part :: proc(t: ^testing.T) {
+	windows := Stream_Windows {
+		send      = 4096,
+		recv      = 4096,
+		allocator = mem.panic_allocator(),
+	}
+	store: Resident_Store
+	resident_store_init(&store, &windows, STREAM_STORE_SHARE * (STREAM_FLOOR_BLOCKS + 8), 2, 1)
+	defer resident_store_destroy(&store)
+	c := new(Connection)
+	defer free(c)
+	testing.expect_value(t, pool_setup(c, windows, 4096), Connection_Error.None)
+	testing.expect_value(t, budget.block_pool_out(&store.blocks), STREAM_FLOOR_BLOCKS)
+	testing.expect(t, stream_extension_take(c))
+	octets: [3000]u8 = 0xa5
+
+	for slot in ([2]int{0, CONNECTION_STREAMS - 1}) {
+		b := buf_at(c, slot)
+		b.used = true
+		used_mark(c, slot, true)
+		c.used_count += 1
+		testing.expect(t, win_reserve(c, b, .Send, 0, u64(len(octets))))
+		win_write(c, b, .Send, 0, octets[:])
+	}
+
+	testing.expect(t, budget.block_pool_out(&store.blocks) > STREAM_FLOOR_BLOCKS)
+	testing.expect_value(t, budget.block_pool_out(&store.rings), 2)
+	testing.expect_value(t, budget.block_pool_out(&store.extensions), 1)
+	release_all(&c.model)
+
+	for _ in 0 ..< 2 {
+		connection_release_streams(c)
+		testing.expect_value(t, budget.block_pool_out(&store.blocks), 0)
+		testing.expect_value(t, budget.block_pool_out(&store.rings), 0)
+		testing.expect_value(t, budget.block_pool_out(&store.extensions), 0)
+		testing.expect(t, c.extension == nil && c.used_count == 0 && c.used_mask == {})
+		testing.expect(t, !c.bufs[0].used, "a record outlived its blocks")
+	}
+
+	pool_release(c)
+}
+
+@(test)
 stream_pool_holds_the_extension_its_resident_rings_reach :: proc(t: ^testing.T) {
 	GROUPS :: STREAM_RESIDENT / POOL_RING_RECORDS + 1
 	windows := Stream_Windows {

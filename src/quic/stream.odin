@@ -32,6 +32,26 @@ connection_release_crypto :: proc(c: ^Connection) {
 	}
 }
 
+connection_release_streams :: proc(c: ^Connection) {
+	assert(c.model.closed, "the streams of an open connection were released")
+	assert(c.model.stream_active == {}, "a closed connection's recovery kept a stream")
+	streams_clear(c)
+	stream_extension_give(c)
+}
+
+streams_clear :: proc(c: ^Connection) {
+	for slot in 0 ..< buf_slots(c) {
+		buf_at(c, slot)^ = {}
+	}
+
+	id_index_clear(&c.buf_index)
+	c.used_count = 0
+	c.used_mask = {}
+	c.reap_count = 0
+	c.reap_listed = {}
+	pool_reset(c)
+}
+
 adopt_established :: proc(
 	c: ^Connection,
 	owner: ^Handshake,

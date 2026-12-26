@@ -844,6 +844,99 @@ h3_request_streams_are_lent_and_counted_by_the_listener :: proc(t: ^testing.T) {
 	testing.expect_value(t, budget.block_pool_out(&blocks.extensions), 0)
 }
 
+CLOSING_TEST_ACK_DELAY :: 16_383 * 1000
+CLOSING_TEST_CONTROL :: 2
+
+closing_test_out :: proc(blocks: ^Pool_Test_Blocks) -> [4]int {
+	return {
+		budget.block_pool_out(&blocks.streams),
+		budget.block_pool_out(&blocks.rings),
+		budget.block_pool_out(&blocks.extensions),
+		budget.block_pool_out(&blocks.flights),
+	}
+}
+
+closing_test_run :: proc(t: ^testing.T, ours: bool) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	blocks := pool_test_blocks(2 * CREDIT_TEST_OPEN, credit_test_resident(CREDIT_TEST_M), 2)
+	defer pool_test_blocks_free(blocks)
+	server := new(Abuse_Server)
+	defer free(server)
+	port := pool_test_listen(t, server, store, blocks, CREDIT_TEST_M)
+	defer listener_close(&server.listener)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	c := abuse_connect(t, server, pool, port, roots)
+	pool_test_handover(blocks)
+	opened := credit_test_open(server, {c}, 1, 1 + CREDIT_TEST_OPEN)
+	testing.expect_value(t, opened, 1 + CREDIT_TEST_OPEN)
+	testing.expect(t, abuse_get(c, u64(opened) << 2, "/200k"))
+
+	for _ in 0 ..< CREDIT_TEST_STEPS {
+		credit_test_step(server, {c})
+	}
+
+	peer := credit_test_peer(server)
+	assert(peer != nil)
+	held := closing_test_out(blocks)
+	testing.expectf(t, held[0] > 0 && held[1] > 0 && held[2] > 0, "the connection holds %v", held)
+	late: [1200]u8
+	testing.expect_value(t, quic.queue_ping(&c.transport), quic.Connection_Error.None)
+	late_n, _, late_error := application_pump(&c.transport, c.migration_ready, c.peer, transport_now_us(), late[:])
+	testing.expect(t, late_n > 0 && late_error == .None, "the datagram that comes late was not written")
+
+	peer.transport.model.max_ack_delay = CLOSING_TEST_ACK_DELAY
+
+	if ours {
+		n, e := quic.write(&c.transport, CLOSING_TEST_CONTROL, []u8{u8(FRAME_DATA), 0}, false)
+		testing.expect(t, n == 2 && e == .None, "the frame that ends the connection was not written")
+	} else {
+		testing.expect_value(
+			t,
+			quic.close_with_application_error(&c.transport, u64(Error_Code.H3_No_Error)),
+			quic.Connection_Error.None,
+		)
+	}
+
+	for began := time.tick_now(); !live_closing(peer) && time.tick_since(began) < ABUSE_WAIT; {
+		credit_test_step(server, {c})
+	}
+
+	testing.expect(t, live_closing(peer), "the connection is not closing")
+	listener_step(&server.listener)
+	left := peer.transport.draining_until - transport_now_us()
+	testing.expectf(t, left > 40 * 1000 * 1000, "the closing period ends in %d us", left)
+	testing.expect_value(t, budget.block_pool_out(&blocks.connections), 1)
+	testing.expect_value(t, closing_test_out(blocks), [4]int{})
+	testing.expect_value(t, server.listener.credit.lent, 0)
+	arrived := peer.bytes_in
+	credit_test_send(c, late[:late_n])
+
+	for began := time.tick_now(); peer.bytes_in == arrived && time.tick_since(began) < ABUSE_WAIT; {
+		listener_step(&server.listener)
+	}
+
+	testing.expect(t, live_closing(peer), "a late datagram ended the closing period")
+	testing.expect_value(t, peer.transport.closing_received, int(ours))
+	testing.expect(t, !peer.transport.closing_due, "the close owed for a late datagram was not sent")
+	testing.expect_value(t, closing_test_out(blocks), [4]int{})
+}
+
+@(test)
+h3_a_connection_the_server_closes_gives_its_stream_storage_back_with_the_close :: proc(t: ^testing.T) {
+	closing_test_run(t, true)
+}
+
+@(test)
+h3_a_connection_its_peer_closes_gives_its_stream_storage_back_with_the_close :: proc(t: ^testing.T) {
+	closing_test_run(t, false)
+}
+
 POOL_TEST_NEWCOMER_WAIT :: 30 * time.Second
 
 Pool_Test_Newcomer :: struct {

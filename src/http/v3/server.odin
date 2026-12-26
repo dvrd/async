@@ -4252,6 +4252,7 @@ server_service_one :: proc(s: ^Server, i: int, now: i64, complete: bool) {
 
 	if live_closing(p) {
 		live_release_application(p)
+		quic.connection_release_streams(&p.transport)
 		live_closing_send(p)
 		live_closing_wait(s, p, i)
 		return

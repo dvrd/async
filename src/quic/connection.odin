@@ -1004,16 +1004,7 @@ cancel :: proc(c: ^Connection) {
 	handshake_fail(&c.hs)
 	one_rtt_ciphers_wipe(&c.ciphers)
 	crypto.zero_explicit(&c.shared, size_of(c.shared))
-	for slot in 0 ..< buf_slots(c) {
-		buf_at(c, slot)^ = {}
-	}
-
-	id_index_clear(&c.buf_index)
-	c.used_count = 0
-	c.used_mask = {}
-	c.reap_count = 0
-	c.reap_listed = {}
-	pool_reset(c)
+	streams_clear(c)
 }
 
 pacer_wake :: proc(c: ^Connection, now: i64) -> bool {
