@@ -17,6 +17,8 @@ CURL_BODY :: "okami-h3"
 Path_Handler :: #type proc(path: string, user: rawptr) -> string
 
 LIVE_CAP :: 64 * 1024 + 1024
+LIVE_CRYPTO :: 16 * 1024
+#assert(LIVE_CRYPTO == CLIENT_CRYPTO && LIVE_CRYPTO <= LIVE_CAP)
 LIVE_PN_LEN :: 2
 LIVE_SCID_LEN :: 16
 REQUEST_STREAMS :: 100
@@ -665,18 +667,32 @@ live_slot_free :: proc(state: ^Live, slot: ^In_Stream) {
 }
 
 Live_Crypto :: struct {
-	recv: [3][LIVE_CAP]u8,
-	send: [3][LIVE_CAP]u8,
+	recv: [2][]u8,
+	send: [3][dynamic]u8,
 }
 
 Live_Handshake :: struct {
-	hs:            quic.Handshake,
-	owner:         tls.Server_Handshake,
-	initial_mem:   [3][64]u8,
-	crypto_in:     [3]quic.Crypto_Reassembly,
-	handshake_ecn: Handshake_ECN,
-	crypto:        Live_Crypto,
-	coverage:      [3][LIVE_COVERAGE]u8,
+	handshake_block: []u8,
+	hs:              quic.Handshake,
+	owner:           tls.Server_Handshake,
+	initial_mem:     [3][64]u8,
+	crypto_in:       [2]quic.Crypto_Reassembly,
+	handshake_ecn:   Handshake_ECN,
+	crypto:          Live_Crypto,
+}
+
+live_handshake_caps :: proc(config: Live_Config) -> [2]int {
+	return { LIVE_CRYPTO, LIVE_CAP if config.client_auth != nil else LIVE_CRYPTO }
+}
+
+live_handshake_bytes :: proc(config: Live_Config) -> int {
+	total := size_of(Live_Handshake)
+
+	for size in live_handshake_caps(config) {
+		total += size + quic.crypto_reassembly_coverage_size(size)
+	}
+
+	return total
 }
 
 LIVE_COVERAGE :: (LIVE_CAP + 7) / 8
@@ -939,26 +955,33 @@ live_release_application :: proc(state: ^Live) {
 
 live_handshake_claim :: proc(state: ^Live) -> bool {
 	assert(state.handshake == nil)
-	memory, failed := mem.alloc_bytes_non_zeroed(
-		size_of(Live_Handshake),
+	allocator := live_allocator(state)
+	block, failed := mem.alloc_bytes_non_zeroed(
+		live_handshake_bytes(state.config),
 		align_of(Live_Handshake),
-		live_allocator(state),
+		allocator,
 	)
 
 	if failed != nil {
 		return false
 	}
 
-	state.handshake = cast(^Live_Handshake)raw_data(memory)
-	mem.zero(state.handshake, int(offset_of(Live_Handshake, crypto)))
+	state.handshake = cast(^Live_Handshake)raw_data(block)
+	state.handshake^ = { handshake_block = block }
+	rest := block[size_of(Live_Handshake):]
 
-	for level in 0 ..< 3 {
-		e := quic.crypto_reassembly_init(
-			&state.crypto_in[level],
-			state.crypto.recv[level][:],
-			state.coverage[level][:],
-		)
+	for size, level in live_handshake_caps(state.config) {
+		covered := quic.crypto_reassembly_coverage_size(size)
+		input, coverage := rest[:size], rest[size:][:covered]
+		e := quic.crypto_reassembly_init(&state.crypto_in[level], input, coverage)
 		assert(e == .None)
+		state.crypto.recv[level] = input
+		rest = rest[size + covered:]
+	}
+
+	assert(len(rest) == 0)
+	for &send in state.crypto.send {
+		send.allocator = allocator
 	}
 
 	return true
@@ -983,8 +1006,13 @@ live_handshake_free :: proc(state: ^Live) {
 		state.hs_ready = false
 	}
 
-	crypto.zero_explicit(state.handshake, size_of(Live_Handshake))
-	free(state.handshake, live_allocator(state))
+	for &send in state.crypto.send {
+		wiped_delete_dynamic(&send)
+	}
+
+	block := state.handshake_block
+	crypto.zero_explicit(raw_data(block), len(block))
+	free(raw_data(block), live_allocator(state))
 	state.handshake = nil
 }
 
@@ -1067,7 +1095,8 @@ live_prepare :: proc(state: ^Live) -> bool {
 	handshake_config := tls.SERVER_HANDSHAKE_DEFAULT_CONFIG
 	handshake_config.client_auth = state.config.client_auth
 	handshake_config.tickets = live_early_configure(state)
-	handshake_config.max_client_certificate_bytes = LIVE_CAP
+	handshake_config.max_client_hello_bytes = len(state.crypto.recv[0])
+	handshake_config.max_client_certificate_bytes = len(state.crypto.recv[1])
 
 	if tls.server_handshake_init(&state.owner, handshake_config, context.allocator) != nil {
 		die(state, "server handshake")
@@ -1460,6 +1489,7 @@ live_ingest :: proc(state: ^Live, datagram: []u8) {
 }
 
 live_open_initial :: proc(state: ^Live, packet: []u8, datagram_size: int = 0) {
+	assert(state.handshake != nil)
 	udp_size := datagram_size
 
 	if udp_size == 0 {
@@ -1603,6 +1633,8 @@ live_open_initial :: proc(state: ^Live, packet: []u8, datagram_size: int = 0) {
 }
 
 live_open_protected :: proc(state: ^Live, packet: []u8, level: Live_Level, dcid_len: int) -> bool {
+	assert(state.handshake != nil)
+
 	if level == .Application && (!state.have_app || !state.hs.handshake_complete) {
 		return false
 	}
@@ -2104,7 +2136,11 @@ live_queue_send :: proc(state: ^Live, level: Live_Level, bytes: []u8) -> bool {
 		return false
 	}
 
-	copy(state.crypto.send[i][state.send_n[i]:], bytes)
+	if !wiped_append(&state.crypto.send[i], bytes) {
+		die(state, "send memory")
+		return false
+	}
+
 	state.send_n[i] += len(bytes)
 
 	return true
@@ -2337,6 +2373,7 @@ live_seal_long :: proc(
 	frames: []u8,
 	target: int,
 ) -> int {
+	assert(state.handshake != nil)
 	level := quic.Encryption_Level.Initial
 	pn := state.next_pn[0]
 

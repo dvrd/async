@@ -288,7 +288,7 @@ batch_test_fail_setup :: proc(
 			probe.attempts += 1
 		}
 
-		if size == size_of(Live_Handshake) {
+		if size == live_handshake_bytes({}) {
 			probe.failures += 1
 			return nil, .Out_Of_Memory
 		}

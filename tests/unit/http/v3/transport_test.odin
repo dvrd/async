@@ -384,6 +384,63 @@ handshake_protected_sparse_crypto_accepts_minimum_and_preview_is_independent :: 
 	}
 }
 
+handshake_test_crypto_error :: proc(input: ^quic.Crypto_Reassembly, level: int, offset: int) -> u64 {
+	plain: [32]u8
+	at := 1
+	plain[0] = 6
+	grammar_test_var(plain[:], &at, u64(offset))
+	grammar_test_var(plain[:], &at, 1)
+	plain[at] = 65
+	return handshake_frames_validate(plain[:at + 1], level, 0, input).error_code
+}
+
+@(test)
+live_handshake_block_holds_what_a_client_may_send :: proc(t: ^testing.T) {
+	CRYPTO_BUFFER_EXCEEDED :: 0x0d
+	policy: tls.Client_Auth_Config
+	plain, asking := Live_Config{}, Live_Config{client_auth = &policy}
+	testing.expect_value(t, live_handshake_caps(plain), [2]int{16 * 1024, 16 * 1024})
+	testing.expect_value(t, live_handshake_caps(asking), [2]int{16 * 1024, LIVE_CAP})
+	testing.expectf(t, live_handshake_bytes(plain) < 64 * 1024, "%d octets", live_handshake_bytes(plain))
+	testing.expectf(t, live_handshake_bytes(asking) < 128 * 1024, "%d octets", live_handshake_bytes(asking))
+
+	for config in ([]Live_Config{plain, asking}) {
+		s := new(Live)
+		defer free(s)
+		s.config = config
+		assert(live_handshake_claim(s))
+		defer live_handshake_free(s)
+		testing.expect_value(t, len(s.handshake_block), live_handshake_bytes(config))
+
+		for size, level in live_handshake_caps(config) {
+			input := &s.crypto_in[level]
+			testing.expect_value(t, len(s.crypto.recv[level]), size)
+			testing.expect_value(t, handshake_test_crypto_error(input, level, size - 1), u64(0))
+			testing.expect_value(t, handshake_test_crypto_error(input, level, size), u64(CRYPTO_BUFFER_EXCEEDED))
+		}
+	}
+}
+
+@(test)
+live_handshake_output_grows_to_its_cap_and_is_given_back :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	assert(live_handshake_claim(s))
+	octets: [LIVE_CAP]u8
+	octets = 7
+	testing.expect_value(t, cap(s.crypto.send[1]), 0)
+	testing.expect(t, live_queue_send(s, .Handshake, octets[:900]))
+	testing.expect_value(t, cap(s.crypto.send[1]), 900)
+	testing.expect(t, live_queue_send(s, .Handshake, octets[900:]))
+	testing.expect_value(t, s.send_n[1], LIVE_CAP)
+	testing.expect(t, string(s.crypto.send[1][:]) == string(octets[:]), "a certificate chain up to the cap")
+	testing.expect(t, !live_queue_send(s, .Handshake, octets[:1]), "past the cap")
+	testing.expect(t, s.dead, "the connection ends")
+	testing.expect_value(t, s.send_n[1], LIVE_CAP)
+	live_handshake_free(s)
+	testing.expect(t, s.handshake == nil)
+}
+
 @(test)
 h3_idle_parameters_are_truthful_and_config_is_explicit :: proc(t: ^testing.T) {
 	testing.expect(
