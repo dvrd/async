@@ -495,7 +495,6 @@ client_connect_poll_leaves_an_exchange_s_deadline_and_cancel :: proc(t: ^testing
 	slot.used = true
 	slot.port = 443
 	slot.origin_len = copy(slot.origin[:], "example.test")
-	slot.host_len = copy(slot.host[:], "example.test")
 	slot.roots_identity = tls.quic_roots_identity(nil)
 	slot.client = c
 	request := Client_Request {

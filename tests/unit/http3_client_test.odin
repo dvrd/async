@@ -9,6 +9,18 @@ import "core:time"
 import http "http"
 import http3 "http/v3"
 
+H3_STACK_WARNING_BYTES :: 256 * mem.Kilobyte
+
+@(test)
+h3_pool_on_a_stack_draws_no_compiler_warning :: proc(t: ^testing.T) {
+	testing.expectf(
+		t,
+		size_of(H3_Pool) <= H3_STACK_WARNING_BYTES,
+		"an H3_Pool of %d octets fails the build of a host that declares one with -warnings-as-errors",
+		size_of(H3_Pool),
+	)
+}
+
 @(test)
 h3_pool_init_makes_a_nonblocking_pool :: proc(t: ^testing.T) {
 	p := new(H3_Pool)
