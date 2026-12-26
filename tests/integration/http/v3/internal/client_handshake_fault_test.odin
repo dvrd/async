@@ -119,13 +119,16 @@ Fault_Peer :: struct {
 	failure:        string,
 	passthrough:    bool,
 	steps:          int,
+	last:           [4096]u8,
+	last_n:         int,
+	repeated:       bool,
 }
 
 fault_peer_live :: proc(p: ^Fault_Peer) -> ^Live {
 	for c in p.listener.peers {
 		s := live_of(c)
 
-		if s != nil && s.installed {
+		if s != nil && s.installed && s.handshake != nil {
 			return s
 		}
 	}
@@ -406,6 +409,29 @@ fault_from_client :: proc(p: ^Fault_Peer, data: []u8) {
 	}
 }
 
+fault_keep_last :: proc(p: ^Fault_Peer, data: []u8) {
+	view, _, e := quic.packet_decode_v1(data, LIVE_SCID_LEN)
+
+	if e == .None && (view.kind == .Initial || view.kind == .Handshake) {
+		p.last_n = copy(p.last[:], data)
+	}
+}
+
+fault_repeat_last :: proc(p: ^Fault_Peer) {
+	if p.repeated || p.last_n == 0 {
+		return
+	}
+
+	for c in p.listener.peers {
+		if s := live_of(c); s != nil && s.adopted && s.handshake == nil {
+			p.repeated = true
+			fault_from_client(p, p.last[:p.last_n])
+			_, _ = net.send_udp(p.socket, p.last[:p.last_n], p.server)
+			return
+		}
+	}
+}
+
 fault_peer_step :: proc(p: ^Fault_Peer) {
 	for _ in 0 ..< 32 {
 		data: [4096]u8
@@ -423,8 +449,11 @@ fault_peer_step :: proc(p: ^Fault_Peer) {
 		p.client = from
 		p.have_client = true
 		fault_from_client(p, data[:n])
+		fault_keep_last(p, data[:n])
 		_, _ = net.send_udp(p.socket, data[:n], p.server)
 	}
+
+	fault_repeat_last(p)
 
 	if p.held_n > 0 && !p.released && time.tick_since(p.injected_at) >= FAULT_HOLD {
 		p.released = true
@@ -534,6 +563,7 @@ handshake_fault_check :: proc(t: ^testing.T, fault: Handshake_Fault) {
 			r.status,
 			string(r.reason[:r.reason_len]),
 		)
+		testing.expectf(t, p.repeated, "%v: no handshake packet came again after the server's handshake", fault)
 		testing.expectf(t, p.probe.calls == 1, "%v: %d requests reached the server", fault, p.probe.calls)
 		testing.expectf(t, p.closes == 0, "%v: the client closed with 0x%x", fault, p.close_code)
 	} else {
