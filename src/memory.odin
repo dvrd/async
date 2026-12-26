@@ -899,7 +899,12 @@ server_request_bytes :: proc(request_bytes: int) -> int {
 }
 
 server_memory :: proc(s: ^Server) -> Server_Memory {
-	if !server_valid(s) {
+	if s == nil || !any_thread_enter(&s._gate) {
+		return {}
+	}
+
+	defer any_thread_leave(&s._gate)
+	if s._self != s {
 		return {}
 	}
 

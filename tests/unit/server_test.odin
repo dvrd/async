@@ -1242,6 +1242,31 @@ server_release_waits_for_a_shutdown_in_progress :: proc(t: ^testing.T) {
 }
 
 @(test)
+server_reports_read_nothing_once_what_they_read_ends :: proc(t: ^testing.T) {
+	s := new(Server)
+	defer free(s)
+	s._self = s
+	s._config.memory_limit = 1 << 20
+	s._h3_stats = {receive_buffer_wanted = 4096, receive_buffer_granted = 2048}
+	s._h3_on = true
+	s._h3._self = &s._h3
+	s._h3._live.credit = {refused = 4, lent = 7}
+	live := s._h3_stats
+	live.leases_refused, live.lease_blocks = 4, 7
+	testing.expect_value(t, server_h3_stats(s), live)
+	testing.expect_value(t, server_memory(s).limit_bytes, 1 << 20)
+
+	any_thread_close(&s._h3._gate)
+	testing.expect_value(t, server_h3_stats(s), s._h3_stats)
+
+	any_thread_close(&s._gate)
+	testing.expect_value(t, server_h3_stats(s), H3_Server_Stats{})
+	testing.expect_value(t, server_memory(s).limit_bytes, 0)
+	testing.expect_value(t, server_h3_stats(nil), H3_Server_Stats{})
+	testing.expect_value(t, server_memory(nil).limit_bytes, 0)
+}
+
+@(test)
 server_drain_marks_the_server_stopping :: proc(t: ^testing.T) {
 	s := new(Server)
 	defer free(s)

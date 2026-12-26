@@ -880,7 +880,12 @@ H3_Server_Stats :: struct {
 }
 
 h3_server_stats :: proc(l: ^H3_Server) -> H3_Server_Stats {
-	if !h3_server_valid(l) {
+	if l == nil || !any_thread_enter(&l._gate) {
+		return {}
+	}
+
+	defer any_thread_leave(&l._gate)
+	if l._self != l {
 		return {}
 	}
 

@@ -639,15 +639,18 @@ server_quic_port :: proc(s: ^Server) -> int {
 }
 
 server_h3_stats :: proc(s: ^Server) -> H3_Server_Stats {
-	if !server_valid(s) {
+	if s == nil || !any_thread_enter(&s._gate) {
 		return {}
 	}
 
-	stats := s._h3_stats
-
-	if s._h3_on {
-		stats.leases_refused, stats.lease_blocks = h3_leases(&s._h3)
+	defer any_thread_leave(&s._gate)
+	if s._self != s {
+		return {}
 	}
+
+	stats := h3_server_stats(&s._h3)
+	stats.receive_buffer_wanted = s._h3_stats.receive_buffer_wanted
+	stats.receive_buffer_granted = s._h3_stats.receive_buffer_granted
 
 	return stats
 }

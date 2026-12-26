@@ -6,7 +6,9 @@ import "budget"
 import "core:mem"
 import "core:net"
 import "core:strings"
+import "core:sync"
 import "core:testing"
+import "core:thread"
 import "core:time"
 import http "http"
 import http3 "http/v3"
@@ -1304,6 +1306,45 @@ h3_address_count_sums_the_other_listeners :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_address_count(&listeners[1], mark), 4)
 	shards[2] = nil
 	testing.expect_value(t, h3_address_count(&listeners[0], mark), 1)
+}
+
+@(test)
+h3_server_stats_from_another_thread :: proc(t: ^testing.T) {
+	Probe :: struct {
+		l, other:  H3_Server,
+		destroyed: bool,
+	}
+	p := new(Probe)
+	defer free(p)
+	l := &p.l
+	l._self = l
+	l._stopped = true
+	l._config.allocator = context.allocator
+	h3_test_record_blocks(l)
+	l._shards = make([]^H3_Server, 2)
+	l._shards[0], l._shards[1] = l, &p.other
+	l._live.credit = {refused = 1, lent = 20}
+	p.other._live.credit = {refused = 2, lent = 30}
+	both := H3_Server_Stats{leases_refused = 3, lease_blocks = 50}
+	testing.expect_value(t, h3_server_stats(l), both)
+
+	testing.expect(t, any_thread_enter(&l._gate))
+	destroyer := thread.create_and_start_with_poly_data(p, proc(p: ^Probe) {
+		h3_server_destroy(&p.l)
+		sync.atomic_store(&p.destroyed, true)
+	})
+	for start := time.tick_now(); !sync.atomic_load(&l._gate.closed) && time.tick_since(start) < 2 * time.Second; {
+	}
+	testing.expect(t, sync.atomic_load(&l._gate.closed), "destroy did not reach the gate")
+	testing.expect_value(t, h3_server_stats(l), H3_Server_Stats{})
+	time.sleep(GATE_OBSERVATION)
+	testing.expect(t, !sync.atomic_load(&p.destroyed), "the destroy waited for the read in progress")
+	testing.expect(t, l._shards != nil, "the listeners are there while a read is in progress")
+	any_thread_leave(&l._gate)
+	thread.join(destroyer)
+	thread.destroy(destroyer)
+	testing.expect(t, sync.atomic_load(&p.destroyed))
+	testing.expect_value(t, h3_server_stats(l), H3_Server_Stats{})
 }
 
 @(test)
