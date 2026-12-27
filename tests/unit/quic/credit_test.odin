@@ -677,14 +677,14 @@ credit_a_peer_using_half_its_request_streams_may_open_four_more :: proc(t: ^test
 	testing.expect_value(t, c.model.max_streams_recv, u64(8))
 	testing.expect(t, c.max_streams_dirty[0] && !c.max_streams_dirty[1])
 	testing.expect_value(t, credit_records(c), 15)
-	testing.expect(t, c.extension == nil, "fifteen records need no extension")
+	testing.expect(t, c.page_count == 0, "fifteen records need no page")
 
 	streams[3] = credit_test_open(t, c, 3)
 	testing.expect_value(t, c.recv_streams, [2]u64{8, 4})
 	streams[4] = credit_test_open(t, c, 4)
 	testing.expect_value(t, c.recv_streams, [2]u64{12, 4})
-	testing.expect(t, c.extension != nil, "nineteen records need the extension")
-	testing.expect_value(t, budget.block_pool_out(&f.extensions), 1)
+	testing.expect(t, c.page_count == 1, "nineteen records need a page")
+	testing.expect_value(t, budget.block_pool_out(&f.pages), 1)
 	credit_test_open_local(t, c, 3)
 
 	for index in 5 ..< 12 {
@@ -698,11 +698,11 @@ credit_a_peer_using_half_its_request_streams_may_open_four_more :: proc(t: ^test
 		credit_test_finish(c, streams[index])
 		testing.expect_value(t, c.recv_streams, [2]u64{limit, 4})
 		testing.expect(t, credit_covered(c))
-		stream_extension_settle(c)
-		testing.expect_value(t, c.extension != nil, credit_records(c) > STREAM_RESIDENT)
+		stream_pages_settle(c)
+		testing.expect_value(t, c.page_count > 0, credit_records(c) > STREAM_RESIDENT)
 	}
 
-	testing.expect_value(t, budget.block_pool_out(&f.extensions), 0)
+	testing.expect_value(t, budget.block_pool_out(&f.pages), 0)
 
 	for index in 12 ..< 15 {
 		credit_test_finish(c, credit_test_open(t, c, u64(index)))
@@ -713,17 +713,18 @@ credit_a_peer_using_half_its_request_streams_may_open_four_more :: proc(t: ^test
 }
 
 @(test)
-credit_streams_stay_where_they_are_without_an_extension :: proc(t: ^testing.T) {
+credit_streams_stay_where_they_are_without_a_page :: proc(t: ^testing.T) {
 	f: Store_Fixture
-	store_fixture(&f, 16, 1)
+	store_fixture(&f, 16, 2)
 	defer store_fixture_destroy(&f)
 	c := f.c
 	c.role = .Server
 	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, CREDIT_STREAM, {9, 4}}, Credit_Limits{streams = {100, 0}}
 	testing.expect_value(t, credit_setup(&f, start, most, 3), Connection_Error.None)
 	defer pool_release(c)
-	taken, failed := budget.block_take(&f.extensions)
-	testing.expect(t, failed == nil)
+	first, first_failed := budget.block_take(&f.pages)
+	second, second_failed := budget.block_take(&f.pages)
+	testing.expect(t, first_failed == nil && second_failed == nil)
 
 	for index in 0 ..< 9 {
 		_ = credit_test_open(t, c, u64(index))
@@ -737,13 +738,46 @@ credit_streams_stay_where_they_are_without_an_extension :: proc(t: ^testing.T) {
 	_, e := open_local(c, 3 << 2 | 3)
 	testing.expect_value(t, e, Connection_Error.Capacity)
 	testing.expect_value(t, c.opened[3], u64(3))
-	budget.block_give(&f.extensions, taken)
 
+	budget.block_give(&f.pages, first)
 	credit_test_finish(c, find_buf(c, 0))
 	testing.expect_value(t, c.recv_streams, [2]u64{10, 4})
 	_ = credit_test_open(t, c, 9)
+	testing.expect_value(t, credit_records(c), STREAM_RESIDENT + CREDIT_STREAM_STEP + CREDIT_STREAM_STEP)
+	testing.expect_value(t, c.recv_streams, [2]u64{10 + 2 * CREDIT_STREAM_STEP, 4})
+	testing.expect_value(t, c.page_count, 1)
+
+	budget.block_give(&f.pages, second)
+	_ = credit_test_open(t, c, 10)
 	testing.expect_value(t, c.recv_streams, [2]u64{10 + 3 * CREDIT_STREAM_STEP, 4})
-	testing.expect(t, c.extension != nil)
+	testing.expect_value(t, c.page_count, 2)
+	stream_pages_settle(c)
+	testing.expect(t, c.page_count == 2, "the streams a peer may open keep their pages")
+}
+
+@(test)
+credit_a_stream_of_our_own_takes_a_page_when_its_record_needs_one :: proc(t: ^testing.T) {
+	f: Store_Fixture
+	store_fixture(&f, 16, 1)
+	defer store_fixture_destroy(&f)
+	c := f.c
+	c.role = .Server
+	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, CREDIT_STREAM, {9, 4}}, Credit_Limits{streams = {100, 0}}
+	testing.expect_value(t, credit_setup(&f, start, most, 3), Connection_Error.None)
+	defer pool_release(c)
+	credit_test_open_local(t, c, 3)
+	testing.expect_value(t, credit_records(c), STREAM_RESIDENT)
+	testing.expect_value(t, c.page_count, 0)
+
+	for stream in 3 ..< 3 + u64(STREAM_PAGE) {
+		_, e := open_local(c, stream << 2 | 3)
+		testing.expect_value(t, e, Connection_Error.None)
+		testing.expect(t, credit_covered(c), "a stream of ours took the record of a stream the peer may open")
+	}
+
+	testing.expect_value(t, c.page_count, 1)
+	_, e := open_local(c, (3 + u64(STREAM_PAGE)) << 2 | 3)
+	testing.expect_value(t, e, Connection_Error.Capacity)
 }
 
 @(test)

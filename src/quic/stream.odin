@@ -43,7 +43,7 @@ connection_release_streams :: proc(c: ^Connection) {
 	assert(c.model.closed, "the streams of an open connection were released")
 	assert(c.model.stream_active == {}, "a closed connection's recovery kept a stream")
 	streams_clear(c)
-	stream_extension_give(c)
+	stream_pages_give(c)
 }
 
 streams_clear :: proc(c: ^Connection) {
@@ -137,7 +137,7 @@ adopt_established :: proc(
 		return map_recovery(e)
 	}
 
-	stream_extension_wire(c)
+	stream_pages_wire(c)
 	flight_wire(c)
 
 	if e := recovery_configure(&c.model, cfg.limits); e != .None {
@@ -2179,14 +2179,14 @@ Stream_Store :: struct {
 	pool:       ^budget.Block_Pool,
 	base:       [^]u8,
 	blocks:     int,
-	extensions: ^budget.Block_Pool,
+	pages:      ^budget.Block_Pool,
 	post_handshakes: ^budget.Block_Pool,
 	flights:    ^budget.Block_Pool,
 	early_controls: ^budget.Block_Pool,
 }
 
-stream_extension_bytes :: proc() -> int {
-	bytes := size_of(Stream_Extension) + budget.BLOCK_ALIGNMENT - 1
+stream_page_bytes :: proc() -> int {
+	bytes := size_of(Stream_Page) + budget.BLOCK_ALIGNMENT - 1
 
 	return bytes / budget.BLOCK_ALIGNMENT * budget.BLOCK_ALIGNMENT
 }
@@ -2324,8 +2324,8 @@ pool_setup :: proc(c: ^Connection, w: Stream_Windows, recv_max_data: u64) -> Con
 		if recv > STREAM_STORE_WINDOW_MAX { return .Invalid }
 	}
 
-	if w.store.extensions != nil {
-		if w.store.extensions.block_bytes < size_of(Stream_Extension) { return .Invalid }
+	if w.store.pages != nil {
+		if w.store.pages.block_bytes < size_of(Stream_Page) { return .Invalid }
 	}
 
 	if w.store.post_handshakes != nil {
@@ -2388,7 +2388,7 @@ pool_setup :: proc(c: ^Connection, w: Stream_Windows, recv_max_data: u64) -> Con
 
 pool_release :: proc(c: ^Connection) {
 	windows_clear(c)
-	stream_extension_give(c)
+	stream_pages_give(c)
 	pool_free(&c.streams)
 	c.streams = {}
 }

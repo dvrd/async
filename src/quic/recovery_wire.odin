@@ -94,9 +94,13 @@ storage_alias :: proc(m: ^Recovery, data: []u8) -> bool {
 		}
 	}
 
-	resident := bytes.alias(data, mem.slice_to_bytes(m.streams))
+	for page in m.pages {
+		if bytes.alias(data, mem.ptr_to_bytes(page)) {
+			return true
+		}
+	}
 
-	return resident || bytes.alias(data, mem.slice_to_bytes(m.streams_extension))
+	return bytes.alias(data, mem.slice_to_bytes(m.streams))
 }
 
 long_header_size :: proc(m: ^Recovery, space: Space, pn_len, body: int) -> (int, Recovery_Error) {
@@ -1373,6 +1377,6 @@ recovery_stream_release :: proc(m: ^Recovery, id: u64) -> (credit: u64, err: Rec
 	sub_send_retained(m, s, s.send_retained)
 	sub_recv_retained(m, s, s.recv_retained)
 	stream_detach_packets(m, slot)
-	release_stream(m, s)
+	release_stream(m, slot)
 	return credit, .None
 }

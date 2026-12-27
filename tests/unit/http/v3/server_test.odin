@@ -772,7 +772,7 @@ h3_requests_stay_in_the_order_of_their_ids_and_are_found_by_id :: proc(t: ^testi
 	REQUESTS :: 100
 	s := new(Live)
 	defer free(s)
-	defer quic.stream_extension_give(&s.transport)
+	defer quic.stream_pages_give(&s.transport)
 	defer live_slots_free(s)
 	s.transport.streams.allocator = context.allocator
 	held, open: [REQUESTS]bool

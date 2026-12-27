@@ -1299,11 +1299,11 @@ find_stream :: proc(m: ^Recovery, id: u64) -> int {
 	return slot
 }
 
-release_stream :: proc(m: ^Recovery, s: ^Recovery_Stream) {
+release_stream :: proc(m: ^Recovery, index: int) {
+	assert(index >= 0 && index < stream_slots(m))
+	s := stream_at(m, index)
 	assert(s.active)
 	assert(s.packets == 0, "a stream released with a packet in flight")
-	index := stream_slot_of(m, s)
-	assert(index >= 0 && index < stream_slots(m))
 	id_index_remove(&m.stream_index, m, s.id, recovery_stream_id)
 	s^ = {}
 	m.stream_active[index / 64] &~= u64(1) << uint(index % 64)
@@ -1311,7 +1311,7 @@ release_stream :: proc(m: ^Recovery, s: ^Recovery_Stream) {
 }
 
 free_stream_slots :: proc(m: ^Recovery) -> int {
-	if m.live_streams == stream_slots(m) && len(m.streams_extension) == 0 {
+	if m.live_streams == stream_slots(m) {
 		stream_extend(m)
 	}
 
@@ -1334,7 +1334,7 @@ alloc_stream :: proc(m: ^Recovery, id: u64) -> int {
 
 		i := w * 64 + int(intrinsics.count_trailing_zeros(free))
 
-		if i >= stream_slots(m) && len(m.streams_extension) == 0 {
+		if i >= stream_slots(m) {
 			stream_extend(m)
 		}
 
@@ -1402,7 +1402,7 @@ maybe_free_stream :: proc(m: ^Recovery, index: int) {
 	recv_done := s.recv == .Empty || s.recv == .Data_Recvd || s.recv == .Reset_Recvd
 
 	if send_done && recv_done && s.retained == 0 {
-		release_stream(m, s)
+		release_stream(m, index)
 	}
 }
 

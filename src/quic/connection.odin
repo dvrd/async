@@ -12,12 +12,14 @@ import "shared:async/tls"
 
 CONNECTION_STREAMS :: 152
 STREAM_RESIDENT :: 16
-STREAM_EXTENSION :: CONNECTION_STREAMS - STREAM_RESIDENT
+STREAM_PAGE :: 8
+STREAM_PAGES :: (CONNECTION_STREAMS - STREAM_RESIDENT) / STREAM_PAGE
 
 #assert(STREAM_RESIDENT > 6)
-#assert(STREAM_RESIDENT < 64)
+#assert(STREAM_RESIDENT % STREAM_PAGE == 0)
+#assert(STREAM_RESIDENT + STREAM_PAGES * STREAM_PAGE == CONNECTION_STREAMS)
+#assert(STREAM_PAGE == 8 * size_of(u8))
 #assert(USED_WORDS == STREAM_ACTIVE_WORDS)
-#assert(STREAM_EXTENSION > 0)
 
 CONNECTION_STREAM_BYTES :: 256
 CONNECTION_PACKETS :: 64
@@ -201,6 +203,7 @@ Buf :: struct {
 	blocked, blocked_dirty:                                         bool,
 	fin_read, reset_read:                                           bool,
 	delivered:                                                      bool,
+	slot:                                                           u8,
 }
 
 Connection :: struct {
@@ -242,9 +245,8 @@ Connection :: struct {
 	streams:                                     Stream_Pool,
 	reader:                                      Stream_Reader,
 	bufs:                                        [STREAM_RESIDENT]Buf,
-	extension:                                   ^Stream_Extension,
-	extension_pool:                              ^budget.Block_Pool,
-	extension_allocator:                         mem.Allocator,
+	pages:                                       [STREAM_PAGES]^Stream_Page,
+	page_count:                                  int,
 	buf_index:                                   Id_Index,
 	used_slots:                                  [CONNECTION_STREAMS]u8,
 	used_mask:                                   [USED_WORDS]u64,
@@ -347,13 +349,13 @@ path_response_pop :: proc(queue: ^[PATH_RESPONSE_SLOTS][8]u8, n: ^int) -> (token
 	return token, true
 }
 
-Stream_Extension :: struct {
-	bufs:  [STREAM_EXTENSION]Buf,
-	model: [STREAM_EXTENSION]Recovery_Stream,
+Stream_Page :: struct {
+	bufs:  [STREAM_PAGE]Buf,
+	model: [STREAM_PAGE]Recovery_Stream,
 }
 
 buf_slots :: #force_inline proc(c: ^Connection) -> int {
-	return STREAM_RESIDENT if c.extension == nil else CONNECTION_STREAMS
+	return STREAM_RESIDENT + c.page_count * STREAM_PAGE
 }
 
 buf_at :: #force_inline proc(c: ^Connection, slot: int) -> ^Buf {
@@ -361,17 +363,30 @@ buf_at :: #force_inline proc(c: ^Connection, slot: int) -> ^Buf {
 		return &c.bufs[slot]
 	}
 
-	return &c.extension.bufs[slot - STREAM_RESIDENT]
+	paged := slot - STREAM_RESIDENT
+
+	return &c.pages[paged / STREAM_PAGE].bufs[paged % STREAM_PAGE]
 }
 
-stream_extension_take :: proc(c: ^Connection) -> bool {
-	if c.extension != nil {
-		return true
+stream_pages_take :: proc(c: ^Connection, slots: int) -> bool {
+	if slots > CONNECTION_STREAMS {
+		return false
 	}
 
-	extension: ^Stream_Extension
+	for buf_slots(c) < slots {
+		if !stream_page_take(c) {
+			return false
+		}
+	}
 
-	if pool := c.streams.store.extensions; pool != nil {
+	return true
+}
+
+stream_page_take :: proc(c: ^Connection) -> bool {
+	assert(c.page_count < STREAM_PAGES)
+	page: ^Stream_Page
+
+	if pool := c.streams.store.pages; pool != nil {
 		block, failed := budget.block_take(pool)
 
 		if failed != nil {
@@ -379,94 +394,81 @@ stream_extension_take :: proc(c: ^Connection) -> bool {
 		}
 
 		mem.zero(block, size_of(budget.Block_Link))
-		extension = cast(^Stream_Extension)block
-		c.extension_pool = pool
+		page = cast(^Stream_Page)block
 	} else {
-		allocator := c.streams.allocator
-		assert(allocator.procedure != nil)
-		made, failed := new(Stream_Extension, allocator)
+		assert(c.streams.allocator.procedure != nil)
+		made, failed := new(Stream_Page, c.streams.allocator)
 
 		if failed != nil {
 			return false
 		}
 
-		extension = made
-		c.extension_allocator = allocator
+		page = made
 	}
 
 	when ODIN_TEST {
-		assert(stream_extension_zero(extension))
+		assert(mem.check_zero(mem.ptr_to_bytes(page)), "a page of stream records came used")
 	}
 
-	c.extension = extension
-	c.model.streams_extension = extension.model[:]
+	c.pages[c.page_count] = page
+	c.page_count += 1
+	c.model.pages = c.pages[:c.page_count]
 
 	return true
 }
 
-stream_extension_extend :: proc(m: ^Recovery) -> bool {
-	return stream_extension_take(container_of(m, Connection, "model"))
-}
+stream_page_give :: proc(c: ^Connection) {
+	assert(c.page_count > 0)
+	c.page_count -= 1
+	c.model.pages = c.pages[:c.page_count]
+	page := c.pages[c.page_count]
+	c.pages[c.page_count] = nil
+	mem.zero(page, size_of(Stream_Page))
 
-stream_extension_used :: proc(c: ^Connection) -> bool {
-	for w in 0 ..< USED_WORDS {
-		bits := c.used_mask[w] | c.model.stream_active[w]
-
-		if w == 0 {
-			bits &= ~(u64(1) << uint(STREAM_RESIDENT) - 1)
-		}
-
-		if bits != 0 {
-			return true
-		}
+	if pool := c.streams.store.pages; pool != nil {
+		budget.block_give(pool, cast([^]u8)page)
+	} else {
+		free(page, c.streams.allocator)
 	}
-
-	return false
 }
 
-stream_extension_settle :: proc(c: ^Connection) {
-	if c.extension == nil { return }
-	if stream_extension_used(c) { return }
-	if credit_grows(c) && credit_records(c) > STREAM_RESIDENT { return }
+stream_page_used :: proc(c: ^Connection, page: int) -> bool {
+	slot := STREAM_RESIDENT + page * STREAM_PAGE
+	bits := c.used_mask[slot / 64] | c.model.stream_active[slot / 64]
 
-	stream_extension_give(c)
+	return u8(bits >> uint(slot % 64)) != 0
 }
 
-stream_extension_give :: proc(c: ^Connection) {
-	extension := c.extension
-
-	if extension == nil {
+stream_pages_settle :: proc(c: ^Connection) {
+	if c.page_count == 0 {
 		return
 	}
 
-	c.extension = nil
-	c.model.streams_extension = nil
-	mem.zero(extension, size_of(Stream_Extension))
+	granted := credit_records(c) if credit_grows(c) else 0
 
-	if pool := c.extension_pool; pool != nil {
-		budget.block_give(pool, cast([^]u8)extension)
-	} else {
-		free(extension, c.extension_allocator)
-	}
-
-	c.extension_pool = nil
-	c.extension_allocator = {}
-}
-
-stream_extension_zero :: proc(extension: ^Stream_Extension) -> bool {
-	bytes := (cast([^]u8)extension)[:size_of(Stream_Extension)]
-
-	for b in bytes {
-		if b != 0 {
-			return false
+	for c.page_count > 0 && buf_slots(c) - STREAM_PAGE >= granted {
+		if stream_page_used(c, c.page_count - 1) {
+			return
 		}
-	}
 
-	return true
+		stream_page_give(c)
+	}
 }
 
-stream_extension_wire :: proc(c: ^Connection) {
-	c.model.extend = stream_extension_extend
+stream_pages_give :: proc(c: ^Connection) {
+	for c.page_count > 0 {
+		stream_page_give(c)
+	}
+}
+
+stream_pages_extend :: proc(m: ^Recovery) -> bool {
+	c := container_of(m, Connection, "model")
+
+	return stream_pages_take(c, buf_slots(c) + 1)
+}
+
+stream_pages_wire :: proc(c: ^Connection) {
+	c.model.extend = stream_pages_extend
 	c.model.streams_limit = CONNECTION_STREAMS
 }
 
@@ -589,7 +591,7 @@ connection_init :: proc(c: ^Connection, cfg: Connection_Config) -> (result: Conn
 		return map_recovery(err)
 	}
 
-	stream_extension_wire(c)
+	stream_pages_wire(c)
 	flight_wire(c)
 
 	if err := recovery_configure(&c.model, cfg.limits); err != .None {
@@ -648,7 +650,6 @@ connection_destroy :: proc(c: ^Connection) {
 	crypto.zero_explicit(&c.material.shared, size_of(c.material.shared))
 	pool_release(c)
 	spaces_release(c)
-	stream_extension_give(c)
 	flight_give(c)
 	early_controls_give(c)
 	c^ = {}
@@ -1290,7 +1291,6 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 	e := ingest_datagram(c, now, path, datagram)
 
 	if c != nil {
-		stream_extension_settle(c)
 		post_handshake_settle(c)
 
 		if c.model.closed {
@@ -1699,7 +1699,7 @@ ingest_datagram :: proc(
 }
 
 pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
-	stream_extension_settle(c)
+	stream_pages_settle(c)
 	post_handshake_settle(c)
 	blocked := c.model.pacer_blocked && !c.model.pacer_probe
 	n, e := pump_next(c, now, dst)
@@ -1962,18 +1962,10 @@ our_stream :: proc(c: ^Connection, id: u64) -> bool {
 }
 
 buf_index :: proc(c: ^Connection, buf: ^Buf) -> int {
-	at := uintptr(buf)
-	resident := uintptr(&c.bufs[0])
+	slot := int(buf.slot)
+	assert(buf.used && buf_at(c, slot) == buf, "a record in use stands at its number")
 
-	if at >= resident && at < resident + size_of(c.bufs) {
-		return int((at - resident) / size_of(Buf))
-	}
-
-	assert(c.extension != nil)
-	extension := uintptr(&c.extension.bufs[0])
-	assert(at >= extension && at < extension + size_of(c.extension.bufs))
-
-	return STREAM_RESIDENT + int((at - extension) / size_of(Buf))
+	return slot
 }
 
 buf_id :: proc(c: ^Connection, slot: int) -> u64 {
@@ -2015,7 +2007,7 @@ used_records :: proc(c: ^Connection) -> []u8 {
 }
 
 stream_room_for :: proc(c: ^Connection, parsed: ^Parsed) -> bool {
-	if c.extension != nil {
+	if c.page_count == STREAM_PAGES {
 		return true
 	}
 
@@ -2047,12 +2039,10 @@ stream_room_for :: proc(c: ^Connection, parsed: ^Parsed) -> bool {
 		return true
 	}
 
-	records := c.used_count + wanted <= STREAM_RESIDENT
-	streams := c.model.live_streams + wanted <= len(c.model.streams)
-
-	room := records && streams || stream_extension_take(c)
+	room := stream_pages_take(c, min(c.used_count + wanted, CONNECTION_STREAMS))
 
 	when ODIN_TEST {
+		assert(c.model.live_streams <= c.used_count, "a stream in recovery without its record")
 		assert(room || !credit_grows(c), "a connection lacks a record its limits allow")
 	}
 
@@ -2062,11 +2052,7 @@ stream_room_for :: proc(c: ^Connection, parsed: ^Parsed) -> bool {
 records_reserve :: proc(c: ^Connection, wanted: int) -> bool {
 	assert(wanted > 0)
 
-	if c.used_count + wanted > buf_slots(c) {
-		_ = stream_extension_take(c)
-	}
-
-	return c.used_count + wanted <= buf_slots(c)
+	return stream_pages_take(c, c.used_count + wanted)
 }
 
 new_record :: proc(c: ^Connection, id: u64) -> ^Buf {
@@ -2079,17 +2065,13 @@ new_record :: proc(c: ^Connection, id: u64) -> ^Buf {
 
 		i := w * 64 + int(intrinsics.count_trailing_zeros(free))
 
-		if i >= buf_slots(c) && i < CONNECTION_STREAMS {
-			_ = stream_extension_take(c)
-		}
-
-		if i >= buf_slots(c) {
+		if !stream_pages_take(c, i + 1) {
 			break
 		}
 
 		buf := buf_at(c, i)
 		assert(!buf.used)
-		buf^ = { used = true, id = id }
+		buf^ = { used = true, id = id, slot = u8(i) }
 		id_index_insert(&c.buf_index, c, id, i, buf_id)
 		c.used_at[i] = u8(c.used_count)
 		c.used_slots[c.used_count] = u8(i)

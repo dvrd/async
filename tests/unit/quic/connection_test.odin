@@ -459,7 +459,7 @@ stream_table_holds_the_streams_http3_allows :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
 	c.streams.allocator = context.allocator
-	defer stream_extension_give(c)
+	defer stream_pages_give(c)
 	cid_fixture(c)
 	c.role = .Server
 	c.recv_streams = {16, 16}
@@ -473,7 +473,7 @@ stream_table_holds_the_streams_http3_allows :: proc(t: ^testing.T) {
 		testing.expect(t, !closed)
 	}
 	testing.expect_value(t, CONNECTION_STREAMS - c.used_count, CONNECTION_STREAMS - 35)
-	testing.expect(t, c.extension != nil, "35 records reach past the resident ones")
+	testing.expect_value(t, c.page_count, 3)
 }
 
 @(test)
@@ -963,7 +963,7 @@ reap_releases_the_marked_records_that_are_done :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
 	c.streams.allocator = context.allocator
-	defer stream_extension_give(c)
+	defer stream_pages_give(c)
 
 	for id in 0 ..< u64(100) {
 		_ = new_record(c, 4 * id)
@@ -1849,7 +1849,7 @@ new_record_takes_the_lowest_free_record :: proc(t: ^testing.T) {
 	seed := u64(0x9e3779b97f4a7c15)
 	next_id := u64(0)
 	c.streams.allocator = context.allocator
-	defer stream_extension_give(c)
+	defer stream_pages_give(c)
 
 	for step in 0 ..< 5_000 {
 		seed = seed * 6364136223846793005 + 1442695040888963407
@@ -1879,49 +1879,60 @@ new_record_takes_the_lowest_free_record :: proc(t: ^testing.T) {
 }
 
 @(test)
-stream_extension_backs_records_past_the_resident_ones_until_they_are_released :: proc(
+stream_pages_back_the_records_past_the_resident_ones_until_they_are_released :: proc(
 	t: ^testing.T,
 ) {
 	c := new(Connection)
 	defer free(c)
 	c.streams.allocator = context.allocator
-	defer stream_extension_give(c)
-	resident: [STREAM_RESIDENT]^Buf
+	defer stream_pages_give(c)
+	records: [CONNECTION_STREAMS]^Buf
 
-	for i in 0 ..< STREAM_RESIDENT {
-		resident[i] = new_record(c, 4 * u64(i))
-		testing.expect(t, resident[i] != nil)
+	for i in 0 ..< CONNECTION_STREAMS {
+		records[i] = new_record(c, 4 * u64(i))
+		testing.expect(t, records[i] != nil)
+		paged := max(i + 1 - STREAM_RESIDENT, 0)
+		testing.expect_value(t, c.page_count, (paged + STREAM_PAGE - 1) / STREAM_PAGE)
+		testing.expect_value(t, buf_index(c, records[i]), i)
 	}
 
-	testing.expect(t, c.extension == nil, "the resident records need no extension")
-	beyond := new_record(c, 4 * STREAM_RESIDENT)
-	testing.expect(t, beyond != nil && c.extension != nil)
+	testing.expect(t, new_record(c, 4 * CONNECTION_STREAMS) == nil, "a record past the most")
+	testing.expect_value(t, c.page_count, STREAM_PAGES)
+
+	for i in 0 ..< CONNECTION_STREAMS {
+		testing.expectf(t, find_buf(c, 4 * u64(i)) == records[i], "record %d moved", i)
+	}
+
+	LAST :: CONNECTION_STREAMS - 1
+
+	for i in STREAM_RESIDENT ..< LAST {
+		release_record(c, records[i])
+	}
+
+	stream_pages_settle(c)
+	testing.expect_value(t, c.page_count, STREAM_PAGES)
+	testing.expect(t, find_buf(c, 4 * LAST) == records[LAST], "a record in use keeps its page")
+
+	release_record(c, records[LAST])
+	beyond := new_record(c, 4 * CONNECTION_STREAMS)
 	testing.expect_value(t, buf_index(c, beyond), STREAM_RESIDENT)
-	testing.expect(t, find_buf(c, 0) == resident[0], "a resident record did not move")
-	testing.expect(t, find_buf(c, 4 * STREAM_RESIDENT) == beyond)
-
-	stream_extension_settle(c)
-	testing.expect(t, c.extension != nil, "a record in use keeps the extension")
-
+	stream_pages_settle(c)
+	testing.expect_value(t, c.page_count, 1)
 	release_record(c, beyond)
-	stream_extension_settle(c)
-	testing.expect(t, c.extension == nil, "an empty extension is given back")
-	testing.expect(t, find_buf(c, 0) == resident[0])
+	stream_pages_settle(c)
+	testing.expect_value(t, c.page_count, 0)
 	testing.expect_value(t, buf_slots(c), STREAM_RESIDENT)
-
-	for i in 0 ..< STREAM_RESIDENT {
-		release_record(c, resident[i])
-	}
+	testing.expect(t, find_buf(c, 0) == records[0], "a resident record did not move")
 }
 
 @(test)
-stream_extension_follows_the_recovery_records :: proc(t: ^testing.T) {
+stream_pages_follow_the_recovery_records :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
 	testing.expect(t, test_flight_take(c))
 	defer test_flight_give(c)
 	c.streams.allocator = context.allocator
-	defer stream_extension_give(c)
+	defer stream_pages_give(c)
 	error := recovery_init(
 		&c.model,
 		.Server,
@@ -1934,25 +1945,85 @@ stream_extension_follows_the_recovery_records :: proc(t: ^testing.T) {
 		1200,
 	)
 	testing.expect_value(t, error, Recovery_Error.None)
-	stream_extension_wire(c)
+	stream_pages_wire(c)
 
 	for i in 0 ..< STREAM_RESIDENT {
 		testing.expect_value(t, alloc_stream(&c.model, 4 * u64(i)), i)
 	}
 
-	testing.expect(t, c.extension == nil)
-	testing.expect_value(t, free_stream_slots(&c.model), STREAM_EXTENSION)
-	testing.expect(t, c.extension != nil, "a full resident table extends")
-	slot := alloc_stream(&c.model, 4 * STREAM_RESIDENT)
-	testing.expect_value(t, slot, STREAM_RESIDENT)
-	testing.expect(t, stream_at(&c.model, slot) == &c.extension.model[0])
+	testing.expect_value(t, c.page_count, 0)
+	testing.expect_value(t, free_stream_slots(&c.model), STREAM_PAGE)
+	testing.expect(t, c.page_count == 1, "a full resident table takes a page")
 
-	stream_extension_settle(c)
-	testing.expect(t, c.extension != nil, "a recovery record in use keeps the extension")
-	release_stream(&c.model, stream_at(&c.model, slot))
-	stream_extension_settle(c)
-	testing.expect(t, c.extension == nil)
+	for i in STREAM_RESIDENT ..= STREAM_RESIDENT + STREAM_PAGE {
+		testing.expect_value(t, alloc_stream(&c.model, 4 * u64(i)), i)
+	}
+
+	testing.expect_value(t, c.page_count, 2)
+	testing.expect(t, stream_at(&c.model, STREAM_RESIDENT) == &c.pages[0].model[0])
+	testing.expect(t, stream_at(&c.model, STREAM_RESIDENT + STREAM_PAGE) == &c.pages[1].model[0])
+
+	for i in 0 ..< STREAM_PAGE {
+		release_stream(&c.model, STREAM_RESIDENT + i)
+	}
+
+	stream_pages_settle(c)
+	testing.expect(t, c.page_count == 2, "a recovery record in use keeps its page")
+	release_stream(&c.model, STREAM_RESIDENT + STREAM_PAGE)
+	stream_pages_settle(c)
+	testing.expect_value(t, c.page_count, 0)
+
+	for i in STREAM_RESIDENT ..< CONNECTION_STREAMS {
+		testing.expect_value(t, alloc_stream(&c.model, 4 * u64(i)), i)
+	}
+
+	testing.expect_value(t, free_stream_slots(&c.model), 0)
+	testing.expect_value(t, alloc_stream(&c.model, 4 * CONNECTION_STREAMS), -1)
 	recovery_destroy(&c.model)
+}
+
+@(test)
+stream_pages_come_back_clean_from_a_connection_that_ends_with_streams_open :: proc(
+	t: ^testing.T,
+) {
+	f: Store_Fixture
+	store_fixture(&f, 16, 1)
+	defer store_fixture_destroy(&f)
+	testing.expect_value(t, pool_setup(f.c, f.windows, 4096), Connection_Error.None)
+
+	for i in 0 ..= u64(STREAM_RESIDENT) {
+		testing.expect(t, new_record(f.c, 4 * i) != nil)
+	}
+
+	page := cast([^]u8)f.c.pages[0]
+	pool_release(f.c)
+	taken, failed := budget.block_take(&f.pages)
+	testing.expect(t, failed == nil && taken == page, "the page did not come back")
+	testing.expect(t, mem.check_zero(taken[size_of(budget.Block_Link):size_of(Stream_Page)]))
+	budget.block_give(&f.pages, taken)
+}
+
+@(test)
+stream_room_counts_every_stream_a_packet_opens :: proc(t: ^testing.T) {
+	f: Store_Fixture
+	store_fixture(&f, 16, 1)
+	defer store_fixture_destroy(&f)
+	c := f.c
+	c.role = .Server
+	c.recv_streams = {100, 100}
+	testing.expect_value(t, pool_setup(c, f.windows, 4096), Connection_Error.None)
+	defer pool_release(c)
+	parsed: Parsed
+	parsed.stream_n = 2
+	parsed.streams[0] = {id = 4 * (STREAM_RESIDENT + STREAM_PAGE - 3)}
+	parsed.streams[1] = {id = 4 * 1 + 2}
+	testing.expect(t, stream_room_for(c, &parsed), "24 streams have 16 records and a page")
+	testing.expect_value(t, c.page_count, 1)
+
+	parsed.streams[1] = {id = 4 * 2 + 2}
+	testing.expect(t, !stream_room_for(c, &parsed), "25 streams need a second page")
+	stream_pages_settle(c)
+	testing.expect(t, c.page_count == 0, "a packet that was dropped kept a page")
 }
 
 stream_room_failing_allocator :: proc(
@@ -1970,7 +2041,7 @@ stream_room_failing_allocator :: proc(
 }
 
 @(test)
-stream_room_drops_a_packet_that_opens_streams_past_a_missing_extension :: proc(
+stream_room_drops_a_packet_that_opens_streams_past_a_missing_page :: proc(
 	t: ^testing.T,
 ) {
 	c := new(Connection)
@@ -1992,7 +2063,7 @@ stream_room_drops_a_packet_that_opens_streams_past_a_missing_extension :: proc(
 		1200,
 	)
 	testing.expect_value(t, error, Recovery_Error.None)
-	stream_extension_wire(c)
+	stream_pages_wire(c)
 	defer recovery_destroy(&c.model)
 
 	for i in 0 ..< STREAM_RESIDENT {
@@ -2008,7 +2079,7 @@ stream_room_drops_a_packet_that_opens_streams_past_a_missing_extension :: proc(
 	parsed.streams[1] = {id = 4 * STREAM_RESIDENT}
 	parsed.stream_n = 2
 	testing.expect(t, !stream_room_for(c, &parsed), "a new stream past the resident records")
-	testing.expect(t, c.extension == nil)
+	testing.expect_value(t, c.page_count, 0)
 
 	parsed.streams[1] = {id = 4 * 100}
 	testing.expect(t, stream_room_for(c, &parsed), "a stream past the credit is left to its check")

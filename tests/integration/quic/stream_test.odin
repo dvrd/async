@@ -3184,10 +3184,10 @@ Test_Shard_Store :: struct {
 	blocks:           budget.Sharded_Pool,
 	block_pools:      []budget.Block_Pool,
 	flights:          budget.Block_Pool,
-	extensions:       budget.Block_Pool,
+	pages:            budget.Block_Pool,
 	region:           []u8,
 	flight_region:    []u8,
-	extension_region: []u8,
+	page_region:      []u8,
 	window:           int,
 }
 
@@ -3196,7 +3196,7 @@ Test_Shard_Cut :: struct {
 }
 
 TEST_SHARD_FLIGHTS :: 64
-TEST_SHARD_EXTENSIONS :: 2
+TEST_SHARD_PAGES :: 2 * quic.STREAM_PAGES
 
 test_shard_store :: proc(cut: Test_Shard_Cut) -> ^Test_Shard_Store {
 	store := new(Test_Shard_Store)
@@ -3219,34 +3219,25 @@ test_shard_store :: proc(cut: Test_Shard_Cut) -> ^Test_Shard_Store {
 	store.flight_region = flights
 	flight_pool := budget.block_pool_init_fixed(&store.flights, flights, flight_bytes, TEST_SHARD_FLIGHTS, nil)
 	assert(flight_pool == .None)
-	extension_bytes := quic.stream_extension_bytes()
-	extensions, extensions_failed := mem.alloc_bytes(
-		TEST_SHARD_EXTENSIONS * extension_bytes,
-		budget.BLOCK_ALIGNMENT,
-	)
-	assert(extensions_failed == nil)
-	store.extension_region = extensions
-	extension_pool := budget.block_pool_init_fixed(
-		&store.extensions,
-		extensions,
-		extension_bytes,
-		TEST_SHARD_EXTENSIONS,
-		nil,
-	)
-	assert(extension_pool == .None)
+	page_bytes := quic.stream_page_bytes()
+	pages, pages_failed := mem.alloc_bytes(TEST_SHARD_PAGES * page_bytes, budget.BLOCK_ALIGNMENT)
+	assert(pages_failed == nil)
+	store.page_region = pages
+	page_pool := budget.block_pool_init_fixed(&store.pages, pages, page_bytes, TEST_SHARD_PAGES, nil)
+	assert(page_pool == .None)
 	return store
 }
 
 test_shard_store_free :: proc(store: ^Test_Shard_Store) {
 	budget.sharded_pool_destroy(&store.blocks)
 	budget.block_pool_destroy(&store.flights)
-	budget.block_pool_destroy(&store.extensions)
+	budget.block_pool_destroy(&store.pages)
 	sanitizer.address_unpoison(store.region)
 	sanitizer.address_unpoison(store.flight_region)
-	sanitizer.address_unpoison(store.extension_region)
+	sanitizer.address_unpoison(store.page_region)
 	_ = mem.free_bytes(store.region)
 	_ = mem.free_bytes(store.flight_region)
-	_ = mem.free_bytes(store.extension_region)
+	_ = mem.free_bytes(store.page_region)
 	delete(store.block_pools)
 	free(store)
 }
@@ -3261,7 +3252,7 @@ test_shard_windows :: proc(store: ^Test_Shard_Store, shard: int) -> quic.Stream_
 			base    = raw_data(store.region),
 			blocks  = len(store.region) / quic.STREAM_STORE_STRIDE,
 			flights = &store.flights,
-			extensions = &store.extensions,
+			pages   = &store.pages,
 		},
 	}
 }
@@ -4031,14 +4022,16 @@ conn_request_streams_grow_with_a_peer_that_uses_them_and_shrink_as_it_stops :: p
 	testing.expect_value(t, opened, FOLLOW_OPEN)
 	testing.expect_value(t, s.recv_streams, [2]u64{FOLLOW_REQUESTS, uni})
 	testing.expect_value(t, p.client.peer_bidi_streams, u64(FOLLOW_REQUESTS))
-	testing.expect(t, s.extension != nil, "a hundred streams without the extension")
-	testing.expect_value(t, budget.block_pool_out(&x.store.extensions), 1)
+	testing.expect_value(t, quic.credit_records(s), FOLLOW_REQUESTS + START_SERVER.uni)
+	testing.expect_value(t, s.page_count, 11)
+	testing.expect_value(t, budget.block_pool_out(&x.store.pages), 11)
 
 	follow_streams_finish(t, p, 0, FOLLOW_OPEN)
 	follow_quiet(t, p)
 	testing.expect_value(t, s.credit.reaped[0], u64(FOLLOW_OPEN))
 	testing.expect_value(t, s.recv_streams, [2]u64{FOLLOW_REQUESTS, uni})
-	testing.expect(t, s.extension != nil, "fifty streams without the extension")
+	testing.expect_value(t, quic.credit_records(s), FOLLOW_REQUESTS - FOLLOW_OPEN + START_SERVER.uni)
+	testing.expect_value(t, s.page_count, 5)
 
 	for index in FOLLOW_OPEN ..< FOLLOW_REQUESTS - START_SERVER.requests {
 		opened = index
@@ -4052,9 +4045,9 @@ conn_request_streams_grow_with_a_peer_that_uses_them_and_shrink_as_it_stops :: p
 	follow_quiet(t, p)
 	testing.expect_value(t, s.credit.reaped[0], u64(FOLLOW_REQUESTS - START_SERVER.requests))
 	testing.expect_value(t, s.recv_streams, [2]u64{FOLLOW_REQUESTS, uni})
-	testing.expect(t, s.extension == nil, "nine streams kept the extension")
+	testing.expect(t, s.page_count == 0, "nine streams kept a page")
 	testing.expect_value(t, test_shard_used(x.store), 0)
-	testing.expect_value(t, budget.block_pool_out(&x.store.extensions), 0)
+	testing.expect_value(t, budget.block_pool_out(&x.store.pages), 0)
 	testing.expect(t, quic.established(s) && s.fail_code == 0, "the streams closed the connection")
 }
 

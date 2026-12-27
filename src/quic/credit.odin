@@ -114,7 +114,7 @@ credit_opens :: proc(c: ^Connection, id: u64) -> bool {
 
 	reserved := id & 2 != 0 && c.opened[2 + int(c.role)] < c.credit.local_uni
 
-	return credit_records(c) + int(!reserved) <= buf_slots(c)
+	return stream_pages_take(c, credit_records(c) + int(!reserved))
 }
 
 credit_earned :: proc(c: ^Connection) -> u64 {
@@ -326,8 +326,7 @@ credit_opened :: proc(c: ^Connection, kind: int) {
 		step := min(CREDIT_STREAM_STEP, k.most.streams[kind] - allowed)
 		records := credit_records(c) + int(step)
 
-		if records > CONNECTION_STREAMS { return }
-		if records > STREAM_RESIDENT && !stream_extension_take(c) { return }
+		if !stream_pages_take(c, records) { return }
 
 		c.recv_streams[kind] += step
 		c.max_streams_dirty[kind] = true

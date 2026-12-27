@@ -95,7 +95,7 @@ H3_Request_Pools :: struct {
 	records:   budget.Sharded_Pool,
 	streams:   budget.Sharded_Pool,
 	connections: budget.Sharded_Pool,
-	extensions: budget.Sharded_Pool,
+	stream_pages: budget.Sharded_Pool,
 	post_handshakes: budget.Sharded_Pool,
 	flights:   budget.Sharded_Pool,
 	early_controls: budget.Sharded_Pool,
@@ -118,8 +118,8 @@ h3_request_pools_init :: proc(
 	streams: []u8,
 	connections: []u8,
 	connection_stride: int,
-	extensions: []u8,
-	extension_stride: int,
+	stream_pages: []u8,
+	stream_page_stride: int,
 	post_handshakes: []u8,
 	post_handshake_stride: int,
 	flights: []u8,
@@ -181,13 +181,13 @@ h3_request_pools_init :: proc(
 		)
 	}
 
-	if initialized == .None && len(extensions) > 0 {
+	if initialized == .None && len(stream_pages) > 0 {
 		initialized = budget.sharded_pool_init(
-			&p.extensions,
-			extensions,
-			extension_stride,
+			&p.stream_pages,
+			stream_pages,
+			stream_page_stride,
 			storage[4 * listeners:5 * listeners],
-			len(extensions) / extension_stride,
+			len(stream_pages) / stream_page_stride,
 		)
 	}
 
@@ -239,7 +239,7 @@ h3_request_pools_init :: proc(
 	}
 
 	p.counted = i64(len(requests) + len(records) + len(streams))
-	p.counted += i64(len(extensions) + len(post_handshakes))
+	p.counted += i64(len(stream_pages) + len(post_handshakes))
 	p.counted += i64(len(flights) + len(early_controls) + len(pendings))
 	sync.atomic_add(&gauge.shards[0].bytes, p.counted)
 	return nil
@@ -260,8 +260,8 @@ h3_request_pools_destroy :: proc(p: ^H3_Request_Pools) {
 		budget.sharded_pool_destroy(&p.connections)
 	}
 
-	if p.extensions.pools != nil {
-		budget.sharded_pool_destroy(&p.extensions)
+	if p.stream_pages.pools != nil {
+		budget.sharded_pool_destroy(&p.stream_pages)
 	}
 
 	if p.post_handshakes.pools != nil {
@@ -309,8 +309,8 @@ h3_request_pool_of :: proc(
 		}
 	}
 
-	if p.streams.pools != nil && p.extensions.pools != nil {
-		streams.extensions = &p.extensions.pools[shard]
+	if p.streams.pools != nil && p.stream_pages.pools != nil {
+		streams.pages = &p.stream_pages.pools[shard]
 	}
 
 	if p.streams.pools != nil && p.post_handshakes.pools != nil {

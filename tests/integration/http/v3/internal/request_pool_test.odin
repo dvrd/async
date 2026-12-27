@@ -18,8 +18,8 @@ Pool_Test_Blocks :: struct {
 	pool:    budget.Block_Pool,
 	records: budget.Block_Pool,
 	streams: budget.Block_Pool,
-	extensions: budget.Block_Pool,
-	extension_region: []u8,
+	pages:   budget.Block_Pool,
+	page_region: []u8,
 	connections: budget.Block_Pool,
 	connection_region: []u8,
 	flights: budget.Block_Pool,
@@ -31,7 +31,7 @@ Pool_Test_Blocks :: struct {
 }
 
 POOL_TEST_STREAM_BLOCKS :: 2048
-POOL_TEST_EXTENSIONS :: 4
+POOL_TEST_PAGES :: 4 * quic.STREAM_PAGES
 POOL_TEST_CONNECTIONS :: 4
 POOL_TEST_FLIGHTS :: 4
 POOL_TEST_RECORDS_PER_BLOCK :: 8
@@ -65,22 +65,15 @@ pool_test_blocks :: proc(
 	assert(budget.block_pool_init_fixed(&blocks.records, records, record_stride, record_count, nil) == .None)
 	stream_stride := quic.STREAM_STORE_STRIDE
 	assert(budget.block_pool_init_fixed(&blocks.streams, streams, stream_stride, stream_blocks, nil) == .None)
-	extension_bytes := pool_test_extension_bytes()
-	extensions, extensions_failed := mem.alloc_bytes(
-		POOL_TEST_EXTENSIONS * extension_bytes,
+	page_bytes := quic.stream_page_bytes()
+	pages, pages_failed := mem.alloc_bytes(
+		POOL_TEST_PAGES * page_bytes,
 		budget.BLOCK_ALIGNMENT,
 		runtime.heap_allocator(),
 	)
-	assert(extensions_failed == nil)
-	blocks.extension_region = extensions
-	extensions_made := budget.block_pool_init_fixed(
-		&blocks.extensions,
-		extensions,
-		extension_bytes,
-		POOL_TEST_EXTENSIONS,
-		nil,
-	)
-	assert(extensions_made == .None)
+	assert(pages_failed == nil)
+	blocks.page_region = pages
+	assert(budget.block_pool_init_fixed(&blocks.pages, pages, page_bytes, POOL_TEST_PAGES, nil) == .None)
 	connection_bytes := live_slot_bytes()
 	connections, connections_failed := mem.alloc_bytes(
 		live_connections * connection_bytes,
@@ -110,25 +103,19 @@ pool_test_blocks :: proc(
 	return blocks
 }
 
-pool_test_extension_bytes :: proc() -> int {
-	align := budget.BLOCK_ALIGNMENT
-
-	return (size_of(quic.Stream_Extension) + align - 1) &~ (align - 1)
-}
-
 pool_test_blocks_free :: proc(blocks: ^Pool_Test_Blocks) {
 	budget.block_pool_destroy(&blocks.pool)
 	budget.block_pool_destroy(&blocks.records)
 	budget.block_pool_destroy(&blocks.streams)
-	budget.block_pool_destroy(&blocks.extensions)
+	budget.block_pool_destroy(&blocks.pages)
 	budget.block_pool_destroy(&blocks.connections)
 	budget.block_pool_destroy(&blocks.flights)
 	sanitizer.address_unpoison(blocks.flight_region)
 	_ = mem.free_bytes(blocks.flight_region, runtime.heap_allocator())
 	sanitizer.address_unpoison(blocks.connection_region)
 	_ = mem.free_bytes(blocks.connection_region, runtime.heap_allocator())
-	sanitizer.address_unpoison(blocks.extension_region)
-	_ = mem.free_bytes(blocks.extension_region, runtime.heap_allocator())
+	sanitizer.address_unpoison(blocks.page_region)
+	_ = mem.free_bytes(blocks.page_region, runtime.heap_allocator())
 	sanitizer.address_unpoison(blocks.region)
 	sanitizer.address_unpoison(blocks.record_region)
 	sanitizer.address_unpoison(blocks.stream_region)
@@ -143,7 +130,7 @@ pool_test_handover :: proc(blocks: ^Pool_Test_Blocks) {
 		&blocks.pool,
 		&blocks.records,
 		&blocks.streams,
-		&blocks.extensions,
+		&blocks.pages,
 		&blocks.connections,
 		&blocks.flights,
 	}) {
@@ -171,7 +158,7 @@ pool_test_listen :: proc(
 		pool   = &blocks.streams,
 		base   = raw_data(blocks.stream_region),
 		blocks = POOL_TEST_STREAM_BLOCKS,
-		extensions = &blocks.extensions,
+		pages  = &blocks.pages,
 		flights = &blocks.flights,
 	}
 
@@ -319,7 +306,7 @@ h3_requests_allocate_nothing_once_warm :: proc(t: ^testing.T) {
 	)
 	testing.expect(t, budget.block_pool_out(&blocks.pool) <= REQUEST_STREAMS, "a block for each request in flight at most")
 	testing.expect(t, blocks.streams.stats.reused > 0, "the stream blocks did not come from the store")
-	testing.expect(t, blocks.extensions.stats.reused > 0, "the stream extensions did not come from the store")
+	testing.expect(t, blocks.pages.stats.reused > 0, "the pages of records did not come from the store")
 	testing.expect_value(t, budget.block_pool_out(&blocks.connections), 1)
 }
 
@@ -853,13 +840,13 @@ h3_a_client_is_allowed_more_streams_as_it_opens_them :: proc(t: ^testing.T) {
 	assert(peer != nil)
 	first := u64(START_REQUEST_STREAMS) + 1
 	testing.expect_value(t, peer.transport.recv_streams[0], first)
-	extensions := pool_test_empty(&blocks.extensions)
+	pages := pool_test_empty(&blocks.pages)
 	opened := credit_test_open(server, {c}, 1, 1 + CREDIT_TEST_OPEN)
 	testing.expect_value(t, u64(opened), first)
 	testing.expect_value(t, peer.transport.recv_streams[0], first)
 	alive := !peer.dead && quic.established(&peer.transport)
 	testing.expect(t, alive, "a client that may open no more streams lost its connection")
-	pool_test_refill(&blocks.extensions, &extensions)
+	pool_test_refill(&blocks.pages, &pages)
 
 	stopped := quic.stop_sending_with_error(&c.transport, 1 << 2, u64(Error_Code.H3_Request_Cancelled))
 	testing.expect_value(t, stopped, quic.Connection_Error.None)
@@ -876,7 +863,9 @@ h3_a_client_is_allowed_more_streams_as_it_opens_them :: proc(t: ^testing.T) {
 		open,
 	)
 	testing.expect_value(t, u64(c.transport.peer_bidi_streams), peer.transport.recv_streams[0])
-	testing.expect_value(t, budget.block_pool_out(&blocks.extensions), 1)
+	records := quic.credit_records(&peer.transport)
+	testing.expect_value(t, budget.block_pool_out(&blocks.pages), peer.transport.page_count)
+	testing.expect(t, quic.buf_slots(&peer.transport) - records < quic.STREAM_PAGE, "a page nobody needs")
 	testing.expect_value(t, budget.block_pool_out(&blocks.streams), 0)
 
 	pool_close(pool)
@@ -890,7 +879,7 @@ h3_a_client_is_allowed_more_streams_as_it_opens_them :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, budget.block_pool_out(&blocks.connections), 0)
 	testing.expect_value(t, budget.block_pool_out(&blocks.streams), 0)
-	testing.expect_value(t, budget.block_pool_out(&blocks.extensions), 0)
+	testing.expect_value(t, budget.block_pool_out(&blocks.pages), 0)
 }
 
 CLOSING_TEST_ACK_DELAY :: 16_383 * 1000
@@ -899,7 +888,7 @@ CLOSING_TEST_CONTROL :: 2
 closing_test_out :: proc(blocks: ^Pool_Test_Blocks) -> [3]int {
 	return {
 		budget.block_pool_out(&blocks.streams),
-		budget.block_pool_out(&blocks.extensions),
+		budget.block_pool_out(&blocks.pages),
 		budget.block_pool_out(&blocks.flights),
 	}
 }
@@ -1281,7 +1270,7 @@ h3_a_ticket_that_remembers_more_credit_carries_no_early_data :: proc(t: ^testing
 			pool       = &blocks.streams,
 			base       = raw_data(blocks.stream_region),
 			blocks     = POOL_TEST_STREAM_BLOCKS,
-			extensions = &blocks.extensions,
+			pages      = &blocks.pages,
 			flights    = &blocks.flights,
 		}
 		config.connection_pool = &blocks.connections

@@ -367,7 +367,7 @@ upload_site_store :: proc(blocks: ^Pool_Test_Blocks) -> Live_Config {
 		pool       = &blocks.streams,
 		base       = raw_data(blocks.stream_region),
 		blocks     = blocks.stream_blocks,
-		extensions = &blocks.extensions,
+		pages      = &blocks.pages,
 		flights    = &blocks.flights,
 	}
 	config.connection_pool = &blocks.connections

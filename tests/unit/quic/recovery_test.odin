@@ -1237,7 +1237,7 @@ alloc_stream_takes_the_lowest_inactive_stream :: proc(t: ^testing.T) {
 			for !h.st[at].active {
 				at = (at + 1) % len(h.st)
 			}
-			release_stream(m, &h.st[at])
+			release_stream(m, at)
 		}
 	}
 
@@ -1255,15 +1255,16 @@ recovery_init_clears_the_active_streams :: proc(t: ^testing.T) {
 }
 
 @(test)
-an_acknowledged_stream_packet_of_an_extension_slot_is_retired :: proc(t: ^testing.T) {
+an_acknowledged_stream_packet_of_a_page_s_slot_is_retired :: proc(t: ^testing.T) {
 	h: Unit_Hold
 	unit_boot(t, &h, .Client)
 	m := &h.m
 	testing.expect_value(t, recovery_confirm_handshake(m), Recovery_Error.None)
 	limits := Recovery_Limits{1000, 1000, 8, 1000, 1000, 8, 0}
 	testing.expect_value(t, recovery_configure(m, limits), Recovery_Error.None)
-	extension: [2]Recovery_Stream
-	m.streams_extension = extension[:]
+	page: Stream_Page
+	pages := [1]^Stream_Page{&page}
+	m.pages = pages[:]
 	dst: [1200]u8
 
 	for id := u64(0); id <= 16; id += 4 {
@@ -1280,12 +1281,12 @@ an_acknowledged_stream_packet_of_an_extension_slot_is_retired :: proc(t: ^testin
 
 	testing.expect_value(t, find_stream(m, 16), len(h.st))
 	testing.expect_value(t, h.ap[4].stream_slot, len(h.st))
-	testing.expect_value(t, extension[0].packets, u8(1))
-	testing.expect_value(t, extension[0].send_retained, 10)
+	testing.expect_value(t, page.model[0].packets, u8(1))
+	testing.expect_value(t, page.model[0].send_retained, 10)
 	_, ae := recovery_acknowledge(m, 20, .Application, 4, 4, 0, false, 0, nil)
 	testing.expect_value(t, ae, Recovery_Error.None)
-	testing.expect_value(t, extension[0].packets, u8(0))
-	testing.expect_value(t, extension[0].send_retained, 0)
-	testing.expect_value(t, extension[0].acked, u64(10))
+	testing.expect_value(t, page.model[0].packets, u8(0))
+	testing.expect_value(t, page.model[0].send_retained, 0)
+	testing.expect_value(t, page.model[0].acked, u64(10))
 	testing.expect(t, recovery_audit(m))
 }

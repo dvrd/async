@@ -32,7 +32,7 @@ SERVER_WS_SESSION_SHARE_PERCENT :: 5
 
 SERVER_QUIC_STREAM_SHARE_PERCENT :: 12
 
-SERVER_QUIC_EXTENSION_SHARE_PERCENT :: 2
+SERVER_QUIC_PAGE_SHARE_PERCENT :: 2
 
 SERVER_H3_CONNECTIONS_PER_FLIGHT :: 16
 SERVER_H3_CONNECTIONS_PER_POST_HANDSHAKE :: 64
@@ -57,7 +57,7 @@ SERVER_H3_PLAN_PERCENT :: 88
 		SERVER_CONNECTION_SHARE_PERCENT +
 		SERVER_WS_SESSION_SHARE_PERCENT +
 		SERVER_QUIC_STREAM_SHARE_PERCENT +
-		SERVER_QUIC_EXTENSION_SHARE_PERCENT +
+		SERVER_QUIC_PAGE_SHARE_PERCENT +
 		SERVER_H2_PAIR_SHARE_PERCENT +
 		SERVER_H2_BUFFER_SHARE_PERCENT +
 		SERVER_H2_EXTENSION_SHARE_PERCENT <=
@@ -82,7 +82,7 @@ SERVER_POOL_WS_SESSION :: 8
 SERVER_POOL_QUIC_STREAM :: 9
 SERVER_POOL_H2_PAIR :: 10
 SERVER_POOL_H3_CONNECTION :: 11
-SERVER_POOL_QUIC_EXTENSION :: 12
+SERVER_POOL_QUIC_PAGE :: 12
 SERVER_POOL_QUIC_POST_HANDSHAKE :: 13
 SERVER_POOL_QUIC_FLIGHT :: 14
 SERVER_POOL_QUIC_EARLY_CONTROL :: 15
@@ -98,7 +98,7 @@ SERVER_MIN_TLS_PER_SHARE :: 1
 SERVER_MIN_H1_BUFFERS_PER_SHARE :: 3
 SERVER_MIN_WS_SESSIONS :: 1
 SERVER_MIN_QUIC_STREAMS_PER_SHARE :: 4 * quic.STREAM_STORE_SHARE
-SERVER_MIN_QUIC_EXTENSIONS_PER_SHARE :: 1
+SERVER_MIN_QUIC_PAGES_PER_SHARE :: quic.STREAM_PAGES
 SERVER_MIN_QUIC_POST_HANDSHAKES_PER_SHARE :: 1
 SERVER_MIN_QUIC_FLIGHTS_PER_SHARE :: 4
 SERVER_MIN_QUIC_EARLY_CONTROLS_PER_SHARE :: 1
@@ -260,8 +260,8 @@ server_h3_request_bytes :: proc(needs: Server_Memory_Shape) -> int {
 	return needs.h3_block_bytes + SERVER_H3_STREAMS_PER_REQUEST * http3.STREAM_RECORD_BYTES
 }
 
-server_quic_extension_bytes :: proc() -> int {
-	return server_block_round(size_of(quic.Stream_Extension))
+server_quic_page_bytes :: proc() -> int {
+	return server_block_round(size_of(quic.Stream_Page))
 }
 
 server_quic_post_handshake_bytes :: proc() -> int {
@@ -318,7 +318,7 @@ server_memory_shares :: proc(needs: Server_Memory_Shape) -> i64 {
 	if .HTTP3 in needs.protocols {
 		shares += SERVER_H3_SHARE_PERCENT
 		shares += SERVER_QUIC_STREAM_SHARE_PERCENT
-		shares += SERVER_QUIC_EXTENSION_SHARE_PERCENT
+		shares += SERVER_QUIC_PAGE_SHARE_PERCENT
 	}
 
 	if needs.tls && needs.protocols & { .HTTP1, .HTTP2 } != {} {
@@ -427,12 +427,12 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 		sharded = true,
 	}
 
-	h3_connections, quic_extensions := 0, 0
+	h3_connections, quic_pages := 0, 0
 
 	if .HTTP3 in needs.protocols {
 		h3_connections = needs.h3_connections
-		share := rest / 100 * SERVER_QUIC_EXTENSION_SHARE_PERCENT
-		quic_extensions = int(share / i64(server_quic_extension_bytes()))
+		share := rest / 100 * SERVER_QUIC_PAGE_SHARE_PERCENT
+		quic_pages = int(share / i64(server_quic_page_bytes()))
 	}
 
 	plan.specs[SERVER_POOL_H3_CONNECTION] = {
@@ -443,10 +443,10 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 		on_demand = true,
 	}
 
-	plan.specs[SERVER_POOL_QUIC_EXTENSION] = {
-		name    = "quic.stream_extension",
-		stride  = server_quic_extension_bytes(),
-		count   = quic_extensions,
+	plan.specs[SERVER_POOL_QUIC_PAGE] = {
+		name    = "quic.stream_page",
+		stride  = server_quic_page_bytes(),
+		count   = quic_pages,
 		align   = budget.BLOCK_ALIGNMENT,
 		sharded = true,
 	}
@@ -758,9 +758,9 @@ server_memory_plan_enough :: proc(plan: Server_Memory_Plan, needs: Server_Memory
 
 		if h3 / shares < SERVER_MIN_H3_PER_SHARE do return false
 		if streams / shares < SERVER_MIN_QUIC_STREAMS_PER_SHARE do return false
-		extensions := plan.specs[SERVER_POOL_QUIC_EXTENSION].count
+		pages := plan.specs[SERVER_POOL_QUIC_PAGE].count
 
-		if extensions / shares < SERVER_MIN_QUIC_EXTENSIONS_PER_SHARE do return false
+		if pages / shares < SERVER_MIN_QUIC_PAGES_PER_SHARE do return false
 		post_handshakes := plan.specs[SERVER_POOL_QUIC_POST_HANDSHAKE].count
 
 		if post_handshakes / shares < SERVER_MIN_QUIC_POST_HANDSHAKES_PER_SHARE do return false
@@ -897,7 +897,7 @@ server_memory :: proc(s: ^Server) -> Server_Memory {
 		SERVER_POOL_QUIC_STREAM   = &s._h3_requests.streams,
 		SERVER_POOL_H2_PAIR       = &s._blocks.pairs,
 		SERVER_POOL_H3_CONNECTION = &s._h3_requests.connections,
-		SERVER_POOL_QUIC_EXTENSION = &s._h3_requests.extensions,
+		SERVER_POOL_QUIC_PAGE = &s._h3_requests.stream_pages,
 		SERVER_POOL_QUIC_POST_HANDSHAKE = &s._h3_requests.post_handshakes,
 		SERVER_POOL_QUIC_FLIGHT = &s._h3_requests.flights,
 		SERVER_POOL_QUIC_EARLY_CONTROL = &s._h3_requests.early_controls,
@@ -971,8 +971,8 @@ server_memory_begin :: proc(s: ^Server, workers: int) -> Error {
 			budget.region_slice(&s._region, plan, SERVER_POOL_QUIC_STREAM),
 			budget.region_slice(&s._region, plan, SERVER_POOL_H3_CONNECTION),
 			plan.specs[SERVER_POOL_H3_CONNECTION].stride,
-			budget.region_slice(&s._region, plan, SERVER_POOL_QUIC_EXTENSION),
-			plan.specs[SERVER_POOL_QUIC_EXTENSION].stride,
+			budget.region_slice(&s._region, plan, SERVER_POOL_QUIC_PAGE),
+			plan.specs[SERVER_POOL_QUIC_PAGE].stride,
 			budget.region_slice(&s._region, plan, SERVER_POOL_QUIC_POST_HANDSHAKE),
 			plan.specs[SERVER_POOL_QUIC_POST_HANDSHAKE].stride,
 			budget.region_slice(&s._region, plan, SERVER_POOL_QUIC_FLIGHT),

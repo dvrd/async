@@ -150,7 +150,7 @@ Recovery :: struct {
 	order_slot:               [3][K_MAX_PACKETS_PER_SPACE]u8,
 	order_n:                  [3]int,
 	streams:                  []Recovery_Stream,
-	streams_extension:        []Recovery_Stream,
+	pages:                    []^Stream_Page,
 	streams_limit:            int,
 	extend:                   proc(m: ^Recovery) -> bool,
 	packets_take:             proc(m: ^Recovery) -> bool,
@@ -360,7 +360,7 @@ recovery_init :: proc(
 	m.packets[1] = handshake_packets
 	m.packets[2] = application_packets
 	m.streams = streams
-	m.streams_extension = nil
+	m.pages = nil
 	m.streams_limit = len(streams)
 	m.stream_active = {}
 	m.packet_active = {}
@@ -369,7 +369,7 @@ recovery_init :: proc(
 }
 
 stream_slots :: #force_inline proc(m: ^Recovery) -> int {
-	return len(m.streams) + len(m.streams_extension)
+	return len(m.streams) + len(m.pages) * STREAM_PAGE
 }
 
 stream_at :: #force_inline proc(m: ^Recovery, slot: int) -> ^Recovery_Stream {
@@ -377,23 +377,9 @@ stream_at :: #force_inline proc(m: ^Recovery, slot: int) -> ^Recovery_Stream {
 		return &m.streams[slot]
 	}
 
-	return &m.streams_extension[slot - len(m.streams)]
-}
+	paged := slot - len(m.streams)
 
-stream_slot_of :: proc(m: ^Recovery, s: ^Recovery_Stream) -> int {
-	at := uintptr(s)
-	resident := uintptr(raw_data(m.streams))
-
-	if at >= resident && at < resident + uintptr(len(m.streams) * size_of(Recovery_Stream)) {
-		return int((at - resident) / size_of(Recovery_Stream))
-	}
-
-	extension := uintptr(raw_data(m.streams_extension))
-	assert(at >= extension)
-	slot := int((at - extension) / size_of(Recovery_Stream))
-	assert(slot < len(m.streams_extension))
-
-	return len(m.streams) + slot
+	return &m.pages[paged / STREAM_PAGE].model[paged % STREAM_PAGE]
 }
 
 recovery_destroy :: proc(m: ^Recovery) {

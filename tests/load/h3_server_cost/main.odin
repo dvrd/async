@@ -653,7 +653,7 @@ micro_live :: proc(k: int, phases: bool) -> ^http3.Live {
 
 micro_live_free :: proc(p: ^http3.Live) {
 	http3.live_slots_free(p)
-	quic.stream_extension_give(&p.transport)
+	quic.stream_pages_give(&p.transport)
 	free(p)
 }
 

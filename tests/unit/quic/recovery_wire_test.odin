@@ -1,5 +1,6 @@
 package quic
 
+import "core:mem"
 import "core:testing"
 
 @(test)
@@ -97,6 +98,11 @@ emit_and_receive_refuse_an_uninitialised_model :: proc(t: ^testing.T) {
 	testing.expect(t, cid_equal(h.m.peer_cid[:h.m.peer_cid_len], []u8{2}))
 	testing.expect(t, !cid_equal(h.m.peer_cid[:h.m.peer_cid_len], []u8{2, 0}))
 	testing.expect(t, storage_alias(&h.m, mem_bytes_of(&h.ip[0])))
+	page: Stream_Page
+	pages := [1]^Stream_Page{&page}
+	testing.expect(t, !storage_alias(&h.m, mem.ptr_to_bytes(&page.model[7])))
+	h.m.pages = pages[:]
+	testing.expect(t, storage_alias(&h.m, mem.ptr_to_bytes(&page.model[7])))
 	testing.expect(t, !storage_alias(&h.m, buf[:]))
 	testing.expect(t, !storage_alias(&h.m, nil))
 	testing.expect_value(t, free_packet(&h.m, 0), 0)

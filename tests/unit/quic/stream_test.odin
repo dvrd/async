@@ -354,12 +354,13 @@ stream_pool_acknowledgment_and_retry_bits_stay_disjoint :: proc(t: ^testing.T) {
 	testing.expect_value(t, win_run(c, b, .Send, .Retry, 1090, 166, false), 40)
 	testing.expect_value(t, send_ack(c, b, 1000, 256), 216)
 	testing.expect(t, b.n == 0 && b.send_base == 1256 && p.held[.Send] == 0)
-	testing.expect(t, stream_extension_take(c))
+	testing.expect(t, stream_pages_take(c, CONNECTION_STREAMS))
 
 	for record in 0 ..< buf_slots(c) {
 		r := buf_at(c, record)
 		r^ = {
 			used      = true,
+			slot      = u8(record),
 			send_base = 77,
 			recv_base = 131,
 		}
@@ -2292,8 +2293,8 @@ used_step_walks_the_used_records_in_round_robin_order :: proc(t: ^testing.T) {
 	state := rand.create(20261216)
 	context.random_generator = rand.default_random_generator(&state)
 	c.streams.allocator = context.allocator
-	testing.expect(t, stream_extension_take(c))
-	defer stream_extension_give(c)
+	testing.expect(t, stream_pages_take(c, CONNECTION_STREAMS))
+	defer stream_pages_give(c)
 	n := CONNECTION_STREAMS
 
 	for round in 0 ..< 400 {
@@ -2380,16 +2381,16 @@ journal_bits_follow_the_entries :: proc(t: ^testing.T) {
 }
 
 Store_Fixture :: struct {
-	blocks, extensions:             budget.Block_Pool,
-	region, extensions_region, own: []u8,
-	windows:                        Stream_Windows,
-	refused:                        u64,
-	c:                              ^Connection,
+	blocks, pages:             budget.Block_Pool,
+	region, pages_region, own: []u8,
+	windows:                   Stream_Windows,
+	refused:                   u64,
+	c:                         ^Connection,
 }
 
 STORE_WINDOW :: 64 * POOL_BLOCK
 
-store_fixture :: proc(f: ^Store_Fixture, blocks: int, extensions := 0) {
+store_fixture :: proc(f: ^Store_Fixture, blocks: int, pages := 0) {
 	f.region = store_fixture_region(blocks * STREAM_STORE_STRIDE)
 	f.own = store_fixture_region(STREAM_STORE_STRIDE)
 	made := budget.block_pool_init_fixed(&f.blocks, f.region, STREAM_STORE_STRIDE, blocks, nil)
@@ -2403,15 +2404,15 @@ store_fixture :: proc(f: ^Store_Fixture, blocks: int, extensions := 0) {
 	}
 	f.c = new(Connection)
 
-	if extensions == 0 {
+	if pages == 0 {
 		return
 	}
 
-	stride := stream_extension_bytes()
-	f.extensions_region = store_fixture_region(extensions * stride)
-	made = budget.block_pool_init_fixed(&f.extensions, f.extensions_region, stride, extensions, nil)
+	stride := stream_page_bytes()
+	f.pages_region = store_fixture_region(pages * stride)
+	made = budget.block_pool_init_fixed(&f.pages, f.pages_region, stride, pages, nil)
 	assert(made == .None)
-	f.windows.store.extensions = &f.extensions
+	f.windows.store.pages = &f.pages
 }
 
 store_fixture_region :: proc(bytes: int) -> []u8 {
@@ -2425,11 +2426,11 @@ store_fixture_destroy :: proc(f: ^Store_Fixture) {
 	free(f.c)
 	budget.block_pool_destroy(&f.blocks)
 
-	if f.extensions_region != nil {
-		budget.block_pool_destroy(&f.extensions)
+	if f.pages_region != nil {
+		budget.block_pool_destroy(&f.pages)
 	}
 
-	for region in ([3][]u8{f.region, f.own, f.extensions_region}) {
+	for region in ([3][]u8{f.region, f.own, f.pages_region}) {
 		sanitizer.address_unpoison(region)
 		_ = mem.free_bytes(region)
 	}
@@ -2673,8 +2674,8 @@ stream_pool_refuses_a_store_and_a_block_that_cannot_work :: proc(t: ^testing.T) 
 	windows.store.base = nil
 	refused(t, &f, windows, "a store without its memory")
 	windows = f.windows
-	windows.store.extensions = &f.blocks
-	refused(t, &f, windows, "extensions that hold no records")
+	windows.store.pages = &f.blocks
+	refused(t, &f, windows, "pages that hold no records")
 }
 
 @(test)
@@ -2721,12 +2722,12 @@ stream_need_counts_the_blocks_and_the_table_a_frame_takes :: proc(t: ^testing.T)
 @(test)
 a_closed_connection_that_releases_its_streams_holds_no_shared_part :: proc(t: ^testing.T) {
 	f: Store_Fixture
-	store_fixture(&f, 40 * STREAM_STORE_SHARE, 1)
+	store_fixture(&f, 40 * STREAM_STORE_SHARE, STREAM_PAGES)
 	defer store_fixture_destroy(&f)
 	c := f.c
 	testing.expect_value(t, pool_setup(c, f.windows, 4096), Connection_Error.None)
 	testing.expect_value(t, budget.block_pool_out(&f.blocks), 0)
-	testing.expect(t, stream_extension_take(c))
+	testing.expect(t, stream_pages_take(c, CONNECTION_STREAMS))
 	octets: [6000]u8 = 0xa5
 
 	for slot in ([2]int{0, CONNECTION_STREAMS - 1}) {
@@ -2740,14 +2741,14 @@ a_closed_connection_that_releases_its_streams_holds_no_shared_part :: proc(t: ^t
 	}
 
 	testing.expect_value(t, budget.block_pool_out(&f.blocks), 2 * (6 + 1))
-	testing.expect_value(t, budget.block_pool_out(&f.extensions), 1)
+	testing.expect_value(t, budget.block_pool_out(&f.pages), STREAM_PAGES)
 	release_all(&c.model)
 
 	for _ in 0 ..< 2 {
 		connection_release_streams(c)
 		testing.expect_value(t, budget.block_pool_out(&f.blocks), 0)
-		testing.expect_value(t, budget.block_pool_out(&f.extensions), 0)
-		testing.expect(t, c.extension == nil && c.used_count == 0 && c.used_mask == {})
+		testing.expect_value(t, budget.block_pool_out(&f.pages), 0)
+		testing.expect(t, c.page_count == 0 && c.used_count == 0 && c.used_mask == {})
 		testing.expect(t, !c.bufs[0].used, "a record outlived its blocks")
 	}
 
@@ -2844,7 +2845,7 @@ stream_blocks_are_wiped_up_to_their_highest_write :: proc(t: ^testing.T) {
 	testing.expect_value(t, pool_setup(c, windows, 1 << 20), Connection_Error.None)
 	defer pool_release(c)
 	b := &c.bufs[3]
-	b.used = true
+	b.used, b.slot = true, 3
 	block := u64(POOL_BLOCK)
 	data: [300]u8
 	for &v, i in data {

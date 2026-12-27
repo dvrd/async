@@ -445,7 +445,7 @@ server_memory_plan_sets_a_slot_aside_per_h3_connection :: proc(t: ^testing.T) {
 	plan := server_memory_plan(required, needs)
 	testing.expect_value(t, plan.shortfall_bytes, i64(0))
 	testing.expect_value(t, plan.specs[SERVER_POOL_H3_CONNECTION].count, 100_000)
-	testing.expect(t, plan.specs[SERVER_POOL_QUIC_EXTENSION].count > 0, "extensions are planned")
+	testing.expect(t, plan.specs[SERVER_POOL_QUIC_PAGE].count > 0, "pages of stream records are planned")
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_FLIGHT].count, flights)
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_POST_HANDSHAKE].count, post_handshakes)
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_EARLY_CONTROL].count, early_controls)
@@ -464,11 +464,11 @@ server_memory_plan_sets_a_slot_aside_per_h3_connection :: proc(t: ^testing.T) {
 }
 
 when ODIN_ARCH == .amd64 {
-	MEMORY_PIN_LIVE :: 35_536
-	MEMORY_PIN_CONNECTION :: 28_816
+	MEMORY_PIN_LIVE :: 35_648
+	MEMORY_PIN_CONNECTION :: 28_928
 } else {
-	MEMORY_PIN_LIVE :: 36_048
-	MEMORY_PIN_CONNECTION :: 29_328
+	MEMORY_PIN_LIVE :: 36_160
+	MEMORY_PIN_CONNECTION :: 29_440
 }
 
 memory_pin_shape :: proc(http3: H3_Server_Config) -> Server_Memory_Shape {
@@ -487,7 +487,7 @@ server_memory_pins_the_sizes_an_h3_connection_is_planned_from :: proc(t: ^testin
 	testing.expect_value(t, size_of(http3.Live), MEMORY_PIN_LIVE)
 	testing.expect_value(t, size_of(quic.Connection), MEMORY_PIN_CONNECTION)
 	testing.expect_value(t, size_of(quic.Connection_Flight), 20_992)
-	testing.expect_value(t, size_of(quic.Stream_Extension), 53_312)
+	testing.expect_value(t, size_of(quic.Stream_Page), 3_136)
 	testing.expect_value(t, quic.STREAM_STORE_STRIDE, 1_280)
 	live := server_h3_connection_bytes()
 	slot := server_h3_slot_bytes()
@@ -503,8 +503,8 @@ server_memory_pins_the_sizes_an_h3_connection_is_planned_from :: proc(t: ^testin
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_STREAM].count, lendable)
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_FLIGHT].count, 63)
 	when ODIN_ARCH != .amd64 {
-		testing.expect_value(t, lendable, 96_731)
-		testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_EXTENSION].count, 387)
+		testing.expect_value(t, lendable, 96_725)
+		testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_PAGE].count, 6_579)
 	}
 }
 
