@@ -315,6 +315,44 @@ server_memory_derived_connections_cover_their_footprint :: proc(t: ^testing.T) {
 	}
 }
 
+@(test)
+server_memory_plan_never_takes_from_a_pool_when_the_limit_grows :: proc(t: ^testing.T) {
+	SCANNED :: 4 * mem.Megabyte
+	STEP :: 100
+
+	for protocols in MEMORY_PROTOCOL_SETS {
+		for workers in ([]int{1, 4}) {
+			needs := memory_full_shape(protocols, workers, 64, 1000)
+			least := server_memory_required(needs)
+			testing.expectf(t, !server_memory_enough_at(least - 1, needs), "%v: %d is not the least", protocols, least)
+			before := server_memory_plan_counts(least, needs)
+
+			for limit := least + STEP; limit < least + SCANNED; limit += STEP {
+				plan := server_memory_plan_counts(limit, needs)
+				enough := server_memory_plan_enough(plan, needs)
+
+				if !testing.expectf(t, enough, "%v %d workers: %d is enough and %d is not", protocols, workers, least, limit) {
+					break
+				}
+
+				shrunk := false
+
+				for spec, i in plan.specs {
+					kept := spec.count >= before.specs[i].count
+					testing.expectf(t, kept, "%v: %s goes from %d to %d at %d", protocols, spec.name, before.specs[i].count, spec.count, limit)
+					shrunk = shrunk || !kept
+				}
+
+				if shrunk {
+					break
+				}
+
+				before = plan
+			}
+		}
+	}
+}
+
 MEMORY_PROTOCOL_SETS :: [?]bit_set[Protocol]{{.HTTP1}, {.HTTP2}, {.HTTP1, .HTTP2}, {.HTTP3}, {.HTTP1, .HTTP2, .HTTP3}}
 
 memory_full_shape :: proc(protocols: bit_set[Protocol], workers, connections, h3_connections: int) -> Server_Memory_Shape {
@@ -467,7 +505,7 @@ server_memory_plan_sets_a_slot_aside_per_h3_connection :: proc(t: ^testing.T) {
 MEMORY_PIN_LIVE :: 25_520
 MEMORY_PIN_CONNECTION :: 18_792
 MEMORY_PIN_KEY_SLOT :: 6_656 when ODIN_ARCH == .amd64 else 7_168
-MEMORY_PIN_LEAST_REST :: 11_084_800 when ODIN_ARCH == .amd64 else 11_136_000
+MEMORY_PIN_LEAST_REST :: 11_520_000
 
 memory_pin_shape :: proc(http3: H3_Server_Config) -> Server_Memory_Shape {
 	settings := Server_Config {

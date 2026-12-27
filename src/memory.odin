@@ -381,6 +381,7 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 	if needs.protocols & { .HTTP1, .HTTP2, .HTTP3 } != {} {
 		request = rest / 100 * SERVER_REQUEST_SHARE_PERCENT
 		large = request / 100 * SERVER_LARGE_SHARE_PERCENT
+		large += request % 100 * SERVER_LARGE_SHARE_PERCENT / 100
 	}
 
 	plan.specs[SERVER_POOL_REQUEST_BLOCK] = {
@@ -442,10 +443,11 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 	if .HTTP3 in needs.protocols {
 		h3_connections = needs.h3_connections
 		slot := i64(server_quic_key_slot_bytes())
-		quic_keys = int(rest / 100 * SERVER_QUIC_KEY_SHARE_PERCENT / slot)
-		quic_keys = min(quic_keys, max(h3_connections, needs.workers + 1))
-		share := rest / 100 * SERVER_QUIC_PAGE_SHARE_PERCENT - i64(quic_keys) * slot
-		quic_pages = int(share / i64(server_quic_page_bytes()))
+		most := i64(max(h3_connections, needs.workers + 1)) * slot
+		keys := min(rest / 100 * SERVER_QUIC_KEY_SHARE_PERCENT, most)
+		pages := rest / 100 * SERVER_QUIC_PAGE_SHARE_PERCENT - keys
+		quic_keys = int(keys / slot)
+		quic_pages = int(pages / i64(server_quic_page_bytes()))
 	}
 
 	plan.specs[SERVER_POOL_H3_CONNECTION] = {
