@@ -3219,6 +3219,40 @@ conn_lost_close_is_resent_on_peer_packets :: proc(t: ^testing.T) {
 }
 
 @(test)
+conn_a_lost_close_is_resent_unchanged_at_every_level :: proc(t: ^testing.T) {
+	for space in quic.Space {
+		p := open_pair(t, wide_limits(), false)
+		defer close_pair(p)
+
+		switch space {
+		case .Initial:
+			_, e := post(p, p.client, {drop = true})
+			testing.expect_value(t, e, quic.Connection_Error.None)
+		case .Handshake:
+			half_handshake(t, p)
+		case .Application:
+			settle(t, p)
+		}
+
+		testing.expect_value(t, quic.close(p.client), quic.Connection_Error.None)
+		sent, again: [quic.CONNECTION_MAX_DATAGRAM]u8
+		n, e := quic.pump(p.client, us(p.link.now), sent[:])
+		testing.expect_value(t, e, quic.Connection_Error.None)
+		testing.expect_value(t, p.client.phase, quic.Connection_Phase.Draining)
+		testing.expectf(t, (n == 1200) == (space == .Initial), "a close of %d octets at %v", n, space)
+		testing.expect(t, space == .Initial || n <= quic.CLOSING_PACKET_MAX)
+		late := [?]u8{0x40, 1, 2, 3, 4, 5, 6, 7}
+		testing.expect_value(t, quic.ingest(p.client, us(p.link.now), 2, late[:]), quic.Connection_Error.None)
+		m, re := quic.pump(p.client, us(p.link.now), again[:])
+		testing.expect_value(t, re, quic.Connection_Error.None)
+		testing.expectf(t, m == n && sent == again, "%v: %d octets again for %d", space, m, n)
+		quic.cancel(p.client)
+		testing.expect(t, p.client.closing_packet == {}, "a cancelled connection kept its close")
+		testing.expect(t, p.client.spaces.closing_packet == {}, "a cancelled connection kept its Initial close")
+	}
+}
+
+@(test)
 conn_failed_connection_resends_its_lost_close :: proc(t: ^testing.T) {
 	p := open_pair(t, wide_limits(), false)
 	defer close_pair(p)

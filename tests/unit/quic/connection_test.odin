@@ -1041,6 +1041,22 @@ scratch_takes_buffers_only_as_needed :: proc(t: ^testing.T) {
 }
 
 @(test)
+the_largest_close_past_the_initial_level_fits_a_connection :: proc(t: ^testing.T) {
+	frame: [CLOSING_FRAME_MAX]u8
+	n, ok := encode_close(frame[:], 0, 1 << 62 - 1)
+	testing.expect(t, ok && n == CLOSING_FRAME_MAX)
+	c := new(Connection)
+	defer free(c)
+	c.peer_cid_len, c.model.peer_cid_len = CID_CAP, CID_CAP
+	c.local_cid_len, c.model.local_cid_len = CID_CAP, CID_CAP
+	long := send_header_len(c, .Handshake, 4, n)
+	testing.expect_value(t, long + n + 16, CLOSING_PACKET_MAX)
+	c.hs.have_one_rtt = true
+	short := send_header_len(c, .Application, 4, n)
+	testing.expect(t, short > CID_CAP && short + n + 16 < CLOSING_PACKET_MAX)
+}
+
+@(test)
 handshake_crypto_after_release_is_dropped :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)

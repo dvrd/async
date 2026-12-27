@@ -26,8 +26,9 @@ CONNECTION_PACKETS :: 64
 CONNECTION_CRYPTO_BYTES :: 2048
 CONNECTION_MAX_DATAGRAM :: K_MAX_DATAGRAM
 CONNECTION_MAX_RECEIVE :: 4096
-CLOSING_DATAGRAM_MAX :: K_MIN_INITIAL_DATAGRAM
 CID_CAP :: 20
+CLOSING_FRAME_MAX :: 11
+CLOSING_PACKET_MAX :: 1 + 4 + 2 * (1 + CID_CAP) + 1 + 4 + CLOSING_FRAME_MAX + 16
 
 SCRATCH_BUFFERS :: 5
 
@@ -290,7 +291,7 @@ Connection :: struct {
 	cancelled:                                   bool,
 	force_probe:                                 bool,
 	draining_until:                              i64,
-	closing_packet:                              [CLOSING_DATAGRAM_MAX]u8,
+	closing_packet:                              [CLOSING_PACKET_MAX]u8,
 	closing_len:                                 int,
 	closing_received:                            int,
 	closing_due:                                 bool,
@@ -479,6 +480,7 @@ Handshake_Spaces :: struct {
 	handshake_pkts: [CONNECTION_PACKETS]Recovery_Packet,
 	crypto_mem:     [3][CONNECTION_CRYPTO_BYTES]u8,
 	levels:         Handshake_Levels,
+	closing_packet: [K_MIN_INITIAL_DATAGRAM]u8,
 }
 
 spaces_take :: proc(c: ^Connection, allocator: mem.Allocator) -> bool {
@@ -2453,7 +2455,16 @@ closing_resend :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, bool) {
 	}
 
 	c.output_eliciting = false
-	return copy(dst, c.closing_packet[:c.closing_len]), true
+	return copy(dst, closing_octets(c)), true
+}
+
+closing_octets :: proc(c: ^Connection) -> []u8 {
+	if c.closing_len <= len(c.closing_packet) {
+		return c.closing_packet[:c.closing_len]
+	}
+
+	assert(c.spaces != nil, "a connection past its handshake sent a long CONNECTION_CLOSE")
+	return c.spaces.closing_packet[:c.closing_len]
 }
 
 closing_end :: proc(c: ^Connection) {
@@ -2462,10 +2473,8 @@ closing_end :: proc(c: ^Connection) {
 }
 
 closing_wipe :: proc(c: ^Connection) {
-	if c.closing_len > 0 {
-		crypto.zero_explicit(&c.closing_packet, c.closing_len)
-	}
-
+	octets := closing_octets(c)
+	crypto.zero_explicit(raw_data(octets), len(octets))
 	c.closing_len = 0
 }
 
@@ -3264,7 +3273,7 @@ send_close_with :: proc(
 		connection_close = true,
 	}
 
-	frame: [32]u8
+	frame: [CLOSING_FRAME_MAX]u8
 	at, ok := encode_close(frame[:], 0, 0 if application else code)
 
 	if application {
@@ -3289,8 +3298,8 @@ send_close_with :: proc(
 	sync_tx(c)
 	flight_settle(c)
 	closing_wipe(c)
-	assert(n <= len(c.closing_packet))
-	c.closing_len = copy(c.closing_packet[:], dst[:n])
+	c.closing_len = n
+	copy(closing_octets(c), dst[:n])
 	c.closing_received = 0
 	c.closing_due = false
 	if c.phase == .Failed {

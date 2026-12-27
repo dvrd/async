@@ -101,6 +101,7 @@ A connection carried the whole record of its handshake for as long as it lived: 
 
 - **Hosts check:** nothing in code through `server_begin`.
 - For a host that drives `shared:async/quic` itself: `handshake_init` takes a `^Handshake_Levels` after the `Handshake`. The keys of both levels, the secret and the CRYPTO buffers are in it; `h.initial`, `h.handshake_read` and the other names still reach them. A client's connection goes on using it after `adopt_established`, so it has to live as long as the connection; a server's connection does not (`c.hs.levels` is nil). `handshake_save` and `handshake_copy` copy a handshake with its levels. `Handshake.zero_rtt` takes the place of `zero_rtt_write` and `zero_rtt_read`: a client only writes with it, a server only reads. `connection_release_crypto` is gone.
+- The CONNECTION_CLOSE a closed connection repeats was kept in 1,200 octets of every connection. Only an Initial packet is that long, and a connection that sends one still has its handshake: the packet is kept there, and `Connection.closing_packet` holds the 79 octets any other close can take (`CLOSING_PACKET_MAX`, in place of `CLOSING_DATAGRAM_MAX`).
 
 ### A memory plan with HTTP/3 leaves the heap its part of `memory_limit`
 
