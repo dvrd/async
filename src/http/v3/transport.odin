@@ -921,10 +921,12 @@ initial_packet_authenticated :: proc(packet: []u8, datagram_size: int) -> bool {
 	if len(packet) - view.packet_number_offset < INITIAL_PROTECTED_LEAST { return false }
 
 	handshake: quic.Handshake
+	levels: quic.Handshake_Levels
 	buffers: [3][1]u8
 
 	if quic.handshake_init(
 		&handshake,
+		&levels,
 		.Server,
 		[]string{ "h3" },
 		buffers[0][:],
@@ -2187,6 +2189,7 @@ client_receive_retry :: proc(c: ^Client, packet: []u8, view: quic.Packet_View) -
 	quic.handshake_fail(&c.hs)
 	if quic.handshake_init(
 		   &c.hs,
+		   &c.levels,
 		   .Client,
 		   []string{ "h3" },
 		   c.crypto_buf[0][:],
@@ -2718,7 +2721,7 @@ client_early_retry :: proc(c: ^Client) -> bool {
 		return true
 	}
 
-	c.hs.zero_rtt_write = c.transport.hs.zero_rtt_write
+	c.hs.zero_rtt = c.transport.hs.zero_rtt
 	c.hs.have_zero_rtt = true
 
 	if e := quic.early_update_peer_id(&c.transport, c.dcid[:c.dcid_len]); e != .None {

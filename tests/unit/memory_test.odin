@@ -464,8 +464,8 @@ server_memory_plan_sets_a_slot_aside_per_h3_connection :: proc(t: ^testing.T) {
 	testing.expect_value(t, server_memory_plan(required - 1, needs).shortfall_bytes, i64(1))
 }
 
-MEMORY_PIN_LIVE :: 28_232
-MEMORY_PIN_CONNECTION :: 21_504
+MEMORY_PIN_LIVE :: 25_520
+MEMORY_PIN_CONNECTION :: 18_792
 MEMORY_PIN_KEY_SLOT :: 6_656 when ODIN_ARCH == .amd64 else 7_168
 MEMORY_PIN_LEAST_REST :: 11_084_800 when ODIN_ARCH == .amd64 else 11_136_000
 
@@ -501,9 +501,9 @@ server_memory_pins_the_sizes_an_h3_connection_is_planned_from :: proc(t: ^testin
 	lendable := int((1 << 30 - fixed) / 100 * SERVER_QUIC_STREAM_SHARE_PERCENT / 1280)
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_STREAM].count, lendable)
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_FLIGHT].count, 63)
-	testing.expect_value(t, lendable, 97_469)
+	testing.expect_value(t, lendable, 97_727)
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_KEY].count, 1000)
-	pages := 4_908 when ODIN_ARCH == .amd64 else 4_731
+	pages := 4_927 when ODIN_ARCH == .amd64 else 4_750
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_PAGE].count, pages)
 }
 

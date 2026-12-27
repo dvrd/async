@@ -96,8 +96,7 @@ adopt_early :: proc(
 	if !owner.have_zero_rtt { return .Invalid }
 	if owner.role != cfg.role { return .Invalid }
 	if len(original_destination_id) > CID_CAP { return .Invalid }
-	if cfg.role == .Client && !owner.zero_rtt_write.initialized { return .Invalid }
-	if cfg.role == .Server && !owner.zero_rtt_read.initialized { return .Invalid }
+	if !owner.zero_rtt.initialized { return .Invalid }
 
 	provisional := Handshake {
 		role                = cfg.role,
@@ -105,8 +104,7 @@ adopt_early :: proc(
 		handshake_complete  = true,
 		peer_authenticated  = true,
 		have_zero_rtt       = true,
-		zero_rtt_write      = owner.zero_rtt_write,
-		zero_rtt_read       = owner.zero_rtt_read,
+		zero_rtt            = owner.zero_rtt,
 		handshake_discarded = true,
 	}
 
@@ -176,14 +174,14 @@ confirm_early :: proc(
 		retransmit_unacknowledged(c)
 	}
 
-	early_read := c.hs.zero_rtt_read
+	early_read := c.hs.zero_rtt
 	handshake_fail(&c.hs)
 	c.hs = owner^
 	if c.role == .Server do handshake_server_confirm(&c.hs)
 	ciphers_renew(c)
 	owner^ = {}
 	if accepted && c.role == .Server {
-		c.hs.zero_rtt_read = early_read
+		c.hs.zero_rtt = early_read
 		c.hs.have_zero_rtt = true
 	} else {
 		crypto.zero_explicit(&early_read, size_of(early_read))
@@ -637,7 +635,7 @@ accepts_zero_rtt_destination :: proc(c: ^Connection, id: []u8) -> bool {
 	if !c.initialized { return false }
 	if c.role != .Server { return false }
 	if !c.hs.have_zero_rtt { return false }
-	if !c.hs.zero_rtt_read.initialized { return false }
+	if !c.hs.zero_rtt.initialized { return false }
 	if !c.early_state.active { return false }
 	if c.early_state.confirmed && !c.early_state.accepted { return false }
 

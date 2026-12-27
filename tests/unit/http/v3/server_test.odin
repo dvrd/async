@@ -305,6 +305,7 @@ h3_coalesced_bad_initial_does_not_hide_later_packet :: proc(t: ^testing.T) {
 	assert(
 		quic.handshake_init(
 			&s.hs,
+			&s.levels,
 			.Server,
 			[]string{"h3"},
 			s.initial_mem[0][:],
@@ -364,6 +365,7 @@ h3_server_discards_changed_initial_source_before_frame_effects :: proc(t: ^testi
 	assert(
 		quic.handshake_init(
 			&s.hs,
+			&s.levels,
 			.Server,
 			[]string{"h3"},
 			s.initial_mem[0][:],
@@ -401,6 +403,7 @@ h3_unauthenticated_initial_does_not_install_server_keys :: proc(t: ^testing.T) {
 	assert(
 		quic.handshake_init(
 			&s.hs,
+			&s.levels,
 			.Server,
 			[]string{"h3"},
 			s.initial_mem[0][:],

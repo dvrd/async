@@ -17,11 +17,10 @@ early_protocol_fixture :: proc() -> ^Connection {
 	keys, e := tls.quic_packet_keys_derive(secret, .Application)
 	assert(e == nil)
 	assert(
-		packet_keys_set_aes(&h.zero_rtt_read, keys.key[:], keys.iv[:], keys.hp[:], keys.secret[:], false) ==
+		packet_keys_set_aes(&h.zero_rtt, keys.key[:], keys.iv[:], keys.hp[:], keys.secret[:], false) ==
 		.None,
 	)
-	h.zero_rtt_read.zero_rtt = true
-	h.zero_rtt_write = h.zero_rtt_read
+	h.zero_rtt.zero_rtt = true
 	tls.quic_direction_keys_clear(&keys)
 	assert(
 		adopt_early(
@@ -48,16 +47,17 @@ early_protocol_fixture :: proc() -> ^Connection {
 	return c
 }
 
-server_handshake_with_every_key :: proc() -> (h: Handshake) {
+server_handshake_with_every_key :: proc(levels: ^Handshake_Levels) -> (h: Handshake) {
 	h = {
+		levels             = levels,
 		role               = .Server,
 		have_initial       = true,
 		have_handshake     = true,
 		have_one_rtt       = true,
 		handshake_complete = true,
 		peer_authenticated = true,
-		handshake_secret   = 5,
 	}
+	h.handshake_secret = 5
 	mem.set(&h.initial, 6, size_of(h.initial))
 	key, hp := [16]u8{0 = 1}, [16]u8{0 = 2}
 	iv, secret := [12]u8{0 = 3}, [32]u8{0 = 4}
@@ -67,12 +67,13 @@ server_handshake_with_every_key :: proc() -> (h: Handshake) {
 	return h
 }
 
-expect_handshake_keys_erased :: proc(t: ^testing.T, h: ^Handshake, loc := #caller_location) {
+expect_handshake_keys_erased :: proc(t: ^testing.T, h: ^Handshake, levels: ^Handshake_Levels, loc := #caller_location) {
 	testing.expect(t, h.initial_discarded && h.handshake_discarded, "both levels are discarded", loc = loc)
-	testing.expect(t, mem.check_zero_ptr(&h.initial, size_of(h.initial)), "Initial keys left", loc = loc)
-	testing.expect(t, mem.check_zero_ptr(&h.handshake_read, size_of(Packet_Keys)), "read keys left", loc = loc)
-	testing.expect(t, mem.check_zero_ptr(&h.handshake_write, size_of(Packet_Keys)), "write keys left", loc = loc)
-	testing.expect(t, h.handshake_secret == {}, "the handshake secret left", loc = loc)
+	testing.expect(t, h.levels == nil, "a server's connection points at its handshake", loc = loc)
+	testing.expect(t, mem.check_zero_ptr(&levels.initial, size_of(levels.initial)), "Initial keys left", loc = loc)
+	testing.expect(t, mem.check_zero_ptr(&levels.handshake_read, size_of(Packet_Keys)), "read keys left", loc = loc)
+	testing.expect(t, mem.check_zero_ptr(&levels.handshake_write, size_of(Packet_Keys)), "write keys left", loc = loc)
+	testing.expect(t, levels.handshake_secret == {}, "the handshake secret left", loc = loc)
 	testing.expect(t, h.one_rtt_read.initialized && h.one_rtt_write.initialized, "1-RTT keys lost", loc = loc)
 }
 
@@ -80,12 +81,13 @@ expect_handshake_keys_erased :: proc(t: ^testing.T, h: ^Handshake, loc := #calle
 a_server_erases_its_handshake_keys_when_early_data_is_confirmed :: proc(t: ^testing.T) {
 	c := early_protocol_fixture()
 	defer {connection_destroy(c); free(c)}
-	owner := server_handshake_with_every_key()
+	levels: Handshake_Levels
+	owner := server_handshake_with_every_key(&levels)
 	local, remote := c.local_cid, c.peer_cid
 	cfg := Adopt_Config{role = .Server, local_cid = local[:8], peer_cid = remote[:8]}
 	testing.expect_value(t, confirm_early(c, &owner, cfg, true, 2), .None)
-	expect_handshake_keys_erased(t, &c.hs)
-	testing.expect(t, c.hs.zero_rtt_read.initialized, "late 0-RTT packets are still read")
+	expect_handshake_keys_erased(t, &c.hs, &levels)
+	testing.expect(t, c.hs.zero_rtt.initialized, "late 0-RTT packets are still read")
 }
 
 early_protocol_packet :: proc(
@@ -115,7 +117,7 @@ early_protocol_packet :: proc(
 	if reserved {
 		dst[0] |= 4
 	}
-	keys := &c.hs.zero_rtt_read
+	keys := &c.hs.zero_rtt
 	nonce, ne := packet_nonce(keys, pn)
 	assert(ne == .None)
 	ctx: aes.Context_GCM
@@ -237,7 +239,7 @@ early_owned_cid_and_challenge_defer_until_confirmation :: proc(t: ^testing.T) {
 		peer_authenticated  = true,
 		handshake_discarded = true,
 	}
-	owner.one_rtt_write = c.hs.zero_rtt_read
+	owner.one_rtt_write = c.hs.zero_rtt
 	owner.one_rtt_write.zero_rtt = false
 	owner.one_rtt_write.one_rtt = true
 	local := c.local_cid
@@ -492,7 +494,7 @@ early_zero_cid_challenges_respond_after_confirmation_without_migration :: proc(t
 		peer_authenticated  = true,
 		handshake_discarded = true,
 	}
-	owner.one_rtt_write = c.hs.zero_rtt_read
+	owner.one_rtt_write = c.hs.zero_rtt
 	owner.one_rtt_write.zero_rtt = false
 	owner.one_rtt_write.one_rtt = true
 	testing.expect_value(t, confirm_early(c, &owner, {role = .Server}, true, 2, peer), .None)
@@ -593,10 +595,10 @@ early_stream_packets_carry_no_limits :: proc(t: ^testing.T) {
 	keys, e := tls.quic_packet_keys_derive(secret, .Application)
 	assert(e == nil)
 	assert(
-		packet_keys_set_aes(&h.zero_rtt_write, keys.key[:], keys.iv[:], keys.hp[:], keys.secret[:], false) ==
+		packet_keys_set_aes(&h.zero_rtt, keys.key[:], keys.iv[:], keys.hp[:], keys.secret[:], false) ==
 		.None,
 	)
-	h.zero_rtt_write.zero_rtt = true
+	h.zero_rtt.zero_rtt = true
 	tls.quic_direction_keys_clear(&keys)
 	assert(
 		adopt_early(

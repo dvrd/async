@@ -2276,11 +2276,13 @@ both_ends_erase_their_handshake_keys_once_it_is_confirmed :: proc(t: ^testing.T)
 	settle(t, p)
 	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Established)
 	testing.expect(t, p.client.seen_done, "the client heard that the server confirmed")
+	testing.expect(t, p.server.hs.levels == nil, "a server's connection has no use for the levels of its handshake")
 
-	for hs in ([]^quic.Handshake{&p.server.hs, &p.client.hs}) {
+	for c in ([]^quic.Connection{p.server, p.client}) {
+		hs, levels := &c.hs, &c.spaces.levels
 		testing.expectf(t, hs.initial_discarded && hs.handshake_discarded, "%v kept a level", hs.role)
-		testing.expectf(t, !hs.handshake_read.initialized && !hs.handshake_write.initialized, "%v kept keys", hs.role)
-		testing.expectf(t, hs.handshake_secret == {}, "%v kept the handshake secret", hs.role)
+		testing.expectf(t, !levels.handshake_read.initialized && !levels.handshake_write.initialized, "%v kept keys", hs.role)
+		testing.expectf(t, levels.handshake_secret == {}, "%v kept the handshake secret", hs.role)
 		testing.expectf(t, hs.one_rtt_read.initialized && hs.one_rtt_write.initialized, "%v lost its keys", hs.role)
 	}
 }
@@ -2641,7 +2643,7 @@ conn_early_stream_confirmation_rejection_and_shared_packet_numbers :: proc(t: ^t
 		assert(e == nil)
 		assert(
 			quic.packet_keys_set_aes(
-				&client_early.zero_rtt_write,
+				&client_early.zero_rtt,
 				keys.key[:],
 				keys.iv[:],
 				keys.hp[:],
@@ -2652,7 +2654,7 @@ conn_early_stream_confirmation_rejection_and_shared_packet_numbers :: proc(t: ^t
 		)
 		assert(
 			quic.packet_keys_set_aes(
-				&server_early.zero_rtt_read,
+				&server_early.zero_rtt,
 				keys.key[:],
 				keys.iv[:],
 				keys.hp[:],
@@ -2660,7 +2662,7 @@ conn_early_stream_confirmation_rejection_and_shared_packet_numbers :: proc(t: ^t
 				false,
 			) ==
 			.None,
-		); client_early.zero_rtt_write.zero_rtt = true; server_early.zero_rtt_read.zero_rtt = true
+		); client_early.zero_rtt.zero_rtt = true; server_early.zero_rtt.zero_rtt = true
 		tls.quic_direction_keys_clear(&keys)
 		crypto.zero_explicit(&secret, size_of(secret))
 		limits := wide_limits()

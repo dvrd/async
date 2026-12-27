@@ -2294,6 +2294,7 @@ internal	H3_Client.control	field	Out_Stream
 internal	H3_Client.encoder_out	field	Out_Stream
 internal	H3_Client.decoder_out	field	Out_Stream
 internal	H3_Client.hs	field	quic.Handshake
+internal	H3_Client.levels	field	quic.Handshake_Levels
 internal	H3_Client.socket	field	net.UDP_Socket
 internal	H3_Client.have_socket	field	bool
 internal	H3_Client.peer	field	net.Endpoint

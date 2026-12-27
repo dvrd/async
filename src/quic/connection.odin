@@ -478,6 +478,7 @@ Handshake_Spaces :: struct {
 	initial_pkts:   [CONNECTION_PACKETS]Recovery_Packet,
 	handshake_pkts: [CONNECTION_PACKETS]Recovery_Packet,
 	crypto_mem:     [3][CONNECTION_CRYPTO_BYTES]u8,
+	levels:         Handshake_Levels,
 }
 
 spaces_take :: proc(c: ^Connection, allocator: mem.Allocator) -> bool {
@@ -557,6 +558,7 @@ connection_init :: proc(c: ^Connection, cfg: Connection_Config) -> (result: Conn
 
 	if handshake_init(
 		   &c.hs,
+		   &c.spaces.levels,
 		   cfg.role,
 		   []string{ "h3" },
 		   c.spaces.crypto_mem[0][:],
@@ -2509,7 +2511,8 @@ advance_crypto :: proc(c: ^Connection) -> Connection_Error {
 		got, err := handshake_crypto_bytes(&c.hs, .Initial)
 
 		if err == .None && prefix_ok(got, c.material.server_hello) {
-			keys_before := c.hs
+			keys_before: Handshake_Saved
+			handshake_save(&keys_before, &c.hs)
 			defer crypto.zero_explicit(&keys_before, size_of(keys_before))
 			he := handshake_accept_client_hello(
 				&c.hs,
@@ -2519,7 +2522,7 @@ advance_crypto :: proc(c: ^Connection) -> Connection_Error {
 				c.material.params,
 			)
 			if he != nil {
-				c.hs = keys_before
+				handshake_copy(&c.hs, &keys_before.handshake)
 				fail(c, "client hello", tls.quic_crypto_error(he))
 				return .Handshake
 			}
@@ -2537,7 +2540,8 @@ advance_crypto :: proc(c: ^Connection) -> Connection_Error {
 		got, err := handshake_crypto_bytes(&c.hs, .Handshake)
 
 		if err == .None && prefix_ok(got, c.material.server_flight) {
-			keys_before := c.hs
+			keys_before: Handshake_Saved
+			handshake_save(&keys_before, &c.hs)
 			defer crypto.zero_explicit(&keys_before, size_of(keys_before))
 			ae := handshake_authenticate_server(
 				&c.hs,
@@ -2550,7 +2554,7 @@ advance_crypto :: proc(c: ^Connection) -> Connection_Error {
 				c.material.params,
 			)
 			if ae != nil {
-				c.hs = keys_before
+				handshake_copy(&c.hs, &keys_before.handshake)
 				fail(c, "authenticate", tls.quic_crypto_error(ae))
 				return .Handshake
 			}
@@ -2852,7 +2856,7 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: ^Parsed) -
 				return e
 			}
 
-		} else if c.hs.crypto[int(level)].released {
+		} else if c.hs.levels == nil {
 			continue
 		} else {
 			if handshake_ingest_crypto(&c.hs, level, f.off, f.data) != .None {

@@ -20,6 +20,7 @@ Level :: enum {
 
 State :: struct {
 	hs:                 quic.Handshake,
+	levels:             quic.Handshake_Levels,
 	owner:              tls.Server_Handshake,
 	store:              ^tls.Certificate,
 	initial_mem:        [3][64]u8,
@@ -65,6 +66,7 @@ main :: proc() {
 	}
 	if quic.handshake_init(
 		&state.hs,
+		&state.levels,
 		.Server,
 		[]string{"h3"},
 		state.initial_mem[0][:],

@@ -18,8 +18,9 @@ auth_test_initial :: proc(
 	payload: []u8 = nil,
 ) -> [1200]u8 {
 	h: quic.Handshake
+	levels: quic.Handshake_Levels
 	buffers: [3][64]u8
-	assert(quic.handshake_init(&h, role, []string{"h3"}, buffers[0][:], buffers[1][:], buffers[2][:]) == .None)
+	assert(quic.handshake_init(&h, &levels, role, []string{"h3"}, buffers[0][:], buffers[1][:], buffers[2][:]) == .None)
 	defer quic.handshake_fail(&h)
 	p, e := quic.handshake_install_initial(&h, original)
 	assert(p == .None && e == .None)

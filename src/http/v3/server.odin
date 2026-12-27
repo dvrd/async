@@ -637,6 +637,7 @@ Live_Crypto :: struct {
 Live_Handshake :: struct {
 	handshake_block: []u8,
 	hs:              quic.Handshake,
+	levels:          quic.Handshake_Levels,
 	owner:           tls.Server_Handshake,
 	initial_mem:     [3][64]u8,
 	crypto_in:       [2]quic.Crypto_Reassembly,
@@ -953,10 +954,6 @@ live_handshake_free :: proc(state: ^Live) {
 		return
 	}
 
-	if state.transport.initialized {
-		quic.connection_release_crypto(&state.transport)
-	}
-
 	if state.tls_ready {
 		tls.server_handshake_destroy(&state.owner)
 		state.tls_ready = false
@@ -1063,6 +1060,7 @@ live_prepare :: proc(state: ^Live) -> bool {
 	state.tls_ready = true
 	if quic.handshake_init(
 		   &state.hs,
+		   &state.levels,
 		   .Server,
 		   []string{ "h3" },
 		   state.initial_mem[0][:],
@@ -1479,12 +1477,13 @@ live_open_initial :: proc(state: ^Live, packet: []u8, datagram_size: int = 0) {
 		return
 	}
 
-	candidate := state.hs
+	candidate: quic.Handshake_Saved
 	defer crypto.zero_explicit(&candidate, size_of(candidate))
 	handshake := &state.hs
 
 	if !state.installed {
-		handshake = &candidate
+		quic.handshake_save(&candidate, handshake)
+		handshake = &candidate.handshake
 		if len(view.invariant.destination_id) > len(state.odcid) { return }
 		if len(view.invariant.source_id) > len(state.client_scid) { return }
 
@@ -1564,7 +1563,7 @@ live_open_initial :: proc(state: ^Live, packet: []u8, datagram_size: int = 0) {
 	accepted = true
 
 	if !state.installed {
-		state.hs = candidate
+		quic.handshake_copy(&state.hs, &candidate.handshake)
 		live_retry_original_id(state, view.invariant.destination_id)
 		state.client_scid_len = copy(state.client_scid[:], view.invariant.source_id)
 		state.installed = true

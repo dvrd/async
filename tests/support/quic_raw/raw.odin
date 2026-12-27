@@ -25,9 +25,11 @@ initial_ping :: proc(id: [INITIAL_ID_BYTES]u8) -> (packet: [INITIAL_BYTES]u8) {
 	PING :: 1
 	id := id
 	h: quic.Handshake
+	levels: quic.Handshake_Levels
 	memory: [3][64]u8
 	began := quic.handshake_init(
 		&h,
+		&levels,
 		.Client,
 		[]string{"h3"},
 		memory[0][:],

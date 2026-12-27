@@ -1125,10 +1125,7 @@ h3_established_transport_holds_no_handshake_storage :: proc(t: ^testing.T) {
 		if p := live_of(c); p != nil && p.adopted {
 			held += 1
 			testing.expect(t, p.handshake == nil, "the handshake state is freed")
-
-			for &r in p.transport.hs.crypto {
-				testing.expect(t, r.buf == nil, "a reassembly points at storage")
-			}
+			testing.expect(t, p.transport.hs.levels == nil, "the connection points into the freed state")
 		}
 	}
 
@@ -1193,11 +1190,7 @@ h3_failed_adoption_releases_and_destroys_the_transport :: proc(t: ^testing.T) {
 	testing.expect(t, s.transport.initialized && !s.adopted, "the transport took the handshake, unadopted")
 	live_release_application(s)
 	testing.expect(t, s.handshake == nil, "the handshake state is freed")
-
-	for &r in s.transport.hs.crypto {
-		testing.expect(t, r.buf == nil, "a reassembly points into the freed state")
-	}
-
+	testing.expect(t, s.transport.hs.levels == nil, "the connection points into the freed state")
 	live_close(s)
 	closed = true
 	testing.expect(t, !s.transport.initialized, "the transport was destroyed")

@@ -450,6 +450,7 @@ h3_retry_client_preserves_packet_numbers_and_hello :: proc(t: ^testing.T) {
 	assert(
 		quic.handshake_init(
 			&c.hs,
+			&c.levels,
 			.Client,
 			[]string{"h3"},
 			c.crypto_buf[0][:],
@@ -741,8 +742,9 @@ h3_short_original_destination_is_dropped_without_state :: proc(t: ^testing.T) {
 			assert(net.bind(client, {net.IP4_Loopback, 0}) == .None)
 			assert(net.set_blocking(client, false) == nil)
 			h: quic.Handshake
+			levels: quic.Handshake_Levels
 			crypto_mem: [3][4096]u8
-			assert(quic.handshake_init(&h, .Client, []string{"h3"}, crypto_mem[0][:], crypto_mem[1][:], crypto_mem[2][:]) == .None)
+			assert(quic.handshake_init(&h, &levels, .Client, []string{"h3"}, crypto_mem[0][:], crypto_mem[1][:], crypto_mem[2][:]) == .None)
 			pe, qe := quic.handshake_install_initial(&h, transmute([]u8)odcid)
 			assert(pe == .None && qe == .None)
 			packet: [1200]u8

@@ -21,7 +21,7 @@ zero_cid_manager_supports_normal_application_and_nonzero_cid_retirement :: proc(
 			peer_authenticated  = true,
 			handshake_discarded = true,
 		}
-		owner.one_rtt_write = c.hs.zero_rtt_read
+		owner.one_rtt_write = c.hs.zero_rtt
 		owner.one_rtt_write.zero_rtt = false
 		owner.one_rtt_write.one_rtt = true
 		owner.one_rtt_read = owner.one_rtt_write

@@ -94,8 +94,9 @@ h3_server_request_budget_is_not_connection_idle_and_handshake_closes :: proc(t: 
 	assert(listener_step(listener))
 	testing.expect(t, s.timeout_closing && s.timeout_sent && !s.dead && live_of(listener.peers[0]) == s)
 	h: quic.Handshake
+	levels: quic.Handshake_Levels
 	memory: [3][64]u8
-	assert(quic.handshake_init(&h, .Client, []string{"h3"}, memory[0][:], memory[1][:], memory[2][:]) == .None)
+	assert(quic.handshake_init(&h, &levels, .Client, []string{"h3"}, memory[0][:], memory[1][:], memory[2][:]) == .None)
 	defer quic.handshake_fail(&h)
 	_, ie := quic.handshake_install_initial(&h, original)
 	assert(ie == .None)

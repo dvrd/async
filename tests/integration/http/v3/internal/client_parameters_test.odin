@@ -19,6 +19,7 @@ Script_Server :: struct {
 	fault:       Parameter_Fault,
 	stop:        bool,
 	hs:          quic.Handshake,
+	levels:      quic.Handshake_Levels,
 	owner:       tls.Server_Handshake,
 	store:       ^tls.Certificate,
 	buffers:     [3][64]u8,
@@ -445,7 +446,7 @@ h3_client_rejects_invalid_server_transport_parameters :: proc(t: ^testing.T) {
 		assert(tls.server_handshake_init(&s.owner, tls.SERVER_HANDSHAKE_DEFAULT_CONFIG, context.allocator) == nil)
 		defer tls.server_handshake_destroy(&s.owner)
 		assert(
-			quic.handshake_init(&s.hs, .Server, []string{"h3"}, s.buffers[0][:], s.buffers[1][:], s.buffers[2][:]) ==
+			quic.handshake_init(&s.hs, &s.levels, .Server, []string{"h3"}, s.buffers[0][:], s.buffers[1][:], s.buffers[2][:]) ==
 			.None,
 		)
 		defer quic.handshake_fail(&s.hs)

@@ -33,13 +33,6 @@ Stream_Reader :: struct {
 	holds: bool,
 }
 
-connection_release_crypto :: proc(c: ^Connection) {
-	for &r in c.hs.crypto {
-		crypto_reassembly_discard(&r)
-		r = { discarded = true, released = true }
-	}
-}
-
 connection_release_streams :: proc(c: ^Connection) {
 	assert(c.model.closed, "the streams of an open connection were released")
 	assert(c.model.stream_active == {}, "a closed connection's recovery kept a stream")

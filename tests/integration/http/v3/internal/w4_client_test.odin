@@ -506,10 +506,7 @@ w4_client_early_flags_per_exchange :: proc(t: ^testing.T) {
 		if peer := live_of(c); peer != nil && peer.early_confirmed {
 			confirmed += 1
 			testing.expect(t, peer.handshake == nil, "an early-confirmed connection freed its handshake state")
-
-			for &r in peer.transport.hs.crypto {
-				testing.expect(t, r.released && r.buf == nil, "a reassembly still points into the handshake state")
-			}
+			testing.expect(t, peer.transport.hs.levels == nil, "the connection still points into the handshake state")
 		}
 	}
 

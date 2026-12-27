@@ -503,6 +503,7 @@ grammar_test_client :: proc() -> ^Client {
 	assert(
 		quic.handshake_init(
 			&c.hs,
+			&c.levels,
 			.Client,
 			[]string{"h3"},
 			c.crypto_buf[0][:],
@@ -530,6 +531,7 @@ grammar_test_live :: proc() -> ^Live {
 	assert(
 		quic.handshake_init(
 			&s.hs,
+			&s.levels,
 			.Server,
 			[]string{"h3"},
 			s.initial_mem[0][:],
@@ -683,6 +685,7 @@ handshake_initial_rejects_before_cid_and_continues_coalesced_good_initial :: pro
 	assert(
 		quic.handshake_init(
 			&c.hs,
+			&c.levels,
 			.Client,
 			[]string{"h3"},
 			c.crypto_buf[0][:],
@@ -720,6 +723,7 @@ handshake_initial_rejects_before_cid_and_continues_coalesced_good_initial :: pro
 	assert(
 		quic.handshake_init(
 			&s.hs,
+			&s.levels,
 			.Server,
 			[]string{"h3"},
 			s.initial_mem[0][:],
@@ -848,6 +852,7 @@ h3_coalesced_client_discards_bad_tag_and_different_destination :: proc(t: ^testi
 	assert(
 		quic.handshake_init(
 			&c.hs,
+			&c.levels,
 			.Client,
 			[]string{"h3"},
 			c.crypto_buf[0][:],
@@ -938,6 +943,7 @@ negotiation_test_client :: proc() -> ^Client {
 	assert(
 		quic.handshake_init(
 			&c.hs,
+			&c.levels,
 			.Client,
 			[]string{"h3"},
 			c.crypto_buf[0][:],
@@ -1039,10 +1045,11 @@ h3_client_source_binding_survives_initial_key_discard :: proc(t: ^testing.T) {
 	assert(quic.packet_keys_from_tls(&c.hs.handshake_read, secret, .Handshake) == .None)
 	assert(quic.handshake_discard_initial(&c.hs) == .None)
 	testing.expect(t, !c.hs.have_largest[0])
+	peer_levels := quic.Handshake_Levels { handshake_write = c.hs.handshake_read }
 	peer := quic.Handshake {
-		role            = .Server,
-		have_handshake  = true,
-		handshake_write = c.hs.handshake_read,
+		levels         = &peer_levels,
+		role           = .Server,
+		have_handshake = true,
 	}
 
 	defer quic.handshake_fail(&peer)
@@ -1090,8 +1097,9 @@ auth_test_initial :: proc(
 	payload: []u8 = nil,
 ) -> [1200]u8 {
 	h: quic.Handshake
+	levels: quic.Handshake_Levels
 	buffers: [3][64]u8
-	assert(quic.handshake_init(&h, role, []string{"h3"}, buffers[0][:], buffers[1][:], buffers[2][:]) == .None)
+	assert(quic.handshake_init(&h, &levels, role, []string{"h3"}, buffers[0][:], buffers[1][:], buffers[2][:]) == .None)
 	defer quic.handshake_fail(&h)
 	p, e := quic.handshake_install_initial(&h, original)
 	assert(p == .None && e == .None)
@@ -1152,6 +1160,7 @@ h3_unauthenticated_initial_does_not_poison_client :: proc(t: ^testing.T) {
 	assert(
 		quic.handshake_init(
 			&c.hs,
+			&c.levels,
 			.Client,
 			[]string{"h3"},
 			c.crypto_buf[0][:],
@@ -1200,6 +1209,7 @@ h3_reserved_bits_checked_only_after_authentication :: proc(t: ^testing.T) {
 	assert(
 		quic.handshake_init(
 			&c.hs,
+			&c.levels,
 			.Client,
 			[]string{"h3"},
 			c.crypto_buf[0][:],

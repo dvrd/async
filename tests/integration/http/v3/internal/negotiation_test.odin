@@ -117,6 +117,7 @@ h3_parameter_errors_emit_protected_transport_close_before_teardown :: proc(t: ^t
 	assert(
 		quic.handshake_init(
 			&c.hs,
+			&c.levels,
 			.Client,
 			[]string{"h3"},
 			c.crypto_buf[0][:],
@@ -149,6 +150,7 @@ h3_parameter_errors_emit_protected_transport_close_before_teardown :: proc(t: ^t
 	assert(
 		quic.handshake_init(
 			&s.hs,
+			&s.levels,
 			.Server,
 			[]string{"h3"},
 			s.initial_mem[0][:],
@@ -259,7 +261,7 @@ h3_tls_failure_closes_with_crypto_error_at_each_level_the_peer_reads :: proc(t: 
 	c.dcid_len = copy(c.dcid[:], "serverid")
 	c.have_dcid = true
 	assert(
-		quic.handshake_init(&c.hs, .Client, []string{"h3"}, c.crypto_buf[0][:], c.crypto_buf[1][:], c.crypto_buf[2][:], client_crypto_coverage(c)) ==
+		quic.handshake_init(&c.hs, &c.levels, .Client, []string{"h3"}, c.crypto_buf[0][:], c.crypto_buf[1][:], c.crypto_buf[2][:], client_crypto_coverage(c)) ==
 		.None,
 	)
 	defer quic.handshake_fail(&c.hs)
@@ -333,8 +335,9 @@ h3_client_hello_without_transport_parameters_is_refused :: proc(t: ^testing.T) {
 
 	odcid := "original-dcid"
 	h: quic.Handshake
+	levels: quic.Handshake_Levels
 	crypto_mem: [3][4096]u8
-	assert(quic.handshake_init(&h, .Client, []string{"h3"}, crypto_mem[0][:], crypto_mem[1][:], crypto_mem[2][:]) == .None)
+	assert(quic.handshake_init(&h, &levels, .Client, []string{"h3"}, crypto_mem[0][:], crypto_mem[1][:], crypto_mem[2][:]) == .None)
 	defer quic.handshake_fail(&h)
 	pe, qe := quic.handshake_install_initial(&h, transmute([]u8)odcid)
 	assert(pe == .None && qe == .None)
@@ -443,8 +446,9 @@ h3_server_unvalidated_flight_stays_within_three_times :: proc(t: ^testing.T) {
 
 	odcid := "original-dcid"
 	h: quic.Handshake
+	levels: quic.Handshake_Levels
 	crypto_mem: [3][4096]u8
-	assert(quic.handshake_init(&h, .Client, []string{"h3"}, crypto_mem[0][:], crypto_mem[1][:], crypto_mem[2][:]) == .None)
+	assert(quic.handshake_init(&h, &levels, .Client, []string{"h3"}, crypto_mem[0][:], crypto_mem[1][:], crypto_mem[2][:]) == .None)
 	defer quic.handshake_fail(&h)
 	pe, qe := quic.handshake_install_initial(&h, transmute([]u8)odcid)
 	assert(pe == .None && qe == .None)

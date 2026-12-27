@@ -226,6 +226,7 @@ Client :: struct {
 	encoder_out:                            Out_Stream,
 	decoder_out:                            Out_Stream,
 	hs:                                     quic.Handshake,
+	levels:                                 quic.Handshake_Levels,
 	socket:                                 net.UDP_Socket,
 	have_socket:                            bool,
 	peer:                                   net.Endpoint,
@@ -1308,6 +1309,7 @@ client_start_open :: proc(
 	crypto.rand_bytes(c.odcid[:c.odcid_len])
 	if quic.handshake_init(
 		   &c.hs,
+		   &c.levels,
 		   .Client,
 		   []string{ "h3" },
 		   c.crypto_buf[0][:],
@@ -2733,7 +2735,7 @@ client_progress :: proc(c: ^Client) {
 		return
 	}
 
-	keys_before: quic.Handshake
+	keys_before: quic.Handshake_Saved
 	defer crypto.zero_explicit(&keys_before, size_of(keys_before))
 
 	if !c.accepted {
@@ -2810,7 +2812,7 @@ client_progress :: proc(c: ^Client) {
 		}
 
 		c.server_hello_len = copy(c.server_hello[:], bytes[:msg])
-		keys_before = c.hs
+		quic.handshake_save(&keys_before, &c.hs)
 		qerr := quic.handshake_accept_client_hello(
 			&c.hs,
 			shared,
@@ -2823,7 +2825,7 @@ client_progress :: proc(c: ^Client) {
 		)
 
 		if qerr != nil {
-			c.hs = keys_before
+			quic.handshake_copy(&c.hs, &keys_before.handshake)
 			client_crypto_error(c, .Protocol, "accept", tls.quic_crypto_error(qerr))
 			quic.handshake_fail(&c.hs)
 			return
@@ -2862,7 +2864,7 @@ client_progress :: proc(c: ^Client) {
 	}
 
 	c.early_parameters_n = copy(c.early_parameters[:], peer)
-	keys_before = c.hs
+	quic.handshake_save(&keys_before, &c.hs)
 	qerr := quic.handshake_authenticate_server(
 		&c.hs,
 		c.hello[c.hello_at:c.hello_len],
@@ -2896,7 +2898,7 @@ client_progress :: proc(c: ^Client) {
 			}
 		}
 
-		c.hs = keys_before
+		quic.handshake_copy(&c.hs, &keys_before.handshake)
 		client_crypto_error(c, kind, "authenticate", tls.quic_crypto_error(qerr))
 		quic.handshake_fail(&c.hs)
 		return

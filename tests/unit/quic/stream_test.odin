@@ -2810,7 +2810,8 @@ stream_pool_spares_count_what_the_shared_part_of_the_store_holds :: proc(t: ^tes
 a_server_erases_its_handshake_keys_when_the_connection_is_established :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	owner := server_handshake_with_every_key()
+	levels: Handshake_Levels
+	owner := server_handshake_with_every_key(&levels)
 	cfg := Adopt_Config {
 		role         = .Server,
 		local_cid    = []u8{1, 2, 3, 4, 5, 6, 7, 8},
@@ -2828,7 +2829,7 @@ a_server_erases_its_handshake_keys_when_the_connection_is_established :: proc(t:
 	testing.expect_value(t, adopt_established(c, &owner, cfg), .None)
 	defer connection_destroy(c)
 	testing.expect(t, mem.check_zero_ptr(&owner, size_of(owner)), "the handshake moved into the connection")
-	expect_handshake_keys_erased(t, &c.hs)
+	expect_handshake_keys_erased(t, &c.hs, &levels)
 }
 
 @(test)

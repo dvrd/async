@@ -1045,7 +1045,7 @@ handshake_crypto_after_release_is_dropped :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
 	cid_fixture(c)
-	connection_release_crypto(c)
+	testing.expect(t, c.hs.levels == nil)
 	finished := [4]u8{0x14, 0, 0, 0}
 	p: Parsed
 	p.crypto_n = 1
@@ -1056,7 +1056,9 @@ handshake_crypto_after_release_is_dropped :: proc(t: ^testing.T) {
 	broken := new(Connection)
 	defer free(broken)
 	cid_fixture(broken)
-	broken.hs.crypto[int(Encryption_Level.Handshake)].discarded = true
+	levels: Handshake_Levels
+	broken.hs.levels = &levels
+	levels.crypto[int(Encryption_Level.Handshake)].discarded = true
 	testing.expect_value(t, apply_parsed(broken, .Handshake, &p), Connection_Error.Handshake)
 	testing.expect_value(t, broken.reason, "crypto")
 }

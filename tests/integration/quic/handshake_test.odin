@@ -47,7 +47,8 @@ handshake_mutual_authentication_retains_variable_client_flight :: proc(t: ^testi
 	for empty in ([]bool{false, true}) {
 		buffers: [3][2048]u8
 		h: quic.Handshake
-		assert(quic.handshake_init(&h, .Client, []string{"h3"}, buffers[0][:], buffers[1][:], buffers[2][:]) == .None)
+		levels: quic.Handshake_Levels
+		assert(quic.handshake_init(&h, &levels, .Client, []string{"h3"}, buffers[0][:], buffers[1][:], buffers[2][:]) == .None)
 		assert(quic.handshake_accept_client_hello(&h, shared, ch, sh, params[:]) == nil)
 		selected := certificates
 		if empty {
