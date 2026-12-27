@@ -739,6 +739,7 @@ Live :: struct {
 	slot_index:                                                #soa[LIVE_SLOT_INDEX]Live_Slot_Entry,
 	slot_used:                                                 [LIVE_SLOT_PAGES]u8,
 	open_requests:                                             int,
+	requests_seen:                                             u64,
 	reason:                                                    string,
 	reason_buf:                                                [180]u8,
 	draining:                                                  bool,
@@ -2650,6 +2651,7 @@ live_slot_claim :: proc(state: ^Live, id: u64) -> (slot: ^In_Stream, exhausted: 
 
 	if live_slot_open(slot) {
 		state.open_requests += 1
+		slot.deadline_us = transport_now_us() + duration_us(live_request_timeout(state.config))
 	}
 
 	return slot, false
@@ -4456,7 +4458,7 @@ live_next_due :: proc(p: ^Live, now: i64) -> i64 {
 }
 
 live_deadline_bounds :: proc(slot: ^In_Stream) -> bool {
-	if slot.id & 3 != 0 || !slot.opened {
+	if slot.id & 3 != 0 {
 		return false
 	}
 

@@ -54,6 +54,16 @@ For a host that drives `shared:async/quic` itself:
 - A window over a shared store is at most 319 KiB (`STREAM_STORE_WINDOW_MAX`), `Stream_Windows.own` is a block of its own to send from, and a connection with a store needs a reader (`Adopt_Config.reader`), which takes the octets that arrive in order; without one a full store can hold every connection up.
 - `connection_pool` blocks are `http3.live_slot_bytes()` octets.
 
+### An HTTP/3 request that is over holds no memory
+
+`request_timeout` ran from the first octet of a request, so a stream whose first octet never came had no time limit at all. Octets that had arrived out of order kept their blocks for as long as the connection lived: on such a stream, and on one whose request was answered, timed out or was given up by its client before its body was whole. 199 connections held 94,800 blocks that way, all of the store of a 1 GiB server, for as long as they stayed.
+
+The time now runs from the opening of the stream and starts again at the first octet. A request that ends gives back all its stream holds, and what its client still sends is counted against the limits and thrown away.
+
+- **Hosts check:** nothing in code. A client that opens a stream and sends nothing on it for `request_timeout` (30 s) has it reset with H3_REQUEST_CANCELLED, and the connection goes on.
+- A client whose request has arrived whole is no longer told to stop (STOP_SENDING).
+- For a host that drives `shared:async/quic` itself: `stop_sending_with_error` gives up what waits on the stream and lets the peer send as much on the others. `read` returns no more octets of it. The stream is gone once its size is known and what was sent on it is acknowledged; it was gone only once every octet had come.
+
 ### A memory plan with HTTP/3 leaves the heap its part of `memory_limit`
 
 HTTP/3 took its unfinished handshakes and its request bodies from the heap, beside the pools the server plans at startup, and the plan left no room for them. With all three protocols it could hold 99.8% of `memory_limit`, and a server admits nobody at 98% and closes two idle connections at every accept from 95%. A server whose `max_connections` was left at zero, on a runtime with more tasks than the memory fits, refused every client from its first second (measured at 256 MiB, 512 MiB and 1 GiB; v0.16.2 does the same). So did a server given the limit `server_memory_required` returned.

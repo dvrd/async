@@ -434,6 +434,7 @@ stream_deliver :: proc(c: ^Connection, f: Stream_Frame) -> Connection_Error {
 	}
 
 	if b.recv_reset { return .None }
+	if b.want_stop { return .None }
 	if b.recv_n > 0 { return .None }
 	if b.recv_fin && end > b.recv_final { return .None }
 
@@ -625,6 +626,10 @@ receive_stream :: proc(c: ^Connection, f: Stream_Frame) -> Connection_Error {
 		return .None
 	}
 
+	if b.want_stop {
+		return stream_receive_unwanted(c, b, f, end)
+	}
+
 	window := u64(c.streams.window[.Recv])
 
 	if end > b.recv_base + window {
@@ -665,12 +670,7 @@ receive_stream :: proc(c: ^Connection, f: Stream_Frame) -> Connection_Error {
 	)
 
 	if admitted != .None && !c.model.closed {
-		c.reason = "stream receive accounting"
-		if admitted == .Protocol && f.fin {
-			fail(c, "final size", 0x6)
-		}
-
-		return map_recovery(admitted)
+		return stream_receive_refused(c, admitted, f.fin)
 	}
 
 	filled := win_fill(c, b, .Recv, lo, end)
@@ -702,6 +702,63 @@ receive_stream :: proc(c: ^Connection, f: Stream_Frame) -> Connection_Error {
 	credit_stored(c)
 
 	return .None
+}
+
+stream_receive_refused :: proc(c: ^Connection, e: Recovery_Error, fin: bool) -> Connection_Error {
+	c.reason = "stream receive accounting"
+
+	if e == .Protocol && fin {
+		fail(c, "final size", 0x6)
+	}
+
+	return map_recovery(e)
+}
+
+stream_receive_unwanted :: proc(
+	c: ^Connection,
+	b: ^Buf,
+	f: Stream_Frame,
+	end: u64,
+) -> Connection_Error {
+	assert(b.want_stop && b.recv_held == 0)
+	highest := max(b.recv_base, end)
+	n := len(f.data)
+	admitted := recovery_stream_receive_admit(&c.model, b.id, f.offset, n, 0, highest, f.fin)
+
+	if admitted != .None && !c.model.closed {
+		return stream_receive_refused(c, admitted, f.fin)
+	}
+
+	if b.recv_credit == 0 {
+		b.recv_credit = c.model.max_stream_data_recv
+	}
+
+	if f.fin {
+		b.recv_fin = true
+		b.recv_final = end
+	}
+
+	stream_discard(c, b)
+	reap_mark(c, b)
+
+	return .None
+}
+
+stream_discard :: proc(c: ^Connection, b: ^Buf) {
+	assert(b.want_stop)
+	win_clear(c, b, .Recv)
+	b.recv_n, b.recv_held = 0, 0
+	b.credit_dirty = false
+	highest, granted := recovery_stream_receive_discard(&c.model, b.id)
+	b.recv_base = max(b.recv_base, highest)
+
+	if granted > 0 {
+		credit_read(c)
+	}
+}
+
+stream_whole :: proc(b: ^Buf) -> bool {
+	return b.recv_reset || b.recv_fin && b.recv_base + u64(b.recv_n) == b.recv_final
 }
 
 retained_range :: proc(b: ^Buf, offset: u64, n: int) -> (u64, int) {
@@ -764,7 +821,7 @@ mark_retry :: proc(c: ^Connection, t: Tx_Packet) {
 		}
 
 		if t.credit {
-			b.credit_dirty ||= !stream_size_known(b)
+			b.credit_dirty ||= !b.want_stop && !stream_size_known(b)
 			return
 		}
 

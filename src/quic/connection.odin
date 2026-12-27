@@ -2291,10 +2291,9 @@ reap_ready :: proc(c: ^Connection, b: ^Buf) -> bool {
 	}
 
 	if !uni || !local {
-		complete := b.recv_fin && b.recv_base + u64(b.recv_n) == b.recv_final
+		read := b.recv_reset && b.reset_read || b.recv_fin && b.fin_read
 
-		if !(b.recv_reset && (b.reset_read || b.want_stop) ||
-			   b.recv_fin && (b.fin_read || b.want_stop && complete)) {
+		if !read && !(b.want_stop && stream_whole(b)) {
 			return false
 		}
 	}
@@ -2772,7 +2771,7 @@ streams_fit :: proc(c: ^Connection, parsed: ^Parsed) -> bool {
 stream_need :: proc(c: ^Connection, f: Stream_Frame) -> (blocks: int, fits: bool) {
 	b, from, end, fresh := stream_news(c, f)
 
-	if !fresh {
+	if !fresh || b != nil && b.want_stop {
 		return 0, true
 	}
 
@@ -2890,7 +2889,7 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: ^Parsed) -
 				return .Protocol
 			}
 
-			if buf.recv_fin && buf.recv_base + u64(buf.recv_n) == buf.recv_final {
+			if buf.recv_fin && stream_whole(buf) {
 				continue
 			}
 
@@ -3806,7 +3805,9 @@ stop_sending_with_error :: proc(c: ^Connection, id, code: u64) -> Connection_Err
 
 	b.want_stop = true
 	b.stop_error = code
+	b.stop_acked = stream_whole(b)
 	c.stop_pending = true
+	stream_discard(c, b)
 	reap_mark(c, b)
 	reap(c)
 	return .None

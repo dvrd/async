@@ -1297,6 +1297,27 @@ recovery_stream_receive_release :: proc(m: ^Recovery, id: u64, n: int) -> Recove
 	return .None
 }
 
+recovery_stream_receive_discard :: proc(m: ^Recovery, id: u64) -> (highest, granted: u64) {
+	slot := find_stream(m, id)
+
+	if slot < 0 {
+		return 0, 0
+	}
+
+	s := stream_at(m, slot)
+	assert(s.recv_highest >= s.consumed)
+	unread := min(s.recv_highest - s.consumed, (u64(1) << 62) - 1 - m.recv_max_data)
+	sub_recv_retained(m, s, s.recv_retained)
+	s.consumed = s.recv_highest
+	s.recv_got = s.recv_highest
+
+	if s.recv == .Size_Known {
+		s.recv = .Data_Recvd
+	}
+
+	return s.recv_highest, recovery_receive_grant(m, unread)
+}
+
 recovery_stream_receive_allow :: proc(m: ^Recovery, id: u64, limit: u64) {
 	assert(limit < u64(1) << 62)
 	slot := find_stream(m, id)

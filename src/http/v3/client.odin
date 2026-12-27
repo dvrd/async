@@ -4127,13 +4127,8 @@ extended_server_step :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 					transport_now(),
 				)
 			} else {
-				duration := s.config.request_timeout
-
-				if duration <= 0 {
-					duration = 30 * time.Second
-				}
-
 				assert(endpoint.app_done, "a tunnel closes once its application is done")
+				duration := live_request_timeout(s.config)
 				endpoint.closing_us = transport_now_us() + duration_us(duration)
 			}
 		case .Failed:

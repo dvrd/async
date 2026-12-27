@@ -162,6 +162,54 @@ receive_reset_refuses_a_send_only_stream :: proc(t: ^testing.T) {
 }
 
 @(test)
+receive_discard_gives_back_the_credit_of_all_that_was_not_read :: proc(t: ^testing.T) {
+	Row :: struct {
+		highest, kept, read: int,
+		fin:                 bool,
+		withheld:            u64,
+		granted:             u64,
+		state:               Recovery_Recv_State,
+	}
+
+	for row, index in ([]Row {
+		{0, 0, 0, false, 0, 0, .Recv},
+		{900, 300, 0, false, 0, 900, .Recv},
+		{900, 300, 200, false, 0, 700, .Recv},
+		{900, 300, 200, false, 500, 200, .Recv},
+		{900, 300, 200, false, 900, 0, .Recv},
+		{900, 300, 0, true, 0, 900, .Data_Recvd},
+	}) {
+		h: Unit_Hold
+		unit_boot(t, &h, .Server)
+		m := &h.m
+		m.max_streams_recv = 1
+		m.max_stream_data_recv, m.recv_max_data = 1000, 1000
+		admitted := recovery_stream_receive_admit(m, 0, 0, row.highest, row.kept, u64(row.read), row.fin)
+		testing.expect_value(t, admitted, Recovery_Error.None)
+		testing.expect_value(t, recovery_stream_receive_release(m, 0, row.read), Recovery_Error.None)
+		recovery_receive_withhold(m, row.withheld)
+		limit := m.recv_max_data
+
+		for expected in ([]u64{row.granted, 0}) {
+			highest, granted := recovery_stream_receive_discard(m, 0)
+			testing.expectf(t, highest == u64(row.highest) && granted == expected, "row %d: %d of %d", index, granted, highest)
+			testing.expectf(t, m.recv_max_data == limit + row.granted, "row %d: %d", index, m.recv_max_data - limit)
+		}
+
+		s := stream_at(m, find_stream(m, 0))
+		testing.expectf(t, s.recv == row.state, "row %d: %v", index, s.recv)
+		testing.expectf(t, s.recv_retained == 0 && s.recv_got == s.recv_highest, "row %d: %d kept", index, s.recv_retained)
+		credit, released := recovery_stream_release(m, 0)
+		testing.expectf(t, credit == 0 && released == .None, "row %d: %d given back twice", index, credit)
+	}
+
+	h: Unit_Hold
+	unit_boot(t, &h, .Server)
+	highest, granted := recovery_stream_receive_discard(&h.m, 4)
+	testing.expect(t, highest == 0 && granted == 0, "a stream nothing came for has nothing to give back")
+}
+
+@(test)
 emit_waits_for_the_pacer_but_not_probes_or_close :: proc(t: ^testing.T) {
 	h: Unit_Hold
 	unit_boot(t, &h, .Client)

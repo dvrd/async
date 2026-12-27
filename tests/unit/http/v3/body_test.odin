@@ -727,7 +727,6 @@ h3_request_answered_before_its_body_ended_stops_the_client :: proc(t: ^testing.T
 
 		body_pair_send(t, &p, 0, octets[:], finished)
 		live_receive_application(s)
-		testing.expect_value(t, live_body_unsent(s, slot), !finished)
 		testing.expect(t, request_body_ready(&slot.request), "the handler was not told of its octets")
 		testing.expect_value(t, quic.find_buf(&s.transport, 0).recv_n, len(octets))
 		slot.ready = true
@@ -737,12 +736,10 @@ h3_request_answered_before_its_body_ended_stops_the_client :: proc(t: ^testing.T
 		testing.expect_value(t, s.qpack.stats.cancellations, 1)
 		buffer := quic.find_buf(&s.transport, 0)
 
-		if finished {
-			testing.expect(t, buffer == nil || !buffer.want_stop, "a whole body was told to stop")
-		} else if testing.expect(t, buffer != nil) {
+		if testing.expect(t, buffer != nil) {
 			testing.expect_value(t, buffer.recv_n, 0)
-			testing.expect(t, buffer.want_stop, "the client was not told to stop")
 			testing.expect_value(t, buffer.stop_error, u64(Error_Code.H3_No_Error))
+			testing.expect_value(t, buffer.want_stop && !buffer.stop_acked, !finished)
 		}
 	}
 }

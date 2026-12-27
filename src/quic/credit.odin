@@ -266,6 +266,7 @@ stream_allow :: proc(c: ^Connection, id: u64, unread: int, rest: u64) {
 	b := find_buf(c, id)
 
 	if b == nil { return }
+	if b.want_stop { return }
 	if b.recv_credit == 0 { return }
 	if stream_size_known(b) { return }
 

@@ -89,13 +89,12 @@ request_body_ready :: proc(r: ^Server_Request) -> bool {
 	return slot.request_body.moved
 }
 
+live_request_timeout :: proc(config: Live_Config) -> time.Duration {
+	return config.request_timeout if config.request_timeout > 0 else 30 * time.Second
+}
+
 live_request_deadline :: proc(s: ^Live, slot: ^In_Stream) {
-	duration := s.config.request_timeout
-
-	if duration <= 0 {
-		duration = 30 * time.Second
-	}
-
+	duration := live_request_timeout(s.config)
 	slot.request.deadline = time.time_add(quic.turn_clock_wall(), duration)
 	slot.deadline_us = transport_now_us() + duration_us(duration)
 	request_phase_handler_start(s, slot, duration, transport_now())
@@ -124,12 +123,6 @@ live_body_rest :: proc(slot: ^In_Stream) -> u64 {
 	}
 
 	return rest + rest / BODY_FRAME_LEAST * BODY_FRAME_HEADER + BODY_FRAME_HEADER_MOST
-}
-
-live_body_unsent :: proc(s: ^Live, slot: ^In_Stream) -> bool {
-	buffer := quic.find_buf(&s.transport, slot.id)
-
-	return !slot.fin && buffer != nil && !quic.stream_size_known(buffer)
 }
 
 live_body_unblock :: proc(s: ^Live, slot: ^In_Stream) {

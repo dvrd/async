@@ -10,6 +10,7 @@ import "core:time"
 import "shared:async/budget"
 import "shared:async/quic"
 import "shared:async/tls"
+import raw "../../../tests/support/quic_raw"
 
 UPLOAD_SITE_BODY :: 1 << 20
 UPLOAD_SITE_STORE :: 1024 * quic.STREAM_STORE_SHARE
@@ -460,6 +461,135 @@ h3_an_upload_that_says_its_length_is_told_no_limit_after_its_end :: proc(t: ^tes
 
 	testing.expect(t, told > 0, "no upload was told a limit")
 	testing.expect_value(t, late, 0)
+}
+
+Held_Request :: enum {
+	Never_Started,
+	Answered_Early,
+	Given_Up,
+}
+
+HELD_REQUEST :: 8
+HELD_REQUEST_GAP :: 3 * quic.POOL_BLOCK
+HELD_REQUEST_TIMEOUT :: 500 * time.Millisecond
+
+held_request_send :: proc(c: ^Client, frame: []u8) {
+	packet: [quic.K_MIN_INITIAL_DATAGRAM]u8
+	credit_test_send(c, packet[:raw.application_seal(&c.transport, packet[:], frame)])
+}
+
+held_request_octets :: proc(c: ^Client, offset: int, octets: []u8, fin: bool) {
+	frame: [quic.K_MIN_INITIAL_DATAGRAM]u8
+	n, fitted := quic.encode_stream(frame[:], 0, HELD_REQUEST, u64(offset), octets, fin)
+	assert(fitted)
+	held_request_send(c, frame[:n])
+}
+
+held_request_blocks :: proc(site: ^Upload_Site, wanted: bool, wait: time.Duration) -> (held: int) {
+	live := upload_site_live(site)
+
+	for began := time.tick_now(); time.tick_since(began) < wait; {
+		listener_step(&site.server.listener)
+		thread.yield()
+		held = live.transport.streams.held[.Recv]
+
+		if held > 0 == wanted {
+			break
+		}
+	}
+
+	return held
+}
+
+held_request_beside :: proc(t: ^testing.T, site: ^Upload_Site, id: u64) {
+	testing.expect(t, abuse_get(site.client, id, "/"))
+	answered := false
+
+	for began := time.tick_now(); !answered && time.tick_since(began) < ABUSE_WAIT; {
+		upload_site_step(site)
+		answered = upload_site_answer(site, id)
+	}
+
+	testing.expect(t, answered, "a request whose stream a later one opened is not answered")
+}
+
+held_request_run :: proc(t: ^testing.T, kind: Held_Request) {
+	LATE :: 1 << 14
+	octets: [600]u8
+	blocks := pool_test_blocks(16)
+	defer pool_test_blocks_free(blocks)
+	site := new(Upload_Site)
+	defer free(site)
+	config := upload_site_store(blocks)
+	config.request_timeout = HELD_REQUEST_TIMEOUT if kind == .Never_Started else ABUSE_WAIT * 10
+	port := upload_site_begin(t, site, config)
+	defer upload_site_end(site)
+	upload_site_join(t, site, port)
+	pool_test_handover(blocks)
+	client := site.client
+	live := upload_site_live(site)
+	began := time.tick_now()
+	held_request_octets(client, HELD_REQUEST_GAP, octets[:], kind == .Answered_Early)
+	testing.expectf(t, held_request_blocks(site, true, ABUSE_WAIT) > 0, "%v: nothing was held", kind)
+	held_request_beside(t, site, HELD_REQUEST - 4)
+
+	if kind != .Never_Started {
+		wire: [128]u8
+		target := "/held" if kind == .Given_Up else "/"
+		head := upload_head(wire[:], target, 0, false)
+		rest := HELD_REQUEST_GAP + len(octets) - head
+		header, error := frame_header_encode(wire[head:], FRAME_DATA, u64(rest - 3))
+		assert(error == nil && header == 3)
+		held_request_octets(client, 0, wire[:head + header], false)
+	}
+
+	if kind == .Given_Up {
+		slot := live_slot_find(live, HELD_REQUEST)
+
+		for turned := time.tick_now(); time.tick_since(turned) < ABUSE_WAIT; {
+			if slot.dispatched && !slot.unhandled {
+				break
+			}
+
+			listener_step(&site.server.listener)
+			thread.yield()
+		}
+
+		stop := [4]u8{0x05, HELD_REQUEST, 0x41, 0x0c}
+		held_request_send(client, stop[:])
+	}
+
+	left := held_request_blocks(site, false, 4 * HELD_REQUEST_TIMEOUT)
+	testing.expectf(t, left == 0, "%v: %d blocks are still held", kind, left)
+	waited := time.tick_since(began)
+	testing.expectf(
+		t,
+		kind != .Never_Started || waited >= HELD_REQUEST_TIMEOUT,
+		"%v: cut after %v",
+		kind,
+		waited,
+	)
+
+	if kind != .Answered_Early {
+		held_request_octets(client, LATE, octets[:], false)
+	}
+
+	held_request_octets(client, 0, octets[:100], false)
+	_ = held_request_blocks(site, true, HELD_REQUEST_TIMEOUT / 4)
+	left = live.transport.streams.held[.Recv]
+	testing.expectf(t, left == 0, "%v: octets that came late take %d blocks", kind, left)
+	testing.expect_value(t, live.open_requests, 0)
+	testing.expectf(t, upload_site_live(site) != nil, "%v: the connection ended: %s", kind, live.reason)
+	testing.expect_value(t, site.reasons[.Peer_Reset], int(kind == .Given_Up))
+}
+
+@(test)
+h3_a_request_that_is_over_holds_nothing_though_its_client_sends_no_more :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+
+	for kind in Held_Request {
+		held_request_run(t, kind)
+	}
 }
 
 Upload_Pieces :: struct {

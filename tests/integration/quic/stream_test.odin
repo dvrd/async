@@ -410,7 +410,9 @@ conn_local_streams_open_in_order_and_peer_streams_open_the_lower_ones :: proc(t:
 
 @(test)
 conn_released_reset_stream_returns_its_unread_connection_credit :: proc(t: ^testing.T) {
-	p := open_pair(t, many_stream_limits(), false)
+	limits := many_stream_limits()
+	limits.max_data, limits.recv_max_data = 300, 300
+	p := open_pair(t, limits, false)
 	defer close_pair(p)
 	settle(t, p)
 	data: [200]u8
@@ -1118,13 +1120,169 @@ conn_stop_sending_frees_the_stream_only_when_the_reset_arrives :: proc(t: ^testi
 	testing.expect(t, has_record(p.server, 0))
 	testing.expect(t, !quic.receive_reset(p.server, 0))
 	testing.expect_value(t, p.server.recv_streams[0], streams)
-	testing.expect_value(t, p.server.model.recv_max_data, limit)
+	testing.expect_value(t, p.server.model.recv_max_data, limit + 200)
 	testing.expect(t, !p.server.max_streams_dirty[0])
 	run_out(t, p)
 	testing.expect(t, !has_record(p.server, 0))
 	testing.expect_value(t, p.server.recv_streams[0], streams + 1)
 	testing.expect_value(t, p.server.model.recv_max_data, limit + 200)
-	testing.expect_value(t, p.client.model.max_data, limit + 200)
+}
+
+offered_take :: proc(user: rawptr, id: u64, octets: []u8) -> int {
+	(cast(^int)user)^ += len(octets)
+	return 0
+}
+
+@(test)
+conn_a_stopped_stream_holds_nothing_and_its_octets_are_only_counted :: proc(t: ^testing.T) {
+	GAP :: 20_000
+	store := test_stream_store(16 * quic.STREAM_STORE_SHARE)
+	defer test_stream_store_free(store)
+	own: []u8
+	refused: u64
+	p := started_pair(t, test_store_windows(store), START_SERVER, &own, refused = &refused)
+	defer _ = mem.free_bytes(own)
+	defer close_pair(p)
+
+	s := p.server
+	offered := 0
+	s.reader = {take = offered_take, user = &offered}
+	limit := s.model.recv_max_data
+	octets: [400]u8
+	held: [2]int
+
+	for id, index in ([]u64{4, 0}) {
+		held[index] = s.streams.held[.Recv]
+		testing.expect_value(t, inject_stream(t, p, id, 0, octets[:100], false), quic.Connection_Error.None)
+		testing.expect_value(t, inject_stream(t, p, id, GAP, octets[:], false), quic.Connection_Error.None)
+	}
+
+	stopped, other := quic.find_buf(s, 0), quic.find_buf(s, 4)
+	testing.expect_value(t, stopped.recv_held, 500)
+	testing.expect_value(t, s.model.recv_max_data, limit)
+	testing.expect_value(t, offered, 200)
+	testing.expect_value(t, quic.stop_sending_with_error(s, 0, 7), quic.Connection_Error.None)
+	rest := store_empty(store)
+	defer {
+		budget.block_give_all(&store.pool, rest[:])
+		delete(rest)
+	}
+
+	Late :: struct {
+		offset, size: int,
+		highest:      u64,
+		why:          string,
+	}
+
+	for late in ([]Late {
+		{0, 0, GAP + 400, "the stop"},
+		{0, 400, GAP + 400, "octets that fill the gap"},
+		{GAP + 200, 400, GAP + 600, "octets of which half came before"},
+		{2 * GAP, 400, 2 * GAP + 400, "octets beyond another gap"},
+	}) {
+		failed := inject_stream(t, p, 0, u64(late.offset), octets[:late.size], false)
+		testing.expectf(t, failed == .None, "%s: %v", late.why, failed)
+		testing.expectf(t, stopped.recv_held == 0 && stopped.recv_n == 0, "%s: %d held", late.why, stopped.recv_held)
+		testing.expectf(t, s.streams.held[.Recv] == held[1], "%s: blocks held", late.why)
+		testing.expectf(t, s.model.recv_max_data == limit + late.highest, "%s: %d", late.why, s.model.recv_max_data - limit)
+		testing.expectf(t, s.credit.delivered == 200, "%s: %d earned", late.why, s.credit.delivered)
+	}
+
+	testing.expect_value(t, other.recv_held, 500)
+	testing.expect_value(t, offered, 200)
+	testing.expect_value(t, refused, u64(0))
+	testing.expect(t, s.max_data_dirty, "the peer is not told what the stream gave back")
+	allowed := stopped.recv_credit
+	quic.stream_allow(s, 0, 0, quic.STREAM_REST_UNKNOWN)
+	testing.expect(t, stopped.recv_credit == allowed && !stopped.credit_dirty, "a stopped stream is let go on")
+	testing.expect_value(t, inject_stream(t, p, 0, allowed, octets[:1], false), quic.Connection_Error.Flow_Control)
+	testing.expect_value(t, s.fail_code, u64(0x3))
+}
+
+@(test)
+conn_a_stopped_stream_ends_as_soon_as_its_size_is_known :: proc(t: ^testing.T) {
+	SENT :: 200
+	SIZE :: 5000
+
+	for reset in ([]bool{false, true}) {
+		for known_first in ([]bool{false, true}) {
+			if reset && known_first {
+				continue
+			}
+
+			p := open_pair(t, wide_limits(), false, bulk_windows(), true)
+			defer close_pair(p)
+			settle(t, p)
+			s := p.server
+			octets: [SENT]u8
+			n, failed := quic.write(p.client, 0, octets[:], false)
+			testing.expect(t, n == SENT && failed == .None)
+			settle(t, p)
+			limit := s.model.recv_max_data
+			n, failed = quic.write(s, 0, octets[:1], true)
+			testing.expect(t, n == 1 && failed == .None)
+			settle(t, p)
+
+			if known_first {
+				testing.expect_value(t, inject_stream(t, p, 0, SIZE - 1, octets[:1], true), quic.Connection_Error.None)
+			}
+
+			testing.expect_value(t, quic.stop_sending_with_error(s, 0, 7), quic.Connection_Error.None)
+			testing.expect_value(t, has_record(s, 0), !known_first)
+
+			if reset {
+				testing.expect_value(t, inject_reset(t, p, 0, SIZE), quic.Connection_Error.None)
+			} else if !known_first {
+				testing.expect_value(t, inject_stream(t, p, 0, SIZE - 1, octets[:1], true), quic.Connection_Error.None)
+			}
+
+			testing.expectf(t, !has_record(s, 0), "reset %v, known first %v: the record stays", reset, known_first)
+			testing.expect_value(t, s.model.recv_max_data, limit + SIZE)
+			testing.expect_value(t, s.model.recv_data, SIZE)
+		}
+	}
+}
+
+@(test)
+conn_a_stopped_stream_keeps_to_its_final_size :: proc(t: ^testing.T) {
+	SIZE :: 300
+
+	for past in ([]bool{false, true}) {
+		p := open_pair(t, wide_limits(), false, bulk_windows(), true)
+		defer close_pair(p)
+		settle(t, p)
+		octets: [SIZE]u8
+		testing.expect_value(t, inject_stream(t, p, 0, SIZE, octets[:SIZE], false), quic.Connection_Error.None)
+		testing.expect_value(t, quic.stop_sending_with_error(p.server, 0, 7), quic.Connection_Error.None)
+
+		if past {
+			testing.expect_value(t, inject_stream(t, p, 0, 2 * SIZE, nil, true), quic.Connection_Error.None)
+			testing.expect(t, inject_stream(t, p, 0, 2 * SIZE, octets[:1], false) != .None, "octets past the end were accepted")
+		} else {
+			testing.expect(t, inject_stream(t, p, 0, SIZE, nil, true) != .None, "an end before octets that came was accepted")
+		}
+
+		testing.expect_value(t, p.server.fail_code, u64(0x6))
+	}
+}
+
+@(test)
+conn_a_peer_is_told_to_stop_only_when_octets_are_still_to_come :: proc(t: ^testing.T) {
+	for whole in ([]bool{true, false}) {
+		p := open_pair(t, many_stream_limits(), false, {}, true)
+		defer close_pair(p)
+		settle(t, p)
+		octets: [200]u8
+		n, failed := quic.write(p.client, 0, octets[:], whole)
+		testing.expect(t, n == len(octets) && failed == .None)
+		settle(t, p)
+		limit := p.server.model.recv_max_data
+		testing.expect_value(t, quic.stop_sending_with_error(p.server, 0, 7), quic.Connection_Error.None)
+		testing.expect_value(t, p.server.model.recv_max_data, limit + len(octets))
+		settle(t, p)
+		_, told := quic.receive_stop_error(p.client, 0)
+		testing.expect_value(t, told, !whole)
+	}
 }
 
 send_limit_of :: proc(c: ^quic.Connection, id: u64) -> u64 {
@@ -1241,6 +1399,18 @@ test_stream_store_free :: proc(store: ^Test_Stream_Store) {
 	_ = mem.free_bytes(store.region)
 	_ = mem.free_bytes(store.flight_region)
 	free(store)
+}
+
+store_empty :: proc(store: ^Test_Stream_Store) -> (blocks: [dynamic][^]u8) {
+	for {
+		block, failed := budget.block_take(&store.pool)
+
+		if failed != nil {
+			return blocks
+		}
+
+		append(&blocks, block)
+	}
 }
 
 test_store_windows :: proc(store: ^Test_Stream_Store) -> quic.Stream_Windows {
