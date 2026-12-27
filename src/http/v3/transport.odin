@@ -2721,9 +2721,6 @@ client_early_retry :: proc(c: ^Client) -> bool {
 		return true
 	}
 
-	c.hs.zero_rtt = c.transport.hs.zero_rtt
-	c.hs.have_zero_rtt = true
-
 	if e := quic.early_update_peer_id(&c.transport, c.dcid[:c.dcid_len]); e != .None {
 		return client_fail(c, .Protocol, "early retry cid")
 	}

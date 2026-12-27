@@ -1,5 +1,6 @@
 package http3
 
+import "shared:async/quic"
 import "shared:async/tls"
 import "core:fmt"
 import "core:mem"
@@ -447,6 +448,18 @@ w4_client_tunnel_misuse :: proc(t: ^testing.T) {
 
 @(test)
 w4_client_early_flags_per_exchange :: proc(t: ^testing.T) {
+	early_flags_per_exchange(t, nil)
+}
+
+@(test)
+w4_client_early_data_goes_again_after_a_retry :: proc(t: ^testing.T) {
+	tokens: quic.Retry_Tokens
+	retry_test_tokens(&tokens)
+	defer quic.retry_tokens_destroy(&tokens)
+	early_flags_per_exchange(t, &tokens)
+}
+
+early_flags_per_exchange :: proc(t: ^testing.T, retry: ^quic.Retry_Tokens) {
 	keys: tls.Server_Ticket_Keys
 	assert(tls.server_ticket_keys_init(&keys) == nil)
 	defer tls.server_ticket_keys_close(&keys)
@@ -466,7 +479,7 @@ w4_client_early_flags_per_exchange :: proc(t: ^testing.T) {
 	f := new(E2E)
 	defer free(f)
 
-	if !e2e_start(t, f, {tickets = &tickets, early_request_policy = e2e_early_policy, max_request_body = 1 << 20}) {
+	if !e2e_start(t, f, {tickets = &tickets, early_request_policy = e2e_early_policy, max_request_body = 1 << 20, retry = retry}) {
 		return
 	}
 
@@ -489,10 +502,16 @@ w4_client_early_flags_per_exchange :: proc(t: ^testing.T) {
 	pool := new(Pool)
 	defer free(pool)
 	e2e_exchange(f, pool, {method = "GET", target = "/fix/300", session_cache = &cache, early_data = true}, E2E_EXCHANGE_WAIT, result)
-	testing.expect(t, result.error == .None && result.early_sent && result.early_accepted)
+	testing.expectf(t, result.error == .None && result.early_sent && result.early_accepted, "%v %q sent %v accepted %v", result.error, e2e_reason(result), result.early_sent, result.early_accepted)
+
+	for slot in pool.slots {
+		testing.expect(t, !slot.used || slot.client.retry.accepted == (retry != nil), "the server asked for a Retry")
+	}
+
 	sync.lock(&f.lock)
 	early_calls := f.early_calls
 	sync.unlock(&f.lock)
+	testing.expect_value(t, early_calls, 1)
 	data: [2000]u8
 	e2e_exchange(f, pool, {method = "POST", target = "/echo", body = data[:], session_cache = &cache}, E2E_EXCHANGE_WAIT, result)
 	sync.lock(&f.lock)
