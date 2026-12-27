@@ -1058,6 +1058,7 @@ server_memory_begin :: proc(s: ^Server, workers: int) -> Error {
 
 	if error != nil {
 		tls_record_pool_destroy(&s._records)
+		h3_request_pools_destroy(&s._h3_requests)
 		block_pools_destroy(&s._blocks)
 		budget.region_release(&s._region)
 		return budget_allocator_failure(error)

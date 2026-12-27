@@ -700,3 +700,76 @@ server_memory_plan_shares_h2_buffers :: proc(t: ^testing.T) {
 	least := server_memory_plan(server_memory_required(needs), needs)
 	testing.expect(t, least.specs[SERVER_POOL_H2_BUFFER].count >= 2 * 5, "two a share")
 }
+
+Nth_Allocator :: struct {
+	backing: mem.Allocator,
+	at:      int,
+	calls:   int,
+	live:    int,
+}
+
+nth_allocator_proc :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	location := #caller_location,
+) -> ([]u8, mem.Allocator_Error) {
+	n := cast(^Nth_Allocator)data
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed:
+		n.calls += 1
+		if n.calls == n.at do return nil, .Out_Of_Memory
+		n.live += 1
+	case .Free:
+		if old_memory != nil do n.live -= 1
+	}
+	return n.backing.procedure(n.backing.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+@(test)
+server_memory_begin_gives_everything_back_when_an_allocation_is_refused :: proc(t: ^testing.T) {
+	WORKERS :: 2
+	needs := memory_full_shape({.HTTP1, .HTTP2, .HTTP3}, WORKERS, 8, 8)
+	plan := server_memory_plan(server_memory_required(needs), needs)
+	refused := 0
+	for at := 1; at < 100; at += 1 {
+		n := Nth_Allocator{backing = context.allocator, at = at}
+		s := new(Server)
+		defer free(s)
+		s._config = {
+			protocols = needs.protocols,
+			tls = Accept_TLS_Config{},
+			request_bytes = needs.request_bytes,
+			max_connections = 8,
+			http3 = {max_connections = 4, listeners = WORKERS},
+			allocator = {nth_allocator_proc, &n},
+		}
+		s._plan = plan
+		s._h2_heap_bytes = server_connection_heap_bytes(needs)
+		error := server_memory_begin(s, WORKERS)
+		if error == nil {
+			testing.expect_value(t, load_gauge_bytes(&s._gauge), s._region.prefaulted_bytes)
+			testing.expect_value(t, s._region.reserved_bytes - s._region.prefaulted_bytes, memory_on_demand_bytes(plan))
+			server_memory_end(s)
+		} else {
+			refused += 1
+		}
+		testing.expectf(t, n.live == 0, "allocation %d refused: %d still held", at, n.live)
+		testing.expectf(t, s._region.base == nil, "allocation %d refused: the region is still mapped", at)
+		testing.expectf(t, load_gauge_bytes(&s._gauge) == 0, "allocation %d refused: %d octets counted", at, load_gauge_bytes(&s._gauge))
+		if error == nil do break
+	}
+	testing.expectf(t, refused >= 6, "%d allocations refused in turn", refused)
+}
+
+memory_on_demand_bytes :: proc(plan: Server_Memory_Plan) -> (bytes: i64) {
+	for spec in plan.specs {
+		if !spec.on_demand do continue
+		pages := (i64(spec.stride) * i64(spec.count) + 4095) / 4096
+		bytes += pages * 4096
+	}
+
+	return bytes
+}
