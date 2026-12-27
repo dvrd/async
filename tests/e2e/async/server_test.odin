@@ -20,6 +20,7 @@ US_ECHO_BYTES :: 20000
 US_SLOW :: 100 * time.Millisecond
 US_LATE_HEAD :: UC_PACED_DOWNLOAD + UC_HEAD_SCALE * 2 * time.Second
 US_POLL :: time.Second
+US_WS_CLOSE :: 15 * time.Second
 
 US_Route :: enum {
 	Missing,
@@ -462,6 +463,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 			policy.origin = proc(origin: string, user: rawptr) -> bool {return true}
 		}
 		config := async.WS_Session_Config {
+			close_timeout = US_WS_CLOSE,
 			events = {on_message = proc(s: ^async.WS_Session, message: ^async.WS_Message, user: rawptr) {
 					_ = async.ws_session_message_send(s, message.kind, message.payload)
 				}},
@@ -1407,6 +1409,10 @@ usw_events :: proc(c: ^USW_Client) -> async.WS_Events {
 	}
 }
 
+usw_session :: proc(c: ^USW_Client) -> async.WS_Session_Config {
+	return {events = usw_events(c), close_timeout = US_WS_CLOSE}
+}
+
 usw_dial :: proc(c: ^USW_Client) -> async.Dial_Config {
 	return {
 		host     = "127.0.0.1",
@@ -1437,7 +1443,7 @@ usw_resume :: proc(data: rawptr) -> async.Resume_Result {
 			config := async.WS_Dial_Config {
 				dial    = usw_dial(c),
 				options = usw_options(c),
-				session = {events = usw_events(c)},
+				session = usw_session(c),
 			}
 			if error := async.ws_dial_begin(&c.dial, &c.task, &c.stream, config); error != nil {
 				c.error, c.failed = error, true
@@ -1504,7 +1510,7 @@ usw_resume :: proc(data: rawptr) -> async.Resume_Result {
 			c.h2_on = true
 		}
 		if !c.connected && !c.ended {
-			error := async.ws_connect_h2(&c.h2, &c.x, usw_options(c), &c.session, {events = usw_events(c)})
+			error := async.ws_connect_h2(&c.h2, &c.x, usw_options(c), &c.session, usw_session(c))
 			if error == .Pending {
 				return async.h2_client_resume(&c.h2)
 			}
@@ -1530,7 +1536,7 @@ usw_resume :: proc(data: rawptr) -> async.Resume_Result {
 	case .HTTP3:
 		if !c.started {
 			c.started = true
-			error := async.ws_connect_h3(c.pool, &c.tunnel, &c.task, usw_options(c), usw_dial(c), &c.session, {events = usw_events(c)})
+			error := async.ws_connect_h3(c.pool, &c.tunnel, &c.task, usw_options(c), usw_dial(c), &c.session, usw_session(c))
 			if error != nil {
 				c.error, c.failed = error, true
 				return .Done
