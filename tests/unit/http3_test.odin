@@ -913,7 +913,7 @@ h3_body_probe_open :: proc(l: ^H3_Server, b: ^H3_Body_Probe, body: string) -> ^H
 	h3_mark_probe_open(l, &b.mark)
 	slot := &b.slot
 	slot.id = 4
-	slot.used, slot.dispatched = true, true
+	slot.dispatched = true
 	slot.buf = b.octets[:]
 	slot.request.live = b.mark.live
 	slot.request_body.length = -1

@@ -92,7 +92,7 @@ H3_Server_Config :: struct {
 
 H3_Request_Pools :: struct {
 	requests:  budget.Sharded_Pool,
-	pages:     budget.Sharded_Pool,
+	records:   budget.Sharded_Pool,
 	streams:   budget.Sharded_Pool,
 	connections: budget.Sharded_Pool,
 	extensions: budget.Sharded_Pool,
@@ -114,7 +114,7 @@ h3_request_pools_init :: proc(
 	listeners: int,
 	requests: []u8,
 	stride: int,
-	pages: []u8,
+	records: []u8,
 	streams: []u8,
 	connections: []u8,
 	connection_stride: int,
@@ -151,11 +151,11 @@ h3_request_pools_init :: proc(
 
 	if initialized == .None {
 		initialized = budget.sharded_pool_init(
-			&p.pages,
-			pages,
-			http3.SLOT_PAGE_BYTES,
+			&p.records,
+			records,
+			http3.STREAM_RECORD_BYTES,
 			storage[listeners:2 * listeners],
-			len(pages) / http3.SLOT_PAGE_BYTES,
+			len(records) / http3.STREAM_RECORD_BYTES,
 		)
 	}
 
@@ -238,7 +238,7 @@ h3_request_pools_init :: proc(
 		return initialized
 	}
 
-	p.counted = i64(len(requests) + len(pages) + len(streams))
+	p.counted = i64(len(requests) + len(records) + len(streams))
 	p.counted += i64(len(extensions) + len(post_handshakes))
 	p.counted += i64(len(flights) + len(early_controls) + len(pendings))
 	sync.atomic_add(&gauge.shards[0].bytes, p.counted)
@@ -251,7 +251,7 @@ h3_request_pools_destroy :: proc(p: ^H3_Request_Pools) {
 	}
 
 	budget.sharded_pool_destroy(&p.requests)
-	budget.sharded_pool_destroy(&p.pages)
+	budget.sharded_pool_destroy(&p.records)
 	if p.streams.pools != nil {
 		budget.sharded_pool_destroy(&p.streams)
 	}
@@ -290,7 +290,7 @@ h3_request_pool_of :: proc(
 	p: ^H3_Request_Pools,
 	shard: int,
 ) -> (
-	requests, pages: ^budget.Block_Pool,
+	requests, records: ^budget.Block_Pool,
 	streams: quic.Stream_Store,
 	connections: ^budget.Block_Pool,
 ) {
@@ -329,7 +329,7 @@ h3_request_pool_of :: proc(
 		connections = &p.connections.pools[shard]
 	}
 
-	return &p.requests.pools[shard], &p.pages.pools[shard], streams, connections
+	return &p.requests.pools[shard], &p.records.pools[shard], streams, connections
 }
 
 h3_pending_pool_of :: proc(p: ^H3_Request_Pools, shard: int) -> ^budget.Block_Pool {
@@ -589,11 +589,10 @@ h3_server_open :: proc(
 		live.early_request_data = l
 	}
 
-	live.request_pool, live.page_pool, live.stream_store, live.connection_pool = h3_request_pool_of(
-		settings.request_pools,
-		shard,
-	)
-	live.pending_pool = h3_pending_pool_of(settings.request_pools, shard)
+	pools := settings.request_pools
+	live.request_pool, live.record_pool, live.stream_store, live.connection_pool =
+		h3_request_pool_of(pools, shard)
+	live.pending_pool = h3_pending_pool_of(pools, shard)
 	l._live.config = live
 	l._live.pressed = l._config.handshake_pressed
 	l._live.shard = shard

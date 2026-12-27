@@ -173,6 +173,7 @@ Connection_Timer :: struct {
 
 Buf :: struct {
 	id:                                                             u64,
+	user:                                                           rawptr,
 	n:                                                              int,
 	sent:                                                           int,
 	recv_n:                                                         int,

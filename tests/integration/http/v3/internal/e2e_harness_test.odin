@@ -715,19 +715,16 @@ e2e_snapshot :: proc(f: ^E2E, pool: ^Pool) -> E2E_Idle {
 			continue
 		}
 
-		for slot_at in 0 ..< LIVE_STREAMS {
-			slot := live_slot_at(peer, slot_at) or_continue
-			if !slot.used {
-				continue
+		for slot := peer.requests.first; slot != nil; slot = slot.next {
+			idle.server_bidi += 1
+
+			if !slot.released {
+				idle.server_unreleased += 1
 			}
+		}
 
-			if slot.id & 2 == 0 {
-				idle.server_bidi += 1
-
-				if !slot.released {
-					idle.server_unreleased += 1
-				}
-			} else {
+		for stream in peer.uni_streams {
+			if stream.used {
 				idle.server_uni += 1
 			}
 		}

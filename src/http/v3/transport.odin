@@ -1790,8 +1790,7 @@ live_deadline_close :: proc(s: ^Live) {
 	s.timeout_closing = true
 	s.draining = true
 
-	for slot_at in 0 ..< LIVE_STREAMS {
-		slot := live_slot_at(s, slot_at) or_continue
+	for slot := s.requests.first; slot != nil; slot = slot.next {
 		live_release(s, slot, .Deadline)
 	}
 

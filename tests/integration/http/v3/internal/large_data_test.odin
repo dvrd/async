@@ -42,8 +42,7 @@ raw_body_worker :: proc(s: ^Raw_Body_Server) {
 				continue
 			}
 
-			for slot_at in 0 ..< LIVE_STREAMS {
-				slot := live_slot_at(p, slot_at) or_continue
+			for slot := p.requests.first; slot != nil; slot = slot.next {
 				if !slot.ready || slot.released || slot.response_at < slot.response_n {
 					continue
 				}

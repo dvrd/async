@@ -429,68 +429,39 @@ live_recycle_streams :: proc(s: ^Live) {
 		return
 	}
 
-	for slot_at in 0 ..< LIVE_STREAMS {
-		slot := live_slot_at(s, slot_at) or_continue
+	after: ^In_Stream
 
-		if !slot.used || slot.cancel_pending {
+	for slot := s.requests.first; slot != nil; slot = after {
+		after = slot.next
+
+		if !slot.released || slot.cancel_pending {
 			continue
 		}
 
-		if slot.id & 3 == 0 && !slot.released || slot.id & 3 != 0 && slot.id & 3 != 2 {
-			continue
+		if quic.find_buf(&s.transport, slot.id) == nil {
+			live_slot_clear(s, slot)
 		}
+	}
 
-		if buffer := quic.find_buf(&s.transport, slot.id);
-		   buffer != nil && (slot.id & 2 == 0 || !buffer.want_stop) {
-			continue
+	for &stream in s.uni_streams {
+		if stream.used && quic.find_buf(&s.transport, stream.id) == nil {
+			live_uni_free(s, &stream)
 		}
-
-		live_slot_free(s, slot)
-		live_slot_clear(s, slot)
 	}
 }
 
-live_stream_abandoned :: proc(s: ^Live, id: u64) -> bool {
-	if live_slot_find(s, id) != nil {
-		return false
-	}
-
-	buffer := quic.find_buf(&s.transport, id)
-
-	if buffer == nil {
-		return false
-	}
-
-	if id & 2 != 0 {
-		return buffer.want_stop
-	}
-
-	return buffer.reset && buffer.want_stop
-}
-
-live_stream_refuse :: proc(s: ^Live, id: u64, exhausted: bool) -> bool {
-	if !exhausted && !live_unproductive_spend(s) {
-		return false
-	}
-
-	code := Error_Code.H3_Stream_Creation_Error
-
-	if id & 2 == 0 {
-		code = .H3_Request_Rejected
-		_ = quic.reset_stream_with_error(&s.transport, id, u64(code))
-	}
-
-	_ = quic.stop_sending_with_error(&s.transport, id, u64(code))
+live_request_refuse :: proc(s: ^Live, id: u64) {
+	code := u64(Error_Code.H3_Request_Rejected)
+	_ = quic.reset_stream_with_error(&s.transport, id, code)
+	_ = quic.stop_sending_with_error(&s.transport, id, code)
 	live_stream_settle(s, id)
-
-	return true
 }
 
 live_stream_settle :: proc(s: ^Live, id: u64) {
 	_, _, _ = quic.read(&s.transport, id, nil)
 }
 
-live_requests_open :: proc(s: ^Live, now: i64) -> bool {
+live_requests_open :: proc(s: ^Live, now: i64) {
 	for ; s.requests_seen < s.transport.opened[0]; s.requests_seen += 1 {
 		id := s.requests_seen << 2
 
@@ -498,19 +469,12 @@ live_requests_open :: proc(s: ^Live, now: i64) -> bool {
 			continue
 		}
 
-		slot, exhausted := live_slot_claim(s, id)
-
-		if slot != nil {
+		if slot := live_slot_claim(s, id); slot != nil {
 			request_phase_begin(s, slot, .Header, s.config.request_phases.header, now)
-			continue
-		}
-
-		if !live_stream_refuse(s, id, exhausted) {
-			return false
+		} else {
+			live_request_refuse(s, id)
 		}
 	}
-
-	return true
 }
 
 critical_stream_stopped :: proc(transport: ^quic.Connection, ids: ..u64) -> bool {
@@ -534,15 +498,11 @@ live_stream_take :: proc(user: rawptr, id: u64, octets: []u8) -> int {
 		return len(octets)
 	}
 
-	slot := live_slot_find(s, id)
-
-	if slot == nil {
-		if live_stream_abandoned(s, id) {
-			return len(octets)
-		}
-
-		slot = live_in_stream(s, id)
+	if id & 2 != 0 {
+		return live_uni_take(s, id, octets)
 	}
+
+	slot := live_slot_claim(s, id)
 
 	if slot == nil {
 		return 0
@@ -552,10 +512,9 @@ live_stream_take :: proc(user: rawptr, id: u64, octets: []u8) -> int {
 		return len(octets)
 	}
 
-	if !live_slot_buffer(s, slot) {
-		slot.starved = id & 2 == 0
-
-		return len(octets) if slot.starved else 0
+	if !live_request_block(s, slot) {
+		slot.starved = true
+		return len(octets)
 	}
 
 	if len(slot.buf) - slot.contig < len(octets) {
@@ -565,6 +524,25 @@ live_stream_take :: proc(user: rawptr, id: u64, octets: []u8) -> int {
 	taken := copy(slot.buf[slot.contig:], octets)
 	slot.contig += taken
 	used_mark(&slot.buf_used, slot.contig)
+
+	return taken
+}
+
+live_uni_take :: proc(s: ^Live, id: u64, octets: []u8) -> int {
+	stream := live_uni_claim(s, id)
+
+	if stream == nil || !live_uni_buffer(s, stream) {
+		return 0
+	}
+
+	assert(!stream.discard, "octets of a stream that is not read any more")
+
+	if len(stream.buf) - stream.contig < len(octets) {
+		live_uni_compact(stream)
+	}
+
+	taken := copy(stream.buf[stream.contig:], octets)
+	stream.contig += taken
 
 	return taken
 }
@@ -583,6 +561,16 @@ live_slot_compact :: proc(slot: ^In_Stream) {
 	slot.parsed = 0
 }
 
+live_uni_compact :: proc(stream: ^Uni_Stream) {
+	if stream.parsed == 0 {
+		return
+	}
+
+	copy(stream.buf, stream.buf[stream.parsed:stream.contig])
+	stream.contig -= stream.parsed
+	stream.parsed = 0
+}
+
 live_receive_application :: proc(s: ^Live) {
 	now := transport_now()
 
@@ -596,143 +584,157 @@ live_receive_application :: proc(s: ^Live) {
 	}
 
 	live_recycle_streams(s)
-
-	if !live_requests_open(s, now) {
-		return
-	}
-
+	live_requests_open(s, now)
 	readable: [quic.CONNECTION_STREAMS]u64 = ---
 
 	for id in quic.unsettled_ids(&s.transport, readable[:]) {
-		if id & 2 != 0 && !quic.stream_readable(&s.transport, id) {
-			continue
+		received := live_uni_receive(s, id) if id & 2 != 0 else live_request_receive(s, id)
+
+		if !received {
+			return
+		}
+	}
+}
+
+live_uni_receive :: proc(s: ^Live, id: u64) -> bool {
+	if !quic.stream_readable(&s.transport, id) {
+		return true
+	}
+
+	stream := live_uni_claim(s, id)
+	assert(stream != nil, "a client has no more one-way streams open than it was allowed")
+
+	if quic.receive_reset(&s.transport, id) {
+		if stream.opened && qpack_critical_stream(stream.msg.class) {
+			die_h3(s, "critical stream reset", connection_error(.H3_Closed_Critical_Stream))
+			return false
 		}
 
-		if live_stream_abandoned(s, id) {
-			live_stream_settle(s, id)
-			continue
+		stream.discard = true
+	}
+
+	if stream.discard {
+		live_stream_settle(s, id)
+		return true
+	}
+
+	if !live_uni_buffer(s, stream) {
+		die(s, "stream allocation")
+		return false
+	}
+
+	for {
+		if !live_uni_advance(s, stream) {
+			return false
 		}
 
-		slot, exhausted := live_slot_claim(s, id)
+		live_uni_compact(stream)
 
-		if slot == nil {
-			if !live_stream_refuse(s, id, exhausted) {
-				return
+		if stream.fin || stream.contig == len(stream.buf) {
+			return true
+		}
+
+		n, fin, e := quic.read(&s.transport, id, stream.buf[stream.contig:])
+
+		if e != .None {
+			die(s, "stream read")
+			return false
+		}
+
+		stream.contig += n
+		stream.fin = fin
+
+		if n == 0 && !fin {
+			return true
+		}
+	}
+}
+
+live_request_receive :: proc(s: ^Live, id: u64) -> bool {
+	slot := live_slot_find(s, id)
+
+	if slot == nil || slot.released {
+		live_stream_settle(s, id)
+		return true
+	}
+
+	if _, stopped := quic.receive_stop_error(&s.transport, id); stopped {
+		return live_unproductive_spend(s) && live_cancel_request(s, slot, .Peer_Reset)
+	}
+
+	if quic.receive_reset(&s.transport, id) {
+		if !live_unproductive_spend(s) || !live_cancel_request(s, slot, .Peer_Reset) {
+			return false
+		}
+
+		_ = quic.reset_stream_with_error(&s.transport, id, u64(Error_Code.H3_Request_Cancelled))
+		live_stream_settle(s, id)
+		return true
+	}
+
+	if live_body_open(slot) {
+		if live_body_grew(s, slot) {
+			live_body_arrived(s, slot)
+		}
+
+		return true
+	}
+
+	for {
+		if slot.qpack_waiting || slot.connect_backpressure {
+			if !live_h3_stream(s, slot) {
+				return false
 			}
 
-			continue
-		}
-
-		if slot.released {
-			if id & 2 == 0 {
-				live_stream_settle(s, id)
-			}
-
-			continue
-		}
-
-		if _, stopped := quic.receive_stop_error(&s.transport, id); stopped && id & 2 == 0 {
-			if !live_unproductive_spend(s) || !live_cancel_request(s, slot, .Peer_Reset) {
-				return
-			}
-
-			continue
-		}
-
-		if quic.receive_reset(&s.transport, id) {
-			if id & 2 != 0 {
-				if slot.opened && qpack_critical_stream(slot.class) {
-					die_h3(s, "critical stream reset", connection_error(.H3_Closed_Critical_Stream))
-					return
-				}
-
-				slot.discard = true
-				live_release(s, slot, .Peer_Reset)
-				taken: [1]u8
-				_, _, _ = quic.read(&s.transport, id, taken[:])
-				continue
-			}
-
-			if !live_unproductive_spend(s) || !live_cancel_request(s, slot, .Peer_Reset) {
-				return
-			}
-
-			_ = quic.reset_stream_with_error(&s.transport, id, u64(Error_Code.H3_Request_Cancelled))
-			taken: [1]u8
-			_, _, _ = quic.read(&s.transport, id, taken[:])
-			continue
-		}
-
-		if live_body_open(slot) {
-			if live_body_grew(s, slot) {
-				live_body_arrived(s, slot)
-			}
-
-			continue
-		}
-
-		for {
 			if slot.qpack_waiting || slot.connect_backpressure {
-				if !live_h3_stream(s, slot) {
-					return
-				}
+				return true
+			}
+		}
 
-				if slot.qpack_waiting || slot.connect_backpressure {
-					break
-				}
+		if slot.starved || !live_request_block(s, slot) {
+			return server_reject_request(s, slot)
+		}
+
+		live_slot_compact(slot)
+
+		if slot.contig == len(slot.buf) {
+			if !live_h3_stream(s, slot) {
+				return false
 			}
 
-			if slot.starved || !live_slot_buffer(s, slot) {
-				if slot.id & 2 == 0 {
-					_ = server_reject_request(s, slot)
-					break
-				}
-
-				die(s, "stream allocation")
-				return
+			if slot.qpack_waiting || slot.connect_backpressure || live_body_open(slot) {
+				return true
 			}
 
 			live_slot_compact(slot)
+		}
 
-			if slot.contig == len(slot.buf) {
-				if !live_h3_stream(s, slot) {
-					return
-				}
+		if slot.contig == len(slot.buf) {
+			die_h3(s, "frame limit", HTTP3_Error.Limit_Exceeded, .Connection)
+			return false
+		}
 
-				if slot.qpack_waiting || slot.connect_backpressure || live_body_open(slot) {
-					break
-				}
+		n, fin, e := quic.read(&s.transport, id, slot.buf[slot.contig:])
 
-				live_slot_compact(slot)
-			}
+		if e != .None {
+			die(s, "stream read")
+			return false
+		}
 
-			if slot.contig == len(slot.buf) {
-				die_h3(s, "frame limit", HTTP3_Error.Limit_Exceeded, .Connection)
-				return
-			}
+		slot.contig += n
+		slot.fin = fin
+		used_mark(&slot.buf_used, slot.contig)
 
-			n, fin, e := quic.read(&s.transport, id, slot.buf[slot.contig:])
+		if !live_h3_stream(s, slot) {
+			return false
+		}
 
-			if e != .None {
-				die(s, "stream read")
-				return
-			}
+		if slot.qpack_waiting || slot.connect_backpressure || n == 0 || fin {
+			return true
+		}
 
-			slot.contig += n
-			slot.fin = fin
-			used_mark(&slot.buf_used, slot.contig)
-
-			if !live_h3_stream(s, slot) {
-				return
-			}
-
-			if slot.qpack_waiting || slot.connect_backpressure || n == 0 || fin {
-				break
-			}
-
-			if live_body_open(slot) {
-				break
-			}
+		if live_body_open(slot) {
+			return true
 		}
 	}
 }
@@ -1010,14 +1012,12 @@ live_release :: proc(s: ^Live, slot: ^In_Stream, reason: Release_Reason) {
 		return
 	}
 
-	if live_slot_open(slot) {
-		s.open_requests -= 1
-		assert(s.open_requests >= 0)
+	s.open_requests -= 1
+	assert(s.open_requests >= 0)
 
-		if !slot.fin {
-			code := Error_Code.H3_No_Error if reason == .Completed else .H3_Request_Cancelled
-			_ = quic.stop_sending_with_error(&s.transport, slot.id, u64(code))
-		}
+	if !slot.fin {
+		code := Error_Code.H3_No_Error if reason == .Completed else .H3_Request_Cancelled
+		_ = quic.stop_sending_with_error(&s.transport, slot.id, u64(code))
 	}
 
 	slot.released = true
@@ -1052,8 +1052,6 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	}
 
 	if !s.config.request_phases.enabled &&
-	   slot.used &&
-	   slot.id & 3 == 0 &&
 	   !slot.dispatched &&
 	   !slot.released &&
 	   !slot.cancel_pending &&
@@ -1635,13 +1633,15 @@ live_send_application :: proc(s: ^Live) {
 		return
 	}
 
-	for slot_at in 0 ..< LIVE_STREAMS {
-		slot := live_slot_at(s, slot_at) or_continue
-
-		if !slot.used {
-			continue
+	for &stream in s.uni_streams {
+		if stream.opened && stream.parsed < stream.contig {
+			if !live_uni_advance(s, &stream) {
+				return
+			}
 		}
+	}
 
+	for slot := s.requests.first; slot != nil; slot = slot.next {
 		if slot.cancel_pending {
 			if !live_cancel_request(s, slot, .Local) {
 				return
@@ -1671,12 +1671,6 @@ live_send_application :: proc(s: ^Live) {
 				return
 			}
 		}
-
-		if slot.opened && slot.id & 2 != 0 && slot.parsed < slot.contig {
-			if !live_h3_stream(s, slot) {
-				return
-			}
-		}
 	}
 
 	if !goaway_write_pending(&s.shutdown, .Server, &s.control) {
@@ -1686,37 +1680,8 @@ live_send_application :: proc(s: ^Live) {
 
 	live_write_critical(s)
 
-	order: [LIVE_STREAMS]int = ---
-	count := 0
-
-	for i in 0 ..< LIVE_STREAMS {
-		slot := live_slot_at(s, i) or_continue
-
-		if !slot.used {
-			continue
-		}
-
-		at := count
-		count += 1
-
-		for at > 0 && slot_id(s, order[at - 1]) > slot.id {
-			order[at] = order[at - 1]
-			at -= 1
-		}
-
-		order[at] = i
-	}
-
-	slot_id :: proc(s: ^Live, index: int) -> u64 {
-		slot, _ := live_slot_at(s, index)
-
-		return slot.id
-	}
-
-	for index in order[:count] {
-		slot, _ := live_slot_at(s, index)
+	for slot := s.requests.first; slot != nil; slot = slot.next {
 		handler :=
-			slot.used &&
 			slot.dispatched &&
 			slot.refused == 0 &&
 			!slot.ready &&
@@ -1971,9 +1936,7 @@ live_rate_accounts :: proc(s: ^Live, now: i64, skip: bool) {
 	s.rate_walked_ms = now
 	at := now * i64(time.Millisecond)
 
-	for slot_at in 0 ..< LIVE_STREAMS {
-		slot := live_slot_at(s, slot_at) or_continue
-
+	for slot := s.requests.first; slot != nil; slot = slot.next {
 		for account in ([2]^http.Rate_Account{ &slot.rate, &slot.request_body.rate }) {
 			if skip {
 				http.rate_skip(account, at)
@@ -1985,7 +1948,7 @@ live_rate_accounts :: proc(s: ^Live, now: i64, skip: bool) {
 }
 
 live_response_rate :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
-	if !slot.used || !slot.ready || slot.extended || slot.cancel_pending || slot.id & 3 != 0 {
+	if !slot.ready || slot.extended || slot.cancel_pending {
 		return true
 	}
 
@@ -3354,10 +3317,8 @@ live_early_ingest :: proc(s: ^Live, packet: []u8) -> bool {
 		return false
 	}
 
-	for slot_at in 0 ..< LIVE_STREAMS {
-		slot := live_slot_at(s, slot_at) or_continue
-
-		if slot.used && slot.dispatched && !slot.ready && !slot.released {
+	for slot := s.requests.first; slot != nil; slot = slot.next {
+		if slot.dispatched && !slot.ready && !slot.released {
 			if !live_prepare_response(s, slot) {
 				return false
 			}
@@ -3507,9 +3468,7 @@ request_phase_tick_at :: proc(s: ^Live, now: i64) -> bool {
 		return true
 	}
 
-	for slot_at in 0 ..< LIVE_STREAMS {
-		slot := live_slot_at(s, slot_at) or_continue
-
+	for slot := s.requests.first; slot != nil; slot = slot.next {
 		if !request_phase_tick_slot_at(s, slot, now) {
 			return false
 		}
@@ -3520,7 +3479,6 @@ request_phase_tick_at :: proc(s: ^Live, now: i64) -> bool {
 
 request_phase_tick_slot_at :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
 	if !s.config.request_phases.enabled { return true }
-	if !slot.used { return true }
 	if slot.released { return true }
 	if slot.phase == .None { return true }
 	if slot.phase == .Tunnel { return true }
@@ -4236,15 +4194,8 @@ live_close_due :: proc(s: ^Live) -> bool {
 	if s.shutdown.close_started { return false }
 	if s.control.sent < s.control.n { return false }
 
-	for slot_at in 0 ..< LIVE_STREAMS {
-		slot := live_slot_at(s, slot_at) or_continue
-
-		if slot.used &&
-		   !slot.released &&
-		   (
-			slot.opened && slot.msg.class == .Request ||
-				s.config.request_phases.enabled && slot.phase != .None
-		) {
+	for slot := s.requests.first; slot != nil; slot = slot.next {
+		if live_slot_busy(s, slot) {
 			return false
 		}
 	}

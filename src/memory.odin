@@ -67,12 +67,13 @@ SERVER_H3_PLAN_PERCENT :: 88
 SERVER_TLS_CONNECTION_BATCHES :: 2
 SERVER_TLS_CONTROL_BYTES :: 64
 SERVER_CONNECTIONS_KEPT :: 16
+SERVER_H3_STREAMS_PER_REQUEST :: 8
 #assert(SERVER_TLS_CONTROL_BYTES >= tls_api.SERVER_ASYNC_CONTROL_BYTES)
 
 SERVER_POOL_REQUEST_BLOCK :: 0
 SERVER_POOL_REQUEST_LARGE :: 1
 SERVER_POOL_H3_REQUEST :: 2
-SERVER_POOL_H3_PAGE :: 3
+SERVER_POOL_H3_STREAM :: 3
 SERVER_POOL_TLS_RECORD :: 4
 SERVER_POOL_TLS_BATCH :: 5
 SERVER_POOL_H1_BUFFER :: 6
@@ -255,6 +256,10 @@ server_h3_slot_bytes :: proc() -> int {
 	return http3.live_slot_bytes()
 }
 
+server_h3_request_bytes :: proc(needs: Server_Memory_Shape) -> int {
+	return needs.h3_block_bytes + SERVER_H3_STREAMS_PER_REQUEST * http3.STREAM_RECORD_BYTES
+}
+
 server_quic_extension_bytes :: proc() -> int {
 	return server_block_round(size_of(quic.Stream_Extension))
 }
@@ -388,7 +393,7 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 
 	if .HTTP3 in needs.protocols {
 		h3 := rest / 100 * SERVER_H3_SHARE_PERCENT
-		h3_requests = int(h3 / i64(needs.h3_block_bytes + http3.SLOT_PAGE_BYTES))
+		h3_requests = int(h3 / i64(server_h3_request_bytes(needs)))
 	}
 
 	plan.specs[SERVER_POOL_H3_REQUEST] = {
@@ -399,10 +404,10 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 		sharded = true,
 	}
 
-	plan.specs[SERVER_POOL_H3_PAGE] = {
-		name    = "h3.slot_page",
-		stride  = http3.SLOT_PAGE_BYTES,
-		count   = h3_requests,
+	plan.specs[SERVER_POOL_H3_STREAM] = {
+		name    = "h3.stream",
+		stride  = http3.STREAM_RECORD_BYTES,
+		count   = SERVER_H3_STREAMS_PER_REQUEST * h3_requests,
 		align   = budget.BLOCK_ALIGNMENT,
 		sharded = true,
 	}
@@ -883,7 +888,7 @@ server_memory :: proc(s: ^Server) -> Server_Memory {
 		SERVER_POOL_REQUEST_BLOCK = &s._blocks.blocks,
 		SERVER_POOL_REQUEST_LARGE = &s._blocks.large,
 		SERVER_POOL_H3_REQUEST    = &s._h3_requests.requests,
-		SERVER_POOL_H3_PAGE       = &s._h3_requests.pages,
+		SERVER_POOL_H3_STREAM       = &s._h3_requests.records,
 		SERVER_POOL_TLS_RECORD    = &s._records.records,
 		SERVER_POOL_TLS_BATCH     = &s._records.batches,
 		SERVER_POOL_H1_BUFFER     = &s._blocks.buffers,
@@ -962,7 +967,7 @@ server_memory_begin :: proc(s: ^Server, workers: int) -> Error {
 			server_h3_listeners(s._config, workers),
 			budget.region_slice(&s._region, plan, SERVER_POOL_H3_REQUEST),
 			plan.specs[SERVER_POOL_H3_REQUEST].stride,
-			budget.region_slice(&s._region, plan, SERVER_POOL_H3_PAGE),
+			budget.region_slice(&s._region, plan, SERVER_POOL_H3_STREAM),
 			budget.region_slice(&s._region, plan, SERVER_POOL_QUIC_STREAM),
 			budget.region_slice(&s._region, plan, SERVER_POOL_H3_CONNECTION),
 			plan.specs[SERVER_POOL_H3_CONNECTION].stride,

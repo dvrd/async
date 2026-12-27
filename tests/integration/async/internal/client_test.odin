@@ -753,15 +753,7 @@ h3_reject_handler :: proc(user: rawptr, r: ^http3.Server_Request, response: ^htt
 		sync.atomic_add(&s.calls, 1)
 		r.user_data = rawptr(uintptr(1))
 	}
-	live: ^http3.Live
-	for p in s.listener.peers {
-		if p != nil && uintptr(r) >= uintptr(p) && uintptr(r) < uintptr(p) + size_of(http3.Live) {
-			live = http3.live_of(p)
-		}
-	}
-	if live == nil {
-		return .Failed
-	}
+	live := r.live
 	if s.first == nil {
 		s.first = live
 		goaway: [16]u8

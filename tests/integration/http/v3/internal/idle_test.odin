@@ -42,8 +42,8 @@ h3_idle_unauthenticated_initial_does_not_refresh_and_release_is_once :: proc(t: 
 	bad[len(bad) - 1] ~= 1
 	live_ingest(s, bad[:])
 	testing.expect(t, s.idle.last_activity == before && !s.dead)
-	_ = live_in_stream(s, 0)
-	live_slot(s, 0).dispatched = true
+	request := live_slot_claim(s, 0)
+	request.dispatched = true
 	s.idle.last_activity = transport_now() - 40000
 	testing.expect(t, !live_timing_tick(s) && s.dead && !s.have_socket && releases == 1)
 	live_close(s)

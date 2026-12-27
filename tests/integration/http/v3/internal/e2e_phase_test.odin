@@ -28,9 +28,8 @@ e2e_phase_watch :: proc(f: ^E2E) {
 			continue
 		}
 
-		for slot_at in 0 ..< LIVE_STREAMS {
-			slot := live_slot_at(peer, slot_at) or_continue
-			if !slot.used || slot.released || slot.phase != .Body {
+		for slot := peer.requests.first; slot != nil; slot = slot.next {
+			if slot.released || slot.phase != .Body {
 				continue
 			}
 
@@ -462,9 +461,8 @@ e2e_phase_stall :: proc(f: ^E2E) {
 			continue
 		}
 
-		for slot_at in 0 ..< LIVE_STREAMS {
-			slot := live_slot_at(peer, slot_at) or_continue
-			if slot.used && !slot.released && slot.phase == .Body {
+		for slot := peer.requests.first; slot != nil; slot = slot.next {
+			if !slot.released && slot.phase == .Body {
 				w.stalled = true
 				w.phase = slot.phase
 				sync.atomic_store(&w.stalling, true)

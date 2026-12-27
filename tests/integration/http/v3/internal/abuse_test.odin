@@ -657,14 +657,28 @@ abuse_slot_held :: proc(s: ^Server, id: u64) -> (held, alive: bool) {
 			continue
 		}
 		alive = true
-		for slot_at in 0 ..< LIVE_STREAMS {
-			slot := live_slot_at(p, slot_at) or_continue
-			if slot.used && slot.id == id && !slot.released {
+		for slot := p.requests.first; slot != nil; slot = slot.next {
+			if slot.id == id && !slot.released {
 				held = true
 			}
 		}
 	}
 	return
+}
+
+abuse_uni_held :: proc(s: ^Server, id: u64) -> (held, alive: bool) {
+	for c in s.peers {
+		p := live_of(c)
+
+		if p == nil || !p.adopted || p.dead {
+			continue
+		}
+
+		alive = true
+		held ||= live_uni_find(p, id) != nil
+	}
+
+	return held, alive
 }
 
 abuse_unread :: proc(t: ^testing.T, config: Live_Config, target: string, window: time.Duration) -> (held, alive: bool, calls, releases: int) {
@@ -885,10 +899,8 @@ abuse_rate_hold :: proc(s: ^Server) -> bool {
 			continue
 		}
 
-		for slot_at in 0 ..< LIVE_STREAMS {
-			slot := live_slot_at(p, slot_at) or_continue
-
-			if slot.used && slot.rate.waiting {
+		for slot := p.requests.first; slot != nil; slot = slot.next {
+			if slot.rate.waiting {
 				slot.rate.last -= i64(ABUSE_HELD_HOLD)
 				return true
 			}
@@ -1740,6 +1752,63 @@ h3_reset_without_stop_sending_cancels_only_its_request :: proc(t: ^testing.T) {
 }
 
 @(test)
+h3_instructions_that_wait_for_room_are_read_when_there_is_room :: proc(t: ^testing.T) {
+	NO_CAPACITY :: 0x20
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	server := new(Abuse_Server)
+	defer free(server)
+	server.listener.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = store,
+		on_request           = abuse_handler,
+		on_request_user      = server,
+		on_request_release   = abuse_release,
+	}
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	c := abuse_connect(t, server, pool, port, roots)
+	live: ^Live
+
+	for held in server.listener.peers {
+		if p := live_of(held); p != nil do live = p
+	}
+
+	instructions: [100]u8
+	mem.set(&instructions, NO_CAPACITY, len(instructions))
+	sent, n := live.encoder.sent, live.encoder.n
+	live.encoder.sent, live.encoder.n = 0, 0
+	live.decoder.n = len(live.decoder.data)
+	wrote, e := quic.write(&c.transport, c.encoder_out.id, instructions[:], false)
+	assert(wrote == len(instructions) && e == .None)
+
+	for room in ([2]bool{false, true}) {
+		if room do live.encoder.sent, live.encoder.n = sent, n
+		listener_mark(&server.listener, live.serial)
+		wanted := 0 if room else len(instructions)
+		waiting := -1
+
+		for began := time.tick_now(); waiting != wanted && time.tick_since(began) < ABUSE_WAIT; {
+			abuse_drive(c, false)
+			listener_step(&server.listener)
+			stream := live_uni_find(live, c.encoder_out.id)
+			waiting = stream.contig - stream.parsed if stream != nil else -1
+			thread.yield()
+		}
+
+		testing.expectf(t, waiting == wanted, "room %v: %d octets of instructions wait", room, waiting)
+		testing.expect(t, !live.dead, live.reason)
+	}
+}
+
+@(test)
 h3_unknown_unidirectional_stream_is_stopped_and_freed :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
@@ -1763,37 +1832,49 @@ h3_unknown_unidirectional_stream_is_stopped_and_freed :: proc(t: ^testing.T) {
 	defer pool_close(pool)
 	c := abuse_connect(t, server, pool, port, roots)
 
-	grease := u64(14)
-	n, e := quic.write(&c.transport, grease, []u8{0x21, 'g', 'r', 'e', 'a', 's', 'e'}, false)
-	testing.expect(t, n == 7 && e == .None)
-	stopped := false
-	start := time.now()
-	for time.since(start) < ABUSE_WAIT && !stopped {
-		abuse_drive(c, false)
-		listener_step(&server.listener)
-		_, stopped = quic.receive_stop_error(&c.transport, grease)
-		thread.yield()
-	}
-	testing.expect(t, stopped, "no STOP_SENDING for the unknown stream type")
-	code, _ := quic.receive_stop_error(&c.transport, grease)
-	testing.expect_value(t, code, u64(Error_Code.H3_Stream_Creation_Error))
+	FIRST :: 14
 
-	freed := false
-	start = time.now()
-	for time.since(start) < ABUSE_WAIT && !freed {
-		abuse_drive(c, false)
-		listener_step(&server.listener)
-		held, alive := abuse_slot_held(&server.listener, grease)
+	for round in u64(0) ..< 3 * PEER_UNI_STREAMS {
+		grease := FIRST + 4 * round
+		wrote := 0
+		stopped := false
+		start := time.now()
+		for time.since(start) < ABUSE_WAIT && !stopped {
+			if wrote == 0 {
+				wrote, _ = quic.write(&c.transport, grease, []u8{0x21, 'g', 'r', 'e', 'a', 's', 'e'}, false)
+			}
+			abuse_drive(c, false)
+			listener_step(&server.listener)
+			_, stopped = quic.receive_stop_error(&c.transport, grease)
+			thread.yield()
+		}
+		testing.expectf(t, wrote == 7, "stream %d: the server allowed no further one-way stream", grease)
+		if !testing.expectf(t, stopped, "stream %d: no STOP_SENDING for the unknown stream type", grease) do return
+		code, _ := quic.receive_stop_error(&c.transport, grease)
+		testing.expect_value(t, code, u64(Error_Code.H3_Stream_Creation_Error))
+
+		if round % 2 == 0 {
+			_ = quic.reset_stream_with_error(&c.transport, grease, u64(Error_Code.H3_Stream_Creation_Error))
+		} else {
+			_, _ = quic.write(&c.transport, grease, nil, true)
+		}
+
+		held, alive := true, true
+		start = time.now()
+		for time.since(start) < ABUSE_WAIT && held && alive {
+			abuse_drive(c, false)
+			listener_step(&server.listener)
+			held, alive = abuse_uni_held(&server.listener, grease)
+			thread.yield()
+		}
 		testing.expect(t, alive, "the connection ended")
-		freed = !held
-		thread.yield()
+		testing.expectf(t, !held, "stream %d ended and kept its record", grease)
 	}
-	testing.expect(t, freed, "the unknown stream kept its slot")
 
 	answered := false
 	testing.expect(t, abuse_get(c, 4, "/"))
 	scratch: [256]u8
-	start = time.now()
+	start := time.now()
 	for time.since(start) < ABUSE_WAIT && !answered {
 		abuse_drive(c, false)
 		listener_step(&server.listener)
@@ -1992,9 +2073,8 @@ abuse_response_rate :: proc(s: ^Server, id: u64) -> (charged: time.Duration, sta
 		if p == nil || !p.adopted || p.dead {
 			continue
 		}
-		for slot_at in 0 ..< LIVE_STREAMS {
-			slot := live_slot_at(p, slot_at) or_continue
-			if slot.used && slot.id == id {
+		for slot := p.requests.first; slot != nil; slot = slot.next {
+			if slot.id == id {
 				return slot.rate.charged, slot.rate.last != 0
 			}
 		}

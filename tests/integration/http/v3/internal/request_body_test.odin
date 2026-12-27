@@ -362,7 +362,7 @@ h3_a_body_nobody_reads_holds_its_client_and_nobody_else :: proc(t: ^testing.T) {
 upload_site_store :: proc(blocks: ^Pool_Test_Blocks) -> Live_Config {
 	config := listener_config_default()
 	config.request_pool = &blocks.pool
-	config.page_pool = &blocks.pages
+	config.record_pool = &blocks.records
 	config.stream_store = {
 		pool       = &blocks.streams,
 		base       = raw_data(blocks.stream_region),
@@ -602,8 +602,8 @@ h3_a_request_that_is_over_holds_nothing_though_its_client_sends_no_more :: proc(
 @(test)
 h3_gaps_in_the_one_way_streams_of_a_client_hold_little :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
-	LEAST :: START_UNI_STREAMS * 8
-	MOST :: START_UNI_STREAMS * (10 + 1)
+	LEAST :: PEER_UNI_STREAMS * 8
+	MOST :: PEER_UNI_STREAMS * (10 + 1)
 	blocks := pool_test_blocks(16)
 	defer pool_test_blocks_free(blocks)
 	site := new(Upload_Site)
@@ -616,7 +616,7 @@ h3_gaps_in_the_one_way_streams_of_a_client_hold_little :: proc(t: ^testing.T) {
 	octet: [1]u8
 	limit: u64
 
-	for stream in u64(0) ..< START_UNI_STREAMS {
+	for stream in u64(0) ..< PEER_UNI_STREAMS {
 		id := stream << 2 | 2
 		buffer := quic.find_buf(&live.transport, id)
 		limit = uni_stream_window(live.config)
@@ -650,7 +650,7 @@ h3_gaps_in_the_one_way_streams_of_a_client_hold_little :: proc(t: ^testing.T) {
 
 	testing.expectf(t, held >= LEAST && held <= MOST, "%d blocks are held", held)
 	testing.expect(t, upload_site_live(site) == live, "octets within the limits ended the connection")
-	held_stream_octets(client, START_UNI_STREAMS << 2 - 2, limit, octet[:], false)
+	held_stream_octets(client, PEER_UNI_STREAMS << 2 - 2, limit, octet[:], false)
 
 	for began := time.tick_now(); upload_site_live(site) != nil && time.tick_since(began) < ABUSE_WAIT; {
 		listener_step(&site.server.listener)

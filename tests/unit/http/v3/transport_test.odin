@@ -963,7 +963,6 @@ h3_pass_ends_the_requests_of_a_connection_expired_between_passes_as_its_idle_tim
 		p.on_request_user = &released
 		request := live_in_stream(p, 0)
 		request.opened = true
-		request.msg.class = .Request
 		request.dispatched = true
 		request.deadline_us = duration_us(time.Hour)
 		idle_expiry_between_passes(t, s, p)
@@ -1064,7 +1063,7 @@ early_profile_of_a_smaller_start_refuses_a_ticket_that_remembers_more :: proc(t:
 	testing.expect_value(t, early_get64(medium[7 * 8:]), u64(START_REQUEST_STREAMS))
 	testing.expect_value(t, early_get64(small[3 * 8:]), u64(4 * 1024))
 	testing.expect_value(t, early_get64(small[7 * 8:]), u64(1))
-	testing.expect_value(t, early_get64(small[8 * 8:]), u64(START_UNI_STREAMS))
+	testing.expect_value(t, early_get64(small[8 * 8:]), u64(PEER_UNI_STREAMS))
 	testing.expect(t, medium == largest, "a ticket remembers how far a window may grow")
 	testing.expect(t, !early_profile_compatible(fixed[:], small[:]), "a ticket of fixed limits")
 	testing.expect(t, !early_profile_transport_compatible(fixed[:], small[:]))

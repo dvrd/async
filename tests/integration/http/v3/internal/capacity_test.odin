@@ -1059,9 +1059,8 @@ h3_request_deadline_survives_a_wall_clock_step :: proc(t: ^testing.T) {
 			continue
 		}
 
-		for slot_at in 0 ..< LIVE_STREAMS {
-			slot := live_slot_at(p, slot_at) or_continue
-			if slot.used && slot.id & 3 == 0 && slot.dispatched && !slot.ready && !slot.released {
+		for slot := p.requests.first; slot != nil; slot = slot.next {
+			if slot.dispatched && !slot.ready && !slot.released {
 				held = p
 			}
 		}

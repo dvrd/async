@@ -130,10 +130,8 @@ peer_close_past_due :: proc(s: ^Peer_Close_Server, now: i64) -> bool {
 			continue
 		}
 
-		for slot_at in 0 ..< LIVE_STREAMS {
-			slot := live_slot_at(p, slot_at) or_continue
-
-			if slot.used && !slot.released && live_deadline_bounds(slot) && slot.deadline_us <= now {
+		for slot := p.requests.first; slot != nil; slot = slot.next {
+			if !slot.released && live_deadline_bounds(slot) && slot.deadline_us <= now {
 				return true
 			}
 		}
@@ -157,8 +155,7 @@ peer_close_worker :: proc(s: ^Peer_Close_Server) {
 					p := live_of(c)
 
 					if p != nil && p.adopted {
-						for slot_at in 0 ..< LIVE_STREAMS {
-							slot := live_slot_at(p, slot_at) or_continue
+						for slot := p.requests.first; slot != nil; slot = slot.next {
 							if slot.dispatched && !slot.released {
 								peer_close_packet(s, p, slot.id)
 								break

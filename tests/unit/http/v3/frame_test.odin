@@ -553,12 +553,8 @@ h3_stream_reset_accepts_terminal_state_and_preserves_core_failure :: proc(t: ^te
 	s.adopted = true
 	s.transport.initialized = true
 	s.transport.phase = .Established
+	quic.new_record(&s.transport, 0).reset = true
 	slot := live_in_stream(s, 0)
-	quic.new_record(&s.transport, 0)^ = {
-		used  = true,
-		id    = 0,
-		reset = true,
-	}
 
 	testing.expect(t, live_stream_reset(s, slot, .H3_Internal_Error) && !s.dead)
 	s.transport.bufs[0].reset = false

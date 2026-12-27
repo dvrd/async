@@ -16,7 +16,7 @@ import raw "../../../tests/support/quic_raw"
 
 Pool_Test_Blocks :: struct {
 	pool:    budget.Block_Pool,
-	pages:   budget.Block_Pool,
+	records: budget.Block_Pool,
 	streams: budget.Block_Pool,
 	extensions: budget.Block_Pool,
 	extension_region: []u8,
@@ -25,7 +25,7 @@ Pool_Test_Blocks :: struct {
 	flights: budget.Block_Pool,
 	flight_region: []u8,
 	region:  []u8,
-	regions: []u8,
+	record_region: []u8,
 	stream_region: []u8,
 	stream_blocks: int,
 }
@@ -34,6 +34,7 @@ POOL_TEST_STREAM_BLOCKS :: 2048
 POOL_TEST_EXTENSIONS :: 4
 POOL_TEST_CONNECTIONS :: 4
 POOL_TEST_FLIGHTS :: 4
+POOL_TEST_RECORDS_PER_BLOCK :: 8
 
 pool_test_blocks :: proc(
 	count: int,
@@ -44,18 +45,24 @@ pool_test_blocks :: proc(
 	blocks := new(Pool_Test_Blocks, runtime.heap_allocator())
 	region, failed := mem.alloc_bytes(count * stride, budget.BLOCK_ALIGNMENT, runtime.heap_allocator())
 	assert(failed == nil)
-	pages, pages_failed := mem.alloc_bytes(count * SLOT_PAGE_BYTES, budget.BLOCK_ALIGNMENT, runtime.heap_allocator())
-	assert(pages_failed == nil)
+	record_count := POOL_TEST_RECORDS_PER_BLOCK * count
+	records, records_failed := mem.alloc_bytes(
+		record_count * STREAM_RECORD_BYTES,
+		budget.BLOCK_ALIGNMENT,
+		runtime.heap_allocator(),
+	)
+	assert(records_failed == nil)
 	streams, streams_failed := mem.alloc_bytes(
 		stream_blocks * quic.STREAM_STORE_STRIDE,
 		budget.BLOCK_ALIGNMENT,
 		runtime.heap_allocator(),
 	)
 	assert(streams_failed == nil)
-	blocks.region, blocks.regions, blocks.stream_region = region, pages, streams
+	blocks.region, blocks.record_region, blocks.stream_region = region, records, streams
 	blocks.stream_blocks = stream_blocks
 	assert(budget.block_pool_init_fixed(&blocks.pool, region, stride, count, nil) == .None)
-	assert(budget.block_pool_init_fixed(&blocks.pages, pages, SLOT_PAGE_BYTES, count, nil) == .None)
+	record_stride := STREAM_RECORD_BYTES
+	assert(budget.block_pool_init_fixed(&blocks.records, records, record_stride, record_count, nil) == .None)
 	stream_stride := quic.STREAM_STORE_STRIDE
 	assert(budget.block_pool_init_fixed(&blocks.streams, streams, stream_stride, stream_blocks, nil) == .None)
 	extension_bytes := pool_test_extension_bytes()
@@ -111,7 +118,7 @@ pool_test_extension_bytes :: proc() -> int {
 
 pool_test_blocks_free :: proc(blocks: ^Pool_Test_Blocks) {
 	budget.block_pool_destroy(&blocks.pool)
-	budget.block_pool_destroy(&blocks.pages)
+	budget.block_pool_destroy(&blocks.records)
 	budget.block_pool_destroy(&blocks.streams)
 	budget.block_pool_destroy(&blocks.extensions)
 	budget.block_pool_destroy(&blocks.connections)
@@ -123,10 +130,10 @@ pool_test_blocks_free :: proc(blocks: ^Pool_Test_Blocks) {
 	sanitizer.address_unpoison(blocks.extension_region)
 	_ = mem.free_bytes(blocks.extension_region, runtime.heap_allocator())
 	sanitizer.address_unpoison(blocks.region)
-	sanitizer.address_unpoison(blocks.regions)
+	sanitizer.address_unpoison(blocks.record_region)
 	sanitizer.address_unpoison(blocks.stream_region)
 	_ = mem.free_bytes(blocks.region, runtime.heap_allocator())
-	_ = mem.free_bytes(blocks.regions, runtime.heap_allocator())
+	_ = mem.free_bytes(blocks.record_region, runtime.heap_allocator())
 	_ = mem.free_bytes(blocks.stream_region, runtime.heap_allocator())
 	free(blocks, runtime.heap_allocator())
 }
@@ -134,7 +141,7 @@ pool_test_blocks_free :: proc(blocks: ^Pool_Test_Blocks) {
 pool_test_handover :: proc(blocks: ^Pool_Test_Blocks) {
 	for pool in ([]^budget.Block_Pool {
 		&blocks.pool,
-		&blocks.pages,
+		&blocks.records,
 		&blocks.streams,
 		&blocks.extensions,
 		&blocks.connections,
@@ -159,7 +166,7 @@ pool_test_listen :: proc(
 	server.listener.config.on_request_user = server
 	server.listener.config.on_request_release = abuse_release
 	server.listener.config.request_pool = &blocks.pool
-	server.listener.config.page_pool = &blocks.pages
+	server.listener.config.record_pool = &blocks.records
 	server.listener.config.stream_store = {
 		pool   = &blocks.streams,
 		base   = raw_data(blocks.stream_region),
@@ -1269,7 +1276,7 @@ h3_a_ticket_that_remembers_more_credit_carries_no_early_data :: proc(t: ^testing
 		config.max_window_bytes = stage.window
 		config.max_request_streams = stage.requests
 		config.request_pool = &blocks.pool
-		config.page_pool = &blocks.pages
+		config.record_pool = &blocks.records
 		config.stream_store = {
 			pool       = &blocks.streams,
 			base       = raw_data(blocks.stream_region),

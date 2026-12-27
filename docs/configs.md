@@ -470,7 +470,7 @@ A QUIC peer may send what the server's limits allow before anybody reads it: so 
 
 A client's unidirectional streams carry its control frames and what it adds to the header compression table, and the server takes both as they arrive. 8,320 octets are twice the largest control frame it accepts, and twice an entry that fills the default table. A client that waits until it may send a whole piece always may, since a limit is announced at the latest when half of it is used.
 
-A listener begun on its own with `h3_server_begin` has no store. It takes blocks from the heap and allows `max_window_bytes` (4 MiB for zero), `max_request_streams` and 16 unidirectional streams from the start; a stream's limit grows as above.
+A listener begun on its own with `h3_server_begin` has no store. It takes blocks from the heap and allows `max_window_bytes` (4 MiB for zero), `max_request_streams` and 4 unidirectional streams from the start; a stream's limit grows as above.
 
 **What a connection may hold.** A connection holds at most a sixteenth (`QUIC_STREAM_STORE_SHARE`) of the blocks its listener can reach at that moment, once to receive and once to send. The share shrinks as the store fills, so a connection that asks for all it can get always leaves some for the next one. A listener reaches its own part of the store and the shared part; what it leaves unused goes back to the shared part, half of it each second and all but 16 blocks once it holds no connection.
 
@@ -480,7 +480,7 @@ A listener begun on its own with `h3_server_begin` has no store. It takes blocks
 
 **Octets nobody reads** count against the limits. One paused upload holds the 96 to 288 KiB of its stream. When paused uploads leave their connection less than 8 KiB, it is lent up to 16 KiB more while the store has room, so its other requests go on.
 
-**What it costs.** A connection sets aside its record and the block it sends from, 52,032 octets of `h3.connection`. The store takes a part of what `memory_limit` leaves for the shared pools: 95,354 blocks (122 MB) of 1 GiB for a server of 1,000 HTTP/3 connections and nothing else. A plan that does not fit `memory_limit` is refused as any other. With HTTP/3 it fits when it holds at most 88% of the limit (`SERVER_H3_PLAN_PERCENT`); the rest is for unfinished handshakes, which HTTP/3 takes from the heap, and for what handlers allocate there.
+**What it costs.** A connection sets aside its record and the block it sends from, 37,376 octets of `h3.connection`. Each request its client has open takes a record of 960 octets of `h3.stream` until its stream is gone, and a block of `h3.request` (48,192 octets) from its first octet until its answer was sent. The store takes a part of what `memory_limit` leaves for the shared pools: 96,731 blocks (124 MB) of 1 GiB for a server of 1,000 HTTP/3 connections and nothing else. A plan that does not fit `memory_limit` is refused as any other. With HTTP/3 it fits when it holds at most 88% of the limit (`SERVER_H3_PLAN_PERCENT`); the rest is for unfinished handshakes, which HTTP/3 takes from the heap, and for what handlers allocate there.
 
 **What an attack gets.** Measured with `tests/load/credit_hold` ([testing.md](testing.md)) against a 1 GiB server for 800 HTTP/3 connections, four workers and 95,354 blocks, over a path with a 50 ms round trip. Every hostile connection sends one octet of each block it is allowed and never the first octet of a stream, so none of it can go to a request. The times are those of other clients on new connections, medians of three.
 

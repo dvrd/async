@@ -23,11 +23,11 @@ LIVE_PN_LEN :: 2
 LIVE_SCID_LEN :: 16
 REQUEST_STREAMS :: 100
 MAX_REQUEST_STREAMS :: 128
-PEER_UNI_STREAMS :: 16
+PEER_UNI_STREAMS :: 4
 MIN_PEER_UNI_STREAMS :: 3
+#assert(PEER_UNI_STREAMS >= MIN_PEER_UNI_STREAMS)
 SERVER_UNI_STREAMS :: 3
-LIVE_STREAMS :: MAX_REQUEST_STREAMS + PEER_UNI_STREAMS
-#assert(LIVE_STREAMS + SERVER_UNI_STREAMS <= quic.CONNECTION_STREAMS)
+#assert(MAX_REQUEST_STREAMS + PEER_UNI_STREAMS + SERVER_UNI_STREAMS <= quic.CONNECTION_STREAMS)
 SERVER_REQUEST_STREAM_LIMIT :: u64(REQUEST_STREAMS)
 STREAM_WINDOW_START :: 96 * 1024
 RECEIVE_STREAM_WINDOW :: 3 * STREAM_WINDOW_START
@@ -37,12 +37,9 @@ WINDOW_START :: 64 * 1024
 WINDOW_MOST :: 1024 * 1024
 MAX_WINDOW :: 1 << 30
 START_REQUEST_STREAMS :: 9
-START_UNI_STREAMS :: 4
-#assert(START_UNI_STREAMS >= MIN_PEER_UNI_STREAMS)
-#assert(START_REQUEST_STREAMS + START_UNI_STREAMS + SERVER_UNI_STREAMS <= quic.STREAM_RESIDENT)
+#assert(START_REQUEST_STREAMS + PEER_UNI_STREAMS + SERVER_UNI_STREAMS <= quic.STREAM_RESIDENT)
 SEND_STREAM_WINDOW :: 256 * 1024
 LIVE_STREAM_BUF :: 8192
-LIVE_SLOT_INDEX :: 2 * LIVE_STREAMS
 LIVE_OUT :: 1024
 PEER_TRANSPORT_PARAMETERS_MAX :: 1024
 
@@ -68,12 +65,17 @@ Out_Stream :: struct {
 	max_off:  u64,
 }
 
-Live_Slot_Entry :: struct {
-	id:   u64,
-	slot: u16,
+Uni_Stream :: struct {
+	id:                         u64,
+	buf:                        []u8,
+	parsed, contig:             int,
+	frame_remaining:            u64,
+	msg:                        Stream,
+	used, opened, fin, discard: bool,
 }
 
 In_Stream :: struct {
+	prev, next:                                     ^In_Stream,
 	deadline_us:                                    i64,
 	phase:                                          Request_Phase,
 	phase_until, handler_until:                     i64,
@@ -93,7 +95,6 @@ In_Stream :: struct {
 	qpack_waiting:                                  bool,
 	starved:                                        bool,
 	cancel_pending:                                 bool,
-	used:                                           bool,
 	id:                                             u64,
 	request:                                        Server_Request,
 	request_fields:                                 []Field,
@@ -116,8 +117,11 @@ In_Stream :: struct {
 	parsed:                                         int,
 	opened:                                         bool,
 	discard:                                        bool,
-	class:                                          Stream_Class,
 	msg:                                            Stream,
+}
+
+Request_List :: struct {
+	first, last: ^In_Stream,
 }
 
 Live_Config :: struct {
@@ -150,7 +154,7 @@ Live_Config :: struct {
 	max_request_streams:         int,
 	max_window_bytes:            int,
 	request_pool:                ^budget.Block_Pool,
-	page_pool:                   ^budget.Block_Pool,
+	record_pool:                 ^budget.Block_Pool,
 	pending_pool:                ^budget.Block_Pool,
 	stream_store:                quic.Stream_Store,
 	connection_pool:             ^budget.Block_Pool,
@@ -257,7 +261,7 @@ request_pool_valid :: proc(config: Live_Config) -> bool {
 		return false
 	}
 
-	return config.page_pool == nil || config.page_pool.block_bytes >= SLOT_PAGE_BYTES
+	return config.record_pool == nil || config.record_pool.block_bytes >= STREAM_RECORD_BYTES
 }
 
 request_field_limits_valid :: proc(config: Live_Config) -> bool {
@@ -303,9 +307,8 @@ live_credit :: proc(config: Live_Config) -> Live_Credit {
 	}
 
 	most.window = most.window if most.window > 0 else WINDOW_MOST
-	most.streams[1] = START_UNI_STREAMS
 	start.window = min(most.window, WINDOW_START)
-	start.streams = { min(most.streams[0], START_REQUEST_STREAMS), START_UNI_STREAMS }
+	start.streams[0] = min(most.streams[0], START_REQUEST_STREAMS)
 
 	return { start, most }
 }
@@ -372,7 +375,6 @@ live_request_block :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 		return true
 	}
 
-	assert(slot.id & 3 == 0)
 	assert(slot.buf == nil)
 	layout := request_block_layout(state.config)
 	block: [^]u8
@@ -412,7 +414,7 @@ live_request_block :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 
 live_request_block_give :: proc(state: ^Live, slot: ^In_Stream) {
 	if slot.block == nil {
-		assert(slot.buf == nil || slot.id & 3 != 0)
+		assert(slot.buf == nil)
 		return
 	}
 
@@ -569,19 +571,20 @@ wiped_append :: proc(d: ^[dynamic]u8, octets: []u8, most := max(int)) -> bool {
 	return true
 }
 
-live_slot_buffer :: proc(state: ^Live, slot: ^In_Stream) -> bool {
-	if slot.buf != nil {
+live_uni_buffer :: proc(state: ^Live, stream: ^Uni_Stream) -> bool {
+	if stream.buf != nil {
 		return true
 	}
 
-	if slot.id & 3 == 0 {
-		return live_request_block(state, slot)
-	}
-
-	buffer, failed := make([]u8, stream_buffer_size(state.config), live_allocator(state))
-	slot.buf = buffer
+	buffer, failed := make([]u8, uni_stream_window(state.config), live_allocator(state))
+	stream.buf = buffer
 
 	return failed == nil
+}
+
+live_uni_free :: proc(state: ^Live, stream: ^Uni_Stream) {
+	wiped_delete(stream.buf, live_allocator(state))
+	stream^ = {}
 }
 
 live_slot_fields :: proc(state: ^Live, slot: ^In_Stream, trailers: bool) -> bool {
@@ -618,14 +621,7 @@ live_slot_response_wire :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 
 live_slot_free :: proc(state: ^Live, slot: ^In_Stream) {
 	allocator := live_allocator(state)
-
-	if slot.block != nil {
-		live_request_block_give(state, slot)
-	} else {
-		wiped_delete(slot.buf, allocator)
-		slot.buf = nil
-	}
-
+	live_request_block_give(state, slot)
 	wiped_delete(slot.request_trailers, allocator)
 	wiped_delete(slot.trailer_storage, allocator)
 	wiped_free(slot.connect, allocator)
@@ -742,10 +738,8 @@ Live :: struct {
 	control:                                                   Out_Stream,
 	encoder:                                                   Out_Stream,
 	decoder:                                                   Out_Stream,
-	in_first:                                                  Live_Slot_Page,
-	in_pages:                                                  [LIVE_SLOT_PAGES]^Live_Slot_Page,
-	slot_index:                                                #soa[LIVE_SLOT_INDEX]Live_Slot_Entry,
-	slot_used:                                                 [LIVE_SLOT_PAGES]u8,
+	uni_streams:                                               [PEER_UNI_STREAMS]Uni_Stream,
+	requests:                                                  Request_List,
 	open_requests:                                             int,
 	requests_seen:                                             u64,
 	reason:                                                    string,
@@ -912,8 +906,7 @@ live_release_application :: proc(state: ^Live) {
 	live_handshake_release(state)
 	live_handshake_free(state)
 
-	for slot_at in 0 ..< LIVE_STREAMS {
-		slot := live_slot_at(state, slot_at) or_continue
+	for slot := state.requests.first; slot != nil; slot = slot.next {
 		live_release(state, slot, state.release_reason)
 	}
 
@@ -2604,293 +2597,196 @@ live_close_reason :: proc(state: ^Live, src: []u8, app: bool) {
 	state.dead = true
 }
 
-live_in_stream :: proc(state: ^Live, id: u64) -> ^In_Stream {
-	slot, _ := live_slot_claim(state, id)
+STREAM_RECORD_BYTES ::
+	(size_of(In_Stream) + budget.BLOCK_ALIGNMENT - 1) &~ (budget.BLOCK_ALIGNMENT - 1)
 
-	return slot
-}
-
-live_slot_claim :: proc(state: ^Live, id: u64) -> (slot: ^In_Stream, exhausted: bool) {
-	if found := live_slot_find(state, id); found != nil {
-		return found, false
-	}
-
-	index := -1
-
-	for p in 0 ..< LIVE_SLOT_PAGES {
-		if live_slot_page(state, p) == nil {
-			if index < 0 {
-				index = p * LIVE_SLOT_PAGE
-			}
-
-			continue
-		}
-
-		if state.slot_used[p] != max(u8) {
-			index = p * LIVE_SLOT_PAGE + int(intrinsics.count_trailing_zeros(~state.slot_used[p]))
-			break
-		}
-	}
-
-	if index < 0 {
-		return nil, false
-	}
-
-	if live_slot_page(state, index / LIVE_SLOT_PAGE) == nil {
-		page := live_slot_page_take(state)
-
-		if page == nil {
-			return nil, true
-		}
-
-		state.in_pages[index / LIVE_SLOT_PAGE] = page
-	}
-
-	slot, _ = live_slot_at(state, index)
-	assert(!slot.used)
-	when ODIN_TEST {
-		assert(mem.check_zero(mem.ptr_to_bytes(slot)), "a free slot holds state")
-	}
-
-	slot.used = true
-	slot.id = id
-	state.slot_used[index / LIVE_SLOT_PAGE] |= 1 << u8(index % LIVE_SLOT_PAGE)
-	live_slot_index(state, id, index)
-
-	if live_slot_open(slot) {
-		state.open_requests += 1
-		slot.deadline_us = transport_now_us() + duration_us(live_request_timeout(state.config))
-	}
-
-	return slot, false
-}
-
-LIVE_SLOT_PAGE :: 8
-LIVE_SLOT_PAGES :: LIVE_STREAMS / LIVE_SLOT_PAGE
-#assert(LIVE_STREAMS % LIVE_SLOT_PAGE == 0)
-
-Live_Slot_Page :: [LIVE_SLOT_PAGE]In_Stream
-
-live_slot_page :: proc(state: ^Live, p: int) -> ^Live_Slot_Page {
-	return &state.in_first if p == 0 else state.in_pages[p]
-}
-
-live_slot_at :: proc(state: ^Live, index: int) -> (^In_Stream, bool) {
-	page := live_slot_page(state, index / LIVE_SLOT_PAGE)
-
-	if page == nil {
-		return nil, false
-	}
-
-	return &page[index % LIVE_SLOT_PAGE], true
-}
-
-live_slots_free :: proc(state: ^Live) {
-	for &slot in state.in_first {
-		live_slot_free(state, &slot)
-	}
-
-	for &page in state.in_pages[1:] {
-		if page == nil {
-			continue
-		}
-
-		for &slot in page {
-			live_slot_free(state, &slot)
-		}
-
-		live_slot_page_give(state, page)
-		page = nil
-	}
-}
-
-live_slot :: proc(state: ^Live, index: int) -> ^In_Stream {
-	slot, _ := live_slot_at(state, index)
-
-	return slot
-}
-
-live_slot_buffers_settle :: proc(state: ^Live) {
-	for slot_at in 0 ..< LIVE_STREAMS {
-		slot := live_slot_at(state, slot_at) or_continue
-
-		if !slot.used || slot.id & 2 == 0 || slot.buf == nil || slot.parsed != slot.contig {
-			continue
-		}
-
-		wiped_delete(slot.buf, live_allocator(state))
-		slot.buf = nil
-		slot.parsed, slot.contig = 0, 0
-	}
-}
-
-live_slot_pages_settle :: proc(state: ^Live) {
-	for &page in state.in_pages[1:] {
-		if page == nil {
-			continue
-		}
-
-		in_use := false
-
-		for &slot in page {
-			in_use ||= slot.used
-		}
-
-		if in_use {
-			continue
-		}
-
-		for &slot in page {
-			live_slot_free(state, &slot)
-		}
-
-		live_slot_page_give(state, page)
-		page = nil
-	}
-}
-
-SLOT_PAGE_BYTES ::
-	(size_of(Live_Slot_Page) + budget.BLOCK_ALIGNMENT - 1) &~ (budget.BLOCK_ALIGNMENT - 1)
-
-live_slot_page_take :: proc(state: ^Live) -> ^Live_Slot_Page {
-	pool := state.config.page_pool
+live_record_take :: proc(state: ^Live) -> ^In_Stream {
+	pool := state.config.record_pool
 
 	if pool == nil {
-		page, _ := new(Live_Slot_Page, live_allocator(state))
+		record, _ := new(In_Stream, live_allocator(state))
 
-		return page
+		return record
 	}
 
-	assert(pool.block_bytes >= SLOT_PAGE_BYTES)
+	assert(pool.block_bytes >= STREAM_RECORD_BYTES)
 	block, error := budget.block_take(pool)
 
 	if error != nil {
 		return nil
 	}
 
-	page := cast(^Live_Slot_Page)block
-	intrinsics.mem_zero(block, size_of(Live_Slot_Page))
-	assert(!page[0].used)
-	assert(!page[LIVE_SLOT_PAGE - 1].used)
-	return page
+	intrinsics.mem_zero(block, size_of(In_Stream))
+
+	return cast(^In_Stream)block
 }
 
-live_slot_page_give :: proc(state: ^Live, page: ^Live_Slot_Page) {
-	pool := state.config.page_pool
+live_record_give :: proc(state: ^Live, slot: ^In_Stream) {
+	pool := state.config.record_pool
 
 	if pool == nil {
-		wiped_free(page, live_allocator(state))
+		wiped_free(slot, live_allocator(state))
 		return
 	}
 
-	crypto.zero_explicit(page, size_of(Live_Slot_Page))
-	budget.block_give(pool, cast([^]u8)page)
+	crypto.zero_explicit(slot, size_of(In_Stream))
+	budget.block_give(pool, cast([^]u8)slot)
 }
 
-live_in_stream_scan :: proc(state: ^Live, id: u64) -> ^In_Stream {
-	for slot_at in 0 ..< LIVE_STREAMS {
-		slot := live_slot_at(state, slot_at) or_continue
+live_slot_find :: proc(state: ^Live, id: u64) -> ^In_Stream {
+	buffer := quic.find_buf(&state.transport, id)
 
-		if slot.used && slot.id == id {
-			return slot
-		}
+	if buffer == nil {
+		return nil
 	}
 
-	return nil
+	slot := cast(^In_Stream)buffer.user
+	assert(slot == nil || slot.id == id)
+
+	return slot
+}
+
+live_slot_claim :: proc(state: ^Live, id: u64) -> ^In_Stream {
+	assert(id & 3 == 0, "only a request has a request's record")
+
+	if found := live_slot_find(state, id); found != nil {
+		return found
+	}
+
+	assert(id >> 2 >= state.requests_seen, "a request that is over has no record")
+	slot := live_record_take(state)
+
+	if slot == nil {
+		return nil
+	}
+
+	slot.id = id
+	slot.deadline_us = transport_now_us() + duration_us(live_request_timeout(state.config))
+	live_slot_link(state, slot)
+	state.open_requests += 1
+
+	return slot
+}
+
+live_slot_link :: proc(state: ^Live, slot: ^In_Stream) {
+	assert(slot.prev == nil && slot.next == nil)
+	list := &state.requests
+	before := list.last
+
+	for before != nil && before.id > slot.id {
+		before = before.prev
+	}
+
+	assert(before == nil || before.id < slot.id, "a request has one record")
+	after := before.next if before != nil else list.first
+	slot.prev, slot.next = before, after
+
+	if before != nil {
+		before.next = slot
+	} else {
+		list.first = slot
+	}
+
+	if after != nil {
+		after.prev = slot
+	} else {
+		list.last = slot
+	}
+
+	if buffer := quic.find_buf(&state.transport, slot.id); buffer != nil {
+		buffer.user = slot
+	}
+}
+
+live_slot_unlink :: proc(state: ^Live, slot: ^In_Stream) {
+	list := &state.requests
+
+	if slot.prev != nil {
+		slot.prev.next = slot.next
+	} else {
+		assert(list.first == slot)
+		list.first = slot.next
+	}
+
+	if slot.next != nil {
+		slot.next.prev = slot.prev
+	} else {
+		assert(list.last == slot)
+		list.last = slot.prev
+	}
+
+	if buffer := quic.find_buf(&state.transport, slot.id); buffer != nil {
+		assert(buffer.user == slot)
+		buffer.user = nil
+	}
 }
 
 live_slot_clear :: proc(state: ^Live, slot: ^In_Stream) {
-	if live_slot_open(slot) {
+	if !slot.released {
 		state.open_requests -= 1
 		assert(state.open_requests >= 0)
 	}
 
 	live_rate_counted(state, slot.rate.waiting, false)
 	live_rate_counted(state, slot.request_body.rate.waiting, false)
+	live_slot_free(state, slot)
+	live_slot_unlink(state, slot)
+	live_record_give(state, slot)
+}
 
-	if slot.used {
-		index := live_slot_unindex(state, slot.id)
-		state.slot_used[index / LIVE_SLOT_PAGE] &~= 1 << u8(index % LIVE_SLOT_PAGE)
+live_slots_free :: proc(state: ^Live) {
+	for state.requests.first != nil {
+		live_slot_clear(state, state.requests.first)
 	}
 
-	slot^ = {}
+	for &stream in state.uni_streams {
+		live_uni_free(state, &stream)
+	}
 }
 
-live_slot_open :: proc(slot: ^In_Stream) -> bool {
-	return slot.used && slot.id & 3 == 0 && !slot.released
-}
-
-live_slot_hash :: proc(id: u64) -> int {
-	return int(((id * 0x9e3779b97f4a7c15) >> 32) % LIVE_SLOT_INDEX)
-}
-
-live_slot_find :: proc(state: ^Live, id: u64) -> ^In_Stream {
-	at := live_slot_hash(id)
-
-	for _ in 0 ..< LIVE_SLOT_INDEX {
-		entry := state.slot_index[at]
-
-		if entry.slot == 0 {
-			return nil
+live_uni_find :: proc(state: ^Live, id: u64) -> ^Uni_Stream {
+	for &stream in state.uni_streams {
+		if stream.used && stream.id == id {
+			return &stream
 		}
-
-		if entry.id == id {
-			slot, _ := live_slot_at(state, int(entry.slot) - 1)
-
-			return slot
-		}
-
-		at = (at + 1) % LIVE_SLOT_INDEX
 	}
 
 	return nil
 }
 
-live_slot_index :: proc(state: ^Live, id: u64, index: int) {
-	at := live_slot_hash(id)
+live_uni_claim :: proc(state: ^Live, id: u64) -> ^Uni_Stream {
+	assert(id & 3 == 2, "only a client's one-way stream has such a record")
 
-	for state.slot_index[at].slot != 0 {
-		at = (at + 1) % LIVE_SLOT_INDEX
+	if found := live_uni_find(state, id); found != nil {
+		return found
 	}
 
-	state.slot_index[at] = { id = id, slot = u16(index + 1) }
+	for &stream in state.uni_streams {
+		if !stream.used {
+			stream = { used = true, id = id }
+			return &stream
+		}
+	}
+
+	return nil
 }
 
-live_slot_unindex :: proc(state: ^Live, id: u64) -> int {
-	at := live_slot_hash(id)
-
-	for state.slot_index[at].slot != 0 && state.slot_index[at].id != id {
-		at = (at + 1) % LIVE_SLOT_INDEX
-	}
-
-	assert(state.slot_index[at].slot != 0)
-	index := int(state.slot_index[at].slot) - 1
-
-	next := at
-
-	for {
-		next = (next + 1) % LIVE_SLOT_INDEX
-
-		if state.slot_index[next].slot == 0 {
-			break
+live_uni_buffers_settle :: proc(state: ^Live) {
+	for &stream in state.uni_streams {
+		if stream.buf == nil || stream.parsed != stream.contig {
+			continue
 		}
 
-		home := live_slot_hash(state.slot_index[next].id)
-		stays := (at < home && home <= next) if at <= next else (at < home || home <= next)
-
-		if !stays {
-			state.slot_index[at] = state.slot_index[next]
-			at = next
-		}
+		wiped_delete(stream.buf, live_allocator(state))
+		stream.buf = nil
+		stream.parsed, stream.contig = 0, 0
 	}
-
-	state.slot_index[at] = {}
-
-	return index
 }
 
 live_h3_stream :: proc(state: ^Live, slot: ^In_Stream) -> bool {
-	if !live_stream_parse(state, slot) {
+	if slot.discard {
+		slot.parsed = slot.contig
+	} else if !live_request_frames(state, slot) {
 		return false
 	}
 
@@ -2899,172 +2795,179 @@ live_h3_stream :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 	return true
 }
 
-live_stream_parse :: proc(state: ^Live, slot: ^In_Stream) -> bool {
-	if slot.discard {
-		slot.parsed = slot.contig
-		return true
+live_uni_advance :: proc(state: ^Live, stream: ^Uni_Stream) -> bool {
+	if !stream.discard && !live_uni_parse(state, stream) {
+		return false
 	}
 
-	if slot.id % 4 >= 2 {
-		if !slot.opened {
-			class, _, consumed, error := uni_preamble(slot.buf[slot.parsed:slot.contig])
+	if stream.discard {
+		stream.parsed = stream.contig
+	}
 
-			if error == .Need_Input {
-				return true
-			}
+	unread := stream.contig - stream.parsed
+	quic.stream_allow(&state.transport, stream.id, unread, quic.STREAM_REST_UNKNOWN)
 
-			if error != nil {
-				die_h3(state, "uni", error, .None)
-				return false
-			}
+	return true
+}
 
-			if accept, accept_scope := uni_accept(&state.ends, class); accept != nil {
-				die_h3(state, "uni accept", accept, accept_scope)
-				return false
-			}
-
-			slot.class = class
-			slot.msg.class = class
-			slot.parsed += consumed
-			slot.opened = true
-
-			if class == .Push {
-				die_h3(state, "client push stream", connection_error(.H3_Stream_Creation_Error))
-				return false
-			}
-
-			if class == .Grease {
-				_ = quic.stop_sending_with_error(
-					&state.transport,
-					slot.id,
-					u64(Error_Code.H3_Stream_Creation_Error),
-				)
-				slot.discard = true
-			}
-		}
-
-		if slot.discard {
-			slot.parsed = slot.contig
-			return true
-		}
-
-		if slot.fin {
-			die_h3(state, "critical stream closed", connection_error(.H3_Closed_Critical_Stream))
+live_uni_parse :: proc(state: ^Live, stream: ^Uni_Stream) -> bool {
+	if !stream.opened {
+		if !live_uni_begin(state, stream) {
 			return false
 		}
 
-		for slot.parsed < slot.contig {
-			rest := slot.buf[slot.parsed:slot.contig]
+		if !stream.opened || stream.discard {
+			return true
+		}
+	}
 
-			if slot.class == .Encoder {
-				n, error, scope := qpack_feed_encoder(
-					&state.qpack,
-					&state.dec,
-					&state.decoder,
-					rest,
-				)
+	if stream.fin {
+		die_h3(state, "critical stream closed", connection_error(.H3_Closed_Critical_Stream))
+		return false
+	}
 
-				if error != nil {
-					die_h3(state, "encoder stream", error, scope)
-					return false
-				}
+	for stream.parsed < stream.contig {
+		n, ok := live_uni_piece(state, stream, stream.buf[stream.parsed:stream.contig])
+		stream.parsed += n
 
-				slot.parsed += n
-
-				if n == 0 {
-					return true
-				}
-
-				continue
-			}
-
-			if slot.class == .Decoder {
-				n, error, scope := qpack_feed_decoder(&state.qpack, &state.enc, rest)
-
-				if error != nil {
-					die_h3(state, "decoder stream", error, scope)
-					return false
-				}
-
-				slot.parsed += n
-
-				if n == 0 {
-					return true
-				}
-
-				continue
-			}
-
-			if slot.class != .Control {
-				return true
-			}
-
-			frame, consumed, whole, error, scope := control_next(
-				rest,
-				&slot.msg,
-				.Client,
-				&slot.frame_remaining,
-			)
-
-			if error == .Need_Input {
-				return true
-			}
-
-			if error != nil {
-				return server_control_failure(state, error, scope)
-			}
-
-			slot.parsed += consumed
-
-			if !whole {
-				continue
-			}
-
-			if frame.type == FRAME_MAX_PUSH_ID {
-				if e, e_scope := max_push_id_receive(&state.ends, frame.payload); e != nil {
-					return server_control_failure(state, e, e_scope)
-				}
-			}
-
-			if frame.type == FRAME_GOAWAY {
-				if !server_goaway_frame(state, frame.payload) {
-					return false
-				}
-			}
-
-			if frame.type == FRAME_SETTINGS {
-				settings: [MAX_SETTINGS]Setting
-				count, decoded, decoded_scope := settings_decode(frame.payload, settings[:])
-
-				if decoded != nil {
-					die_h3(state, "settings", decoded, decoded_scope)
-					return false
-				}
-
-				peer, applied, applied_scope := settings_apply(settings[:count])
-
-				if applied != nil {
-					die_h3(state, "settings apply", applied, applied_scope)
-					return false
-				}
-
-				if e, e_scope := qpack_peer_settings(
-					&state.qpack,
-					&state.enc,
-					&state.encoder,
-					peer,
-				);
-				   e != nil {
-					die_h3(state, "qpack settings", e, e_scope)
-					return false
-				}
-			}
+		if !ok {
+			return false
 		}
 
+		if n == 0 {
+			return true
+		}
+	}
+
+	return true
+}
+
+live_uni_begin :: proc(state: ^Live, stream: ^Uni_Stream) -> bool {
+	class, _, consumed, error := uni_preamble(stream.buf[stream.parsed:stream.contig])
+
+	if error == .Need_Input {
 		return true
 	}
 
-	return live_request_frames(state, slot)
+	if error != nil {
+		die_h3(state, "uni", error, .None)
+		return false
+	}
+
+	if accept, accept_scope := uni_accept(&state.ends, class); accept != nil {
+		die_h3(state, "uni accept", accept, accept_scope)
+		return false
+	}
+
+	stream.msg.class = class
+	stream.parsed += consumed
+	stream.opened = true
+
+	if class == .Push {
+		die_h3(state, "client push stream", connection_error(.H3_Stream_Creation_Error))
+		return false
+	}
+
+	if class == .Grease {
+		code := u64(Error_Code.H3_Stream_Creation_Error)
+		_ = quic.stop_sending_with_error(&state.transport, stream.id, code)
+		stream.discard = true
+	}
+
+	return true
+}
+
+live_uni_piece :: proc(state: ^Live, stream: ^Uni_Stream, octets: []u8) -> (n: int, ok: bool) {
+	error: Error
+	scope: Error_Scope
+
+	#partial switch stream.msg.class {
+	case .Encoder:
+		n, error, scope = qpack_feed_encoder(&state.qpack, &state.dec, &state.decoder, octets)
+
+		if error != nil {
+			die_h3(state, "encoder stream", error, scope)
+			return 0, false
+		}
+
+		return n, true
+	case .Decoder:
+		n, error, scope = qpack_feed_decoder(&state.qpack, &state.enc, octets)
+
+		if error != nil {
+			die_h3(state, "decoder stream", error, scope)
+			return 0, false
+		}
+
+		return n, true
+	case .Control:
+		return live_control_piece(state, stream, octets)
+	}
+
+	return 0, true
+}
+
+live_control_piece :: proc(state: ^Live, stream: ^Uni_Stream, octets: []u8) -> (n: int, ok: bool) {
+	frame, consumed, whole, error, scope := control_next(
+		octets,
+		&stream.msg,
+		.Client,
+		&stream.frame_remaining,
+	)
+
+	if error == .Need_Input {
+		return 0, true
+	}
+
+	if error != nil {
+		return 0, server_control_failure(state, error, scope)
+	}
+
+	if !whole {
+		return consumed, true
+	}
+
+	if frame.type == FRAME_MAX_PUSH_ID {
+		if e, e_scope := max_push_id_receive(&state.ends, frame.payload); e != nil {
+			return consumed, server_control_failure(state, e, e_scope)
+		}
+	}
+
+	if frame.type == FRAME_GOAWAY && !server_goaway_frame(state, frame.payload) {
+		return consumed, false
+	}
+
+	if frame.type == FRAME_SETTINGS && !live_peer_settings(state, frame.payload) {
+		return consumed, false
+	}
+
+	return consumed, true
+}
+
+live_peer_settings :: proc(state: ^Live, payload: []u8) -> bool {
+	settings: [MAX_SETTINGS]Setting
+	count, decoded, decoded_scope := settings_decode(payload, settings[:])
+
+	if decoded != nil {
+		die_h3(state, "settings", decoded, decoded_scope)
+		return false
+	}
+
+	peer, applied, applied_scope := settings_apply(settings[:count])
+
+	if applied != nil {
+		die_h3(state, "settings apply", applied, applied_scope)
+		return false
+	}
+
+	e, e_scope := qpack_peer_settings(&state.qpack, &state.enc, &state.encoder, peer)
+
+	if e != nil {
+		die_h3(state, "qpack settings", e, e_scope)
+		return false
+	}
+
+	return true
 }
 
 live_parse_params :: proc(state: ^Live, src: []u8) {
@@ -4099,10 +4002,8 @@ live_due :: proc(p: ^Live, now: i64) -> i64 {
 		note(&earliest, p.admitted_us + duration_us(p.config.max_connection_duration))
 	}
 
-	for slot_at in 0 ..< LIVE_STREAMS {
-		slot := live_slot_at(p, slot_at) or_continue
-
-		if !slot.used || slot.released {
+	for slot := p.requests.first; slot != nil; slot = slot.next {
+		if slot.released {
 			continue
 		}
 
@@ -4258,8 +4159,7 @@ server_service_one :: proc(s: ^Server, i: int, now: i64, complete: bool) {
 
 	if live_service_skips(p, transport_now_us()) && !p.transport.idle_expired {
 		if p.quiet {
-			live_slot_pages_settle(p)
-			live_slot_buffers_settle(p)
+			live_uni_buffers_settle(p)
 		}
 
 		server_ready_leave(s, p)
@@ -4449,10 +4349,7 @@ live_next_due :: proc(p: ^Live, now: i64) -> i64 {
 	}
 
 	if p.config.request_phases.enabled {
-		for slot_at in 0 ..< LIVE_STREAMS {
-			slot := live_slot_at(p, slot_at) or_continue
-
-			if !slot.used { continue }
+		for slot := p.requests.first; slot != nil; slot = slot.next {
 			if slot.released { continue }
 			if slot.phase == .None { continue }
 			if slot.phase == .Tunnel { continue }
@@ -4465,11 +4362,11 @@ live_next_due :: proc(p: ^Live, now: i64) -> i64 {
 	return due
 }
 
-live_deadline_bounds :: proc(slot: ^In_Stream) -> bool {
-	if slot.id & 3 != 0 {
-		return false
-	}
+live_slot_busy :: proc(p: ^Live, slot: ^In_Stream) -> bool {
+	return !slot.released && (slot.opened || p.config.request_phases.enabled && slot.phase != .None)
+}
 
+live_deadline_bounds :: proc(slot: ^In_Stream) -> bool {
 	unfinished := !slot.dispatched && !slot.discard
 	unanswered := slot.dispatched && !slot.ready && slot.refused == 0 && !slot.extended
 
@@ -4480,10 +4377,7 @@ live_held_due :: proc(p: ^Live, now: i64) -> i64 {
 	tick := i64(LISTENER_MAX_WAIT / time.Microsecond)
 	due := (now / tick + 1) * tick
 
-	for slot_at in 0 ..< LIVE_STREAMS {
-		slot := live_slot_at(p, slot_at) or_continue
-
-		if !slot.used { continue }
+	for slot := p.requests.first; slot != nil; slot = slot.next {
 		if slot.released { continue }
 
 		due = min(due, live_slot_due(p, slot))
@@ -4507,14 +4401,14 @@ live_slot_due :: #force_inline proc(p: ^Live, slot: ^In_Stream) -> i64 {
 }
 
 live_service_unfinished :: proc(p: ^Live) -> bool {
-	for slot_at in 0 ..< LIVE_STREAMS {
-		slot := live_slot_at(p, slot_at) or_continue
-
-		if !slot.used { continue }
+	for slot := p.requests.first; slot != nil; slot = slot.next {
 		if slot.cancel_pending { return true }
 		if slot.released { continue }
 		if slot.qpack_waiting { return true }
-		if slot.opened && slot.id & 2 != 0 && slot.parsed < slot.contig { return true }
+	}
+
+	for stream in p.uni_streams {
+		if stream.opened && stream.parsed < stream.contig { return true }
 	}
 
 	return false
@@ -4554,18 +4448,8 @@ listener_pending :: proc(s: ^Server) -> bool {
 		if p.encoder.sent < p.encoder.n { return true }
 		if p.decoder.sent < p.decoder.n { return true }
 
-		for slot_at in 0 ..< LIVE_STREAMS {
-			slot := live_slot_at(p, slot_at) or_continue
-
-			if slot.cancel_pending {
-				return true
-			}
-
-			if !slot.released &&
-			   (
-				slot.opened && slot.msg.class == .Request ||
-					p.config.request_phases.enabled && slot.phase != .None
-			) {
+		for slot := p.requests.first; slot != nil; slot = slot.next {
+			if slot.cancel_pending || live_slot_busy(p, slot) {
 				return true
 			}
 		}

@@ -471,7 +471,6 @@ h3_request_stream_limit_is_configured_and_advertised :: proc(t: ^testing.T) {
 	testing.expect(t, !live_config_valid(config))
 	config.max_request_streams = -1
 	testing.expect(t, !live_config_valid(config))
-	testing.expect(t, LIVE_STREAMS >= MAX_REQUEST_STREAMS + PEER_UNI_STREAMS)
 
 	params: [256]u8
 	n := live_transport_parameters(params[:], []u8{1}, []u8{2}, 30000, live_credit({}).start)
@@ -523,37 +522,36 @@ h3_server_control_stream_skips_large_unknown_frames :: proc(t: ^testing.T) {
 	defer live_slots_free(s)
 	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
 	defer qpack_transport_destroy(&s.qpack)
-	slot := live_in_stream(s, 2)
-	assert(live_slot_buffer(s, slot))
-	defer live_slot_free(s, slot)
-	size := 4 * len(slot.buf)
-	at := copy(slot.buf, []u8{u8(STREAM_CONTROL), 0x04, 0x00})
-	n, _ := varint_encode(slot.buf[at:], 0x21)
+	stream := live_uni_claim(s, 2)
+	assert(live_uni_buffer(s, stream))
+	size := 4 * len(stream.buf)
+	at := copy(stream.buf, []u8{u8(STREAM_CONTROL), 0x04, 0x00})
+	n, _ := varint_encode(stream.buf[at:], 0x21)
 	at += n
-	n, _ = varint_encode(slot.buf[at:], u64(size))
+	n, _ = varint_encode(stream.buf[at:], u64(size))
 	at += n
-	slot.contig = at
-	testing.expect(t, live_h3_stream(s, slot) && !s.dead && slot.parsed == slot.contig)
+	stream.contig = at
+	testing.expect(t, live_uni_advance(s, stream) && !s.dead && stream.parsed == stream.contig)
 	left := size
 
 	for left > 0 {
-		slot.parsed = 0
-		slot.contig = min(left, len(slot.buf))
-		testing.expect(t, live_h3_stream(s, slot) && !s.dead)
+		stream.parsed = 0
+		stream.contig = min(left, len(stream.buf))
+		testing.expect(t, live_uni_advance(s, stream) && !s.dead)
 
-		if s.dead || slot.parsed != slot.contig {
+		if s.dead || stream.parsed != stream.contig {
 			return
 		}
 
-		left -= slot.contig
+		left -= stream.contig
 	}
 
-	slot.parsed = 0
-	slot.contig = copy(slot.buf, []u8{0x0d, 0x01, 0x05})
-	testing.expect(t, live_h3_stream(s, slot) && !s.dead)
-	slot.parsed = 0
-	slot.contig = copy(slot.buf, []u8{0x0d, 0x01, 0x03})
-	testing.expect(t, !live_h3_stream(s, slot) && s.dead)
+	stream.parsed = 0
+	stream.contig = copy(stream.buf, []u8{0x0d, 0x01, 0x05})
+	testing.expect(t, live_uni_advance(s, stream) && !s.dead)
+	stream.parsed = 0
+	stream.contig = copy(stream.buf, []u8{0x0d, 0x01, 0x03})
+	testing.expect(t, !live_uni_advance(s, stream) && s.dead)
 	testing.expectf(t, strings.contains(s.reason, "H3_Id_Error"), "closed for %q", s.reason)
 }
 
@@ -576,20 +574,20 @@ h3_server_critical_stream_closed_with_fin :: proc(t: ^testing.T) {
 		}) {
 		s := new(Live)
 		assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
-		slot := live_in_stream(s, 2)
-		assert(live_slot_buffer(s, slot))
-		slot.contig = copy(slot.buf, sample.wire)
-		slot.fin = true
-		live_h3_stream(s, slot)
+		stream := live_uni_claim(s, 2)
+		assert(live_uni_buffer(s, stream))
+		stream.contig = copy(stream.buf, sample.wire)
+		stream.fin = true
+		live_uni_advance(s, stream)
 		testing.expectf(t, s.dead == sample.critical, "% x: dead %v (%q)", sample.wire, s.dead, s.reason)
 
 		if sample.critical {
 			testing.expectf(t, strings.contains(s.reason, "H3_Closed_Critical_Stream"), "% x: closed for %q", sample.wire, s.reason)
 		} else {
-			testing.expect(t, slot.discard && slot.parsed == slot.contig)
+			testing.expect(t, stream.discard && stream.parsed == stream.contig)
 		}
 
-		live_slot_free(s, slot)
+		live_slots_free(s)
 		qpack_transport_destroy(&s.qpack)
 		free(s)
 	}
@@ -672,11 +670,10 @@ h3_live_server_refuses_a_client_push_stream :: proc(t: ^testing.T) {
 	s := new(Live)
 	defer free(s)
 	defer live_slots_free(s)
-	slot := live_in_stream(s, 2)
-	assert(live_slot_buffer(s, slot))
-	defer live_slot_free(s, slot)
-	slot.contig = copy(slot.buf, []u8{u8(STREAM_PUSH), 0x00})
-	testing.expect(t, !live_h3_stream(s, slot) && s.dead)
+	stream := live_uni_claim(s, 2)
+	assert(live_uni_buffer(s, stream))
+	stream.contig = copy(stream.buf, []u8{u8(STREAM_PUSH), 0x00})
+	testing.expect(t, !live_uni_advance(s, stream) && s.dead)
 	testing.expectf(t, strings.contains(s.reason, "H3_Stream_Creation_Error"), "closed for %q", s.reason)
 }
 
@@ -730,77 +727,114 @@ test_server_close :: proc(ts: ^Test_Server) {
 	free(ts)
 }
 
-@(test)
-h3_live_slot_index_agrees_with_the_scan :: proc(t: ^testing.T) {
-	s := new(Live)
-	defer free(s)
-	defer live_slots_free(s)
-	ids: [4 * 100]u64
-
-	for &id, i in ids {
-		id = u64(i / 4 * 4 + i % 4)
+live_in_stream :: proc(s: ^Live, id: u64) -> ^In_Stream {
+	for slot := s.requests.first; slot != nil; slot = slot.next {
+		if slot.id == id do return slot
 	}
 
+	return live_slot_claim(s, id)
+}
+
+live_slot_fill :: proc(slot: ^In_Stream, value: In_Stream) {
+	prev, next, id := slot.prev, slot.next, slot.id
+	slot^ = value
+	slot.prev, slot.next, slot.id = prev, next, id
+}
+
+requests_match :: proc(t: ^testing.T, s: ^Live, held, open: []bool) -> bool {
+	before: ^In_Stream
+	slot := s.requests.first
+	unreleased := 0
+
+	for has_record, at in held {
+		if !has_record do continue
+
+		if !testing.expectf(t, slot != nil && slot.id == u64(4 * at), "request %d is not the next in the list", at) {
+			return false
+		}
+
+		testing.expectf(t, slot.prev == before, "request %d does not point back", at)
+		testing.expectf(t, slot.released != open[at], "request %d released %v", at, slot.released)
+		testing.expectf(t, live_slot_find(s, slot.id) == slot, "request %d is not found by its id", at)
+		unreleased += int(open[at])
+		before, slot = slot, slot.next
+	}
+
+	if !testing.expect(t, slot == nil && s.requests.last == before, "the list ends with the last request") {
+		return false
+	}
+
+	return testing.expect_value(t, s.open_requests, unreleased)
+}
+
+@(test)
+h3_requests_stay_in_the_order_of_their_ids_and_are_found_by_id :: proc(t: ^testing.T) {
+	REQUESTS :: 100
+	s := new(Live)
+	defer free(s)
+	defer quic.stream_extension_give(&s.transport)
+	defer live_slots_free(s)
+	s.transport.streams.allocator = context.allocator
+	held, open: [REQUESTS]bool
 	state := u64(0x9e3779b97f4a7c15)
 	roll :: proc(state: ^u64, n: int) -> int {
 		state^ = state^ * 6364136223846793005 + 1442695040888963407
 		return int((state^ >> 33) % u64(n))
 	}
 
-	full := false
+	for _ in 0 ..< 6000 {
+		at := roll(&state, REQUESTS)
+		id := u64(4 * at)
+		slot := live_slot_find(s, id)
 
-	for step in 0 ..< 6000 {
-		id := ids[roll(&state, len(ids))]
-		opens := 3 if step < 3000 else 1
+		if !testing.expect_value(t, slot != nil, held[at]) do return
 
-		kind := roll(&state, 5)
-
-		if kind < opens {
-			if live_in_stream(s, id) == nil {
-				full = true
-			}
-		} else if kind == 3 {
-			if slot := live_in_stream_scan(s, id); slot != nil {
-				live_release(s, slot, .Completed)
-			}
-		} else if slot := live_in_stream_scan(s, id); slot != nil {
-			live_slot_free(s, slot)
+		switch roll(&state, 4) {
+		case 0, 1:
+			if slot == nil do assert(quic.new_record(&s.transport, id) != nil)
+			claimed := live_slot_claim(s, id)
+			testing.expect(t, slot == nil || claimed == slot, "a request was given a second record")
+			if slot == nil do held[at], open[at] = true, true
+		case 2:
+			if slot != nil do live_release(s, slot, .Completed)
+			open[at] = false
+		case 3:
+			if slot == nil do continue
 			live_slot_clear(s, slot)
+			quic.release_record(&s.transport, quic.find_buf(&s.transport, id))
+			held[at], open[at] = false, false
 		}
 
-		testing.expect(t, live_slot_find(s, id) == live_in_stream_scan(s, id), "the index and the scan disagree")
-		open := 0
+		if !requests_match(t, s, held[:], open[:]) do return
+	}
+}
 
-		for slot_at in 0 ..< LIVE_STREAMS {
-			slot := live_slot_at(s, slot_at) or_continue
-			open += int(live_slot_open(slot))
-		}
+@(test)
+h3_a_client_has_four_one_way_streams_with_a_record_each :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	defer live_slots_free(s)
+	streams: [PEER_UNI_STREAMS]^Uni_Stream
 
-		testing.expectf(t, s.open_requests == open, "step %d: %d open, counted %d", step, open, s.open_requests)
-
-		if step % 16 == 0 {
-			for other in ids {
-				testing.expectf(t, live_slot_find(s, other) == live_in_stream_scan(s, other), "step %d: id %d", step, other)
-			}
-		}
+	for &stream, i in streams {
+		stream = live_uni_claim(s, u64(4 * i + 2))
+		if !testing.expectf(t, stream != nil, "no record for one-way stream %d", i) do return
 	}
 
-	testing.expect(t, full, "the table filled")
-
-	for id in ids {
-		if slot := live_in_stream_scan(s, id); slot != nil {
-			live_slot_free(s, slot)
-			live_slot_clear(s, slot)
-		}
-
-		for other in ids {
-			testing.expectf(t, live_slot_find(s, other) == live_in_stream_scan(s, other), "draining: id %d", other)
-		}
+	for stream, i in streams {
+		id := u64(4 * i + 2)
+		testing.expectf(t, stream.id == id && live_uni_find(s, id) == stream, "one-way stream %d is not found", i)
+		testing.expect(t, live_uni_claim(s, id) == stream, "a one-way stream was given a second record")
 	}
 
-	for entry in s.slot_index {
-		testing.expect(t, entry.slot == 0, "the emptied table indexes nothing")
-	}
+	LAST :: 4 * PEER_UNI_STREAMS + 2
+	testing.expect(t, live_uni_find(s, LAST) == nil && live_uni_claim(s, LAST) == nil, "a record beyond the four")
+	assert(live_uni_buffer(s, streams[1]))
+	live_uni_free(s, streams[1])
+	next := live_uni_claim(s, LAST)
+	testing.expect(t, next == streams[1] && next.id == LAST, "the record given back serves the next stream")
+	testing.expect(t, next.buf == nil && next.contig == 0 && !next.opened, "it kept what the last stream left")
+	testing.expect_value(t, s.open_requests, 0)
 }
 
 @(test)
@@ -902,8 +936,11 @@ h3_server_service_passes_by_a_quiet_connection :: proc(t: ^testing.T) {
 	}
 
 	serviced(t, s, p, false, "quiet")
+	control := live_uni_claim(p, 2)
+	assert(live_uni_buffer(p, control))
 	p.bytes_in += 100
 	serviced(t, s, p, true, "a datagram")
+	testing.expect(t, control.buf == nil, "a quiet connection kept the buffer of a one-way stream")
 	serviced(t, s, p, false, "answered by the pass that serviced it")
 
 	p.next_due_us = transport_now_us()
@@ -997,6 +1034,7 @@ h3_server_service_passes_by_a_held_connection :: proc(t: ^testing.T) {
 	s := &ts.server
 	p, pair := held_live_open(t, s, ts)
 	defer free(p)
+	defer live_slots_free(p)
 	defer close_live_pair(pair)
 	defer ts.peers[0] = nil
 
@@ -1093,6 +1131,34 @@ h3_live_held_due_counts_every_held_timer :: proc(t: ^testing.T) {
 }
 
 @(test)
+h3_a_request_is_busy_until_its_release :: proc(t: ^testing.T) {
+	Row :: struct {
+		timed, opened, released: bool,
+		phase:                   Request_Phase,
+		busy:                    bool,
+	}
+
+	for row in ([]Row {
+		{},
+		{opened = true, busy = true},
+		{opened = true, released = true},
+		{phase = .Header},
+		{timed = true},
+		{timed = true, phase = .Header, busy = true},
+		{timed = true, phase = .Header, released = true},
+	}) {
+		p := new(Live)
+		defer free(p)
+		defer live_slots_free(p)
+		p.config.request_phases.enabled = row.timed
+		slot := live_in_stream(p, 0)
+		slot.opened, slot.phase = row.opened, row.phase
+		if row.released do live_release(p, slot, .Completed)
+		testing.expectf(t, live_slot_busy(p, slot) == row.busy, "%v", row)
+	}
+}
+
+@(test)
 h3_live_service_unfinished_names_the_work_left :: proc(t: ^testing.T) {
 	p := new(Live)
 	defer free(p)
@@ -1111,7 +1177,7 @@ h3_live_service_unfinished_names_the_work_left :: proc(t: ^testing.T) {
 	slot.cancel_pending = false
 	testing.expect(t, !live_service_unfinished(p), "released")
 
-	uni := live_in_stream(p, 2)
+	uni := live_uni_claim(p, 2)
 	uni.opened = true
 	uni.contig = 4
 	testing.expect(t, live_service_unfinished(p), "octets not parsed")
@@ -1127,13 +1193,16 @@ h3_server_service_keeps_unfinished_work_serviced :: proc(t: ^testing.T) {
 	s := &ts.server
 	p, pair := held_live_open(t, s, ts)
 	defer free(p)
+	defer live_slots_free(p)
 	defer close_live_pair(pair)
 	defer ts.peers[0] = nil
 
-	uni := live_in_stream(p, 2)
+	uni := live_uni_claim(p, 2)
+	assert(live_uni_buffer(p, uni))
 	uni.opened = true
-	uni.contig = 4
-	uni.parsed = 4
+	uni.msg.class = .Control
+	uni.contig = copy(uni.buf, []u8{u8(FRAME_MAX_PUSH_ID), 0x08, 0x00, 0x00})
+	uni.parsed = uni.contig
 	p.bytes_in += 100
 	testing.expect(t, held_serviced(s, p), "a datagram")
 	testing.expect(t, !held_serviced(s, p), "nothing left")
@@ -1154,6 +1223,7 @@ h3_listener_next_wait_reads_a_held_connection_from_its_due_time :: proc(t: ^test
 	s.have_socket = true
 	p, pair := held_live_open(t, s, ts)
 	defer free(p)
+	defer live_slots_free(p)
 	defer close_live_pair(pair)
 	defer ts.peers[0] = nil
 
@@ -1206,15 +1276,14 @@ h3_open_requests_count_follows_the_slots :: proc(t: ^testing.T) {
 	defer live_slots_free(s)
 	a := live_in_stream(s, 0)
 	b := live_in_stream(s, 4)
-	control := live_in_stream(s, 2)
-	testing.expect(t, live_in_stream(s, 4) == b, "a claimed slot is found, not claimed again")
+	control := live_uni_claim(s, 2)
 	testing.expect_value(t, s.open_requests, 2)
 	testing.expect(t, live_requests_in_flight(s))
 	live_release(s, a, .Completed)
 	live_release(s, a, .Completed)
 	testing.expect_value(t, s.open_requests, 1)
 	live_slot_clear(s, a)
-	live_slot_clear(s, control)
+	live_uni_free(s, control)
 	testing.expect_value(t, s.open_requests, 1)
 	live_slot_clear(s, b)
 	testing.expect_value(t, s.open_requests, 0)
@@ -1225,14 +1294,17 @@ h3_open_requests_count_follows_the_slots :: proc(t: ^testing.T) {
 h3_finished_request_block_serves_the_next_request :: proc(t: ^testing.T) {
 	pool := request_test_pool(2)
 	defer request_test_pool_destroy(&pool)
+	records := record_test_pool(3)
+	defer request_test_pool_destroy(&records)
 	s := new(Live)
 	defer free(s)
 	defer live_slots_free(s)
 	s.config = listener_config_default()
 	s.config.request_pool = &pool.pool
+	s.config.record_pool = &records.pool
 	s.allocator = mem.panic_allocator()
 	first := live_in_stream(s, 0)
-	assert(live_slot_buffer(s, first))
+	assert(live_request_block(s, first))
 	testing.expect(t, first.block != nil, "a block taken")
 	testing.expect_value(t, len(first.buf), stream_buffer_size(s.config))
 	testing.expect_value(t, len(first.request_fields), request_field_limit(s.config))
@@ -1248,12 +1320,12 @@ h3_finished_request_block_serves_the_next_request :: proc(t: ^testing.T) {
 	testing.expect_value(t, budget.block_pool_out(&pool.pool), 0)
 
 	next := live_in_stream(s, 4)
-	assert(live_slot_buffer(s, next))
+	assert(live_request_block(s, next))
 	testing.expect(t, next.block == block, "the last block given back is the next taken")
 	other := live_in_stream(s, 8)
-	assert(live_slot_buffer(s, other))
+	assert(live_request_block(s, other))
 	refused := live_in_stream(s, 12)
-	testing.expect(t, !live_slot_buffer(s, refused), "the pool is empty")
+	testing.expect(t, !live_request_block(s, refused), "the pool is empty")
 	testing.expect(t, refused.buf == nil && refused.block == nil)
 	testing.expect_value(t, pool.pool.stats.exhausted, 1)
 
@@ -1278,14 +1350,14 @@ h3_reused_request_block_holds_none_of_the_last_request :: proc(t: ^testing.T) {
 	}
 
 	first := live_in_stream(peers[0], 0)
-	assert(live_slot_buffer(peers[0], first))
+	assert(live_request_block(peers[0], first))
 	request_block_write(first)
 	block := first.block
 	live_slot_free(peers[0], first)
 	live_slot_clear(peers[0], first)
 
 	next := live_in_stream(peers[1], 0)
-	assert(live_slot_buffer(peers[1], next))
+	assert(live_request_block(peers[1], next))
 	testing.expect(t, next.block == block, "the one block, reused")
 	testing.expect(t, mem.check_zero(next.buf[:REQUEST_TEST_OCTETS]), "the stream's octets wiped")
 	testing.expect(t, mem.check_zero(next.request_storage[:64]), "the head's octets wiped")
@@ -1297,48 +1369,60 @@ h3_reused_request_block_holds_none_of_the_last_request :: proc(t: ^testing.T) {
 	live_slot_clear(peers[1], next)
 }
 
-@(test)
-h3_slot_page_from_a_dirty_pool_is_empty :: proc(t: ^testing.T) {
-	region, failed := mem.alloc_bytes(SLOT_PAGE_BYTES, budget.BLOCK_ALIGNMENT)
+record_test_pool :: proc(count: int) -> Request_Test_Pool {
+	region, failed := mem.alloc_bytes(count * STREAM_RECORD_BYTES, budget.BLOCK_ALIGNMENT)
 	assert(failed == nil)
-	defer mem.free_bytes(region)
-	defer sanitizer.address_unpoison(region)
 	mem.set(raw_data(region), 0xa5, len(region))
-	pages: budget.Block_Pool
-	assert(budget.block_pool_init_fixed(&pages, region, SLOT_PAGE_BYTES, 1, nil) == .None)
-	defer budget.block_pool_destroy(&pages)
-	s := new(Live)
-	defer free(s)
-	s.config.page_pool = &pages
-	page := live_slot_page_take(s)
-
-	if !testing.expect(t, page != nil, "a page taken") do return
-	testing.expect(t, mem.check_zero(mem.ptr_to_bytes(page)), "the page is all zero")
-	for slot in page do testing.expect(t, !slot.used && slot.block == nil && slot.buf == nil)
-	testing.expect(t, live_slot_page_take(s) == nil, "one page in the pool")
-	live_slot_page_give(s, page)
-	testing.expect_value(t, budget.block_pool_out(&pages), 0)
+	pool := Request_Test_Pool { region = region }
+	assert(budget.block_pool_init_fixed(&pool.pool, region, STREAM_RECORD_BYTES, count, nil) == .None)
+	return pool
 }
 
 @(test)
-h3_slot_claim_tells_an_empty_page_pool :: proc(t: ^testing.T) {
-	pages: budget.Block_Pool
-	assert(budget.block_pool_init_fixed(&pages, nil, SLOT_PAGE_BYTES, 0, nil) == .None)
-	defer budget.block_pool_destroy(&pages)
+h3_a_requests_record_is_empty_when_taken_and_wiped_when_given_back :: proc(t: ^testing.T) {
+	records := record_test_pool(1)
+	defer request_test_pool_destroy(&records)
+	s := new(Live)
+	defer free(s)
+	s.config.record_pool = &records.pool
+	record := live_record_take(s)
+
+	if !testing.expect(t, record != nil, "a record taken") do return
+	testing.expect(t, mem.check_zero(mem.ptr_to_bytes(record)), "the record is all zero")
+	testing.expect(t, live_record_take(s) == nil, "one record in the pool")
+	mem.set(record, 0xd8, size_of(In_Stream))
+	live_record_give(s, record)
+	testing.expect_value(t, budget.block_pool_out(&records.pool), 0)
+	sanitizer.address_unpoison(records.region)
+	link := size_of(budget.Block_Link)
+	testing.expect(t, mem.check_zero(records.region[link:size_of(In_Stream)]), "the record went back with what it held")
+}
+
+@(test)
+h3_a_request_holds_a_record_of_the_pool_only_while_it_has_one :: proc(t: ^testing.T) {
+	RECORDS :: 3
+	records := record_test_pool(RECORDS)
+	defer request_test_pool_destroy(&records)
 	s := new(Live)
 	defer free(s)
 	defer live_slots_free(s)
-	s.config.page_pool = &pages
+	s.config.record_pool = &records.pool
 
-	for i in 0 ..< LIVE_SLOT_PAGE {
-		slot, exhausted := live_slot_claim(s, u64(4 * i))
-		testing.expect(t, slot != nil && !exhausted)
+	for i in 0 ..< RECORDS {
+		testing.expect(t, live_slot_claim(s, u64(4 * i)) != nil)
+		testing.expect_value(t, budget.block_pool_out(&records.pool), i + 1)
 	}
 
-	slot, exhausted := live_slot_claim(s, u64(4 * LIVE_SLOT_PAGE))
-	testing.expect(t, slot == nil, "no page for the next slot")
-	testing.expect(t, exhausted, "the page pool was empty")
-	testing.expect_value(t, pages.stats.exhausted, 1)
+	LAST :: 4 * RECORDS
+	testing.expect(t, live_slot_claim(s, LAST) == nil, "no record for the next request")
+	testing.expect_value(t, records.pool.stats.exhausted, 1)
+	testing.expect_value(t, s.open_requests, RECORDS)
+	live_slot_clear(s, live_in_stream(s, 4))
+	testing.expect_value(t, budget.block_pool_out(&records.pool), RECORDS - 1)
+	testing.expect(t, live_slot_claim(s, LAST) != nil, "the record given back serves the next request")
+	live_slots_free(s)
+	testing.expect_value(t, budget.block_pool_out(&records.pool), 0)
+	testing.expect_value(t, s.open_requests, 0)
 }
 
 Request_Test_Pool :: struct {
@@ -1658,49 +1742,27 @@ h3_due_heap_keeps_order_and_places_after_a_removal :: proc(t: ^testing.T) {
 }
 
 @(test)
-h3_stream_slot_pages_come_and_go_with_streams :: proc(t: ^testing.T) {
+h3_idle_one_way_streams_give_their_buffers_back :: proc(t: ^testing.T) {
 	p := new(Live)
 	defer free(p)
 	defer live_slots_free(p)
-	slots: [LIVE_SLOT_PAGE + 4]^In_Stream
-
-	for &slot, i in slots {
-		slot = live_in_stream(p, u64(4 * i))
-		testing.expect(t, slot != nil)
-	}
-
-	testing.expect(t, p.in_pages[1] != nil, "a second page for the ninth stream")
-
-	for slot in slots[LIVE_SLOT_PAGE:] {
-		live_slot_clear(p, slot)
-	}
-
-	live_slot_pages_settle(p)
-	testing.expect(t, p.in_pages[1] == nil, "the second page given back")
-	testing.expect(t, live_slot(p, 0).used, "the first page's streams kept")
-	testing.expect(t, live_slot(p, LIVE_SLOT_PAGE) == nil, "no slot without its page")
-	testing.expect(t, size_of(Live) < 200 * 1024, "a Live holds one page of slots in place")
-}
-
-@(test)
-h3_idle_peer_streams_give_their_buffers_back :: proc(t: ^testing.T) {
-	p := new(Live)
-	defer free(p)
-	defer live_slots_free(p)
-	control := live_in_stream(p, 2)
-	encoder := live_in_stream(p, 6)
+	control := live_uni_claim(p, 2)
+	encoder := live_uni_claim(p, 6)
 	request := live_in_stream(p, 0)
-
-	for slot in ([3]^In_Stream{control, encoder, request}) {
-		assert(live_slot_buffer(p, slot))
-	}
-
+	assert(live_uni_buffer(p, control))
+	assert(live_uni_buffer(p, encoder))
+	assert(live_request_block(p, request))
+	testing.expect_value(t, len(control.buf), int(uni_stream_window(p.config)))
+	control.contig, control.parsed = 5, 5
 	encoder.contig = 3
-	live_slot_buffers_settle(p)
+	live_uni_buffers_settle(p)
 	testing.expect(t, control.buf == nil, "the drained control stream gave its buffer back")
-	testing.expect(t, encoder.buf != nil, "a stream holding a partial frame keeps its buffer")
-	testing.expect(t, request.buf != nil, "a request stream keeps its buffer")
-	assert(live_slot_buffer(p, control))
+	testing.expect(t, control.used && control.id == 2, "it is still the control stream")
+	testing.expect_value(t, control.contig, 0)
+	testing.expect_value(t, control.parsed, 0)
+	testing.expect(t, encoder.buf != nil, "a stream holding a partial instruction keeps its buffer")
+	testing.expect(t, request.buf != nil, "a request keeps its buffer")
+	assert(live_uni_buffer(p, control))
 	testing.expect(t, control.buf != nil, "the next octets take a buffer again")
 }
 
@@ -1747,11 +1809,11 @@ h3_request_storage_is_wiped_when_given_back :: proc(t: ^testing.T) {
 	p := new(Live)
 	defer free(p)
 	p.allocator = wipe_check_allocator(&check)
-	slots: [LIVE_SLOT_PAGE + 4]^In_Stream
+	slots: [12]^In_Stream
 
 	for &slot, i in slots {
 		slot = live_in_stream(p, u64(4 * i))
-		assert(slot != nil && live_slot_buffer(p, slot))
+		assert(slot != nil && live_request_block(p, slot))
 		request_block_write(slot)
 	}
 
@@ -1770,116 +1832,26 @@ h3_request_storage_is_wiped_when_given_back :: proc(t: ^testing.T) {
 		live_slot_free(p, slot)
 	}
 
-	control := live_in_stream(p, 2)
-	assert(live_slot_buffer(p, control))
-	mem.set(raw_data(control.buf), 0xe9, len(control.buf))
-	live_slot_buffers_settle(p)
-	testing.expect(t, control.buf == nil)
-	live_slot_clear(p, control)
+	control := live_uni_claim(p, 2)
+	encoder := live_uni_claim(p, 6)
 
-	for slot in slots[LIVE_SLOT_PAGE:] {
-		live_slot_free(p, slot)
+	for stream in ([2]^Uni_Stream{control, encoder}) {
+		assert(live_uni_buffer(p, stream))
+		mem.set(raw_data(stream.buf), 0xe9, len(stream.buf))
+	}
+
+	encoder.contig = 3
+	live_uni_buffers_settle(p)
+	testing.expect(t, control.buf == nil && encoder.buf != nil)
+
+	for slot in slots[8:] {
 		live_slot_clear(p, slot)
 	}
 
-	live_slot_pages_settle(p)
-	testing.expect(t, p.in_pages[1] == nil, "the second page given back")
 	live_slots_free(p)
-	testing.expect(t, check.given > LIVE_SLOT_PAGE, "storage was given back")
+	testing.expect(t, p.requests == {}, "no request left")
+	testing.expect(t, check.given >= len(slots) + 2, "storage was given back")
 	testing.expectf(t, check.unwiped == 0, "%d of %d blocks went back holding octets", check.unwiped, check.given)
-}
-
-@(test)
-h3_live_slot_index_runs_are_short_for_consecutive_ids :: proc(t: ^testing.T) {
-	s := new(Live)
-	defer free(s)
-	defer live_slots_free(s)
-
-	for base in ([]u64{0, 4 * 1000, 4 * 100_000}) {
-		for i in 0 ..< u64(MAX_REQUEST_STREAMS) {
-			testing.expect(t, live_in_stream(s, base + 4 * i) != nil)
-		}
-		for i in 0 ..< u64(PEER_UNI_STREAMS) {
-			testing.expect(t, live_in_stream(s, 2 + 4 * i) != nil)
-		}
-
-		longest, run := 0, 0
-		for i in 0 ..< 2 * LIVE_SLOT_INDEX {
-			if s.slot_index[i % LIVE_SLOT_INDEX].slot == 0 {
-				run = 0
-				continue
-			}
-			run += 1
-			longest = max(longest, run)
-		}
-		testing.expectf(t, longest <= 16, "base %d: a run of %d entries", base, longest)
-
-		for i in 0 ..< LIVE_STREAMS {
-			slot := live_slot_at(s, i) or_continue
-			if slot.used {
-				live_slot_free(s, slot)
-				live_slot_clear(s, slot)
-			}
-		}
-	}
-}
-
-@(test)
-h3_slot_claim_takes_the_lowest_free_slot_by_the_pages_bits :: proc(t: ^testing.T) {
-	s := new(Live)
-	defer free(s)
-	defer live_slots_free(s)
-	seed := u64(0x2545f4914f6cdd1d)
-	next :: proc(seed: ^u64) -> u64 {
-		seed^ = seed^ * 6364136223846793005 + 1442695040888963407
-		return seed^ >> 33
-	}
-	next_request, next_uni := u64(0), u64(2)
-	claimed: [dynamic]u64
-	defer delete(claimed)
-
-	for step in 0 ..< 5_000 {
-		if next(&seed) % 3 != 0 && len(claimed) < 48 {
-			id := next_request
-			if next(&seed) % 4 == 0 {
-				id = next_uni
-				next_uni += 4
-			} else {
-				next_request += 4
-			}
-			expected := -1
-			for index in 0 ..< LIVE_STREAMS {
-				at, held := live_slot_at(s, index)
-				if !held {
-					if expected < 0 { expected = index }
-					continue
-				}
-				if !at.used {
-					expected = index
-					break
-				}
-			}
-			slot, _ := live_slot_claim(s, id)
-			if !testing.expect(t, slot != nil, "a slot") { return }
-			if !testing.expectf(t, slot == live_slot(s, expected), "step %d: not slot %d", step, expected) {
-				return
-			}
-			append(&claimed, id)
-		} else if len(claimed) > 0 {
-			at := int(next(&seed) % u64(len(claimed)))
-			live_slot_clear(s, live_slot_find(s, claimed[at]))
-			unordered_remove(&claimed, at)
-		}
-
-		for index in 0 ..< LIVE_STREAMS {
-			bit := s.slot_used[index / LIVE_SLOT_PAGE] & (1 << u8(index % LIVE_SLOT_PAGE)) != 0
-			slot, held := live_slot_at(s, index)
-			used := held && slot.used
-			if !testing.expectf(t, bit == used, "step %d: slot %d: bit %v, used %v", step, index, bit, used) {
-				return
-			}
-		}
-	}
 }
 
 @(test)
@@ -1893,7 +1865,7 @@ h3_held_request_block_outlives_its_slot :: proc(t: ^testing.T) {
 	s.config.request_pool = &pool.pool
 
 	slot := live_in_stream(s, 0)
-	assert(live_slot_buffer(s, slot))
+	assert(live_request_block(s, slot))
 	request_block_write(slot)
 	block := slot.block
 	storage := slot.request_storage
@@ -1910,7 +1882,7 @@ h3_held_request_block_outlives_its_slot :: proc(t: ^testing.T) {
 	testing.expect(t, hold == Held_Block{}, "the hold is over")
 
 	next := live_in_stream(s, 4)
-	assert(live_slot_buffer(s, next))
+	assert(live_request_block(s, next))
 	testing.expect(t, next.block == block, "the one block, reused")
 	testing.expect(t, mem.check_zero(next.buf[:REQUEST_TEST_OCTETS]), "the stream's octets wiped")
 	testing.expect(t, mem.check_zero(next.request_storage[:64]), "the head's octets wiped")
@@ -2183,7 +2155,6 @@ request_in_flight_open :: proc(s: ^Server, idle_ms: u64, released: ^Expired_Rele
 	p.on_request_user = released
 	request := live_in_stream(p, 0)
 	request.opened = true
-	request.msg.class = .Request
 	request.dispatched = true
 	request.deadline_us = duration_us(time.Hour)
 
@@ -2379,8 +2350,7 @@ h3_a_one_way_stream_s_window_is_twice_the_largest_piece :: proc(t: ^testing.T) {
 
 @(test)
 h3_credit_starts_small_on_a_store_and_grows_to_the_most :: proc(t: ^testing.T) {
-	uni := u64(START_UNI_STREAMS)
-	alone := u64(PEER_UNI_STREAMS)
+	uni := u64(PEER_UNI_STREAMS)
 
 	Shape :: struct {
 		stored:           bool,
@@ -2390,8 +2360,8 @@ h3_credit_starts_small_on_a_store_and_grows_to_the_most :: proc(t: ^testing.T) {
 	}
 
 	for shape in ([]Shape {
-		{false, 0, 0, 4 << 20, 4 << 20, {100, alone}, {100, alone}},
-		{false, 32 << 10, 7, 32 << 10, 32 << 10, {7, alone}, {7, alone}},
+		{false, 0, 0, 4 << 20, 4 << 20, {100, uni}, {100, uni}},
+		{false, 32 << 10, 7, 32 << 10, 32 << 10, {7, uni}, {7, uni}},
 		{true, 0, 0, 64 << 10, 1 << 20, {9, uni}, {100, uni}},
 		{true, 32 << 10, 0, 32 << 10, 32 << 10, {9, uni}, {100, uni}},
 		{true, 4 << 20, 128, 64 << 10, 4 << 20, {9, uni}, {128, uni}},

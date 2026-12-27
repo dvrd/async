@@ -644,17 +644,15 @@ micro_live :: proc(k: int, phases: bool) -> ^http3.Live {
 	p.transport.streams.allocator = context.allocator
 
 	for i in 0 ..< k {
-		slot := http3.live_in_stream(p, u64(4 * i))
-		assert(slot != nil)
-		assert(quic.stream_extension_take(&p.transport))
-		quic.buf_at(&p.transport, i).used = true
-		quic.buf_at(&p.transport, i).id = u64(4 * i)
+		assert(quic.new_record(&p.transport, u64(4 * i)) != nil)
+		assert(http3.live_slot_claim(p, u64(4 * i)) != nil)
 	}
 
 	return p
 }
 
 micro_live_free :: proc(p: ^http3.Live) {
+	http3.live_slots_free(p)
 	quic.stream_extension_give(&p.transport)
 	free(p)
 }

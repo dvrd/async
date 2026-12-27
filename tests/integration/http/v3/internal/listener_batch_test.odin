@@ -192,8 +192,8 @@ batch_test_due_peer :: proc(t: ^testing.T, queued: int) {
 		probe.queued = batch_test_unhandled(probe.socket, probe.held)
 	}
 
-	_ = live_in_stream(peer, 0)
-	live_slot(peer, 0).dispatched = true
+	request := live_slot_claim(peer, 0)
+	request.dispatched = true
 	peer.conn.user = peer
 	listener_place(listener, peer)
 	batch_test_queue(sender, port, queued)
@@ -329,8 +329,8 @@ h3_server_receive_batch_yields_after_failed_authenticated_setup :: proc(t: ^test
 		probe.release_at_attempt = probe.attempts
 	}
 
-	_ = live_in_stream(peer, 0)
-	live_slot(peer, 0).dispatched = true
+	request := live_slot_claim(peer, 0)
+	request.dispatched = true
 	peer.conn.user = peer
 	listener_place(listener, peer)
 

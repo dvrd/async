@@ -61,10 +61,10 @@ round_test_nonselected :: proc(t: ^testing.T, queued: int, admission: bool, faul
 	peer.pending_output.allocator = context.allocator
 	udp_keep_pending(&peer.pending_output, []u8{0x47})
 	peer.pending_output.peer = endpoint
-	_ = live_in_stream(peer, 0)
-	live_slot(peer, 0).dispatched = true
-	live_slot(peer, 0).request.deadline = time.time_add(time.now(), 5 * time.Second)
-	live_slot(peer, 0).deadline_us = transport_now_us() + duration_us(5 * time.Second)
+	request := live_slot_claim(peer, 0)
+	request.dispatched = true
+	request.request.deadline = time.time_add(time.now(), 5 * time.Second)
+	request.deadline_us = transport_now_us() + duration_us(5 * time.Second)
 	peer.on_request_user = &probe
 	peer.on_request = proc(data: rawptr, _: ^Server_Request, _: ^Server_Response) -> Response_Status {
 		probe := cast(^Round_Probe)data
@@ -156,8 +156,8 @@ h3_server_nonselected_adopted_drain_expires_during_queued_ingress :: proc(t: ^te
 	peer.transport.initialized = true
 	peer.transport.phase = .Draining
 	peer.transport.draining_until = transport_now_us() - 1
-	_ = live_in_stream(peer, 0)
-	live_slot(peer, 0).dispatched = true
+	request := live_slot_claim(peer, 0)
+	request.dispatched = true
 	peer.on_request_user = &probe
 	peer.on_request_release = proc(data: rawptr, _: ^Server_Request) {
 		probe := cast(^Round_Probe)data
@@ -229,10 +229,10 @@ h3_server_serves_an_established_peer_after_its_datagrams :: proc(t: ^testing.T) 
 	peer.transport.phase = .Draining
 	peer.transport.draining_until = transport_now_us() + 10000 * quic.MICROS
 	peer.shutdown.close_started = true
-	_ = live_in_stream(peer, 0)
-	live_slot(peer, 0).dispatched = true
-	live_slot(peer, 0).request.deadline = time.time_add(time.now(), 5 * time.Second)
-	live_slot(peer, 0).deadline_us = transport_now_us() + duration_us(5 * time.Second)
+	request := live_slot_claim(peer, 0)
+	request.dispatched = true
+	request.request.deadline = time.time_add(time.now(), 5 * time.Second)
+	request.deadline_us = transport_now_us() + duration_us(5 * time.Second)
 	peer.on_request_user = &probe
 	peer.on_request = proc(data: rawptr, _: ^Server_Request, _: ^Server_Response) -> Response_Status {
 		probe := cast(^Round_Batch_Probe)data

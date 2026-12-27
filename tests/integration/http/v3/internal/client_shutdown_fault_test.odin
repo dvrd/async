@@ -27,16 +27,6 @@ Goaway_Server :: struct {
 	client_goaway:  bool,
 }
 
-goaway_server_live :: proc(s: ^Goaway_Server, r: ^Server_Request) -> ^Live {
-	for p in s.listener.peers {
-		if p != nil && uintptr(r) >= uintptr(p) && uintptr(r) < uintptr(p) + size_of(Live) {
-			return live_of(p)
-		}
-	}
-
-	return nil
-}
-
 goaway_server_append :: proc(live: ^Live, frames: ..[]u8) {
 	for f in frames {
 		live.control.n += copy(live.control.data[live.control.n:], f)
@@ -59,12 +49,7 @@ goaway_frame :: proc(id: u64, buf: []u8) -> []u8 {
 
 goaway_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
 	s := cast(^Goaway_Server)user
-	live := goaway_server_live(s, r)
-
-	if live == nil {
-		return .Failed
-	}
-
+	live := r.live
 	first := s.injected != live
 
 	if first {

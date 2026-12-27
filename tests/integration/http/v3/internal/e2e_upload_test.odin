@@ -672,12 +672,7 @@ e2e_close_under_upload_hook :: proc(f: ^E2E) {
 	if live == nil {
 		return
 	}
-	began := false
-	for slot_at in 0 ..< LIVE_STREAMS {
-		slot := live_slot_at(live, slot_at) or_continue
-		began ||= slot.used && slot.id == 0
-	}
-	if !began {
+	if first := live.requests.first; first == nil || first.id != 0 {
 		return
 	}
 	switch s.step {

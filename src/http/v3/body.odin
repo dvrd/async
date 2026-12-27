@@ -45,7 +45,7 @@ request_body_read :: proc(
 	slot := container_of(r, In_Stream, "request")
 	s := r.live
 	assert(s != nil, "a request that came from no connection has no body to read")
-	assert(slot.used && slot.dispatched)
+	assert(slot.dispatched)
 	assert(!slot.released, "the body of a released request is read")
 
 	body := &slot.request_body

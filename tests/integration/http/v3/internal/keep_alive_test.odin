@@ -83,14 +83,11 @@ h3_one_connection_serves_a_hundred_sequential_requests :: proc(t: ^testing.T) {
 
 		connections += 1
 
-		for slot_at in 0 ..< LIVE_STREAMS {
-			slot := live_slot_at(peer, slot_at) or_continue
-			if slot.used {
-				used += 1
-			}
+		for slot := peer.requests.first; slot != nil; slot = slot.next {
+			used += 1
 		}
 	}
 
 	testing.expect_value(t, connections, 1)
-	testing.expect(t, used < LIVE_STREAMS / 2, "finished streams still hold their slots")
+	testing.expect(t, used < 100 / 2, "finished requests still hold their records")
 }
