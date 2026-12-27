@@ -196,6 +196,7 @@ Recovery :: struct {
 	max_streams_recv:         u64,
 	max_stream_data_send:     u64,
 	max_stream_data_recv:     u64,
+	max_uni_stream_data_recv: u64,
 	next_send_stream:         u64,
 	next_recv_stream:         u64,
 	path:                     u32,
@@ -220,6 +221,7 @@ RECOVERY_FIRST_UNSET :: max(u64)
 Recovery_Limits :: struct {
 	max_data, max_stream_data, max_streams:                u64,
 	recv_max_data, recv_max_stream_data, recv_max_streams: u64,
+	recv_max_uni_stream_data:                              u64,
 }
 
 Recovery_Stats :: struct {

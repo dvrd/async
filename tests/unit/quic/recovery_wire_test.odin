@@ -337,7 +337,7 @@ stream_release_detaches_its_packets_in_flight :: proc(t: ^testing.T) {
 	unit_boot(t, &h, .Client)
 	m := &h.m
 	testing.expect_value(t, recovery_confirm_handshake(m), Recovery_Error.None)
-	limits := Recovery_Limits{1000, 1000, 4, 1000, 1000, 4}
+	limits := Recovery_Limits{1000, 1000, 4, 1000, 1000, 4, 0}
 	testing.expect_value(t, recovery_configure(m, limits), Recovery_Error.None)
 	dst: [1200]u8
 	req := Recovery_Emit {

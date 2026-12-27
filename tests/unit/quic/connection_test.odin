@@ -412,9 +412,12 @@ stream_beyond_credit_reports_bytes_past_the_granted_credit :: proc(t: ^testing.T
 	defer pool_release(c)
 	c.recv_streams = {4, 4}
 	c.model.max_stream_data_recv = 100
+	c.model.max_uni_stream_data_recv = 40
 	data: [CONNECTION_STREAM_BYTES + 1]u8
 	testing.expect(t, !stream_beyond_credit(c, {id = 1, data = data[:100]}))
 	testing.expect(t, stream_beyond_credit(c, {id = 1, data = data[:101]}))
+	testing.expect(t, !stream_beyond_credit(c, {id = 3, data = data[:40]}))
+	testing.expect(t, stream_beyond_credit(c, {id = 3, data = data[:41]}))
 	buf, _, _ := peer_record(c, 1)
 	buf.recv_base = 50
 	buf.recv_credit = 150

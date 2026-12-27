@@ -31,6 +31,7 @@ LIVE_STREAMS :: MAX_REQUEST_STREAMS + PEER_UNI_STREAMS
 SERVER_REQUEST_STREAM_LIMIT :: u64(REQUEST_STREAMS)
 STREAM_WINDOW_START :: 96 * 1024
 RECEIVE_STREAM_WINDOW :: 3 * STREAM_WINDOW_START
+UNI_PIECE_HEADER :: 64
 RECEIVE_CONNECTION_WINDOW :: 4 * 1024 * 1024
 WINDOW_START :: 64 * 1024
 WINDOW_MOST :: 1024 * 1024
@@ -277,10 +278,17 @@ Live_Credit :: struct {
 	most:  quic.Credit_Limits,
 }
 
+uni_stream_window :: proc(config: Live_Config) -> u64 {
+	largest := max(MAX_CONTROL_FRAME_PAYLOAD, u64(config.qpack.table_capacity))
+
+	return min(2 * (largest + UNI_PIECE_HEADER), STREAM_WINDOW_START)
+}
+
 live_credit :: proc(config: Live_Config) -> Live_Credit {
 	most := quic.Credit_Limits {
 		window = u64(config.max_window_bytes),
 		stream_window = RECEIVE_STREAM_WINDOW,
+		uni_stream_window = uni_stream_window(config),
 		streams = { u64(request_stream_limit(config)), PEER_UNI_STREAMS },
 	}
 
@@ -3161,7 +3169,7 @@ live_put_limits :: proc(
 	live_put_param_int(dst, at, 0x04, limits.window)
 	live_put_param_int(dst, at, 0x05, limits.stream_window)
 	live_put_param_int(dst, at, 0x06, limits.stream_window)
-	live_put_param_int(dst, at, 0x07, limits.stream_window)
+	live_put_param_int(dst, at, 0x07, limits.uni_stream_window)
 	live_put_param_int(dst, at, 0x08, limits.streams[0])
 	live_put_param_int(dst, at, 0x09, limits.streams[1])
 	live_put_param_int(dst, at, 0x0e, 4)

@@ -2876,6 +2876,43 @@ conn_reset_final_size_past_max_data_is_flow_control_error :: proc(t: ^testing.T)
 }
 
 @(test)
+conn_a_unidirectional_stream_has_a_limit_of_its_own :: proc(t: ^testing.T) {
+	Row :: struct {
+		id, end:     u64,
+		reset, fits: bool,
+	}
+
+	for row in ([]Row {
+		{2, 64, false, true},
+		{2, 65, false, false},
+		{2, 64, true, true},
+		{2, 65, true, false},
+		{0, 256, false, true},
+		{0, 257, false, false},
+		{0, 256, true, true},
+		{0, 257, true, false},
+	}) {
+		limits := wide_limits()
+		limits.recv_max_stream_data = 256
+		limits.recv_max_uni_stream_data = 64
+		p := open_pair(t, limits, false)
+		defer close_pair(p)
+		settle(t, p)
+		octet: [1]u8
+		e := quic.Connection_Error.None
+
+		if row.reset {
+			e = inject_reset(t, p, row.id, row.end)
+		} else {
+			e = inject_stream(t, p, row.id, row.end - 1, octet[:], false)
+		}
+
+		testing.expectf(t, (e == .None) == row.fits, "%v: %v", row, e)
+		testing.expectf(t, p.server.fail_code == u64(0 if row.fits else 0x3), "%v: %x", row, p.server.fail_code)
+	}
+}
+
+@(test)
 conn_fin_below_received_data_is_final_size_error :: proc(t: ^testing.T) {
 	p := flow_pair(t)
 	defer close_pair(p)

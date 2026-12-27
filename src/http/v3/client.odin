@@ -1928,6 +1928,7 @@ client_transport_parameters :: proc(dst, scid: []u8, local_idle_ms: u64 = 30000)
 	limits := quic.Credit_Limits {
 		window = RECEIVE_CONNECTION_WINDOW,
 		stream_window = RECEIVE_STREAM_WINDOW,
+		uni_stream_window = RECEIVE_STREAM_WINDOW,
 		streams = { CLIENT_BIDI_STREAMS, CLIENT_UNI_STREAMS },
 	}
 

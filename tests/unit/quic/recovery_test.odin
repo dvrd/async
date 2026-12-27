@@ -593,19 +593,40 @@ configure_only_raises_limits :: proc(t: ^testing.T) {
 	h: Unit_Hold
 	unit_boot(t, &h, .Client)
 	m := &h.m
-	limits := Recovery_Limits{10, 20, 2, 30, 40, 3}
+	limits := Recovery_Limits{10, 20, 2, 30, 40, 3, 0}
 	testing.expect_value(t, recovery_configure(m, limits), Recovery_Error.None)
 	testing.expect_value(t, m.max_data, u64(10))
 	testing.expect_value(t, m.max_stream_data_recv, u64(40))
+	testing.expect_value(t, m.max_uni_stream_data_recv, u64(40))
 	lower := limits
 	lower.recv_max_streams = 2
 	testing.expect_value(t, recovery_configure(m, lower), Recovery_Error.Protocol)
 	testing.expect_value(t, m.max_streams_recv, u64(3))
+	lower = limits
+	lower.recv_max_uni_stream_data = 39
+	testing.expect_value(t, recovery_configure(m, lower), Recovery_Error.Protocol)
+	testing.expect_value(t, m.max_uni_stream_data_recv, u64(40))
 	h.st[0] = {active = true, max_send = 5, recv_max = 50}
-	raised := Recovery_Limits{10, 25, 2, 30, 45, 3}
+	h.st[1] = {active = true, id = 4, recv_max = 40}
+	h.st[2] = {active = true, id = 3, recv_max = 40}
+	raised := Recovery_Limits{10, 25, 2, 30, 45, 3, 60}
 	testing.expect_value(t, recovery_configure(m, raised), Recovery_Error.None)
 	testing.expect_value(t, h.st[0].max_send, u64(25))
 	testing.expect_value(t, h.st[0].recv_max, u64(50))
+	testing.expect_value(t, h.st[1].recv_max, u64(45))
+	testing.expect_value(t, h.st[2].recv_max, u64(60))
+}
+
+@(test)
+receive_start_is_the_limit_of_the_kind_of_stream :: proc(t: ^testing.T) {
+	m := Recovery {
+		max_stream_data_recv     = 40,
+		max_uni_stream_data_recv = 7,
+	}
+
+	for id in u64(0) ..< 8 {
+		testing.expect_value(t, recovery_receive_start(&m, id), u64(7 if id % 4 >= 2 else 40))
+	}
 }
 
 @(test)
@@ -1239,7 +1260,7 @@ an_acknowledged_stream_packet_of_an_extension_slot_is_retired :: proc(t: ^testin
 	unit_boot(t, &h, .Client)
 	m := &h.m
 	testing.expect_value(t, recovery_confirm_handshake(m), Recovery_Error.None)
-	limits := Recovery_Limits{1000, 1000, 8, 1000, 1000, 8}
+	limits := Recovery_Limits{1000, 1000, 8, 1000, 1000, 8, 0}
 	testing.expect_value(t, recovery_configure(m, limits), Recovery_Error.None)
 	extension: [2]Recovery_Stream
 	m.streams_extension = extension[:]

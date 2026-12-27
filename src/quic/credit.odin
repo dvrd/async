@@ -9,9 +9,10 @@ CREDIT_DELIVERY_EARNS :: 2
 STREAM_REST_UNKNOWN :: max(u64)
 
 Credit_Limits :: struct {
-	window:        u64,
-	stream_window: u64,
-	streams:       [2]u64,
+	window:            u64,
+	stream_window:     u64,
+	uni_stream_window: u64,
+	streams:           [2]u64,
 }
 
 Credit :: struct {
@@ -30,6 +31,17 @@ credit_stream_limits :: proc(streams: [2]u64, both: u64) -> (limits: [2]u64, val
 	}
 
 	return streams, streams[0] <= both && streams[1] <= both
+}
+
+credit_limits :: proc(limits: Recovery_Limits, streams: [2]u64) -> Credit_Limits {
+	uni := limits.recv_max_uni_stream_data
+
+	return {
+		window = limits.recv_max_data,
+		stream_window = limits.recv_max_stream_data,
+		uni_stream_window = uni if uni != 0 else limits.recv_max_stream_data,
+		streams = streams,
+	}
 }
 
 credit_begin :: proc(
@@ -223,16 +235,26 @@ credit_stored :: proc(c: ^Connection) {
 	credit_spare(c)
 }
 
-credit_stream_window :: proc(c: ^Connection, read: u64) -> u64 {
+credit_stream_window :: proc(c: ^Connection, id, read: u64) -> u64 {
 	k := &c.credit
+
+	if id & 2 != 0 {
+		return k.start.uni_stream_window
+	}
+
 	start := k.start.stream_window
 	most := max(min(k.most.stream_window, k.window / 2), start)
 
 	return min(start + read, most)
 }
 
-credit_stream_step :: proc(c: ^Connection, rest: u64) -> u64 {
+credit_stream_step :: proc(c: ^Connection, id, rest: u64) -> u64 {
 	k := &c.credit
+
+	if id & 2 != 0 {
+		return max(k.start.uni_stream_window, 1)
+	}
+
 	step := min(k.start.stream_window, k.most.stream_window / 2)
 
 	if rest != STREAM_REST_UNKNOWN {
@@ -243,17 +265,17 @@ credit_stream_step :: proc(c: ^Connection, rest: u64) -> u64 {
 }
 
 credit_stream_follow :: proc(c: ^Connection, b: ^Buf, read, rest: u64) {
-	limit := read + credit_stream_window(c, read)
+	limit := read + credit_stream_window(c, b.id, read)
 	allowed := b.recv_credit - read
 
 	if limit <= b.recv_credit { return }
 	if limit >= u64(1) << 62 { return }
 	if allowed >= rest { return }
 
-	step := credit_stream_step(c, rest)
+	step := credit_stream_step(c, b.id, rest)
 	marked := limit / step != b.recv_credit / step
 
-	if !marked && allowed > c.credit.start.stream_window / 2 {
+	if !marked && allowed > recovery_receive_start(&c.model, b.id) / 2 {
 		return
 	}
 

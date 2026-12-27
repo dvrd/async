@@ -2360,6 +2360,24 @@ credit_config :: proc(pools: ^[2]budget.Block_Pool) -> Live_Config {
 }
 
 @(test)
+h3_a_one_way_stream_s_window_is_twice_the_largest_piece :: proc(t: ^testing.T) {
+	control := 2 * (MAX_CONTROL_FRAME_PAYLOAD + UNI_PIECE_HEADER)
+	testing.expect_value(t, uni_stream_window(listener_config_default()), control)
+
+	for item in ([][2]u64 {
+		{0, control},
+		{4096, control},
+		{4097, control + 2},
+		{16 << 10, 32 << 10 + 2 * UNI_PIECE_HEADER},
+		{u64(MAX_TABLE_CAPACITY), STREAM_WINDOW_START},
+	}) {
+		config := listener_config_default()
+		config.qpack.table_capacity = u32(item[0])
+		testing.expect_value(t, uni_stream_window(config), item[1])
+	}
+}
+
+@(test)
 h3_credit_starts_small_on_a_store_and_grows_to_the_most :: proc(t: ^testing.T) {
 	uni := u64(START_UNI_STREAMS)
 	alone := u64(PEER_UNI_STREAMS)
@@ -2392,16 +2410,17 @@ h3_credit_starts_small_on_a_store_and_grows_to_the_most :: proc(t: ^testing.T) {
 		credit := live_credit(config)
 		held := u64(STREAM_WINDOW_START)
 		most := u64(RECEIVE_STREAM_WINDOW)
+		one_way := uni_stream_window(config)
 		testing.expectf(t, live_config_valid(config), "%v", shape)
-		testing.expect_value(t, credit.start, quic.Credit_Limits{shape.start, held, shape.opens})
-		testing.expect_value(t, credit.most, quic.Credit_Limits{shape.most, most, shape.allows})
+		testing.expect_value(t, credit.start, quic.Credit_Limits{shape.start, held, one_way, shape.opens})
+		testing.expect_value(t, credit.most, quic.Credit_Limits{shape.most, most, one_way, shape.allows})
 
 		params: [256]u8
 		n := live_transport_parameters(params[:], []u8{1}, []u8{2}, 30000, credit.start)
 		testing.expect_value(t, credit_advertised(params[:n], 0x04), shape.start)
 		testing.expect_value(t, credit_advertised(params[:n], 0x05), held)
 		testing.expect_value(t, credit_advertised(params[:n], 0x06), held)
-		testing.expect_value(t, credit_advertised(params[:n], 0x07), held)
+		testing.expect_value(t, credit_advertised(params[:n], 0x07), one_way)
 		testing.expect_value(t, credit_advertised(params[:n], 0x08), shape.opens[0])
 		testing.expect_value(t, credit_advertised(params[:n], 0x09), shape.opens[1])
 	}

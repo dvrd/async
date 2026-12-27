@@ -926,6 +926,7 @@ recovery_receive :: proc(m: ^Recovery, now: i64, path: u32, datagram: []u8) -> R
 			max_streams = m.max_streams_send,
 			recv_max_data = m.recv_max_data,
 			recv_max_stream_data = m.max_stream_data_recv,
+			recv_max_uni_stream_data = m.max_uni_stream_data_recv,
 			recv_max_streams = m.max_streams_recv,
 		}
 
@@ -1048,7 +1049,7 @@ recovery_stream_send_admit :: proc(
 		}
 
 		slot = alloc_stream(m, id)
-		stream_at(m, slot).recv_max = m.max_stream_data_recv
+		stream_at(m, slot).recv_max = recovery_receive_start(m, id)
 	}
 
 	s := stream_at(m, slot)
@@ -1165,7 +1166,7 @@ recovery_stream_receive_admit :: proc(
 	}
 
 	high, old_contiguous: u64
-	limit := m.max_stream_data_recv
+	limit := recovery_receive_start(m, id)
 
 	if slot >= 0 {
 		s := stream_at(m, slot)

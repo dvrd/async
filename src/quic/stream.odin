@@ -85,6 +85,7 @@ adopt_established :: proc(
 
 	if recv_window < 0 { return .Invalid }
 	if cfg.limits.recv_max_stream_data > u64(recv_window) { return .Invalid }
+	if cfg.limits.recv_max_uni_stream_data > u64(recv_window) { return .Invalid }
 	if cfg.most.stream_window > u64(recv_window) { return .Invalid }
 
 	size := cfg.max_datagram
@@ -149,7 +150,7 @@ adopt_established :: proc(
 
 	if valid {
 		credit, valid = credit_begin(
-			{ cfg.limits.recv_max_data, cfg.limits.recv_max_stream_data, streams },
+			credit_limits(cfg.limits, streams),
 			cfg.most,
 			cfg.local_uni_streams,
 		)
@@ -482,7 +483,7 @@ stream_account :: proc(c: ^Connection, b: ^Buf, octets: []u8) -> Connection_Erro
 	}
 
 	if b.recv_credit == 0 {
-		b.recv_credit = c.model.max_stream_data_recv
+		b.recv_credit = recovery_receive_start(&c.model, b.id)
 	}
 
 	released, e := stream_release(c, b.id, len(octets))
@@ -690,7 +691,7 @@ receive_stream :: proc(c: ^Connection, f: Stream_Frame) -> Connection_Error {
 	b.recv_n = int(contiguous - b.recv_base)
 	c.credit.delivered += contiguous - frontier
 	if b.recv_credit == 0 {
-		b.recv_credit = c.model.max_stream_data_recv
+		b.recv_credit = recovery_receive_start(&c.model, b.id)
 	}
 
 	if f.fin {
@@ -730,7 +731,7 @@ stream_receive_unwanted :: proc(
 	}
 
 	if b.recv_credit == 0 {
-		b.recv_credit = c.model.max_stream_data_recv
+		b.recv_credit = recovery_receive_start(&c.model, b.id)
 	}
 
 	if f.fin {

@@ -2129,6 +2129,7 @@ live_adopt_config :: proc(s: ^Live) -> quic.Adopt_Config {
 			max_streams = 32,
 			recv_max_data = credit.start.window,
 			recv_max_stream_data = credit.start.stream_window,
+			recv_max_uni_stream_data = credit.start.uni_stream_window,
 			recv_max_streams = max(credit.start.streams[0], credit.start.streams[1]),
 		},
 		recv_streams = credit.start.streams,

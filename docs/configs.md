@@ -463,9 +463,12 @@ A QUIC peer may send what the server's limits allow before anybody reads it: so 
 | Limit | At the start | At most | Between the two |
 | --- | --- | --- | --- |
 | octets of a connection (its window) | 64 KiB, or `max_window_bytes` if that is less | `max_window_bytes`, and three quarters of what the connection may hold of the store, but never under the start | 64 KiB and two octets for each that arrived in order |
-| octets of a stream | 96 KiB | 288 KiB, and half of the connection's window, but never under 96 KiB | 96 KiB and one octet for each that was read |
+| octets of a request's stream | 96 KiB | 288 KiB, and half of the connection's window, but never under 96 KiB | 96 KiB and one octet for each that was read |
+| octets of a unidirectional stream | 8,320, or twice `http3.qpack.table_capacity` and 128 if that is more | the same | |
 | request streams | 9, or `max_request_streams` if that is less | `max_request_streams` | twice what the peer has open, in steps of four |
 | unidirectional streams | 4 | 4 | |
+
+A client's unidirectional streams carry its control frames and what it adds to the header compression table, and the server takes both as they arrive. 8,320 octets are twice the largest control frame it accepts, and twice an entry that fills the default table. A client that waits until it may send a whole piece always may, since a limit is announced at the latest when half of it is used.
 
 A listener begun on its own with `h3_server_begin` has no store. It takes blocks from the heap and allows `max_window_bytes` (4 MiB for zero), `max_request_streams` and 16 unidirectional streams from the start; a stream's limit grows as above.
 
@@ -489,7 +492,7 @@ A listener begun on its own with `h3_server_begin` has no store. It takes blocks
 | 234, each after an upload of 1 MB | 95,116 | 789 ms | 188 ms | 1.28 s |
 | 472, each after an upload of 1 MB | 95,242 | 1.8 s | 188 ms | 1.35 s |
 
-No request failed. With v0.16.2, 25 new connections held 83,688 of its 83,712 blocks: no client finished its 31 requests, and a third of the single requests failed. What stays open: a full store slows answers and large uploads down. A request that ends, for whatever reason, gives its blocks back, and one that gets nowhere ends after `request_timeout` (30 s), so a peer that wants to keep the blocks has to open new streams and send again. The octets of a unidirectional stream have no such limit. `max_connections_per_address` and a smaller `max_window_bytes` raise the number of connections and addresses it takes.
+No request failed. With v0.16.2, 25 new connections held 83,688 of its 83,712 blocks: no client finished its 31 requests, and a third of the single requests failed. What stays open: a full store slows answers and large uploads down. A request that ends, for whatever reason, gives its blocks back, and one that gets nowhere ends after `request_timeout` (30 s), so a peer that wants to keep the blocks has to open new streams and send again. Octets past a gap in a unidirectional stream have no time limit, but the four streams together hold 40 blocks at most. `max_connections_per_address` and a smaller `max_window_bytes` raise the number of connections and addresses it takes.
 
 **What a host can observe.** A session ticket remembers the limits it was issued under. When an update or a setting lowers one of them (`max_window_bytes` under 64 KiB, `max_request_streams` under 9), an old ticket is refused early data once; the handshake goes on without it and the new ticket carries the new limits.
 

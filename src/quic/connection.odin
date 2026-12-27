@@ -604,7 +604,7 @@ connection_init :: proc(c: ^Connection, cfg: Connection_Config) -> (result: Conn
 
 	if valid {
 		credit, valid = credit_begin(
-			{ cfg.limits.recv_max_data, cfg.limits.recv_max_stream_data, streams },
+			credit_limits(cfg.limits, streams),
 			cfg.most,
 			cfg.local_uni_streams,
 		)
@@ -2745,7 +2745,7 @@ stream_beyond_credit :: proc(c: ^Connection, f: Stream_Frame) -> bool {
 		return end > b.recv_credit
 	}
 
-	return end > c.model.max_stream_data_recv
+	return end > recovery_receive_start(&c.model, f.id)
 }
 
 streams_fit :: proc(c: ^Connection, parsed: ^Parsed) -> bool {
@@ -2894,7 +2894,12 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: ^Parsed) -
 			}
 
 			if e := recovery_stream_receive_reset(&c.model, f.id, f.final); e != .None {
-				credit := buf.recv_credit if buf.recv_credit != 0 else c.model.max_stream_data_recv
+				credit := buf.recv_credit
+
+				if credit == 0 {
+					credit = recovery_receive_start(&c.model, f.id)
+				}
+
 				code: u64 = 0x3 if e == .Flow_Control || f.final > credit else 0x6
 				fail(c, "RESET_STREAM", code)
 				return map_recovery(e)

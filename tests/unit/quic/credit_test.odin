@@ -31,6 +31,7 @@ credit_setup :: proc(
 		f.c.raise_stream_limits = true
 		f.c.model.recv_max_data = start.window
 		f.c.model.max_stream_data_recv = start.stream_window
+		f.c.model.max_uni_stream_data_recv = start.uni_stream_window
 	}
 
 	return e
@@ -84,19 +85,19 @@ credit_begins_with_limits_that_grow :: proc(t: ^testing.T) {
 	}
 
 	for item in ([]Case {
-		{{4096, 512, {4, 4}}, {}, 0, true, "limits that stay"},
-		{{4096, 512, {100, 16}}, {}, 3, true, "more streams than records, as a promise"},
-		{{4096, 512, {9, 4}}, {8192, 1024, {100, 4}}, 3, true, "windows and requests that grow"},
-		{{4096, 512, {100, 16}}, {window = 8192}, 3, true, "a window that grows alone"},
-		{{4096, 512, {100, 16}}, {stream_window = 1024}, 3, true, "a stream's window that grows alone"},
-		{{4096, 512, {9, 4}}, {window = 4095}, 0, false, "a largest window under the first"},
-		{{4096, 512, {9, 4}}, {window = 1 << 62}, 0, false, "a window past the largest offset"},
-		{{4096, 512, {9, 4}}, {stream_window = 511}, 0, false, "a stream's largest window under the first"},
-		{{4096, 512, {9, 4}}, {stream_window = 1 << 62}, 0, false, "a stream's window past the largest offset"},
-		{{4096, 512, {9, 4}}, {streams = {8, 0}}, 0, false, "fewer requests than at the start"},
-		{{4096, 512, {9, 4}}, {streams = {CONNECTION_STREAMS + 1, 0}}, 0, false, "more than the records"},
-		{{4096, 512, {10, 4}}, {streams = {100, 0}}, 3, false, "a start past the resident records"},
-		{{4096, 512, {4, 4}}, {}, CONNECTION_STREAMS + 1, false, "more local streams than records"},
+		{{4096, 512, 256, {4, 4}}, {}, 0, true, "limits that stay"},
+		{{4096, 512, 256, {100, 16}}, {}, 3, true, "more streams than records, as a promise"},
+		{{4096, 512, 256, {9, 4}}, {8192, 1024, 1024, {100, 4}}, 3, true, "windows and requests that grow"},
+		{{4096, 512, 256, {100, 16}}, {window = 8192}, 3, true, "a window that grows alone"},
+		{{4096, 512, 256, {100, 16}}, {stream_window = 1024}, 3, true, "a stream's window that grows alone"},
+		{{4096, 512, 256, {9, 4}}, {window = 4095}, 0, false, "a largest window under the first"},
+		{{4096, 512, 256, {9, 4}}, {window = 1 << 62}, 0, false, "a window past the largest offset"},
+		{{4096, 512, 256, {9, 4}}, {stream_window = 511}, 0, false, "a stream's largest window under the first"},
+		{{4096, 512, 256, {9, 4}}, {stream_window = 1 << 62}, 0, false, "a stream's window past the largest offset"},
+		{{4096, 512, 256, {9, 4}}, {streams = {8, 0}}, 0, false, "fewer requests than at the start"},
+		{{4096, 512, 256, {9, 4}}, {streams = {CONNECTION_STREAMS + 1, 0}}, 0, false, "more than the records"},
+		{{4096, 512, 256, {10, 4}}, {streams = {100, 0}}, 3, false, "a start past the resident records"},
+		{{4096, 512, 256, {4, 4}}, {}, CONNECTION_STREAMS + 1, false, "more local streams than records"},
 	}) {
 		credit, valid := credit_begin(item.start, item.most, item.local_uni)
 		testing.expectf(t, valid == item.valid, "%s", item.why)
@@ -107,6 +108,7 @@ credit_begins_with_limits_that_grow :: proc(t: ^testing.T) {
 			testing.expect_value(t, credit.start, item.start)
 			testing.expect_value(t, credit.most.window, max(item.most.window, item.start.window))
 			testing.expect_value(t, credit.most.stream_window, stream_window)
+			testing.expect_value(t, credit.most.uni_stream_window, item.start.uni_stream_window)
 			testing.expect_value(t, credit.most.streams[1], item.start.streams[1])
 		}
 	}
@@ -143,7 +145,7 @@ credit_window_follows_what_its_share_of_the_free_store_holds :: proc(t: ^testing
 	store_fixture(&f, BLOCKS)
 	defer store_fixture_destroy(&f)
 	c := f.c
-	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, {4, 4}}, Credit_Limits{window = CREDIT_MOST}
+	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, CREDIT_STREAM, {4, 4}}, Credit_Limits{window = CREDIT_MOST}
 	testing.expect_value(t, credit_setup(&f, start, most), Connection_Error.None)
 	defer pool_release(c)
 	testing.expect_value(t, c.credit.window, u64(CREDIT_WINDOW))
@@ -189,7 +191,7 @@ credit_window_grows_by_twice_what_was_delivered_in_order :: proc(t: ^testing.T) 
 	store_fixture(&f, 100 * STREAM_STORE_SHARE)
 	defer store_fixture_destroy(&f)
 	c := f.c
-	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, {4, 4}}, Credit_Limits{window = CREDIT_MOST}
+	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, CREDIT_STREAM, {4, 4}}, Credit_Limits{window = CREDIT_MOST}
 	testing.expect_value(t, credit_setup(&f, start, most), Connection_Error.None)
 	defer pool_release(c)
 	read := 0
@@ -214,7 +216,7 @@ credit_octets_beyond_a_gap_earn_nothing :: proc(t: ^testing.T) {
 	defer store_fixture_destroy(&f)
 	c := f.c
 	c.role = .Server
-	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, {4, 4}}, Credit_Limits{window = CREDIT_MOST}
+	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, CREDIT_STREAM, {4, 4}}, Credit_Limits{window = CREDIT_MOST}
 	testing.expect_value(t, credit_setup(&f, start, most), Connection_Error.None)
 	defer pool_release(c)
 
@@ -244,7 +246,7 @@ credit_window_stays_between_the_start_and_the_most :: proc(t: ^testing.T) {
 	store_fixture(&f, 100 * STREAM_STORE_SHARE)
 	defer store_fixture_destroy(&f)
 	c := f.c
-	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, {4, 4}}, Credit_Limits{window = CREDIT_MOST}
+	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, CREDIT_STREAM, {4, 4}}, Credit_Limits{window = CREDIT_MOST}
 	testing.expect_value(t, credit_setup(&f, start, most), Connection_Error.None)
 	credit_test_earn(c)
 	credit_test_read(c, 1)
@@ -277,7 +279,7 @@ credit_octets_nobody_reads_raise_the_window_once_half_is_used :: proc(t: ^testin
 	defer store_fixture_destroy(&f)
 	c := f.c
 	c.role = .Server
-	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, {4, 4}}, Credit_Limits{window = CREDIT_MOST}
+	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, CREDIT_STREAM, {4, 4}}, Credit_Limits{window = CREDIT_MOST}
 	testing.expect_value(t, credit_setup(&f, start, most), Connection_Error.None)
 	defer pool_release(c)
 	credit_test_earn(c)
@@ -306,7 +308,7 @@ credit_a_peer_keeps_room_beside_octets_nobody_reads_while_they_can_be_stored :: 
 	defer store_fixture_destroy(&f)
 	c := f.c
 	c.role = .Server
-	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, {4, 4}}, Credit_Limits{window = CREDIT_MOST}
+	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, CREDIT_STREAM, {4, 4}}, Credit_Limits{window = CREDIT_MOST}
 	testing.expect_value(t, credit_setup(&f, start, most), Connection_Error.None)
 	defer pool_release(c)
 	defer c.streams.held = {}
@@ -364,7 +366,7 @@ credit_a_peer_that_waits_is_lent_what_the_store_has_again :: proc(t: ^testing.T)
 	defer store_fixture_destroy(&f)
 	c := f.c
 	c.role = .Server
-	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, {4, 4}}, Credit_Limits{window = CREDIT_MOST}
+	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, CREDIT_STREAM, {4, 4}}, Credit_Limits{window = CREDIT_MOST}
 	testing.expect_value(t, credit_setup(&f, start, most), Connection_Error.None)
 	defer pool_release(c)
 	held: [SHARE * STREAM_STORE_SHARE][^]u8
@@ -425,11 +427,11 @@ credit_a_stream_s_window_grows_with_what_is_read_of_it :: proc(t: ^testing.T) {
 		{16 << 10, 1 << 20, 32 << 10},
 	}) {
 		c.credit.window = item.window
-		testing.expect_value(t, credit_stream_window(c, item.read), item.stream)
+		testing.expect_value(t, credit_stream_window(c, 0, item.read), item.stream)
 	}
 
 	c.credit.most.stream_window = 32 << 10
-	testing.expect_value(t, credit_stream_window(c, 1 << 20), u64(32 << 10))
+	testing.expect_value(t, credit_stream_window(c, 0, 1 << 20), u64(32 << 10))
 }
 
 @(test)
@@ -442,7 +444,7 @@ credit_a_peer_that_sends_all_it_may_is_told_a_whole_window_each_round :: proc(t:
 	defer store_fixture_destroy(&f)
 	c := f.c
 	c.role = .Server
-	start, most := Credit_Limits{4 << 20, START, {4, 4}}, Credit_Limits{stream_window = MOST}
+	start, most := Credit_Limits{4 << 20, START, START, {4, 4}}, Credit_Limits{stream_window = MOST}
 	testing.expect_value(t, credit_setup(&f, start, most), Connection_Error.None)
 	defer pool_release(c)
 
@@ -462,7 +464,7 @@ credit_a_peer_that_sends_all_it_may_is_told_a_whole_window_each_round :: proc(t:
 					told := b.recv_credit
 					rest := SIZE - b.recv_base if known else STREAM_REST_UNKNOWN
 					credit_stream_follow(c, &b, b.recv_base, rest)
-					window := credit_stream_window(c, b.recv_base)
+					window := credit_stream_window(c, b.id, b.recv_base)
 					testing.expect(t, b.recv_credit >= told, "a limit the peer holds went down")
 					testing.expect(t, b.recv_credit - b.recv_base <= max(window, told - b.recv_base), "the peer may send past the window")
 					frames += int(b.credit_dirty)
@@ -477,6 +479,42 @@ credit_a_peer_that_sends_all_it_may_is_told_a_whole_window_each_round :: proc(t:
 }
 
 @(test)
+credit_a_unidirectional_stream_keeps_a_small_window_of_its_own :: proc(t: ^testing.T) {
+	START :: 96 << 10
+	UNI :: 8 << 10
+	SIZE :: 1 << 20
+	f: Store_Fixture
+	store_fixture(&f, 4)
+	defer store_fixture_destroy(&f)
+	c := f.c
+	c.role = .Server
+	start := Credit_Limits{4 << 20, START, UNI, {4, 4}}
+	most := Credit_Limits{stream_window = 3 * START, uni_stream_window = 3 * START}
+	testing.expect_value(t, credit_setup(&f, start, most), Connection_Error.None)
+	defer pool_release(c)
+
+	for step in ([]u64{1, 100, 1200, UNI}) {
+		b := Buf{id = 2, recv_credit = UNI}
+		frames := u64(0)
+
+		for b.recv_base < SIZE {
+			b.recv_base += min(step, b.recv_credit - b.recv_base)
+			credit_stream_follow(c, &b, b.recv_base, STREAM_REST_UNKNOWN)
+			allowed := b.recv_credit - b.recv_base
+
+			if !testing.expectf(t, allowed <= UNI && allowed >= UNI / 2, "%d octets at %d", allowed, b.recv_base) {
+				break
+			}
+
+			frames += u64(b.credit_dirty)
+			b.credit_dirty = false
+		}
+
+		testing.expectf(t, frames <= 2 * SIZE / UNI, "%d octets at a time: %d frames", step, frames)
+	}
+}
+
+@(test)
 credit_a_peer_that_may_send_its_rest_is_told_no_more :: proc(t: ^testing.T) {
 	START :: 96 << 10
 	READ :: START / 2
@@ -485,7 +523,7 @@ credit_a_peer_that_may_send_its_rest_is_told_no_more :: proc(t: ^testing.T) {
 	defer store_fixture_destroy(&f)
 	c := f.c
 	c.role = .Server
-	start, most := Credit_Limits{4 << 20, START, {4, 4}}, Credit_Limits{stream_window = 3 * START}
+	start, most := Credit_Limits{4 << 20, START, START, {4, 4}}, Credit_Limits{stream_window = 3 * START}
 	testing.expect_value(t, credit_setup(&f, start, most), Connection_Error.None)
 	defer pool_release(c)
 
@@ -521,7 +559,7 @@ credit_a_peer_is_told_before_half_of_its_first_window_is_left :: proc(t: ^testin
 	defer store_fixture_destroy(&f)
 	c := f.c
 	c.role = .Server
-	start, most := Credit_Limits{4 << 20, START, {4, 4}}, Credit_Limits{stream_window = 3 * START}
+	start, most := Credit_Limits{4 << 20, START, START, {4, 4}}, Credit_Limits{stream_window = 3 * START}
 	testing.expect_value(t, credit_setup(&f, start, most), Connection_Error.None)
 	defer pool_release(c)
 
@@ -555,7 +593,7 @@ credit_a_reader_that_holds_octets_says_what_was_read_of_them :: proc(t: ^testing
 	c := f.c
 	c.role = .Server
 	c.reader.holds = true
-	start, most := Credit_Limits{4 << 20, START, {4, 4}}, Credit_Limits{stream_window = 256 << 10}
+	start, most := Credit_Limits{4 << 20, START, START, {4, 4}}, Credit_Limits{stream_window = 256 << 10}
 	testing.expect_value(t, credit_setup(&f, start, most), Connection_Error.None)
 	defer pool_release(c)
 	b := credit_test_open(t, c, 0)
@@ -625,7 +663,7 @@ credit_a_peer_using_half_its_request_streams_may_open_four_more :: proc(t: ^test
 	defer store_fixture_destroy(&f)
 	c := f.c
 	c.role = .Server
-	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, {4, 4}}, Credit_Limits{streams = {12, 0}}
+	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, CREDIT_STREAM, {4, 4}}, Credit_Limits{streams = {12, 0}}
 	testing.expect_value(t, credit_setup(&f, start, most, 3), Connection_Error.None)
 	defer pool_release(c)
 	streams: [12]^Buf
@@ -681,7 +719,7 @@ credit_streams_stay_where_they_are_without_an_extension :: proc(t: ^testing.T) {
 	defer store_fixture_destroy(&f)
 	c := f.c
 	c.role = .Server
-	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, {9, 4}}, Credit_Limits{streams = {100, 0}}
+	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, CREDIT_STREAM, {9, 4}}, Credit_Limits{streams = {100, 0}}
 	testing.expect_value(t, credit_setup(&f, start, most, 3), Connection_Error.None)
 	defer pool_release(c)
 	taken, failed := budget.block_take(&f.extensions)
@@ -717,7 +755,7 @@ credit_a_connection_that_does_not_grow_is_granted_each_stream_again :: proc(t: ^
 	plain.role = .Server
 	plain.raise_stream_limits = true
 	plain.recv_streams = {2, 2}
-	credit, valid := credit_begin({CREDIT_WINDOW, CREDIT_STREAM, plain.recv_streams}, {})
+	credit, valid := credit_begin({CREDIT_WINDOW, CREDIT_STREAM, CREDIT_STREAM, plain.recv_streams}, {})
 	testing.expect(t, valid)
 	plain.credit = credit
 	first := credit_test_open(t, plain, 0)
@@ -746,7 +784,7 @@ credit_a_frame_on_a_send_only_stream_reaches_the_check_that_refuses_it :: proc(t
 	defer store_fixture_destroy(&f)
 	c := f.c
 	c.role = .Server
-	testing.expect_value(t, credit_setup(&f, {CREDIT_WINDOW, CREDIT_STREAM, {4, 4}}), Connection_Error.None)
+	testing.expect_value(t, credit_setup(&f, {CREDIT_WINDOW, CREDIT_STREAM, CREDIT_STREAM, {4, 4}}), Connection_Error.None)
 	defer pool_release(c)
 	octet := [1]u8{1}
 	frame := Stream_Frame{id = 3, offset = 1 << 20, data = octet[:]}
@@ -762,7 +800,7 @@ credit_a_frame_after_the_peer_s_close_that_finds_no_block_is_dropped :: proc(t: 
 	defer store_fixture_destroy(&f)
 	c := f.c
 	c.role = .Server
-	testing.expect_value(t, credit_setup(&f, {CREDIT_WINDOW, CREDIT_STREAM, {4, 4}}), Connection_Error.None)
+	testing.expect_value(t, credit_setup(&f, {CREDIT_WINDOW, CREDIT_STREAM, CREDIT_STREAM, {4, 4}}), Connection_Error.None)
 	defer pool_release(c)
 	held: [2 * STREAM_STORE_SHARE][^]u8
 	testing.expect(t, budget.block_take_all(&f.blocks, held[:]) == nil)

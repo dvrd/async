@@ -1202,11 +1202,20 @@ recovery_configure :: proc(m: ^Recovery, limits: Recovery_Limits) -> Recovery_Er
 	if limits.recv_max_stream_data < m.max_stream_data_recv { return .Protocol }
 	if limits.recv_max_streams < m.max_streams_recv { return .Protocol }
 
+	uni := limits.recv_max_uni_stream_data
+
+	if uni == 0 {
+		uni = limits.recv_max_stream_data
+	}
+
+	if uni < m.max_uni_stream_data_recv { return .Protocol }
+
 	m.max_data = limits.max_data
 	m.max_stream_data_send = limits.max_stream_data
 	m.max_streams_send = limits.max_streams
 	m.recv_max_data = limits.recv_max_data
 	m.max_stream_data_recv = limits.recv_max_stream_data
+	m.max_uni_stream_data_recv = uni
 	m.max_streams_recv = limits.recv_max_streams
 	for slot in 0 ..< stream_slots(m) {
 		s := stream_at(m, slot)
@@ -1219,12 +1228,14 @@ recovery_configure :: proc(m: ^Recovery, limits: Recovery_Limits) -> Recovery_Er
 			s.max_send = m.max_stream_data_send
 		}
 
-		if m.max_stream_data_recv > s.recv_max {
-			s.recv_max = m.max_stream_data_recv
-		}
+		s.recv_max = max(s.recv_max, recovery_receive_start(m, s.id))
 	}
 
 	return .None
+}
+
+recovery_receive_start :: proc(m: ^Recovery, id: u64) -> u64 {
+	return m.max_uni_stream_data_recv if id & 2 != 0 else m.max_stream_data_recv
 }
 
 note_peaks :: proc(m: ^Recovery) {
@@ -1523,7 +1534,7 @@ commit_send_stream :: proc(
 		slot = alloc_stream(m, id)
 		s := stream_at(m, slot)
 		s.max_send = m.max_stream_data_send
-		s.recv_max = m.max_stream_data_recv
+		s.recv_max = recovery_receive_start(m, id)
 		s.send = .Send
 		m.next_send_stream = id + 4
 	}
@@ -1677,7 +1688,7 @@ open_recv_stream :: proc(m: ^Recovery, id: u64) -> int {
 	slot = alloc_stream(m, id)
 	s := stream_at(m, slot)
 	s.max_send = m.max_stream_data_send
-	s.recv_max = m.max_stream_data_recv
+	s.recv_max = recovery_receive_start(m, id)
 	s.recv = .Recv
 	m.next_recv_stream = id + 4
 	return slot

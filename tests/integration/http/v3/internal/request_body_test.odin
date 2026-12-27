@@ -478,11 +478,15 @@ held_request_send :: proc(c: ^Client, frame: []u8) {
 	credit_test_send(c, packet[:raw.application_seal(&c.transport, packet[:], frame)])
 }
 
-held_request_octets :: proc(c: ^Client, offset: int, octets: []u8, fin: bool) {
+held_stream_octets :: proc(c: ^Client, id, offset: u64, octets: []u8, fin: bool) {
 	frame: [quic.K_MIN_INITIAL_DATAGRAM]u8
-	n, fitted := quic.encode_stream(frame[:], 0, HELD_REQUEST, u64(offset), octets, fin)
+	n, fitted := quic.encode_stream(frame[:], 0, id, offset, octets, fin)
 	assert(fitted)
 	held_request_send(c, frame[:n])
+}
+
+held_request_octets :: proc(c: ^Client, offset: int, octets: []u8, fin: bool) {
+	held_stream_octets(c, HELD_REQUEST, u64(offset), octets, fin)
 }
 
 held_request_blocks :: proc(site: ^Upload_Site, wanted: bool, wait: time.Duration) -> (held: int) {
@@ -595,11 +599,74 @@ h3_a_request_that_is_over_holds_nothing_though_its_client_sends_no_more :: proc(
 	}
 }
 
+@(test)
+h3_gaps_in_the_one_way_streams_of_a_client_hold_little :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	LEAST :: START_UNI_STREAMS * 8
+	MOST :: START_UNI_STREAMS * (10 + 1)
+	blocks := pool_test_blocks(16)
+	defer pool_test_blocks_free(blocks)
+	site := new(Upload_Site)
+	defer free(site)
+	port := upload_site_begin(t, site, upload_site_store(blocks))
+	defer upload_site_end(site)
+	upload_site_join(t, site, port)
+	pool_test_handover(blocks)
+	client, live := site.client, upload_site_live(site)
+	octet: [1]u8
+	limit: u64
+
+	for stream in u64(0) ..< START_UNI_STREAMS {
+		id := stream << 2 | 2
+		buffer := quic.find_buf(&live.transport, id)
+		limit = uni_stream_window(live.config)
+		first := u64(1)
+
+		if buffer != nil {
+			limit = buffer.recv_credit
+			first += buffer.recv_base
+		}
+
+		for at := first; at < limit; at += quic.POOL_BLOCK {
+			held_stream_octets(client, id, at, octet[:], false)
+		}
+
+		held_stream_octets(client, id, limit - 1, octet[:], false)
+	}
+
+	held := 0
+
+	for began := time.tick_now(); time.tick_since(began) < ABUSE_WAIT; {
+		listener_step(&site.server.listener)
+		thread.yield()
+
+		if now := live.transport.streams.held[.Recv]; now > held {
+			held = now
+			began = time.tick_now()
+		} else if held >= LEAST && time.tick_since(began) > 50 * time.Millisecond {
+			break
+		}
+	}
+
+	testing.expectf(t, held >= LEAST && held <= MOST, "%d blocks are held", held)
+	testing.expect(t, upload_site_live(site) == live, "octets within the limits ended the connection")
+	held_stream_octets(client, START_UNI_STREAMS << 2 - 2, limit, octet[:], false)
+
+	for began := time.tick_now(); upload_site_live(site) != nil && time.tick_since(began) < ABUSE_WAIT; {
+		listener_step(&site.server.listener)
+		thread.yield()
+	}
+
+	testing.expect(t, upload_site_live(site) == nil, "an octet past the limit is taken")
+}
+
 Upload_Pieces :: struct {
 	id:       u64,
+	sent:     u64,
 	wire:     [dynamic]u8,
 	ends:     [dynamic]int,
 	at, next: int,
+	goes_on:  bool,
 }
 
 upload_piece_frame :: proc(u: ^Upload_Pieces, kind: u64, payload: []u8) {
@@ -647,12 +714,13 @@ upload_pieces_push :: proc(c: ^Client, u: ^Upload_Pieces) {
 		end := u.ends[u.next]
 		buffer := quic.find_buf(&c.transport, u.id)
 
-		if buffer != nil && u64(end) > buffer.send_limit {
+		if buffer != nil && u.sent + u64(end) > buffer.send_limit {
 			return
 		}
 
 		out := u.wire[u.at:min(end, u.at + quic.CONNECTION_STREAM_BYTES)]
-		n, _ := bounded_stream_write(&c.transport, u.id, out, u.at + len(out) == len(u.wire))
+		fin := !u.goes_on && u.at + len(out) == len(u.wire)
+		n, _ := bounded_stream_write(&c.transport, u.id, out, fin)
 
 		if n == 0 {
 			return
@@ -709,6 +777,49 @@ h3_a_client_that_sends_whole_frames_is_never_left_waiting :: proc(t: ^testing.T)
 			round += 1
 		}
 	}
+}
+
+@(test)
+h3_a_client_that_sends_whole_control_frames_is_never_left_waiting :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	GREASE :: 0x21
+	site := new(Upload_Site)
+	defer free(site)
+	port := upload_site_begin(t, site, {})
+	defer upload_site_end(site)
+	upload_site_join(t, site, port)
+	control := quic.find_buf(&site.client.transport, site.client.control.id)
+	pieces := Upload_Pieces {
+		id      = control.id,
+		sent    = control.send_base + u64(control.n),
+		goes_on = true,
+	}
+	defer upload_pieces_free(&pieces)
+	payload: [MAX_CONTROL_FRAME_PAYLOAD]u8
+
+	for size := len(payload); size > 0; size -= 97 {
+		upload_piece_frame(&pieces, GREASE, payload[:size])
+	}
+
+	all := pieces.sent + u64(len(pieces.wire))
+	arrived, most := u64(0), u64(0)
+
+	for began := time.tick_now(); arrived < all && time.tick_since(began) < ABUSE_WAIT; {
+		upload_pieces_push(site.client, &pieces)
+		upload_site_step(site)
+		live := upload_site_live(site)
+
+		if live == nil {
+			break
+		}
+
+		buffer := quic.find_buf(&live.transport, pieces.id)
+		arrived = buffer.recv_base
+		most = max(most, buffer.recv_credit - arrived)
+	}
+
+	testing.expectf(t, arrived == all, "the client waits at %d of %d", arrived, all)
+	testing.expect_value(t, most, uni_stream_window(listener_config_default()))
 }
 
 @(test)
