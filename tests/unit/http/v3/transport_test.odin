@@ -6,6 +6,7 @@ import "core:mem"
 import "core:net"
 import "core:testing"
 import "core:time"
+import "shared:async/budget"
 import "shared:async/quic"
 import "shared:async/tls"
 
@@ -24,8 +25,8 @@ h3_client_sends_no_early_data_after_a_hello_retry_request :: proc(t: ^testing.T)
 @(test)
 early_profile_filters_connection_values_and_rejects_reduced_limits :: proc(t: ^testing.T) {
 	first, second: [256]u8
-	a := live_transport_parameters(first[:], []u8{1, 2}, []u8{3, 4})
-	b := live_transport_parameters(second[:], []u8{8, 9, 10}, []u8{4, 5, 6, 7})
+	a := live_transport_parameters(first[:], []u8{1, 2}, []u8{3, 4}, 30000, live_credit({}).start)
+	b := live_transport_parameters(second[:], []u8{8, 9, 10}, []u8{4, 5, 6, 7}, 30000, live_credit({}).start)
 	token: [16]u8
 	live_put_param_int(second[:], &b, 0x0a, 9)
 	live_put_param(second[:], &b, 0x02, token[:])
@@ -75,7 +76,7 @@ early_profile_filters_connection_values_and_rejects_reduced_limits :: proc(t: ^t
 @(test)
 early_profile_reduction_names_its_layer :: proc(t: ^testing.T) {
 	parameters: [256]u8
-	n := live_transport_parameters(parameters[:], []u8{1, 2}, []u8{3, 4})
+	n := live_transport_parameters(parameters[:], []u8{1, 2}, []u8{3, 4}, 30000, live_credit({}).start)
 	settings := Peer_Settings {
 		qpack_max_table       = 4096,
 		qpack_blocked_streams = 4,
@@ -509,7 +510,7 @@ h3_peer_ack_delay_exponent_scales_its_ack_delay :: proc(t: ^testing.T) {
 	c.odcid_len = copy(c.odcid[:], "original")
 	c.dcid_len = copy(c.dcid[:], "serverid")
 	parameters: [512]u8
-	n := live_transport_parameters(parameters[:], c.odcid[:c.odcid_len], c.dcid[:c.dcid_len])
+	n := live_transport_parameters(parameters[:], c.odcid[:c.odcid_len], c.dcid[:c.dcid_len], 30000, live_credit({}).start)
 	live_put_param_int(parameters[:], &n, 0x0a, 5)
 	testing.expect(t, client_check_peer_params(c, parameters[:n]) && !c.dead)
 	testing.expect_value(t, c.peer_ack_delay_exponent, 5)
@@ -1029,9 +1030,7 @@ h3_probe_send_failures_tell_room_from_size :: proc(t: ^testing.T) {
 }
 
 @(test)
-early_profile_of_a_smaller_resident_part_refuses_a_ticket_that_remembers_more :: proc(
-	t: ^testing.T,
-) {
+early_profile_of_a_smaller_start_refuses_a_ticket_that_remembers_more :: proc(t: ^testing.T) {
 	settings := Peer_Settings {
 		qpack_max_table       = 4096,
 		qpack_blocked_streams = 4,
@@ -1040,40 +1039,39 @@ early_profile_of_a_smaller_resident_part_refuses_a_ticket_that_remembers_more ::
 	profile :: proc(config: Live_Config, settings: Peer_Settings) -> [EARLY_PROFILE_SIZE]u8 {
 		credit := live_credit(config)
 		parameters: [256]u8
-		n := live_transport_parameters(
-			parameters[:],
-			nil,
-			nil,
-			30000,
-			credit.request_streams,
-			credit.window,
-			credit.uni_streams,
-		)
+		n := live_transport_parameters(parameters[:], nil, nil, 30000, credit.start)
 		context_bytes: [EARLY_PROFILE_SIZE]u8
 		_, ok := early_profile_context(parameters[:n], settings, context_bytes[:])
 		assert(ok)
 		return context_bytes
 	}
 
-	today := profile({}, settings)
+	pool := budget.Block_Pool {
+		block_bytes = quic.STREAM_STORE_STRIDE,
+	}
+	store := quic.Stream_Store {
+		pool = &pool,
+	}
+	fixed := profile({}, settings)
 	small := profile(
-		{resident_window_bytes = 4 * 1024, resident_request_streams = 1, resident_uni_streams = 4},
+		{stream_store = store, max_window_bytes = 4 * 1024, max_request_streams = 1},
 		settings,
 	)
-	medium := profile(
-		{resident_window_bytes = 15 * 1024, resident_request_streams = 9, resident_uni_streams = 4},
-		settings,
-	)
-	testing.expect_value(t, early_get64(today[3 * 8:]), u64(RECEIVE_CONNECTION_WINDOW))
+	medium := profile({stream_store = store}, settings)
+	largest := profile({stream_store = store, max_window_bytes = 4 << 20}, settings)
+	testing.expect_value(t, early_get64(fixed[3 * 8:]), u64(RECEIVE_CONNECTION_WINDOW))
+	testing.expect_value(t, early_get64(medium[3 * 8:]), u64(WINDOW_START))
+	testing.expect_value(t, early_get64(medium[7 * 8:]), u64(START_REQUEST_STREAMS))
 	testing.expect_value(t, early_get64(small[3 * 8:]), u64(4 * 1024))
 	testing.expect_value(t, early_get64(small[7 * 8:]), u64(1))
-	testing.expect_value(t, early_get64(small[8 * 8:]), u64(4))
-	testing.expect(t, !early_profile_compatible(today[:], small[:]), "a ticket of today's limits")
-	testing.expect(t, !early_profile_transport_compatible(today[:], small[:]))
-	testing.expect(t, early_profile_settings_compatible(today[:], small[:]))
-	testing.expect(t, !early_profile_compatible(today[:], medium[:]))
-	testing.expect(t, !early_profile_compatible(medium[:], small[:]), "a ticket of a larger shape")
-	testing.expect(t, early_profile_compatible(small[:], medium[:]), "a ticket of a smaller shape")
-	testing.expect(t, early_profile_compatible(small[:], today[:]), "a ticket that remembers less")
+	testing.expect_value(t, early_get64(small[8 * 8:]), u64(START_UNI_STREAMS))
+	testing.expect(t, medium == largest, "a ticket remembers how far a window may grow")
+	testing.expect(t, !early_profile_compatible(fixed[:], small[:]), "a ticket of fixed limits")
+	testing.expect(t, !early_profile_transport_compatible(fixed[:], small[:]))
+	testing.expect(t, early_profile_settings_compatible(fixed[:], small[:]))
+	testing.expect(t, !early_profile_compatible(fixed[:], medium[:]))
+	testing.expect(t, !early_profile_compatible(medium[:], small[:]), "a ticket of a larger start")
+	testing.expect(t, early_profile_compatible(small[:], medium[:]), "a ticket of a smaller start")
+	testing.expect(t, early_profile_compatible(small[:], fixed[:]), "a ticket that remembers less")
 	testing.expect(t, early_profile_compatible(small[:], small[:]))
 }

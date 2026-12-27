@@ -1,35 +1,27 @@
 package quic
 
 import "core:sync"
-import "shared:async/budget"
 
-CREDIT_STREAM_STEP :: POOL_RING_RECORDS
-CREDIT_FAST :: 4
-CREDIT_SLOW :: 16
+CREDIT_STREAM_STEP :: 4
+CREDIT_SPARE_PART :: 4
+CREDIT_NEEDED_PART :: 4
+CREDIT_DELIVERY_EARNS :: 2
+STREAM_REST_UNKNOWN :: max(u64)
 
 Credit_Limits :: struct {
-	window:  u64,
-	streams: [2]u64,
-}
-
-Credit_Stats :: struct {
-	refused: u64,
-	lent:    int,
+	window:        u64,
+	stream_window: u64,
+	streams:       [2]u64,
 }
 
 Credit :: struct {
-	window:     u64,
-	reaped:     [4]u64,
-	floor:      Credit_Limits,
-	limit:      Credit_Limits,
-	round_at:   i64,
-	round_read: u64,
-	local_uni:  u64,
-	stats:      ^Credit_Stats,
-}
-
-credit_need :: proc(window: u64, receivers: int) -> int {
-	return int((window + POOL_BLOCK - 1) / POOL_BLOCK) + 2 * receivers
+	window:          u64,
+	delivered:       u64,
+	reaped:          [4]u64,
+	start:           Credit_Limits,
+	most:            Credit_Limits,
+	local_uni:       u64,
+	refused_packets: ^u64,
 }
 
 credit_stream_limits :: proc(streams: [2]u64, both: u64) -> (limits: [2]u64, valid: bool) {
@@ -41,249 +33,129 @@ credit_stream_limits :: proc(streams: [2]u64, both: u64) -> (limits: [2]u64, val
 }
 
 credit_begin :: proc(
-	window: u64,
-	streams: [2]u64,
-	lease: Credit_Limits,
-	resident: Stream_Resident,
+	start: Credit_Limits,
+	most: Credit_Limits,
 	local_uni: u64 = 0,
 ) -> (credit: Credit, valid: bool) {
-	floor := Credit_Limits{ window, streams }
-	limit := floor
+	limit := start
 
-	if lease.window != 0 {
-		limit.window = lease.window
+	if most.window != 0 {
+		limit.window = most.window
 	}
 
-	for most, kind in lease.streams {
-		if most != 0 {
-			limit.streams[kind] = most
+	if most.stream_window != 0 {
+		limit.stream_window = most.stream_window
+	}
+
+	for streams, kind in most.streams {
+		if streams != 0 {
+			limit.streams[kind] = streams
 		}
 	}
 
-	credit = { window = window, floor = floor, limit = limit, local_uni = local_uni }
-	records := streams[0] + streams[1] + local_uni
+	credit = { window = start.window, start = start, most = limit, local_uni = local_uni }
 
 	if local_uni > CONNECTION_STREAMS { return {}, false }
-
-	if stream_resident_backs(resident) && records > u64(resident.ring_groups * POOL_RING_RECORDS) {
-		return {}, false
-	}
-
-	if limit == floor { return credit, true }
-	if !stream_resident_backs(resident) { return {}, false }
-	if limit.window < floor.window { return {}, false }
+	if limit == start { return credit, true }
+	if limit.window < start.window { return {}, false }
 	if limit.window >= u64(1) << 62 { return {}, false }
+	if limit.stream_window < start.stream_window { return {}, false }
+	if limit.stream_window >= u64(1) << 62 { return {}, false }
 
-	for most, kind in limit.streams {
-		if most < floor.streams[kind] { return {}, false }
-		if most > CONNECTION_STREAMS { return {}, false }
+	for streams, kind in limit.streams {
+		if streams < start.streams[kind] { return {}, false }
+		if streams > CONNECTION_STREAMS { return {}, false }
 	}
 
-	return credit, true
+	if limit.streams == start.streams { return credit, true }
+
+	return credit, start.streams[0] + start.streams[1] + local_uni <= STREAM_RESIDENT
 }
 
-credit_backed :: proc(c: ^Connection) -> bool {
-	return stream_resident_backs(c.streams.resident)
+credit_grows :: proc(c: ^Connection) -> bool {
+	return c.credit.most.streams != c.credit.start.streams
 }
 
 credit_peer :: proc(c: ^Connection, kind: int) -> int {
 	return kind << 1 | 1 - int(c.role)
 }
 
-credit_receivers :: proc(c: ^Connection) -> int {
+credit_records :: proc(c: ^Connection) -> int {
+	k := &c.credit
 	role := int(c.role)
-	live := c.recv_streams[0] - c.credit.reaped[credit_peer(c, 0)]
-	live += c.recv_streams[1] - c.credit.reaped[credit_peer(c, 1)]
-	live += c.opened[role] - c.credit.reaped[role]
+	live := c.recv_streams[0] - k.reaped[credit_peer(c, 0)]
+	live += c.recv_streams[1] - k.reaped[credit_peer(c, 1)]
+	live += c.opened[role] - k.reaped[role]
+	live += max(c.opened[2 + role], k.local_uni) - k.reaped[2 + role]
 
 	return int(live)
 }
 
-credit_records :: proc(c: ^Connection) -> int {
-	role := int(c.role)
-
-	local := max(c.opened[2 + role], c.credit.local_uni) - c.credit.reaped[2 + role]
-
-	return credit_receivers(c) + int(local)
-}
-
-credit_outstanding :: proc(c: ^Connection) -> u64 {
-	return c.credit.window + c.model.recv_withheld
-}
-
-credit_blocks :: proc(c: ^Connection) -> int {
-	return c.streams.resident.blocks + c.streams.lent
-}
-
-credit_ring_groups :: proc(c: ^Connection) -> int {
-	return c.streams.ring_kept
-}
-
-credit_covers :: proc(c: ^Connection, window: u64, receivers, records: int) -> bool {
-	if credit_need(window, receivers) > credit_blocks(c) {
-		return false
-	}
-
-	return records <= credit_ring_groups(c) * POOL_RING_RECORDS
-}
-
 credit_covered :: proc(c: ^Connection) -> bool {
-	if !credit_backed(c) {
-		return true
-	}
-
-	return credit_covers(c, credit_outstanding(c), credit_receivers(c), credit_records(c))
+	return !credit_grows(c) || credit_records(c) <= buf_slots(c)
 }
 
 credit_opens :: proc(c: ^Connection, id: u64) -> bool {
-	if !credit_backed(c) {
+	if !credit_grows(c) {
 		return true
 	}
 
-	receivers := credit_receivers(c)
-
-	if id & 2 == 0 {
-		receivers += 1
-	}
-
-	records := credit_records(c)
 	reserved := id & 2 != 0 && c.opened[2 + int(c.role)] < c.credit.local_uni
 
-	if !reserved {
-		records += 1
-	}
-
-	return credit_covers(c, credit_outstanding(c), receivers, records)
+	return credit_records(c) + int(!reserved) <= buf_slots(c)
 }
 
-credit_count :: proc(c: ^Connection, refused: u64, lent: int) {
-	stats := c.credit.stats
-
-	if stats == nil {
-		return
-	}
-
-	sync.atomic_add(&stats.refused, refused)
-	sync.atomic_add(&stats.lent, lent)
+credit_earned :: proc(c: ^Connection) -> u64 {
+	return c.credit.start.window + c.credit.delivered * CREDIT_DELIVERY_EARNS
 }
 
-credit_stats_read :: proc(stats: ^Credit_Stats) -> Credit_Stats {
-	return { refused = sync.atomic_load(&stats.refused), lent = sync.atomic_load(&stats.lent) }
+credit_unread :: proc(c: ^Connection) -> u64 {
+	settled := c.model.recv_max_data - c.model.recv_withheld - c.credit.window
+
+	return c.model.recv_data - settled
 }
 
-credit_lends :: proc(c: ^Connection, blocks, groups, records: int) -> bool {
-	p := &c.streams
-
-	if records > CONNECTION_STREAMS { return false }
-	if blocks > 0 && !budget.block_pool_ready(p.store.pool, blocks) { return false }
-	if groups > 0 && !budget.block_pool_ready(p.store.rings, groups) { return false }
-
-	return records <= STREAM_RESIDENT || stream_extension_take(c)
+credit_read :: proc(c: ^Connection) {
+	credit_window_follow(c)
+	max_data_mark(c)
+	credit_spare(c)
 }
 
-credit_lease :: proc(c: ^Connection, window: u64, receivers, records: int) -> bool {
-	assert(credit_backed(c), "a lease is taken by a connection with a resident part")
-	p := &c.streams
-	blocks := max(credit_need(window, receivers) - credit_blocks(c), 0)
-	groups := max((records + POOL_RING_RECORDS - 1) / POOL_RING_RECORDS - p.ring_kept, 0)
-
-	if !credit_lends(c, blocks, groups, records) {
-		credit_count(c, 1, 0)
-		return false
-	}
-
-	for _ in 0 ..< blocks {
-		entry := pool_store_take(p)
-		assert(entry != 0, "a block the store had ready was not there")
-		lease_push(p, entry)
-	}
-
-	for _ in 0 ..< groups {
-		assert(p.rings[p.ring_kept] == nil, "a ring group past the kept ones is in use")
-		p.rings[p.ring_kept] = pool_ring_take(p)
-		assert(p.rings[p.ring_kept] != nil, "a ring group the store had ready was not there")
-		p.ring_kept += 1
-	}
-
-	p.lent += blocks
-	credit_count(c, 0, blocks)
-
-	return true
-}
-
-credit_group_used :: proc(c: ^Connection, group: int) -> bool {
-	for slot in group * POOL_RING_RECORDS ..< (group + 1) * POOL_RING_RECORDS {
-		if c.used_mask[slot / 64] & (u64(1) << uint(slot % 64)) != 0 {
-			return true
-		}
-	}
-
-	return false
-}
-
-credit_settle :: proc(c: ^Connection) {
-	p := &c.streams
-
-	if p.lent == 0 && p.ring_kept == p.resident.ring_groups {
-		return
-	}
-
-	keep := max(credit_need(credit_outstanding(c), credit_receivers(c)) - p.resident.blocks, 0)
-	returned := 0
-
-	for p.lent - returned > keep && p.lease_n > 0 {
-		budget.block_give(p.store.pool, raw_data(pool_block(p, lease_pop(p))))
-		returned += 1
-	}
-
-	p.lent -= returned
-	credit_count(c, 0, -returned)
-	records := credit_records(c)
-
-	for p.ring_kept > p.resident.ring_groups {
-		top := p.ring_kept - 1
-
-		if records > top * POOL_RING_RECORDS { break }
-		if credit_group_used(c, top) { break }
-
-		p.ring_kept = top
-		win_ring_drop(c, top)
-	}
-}
-
-credit_release :: proc(c: ^Connection) {
-	credit_count(c, 0, -c.streams.lent)
-}
-
-credit_window_next :: proc(window, read: u64, elapsed, srtt: i64, floor, limit: u64) -> u64 {
-	spent := u128(max(elapsed, 0)) * u128(window)
-	paced := u128(read) * u128(max(srtt, 1))
-
-	if spent < CREDIT_FAST * paced {
-		return min(2 * window, limit)
-	}
-
-	if spent > CREDIT_SLOW * paced {
-		return max(window / 2, floor)
-	}
-
-	return window
-}
-
-credit_window_raise :: proc(c: ^Connection, next: u64) {
+credit_window_next :: proc(c: ^Connection) -> u64 {
 	k := &c.credit
+	p := &c.streams
+
+	if p.store.pool == nil {
+		return k.most.window
+	}
+
+	share := u64(pool_share(p))
+	window := min((share - share / 4) * POOL_BLOCK, credit_earned(c))
+
+	return clamp(window, k.start.window, k.most.window)
+}
+
+credit_window_follow :: proc(c: ^Connection) {
+	k := &c.credit
+
+	if k.most.window == k.start.window {
+		return
+	}
+
+	next := credit_window_next(c)
+
+	if next < k.window {
+		recovery_receive_withhold(&c.model, k.window - next)
+		k.window = next
+		return
+	}
 
 	if next - k.window > (u64(1) << 62) - 1 - c.model.recv_max_data {
 		return
 	}
 
-	if !credit_lease(c, next, credit_receivers(c), credit_records(c)) {
-		return
-	}
-
 	_ = recovery_receive_grant(&c.model, next - k.window)
 	k.window = next
-	c.max_data_dirty = true
 }
 
 credit_room :: proc(c: ^Connection) -> u64 {
@@ -292,53 +164,118 @@ credit_room :: proc(c: ^Connection) -> u64 {
 	return max(max_data_told(c), received) - received
 }
 
-credit_window_short :: proc(c: ^Connection) -> bool {
-	k := &c.credit
+credit_spare :: proc(c: ^Connection) {
+	received := c.model.recv_data
+	spare := c.credit.start.window / CREDIT_SPARE_PART
+	told := credit_room(c)
 
-	return k.window < k.limit.window &&
-		c.model.recv_max_data - c.model.recv_data < k.floor.window / 2
-}
-
-credit_window_spare :: proc(c: ^Connection, parked: u64) {
-	k := &c.credit
-	next := min(k.floor.window + parked, k.limit.window)
-
-	if next > k.window {
-		credit_window_raise(c, next)
-	}
-}
-
-credit_read :: proc(c: ^Connection, n: int) {
-	k := &c.credit
-
-	if k.limit.window == k.floor.window {
+	if told >= spare / 2 {
 		return
 	}
 
-	k.round_read += u64(n)
+	room := c.model.recv_max_data - received
+	stored := credit_storable(c, spare)
 
-	if k.round_read <= k.window / 2 { return }
-	if !c.model.has_first_rtt { return }
-
-	now := c.model.clock
-	next := credit_window_next(
-		k.window,
-		k.round_read,
-		now - k.round_at,
-		c.model.smoothed_rtt,
-		k.floor.window,
-		k.limit.window,
-	)
-	k.round_at = now
-	k.round_read = 0
-
-	if next > k.window {
-		credit_window_raise(c, next)
+	if room < stored {
+		recovery_receive_lend(&c.model, stored - room)
+		room = stored
 	}
 
-	if next < k.window {
-		recovery_receive_withhold(&c.model, k.window - next)
-		k.window = next
+	if room - told >= spare / 2 {
+		max_data_owe(c)
+	}
+}
+
+credit_peer_waits :: proc(c: ^Connection) {
+	credit_spare(c)
+	max_data_owe(c)
+}
+
+credit_storable :: proc(c: ^Connection, wanted: u64) -> u64 {
+	p := &c.streams
+
+	if p.store.pool == nil {
+		return 0
+	}
+
+	earned, unread := credit_earned(c), credit_unread(c)
+
+	if earned <= unread {
+		return 0
+	}
+
+	return min(wanted, earned - unread, u64(max(pool_room(p, .Recv), 0)) * POOL_BLOCK)
+}
+
+credit_stored :: proc(c: ^Connection) {
+	window := c.credit.window
+
+	if credit_room(c) >= window / 2 {
+		return
+	}
+
+	credit_window_follow(c)
+
+	if c.credit.window > window {
+		max_data_owe(c)
+	}
+
+	credit_spare(c)
+}
+
+credit_stream_window :: proc(c: ^Connection, read: u64) -> u64 {
+	k := &c.credit
+	start := k.start.stream_window
+	most := max(min(k.most.stream_window, k.window / 2), start)
+
+	return min(start + read, most)
+}
+
+credit_stream_step :: proc(c: ^Connection, rest: u64) -> u64 {
+	k := &c.credit
+	step := min(k.start.stream_window, k.most.stream_window / 2)
+
+	if rest != STREAM_REST_UNKNOWN {
+		step /= CREDIT_NEEDED_PART
+	}
+
+	return max(step, 1)
+}
+
+credit_stream_follow :: proc(c: ^Connection, b: ^Buf, read, rest: u64) {
+	limit := read + credit_stream_window(c, read)
+	allowed := b.recv_credit - read
+
+	if limit <= b.recv_credit { return }
+	if limit >= u64(1) << 62 { return }
+	if allowed >= rest { return }
+
+	step := credit_stream_step(c, rest)
+	marked := limit / step != b.recv_credit / step
+
+	if !marked && allowed > c.credit.start.stream_window / 2 {
+		return
+	}
+
+	b.recv_credit = limit
+	b.credit_dirty = true
+	recovery_stream_receive_allow(&c.model, b.id, limit)
+}
+
+stream_allow :: proc(c: ^Connection, id: u64, unread: int, rest: u64) {
+	b := find_buf(c, id)
+
+	if b == nil { return }
+	if b.recv_credit == 0 { return }
+	if stream_size_known(b) { return }
+
+	assert(unread >= 0 && u64(unread) <= b.recv_base, "a reader holds octets it was never given")
+	credit_stream_follow(c, b, b.recv_base - u64(unread), rest)
+}
+
+credit_refuse :: proc(c: ^Connection) {
+	if c.credit.refused_packets != nil {
+		sync.atomic_add(c.credit.refused_packets, 1)
 	}
 }
 
@@ -348,28 +285,26 @@ credit_streams_short :: proc(c: ^Connection, kind: int) -> bool {
 	open := c.opened[type] - k.reaped[type]
 	allowed := c.recv_streams[kind] - k.reaped[type]
 
-	return allowed < clamp(2 * open, k.floor.streams[kind], k.limit.streams[kind])
+	return allowed < clamp(2 * open, k.start.streams[kind], k.most.streams[kind])
 }
 
 credit_reap_grants :: proc(c: ^Connection, kind: int) -> bool {
-	return !credit_backed(c) || credit_streams_short(c, kind)
+	return !credit_grows(c) || credit_streams_short(c, kind)
 }
 
 credit_opened :: proc(c: ^Connection, kind: int) {
 	k := &c.credit
 
 	if !c.raise_stream_limits { return }
-	if !credit_backed(c) { return }
+	if !credit_grows(c) { return }
 
 	for credit_streams_short(c, kind) {
 		allowed := c.recv_streams[kind] - k.reaped[credit_peer(c, kind)]
-		step := min(CREDIT_STREAM_STEP, k.limit.streams[kind] - allowed)
-		receivers := credit_receivers(c) + int(step)
+		step := min(CREDIT_STREAM_STEP, k.most.streams[kind] - allowed)
 		records := credit_records(c) + int(step)
 
-		if !credit_lease(c, credit_outstanding(c), receivers, records) {
-			return
-		}
+		if records > CONNECTION_STREAMS { return }
+		if records > STREAM_RESIDENT && !stream_extension_take(c) { return }
 
 		c.recv_streams[kind] += step
 		c.max_streams_dirty[kind] = true

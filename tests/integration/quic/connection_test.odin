@@ -272,8 +272,8 @@ open_pair :: proc(
 	zero_client_cid := false,
 	server_windows: ^quic.Stream_Windows = nil,
 	server_streams := [2]u64{},
-	server_lease := quic.Credit_Limits{},
-	server_credit: ^quic.Credit_Stats = nil,
+	server_most := quic.Credit_Limits{},
+	server_refused: ^u64 = nil,
 ) -> ^Pair {
 	p := new(Pair)
 	p.flight = build_flight(t)
@@ -313,8 +313,8 @@ open_pair :: proc(
 				windows = windows if server_windows == nil else server_windows^,
 				raise_stream_limits = raise_stream_limits,
 				recv_streams = server_streams,
-				lease = server_lease,
-				credit_stats = server_credit,
+				most = server_most,
+				refused_packets = server_refused,
 				max_datagram = 1200,
 				full_size = full_size,
 			},
@@ -1547,7 +1547,7 @@ conn_a_peer_that_sends_but_never_acknowledges_expires_like_a_silent_one :: proc(
 	U :: quic.MICROS
 	PERIOD :: 1000
 	PING_EVERY :: 300
-	store := test_stream_store(64)
+	store := test_stream_store(TEST_STORE)
 	defer test_stream_store_free(store)
 	p := open_pair(t, wide_limits(), false, test_store_windows(store))
 	settle(t, p)
@@ -1612,7 +1612,7 @@ conn_a_connection_that_gave_its_flight_back_expires_by_its_oldest_unacknowledged
 	PERIOD :: 1000
 	PING_EVERY :: 300
 	APP :: int(quic.Space.Application)
-	store := test_stream_store(64)
+	store := test_stream_store(TEST_STORE)
 	defer test_stream_store_free(store)
 	p := open_pair(t, wide_limits(), false, test_store_windows(store))
 	settle(t, p)
@@ -1682,7 +1682,7 @@ conn_an_idle_connection_with_nothing_outstanding_has_no_acknowledgment_deadline 
 	U :: quic.MICROS
 	PERIOD :: 1000
 	PING_EVERY :: 300
-	store := test_stream_store(64)
+	store := test_stream_store(TEST_STORE)
 	defer test_stream_store_free(store)
 	p := open_pair(t, wide_limits(), false, test_store_windows(store))
 	settle(t, p)
@@ -1712,7 +1712,7 @@ conn_an_idle_connection_with_nothing_outstanding_has_no_acknowledgment_deadline 
 conn_an_acknowledged_packet_moves_the_acknowledgment_deadline :: proc(t: ^testing.T) {
 	U :: quic.MICROS
 	PERIOD :: 1000
-	store := test_stream_store(64)
+	store := test_stream_store(TEST_STORE)
 	defer test_stream_store_free(store)
 	p := open_pair(t, wide_limits(), false, test_store_windows(store))
 	settle(t, p)

@@ -147,7 +147,7 @@ script_drain :: proc(s: ^Script_Server, odcid: []u8) -> bool {
 			return true
 		case .Peer_Parameters:
 			params: [2048]u8
-			n := live_transport_parameters(params[:], odcid, transmute([]u8)string(SCRIPT_SCID))
+			n := live_transport_parameters(params[:], odcid, transmute([]u8)string(SCRIPT_SCID), 30000, live_credit({}).start)
 
 			switch s.fault {
 			case .Ack_Delay_Exponent:

@@ -13,6 +13,7 @@ INITIAL_LENGTH_BYTES :: 2
 INITIAL_HEADER_BYTES :: 8 + 2 * INITIAL_ID_BYTES + INITIAL_LENGTH_BYTES + INITIAL_NUMBER_BYTES
 
 Hold :: struct {
+	from:    int,
 	streams: int,
 	each:    int,
 	first:   u64,
@@ -153,7 +154,7 @@ hold_done :: proc(h: Hold) -> bool {
 }
 
 hold_stream :: proc(h: Hold, frame: int) -> u64 {
-	return u64(frame % h.streams) * CLIENT_BIDI_STEP
+	return u64(h.from + frame % h.streams) * CLIENT_BIDI_STEP
 }
 
 hold_offset :: proc(h: Hold, frame: int) -> u64 {

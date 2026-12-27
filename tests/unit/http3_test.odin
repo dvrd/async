@@ -1323,9 +1323,9 @@ h3_server_stats_from_another_thread :: proc(t: ^testing.T) {
 	h3_test_record_blocks(l)
 	l._shards = make([]^H3_Server, 2)
 	l._shards[0], l._shards[1] = l, &p.other
-	l._live.credit = {refused = 1, lent = 20}
-	p.other._live.credit = {refused = 2, lent = 30}
-	both := H3_Server_Stats{leases_refused = 3, lease_blocks = 50}
+	l._live.refused_packets = 1
+	p.other._live.refused_packets = 2
+	both := H3_Server_Stats{packets_unstored = 3}
 	testing.expect_value(t, h3_server_stats(l), both)
 
 	testing.expect(t, any_thread_enter(&l._gate))
@@ -1552,136 +1552,37 @@ h3_record_request_bytes_bound_the_server_config :: proc(t: ^testing.T) {
 }
 
 @(test)
-h3_credit_settings_left_unset_take_the_default_resident_part :: proc(t: ^testing.T) {
-	r: Runtime
-	config := Server_Config {
-		protocols = {.HTTP3},
-		tls       = Accept_TLS_Config{get_certificate = h3_test_no_certificate},
-	}
-	settings, valid := server_config_resolve(&r, config)
-	testing.expect(t, valid)
-	testing.expect_value(t, settings.http3.resident_window_bytes, 15 * 1024)
-	testing.expect_value(t, settings.http3.resident_request_streams, 9)
-	testing.expect_value(t, settings.http3.resident_uni_streams, 4)
-	testing.expect_value(t, settings.http3.max_window_bytes, 1024 * 1024)
-	testing.expect_value(t, settings.http3.send_floor_blocks, 0)
-	testing.expect_value(t, h3_resident(settings.http3), quic.Stream_Resident{blocks = 41, ring_groups = 4})
-
-	config.http3.max_request_streams = 4
-	settings, valid = server_config_resolve(&r, config)
-	testing.expect(t, valid)
-	testing.expect_value(t, settings.http3.resident_request_streams, 4)
-
-	config.http3 = {resident_window_bytes = 4 * 1024, resident_request_streams = 1, resident_uni_streams = 4}
-	settings, valid = server_config_resolve(&r, config)
-	testing.expect(t, valid)
-	testing.expect_value(t, settings.http3.resident_window_bytes, 4 * 1024)
-	testing.expect_value(t, settings.http3.max_window_bytes, 0)
-
-	config.http3 = {send_floor_blocks = 2}
-	settings, valid = server_config_resolve(&r, config)
-	testing.expect(t, valid)
-	testing.expect_value(t, settings.http3.resident_window_bytes, 15 * 1024)
-	testing.expect_value(t, settings.http3.send_floor_blocks, 2)
-
-	config.protocols = {.HTTP1}
-	config.http3 = {}
-	settings, valid = server_config_resolve(&r, config)
-	testing.expect(t, valid)
-	testing.expect_value(t, h3_credit_unset(H3_Server_Config{}), true)
-	testing.expect_value(t, h3_credit_unset(H3_Server_Config{max_window_bytes = 1}), false)
-}
-
-@(test)
-h3_credit_settings_are_checked_when_the_server_begins :: proc(t: ^testing.T) {
-	Credit_Case :: struct {
-		http3: H3_Server_Config,
+h3_the_largest_window_is_checked_when_the_server_begins :: proc(t: ^testing.T) {
+	Window_Case :: struct {
+		bytes: int,
 		valid: bool,
 		why:   string,
 	}
-	K :: 1024
 	r: Runtime
 
-	for entry in ([]Credit_Case {
-		{{}, true, "nothing set"},
-		{{resident_window_bytes = 4 * K, resident_request_streams = 1, resident_uni_streams = 4}, true, "S"},
-		{{resident_window_bytes = 15 * K, resident_request_streams = 9, resident_uni_streams = 4}, true, "M"},
-		{{resident_window_bytes = 256 * K, resident_request_streams = 100, resident_uni_streams = 16}, true, "L"},
-		{
-			{resident_window_bytes = 15 * K, resident_request_streams = 9, resident_uni_streams = 4, max_window_bytes = 4096 * K},
-			true,
-			"M lent up to 4 MiB",
-		},
-		{
-			{resident_window_bytes = 15 * K, resident_request_streams = 9, resident_uni_streams = 4, max_window_bytes = 15 * K},
-			true,
-			"a largest window that is the resident one",
-		},
-		{{send_floor_blocks = 1}, true, "a send floor alone"},
-		{
-			{resident_window_bytes = 15 * K, resident_request_streams = 9, resident_uni_streams = 4, send_floor_blocks = 4},
-			true,
-			"M with a send floor",
-		},
-		{
-			{resident_window_bytes = 15 * K, resident_request_streams = 128, resident_uni_streams = 4, max_request_streams = 128},
-			true,
-			"as many resident request streams as max_request_streams",
-		},
-		{{resident_window_bytes = 15 * K}, false, "a resident window without streams"},
-		{{resident_request_streams = 9, resident_uni_streams = 4}, false, "resident streams without a window"},
-		{{max_window_bytes = 1024 * K}, false, "a largest window without a resident one"},
-		{
-			{resident_window_bytes = 15 * K, resident_request_streams = 9, resident_uni_streams = 4, max_window_bytes = 14 * K},
-			false,
-			"a largest window under the resident one",
-		},
-		{
-			{resident_window_bytes = 15 * K, resident_request_streams = 101, resident_uni_streams = 4},
-			false,
-			"more resident request streams than max_request_streams",
-		},
-		{
-			{resident_window_bytes = 15 * K, resident_request_streams = 9, resident_uni_streams = 4, max_request_streams = 8},
-			false,
-			"a max_request_streams under the resident number",
-		},
-		{{resident_window_bytes = 1023, resident_request_streams = 9, resident_uni_streams = 4}, false, "a window under one block"},
-		{{resident_window_bytes = 15 * K, resident_request_streams = 9, resident_uni_streams = 2}, false, "too few unidirectional streams"},
-		{{resident_window_bytes = 15 * K, resident_request_streams = 9, resident_uni_streams = 17}, false, "too many unidirectional streams"},
-		{{resident_window_bytes = -1, resident_request_streams = 9, resident_uni_streams = 4}, false, "a negative window"},
-		{{send_floor_blocks = -1}, false, "a negative send floor"},
-		{{send_floor_blocks = http3.MAX_SEND_FLOOR_BLOCKS + 1}, false, "a send floor past what a connection can send from"},
+	for entry in ([]Window_Case {
+		{0, true, "left unset"},
+		{quic.POOL_BLOCK, true, "one block"},
+		{H3_DEFAULT_MAX_WINDOW_BYTES, true, "the default"},
+		{H3_MAX_WINDOW_BYTES, true, "the most"},
+		{quic.POOL_BLOCK - 1, false, "less than one block"},
+		{H3_MAX_WINDOW_BYTES + 1, false, "past the most"},
+		{-1, false, "a negative window"},
 	}) {
 		config := Server_Config {
 			protocols = {.HTTP3},
 			tls       = Accept_TLS_Config{get_certificate = h3_test_no_certificate},
-			http3     = entry.http3,
+			http3     = {max_window_bytes = entry.bytes},
 		}
 		_, valid := server_config_resolve(&r, config)
 		testing.expectf(t, valid == entry.valid, "%s: valid %v", entry.why, valid)
-		testing.expectf(t, h3_credit_valid(entry.http3) == entry.valid, "%s: the settings alone", entry.why)
+		testing.expectf(t, h3_window_valid(config.http3) == entry.valid, "%s: the setting alone", entry.why)
+		live, _ := h3_listen_config_resolve(config.http3)
+		testing.expect_value(t, live.max_window_bytes, entry.bytes)
 		config.protocols = {.HTTP1}
 		_, valid = server_config_resolve(&r, config)
 		testing.expectf(t, valid, "%s: not looked at without HTTP/3", entry.why)
 	}
-
-	set := H3_Server_Config {
-		resident_window_bytes    = 15 * K,
-		resident_request_streams = 9,
-		resident_uni_streams     = 4,
-		max_window_bytes         = 240 * K,
-		send_floor_blocks        = 4,
-	}
-	live, _ := h3_listen_config_resolve(set)
-	testing.expect_value(t, live.resident_window_bytes, 15 * K)
-	testing.expect_value(t, live.resident_request_streams, 9)
-	testing.expect_value(t, live.resident_uni_streams, 4)
-	testing.expect_value(t, live.max_window_bytes, 240 * K)
-	testing.expect_value(t, live.send_floor_blocks, 4)
-	testing.expect(t, !h3_resident_housed(set, live), "a resident part needs the pools of a server")
-	testing.expect(t, !h3_resident_housed({send_floor_blocks = 1}, {send_floor_blocks = 1}), "so does a send floor")
-	testing.expect(t, h3_resident_housed({}, {}), "nothing resident needs no pool")
 }
 
 h3_test_no_certificate :: proc(hello: ^Client_Hello_Info, user: rawptr) -> ^Certificate {
@@ -2275,8 +2176,6 @@ h3_connection_pool_admits_every_planned_connection_across_shards :: proc(t: ^tes
 		budget.BLOCK_ALIGNMENT,
 		nil,
 		nil,
-		nil,
-		budget.BLOCK_ALIGNMENT,
 		region,
 		STRIDE,
 		nil,
@@ -2354,8 +2253,6 @@ h3_store_open :: proc(t: ^testing.T, s: ^H3_Store) -> bool {
 		none,
 		nil,
 		region,
-		nil,
-		none,
 		nil,
 		none,
 		nil,

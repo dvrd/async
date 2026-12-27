@@ -113,7 +113,7 @@ server_memory_holds_nothing_for_connections_that_have_not_come :: proc(t: ^testi
 	if us_start_shared(t, app, &r, config) {
 		memory := async.server_memory(&app.server)
 		slots := sm_slot_bytes(memory)
-		testing.expectf(t, slots > 100 << 20, "the connections are %d octets of the plan", slots)
+		testing.expectf(t, slots > 64 << 20, "the connections are %d octets of the plan", slots)
 		testing.expectf(
 			t,
 			memory.prefaulted_bytes <= memory.reserved_bytes - slots,

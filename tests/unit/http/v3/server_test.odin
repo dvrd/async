@@ -474,12 +474,14 @@ h3_request_stream_limit_is_configured_and_advertised :: proc(t: ^testing.T) {
 	testing.expect(t, LIVE_STREAMS >= MAX_REQUEST_STREAMS + PEER_UNI_STREAMS)
 
 	params: [256]u8
-	n := live_transport_parameters(params[:], []u8{1}, []u8{2})
+	n := live_transport_parameters(params[:], []u8{1}, []u8{2}, 30000, live_credit({}).start)
 	bidi, has_bidi := advertised(params[:n], 0x08)
 	uni, has_uni := advertised(params[:n], 0x09)
 	testing.expect(t, has_bidi && bidi == 100, "default initial_max_streams_bidi")
 	testing.expect(t, has_uni && uni == PEER_UNI_STREAMS, "initial_max_streams_uni")
-	n = live_transport_parameters(params[:], []u8{1}, []u8{2}, 30000, 7)
+	seven := live_credit({}).start
+	seven.streams[0] = 7
+	n = live_transport_parameters(params[:], []u8{1}, []u8{2}, 30000, seven)
 	bidi, has_bidi = advertised(params[:n], 0x08)
 	testing.expect(t, has_bidi && bidi == 7, "configured initial_max_streams_bidi")
 }
@@ -2344,224 +2346,135 @@ credit_advertised :: proc(params: []u8, id: u64) -> u64 {
 	return max(u64)
 }
 
-credit_config :: proc(pools: ^[4]budget.Block_Pool, window, requests, uni: int) -> Live_Config {
+credit_config :: proc(pools: ^[2]budget.Block_Pool) -> Live_Config {
 	config := listener_config_default()
 	config.endpoint = {net.IP4_Loopback, 0}
 	config.get_certificate = proc(_: ^tls.Client_Hello_Info, _: rawptr) -> ^tls.Certificate {
 		return nil
 	}
-	config.resident_window_bytes = window
-	config.resident_request_streams = requests
-	config.resident_uni_streams = uni
 	pools[0].block_bytes = quic.STREAM_STORE_STRIDE
-	pools[1].block_bytes = quic.stream_ring_bytes(SEND_STREAM_WINDOW, RECEIVE_STREAM_WINDOW)
-	pools[2].block_bytes = live_slot_bytes(live_credit(config).resident)
-	pools[3].block_bytes = size_of(quic.Stream_Extension)
-	config.stream_store = {pool = &pools[0], rings = &pools[1], extensions = &pools[3]}
-	config.connection_pool = &pools[2]
+	pools[1].block_bytes = live_slot_bytes()
+	config.stream_store = {pool = &pools[0]}
+	config.connection_pool = &pools[1]
 	return config
 }
 
 @(test)
-h3_credit_is_the_resident_part_or_what_was_always_advertised :: proc(t: ^testing.T) {
-	today := live_credit(listener_config_default())
-	testing.expect_value(t, today.window, u64(RECEIVE_CONNECTION_WINDOW))
-	testing.expect_value(t, today.request_streams, u64(REQUEST_STREAMS))
-	testing.expect_value(t, today.uni_streams, u64(PEER_UNI_STREAMS))
-	testing.expect_value(t, today.resident, quic.Stream_Resident{})
-	testing.expect_value(t, today.lease, quic.Credit_Limits{})
-	testing.expect_value(t, live_credit({max_request_streams = 7}).request_streams, u64(7))
-	testing.expect_value(t, live_slot_bytes(today.resident), live_record_bytes())
+h3_credit_starts_small_on_a_store_and_grows_to_the_most :: proc(t: ^testing.T) {
+	uni := u64(START_UNI_STREAMS)
+	alone := u64(PEER_UNI_STREAMS)
 
 	Shape :: struct {
-		window, requests, uni: int,
-		resident:              quic.Stream_Resident,
-		added:                 int,
+		stored:           bool,
+		window, requests: int,
+		start, most:      u64,
+		opens, allows:    [2]u64,
 	}
 
 	for shape in ([]Shape {
-		{4 * 1024, 1, 4, {blocks = 14, ring_groups = 2}, 34_432},
-		{15 * 1024, 9, 4, {blocks = 41, ring_groups = 4}, 85_504},
-		{256 * 1024, 100, 16, {blocks = 488, ring_groups = 30}, 918_016},
+		{false, 0, 0, 4 << 20, 4 << 20, {100, alone}, {100, alone}},
+		{false, 32 << 10, 7, 32 << 10, 32 << 10, {7, alone}, {7, alone}},
+		{true, 0, 0, 64 << 10, 1 << 20, {9, uni}, {100, uni}},
+		{true, 32 << 10, 0, 32 << 10, 32 << 10, {9, uni}, {100, uni}},
+		{true, 4 << 20, 128, 64 << 10, 4 << 20, {9, uni}, {128, uni}},
+		{true, 0, 7, 64 << 10, 1 << 20, {7, uni}, {7, uni}},
+		{true, quic.POOL_BLOCK, 1, 1 << 10, 1 << 10, {1, uni}, {1, uni}},
 	}) {
-		pools: [4]budget.Block_Pool
-		config := credit_config(&pools, shape.window, shape.requests, shape.uni)
-		credit := live_credit(config)
-		testing.expect_value(t, credit.lease, quic.Credit_Limits{0, {REQUEST_STREAMS, 0}})
-		config.max_window_bytes = 4 << 20
+		pools: [2]budget.Block_Pool
+		config := credit_config(&pools)
+		config.max_window_bytes = shape.window
 		config.max_request_streams = shape.requests
-		leased := live_credit(config)
-		testing.expect_value(t, leased.lease, quic.Credit_Limits{4 << 20, {u64(shape.requests), 0}})
-		testing.expectf(t, live_config_valid(config), "%v with a lease", shape)
-		config.max_window_bytes = 0
-		config.max_request_streams = 0
-		testing.expect_value(t, credit.window, u64(shape.window))
-		testing.expect_value(t, credit.request_streams, u64(shape.requests))
-		testing.expect_value(t, credit.uni_streams, u64(shape.uni))
-		testing.expect_value(t, credit.resident, shape.resident)
-		testing.expect_value(t, live_slot_bytes(credit.resident) - live_record_bytes(), shape.added)
+
+		if !shape.stored {
+			config.stream_store = {}
+		}
+
+		credit := live_credit(config)
+		held := u64(STREAM_WINDOW_START)
+		most := u64(RECEIVE_STREAM_WINDOW)
 		testing.expectf(t, live_config_valid(config), "%v", shape)
+		testing.expect_value(t, credit.start, quic.Credit_Limits{shape.start, held, shape.opens})
+		testing.expect_value(t, credit.most, quic.Credit_Limits{shape.most, most, shape.allows})
 
 		params: [256]u8
-		n := live_transport_parameters(
-			params[:],
-			[]u8{1},
-			[]u8{2},
-			30000,
-			credit.request_streams,
-			credit.window,
-			credit.uni_streams,
-		)
-		testing.expect_value(t, credit_advertised(params[:n], 0x04), u64(shape.window))
-		testing.expect_value(t, credit_advertised(params[:n], 0x08), u64(shape.requests))
-		testing.expect_value(t, credit_advertised(params[:n], 0x09), u64(shape.uni))
-		testing.expect_value(t, credit_advertised(params[:n], 0x05), u64(RECEIVE_STREAM_WINDOW))
+		n := live_transport_parameters(params[:], []u8{1}, []u8{2}, 30000, credit.start)
+		testing.expect_value(t, credit_advertised(params[:n], 0x04), shape.start)
+		testing.expect_value(t, credit_advertised(params[:n], 0x05), held)
+		testing.expect_value(t, credit_advertised(params[:n], 0x06), held)
+		testing.expect_value(t, credit_advertised(params[:n], 0x07), held)
+		testing.expect_value(t, credit_advertised(params[:n], 0x08), shape.opens[0])
+		testing.expect_value(t, credit_advertised(params[:n], 0x09), shape.opens[1])
 	}
-
-	params: [256]u8
-	n := live_transport_parameters(params[:], []u8{1}, []u8{2})
-	testing.expect_value(t, credit_advertised(params[:n], 0x04), u64(RECEIVE_CONNECTION_WINDOW))
-	testing.expect_value(t, credit_advertised(params[:n], 0x09), u64(PEER_UNI_STREAMS))
 }
 
 @(test)
-h3_credit_refuses_a_resident_part_that_cannot_work :: proc(t: ^testing.T) {
-	pools: [4]budget.Block_Pool
-	valid := credit_config(&pools, 15 * 1024, 9, 4)
-	testing.expect(t, live_config_valid(valid))
-	leased := valid
-	leased.max_window_bytes = 15 * 1024
-	testing.expect(t, live_config_valid(leased), "a largest window that is the resident one")
-	leased.max_window_bytes = MAX_RESIDENT_WINDOW
-	testing.expect(t, live_config_valid(leased), "the largest window there is")
-	leased.max_window_bytes = 15 * 1024 - 1
-	testing.expect(t, !live_config_valid(leased), "a largest window under the resident one")
-	leased.max_window_bytes = MAX_RESIDENT_WINDOW + 1
-	testing.expect(t, !live_config_valid(leased), "a largest window past the largest")
-	leased.max_window_bytes = -1
-	testing.expect(t, !live_config_valid(leased), "a negative largest window")
-	alone := listener_config_default()
-	alone.endpoint = valid.endpoint
-	alone.get_certificate = valid.get_certificate
-	testing.expect(t, live_config_valid(alone))
-	alone.max_window_bytes = 4 << 20
-	testing.expect(t, !live_config_valid(alone), "a largest window without a resident part")
-
+h3_a_stream_may_fill_the_buffer_of_its_request_at_once :: proc(t: ^testing.T) {
 	Case :: struct {
-		window, requests, uni: int,
-		why:                   string,
+		fields, bytes: int,
 	}
 
-	for c in ([]Case {
-		{15 * 1024, 0, 0, "a window without streams"},
-		{0, 9, 4, "streams without a window"},
-		{0, 0, 4, "unidirectional streams alone"},
-		{15 * 1024, 9, 0, "no unidirectional streams"},
-		{15 * 1024, 0, 4, "no request stream"},
-		{1023, 9, 4, "a window under one block"},
-		{-1, 9, 4, "a negative window"},
-		{MAX_RESIDENT_WINDOW + 1, 9, 4, "a window past the largest"},
-		{15 * 1024, 9, MIN_PEER_UNI_STREAMS - 1, "fewer unidirectional streams than HTTP/3 needs"},
-		{15 * 1024, 9, PEER_UNI_STREAMS + 1, "more unidirectional streams than the listener grants"},
-		{15 * 1024, REQUEST_STREAMS + 1, 4, "more request streams than the listener grants"},
-		{15 * 1024, -1, 4, "negative request streams"},
-	}) {
-		config := valid
-		config.resident_window_bytes = c.window
-		config.resident_request_streams = c.requests
-		config.resident_uni_streams = c.uni
-		testing.expect(t, !live_config_valid(config), c.why)
+	for item in ([]Case{{0, 0}, {1, 1}, {MAX_REQUEST_FIELDS, MAX_REQUEST_FIELD_BYTES}}) {
+		config := listener_config_default()
+		config.max_request_fields = item.fields
+		config.max_request_field_bytes = item.bytes
+		start := live_credit(config).start.stream_window
+		testing.expect(t, start >= u64(stream_buffer_size(config)), "a request head does not fit the first window")
+		testing.expect(t, start <= RECEIVE_STREAM_WINDOW, "a stream starts past its largest window")
 	}
-
-	raised := valid
-	raised.max_request_streams = 8
-	testing.expect(t, !live_config_valid(raised), "more resident request streams than max_request_streams")
-	storeless := valid
-	storeless.stream_store = {}
-	testing.expect(t, live_config_valid(storeless) && !live_resident_housed(storeless), "a resident part without a stream store")
-	ringless := valid
-	ringless.stream_store.rings = nil
-	testing.expect(t, live_config_valid(ringless) && !live_resident_housed(ringless), "a resident part without ring groups in the store")
-	unextended := valid
-	unextended.stream_store.extensions = nil
-	testing.expect(t, live_config_valid(unextended) && !live_resident_housed(unextended), "a resident part without record extensions in the store")
-	slotless := valid
-	slotless.connection_pool = nil
-	testing.expect(t, live_config_valid(slotless) && !live_resident_housed(slotless), "a resident part without a connection slot")
-	short: [4]budget.Block_Pool
-	cramped := credit_config(&short, 15 * 1024, 9, 4)
-	short[2].block_bytes -= budget.BLOCK_ALIGNMENT
-	testing.expect(t, !live_config_valid(cramped), "a connection slot too small for the resident part")
 }
 
 @(test)
-h3_send_floor_is_blocks_in_the_connection_s_slot :: proc(t: ^testing.T) {
-	for floor in ([]int{0, 1, 4, 9}) {
-		pools: [4]budget.Block_Pool
-		alone := credit_config(&pools, 0, 0, 0)
-		alone.send_floor_blocks = floor
-		pools[2].block_bytes = live_slot_bytes(live_credit(alone).resident)
-		credit := live_credit(alone)
-		testing.expect_value(t, credit.window, u64(RECEIVE_CONNECTION_WINDOW))
-		testing.expect_value(t, credit.request_streams, u64(REQUEST_STREAMS))
-		testing.expect_value(t, credit.uni_streams, u64(PEER_UNI_STREAMS))
-		testing.expect_value(t, credit.resident, quic.Stream_Resident{send_blocks = floor})
-		testing.expect_value(t, credit.lease, quic.Credit_Limits{})
-		testing.expect_value(t, quic.stream_resident_backs(credit.resident), false)
-		testing.expect_value(
-			t,
-			live_slot_bytes(credit.resident) - live_record_bytes(),
-			floor * quic.STREAM_STORE_STRIDE,
-		)
-		testing.expectf(t, live_config_valid(alone), "a send floor of %d alone", floor)
-
-		shaped: [4]budget.Block_Pool
-		backed := credit_config(&shaped, 15 * 1024, 9, 4)
-		backed.send_floor_blocks = floor
-		shaped[2].block_bytes = live_slot_bytes(live_credit(backed).resident)
-		credit = live_credit(backed)
-		resident := quic.Stream_Resident{blocks = 41, ring_groups = 4, send_blocks = floor}
-		testing.expect_value(t, credit.resident, resident)
-		testing.expect_value(t, quic.stream_resident_backs(credit.resident), true)
-		testing.expect_value(
-			t,
-			live_slot_bytes(credit.resident) - live_record_bytes(),
-			85_504 + floor * quic.STREAM_STORE_STRIDE,
-		)
-		testing.expectf(t, live_config_valid(backed), "a send floor of %d with a resident part", floor)
+h3_the_largest_window_is_checked :: proc(t: ^testing.T) {
+	Case :: struct {
+		window: int,
+		valid:  bool,
 	}
 
-	pools: [4]budget.Block_Pool
-	valid := credit_config(&pools, 0, 0, 0)
-	valid.send_floor_blocks = 4
-	pools[2].block_bytes = live_slot_bytes(live_credit(valid).resident)
-	testing.expect(t, live_config_valid(valid))
-	negative := valid
-	negative.send_floor_blocks = -1
-	testing.expect(t, !live_config_valid(negative), "a negative send floor")
-	most := valid
-	most.send_floor_blocks = MAX_SEND_FLOOR_BLOCKS
-	pools[2].block_bytes = live_slot_bytes(live_credit(most).resident)
-	testing.expect(t, live_config_valid(most), "the largest send floor")
-	most.send_floor_blocks = MAX_SEND_FLOOR_BLOCKS + 1
-	pools[2].block_bytes = live_slot_bytes(live_credit(most).resident)
-	testing.expect(t, !live_config_valid(most), "a send floor past what a connection sends from")
-	pools[2].block_bytes = live_slot_bytes(live_credit(valid).resident)
-	storeless := valid
-	storeless.stream_store = {}
-	testing.expect(t, live_config_valid(storeless) && !live_resident_housed(storeless), "a send floor without a stream store")
-	slotless := valid
-	slotless.connection_pool = nil
-	testing.expect(t, live_config_valid(slotless) && !live_resident_housed(slotless), "a send floor without a connection slot")
-	cramped := valid
-	pools[2].block_bytes -= budget.BLOCK_ALIGNMENT
-	testing.expect(t, !live_config_valid(cramped), "a connection slot too small for the send floor")
-	ringless := valid
-	pools[2].block_bytes += budget.BLOCK_ALIGNMENT
-	ringless.stream_store.rings = nil
-	ringless.stream_store.extensions = nil
-	testing.expect(t, live_config_valid(ringless), "a send floor alone needs no ring groups of its own")
-	testing.expect(t, live_resident_housed(ringless), "a send floor alone needs no ring groups of its own")
-	testing.expect(t, live_resident_housed(valid), "a send floor with its store and its slot")
-	testing.expect(t, live_resident_housed(Live_Config{}), "nothing resident needs no pool")
+	for stored in ([]bool{false, true}) {
+		pools: [2]budget.Block_Pool
+		config := credit_config(&pools)
+
+		if !stored {
+			config.stream_store = {}
+		}
+
+		for c in ([]Case {
+			{-1, false},
+			{0, true},
+			{quic.POOL_BLOCK - 1, false},
+			{quic.POOL_BLOCK, true},
+			{WINDOW_START - 1, true},
+			{MAX_WINDOW, true},
+			{MAX_WINDOW + 1, false},
+		}) {
+			config.max_window_bytes = c.window
+			testing.expectf(t, live_config_valid(config) == c.valid, "stored %v, %v", stored, c)
+		}
+	}
+}
+
+@(test)
+h3_a_slot_ends_in_the_block_its_connection_sends_from :: proc(t: ^testing.T) {
+	pools: [2]budget.Block_Pool
+	config := credit_config(&pools)
+	testing.expect(t, live_config_valid(config))
+	testing.expect_value(t, live_slot_bytes(), live_record_bytes() + quic.STREAM_STORE_STRIDE)
+	testing.expect_value(t, live_slot_bytes() % budget.BLOCK_ALIGNMENT, 0)
+
+	pools[1].block_bytes -= budget.BLOCK_ALIGNMENT
+	testing.expect(t, !live_config_valid(config), "a slot without room for the block")
+	pools[1].block_bytes += budget.BLOCK_ALIGNMENT
+
+	slot, failed := mem.alloc_bytes(live_slot_bytes(), budget.BLOCK_ALIGNMENT)
+	assert(failed == nil)
+	defer mem.free_bytes(slot)
+	p := (^Live)(raw_data(slot))
+	p.config = config
+	testing.expect(t, live_slot_own_block(p) == nil, "a connection outside a slot has a block")
+	p.home = &pools[1]
+	own := uintptr(live_slot_own_block(p))
+	testing.expect_value(t, own - uintptr(p), uintptr(live_record_bytes()))
+	testing.expect_value(t, own % budget.BLOCK_ALIGNMENT, 0)
+	p.config.stream_store = {}
+	testing.expect(t, live_slot_own_block(p) == nil, "a connection without a store has a block")
 }

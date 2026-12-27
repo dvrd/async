@@ -346,22 +346,14 @@ when ODIN_TEST {
 	adopt_ticket_fault: quic.Connection_Error
 }
 
-CONNECTION_REFUSED :: 0x02
 INTERNAL_ERROR :: 0x01
 
 live_adoption_refused :: proc(s: ^Live, failure: quic.Connection_Error, reason: string) {
 	assert(failure != .None)
+	assert(failure != .Capacity, "a connection asked for room it was not given")
 	assert(!s.adopted)
-	backed := quic.stream_resident_backs(live_credit(s.config).resident)
-	assert(failure != .Capacity || !backed, "a connection with a resident part found no blocks")
-	code: u8 = CONNECTION_REFUSED if failure == .Capacity else INTERNAL_ERROR
-	frames := [4]u8{ 0x1c, code, 0, 0 }
+	frames := [4]u8{ 0x1c, INTERNAL_ERROR, 0, 0 }
 	_ = live_send_close(s, frames[:])
-
-	if failure == .Capacity && s.server != nil {
-		s.server.ln.refused_capacity += 1
-	}
-
 	die(s, reason)
 }
 
@@ -478,9 +470,9 @@ live_stream_abandoned :: proc(s: ^Live, id: u64) -> bool {
 
 live_stream_drop :: proc(s: ^Live, id: u64) {
 	discarded: [4096]u8 = ---
-	#assert(64 * size_of(discarded) >= RECEIVE_STREAM_WINDOW)
+	#assert(RECEIVE_STREAM_WINDOW % size_of(discarded) == 0)
 
-	for _ in 0 ..< 64 {
+	for _ in 0 ..< RECEIVE_STREAM_WINDOW / size_of(discarded) {
 		n, fin, e := quic.read(&s.transport, id, discarded[:])
 
 		if e != .None || n == 0 || fin {
@@ -543,6 +535,10 @@ live_stream_take :: proc(user: rawptr, id: u64, octets: []u8) -> int {
 	used_mark(&slot.buf_used, slot.contig)
 
 	return taken
+}
+
+live_stream_credit :: proc(s: ^Live, slot: ^In_Stream) {
+	quic.stream_allow(&s.transport, slot.id, slot.contig - slot.parsed, live_body_rest(slot))
 }
 
 live_slot_compact :: proc(slot: ^In_Stream) {
@@ -1640,7 +1636,7 @@ live_send_application :: proc(s: ^Live) {
 		}
 
 		if slot.qpack_waiting && !slot.dispatched {
-			if !live_request_frames(s, slot) {
+			if !live_h3_stream(s, slot) {
 				return
 			}
 		}
@@ -1738,8 +1734,6 @@ live_send_application :: proc(s: ^Live) {
 			return
 		}
 	}
-
-	live_body_spare(s)
 
 	server_shutdown_progress(s)
 
@@ -2103,19 +2097,6 @@ live_cancel_request :: proc(s: ^Live, slot: ^In_Stream, reason: Release_Reason) 
 
 live_adopt_config :: proc(s: ^Live) -> quic.Adopt_Config {
 	credit := live_credit(s.config)
-	own: [^]u8
-	own_bytes := 0
-	counted: ^quic.Credit_Stats
-
-	if credit.resident != {} {
-		assert(s.home != nil)
-		own = ([^]u8)(s)[live_record_bytes():]
-		own_bytes = s.home.block_bytes - live_record_bytes()
-	}
-
-	if s.server != nil {
-		counted = &s.server.credit
-	}
 
 	return {
 		role = .Server,
@@ -2125,14 +2106,14 @@ live_adopt_config :: proc(s: ^Live) -> quic.Adopt_Config {
 			max_data = s.peer_max_data,
 			max_stream_data = s.peer_bidi_local,
 			max_streams = 32,
-			recv_max_data = credit.window,
-			recv_max_stream_data = RECEIVE_STREAM_WINDOW,
-			recv_max_streams = max(credit.request_streams, credit.uni_streams),
+			recv_max_data = credit.start.window,
+			recv_max_stream_data = credit.start.stream_window,
+			recv_max_streams = max(credit.start.streams[0], credit.start.streams[1]),
 		},
-		recv_streams = { credit.request_streams, credit.uni_streams },
+		recv_streams = credit.start.streams,
 		local_uni_streams = SERVER_UNI_STREAMS,
-		lease = credit.lease,
-		credit_stats = counted,
+		most = credit.most,
+		refused_packets = &s.server.refused_packets if s.server != nil else nil,
 		windows = {
 			send = SEND_STREAM_WINDOW,
 			recv = RECEIVE_STREAM_WINDOW,
@@ -2140,9 +2121,7 @@ live_adopt_config :: proc(s: ^Live) -> quic.Adopt_Config {
 			recv_pool = 0,
 			allocator = live_allocator(s),
 			store = s.config.stream_store,
-			resident = credit.resident,
-			resident_memory = own,
-			resident_bytes = own_bytes,
+			own = live_slot_own_block(s),
 		},
 		max_datagram = 1200,
 		next_send_pn = s.next_pn[2],
@@ -2157,7 +2136,7 @@ live_adopt_config :: proc(s: ^Live) -> quic.Adopt_Config {
 		peer_uni_streams = s.peer_uni_streams,
 		raise_stream_limits = true,
 		cid_shard = s.cid_shard,
-		reader = { take = live_stream_take, user = s },
+		reader = { take = live_stream_take, user = s, holds = true },
 	}
 }
 
@@ -3260,9 +3239,7 @@ live_early_configure :: proc(s: ^Live) -> ^tls.Server_Ticket_Config {
 		nil,
 		nil,
 		idle_config_ms(s.config.idle),
-		credit.request_streams,
-		credit.window,
-		credit.uni_streams,
+		credit.start,
 	)
 	settings := Peer_Settings {
 		qpack_max_table         = u64(s.config.qpack.table_capacity),

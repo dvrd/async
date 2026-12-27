@@ -8,6 +8,7 @@ import raw "../../support/quic_raw"
 
 RAW_STREAMS :: 4
 RAW_BLOCKS :: RAW_STREAMS * (BULK_WINDOW / quic.POOL_BLOCK - 1)
+RAW_HELD :: RAW_BLOCKS + RAW_STREAMS
 RAW_STORE :: 2 * quic.STREAM_STORE_SHARE * RAW_BLOCKS
 RAW_OPENED :: 2 * RAW_STREAMS
 RAW_ROUNDS :: 64
@@ -80,8 +81,8 @@ raw_packets_are_accepted_acknowledged_and_keep_the_packet_numbers_in_order :: pr
 	testing.expect(t, received.has_largest_recv)
 	testing.expect_value(t, received.largest_recv, last)
 	testing.expect_value(t, p.server.streams.block, quic.POOL_BLOCK)
-	testing.expect_value(t, p.server.streams.held[.Recv], RAW_BLOCKS)
-	testing.expect_value(t, budget.block_pool_out(&store.pool), idle + RAW_BLOCKS)
+	testing.expect_value(t, p.server.streams.held[.Recv], RAW_HELD)
+	testing.expect_value(t, budget.block_pool_out(&store.pool), idle + RAW_HELD)
 
 	for stream in 0 ..< RAW_STREAMS {
 		id := u64(stream) * raw.CLIENT_BIDI_STEP
@@ -102,7 +103,7 @@ raw_packets_are_accepted_acknowledged_and_keep_the_packet_numbers_in_order :: pr
 	testing.expect(t, raw_acknowledged(t, p, ordinary), "the ordinary packet was not acknowledged")
 	testing.expect(t, quic.established(p.client), p.client.reason)
 	testing.expect(t, quic.established(p.server), p.server.reason)
-	testing.expect_value(t, p.server.streams.held[.Recv], RAW_BLOCKS)
+	testing.expect_value(t, p.server.streams.held[.Recv], RAW_HELD)
 }
 
 @(test)
@@ -149,7 +150,7 @@ raw_blocks_stay_inside_the_connection_credit :: proc(t: ^testing.T) {
 	packets := raw_inject(t, p, &hold, RAW_STREAMS)
 
 	testing.expect_value(t, packets, held / RAW_STREAMS)
-	testing.expect_value(t, p.server.streams.held[.Recv], held)
+	testing.expect_value(t, p.server.streams.held[.Recv], held + RAW_STREAMS)
 	testing.expect(t, raw_acknowledged(t, p, sent.next_send - 1), "a packet was not acknowledged")
 	testing.expect(t, quic.established(p.client), p.client.reason)
 	testing.expect(t, quic.established(p.server), p.server.reason)

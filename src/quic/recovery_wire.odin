@@ -1287,20 +1287,26 @@ recovery_stream_receive_release :: proc(m: ^Recovery, id: u64, n: int) -> Recove
 	}
 
 	if u64(n) > (u64(1) << 62) - 1 - m.recv_max_data { return .Invalid_Input }
-	if u64(n) > (u64(1) << 62) - 1 - stream_at(m, slot).recv_max { return .Invalid_Input }
-
-	stream_limit := stream_at(m, slot).recv_max + u64(n)
 
 	if e := recovery_consume_recv(m, id, n); e != .None {
 		return e
 	}
 
 	_ = recovery_receive_grant(m, u64(n))
-	if resumed_slot := find_stream(m, id); resumed_slot >= 0 {
-		stream_at(m, resumed_slot).recv_max = stream_limit
-	}
 
 	return .None
+}
+
+recovery_stream_receive_allow :: proc(m: ^Recovery, id: u64, limit: u64) {
+	assert(limit < u64(1) << 62)
+	slot := find_stream(m, id)
+
+	if slot < 0 {
+		return
+	}
+
+	s := stream_at(m, slot)
+	s.recv_max = max(s.recv_max, limit)
 }
 
 recovery_receive_grant :: proc(m: ^Recovery, n: u64) -> (granted: u64) {
@@ -1312,6 +1318,15 @@ recovery_receive_grant :: proc(m: ^Recovery, n: u64) -> (granted: u64) {
 }
 
 recovery_receive_withhold :: proc(m: ^Recovery, n: u64) {
+	m.recv_withheld += n
+}
+
+recovery_receive_lend :: proc(m: ^Recovery, n: u64) {
+	if n > (u64(1) << 62) - 1 - m.recv_max_data {
+		return
+	}
+
+	m.recv_max_data += n
 	m.recv_withheld += n
 }
 

@@ -1065,10 +1065,10 @@ server_h3_stats_report_the_receive_buffer :: proc(t: ^testing.T) {
 	testing.expect_value(t, async.server_h3_stats(nil), async.H3_Server_Stats{})
 }
 
-US_CREDIT_SLOT :: 41 * 1280 + 4 * 8256 + 1280
+US_SMALL_WINDOW :: 16 * 1024
 
 @(test)
-server_h3_credit_settings_reach_the_listeners :: proc(t: ^testing.T) {
+server_with_a_small_h3_window_takes_uploads_larger_than_it :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
 	defer free_all(context.temp_allocator)
 	r: async.Runtime
@@ -1079,26 +1079,18 @@ server_h3_credit_settings_reach_the_listeners :: proc(t: ^testing.T) {
 		panic("the trust roots did not load")
 	}
 	assert(async.h3_pool_init(&site.pool, {}) == nil)
-	plain := async.Server_Config {
+	config := async.Server_Config {
 		tls       = us_tls(&site.app),
 		protocols = {.HTTP1, .HTTP3},
-		http3     = {listeners = 2},
+		http3     = {listeners = 2, max_window_bytes = US_SMALL_WINDOW},
 	}
-	config := plain
-	config.http3.resident_window_bytes = 15 * 1024
-	config.http3.resident_request_streams = 9
-	config.http3.resident_uni_streams = 4
-	config.http3.max_window_bytes = 240 * 1024
-	config.http3.send_floor_blocks = 1
 	if !us_start_shared(t, &site.app, &r, config) {
 		uc_site_stop(t, site)
 		return
 	}
 	app := &site.app
-	plain.request_bytes = async.SERVER_DEFAULT_REQUEST_BYTES
-	without := async.server_h3_slot_bytes(async.server_memory_shape(plain, 2))
 	slots := async.server_memory(&app.server).pools[async.SERVER_POOL_H3_CONNECTION]
-	testing.expect_value(t, slots.stride, without + US_CREDIT_SLOT)
+	testing.expect_value(t, slots.stride, async.server_h3_slot_bytes())
 	dial := uc_dial(app.port, &site.roots)
 	configs := [?]async.Client_Config{{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool}}
 	body := uc_payload(US_ECHO_BYTES)
@@ -1119,29 +1111,24 @@ server_h3_credit_settings_reach_the_listeners :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, string(jobs[0].received[:]), "H3 GET /hello")
 	testing.expectf(t, string(jobs[1].received[:]) == string(body), "echoed %d of %d bytes", len(jobs[1].received), len(body))
-	testing.expect(t, len(body) > 15 * 1024, "the upload is larger than the resident window")
-	testing.expect_value(t, async.server_h3_stats(&app.server).leases_refused, 0)
+	testing.expect(t, len(body) > US_SMALL_WINDOW, "the upload is larger than the window")
+	testing.expect_value(t, async.server_h3_stats(&app.server).packets_unstored, 0)
 	uc_free(&run)
 	uc_site_stop(t, site)
 }
 
 @(test)
-server_begin_refuses_h3_credit_settings_that_cannot_work :: proc(t: ^testing.T) {
+server_begin_refuses_an_h3_window_that_cannot_work :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 
-	for http3 in ([]async.H3_Server_Config {
-		{resident_window_bytes = 15 * 1024},
-		{max_window_bytes = 1024 * 1024},
-		{resident_window_bytes = 15 * 1024, resident_request_streams = 101, resident_uni_streams = 4},
-		{send_floor_blocks = -1},
-	}) {
+	for bytes in ([]int{-1, 1, async.H3_MAX_WINDOW_BYTES + 1}) {
 		r: async.Runtime
 		us_runtime(&r)
 		app := new(US_App, runtime.heap_allocator())
 		config := async.Server_Config {
 			tls       = us_tls(app),
 			protocols = {.HTTP1, .HTTP3},
-			http3     = http3,
+			http3     = {max_window_bytes = bytes},
 		}
 		app.r = &r
 		app.config = config

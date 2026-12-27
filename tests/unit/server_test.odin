@@ -1305,9 +1305,9 @@ server_reports_read_nothing_once_what_they_read_ends :: proc(t: ^testing.T) {
 	s._h3_stats = {receive_buffer_wanted = 4096, receive_buffer_granted = 2048}
 	s._h3_on = true
 	s._h3._self = &s._h3
-	s._h3._live.credit = {refused = 4, lent = 7}
+	s._h3._live.refused_packets = 4
 	live := s._h3_stats
-	live.leases_refused, live.lease_blocks = 4, 7
+	live.packets_unstored = 4
 	testing.expect_value(t, server_h3_stats(s), live)
 	testing.expect_value(t, server_memory(s).limit_bytes, 1 << 20)
 

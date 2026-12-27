@@ -29,10 +29,7 @@ H3_DEFAULT_RECEIVE_BUFFER_BYTES :: http3.LISTENER_RECEIVE_BUFFER
 H3_MAX_RECEIVE_BUFFER_BYTES :: http3.LISTENER_RECEIVE_BUFFER_MAX
 H3_RECEIVE_BUFFER_OFF :: http3.LISTENER_RECEIVE_BUFFER_OFF
 H3_DEFAULT_REQUEST_BODY_BYTES :: http.DEFAULT_MAX_BODY_SIZE
-H3_DEFAULT_RESIDENT_WINDOW_BYTES :: 15 * mem.Kilobyte
-H3_DEFAULT_RESIDENT_REQUEST_STREAMS :: 9
-H3_DEFAULT_RESIDENT_UNI_STREAMS :: 4
-H3_DEFAULT_MAX_WINDOW_BYTES :: mem.Megabyte
+H3_DEFAULT_MAX_WINDOW_BYTES :: http3.WINDOW_MOST
 H3_DEFAULT_RESPONSE_MIN_RATE :: http3.RESPONSE_MIN_RATE
 H3_DEFAULT_RESPONSE_RATE_GRACE :: http3.RESPONSE_RATE_GRACE
 H3_DEFAULT_BODY_MIN_RATE :: http3.BODY_MIN_RATE
@@ -41,8 +38,7 @@ H3_DEFAULT_UNPRODUCTIVE_FRAMES :: http3.UNPRODUCTIVE_FRAMES
 H3_DEFAULT_UNPRODUCTIVE_REFILL :: http3.UNPRODUCTIVE_REFILL
 H3_DEFAULT_REQUEST_STREAMS :: http3.REQUEST_STREAMS
 H3_MAX_REQUEST_STREAMS :: http3.MAX_REQUEST_STREAMS
-H3_MAX_WINDOW_BYTES :: http3.MAX_RESIDENT_WINDOW
-H3_MAX_SEND_FLOOR_BLOCKS :: http3.MAX_SEND_FLOOR_BLOCKS
+H3_MAX_WINDOW_BYTES :: http3.MAX_WINDOW
 H3_CONNECTION_HANDLERS :: H3_DEFAULT_REQUEST_STREAMS
 
 H3_MAX_LISTENERS :: 256
@@ -65,11 +61,7 @@ H3_Server_Config :: struct {
 	unproductive_frames:         int,
 	unproductive_refill:         int,
 	max_request_streams:         int,
-	resident_window_bytes:       int,
-	resident_request_streams:    int,
-	resident_uni_streams:        int,
 	max_window_bytes:            int,
-	send_floor_blocks:           int,
 	max_connections:             int,
 	listeners:                   int,
 	max_connections_per_address: int,
@@ -102,7 +94,6 @@ H3_Request_Pools :: struct {
 	requests:  budget.Sharded_Pool,
 	pages:     budget.Sharded_Pool,
 	streams:   budget.Sharded_Pool,
-	rings:     budget.Sharded_Pool,
 	connections: budget.Sharded_Pool,
 	extensions: budget.Sharded_Pool,
 	post_handshakes: budget.Sharded_Pool,
@@ -125,8 +116,6 @@ h3_request_pools_init :: proc(
 	stride: int,
 	pages: []u8,
 	streams: []u8,
-	rings: []u8,
-	ring_stride: int,
 	connections: []u8,
 	connection_stride: int,
 	extensions: []u8,
@@ -143,7 +132,7 @@ h3_request_pools_init :: proc(
 ) -> budget.Error {
 	assert(listeners > 0)
 	assert(stride % budget.BLOCK_ALIGNMENT == 0)
-	storage := make([]budget.Block_Pool, 10 * listeners, allocator) or_return
+	storage := make([]budget.Block_Pool, 9 * listeners, allocator) or_return
 	next, failed := make([]u32, len(connections) / connection_stride, allocator)
 
 	if failed != nil {
@@ -180,22 +169,12 @@ h3_request_pools_init :: proc(
 		)
 	}
 
-	if initialized == .None && len(rings) > 0 {
-		initialized = budget.sharded_pool_init(
-			&p.rings,
-			rings,
-			ring_stride,
-			storage[3 * listeners:4 * listeners],
-			len(rings) / ring_stride,
-		)
-	}
-
 	if initialized == .None && len(connections) > 0 {
 		initialized = budget.sharded_pool_init_on_demand(
 			&p.connections,
 			connections,
 			connection_stride,
-			storage[4 * listeners:5 * listeners],
+			storage[3 * listeners:4 * listeners],
 			next,
 			SERVER_CONNECTIONS_KEPT,
 			&gauge.shards[0].bytes,
@@ -207,7 +186,7 @@ h3_request_pools_init :: proc(
 			&p.extensions,
 			extensions,
 			extension_stride,
-			storage[5 * listeners:6 * listeners],
+			storage[4 * listeners:5 * listeners],
 			len(extensions) / extension_stride,
 		)
 	}
@@ -217,7 +196,7 @@ h3_request_pools_init :: proc(
 			&p.post_handshakes,
 			post_handshakes,
 			post_handshake_stride,
-			storage[6 * listeners:7 * listeners],
+			storage[5 * listeners:6 * listeners],
 			len(post_handshakes) / post_handshake_stride,
 		)
 	}
@@ -227,7 +206,7 @@ h3_request_pools_init :: proc(
 			&p.flights,
 			flights,
 			flight_stride,
-			storage[7 * listeners:8 * listeners],
+			storage[6 * listeners:7 * listeners],
 			len(flights) / flight_stride,
 		)
 	}
@@ -237,7 +216,7 @@ h3_request_pools_init :: proc(
 			&p.early_controls,
 			early_controls,
 			early_control_stride,
-			storage[8 * listeners:9 * listeners],
+			storage[7 * listeners:8 * listeners],
 			len(early_controls) / early_control_stride,
 		)
 	}
@@ -247,7 +226,7 @@ h3_request_pools_init :: proc(
 			&p.pendings,
 			pendings,
 			pending_stride,
-			storage[9 * listeners:],
+			storage[8 * listeners:],
 			len(pendings) / pending_stride,
 		)
 	}
@@ -259,7 +238,7 @@ h3_request_pools_init :: proc(
 		return initialized
 	}
 
-	p.counted = i64(len(requests) + len(pages) + len(streams) + len(rings))
+	p.counted = i64(len(requests) + len(pages) + len(streams))
 	p.counted += i64(len(extensions) + len(post_handshakes))
 	p.counted += i64(len(flights) + len(early_controls) + len(pendings))
 	sync.atomic_add(&gauge.shards[0].bytes, p.counted)
@@ -275,10 +254,6 @@ h3_request_pools_destroy :: proc(p: ^H3_Request_Pools) {
 	budget.sharded_pool_destroy(&p.pages)
 	if p.streams.pools != nil {
 		budget.sharded_pool_destroy(&p.streams)
-	}
-
-	if p.rings.pools != nil {
-		budget.sharded_pool_destroy(&p.rings)
 	}
 
 	if p.connections.pools != nil {
@@ -334,10 +309,6 @@ h3_request_pool_of :: proc(
 		}
 	}
 
-	if p.streams.pools != nil && p.rings.pools != nil {
-		streams.rings = &p.rings.pools[shard]
-	}
-
 	if p.streams.pools != nil && p.extensions.pools != nil {
 		streams.extensions = &p.extensions.pools[shard]
 	}
@@ -389,29 +360,8 @@ h3_request_block_bytes :: proc(config: H3_Server_Config) -> int {
 	return http3.request_block_bytes(live)
 }
 
-h3_credit_unset :: proc(config: H3_Server_Config) -> bool {
-	return(
-		config.resident_window_bytes == 0 &&
-		config.resident_request_streams == 0 &&
-		config.resident_uni_streams == 0 &&
-		config.max_window_bytes == 0 \
-	)
-}
-
-h3_credit_valid :: proc(config: H3_Server_Config) -> bool {
-	live, _ := h3_listen_config_resolve(config)
-
-	return http3.live_credit_valid(live)
-}
-
-h3_resident :: proc(config: H3_Server_Config) -> quic.Stream_Resident {
-	live, _ := h3_listen_config_resolve(config)
-
-	if !http3.live_credit_valid(live) {
-		return {}
-	}
-
-	return http3.live_credit(live).resident
+h3_window_valid :: proc(config: H3_Server_Config) -> bool {
+	return http3.live_window_valid(config.max_window_bytes)
 }
 
 H3_Server :: struct {
@@ -526,10 +476,6 @@ h3_server_begin :: proc(
 		return General_Error.Invalid_Config
 	}
 
-	if !h3_resident_housed(settings, live) {
-		return General_Error.Invalid_Config
-	}
-
 	if error := h3_server_open(l, task, settings, live, handler, user, 0, count); error != nil {
 		return error
 	}
@@ -539,18 +485,6 @@ h3_server_begin :: proc(
 	}
 
 	return {}
-}
-
-h3_resident_housed :: proc(settings: H3_Server_Config, live: http3.Live_Config) -> bool {
-	if http3.live_credit(live).resident == {} {
-		return true
-	}
-
-	housed := live
-	housed.request_pool, housed.page_pool, housed.stream_store, housed.connection_pool =
-		h3_request_pool_of(settings.request_pools, 0)
-
-	return http3.live_resident_housed(housed) && http3.request_pool_valid(housed)
 }
 
 h3_listener_count :: proc(settings: H3_Server_Config, runtime: ^Runtime) -> int {
@@ -888,8 +822,7 @@ h3_address_count :: proc(user: rawptr, mark: u32) -> int {
 H3_Server_Stats :: struct {
 	receive_buffer_wanted:  int,
 	receive_buffer_granted: int,
-	leases_refused:         int,
-	lease_blocks:           int,
+	packets_unstored:       int,
 }
 
 h3_server_stats :: proc(l: ^H3_Server) -> H3_Server_Stats {
@@ -902,38 +835,30 @@ h3_server_stats :: proc(l: ^H3_Server) -> H3_Server_Stats {
 		return {}
 	}
 
-	refused, lent := h3_leases(l)
-
 	return {
 		receive_buffer_wanted = l._live.ln.receive_wanted,
 		receive_buffer_granted = l._granted,
-		leases_refused = refused,
-		lease_blocks = lent,
+		packets_unstored = h3_packets_unstored(l),
 	}
 }
 
-h3_leases :: proc(l: ^H3_Server) -> (refused, lent: int) {
-	own := quic.credit_stats_read(&l._live.credit)
-	refused, lent = int(own.refused), own.lent
+h3_packets_unstored :: proc(l: ^H3_Server) -> int {
+	count := int(sync.atomic_load(&l._live.refused_packets))
 
 	if l._shards == nil {
-		return refused, lent
+		return count
 	}
 
 	sync.lock(&l._mutex)
 	defer sync.unlock(&l._mutex)
 
 	for shard in l._shards {
-		if shard == nil || shard == l {
-			continue
+		if shard != nil && shard != l {
+			count += int(sync.atomic_load(&shard._live.refused_packets))
 		}
-
-		other := quic.credit_stats_read(&shard._live.credit)
-		refused += int(other.refused)
-		lent += other.lent
 	}
 
-	return refused, lent
+	return count
 }
 
 h3_server_port :: proc(l: ^H3_Server) -> int {
@@ -1999,11 +1924,7 @@ h3_listen_config_resolve :: proc(config: H3_Server_Config) -> (http3.Live_Config
 	live.max_request_streams =
 		config.max_request_streams if config.max_request_streams != 0 else
 		H3_DEFAULT_REQUEST_STREAMS
-	live.resident_window_bytes = config.resident_window_bytes
-	live.resident_request_streams = config.resident_request_streams
-	live.resident_uni_streams = config.resident_uni_streams
 	live.max_window_bytes = config.max_window_bytes
-	live.send_floor_blocks = config.send_floor_blocks
 	live.tickets = config.tickets
 	live.client_auth = config.client_auth
 	live.reset = config.reset

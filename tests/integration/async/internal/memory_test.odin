@@ -1862,14 +1862,11 @@ Listener_Reach :: struct {
 	conns:         []quic.Connection,
 	slots:         [][^]u8,
 	opened:        int,
-	blocks, rings: int,
-	drained:       bool,
+	sending:       int,
+	blocks:        int,
 	slot_bytes:    int,
 	slots_reached: int,
-	own_blocks:    int,
-	send_blocks:   int,
 	taken:         [dynamic][^]u8,
-	groups:        [dynamic][^]u8,
 	done:          sync.Sema,
 }
 
@@ -1903,123 +1900,42 @@ listener_reach_resume :: proc(data: rawptr) -> Resume_Result {
 		return .Done
 	}
 	live := p.s._h3._live.config
-	credit := http3.live_credit(live)
+	window := http3.live_credit(live).start.window
 	p.blocks = budget.block_pool_capacity(live.stream_store.pool)
-	p.rings = budget.block_pool_capacity(live.stream_store.rings)
 	p.slot_bytes = live.connection_pool.block_bytes
 	p.slots_reached = budget.block_pool_capacity(live.connection_pool)
-	if p.drained {
-		listener_reach_drain(live.stream_store.pool, &p.taken)
-		listener_reach_drain(live.stream_store.rings, &p.groups)
-	}
-	windows := quic.Stream_Windows {
-		send      = http3.SEND_STREAM_WINDOW,
-		recv      = http3.RECEIVE_STREAM_WINDOW,
-		store     = live.stream_store,
-		allocator = mem.panic_allocator(),
-		resident  = credit.resident,
-	}
-	streams := [2]u64{credit.request_streams, credit.uni_streams}
+	listener_reach_drain(live.stream_store.pool, &p.taken)
 	for &c, index in p.conns {
 		slot, failed := budget.block_take(live.connection_pool)
 		if failed != nil {
 			break
 		}
-		if credit.resident != {} {
-			windows.resident_memory = slot[http3.live_record_bytes():]
-			windows.resident_bytes = p.slot_bytes - http3.live_record_bytes()
+		windows := quic.Stream_Windows {
+			send      = http3.SEND_STREAM_WINDOW,
+			recv      = http3.RECEIVE_STREAM_WINDOW,
+			store     = live.stream_store,
+			allocator = mem.panic_allocator(),
+			own       = slot[http3.live_record_bytes():],
 		}
-		if quic.pool_setup(&c, windows, credit.window, streams) != .None {
+		if quic.pool_setup(&c, windows, window) != .None {
 			budget.block_give(live.connection_pool, slot)
 			break
 		}
 		p.slots[index] = slot
 		p.opened += 1
-		p.own_blocks += c.streams.reserve_n
-		p.send_blocks += c.streams.send_n
+		p.sending += quic.pool_spares(&c, .Send)
 	}
 	for &c, index in p.conns[:p.opened] {
 		quic.pool_release(&c)
 		budget.block_give(live.connection_pool, p.slots[index])
 	}
 	listener_reach_refill(live.stream_store.pool, &p.taken)
-	listener_reach_refill(live.stream_store.rings, &p.groups)
 	server_destroy(&p.s)
 	return .Done
 }
 
 @(test)
-h3_listener_reaches_the_floor_of_every_connection_planned_for_it :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
-	credentials: Pool_Credentials
-	if !pool_credentials_load(t, &credentials) {
-		return
-	}
-	defer pool_credentials_destroy(t, &credentials)
-
-	for workers in ([]int{4, 8}) {
-		p := new(Listener_Reach)
-		defer free(p)
-		p.conns = make([]quic.Connection, LISTENER_REACH_CONNECTIONS)
-		defer delete(p.conns)
-		p.slots = make([][^]u8, LISTENER_REACH_CONNECTIONS)
-		defer delete(p.slots)
-		testing.expect(t, init(&p.r, {workers = workers, task_capacity = 8, io_capacity = 16}) == nil)
-		testing.expect(t, start(&p.r) == nil)
-		p.config = Server_Config {
-			endpoint  = {net.IP4_Loopback, 0},
-			tls       = Accept_TLS_Config{certificates = {credentials.store}},
-			protocols = {.HTTP3},
-			http3     = {listeners = 1, max_connections = LISTENER_REACH_CONNECTIONS},
-		}
-		settings, valid := server_config_resolve(&p.r, p.config)
-		assert(valid)
-		shape := server_memory_shape(settings, workers)
-		testing.expect_value(t, shape.h3_connections, LISTENER_REACH_CONNECTIONS)
-		floor, groups := quic.stream_store_floor(shape.h3_resident)
-		p.config.memory_limit = server_memory_required(shape)
-		p.task = {
-			data = p,
-			resume = listener_reach_resume,
-			on_done = proc(data: rawptr) {sync.post(&(cast(^Listener_Reach)data).done)},
-		}
-		testing.expect(t, spawn(&p.r, &p.task) == nil)
-		testing.expect(t, sync.sema_wait_with_timeout(&p.done, 60 * time.Second), "the server began")
-		testing.expect(t, wait_idle(&p.r) == nil)
-		shutdown(&p.r)
-		testing.expect(t, join(&p.r) == nil)
-		testing.expect(t, destroy(&p.r) == nil)
-		testing.expectf(t, p.begin == nil, "server_begin: %v", p.begin)
-		testing.expectf(
-			t,
-			p.blocks >= LISTENER_REACH_CONNECTIONS * floor,
-			"%d workers: the listener reaches %d stream blocks, %d connections need %d",
-			workers,
-			p.blocks,
-			LISTENER_REACH_CONNECTIONS,
-			LISTENER_REACH_CONNECTIONS * floor,
-		)
-		testing.expectf(
-			t,
-			p.rings >= LISTENER_REACH_CONNECTIONS * groups,
-			"%d workers: the listener reaches %d ring groups for %d connections",
-			workers,
-			p.rings,
-			LISTENER_REACH_CONNECTIONS,
-		)
-		testing.expectf(
-			t,
-			p.opened == LISTENER_REACH_CONNECTIONS,
-			"%d workers: %d of %d planned connections found their floor",
-			workers,
-			p.opened,
-			LISTENER_REACH_CONNECTIONS,
-		)
-	}
-}
-
-@(test)
-h3_listener_holds_the_resident_part_of_every_connection_planned_for_it :: proc(t: ^testing.T) {
+h3_listener_holds_a_slot_and_a_send_block_for_every_connection_planned_for_it :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
 	credentials: Pool_Credentials
 	if !pool_credentials_load(t, &credentials) {
@@ -2035,28 +1951,18 @@ h3_listener_holds_the_resident_part_of_every_connection_planned_for_it :: proc(t
 		p.slots = make([][^]u8, LISTENER_REACH_CONNECTIONS)
 		defer delete(p.slots)
 		defer delete(p.taken)
-		defer delete(p.groups)
-		p.drained = true
 		testing.expect(t, init(&p.r, {workers = workers, task_capacity = 8, io_capacity = 16}) == nil)
 		testing.expect(t, start(&p.r) == nil)
 		p.config = Server_Config {
 			endpoint  = {net.IP4_Loopback, 0},
 			tls       = Accept_TLS_Config{certificates = {credentials.store}},
 			protocols = {.HTTP3},
-			http3     = {
-				listeners                = 1,
-				max_connections          = LISTENER_REACH_CONNECTIONS,
-				resident_window_bytes    = 15 * 1024,
-				resident_request_streams = 9,
-				resident_uni_streams     = 4,
-				send_floor_blocks        = 1,
-			},
+			http3     = {listeners = 1, max_connections = LISTENER_REACH_CONNECTIONS},
 		}
 		settings, valid := server_config_resolve(&p.r, p.config)
 		assert(valid)
 		shape := server_memory_shape(settings, workers)
 		testing.expect_value(t, shape.h3_connections, LISTENER_REACH_CONNECTIONS)
-		testing.expect_value(t, shape.h3_resident, quic.Stream_Resident{blocks = 41, ring_groups = 4, send_blocks = 1})
 		p.config.memory_limit = server_memory_required(shape)
 		p.task = {
 			data = p,
@@ -2070,8 +1976,14 @@ h3_listener_holds_the_resident_part_of_every_connection_planned_for_it :: proc(t
 		testing.expect(t, join(&p.r) == nil)
 		testing.expect(t, destroy(&p.r) == nil)
 		testing.expectf(t, p.begin == nil, "server_begin: %v", p.begin)
-		testing.expect_value(t, p.slot_bytes, server_h3_slot_bytes(shape))
-		testing.expect_value(t, p.slot_bytes, server_h3_connection_bytes() + 42 * 1280 + 4 * 8256)
+		testing.expect_value(t, p.slot_bytes, server_h3_slot_bytes())
+		testing.expectf(
+			t,
+			p.blocks >= SERVER_MIN_QUIC_STREAMS_PER_SHARE,
+			"%d workers: the listener reaches %d stream blocks",
+			workers,
+			p.blocks,
+		)
 		testing.expectf(
 			t,
 			p.slots_reached >= LISTENER_REACH_CONNECTIONS,
@@ -2083,18 +1995,17 @@ h3_listener_holds_the_resident_part_of_every_connection_planned_for_it :: proc(t
 		testing.expectf(
 			t,
 			p.opened == LISTENER_REACH_CONNECTIONS,
-			"%d workers: %d of %d planned connections found their resident part with the store empty",
+			"%d workers: %d of %d planned connections opened with the store empty",
 			workers,
 			p.opened,
 			LISTENER_REACH_CONNECTIONS,
 		)
-		testing.expect_value(t, p.own_blocks, LISTENER_REACH_CONNECTIONS * 41)
-		testing.expect_value(t, p.send_blocks, LISTENER_REACH_CONNECTIONS)
+		testing.expect_value(t, p.sending, LISTENER_REACH_CONNECTIONS)
 	}
 }
 
 @(test)
-h3_listeners_each_reach_the_floor_of_their_share_of_connections :: proc(t: ^testing.T) {
+h3_listeners_each_reach_a_slot_for_their_share_of_connections :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
 	WORKERS :: 4
 	LISTENERS :: 2
@@ -2120,8 +2031,6 @@ h3_listeners_each_reach_the_floor_of_their_share_of_connections :: proc(t: ^test
 	assert(valid)
 	shape := server_memory_shape(settings, WORKERS)
 	testing.expect_value(t, shape.h3_connections, LISTENERS * LISTENER_REACH_CONNECTIONS)
-	floor, groups := quic.stream_store_floor(shape.h3_resident)
-	testing.expect_value(t, shape.h3_resident, h3_resident(settings.http3))
 	run.config.memory_limit = server_memory_required(shape)
 	if !pool_server_start(t, &r, run) {
 		return
@@ -2137,7 +2046,6 @@ h3_listeners_each_reach_the_floor_of_their_share_of_connections :: proc(t: ^test
 		store := shard._live.config.stream_store
 		seen[index] = store.pool
 		blocks := budget.block_pool_capacity(store.pool)
-		rings := budget.block_pool_capacity(store.rings)
 		slots := budget.block_pool_capacity(shard._live.config.connection_pool)
 		testing.expectf(
 			t,
@@ -2149,20 +2057,10 @@ h3_listeners_each_reach_the_floor_of_their_share_of_connections :: proc(t: ^test
 		)
 		testing.expectf(
 			t,
-			blocks >= LISTENER_REACH_CONNECTIONS * floor,
-			"listener %d reaches %d stream blocks, its %d connections need %d",
+			blocks >= SERVER_MIN_QUIC_STREAMS_PER_SHARE,
+			"listener %d reaches %d stream blocks",
 			index,
 			blocks,
-			LISTENER_REACH_CONNECTIONS,
-			LISTENER_REACH_CONNECTIONS * floor,
-		)
-		testing.expectf(
-			t,
-			rings >= LISTENER_REACH_CONNECTIONS * groups,
-			"listener %d reaches %d ring groups for its %d connections",
-			index,
-			rings,
-			LISTENER_REACH_CONNECTIONS,
 		)
 	}
 
@@ -2170,11 +2068,9 @@ h3_listeners_each_reach_the_floor_of_their_share_of_connections :: proc(t: ^test
 	testing.expect_value(t, len(run.s._h3_requests.streams.pools), LISTENERS)
 }
 
-LEASE_COUNT_HELD :: 6
-LEASE_COUNT_BLOCKS :: 8
-LEASE_COUNT_WAIT :: 30 * time.Second
+LANE_WAIT :: 30 * time.Second
 
-lease_count_client :: proc(pool: ^http3.Pool) -> ^http3.Client {
+lane_client :: proc(pool: ^http3.Pool) -> ^http3.Client {
 	for &slot in pool.slots {
 		if slot.used && slot.client != nil {
 			return slot.client
@@ -2183,20 +2079,7 @@ lease_count_client :: proc(pool: ^http3.Pool) -> ^http3.Client {
 	return nil
 }
 
-lease_count_get :: proc(c: ^http3.Client, id: u64, target: string) -> bool {
-	block: [64]u8
-	at := copy(block[:], []u8{0x00, 0x00, 0xd1, 0xd7, 0x51, u8(len(target))})
-	at += copy(block[at:], target)
-	at += copy(block[at:], []u8{0x50, 0x01, 'a'})
-	frame: [80]u8
-	frame[0] = 0x01
-	frame[1] = u8(at)
-	copy(frame[2:], block[:at])
-	n, e := quic.write(&c.transport, id, frame[:2 + at], true)
-	return e == .None && n == 2 + at
-}
-
-lease_count_drive :: proc(c: ^http3.Client) {
+lane_drive :: proc(c: ^http3.Client) {
 	now := http3.transport_now_us()
 	buf: [4096]u8
 	for {
@@ -2223,7 +2106,7 @@ lease_count_drive :: proc(c: ^http3.Client) {
 }
 
 @(test)
-h3_stats_count_the_leases_of_every_listener :: proc(t: ^testing.T) {
+h3_stats_count_the_unstored_packets_of_every_listener :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 180 * time.Second)
 	LISTENERS :: 2
 	credentials: Pool_Credentials
@@ -2238,78 +2121,25 @@ h3_stats_count_the_leases_of_every_listener :: proc(t: ^testing.T) {
 	testing.expect(t, start(&r) == nil)
 	run := new(Pool_Server)
 	defer free(run)
-	run.hold = true
-	run.body = transmute([]u8)string("ok")
 	run.config = {
 		endpoint  = {net.IP4_Loopback, 0},
 		tls       = Accept_TLS_Config{certificates = {credentials.store}},
 		protocols = {.HTTP3},
-		http3     = {
-			listeners                = LISTENERS,
-			resident_window_bytes    = 15 * 1024,
-			resident_request_streams = 9,
-			resident_uni_streams     = 4,
-		},
+		http3     = {listeners = LISTENERS},
 	}
 	if !pool_server_start(t, &r, run) {
 		return
 	}
 	defer pool_server_stop(t, &r, run)
 	testing.expect_value(t, len(run.s._h3._shards), LISTENERS)
-	testing.expect_value(t, server_h3_stats(&run.s).lease_blocks, 0)
-	testing.expect_value(t, server_h3_stats(&run.s).leases_refused, 0)
-	pool := new(http3.Pool)
-	defer free(pool)
-	assert(http3.pool_init(pool, {max_lanes = 1}, context.allocator) == .None)
-	result := new(http3.Client_Result)
-	defer free(result)
-	http3.pool_exchange_request(
-		result,
-		pool,
-		{net.IP4_Loopback, server_quic_port(&run.s)},
-		"synthetic.invalid",
-		{method = "GET", target = "/", authority = "synthetic.invalid"},
-		credentials.roots.roots[:credentials.roots.count],
-		time.time_add(time.now(), LEASE_COUNT_WAIT),
-	)
-	testing.expectf(t, result.error == .None && result.status == .OK, "setup: %v %d", result.error, result.status)
-	c := lease_count_client(pool)
-	if !testing.expect(t, c != nil, "the lane kept no connection") {
-		http3.pool_close(pool)
-		return
-	}
-	assert(net.set_blocking(c.socket, false) == nil)
-
-	for index in 1 ..= LEASE_COUNT_HELD {
-		testing.expect(t, lease_count_get(c, u64(index) << 2, "/hold"), "a held request was not queued")
-	}
-
-	started := time.tick_now()
-
-	for sync.atomic_load(&run.held) < LEASE_COUNT_HELD && time.tick_since(started) < LEASE_COUNT_WAIT {
-		lease_count_drive(c)
-		thread.yield()
-	}
-
-	testing.expect_value(t, sync.atomic_load(&run.held), LEASE_COUNT_HELD)
-	stats := server_h3_stats(&run.s)
-	testing.expect_value(t, stats.lease_blocks, LEASE_COUNT_BLOCKS)
-	testing.expect_value(t, stats.leases_refused, 0)
-	testing.expect_value(t, h3_server_stats(&run.s._h3).lease_blocks, LEASE_COUNT_BLOCKS)
+	testing.expect_value(t, server_h3_stats(&run.s).packets_unstored, 0)
 
 	for shard, index in run.s._h3._shards {
-		sync.atomic_add(&shard._live.credit.refused, u64(index + 1))
+		sync.atomic_add(&shard._live.refused_packets, u64(index + 1))
 	}
 
-	testing.expect_value(t, server_h3_stats(&run.s).leases_refused, 3)
-	http3.pool_close(pool)
-	started = time.tick_now()
-
-	for server_h3_stats(&run.s).lease_blocks > 0 && time.tick_since(started) < LEASE_COUNT_WAIT {
-		thread.yield()
-	}
-
-	testing.expect_value(t, server_h3_stats(&run.s).lease_blocks, 0)
+	testing.expect_value(t, server_h3_stats(&run.s).packets_unstored, 3)
+	testing.expect_value(t, h3_server_stats(&run.s._h3).packets_unstored, 3)
 }
 
 IDLE_BLOCKS_WAIT :: 60 * time.Second
@@ -2329,7 +2159,7 @@ idle_blocks_rest :: proc(run: ^Pool_Server, client: ^http3.Client) -> bool {
 			return true
 		}
 
-		if client != nil { lease_count_drive(client) }
+		if client != nil { lane_drive(client) }
 		time.sleep(time.Millisecond)
 	}
 
@@ -2390,10 +2220,10 @@ h3_listeners_hand_back_the_stream_blocks_they_leave_unused :: proc(t: ^testing.T
 		"synthetic.invalid",
 		{method = "GET", target = "/", authority = "synthetic.invalid"},
 		credentials.roots.roots[:credentials.roots.count],
-		time.time_add(time.now(), LEASE_COUNT_WAIT),
+		time.time_add(time.now(), LANE_WAIT),
 	)
 	testing.expectf(t, result.error == .None && result.status == .OK, "page: %v %d", result.error, result.status)
-	c := lease_count_client(pool)
+	c := lane_client(pool)
 	if !testing.expect(t, c != nil, "the lane kept no connection") {
 		return
 	}

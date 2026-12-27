@@ -1497,7 +1497,7 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 		return result, false
 	}
 
-	if .HTTP3 in result.protocols && !h3_credit_valid(result.http3) {
+	if .HTTP3 in result.protocols && !h3_window_valid(result.http3) {
 		return result, false
 	}
 
@@ -1547,16 +1547,6 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 
 	if result.http3.max_connection_duration == 0 {
 		result.http3.max_connection_duration = result.max_connection_duration
-	}
-
-	if h3_credit_unset(result.http3) {
-		result.http3.resident_window_bytes = H3_DEFAULT_RESIDENT_WINDOW_BYTES
-		result.http3.resident_request_streams = min(
-			H3_DEFAULT_RESIDENT_REQUEST_STREAMS,
-			h3_request_streams(result.http3),
-		)
-		result.http3.resident_uni_streams = H3_DEFAULT_RESIDENT_UNI_STREAMS
-		result.http3.max_window_bytes = H3_DEFAULT_MAX_WINDOW_BYTES
 	}
 
 	if result.backlog < 0 { return result, false }

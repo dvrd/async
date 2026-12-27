@@ -1066,6 +1066,47 @@ a_hot_worker_reaches_all_but_the_idle_workers_caches :: proc(t: ^testing.T) {
 }
 
 @(test)
+a_promise_keeps_the_blocks_it_gathered_until_they_are_taken :: proc(t: ^testing.T) {
+	COUNT :: 1000
+	PROMISED :: 200
+	region := fixed_region(COUNT, 64)
+	defer fixed_region_free(region)
+	pools: [2]Block_Pool
+	sharded: Sharded_Pool
+	testing.expect_value(t, sharded_pool_init(&sharded, region, 64, pools[:]), Allocator_Error.None)
+	defer sharded_pool_destroy(&sharded)
+	pool := &pools[0]
+	testing.expect(t, pool.keep < PROMISED)
+	given, _ := block_take(pool)
+
+	testing.expect(t, block_pool_promise(pool, PROMISED))
+	block_give(pool, given)
+	testing.expect_value(t, pool.spares, PROMISED)
+	shared := sharded.overflow.spares
+	taken: [PROMISED][^]u8
+
+	for &block, index in taken {
+		error: Error
+		block, error = block_take(pool)
+		testing.expect_value(t, error, nil)
+		testing.expect_value(t, pool.promised, PROMISED - index - 1)
+	}
+
+	testing.expect_value(t, sharded.overflow.spares, shared)
+	for block in taken do block_give(pool, block)
+	testing.expect(t, pool.spares <= pool.keep, "blocks nobody was promised go back")
+
+	testing.expect(t, block_pool_promise(pool, PROMISED))
+	testing.expect(t, !block_pool_promise(pool, COUNT + 1))
+	testing.expect_value(t, pool.promised, 0)
+
+	testing.expect(t, block_pool_promise(pool, PROMISED))
+	_ = block_pool_spill_idle(pool, 0, true)
+	testing.expect_value(t, pool.promised, 0)
+	testing.expect(t, pool.spares <= pool.keep)
+}
+
+@(test)
 a_pool_reaches_its_spares_and_what_the_overflow_holds :: proc(t: ^testing.T) {
 	COUNT :: 100
 	region := fixed_region(COUNT, 64)

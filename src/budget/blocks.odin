@@ -18,6 +18,7 @@ Block_Pool :: struct {
 	owner:       uintptr,
 	spare:       ^Block_Link,
 	spares:      int,
+	promised:    int,
 	idle:        int,
 	idle_due:    i64,
 	returned:    ^Block_Link,
@@ -319,9 +320,9 @@ block_overflow_give :: proc(overflow: ^Block_Overflow, link: ^Block_Link) {
 }
 
 block_pool_spill :: proc(pool: ^Block_Pool) -> int {
-	if pool.spares <= pool.keep do return 0
+	if pool.spares <= max(pool.keep, pool.promised) do return 0
 	assert(pool.overflow != nil)
-	count := pool.spares - block_pool_spill_kept(pool)
+	count := pool.spares - max(block_pool_spill_kept(pool), pool.promised)
 	first, last := block_pool_cut(pool, count)
 	pool.idle = min(pool.idle, pool.spares)
 	pool.stats.spilled += count
@@ -352,6 +353,7 @@ BLOCK_IDLE_PERIOD :: 1_000_000
 block_pool_spill_idle :: proc(pool: ^Block_Pool, now_us: i64, vacant: bool) -> int {
 	if !pool.fixed || pool.overflow == nil do return 0
 	block_claim(pool)
+	pool.promised = 0
 	assert(pool.idle >= 0 && pool.idle <= pool.spares)
 	if !vacant && now_us < pool.idle_due do return 0
 	if sync.atomic_load(&pool.returned) != nil do block_pool_drain(pool)
@@ -380,6 +382,18 @@ block_pool_ready :: proc(pool: ^Block_Pool, need: int) -> bool {
 	if block_pool_gather(pool, need) do return true
 	if pool.fixed do pool.stats.exhausted += 1
 	return false
+}
+
+block_pool_promise :: proc(pool: ^Block_Pool, need: int) -> bool {
+	assert(need >= 0)
+	pool.promised = 0
+
+	if !block_pool_ready(pool, need) {
+		return false
+	}
+
+	pool.promised = need
+	return true
 }
 
 block_pool_capacity :: proc(pool: ^Block_Pool) -> int {
@@ -707,6 +721,7 @@ block_take :: proc(pool: ^Block_Pool) -> ([^]u8, Error) {
 		link := pool.spare
 		pool.spare = link.next
 		pool.spares -= 1
+		pool.promised = max(pool.promised - 1, 0)
 		pool.stats.reused += 1
 		block_out_add(pool, 1)
 		block := cast([^]u8)link

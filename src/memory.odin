@@ -30,9 +30,7 @@ SERVER_CONNECTION_SHARE_PERCENT :: 20
 
 SERVER_WS_SESSION_SHARE_PERCENT :: 5
 
-SERVER_QUIC_STREAM_SHARE_PERCENT :: 10
-
-SERVER_QUIC_RING_SHARE_PERCENT :: 2
+SERVER_QUIC_STREAM_SHARE_PERCENT :: 12
 
 SERVER_QUIC_EXTENSION_SHARE_PERCENT :: 2
 
@@ -59,7 +57,6 @@ SERVER_H3_PLAN_PERCENT :: 88
 		SERVER_CONNECTION_SHARE_PERCENT +
 		SERVER_WS_SESSION_SHARE_PERCENT +
 		SERVER_QUIC_STREAM_SHARE_PERCENT +
-		SERVER_QUIC_RING_SHARE_PERCENT +
 		SERVER_QUIC_EXTENSION_SHARE_PERCENT +
 		SERVER_H2_PAIR_SHARE_PERCENT +
 		SERVER_H2_BUFFER_SHARE_PERCENT +
@@ -82,17 +79,16 @@ SERVER_POOL_H1_BUFFER :: 6
 SERVER_POOL_CONNECTION :: 7
 SERVER_POOL_WS_SESSION :: 8
 SERVER_POOL_QUIC_STREAM :: 9
-SERVER_POOL_QUIC_RING :: 10
-SERVER_POOL_H2_PAIR :: 11
-SERVER_POOL_H3_CONNECTION :: 12
-SERVER_POOL_QUIC_EXTENSION :: 13
-SERVER_POOL_QUIC_POST_HANDSHAKE :: 14
-SERVER_POOL_QUIC_FLIGHT :: 15
-SERVER_POOL_QUIC_EARLY_CONTROL :: 16
-SERVER_POOL_H3_PENDING :: 17
-SERVER_POOL_H2_BUFFER :: 18
-SERVER_POOL_H2_EXTENSION :: 19
-SERVER_POOLS :: 20
+SERVER_POOL_H2_PAIR :: 10
+SERVER_POOL_H3_CONNECTION :: 11
+SERVER_POOL_QUIC_EXTENSION :: 12
+SERVER_POOL_QUIC_POST_HANDSHAKE :: 13
+SERVER_POOL_QUIC_FLIGHT :: 14
+SERVER_POOL_QUIC_EARLY_CONTROL :: 15
+SERVER_POOL_H3_PENDING :: 16
+SERVER_POOL_H2_BUFFER :: 17
+SERVER_POOL_H2_EXTENSION :: 18
+SERVER_POOLS :: 19
 
 SERVER_MIN_BLOCKS_PER_SHARE :: 2
 SERVER_MIN_LARGE_PER_SHARE :: 1
@@ -100,8 +96,7 @@ SERVER_MIN_H3_PER_SHARE :: 1
 SERVER_MIN_TLS_PER_SHARE :: 1
 SERVER_MIN_H1_BUFFERS_PER_SHARE :: 3
 SERVER_MIN_WS_SESSIONS :: 1
-SERVER_MIN_QUIC_STREAMS_PER_SHARE :: 4 * quic.STREAM_FLOOR_BLOCKS
-SERVER_MIN_QUIC_RINGS_PER_SHARE :: 4
+SERVER_MIN_QUIC_STREAMS_PER_SHARE :: 4 * quic.STREAM_STORE_SHARE
 SERVER_MIN_QUIC_EXTENSIONS_PER_SHARE :: 1
 SERVER_MIN_QUIC_POST_HANDSHAKES_PER_SHARE :: 1
 SERVER_MIN_QUIC_FLIGHTS_PER_SHARE :: 4
@@ -125,7 +120,6 @@ Server_Memory_Shape :: struct {
 	connections:   int,
 	h3_connections: int,
 	h3_listeners:  int,
-	h3_resident:   quic.Stream_Resident,
 	ws_session:    int,
 }
 
@@ -163,17 +157,8 @@ server_memory_shape :: proc(settings: Server_Config, workers: int) -> Server_Mem
 		connections = settings.max_connections,
 		h3_connections = server_h3_connections(settings, workers),
 		h3_listeners = server_h3_listeners(settings, workers),
-		h3_resident = server_h3_resident(settings),
 		ws_session = ws_slot if sessions else 0,
 	}
-}
-
-server_h3_resident :: proc(settings: Server_Config) -> quic.Stream_Resident {
-	if .HTTP3 not_in settings.protocols {
-		return {}
-	}
-
-	return h3_resident(settings.http3)
 }
 
 server_h3_listeners :: proc(settings: Server_Config, workers: int) -> int {
@@ -203,18 +188,14 @@ server_h3_floor_bytes :: proc(needs: Server_Memory_Shape) -> i64 {
 		return 0
 	}
 
-	ring := quic.stream_ring_bytes(http3.SEND_STREAM_WINDOW, http3.RECEIVE_STREAM_WINDOW)
-	blocks, ring_groups := quic.stream_store_floor(needs.h3_resident)
-	floor := i64(blocks) * quic.STREAM_STORE_STRIDE + i64(ring_groups) * i64(ring)
-	floor += i64(server_h3_slot_bytes(needs))
-
+	slots := i64(needs.h3_connections) * i64(server_h3_slot_bytes())
 	flights, post_handshakes, early_controls := server_h3_side_counts(needs)
 	side := i64(flights) * i64(server_quic_flight_bytes())
 	side += i64(post_handshakes) * i64(server_quic_post_handshake_bytes())
 	side += i64(early_controls) * i64(server_quic_early_control_bytes())
 	side += i64(server_h3_pendings(needs)) * i64(server_h3_pending_bytes())
 
-	return i64(needs.h3_connections) * floor + side + server_h3_table_bytes(needs)
+	return slots + side + server_h3_table_bytes(needs)
 }
 
 server_h3_table_bytes :: proc(needs: Server_Memory_Shape) -> i64 {
@@ -270,8 +251,8 @@ server_h3_connection_bytes :: proc() -> int {
 	return server_block_round(size_of(http3.Live))
 }
 
-server_h3_slot_bytes :: proc(needs: Server_Memory_Shape) -> int {
-	return http3.live_slot_bytes(needs.h3_resident)
+server_h3_slot_bytes :: proc() -> int {
+	return http3.live_slot_bytes()
 }
 
 server_quic_extension_bytes :: proc() -> int {
@@ -332,7 +313,6 @@ server_memory_shares :: proc(needs: Server_Memory_Shape) -> i64 {
 	if .HTTP3 in needs.protocols {
 		shares += SERVER_H3_SHARE_PERCENT
 		shares += SERVER_QUIC_STREAM_SHARE_PERCENT
-		shares += SERVER_QUIC_RING_SHARE_PERCENT
 		shares += SERVER_QUIC_EXTENSION_SHARE_PERCENT
 	}
 
@@ -428,34 +408,16 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 	}
 
 	quic_blocks := 0
-	floor_blocks, floor_rings := quic.stream_store_floor(needs.h3_resident)
 
 	if .HTTP3 in needs.protocols {
 		quic_share := rest / 100 * SERVER_QUIC_STREAM_SHARE_PERCENT
 		quic_blocks = int(quic_share / quic.STREAM_STORE_STRIDE)
-		quic_blocks += needs.h3_connections * floor_blocks
 	}
 
 	plan.specs[SERVER_POOL_QUIC_STREAM] = {
 		name    = "quic.stream_block",
 		stride  = quic.STREAM_STORE_STRIDE,
 		count   = quic_blocks,
-		align   = budget.BLOCK_ALIGNMENT,
-		sharded = true,
-	}
-
-	quic_rings := 0
-	ring_bytes := quic.stream_ring_bytes(http3.SEND_STREAM_WINDOW, http3.RECEIVE_STREAM_WINDOW)
-
-	if .HTTP3 in needs.protocols {
-		quic_rings = int(rest / 100 * SERVER_QUIC_RING_SHARE_PERCENT / i64(ring_bytes))
-		quic_rings += needs.h3_connections * floor_rings
-	}
-
-	plan.specs[SERVER_POOL_QUIC_RING] = {
-		name    = "quic.stream_ring",
-		stride  = ring_bytes,
-		count   = quic_rings,
 		align   = budget.BLOCK_ALIGNMENT,
 		sharded = true,
 	}
@@ -470,7 +432,7 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 
 	plan.specs[SERVER_POOL_H3_CONNECTION] = {
 		name      = "h3.connection",
-		stride    = server_h3_slot_bytes(needs),
+		stride    = server_h3_slot_bytes(),
 		count     = h3_connections,
 		sharded   = true,
 		on_demand = true,
@@ -787,15 +749,10 @@ server_memory_plan_enough :: proc(plan: Server_Memory_Plan, needs: Server_Memory
 
 	if .HTTP3 in needs.protocols {
 		h3 := plan.specs[SERVER_POOL_H3_REQUEST].count
-		floors := needs.h3_connections
-		blocks, ring_groups := quic.stream_store_floor(needs.h3_resident)
-		streams := plan.specs[SERVER_POOL_QUIC_STREAM].count - floors * blocks
+		streams := plan.specs[SERVER_POOL_QUIC_STREAM].count
 
 		if h3 / shares < SERVER_MIN_H3_PER_SHARE do return false
 		if streams / shares < SERVER_MIN_QUIC_STREAMS_PER_SHARE do return false
-		rings := plan.specs[SERVER_POOL_QUIC_RING].count - floors * ring_groups
-
-		if rings / shares < SERVER_MIN_QUIC_RINGS_PER_SHARE do return false
 		extensions := plan.specs[SERVER_POOL_QUIC_EXTENSION].count
 
 		if extensions / shares < SERVER_MIN_QUIC_EXTENSIONS_PER_SHARE do return false
@@ -808,7 +765,7 @@ server_memory_plan_enough :: proc(plan: Server_Memory_Plan, needs: Server_Memory
 		early_controls := plan.specs[SERVER_POOL_QUIC_EARLY_CONTROL].count
 
 		if early_controls / shares < SERVER_MIN_QUIC_EARLY_CONTROLS_PER_SHARE do return false
-		assert(plan.specs[SERVER_POOL_H3_CONNECTION].count == floors)
+		assert(plan.specs[SERVER_POOL_H3_CONNECTION].count == needs.h3_connections)
 	}
 
 	if .HTTP2 in needs.protocols {
@@ -933,7 +890,6 @@ server_memory :: proc(s: ^Server) -> Server_Memory {
 		SERVER_POOL_CONNECTION    = &s._records_pools.connection,
 		SERVER_POOL_WS_SESSION    = &s._records_pools.sessions,
 		SERVER_POOL_QUIC_STREAM   = &s._h3_requests.streams,
-		SERVER_POOL_QUIC_RING     = &s._h3_requests.rings,
 		SERVER_POOL_H2_PAIR       = &s._blocks.pairs,
 		SERVER_POOL_H3_CONNECTION = &s._h3_requests.connections,
 		SERVER_POOL_QUIC_EXTENSION = &s._h3_requests.extensions,
@@ -1008,8 +964,6 @@ server_memory_begin :: proc(s: ^Server, workers: int) -> Error {
 			plan.specs[SERVER_POOL_H3_REQUEST].stride,
 			budget.region_slice(&s._region, plan, SERVER_POOL_H3_PAGE),
 			budget.region_slice(&s._region, plan, SERVER_POOL_QUIC_STREAM),
-			budget.region_slice(&s._region, plan, SERVER_POOL_QUIC_RING),
-			plan.specs[SERVER_POOL_QUIC_RING].stride,
 			budget.region_slice(&s._region, plan, SERVER_POOL_H3_CONNECTION),
 			plan.specs[SERVER_POOL_H3_CONNECTION].stride,
 			budget.region_slice(&s._region, plan, SERVER_POOL_QUIC_EXTENSION),

@@ -404,7 +404,7 @@ server_memory_shares_are_what_the_pools_take :: proc(t: ^testing.T) {
 }
 
 @(test)
-server_memory_plan_reserves_a_floor_per_h3_connection :: proc(t: ^testing.T) {
+server_memory_plan_sets_a_slot_aside_per_h3_connection :: proc(t: ^testing.T) {
 	settings := Server_Config {
 		protocols = {.HTTP3},
 		request_bytes = SERVER_DEFAULT_REQUEST_BYTES,
@@ -412,9 +412,8 @@ server_memory_plan_reserves_a_floor_per_h3_connection :: proc(t: ^testing.T) {
 	}
 	needs := server_memory_shape(settings, 4)
 	testing.expect_value(t, needs.h3_connections, 100_000)
-	ring := quic.stream_ring_bytes(http3.SEND_STREAM_WINDOW, http3.RECEIVE_STREAM_WINDOW)
-	each := i64(quic.STREAM_FLOOR_BLOCKS * quic.STREAM_STORE_STRIDE + ring)
-	each += i64(server_h3_connection_bytes())
+	each := i64(server_h3_slot_bytes())
+	testing.expect_value(t, each, i64(server_h3_connection_bytes() + quic.STREAM_STORE_STRIDE))
 	testing.expect(t, server_h3_connection_bytes() >= size_of(http3.Live))
 	side :: proc(needs: Server_Memory_Shape) -> i64 {
 		flights, post_handshakes, early_controls := server_h3_side_counts(needs)
@@ -440,11 +439,10 @@ server_memory_plan_reserves_a_floor_per_h3_connection :: proc(t: ^testing.T) {
 	required := server_memory_required(needs)
 	added := 100_000 * each + side(needs) - side(least) + tables - server_h3_table_bytes(least)
 	testing.expect_value(t, server_memory_fixed(needs), server_memory_fixed(least) + added)
-	memory_expect_least_rest(t, needs, 11_424_000)
-	memory_expect_least_rest(t, least, 11_424_000)
+	memory_expect_least_rest(t, needs, 13_056_000)
+	memory_expect_least_rest(t, least, 13_056_000)
 	plan := server_memory_plan(required, needs)
 	testing.expect_value(t, plan.shortfall_bytes, i64(0))
-	testing.expect(t, plan.specs[SERVER_POOL_QUIC_RING].count >= 100_000, "a ring group each")
 	testing.expect_value(t, plan.specs[SERVER_POOL_H3_CONNECTION].count, 100_000)
 	testing.expect(t, plan.specs[SERVER_POOL_QUIC_EXTENSION].count > 0, "extensions are planned")
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_FLIGHT].count, flights)
@@ -458,17 +456,18 @@ server_memory_plan_reserves_a_floor_per_h3_connection :: proc(t: ^testing.T) {
 	testing.expect(t, post_stride >= size_of(quic.Post_Handshake_Buffers))
 	early_stride := plan.specs[SERVER_POOL_QUIC_EARLY_CONTROL].stride
 	testing.expect(t, early_stride >= size_of(quic.Early_Controls))
-	floors := 100_000 * quic.STREAM_FLOOR_BLOCKS
-	testing.expect(t, plan.specs[SERVER_POOL_QUIC_STREAM].count >= floors, "a floor each")
+	blocks := plan.specs[SERVER_POOL_QUIC_STREAM].count
+	testing.expect_value(t, blocks, server_memory_plan(server_memory_required(least), least).specs[SERVER_POOL_QUIC_STREAM].count)
+	testing.expect(t, blocks >= shares * SERVER_MIN_QUIC_STREAMS_PER_SHARE, "the least blocks to lend")
 	testing.expect_value(t, server_memory_plan(required - 1, needs).shortfall_bytes, i64(1))
 }
 
 when ODIN_ARCH == .amd64 {
-	MEMORY_PIN_LIVE :: 50_472
-	MEMORY_PIN_CONNECTION :: 33_520
+	MEMORY_PIN_LIVE :: 50_184
+	MEMORY_PIN_CONNECTION :: 33_272
 } else {
-	MEMORY_PIN_LIVE :: 50_984
-	MEMORY_PIN_CONNECTION :: 34_032
+	MEMORY_PIN_LIVE :: 50_696
+	MEMORY_PIN_CONNECTION :: 33_784
 }
 
 memory_pin_shape :: proc(http3: H3_Server_Config) -> Server_Memory_Shape {
@@ -484,128 +483,27 @@ memory_pin_shape :: proc(http3: H3_Server_Config) -> Server_Memory_Shape {
 
 @(test)
 server_memory_pins_the_sizes_an_h3_connection_is_planned_from :: proc(t: ^testing.T) {
-	ring := quic.stream_ring_bytes(http3.SEND_STREAM_WINDOW, http3.RECEIVE_STREAM_WINDOW)
 	testing.expect_value(t, size_of(http3.Live), MEMORY_PIN_LIVE)
 	testing.expect_value(t, size_of(quic.Connection), MEMORY_PIN_CONNECTION)
 	testing.expect_value(t, size_of(quic.Connection_Flight), 20_992)
-	testing.expect_value(t, size_of(quic.Stream_Extension), 45_696)
-	testing.expect_value(t, ring, 8_256)
+	testing.expect_value(t, size_of(quic.Stream_Extension), 52_224)
 	testing.expect_value(t, quic.STREAM_STORE_STRIDE, 1_280)
-	testing.expect_value(t, quic.STREAM_FLOOR_BLOCKS, 5)
 	live := server_h3_connection_bytes()
+	slot := server_h3_slot_bytes()
 	testing.expect_value(t, live, (MEMORY_PIN_LIVE + 63) / 64 * 64)
+	testing.expect_value(t, slot, live + 1_280)
 	needs := memory_pin_shape({})
 	testing.expect_value(t, needs.h3_connections, 1000)
 	fixed := server_memory_fixed(needs)
-	testing.expect_value(t, fixed - 1000 * i64(live), i64(19_220_846))
-	memory_expect_least_rest(t, needs, 11_424_000)
+	testing.expect_value(t, fixed - 1000 * i64(slot), i64(4_564_846))
+	memory_expect_least_rest(t, needs, 13_056_000)
 	plan := server_memory_plan(1 << 30, needs)
 	lendable := int((1 << 30 - fixed) / 100 * SERVER_QUIC_STREAM_SHARE_PERCENT / 1280)
-	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_STREAM].count, lendable + 1000 * 5)
-	rings := int((1 << 30 - fixed) / 100 * SERVER_QUIC_RING_SHARE_PERCENT / 8256)
-	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_RING].count, rings + 1000)
+	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_STREAM].count, lendable)
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_FLIGHT].count, 63)
 	when ODIN_ARCH != .amd64 {
-		testing.expect_value(t, lendable, 78_399)
-		testing.expect_value(t, rings, 2_430)
-		testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_EXTENSION].count, 439)
-	}
-}
-
-@(test)
-server_memory_shape_takes_the_resident_part_from_the_h3_settings :: proc(t: ^testing.T) {
-	Settings_Case :: struct {
-		http3:    H3_Server_Config,
-		resident: quic.Stream_Resident,
-		added:    i64,
-	}
-	S :: H3_Server_Config{resident_window_bytes = 4 * 1024, resident_request_streams = 1, resident_uni_streams = 4}
-	M :: H3_Server_Config{resident_window_bytes = 15 * 1024, resident_request_streams = 9, resident_uni_streams = 4}
-	L :: H3_Server_Config{resident_window_bytes = 256 * 1024, resident_request_streams = 100, resident_uni_streams = 16}
-	today := memory_pin_shape({})
-	testing.expect_value(t, today.h3_resident, quic.Stream_Resident{})
-	leased := M
-	leased.max_window_bytes = 4 * 1024 * 1024
-	floored := M
-	floored.send_floor_blocks = 4
-	for entry in ([]Settings_Case {
-		{S, {blocks = 14, ring_groups = 2}, 19_776},
-		{M, {blocks = 41, ring_groups = 4}, 70_848},
-		{L, {blocks = 488, ring_groups = 30}, 903_360},
-		{leased, {blocks = 41, ring_groups = 4}, 70_848},
-		{{send_floor_blocks = 1}, {send_blocks = 1}, 1_280},
-		{{send_floor_blocks = 4}, {send_blocks = 4}, 5_120},
-		{floored, {blocks = 41, ring_groups = 4, send_blocks = 4}, 70_848 + 5_120},
-	}) {
-		needs := memory_pin_shape(entry.http3)
-		testing.expect_value(t, needs.h3_resident, entry.resident)
-		testing.expect_value(t, server_memory_fixed(needs), server_memory_fixed(today) + 1000 * entry.added)
-		memory_expect_least_rest(t, needs, 11_424_000)
-		own := quic.stream_resident_bytes(entry.resident, http3.SEND_STREAM_WINDOW, http3.RECEIVE_STREAM_WINDOW)
-		testing.expect_value(t, server_h3_slot_bytes(needs), server_h3_connection_bytes() + own)
-	}
-
-	for refused in ([]H3_Server_Config {
-		{resident_window_bytes = 15 * 1024},
-		{max_window_bytes = 1024 * 1024},
-		{send_floor_blocks = -1},
-	}) {
-		testing.expect_value(t, memory_pin_shape(refused).h3_resident, quic.Stream_Resident{})
-	}
-
-	without := Server_Config{protocols = {.HTTP1}, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, http3 = M}
-	testing.expect_value(t, server_memory_shape(without, 4).h3_resident, quic.Stream_Resident{})
-}
-
-@(test)
-server_memory_plan_carves_the_resident_part_of_each_h3_connection :: proc(t: ^testing.T) {
-	Resident_Case :: struct {
-		resident: quic.Stream_Resident,
-		added:    i64,
-	}
-	LIMIT :: i64(2) << 30
-	today := memory_pin_shape({})
-	ring := quic.stream_ring_bytes(http3.SEND_STREAM_WINDOW, http3.RECEIVE_STREAM_WINDOW)
-	extension_bytes := server_quic_extension_bytes()
-	testing.expect_value(t, extension_bytes, 45_696)
-	for entry in ([]Resident_Case {
-		{{}, 0},
-		{{blocks = 14, ring_groups = 2}, 19_776},
-		{{blocks = 41, ring_groups = 4}, 70_848},
-		{{blocks = 488, ring_groups = 30}, 903_360},
-	}) {
-		needs := today
-		needs.h3_resident = entry.resident
-		own := quic.stream_resident_bytes(
-			entry.resident,
-			http3.SEND_STREAM_WINDOW,
-			http3.RECEIVE_STREAM_WINDOW,
-		)
-		blocks, ring_groups := quic.stream_store_floor(entry.resident)
-		floor := i64(blocks) * quic.STREAM_STORE_STRIDE + i64(ring_groups) * i64(ring)
-		added := i64(own) + floor - (5 * quic.STREAM_STORE_STRIDE + i64(ring))
-		testing.expect_value(t, added, entry.added)
-		testing.expect_value(t, server_h3_slot_bytes(needs), server_h3_connection_bytes() + own)
-		fixed := server_memory_fixed(needs)
-		testing.expect_value(t, fixed, server_memory_fixed(today) + 1000 * added)
-		required := server_memory_required(needs)
-		memory_expect_least_rest(t, needs, 11_424_000)
-		testing.expect_value(t, server_memory_plan(required - 1, needs).shortfall_bytes, i64(1))
-		plan := server_memory_plan(LIMIT, needs)
-		testing.expect_value(t, plan.shortfall_bytes, i64(0))
-		testing.expect_value(t, plan.specs[SERVER_POOL_H3_CONNECTION].count, 1000)
-		testing.expect_value(t, plan.specs[SERVER_POOL_H3_CONNECTION].stride, server_h3_slot_bytes(needs))
-		rest := server_memory_rest(LIMIT, needs)
-		testing.expect(t, rest > 0 && rest <= LIMIT - fixed, "the pools' part")
-		lendable := int(rest / 100 * SERVER_QUIC_STREAM_SHARE_PERCENT / quic.STREAM_STORE_STRIDE)
-		testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_STREAM].count, lendable + 1000 * blocks)
-		rings := int(rest / 100 * SERVER_QUIC_RING_SHARE_PERCENT / i64(ring))
-		testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_RING].count, rings + 1000 * ring_groups)
-		extensions := int(rest / 100 * SERVER_QUIC_EXTENSION_SHARE_PERCENT / i64(extension_bytes))
-		testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_EXTENSION].count, extensions)
-		carved, valid := budget.memory_plan_carved_bytes({specs = plan.specs[:]})
-		testing.expect(t, valid, "laid out")
-		testing.expect(t, carved + 4 * SERVER_WORKER_FIXED_BYTES <= LIMIT, "the plan passed its limit")
+		testing.expect_value(t, lendable, 95_357)
+		testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_EXTENSION].count, 389)
 	}
 }
 

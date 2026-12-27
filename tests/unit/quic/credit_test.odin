@@ -1,565 +1,598 @@
 package quic
 
-import "core:mem"
 import "core:testing"
 import "shared:async/budget"
 
-Credit_Fixture :: struct {
-	store:   Resident_Store,
-	windows: Stream_Windows,
-	memory:  []u8,
-	stats:   Credit_Stats,
-	c:       ^Connection,
-}
-
-CREDIT_WINDOW :: 4096
-CREDIT_STREAMS :: [2]u64{1, 4}
-CREDIT_RESIDENT :: Stream_Resident{blocks = 14, ring_groups = 2}
-
-credit_fixture :: proc(
-	f: ^Credit_Fixture,
-	resident: Stream_Resident,
-	blocks, rings: int,
-	extensions := 0,
-) {
-	f.windows = {
-		send      = 4096,
-		recv      = 4096,
-		allocator = mem.panic_allocator(),
-		resident  = resident,
-	}
-	resident_store_init(&f.store, &f.windows, blocks, rings, extensions)
-	f.memory = resident_memory(&f.windows)
-	f.c = new(Connection)
-}
-
-credit_fixture_destroy :: proc(f: ^Credit_Fixture) {
-	free(f.c)
-	_ = mem.free_bytes(f.memory)
-	resident_store_destroy(&f.store)
-}
+CREDIT_WINDOW :: 16 * POOL_BLOCK
+CREDIT_STREAM :: CREDIT_WINDOW / 2
+CREDIT_SPARE :: CREDIT_WINDOW / CREDIT_SPARE_PART
+CREDIT_MOST :: 4 * CREDIT_WINDOW
 
 credit_setup :: proc(
-	f: ^Credit_Fixture,
-	window: u64,
-	streams: [2]u64,
-	lease := Credit_Limits{},
+	f: ^Store_Fixture,
+	start: Credit_Limits,
+	most := Credit_Limits{},
 	local_uni: u64 = 0,
 ) -> Connection_Error {
-	credit, valid := credit_begin(window, streams, lease, f.windows.resident, local_uni)
+	credit, valid := credit_begin(start, most, local_uni)
 
 	if !valid {
 		return .Invalid
 	}
 
-	e := pool_setup(f.c, f.windows, window, streams)
+	e := pool_setup(f.c, f.windows, start.window)
 
 	if e == .None {
-		f.c.recv_streams = streams
+		f.c.initialized = true
+		f.c.phase = .Established
+		f.c.recv_streams = start.streams
 		f.c.credit = credit
-		f.c.credit.stats = &f.stats
+		f.c.credit.refused_packets = &f.refused
 		f.c.raise_stream_limits = true
-		f.c.model.recv_max_data = window
+		f.c.model.recv_max_data = start.window
+		f.c.model.max_stream_data_recv = start.stream_window
 	}
 
 	return e
 }
 
-@(test)
-credit_need_is_a_block_a_kilobyte_and_two_a_stream :: proc(t: ^testing.T) {
-	testing.expect_value(t, credit_need(0, 0), 0)
-	testing.expect_value(t, credit_need(1, 0), 1)
-	testing.expect_value(t, credit_need(1024, 0), 1)
-	testing.expect_value(t, credit_need(1025, 1), 4)
-	testing.expect_value(t, credit_need(4 * 1024, 1 + 4), 14)
-	testing.expect_value(t, credit_need(15 * 1024, 9 + 4), 41)
-	testing.expect_value(t, credit_need(256 * 1024, 100 + 16), 488)
-	testing.expect_value(t, credit_need(4 << 20, 100 + 16), 4328)
+credit_test_read :: proc(c: ^Connection, n: int) {
+	c.credit.delivered += u64(n)
+	_ = recovery_receive_grant(&c.model, u64(n))
+	credit_read(c)
+}
+
+credit_test_earn :: proc(c: ^Connection) {
+	c.credit.delivered = CREDIT_MOST
+}
+
+credit_test_take :: proc(t: ^testing.T, f: ^Store_Fixture, blocks: [][^]u8) {
+	for &block in blocks {
+		failed: budget.Error
+		block, failed = budget.block_take(&f.blocks)
+		testing.expect(t, failed == nil)
+	}
+}
+
+credit_test_give :: proc(f: ^Store_Fixture, blocks: [][^]u8) {
+	for block in blocks {
+		budget.block_give(&f.blocks, block)
+	}
 }
 
 @(test)
 credit_stream_limits_are_one_number_or_one_a_kind :: proc(t: ^testing.T) {
-	limits, valid := credit_stream_limits({}, 32)
-	testing.expect(t, valid && limits == [2]u64{32, 32})
-	limits, valid = credit_stream_limits({1, 4}, 32)
-	testing.expect(t, valid && limits == [2]u64{1, 4})
-	limits, valid = credit_stream_limits({0, 4}, 32)
-	testing.expect(t, valid && limits == [2]u64{0, 4})
-	_, valid = credit_stream_limits({33, 4}, 32)
-	testing.expect(t, !valid, "more request streams than the limit")
-	_, valid = credit_stream_limits({1, 33}, 32)
-	testing.expect(t, !valid, "more unidirectional streams than the limit")
+	limits, valid := credit_stream_limits({}, 16)
+	testing.expect(t, valid && limits == {16, 16}, "one number is for both kinds")
+	limits, valid = credit_stream_limits({9, 4}, 9)
+	testing.expect(t, valid && limits == {9, 4})
+	limits, valid = credit_stream_limits({9, 0}, 9)
+	testing.expect(t, valid && limits == {9, 0}, "no stream of one kind")
+	_, valid = credit_stream_limits({9, 4}, 8)
+	testing.expect(t, !valid, "more request streams than the connection allows")
+	_, valid = credit_stream_limits({4, 9}, 8)
+	testing.expect(t, !valid, "more unidirectional streams than the connection allows")
 }
 
 @(test)
-credit_setup_refuses_credit_it_holds_no_blocks_for :: proc(t: ^testing.T) {
-	f: Credit_Fixture
-	credit_fixture(&f, {blocks = 22, ring_groups = 2}, 16, 3)
-	defer credit_fixture_destroy(&f)
+credit_begins_with_limits_that_grow :: proc(t: ^testing.T) {
+	Case :: struct {
+		start, most: Credit_Limits,
+		local_uni:   u64,
+		valid:       bool,
+		why:         string,
+	}
 
-	testing.expect_value(t, credit_setup(&f, 12 * 1024 + 1, CREDIT_STREAMS), Connection_Error.Invalid)
-	testing.expect_value(t, credit_setup(&f, CREDIT_WINDOW, {5, 4}), Connection_Error.Invalid)
-	testing.expect_value(t, credit_setup(&f, 0, {8, 4}), Connection_Error.Invalid)
-	testing.expect_value(t, credit_setup(&f, CREDIT_WINDOW, {1, 8}), Connection_Error.Invalid)
-	testing.expect_value(t, credit_setup(&f, CREDIT_WINDOW, {200, 4}), Connection_Error.Invalid)
-	testing.expect(t, mem.check_zero(f.memory), "a refused setup wrote to the memory")
-	testing.expect_value(t, credit_setup(&f, 12 * 1024, CREDIT_STREAMS), Connection_Error.None)
-	testing.expect_value(t, f.c.streams.quota[.Recv], 0)
-	testing.expect(t, credit_backed(f.c) && credit_covered(f.c))
-	pool_release(f.c)
-	testing.expect_value(t, credit_setup(&f, CREDIT_WINDOW, {4, 4}), Connection_Error.None)
-	testing.expect(t, credit_covered(f.c))
-	pool_release(f.c)
+	for item in ([]Case {
+		{{4096, 512, {4, 4}}, {}, 0, true, "limits that stay"},
+		{{4096, 512, {100, 16}}, {}, 3, true, "more streams than records, as a promise"},
+		{{4096, 512, {9, 4}}, {8192, 1024, {100, 4}}, 3, true, "windows and requests that grow"},
+		{{4096, 512, {100, 16}}, {window = 8192}, 3, true, "a window that grows alone"},
+		{{4096, 512, {100, 16}}, {stream_window = 1024}, 3, true, "a stream's window that grows alone"},
+		{{4096, 512, {9, 4}}, {window = 4095}, 0, false, "a largest window under the first"},
+		{{4096, 512, {9, 4}}, {window = 1 << 62}, 0, false, "a window past the largest offset"},
+		{{4096, 512, {9, 4}}, {stream_window = 511}, 0, false, "a stream's largest window under the first"},
+		{{4096, 512, {9, 4}}, {stream_window = 1 << 62}, 0, false, "a stream's window past the largest offset"},
+		{{4096, 512, {9, 4}}, {streams = {8, 0}}, 0, false, "fewer requests than at the start"},
+		{{4096, 512, {9, 4}}, {streams = {CONNECTION_STREAMS + 1, 0}}, 0, false, "more than the records"},
+		{{4096, 512, {10, 4}}, {streams = {100, 0}}, 3, false, "a start past the resident records"},
+		{{4096, 512, {4, 4}}, {}, CONNECTION_STREAMS + 1, false, "more local streams than records"},
+	}) {
+		credit, valid := credit_begin(item.start, item.most, item.local_uni)
+		testing.expectf(t, valid == item.valid, "%s", item.why)
+
+		if valid {
+			stream_window := max(item.most.stream_window, item.start.stream_window)
+			testing.expect_value(t, credit.window, item.start.window)
+			testing.expect_value(t, credit.start, item.start)
+			testing.expect_value(t, credit.most.window, max(item.most.window, item.start.window))
+			testing.expect_value(t, credit.most.stream_window, stream_window)
+			testing.expect_value(t, credit.most.streams[1], item.start.streams[1])
+		}
+	}
 }
 
 @(test)
-credit_counts_the_streams_that_may_hold_octets :: proc(t: ^testing.T) {
-	f: Credit_Fixture
-	credit_fixture(&f, {blocks = 30, ring_groups = 4}, 16, 3)
-	defer credit_fixture_destroy(&f)
-	c := f.c
+credit_counts_the_records_its_streams_may_need :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
 	c.role = .Server
-	testing.expect_value(t, credit_setup(&f, CREDIT_WINDOW, {4, 4}), Connection_Error.None)
-	defer pool_release(c)
-
-	testing.expect_value(t, credit_receivers(c), 8)
+	c.recv_streams = {4, 4}
 	testing.expect_value(t, credit_records(c), 8)
 	c.opened = {3, 1, 4, 3}
-	testing.expect_value(t, credit_receivers(c), 9)
 	testing.expect_value(t, credit_records(c), 12)
 	c.credit.reaped = {2, 1, 1, 2}
-	testing.expect_value(t, credit_receivers(c), 2 + 3 + 0)
 	testing.expect_value(t, credit_records(c), 2 + 3 + 0 + 1)
-	c.recv_streams = {6, 5}
-	testing.expect_value(t, credit_receivers(c), 4 + 4 + 0)
+	c.credit.reaped = {}
+	c.opened = {}
+	c.credit.local_uni = 3
+	testing.expect_value(t, credit_records(c), 8 + 3)
 
 	c.role = .Client
-	c.credit.reaped = {}
+	c.credit.local_uni = 0
 	c.opened = {2, 0, 3, 0}
-	c.recv_streams = {4, 4}
-	testing.expect_value(t, credit_receivers(c), 8 + 2)
 	testing.expect_value(t, credit_records(c), 8 + 2 + 3)
-	c.role = .Server
-	c.opened = {}
 }
 
 @(test)
-credit_refuses_a_local_stream_it_cannot_cover :: proc(t: ^testing.T) {
-	f: Credit_Fixture
-	credit_fixture(&f, {blocks = 16, ring_groups = 2}, 16, 3)
-	defer credit_fixture_destroy(&f)
+credit_window_follows_what_its_share_of_the_free_store_holds :: proc(t: ^testing.T) {
+	SHARE :: 80
+	BLOCKS :: SHARE * STREAM_STORE_SHARE
+	WINDOW :: SHARE * POOL_BLOCK / 4 * 3
+	f: Store_Fixture
+	store_fixture(&f, BLOCKS)
+	defer store_fixture_destroy(&f)
 	c := f.c
-	c.role = .Server
-	testing.expect_value(t, credit_setup(&f, CREDIT_WINDOW, CREDIT_STREAMS), Connection_Error.None)
+	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, {4, 4}}, Credit_Limits{window = CREDIT_MOST}
+	testing.expect_value(t, credit_setup(&f, start, most), Connection_Error.None)
 	defer pool_release(c)
-
-	for stream in 0 ..< 3 {
-		buf, e := open_local(c, u64(stream) << 2 | 3)
-		testing.expect(t, e == .None && buf != nil, "a unidirectional stream of its own")
-	}
-
-	testing.expect_value(t, credit_records(c), 8)
-	_, e := open_local(c, 3 << 2 | 3)
-	testing.expect_value(t, e, Connection_Error.Capacity)
-	testing.expect_value(t, c.opened[3], u64(3))
-	testing.expect(t, credit_covered(c))
-
-	c.credit.reaped[3] = 1
-	bidi, opened := open_local(c, 1)
-	testing.expect(t, opened == .None && bidi != nil, "a stream of its own the two spare blocks cover")
-	testing.expect_value(t, credit_receivers(c), 6)
-	_, e = open_local(c, 1 << 2 | 1)
-	testing.expect_value(t, e, Connection_Error.Capacity)
-	testing.expect(t, credit_covered(c))
-	c.credit.reaped[3] = 0
-
-	plain := new(Connection)
-	defer free(plain)
-	pool_small(plain, context.allocator)
-	defer pool_release(plain)
-	plain.role = .Server
-	testing.expect(t, !credit_backed(plain) && credit_covered(plain))
-
-	for stream in 0 ..< STREAM_RESIDENT {
-		_, plain_error := open_local(plain, u64(stream) << 2 | 3)
-		testing.expect_value(t, plain_error, Connection_Error.None)
-	}
-}
-
-@(test)
-credit_blocks_of_the_store_never_reach_the_receive_side :: proc(t: ^testing.T) {
-	f: Credit_Fixture
-	credit_fixture(&f, CREDIT_RESIDENT, 48, 3)
-	defer credit_fixture_destroy(&f)
-	c := f.c
-	testing.expect_value(t, credit_setup(&f, CREDIT_WINDOW, CREDIT_STREAMS), Connection_Error.None)
-	defer pool_release(c)
-	p := &c.streams
-	a := &c.bufs[0]
-	a.used = true
-
-	for _ in 0 ..< CREDIT_RESIDENT.blocks {
-		testing.expect(t, pool_take(p, .Recv, true) != 0)
-	}
-
-	testing.expect_value(t, pool_take(p, .Recv, true), u32(0))
-	testing.expect_value(t, pool_take(p, .Recv), u32(0))
-	testing.expect_value(t, budget.block_pool_out(&f.store.blocks), 0)
-	sent := pool_take(p, .Send)
-	testing.expect(t, sent != 0 && !pool_owns(p, sent), "the send side took a block of the connection's own")
-	testing.expect_value(t, budget.block_pool_out(&f.store.blocks), 1)
-	pool_give(p, .Send, sent, 0)
-	testing.expect_value(t, budget.block_pool_out(&f.store.blocks), 0)
-	testing.expect_value(t, p.reserve_n, 0)
-
-	for index in 0 ..< CREDIT_RESIDENT.blocks {
-		pool_give(p, .Recv, u32(p.store.blocks + 1 + index), 0)
-	}
-
-	testing.expect_value(t, p.reserve_n, CREDIT_RESIDENT.blocks)
-	sent = pool_take(p, .Send)
-	testing.expect(t, sent != 0 && !pool_owns(p, sent), "the send side took from the reserve")
-	testing.expect_value(t, p.reserve_n, CREDIT_RESIDENT.blocks)
-	pool_give(p, .Send, sent, 0)
-}
-
-CREDIT_SRTT :: 100_000 * MICROS
-CREDIT_LEASE :: Credit_Limits{window = 4 * CREDIT_WINDOW}
-
-credit_test_read :: proc(c: ^Connection, n: int, after: i64) {
-	c.model.clock += after
-	_ = recovery_receive_grant(&c.model, u64(n))
-	credit_read(c, n)
-	credit_settle(c)
-}
-
-credit_test_paced :: proc(f: ^Credit_Fixture, lease: Credit_Limits) -> Connection_Error {
-	e := credit_setup(f, CREDIT_WINDOW, CREDIT_STREAMS, lease)
-	f.c.model.has_first_rtt = true
-	f.c.model.smoothed_rtt = CREDIT_SRTT
-
-	return e
-}
-
-@(test)
-credit_begin_takes_a_lease_only_past_a_resident_part :: proc(t: ^testing.T) {
-	credit, valid := credit_begin(CREDIT_WINDOW, {1000, 4}, {}, {})
-	testing.expect(t, valid, "a connection without a resident part and without a lease")
-	testing.expect_value(t, credit.limit, Credit_Limits{CREDIT_WINDOW, {1000, 4}})
-	testing.expect_value(t, credit.floor, credit.limit)
-	_, valid = credit_begin(CREDIT_WINDOW, CREDIT_STREAMS, CREDIT_LEASE, {})
-	testing.expect(t, !valid, "a lease without a resident part")
-	credit, valid = credit_begin(CREDIT_WINDOW, CREDIT_STREAMS, CREDIT_LEASE, CREDIT_RESIDENT)
-	testing.expect(t, valid)
-	testing.expect_value(t, credit.window, u64(CREDIT_WINDOW))
-	testing.expect_value(t, credit.floor, Credit_Limits{CREDIT_WINDOW, CREDIT_STREAMS})
-	testing.expect_value(t, credit.limit, Credit_Limits{4 * CREDIT_WINDOW, CREDIT_STREAMS})
-	credit, valid = credit_begin(CREDIT_WINDOW, CREDIT_STREAMS, {streams = {9, 0}}, CREDIT_RESIDENT)
-	testing.expect(t, valid)
-	testing.expect_value(t, credit.limit, Credit_Limits{CREDIT_WINDOW, {9, 4}})
-	_, valid = credit_begin(CREDIT_WINDOW, CREDIT_STREAMS, {window = CREDIT_WINDOW - 1}, CREDIT_RESIDENT)
-	testing.expect(t, !valid, "a lease below the resident window")
-	_, valid = credit_begin(CREDIT_WINDOW, {4, 4}, {streams = {3, 0}}, CREDIT_RESIDENT)
-	testing.expect(t, !valid, "a lease below the resident streams")
-	_, valid = credit_begin(
-		CREDIT_WINDOW,
-		CREDIT_STREAMS,
-		{streams = {CONNECTION_STREAMS + 1, 0}},
-		CREDIT_RESIDENT,
-	)
-	testing.expect(t, !valid, "more streams than a connection has records")
-	_, valid = credit_begin(CREDIT_WINDOW, CREDIT_STREAMS, {window = 1 << 62}, CREDIT_RESIDENT)
-	testing.expect(t, !valid, "a window no limit can carry")
-}
-
-@(test)
-credit_window_doubles_after_a_fast_round_and_halves_after_a_slow_one :: proc(t: ^testing.T) {
-	K :: 1024
-	half := u64(8 * K + 1)
-	testing.expect_value(t, credit_window_next(16 * K, half, 2 * CREDIT_SRTT, CREDIT_SRTT, 16 * K, 64 * K), 32 * K)
-	slower := 2 * CREDIT_SRTT + CREDIT_SRTT / 100
-	testing.expect_value(t, credit_window_next(16 * K, half, slower, CREDIT_SRTT, 16 * K, 64 * K), 16 * K)
-	testing.expect_value(t, credit_window_next(16 * K, 16 * K, 4 * CREDIT_SRTT - 1, CREDIT_SRTT, 16 * K, 64 * K), 32 * K)
-	testing.expect_value(t, credit_window_next(16 * K, 16 * K, 4 * CREDIT_SRTT, CREDIT_SRTT, 16 * K, 64 * K), 16 * K)
-	testing.expect_value(t, credit_window_next(48 * K, 48 * K, 0, CREDIT_SRTT, 16 * K, 64 * K), 64 * K)
-	testing.expect_value(t, credit_window_next(64 * K, 64 * K, 0, CREDIT_SRTT, 16 * K, 64 * K), 64 * K)
-	testing.expect_value(t, credit_window_next(64 * K, 64 * K, 16 * CREDIT_SRTT, CREDIT_SRTT, 16 * K, 64 * K), 64 * K)
-	testing.expect_value(t, credit_window_next(64 * K, 64 * K, 16 * CREDIT_SRTT + 1, CREDIT_SRTT, 16 * K, 64 * K), 32 * K)
-	testing.expect_value(t, credit_window_next(24 * K, 24 * K, 17 * CREDIT_SRTT, CREDIT_SRTT, 16 * K, 64 * K), 16 * K)
-	testing.expect_value(t, credit_window_next(16 * K, 16 * K, 17 * CREDIT_SRTT, CREDIT_SRTT, 16 * K, 64 * K), 16 * K)
-	testing.expect_value(t, credit_window_next(1 << 30, 1 << 30, max(i64), 1, 1 << 20, 1 << 30), 1 << 29)
-	testing.expect_value(t, credit_window_next(1 << 29, 1 << 30, 1, max(i64), 1 << 20, 1 << 30), 1 << 30)
-	testing.expect_value(t, credit_window_next(16 * K, 16 * K, -5, CREDIT_SRTT, 16 * K, 64 * K), 32 * K)
-}
-
-@(test)
-credit_a_fast_round_doubles_the_window_on_blocks_it_is_lent :: proc(t: ^testing.T) {
-	f: Credit_Fixture
-	credit_fixture(&f, CREDIT_RESIDENT, 48, 3)
-	defer credit_fixture_destroy(&f)
-	c := f.c
-	c.role = .Server
-	testing.expect_value(t, credit_test_paced(&f, CREDIT_LEASE), Connection_Error.None)
-	defer pool_release(c)
-	p := &c.streams
-
-	credit_test_read(c, CREDIT_WINDOW / 2, CREDIT_SRTT / 100)
 	testing.expect_value(t, c.credit.window, u64(CREDIT_WINDOW))
-	testing.expect_value(t, c.credit.round_read, u64(CREDIT_WINDOW / 2))
-	testing.expect_value(t, p.lent, 0)
-	credit_test_read(c, 1, 0)
-	testing.expect_value(t, c.credit.window, u64(2 * CREDIT_WINDOW))
-	testing.expect_value(t, c.credit.round_read, u64(0))
-	testing.expect_value(t, c.credit.round_at, c.model.clock)
-	testing.expect_value(t, p.lent, 4)
-	testing.expect_value(t, p.lease_n, 4)
-	testing.expect_value(t, budget.block_pool_out(&f.store.blocks), 4)
-	testing.expect_value(t, c.model.recv_max_data, u64(CREDIT_WINDOW + CREDIT_WINDOW / 2 + 1 + CREDIT_WINDOW))
-	testing.expect(t, c.max_data_dirty, "a larger window was not announced")
-	testing.expect(t, credit_covered(c))
-	testing.expect_value(t, f.stats, Credit_Stats{refused = 0, lent = 4})
+	credit_test_earn(c)
+	read: u64
 
-	credit_test_read(c, CREDIT_WINDOW + 1, CREDIT_SRTT)
-	testing.expect_value(t, c.credit.window, u64(4 * CREDIT_WINDOW))
-	testing.expect_value(t, p.lent, 12)
-	testing.expect_value(t, budget.block_pool_out(&f.store.blocks), 12)
-	testing.expect(t, credit_covered(c))
-
-	limit := c.model.recv_max_data
-	credit_test_read(c, 2 * CREDIT_WINDOW + 1, CREDIT_SRTT)
-	testing.expect_value(t, c.credit.window, u64(4 * CREDIT_WINDOW))
-	testing.expect_value(t, c.model.recv_max_data, limit + 2 * CREDIT_WINDOW + 1)
-	testing.expect_value(t, p.lent, 12)
-	testing.expect_value(t, f.stats, Credit_Stats{refused = 0, lent = 12})
-
-	taken: [CREDIT_RESIDENT.blocks + 12]u32
-
-	for &entry in taken {
-		entry = pool_take(p, .Recv, true)
-		testing.expect(t, entry != 0, "a block the window counts on")
+	follows :: proc(t: ^testing.T, c: ^Connection, read: ^u64, n: int, window, withheld: u64) {
+		limit := c.model.recv_max_data
+		read^ += u64(n)
+		credit_test_read(c, n)
+		testing.expect_value(t, c.credit.window, window)
+		testing.expect_value(t, c.model.recv_withheld, withheld)
+		testing.expect_value(t, c.model.recv_max_data, read^ + window + withheld)
+		testing.expect(t, c.model.recv_max_data >= limit, "a limit the peer holds went down")
 	}
 
-	testing.expect_value(t, pool_take(p, .Recv, true), u32(0))
-	testing.expect_value(t, budget.block_pool_out(&f.store.blocks), 12)
+	follows(t, c, &read, 10, WINDOW, 0)
+	testing.expect(t, c.max_data_dirty, "more than half a window to announce")
+	c.max_data_dirty = false
+	c.max_data_sent = c.model.recv_max_data
 
-	for entry in taken {
-		pool_give(p, .Recv, entry, 0)
-	}
+	blocks: [BLOCKS][^]u8
+	half := blocks[:BLOCKS / 2]
+	credit_test_take(t, &f, half)
+	follows(t, c, &read, 10, WINDOW / 2, WINDOW / 2)
+	follows(t, c, &read, WINDOW / 2, WINDOW / 2, 0)
+	testing.expect(t, !c.max_data_dirty, "credit is taken back by not granting it again")
 
-	testing.expect_value(t, p.reserve_n, CREDIT_RESIDENT.blocks)
-	testing.expect_value(t, p.lease_n, 12)
+	rest := blocks[BLOCKS / 2:]
+	credit_test_take(t, &f, rest)
+	follows(t, c, &read, 1, CREDIT_WINDOW, WINDOW / 2 - CREDIT_WINDOW)
+
+	credit_test_give(&f, rest)
+	credit_test_give(&f, half)
+	follows(t, c, &read, 1, WINDOW, 0)
+	testing.expect(t, c.max_data_dirty, "the window is back, and the peer is told")
 }
 
 @(test)
-credit_an_empty_store_leaves_the_window_and_the_connection_as_they_are :: proc(t: ^testing.T) {
-	f: Credit_Fixture
-	credit_fixture(&f, CREDIT_RESIDENT, 8, 3)
-	defer credit_fixture_destroy(&f)
+credit_window_grows_by_twice_what_was_delivered_in_order :: proc(t: ^testing.T) {
+	STEP :: CREDIT_WINDOW / 16
+	f: Store_Fixture
+	store_fixture(&f, 100 * STREAM_STORE_SHARE)
+	defer store_fixture_destroy(&f)
 	c := f.c
-	c.role = .Server
-	testing.expect_value(t, credit_test_paced(&f, CREDIT_LEASE), Connection_Error.None)
+	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, {4, 4}}, Credit_Limits{window = CREDIT_MOST}
+	testing.expect_value(t, credit_setup(&f, start, most), Connection_Error.None)
 	defer pool_release(c)
-	p := &c.streams
-	others: [5][^]u8
+	read := 0
 
-	for &block in others {
-		taken, failed := budget.block_take(&f.store.blocks)
-		testing.expect(t, failed == nil)
-		block = taken
+	for c.credit.window < CREDIT_MOST {
+		c.model.recv_data += STEP
+		read += STEP
+		credit_test_read(c, STEP)
+		testing.expect_value(t, c.credit.window, min(u64(CREDIT_WINDOW + 2 * read), CREDIT_MOST))
+		testing.expect_value(t, credit_unread(c), u64(0))
 	}
 
-	credit_test_read(c, CREDIT_WINDOW, CREDIT_SRTT)
-	testing.expect_value(t, c.credit.window, u64(CREDIT_WINDOW))
-	testing.expect_value(t, c.model.recv_max_data, u64(2 * CREDIT_WINDOW))
-	testing.expect_value(t, c.model.recv_withheld, u64(0))
-	testing.expect_value(t, p.lent, 0)
-	testing.expect_value(t, budget.block_pool_out(&f.store.blocks), 5)
-	testing.expect_value(t, f.stats, Credit_Stats{refused = 1, lent = 0})
-	testing.expect(t, !c.max_data_dirty, "a refused lease announced a limit")
-	testing.expect(t, c.reason == "" && !c.model.closed, "a refused lease closed the connection")
-	testing.expect_value(t, c.credit.round_read, u64(0))
-	testing.expect(t, credit_covered(c))
-
-	credit_test_read(c, CREDIT_WINDOW, CREDIT_SRTT)
-	testing.expect_value(t, c.credit.window, u64(CREDIT_WINDOW))
-	testing.expect_value(t, f.stats, Credit_Stats{refused = 2, lent = 0})
-
-	budget.block_give(&f.store.blocks, others[0])
-	credit_test_read(c, CREDIT_WINDOW, CREDIT_SRTT)
-	testing.expect_value(t, c.credit.window, u64(2 * CREDIT_WINDOW))
-	testing.expect_value(t, p.lent, 4)
-	testing.expect_value(t, f.stats, Credit_Stats{refused = 2, lent = 4})
-	testing.expect_value(t, budget.block_pool_out(&f.store.blocks), 8)
-
-	for block in others[1:] {
-		budget.block_give(&f.store.blocks, block)
-	}
+	testing.expect_value(t, read, (CREDIT_MOST - CREDIT_WINDOW) / 2)
+	credit_test_read(c, STEP)
+	testing.expect_value(t, c.credit.window, u64(CREDIT_MOST))
 }
 
 @(test)
-credit_a_slow_round_halves_the_window_and_the_blocks_return :: proc(t: ^testing.T) {
-	f: Credit_Fixture
-	credit_fixture(&f, CREDIT_RESIDENT, 48, 3)
-	defer credit_fixture_destroy(&f)
+credit_octets_beyond_a_gap_earn_nothing :: proc(t: ^testing.T) {
+	f: Store_Fixture
+	store_fixture(&f, 100 * STREAM_STORE_SHARE)
+	defer store_fixture_destroy(&f)
 	c := f.c
 	c.role = .Server
-	testing.expect_value(t, credit_test_paced(&f, CREDIT_LEASE), Connection_Error.None)
+	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, {4, 4}}, Credit_Limits{window = CREDIT_MOST}
+	testing.expect_value(t, credit_setup(&f, start, most), Connection_Error.None)
 	defer pool_release(c)
-	p := &c.streams
-	credit_test_read(c, CREDIT_WINDOW, CREDIT_SRTT)
-	credit_test_read(c, 2 * CREDIT_WINDOW, CREDIT_SRTT)
-	testing.expect_value(t, c.credit.window, u64(4 * CREDIT_WINDOW))
-	testing.expect_value(t, p.lent, 12)
 
-	held: [6]u32
+	c.model.recv_data = CREDIT_WINDOW
+	credit_stored(c)
+	testing.expect_value(t, c.credit.window, u64(CREDIT_WINDOW))
+	testing.expect_value(t, c.model.recv_max_data, u64(CREDIT_WINDOW))
+	testing.expect(t, !c.max_data_dirty, "a peer that filled its first window was lent more")
 
-	for &entry in held {
-		entry = pool_take(p, .Recv, true)
-	}
-
-	for &entry in held[:2] {
-		pool_give(p, .Recv, entry, 0)
-		entry = 0
-	}
-
-	limit := c.model.recv_max_data
-	credit_test_read(c, 4 * CREDIT_WINDOW, 8 * CREDIT_SRTT)
-	testing.expect_value(t, c.credit.window, u64(4 * CREDIT_WINDOW))
-	testing.expect_value(t, c.model.recv_max_data, limit + 4 * CREDIT_WINDOW)
+	_ = recovery_receive_grant(&c.model, CREDIT_WINDOW)
+	testing.expect_value(t, credit_unread(c), u64(0))
+	c.model.recv_data += CREDIT_WINDOW
+	credit_stored(c)
+	testing.expect_value(t, c.credit.window, u64(CREDIT_WINDOW))
 	testing.expect_value(t, c.model.recv_withheld, u64(0))
 
-	limit = c.model.recv_max_data
-	credit_test_read(c, 4 * CREDIT_WINDOW, 16 * CREDIT_SRTT + 1)
-	testing.expect_value(t, c.credit.window, u64(2 * CREDIT_WINDOW))
-	testing.expect_value(t, c.model.recv_withheld, u64(2 * CREDIT_WINDOW))
-	testing.expect_value(t, credit_outstanding(c), u64(4 * CREDIT_WINDOW))
-	testing.expect_value(t, c.model.recv_max_data, limit + 4 * CREDIT_WINDOW)
-	testing.expect_value(t, p.lent, 12)
-	testing.expect_value(t, budget.block_pool_out(&f.store.blocks), 12)
+	c.credit.delivered = CREDIT_SPARE / 2
+	credit_spare(c)
+	testing.expect_value(t, c.model.recv_withheld, u64(CREDIT_SPARE))
+	testing.expect_value(t, credit_room(c), u64(0))
+	testing.expect(t, c.max_data_dirty, "what was delivered did not earn the peer its room")
+}
 
-	limit = c.model.recv_max_data
-	credit_test_read(c, CREDIT_WINDOW, CREDIT_SRTT)
-	testing.expect_value(t, c.model.recv_max_data, limit)
-	testing.expect_value(t, c.model.recv_withheld, u64(CREDIT_WINDOW))
-	testing.expect_value(t, p.lent, 8)
-	testing.expect_value(t, budget.block_pool_out(&f.store.blocks), 8)
-	testing.expect(t, credit_covered(c))
-	credit_test_read(c, CREDIT_WINDOW, 7 * CREDIT_SRTT)
-	testing.expect_value(t, c.model.recv_max_data, limit)
-	testing.expect_value(t, c.model.recv_withheld, u64(0))
-	testing.expect_value(t, c.credit.window, u64(2 * CREDIT_WINDOW))
-	testing.expect_value(t, p.lent, 4)
-	testing.expect_value(t, f.stats, Credit_Stats{refused = 0, lent = 4})
+@(test)
+credit_window_stays_between_the_start_and_the_most :: proc(t: ^testing.T) {
+	f: Store_Fixture
+	store_fixture(&f, 100 * STREAM_STORE_SHARE)
+	defer store_fixture_destroy(&f)
+	c := f.c
+	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, {4, 4}}, Credit_Limits{window = CREDIT_MOST}
+	testing.expect_value(t, credit_setup(&f, start, most), Connection_Error.None)
+	credit_test_earn(c)
+	credit_test_read(c, 1)
+	testing.expect_value(t, c.credit.window, u64(CREDIT_MOST))
+	pool_release(c)
+	c^ = {}
 
-	credit_test_read(c, 2 * CREDIT_WINDOW, 17 * CREDIT_SRTT)
+	testing.expect_value(t, credit_setup(&f, start), Connection_Error.None)
+	credit_test_earn(c)
+	credit_test_read(c, 1)
 	testing.expect_value(t, c.credit.window, u64(CREDIT_WINDOW))
-	testing.expect_value(t, c.model.recv_withheld, u64(CREDIT_WINDOW))
-	testing.expect_value(t, p.lent, 4)
-	credit_test_read(c, CREDIT_WINDOW, 8 * CREDIT_SRTT)
-	testing.expect_value(t, c.model.recv_withheld, u64(0))
+	testing.expect_value(t, c.model.recv_max_data, u64(CREDIT_WINDOW + 1))
+	pool_release(c)
+	c^ = {}
+
+	f.windows.store, f.windows.own = {}, nil
+	f.windows.allocator = context.allocator
+	testing.expect_value(t, credit_setup(&f, start, most), Connection_Error.None)
+	credit_test_read(c, 1)
+	testing.expect_value(t, c.credit.window, u64(CREDIT_MOST))
+	pool_release(c)
+}
+
+@(test)
+credit_octets_nobody_reads_raise_the_window_once_half_is_used :: proc(t: ^testing.T) {
+	SHARE :: 40
+	WINDOW :: SHARE * POOL_BLOCK / 4 * 3
+	f: Store_Fixture
+	store_fixture(&f, SHARE * STREAM_STORE_SHARE)
+	defer store_fixture_destroy(&f)
+	c := f.c
+	c.role = .Server
+	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, {4, 4}}, Credit_Limits{window = CREDIT_MOST}
+	testing.expect_value(t, credit_setup(&f, start, most), Connection_Error.None)
+	defer pool_release(c)
+	credit_test_earn(c)
+
+	c.model.recv_data = CREDIT_WINDOW / 2
+	credit_stored(c)
 	testing.expect_value(t, c.credit.window, u64(CREDIT_WINDOW))
-	testing.expect_value(t, p.lease_n, 0)
-	testing.expect(t, credit_covered(c))
+	testing.expect(t, !c.max_data_dirty, "half a window is left")
 
-	lent := 0
+	c.model.recv_data += 1
+	credit_stored(c)
+	testing.expect_value(t, c.credit.window, u64(WINDOW))
+	testing.expect(t, c.max_data_dirty, "the peer learns of it at once")
+	testing.expect_value(t, credit_room(c), u64(CREDIT_WINDOW / 2 - 1))
+	c.max_data_dirty = false
+	c.max_data_sent = c.model.recv_max_data
+	testing.expect_value(t, credit_room(c), u64(WINDOW - CREDIT_WINDOW / 2 - 1))
+}
 
-	for entry in held[2:] {
-		if !pool_owns(p, entry) {
-			lent += 1
+@(test)
+credit_a_peer_keeps_room_beside_octets_nobody_reads_while_they_can_be_stored :: proc(t: ^testing.T) {
+	SHARE :: 40
+	WINDOW :: SHARE * POOL_BLOCK / 4 * 3
+	f: Store_Fixture
+	store_fixture(&f, SHARE * STREAM_STORE_SHARE)
+	defer store_fixture_destroy(&f)
+	c := f.c
+	c.role = .Server
+	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, {4, 4}}, Credit_Limits{window = CREDIT_MOST}
+	testing.expect_value(t, credit_setup(&f, start, most), Connection_Error.None)
+	defer pool_release(c)
+	defer c.streams.held = {}
+	credit_test_earn(c)
+	read, parked: u64
+
+	for octets := u64(1); credit_room(c) > 0; octets += 1 {
+		size := min(octets * 37 % 1200 + 1, credit_room(c))
+		c.model.recv_data += size
+		parked += size
+		c.streams.held[.Recv] = int((parked + POOL_BLOCK - 1) / POOL_BLOCK)
+		testing.expectf(t, c.streams.held[.Recv] <= SHARE, "%d octets do not fit the share", parked)
+		credit_stored(c)
+
+		if c.max_data_dirty {
+			c.max_data_dirty = false
+			c.max_data_sent = c.model.recv_max_data
+		}
+
+		if parked < (SHARE - 1) * POOL_BLOCK - CREDIT_SPARE {
+			room := credit_room(c)
+			testing.expectf(t, room >= CREDIT_SPARE / 2, "%d octets of room beside %d", room, parked)
 		}
 	}
 
-	testing.expect_value(t, p.lent, lent)
-	testing.expect_value(t, budget.block_pool_out(&f.store.blocks), lent)
+	testing.expect_value(t, c.credit.window, u64(WINDOW))
+	testing.expect(t, parked > WINDOW, "nothing was lent beside the window")
+	testing.expect_value(t, c.model.recv_max_data, read + c.credit.window + c.model.recv_withheld)
+	lent := c.model.recv_max_data
 
-	for entry in held[2:] {
-		pool_give(p, .Recv, entry, 0)
+	for parked > 0 {
+		size := min(parked, 1000)
+		parked -= size
+		read += size
+		c.streams.held[.Recv] = int((parked + POOL_BLOCK - 1) / POOL_BLOCK)
+		credit_test_read(c, int(size))
+		testing.expect(t, c.model.recv_max_data >= lent, "a limit the peer holds went down")
+
+		if c.max_data_dirty {
+			c.max_data_dirty = false
+			c.max_data_sent = c.model.recv_max_data
+		}
 	}
 
-	credit_settle(c)
-	testing.expect_value(t, p.lent, 0)
-	testing.expect_value(t, budget.block_pool_out(&f.store.blocks), 0)
-	testing.expect_value(t, f.stats, Credit_Stats{refused = 0, lent = 0})
-	testing.expect_value(t, p.reserve_n, CREDIT_RESIDENT.blocks)
-
-	limit = c.model.recv_max_data
-	credit_test_read(c, CREDIT_WINDOW, 40 * CREDIT_SRTT)
-	testing.expect_value(t, c.credit.window, u64(CREDIT_WINDOW))
-	testing.expect_value(t, c.model.recv_max_data, limit + CREDIT_WINDOW)
-}
-
-credit_test_receive :: proc(c: ^Connection, n: int) {
-	c.model.recv_data += u64(n)
-	assert(c.model.recv_data <= c.model.recv_max_data)
+	testing.expect_value(t, c.model.recv_withheld, u64(0))
+	testing.expect_value(t, c.model.recv_max_data, read + c.credit.window)
+	testing.expect(t, credit_room(c) >= c.credit.window / 2, "the peer did not get its window back")
 }
 
 @(test)
-credit_octets_a_handler_leaves_unread_do_not_use_up_the_window :: proc(t: ^testing.T) {
-	f: Credit_Fixture
-	credit_fixture(&f, CREDIT_RESIDENT, 48, 3)
-	defer credit_fixture_destroy(&f)
+credit_a_peer_that_waits_is_lent_what_the_store_has_again :: proc(t: ^testing.T) {
+	SHARE :: 40
+	f: Store_Fixture
+	store_fixture(&f, SHARE * STREAM_STORE_SHARE)
+	defer store_fixture_destroy(&f)
 	c := f.c
 	c.role = .Server
-	testing.expect_value(t, credit_test_paced(&f, CREDIT_LEASE), Connection_Error.None)
+	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, {4, 4}}, Credit_Limits{window = CREDIT_MOST}
+	testing.expect_value(t, credit_setup(&f, start, most), Connection_Error.None)
 	defer pool_release(c)
-	p := &c.streams
+	held: [SHARE * STREAM_STORE_SHARE][^]u8
+	credit_test_take(t, &f, held[:])
+	credit_test_earn(c)
+	c.model.recv_data = CREDIT_WINDOW
+	credit_stored(c)
+	credit_peer_waits(c)
+	testing.expect_value(t, credit_room(c), u64(0))
+	testing.expect(t, !c.max_data_dirty, "a full store lent room")
 
-	testing.expect_value(t, credit_room(c), u64(CREDIT_WINDOW))
-	credit_test_receive(c, CREDIT_WINDOW / 2)
-	testing.expect_value(t, credit_room(c), u64(CREDIT_WINDOW / 2))
-	testing.expect(t, !credit_window_short(c), "half a window left is not short")
-	credit_test_receive(c, 1)
-	testing.expect(t, credit_window_short(c))
-
-	parked := u64(CREDIT_WINDOW / 2 + 1)
-	credit_window_spare(c, parked)
-	testing.expect_value(t, c.credit.window, CREDIT_WINDOW + parked)
-	testing.expect_value(t, c.model.recv_max_data - c.model.recv_data, u64(CREDIT_WINDOW))
-	testing.expect(t, c.max_data_dirty, "the larger window was not announced")
-	testing.expect(t, !credit_window_short(c), "a whole floor is left beside the parked octets")
-	testing.expect(t, credit_covered(c))
-	testing.expect_value(t, credit_room(c), u64(CREDIT_WINDOW / 2 - 1))
-	lent := p.lent
-	testing.expect_value(t, f.stats, Credit_Stats{refused = 0, lent = lent})
-
-	credit_window_spare(c, parked / 2)
-	testing.expect_value(t, c.credit.window, CREDIT_WINDOW + parked)
-	testing.expect_value(t, p.lent, lent)
-
-	credit_window_spare(c, 100 * CREDIT_WINDOW)
-	testing.expect_value(t, c.credit.window, u64(4 * CREDIT_WINDOW))
-	testing.expect_value(t, p.lent, 12)
-	testing.expect(t, credit_covered(c))
-	credit_test_receive(c, int(c.model.recv_max_data - c.model.recv_data))
-	testing.expect(t, !credit_window_short(c), "a window at its limit cannot be raised")
+	budget.block_give_all(&f.blocks, held[:])
+	credit_peer_waits(c)
+	testing.expect(t, c.max_data_dirty, "the peer goes on waiting beside a store with room")
+	testing.expect_value(t, c.model.recv_max_data, u64(CREDIT_WINDOW + CREDIT_SPARE))
 }
 
 @(test)
-credit_an_empty_store_leaves_no_window_for_octets_nobody_reads :: proc(t: ^testing.T) {
-	f: Credit_Fixture
-	credit_fixture(&f, CREDIT_RESIDENT, 8, 3)
-	defer credit_fixture_destroy(&f)
+credit_without_a_store_is_never_lent_but_told_before_it_runs_out :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	c.credit.start.window = CREDIT_WINDOW
+	c.credit.window = CREDIT_WINDOW
+	c.model.recv_max_data = CREDIT_WINDOW + CREDIT_SPARE / 2 - 1
+	c.model.recv_data = CREDIT_WINDOW - CREDIT_SPARE / 2 + 1
+	credit_spare(c)
+	testing.expect(t, !c.max_data_dirty, "a few octets are not worth a frame")
+	c.model.recv_max_data += 1
+	credit_spare(c)
+	testing.expect(t, c.max_data_dirty, "the peer runs out of a limit it was not told")
+	c.max_data_dirty = false
+	c.max_data_sent = c.model.recv_max_data
+	c.model.recv_data = c.model.recv_max_data
+	credit_spare(c)
+	testing.expect_value(t, c.model.recv_max_data, u64(CREDIT_WINDOW + CREDIT_SPARE / 2))
+	testing.expect(t, !c.max_data_dirty && c.model.recv_withheld == 0, "credit was lent without a store")
+}
+
+@(test)
+credit_a_stream_s_window_grows_with_what_is_read_of_it :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	c.credit.start.stream_window = 32 << 10
+	c.credit.most.stream_window = 256 << 10
+
+	Case :: struct {
+		window, read, stream: u64,
+	}
+
+	for item in ([]Case {
+		{1 << 20, 0, 32 << 10},
+		{1 << 20, 10, 32 << 10 + 10},
+		{1 << 20, 224 << 10 - 1, 256 << 10 - 1},
+		{1 << 20, 224 << 10, 256 << 10},
+		{1 << 20, 1 << 40, 256 << 10},
+		{256 << 10, 1 << 20, 128 << 10},
+		{64 << 10, 1 << 20, 32 << 10},
+		{16 << 10, 1 << 20, 32 << 10},
+	}) {
+		c.credit.window = item.window
+		testing.expect_value(t, credit_stream_window(c, item.read), item.stream)
+	}
+
+	c.credit.most.stream_window = 32 << 10
+	testing.expect_value(t, credit_stream_window(c, 1 << 20), u64(32 << 10))
+}
+
+@(test)
+credit_a_peer_that_sends_all_it_may_is_told_a_whole_window_each_round :: proc(t: ^testing.T) {
+	START :: 96 << 10
+	MOST :: 3 * START
+	SIZE :: 8 << 20
+	f: Store_Fixture
+	store_fixture(&f, 4)
+	defer store_fixture_destroy(&f)
 	c := f.c
 	c.role = .Server
-	testing.expect_value(t, credit_test_paced(&f, CREDIT_LEASE), Connection_Error.None)
+	start, most := Credit_Limits{4 << 20, START, {4, 4}}, Credit_Limits{stream_window = MOST}
+	testing.expect_value(t, credit_setup(&f, start, most), Connection_Error.None)
 	defer pool_release(c)
-	credit_test_receive(c, CREDIT_WINDOW)
-	testing.expect(t, credit_window_short(c))
-	credit_window_spare(c, 3 * CREDIT_WINDOW)
-	testing.expect_value(t, c.credit.window, u64(CREDIT_WINDOW))
-	testing.expect_value(t, c.model.recv_max_data, u64(CREDIT_WINDOW))
-	testing.expect_value(t, f.stats, Credit_Stats{refused = 1, lent = 0})
-	testing.expect(t, !c.max_data_dirty && !c.model.closed && credit_covered(c))
 
-	unleased: Credit_Fixture
-	credit_fixture(&unleased, CREDIT_RESIDENT, 48, 3)
-	defer credit_fixture_destroy(&unleased)
-	c = unleased.c
+	for known in ([]bool{false, true}) {
+		for step in ([]u64{100, 1200, 16 << 10}) {
+			b := Buf{recv_credit = START + 77}
+			frames, rounds := 0, 0
+
+			for b.recv_base < SIZE {
+				limit := min(b.recv_credit, SIZE)
+				whole := rounds < 2 || limit == SIZE || limit - b.recv_base > MOST - step
+				testing.expectf(t, whole, "round %d: %d octets, %d at a time", rounds, limit - b.recv_base, step)
+				rounds += 1
+
+				for b.recv_base < limit {
+					b.recv_base = min(b.recv_base + step, limit)
+					told := b.recv_credit
+					rest := SIZE - b.recv_base if known else STREAM_REST_UNKNOWN
+					credit_stream_follow(c, &b, b.recv_base, rest)
+					window := credit_stream_window(c, b.recv_base)
+					testing.expect(t, b.recv_credit >= told, "a limit the peer holds went down")
+					testing.expect(t, b.recv_credit - b.recv_base <= max(window, told - b.recv_base), "the peer may send past the window")
+					frames += int(b.credit_dirty)
+					b.credit_dirty = false
+				}
+			}
+
+			marks := SIZE / START * (CREDIT_NEEDED_PART if known else 1)
+			testing.expectf(t, frames > 0 && frames <= marks + 3, "%d frames for %d marks", frames, marks)
+		}
+	}
+}
+
+@(test)
+credit_a_peer_that_may_send_its_rest_is_told_no_more :: proc(t: ^testing.T) {
+	START :: 96 << 10
+	READ :: START / 2
+	f: Store_Fixture
+	store_fixture(&f, 4)
+	defer store_fixture_destroy(&f)
+	c := f.c
 	c.role = .Server
-	testing.expect_value(t, credit_test_paced(&unleased, {}), Connection_Error.None)
+	start, most := Credit_Limits{4 << 20, START, {4, 4}}, Credit_Limits{stream_window = 3 * START}
+	testing.expect_value(t, credit_setup(&f, start, most), Connection_Error.None)
 	defer pool_release(c)
-	credit_test_receive(c, CREDIT_WINDOW)
-	testing.expect(t, !credit_window_short(c), "a window that cannot grow is not short")
+
+	Case :: struct {
+		rest: u64,
+		told: bool,
+		why:  string,
+	}
+
+	for item in ([]Case {
+		{STREAM_REST_UNKNOWN, true, "a rest nobody knows"},
+		{0, false, "nothing is left"},
+		{START - READ, false, "the peer may send all that is left"},
+		{START - READ + 1, true, "one octet is left that the peer may not send"},
+		{1 << 20, true, "more is left than the peer may send"},
+	}) {
+		b := Buf {
+			recv_credit = START,
+			recv_base   = READ,
+		}
+		credit_stream_follow(c, &b, READ, item.rest)
+		testing.expectf(t, b.credit_dirty == item.told, "%s: told %v", item.why, b.credit_dirty)
+		testing.expectf(t, b.recv_credit == (START + 2 * READ if item.told else START), "%s: %d", item.why, b.recv_credit)
+	}
+}
+
+@(test)
+credit_a_peer_is_told_before_half_of_its_first_window_is_left :: proc(t: ^testing.T) {
+	START :: 96 << 10
+	SIZE :: 1 << 20
+	f: Store_Fixture
+	store_fixture(&f, 4)
+	defer store_fixture_destroy(&f)
+	c := f.c
+	c.role = .Server
+	start, most := Credit_Limits{4 << 20, START, {4, 4}}, Credit_Limits{stream_window = 3 * START}
+	testing.expect_value(t, credit_setup(&f, start, most), Connection_Error.None)
+	defer pool_release(c)
+
+	for window in ([]u64{64 << 10, 200 << 10, 300 << 10, 400 << 10, 1 << 20}) {
+		c.credit.window = window
+
+		for rest in ([]u64{STREAM_REST_UNKNOWN, 2 * SIZE}) {
+			for step in ([]u64{101, 1200, 5000, 40_000}) {
+				b := Buf{recv_credit = START}
+				least := b.recv_credit
+
+				for b.recv_base < SIZE {
+					b.recv_base += min(step, b.recv_credit - b.recv_base)
+					credit_stream_follow(c, &b, b.recv_base, rest)
+					least = min(least, b.recv_credit - b.recv_base)
+				}
+
+				testing.expectf(t, least > START / 2, "a window of %d read by %d: %d octets left", window, step, least)
+			}
+		}
+	}
+}
+
+@(test)
+credit_a_reader_that_holds_octets_says_what_was_read_of_them :: proc(t: ^testing.T) {
+	START :: 8 << 10
+	NEEDED :: 1 << 20
+	f: Store_Fixture
+	store_fixture(&f, 4)
+	defer store_fixture_destroy(&f)
+	c := f.c
+	c.role = .Server
+	c.reader.holds = true
+	start, most := Credit_Limits{4 << 20, START, {4, 4}}, Credit_Limits{stream_window = 256 << 10}
+	testing.expect_value(t, credit_setup(&f, start, most), Connection_Error.None)
+	defer pool_release(c)
+	b := credit_test_open(t, c, 0)
+	b.recv_credit = START
+	b.recv_base = START
+
+	Case :: struct {
+		read:  int,
+		rest:  u64,
+		limit: u64,
+		why:   string,
+	}
+
+	for item in ([]Case {
+		{0, STREAM_REST_UNKNOWN, START, "nothing was read"},
+		{0, NEEDED, START, "a frame that fills the reader"},
+		{4 << 10 - 1, STREAM_REST_UNKNOWN, START, "the limit is short of its mark"},
+		{4 << 10, STREAM_REST_UNKNOWN, 16 << 10, "the limit is at its mark"},
+		{4 << 10, STREAM_REST_UNKNOWN, 16 << 10, "a limit told once is not told again"},
+		{5 << 10 - 1, NEEDED, 16 << 10, "the limit is short of a quarter mark"},
+		{5 << 10, STREAM_REST_UNKNOWN, 16 << 10, "a quarter mark is for a peer that needs it"},
+		{5 << 10, NEEDED, 18 << 10, "the limit is at a quarter mark"},
+		{START, STREAM_REST_UNKNOWN, 24 << 10, "everything was read"},
+	}) {
+		told := b.recv_credit
+		stream_allow(c, b.id, START - item.read, item.rest)
+		testing.expectf(t, b.recv_credit == item.limit, "%s: %d", item.why, b.recv_credit)
+		testing.expectf(t, b.credit_dirty == (item.limit > told), "%s: announced", item.why)
+		b.credit_dirty = false
+	}
+
+	b.recv_fin = true
+	b.recv_base += 8 << 10
+	stream_allow(c, b.id, 0, NEEDED)
+	testing.expect_value(t, b.recv_credit, u64(24 << 10))
+	testing.expect(t, !b.credit_dirty, "a stream that ended was given more credit")
+	stream_allow(c, 1 << 40, 0, NEEDED)
 }
 
 credit_test_open :: proc(t: ^testing.T, c: ^Connection, index: u64) -> ^Buf {
@@ -578,53 +611,43 @@ credit_test_finish :: proc(c: ^Connection, buf: ^Buf) {
 	reap(c)
 }
 
-CREDIT_STREAM_RESIDENT :: Stream_Resident{blocks = 20, ring_groups = 3}
-CREDIT_STREAM_LEASE :: Credit_Limits{streams = {12, 0}}
-
-@(test)
-credit_a_peer_using_half_its_request_streams_is_lent_four_more :: proc(t: ^testing.T) {
-	f: Credit_Fixture
-	credit_fixture(&f, CREDIT_STREAM_RESIDENT, 48, 3, 1)
-	defer credit_fixture_destroy(&f)
-	c := f.c
-	c.role = .Server
-	testing.expect_value(t, credit_setup(&f, CREDIT_WINDOW, {4, 4}, CREDIT_STREAM_LEASE), Connection_Error.None)
-	defer pool_release(c)
-	p := &c.streams
-	streams: [12]^Buf
-
-	for stream in 0 ..< 3 {
+credit_test_open_local :: proc(t: ^testing.T, c: ^Connection, count: int) {
+	for stream in 0 ..< count {
 		_, e := open_local(c, u64(stream) << 2 | 3)
 		testing.expect_value(t, e, Connection_Error.None)
 	}
+}
 
+@(test)
+credit_a_peer_using_half_its_request_streams_may_open_four_more :: proc(t: ^testing.T) {
+	f: Store_Fixture
+	store_fixture(&f, 16, 1)
+	defer store_fixture_destroy(&f)
+	c := f.c
+	c.role = .Server
+	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, {4, 4}}, Credit_Limits{streams = {12, 0}}
+	testing.expect_value(t, credit_setup(&f, start, most, 3), Connection_Error.None)
+	defer pool_release(c)
+	streams: [12]^Buf
 	streams[0] = credit_test_open(t, c, 0)
 	streams[1] = credit_test_open(t, c, 1)
 	testing.expect_value(t, c.recv_streams, [2]u64{4, 4})
-	testing.expect_value(t, p.lent, 0)
 	testing.expect(t, !c.max_streams_dirty[0])
 
 	streams[2] = credit_test_open(t, c, 2)
 	testing.expect_value(t, c.recv_streams, [2]u64{8, 4})
 	testing.expect_value(t, c.model.max_streams_recv, u64(8))
 	testing.expect(t, c.max_streams_dirty[0] && !c.max_streams_dirty[1])
-	testing.expect_value(t, p.lent, 8)
-	testing.expect_value(t, p.ring_kept, 4)
-	testing.expect_value(t, budget.block_pool_out(&f.store.blocks), 8)
-	testing.expect_value(t, budget.block_pool_out(&f.store.rings), 1)
-	testing.expect(t, c.extension == nil, "sixteen records need no extension")
-	testing.expect(t, credit_covered(c))
+	testing.expect_value(t, credit_records(c), 15)
+	testing.expect(t, c.extension == nil, "fifteen records need no extension")
 
 	streams[3] = credit_test_open(t, c, 3)
 	testing.expect_value(t, c.recv_streams, [2]u64{8, 4})
 	streams[4] = credit_test_open(t, c, 4)
 	testing.expect_value(t, c.recv_streams, [2]u64{12, 4})
-	testing.expect_value(t, p.lent, 16)
-	testing.expect_value(t, p.ring_kept, 5)
-	testing.expect_value(t, budget.block_pool_out(&f.store.rings), 2)
 	testing.expect(t, c.extension != nil, "nineteen records need the extension")
-	testing.expect_value(t, budget.block_pool_out(&f.store.extensions), 1)
-	testing.expect_value(t, f.stats, Credit_Stats{refused = 0, lent = 16})
+	testing.expect_value(t, budget.block_pool_out(&f.extensions), 1)
+	credit_test_open_local(t, c, 3)
 
 	for index in 5 ..< 12 {
 		streams[index] = credit_test_open(t, c, u64(index))
@@ -632,109 +655,61 @@ credit_a_peer_using_half_its_request_streams_is_lent_four_more :: proc(t: ^testi
 
 	testing.expect_value(t, c.recv_streams, [2]u64{12, 4})
 	testing.expect_value(t, c.used_count, 15)
-	testing.expect(t, credit_covered(c))
 
-	Finished :: struct {
-		limit:  u64,
-		lent:   int,
-		groups: int,
-	}
-
-	for expected, index in ([]Finished {
-		{13, 16, 5},
-		{14, 16, 5},
-		{15, 16, 5},
-		{16, 16, 5},
-		{17, 16, 5},
-		{18, 16, 5},
-		{18, 14, 5},
-		{18, 12, 5},
-		{18, 10, 4},
-		{18, 8, 4},
-		{18, 6, 4},
-		{18, 4, 4},
-	}) {
+	for limit, index in ([12]u64{13, 14, 15, 16, 17, 18, 18, 18, 18, 18, 18, 18}) {
 		credit_test_finish(c, streams[index])
-		testing.expect_value(t, c.recv_streams, [2]u64{expected.limit, 4})
-		testing.expect_value(t, p.lent, expected.lent)
-		testing.expect_value(t, p.ring_kept, expected.groups)
-		testing.expect_value(t, budget.block_pool_out(&f.store.blocks), expected.lent)
-		testing.expect_value(t, budget.block_pool_out(&f.store.rings), expected.groups - 3)
+		testing.expect_value(t, c.recv_streams, [2]u64{limit, 4})
 		testing.expect(t, credit_covered(c))
 		stream_extension_settle(c)
 		testing.expect_value(t, c.extension != nil, credit_records(c) > STREAM_RESIDENT)
 	}
 
-	testing.expect_value(t, credit_receivers(c), 6 + 4)
-	testing.expect_value(t, f.stats, Credit_Stats{refused = 0, lent = 4})
-	testing.expect_value(t, budget.block_pool_out(&f.store.extensions), 0)
-	next := credit_test_open(t, c, 12)
-	credit_test_finish(c, next)
-	testing.expect_value(t, c.recv_streams, [2]u64{18, 4})
-	testing.expect_value(t, p.lent, 2)
-	next = credit_test_open(t, c, 13)
-	credit_test_finish(c, next)
-	testing.expect_value(t, p.lent, 0)
-	testing.expect_value(t, p.ring_kept, 3)
-	testing.expect_value(t, budget.block_pool_out(&f.store.blocks), 0)
-	testing.expect_value(t, budget.block_pool_out(&f.store.rings), 0)
-	next = credit_test_open(t, c, 14)
-	credit_test_finish(c, next)
+	testing.expect_value(t, budget.block_pool_out(&f.extensions), 0)
+
+	for index in 12 ..< 15 {
+		credit_test_finish(c, credit_test_open(t, c, u64(index)))
+	}
+
 	testing.expect_value(t, c.recv_streams, [2]u64{19, 4})
-	testing.expect_value(t, credit_receivers(c), 4 + 4)
+	testing.expect_value(t, credit_records(c), 4 + 4 + 3)
 }
 
 @(test)
-credit_streams_stay_where_they_are_when_nothing_is_lent :: proc(t: ^testing.T) {
-	f: Credit_Fixture
-	credit_fixture(&f, CREDIT_STREAM_RESIDENT, 48, 3, 1)
-	defer credit_fixture_destroy(&f)
+credit_streams_stay_where_they_are_without_an_extension :: proc(t: ^testing.T) {
+	f: Store_Fixture
+	store_fixture(&f, 16, 1)
+	defer store_fixture_destroy(&f)
 	c := f.c
 	c.role = .Server
-	testing.expect_value(t, credit_setup(&f, CREDIT_WINDOW, {4, 4}, CREDIT_STREAM_LEASE), Connection_Error.None)
+	start, most := Credit_Limits{CREDIT_WINDOW, CREDIT_STREAM, {9, 4}}, Credit_Limits{streams = {100, 0}}
+	testing.expect_value(t, credit_setup(&f, start, most, 3), Connection_Error.None)
 	defer pool_release(c)
-	p := &c.streams
+	taken, failed := budget.block_take(&f.extensions)
+	testing.expect(t, failed == nil)
 
-	for stream in 0 ..< 3 {
-		_, e := open_local(c, u64(stream) << 2 | 3)
-		testing.expect_value(t, e, Connection_Error.None)
-	}
-
-	rings: [3][^]u8
-
-	for &ring in rings {
-		taken, failed := budget.block_take(&f.store.rings)
-		testing.expect(t, failed == nil)
-		ring = taken
-	}
-
-	for index in 0 ..< 4 {
+	for index in 0 ..< 9 {
 		_ = credit_test_open(t, c, u64(index))
 	}
 
-	testing.expect_value(t, c.recv_streams, [2]u64{4, 4})
-	testing.expect_value(t, p.lent, 0)
-	testing.expect_value(t, budget.block_pool_out(&f.store.blocks), 0)
-	testing.expect_value(t, f.stats, Credit_Stats{refused = 2, lent = 0})
-	testing.expect(t, !c.max_streams_dirty[0], "a refused lease announced a limit")
-	testing.expect(t, c.reason == "", "a refused lease closed the connection")
-	testing.expect(t, credit_covered(c))
+	testing.expect_value(t, c.recv_streams, [2]u64{9, 4})
+	testing.expect(t, !c.max_streams_dirty[0], "a limit that did not move is not announced")
+	testing.expect(t, c.reason == "", "the connection goes on")
+	credit_test_open_local(t, c, 3)
+	testing.expect(t, credit_covered(c), "its own streams had their records")
+	_, e := open_local(c, 3 << 2 | 3)
+	testing.expect_value(t, e, Connection_Error.Capacity)
+	testing.expect_value(t, c.opened[3], u64(3))
+	budget.block_give(&f.extensions, taken)
 
-	for ring in rings {
-		budget.block_give(&f.store.rings, ring)
-	}
-
-	for index in 0 ..< 3 {
-		buf, closed, e := peer_record(c, u64(index) << 2 | 2)
-		testing.expect(t, buf != nil && !closed && e == .None, "a unidirectional stream of the peer")
-	}
-
-	testing.expect_value(t, c.recv_streams, [2]u64{4, 4})
-	testing.expect_value(t, f.stats, Credit_Stats{refused = 2, lent = 0})
+	credit_test_finish(c, find_buf(c, 0))
+	testing.expect_value(t, c.recv_streams, [2]u64{10, 4})
+	_ = credit_test_open(t, c, 9)
+	testing.expect_value(t, c.recv_streams, [2]u64{10 + 3 * CREDIT_STREAM_STEP, 4})
+	testing.expect(t, c.extension != nil)
 }
 
 @(test)
-credit_a_connection_without_a_resident_part_is_granted_each_stream_again :: proc(t: ^testing.T) {
+credit_a_connection_that_does_not_grow_is_granted_each_stream_again :: proc(t: ^testing.T) {
 	plain := new(Connection)
 	defer free(plain)
 	pool_small(plain, context.allocator)
@@ -742,7 +717,7 @@ credit_a_connection_without_a_resident_part_is_granted_each_stream_again :: proc
 	plain.role = .Server
 	plain.raise_stream_limits = true
 	plain.recv_streams = {2, 2}
-	credit, valid := credit_begin(CREDIT_WINDOW, plain.recv_streams, {}, {})
+	credit, valid := credit_begin({CREDIT_WINDOW, CREDIT_STREAM, plain.recv_streams}, {})
 	testing.expect(t, valid)
 	plain.credit = credit
 	first := credit_test_open(t, plain, 0)
@@ -752,117 +727,52 @@ credit_a_connection_without_a_resident_part_is_granted_each_stream_again :: proc
 	testing.expect_value(t, plain.recv_streams, [2]u64{3, 2})
 	credit_test_finish(plain, second)
 	testing.expect_value(t, plain.recv_streams, [2]u64{4, 2})
-	credit_test_read(plain, CREDIT_WINDOW, 0)
-	testing.expect_value(t, plain.credit.window, u64(CREDIT_WINDOW))
-	testing.expect_value(t, plain.credit.round_read, u64(0))
-}
 
-@(test)
-credit_a_lease_taken_before_the_local_streams_open_leaves_them_their_records :: proc(
-	t: ^testing.T,
-) {
-	f: Credit_Fixture
-	resident := Stream_Resident{blocks = credit_need(CREDIT_WINDOW, 12), ring_groups = 4}
-	credit_fixture(&f, resident, 400, 30, 1)
-	defer credit_fixture_destroy(&f)
-	c := f.c
-	c.role = .Server
-	lease := Credit_Limits{streams = {100, 0}}
-	testing.expect_value(t, credit_setup(&f, CREDIT_WINDOW, {8, 4}, lease, 3), Connection_Error.None)
-	defer pool_release(c)
-
-	for index in 0 ..< 5 {
-		_ = credit_test_open(t, c, u64(index))
-	}
-
-	testing.expect_value(t, c.recv_streams, [2]u64{12, 4})
-
-	for stream in 0 ..< 3 {
-		_, e := open_local(c, u64(stream) << 2 | 3)
+	for stream in 0 ..< STREAM_RESIDENT {
+		_, e := open_local(plain, u64(stream) << 2 | 3)
 		testing.expect_value(t, e, Connection_Error.None)
 	}
 
-	testing.expect(t, credit_covered(c))
-}
-
-@(test)
-credit_a_connection_without_a_resident_part_takes_no_lease_for_limits_set_after_setup :: proc(
-	t: ^testing.T,
-) {
-	c := new(Connection)
-	defer free(c)
-	pool_small(c, context.allocator)
-	defer pool_release(c)
-	c.initialized = true
-	c.role = .Server
-	credit, valid := credit_begin(CREDIT_WINDOW, {4, 4}, {}, {})
-	testing.expect(t, valid)
-	c.credit = credit
-	c.raise_stream_limits = true
-	c.recv_streams = {4, 2}
-
-	buf, closed, e := peer_record(c, 2)
-	testing.expect(t, buf != nil && !closed && e == .None, "a stream inside the limit set after setup")
-	testing.expect_value(t, c.recv_streams, [2]u64{4, 2})
-	credit_test_finish(c, buf)
-	testing.expect_value(t, c.recv_streams, [2]u64{4, 3})
+	plain.recv_streams = {4, 2}
+	buf, closed, e := peer_record(plain, 2)
+	testing.expect(t, buf != nil && !closed && e == .None, "a stream inside a limit set after setup")
+	testing.expect_value(t, plain.recv_streams, [2]u64{4, 2})
 }
 
 @(test)
 credit_a_frame_on_a_send_only_stream_reaches_the_check_that_refuses_it :: proc(t: ^testing.T) {
-	f: Credit_Fixture
-	credit_fixture(&f, {blocks = 30, ring_groups = 4}, 16, 3)
-	defer credit_fixture_destroy(&f)
+	f: Store_Fixture
+	store_fixture(&f, 16)
+	defer store_fixture_destroy(&f)
 	c := f.c
 	c.role = .Server
-	testing.expect_value(t, credit_setup(&f, CREDIT_WINDOW, {4, 4}), Connection_Error.None)
+	testing.expect_value(t, credit_setup(&f, {CREDIT_WINDOW, CREDIT_STREAM, {4, 4}}), Connection_Error.None)
 	defer pool_release(c)
-	need: Stream_Need
 	octet := [1]u8{1}
-	f3 := Stream_Frame{id = 3, offset = 1 << 20, data = octet[:]}
-	passes := !stream_beyond_credit(c, f3) && stream_fits(c, f3, &need)
-	testing.expect(t, passes, "the packet is applied, and the frame ends the connection")
+	frame := Stream_Frame{id = 3, offset = 1 << 20, data = octet[:]}
+	blocks, fits := stream_need(c, frame)
+	testing.expect(t, !stream_beyond_credit(c, frame) && blocks == 0 && fits)
+	testing.expect_value(t, receive_stream(c, frame), Connection_Error.Protocol)
 }
 
 @(test)
 credit_a_frame_after_the_peer_s_close_that_finds_no_block_is_dropped :: proc(t: ^testing.T) {
-	f: Credit_Fixture
-	credit_fixture(&f, {blocks = 30, ring_groups = 4}, 16, 3)
-	defer credit_fixture_destroy(&f)
+	f: Store_Fixture
+	store_fixture(&f, 2 * STREAM_STORE_SHARE)
+	defer store_fixture_destroy(&f)
 	c := f.c
 	c.role = .Server
-	testing.expect_value(t, credit_setup(&f, CREDIT_WINDOW, {4, 4}), Connection_Error.None)
+	testing.expect_value(t, credit_setup(&f, {CREDIT_WINDOW, CREDIT_STREAM, {4, 4}}), Connection_Error.None)
 	defer pool_release(c)
+	held: [2 * STREAM_STORE_SHARE][^]u8
+	testing.expect(t, budget.block_take_all(&f.blocks, held[:]) == nil)
 	c.model.closed = true
 	octet := [1]u8{1}
 
 	for id in ([8]u64{0, 4, 8, 12, 2, 6, 10, 14}) {
-		for block in 0 ..< 4 {
-			frame := Stream_Frame{id = id, offset = u64(block) * 1024, data = octet[:]}
-			testing.expect_value(t, receive_stream(c, frame), Connection_Error.None)
-		}
+		testing.expect_value(t, receive_stream(c, {id = id, data = octet[:]}), Connection_Error.None)
 	}
 
-	testing.expect_value(t, c.streams.reserve_n, 0)
-}
-
-@(test)
-credit_a_connection_opens_its_own_streams_in_ring_groups_its_limits_fill :: proc(t: ^testing.T) {
-	f: Credit_Fixture
-	credit_fixture(&f, {blocks = credit_need(CREDIT_WINDOW, 9), ring_groups = 3}, 16, 3)
-	defer credit_fixture_destroy(&f)
-	c := f.c
-	c.role = .Server
-	testing.expect_value(t, credit_setup(&f, CREDIT_WINDOW, {5, 4}, {}, 3), Connection_Error.None)
-	defer pool_release(c)
-	testing.expect_value(t, credit_records(c), 12)
-
-	for stream in 0 ..< 3 {
-		_, e := open_local(c, u64(stream) << 2 | 3)
-		testing.expect_value(t, e, Connection_Error.None)
-	}
-
-	testing.expect_value(t, credit_records(c), 12)
-	_, e := open_local(c, 3 << 2 | 3)
-	testing.expect_value(t, e, Connection_Error.Capacity)
+	testing.expect_value(t, c.streams.held[.Recv], 0)
+	budget.block_give_all(&f.blocks, held[:])
 }

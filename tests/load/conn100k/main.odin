@@ -34,11 +34,7 @@ Options :: struct {
 	idle:            time.Duration,
 	request_timeout: time.Duration,
 	body:            i64,
-	resident_window:   int,
-	resident_requests: int,
-	resident_uni:      int,
-	max_window:        int,
-	send_floor:        int,
+	max_window:      int,
 }
 
 Site :: struct {
@@ -163,16 +159,8 @@ options_parse :: proc() -> Options {
 			o.request_timeout = time.Duration(number) * time.Second
 		case "body":
 			o.body = number
-		case "resident_window":
-			o.resident_window = int(number)
-		case "resident_requests":
-			o.resident_requests = int(number)
-		case "resident_uni":
-			o.resident_uni = int(number)
 		case "max_window":
 			o.max_window = int(number)
-		case "send_floor":
-			o.send_floor = int(number)
 		case "protocols":
 			o.protocols = {}
 			if strings.contains(value, "h1") do o.protocols += { .HTTP1 }
@@ -211,11 +199,7 @@ server_config :: proc(site: ^Site) -> async.Server_Config {
 	config.http3.request_timeout = o.request_timeout
 	config.http3.max_connections = per_listener * 5 / 4
 	config.http3.listeners = listeners
-	config.http3.resident_window_bytes = o.resident_window
-	config.http3.resident_request_streams = o.resident_requests
-	config.http3.resident_uni_streams = o.resident_uni
 	config.http3.max_window_bytes = o.max_window
-	config.http3.send_floor_blocks = o.send_floor
 
 	return config
 }
@@ -381,12 +365,10 @@ report :: proc(site: ^Site, label: string, started: time.Tick) {
 		traffic.exhausted,
 		traffic.given_away,
 	)
-	leases := async.server_h3_stats(&site.server)
 	fmt.sbprintf(
 		&b,
-		" leases_refused=%d lease_blocks=%d",
-		leases.leases_refused,
-		leases.lease_blocks,
+		" packets_unstored=%d",
+		async.server_h3_stats(&site.server).packets_unstored,
 	)
 	store_free(&b, &site.server)
 	fmt.println(strings.to_string(b))

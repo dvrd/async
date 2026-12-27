@@ -436,9 +436,10 @@ stream_fits_what_its_window_and_the_free_blocks_hold :: proc(t: ^testing.T) {
 	data: [CONNECTION_STREAM_BYTES + 1]u8
 
 	fits :: proc(c: ^Connection, f: Stream_Frame) -> bool {
-		need: Stream_Need
+		blocks, inside := stream_need(c, f)
+		has, _ := pool_has(c, .Recv, blocks)
 
-		return stream_fits(c, f, &need)
+		return inside && has
 	}
 
 	testing.expect(t, fits(c, {id = 1, data = data[:100]}))

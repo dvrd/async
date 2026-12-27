@@ -133,7 +133,7 @@ h3_parameter_errors_emit_protected_transport_close_before_teardown :: proc(t: ^t
 	c.have_socket = true
 	c.peer = endpoint
 	parameters: [512]u8
-	n := live_transport_parameters(parameters[:], c.odcid[:c.odcid_len], c.dcid[:c.dcid_len])
+	n := live_transport_parameters(parameters[:], c.odcid[:c.odcid_len], c.dcid[:c.dcid_len], 30000, live_credit({}).start)
 	live_put_param_int(parameters[:], &n, 0x04, 1234)
 	testing.expect(t, !client_check_peer_params(c, parameters[:n]) && c.dead)
 	packet: [1200]u8

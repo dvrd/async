@@ -3021,19 +3021,35 @@ h3_unparsable_full_stream_buffer_closes_with_excessive_load :: proc(t: ^testing.
 	defer live_slots_free(s)
 	p := open_live_pair(t, s)
 	defer close_live_pair(p)
-	slot := live_in_stream(s, 2)
-	assert(live_slot_buffer(s, slot))
-	defer live_slot_free(s, slot)
-	slot.opened = true
-	slot.class = .Encoder
-	slot.contig = len(slot.buf)
+	s.transport.reader = {take = live_stream_take, user = s, holds = true}
 	s.decoder.n = len(s.decoder.data)
-	octet := [?]u8{0x00}
-	n, we := quic.write(p.client, 2, octet[:], false)
-	assert(we == .None && n == 1)
-	_, _ = pair_post(p, p.client)
-	assert(pair_deliver(p) == .None)
-	live_receive_application(s)
+	octets: [quic.CONNECTION_STREAM_BYTES]u8
+	octets[0] = u8(STREAM_ENCODER)
+	full := 1 + stream_buffer_size(s.config)
+	sent := 0
+
+	for _ in 0 ..< 1000 {
+		if left := min(len(octets), full - sent); left > 0 {
+			n, we := quic.write(p.client, 2, octets[:left], false)
+			testing.expectf(t, we == .None || we == .Capacity, "%v: %s", we, p.client.reason)
+			sent += n
+			octets[0] = 0 if sent > 0 else octets[0]
+		}
+
+		for c in ([2]^quic.Connection{p.client, p.server}) {
+			_, pe := pair_post(p, c)
+			testing.expect(t, pe == .None || pe == .Congestion, c.reason)
+		}
+
+		testing.expect_value(t, pair_deliver(p), quic.Connection_Error.None)
+		live_receive_application(s)
+
+		if s.dead { break }
+
+		p.link.now += 1000
+	}
+
+	testing.expect_value(t, sent, full)
 	testing.expect(t, s.dead && strings.has_prefix(s.reason, "frame limit"), s.reason)
 	testing.expect_value(t, s.transport.close_error, u64(Error_Code.H3_Excessive_Load))
 }

@@ -157,8 +157,8 @@ Connection_Config :: struct {
 	raise_stream_limits: bool,
 	recv_streams:        [2]u64,
 	local_uni_streams:   u64,
-	lease:               Credit_Limits,
-	credit_stats:        ^Credit_Stats,
+	most:                Credit_Limits,
+	refused_packets:     ^u64,
 	max_datagram:        int,
 	full_size:           bool,
 }
@@ -181,6 +181,8 @@ Buf :: struct {
 	send_base:                                                      u64,
 	send_head, recv_head:                                           int,
 	held:                                                           [Direction]int,
+	near:                                                           [Direction]Near_Blocks,
+	table:                                                          [Direction][^]u32,
 	send_acked:                                                     int,
 	recv_held:                                                      int,
 	recv_base, recv_final, recv_written:                            u64,
@@ -423,9 +425,8 @@ stream_extension_used :: proc(c: ^Connection) -> bool {
 
 stream_extension_settle :: proc(c: ^Connection) {
 	if c.extension == nil { return }
-	if stream_resident_extension(c.streams.resident) { return }
 	if stream_extension_used(c) { return }
-	if credit_backed(c) && credit_records(c) > STREAM_RESIDENT { return }
+	if credit_grows(c) && credit_records(c) > STREAM_RESIDENT { return }
 
 	stream_extension_give(c)
 }
@@ -440,10 +441,6 @@ stream_extension_give :: proc(c: ^Connection) {
 	c.extension = nil
 	c.model.streams_extension = nil
 	mem.zero(extension, size_of(Stream_Extension))
-
-	if stream_resident_extension(c.streams.resident) {
-		return
-	}
 
 	if pool := c.extension_pool; pool != nil {
 		budget.block_give(pool, cast([^]u8)extension)
@@ -607,16 +604,14 @@ connection_init :: proc(c: ^Connection, cfg: Connection_Config) -> (result: Conn
 
 	if valid {
 		credit, valid = credit_begin(
-			cfg.limits.recv_max_data,
-			streams,
-			cfg.lease,
-			cfg.windows.resident,
+			{ cfg.limits.recv_max_data, cfg.limits.recv_max_stream_data, streams },
+			cfg.most,
 			cfg.local_uni_streams,
 		)
 	}
 
 	if valid {
-		setup = pool_setup(c, cfg.windows, cfg.limits.recv_max_data, streams)
+		setup = pool_setup(c, cfg.windows, cfg.limits.recv_max_data)
 	}
 
 	if setup != .None {
@@ -629,8 +624,7 @@ connection_init :: proc(c: ^Connection, cfg: Connection_Config) -> (result: Conn
 	c.raise_stream_limits = cfg.raise_stream_limits
 	c.recv_streams = streams
 	c.credit = credit
-	c.credit.round_at = c.model.clock
-	c.credit.stats = cfg.credit_stats
+	c.credit.refused_packets = cfg.refused_packets
 	c.initialized = true
 	return .None
 }
@@ -779,16 +773,15 @@ write :: proc(c: ^Connection, id: u64, data: []u8, fin: bool) -> (int, Connectio
 	assert(send_frontier_open(c, buf))
 	end := buf.send_base + u64(buf.n)
 
-	missing := win_missing(c, buf, .Send, end, end + u64(len(data)))
-	rings: Ring_Need
+	has := len(data) <= c.streams.window[.Send] - buf.n
+	own := false
 
-	if missing > 0 {
-		ring_need_note(c, buf, &rings)
+	if has {
+		need := win_need(c, buf, .Send, end, end + u64(len(data)))
+		has, own = pool_has(c, .Send, need)
 	}
 
-	if len(data) > c.streams.window[.Send] - buf.n ||
-	   !pool_has(c, .Send, missing) ||
-	   !pool_rings_has(c, rings.count) {
+	if !has {
 		if fresh {
 			unopen(c, buf)
 		}
@@ -813,7 +806,7 @@ write :: proc(c: ^Connection, id: u64, data: []u8, fin: bool) -> (int, Connectio
 	}
 
 	buf.send_limit = limit
-	if !win_reserve(c, buf, .Send, end, end + u64(len(data))) {
+	if !win_fill(c, buf, .Send, end, end + u64(len(data)), own) {
 		fail(c, "stream send pool", 0x1)
 		return 0, .Failed
 	}
@@ -1550,10 +1543,7 @@ ingest_datagram :: proc(
 	}
 
 	if !streams_fit(c, &parsed) {
-		when ODIN_TEST {
-			assert(!credit_backed(c), "a packet inside its credit was discarded")
-		}
-
+		credit_refuse(c)
 		return .Discarded
 	}
 
@@ -2058,7 +2048,7 @@ stream_room_for :: proc(c: ^Connection, parsed: ^Parsed) -> bool {
 	room := records && streams || stream_extension_take(c)
 
 	when ODIN_TEST {
-		assert(room || !credit_backed(c), "a backed connection lacks a record its limits allow")
+		assert(room || !credit_grows(c), "a connection lacks a record its limits allow")
 	}
 
 	return room
@@ -2267,11 +2257,10 @@ reap :: proc(c: ^Connection) {
 		win_clear(c, b, .Send)
 		win_clear(c, b, .Recv)
 		release_record(c, b)
-		assert(credit_covered(c), "a connection grants credit it holds no blocks for")
+		assert(credit_covered(c), "a connection grants streams it holds no records for")
 	}
 
 	c.reap_count = 0
-	credit_settle(c)
 
 	when ODIN_TEST {
 		for slot in used_records(c) {
@@ -2760,69 +2749,40 @@ stream_beyond_credit :: proc(c: ^Connection, f: Stream_Frame) -> bool {
 	return end > c.model.max_stream_data_recv
 }
 
-Stream_Need :: struct {
-	blocks:   int,
-	frontier: int,
-	rings:    Ring_Need,
-}
-
 streams_fit :: proc(c: ^Connection, parsed: ^Parsed) -> bool {
-	need: Stream_Need
+	need := 0
 	streams_walk: Parsed_Walk = ---
 	walk_start(&streams_walk, parsed)
 
 	for f in walk_streams(&streams_walk) {
-		if !stream_fits(c, f, &need) {
+		blocks, fits := stream_need(c, f)
+
+		if !fits {
 			return false
 		}
+
+		need += blocks
 	}
 
-	return true
+	has, _ := pool_has(c, .Recv, need)
+
+	return has
 }
 
-stream_fits :: proc(c: ^Connection, f: Stream_Frame, need: ^Stream_Need) -> bool {
+stream_need :: proc(c: ^Connection, f: Stream_Frame) -> (blocks: int, fits: bool) {
 	b, from, end, fresh := stream_news(c, f)
 
-	if b == nil {
-		ring_need_open(c, f.id, &need.rings)
-	}
-
 	if !fresh {
-		return true
+		return 0, true
 	}
 
 	base := b.recv_base if b != nil else 0
 
 	if end - base > u64(c.streams.window[.Recv]) {
-		return false
+		return 0, false
 	}
 
-	if credit_backed(c) {
-		return true
-	}
-
-	missing := win_missing(c, b, .Recv, from, end)
-	need.blocks += missing
-
-	if missing > 0 {
-		ring_need_note(c, b, &need.rings)
-	}
-
-	if !pool_rings_has(c, need.rings.count) {
-		return false
-	}
-
-	frontier := base
-
-	if b != nil {
-		frontier += u64(b.recv_n)
-	}
-
-	if f.offset <= frontier && end > frontier {
-		need.frontier += missing
-	}
-
-	return pool_has(c, .Recv, need.blocks, need.frontier)
+	return win_need(c, b, .Recv, from, end), true
 }
 
 apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: ^Parsed) -> Connection_Error {
@@ -2949,6 +2909,10 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: ^Parsed) -
 			buf.recv_held = 0
 			win_clear(c, buf, .Recv)
 		}
+	}
+
+	if parsed.data_blocked_frame {
+		credit_peer_waits(c)
 	}
 
 	blocked_walk: Parsed_Walk = ---

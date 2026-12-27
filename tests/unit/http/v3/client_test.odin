@@ -891,7 +891,7 @@ h3_transport_parameter_admission_is_atomic :: proc(t: ^testing.T) {
 	c.odcid_len = copy(c.odcid[:], "original")
 	c.dcid_len = copy(c.dcid[:], "serverid")
 	parameters: [512]u8
-	n := live_transport_parameters(parameters[:], c.odcid[:c.odcid_len], c.dcid[:c.dcid_len])
+	n := live_transport_parameters(parameters[:], c.odcid[:c.odcid_len], c.dcid[:c.dcid_len], 30000, live_credit({}).start)
 	live_put_param_int(parameters[:], &n, 0x04, 1234)
 	testing.expect(t, !client_check_peer_params(c, parameters[:n]) && c.dead)
 	testing.expect(t, c.peer_data == 0 && !c.saw_odcid)
@@ -993,7 +993,7 @@ h3_preferred_address_parameter_retains_declined_cid_identity :: proc(t: ^testing
 	c.odcid_len = copy(c.odcid[:], "original")
 	c.dcid_len = copy(c.dcid[:], "serverid")
 	parameters: [512]u8
-	n := live_transport_parameters(parameters[:], c.odcid[:c.odcid_len], c.dcid[:c.dcid_len])
+	n := live_transport_parameters(parameters[:], c.odcid[:c.odcid_len], c.dcid[:c.dcid_len], 30000, live_credit({}).start)
 	preferred: [49]u8
 	preferred[0] = 127
 	preferred[3] = 1

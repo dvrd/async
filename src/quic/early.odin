@@ -536,6 +536,7 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 	}
 
 	if !streams_fit(c, &parsed) {
+		credit_refuse(c)
 		return .Discarded
 	}
 

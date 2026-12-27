@@ -1,14 +1,18 @@
 package http3
 
+import "core:fmt"
+import "core:mem"
 import "core:net"
 import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
+import "shared:async/budget"
 import "shared:async/quic"
 import "shared:async/tls"
 
 UPLOAD_SITE_BODY :: 1 << 20
+UPLOAD_SITE_STORE :: 1024 * quic.STREAM_STORE_SHARE
 
 Upload_Site :: struct {
 	server:  Abuse_Server,
@@ -17,6 +21,7 @@ Upload_Site :: struct {
 	pool:    ^Pool,
 	client:  ^Client,
 	open:    bool,
+	first:   int,
 	taken:   int,
 	bad_at:  int,
 	done:    int,
@@ -47,14 +52,15 @@ upload_site_handler :: proc(
 		return .Ready
 	}
 
-	if !site.open {
-		return .Pending
-	}
-
 	octets: [1024]u8
 
 	for {
+		if !site.open && int(uintptr(r.user_data)) >= site.first {
+			return .Pending
+		}
+
 		taken, status := request_body_read(r, octets[:])
+		r.user_data = rawptr(uintptr(r.user_data) + uintptr(taken))
 
 		for octet, at in octets[:taken] {
 			if octet != e2e_byte(site.taken + at) && site.bad_at < 0 {
@@ -173,18 +179,38 @@ Upload_Stream :: struct {
 	at, n: int,
 }
 
-upload_stream :: proc(id: u64, target: string, size: int) -> (u: Upload_Stream) {
+upload_head :: proc(destination: []u8, target: string, size: int, declared: bool) -> int {
 	block: [64]u8
 	at := copy(block[:], []u8{0x00, 0x00, 0xd4, 0xd7, 0x51, u8(len(target))})
 	at += copy(block[at:], target)
 	at += copy(block[at:], []u8{0x50, 0x01, 'a'})
+
+	if declared {
+		text: [16]u8
+		length := fmt.bprintf(text[:], "%d", size)
+		at += copy(block[at:], []u8{0x54, u8(len(length))})
+		at += copy(block[at:], length)
+	}
+
+	n, error := frame_encode(destination, FRAME_HEADERS, block[:at])
+	assert(error == nil)
+
+	return n
+}
+
+upload_stream :: proc(
+	id: u64,
+	target: string,
+	size: int,
+	declared := false,
+) -> (u: Upload_Stream) {
 	u = {
 		id   = id,
 		size = size,
 	}
-	head, head_error := frame_encode(u.out[:], FRAME_HEADERS, block[:at])
-	body, body_error := frame_header_encode(u.out[head:], FRAME_DATA, u64(size))
-	assert(head_error == nil && body_error == nil)
+	head := upload_head(u.out[:], target, size, declared)
+	body, error := frame_header_encode(u.out[head:], FRAME_DATA, u64(size))
+	assert(error == nil)
 	u.n = head + body
 
 	return u
@@ -249,23 +275,28 @@ upload_site_until :: proc(
 	return false
 }
 
-upload_site_held_body :: proc(t: ^testing.T, site: ^Upload_Site) {
-	upload := upload_stream(4, "/held", UPLOAD_SITE_BODY)
-	filled := upload_site_until(site, &upload, ABUSE_WAIT, proc(site: ^Upload_Site, u: ^Upload_Stream) -> bool {
-		return upload_site_unread(site, u.id) > RECEIVE_STREAM_WINDOW - 4096
-	})
-	testing.expectf(t, filled, "the window of the held body never filled: %d octets of %d wait", upload_site_unread(site, 4), upload.sent)
+upload_site_filled :: proc(site: ^Upload_Site, uploads: []Upload_Stream) -> int {
+	QUIET :: 100
+	last, quiet := -1, 0
 
-	for _ in 0 ..< 200 {
-		upload_stream_push(site.client, &upload)
+	for began := time.tick_now(); quiet < QUIET && time.tick_since(began) < ABUSE_WAIT; {
+		unread := 0
+
+		for &upload in uploads {
+			upload_stream_push(site.client, &upload)
+			unread += upload_site_unread(site, upload.id)
+		}
+
 		upload_site_step(site)
+		quiet = quiet + 1 if unread == last && unread > 0 else 0
+		last = unread
 	}
 
-	testing.expectf(t, upload_site_unread(site, 4) <= RECEIVE_STREAM_WINDOW, "%d octets wait for a handler that reads nothing", upload_site_unread(site, 4))
-	testing.expectf(t, upload.sent < UPLOAD_SITE_BODY / 2, "the client sent %d octets nobody read", upload.sent)
-	testing.expect_value(t, site.taken, 0)
+	return last
+}
 
-	for id := u64(8); id < 48; id += 4 {
+upload_site_beside :: proc(t: ^testing.T, site: ^Upload_Site, first: u64) {
+	for id := first; id < first + 40; id += 4 {
 		testing.expect(t, abuse_get(site.client, id, "/"))
 		answered := false
 
@@ -274,18 +305,43 @@ upload_site_held_body :: proc(t: ^testing.T, site: ^Upload_Site) {
 			answered = upload_site_answer(site, id)
 		}
 
-		if !testing.expectf(t, answered, "request %d waits for the body beside it", id / 4) {
+		if !testing.expectf(t, answered, "request %d waits for the bodies beside it", id / 4) {
 			return
 		}
 	}
+}
 
+upload_site_held_bodies :: proc(t: ^testing.T, site: ^Upload_Site, count, least, most: int) {
+	uploads := make([]Upload_Stream, count)
+	defer delete(uploads)
+
+	for &upload, index in uploads {
+		upload = upload_stream(4 + 4 * u64(index), "/held", UPLOAD_SITE_BODY)
+	}
+
+	unread := upload_site_filled(site, uploads)
+	testing.expectf(
+		t,
+		unread >= least && unread <= most,
+		"%d octets wait for handlers that do not read, not %d to %d",
+		unread,
+		least,
+		most,
+	)
+	upload_site_beside(t, site, 4 + 4 * u64(count))
 	site.open = true
-	read := upload_site_until(site, &upload, ABUSE_WAIT, proc(site: ^Upload_Site, u: ^Upload_Stream) -> bool {
-		return site.done > 0 && upload_site_answer(site, u.id)
-	})
-	testing.expectf(t, read, "the body ended at %d of %d octets", site.taken, upload.size)
-	testing.expect_value(t, site.taken, UPLOAD_SITE_BODY)
-	testing.expectf(t, site.bad_at < 0, "another octet at %d", site.bad_at)
+
+	for began := time.tick_now(); site.done < count && time.tick_since(began) < ABUSE_WAIT; {
+		for &upload in uploads {
+			upload_stream_push(site.client, &upload)
+		}
+
+		upload_site_step(site)
+	}
+
+	testing.expect_value(t, site.done, count)
+	testing.expect_value(t, site.taken, count * UPLOAD_SITE_BODY)
+	testing.expectf(t, count > 1 || site.bad_at < 0, "another octet at %d", site.bad_at)
 	testing.expect_value(t, site.cut, 0)
 	testing.expect(t, upload_site_live(site) != nil, "the connection ended")
 }
@@ -298,37 +354,250 @@ h3_a_body_nobody_reads_holds_its_client_and_nobody_else :: proc(t: ^testing.T) {
 	port := upload_site_begin(t, site, {})
 	defer upload_site_end(site)
 	upload_site_join(t, site, port)
-	upload_site_held_body(t, site)
+	held := STREAM_WINDOW_START
+	upload_site_held_bodies(t, site, 1, held - 64, held)
 }
 
-@(test)
-h3_a_body_nobody_reads_leaves_a_resident_window_to_its_neighbours :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 180 * time.Second)
-	blocks := pool_test_blocks(16, credit_test_resident(CREDIT_TEST_M))
-	defer pool_test_blocks_free(blocks)
-	site := new(Upload_Site)
-	defer free(site)
+upload_site_store :: proc(blocks: ^Pool_Test_Blocks) -> Live_Config {
 	config := listener_config_default()
-	config.resident_window_bytes = CREDIT_TEST_M.window
-	config.resident_request_streams = CREDIT_TEST_M.requests
-	config.resident_uni_streams = CREDIT_TEST_M.uni
-	config.max_window_bytes = 1 << 20
 	config.request_pool = &blocks.pool
 	config.page_pool = &blocks.pages
 	config.stream_store = {
 		pool       = &blocks.streams,
 		base       = raw_data(blocks.stream_region),
-		blocks     = POOL_TEST_STREAM_BLOCKS,
-		rings      = &blocks.rings,
+		blocks     = blocks.stream_blocks,
 		extensions = &blocks.extensions,
 		flights    = &blocks.flights,
 	}
 	config.connection_pool = &blocks.connections
-	port := upload_site_begin(t, site, config)
+
+	return config
+}
+
+upload_site_on_store :: proc(t: ^testing.T, stream_blocks, count, first, least, most: int) {
+	testing.set_fail_timeout(t, 180 * time.Second)
+	blocks := pool_test_blocks(count + 16, stream_blocks = stream_blocks)
+	defer pool_test_blocks_free(blocks)
+	site := new(Upload_Site)
+	defer free(site)
+	site.first = first
+	port := upload_site_begin(t, site, upload_site_store(blocks))
 	defer upload_site_end(site)
 	upload_site_join(t, site, port)
 	pool_test_handover(blocks)
-	upload_site_held_body(t, site)
+	upload_site_held_bodies(t, site, count, least, most)
+	testing.expect_value(t, site.server.listener.refused_packets, u64(0))
+
+	for began := time.tick_now(); time.tick_since(began) < ABUSE_WAIT; {
+		if budget.block_pool_out(&blocks.streams) == 0 {
+			break
+		}
+
+		upload_site_step(site)
+	}
+
+	testing.expect_value(t, budget.block_pool_out(&blocks.streams), 0)
+}
+
+@(test)
+h3_bodies_nobody_reads_from_the_start_let_other_requests_pass :: proc(t: ^testing.T) {
+	COUNT :: 8
+	HELD :: STREAM_WINDOW_START
+	upload_site_on_store(t, POOL_TEST_STREAM_BLOCKS, 1, 0, HELD - 64, HELD)
+	upload_site_on_store(t, UPLOAD_SITE_STORE, COUNT, 0, COUNT * (HELD - 64), COUNT * HELD)
+}
+
+@(test)
+h3_bodies_their_handlers_leave_behind_let_other_requests_pass :: proc(t: ^testing.T) {
+	READ :: 100 << 10
+	COUNT :: 3
+	SHARE :: POOL_TEST_STREAM_BLOCKS / quic.STREAM_STORE_SHARE * quic.POOL_BLOCK
+	LEAST :: STREAM_WINDOW_START
+	upload_site_on_store(t, POOL_TEST_STREAM_BLOCKS, 1, READ, SHARE / 4, SHARE)
+	upload_site_on_store(t, UPLOAD_SITE_STORE, COUNT, READ, COUNT * LEAST, COUNT * (LEAST + READ + 1024))
+}
+
+@(test)
+h3_an_upload_that_says_its_length_is_told_no_limit_after_its_end :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	UPLOADS :: 60
+	sizes := [?]int{52 << 10, 60 << 10, 110 << 10, 200 << 10, 400 << 10}
+	site := new(Upload_Site)
+	defer free(site)
+	site.open = true
+	port := upload_site_begin(t, site, {})
+	defer upload_site_end(site)
+	upload_site_join(t, site, port)
+	late, told := 0, 0
+
+	for round in 0 ..< UPLOADS {
+		upload := upload_stream(4 * u64(round + 1), "/held", sizes[round % len(sizes)], true)
+		began := time.tick_now()
+
+		for site.done == round && time.tick_since(began) < ABUSE_WAIT {
+			for _ in 0 ..< 2 {
+				upload_stream_push(site.client, &upload)
+				abuse_flush(site.client)
+				listener_step(&site.server.listener)
+			}
+
+			buffer := quic.find_buf(&site.client.transport, upload.id)
+			limit := buffer.send_limit
+			ended := buffer.fin_sent
+			abuse_drive(site.client, false)
+			buffer = quic.find_buf(&site.client.transport, upload.id)
+
+			if buffer != nil && buffer.send_limit > limit {
+				told += 1
+				late += int(ended)
+			}
+		}
+
+		if !testing.expectf(t, site.done == round + 1, "upload %d did not end", round) {
+			return
+		}
+	}
+
+	testing.expect(t, told > 0, "no upload was told a limit")
+	testing.expect_value(t, late, 0)
+}
+
+Upload_Pieces :: struct {
+	id:       u64,
+	wire:     [dynamic]u8,
+	ends:     [dynamic]int,
+	at, next: int,
+}
+
+upload_piece_frame :: proc(u: ^Upload_Pieces, kind: u64, payload: []u8) {
+	header: [16]u8
+	n, error := frame_header_encode(header[:], kind, u64(len(payload)))
+	assert(error == nil)
+	append(&u.wire, ..header[:n])
+	append(&u.wire, ..payload)
+	append(&u.ends, len(u.wire))
+}
+
+upload_pieces :: proc(id: u64, size, frame, trailer: int, declared: bool) -> (u: Upload_Pieces) {
+	head: [128]u8
+	u.id = id
+	append(&u.wire, ..head[:upload_head(head[:], "/held", size, declared)])
+	append(&u.ends, len(u.wire))
+	payload := make([]u8, max(frame, trailer + 5))
+	defer delete(payload)
+
+	for sent := 0; sent < size; {
+		n := min(frame, size - sent)
+		e2e_fill(payload[:n], sent)
+		upload_piece_frame(&u, FRAME_DATA, payload[:n])
+		sent += n
+	}
+
+	if trailer > 0 {
+		assert(trailer >= 255 && trailer < 127 + 1 << 14)
+		over := trailer - 127
+		start := copy(payload, []u8{0x00, 0x00, 0x52, 0x7f, u8(over & 127 | 128), u8(over >> 7)})
+		mem.set(raw_data(payload[start:]), 'a', trailer)
+		upload_piece_frame(&u, FRAME_HEADERS, payload[:start + trailer])
+	}
+
+	return u
+}
+
+upload_pieces_free :: proc(u: ^Upload_Pieces) {
+	delete(u.wire)
+	delete(u.ends)
+}
+
+upload_pieces_push :: proc(c: ^Client, u: ^Upload_Pieces) {
+	for u.next < len(u.ends) {
+		end := u.ends[u.next]
+		buffer := quic.find_buf(&c.transport, u.id)
+
+		if buffer != nil && u64(end) > buffer.send_limit {
+			return
+		}
+
+		out := u.wire[u.at:min(end, u.at + quic.CONNECTION_STREAM_BYTES)]
+		n, _ := bounded_stream_write(&c.transport, u.id, out, u.at + len(out) == len(u.wire))
+
+		if n == 0 {
+			return
+		}
+
+		u.at += n
+		u.next += int(u.at == end)
+	}
+}
+
+upload_pieces_arrive :: proc(t: ^testing.T, site: ^Upload_Site, round, size, frame, trailer: int, declared: bool) -> bool {
+	upload := upload_pieces(4 * u64(round + 1), size, frame, trailer, declared)
+	defer upload_pieces_free(&upload)
+	site.taken = 0
+	began := time.tick_now()
+
+	for site.done == round && time.tick_since(began) < ABUSE_WAIT {
+		upload_pieces_push(site.client, &upload)
+		upload_site_step(site)
+	}
+
+	return testing.expectf(
+		t,
+		site.done == round + 1 && site.taken == size && site.bad_at < 0,
+		"%d octets in frames of %d, a trailer of %d: the client waits at %d of %d",
+		size,
+		frame,
+		trailer,
+		upload.at,
+		len(upload.wire),
+	)
+}
+
+@(test)
+h3_a_client_that_sends_whole_frames_is_never_left_waiting :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 180 * time.Second)
+	blocks := pool_test_blocks(16)
+	defer pool_test_blocks_free(blocks)
+	site := new(Upload_Site)
+	defer free(site)
+	site.open = true
+	port := upload_site_begin(t, site, upload_site_store(blocks))
+	defer upload_site_end(site)
+	upload_site_join(t, site, port)
+	pool_test_handover(blocks)
+	round := 0
+
+	for declared in ([2]bool{false, true}) {
+		for frame in ([4]int{100, 1000, 5000, 16 << 10}) {
+			if !upload_pieces_arrive(t, site, round, 300 << 10, frame, 0, declared) {
+				return
+			}
+
+			round += 1
+		}
+	}
+}
+
+@(test)
+h3_a_client_that_sends_whole_trailers_is_never_left_waiting :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 180 * time.Second)
+	site := new(Upload_Site)
+	defer free(site)
+	site.open = true
+	port := upload_site_begin(t, site, {})
+	defer upload_site_end(site)
+	upload_site_join(t, site, port)
+	round := 0
+
+	for declared in ([2]bool{false, true}) {
+		for size := STREAM_WINDOW_START - 4 << 10; size <= STREAM_WINDOW_START; size += 512 {
+			if !upload_pieces_arrive(t, site, round, size, 16 << 10, 3000, declared) {
+				return
+			}
+
+			round += 1
+		}
+	}
 }
 
 @(test)
@@ -341,7 +610,7 @@ h3_octets_a_handler_leaves_unread_are_told_once :: proc(t: ^testing.T) {
 	upload_site_join(t, site, port)
 	upload := upload_stream(4, "/held", UPLOAD_SITE_BODY)
 	filled := upload_site_until(site, &upload, ABUSE_WAIT, proc(site: ^Upload_Site, u: ^Upload_Stream) -> bool {
-		return upload_site_unread(site, u.id) > RECEIVE_STREAM_WINDOW - 4096
+		return upload_site_unread(site, u.id) >= STREAM_WINDOW_START - 64
 	})
 
 	if !testing.expect(t, filled, "the window of the held body never filled") {

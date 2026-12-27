@@ -29,6 +29,9 @@ Request_Body :: struct {
 	rate:           http.Rate_Account,
 }
 
+BODY_FRAME_LEAST :: 1024
+BODY_FRAME_HEADER :: 5
+BODY_FRAME_HEADER_MOST :: 16
 BODY_MIN_RATE :: 500
 BODY_RATE_GRACE :: 20 * time.Second
 
@@ -61,12 +64,14 @@ request_body_read :: proc(
 	if taken > 0 {
 		body.owes_continue = false
 		live_request_deadline(s, slot)
+		live_stream_credit(s, slot)
 		return taken, .Chunk
 	}
 
 	if status == .Pending {
 		body.waiting = true
 		live_body_turn(s, slot, false)
+		live_stream_credit(s, slot)
 
 		if body.owes_continue && len(destination) > 0 {
 			body.owes_continue = false
@@ -102,6 +107,23 @@ live_request_deadline :: proc(s: ^Live, slot: ^In_Stream) {
 
 live_body_open :: proc(slot: ^In_Stream) -> bool {
 	return slot.dispatched && !slot.extended && !slot.discard && !slot.released
+}
+
+live_body_rest :: proc(slot: ^In_Stream) -> u64 {
+	body := &slot.request_body
+
+	if !live_body_open(slot) || body.length <= body.taken {
+		return quic.STREAM_REST_UNKNOWN
+	}
+
+	rest := u64(body.length - body.taken)
+	payload := slot.frame_active && slot.frame_kind == FRAME_DATA
+
+	if payload && slot.frame_remaining == rest {
+		return rest
+	}
+
+	return rest + rest / BODY_FRAME_LEAST * BODY_FRAME_HEADER + BODY_FRAME_HEADER_MOST
 }
 
 live_body_unsent :: proc(s: ^Live, slot: ^In_Stream) -> bool {
@@ -518,26 +540,4 @@ live_body_rate :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
 	}
 
 	return live_stream_error(s, slot, .H3_Request_Cancelled, .Deadline)
-}
-
-live_body_spare :: proc(s: ^Live) {
-	if s.open_requests == 0 || !quic.credit_window_short(&s.transport) {
-		return
-	}
-
-	parked: u64
-
-	for slot_at in 0 ..< LIVE_STREAMS {
-		slot := live_slot_at(s, slot_at) or_continue
-
-		if !slot.used || !live_body_open(slot) || slot.request_body.waiting {
-			continue
-		}
-
-		if buffer := quic.find_buf(&s.transport, slot.id); buffer != nil {
-			parked += u64(buffer.recv_n)
-		}
-	}
-
-	quic.credit_window_spare(&s.transport, parked)
 }

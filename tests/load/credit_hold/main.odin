@@ -16,6 +16,8 @@ CERT :: #load("../../testdata/credentials/p256-valid.pem")
 NAME :: "synthetic.invalid"
 HANDSHAKE_WAIT :: 30 * time.Second
 PACKET_FRAMES :: 16
+EARN_MOST :: 1 << 29
+HOLD_LEAST :: 2 * quic.POOL_BLOCK
 TURN_PACKETS :: 8
 TURN :: time.Millisecond
 QUIET :: 100 * time.Millisecond
@@ -34,11 +36,13 @@ Options :: struct {
 	ramp:    time.Duration,
 	hold:    time.Duration,
 	ping:    time.Duration,
+	earn:    int,
 }
 
 Phase :: enum {
 	Waiting,
 	Handshake,
+	Earning,
 	Filling,
 	Holding,
 	Dead,
@@ -47,7 +51,10 @@ Phase :: enum {
 Attacker :: struct {
 	client:        ^http3.Client,
 	phase:         Phase,
+	owed:          int,
 	hold:          raw.Hold,
+	streams:       int,
+	credit:        u64,
 	packet:        [quic.K_MIN_INITIAL_DATAGRAM]u8,
 	packet_bytes:  int,
 	packet_frames: int,
@@ -69,7 +76,7 @@ options_parse :: proc() -> Options {
 	o := Options {
 		port    = 8443,
 		mode    = .Blocks,
-		streams = 16,
+		streams = 100,
 		conns   = 1,
 		ramp    = time.Second,
 		hold    = 60 * time.Second,
@@ -93,6 +100,8 @@ options_parse :: proc() -> Options {
 			o.hold = time.Duration(number) * time.Second
 		case "ping":
 			o.ping = time.Duration(number) * time.Second
+		case "earn":
+			o.earn = int(min(number, EARN_MOST))
 		case "mode":
 			switch value {
 			case "blocks":
@@ -111,8 +120,8 @@ options_parse :: proc() -> Options {
 
 	positive := o.port > 0 && o.streams > 0 && o.conns > 0 && o.ping > 0
 
-	if !positive || o.ramp < 0 || o.hold < 0 {
-		fmt.eprintln("port, streams, conns and ping are positive; ramp and hold are not negative")
+	if !positive || o.ramp < 0 || o.hold < 0 || o.earn < 0 {
+		fmt.eprintln("port, streams, conns and ping are positive; ramp, hold and earn are not negative")
 		os.exit(2)
 	}
 
@@ -173,20 +182,75 @@ attacker_end :: proc(run: ^Run, index: int, now: time.Tick) {
 	a.phase = .Dead
 }
 
-attacker_plan :: proc(run: ^Run, a: ^Attacker) -> raw.Hold {
+attacker_plan :: proc(run: ^Run, a: ^Attacker) -> (more: bool) {
 	transport := &a.client.transport
-	streams := int(min(u64(run.options.streams), transport.peer_bidi_streams))
+	allowed := min(u64(run.options.streams), transport.peer_bidi_streams)
+	streams := int(allowed) - a.streams
 
-	credit := transport.model.max_data - transport.model.data_sent
+	if streams <= 0 {
+		return false
+	}
 
 	switch run.options.mode {
 	case .Blocks:
-		return raw.hold_blocks(streams, transport.peer_bidi_remote, credit)
+		window := transport.peer_bidi_remote
+		credit := transport.model.max_data - transport.model.data_sent - a.credit
+
+		if min(window, credit) < HOLD_LEAST {
+			return false
+		}
+
+		streams = min(streams, int(max(credit / window, 1)))
+		a.hold = raw.hold_blocks(streams, window, credit)
 	case .Streams:
-		return raw.hold_streams(streams)
+		a.hold = raw.hold_streams(streams)
 	}
 
-	unreachable()
+	a.hold.from = a.streams
+	a.streams += streams
+	a.credit += u64(streams) * (raw.hold_offset(a.hold, raw.hold_frames(a.hold) - 1) + 1)
+
+	return true
+}
+
+attacker_ask :: proc(run: ^Run, a: ^Attacker) {
+	if run.options.earn == 0 {
+		return
+	}
+
+	head := [?]u8{ 0x01, 11 + len(NAME), 0, 0, 0xd4, 0xd7, 0x51, 3, '/', 'u', 'p', 0x50, len(NAME) }
+	name := NAME
+	size := u32be(run.options.earn + 1) | 0x80000000
+	body := [5]u8{}
+	size_octets := transmute([4]u8)size
+	copy(body[1:], size_octets[:])
+
+	for part in ([3][]u8{ head[:], transmute([]u8)name, body[:] }) {
+		n, failed := quic.write(&a.client.transport, 0, part, false)
+		assert(failed == .None && n == len(part))
+	}
+
+	a.streams = 1
+	a.owed = run.options.earn
+}
+
+attacker_earned :: proc(a: ^Attacker) -> bool {
+	chunk: [quic.POOL_BLOCK]u8
+	transport := &a.client.transport
+
+	for a.owed > 0 {
+		n, failed := quic.write(transport, 0, chunk[:min(len(chunk), a.owed)], false)
+
+		if failed != .None || n == 0 {
+			return false
+		}
+
+		a.owed -= n
+	}
+
+	sent := quic.find_buf(transport, 0)
+
+	return sent == nil || sent.n == 0
 }
 
 attacker_ready :: proc(c: ^http3.Client) -> bool {
@@ -249,13 +313,20 @@ attacker_step :: proc(run: ^Run, index: int, now: time.Tick) {
 	case .Waiting, .Dead:
 	case .Handshake:
 		if attacker_ready(c) {
-			a.hold = attacker_plan(run, a)
-			a.phase = .Filling
+			a.phase = .Earning
+			a.ping_at = time.tick_add(now, run.options.ping)
+			attacker_ask(run, a)
+		}
+	case .Earning:
+		if attacker_earned(a) {
+			a.phase = .Filling if attacker_plan(run, a) else .Holding
 		}
 	case .Filling:
 		attacker_fill(run, index, now)
 	case .Holding:
-		if time.tick_diff(a.ping_at, now) >= 0 {
+		if attacker_plan(run, a) {
+			a.phase = .Filling
+		} else if time.tick_diff(a.ping_at, now) >= 0 {
 			_ = quic.queue_ping(&c.transport)
 			a.ping_at = time.tick_add(now, run.options.ping)
 		}
@@ -314,23 +385,26 @@ run_wait :: proc(run: ^Run, limit: time.Duration) {
 
 run_report :: proc(run: ^Run, now: time.Tick) {
 	counts: [Phase]int
-	frames := 0
+	frames, streams := 0, 0
 
 	for a in run.attackers {
 		counts[a.phase] += 1
 		frames += a.frames
+		streams += a.streams
 	}
 
 	fmt.printf(
-		"stat t=%.0f opened=%d alive=%d handshake=%d filling=%d holding=%d dead=%d " +
-		"frames=%d max_data=%d\n",
+		"stat t=%.0f opened=%d alive=%d handshake=%d earning=%d filling=%d holding=%d dead=%d " +
+		"streams=%d frames=%d max_data=%d\n",
 		seconds(run, now),
 		run.opened,
-		counts[.Handshake] + counts[.Filling] + counts[.Holding],
+		run.opened - counts[.Dead],
 		counts[.Handshake],
+		counts[.Earning],
 		counts[.Filling],
 		counts[.Holding],
 		counts[.Dead],
+		streams,
 		frames,
 		run.max_data,
 	)
@@ -347,7 +421,7 @@ main :: proc() {
 	run.fds = make([]posix.pollfd, run.options.conns)
 	run.began = time.tick_now()
 	fmt.printf(
-		"begin port=%d mode=%v streams=%d conns=%d ramp=%v hold=%v ping=%v\n",
+		"begin port=%d mode=%v streams=%d conns=%d ramp=%v hold=%v ping=%v earn=%d\n",
 		run.options.port,
 		run.options.mode,
 		run.options.streams,
@@ -355,6 +429,7 @@ main :: proc() {
 		run.options.ramp,
 		run.options.hold,
 		run.options.ping,
+		run.options.earn,
 	)
 	os.flush(os.stdout)
 	reported := run.began

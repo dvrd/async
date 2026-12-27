@@ -11,6 +11,7 @@ import http3 "shared:async/http/v3"
 H3B_PART :: 500
 H3B_PARTS :: 8
 H3B_LARGE :: 200_000
+H3B_PARKED :: 8 * 1024
 H3B_SETTLE :: 100 * time.Millisecond
 H3B_REST :: 300 * time.Millisecond
 
@@ -184,7 +185,7 @@ H3B_Source :: struct {
 }
 
 h3b_source_rests :: proc(source: ^H3B_Source) -> bool {
-	if !source.large || source.rested || source.sent < H3B_LARGE / 2 {
+	if !source.large || source.rested || source.sent < H3B_PARKED {
 		return false
 	}
 

@@ -587,7 +587,7 @@ body_seconds_until_cut :: proc(
 	s := b.s
 	s.config = config
 	s.transport.credit.window = 16 * 1024
-	s.transport.credit.floor.window = 16 * 1024
+	s.transport.credit.start.window = 16 * 1024
 	s.transport.model.recv_data = parked
 	slot.request.body_min_rate = override
 	slot.request_body.taken = taken
@@ -788,6 +788,55 @@ h3_request_body_is_read_from_the_stream_it_waits_in :: proc(t: ^testing.T) {
 	testing.expect_value(t, want, 5 * len(octets))
 	testing.expect_value(t, s.transport.model.recv_max_data, 1 << 20 + s.transport.model.recv_data)
 	testing.expect(t, live_body_settle(s, slot) && !slot.released)
+}
+
+@(test)
+h3_a_request_says_what_its_body_still_brings :: proc(t: ^testing.T) {
+	DATA :: "0123456789"
+	octets: [4]u8
+	framed :: proc(rest: u64) -> u64 {
+		return rest + rest / BODY_FRAME_LEAST * BODY_FRAME_HEADER + BODY_FRAME_HEADER_MOST
+	}
+
+	for length in ([]int{-1, 0, len(DATA), 3 * len(DATA), 1 << 20}) {
+		text: [16]u8
+		declared := []Field{{"content-length", fmt.bprintf(text[:], "%d", length), false}}
+		b, slot := body_bench(..declared[:1 if length >= 0 else 0])
+		defer bench_close(b, slot)
+
+		if length <= 0 {
+			testing.expect_value(t, live_body_rest(slot), quic.STREAM_REST_UNKNOWN)
+			continue
+		}
+
+		testing.expect_value(t, live_body_rest(slot), framed(u64(length)))
+		body_octets(b, slot, {{type = FRAME_DATA, payload = DATA}})
+
+		for left := len(DATA); left > 0; {
+			taken, status := request_body_read(&slot.request, octets[:])
+			testing.expect(t, taken == min(left, len(octets)) && status == .Chunk)
+			left -= taken
+			rest := u64(length - len(DATA) + left)
+			expected := framed(rest)
+
+			if rest == 0 {
+				expected = quic.STREAM_REST_UNKNOWN
+			} else if length == len(DATA) {
+				expected = rest
+			}
+
+			testing.expectf(t, live_body_rest(slot) == expected, "%d of %d: %d", rest, length, live_body_rest(slot))
+		}
+	}
+
+	b, slot := body_bench(Field{"content-length", "10", false})
+	defer bench_close(b, slot)
+	slot.dispatched = false
+	testing.expect_value(t, live_body_rest(slot), quic.STREAM_REST_UNKNOWN)
+	slot.dispatched = true
+	slot.extended = true
+	testing.expect_value(t, live_body_rest(slot), quic.STREAM_REST_UNKNOWN)
+	slot.extended = false
 }
 
 @(test)
