@@ -24,6 +24,7 @@ Adopt_Config :: struct {
 	refused_packets:                                                  ^u64,
 	cid_shard:                                                        Maybe(u8),
 	reader:                                                           Stream_Reader,
+	keys:                                                             ^Key_Cache,
 }
 
 Stream_Reader :: struct {
@@ -205,7 +206,7 @@ adopt_established :: proc(
 	c.hs = owner^
 	owner^ = {}
 	if cfg.role == .Server do handshake_server_confirm(&c.hs)
-	one_rtt_ciphers_key(&c.ciphers, &c.hs)
+	c.keys = cfg.keys
 	if cfg.role == .Client && !c.hs.handshake_discarded {
 		c.model.handshake_armed = true
 		c.model.spaces[1].discarded = false
@@ -2183,6 +2184,7 @@ Stream_Store :: struct {
 	post_handshakes: ^budget.Block_Pool,
 	flights:    ^budget.Block_Pool,
 	early_controls: ^budget.Block_Pool,
+	keys:       ^budget.Block_Pool,
 }
 
 stream_page_bytes :: proc() -> int {

@@ -1113,6 +1113,8 @@ server_with_a_small_h3_window_takes_uploads_larger_than_it :: proc(t: ^testing.T
 	testing.expectf(t, string(jobs[1].received[:]) == string(body), "echoed %d of %d bytes", len(jobs[1].received), len(body))
 	testing.expect(t, len(body) > US_SMALL_WINDOW, "the upload is larger than the window")
 	testing.expect_value(t, async.server_h3_stats(&app.server).packets_unstored, 0)
+	keys := async.server_memory(&app.server).pools[async.SERVER_POOL_QUIC_KEY]
+	testing.expect(t, keys.used > 0 && keys.used <= 2, "each of the two listeners takes the slots it needs")
 	uc_free(&run)
 	uc_site_stop(t, site)
 }

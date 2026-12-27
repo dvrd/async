@@ -161,6 +161,7 @@ Connection_Config :: struct {
 	local_uni_streams:   u64,
 	most:                Credit_Limits,
 	refused_packets:     ^u64,
+	keys:                ^Key_Cache,
 	max_datagram:        int,
 	full_size:           bool,
 }
@@ -226,7 +227,8 @@ Connection :: struct {
 	material:                                    Connection_Material,
 	shared:                                      [32]u8,
 	hs:                                          Handshake,
-	ciphers:                                     One_RTT_Ciphers,
+	keys:                                        ^Key_Cache,
+	key_slot:                                    ^Key_Slot,
 	model:                                       Recovery,
 	spaces:                                      ^Handshake_Spaces,
 	spaces_allocator:                            mem.Allocator,
@@ -543,6 +545,7 @@ connection_init :: proc(c: ^Connection, cfg: Connection_Config) -> (result: Conn
 	c.max_datagram = max_datagram
 	c.material = cfg.material
 	c.shared = cfg.material.shared
+	c.keys = cfg.keys
 	c.local_cid_len = len(cfg.local_cid)
 	c.peer_cid_len = len(cfg.peer_cid)
 	copy(c.local_cid[:], cfg.local_cid)
@@ -644,7 +647,7 @@ connection_destroy :: proc(c: ^Connection) {
 	}
 
 	handshake_fail(&c.hs)
-	one_rtt_ciphers_wipe(&c.ciphers)
+	ciphers_give(c)
 	crypto.zero_explicit(&c.shared, size_of(c.shared))
 	crypto.zero_explicit(&c.expected_finished, size_of(c.expected_finished))
 	crypto.zero_explicit(&c.material.shared, size_of(c.material.shared))
@@ -720,7 +723,10 @@ advance_write_keys :: proc(c: ^Connection) -> Session_Error {
 		return e
 	}
 
-	packet_cipher_key(&c.ciphers.write, &c.hs.one_rtt_write)
+	if ciphers := ciphers_held(c); ciphers != nil {
+		packet_cipher_key(&ciphers.write, &c.hs.one_rtt_write)
+	}
+
 	return .None
 }
 
@@ -975,7 +981,7 @@ cancel :: proc(c: ^Connection) {
 	c.model.closed = true
 	closing_end(c)
 	handshake_fail(&c.hs)
-	one_rtt_ciphers_wipe(&c.ciphers)
+	ciphers_give(c)
 	crypto.zero_explicit(&c.shared, size_of(c.shared))
 	streams_clear(c)
 }
@@ -1403,6 +1409,7 @@ ingest_datagram :: proc(
 
 	defer scratch_give(packet)
 	unprotected := consumed
+	ciphers := ciphers_take(c, level)
 
 	if level == .One_RTT {
 		unprotected = min(consumed, 1 + c.local_cid_len + 4 + 16)
@@ -1414,7 +1421,7 @@ ingest_datagram :: proc(
 		packet[:unprotected],
 		level,
 		c.local_cid_len,
-		ciphers = &c.ciphers,
+		ciphers = ciphers,
 	) != .None {
 		note_unparsed(c, path, len(datagram))
 		c.reason = "header protection"
@@ -1473,7 +1480,7 @@ ingest_datagram :: proc(
 		datagram[header_end:consumed],
 		level,
 		full,
-		ciphers = &c.ciphers,
+		ciphers = ciphers,
 	)
 	if oerr != .None {
 		if oerr == .Invalid_Header && fields.reserved_bits != 0 {
@@ -2395,7 +2402,11 @@ three_ptos_after :: proc(c: ^Connection, now: i64) -> i64 {
 previous_keys_tick :: proc(c: ^Connection, now: i64) {
 	if c.hs.one_rtt_read.has_prev && c.previous_keys_until != 0 && now >= c.previous_keys_until {
 		packet_keys_discard_previous(&c.hs.one_rtt_read)
-		packet_generations_discard_previous(&c.ciphers.read_generations)
+
+		if ciphers := ciphers_held(c); ciphers != nil {
+			packet_generations_discard_previous(&ciphers.read_generations)
+		}
+
 		c.previous_keys_until = 0
 	}
 }
@@ -2544,7 +2555,7 @@ advance_crypto :: proc(c: ^Connection) -> Connection_Error {
 				return .Handshake
 			}
 
-			one_rtt_ciphers_key(&c.ciphers, &c.hs)
+			ciphers_renew(c)
 
 			c.authed = true
 		}
@@ -2651,7 +2662,7 @@ install_server_keys :: proc(c: ^Connection) -> Connection_Error {
 		return .Handshake
 	}
 
-	one_rtt_ciphers_key(&c.ciphers, &c.hs)
+	ciphers_renew(c)
 
 	c.expected_finished = finished
 	c.hs.have_one_rtt = true
@@ -3586,6 +3597,7 @@ seal_and_emit :: proc(
 		}
 	}
 
+	ciphers := ciphers_take(c, level)
 	sealed, serr := handshake_payload_seal(
 		&c.hs,
 		packet[header:],
@@ -3593,7 +3605,7 @@ seal_and_emit :: proc(
 		plaintext,
 		level,
 		full,
-		ciphers = &c.ciphers,
+		ciphers = ciphers,
 	)
 	crypto.zero_explicit(raw_data(plaintext), len(plaintext))
 	crypto.zero_explicit(raw_data(content), len(content))
@@ -3608,7 +3620,7 @@ seal_and_emit :: proc(
 		   packet,
 		   level,
 		   c.peer_cid_len,
-		   ciphers = &c.ciphers,
+		   ciphers = ciphers,
 	   ) !=
 	   .None {
 		fail(c, "header protection")

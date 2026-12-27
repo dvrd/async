@@ -180,7 +180,7 @@ confirm_early :: proc(
 	handshake_fail(&c.hs)
 	c.hs = owner^
 	if c.role == .Server do handshake_server_confirm(&c.hs)
-	one_rtt_ciphers_key(&c.ciphers, &c.hs)
+	ciphers_renew(c)
 	owner^ = {}
 	if accepted && c.role == .Server {
 		c.hs.zero_rtt_read = early_read

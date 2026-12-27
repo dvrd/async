@@ -3,6 +3,7 @@ package quic
 import "base:runtime"
 import "core:crypto"
 import "core:crypto/siphash"
+import "shared:async/budget"
 import async "shared:async/runtime"
 import "core:mem"
 import "core:net"
@@ -225,6 +226,8 @@ Listener :: struct {
 	inbox:                 ^Listener_Inbox,
 	inbox_next:            bool,
 	received:              ^Receive_Batch,
+	keys:                  Key_Cache,
+	key_pool:              ^budget.Block_Pool,
 }
 
 when ODIN_TEST {
@@ -1028,6 +1031,7 @@ listener_table_init :: proc(s: ^Listener) {
 	s.free = make([dynamic]i32, s.allocator)
 	s.addresses = make(map[u32]Listener_Address, 16, s.allocator)
 	index_init(&s.index, s.allocator)
+	key_cache_init(&s.keys, s.key_pool, s.allocator, s.capacity)
 	s.occupied = 0
 	s.unindexed = 0
 	s.retrying = { head = -1, tail = -1 }
@@ -1045,6 +1049,7 @@ listener_table_destroy :: proc(s: ^Listener) {
 	delete(s.addresses)
 	s.addresses = nil
 	index_destroy(&s.index)
+	key_cache_destroy(&s.keys)
 	s.occupied = 0
 	s.unindexed = 0
 	s.retrying = { head = -1, tail = -1 }
@@ -1059,8 +1064,9 @@ listener_table_bytes :: proc(s: ^Listener) -> int {
 	per_slot := size_of(^Server_Conn) + size_of(time.Tick) + size_of(Listener_Slot)
 	entries := len(s.index.current.entries) + len(s.index.old.entries) + len(s.index.spare)
 	index := entries * size_of(Index_Entry) + index_record_bytes(&s.index)
+	keys := s.keys.count * size_of(Key_Slot) if s.keys.pool == nil else 0
 
-	return s.table_size * per_slot + cap(s.free) * size_of(i32) + index
+	return s.table_size * per_slot + cap(s.free) * size_of(i32) + index + keys
 }
 
 listener_table_free :: proc(s: ^Listener) {

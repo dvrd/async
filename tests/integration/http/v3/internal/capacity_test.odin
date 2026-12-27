@@ -488,6 +488,8 @@ h3_fresh_connection_footprint_is_bounded_and_returned :: proc(t: ^testing.T) {
 	joined = true
 
 	testing.expect_value(t, listener_occupied(&server.listener), 1)
+	testing.expect_value(t, server.listener.keys.count, 1)
+	testing.expect(t, quic.ciphers_held(&pool.slots[0].client.transport) != nil, "the client expands its keys for each packet")
 	footprint := tracker.current_memory_allocated - baseline - i64(listener_table_bytes(&server.listener) - table)
 	testing.expectf(
 		t,

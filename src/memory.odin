@@ -34,6 +34,8 @@ SERVER_QUIC_STREAM_SHARE_PERCENT :: 12
 
 SERVER_QUIC_PAGE_SHARE_PERCENT :: 2
 
+SERVER_QUIC_KEY_SHARE_PERCENT :: 1
+
 SERVER_H3_CONNECTIONS_PER_FLIGHT :: 16
 SERVER_H3_CONNECTIONS_PER_POST_HANDSHAKE :: 64
 SERVER_H3_CONNECTIONS_PER_EARLY_CONTROL :: 256
@@ -64,6 +66,9 @@ SERVER_H3_PLAN_PERCENT :: 88
 	100,
 )
 
+#assert(2 * SERVER_QUIC_KEY_SHARE_PERCENT == SERVER_QUIC_PAGE_SHARE_PERCENT)
+#assert(SERVER_MIN_QUIC_PAGES_PER_SHARE * size_of(quic.Stream_Page) >= 2 * size_of(quic.Key_Slot))
+
 SERVER_TLS_CONNECTION_BATCHES :: 2
 SERVER_TLS_CONTROL_BYTES :: 64
 SERVER_CONNECTIONS_KEPT :: 16
@@ -89,7 +94,8 @@ SERVER_POOL_QUIC_EARLY_CONTROL :: 15
 SERVER_POOL_H3_PENDING :: 16
 SERVER_POOL_H2_BUFFER :: 17
 SERVER_POOL_H2_EXTENSION :: 18
-SERVER_POOLS :: 19
+SERVER_POOL_QUIC_KEY :: 19
+SERVER_POOLS :: 20
 
 SERVER_MIN_BLOCKS_PER_SHARE :: 2
 SERVER_MIN_LARGE_PER_SHARE :: 1
@@ -98,7 +104,7 @@ SERVER_MIN_TLS_PER_SHARE :: 1
 SERVER_MIN_H1_BUFFERS_PER_SHARE :: 3
 SERVER_MIN_WS_SESSIONS :: 1
 SERVER_MIN_QUIC_STREAMS_PER_SHARE :: 4 * quic.STREAM_STORE_SHARE
-SERVER_MIN_QUIC_PAGES_PER_SHARE :: quic.STREAM_PAGES
+SERVER_MIN_QUIC_PAGES_PER_SHARE :: 8
 SERVER_MIN_QUIC_POST_HANDSHAKES_PER_SHARE :: 1
 SERVER_MIN_QUIC_FLIGHTS_PER_SHARE :: 4
 SERVER_MIN_QUIC_EARLY_CONTROLS_PER_SHARE :: 1
@@ -264,6 +270,10 @@ server_quic_page_bytes :: proc() -> int {
 	return server_block_round(size_of(quic.Stream_Page))
 }
 
+server_quic_key_slot_bytes :: proc() -> int {
+	return server_block_round(size_of(quic.Key_Slot))
+}
+
 server_quic_post_handshake_bytes :: proc() -> int {
 	return server_block_round(size_of(quic.Post_Handshake_Buffers))
 }
@@ -427,11 +437,14 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 		sharded = true,
 	}
 
-	h3_connections, quic_pages := 0, 0
+	h3_connections, quic_pages, quic_keys := 0, 0, 0
 
 	if .HTTP3 in needs.protocols {
 		h3_connections = needs.h3_connections
-		share := rest / 100 * SERVER_QUIC_PAGE_SHARE_PERCENT
+		slot := i64(server_quic_key_slot_bytes())
+		quic_keys = int(rest / 100 * SERVER_QUIC_KEY_SHARE_PERCENT / slot)
+		quic_keys = min(quic_keys, max(h3_connections, needs.workers + 1))
+		share := rest / 100 * SERVER_QUIC_PAGE_SHARE_PERCENT - i64(quic_keys) * slot
 		quic_pages = int(share / i64(server_quic_page_bytes()))
 	}
 
@@ -447,6 +460,14 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 		name    = "quic.stream_page",
 		stride  = server_quic_page_bytes(),
 		count   = quic_pages,
+		align   = budget.BLOCK_ALIGNMENT,
+		sharded = true,
+	}
+
+	plan.specs[SERVER_POOL_QUIC_KEY] = {
+		name    = "quic.key_slot",
+		stride  = server_quic_key_slot_bytes(),
+		count   = quic_keys,
 		align   = budget.BLOCK_ALIGNMENT,
 		sharded = true,
 	}
@@ -761,6 +782,7 @@ server_memory_plan_enough :: proc(plan: Server_Memory_Plan, needs: Server_Memory
 		pages := plan.specs[SERVER_POOL_QUIC_PAGE].count
 
 		if pages / shares < SERVER_MIN_QUIC_PAGES_PER_SHARE do return false
+		assert(plan.specs[SERVER_POOL_QUIC_KEY].count >= shares, "a listener has no slot for keys")
 		post_handshakes := plan.specs[SERVER_POOL_QUIC_POST_HANDSHAKE].count
 
 		if post_handshakes / shares < SERVER_MIN_QUIC_POST_HANDSHAKES_PER_SHARE do return false
@@ -898,6 +920,7 @@ server_memory :: proc(s: ^Server) -> Server_Memory {
 		SERVER_POOL_H2_PAIR       = &s._blocks.pairs,
 		SERVER_POOL_H3_CONNECTION = &s._h3_requests.connections,
 		SERVER_POOL_QUIC_PAGE = &s._h3_requests.stream_pages,
+		SERVER_POOL_QUIC_KEY = &s._h3_requests.key_slots,
 		SERVER_POOL_QUIC_POST_HANDSHAKE = &s._h3_requests.post_handshakes,
 		SERVER_POOL_QUIC_FLIGHT = &s._h3_requests.flights,
 		SERVER_POOL_QUIC_EARLY_CONTROL = &s._h3_requests.early_controls,
@@ -981,6 +1004,8 @@ server_memory_begin :: proc(s: ^Server, workers: int) -> Error {
 			plan.specs[SERVER_POOL_QUIC_EARLY_CONTROL].stride,
 			budget.region_slice(&s._region, plan, SERVER_POOL_H3_PENDING),
 			plan.specs[SERVER_POOL_H3_PENDING].stride,
+			budget.region_slice(&s._region, plan, SERVER_POOL_QUIC_KEY),
+			plan.specs[SERVER_POOL_QUIC_KEY].stride,
 			s._config.allocator,
 		)
 

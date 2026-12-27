@@ -440,8 +440,7 @@ server_memory_plan_sets_a_slot_aside_per_h3_connection :: proc(t: ^testing.T) {
 	required := server_memory_required(needs)
 	added := 100_000 * each + side(needs) - side(least) + tables - server_h3_table_bytes(least)
 	testing.expect_value(t, server_memory_fixed(needs), server_memory_fixed(least) + added)
-	memory_expect_least_rest(t, needs, 12_240_000)
-	memory_expect_least_rest(t, least, 12_240_000)
+	memory_expect_least_rest(t, needs, MEMORY_PIN_LEAST_REST)
 	plan := server_memory_plan(required, needs)
 	testing.expect_value(t, plan.shortfall_bytes, i64(0))
 	testing.expect_value(t, plan.specs[SERVER_POOL_H3_CONNECTION].count, 100_000)
@@ -458,18 +457,17 @@ server_memory_plan_sets_a_slot_aside_per_h3_connection :: proc(t: ^testing.T) {
 	early_stride := plan.specs[SERVER_POOL_QUIC_EARLY_CONTROL].stride
 	testing.expect(t, early_stride >= size_of(quic.Early_Controls))
 	blocks := plan.specs[SERVER_POOL_QUIC_STREAM].count
-	testing.expect_value(t, blocks, server_memory_plan(server_memory_required(least), least).specs[SERVER_POOL_QUIC_STREAM].count)
+	testing.expect_value(t, blocks, MEMORY_PIN_LEAST_REST / 100 * SERVER_QUIC_STREAM_SHARE_PERCENT / quic.STREAM_STORE_STRIDE)
+	keys := plan.specs[SERVER_POOL_QUIC_KEY]
+	testing.expect(t, keys.stride >= size_of(quic.Key_Slot) && keys.count >= shares)
 	testing.expect(t, blocks >= shares * SERVER_MIN_QUIC_STREAMS_PER_SHARE, "the least blocks to lend")
 	testing.expect_value(t, server_memory_plan(required - 1, needs).shortfall_bytes, i64(1))
 }
 
-when ODIN_ARCH == .amd64 {
-	MEMORY_PIN_LIVE :: 34_824
-	MEMORY_PIN_CONNECTION :: 28_104
-} else {
-	MEMORY_PIN_LIVE :: 35_336
-	MEMORY_PIN_CONNECTION :: 28_616
-}
+MEMORY_PIN_LIVE :: 28_232
+MEMORY_PIN_CONNECTION :: 21_504
+MEMORY_PIN_KEY_SLOT :: 6_656 when ODIN_ARCH == .amd64 else 7_168
+MEMORY_PIN_LEAST_REST :: 11_084_800 when ODIN_ARCH == .amd64 else 11_136_000
 
 memory_pin_shape :: proc(http3: H3_Server_Config) -> Server_Memory_Shape {
 	settings := Server_Config {
@@ -489,6 +487,7 @@ server_memory_pins_the_sizes_an_h3_connection_is_planned_from :: proc(t: ^testin
 	testing.expect_value(t, size_of(quic.Connection_Flight), 19_968)
 	testing.expect_value(t, size_of(quic.Stream_Page), 2_880)
 	testing.expect_value(t, quic.STREAM_STORE_STRIDE, 1_280)
+	testing.expect_value(t, server_quic_key_slot_bytes(), MEMORY_PIN_KEY_SLOT)
 	live := server_h3_connection_bytes()
 	slot := server_h3_slot_bytes()
 	testing.expect_value(t, live, (MEMORY_PIN_LIVE + 63) / 64 * 64)
@@ -497,15 +496,15 @@ server_memory_pins_the_sizes_an_h3_connection_is_planned_from :: proc(t: ^testin
 	testing.expect_value(t, needs.h3_connections, 1000)
 	fixed := server_memory_fixed(needs)
 	testing.expect_value(t, fixed - 1000 * i64(slot), i64(4_500_334))
-	memory_expect_least_rest(t, needs, 12_240_000)
+	memory_expect_least_rest(t, needs, MEMORY_PIN_LEAST_REST)
 	plan := server_memory_plan(1 << 30, needs)
 	lendable := int((1 << 30 - fixed) / 100 * SERVER_QUIC_STREAM_SHARE_PERCENT / 1280)
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_STREAM].count, lendable)
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_FLIGHT].count, 63)
-	when ODIN_ARCH != .amd64 {
-		testing.expect_value(t, lendable, 96_803)
-		testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_PAGE].count, 7_170)
-	}
+	testing.expect_value(t, lendable, 97_469)
+	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_KEY].count, 1000)
+	pages := 4_908 when ODIN_ARCH == .amd64 else 4_731
+	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_PAGE].count, pages)
 }
 
 @(test)

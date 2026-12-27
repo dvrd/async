@@ -261,6 +261,8 @@ Pair :: struct {
 	payloads:       []u8,
 	timers:         []sim.Timer_Slot,
 	flight:         ^Flight,
+	keys:           quic.Key_Cache,
+	key_slots:      [2]quic.Key_Slot,
 }
 
 open_pair :: proc(
@@ -279,6 +281,11 @@ open_pair :: proc(
 	p.flight = build_flight(t)
 	p.client = new(quic.Connection)
 	p.server = new(quic.Connection)
+
+	for &slot in p.key_slots {
+		quic.key_cache_add(&p.keys, &slot)
+	}
+
 	local_storage := [?]u8{1, 2, 3, 4, 5, 6, 7, 8}
 	peer := [?]u8{8, 7, 6, 5, 4, 3, 2, 1}
 	local := local_storage[:0] if zero_client_cid else local_storage[:]
@@ -296,6 +303,7 @@ open_pair :: proc(
 				raise_stream_limits = raise_stream_limits,
 				max_datagram = 1200,
 				full_size = full_size,
+				keys = &p.keys,
 			},
 		),
 		.None,
@@ -317,6 +325,7 @@ open_pair :: proc(
 				refused_packets = server_refused,
 				max_datagram = 1200,
 				full_size = full_size,
+				keys = &p.keys,
 			},
 		),
 		.None,
@@ -849,10 +858,14 @@ peer_started_key_update_updates_both_directions :: proc(t: ^testing.T) {
 	key_update_exchange(t, p, 0, 1)
 }
 
-ciphers_wiped :: proc(c: ^quic.Connection) -> bool {
-	bytes_of := (cast([^]u8)&c.ciphers)[:size_of(c.ciphers)]
+key_slots_wiped :: proc(p: ^Pair) -> bool {
+	for &slot in p.key_slots {
+		if slot.holder != nil || !mem.check_zero(mem.ptr_to_bytes(&slot.ciphers)) {
+			return false
+		}
+	}
 
-	return crypto.is_zero_constant_time(bytes_of) == 1
+	return true
 }
 
 @(test)
@@ -861,10 +874,11 @@ established_packets_key_no_aes :: proc(t: ^testing.T) {
 	stale := quic.aes_stale_keyings
 	p := open_pair(t, wide_limits(), false)
 	defer close_pair(p)
-	testing.expect(t, ciphers_wiped(p.client) && ciphers_wiped(p.server))
+	testing.expect(t, key_slots_wiped(p), "a connection holds keys before its first packet")
 	settle(t, p)
-	testing.expect(t, p.client.ciphers.read.keyed && p.server.ciphers.write.keyed)
-	testing.expect(t, p.client.ciphers.read_generations.has_next)
+	client, server := quic.ciphers_held(p.client), quic.ciphers_held(p.server)
+	testing.expect(t, client != nil && client.read.keyed && client.read_generations.has_next)
+	testing.expect(t, server != nil && server.write.keyed)
 	before := quic.aes_keyings
 	key_update_exchange(t, p, 0, 1)
 	testing.expect_value(t, quic.aes_keyings - before, 0)
@@ -873,12 +887,41 @@ established_packets_key_no_aes :: proc(t: ^testing.T) {
 	testing.expect_value(t, quic.aes_keyings - before, 2 * 2 + 2)
 	before = quic.aes_keyings
 	key_update_exchange(t, p, 4, 5)
+	testing.expect(t, client.read_generations.has_previous && server.read_generations.has_previous)
+	p.link.now += 5000
+	key_update_exchange(t, p, 8, 9)
 	testing.expect_value(t, quic.aes_keyings - before, 0)
+	testing.expect(t, !client.read_generations.has_previous && !server.read_generations.has_previous)
+	testing.expect(t, mem.check_zero(mem.ptr_to_bytes(&server.read_generations.previous)))
 	testing.expect_value(t, quic.aes_stale_keyings, stale)
 	quic.cancel(p.client)
-	testing.expect(t, ciphers_wiped(p.client))
+	testing.expect(t, quic.ciphers_held(p.client) == nil && quic.ciphers_held(p.server) != nil)
 	quic.connection_destroy(p.server)
-	testing.expect(t, ciphers_wiped(p.server))
+	testing.expect(t, key_slots_wiped(p), "a connection that ended left its keys behind")
+}
+
+@(test)
+connections_that_share_one_key_slot_update_their_keys :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	stale := quic.aes_stale_keyings
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	p.keys = {}
+	quic.key_cache_add(&p.keys, &p.key_slots[0])
+	settle(t, p)
+
+	for round in u64(0) ..< 3 {
+		before := quic.aes_keyings
+		peer_key_update(t, p)
+		testing.expect(t, quic.aes_keyings - before >= 3 * 5, "the two did not take turns")
+		testing.expect(t, p.server.hs.one_rtt_read.has_prev && p.client.hs.one_rtt_read.has_prev)
+		p.link.now += 5000
+		key_update_exchange(t, p, 4 * round, 4 * round + 1)
+		testing.expect(t, !p.server.hs.one_rtt_read.has_prev && !p.client.hs.one_rtt_read.has_prev)
+	}
+
+	testing.expect_value(t, quic.aes_stale_keyings, stale)
+	testing.expect(t, quic.established(p.client) && quic.established(p.server))
 }
 
 @(test)

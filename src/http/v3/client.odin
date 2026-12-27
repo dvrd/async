@@ -205,6 +205,8 @@ Client :: struct {
 	ends:                       Endpoint_Streams,
 	retry:                      Client_Retry,
 	transport:                  quic.Connection,
+	keys:                       quic.Key_Cache,
+	key_slot:                   quic.Key_Slot,
 	adopted:                    bool,
 	request:                    Client_Request,
 	header_count, header_bytes: int,

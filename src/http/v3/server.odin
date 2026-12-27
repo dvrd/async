@@ -3721,6 +3721,7 @@ listener_listen :: proc(s: ^Server) -> (int, bool) {
 	s.retry_above = s.config.retry_above
 	s.reset = s.config.reset
 	s.receive_wanted = listener_receive_buffer(s.config)
+	s.key_pool = s.config.stream_store.keys
 	server_install(s)
 	port, listening := quic.listener_listen(&s.ln)
 

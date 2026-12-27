@@ -100,6 +100,7 @@ H3_Request_Pools :: struct {
 	flights:   budget.Sharded_Pool,
 	early_controls: budget.Sharded_Pool,
 	pendings:  budget.Sharded_Pool,
+	key_slots: budget.Sharded_Pool,
 	region:    []u8,
 	storage:   []budget.Block_Pool,
 	next:      []u32,
@@ -128,11 +129,13 @@ h3_request_pools_init :: proc(
 	early_control_stride: int,
 	pendings: []u8,
 	pending_stride: int,
+	key_slots: []u8,
+	key_slot_stride: int,
 	allocator: mem.Allocator,
 ) -> budget.Error {
 	assert(listeners > 0)
 	assert(stride % budget.BLOCK_ALIGNMENT == 0)
-	storage := make([]budget.Block_Pool, 9 * listeners, allocator) or_return
+	storage := make([]budget.Block_Pool, 10 * listeners, allocator) or_return
 	next, failed := make([]u32, len(connections) / connection_stride, allocator)
 
 	if failed != nil {
@@ -226,8 +229,18 @@ h3_request_pools_init :: proc(
 			&p.pendings,
 			pendings,
 			pending_stride,
-			storage[8 * listeners:],
+			storage[8 * listeners:9 * listeners],
 			len(pendings) / pending_stride,
+		)
+	}
+
+	if initialized == .None && len(key_slots) > 0 {
+		initialized = budget.sharded_pool_init(
+			&p.key_slots,
+			key_slots,
+			key_slot_stride,
+			storage[9 * listeners:],
+			len(key_slots) / key_slot_stride,
 		)
 	}
 
@@ -240,7 +253,7 @@ h3_request_pools_init :: proc(
 
 	p.counted = i64(len(requests) + len(records) + len(streams))
 	p.counted += i64(len(stream_pages) + len(post_handshakes))
-	p.counted += i64(len(flights) + len(early_controls) + len(pendings))
+	p.counted += i64(len(flights) + len(early_controls) + len(pendings) + len(key_slots))
 	sync.atomic_add(&gauge.shards[0].bytes, p.counted)
 	return nil
 }
@@ -278,6 +291,10 @@ h3_request_pools_destroy :: proc(p: ^H3_Request_Pools) {
 
 	if p.pendings.pools != nil {
 		budget.sharded_pool_destroy(&p.pendings)
+	}
+
+	if p.key_slots.pools != nil {
+		budget.sharded_pool_destroy(&p.key_slots)
 	}
 
 	sync.atomic_sub(&p.gauge.shards[0].bytes, p.counted)
@@ -323,6 +340,10 @@ h3_request_pool_of :: proc(
 
 	if p.streams.pools != nil && p.early_controls.pools != nil {
 		streams.early_controls = &p.early_controls.pools[shard]
+	}
+
+	if p.key_slots.pools != nil {
+		streams.keys = &p.key_slots.pools[shard]
 	}
 
 	if p.connections.pools != nil {

@@ -83,8 +83,17 @@ A connection holds the QUIC records of 16 streams. With the 17th it took a block
 It now takes a page of eight records, 2,880 octets, when it needs one, and gives back the last page once nothing on it is open and its peer may not open streams that need it. The same server has 7,170 pages. A client with 31 requests open takes seven while they are open. Its connection keeps three after them, for the requests the client may open next.
 
 - **Hosts check:** nothing in code through `server_begin`. `server_memory(s).pools` calls the pool `quic.stream_page`; it was `quic.stream_extension`.
-- Root: `SERVER_POOL_QUIC_EXTENSION` is `SERVER_POOL_QUIC_PAGE`, `SERVER_QUIC_EXTENSION_SHARE_PERCENT` is `SERVER_QUIC_PAGE_SHARE_PERCENT`, `SERVER_MIN_QUIC_EXTENSIONS_PER_SHARE` (1) is `SERVER_MIN_QUIC_PAGES_PER_SHARE` (17, as many records), `server_quic_extension_bytes` is `server_quic_page_bytes`, and `H3_Request_Pools.extensions` is `stream_pages`.
+- Root: `SERVER_POOL_QUIC_EXTENSION` is `SERVER_POOL_QUIC_PAGE`, `SERVER_QUIC_EXTENSION_SHARE_PERCENT` is `SERVER_QUIC_PAGE_SHARE_PERCENT`, `SERVER_MIN_QUIC_EXTENSIONS_PER_SHARE` (1) is `SERVER_MIN_QUIC_PAGES_PER_SHARE`, `server_quic_extension_bytes` is `server_quic_page_bytes`, and `H3_Request_Pools.extensions` is `stream_pages`.
 - For a host that drives `shared:async/quic` itself: `Stream_Store.extensions` is `pages`, a pool whose blocks hold `stream_page_bytes()`; `stream_extension_bytes`, `Stream_Extension` and `Connection.extension` are gone. `release_stream` takes the number of the record.
+
+### A quiet QUIC connection holds no expanded keys
+
+AES expands a key of 16 octets into a table before it encrypts with it. Every QUIC connection held the tables of its current, next and previous keys, 7,136 octets, for as long as it lived. One that waits for the next request encrypts nothing.
+
+The tables now wait in slots of the listener. There is one for each connection, as far as 1% of what `memory_limit` leaves for the shared pools reaches (`SERVER_QUIC_KEY_SHARE_PERCENT`). A connection takes a slot with its first packet. When none is left it gets the one filled longest ago, and the connection that had it expands its keys again with its next packet. A GET costs the server what it did while the connections that are busy at the same time find a slot each. When every request had to expand its keys again, it cost 17.4 us of CPU instead of 14.5.
+
+- **Hosts check:** nothing in code through `server_begin`. `server_memory(s).pools` has one more pool, `quic.key_slot` (`SERVER_POOL_QUIC_KEY`), which shares its 2% of the pools with `quic.stream_page`; `SERVER_MIN_QUIC_PAGES_PER_SHARE` is 8.
+- For a host that drives `shared:async/quic` itself: `Connection.ciphers` is gone. `Adopt_Config.keys` and `Connection_Config.keys` name the `Key_Cache` a connection takes its slot from (`key_cache_init`, and `key_cache_destroy` once its connections have ended). A connection without one expands its keys for every packet, 0.7 us each time.
 
 ### A memory plan with HTTP/3 leaves the heap its part of `memory_limit`
 

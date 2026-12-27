@@ -2505,6 +2505,7 @@ client_early_config :: proc(c: ^Client) -> quic.Adopt_Config {
 		peer_uni = c.peer_uni,
 		peer_bidi_streams = c.peer_bidi_n,
 		peer_uni_streams = c.peer_uni_n,
+		keys = client_keys(c),
 	}
 }
 

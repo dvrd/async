@@ -2122,6 +2122,7 @@ live_adopt_config :: proc(s: ^Live) -> quic.Adopt_Config {
 		raise_stream_limits = true,
 		cid_shard = s.cid_shard,
 		reader = { take = live_stream_take, user = s, holds = true },
+		keys = &s.server.ln.keys if s.server != nil else nil,
 	}
 }
 
@@ -2260,6 +2261,14 @@ client_exchange_request :: proc(
 	pool_exchange_request(result, &pool, address, name, request, roots, deadline)
 }
 
+client_keys :: proc(c: ^Client) -> ^quic.Key_Cache {
+	if c.keys.count == 0 {
+		quic.key_cache_add(&c.keys, &c.key_slot)
+	}
+
+	return &c.keys
+}
+
 client_adopt :: proc(c: ^Client) -> bool {
 	if c.early_started && c.finished_sent && quic.early(&c.transport) {
 		return client_early_confirm(c)
@@ -2307,6 +2316,7 @@ client_adopt :: proc(c: ^Client) -> bool {
 			peer_uni = c.peer_uni,
 			peer_bidi_streams = c.peer_bidi_n,
 			peer_uni_streams = c.peer_uni_n,
+			keys = client_keys(c),
 		},
 	)
 
