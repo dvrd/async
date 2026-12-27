@@ -616,11 +616,11 @@ flight_take_moves_the_floor_to_the_same_indices :: proc(t: ^testing.T) {
 }
 
 @(test)
-floor_holds_the_initial_window_in_3280_bytes :: proc(t: ^testing.T) {
+floor_holds_the_initial_window_in_3120_bytes :: proc(t: ^testing.T) {
 	testing.expect_value(t, FLOOR_PACKETS, K_INITIAL_WINDOW_PACKETS)
 	testing.expect_value(t, FLOOR_FRAMES, 40)
-	testing.expect_value(t, size_of(Connection_Floor), 3280)
-	testing.expect_value(t, size_of(Connection_Flight), 20992)
+	testing.expect_value(t, size_of(Connection_Floor), 3120)
+	testing.expect_value(t, size_of(Connection_Flight), 19968)
 	testing.expect(t, FLOOR_PACKETS * K_MIN_INITIAL_DATAGRAM >= initial_window(K_MIN_INITIAL_DATAGRAM))
 }
 
