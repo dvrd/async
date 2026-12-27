@@ -1975,8 +1975,12 @@ buf_index :: proc(c: ^Connection, buf: ^Buf) -> int {
 	return STREAM_RESIDENT + int((at - extension) / size_of(Buf))
 }
 
+buf_id :: proc(c: ^Connection, slot: int) -> u64 {
+	return buf_at(c, slot).id
+}
+
 find_buf :: proc(c: ^Connection, id: u64) -> ^Buf {
-	slot := id_index_find(&c.buf_index, id)
+	slot := id_index_find(&c.buf_index, c, id, buf_id)
 
 	if slot < 0 {
 		return nil
@@ -1992,7 +1996,7 @@ release_record :: proc(c: ^Connection, buf: ^Buf) {
 	assert(buf.held == {})
 
 	if buf.used {
-		id_index_remove(&c.buf_index, buf.id)
+		id_index_remove(&c.buf_index, c, buf.id, buf_id)
 		slot := u8(buf_index(c, buf))
 		at := c.used_at[slot]
 		last := c.used_slots[c.used_count - 1]
@@ -2085,7 +2089,7 @@ new_record :: proc(c: ^Connection, id: u64) -> ^Buf {
 		buf := buf_at(c, i)
 		assert(!buf.used)
 		buf^ = { used = true, id = id }
-		id_index_insert(&c.buf_index, id, i)
+		id_index_insert(&c.buf_index, c, id, i, buf_id)
 		c.used_at[i] = u8(c.used_count)
 		c.used_slots[c.used_count] = u8(i)
 		c.used_count += 1

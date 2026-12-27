@@ -463,11 +463,11 @@ server_memory_plan_sets_a_slot_aside_per_h3_connection :: proc(t: ^testing.T) {
 }
 
 when ODIN_ARCH == .amd64 {
-	MEMORY_PIN_LIVE :: 50_216
-	MEMORY_PIN_CONNECTION :: 33_296
+	MEMORY_PIN_LIVE :: 45_608
+	MEMORY_PIN_CONNECTION :: 28_688
 } else {
-	MEMORY_PIN_LIVE :: 50_728
-	MEMORY_PIN_CONNECTION :: 33_808
+	MEMORY_PIN_LIVE :: 46_120
+	MEMORY_PIN_CONNECTION :: 29_200
 }
 
 memory_pin_shape :: proc(http3: H3_Server_Config) -> Server_Memory_Shape {
@@ -502,8 +502,8 @@ server_memory_pins_the_sizes_an_h3_connection_is_planned_from :: proc(t: ^testin
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_STREAM].count, lendable)
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_FLIGHT].count, 63)
 	when ODIN_ARCH != .amd64 {
-		testing.expect_value(t, lendable, 95_357)
-		testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_EXTENSION].count, 389)
+		testing.expect_value(t, lendable, 95_789)
+		testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_EXTENSION].count, 391)
 	}
 }
 

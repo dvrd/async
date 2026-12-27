@@ -1288,8 +1288,12 @@ sub_recv_retained :: proc(m: ^Recovery, s: ^Recovery_Stream, n: int) {
 	drop := min(n, s.recv_retained); s.recv_retained -= drop; sub_retained(m, s, drop)
 }
 
+recovery_stream_id :: proc(m: ^Recovery, slot: int) -> u64 {
+	return stream_at(m, slot).id
+}
+
 find_stream :: proc(m: ^Recovery, id: u64) -> int {
-	slot := id_index_find(&m.stream_index, id)
+	slot := id_index_find(&m.stream_index, m, id, recovery_stream_id)
 	assert(slot < 0 || stream_at(m, slot).active && stream_at(m, slot).id == id)
 
 	return slot
@@ -1300,7 +1304,7 @@ release_stream :: proc(m: ^Recovery, s: ^Recovery_Stream) {
 	assert(s.packets == 0, "a stream released with a packet in flight")
 	index := stream_slot_of(m, s)
 	assert(index >= 0 && index < stream_slots(m))
-	id_index_remove(&m.stream_index, s.id)
+	id_index_remove(&m.stream_index, m, s.id, recovery_stream_id)
 	s^ = {}
 	m.stream_active[index / 64] &~= u64(1) << uint(index % 64)
 	m.live_streams -= 1
@@ -1342,7 +1346,7 @@ alloc_stream :: proc(m: ^Recovery, id: u64) -> int {
 		assert(!s.active)
 		s^ = { active = true, id = id }
 		m.stream_active[w] |= u64(1) << uint(i % 64)
-		id_index_insert(&m.stream_index, id, i)
+		id_index_insert(&m.stream_index, m, id, i, recovery_stream_id)
 		m.live_streams += 1
 		note_peaks(m)
 		return i
