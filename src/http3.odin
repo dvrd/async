@@ -111,6 +111,7 @@ H3_Request_Pools :: struct {
 	pendings:  budget.Sharded_Pool,
 	region:    []u8,
 	storage:   []budget.Block_Pool,
+	next:      []u32,
 	allocator: mem.Allocator,
 	gauge:     ^Load_Gauge,
 	counted:   i64,
@@ -143,7 +144,14 @@ h3_request_pools_init :: proc(
 	assert(listeners > 0)
 	assert(stride % budget.BLOCK_ALIGNMENT == 0)
 	storage := make([]budget.Block_Pool, 10 * listeners, allocator) or_return
-	p^ = { storage = storage, allocator = allocator, gauge = gauge, region = streams }
+	next, failed := make([]u32, len(connections) / connection_stride, allocator)
+
+	if failed != nil {
+		delete(storage, allocator)
+		return failed
+	}
+
+	p^ = { storage = storage, next = next, allocator = allocator, gauge = gauge, region = streams }
 	initialized := budget.sharded_pool_init(
 		&p.requests,
 		requests,
@@ -183,11 +191,14 @@ h3_request_pools_init :: proc(
 	}
 
 	if initialized == .None && len(connections) > 0 {
-		initialized = budget.sharded_pool_init_shared(
+		initialized = budget.sharded_pool_init_on_demand(
 			&p.connections,
 			connections,
 			connection_stride,
 			storage[4 * listeners:5 * listeners],
+			next,
+			SERVER_CONNECTIONS_KEPT,
+			&gauge.shards[0].bytes,
 		)
 	}
 
@@ -243,12 +254,13 @@ h3_request_pools_init :: proc(
 
 	if initialized != .None {
 		delete(storage, allocator)
+		delete(next, allocator)
 		p^ = {}
 		return initialized
 	}
 
 	p.counted = i64(len(requests) + len(pages) + len(streams) + len(rings))
-	p.counted += i64(len(connections) + len(extensions) + len(post_handshakes))
+	p.counted += i64(len(extensions) + len(post_handshakes))
 	p.counted += i64(len(flights) + len(early_controls) + len(pendings))
 	sync.atomic_add(&gauge.shards[0].bytes, p.counted)
 	return nil
@@ -295,6 +307,7 @@ h3_request_pools_destroy :: proc(p: ^H3_Request_Pools) {
 
 	sync.atomic_sub(&p.gauge.shards[0].bytes, p.counted)
 	delete(p.storage, p.allocator)
+	delete(p.next, p.allocator)
 	p^ = {}
 }
 

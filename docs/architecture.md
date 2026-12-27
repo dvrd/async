@@ -30,6 +30,14 @@ Each worker of a `Runtime` (`src/runtime/scheduler.odin`, `reactor*.odin`) owns 
 - **`dedicated_poller`** gives each worker a poller thread of its own, so its readiness and timers are published while the worker is in a callback; a ready task still waits for its worker.
 - **Lock order:** a worker's reactor, then the registry (`Scheduler.mu`: the task list, counts, placement, start and stop), then workers by number. Callbacks run with no lock held; no path holds two reactors or two workers except `reserve`, `runtime_snapshot`, `retire_group_unstarted` and `wait_idle`, which take them all in order.
 
+## The server's memory
+
+`server_begin` plans what the server shares and every connection it allows within `memory_limit` (`server_memory_plan`, `src/memory.odin`), reserves one region of addresses for all of it (`src/budget/region.odin`) and carves its pools from that region. A pool that is empty refuses its taker or makes it wait; nothing grows past the plan.
+
+- **What connections share is taken at the start.** Request blocks, TLS records, stream blocks, ring groups, flights and WebSocket sessions: every page of them is written before the first accept.
+- **A connection's slot has memory while a connection holds it.** `server.connection` and `h3.connection` are pools on demand (`Pool_Spec.on_demand`, `src/budget/demand.odin`). The list of their free slots lives outside them, so a slot nobody took was never touched, and a slot that comes back returns its pages to the system, except for a few that stay ready (`SERVER_CONNECTIONS_KEPT`).
+- **Slots share pages.** They are not rounded up to whole ones, so a page goes back when every slot on it is free. The lock of the pool's shared part is held while pages go back: a neighbour taken in the meantime would lose what it wrote.
+
 ## Facades
 
 A facade is root code that composes capsules into what a host would otherwise wire by hand. Capsules never import one another to build one.

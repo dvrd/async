@@ -228,6 +228,10 @@ server_memory_plan_holds_every_connection_record :: proc(t: ^testing.T) {
 		testing.expect_value(t, connection.name, "server.connection")
 		testing.expect_value(t, connection.count, 1000 if tcp else 0)
 		testing.expect(t, !connection.sharded, "the accept task's alone")
+		for spec, index in plan.specs {
+			own := index == SERVER_POOL_CONNECTION || index == SERVER_POOL_H3_CONNECTION
+			testing.expectf(t, spec.on_demand == own, "%s on demand: %v", spec.name, spec.on_demand)
+		}
 		h2 := server_block_round(size_of(H2_Server)) + server_connection_heap_bytes(needs) if .HTTP2 in protocols else 0
 		testing.expect_value(t, connection.stride, server_block_round(size_of(Server_Connection)) + h2)
 		testing.expect_value(t, blocks.name, "request.block")

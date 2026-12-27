@@ -1181,6 +1181,61 @@ server_h3_handshakes_are_pressed_at_half_the_table_or_short_of_memory :: proc(t:
 }
 
 @(test)
+server_h3_handshakes_leave_connections_the_memory_planned_for_them :: proc(t: ^testing.T) {
+	WORKERS :: 2
+	CONNECTIONS :: 64
+	needs := memory_full_shape({.HTTP1, .HTTP2, .HTTP3}, WORKERS, CONNECTIONS, CONNECTIONS)
+	limit := server_memory_required(needs)
+	s := new(Server)
+	defer free(s)
+	s._config = {
+		protocols       = needs.protocols,
+		tls             = Accept_TLS_Config{},
+		request_bytes   = needs.request_bytes,
+		max_connections = CONNECTIONS,
+		max_handshakes  = SERVER_HANDSHAKES_OFF,
+		memory_limit    = limit,
+		http3           = {max_connections = CONNECTIONS / WORKERS, listeners = WORKERS},
+		allocator       = context.allocator,
+	}
+	s._plan = server_memory_plan(limit, needs)
+	s._h2_heap_bytes = server_connection_heap_bytes(needs)
+	testing.expect(t, server_memory_begin(s, WORKERS) == nil)
+	defer server_memory_end(s)
+
+	planned := s._region.reserved_bytes
+	pressed := limit / 100 * SERVER_LOAD_H3_RETRY - planned
+	refused := limit / 100 * SERVER_LOAD_H3_STOP - planned
+	line := limit / 100 * SERVER_LOAD_H3_RETRY
+	testing.expect(t, server_accounted_bytes(s) + refused < line, "what is held stays under both lines")
+	testing.expect_value(t, server_committed_bytes(s), planned)
+	heap := &s._gauge.shards[0].bytes
+	defer sync.atomic_sub(heap, refused)
+	sync.atomic_add(heap, pressed - 1)
+	testing.expect(t, !server_h3_handshake_pressed(s), "room left beside the plan")
+	sync.atomic_add(heap, 1)
+	testing.expect(t, server_h3_handshake_pressed(s), "the plan and the handshakes reach 91% of the limit")
+	sync.atomic_add(heap, refused - pressed - 1)
+	testing.expect_value(t, server_h3_handshake_admit(s), QUIC_Handshake_Admission.Admitted)
+	sync.atomic_add(heap, 1)
+	testing.expect_value(t, server_h3_handshake_admit(s), QUIC_Handshake_Admission.Refused)
+	testing.expect(t, server_load_admit(s), "a TCP client still finds the memory planned for it")
+
+	held := server_accounted_bytes(s)
+	connection, error := server_connection_take(s)
+
+	if !testing.expect_value(t, error, nil) {
+		return
+	}
+
+	connection.server = s
+	testing.expect(t, server_accounted_bytes(s) > held, "a connection holds memory")
+	testing.expect_value(t, server_committed_bytes(s), planned + refused)
+	server_connection_give(s, connection)
+	testing.expect_value(t, server_committed_bytes(s), planned + refused)
+}
+
+@(test)
 server_h3_handshake_limit_scales_the_listener_timeout :: proc(t: ^testing.T) {
 	s := new(Server)
 	defer free(s)

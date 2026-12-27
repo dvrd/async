@@ -46,7 +46,8 @@ server_memory_holds_connections_back_while_its_pool_is_empty :: proc(t: ^testing
 	large := memory.pools[async.SERVER_POOL_REQUEST_LARGE]
 	testing.expect_value(t, memory.limit_bytes, limit)
 	testing.expect(t, memory.reserved_bytes > 0, "the pools reserved")
-	testing.expect_value(t, memory.prefaulted_bytes, memory.reserved_bytes)
+	connections := (sm_slot_bytes(memory) + 4095) / 4096 * 4096
+	testing.expect_value(t, memory.prefaulted_bytes, memory.reserved_bytes - connections)
 	testing.expect(t, memory.reserved_bytes < limit, "the pools alone, not the limit")
 	testing.expect(t, memory.used_bytes >= memory.prefaulted_bytes, "the gauge counts the region")
 	testing.expect_value(t, blocks.name, "request.block")
@@ -85,6 +86,121 @@ server_memory_holds_connections_back_while_its_pool_is_empty :: proc(t: ^testing
 	for holder in holders[1:] do net.close(holder)
 	us_stop(t, app)
 	us_end(t, app)
+}
+
+sm_slot_bytes :: proc(memory: async.Server_Memory) -> i64 {
+	tcp := memory.pools[async.SERVER_POOL_CONNECTION]
+	h3 := memory.pools[async.SERVER_POOL_H3_CONNECTION]
+	return i64(tcp.stride) * i64(tcp.count) + i64(h3.stride) * i64(h3.count)
+}
+
+SM_REST_BYTES :: 1 << 20
+
+@(test)
+server_memory_holds_nothing_for_connections_that_have_not_come :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	config := async.Server_Config {
+		tls             = us_tls(app),
+		protocols       = {.HTTP1, .HTTP2, .HTTP3},
+		memory_limit    = 512 << 20,
+		max_connections = 1000,
+		http3           = {max_connections = 256, listeners = 2},
+	}
+	if us_start_shared(t, app, &r, config) {
+		memory := async.server_memory(&app.server)
+		slots := sm_slot_bytes(memory)
+		testing.expectf(t, slots > 100 << 20, "the connections are %d octets of the plan", slots)
+		testing.expectf(
+			t,
+			memory.prefaulted_bytes <= memory.reserved_bytes - slots,
+			"%d of %d octets taken at the start, %d of them for connections",
+			memory.prefaulted_bytes,
+			memory.reserved_bytes,
+			slots,
+		)
+		testing.expectf(
+			t,
+			memory.used_bytes <= memory.reserved_bytes - slots + SM_REST_BYTES,
+			"%d octets used with no connection open",
+			memory.used_bytes,
+		)
+	}
+	us_stop(t, app)
+	us_end(t, app)
+}
+
+SM_FOLLOWED :: 200
+SM_EDGE_BYTES :: 2 * 65_536
+
+@(test)
+server_memory_follows_the_connections_that_are_open :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	assert(async.init(&r, {workers = 2, task_capacity = 512, io_capacity = 1024}) == nil)
+	assert(async.start(&r) == nil)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	config := async.Server_Config {
+		protocols       = {.HTTP1, .HTTP2},
+		memory_limit    = 256 << 20,
+		max_connections = 2 * SM_FOLLOWED,
+	}
+	if us_start(t, app, &r, config) {
+		start := async.server_memory(&app.server)
+		stride := i64(start.pools[async.SERVER_POOL_CONNECTION].stride)
+		for round in 0 ..< 2 {
+			open: [SM_FOLLOWED]net.TCP_Socket
+			for &socket in open {
+				socket = sm_dial(app.port)
+				sm_send(socket, "GET /hello HTTP/1.1\r\nHost: a\r\n\r\n")
+				buffer: [512]u8
+				n, _ := net.recv_tcp(socket, buffer[:])
+				testing.expect(t, strings.has_prefix(string(buffer[:n]), "HTTP/1.1 200"), "served")
+			}
+			full := async.server_memory(&app.server)
+			testing.expect_value(t, full.pools[async.SERVER_POOL_CONNECTION].used, SM_FOLLOWED)
+			grown := full.used_bytes - start.used_bytes
+			testing.expectf(
+				t,
+				grown >= SM_FOLLOWED * stride - SM_EDGE_BYTES && grown <= SM_FOLLOWED * stride + SM_REST_BYTES,
+				"round %d: %d connections of %d octets took %d",
+				round,
+				SM_FOLLOWED,
+				stride,
+				grown,
+			)
+			for socket in open do net.close(socket)
+			testing.expect(t, sm_connections_reach(app, 0), "every connection ended")
+			left := async.server_memory(&app.server).used_bytes - start.used_bytes
+			testing.expectf(
+				t,
+				left <= SM_FOLLOWED / 10 * stride,
+				"round %d: %d octets still held once the connections left, %d while they were open",
+				round,
+				left,
+				grown,
+			)
+		}
+	}
+	us_stop(t, app)
+	us_end(t, app)
+}
+
+sm_connections_reach :: proc(app: ^US_App, want: int) -> bool {
+	start := time.tick_now()
+	for time.tick_since(start) < 10 * time.Second {
+		memory := async.server_memory(&app.server)
+		if memory.pools[async.SERVER_POOL_CONNECTION].used == want {
+			return true
+		}
+		time.sleep(5 * time.Millisecond)
+	}
+
+	return false
 }
 
 @(test)

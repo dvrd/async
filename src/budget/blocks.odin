@@ -73,6 +73,7 @@ Block_Overflow :: struct {
 	waiting:     int,
 	ordered:     bool,
 	classes:     [BLOCK_WAIT_CLASSES]int,
+	demand:      Block_Demand,
 }
 
 Block_Pool_Config :: struct {
@@ -156,6 +157,24 @@ block_overflow_init :: proc(
 	return .None
 }
 
+block_overflow_init_on_demand :: proc(
+	overflow: ^Block_Overflow,
+	region: []u8,
+	block_bytes: int,
+	next: []u32,
+	keep: int,
+	gauge: ^i64,
+) -> Allocator_Error {
+	if overflow == nil do return .Invalid_Handle
+	if !block_region_valid(region, block_bytes) || len(region) == 0 do return .Invalid_Argument
+	count := len(region) / block_bytes
+
+	if len(next) != count || keep < 0 do return .Invalid_Argument
+	overflow^ = { block_bytes = block_bytes, spares = count, count = count }
+	block_demand_init(&overflow.demand, region, block_bytes, next, keep, gauge)
+	return .None
+}
+
 block_region_valid :: proc(region: []u8, block_bytes: int) -> bool {
 	if block_bytes < BLOCK_ALIGNMENT || block_bytes % BLOCK_ALIGNMENT != 0 do return false
 	if uintptr(raw_data(region)) % BLOCK_ALIGNMENT != 0 do return false
@@ -193,10 +212,9 @@ block_pool_steal :: proc(pool: ^Block_Pool, want: int, least := 1) -> int {
 	stolen := 0
 
 	for stolen < want {
-		link := overflow.spare
+		link := block_overflow_next(overflow)
 
 		if link == nil do break
-		overflow.spare = link.next
 		link.next = pool.spare
 		pool.spare = link
 		stolen += 1
@@ -210,6 +228,14 @@ block_pool_steal :: proc(pool: ^Block_Pool, want: int, least := 1) -> int {
 	return stolen
 }
 
+block_overflow_next :: proc(overflow: ^Block_Overflow) -> ^Block_Link {
+	link := overflow.spare
+
+	if link == nil do return block_demand_take(&overflow.demand)
+	overflow.spare = link.next
+	return link
+}
+
 block_overflow_put :: proc(
 	overflow: ^Block_Overflow,
 	first, last: ^Block_Link,
@@ -220,8 +246,19 @@ block_overflow_put :: proc(
 	last.next = overflow.spare
 	overflow.spare = first
 	sync.atomic_store(&overflow.spares, overflow.spares + count)
+	if block_demand_on(&overflow.demand) do block_overflow_trim(overflow)
 	sync.mutex_unlock(&overflow.mu)
 	block_overflow_wake(overflow, count)
+}
+
+block_overflow_trim :: proc(overflow: ^Block_Overflow) {
+	demand := &overflow.demand
+
+	for overflow.spares - demand.absents > demand.keep {
+		link := overflow.spare
+		overflow.spare = link.next
+		block_demand_give(demand, link)
+	}
 }
 
 block_overflow_wake :: proc(overflow: ^Block_Overflow, count: int) {
@@ -811,6 +848,7 @@ block_give_all :: proc(pool: ^Block_Pool, blocks: [][^]u8) {
 
 block_pool_lend :: proc(pool: ^Block_Pool) -> bool {
 	if !pool.fixed || pool.overflow == nil do return false
+	if block_demand_on(&pool.overflow.demand) do return true
 	if sync.atomic_load(&pool.waiting) > 0 do return false
 	return sync.atomic_load(&pool.overflow.waiting) > 0
 }

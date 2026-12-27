@@ -1757,7 +1757,7 @@ server_accept_slot :: proc(s: ^Server) -> bool {
 
 	waiter := &s._slot_waiter
 
-	if budget.block_pool_ready(pool, 1) || !budget.block_pool_wait(pool, waiter, 1) {
+	if budget.block_pool_reach(pool) > 0 || !budget.block_pool_wait(pool, waiter, 1) {
 		budget.block_pool_wait_end(pool, waiter)
 		return true
 	}
@@ -1808,6 +1808,14 @@ server_accounted_bytes :: proc(s: ^Server) -> i64 {
 	}
 
 	return n
+}
+
+server_committed_bytes :: proc(s: ^Server) -> i64 {
+	waiting := s._region.reserved_bytes - s._region.prefaulted_bytes
+	waiting -= budget.block_demand_held(&s._records_pools.connection.overflow.demand)
+	waiting -= budget.block_demand_held(&s._h3_requests.connections.overflow.demand)
+	assert(waiting >= 0)
+	return server_accounted_bytes(s) + waiting
 }
 
 server_load_reached :: proc(used, limit: i64, percent: int) -> bool {
@@ -1912,7 +1920,7 @@ server_load_admit :: proc(s: ^Server) -> bool {
 server_h3_handshake_admit :: proc(user: rawptr) -> QUIC_Handshake_Admission {
 	s := cast(^Server)user
 	assert(s != nil)
-	used := server_accounted_bytes(s)
+	used := server_committed_bytes(s)
 
 	if server_load_reached(used, s._config.memory_limit, SERVER_LOAD_H3_STOP) {
 		return .Refused
@@ -1952,7 +1960,7 @@ server_h3_handshake_admit :: proc(user: rawptr) -> QUIC_Handshake_Admission {
 server_h3_handshake_pressed :: proc(user: rawptr) -> bool {
 	s := cast(^Server)user
 	assert(s != nil)
-	used := server_accounted_bytes(s)
+	used := server_committed_bytes(s)
 
 	if server_load_reached(used, s._config.memory_limit, SERVER_LOAD_H3_RETRY) {
 		return true

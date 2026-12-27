@@ -48,6 +48,17 @@ A plan with HTTP/3 now holds at most `SERVER_H3_PLAN_PERCENT` (88%) of the limit
 - **Nothing changes** for a server without HTTP/3, whose plan never passes 91.1%, nor for one with HTTP/3 whose plan was under 88%.
 - **Hosts check:** with HTTP/3 and a plan above 88%, the pools shrink to fit, a derived `max_connections` is lower (9,087 instead of 11,432 at 1 GiB with 1,000 HTTP/3 connections, where a server that held them all let no new client in), and `server_memory_required` returns up to 14% more for the same pools. A `memory_limit` written down from the old figure is refused with `.Invalid_Config`: compute it again.
 
+### A connection's memory is taken when it comes and given back when it leaves
+
+`server_begin` took the memory of every connection it allows before the first one came. With the default `memory_limit` on a 4 GiB machine and all three protocols, a server took 2.8 GB at the start; it now takes 0.84 GB. The server still plans for every connection within `memory_limit` and reserves their addresses, but a slot of `server.connection` or `h3.connection` has memory only while a connection holds it. What connections share (request blocks, TLS records, stream blocks, WebSocket sessions) is still taken at the start: 21% of the limit with HTTP/1.1 and HTTP/2, 26% with HTTP/3 too, 32% with HTTP/1.1 alone.
+
+- `memory_limit` stays the most the pools take. A limit that cannot hold every `max_connections` is refused as before, and `server_memory_required` answers the same.
+- Sixteen free slots of each kind (`SERVER_CONNECTIONS_KEPT`) stay ready, so a few connections that come and go make no system call. In bursts of 128, an HTTP/3 connection that opens, asks once and leaves costs the server 6% more CPU (371 us, was 348); over TCP, 1,500 at once showed no difference.
+- `Server_Memory.prefaulted_bytes` is what the server took at the start, `reserved_bytes` what its pools may take, and `used_bytes` follows the connections that are open.
+- The lines for TCP clients, 95% and 98% of `memory_limit`, judge what is held. The lines for HTTP/3 handshakes, 91% and 94%, also count the connections that have not come (`server_committed_bytes`), so a flood of handshakes stops where it did and leaves connections the memory planned for them.
+- **Hosts check:** nothing in code. A machine that cannot give what `memory_limit` promises no longer fails at the start for its connections' part, but when they come. Keep `memory_limit` within what the machine or its container can give; the default, three quarters of it, does.
+- `shared:async/budget`: `Pool_Spec.on_demand`, `Block_Demand`, `block_overflow_init_on_demand`, `sharded_pool_init_on_demand`. A region holds at most `REGION_MAX_POOLS` pools; `region_reserve` refuses more.
+
 ### An HTTP/3 listener hands back the stream blocks it leaves unused
 
 `quic.stream_block` is cut into one private part per listener, `count / (listeners + 1)` blocks each (80% of the store at four listeners), and a shared rest. Nothing moved a block out of a part that stayed within its size: at 1 GiB and four workers one listener refused new connections for want of 5 blocks while 8,571 were free on another. A listener now hands the shared rest what it left unused: half of the fewest spare blocks it had in the last second, once a second, and all but one batch of 16 at once while it holds no connection. A loaded listener reaches every block of the store but 16 for each idle one.

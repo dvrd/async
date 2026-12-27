@@ -69,6 +69,7 @@ SERVER_H3_PLAN_PERCENT :: 88
 
 SERVER_TLS_CONNECTION_BATCHES :: 2
 SERVER_TLS_CONTROL_BYTES :: 64
+SERVER_CONNECTIONS_KEPT :: 16
 #assert(SERVER_TLS_CONTROL_BYTES >= tls_api.SERVER_ASYNC_CONTROL_BYTES)
 
 SERVER_POOL_REQUEST_BLOCK :: 0
@@ -468,11 +469,11 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 	}
 
 	plan.specs[SERVER_POOL_H3_CONNECTION] = {
-		name    = "h3.connection",
-		stride  = server_h3_slot_bytes(needs),
-		count   = h3_connections,
-		align   = budget.BLOCK_ALIGNMENT,
-		sharded = true,
+		name      = "h3.connection",
+		stride    = server_h3_slot_bytes(needs),
+		count     = h3_connections,
+		sharded   = true,
+		on_demand = true,
 	}
 
 	plan.specs[SERVER_POOL_QUIC_EXTENSION] = {
@@ -602,10 +603,10 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 	}
 
 	plan.specs[SERVER_POOL_CONNECTION] = {
-		name   = "server.connection",
-		stride = server_connection_stride(needs),
-		count  = server_tcp_connections(needs),
-		align  = budget.BLOCK_ALIGNMENT,
+		name      = "server.connection",
+		stride    = server_connection_stride(needs),
+		count     = server_tcp_connections(needs),
+		on_demand = true,
 	}
 
 	sessions: i64
@@ -929,6 +930,7 @@ server_memory :: proc(s: ^Server) -> Server_Memory {
 		SERVER_POOL_TLS_RECORD    = &s._records.records,
 		SERVER_POOL_TLS_BATCH     = &s._records.batches,
 		SERVER_POOL_H1_BUFFER     = &s._blocks.buffers,
+		SERVER_POOL_CONNECTION    = &s._records_pools.connection,
 		SERVER_POOL_WS_SESSION    = &s._records_pools.sessions,
 		SERVER_POOL_QUIC_STREAM   = &s._h3_requests.streams,
 		SERVER_POOL_QUIC_RING     = &s._h3_requests.rings,
@@ -951,15 +953,6 @@ server_memory :: proc(s: ^Server) -> Server_Memory {
 		memory.pools[index] = budget.sharded_pool_view(pool, s._plan.specs[index].name)
 		memory.pools[index].stride = s._plan.specs[index].stride
 		memory.pools[index].count = s._plan.specs[index].count
-	}
-
-	connections := &s._records_pools.connection
-	memory.pools[SERVER_POOL_CONNECTION] = {
-		name   = s._plan.specs[SERVER_POOL_CONNECTION].name,
-		stride = s._plan.specs[SERVER_POOL_CONNECTION].stride,
-		count  = s._plan.specs[SERVER_POOL_CONNECTION].count,
-		used   = budget.block_pool_out(connections),
-		peak   = intrinsics.atomic_load_explicit(&connections.peak, .Relaxed),
 	}
 
 	return memory
@@ -1074,7 +1067,7 @@ server_memory_begin :: proc(s: ^Server, workers: int) -> Error {
 	s._padding -= s._h3_requests.counted
 	s._padding -= s._records_pools.counted
 	assert(s._padding >= 0)
-	assert(s._padding < budget.REGION_MAX_POOLS * budget.BLOCK_ALIGNMENT + budget.REGION_PAGE_BYTES)
+	assert(s._padding < SERVER_POOLS * budget.BLOCK_ALIGNMENT + 3 * budget.REGION_PAGE_BYTES)
 	sync.atomic_add(&s._gauge.shards[0].bytes, s._padding)
 	return nil
 }
@@ -1186,7 +1179,9 @@ server_leaked_ws_sessions :: proc() -> int {
 
 Server_Record_Pools :: struct {
 	connections: ^budget.Block_Pool,
-	connection:  budget.Block_Pool,
+	connection:  budget.Sharded_Pool,
+	accepts:     [1]budget.Block_Pool,
+	next:        []u32,
 	sessions:    budget.Sharded_Pool,
 	storage:     []budget.Block_Pool,
 	allocator:   mem.Allocator,
@@ -1204,10 +1199,23 @@ server_record_pools_init :: proc(
 	spec := plan.specs[SERVER_POOL_CONNECTION]
 
 	if spec.count > 0 {
-		region := budget.region_slice(&s._region, plan, SERVER_POOL_CONNECTION)
-		budget.block_pool_init_fixed(&p.connection, region, spec.stride, spec.count, nil) or_return
-		p.connections = &p.connection
-		p.counted += i64(len(region))
+		p.next = make([]u32, spec.count, p.allocator) or_return
+		initialized := budget.sharded_pool_init_on_demand(
+			&p.connection,
+			budget.region_slice(&s._region, plan, SERVER_POOL_CONNECTION),
+			spec.stride,
+			p.accepts[:],
+			p.next,
+			SERVER_CONNECTIONS_KEPT,
+			&s._gauge.shards[0].bytes,
+		)
+
+		if initialized != .None {
+			delete(p.next, p.allocator)
+			return initialized
+		}
+
+		p.connections = &p.accepts[0]
 		s._slot_waiter = { wake = server_accept_slot_wake, user = s }
 	}
 
@@ -1258,7 +1266,8 @@ server_record_pools_destroy :: proc(s: ^Server) -> ^Server_WS_Keep {
 
 	if p.connections != nil {
 		assert(!s._slot_waiter.queued)
-		budget.block_pool_destroy(p.connections)
+		budget.sharded_pool_destroy(&p.connection)
+		delete(p.next, p.allocator)
 	}
 
 	keep: ^Server_WS_Keep

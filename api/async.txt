@@ -1320,6 +1320,7 @@ internal	Budget_Pool_Spec.stride	field	int
 internal	Budget_Pool_Spec.count	field	int
 internal	Budget_Pool_Spec.align	field	int
 internal	Budget_Pool_Spec.sharded	field	bool
+internal	Budget_Pool_Spec.on_demand	field	bool
 internal	Budget_Pool_View	alias	budget.Pool_View
 internal	Budget_Pool_View	target	struct
 internal	Budget_Pool_View.name	field	string
@@ -2697,6 +2698,7 @@ internal	H3_Request_Pools.early_controls	field	budget.Sharded_Pool
 internal	H3_Request_Pools.pendings	field	budget.Sharded_Pool
 internal	H3_Request_Pools.region	field	[]u8
 internal	H3_Request_Pools.storage	field	[]budget.Block_Pool
+internal	H3_Request_Pools.next	field	[]u32
 internal	H3_Request_Pools.allocator	field	mem.Allocator
 internal	H3_Request_Pools.gauge	field	^Load_Gauge
 internal	H3_Request_Pools.counted	field	i64
@@ -3045,6 +3047,7 @@ internal	SERVER_ACCEPT_RETRY	const	type_of(time.Millisecond)
 internal	SERVER_BUILD_MEMORY_LIMIT	const	type_of(config)
 internal	SERVER_CLOSE_TIMEOUT	const	type_of(time.Second)
 internal	SERVER_CODING_POLL	const	type_of(time.Millisecond)
+internal	SERVER_CONNECTIONS_KEPT	const	untyped integer
 internal	SERVER_CONNECTION_SHARE_PERCENT	const	untyped integer
 internal	SERVER_DEFAULT_BACKLOG	const	untyped integer
 internal	SERVER_DEFAULT_HANDSHAKES	const	untyped integer
@@ -3222,7 +3225,9 @@ internal	Server_Memory_Shape.h3_resident	field	quic.Stream_Resident
 internal	Server_Memory_Shape.ws_session	field	int
 internal	Server_Record_Pools	struct	struct
 internal	Server_Record_Pools.connections	field	^budget.Block_Pool
-internal	Server_Record_Pools.connection	field	budget.Block_Pool
+internal	Server_Record_Pools.connection	field	budget.Sharded_Pool
+internal	Server_Record_Pools.accepts	field	[1]budget.Block_Pool
+internal	Server_Record_Pools.next	field	[]u32
 internal	Server_Record_Pools.sessions	field	budget.Sharded_Pool
 internal	Server_Record_Pools.storage	field	[]budget.Block_Pool
 internal	Server_Record_Pools.allocator	field	mem.Allocator
@@ -4704,6 +4709,7 @@ internal	server_choose	proc	proc(protocols: bit_set[Protocol], secure: bool, neg
 internal	server_close_parked	proc	proc(s: ^Server)
 internal	server_codecs_step	proc	proc(s: ^Server) -> Resume_Result
 internal	server_combine	proc	proc(a, b: Resume_Result) -> Resume_Result
+internal	server_committed_bytes	proc	proc(s: ^Server) -> i64
 internal	server_config_resolve	proc	proc(r: ^Runtime, config: Server_Config) -> (Server_Config, bool)
 internal	server_connection_allocator	proc	proc(conn: ^Server_Connection) -> mem.Allocator
 internal	server_connection_cancel	proc	proc(data: rawptr) -> Resume_Result

@@ -1480,7 +1480,10 @@ pool_h2_connection_over_tls_holds_no_heap_outside_its_slot :: proc(t: ^testing.T
 	testing.expect(t, found, "one connection")
 	testing.expect(t, live > 0, "the connection's state lives in its slot")
 	testing.expect_value(t, spilled, 0)
-	testing.expect_value(t, server_memory(&run.s).used_bytes, before)
+	slot := run.s._records_pools.connection.overflow.demand.bytes
+	edges := i64(2 * budget.system_page_bytes())
+	testing.expectf(t, slot >= i64(stride) && slot <= i64(stride) + edges, "%d octets for a slot of %d", slot, stride)
+	testing.expect_value(t, server_memory(&run.s).used_bytes, before + slot)
 
 	head := []u8{0x82, 0x87, 0x84, 0x41, 9, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'}
 	for i in 0 ..< 3 {
@@ -1495,7 +1498,7 @@ pool_h2_connection_over_tls_holds_no_heap_outside_its_slot :: proc(t: ^testing.T
 	testing.expect_value(t, spilled_after, 0)
 	testing.expect(t, live_after >= live, "the slot's heap serves the requests")
 	memory := server_memory(&run.s)
-	testing.expect_value(t, memory.used_bytes, before)
+	testing.expect_value(t, memory.used_bytes, before + slot)
 	testing.expect_value(t, memory.pools[SERVER_POOL_TLS_RECORD].used, 0)
 	testing.expect_value(t, memory.pools[SERVER_POOL_TLS_BATCH].used, 0)
 }
