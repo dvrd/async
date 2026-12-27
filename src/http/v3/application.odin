@@ -1750,6 +1750,10 @@ live_send_application :: proc(s: ^Live) {
 		if !live_body_rate(s, slot, LIVE_NOW_LAZY) {
 			return
 		}
+
+		if slot.released {
+			live_slot_free(s, slot)
+		}
 	}
 
 	server_shutdown_progress(s)
