@@ -106,6 +106,7 @@ quic_secret_errors_map_to_the_package_error :: proc(t: ^testing.T) {
 		{mem.Allocator_Error.Out_Of_Memory, mem.Allocator_Error.Out_Of_Memory},
 		{Handshake_Error.Verification_Failed, Protocol_Error.Decrypt_Error},
 		{Handshake_Error.Key_Derivation_Failed, Protocol_Error.Internal_Error},
+		{Handshake_Error.Invalid_Shared_Secret, Protocol_Error.Illegal_Parameter},
 		{Handshake_Error.Invalid_Secret_Length, Protocol_Error.Internal_Error},
 	}
 	for c in cases {

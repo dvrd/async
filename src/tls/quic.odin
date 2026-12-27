@@ -339,7 +339,7 @@ quic_secret_error :: proc(failure: Error) -> Error {
 		return General_Error.Invalid_Config
 	case .Early_Data_Disabled:
 		return General_Error.Early_Data_Rejected
-	case .Transcript_Mismatch:
+	case .Transcript_Mismatch, .Invalid_Shared_Secret:
 		return Protocol_Error.Illegal_Parameter
 	case .Parameters_Missing:
 		return Protocol_Error.Missing_Extension

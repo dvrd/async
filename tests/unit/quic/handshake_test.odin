@@ -540,7 +540,7 @@ quic_transcript_authentication_discards_keys :: proc(t: ^testing.T) {
 
 	zero: [32]u8
 	_, zero_err := tls.quic_handshake_secrets(zero, ch, sh, params[:])
-	testing.expect_value(t, zero_err, tls.Error(tls.Protocol_Error.Internal_Error))
+	testing.expect_value(t, zero_err, tls.Error(tls.Protocol_Error.Illegal_Parameter))
 	_, mismatch := tls.quic_handshake_secrets(shared, ch, sh, []u8{1, 2, 4})
 	testing.expect_value(t, mismatch, tls.Error(tls.Protocol_Error.Illegal_Parameter))
 	alt: [256]u8

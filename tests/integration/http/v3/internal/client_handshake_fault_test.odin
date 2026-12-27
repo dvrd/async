@@ -1,6 +1,8 @@
 package http3
 
 import "base:runtime"
+import "core:bytes"
+import "core:mem"
 import "core:net"
 import "core:sync"
 import "core:testing"
@@ -27,6 +29,7 @@ Handshake_Fault :: enum {
 	Sparse_Crypto,
 	Initial_Trailing_Crypto,
 	Handshake_Trailing_Crypto,
+	Weak_Key_Share,
 }
 
 HANDSHAKE_FAULT_POSITIVE :: bit_set[Handshake_Fault]{.Bad_Tag, .Invalid_Initial, .Padding_Only, .Ack_Only, .Sparse_Crypto}
@@ -91,6 +94,8 @@ handshake_fault_payload :: proc(fault: Handshake_Fault, dst: []u8) -> (n: int, c
 	case .Sparse_Crypto:
 	case .Initial_Trailing_Crypto, .Handshake_Trailing_Crypto:
 		code = 0x0a
+	case .Weak_Key_Share:
+		code = 0x100 + 47
 	}
 
 	return
@@ -280,6 +285,14 @@ fault_from_server :: proc(p: ^Fault_Peer, data: []u8) {
 		fault_send(p, bad[:bn])
 		fault_send(p, data)
 		return
+	case .Weak_Key_Share:
+		hello := plain[:]
+		n = live_write_crypto(hello, 0, s.crypto.send[0][:s.send_n[0]])
+		share := bytes.index(hello[:n], []u8{0x00, 0x33, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20})
+		assert(share > 0)
+		mem.zero_slice(hello[share + 8:][:32])
+		n = 1100
+		cn = fault_seal(p, s, 0, plain[:n], combined[:])
 	case .Handshake_Trailing_Crypto:
 		n = live_write_crypto(plain[:], u64(s.send_n[1]), []u8{0x04})
 		bn = fault_seal(p, s, 1, plain[:n], bad[:])
