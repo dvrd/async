@@ -23,6 +23,12 @@ Adopt_Config :: struct {
 	lease:                                                            Credit_Limits,
 	credit_stats:                                                     ^Credit_Stats,
 	cid_shard:                                                        Maybe(u8),
+	reader:                                                           Stream_Reader,
+}
+
+Stream_Reader :: struct {
+	take: proc(user: rawptr, id: u64, octets: []u8) -> int,
+	user: rawptr,
 }
 
 connection_release_crypto :: proc(c: ^Connection) {
@@ -164,6 +170,7 @@ adopt_established :: proc(
 	c.model.has_path = true
 	c.raise_stream_limits = cfg.raise_stream_limits
 	c.cid_shard = cfg.cid_shard
+	c.reader = cfg.reader
 	c.recv_streams = streams
 	c.credit = credit
 	c.credit.round_at = c.model.clock
@@ -223,7 +230,7 @@ adopt_established :: proc(
 }
 
 buf_readable :: proc(b: Buf) -> bool {
-	return b.used && (b.recv_n > 0 || b.recv_fin || b.recv_reset)
+	return b.used && (b.recv_n > 0 || b.recv_fin || b.recv_reset || b.delivered)
 }
 
 stream_readable :: proc(c: ^Connection, id: u64) -> bool {
@@ -254,7 +261,11 @@ buf_unsettled :: proc(b: ^Buf) -> bool {
 		return false
 	}
 
-	return b.recv_n > 0 || b.recv_fin && !b.fin_read || b.recv_reset && !b.reset_read || b.stop
+	if b.recv_n > 0 || b.delivered {
+		return true
+	}
+
+	return b.recv_fin && !b.fin_read || b.recv_reset && !b.reset_read || b.stop
 }
 
 unsettled_ids :: proc(c: ^Connection, dst: []u64) -> []u64 {
@@ -382,6 +393,209 @@ send_advance :: proc(c: ^Connection, b: ^Buf, n: int) {
 	reap_mark(c, b)
 }
 
+streams_deliver :: proc(c: ^Connection, parsed: ^Parsed) -> Connection_Error {
+	if c.reader.take == nil || c.model.closed {
+		return .None
+	}
+
+	streams_walk: Parsed_Walk = ---
+	walk_start(&streams_walk, parsed)
+
+	for f in walk_streams(&streams_walk) {
+		if e := stream_deliver(c, f); e != .None {
+			return stream_receive_failed(c, e)
+		}
+	}
+
+	return .None
+}
+
+stream_deliver :: proc(c: ^Connection, f: Stream_Frame) -> Connection_Error {
+	if f.id % 2 == u64(c.role) && f.id & 2 != 0 {
+		return .None
+	}
+
+	b := find_buf(c, f.id)
+	base := b.recv_base if b != nil else 0
+	end := f.offset + u64(len(f.data))
+
+	if f.offset > base || end <= base {
+		return .None
+	}
+
+	if b == nil {
+		closed: bool
+		e: Connection_Error
+		b, closed, e = peer_record(c, f.id)
+
+		if e != .None || closed {
+			return e
+		}
+	}
+
+	if b.recv_reset { return .None }
+	if b.recv_n > 0 { return .None }
+	if b.recv_fin && end > b.recv_final { return .None }
+
+	octets := f.data[int(base - f.offset):]
+	taken := c.reader.take(c.reader.user, f.id, octets)
+	assert(taken >= 0 && taken <= len(octets), "a reader took octets it was not given")
+
+	if taken == 0 {
+		return .None
+	}
+
+	return stream_account(c, b, octets[:taken])
+}
+
+stream_account :: proc(c: ^Connection, b: ^Buf, octets: []u8) -> Connection_Error {
+	assert(len(octets) > 0)
+	assert(b.recv_n == 0)
+	unique, same := stream_unique(c, b, b.recv_base, octets)
+
+	if !same {
+		return .Protocol
+	}
+
+	end := b.recv_base + u64(len(octets))
+	contiguous := end
+
+	if b.held[.Recv] > 0 {
+		ahead := max(c.streams.window[.Recv] - len(octets), 0)
+		contiguous += u64(win_run(c, b, .Recv, PRESENT, end, ahead, true))
+	}
+
+	admitted := recovery_stream_receive_admit(
+		&c.model,
+		b.id,
+		b.recv_base,
+		len(octets),
+		unique,
+		contiguous,
+		false,
+	)
+
+	if admitted != .None {
+		c.reason = "stream receive accounting"
+		return map_recovery(admitted)
+	}
+
+	if b.recv_credit == 0 {
+		b.recv_credit = c.model.max_stream_data_recv
+	}
+
+	released, e := stream_release(c, b.id, len(octets))
+
+	if e != .None {
+		return e
+	}
+
+	b.recv_held -= len(octets) - unique
+	stream_advance(c, b, len(octets), released)
+	b.recv_n = int(contiguous - end)
+	b.delivered = true
+	reap_mark(c, b)
+
+	return .None
+}
+
+stream_release :: proc(c: ^Connection, id: u64, n: int) -> (released: bool, err: Connection_Error) {
+	e := recovery_stream_receive_release(&c.model, id, n)
+
+	if e == .None {
+		return true, .None
+	}
+
+	if c.model.closed || c.phase == .Draining || c.phase == .Closed {
+		return false, .None
+	}
+
+	return false, map_recovery(e)
+}
+
+stream_advance :: proc(c: ^Connection, b: ^Buf, n: int, released: bool) {
+	if b.recv_held <= 0 {
+		win_clear(c, b, .Recv)
+	} else {
+		win_advance(c, b, .Recv, b.recv_base + u64(n))
+	}
+
+	b.recv_base += u64(n)
+
+	if released {
+		credit_read(c, n)
+	}
+
+	credit_settle(c)
+	assert(credit_covered(c), "a connection grants credit it holds no blocks for")
+
+	if !released {
+		return
+	}
+
+	b.recv_credit += u64(n)
+	max_data_mark(c)
+
+	if !stream_size_known(b) && stream_credit_due(c, b.recv_credit, n) {
+		b.credit_dirty = true
+	}
+}
+
+stream_unique :: proc(
+	c: ^Connection,
+	b: ^Buf,
+	from: u64,
+	octets: []u8,
+) -> (unique: int, same: bool) {
+	if b.held[.Recv] == 0 {
+		return len(octets), true
+	}
+
+	for done := 0; done < len(octets); {
+		block, at, count := win_segment(c, b, .Recv, from + u64(done), len(octets) - done)
+
+		if block == nil {
+			unique += count
+		} else {
+			present := win_bitmap(c, block, PRESENT)
+
+			for i in 0 ..< count {
+				bit := at + i
+
+				if present[bit >> 3] & (1 << uint(bit & 7)) == 0 {
+					unique += 1
+				} else if block[bit] != octets[done + i] {
+					return 0, false
+				}
+			}
+		}
+
+		done += count
+	}
+
+	return unique, true
+}
+
+stream_receive_failed :: proc(c: ^Connection, e: Connection_Error) -> Connection_Error {
+	if c.reason == "" {
+		c.reason = "receive stream"
+	}
+
+	if c.phase != .Failed && e != .Discarded {
+		code: u64 = 0xa
+		#partial switch e {
+		case .Flow_Control:
+			code = 0x3
+		case .Capacity, .Allocation:
+			code = 0x1
+		}
+
+		fail(c, c.reason, code)
+	}
+
+	return e
+}
+
 receive_stream :: proc(c: ^Connection, f: Stream_Frame) -> Connection_Error {
 	if f.id % 2 == u64(c.role) && f.id & 2 != 0 {
 		fail(c, "STREAM on a send-only stream", 0x5)
@@ -414,6 +628,10 @@ receive_stream :: proc(c: ^Connection, f: Stream_Frame) -> Connection_Error {
 		return .Protocol
 	}
 
+	if end <= b.recv_base && b.recv_fin {
+		return .None
+	}
+
 	window := u64(c.streams.window[.Recv])
 
 	if end > b.recv_base + window {
@@ -426,28 +644,10 @@ receive_stream :: proc(c: ^Connection, f: Stream_Frame) -> Connection_Error {
 		data = f.data[int(lo - f.offset):]
 	}
 
-	unique := len(data) if b.held[.Recv] == 0 else 0
+	unique, same := stream_unique(c, b, lo, data)
 
-	for done := 0; b.held[.Recv] > 0 && done < len(data); {
-		block, at, count := win_segment(c, b, .Recv, lo + u64(done), len(data) - done)
-
-		if block == nil {
-			unique += count
-		} else {
-			present := win_bitmap(c, block, PRESENT)
-
-			for i in 0 ..< count {
-				bit := at + i
-
-				if present[bit >> 3] & (1 << uint(bit & 7)) == 0 {
-					unique += 1
-				} else if block[bit] != data[done + i] {
-					return .Protocol
-				}
-			}
-		}
-
-		done += count
+	if !same {
+		return .Protocol
 	}
 
 	frontier := b.recv_base + u64(b.recv_n)

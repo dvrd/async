@@ -286,6 +286,65 @@ early_owned_cid_and_challenge_defer_until_confirmation :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.migration.paths[0].response_n, 0)
 }
 
+Early_Reader :: struct {
+	id:     u64,
+	octets: [64]u8,
+	n:      int,
+}
+
+early_reader_take :: proc(user: rawptr, id: u64, octets: []u8) -> int {
+	r := cast(^Early_Reader)user
+	r.id = id
+	r.n += copy(r.octets[r.n:], octets)
+
+	return len(octets)
+}
+
+@(test)
+early_octets_in_order_go_to_the_reader :: proc(t: ^testing.T) {
+	c := early_protocol_fixture()
+	defer {connection_destroy(c); free(c)}
+	c.recv_streams = {4, 4}
+	c.model.max_streams_recv = 4
+	c.model.max_stream_data_recv = 200
+	c.model.recv_max_data = 200
+	reader := Early_Reader{}
+	c.reader = {take = early_reader_take, user = &reader}
+	octets := [5]u8{1, 2, 3, 4, 5}
+	frame: [64]u8
+	at, encoded := encode_stream(frame[:], 0, 4, 0, octets[:], false)
+	assert(encoded)
+	packet: [CONNECTION_MAX_DATAGRAM]u8
+	n := early_protocol_packet(c, packet[:], frame[:at], 0)
+	e := ingest_early_ecn(c, 1, {net.IP4_Loopback, 4000}, packet[:n], .Not_ECT, false)
+	testing.expect_value(t, e, Connection_Error.None)
+	testing.expect(t, reader.id == 4 && string(reader.octets[:reader.n]) == string(octets[:]))
+	testing.expect_value(t, c.streams.held[.Recv], 0)
+	testing.expect_value(t, c.model.recv_max_data, 205)
+	testing.expect(t, stream_readable(c, 4))
+}
+
+@(test)
+early_packet_with_no_room_is_dropped_and_the_connection_stays :: proc(t: ^testing.T) {
+	c := early_protocol_fixture()
+	defer {connection_destroy(c); free(c)}
+	c.recv_streams = {4, 4}
+	c.model.max_streams_recv = 4
+	c.model.max_stream_data_recv = 1 << 20
+	c.model.recv_max_data = 1 << 20
+	octet := [1]u8{1}
+	frame: [64]u8
+	past := u64(c.streams.window[.Recv])
+	at, encoded := encode_stream(frame[:], 0, 0, past, octet[:], false)
+	assert(encoded)
+	packet: [CONNECTION_MAX_DATAGRAM]u8
+	n := early_protocol_packet(c, packet[:], frame[:at], 0)
+	e := ingest_early_ecn(c, 1, {net.IP4_Loopback, 4000}, packet[:n], .Not_ECT, false)
+	testing.expect_value(t, e, Connection_Error.Discarded)
+	testing.expect_value(t, c.phase, Connection_Phase.Established)
+	testing.expect(t, !c.model.spaces[2].has_recv, "a packet that was dropped is not acknowledged")
+}
+
 @(test)
 early_control_retention_is_bounded_before_effects :: proc(t: ^testing.T) {
 	c := early_protocol_fixture()

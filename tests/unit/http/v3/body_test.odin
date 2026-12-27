@@ -789,3 +789,62 @@ h3_request_body_is_read_from_the_stream_it_waits_in :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.transport.model.recv_max_data, 1 << 20 + s.transport.model.recv_data)
 	testing.expect(t, live_body_settle(s, slot) && !slot.released)
 }
+
+@(test)
+h3_a_body_waits_in_the_buffer_of_its_request_before_the_store :: proc(t: ^testing.T) {
+	p: Body_Pair
+	body_pair_open(t, &p)
+	defer body_pair_close(&p)
+	s := p.live
+	s.transport.reader = { take = live_stream_take, user = s }
+	octets: [200]u8
+
+	for &octet, i in octets {
+		octet = u8(i)
+	}
+
+	PARTS :: 5
+	body_pair_head(t, &p, 0, PARTS * len(octets))
+	live_receive_application(s)
+	slot := live_slot_find(s, 0)
+
+	if !testing.expect(t, slot != nil && slot.dispatched, "the handler did not start at the headers") {
+		return
+	}
+
+	live_slot_compact(slot)
+	room := slot.buf
+	defer slot.buf = room
+	slot.buf = room[:slot.contig + 2 * len(octets) + 50]
+	in_store := [PARTS]int{ 0, 0, 150, 350, 550 }
+
+	for part in 0 ..< PARTS {
+		body_pair_send(t, &p, 0, octets[:] if part < 3 else octets[:50], false)
+		live_receive_application(s)
+		testing.expect(t, request_body_ready(&slot.request), "the handler was not told of its octets")
+		buffer := quic.find_buf(&s.transport, 0)
+		waits := in_store[part] if part < 3 else 150 + 50 * (part - 2)
+		testing.expect_value(t, buffer.recv_n, waits)
+	}
+
+	want := 0
+	read: [77]u8
+
+	for {
+		taken, status := request_body_read(&slot.request, read[:])
+
+		for octet in read[:taken] {
+			expected := u8(want % len(octets)) if want < 3 * len(octets) else u8(want % 50)
+			testing.expect_value(t, octet, expected)
+			want += 1
+		}
+
+		if status != .Chunk {
+			testing.expect_value(t, status, Request_Body_Status.Pending)
+			break
+		}
+	}
+
+	testing.expect_value(t, want, 3 * len(octets) + 2 * 50)
+	testing.expect_value(t, s.transport.model.recv_max_data, 1 << 20 + s.transport.model.recv_data)
+}

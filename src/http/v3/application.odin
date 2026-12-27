@@ -503,6 +503,58 @@ critical_stream_stopped :: proc(transport: ^quic.Connection, ids: ..u64) -> bool
 	return false
 }
 
+live_stream_take :: proc(user: rawptr, id: u64, octets: []u8) -> int {
+	s := cast(^Live)user
+
+	if s.dead || s.timeout_closing {
+		return len(octets)
+	}
+
+	slot := live_slot_find(s, id)
+
+	if slot == nil {
+		if live_stream_abandoned(s, id) {
+			return len(octets)
+		}
+
+		slot = live_in_stream(s, id)
+	}
+
+	if slot == nil {
+		return 0
+	}
+
+	if slot.released || slot.discard || slot.starved {
+		return len(octets)
+	}
+
+	if !live_slot_buffer(s, slot) {
+		slot.starved = id & 2 == 0
+
+		return len(octets) if slot.starved else 0
+	}
+
+	if len(slot.buf) - slot.contig < len(octets) {
+		live_slot_compact(slot)
+	}
+
+	taken := copy(slot.buf[slot.contig:], octets)
+	slot.contig += taken
+	used_mark(&slot.buf_used, slot.contig)
+
+	return taken
+}
+
+live_slot_compact :: proc(slot: ^In_Stream) {
+	if slot.parsed == 0 {
+		return
+	}
+
+	copy(slot.buf, slot.buf[slot.parsed:slot.contig])
+	slot.contig -= slot.parsed
+	slot.parsed = 0
+}
+
 live_receive_application :: proc(s: ^Live) {
 	if !request_phase_tick_at(s, transport_now()) {
 		return
@@ -612,7 +664,7 @@ live_receive_application :: proc(s: ^Live) {
 				}
 			}
 
-			if !live_slot_buffer(s, slot) {
+			if slot.starved || !live_slot_buffer(s, slot) {
 				if slot.id & 2 == 0 {
 					_ = server_reject_request(s, slot)
 					break
@@ -622,10 +674,18 @@ live_receive_application :: proc(s: ^Live) {
 				return
 			}
 
-			if slot.parsed > 0 {
-				copy(slot.buf[:], slot.buf[slot.parsed:slot.contig])
-				slot.contig -= slot.parsed
-				slot.parsed = 0
+			live_slot_compact(slot)
+
+			if slot.contig == len(slot.buf) {
+				if !live_h3_stream(s, slot) {
+					return
+				}
+
+				if slot.qpack_waiting || slot.connect_backpressure || live_body_open(slot) {
+					break
+				}
+
+				live_slot_compact(slot)
 			}
 
 			if slot.contig == len(slot.buf) {
@@ -2097,6 +2157,7 @@ live_adopt_config :: proc(s: ^Live) -> quic.Adopt_Config {
 		peer_uni_streams = s.peer_uni_streams,
 		raise_stream_limits = true,
 		cid_shard = s.cid_shard,
+		reader = { take = live_stream_take, user = s },
 	}
 }
 

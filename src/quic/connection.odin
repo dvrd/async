@@ -197,6 +197,7 @@ Buf :: struct {
 	credit_dirty:                                                   bool,
 	blocked, blocked_dirty:                                         bool,
 	fin_read, reset_read:                                           bool,
+	delivered:                                                      bool,
 }
 
 Connection :: struct {
@@ -236,6 +237,7 @@ Connection :: struct {
 	flight_allocator:                            mem.Allocator,
 	model_streams:                               [STREAM_RESIDENT]Recovery_Stream,
 	streams:                                     Stream_Pool,
+	reader:                                      Stream_Reader,
 	bufs:                                        [STREAM_RESIDENT]Buf,
 	extension:                                   ^Stream_Extension,
 	extension_pool:                              ^budget.Block_Pool,
@@ -852,43 +854,19 @@ read :: proc(c: ^Connection, id: u64, dst: []u8) -> (int, bool, Connection_Error
 	}
 
 	n := min(buf.recv_n, len(dst))
+	buf.delivered = false
 
 	if n > 0 {
-		released := true
+		released, e := stream_release(c, id, n)
 
-		if e := recovery_stream_receive_release(&c.model, id, n); e != .None {
-			if !c.model.closed && c.phase != .Draining && c.phase != .Closed {
-				return 0, false, map_recovery(e)
-			}
-
-			released = false
+		if e != .None {
+			return 0, false, e
 		}
 
 		win_read(c, buf, .Recv, buf.recv_base, dst[:n])
 		buf.recv_n -= n
 		buf.recv_held -= n
-		if buf.recv_held <= 0 {
-			win_clear(c, buf, .Recv)
-		} else {
-			win_advance(c, buf, .Recv, buf.recv_base + u64(n))
-		}
-
-		buf.recv_base += u64(n)
-
-		if released {
-			credit_read(c, n)
-		}
-
-		credit_settle(c)
-		assert(credit_covered(c), "a connection grants credit it holds no blocks for")
-		if released {
-			buf.recv_credit += u64(n)
-			max_data_mark(c)
-
-			if !stream_size_known(buf) && stream_credit_due(c, buf.recv_credit, n) {
-				buf.credit_dirty = true
-			}
-		}
+		stream_advance(c, buf, n, released)
 	}
 
 	fin := buf.recv_fin && buf.recv_base == buf.recv_final && buf.recv_n == 0
@@ -1558,30 +1536,24 @@ ingest_datagram :: proc(
 		return .Protocol
 	}
 
-	recv_blocks := 0
-	frontier_blocks := 0
-	recv_rings: Ring_Need
-	streams_walk: Parsed_Walk = ---
-	walk_start(&streams_walk, &parsed)
-
-	for f in walk_streams(&streams_walk) {
-		fits, beyond_credit := stream_fits_recv(c, f, &recv_blocks, &recv_rings, &frontier_blocks)
-
-		if beyond_credit {
-			fail(c, "stream flow control", 0x3)
-			return .Flow_Control
-		}
-
-		if !fits {
-			when ODIN_TEST {
-				assert(!credit_backed(c), "a packet inside its credit was discarded")
-			}
-
-			return .Discarded
-		}
+	if streams_beyond_credit(c, &parsed) {
+		fail(c, "stream flow control", 0x3)
+		return .Flow_Control
 	}
 
 	if !stream_room_for(c, &parsed) {
+		return .Discarded
+	}
+
+	if e := streams_deliver(c, &parsed); e != .None {
+		return e
+	}
+
+	if !streams_fit(c, &parsed) {
+		when ODIN_TEST {
+			assert(!credit_backed(c), "a packet inside its credit was discarded")
+		}
+
 		return .Discarded
 	}
 
@@ -2747,82 +2719,110 @@ shadow_from_parsed :: proc(parsed: Parsed) -> Recovery_Emit {
 	return req
 }
 
-stream_fits_recv :: proc(
-	c: ^Connection,
-	f: Stream_Frame,
-	need: ^int,
-	rings: ^Ring_Need,
-	frontier_need: ^int = nil,
-) -> (fits: bool, beyond_credit: bool) {
-	if u64(len(f.data)) > max(u64) - f.offset {
-		return false, false
-	}
+stream_news :: proc(c: ^Connection, f: Stream_Frame) -> (b: ^Buf, from, end: u64, fresh: bool) {
+	b = find_buf(c, f.id)
+	base := b.recv_base if b != nil else 0
+	from = max(f.offset, base)
+	end = f.offset + u64(len(f.data))
 
-	buf := find_buf(c, f.id)
-	base: u64
-	if buf != nil {
-		base = buf.recv_base
-	} else {
-		ring_need_open(c, f.id, rings)
-	}
+	if end <= base { return }
+	if b != nil && b.recv_reset { return }
+	if b == nil && stream_closed(c, f.id) { return }
+	if f.id % 2 == u64(c.role) && f.id & 2 != 0 { return }
 
-	end := f.offset + u64(len(f.data))
+	return b, from, end, true
+}
 
-	if end <= base || buf != nil && buf.recv_reset || stream_closed(c, f.id) {
-		return true, false
-	}
+streams_beyond_credit :: proc(c: ^Connection, parsed: ^Parsed) -> bool {
+	streams_walk: Parsed_Walk = ---
+	walk_start(&streams_walk, parsed)
 
-	if f.id % 2 == u64(c.role) && f.id & 2 != 0 {
-		return true, false
-	}
-
-	{
-		credit := c.model.max_stream_data_recv
-
-		if buf != nil && buf.recv_credit != 0 {
-			credit = buf.recv_credit
-		}
-
-		if end > credit {
-			return false, true
+	for f in walk_streams(&streams_walk) {
+		if stream_beyond_credit(c, f) {
+			return true
 		}
 	}
+
+	return false
+}
+
+stream_beyond_credit :: proc(c: ^Connection, f: Stream_Frame) -> bool {
+	b, _, end, fresh := stream_news(c, f)
+
+	if !fresh {
+		return false
+	}
+
+	if b != nil && b.recv_credit != 0 {
+		return end > b.recv_credit
+	}
+
+	return end > c.model.max_stream_data_recv
+}
+
+Stream_Need :: struct {
+	blocks:   int,
+	frontier: int,
+	rings:    Ring_Need,
+}
+
+streams_fit :: proc(c: ^Connection, parsed: ^Parsed) -> bool {
+	need: Stream_Need
+	streams_walk: Parsed_Walk = ---
+	walk_start(&streams_walk, parsed)
+
+	for f in walk_streams(&streams_walk) {
+		if !stream_fits(c, f, &need) {
+			return false
+		}
+	}
+
+	return true
+}
+
+stream_fits :: proc(c: ^Connection, f: Stream_Frame, need: ^Stream_Need) -> bool {
+	b, from, end, fresh := stream_news(c, f)
+
+	if b == nil {
+		ring_need_open(c, f.id, &need.rings)
+	}
+
+	if !fresh {
+		return true
+	}
+
+	base := b.recv_base if b != nil else 0
 
 	if end - base > u64(c.streams.window[.Recv]) {
-		return false, false
+		return false
 	}
 
 	if credit_backed(c) {
-		return true, false
+		return true
 	}
 
-	missing := win_missing(c, buf, .Recv, max(f.offset, base), end)
-	need^ += missing
+	missing := win_missing(c, b, .Recv, from, end)
+	need.blocks += missing
+
 	if missing > 0 {
-		ring_need_note(c, buf, rings)
+		ring_need_note(c, b, &need.rings)
 	}
 
-	if !pool_rings_has(c, rings.count) {
-		return false, false
+	if !pool_rings_has(c, need.rings.count) {
+		return false
 	}
 
 	frontier := base
 
-	if buf != nil {
-		frontier += u64(buf.recv_n)
+	if b != nil {
+		frontier += u64(b.recv_n)
 	}
 
-	floor := 0
-
-	if frontier_need != nil {
-		if f.offset <= frontier && end > frontier {
-			frontier_need^ += missing
-		}
-
-		floor = frontier_need^
+	if f.offset <= frontier && end > frontier {
+		need.frontier += missing
 	}
 
-	return pool_has(c, .Recv, need^, floor), false
+	return pool_has(c, .Recv, need.blocks, need.frontier)
 }
 
 apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: ^Parsed) -> Connection_Error {
@@ -2831,23 +2831,7 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: ^Parsed) -
 
 	for f in walk_streams(&streams_walk) {
 		if e := receive_stream(c, f); e != .None {
-			if c.reason == "" {
-				c.reason = "receive stream"
-			}
-
-			if c.phase != .Failed && e != .Discarded {
-				code: u64 = 0xa
-				#partial switch e {
-				case .Flow_Control:
-					code = 0x3
-				case .Capacity, .Allocation:
-					code = 0x1
-				}
-
-				fail(c, c.reason, code)
-			}
-
-			return e
+			return stream_receive_failed(c, e)
 		}
 	}
 

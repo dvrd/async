@@ -2934,6 +2934,86 @@ h3_full_table_turns_a_unidirectional_stream_away_within_the_glitch_budget :: pro
 }
 
 @(test)
+h3_a_frame_that_fills_the_stream_buffer_whole_is_parsed :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	s := new(Live)
+	defer free(s)
+	defer live_slots_free(s)
+	p := open_live_pair(t, s)
+	defer close_live_pair(p)
+	s.transport.reader = {take = live_stream_take, user = s}
+	slot := live_in_stream(s, 0)
+	assert(live_slot_buffer(s, slot))
+	defer live_slot_free(s, slot)
+	UNKNOWN :: 0x21
+	HEAD :: 5
+	head, encoded := frame_header_encode(slot.buf, UNKNOWN, u64(len(slot.buf) - HEAD))
+	assert(encoded == nil && head == HEAD)
+	slot.contig = len(slot.buf)
+	octet := [?]u8{0x00}
+	n, we := quic.write(p.client, 0, octet[:], false)
+	assert(we == .None && n == 1)
+	_, _ = pair_post(p, p.client)
+	assert(pair_deliver(p) == .None)
+	testing.expect_value(t, quic.find_buf(&s.transport, 0).recv_n, 1)
+	live_receive_application(s)
+	testing.expect(t, !s.dead, s.reason)
+	testing.expect_value(t, quic.find_buf(&s.transport, 0).recv_n, 0)
+	testing.expect_value(t, slot.contig - slot.parsed, 1)
+}
+
+@(test)
+h3_a_request_with_no_memory_is_refused_and_its_octets_are_not_kept :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	s := new(Live)
+	defer free(s)
+	defer live_slots_free(s)
+	p := open_live_pair(t, s)
+	defer close_live_pair(p)
+	s.transport.reader = {take = live_stream_take, user = s}
+	pool := request_test_pool(1)
+	defer request_test_pool_destroy(&pool)
+	s.config = listener_config_default()
+	s.config.request_pool = &pool.pool
+	taken, failed := budget.block_take(&pool.pool)
+	assert(failed == nil)
+	octets := [?]u8{0x01, 0x40, 0x64, 0x00}
+	n, we := quic.write(p.client, 0, octets[:], false)
+	assert(we == .None && n == len(octets))
+	_, _ = pair_post(p, p.client)
+	assert(pair_deliver(p) == .None)
+	slot := live_slot_find(s, 0)
+
+	if !testing.expect(t, slot != nil && slot.starved && !slot.released, "the refusal waits for the packet") {
+		return
+	}
+
+	testing.expect_value(t, quic.find_buf(&s.transport, 0).recv_n, 0)
+	budget.block_give(&pool.pool, taken)
+	live_receive_application(s)
+	testing.expect(t, !s.dead, s.reason)
+	testing.expect(t, slot.released && slot.block == nil, "a request that lost octets was started")
+	testing.expect_value(t, slot.request.release_reason, Release_Reason.Rejected)
+	buffer := quic.find_buf(&s.transport, 0)
+	testing.expect(t, buffer.reset && buffer.reset_error == u64(Error_Code.H3_Request_Rejected))
+	testing.expect(t, buffer.want_stop)
+	testing.expect_value(t, live_stream_take(s, 0, octets[:]), len(octets))
+}
+
+@(test)
+h3_a_connection_that_closes_takes_no_request_in :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	octets: [3]u8
+	s.timeout_closing = true
+	testing.expect_value(t, live_stream_take(s, 0, octets[:]), len(octets))
+	s.timeout_closing = false
+	s.dead = true
+	testing.expect_value(t, live_stream_take(s, 0, octets[:]), len(octets))
+	testing.expect(t, live_slot_find(s, 0) == nil)
+}
+
+@(test)
 h3_unparsable_full_stream_buffer_closes_with_excessive_load :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
 	s := new(Live)
@@ -2941,12 +3021,15 @@ h3_unparsable_full_stream_buffer_closes_with_excessive_load :: proc(t: ^testing.
 	defer live_slots_free(s)
 	p := open_live_pair(t, s)
 	defer close_live_pair(p)
-	slot := live_in_stream(s, 0)
+	slot := live_in_stream(s, 2)
 	assert(live_slot_buffer(s, slot))
 	defer live_slot_free(s, slot)
+	slot.opened = true
+	slot.class = .Encoder
 	slot.contig = len(slot.buf)
+	s.decoder.n = len(s.decoder.data)
 	octet := [?]u8{0x00}
-	n, we := quic.write(p.client, 0, octet[:], false)
+	n, we := quic.write(p.client, 2, octet[:], false)
 	assert(we == .None && n == 1)
 	_, _ = pair_post(p, p.client)
 	assert(pair_deliver(p) == .None)

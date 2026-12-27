@@ -147,14 +147,22 @@ upload_site_live :: proc(site: ^Upload_Site) -> ^Live {
 	return nil
 }
 
-upload_site_unread :: proc(site: ^Upload_Site, id: u64) -> int {
-	if live := upload_site_live(site); live != nil {
-		if buffer := quic.find_buf(&live.transport, id); buffer != nil {
-			return int(buffer.recv_n)
-		}
+upload_site_unread :: proc(site: ^Upload_Site, id: u64) -> (octets: int) {
+	live := upload_site_live(site)
+
+	if live == nil {
+		return 0
 	}
 
-	return 0
+	if slot := live_slot_find(live, id); slot != nil {
+		octets = slot.contig - slot.parsed
+	}
+
+	if buffer := quic.find_buf(&live.transport, id); buffer != nil {
+		octets += buffer.recv_n
+	}
+
+	return octets
 }
 
 Upload_Stream :: struct {

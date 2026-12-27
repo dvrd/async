@@ -817,11 +817,11 @@ credit_a_frame_on_a_send_only_stream_reaches_the_check_that_refuses_it :: proc(t
 	c.role = .Server
 	testing.expect_value(t, credit_setup(&f, CREDIT_WINDOW, {4, 4}), Connection_Error.None)
 	defer pool_release(c)
-	need := 0
-	rings: Ring_Need
+	need: Stream_Need
 	octet := [1]u8{1}
-	fits, beyond := stream_fits_recv(c, {id = 3, offset = 1 << 20, data = octet[:]}, &need, &rings)
-	testing.expect(t, fits && !beyond, "the packet is applied, and the frame ends the connection")
+	f3 := Stream_Frame{id = 3, offset = 1 << 20, data = octet[:]}
+	passes := !stream_beyond_credit(c, f3) && stream_fits(c, f3, &need)
+	testing.expect(t, passes, "the packet is applied, and the frame ends the connection")
 }
 
 @(test)

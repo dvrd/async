@@ -242,12 +242,7 @@ live_body_fill :: proc(s: ^Live, slot: ^In_Stream) -> (moved: bool) {
 		return false
 	}
 
-	if slot.parsed > 0 {
-		copy(slot.buf, slot.buf[slot.parsed:slot.contig])
-		slot.contig -= slot.parsed
-		slot.parsed = 0
-	}
-
+	live_slot_compact(slot)
 	assert(slot.contig < len(slot.buf), "a frame the reader waits for fits its buffer")
 	taken := live_body_receive(s, slot, slot.buf[slot.contig:])
 	slot.contig += taken

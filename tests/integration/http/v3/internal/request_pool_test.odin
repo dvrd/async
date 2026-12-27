@@ -724,6 +724,100 @@ h3_connections_without_a_resident_part_take_the_store_from_a_victim :: proc(t: ^
 	testing.expect(t, !today.answered, "the victim was answered from an empty store")
 }
 
+@(test)
+h3_requests_that_arrive_together_are_handled_or_refused_with_the_store_empty :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	HANDLED :: 4
+	ASKED :: 8
+	#assert(ASKED > quic.STREAM_FLOOR_BLOCKS)
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	blocks := pool_test_blocks(HANDLED)
+	defer pool_test_blocks_free(blocks)
+	server := new(Abuse_Server)
+	defer free(server)
+	port := pool_test_listen(t, server, store, blocks)
+	defer listener_close(&server.listener)
+	worker := thread.create_and_start_with_poly_data(server, abuse_worker, context)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	setup := abuse_request(pool, port, roots)
+	testing.expectf(t, setup.error == .None && setup.status == .OK, "setup: %v %d", setup.error, setup.status)
+	clients := [1]^Client{abuse_client(pool)}
+	victim := clients[0]
+	assert(victim != nil)
+	assert(net.set_blocking(victim.socket, false) == nil)
+	sync.atomic_store(&server.stop, true)
+	thread.join(worker)
+	thread.destroy(worker)
+	pool_test_handover(blocks)
+
+	for _ in 0 ..< CREDIT_TEST_STEPS {
+		credit_test_step(server, clients[:])
+	}
+
+	held := make([dynamic][^]u8, runtime.heap_allocator())
+	defer delete(held)
+
+	for {
+		block, failed := budget.block_take(&blocks.streams)
+
+		if failed != nil {
+			break
+		}
+
+		append(&held, block)
+	}
+
+	calls := server.calls
+	rejected, answered := 0, 0
+
+	for request in 0 ..< ASKED {
+		testing.expect(t, abuse_get(victim, 4 + 4 * u64(request), "/"))
+	}
+
+	for began := time.tick_now(); time.tick_since(began) < ABUSE_WAIT; {
+		credit_test_step(server, clients[:])
+		rejected = 0
+
+		for request in 0 ..< ASKED {
+			code, reset := quic.receive_reset_error(&victim.transport, 4 + 4 * u64(request))
+			rejected += int(reset && code == u64(Error_Code.H3_Request_Rejected))
+		}
+
+		if rejected == ASKED - HANDLED && server.calls - calls == HANDLED {
+			break
+		}
+
+		thread.yield()
+	}
+
+	testing.expect_value(t, server.calls - calls, HANDLED)
+	testing.expect_value(t, rejected, ASKED - HANDLED)
+	testing.expect_value(t, budget.block_pool_out(&blocks.streams), POOL_TEST_STREAM_BLOCKS)
+
+	for block in held {
+		budget.block_give(&blocks.streams, block)
+	}
+
+	for began := time.tick_now(); answered < HANDLED && time.tick_since(began) < ABUSE_WAIT; {
+		credit_test_step(server, clients[:])
+
+		for request in 0 ..< ASKED {
+			octets: [512]u8
+			_, fin, error := quic.read(&victim.transport, 4 + 4 * u64(request), octets[:])
+			answered += int(fin && error == .None)
+		}
+
+		thread.yield()
+	}
+
+	testing.expect_value(t, answered, HANDLED)
+}
+
 CREDIT_TEST_OPEN :: 20
 CREDIT_TEST_ALLOWED :: 41
 

@@ -404,7 +404,7 @@ ack_deadline_is_reported_under_the_idle_hold_and_judged_after_it :: proc(t: ^tes
 }
 
 @(test)
-stream_fits_recv_reports_bytes_past_the_granted_credit :: proc(t: ^testing.T) {
+stream_beyond_credit_reports_bytes_past_the_granted_credit :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
 	cid_fixture(c)
@@ -413,30 +413,41 @@ stream_fits_recv_reports_bytes_past_the_granted_credit :: proc(t: ^testing.T) {
 	c.recv_streams = {4, 4}
 	c.model.max_stream_data_recv = 100
 	data: [CONNECTION_STREAM_BYTES + 1]u8
-	need := 0
-	rings: Ring_Need
-	fits, beyond := stream_fits_recv(c, {id = 1, data = data[:100]}, &need, &rings)
-	testing.expect(t, fits && !beyond)
-	need = 0
-	fits, beyond = stream_fits_recv(c, {id = 1, data = data[:101]}, &need, &rings)
-	testing.expect(t, !fits && beyond)
+	testing.expect(t, !stream_beyond_credit(c, {id = 1, data = data[:100]}))
+	testing.expect(t, stream_beyond_credit(c, {id = 1, data = data[:101]}))
 	buf, _, _ := peer_record(c, 1)
 	buf.recv_base = 50
 	buf.recv_credit = 150
-	need = 0
-	fits, beyond = stream_fits_recv(c, {id = 1, offset = 50, data = data[:100]}, &need, &rings)
-	testing.expect(t, fits && !beyond)
-	need = 0
-	fits, beyond = stream_fits_recv(c, {id = 1, offset = 50, data = data[:101]}, &need, &rings)
-	testing.expect(t, !fits && beyond)
+	testing.expect(t, !stream_beyond_credit(c, {id = 1, offset = 50, data = data[:100]}))
+	testing.expect(t, stream_beyond_credit(c, {id = 1, offset = 50, data = data[:101]}))
+	buf.recv_reset = true
+	testing.expect(t, !stream_beyond_credit(c, {id = 1, offset = 50, data = data[:101]}))
+}
+
+@(test)
+stream_fits_what_its_window_and_the_free_blocks_hold :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	cid_fixture(c)
+	pool_small(c, context.allocator)
+	defer pool_release(c)
+	c.recv_streams = {4, 4}
 	c.model.max_stream_data_recv = 1000
+	data: [CONNECTION_STREAM_BYTES + 1]u8
+
+	fits :: proc(c: ^Connection, f: Stream_Frame) -> bool {
+		need: Stream_Need
+
+		return stream_fits(c, f, &need)
+	}
+
+	testing.expect(t, fits(c, {id = 1, data = data[:100]}))
+	buf, _, _ := peer_record(c, 1)
+	buf.recv_base = 50
 	buf.recv_credit = 1000
-	need = 0
-	fits, beyond = stream_fits_recv(c, {id = 1, offset = 50, data = data[:]}, &need, &rings)
-	testing.expect(t, !fits && !beyond)
-	need = 0
-	fits, beyond = stream_fits_recv(c, {id = 1, data = data[:50]}, &need, &rings)
-	testing.expect(t, fits && !beyond)
+	testing.expect(t, fits(c, {id = 1, offset = 50, data = data[:len(data) - 1]}))
+	testing.expect(t, !fits(c, {id = 1, offset = 50, data = data[:]}), "past the window")
+	testing.expect(t, fits(c, {id = 1, data = data[:50]}), "octets already read need no block")
 }
 
 @(test)

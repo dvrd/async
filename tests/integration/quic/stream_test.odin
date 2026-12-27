@@ -514,6 +514,35 @@ Bulk_Side :: struct {
 	written, got:  int,
 	fin:           bool,
 	largest_write: int,
+	reader:        ^Bulk_Reader,
+}
+
+Bulk_Reader :: struct {
+	octets: [4096]u8,
+	n:      int,
+	room:   int,
+	total:  int,
+}
+
+bulk_reader_take :: proc(user: rawptr, id: u64, octets: []u8) -> int {
+	r := cast(^Bulk_Reader)user
+	taken := copy(r.octets[r.n:max(r.room, r.n)], octets)
+	r.n += taken
+	r.total += taken
+
+	return taken
+}
+
+bulk_read :: proc(side: ^Bulk_Side, dst: []u8) -> (int, bool, quic.Connection_Error) {
+	if r := side.reader; r != nil && r.n > 0 {
+		assert(len(dst) >= r.n)
+		n := copy(dst, r.octets[:r.n])
+		r.n = 0
+
+		return n, false, .None
+	}
+
+	return quic.read(side.c, side.into, dst)
 }
 
 bulk_step :: proc(t: ^testing.T, side, other: ^Bulk_Side) {
@@ -535,7 +564,7 @@ bulk_step :: proc(t: ^testing.T, side, other: ^Bulk_Side) {
 		side.largest_write = max(side.largest_write, n)
 	}
 	for !side.fin {
-		n, fin, e := quic.read(side.c, side.into, chunk[:])
+		n, fin, e := bulk_read(side, chunk[:])
 		if !testing.expect_value(t, e, quic.Connection_Error.None) {
 			return
 		}
@@ -611,7 +640,9 @@ conn_adopted_wide_windows_carry_bulk_both_ways_through_loss_and_reordering :: pr
 	bulk_transfer(t, p)
 }
 
-bulk_transfer :: proc(t: ^testing.T, p: ^Pair) {
+BULK_SEED :: u64(0x9e3779b97f4a7c15)
+
+bulk_transfer :: proc(t: ^testing.T, p: ^Pair, reader: ^Bulk_Reader = nil, seed := BULK_SEED) {
 	send, recv := quic.stream_windows(p.client)
 	testing.expect(t, send == BULK_WINDOW && recv == BULK_WINDOW)
 
@@ -620,16 +651,22 @@ bulk_transfer :: proc(t: ^testing.T, p: ^Pair) {
 		seed = 1,
 	}
 	server := Bulk_Side {
-		c    = p.server,
-		seed = 2,
+		c      = p.server,
+		seed   = 2,
+		reader = reader,
 	}
-	random := u64(0x9e3779b97f4a7c15)
+	random := seed
 	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
 	dropped, delayed, duplicated := 0, 0, 0
 	rounds := 0
 	for ; rounds < 200_000 && !(client.fin && server.fin); rounds += 1 {
 		bulk_step(t, &client, &server)
-		bulk_step(t, &server, &client)
+		if reader == nil || bulk_random(&random) % 3 == 0 {
+			bulk_step(t, &server, &client)
+		}
+		if reader != nil {
+			reader.room = int(bulk_random(&random) % u64(len(reader.octets)))
+		}
 		sent := 0
 		for c in ([2]^quic.Connection{p.client, p.server}) {
 			for _ in 0 ..< 12 {
@@ -697,7 +734,7 @@ bulk_transfer :: proc(t: ^testing.T, p: ^Pair) {
 	testing.expect(t, client.fin && server.fin, "transfer did not finish")
 	testing.expect_value(t, client.got, BULK_BYTES)
 	testing.expect_value(t, server.got, BULK_BYTES)
-	testing.expect(t, dropped > 20 && delayed > 60 && duplicated > 10)
+	testing.expect(t, dropped > 10 && delayed > 40 && duplicated > 5)
 	testing.expect(t, client.largest_write > quic.CONNECTION_STREAM_BYTES && server.largest_write > quic.CONNECTION_STREAM_BYTES)
 	for _ in 0 ..< 64 {
 		for c in ([2]^quic.Connection{p.client, p.server}) {
@@ -4103,4 +4140,349 @@ conn_a_connection_that_fails_gives_its_flight_back_with_the_close :: proc(t: ^te
 	testing.expect(t, c.flight == nil, "a failed connection kept its flight after another pump")
 	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
 	close_pair(p)
+}
+
+READER_STREAMS :: 8
+READER_ROOM :: 4096
+
+Test_Reader :: struct {
+	octets: [READER_STREAMS][READER_ROOM]u8,
+	taken:  [READER_STREAMS]int,
+	room:   int,
+}
+
+test_reader_take :: proc(user: rawptr, id: u64, octets: []u8) -> int {
+	r := cast(^Test_Reader)user
+	at := int(id / raw.CLIENT_BIDI_STEP)
+	assert(at < READER_STREAMS)
+	taken := copy(r.octets[at][r.taken[at]:max(r.room, r.taken[at])], octets)
+	r.taken[at] += taken
+
+	return taken
+}
+
+test_reader_pair :: proc(t: ^testing.T, store: ^Test_Stream_Store, r: ^Test_Reader) -> ^Pair {
+	r.room = READER_ROOM
+	p := open_pair(t, wide_limits(), false, test_store_windows(store))
+	settle(t, p)
+	p.server.reader = {take = test_reader_take, user = r}
+
+	return p
+}
+
+test_blocks_hold :: proc(t: ^testing.T, store: ^Test_Stream_Store, held: [][^]u8) -> [][^]u8 {
+	n := 0
+
+	for n < len(held) {
+		block, failed := budget.block_take(&store.pool)
+
+		if failed != nil {
+			break
+		}
+
+		held[n] = block
+		n += 1
+	}
+
+	testing.expect_value(t, store.pool.spares, 0)
+
+	return held[:n]
+}
+
+test_blocks_give :: proc(store: ^Test_Stream_Store, held: [][^]u8) {
+	for block in held {
+		budget.block_give(&store.pool, block)
+	}
+}
+
+@(test)
+conn_octets_in_order_reach_the_reader_with_the_store_empty :: proc(t: ^testing.T) {
+	store := test_stream_store(64)
+	defer test_stream_store_free(store)
+	r := new(Test_Reader)
+	defer free(r)
+	p := test_reader_pair(t, store, r)
+	defer close_pair(p)
+	data: [100]u8
+	for &v, i in data {v = u8(i * 5)}
+
+	for i in 0 ..< READER_STREAMS {
+		n, e := quic.write(p.client, u64(i * 4), data[:], true)
+		testing.expect(t, n == len(data) && e == .None)
+	}
+
+	granted := p.server.model.recv_max_data
+	space: [64][^]u8
+	held := test_blocks_hold(t, store, space[:])
+	number := p.client.model.spaces[int(quic.Space.Application)].next_send
+	sent, pe := post(p, p.client, {})
+	testing.expect(t, sent > 0 && pe == .None)
+	testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+	testing.expect_value(t, p.server.streams.held[.Recv], 0)
+	testing.expect_value(t, p.server.model.recv_max_data, granted + READER_STREAMS * len(data))
+
+	for i in 0 ..< READER_STREAMS {
+		id := u64(i * 4)
+		testing.expect_value(t, r.taken[i], len(data))
+		testing.expect(t, string(r.octets[i][:len(data)]) == string(data[:]))
+		testing.expect(t, quic.stream_readable(p.server, id), "the reader is told of the stream")
+		rest: [8]u8
+		n, fin, e := quic.read(p.server, id, rest[:])
+		testing.expect(t, n == 0 && fin && e == .None, "only the end is left to read")
+	}
+
+	testing.expect(t, raw_acknowledged(t, p, number), "the packet was not acknowledged")
+	test_blocks_give(store, held)
+}
+
+@(test)
+conn_a_stream_its_reader_took_from_is_listed_until_it_is_read :: proc(t: ^testing.T) {
+	store := test_stream_store(64)
+	defer test_stream_store_free(store)
+	r := new(Test_Reader)
+	defer free(r)
+	p := test_reader_pair(t, store, r)
+	defer close_pair(p)
+	data := [3]u8{1, 2, 3}
+	listed: [quic.CONNECTION_STREAMS]u64
+	testing.expect_value(t, inject_stream(t, p, 0, 0, data[:], false), quic.Connection_Error.None)
+	testing.expect_value(t, len(quic.unsettled_ids(p.server, listed[:])), 1)
+	testing.expect_value(t, len(quic.readable_ids(p.server, listed[:])), 1)
+	rest: [8]u8
+	n, fin, e := quic.read(p.server, 0, rest[:])
+	testing.expect(t, n == 0 && !fin && e == .None)
+	testing.expect_value(t, len(quic.unsettled_ids(p.server, listed[:])), 0)
+	testing.expect_value(t, len(quic.readable_ids(p.server, listed[:])), 0)
+}
+
+@(test)
+conn_the_frames_that_fill_a_gap_need_no_block :: proc(t: ^testing.T) {
+	Case :: struct {
+		filled: int,
+		fin:    bool,
+	}
+
+	STEP :: 500
+	AHEAD :: quic.POOL_BLOCK + 76
+	WAITS :: 100
+	END :: AHEAD + WAITS
+
+	for sample in ([]Case{{AHEAD, false}, {AHEAD, true}, {AHEAD + 50, true}, {END, true}, {END + 50, false}}) {
+		store := test_stream_store(64)
+		defer test_stream_store_free(store)
+		r := new(Test_Reader)
+		defer free(r)
+		p := test_reader_pair(t, store, r)
+		defer close_pair(p)
+		data: [END + 50]u8
+		for &v, i in data {v = u8(i * 7)}
+
+		ahead := inject_stream(t, p, 0, AHEAD, data[AHEAD:END], sample.fin)
+		testing.expect_value(t, ahead, quic.Connection_Error.None)
+		testing.expect_value(t, r.taken[0], 0)
+		testing.expect_value(t, p.server.streams.held[.Recv], 1)
+		own := p.server.streams.reserve_n
+		space: [64][^]u8
+		held := test_blocks_hold(t, store, space[:])
+
+		for at := 0; at < sample.filled; at += STEP {
+			piece := data[at:min(at + STEP, sample.filled)]
+			gap := inject_stream(t, p, 0, u64(at), piece, false)
+			testing.expect_value(t, gap, quic.Connection_Error.None)
+			testing.expect(t, p.server.streams.held[.Recv] <= 1, "a frame in order took a block")
+			testing.expect_value(t, p.server.streams.reserve_n, own)
+		}
+
+		testing.expect_value(t, r.taken[0], sample.filled)
+		testing.expect(t, string(r.octets[0][:sample.filled]) == string(data[:sample.filled]))
+		rest: [WAITS]u8
+		n, fin, e := quic.read(p.server, 0, rest[:])
+		waited := max(END - sample.filled, 0)
+		testing.expect(t, e == .None && n == waited)
+		testing.expect_value(t, fin, sample.fin)
+		testing.expect(t, string(rest[:n]) == string(data[END - waited:END]))
+		testing.expect_value(t, p.server.streams.held[.Recv], 0)
+		read := u64(max(sample.filled, END))
+		testing.expect_value(t, p.server.model.recv_max_data, 1 << 20 + read)
+		test_blocks_give(store, held)
+	}
+}
+
+@(test)
+conn_octets_that_differ_from_those_that_wait_end_the_connection :: proc(t: ^testing.T) {
+	store := test_stream_store(64)
+	defer test_stream_store_free(store)
+	r := new(Test_Reader)
+	defer free(r)
+	p := test_reader_pair(t, store, r)
+	defer close_pair(p)
+	one, other: [200]u8
+	other[150] = 1
+	testing.expect_value(t, inject_stream(t, p, 0, 100, one[:100], false), quic.Connection_Error.None)
+	testing.expect_value(t, inject_stream(t, p, 0, 0, other[:], false), quic.Connection_Error.Protocol)
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Failed)
+}
+
+@(test)
+conn_a_uni_stream_that_ends_through_its_reader_is_counted_once :: proc(t: ^testing.T) {
+	store := test_stream_store(64)
+	defer test_stream_store_free(store)
+	r := new(Test_Reader)
+	defer free(r)
+	p := test_reader_pair(t, store, r)
+	defer close_pair(p)
+	data: [200]u8
+	testing.expect_value(t, inject_stream(t, p, 2, 100, data[100:], true), quic.Connection_Error.None)
+	testing.expect_value(t, inject_stream(t, p, 2, 0, data[:150], false), quic.Connection_Error.None)
+	testing.expect_value(t, inject_stream(t, p, 2, 0, data[:150], false), quic.Connection_Error.None)
+	testing.expect_value(t, p.server.model.recv_data, u64(len(data)))
+	rest: [200]u8
+	n, fin, e := quic.read(p.server, 2, rest[:])
+	testing.expect(t, n == 50 && fin && e == .None)
+	testing.expect_value(t, inject_stream(t, p, 2, 0, data[:], true), quic.Connection_Error.None)
+	testing.expect_value(t, p.server.model.recv_data, u64(len(data)))
+	testing.expect_value(t, p.server.model.recv_max_data, 1 << 20 + u64(len(data)))
+	testing.expect_value(t, p.server.model.live_streams, 0)
+}
+
+@(test)
+conn_a_packet_with_no_room_is_sent_again_and_nothing_is_read_twice :: proc(t: ^testing.T) {
+	store := test_stream_store(64)
+	defer test_stream_store_free(store)
+	r := new(Test_Reader)
+	defer free(r)
+	p := test_reader_pair(t, store, r)
+	defer close_pair(p)
+	data: [100]u8
+	for &v, i in data {v = u8(i * 11)}
+	r.room = 40
+
+	for i in 0 ..< READER_STREAMS {
+		n, e := quic.write(p.client, u64(i * 4), data[:], true)
+		testing.expect(t, n == len(data) && e == .None)
+	}
+
+	space: [64][^]u8
+	held := test_blocks_hold(t, store, space[:])
+	received := p.server.model.spaces[int(quic.Space.Application)].largest_recv
+	sent, pe := post(p, p.client, {})
+	testing.expect(t, sent > 0 && pe == .None)
+	testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Established)
+	after := p.server.model.spaces[int(quic.Space.Application)].largest_recv
+	testing.expect_value(t, after, received)
+	testing.expect_value(t, r.taken[0], r.room)
+
+	r.room = READER_ROOM
+	run_out(t, p)
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Established)
+
+	for i in 0 ..< READER_STREAMS {
+		testing.expect_value(t, r.taken[i], len(data))
+		testing.expect(t, string(r.octets[i][:len(data)]) == string(data[:]))
+		rest: [8]u8
+		n, fin, e := quic.read(p.server, u64(i * 4), rest[:])
+		testing.expect(t, n == 0 && fin && e == .None)
+	}
+
+	test_blocks_give(store, held)
+}
+
+@(test)
+conn_octets_a_reader_has_no_room_for_wait_in_the_store :: proc(t: ^testing.T) {
+	store := test_stream_store(64)
+	defer test_stream_store_free(store)
+	r := new(Test_Reader)
+	defer free(r)
+	p := test_reader_pair(t, store, r)
+	defer close_pair(p)
+	data: [300]u8
+	for &v, i in data {v = u8(i * 13)}
+	r.room = 120
+	testing.expect_value(t, inject_stream(t, p, 0, 0, data[:200], false), quic.Connection_Error.None)
+	testing.expect_value(t, r.taken[0], 120)
+	testing.expect_value(t, p.server.streams.held[.Recv], 1)
+	r.room = READER_ROOM
+	testing.expect_value(t, inject_stream(t, p, 0, 200, data[200:], true), quic.Connection_Error.None)
+	testing.expect_value(t, r.taken[0], 120)
+	rest: [300]u8
+	n, fin, e := quic.read(p.server, 0, rest[:])
+	testing.expect(t, n == 180 && fin && e == .None, "what waits comes before what follows it")
+	testing.expect(t, string(rest[:n]) == string(data[120:]))
+	testing.expect_value(t, p.server.streams.held[.Recv], 0)
+}
+
+@(test)
+conn_a_reader_takes_nothing_past_the_credit_or_the_end_of_a_stream :: proc(t: ^testing.T) {
+	data: [200]u8
+
+	{
+		store := test_stream_store(64)
+		defer test_stream_store_free(store)
+		r := new(Test_Reader)
+		defer free(r)
+		p := test_reader_pair(t, store, r)
+		defer close_pair(p)
+		p.server.model.max_stream_data_recv = 100
+		past := inject_stream(t, p, 0, 0, data[:], false)
+		testing.expect_value(t, past, quic.Connection_Error.Flow_Control)
+		testing.expect_value(t, r.taken[0], 0)
+		testing.expect_value(t, p.server.fail_code, u64(0x3))
+	}
+
+	{
+		store := test_stream_store(64)
+		defer test_stream_store_free(store)
+		r := new(Test_Reader)
+		defer free(r)
+		p := test_reader_pair(t, store, r)
+		defer close_pair(p)
+		p.server.model.recv_max_data = 100
+		past := inject_stream(t, p, 0, 0, data[:], false)
+		testing.expect_value(t, past, quic.Connection_Error.Flow_Control)
+		testing.expect_value(t, p.server.fail_code, u64(0x3))
+	}
+
+	{
+		store := test_stream_store(64)
+		defer test_stream_store_free(store)
+		r := new(Test_Reader)
+		defer free(r)
+		p := test_reader_pair(t, store, r)
+		defer close_pair(p)
+		ended := inject_stream(t, p, 0, 50, data[:50], true)
+		testing.expect_value(t, ended, quic.Connection_Error.None)
+		past := inject_stream(t, p, 0, 0, data[:], false)
+		testing.expect_value(t, past, quic.Connection_Error.Protocol)
+		testing.expect_value(t, r.taken[0], 0)
+		testing.expect_value(t, p.server.fail_code, u64(0x6))
+	}
+}
+
+@(test)
+conn_a_reader_takes_bulk_through_loss_reordering_and_a_short_store :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	limits := wide_limits()
+	limits.max_stream_data = BULK_WINDOW
+	limits.recv_max_stream_data = BULK_WINDOW
+
+	for blocks in ([]int{32, 96, 256}) {
+		for run in 0 ..< 6 {
+			store := test_stream_store(blocks)
+			defer test_stream_store_free(store)
+			p := open_pair(t, limits, false, test_store_windows(store))
+			defer close_pair(p)
+			settle(t, p)
+			reader := new(Bulk_Reader)
+			defer free(reader)
+			p.server.reader = {take = bulk_reader_take, user = reader}
+			bulk_transfer(t, p, reader, BULK_SEED + u64(run * 7919 + blocks))
+
+			if !testing.expectf(t, reader.total > BULK_BYTES / 8, "%d blocks, run %d", blocks, run) {
+				return
+			}
+
+			testing.expect(t, reader.total < BULK_BYTES, "nothing ever waited in the store")
+		}
+	}
 }

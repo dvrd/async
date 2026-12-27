@@ -84,6 +84,7 @@ In_Stream :: struct {
 	connect:                                        ^Connect_Stream,
 	connect_backpressure:                           bool,
 	qpack_waiting:                                  bool,
+	starved:                                        bool,
 	cancel_pending:                                 bool,
 	used:                                           bool,
 	id:                                             u64,
