@@ -196,6 +196,7 @@ adopt_established :: proc(
 
 	c.hs = owner^
 	owner^ = {}
+	if cfg.role == .Server do handshake_server_confirm(&c.hs)
 	one_rtt_ciphers_key(&c.ciphers, &c.hs)
 	if cfg.role == .Client && !c.hs.handshake_discarded {
 		c.model.handshake_armed = true

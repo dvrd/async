@@ -2227,6 +2227,22 @@ conn_handshake_ack_leaves_application_frames_unacknowledged :: proc(t: ^testing.
 }
 
 @(test)
+both_ends_erase_their_handshake_keys_once_it_is_confirmed :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Established)
+	testing.expect(t, p.client.seen_done, "the client heard that the server confirmed")
+
+	for hs in ([]^quic.Handshake{&p.server.hs, &p.client.hs}) {
+		testing.expectf(t, hs.initial_discarded && hs.handshake_discarded, "%v kept a level", hs.role)
+		testing.expectf(t, !hs.handshake_read.initialized && !hs.handshake_write.initialized, "%v kept keys", hs.role)
+		testing.expectf(t, hs.handshake_secret == {}, "%v kept the handshake secret", hs.role)
+		testing.expectf(t, hs.one_rtt_read.initialized && hs.one_rtt_write.initialized, "%v lost its keys", hs.role)
+	}
+}
+
+@(test)
 one_rtt_frames_in_a_handshake_packet_are_a_protocol_violation :: proc(t: ^testing.T) {
 	frames := [?][]u8 {
 		{0x1e, 0, 0, 0},

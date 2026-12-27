@@ -2502,6 +2502,31 @@ resident_memory_set :: proc(windows: ^Stream_Windows, memory: []u8) {
 }
 
 @(test)
+a_server_erases_its_handshake_keys_when_the_connection_is_established :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	owner := server_handshake_with_every_key()
+	cfg := Adopt_Config {
+		role         = .Server,
+		local_cid    = []u8{1, 2, 3, 4, 5, 6, 7, 8},
+		peer_cid     = []u8{8, 7, 6, 5, 4, 3, 2, 1},
+		max_datagram = 1200,
+		limits       = {
+			max_data             = 8192,
+			max_stream_data      = 256,
+			max_streams          = 16,
+			recv_max_data        = 8192,
+			recv_max_stream_data = 256,
+			recv_max_streams     = 16,
+		},
+	}
+	testing.expect_value(t, adopt_established(c, &owner, cfg), .None)
+	defer connection_destroy(c)
+	testing.expect(t, mem.check_zero_ptr(&owner, size_of(owner)), "the handshake moved into the connection")
+	expect_handshake_keys_erased(t, &c.hs)
+}
+
+@(test)
 a_connection_writes_to_no_more_of_its_own_blocks_than_it_fills :: proc(t: ^testing.T) {
 	RESIDENT :: Stream_Resident{blocks = 14, ring_groups = 2}
 	WINDOW :: 4096

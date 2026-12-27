@@ -435,6 +435,12 @@ handshake_discard_handshake_keys :: proc(h: ^Handshake) -> Session_Error {
 	return .None
 }
 
+handshake_server_confirm :: proc(h: ^Handshake) {
+	assert(h.role == .Server)
+	_ = handshake_discard_initial(h)
+	_ = handshake_discard_handshake_keys(h)
+}
+
 handshake_release_client_flight :: proc(h: ^Handshake) {
 	if h == nil {
 		return

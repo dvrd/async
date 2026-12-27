@@ -2613,6 +2613,7 @@ advance_crypto :: proc(c: ^Connection) -> Connection_Error {
 				return .Handshake
 			}
 
+			handshake_server_confirm(&c.hs)
 			c.got_finished = true
 			if c.phase == .Handshake {
 				c.phase = .Established
