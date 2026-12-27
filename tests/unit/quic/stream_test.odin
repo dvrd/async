@@ -3286,6 +3286,50 @@ stream_credit_packet_carries_the_connection_limit_once :: proc(t: ^testing.T) {
 }
 
 @(test)
+stream_lost_limits_are_due_again_as_the_packet_carried_them :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	cid_fixture(c)
+	c.role = .Client
+	open, open_error := open_local(c, 0)
+	ended, ended_error := open_local(c, 4)
+	testing.expect(t, open_error == .None && ended_error == .None)
+
+	if open == nil || ended == nil {
+		return
+	}
+
+	ended.recv_fin = true
+
+	Case :: struct {
+		lost:     Tx_Packet,
+		data:     bool,
+		requests: bool,
+		stream:   bool,
+		why:      string,
+	}
+
+	for item in ([]Case {
+		{{credit = true}, false, false, true, "a stream's limit"},
+		{{credit = true, max_data = true}, true, false, true, "a stream's limit and the connection's"},
+		{{id = 4, credit = true, max_data = true}, true, false, false, "both, and the stream ended"},
+		{{id = 4, credit = true}, false, false, false, "the limit of a stream that ended"},
+		{{id = 8, credit = true, max_data = true}, true, false, false, "both, and the stream is gone"},
+		{{max_data = true}, true, false, false, "the connection's limit"},
+		{{max_streams = {true, false}}, false, true, false, "the number of streams"},
+	}) {
+		c.max_data_dirty = false
+		c.max_streams_dirty = {}
+		open.credit_dirty, ended.credit_dirty = false, false
+		mark_retry(c, item.lost)
+		testing.expectf(t, c.max_data_dirty == item.data, "%s: the connection", item.why)
+		testing.expectf(t, c.max_streams_dirty == {item.requests, false}, "%s: the streams", item.why)
+		testing.expectf(t, open.credit_dirty == item.stream, "%s: the stream", item.why)
+		testing.expectf(t, !ended.credit_dirty, "%s: a stream that ended needs none", item.why)
+	}
+}
+
+@(test)
 stream_connection_limit_is_announced_once_half_a_window_was_read :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)

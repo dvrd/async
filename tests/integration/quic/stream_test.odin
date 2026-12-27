@@ -595,6 +595,45 @@ conn_wide_windows_carry_bulk_both_ways_through_loss_and_reordering :: proc(t: ^t
 }
 
 @(test)
+conn_both_limits_of_a_lost_packet_are_sent_again :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	limits := wide_limits()
+	limits.max_stream_data = BULK_WINDOW
+	limits.recv_max_stream_data = BULK_WINDOW
+	p := open_pair(t, limits, false, bulk_windows())
+	defer close_pair(p)
+	settle(t, p)
+	octets: [BULK_WINDOW / 2]u8
+	n, e := quic.write(p.client, 0, octets[:], false)
+	testing.expect(t, n == len(octets) && e == .None)
+
+	for _ in 0 ..< RAW_ROUNDS {
+		pair_round(t, p)
+	}
+
+	n, _, e = quic.read(p.server, 0, octets[:])
+	testing.expect(t, n == len(octets) && e == .None)
+	told := p.client.model.max_data
+	n, e = post(p, p.server, {drop = true})
+	testing.expect(t, n > 0 && e == .None)
+	testing.expect_value(t, p.server.max_data_sent, told + BULK_WINDOW / 2)
+	testing.expect_value(t, p.client.model.max_data, told)
+
+	for _ in 0 ..< RAW_ROUNDS {
+		pair_round(t, p)
+	}
+
+	testing.expect_value(t, p.client.model.max_data, told + BULK_WINDOW / 2)
+	sender, receiver := quic.find_buf(p.client, 0), quic.find_buf(p.server, 0)
+	testing.expect(t, sender != nil && receiver != nil)
+
+	if sender != nil && receiver != nil {
+		testing.expect_value(t, receiver.recv_credit, u64(BULK_WINDOW + BULK_WINDOW / 2))
+		testing.expect_value(t, sender.send_limit, receiver.recv_credit)
+	}
+}
+
+@(test)
 conn_adopted_wide_windows_carry_bulk_both_ways_through_loss_and_reordering :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	limits := wide_limits()

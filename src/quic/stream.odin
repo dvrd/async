@@ -754,13 +754,16 @@ mark_retry :: proc(c: ^Connection, t: Tx_Packet) {
 		}
 	}
 
-	if t.max_data || t.max_streams != {} || t.credit && find_buf(c, t.id) == nil {
-		c.max_data_dirty ||= t.max_data || t.credit
+	if t.max_data || t.max_streams != {} {
+		c.max_data_dirty ||= t.max_data
+
 		for lost, kind in t.max_streams {
 			c.max_streams_dirty[kind] ||= lost
 		}
 
-		return
+		if !t.credit {
+			return
+		}
 	}
 
 	if b := find_buf(c, t.id); b != nil {
@@ -771,12 +774,7 @@ mark_retry :: proc(c: ^Connection, t: Tx_Packet) {
 		}
 
 		if t.credit {
-			if b.recv_fin || b.recv_reset {
-				c.max_data_dirty = true
-			} else {
-				b.credit_dirty = true
-			}
-
+			b.credit_dirty ||= !stream_size_known(b)
 			return
 		}
 
@@ -1535,7 +1533,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 				c.max_data_sent = c.model.recv_max_data
 			}
 
-			recorded := record_tx(c, { pn = pn, id = b.id, credit = true })
+			recorded := record_tx(c, { pn = pn, id = b.id, credit = true, max_data = data })
 			assert(recorded, "a packet was sealed with no journal entry reserved for it")
 
 			b.credit_dirty = false
