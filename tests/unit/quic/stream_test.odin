@@ -2502,6 +2502,46 @@ resident_memory_set :: proc(windows: ^Stream_Windows, memory: []u8) {
 }
 
 @(test)
+a_connection_writes_to_no_more_of_its_own_blocks_than_it_fills :: proc(t: ^testing.T) {
+	RESIDENT :: Stream_Resident{blocks = 14, ring_groups = 2}
+	WINDOW :: 4096
+	STREAMS :: [2]u64{1, 4}
+	FILLED :: 3
+	windows := Stream_Windows {
+		send      = 4096,
+		recv      = 4096,
+		allocator = mem.panic_allocator(),
+		resident  = RESIDENT,
+	}
+	store: Resident_Store
+	resident_store_init(&store, &windows, 8, 3, 0)
+	defer resident_store_destroy(&store)
+	memory := resident_memory(&windows)
+	defer mem.free_bytes(memory)
+	resident_memory_set(&windows, memory)
+	c: Connection
+	testing.expect_value(t, pool_setup(&c, windows, WINDOW, STREAMS), Connection_Error.None)
+	testing.expect_value(t, c.streams.reserve_n, RESIDENT.blocks)
+	testing.expect(t, mem.check_zero(memory), "a connection that received nothing wrote to its blocks")
+	stream := &c.bufs[1]
+	stream.used = true
+	untouched := memory[FILLED * STREAM_STORE_STRIDE:RESIDENT.blocks * STREAM_STORE_STRIDE]
+
+	for round in 0 ..< 2 * RESIDENT.blocks {
+		testing.expect(t, win_reserve(&c, stream, .Recv, 0, FILLED * POOL_BLOCK, true), "three blocks of its own")
+		testing.expect_value(t, c.streams.reserve_n, RESIDENT.blocks - FILLED)
+		win_clear(&c, stream, .Recv)
+		testing.expect_value(t, c.streams.reserve_n, RESIDENT.blocks)
+		testing.expectf(t, mem.check_zero(untouched), "round %d: a fourth block was written to", round)
+	}
+
+	testing.expect(t, win_reserve(&c, stream, .Recv, 0, 4 * POOL_BLOCK, true), "a fourth when it is needed")
+	win_clear(&c, stream, .Recv)
+	pool_release(&c)
+	testing.expect(t, mem.check_zero(memory), "the part came back with octets in it")
+}
+
+@(test)
 stream_pool_keeps_its_resident_part_in_its_own_memory :: proc(t: ^testing.T) {
 	BLOCKS :: 48
 	RINGS :: 3

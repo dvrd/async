@@ -2014,6 +2014,7 @@ Stream_Pool :: struct {
 	allocator:     mem.Allocator,
 	store:         Stream_Store,
 	reserve:       u32,
+	own_unused:    u32,
 	reserve_n:     int,
 	reserve_keep:  int,
 	lease:         u32,
@@ -2270,13 +2271,12 @@ pool_own :: proc(c: ^Connection, resident: Stream_Resident, memory: []u8) {
 		assert(mem.check_zero(memory), "a resident part was handed over with octets in it")
 	}
 
+	assert(p.reserve_n == 0)
 	p.resident = resident
 	p.ring_kept = resident.ring_groups
 	p.own = memory
-
-	for index in 0 ..< resident.blocks {
-		reserve_push(p, u32(p.store.blocks + 1 + index))
-	}
+	p.own_unused = u32(resident.blocks)
+	p.reserve_n = resident.blocks
 
 	for index in 0 ..< resident.send_blocks {
 		send_push(p, u32(p.store.blocks + 1 + resident.blocks + index))
@@ -2330,7 +2330,15 @@ reserve_push :: proc(p: ^Stream_Pool, entry: u32) {
 }
 
 reserve_pop :: proc(p: ^Stream_Pool) -> u32 {
-	return parked_pop(p, &p.reserve, &p.reserve_n)
+	if p.reserve != 0 || p.own_unused == 0 {
+		return parked_pop(p, &p.reserve, &p.reserve_n)
+	}
+
+	assert(p.reserve_n == int(p.own_unused))
+	entry := u32(p.store.blocks + 1 + p.resident.blocks) - p.own_unused
+	p.own_unused -= 1
+	p.reserve_n -= 1
+	return entry
 }
 
 lease_push :: proc(p: ^Stream_Pool, entry: u32) {

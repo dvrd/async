@@ -54,6 +54,7 @@ A plan with HTTP/3 now holds at most `SERVER_H3_PLAN_PERCENT` (88%) of the limit
 
 - `memory_limit` stays the most the pools take. A limit that cannot hold every `max_connections` is refused as before, and `server_memory_required` answers the same.
 - Sixteen free slots of each kind (`SERVER_CONNECTIONS_KEPT`) stay ready, so a few connections that come and go make no system call. In bursts of 128, an HTTP/3 connection that opens, asks once and leaves costs the server 6% more CPU (371 us, was 348); over TCP, 1,500 at once showed no difference.
+- An idle connection holds less than its slot: 84 KB of 136 KB over HTTP/3, because the 41 receive blocks it owns are written to only when data fills them. `used_bytes` counts the whole slot.
 - `Server_Memory.prefaulted_bytes` is what the server took at the start, `reserved_bytes` what its pools may take, and `used_bytes` follows the connections that are open.
 - The lines for TCP clients, 95% and 98% of `memory_limit`, judge what is held. The lines for HTTP/3 handshakes, 91% and 94%, also count the connections that have not come (`server_committed_bytes`), so a flood of handshakes stops where it did and leaves connections the memory planned for them.
 - **Hosts check:** nothing in code. A machine that cannot give what `memory_limit` promises no longer fails at the start for its connections' part, but when they come. Keep `memory_limit` within what the machine or its container can give; the default, three quarters of it, does.
