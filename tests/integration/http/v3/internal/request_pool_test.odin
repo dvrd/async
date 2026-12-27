@@ -917,19 +917,26 @@ closing_test_run :: proc(t: ^testing.T, ours: bool) {
 	opened := credit_test_open(server, {c}, 1, 1 + CREDIT_TEST_OPEN)
 	testing.expect_value(t, opened, 1 + CREDIT_TEST_OPEN)
 	testing.expect(t, abuse_get(c, u64(opened) << 2, "/big"))
+	peer := credit_test_peer(server)
+	assert(peer != nil)
 	held: [3]int
-
 	holds := false
 
 	for began := time.tick_now(); !holds && time.tick_since(began) < ABUSE_WAIT; {
 		credit_test_step(server, {c})
+
+		if peer.transport.model.bytes_in_flight > 0 {
+			_ = quic.flight_take(&peer.transport)
+		}
+
 		held = closing_test_out(blocks)
 		holds = held[0] > 0 && held[1] > 0 && held[2] > 0
 	}
 
-	peer := credit_test_peer(server)
-	assert(peer != nil)
-	testing.expectf(t, holds, "the connection holds %v", held)
+	if !testing.expectf(t, holds, "the connection holds %v", held) {
+		return
+	}
+
 	late: [1200]u8
 	testing.expect_value(t, quic.queue_ping(&c.transport), quic.Connection_Error.None)
 	late_n, _, late_error := application_pump(&c.transport, c.migration_ready, c.peer, transport_now_us(), late[:])
