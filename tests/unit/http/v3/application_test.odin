@@ -2678,6 +2678,7 @@ h3_request_after_shutdown_began_is_rejected :: proc(t: ^testing.T) {
 	}
 	b := bench_open()
 	b.s.draining = true
+	b.s.adopted = true
 	b.s.transport.initialized = true
 	quic.new_record(&b.s.transport, 0)^ = {
 		used = true,
@@ -3003,6 +3004,82 @@ h3_a_request_stream_with_no_slot_to_be_had_is_refused_at_its_opening :: proc(t: 
 }
 
 @(test)
+h3_a_rejected_request_frees_the_table_entries_it_named :: proc(t: ^testing.T) {
+	Rejection :: enum {
+		No_Memory,
+		No_Record,
+		Draining,
+	}
+	ID :: 4
+
+	for kind in Rejection {
+		pool: Request_Test_Pool
+		request_test_pool(&pool, 1)
+		defer request_test_pool_destroy(&pool)
+		records := record_test_pool(1)
+		defer record_test_pool_destroy(&records)
+		p: Body_Pair
+		body_pair_open(t, &p)
+		defer body_pair_close(&p)
+		s := p.live
+
+		if kind == .No_Memory {
+			s.config.request_pool = &pool.pool
+		} else if kind == .No_Record {
+			s.config.record_pool = &records.pool
+		}
+
+		body_pair_head(t, &p, 0, 100)
+		live_receive_application(s)
+		served := live_slot_find(s, 0)
+		testing.expectf(t, served != nil && served.dispatched, "%v: the first request was not served", kind)
+		testing.expect_value(t, s.decoder.n, 0)
+		s.draining = kind == .Draining
+		body_pair_head(t, &p, ID, 0)
+		live_receive_application(s)
+		testing.expectf(t, !s.dead && !served.released, "%v: %s", kind, s.reason)
+		buffer := quic.find_buf(&s.transport, ID)
+		testing.expectf(
+			t,
+			buffer.reset && buffer.reset_error == u64(Error_Code.H3_Request_Rejected),
+			"%v: reset %v with %x",
+			kind,
+			buffer.reset,
+			buffer.reset_error,
+		)
+		want: [8]u8
+		size, encoded := cancel_encode(want[:], ID)
+		assert(encoded == nil)
+		sent := s.decoder.small[:s.decoder.n]
+		testing.expectf(t, string(sent) == string(want[:size]), "%v: the client was told % x", kind, sent)
+	}
+}
+
+@(test)
+h3_a_client_that_reads_no_cancellations_loses_its_connection :: proc(t: ^testing.T) {
+	records := record_test_pool(1)
+	defer record_test_pool_destroy(&records)
+	p: Body_Pair
+	body_pair_open(t, &p)
+	defer body_pair_close(&p)
+	s := p.live
+	defer out_release(&s.qpack, &s.decoder)
+	s.config.record_pool = &records.pool
+	body_pair_head(t, &p, 0, 100)
+	live_receive_application(s)
+	testing.expect(t, !s.dead && s.open_requests == 1, s.reason)
+
+	for qpack_out_room(&s.qpack, &s.decoder, 16) {
+		s.decoder.n += 16
+	}
+
+	body_pair_head(t, &p, 4, 0)
+	live_receive_application(s)
+	testing.expect(t, s.dead, "a cancellation was lost")
+	testing.expectf(t, strings.contains(s.reason, "H3_Excessive_Load"), "closed for %q", s.reason)
+}
+
+@(test)
 h3_a_one_way_stream_of_an_unknown_type_is_stopped_and_not_kept :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
 	s := live_alone()
@@ -3075,6 +3152,8 @@ h3_a_request_with_no_memory_is_refused_and_its_octets_are_not_kept :: proc(t: ^t
 	p := open_live_pair(t, s)
 	defer close_live_pair(p)
 	s.transport.reader = {take = live_stream_take, user = s}
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
 	pool: Request_Test_Pool
 	request_test_pool(&pool, 1)
 	defer request_test_pool_destroy(&pool)

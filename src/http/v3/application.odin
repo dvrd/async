@@ -450,18 +450,25 @@ live_recycle_streams :: proc(s: ^Live) {
 	}
 }
 
-live_request_refuse :: proc(s: ^Live, id: u64) {
+live_request_refuse :: proc(s: ^Live, id: u64) -> bool {
 	code := u64(Error_Code.H3_Request_Rejected)
 	_ = quic.reset_stream_with_error(&s.transport, id, code)
 	_ = quic.stop_sending_with_error(&s.transport, id, code)
 	live_stream_settle(s, id)
+
+	if qpack_cancel_section(&s.qpack, &s.dec, &s.decoder, id) != nil {
+		die_h3(s, "refused requests", connection_error(.H3_Excessive_Load))
+		return false
+	}
+
+	return true
 }
 
 live_stream_settle :: proc(s: ^Live, id: u64) {
 	_, _, _ = quic.read(&s.transport, id, nil)
 }
 
-live_requests_open :: proc(s: ^Live, now: i64) {
+live_requests_open :: proc(s: ^Live, now: i64) -> bool {
 	for ; s.requests_seen < s.transport.opened[0]; s.requests_seen += 1 {
 		id := s.requests_seen << 2
 
@@ -471,10 +478,12 @@ live_requests_open :: proc(s: ^Live, now: i64) {
 
 		if slot := live_slot_claim(s, id); slot != nil {
 			request_phase_begin(s, slot, .Header, s.config.request_phases.header, now)
-		} else {
-			live_request_refuse(s, id)
+		} else if !live_request_refuse(s, id) {
+			return false
 		}
 	}
+
+	return true
 }
 
 critical_stream_stopped :: proc(transport: ^quic.Connection, ids: ..u64) -> bool {
@@ -583,7 +592,11 @@ live_receive_application :: proc(s: ^Live) {
 	}
 
 	live_recycle_streams(s)
-	live_requests_open(s, now)
+
+	if !live_requests_open(s, now) {
+		return
+	}
+
 	readable: [quic.CONNECTION_STREAMS]u64 = ---
 
 	for id in quic.unsettled_ids(&s.transport, readable[:]) {
@@ -3705,13 +3718,7 @@ server_goaway_frame :: proc(s: ^Live, src: []u8) -> bool {
 }
 
 server_reject_request :: proc(s: ^Live, slot: ^In_Stream) -> bool {
-	_ = quic.stop_sending_with_error(&s.transport, slot.id, u64(Error_Code.H3_Request_Rejected))
-	_ = quic.reset_stream_with_error(&s.transport, slot.id, u64(Error_Code.H3_Request_Rejected))
-	slot.discard = true
-	slot.parsed = slot.contig
-	live_release(s, slot, .Rejected)
-
-	return true
+	return live_stream_error(s, slot, .H3_Request_Rejected, .Rejected)
 }
 
 live_peer_closed_cleanly :: proc(s: ^Live) -> bool {
