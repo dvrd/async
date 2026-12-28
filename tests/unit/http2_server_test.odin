@@ -6119,6 +6119,101 @@ h2_server_lists_grow_with_the_open_streams_and_shrink_again :: proc(t: ^testing.
 }
 
 @(test)
+h2_a_driver_forgets_a_stream_that_the_engine_no_longer_has :: proc(t: ^testing.T) {
+	heap := runtime.heap_allocator()
+	GONE :: http2.Stream_Handle{stream_id = 77}
+	d := H2_Driver {
+		allocator    = heap,
+		engine_ready = true,
+		reap_max     = 8,
+		hooks        = {streams = proc(_: rawptr) -> bool {return false}},
+	}
+	defer delete(d.reap, heap)
+	config := http2.Config {
+		role                    = .Server,
+		limits                  = H2_SERVER_DEFAULT_LIMITS,
+		initial_stream_capacity = 1,
+	}
+	assert(http2.connection_init(&d.engine, config, {max_stream_capacity = 8, header_sections = 4}, heap) == nil)
+	defer assert(http2.connection_destroy(&d.engine) == nil)
+	sink: H2_Test_Sink
+	h2_test_sink_attach(&d.engine, &sink)
+	peer: H2_Pool_Peer
+	peer.out.allocator, peer.inbox.allocator = heap, heap
+	defer {
+		delete(peer.out)
+		delete(peer.inbox)
+	}
+
+	testing.expect(t, h2_driver_remember(&d, GONE))
+	testing.expect_value(t, d.reap_count, 1)
+	testing.expect(t, h2_driver_reap(&d))
+	testing.expect_value(t, d.reap_count, 0)
+
+	h2_driver_shutdown(&d)
+	_ = http2.connection_flush(&d.engine, 1 << 20)
+	h2_pool_drain(&d.engine, &peer, 1 << 30)
+	testing.expect(t, h2_driver_finished(&d), "all is sent and no stream is open")
+	testing.expect(t, h2_driver_remember(&d, GONE))
+	testing.expect(t, h2_driver_finished(&d), "a stream that is gone sends nothing any more")
+}
+
+@(test)
+h2_a_driver_takes_more_stream_numbers_only_when_none_is_left :: proc(t: ^testing.T) {
+	heap := runtime.heap_allocator()
+	d := H2_Driver {
+		allocator    = heap,
+		engine_ready = true,
+		reap_max     = 8,
+	}
+	defer delete(d.reap, heap)
+	limits := H2_SERVER_DEFAULT_LIMITS
+	limits.streams = 4
+	config := http2.Config {
+		role                    = .Server,
+		limits                  = limits,
+		initial_stream_capacity = 1,
+	}
+	assert(http2.connection_init(&d.engine, config, {max_stream_capacity = 8, header_sections = 4}, heap) == nil)
+	defer assert(http2.connection_destroy(&d.engine) == nil)
+	sink: H2_Test_Sink
+	h2_test_sink_attach(&d.engine, &sink)
+	peer: H2_Pool_Peer
+	peer.out.allocator, peer.inbox.allocator = heap, heap
+	wire := make([dynamic]u8, heap)
+	defer {
+		delete(peer.out)
+		delete(peer.inbox)
+		delete(wire)
+	}
+
+	testing.expect(t, !h2_driver_grow(&d), "the only number is free")
+	stats, _ := http2.connection_stats(&d.engine)
+	testing.expect_value(t, stats.metadata_capacity, 1)
+
+	append(&wire, http2.CLIENT_PREFACE)
+	h2_pool_frame(&wire, 4, 0, 0, nil)
+	get := H2_ONE_GET
+	h2_pool_frame(&wire, 1, 5, 1, get[:])
+
+	for at := 0; at < len(wire); {
+		fed := http2.connection_feed(&d.engine, wire[at:], 1 << 20)
+		assert(fed.error == nil && fed.status != .Backpressure)
+		at += fed.consumed
+		h2_pool_drain(&d.engine, &peer, 1 << 30)
+	}
+
+	testing.expect_value(t, sink.opened, 1)
+	testing.expect(t, h2_driver_grow(&d), "the only number is taken")
+	stats, _ = http2.connection_stats(&d.engine)
+	testing.expect_value(t, stats.metadata_capacity, 2)
+	testing.expect_value(t, stats.metadata_free, 1)
+	testing.expect(t, !h2_driver_grow(&d), "one of two numbers is free")
+	stats, _ = http2.connection_stats(&d.engine)
+	testing.expect_value(t, stats.metadata_capacity, 2)
+}
+
+@(test)
 h2_server_lists_that_get_no_memory_leave_nothing_behind :: proc(t: ^testing.T) {
 	for granted in 0 ..< 3 {
 		spare := H2_Spare_Memory {

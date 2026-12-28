@@ -3654,8 +3654,12 @@ h2_receive_refuses_one_stream_when_no_record_can_be_had :: proc(t: ^testing.T) {
 	testing.expect_value(t, capture.headers, 1)
 	testing.expect_value(t, test_rst_code(&capture, 3), int(Error_Code.Refused_Stream))
 
+	again := test_receive_drive(t, &c, &capture, third.bytes[:third.n], 1, true)
+	testing.expect(t, again.status == .Backpressure && again.reason == .Metadata, "the next stream asks again")
+	testing.expect_value(t, test_rst_code(&capture, 5), -1)
+
 	b.refuse = false
-	served := test_receive_drive(t, &c, &capture, third.bytes[:third.n])
+	served := test_receive_drive(t, &c, &capture, third.bytes[again.consumed:third.n])
 	testing.expect_value(t, served.error, nil)
 	testing.expect_value(t, capture.headers, 2)
 	testing.expect_value(t, capture.terminals, 0)

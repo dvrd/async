@@ -662,6 +662,8 @@ h2_owned_queue_grows_on_demand :: proc(t: ^testing.T) {
 		chunk := owned_test_chunk(u8(i))
 		testing.expect_value(t, owned_queue_submit(&q, &chunk), nil)
 		testing.expect_value(t, len(q._slots), lengths[i])
+		moved := mem.check_zero_ptr(&q._first, size_of(q._first))
+		testing.expectf(t, moved == (len(q._slots) > OWNED_QUEUE_FIRST_SLOTS), "chunk %v: a chunk lies in one place", i)
 		if i == 1 {
 			buffer, ok := owned_queue_take(&q)
 			testing.expect(t, ok && buffer.chunk.data[0] == 0)
