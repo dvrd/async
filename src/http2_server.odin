@@ -92,10 +92,10 @@ H2_Server :: struct {
 	_rated:       int,
 	_blocks:      ^budget.Block_Pool,
 	_own_blocks:  budget.Block_Pool,
+	_tally:       budget.Block_Tally,
 	_dirty_head:  ^H2_Server_Stream,
 	_dirty_tail:  ^H2_Server_Stream,
 	_passes:      u64,
-	_handling:    bool,
 	_deferred:    int,
 	_ready_head:    ^H2_Server_Stream,
 	_ready_tail:    ^H2_Server_Stream,
@@ -116,10 +116,11 @@ H2_Server :: struct {
 	_due_clock:     Deadline,
 	_by_slot:       []^H2_Server_Stream,
 	_visits:        u64,
-	_stopping:       bool,
 	_shutdown_at:    i64,
 	_shutdown_epoch: u64,
+	_stopping:       bool,
 	_shutdown:       bool,
+	_handling:    bool,
 	_draining:    bool,
 	_stop_seen:   bool,
 	_drain:       Deadline,
@@ -443,6 +444,7 @@ h2_server_destroy :: proc(s: ^H2_Server) {
 	s._due_count = 0
 	allocator := s._config.allocator
 	h2_driver_destroy(d)
+	assert(s._tally == {}, "a connection is over and its requests hold memory")
 	h2_server_blocks_destroy(s)
 	delete(s._requests, allocator)
 	delete(s._schedule, allocator)
@@ -4219,7 +4221,7 @@ h2_server_stream_new :: proc(s: ^H2_Server) -> ^H2_Server_Stream {
 
 	limit := h2_server_request_bytes(s) + 2 * pool.block_bytes
 
-	if budget.arena_init(&arena, pool, {}, limit) != .None {
+	if budget.arena_init(&arena, pool, {}, limit, &s._tally) != .None {
 		return nil
 	}
 
@@ -6122,6 +6124,10 @@ h2_server_pass :: proc(s: ^H2_Server, last: bool) -> bool {
 		if h2_driver_deadlines(d) {
 			progress = true
 		}
+
+		if h2_server_requests_fit(s) {
+			progress = true
+		}
 	}
 
 	if h2_server_run_handlers(s) {
@@ -6271,7 +6277,75 @@ h2_server_next_deadline :: proc(s: ^H2_Server) -> Deadline {
 		wake = h2_earlier(wake, st.rate_check)
 	}
 
+	if budget.block_tally_above_kept(s._tally) {
+		now := h2_driver_now(&s._driver)
+		period := i64(H2_FIT_PERIOD)
+		wake = h2_earlier(wake, { at = (now.at / period + 1) * period, epoch = now.epoch })
+	}
+
 	return wake
+}
+
+H2_FIT_PERIOD :: time.Second
+
+h2_server_requests_fit :: proc(s: ^H2_Server) -> bool {
+	if !budget.block_tally_above_kept(s._tally) {
+		return false
+	}
+
+	excess := budget.block_tally_excess(s._tally, s._blocks)
+
+	if excess == {} {
+		return false
+	}
+
+	for st in h2_server_slots(s) {
+		if st != nil && st.request.closed {
+			excess = h2_excess_less(excess, st)
+		}
+	}
+
+	shed := false
+
+	for excess.blocks > 0 || excess.large > 0 {
+		st := h2_server_newest(s)
+
+		if st == nil {
+			break
+		}
+
+		handled := st.visited != 0
+		code := http2.Error_Code.Cancel if handled else .Refused_Stream
+		excess = h2_excess_less(excess, st)
+		_ = http2.connection_reset(&s._driver.engine, st.handle, code)
+		st.reason = mem.Allocator_Error.Out_Of_Memory
+		h2_server_close(s, st, true)
+		shed = true
+	}
+
+	return shed
+}
+
+h2_excess_less :: proc(excess: budget.Block_Tally, st: ^H2_Server_Stream) -> budget.Block_Tally {
+	held := budget.arena_held(&st.arena)
+
+	return { blocks = excess.blocks - held.blocks, large = excess.large - held.large }
+}
+
+h2_server_newest :: proc(s: ^H2_Server) -> ^H2_Server_Stream {
+	newest: ^H2_Server_Stream
+
+	for st in h2_server_slots(s) {
+		if st == nil || st.request.closed {
+			continue
+		}
+
+		if newest == nil || st.handle.stream_id > newest.handle.stream_id {
+			newest = st
+		}
+	}
+
+	return newest
 }
 
 h2_server_rate_accounts :: proc(s: ^H2_Server, skip: bool) {

@@ -4741,7 +4741,7 @@ h2_refusal_sink :: proc(user: rawptr, event: ^http2.Event_Payload) {
 	_ = h2_server_event(k.server, event)
 }
 
-h2_refusal_server :: proc(r: ^Runtime, request_bytes: int) -> ^H2_Server {
+h2_refusal_server :: proc(r: ^Runtime, request_bytes: int, streams := 4) -> ^H2_Server {
 	heap := runtime.heap_allocator()
 	s := new(H2_Server, heap)
 	s._self = s
@@ -4751,16 +4751,16 @@ h2_refusal_server :: proc(r: ^Runtime, request_bytes: int) -> ^H2_Server {
 	s._driver.role = .Server
 	s._driver.reap_max = 8
 	limits := H2_SERVER_DEFAULT_LIMITS
-	limits.streams = 4
+	limits.streams = streams
 	s._driver.limits = limits
 	s._config.allocator = heap
 	s._config.request_bytes = request_bytes
 	s._config.body_timeout, s._config.response_timeout = time.Hour, time.Hour
 	s._config.max_request_body_bytes = 1 << 20
-	s._requests = make([]^H2_Server_Stream, 8, heap)
+	s._requests = make([]^H2_Server_Stream, 2 * streams, heap)
 	h2_test_reserve(s)
 	options := http2.Engine_Options {
-		max_stream_capacity = 8,
+		max_stream_capacity = 2 * streams,
 		control_frame_bytes = 256,
 		header_sections     = 4,
 		enable_push         = false,
@@ -4769,7 +4769,7 @@ h2_refusal_server :: proc(r: ^Runtime, request_bytes: int) -> ^H2_Server {
 	config := http2.Config {
 		role                    = .Server,
 		limits                  = limits,
-		initial_stream_capacity = 8,
+		initial_stream_capacity = 2 * streams,
 	}
 	assert(http2.connection_init(&s._driver.engine, config, options, heap) == nil)
 	return s
@@ -4862,6 +4862,137 @@ h2_server_refuses_a_stream_once_its_request_blocks_run_out :: proc(t: ^testing.T
 	testing.expect_value(t, count, 1)
 	testing.expect_value(t, stream, u32(5))
 	testing.expect_value(t, code, u32(http2.Error_Code.Refused_Stream))
+}
+
+h2_share_handler :: proc(_: ^H2_Server, request: ^H2_Request, _: rawptr) -> Resume_Result {
+	return .Done if request.closed else .Waiting
+}
+
+@(test)
+h2_server_that_holds_more_than_is_left_resets_its_newest_requests :: proc(t: ^testing.T) {
+	OPEN :: 24
+	BLOCKS :: 160
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	region, allocated := mem.alloc_bytes(BLOCKS * REQUEST_BLOCK_BYTES, budget.BLOCK_ALIGNMENT)
+	assert(allocated == nil)
+	defer pool_region_free(region)
+	pool: budget.Block_Pool
+	assert(budget.block_pool_init_fixed(&pool, region, REQUEST_BLOCK_BYTES, BLOCKS, nil) == .None)
+	defer budget.block_pool_destroy(&pool)
+	s := h2_refusal_server(&r, 0, OPEN)
+	defer h2_refusal_server_free(s)
+	s._blocks, s._handler = &pool, h2_share_handler
+	sink := H2_Refusal_Sink{s}
+	assert(http2.connection_sink(&s._driver.engine, h2_refusal_sink, &sink) == nil)
+	peer: H2_Pool_Peer
+	peer.out.allocator, peer.inbox.allocator = runtime.heap_allocator(), runtime.heap_allocator()
+	defer {
+		delete(peer.out)
+		delete(peer.inbox)
+	}
+	wire := make([dynamic]u8, runtime.heap_allocator())
+	defer delete(wire)
+	append(&wire, http2.CLIENT_PREFACE)
+	h2_pool_frame(&wire, 4, 0, 0, nil)
+	get := H2_ONE_GET
+
+	for i in 0 ..< OPEN - 1 {
+		h2_pool_frame(&wire, 1, 5, u32(2 * i + 1), get[:])
+	}
+
+	h2_refusal_feed(s, wire[:], &peer)
+	testing.expect_value(t, s._tally, budget.Block_Tally{ blocks = OPEN - 1 })
+	testing.expect(t, h2_server_run_handlers(s), "the handlers did not run")
+	clear(&wire)
+	h2_pool_frame(&wire, 1, 5, 2 * OPEN - 1, get[:])
+	h2_refusal_feed(s, wire[:], &peer)
+	testing.expect_value(t, s._tally, budget.Block_Tally{ blocks = OPEN })
+	testing.expect(t, !h2_server_requests_fit(s), "there is memory enough for all")
+
+	others: budget.Arena
+	assert(budget.arena_init(&others, &pool) == .None)
+	defer budget.arena_destroy(&others)
+
+	for budget.block_tally_left(&pool) > OPEN - 6 {
+		_, failed := budget.arena_alloc(&others, 4000)
+		assert(failed == nil)
+	}
+
+	testing.expect(t, h2_server_requests_fit(s), "it kept more than is left")
+	testing.expect_value(t, s._tally, budget.Block_Tally{ blocks = OPEN })
+	testing.expect(t, !h2_server_requests_fit(s), "it did not count what is on its way back")
+	testing.expect(t, h2_server_run_handlers(s), "the handlers were not told")
+	testing.expect_value(t, s._tally, budget.Block_Tally{ blocks = OPEN - 3 })
+	testing.expect_value(t, budget.block_tally_left(&pool), OPEN - 3)
+	testing.expect(t, !h2_server_requests_fit(s))
+
+	h2_pool_drain(&s._driver.engine, &peer, 1 << 30)
+	codes := h2_refusal_codes(peer.out[:], 2 * OPEN)
+	defer delete(codes)
+
+	for i in 0 ..< OPEN {
+		want := u32(http2.Error_Code.Cancel) if i >= OPEN - 3 else 0
+		if i == OPEN - 1 do want = u32(http2.Error_Code.Refused_Stream)
+		testing.expectf(t, codes[2 * i + 1] == want, "stream %d: %v, not %v", 2 * i + 1, codes[2 * i + 1], want)
+	}
+
+	for budget.block_pool_reach(&pool) > 0 {
+		_, failed := budget.arena_alloc(&others, 4000)
+		assert(failed == nil)
+	}
+
+	testing.expect(t, h2_server_requests_fit(s))
+	testing.expect(t, h2_server_run_handlers(s))
+	testing.expect_value(t, s._tally, budget.Block_Tally{ blocks = budget.BLOCK_TALLY_KEPT.blocks })
+	testing.expect(t, !h2_server_requests_fit(s), "it may keep nine requests' worth")
+}
+
+h2_refusal_codes :: proc(out: []u8, streams: int) -> []u32 {
+	codes := make([]u32, streams)
+
+	for at := 0; at + 9 <= len(out); {
+		b := out[at:]
+		n := int(b[0]) << 16 | int(b[1]) << 8 | int(b[2])
+
+		if b[3] == 3 && n == 4 {
+			codes[int(b[7]) << 8 | int(b[8])] = u32(b[11]) << 8 | u32(b[12])
+		}
+
+		at += 9 + n
+	}
+
+	return codes
+}
+
+@(test)
+h2_server_that_holds_much_looks_again_every_second :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	s := h2_refusal_server(&r, 0)
+	defer h2_refusal_server_free(s)
+	kept := budget.BLOCK_TALLY_KEPT
+	testing.expect_value(t, h2_server_next_deadline(s), Deadline{})
+
+	for tally in ([4]budget.Block_Tally{ kept, {}, { blocks = kept.blocks + 1 }, { large = kept.large + 1 } }) {
+		s._tally = tally
+		now := deadline_after(&r, 0)
+		wake := h2_server_next_deadline(s)
+
+		if !budget.block_tally_above_kept(tally) {
+			testing.expectf(t, wake == {}, "%v: woken with little to give", tally)
+			continue
+		}
+
+		ahead := wake.at - now.at
+		testing.expectf(t, ahead > 0 && ahead <= i64(H2_FIT_PERIOD) + i64(time.Second / 10), "%v: %v ahead", tally, ahead)
+		testing.expect_value(t, wake.epoch, now.epoch)
+		testing.expect(t, h2_server_next_deadline(s) == wake || wake.at % i64(H2_FIT_PERIOD) == 0, "the time moves with every wait")
+	}
+
+	s._tally = {}
 }
 
 @(test)

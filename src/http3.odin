@@ -1439,7 +1439,7 @@ h3_respond_bytes :: proc(
 		table := count * size_of([]u8)
 		limit := (count + 2) * pool.block_bytes + table
 
-		if budget.arena_init(&rec._body_arena, pool, {}, limit) != .None {
+		if budget.arena_init(&rec._body_arena, pool, {}, limit, rec._arena.tally) != .None {
 			return .Capacity
 		}
 
@@ -2110,7 +2110,7 @@ h3_tunnel_error :: proc(rec: ^H3_Record, status: http3.Connect_IO_Status) -> Err
 }
 
 h3_record_open :: proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record {
-	rec := h3_record_new(l)
+	rec := h3_record_new(l, http3.request_tally(r))
 
 	if rec == nil {
 		return nil
@@ -2207,7 +2207,7 @@ h3_record_open :: proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record {
 		return nil
 	}
 
-	http3.held_memory_take(&rec.held, r)
+	http3.held_memory_take(&rec.held, r, { &rec._arena, &rec._body_arena })
 	return rec
 }
 
@@ -2221,10 +2221,10 @@ h3_only_cookie :: proc(fields: []http3.Field) -> string {
 	unreachable()
 }
 
-h3_record_new :: proc(l: ^H3_Server) -> ^H3_Record {
+h3_record_new :: proc(l: ^H3_Server, tally: ^budget.Block_Tally = nil) -> ^H3_Record {
 	arena: budget.Arena
 
-	if budget.arena_init(&arena, h3_block_pool(l), {}, H3_RECORD_ARENA_BYTES) != .None {
+	if budget.arena_init(&arena, h3_block_pool(l), {}, H3_RECORD_ARENA_BYTES, tally) != .None {
 		return nil
 	}
 

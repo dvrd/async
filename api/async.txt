@@ -1224,6 +1224,7 @@ internal	Budget_Arena.current	field	^Arena_Block
 internal	Budget_Arena.offset	field	int
 internal	Budget_Arena.last	field	rawptr
 internal	Budget_Arena.limit_bytes	field	int
+internal	Budget_Arena.tally	field	^Block_Tally
 internal	Budget_Arena.stats	field	Arena_Stats
 internal	Budget_Arena_Guard	alias	budget.Arena_Guard
 internal	Budget_Arena_Guard	target	struct
@@ -1283,6 +1284,10 @@ internal	Budget_Block_Pool_Stats.stolen	field	int
 internal	Budget_Block_Pool_Stats.spilled	field	int
 internal	Budget_Block_Pool_Stats.spilled_idle	field	int
 internal	Budget_Block_Pool_Stats.exhausted	field	int
+internal	Budget_Block_Tally	alias	budget.Block_Tally
+internal	Budget_Block_Tally	target	struct
+internal	Budget_Block_Tally.blocks	field	int
+internal	Budget_Block_Tally.large	field	int
 internal	Budget_Block_Waiter	alias	budget.Block_Waiter
 internal	Budget_Block_Waiter	target	struct
 internal	Budget_Block_Waiter.next	field	^Block_Waiter
@@ -1899,6 +1904,7 @@ internal	H2_Exchange_Readiness.writable	field	bool
 internal	H2_Exchange_Readiness.closed	field	bool
 internal	H2_FIELDS_INITIAL	const	untyped integer
 internal	H2_FIELDS_KEEP	const	untyped integer
+internal	H2_FIT_PERIOD	alias	time.Second
 internal	H2_Failure_Detail	struct	struct
 internal	H2_Failure_Detail.error	field	Error
 internal	H2_Failure_Detail.http	field	http.Error
@@ -2522,6 +2528,10 @@ internal	H3_Held_Memory	alias	http3_api.Held_Memory
 internal	H3_Held_Memory	target	struct
 internal	H3_Held_Memory.request	field	^Server_Request
 internal	H3_Held_Memory.arena	field	budget.Arena
+internal	H3_Held_Memory.others	field	[2]^budget.Arena
+internal	H3_Held_Memory.live	field	^Live
+internal	H3_Held_Memory.prev	field	^Held_Memory
+internal	H3_Held_Memory.next	field	^Held_Memory
 internal	H3_Idle_Config.timeout	field	time.Duration
 internal	H3_Idle_Config.disable	field	bool
 internal	H3_Keeper	struct	struct
@@ -4140,6 +4150,7 @@ internal	h2_driver_write_stall	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_earlier	proc	proc(a, b: Deadline) -> Deadline
 internal	h2_engine_error	proc	proc(error: http2.Error) -> Error
 internal	h2_engine_heap_bytes	proc	proc(limits: H2_Limits, slots: int) -> int
+internal	h2_excess_less	proc	proc(excess: budget.Block_Tally, st: ^H2_Server_Stream) -> budget.Block_Tally
 internal	h2_exchange_begin	proc	proc(c: ^H2_Client, x: ^H2_Exchange, request: ^http.Request, content_length: i64 = -1, deadline: Deadline = {}) -> Error
 internal	h2_exchange_cancel	proc	proc(x: ^H2_Exchange)
 internal	h2_exchange_client	proc	proc(x: ^H2_Exchange) -> (^H2_Client, Error)
@@ -4241,6 +4252,7 @@ internal	h2_server_has_streams	proc	proc(owner: rawptr) -> bool
 internal	h2_server_heap_bytes	proc	proc(config: H2_Server_Config, tls: bool) -> int
 internal	h2_server_inline_release	proc	proc(storage: []u8, user: rawptr)
 internal	h2_server_mark	proc	proc(st: ^H2_Server_Stream)
+internal	h2_server_newest	proc	proc(s: ^H2_Server) -> ^H2_Server_Stream
 internal	h2_server_next_deadline	proc	proc(s: ^H2_Server) -> Deadline
 internal	h2_server_open	proc	proc(s: ^H2_Server, event: http2.Headers_Event) -> bool
 internal	h2_server_output	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, wait: ^H2_Server_Wait, known: ^http2.Stream_Output = nil) -> bool
@@ -4275,6 +4287,7 @@ internal	h2_server_release	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_request	proc	proc(s: ^H2_Server, id: H2_Stream_Id) -> ^H2_Server_Stream
 internal	h2_server_request_allocator	proc	proc(s: ^H2_Server) -> mem.Allocator
 internal	h2_server_request_bytes	proc	proc(s: ^H2_Server) -> int
+internal	h2_server_requests_fit	proc	proc(s: ^H2_Server) -> bool
 internal	h2_server_reserve	proc	proc(s: ^H2_Server, slots: int, allocator: mem.Allocator) -> mem.Allocator_Error
 internal	h2_server_resources	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool
 internal	h2_server_response_moved	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, output: http2.Stream_Output)
@@ -4431,7 +4444,7 @@ internal	h3_record_fields	proc	proc(rec: ^H3_Record, headers: []http.Header, con
 internal	h3_record_free	proc	proc(l: ^H3_Server, rec: ^H3_Record)
 internal	h3_record_get	proc	proc(l: ^H3_Server, id: H3_Stream_Id) -> (^H3_Record, Error)
 internal	h3_record_mark	proc	proc(rec: ^H3_Record)
-internal	h3_record_new	proc	proc(l: ^H3_Server) -> ^H3_Record
+internal	h3_record_new	proc	proc(l: ^H3_Server, tally: ^budget.Block_Tally = nil) -> ^H3_Record
 internal	h3_record_open	proc	proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record
 internal	h3_record_readiness	proc	proc(rec: ^H3_Record, endpoint: ^http3.Connect_Stream) -> H3_Readiness
 internal	h3_record_release	proc	proc(l: ^H3_Server, rec: ^H3_Record)

@@ -1628,7 +1628,7 @@ live_response_sent :: proc(s: ^Live, slot: ^In_Stream) {
 live_send_application :: proc(s: ^Live) {
 	live_receive_application(s)
 
-	if s.dead {
+	if s.dead || !live_requests_fit(s) {
 		return
 	}
 

@@ -388,9 +388,13 @@ live_request_memory :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 		return true
 	}
 
+	return live_request_arena(state, &slot.memory)
+}
+
+live_request_arena :: proc(state: ^Live, arena: ^budget.Arena) -> bool {
 	pool := live_request_pool(state)
 
-	return pool != nil && budget.arena_init(&slot.memory, pool) == .None
+	return pool != nil && budget.arena_init(arena, pool, tally = &state.request_tally) == .None
 }
 
 live_request_buffer :: proc(state: ^Live, slot: ^In_Stream) -> bool {
@@ -400,7 +404,7 @@ live_request_buffer :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 
 	assert(slot.contig == slot.parsed && slot.grown == nil)
 
-	if !live_request_memory(state, slot) {
+	if !live_request_admitted(state, slot) || !live_request_memory(state, slot) {
 		return false
 	}
 
@@ -413,6 +417,28 @@ live_request_buffer :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 	slot.buf, slot.parsed, slot.contig = buf, 0, 0
 
 	return true
+}
+
+live_request_admitted :: proc(state: ^Live, slot: ^In_Stream) -> bool {
+	held, kept := state.request_tally.blocks, budget.BLOCK_TALLY_KEPT.blocks
+
+	if slot.memory.pool != nil || held + state.open_requests < kept {
+		return true
+	}
+
+	for other := state.requests.first; other != nil; other = other.next {
+		if !other.released && other.memory.pool != nil && !live_request_handled(other) {
+			held += 1
+		}
+	}
+
+	pool := live_request_pool(state)
+
+	return pool != nil && budget.block_tally_admits(held + 1, kept, pool)
+}
+
+live_request_handled :: proc(slot: ^In_Stream) -> bool {
+	return slot.dispatched && !slot.unhandled
 }
 
 live_buffer_trim :: proc(slot: ^In_Stream) {
@@ -442,9 +468,8 @@ live_frame_grow :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 	size := header + int(length)
 	assert(size > len(slot.buf))
 	arena: budget.Arena
-	pool := live_request_pool(state)
 
-	if pool == nil || budget.arena_init(&arena, pool) != .None {
+	if !live_request_arena(state, &arena) {
 		return false
 	}
 
@@ -507,7 +532,7 @@ live_response_room :: proc(state: ^Live, slot: ^In_Stream, least: int) -> bool {
 	return true
 }
 
-live_request_memory_give :: proc(slot: ^In_Stream) {
+live_request_memory_give :: proc(state: ^Live, slot: ^In_Stream) {
 	if slot.grown != nil {
 		live_grown_free(slot)
 	}
@@ -515,14 +540,41 @@ live_request_memory_give :: proc(slot: ^In_Stream) {
 	slot.buf, slot.response_wire = nil, nil
 
 	if hold := slot.request.hold; hold != nil {
-		assert(hold.request == &slot.request)
-		hold^ = { arena = slot.memory }
-		slot.request.hold = nil
+		held_memory_keep(hold, state, slot)
 	} else {
 		request_memory_free(&slot.memory)
 	}
 
 	slot.memory = {}
+}
+
+live_requests_fit :: proc(state: ^Live) -> bool {
+	if !budget.block_tally_above_kept(state.request_tally) {
+		return true
+	}
+
+	pool := live_request_pool(state)
+
+	for slot := state.requests.last; slot != nil; slot = slot.prev {
+		if budget.block_tally_excess(state.request_tally, pool) == {} {
+			break
+		}
+
+		if slot.released || slot.memory.pool == nil {
+			continue
+		}
+
+		handled := live_request_handled(slot)
+		code := Error_Code.H3_Request_Cancelled if handled else .H3_Request_Rejected
+
+		if !live_stream_error(state, slot, code, .Local if handled else .Rejected) {
+			return false
+		}
+
+		live_slot_free(state, slot)
+	}
+
+	return true
 }
 
 request_memory_free :: proc(arena: ^budget.Arena) {
@@ -535,28 +587,90 @@ request_memory_free :: proc(arena: ^budget.Arena) {
 	budget.arena_destroy(arena)
 }
 
-Held_Memory :: struct {
-	request: ^Server_Request,
-	arena:   budget.Arena,
+request_tally :: proc(r: ^Server_Request) -> ^budget.Block_Tally {
+	return &r.live.request_tally if r.live != nil else nil
 }
 
-held_memory_take :: proc(hold: ^Held_Memory, r: ^Server_Request) {
+Held_Memory :: struct {
+	request:    ^Server_Request,
+	arena:      budget.Arena,
+	others:     [2]^budget.Arena,
+	live:       ^Live,
+	prev, next: ^Held_Memory,
+}
+
+held_memory_take :: proc(
+	hold: ^Held_Memory,
+	r: ^Server_Request,
+	others: [2]^budget.Arena = {},
+) {
 	assert(r.hold == nil)
-	assert(hold.request == nil)
+	assert(hold.request == nil && hold.live == nil)
 	assert(hold.arena.pool == nil)
 	assert(r.live == nil || r.live.config.request_pool != nil, "the memory outlives its pool")
-	hold^ = { request = r }
+	hold^ = { request = r, others = others }
 	r.hold = hold
+}
+
+held_memory_keep :: proc(hold: ^Held_Memory, state: ^Live, slot: ^In_Stream) {
+	assert(hold.request == &slot.request && hold.live == nil)
+	slot.request.hold = nil
+	hold.request = nil
+	hold.arena = slot.memory
+	hold.live = state
+	hold.next = state.held
+
+	if hold.next != nil {
+		hold.next.prev = hold
+	}
+
+	state.held = hold
+}
+
+held_memory_forget :: proc(hold: ^Held_Memory) {
+	if hold.prev != nil {
+		hold.prev.next = hold.next
+	} else {
+		assert(hold.live.held == hold)
+		hold.live.held = hold.next
+	}
+
+	if hold.next != nil {
+		hold.next.prev = hold.prev
+	}
+
+	hold.live, hold.prev, hold.next = nil, nil, nil
 }
 
 held_memory_give :: proc(hold: ^Held_Memory) {
 	if hold.request != nil {
-		assert(hold.request.hold == hold)
+		assert(hold.request.hold == hold && hold.live == nil)
 		hold.request.hold = nil
+	}
+
+	if hold.live != nil {
+		held_memory_forget(hold)
 	}
 
 	request_memory_free(&hold.arena)
 	hold^ = {}
+}
+
+live_held_leave :: proc(state: ^Live) {
+	for state.held != nil {
+		hold := state.held
+		budget.arena_leave_tally(&hold.arena)
+
+		for other in hold.others {
+			if other != nil {
+				budget.arena_leave_tally(other)
+			}
+		}
+
+		held_memory_forget(hold)
+	}
+
+	assert(state.request_tally == {}, "a connection is over and its requests hold memory")
 }
 
 wiped_delete :: proc(s: $T/[]$E, allocator: mem.Allocator) {
@@ -718,7 +832,7 @@ live_section_decode :: proc(
 }
 
 live_slot_free :: proc(state: ^Live, slot: ^In_Stream) {
-	live_request_memory_give(slot)
+	live_request_memory_give(state, slot)
 	wiped_free(slot.connect, live_allocator(state))
 	slot.connect = nil
 }
@@ -769,23 +883,20 @@ LIVE_COVERAGE :: (LIVE_CAP + 7) / 8
 Live :: struct {
 	using conn:                                                quic.Server_Conn,
 	receive_run:                                               int,
+	sent_bytes_in:                                             int,
 	release_reason:                                            Release_Reason,
 	phase_hold:                                                bool,
-	sent_bytes_in:                                             int,
-	quiet:                                                     bool,
-	marked:                                                    bool,
+	quiet, marked:                                             bool,
+	unproductive_ready, rate_walked:                           bool,
+	request_idle_closing, duration_closing:                    bool,
 	next_due_us:                                               i64,
 	server:                                                    ^Server,
 	due_at:                                                    int,
 	admitted_us:                                               i64,
 	unproductive_left:                                         int,
 	unproductive_at:                                           i64,
-	unproductive_ready:                                        bool,
 	rate_walked_ms:                                            i64,
-	rate_walked:                                               bool,
 	rate_waiting:                                              int,
-	request_idle_closing:                                      bool,
-	duration_closing:                                          bool,
 	idle:                                                      quic.Idle_State,
 	peer_idle_ms, peer_ack_delay_ms:                           u64,
 	peer_ack_delay_exponent:                                   u64,
@@ -834,6 +945,8 @@ Live :: struct {
 	uni_streams:                                               [PEER_UNI_STREAMS]Uni_Stream,
 	requests:                                                  Request_List,
 	blocks:                                                    ^budget.Block_Pool,
+	request_tally:                                             budget.Block_Tally,
+	held:                                                      ^Held_Memory,
 	open_requests:                                             int,
 	requests_seen:                                             u64,
 	reason:                                                    string,
@@ -2836,6 +2949,8 @@ live_slots_free :: proc(state: ^Live) {
 	for state.requests.first != nil {
 		live_slot_clear(state, state.requests.first)
 	}
+
+	live_held_leave(state)
 
 	for &stream in state.uni_streams {
 		live_uni_free(state, &stream)

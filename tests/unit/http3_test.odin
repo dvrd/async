@@ -929,6 +929,8 @@ h3_body_probe_open :: proc(l: ^H3_Server, b: ^H3_Body_Probe, body: string) -> ^H
 
 h3_body_probe_close :: proc(l: ^H3_Server, b: ^H3_Body_Probe) {
 	h3_on_release(l, &b.slot.request)
+	http3.live_request_memory_give(b.mark.live, &b.slot)
+	http3.live_held_leave(b.mark.live)
 	h3_mark_probe_close(l, &b.mark)
 }
 
@@ -1990,6 +1992,7 @@ h3_record_marks_its_connection_through_the_request :: proc(t: ^testing.T) {
 		live.marked = false
 		h3_record_mark(rec)
 		testing.expect(t, !live.marked, "a released request reached its connection")
+		h3_record_free(l, rec)
 	})
 }
 

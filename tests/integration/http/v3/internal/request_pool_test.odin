@@ -836,7 +836,7 @@ h3_a_client_is_allowed_more_streams_as_it_opens_them :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
-	blocks := pool_test_blocks(2 * CREDIT_TEST_OPEN, 2)
+	blocks := pool_test_blocks(8 * CREDIT_TEST_OPEN, 2)
 	defer pool_test_blocks_free(blocks)
 	server := new(Abuse_Server)
 	defer free(server)

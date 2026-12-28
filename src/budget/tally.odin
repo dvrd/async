@@ -1,0 +1,71 @@
+package budget
+
+Block_Tally :: struct {
+	blocks, large: int,
+}
+
+BLOCK_TALLY_KEPT :: Block_Tally { blocks = 18, large = 2 }
+BLOCK_TALLY_HEADROOM :: 16
+
+block_tally_add :: proc(tally: ^Block_Tally, large: bool, blocks: int) {
+	if tally == nil {
+		return
+	}
+
+	held := &tally.large if large else &tally.blocks
+	held^ += blocks
+	assert(held^ >= 0, "a tally gave back blocks it never took")
+}
+
+block_tally_left :: proc(pool: ^Block_Pool) -> int {
+	if !pool.fixed {
+		return max(int)
+	}
+
+	if pool.spares == 0 {
+		_ = block_pool_has(pool, 1)
+	}
+
+	return block_pool_reach(pool) - block_pool_capacity(pool) / BLOCK_TALLY_HEADROOM
+}
+
+block_tally_admits :: proc(held, kept: int, pool: ^Block_Pool) -> bool {
+	return held < kept || held < block_tally_left(pool) / 2
+}
+
+block_tally_above_kept :: proc(tally: Block_Tally) -> bool {
+	return tally.blocks > BLOCK_TALLY_KEPT.blocks || tally.large > BLOCK_TALLY_KEPT.large
+}
+
+block_tally_excess :: proc(tally: Block_Tally, pool: ^Block_Pool) -> (excess: Block_Tally) {
+	excess.blocks = block_excess(tally.blocks, BLOCK_TALLY_KEPT.blocks, pool)
+
+	if pool.large != nil {
+		excess.large = block_excess(tally.large, BLOCK_TALLY_KEPT.large, pool.large)
+	}
+
+	return excess
+}
+
+block_excess :: proc(held, kept: int, pool: ^Block_Pool) -> int {
+	if held <= kept {
+		return 0
+	}
+
+	left := block_tally_left(pool)
+
+	return 0 if held <= left else min((held - left + 1) / 2, held - kept)
+}
+
+arena_held :: proc(arena: ^Arena) -> Block_Tally {
+	large := arena.stats.large_blocks
+
+	return { blocks = arena.stats.blocks - large, large = large }
+}
+
+arena_leave_tally :: proc(arena: ^Arena) {
+	held := arena_held(arena)
+	block_tally_add(arena.tally, false, -held.blocks)
+	block_tally_add(arena.tally, true, -held.large)
+	arena.tally = nil
+}

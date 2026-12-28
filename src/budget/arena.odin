@@ -12,6 +12,7 @@ Arena :: struct {
 	offset:  int,
 	last:    rawptr,
 	limit_bytes: int,
+	tally:   ^Block_Tally,
 	stats:   Arena_Stats,
 }
 
@@ -47,10 +48,11 @@ arena_init :: proc(
 	pool: ^Block_Pool,
 	scope: Scope = {},
 	limit_bytes: int = 0,
+	tally: ^Block_Tally = nil,
 ) -> Scope_Error {
 	if arena == nil || pool == nil do return .Invalid_Handle
 	if limit_bytes < 0 do return .Invalid_Config
-	arena^ = { pool = pool, limit_bytes = limit_bytes }
+	arena^ = { pool = pool, limit_bytes = limit_bytes, tally = tally }
 	if !managed(scope) do return .None
 	retained, error := retain_scope(scope)
 
@@ -104,6 +106,7 @@ arena_unseed :: proc(arena: ^Arena) -> [^]u8 {
 	arena.first, arena.current, arena.offset, arena.last = nil, nil, 0, nil
 	arena.stats.blocks -= 1
 	arena.stats.held_bytes -= u64(bytes)
+	block_tally_add(arena.tally, false, -1)
 	if managed(arena.scope) do gauge_add(arena.pool.gauge, i64(bytes))
 	arena_uncharge(arena, bytes)
 	storage := cast([^]u8)first
@@ -253,6 +256,7 @@ arena_block_begin :: proc(arena: ^Arena, storage: [^]u8, bytes: int, large: bool
 	arena_poison(block, ARENA_BLOCK_HEADER)
 	arena.stats.blocks += 1
 	arena.stats.held_bytes += u64(bytes)
+	block_tally_add(arena.tally, large, 1)
 	return block
 }
 
@@ -280,6 +284,15 @@ arena_take_storage :: proc(arena: ^Arena, bytes: int, large: bool) -> ([^]u8, Er
 			}
 
 			from = pool.large
+		}
+
+		if tally := arena.tally; tally != nil {
+			held := tally.large if large else tally.blocks
+			kept := BLOCK_TALLY_KEPT.large if large else BLOCK_TALLY_KEPT.blocks
+
+			if !block_tally_admits(held, kept, from) {
+				return nil, Allocator_Error.Exhausted
+			}
 		}
 
 		storage, error := block_take(from)
@@ -336,6 +349,7 @@ arena_release_after :: proc(arena: ^Arena, keep: ^Arena_Block) {
 	for block != nil {
 		next := block.next
 		bytes := block.bytes
+		block_tally_add(arena.tally, block.large, -1)
 
 		if block.large && !pool.fixed {
 			sanitizer.address_unpoison((cast([^]u8)block)[:bytes])
