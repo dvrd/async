@@ -2386,6 +2386,7 @@ h3_record_run :: proc(l: ^H3_Server, rec: ^H3_Record) {
 			h3_record_mark(rec)
 			if !rec.request.closed && !rec.whole {
 				rec.abandoned = true
+				rec.exchange = nil
 			}
 
 			return

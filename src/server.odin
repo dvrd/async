@@ -2944,7 +2944,7 @@ server_h1_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> 
 	result := server_call(s, rec)
 
 	if result == .Done {
-		if !request_closed(rec) && rec._exchange != nil {
+		if rec._exchange != nil {
 			_ = h1_respond_abandon(c)
 		}
 

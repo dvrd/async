@@ -118,6 +118,15 @@ The body now lies in the 4 KB blocks of its request over HTTP/1.1, HTTP/2 and HT
 - Root: `h1_respond_bytes` and `h2_respond_bytes` return only an `Error`; they answer or fail. `server_answer_fill`, `server_answer_release`, `Server_Request._answer` and `Server_Request._owned` are gone. New in `shared:async/budget`: `Arena_Piece`, `Arena_Pieces`, `arena_store` and the `arena_pieces_*` procedures.
 - For a host that drives `shared:async/http/v2` itself: `connection_send_data` takes a `rest`, the pieces that follow `data`, as its last parameter. Without it nothing changes.
 
+### The server lets go of an exchange its handler is done with
+
+A handler that returns `.Done` may free its exchange. In two cases the server used it once more. Every release since v0.14.0 has both.
+
+- Over HTTP/3, when the handler gave up a streamed answer after the client had taken all of it so far, the server read the exchange to see whether there was more.
+- Over HTTP/1.1, when the exchange was cancelled or failed before its head could leave and the handler answered that end with `.Done`, the connection kept the exchange until it closed.
+
+**Hosts check:** nothing in code.
+
 ### Memory from `request_allocator` goes with its request over every protocol (breaking)
 
 `request_allocator(r)` promises that nothing it gave has to be freed: it is gone when the request ends. Only HTTP/1.1 did that. Over HTTP/2 and HTTP/3 the memory came from the heap, and what a handler did not free stayed until the process ended. A handler that trusted the promise lost memory with every request, and a client could send as many as it liked. Every release since v0.14.0 has this. In a test 24 requests over HTTP/2 whose handler took 1 MiB each left 25 MB behind. The memory now comes from the blocks that hold the request itself and goes back with them.

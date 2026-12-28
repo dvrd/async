@@ -2728,8 +2728,39 @@ server_request_path_of_an_absolute_form_target :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
+ua_later :: proc(r: ^async.Server_Request, w: ^async.Server_Response, app: ^US_App) -> async.Resume_Result {
+	q := cast(^US_Req)r.user
+	protocol := async.request_protocol(r)
+	if q == nil {
+		intrinsics.atomic_add(&app.requests[protocol], 1)
+		q = new(US_Req, runtime.heap_allocator())
+		r.user = q
+		assert(async.response_exchange_init(w, &q.x) == nil)
+		assert(async.exchange_respond(&q.x, {status = .OK, content_length = 100}) == nil)
+		assert(async.response_send(w, &q.x) == nil)
+		chunk, copied := async.owned_copy_bounded(transmute([]u8)string("part\n"), 5)
+		assert(copied == nil)
+		assert(async.exchange_submit(&q.x, &chunk) == .Accepted)
+		return .Waiting
+	}
+	if !async.request_closed(r) && async.exchange_retained_bytes(&q.x) > 0 {
+		return .Waiting
+	}
+	if !async.request_closed(r) {
+		intrinsics.atomic_add(&app.cancelled[protocol], 1)
+	}
+	async.exchange_destroy(&q.x)
+	free(q, runtime.heap_allocator())
+	r.user = nil
+
+	return .Done
+}
+
 ua_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	app := cast(^US_App)user
+	if async.request_path(r) == "/later" {
+		return ua_later(r, w, app)
+	}
 	if async.request_closed(r) {
 		return .Done
 	}
@@ -2780,6 +2811,9 @@ server_handler_abandons_after_answering :: proc(t: ^testing.T) {
 		{client = 0, method = .GET, path = "/x", timeout = UC_GUARD},
 		{client = 1, method = .GET, path = "/x", timeout = UC_GUARD},
 		{client = 2, method = .GET, path = "/x", timeout = UC_GUARD},
+		{client = 0, method = .GET, path = "/later", timeout = UC_GUARD},
+		{client = 1, method = .GET, path = "/later", timeout = UC_GUARD},
+		{client = 2, method = .GET, path = "/later", timeout = UC_GUARD},
 	}
 	run := UC_Runner {
 		port    = port,
@@ -2796,7 +2830,8 @@ server_handler_abandons_after_answering :: proc(t: ^testing.T) {
 	uc_site_stop(t, site)
 	app := &site.app
 	for p in protocols {
-		testing.expectf(t, us_count(&app.requests, p) == 1, "%v: one request", p)
+		testing.expectf(t, us_count(&app.requests, p) == 2, "%v: two requests", p)
+		testing.expectf(t, us_count(&app.cancelled, p) == 1, "%v: one was given up on its way", p)
 		testing.expectf(t, us_count(&app.send_failed, p) == 0, "%v: response_send took the answer", p)
 	}
 }

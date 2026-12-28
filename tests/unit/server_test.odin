@@ -392,6 +392,41 @@ server_h1_adapter_reports_the_end_of_a_request :: proc(t: ^testing.T) {
 	testing.expect_value(t, seen.calls, 2)
 }
 
+server_taking_back_handler :: proc(r: ^Server_Request, w: ^Server_Response, user: rawptr) -> Resume_Result {
+	x := cast(^Exchange_Body)user
+	if request_closed(r) {
+		exchange_destroy(x)
+		return .Done
+	}
+	assert(exchange_init(x, .GET) == nil)
+	assert(exchange_respond(x, {status = .OK, content_length = 0}) == nil)
+	assert(response_send(w, x) == nil)
+	assert(exchange_cancel(x))
+
+	return .Waiting
+}
+
+@(test)
+server_h1_lets_go_of_an_exchange_its_handler_took_back :: proc(t: ^testing.T) {
+	c := new(H1_Server)
+	defer free(c)
+	stream: Stream
+	c._stream, c._self = &stream, c
+	c._out = make([]u8, http_api.MAX_HEADER_SIZE)
+	defer delete(c._out)
+	c._phase, c._body_done = .Request, true
+	c._request = {method = "GET", version = "HTTP/1.1"}
+	x: Exchange_Body
+	s := Server{ _handler = server_taking_back_handler, _user = &x }
+	conn := Server_Connection{ server = &s }
+
+	testing.expect_value(t, server_h1_handler(c, &c._request, &conn), Resume_Result.Waiting)
+	testing.expect(t, c._exchange == &x && c._out_used > 0, "the head waits for the socket")
+	testing.expect_value(t, server_h1_handler(c, &c._request, &conn), Resume_Result.Done)
+	testing.expect(t, c._exchange == nil, "the connection still uses the exchange")
+	testing.expect_value(t, c._out_used, 0)
+}
+
 @(test)
 response_bytes_refuses_an_answered_or_closed_request :: proc(t: ^testing.T) {
 	testing.expect_value(t, response_bytes(nil, .OK, nil), .Not_Initialized)
