@@ -2,12 +2,19 @@ package tools_tests
 
 import tool ".."
 import "core:mem/virtual"
+import "core:os"
+import "core:strconv"
 import "core:strings"
+import "core:sync"
+import "core:sys/posix"
 import "core:testing"
 import "core:time"
 
+one_group_at_a_time: sync.Mutex
+
 @(test)
 group_run_bounds_a_suite_by_cpu_time_and_by_awake_time :: proc(t: ^testing.T) {
+	sync.guard(&one_group_at_a_time)
 	status := tool.group_run(isolated("sleep 2; exit 3"), ".", 60 * time.Second, "short", 30 * time.Second)
 	testing.expect_value(t, status, 3)
 
@@ -18,6 +25,30 @@ group_run_bounds_a_suite_by_cpu_time_and_by_awake_time :: proc(t: ^testing.T) {
 
 	status = tool.group_run(isolated("exec sleep 60"), ".", 2 * time.Second, "sleeper", 120 * time.Second)
 	testing.expect_value(t, status, 124)
+}
+
+@(test)
+group_run_leaves_no_process_behind :: proc(t: ^testing.T) {
+	sync.guard(&one_group_at_a_time)
+	note, failed := os.create_temp_file("", "group-run-*")
+	assert(failed == nil)
+	path := strings.clone(os.name(note), context.temp_allocator)
+	os.close(note)
+	defer os.remove(path)
+	stubborn := `bash -c 'trap "" TERM; echo $$ > "$0"; while :; do sleep 1; done' `
+	script := strings.concatenate({ stubborn, path, " & exec sleep 60" }, context.temp_allocator)
+	testing.expect_value(t, tool.group_run(isolated(script), ".", 2 * time.Second, "stubborn", 120 * time.Second), 124)
+
+	text, unread := os.read_entire_file(path, context.temp_allocator)
+	assert(unread == nil)
+	pid, _ := strconv.parse_int(strings.trim_space(string(text)))
+	testing.expectf(t, pid > 1, "the second process wrote %q", string(text))
+	for _ in 0 ..< 100 {
+		if posix.kill(posix.pid_t(pid), .NONE) != .OK do return
+		time.sleep(20 * time.Millisecond)
+	}
+	testing.expect(t, false, "the second process outlived its group")
+	posix.kill(posix.pid_t(pid), .SIGKILL)
 }
 
 @(test)

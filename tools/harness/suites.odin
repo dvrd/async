@@ -222,10 +222,13 @@ group_stop :: proc() {
 	}
 
 	status: i32
+	first_ended := false
 	posix.kill(-group, .SIGTERM)
 
 	for _ in 0 ..< 250 {
-		if posix.waitpid(group, &status, {.NOHANG}) != 0 {
+		first_ended ||= posix.waitpid(group, &status, {.NOHANG}) != 0
+
+		if first_ended && posix.kill(-group, .NONE) != .OK {
 			group = 0
 			return
 		}
@@ -234,7 +237,11 @@ group_stop :: proc() {
 	}
 
 	posix.kill(-group, .SIGKILL)
-	posix.waitpid(group, &status, {})
+
+	if !first_ended {
+		posix.waitpid(group, &status, {})
+	}
+
 	group = 0
 }
 group_run :: proc(command: []string, directory: string, timeout: time.Duration, label: string, cpu_budget: time.Duration = 0) -> int {
