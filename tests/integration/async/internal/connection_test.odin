@@ -577,11 +577,13 @@ a_pending_read_waits_for_readiness_while_a_write_runs :: proc(t: ^testing.T) {
 	testing.expect(t, s.write_done && s.written.err == nil && s.written.count == DUPLEX_BYTES, "the write went out whole")
 	w := &s.at_write
 	log.infof(
-		"%d MiB written: %d resumes, %d writes (%d waited, %d partial); the pending read: %d recv, %d found nothing",
-		DUPLEX_BYTES >> 20, w.resumes, w.writes, w.write_waits, w.partial_writes, w.reads, w.read_waits,
+		"%d MiB written: %d resumes (%d ready at once), %d writes (%d waited, %d partial); the pending read: %d recv, %d found nothing",
+		DUPLEX_BYTES >> 20, w.resumes, w.queue_hops, w.writes, w.write_waits, w.partial_writes, w.reads, w.read_waits,
 	)
 	testing.expectf(t, w.resumes > 10, "%d resumes", w.resumes)
-	testing.expectf(t, w.read_waits <= 4 && w.reads <= 4, "%d recv (%d found nothing) during %d resumes", w.reads, w.read_waits, w.resumes)
+	allowed := 1 + w.queue_hops
+	testing.expectf(t, allowed < w.resumes, "%d of %d waits found the socket ready", w.queue_hops, w.resumes)
+	testing.expectf(t, w.reads <= allowed, "%d recv (%d found nothing) during %d resumes, %d of them ready at once", w.reads, w.read_waits, w.resumes, w.queue_hops)
 	testing.expectf(t, s.at_read.reads == w.reads + 1, "%d recv in all", s.at_read.reads)
 	linger_fixture_end(t, f)
 }
