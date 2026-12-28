@@ -1887,6 +1887,7 @@ internal	H2_Driver_Hooks.rated	field	proc(owner: rawptr) -> bool
 internal	H2_Driver_Hooks.busy	field	proc(owner: rawptr) -> bool
 internal	H2_Driver_Hooks.pool_admit	field	proc(owner: rawptr, state: ^H2_Tunnel_State, room, wants, blocked: bool) -> bool
 internal	H2_Driver_Hooks.pool_took	field	proc(owner: rawptr, state: ^H2_Tunnel_State)
+internal	H2_Driver_Hooks.unstored	field	proc(owner: rawptr, stream: http2.Stream_Handle, error: Error) -> http2.Error_Code
 internal	H2_ENGINE_PROBE_BYTES	const	type_of(mem.Megabyte)
 internal	H2_Engine_Options	alias	http2_api.Engine_Options
 internal	H2_Engine_Options	target	struct
@@ -4154,6 +4155,7 @@ internal	h2_client_resume	proc	proc(c: ^H2_Client) -> Resume_Result
 internal	h2_client_sent_code	proc	proc(c: ^H2_Client) -> u32
 internal	h2_client_shutdown	proc	proc(c: ^H2_Client, deadline: Deadline) -> Error
 internal	h2_client_tunnel_changed	proc	proc(owner: rawptr, state: ^H2_Tunnel_State)
+internal	h2_client_unstored	proc	proc(owner: rawptr, stream: http2.Stream_Handle, error: Error) -> http2.Error_Code
 internal	h2_client_valid	proc	proc(c: ^H2_Client) -> bool
 internal	h2_credit_wait_leave	proc	proc(w: ^H2_Credit_Wait, now: i64)
 internal	h2_credit_wait_paid	proc	proc(w: H2_Credit_Wait, rate, sent_stream, sent_connection: i64) -> bool
@@ -4212,6 +4214,7 @@ internal	h2_driver_trim	proc	proc(d: ^H2_Driver)
 internal	h2_driver_tunnel_slots	proc	proc(d: ^H2_Driver) -> []^H2_Tunnel_State
 internal	h2_driver_tunnels	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_tunnels_stepped	proc	proc(d: ^H2_Driver)
+internal	h2_driver_unstored	proc	proc(d: ^H2_Driver, error: http2.Error) -> bool
 internal	h2_driver_wait	proc	proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result
 internal	h2_driver_wait_closing	proc	proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result
 internal	h2_driver_wait_step	proc	proc(d: ^H2_Driver, deadline: Deadline) -> (Resume_Result, bool)
@@ -4379,6 +4382,7 @@ internal	h2_server_resume	proc	proc(s: ^H2_Server) -> Resume_Result
 internal	h2_server_run_handlers	proc	proc(s: ^H2_Server) -> bool
 internal	h2_server_schedule	proc	proc(s: ^H2_Server)
 internal	h2_server_send_head	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, head: http.Response_Head, end := false) -> bool
+internal	h2_server_shed_code	proc	proc(st: ^H2_Server_Stream) -> http2.Error_Code
 internal	h2_server_shutdown	proc	proc(s: ^H2_Server, deadline: Deadline)
 internal	h2_server_slot_set	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_slots	proc	proc(s: ^H2_Server) -> []^H2_Server_Stream
@@ -4403,6 +4407,7 @@ internal	h2_server_unanswered	proc	proc(st: ^H2_Server_Stream) -> bool
 internal	h2_server_unmark	proc	proc(s: ^H2_Server) -> ^H2_Server_Stream
 internal	h2_server_unready	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_unschedule	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
+internal	h2_server_unstored	proc	proc(owner: rawptr, stream: http2.Stream_Handle, error: Error) -> http2.Error_Code
 internal	h2_server_valid	proc	proc(s: ^H2_Server) -> bool
 internal	h2_server_visit	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool
 internal	h2_server_wake	proc	proc(st: ^H2_Server_Stream)

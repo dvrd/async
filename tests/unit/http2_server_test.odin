@@ -5273,6 +5273,66 @@ h2_server_that_holds_more_than_is_left_resets_its_newest_requests :: proc(t: ^te
 }
 
 @(test)
+h2_server_tells_a_request_whose_body_found_no_memory :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	s := h2_refusal_server(&r, 0)
+	defer h2_refusal_server_free(s)
+	d := &s._driver
+	d.refill_at, s._handler = deadline_after(&r, 0), h2_share_handler
+	d.hooks = { owner = s, event = h2_server_event, unstored = h2_server_unstored }
+	sink := H2_Refusal_Sink{s}
+	assert(http2.connection_sink(&d.engine, h2_refusal_sink, &sink) == nil)
+	peer: H2_Pool_Peer
+	peer.out.allocator, peer.inbox.allocator = runtime.heap_allocator(), runtime.heap_allocator()
+	defer {
+		delete(peer.out)
+		delete(peer.inbox)
+	}
+	wire := make([dynamic]u8, runtime.heap_allocator())
+	defer delete(wire)
+	post := [6]u8{0x83, 0x87, 0x84, 0x41, 0x01, 'a'}
+	get := H2_ONE_GET
+	append(&wire, http2.CLIENT_PREFACE)
+	h2_pool_frame(&wire, 4, 0, 0, nil)
+	h2_pool_frame(&wire, 1, 4, 1, post[:])
+	h2_refusal_feed(s, wire[:], &peer)
+	testing.expect(t, h2_server_run_handlers(s), "the first handler did not run")
+
+	clear(&wire)
+	body: [100]u8
+	h2_pool_frame(&wire, 1, 4, 3, post[:])
+	h2_pool_frame(&wire, 0, 0, 1, body[:])
+	h2_pool_frame(&wire, 0, 1, 3, body[:])
+	h2_pool_frame(&wire, 1, 5, 5, get[:])
+	ingress: [512]u8
+	d.ingress, d.ingress_len = ingress[:], copy(ingress[:], wire[:])
+	memory := &d.engine._state._stream_allocator
+	kept := memory^
+	memory^ = { coding_test_refusing_allocator, nil }
+	rounds := 0
+	for h2_driver_feed(d) && rounds < 100 do rounds += 1
+	memory^ = kept
+
+	testing.expect(t, rounds < 100, "the driver asks for the same memory again and again")
+	testing.expect(t, !d.failed && d.ingress_len == 0, "the connection ended")
+	for id, i in ([3]u32{1, 3, 5}) {
+		st := h2_server_slots(s)[i]
+		testing.expect_value(t, st.handle.stream_id, id)
+		testing.expectf(t, st.request.closed == (id != 5), "stream %d: closed is %v", id, st.request.closed)
+		if id != 5 do testing.expect_value(t, h2_server_closed(st), Error(mem.Allocator_Error.Out_Of_Memory))
+	}
+
+	h2_pool_drain(&d.engine, &peer, 1 << 30)
+	codes := h2_refusal_codes(peer.out[:], 6)
+	defer delete(codes)
+	testing.expect_value(t, codes[1], u32(http2.Error_Code.Cancel))
+	testing.expect_value(t, codes[3], u32(http2.Error_Code.Refused_Stream))
+	testing.expect_value(t, codes[5], 0)
+}
+
+@(test)
 h2_server_gives_up_no_more_streamed_answers_than_it_must :: proc(t: ^testing.T) {
 	OPEN :: 3
 	BLOCKS :: 160

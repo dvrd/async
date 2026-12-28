@@ -1385,6 +1385,32 @@ receive_data_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 	return { work_used = u32(min(max(1, len(r._body_data)), int(work))), status = .Yield }
 }
 
+connection_refuse_data :: proc(c: ^Connection, code: Error_Code) -> bool {
+	if !connection_valid(c) || c._busy {
+		return false
+	}
+
+	r := &c._state._inbound
+
+	if r._phase != .Data || !r._data_prepared || r._data_committed {
+		return false
+	}
+
+	r._frame_error = code
+	r._phase = .Reset
+	return true
+}
+
+connection_receive_stream :: proc(c: ^Connection) -> (Stream_Handle, bool) {
+	if !connection_valid(c) || c._busy {
+		return {}, false
+	}
+
+	r := &c._state._inbound
+
+	return r._selected_handle, r._phase == .Data && r._data_prepared && !r._data_committed
+}
+
 receive_data_end :: proc(s: ^Connection_State) -> Receive_Step {
 	r := &s._inbound
 	info, valid := stream_map_get(&s._streams, r._selected_handle)

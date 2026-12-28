@@ -231,6 +231,7 @@ h2_client_begin :: proc(
 		event   = h2_client_event,
 		tunnel  = h2_client_tunnel_changed,
 		streams = h2_client_has_streams,
+		unstored = h2_client_unstored,
 	}
 
 	if error := h2_driver_init(&c._driver, task, stream, driver, hooks); error != nil {
@@ -1344,6 +1345,18 @@ h2_client_find :: proc(c: ^H2_Client, handle: http2.Stream_Handle) -> ^H2_Exchan
 	}
 
 	return nil
+}
+
+h2_client_unstored :: proc(
+	owner: rawptr,
+	stream: http2.Stream_Handle,
+	error: Error,
+) -> http2.Error_Code {
+	if x := h2_client_find(cast(^H2_Client)owner, stream); x != nil {
+		h2_exchange_fail(x, error, { http = .Out_Of_Memory }, true)
+	}
+
+	return .Cancel
 }
 
 h2_client_has_streams :: proc(owner: rawptr) -> bool {

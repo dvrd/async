@@ -251,6 +251,7 @@ h2_server_begin :: proc(
 		busy    = h2_server_busy,
 		pool_admit = h2_server_pool_admit,
 		pool_took = h2_server_pool_took,
+		unstored = h2_server_unstored,
 	}
 
 	if error := h2_driver_init(&s._driver, task, stream, driver, hooks); error != nil {
@@ -1342,6 +1343,11 @@ H2_Driver_Hooks :: struct {
 	busy:    proc(owner: rawptr) -> bool,
 	pool_admit:   proc(owner: rawptr, state: ^H2_Tunnel_State, room, wants, blocked: bool) -> bool,
 	pool_took:    proc(owner: rawptr, state: ^H2_Tunnel_State),
+	unstored:     proc(
+		owner: rawptr,
+		stream: http2.Stream_Handle,
+		error: Error,
+	) -> http2.Error_Code,
 }
 
 H2_Driver_Config :: struct {
@@ -2263,6 +2269,10 @@ h2_driver_feed :: proc(d: ^H2_Driver) -> bool {
 		h2_driver_record(d, h2_terminal_error(fed.error))
 	}
 
+	if h2_driver_unstored(d, fed.error) {
+		progress = true
+	}
+
 	if fed.status == .Yield {
 		d.fed_yield = true
 	}
@@ -2283,6 +2293,23 @@ h2_driver_feed :: proc(d: ^H2_Driver) -> bool {
 	h2_driver_frame_progress(d)
 
 	return d.fed
+}
+
+h2_driver_unstored :: proc(d: ^H2_Driver, error: http2.Error) -> bool {
+	#partial switch _ in error {
+	case mem.Allocator_Error, budget.Scope_Error:
+		stream, waits := http2.connection_receive_stream(&d.engine)
+
+		if !waits {
+			return false
+		}
+
+		code := d.hooks.unstored(d.hooks.owner, stream, h2_engine_error(error))
+
+		return http2.connection_refuse_data(&d.engine, code)
+	}
+
+	return false
 }
 
 h2_driver_frame_progress :: proc(d: ^H2_Driver) {
@@ -6437,6 +6464,27 @@ h2_excess_less :: proc(excess: budget.Block_Tally, st: ^H2_Server_Stream) -> bud
 	}
 
 	return { blocks = excess.blocks - held.blocks, large = excess.large - held.large }
+}
+
+h2_server_shed_code :: proc(st: ^H2_Server_Stream) -> http2.Error_Code {
+	return .Cancel if st.visited != 0 else .Refused_Stream
+}
+
+h2_server_unstored :: proc(
+	owner: rawptr,
+	stream: http2.Stream_Handle,
+	error: Error,
+) -> http2.Error_Code {
+	s := cast(^H2_Server)owner
+	st := h2_server_find(s, stream)
+
+	if st == nil || st.request.closed {
+		return .Cancel
+	}
+
+	st.reason = error
+	h2_server_close(s, st, true)
+	return h2_server_shed_code(st)
 }
 
 h2_server_newest :: proc(s: ^H2_Server) -> ^H2_Server_Stream {

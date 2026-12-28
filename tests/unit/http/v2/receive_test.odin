@@ -986,6 +986,7 @@ Fb :: struct {
 	piece:        int,
 	reads:        int,
 	recorder:     Event_Recorder,
+	memory:       Ring_Budget,
 }
 
 fb_frame :: proc(f: ^Fb, kind: u8, flags: u8, stream: u32, payload: []u8) {
@@ -1158,7 +1159,9 @@ fb_start :: proc(f: ^Fb, window: int, stream_window := -1, scope: budget.Scope =
 	limits.retained_body_bytes = max(window, 1 << 16)
 	limits.body_chunks = 256
 	limits.control_frames = 8
-	assert(connection_init(&f.c, {role = .Server, limits = limits, scope = scope}, {}, heap) == nil)
+	mem.tracking_allocator_init(&f.memory.track, heap, heap)
+	options := Engine_Options{ stream_allocator = ring_budget_allocator(&f.memory) }
+	assert(connection_init(&f.c, {role = .Server, limits = limits, scope = scope}, options, heap) == nil)
 	recorder_attach(&f.c, &f.recorder)
 	f.conn_avail, f.peer_iw = INITIAL_WINDOW_SIZE, INITIAL_WINDOW_SIZE
 	for &avail in f.stream_avail {
@@ -1233,9 +1236,69 @@ fb_finish :: proc(f: ^Fb) {
 		fb_take(f)
 	}
 	assert(connection_destroy(&f.c) == nil)
+	assert(f.memory.track.current_memory_allocated == 0)
+	mem.tracking_allocator_destroy(&f.memory.track)
 	recorder_destroy(&f.recorder)
 	delete(f.inbox)
 	delete(f.out)
+}
+
+@(test)
+h2_flow_octets_without_memory_reset_their_stream_alone :: proc(t: ^testing.T) {
+	KEPT :: 5000
+	f := new(Fb, rt.heap_allocator())
+	defer free(f, rt.heap_allocator())
+	fb_start(f, FB_BUDGET, 0)
+	fb_open(f, 1)
+	fb_open(f, 3)
+	fb_open(f, 5)
+	f.unread[1] = true
+	testing.expect_value(t, fb_send(f, 1, KEPT), i64(KEPT))
+	waits: bool
+	for steps := 0; steps < 40; steps += int(f.at == len(f.inbox)) {
+		fed := connection_feed(&f.c, f.inbox[f.at:], 1)
+		assert(fed.error == nil)
+		f.at += fed.consumed
+		_, waits = connection_receive_stream(&f.c)
+		testing.expect(t, waits || !connection_refuse_data(&f.c, .Cancel), "no octets wait for memory")
+	}
+	fb_settle(f)
+	_, waits = connection_receive_stream(&f.c)
+	testing.expect(t, !waits && !connection_refuse_data(&f.c, .Cancel), "nothing waits for memory")
+	answer := [1]hpack.Field{{":status", "200", false}}
+	testing.expect_value(t, connection_send_headers(&f.c, fb_handle(f, 5), answer[:], true), nil)
+	fb_settle(f)
+
+	f.memory.refuse = true
+	ends := [2]bool{false, true}
+	for id, i in ([2]u32{1, 5}) {
+		stream := fb_handle(f, id)
+		testing.expect_value(t, fb_send(f, id, 16384, end = ends[i]), i64(16384))
+		for _ in 0 ..< 3 {
+			fed := connection_feed(&f.c, f.inbox[f.at:], 1 << 20)
+			testing.expect_value(t, fed.error, mem.Allocator_Error.Out_Of_Memory)
+			f.at += fed.consumed
+		}
+		waiting: Stream_Handle
+		waiting, waits = connection_receive_stream(&f.c)
+		testing.expect(t, waits && waiting == stream, "another stream waits for memory")
+		testing.expect(t, connection_refuse_data(&f.c, .Refused_Stream), "the octets were not let go")
+		testing.expect(t, !connection_refuse_data(&f.c, .Cancel), "they were let go twice")
+		f.held[id] = 0
+		fb_settle(f)
+	}
+
+	testing.expect_value(t, f.rsts[1], 1)
+	testing.expect_value(t, f.rst_code[1], u32(Error_Code.Refused_Stream))
+	testing.expect_value(t, f.resets[1], 1)
+	testing.expect_value(t, f.rsts[5], 0)
+	testing.expect_value(t, f.conn_avail + f.c._state._inbound._receive_held, i64(FB_BUDGET))
+
+	f.memory.refuse = false
+	testing.expect(t, fb_transfer(f, 3, 2 << 20, end = true), "another stream was left waiting")
+	testing.expect_value(t, f.sent[3], i64(2 << 20))
+	testing.expect(t, f.c._state._inbound._terminal == nil, "the connection ended")
+	fb_finish(f)
 }
 
 @(test)
