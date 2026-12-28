@@ -39,6 +39,7 @@ H2_FIELDS_KEEP :: 64
 H2_NAMES_KEEP :: 4096
 H2_REAP_INITIAL :: 4
 H2_REQUESTS_INITIAL :: 4
+H2_REQUESTS_KEPT :: 16
 H2_STREAMS_INITIAL :: 2
 
 H2_DEFAULT_INGRESS :: 16 * mem.Kilobyte
@@ -111,7 +112,6 @@ H2_Server :: struct {
 	_credit_tail:   ^H2_Server_Stream,
 	_credit_count:  int,
 	_credit_least:  i64,
-	_schedule:      []^H2_Server_Stream,
 	_due:           []^H2_Server_Stream,
 	_due_count:     int,
 	_due_clock:     Deadline,
@@ -211,16 +211,6 @@ h2_server_begin :: proc(
 
 	s^ = {}
 	slots := max(2, 2 * limits.streams)
-	requests, allocation := make(
-		[]^H2_Server_Stream,
-		min(H2_REQUESTS_INITIAL, slots),
-		settings.allocator,
-	)
-
-	if allocation != nil {
-		return allocation
-	}
-
 	options := http2.Engine_Options {
 		max_stream_capacity     = slots,
 		control_frame_bytes     = 256,
@@ -263,13 +253,13 @@ h2_server_begin :: proc(
 	}
 
 	if error := h2_driver_init(&s._driver, task, stream, driver, hooks); error != nil {
-		delete(requests, settings.allocator)
 		s^ = {}
 		return error
 	}
 
-	if reserved := h2_server_reserve(s, slots, settings.allocator); reserved != nil {
-		delete(requests, settings.allocator)
+	s._requests_max = slots
+
+	if reserved := h2_server_lists_init(s, settings.allocator); reserved != nil {
 		h2_driver_destroy(&s._driver)
 		s^ = {}
 		return reserved
@@ -280,8 +270,6 @@ h2_server_begin :: proc(
 	s._blocks = settings.blocks
 	s._handler = handler
 	s._user = user
-	s._requests = requests
-	s._requests_max = slots
 	if settings.max_connection_duration > 0 {
 		s._aged_at = deadline_after(task.runtime, settings.max_connection_duration)
 	}
@@ -290,21 +278,45 @@ h2_server_begin :: proc(
 	return {}
 }
 
-h2_server_reserve :: proc(
-	s: ^H2_Server,
-	slots: int,
-	allocator: mem.Allocator,
-) -> mem.Allocator_Error {
-	assert(slots > 0 && s._schedule == nil)
-	schedule, allocation := make([]^H2_Server_Stream, 2 * slots, allocator)
+h2_server_lists_init :: proc(s: ^H2_Server, allocator: mem.Allocator) -> mem.Allocator_Error {
+	assert(s._requests_max > 0)
 
-	if allocation != nil {
-		return allocation
+	for list in ([3]^[]^H2_Server_Stream{ &s._requests, &s._due, &s._by_slot }) {
+		assert(len(list^) == 0)
+		first, refused := make([]^H2_Server_Stream, h2_server_list_first(s), allocator)
+
+		if refused != nil {
+			h2_server_lists_free(s, allocator)
+			return refused
+		}
+
+		list^ = first
 	}
 
-	s._schedule = schedule
-	s._due, s._by_slot = schedule[:slots], schedule[slots:]
 	return nil
+}
+
+h2_server_lists_free :: proc(s: ^H2_Server, allocator: mem.Allocator) {
+	for list in ([3]^[]^H2_Server_Stream{ &s._requests, &s._due, &s._by_slot }) {
+		delete(list^, allocator)
+		list^ = nil
+	}
+}
+
+h2_server_list_first :: proc(s: ^H2_Server) -> int {
+	return min(H2_REQUESTS_INITIAL, s._requests_max)
+}
+
+h2_server_list_fit :: proc(s: ^H2_Server, list: ^[]^H2_Server_Stream, count: int) -> bool {
+	assert(count > 0 && count <= s._requests_max)
+
+	if count <= len(list^) {
+		return true
+	}
+
+	grown := min(max(h2_server_list_first(s), 2 * len(list^), count), s._requests_max)
+
+	return h2_grow(list, grown, s._config.allocator)
 }
 
 h2_server_schedule :: proc(s: ^H2_Server) {
@@ -447,8 +459,7 @@ h2_server_destroy :: proc(s: ^H2_Server) {
 	h2_driver_destroy(d)
 	assert(s._tally == {}, "a connection is over and its requests hold memory")
 	h2_server_blocks_destroy(s)
-	delete(s._requests, allocator)
-	delete(s._schedule, allocator)
+	h2_server_lists_free(s, allocator)
 	any_thread_zero(s, offset_of(H2_Server, _gate))
 }
 
@@ -2034,8 +2045,7 @@ h2_server_heap_bytes :: proc(config: H2_Server_Config, tls: bool) -> int {
 	driver := h2_heap_block(min(H2_FIELDS_INITIAL, limits.header_fields + 3) * size_of(hpack.Field))
 	driver += h2_heap_block(min(H2_NAMES_INITIAL, max(limits.header_list_bytes, 256)))
 	driver += h2_heap_block(min(H2_REAP_INITIAL, slots) * size_of(http2.Stream_Handle))
-	server := h2_heap_block(min(H2_REQUESTS_INITIAL, slots) * size_of(^H2_Server_Stream))
-	server += h2_heap_block(2 * slots * size_of(^H2_Server_Stream))
+	server := 3 * h2_heap_block(min(H2_REQUESTS_INITIAL, slots) * size_of(^H2_Server_Stream))
 	ingress := 0
 
 	if !tls {
@@ -2336,11 +2346,17 @@ h2_server_trim :: proc(s: ^H2_Server) {
 
 	h2_driver_trim(&s._driver)
 
-	if len(s._requests) > H2_REQUESTS_INITIAL {
-		delete(s._requests, s._config.allocator)
-		s._requests, _ = make([]^H2_Server_Stream, H2_REQUESTS_INITIAL, s._config.allocator)
-		s._slot_from = 0
+	assert(s._due_count == 0, "a connection without requests waits for none")
+	first := h2_server_list_first(s)
+
+	for list in ([3]^[]^H2_Server_Stream{ &s._requests, &s._due, &s._by_slot }) {
+		if len(list^) > H2_REQUESTS_KEPT {
+			delete(list^, s._config.allocator)
+			list^, _ = make([]^H2_Server_Stream, first, s._config.allocator)
+		}
 	}
+
+	s._slot_from = 0
 }
 
 h2_driver_sink :: proc(user: rawptr, event: ^http2.Event_Payload) {
@@ -3636,18 +3652,13 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 
 	slot := h2_server_free_slot(s)
 
-	if slot < 0 && len(s._requests) < s._requests_max {
-		slot = len(s._requests)
-		grown := min(max(H2_REQUESTS_INITIAL, 2 * len(s._requests)), s._requests_max)
-
-		if !h2_grow(&s._requests, grown, s._config.allocator) {
-			return false
-		}
-	}
-
 	if slot < 0 {
 		return false
 	}
+
+	if !h2_server_list_fit(s, &s._requests, slot + 1) { return false }
+	if !h2_server_list_fit(s, &s._due, slot + 1) { return false }
+	if !h2_server_list_fit(s, &s._by_slot, int(event.stream.slot) + 1) { return false }
 
 	st := h2_server_stream_new(s)
 
@@ -3724,7 +3735,7 @@ h2_server_free_slot :: proc(s: ^H2_Server) -> int {
 		}
 	}
 
-	return -1
+	return len(s._requests) if len(s._requests) < s._requests_max else -1
 }
 
 h2_server_request_allocator :: proc(s: ^H2_Server) -> mem.Allocator {

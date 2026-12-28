@@ -2782,7 +2782,10 @@ h2_tunnel_release_lowers_the_slots_in_use :: proc(t: ^testing.T) {
 
 h2_test_server_free :: proc(s: ^H2_Server, allocator: mem.Allocator) {
 	h2_server_blocks_destroy(s)
-	delete(s._schedule, s._config.allocator)
+	if len(s._due) > 0 {
+		delete(s._due, s._config.allocator)
+		delete(s._by_slot, s._config.allocator)
+	}
 	free(s, allocator)
 }
 
@@ -2830,7 +2833,9 @@ h2_test_reserve :: proc(s: ^H2_Server) {
 		s._config.allocator = runtime.heap_allocator()
 	}
 	s._requests_max = max(s._requests_max, len(s._requests), 8)
-	assert(h2_server_reserve(s, s._requests_max, s._config.allocator) == nil)
+	assert(s._due == nil && s._by_slot == nil)
+	s._due = make([]^H2_Server_Stream, s._requests_max, s._config.allocator)
+	s._by_slot = make([]^H2_Server_Stream, s._requests_max, s._config.allocator)
 }
 
 h2_test_schedule :: proc(s: ^H2_Server) {
@@ -3254,9 +3259,8 @@ h2_sched_init :: proc(
 	s._config.body_min_rate = -1
 	s._config.max_request_body_bytes = http.DEFAULT_MAX_BODY_SIZE
 	s._handler, s._user = h2_sched_handler, f
-	s._requests = make([]^H2_Server_Stream, 2 * streams, heap)
 	s._requests_max = 2 * streams
-	assert(h2_server_reserve(s, s._requests_max, heap) == nil)
+	assert(h2_server_lists_init(s, heap) == nil)
 	options := http2.Engine_Options {
 		max_stream_capacity = 2 * streams,
 		control_frame_bytes = 256,
@@ -3323,7 +3327,8 @@ h2_sched_destroy :: proc(f: ^H2_Sched) {
 	assert(http2.connection_destroy(&s._driver.engine) == nil)
 	h2_server_blocks_destroy(s)
 	delete(s._requests, heap)
-	delete(s._schedule, heap)
+	delete(s._due, heap)
+	delete(s._by_slot, heap)
 	delete(s._driver.reap, heap)
 	delete(s._driver.tunnels, heap)
 	free(s, heap)
@@ -6071,4 +6076,91 @@ h2_server_charges_its_handler_nothing_and_a_stalled_write_to_the_connection :: p
 	h2_one_passes(&o, 16)
 	testing.expect_value(t, st.sent, i64(8 * CHUNK))
 	testing.expect(t, !st.request.closed, "a stream that waited on its handler and its write was reset")
+}
+
+H2_Spare_Memory :: struct {
+	backing: mem.Allocator,
+	left:    int,
+}
+
+h2_spare_allocator :: proc(spare: ^H2_Spare_Memory) -> mem.Allocator {
+	return {
+		procedure = proc(
+			data: rawptr,
+			mode: mem.Allocator_Mode,
+			size, alignment: int,
+			old: rawptr,
+			old_size: int,
+			location := #caller_location,
+		) -> (
+			[]u8,
+			mem.Allocator_Error,
+		) {
+			spare := cast(^H2_Spare_Memory)data
+
+			if mode == .Alloc || mode == .Alloc_Non_Zeroed {
+				if spare.left == 0 {
+					return nil, .Out_Of_Memory
+				}
+
+				spare.left -= 1
+			}
+
+			return spare.backing.procedure(spare.backing.data, mode, size, alignment, old, old_size, location)
+		},
+		data      = spare,
+	}
+}
+
+@(test)
+h2_server_lists_grow_with_the_open_streams_and_shrink_again :: proc(t: ^testing.T) {
+	spare := H2_Spare_Memory {
+		backing = context.allocator,
+		left    = max(int),
+	}
+	s := new(H2_Server)
+	defer free(s)
+	s._requests_max = 40
+	s._config.allocator = h2_spare_allocator(&spare)
+	testing.expect_value(t, h2_server_lists_init(s, s._config.allocator), nil)
+	defer h2_server_lists_free(s, s._config.allocator)
+	st: H2_Server_Stream
+	s._due[H2_REQUESTS_INITIAL - 1] = &st
+
+	for step in ([?][2]int{{1, 4}, {4, 4}, {5, 8}, {8, 8}, {9, 16}, {17, 32}, {33, 40}, {40, 40}}) {
+		testing.expect(t, h2_server_list_fit(s, &s._due, step[0]))
+		testing.expect_value(t, len(s._due), step[1])
+		testing.expect_value(t, s._due[H2_REQUESTS_INITIAL - 1], &st)
+	}
+
+	testing.expect_value(t, len(s._requests), H2_REQUESTS_INITIAL)
+	testing.expect_value(t, len(s._by_slot), H2_REQUESTS_INITIAL)
+	testing.expect(t, h2_server_list_fit(s, &s._by_slot, H2_REQUESTS_KEPT))
+	testing.expect_value(t, len(s._by_slot), H2_REQUESTS_KEPT)
+	spare.left = 0
+	testing.expect(t, !h2_server_list_fit(s, &s._requests, 5), "refused memory")
+	testing.expect_value(t, len(s._requests), H2_REQUESTS_INITIAL)
+	spare.left = 3
+	h2_server_trim(s)
+
+	testing.expect_value(t, len(s._requests), H2_REQUESTS_INITIAL)
+	testing.expect_value(t, len(s._due), H2_REQUESTS_INITIAL)
+	testing.expect(t, s._due[H2_REQUESTS_INITIAL - 1] == nil)
+	testing.expect_value(t, len(s._by_slot), H2_REQUESTS_KEPT)
+	testing.expect_value(t, spare.left, 2)
+}
+
+@(test)
+h2_server_lists_that_get_no_memory_leave_nothing_behind :: proc(t: ^testing.T) {
+	for granted in 0 ..< 3 {
+		spare := H2_Spare_Memory {
+			backing = context.allocator,
+			left    = granted,
+		}
+		s := new(H2_Server)
+		defer free(s)
+		s._requests_max = 200
+		testing.expect_value(t, h2_server_lists_init(s, h2_spare_allocator(&spare)), mem.Allocator_Error.Out_Of_Memory)
+		testing.expect(t, s._requests == nil && s._due == nil && s._by_slot == nil)
+	}
 }

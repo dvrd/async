@@ -2040,6 +2040,7 @@ internal	H2_REAP_INITIAL	const	untyped integer
 internal	H2_REAP_ROUNDS	const	untyped integer
 internal	H2_REFILL_TOKENS	const	untyped integer
 internal	H2_REQUESTS_INITIAL	const	untyped integer
+internal	H2_REQUESTS_KEPT	const	untyped integer
 internal	H2_Ready_Event	alias	http2_api.Ready_Event
 internal	H2_Ready_Event	target	struct
 internal	H2_Request	struct	struct
@@ -4326,6 +4327,10 @@ internal	h2_server_free_stream	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_has_streams	proc	proc(owner: rawptr) -> bool
 internal	h2_server_heap_bytes	proc	proc(config: H2_Server_Config, tls: bool) -> int
 internal	h2_server_keep_head	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, head: http.Response_Head) -> Error
+internal	h2_server_list_first	proc	proc(s: ^H2_Server) -> int
+internal	h2_server_list_fit	proc	proc(s: ^H2_Server, list: ^[]^H2_Server_Stream, count: int) -> bool
+internal	h2_server_lists_free	proc	proc(s: ^H2_Server, allocator: mem.Allocator)
+internal	h2_server_lists_init	proc	proc(s: ^H2_Server, allocator: mem.Allocator) -> mem.Allocator_Error
 internal	h2_server_mark	proc	proc(st: ^H2_Server_Stream)
 internal	h2_server_newest	proc	proc(s: ^H2_Server) -> ^H2_Server_Stream
 internal	h2_server_next_deadline	proc	proc(s: ^H2_Server) -> Deadline
@@ -4366,7 +4371,6 @@ internal	h2_server_request	proc	proc(s: ^H2_Server, id: H2_Stream_Id) -> ^H2_Ser
 internal	h2_server_request_allocator	proc	proc(s: ^H2_Server) -> mem.Allocator
 internal	h2_server_request_bytes	proc	proc(s: ^H2_Server) -> int
 internal	h2_server_requests_fit	proc	proc(s: ^H2_Server) -> bool
-internal	h2_server_reserve	proc	proc(s: ^H2_Server, slots: int, allocator: mem.Allocator) -> mem.Allocator_Error
 internal	h2_server_resources	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool
 internal	h2_server_response_moved	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, output: http2.Stream_Output)
 internal	h2_server_response_starved	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, output: http2.Stream_Output) -> bool
