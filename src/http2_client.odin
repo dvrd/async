@@ -51,6 +51,8 @@ H2_Client :: struct {
 	_config:       H2_Client_Config,
 	_exchanges:    []^H2_Exchange,
 	_headers:      []http.Header,
+	_fields:       []hpack.Field,
+	_names:        []u8,
 	_url:          []u8,
 	_accept:       string,
 	_peer_streams: Maybe(u32),
@@ -198,25 +200,9 @@ h2_client_begin :: proc(
 	c^ = {}
 	allocator := settings.allocator
 	slots := max(2, 2 * limits.streams)
-	exchanges, allocation := make([]^H2_Exchange, slots, allocator)
 
-	if allocation != nil {
-		return allocation
-	}
-
-	headers, failure := make([]http.Header, limits.header_fields + 2, allocator)
-
-	if failure != nil {
-		delete(exchanges, allocator)
-		return failure
-	}
-
-	url, unmade := make([]u8, H2_CLIENT_URL_BYTES, allocator)
-
-	if unmade != nil {
-		delete(headers, allocator)
-		delete(exchanges, allocator)
-		return unmade
+	if refused := h2_client_lists_init(c, limits, slots, allocator); refused != nil {
+		return refused
 	}
 
 	capacity := max(limits.streams, 4)
@@ -248,21 +234,48 @@ h2_client_begin :: proc(
 	}
 
 	if error := h2_driver_init(&c._driver, task, stream, driver, hooks); error != nil {
-		delete(url, allocator)
-		delete(headers, allocator)
-		delete(exchanges, allocator)
+		h2_client_lists_free(c, allocator)
 		c^ = {}
 		return error
 	}
 
 	c._self = c
 	c._config = settings
-	c._exchanges = exchanges
-	c._headers = headers
-	c._url = url
 	c._accept = h2_accept_encoding(settings.decode)
 
 	return {}
+}
+
+h2_client_lists_init :: proc(
+	c: ^H2_Client,
+	limits: H2_Limits,
+	slots: int,
+	allocator: mem.Allocator,
+) -> mem.Allocator_Error {
+	refused: [5]mem.Allocator_Error
+	c._exchanges, refused[0] = make([]^H2_Exchange, slots, allocator)
+	c._headers, refused[1] = make([]http.Header, limits.header_fields + 2, allocator)
+	c._fields, refused[2] = make([]hpack.Field, limits.header_fields + 3, allocator)
+	c._names, refused[3] = make([]u8, max(limits.header_list_bytes, 256), allocator)
+	c._url, refused[4] = make([]u8, H2_CLIENT_URL_BYTES, allocator)
+
+	for refusal in refused {
+		if refusal != nil {
+			h2_client_lists_free(c, allocator)
+			return refusal
+		}
+	}
+
+	return nil
+}
+
+h2_client_lists_free :: proc(c: ^H2_Client, allocator: mem.Allocator) {
+	delete(c._exchanges, allocator)
+	delete(c._headers, allocator)
+	delete(c._fields, allocator)
+	delete(c._names, allocator)
+	delete(c._url, allocator)
+	c._exchanges, c._headers, c._fields, c._names, c._url = nil, nil, nil, nil, nil
 }
 
 h2_client_resume :: proc(c: ^H2_Client) -> Resume_Result {
@@ -402,9 +415,7 @@ h2_client_destroy :: proc(c: ^H2_Client) {
 
 	allocator := c._config.allocator
 	h2_driver_destroy(d)
-	delete(c._exchanges, allocator)
-	delete(c._headers, allocator)
-	delete(c._url, allocator)
+	h2_client_lists_free(c, allocator)
 	c^ = {}
 }
 
@@ -518,12 +529,11 @@ h2_exchange_begin :: proc(
 		return h2_client_closed_error(c)
 	}
 
-	d := &c._driver
 	caller_accept, ranged := http.request_coding_fields(request.headers)
 	accept := h2_request_accept(ranged, c._accept)
 	count, mapped := h2_client_fields(
-		d.fields,
-		d.names,
+		c._fields,
+		c._names,
 		c._headers,
 		request^,
 		content_length,
@@ -541,7 +551,7 @@ h2_exchange_begin :: proc(
 	opened := h2_client_open(
 		c,
 		x,
-		d.fields[:count],
+		c._fields[:count],
 		end_stream,
 		http.method_text(request.method),
 		deadline,
@@ -979,7 +989,7 @@ h2_tunnel_open :: proc(
 		headers = headers,
 	}
 
-	count, mapped := h2_client_fields(d.fields, d.names, c._headers, request, -1, protocol, "")
+	count, mapped := h2_client_fields(c._fields, c._names, c._headers, request, -1, protocol, "")
 
 	if mapped != nil {
 		x._error = h2_fields_error(mapped)
@@ -987,7 +997,7 @@ h2_tunnel_open :: proc(
 		return x._error
 	}
 
-	if error := h2_client_open(c, x, d.fields[:count], false, "CONNECT", {}); error != nil {
+	if error := h2_client_open(c, x, c._fields[:count], false, "CONNECT", {}); error != nil {
 		return error
 	}
 
@@ -1734,7 +1744,7 @@ h2_exchange_end :: proc(c: ^H2_Client, x: ^H2_Exchange, trailers: []http.Header)
 	}
 
 	if len(trailers) > 0 {
-		fields, built := h2_response_fields(d.fields, d.names, .None, trailers, -1, false)
+		fields, built := h2_response_fields(c._fields, c._names, .None, trailers, -1, false)
 
 		if !built {
 			return .Capacity

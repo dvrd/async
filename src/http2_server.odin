@@ -33,10 +33,10 @@ H2_SERVER_DEFAULT_LIMITS :: H2_Limits {
 	receive_window_bytes = 1048576,
 }
 
-H2_FIELDS_INITIAL :: 16
-H2_NAMES_INITIAL :: 512
-H2_FIELDS_KEEP :: 64
-H2_NAMES_KEEP :: 4096
+H2_HEAD_FIELDS :: 64
+H2_HEAD_NAMES :: 2048
+H2_HEAD_OWN_FIELDS :: 3
+H2_HEAD_OWN_NAMES :: 3 + 20 + len(H2_DATE_SHAPE)
 H2_REAP_INITIAL :: 4
 H2_REQUESTS_INITIAL :: 4
 H2_REQUESTS_KEPT :: 16
@@ -764,9 +764,11 @@ h2_server_send_head :: proc(
 		return false
 	}
 
-	defer h2_driver_response_fields_settle(d)
+	lists: H2_Head = ---
+	defer h2_head_destroy(&lists)
 	fields, built := h2_driver_response_fields(
 		d,
+		&lists,
 		head.status,
 		head.headers,
 		head.content_length,
@@ -933,8 +935,11 @@ h2_server_exchange_moved :: proc(user: rawptr) {
 }
 
 h2_response_head_check :: proc(d: ^H2_Driver, head: http.Response_Head, method: string) -> Error {
+	lists: H2_Head = ---
+	defer h2_head_destroy(&lists)
 	fields, fits := h2_driver_response_fields(
 		d,
+		&lists,
 		head.status,
 		head.headers,
 		head.content_length,
@@ -1036,9 +1041,11 @@ h2_tunnel_accept :: proc(
 	}
 
 	d := &s._driver
-	defer h2_driver_response_fields_settle(d)
+	lists: H2_Head = ---
+	defer h2_head_destroy(&lists)
 	fields, ok := h2_driver_response_fields(
 		d,
+		&lists,
 		status,
 		headers,
 		-1,
@@ -1377,9 +1384,6 @@ H2_Driver :: struct {
 	ingress_lease:                              budget.Lease,
 	ingress_bytes:                              int,
 	ingress_seen:                               int,
-	fields:                                     []hpack.Field,
-	names:                                      []u8,
-	fields_max, names_max:                      int,
 	tunnels:                                    []^H2_Tunnel_State,
 	tunnels_high:                               int,
 	tunnels_max:                                int,
@@ -1519,19 +1523,6 @@ h2_driver_init :: proc(
 		failed = failed || allocation != nil
 	}
 
-	d.fields_max = config.limits.header_fields + 3
-	d.names_max = max(config.limits.header_list_bytes, 256)
-	fields_initial, names_initial := d.fields_max, d.names_max
-
-	if config.role == .Server {
-		fields_initial = min(H2_FIELDS_INITIAL, d.fields_max)
-		names_initial = min(H2_NAMES_INITIAL, d.names_max)
-	}
-
-	d.fields, allocation = make([]hpack.Field, fields_initial, allocator)
-	failed = failed || allocation != nil
-	d.names, allocation = make([]u8, names_initial, allocator)
-	failed = failed || allocation != nil
 	d.tunnels_max = config.tunnels
 	d.reap_max = max(2, 2 * config.limits.streams)
 	d.reap, allocation = make([]u32, min(H2_REAP_INITIAL, d.reap_max), allocator)
@@ -1628,11 +1619,9 @@ h2_driver_free :: proc(d: ^H2_Driver) {
 	}
 
 	h2_driver_buffer_end(d)
-	delete(d.fields, allocator)
-	delete(d.names, allocator)
 	delete(d.tunnels, allocator)
 	delete(d.reap, allocator)
-	d.ingress, d.fields, d.names, d.tunnels, d.reap = nil, nil, nil, nil, nil
+	d.ingress, d.tunnels, d.reap = nil, nil, nil
 	if d.scope_owned {
 		budget.release_scope(&d.scope)
 		d.scope_owned = false
@@ -2053,9 +2042,7 @@ h2_server_heap_bytes :: proc(config: H2_Server_Config, tls: bool) -> int {
 
 	slots := max(2, 2 * limits.streams)
 	engine := h2_engine_heap_bytes(limits, slots)
-	driver := h2_heap_block(min(H2_FIELDS_INITIAL, limits.header_fields + 3) * size_of(hpack.Field))
-	driver += h2_heap_block(min(H2_NAMES_INITIAL, max(limits.header_list_bytes, 256)))
-	driver += h2_heap_block(min(H2_REAP_INITIAL, slots) * size_of(u32))
+	driver := h2_heap_block(min(H2_REAP_INITIAL, slots) * size_of(u32))
 	server := 3 * h2_heap_block(min(H2_REQUESTS_INITIAL, slots) * size_of(^H2_Server_Stream))
 	ingress := 0
 
@@ -3817,8 +3804,9 @@ h2_server_continue :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> Error {
 		return nil
 	}
 
-	defer h2_driver_response_fields_settle(d)
-	fields, ok := h2_driver_response_fields(d, .Continue, nil, -1, false)
+	lists: H2_Head = ---
+	defer h2_head_destroy(&lists)
+	fields, ok := h2_driver_response_fields(d, &lists, .Continue, nil, -1, false)
 
 	if !ok {
 		st.expects_continue = false
@@ -5795,9 +5783,11 @@ h2_server_output :: proc(
 
 	if st.oversized {
 		status := st.answer if st.answer != 0 else 413
-		defer h2_driver_response_fields_settle(d)
+		lists: H2_Head = ---
+		defer h2_head_destroy(&lists)
 		fields, built := h2_driver_response_fields(
 			d,
+			&lists,
 			HTTP_Status(status),
 			nil,
 			0,
@@ -5938,9 +5928,11 @@ h2_server_output_head :: proc(
 ) -> bool {
 	d := &s._driver
 	assert(!st.head_sent && !st.final_sent)
-	defer h2_driver_response_fields_settle(d)
+	lists: H2_Head = ---
+	defer h2_head_destroy(&lists)
 	fields, built := h2_driver_response_fields(
 		d,
+		&lists,
 		head.status,
 		head.headers,
 		head.content_length,
@@ -5981,8 +5973,9 @@ h2_server_trailers_wait :: proc(st: ^H2_Server_Stream) -> bool {
 h2_server_output_trailers :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> (moved, sent: bool) {
 	d := &s._driver
 	assert(st.head_sent && !st.final_sent)
-	defer h2_driver_response_fields_settle(d)
-	fields, built := h2_driver_response_fields(d, .None, st.response_trailers, -1, false)
+	lists: H2_Head = ---
+	defer h2_head_destroy(&lists)
+	fields, built := h2_driver_response_fields(d, &lists, .None, st.response_trailers, -1, false)
 
 	if !built {
 		_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)
@@ -6090,8 +6083,57 @@ h2_response_fields :: proc(
 	return fields[:count], true
 }
 
+H2_Head :: struct {
+	fields:       []hpack.Field,
+	names:        []u8,
+	allocator:    mem.Allocator,
+	first_fields: [H2_HEAD_FIELDS]hpack.Field,
+	first_names:  [H2_HEAD_NAMES]u8,
+}
+
+h2_head_fit :: proc(
+	head: ^H2_Head,
+	headers: []http.Header,
+	limits: H2_Limits,
+	allocator: mem.Allocator,
+) -> bool {
+	head.fields, head.names = head.first_fields[:], head.first_names[:]
+	head.allocator = allocator
+	fields := min(len(headers), limits.header_fields) + H2_HEAD_OWN_FIELDS
+	names := H2_HEAD_OWN_NAMES
+
+	for header in headers {
+		names += len(header.name)
+	}
+
+	refused: mem.Allocator_Error
+
+	if fields > len(head.fields) {
+		head.fields, refused = make([]hpack.Field, fields, allocator)
+	}
+
+	if names = min(names, limits.header_list_bytes); refused == nil && names > len(head.names) {
+		head.names, refused = make([]u8, names, allocator)
+	}
+
+	return refused == nil
+}
+
+h2_head_destroy :: proc(head: ^H2_Head) {
+	if len(head.fields) > len(head.first_fields) {
+		delete(head.fields, head.allocator)
+	}
+
+	if len(head.names) > len(head.first_names) {
+		delete(head.names, head.allocator)
+	}
+
+	head.fields, head.names = nil, nil
+}
+
 h2_driver_response_fields :: proc(
 	d: ^H2_Driver,
+	head: ^H2_Head,
 	status: HTTP_Status,
 	headers: []http.Header,
 	content_length: i64,
@@ -6102,57 +6144,20 @@ h2_driver_response_fields :: proc(
 	[]hpack.Field,
 	bool,
 ) {
-	if status != .None && (int(status) < 100 || int(status) > 999) {
+	if !h2_head_fit(head, headers, d.limits, d.allocator) {
 		return nil, false
 	}
 
-	for {
-		fields, fits := h2_response_fields(
-			d.fields,
-			d.names,
-			status,
-			headers,
-			content_length,
-			with_length,
-			method,
-			date,
-		)
-
-		if fits {
-			return fields, true
-		}
-
-		grown := false
-
-		if len(d.fields) < d.fields_max {
-			grown = h2_grow(&d.fields, min(2 * len(d.fields), d.fields_max), d.allocator)
-		}
-
-		if len(d.names) < d.names_max {
-			grown = h2_grow(&d.names, min(2 * len(d.names), d.names_max), d.allocator) || grown
-		}
-
-		if !grown {
-			return nil, false
-		}
-	}
-}
-
-h2_driver_response_fields_settle :: proc(d: ^H2_Driver) {
-	if len(d.fields) > H2_FIELDS_KEEP {
-		if fields, allocation := make([]hpack.Field, H2_FIELDS_INITIAL, d.allocator);
-		   allocation == nil {
-			delete(d.fields, d.allocator)
-			d.fields = fields
-		}
-	}
-
-	if len(d.names) > H2_NAMES_KEEP {
-		if names, allocation := make([]u8, H2_NAMES_INITIAL, d.allocator); allocation == nil {
-			delete(d.names, d.allocator)
-			d.names = names
-		}
-	}
+	return h2_response_fields(
+		head.fields,
+		head.names,
+		status,
+		headers,
+		content_length,
+		with_length,
+		method,
+		date,
+	)
 }
 
 h2_grow :: proc(slice: ^[]$T, n: int, allocator: mem.Allocator) -> bool {

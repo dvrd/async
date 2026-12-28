@@ -532,8 +532,7 @@ A request can hold more than two blocks: an upload with long headers, or an answ
 | --- | --- | --- |
 | 600, HTTP/3 | opens uploads with 3,900 octets of headers and sends no body | nothing fails; a page of 31 requests takes 400 to 560 ms instead of 310 |
 | 600, HTTP/3 | asks for a page of 30 KB on every stream it may open, reads nothing | nothing fails; the page takes 560 to 580 ms, an upload of 1 MiB 770 instead of 470 |
-| 100, HTTP/2 | the same, 100 streams | nothing |
-| 400, HTTP/2 | the same, 100 streams | an HTTP/2 client that asks for 31 things at once has 11 or 12 of them refused (`REFUSED_STREAM`, safe to send again) for want of an `h2.extension` |
+| 400, HTTP/2 | the same, 100 streams | nothing |
 | 600, HTTP/3 | asks for a streamed answer of 1 MiB on every stream it may open, reads nothing | nothing fails; the page takes 560 to 575 ms instead of 340 to 380, an upload of 1 MiB 790 to 940 instead of 500 |
 | 400, HTTP/2 | the same, 100 streams | nothing |
 | 800, HTTP/1.1 | asks for a page of 1 MiB, reads nothing | nothing |

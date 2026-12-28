@@ -166,19 +166,22 @@ h2_response_fields_trailers_and_overflow :: proc(t: ^testing.T) {
 h2_response_head_check_refuses_a_head_past_the_bounds :: proc(t: ^testing.T) {
 	d := new(H2_Driver)
 	defer free(d)
-	fields: [4]hpack.Field
-	names: [36]u8
+	d.allocator = context.allocator
 	head := http.Response_Head{status = .OK, headers = {{"x-a", "1"}}, content_length = 0}
 	roomy := H2_Limits{header_fields = 128, header_list_bytes = 16384}
+	many: [128]http.Header
 
-	d.fields, d.names, d.limits = fields[:], names[:], roomy
+	for &header in many {
+		header = {"x-a", "1"}
+	}
+
+	d.limits = roomy
 	testing.expect_value(t, h2_response_head_check(d, head, "GET"), nil)
-	d.fields = fields[:3]
-	testing.expect_value(t, h2_response_head_check(d, head, "GET"), Error(.Capacity))
-	d.fields, d.names = fields[:], names[:35]
-	testing.expect_value(t, h2_response_head_check(d, head, "GET"), Error(.Capacity))
+	most := http.Response_Head{status = .OK, headers = many[:125], content_length = 0}
+	testing.expect_value(t, h2_response_head_check(d, most, "GET"), nil)
+	most.headers = many[:]
+	testing.expect_value(t, h2_response_head_check(d, most, "GET"), Error(.Capacity))
 
-	d.names = names[:]
 	d.limits.header_fields = 4
 	testing.expect_value(t, h2_response_head_check(d, head, "GET"), nil)
 	d.limits.header_fields = 3
@@ -1160,8 +1163,6 @@ H2_Queued :: struct {
 	s:         ^H2_Server,
 	peer:      H2_Pool_Peer,
 	wire:      [dynamic]u8,
-	fields:    []hpack.Field,
-	names:     []u8,
 	streams:   [3]^H2_Server_Stream,
 	exchanges: [3]^Exchange_Body,
 }
@@ -1200,9 +1201,6 @@ h2_queued_init :: proc(q: ^H2_Queued) {
 	}
 	assert(http2.connection_init(&s._driver.engine, config, options, heap) == nil)
 	h2_test_sink_attach(&s._driver.engine, &q.sink)
-	q.fields = make([]hpack.Field, 32, heap)
-	q.names = make([]u8, 4096, heap)
-	s._driver.fields, s._driver.names = q.fields, q.names
 
 	q.wire = make([dynamic]u8, heap)
 	q.peer.out.allocator, q.peer.inbox.allocator = heap, heap
@@ -1274,8 +1272,6 @@ h2_queued_destroy :: proc(q: ^H2_Queued) {
 	}
 	delete(q.s._requests, heap)
 	h2_test_server_free(q.s, heap)
-	delete(q.fields, heap)
-	delete(q.names, heap)
 	delete(q.wire)
 	delete(q.peer.out)
 	delete(q.peer.inbox)
@@ -1680,11 +1676,6 @@ h2_server_sends_no_data_on_a_head_response :: proc(t: ^testing.T) {
 	sink: H2_Test_Sink
 	h2_test_sink_attach(&s._driver.engine, &sink)
 	defer assert(http2.connection_destroy(&s._driver.engine) == nil)
-	fields := make([]hpack.Field, 32, heap)
-	names := make([]u8, 4096, heap)
-	defer delete(fields, heap)
-	defer delete(names, heap)
-	s._driver.fields, s._driver.names = fields, names
 
 	wire := make([dynamic]u8, heap)
 	defer delete(wire)
@@ -1809,11 +1800,6 @@ h2_host_cancelled_case :: proc(t: ^testing.T, failed: bool) {
 	sink: H2_Test_Sink
 	h2_test_sink_attach(&s._driver.engine, &sink)
 	defer assert(http2.connection_destroy(&s._driver.engine) == nil)
-	fields := make([]hpack.Field, 32, heap)
-	names := make([]u8, 4096, heap)
-	defer delete(fields, heap)
-	defer delete(names, heap)
-	s._driver.fields, s._driver.names = fields, names
 
 	wire := make([dynamic]u8, heap)
 	defer delete(wire)
@@ -2006,8 +1992,6 @@ H2_One :: struct {
 	x:      ^Exchange_Body,
 	peer:   H2_Pool_Peer,
 	wire:   [dynamic]u8,
-	fields: []hpack.Field,
-	names:  []u8,
 }
 
 h2_one_init :: proc(
@@ -2049,9 +2033,6 @@ h2_one_init :: proc(
 	s._driver.scope = scope
 	assert(http2.connection_init(&s._driver.engine, config, options, heap) == nil)
 	h2_test_sink_attach(&s._driver.engine, &o.sink)
-	o.fields = make([]hpack.Field, 32, heap)
-	o.names = make([]u8, 4096, heap)
-	s._driver.fields, s._driver.names = o.fields, o.names
 
 	o.wire = make([dynamic]u8, heap)
 	o.peer.out.allocator, o.peer.inbox.allocator = heap, heap
@@ -2101,8 +2082,6 @@ h2_one_destroy :: proc(o: ^H2_One) {
 	h2_test_stream_free(o.st, heap)
 	delete(o.s._requests, heap)
 	h2_test_server_free(o.s, heap)
-	delete(o.fields, heap)
-	delete(o.names, heap)
 	delete(o.wire)
 	delete(o.peer.out)
 	delete(o.peer.inbox)
@@ -3060,34 +3039,68 @@ h2_driver_ingress_is_taken_per_read_and_given_back_zeroed :: proc(t: ^testing.T)
 }
 
 @(test)
-h2_driver_response_fields_grow_to_their_bounds :: proc(t: ^testing.T) {
+h2_an_ordinary_head_takes_no_memory :: proc(t: ^testing.T) {
 	d := H2_Driver {
-		allocator  = context.allocator,
-		fields_max = 40,
-		names_max  = 4096,
+		allocator = mem.Allocator{coding_test_refusing_allocator, nil},
+		limits    = {header_fields = 128, header_list_bytes = 16384},
 	}
-	d.fields = make([]hpack.Field, 4)
-	d.names = make([]u8, 32)
-	defer delete(d.fields)
-	defer delete(d.names)
-	headers := make([]http.Header, 30)
-	defer delete(headers)
-	for &h in headers {
-		h = {"x-a-long-header-name", "value"}
-	}
-	fields, ok := h2_driver_response_fields(&d, .OK, headers, -1, false)
-	testing.expect(t, ok, "fits once grown")
-	testing.expect_value(t, len(fields), 31)
-	testing.expect(t, len(d.fields) <= d.fields_max && len(d.names) <= d.names_max, "within the bounds")
+	headers: [H2_HEAD_FIELDS]http.Header
 
-	more := make([]http.Header, 50)
-	defer delete(more)
-	for &h in more {
-		h = {"x-a-long-header-name", "value"}
+	for &header in headers {
+		header = {"X-A-Name-Of-Thirty-Two-Octets-Or", "value"}
 	}
-	_, past := h2_driver_response_fields(&d, .OK, more, -1, false)
-	testing.expect(t, !past, "more fields than the bound")
-	testing.expectf(t, len(d.fields) == d.fields_max, "grew to its bound: %d", len(d.fields))
+
+	most := H2_HEAD_FIELDS - H2_HEAD_OWN_FIELDS
+	assert(most * len(headers[0].name) + H2_HEAD_OWN_NAMES <= H2_HEAD_NAMES)
+	head: H2_Head = ---
+	fields, built := h2_driver_response_fields(&d, &head, .OK, headers[:most], 7, true, "GET", H2_DATE_SHAPE)
+	testing.expect(t, built)
+	testing.expect_value(t, len(fields), H2_HEAD_FIELDS)
+	testing.expect_value(t, fields[1].name, "x-a-name-of-thirty-two-octets-or")
+	h2_head_destroy(&head)
+
+	_, more := h2_driver_response_fields(&d, &head, .OK, headers[:most + 1], 7, true)
+	testing.expect(t, !more, "a longer head asks for memory")
+	h2_head_destroy(&head)
+	_, unknown := h2_driver_response_fields(&d, &head, HTTP_Status(42), headers[:1], -1, false)
+	testing.expect(t, !unknown, "no section carries status 42")
+	h2_head_destroy(&head)
+}
+
+@(test)
+h2_a_long_head_takes_what_it_needs_and_gives_it_back :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	d := H2_Driver {
+		allocator = mem.tracking_allocator(&track),
+		limits    = {header_fields = 200, header_list_bytes = 16384},
+	}
+	headers: [150]http.Header
+
+	for &header in headers {
+		header = {"x-a-long-header-name-for-the-lists", "value"}
+	}
+
+	head: H2_Head = ---
+	fields, built := h2_driver_response_fields(&d, &head, .OK, headers[:], -1, false)
+	testing.expect(t, built)
+	testing.expect_value(t, len(fields), 151)
+	testing.expect_value(t, len(head.fields), len(headers) + H2_HEAD_OWN_FIELDS)
+	testing.expect_value(t, len(head.names), len(headers) * len(headers[0].name) + H2_HEAD_OWN_NAMES)
+	testing.expect_value(t, len(track.allocation_map), 2)
+	h2_head_destroy(&head)
+	testing.expect_value(t, track.current_memory_allocated, i64(0))
+
+	for limits in ([]H2_Limits{{header_fields = 128, header_list_bytes = 16384}, {header_fields = 200, header_list_bytes = 4096}}) {
+		d.limits = limits
+		_, past := h2_driver_response_fields(&d, &head, .OK, headers[:], -1, false)
+		testing.expect(t, !past, "more than the limits allow")
+		testing.expect(t, len(head.fields) <= 131 || len(head.names) <= 4096, "no more memory than the limits")
+		h2_head_destroy(&head)
+	}
+
+	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
 
 @(test)
@@ -3106,44 +3119,11 @@ h2_driver_remember_ends_the_connection_when_the_reap_list_cannot_grow :: proc(t:
 	testing.expect_value(t, d.reap_count, 2)
 }
 
-@(test)
-h2_driver_response_fields_refuse_first_and_settle_after :: proc(t: ^testing.T) {
-	d := H2_Driver {
-		allocator  = context.allocator,
-		fields_max = 200,
-		names_max  = 16384,
-	}
-	d.fields = make([]hpack.Field, H2_FIELDS_INITIAL)
-	d.names = make([]u8, H2_NAMES_INITIAL)
-	defer delete(d.fields)
-	defer delete(d.names)
-	headers := make([]http.Header, 150)
-	defer delete(headers)
-	for &h in headers {
-		h = {"x-a-long-header-name-for-the-scratch", "value"}
-	}
-
-	_, refused := h2_driver_response_fields(&d, HTTP_Status(42), headers, -1, false)
-	testing.expect(t, !refused, "no section carries status 42")
-	testing.expect_value(t, len(d.fields), H2_FIELDS_INITIAL)
-	testing.expect_value(t, len(d.names), H2_NAMES_INITIAL)
-
-	fields, built := h2_driver_response_fields(&d, .OK, headers, -1, false)
-	testing.expect(t, built)
-	testing.expect_value(t, len(fields), 151)
-	testing.expect(t, len(d.fields) > H2_FIELDS_KEEP && len(d.names) > H2_NAMES_KEEP, "grown")
-	h2_driver_response_fields_settle(&d)
-	testing.expect_value(t, len(d.fields), H2_FIELDS_INITIAL)
-	testing.expect_value(t, len(d.names), H2_NAMES_INITIAL)
-}
-
 H2_Sched :: struct {
 	r:         Runtime,
 	s:         ^H2_Server,
 	peer:      H2_Pool_Peer,
 	wire:      [dynamic]u8,
-	fields:    []hpack.Field,
-	names:     []u8,
 	answer:    [4]int,
 	chunk:     int,
 	open:      [4]bool,
@@ -3276,9 +3256,6 @@ h2_sched_init :: proc(
 	}
 	assert(http2.connection_init(&d.engine, config, options, heap) == nil)
 	assert(http2.connection_sink(&d.engine, h2_driver_sink, d) == nil)
-	f.fields = make([]hpack.Field, 32, heap)
-	f.names = make([]u8, 4096, heap)
-	d.fields, d.names = f.fields, f.names
 	h2_server_schedule(s)
 
 	f.wire = make([dynamic]u8, heap)
@@ -3332,8 +3309,6 @@ h2_sched_destroy :: proc(f: ^H2_Sched) {
 	delete(s._driver.reap, heap)
 	delete(s._driver.tunnels, heap)
 	free(s, heap)
-	delete(f.fields, heap)
-	delete(f.names, heap)
 	delete(f.wire)
 	delete(f.peer.out)
 	delete(f.peer.inbox)
@@ -4264,8 +4239,6 @@ H2_Credit :: struct {
 	peer:      H2_Pool_Peer,
 	wire:      [dynamic]u8,
 	at:        int,
-	fields:    []hpack.Field,
-	names:     []u8,
 	reap:      [8]u32,
 	streams:   [3]^H2_Server_Stream,
 	exchanges: [3]^Exchange_Body,
@@ -4314,9 +4287,6 @@ h2_credit_init :: proc(
 	assert(http2.connection_init(&s._driver.engine, config, options, heap) == nil)
 	h2_test_sink_attach(&s._driver.engine, &q.sink)
 	q.sink.server = s
-	q.fields = make([]hpack.Field, 32, heap)
-	q.names = make([]u8, 4096, heap)
-	s._driver.fields, s._driver.names = q.fields, q.names
 
 	q.wire = make([dynamic]u8, heap)
 	q.peer.out.allocator, q.peer.inbox.allocator = heap, heap
@@ -4391,8 +4361,6 @@ h2_credit_destroy :: proc(q: ^H2_Credit) {
 	}
 	delete(q.s._requests, heap)
 	h2_test_server_free(q.s, heap)
-	delete(q.fields, heap)
-	delete(q.names, heap)
 	delete(q.wire)
 	delete(q.peer.out)
 	delete(q.peer.inbox)
