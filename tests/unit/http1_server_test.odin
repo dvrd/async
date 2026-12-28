@@ -246,6 +246,8 @@ h1_server_finishes_a_partial_continue_before_the_response :: proc(t: ^testing.T)
 	for commit in Commit {
 		c := new(H1_Server)
 		defer free(c)
+		h1_test_arena(c)
+		defer h1_server_free(c)
 		stream: Stream
 		c._stream = &stream
 		c._self = c
@@ -275,6 +277,7 @@ h1_server_finishes_a_partial_continue_before_the_response :: proc(t: ^testing.T)
 		testing.expectf(t, strings.has_prefix(wire[len(interim) - 7:], "HTTP/1.1 "), "%v: %q", commit, wire)
 		testing.expectf(t, !c._continue && !c._continue_blocked, "%v: the interim's wait ended", commit)
 		if commit == .Respond {
+			h1_unanswer(c)
 			exchange_destroy(&x)
 		}
 	}
@@ -373,6 +376,8 @@ h1_respond_upgrade_needs_an_open_upgrade_request :: proc(t: ^testing.T) {
 		}{.After_Response, .No_Upgrade_Asked}) {
 		c := new(H1_Server)
 		defer free(c)
+		h1_test_arena(c)
+		defer h1_server_free(c)
 		stream: Stream
 		c._stream = &stream
 		c._self = c
@@ -396,15 +401,29 @@ h1_respond_upgrade_needs_an_open_upgrade_request :: proc(t: ^testing.T) {
 		testing.expect(t, c._phase == .Request, "the connection did not switch")
 		if case_ == .After_Response {
 			testing.expectf(t, strings.has_prefix(before, "HTTP/1.1 200 OK\r\n"), "%q", before)
+			h1_unanswer(c)
 			exchange_destroy(&x)
 		}
 	}
+}
+
+h1_test_arena :: proc(c: ^H1_Server) {
+	c._backing = context.allocator
+	assert(h1_arena_begin(c) == nil)
+}
+
+h1_test_submit :: proc(x: ^Exchange_Body, body: string) {
+	chunk, copied := owned.copy_bounded(transmute([]u8)body, len(body))
+	assert(copied == nil)
+	assert(exchange_submit(x, &chunk) == .Accepted)
 }
 
 @(test)
 h1_respond_abandon_drops_the_exchange :: proc(t: ^testing.T) {
 	c := new(H1_Server)
 	defer free(c)
+	h1_test_arena(c)
+	defer h1_server_free(c)
 	stream: Stream
 	c._stream = &stream
 	c._self = c
@@ -421,11 +440,15 @@ h1_respond_abandon_drops_the_exchange :: proc(t: ^testing.T) {
 	defer exchange_destroy(&x)
 	testing.expect_value(t, exchange_respond(&x, {status = .OK, content_length = 100}), nil)
 	testing.expect_value(t, h1_respond(c, &x), nil)
-	body := []u8{'h', 'e', 'l', 'l', 'o'}
-	c._view, c._view_at = body, 2
+	h1_test_submit(&x, "hello")
+	testing.expect(t, h1_response_take(c, &x), "the body was announced")
+	testing.expect_value(t, c._sending, 5)
+	testing.expect_value(t, c._tally.blocks, 2)
+	testing.expect_value(t, h1_respond(c, &x), Error(.Wrong_Phase))
 	testing.expect_value(t, h1_respond_abandon(c), nil)
 	testing.expect(t, c._exchange == nil, "the connection let go of the exchange")
-	testing.expect(t, c._view == nil && c._view_at == 0, "the connection let go of the body bytes")
+	testing.expect(t, c._store == nil && c._sending == 0, "the connection let go of the body bytes")
+	testing.expect_value(t, c._tally.blocks, 1)
 	testing.expect(t, c._out_at == 0 && c._out_used == 0, "nothing of the response is left to write")
 	testing.expect_value(t, h1_respond_abandon(c), Error(.Wrong_Phase))
 }
@@ -469,6 +492,12 @@ h1_respond_grows_the_head_buffer_for_a_long_head :: proc(t: ^testing.T) {
 		defer budget.block_pool_destroy(&buffers)
 		head := make([]u8, REQUEST_BLOCK_BYTES)
 		defer delete(head)
+		blocks: budget.Block_Pool
+		pool := budget.Block_Pool_Config{block_bytes = REQUEST_BLOCK_BYTES, keep = 1, backing = context.allocator}
+		assert(budget.block_pool_init(&blocks, pool) == .None)
+		defer budget.block_pool_destroy(&blocks)
+		assert(budget.arena_init(&c._arena, &blocks) == .None)
+		defer budget.arena_destroy(&c._arena)
 		stream: Stream
 		c._stream = &stream
 		c._self = c
@@ -491,6 +520,7 @@ h1_respond_grows_the_head_buffer_for_a_long_head :: proc(t: ^testing.T) {
 		testing.expectf(t, strings.has_prefix(wire, "HTTP/1.1 200 OK\r\n"), "%q", wire[:min(len(wire), 64)])
 		testing.expect(t, strings.has_suffix(wire, "\r\n\r\n"))
 		testing.expect_value(t, strings.contains(wire, value), len(test.headers) > 0)
+		h1_unanswer(c)
 	}
 
 	refusing := mem.Allocator {
@@ -621,10 +651,19 @@ h1_head_block_goes_back_zeroed :: proc(t: ^testing.T) {
 	h1_head_close(c)
 }
 
+h1_test_bind :: proc(c: ^H1_Server, x: ^Exchange_Body) {
+	store, refused := exchange_store_make(x, &c._arena)
+	assert(refused == nil)
+	c._exchange, c._store = x, store
+	exchange_bind(x, store)
+}
+
 @(test)
-h1_response_take_frames_the_next_chunk_behind_the_head :: proc(t: ^testing.T) {
+h1_response_take_frames_what_waits_behind_the_head :: proc(t: ^testing.T) {
 	c := new(H1_Server)
 	defer free(c)
+	h1_test_arena(c)
+	defer h1_server_free(c)
 	c._out = make([]u8, 32)
 	defer delete(c._out)
 	c._chunked, c._body_allowed = true, true
@@ -633,44 +672,64 @@ h1_response_take_frames_the_next_chunk_behind_the_head :: proc(t: ^testing.T) {
 	testing.expect_value(t, exchange_init(&x, .GET), nil)
 	defer exchange_destroy(&x)
 	testing.expect_value(t, exchange_respond(&x, {status = .OK, content_length = -1}), nil)
-	chunk, copied := owned.copy_bounded(transmute([]u8)string("hello"), 5)
-	testing.expect_value(t, copied, nil)
-	testing.expect_value(t, exchange_submit(&x, &chunk), Exchange_Submit_Result.Accepted)
+	h1_test_submit(&x, "hello")
+	h1_test_bind(c, &x)
+	defer h1_unanswer(c)
+	h1_test_submit(&x, " world")
 
 	c._out_at, c._out_used = 4, 20
-	taken, skipped := h1_response_take(c, &x)
-	testing.expect(t, !taken && !skipped, "nothing taken without room for the size line")
-	testing.expect(t, c._view == nil && c._out_used == 20)
+	testing.expect(t, !h1_response_take(c, &x), "nothing taken without room for the size line")
+	testing.expect(t, c._sending == 0 && c._out_used == 20)
 
 	c._out_used = 8
-	taken, skipped = h1_response_take(c, &x)
-	testing.expect(t, taken && !skipped)
-	testing.expect_value(t, string(c._out[8:c._out_used]), "5\r\n")
-	testing.expect_value(t, string(c._view), "hello")
+	testing.expect(t, h1_response_take(c, &x))
+	testing.expect_value(t, string(c._out[8:c._out_used]), "b\r\n")
+	testing.expect_value(t, c._sending, 11)
 
-	c._view = nil
-	testing.expect(t, exchange_release_body(&x))
+	h1_test_submit(&x, "!")
+	parts: [8][]u8
+	testing.expect_value(t, h1_output_parts(c, parts[:]), 3)
+	testing.expect_value(t, string(parts[1]), "hello")
+	testing.expect_value(t, string(parts[2]), " world")
+	h1_output_advance(c, len(parts[0]) + 8)
+	testing.expect(t, c._out_at == c._out_used && c._sending == 3)
+	testing.expect_value(t, h1_output_parts(c, parts[:]), 1)
+	testing.expect_value(t, string(parts[0]), "rld")
+	h1_output_advance(c, 3)
+	testing.expect(t, c._sending == 0 && c._store.waits == 1, "the later octet needs its own line")
+
 	testing.expect_value(t, exchange_finish(&x), nil)
 	c._out_at, c._out_used = 0, 0
-	taken, skipped = h1_response_take(c, &x)
-	testing.expect(t, taken && !skipped && c._terminal)
+	testing.expect(t, h1_response_take(c, &x) && !c._terminal)
+	testing.expect_value(t, string(c._out[:c._out_used]), "1\r\n")
+	h1_output_advance(c, c._out_used + 1)
+	c._out_at, c._out_used = 0, 0
+	testing.expect(t, h1_response_take(c, &x) && c._terminal)
 	testing.expect_value(t, string(c._out[:c._out_used]), "0\r\n\r\n")
+}
 
-	h := new(H1_Server)
-	defer free(h)
-	h._out = make([]u8, 32)
-	defer delete(h._out)
-	y: Exchange_Body
-	testing.expect_value(t, exchange_init(&y, .GET), nil)
-	defer exchange_destroy(&y)
-	testing.expect_value(t, exchange_respond(&y, {status = .OK, content_length = 5}), nil)
-	body, body_copied := owned.copy_bounded(transmute([]u8)string("hello"), 5)
-	testing.expect_value(t, body_copied, nil)
-	testing.expect_value(t, exchange_submit(&y, &body), Exchange_Submit_Result.Accepted)
-	taken, skipped = h1_response_take(h, &y)
-	testing.expect(t, !taken && skipped && h._view == nil)
-	_, queued := exchange_body(&y)
-	testing.expect(t, !queued, "the chunk was released")
+@(test)
+h1_response_take_drops_a_body_the_answer_may_not_have :: proc(t: ^testing.T) {
+	c := new(H1_Server)
+	defer free(c)
+	h1_test_arena(c)
+	defer h1_server_free(c)
+	c._out = make([]u8, 32)
+	defer delete(c._out)
+
+	x: Exchange_Body
+	testing.expect_value(t, exchange_init(&x, .GET), nil)
+	defer exchange_destroy(&x)
+	testing.expect_value(t, exchange_respond(&x, {status = .OK, content_length = 5}), nil)
+	h1_test_submit(&x, "hello")
+	h1_test_bind(c, &x)
+	defer h1_unanswer(c)
+	testing.expect(t, h1_response_take(c, &x), "the handler has room again")
+	testing.expect(t, c._sending == 0 && c._store.held == 0, "the octets were dropped")
+	parts: [2][]u8
+	testing.expect_value(t, h1_output_parts(c, parts[:]), 0)
+	exchange_store_heard(c._store)
+	testing.expect(t, !h1_response_take(c, &x), "nothing moved since")
 }
 
 @(test)

@@ -503,6 +503,7 @@ h3_bare_listener :: proc(l: ^H3_Server, p: ^Wait_Probe, user: rawptr, handler: H
 
 h3_bare_listener_free :: proc(l: ^H3_Server) {
 	for len(l._records) > 0 {
+		h3_record_closed(l._records[0], true)
 		h3_record_free(l, l._records[0])
 	}
 	delete(l._records)

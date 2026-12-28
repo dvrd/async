@@ -34,6 +34,7 @@ Pool_Server :: struct {
 	read_last:    time.Tick,
 	read_longest: time.Duration,
 	session:   WS_Session,
+	custom: Handler,
 	begun:  bool,
 	begin:  Error,
 	port:   int,
@@ -49,6 +50,9 @@ pool_server_resume :: proc(data: rawptr) -> Resume_Result {
 		handler :: proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result {
 			run := cast(^Pool_Server)user
 			run.worker = posix.pthread_self()
+			if run.custom != nil {
+				return run.custom(request, response, run)
+			}
 			if run.ws {
 				return pool_server_ws(run, request, response)
 			}

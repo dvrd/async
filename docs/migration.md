@@ -92,7 +92,7 @@ A request now takes 4 KB from `request.block`, the pool of HTTP/1.1 and HTTP/2 r
 
 All requests share `request.block` and `request.large`, and nothing said how much of them one connection may hold. 100 HTTP/2 clients that each asked for 100 pages of 30 KB and read none of them stopped a server with a `memory_limit` of 1 GiB for everybody. v0.16.2 has the same hole.
 
-A connection that holds 18 blocks or more now gets another one only while it holds less than half of what is left. The more clients hold on to memory, the less each of them can hold, and a part stays free. A connection that holds more than all that is left loses its newest requests until it fits.
+A connection that holds 20 blocks or more now gets another one only while it holds less than half of what is left. The more clients hold on to memory, the less each of them can hold, and a part stays free. A connection that holds more than all that is left loses its newest requests until it fits.
 
 - **Hosts check:** nothing in code. While a server is short of memory, a client with many requests open can see the newest ones reset: with `REFUSED_STREAM` or `H3_REQUEST_REJECTED` when no handler saw them, so the client may send them again, and with `CANCEL` or `H3_REQUEST_CANCELLED` otherwise. An HTTP/1.1 connection has one request at a time and is closed.
 - For a host that keeps blocks of its own: `arena_init` takes a `Block_Tally`, which counts what several arenas hold together. `block_tally_admits` and `block_tally_excess` are the two rules.
@@ -117,6 +117,21 @@ The body now lies in the 4 KB blocks of its request over HTTP/1.1, HTTP/2 and HT
 - An HTTP/2 DATA frame can now carry a body that lies in several pieces, so frames stay as large as before.
 - Root: `h1_respond_bytes` and `h2_respond_bytes` return only an `Error`; they answer or fail. `server_answer_fill`, `server_answer_release`, `Server_Request._answer` and `Server_Request._owned` are gone. New in `shared:async/budget`: `Arena_Piece`, `Arena_Pieces`, `arena_store` and the `arena_pieces_*` procedures.
 - For a host that drives `shared:async/http/v2` itself: `connection_send_data` takes a `rest`, the pieces that follow `data`, as its last parameter. Without it nothing changes.
+
+### A streamed answer stays in the memory of its request too
+
+An exchange kept up to 64 KB of its answer (`max_retained_bytes`) in ordinary memory, which `memory_limit` does not count. A client could ask for 100 streamed answers over HTTP/2 and read none: 100 such clients took a server with a `memory_limit` of 1 GiB to 1,447 MB and 400 took it to 2,101, while it counted less than 900. Over HTTP/3 it worked as well. v0.16.2 has the same hole.
+
+Once an exchange answers a request it copies each chunk to 4 KB blocks of the request's memory and gives the chunk back at once. A block goes back when its octets left. All of it counts for the rule above. The same clients now take the server from 761 MB to 768 and 786.
+
+- **Hosts check:** `exchange_submit` can say `.Backpressure` while the exchange holds nothing: the server has no block left. A handler that returns `.Waiting` then, as for any `.Backpressure`, is called again when there is memory.
+- `.Limit_Exceeded` now also means that a chunk is larger than one connection could ever hold on this server, about the largest whole answer of the table above. It takes a `max_retained_bytes` of megabytes to get there.
+- A chunk's release callback runs inside `exchange_submit`, once its octets are copied. It ran when they had been sent. Many answers that share one storage each hold their own copy of what waits.
+- An exchange with a `scope` is charged for the blocks its octets take, not for the storage of its chunks. Those it had before it became an answer are charged twice for a moment.
+- `response_send` can fail with `.Capacity` when there is no block for the octets the exchange already has. The exchange stays as it was. One that already answers a request gets `.Wrong_Phase`.
+- An exchange that is not given to a server of this library works as before. Saba's own loops use it that way.
+- The notify of `exchange_notify_set` is also called when a chunk finds no memory.
+- Root: `exchange_body_chunk`, `exchange_take_body` and `exchange_return_body` are gone. `Exchange_Store` and the `exchange_store_*` procedures are new. `h2_server_answer` takes the store, and `h2_server_body_movable` is gone.
 
 ### The server lets go of an exchange its handler is done with
 

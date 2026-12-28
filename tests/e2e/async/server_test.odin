@@ -3228,7 +3228,7 @@ server_http1_sends_nothing_of_a_chunk_its_handler_released :: proc(t: ^testing.T
 	defer delete(v.storage, runtime.heap_allocator())
 	mem.set(raw_data(v.storage), 'A', UV_BYTES)
 	v.handler = uv_handler
-	if !us_start(t, &v.app, &r, {protocols = {.HTTP1}}) {
+	if !us_start(t, &v.app, &r, {protocols = {.HTTP1}, memory_limit = 512 << 20}) {
 		us_stop(t, &v.app)
 		end_runtime(t, &r)
 		return

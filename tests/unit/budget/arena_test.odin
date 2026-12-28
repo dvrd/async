@@ -576,6 +576,115 @@ an_arena_stores_octets_as_pieces_that_fill_its_blocks :: proc(t: ^testing.T) {
 	}
 }
 
+Arena_Test_Piece :: struct {
+	using piece: Arena_Piece,
+	count:       int,
+	mark:        rawptr,
+}
+
+@(test)
+an_arena_leaves_room_for_a_longer_header_before_each_piece :: proc(t: ^testing.T) {
+	ROOM :: 4096 - ARENA_BLOCK_HEADER - size_of(Arena_Test_Piece)
+	f: Arena_Fixture
+	arena_fixture_init(&f)
+	defer arena_fixture_destroy(t, &f)
+	data: [3 * ROOM + 5]u8
+	for &octet, i in data do octet = u8(i * 7 + i / 251)
+	arena: Arena
+	assert(arena_init(&arena, &f.pool) == .None)
+	defer arena_destroy(&arena)
+
+	for _ in 0 ..< 2 {
+		dirt, _ := arena_alloc(&arena, 4 * 4096, 1, false)
+		for &octet in dirt do octet = 0xee
+		arena_clear(&arena)
+		pieces, error := arena_store(&arena, data[:], size_of(Arena_Test_Piece))
+		testing.expect_value(t, error, nil)
+		testing.expect_value(t, arena.stats.blocks, 4)
+		count := 0
+
+		for at := pieces.piece; at != nil; at = at.next {
+			piece := cast(^Arena_Test_Piece)at
+			testing.expect(t, piece.count == 0 && piece.mark == nil, "a header holds what was there before")
+			testing.expect(t, rawptr(raw_data(piece.data)) == rawptr(uintptr(at) + size_of(Arena_Test_Piece)))
+			piece.count, piece.mark = max(int), piece
+			count += 1
+		}
+
+		testing.expect_value(t, count, 4)
+		testing.expect(t, arena_stored_equals(pieces, data[:], 777), "a header lies over octets")
+	}
+}
+
+@(test)
+an_arena_gives_back_the_blocks_before_a_piece :: proc(t: ^testing.T) {
+	SLOTS :: 8
+	region := fixed_region(SLOTS, 4096)
+	defer fixed_region_free(region)
+	pool: Block_Pool
+	assert(block_pool_init_fixed(&pool, region, 4096, SLOTS, nil) == .None)
+	defer block_pool_destroy(&pool)
+	root, refused := create_root({bytes = 64 * 4096})
+	assert(refused == .None)
+	defer release_scope(&root)
+	tally: Block_Tally
+	arena: Arena
+	assert(arena_init(&arena, &pool, root, tally = &tally) == .None)
+	defer arena_destroy(&arena)
+	data: [SLOTS * 4000]u8
+	for &octet, i in data do octet = u8(i * 7 + i / 251)
+	pieces, error := arena_store(&arena, data[:])
+	testing.expect_value(t, error, nil)
+	held := SLOTS
+
+	for gone in ([4]int{0, 1, 3, 3}) {
+		for _ in 0 ..< gone {
+			arena_pieces_skip(&pieces, len(arena_pieces_part(pieces)))
+			held -= 1
+		}
+
+		arena_wipe(&arena, pieces.piece)
+		arena_release_before(&arena, pieces.piece)
+		testing.expect_value(t, arena.stats.blocks, held)
+		testing.expect_value(t, tally, Block_Tally{ blocks = held })
+		testing.expect_value(t, block_pool_out(&pool), held)
+		testing.expect_value(t, usage(root).used.bytes, u64(held * 4096))
+		at := len(data) - arena_pieces_left(pieces, max(int))
+		testing.expect(t, arena_stored_equals(pieces, data[at:], 777), "octets that stay were touched")
+	}
+
+	testing.expect_value(t, held, 1)
+	more, stored := arena_store(&arena, data[:3 * 4000])
+	testing.expect(t, stored == nil && arena_stored_equals(more, data[:3 * 4000], 777), "it stores no more")
+	testing.expect(t, arena_stored_equals(pieces, data[len(data) - arena_pieces_left(pieces, max(int)):], 777))
+}
+
+@(test)
+an_arena_wipes_only_the_blocks_before_a_piece :: proc(t: ^testing.T) {
+	f: Arena_Fixture
+	arena_fixture_init(&f)
+	defer arena_fixture_destroy(t, &f)
+	arena: Arena
+	assert(arena_init(&arena, &f.pool) == .None)
+	defer arena_destroy(&arena)
+	data: [5 * 4000]u8
+	for &octet in data do octet = 0xa5
+	stored, error := arena_store(&arena, data[:])
+	testing.expect_value(t, error, nil)
+	parts: [5][]u8
+	testing.expect_value(t, arena_pieces_parts(stored, parts[:]), 5)
+	keep := stored
+
+	for wiped in 1 ..= 3 {
+		arena_pieces_skip(&keep, len(arena_pieces_part(keep)))
+		arena_wipe(&arena, keep.piece)
+
+		for part, i in parts {
+			for octet in part do assert(octet == (0 if i < wiped else 0xa5))
+		}
+	}
+}
+
 @(test)
 an_arena_that_cannot_store_all_keeps_nothing_of_it :: proc(t: ^testing.T) {
 	SLOTS :: 6
@@ -642,6 +751,18 @@ stored_octets_can_be_skipped_and_counted_without_changing_them :: proc(t: ^testi
 	testing.expect_value(t, arena_pieces_parts(stored, few[:]), 2)
 	testing.expect_value(t, len(few[0]) + len(few[1]), 2 * (4096 - ARENA_BLOCK_HEADER - size_of(Arena_Piece)))
 	testing.expect_value(t, arena_pieces_parts(stored, nil), 0)
+
+	for most in ([6]int{0, 1, 4007, 4008, 4009, 19_999}) {
+		parts: [16][]u8
+		left := data[:most]
+
+		for part in parts[:arena_pieces_parts(stored, parts[:], most)] {
+			testing.expectf(t, len(part) > 0 && string(part) == string(left[:len(part)]), "%d: other octets", most)
+			left = left[len(part):]
+		}
+
+		testing.expectf(t, len(left) == 0, "%d octets are missing of %d", len(left), most)
+	}
 }
 
 arena_parts_equal :: proc(pieces: Arena_Pieces, data: []u8) -> bool {

@@ -80,8 +80,9 @@ arena_clear :: proc(arena: ^Arena) {
 	arena_release_after(arena, nil)
 }
 
-arena_wipe :: proc(arena: ^Arena) {
+arena_wipe :: proc(arena: ^Arena, until: rawptr = nil) {
 	for block := arena.first; block != nil; block = block.next {
+		if until != nil && arena_block_holds(block, until) do break
 		end := arena.offset if block == arena.current else block.bytes
 
 		assert(end >= ARENA_BLOCK_HEADER)
@@ -90,6 +91,12 @@ arena_wipe :: proc(arena: ^Arena) {
 		sanitizer.address_unpoison(used)
 		mem.zero_slice(used)
 	}
+}
+
+arena_block_holds :: proc(block: ^Arena_Block, memory: rawptr) -> bool {
+	at, start := uintptr(memory), uintptr(block)
+
+	return at >= start && at - start < uintptr(block.bytes)
 }
 
 arena_unseed :: proc(arena: ^Arena) -> [^]u8 {
@@ -216,9 +223,17 @@ Arena_Pieces :: struct {
 
 ARENA_PIECE_LEAST :: 1024
 
-arena_store :: proc(arena: ^Arena, data: []u8) -> (pieces: Arena_Pieces, error: Error) {
+arena_store :: proc(
+	arena: ^Arena,
+	data: []u8,
+	header: int = size_of(Arena_Piece),
+) -> (
+	pieces: Arena_Pieces,
+	error: Error,
+) {
+	assert(header >= size_of(Arena_Piece) && header % align_of(Arena_Piece) == 0)
 	block_bytes := arena.pool.block_bytes
-	room := block_bytes - ARENA_BLOCK_HEADER - size_of(Arena_Piece)
+	room := block_bytes - ARENA_BLOCK_HEADER - header
 	assert(room >= ARENA_PIECE_LEAST)
 	mark, limit := arena_mark(arena), arena.limit_bytes
 	left, link := data, &pieces.piece
@@ -227,11 +242,7 @@ arena_store :: proc(arena: ^Arena, data: []u8) -> (pieces: Arena_Pieces, error: 
 
 	for len(left) > 0 {
 		least := len(left) if len(left) <= room else ARENA_PIECE_LEAST
-		storage, failed := arena_alloc_rest(
-			arena,
-			size_of(Arena_Piece) + least,
-			align_of(Arena_Piece),
-		)
+		storage, failed := arena_alloc_rest(arena, header + least, align_of(Arena_Piece))
 
 		if failed != nil {
 			arena_rewind(arena, mark)
@@ -239,10 +250,10 @@ arena_store :: proc(arena: ^Arena, data: []u8) -> (pieces: Arena_Pieces, error: 
 			return {}, failed
 		}
 
-		size := min(len(storage), size_of(Arena_Piece) + len(left))
-		storage = arena_trim(arena, storage, size)
+		storage = arena_trim(arena, storage, min(len(storage), header + len(left)))
+		mem.zero_slice(storage[:header])
 		piece := cast(^Arena_Piece)raw_data(storage)
-		piece^ = { data = storage[size_of(Arena_Piece):] }
+		piece.data = storage[header:]
 		left = left[copy(piece.data, left):]
 		link^ = piece
 		link = &piece.next
@@ -278,11 +289,19 @@ arena_pieces_skip :: proc(pieces: ^Arena_Pieces, octets: int) {
 	assert(pieces.piece != nil || pieces.offset == 0, "no more can be skipped than is left")
 }
 
-arena_pieces_parts :: proc(pieces: Arena_Pieces, parts: [][]u8) -> (count: int) {
-	at := pieces
+arena_pieces_parts :: proc(
+	pieces: Arena_Pieces,
+	parts: [][]u8,
+	most: int = max(int),
+) -> (
+	count: int,
+) {
+	at, left := pieces, most
 
-	for at.piece != nil && count < len(parts) {
-		parts[count] = arena_pieces_part(at)
+	for at.piece != nil && count < len(parts) && left > 0 {
+		part := arena_pieces_part(at)
+		parts[count] = part[:min(len(part), left)]
+		left -= len(parts[count])
 		at = { piece = at.piece.next }
 		count += 1
 	}
@@ -431,17 +450,37 @@ arena_refused :: proc(arena: ^Arena, error: Scope_Error) {
 }
 
 arena_release_after :: proc(arena: ^Arena, keep: ^Arena_Block) {
-	block: ^Arena_Block
+	given: ^Arena_Block
 
 	if keep == nil {
-		block = arena.first
+		given = arena.first
 		arena.first, arena.current, arena.offset, arena.last = nil, nil, 0, nil
 	} else {
-		block = keep.next
+		given = keep.next
 		keep.next = nil
 	}
 
-	pool := arena.pool
+	arena_give(arena, given)
+}
+
+arena_release_before :: proc(arena: ^Arena, memory: rawptr) {
+	prior: ^Arena_Block
+	keep := arena.first
+
+	for !arena_block_holds(keep, memory) {
+		prior, keep = keep, keep.next
+		assert(keep != nil, "only memory of the arena can keep a block")
+	}
+
+	if prior == nil do return
+	given := arena.first
+	prior.next = nil
+	arena.first = keep
+	arena_give(arena, given)
+}
+
+arena_give :: proc(arena: ^Arena, given: ^Arena_Block) {
+	block, pool := given, arena.pool
 	refund := 0
 
 	for block != nil {

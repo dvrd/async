@@ -945,6 +945,10 @@ h3_server_resume :: proc(l: ^H3_Server) -> Resume_Result {
 	}
 
 	for rec in l._records {
+		if rec.wake_at == {} && exchange_store_starved(rec.store) {
+			rec.wake_at = deadline_after(l._runtime, EXCHANGE_STORE_RETRY)
+		}
+
 		if rec.wake_at != {} {
 			left := h3_deadline_left(l._runtime, rec.wake_at)
 
@@ -1325,7 +1329,7 @@ h3_respond :: proc(l: ^H3_Server, id: H3_Stream_Id, x: ^Exchange_Body) -> Error 
 		return .Wrong_Phase
 	}
 
-	if x.state != .Producing && x.state != .Finishing {
+	if !exchange_bindable(x) {
 		return .Wrong_Phase
 	}
 
@@ -1351,11 +1355,17 @@ h3_respond :: proc(l: ^H3_Server, id: H3_Stream_Id, x: ^Exchange_Body) -> Error 
 		return built
 	}
 
-	rec.exchange = x
+	store, refused := exchange_store_make(x, &rec._arena)
+
+	if refused != nil {
+		return .Capacity
+	}
+
+	rec.exchange, rec.store = x, store
 	rec.status = head.status
 	rec.answered = true
-	rec.offset = 0
 	h3_record_mark(rec)
+	exchange_bind(x, store)
 
 	return {}
 }
@@ -1745,7 +1755,7 @@ H3_Record :: struct {
 	answered:            bool,
 	ready:               bool,
 	exchange:            ^Exchange_Body,
-	offset:              int,
+	store:               ^Exchange_Store,
 	tunnel:              bool,
 	view:                H3_Server_Tunnel,
 	step:                H3_Server_Tunnel_Step,
@@ -2206,8 +2216,17 @@ h3_record_closed :: proc(rec: ^H3_Record, reset: bool) {
 
 	rec.capsule = nil
 	rec.connect = nil
-	rec.exchange = nil
 	rec.dirty = true
+	h3_record_unanswer(rec)
+}
+
+h3_record_unanswer :: proc(rec: ^H3_Record) {
+	if x := rec.exchange; x != nil {
+		exchange_unbind(x)
+		rec.exchange = nil
+	}
+
+	exchange_store_end(rec.store)
 }
 
 h3_record_free :: proc(l: ^H3_Server, rec: ^H3_Record) {
@@ -2233,6 +2252,7 @@ h3_record_release :: proc(l: ^H3_Server, rec: ^H3_Record) {
 		deferred_destroy(&rec.deferred)
 	}
 
+	assert(rec.store == nil || rec.store.arena.pool == nil, "an answer outlives its request")
 	http3.held_memory_give(&rec.held)
 	h3_record_arena_free(rec)
 }
@@ -2377,6 +2397,7 @@ h3_record_run :: proc(l: ^H3_Server, rec: ^H3_Record) {
 	for call in 0 ..< H3_HANDLER_YIELDS {
 		outer, frees := l._handling, l._frees
 		l._handling = rec
+		exchange_store_heard(rec.store)
 		result := l._handler(l, &rec.request, l._user)
 		l._handling = outer if l._frees == frees else nil
 
@@ -2387,6 +2408,7 @@ h3_record_run :: proc(l: ^H3_Server, rec: ^H3_Record) {
 			if !rec.request.closed && !rec.whole {
 				rec.abandoned = true
 				rec.exchange = nil
+				h3_record_unanswer(rec)
 			}
 
 			return
@@ -2464,13 +2486,7 @@ h3_exchange_moved :: proc(rec: ^H3_Record) -> bool {
 		return false
 	}
 
-	if x.state != .Producing {
-		return true
-	}
-
-	_, have := exchange_body(x)
-
-	return have
+	return x.state != .Producing || rec.store.room || exchange_store_waits(rec.store)
 }
 
 H3_Handler_Table :: struct {
@@ -2658,7 +2674,7 @@ h3_on_request :: proc(
 	}
 
 	if r.refusal != {} {
-		rec.exchange = nil
+		h3_record_unanswer(rec)
 		response^ = { status = r.refusal }
 		return .Ready
 	}
@@ -2774,35 +2790,21 @@ h3_stream_next :: proc(data: rawptr, dst: []u8) -> (int, http3.Stream_Status) {
 		return 0, .Failed
 	}
 
-	for {
-		body, have := exchange_body(x)
+	n := exchange_store_read(rec.store, dst)
 
-		if !have {
-			break
-		}
-
-		if len(body) > rec.offset {
-			n := copy(dst, body[rec.offset:])
-			rec.offset += n
-			if rec.offset == len(body) {
-				rec.offset = 0
-				_ = exchange_release_body(x)
-				rec.dirty = true
-			}
-
-			rec.drained = false
-			h3_record_mark(rec)
-			return n, .Chunk
-		}
-
-		rec.offset = 0
-		_ = exchange_release_body(x)
+	if rec.store.room {
 		rec.dirty = true
+	}
+
+	if n > 0 {
+		rec.drained = false
+		h3_record_mark(rec)
+		return n, .Chunk
 	}
 
 	if x.state == .Finishing {
 		_ = exchange_complete(x)
-		rec.exchange = nil
+		h3_record_unanswer(rec)
 		rec.dirty = true
 		rec.drained = false
 		return 0, .Done
@@ -2814,8 +2816,7 @@ h3_stream_next :: proc(data: rawptr, dst: []u8) -> (int, http3.Stream_Status) {
 }
 
 h3_stream_drop :: proc(data: rawptr) {
-	rec := cast(^H3_Record)data
-	rec.exchange = nil
+	h3_record_unanswer(cast(^H3_Record)data)
 }
 
 h3_duplex_resume :: proc(data: rawptr, endpoint: ^http3.Connect_Stream) -> http3.Duplex_Status {

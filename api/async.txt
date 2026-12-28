@@ -1232,6 +1232,10 @@ internal	Budget_Arena_Guard.arena	field	^Arena
 internal	Budget_Arena_Guard.check	field	proc(guard: ^Arena_Guard) -> bool
 internal	Budget_Arena_Guard.user	field	rawptr
 internal	Budget_Arena_Guard.serial	field	u64
+internal	Budget_Arena_Mark	alias	budget.Arena_Mark
+internal	Budget_Arena_Mark	target	struct
+internal	Budget_Arena_Mark.block	field	^Arena_Block
+internal	Budget_Arena_Mark.offset	field	int
 internal	Budget_Arena_Piece	alias	budget.Arena_Piece
 internal	Budget_Arena_Piece	target	struct
 internal	Budget_Arena_Piece.next	field	^Arena_Piece
@@ -1599,6 +1603,8 @@ internal	Deferred_State.completed	field	bool
 internal	Deferred_State.references	field	int
 internal	EXCHANGE_DEFAULT_CHUNK_CAPACITY	const	untyped integer
 internal	EXCHANGE_DEFAULT_MAX_RETAINED_BYTES	const	untyped integer
+internal	EXCHANGE_STORE_NEIGHBOR_BLOCKS	const	untyped integer
+internal	EXCHANGE_STORE_RETRY	const	type_of(time.Millisecond)
 internal	Exchange_Backing	alias	budget.Chunk_Backing
 internal	Exchange_Backing	target	struct
 internal	Exchange_Backing.allocator	field	mem.Allocator
@@ -1608,6 +1614,24 @@ internal	Exchange_Chunk_Admission	struct	struct
 internal	Exchange_Chunk_Admission.lease	field	budget.Lease
 internal	Exchange_Chunk_Admission.previous	field	budget.Scope
 internal	Exchange_Notify	type	#type proc(user: rawptr)
+internal	Exchange_Piece	struct	struct
+internal	Exchange_Piece.piece	field	using budget.Arena_Piece
+internal	Exchange_Piece.store	field	^Exchange_Store
+internal	Exchange_Piece.frames	field	i32
+internal	Exchange_Piece.ends_chunk	field	bool
+internal	Exchange_Store	struct	struct
+internal	Exchange_Store.arena	field	budget.Arena
+internal	Exchange_Store.oldest	field	^Exchange_Piece
+internal	Exchange_Store.newest	field	^Exchange_Piece
+internal	Exchange_Store.unsent	field	budget.Arena_Pieces
+internal	Exchange_Store.waits	field	int
+internal	Exchange_Store.held	field	int
+internal	Exchange_Store.most	field	int
+internal	Exchange_Store.chunks	field	int
+internal	Exchange_Store.room	field	bool
+internal	Exchange_Store.refused	field	bool
+internal	Exchange_Store.ended	field	bool
+internal	Exchange_Store.owner	field	rawptr
 internal	H1_Body_Framing	enum	enum u8
 internal	H1_Body_Framing.None	member	-
 internal	H1_Body_Framing.Length	member	-
@@ -2101,8 +2125,8 @@ internal	H2_Server_Stream.pieces	field	budget.Arena_Pieces
 internal	H2_Server_Stream.trailer_storage	field	[]u8
 internal	H2_Server_Stream.binding	field	Budget_Binding
 internal	H2_Server_Stream.exchange	field	^Exchange_Body
+internal	H2_Server_Stream.store	field	^Exchange_Store
 internal	H2_Server_Stream.answered	field	bool
-internal	H2_Server_Stream.offset	field	int
 internal	H2_Server_Stream.sent	field	i64
 internal	H2_Server_Stream.response_trailers	field	[]http.Header
 internal	H2_Server_Stream.response_trailer_storage	field	[]u8
@@ -2649,7 +2673,7 @@ internal	H3_Record.status	field	HTTP_Status
 internal	H3_Record.answered	field	bool
 internal	H3_Record.ready	field	bool
 internal	H3_Record.exchange	field	^Exchange_Body
-internal	H3_Record.offset	field	int
+internal	H3_Record.store	field	^Exchange_Store
 internal	H3_Record.tunnel	field	bool
 internal	H3_Record.view	field	H3_Server_Tunnel
 internal	H3_Record.step	field	H3_Server_Tunnel_Step
@@ -3900,8 +3924,9 @@ internal	exchange_active	proc	proc(exchange: ^Exchange_Body) -> bool
 internal	exchange_admission_error	proc	proc(item: ^Exchange_Body) -> budget.Scope_Error
 internal	exchange_admit_backing	proc	proc(item: ^Exchange_Body, chunk: ^owned.Chunk, backing: Exchange_Backing) -> (Exchange_Chunk_Admission, Exchange_Submit_Result)
 internal	exchange_allocate_slice	proc	proc(item: ^Exchange_Body, $T: typeid, count: int) -> ([]T, Error)
+internal	exchange_bind	proc	proc(exchange: ^Exchange_Body, store: ^Exchange_Store)
+internal	exchange_bindable	proc	proc(exchange: ^Exchange_Body) -> bool
 internal	exchange_body	proc	proc(exchange: ^Exchange_Body) -> ([]u8, bool)
-internal	exchange_body_chunk	proc	proc(exchange: ^Exchange_Body) -> (^owned.Chunk, bool)
 internal	exchange_cancel	proc	proc(exchange: ^Exchange_Body) -> bool
 internal	exchange_complete	proc	proc(exchange: ^Exchange_Body) -> Error
 internal	exchange_fail	proc	proc(exchange: ^Exchange_Body, reason: Error) -> bool
@@ -3914,10 +3939,24 @@ internal	exchange_release_body	proc	proc(exchange: ^Exchange_Body) -> bool
 internal	exchange_release_storage	proc	proc(exchange: ^Exchange_Body)
 internal	exchange_resource_error	proc	proc(error: budget.Error) -> Error
 internal	exchange_retained_bytes	proc	proc(exchange: ^Exchange_Body) -> int
-internal	exchange_return_body	proc	proc(exchange: ^Exchange_Body, source: ^owned.Chunk, charge: budget.Lease)
 internal	exchange_serving	proc	proc(exchange: ^Exchange_Body) -> bool
+internal	exchange_store_add	proc	proc(store: ^Exchange_Store, data: []u8) -> budget.Error
+internal	exchange_store_end	proc	proc(store: ^Exchange_Store)
+internal	exchange_store_fill	proc	proc(store: ^Exchange_Store, exchange: ^Exchange_Body, request: ^budget.Arena) -> budget.Error
+internal	exchange_store_frame_left	proc	proc(piece: ^Exchange_Piece)
+internal	exchange_store_heard	proc	proc(store: ^Exchange_Store)
+internal	exchange_store_make	proc	proc(exchange: ^Exchange_Body, request: ^budget.Arena, owner: rawptr = nil) -> (^Exchange_Store, budget.Error)
+internal	exchange_store_most	proc	proc(pool: ^budget.Block_Pool) -> int
+internal	exchange_store_read	proc	proc(store: ^Exchange_Store, to: []u8) -> int
+internal	exchange_store_sent	proc	proc(store: ^Exchange_Store, octets: int)
+internal	exchange_store_settle	proc	proc(store: ^Exchange_Store)
+internal	exchange_store_skip	proc	proc(store: ^Exchange_Store, octets: int)
+internal	exchange_store_starved	proc	proc(store: ^Exchange_Store) -> bool
+internal	exchange_store_undo	proc	proc(store: ^Exchange_Store, request: ^budget.Arena, mark: budget.Arena_Mark)
+internal	exchange_store_waits	proc	proc(store: ^Exchange_Store) -> bool
 internal	exchange_submit_backing	proc	proc(exchange: ^Exchange_Body, chunk: ^owned.Chunk, backing: Exchange_Backing) -> Exchange_Submit_Result
-internal	exchange_take_body	proc	proc(exchange: ^Exchange_Body, destination: ^owned.Chunk) -> (charge: budget.Lease, ok: bool)
+internal	exchange_submit_copy	proc	proc(exchange: ^Exchange_Body, chunk: ^owned.Chunk, backing: Exchange_Backing) -> Exchange_Submit_Result
+internal	exchange_unbind	proc	proc(exchange: ^Exchange_Body)
 internal	finish_connect	alias	rt.finish_connect
 internal	finish_connect	target	proc(connecting: Connecting_Socket, deadline: Deadline = {}) -> (Socket, Error)
 internal	finish_dns	alias	rt.finish_dns
@@ -4031,7 +4070,7 @@ internal	h1_response_expired	proc	proc(c: ^H1_Server) -> (result: Resume_Result,
 internal	h1_response_min_rate	proc	proc(c: ^H1_Server, rate: int) -> Error
 internal	h1_response_pump	proc	proc(c: ^H1_Server) -> (progress: bool, error: Error)
 internal	h1_response_switches	proc	proc(headers: []http.Header) -> bool
-internal	h1_response_take	proc	proc(c: ^H1_Server, x: ^Exchange_Body) -> (taken, skipped: bool)
+internal	h1_response_take	proc	proc(c: ^H1_Server, x: ^Exchange_Body) -> bool
 internal	h1_seed_give	proc	proc(c: ^H1_Server)
 internal	h1_seed_kept	proc	proc(c: ^H1_Server) -> bool
 internal	h1_send_step	proc	proc(c: ^H1_Server) -> (result: Resume_Result, more: bool)
@@ -4068,6 +4107,7 @@ internal	h1_transfer_progress	proc	proc(t: ^H1_Transfer, count: int, rate: i64)
 internal	h1_transfer_rate	proc	proc(c: ^H1_Server, override: int) -> i64
 internal	h1_transfer_resume	proc	proc(c: ^H1_Server, t: ^H1_Transfer)
 internal	h1_transfer_wait	proc	proc(c: ^H1_Server, t: ^H1_Transfer, rate: i64) -> Deadline
+internal	h1_unanswer	proc	proc(c: ^H1_Server)
 internal	h1_write_begin	proc	proc(c: ^H1_Server)
 internal	h1_write_progress	proc	proc(c: ^H1_Server)
 internal	h1_write_refused	proc	proc(c: ^H1_Server, error: Error) -> Error
@@ -4230,12 +4270,11 @@ internal	h2_response_fields	proc	proc(fields: []hpack.Field, names: []u8, status
 internal	h2_response_head_check	proc	proc(d: ^H2_Driver, head: http.Response_Head, method: string) -> Error
 internal	h2_response_min_rate	proc	proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> Error
 internal	h2_scope_streams	proc	proc(scope: Budget_Scope, limits: Budget_Limits) -> (streams: u64, managed: bool, ok: bool)
-internal	h2_server_answer	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, x: ^Exchange_Body)
+internal	h2_server_answer	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, x: ^Exchange_Body, store: ^Exchange_Store)
 internal	h2_server_any_request	proc	proc(s: ^H2_Server) -> bool
 internal	h2_server_begin	proc	proc(s: ^H2_Server, task: ^Task, stream: ^Stream, config: H2_Server_Config, handler: H2_Handler, user: rawptr) -> Error
 internal	h2_server_blocks	proc	proc(s: ^H2_Server) -> ^budget.Block_Pool
 internal	h2_server_blocks_destroy	proc	proc(s: ^H2_Server)
-internal	h2_server_body_movable	proc	proc(s: ^H2_Server, chunk: ^owned.Chunk) -> bool
 internal	h2_server_body_rate	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool
 internal	h2_server_body_rated	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool
 internal	h2_server_body_release	proc	proc(storage: []u8, user: rawptr)
@@ -4271,6 +4310,7 @@ internal	h2_server_exchange_moved	proc	proc(user: rawptr)
 internal	h2_server_exchange_ready	proc	proc(st: ^H2_Server_Stream) -> bool
 internal	h2_server_failure	proc	proc(s: ^H2_Server) -> Error
 internal	h2_server_find	proc	proc(s: ^H2_Server, handle: http2.Stream_Handle) -> ^H2_Server_Stream
+internal	h2_server_frame_release	proc	proc(storage: []u8, user: rawptr)
 internal	h2_server_free_slot	proc	proc(s: ^H2_Server) -> int
 internal	h2_server_free_stream	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_has_streams	proc	proc(owner: rawptr) -> bool
@@ -4279,6 +4319,7 @@ internal	h2_server_keep_head	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, hea
 internal	h2_server_mark	proc	proc(st: ^H2_Server_Stream)
 internal	h2_server_newest	proc	proc(s: ^H2_Server) -> ^H2_Server_Stream
 internal	h2_server_next_deadline	proc	proc(s: ^H2_Server) -> Deadline
+internal	h2_server_next_tick	proc	proc(s: ^H2_Server, period: time.Duration) -> Deadline
 internal	h2_server_open	proc	proc(s: ^H2_Server, event: http2.Headers_Event) -> bool
 internal	h2_server_output	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, wait: ^H2_Server_Wait, known: ^http2.Stream_Output = nil) -> bool
 internal	h2_server_output_failed	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, sent: http2.Error)
@@ -4326,6 +4367,7 @@ internal	h2_server_send_head	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, hea
 internal	h2_server_shutdown	proc	proc(s: ^H2_Server, deadline: Deadline)
 internal	h2_server_slot_set	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_slots	proc	proc(s: ^H2_Server) -> []^H2_Server_Stream
+internal	h2_server_starved_wake	proc	proc(s: ^H2_Server)
 internal	h2_server_stats	proc	proc(s: ^H2_Server) -> H2_Server_Stats
 internal	h2_server_step	proc	proc(s: ^H2_Server) -> (result: Resume_Result, more: bool, finished: bool)
 internal	h2_server_stream	proc	proc(s: ^H2_Server, id: H2_Stream_Id) -> (^H2_Server_Stream, Error)
@@ -4478,6 +4520,7 @@ internal	h3_record_release	proc	proc(l: ^H3_Server, rec: ^H3_Record)
 internal	h3_record_request_bytes	proc	proc(config: H3_Server_Config) -> int
 internal	h3_record_run	proc	proc(l: ^H3_Server, rec: ^H3_Record)
 internal	h3_record_trailers	proc	proc(rec: ^H3_Record) -> Error
+internal	h3_record_unanswer	proc	proc(rec: ^H3_Record)
 internal	h3_release_error	proc	proc(l: ^H3_Server, r: ^http3.Server_Request) -> Error
 internal	h3_request_allocator	proc	proc(request: ^H3_Request) -> mem.Allocator
 internal	h3_request_allocator_check	proc	proc(guard: ^Budget_Arena_Guard) -> bool

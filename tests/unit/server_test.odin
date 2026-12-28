@@ -410,6 +410,8 @@ server_taking_back_handler :: proc(r: ^Server_Request, w: ^Server_Response, user
 server_h1_lets_go_of_an_exchange_its_handler_took_back :: proc(t: ^testing.T) {
 	c := new(H1_Server)
 	defer free(c)
+	h1_test_arena(c)
+	defer h1_server_free(c)
 	stream: Stream
 	c._stream, c._self = &stream, c
 	c._out = make([]u8, http_api.MAX_HEADER_SIZE)
@@ -423,7 +425,8 @@ server_h1_lets_go_of_an_exchange_its_handler_took_back :: proc(t: ^testing.T) {
 	testing.expect_value(t, server_h1_handler(c, &c._request, &conn), Resume_Result.Waiting)
 	testing.expect(t, c._exchange == &x && c._out_used > 0, "the head waits for the socket")
 	testing.expect_value(t, server_h1_handler(c, &c._request, &conn), Resume_Result.Done)
-	testing.expect(t, c._exchange == nil, "the connection still uses the exchange")
+	testing.expect(t, c._exchange == nil && c._store == nil, "the connection still uses the exchange")
+	testing.expect_value(t, c._tally.blocks, 1)
 	testing.expect_value(t, c._out_used, 0)
 }
 

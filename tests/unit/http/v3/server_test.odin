@@ -2054,7 +2054,9 @@ h3_a_connection_takes_no_more_than_half_of_the_request_memory_that_is_left :: pr
 		peer.config.request_pool = &pool.pool
 	}
 
-	for want, i in ([4]int{ 39, 26, 18, 17 }) {
+	kept := budget.BLOCK_TALLY_KEPT.blocks - 1
+
+	for want, i in ([4]int{ 39, 26, kept, kept }) {
 		testing.expect_value(t, request_test_fill(peers[i], 200, true), want)
 		testing.expect_value(t, peers[i].request_tally, budget.Block_Tally{ blocks = want })
 	}
@@ -2076,7 +2078,9 @@ h3_a_request_begins_only_when_its_handler_will_find_memory_too :: proc(t: ^testi
 	defer free(s)
 	defer live_slots_free(s)
 	s.config.request_pool = &pool.pool
-	testing.expect_value(t, request_test_fill(s, 32, false), START_REQUEST_STREAMS)
+	most := budget.BLOCK_TALLY_KEPT.blocks / 2
+	testing.expect(t, most >= START_REQUEST_STREAMS, "a connection's first requests have no memory of their own")
+	testing.expect_value(t, request_test_fill(s, 32, false), most)
 
 	handler: budget.Arena
 	assert(live_request_arena(s, &handler))
@@ -2087,12 +2091,12 @@ h3_a_request_begins_only_when_its_handler_will_find_memory_too :: proc(t: ^testi
 	first.dispatched, first.unhandled = true, true
 	testing.expect(t, !live_request_admitted(s, live_in_stream(s, 100)), "a dispatched request waits for its record")
 	first.unhandled = false
-	testing.expect(t, !live_request_admitted(s, live_in_stream(s, 100)), "nine requests hold what a connection may keep")
+	testing.expect(t, !live_request_admitted(s, live_in_stream(s, 100)), "its requests hold what a connection may keep")
 	live_slot_clear(s, first)
-	testing.expect_value(t, s.request_tally, budget.Block_Tally{ blocks = START_REQUEST_STREAMS })
+	testing.expect_value(t, s.request_tally, budget.Block_Tally{ blocks = most })
 	testing.expect(t, !live_request_admitted(s, live_in_stream(s, 100)), "the handler still holds its record")
 	budget.arena_clear(&handler)
-	testing.expect(t, live_request_admitted(s, live_in_stream(s, 100)), "there is room for a ninth request again")
+	testing.expect(t, live_request_admitted(s, live_in_stream(s, 100)), "there is room for one more request again")
 }
 
 @(test)

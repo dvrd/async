@@ -1031,7 +1031,6 @@ h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
 	assert(http2.connection_init(&s._driver.engine, config, options, heap) == nil)
 	sink: H2_Test_Sink
 	h2_test_sink_attach(&s._driver.engine, &sink)
-	defer assert(http2.connection_destroy(&s._driver.engine) == nil)
 
 	wire := make([dynamic]u8, heap)
 	defer delete(wire)
@@ -1081,6 +1080,7 @@ h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
 	streams := make([]^H2_Server_Stream, STREAMS, heap)
 	exchanges := make([]^Exchange_Body, STREAMS, heap)
 	defer {
+		assert(http2.connection_destroy(&s._driver.engine) == nil)
 		for x in exchanges {
 			if x != nil {
 				exchange_destroy(x)
@@ -1090,7 +1090,7 @@ h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
 		delete(exchanges, heap)
 		for st in streams {
 			if st != nil {
-				free(st, heap)
+				h2_test_stream_free(st, heap)
 			}
 		}
 		delete(streams, heap)
@@ -1107,7 +1107,7 @@ h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
 		st := new(H2_Server_Stream, heap)
 		st.server = s
 		st.handle = handles[i]
-		st.exchange = x
+		h2_test_bind(st, x)
 		st.head_sent = true
 		st.input.end = true
 		st.request.method = "GET"
@@ -1245,11 +1245,11 @@ h2_queued_init :: proc(q: ^H2_Queued) {
 			st.deadline = h2_server_stream_deadline(s, st)
 			continue
 		}
-		st.exchange = x
 		assert(exchange_respond(x, {status = .OK, content_length = -1}) == nil)
 		chunk, made := owned.copy_bounded(body, CHUNK, heap)
 		assert(made == nil)
 		assert(exchange_submit(x, &chunk) == .Accepted)
+		h2_test_bind(st, x)
 		assert(http2.connection_send_headers(&s._driver.engine, st.handle, status[:], false) == nil)
 		st.head_sent = true
 	}
@@ -1264,15 +1264,15 @@ h2_queued_init :: proc(q: ^H2_Queued) {
 
 h2_queued_destroy :: proc(q: ^H2_Queued) {
 	heap := runtime.heap_allocator()
+	assert(http2.connection_destroy(&q.s._driver.engine) == nil)
 	for x in q.exchanges {
 		exchange_destroy(x)
 		free(x, heap)
 	}
 	for st in q.streams {
-		free(st, heap)
+		h2_test_stream_free(st, heap)
 	}
 	delete(q.s._requests, heap)
-	assert(http2.connection_destroy(&q.s._driver.engine) == nil)
 	h2_test_server_free(q.s, heap)
 	delete(q.fields, heap)
 	delete(q.names, heap)
@@ -1304,7 +1304,7 @@ h2_server_response_timeout_ends_when_the_handler_answers :: proc(t: ^testing.T) 
 		if answers {
 			assert(exchange_respond(q.exchanges[2], {status = .No_Content, content_length = 0}) == nil)
 			assert(exchange_finish(q.exchanges[2]) == nil)
-			h2_server_answer(s, waiting, q.exchanges[2])
+			h2_test_answer(s, waiting, q.exchanges[2])
 		}
 		h2_server_outputs(s)
 		testing.expectf(t, waiting.head_sent == answers && !waiting.request.closed, "answers %v: head sent %v", answers, waiting.head_sent)
@@ -1728,9 +1728,9 @@ h2_server_sends_no_data_on_a_head_response :: proc(t: ^testing.T) {
 	assert(exchange_finish(x) == nil)
 	st := new(H2_Server_Stream, heap)
 	st.server = s
-	defer free(st, heap)
+	defer h2_test_stream_free(st, heap)
 	st.handle = handle
-	st.exchange = x
+	h2_test_bind(st, x)
 	st.input.end = true
 	st.request.method = "HEAD"
 	streams := []^H2_Server_Stream{st}
@@ -1747,7 +1747,7 @@ h2_server_sends_no_data_on_a_head_response :: proc(t: ^testing.T) {
 	}
 	frames := h2_wire_frames(peer.out[:], heap)
 	defer delete(frames, heap)
-	testing.expectf(t, st.final_sent, "the response did not end: head_sent %v offset %d state %v frames %v", st.head_sent, st.offset, x.state, frames)
+	testing.expectf(t, st.final_sent, "the response did not end: head_sent %v waits %d state %v frames %v", st.head_sent, st.store.waits, x.state, frames)
 	heads, data_with_octets, empty_ends := 0, 0, 0
 	for frame in frames {
 		if frame.stream != 1 {
@@ -1859,9 +1859,9 @@ h2_host_cancelled_case :: proc(t: ^testing.T, failed: bool) {
 		}
 		st := new(H2_Server_Stream, heap)
 		st.server = s
-		defer free(st, heap)
+		defer h2_test_stream_free(st, heap)
 		st.handle = handle
-		st.exchange = x
+		h2_test_bind(st, x)
 		st.input.end = true
 		st.request.method = "GET"
 		s._requests = []^H2_Server_Stream{st}
@@ -2084,7 +2084,7 @@ h2_one_init :: proc(
 	o.st = new(H2_Server_Stream, heap)
 	o.st.server = s
 	o.st.handle = handle
-	o.st.exchange = o.x
+	h2_test_bind(o.st, o.x)
 	o.st.input.end = ended
 	o.st.request.method = "GET"
 	s._requests = make([]^H2_Server_Stream, 1, heap)
@@ -2095,11 +2095,11 @@ h2_one_init :: proc(
 
 h2_one_destroy :: proc(o: ^H2_One) {
 	heap := runtime.heap_allocator()
+	assert(http2.connection_destroy(&o.s._driver.engine) == nil)
 	exchange_destroy(o.x)
 	free(o.x, heap)
-	free(o.st, heap)
+	h2_test_stream_free(o.st, heap)
 	delete(o.s._requests, heap)
-	assert(http2.connection_destroy(&o.s._driver.engine) == nil)
 	h2_test_server_free(o.s, heap)
 	delete(o.fields, heap)
 	delete(o.names, heap)
@@ -2517,13 +2517,14 @@ h2_server_answer_in_a_handler_sets_its_deadline_at_the_visit :: proc(t: ^testing
 		probe := cast(^H2_Answer_Probe)user
 		st := probe.o.st
 		before := st.deadline
-		h2_server_answer(s, st, probe.o.x)
+		h2_test_answer(s, st, probe.o.x)
 		probe.clock, probe.pending = s._driver.clock, st.deadline_pending
 		probe.deadline = st.deadline
 		assert(st.deadline == before)
 		return .Waiting
 	}
-	o.st.exchange = nil
+	exchange_store_end(o.st.store)
+	o.st.exchange, o.st.store, o.x._store = nil, nil, nil
 	assert(exchange_respond(o.x, {status = .OK, content_length = 0}) == nil)
 	d := &o.s._driver
 	d.passing = true
@@ -2710,7 +2711,7 @@ h2_server_stream_records_come_from_blocks_wiped_on_return :: proc(t: ^testing.T)
 	testing.expect_value(t, validated, nil)
 	testing.expect_value(t, h2_server_copy_request(last, summary, REQUEST_BLOCK_BYTES), H2_Copy.Copied)
 	testing.expect_value(t, last.request.headers[0].value, "Bearer secret")
-	last.dirty, last.offset = true, 7
+	last.dirty, last.sent = true, 7
 	block := cast([^]u8)last.arena.first
 	testing.expect(t, last.arena.current == last.arena.first, "the head fits the record's block")
 	used := last.arena.offset
@@ -2733,7 +2734,7 @@ h2_server_stream_records_come_from_blocks_wiped_on_return :: proc(t: ^testing.T)
 
 	again := h2_server_stream_new(s)
 	testing.expect(t, cast([^]u8)again.arena.first == block, "the record comes from the same block")
-	testing.expect(t, !again.dirty && again.offset == 0, "a zero record")
+	testing.expect(t, !again.dirty && again.sent == 0, "a zero record")
 	h2_server_free_stream(s, again)
 }
 
@@ -2785,6 +2786,36 @@ h2_test_server_free :: proc(s: ^H2_Server, allocator: mem.Allocator) {
 	free(s, allocator)
 }
 
+h2_test_store :: proc(st: ^H2_Server_Stream, x: ^Exchange_Body) -> ^Exchange_Store {
+	if st.arena.pool == nil {
+		assert(st.pins == 0)
+		assert(budget.arena_init(&st.arena, h2_server_blocks(st.server)) == .None)
+		st.pins = 1
+	}
+	store, refused := exchange_store_make(x, &st.arena, st)
+	assert(refused == nil)
+	return store
+}
+
+h2_test_answer :: proc(s: ^H2_Server, st: ^H2_Server_Stream, x: ^Exchange_Body) {
+	h2_server_answer(s, st, x, h2_test_store(st, x))
+}
+
+h2_test_bind :: proc(st: ^H2_Server_Stream, x: ^Exchange_Body) {
+	store := h2_test_store(st, x)
+	st.exchange, st.store, x._store = x, store, store
+	for exchange_release_body(x) {}
+}
+
+h2_test_stream_free :: proc(st: ^H2_Server_Stream, allocator: mem.Allocator) {
+	if st.arena.pool != nil {
+		exchange_store_end(st.store)
+		h2_server_stream_unpin(st)
+		assert(st.pins == 0)
+	}
+	free(st, allocator)
+}
+
 h2_test_index :: proc(s: ^H2_Server, by_slot: []^H2_Server_Stream) {
 	s._by_slot = by_slot
 	for st in h2_server_slots(s) {
@@ -2830,92 +2861,6 @@ h2_movable_source :: proc(scope: budget.Scope, size: int) -> H2_Movable_Source {
 h2_movable_source_free :: proc(source: ^H2_Movable_Source) {
 	_ = mem.free_bytes(source.storage, budget.allocator(source.binding))
 	budget.binding_release(&source.binding)
-}
-
-@(test)
-h2_server_body_movable_unscoped_takes_the_servers_allocations :: proc(t: ^testing.T) {
-	s: H2_Server
-	s._driver.allocator = runtime.heap_allocator()
-	s._driver.limits.frame_payload_bytes = 16
-	storage: [32]u8
-	chunk := owned.Chunk {
-		data      = storage[:8],
-		storage   = storage[:16],
-		allocator = runtime.heap_allocator(),
-	}
-	testing.expect(t, h2_server_body_movable(&s, &chunk))
-	chunk.storage = storage[:17]
-	testing.expect(t, !h2_server_body_movable(&s, &chunk))
-	root, rooted := budget.create_root({bytes = 1 << 20})
-	assert(rooted == .None)
-	defer budget.release_scope(&root)
-	source := h2_movable_source(root, 16)
-	defer h2_movable_source_free(&source)
-	managed := owned.Chunk {
-		data      = source.storage[:8],
-		storage   = source.storage,
-		allocator = budget.allocator(source.binding),
-	}
-	testing.expect(t, !h2_server_body_movable(&s, &managed))
-	chunk.storage = storage[:16]
-	chunk.allocator = context.temp_allocator
-	testing.expect(t, !h2_server_body_movable(&s, &chunk))
-	chunk.allocator = {}
-	chunk.release = proc(storage: []u8, user_data: rawptr) {}
-	testing.expect(t, !h2_server_body_movable(&s, &chunk))
-}
-
-@(test)
-h2_server_body_movable_scoped_takes_what_the_connection_covers :: proc(t: ^testing.T) {
-	root, rooted := budget.create_root({bytes = 1 << 20})
-	assert(rooted == .None)
-	defer budget.release_scope(&root)
-	connection, made := budget.create_child(root, {bytes = 1 << 16})
-	assert(made == .None)
-	defer budget.release_scope(&connection)
-	request, child := budget.create_child(connection, {bytes = 1 << 16})
-	assert(child == .None)
-	defer budget.release_scope(&request)
-	sibling, sibling_made := budget.create_child(root, {bytes = 1 << 16})
-	assert(sibling_made == .None)
-	defer budget.release_scope(&sibling)
-	other_root, other_made := budget.create_root({bytes = 1 << 20})
-	assert(other_made == .None)
-	defer budget.release_scope(&other_root)
-
-	s: H2_Server
-	s._driver.allocator = runtime.heap_allocator()
-	s._driver.limits.frame_payload_bytes = 16
-	s._driver.scope = connection
-	Case :: struct {
-		scope:   budget.Scope,
-		size:    int,
-		movable: bool,
-	}
-	cases := []Case {
-		{request, 16, true},
-		{connection, 16, true},
-		{sibling, 16, false},
-		{other_root, 16, false},
-		{request, 32, false},
-	}
-	for c in cases {
-		source := h2_movable_source(c.scope, c.size)
-		chunk := owned.Chunk {
-			data      = source.storage[:8],
-			storage   = source.storage[:16],
-			allocator = budget.allocator(source.binding),
-		}
-		testing.expectf(t, h2_server_body_movable(&s, &chunk) == c.movable, "%v", c)
-		h2_movable_source_free(&source)
-	}
-	storage: [16]u8
-	unmanaged := owned.Chunk {
-		data      = storage[:8],
-		storage   = storage[:],
-		allocator = runtime.heap_allocator(),
-	}
-	testing.expect(t, !h2_server_body_movable(&s, &unmanaged))
 }
 
 @(test)
@@ -3254,7 +3199,7 @@ h2_sched_handler :: proc(server: ^H2_Server, request: ^H2_Request, user: rawptr)
 	if !f.open[i] {
 		assert(exchange_finish(x) == nil)
 	}
-	h2_server_answer(server, st, x)
+	h2_test_answer(server, st, x)
 	return .Waiting
 }
 
@@ -3375,12 +3320,12 @@ h2_sched_destroy :: proc(f: ^H2_Sched) {
 			free(x, heap)
 		}
 	}
+	assert(http2.connection_destroy(&s._driver.engine) == nil)
 	h2_server_blocks_destroy(s)
 	delete(s._requests, heap)
 	delete(s._schedule, heap)
 	delete(s._driver.reap, heap)
 	delete(s._driver.tunnels, heap)
-	assert(http2.connection_destroy(&s._driver.engine) == nil)
 	free(s, heap)
 	delete(f.fields, heap)
 	delete(f.names, heap)
@@ -3970,7 +3915,7 @@ h2_server_lookahead_lifted_by_another_stream_strands_nothing :: proc(t: ^testing
 		assert(exchange_submit(x, &chunk) == .Accepted)
 	}
 	assert(exchange_finish(x) == nil)
-	h2_server_answer(s, second, x)
+	h2_test_answer(s, second, x)
 	for _ in 0 ..< 3 {
 		h2_sched_pass(&f)
 	}
@@ -3997,6 +3942,54 @@ h2_server_lookahead_lifted_by_another_stream_strands_nothing :: proc(t: ^testing
 		second.final_sent && second.sent == 2 * CHUNK,
 		"stream 3's body did not go out whole",
 	)
+}
+
+@(test)
+h2_server_keeps_what_is_on_its_way_after_the_request_is_over :: proc(t: ^testing.T) {
+	CHUNK :: 16384
+	f: H2_Sched
+	f.answer[0], f.chunk, f.open[0] = 3, CHUNK, true
+	h2_sched_init(&f, 1)
+	defer h2_sched_destroy(&f)
+	s, st := f.s, h2_sched_stream(&f, 1)
+	pool := h2_server_blocks(s)
+	h2_sched_pass(&f)
+	testing.expectf(t, st.sent > 0 && st.sent < 3 * CHUNK, "%d octets are on their way", st.sent)
+	held := budget.block_pool_out(pool)
+	testing.expect_value(t, held, s._tally.blocks)
+
+	h2_server_close(s, st, true)
+	h2_sched_pass(&f)
+	testing.expect(t, f.ended[0] && h2_sched_stream(&f, 1) == nil, "the request is over")
+	kept := budget.block_pool_out(pool)
+	testing.expectf(t, kept > 0 && kept <= held, "%d of %d blocks wait for the write", kept, held)
+	testing.expect_value(t, kept, s._tally.blocks)
+
+	h2_pool_drain(&s._driver.engine, &f.peer, 1 << 30)
+	testing.expect_value(t, budget.block_pool_out(pool), 0)
+	testing.expect_value(t, s._tally, budget.Block_Tally{})
+}
+
+@(test)
+h2_server_a_freed_request_is_not_woken_by_its_last_frames :: proc(t: ^testing.T) {
+	CHUNK :: 16384
+	f: H2_Sched
+	f.answer[0], f.chunk, f.open[0] = 3, CHUNK, true
+	h2_sched_init(&f, 1)
+	defer h2_sched_destroy(&f)
+	s, st := f.s, h2_sched_stream(&f, 1)
+	pool := h2_server_blocks(s)
+	h2_sched_pass(&f)
+	testing.expectf(t, st.sent > 0 && st.sent < 3 * CHUNK, "%d octets are on their way", st.sent)
+	h2_server_dirty_remove(s, st)
+
+	s._requests[st.slot] = nil
+	h2_server_free_stream(s, st)
+	testing.expect(t, budget.block_pool_out(pool) > 0, "nothing was on its way")
+	testing.expect(t, f.exchanges[0]._store == nil && f.exchanges[0]._notify == nil, "the exchange was not let go")
+	h2_pool_drain(&s._driver.engine, &f.peer, 1 << 30)
+	testing.expect(t, s._dirty_head == nil && s._dirty_tail == nil, "a request that is gone was woken")
+	testing.expect_value(t, budget.block_pool_out(pool), 0)
 }
 
 @(test)
@@ -4366,7 +4359,7 @@ h2_credit_init :: proc(
 		st.handle = handles[i]
 		st.input.end = true
 		st.request.method = "GET"
-		st.exchange = x
+		h2_test_bind(st, x)
 		assert(http2.connection_send_headers(&s._driver.engine, st.handle, status[:], false) == nil)
 		st.head_sent, st.answered = true, true
 		st.deadline = h2_server_stream_deadline(s, st)
@@ -4383,15 +4376,15 @@ h2_credit_init :: proc(
 
 h2_credit_destroy :: proc(q: ^H2_Credit) {
 	heap := runtime.heap_allocator()
+	assert(http2.connection_destroy(&q.s._driver.engine) == nil)
 	for x in q.exchanges {
 		exchange_destroy(x)
 		free(x, heap)
 	}
 	for st in q.streams {
-		free(st, heap)
+		h2_test_stream_free(st, heap)
 	}
 	delete(q.s._requests, heap)
-	assert(http2.connection_destroy(&q.s._driver.engine) == nil)
 	h2_test_server_free(q.s, heap)
 	delete(q.fields, heap)
 	delete(q.names, heap)
@@ -4655,7 +4648,9 @@ h2_tunnel_keeps_its_pool_turn_across_a_credit_wait :: proc(t: ^testing.T) {
 	d := &s._driver
 	d.hooks.owner, d.hooks.pool_admit = s, h2_server_pool_admit
 	tunneled, first, second := q.streams[0], q.streams[1], q.streams[2]
-	tunneled.exchange = nil
+	tunneled_store, second_store := tunneled.store, second.store
+	defer tunneled.store = tunneled_store
+	tunneled.exchange, tunneled.store = nil, nil
 	state := H2_Tunnel_State {
 		driver = d,
 		handle = tunneled.handle,
@@ -4663,7 +4658,7 @@ h2_tunnel_keeps_its_pool_turn_across_a_credit_wait :: proc(t: ^testing.T) {
 	}
 	tunneled.tunnel = &state
 
-	second.exchange = nil
+	second.exchange, second.store = nil, nil
 	h2_server_outputs(s)
 	assert(http2.connection_flush(&d.engine, 1 << 20).error == nil)
 	testing.expect(t, first.sent > 0, "stream 3 took no chunk")
@@ -4671,7 +4666,7 @@ h2_tunnel_keeps_its_pool_turn_across_a_credit_wait :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2_tunnel_room(&state, true), 0)
 	testing.expect(t, tunneled.pool_wait, "the tunnel does not wait for a chunk")
 	ticket := tunneled.pool_ticket
-	second.exchange = q.exchanges[2]
+	second.exchange, second.store = q.exchanges[2], second_store
 	h2_server_ready(second)
 	h2_server_outputs(s)
 	testing.expect(t, second.pool_wait && second.pool_ticket > ticket, "stream 5 does not wait behind the tunnel")
@@ -5169,6 +5164,56 @@ h2_server_refuses_an_answer_its_blocks_cannot_hold_and_takes_a_shorter_one :: pr
 	testing.expect_value(t, s._tally, budget.Block_Tally{ blocks = 2 })
 }
 
+H2_Refused_Head :: struct {
+	exchanges: [2]Exchange_Body,
+	refused:   Error,
+	blocks:    [2]int,
+	bound:     bool,
+	error:     Error,
+}
+
+h2_refused_head_answers :: proc(f: ^H2_Sched) {
+	s := f.s
+	st := h2_server_slots(s)[0]
+	answers := cast(^H2_Refused_Head)s._user
+	value := make([]u8, 140, context.temp_allocator)
+	for &octet in value do octet = 'a'
+	many: [100]http.Header
+	for &field in many do field = { "x-big", string(value) }
+	headers := [2][]http.Header{ many[:], nil }
+
+	for &x, i in answers.exchanges {
+		assert(exchange_init(&x, .GET, {}, runtime.heap_allocator()) == nil)
+		assert(exchange_respond(&x, {status = .OK, content_length = 5, headers = headers[i]}) == nil)
+		chunk, copied := owned.copy_bounded(transmute([]u8)string("hello"), 5, runtime.heap_allocator())
+		assert(copied == nil)
+		assert(exchange_submit(&x, &chunk) == .Accepted)
+	}
+
+	answers.blocks[0] = s._tally.blocks
+	answers.refused = h2_respond(s, st.request.id, &answers.exchanges[0])
+	answers.blocks[1] = s._tally.blocks
+	answers.bound = answers.exchanges[0]._store != nil
+	answers.error = h2_respond(s, st.request.id, &answers.exchanges[1])
+}
+
+@(test)
+h2_server_a_refused_head_leaves_nothing_of_its_body :: proc(t: ^testing.T) {
+	w: H2_Whole
+	h2_whole_init(&w, 1, 0)
+	defer h2_sched_destroy(&w.f)
+	answers: H2_Refused_Head
+	defer for &x in answers.exchanges do exchange_destroy(&x)
+	w.f.s._user = &answers
+	h2_sched_on_task(&w.f, h2_refused_head_answers)
+	testing.expect_value(t, answers.refused, Error(.Capacity))
+	testing.expect_value(t, answers.blocks[1], answers.blocks[0])
+	testing.expect(t, !answers.bound, "a refused answer still has a store")
+	testing.expect_value(t, answers.error, nil)
+	testing.expect(t, answers.exchanges[1]._store != nil && h2_server_slots(w.f.s)[0].store != nil)
+	h2_server_close(w.f.s, h2_server_slots(w.f.s)[0], true)
+}
+
 h2_share_handler :: proc(_: ^H2_Server, request: ^H2_Request, _: rawptr) -> Resume_Result {
 	return .Done if request.closed else .Waiting
 }
@@ -5252,6 +5297,69 @@ h2_server_that_holds_more_than_is_left_resets_its_newest_requests :: proc(t: ^te
 	testing.expect(t, h2_server_run_handlers(s))
 	testing.expect_value(t, s._tally, budget.Block_Tally{ blocks = budget.BLOCK_TALLY_KEPT.blocks })
 	testing.expect(t, !h2_server_requests_fit(s), "it may keep nine requests' worth")
+}
+
+@(test)
+h2_server_gives_up_no_more_streamed_answers_than_it_must :: proc(t: ^testing.T) {
+	OPEN :: 3
+	BLOCKS :: 160
+	HELD :: 10
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	region, allocated := mem.alloc_bytes(BLOCKS * REQUEST_BLOCK_BYTES, budget.BLOCK_ALIGNMENT)
+	assert(allocated == nil)
+	defer pool_region_free(region)
+	pool: budget.Block_Pool
+	assert(budget.block_pool_init_fixed(&pool, region, REQUEST_BLOCK_BYTES, BLOCKS, nil) == .None)
+	defer budget.block_pool_destroy(&pool)
+	s := h2_refusal_server(&r, 0, OPEN)
+	defer h2_refusal_server_free(s)
+	s._blocks, s._handler = &pool, h2_share_handler
+	sink := H2_Refusal_Sink{s}
+	assert(http2.connection_sink(&s._driver.engine, h2_refusal_sink, &sink) == nil)
+	peer: H2_Pool_Peer
+	peer.out.allocator, peer.inbox.allocator = runtime.heap_allocator(), runtime.heap_allocator()
+	defer {
+		delete(peer.out)
+		delete(peer.inbox)
+	}
+	wire := make([dynamic]u8, runtime.heap_allocator())
+	defer delete(wire)
+	append(&wire, http2.CLIENT_PREFACE)
+	h2_pool_frame(&wire, 4, 0, 0, nil)
+	get := H2_ONE_GET
+	for i in 0 ..< OPEN do h2_pool_frame(&wire, 1, 5, u32(2 * i + 1), get[:])
+	h2_refusal_feed(s, wire[:], &peer)
+	testing.expect(t, h2_server_run_handlers(s), "the handlers did not run")
+
+	answers: [OPEN]Exchange_Body
+	defer for &x in answers do exchange_destroy(&x)
+	body := make([]u8, HELD * STORE_PIECE)
+	defer delete(body)
+	for &x, i in answers {
+		assert(exchange_init(&x, .GET, {}) == nil)
+		assert(exchange_respond(&x, {status = .OK, content_length = -1}) == nil)
+		h2_test_answer(s, h2_server_slots(s)[i], &x)
+		chunk, copied := owned.copy_bounded(body, len(body))
+		assert(copied == nil)
+		assert(exchange_submit(&x, &chunk) == .Accepted)
+	}
+	testing.expect_value(t, s._tally, budget.Block_Tally{ blocks = OPEN * (HELD + 1) })
+	testing.expect(t, !h2_server_requests_fit(s), "there is memory enough for all")
+
+	others: budget.Arena
+	assert(budget.arena_init(&others, &pool) == .None)
+	defer budget.arena_destroy(&others)
+	for budget.block_tally_left(&pool) > OPEN * (HELD + 1) - 6 {
+		_, failed := budget.arena_alloc(&others, 4000)
+		assert(failed == nil)
+	}
+	testing.expect(t, h2_server_requests_fit(s), "it kept more than is left")
+	for st, i in h2_server_slots(s) {
+		testing.expectf(t, st.request.closed == (i == OPEN - 1), "request %d: closed %v", i, st.request.closed)
+	}
+	testing.expect(t, answers[OPEN - 1]._store == nil, "a given up answer still has a store")
 }
 
 h2_refusal_codes :: proc(out: []u8, streams: int) -> []u32 {

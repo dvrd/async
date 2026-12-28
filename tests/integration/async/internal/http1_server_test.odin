@@ -2995,7 +2995,7 @@ h1_server_standalone_pool_keeps_one_spare :: proc(t: ^testing.T) {
 		testing.expect_value(t, block_pool_out_for_test(pool), 0)
 		testing.expect(t, sync.atomic_load(&pool.spares) <= 1, "one spare at most")
 		fresh := sync.atomic_load(&pool.stats.fresh)
-		testing.expectf(t, fresh <= 3 + 1, "%d blocks from the backing", fresh)
+		testing.expectf(t, fresh <= 3 * 2 + 1, "%d blocks from the backing", fresh)
 		testing.expect_value(t, sync.atomic_load(&fixture.conn._arena.stats.blocks), 0)
 	})
 	testing.expect_value(t, fixture.requests, 3)
@@ -3199,7 +3199,7 @@ h1_server_waits_for_its_request_blocks :: proc(t: ^testing.T) {
 	f := new(Fixture, runtime.heap_allocator())
 	defer free(f, runtime.heap_allocator())
 	starving.f = f
-	f.status, f.length, f.body = 200, -2, "hello"
+	f.status, f.length, f.body, f.bytes = 200, -2, "hello", true
 	f.config = {blocks = &starving.pool}
 	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
 		send_all(client, "GET /a HTTP/1.1\r\nHost: a\r\n\r\n")

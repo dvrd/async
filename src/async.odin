@@ -194,6 +194,7 @@ Budget_Block_Tally :: budget.Block_Tally
 Budget_Block_Waiter :: budget.Block_Waiter
 Budget_Arena :: budget.Arena
 Budget_Arena_Guard :: budget.Arena_Guard
+Budget_Arena_Mark :: budget.Arena_Mark
 Budget_Stats :: budget.Stats
 Budget_Allocation_Info :: budget.Allocation_Info
 budget_allocate :: budget.allocate

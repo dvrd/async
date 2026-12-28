@@ -102,7 +102,9 @@ a_tally_takes_no_more_once_it_holds_half_of_what_is_left :: proc(t: ^testing.T) 
 		assert(arena_init(&arena, &f.pool, tally = &tallies[i]) == .None)
 	}
 
-	for want, i in ([4]int{ 40, 27, 18, 18 }) {
+	testing.expect_value(t, block_tally_most(&f.pool), 40)
+
+	for want, i in ([4]int{ 40, 27, 20, 20 }) {
 		testing.expect_value(t, tally_fill(&arenas[i], TALLY_SMALL_OCTETS, TALLY_BLOCKS), want)
 		testing.expect_value(t, tallies[i].blocks, want)
 		left -= want
@@ -118,13 +120,53 @@ a_tally_takes_no_more_once_it_holds_half_of_what_is_left :: proc(t: ^testing.T) 
 }
 
 @(test)
+one_tally_alone_never_gets_more_than_its_most :: proc(t: ^testing.T) {
+	for blocks in ([]int{ 1, 4, 19, 20, 21, 63, 64, 65, 200, 1000 }) {
+		region := fixed_region(blocks, 4096)
+		defer fixed_region_free(region)
+		pool: Block_Pool
+		assert(block_pool_init_fixed(&pool, region, 4096, blocks, nil) == .None)
+		defer block_pool_destroy(&pool)
+		tally: Block_Tally
+		arena: Arena
+		assert(arena_init(&arena, &pool, tally = &tally) == .None)
+		testing.expect_value(t, tally_fill(&arena, TALLY_SMALL_OCTETS, blocks), block_tally_most(&pool))
+		arena_destroy(&arena)
+	}
+
+	growing: Block_Pool
+	config := Block_Pool_Config{ block_bytes = 4096, keep = 1, backing = context.allocator }
+	assert(block_pool_init(&growing, config) == .None)
+	defer block_pool_destroy(&growing)
+	testing.expect_value(t, block_tally_most(&growing), max(int))
+	testing.expect(t, block_tally_may_take({ blocks = 1 << 20 }, &growing))
+}
+
+@(test)
+a_tally_may_take_what_its_rule_and_the_pool_allow :: proc(t: ^testing.T) {
+	f: Tally_Fixture
+	tally_fixture_init(&f)
+	defer tally_fixture_destroy(t, &f)
+	others: Arena
+	assert(arena_init(&others, &f.pool) == .None)
+	testing.expect(t, block_tally_may_take({ blocks = 59 }, &f.pool))
+	testing.expect(t, !block_tally_may_take({ blocks = 60 }, &f.pool), "half of what is left")
+	testing.expect_value(t, tally_fill(&others, TALLY_SMALL_OCTETS, TALLY_BLOCKS - 1), TALLY_BLOCKS - 1)
+	testing.expect(t, block_tally_may_take({ blocks = 19 }, &f.pool), "the last block is for the small")
+	testing.expect(t, !block_tally_may_take({ blocks = 20 }, &f.pool))
+	testing.expect_value(t, tally_fill(&others, TALLY_SMALL_OCTETS, 1), 1)
+	testing.expect(t, !block_tally_may_take({}, &f.pool), "nothing is left")
+	arena_destroy(&others)
+}
+
+@(test)
 a_tally_that_holds_little_may_take_the_last_block :: proc(t: ^testing.T) {
 	f: Tally_Fixture
 	tally_fixture_init(&f)
 	defer tally_fixture_destroy(t, &f)
 	others: Arena
 	assert(arena_init(&others, &f.pool) == .None)
-	testing.expect_value(t, tally_fill(&others, TALLY_SMALL_OCTETS, TALLY_BLOCKS - 20), TALLY_BLOCKS - 20)
+	testing.expect_value(t, tally_fill(&others, TALLY_SMALL_OCTETS, TALLY_BLOCKS - 22), TALLY_BLOCKS - 22)
 	tallies: [2]Block_Tally
 	arenas: [2]Arena
 	assert(arena_init(&arenas[0], &f.pool, tally = &tallies[0]) == .None)
@@ -157,7 +199,7 @@ a_tally_owes_half_of_what_it_holds_above_all_that_is_left :: proc(t: ^testing.T)
 
 	testing.expect_value(t, tally_fill(&others, TALLY_SMALL_OCTETS, 100), 45)
 	testing.expect_value(t, block_pool_reach(&f.pool), 0)
-	testing.expect_value(t, block_tally_excess(tally, &f.pool), Block_Tally{ blocks = 22 })
+	testing.expect_value(t, block_tally_excess(tally, &f.pool), Block_Tally{ blocks = 20 })
 	kept := BLOCK_TALLY_KEPT
 	testing.expect(t, !block_tally_above_kept(kept) && block_tally_excess(kept, &f.pool) == {}, "what it may keep")
 

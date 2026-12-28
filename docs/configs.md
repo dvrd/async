@@ -526,7 +526,7 @@ No request failed. With v0.16.2, 25 new connections held 83,688 of its 83,712 bl
 
 **What an attack on requests gets.** Requests have memory of their own, `request.block` and `h3.stream`. Measured the same way, against a server with 57,693 blocks and 30,769 records. 600 connections opened all the requests they were allowed, 24,028, and left the last octet off every header section. No request of another client failed, and only the page of 31 requests took longer, 612 ms instead of 400: a client that finds no `quic.stream_page` left opens nine requests at a time. With v0.16.2, 20 such connections made a third of the others' requests fail.
 
-A request can hold more than two blocks: an upload with long headers, or an answer that its client does not read. So a connection that holds 18 blocks or more gets another one only while it holds less than half of what is left, and one that holds more than all that is left loses its newest requests. Measured with this rule:
+A request can hold more than two blocks: an upload with long headers, or an answer that its client does not read. So a connection that holds 20 blocks or more gets another one only while it holds less than half of what is left, and one that holds more than all that is left loses its newest requests. Measured with this rule:
 
 | Hostile connections | What each does | What others notice |
 | --- | --- | --- |
@@ -534,11 +534,13 @@ A request can hold more than two blocks: an upload with long headers, or an answ
 | 600, HTTP/3 | asks for a page of 30 KB on every stream it may open, reads nothing | nothing fails; the page takes 560 to 580 ms, an upload of 1 MiB 770 instead of 470 |
 | 100, HTTP/2 | the same, 100 streams | nothing |
 | 400, HTTP/2 | the same, 100 streams | an HTTP/2 client that asks for 31 things at once has 11 or 12 of them refused (`REFUSED_STREAM`, safe to send again) for want of an `h2.extension` |
+| 600, HTTP/3 | asks for a streamed answer of 1 MiB on every stream it may open, reads nothing | nothing fails; the page takes 560 to 575 ms instead of 340 to 380, an upload of 1 MiB 790 to 940 instead of 500 |
+| 400, HTTP/2 | the same, 100 streams | nothing |
 | 800, HTTP/1.1 | asks for a page of 1 MiB, reads nothing | nothing |
 | 800, HTTP/1.1 | asks for a streamed answer of 1 MiB, reads nothing, comes back as soon as it is cut | nothing |
 | 5,000, HTTP/1.1 | the same, 64 handshakes at a time; 2,550 are connected and hold all TLS records | nothing fails; an upload of 1 MiB now and then takes 1 to 1.8 s instead of 0.6 |
 
-v0.16.2 failed every request of others with the first 100 HTTP/2 connections, and every request over HTTP/1.1 with the 800 that ask for a streamed answer. What stays open: an answer that a handler streams keeps up to `max_retained_bytes` (64 KB) in ordinary memory, which `memory_limit` does not count. 100 HTTP/2 connections with 100 such answers each took the same server 400 MB past its limit.
+v0.16.2 failed every request of others with the first 100 HTTP/2 connections, and every request over HTTP/1.1 with the 800 that ask for a streamed answer. An answer that a handler streams lies in the same blocks, up to `max_retained_bytes` (64 KB) of it. 100 HTTP/2 connections that each leave 100 such answers unread take that server from 761 MB to 768, and 400 of them to 786. While they stayed in ordinary memory it was 1,447 and 2,101 MB. What stays open: an HTTP/2 upload that its handler does not read keeps up to 1 MiB for each connection in ordinary memory.
 
 **What a host can observe.** A session ticket remembers the limits it was issued under. When an update or a setting lowers one of them (`max_window_bytes` under 64 KiB, `max_request_streams` under 9), an old ticket is refused early data once; the handshake goes on without it and the new ticket carries the new limits.
 

@@ -4,7 +4,7 @@ Block_Tally :: struct {
 	blocks, large: int,
 }
 
-BLOCK_TALLY_KEPT :: Block_Tally { blocks = 18, large = 2 }
+BLOCK_TALLY_KEPT :: Block_Tally { blocks = 20, large = 2 }
 BLOCK_TALLY_HEADROOM :: 16
 
 block_tally_add :: proc(tally: ^Block_Tally, large: bool, blocks: int) {
@@ -31,6 +31,27 @@ block_tally_left :: proc(pool: ^Block_Pool) -> int {
 
 block_tally_admits :: proc(held, kept: int, pool: ^Block_Pool) -> bool {
 	return held < kept || held < block_tally_left(pool) / 2
+}
+
+block_tally_most :: proc(pool: ^Block_Pool) -> int {
+	if !pool.fixed {
+		return max(int)
+	}
+
+	capacity := block_pool_capacity(pool)
+	alone := (capacity - capacity / BLOCK_TALLY_HEADROOM + 1) / 3
+
+	return min(capacity, max(BLOCK_TALLY_KEPT.blocks, alone))
+}
+
+block_tally_may_take :: proc(tally: Block_Tally, pool: ^Block_Pool) -> bool {
+	if !pool.fixed {
+		return true
+	}
+
+	admitted := block_tally_admits(tally.blocks, BLOCK_TALLY_KEPT.blocks, pool)
+
+	return admitted && block_pool_has(pool, 1)
 }
 
 block_tally_above_kept :: proc(tally: Block_Tally) -> bool {

@@ -161,8 +161,8 @@ H1_Server :: struct {
 	_chunked:       bool,
 	_until_close:   bool,
 	_terminal:      bool,
-	_view:          []u8,
-	_view_at:       int,
+	_store:         ^Exchange_Store,
+	_sending:       int,
 	_write:         H1_Transfer,
 	_deadline:      Deadline,
 	_watch_off:     bool,
@@ -498,11 +498,11 @@ h1_respond :: proc(c: ^H1_Server, x: ^Exchange_Body) -> Error {
 		return .Handle_Closed if c._phase == .Closed else .Wrong_Phase
 	}
 
-	head, committed := exchange_head(x)
-
-	if !committed {
+	if !exchange_bindable(x) {
 		return .Wrong_Phase
 	}
+
+	head, _ := exchange_head(x)
 
 	if refused := h1_out_room(c, head.headers); refused != nil {
 		return refused
@@ -515,8 +515,15 @@ h1_respond :: proc(c: ^H1_Server, x: ^Exchange_Body) -> Error {
 		return error
 	}
 
+	store, refused := exchange_store_make(x, &c._arena)
+
+	if refused != nil {
+		return .Capacity
+	}
+
 	h1_head_commit(c, head, n, close)
-	c._exchange = x
+	c._exchange, c._store = x, store
+	exchange_bind(x, store)
 
 	return {}
 }
@@ -664,11 +671,20 @@ h1_respond_abandon :: proc(c: ^H1_Server) -> Error {
 	}
 
 	c._exchange = nil
-	c._view, c._view_at = nil, 0
+	h1_unanswer(c)
 	h1_out_mark(c)
 	c._out_at, c._out_used = 0, 0
 
 	return {}
+}
+
+h1_unanswer :: proc(c: ^H1_Server) {
+	if x := c._exchange; x != nil {
+		exchange_unbind(x)
+	}
+
+	exchange_store_end(c._store)
+	c._exchange, c._store, c._sending = nil, nil, 0
 }
 
 h1_request_body_min_rate :: proc(c: ^H1_Server, rate: int) -> Error {
@@ -1379,6 +1395,7 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 	if !c._handler_done {
 		h1_transfer_resume(c, &c._read)
 		c._want_read = false
+		exchange_store_heard(c._store)
 		step = c._handler(c, &c._request, c._user)
 		called = true
 		if c._phase != .Request {
@@ -1421,7 +1438,7 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 
 		if c._exchange != nil &&
 		   c._out_at == c._out_used &&
-		   c._view_at == len(c._view) &&
+		   !exchange_store_waits(c._store) &&
 		   c._exchange.state == .Producing {
 			h1_server_record(c, .Wrong_Phase, .Unexpected_EOF)
 			return h1_server_close(c), false
@@ -1445,6 +1462,14 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 
 	if c._deadline != {} && (deadline == {} || c._deadline.at < deadline.at) {
 		deadline = c._deadline
+	}
+
+	if exchange_store_starved(c._store) {
+		retry := deadline_after(c._runtime, EXCHANGE_STORE_RETRY)
+
+		if deadline == {} || retry.at < deadline.at {
+			deadline = retry
+		}
 	}
 
 	return h1_server_wait_step(c, c._want_read || h1_peer_watched(c), write, deadline)
@@ -1553,25 +1578,22 @@ h1_response_pump :: proc(c: ^H1_Server) -> (progress: bool, error: Error) {
 	x := c._exchange
 	h1_transfer_resume(c, &c._write)
 
-	if c._view != nil && x.state != .Producing && x.state != .Finishing {
-		c._view, c._view_at = nil, 0
+	if c._sending > 0 && !exchange_serving(x) {
+		c._sending = 0
 		reason, _ := x.failure.(HTTP_Error)
 		h1_server_record(c, .Host_Cancelled, reason if reason != .None else .Unexpected_EOF)
 		return false, .Host_Cancelled
 	}
 
 	for {
-		if c._view == nil && x != nil {
+		if c._sending == 0 && x != nil {
 			if c._out_at == c._out_used {
 				h1_out_mark(c)
 				c._out_at, c._out_used = 0, 0
 			}
 
-			if taken, skipped := h1_response_take(c, x); taken || skipped {
+			if h1_response_take(c, x) {
 				progress = true
-				if skipped {
-					continue
-				}
 			}
 		}
 
@@ -1594,9 +1616,11 @@ h1_response_pump :: proc(c: ^H1_Server) -> (progress: bool, error: Error) {
 					return progress, .Wrong_Phase
 				}
 
+				h1_unanswer(c)
 				c._response_done = true
 				return true, {}
 			case .Complete:
+				h1_unanswer(c)
 				c._response_done = true
 				return true, {}
 			}
@@ -1614,20 +1638,18 @@ h1_response_pump :: proc(c: ^H1_Server) -> (progress: bool, error: Error) {
 			n, written = stream_write_parts(c._stream, parts[:count], {})
 		}
 
+		sending := c._sending
+
 		if n > 0 {
 			h1_output_advance(c, n)
 			progress = true
 			h1_written(c, n)
 		}
 
-		if c._view != nil && c._view_at == len(c._view) {
+		if c._chunked && sending > 0 && c._sending == 0 {
 			assert(c._out_at == c._out_used)
-			c._view, c._view_at = nil, 0
-			_ = exchange_release_body(x)
-			if c._chunked {
-				h1_out_mark(c)
-				c._out_at, c._out_used = 0, copy(c._out, v1.CRLF)
-			}
+			h1_out_mark(c)
+			c._out_at, c._out_used = 0, copy(c._out, v1.CRLF)
 		}
 
 		if written != nil {
@@ -1642,9 +1664,8 @@ h1_output_parts :: proc(c: ^H1_Server, parts: [][]u8) -> (count: int) {
 		count = 1
 	}
 
-	if c._view_at < len(c._view) {
-		parts[count] = c._view[c._view_at:]
-		return count + 1
+	if c._store != nil {
+		return count + budget.arena_pieces_parts(c._store.unsent, parts[count:], c._sending)
 	}
 
 	return count + budget.arena_pieces_parts(c._pieces, parts[count:])
@@ -1654,51 +1675,50 @@ h1_output_advance :: proc(c: ^H1_Server, octets: int) {
 	from_out := min(octets, c._out_used - c._out_at)
 	c._out_at += from_out
 
-	if c._view != nil {
-		c._view_at += octets - from_out
+	if c._store != nil {
+		c._sending -= octets - from_out
+		exchange_store_sent(c._store, octets - from_out)
 	} else {
 		budget.arena_pieces_skip(&c._pieces, octets - from_out)
 	}
 }
 
-h1_response_take :: proc(c: ^H1_Server, x: ^Exchange_Body) -> (taken, skipped: bool) {
-	assert(c._view == nil)
-	assert(c._view_at == 0)
+h1_response_take :: proc(c: ^H1_Server, x: ^Exchange_Body) -> bool {
+	assert(c._sending == 0)
 
-	if x.state != .Producing && x.state != .Finishing {
-		return
+	if !exchange_serving(x) {
+		return false
+	}
+
+	if !c._body_allowed {
+		exchange_store_sent(c._store, c._store.waits)
 	}
 
 	room := len(c._out) - c._out_used
-	data, queued := exchange_body(x)
+	waits := c._store.waits
 
-	if !queued {
+	if waits == 0 {
 		if x.state == .Finishing && c._chunked && !c._terminal && room >= len(H1_LAST_CHUNK) {
 			c._terminal = true
 			c._out_used += copy(c._out[c._out_used:], H1_LAST_CHUNK)
-			return true, false
+			return true
 		}
 
-		return
-	}
-
-	if !c._body_allowed || len(data) == 0 {
-		_ = exchange_release_body(x)
-		return false, true
+		return c._store.room
 	}
 
 	if c._chunked {
 		if room < H1_CHUNK_LINE_BYTES {
-			return
+			return false
 		}
 
-		size := strconv.write_uint(c._out[c._out_used:], u64(len(data)), 16)
+		size := strconv.write_uint(c._out[c._out_used:], u64(waits), 16)
 		c._out_used += len(size)
 		c._out_used += copy(c._out[c._out_used:], v1.CRLF)
 	}
 
-	c._view = data
-	return true, false
+	c._sending = waits
+	return true
 }
 
 h1_drain_allowed :: proc(c: ^H1_Server) -> bool {
@@ -1799,6 +1819,8 @@ h1_request_release :: proc(c: ^H1_Server) {
 		c._deferred_on = false
 	}
 
+	c._exchange = nil
+	h1_unanswer(c)
 	h1_arena_end(c)
 	sync.lock(&c._request_mu)
 	c._request_live = false
@@ -1832,13 +1854,11 @@ h1_request_release :: proc(c: ^H1_Server) {
 	c._close_after = false
 	c._responded = false
 	c._response_done = false
-	c._exchange = nil
 	c._inline, c._pieces = false, {}
 	c._body_allowed = false
 	c._chunked = false
 	c._until_close = false
 	c._terminal = false
-	c._view, c._view_at = nil, 0
 	c._write = {}
 	c._deadline, c._watch_off = {}, false
 	h1_out_mark(c)
@@ -2022,6 +2042,7 @@ h1_server_close :: proc(c: ^H1_Server) -> Resume_Result {
 	h1_head_wait_end(c)
 	holding := c._phase == .Request && !c._handler_done
 	c._phase = .Closed
+	h1_unanswer(c)
 	if holding {
 		c._handler_done = true
 		c._request.closed, c._request.reset = true, true
