@@ -91,7 +91,6 @@ H3_Server_Config :: struct {
 }
 
 H3_Request_Pools :: struct {
-	requests:  budget.Sharded_Pool,
 	records:   budget.Sharded_Pool,
 	streams:   budget.Sharded_Pool,
 	connections: budget.Sharded_Pool,
@@ -113,8 +112,6 @@ h3_request_pools_init :: proc(
 	p: ^H3_Request_Pools,
 	gauge: ^Load_Gauge,
 	listeners: int,
-	requests: []u8,
-	stride: int,
 	records: []u8,
 	streams: []u8,
 	connections: []u8,
@@ -134,8 +131,7 @@ h3_request_pools_init :: proc(
 	allocator: mem.Allocator,
 ) -> budget.Error {
 	assert(listeners > 0)
-	assert(stride % budget.BLOCK_ALIGNMENT == 0)
-	storage := make([]budget.Block_Pool, 10 * listeners, allocator) or_return
+	storage := make([]budget.Block_Pool, 9 * listeners, allocator) or_return
 	next, failed := make([]u32, len(connections) / connection_stride, allocator)
 
 	if failed != nil {
@@ -145,29 +141,19 @@ h3_request_pools_init :: proc(
 
 	p^ = { storage = storage, next = next, allocator = allocator, gauge = gauge, region = streams }
 	initialized := budget.sharded_pool_init(
-		&p.requests,
-		requests,
-		stride,
+		&p.records,
+		records,
+		http3.STREAM_RECORD_BYTES,
 		storage[:listeners],
-		len(requests) / stride,
+		len(records) / http3.STREAM_RECORD_BYTES,
 	)
-
-	if initialized == .None {
-		initialized = budget.sharded_pool_init(
-			&p.records,
-			records,
-			http3.STREAM_RECORD_BYTES,
-			storage[listeners:2 * listeners],
-			len(records) / http3.STREAM_RECORD_BYTES,
-		)
-	}
 
 	if initialized == .None && len(streams) > 0 {
 		initialized = budget.sharded_pool_init(
 			&p.streams,
 			streams,
 			quic.STREAM_STORE_STRIDE,
-			storage[2 * listeners:3 * listeners],
+			storage[listeners:2 * listeners],
 			len(streams) / quic.STREAM_STORE_STRIDE,
 		)
 	}
@@ -177,7 +163,7 @@ h3_request_pools_init :: proc(
 			&p.connections,
 			connections,
 			connection_stride,
-			storage[3 * listeners:4 * listeners],
+			storage[2 * listeners:3 * listeners],
 			next,
 			SERVER_CONNECTIONS_KEPT,
 			&gauge.shards[0].bytes,
@@ -189,7 +175,7 @@ h3_request_pools_init :: proc(
 			&p.stream_pages,
 			stream_pages,
 			stream_page_stride,
-			storage[4 * listeners:5 * listeners],
+			storage[3 * listeners:4 * listeners],
 			len(stream_pages) / stream_page_stride,
 		)
 	}
@@ -199,7 +185,7 @@ h3_request_pools_init :: proc(
 			&p.post_handshakes,
 			post_handshakes,
 			post_handshake_stride,
-			storage[5 * listeners:6 * listeners],
+			storage[4 * listeners:5 * listeners],
 			len(post_handshakes) / post_handshake_stride,
 		)
 	}
@@ -209,7 +195,7 @@ h3_request_pools_init :: proc(
 			&p.flights,
 			flights,
 			flight_stride,
-			storage[6 * listeners:7 * listeners],
+			storage[5 * listeners:6 * listeners],
 			len(flights) / flight_stride,
 		)
 	}
@@ -219,7 +205,7 @@ h3_request_pools_init :: proc(
 			&p.early_controls,
 			early_controls,
 			early_control_stride,
-			storage[7 * listeners:8 * listeners],
+			storage[6 * listeners:7 * listeners],
 			len(early_controls) / early_control_stride,
 		)
 	}
@@ -229,7 +215,7 @@ h3_request_pools_init :: proc(
 			&p.pendings,
 			pendings,
 			pending_stride,
-			storage[8 * listeners:9 * listeners],
+			storage[7 * listeners:8 * listeners],
 			len(pendings) / pending_stride,
 		)
 	}
@@ -239,7 +225,7 @@ h3_request_pools_init :: proc(
 			&p.key_slots,
 			key_slots,
 			key_slot_stride,
-			storage[9 * listeners:],
+			storage[8 * listeners:],
 			len(key_slots) / key_slot_stride,
 		)
 	}
@@ -251,7 +237,7 @@ h3_request_pools_init :: proc(
 		return initialized
 	}
 
-	p.counted = i64(len(requests) + len(records) + len(streams))
+	p.counted = i64(len(records) + len(streams))
 	p.counted += i64(len(stream_pages) + len(post_handshakes))
 	p.counted += i64(len(flights) + len(early_controls) + len(pendings) + len(key_slots))
 	sync.atomic_add(&gauge.shards[0].bytes, p.counted)
@@ -263,7 +249,6 @@ h3_request_pools_destroy :: proc(p: ^H3_Request_Pools) {
 		return
 	}
 
-	budget.sharded_pool_destroy(&p.requests)
 	budget.sharded_pool_destroy(&p.records)
 	if p.streams.pools != nil {
 		budget.sharded_pool_destroy(&p.streams)
@@ -307,16 +292,16 @@ h3_request_pool_of :: proc(
 	p: ^H3_Request_Pools,
 	shard: int,
 ) -> (
-	requests, records: ^budget.Block_Pool,
+	records: ^budget.Block_Pool,
 	streams: quic.Stream_Store,
 	connections: ^budget.Block_Pool,
 ) {
 	if p == nil || p.storage == nil {
-		return nil, nil, {}, nil
+		return nil, {}, nil
 	}
 
 	assert(shard >= 0)
-	assert(shard < len(p.requests.pools))
+	assert(shard < len(p.records.pools))
 
 	if p.streams.pools != nil {
 		streams = {
@@ -350,7 +335,7 @@ h3_request_pool_of :: proc(
 		connections = &p.connections.pools[shard]
 	}
 
-	return &p.requests.pools[shard], &p.records.pools[shard], streams, connections
+	return &p.records.pools[shard], streams, connections
 }
 
 h3_pending_pool_of :: proc(p: ^H3_Request_Pools, shard: int) -> ^budget.Block_Pool {
@@ -372,13 +357,7 @@ h3_record_request_bytes :: proc(config: H3_Server_Config) -> int {
 	largest := max(copies, table, answer)
 	need := budget.ARENA_BLOCK_HEADER + largest + budget.BLOCK_ALIGNMENT - 1
 
-	return server_request_bytes(need)
-}
-
-h3_request_block_bytes :: proc(config: H3_Server_Config) -> int {
-	live, _ := h3_listen_config_resolve(config)
-
-	return http3.request_block_bytes(live)
+	return server_request_bytes(max(need, http3.request_large_bytes(live)))
 }
 
 h3_window_valid :: proc(config: H3_Server_Config) -> bool {
@@ -611,8 +590,8 @@ h3_server_open :: proc(
 	}
 
 	pools := settings.request_pools
-	live.request_pool, live.record_pool, live.stream_store, live.connection_pool =
-		h3_request_pool_of(pools, shard)
+	live.record_pool, live.stream_store, live.connection_pool = h3_request_pool_of(pools, shard)
+	live.request_pool = h3_block_pool(l)
 	live.pending_pool = h3_pending_pool_of(pools, shard)
 	l._live.config = live
 	l._live.pressed = l._config.handshake_pressed
@@ -1453,12 +1432,7 @@ h3_respond_bytes :: proc(
 		copy(copied, body)
 		inline = copied
 	} else if allowed {
-		pool := h3_record_pool(l)
-
-		if pool == nil {
-			return .Capacity
-		}
-
+		pool := h3_block_pool(l)
 		h3_record_body_free(rec)
 
 		count := (len(body) + H3_BODY_PIECE - 1) / H3_BODY_PIECE
@@ -1777,12 +1751,16 @@ H3_RESPONSE_FIELDS :: http3.RESPONSE_FIELDS
 H3_RECORD_ARENA_BYTES :: 256 * 1024
 H3_RECORD_SPARES :: 64
 
-h3_record_pool :: proc(l: ^H3_Server) -> ^budget.Block_Pool {
-	if l._config.record_blocks != nil {
-		return block_pools_current(l._config.record_blocks)
+h3_block_pool :: proc(l: ^H3_Server) -> ^budget.Block_Pool {
+	if l._config.record_blocks == nil {
+		return &l._blocks
 	}
 
-	return &l._blocks
+	pools := l._config.record_blocks.blocks.pools
+	worker := int(l._task.affinity_worker)
+	assert(worker >= 1 && worker <= len(pools), "a listener stays on its worker")
+
+	return &pools[worker - 1]
 }
 
 h3_request_allocator :: proc(request: ^H3_Request) -> mem.Allocator {
@@ -1800,7 +1778,7 @@ H3_Record :: struct {
 	request:             H3_Request,
 	capsule:             ^http3.Server_Request,
 	connect:             ^http3.Connect_Stream,
-	held:                http3.Held_Block,
+	held:                http3.Held_Memory,
 	storage:             []u8,
 	headers:             []http.Header,
 	body_waiting:        bool,
@@ -2229,7 +2207,7 @@ h3_record_open :: proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record {
 		return nil
 	}
 
-	http3.held_block_take(&rec.held, r)
+	http3.held_memory_take(&rec.held, r)
 	return rec
 }
 
@@ -2244,15 +2222,9 @@ h3_only_cookie :: proc(fields: []http3.Field) -> string {
 }
 
 h3_record_new :: proc(l: ^H3_Server) -> ^H3_Record {
-	pool := h3_record_pool(l)
-
-	if pool == nil {
-		return nil
-	}
-
 	arena: budget.Arena
 
-	if budget.arena_init(&arena, pool, {}, H3_RECORD_ARENA_BYTES) != .None {
+	if budget.arena_init(&arena, h3_block_pool(l), {}, H3_RECORD_ARENA_BYTES) != .None {
 		return nil
 	}
 
@@ -2330,7 +2302,7 @@ h3_record_release :: proc(l: ^H3_Server, rec: ^H3_Record) {
 		deferred_destroy(&rec.deferred)
 	}
 
-	http3.held_block_give(&rec.held)
+	http3.held_memory_give(&rec.held)
 	h3_record_arena_free(rec)
 }
 
@@ -2400,21 +2372,10 @@ h3_record_fields :: proc(
 }
 
 h3_response_block_bound :: proc(fields: []http3.Field) -> int {
-	H3_FIELD_OVERHEAD :: 6
-	bound :=
-		8 +
-		len(":status") +
-		3 +
-		H3_FIELD_OVERHEAD +
-		len("date") +
-		http.DATE_LENGTH +
-		H3_FIELD_OVERHEAD
+	status := len(":status") + 3 + http3.FIELD_LINE_OVERHEAD
+	date := len("date") + http.DATE_LENGTH + http3.FIELD_LINE_OVERHEAD
 
-	for field in fields {
-		bound += len(field.name) + len(field.value) + H3_FIELD_OVERHEAD
-	}
-
-	return bound
+	return http3.section_bound(fields) + status + date
 }
 
 h3_response_fields :: proc(

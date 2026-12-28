@@ -20,7 +20,8 @@ SERVER_WORKER_FIXED_BYTES :: 65_536 + 327_635 + 131_400
 
 SERVER_REQUEST_SHARE_PERCENT :: 23
 SERVER_LARGE_SHARE_PERCENT :: 25
-SERVER_H3_SHARE_PERCENT :: 10
+SERVER_H3_REQUEST_SHARE_PERCENT :: 7
+SERVER_H3_RECORD_SHARE_PERCENT :: 3
 
 SERVER_TLS_SHARE_PERCENT :: 15
 
@@ -53,7 +54,8 @@ SERVER_H3_PLAN_PERCENT :: 88
 
 #assert(
 	SERVER_REQUEST_SHARE_PERCENT +
-		SERVER_H3_SHARE_PERCENT +
+		SERVER_H3_REQUEST_SHARE_PERCENT +
+		SERVER_H3_RECORD_SHARE_PERCENT +
 		SERVER_TLS_SHARE_PERCENT +
 		SERVER_H1_BUFFER_SHARE_PERCENT +
 		SERVER_CONNECTION_SHARE_PERCENT +
@@ -72,34 +74,32 @@ SERVER_H3_PLAN_PERCENT :: 88
 SERVER_TLS_CONNECTION_BATCHES :: 2
 SERVER_TLS_CONTROL_BYTES :: 64
 SERVER_CONNECTIONS_KEPT :: 16
-SERVER_H3_STREAMS_PER_REQUEST :: 8
 #assert(SERVER_TLS_CONTROL_BYTES >= tls_api.SERVER_ASYNC_CONTROL_BYTES)
 
 SERVER_POOL_REQUEST_BLOCK :: 0
 SERVER_POOL_REQUEST_LARGE :: 1
-SERVER_POOL_H3_REQUEST :: 2
-SERVER_POOL_H3_STREAM :: 3
-SERVER_POOL_TLS_RECORD :: 4
-SERVER_POOL_TLS_BATCH :: 5
-SERVER_POOL_H1_BUFFER :: 6
-SERVER_POOL_CONNECTION :: 7
-SERVER_POOL_WS_SESSION :: 8
-SERVER_POOL_QUIC_STREAM :: 9
-SERVER_POOL_H2_PAIR :: 10
-SERVER_POOL_H3_CONNECTION :: 11
-SERVER_POOL_QUIC_PAGE :: 12
-SERVER_POOL_QUIC_POST_HANDSHAKE :: 13
-SERVER_POOL_QUIC_FLIGHT :: 14
-SERVER_POOL_QUIC_EARLY_CONTROL :: 15
-SERVER_POOL_H3_PENDING :: 16
-SERVER_POOL_H2_BUFFER :: 17
-SERVER_POOL_H2_EXTENSION :: 18
-SERVER_POOL_QUIC_KEY :: 19
-SERVER_POOLS :: 20
+SERVER_POOL_H3_STREAM :: 2
+SERVER_POOL_TLS_RECORD :: 3
+SERVER_POOL_TLS_BATCH :: 4
+SERVER_POOL_H1_BUFFER :: 5
+SERVER_POOL_CONNECTION :: 6
+SERVER_POOL_WS_SESSION :: 7
+SERVER_POOL_QUIC_STREAM :: 8
+SERVER_POOL_H2_PAIR :: 9
+SERVER_POOL_H3_CONNECTION :: 10
+SERVER_POOL_QUIC_PAGE :: 11
+SERVER_POOL_QUIC_POST_HANDSHAKE :: 12
+SERVER_POOL_QUIC_FLIGHT :: 13
+SERVER_POOL_QUIC_EARLY_CONTROL :: 14
+SERVER_POOL_H3_PENDING :: 15
+SERVER_POOL_H2_BUFFER :: 16
+SERVER_POOL_H2_EXTENSION :: 17
+SERVER_POOL_QUIC_KEY :: 18
+SERVER_POOLS :: 19
 
 SERVER_MIN_BLOCKS_PER_SHARE :: 2
 SERVER_MIN_LARGE_PER_SHARE :: 1
-SERVER_MIN_H3_PER_SHARE :: 1
+SERVER_MIN_H3_RECORDS_PER_SHARE :: 8
 SERVER_MIN_TLS_PER_SHARE :: 1
 SERVER_MIN_H1_BUFFERS_PER_SHARE :: 3
 SERVER_MIN_WS_SESSIONS :: 1
@@ -118,7 +118,6 @@ SERVER_MEMORY_SEARCH_MAX :: i64(1) << 62
 Server_Memory_Shape :: struct {
 	workers:        int,
 	request_bytes:  int,
-	h3_block_bytes: int,
 	h2_buffer_bytes: int,
 	h2_heap_bytes:   int,
 	protocols:      bit_set[Protocol],
@@ -155,7 +154,6 @@ server_memory_shape :: proc(settings: Server_Config, workers: int) -> Server_Mem
 	return {
 		workers = workers,
 		request_bytes = settings.request_bytes,
-		h3_block_bytes = h3_request_block_bytes(settings.http3),
 		h2_buffer_bytes = h2_server_buffer_bytes(settings.http2),
 		h2_heap_bytes = h2_server_heap_bytes(settings.http2, secure),
 		protocols = settings.protocols,
@@ -262,10 +260,6 @@ server_h3_slot_bytes :: proc() -> int {
 	return http3.live_slot_bytes()
 }
 
-server_h3_request_bytes :: proc(needs: Server_Memory_Shape) -> int {
-	return needs.h3_block_bytes + SERVER_H3_STREAMS_PER_REQUEST * http3.STREAM_RECORD_BYTES
-}
-
 server_quic_page_bytes :: proc() -> int {
 	return server_block_round(size_of(quic.Stream_Page))
 }
@@ -326,7 +320,8 @@ server_memory_shares :: proc(needs: Server_Memory_Shape) -> i64 {
 	}
 
 	if .HTTP3 in needs.protocols {
-		shares += SERVER_H3_SHARE_PERCENT
+		shares += SERVER_H3_REQUEST_SHARE_PERCENT
+		shares += SERVER_H3_RECORD_SHARE_PERCENT
 		shares += SERVER_QUIC_STREAM_SHARE_PERCENT
 		shares += SERVER_QUIC_PAGE_SHARE_PERCENT
 	}
@@ -372,14 +367,12 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 	assert(needs.request_bytes >= REQUEST_BLOCK_BYTES)
 	assert(needs.request_bytes % REQUEST_BLOCK_BYTES == 0)
 	assert(needs.request_bytes <= H1_MAX_REQUEST_BYTES)
-	assert(needs.h3_block_bytes > 0)
-	assert(needs.h3_block_bytes % budget.BLOCK_ALIGNMENT == 0)
 	rest := server_memory_rest(limit, needs)
 	plan := Server_Memory_Plan { limit_bytes = limit }
 	request, large: i64
 
 	if needs.protocols & { .HTTP1, .HTTP2, .HTTP3 } != {} {
-		request = rest / 100 * SERVER_REQUEST_SHARE_PERCENT
+		request = rest / 100 * server_request_share_percent(needs.protocols)
 		large = request / 100 * SERVER_LARGE_SHARE_PERCENT
 		large += request % 100 * SERVER_LARGE_SHARE_PERCENT / 100
 	}
@@ -400,25 +393,17 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 		sharded = true,
 	}
 
-	h3_requests := 0
+	h3_records := 0
 
 	if .HTTP3 in needs.protocols {
-		h3 := rest / 100 * SERVER_H3_SHARE_PERCENT
-		h3_requests = int(h3 / i64(server_h3_request_bytes(needs)))
-	}
-
-	plan.specs[SERVER_POOL_H3_REQUEST] = {
-		name    = "h3.request",
-		stride  = needs.h3_block_bytes,
-		count   = h3_requests,
-		align   = budget.BLOCK_ALIGNMENT,
-		sharded = true,
+		share := rest / 100 * SERVER_H3_RECORD_SHARE_PERCENT
+		h3_records = int(share / http3.STREAM_RECORD_BYTES)
 	}
 
 	plan.specs[SERVER_POOL_H3_STREAM] = {
 		name    = "h3.stream",
 		stride  = http3.STREAM_RECORD_BYTES,
-		count   = SERVER_H3_STREAMS_PER_REQUEST * h3_requests,
+		count   = h3_records,
 		align   = budget.BLOCK_ALIGNMENT,
 		sharded = true,
 	}
@@ -616,6 +601,14 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 	return plan
 }
 
+server_request_share_percent :: proc(protocols: bit_set[Protocol]) -> i64 {
+	if .HTTP3 in protocols {
+		return SERVER_REQUEST_SHARE_PERCENT + SERVER_H3_REQUEST_SHARE_PERCENT
+	}
+
+	return SERVER_REQUEST_SHARE_PERCENT
+}
+
 server_block_round :: proc(size: int) -> int {
 	align := BUDGET_BLOCK_ALIGNMENT
 
@@ -776,10 +769,10 @@ server_memory_plan_enough :: proc(plan: Server_Memory_Plan, needs: Server_Memory
 	}
 
 	if .HTTP3 in needs.protocols {
-		h3 := plan.specs[SERVER_POOL_H3_REQUEST].count
+		records := plan.specs[SERVER_POOL_H3_STREAM].count
 		streams := plan.specs[SERVER_POOL_QUIC_STREAM].count
 
-		if h3 / shares < SERVER_MIN_H3_PER_SHARE do return false
+		if records / shares < SERVER_MIN_H3_RECORDS_PER_SHARE do return false
 		if streams / shares < SERVER_MIN_QUIC_STREAMS_PER_SHARE do return false
 		pages := plan.specs[SERVER_POOL_QUIC_PAGE].count
 
@@ -911,7 +904,6 @@ server_memory :: proc(s: ^Server) -> Server_Memory {
 	sharded := [SERVER_POOLS]^budget.Sharded_Pool {
 		SERVER_POOL_REQUEST_BLOCK = &s._blocks.blocks,
 		SERVER_POOL_REQUEST_LARGE = &s._blocks.large,
-		SERVER_POOL_H3_REQUEST    = &s._h3_requests.requests,
 		SERVER_POOL_H3_STREAM       = &s._h3_requests.records,
 		SERVER_POOL_TLS_RECORD    = &s._records.records,
 		SERVER_POOL_TLS_BATCH     = &s._records.batches,
@@ -990,8 +982,6 @@ server_memory_begin :: proc(s: ^Server, workers: int) -> Error {
 			&s._h3_requests,
 			&s._gauge,
 			server_h3_listeners(s._config, workers),
-			budget.region_slice(&s._region, plan, SERVER_POOL_H3_REQUEST),
-			plan.specs[SERVER_POOL_H3_REQUEST].stride,
 			budget.region_slice(&s._region, plan, SERVER_POOL_H3_STREAM),
 			budget.region_slice(&s._region, plan, SERVER_POOL_QUIC_STREAM),
 			budget.region_slice(&s._region, plan, SERVER_POOL_H3_CONNECTION),

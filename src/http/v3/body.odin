@@ -258,10 +258,14 @@ live_body_fill :: proc(s: ^Live, slot: ^In_Stream) -> (moved: bool) {
 	}
 
 	live_slot_compact(slot)
-	assert(slot.contig < len(slot.buf), "a frame the reader waits for fits its buffer")
+
+	if !live_request_buffer(s, slot) || slot.contig == len(slot.buf) && !live_frame_grow(s, slot) {
+		live_body_fail(slot, stream_error(.H3_Internal_Error), .Local)
+		return true
+	}
+
 	taken := live_body_receive(s, slot, slot.buf[slot.contig:])
 	slot.contig += taken
-	used_mark(&slot.buf_used, slot.contig)
 
 	return taken > 0 || slot.fin || slot.request_body.error != nil
 }
@@ -349,16 +353,14 @@ live_body_trailers :: proc(
 ) {
 	blocked := slot.qpack_waiting
 	slot.qpack_waiting = false
+	largest := u64(stream_buffer_size(s.config^))
 
-	if size > u64(len(slot.buf)) {
+	if size > largest {
 		live_body_refuse(slot, .Request_Header_Fields_Too_Large)
 		return true
 	}
 
-	frame, consumed, error, scope := frame_decode(
-		slot.buf[slot.parsed:slot.contig],
-		u64(len(slot.buf)),
-	)
+	frame, consumed, error, scope := frame_decode(slot.buf[slot.parsed:slot.contig], largest)
 
 	if error == .Need_Input {
 		return false
@@ -374,21 +376,13 @@ live_body_trailers :: proc(
 		return false
 	}
 
-	if !live_slot_fields(s, slot, true) {
+	section: Request_Section
+	section, error, scope = live_section_decode(s, slot, frame.payload, .Trailer)
+
+	if section.exhausted {
 		live_body_fail(slot, stream_error(.H3_Internal_Error), .Local)
 		return true
 	}
-
-	section: Section_Decoded
-	section, _, error, scope = headers_decode_section(
-		&s.dec,
-		slot.id,
-		frame.payload,
-		slot.request_trailers,
-		slot.trailer_storage,
-		.Trailer,
-		true,
-	)
 
 	if error == .Blocked {
 		s.qpack.stats.blocked_sections += 0 if blocked else 1
@@ -413,10 +407,8 @@ live_body_trailers :: proc(
 		}
 	}
 
-	trailers := slot.request_trailers[:section.count]
-
 	if checked, _ := trailers_check(
-		trailers,
+		section.fields,
 		request_field_limit(s.config^),
 		request_field_bytes(s.config^),
 	); checked != nil {
@@ -424,9 +416,10 @@ live_body_trailers :: proc(
 		return true
 	}
 
-	slot.request.trailers = trailers
+	slot.request.trailers = section.fields
 	slot.msg = message
 	slot.parsed += consumed
+	live_frame_settle(slot)
 
 	return true
 }

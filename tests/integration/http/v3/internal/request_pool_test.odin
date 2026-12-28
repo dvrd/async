@@ -16,6 +16,8 @@ import raw "../../../tests/support/quic_raw"
 
 Pool_Test_Blocks :: struct {
 	pool:    budget.Block_Pool,
+	large:   budget.Block_Pool,
+	large_region: []u8,
 	records: budget.Block_Pool,
 	streams: budget.Block_Pool,
 	pages:   budget.Block_Pool,
@@ -35,16 +37,23 @@ POOL_TEST_PAGES :: 4 * quic.STREAM_PAGES
 POOL_TEST_CONNECTIONS :: 4
 POOL_TEST_FLIGHTS :: 4
 POOL_TEST_RECORDS_PER_BLOCK :: 8
+POOL_TEST_LARGE :: 4
 
 pool_test_blocks :: proc(
 	count: int,
 	live_connections := POOL_TEST_CONNECTIONS,
 	stream_blocks := POOL_TEST_STREAM_BLOCKS,
 ) -> ^Pool_Test_Blocks {
-	stride := request_block_bytes(listener_config_default())
 	blocks := new(Pool_Test_Blocks, runtime.heap_allocator())
-	region, failed := mem.alloc_bytes(count * stride, budget.BLOCK_ALIGNMENT, runtime.heap_allocator())
+	region, failed := mem.alloc_bytes(count * REQUEST_BLOCK, budget.BLOCK_ALIGNMENT, runtime.heap_allocator())
 	assert(failed == nil)
+	large_bytes := request_large_bytes(listener_config_default())
+	large, large_failed := mem.alloc_bytes(
+		POOL_TEST_LARGE * large_bytes,
+		budget.BLOCK_ALIGNMENT,
+		runtime.heap_allocator(),
+	)
+	assert(large_failed == nil)
 	record_count := POOL_TEST_RECORDS_PER_BLOCK * count
 	records, records_failed := mem.alloc_bytes(
 		record_count * STREAM_RECORD_BYTES,
@@ -60,7 +69,10 @@ pool_test_blocks :: proc(
 	assert(streams_failed == nil)
 	blocks.region, blocks.record_region, blocks.stream_region = region, records, streams
 	blocks.stream_blocks = stream_blocks
-	assert(budget.block_pool_init_fixed(&blocks.pool, region, stride, count, nil) == .None)
+	blocks.large_region = large
+	assert(budget.block_pool_init_fixed(&blocks.pool, region, REQUEST_BLOCK, count, nil) == .None)
+	assert(budget.block_pool_init_fixed(&blocks.large, large, large_bytes, POOL_TEST_LARGE, nil) == .None)
+	blocks.pool.large = &blocks.large
 	record_stride := STREAM_RECORD_BYTES
 	assert(budget.block_pool_init_fixed(&blocks.records, records, record_stride, record_count, nil) == .None)
 	stream_stride := quic.STREAM_STORE_STRIDE
@@ -105,6 +117,7 @@ pool_test_blocks :: proc(
 
 pool_test_blocks_free :: proc(blocks: ^Pool_Test_Blocks) {
 	budget.block_pool_destroy(&blocks.pool)
+	budget.block_pool_destroy(&blocks.large)
 	budget.block_pool_destroy(&blocks.records)
 	budget.block_pool_destroy(&blocks.streams)
 	budget.block_pool_destroy(&blocks.pages)
@@ -116,6 +129,8 @@ pool_test_blocks_free :: proc(blocks: ^Pool_Test_Blocks) {
 	_ = mem.free_bytes(blocks.connection_region, runtime.heap_allocator())
 	sanitizer.address_unpoison(blocks.page_region)
 	_ = mem.free_bytes(blocks.page_region, runtime.heap_allocator())
+	sanitizer.address_unpoison(blocks.large_region)
+	_ = mem.free_bytes(blocks.large_region, runtime.heap_allocator())
 	sanitizer.address_unpoison(blocks.region)
 	sanitizer.address_unpoison(blocks.record_region)
 	sanitizer.address_unpoison(blocks.stream_region)
@@ -128,6 +143,7 @@ pool_test_blocks_free :: proc(blocks: ^Pool_Test_Blocks) {
 pool_test_handover :: proc(blocks: ^Pool_Test_Blocks) {
 	for pool in ([]^budget.Block_Pool {
 		&blocks.pool,
+		&blocks.large,
 		&blocks.records,
 		&blocks.streams,
 		&blocks.pages,

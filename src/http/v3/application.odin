@@ -27,7 +27,7 @@ Server_Request :: struct {
 	response_min_rate:         int,
 	body_min_rate:             int,
 	release_reason:            Release_Reason,
-	hold:                      ^Held_Block,
+	hold:                      ^Held_Memory,
 	live:                      ^Live,
 }
 
@@ -512,7 +512,7 @@ live_stream_take :: proc(user: rawptr, id: u64, octets: []u8) -> int {
 		return len(octets)
 	}
 
-	if !live_request_block(s, slot) {
+	if !live_request_buffer(s, slot) {
 		slot.starved = true
 		return len(octets)
 	}
@@ -523,7 +523,6 @@ live_stream_take :: proc(user: rawptr, id: u64, octets: []u8) -> int {
 
 	taken := copy(slot.buf[slot.contig:], octets)
 	slot.contig += taken
-	used_mark(&slot.buf_used, slot.contig)
 
 	return taken
 }
@@ -691,7 +690,7 @@ live_request_receive :: proc(s: ^Live, id: u64) -> bool {
 			}
 		}
 
-		if slot.starved || !live_request_block(s, slot) {
+		if slot.starved || !live_request_buffer(s, slot) {
 			return server_reject_request(s, slot)
 		}
 
@@ -706,12 +705,16 @@ live_request_receive :: proc(s: ^Live, id: u64) -> bool {
 				return true
 			}
 
+			if slot.released {
+				live_stream_settle(s, id)
+				return true
+			}
+
 			live_slot_compact(slot)
 		}
 
-		if slot.contig == len(slot.buf) {
-			die_h3(s, "frame limit", HTTP3_Error.Limit_Exceeded, .Connection)
-			return false
+		if slot.contig == len(slot.buf) && !live_frame_grow(s, slot) {
+			return server_reject_request(s, slot)
 		}
 
 		n, fin, e := quic.read(&s.transport, id, slot.buf[slot.contig:])
@@ -723,7 +726,6 @@ live_request_receive :: proc(s: ^Live, id: u64) -> bool {
 
 		slot.contig += n
 		slot.fin = fin
-		used_mark(&slot.buf_used, slot.contig)
 
 		if !live_h3_stream(s, slot) {
 			return false
@@ -782,6 +784,8 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 }
 
 live_request_head :: proc(s: ^Live, slot: ^In_Stream) -> bool {
+	largest := stream_buffer_size(s.config^)
+
 	for slot.parsed < slot.contig {
 		if slot.frame_active {
 			amount := int(min(slot.frame_remaining, u64(slot.contig - slot.parsed)))
@@ -802,7 +806,7 @@ live_request_head :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 			return false
 		}
 
-		if kind == FRAME_HEADERS && length > u64(len(slot.buf) - header) {
+		if kind == FRAME_HEADERS && length > u64(largest - header) {
 			return live_refuse_request(s, slot, .Request_Header_Fields_Too_Large)
 		}
 
@@ -823,10 +827,7 @@ live_request_head :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 		}
 
 		assert(kind == FRAME_HEADERS, "the frames a request starts with are its header section")
-		frame, n, e, e_scope := frame_decode(
-			slot.buf[slot.parsed:slot.contig],
-			u64(len(slot.buf)),
-		)
+		frame, n, e, e_scope := frame_decode(slot.buf[slot.parsed:slot.contig], u64(largest))
 
 		if e == .Need_Input {
 			break
@@ -864,23 +865,12 @@ live_request_section :: proc(
 		return true
 	}
 
-	if !live_slot_fields(s, slot, false) {
-		return live_stream_error(s, slot, .H3_Internal_Error, .Local)
-	}
+	live_buffer_trim(slot)
+	section, header_error, header_error_scope := live_section_decode(s, slot, payload, .Request)
 
-	fields := slot.request_fields
-	section, summary, header_error, header_error_scope := headers_decode_section(
-		&s.dec,
-		slot.id,
-		payload,
-		fields,
-		slot.request_storage,
-		.Request,
-		true,
-		s.config.enable_connect_protocol,
-	)
-	used_mark(&slot.fields_used, section.count)
-	used_mark(&slot.storage_used, section.stored)
+	if section.exhausted {
+		return server_reject_request(s, slot)
+	}
 
 	if header_error == .Blocked {
 		if !slot.qpack_waiting {
@@ -913,15 +903,17 @@ live_request_section :: proc(
 		}
 	}
 
+	summary := section.summary
 	slot.msg = message
 	slot.msg.final_headers = true
 	slot.parsed += consumed
+	live_frame_settle(slot)
 	slot.request.method = summary.method
 	slot.request.target = summary.path
 	slot.request.authority = summary.authority
 	slot.request.scheme = summary.scheme
 	slot.request.protocol = summary.protocol
-	slot.request.headers = fields[summary.pseudo:section.count]
+	slot.request.headers = section.fields[summary.pseudo:]
 
 	if slot.request.authority == "" && summary.host_present {
 		slot.request.authority = summary.host
@@ -1003,6 +995,7 @@ live_refuse_request :: proc(s: ^Live, slot: ^In_Stream, status: http.HTTP_Status
 	slot.qpack_waiting = false
 	slot.frame_active = false
 	slot.parsed = slot.contig
+	live_frame_settle(slot)
 
 	return true
 }
@@ -1193,14 +1186,15 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 		return false
 	}
 
-	if !live_slot_response_wire(s, slot) {
+	HEADERS_HEADER :: 3
+	#assert(RESPONSE_BLOCK_BYTES < 1 << 14)
+	bound := min(section_bound(fields[:count]), RESPONSE_BLOCK_BYTES)
+
+	if !live_response_room(s, slot, HEADERS_HEADER + bound) {
 		return live_stream_error(s, slot, .H3_Internal_Error, .Local)
 	}
 
-	HEADERS_HEADER :: 3
-	#assert(RESPONSE_BLOCK_BYTES < 1 << 14)
-	#assert(HEADERS_HEADER + RESPONSE_BLOCK_BYTES <= RESPONSE_WIRE)
-	block := slot.response_wire[HEADERS_HEADER:][:RESPONSE_BLOCK_BYTES]
+	block := slot.response_wire[HEADERS_HEADER:][:bound]
 	bn, e := block_encode(&s.enc, slot.id, block, fields[:count])
 
 	if e == .Limit_Exceeded || e == .Destination_Undersized {
@@ -1208,12 +1202,10 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	}
 
 	if e != nil {
-		used_mark(&slot.wire_used, HEADERS_HEADER + RESPONSE_BLOCK_BYTES)
 		die_h3(s, "response headers", e, .None)
 		return false
 	}
 
-	used_mark(&slot.wire_used, HEADERS_HEADER + bn)
 	header: [HEADERS_HEADER]u8
 	header_n, he := frame_header_encode(header[:], FRAME_HEADERS, u64(bn))
 
@@ -1227,9 +1219,7 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 		copy(slot.response_wire[header_n:], slot.response_wire[HEADERS_HEADER:][:bn])
 	}
 
-	hn := header_n + bn
-	slot.response_n = hn
-	used_mark(&slot.wire_used, hn)
+	slot.response_n = header_n + bn
 	slot.ready = true
 	s.response_built = true
 
@@ -1379,11 +1369,6 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 		return
 	}
 
-	if !live_slot_response_wire(s, slot) {
-		_ = live_stream_error(s, slot, .H3_Internal_Error, .Local)
-		return
-	}
-
 	slot.rate_blocked = false
 	if slot.request.method == "HEAD" ||
 	   slot.response.status == .No_Content ||
@@ -1503,9 +1488,9 @@ live_response_ended :: proc(slot: ^In_Stream) -> bool {
 }
 
 live_response_fill :: proc(s: ^Live, slot: ^In_Stream) -> Response_Fill {
-	DATA_HEADER :: 3
+	DATA_HEADER :: RESPONSE_PIECE_HEADER
 	#assert(DATA_HEADER >= 1 + 2)
-	CHUNK :: 1024
+	CHUNK :: RESPONSE_PIECE
 
 	if live_response_ended(slot) {
 		return .Held
@@ -1516,6 +1501,11 @@ live_response_fill :: proc(s: ^Live, slot: ^In_Stream) -> Response_Fill {
 			return .Full
 		}
 
+		if !live_response_room(s, slot, trailer_frame_bound(slot.response.trailers)) {
+			_ = live_stream_error(s, slot, .H3_Internal_Error, .Local)
+			return .Failed
+		}
+
 		frame_n, trailer_error, trailer_error_scope := trailer_frame(
 			&s.qpack,
 			&s.enc,
@@ -1524,8 +1514,6 @@ live_response_fill :: proc(s: ^Live, slot: ^In_Stream) -> Response_Fill {
 			slot.response_wire[:],
 			slot.response.trailers,
 		)
-
-		used_mark(&slot.wire_used, frame_n if trailer_error == nil else len(slot.response_wire))
 
 		if trailer_error == .Limit_Exceeded || trailer_error == .Destination_Undersized {
 			_ = live_stream_error(s, slot, .H3_Internal_Error, .Handler)
@@ -1542,6 +1530,11 @@ live_response_fill :: proc(s: ^Live, slot: ^In_Stream) -> Response_Fill {
 		return .More
 	}
 
+	if slot.response_n == 0 && !live_response_room(s, slot, DATA_HEADER + CHUNK) {
+		_ = live_stream_error(s, slot, .H3_Internal_Error, .Local)
+		return .Failed
+	}
+
 	if len(slot.response_wire) - slot.response_n < DATA_HEADER + CHUNK {
 		return .Full
 	}
@@ -1553,7 +1546,6 @@ live_response_fill :: proc(s: ^Live, slot: ^In_Stream) -> Response_Fill {
 		count = copy(payload, slot.response.body[slot.body_at:])
 		slot.body_at += count
 	} else if slot.response.stream.next != nil {
-		used_mark(&slot.wire_used, slot.response_n + DATA_HEADER + CHUNK)
 		status: Stream_Status
 		count, status = slot.response.stream.next(slot.response.stream.data, payload)
 
@@ -1606,7 +1598,6 @@ live_response_fill :: proc(s: ^Live, slot: ^In_Stream) -> Response_Fill {
 	}
 
 	slot.response_n += header_n + count
-	used_mark(&slot.wire_used, slot.response_n + DATA_HEADER - header_n)
 	return .More
 }
 

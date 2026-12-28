@@ -2,6 +2,7 @@ package http3
 
 import "base:intrinsics"
 import "base:runtime"
+import "base:sanitizer"
 import "core:crypto"
 import "shared:async/tls"
 import "core:fmt"
@@ -82,11 +83,8 @@ In_Stream :: struct {
 	frame_active:                                   bool,
 	early_policy_checked:                           bool,
 	early_authorized:                               bool,
-	block:                                          [^]u8,
-	buf_used, fields_used:                          int,
-	storage_used, wire_used:                        int,
-	request_trailers:                               []Field,
-	trailer_storage:                                []u8,
+	memory:                                         budget.Arena,
+	grown:                                          ^Grown_Frame,
 	response_trailers_sent:                         bool,
 	extended:                                       bool,
 	connect:                                        ^Connect_Stream,
@@ -96,8 +94,6 @@ In_Stream :: struct {
 	cancel_pending:                                 bool,
 	id:                                             u64,
 	request:                                        Server_Request,
-	request_fields:                                 []Field,
-	request_storage:                                []u8,
 	refused:                                        int,
 	request_body:                                   Request_Body,
 	response:                                       Server_Response,
@@ -192,7 +188,6 @@ MAX_REQUEST_FIELD_BYTES :: 48 * 1024
 #assert(LIVE_STREAM_BUF <= STREAM_WINDOW_START)
 TRAILER_FIELDS :: 32
 TRAILER_FIELD_BYTES :: 4096
-RESPONSE_WIRE :: 8192
 LISTENER_RETRY_MAX_AGE :: i64(10)
 
 listener_config_default :: proc() -> Live_Config {
@@ -248,8 +243,12 @@ live_config_valid :: proc(config: Live_Config) -> bool {
 }
 
 request_pool_valid :: proc(config: Live_Config) -> bool {
-	if config.request_pool != nil && config.request_pool.block_bytes < request_block_bytes(config) {
-		return false
+	if pool := config.request_pool; pool != nil {
+		large := pool.large.block_bytes if pool.large != nil else 0
+
+		if pool.block_bytes < REQUEST_BLOCK || pool.fixed && large < request_large_bytes(config) {
+			return false
+		}
 	}
 
 	if config.connection_pool != nil && config.connection_pool.block_bytes < live_slot_bytes() {
@@ -341,178 +340,223 @@ live_allocator :: proc(state: ^Live) -> mem.Allocator {
 	return state.allocator
 }
 
-Request_Block_Layout :: struct {
-	buf, fields, storage, wire: int,
-	bytes:                      int,
+REQUEST_BLOCK :: 4096
+REQUEST_BUFFER :: 1024
+SECTION_ROOM :: 256
+RESPONSE_PIECE :: 1024
+RESPONSE_PIECE_HEADER :: 3
+#assert(REQUEST_BUFFER >= 2 * size_of(u64))
+#assert(RESPONSE_PIECE < 1 << 14)
+
+request_large_bytes :: proc(config: Live_Config) -> int {
+	frame := size_of(Grown_Frame) + stream_buffer_size(config)
+	head := RESPONSE_PIECE_HEADER + RESPONSE_BLOCK_BYTES
+	need := budget.ARENA_BLOCK_HEADER + max(frame, head) + budget.BLOCK_ALIGNMENT - 1
+
+	return mem.align_forward_int(need, REQUEST_BLOCK)
 }
 
-request_block_layout :: proc(config: Live_Config) -> Request_Block_Layout {
-	align :: budget.BLOCK_ALIGNMENT
-	layout: Request_Block_Layout
-	at := 0
-	layout.buf = at
-	at += mem.align_forward_int(stream_buffer_size(config), align)
-	layout.fields = at
-	at += mem.align_forward_int(request_field_limit(config) * size_of(Field), align)
-	layout.storage = at
-	at += mem.align_forward_int(request_field_bytes(config), align)
-	layout.wire = at
-	at += mem.align_forward_int(RESPONSE_WIRE, align)
-	layout.bytes = at
+live_request_pool :: proc(state: ^Live) -> ^budget.Block_Pool {
+	if pool := state.config.request_pool; pool != nil {
+		return pool
+	}
 
-	assert(layout.bytes % align == 0)
-	assert(layout.wire + RESPONSE_WIRE <= layout.bytes)
-	return layout
+	if state.blocks == nil {
+		allocator := live_allocator(state)
+		blocks, failed := new(budget.Block_Pool, allocator)
+
+		if failed != nil {
+			return nil
+		}
+
+		config := budget.Block_Pool_Config {
+			block_bytes = REQUEST_BLOCK,
+			backing     = allocator,
+			serialized  = true,
+		}
+
+		made := budget.block_pool_init(blocks, config)
+		assert(made == .None)
+		state.blocks = blocks
+	}
+
+	return state.blocks
 }
 
-request_block_bytes :: proc(config: Live_Config) -> int {
-	return request_block_layout(config).bytes
-}
-
-live_request_block :: proc(state: ^Live, slot: ^In_Stream) -> bool {
-	if slot.block != nil {
+live_request_memory :: proc(state: ^Live, slot: ^In_Stream) -> bool {
+	if slot.memory.pool != nil {
 		return true
 	}
 
-	assert(slot.buf == nil)
-	layout := request_block_layout(state.config^)
-	block: [^]u8
+	pool := live_request_pool(state)
 
-	if pool := state.config.request_pool; pool != nil {
-		assert(pool.block_bytes >= layout.bytes)
-		taken, error := budget.block_take(pool)
+	return pool != nil && budget.arena_init(&slot.memory, pool) == .None
+}
 
-		if error != nil {
-			return false
-		}
-
-		block = taken
-	} else {
-		made, error := mem.alloc_bytes_non_zeroed(
-			layout.bytes,
-			budget.BLOCK_ALIGNMENT,
-			live_allocator(state),
-		)
-
-		if error != nil {
-			return false
-		}
-
-		block = raw_data(made)
+live_request_buffer :: proc(state: ^Live, slot: ^In_Stream) -> bool {
+	if len(slot.buf) > 0 {
+		return true
 	}
 
-	slot.block = block
-	slot.buf = block[layout.buf:][:stream_buffer_size(state.config^)]
-	fields := cast([^]Field)&block[layout.fields]
-	slot.request_fields = fields[:request_field_limit(state.config^)]
-	slot.request_storage = block[layout.storage:][:request_field_bytes(state.config^)]
-	slot.response_wire = block[layout.wire:][:RESPONSE_WIRE]
-	slot.buf_used, slot.fields_used, slot.storage_used, slot.wire_used = 0, 0, 0, 0
+	assert(slot.contig == slot.parsed && slot.grown == nil)
+
+	if !live_request_memory(state, slot) {
+		return false
+	}
+
+	buf, failed := budget.arena_alloc_rest(&slot.memory, REQUEST_BUFFER)
+
+	if failed != nil {
+		return false
+	}
+
+	slot.buf, slot.parsed, slot.contig = buf, 0, 0
+
 	return true
 }
 
-live_request_block_give :: proc(state: ^Live, slot: ^In_Stream) {
-	if slot.block == nil {
-		assert(slot.buf == nil)
+live_buffer_trim :: proc(slot: ^In_Stream) {
+	buf, keep := &slot.buf, max(slot.contig, REQUEST_BUFFER)
+
+	if slot.grown != nil {
+		buf, keep = &slot.grown.before, REQUEST_BUFFER
+	} else if slot.fin {
+		keep = slot.contig
+	}
+
+	if len(buf^) > keep && raw_data(buf^) == slot.memory.last {
+		buf^ = budget.arena_trim(&slot.memory, buf^, keep)
+	}
+}
+
+Grown_Frame :: struct {
+	arena:  budget.Arena,
+	before: []u8,
+}
+
+live_frame_grow :: proc(state: ^Live, slot: ^In_Stream) -> bool {
+	assert(slot.grown == nil, "a frame grows once, to its whole size")
+	assert(slot.parsed == 0 && slot.contig == len(slot.buf), "a frame grows out of a full buffer")
+	_, length, header, error := normal_frame_header(slot.buf)
+	assert(error == nil && length <= u64(stream_buffer_size(state.config^) - header))
+	size := header + int(length)
+	assert(size > len(slot.buf))
+	arena: budget.Arena
+	pool := live_request_pool(state)
+
+	if pool == nil || budget.arena_init(&arena, pool) != .None {
+		return false
+	}
+
+	memory, failed := budget.arena_alloc(
+		&arena,
+		size_of(Grown_Frame) + size,
+		align_of(Grown_Frame),
+		false,
+	)
+
+	if failed != nil {
+		budget.arena_destroy(&arena)
+		return false
+	}
+
+	grown := cast(^Grown_Frame)raw_data(memory)
+	grown^ = { arena = arena, before = slot.buf }
+	octets := memory[size_of(Grown_Frame):]
+	copy(octets, slot.buf)
+	slot.grown, slot.buf = grown, octets
+
+	return true
+}
+
+live_frame_settle :: proc(slot: ^In_Stream) {
+	if slot.grown == nil {
 		return
 	}
 
-	assert(slot.buf_used <= len(slot.buf))
-	assert(slot.wire_used <= len(slot.response_wire))
-	held := Held_Block {
-		block        = slot.block,
-		layout       = request_block_layout(state.config^),
-		pool         = state.config.request_pool,
-		allocator    = live_allocator(state),
-		buf_used     = slot.buf_used * size_of(u8),
-		fields_used  = slot.fields_used * size_of(Field),
-		storage_used = slot.storage_used * size_of(u8),
-		wire_used    = slot.wire_used * size_of(u8),
+	assert(slot.parsed == slot.contig, "a grown buffer holds one frame and nothing after it")
+	slot.buf, slot.parsed, slot.contig = slot.grown.before, 0, 0
+	live_grown_free(slot)
+}
+
+live_grown_free :: proc(slot: ^In_Stream) {
+	arena := slot.grown.arena
+	slot.grown = nil
+	request_memory_free(&arena)
+}
+
+live_response_room :: proc(state: ^Live, slot: ^In_Stream, least: int) -> bool {
+	if len(slot.response_wire) >= least {
+		return true
 	}
+
+	assert(slot.response_n == 0, "an answer's room is replaced while it is empty")
+
+	if !live_request_memory(state, slot) {
+		return false
+	}
+
+	wire, failed := budget.arena_alloc_rest(&slot.memory, least)
+
+	if failed != nil {
+		return false
+	}
+
+	slot.response_wire = wire
+
+	return true
+}
+
+live_request_memory_give :: proc(slot: ^In_Stream) {
+	if slot.grown != nil {
+		live_grown_free(slot)
+	}
+
+	slot.buf, slot.response_wire = nil, nil
 
 	if hold := slot.request.hold; hold != nil {
 		assert(hold.request == &slot.request)
-		hold^ = held
+		hold^ = { arena = slot.memory }
 		slot.request.hold = nil
 	} else {
-		held_block_wipe_give(&held)
+		request_memory_free(&slot.memory)
 	}
 
-	slot.block = nil
-	slot.buf, slot.request_fields, slot.request_storage, slot.response_wire = nil, nil, nil, nil
-	slot.buf_used, slot.fields_used, slot.storage_used, slot.wire_used = 0, 0, 0, 0
+	slot.memory = {}
 }
 
-Held_Block :: struct {
-	request:                 ^Server_Request,
-	block:                   [^]u8,
-	layout:                  Request_Block_Layout,
-	pool:                    ^budget.Block_Pool,
-	allocator:               mem.Allocator,
-	buf_used, fields_used:   int,
-	storage_used, wire_used: int,
+request_memory_free :: proc(arena: ^budget.Arena) {
+	for block := arena.first; block != nil; block = block.next {
+		octets := (cast([^]u8)block)[budget.ARENA_BLOCK_HEADER:block.bytes]
+		sanitizer.address_unpoison(octets)
+		crypto.zero_explicit(raw_data(octets), len(octets))
+	}
+
+	budget.arena_destroy(arena)
 }
 
-held_block_take :: proc(hold: ^Held_Block, r: ^Server_Request) {
+Held_Memory :: struct {
+	request: ^Server_Request,
+	arena:   budget.Arena,
+}
+
+held_memory_take :: proc(hold: ^Held_Memory, r: ^Server_Request) {
 	assert(r.hold == nil)
 	assert(hold.request == nil)
-	assert(hold.block == nil)
+	assert(hold.arena.pool == nil)
+	assert(r.live == nil || r.live.config.request_pool != nil, "the memory outlives its pool")
 	hold^ = { request = r }
 	r.hold = hold
 }
 
-held_block_give :: proc(hold: ^Held_Block) {
+held_memory_give :: proc(hold: ^Held_Memory) {
 	if hold.request != nil {
 		assert(hold.request.hold == hold)
 		hold.request.hold = nil
-		hold^ = {}
-		return
 	}
 
-	if hold.block != nil {
-		held_block_wipe_give(hold)
-	}
-
+	request_memory_free(&hold.arena)
 	hold^ = {}
-}
-
-held_block_wipe_give :: proc(held: ^Held_Block) {
-	assert(held.block != nil)
-	layout := held.layout
-	parts := [4][2]int {
-		{ layout.buf, held.buf_used },
-		{ layout.fields, held.fields_used },
-		{ layout.storage, held.storage_used },
-		{ layout.wire, held.wire_used },
-	}
-
-	for part in parts {
-		assert(part[0] + part[1] <= layout.bytes)
-		if part[1] > 0 {
-			intrinsics.mem_zero_volatile(&held.block[part[0]], part[1])
-		}
-	}
-
-	intrinsics.atomic_thread_fence(.Seq_Cst)
-
-	if held.pool != nil {
-		budget.block_give(held.pool, held.block)
-	} else {
-		_ = mem.free_bytes(held.block[:layout.bytes], held.allocator)
-	}
-}
-
-wipe_prefix :: proc(s: $T/[]$E, used: int) {
-	assert(used >= 0)
-	assert(used <= len(s))
-	if used > 0 {
-		crypto.zero_explicit(raw_data(s), used * size_of(E))
-	}
-}
-
-used_mark :: proc(used: ^int, n: int) {
-	assert(n >= 0)
-	used^ = max(used^, n)
 }
 
 wiped_delete :: proc(s: $T/[]$E, allocator: mem.Allocator) {
@@ -586,46 +630,97 @@ live_uni_free :: proc(state: ^Live, stream: ^Uni_Stream) {
 	stream^ = {}
 }
 
-live_slot_fields :: proc(state: ^Live, slot: ^In_Stream, trailers: bool) -> bool {
-	if !trailers {
-		return live_request_block(state, slot)
-	}
-
-	if slot.request_trailers == nil {
-		made, failed := make([]Field, request_field_limit(state.config^), live_allocator(state))
-
-		if failed != nil {
-			return false
-		}
-
-		slot.request_trailers = made
-	}
-
-	if slot.trailer_storage == nil {
-		made, failed := make([]u8, request_field_bytes(state.config^), live_allocator(state))
-
-		if failed != nil {
-			return false
-		}
-
-		slot.trailer_storage = made
-	}
-
-	return true
+Section_Memory :: struct {
+	arena:     ^budget.Arena,
+	piece:     []u8,
+	before:    int,
+	most:      int,
+	exhausted: bool,
 }
 
-live_slot_response_wire :: proc(state: ^Live, slot: ^In_Stream) -> bool {
-	return live_request_block(state, slot)
+section_memory_more :: proc(user: rawptr, stored, least: int) -> []u8 {
+	memory := cast(^Section_Memory)user
+
+	if least > memory.most - stored {
+		return nil
+	}
+
+	piece, failed := budget.arena_alloc_rest(memory.arena, least)
+
+	if failed != nil {
+		memory.exhausted = true
+		return nil
+	}
+
+	memory.piece, memory.before = piece, stored
+
+	return piece[:min(len(piece), memory.most - stored)]
+}
+
+Request_Section :: struct {
+	fields:      []Field,
+	summary:     Section_Summary,
+	acknowledge: bool,
+	exhausted:   bool,
+}
+
+live_section_decode :: proc(
+	state: ^Live,
+	slot: ^In_Stream,
+	payload: []u8,
+	kind: Section_Kind,
+) -> (
+	result: Request_Section,
+	error: Error,
+	scope: Error_Scope,
+) {
+	config := state.config^
+	memory := Section_Memory { arena = &slot.memory, most = request_field_bytes(config) }
+	first := section_memory_more(&memory, 0, min(SECTION_ROOM, memory.most))
+
+	if first == nil {
+		return { exhausted = true }, .Limit_Exceeded, .None
+	}
+
+	table: [MAX_REQUEST_FIELDS]Field = ---
+	section: Section_Decoded
+	section, result.summary, error, scope = headers_decode_section(
+		&state.dec,
+		slot.id,
+		payload,
+		table[:request_field_limit(config)],
+		first,
+		kind,
+		true,
+		config.enable_connect_protocol && kind == .Request,
+		{ section_memory_more, &memory },
+	)
+
+	if error != nil {
+		_ = budget.arena_trim(&slot.memory, memory.piece, 0)
+		result.exhausted = memory.exhausted
+		return result, error, scope
+	}
+
+	_ = budget.arena_trim(&slot.memory, memory.piece, section.stored - memory.before)
+	size := section.count * size_of(Field)
+	kept, failed := budget.arena_alloc(&slot.memory, size, align_of(Field), false)
+
+	if failed != nil {
+		return { exhausted = true }, .Limit_Exceeded, .None
+	}
+
+	result.fields = (cast([^]Field)raw_data(kept))[:section.count]
+	copy(result.fields, table[:section.count])
+	result.acknowledge = section.acknowledge
+
+	return result, {}, .None
 }
 
 live_slot_free :: proc(state: ^Live, slot: ^In_Stream) {
-	allocator := live_allocator(state)
-	live_request_block_give(state, slot)
-	wiped_delete(slot.request_trailers, allocator)
-	wiped_delete(slot.trailer_storage, allocator)
-	wiped_free(slot.connect, allocator)
+	live_request_memory_give(slot)
+	wiped_free(slot.connect, live_allocator(state))
 	slot.connect = nil
-	slot.trailer_storage, slot.request_trailers = nil, nil
 }
 
 Live_Crypto :: struct {
@@ -738,6 +833,7 @@ Live :: struct {
 	decoder:                                                   Out_Stream,
 	uni_streams:                                               [PEER_UNI_STREAMS]Uni_Stream,
 	requests:                                                  Request_List,
+	blocks:                                                    ^budget.Block_Pool,
 	open_requests:                                             int,
 	requests_seen:                                             u64,
 	reason:                                                    string,
@@ -2743,6 +2839,12 @@ live_slots_free :: proc(state: ^Live) {
 
 	for &stream in state.uni_streams {
 		live_uni_free(state, &stream)
+	}
+
+	if state.blocks != nil {
+		budget.block_pool_destroy(state.blocks)
+		free(state.blocks, live_allocator(state))
+		state.blocks = nil
 	}
 }
 

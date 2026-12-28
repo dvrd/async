@@ -25,7 +25,6 @@ server_memory_holds_connections_back_while_its_pool_is_empty :: proc(t: ^testing
 	limit := async.server_memory_required({
 		workers = 1,
 		request_bytes = request_bytes,
-		h3_block_bytes = async.h3_request_block_bytes({}),
 		protocols = {.HTTP1},
 		ws_session = async.ws_session_slot_bytes(sessions) or_else 0,
 	})
@@ -418,7 +417,6 @@ server_tls_record_units_cannot_deadlock_on_partial_frames :: proc(t: ^testing.T)
 	shape := async.Server_Memory_Shape {
 		workers        = 2,
 		request_bytes  = async.SERVER_DEFAULT_REQUEST_BYTES,
-		h3_block_bytes = async.h3_request_block_bytes({}),
 		protocols      = {.HTTP1, .HTTP2},
 		tls            = true,
 		ws_session     = async.ws_session_slot_bytes({}) or_else 0,
@@ -600,7 +598,6 @@ smh_run :: proc(t: ^testing.T, h2: bool, path: string) {
 	shape := async.Server_Memory_Shape {
 		workers        = 2,
 		request_bytes  = async.SERVER_DEFAULT_REQUEST_BYTES,
-		h3_block_bytes = async.h3_request_block_bytes({}),
 		protocols      = {.HTTP1, .HTTP2},
 		tls            = true,
 		ws_session     = async.ws_session_slot_bytes({}) or_else 0,
@@ -707,7 +704,6 @@ sml_shape :: proc(connections: int) -> async.Server_Memory_Shape {
 	return {
 		workers        = 2,
 		request_bytes  = async.SERVER_DEFAULT_REQUEST_BYTES,
-		h3_block_bytes = async.h3_request_block_bytes({}),
 		protocols      = {.HTTP1, .HTTP2},
 		tls            = true,
 		ws_session     = async.ws_session_slot_bytes({}) or_else 0,

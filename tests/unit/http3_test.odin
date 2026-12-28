@@ -1597,6 +1597,7 @@ h3_test_record_blocks :: proc(l: ^H3_Server) {
 		{ block_bytes = REQUEST_BLOCK_BYTES, keep = H3_RECORD_SPARES, backing = context.allocator },
 	)
 	assert(initialized == .None)
+	l._live.config.request_pool = &l._blocks
 }
 
 refusing_allocator :: proc() -> mem.Allocator {
@@ -2176,8 +2177,6 @@ h3_connection_pool_admits_every_planned_connection_across_shards :: proc(t: ^tes
 		&gauge,
 		WORKERS,
 		nil,
-		budget.BLOCK_ALIGNMENT,
-		nil,
 		nil,
 		region,
 		STRIDE,
@@ -2254,8 +2253,6 @@ h3_store_open :: proc(t: ^testing.T, s: ^H3_Store) -> bool {
 		&s.pools,
 		&s.gauge,
 		H3_STORE_WORKERS,
-		nil,
-		none,
 		nil,
 		region,
 		nil,

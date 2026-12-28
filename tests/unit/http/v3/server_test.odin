@@ -1312,11 +1312,12 @@ h3_open_requests_count_follows_the_slots :: proc(t: ^testing.T) {
 }
 
 @(test)
-h3_finished_request_block_serves_the_next_request :: proc(t: ^testing.T) {
-	pool := request_test_pool(2)
+h3_a_finished_requests_block_serves_the_next_request :: proc(t: ^testing.T) {
+	pool: Request_Test_Pool
+	request_test_pool(&pool, 2)
 	defer request_test_pool_destroy(&pool)
 	records := record_test_pool(3)
-	defer request_test_pool_destroy(&records)
+	defer record_test_pool_destroy(&records)
 	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
@@ -1325,29 +1326,26 @@ h3_finished_request_block_serves_the_next_request :: proc(t: ^testing.T) {
 	s.config.record_pool = &records.pool
 	s.allocator = mem.panic_allocator()
 	first := live_in_stream(s, 0)
-	assert(live_request_block(s, first))
-	testing.expect(t, first.block != nil, "a block taken")
-	testing.expect_value(t, len(first.buf), stream_buffer_size(s.config^))
-	testing.expect_value(t, len(first.request_fields), request_field_limit(s.config^))
-	testing.expect_value(t, len(first.request_storage), request_field_bytes(s.config^))
-	testing.expect_value(t, len(first.response_wire), RESPONSE_WIRE)
-	assert(live_slot_fields(s, first, false) && live_slot_response_wire(s, first))
+	testing.expect_value(t, budget.block_pool_out(&pool.pool), 0)
+	assert(live_request_buffer(s, first))
+	testing.expect_value(t, len(first.buf), REQUEST_BLOCK - budget.ARENA_BLOCK_HEADER)
 	testing.expect_value(t, budget.block_pool_out(&pool.pool), 1)
-	block := first.block
+	block := first.memory.first
 	live_release(s, first, .Completed)
-	testing.expect(t, first.response_wire != nil, "the block stays until the slot is reused")
+	testing.expect(t, first.buf != nil, "the block stays until the slot is freed")
 	live_slot_free(s, first)
+	testing.expect(t, first.buf == nil && first.response_wire == nil && first.memory == {})
 	live_slot_clear(s, first)
 	testing.expect_value(t, budget.block_pool_out(&pool.pool), 0)
 
 	next := live_in_stream(s, 4)
-	assert(live_request_block(s, next))
-	testing.expect(t, next.block == block, "the last block given back is the next taken")
+	assert(live_request_buffer(s, next))
+	testing.expect(t, next.memory.first == block, "the last block given back is the next taken")
 	other := live_in_stream(s, 8)
-	assert(live_request_block(s, other))
+	assert(live_request_buffer(s, other))
 	refused := live_in_stream(s, 12)
-	testing.expect(t, !live_request_block(s, refused), "the pool is empty")
-	testing.expect(t, refused.buf == nil && refused.block == nil)
+	testing.expect(t, !live_request_buffer(s, refused), "the pool is empty")
+	testing.expect(t, refused.buf == nil && refused.memory.first == nil)
 	testing.expect_value(t, pool.pool.stats.exhausted, 1)
 
 	for slot in ([3]^In_Stream{next, other, refused}) {
@@ -1359,8 +1357,9 @@ h3_finished_request_block_serves_the_next_request :: proc(t: ^testing.T) {
 }
 
 @(test)
-h3_reused_request_block_holds_none_of_the_last_request :: proc(t: ^testing.T) {
-	pool := request_test_pool(1)
+h3_a_reused_block_holds_none_of_the_last_request :: proc(t: ^testing.T) {
+	pool: Request_Test_Pool
+	request_test_pool(&pool, 1, 1)
 	defer request_test_pool_destroy(&pool)
 	peers := [2]^Live{live_alone(), live_alone()}
 	defer for p in peers do free(p)
@@ -1371,38 +1370,106 @@ h3_reused_request_block_holds_none_of_the_last_request :: proc(t: ^testing.T) {
 	}
 
 	first := live_in_stream(peers[0], 0)
-	assert(live_request_block(peers[0], first))
-	request_block_write(first)
-	block := first.block
+	assert(live_request_buffer(peers[0], first))
+	request_memory_write(peers[0], first)
+	block := first.memory.first
 	live_slot_free(peers[0], first)
 	live_slot_clear(peers[0], first)
+	request_test_pool_expect_wiped(t, &pool)
 
 	next := live_in_stream(peers[1], 0)
-	assert(live_request_block(peers[1], next))
-	testing.expect(t, next.block == block, "the one block, reused")
-	testing.expect(t, mem.check_zero(next.buf[:REQUEST_TEST_OCTETS]), "the stream's octets wiped")
-	testing.expect(t, mem.check_zero(next.request_storage[:64]), "the head's octets wiped")
-	testing.expect(t, mem.check_zero(next.response_wire[:64]), "the response's octets wiped")
-	testing.expect_value(t, next.request_fields[0], Field{})
-	testing.expect_value(t, next.request_fields[1], Field{})
-	testing.expect(t, next.buf_used == 0 && next.wire_used == 0, "nothing written yet")
+	assert(live_request_buffer(peers[1], next))
+	testing.expect(t, next.memory.first == block, "the one block, reused")
+	testing.expect(t, mem.check_zero(next.buf), "the last request's octets wiped")
 	live_slot_free(peers[1], next)
 	live_slot_clear(peers[1], next)
 }
 
-record_test_pool :: proc(count: int) -> Request_Test_Pool {
+@(test)
+h3_a_request_pool_serves_the_largest_head_or_is_refused :: proc(t: ^testing.T) {
+	config := listener_config_default()
+	certificate: tls.Certificate
+	config.certificates = { &certificate }
+	testing.expect(t, live_config_valid(config), "a connection may make its own")
+	need := request_large_bytes(config)
+	testing.expect(t, need >= size_of(Grown_Frame) + stream_buffer_size(config) && need % REQUEST_BLOCK == 0)
+	testing.expect(t, need >= RESPONSE_BLOCK_BYTES + request_field_bytes(config) / 2)
+	heap: budget.Block_Pool
+	assert(budget.block_pool_init(&heap, { block_bytes = REQUEST_BLOCK, backing = context.allocator }) == .None)
+	defer budget.block_pool_destroy(&heap)
+	config.request_pool = &heap
+	testing.expect(t, request_pool_valid(config), "the heap gives blocks of any size")
+
+	Case :: struct {
+		block, large: int,
+		valid:        bool,
+	}
+
+	for sample in ([]Case{ { REQUEST_BLOCK, 0, false }, { REQUEST_BLOCK, need - REQUEST_BLOCK, false }, { REQUEST_BLOCK, need, true }, { REQUEST_BLOCK / 2, need, false } }) {
+		region, failed := mem.alloc_bytes(sample.block + sample.large, budget.BLOCK_ALIGNMENT)
+		assert(failed == nil)
+		defer _ = mem.free_bytes(region)
+		defer sanitizer.address_unpoison(region)
+		pool, large: budget.Block_Pool
+		assert(budget.block_pool_init_fixed(&pool, region[:sample.block], sample.block, 1, nil) == .None)
+		defer budget.block_pool_destroy(&pool)
+
+		if sample.large > 0 {
+			assert(budget.block_pool_init_fixed(&large, region[sample.block:], sample.large, 1, nil) == .None)
+			pool.large = &large
+		}
+
+		defer if sample.large > 0 do budget.block_pool_destroy(&large)
+		config.request_pool = &pool
+		testing.expectf(t, request_pool_valid(config) == sample.valid, "%v", sample)
+		testing.expect_value(t, live_config_valid(config), sample.valid)
+	}
+}
+
+@(test)
+h3_a_connection_without_a_pool_makes_its_own_and_ends_it :: proc(t: ^testing.T) {
+	s := live_alone()
+	defer free(s)
+	testing.expect(t, s.blocks == nil)
+	slots: [3]^In_Stream
+
+	for &slot, i in slots {
+		slot = live_in_stream(s, u64(4 * i))
+		testing.expect(t, live_request_buffer(s, slot))
+	}
+
+	testing.expect(t, s.blocks != nil && s.blocks.block_bytes == REQUEST_BLOCK)
+	testing.expect_value(t, budget.block_pool_out(s.blocks), len(slots))
+	live_slot_free(s, slots[1])
+	testing.expect_value(t, budget.block_pool_out(s.blocks), len(slots) - 1)
+	live_slots_free(s)
+	testing.expect(t, s.blocks == nil)
+}
+
+Record_Test_Pool :: struct {
+	pool:   budget.Block_Pool,
+	region: []u8,
+}
+
+record_test_pool :: proc(count: int) -> Record_Test_Pool {
 	region, failed := mem.alloc_bytes(count * STREAM_RECORD_BYTES, budget.BLOCK_ALIGNMENT)
 	assert(failed == nil)
 	mem.set(raw_data(region), 0xa5, len(region))
-	pool := Request_Test_Pool { region = region }
+	pool := Record_Test_Pool { region = region }
 	assert(budget.block_pool_init_fixed(&pool.pool, region, STREAM_RECORD_BYTES, count, nil) == .None)
 	return pool
+}
+
+record_test_pool_destroy :: proc(pool: ^Record_Test_Pool) {
+	budget.block_pool_destroy(&pool.pool)
+	sanitizer.address_unpoison(pool.region)
+	_ = mem.free_bytes(pool.region)
 }
 
 @(test)
 h3_a_requests_record_is_empty_when_taken_and_wiped_when_given_back :: proc(t: ^testing.T) {
 	records := record_test_pool(1)
-	defer request_test_pool_destroy(&records)
+	defer record_test_pool_destroy(&records)
 	s := live_alone()
 	defer free(s)
 	s.config.record_pool = &records.pool
@@ -1423,7 +1490,7 @@ h3_a_requests_record_is_empty_when_taken_and_wiped_when_given_back :: proc(t: ^t
 h3_a_request_holds_a_record_of_the_pool_only_while_it_has_one :: proc(t: ^testing.T) {
 	RECORDS :: 3
 	records := record_test_pool(RECORDS)
-	defer request_test_pool_destroy(&records)
+	defer record_test_pool_destroy(&records)
 	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
@@ -1447,37 +1514,76 @@ h3_a_request_holds_a_record_of_the_pool_only_while_it_has_one :: proc(t: ^testin
 }
 
 Request_Test_Pool :: struct {
-	pool:   budget.Block_Pool,
-	region: []u8,
+	pool, large:          budget.Block_Pool,
+	region, large_region: []u8,
 }
 
-request_test_pool :: proc(count: int) -> Request_Test_Pool {
-	stride := request_block_bytes(listener_config_default())
-	region, failed := mem.alloc_bytes(count * stride, budget.BLOCK_ALIGNMENT)
+request_test_pool :: proc(pool: ^Request_Test_Pool, count: int, large := 0) {
+	failed: mem.Allocator_Error
+	pool.region, failed = mem.alloc_bytes(count * REQUEST_BLOCK, budget.BLOCK_ALIGNMENT)
 	assert(failed == nil)
-	pool := Request_Test_Pool { region = region }
-	assert(budget.block_pool_init_fixed(&pool.pool, region, stride, count, nil) == .None)
-	return pool
+	assert(budget.block_pool_init_fixed(&pool.pool, pool.region, REQUEST_BLOCK, count, nil) == .None)
+
+	if large > 0 {
+		stride := request_large_bytes(listener_config_default())
+		pool.large_region, failed = mem.alloc_bytes(large * stride, budget.BLOCK_ALIGNMENT)
+		assert(failed == nil)
+		assert(budget.block_pool_init_fixed(&pool.large, pool.large_region, stride, large, nil) == .None)
+		pool.pool.large = &pool.large
+	}
 }
 
 request_test_pool_destroy :: proc(pool: ^Request_Test_Pool) {
 	budget.block_pool_destroy(&pool.pool)
 	sanitizer.address_unpoison(pool.region)
 	_ = mem.free_bytes(pool.region)
+
+	if pool.large_region != nil {
+		budget.block_pool_destroy(&pool.large)
+		sanitizer.address_unpoison(pool.large_region)
+		_ = mem.free_bytes(pool.large_region)
+	}
+}
+
+request_test_pool_expect_wiped :: proc(t: ^testing.T, pool: ^Request_Test_Pool, loc := #caller_location) {
+	testing.expect_value(t, budget.block_pool_out(&pool.pool), 0, loc)
+	sanitizer.address_unpoison(pool.region)
+
+	for at := 0; at < len(pool.region); at += REQUEST_BLOCK {
+		octets := pool.region[at:][budget.ARENA_BLOCK_HEADER:REQUEST_BLOCK]
+		testing.expectf(t, mem.check_zero(octets), "block %d went back holding octets", at / REQUEST_BLOCK, loc = loc)
+	}
+
+	if pool.large_region == nil do return
+	testing.expect_value(t, budget.block_pool_out(&pool.large), 0, loc)
+	sanitizer.address_unpoison(pool.large_region)
+	stride := pool.large.block_bytes
+
+	for at := 0; at < len(pool.large_region); at += stride {
+		octets := pool.large_region[at:][budget.ARENA_BLOCK_HEADER:stride]
+		testing.expectf(t, mem.check_zero(octets), "large block %d went back holding octets", at / stride, loc = loc)
+	}
 }
 
 REQUEST_TEST_OCTETS :: 300
 
-request_block_write :: proc(slot: ^In_Stream) {
-	mem.set(raw_data(slot.buf), 0xa5, REQUEST_TEST_OCTETS)
-	used_mark(&slot.buf_used, REQUEST_TEST_OCTETS)
-	mem.set(raw_data(slot.request_storage), 0xb6, 64)
-	used_mark(&slot.storage_used, 64)
-	slot.request_fields[0] = { name = "authorization", value = "Bearer synthetic" }
-	slot.request_fields[1] = { name = ":path", value = "/private" }
-	used_mark(&slot.fields_used, 2)
-	mem.set(raw_data(slot.response_wire), 0xc7, 64)
-	used_mark(&slot.wire_used, 64)
+request_memory_write :: proc(s: ^Live, slot: ^In_Stream) {
+	mem.set(raw_data(slot.buf), 0xa5, len(slot.buf))
+	slot.contig = REQUEST_TEST_OCTETS
+	live_buffer_trim(slot)
+	assert(len(slot.buf) == REQUEST_BUFFER)
+	strings, failed := budget.arena_alloc(&slot.memory, 64, 1, false)
+	assert(failed == nil)
+	mem.set(raw_data(strings), 0xb6, len(strings))
+	fields: []u8
+	fields, failed = budget.arena_alloc(&slot.memory, 2 * size_of(Field), align_of(Field), false)
+	assert(failed == nil)
+	slot.request.headers = (cast([^]Field)raw_data(fields))[:2]
+	slot.request.headers[0] = { name = "authorization", value = string(strings) }
+	slot.request.headers[1] = { name = ":path", value = "/private" }
+	assert(live_response_room(s, slot, RESPONSE_PIECE))
+	mem.set(raw_data(slot.response_wire), 0xc7, len(slot.response_wire))
+	assert(budget.arena_room(&slot.memory) == 0)
 }
 
 pace_one_millisecond :: proc(
@@ -1772,7 +1878,7 @@ h3_idle_one_way_streams_give_their_buffers_back :: proc(t: ^testing.T) {
 	request := live_in_stream(p, 0)
 	assert(live_uni_buffer(p, control))
 	assert(live_uni_buffer(p, encoder))
-	assert(live_request_block(p, request))
+	assert(live_request_buffer(p, request))
 	testing.expect_value(t, len(control.buf), int(uni_stream_window(p.config^)))
 	control.contig, control.parsed = 5, 5
 	encoder.contig = 3
@@ -1827,15 +1933,19 @@ wipe_check_proc :: proc(
 @(test)
 h3_request_storage_is_wiped_when_given_back :: proc(t: ^testing.T) {
 	check := Wipe_Check { backing = context.allocator }
+	slots: [12]^In_Stream
+	pool: Request_Test_Pool
+	request_test_pool(&pool, len(slots))
+	defer request_test_pool_destroy(&pool)
 	p := live_alone()
 	defer free(p)
+	p.config.request_pool = &pool.pool
 	p.allocator = wipe_check_allocator(&check)
-	slots: [12]^In_Stream
 
 	for &slot, i in slots {
 		slot = live_in_stream(p, u64(4 * i))
-		assert(slot != nil && live_request_block(p, slot))
-		request_block_write(slot)
+		assert(slot != nil && live_request_buffer(p, slot))
+		request_memory_write(p, slot)
 	}
 
 	body: [300]u8
@@ -1871,13 +1981,15 @@ h3_request_storage_is_wiped_when_given_back :: proc(t: ^testing.T) {
 
 	live_slots_free(p)
 	testing.expect(t, p.requests == {}, "no request left")
-	testing.expect(t, check.given >= len(slots) + 2, "storage was given back")
+	testing.expect(t, check.given >= 3, "storage was given back")
 	testing.expectf(t, check.unwiped == 0, "%d of %d blocks went back holding octets", check.unwiped, check.given)
+	request_test_pool_expect_wiped(t, &pool)
 }
 
 @(test)
-h3_held_request_block_outlives_its_slot :: proc(t: ^testing.T) {
-	pool := request_test_pool(1)
+h3_held_request_memory_outlives_its_slot :: proc(t: ^testing.T) {
+	pool: Request_Test_Pool
+	request_test_pool(&pool, 1)
 	defer request_test_pool_destroy(&pool)
 	s := live_alone()
 	defer free(s)
@@ -1886,39 +1998,32 @@ h3_held_request_block_outlives_its_slot :: proc(t: ^testing.T) {
 	s.config.request_pool = &pool.pool
 
 	slot := live_in_stream(s, 0)
-	assert(live_request_block(s, slot))
-	request_block_write(slot)
-	block := slot.block
-	storage := slot.request_storage
-	hold: Held_Block
-	held_block_take(&hold, &slot.request)
+	assert(live_request_buffer(s, slot))
+	request_memory_write(s, slot)
+	block := slot.memory.first
+	held := slot.request.headers[0].value
+	hold: Held_Memory
+	held_memory_take(&hold, &slot.request)
 	live_slot_free(s, slot)
 	live_slot_clear(s, slot)
-	testing.expect(t, hold.request == nil && hold.block == block, "the block went to its holder")
+	testing.expect(t, hold.request == nil && hold.arena.first == block, "the block went to its holder")
 	testing.expect_value(t, budget.block_pool_out(&pool.pool), 1)
-	testing.expect_value(t, storage[0], u8(0xb6))
-	testing.expect_value(t, storage[63], u8(0xb6))
-	held_block_give(&hold)
-	testing.expect_value(t, budget.block_pool_out(&pool.pool), 0)
-	testing.expect(t, hold == Held_Block{}, "the hold is over")
+	testing.expect(t, held[0] == 0xb6 && held[63] == 0xb6, "the head's octets changed while they were held")
+	held_memory_give(&hold)
+	testing.expect(t, hold == Held_Memory{}, "the hold is over")
+	request_test_pool_expect_wiped(t, &pool)
 
 	next := live_in_stream(s, 4)
-	assert(live_request_block(s, next))
-	testing.expect(t, next.block == block, "the one block, reused")
-	testing.expect(t, mem.check_zero(next.buf[:REQUEST_TEST_OCTETS]), "the stream's octets wiped")
-	testing.expect(t, mem.check_zero(next.request_storage[:64]), "the head's octets wiped")
-	testing.expect(t, mem.check_zero(next.response_wire[:64]), "the response's octets wiped")
-	testing.expect_value(t, next.request_fields[0], Field{})
-	testing.expect_value(t, next.request_fields[1], Field{})
-	request_block_write(next)
-
-	held_block_take(&hold, &next.request)
-	held_block_give(&hold)
+	assert(live_request_buffer(s, next))
+	testing.expect(t, next.memory.first == block, "the one block, reused")
+	request_memory_write(s, next)
+	held_memory_take(&hold, &next.request)
+	held_memory_give(&hold)
 	testing.expect(t, next.request.hold == nil, "the slot no longer names the hold")
 	testing.expect_value(t, budget.block_pool_out(&pool.pool), 1)
 	live_slot_free(s, next)
 	live_slot_clear(s, next)
-	testing.expect_value(t, budget.block_pool_out(&pool.pool), 0)
+	request_test_pool_expect_wiped(t, &pool)
 }
 
 @(test)

@@ -1775,3 +1775,52 @@ h3_section_validate_looks_up_unknown_tokens :: proc(t: ^testing.T) {
 	_, error, _ := section_validate(fields[:], unknown[:], true, .Request)
 	testing.expect_value(t, error, nil)
 }
+
+@(test)
+h3_a_section_fits_the_room_its_fields_ask_for :: proc(t: ^testing.T) {
+	q: Qpack_Transport
+	enc: Encoder
+	dec: Decoder
+	assert(qpack_transport_init(&q, &enc, &dec, {}) == nil)
+	defer qpack_transport_destroy(&q)
+	seed := u64(0x9e3779b97f4a7c15)
+	next :: proc(seed: ^u64, bound: int) -> int {
+		seed^ = seed^ * 6364136223846793005 + 1442695040888963407
+		return int((seed^ >> 33) % u64(bound))
+	}
+
+	octets: [4096]u8
+	for &octet in octets do octet = u8(next(&seed, 256))
+	block: [RESPONSE_BLOCK_BYTES]u8
+	tightest := max(int)
+	longest := [3]int{8, 140, 500}
+
+	for round in 0 ..< 4000 {
+		fields: [12]Field
+		count := next(&seed, len(fields) + 1)
+
+		for &field in fields[:count] {
+			if next(&seed, 3) == 0 {
+				entry := STATIC_TABLE[next(&seed, STATIC_COUNT)]
+				field = { entry.name, entry.value, false }
+				continue
+			}
+
+			name, value := 1 + next(&seed, 40 if round % 2 == 0 else 160), next(&seed, longest[round % 3])
+			at := next(&seed, len(octets) - name - value)
+			field = { string(octets[at:][:name]), string(octets[at + name:][:value]), next(&seed, 2) == 0 }
+		}
+
+		bound := section_bound(fields[:count])
+		if bound > len(block) do continue
+		n, encoded := block_encode(&enc, 0, block[:bound], fields[:count])
+		testing.expectf(t, encoded == nil, "round %d: %v in %d octets", round, encoded, bound)
+		tightest = min(tightest, bound - n)
+	}
+
+	testing.expectf(t, tightest >= 0 && tightest < 32, "the bound is never close: %d octets left at the least", tightest)
+	long := strings.repeat("v", 6000)
+	defer delete(long)
+	testing.expect_value(t, trailer_frame_bound({{"a", long, false}}), RESPONSE_PIECE_HEADER + SECTION_PREFIX + 6001 + FIELD_LINE_OVERHEAD)
+	testing.expect_value(t, trailer_frame_bound({{"a", long, false}, {"b", long, false}}), RESPONSE_PIECE_HEADER + RESPONSE_BLOCK_BYTES)
+}

@@ -1021,6 +1021,23 @@ live_stream_error :: proc(
 	return live_cancel_request(s, slot, reason)
 }
 
+FIELD_LINE_OVERHEAD :: 6
+SECTION_PREFIX :: 8
+
+section_bound :: proc(fields: []Field) -> int {
+	bound := SECTION_PREFIX
+
+	for field in fields {
+		bound += len(field.name) + len(field.value) + FIELD_LINE_OVERHEAD
+	}
+
+	return bound
+}
+
+trailer_frame_bound :: proc(fields: []Field) -> int {
+	return RESPONSE_PIECE_HEADER + min(section_bound(fields), RESPONSE_BLOCK_BYTES)
+}
+
 trailer_frame :: proc(
 	qpack: ^Qpack_Transport,
 	encoder: ^Encoder,

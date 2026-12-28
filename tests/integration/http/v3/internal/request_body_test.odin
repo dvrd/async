@@ -584,7 +584,7 @@ held_request_run :: proc(t: ^testing.T, kind: Held_Request) {
 	testing.expectf(t, left == 0, "%v: octets that came late take %d blocks", kind, left)
 	over := live_slot_find(live, HELD_REQUEST)
 	testing.expectf(t, over != nil && over.released, "%v: the client acknowledged the end", kind)
-	testing.expectf(t, over == nil || over.block == nil, "%v: the request keeps its own block", kind)
+	testing.expectf(t, over == nil || over.memory.first == nil, "%v: the request keeps its own block", kind)
 	testing.expect_value(t, live.open_requests, 0)
 	testing.expectf(t, upload_site_live(site) != nil, "%v: the connection ended: %s", kind, live.reason)
 	testing.expect_value(t, site.reasons[.Peer_Reset], int(kind == .Given_Up))

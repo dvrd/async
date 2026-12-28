@@ -444,7 +444,7 @@ pool_h1_buffers_at_exhaustion_answer_a_long_head_503_until_they_come_back :: pro
 	run := new(Pool_Server)
 	defer free(run)
 	run.body = transmute([]u8)string("hello")
-	needs := Server_Memory_Shape{h3_block_bytes = h3_request_block_bytes({}), workers = 1, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = {.HTTP1}, ws_session = ws_session_slot_bytes({}) or_else 0}
+	needs := Server_Memory_Shape{workers = 1, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = {.HTTP1}, ws_session = ws_session_slot_bytes({}) or_else 0}
 	run.config = {protocols = {.HTTP1}, memory_limit = server_memory_required(needs)}
 	if !pool_server_start(t, &r, run) {
 		return
@@ -864,7 +864,6 @@ pool_tls_partial_record_holders_cannot_keep_others_out :: proc(t: ^testing.T) {
 	shape := Server_Memory_Shape {
 		workers        = 2,
 		request_bytes  = SERVER_DEFAULT_REQUEST_BYTES,
-		h3_block_bytes = h3_request_block_bytes({}),
 		protocols      = {.HTTP1},
 		tls            = true,
 		ws_session     = ws_session_slot_bytes({}) or_else 0,
@@ -1127,7 +1126,6 @@ pool_pressure_run :: proc(t: ^testing.T, uploaders: []^Pool_Uploader) {
 	shape := Server_Memory_Shape {
 		workers        = 1,
 		request_bytes  = SERVER_DEFAULT_REQUEST_BYTES,
-		h3_block_bytes = h3_request_block_bytes({}),
 		protocols      = {.HTTP1},
 		tls            = true,
 		ws_session     = ws_session_slot_bytes({}) or_else 0,
@@ -1236,7 +1234,6 @@ pool_tls_exchanges_under_way_outlast_new_demand :: proc(t: ^testing.T) {
 	shape := Server_Memory_Shape {
 		workers        = 2,
 		request_bytes  = SERVER_DEFAULT_REQUEST_BYTES,
-		h3_block_bytes = h3_request_block_bytes({}),
 		protocols      = {.HTTP1},
 		tls            = true,
 		ws_session     = ws_session_slot_bytes({}) or_else 0,
