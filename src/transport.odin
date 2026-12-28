@@ -1721,6 +1721,12 @@ stream_pump :: proc(s: ^Stream) -> (Resume_Result, Error) {
 		return .Done, stream_fail(s, internal_fault(cause))
 	}
 
+	if t := s._tls; t != nil && t.outgoing != nil && t.server != nil {
+		if tls_api.server_async_write_sealed(t.server) {
+			stream_tls_outgoing_give(t, s._allocator)
+		}
+	}
+
 	return result, {}
 }
 

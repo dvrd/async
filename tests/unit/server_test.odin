@@ -1772,6 +1772,96 @@ server_record_evict_floor_rises_with_contention :: proc(t: ^testing.T) {
 }
 
 @(test)
+server_connection_renews_its_record_time_once_it_holds_nothing :: proc(t: ^testing.T) {
+	conn := new(Server_Connection)
+	defer free(conn)
+	conn.unit_credit = 7
+	conn._records.unit_size = 1
+	server_connection_parked(conn, .Waiting)
+	testing.expect_value(t, conn.unit_credit, 7)
+	testing.expect_value(t, conn.unit_records, 1)
+	conn._records.unit_size = 0
+	server_connection_parked(conn, .Waiting)
+	testing.expect_value(t, conn.unit_credit, i64(SERVER_RECORD_EVICT_QUIET))
+	testing.expect_value(t, conn.unit_records, 0)
+	testing.expect_value(t, conn.unit_until, 0)
+}
+
+@(test)
+server_record_credit_is_earned_by_progress_up_to_half_of_a_wait :: proc(t: ^testing.T) {
+	s := new(Server)
+	defer free(s)
+	s._config.record_wait_timeout = 10 * time.Second
+	second := i64(time.Second)
+	testing.expect_value(t, server_record_credit(s, second, 0, 500), second)
+	testing.expect_value(t, server_record_credit(s, second, 500, 500), 2 * second)
+	testing.expect_value(t, server_record_credit(s, second, 500, 1000), second + second / 2)
+	testing.expect_value(t, server_record_credit(s, -20 * second, 1000, 500), -18 * second)
+	testing.expect_value(t, server_record_credit(s, second, 64 << 20, 500), 5 * second)
+	s._config.record_wait_timeout = 100 * time.Millisecond
+	testing.expect_value(t, server_record_credit(s, second, 64 << 20, 500), second)
+}
+
+@(test)
+server_records_tend_closes_the_longest_stalled_until_enough_come_back :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 8, io_capacity = 8}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	s := new(Server)
+	defer free(s)
+	s._runtime = &r
+	s._config.record_wait_timeout = time.Minute
+	gauge: Load_Gauge
+	region := tls_records_test_pool(t, &s._records, &gauge, TLS_UNIT_RECORDS, 1)
+	defer pool_region_free(region)
+	defer tls_record_pool_destroy(&s._records)
+	defer delete(s._connections)
+	tending: Tending_Task
+	tending_task_begin(t, &tending, &r)
+	defer tending_task_end(&tending)
+	saved := rt._worker_number
+	rt._worker_number = 1
+	defer rt._worker_number = saved
+	shard := &s._records.records.pools[0]
+	blocks: [TLS_UNIT_RECORDS][^]u8
+	testing.expect(t, budget.block_take_all(shard, blocks[:]) == nil)
+	waiter := budget.Block_Waiter{wake = proc(user: rawptr) -> bool { return true }}
+	testing.expect(t, budget.block_pool_wait(shard, &waiter, TLS_UNIT_RECORDS), "queued")
+
+	now := i64(rt.clock_tick()._nsec)
+	second := i64(time.Second)
+	Case :: struct {
+		records: int,
+		until:   i64,
+		closed:  bool,
+	}
+	cases := [?]Case {
+		{ 1, now - 3 * second, true },
+		{ 1, now + 60 * second, false },
+		{ 4, now - 5 * second, true },
+		{ 6, now - second, false },
+		{ 6, 0, false },
+		{ 1, now - 2 * second, true },
+	}
+	conns: [len(cases)]Server_Connection
+	for &conn, i in conns {
+		conn.server = s
+		conn.unit_records, conn.unit_until = cases[i].records, cases[i].until
+		conn.task = {resume = proc(data: rawptr) -> Resume_Result { return .Waiting }}
+		testing.expect(t, register(&r, &conn.task) == nil)
+		append(&s._connections, &conn)
+	}
+
+	testing.expect_value(t, server_records_tend(s), Resume_Result.Waiting)
+	for &conn, i in conns {
+		testing.expectf(t, cancelled(&conn.task) == cases[i].closed, "connection %d: %v", i, cases[i])
+	}
+	testing.expect_value(t, s._record_evictions, 3)
+	budget.block_pool_wait_end(shard, &waiter)
+	budget.block_give_all(shard, blocks[:])
+}
+
+@(test)
 server_address_count_takes_an_ipv6_prefix_as_one_address :: proc(t: ^testing.T) {
 	first := net.IP6_Address{0x2001, 0xdb8, 1, 2, 0, 0, 0, 1}
 	second := net.IP6_Address{0x2001, 0xdb8, 1, 2, 9, 9, 9, 9}

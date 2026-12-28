@@ -155,6 +155,19 @@ The last octets of a blocked record could go out while the stream was getting re
 
 `stream_wait` now answers that the stream can go on. **Hosts check:** nothing in code. A host that runs its own loop over `stream_write` and `stream_wait` may have no such timer: its connection could sleep until its deadline. Saba's WebSocket loop waits this way.
 
+### A client that reads no answer holds one TLS record, not six
+
+A TLS connection takes its records from the pool as a unit of six, 100 KB. It kept all six while it waited for its client to read. 638 clients that asked for a streamed answer and did not read it held every record of a 1 GiB server with four workers, and no other client was served over HTTP/1.1. The rule that closes the slowest holders spared them: it divided everything a connection had moved by the time it had waited, and what the system's own buffers took at the start counted as progress for minutes.
+
+- A connection that waits for its client to take a record keeps that one and gives the others back. The text of a streamed chunk goes back as soon as it is encrypted.
+- While other connections wait for records, the server closes connections that hold some and make no progress, the longest stalled first, and only until enough come back. A connection has one second. Every octet its client confirms earns more time, at `record_min_rate`, up to half of `record_wait_timeout` (5 s by default).
+
+Measured on that server with attackers that come back as soon as they are cut, while other clients send single requests, pages of 31 requests and uploads. With 800 attackers every request over HTTP/1.1 failed. Now all are served, as fast as without them. With 5,000, of which 2,550 are connected and hold every record all the time, all are still served, and an upload of 1 MiB now and then takes 1 to 1.8 s instead of 0.6.
+
+- **Hosts check:** nothing in code. While connections wait for records, a client that stops reading for more than `record_wait_timeout / 2` can be closed, however much it read before.
+- Root: `TLS_Record_Source.unit_held` is `unit_size`, the records of its unit a connection still holds, and `tls_record_source_settle` takes `sends_one`. `server_connection_moved` is `stream_moved`.
+- `Server_Async_Stats.moved_bytes` and `server_async_moved` in `shared:async/tls` are gone.
+
 ### A QUIC connection takes the records past its first sixteen streams eight at a time
 
 A connection holds the QUIC records of 16 streams. With the 17th it took a block of 46 KB with the records of 136 more. A 1 GiB server for 1,000 connections had 440 of these blocks, so no more than 440 clients could have more streams open at the same time.
@@ -349,7 +362,7 @@ Once `record_wait_shed` times the pool's units of connections wait for a TLS rec
 
 ### A server keeps tending its TLS record pool when a worker falls behind
 
-While connections wait for a TLS record unit, the accept task tends the pool every 50 ms: it closes the connections that hold a unit under `record_min_rate` and the waits older than `record_wait_timeout`. It asked the runtime for its next turn and ignored the answer. When its worker lost the processor for 50 ms or more at that point, the runtime answered that the time had already passed and armed no timer, and the pool went untended, with no eviction and no wait timeout, until something else woke the accept task, such as a new connection. On a quiet listener nothing did, and the waiting connections stayed queued behind holders that nobody closed. The accept task now runs again at once when its next turn has already passed (`server_records_tend` answers `.Yield`). **Hosts check:** nothing.
+While connections wait for a TLS record unit, the accept task tends the pool every 50 ms: it closes the waits older than `record_wait_timeout` and connections that hold records and make no progress. It asked the runtime for its next turn and ignored the answer. When its worker lost the processor for 50 ms or more at that point, the runtime answered that the time had already passed and armed no timer, and the pool went untended, with no eviction and no wait timeout, until something else woke the accept task, such as a new connection. On a quiet listener nothing did, and the waiting connections stayed queued behind holders that nobody closed. The accept task now runs again at once when its next turn has already passed (`server_records_tend` answers `.Yield`). **Hosts check:** nothing.
 
 ### Smaller changes
 

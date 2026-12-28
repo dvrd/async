@@ -1355,7 +1355,7 @@ pool_uploads_under_way :: proc(s: ^Server, uploads: int, limit: time.Duration) -
 		sync.lock(&s._mutex)
 		under_way := 0
 		for conn in s._connections {
-			holds := sync.atomic_load(&conn.unit_parked_at) != 0
+			holds := sync.atomic_load(&conn.unit_until) != 0
 			if conn.phase == .Serve_H1 && (holds || conn._records.established) do under_way += 1
 		}
 		sync.unlock(&s._mutex)

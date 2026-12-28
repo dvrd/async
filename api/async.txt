@@ -3116,7 +3116,7 @@ internal	SERVER_POOL_WS_SESSION	const	untyped integer
 internal	SERVER_QUIC_KEY_SHARE_PERCENT	const	untyped integer
 internal	SERVER_QUIC_PAGE_SHARE_PERCENT	const	untyped integer
 internal	SERVER_QUIC_STREAM_SHARE_PERCENT	const	untyped integer
-internal	SERVER_RECORD_EVICT_BATCH	const	untyped integer
+internal	SERVER_RECORD_EVICT_BATCH	const	type_of(TLS_UNIT_RECORDS)
 internal	SERVER_RECORD_EVICT_QUIET	alias	time.Second
 internal	SERVER_RECORD_TEND	const	type_of(time.Millisecond)
 internal	SERVER_RECORD_WAIT_SHED	const	untyped integer
@@ -3159,10 +3159,11 @@ internal	Server_Connection.hello	field	bool
 internal	Server_Connection.awaiting	field	bool
 internal	Server_Connection.awaiting_since	field	time.Tick
 internal	Server_Connection.awaited	field	time.Duration
-internal	Server_Connection.unit_parked_at	field	i64
-internal	Server_Connection.unit_parked_for	field	i64
-internal	Server_Connection.unit_moved	field	i64
-internal	Server_Connection.unit_moved_from	field	int
+internal	Server_Connection.unit_records	field	int
+internal	Server_Connection.unit_moved	field	int
+internal	Server_Connection.unit_confirmed	field	int
+internal	Server_Connection.unit_credit	field	i64
+internal	Server_Connection.unit_until	field	i64
 internal	Server_Connection.serving	field	bool
 internal	Server_Connection.aborted	field	bool
 internal	Server_Connection.closing	field	Deadline
@@ -3435,7 +3436,7 @@ internal	TLS_Record_Source.standing_held	field	int
 internal	TLS_Record_Source.worker	field	int
 internal	TLS_Record_Source.unit	field	[TLS_UNIT_RECORDS][^]u8
 internal	TLS_Record_Source.unit_home	field	int
-internal	TLS_Record_Source.unit_held	field	bool
+internal	TLS_Record_Source.unit_size	field	int
 internal	TLS_Record_Source.exhausted	field	bool
 internal	TLS_Record_Source.waiter	field	Budget_Block_Waiter
 internal	TLS_Record_Source.wait_pool	field	^budget.Block_Pool
@@ -4725,10 +4726,10 @@ internal	server_connection_heap	proc	proc(s: ^Server, slot: [^]u8) -> []u8
 internal	server_connection_heap_bytes	proc	proc(needs: Server_Memory_Shape) -> int
 internal	server_connection_idle	proc	proc(conn: ^Server_Connection) -> bool
 internal	server_connection_in_exchange	proc	proc(conn: ^Server_Connection) -> bool
-internal	server_connection_moved	proc	proc(conn: ^Server_Connection) -> int
 internal	server_connection_on_peer	proc	proc(conn: ^Server_Connection) -> bool
 internal	server_connection_orphan_give	proc	proc(user: rawptr)
 internal	server_connection_parked	proc	proc(conn: ^Server_Connection, result: Resume_Result)
+internal	server_connection_progressed	proc	proc(conn: ^Server_Connection, until, now: i64, rate: f64) -> bool
 internal	server_connection_record_bytes	proc	proc(protocols: bit_set[Protocol], tls: bool) -> int
 internal	server_connection_resume	proc	proc(data: rawptr) -> Resume_Result
 internal	server_connection_serve	proc	proc(conn: ^Server_Connection) -> Resume_Result
@@ -4812,6 +4813,7 @@ internal	server_quic_key_slot_bytes	proc	proc() -> int
 internal	server_quic_page_bytes	proc	proc() -> int
 internal	server_quic_pages_most	proc	proc(records, blocks: int, needs: Server_Memory_Shape) -> int
 internal	server_quic_post_handshake_bytes	proc	proc() -> int
+internal	server_record_credit	proc	proc(s: ^Server, credit: i64, progress: int, rate: f64) -> i64
 internal	server_record_evict_floor	proc	proc(s: ^Server, waiting: int) -> f64
 internal	server_record_pools_destroy	proc	proc(s: ^Server) -> ^Server_WS_Keep
 internal	server_record_pools_init	proc	proc(s: ^Server, plan: Budget_Memory_Plan, workers: int) -> budget.Error
@@ -4946,7 +4948,7 @@ internal	tls_record_shelve	proc	proc(source: ^TLS_Record_Source, buffer: [^]u8, 
 internal	tls_record_source	proc	proc(records: TLS_Records) -> ^TLS_Record_Source
 internal	tls_record_source_end	proc	proc(source: ^TLS_Record_Source)
 internal	tls_record_source_init	proc	proc(source: ^TLS_Record_Source, pool: ^TLS_Record_Pool, allocator: mem.Allocator) -> tls_api.Server_Async_Records
-internal	tls_record_source_settle	proc	proc(source: ^TLS_Record_Source)
+internal	tls_record_source_settle	proc	proc(source: ^TLS_Record_Source, sends_one: bool)
 internal	tls_record_source_waits	proc	proc(source: ^TLS_Record_Source, records: ^tls_api.Server_Async_Records, runtime: ^Runtime, task: ^Task, control: []u8)
 internal	tls_record_source_wake	proc	proc(user: rawptr) -> bool
 internal	tls_record_stand	proc	proc(records: TLS_Records, bytes: int) -> bool

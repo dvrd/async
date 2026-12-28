@@ -56,7 +56,7 @@ SERVER_HANDSHAKE_SWEEP :: 100 * time.Millisecond
 SERVER_RECORD_EVICT_QUIET :: time.Second
 
 SERVER_DEFAULT_RECORD_MIN_RATE :: 500
-SERVER_RECORD_EVICT_BATCH :: 16
+SERVER_RECORD_EVICT_BATCH :: 16 * TLS_UNIT_RECORDS
 SERVER_RECORD_TEND :: 50 * time.Millisecond
 
 SERVER_DEFAULT_RECORD_WAIT_TIMEOUT :: 10 * time.Second
@@ -227,10 +227,11 @@ Server_Connection :: struct {
 	_load:     Load_Source,
 	_heap:     Budget_Slot_Heap,
 	_records:  TLS_Record_Source,
-	unit_parked_at:  i64,
-	unit_parked_for: i64,
-	unit_moved:      i64,
-	unit_moved_from: int,
+	unit_records:   int,
+	unit_moved:     int,
+	unit_confirmed: int,
+	unit_credit:    i64,
+	unit_until:     i64,
 	serving:  bool,
 	aborted:  bool,
 	closing:  Deadline,
@@ -1947,14 +1948,12 @@ server_records_tend :: proc(s: ^Server) -> Resume_Result {
 
 	s._tend_last = tick
 	now := i64(tick._nsec)
-	quiet := i64(SERVER_RECORD_EVICT_QUIET)
 	limit := i64(s._config.record_wait_timeout)
-	rate := server_record_evict_floor(s, waiting)
 	victims: [SERVER_RECORD_EVICT_BATCH]^Server_Connection
-	least: [SERVER_RECORD_EVICT_BATCH]f64
+	expired: [SERVER_RECORD_EVICT_BATCH]i64
 	found := 0
-	coming := sync.atomic_load(&records.overflow.spares) / TLS_UNIT_RECORDS
-	want := min(max(waiting - coming, 0), SERVER_RECORD_EVICT_BATCH)
+	missing := waiting * TLS_UNIT_RECORDS - sync.atomic_load(&records.overflow.spares)
+	rate := server_record_evict_floor(s, waiting)
 	sync.lock(&s._mutex)
 
 	for conn in s._connections {
@@ -1970,16 +1969,9 @@ server_records_tend :: proc(s: ^Server) -> Resume_Result {
 			continue
 		}
 
-		at := sync.atomic_load(&conn.unit_parked_at)
+		until := sync.atomic_load(&conn.unit_until)
 
-		if at == 0 || want == 0 {
-			continue
-		}
-
-		total := sync.atomic_load(&conn.unit_parked_for) + max(now - at, 0)
-		moved := sync.atomic_load(&conn.unit_moved)
-
-		if total < quiet || f64(moved) >= rate * f64(total) / f64(time.Second) {
+		if until == 0 || until > now || missing <= 0 {
 			continue
 		}
 
@@ -1987,28 +1979,38 @@ server_records_tend :: proc(s: ^Server) -> Resume_Result {
 			continue
 		}
 
-		progress := f64(moved) * f64(time.Second) / f64(total)
 		at_index := found
 
-		if found < want {
+		if found < len(victims) {
 			found += 1
-		} else if progress < least[want - 1] {
-			at_index = want - 1
+		} else if until < expired[found - 1] {
+			at_index = found - 1
 		} else {
 			continue
 		}
 
-		for at_index > 0 && least[at_index - 1] > progress {
-			victims[at_index], least[at_index] = victims[at_index - 1], least[at_index - 1]
+		for at_index > 0 && expired[at_index - 1] > until {
+			victims[at_index], expired[at_index] = victims[at_index - 1], expired[at_index - 1]
 			at_index -= 1
 		}
 
-		victims[at_index], least[at_index] = conn, progress
+		victims[at_index], expired[at_index] = conn, until
 	}
 
-	for victim in victims[:found] {
+	for victim, index in victims[:found] {
+		if missing <= 0 {
+			break
+		}
+
+		if server_connection_progressed(victim, expired[index], now, rate) {
+			continue
+		}
+
+		held := sync.atomic_load(&victim.unit_records)
+
 		if cancel(s._runtime, &victim.task) == nil {
 			sync.atomic_add(&s._record_evictions, 1)
+			missing -= held
 		}
 	}
 
@@ -2303,6 +2305,7 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) -> (held: bool) {
 	conn.handshake = handshake
 	conn.server = s
 	conn.peer = peer
+	conn.unit_credit = i64(SERVER_RECORD_EVICT_QUIET)
 	conn.task = {
 		data      = conn,
 		resume    = server_connection_resume,
@@ -2445,34 +2448,62 @@ server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 }
 
 server_connection_unparked :: proc(conn: ^Server_Connection) {
-	at := sync.atomic_load(&conn.unit_parked_at)
+	until := sync.atomic_exchange(&conn.unit_until, 0)
 
-	if at == 0 {
-		return
+	if until != 0 {
+		conn.unit_credit = until - i64(rt.clock_tick()._nsec)
 	}
-
-	now := i64(rt.clock_tick()._nsec)
-	sync.atomic_add(&conn.unit_parked_for, max(now - at, 0))
-	sync.atomic_store(&conn.unit_parked_at, 0)
 }
 
 server_connection_parked :: proc(conn: ^Server_Connection, result: Resume_Result) {
-	tls_record_source_settle(&conn._records)
+	on_peer := result == .Waiting && server_connection_on_peer(conn)
+	sends_one := on_peer && tls_api.server_async_sends_record(conn.stream._tls.server)
+	tls_record_source_settle(&conn._records, sends_one)
 	conn._records.established = conn.exchanged || server_connection_in_exchange(conn)
+	sync.atomic_store(&conn.unit_records, conn._records.unit_size)
 
-	moved := server_connection_moved(conn)
+	if conn._records.unit_size == 0 {
+		conn.unit_credit = i64(SERVER_RECORD_EVICT_QUIET)
+	} else if on_peer {
+		until := i64(rt.clock_tick()._nsec) + conn.unit_credit
+		sync.atomic_store(&conn.unit_moved, stream_moved(&conn.stream))
+		sync.atomic_store(&conn.unit_until, max(until, 1))
+	}
+}
 
-	if !conn._records.unit_held {
-		conn.unit_moved_from = moved
-		sync.atomic_store(&conn.unit_parked_for, 0)
-		sync.atomic_store(&conn.unit_moved, 0)
-		return
+server_connection_progressed :: proc(
+	conn: ^Server_Connection,
+	until, now: i64,
+	rate: f64,
+) -> bool {
+	queued, error := rt.unconfirmed(conn.socket)
+
+	if error != nil && error != .Unsupported_Operation {
+		return false
 	}
 
-	sync.atomic_store(&conn.unit_moved, i64(moved - conn.unit_moved_from))
-	if result == .Waiting && server_connection_on_peer(conn) {
-		sync.atomic_store(&conn.unit_parked_at, i64(rt.clock_tick()._nsec))
+	confirmed := sync.atomic_load(&conn.unit_moved) - queued
+	progress := confirmed - conn.unit_confirmed
+	left := server_record_credit(conn.server, until - now, progress, rate)
+
+	if progress <= 0 || left <= 0 {
+		return sync.atomic_load(&conn.unit_until) != until
 	}
+
+	_, unmoved := sync.atomic_compare_exchange_strong(&conn.unit_until, until, now + left)
+
+	if unmoved {
+		conn.unit_confirmed = confirmed
+	}
+
+	return true
+}
+
+server_record_credit :: proc(s: ^Server, credit: i64, progress: int, rate: f64) -> i64 {
+	earned := f64(progress) * f64(time.Second) / rate
+	most := max(s._config.record_wait_timeout / 2, SERVER_RECORD_EVICT_QUIET)
+
+	return i64(min(f64(credit) + earned, f64(most)))
 }
 
 server_connection_in_exchange :: proc(conn: ^Server_Connection) -> bool {
@@ -2488,29 +2519,23 @@ server_connection_in_exchange :: proc(conn: ^Server_Connection) -> bool {
 	return false
 }
 
-server_connection_moved :: proc(conn: ^Server_Connection) -> int {
-	t := conn.stream._tls
-
-	if t == nil || t.server == nil {
-		return 0
-	}
-
-	return tls_api.server_async_moved(t.server)
-}
-
 server_connection_on_peer :: proc(conn: ^Server_Connection) -> bool {
 	stream := &conn.stream
 	t := stream._tls
 
-	if t == nil || t.server == nil || stream_waits_for_records(stream) {
+	if t == nil || t.server == nil {
 		return false
 	}
 
-	if tls_api.server_async_record_partial(t.server) || stream_tls_sending(stream) {
+	if tls_api.server_async_sends_data(t.server) {
 		return true
 	}
 
-	if t.write_started && !t.write_done {
+	if stream_waits_for_records(stream) {
+		return false
+	}
+
+	if tls_api.server_async_record_partial(t.server) || t.write_started && !t.write_done {
 		return true
 	}
 
@@ -2801,7 +2826,6 @@ server_connection_h2 :: proc(conn: ^Server_Connection) -> bool {
 server_connection_cancel :: proc(data: rawptr) -> Resume_Result {
 	conn := cast(^Server_Connection)data
 	sync.atomic_store(&conn.idle, false)
-	sync.atomic_store(&conn.unit_parked_at, 0)
 
 	switch conn.phase {
 	case .Begin:

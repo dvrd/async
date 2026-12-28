@@ -111,7 +111,6 @@ Server_Async_Handshake_Operation :: struct {
 Server_Async_Stats :: struct {
 	live_bytes, peak_bytes, requested_bytes, allocation_attempts:          int,
 	read_records, written_records, received_key_updates, sent_key_updates: int,
-	moved_bytes:                                                           int,
 	writes:                                                                int,
 	direct_reads, direct_writes:                                           int,
 	engine: Server_Handshake_Stats,
@@ -610,12 +609,6 @@ server_async_record_partial :: proc(s: ^Server_Async_Conn) -> bool {
 	}
 
 	return s._rx_used >= 5 && !server_async_ahead_complete(s)
-}
-
-server_async_moved :: proc(s: ^Server_Async_Conn) -> int {
-	arriving := s._rx_used if len(s._rx_wire) > 0 else s._rx_header_used
-
-	return s._stats.moved_bytes + arriving
 }
 
 server_async_records_read :: proc(s: ^Server_Async_Conn) -> int {
@@ -1754,7 +1747,6 @@ server_async_ahead_complete :: proc(s: ^Server_Async_Conn) -> bool {
 server_async_record_consumed :: proc(s: ^Server_Async_Conn, keep_plain := false, release := false) {
 	if s._stats.read_records < max(int) {
 		s._stats.read_records += 1
-		s._stats.moved_bytes += s._rx_expected
 	}
 
 	next := max(0, s._rx_used - s._rx_expected)
@@ -1942,7 +1934,6 @@ server_async_send_process :: proc(s: ^Server_Async_Conn) {
 
 	if s._stats.written_records < max(int) - SERVER_ASYNC_BATCH_RECORDS {
 		s._stats.written_records += max(s._tx_records, 1)
-		s._stats.moved_bytes += n
 	}
 
 	if kind == .Data {
@@ -2458,8 +2449,6 @@ server_async_write_direct :: proc(
 		return 0, .Failed, failure
 	}
 
-	s._stats.moved_bytes += sent
-
 	if sent == n {
 		s._stats.writes += 1
 		s._stats.written_records += records
@@ -2476,6 +2465,25 @@ server_async_write_direct :: proc(
 
 server_async_sending :: proc(s: ^Server_Async_Conn) -> bool {
 	return server_async_valid(s) && s._tx_accepted && (s._tx.pending || s._tx_done)
+}
+
+server_async_sends_data :: proc(s: ^Server_Async_Conn) -> bool {
+	return server_async_valid(s) && s._tx_kind == .Data && (s._tx.pending || s._tx_done)
+}
+
+server_async_sends_record :: proc(s: ^Server_Async_Conn) -> bool {
+	return(
+		server_async_sends_data(s) &&
+		server_async_record_class(len(s._tx_wire)) == SERVER_ASYNC_RECORD_BYTES
+	)
+}
+
+server_async_write_sealed :: proc(s: ^Server_Async_Conn) -> bool {
+	if s._write_op == nil || s._tx_accepted || !server_async_sends_data(s) {
+		return false
+	}
+
+	return s._write_op.result.count + s._tx_plain_count == len(s._write_buffer)
 }
 
 server_async_read_more :: proc(s: ^Server_Async_Conn) -> Server_Async_Try_Outcome {

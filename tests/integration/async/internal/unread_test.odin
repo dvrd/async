@@ -4,9 +4,189 @@ import "core:fmt"
 import "core:net"
 import "core:sync"
 import "core:testing"
+import "core:thread"
 import "core:time"
+import budget "budget"
 import rt "runtime"
 import tls_api "tls"
+
+Unread_Server :: struct {
+	r:           Runtime,
+	run:         Pool_Server,
+	drain:       Pool_Drain,
+	pools:       [2]^budget.Sharded_Pool,
+	credentials: Pool_Credentials,
+	store:       [1]^Certificate,
+	out:         int,
+}
+
+unread_server_start :: proc(t: ^testing.T, u: ^Unread_Server, units: int, wait: time.Duration) -> bool {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	if !pool_credentials_load(t, &u.credentials) {
+		return false
+	}
+	assert(init(&u.r, {workers = 1, task_capacity = 64, io_capacity = 128}) == nil)
+	assert(start(&u.r) == nil)
+	u.run.body = make([]u8, 16 << 10)
+	u.store = { u.credentials.store }
+	u.run.config = {
+		tls                 = Accept_TLS_Config{certificates = u.store[:]},
+		protocols           = {.HTTP1},
+		max_connections     = 32,
+		record_wait_timeout = wait,
+		http1               = {idle_timeout = time.Hour, write_timeout = time.Hour},
+	}
+	if !pool_server_start(t, &u.r, &u.run) {
+		return false
+	}
+	u.pools = { &u.run.s._records.records, &u.run.s._records.batches }
+	u.drain.pools = u.pools[:]
+	assert(pool_drain_run(t, &u.r, &u.drain, false))
+	u.drain.pools = u.pools[:1]
+	assert(pool_drain_run(t, &u.r, &u.drain, true, units * TLS_UNIT_RECORDS))
+	u.out = unread_records(u)
+	return true
+}
+
+unread_server_stop :: proc(t: ^testing.T, u: ^Unread_Server) {
+	u.drain.pools = u.pools[:]
+	assert(pool_drain_run(t, &u.r, &u.drain, true))
+	pool_server_stop(t, &u.r, &u.run)
+	pool_drain_destroy(&u.drain)
+	delete(u.run.body)
+	pool_credentials_destroy(t, &u.credentials)
+}
+
+UNREAD_ANSWER_BYTES :: 8 << 20
+
+unread_records :: proc(u: ^Unread_Server) -> int {
+	return server_memory(&u.run.s).pools[SERVER_POOL_TLS_RECORD].used - u.out
+}
+
+unread_client_open :: proc(t: ^testing.T, u: ^Unread_Server, c: ^Pool_Client, records: int) {
+	assert(pool_client_open(t, c, u.run.port, &u.credentials.roots))
+	ask := fmt.tprintf("GET /stream/%d HTTP/1.1\r\nHost: a\r\n\r\n", UNREAD_ANSWER_BYTES)
+	_, error := tls_api.write(&c.conn, transmute([]u8)ask)
+	assert(error == nil)
+
+	for _ in 0 ..< 1000 {
+		if unread_records(u) == records do break
+		time.sleep(5 * time.Millisecond)
+	}
+	testing.expect_value(t, unread_records(u), records)
+}
+
+unread_client_read :: proc(c: ^Pool_Client, octets, piece: int, pause: time.Duration) -> int {
+	buffer := make([]u8, piece)
+	defer delete(buffer)
+	got := 0
+
+	for got < octets {
+		n, error := tls_api.read(&c.conn, buffer)
+		if n <= 0 || error != nil do break
+		got += n
+		if pause > 0 do time.sleep(pause)
+	}
+
+	return got
+}
+
+@(test)
+clients_that_read_no_answer_hold_one_record_each :: proc(t: ^testing.T) {
+	u := new(Unread_Server)
+	defer free(u)
+	if !unread_server_start(t, u, 2, time.Minute) do return
+	defer unread_server_stop(t, u)
+	unread: [4]Pool_Client
+	defer for &c in unread do pool_client_close(&c)
+	for &c, i in unread do unread_client_open(t, u, &c, i + 1)
+
+	honest: Pool_Client
+	defer pool_client_close(&honest)
+	assert(pool_client_open(t, &honest, u.run.port, &u.credentials.roots))
+	testing.expect(t, pool_client_get(&honest, 2, len(u.run.body)), "the honest client was not served")
+	testing.expect_value(t, server_memory(&u.run.s).record_evictions, 0)
+	testing.expect_value(t, server_memory(&u.run.s).record_wait_cuts, 0)
+}
+
+@(test)
+a_client_that_stopped_reading_gives_its_record_to_one_that_waits :: proc(t: ^testing.T) {
+	u := new(Unread_Server)
+	defer free(u)
+	if !unread_server_start(t, u, 1, 4 * time.Second) do return
+	defer unread_server_stop(t, u)
+	unread, honest: Pool_Client
+	defer pool_client_close(&unread)
+	defer pool_client_close(&honest)
+	unread_client_open(t, u, &unread, 1)
+
+	assert(pool_client_open(t, &honest, u.run.port, &u.credentials.roots))
+	testing.expect(t, pool_client_get(&honest, 2, len(u.run.body)), "the honest client was not served")
+	memory := server_memory(&u.run.s)
+	testing.expect(t, memory.record_waits > 0, "nobody waited")
+	testing.expect_value(t, memory.record_evictions, 1)
+	testing.expect_value(t, memory.record_wait_cuts, 0)
+	_, error := net.send_tcp(unread.transport.socket, {0})
+	testing.expect(t, error != nil, "the system still holds the connection that was closed")
+}
+
+@(test)
+a_client_that_stopped_reading_has_limited_time_while_it_waits_for_records :: proc(t: ^testing.T) {
+	u := new(Unread_Server)
+	defer free(u)
+	if !unread_server_start(t, u, 1, time.Hour) do return
+	defer unread_server_stop(t, u)
+	unread: Pool_Client
+	defer pool_client_close(&unread)
+	unread_client_open(t, u, &unread, 1)
+	assert(pool_drain_run(t, &u.r, &u.drain, false))
+	testing.expect_value(t, server_memory(&u.run.s).record_waits, 0)
+	_, sent := tls_api.write(&unread.conn, transmute([]u8)string("GET / HTTP/1.1\r\nHost: a\r\n\r\n"))
+	assert(sent == nil)
+
+	for _ in 0 ..< 2000 {
+		if server_memory(&u.run.s).record_waits > 0 do break
+		time.sleep(5 * time.Millisecond)
+	}
+	testing.expect(t, server_memory(&u.run.s).record_waits > 0, "the connection waited for no record")
+	limited := false
+	for _ in 0 ..< 2000 {
+		sync.lock(&u.run.s._mutex)
+		for conn in u.run.s._connections do limited = sync.atomic_load(&conn.unit_until) != 0
+		sync.unlock(&u.run.s._mutex)
+		if limited do break
+		time.sleep(5 * time.Millisecond)
+	}
+	testing.expect(t, limited, "it may hold its record for as long as it waits")
+}
+
+@(test)
+a_client_that_pauses_after_progress_gets_its_whole_answer :: proc(t: ^testing.T) {
+	u := new(Unread_Server)
+	defer free(u)
+	if !unread_server_start(t, u, 1, time.Minute) do return
+	defer unread_server_stop(t, u)
+	paused: Pool_Client
+	defer pool_client_close(&paused)
+	unread_client_open(t, u, &paused, 1)
+
+	h := new(Pool_Handshake)
+	defer free(h)
+	h.port, h.roots = u.run.port, &u.credentials.roots
+	worker := pool_handshake_start(h)
+	time.sleep(SERVER_RECORD_EVICT_QUIET + 500 * time.Millisecond)
+	testing.expect(t, server_memory(&u.run.s).record_waits > 0, "nobody waited")
+	testing.expect(t, !sync.atomic_load(&h.ended), "served without a record")
+
+	got := unread_client_read(&paused, UNREAD_ANSWER_BYTES, 1 << 20, 0)
+	testing.expectf(t, got >= UNREAD_ANSWER_BYTES, "%d octets of the answer", got)
+	testing.expect(t, sync.sema_wait_with_timeout(&h.done, 30 * time.Second), "the handshake ended")
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expectf(t, h.error == nil, "handshake: %v", h.error)
+	pool_client_close(&h.client)
+	testing.expect_value(t, server_memory(&u.run.s).record_evictions, 0)
+}
 
 Confirmed_Pair :: struct {
 	r:      Runtime,
@@ -65,6 +245,42 @@ confirmed_pair_settle :: proc(t: ^testing.T, p: ^Confirmed_Pair) -> int {
 		time.sleep(5 * time.Millisecond)
 	}
 	testing.fail_now(t, "the client's confirmations never settled")
+}
+
+@(test)
+server_takes_as_progress_only_what_a_client_confirmed :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	p := new(Confirmed_Pair)
+	defer free(p)
+	confirmed_pair_open(t, p)
+	defer confirmed_pair_close(t, p)
+	p.server._config.record_wait_timeout = 10 * time.Second
+	p.conn.server, p.conn.unit_moved = &p.server, p.sent
+	second := i64(time.Second)
+	look :: proc(p: ^Confirmed_Pair, now: i64, rate: f64) -> bool {
+		return server_connection_progressed(&p.conn, p.conn.unit_until, now, rate)
+	}
+
+	queued := confirmed_pair_settle(t, p)
+	testing.expectf(t, queued > 0 && queued < p.sent, "%d of %d octets unconfirmed", queued, p.sent)
+	p.conn.unit_until = second
+	testing.expect(t, !look(p, 2 * second, 1e12), "a client slower than the floor was spared")
+	testing.expect_value(t, p.conn.unit_until, second)
+	testing.expect(t, look(p, 2 * second, 500), "what the client confirmed is no progress")
+	testing.expect_value(t, p.conn.unit_until, 7 * second)
+	testing.expect(t, !look(p, 8 * second, 500), "old progress counted twice")
+
+	buffer := make([]u8, 1 << 20)
+	defer delete(buffer)
+	for got := 0; got < p.sent; {
+		n, failed := net.recv_tcp(p.client, buffer)
+		assert(failed == nil && n > 0)
+		got += n
+	}
+	testing.expect_value(t, confirmed_pair_settle(t, p), 0)
+	testing.expect(t, look(p, 8 * second, 500), "octets taken from the socket's buffer are no progress")
+	testing.expect_value(t, p.conn.unit_until, 13 * second)
+	testing.expect(t, server_connection_progressed(&p.conn, 12 * second, 14 * second, 500), "a connection that ran meanwhile was closed")
 }
 
 UNREAD_LIMIT :: 300 * time.Millisecond

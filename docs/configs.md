@@ -510,8 +510,10 @@ A request can hold more than two blocks: an upload with long headers, or an answ
 | 100, HTTP/2 | the same, 100 streams | nothing |
 | 400, HTTP/2 | the same, 100 streams | an HTTP/2 client that asks for 31 things at once has 11 or 12 of them refused (`REFUSED_STREAM`, safe to send again) for want of an `h2.extension` |
 | 800, HTTP/1.1 | asks for a page of 1 MiB, reads nothing | nothing |
+| 800, HTTP/1.1 | asks for a streamed answer of 1 MiB, reads nothing, comes back as soon as it is cut | nothing |
+| 5,000, HTTP/1.1 | the same, 64 handshakes at a time; 2,550 are connected and hold all TLS records | nothing fails; an upload of 1 MiB now and then takes 1 to 1.8 s instead of 0.6 |
 
-v0.16.2 failed every request of others with the first 100 HTTP/2 connections. What stays open: an answer that a handler streams keeps up to `max_retained_bytes` (64 KB) in ordinary memory, which `memory_limit` does not count. 100 HTTP/2 connections with 100 such answers each took the same server 400 MB past its limit.
+v0.16.2 failed every request of others with the first 100 HTTP/2 connections, and every request over HTTP/1.1 with the 800 that ask for a streamed answer. What stays open: an answer that a handler streams keeps up to `max_retained_bytes` (64 KB) in ordinary memory, which `memory_limit` does not count. 100 HTTP/2 connections with 100 such answers each took the same server 400 MB past its limit.
 
 **What a host can observe.** A session ticket remembers the limits it was issued under. When an update or a setting lowers one of them (`max_window_bytes` under 64 KiB, `max_request_streams` under 9), an old ticket is refused early data once; the handshake goes on without it and the new ticket carries the new limits.
 
