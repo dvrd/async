@@ -91,7 +91,7 @@ H2_Server :: struct {
 	_slot_from:   int,
 	_rated:       int,
 	_blocks:      ^budget.Block_Pool,
-	_own_blocks:  budget.Block_Pool,
+	_own_blocks:  ^budget.Block_Pool,
 	_tally:       budget.Block_Tally,
 	_starved:     bool,
 	_dirty_head:  ^H2_Server_Stream,
@@ -4248,19 +4248,19 @@ h2_server_blocks :: proc(s: ^H2_Server) -> ^budget.Block_Pool {
 		backing     = s._driver.allocator,
 	}
 
-	if budget.block_pool_init(&s._own_blocks, config) != .None {
+	error: budget.Allocator_Error
+	s._own_blocks, error = budget.block_pool_create(config, s._driver.allocator)
+
+	if error != .None {
 		return nil
 	}
 
-	s._blocks = &s._own_blocks
+	s._blocks = s._own_blocks
 	return s._blocks
 }
 
 h2_server_blocks_destroy :: proc(s: ^H2_Server) {
-	if s._blocks == &s._own_blocks {
-		budget.block_pool_destroy(&s._own_blocks)
-	}
-
+	budget.block_pool_release(&s._own_blocks, s._driver.allocator)
 	s._blocks = nil
 }
 

@@ -744,7 +744,7 @@ h1_request_arenas_follow_the_request_limits :: proc(t: ^testing.T) {
 		c._backing = context.allocator
 		assert(h1_server_open_connection(&c._tree, root, {}) == .None)
 		testing.expect_value(t, h1_arena_begin(&c), nil)
-		testing.expect(t, c._blocks == &c._own_blocks)
+		testing.expect(t, c._own_blocks != nil && c._blocks == c._own_blocks)
 		shared := limits == {}
 		testing.expect_value(t, c._arena.pool != nil, shared)
 		for _ in 0 ..< 3 {
@@ -1138,6 +1138,7 @@ h1_arena_end_keeps_the_seed_beside_a_kept_head_block :: proc(t: ^testing.T) {
 	for block in other do budget.block_give(&pool, block)
 	testing.expect_value(t, budget.block_pool_out(&pool), 0)
 	budget.arena_destroy(&c._arena)
+	budget.block_pool_release(&c._own_buffers, c._backing)
 	budget.block_pool_destroy(&pool)
 }
 

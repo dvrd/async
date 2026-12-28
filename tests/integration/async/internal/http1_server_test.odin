@@ -2986,7 +2986,7 @@ h1_server_standalone_pool_keeps_one_spare :: proc(t: ^testing.T) {
 			expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello")
 			time.sleep(20 * time.Millisecond)
 		}
-		pool := &fixture.conn._own_blocks
+		pool := fixture.conn._own_blocks
 		for _ in 0 ..< 200 {
 			if block_pool_out_for_test(pool) == 0 do break
 			time.sleep(10 * time.Millisecond)

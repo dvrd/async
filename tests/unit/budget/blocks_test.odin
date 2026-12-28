@@ -53,6 +53,35 @@ a_pool_reuses_its_blocks_and_calls_the_allocator_once_per_new_block :: proc(t: ^
 }
 
 @(test)
+a_pool_made_for_one_owner_is_released_with_its_blocks :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+	defer mem.tracking_allocator_destroy(&track)
+	config := Block_Pool_Config {
+		block_bytes = 4096,
+		keep        = 1,
+		backing     = mem.tracking_allocator(&track),
+	}
+	pool, error := block_pool_create(config, config.backing)
+	assert(error == .None)
+	block, taken := block_take(pool)
+	assert(taken == nil)
+	block_give(pool, block)
+	testing.expect_value(t, pool.spares, 1)
+	testing.expect(t, track.current_memory_allocated > 4096, "the pool and the block it keeps")
+	block_pool_release(&pool, config.backing)
+	testing.expect(t, pool == nil, "the owner holds no pool")
+	testing.expect_value(t, track.current_memory_allocated, i64(0))
+	block_pool_release(&pool, config.backing)
+	testing.expect_value(t, len(track.bad_free_array), 0)
+	config.block_bytes = 100
+	pool, error = block_pool_create(config, config.backing)
+	testing.expect_value(t, error, Allocator_Error.Invalid_Argument)
+	testing.expect(t, pool == nil, "no pool of blocks it cannot align")
+	testing.expect_value(t, track.current_memory_allocated, i64(0))
+}
+
+@(test)
 a_pool_rejects_blocks_it_cannot_align :: proc(t: ^testing.T) {
 	pool: Block_Pool
 	testing.expect_value(t, block_pool_init(&pool, {block_bytes = 100}), Allocator_Error.Invalid_Argument)

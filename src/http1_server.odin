@@ -128,9 +128,9 @@ H1_Server :: struct {
 	_tally:         budget.Block_Tally,
 	_arena_per_request: bool,
 	_blocks:        ^budget.Block_Pool,
-	_own_blocks:    budget.Block_Pool,
+	_own_blocks:    ^budget.Block_Pool,
 	_buffers:       ^budget.Block_Pool,
-	_own_buffers:   budget.Block_Pool,
+	_own_buffers:   ^budget.Block_Pool,
 	_buffer_lease:  budget.Lease,
 	_buffer_charged: int,
 	_framing:       H1_Body_Framing,
@@ -2137,17 +2137,11 @@ h1_server_free :: proc(c: ^H1_Server) {
 	budget.arena_destroy(&c._arena)
 	assert(c._tally == {}, "a connection is over and its request holds memory")
 	c._arena_per_request = false
-	if c._blocks == &c._own_blocks {
-		budget.block_pool_destroy(&c._own_blocks)
-	}
-
+	budget.block_pool_release(&c._own_blocks, c._backing)
 	c._blocks = nil
 	assert(c._buffer_charged == 0)
 	budget.release(&c._buffer_lease)
-	if c._buffers == &c._own_buffers {
-		budget.block_pool_destroy(&c._own_buffers)
-	}
-
+	budget.block_pool_release(&c._own_buffers, c._backing)
 	c._buffers = nil
 	budget.scope_tree_close(&c._tree)
 }
@@ -2177,11 +2171,14 @@ h1_arena_begin :: proc(c: ^H1_Server) -> budget.Error {
 			backing     = c._allocator,
 		}
 
-		if error := budget.block_pool_init(&c._own_buffers, config); error != .None {
+		error: budget.Allocator_Error
+		c._own_buffers, error = budget.block_pool_create(config, c._backing)
+
+		if error != .None {
 			return error
 		}
 
-		c._buffers = &c._own_buffers
+		c._buffers = c._own_buffers
 	}
 
 	c._blocks = c._config.blocks
@@ -2192,11 +2189,14 @@ h1_arena_begin :: proc(c: ^H1_Server) -> budget.Error {
 			backing     = c._backing,
 		}
 
-		if error := budget.block_pool_init(&c._own_blocks, config); error != .None {
+		error: budget.Allocator_Error
+		c._own_blocks, error = budget.block_pool_create(config, c._backing)
+
+		if error != .None {
 			return error
 		}
 
-		c._blocks = &c._own_blocks
+		c._blocks = c._own_blocks
 	}
 
 	if c._config.request_limits != {} && budget.managed(c._tree.connection) {

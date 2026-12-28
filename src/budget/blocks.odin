@@ -104,6 +104,33 @@ block_pool_init :: proc(pool: ^Block_Pool, config: Block_Pool_Config) -> Allocat
 	return .None
 }
 
+block_pool_create :: proc(
+	config: Block_Pool_Config,
+	allocator: mem.Allocator,
+) -> (
+	^Block_Pool,
+	Allocator_Error,
+) {
+	pool, refused := new(Block_Pool, tree_backing(allocator))
+
+	if refused != nil do return nil, .Exhausted
+	if error := block_pool_init(pool, config); error != .None {
+		free(pool, tree_backing(allocator))
+		return nil, error
+	}
+
+	return pool, .None
+}
+
+block_pool_release :: proc(owner: ^^Block_Pool, allocator: mem.Allocator) {
+	pool := owner^
+
+	if pool == nil do return
+	owner^ = nil
+	block_pool_destroy(pool)
+	free(pool, tree_backing(allocator))
+}
+
 block_pool_init_fixed :: proc(
 	pool: ^Block_Pool,
 	region: []u8,
