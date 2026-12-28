@@ -1361,7 +1361,7 @@ internal	Budget_Sharded_Pool.count	field	int
 internal	Budget_Slot_Heap	alias	budget.Slot_Heap
 internal	Budget_Slot_Heap	target	struct
 internal	Budget_Slot_Heap.mu	field	sync.Mutex
-internal	Budget_Slot_Heap.region	field	[]u8
+internal	Budget_Slot_Heap.region	field	Slot_Region
 internal	Budget_Slot_Heap.extensions	field	^Block_Pool
 internal	Budget_Slot_Heap.extended	field	^Slot_Heap_Extension
 internal	Budget_Slot_Heap.held	field	int

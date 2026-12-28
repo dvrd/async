@@ -180,3 +180,152 @@ a_slot_heap_refuses_a_size_whose_rounding_would_wrap :: proc(t: ^testing.T) {
 	testing.expect_value(t, heap.held, 0)
 	testing.expect_value(t, heap.live, 0)
 }
+
+slot_heap_test_walk :: proc(t: ^testing.T, region: ^Slot_Region, step: int) -> (used, largest: int) {
+	listed := region.first
+	offset := u32(0)
+	free_before := false
+
+	for int(offset) < len(region.octets) {
+		block := slot_region_header(region, offset)
+		testing.expectf(t, block.size >= SLOT_HEAP_LEAST && block.size % SLOT_HEAP_ALIGNMENT == 0, "step %d: a piece of %d", step, block.size)
+		testing.expectf(t, !(free_before && block.free), "step %d: two free pieces side by side at %d", step, offset)
+		testing.expectf(t, block.free == (offset == listed), "step %d: the list and the piece at %d disagree", step, offset)
+
+		if block.free {
+			listed = block.next
+			largest = max(largest, int(block.size))
+		} else {
+			used += int(block.size)
+		}
+
+		free_before = block.free
+		offset += block.size
+	}
+
+	testing.expectf(t, int(offset) == len(region.octets) && listed == SLOT_REGION_END, "step %d: the pieces fill the region", step)
+	return
+}
+
+@(test)
+a_slot_heap_links_its_free_pieces_and_refuses_only_without_a_gap :: proc(t: ^testing.T) {
+	PIECES :: 48
+	EXTENSIONS :: 3
+	region := slot_heap_test_region(6144)
+	defer slot_heap_test_free(region)
+	blocks := slot_heap_test_region(EXTENSIONS * 4096)
+	defer slot_heap_test_free(blocks)
+	pool: Block_Pool
+	testing.expect_value(t, block_pool_init_fixed(&pool, blocks, 4096, EXTENSIONS, nil), Allocator_Error.None)
+	heap: Slot_Heap
+	slot_heap_init(&heap, region, &pool)
+	allocator := slot_heap_allocator(&heap)
+	pieces: [PIECES][]u8
+	marks: [PIECES]u8
+	random := u64(0x9e3779b97f4a7c15)
+	refused, resized, extended := 0, 0, 0
+
+	for step in 0 ..< 30_000 {
+		random ~= random << 13
+		random ~= random >> 7
+		random ~= random << 17
+		at := int(random >> 8 % PIECES)
+		size := 1 + int(random >> 24 % (4016 if random >> 60 == 0 else 700))
+		mark := u8(step)
+
+		if pieces[at] == nil {
+			fits := false
+			need := SLOT_HEAP_HEADER + slot_heap_round(size)
+			_, largest := slot_heap_test_walk(t, &heap.region, step)
+			fits ||= largest >= need
+
+			for extension := heap.extended; extension != nil; extension = extension.next {
+				_, largest = slot_heap_test_walk(t, &extension.region, step)
+				fits ||= largest >= need
+			}
+
+			piece, error := mem.alloc_bytes(size, 16, allocator)
+			testing.expectf(t, (error == nil) == (fits || heap.held > extended || pool.spares > 0), "step %d: %v with %d", step, error, size)
+
+			if error != nil {
+				testing.expectf(t, !fits, "step %d: refused beside a gap", step)
+				refused += 1
+				continue
+			}
+
+			for octet in piece {
+				testing.expectf(t, octet == 0, "step %d: a new piece is zeroed", step)
+			}
+
+			pieces[at], marks[at] = piece, mark
+			mem.set(raw_data(piece), mark, len(piece))
+		} else if random >> 56 % 4 == 0 {
+			piece, error := mem.resize_bytes(pieces[at], size, 16, allocator)
+
+			if error == nil {
+				for octet, i in piece {
+					testing.expectf(t, octet == (marks[at] if i < len(pieces[at]) else 0), "step %d: octet %d of a resized piece", step, i)
+				}
+
+				pieces[at], marks[at] = piece, mark
+				mem.set(raw_data(piece), mark, len(piece))
+				resized += 1
+			}
+		} else {
+			for octet in pieces[at] {
+				testing.expectf(t, octet == marks[at], "step %d: a piece kept its octets", step)
+			}
+
+			mem.free_bytes(pieces[at], allocator)
+			pieces[at] = nil
+		}
+
+		used, live := 0, 0
+
+		for piece in pieces {
+			live += int(piece != nil)
+		}
+
+		used, _ = slot_heap_test_walk(t, &heap.region, step)
+		extended = 0
+
+		for extension := heap.extended; extension != nil; extension = extension.next {
+			inside, _ := slot_heap_test_walk(t, &extension.region, step)
+			testing.expectf(t, extension.live > 0 && inside > 0, "step %d: an empty extension stayed", step)
+			used += inside
+			extended += 1
+		}
+
+		testing.expectf(t, heap.live == live && heap.used == used && heap.held == extended, "step %d: the counts", step)
+
+		if testing.failed(t) {
+			return
+		}
+	}
+
+	testing.expect(t, refused > 100 && resized > 100, "both came up often")
+
+	for piece in pieces {
+		mem.free_bytes(piece, allocator)
+	}
+
+	testing.expect(t, heap.live == 0 && heap.used == 0 && heap.held == 0 && pool.spares == EXTENSIONS, "all came back")
+	block_pool_destroy(&pool)
+}
+
+@(test)
+a_slot_heap_stops_at_a_piece_given_back_twice :: proc(t: ^testing.T) {
+	when !testing.INLINE {
+		@(static) region: [BLOCK_ALIGNMENT * 8]u8
+		heap: Slot_Heap
+		base := (BLOCK_ALIGNMENT - int(uintptr(&region[0]) % BLOCK_ALIGNMENT)) % BLOCK_ALIGNMENT
+		slot_heap_init(&heap, region[base:][:BLOCK_ALIGNMENT * 4])
+		allocator := slot_heap_allocator(&heap)
+		_, _ = mem.alloc_bytes(16, 16, allocator)
+		piece, error := mem.alloc_bytes(16, 16, allocator)
+		testing.expect_value(t, error, nil)
+		mem.free_bytes(piece, allocator)
+		testing.expect_assert(t, "budget: a slot heap block given back twice")
+		mem.free_bytes(piece, allocator)
+	}
+}
