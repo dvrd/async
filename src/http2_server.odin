@@ -2281,10 +2281,6 @@ h2_driver_feed :: proc(d: ^H2_Driver) -> bool {
 		d.yield = true
 	}
 
-	if fed.status == .Backpressure && fed.reason == .Buffer && d.buffer != nil {
-		d.yield = true
-	}
-
 	d.fed = progress || fed.work_used > 0 && (fed.consumed > 0 || fed.status != .Need_Input)
 	h2_driver_frame_progress(d)
 
