@@ -908,7 +908,7 @@ block_held_check :: proc(pool: ^Block_Pool, block: [^]u8, taken: bool) {
 		if taken {
 			ensure(!(key in pool.held), "budget: a block handed out while it is still out")
 			if pool.held == nil {
-				pool.held = make(map[uintptr]bool, pool.backing)
+				pool.held = make(map[uintptr]bool, tree_backing({}))
 			}
 
 			pool.held[key] = true
