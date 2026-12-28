@@ -36,6 +36,13 @@ socket_unconfirmed :: proc(socket: net.TCP_Socket) -> (int, Error) {
 	return int(queued), {}
 }
 
+socket_limit_unsent :: proc(socket: net.TCP_Socket, octets: int) -> Error {
+	limit := i32(octets)
+	error := linux.setsockopt(linux.Fd(socket), linux.SOL_TCP, .NOTSENT_LOWAT, &limit)
+
+	return error if error != nil else {}
+}
+
 reactor_kernel_init :: proc(r: ^Reactor) -> Error {
 	fd, err := linux.epoll_create1({ .FDCLOEXEC })
 

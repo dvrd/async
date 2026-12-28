@@ -1649,9 +1649,11 @@ server_close_parked :: proc(s: ^Server) {
 }
 
 SERVER_SEND_BUFFER :: 512 * 1024
+SERVER_UNSENT_BYTES :: 16 * 1024
 
 server_limit_send_buffer :: proc(socket: net.TCP_Socket) {
 	_ = net.set_option(socket, .Send_Buffer_Size, SERVER_SEND_BUFFER)
+	_ = rt.socket_limit_unsent(socket, SERVER_UNSENT_BYTES)
 }
 
 SERVER_LOAD_H3_RETRY :: 91

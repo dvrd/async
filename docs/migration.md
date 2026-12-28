@@ -168,6 +168,14 @@ Measured on that server with attackers that come back as soon as they are cut, w
 - Root: `TLS_Record_Source.unit_held` is `unit_size`, the records of its unit a connection still holds, and `tls_record_source_settle` takes `sends_one`. `server_connection_moved` is `stream_moved`.
 - `Server_Async_Stats.moved_bytes` and `server_async_moved` in `shared:async/tls` are gone.
 
+### An unread answer leaves 22 KB in the kernel, not 417 (Linux)
+
+The system keeps what a server wrote until the client takes it. An accepted socket asked for a buffer of 512 KB, and every client that stopped reading made Linux keep 417 KB with the usual settings. No limit of the server counts that memory. Linux gives all TCP connections together about 9% of the memory of the machine and slows them all down from two thirds of that on. 3,000 clients that read nothing took 1.2 GB of a machine with 16 GB, and an upload of 1 MiB by somebody else took 9.9 s instead of 0.6.
+
+The server now sets `TCP_NOTSENT_LOWAT` to 16 KB (`SERVER_UNSENT_BYTES`): Linux takes more only when little of what it has is still to be sent. Such a client now leaves 22 KB. Downloads were as fast as before, and took the same CPU time, for whole and streamed answers of 1 MiB and pages of 30 KB, over 0.1, 1 and 50 ms.
+
+- **Hosts check:** nothing. A host that accepts sockets itself can call `server_limit_send_buffer`. A handler that streams sees `.Backpressure` earlier, since the system no longer swallows the first 400 KB.
+
 ### A QUIC connection takes the records past its first sixteen streams eight at a time
 
 A connection holds the QUIC records of 16 streams. With the 17th it took a block of 46 KB with the records of 136 more. A 1 GiB server for 1,000 connections had 440 of these blocks, so no more than 440 clients could have more streams open at the same time.

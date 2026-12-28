@@ -61,6 +61,10 @@ socket_unconfirmed :: proc(socket: net.TCP_Socket) -> (int, Error) {
 	}
 }
 
+socket_limit_unsent :: proc(_: net.TCP_Socket, _: int) -> Error {
+	return .Unsupported_Operation
+}
+
 reactor_kevent :: proc(
 	r: ^Reactor,
 	changes: []kq.KEvent,

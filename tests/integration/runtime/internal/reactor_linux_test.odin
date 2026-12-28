@@ -173,3 +173,43 @@ epoll_waits_under_the_millisecond :: proc(t: ^testing.T) {
 	measure(t, &r, events[:], took[:])
 	testing.expectf(t, took[0] >= time.Millisecond, "epoll_pwait waits whole milliseconds: %v", took[0])
 }
+
+@(test)
+limit_unsent_leaves_little_in_a_socket_whose_peer_stopped_reading :: proc(t: ^testing.T) {
+	LIMIT :: 16 << 10
+	stalled :: proc(t: ^testing.T, limit: int) -> int {
+		client, peer, valid := posix_pair(t)
+
+		if !valid {
+			return 0
+		}
+
+		defer net.close(client)
+		defer net.close(peer)
+
+		if limit > 0 {
+			testing.expect_value(t, socket_limit_unsent(client, limit), nil)
+		}
+
+		chunk := make([]u8, 64 << 10)
+		defer delete(chunk)
+
+		for full := 0; full < 40; {
+			_, failed := socket_send_once(client, chunk)
+			full = 0 if failed == nil else full + 1
+
+			if full > 0 {
+				time.sleep(5 * time.Millisecond)
+			}
+		}
+
+		queued, error := socket_unconfirmed(client)
+		testing.expect_value(t, error, nil)
+
+		return queued
+	}
+
+	free, limited := stalled(t, 0), stalled(t, LIMIT)
+	testing.expectf(t, limited <= 4 * LIMIT, "%d octets left under a limit of %d", limited, LIMIT)
+	testing.expectf(t, free > 4 * LIMIT, "%d octets left with no limit", free)
+}

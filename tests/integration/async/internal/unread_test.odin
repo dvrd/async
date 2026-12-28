@@ -76,6 +76,23 @@ unread_client_open :: proc(t: ^testing.T, u: ^Unread_Server, c: ^Pool_Client, re
 	testing.expect_value(t, unread_records(u), records)
 }
 
+unread_expect_little_in_the_kernel :: proc(t: ^testing.T, u: ^Unread_Server) {
+	most := 0
+	for _ in 0 ..< 1000 {
+		most = 0
+		sync.lock(&u.run.s._mutex)
+		for conn in u.run.s._connections {
+			queued, error := rt.unconfirmed(conn.socket)
+			testing.expect_value(t, error, nil)
+			most = max(most, queued)
+		}
+		sync.unlock(&u.run.s._mutex)
+		if most <= 4 * SERVER_UNSENT_BYTES do return
+		time.sleep(5 * time.Millisecond)
+	}
+	testing.expectf(t, false, "the kernel holds %d octets for a client that reads nothing", most)
+}
+
 unread_client_read :: proc(c: ^Pool_Client, octets, piece: int, pause: time.Duration) -> int {
 	buffer := make([]u8, piece)
 	defer delete(buffer)
@@ -100,6 +117,7 @@ clients_that_read_no_answer_hold_one_record_each :: proc(t: ^testing.T) {
 	unread: [4]Pool_Client
 	defer for &c in unread do pool_client_close(&c)
 	for &c, i in unread do unread_client_open(t, u, &c, i + 1)
+	when ODIN_OS == .Linux do unread_expect_little_in_the_kernel(t, u)
 
 	honest: Pool_Client
 	defer pool_client_close(&honest)

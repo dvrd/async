@@ -47,6 +47,10 @@ socket_unconfirmed :: proc(_: net.TCP_Socket) -> (int, Error) {
 	return 0, .Unsupported_Operation
 }
 
+socket_limit_unsent :: proc(_: net.TCP_Socket, _: int) -> Error {
+	return .Unsupported_Operation
+}
+
 set_close_on_exec :: proc(_: net.TCP_Socket) -> Error {
 	return {}
 }
