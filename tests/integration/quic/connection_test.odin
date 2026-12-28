@@ -2756,6 +2756,76 @@ conn_early_stream_confirmation_rejection_and_shared_packet_numbers :: proc(t: ^t
 }
 
 @(test)
+conn_an_early_client_sends_its_finished_until_it_arrives :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+
+	for _ in 0 ..< 16 {
+		if p.client.authed do break
+		_, _ = post(p, p.client, {})
+		_, _ = post(p, p.server, {})
+		_ = deliver(p, i64(p.link.now))
+	}
+
+	testing.expect(t, p.client.authed && !p.client.seen_done && !p.server.got_finished)
+	provisional := quic.Handshake { role = .Client, have_zero_rtt = true }
+	provisional.zero_rtt = p.client.hs.one_rtt_write
+	provisional.zero_rtt.one_rtt, provisional.zero_rtt.zero_rtt = false, true
+	limits := wide_limits()
+	limits.recv_max_stream_data = quic.CONNECTION_STREAM_BYTES
+	cfg := quic.Adopt_Config {
+		role                   = .Client,
+		local_cid              = p.client.local_cid[:p.client.local_cid_len],
+		peer_cid               = p.server.local_cid[:p.server.local_cid_len],
+		limits                 = limits,
+		max_datagram           = 1200,
+		next_handshake_send_pn = p.client.model.spaces[int(quic.Space.Handshake)].next_send,
+	}
+	client := new(quic.Connection)
+	defer free(client)
+	defer quic.connection_destroy(client)
+	now := us(p.link.now)
+	testing.expect_value(t, quic.adopt_early(client, &provisional, cfg), quic.Connection_Error.None)
+	testing.expect(t, quic.handshake_note_finished_sent(&p.client.hs) == .None)
+
+	{
+		context.allocator = {procedure = proc(_: rawptr, _: mem.Allocator_Mode, _, _: int, _: rawptr, _: int, _ := #caller_location) -> ([]byte, mem.Allocator_Error) {
+			return nil, .Out_Of_Memory
+		}}
+		testing.expect_value(t, quic.confirm_early(client, &p.client.hs, cfg, true, now), quic.Connection_Error.Allocation)
+		testing.expect(t, quic.early(client) && p.client.hs.handshake_complete, "a refused confirmation changed the connection")
+	}
+
+	testing.expect_value(t, quic.confirm_early(client, &p.client.hs, cfg, true, now), quic.Connection_Error.None)
+
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+	_, we := quic.write(client, 0, []u8{1, 2, 3}, true)
+	testing.expect_value(t, we, quic.Connection_Error.None)
+
+	for kind in ([]quic.Packet_Kind{.Handshake, .One_RTT}) {
+		n, e := quic.pump(client, now, packet[:])
+		view, _, ve := quic.packet_decode_v1(packet[:n], p.server.local_cid_len)
+		testing.expectf(t, e == .None && ve == .None && view.kind == kind, "%v: %v, %v", kind, e, view.kind)
+	}
+
+	for _ in 0 ..< 4 {
+		if quic.established(p.server) do break
+		timer := quic.connection_timer(client, now)
+		testing.expect(t, timer.armed, "nothing sends the Finished again")
+		now = max(now, timer.at)
+		n, e := quic.connection_on_timeout(client, now, packet[:])
+		testing.expect_value(t, e, quic.Connection_Error.None)
+
+		if n > 0 {
+			_ = quic.ingest(p.server, now, 1, packet[:n])
+		}
+	}
+
+	testing.expect(t, quic.established(p.server), "the Finished never arrived")
+}
+
+@(test)
 conn_authenticated_ecn_ce_feedback_reduces_congestion_once :: proc(t: ^testing.T) {
 	p := migration_pair(t)
 	defer close_pair(p)

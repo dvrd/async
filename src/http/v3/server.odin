@@ -3205,9 +3205,9 @@ live_requests_in_flight :: proc(s: ^Live) -> bool {
 		return false
 	}
 
-	for slot in quic.used_records(&s.transport) {
-		b := quic.buf_at(&s.transport, int(slot))
+	walk: quic.Used_Walk
 
+	for b in quic.used_records(&s.transport, &walk) {
 		if b.id & 3 != 0 {
 			continue
 		}

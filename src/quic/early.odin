@@ -167,6 +167,16 @@ confirm_early :: proc(
 		return .Invalid
 	}
 
+	unfinished := c.role == .Client && !owner.handshake_discarded
+
+	if unfinished {
+		if !spaces_take(c, context.allocator) {
+			return .Allocation
+		}
+
+		c.model.packets[int(Space.Handshake)] = c.spaces.handshake_pkts[:]
+	}
+
 	if !accepted {
 		c.early_state.rejected_end = c.model.spaces[2].next_send
 		_ = recovery_reject_early_packets(&c.model)
@@ -223,7 +233,7 @@ confirm_early :: proc(
 		c.hs.have_largest[2] = true
 	}
 
-	if c.role == .Client && !c.hs.handshake_discarded {
+	if unfinished {
 		c.model.handshake_armed = true
 		c.model.spaces[1].discarded = false
 		c.model.spaces[1].next_send = cfg.next_handshake_send_pn

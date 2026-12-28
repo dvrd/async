@@ -116,6 +116,12 @@ A connection had room for 16 answers to a peer's PATH_CHALLENGE on each of its f
 - **Hosts check:** nothing for HTTP/3. `CID_Entry` is `CID_Local` for the connection's own IDs and `CID_Peer` for the peer's. `Path.response_pending`, `Path.responses` and `Connection.path_response_*` are gone: `path_response_owed` finds an answer. `Reset_CID_Lease.slot` is a `u32`.
 - **Hosts check:** a peer numbers its connection IDs one after another. An ID 64 or more past the oldest one that is not retired closes the connection with CONNECTION_ID_LIMIT_ERROR. Such an ID was taken before, up to 16 of them.
 
+### A QUIC connection lists its streams in masks
+
+The records in use and those waiting to be released were lists of 152 octets, four of them. They are two masks now (`Connection.used_mask` and `reap_mask`). A connection past its handshake holds no packet records for it, and the order of its own 40 journal entries has 40 places, not 80.
+
+- **Hosts check:** nothing for HTTP/3. `quic.used_records` walks the records itself: `walk: quic.Used_Walk; for b in quic.used_records(c, &walk)` gives each `^Buf` in use. `recovery_init` takes no records for a space that is over.
+
 ### A memory plan with HTTP/3 leaves the heap its part of `memory_limit`
 
 HTTP/3 took its unfinished handshakes and its request bodies from the heap, beside the pools the server plans at startup, and the plan left no room for them. With all three protocols it could hold 99.8% of `memory_limit`, and a server admits nobody at 98% and closes two idle connections at every accept from 95%. A server whose `max_connections` was left at zero, on a runtime with more tasks than the memory fits, refused every client from its first second (measured at 256 MiB, 512 MiB and 1 GiB; v0.16.2 does the same). So did a server given the limit `server_memory_required` returned.

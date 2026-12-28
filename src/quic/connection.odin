@@ -233,7 +233,6 @@ Connection :: struct {
 	model:                                       Recovery,
 	spaces:                                      ^Handshake_Spaces,
 	spaces_allocator:                            mem.Allocator,
-	discarded_spaces:                            [2][1]Recovery_Packet,
 	floor:                                       Connection_Floor,
 	flight:                                      ^Connection_Flight,
 	tx:                                          []Tx_Packet,
@@ -251,13 +250,8 @@ Connection :: struct {
 	pages:                                       [STREAM_PAGES]^Stream_Page,
 	page_count:                                  int,
 	buf_index:                                   Id_Index,
-	used_slots:                                  [CONNECTION_STREAMS]u8,
-	used_mask:                                   [USED_WORDS]u64,
-	used_at:                                     [CONNECTION_STREAMS]u8,
+	used_mask, reap_mask:                        [USED_WORDS]u64,
 	used_count:                                  int,
-	reap_slots:                                  [CONNECTION_STREAMS]u8,
-	reap_listed:                                 [CONNECTION_STREAMS]bool,
-	reap_count:                                  int,
 	pmtu:                                        Path_MTU,
 	output_mtu_probe:                            bool,
 	stop_pending:                                bool,
@@ -1742,10 +1736,9 @@ pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
 
 send_ready_bytes :: proc(c: ^Connection, limit: int) -> int {
 	ready := 0
+	walk: Used_Walk
 
-	for slot in used_records(c) {
-		b := buf_at(c, int(slot))
-
+	for b in used_records(c, &walk) {
 		if b.reset {
 			continue
 		}
@@ -2015,20 +2008,31 @@ release_record :: proc(c: ^Connection, buf: ^Buf) {
 
 	if buf.used {
 		id_index_remove(&c.buf_index, c, buf.id, buf_id)
-		slot := u8(buf_index(c, buf))
-		at := c.used_at[slot]
-		last := c.used_slots[c.used_count - 1]
-		c.used_slots[at] = last
-		c.used_at[last] = at
+		used_mark(c, buf_index(c, buf), false)
 		c.used_count -= 1
-		used_mark(c, int(slot), false)
 	}
 
 	buf^ = {}
 }
 
-used_records :: proc(c: ^Connection) -> []u8 {
-	return c.used_slots[:c.used_count]
+Used_Walk :: struct {
+	word: int,
+	seen: u64,
+}
+
+used_records :: #force_inline proc(c: ^Connection, walk: ^Used_Walk) -> (^Buf, bool) {
+	for walk.word < USED_WORDS {
+		left := c.used_mask[walk.word] &~ walk.seen
+
+		if left != 0 {
+			walk.seen |= left ~ (left - 1)
+			return buf_at(c, walk.word * 64 + int(intrinsics.count_trailing_zeros(left))), true
+		}
+
+		walk.word, walk.seen = walk.word + 1, 0
+	}
+
+	return nil, false
 }
 
 stream_room_for :: proc(c: ^Connection, parsed: ^Parsed) -> bool {
@@ -2098,8 +2102,6 @@ new_record :: proc(c: ^Connection, id: u64) -> ^Buf {
 		assert(!buf.used)
 		buf^ = { used = true, id = id, slot = u8(i) }
 		id_index_insert(&c.buf_index, c, id, i, buf_id)
-		c.used_at[i] = u8(c.used_count)
-		c.used_slots[c.used_count] = u8(i)
 		c.used_count += 1
 		used_mark(c, i, true)
 		return buf
@@ -2235,61 +2237,55 @@ stream_limit_exceeded :: proc(c: ^Connection, parsed: ^Parsed) -> bool {
 }
 
 reap :: proc(c: ^Connection) {
-	for i in 0 ..< c.reap_count {
-		slot := c.reap_slots[i]
-		c.reap_listed[slot] = false
-		b := buf_at(c, int(slot))
+	for &marked, w in c.reap_mask {
+		for marked != 0 {
+			b := buf_at(c, w * 64 + int(intrinsics.count_trailing_zeros(marked)))
+			marked &= marked - 1
 
-		if !b.used {
-			continue
+			if reap_ready(c, b) {
+				reap_record(c, b)
+			}
 		}
-
-		if !reap_ready(c, b) {
-			continue
-		}
-
-		local := b.id % 2 == u64(c.role)
-		kind := int(b.id >> 1 & 1)
-
-		if credit, _ := recovery_stream_release(&c.model, b.id); credit > 0 {
-			max_data_owe(c)
-		}
-
-		c.credit.reaped[b.id & 3] += 1
-
-		if c.raise_stream_limits &&
-		   !local &&
-		   c.recv_streams[kind] < u64(1) << 60 &&
-		   credit_reap_grants(c, kind) {
-			c.recv_streams[kind] += 1
-			c.max_streams_dirty[kind] = true
-			c.model.max_streams_recv = max(c.recv_streams[0], c.recv_streams[1])
-		}
-
-		win_clear(c, b, .Send)
-		win_clear(c, b, .Recv)
-		release_record(c, b)
-		assert(credit_covered(c), "a connection grants streams it holds no records for")
 	}
 
-	c.reap_count = 0
-
 	when ODIN_TEST {
-		for slot in used_records(c) {
-			assert(!reap_ready(c, buf_at(c, int(slot))), "a record ready to release was not marked")
+		walk: Used_Walk
+
+		for b in used_records(c, &walk) {
+			assert(!reap_ready(c, b), "a record ready to release was not marked")
 		}
 	}
 }
 
-reap_mark :: proc(c: ^Connection, b: ^Buf) {
-	slot := buf_index(c, b)
+reap_record :: proc(c: ^Connection, b: ^Buf) {
+	local := b.id % 2 == u64(c.role)
+	kind := int(b.id >> 1 & 1)
 
-	if !c.reap_listed[slot] {
-		assert(c.reap_count < CONNECTION_STREAMS)
-		c.reap_listed[slot] = true
-		c.reap_slots[c.reap_count] = u8(slot)
-		c.reap_count += 1
+	if credit, _ := recovery_stream_release(&c.model, b.id); credit > 0 {
+		max_data_owe(c)
 	}
+
+	c.credit.reaped[b.id & 3] += 1
+
+	if c.raise_stream_limits &&
+	   !local &&
+	   c.recv_streams[kind] < u64(1) << 60 &&
+	   credit_reap_grants(c, kind) {
+		c.recv_streams[kind] += 1
+		c.max_streams_dirty[kind] = true
+		c.model.max_streams_recv = max(c.recv_streams[0], c.recv_streams[1])
+	}
+
+	win_clear(c, b, .Send)
+	win_clear(c, b, .Recv)
+	release_record(c, b)
+	assert(credit_covered(c), "a connection grants streams it holds no records for")
+}
+
+reap_mark :: proc(c: ^Connection, b: ^Buf) {
+	assert(b.used, "a free record was marked for release")
+	slot := buf_index(c, b)
+	c.reap_mask[slot / 64] |= 1 << uint(slot % 64)
 }
 
 reap_ready :: proc(c: ^Connection, b: ^Buf) -> bool {

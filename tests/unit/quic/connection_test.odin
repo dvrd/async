@@ -948,15 +948,54 @@ used_records_follow_claims_and_releases :: proc(t: ^testing.T) {
 	_ = new_record(c, 400)
 	testing.expect_value(t, CONNECTION_STREAMS - c.used_count, CONNECTION_STREAMS - 8)
 
-	seen: [CONNECTION_STREAMS]bool
-	for slot in used_records(c) {
-		b := buf_at(c, int(slot))^
-		testing.expect(t, b.used && !seen[slot], "a used record, once")
+	seen, last := 0, -1
+	walk: Used_Walk
+
+	for b in used_records(c, &walk) {
+		testing.expect(t, b.used && int(b.slot) > last, "a used record, once")
 		testing.expect(t, b.id != 0 && b.id != 20 && b.id != 36, "not a released one")
-		seen[slot] = true
+		last = int(b.slot)
+		seen += 1
 	}
 
-	testing.expect_value(t, len(used_records(c)), 8)
+	testing.expect_value(t, seen, 8)
+	seen, walk = 0, {}
+
+	for b in used_records(c, &walk) {
+		testing.expect(t, b.used, "a record that was released during the walk")
+		seen += 1
+
+		if b.id == 4 {
+			release_record(c, find_buf(c, 8))
+		}
+	}
+
+	testing.expect_value(t, seen, 7)
+}
+
+@(test)
+a_released_record_is_marked_no_more :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	c.streams.allocator = context.allocator
+	defer stream_pages_give(c)
+
+	for id in 0 ..< u64(STREAM_RESIDENT + 1) {
+		_ = new_record(c, 4 * id)
+	}
+
+	reap_mark(c, find_buf(c, 0))
+	last := find_buf(c, 4 * STREAM_RESIDENT)
+	reap_mark(c, last)
+	release_record(c, last)
+	testing.expect_value(t, c.reap_mask, [USED_WORDS]u64{0 = 1})
+	stream_pages_settle(c)
+	testing.expect_value(t, c.page_count, 0)
+	reap(c)
+
+	reap_mark(c, find_buf(c, 4))
+	streams_clear(c)
+	testing.expect(t, c.reap_mask == {} && c.used_mask == {} && c.used_count == 0, "cleared streams left a mark")
 }
 
 @(test)
@@ -980,12 +1019,12 @@ reap_releases_the_marked_records_that_are_done :: proc(t: ^testing.T) {
 	reap_mark(c, done)
 	reap_mark(c, open)
 	reap_mark(c, open)
-	testing.expect_value(t, c.reap_count, 2)
+	testing.expect_value(t, c.reap_mask, [USED_WORDS]u64{0 = 1 << 2 | 1 << 3})
 	reap(c)
 	testing.expect(t, find_buf(c, 8) == nil, "the done record is released")
 	testing.expect(t, find_buf(c, 12) != nil, "the open one stays")
-	testing.expect_value(t, len(used_records(c)), 99)
-	testing.expect_value(t, c.reap_count, 0)
+	testing.expect_value(t, c.used_count, 99)
+	testing.expect_value(t, c.reap_mask, [USED_WORDS]u64{})
 
 	open.fin_acked = true
 	open.recv_fin = true
@@ -1119,8 +1158,8 @@ ack_work_fixture :: proc(t: ^testing.T, c: ^Connection) {
 			.Server,
 			[]u8{1},
 			[]u8{2},
-			c.discarded_spaces[0][:],
-			c.discarded_spaces[1][:],
+			nil,
+			nil,
 			c.flight.app_pkts[:],
 			c.model_streams[:],
 			1200,
@@ -1348,8 +1387,8 @@ ack_drop_fixture :: proc(t: ^testing.T, c: ^Connection, pns: []u64, next: u64) {
 			.Server,
 			[]u8{1},
 			[]u8{2},
-			c.discarded_spaces[0][:],
-			c.discarded_spaces[1][:],
+			nil,
+			nil,
 			c.flight.app_pkts[:],
 			c.model_streams[:],
 			1200,
@@ -1891,8 +1930,7 @@ new_record_takes_the_lowest_free_record :: proc(t: ^testing.T) {
 				return
 			}
 		} else if c.used_count > 0 {
-			slot := used_records(c)[int(roll / 3) % c.used_count]
-			release_record(c, buf_at(c, int(slot)))
+			release_record(c, buf_at(c, used_from(c, int(roll / 3) % c.used_count)))
 		}
 	}
 }
@@ -1957,8 +1995,8 @@ stream_pages_follow_the_recovery_records :: proc(t: ^testing.T) {
 		.Server,
 		[]u8{1},
 		[]u8{2},
-		c.discarded_spaces[0][:],
-		c.discarded_spaces[1][:],
+		nil,
+		nil,
 		c.flight.app_pkts[:],
 		c.model_streams[:],
 		1200,
@@ -2075,8 +2113,8 @@ stream_room_drops_a_packet_that_opens_streams_past_a_missing_page :: proc(
 		.Server,
 		[]u8{1},
 		[]u8{2},
-		c.discarded_spaces[0][:],
-		c.discarded_spaces[1][:],
+		nil,
+		nil,
 		c.flight.app_pkts[:],
 		c.model_streams[:],
 		1200,

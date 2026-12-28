@@ -296,9 +296,7 @@ recovery_init :: proc(
 	if len(peer_cid) > 20 { return .Invalid_Input }
 	if max_datagram_size < K_MIN_INITIAL_DATAGRAM { return .Invalid_Input }
 	if max_datagram_size > K_MAX_DATAGRAM { return .Invalid_Input }
-	if len(initial_packets) == 0 { return .Capacity }
 	if len(initial_packets) > K_MAX_PACKETS_PER_SPACE { return .Capacity }
-	if len(handshake_packets) == 0 { return .Capacity }
 	if len(handshake_packets) > K_MAX_PACKETS_PER_SPACE { return .Capacity }
 	if len(application_packets) == 0 { return .Capacity }
 	if len(application_packets) > K_MAX_PACKETS_PER_SPACE { return .Capacity }

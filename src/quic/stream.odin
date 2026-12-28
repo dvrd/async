@@ -50,8 +50,7 @@ streams_clear :: proc(c: ^Connection) {
 	id_index_clear(&c.buf_index)
 	c.used_count = 0
 	c.used_mask = {}
-	c.reap_count = 0
-	c.reap_listed = {}
+	c.reap_mask = {}
 	pool_free(&c.streams)
 }
 
@@ -105,8 +104,7 @@ adopt_established :: proc(
 		spaces_release(c)
 	}
 
-	initial_pkts := c.discarded_spaces[0][:]
-	handshake_pkts := c.discarded_spaces[1][:]
+	initial_pkts, handshake_pkts: []Recovery_Packet
 
 	if cfg.role == .Client && !owner.handshake_discarded {
 		if !spaces_take(c, context.allocator) {
@@ -237,9 +235,10 @@ stream_readable :: proc(c: ^Connection, id: u64) -> bool {
 readable_ids :: proc(c: ^Connection, dst: []u64) -> []u64 {
 	assert(len(dst) >= CONNECTION_STREAMS)
 	n := 0
+	walk: Used_Walk
 
-	for slot in used_records(c) {
-		if b := buf_at(c, int(slot))^; buf_readable(b) {
+	for b in used_records(c, &walk) {
+		if buf_readable(b^) {
 			dst[n] = b.id
 			n += 1
 		}
@@ -266,9 +265,10 @@ buf_unsettled :: proc(b: ^Buf) -> bool {
 unsettled_ids :: proc(c: ^Connection, dst: []u64) -> []u64 {
 	assert(len(dst) >= CONNECTION_STREAMS)
 	n := 0
+	walk: Used_Walk
 
-	for slot in used_records(c) {
-		if b := buf_at(c, int(slot)); buf_unsettled(b) {
+	for b in used_records(c, &walk) {
+		if buf_unsettled(b) {
 			dst[n] = b.id
 			n += 1
 		}
@@ -1170,7 +1170,7 @@ Connection_Flight :: struct {
 
 FLOOR_PACKETS :: K_INITIAL_WINDOW_PACKETS
 FLOOR_FRAMES :: FLOOR_PACKETS * JOURNAL_PACKET_FRAMES
-FLOOR_ORDER :: 2 * FLOOR_FRAMES
+FLOOR_ORDER :: FLOOR_FRAMES
 
 #assert(FLOOR_PACKETS >= 1)
 #assert(FLOOR_PACKETS < CONNECTION_PACKETS)
@@ -1761,6 +1761,7 @@ used_mark :: proc(c: ^Connection, slot: int, used: bool) {
 		c.used_mask[slot / 64] |= bit
 	} else {
 		c.used_mask[slot / 64] &~= bit
+		c.reap_mask[slot / 64] &~= bit
 	}
 }
 

@@ -40,6 +40,25 @@ init_sets_the_rfc_9002_defaults :: proc(t: ^testing.T) {
 }
 
 @(test)
+a_connection_past_its_handshake_has_no_records_for_it :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	m := &h.m
+	testing.expect_value(t, recovery_init(m, .Client, nil, nil, nil, nil, h.ap[:], h.st[:], 1200), Recovery_Error.None)
+	testing.expect(t, recovery_audit(m))
+	testing.expect_value(t, free_packet(m, int(Space.Initial)), -1)
+	testing.expect_value(t, free_packet(m, int(Space.Handshake)), -1)
+	testing.expect_value(t, free_packet(m, int(Space.Application)), 0)
+
+	for space in ([]Space{.Initial, .Handshake}) {
+		testing.expect_value(t, recovery_find_packet(m, int(space), 0), -1)
+		testing.expect_value(t, recovery_discard_space(m, space), Recovery_Error.None)
+	}
+
+	testing.expect(t, recovery_audit(m))
+	recovery_destroy(m)
+}
+
+@(test)
 init_rejects_bad_state_input_capacity_and_overlap :: proc(t: ^testing.T) {
 	h: Unit_Hold
 	testing.expect_value(t, recovery_init(nil, .Client, nil, nil, h.ip[:], h.hp[:], h.ap[:], h.st[:], 1200), Recovery_Error.Invalid_State)
@@ -52,8 +71,6 @@ init_rejects_bad_state_input_capacity_and_overlap :: proc(t: ^testing.T) {
 	testing.expect_value(t, recovery_init(&f.m, .Client, nil, long[:], f.ip[:], f.hp[:], f.ap[:], f.st[:], 1200), Recovery_Error.Invalid_Input)
 	testing.expect_value(t, recovery_init(&f.m, .Client, nil, nil, f.ip[:], f.hp[:], f.ap[:], f.st[:], 1199), Recovery_Error.Invalid_Input)
 	testing.expect_value(t, recovery_init(&f.m, .Client, nil, nil, f.ip[:], f.hp[:], f.ap[:], f.st[:], K_MAX_DATAGRAM + 1), Recovery_Error.Invalid_Input)
-	testing.expect_value(t, recovery_init(&f.m, .Client, nil, nil, nil, f.hp[:], f.ap[:], f.st[:], 1200), Recovery_Error.Capacity)
-	testing.expect_value(t, recovery_init(&f.m, .Client, nil, nil, f.ip[:], nil, f.ap[:], f.st[:], 1200), Recovery_Error.Capacity)
 	testing.expect_value(t, recovery_init(&f.m, .Client, nil, nil, f.ip[:], f.hp[:], nil, f.st[:], 1200), Recovery_Error.Capacity)
 	big: [K_MAX_PACKETS_PER_SPACE + 1]Recovery_Packet
 	testing.expect_value(t, recovery_init(&f.m, .Client, nil, nil, big[:], f.hp[:], f.ap[:], f.st[:], 1200), Recovery_Error.Capacity)

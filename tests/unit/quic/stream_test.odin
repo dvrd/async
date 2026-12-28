@@ -616,12 +616,56 @@ flight_take_moves_the_floor_to_the_same_indices :: proc(t: ^testing.T) {
 }
 
 @(test)
-floor_holds_the_initial_window_in_3120_bytes :: proc(t: ^testing.T) {
+floor_holds_the_initial_window_in_2720_bytes :: proc(t: ^testing.T) {
 	testing.expect_value(t, FLOOR_PACKETS, K_INITIAL_WINDOW_PACKETS)
 	testing.expect_value(t, FLOOR_FRAMES, 40)
-	testing.expect_value(t, size_of(Connection_Floor), 3120)
+	testing.expect_value(t, size_of(Connection_Floor), 2720)
 	testing.expect_value(t, size_of(Connection_Flight), 19968)
 	testing.expect(t, FLOOR_PACKETS * K_MIN_INITIAL_DATAGRAM >= initial_window(K_MIN_INITIAL_DATAGRAM))
+}
+
+@(test)
+floor_keeps_the_order_of_its_entries_as_they_come_and_go :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	flight_wire(c)
+	defer test_flight_give(c)
+	pn := u64(0)
+
+	for ; pn < u64(FLOOR_FRAMES); pn += 1 {
+		testing.expect(t, record_tx(c, {pn = pn}))
+	}
+
+	seed := u64(0x9e3779b97f4a7c15)
+
+	for step in 0 ..< 1_000 {
+		seed = seed * 6364136223846793005 + 1442695040888963407
+
+		for k in 0 ..< int(seed >> 33) % 3 + 1 {
+			slot := (int(seed >> 40) + 7 * k) % FLOOR_FRAMES
+			if c.tx[slot].active do journal_drop(c, &c.tx[slot])
+		}
+
+		journal_trim(c)
+
+		for journal_free(c) > 0 {
+			testing.expect(t, record_tx(c, {pn = pn}))
+			pn += 1
+		}
+
+		held, last := 0, u64(0)
+
+		for k in c.tx_order_lo ..< c.tx_order_n {
+			if !journal_order_live(c, k) do continue
+			testing.expect(t, held == 0 || c.tx_order_pn[k] > last)
+			last = c.tx_order_pn[k]
+			held += 1
+		}
+
+		if !testing.expectf(t, held == FLOOR_FRAMES && c.flight == nil, "step %d: %d entries in order", step, held) {
+			return
+		}
+	}
 }
 
 @(test)
