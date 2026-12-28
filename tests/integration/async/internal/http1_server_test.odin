@@ -878,6 +878,58 @@ h1_server_frames_close_delimited :: proc(t: ^testing.T) {
 }
 
 @(test)
+h1_server_resets_a_cut_answer_that_only_the_connection_ends :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	Way :: enum {
+		Whole,
+		Chunks_Cancelled,
+		Handler_Cancels,
+		Deadline_Passes,
+		Task_Cancelled,
+	}
+	for way in Way {
+		f := new(Fixture, runtime.heap_allocator())
+		defer free(f, runtime.heap_allocator())
+		f.status, f.length, f.body = 200, -1, "legacy"
+		f.config = h1_server_test_far_timeouts({})
+		switch way {
+		case .Whole:
+		case .Chunks_Cancelled, .Handler_Cancels:
+			f.cut = .Cancel
+		case .Deadline_Passes:
+			f.hold, f.head_first, f.deadline = true, true, 100 * time.Millisecond
+		case .Task_Cancelled:
+			f.hold, f.head_first, f.use_cancel = true, true, true
+		}
+		context.user_ptr = f
+		context.user_index = int(way)
+		with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+			f, way := cast(^Fixture)context.user_ptr, Way(context.user_index)
+			chunked := way == .Chunks_Cancelled
+			send_all(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n" if chunked else "GET / HTTP/1.0\r\n\r\n")
+			buffer: [256]u8
+			got: int
+			error: net.TCP_Recv_Error
+			for {
+				n: int
+				n, error = net.recv_tcp(client, buffer[got:])
+				if n <= 0 || error != nil do break
+				got += n
+				if way == .Task_Cancelled {
+					for state := Task_State.Queued; state != .Waiting; {
+						state, _ = task_state(f.r, &f.task)
+						time.sleep(time.Millisecond)
+					}
+					testing.expect_value(t, cancel(f.r, &f.task), nil)
+				}
+			}
+			ending := net.TCP_Recv_Error.None if way == .Whole || chunked else .Connection_Closed
+			testing.expectf(t, error == ending, "%v: %v after %q", way, error, string(buffer[:got]))
+		})
+	}
+}
+
+@(test)
 h1_server_keeps_http_1_0_alive_on_request :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	f := new(Fixture, runtime.heap_allocator())

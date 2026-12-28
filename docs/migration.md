@@ -135,6 +135,15 @@ The body now lies in the 4 KB blocks of its request over HTTP/1.1, HTTP/2 and HT
 - On Linux a client that is cut while octets of its answer wait, and whose machine still answers, is reset. The system kept those octets for such a client: 339 KB for each closed connection, for all of the 120 s that a measurement lasted. A client on a dead line would never hear of a reset, which is sent once, so for it the system goes on trying for up to 100 s, as before, but for no more clients at a time than the server has had connections. Elsewhere every cut connection is closed as before.
 - **Hosts check:** nothing in code. A client that is cut can see a reset where it saw the end of the connection.
 
+### An HTTP/1.0 answer that failed halfway no longer looks whole
+
+An HTTP/1.0 client has no chunked coding. When the length of an answer is unknown, only the end of the connection ends it. A handler that failed in the middle, a request deadline and a stopped server ended the connection as politely as a finished answer does, over TLS with a close_notify, and the client took what it had for the whole. nginx speaks HTTP/1.0 to the servers behind it unless `proxy_http_version` says otherwise, and it stores such an answer in its cache if caching is on. v0.16.2 and earlier releases have this.
+
+- Such a connection is now reset, over TLS too: nginx and Python's `ssl` take a TLS connection that ends without close_notify for a good end. Outside Linux a TLS connection ends without close_notify only, because macOS loses a reset that follows closely on other octets.
+- New: `stream_reset` ends a stream so that its peer sees a failure.
+- Answers with a length, chunked answers and HTTP/2 and HTTP/3 always showed it and are unchanged.
+- **Hosts check:** nothing in code. Behind nginx, `proxy_http_version 1.1` keeps the connection open and gives such answers a proper end.
+
 ### A client on a slow line gets its whole answer
 
 The time limits of an answer (`write_timeout` and `min_transfer_rate` over HTTP/1.1, `response_timeout` and `response_min_rate` over HTTP/2, `write_timeout` of a WebSocket) looked at what the server could hand over. The system takes the next octets in large steps, and on a slow line there are more than 5 s between two of them. The client received without a pause and was cut all the same.

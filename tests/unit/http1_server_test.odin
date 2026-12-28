@@ -1178,6 +1178,20 @@ h1_grown_buffers_from_a_fixed_pool_are_charged_and_refused_at_exhaustion :: proc
 }
 
 @(test)
+h1_cut_answer_looks_whole_only_if_the_connection_ends_it :: proc(t: ^testing.T) {
+	tls: Stream_TLS
+	stream := Stream{kind = .TLS_Server, _tls = &tls}
+	c := H1_Server{_stream = &stream}
+	testing.expect(t, !h1_cut_answer_looks_whole(&c), "a length or the last chunk tells the end")
+	c._until_close = true
+	testing.expect(t, h1_cut_answer_looks_whole(&c), "the handler has more to send")
+	c._response_done = true
+	testing.expect(t, !h1_cut_answer_looks_whole(&c), "all of it left")
+	tls.write_started = true
+	testing.expect(t, h1_cut_answer_looks_whole(&c), "its last octets still wait")
+}
+
+@(test)
 h1_server_write_limit_counts_what_the_socket_took :: proc(t: ^testing.T) {
 	r: Runtime
 	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)

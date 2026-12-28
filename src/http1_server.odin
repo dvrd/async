@@ -159,6 +159,7 @@ H1_Server :: struct {
 	_pieces:        budget.Arena_Pieces,
 	_body_allowed:  bool,
 	_chunked:       bool,
+	_until_close:   bool,
 	_terminal:      bool,
 	_view:          []u8,
 	_view_at:       int,
@@ -639,7 +640,9 @@ h1_head_commit :: proc(c: ^H1_Server, head: http.Response_Head, n: int, close: b
 	legacy := request.version == v1.HTTP_VERSION_1_0
 	length := n + h1_continue_settle(c, h1_continue_rest(c))
 	c._body_allowed = http.response_body_allowed(head.status, request.method)
-	c._chunked = c._body_allowed && head.content_length < 0 && !legacy
+	unknown_length := c._body_allowed && head.content_length < 0
+	c._chunked = unknown_length && !legacy
+	c._until_close = unknown_length && legacy
 	c._close_after = close
 	h1_out_mark(c)
 	c._out_at, c._out_used = 0, length
@@ -1833,6 +1836,7 @@ h1_request_release :: proc(c: ^H1_Server) {
 	c._inline, c._pieces = false, {}
 	c._body_allowed = false
 	c._chunked = false
+	c._until_close = false
 	c._terminal = false
 	c._view, c._view_at = nil, 0
 	c._write = {}
@@ -2024,7 +2028,16 @@ h1_server_close :: proc(c: ^H1_Server) -> Resume_Result {
 		_ = c._handler(c, &c._request, c._user)
 	}
 
+	if h1_cut_answer_looks_whole(c) && !c._aborted {
+		c._aborted = true
+		stream_reset(c._stream)
+	}
+
 	return .Done
+}
+
+h1_cut_answer_looks_whole :: proc(c: ^H1_Server) -> bool {
+	return c._until_close && (!c._response_done || stream_sending(c._stream))
 }
 
 h1_server_abort :: proc(c: ^H1_Server) {

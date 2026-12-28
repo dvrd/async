@@ -3938,6 +3938,7 @@ internal	h1_client_config	proc	proc(r: ^Runtime, config: H1_Exchange_Config) -> 
 internal	h1_continue_rest	proc	proc(c: ^H1_Server) -> string
 internal	h1_continue_settle	proc	proc(c: ^H1_Server, rest: string) -> int
 internal	h1_continue_write	proc	proc(c: ^H1_Server) -> Error
+internal	h1_cut_answer_looks_whole	proc	proc(c: ^H1_Server) -> bool
 internal	h1_drain_allowed	proc	proc(c: ^H1_Server) -> bool
 internal	h1_drain_step	proc	proc(c: ^H1_Server) -> (result: Resume_Result, more: bool)
 internal	h1_exchange_begin	proc	proc(x: ^H1_Exchange, task: ^Task, stream: ^Stream, request: ^http.Request, content_length: i64, config: H1_Exchange_Config) -> Error
@@ -4896,6 +4897,7 @@ internal	stream_phase_error	proc	proc(s: ^Stream) -> Error
 internal	stream_progress	proc	proc(s: ^Stream) -> [6]bool
 internal	stream_pump	proc	proc(s: ^Stream) -> (Resume_Result, Error)
 internal	stream_read_done	proc	proc(op: ^net.Async_Operation)
+internal	stream_reset	proc	proc(s: ^Stream)
 internal	stream_sending	proc	proc(s: ^Stream) -> bool
 internal	stream_sent	proc	proc(s: ^Stream) -> int
 internal	stream_server_handshake_done	proc	proc(op: ^tls_api.Server_Async_Handshake_Operation)

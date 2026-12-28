@@ -594,3 +594,65 @@ a_stream_counts_the_octets_its_socket_moved :: proc(t: ^testing.T) {
 	}
 	free_all(context.temp_allocator)
 }
+
+Http_1_0_Client :: enum {
+	Plain,
+	TLS,
+	TLS_Without_Goodbyes,
+}
+
+@(test)
+an_http_1_0_answer_that_was_cut_does_not_look_whole :: proc(t: ^testing.T) {
+	SIZE :: 20_000
+	for client in Http_1_0_Client {
+		if client == .TLS_Without_Goodbyes && ODIN_OS != .Linux do continue
+		u := new(Unread_Whole)
+		defer free(u)
+		if !unread_whole_start(t, u, .Plain if client == .Plain else .TLS, {}) do return
+		defer unread_whole_stop(t, u)
+
+		for route in ([]string{"/open/", "/cut/", "/late/"}) {
+			c: Pool_Client
+			unread_whole_open(t, u, &c)
+			defer unread_whole_close(u, &c)
+			assert(net.set_option(c.transport.socket, .Receive_Timeout, 30 * time.Second) == nil)
+			ask := fmt.tprintf("GET %s%d HTTP/1.0\r\n\r\n", route, SIZE)
+			unread_whole_send(u, &c, transmute([]u8)ask)
+			piece: [4096]u8
+			got := 0
+			looks_whole := false
+			for {
+				n: int
+				ended: bool
+				if client == .TLS {
+					error: tls_api.Error
+					n, error = tls_api.read(&c.conn, piece[:])
+					looks_whole = error == tls_api.Protocol_Error.Close_Notify
+					ended = error != nil
+				} else {
+					error: net.TCP_Recv_Error
+					n, error = net.recv_tcp(c.transport.socket, piece[:])
+					looks_whole = n == 0 && error == nil
+					ended = n == 0 || error != nil
+				}
+				got += n
+				if ended do break
+			}
+			testing.expectf(
+				t,
+				looks_whole == (route == "/open/"),
+				"%v: %s looks whole after %d octets: %v",
+				client,
+				route,
+				got,
+				looks_whole,
+			)
+			testing.expectf(t, got > SIZE || route != "/open/", "%v: %s sent %d octets", client, route, got)
+			for _ in 0 ..< 2000 {
+				if unread_whole_connections(u) == 0 do break
+				time.sleep(5 * time.Millisecond)
+			}
+		}
+	}
+	free_all(context.temp_allocator)
+}

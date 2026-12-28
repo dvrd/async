@@ -962,6 +962,21 @@ stream_abort :: proc(s: ^Stream) {
 	}
 }
 
+stream_reset :: proc(s: ^Stream) {
+	if !stream_valid(s) || !owner_or_idle(s._task, "stream_reset") {
+		return
+	}
+
+	peer_misses_the_tls_goodbye := s.kind != .TCP
+	system_loses_resets := ODIN_OS != .Linux
+
+	if !(peer_misses_the_tls_goodbye && system_loses_resets) {
+		_ = rt.set_option(s._socket, .Linger, time.Duration(0))
+	}
+
+	stream_abort(s)
+}
+
 stream_quiescent :: proc(s: ^Stream) -> bool {
 	if s == nil || s._self != s {
 		return true

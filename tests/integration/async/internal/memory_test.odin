@@ -52,8 +52,10 @@ pool_server_resume :: proc(data: rawptr) -> Resume_Result {
 			if run.ws {
 				return pool_server_ws(run, request, response)
 			}
-			if strings.has_prefix(request_path(request), "/stream/") {
-				return pool_server_stream(run, request, response)
+			for route in ([]string{"/stream/", "/open/", "/cut/", "/late/"}) {
+				if strings.has_prefix(request_path(request), route) {
+					return pool_server_stream(run, request, response, route)
+				}
 			}
 			if run.hold && request_path(request) == "/hold" {
 				if request_closed(request) {
@@ -112,6 +114,7 @@ pool_server_stream :: proc(
 	run: ^Pool_Server,
 	request: ^Server_Request,
 	response: ^Server_Response,
+	route: string,
 ) -> Resume_Result {
 	Answer :: struct {
 		body: Exchange_Body,
@@ -124,12 +127,17 @@ pool_server_stream :: proc(
 	}
 	if answer == nil {
 		answer = new(Answer, request_allocator(request))
-		answer.left, _ = strconv.parse_int(request_path(request)[len("/stream/"):])
+		answer.left, _ = strconv.parse_int(request_path(request)[len(route):])
 		assert(response_exchange_init(response, &answer.body) == nil)
-		head := HTTP_Response_Head{status = .OK, content_length = i64(answer.left)}
+		length := i64(answer.left) if route == "/stream/" else -1
+		head := HTTP_Response_Head{status = .OK, content_length = length}
 		assert(exchange_respond(&answer.body, head) == nil)
 		assert(response_send(response, &answer.body) == nil)
 		request.user = answer
+		if route == "/late/" {
+			deadline := deadline_after(run.s._runtime, 300 * time.Millisecond)
+			assert(response_deadline(response, deadline) == nil)
+		}
 	}
 	for answer.left > 0 {
 		size := min(answer.left, len(run.body), 16 << 10)
@@ -140,6 +148,14 @@ pool_server_stream :: proc(
 			return .Waiting
 		}
 		answer.left -= size
+	}
+	switch route {
+	case "/late/":
+		return .Waiting
+	case "/cut/":
+		if exchange_retained_bytes(&answer.body) > 0 do return .Waiting
+		_ = exchange_cancel(&answer.body)
+		return .Done
 	}
 	_ = exchange_finish(&answer.body)
 	return .Waiting
