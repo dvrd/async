@@ -3045,6 +3045,7 @@ internal	SERVER_H3_CONNECTIONS_PER_PENDING	const	untyped integer
 internal	SERVER_H3_CONNECTIONS_PER_POST_HANDSHAKE	const	untyped integer
 internal	SERVER_H3_PLAN_PERCENT	const	untyped integer
 internal	SERVER_H3_RECORD_SHARE_PERCENT	const	untyped integer
+internal	SERVER_H3_REQUEST_BLOCKS	const	untyped integer
 internal	SERVER_H3_REQUEST_SHARE_PERCENT	const	untyped integer
 internal	SERVER_HANDSHAKE_EVICT_QUIET	alias	time.Second
 internal	SERVER_HANDSHAKE_SCALE_FROM	const	untyped integer
@@ -4778,6 +4779,7 @@ internal	server_quic_early_control_bytes	proc	proc() -> int
 internal	server_quic_flight_bytes	proc	proc() -> int
 internal	server_quic_key_slot_bytes	proc	proc() -> int
 internal	server_quic_page_bytes	proc	proc() -> int
+internal	server_quic_pages_most	proc	proc(records, blocks: int, needs: Server_Memory_Shape) -> int
 internal	server_quic_post_handshake_bytes	proc	proc() -> int
 internal	server_record_evict_floor	proc	proc(s: ^Server, waiting: int) -> f64
 internal	server_record_pools_destroy	proc	proc(s: ^Server) -> ^Server_WS_Keep

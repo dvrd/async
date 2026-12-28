@@ -437,9 +437,21 @@ server_memory_shares_are_what_the_pools_take :: proc(t: ^testing.T) {
 		testing.expect_value(t, rest, (LIMIT - server_memory_fixed(needs)) / 100 * 100)
 		pools := rest / 100 * server_memory_shares(needs)
 		planned := server_memory_fixed(needs) + server_connections_record_bytes(needs) + pools
-		held := memory_held_bytes(t, server_memory_plan(LIMIT, needs), needs)
+		plan := server_memory_plan(LIMIT, needs)
+		held := memory_held_bytes(t, plan, needs) + memory_pages_left(plan, needs)
 		testing.expectf(t, abs(planned - held) < ROUNDING, "%v: %d planned, %d held", protocols, planned, held)
 	}
+}
+
+memory_pages_left :: proc(plan: Server_Memory_Plan, needs: Server_Memory_Shape) -> i64 {
+	if .HTTP3 not_in needs.protocols {
+		return 0
+	}
+
+	pages, keys := plan.specs[SERVER_POOL_QUIC_PAGE], plan.specs[SERVER_POOL_QUIC_KEY]
+	share := server_memory_rest(plan.limit_bytes, needs) / 100 * SERVER_QUIC_PAGE_SHARE_PERCENT
+
+	return share - i64(pages.count) * i64(pages.stride) - i64(keys.count) * i64(keys.stride)
 }
 
 @(test)
@@ -541,8 +553,40 @@ server_memory_pins_the_sizes_an_h3_connection_is_planned_from :: proc(t: ^testin
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_FLIGHT].count, 63)
 	testing.expect_value(t, lendable, 98_465)
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_KEY].count, 1000)
-	pages := 4_982 when ODIN_ARCH == .amd64 else 4_804
-	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_PAGE].count, pages)
+	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_PAGE].count, 2_480)
+}
+
+@(test)
+server_memory_plan_leaves_every_h3_connection_its_first_requests :: proc(t: ^testing.T) {
+	Sample :: struct {
+		connections: int,
+		limit:       i64,
+		all:         bool,
+	}
+
+	samples := [?]Sample {
+		{ 1_000, 1 << 30, true },
+		{ 5_000, 1 << 30, false },
+		{ 100_000, 4 << 30, false },
+	}
+
+	for protocols in ([]bit_set[Protocol]{ { .HTTP3 }, { .HTTP1, .HTTP2, .HTTP3 } }) {
+		for sample in samples {
+			needs := memory_full_shape(protocols, 4, 256, sample.connections)
+			plan := server_memory_plan(sample.limit, needs)
+			testing.expect_value(t, plan.shortfall_bytes, i64(0))
+			records := plan.specs[SERVER_POOL_H3_STREAM].count
+			blocks := plan.specs[SERVER_POOL_REQUEST_BLOCK].count
+			requests := min(records, blocks / SERVER_H3_REQUEST_BLOCKS)
+			grown := plan.specs[SERVER_POOL_QUIC_PAGE].count * quic.STREAM_PAGE
+			firsts := sample.connections * http3.START_REQUEST_STREAMS
+			kept := firsts if sample.all else requests / 2
+
+			testing.expectf(t, grown + kept <= requests, "%v: %d and %d of %d", protocols, grown, kept, requests)
+			testing.expectf(t, grown + kept > requests - quic.STREAM_PAGE, "%v: %d and %d leave %d unused", protocols, grown, kept, requests)
+			testing.expect_value(t, firsts <= requests / 2, sample.all)
+		}
+	}
 }
 
 @(test)

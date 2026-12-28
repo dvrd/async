@@ -37,6 +37,7 @@ SERVER_QUIC_PAGE_SHARE_PERCENT :: 2
 
 SERVER_QUIC_KEY_SHARE_PERCENT :: 1
 
+SERVER_H3_REQUEST_BLOCKS :: 2
 SERVER_H3_CONNECTIONS_PER_FLIGHT :: 16
 SERVER_H3_CONNECTIONS_PER_POST_HANDSHAKE :: 64
 SERVER_H3_CONNECTIONS_PER_EARLY_CONTROL :: 256
@@ -264,6 +265,14 @@ server_quic_page_bytes :: proc() -> int {
 	return server_block_round(size_of(quic.Stream_Page))
 }
 
+server_quic_pages_most :: proc(records, blocks: int, needs: Server_Memory_Shape) -> int {
+	requests := min(records, blocks / SERVER_H3_REQUEST_BLOCKS)
+	firsts := min(needs.h3_connections * http3.START_REQUEST_STREAMS, requests / 2)
+	least := SERVER_MIN_QUIC_PAGES_PER_SHARE * (needs.workers + 1)
+
+	return max((requests - firsts) / quic.STREAM_PAGE, least)
+}
+
 server_quic_key_slot_bytes :: proc() -> int {
 	return server_block_round(size_of(quic.Key_Slot))
 }
@@ -431,8 +440,10 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 		most := i64(max(h3_connections, needs.workers + 1)) * slot
 		keys := min(rest / 100 * SERVER_QUIC_KEY_SHARE_PERCENT, most)
 		pages := rest / 100 * SERVER_QUIC_PAGE_SHARE_PERCENT - keys
+		blocks := plan.specs[SERVER_POOL_REQUEST_BLOCK].count
 		quic_keys = int(keys / slot)
 		quic_pages = int(pages / i64(server_quic_page_bytes()))
+		quic_pages = min(quic_pages, server_quic_pages_most(h3_records, blocks, needs))
 	}
 
 	plan.specs[SERVER_POOL_H3_CONNECTION] = {
