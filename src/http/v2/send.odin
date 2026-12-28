@@ -1653,7 +1653,7 @@ connection_stream_output :: proc(c: ^Connection, handle: Stream_Handle) -> (Stre
 		chunk := s._config.limits.frame_payload_bytes
 		wanted := streams.active + 1
 		chunks, bytes := send_pool_held(pool)
-		chunk_limit := len(pool.records)
+		chunk_limit := pool.chunk_limit
 		result.lookahead =
 			chunks + wanted <= chunk_limit && bytes <= pool.byte_limit - wanted * chunk
 		result.room = chunks < chunk_limit && bytes <= pool.byte_limit - chunk

@@ -457,7 +457,10 @@ h2_related_output_ownership :: proc(t: ^testing.T) {
 		assert(created == nil)
 		lease, previous, admitted := owned_chunk_admit(root, &chunk, {release_frees_storage = true})
 		assert(admitted == nil && previous == {})
-		backing := Owned_Buffer{chunk, lease}
+		backing := Owned_Buffer {
+			chunk  = chunk,
+			_lease = lease,
+		}
 		reservation, error := output_group_preflight(c._state, primary_handle, 17)
 		assert(error == nil)
 		before := track.total_allocation_count

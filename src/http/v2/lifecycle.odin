@@ -2902,7 +2902,7 @@ detached_pool_data_acquire :: proc(
 
 	sync.mutex_lock(&pool._mu)
 	slot := &pool._data[index]
-	slot.buffer = { source^, lease }
+	slot.buffer = { chunk = source^, _lease = lease }
 	slot.lifetime = retained
 	slot.state = .Owned
 	result := Incoming_Data {
@@ -2986,6 +2986,7 @@ Chunk_Backing :: budget.Chunk_Backing
 Owned_Buffer :: struct {
 	chunk:  owned.Chunk,
 	_lease: budget.Lease,
+	_grant: Send_Grant,
 }
 
 owned_buffer_destroy :: proc(buffer: ^Owned_Buffer) {
@@ -2993,10 +2994,11 @@ owned_buffer_destroy :: proc(buffer: ^Owned_Buffer) {
 		return
 	}
 
-	chunk, lease := buffer.chunk, buffer._lease
+	chunk, lease, grant := buffer.chunk, buffer._lease, buffer._grant
 	buffer^ = {}
 	owned.destroy(&chunk)
 	budget.release(&lease)
+	send_grant_release(&grant)
 }
 
 Owned_Queue :: struct {
@@ -3133,7 +3135,7 @@ owned_queue_submit :: proc(
 	}
 
 	index := (queue._head + queue._count) % len(queue._slots)
-	queue._slots[index] = { source^, lease }
+	queue._slots[index] = { chunk = source^, _lease = lease }
 	queue._count += 1
 	queue._bytes += len(source.storage)
 	source^ = {}
@@ -3218,27 +3220,17 @@ owned_chunk_admit :: proc(
 	return lease, previous, {}
 }
 
-Send_Record_State :: enum {
-	Free,
-	Reserved,
-	Owned,
-	Returning,
-}
-
-Send_Record :: struct {
-	pool:        ^Send_Pool,
-	original:    Owned_Buffer,
-	lifetime:    ^Stream_Lifetime,
-	bytes, next: int,
-	state:       Send_Record_State,
+Send_Grant :: struct {
+	pool:     ^Send_Pool,
+	lifetime: ^Stream_Lifetime,
+	bytes:    int,
 }
 
 Send_Pool :: struct {
-	mu:                                 sync.Mutex,
-	references:                         u64,
-	resources:                          Resources,
-	records:                            []Send_Record,
-	free_head, used, bytes, byte_limit: int,
+	mu:                                   sync.Mutex,
+	references:                           u64,
+	resources:                            Resources,
+	used, chunk_limit, bytes, byte_limit: int,
 }
 
 Send_Stats :: struct {
@@ -3265,32 +3257,14 @@ send_pool_create :: proc(capacity, byte_limit: int, resources: ^Resources) -> (^
 	}
 
 	pool := &storage[0]
-	pool.free_head = -1
 
 	if error := resources_init(&pool.resources, resources._scope, allocator); error != nil {
 		free(pool, allocator)
 		return nil, error
 	}
 
-	pool.records, allocation = stream_metadata_allocate(Send_Record, capacity, allocator)
-
-	if allocation != nil {
-		resources_destroy(&pool.resources)
-		free(pool, allocator)
-		return nil, allocation
-	}
-
-	for i in 0 ..< capacity {
-		pool.records[i].pool = pool
-		pool.records[i].next = i + 1
-	}
-
-	if capacity > 0 {
-		pool.records[capacity - 1].next = -1
-		pool.free_head = 0
-	}
-
 	pool.references = 1
+	pool.chunk_limit = capacity
 	pool.byte_limit = byte_limit
 
 	return pool, {}
@@ -3311,8 +3285,7 @@ send_pool_release :: proc(owner: ^^Send_Pool) {
 
 	if final {
 		assert(pool.used == 0 && pool.bytes == 0)
-		records, allocator := pool.records, resources_allocator(&pool.resources)
-		delete(records, allocator)
+		allocator := resources_allocator(&pool.resources)
 		resources_destroy(&pool.resources)
 		free(pool, allocator)
 	}
@@ -3327,7 +3300,7 @@ send_pool_stats :: proc(pool: ^Send_Pool) -> (Send_Stats, bool) {
 	stats := Send_Stats{
 		pool.used,
 		pool.bytes,
-		len(pool.records),
+		pool.chunk_limit,
 		pool.byte_limit,
 		pool.references,
 	}
@@ -3353,95 +3326,59 @@ send_pool_submit :: proc(
 		return .Invalid_Input
 	}
 
-	bytes := len(source.storage) + rest
+	grant := send_grant_take(pool, lifetime, len(source.storage) + rest) or_return
 
-	retained, error := stream_lifetime_retain(lifetime)
-
-	if error != nil {
+	if error := owned_queue_submit(queue, source, backing); error != nil {
+		send_grant_release(&grant)
 		return error
 	}
 
-	sync.mutex_lock(&pool.mu)
-	if pool.free_head < 0 ||
-	   bytes > pool.byte_limit - pool.bytes ||
-	   pool.references == max(u64) {
-		sync.mutex_unlock(&pool.mu)
-		stream_lifetime_release(&retained)
-		return HTTP2_Error.Limit_Exceeded
-	}
-
-	index := pool.free_head
-	record := &pool.records[index]
-	pool.free_head = record.next
-	sync.atomic_add(&pool.used, 1)
-	sync.atomic_add(&pool.bytes, bytes)
-	pool.references += 1
-	record.state = .Reserved
-	record.bytes = bytes
-	record.lifetime = retained
-	sync.mutex_unlock(&pool.mu)
-	error = owned_queue_submit(queue, source, backing)
-	if error != nil {
-		sync.mutex_lock(&pool.mu)
-		sync.atomic_sub(&pool.used, 1)
-		sync.atomic_sub(&pool.bytes, record.bytes)
-		record.bytes = 0
-		record.lifetime = nil
-		record.state = .Free
-		record.next = pool.free_head
-		pool.free_head = index
-		sync.mutex_unlock(&pool.mu)
-		stream_lifetime_release(&retained)
-		owner := pool
-		send_pool_release(&owner)
-		return error
-	}
-
-	slot := &queue._slots[(queue._head + queue._count - 1) % len(queue._slots)]
-	original := slot^
-	record.original = original
-	slot^ = {
-		chunk = {
-			data = original.chunk.data,
-			storage = original.chunk.storage,
-			release = send_record_dispose,
-			user_data = record,
-		},
-	}
-
-	sync.mutex_lock(&pool.mu)
-	record.state = .Owned
-	sync.mutex_unlock(&pool.mu)
+	queue._slots[(queue._head + queue._count - 1) % len(queue._slots)]._grant = grant
 	return {}
 }
 
-send_record_dispose :: proc(storage: []u8, data: rawptr) {
-	record := cast(^Send_Record)data
-	pool := record.pool
+send_grant_take :: proc(
+	pool: ^Send_Pool,
+	lifetime: ^Stream_Lifetime,
+	bytes: int,
+) -> (
+	grant: Send_Grant,
+	error: Error,
+) {
+	retained := stream_lifetime_retain(lifetime) or_return
 	sync.mutex_lock(&pool.mu)
-	assert(record.state == .Owned)
-	assert(
-		raw_data(storage) == raw_data(record.original.chunk.storage) &&
-		len(storage) == len(record.original.chunk.storage),
-	)
-	original, lifetime, count := record.original, record.lifetime, record.bytes
-	record.original = {}
-	record.lifetime = nil
-	record.state = .Returning
+	granted := pool.used < pool.chunk_limit &&
+		bytes <= pool.byte_limit - pool.bytes &&
+		pool.references < max(u64)
+
+	if granted {
+		sync.atomic_add(&pool.used, 1)
+		sync.atomic_add(&pool.bytes, bytes)
+		pool.references += 1
+	}
+
 	sync.mutex_unlock(&pool.mu)
-	owned_buffer_destroy(&original)
-	sync.mutex_lock(&pool.mu)
-	sync.atomic_sub(&pool.bytes, count)
-	sync.atomic_sub(&pool.used, 1)
-	index := int(
-		(uintptr(record) - uintptr(raw_data(pool.records))) / uintptr(size_of(Send_Record)),
-	)
-	record.bytes = 0
-	record.state = .Free
-	record.next = pool.free_head
-	pool.free_head = index
-	sync.mutex_unlock(&pool.mu)
-	stream_lifetime_release(&lifetime)
-	owner := pool
-	send_pool_release(&owner)
+
+	if !granted {
+		stream_lifetime_release(&retained)
+		return {}, HTTP2_Error.Limit_Exceeded
+	}
+
+	return { pool, retained, bytes }, {}
+}
+
+send_grant_release :: proc(owner: ^Send_Grant) {
+	grant := owner^
+	owner^ = {}
+
+	if grant.pool == nil {
+		return
+	}
+
+	sync.mutex_lock(&grant.pool.mu)
+	sync.atomic_sub(&grant.pool.bytes, grant.bytes)
+	sync.atomic_sub(&grant.pool.used, 1)
+	sync.mutex_unlock(&grant.pool.mu)
+	stream_lifetime_release(&grant.lifetime)
+	send_pool_release(&grant.pool)
 }

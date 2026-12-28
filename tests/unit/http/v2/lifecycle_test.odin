@@ -2209,6 +2209,50 @@ h2_lifecycle_disposal_finish_releases_what_the_call_deferred :: proc(t: ^testing
 }
 
 @(test)
+h2_send_pool_lends_a_grant_for_each_chunk_it_admits :: proc(t: ^testing.T) {
+	resources: Resources
+	assert(resources_init(&resources, {}, rt.heap_allocator()) == nil)
+	defer resources_destroy(&resources)
+	pool, created := send_pool_create(3, 1000, &resources)
+	assert(created == nil)
+	lifetime, opened := stream_lifetime_create(&resources)
+	assert(opened == nil)
+	full, open: Owned_Queue
+	assert(owned_queue_init(&full, 2, 1000, {}, rt.heap_allocator()) == nil)
+	assert(owned_queue_init(&open, 4, 1000, {}, rt.heap_allocator()) == nil)
+	chunk: owned.Chunk
+
+	for held in 1 ..= 2 {
+		chunk, _ = owned.allocate(10, rt.heap_allocator())
+		testing.expect_value(t, send_pool_submit(pool, &full, &chunk, lifetime, {}), nil)
+		chunks, bytes := send_pool_held(pool)
+		testing.expect(t, chunks == held && bytes == 10 * held)
+	}
+
+	chunk, _ = owned.allocate(10, rt.heap_allocator())
+	refused := send_pool_submit(pool, &full, &chunk, lifetime, {})
+	chunks, bytes := send_pool_held(pool)
+	testing.expect_value(t, refused, HTTP2_Error.Limit_Exceeded)
+	testing.expect(t, chunks == 2 && bytes == 20, "a chunk the queue refused holds nothing")
+	testing.expect(t, owned.valid(&chunk), "a refused chunk stays with its caller")
+
+	testing.expect_value(t, send_pool_submit(pool, &open, &chunk, lifetime, {}), nil)
+	chunk, _ = owned.allocate(10, rt.heap_allocator())
+	refused = send_pool_submit(pool, &open, &chunk, lifetime, {})
+	chunks, bytes = send_pool_held(pool)
+	testing.expect_value(t, refused, HTTP2_Error.Limit_Exceeded)
+	testing.expect(t, chunks == 3 && bytes == 30, "the pool lends no more than its chunks")
+	owned.destroy(&chunk)
+
+	owned_queue_destroy(&full)
+	owned_queue_destroy(&open)
+	chunks, bytes = send_pool_held(pool)
+	testing.expect(t, chunks == 0 && bytes == 0)
+	stream_lifetime_release(&lifetime)
+	send_pool_release(&pool)
+}
+
+@(test)
 h2_send_pool_held_follows_the_pool :: proc(t: ^testing.T) {
 	c: Connection
 	recorder: Event_Recorder
