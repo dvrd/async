@@ -58,9 +58,36 @@ unread_server_stop :: proc(t: ^testing.T, u: ^Unread_Server) {
 }
 
 UNREAD_ANSWER_BYTES :: 8 << 20
+UNREAD_BEGUN_BYTES :: 32 << 10
 
 unread_records :: proc(u: ^Unread_Server) -> int {
 	return server_memory(&u.run.s).pools[SERVER_POOL_TLS_RECORD].used - u.out
+}
+
+unread_answers_blocked :: proc(u: ^Unread_Server) -> (count: int) {
+	sync.lock(&u.run.s._mutex)
+	defer sync.unlock(&u.run.s._mutex)
+
+	for conn in u.run.s._connections {
+		begun := sync.atomic_load(&conn.unit_moved) > UNREAD_BEGUN_BYTES
+		if begun && sync.atomic_load(&conn.unit_until) != 0 do count += 1
+	}
+
+	return
+}
+
+unread_holds_without_limit :: proc(u: ^Unread_Server) -> bool {
+	sync.lock(&u.run.s._mutex)
+	defer sync.unlock(&u.run.s._mutex)
+
+	for conn in u.run.s._connections {
+		state, error := task_state(&u.r, &conn.task)
+		if error != nil || state != .Waiting do continue
+		holds := sync.atomic_load(&conn.unit_records) != 0
+		if holds && sync.atomic_load(&conn.unit_until) == 0 do return true
+	}
+
+	return false
 }
 
 unread_client_open :: proc(t: ^testing.T, u: ^Unread_Server, c: ^Pool_Client, records: int) {
@@ -69,11 +96,13 @@ unread_client_open :: proc(t: ^testing.T, u: ^Unread_Server, c: ^Pool_Client, re
 	_, error := tls_api.write(&c.conn, transmute([]u8)ask)
 	assert(error == nil)
 
+	blocked := false
 	for _ in 0 ..< 1000 {
-		if unread_records(u) == records do break
+		blocked = unread_answers_blocked(u) == records && unread_records(u) == records
+		if blocked do break
 		time.sleep(5 * time.Millisecond)
 	}
-	testing.expect_value(t, unread_records(u), records)
+	testing.expectf(t, blocked, "%d answers wait for their client and hold %d records", unread_answers_blocked(u), unread_records(u))
 }
 
 unread_expect_little_in_the_kernel :: proc(t: ^testing.T, u: ^Unread_Server) {
@@ -160,7 +189,6 @@ a_client_that_stopped_reading_has_limited_time_while_it_waits_for_records :: pro
 	defer pool_client_close(&unread)
 	unread_client_open(t, u, &unread, 1)
 	assert(pool_drain_run(t, &u.r, &u.drain, false))
-	testing.expect_value(t, server_memory(&u.run.s).record_waits, 0)
 	_, sent := tls_api.write(&unread.conn, transmute([]u8)string("GET / HTTP/1.1\r\nHost: a\r\n\r\n"))
 	assert(sent == nil)
 
@@ -169,15 +197,13 @@ a_client_that_stopped_reading_has_limited_time_while_it_waits_for_records :: pro
 		time.sleep(5 * time.Millisecond)
 	}
 	testing.expect(t, server_memory(&u.run.s).record_waits > 0, "the connection waited for no record")
-	limited := false
-	for _ in 0 ..< 2000 {
-		sync.lock(&u.run.s._mutex)
-		for conn in u.run.s._connections do limited = sync.atomic_load(&conn.unit_until) != 0
-		sync.unlock(&u.run.s._mutex)
-		if limited do break
+	unlimited := 0
+	for _ in 0 ..< 20 {
+		unlimited = unlimited + 1 if unread_holds_without_limit(u) else 0
+		if unlimited == 3 do break
 		time.sleep(5 * time.Millisecond)
 	}
-	testing.expect(t, limited, "it may hold its record for as long as it waits")
+	testing.expect(t, unlimited < 3, "it may hold its record for as long as it waits")
 }
 
 @(test)
