@@ -189,6 +189,13 @@ stream_sent :: proc(s: ^Stream) -> int {
 	return b.transport.sent if b != nil else s._sent
 }
 
+stream_confirmed :: proc(s: ^Stream) -> int {
+	sent := stream_sent(s)
+	queued, error := rt.unconfirmed(s._socket)
+
+	return sent - queued if error == nil else sent
+}
+
 stream_tcp_wrote :: proc(s: ^Stream, n, wanted: int) {
 	s._sent += n
 	s._refused = n < wanted

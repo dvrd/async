@@ -126,6 +126,24 @@ The body now lies in the 4 KB blocks of its request over HTTP/1.1, HTTP/2 and HT
 - A connection that is cut while octets of its answer wait is reset. The system kept those octets for a client whose machine still answered: 339 KB for each closed connection, for all of the 120 s that a measurement lasted.
 - **Hosts check:** nothing in code. A client that is cut can see a reset where it saw the end of the connection.
 
+### A client on a slow line gets its whole answer
+
+The time limits of an answer (`write_timeout` and `min_transfer_rate` over HTTP/1.1, `response_timeout` and `response_min_rate` over HTTP/2, `write_timeout` of a WebSocket) looked at what the server could hand over. The system takes the next octets in large steps, and on a slow line there are more than 5 s between two of them. The client received without a pause and was cut all the same.
+
+Once a second, while an answer waits, the server now asks the system how much the client's machine has confirmed, and counts that. Linux and macOS can say it; elsewhere octets count as before. An answer of 586 KB over a round trip of 300 ms:
+
+| Line | v0.16.2 | Now |
+| --- | --- | --- |
+| 512 kbit/s | whole, 10 s | whole, 10 s |
+| 256 kbit/s | ends after 432 KB | whole, 20 s |
+| 128 kbit/s | ends after 416 KB | whole, 40 s |
+| 64 kbit/s | ends after 416 KB | whole, 79 s |
+| 32 kbit/s | ends after 416 KB | whole, 158 s |
+
+- A program that reads slowly is something else: its machine confirms nothing while its buffer is full. One that read 10 to 40 KB a second lost an answer of 3 MB after 0.6 to 1.9 MB and now gets all of it. One that reads less than about 10 KB a second makes room so rarely that 5 s pass in between. It is cut after 110 KB or more, where it was cut after 430 KB. A host with such clients raises `http1.write_timeout` and `http2.response_timeout`.
+- A request over HTTP/1.1 ends, and a connection becomes idle, once the last octet of the answer left. That was when TLS had taken it, up to 64 KB earlier, so a slow client could be closed as idle in the middle of an answer.
+- Root: `h2_driver_stall_end` is gone. New: `stream_confirmed`, the octets of a stream that the client's machine confirmed, and in `shared:async/runtime` `unconfirmed`, the octets a socket still holds for its peer (Linux and macOS).
+
 ### A stream goes on as soon as its blocked TLS write is done
 
 The last octets of a blocked record could go out while the stream was getting ready to wait. It did not take that for progress. It slept although it could write again, until the client sent something, a timer ran or a deadline passed. A server begun with `server_begin` looks at its connections once a second, so an answer that filled the buffer of its socket (about 213 KB with the usual system settings) could lose most of a second each time. Every release since v0.14.0 has this. Measured through a round trip of 50 ms:

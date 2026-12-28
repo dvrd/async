@@ -1352,6 +1352,7 @@ H2_Driver :: struct {
 	close_deadline:                             Deadline,
 	write_deadline:                             Deadline,
 	stall:                                      http.Rate_Account,
+	confirmed:                                  int,
 	output_rate:                                i64,
 	output_grace:                               time.Duration,
 	output:                                     http.Rate_Account,
@@ -2441,7 +2442,6 @@ h2_driver_write :: proc(d: ^H2_Driver) -> bool {
 		if error == .Pending || (error == nil && n == 0) {
 			_ = http2.connection_output_advance(&d.engine, token, 0)
 			if stream_waits_for_records(d.stream) {
-				h2_driver_stall_end(d)
 				if d.output_blocked {
 					d.output_blocked = false
 					h2_driver_output_tick(d)
@@ -2450,7 +2450,6 @@ h2_driver_write :: proc(d: ^H2_Driver) -> bool {
 				break
 			}
 
-			h2_driver_stall_begin(d)
 			if !d.output_blocked {
 				d.output_blocked = true
 				d.output_charged = d.hooks.rated != nil && d.hooks.rated(d.hooks.owner)
@@ -2472,45 +2471,59 @@ h2_driver_write :: proc(d: ^H2_Driver) -> bool {
 			break
 		}
 
-		h2_driver_stall_end(d)
 		if d.output_blocked {
 			d.output_blocked = false
 			h2_driver_output_tick(d)
 		}
 
-		http.rate_pay(&d.output, i64(n))
 		intrinsics.atomic_add_explicit(&d.bytes_sent, u64(n), .Relaxed)
 		intrinsics.atomic_add_explicit(&d.writes, 1, .Relaxed)
 		progress = true
 	}
 
-	if !h2_driver_output_pending(d) {
-		h2_driver_stall_end(d)
-	}
+	h2_driver_stall_watch(d)
 
 	return progress
 }
 
-h2_driver_stall_begin :: proc(d: ^H2_Driver) {
-	if d.write_deadline != {} {
-		return
-	}
+h2_driver_stall_watch :: proc(d: ^H2_Driver) {
+	refused := h2_driver_output_pending(d) && !stream_waits_for_records(d.stream)
 
+	if !refused && !stream_sending(d.stream) {
+		d.write_deadline = {}
+	} else if d.write_deadline == {} {
+		h2_driver_stall_begin(d)
+	}
+}
+
+h2_driver_stall_begin :: proc(d: ^H2_Driver) {
 	http.rate_begin(&d.stall, 0, 0)
 	http.rate_tick(&d.stall, h2_driver_after(d, 0).at, true)
 	d.write_deadline = h2_driver_after(d, min(d.close_timeout, http.RATE_TICK))
 }
 
-h2_driver_stall_end :: proc(d: ^H2_Driver) {
-	d.write_deadline = {}
+h2_driver_confirmed :: proc(d: ^H2_Driver) {
+	confirmed := stream_confirmed(d.stream)
+
+	if confirmed > d.confirmed {
+		http.rate_pay(&d.output, i64(confirmed - d.confirmed))
+		if d.write_deadline != {} {
+			h2_driver_stall_begin(d)
+		}
+	}
+
+	d.confirmed = confirmed
 }
 
 h2_driver_write_stall :: proc(d: ^H2_Driver) -> bool {
+	h2_driver_stall_watch(d)
+
 	if d.write_deadline == {} || d.peer_gone || !h2_driver_expired(d, d.write_deadline) {
 		return false
 	}
 
 	http.rate_tick(&d.stall, h2_driver_after(d, 0).at, true)
+	h2_driver_confirmed(d)
 	stalled := d.stall.charged
 
 	if stalled >= d.close_timeout {
@@ -2544,6 +2557,10 @@ h2_driver_output_rate :: proc(d: ^H2_Driver) -> bool {
 	}
 
 	now := h2_driver_output_tick(d)
+
+	if http.rate_failed(d.output) {
+		h2_driver_confirmed(d)
+	}
 
 	if http.rate_failed(d.output) {
 		d.peer_gone = true
@@ -2598,8 +2615,15 @@ h2_driver_deadlines :: proc(d: ^H2_Driver) -> bool {
 		}
 	}
 
+	sending := stream_sending(d.stream)
+
+	if sending && !streams {
+		d.idle_deadline = h2_driver_idle(d)
+	}
+
 	if d.close_deadline == {} &&
 	   !streams &&
+	   !sending &&
 	   (d.shutdown || d.failed || h2_driver_expired(d, d.idle_deadline)) {
 		d.close_deadline = h2_driver_after(d, d.close_timeout)
 		progress = true
@@ -6290,6 +6314,11 @@ h2_server_check_shutdown :: proc(s: ^H2_Server) -> bool {
 	if s._drain != {} && h2_driver_expired(d, s._drain) {
 		s._drain = {}
 		h2_server_close_all(s, .Host_Cancelled)
+
+		if d.close_deadline == {} {
+			d.close_deadline = h2_driver_after(d, d.close_timeout)
+		}
+
 		return true
 	}
 

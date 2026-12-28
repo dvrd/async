@@ -94,6 +94,8 @@ handles_without_a_runtime_report_closed :: proc(t: ^testing.T) {
 	_, error = bound_endpoint(zero)
 	testing.expect_value(t, error, .Handle_Closed)
 	testing.expect_value(t, set_option(zero, .Reuse_Address, true), .Handle_Closed)
+	queued, queue_error := unconfirmed(zero)
+	testing.expect(t, queued == 0 && queue_error == .Handle_Closed)
 	testing.expect_value(t, check_stream_owner(zero), .Handle_Closed)
 	state, probe_error := probe_stream(zero)
 	testing.expect(t, state == .Invalid && probe_error == .Handle_Closed)

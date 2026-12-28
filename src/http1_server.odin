@@ -206,6 +206,8 @@ H1_Transfer :: struct {
 	account:  http.Rate_Account,
 	moved:    time.Duration,
 	deadline: Deadline,
+	looked:    time.Duration,
+	confirmed: int,
 }
 
 h1_server_begin :: proc(
@@ -642,7 +644,7 @@ h1_head_commit :: proc(c: ^H1_Server, head: http.Response_Head, n: int, close: b
 	h1_out_mark(c)
 	c._out_at, c._out_used = 0, length
 	c._responded = true
-	h1_transfer_begin(&c._write, c._config.write_timeout)
+	h1_write_begin(c)
 }
 
 h1_respond_abandon :: proc(c: ^H1_Server) -> Error {
@@ -762,7 +764,7 @@ h1_respond_upgrade :: proc(c: ^H1_Server, headers: []http.Header) -> Error {
 	c._out_at, c._out_used = 0, n
 	c._responded = true
 	c._phase = .Upgrade
-	h1_transfer_begin(&c._write, c._config.write_timeout)
+	h1_write_begin(c)
 
 	return {}
 }
@@ -1494,6 +1496,18 @@ h1_response_expired :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool
 	return .Yield, true
 }
 
+h1_send_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
+	h1_transfer_resume(c, &c._write)
+
+	if error := h1_write_refused(c, .Pending); !error_is(error, .Pending) {
+		return h1_server_fail(c, error), false
+	}
+
+	deadline := h1_transfer_wait(c, &c._write, h1_transfer_rate(c, c._write_rate))
+
+	return h1_server_wait_step(c, false, true, deadline)
+}
+
 h1_final_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 	h1_transfer_resume(c, &c._write)
 	for c._out_at < c._out_used {
@@ -1508,13 +1522,7 @@ h1_final_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 		case error == nil:
 			continue
 		case error_is(error, .Pending):
-			if h1_transfer_expired(&c._write, h1_transfer_rate(c, c._write_rate)) {
-				return h1_server_fail(c, .Deadline_Exceeded), false
-			}
-
-			deadline := h1_transfer_wait(c, &c._write, h1_transfer_rate(c, c._write_rate))
-
-			return h1_server_wait_step(c, false, true, deadline)
+			return h1_send_step(c)
 		}
 
 		return h1_server_fail(c, error), false
@@ -1741,6 +1749,10 @@ h1_drain_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 }
 
 h1_request_end :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
+	if stream_sending(c._stream) {
+		return h1_send_step(c)
+	}
+
 	c._requests += 1
 	close :=
 		c._close_after ||
@@ -1857,7 +1869,7 @@ h1_answer :: proc(c: ^H1_Server, status: http.HTTP_Status, error: Error, failure
 	c._out_at, c._out_used = 0, n
 	c._responded = true
 	c._phase = .Answer
-	h1_transfer_begin(&c._write, c._config.write_timeout)
+	h1_write_begin(c)
 }
 
 h1_continue_rest :: proc(c: ^H1_Server) -> string {
@@ -1952,7 +1964,11 @@ h1_body_fail :: proc(
 }
 
 h1_server_stop_passed :: proc(c: ^H1_Server) -> bool {
-	if c._phase != .Request || (c._handler_done && c._response_done) {
+	if c._phase != .Request {
+		return false
+	}
+
+	if c._handler_done && c._response_done && !stream_sending(c._stream) {
 		return false
 	}
 
@@ -2039,7 +2055,23 @@ h1_server_record :: proc(c: ^H1_Server, error: Error, failure: http.Error) {
 
 h1_written :: proc(c: ^H1_Server, n: int) {
 	intrinsics.atomic_add_explicit(&c._stats.bytes_sent, u64(n), .Relaxed)
-	h1_transfer_progress(&c._write, n, h1_transfer_rate(c, c._write_rate))
+}
+
+h1_write_begin :: proc(c: ^H1_Server) {
+	h1_transfer_begin(&c._write, c._config.write_timeout)
+	c._write.confirmed = stream_sent(c._stream)
+}
+
+h1_write_progress :: proc(c: ^H1_Server) {
+	t, rate := &c._write, h1_transfer_rate(c, c._write_rate)
+
+	if t.account.charged - t.looked < http.RATE_TICK && !h1_transfer_expired(t, rate) {
+		return
+	}
+
+	confirmed := stream_confirmed(c._stream)
+	h1_transfer_progress(t, confirmed - t.confirmed, rate)
+	t.confirmed, t.looked = confirmed, t.account.charged
 }
 
 h1_server_reusable :: proc(c: ^H1_Server) -> bool {
@@ -2709,6 +2741,8 @@ h1_read_pending :: proc(c: ^H1_Server) -> Error {
 }
 
 h1_write_refused :: proc(c: ^H1_Server, error: Error) -> Error {
+	h1_write_progress(c)
+
 	if error_is(error, .Pending) &&
 	   h1_transfer_expired(&c._write, h1_transfer_rate(c, c._write_rate)) {
 		return .Deadline_Exceeded

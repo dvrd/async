@@ -321,6 +321,51 @@ h1_server_shutdown_first_deadline_stands_whole :: proc(t: ^testing.T) {
 }
 
 @(test)
+h1_server_stop_reaches_an_answer_that_is_still_leaving :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	tls := Stream_TLS{write_started = true}
+	stream := Stream{kind = .TLS_Server, _tls = &tls}
+	c := new(H1_Server)
+	defer free(c)
+	c._self, c._runtime, c._stream = c, &r, &stream
+	c._phase, c._handler_done, c._response_done = .Request, true, true
+	h1_server_shutdown(c, deadline_after(&r, time.Second))
+	testing.expect(t, !h1_server_stop_passed(c), "stopped before its deadline")
+	r.started._nsec -= i64(2 * time.Second)
+	testing.expect(t, h1_server_stop_passed(c), "the end of an answer outlasts the deadline")
+	tls.write_done = true
+	testing.expect(t, !h1_server_stop_passed(c), "a request that ended was stopped")
+}
+
+@(test)
+h1_server_limits_the_time_the_end_of_an_answer_takes :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	tls := Stream_TLS{write_started = true}
+	stream := Stream{kind = .TLS_Server, _tls = &tls}
+	c := new(H1_Server)
+	defer free(c)
+	c._self, c._runtime, c._stream = c, &r, &stream
+	c._phase, c._handler_done, c._response_done = .Request, true, true
+	c._config.write_timeout, c._config.min_transfer_rate = 3 * time.Second, 500
+	h1_write_begin(c)
+
+	for second in 1 ..= 3 {
+		c._error = nil
+		h1_request_end(c)
+		testing.expectf(t, error_is(c._error, .Not_Initialized), "second %d did not wait: %v", second, c._error)
+		r.started._nsec -= i64(time.Second)
+	}
+	c._error = nil
+	h1_request_end(c)
+	testing.expect_value(t, c._error, Error(.Deadline_Exceeded))
+	testing.expect_value(t, c._requests, 0)
+}
+
+@(test)
 h1_respond_upgrade_needs_an_open_upgrade_request :: proc(t: ^testing.T) {
 	for case_ in ([]enum {
 			After_Response,
@@ -1130,4 +1175,44 @@ h1_grown_buffers_from_a_fixed_pool_are_charged_and_refused_at_exhaustion :: proc
 	testing.expect_value(t, budget.block_pool_out(&buffers), 0)
 	testing.expect(t, c._buffer_lease == {}, "the lease released")
 	budget.release(&c._head_lease)
+}
+
+@(test)
+h1_server_write_limit_counts_what_the_socket_took :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	tls := Stream_TLS{write_started = true}
+	stream := Stream{kind = .TLS_Server, _tls = &tls}
+	c := new(H1_Server)
+	defer free(c)
+	c._self, c._runtime, c._stream = c, &r, &stream
+	c._config.write_timeout, c._config.min_transfer_rate = 3 * time.Second, 500
+	second :: proc(c: ^H1_Server, took: int) -> Error {
+		_ = h1_transfer_wait(c, &c._write, h1_transfer_rate(c, c._write_rate))
+		c._runtime.started._nsec -= i64(time.Second)
+		c._stream._sent += took
+		h1_transfer_resume(c, &c._write)
+		return h1_write_refused(c, .Pending)
+	}
+	until_refused :: proc(c: ^H1_Server, took: int) -> int {
+		for count in 1 ..= 100 {
+			if second(c, took) != .Pending do return count
+		}
+		return 0
+	}
+
+	h1_write_begin(c)
+	for i in 0 ..< 100 {
+		if !testing.expect_value(t, second(c, 2000 if i % 2 == 1 else 0), Error(.Pending)) do break
+	}
+	testing.expect_value(t, until_refused(c, 0), 3)
+
+	h1_write_begin(c)
+	slow := until_refused(c, 100)
+	testing.expectf(t, slow == 4, "100 octets a second lasted %d s", slow)
+
+	stream._sent += 1 << 20
+	h1_write_begin(c)
+	testing.expect_value(t, until_refused(c, 0), 3)
 }

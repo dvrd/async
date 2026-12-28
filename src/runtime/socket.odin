@@ -634,6 +634,24 @@ bound_endpoint :: proc(socket: Socket) -> (net.Endpoint, Error) {
 	return endpoint, {}
 }
 
+unconfirmed :: proc(socket: Socket) -> (int, Error) {
+	rx := socket_reactor(socket)
+
+	if rx == nil {
+		return 0, .Handle_Closed
+	}
+
+	sync.lock(&rx.mu)
+	defer sync.unlock(&rx.mu)
+	slot, _, err := lookup_socket_locked(socket)
+
+	if err != nil {
+		return 0, err
+	}
+
+	return socket_unconfirmed(slot.socket)
+}
+
 set_option :: proc(socket: Socket, option: net.Socket_Option, value: any) -> Error {
 	rx := socket_reactor(socket)
 

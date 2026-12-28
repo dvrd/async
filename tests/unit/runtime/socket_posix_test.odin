@@ -13,6 +13,9 @@ invalid_descriptor_is_a_system_error_not_an_empty_stream :: proc(t: ^testing.T) 
 	state, probe_error := socket_probe_once(net.TCP_Socket(-1))
 	testing.expect_value(t, state, Stream_Probe.Invalid)
 	testing.expect_value(t, probe_error, Platform_Error.EBADF)
+	queued, queue_error := socket_unconfirmed(net.TCP_Socket(-1))
+	testing.expect_value(t, queued, 0)
+	testing.expect(t, queue_error == Platform_Error.EBADF || queue_error == .Unsupported_Operation)
 }
 
 test_pipe :: proc() -> [2]posix.FD {

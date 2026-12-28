@@ -39,6 +39,9 @@ unsupported_backend_rejects_every_kernel_operation_without_state :: proc(t: ^tes
 	testing.expect_value(t, state, Stream_Probe.Invalid)
 	testing.expect_value(t, probe_error, Error(General_Error.Unsupported_Operation))
 	testing.expect_value(t, set_close_on_exec(net.TCP_Socket(0)), nil)
+	queued, queue_error := socket_unconfirmed(net.TCP_Socket(0))
+	testing.expect_value(t, queued, 0)
+	testing.expect_value(t, queue_error, Error(General_Error.Unsupported_Operation))
 }
 
 @(test)

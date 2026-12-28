@@ -1706,6 +1706,8 @@ internal	H1_Transfer.stall	field	time.Duration
 internal	H1_Transfer.account	field	http.Rate_Account
 internal	H1_Transfer.moved	field	time.Duration
 internal	H1_Transfer.deadline	field	Deadline
+internal	H1_Transfer.looked	field	time.Duration
+internal	H1_Transfer.confirmed	field	int
 internal	H1_Upgrade	struct	struct
 internal	H1_Upgrade.stream	field	^Stream
 internal	H1_Upgrade.prefetched	field	[]u8
@@ -1805,6 +1807,7 @@ internal	H2_Driver.frames_seen	field	u64
 internal	H2_Driver.close_deadline	field	Deadline
 internal	H2_Driver.write_deadline	field	Deadline
 internal	H2_Driver.stall	field	http.Rate_Account
+internal	H2_Driver.confirmed	field	int
 internal	H2_Driver.output_rate	field	i64
 internal	H2_Driver.output_grace	field	time.Duration
 internal	H2_Driver.output	field	http.Rate_Account
@@ -4026,6 +4029,7 @@ internal	h1_response_switches	proc	proc(headers: []http.Header) -> bool
 internal	h1_response_take	proc	proc(c: ^H1_Server, x: ^Exchange_Body) -> (taken, skipped: bool)
 internal	h1_seed_give	proc	proc(c: ^H1_Server)
 internal	h1_seed_kept	proc	proc(c: ^H1_Server) -> bool
+internal	h1_send_step	proc	proc(c: ^H1_Server) -> (result: Resume_Result, more: bool)
 internal	h1_server_abort	proc	proc(c: ^H1_Server)
 internal	h1_server_aged	proc	proc(c: ^H1_Server) -> bool
 internal	h1_server_begin	proc	proc(c: ^H1_Server, task: ^Task, stream: ^Stream, config: H1_Server_Config, handler: H1_Handler, user: rawptr) -> Error
@@ -4059,6 +4063,8 @@ internal	h1_transfer_progress	proc	proc(t: ^H1_Transfer, count: int, rate: i64)
 internal	h1_transfer_rate	proc	proc(c: ^H1_Server, override: int) -> i64
 internal	h1_transfer_resume	proc	proc(c: ^H1_Server, t: ^H1_Transfer)
 internal	h1_transfer_wait	proc	proc(c: ^H1_Server, t: ^H1_Transfer, rate: i64) -> Deadline
+internal	h1_write_begin	proc	proc(c: ^H1_Server)
+internal	h1_write_progress	proc	proc(c: ^H1_Server)
 internal	h1_write_refused	proc	proc(c: ^H1_Server, error: Error) -> Error
 internal	h1_written	proc	proc(c: ^H1_Server, n: int)
 internal	h2_accept_encoding	proc	proc(decode: bit_set[Coding]) -> string
@@ -4102,6 +4108,7 @@ internal	h2_driver_buffer_end	proc	proc(d: ^H2_Driver)
 internal	h2_driver_buffer_ready	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_buffer_settle	proc	proc(d: ^H2_Driver)
 internal	h2_driver_buffer_wake	proc	proc(user: rawptr) -> bool
+internal	h2_driver_confirmed	proc	proc(d: ^H2_Driver)
 internal	h2_driver_data_allocator	proc	proc(d: ^H2_Driver) -> mem.Allocator
 internal	h2_driver_date	proc	proc(d: ^H2_Driver) -> string
 internal	h2_driver_deadlines	proc	proc(d: ^H2_Driver) -> bool
@@ -4145,7 +4152,7 @@ internal	h2_driver_section_take	proc	proc(user: rawptr) -> []u8
 internal	h2_driver_shutdown	proc	proc(d: ^H2_Driver, barrier := false)
 internal	h2_driver_sink	proc	proc(user: rawptr, event: ^http2.Event_Payload)
 internal	h2_driver_stall_begin	proc	proc(d: ^H2_Driver)
-internal	h2_driver_stall_end	proc	proc(d: ^H2_Driver)
+internal	h2_driver_stall_watch	proc	proc(d: ^H2_Driver)
 internal	h2_driver_trim	proc	proc(d: ^H2_Driver)
 internal	h2_driver_tunnel_slots	proc	proc(d: ^H2_Driver) -> []^H2_Tunnel_State
 internal	h2_driver_tunnels	proc	proc(d: ^H2_Driver) -> bool
@@ -4860,6 +4867,7 @@ internal	stream_close_done	proc	proc(op: ^net.Async_Operation)
 internal	stream_close_tcp	proc	proc(s: ^Stream, deadline: Deadline) -> Error
 internal	stream_close_write	proc	proc(s: ^Stream) -> Error
 internal	stream_config	proc	proc(r: ^Runtime, config: Stream_Config) -> (Stream_Config, bool)
+internal	stream_confirmed	proc	proc(s: ^Stream) -> int
 internal	stream_connection	proc	proc(s: ^Stream) -> (net.Async_Connection, Error)
 internal	stream_dial_release	proc	proc(s: ^Stream)
 internal	stream_dial_tls	proc	proc(s: ^Stream) -> Error
@@ -5058,4 +5066,6 @@ internal	ws_task_live	proc	proc(task: ^Task) -> bool
 internal	ws_teardown_begin	proc	proc(s: ^WS_Session, abort: bool)
 internal	ws_teardown_step	proc	proc(s: ^WS_Session) -> bool
 internal	ws_tunnel_wake	proc	proc(s: ^WS_Session, deadline: Deadline)
+internal	ws_write_confirmed	proc	proc(s: ^WS_Session) -> bool
 internal	ws_write_pump	proc	proc(s: ^WS_Session) -> bool
+internal	ws_write_refused	proc	proc(s: ^WS_Session)

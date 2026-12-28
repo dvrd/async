@@ -43,6 +43,10 @@ reactor_kernel_wait :: proc(_: ^Reactor, _: []Ready_Event, _: time.Duration) -> 
 
 reactor_kernel_destroy :: proc(_: ^Reactor) {}
 
+socket_unconfirmed :: proc(_: net.TCP_Socket) -> (int, Error) {
+	return 0, .Unsupported_Operation
+}
+
 set_close_on_exec :: proc(_: net.TCP_Socket) -> Error {
 	return {}
 }

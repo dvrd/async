@@ -9,6 +9,7 @@ import "core:time"
 _Platform_Error :: linux.Errno
 
 CLOCK_MONOTONIC_RAW :: posix.Clock(4)
+SIOCOUTQ :: 0x5411
 
 clock_tick :: proc "contextless" () -> time.Tick {
 	t: posix.timespec
@@ -22,6 +23,17 @@ clock_wall :: proc "contextless" () -> time.Time {
 	posix.clock_gettime(.REALTIME, &t)
 
 	return { _nsec = i64(t.tv_sec) * 1e9 + i64(t.tv_nsec) }
+}
+
+socket_unconfirmed :: proc(socket: net.TCP_Socket) -> (int, Error) {
+	queued: i32
+	result := int(linux.ioctl(linux.Fd(socket), SIOCOUTQ, uintptr(&queued)))
+
+	if result < 0 {
+		return 0, linux.Errno(-result)
+	}
+
+	return int(queued), {}
 }
 
 reactor_kernel_init :: proc(r: ^Reactor) -> Error {

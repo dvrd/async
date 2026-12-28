@@ -446,6 +446,26 @@ h2_server_shutdown_without_a_deadline_waits_for_the_requests :: proc(t: ^testing
 }
 
 @(test)
+h2_server_shutdown_deadline_limits_what_is_still_leaving :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	s := new(H2_Server)
+	defer h2_test_server_free(s, context.allocator)
+	s._self = s
+	s._driver.runtime = &r
+	s._driver.close_timeout = time.Second
+	h2_server_shutdown(s, deadline_after(&r, time.Second))
+	testing.expect(t, h2_server_check_shutdown(s), "the shutdown is seen")
+	testing.expect_value(t, s._driver.close_deadline, Deadline{})
+	r.started._nsec -= i64(2 * time.Second)
+	testing.expect(t, h2_server_check_shutdown(s), "the deadline passed")
+	close := s._driver.close_deadline
+	testing.expect(t, close != {}, "the end of an answer has no limit")
+	testing.expect(t, close.at <= deadline_after(&r, time.Second).at, "a limit past close_timeout")
+}
+
+@(test)
 h2_server_shutdown_first_deadline_stands_whole :: proc(t: ^testing.T) {
 	Race :: struct {
 		s:     H2_Server,
@@ -2226,24 +2246,33 @@ h2_driver_write_stall_restarts_per_stall :: proc(t: ^testing.T) {
 	d.runtime = &r
 	d.engine_ready = true
 	d.close_timeout = 3 * time.Second
+	tls := Stream_TLS{write_started = true}
+	stream := Stream{kind = .TLS_Server, _tls = &tls}
+	d.stream = &stream
 	advance :: proc(r: ^Runtime, d: time.Duration) {
 		r.started._nsec -= i64(d)
 	}
 
 	for _ in 0 ..< 30 * 60 * 30 {
-		h2_driver_stall_begin(d)
+		h2_driver_write_stall(d)
 		for _ in 0 ..< 2 {
 			advance(&r, time.Second)
 			h2_driver_write_stall(d)
 		}
-		h2_driver_stall_end(d)
+		stream._sent += 1
 		if d.peer_gone {
 			break
 		}
 	}
 	testing.expect(t, !d.peer_gone, "a stall within close_timeout cut the connection")
 
-	h2_driver_stall_begin(d)
+	tls.write_done = true
+	h2_driver_write_stall(d)
+	testing.expect_value(t, d.write_deadline, Deadline{})
+	advance(&r, time.Minute)
+	testing.expect(t, !h2_driver_write_stall(d), "a connection with nothing to send has no stall")
+	tls.write_done = false
+	h2_driver_write_stall(d)
 	ticks := 0
 	for ticks < 10 && !d.peer_gone {
 		advance(&r, time.Second)
@@ -2251,8 +2280,63 @@ h2_driver_write_stall_restarts_per_stall :: proc(t: ^testing.T) {
 		ticks += 1
 	}
 	testing.expect(t, d.peer_gone, "a stall past close_timeout after 30 h of stalls was not cut")
-	testing.expect_value(t, ticks, 3)
+	testing.expectf(t, ticks == 3 || ticks == 4, "cut after %d s, not within a second of close_timeout", ticks)
 	testing.expect_value(t, d.error, Error(.Deadline_Exceeded))
+}
+
+@(test)
+h2_driver_write_stall_spares_a_server_without_records :: proc(t: ^testing.T) {
+	o: H2_One
+	block := H2_ONE_GET
+	h2_one_init(&o, block[:], true)
+	defer h2_one_destroy(&o)
+	d := &o.s._driver
+	tls: Stream_TLS
+	stream := Stream{kind = .TLS_Server, _tls = &tls}
+	d.stream, d.close_timeout = &stream, 3 * time.Second
+	ping: [dynamic]u8
+	defer delete(ping)
+	h2_pool_frame(&ping, 6, 0, 0, []u8{1, 2, 3, 4, 5, 6, 7, 8})
+	testing.expect_value(t, http2.connection_feed(&d.engine, ping[:], 1 << 20).consumed, len(ping))
+	testing.expect(t, h2_driver_output_pending(d), "the ping has no answer")
+
+	for waits in ([]bool{true, false}) {
+		tls.outgoing_waits = waits
+		for _ in 0 ..< 10 {
+			h2_driver_write_stall(d)
+			h2_one_advance(&o, time.Second)
+		}
+		testing.expectf(t, d.peer_gone == !waits, "cut (waiting for records %v) %v", waits, d.peer_gone)
+	}
+}
+
+@(test)
+h2_driver_closes_after_its_last_octets_left :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	d := new(H2_Driver)
+	defer free(d)
+	tls := Stream_TLS{write_started = true}
+	stream := Stream{kind = .TLS_Server, _tls = &tls}
+	d.runtime, d.engine_ready, d.stream = &r, true, &stream
+	d.idle_timeout, d.close_timeout = 3 * time.Second, time.Second
+	d.hooks.streams = proc(_: rawptr) -> bool { return false }
+
+	for shutdown in ([]bool{false, true}) {
+		d.shutdown, d.close_deadline, tls.write_done = shutdown, {}, false
+		for _ in 0 ..< 100 {
+			h2_driver_deadlines(d)
+			r.started._nsec -= i64(time.Second)
+		}
+		testing.expectf(t, d.close_deadline == {}, "closing (shutdown %v) with an answer under way", shutdown)
+		tls.write_done = true
+		h2_driver_deadlines(d)
+		testing.expectf(t, (d.close_deadline != {}) == shutdown, "closing (shutdown %v) as its answer ended", shutdown)
+		r.started._nsec -= i64(2 * time.Second)
+		h2_driver_deadlines(d)
+		testing.expectf(t, d.close_deadline != {}, "open (shutdown %v) after idle_timeout", shutdown)
+	}
 }
 
 @(test)
