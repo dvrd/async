@@ -367,15 +367,21 @@ unread_whole_open :: proc(t: ^testing.T, u: ^Unread_Whole, c: ^Pool_Client) {
 	}
 
 	for _ in 0 ..< 2000 {
-		if unread_whole_connections(u) == 1 do break
+		if unread_whole_listed(u) do return
 		time.sleep(5 * time.Millisecond)
 	}
+	panic("the server never listed the connection")
+}
+
+unread_whole_listed :: proc(u: ^Unread_Whole) -> bool {
 	sync.lock(&u.run.s._mutex)
 	defer sync.unlock(&u.run.s._mutex)
-	assert(len(u.run.s._connections) == 1)
+	assert(len(u.run.s._connections) <= 1)
 	for conn in u.run.s._connections {
 		assert(rt.set_option(conn.socket, .Send_Buffer_Size, 16 * 1024) == nil)
 	}
+
+	return len(u.run.s._connections) == 1
 }
 
 unread_whole_close :: proc(u: ^Unread_Whole, c: ^Pool_Client) {
