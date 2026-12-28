@@ -631,6 +631,22 @@ hpack_table_state :: proc(t: ^testing.T) {
 	table_test_unpublished_grants(t)
 }
 
+@(test)
+grown_sizes_leave_room_beside_them_in_a_page :: proc(t: ^testing.T) {
+	for sample in ([][3]int{
+		{TABLE_INITIAL_BYTES, 1, 256},
+		{TABLE_INITIAL_BYTES, 256, 256},
+		{TABLE_INITIAL_BYTES, 257, 768},
+		{TABLE_INITIAL_BYTES, 769, 1792},
+		{TABLE_INITIAL_BYTES, 1793, 3840},
+		{STAGE_INITIAL, 513, 1536},
+		{STAGE_INITIAL, 1537, 3584},
+		{STAGE_INITIAL, 3585, 7680},
+	}) {
+		testing.expect_value(t, grown_size(sample[0], sample[1]), sample[2])
+	}
+}
+
 Ring_Model :: struct {
 	fields:  [dynamic]Field,
 	logical: u32,

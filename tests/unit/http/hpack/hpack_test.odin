@@ -2945,6 +2945,40 @@ decoder_wire_growth_refused_is_an_allocation_failure :: proc(t: ^testing.T) {
 }
 
 @(test)
+decoder_wire_grows_in_steps_and_goes_back_after_the_block :: proc(t: ^testing.T) {
+	block: [3600]u8
+
+	for &octet in block {
+		octet = 0x82
+	}
+
+	steps := [][2]int{{STAGE_INITIAL, 512}, {600, 1536}, {1537, 3584}, {3585, 7680}}
+
+	for count in 1 ..= len(steps) {
+		d: Decoder
+		s: Field_Section
+		testing.expect_value(t, decoder_init(&d, DEFAULT_LIMITS, 4096, rt.heap_allocator()), nil)
+		defer decoder_destroy(&d)
+		testing.expect_value(t, section_init(&s, DEFAULT_LIMITS, rt.heap_allocator()), nil)
+		defer section_destroy(&s)
+		testing.expect_value(t, decoder_begin(&d, &s), nil)
+		at := 0
+
+		for step in steps[:count] {
+			fed := decoder_feed(&d, block[at:step[0]], false, 4096)
+			testing.expectf(t, fed.status == .Need_Input, "at %d: %v", step[0], fed)
+			testing.expect_value(t, len(d._wire), step[1])
+			at = step[0]
+		}
+
+		decoder_abort(&d)
+		testing.expect_value(t, section_reset(&s), nil)
+		decoder_wire_settle(&d)
+		testing.expect_value(t, len(d._wire), STAGE_INITIAL)
+	}
+}
+
+@(test)
 decoder_table_growth_refused_is_an_allocation_failure :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
@@ -3304,12 +3338,12 @@ hpack_encoder_restores_and_commits_a_ring_that_is_exactly_full :: proc(t: ^testi
 	defer encoder_destroy(&peer.e)
 	defer decoder_destroy(&peer.d)
 	defer section_destroy(&peer.s)
-	values: [2][ENCODER_MAX_ENTRIES][12]u8
+	values: [2][ENCODER_MAX_ENTRIES][20]u8
 	fields: [ENCODER_MAX_ENTRIES]Field
 
 	for &value, i in values[0] {
-		copy(value[:], "user-0000000")
-		value[10], value[11] = '0' + u8(i / 10), '0' + u8(i % 10)
+		copy(value[:], "user-000000000000000")
+		value[18], value[19] = '0' + u8(i / 10), '0' + u8(i % 10)
 		full_ring_send(t, &peer, {{name = "x-id", value = string(value[:])}}, "warm")
 	}
 
@@ -3321,13 +3355,13 @@ hpack_encoder_restores_and_commits_a_ring_that_is_exactly_full :: proc(t: ^testi
 		octet = 'A' + u8(i % 26)
 	}
 
-	retried := []Field{{name = "x-id", value = "user-VICTIMS"}, {name = "x-filler", value = string(filler[:])}}
+	retried := []Field{{name = "x-id", value = "user-VICTIMS-VICTIMS"}, {name = "x-filler", value = string(filler[:])}}
 	full_ring_send(t, &peer, retried, "retried")
 	full_ring_send(t, &peer, retried[:1], "after the retry")
 
 	for &value, i in values[1] {
-		copy(value[:], "next-0000000")
-		value[10], value[11] = '0' + u8(i / 10), '0' + u8(i % 10)
+		copy(value[:], "next-000000000000000")
+		value[18], value[19] = '0' + u8(i / 10), '0' + u8(i % 10)
 		fields[i] = {name = "x-id", value = string(value[:])}
 	}
 
@@ -3336,6 +3370,41 @@ hpack_encoder_restores_and_commits_a_ring_that_is_exactly_full :: proc(t: ^testi
 
 	for i in 0 ..< ENCODER_MAX_ENTRIES {
 		full_ring_send(t, &peer, {{name = "x-id", value = string(values[0][i][:])}}, "the first values again")
+	}
+}
+
+@(test)
+hpack_encoder_writes_a_field_it_cannot_keep_and_forgets_nothing :: proc(t: ^testing.T) {
+	peer: Full_Ring_Peer
+	testing.expect_value(t, encoder_init(&peer.e, DEFAULT_LIMITS, 4096, rt.heap_allocator()), nil)
+	testing.expect_value(t, decoder_init(&peer.d, DEFAULT_LIMITS, 4096, rt.heap_allocator()), nil)
+	testing.expect_value(t, section_init(&peer.s, DEFAULT_LIMITS, rt.heap_allocator()), nil)
+	defer encoder_destroy(&peer.e)
+	defer decoder_destroy(&peer.d)
+	defer section_destroy(&peer.s)
+	text: [4096]u8
+
+	for &octet, i in text {
+		octet = 'a' + u8(i % 26)
+	}
+
+	small := []Field{{name = "x-id", value = "one"}}
+	full_ring_send(t, &peer, small, "the small field")
+
+	for size in ([]int{ENCODER_MAX_OCTETS - 5, 4000, 4096}) {
+		full_ring_send(t, &peer, {{name = "x-long", value = string(text[:size])}}, "a field too long to keep")
+		testing.expect_value(t, peer.e._table._count, 1)
+		testing.expect_value(t, peer.d._table._count, 1)
+	}
+
+	again: [8]u8
+	written, error := encoder_encode(&peer.e, again[:], small)
+	testing.expect(t, error == nil && written == 1, "the small field is still one octet")
+
+	for step, i in ([][2]int{{ENCODER_MAX_OCTETS - 6, 1}, {1300, 1}, {1310, 2}, {1314, 2}, {1000, 3}}) {
+		full_ring_send(t, &peer, {{name = "x-long", value = string(text[i:][:step[0]])}}, "a field that fits")
+		testing.expect_value(t, peer.e._table._count, step[1])
+		testing.expect(t, len(peer.e._table._storage) <= ENCODER_MAX_OCTETS, "the storage fits its block")
 	}
 }
 

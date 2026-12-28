@@ -55,13 +55,24 @@ table_reserve :: proc(table: ^Table) -> Error {
 TABLE_INITIAL_BYTES :: 256
 TABLE_INITIAL_ENTRIES :: 8
 
+grown_size :: proc(first, need: int) -> int {
+	assert(first > 0)
+	size := first
+
+	for size < need {
+		size = 2 * size + first
+	}
+
+	return size
+}
+
 table_grow :: proc(table: ^Table, storage_need, entries_need: int) -> Error {
 	capacity := int(table._capacity)
 	storage: []u8
 	entries: []Table_Entry
 
 	if storage_need > len(table._storage) {
-		size := min(max(2 * len(table._storage), storage_need, TABLE_INITIAL_BYTES), capacity)
+		size := min(grown_size(TABLE_INITIAL_BYTES, storage_need), capacity)
 		assert(size >= storage_need, "storage past the table size")
 		storage = table_allocate_exact(table._allocator, size, align_of(u8)) or_return
 	}

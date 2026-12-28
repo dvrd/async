@@ -4,9 +4,10 @@ import "core:bytes"
 import "core:mem"
 
 STAGE_INITIAL :: 512
-STAGE_KEEP :: 4096
 
 ENCODER_MAX_ENTRIES :: 32
+ENCODER_MAX_OCTETS :: 3840
+#assert(ENCODER_MAX_OCTETS == 15 * TABLE_INITIAL_BYTES)
 
 Indexing :: enum {
 	Incremental,
@@ -176,14 +177,14 @@ encoder_encode :: proc(
 			continue
 		}
 
-		prefix, leading := u8(6), u8(0x40)
+		kept :=
+			!field.never_indexed && indexing == .Incremental && encoder_block_holds(&block, field)
+		prefix, leading := u8(4), u8(0)
 
-		if field.never_indexed {
-			prefix = 4
+		if kept {
+			prefix, leading = 6, 0x40
+		} else if field.never_indexed {
 			leading = 0x10
-		} else if indexing == .Without {
-			prefix = 4
-			leading = 0
 		}
 
 		if error := encoder_integer(e, out, &at, name, prefix, leading); error != nil {
@@ -200,7 +201,7 @@ encoder_encode :: proc(
 			return 0, error
 		}
 
-		if !field.never_indexed && indexing == .Incremental {
+		if kept {
 			encoder_block_add(&block, number)
 		}
 	}
@@ -256,22 +257,33 @@ encoder_block_shrink :: proc(b: ^Encoder_Block, maximum: u32) {
 	}
 }
 
+encoder_block_holds :: proc(b: ^Encoder_Block, field: Field) -> bool {
+	octets := len(field.name) + len(field.value)
+
+	return octets <= ENCODER_MAX_OCTETS && octets + 32 <= int(b.maximum)
+}
+
 encoder_block_add :: proc(b: ^Encoder_Block, number: int) {
 	field := b.fields[number]
-	cost := len(field.name) + len(field.value) + 32
+	octets := len(field.name) + len(field.value)
+	assert(encoder_block_holds(b, field))
 
-	if cost > int(b.maximum) {
-		b.kept, b.count, b.size = 0, 0, 0
-		return
-	}
-
-	for b.kept + b.count == ENCODER_MAX_ENTRIES || b.size > b.maximum - u32(cost) {
+	for !encoder_block_fits(b, octets) {
 		encoder_block_evict(b)
 	}
 
 	b.added[(b.first + b.count) % len(b.added)] = u16(number)
 	b.count += 1
-	b.size += u32(cost)
+	b.size += u32(octets + 32)
+}
+
+encoder_block_fits :: proc(b: ^Encoder_Block, octets: int) -> bool {
+	entries := b.kept + b.count
+	held := int(b.size) - 32 * entries
+
+	return entries < ENCODER_MAX_ENTRIES &&
+		int(b.size) + octets + 32 <= int(b.maximum) &&
+		held + octets <= ENCODER_MAX_OCTETS
 }
 
 encoder_block_commit :: proc(e: ^Encoder, b: ^Encoder_Block) {
@@ -827,8 +839,8 @@ decoder_wire_grow :: proc(d: ^Decoder, need: int) -> Error {
 		return .Limit_Exceeded
 	}
 
-	size := min(max(2 * len(d._wire), need), limit)
-	wire, allocation := block_allocate(d._allocator, size, align_of(u8))
+	size := grown_size(STAGE_INITIAL, need)
+	wire, allocation := block_allocate(d._allocator, min(size, limit), align_of(u8))
 
 	if allocation != nil {
 		return allocation
@@ -861,7 +873,7 @@ decoder_block :: proc(d: ^Decoder) -> []u8 {
 }
 
 decoder_wire_settle :: proc(d: ^Decoder) {
-	if len(d._wire) <= STAGE_KEEP {
+	if len(d._wire) <= STAGE_INITIAL {
 		return
 	}
 
