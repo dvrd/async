@@ -2306,7 +2306,7 @@ h2_driver_frame_progress :: proc(d: ^H2_Driver) {
 h2_driver_grow :: proc(d: ^H2_Driver) -> bool {
 	stats, ok := http2.connection_stats(&d.engine)
 
-	if !ok || stats.metadata_capacity >= stats.max_stream_capacity {
+	if !ok || stats.metadata_free > 0 || stats.metadata_capacity >= stats.max_stream_capacity {
 		return false
 	}
 

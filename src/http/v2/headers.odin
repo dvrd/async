@@ -4,7 +4,7 @@ import "shared:async/budget"
 import "shared:async/http"
 import "shared:async/http/hpack"
 
-Header_Kind :: enum {
+Header_Kind :: enum u8 {
 	Request,
 	Response,
 	Trailers,
@@ -445,7 +445,7 @@ Promise_Decision :: enum {
 	Accept,
 }
 
-Promise_Decision_State :: enum {
+Promise_Decision_State :: enum u8 {
 	None,
 	Pending,
 	Accepted,
@@ -548,20 +548,11 @@ promise_receive_input :: proc(
 		return input, { work_used = 1 }
 	}
 
-	runtime := s._runtime[child.slot]
-	runtime._handle = child
-	runtime._output_frames = 0
+	runtime := connection_runtime_open(s, child, policy.initial_window_size)
 	runtime._promise = {
 		parent = parent,
 	}
 
-	runtime._send = {}
-	runtime._send_message = {}
-	runtime._receive_message = {}
-	runtime._send_window = i64(s._peer.initial_window_size)
-	runtime._receive_window = i64(policy.initial_window_size)
-	runtime._receive_held = 0
-	runtime._receive_grown = 0
 	input.stream = child
 	input.runtime = runtime
 	cell, witness, created := connection_lifetime_create(s, false)
@@ -1060,9 +1051,8 @@ promise_send :: proc(
 	cleanup.wire.chunk.data = storage[:wire_len]
 	child, admission := stream_map_local(&s._streams, true, false)
 	assert(admission == nil && child.stream_id == id)
-	target := s._runtime[child.slot]
-	target._handle = child
-	target._output_frames = 0
+	window := s._local_settings._acknowledged.initial_window_size
+	target := connection_runtime_open(s, child, window)
 	target._lifetime = cleanup.base
 	cleanup.base = nil
 	target._lifecycle.retirement = cleanup.witness
@@ -1072,13 +1062,7 @@ promise_send :: proc(
 		decision = .Accepted,
 	}
 
-	target._send = {}
 	target._send_message = response
-	target._receive_message = {}
-	target._send_window = i64(s._peer.initial_window_size)
-	target._receive_window = i64(s._local_settings._acknowledged.initial_window_size)
-	target._receive_held = 0
-	target._receive_grown = 0
 	output_group_publish(
 		s,
 		reservation,
@@ -1093,12 +1077,12 @@ promise_send :: proc(
 	return child, {}, cleanup
 }
 
-Message_Direction :: enum {
+Message_Direction :: enum u8 {
 	Receive,
 	Send,
 }
 
-Message_Phase :: enum {
+Message_Phase :: enum u8 {
 	Initial,
 	Content,
 	Ended,

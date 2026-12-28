@@ -1683,7 +1683,7 @@ h2_flow_growth_stays_below_the_maximum_window :: proc(t: ^testing.T) {
 	fb_start(g, FB_BUDGET, 0)
 	fb_open(g, 1)
 	testing.expect(t, fb_transfer(g, 1, 1 << 20), "the stream was left waiting")
-	grown := g.c._state._runtime[fb_handle(g, 1).slot]._receive_grown
+	grown := connection_runtime(g.c._state, fb_handle(g, 1).slot)._receive_grown
 	testing.expect(t, grown > 0, "the stream did not grow")
 	raise := [1]Setting{{.Initial_Window_Size, u32(MAX_WINDOW_SIZE - grown + 1)}}
 	_, refused := connection_submit_settings(&g.c, raise[:])
@@ -2872,10 +2872,8 @@ rz_check :: proc(f: ^Rz) {
 	unread := i64(0)
 	allocated, holding := 0, 0
 	f.max_iw = max(f.max_iw, i64(s._local_settings._acknowledged.initial_window_size))
-	for runtime in s._runtime {
-		if runtime == nil {
-			continue
-		}
+	for number in s._streams._index[:s._streams._occupied] {
+		runtime := connection_runtime(s, number)
 		b := runtime._receive_buffer._bytes
 		unread += i64(b)
 		allocated += runtime._receive_buffer._allocated
@@ -3611,6 +3609,58 @@ h2_receive_metadata_and_header_pressure :: proc(t: ^testing.T) {
 	fields := capture.header_fields
 	testing.expect(t, len(fields) > 0 && fields[0].value == "CUSTOM")
 	assert(connection_destroy(&connection) == nil)
+}
+
+@(test)
+h2_receive_refuses_one_stream_when_no_record_can_be_had :: proc(t: ^testing.T) {
+	b: Ring_Budget
+	mem.tracking_allocator_init(&b.track, rt.heap_allocator())
+	defer mem.tracking_allocator_destroy(&b.track)
+	config := test_receive_config(.Server)
+	config.initial_stream_capacity = 1
+	options := Engine_Options{max_stream_capacity = 8, header_sections = 1}
+	c: Connection
+	assert(connection_init(&c, config, options, ring_budget_allocator(&b)) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
+	capture: Test_Receive_Capture
+	block: [128]u8
+	n := test_receive_request(block[:], '0')
+	first, second, third: Test_Receive_Wire
+	test_receive_preface(&first, .Server)
+	test_receive_frame(&first, 1, 4, 1, block[:n])
+	test_receive_frame(&second, 1, 4, 3, block[:n])
+	test_receive_frame(&third, 1, 4, 5, block[:n])
+	assert(test_receive_drive(t, &c, &capture, first.bytes[:first.n]).error == nil)
+	assert(connection_reserve_streams(&c, 4) == nil)
+	testing.expect_value(t, capture.headers, 1)
+
+	b.refuse = true
+	consumed := 0
+
+	for _ in 0 ..< 2 {
+		asked := test_receive_drive(t, &c, &capture, second.bytes[consumed:second.n], 1, true)
+		consumed += asked.consumed
+		stats, _ := connection_stats(&c)
+		testing.expect(t, asked.status == .Backpressure && asked.reason == .Metadata)
+		testing.expect(t, stats.metadata_free == 3, "numbers are left, a record is not")
+		testing.expect_value(t, test_rst_code(&capture, 3), -1)
+	}
+
+	testing.expect(t, connection_refuse_growth(&c))
+	refused := test_receive_drive(t, &c, &capture, second.bytes[consumed:second.n])
+	testing.expect_value(t, refused.error, nil)
+	testing.expect_value(t, capture.headers, 1)
+	testing.expect_value(t, test_rst_code(&capture, 3), int(Error_Code.Refused_Stream))
+
+	b.refuse = false
+	served := test_receive_drive(t, &c, &capture, third.bytes[:third.n])
+	testing.expect_value(t, served.error, nil)
+	testing.expect_value(t, capture.headers, 2)
+	testing.expect_value(t, capture.terminals, 0)
+	assert(connection_destroy(&c) == nil)
+	testing.expect_value(t, b.track.current_memory_allocated, i64(0))
 }
 
 @(test)

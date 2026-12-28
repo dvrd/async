@@ -433,10 +433,8 @@ receive_initial_window_largest :: proc(s: ^Connection_State) -> i64 {
 receive_grown_largest :: proc(s: ^Connection_State) -> i64 {
 	largest := i64(0)
 
-	for runtime in s._runtime {
-		if runtime != nil {
-			largest = max(largest, runtime._receive_grown)
-		}
+	for number in s._streams._index[:s._streams._occupied] {
+		largest = max(largest, connection_runtime(s, number)._receive_grown)
 	}
 
 	return largest
@@ -1091,7 +1089,7 @@ receive_headers_input :: proc(
 		reclaimable := stats.occupied > stats.active + stats.reserved
 		growable := stats.capacity < s._options.max_stream_capacity
 
-		if s._streams._free_count == 0 &&
+		if !stream_map_slot_usable(&s._streams) &&
 		   !s._metadata_refused &&
 		   (growable || reclaimable) &&
 		   directional.remote_active < stats.max_active {
@@ -1116,13 +1114,8 @@ receive_headers_input :: proc(
 			PRIORITY_UPDATE_LIMIT,
 			s._inbound._priority_left + PRIORITY_UPDATE_PER_STREAM,
 		)
-		runtime := s._runtime[handle.slot]
-		runtime._handle = handle
-		runtime._output_frames = 0
-		runtime._send_window = i64(s._peer.initial_window_size)
-		runtime._receive_window = i64(s._local_settings._acknowledged.initial_window_size)
-		runtime._receive_held = 0
-		runtime._receive_grown = 0
+		window := s._local_settings._acknowledged.initial_window_size
+		runtime := connection_runtime_open(s, handle, window)
 		runtime._receive_message, _ = message_init(.Request, "", .Receive)
 		lifetime, witness, admission := connection_lifetime_create(s, true)
 
@@ -1621,21 +1614,13 @@ receive_stream_failure :: proc(
 }
 
 receive_runtime :: proc(s: ^Connection_State, handle: Stream_Handle) -> ^Stream_Runtime {
-	if _, found := stream_map_get(&s._streams, handle); !found {
+	slot := stream_map_slot(&s._streams, handle)
+
+	if slot == nil || slot.runtime._handle != handle {
 		return nil
 	}
 
-	if u64(handle.slot) >= u64(len(s._runtime)) {
-		return nil
-	}
-
-	runtime := s._runtime[handle.slot]
-
-	if runtime == nil || runtime._handle != handle {
-		return nil
-	}
-
-	return runtime
+	return &slot.runtime
 }
 
 receive_header_input_drop :: proc(s: ^Connection_State) {
@@ -2559,7 +2544,7 @@ control_settings_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 
 			index := s._streams._index[tx.runtime_at]
 			tx.runtime_at += 1
-			runtime := s._runtime[index]
+			runtime := connection_runtime(s, index)
 
 			if runtime._handle == (Stream_Handle{}) {
 				continue
@@ -2853,8 +2838,10 @@ control_stream_due :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) -> bo
 }
 
 control_held_stream :: proc(s: ^Connection_State) -> ^Stream_Runtime {
-	for runtime in s._runtime {
-		if runtime == nil || runtime._receive_held <= 0 || !control_stream_due(s, runtime) {
+	for number in s._streams._index[:s._streams._occupied] {
+		runtime := connection_runtime(s, number)
+
+		if runtime._receive_held <= 0 || !control_stream_due(s, runtime) {
 			continue
 		}
 

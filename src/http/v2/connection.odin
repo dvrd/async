@@ -1,5 +1,6 @@
 package http2
 
+import "base:intrinsics"
 import "core:mem"
 import "shared:async/budget"
 import "shared:async/http/hpack"
@@ -54,7 +55,6 @@ Connection_State :: struct {
 	_config:         Resolved_Config,
 	_options:        Resolved_Engine_Options,
 	_streams:        Stream_Map,
-	_runtime:        []^Stream_Runtime,
 	_metadata_refused: bool,
 	_encoder:        hpack.Encoder,
 	_decoder:        hpack.Decoder,
@@ -89,6 +89,7 @@ Connection_Stats :: struct {
 	owner_id:                                                            u64,
 	role:                                                                Role,
 	metadata_capacity, max_stream_capacity, header_sections, data_slots: int,
+	metadata_free:                                                       int,
 	hpack_table_target, protocol_table_capacity:                         u32,
 	control_frame_bytes, output_capacity, output_count, output_bytes:    int,
 	output_borrowed:                                                     bool,
@@ -277,13 +278,14 @@ connection_state_init :: proc(s: ^Connection_State) -> Error {
 
 	if error := stream_map_init(
 		&s._streams,
-		{ config.role, 0, config.limits.streams, config.limits.reserved_streams },
+		{
+			config.role,
+			config.initial_stream_capacity,
+			config.limits.streams,
+			config.limits.reserved_streams,
+		},
 		allocator,
 	); error != nil {
-		return error
-	}
-
-	if error := connection_runtime_reserve(s, config.initial_stream_capacity); error != nil {
 		return error
 	}
 
@@ -392,82 +394,49 @@ connection_reserve_streams :: proc(c: ^Connection, capacity: int) -> Error {
 		return .Invalid_State
 	}
 
+	if capacity > c._state._options.max_stream_capacity {
+		return HTTP2_Error.Invalid_Config
+	}
+
 	c._busy = true
-	error := connection_runtime_reserve(c._state, capacity)
+	error := stream_map_reserve(&c._state._streams, capacity)
 	c._busy = false
 
 	return error
 }
 
-connection_runtime_reserve :: proc(s: ^Connection_State, capacity: int) -> Error {
-	if capacity < 0 || capacity > s._options.max_stream_capacity {
-		return HTTP2_Error.Invalid_Config
-	}
+connection_runtime :: #force_inline proc(s: ^Connection_State, slot: u32) -> ^Stream_Runtime {
+	return &s._streams._slots[slot].runtime
+}
 
-	old := s._runtime
+connection_runtime_open :: proc(
+	s: ^Connection_State,
+	handle: Stream_Handle,
+	receive_window: u32,
+) -> ^Stream_Runtime {
+	runtime := connection_runtime(s, handle.slot)
+	assert(runtime._handle == (Stream_Handle{}) && runtime._send_queue._self == nil)
+	runtime._handle = handle
+	runtime._send_window = i64(s._peer.initial_window_size)
+	runtime._receive_window = i64(receive_window)
+	limits := &s._config.limits
+	owned_queue_init(
+		&runtime._send_queue,
+		limits.body_chunks,
+		limits.retained_body_bytes,
+		&s._resources,
+	)
 
-	if capacity <= len(old) {
-		return {}
-	}
+	return runtime
+}
 
-	next, allocation := stream_metadata_allocate(^Stream_Runtime, capacity, s._allocator)
-
-	if allocation != nil {
-		return allocation
-	}
-
-	copy(next, old)
-	created := len(old)
-	failure: Error
-
-	for i in len(old) ..< capacity {
-		cell, cell_allocation := stream_metadata_allocate(Stream_Runtime, 1, s._allocator)
-
-		if cell_allocation != nil {
-			failure = cell_allocation
-
-			break
-		}
-
-		runtime := &cell[0]
-
-		if error := owned_queue_init(
-			&runtime._send_queue,
-			s._config.limits.body_chunks,
-			s._config.limits.retained_body_bytes,
-			s._config.scope,
-			s._allocator,
-			on_demand = true,
-		); error != nil {
-			delete(cell, s._allocator)
-			failure = error
-			break
-		}
-
-		runtime._send_window, runtime._receive_window = INITIAL_WINDOW_SIZE, INITIAL_WINDOW_SIZE
-		runtime._receive_held = 0
-		runtime._receive_grown = 0
-		next[i] = runtime
-		created += 1
-	}
-
-	if failure == nil {
-		failure = stream_map_reserve(&s._streams, capacity)
-	}
-
-	if failure != nil {
-		for runtime in next[len(old):created] {
-			connection_runtime_destroy(s, runtime)
-		}
-
-		delete(next, s._allocator)
-		return failure
-	}
-
-	s._runtime = next
-	delete(old, s._allocator)
-
-	return {}
+connection_runtime_close :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) {
+	lifetime := runtime._lifetime
+	runtime._lifetime = nil
+	owned_queue_destroy(&runtime._send_queue)
+	receive_buffer_destroy(&runtime._receive_buffer, s._stream_allocator)
+	stream_lifetime_release(&lifetime)
+	lifecycle_runtime_destroy(runtime)
 }
 
 connection_refuse_growth :: proc(c: ^Connection) -> bool {
@@ -479,82 +448,16 @@ connection_refuse_growth :: proc(c: ^Connection) -> bool {
 	return true
 }
 
-CONNECTION_TRIM_KEEP :: 16
-
 connection_trim :: proc(c: ^Connection) -> bool {
 	if !connection_valid(c) || c._busy {
 		return false
 	}
 
 	c._busy = true
-	trimmed := connection_runtime_trim(c._state)
+	trimmed := stream_map_trim(&c._state._streams)
 	c._busy = false
 
 	return trimmed
-}
-
-connection_runtime_trim :: proc(s: ^Connection_State) -> bool {
-	keep := s._config.initial_stream_capacity
-
-	if len(s._runtime) <= keep || keep > CONNECTION_TRIM_KEEP || !stream_map_idle(&s._streams) {
-		return false
-	}
-
-	for runtime in s._runtime {
-		if !connection_runtime_quiet(runtime) {
-			return false
-		}
-	}
-
-	kept: [CONNECTION_TRIM_KEEP]^Stream_Runtime
-	copy(kept[:keep], s._runtime[:keep])
-
-	for runtime in s._runtime[keep:] {
-		connection_runtime_destroy(s, runtime)
-	}
-
-	delete(s._runtime, s._allocator)
-	s._runtime = nil
-	stream_map_release(&s._streams)
-	next, allocation := stream_metadata_allocate(^Stream_Runtime, keep, s._allocator)
-
-	if allocation == nil && stream_map_reserve(&s._streams, keep) == nil {
-		copy(next, kept[:keep])
-		s._runtime = next
-		return true
-	}
-
-	delete(next, s._allocator)
-
-	for runtime in kept[:keep] {
-		connection_runtime_destroy(s, runtime)
-	}
-
-	return true
-}
-
-connection_runtime_quiet :: proc(runtime: ^Stream_Runtime) -> bool {
-	return(
-		runtime._lifetime == nil &&
-		runtime._lifecycle.command_lifetime == nil &&
-		runtime._lifecycle.retirement == nil &&
-		runtime._send_queue._count == 0 &&
-		runtime._receive_buffer._bytes == 0 \
-	)
-}
-
-connection_runtime_destroy :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) {
-	if runtime == nil {
-		return
-	}
-
-	lifetime := runtime._lifetime
-	runtime._lifetime = nil
-	owned_queue_destroy(&runtime._send_queue)
-	receive_buffer_destroy(&runtime._receive_buffer, s._stream_allocator)
-	stream_lifetime_release(&lifetime)
-	lifecycle_runtime_destroy(runtime)
-	free(runtime, s._allocator)
 }
 
 connection_stats :: proc(c: ^Connection) -> (Connection_Stats, bool) {
@@ -579,7 +482,8 @@ connection_stats :: proc(c: ^Connection) -> (Connection_Stats, bool) {
 	return {
 			owner_id = map_stats.owner_id,
 			role = s._config.role,
-			metadata_capacity = len(s._runtime),
+			metadata_capacity = map_stats.capacity,
+			metadata_free = s._streams._free_count,
 			max_stream_capacity = s._options.max_stream_capacity,
 			header_sections = s._options.header_sections,
 			data_slots = 0,
@@ -636,11 +540,12 @@ connection_state_destroy :: proc(s: ^Connection_State) {
 	sink_destroy(&s._sink)
 	detached_pool_release(&s._pool)
 
-	for runtime in s._runtime {
-		connection_runtime_destroy(s, runtime)
+	for slot in s._streams._slots {
+		if slot != nil {
+			connection_runtime_close(s, &slot.runtime)
+		}
 	}
 
-	delete(s._runtime, allocator)
 	send_pool_release(&s._send._pool)
 	s._pairs = nil
 	lifetime_pool_release(&s._cells)
@@ -1235,7 +1140,7 @@ Stream_Action :: enum {
 	Receive_Promise,
 }
 
-Stream_Close_Reason :: enum {
+Stream_Close_Reason :: enum u8 {
 	None,
 	End_Stream,
 	Local_Reset,
@@ -1455,22 +1360,34 @@ Stream_Place :: enum u8 {
 }
 
 Stream_Slot :: struct {
-	info:              Stream_Info,
-	generation:        u64,
-	occupied, retired: bool,
-	place:             Stream_Place,
+	info:       Stream_Info,
+	place:      Stream_Place,
+	generation: u64,
+	runtime:    Stream_Runtime,
+}
+
+Stream_Mark :: struct {
+	slot, id: u32,
+}
+
+Stream_Arrays :: struct {
+	slots:        []^Stream_Slot,
+	free:         []u64,
+	index, sweep: []u32,
+	fresh:        []Stream_Mark,
 }
 
 Stream_Map :: struct {
 	_self:                         ^Stream_Map,
 	_owner_id:                     u64,
-	_slots:                        []Stream_Slot,
-	_index, _free:                 []u32,
-	_free_count:                   int,
+	_slots:                        []^Stream_Slot,
+	_free:                         []u64,
+	_free_count, _free_from:       int,
+	_index:                        []u32,
 	_closed_count:                 int,
 	_sweep:                        []u32,
 	_sweep_count:                  int,
-	_fresh:                        []Stream_Handle,
+	_fresh:                        []Stream_Mark,
 	_fresh_count:                  int,
 	_off_sweep:                    int,
 	_allocator:                    mem.Allocator,
@@ -1479,13 +1396,13 @@ Stream_Map :: struct {
 	_local_active, _remote_active: int,
 	_last_local, _last_remote:     u32,
 	_completed:                    u64,
-	_generation_floor:             u64,
 	_opened:                       u64,
 	_remote_opened:                [STREAM_REMOTE_WINDOW / 64]u64,
 	_remote_refused:               [STREAM_REMOTE_WINDOW / 64]u64,
 }
 
 STREAM_REMOTE_WINDOW :: 1024
+STREAM_SLOTS_KEPT :: 16
 
 Stream_Record :: enum {
 	Unknown,
@@ -1515,76 +1432,28 @@ stream_map_init :: proc(
 	if config.max_reserved > MAX_LOCAL_ITEMS { return HTTP2_Error.Invalid_Config }
 	if allocator.procedure == nil { return HTTP2_Error.Invalid_Config }
 
-	slots, ae := stream_metadata_allocate(Stream_Slot, config.initial_capacity, allocator)
-
-	if ae != nil {
-		return ae
-	}
-
-	index, ie := stream_metadata_allocate(u32, config.initial_capacity, allocator)
-
-	if ie != nil {
-		delete(slots, allocator)
-		return ie
-	}
-
-	free, fe := stream_metadata_allocate(u32, config.initial_capacity, allocator)
-
-	if fe != nil {
-		delete(index, allocator)
-		delete(slots, allocator)
-		return fe
-	}
-
-	sweep, se := stream_metadata_allocate(u32, config.initial_capacity, allocator)
-
-	if se != nil {
-		delete(free, allocator)
-		delete(index, allocator)
-		delete(slots, allocator)
-		return se
-	}
-
-	fresh, re := stream_metadata_allocate(Stream_Handle, config.initial_capacity, allocator)
-
-	if re != nil {
-		delete(sweep, allocator)
-		delete(free, allocator)
-		delete(index, allocator)
-		delete(slots, allocator)
-		return re
-	}
-
-	for i in 0 ..< len(free) {
-		free[i] = u32(len(free) - 1 - i)
-	}
-
 	sync.mutex_lock(&stream_owner_mutex)
 
 	if stream_owner_serial == max(u64) {
 		sync.mutex_unlock(&stream_owner_mutex)
-		delete(fresh, allocator)
-		delete(sweep, allocator)
-		delete(free, allocator)
-		delete(index, allocator)
-		delete(slots, allocator)
 		return HTTP2_Error.Limit_Exceeded
 	}
 
 	stream_owner_serial += 1
 	owner := stream_owner_serial
 	sync.mutex_unlock(&stream_owner_mutex)
-	registry^ = {
-		_self       = registry,
-		_owner_id   = owner,
-		_slots      = slots,
-		_index      = index,
-		_free       = free,
-		_free_count = len(free),
-		_sweep      = sweep,
-		_fresh      = fresh,
-		_allocator  = allocator,
-		_config     = config,
+	registry^ = { _self = registry, _owner_id = owner, _allocator = allocator, _config = config }
+
+	if refused := stream_map_resize(registry, config.initial_capacity); refused != nil {
+		registry^ = {}
+		return refused
+	}
+
+	for number in 0 ..< config.initial_capacity {
+		if !stream_map_slot_make(registry, u32(number)) {
+			stream_map_destroy(registry)
+			return mem.Allocator_Error.Out_Of_Memory
+		}
 	}
 
 	return {}
@@ -1595,15 +1464,62 @@ stream_map_destroy :: proc(registry: ^Stream_Map) {
 		return
 	}
 
-	slots, index, free, allocator := registry._slots, registry._index, registry._free,
-		registry._allocator
-	sweep, fresh := registry._sweep, registry._fresh
+	arrays, allocator := stream_map_arrays(registry), registry._allocator
 	registry^ = {}
-	delete(fresh, allocator)
-	delete(sweep, allocator)
-	delete(free, allocator)
-	delete(index, allocator)
-	delete(slots, allocator)
+
+	for slot in arrays.slots {
+		free(slot, allocator)
+	}
+
+	stream_arrays_free(arrays, allocator)
+}
+
+stream_arrays_make :: proc(
+	capacity: int,
+	allocator: mem.Allocator,
+) -> (arrays: Stream_Arrays, error: mem.Allocator_Error) {
+	arrays.slots, error = stream_metadata_allocate(^Stream_Slot, capacity, allocator)
+
+	if error == nil {
+		arrays.free, error = stream_metadata_allocate(u64, (capacity + 63) / 64, allocator)
+	}
+
+	if error == nil {
+		arrays.index, error = stream_metadata_allocate(u32, capacity, allocator)
+	}
+
+	if error == nil {
+		arrays.sweep, error = stream_metadata_allocate(u32, capacity, allocator)
+	}
+
+	if error == nil {
+		arrays.fresh, error = stream_metadata_allocate(Stream_Mark, capacity, allocator)
+	}
+
+	if error != nil {
+		stream_arrays_free(arrays, allocator)
+		return {}, error
+	}
+
+	return arrays, nil
+}
+
+stream_arrays_free :: proc(arrays: Stream_Arrays, allocator: mem.Allocator) {
+	delete(arrays.fresh, allocator)
+	delete(arrays.sweep, allocator)
+	delete(arrays.index, allocator)
+	delete(arrays.free, allocator)
+	delete(arrays.slots, allocator)
+}
+
+stream_map_arrays :: proc(registry: ^Stream_Map) -> Stream_Arrays {
+	return {
+		slots = registry._slots,
+		free  = registry._free,
+		index = registry._index,
+		sweep = registry._sweep,
+		fresh = registry._fresh,
+	}
 }
 
 stream_map_reserve :: proc(registry: ^Stream_Map, capacity: int) -> Error {
@@ -1619,71 +1535,40 @@ stream_map_reserve :: proc(registry: ^Stream_Map, capacity: int) -> Error {
 		return {}
 	}
 
-	allocator := registry._allocator
-	next, ae := stream_metadata_allocate(Stream_Slot, capacity, allocator)
-
-	if ae != nil {
-		return ae
+	if refused := stream_map_resize(registry, capacity); refused != nil {
+		return refused
 	}
-
-	index, ie := stream_metadata_allocate(u32, capacity, allocator)
-
-	if ie != nil {
-		delete(next, allocator)
-		return ie
-	}
-
-	free, fe := stream_metadata_allocate(u32, capacity, allocator)
-
-	if fe != nil {
-		delete(index, allocator)
-		delete(next, allocator)
-		return fe
-	}
-
-	sweep, se := stream_metadata_allocate(u32, capacity, allocator)
-
-	if se != nil {
-		delete(free, allocator)
-		delete(index, allocator)
-		delete(next, allocator)
-		return se
-	}
-
-	fresh, re := stream_metadata_allocate(Stream_Handle, capacity, allocator)
-
-	if re != nil {
-		delete(sweep, allocator)
-		delete(free, allocator)
-		delete(index, allocator)
-		delete(next, allocator)
-		return re
-	}
-
-	copy(next, registry._slots)
-	copy(index, registry._index[:registry._occupied])
-	copy(free, registry._free[:registry._free_count])
-	copy(sweep, registry._sweep[:registry._sweep_count])
-	copy(fresh, registry._fresh[:registry._fresh_count])
-	old_capacity := len(registry._slots)
-
-	for i in old_capacity ..< capacity {
-		free[registry._free_count + capacity - 1 - i] = u32(i)
-		next[i].generation = registry._generation_floor
-	}
-
-	old_slots, old_index, old_free := registry._slots, registry._index, registry._free
-	old_sweep, old_fresh := registry._sweep, registry._fresh
-	registry._slots, registry._index, registry._free = next, index, free
-	registry._sweep, registry._fresh = sweep, fresh
-	registry._free_count += capacity - old_capacity
-	delete(old_fresh, allocator)
-	delete(old_sweep, allocator)
-	delete(old_free, allocator)
-	delete(old_index, allocator)
-	delete(old_slots, allocator)
 
 	return {}
+}
+
+stream_map_resize :: proc(registry: ^Stream_Map, capacity: int) -> mem.Allocator_Error {
+	assert(capacity >= registry._occupied)
+	allocator := registry._allocator
+	next, refused := stream_arrays_make(capacity, allocator)
+
+	if refused != nil {
+		return refused
+	}
+
+	old := stream_map_arrays(registry)
+	copy(next.slots, old.slots)
+	copy(next.index, old.index[:registry._occupied])
+	copy(next.sweep, old.sweep[:registry._sweep_count])
+	copy(next.fresh, old.fresh[:registry._fresh_count])
+
+	for slot, number in next.slots {
+		if slot == nil || slot.info.id == 0 {
+			next.free[number / 64] |= 1 << uint(number % 64)
+		}
+	}
+
+	registry._slots, registry._free, registry._index = next.slots, next.free, next.index
+	registry._sweep, registry._fresh = next.sweep, next.fresh
+	registry._free_count, registry._free_from = capacity - registry._occupied, 0
+	stream_arrays_free(old, allocator)
+
+	return nil
 }
 
 stream_map_idle :: proc(registry: ^Stream_Map) -> bool {
@@ -1695,24 +1580,23 @@ stream_map_idle :: proc(registry: ^Stream_Map) -> bool {
 	)
 }
 
-stream_map_release :: proc(registry: ^Stream_Map) {
-	assert(stream_map_idle(registry))
-	floor := registry._generation_floor
-
-	for slot in registry._slots {
-		floor = max(floor, slot.generation)
+stream_map_trim :: proc(registry: ^Stream_Map) -> bool {
+	if !stream_map_idle(registry) {
+		return false
 	}
 
-	allocator := registry._allocator
-	delete(registry._fresh, allocator)
-	delete(registry._sweep, allocator)
-	delete(registry._free, allocator)
-	delete(registry._index, allocator)
-	delete(registry._slots, allocator)
-	registry._slots, registry._index, registry._free = nil, nil, nil
-	registry._sweep, registry._fresh = nil, nil
-	registry._free_count = 0
-	registry._generation_floor = floor
+	first := registry._config.initial_capacity
+
+	for &slot in registry._slots[first:] {
+		free(slot, registry._allocator)
+		slot = nil
+	}
+
+	if len(registry._slots) <= max(first, STREAM_SLOTS_KEPT) {
+		return false
+	}
+
+	return stream_map_resize(registry, first) == nil
 }
 
 stream_map_stats :: proc(registry: ^Stream_Map) -> (Stream_Map_Stats, bool) {
@@ -1770,9 +1654,8 @@ stream_map_find :: proc(registry: ^Stream_Map, id: u32) -> (Stream_Handle, bool)
 	}
 
 	i := registry._index[position]
-	slot := &registry._slots[i]
 
-	return { registry._owner_id, i, slot.generation, id }, true
+	return { registry._owner_id, i, registry._slots[i].generation, id }, true
 }
 
 stream_map_state :: proc(registry: ^Stream_Map, id: u32) -> (Stream_State, bool) {
@@ -2023,7 +1906,7 @@ stream_map_step :: proc(
 		registry._closed_count += 1
 
 		if slot.info.close_reason == .End_Stream && registry._fresh_count < len(registry._fresh) {
-			registry._fresh[registry._fresh_count] = handle
+			registry._fresh[registry._fresh_count] = { handle.slot, handle.stream_id }
 			registry._fresh_count += 1
 			slot.place = .Fresh
 		} else {
@@ -2077,16 +1960,7 @@ stream_map_reap :: proc(registry: ^Stream_Map, handle: Stream_Handle) -> Error {
 		registry._off_sweep -= 1
 	}
 
-	slot.occupied = false
-	slot.place = .Open
-	slot.info = {}
-
-	if slot.generation == max(u64) {
-		slot.retired = true
-	} else {
-		registry._free[registry._free_count] = handle.slot
-		registry._free_count += 1
-	}
+	stream_map_slot_leave(registry, handle.slot)
 
 	return {}
 }
@@ -2121,53 +1995,39 @@ stream_map_admit :: proc(
 	id: u32,
 	state: Stream_State,
 ) -> (Stream_Handle, Error) {
-	if !stream_map_room(registry, id, state) {
+	if !stream_map_room(registry, id, state) || !stream_map_slot_usable(registry) {
 		return {}, HTTP2_Error.Limit_Exceeded
 	}
 
-	for registry._free_count > 0 {
-		i := registry._free[registry._free_count - 1]
-		registry._free_count -= 1
-		slot := &registry._slots[i]
+	number := stream_map_free_first(registry)
+	registry._free[number / 64] &~= 1 << (number % 64)
+	registry._free_count -= 1
+	position, _ := stream_map_index(registry, id)
+	copy(
+		registry._index[position + 1:registry._occupied + 1],
+		registry._index[position:registry._occupied],
+	)
+	registry._index[position] = number
+	registry._occupied += 1
+	registry._opened += 1
+	slot := registry._slots[number]
+	slot.generation = registry._opened
+	slot.info = { id = id, state = state }
 
-		if slot.generation == max(u64) {
-			slot.retired = true
-			continue
-		}
+	if stream_active(state) {
+		registry._active += 1
 
-		position, _ := stream_map_index(registry, id)
-		copy(
-			registry._index[position + 1:registry._occupied + 1],
-			registry._index[position:registry._occupied],
-		)
-		registry._index[position] = i
-		slot.generation += 1
-		slot.info = {
-			id    = id,
-			state = state,
-		}
-
-		slot.occupied = true
-		registry._occupied += 1
-		registry._opened += 1
-
-		if stream_active(state) {
-			registry._active += 1
-
-			if (id & 1 == 1) == (registry._config.role == .Client) {
-				registry._local_active += 1
-			} else {
-				registry._remote_active += 1
-			}
-
+		if (id & 1 == 1) == (registry._config.role == .Client) {
+			registry._local_active += 1
 		} else {
-			registry._reserved += 1
+			registry._remote_active += 1
 		}
 
-		return { registry._owner_id, i, slot.generation, id }, {}
+	} else {
+		registry._reserved += 1
 	}
 
-	return {}, HTTP2_Error.Limit_Exceeded
+	return { registry._owner_id, number, slot.generation, id }, {}
 }
 
 stream_map_valid :: proc(registry: ^Stream_Map) -> bool {
@@ -2180,23 +2040,62 @@ stream_map_slot :: proc(registry: ^Stream_Map, handle: Stream_Handle) -> ^Stream
 	if handle.stream_id == 0 { return nil }
 	if u64(handle.slot) >= u64(len(registry._slots)) { return nil }
 
-	slot := &registry._slots[handle.slot]
+	slot := registry._slots[handle.slot]
 
-	if !slot.occupied || slot.generation != handle.generation || slot.info.id != handle.stream_id {
-		return nil
-	}
+	if slot == nil { return nil }
+	if slot.generation != handle.generation { return nil }
+	if slot.info.id != handle.stream_id { return nil }
 
 	return slot
 }
 
 stream_map_slot_usable :: proc(registry: ^Stream_Map) -> bool {
-	for i in 0 ..< registry._free_count {
-		if registry._slots[registry._free[i]].generation < max(u64) {
-			return true
-		}
+	if registry._free_count == 0 {
+		return false
 	}
 
-	return false
+	return stream_map_slot_make(registry, stream_map_free_first(registry))
+}
+
+stream_map_free_first :: proc(registry: ^Stream_Map) -> u32 {
+	assert(registry._free_count > 0)
+
+	for registry._free[registry._free_from] == 0 {
+		registry._free_from += 1
+	}
+
+	word := registry._free[registry._free_from]
+
+	return u32(64 * registry._free_from) + u32(intrinsics.count_trailing_zeros(word))
+}
+
+stream_map_slot_make :: proc(registry: ^Stream_Map, number: u32) -> bool {
+	if registry._slots[number] != nil {
+		return true
+	}
+
+	made, refused := stream_metadata_allocate(Stream_Slot, 1, registry._allocator)
+
+	if refused != nil {
+		return false
+	}
+
+	registry._slots[number] = &made[0]
+	return true
+}
+
+stream_map_slot_leave :: proc(registry: ^Stream_Map, number: u32) {
+	if int(number) < registry._config.initial_capacity {
+		registry._slots[number]^ = {}
+	} else {
+		free(registry._slots[number], registry._allocator)
+		registry._slots[number] = nil
+	}
+
+	word := int(number / 64)
+	registry._free[word] |= 1 << (number % 64)
+	registry._free_count += 1
+	registry._free_from = min(registry._free_from, word)
 }
 
 stream_map_sweep_position :: proc(registry: ^Stream_Map, id: u32) -> (int, bool) {

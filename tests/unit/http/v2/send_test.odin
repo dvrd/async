@@ -440,9 +440,9 @@ h2_related_output_ownership :: proc(t: ^testing.T) {
 			test_send_output(t, c, &tape)
 		}
 
-		primary, retained := stream_lifetime_retain(c._state._runtime[primary_handle.slot]._lifetime)
+		primary, retained := stream_lifetime_retain(connection_runtime(c._state, primary_handle.slot)._lifetime)
 		assert(retained == nil)
-		related, retained2 := stream_lifetime_retain(c._state._runtime[related_handle.slot]._lifetime)
+		related, retained2 := stream_lifetime_retain(connection_runtime(c._state, related_handle.slot)._lifetime)
 		assert(retained2 == nil)
 		d := Foundation_Wire_Disposal{c, a, root, 1 if shared else 2, 0}
 		storage := make([]u8, 17, a)
@@ -1027,7 +1027,7 @@ h2_send_empty_end_debt :: proc(t: ^testing.T) {
 	capture: Test_Receive_Capture
 	received := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
 	assert(received.error == nil)
-	testing.expect_value(t, c._state._runtime[stream.slot]._send_window, i64(-1))
+	testing.expect_value(t, connection_runtime(c._state, stream.slot)._send_window, i64(-1))
 	source, allocation := owned_send_fixture(0)
 	assert(allocation)
 	assert(connection_send_data(&c, stream, &source, true) == nil)
@@ -2209,7 +2209,7 @@ h2_local_settings_split_credit :: proc(t: ^testing.T) {
 
 	handle, found := stream_map_find(&c._state._streams, 1)
 	assert(found)
-	testing.expect_value(t, c._state._runtime[handle.slot]._receive_window, i64(-3))
+	testing.expect_value(t, connection_runtime(c._state, handle.slot)._receive_window, i64(-3))
 	observed, checked := connection_barrier_observed(&c, barrier)
 	testing.expect(t, checked == nil && observed)
 	tape.n += copy(tape.bytes[tape.n:], held.bytes)
@@ -2222,7 +2222,7 @@ h2_local_settings_split_credit :: proc(t: ^testing.T) {
 	credits.output_n = copy(credits.output[:], tape.bytes[:tape.n])
 	testing.expect_value(t, test_receive_window_total(&credits, .Server, 0), u64(batch))
 	testing.expect_value(t, test_receive_window_total(&credits, .Server, 1), u64(3))
-	testing.expect_value(t, c._state._runtime[handle.slot]._receive_window, i64(0))
+	testing.expect_value(t, connection_runtime(c._state, handle.slot)._receive_window, i64(0))
 	testing.expect(t, connection_read_advance(&c, capture.data_stream, 1) != nil)
 	assert(connection_destroy(&c) == nil)
 }

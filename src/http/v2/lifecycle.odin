@@ -472,8 +472,8 @@ lifecycle_receipt_step :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) -
 }
 
 lifecycle_unread_any :: proc(s: ^Connection_State) -> bool {
-	for runtime in s._runtime {
-		if runtime != nil && runtime._receive_buffer._bytes > 0 {
+	for number in s._streams._index[:s._streams._occupied] {
+		if connection_runtime(s, number)._receive_buffer._bytes > 0 {
 			return true
 		}
 	}
@@ -554,7 +554,7 @@ lifecycle_resets_before_ack :: proc(s: ^Connection_State) -> bool {
 	}
 
 	for i in 0 ..< s._streams._occupied {
-		runtime := s._runtime[s._streams._index[i]]
+		runtime := connection_runtime(s, s._streams._index[i])
 		reset := &runtime._lifecycle.reset
 
 		if runtime._handle == (Stream_Handle{}) { continue }
@@ -599,7 +599,7 @@ lifecycle_command_turn :: proc(s: ^Connection_State) -> bool {
 	}
 
 	for i in 0 ..< s._streams._occupied {
-		runtime := s._runtime[s._streams._index[i]]
+		runtime := connection_runtime(s, s._streams._index[i])
 		life := &runtime._lifecycle
 
 		if runtime._handle == (Stream_Handle{}) || !life.mandatory_hold {
@@ -939,16 +939,17 @@ lifecycle_retire_closed :: proc(s: ^Connection_State) -> u32 {
 	taken := 0
 	work: u32
 
-	for handle in registry._fresh[:registry._fresh_count] {
-		slot := stream_map_slot(registry, handle)
+	for mark in registry._fresh[:registry._fresh_count] {
+		slot := registry._slots[mark.slot]
 
-		if slot == nil {
+		if slot == nil || slot.info.id != mark.id {
 			taken += 1
 			s._lifecycle.retire_visits += 1
 			continue
 		}
 
 		assert(slot.place == .Fresh)
+		handle := Stream_Handle{ registry._owner_id, mark.slot, slot.generation, mark.id }
 
 		if lifecycle_disposal_full(s) {
 			break
@@ -1092,7 +1093,7 @@ lifecycle_check_settled :: proc(s: ^Connection_State) {
 			listed := false
 
 			for fresh in registry._fresh[:registry._fresh_count] {
-				if fresh == handle {
+				if fresh == { index, slot.info.id } {
 					listed = true
 					break
 				}
@@ -1922,21 +1923,11 @@ connection_reap :: proc(c: ^Connection, handle: Stream_Handle) -> Error {
 		assert(grace_error == nil)
 	}
 
+	witness := life.retirement
+	life.retirement = nil
+	connection_runtime_close(s, runtime)
 	error := stream_map_reap(&s._streams, handle)
 	assert(error == nil)
-	witness := life.retirement
-	runtime._lifecycle = {}
-	runtime._promise = {}
-	runtime._handle = {}
-	runtime._send = {}
-	runtime._send_message = {}
-	runtime._receive_message = {}
-	runtime._send_window = 0
-	runtime._receive_window = 0
-	_ = receive_buffer_clear(s, &runtime._receive_buffer)
-	_ = owned_queue_trim(&runtime._send_queue)
-	runtime._receive_held = 0
-	runtime._receive_grown = 0
 	s._send.wake = true
 	c._busy = false
 	stream_retirement_release(&witness)
@@ -2999,12 +2990,12 @@ owned_buffer_destroy :: proc(buffer: ^Owned_Buffer) {
 
 Owned_Queue :: struct {
 	_self:                              ^Owned_Queue,
-	_resources:                         Resources,
+	_resources:                         ^Resources,
 	_slots:                             []Owned_Buffer,
-	_first:                             []Owned_Buffer,
 	_head, _count, _bytes, _byte_limit: int,
 	_capacity:                          int,
 	_closed:                            bool,
+	_first:                             [OWNED_QUEUE_FIRST_SLOTS]Owned_Buffer,
 }
 
 OWNED_QUEUE_FIRST_SLOTS :: 2
@@ -3012,46 +3003,21 @@ OWNED_QUEUE_FIRST_SLOTS :: 2
 owned_queue_init :: proc(
 	queue: ^Owned_Queue,
 	capacity, byte_limit: int,
-	scope: budget.Scope = {},
-	allocator := context.allocator,
-	on_demand := false,
-) -> Error {
-	if queue == nil { return HTTP2_Error.Invalid_Config }
-	if queue._self != nil { return HTTP2_Error.Invalid_Config }
-	if capacity < 0 { return HTTP2_Error.Invalid_Config }
-	if capacity > MAX_LOCAL_ITEMS { return HTTP2_Error.Invalid_Config }
-	if byte_limit < 0 { return HTTP2_Error.Invalid_Config }
-	if byte_limit > MAX_LOCAL_BYTES { return HTTP2_Error.Invalid_Config }
-
-	if error := resources_init(&queue._resources, scope, allocator); error != nil {
-		return error
-	}
-
-	length := min(capacity, OWNED_QUEUE_FIRST_SLOTS) if on_demand else capacity
-	slots, allocation := stream_metadata_allocate(Owned_Buffer, length, queue._resources._allocator)
-
-	if allocation != nil {
-		resources_destroy(&queue._resources)
-		return allocation
-	}
-
+	resources: ^Resources,
+) {
+	assert(queue._self == nil && resources._self == resources)
+	assert(capacity >= 0 && capacity <= MAX_LOCAL_ITEMS)
+	assert(byte_limit >= 0 && byte_limit <= MAX_LOCAL_BYTES)
 	queue._self = queue
-	queue._slots, queue._first = slots, slots
+	queue._resources = resources
+	queue._slots = queue._first[:min(capacity, OWNED_QUEUE_FIRST_SLOTS)]
 	queue._capacity = capacity
 	queue._byte_limit = byte_limit
-	return {}
 }
 
-owned_queue_resize :: proc(queue: ^Owned_Queue, size: int) -> bool {
+owned_queue_grow :: proc(queue: ^Owned_Queue) -> bool {
 	old := queue._slots
-
-	if size <= len(queue._first) {
-		assert(queue._count == 0)
-		queue._slots, queue._head = queue._first, 0
-		owned_queue_release_grown(queue, old)
-		return true
-	}
-
+	size := min(queue._capacity, 2 * len(old))
 	slots, allocation := stream_metadata_allocate(Owned_Buffer, size, queue._resources._allocator)
 
 	if allocation != nil || slots == nil {
@@ -3062,29 +3028,20 @@ owned_queue_resize :: proc(queue: ^Owned_Queue, size: int) -> bool {
 		slots[i] = old[(queue._head + i) % len(old)]
 	}
 
+	grown := owned_queue_grown(queue)
 	queue._slots, queue._head = slots, 0
-	owned_queue_release_grown(queue, old)
+
+	if grown {
+		delete(old, queue._resources._allocator)
+	} else {
+		queue._first = {}
+	}
+
 	return true
 }
 
-owned_queue_release_grown :: proc(queue: ^Owned_Queue, slots: []Owned_Buffer) {
-	if len(slots) > 0 && raw_data(slots) != raw_data(queue._first) {
-		delete(slots, queue._resources._allocator)
-	}
-}
-
-owned_queue_trim :: proc(queue: ^Owned_Queue) -> bool {
-	if queue == nil || queue._self != queue || queue._count > 0 {
-		return false
-	}
-
-	first := min(queue._capacity, OWNED_QUEUE_FIRST_SLOTS)
-
-	if len(queue._slots) <= first {
-		return true
-	}
-
-	return owned_queue_resize(queue, first)
+owned_queue_grown :: proc(queue: ^Owned_Queue) -> bool {
+	return len(queue._slots) > OWNED_QUEUE_FIRST_SLOTS
 }
 
 owned_queue_submit :: proc(
@@ -3116,11 +3073,7 @@ owned_queue_submit :: proc(
 		return HTTP2_Error.Limit_Exceeded
 	}
 
-	if queue._count == len(queue._slots) &&
-	   !owned_queue_resize(
-		queue,
-		min(queue._capacity, max(OWNED_QUEUE_FIRST_SLOTS, 2 * len(queue._slots))),
-	) {
+	if queue._count == len(queue._slots) && !owned_queue_grow(queue) {
 		return HTTP2_Error.Limit_Exceeded
 	}
 
@@ -3168,25 +3121,25 @@ owned_queue_destroy :: proc(queue: ^Owned_Queue) {
 		return
 	}
 
-	slots, head, count := queue._slots, queue._head, queue._count
-	first := queue._first
-	allocator, binding, scope := queue._resources._allocator, queue._resources._binding,
-		queue._resources._scope
-	queue^ = {}
-	for offset in 0 ..< count {
-		owned_buffer_destroy(&slots[(head + offset) % len(slots)])
+	allocator := queue._resources._allocator
+	grown := owned_queue_grown(queue)
+
+	if queue._count == 0 && !grown {
+		queue^ = {}
+		return
 	}
 
-	if len(slots) > 0 && raw_data(slots) != raw_data(first) {
+	gone := queue^
+	queue^ = {}
+	slots := gone._slots if grown else gone._first[:]
+
+	for offset in 0 ..< gone._count {
+		owned_buffer_destroy(&slots[(gone._head + offset) % len(gone._slots)])
+	}
+
+	if grown {
 		delete(slots, allocator)
 	}
-
-	if len(first) > 0 {
-		delete(first, allocator)
-	}
-
-	budget.binding_release(&binding)
-	budget.release_scope(&scope)
 }
 
 owned_chunk_admit :: proc(

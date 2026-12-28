@@ -173,19 +173,13 @@ connection_open :: proc(
 	handle, encoded := send_header_group(s, {}, id, fields, end_stream, options, lifetime, &cleanup)
 
 	if encoded == nil {
-		runtime := s._runtime[handle.slot]
-		runtime._handle = handle
+		window := s._local_settings._acknowledged.initial_window_size
+		runtime := connection_runtime_open(s, handle, window)
 		runtime._output_frames = 1
 		runtime._lifetime = cleanup.base
 		cleanup.base = nil
 		runtime._lifecycle.retirement = cleanup.witness
 		cleanup.witness = nil
-		runtime._send = {}
-		runtime._promise = {}
-		runtime._send_window = i64(s._peer.initial_window_size)
-		runtime._receive_window = i64(s._local_settings._acknowledged.initial_window_size)
-		runtime._receive_held = 0
-		runtime._receive_grown = 0
 		runtime._send_message = message
 		runtime._receive_message = response
 		s._send.wake = true
@@ -1324,9 +1318,8 @@ output_next_stream :: proc(s: ^Connection_State) -> (Stream_Handle, ^Stream_Runt
 	index := registry._index[low]
 	slot := registry._slots[index]
 	handle := Stream_Handle{ registry._owner_id, index, slot.generation, slot.info.id }
-	assert(int(index) < len(s._runtime))
 
-	return handle, s._runtime[index]
+	return handle, &slot.runtime
 }
 
 output_sweep_result :: proc(

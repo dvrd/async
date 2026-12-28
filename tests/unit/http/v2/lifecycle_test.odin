@@ -652,9 +652,10 @@ h2_owned_queue_grows_on_demand :: proc(t: ^testing.T) {
 	allocator := ring_budget_allocator(&b)
 
 	q: Owned_Queue
-	testing.expect_value(t, owned_queue_init(&q, 5, 1000, {}, allocator, on_demand = true), nil)
+	resources: Resources
+	testing.expect_value(t, resources_init(&resources, {}, allocator), nil)
+	owned_queue_init(&q, 5, 1000, &resources)
 	testing.expect_value(t, len(q._slots), OWNED_QUEUE_FIRST_SLOTS)
-	first := b.track.current_memory_allocated
 
 	lengths := [5]int{2, 2, 2, 4, 4}
 	for i in 0 ..< 5 {
@@ -674,17 +675,14 @@ h2_owned_queue_grows_on_demand :: proc(t: ^testing.T) {
 	testing.expect_value(t, owned_queue_submit(&q, &extra), HTTP2_Error.Limit_Exceeded)
 	owned.destroy(&extra)
 
-	testing.expect(t, !owned_queue_trim(&q))
+	testing.expect_value(t, b.track.current_memory_allocated, i64(5 * size_of(Owned_Buffer)))
 	for want in 1 ..< 6 {
 		buffer, ok := owned_queue_take(&q)
 		testing.expect(t, ok && buffer.chunk.data[0] == u8(want), "taken in order")
 		owned_buffer_destroy(&buffer)
 	}
-	testing.expect(t, owned_queue_trim(&q))
-	testing.expect_value(t, len(q._slots), OWNED_QUEUE_FIRST_SLOTS)
-	testing.expect_value(t, b.track.current_memory_allocated, first)
-
 	owned_queue_destroy(&q)
+	resources_destroy(&resources)
 	testing.expect_value(t, b.track.current_memory_allocated, i64(0))
 	testing.expect_value(t, len(b.track.bad_free_array), 0)
 }
@@ -695,7 +693,9 @@ h2_owned_queue_refused_growth_is_a_full_queue :: proc(t: ^testing.T) {
 	mem.tracking_allocator_init(&b.track, rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&b.track)
 	q: Owned_Queue
-	testing.expect_value(t, owned_queue_init(&q, 8, 1000, {}, ring_budget_allocator(&b), on_demand = true), nil)
+	resources: Resources
+	testing.expect_value(t, resources_init(&resources, {}, ring_budget_allocator(&b)), nil)
+	owned_queue_init(&q, 8, 1000, &resources)
 	for i in 0 ..< 2 {
 		chunk := owned_test_chunk(u8(i))
 		testing.expect_value(t, owned_queue_submit(&q, &chunk), nil)
@@ -724,25 +724,35 @@ h2_owned_queue_refused_growth_is_a_full_queue :: proc(t: ^testing.T) {
 		owned_buffer_destroy(&taken)
 	}
 
-	b.refuse = true
-	testing.expect(t, owned_queue_trim(&q), "a trim goes back to the first ring without allocating")
-	testing.expect_value(t, len(q._slots), 2)
-	b.refuse = false
 	owned_queue_destroy(&q)
+	resources_destroy(&resources)
 	testing.expect_value(t, b.track.current_memory_allocated, i64(0))
 	testing.expect_value(t, len(b.track.bad_free_array), 0)
 }
 
 @(test)
-h2_owned_queue_refused_first_ring_fails_the_init :: proc(t: ^testing.T) {
+h2_owned_queue_holds_its_first_chunks_itself :: proc(t: ^testing.T) {
 	b: Ring_Budget
 	mem.tracking_allocator_init(&b.track, rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&b.track)
 	b.refuse = true
+	resources: Resources
+	testing.expect_value(t, resources_init(&resources, {}, ring_budget_allocator(&b)), nil)
 	q: Owned_Queue
-	testing.expect_value(t, owned_queue_init(&q, 4, 1000, {}, ring_budget_allocator(&b), on_demand = true), mem.Allocator_Error.Out_Of_Memory)
-	testing.expect(t, q._self == nil, "no queue")
+	owned_queue_init(&q, 4, 1000, &resources)
+
+	for i in 0 ..< OWNED_QUEUE_FIRST_SLOTS {
+		chunk := owned_test_chunk(u8(i))
+		testing.expect_value(t, owned_queue_submit(&q, &chunk), nil)
+	}
+
+	third := owned_test_chunk(2)
+	testing.expect_value(t, owned_queue_submit(&q, &third), HTTP2_Error.Limit_Exceeded)
+	owned.destroy(&third)
 	testing.expect_value(t, b.track.current_memory_allocated, i64(0))
+	owned_queue_destroy(&q)
+	resources_destroy(&resources)
+	testing.expect(t, mem.check_zero_ptr(&q, size_of(q)))
 }
 
 @(test)
@@ -1362,12 +1372,28 @@ h2_no_message_event_follows_a_reset :: proc(t: ^testing.T) {
 	_ = connection_destroy(&c)
 }
 
+owned_test_queue :: proc(
+	queue: ^Owned_Queue,
+	resources: ^Resources,
+	capacity, byte_limit: int,
+	scope: budget.Scope,
+) {
+	assert(resources_init(resources, scope, rt.heap_allocator()) == nil)
+	owned_queue_init(queue, capacity, byte_limit, resources)
+}
+
+owned_test_queue_end :: proc(queue: ^Owned_Queue, resources: ^Resources) {
+	owned_queue_destroy(queue)
+	resources_destroy(resources)
+}
+
 @(test)
 h2_owned_chunk_contract :: proc(t: ^testing.T) {
 	root, e := budget.create_root({bytes = 100000, streams = 1})
 	assert(e == .None)
 	q: Owned_Queue
-	testing.expect_value(t, owned_queue_init(&q, 2, 128, root, rt.heap_allocator()), nil)
+	resources: Resources
+	owned_test_queue(&q, &resources, 2, 128, root)
 	baseline, _ := budget.snapshot(root)
 	testing.expect_value(t, baseline.used.streams, u64(0))
 	chunk, ce := owned.allocate(96, rt.heap_allocator())
@@ -1385,7 +1411,7 @@ h2_owned_chunk_contract :: proc(t: ^testing.T) {
 	owned.destroy(&second)
 	buffer, ok := owned_queue_take(&q)
 	testing.expect(t, ok)
-	owned_queue_destroy(&q)
+	owned_test_queue_end(&q, &resources)
 	view, _ = budget.snapshot(root)
 	testing.expect_value(t, view.used.bytes, u64(96))
 	testing.expect_value(t, len(buffer.chunk.data), 1)
@@ -1393,12 +1419,12 @@ h2_owned_chunk_contract :: proc(t: ^testing.T) {
 	owned_buffer_destroy(&buffer)
 	view, _ = budget.snapshot(root)
 	testing.expect_value(t, view.used, budget.Usage{})
-	testing.expect_value(t, owned_queue_init(&q, 0, 0, root, rt.heap_allocator()), nil)
+	owned_test_queue(&q, &resources, 0, 0, root)
 	empty, ee := owned.allocate(0, rt.heap_allocator())
 	assert(ee == nil)
 	testing.expect_value(t, owned_queue_submit(&q, &empty), HTTP2_Error.Limit_Exceeded)
 	owned.destroy(&empty)
-	owned_queue_destroy(&q)
+	owned_test_queue_end(&q, &resources)
 	budget.release_scope(&root)
 }
 
@@ -1418,7 +1444,8 @@ h2_owned_managed_rebind :: proc(t: ^testing.T) {
 	chunk, ce := owned.take_slice(&data, allocator)
 	assert(ce == nil)
 	q: Owned_Queue
-	assert(owned_queue_init(&q, 1, 64, b, rt.heap_allocator()) == nil)
+	resources: Resources
+	owned_test_queue(&q, &resources, 1, 64, b)
 	before, _ := budget.snapshot(root)
 	testing.expect_value(t, owned_queue_submit(&q, &chunk), nil)
 	after, _ := budget.snapshot(root)
@@ -1431,7 +1458,7 @@ h2_owned_managed_rebind :: proc(t: ^testing.T) {
 	assert(ok)
 	owned_queue_close(&q)
 	testing.expect_value(t, owned_queue_submit(&q, &buffer.chunk), HTTP2_Error.Closed)
-	owned_queue_destroy(&q)
+	owned_test_queue_end(&q, &resources)
 	budget.binding_release(&binding)
 	budget.release_scope(&a)
 	budget.release_scope(&b)
@@ -1470,7 +1497,8 @@ h2_owned_reentrant_disposal :: proc(t: ^testing.T) {
 	root, e := budget.create_root({bytes = 100000})
 	assert(e == .None)
 	q: Owned_Queue
-	assert(owned_queue_init(&q, 2, 128, root, rt.heap_allocator()) == nil)
+	resources: Resources
+	owned_test_queue(&q, &resources, 2, 128, root)
 	state := Queue_Disposal {
 		queue = &q,
 		scope = root,
@@ -1486,6 +1514,7 @@ h2_owned_reentrant_disposal :: proc(t: ^testing.T) {
 
 	testing.expect(t, owned_queue_release(&q))
 	testing.expect_value(t, state.calls, 2)
+	resources_destroy(&resources)
 	view, _ := budget.snapshot(root)
 	testing.expect_value(t, view.used, budget.Usage{})
 	budget.release_scope(&root)
@@ -1496,7 +1525,8 @@ h2_owned_physical_owner_disposal :: proc(t: ^testing.T) {
 	root, e := budget.create_root({bytes = 100000})
 	assert(e == .None)
 	queue := new(Owned_Queue, rt.heap_allocator())
-	assert(owned_queue_init(queue, 2, 128, root, rt.heap_allocator()) == nil)
+	resources: Resources
+	owned_test_queue(queue, &resources, 2, 128, root)
 	state := Queue_Disposal {
 		queue      = queue,
 		scope      = root,
@@ -1513,6 +1543,7 @@ h2_owned_physical_owner_disposal :: proc(t: ^testing.T) {
 	testing.expect(t, owned_queue_release(queue))
 	testing.expect_value(t, state.calls, 2)
 	testing.expect(t, state.queue == nil)
+	resources_destroy(&resources)
 	view, _ := budget.snapshot(root)
 	testing.expect_value(t, view.used, budget.Usage{})
 	budget.release_scope(&root)
@@ -1540,21 +1571,22 @@ h2_owned_rejection_preserves_provenance :: proc(t: ^testing.T) {
 	assert(adopted == nil)
 	pointer := raw_data(chunk.storage)
 	q: Owned_Queue
-	assert(owned_queue_init(&q, 2, 1000, other_root, rt.heap_allocator()) == nil)
+	resources: Resources
+	owned_test_queue(&q, &resources, 2, 1000, other_root)
 	before, _ := budget.snapshot(root)
 	testing.expect_value(t, owned_queue_submit(&q, &chunk), budget.Scope_Error.Foreign_Root)
 	testing.expect_value(t, raw_data(chunk.storage), pointer)
 	after, _ := budget.snapshot(root)
 	testing.expect_value(t, after.used, before.used)
-	owned_queue_destroy(&q)
-	assert(owned_queue_init(&q, 2, 1000, b, rt.heap_allocator()) == nil)
+	owned_test_queue_end(&q, &resources)
+	owned_test_queue(&q, &resources, 2, 1000, b)
 	assert(budget.close(b) == .None)
 	testing.expect_value(t, owned_queue_submit(&q, &chunk), budget.Scope_Error.Closed)
 	testing.expect_value(t, raw_data(chunk.storage), pointer)
 	info, valid := budget.allocation_info(allocator, pointer)
 	testing.expect(t, valid && budget.same_scope(info.scope, a))
-	owned_queue_destroy(&q)
-	assert(owned_queue_init(&q, 2, 1000, root, rt.heap_allocator()) == nil)
+	owned_test_queue_end(&q, &resources)
+	owned_test_queue(&q, &resources, 2, 1000, root)
 	whole := chunk.storage
 	chunk.storage = whole[1:]
 	chunk.data = chunk.storage
@@ -1562,8 +1594,10 @@ h2_owned_rejection_preserves_provenance :: proc(t: ^testing.T) {
 	chunk.storage = whole
 	chunk.data = whole
 	owned.destroy(&chunk)
-	owned_queue_destroy(&q)
+	owned_test_queue_end(&q, &resources)
 }
+
+QUEUE_GRANT_WHOLE :: 3
 
 Queue_Grant_Fault :: struct {
 	mode:             int,
@@ -1624,7 +1658,7 @@ queue_grant_fault :: proc(
 }
 
 @(test)
-h2_owned_constructor_grants :: proc(t: ^testing.T) {
+h2_owned_queue_grows_only_into_a_whole_grant :: proc(t: ^testing.T) {
 	for managed in ([2]bool{false, true}) {
 		for mode in ([8]int{0, 1, 2, 4, 5, 6, 7, 8}) {
 			root: budget.Scope
@@ -1636,13 +1670,27 @@ h2_owned_constructor_grants :: proc(t: ^testing.T) {
 			}
 
 			fault := Queue_Grant_Fault {
+				mode = QUEUE_GRANT_WHOLE,
+			}
+
+			resources: Resources
+			testing.expect_value(t, resources_init(&resources, root, {queue_grant_fault, &fault}), nil)
+			queue: Owned_Queue
+			owned_queue_init(&queue, 8, 1000, &resources)
+
+			for i in 0 ..< OWNED_QUEUE_FIRST_SLOTS {
+				chunk := owned_test_chunk(u8(i))
+				testing.expect_value(t, owned_queue_submit(&queue, &chunk), nil)
+			}
+
+			fault = {
 				mode = mode,
 			}
 
-			queue: Owned_Queue
-			error := owned_queue_init(&queue, 2, 128, root, {queue_grant_fault, &fault})
-			testing.expect_value(t, error, mem.Allocator_Error.Out_Of_Memory)
-			testing.expect(t, queue._self == nil && queue._resources._self == nil)
+			chunk := owned_test_chunk(2)
+			testing.expect_value(t, owned_queue_submit(&queue, &chunk), HTTP2_Error.Limit_Exceeded)
+			owned.destroy(&chunk)
+			testing.expect(t, queue._count == OWNED_QUEUE_FIRST_SLOTS && !owned_queue_grown(&queue))
 			testing.expect(t, raw_data(fault.actual) == nil)
 
 			if mode != 7 {
@@ -1652,6 +1700,9 @@ h2_owned_constructor_grants :: proc(t: ^testing.T) {
 			if raw_data(fault.actual) != nil {
 				delete(fault.actual, rt.heap_allocator())
 			}
+
+			fault.mode = QUEUE_GRANT_WHOLE
+			owned_test_queue_end(&queue, &resources)
 
 			if managed {
 				view, _ := budget.snapshot(root)
@@ -2218,8 +2269,8 @@ h2_send_pool_lends_a_grant_for_each_chunk_it_admits :: proc(t: ^testing.T) {
 	lifetime, opened := stream_lifetime_create(&resources)
 	assert(opened == nil)
 	full, open: Owned_Queue
-	assert(owned_queue_init(&full, 2, 1000, {}, rt.heap_allocator()) == nil)
-	assert(owned_queue_init(&open, 4, 1000, {}, rt.heap_allocator()) == nil)
+	owned_queue_init(&full, 2, 1000, &resources)
+	owned_queue_init(&open, 4, 1000, &resources)
 	chunk: owned.Chunk
 
 	for held in 1 ..= 2 {

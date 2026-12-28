@@ -37,10 +37,9 @@ h2_connection_ownership :: proc(t: ^testing.T) {
 	)
 	view, _ := budget.snapshot(root)
 	testing.expect(t, view.used.bytes > 0 && view.used.streams == 0)
-	cell := connection._state._runtime[0]
-	queue := &cell._send_queue
+	record := connection._state._streams._slots[0]
 	assert(connection_reserve_streams(&connection, 64) == nil)
-	testing.expect(t, connection._state._runtime[0] == cell && &cell._send_queue == queue && queue._self == queue)
+	testing.expect(t, record != nil && connection._state._streams._slots[0] == record, "a record stays where it is")
 	view, _ = budget.snapshot(root)
 	testing.expect_value(t, view.used.streams, u64(0))
 	testing.expect(t, connection_reserve_streams(&connection, 65) != nil)
@@ -1493,14 +1492,10 @@ h2_stream_index_and_generation :: proc(t: ^testing.T) {
 	testing.expect_value(t, e, nil)
 	_, reset, _ := stream_map_step(&registry, h, .Receive_Reset)
 	testing.expect_value(t, reset, nil)
-	registry._slots[h.slot].generation = max(u64)
-	h.generation = max(u64)
 	testing.expect_value(t, stream_map_reap(&registry, h), nil)
-	_, full := stream_map_local(&registry)
-	testing.expect_value(t, full, HTTP2_Error.Limit_Exceeded)
-	testing.expect_value(t, stream_map_reserve(&registry, 2), nil)
 	fresh, fe := stream_map_local(&registry)
-	testing.expect(t, fe == nil && fresh.stream_id == 3 && fresh.slot != h.slot && fresh.generation == 1)
+	testing.expect(t, fe == nil && fresh.stream_id == 3 && fresh.slot == h.slot, "the number is taken again")
+	testing.expect(t, fresh.generation != h.generation, "with a generation of its own")
 	_, stale := stream_map_get(&registry, h)
 	testing.expect(t, !stale)
 }
@@ -1880,6 +1875,145 @@ h2_stream_map_lists_its_closed_streams :: proc(t: ^testing.T) {
 	first, found := stream_map_closed_after(&registry, 0)
 	testing.expect(t, found && first == handles[2], "5 is the first closed stream left")
 	testing.expect_value(t, registry._closed_count, 2)
+}
+
+@(test)
+h2_stream_map_holds_a_record_for_each_open_stream :: proc(t: ^testing.T) {
+	OPEN :: 40
+	KEPT :: 2
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+	defer mem.tracking_allocator_destroy(&track)
+	registry: Stream_Map
+	testing.expect_value(t, stream_map_init(&registry, {.Server, KEPT, 64, 0}, mem.tracking_allocator(&track)), nil)
+	testing.expect_value(t, stream_map_reserve(&registry, 64), nil)
+	quiet := track.current_memory_allocated
+	handles: [OPEN]Stream_Handle
+
+	for round in 0 ..< 3 {
+		for &handle, i in handles {
+			opened, error, _ := stream_map_remote(&registry, u32(2 * (round * OPEN + i) + 1))
+			testing.expect_value(t, error, nil)
+			testing.expect_value(t, opened.slot, u32(i))
+			handle = opened
+		}
+
+		held := quiet + (OPEN - KEPT) * size_of(Stream_Slot)
+		testing.expect_value(t, track.current_memory_allocated, i64(held))
+
+		for i in 0 ..< OPEN {
+			handle := handles[i * 37 % OPEN]
+			_, reset, _ := stream_map_step(&registry, handle, .Receive_Reset)
+			testing.expect_value(t, reset, nil)
+			testing.expect_value(t, stream_map_reap(&registry, handle), nil)
+			record := registry._slots[handle.slot]
+			testing.expect_value(t, record != nil, handle.slot < KEPT)
+			testing.expect(t, record == nil || mem.check_zero_ptr(record, size_of(Stream_Slot)), "a record that stays is empty")
+			testing.expect(t, stream_map_slot(&registry, handle) == nil, "a reaped stream is gone")
+		}
+
+		testing.expect_value(t, track.current_memory_allocated, quiet)
+	}
+
+	first, error, _ := stream_map_remote(&registry, 1001)
+	testing.expect(t, error == nil && first.slot == 0, "the lowest number comes first")
+	second, _, _ := stream_map_remote(&registry, 1003)
+	third, _, _ := stream_map_remote(&registry, 1005)
+	testing.expect(t, second.slot == 1 && third.slot == 2)
+	_, _, _ = stream_map_step(&registry, second, .Receive_Reset)
+	testing.expect_value(t, stream_map_reap(&registry, second), nil)
+	again, _, _ := stream_map_remote(&registry, 1007)
+	testing.expect(t, again.slot == 1 && again.generation > third.generation)
+	stream_map_destroy(&registry)
+	testing.expect(t, track.current_memory_allocated == 0 && len(track.bad_free_array) == 0)
+}
+
+@(test)
+h2_stream_map_refuses_a_stream_that_gets_no_record :: proc(t: ^testing.T) {
+	b: Ring_Budget
+	mem.tracking_allocator_init(&b.track, rt.heap_allocator())
+	defer mem.tracking_allocator_destroy(&b.track)
+	registry: Stream_Map
+	testing.expect_value(t, stream_map_init(&registry, {.Server, 1, 8, 0}, ring_budget_allocator(&b)), nil)
+	testing.expect_value(t, stream_map_reserve(&registry, 8), nil)
+	b.refuse = true
+	first, opened, _ := stream_map_remote(&registry, 1)
+	testing.expect(t, opened == nil && first.slot == 0, "the record that stays serves one stream")
+	testing.expect(t, !stream_map_slot_usable(&registry))
+	_, refused, scope := stream_map_remote(&registry, 3)
+	testing.expect(t, refused == HTTP2_Error.Limit_Exceeded && scope == .Stream)
+	testing.expect_value(t, stream_map_record(&registry, 3), Stream_Record.Refused)
+	testing.expect_value(t, registry._free_count, 7)
+	testing.expect_value(t, registry._occupied, 1)
+	b.refuse = false
+	testing.expect(t, stream_map_slot_usable(&registry))
+	b.refuse = true
+	second, late, _ := stream_map_remote(&registry, 5)
+	testing.expect(t, late == nil && second.slot == 1, "the record made before is used")
+	stream_map_destroy(&registry)
+	testing.expect_value(t, b.track.current_memory_allocated, i64(0))
+}
+
+@(test)
+h2_stream_map_goes_back_to_its_first_size_once_it_is_idle :: proc(t: ^testing.T) {
+	b: Ring_Budget
+	mem.tracking_allocator_init(&b.track, rt.heap_allocator())
+	defer mem.tracking_allocator_destroy(&b.track)
+	registry: Stream_Map
+	testing.expect_value(t, stream_map_init(&registry, {.Server, 2, 64, 0}, ring_budget_allocator(&b)), nil)
+	first := b.track.current_memory_allocated
+	kept := registry._slots[0]
+	handles: [3]Stream_Handle
+
+	for capacity in ([?]int{STREAM_SLOTS_KEPT, STREAM_SLOTS_KEPT + 1}) {
+		testing.expect_value(t, stream_map_reserve(&registry, capacity), nil)
+		grown := b.track.current_memory_allocated
+
+		for &handle in handles {
+			handle, _, _ = stream_map_remote(&registry, registry._last_remote + 2 if registry._last_remote > 0 else 1)
+		}
+
+		testing.expect(t, !stream_map_trim(&registry), "a map with a stream stays as it is")
+
+		for handle in handles {
+			_, _, _ = stream_map_step(&registry, handle, .Receive_Reset)
+			testing.expect_value(t, stream_map_reap(&registry, handle), nil)
+		}
+
+		testing.expect_value(t, b.track.current_memory_allocated, grown)
+		third, opened, _ := stream_map_remote(&registry, registry._last_remote + 2)
+		testing.expect(t, opened == nil && third.slot == 0)
+		_, _, _ = stream_map_step(&registry, third, .Receive_Reset)
+		testing.expect_value(t, stream_map_reap(&registry, third), nil)
+		registry._free[0] &~= 3
+		registry._free_count -= 2
+		testing.expect(t, stream_map_slot_usable(&registry) && registry._slots[2] != nil, "a spare record")
+		registry._free[0] |= 3
+		registry._free_count += 2
+		registry._free_from = 0
+
+		if capacity == STREAM_SLOTS_KEPT {
+			testing.expect(t, !stream_map_trim(&registry), "a short map stays")
+			testing.expect_value(t, len(registry._slots), capacity)
+			testing.expect_value(t, b.track.current_memory_allocated, grown)
+			continue
+		}
+
+		b.refuse = true
+		testing.expect(t, !stream_map_trim(&registry), "a map that gets no memory stays")
+		testing.expect_value(t, len(registry._slots), capacity)
+		b.refuse = false
+		testing.expect(t, stream_map_trim(&registry))
+		testing.expect_value(t, len(registry._slots), 2)
+	}
+
+	testing.expect_value(t, registry._free_count, 2)
+	testing.expect(t, registry._slots[0] == kept, "its own records never move")
+	testing.expect_value(t, b.track.current_memory_allocated, first)
+	last, opened, _ := stream_map_remote(&registry, registry._last_remote + 2)
+	testing.expect(t, opened == nil && last.slot == 0)
+	stream_map_destroy(&registry)
+	testing.expect_value(t, b.track.current_memory_allocated, i64(0))
 }
 
 @(test)
