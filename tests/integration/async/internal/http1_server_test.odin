@@ -58,7 +58,7 @@ Fixture :: struct {
 	bytes:       bool,
 	in_blocks:   [4]bool,
 	refused:     [4]Error,
-	small_buffers: bool,
+	small_send_buffer: bool,
 	hold_after:  bool,
 	duplex:      bool,
 	duplex_on:   bool,
@@ -394,8 +394,10 @@ fixture_start :: proc(f: ^Fixture, r: ^Runtime) -> net.TCP_Socket {
 	accepted, _, accept_error := net.accept_tcp(listener)
 	assert(accept_error == .None)
 	assert(net.set_option(client, .Receive_Timeout, 5 * time.Second) == .None)
-	if f.stream_total > 0 || f.small_buffers {
+	if f.stream_total > 0 {
 		assert(net.set_option(client, .Receive_Buffer_Size, 4096) == .None)
+	}
+	if f.stream_total > 0 || f.small_send_buffer {
 		assert(net.set_option(accepted, .Send_Buffer_Size, 4096) == .None)
 	}
 	if f.queued != "" {
@@ -737,7 +739,7 @@ h1_kept_answers :: proc(t: ^testing.T, count, body_bytes: int, taken: bool) {
 	defer budget.block_pool_destroy(&blocks)
 	f := new(Fixture, runtime.heap_allocator())
 	defer free(f, runtime.heap_allocator())
-	f.small_buffers = true
+	f.small_send_buffer = true
 	body := make([]u8, body_bytes, runtime.heap_allocator())
 	defer delete(body, runtime.heap_allocator())
 	for &octet, i in body do octet = u8('a' + (i * 7 + i / 251) % 26)
