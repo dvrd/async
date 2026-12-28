@@ -3122,6 +3122,7 @@ internal	SERVER_POOLS	const	untyped integer
 internal	SERVER_POOL_CONNECTION	const	untyped integer
 internal	SERVER_POOL_H1_BUFFER	const	untyped integer
 internal	SERVER_POOL_H2_BUFFER	const	untyped integer
+internal	SERVER_POOL_H2_CONNECTION	const	untyped integer
 internal	SERVER_POOL_H2_EXTENSION	const	untyped integer
 internal	SERVER_POOL_H2_PAIR	const	untyped integer
 internal	SERVER_POOL_H3_CONNECTION	const	untyped integer
@@ -3218,6 +3219,11 @@ internal	Server_H1.request	field	^H1_Request
 internal	Server_H2	struct	struct
 internal	Server_H2.server	field	^H2_Server
 internal	Server_H2.request	field	^H2_Request
+internal	Server_H2_Slot	struct	struct
+internal	Server_H2_Slot.server	field	^Server
+internal	Server_H2_Slot.pool	field	^budget.Block_Pool
+internal	Server_H2_Slot.heap	field	Budget_Slot_Heap
+internal	Server_H2_Slot.h2	field	H2_Server
 internal	Server_H3	struct	struct
 internal	Server_H3.listener	field	^H3_Server
 internal	Server_H3.request	field	^H3_Request
@@ -3254,6 +3260,9 @@ internal	Server_Record_Pools.connections	field	^budget.Block_Pool
 internal	Server_Record_Pools.connection	field	budget.Sharded_Pool
 internal	Server_Record_Pools.accepts	field	[1]budget.Block_Pool
 internal	Server_Record_Pools.next	field	[]u32
+internal	Server_Record_Pools.h2	field	budget.Sharded_Pool
+internal	Server_Record_Pools.h2_storage	field	[]budget.Block_Pool
+internal	Server_Record_Pools.h2_next	field	[]u32
 internal	Server_Record_Pools.sessions	field	budget.Sharded_Pool
 internal	Server_Record_Pools.storage	field	[]budget.Block_Pool
 internal	Server_Record_Pools.allocator	field	mem.Allocator
@@ -4767,21 +4776,18 @@ internal	server_codecs_step	proc	proc(s: ^Server) -> Resume_Result
 internal	server_combine	proc	proc(a, b: Resume_Result) -> Resume_Result
 internal	server_committed_bytes	proc	proc(s: ^Server) -> i64
 internal	server_config_resolve	proc	proc(r: ^Runtime, config: Server_Config) -> (Server_Config, bool)
-internal	server_connection_allocator	proc	proc(conn: ^Server_Connection) -> mem.Allocator
 internal	server_connection_cancel	proc	proc(data: rawptr) -> Resume_Result
 internal	server_connection_done	proc	proc(data: rawptr)
 internal	server_connection_give	proc	proc(s: ^Server, conn: ^Server_Connection)
 internal	server_connection_h2	proc	proc(conn: ^Server_Connection) -> bool
+internal	server_connection_h2_allocator	proc	proc(conn: ^Server_Connection) -> mem.Allocator
 internal	server_connection_h2_record	proc	proc(conn: ^Server_Connection) -> ^H2_Server
-internal	server_connection_heap	proc	proc(s: ^Server, slot: [^]u8) -> []u8
-internal	server_connection_heap_bytes	proc	proc(needs: Server_Memory_Shape) -> int
 internal	server_connection_idle	proc	proc(conn: ^Server_Connection) -> bool
 internal	server_connection_in_exchange	proc	proc(conn: ^Server_Connection) -> bool
 internal	server_connection_on_peer	proc	proc(conn: ^Server_Connection) -> bool
-internal	server_connection_orphan_give	proc	proc(user: rawptr)
 internal	server_connection_parked	proc	proc(conn: ^Server_Connection, result: Resume_Result)
 internal	server_connection_progressed	proc	proc(conn: ^Server_Connection, until, now: i64, rate: f64) -> bool
-internal	server_connection_record_bytes	proc	proc(protocols: bit_set[Protocol], tls: bool) -> int
+internal	server_connection_record_bytes	proc	proc(tls: bool) -> int
 internal	server_connection_resume	proc	proc(data: rawptr) -> Resume_Result
 internal	server_connection_serve	proc	proc(conn: ^Server_Connection) -> Resume_Result
 internal	server_connection_shed	proc	proc(conn: ^Server_Connection) -> bool
@@ -4811,7 +4817,15 @@ internal	server_h2_default_heap	var	[2]int
 internal	server_h2_default_heap_bytes	proc	proc(tls: bool) -> int
 internal	server_h2_default_heap_mu	var	sync.Mutex
 internal	server_h2_handler	proc	proc(h2: ^H2_Server, request: ^H2_Request, user: rawptr) -> Resume_Result
+internal	server_h2_heap_bytes	proc	proc(needs: Server_Memory_Shape) -> int
 internal	server_h2_release_records	proc	proc(conn: ^Server_Connection)
+internal	server_h2_slot	proc	proc(conn: ^Server_Connection) -> ^Server_H2_Slot
+internal	server_h2_slot_bytes	proc	proc(needs: Server_Memory_Shape) -> int
+internal	server_h2_slot_give	proc	proc(slot: ^Server_H2_Slot)
+internal	server_h2_slot_orphan_give	proc	proc(user: rawptr)
+internal	server_h2_slot_take	proc	proc(s: ^Server) -> ^Server_H2_Slot
+internal	server_h2_slots	proc	proc(s: ^Server) -> ^budget.Block_Pool
+internal	server_h2_slots_init	proc	proc(s: ^Server, plan: Budget_Memory_Plan, workers: int) -> budget.Error
 internal	server_h3_connection_bytes	proc	proc() -> int
 internal	server_h3_connections	proc	proc(settings: Server_Config, workers: int) -> int
 internal	server_h3_floor_bytes	proc	proc(needs: Server_Memory_Shape) -> i64
@@ -4878,7 +4892,6 @@ internal	server_release	proc	proc(s: ^Server)
 internal	server_request_bytes	proc	proc(request_bytes: int) -> int
 internal	server_request_headers	proc	proc(r: ^Server_Request) -> []HTTP_Header
 internal	server_request_share_percent	proc	proc(protocols: bit_set[Protocol]) -> i64
-internal	server_secure	proc	proc(s: ^Server) -> bool
 internal	server_shed_idle	proc	proc(s: ^Server) -> int
 internal	server_stopping	proc	proc(s: ^Server) -> bool
 internal	server_stream_wait	proc	proc(r: ^Runtime, stream: ^Stream) -> (Resume_Result, Error)

@@ -11,6 +11,7 @@ import "http/hpack"
 import http2 "http/v2"
 import http3 "http/v3"
 import "quic"
+import rt "runtime"
 
 H1_ONLY :: bit_set[Protocol]{.HTTP1}
 
@@ -96,7 +97,7 @@ server_memory_plan_gives_every_protocol_request_blocks :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2.shortfall_bytes, i64(0))
 	testing.expect_value(t, h2.specs[SERVER_POOL_H3_STREAM].count, 0)
 	pairs := h2.specs[SERVER_POOL_H2_PAIR]
-	rest := i64(1 << 30) - 4 * SERVER_WORKER_FIXED_BYTES - i64(server_connection_heap_bytes(memory_shape(4, {.HTTP2})))
+	rest := i64(1 << 30) - 4 * SERVER_WORKER_FIXED_BYTES - i64(server_h2_slot_bytes(memory_shape(4, {.HTTP2})))
 	testing.expect_value(t, pairs.name, "h2.lifetime_pair")
 	testing.expect_value(t, pairs.stride, http2.LIFETIME_PAIR_BYTES)
 	testing.expect_value(t, pairs.count, int(rest / 100 * SERVER_H2_PAIR_SHARE_PERCENT / i64(pairs.stride)))
@@ -230,11 +231,20 @@ server_memory_plan_holds_every_connection_record :: proc(t: ^testing.T) {
 		testing.expect_value(t, connection.count, 1000 if tcp else 0)
 		testing.expect(t, !connection.sharded, "the accept task's alone")
 		for spec, index in plan.specs {
-			own := index == SERVER_POOL_CONNECTION || index == SERVER_POOL_H3_CONNECTION
+			own := index == SERVER_POOL_CONNECTION || index == SERVER_POOL_H3_CONNECTION || index == SERVER_POOL_H2_CONNECTION
 			testing.expectf(t, spec.on_demand == own, "%s on demand: %v", spec.name, spec.on_demand)
 		}
-		h2 := server_block_round(size_of(H2_Server)) + server_connection_heap_bytes(needs) if .HTTP2 in protocols else 0
-		testing.expect_value(t, connection.stride, server_block_round(size_of(Server_Connection)) + h2)
+		testing.expect_value(t, connection.stride, server_block_round(size_of(Server_Connection)))
+		h2 := plan.specs[SERVER_POOL_H2_CONNECTION]
+		testing.expect_value(t, h2.name, "h2.connection")
+		testing.expect_value(t, h2.count, 1000 if .HTTP2 in protocols else 0)
+		testing.expect(t, h2.sharded, "a connection takes it on its own worker")
+
+		if .HTTP2 in protocols {
+			state := server_block_round(size_of(Server_H2_Slot)) + h2_server_heap_bytes({}, false)
+			testing.expect_value(t, h2.stride, state)
+		}
+
 		testing.expect_value(t, blocks.name, "request.block")
 		testing.expect(t, blocks.count > 0, "every protocol's requests take request blocks")
 	}
@@ -273,11 +283,11 @@ server_memory_plan_shares_ws_sessions :: proc(t: ^testing.T) {
 server_memory_connections_fit_the_connection_share :: proc(t: ^testing.T) {
 	limit := i64(256 << 20)
 	needs := Server_Memory_Shape{workers = 2, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = {.HTTP1, .HTTP2}, tls = true}
-	record := server_connection_record_bytes(needs.protocols, true)
+	record := server_connection_record_bytes(true)
 	state := server_connection_state_bytes(needs)
-	plain := server_connection_record_bytes(needs.protocols, false)
+	plain := server_connection_record_bytes(false)
 	testing.expect_value(t, record, plain + SERVER_TLS_CONTROL_BYTES)
-	testing.expect_value(t, server_connection_stride(needs), record + state)
+	testing.expect_value(t, server_connection_stride(needs) + server_h2_slot_bytes(needs), record + state)
 	fit := server_memory_connections(limit, needs)
 	needs.connections = fit
 	rest := limit - 2 * SERVER_WORKER_FIXED_BYTES - i64(fit * state)
@@ -291,12 +301,13 @@ server_memory_connections_fit_the_connection_share :: proc(t: ^testing.T) {
 @(test)
 server_memory_derived_connections_cover_their_footprint :: proc(t: ^testing.T) {
 	needs := Server_Memory_Shape{workers = 4, request_bytes = SERVER_DEFAULT_REQUEST_BYTES, protocols = {.HTTP1, .HTTP2}, tls = true, ws_session = ws_session_slot_bytes({}) or_else 0}
-	record := server_block_round(size_of(Server_Connection)) + server_block_round(size_of(H2_Server))
+	record := server_block_round(size_of(Server_Connection))
 	state := size_of(Stream_TLS) + size_of(Stream_Bridge) + size_of(TLS_Server_Async_Conn) + size_of(TLS_Server_Async_Keys)
 	stride := server_connection_stride(needs)
 	testing.expect(t, size_of(Stream_Slot) >= state, "the slot holds every TLS piece")
-	slot := record + size_of(Stream_Slot) + SERVER_TLS_CONTROL_BYTES + h2_server_heap_bytes({}, true)
-	testing.expect(t, stride >= slot, "the stride holds the TLS slot and the HTTP/2 heap")
+	testing.expect(t, stride >= record + size_of(Stream_Slot) + SERVER_TLS_CONTROL_BYTES, "the stride holds the TLS slot")
+	h2 := size_of(Server_H2_Slot) + h2_server_heap_bytes({}, true)
+	testing.expect(t, server_h2_slot_bytes(needs) >= h2, "a slot of its own holds the HTTP/2 heap")
 	hundred := needs
 	hundred.connections = 100_000
 	for limit in ([]i64{64 << 20, 1 << 30, server_memory_required(hundred)}) {
@@ -727,7 +738,6 @@ server_memory_begin_gives_everything_back_when_an_allocation_is_refused :: proc(
 			allocator = {nth_allocator_proc, &n},
 		}
 		s._plan = plan
-		s._h2_heap_bytes = server_connection_heap_bytes(needs)
 		error := server_memory_begin(s, WORKERS)
 		if error == nil {
 			testing.expect_value(t, load_gauge_bytes(&s._gauge), s._region.prefaulted_bytes)
@@ -742,6 +752,50 @@ server_memory_begin_gives_everything_back_when_an_allocation_is_refused :: proc(
 		if error == nil do break
 	}
 	testing.expectf(t, refused >= 6, "%d allocations refused in turn", refused)
+}
+
+@(test)
+server_h2_slot_outlives_its_connection_while_its_memory_is_held :: proc(t: ^testing.T) {
+	WORKERS :: 2
+	needs := memory_full_shape({.HTTP1, .HTTP2}, WORKERS, 8, 0)
+	s := new(Server)
+	defer free(s)
+	s._config = {
+		protocols       = needs.protocols,
+		tls             = Accept_TLS_Config{},
+		request_bytes   = needs.request_bytes,
+		max_connections = 8,
+		allocator       = context.allocator,
+	}
+	s._plan = server_memory_plan(server_memory_required(needs), needs)
+	testing.expect(t, server_memory_begin(s, WORKERS) == nil)
+	defer server_memory_end(s)
+	saved := rt._worker_number
+	defer rt._worker_number = saved
+	rt._worker_number = 1
+	pools := &s._records_pools
+
+	conn, error := server_connection_take(s)
+	testing.expect_value(t, error, nil)
+	conn.server = s
+	testing.expect_value(t, budget.sharded_pool_view(&pools.h2, "").used, 0)
+	conn.h2 = server_connection_h2_record(conn)
+	testing.expect(t, conn.h2 != nil, "a slot when it speaks HTTP/2")
+	testing.expect_value(t, budget.sharded_pool_view(&pools.h2, "").used, 1)
+	allocator := server_connection_h2_allocator(conn)
+	held, allocated := mem.alloc_bytes(100, 16, allocator)
+	testing.expect_value(t, allocated, nil)
+
+	server_connection_give(s, conn)
+	testing.expect_value(t, budget.sharded_pool_view(&pools.connection, "").used, 0)
+	testing.expect_value(t, budget.sharded_pool_view(&pools.h2, "").used, 1)
+	testing.expect_value(t, s._orphans, 1)
+	mem.free_bytes(held, allocator)
+	testing.expect_value(t, budget.sharded_pool_view(&pools.h2, "").used, 0)
+	testing.expect_value(t, s._orphans, 0)
+
+	rt._worker_number = WORKERS + 1
+	testing.expect(t, server_h2_slot_take(s) == nil, "a thread that is no worker takes none")
 }
 
 memory_on_demand_bytes :: proc(plan: Server_Memory_Plan) -> (bytes: i64) {

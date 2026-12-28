@@ -1488,7 +1488,7 @@ pool_slot_heap :: proc(s: ^Server) -> (live, spilled: int, ok: bool) {
 	if len(s._connections) != 1 {
 		return
 	}
-	heap := &s._connections[0]._heap
+	heap := &server_h2_slot(s._connections[0]).heap
 	return budget.slot_heap_live(heap), heap.refused, true
 }
 
@@ -1554,9 +1554,14 @@ pool_h2_connection_over_tls_holds_no_heap_outside_its_slot :: proc(t: ^testing.T
 	testing.expect(t, found, "one connection")
 	testing.expect(t, live > 0, "the connection's state lives in its slot")
 	testing.expect_value(t, spilled, 0)
-	slot := run.s._records_pools.connection.overflow.demand.bytes
+	pools := &run.s._records_pools
 	edges := i64(2 * budget.system_page_bytes())
+	h2 := server_memory(&run.s).pools[SERVER_POOL_H2_CONNECTION].stride
+	slot := pools.connection.overflow.demand.bytes
 	testing.expectf(t, slot >= i64(stride) && slot <= i64(stride) + edges, "%d octets for a slot of %d", slot, stride)
+	own := pools.h2.overflow.demand.bytes
+	testing.expectf(t, own >= i64(h2) && own <= i64(h2) + edges, "%d octets for an HTTP/2 slot of %d", own, h2)
+	slot += own
 	testing.expect_value(t, server_memory(&run.s).used_bytes, before + slot)
 
 	head := []u8{0x82, 0x87, 0x84, 0x41, 9, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'}
@@ -1651,7 +1656,7 @@ pool_h2_buffers_at_exhaustion_stop_reading_until_one_comes_back :: proc(t: ^test
 	testing.expect_value(t, during.used_bytes, before.used_bytes)
 	testing.expect_value(t, during.pools[SERVER_POOL_TLS_RECORD].used, 0)
 	testing.expect_value(t, during.pools[SERVER_POOL_H2_BUFFER].used, before.pools[SERVER_POOL_H2_BUFFER].used)
-	testing.expect_value(t, run.s._connections[0]._heap.refused, 0)
+	testing.expect_value(t, server_h2_slot(run.s._connections[0]).heap.refused, 0)
 	testing.expect(t, sync.atomic_load(&run.s._connections[0].h2._driver.buffer_waits), "the connection waits for a buffer")
 
 	if !pool_drain_run(t, &r, &drain, true, 1) {
@@ -1784,7 +1789,7 @@ pool_h2_streams_past_an_empty_extension_pool_are_refused_without_allocating :: p
 		return
 	}
 	time.sleep(100 * time.Millisecond)
-	heap := &run.s._connections[0]._heap
+	heap := &server_h2_slot(run.s._connections[0]).heap
 
 	drain: Pool_Drain
 	drain.pools = []^budget.Sharded_Pool{&run.s._blocks.h2_extensions}
@@ -1843,7 +1848,7 @@ pool_h2_extensions_go_back_when_the_streams_close :: proc(t: ^testing.T) {
 		return
 	}
 	time.sleep(100 * time.Millisecond)
-	heap := &run.s._connections[0]._heap
+	heap := &server_h2_slot(run.s._connections[0]).heap
 	idle := budget.slot_heap_live(heap)
 	before := server_memory(&run.s).used_bytes
 

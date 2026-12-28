@@ -293,6 +293,18 @@ A plan with HTTP/3 now holds at most `SERVER_H3_PLAN_PERCENT` (88%) of the limit
 - **Hosts check:** nothing in code. A machine that cannot give what `memory_limit` promises no longer fails at the start for its connections' part, but when they come. Keep `memory_limit` within what the machine or its container can give; the default, three quarters of it, does.
 - `shared:async/budget`: `Pool_Spec.on_demand`, `Block_Demand`, `block_overflow_init_on_demand`, `sharded_pool_init_on_demand`. A region holds at most `REGION_MAX_POOLS` pools; `region_reserve` refuses more.
 
+### A TCP connection takes HTTP/2's memory only when it speaks HTTP/2
+
+With HTTP/2 enabled every TCP connection held 62,400 octets: its record, its TLS state and all that an HTTP/2 connection can need, even when it spoke HTTP/1.1. It now holds 9,536, and one that speaks HTTP/2 takes 47,360 more from a pool of its own, `h2.connection`, once its protocol is known. Real memory of a quiet connection on Linux, 800 of them measured: HTTP/1.1 9.6 KB, 20.7 before; HTTP/2 56.0 KB, 61.3 before.
+
+The rest of the saving is in every TLS connection. The state of a handshake (1,776 octets) goes when the handshake is over, and the expanded keys are held once: a second copy of them took 2,608.
+
+- A zero `max_connections` derives more connections from the same `memory_limit`. At four workers and 1 GiB: 46,383 with HTTP/1.1 alone (34,102 before) and 15,208 with HTTP/2 too (12,142). The plan still counts every connection as one that may speak HTTP/2, so none of them can be left without its slot.
+- **Hosts check:** nothing in code through `server_begin`. `server_memory(s).pools` has one more pool, `h2.connection` (`SERVER_POOL_H2_CONNECTION`), whose `used` is the number of open HTTP/2 connections over TCP, and `server_memory_required` answers less.
+- Root: `Server_Connection._heap` is `Server_H2_Slot.heap`. `server_connection_record_bytes` takes `tls` alone, `server_connection_heap_bytes` is `server_h2_slot_bytes`, and `server_connection_heap`, `server_connection_allocator`, `server_connection_orphan_give` and `Server._h2_heap_bytes` are gone. `H1_Server._own_blocks`, `H1_Server._own_buffers` and `H2_Server._own_blocks` are pointers, set when the host brings no pool.
+- `shared:async/tls`: `Server_Async_Conn._engine` is a pointer, set while the handshake runs. `Server_Async_Keys` holds `client_secret` and `server_secret` in place of `application`, and `server_async_application_secret` is gone. Whoever drives `Server_Async_Conn` through its procedures sees no difference.
+- `shared:async/budget`: `block_pool_create` and `block_pool_release` make and free a pool with its record.
+
 ### An HTTP/3 listener hands back the stream blocks it leaves unused
 
 `quic.stream_block` is cut into one private part per listener, `count / (listeners + 1)` blocks each (80% of the store at four listeners), and a shared rest. Nothing moved a block out of a part that stayed within its size: at 1 GiB and four workers one listener refused new connections for want of 5 blocks while 8,571 were free on another. A listener now hands the shared rest what it left unused: half of the fewest spare blocks it had in the last second, once a second, and all but one batch of 16 at once while it holds no connection. A loaded listener reaches every block of the store but 16 for each idle one.

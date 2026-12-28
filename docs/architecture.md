@@ -35,7 +35,7 @@ Each worker of a `Runtime` (`src/runtime/scheduler.odin`, `reactor*.odin`) owns 
 `server_begin` plans what the server shares and every connection it allows within `memory_limit` (`server_memory_plan`, `src/memory.odin`), reserves one region of addresses for all of it (`src/budget/region.odin`) and carves its pools from that region. A pool that is empty refuses its taker or makes it wait; nothing grows past the plan.
 
 - **What connections share is taken at the start.** Request blocks, TLS records, stream blocks, flights and WebSocket sessions: every page of them is written before the first accept.
-- **A connection's slot has memory while a connection holds it.** `server.connection` and `h3.connection` are pools on demand (`Pool_Spec.on_demand`, `src/budget/demand.odin`). The list of their free slots lives outside them, so a slot nobody took was never touched, and a slot that comes back returns its pages to the system, except for a few that stay ready (`SERVER_CONNECTIONS_KEPT`).
+- **A connection's slot has memory while a connection holds it.** `server.connection`, `h2.connection` and `h3.connection` are pools on demand (`Pool_Spec.on_demand`, `src/budget/demand.odin`). A TCP connection takes the second one once it turns out to speak HTTP/2. The list of their free slots lives outside them, so a slot nobody took was never touched, and a slot that comes back returns its pages to the system, except for a few that stay ready (`SERVER_CONNECTIONS_KEPT`).
 - **Slots share pages.** They are not rounded up to whole ones, so a page goes back when every slot on it is free. The lock of the pool's shared part is held while pages go back: a neighbour taken in the meantime would lose what it wrote.
 
 ## Facades

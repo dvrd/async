@@ -1238,7 +1238,6 @@ server_h3_handshakes_leave_connections_the_memory_planned_for_them :: proc(t: ^t
 		allocator       = context.allocator,
 	}
 	s._plan = server_memory_plan(limit, needs)
-	s._h2_heap_bytes = server_connection_heap_bytes(needs)
 	testing.expect(t, server_memory_begin(s, WORKERS) == nil)
 	defer server_memory_end(s)
 
@@ -1261,16 +1260,26 @@ server_h3_handshakes_leave_connections_the_memory_planned_for_them :: proc(t: ^t
 	testing.expect(t, server_load_admit(s), "a TCP client still finds the memory planned for it")
 
 	held := server_accounted_bytes(s)
-	connection, error := server_connection_take(s)
+	taken: [8]^Server_Connection
 
-	if !testing.expect_value(t, error, nil) {
-		return
+	for &connection in taken {
+		error: budget.Error
+		connection, error = server_connection_take(s)
+
+		if !testing.expect_value(t, error, nil) {
+			return
+		}
+
+		connection.server = s
 	}
 
-	connection.server = s
-	testing.expect(t, server_accounted_bytes(s) > held, "a connection holds memory")
+	testing.expect(t, server_accounted_bytes(s) > held, "connections hold memory")
 	testing.expect_value(t, server_committed_bytes(s), planned + refused)
-	server_connection_give(s, connection)
+
+	for connection in taken {
+		server_connection_give(s, connection)
+	}
+
 	testing.expect_value(t, server_committed_bytes(s), planned + refused)
 }
 

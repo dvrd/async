@@ -91,8 +91,10 @@ server_memory_holds_connections_back_while_its_pool_is_empty :: proc(t: ^testing
 
 sm_slot_bytes :: proc(memory: async.Server_Memory) -> i64 {
 	tcp := memory.pools[async.SERVER_POOL_CONNECTION]
+	h2 := memory.pools[async.SERVER_POOL_H2_CONNECTION]
 	h3 := memory.pools[async.SERVER_POOL_H3_CONNECTION]
-	return i64(tcp.stride) * i64(tcp.count) + i64(h3.stride) * i64(h3.count)
+	bytes := i64(tcp.stride) * i64(tcp.count) + i64(h2.stride) * i64(h2.count)
+	return bytes + i64(h3.stride) * i64(h3.count)
 }
 
 SM_REST_BYTES :: 1 << 20
@@ -114,7 +116,7 @@ server_memory_holds_nothing_for_connections_that_have_not_come :: proc(t: ^testi
 	if us_start_shared(t, app, &r, config) {
 		memory := async.server_memory(&app.server)
 		slots := sm_slot_bytes(memory)
-		testing.expectf(t, slots > 64 << 20, "the connections are %d octets of the plan", slots)
+		testing.expectf(t, slots > 16 << 20, "the connections are %d octets of the plan", slots)
 		testing.expectf(
 			t,
 			memory.prefaulted_bytes <= memory.reserved_bytes - slots,
@@ -164,6 +166,7 @@ server_memory_follows_the_connections_that_are_open :: proc(t: ^testing.T) {
 			}
 			full := async.server_memory(&app.server)
 			testing.expect_value(t, full.pools[async.SERVER_POOL_CONNECTION].used, SM_FOLLOWED)
+			testing.expect_value(t, full.pools[async.SERVER_POOL_H2_CONNECTION].used, 0)
 			grown := full.used_bytes - start.used_bytes
 			testing.expectf(
 				t,

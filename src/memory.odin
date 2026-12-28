@@ -96,7 +96,8 @@ SERVER_POOL_H3_PENDING :: 15
 SERVER_POOL_H2_BUFFER :: 16
 SERVER_POOL_H2_EXTENSION :: 17
 SERVER_POOL_QUIC_KEY :: 18
-SERVER_POOLS :: 19
+SERVER_POOL_H2_CONNECTION :: 19
+SERVER_POOLS :: 20
 
 SERVER_MIN_BLOCKS_PER_SHARE :: 2
 SERVER_MIN_LARGE_PER_SHARE :: 1
@@ -304,7 +305,7 @@ server_connections_state_bytes :: proc(needs: Server_Memory_Shape) -> i64 {
 }
 
 server_connections_record_bytes :: proc(needs: Server_Memory_Shape) -> i64 {
-	record := server_connection_record_bytes(needs.protocols, needs.tls)
+	record := server_connection_record_bytes(needs.tls)
 
 	return i64(server_tcp_connections(needs)) * i64(record)
 }
@@ -595,6 +596,14 @@ server_memory_plan_counts :: proc(limit: i64, needs: Server_Memory_Shape) -> Ser
 		on_demand = true,
 	}
 
+	plan.specs[SERVER_POOL_H2_CONNECTION] = {
+		name      = "h2.connection",
+		stride    = max(server_h2_slot_bytes(needs), BUDGET_BLOCK_ALIGNMENT),
+		count     = server_tcp_connections(needs) if .HTTP2 in needs.protocols else 0,
+		sharded   = true,
+		on_demand = true,
+	}
+
 	sessions: i64
 
 	if needs.ws_session > 0 && needs.protocols & { .HTTP1, .HTTP2, .HTTP3 } != {} {
@@ -627,24 +636,28 @@ server_block_round :: proc(size: int) -> int {
 }
 
 server_connection_stride :: proc(needs: Server_Memory_Shape) -> int {
-	record := server_connection_record_bytes(needs.protocols, needs.tls)
+	record := server_connection_record_bytes(needs.tls)
 
-	return record + server_connection_state_bytes(needs)
+	return record + server_connection_stream_bytes(needs.tls)
 }
 
 server_connection_state_bytes :: proc(needs: Server_Memory_Shape) -> int {
-	return server_connection_stream_bytes(needs.tls) + server_connection_heap_bytes(needs)
+	return server_connection_stream_bytes(needs.tls) + server_h2_slot_bytes(needs)
 }
 
 server_connection_stream_bytes :: proc(tls: bool) -> int {
 	return server_block_round(size_of(Stream_Slot)) if tls else 0
 }
 
-server_connection_heap_bytes :: proc(needs: Server_Memory_Shape) -> int {
+server_h2_slot_bytes :: proc(needs: Server_Memory_Shape) -> int {
 	if .HTTP2 not_in needs.protocols {
 		return 0
 	}
 
+	return server_block_round(size_of(Server_H2_Slot)) + server_h2_heap_bytes(needs)
+}
+
+server_h2_heap_bytes :: proc(needs: Server_Memory_Shape) -> int {
 	if needs.h2_heap_bytes > 0 {
 		return needs.h2_heap_bytes
 	}
@@ -667,30 +680,8 @@ server_h2_default_heap_bytes :: proc(tls: bool) -> int {
 server_h2_default_heap: [2]int
 server_h2_default_heap_mu: sync.Mutex
 
-server_connection_heap :: proc(s: ^Server, slot: [^]u8) -> []u8 {
-	protocols := s._config.protocols
-	tls := server_secure(s)
-	at := server_connection_record_bytes(protocols, tls) + server_connection_stream_bytes(tls)
-
-	if tls {
-		at -= SERVER_TLS_CONTROL_BYTES
-	}
-
-	return slot[at:][:s._h2_heap_bytes]
-}
-
-server_secure :: proc(s: ^Server) -> bool {
-	_, secure := s._config.tls.?
-
-	return secure
-}
-
-server_connection_record_bytes :: proc(protocols: bit_set[Protocol], tls: bool) -> int {
+server_connection_record_bytes :: proc(tls: bool) -> int {
 	stride := server_block_round(size_of(Server_Connection))
-
-	if .HTTP2 in protocols {
-		stride += server_block_round(size_of(H2_Server))
-	}
 
 	if tls {
 		stride += SERVER_TLS_CONTROL_BYTES
@@ -722,7 +713,7 @@ server_connection_stream_slot :: proc(conn: ^Server_Connection) -> ^Stream_Slot 
 		return nil
 	}
 
-	at := server_connection_record_bytes(s._config.protocols, true) - SERVER_TLS_CONTROL_BYTES
+	at := server_block_round(size_of(Server_Connection))
 
 	return cast(^Stream_Slot)(uintptr(conn) + uintptr(at))
 }
@@ -747,7 +738,7 @@ server_memory_connections :: proc(limit: i64, needs: Server_Memory_Shape) -> int
 	shape := needs
 	shape.connections = 1
 	share := server_memory_rest(limit, shape) / 100 * SERVER_CONNECTION_SHARE_PERCENT
-	record := i64(server_connection_record_bytes(needs.protocols, needs.tls))
+	record := i64(server_connection_record_bytes(needs.tls))
 	state := i64(server_connection_state_bytes(needs))
 	low := i64(1)
 	high := share * 100 / (100 * record + SERVER_CONNECTION_SHARE_PERCENT * state) + 1
@@ -920,6 +911,7 @@ server_memory :: proc(s: ^Server) -> Server_Memory {
 		SERVER_POOL_TLS_BATCH     = &s._records.batches,
 		SERVER_POOL_H1_BUFFER     = &s._blocks.buffers,
 		SERVER_POOL_CONNECTION    = &s._records_pools.connection,
+		SERVER_POOL_H2_CONNECTION = &s._records_pools.h2,
 		SERVER_POOL_WS_SESSION    = &s._records_pools.sessions,
 		SERVER_POOL_QUIC_STREAM   = &s._h3_requests.streams,
 		SERVER_POOL_H2_PAIR       = &s._blocks.pairs,
@@ -1170,6 +1162,9 @@ Server_Record_Pools :: struct {
 	connection:  budget.Sharded_Pool,
 	accepts:     [1]budget.Block_Pool,
 	next:        []u32,
+	h2:          budget.Sharded_Pool,
+	h2_storage:  []budget.Block_Pool,
+	h2_next:     []u32,
 	sessions:    budget.Sharded_Pool,
 	storage:     []budget.Block_Pool,
 	allocator:   mem.Allocator,
@@ -1205,6 +1200,11 @@ server_record_pools_init :: proc(
 
 		p.connections = &p.accepts[0]
 		s._slot_waiter = { wake = server_accept_slot_wake, user = s }
+	}
+
+	if refused := server_h2_slots_init(s, plan, workers); refused != nil {
+		server_record_pools_unwind(s)
+		return refused
 	}
 
 	storage, error := make([]budget.Block_Pool, workers, p.allocator)
@@ -1243,6 +1243,33 @@ server_record_pools_init :: proc(
 	return nil
 }
 
+server_h2_slots_init :: proc(s: ^Server, plan: Budget_Memory_Plan, workers: int) -> budget.Error {
+	p := &s._records_pools
+	spec := plan.specs[SERVER_POOL_H2_CONNECTION]
+
+	if spec.count == 0 {
+		return nil
+	}
+
+	p.h2_next = make([]u32, spec.count, p.allocator) or_return
+	p.h2_storage = make([]budget.Block_Pool, workers, p.allocator) or_return
+	initialized := budget.sharded_pool_init_on_demand(
+		&p.h2,
+		budget.region_slice(&s._region, plan, SERVER_POOL_H2_CONNECTION),
+		spec.stride,
+		p.h2_storage,
+		p.h2_next,
+		SERVER_CONNECTIONS_KEPT,
+		&s._gauge.shards[0].bytes,
+	)
+
+	if initialized != .None {
+		return initialized
+	}
+
+	return nil
+}
+
 server_record_pools_unwind :: proc(s: ^Server) {
 	if keep := server_record_pools_destroy(s); keep != nil {
 		server_ws_keep_settle(keep, {})
@@ -1257,6 +1284,13 @@ server_record_pools_destroy :: proc(s: ^Server) -> ^Server_WS_Keep {
 		budget.sharded_pool_destroy(&p.connection)
 		delete(p.next, p.allocator)
 	}
+
+	if p.h2.pools != nil {
+		budget.sharded_pool_destroy(&p.h2)
+	}
+
+	delete(p.h2_storage, p.allocator)
+	delete(p.h2_next, p.allocator)
 
 	keep: ^Server_WS_Keep
 
@@ -1304,7 +1338,6 @@ server_connection_take :: proc(s: ^Server) -> (^Server_Connection, budget.Error)
 	conn := cast(^Server_Connection)slot
 
 	mem.zero_item(conn)
-	budget.slot_heap_init(&conn._heap, server_connection_heap(s, slot))
 	return conn, nil
 }
 
@@ -1320,29 +1353,18 @@ server_connection_give :: proc(s: ^Server, conn: ^Server_Connection) {
 		return
 	}
 
-	sync.atomic_add(&s._orphans, 1)
-	if budget.slot_heap_orphan(&conn._heap, server_connection_orphan_give, conn) {
-		return
+	if conn.h2 != nil {
+		server_h2_slot_give(server_h2_slot(conn))
 	}
 
-	server_connection_orphan_give(conn)
-}
-
-server_connection_orphan_give :: proc(user: rawptr) {
-	conn := cast(^Server_Connection)user
-	s := conn.server
-	pool := s._records_pools.connections
-
-	sync.atomic_sub(&s._orphans, 1)
 	budget.block_give(pool, cast([^]u8)conn)
 }
 
-server_connection_allocator :: proc(conn: ^Server_Connection) -> mem.Allocator {
-	if conn._heap.region == nil {
-		return load_allocator(&conn._load)
-	}
-
-	return budget.slot_heap_allocator(&conn._heap)
+Server_H2_Slot :: struct {
+	server: ^Server,
+	pool:   ^budget.Block_Pool,
+	heap:   Budget_Slot_Heap,
+	h2:     H2_Server,
 }
 
 server_connection_h2_record :: proc(conn: ^Server_Connection) -> ^H2_Server {
@@ -1354,12 +1376,71 @@ server_connection_h2_record :: proc(conn: ^Server_Connection) -> ^H2_Server {
 		return h2
 	}
 
-	assert(.HTTP2 in s._config.protocols)
-	at := uintptr(conn) + uintptr(server_block_round(size_of(Server_Connection)))
-	h2 := cast(^H2_Server)at
+	slot := server_h2_slot_take(s)
 
-	mem.zero_item(h2)
-	return h2
+	return &slot.h2 if slot != nil else nil
+}
+
+server_connection_h2_allocator :: proc(conn: ^Server_Connection) -> mem.Allocator {
+	if conn.server._records_pools.connections == nil {
+		return load_allocator(&conn._load)
+	}
+
+	return budget.slot_heap_allocator(&server_h2_slot(conn).heap)
+}
+
+server_h2_slot_take :: proc(s: ^Server) -> ^Server_H2_Slot {
+	pool := server_h2_slots(s)
+
+	if pool == nil {
+		return nil
+	}
+
+	block, refused := budget.block_take(pool)
+
+	if refused != nil {
+		return nil
+	}
+
+	slot := cast(^Server_H2_Slot)block
+	slot^ = { server = s, pool = pool }
+	region := block[server_block_round(size_of(Server_H2_Slot)):pool.block_bytes]
+	budget.slot_heap_init(&slot.heap, region, block_pools_h2_extensions(&s._blocks))
+	return slot
+}
+
+server_h2_slots :: proc(s: ^Server) -> ^budget.Block_Pool {
+	pools := s._records_pools.h2.pools
+	worker := int(rt.current_worker())
+
+	if worker < 1 || worker > len(pools) {
+		return nil
+	}
+
+	return &pools[worker - 1]
+}
+
+server_h2_slot :: proc(conn: ^Server_Connection) -> ^Server_H2_Slot {
+	assert(conn.h2 != nil && conn.server._records_pools.connections != nil)
+
+	return container_of(conn.h2, Server_H2_Slot, "h2")
+}
+
+server_h2_slot_give :: proc(slot: ^Server_H2_Slot) {
+	sync.atomic_add(&slot.server._orphans, 1)
+
+	if budget.slot_heap_orphan(&slot.heap, server_h2_slot_orphan_give, slot) {
+		return
+	}
+
+	server_h2_slot_orphan_give(slot)
+}
+
+server_h2_slot_orphan_give :: proc(user: rawptr) {
+	slot := cast(^Server_H2_Slot)user
+	server, pool := slot.server, slot.pool
+	budget.block_give(pool, cast([^]u8)slot)
+	sync.atomic_sub(&server._orphans, 1)
 }
 
 server_ws_slots :: proc(s: ^Server) -> ^budget.Block_Pool {

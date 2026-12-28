@@ -148,7 +148,6 @@ Server :: struct {
 	_handshake_swept: time.Tick,
 	_handshake_cuts:  int,
 	_orphans:     int,
-	_h2_heap_bytes: int,
 	_held:        bool,
 	_parked:      net.TCP_Socket,
 	_parked_on:   bool,
@@ -225,7 +224,6 @@ Server_Connection :: struct {
 	awaiting_since: time.Tick,
 	awaited:        time.Duration,
 	_load:     Load_Source,
-	_heap:     Budget_Slot_Heap,
 	_records:  TLS_Record_Source,
 	unit_records:   int,
 	unit_moved:     int,
@@ -329,7 +327,6 @@ server_begin :: proc(
 
 	shape := server_memory_shape(settings, workers)
 	s._plan = server_memory_plan(s._config.memory_limit, shape)
-	s._h2_heap_bytes = server_connection_heap_bytes(shape)
 
 	if s._plan.shortfall_bytes > 0 {
 		s^ = {}
@@ -2791,14 +2788,19 @@ server_connection_h2 :: proc(conn: ^Server_Connection) -> bool {
 		backing = s._allocator
 	}
 
+	conn.h2 = server_connection_h2_record(conn)
+
+	if conn.h2 == nil {
+		return false
+	}
+
 	if budget.managed(s._config.scope) {
 		config.allocator = backing
 	} else if config.allocator.procedure == nil {
-		config.allocator = server_connection_allocator(conn)
-		config.reserve_tables = conn._heap.region != nil
-		budget.slot_heap_extend(&conn._heap, block_pools_h2_extensions(&s._blocks))
 		conn._load.gauge = &s._gauge
 		conn._load.backing = backing
+		config.allocator = server_connection_h2_allocator(conn)
+		config.reserve_tables = s._records_pools.connections != nil
 		config.request_allocator = load_allocator(&conn._load)
 	} else {
 		conn._load.gauge = &s._gauge
@@ -2810,11 +2812,6 @@ server_connection_h2 :: proc(conn: ^Server_Connection) -> bool {
 	config.blocks = block_pools_current(&s._blocks)
 	config.lifetime_pairs = block_pools_pairs(&s._blocks)
 	config.buffers = block_pools_h2_buffers(&s._blocks)
-
-	conn.h2 = server_connection_h2_record(conn)
-	if conn.h2 == nil {
-		return false
-	}
 
 	if h2_server_begin(conn.h2, &conn.task, &conn.stream, config, server_h2_handler, conn) != nil {
 		return false
