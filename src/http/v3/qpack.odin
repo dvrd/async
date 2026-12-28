@@ -754,6 +754,11 @@ block_wait :: proc(dec: ^Decoder, stream_id: u64) -> (Error, Error_Scope) {
 	return .Blocked, .Stream
 }
 
+Section_Storage :: struct {
+	more: proc(user: rawptr, stored, least: int) -> []u8,
+	user: rawptr,
+}
+
 Section_Walk :: struct {
 	count:       int,
 	stored:      int,
@@ -773,6 +778,7 @@ walk_fields :: proc(
 	tokens: []u8,
 	storage: []u8,
 	write: bool,
+	further: Section_Storage = {},
 ) -> (
 	walk: Section_Walk,
 	error: Error,
@@ -780,6 +786,8 @@ walk_fields :: proc(
 ) {
 	off := 0
 	section := u64(0)
+	rest := storage
+	asked := -1
 	walk.well_formed = true
 
 	for off < len(src) {
@@ -788,16 +796,24 @@ walk_fields :: proc(
 		}
 
 		room := write && !walk.undersized && walk.count < len(fields)
-		rest := storage[walk.stored:] if room && walk.stored <= len(storage) else nil
 		line, decoded, decoded_scope := represent(
 			table,
 			src[off:],
 			base,
 			declared,
 			limits,
-			rest,
+			rest if room else nil,
 			room,
 		)
+
+		if room && decoded == nil && further.more != nil && !line_fits(line, rest) {
+			assert(walk.count != asked, "a line fits the room it asked for")
+
+			if next := further.more(further.user, walk.stored, line.size); next != nil {
+				rest, asked = next, walk.count
+				continue
+			}
+		}
 
 		if line.written > 0 {
 			walk.written = walk.stored + line.written
@@ -823,8 +839,9 @@ walk_fields :: proc(
 			walk.required = line.absolute + 1
 		}
 
-		if room && line.held && line.size <= len(storage) - walk.stored {
+		if room && line_fits(line, rest) {
 			fields[walk.count] = line.field
+			rest = rest[line.size:]
 
 			if walk.count < len(tokens) {
 				tokens[walk.count] = line.facts.token
@@ -841,6 +858,10 @@ walk_fields :: proc(
 	}
 
 	return walk, {}, .None
+}
+
+line_fits :: proc(line: Line, room: []u8) -> bool {
+	return line.held && line.size <= len(room)
 }
 
 section_cap :: proc(dec: ^Decoder) -> u64 {
@@ -892,6 +913,7 @@ section_decode :: proc(
 	tokens: []u8,
 	storage: []u8,
 	complete: bool,
+	further: Section_Storage = {},
 ) -> (
 	section: Section_Decoded,
 	error: Error,
@@ -933,6 +955,7 @@ section_decode :: proc(
 		tokens,
 		storage,
 		complete,
+		further,
 	)
 	section.stored = walk.written
 

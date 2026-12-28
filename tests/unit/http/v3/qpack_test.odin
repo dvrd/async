@@ -1941,3 +1941,120 @@ qpack_transport_without_a_dynamic_table_allocates_nothing :: proc(t: ^testing.T)
 	qpack_transport_destroy(&dynamic_q)
 	testing.expect_value(t, len(tracker.allocation_map), 0)
 }
+
+Section_Pieces :: struct {
+	memory:             []u8,
+	least, at, taken:   int,
+	asked_stored:       int,
+	pieces:             [16][]u8,
+}
+
+section_pieces_more :: proc(user: rawptr, stored, least: int) -> []u8 {
+	source := cast(^Section_Pieces)user
+	source.asked_stored = stored
+	size := max(least, source.least)
+	if source.at + size + 1 > len(source.memory) || source.taken == len(source.pieces) do return nil
+	piece := source.memory[source.at:][:size]
+	source.pieces[source.taken] = piece
+	source.at += size + 1
+	source.taken += 1
+	return piece
+}
+
+@(test)
+qpack_a_section_continues_in_the_storage_it_is_given :: proc(t: ^testing.T) {
+	GUARD :: 0xee
+	enc: Encoder
+	dec: Decoder
+	ee, de: [8]Entry
+	es, ds: [512]u8
+	er: [4]Section_Ref
+	db: [4]Blocked_Stream
+	testing.expect(t, qpack_open(&enc, &dec, ee[:], es[:], er[:], de[:], ds[:], db[:], 220, 1) == nil)
+	scratch: [128]u8
+	insert: [64]u8
+	n, encoded := encoder_set_capacity(&enc, insert[:], 220)
+	assert(encoded == nil && qpack_feed(&dec.table, insert[:n], scratch[:], dec.limits) == nil)
+
+	for pair in ([][2]string{{"content-length", "5"}, {"x-dynamic", "0123456789abcdef"}}) {
+		n, encoded = encoder_insert(&enc, insert[:], scratch[:], pair[0], pair[1])
+		assert(encoded == nil && qpack_feed(&dec.table, insert[:n], scratch[:], dec.limits) == nil)
+	}
+
+	huffman: [16]u8
+	host := codec_hex("8cf1e3c2e5f23a6ba0ab90f4ff", huffman[:])
+	block: [96]u8
+	at := copy(block[:], []u8{0x03, 0x00, 0xd1, 0xd7, 0xc1, 0x50})
+	at += copy(block[at:], host)
+	at += copy(block[at:], []u8{0x80, 0x81, 0x23, 'x', '-', 'a', 0x05, 'v', 'a', 'l', 'u', 'e', 0x31, 'y', 0x00})
+	whole: [8]Field
+	whole_tokens: [8]u8
+	storage: [256]u8
+	want, decoded, _ := section_decode(&dec, 0, block[:at], whole[:], whole_tokens[:], storage[:], true)
+	assert(decoded == nil && want.count == 8 && want.well_formed)
+	testing.expect_value(t, whole[3], Field{":authority", "www.example.com", false})
+	testing.expect_value(t, whole[4], Field{"x-dynamic", "0123456789abcdef", false})
+
+	for least in 0 ..= 100 {
+		memory: [512]u8
+		mem.set(&memory, GUARD, len(memory))
+		source := Section_Pieces { memory = memory[:], least = least }
+		fields: [8]Field
+		tokens: [8]u8
+		first := memory[len(memory) - min(least, 40):]
+		section, failed, _ := section_decode(
+			&dec,
+			0,
+			block[:at],
+			fields[:],
+			tokens[:],
+			first,
+			true,
+			{ section_pieces_more, &source },
+		)
+		testing.expectf(t, failed == nil, "pieces of %d: %v", least, failed)
+		testing.expectf(t, section == want, "pieces of %d: %v, not %v", least, section, want)
+		testing.expectf(t, fields == whole && tokens == whole_tokens, "pieces of %d: %v", least, fields)
+
+		for piece in source.pieces[:source.taken] {
+			testing.expectf(t, raw_data(piece)[len(piece)] == GUARD, "pieces of %d: written past its end", least)
+		}
+	}
+
+	source := Section_Pieces { memory = storage[:] }
+	_, decoded, _ = section_decode(
+		&dec,
+		0,
+		block[:at],
+		whole[:],
+		whole_tokens[:],
+		storage[:want.stored],
+		true,
+		{ section_pieces_more, &source },
+	)
+	testing.expect(t, decoded == nil && source.taken == 0, "a section that fits asks for nothing")
+}
+
+@(test)
+qpack_a_section_refused_more_storage_is_checked_to_its_end :: proc(t: ^testing.T) {
+	enc: Encoder
+	dec: Decoder
+	ee, de: [8]Entry
+	es, ds: [512]u8
+	er: [4]Section_Ref
+	db: [4]Blocked_Stream
+	testing.expect(t, qpack_open(&enc, &dec, ee[:], es[:], er[:], de[:], ds[:], db[:], 0, 0) == nil)
+	block := []u8{0x00, 0x00, 0xd1, 0xc1, 0x50, 0x03, 'a', '.', 'b', 0x21, 'x', 0x01, 'y'}
+	broken := []u8{0x00, 0x00, 0xd1, 0xc1, 0x50, 0x03, 'a', '.', 'b', 0x29, 0xff, 0x01, 'y'}
+	fields: [4]Field
+	tokens: [4]u8
+	storage: [16]u8
+	source: Section_Pieces
+	further := Section_Storage { section_pieces_more, &source }
+	_, decoded, scope := section_decode(&dec, 0, block, fields[:], tokens[:], storage[:], true, further)
+	testing.expect(t, decoded == Error(.Destination_Undersized) && scope == .None)
+	testing.expect_value(t, source.asked_stored, len(":methodGET:path/"))
+	testing.expect_value(t, fields, [4]Field{})
+	_, decoded, scope = section_decode(&dec, 0, broken, fields[:], tokens[:], storage[:], true, further)
+	testing.expect(t, decoded == Error_Code.Qpack_Decompression_Failed && scope == .Connection)
+}

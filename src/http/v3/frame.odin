@@ -822,6 +822,7 @@ headers_decode_section :: proc(
 	kind: Section_Kind,
 	complete: bool,
 	extended_connect_allowed: bool = false,
+	further: Section_Storage = {},
 ) -> (
 	section: Section_Decoded,
 	summary: Section_Summary,
@@ -830,7 +831,16 @@ headers_decode_section :: proc(
 ) {
 	tokens: [SECTION_TOKENS]u8 = ---
 	room := tokens[:min(len(fields), SECTION_TOKENS)]
-	section, error, scope = section_decode(dec, stream_id, src, fields, room, storage, complete)
+	section, error, scope = section_decode(
+		dec,
+		stream_id,
+		src,
+		fields,
+		room,
+		storage,
+		complete,
+		further,
+	)
 
 	if error != nil {
 		return
