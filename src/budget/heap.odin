@@ -22,6 +22,7 @@ Slot_Heap :: struct {
 Slot_Region :: struct {
 	octets: []u8,
 	first:  u32,
+	high:   u32,
 }
 
 Slot_Heap_Extension :: struct {
@@ -112,6 +113,18 @@ slot_region_init :: proc(region: ^Slot_Region, octets: []u8) {
 	region.octets, region.first = octets, 0
 	block := slot_region_header(region, 0)
 	block^ = { size = u32(len(octets)), next = SLOT_REGION_END, free = true }
+}
+
+slot_region_wipe :: proc(region: ^Slot_Region) {
+	used := region.octets[:region.high]
+	sanitizer.address_unpoison(used)
+	mem.zero_slice(used)
+	region.high = 0
+}
+
+slot_heap_wipe :: proc(heap: ^Slot_Heap) {
+	assert(heap.live == 0 && heap.extended == nil, "a slot heap is wiped once it is empty")
+	slot_region_wipe(&heap.region)
 }
 
 slot_heap_allocator :: proc(heap: ^Slot_Heap) -> mem.Allocator {
@@ -228,6 +241,7 @@ slot_region_take :: proc(
 		}
 
 		block.free = false
+		region.high = max(region.high, offset + block.size)
 		payload = region.octets[int(offset) + SLOT_HEAP_HEADER:][:size]
 		sanitizer.address_unpoison(payload)
 		if zeroed do mem.zero_slice(payload)
@@ -425,6 +439,7 @@ slot_heap_free :: proc(heap: ^Slot_Heap, memory: rawptr) -> mem.Allocator_Error 
 	sync.mutex_unlock(&heap.mu)
 
 	if emptied != nil {
+		slot_region_wipe(&emptied.region)
 		block_give(pool.large if emptied.large else pool, cast([^]u8)emptied)
 	}
 

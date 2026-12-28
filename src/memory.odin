@@ -1425,6 +1425,7 @@ server_h2_slot_give :: proc(slot: ^Server_H2_Slot) {
 server_h2_slot_orphan_give :: proc(user: rawptr) {
 	slot := cast(^Server_H2_Slot)user
 	server, pool := slot.server, slot.pool
+	budget.slot_heap_wipe(&slot.heap)
 	budget.block_give(pool, cast([^]u8)slot)
 	sync.atomic_sub(&server._orphans, 1)
 }

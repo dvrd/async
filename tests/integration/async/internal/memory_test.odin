@@ -1877,6 +1877,244 @@ pool_h2_blocks_go_back_when_the_streams_close :: proc(t: ^testing.T) {
 	testing.expect_value(t, server_memory(&run.s).used_bytes, before)
 }
 
+POOL_SECRET :: "a cookie nobody else may ever see"
+
+@(no_sanitize_address)
+pool_secret_find :: proc(memory: []u8, from: int) -> int {
+	secret := transmute([]u8)string(POOL_SECRET)
+
+	#no_bounds_check for at := from; at + len(secret) <= len(memory); at += 1 {
+		if at % 8 == 0 && (cast(^u64)&memory[at])^ == 0 {
+			at += 7
+			continue
+		}
+
+		same := 0
+		for same < len(secret) && memory[at + same] == secret[same] do same += 1
+		if same == len(secret) do return at
+	}
+
+	return -1
+}
+
+pool_secret_holders :: proc(s: ^Server) -> string {
+	region := s._region.base[:s._region.reserved_bytes]
+	offsets: [SERVER_POOLS]i64
+	_, valid := budget.memory_plan_layout({specs = s._plan.specs[:]}, offsets[:])
+	assert(valid)
+	holders := strings.builder_make(context.temp_allocator)
+
+	for spec, i in s._plan.specs {
+		pool := region[offsets[i]:][:spec.stride * spec.count]
+		blocks, last := 0, -1
+
+		for at := pool_secret_find(pool, 0); at >= 0; at = pool_secret_find(pool, at + 1) {
+			if at / spec.stride != last do blocks += 1
+			last = at / spec.stride
+		}
+
+		if blocks > 0 do fmt.sbprintf(&holders, "%d of %s ", blocks, spec.name)
+	}
+
+	return strings.to_string(holders)
+}
+
+pool_secret_echo :: proc(request: ^Server_Request, response: ^Server_Response, run: ^Pool_Server) -> Resume_Result {
+	Echo :: struct {
+		body: [8192]u8,
+		size: int,
+	}
+	if run.ws do return pool_server_ws(run, request, response)
+	if request_closed(request) do return .Done
+	echo := cast(^Echo)request.user
+	if echo == nil {
+		echo = new(Echo, request_allocator(request))
+		request.user = echo
+	}
+	for {
+		n, error := request_body_read(request, echo.body[echo.size:])
+		echo.size += n
+		if error == .Pending do return .Waiting
+		if error != nil do break
+	}
+	secret, _ := request_header(request, "x-secret")
+	assert(response_bytes(response, .OK, echo.body[:echo.size], {{"x-secret", secret}}) == nil)
+	return .Done
+}
+
+Pool_Secret_Part :: enum {
+	All,
+	Body,
+	Head,
+}
+
+pool_secret_send :: proc(c: ^Pool_Client, multiplexed: bool, secret: string, part: Pool_Secret_Part) -> bool {
+	wire: [dynamic]u8
+	defer delete(wire)
+
+	if !multiplexed {
+		request := "POST /a HTTP/1.1\r\nHost: localhost\r\nX-Secret: %s\r\nContent-Length: %d\r\n\r\n%s"
+		append(&wire, fmt.tprintf(request, secret, len(secret), secret))
+		if part == .Body do resize(&wire, len(wire) - 1)
+		if part == .Head do resize(&wire, len(wire) - len(secret) - 1)
+		_, failed := tls_api.write(&c.conn, wire[:])
+		if part != .All do return failed == nil
+		answer: [16384]u8
+		got := 0
+
+		for failed == nil && got < 2 * len(secret) {
+			n: int
+			n, failed = tls_api.read(&c.conn, answer[got:])
+			got += n
+		}
+
+		return failed == nil && strings.has_prefix(string(answer[:got]), "HTTP/1.1 200")
+	}
+
+	head: [dynamic]u8
+	defer delete(head)
+	append(&head, 0x83, 0x87, 0x84, 0x41, 9)
+	append(&head, "localhost")
+	append(&head, 0x40, 8)
+	append(&head, "x-secret")
+
+	if len(secret) < 127 {
+		append(&head, u8(len(secret)))
+	} else {
+		rest := len(secret) - 127
+		append(&head, 127, u8(rest) | 0x80, u8(rest >> 7))
+	}
+
+	append(&head, secret)
+	pool_h2_frame(&wire, 1, 0 if part == .Head else 4, 1, head[:])
+	if part != .Head do pool_h2_frame(&wire, 0, 1, 1, transmute([]u8)secret)
+	if part == .Body do resize(&wire, len(wire) - 1)
+	_, failed := tls_api.write(&c.conn, wire[:])
+	if part != .All do return failed == nil
+	ends, _ := pool_h2_count_until(c, 1)
+	return failed == nil && ends == 1
+}
+
+pool_secret_send_h3 :: proc(run: ^Pool_Server, roots: ^Cert_Pool, secret: string) -> bool {
+	pool := new(http3.Pool)
+	defer free(pool)
+	assert(http3.pool_init(pool, {max_lanes = 1}, context.allocator) == .None)
+	defer http3.pool_close(pool)
+	result := new(http3.Client_Result)
+	defer free(result)
+	http3.pool_exchange_request(
+		result,
+		pool,
+		{net.IP4_Loopback, server_quic_port(&run.s)},
+		"synthetic.invalid",
+		{
+			method    = "POST",
+			target    = "/",
+			authority = "synthetic.invalid",
+			headers   = {{name = "x-secret", value = secret}},
+			body      = transmute([]u8)secret,
+		},
+		roots.roots[:roots.count],
+		time.time_add(time.now(), 30 * time.Second),
+	)
+	return result.error == .None && result.status == .OK
+}
+
+pool_secret_gone :: proc(t: ^testing.T, run: ^Pool_Server, name: string) {
+	for _ in 0 ..< 500 {
+		memory := server_memory(&run.s)
+		held := memory.pools[SERVER_POOL_CONNECTION].used + memory.pools[SERVER_POOL_H3_CONNECTION].used
+		if held + memory.pools[SERVER_POOL_H2_CONNECTION].used == 0 do break
+		time.sleep(10 * time.Millisecond)
+	}
+
+	holders := pool_secret_holders(&run.s)
+	testing.expectf(t, holders == "", "%s: the secret is still in %s", name, holders)
+}
+
+@(test)
+pool_a_closed_connection_leaves_nothing_of_its_requests_in_memory :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	credentials: Pool_Credentials
+	if !pool_credentials_load(t, &credentials) {
+		return
+	}
+	defer pool_credentials_destroy(t, &credentials)
+	r: Runtime
+	run := new(Pool_Server)
+	defer free(run)
+	certificates := []^Certificate{credentials.store}
+	run.custom = proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result {
+		return pool_secret_echo(request, response, cast(^Pool_Server)user)
+	}
+	run.config = {
+		tls       = Accept_TLS_Config{certificates = certificates},
+		protocols = {.HTTP1, .HTTP2, .HTTP3},
+		http3     = {max_connections = 4},
+	}
+	if !pool_h2_tls_server(t, &r, run) {
+		return
+	}
+	defer pool_server_stop(t, &r, run)
+
+	for copies in ([2]int{1, 150}) {
+		secret := strings.repeat(POOL_SECRET, copies, context.temp_allocator)
+
+		for part in Pool_Secret_Part {
+			for multiplexed in ([2]bool{false, true}) {
+				name := fmt.tprintf("HTTP/%s, %v of %d octets", "2" if multiplexed else "1.1", part, len(secret))
+				c: Pool_Client
+				roots := &credentials.roots
+				opened := pool_h2_open(t, &c, run, roots) if multiplexed else pool_client_open(t, &c, run.port, roots)
+				testing.expectf(t, opened && pool_secret_send(&c, multiplexed, secret, part), "%s: sent", name)
+
+				for _ in 0 ..< 500 {
+					if part == .All || pool_secret_holders(&run.s) != "" do break
+					time.sleep(10 * time.Millisecond)
+				}
+
+				if part != .All || multiplexed && copies == 1 {
+					testing.expectf(t, pool_secret_holders(&run.s) != "", "%s: an open connection holds it", name)
+				}
+
+				pool_client_close(&c)
+				pool_secret_gone(t, run, name)
+			}
+		}
+
+		testing.expect(t, pool_secret_send_h3(run, &credentials.roots, secret), "HTTP/3: answered")
+		pool_secret_gone(t, run, fmt.tprintf("HTTP/3, %d octets", len(secret)))
+	}
+}
+
+@(test)
+pool_a_closed_websocket_leaves_nothing_of_its_messages_in_memory :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 64, io_capacity = 128}) == nil)
+	assert(start(&r) == nil)
+	run := new(Pool_Server)
+	defer free(run)
+	run.ws = true
+	run.config = {protocols = {.HTTP1}}
+	if !pool_server_start(t, &r, run) {
+		return
+	}
+	defer pool_server_stop(t, &r, run)
+	socket, ok := pool_plain_dial(t, run.port)
+	assert(ok)
+	testing.expect_value(t, pool_ws_upgrade(socket), 101)
+	testing.expect(t, pool_ws_echo(socket, POOL_SECRET), "echoed")
+	net.close(socket)
+
+	for _ in 0 ..< 500 {
+		if server_memory(&run.s).pools[SERVER_POOL_WS_SESSION].used == 0 do break
+		time.sleep(10 * time.Millisecond)
+	}
+
+	pool_secret_gone(t, run, "WebSocket")
+}
+
 @(test)
 pool_h2_a_connection_waiting_for_a_record_holds_no_h2_buffer :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)

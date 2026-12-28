@@ -2003,7 +2003,7 @@ h2_driver_buffer_end :: proc(d: ^H2_Driver) {
 	}
 
 	budget.block_pool_wait_end(d.buffers, &d.buffer_waiter)
-	d.scratch_out, d.section_out = false, false
+	assert(!d.scratch_out && !d.section_out)
 
 	if d.buffer != nil {
 		block := raw_data(d.buffer)

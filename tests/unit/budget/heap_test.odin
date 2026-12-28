@@ -2,6 +2,7 @@ package budget
 
 import rt "base:runtime"
 import "base:sanitizer"
+import "core:bytes"
 import "core:mem"
 import "core:testing"
 
@@ -226,6 +227,42 @@ a_slot_heap_counts_its_extensions_in_the_tally_it_joined :: proc(t: ^testing.T) 
 	mem.free_bytes(after, allocator)
 	testing.expect_value(t, tally, Block_Tally{})
 	testing.expect_value(t, heap.held, 0)
+}
+
+@(test)
+a_slot_heap_wipes_what_another_will_have :: proc(t: ^testing.T) {
+	SECRET :: "a cookie nobody else may see"
+	f: Tally_Fixture
+	tally_fixture_init(&f)
+	defer tally_fixture_destroy(t, &f)
+	region := slot_heap_test_region(1024)
+	defer slot_heap_test_free(region)
+	heap: Slot_Heap
+	slot_heap_init(&heap, region, &f.pool)
+	allocator := slot_heap_allocator(&heap)
+	pieces: [4][]u8
+
+	for size, i in ([4]int{ 700, 1800, 1900, 5000 }) {
+		pieces[i], _ = mem.alloc_bytes(size, 16, allocator)
+
+		for at := 0; at < size; at += len(SECRET) {
+			copy(pieces[i][at:], SECRET)
+		}
+	}
+
+	testing.expect(t, block_pool_out(&f.pool) == 1 && block_pool_out(&f.large) == 1)
+
+	for piece in pieces {
+		mem.free_bytes(piece, allocator)
+	}
+
+	slot_heap_wipe(&heap)
+
+	for storage, i in ([3][]u8{ region, f.region, f.large_region }) {
+		sanitizer.address_unpoison(storage)
+		at := bytes.index(storage, transmute([]u8)string(SECRET))
+		testing.expectf(t, at < 0, "storage %v still holds it at %v", i, at)
+	}
 }
 
 @(test)
