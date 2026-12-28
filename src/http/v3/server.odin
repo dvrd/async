@@ -642,6 +642,16 @@ Live_Handshake :: struct {
 	crypto_in:       [2]quic.Crypto_Reassembly,
 	handshake_ecn:   Handshake_ECN,
 	crypto:          Live_Crypto,
+	early_policy:    tls.Server_Early_Data_Config,
+	ticket_policy:   tls.Server_Ticket_Config,
+	early_profile:   [EARLY_PROFILE_SIZE]u8,
+	recv_n, fed:     [2]int,
+	send_n, send_at: [3]int,
+	flight_at:       i64,
+	flight_pto:      i64,
+	ack_win:         [3]Ack_Window,
+	ack_dirty:       [3]bool,
+	next_pn:         [3]u64,
 }
 
 live_handshake_caps :: proc(config: Live_Config) -> [2]int {
@@ -687,9 +697,6 @@ Live :: struct {
 	handshake_deadline, timeout_until, timeout_last_sent:      i64,
 	timeout_closing, timeout_sent, handshake_output_eliciting: bool,
 	shutdown:                                                  Goaway_State,
-	early_policy:                                              tls.Server_Early_Data_Config,
-	ticket_policy:                                             tls.Server_Ticket_Config,
-	early_profile:                                             [EARLY_PROFILE_SIZE]u8,
 	reset_lease:                                               quic.Reset_CID_Lease,
 	migration_ready:                                           bool,
 	pending_output:                                            Pending_Datagram,
@@ -705,8 +712,6 @@ Live :: struct {
 	using handshake:                                           ^Live_Handshake,
 	client_scid:                                               [20]u8,
 	client_scid_len:                                           int,
-	extra_cid:                                                 [LIVE_SCID_LEN]u8,
-	extra_token:                                               [16]u8,
 	installed:                                                 bool,
 	have_app:                                                  bool,
 	await_finished:                                            bool,
@@ -716,15 +721,7 @@ Live :: struct {
 	request_decoded:                                           bool,
 	response_built:                                            bool,
 	graceful:                                                  bool,
-	recv_n:                                                    [3]int,
-	fed:                                                       [3]int,
-	send_n:                                                    [3]int,
-	send_at:                                                   [3]int,
-	flight_at, flight_pto:                                     i64,
 	handshake_seen:                                            bool,
-	ack_win:                                                   [3]Ack_Window,
-	ack_dirty:                                                 [3]bool,
-	next_pn:                                                   [3]u64,
 	bytes_out:                                                 int,
 	peer_max_data:                                             u64,
 	peer_bidi_local:                                           u64,
@@ -3982,7 +3979,7 @@ live_due :: proc(p: ^Live, now: i64) -> i64 {
 		note(&earliest, transport_us(p.handshake_deadline))
 	}
 
-	if !p.adopted && p.validated && p.flight_at != 0 {
+	if p.handshake != nil && p.validated && p.flight_at != 0 {
 		note(&earliest, transport_us(p.flight_at + p.flight_pto))
 	}
 

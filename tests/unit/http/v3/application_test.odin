@@ -3695,6 +3695,8 @@ h3_early_data_without_the_anti_replay_table_requires_a_request_policy :: proc(t:
 	s := new(Live)
 	defer free(s)
 	s.config.tickets = &tickets
+	assert(live_handshake_claim(s))
+	defer live_handshake_free(s)
 	configured := live_early_configure(s)
 	testing.expect(t, configured != nil && configured.early_data == nil, "no policy leaves the tickets without early data")
 	s.config.early_request_policy = policy

@@ -381,7 +381,7 @@ live_adopt :: proc(s: ^Live) -> bool {
 		ticket_error: quic.Connection_Error
 
 		when ODIN_TEST {
-			ticket_error = adopt_ticket_fault
+			ticket_error, adopt_ticket_fault = adopt_ticket_fault, .None
 		}
 
 		if ticket_error == .None {

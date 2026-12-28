@@ -658,11 +658,17 @@ h3_server_ignores_retry_and_version_negotiation :: proc(t: ^testing.T) {
 		s.client_scid_len = copy(s.client_scid[:], client)
 		s.installed = true
 		s.adopted = adopted
-		s.next_pn = {2, 3, 4}
+
+		if !adopted {
+			assert(live_handshake_claim(s))
+			s.next_pn = {2, 3, 4}
+		}
+
+		defer live_handshake_free(s)
 		live_ingest(s, retry[:retry_n])
 		live_ingest(s, version_negotiation[:version_negotiation_n])
 		testing.expectf(t, !s.dead, "adopted %v: died: %s", adopted, s.reason)
-		testing.expect(t, s.next_pn == {2, 3, 4} && s.ack_dirty == {})
+		testing.expect(t, adopted || s.next_pn == {2, 3, 4} && s.ack_dirty == {})
 		testing.expect(t, !s.validated && !s.handshake_seen && !s.have_peer)
 		testing.expect_value(t, s.bytes_out, 0)
 	}

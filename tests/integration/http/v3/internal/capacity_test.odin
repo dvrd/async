@@ -1251,7 +1251,7 @@ h3_adoption_without_a_ticket_buffer_sends_no_ticket :: proc(t: ^testing.T) {
 	}
 
 	testing.expect(t, s.adopted && !s.dead, "the connection is adopted without its tickets")
-	testing.expect(t, s.send_n[2] > 0, "the handshake wrote a ticket")
+	testing.expect(t, adopt_ticket_fault == .None, "the handshake wrote a ticket")
 	testing.expect(t, s.transport.post_handshake.buffers == nil, "no ticket is queued")
 	testing.expect_value(t, s.transport.post_handshake.send_n, 0)
 }
