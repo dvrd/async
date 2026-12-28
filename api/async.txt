@@ -1832,6 +1832,7 @@ internal	H2_Driver.output_rate	field	i64
 internal	H2_Driver.output_grace	field	time.Duration
 internal	H2_Driver.output	field	http.Rate_Account
 internal	H2_Driver.output_blocked	field	bool
+internal	H2_Driver.delivered	field	bool
 internal	H2_Driver.output_charged	field	bool
 internal	H2_Driver.output_check	field	Deadline
 internal	H2_Driver.engine_ready	field	bool
@@ -2155,6 +2156,7 @@ internal	H2_Server_Stream.rate_check	field	Deadline
 internal	H2_Server_Stream.rate_override	field	int
 internal	H2_Server_Stream.response_rate	field	int
 internal	H2_Server_Stream.dirty	field	bool
+internal	H2_Server_Stream.waits_output	field	bool
 internal	H2_Server_Stream.queued	field	bool
 internal	H2_Server_Stream.dirty_next	field	^H2_Server_Stream
 internal	H2_Server_Stream.slot	field	int
@@ -4168,6 +4170,7 @@ internal	h2_driver_buffer_end	proc	proc(d: ^H2_Driver)
 internal	h2_driver_buffer_ready	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_buffer_settle	proc	proc(d: ^H2_Driver)
 internal	h2_driver_buffer_wake	proc	proc(user: rawptr) -> bool
+internal	h2_driver_check_refusal	proc	proc(d: ^H2_Driver)
 internal	h2_driver_confirmed	proc	proc(d: ^H2_Driver)
 internal	h2_driver_data_allocator	proc	proc(d: ^H2_Driver) -> mem.Allocator
 internal	h2_driver_date	proc	proc(d: ^H2_Driver) -> string
@@ -4202,6 +4205,7 @@ internal	h2_driver_output_tick	proc	proc(d: ^H2_Driver) -> i64
 internal	h2_driver_read	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_reap	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_record	proc	proc(d: ^H2_Driver, error: Error)
+internal	h2_driver_refuses	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_remember	proc	proc(d: ^H2_Driver, handle: http2.Stream_Handle) -> bool
 internal	h2_driver_response_fields	proc	proc(d: ^H2_Driver, head: ^H2_Head, status: HTTP_Status, headers: []http.Header, content_length: i64, with_length: bool, method := "", date := "") -> ([]hpack.Field, bool)
 internal	h2_driver_scratch_give	proc	proc(user: rawptr, scratch: []u8, written: int)
@@ -4372,6 +4376,8 @@ internal	h2_server_ready	proc	proc(st: ^H2_Server_Stream)
 internal	h2_server_ready_check	proc	proc(s: ^H2_Server)
 internal	h2_server_ready_take	proc	proc(s: ^H2_Server) -> ^H2_Server_Stream
 internal	h2_server_ready_woken	proc	proc(st: ^H2_Server_Stream)
+internal	h2_server_refused	proc	proc(st: ^H2_Server_Stream)
+internal	h2_server_refused_wake	proc	proc(s: ^H2_Server)
 internal	h2_server_release	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_request	proc	proc(s: ^H2_Server, id: H2_Stream_Id) -> ^H2_Server_Stream
 internal	h2_server_request_allocator	proc	proc(s: ^H2_Server) -> mem.Allocator

@@ -218,6 +218,22 @@ The last octets of a blocked record could go out while the stream was getting re
 
 `stream_wait` now answers that the stream can go on. **Hosts check:** nothing in code. A host that runs its own loop over `stream_write` and `stream_wait` may have no such timer: its connection could sleep until its deadline. Saba's WebSocket loop waits this way.
 
+### An HTTP/2 client that stays silent keeps no worker busy
+
+A worker served a connection again and again without a pause although nothing could happen on it before its client read or acknowledged something. Two kinds of clients did that to a server:
+
+- One that read no answer until 64 frames waited for it, and then sent more: requests, uploads, resets or SETTINGS.
+- One whose requests the server reset, the newest first, and that acknowledged nothing. 20 requests and a faulty frame of 13 octets for each are enough.
+
+Four such clients kept every core of a server with v0.16.2 busy. Such a connection now waits. Of 33 ways to stay silent, each measured with 4 and with 60 clients, none takes more than 4% of one core.
+
+**Hosts check:** nothing for `server_begin`. **A host that drives `shared:async/http/v2` itself (Saba)** sees more exact answers:
+
+- `connection_lifecycle` goes on until a whole round over the closing streams moved nothing. It stopped at the first one that had to wait. `.Yield` now means that the work budget was used up. `.Backpressure` with `.Control` means that a stream waits for an acknowledgement or for room in the output queue: call again after input or a write. It answered `.Yield` for as long as a closing stream was unfinished.
+- `work_used` counts what moved, and the closed streams that wait for `connection_reap`. An attempt that failed no longer counts, so it can tell whether another call is worth it.
+- A faulty frame no longer waits for one of the few PING and SETTINGS places (`pending_pings`, `pending_settings`) that its reset needs. The acknowledgement that frees a place can lie behind that frame in the same input, and a host with a small work budget then stood still.
+- New: `connection_frame_refused` tells whether heads and other frames would be answered with `Limit_Exceeded` now. It turns false once the queued output is written, or once a reset on its way is queued.
+
 ### A client that reads no answer holds one TLS record, not six
 
 A TLS connection takes its records from the pool as a unit of six, 100 KB. It kept all six while it waited for its client to read. 638 clients that asked for a streamed answer and did not read it held every record of a 1 GiB server with four workers, and no other client was served over HTTP/1.1. The rule that closes the slowest holders spared them: it divided everything a connection had moved by the time it had waited, and what the system's own buffers took at the start counted as progress for minutes.

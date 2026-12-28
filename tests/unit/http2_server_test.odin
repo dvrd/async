@@ -2976,6 +2976,152 @@ h2_driver_write_due_never_holds_a_control_frame :: proc(t: ^testing.T) {
 	testing.expect(t, h2_driver_write_due(d, true, true), "the PING's acknowledgement")
 }
 
+h2_one_written :: proc(engine: ^http2.Connection) {
+	for {
+		view, ok := http2.connection_output_front(engine)
+		if !ok do break
+		assert(http2.connection_output_advance(engine, view.token, len(view.bytes)) == nil)
+	}
+}
+
+h2_one_reset_without_barrier :: proc(o: ^H2_One) {
+	engine := &o.s._driver.engine
+	for {
+		if _, error := http2.connection_submit_ping(engine); error != nil do break
+	}
+	for {
+		if _, error := http2.connection_submit_settings(engine, nil); error != nil do break
+	}
+	h2_one_written(engine)
+	assert(http2.connection_reset(engine, o.st.handle, .Cancel) == nil)
+}
+
+@(test)
+h2_driver_engine_moves_when_it_takes_frames_again :: proc(t: ^testing.T) {
+	o: H2_One
+	block := H2_ONE_GET
+	h2_one_init(&o, block[:], true)
+	defer h2_one_destroy(&o)
+	d := &o.s._driver
+	h2_one_reset_without_barrier(&o)
+	life := &http2.receive_runtime(d.engine._state, o.st.handle)._lifecycle
+
+	for _ in 0 ..< 32 {
+		if life.reset.event_queued && life.receipts_done do break
+		_ = http2.connection_lifecycle(&d.engine, 1)
+		h2_one_written(&d.engine)
+	}
+
+	testing.expect(t, life.mandatory_hold && h2_driver_refuses(d), "only the hold is left")
+	testing.expect(t, h2_driver_engine(d), "another pass, the engine takes frames again")
+	testing.expect(t, !h2_driver_refuses(d))
+	testing.expect(t, !h2_driver_engine(d), "nothing is left to do")
+}
+
+@(test)
+h2_driver_engine_moves_when_it_delivers_an_event :: proc(t: ^testing.T) {
+	o: H2_One
+	block := H2_ONE_GET
+	h2_one_init(&o, block[:], true)
+	defer h2_one_destroy(&o)
+	d := &o.s._driver
+	assert(http2.connection_sink(&d.engine, h2_driver_sink, d) == nil)
+	d.hooks = {
+		owner = &o,
+		event = proc(owner: rawptr, event: ^http2.Event_Payload) -> H2_Event_Outcome { return .Release },
+	}
+	h2_one_reset_without_barrier(&o)
+	life := &http2.receive_runtime(d.engine._state, o.st.handle)._lifecycle
+
+	for _ in 0 ..< 32 {
+		if life.reset.wire_queued do break
+		_ = http2.connection_lifecycle(&d.engine, 1)
+	}
+
+	h2_one_written(&d.engine)
+	http2.lifecycle_unhold(d.engine._state, http2.receive_runtime(d.engine._state, o.st.handle))
+	testing.expect(t, !life.reset.event_queued && !h2_driver_refuses(d), "only the event is left")
+	testing.expect(t, h2_driver_engine(d), "another pass, a handler has news")
+	testing.expect(t, life.reset.event_queued && d.delivered)
+	testing.expect(t, !h2_driver_engine(d), "nothing is left to do")
+}
+
+H2_Refused_Answer :: enum {
+	Head,
+	Too_Large,
+	Trailers,
+}
+
+@(test)
+h2_server_a_refused_answer_waits_without_a_yield :: proc(t: ^testing.T) {
+	for kind in H2_Refused_Answer {
+		h2_refused_answer_case(t, kind)
+	}
+}
+
+h2_refused_answer_case :: proc(t: ^testing.T, kind: H2_Refused_Answer) {
+	o: H2_One
+	block := H2_ONE_GET
+	h2_one_init(&o, block[:], true)
+	defer h2_one_destroy(&o)
+	s, st := o.s, o.st
+	d := &s._driver
+	st.oversized = kind == .Too_Large
+
+	if kind != .Too_Large {
+		assert(exchange_respond(o.x, {status = .OK, content_length = -1}) == nil)
+	}
+
+	if kind == .Trailers {
+		_ = h2_server_outputs(s)
+		assert(st.head_sent)
+		st.response_trailers = {{"x-check", "ok"}}
+	}
+
+	defer st.response_trailers = nil
+	output :: proc(kind: H2_Refused_Answer, s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
+		if kind == .Trailers {
+			moved, _ := h2_server_output_trailers(s, st)
+			return moved
+		}
+
+		wait: H2_Server_Wait
+		return h2_server_output(s, st, &wait)
+	}
+
+	payload: [8]u8
+	for http2.control_enqueue_state(d.engine._state, {length = 8, kind = .Ping}, payload[:]) == nil {}
+	d.yield, st.ready = false, false
+	testing.expectf(t, !output(kind, s, st), "%v: the engine refuses it", kind)
+	testing.expectf(t, st.ready && !d.yield, "%v: the stream is ready, the turn may end", kind)
+
+	h2_one_written(&d.engine)
+	testing.expectf(t, output(kind, s, st), "%v: it goes out once there is room", kind)
+}
+
+@(test)
+h2_server_wakes_refused_streams_once_frames_are_taken :: proc(t: ^testing.T) {
+	o: H2_One
+	block := H2_ONE_GET
+	h2_one_init(&o, block[:], true)
+	defer h2_one_destroy(&o)
+	s, st := o.s, o.st
+	engine := &s._driver.engine
+	st.dirty = false
+	s._dirty_head, s._dirty_tail = nil, nil
+	assert(http2.control_mandatory_acquire(engine._state) == nil)
+	h2_server_refused(st)
+	h2_server_refused_wake(s)
+	testing.expect(t, !st.dirty && st.waits_output && s._waits_output, "the engine still refuses frames")
+	http2.control_mandatory_release(engine._state)
+	h2_server_refused_wake(s)
+	testing.expect(t, st.dirty && !s._waits_output, "the handler is called again")
+	st.dirty = false
+	s._dirty_head, s._dirty_tail = nil, nil
+	h2_server_refused_wake(s)
+	testing.expect(t, !st.dirty, "once")
+}
+
 @(test)
 h2_driver_more_bounds_leftover_engine_work :: proc(t: ^testing.T) {
 	d: H2_Driver

@@ -14,6 +14,7 @@ H2I_Raw :: struct {
 	socket: net.TCP_Socket,
 	input:  [65536]u8,
 	have:   int,
+	silent: bool,
 	eof:    bool,
 	frames: [16]int,
 	goaway: u32,
@@ -26,6 +27,7 @@ H2I_Raw :: struct {
 H2I_PREFACE :: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 H2I_HANG_GUARD :: 30 * time.Second
 H2I_SETTINGS :: "\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+H2I_SETTINGS_NO_WINDOW :: "\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00"
 H2I_SETTINGS_ACK :: "\x00\x00\x00\x04\x01\x00\x00\x00\x00"
 H2I_PING :: "\x00\x00\x08\x06\x00\x00\x00\x00\x00keepaliv"
 H2I_WINDOW_UPDATE :: "\x00\x00\x04\x08\x00\x00\x00\x00\x00\x00\x00\x00\x01"
@@ -78,7 +80,7 @@ h2i_pump :: proc(p: ^H2I_Raw) -> (read: int) {
 		}
 		switch {
 		case kind == 4 && flags & 1 == 0:
-			_ = h2i_send(p, H2I_SETTINGS_ACK)
+			if !p.silent do _ = h2i_send(p, H2I_SETTINGS_ACK)
 		case kind == 7 && length >= 8:
 			p.goaway = u32(p.input[13]) << 24 | u32(p.input[14]) << 16 | u32(p.input[15]) << 8 | u32(p.input[16])
 		case kind == 3 && length == 4:

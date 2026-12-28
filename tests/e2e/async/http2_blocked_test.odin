@@ -153,6 +153,247 @@ h2_server_blocked_output_waits :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
+H2B_Later :: enum {
+	Answers,
+	Trailers,
+	Continues,
+	Tunnels,
+	Settings,
+}
+
+H2B_LATER_STREAMS :: 90
+
+h2b_later :: proc(kind: H2B_Later, id: u32) -> string {
+	block := make([dynamic]u8, context.temp_allocator)
+
+	switch kind {
+	case .Answers, .Settings:
+		return h2i_get(id, "/hello")
+	case .Trailers:
+		return h2i_get(id, "/trailers-ok")
+	case .Continues:
+		append(&block, 0x83, 0x86, 0x04, 0x08)
+		append(&block, "/nolimit")
+	case .Tunnels:
+		append(&block, 0x02, 0x07)
+		append(&block, "CONNECT")
+		append(&block, 0x86, 0x04, 0x05)
+		append(&block, "/step")
+		append(&block, 0x00, 0x09)
+		append(&block, ":protocol")
+		append(&block, 0x09)
+		append(&block, "websocket")
+	}
+
+	append(&block, 0x01, 0x09)
+	append(&block, "localhost")
+
+	if kind == .Continues {
+		append(&block, 0x0f, 0x14, 0x0c)
+		append(&block, "100-continue")
+	}
+
+	frame := make([dynamic]u8, context.temp_allocator)
+	append(&frame, 0, 0, u8(len(block)), 0x01, 0x04)
+	append(&frame, u8(id >> 24), u8(id >> 16), u8(id >> 8), u8(id))
+	append(&frame, ..block[:])
+	return string(frame[:])
+}
+
+h2b_full_queue_case :: proc(t: ^testing.T, kind: H2B_Later) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	app.send_buffer = async.SERVER_SEND_BUFFER
+	h2e_app_start(
+		&app,
+		&r,
+		{
+			idle_timeout = time.Minute,
+			response_rate_grace = time.Minute,
+			response_timeout = time.Minute,
+			enable_connect_protocol = true,
+		},
+	)
+	defer end_runtime(t, &r)
+	defer h2e_app_stop(t, &app)
+	p := h2b_dial(app.port, 64 * 1024)
+	defer h2i_close(p)
+	assert(h2i_send(p, H2I_PREFACE + H2O_SETTINGS_WIDE + H2O_WINDOW_WIDE))
+	began := time.tick_now()
+	for p.frames[4] == 0 && time.tick_since(began) < 5 * time.Second do h2i_pump(p)
+	assert(h2i_send(p, h2i_get(1, "/four-free")))
+	server := h2e_first_server(&app, 10 * time.Second)
+	if !testing.expect(t, server != nil, "the connection serves") do return
+	_, _, _, _, serving := h2b_quiet_second(server, p.socket)
+	testing.expect(t, serving, "the first answer fills the line")
+
+	for n in 1 ..= H2B_LATER_STREAMS do assert(h2i_send(p, h2b_later(kind, u32(2 * n + 1))))
+	if kind == .Settings do assert(h2i_send(p, H2O_SETTINGS_WIDE))
+	for sync.atomic_load(&app.handled) < H2B_LATER_STREAMS + 1 {
+		if !testing.expect(t, time.tick_since(began) < 40 * time.Second, "a request was not handled") do return
+		time.sleep(5 * time.Millisecond)
+	}
+	resumes, passes, span, _, still := h2b_quiet_second(server, p.socket)
+	log.infof("%v behind a full queue: %d resumes, %d passes in %d s", kind, resumes, passes, span)
+	testing.expect(t, still, "the connection serves while its queue is full")
+	testing.expectf(t, h2b_quiet(resumes, passes, span), "%d resumes, %d passes in %d s", resumes, passes, span)
+
+	heads, settings := H2B_LATER_STREAMS + 1, p.frames[4]
+	if kind == .Trailers do heads += H2B_LATER_STREAMS
+	began = time.tick_now()
+	for p.frames[1] < heads && !p.eof && time.tick_since(began) < 30 * time.Second do h2i_pump(p)
+	testing.expect_value(t, p.frames[1], heads)
+	testing.expect_value(t, p.frames[3], 0)
+	if kind == .Settings do testing.expect(t, p.frames[4] > settings, "the new SETTINGS were acknowledged")
+	if kind != .Continues do return
+
+	for n in 1 ..= H2B_LATER_STREAMS do assert(h2i_send(p, h2b_data(u32(2 * n + 1), nil, true)))
+	heads += H2B_LATER_STREAMS
+	for p.frames[1] < heads && !p.eof && time.tick_since(began) < 60 * time.Second do h2i_pump(p)
+	testing.expect_value(t, p.frames[1], heads)
+}
+
+h2b_frames :: proc(p: ^H2I_Raw, kind, count: int) -> bool {
+	began := time.tick_now()
+	for p.frames[kind] < count && !p.eof && time.tick_since(began) < 10 * time.Second do h2i_pump(p)
+	return p.frames[kind] >= count
+}
+
+h2b_silent_resets_case :: proc(t: ^testing.T, newest_first: bool) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	patient := async.H2_Server_Config {
+		idle_timeout     = time.Minute,
+		response_timeout = time.Minute,
+		settings_timeout = time.Minute,
+	}
+	h2e_app_start(&app, &r, patient)
+	defer end_runtime(t, &r)
+	defer h2e_app_stop(t, &app)
+	p := h2i_dial(app.port)
+	defer h2i_close(p)
+	p.silent = true
+	assert(h2i_send(p, H2I_PREFACE + H2I_SETTINGS_NO_WINDOW + H2I_SETTINGS_ACK))
+
+	limits := async.H2_SERVER_DEFAULT_LIMITS
+	count := 2 * (limits.pending_pings + limits.pending_settings)
+	for n in 0 ..< count do assert(h2i_send(p, h2i_get(u32(2 * n + 1), "/hello")))
+	testing.expect(t, h2b_frames(p, 1, count), "every answer begins")
+
+	for n in 0 ..< count {
+		stream := 2 * (count - 1 - n if newest_first else n) + 1
+		assert(h2i_send(p, fmt.tprintf("\x00\x00\x04\x08\x00\x00\x00\x00%c\x00\x00\x00\x00", stream)))
+		testing.expectf(t, h2b_frames(p, 3, n + 1), "stream %d is reset", stream)
+	}
+
+	server := h2e_first_server(&app, 10 * time.Second)
+	if !testing.expect(t, server != nil, "the connection serves") do return
+	resumes, passes, span, _, serving := h2b_quiet_second(server, p.socket)
+	log.infof("%d resets unacknowledged: %d resumes, %d passes in %d s", count, resumes, passes, span)
+	testing.expect(t, serving, "the connection serves while no reset is acknowledged")
+	testing.expectf(t, h2b_quiet(resumes, passes, span), "%d resumes, %d passes in %d s", resumes, passes, span)
+
+	assert(h2i_send(p, h2i_get(u32(2 * count + 1), "/hello")))
+	testing.expect(t, h2b_frames(p, 1, count + 1), "a request is answered while no reset is acknowledged")
+}
+
+h2b_faults :: proc(first, count: int) -> string {
+	frames := make([dynamic]u8, context.temp_allocator)
+	for n in 0 ..< count {
+		stream := 2 * (first + n) + 1
+		append(&frames, 0, 0, 4, 8, 0, 0, 0, u8(stream >> 8), u8(stream), 0, 0, 0, 0)
+	}
+	return string(frames[:])
+}
+
+h2b_burst_case :: proc(t: ^testing.T, silent: bool) {
+	BURSTS :: 3
+	PER_BURST :: 60
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	patient := async.H2_Server_Config {
+		idle_timeout     = time.Minute,
+		response_timeout = time.Minute,
+		settings_timeout = time.Minute,
+	}
+	h2e_app_start(&app, &r, patient)
+	defer end_runtime(t, &r)
+	defer h2e_app_stop(t, &app)
+	p := h2i_dial(app.port)
+	defer h2i_close(p)
+	p.silent = silent
+	assert(h2i_send(p, H2I_PREFACE + H2I_SETTINGS_NO_WINDOW))
+	if silent do assert(h2i_send(p, H2I_SETTINGS_ACK))
+	first, heads := 0, 0
+
+	for burst in 0 ..< BURSTS {
+		if silent && burst > 0 do break
+		for n in 0 ..< PER_BURST do assert(h2i_send(p, h2i_get(u32(2 * (first + n) + 1), "/hello")))
+		heads += PER_BURST
+		if !testing.expectf(t, h2b_frames(p, 1, heads), "burst %d: %d of %d answers begin", burst, p.frames[1], heads) do return
+		after := first + PER_BURST
+		assert(h2i_send(p, fmt.tprintf("%s%s", h2b_faults(first, PER_BURST), h2i_get(u32(2 * after + 1), "/hello"))))
+		heads += 1
+		first = after + 1
+		if !testing.expectf(t, h2b_frames(p, 3, (burst + 1) * PER_BURST), "burst %d: %d streams are reset", burst, p.frames[3]) do return
+		if !testing.expectf(t, h2b_frames(p, 1, heads), "burst %d: the request behind the faults is answered", burst) do return
+	}
+}
+
+@(test)
+h2_server_answers_behind_a_burst_of_resets :: proc(t: ^testing.T) {
+	h2b_burst_case(t, false)
+}
+
+@(test)
+h2_server_answers_behind_a_burst_of_resets_nobody_acknowledges :: proc(t: ^testing.T) {
+	h2b_burst_case(t, true)
+}
+
+@(test)
+h2_server_waits_for_silent_clients_after_resets_oldest_first :: proc(t: ^testing.T) {
+	h2b_silent_resets_case(t, false)
+}
+
+@(test)
+h2_server_waits_for_silent_clients_after_resets_newest_first :: proc(t: ^testing.T) {
+	h2b_silent_resets_case(t, true)
+}
+
+@(test)
+h2_server_answers_wait_behind_a_full_queue :: proc(t: ^testing.T) {
+	h2b_full_queue_case(t, .Answers)
+}
+
+@(test)
+h2_server_trailers_wait_behind_a_full_queue :: proc(t: ^testing.T) {
+	h2b_full_queue_case(t, .Trailers)
+}
+
+@(test)
+h2_server_continues_wait_behind_a_full_queue :: proc(t: ^testing.T) {
+	h2b_full_queue_case(t, .Continues)
+}
+
+@(test)
+h2_server_tunnels_wait_behind_a_full_queue :: proc(t: ^testing.T) {
+	h2b_full_queue_case(t, .Tunnels)
+}
+
+@(test)
+h2_server_settings_wait_behind_a_full_queue :: proc(t: ^testing.T) {
+	h2b_full_queue_case(t, .Settings)
+}
+
 @(test)
 h2_server_blocked_tls_output_waits :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)

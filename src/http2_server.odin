@@ -99,6 +99,7 @@ H2_Server :: struct {
 	_starved:     bool,
 	_dirty_head:  ^H2_Server_Stream,
 	_dirty_tail:  ^H2_Server_Stream,
+	_waits_output: bool,
 	_passes:      u64,
 	_deferred:    int,
 	_ready_head:    ^H2_Server_Stream,
@@ -1077,7 +1078,7 @@ h2_tunnel_accept :: proc(
 	sent := http2.connection_send_headers(&d.engine, st.handle, fields, false)
 
 	if sent == http2.HTTP2_Error.Limit_Exceeded {
-		h2_server_mark(st)
+		h2_server_refused(st)
 		return .Pending
 	}
 
@@ -1427,7 +1428,7 @@ H2_Driver :: struct {
 	output_rate:                                i64,
 	output_grace:                               time.Duration,
 	output:                                     http.Rate_Account,
-	output_blocked:                             bool,
+	output_blocked, delivered:                  bool,
 	output_charged:                             bool,
 	output_check:                               Deadline,
 	engine_ready, failed, peer_gone, shutdown:  bool,
@@ -1896,6 +1897,10 @@ h2_driver_output_control :: proc(d: ^H2_Driver) -> bool {
 	status, ok := http2.connection_output_status(&d.engine)
 
 	return ok && status.control > 0
+}
+
+h2_driver_refuses :: proc(d: ^H2_Driver) -> bool {
+	return http2.connection_frame_refused(&d.engine)
 }
 
 h2_driver_output_full :: proc(d: ^H2_Driver) -> bool {
@@ -2398,6 +2403,7 @@ h2_server_trim :: proc(s: ^H2_Server) {
 
 h2_driver_sink :: proc(user: rawptr, event: ^http2.Event_Payload) {
 	d := cast(^H2_Driver)user
+	d.delivered = true
 	outcome := H2_Event_Outcome.Release
 
 	if state := h2_driver_event_tunnel(d, event); state != nil {
@@ -2436,6 +2442,8 @@ h2_driver_engine :: proc(d: ^H2_Driver) -> bool {
 		return false
 	}
 
+	refused := h2_driver_refuses(d)
+	d.delivered = false
 	before, _ := http2.connection_output_status(&d.engine)
 	settings_before, _ := http2.connection_settings_pending(&d.engine)
 	phase_before, _ := http2.connection_shutdown_status(&d.engine)
@@ -2460,7 +2468,9 @@ h2_driver_engine :: proc(d: ^H2_Driver) -> bool {
 		after.count != before.count ||
 		after.queued != before.queued ||
 		settings_after != settings_before ||
-		phase_after.phase != phase_before.phase
+		phase_after.phase != phase_before.phase ||
+		refused && !h2_driver_refuses(d) ||
+		d.delivered
 	if (flushed.work_used > 0 || life.work_used > 0) && h2_driver_reap(d) {
 		progress = true
 	}
@@ -2876,7 +2886,16 @@ h2_driver_wait :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result {
 	return result
 }
 
+h2_driver_check_refusal :: proc(d: ^H2_Driver) {
+	refused := d.engine_ready && !d.failed && h2_driver_refuses(d)
+	assert(!refused || h2_driver_output_pending(d), "frames are refused with nothing to write")
+}
+
 h2_driver_wait_step :: proc(d: ^H2_Driver, deadline: Deadline) -> (Resume_Result, bool) {
+	when ODIN_TEST {
+		h2_driver_check_refusal(d)
+	}
+
 	room := d.ingress_len < len(d.ingress) || d.ingress_lazy && d.ingress == nil && !d.ingress_waits
 	read := room && !d.peer_gone && !d.failed && !d.buffer_waits
 	write := !d.peer_gone && !d.write_failed && h2_driver_output_pending(d)
@@ -3264,6 +3283,7 @@ H2_Server_Stream :: struct {
 	rate_override:            int,
 	response_rate:            int,
 	dirty:                    bool,
+	waits_output:             bool,
 	queued:                   bool,
 	dirty_next:               ^H2_Server_Stream,
 	slot:                     int,
@@ -3859,7 +3879,7 @@ h2_server_continue :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> Error {
 	sent := http2.connection_send_headers(&d.engine, st.handle, fields, false)
 
 	if sent == http2.HTTP2_Error.Limit_Exceeded {
-		h2_server_mark(st)
+		h2_server_refused(st)
 		return .Pending
 	}
 
@@ -4428,6 +4448,24 @@ h2_request_storage :: proc(request: ^H2_Request, size, alignment: int) -> rawptr
 	return raw_data(storage)
 }
 
+h2_server_refused :: proc(st: ^H2_Server_Stream) {
+	st.waits_output, st.server._waits_output = true, true
+}
+
+h2_server_refused_wake :: proc(s: ^H2_Server) {
+	if !s._waits_output || h2_driver_refuses(&s._driver) {
+		return
+	}
+
+	s._waits_output = false
+
+	for st in h2_server_slots(s) {
+		if st != nil && st.waits_output {
+			h2_server_wake(st)
+		}
+	}
+}
+
 h2_server_mark :: proc(st: ^H2_Server_Stream) {
 	h2_server_ready(st)
 	h2_server_wake(st)
@@ -4494,6 +4532,7 @@ h2_server_run_handlers :: proc(s: ^H2_Server) -> bool {
 		}
 	}
 
+	h2_server_refused_wake(s)
 	s._passes += 1
 	pass := s._passes
 	later_head, later_tail: ^H2_Server_Stream
@@ -4524,7 +4563,7 @@ h2_server_run_handlers :: proc(s: ^H2_Server) -> bool {
 			continue
 		}
 
-		st.dirty = false
+		st.dirty, st.waits_output = false, false
 		st.visited = pass
 		progress = true
 		if st.request.closed {
@@ -4557,7 +4596,7 @@ h2_server_run_handlers :: proc(s: ^H2_Server) -> bool {
 				break
 			}
 
-			if result == .Waiting {
+			if result == .Waiting || st.waits_output {
 				break
 			}
 
@@ -5843,7 +5882,6 @@ h2_server_output :: proc(
 		}
 
 		if sent == http2.HTTP2_Error.Limit_Exceeded {
-			d.yield = true
 			h2_server_ready(st)
 			return false
 		}
@@ -5992,7 +6030,6 @@ h2_server_output_head :: proc(
 	sent := http2.connection_send_headers(&d.engine, st.handle, fields, end)
 
 	if sent == http2.HTTP2_Error.Limit_Exceeded {
-		d.yield = true
 		h2_server_ready(st)
 		return false
 	}
@@ -6028,7 +6065,6 @@ h2_server_output_trailers :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> (move
 	error := http2.connection_send_trailers(&d.engine, st.handle, fields)
 
 	if error == http2.HTTP2_Error.Limit_Exceeded {
-		d.yield = true
 		h2_server_ready(st)
 		return false, false
 	}
