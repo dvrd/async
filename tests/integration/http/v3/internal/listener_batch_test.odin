@@ -181,7 +181,7 @@ batch_test_due_peer :: proc(t: ^testing.T, queued: int) {
 		held   = listener.received,
 	}
 
-	peer := new(Live)
+	peer := live_alone()
 	peer.have_peer = true
 	peer.timeout_closing = true
 	peer.timeout_until = transport_now() - 1
@@ -318,7 +318,7 @@ h3_server_receive_batch_yields_after_failed_authenticated_setup :: proc(t: ^test
 		backing = context.allocator,
 	}
 
-	peer := new(Live)
+	peer := live_alone()
 	peer.have_peer = true
 	peer.timeout_closing = true
 	peer.timeout_until = transport_now() - 1

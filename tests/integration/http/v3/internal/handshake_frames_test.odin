@@ -47,7 +47,7 @@ grammar_test_client :: proc() -> ^Client {
 	return c
 }
 grammar_test_live :: proc() -> ^Live {
-	s := new(Live)
+	s := live_alone()
 	assert(live_handshake_claim(s))
 	copy(s.scid[:], "serverid")
 	s.client_scid_len = copy(s.client_scid[:], "clientid")

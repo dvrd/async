@@ -619,7 +619,7 @@ h3_gaps_in_the_one_way_streams_of_a_client_hold_little :: proc(t: ^testing.T) {
 	for stream in u64(0) ..< PEER_UNI_STREAMS {
 		id := stream << 2 | 2
 		buffer := quic.find_buf(&live.transport, id)
-		limit = uni_stream_window(live.config)
+		limit = uni_stream_window(live.config^)
 		first := u64(1)
 
 		if buffer != nil {

@@ -167,10 +167,10 @@ w4_live_listen_config :: proc(t: ^testing.T) {
 	}
 
 	for c in cases {
-		s := new(Live)
-		s.config = c.config
+		s := live_alone()
+		s.config^ = c.config
 		s.config.endpoint.address = net.IP4_Loopback
-		expected := live_config_valid(s.config)
+		expected := live_config_valid(s.config^)
 		port, ok := live_listen(s)
 		testing.expect_value(t, ok, expected)
 		if expected {
@@ -194,7 +194,7 @@ w4_live_listen_config :: proc(t: ^testing.T) {
 		free(s)
 	}
 
-	zero := new(Live)
+	zero := live_alone()
 	testing.expect(t, !live_step(zero))
 	live_close(zero)
 	free(zero)
@@ -747,10 +747,10 @@ w4_live_standalone_allocators :: proc(t: ^testing.T) {
 	defer delete(c.live)
 	server := new(W4_Server)
 	defer free(server)
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
-	s.config = {
+	s.config^ = {
 		endpoint           = {net.IP4_Loopback, 0},
 		get_certificate        = h3_test_get_certificate,
 		get_certificate_user = store,

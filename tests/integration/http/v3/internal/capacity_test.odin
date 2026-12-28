@@ -1149,10 +1149,10 @@ h3_failed_adoption_releases_and_destroys_the_transport :: proc(t: ^testing.T) {
 		policy_epoch = 1,
 	}
 	probe: Retry_Probe
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
-	s.config = {
+	s.config^ = {
 		endpoint             = {net.IP4_Loopback, 0},
 		get_certificate      = h3_test_get_certificate,
 		get_certificate_user = store,
@@ -1213,10 +1213,10 @@ h3_adoption_without_a_ticket_buffer_sends_no_ticket :: proc(t: ^testing.T) {
 		policy_epoch = 1,
 	}
 	probe: Retry_Probe
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
-	s.config = {
+	s.config^ = {
 		endpoint             = {net.IP4_Loopback, 0},
 		get_certificate      = h3_test_get_certificate,
 		get_certificate_user = store,

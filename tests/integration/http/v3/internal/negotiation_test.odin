@@ -141,7 +141,7 @@ h3_parameter_errors_emit_protected_transport_close_before_teardown :: proc(t: ^t
 	rn, _, error := net.recv_udp(receiver, packet[:])
 	assert(error == nil && rn == 1200)
 	parameter_test_close(t, packet[:rn], &c.hs.initial.client)
-	s := new(Live)
+	s := live_alone()
 	assert(live_handshake_claim(s))
 	defer free(s)
 	defer live_handshake_free(s)

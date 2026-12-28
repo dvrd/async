@@ -585,7 +585,7 @@ body_seconds_until_cut :: proc(
 	b, slot := body_bench()
 	defer bench_close(b, slot)
 	s := b.s
-	s.config = config
+	s.config^ = config
 	s.transport.credit.window = 16 * 1024
 	s.transport.credit.start.window = 16 * 1024
 	s.transport.model.recv_data = parked
@@ -674,7 +674,7 @@ Body_Pair :: struct {
 }
 
 body_pair_open :: proc(t: ^testing.T, p: ^Body_Pair) {
-	p.live = new(Live)
+	p.live = live_alone()
 	p.pair = open_live_pair(t, p.live)
 	assert(qpack_transport_init(&p.live.qpack, &p.live.enc, &p.live.dec, {}) == nil)
 	assert(qpack_transport_init(&p.peer, &p.enc, &p.dec, {}) == nil)

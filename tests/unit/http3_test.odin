@@ -814,6 +814,7 @@ H3_MARK_CONNECTION :: 7
 
 h3_mark_probe_open :: proc(l: ^H3_Server, m: ^H3_Mark_Probe) {
 	m.live = new(http3.Live)
+	m.live.config = &l._live.config
 	m.live.serial = H3_MARK_CONNECTION
 	m.peers[0] = &m.live.conn
 	l._live.peers = m.peers[:]
@@ -1407,6 +1408,7 @@ h3_wake_marks_only_connections_with_requests :: proc(t: ^testing.T) {
 
 	for &p, i in lives {
 		p = new(http3.Live)
+		p.config = &s.config
 		p.conn.user = p
 		p.conn.scid[0] = u8(i + 1)
 		p.server = s
@@ -1963,6 +1965,7 @@ h3_record_marks_its_connection_through_the_request :: proc(t: ^testing.T) {
 
 		live := new(http3.Live)
 		defer free(live)
+		live.config = &l._live.config
 		live.serial = 7
 		r := http3.Server_Request {
 			method     = "GET",

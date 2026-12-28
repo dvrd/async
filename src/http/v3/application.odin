@@ -2080,7 +2080,7 @@ live_cancel_request :: proc(s: ^Live, slot: ^In_Stream, reason: Release_Reason) 
 }
 
 live_adopt_config :: proc(s: ^Live) -> quic.Adopt_Config {
-	credit := live_credit(s.config)
+	credit := live_credit(s.config^)
 
 	return {
 		role = .Server,
@@ -3228,7 +3228,7 @@ live_early_configure :: proc(s: ^Live) -> ^tls.Server_Ticket_Config {
 
 	s.early_policy = s.config.tickets.early_data^
 	parameters: [256]u8
-	credit := live_credit(s.config)
+	credit := live_credit(s.config^)
 	n := live_transport_parameters(
 		parameters[:],
 		nil,
@@ -3239,7 +3239,7 @@ live_early_configure :: proc(s: ^Live) -> ^tls.Server_Ticket_Config {
 	settings := Peer_Settings {
 		qpack_max_table         = u64(s.config.qpack.table_capacity),
 		qpack_blocked_streams   = u32(s.config.qpack.blocked_streams),
-		max_field_section       = request_section_size(s.config),
+		max_field_section       = request_section_size(s.config^),
 		enable_connect_protocol = s.config.enable_connect_protocol,
 	}
 

@@ -521,7 +521,7 @@ grammar_test_client :: proc() -> ^Client {
 	return c
 }
 grammar_test_live :: proc() -> ^Live {
-	s := new(Live)
+	s := live_alone()
 	assert(live_handshake_claim(s))
 	copy(s.scid[:], "serverid")
 	s.client_scid_len = copy(s.client_scid[:], "clientid")
@@ -712,7 +712,7 @@ handshake_initial_rejects_before_cid_and_continues_coalesced_good_initial :: pro
 	copy(coalesced[1200:], good[:])
 	testing.expect(t, client_ingest(c, coalesced[:]) && !c.dead && c.have_dcid)
 	testing.expect_value(t, string(c.dcid[:c.dcid_len]), "serverid")
-	s := new(Live)
+	s := live_alone()
 	assert(live_handshake_claim(s))
 	defer {
 		quic.handshake_fail(&s.hs)
@@ -900,7 +900,7 @@ h3_transport_parameter_admission_is_atomic :: proc(t: ^testing.T) {
 	live_put_param_int(parameters[:], &n, 0x04, 1234)
 	testing.expect(t, !client_check_peer_params(c, parameters[:n]) && c.dead)
 	testing.expect(t, c.peer_data == 0 && !c.saw_odcid)
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
 	s.client_scid_len = copy(s.client_scid[:], "clientid")
@@ -923,7 +923,7 @@ live_takes_transport_parameters_up_to_their_bound :: proc(t: ^testing.T) {
 	}
 
 	for total in ([]int{PEER_TRANSPORT_PARAMETERS_MAX, PEER_TRANSPORT_PARAMETERS_MAX + 1}) {
-		s := new(Live)
+		s := live_alone()
 		defer free(s)
 		defer live_slots_free(s)
 		s.client_scid_len = copy(s.client_scid[:], "clientid")
@@ -1449,7 +1449,7 @@ h3_tunnel_frame_header_at_the_end_of_input_is_not_backpressure :: proc(t: ^testi
 
 @(test)
 h3_tunnel_write_without_room_for_content_waits :: proc(t: ^testing.T) {
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
 	c := Connect_Stream {

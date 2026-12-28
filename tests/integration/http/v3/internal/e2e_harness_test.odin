@@ -15,6 +15,18 @@ import "core:time"
 
 E2E_PATTERN_SEED :: 0x5b
 
+Live_Alone :: struct {
+	using live: Live,
+	settings:   Live_Config,
+}
+
+live_alone :: proc() -> ^Live {
+	alone := new(Live_Alone)
+	alone.config = &alone.settings
+
+	return &alone.live
+}
+
 e2e_byte :: proc(index: int, seed: u8 = E2E_PATTERN_SEED) -> u8 {
 	return u8(index) ~ (u8(index >> 8) * 7) ~ (u8(index >> 16) * 13) ~ seed
 }

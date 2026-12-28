@@ -656,7 +656,7 @@ listener_schedule_grows_with_the_table :: proc(t: ^testing.T) {
 		context.allocator = mem.Allocator{ ready_gate_proc, &gate }
 
 		for &p in lives {
-			p = new(Live)
+			p = live_alone()
 			p.conn.user = p
 			p.conn.scid[0] = u8(len(s.peers) + 1)
 			listener_place(s, p)

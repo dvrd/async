@@ -406,9 +406,9 @@ live_handshake_block_holds_what_a_client_may_send :: proc(t: ^testing.T) {
 	testing.expectf(t, live_handshake_bytes(asking) < 128 * 1024, "%d octets", live_handshake_bytes(asking))
 
 	for config in ([]Live_Config{plain, asking}) {
-		s := new(Live)
+		s := live_alone()
 		defer free(s)
-		s.config = config
+		s.config^ = config
 		assert(live_handshake_claim(s))
 		defer live_handshake_free(s)
 		testing.expect_value(t, len(s.handshake_block), live_handshake_bytes(config))
@@ -424,7 +424,7 @@ live_handshake_block_holds_what_a_client_may_send :: proc(t: ^testing.T) {
 
 @(test)
 live_handshake_output_grows_to_its_cap_and_is_given_back :: proc(t: ^testing.T) {
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	assert(live_handshake_claim(s))
 	octets: [LIVE_CAP]u8
@@ -519,7 +519,7 @@ h3_peer_ack_delay_exponent_scales_its_ack_delay :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.transport.model.peer_ack_delay_exponent, 5)
 	testing.expect_value(t, quic.ack_delay_micros(1000, c.transport.model.peer_ack_delay_exponent), i64(32000))
 
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
 	s.peer_ack_delay_ms = 25
@@ -551,7 +551,7 @@ h3_timing_adopt_keeps_last_activity_in_microseconds :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.transport.idle.last_activity, activity)
 	testing.expect_value(t, c.transport.idle.units_per_ms, quic.MICROS)
 
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
 	_ = quic.idle_configure(&s.idle, 30_000, 30_000, 4_000)
@@ -682,7 +682,7 @@ handshake_limit_probe :: proc(user: rawptr, timeout: time.Duration) -> time.Dura
 @(test)
 live_timing_start_arms_the_handshake_deadline_the_limit_hook_gives :: proc(t: ^testing.T) {
 	NOW :: i64(70_000)
-	plain := new(Live)
+	plain := live_alone()
 	defer free(plain)
 	defer live_slots_free(plain)
 	plain.config.handshake_timeout = 30 * time.Second
@@ -690,7 +690,7 @@ live_timing_start_arms_the_handshake_deadline_the_limit_hook_gives :: proc(t: ^t
 	testing.expect_value(t, plain.handshake_deadline, NOW + 30_000)
 
 	probe := Handshake_Limit_Probe{gives = 3625 * time.Millisecond}
-	scaled := new(Live)
+	scaled := live_alone()
 	defer free(scaled)
 	defer live_slots_free(scaled)
 	scaled.config.handshake_timeout = 30 * time.Second
@@ -706,7 +706,7 @@ live_timing_start_arms_the_handshake_deadline_the_limit_hook_gives :: proc(t: ^t
 	testing.expect_value(t, probe.calls, 1)
 	testing.expect_value(t, scaled.handshake_deadline, NOW + 3625)
 
-	unset := new(Live)
+	unset := live_alone()
 	defer free(unset)
 	defer live_slots_free(unset)
 	unset.config.handshake_limit = handshake_limit_probe
@@ -718,7 +718,7 @@ live_timing_start_arms_the_handshake_deadline_the_limit_hook_gives :: proc(t: ^t
 
 @(test)
 live_duration_tick_drains_an_old_connection :: proc(t: ^testing.T) {
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
 	s.adopted = true

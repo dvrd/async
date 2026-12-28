@@ -22,6 +22,18 @@ field_is :: proc(fields: []Field, name, value: string) -> bool {
 	return false
 }
 
+Live_Alone :: struct {
+	using live: Live,
+	settings:   Live_Config,
+}
+
+live_alone :: proc() -> ^Live {
+	alone := new(Live_Alone)
+	alone.config = &alone.settings
+
+	return &alone.live
+}
+
 @(test)
 h3_quic_stream_request :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 15 * time.Second)
@@ -267,7 +279,7 @@ listener_handshake_admit_is_optional :: proc(t: ^testing.T) {
 @(test)
 live_close_releases_a_handshake_once :: proc(t: ^testing.T) {
 	calls := 0
-	state := new(Live)
+	state := live_alone()
 	defer free(state)
 	defer live_slots_free(state)
 	state.handshake_held = true
@@ -298,7 +310,7 @@ h3_coalesced_bad_initial_does_not_hide_later_packet :: proc(t: ^testing.T) {
 	view, admitted := initial_datagram_authenticated(datagram[:])
 	testing.expect(t, admitted)
 	testing.expect_value(t, string(view.invariant.destination_id), "original")
-	s := new(Live)
+	s := live_alone()
 	assert(live_handshake_claim(s))
 	defer free(s)
 	defer live_handshake_free(s)
@@ -358,7 +370,7 @@ h3_initial_authentication_tries_a_bounded_number_of_packets :: proc(t: ^testing.
 
 @(test)
 h3_server_discards_changed_initial_source_before_frame_effects :: proc(t: ^testing.T) {
-	s := new(Live)
+	s := live_alone()
 	assert(live_handshake_claim(s))
 	defer free(s)
 	defer live_handshake_free(s)
@@ -396,7 +408,7 @@ h3_server_discards_changed_initial_source_before_frame_effects :: proc(t: ^testi
 
 @(test)
 h3_unauthenticated_initial_does_not_install_server_keys :: proc(t: ^testing.T) {
-	s := new(Live)
+	s := live_alone()
 	assert(live_handshake_claim(s))
 	defer free(s)
 	defer live_handshake_free(s)
@@ -494,7 +506,7 @@ h3_full_table_keeps_a_validated_handshake_in_progress :: proc(t: ^testing.T) {
 	defer free(s)
 	quic.listener_table_init(&s.ln)
 	defer quic.listener_table_destroy(&s.ln)
-	peers := [2]^Live{new(Live), new(Live)}
+	peers := [2]^Live{live_alone(), live_alone()}
 	defer free(peers[0])
 	defer free(peers[1])
 
@@ -520,7 +532,7 @@ h3_full_table_keeps_a_validated_handshake_in_progress :: proc(t: ^testing.T) {
 
 @(test)
 h3_server_control_stream_skips_large_unknown_frames :: proc(t: ^testing.T) {
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
 	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
@@ -575,7 +587,7 @@ h3_server_critical_stream_closed_with_fin :: proc(t: ^testing.T) {
 			{{0x21}, false},
 			{{0x21, 0x01, 0x02}, false},
 		}) {
-		s := new(Live)
+		s := live_alone()
 		assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
 		stream := live_uni_claim(s, 2)
 		assert(live_uni_buffer(s, stream))
@@ -651,7 +663,7 @@ h3_server_ignores_retry_and_version_negotiation :: proc(t: ^testing.T) {
 	version_negotiation_n := at
 
 	for adopted in ([2]bool{false, true}) {
-		s := new(Live)
+		s := live_alone()
 		defer free(s)
 		defer live_slots_free(s)
 		copy(s.scid[:], scid)
@@ -676,7 +688,7 @@ h3_server_ignores_retry_and_version_negotiation :: proc(t: ^testing.T) {
 
 @(test)
 h3_live_server_refuses_a_client_push_stream :: proc(t: ^testing.T) {
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
 	stream := live_uni_claim(s, 2)
@@ -689,7 +701,7 @@ h3_live_server_refuses_a_client_push_stream :: proc(t: ^testing.T) {
 @(test)
 h3_deadline_closed_connection_answers_datagrams_with_its_close :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
 	p := open_live_pair(t, s)
@@ -779,7 +791,7 @@ requests_match :: proc(t: ^testing.T, s: ^Live, held, open: []bool) -> bool {
 @(test)
 h3_requests_stay_in_the_order_of_their_ids_and_are_found_by_id :: proc(t: ^testing.T) {
 	REQUESTS :: 100
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer quic.stream_pages_give(&s.transport)
 	defer live_slots_free(s)
@@ -820,7 +832,7 @@ h3_requests_stay_in_the_order_of_their_ids_and_are_found_by_id :: proc(t: ^testi
 
 @(test)
 h3_a_client_has_four_one_way_streams_with_a_record_each :: proc(t: ^testing.T) {
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
 	streams: [PEER_UNI_STREAMS]^Uni_Stream
@@ -849,14 +861,14 @@ h3_a_client_has_four_one_way_streams_with_a_record_each :: proc(t: ^testing.T) {
 @(test)
 h3_live_next_due_is_the_earliest_timer :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
 	p := open_live_pair(t, s)
 	defer close_live_pair(p)
 	s.adopted = true
 	s.complete = true
-	s.config = listener_config_default()
+	s.config^ = listener_config_default()
 	s.config.request_idle_timeout = -1
 	now := transport_now_us()
 	ms := transport_now()
@@ -922,7 +934,7 @@ h3_server_service_passes_by_a_quiet_connection :: proc(t: ^testing.T) {
 	ts := test_server_open()
 	defer test_server_close(ts)
 	s := &ts.server
-	p := new(Live)
+	p := live_alone()
 	defer free(p)
 	defer live_slots_free(p)
 	pair := open_live_pair(t, p)
@@ -930,7 +942,7 @@ h3_server_service_passes_by_a_quiet_connection :: proc(t: ^testing.T) {
 	p.adopted = true
 	p.complete = true
 	p.have_peer = true
-	p.config = s.config
+	p.config^ = s.config
 	ts.peers[0] = &p.conn
 	defer ts.peers[0] = nil
 
@@ -986,7 +998,7 @@ h3_listener_next_wait_reads_a_quiet_connection_from_its_due_time :: proc(t: ^tes
 	defer test_server_close(ts)
 	s := &ts.server
 	s.have_socket = true
-	p := new(Live)
+	p := live_alone()
 	defer free(p)
 	defer live_slots_free(p)
 	pair := open_live_pair(t, p)
@@ -994,7 +1006,7 @@ h3_listener_next_wait_reads_a_quiet_connection_from_its_due_time :: proc(t: ^tes
 	p.adopted = true
 	p.complete = true
 	p.have_peer = true
-	p.config = s.config
+	p.config^ = s.config
 	ts.peers[0] = &p.conn
 	defer ts.peers[0] = nil
 
@@ -1011,13 +1023,13 @@ h3_listener_next_wait_reads_a_quiet_connection_from_its_due_time :: proc(t: ^tes
 }
 
 held_live_open :: proc(t: ^testing.T, s: ^Server, ts: ^Test_Server) -> (^Live, ^Pair) {
-	p := new(Live)
+	p := live_alone()
 	pair := open_live_pair(t, p)
 	p.adopted = true
 	p.complete = true
 	p.have_peer = true
 	p.serial = 7
-	p.config = s.config
+	p.config^ = s.config
 	p.config.marks_changes = true
 	slot := live_in_stream(p, 0)
 	slot.opened = true
@@ -1093,11 +1105,11 @@ h3_server_service_passes_by_a_held_connection :: proc(t: ^testing.T) {
 @(test)
 h3_live_held_due_counts_every_held_timer :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
-	p := new(Live)
+	p := live_alone()
 	defer free(p)
 	defer live_slots_free(p)
 	defer live_slots_free(p)
-	p.config = listener_config_default()
+	p.config^ = listener_config_default()
 	now := i64(1_000_000_250)
 	tick := i64(1_001_000_000)
 	testing.expect_value(t, live_held_due(p, now), tick)
@@ -1156,7 +1168,7 @@ h3_a_request_is_busy_until_its_release :: proc(t: ^testing.T) {
 		{timed = true, phase = .Header, busy = true},
 		{timed = true, phase = .Header, released = true},
 	}) {
-		p := new(Live)
+		p := live_alone()
 		defer free(p)
 		defer live_slots_free(p)
 		p.config.request_phases.enabled = row.timed
@@ -1169,7 +1181,7 @@ h3_a_request_is_busy_until_its_release :: proc(t: ^testing.T) {
 
 @(test)
 h3_live_service_unfinished_names_the_work_left :: proc(t: ^testing.T) {
-	p := new(Live)
+	p := live_alone()
 	defer free(p)
 	defer live_slots_free(p)
 	testing.expect(t, !live_service_unfinished(p))
@@ -1256,7 +1268,7 @@ h3_server_service_within_a_burst_takes_only_what_is_due :: proc(t: ^testing.T) {
 	ts := test_server_open()
 	defer test_server_close(ts)
 	s := &ts.server
-	established := new(Live)
+	established := live_alone()
 	defer free(established)
 	defer live_slots_free(established)
 	pair := open_live_pair(t, established)
@@ -1264,7 +1276,7 @@ h3_server_service_within_a_burst_takes_only_what_is_due :: proc(t: ^testing.T) {
 	established.adopted = true
 	established.complete = true
 	established.have_peer = true
-	established.config = s.config
+	established.config^ = s.config
 	ts.peers[0] = &established.conn
 	defer ts.peers[0] = nil
 
@@ -1280,7 +1292,7 @@ h3_server_service_within_a_burst_takes_only_what_is_due :: proc(t: ^testing.T) {
 
 @(test)
 h3_open_requests_count_follows_the_slots :: proc(t: ^testing.T) {
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
 	a := live_in_stream(s, 0)
@@ -1305,19 +1317,19 @@ h3_finished_request_block_serves_the_next_request :: proc(t: ^testing.T) {
 	defer request_test_pool_destroy(&pool)
 	records := record_test_pool(3)
 	defer request_test_pool_destroy(&records)
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
-	s.config = listener_config_default()
+	s.config^ = listener_config_default()
 	s.config.request_pool = &pool.pool
 	s.config.record_pool = &records.pool
 	s.allocator = mem.panic_allocator()
 	first := live_in_stream(s, 0)
 	assert(live_request_block(s, first))
 	testing.expect(t, first.block != nil, "a block taken")
-	testing.expect_value(t, len(first.buf), stream_buffer_size(s.config))
-	testing.expect_value(t, len(first.request_fields), request_field_limit(s.config))
-	testing.expect_value(t, len(first.request_storage), request_field_bytes(s.config))
+	testing.expect_value(t, len(first.buf), stream_buffer_size(s.config^))
+	testing.expect_value(t, len(first.request_fields), request_field_limit(s.config^))
+	testing.expect_value(t, len(first.request_storage), request_field_bytes(s.config^))
 	testing.expect_value(t, len(first.response_wire), RESPONSE_WIRE)
 	assert(live_slot_fields(s, first, false) && live_slot_response_wire(s, first))
 	testing.expect_value(t, budget.block_pool_out(&pool.pool), 1)
@@ -1350,11 +1362,11 @@ h3_finished_request_block_serves_the_next_request :: proc(t: ^testing.T) {
 h3_reused_request_block_holds_none_of_the_last_request :: proc(t: ^testing.T) {
 	pool := request_test_pool(1)
 	defer request_test_pool_destroy(&pool)
-	peers := [2]^Live{new(Live), new(Live)}
+	peers := [2]^Live{live_alone(), live_alone()}
 	defer for p in peers do free(p)
 
 	for p in peers {
-		p.config = listener_config_default()
+		p.config^ = listener_config_default()
 		p.config.request_pool = &pool.pool
 	}
 
@@ -1391,7 +1403,7 @@ record_test_pool :: proc(count: int) -> Request_Test_Pool {
 h3_a_requests_record_is_empty_when_taken_and_wiped_when_given_back :: proc(t: ^testing.T) {
 	records := record_test_pool(1)
 	defer request_test_pool_destroy(&records)
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	s.config.record_pool = &records.pool
 	record := live_record_take(s)
@@ -1412,7 +1424,7 @@ h3_a_request_holds_a_record_of_the_pool_only_while_it_has_one :: proc(t: ^testin
 	RECORDS :: 3
 	records := record_test_pool(RECORDS)
 	defer request_test_pool_destroy(&records)
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
 	s.config.record_pool = &records.pool
@@ -1514,7 +1526,7 @@ h3_listener_wakes_a_paced_connection_within_the_millisecond :: proc(t: ^testing.
 	defer test_server_close(ts)
 	s := &ts.server
 	s.have_socket = true
-	p := new(Live)
+	p := live_alone()
 	defer free(p)
 	defer live_slots_free(p)
 	pair := open_live_pair(t, p)
@@ -1522,7 +1534,7 @@ h3_listener_wakes_a_paced_connection_within_the_millisecond :: proc(t: ^testing.
 	p.adopted = true
 	p.complete = true
 	p.have_peer = true
-	p.config = s.config
+	p.config^ = s.config
 	ts.peers[0] = &p.conn
 	defer ts.peers[0] = nil
 
@@ -1549,11 +1561,11 @@ h3_deadlines_are_rounded_up_to_the_microsecond :: proc(t: ^testing.T) {
 	defer test_server_close(ts)
 	s := &ts.server
 	s.have_socket = true
-	p := new(Live)
+	p := live_alone()
 	defer free(p)
 	defer live_slots_free(p)
 	defer live_slots_free(p)
-	p.config = s.config
+	p.config^ = s.config
 	p.config.request_idle_timeout = -1
 	p.adopted = true
 	p.complete = true
@@ -1591,11 +1603,11 @@ h3_passed_deadline_keeps_its_due_time :: proc(t: ^testing.T) {
 	defer test_server_close(ts)
 	s := &ts.server
 	s.have_socket = true
-	p := new(Live)
+	p := live_alone()
 	defer free(p)
 	defer live_slots_free(p)
 	defer live_slots_free(p)
-	p.config = s.config
+	p.config^ = s.config
 	p.config.request_idle_timeout = -1
 	p.adopted = true
 	p.complete = true
@@ -1620,7 +1632,7 @@ h3_passed_deadline_keeps_its_due_time :: proc(t: ^testing.T) {
 
 @(test)
 listener_pending_ends_when_the_connection_closed :: proc(t: ^testing.T) {
-	state := new(Live)
+	state := live_alone()
 	defer free(state)
 	defer live_slots_free(state)
 	state.adopted = true
@@ -1669,7 +1681,7 @@ h3_due_heap_holds_one_entry_per_waiting_connection :: proc(t: ^testing.T) {
 		delete(s.by_serial)
 	}
 	assert(server_grow(s, 16))
-	p := new(Live)
+	p := live_alone()
 	defer free(p)
 	defer live_slots_free(p)
 	p.conn.user = p
@@ -1715,7 +1727,7 @@ h3_due_heap_keeps_order_and_places_after_a_removal :: proc(t: ^testing.T) {
 	lives: [COUNT]^Live
 
 	for &p, i in lives {
-		p = new(Live)
+		p = live_alone()
 		p.conn.user = p
 		p.conn.scid[0] = u8(i + 1)
 		p.server = s
@@ -1752,7 +1764,7 @@ h3_due_heap_keeps_order_and_places_after_a_removal :: proc(t: ^testing.T) {
 
 @(test)
 h3_idle_one_way_streams_give_their_buffers_back :: proc(t: ^testing.T) {
-	p := new(Live)
+	p := live_alone()
 	defer free(p)
 	defer live_slots_free(p)
 	control := live_uni_claim(p, 2)
@@ -1761,7 +1773,7 @@ h3_idle_one_way_streams_give_their_buffers_back :: proc(t: ^testing.T) {
 	assert(live_uni_buffer(p, control))
 	assert(live_uni_buffer(p, encoder))
 	assert(live_request_block(p, request))
-	testing.expect_value(t, len(control.buf), int(uni_stream_window(p.config)))
+	testing.expect_value(t, len(control.buf), int(uni_stream_window(p.config^)))
 	control.contig, control.parsed = 5, 5
 	encoder.contig = 3
 	live_uni_buffers_settle(p)
@@ -1815,7 +1827,7 @@ wipe_check_proc :: proc(
 @(test)
 h3_request_storage_is_wiped_when_given_back :: proc(t: ^testing.T) {
 	check := Wipe_Check { backing = context.allocator }
-	p := new(Live)
+	p := live_alone()
 	defer free(p)
 	p.allocator = wipe_check_allocator(&check)
 	slots: [12]^In_Stream
@@ -1867,10 +1879,10 @@ h3_request_storage_is_wiped_when_given_back :: proc(t: ^testing.T) {
 h3_held_request_block_outlives_its_slot :: proc(t: ^testing.T) {
 	pool := request_test_pool(1)
 	defer request_test_pool_destroy(&pool)
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
-	s.config = listener_config_default()
+	s.config^ = listener_config_default()
 	s.config.request_pool = &pool.pool
 
 	slot := live_in_stream(s, 0)
@@ -1934,7 +1946,7 @@ h3_closing_connections_wait_for_their_drain_off_the_ready_set :: proc(t: ^testin
 	lives: [COUNT]^Live
 
 	for &p, i in lives {
-		p = new(Live)
+		p = live_alone()
 		p.conn.user = p
 		p.conn.scid[0] = u8(i + 1)
 		p.server = s
@@ -2017,7 +2029,7 @@ scheduled_server_close :: proc(s: ^Server) {
 }
 
 scheduled_live_open :: proc(s: ^Server, idle_ms: u64) -> ^Live {
-	p := new(Live)
+	p := live_alone()
 	p.conn.user = p
 	p.conn.scid[0] = 1
 	p.server = s
@@ -2467,7 +2479,7 @@ h3_a_slot_ends_in_the_block_its_connection_sends_from :: proc(t: ^testing.T) {
 	assert(failed == nil)
 	defer mem.free_bytes(slot)
 	p := (^Live)(raw_data(slot))
-	p.config = config
+	p.config = &config
 	testing.expect(t, live_slot_own_block(p) == nil, "a connection outside a slot has a block")
 	p.home = &pools[1]
 	own := uintptr(live_slot_own_block(p))
@@ -2475,4 +2487,43 @@ h3_a_slot_ends_in_the_block_its_connection_sends_from :: proc(t: ^testing.T) {
 	testing.expect_value(t, own % budget.BLOCK_ALIGNMENT, 0)
 	p.config.stream_store = {}
 	testing.expect(t, live_slot_own_block(p) == nil, "a connection without a store has a block")
+}
+
+@(test)
+h3_a_connection_reads_its_servers_settings_and_retries_with_its_own_tokens :: proc(t: ^testing.T) {
+	s := new(Server)
+	defer free(s)
+	s.allocator = context.allocator
+	s.config = listener_config_default()
+	s.config.get_certificate = proc(_: ^tls.Client_Hello_Info, _: rawptr) -> ^tls.Certificate {
+		return nil
+	}
+	configured: quic.Retry_Tokens
+	Case :: struct {
+		config:             ^quic.Retry_Tokens,
+		validated, relaxed: bool,
+		want:               ^quic.Retry_Tokens,
+	}
+	cases := []Case {
+		{nil, false, false, nil},
+		{nil, true, false, &s.auto_retry},
+		{nil, true, true, nil},
+		{&configured, false, false, &configured},
+		{&configured, true, false, &configured},
+		{&configured, false, true, nil},
+	}
+
+	for c, i in cases {
+		s.config.retry = c.config
+		conn := server_accept(s, {validated = c.validated}, c.relaxed, false)
+		testing.expectf(t, conn != nil, "case %d: refused", i)
+
+		if conn == nil do continue
+		p := live_of(conn)
+		testing.expect(t, p.config == &s.config, "a connection holds a copy of the settings")
+		testing.expectf(t, p.retry_tokens == c.want, "case %d: other tokens", i)
+		testing.expect_value(t, s.config.retry, c.config)
+		live_close(p)
+		live_free(p)
+	}
 }

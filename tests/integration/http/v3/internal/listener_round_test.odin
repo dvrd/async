@@ -44,7 +44,7 @@ round_test_nonselected :: proc(t: ^testing.T, queued: int, admission: bool, faul
 		held   = listener.received,
 	}
 
-	peer := new(Live)
+	peer := live_alone()
 	peer.conn.user = peer
 	listener_place(listener, peer)
 	assert(qpack_transport_init(&peer.qpack, &peer.enc, &peer.dec, {}) == nil)
@@ -147,7 +147,7 @@ h3_server_nonselected_adopted_drain_expires_during_queued_ingress :: proc(t: ^te
 		held   = listener.received,
 	}
 
-	peer := new(Live)
+	peer := live_alone()
 	peer.conn.user = peer
 	listener_place(listener, peer)
 	peer.have_peer = true
@@ -214,7 +214,7 @@ h3_server_serves_an_established_peer_after_its_datagrams :: proc(t: ^testing.T) 
 		first_remaining = -1,
 	}
 
-	peer := new(Live)
+	peer := live_alone()
 	peer.conn.user = peer
 	listener_place(listener, peer)
 	assert(qpack_transport_init(&peer.qpack, &peer.enc, &peer.dec, {}) == nil)

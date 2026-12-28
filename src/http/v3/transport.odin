@@ -1750,7 +1750,7 @@ live_request_idle_tick :: proc(s: ^Live, now: i64) -> bool {
 		return true
 	}
 
-	limit := request_idle_ms(s.config)
+	limit := request_idle_ms(s.config^)
 
 	if limit <= 0 || now - s.request_quiet_at < limit {
 		return true
@@ -2096,13 +2096,13 @@ live_retry_initial :: proc(state: ^Live, view: quic.Packet_View, datagram_size: 
 		return false
 	}
 
-	if state.installed || state.config.retry == nil {
+	if state.installed || state.retry_tokens == nil {
 		return true
 	}
 
 	if !state.retry.validated {
 		admission, ok := retry_admit(
-			state.config.retry,
+			state.retry_tokens,
 			state.socket,
 			view,
 			state.peer,

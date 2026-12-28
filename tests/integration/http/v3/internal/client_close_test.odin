@@ -609,10 +609,10 @@ closing_live_worker :: proc(r: ^Closing_Live_Run) {
 h3_standalone_live_resends_its_close_until_drained :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
-	s.config = {
+	s.config^ = {
 		endpoint             = {net.IP4_Loopback, 0},
 		get_certificate      = h3_test_get_certificate,
 		get_certificate_user = store,

@@ -34,7 +34,7 @@ curl_get_fixture :: proc(t: ^testing.T, use_qpack: bool) {
 		return
 	}
 	_ = os.make_directory(curl_log_dir())
-	server := new(Live)
+	server := live_alone()
 	defer free(server)
 	defer live_slots_free(server)
 	defer live_close(server)
@@ -53,7 +53,7 @@ curl_get_fixture :: proc(t: ^testing.T, use_qpack: bool) {
 		tls.certificate_destroy(store)
 	}
 
-	server.config = {
+	server.config^ = {
 		endpoint    = {net.IP4_Loopback, 0},
 		get_certificate = h3_test_get_certificate,
 		get_certificate_user = store,

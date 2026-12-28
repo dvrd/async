@@ -124,6 +124,8 @@ What a connection needs only for a handshake of its own (`Connection.material`, 
 
 The same holds for a server's `http3.Live`: `early_policy`, `ticket_policy`, `early_profile`, `recv_n`, `fed`, `send_n`, `send_at`, `flight_at`, `flight_pto`, `ack_win`, `ack_dirty` and `next_pn` are in `Live_Handshake`, which is there until the connection is adopted (`Live.handshake` is nil afterwards). `extra_cid` and `extra_token`, which nothing used, are gone.
 
+`http3.Live.config` is a pointer to the settings of the server (`http3.Server.config`), which it does not copy any more, and `http3.live_prepare` takes the keys for a Retry as an argument. Settings that a host changes in a server that already listens hold for its open connections too.
+
 - **Hosts check:** nothing for HTTP/3. `quic.used_records` walks the records itself: `walk: quic.Used_Walk; for b in quic.used_records(c, &walk)` gives each `^Buf` in use. `recovery_init` takes no records for a space that is over.
 
 ### A memory plan with HTTP/3 leaves the heap its part of `memory_limit`

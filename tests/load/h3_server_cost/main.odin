@@ -630,7 +630,7 @@ micro_time :: proc(span: time.Duration, data: rawptr, step: proc(data: rawptr, i
 micro_live :: proc(k: int, phases: bool) -> ^http3.Live {
 	p := new(http3.Live)
 	p.allocator = context.allocator
-	p.config = http3.listener_config_default()
+	p.config = new_clone(http3.listener_config_default())
 	if phases {
 		p.config.request_phases = phases_policy()
 	}
@@ -654,6 +654,7 @@ micro_live :: proc(k: int, phases: bool) -> ^http3.Live {
 micro_live_free :: proc(p: ^http3.Live) {
 	http3.live_slots_free(p)
 	quic.stream_pages_give(&p.transport)
+	free(p.config)
 	free(p)
 }
 

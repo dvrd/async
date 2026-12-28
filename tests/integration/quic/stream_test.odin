@@ -915,6 +915,8 @@ conn_http3_windows_hold_every_stream_full_at_unaligned_offsets :: proc(t: ^testi
 	live := new(http3.Live)
 	defer free(live)
 	defer http3.live_slots_free(live)
+	settings: http3.Live_Config
+	live.config = &settings
 	assert(http3.live_handshake_claim(live))
 	defer http3.live_handshake_free(live)
 	adopt := http3.live_adopt_config(live)

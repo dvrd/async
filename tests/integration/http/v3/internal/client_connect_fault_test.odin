@@ -43,7 +43,7 @@ connect_server_rewrite :: proc(s: ^Connect_Server, p: ^Live) {
 	settings := [4]Setting {
 		{SETTING_QPACK_MAX_TABLE_CAPACITY, u64(p.config.qpack.table_capacity)},
 		{SETTING_QPACK_BLOCKED_STREAMS, u64(p.config.qpack.blocked_streams)},
-		{SETTING_MAX_FIELD_SECTION_SIZE, request_section_size(p.config)},
+		{SETTING_MAX_FIELD_SECTION_SIZE, request_section_size(p.config^)},
 		{SETTING_ENABLE_CONNECT_PROTOCOL, 2},
 	}
 	count := 4 if s.fault == .Invalid_Setting else 3

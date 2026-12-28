@@ -23,10 +23,10 @@ live_stall_run :: proc(t: ^testing.T, finish: bool) -> (server_complete, server_
 	assert(added && roots_error == nil)
 	defer tls.cert_pool_destroy(&roots)
 
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
-	s.config = {
+	s.config^ = {
 		endpoint             = {net.IP4_Loopback, 0},
 		get_certificate      = h3_test_get_certificate,
 		get_certificate_user = store,
@@ -130,10 +130,10 @@ live_idle_stall_run :: proc(t: ^testing.T, ask: bool) -> (answered, server_close
 	assert(added && roots_error == nil)
 	defer tls.cert_pool_destroy(&roots)
 
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
-	s.config = {
+	s.config^ = {
 		endpoint             = {net.IP4_Loopback, 0},
 		get_certificate      = h3_test_get_certificate,
 		get_certificate_user = store,

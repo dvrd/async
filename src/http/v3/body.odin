@@ -94,7 +94,7 @@ live_request_timeout :: proc(config: Live_Config) -> time.Duration {
 }
 
 live_request_deadline :: proc(s: ^Live, slot: ^In_Stream) {
-	duration := live_request_timeout(s.config)
+	duration := live_request_timeout(s.config^)
 	slot.request.deadline = time.time_add(quic.turn_clock_wall(), duration)
 	slot.deadline_us = transport_now_us() + duration_us(duration)
 	request_phase_handler_start(s, slot, duration, transport_now())
@@ -417,8 +417,8 @@ live_body_trailers :: proc(
 
 	if checked, _ := trailers_check(
 		trailers,
-		request_field_limit(s.config),
-		request_field_bytes(s.config),
+		request_field_limit(s.config^),
+		request_field_bytes(s.config^),
 	); checked != nil {
 		live_body_fail(slot, stream_error(.H3_Message_Error))
 		return true

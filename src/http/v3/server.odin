@@ -375,7 +375,7 @@ live_request_block :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 	}
 
 	assert(slot.buf == nil)
-	layout := request_block_layout(state.config)
+	layout := request_block_layout(state.config^)
 	block: [^]u8
 
 	if pool := state.config.request_pool; pool != nil {
@@ -402,10 +402,10 @@ live_request_block :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 	}
 
 	slot.block = block
-	slot.buf = block[layout.buf:][:stream_buffer_size(state.config)]
+	slot.buf = block[layout.buf:][:stream_buffer_size(state.config^)]
 	fields := cast([^]Field)&block[layout.fields]
-	slot.request_fields = fields[:request_field_limit(state.config)]
-	slot.request_storage = block[layout.storage:][:request_field_bytes(state.config)]
+	slot.request_fields = fields[:request_field_limit(state.config^)]
+	slot.request_storage = block[layout.storage:][:request_field_bytes(state.config^)]
 	slot.response_wire = block[layout.wire:][:RESPONSE_WIRE]
 	slot.buf_used, slot.fields_used, slot.storage_used, slot.wire_used = 0, 0, 0, 0
 	return true
@@ -421,7 +421,7 @@ live_request_block_give :: proc(state: ^Live, slot: ^In_Stream) {
 	assert(slot.wire_used <= len(slot.response_wire))
 	held := Held_Block {
 		block        = slot.block,
-		layout       = request_block_layout(state.config),
+		layout       = request_block_layout(state.config^),
 		pool         = state.config.request_pool,
 		allocator    = live_allocator(state),
 		buf_used     = slot.buf_used * size_of(u8),
@@ -575,7 +575,7 @@ live_uni_buffer :: proc(state: ^Live, stream: ^Uni_Stream) -> bool {
 		return true
 	}
 
-	buffer, failed := make([]u8, uni_stream_window(state.config), live_allocator(state))
+	buffer, failed := make([]u8, uni_stream_window(state.config^), live_allocator(state))
 	stream.buf = buffer
 
 	return failed == nil
@@ -592,7 +592,7 @@ live_slot_fields :: proc(state: ^Live, slot: ^In_Stream, trailers: bool) -> bool
 	}
 
 	if slot.request_trailers == nil {
-		made, failed := make([]Field, request_field_limit(state.config), live_allocator(state))
+		made, failed := make([]Field, request_field_limit(state.config^), live_allocator(state))
 
 		if failed != nil {
 			return false
@@ -602,7 +602,7 @@ live_slot_fields :: proc(state: ^Live, slot: ^In_Stream, trailers: bool) -> bool
 	}
 
 	if slot.trailer_storage == nil {
-		made, failed := make([]u8, request_field_bytes(state.config), live_allocator(state))
+		made, failed := make([]u8, request_field_bytes(state.config^), live_allocator(state))
 
 		if failed != nil {
 			return false
@@ -652,6 +652,7 @@ Live_Handshake :: struct {
 	ack_win:         [3]Ack_Window,
 	ack_dirty:       [3]bool,
 	next_pn:         [3]u64,
+	retry_tokens:    ^quic.Retry_Tokens,
 }
 
 live_handshake_caps :: proc(config: Live_Config) -> [2]int {
@@ -703,7 +704,7 @@ Live :: struct {
 	peer_disables_migration:                                   bool,
 	peer_identity:                                             tls.Peer_Identity,
 	qpack:                                                     Qpack_Transport,
-	config:                                                    Live_Config,
+	config:                                                    ^Live_Config,
 	on_request:                                                Request_Handler,
 	on_request_user:                                           rawptr,
 	on_request_release:                                        Request_Release,
@@ -920,7 +921,7 @@ live_handshake_claim :: proc(state: ^Live) -> bool {
 	assert(state.handshake == nil)
 	allocator := live_allocator(state)
 	block, failed := mem.alloc_bytes_non_zeroed(
-		live_handshake_bytes(state.config),
+		live_handshake_bytes(state.config^),
 		align_of(Live_Handshake),
 		allocator,
 	)
@@ -933,7 +934,7 @@ live_handshake_claim :: proc(state: ^Live) -> bool {
 	state.handshake^ = { handshake_block = block }
 	rest := block[size_of(Live_Handshake):]
 
-	for size, level in live_handshake_caps(state.config) {
+	for size, level in live_handshake_caps(state.config^) {
 		covered := quic.crypto_reassembly_coverage_size(size)
 		input, coverage := rest[:size], rest[size:][:covered]
 		e := quic.crypto_reassembly_init(&state.crypto_in[level], input, coverage)
@@ -976,9 +977,9 @@ live_handshake_free :: proc(state: ^Live) {
 }
 
 live_listen :: proc(state: ^Live) -> (port: int, ok: bool) {
-	if !live_prepare(state) {
-		return 0, false
-	}
+	if state == nil { return 0, false }
+	if state.config == nil { return 0, false }
+	if !live_prepare(state, state.config.retry) { return 0, false }
 
 	socket, opened := udp_socket_open(net.family_from_endpoint(state.config.endpoint))
 
@@ -1022,8 +1023,8 @@ live_listen :: proc(state: ^Live) -> (port: int, ok: bool) {
 	return int(bound.port), true
 }
 
-live_prepare :: proc(state: ^Live) -> bool {
-	if state == nil || !live_config_valid(state.config) {
+live_prepare :: proc(state: ^Live, retry_tokens: ^quic.Retry_Tokens) -> bool {
+	if !live_config_valid(state.config^) {
 		return false
 	}
 
@@ -1047,6 +1048,7 @@ live_prepare :: proc(state: ^Live) -> bool {
 		return false
 	}
 
+	state.retry_tokens = retry_tokens
 	handshake_config := tls.SERVER_HANDSHAKE_DEFAULT_CONFIG
 	handshake_config.client_auth = state.config.client_auth
 	handshake_config.tickets = live_early_configure(state)
@@ -1087,8 +1089,8 @@ live_prepare :: proc(state: ^Live) -> bool {
 		&state.enc,
 		&state.dec,
 		state.config.qpack,
-		request_section_size(state.config),
-		request_field_bytes(state.config),
+		request_section_size(state.config^),
+		request_field_bytes(state.config^),
 	); error != nil {
 		die_h3(state, "qpack init", error, .None)
 		return false
@@ -1097,7 +1099,7 @@ live_prepare :: proc(state: ^Live) -> bool {
 	settings := [?]Setting {
 		{ SETTING_QPACK_MAX_TABLE_CAPACITY, u64(state.config.qpack.table_capacity) },
 		{ SETTING_QPACK_BLOCKED_STREAMS, u64(state.config.qpack.blocked_streams) },
-		{ SETTING_MAX_FIELD_SECTION_SIZE, request_section_size(state.config) },
+		{ SETTING_MAX_FIELD_SECTION_SIZE, request_section_size(state.config^) },
 		{ SETTING_ENABLE_CONNECT_PROTOCOL, 0 },
 	}
 
@@ -1945,7 +1947,7 @@ live_drain :: proc(state: ^Live) -> bool {
 			}
 
 			params: [256]u8
-			credit := live_credit(state.config)
+			credit := live_credit(state.config^)
 			n := live_transport_parameters(
 				params[:],
 				state.odcid[:state.odcid_len],
@@ -2661,7 +2663,7 @@ live_slot_claim :: proc(state: ^Live, id: u64) -> ^In_Stream {
 	}
 
 	slot.id = id
-	slot.deadline_us = transport_now_us() + duration_us(live_request_timeout(state.config))
+	slot.deadline_us = transport_now_us() + duration_us(live_request_timeout(state.config^))
 	live_slot_link(state, slot)
 	state.open_requests += 1
 
@@ -3566,24 +3568,21 @@ server_accept :: proc(
 	p.server = s
 	p.handshake_held = reserved
 	p.cid_shard = quic.listener_cid_shard(&s.ln)
-	p.config = s.config
+	p.config = &s.config
 	p.release_reason = .Connection
-	p.config.endpoint.port = 0
 	p.pending_output.pool = s.config.pending_pool
 
 	if p.pending_output.pool == nil {
 		p.pending_output.allocator = live_allocator(p)
 	}
 
-	if admission.validated && s.config.retry == nil {
-		p.config.retry = &s.auto_retry
+	retry_tokens := s.config.retry
+
+	if admission.validated && retry_tokens == nil {
+		retry_tokens = &s.auto_retry
 	}
 
-	if relaxed {
-		p.config.retry = nil
-	}
-
-	if !live_prepare(p) {
+	if !live_prepare(p, nil if relaxed else retry_tokens) {
 		live_close(p)
 		live_free(p)
 		return nil
@@ -3983,7 +3982,7 @@ live_due :: proc(p: ^Live, now: i64) -> i64 {
 		note(&earliest, transport_us(p.flight_at + p.flight_pto))
 	}
 
-	if limit := request_idle_ms(p.config); p.adopted && limit > 0 && p.request_quiet_at != 0 {
+	if limit := request_idle_ms(p.config^); p.adopted && limit > 0 && p.request_quiet_at != 0 {
 		quiet_until := p.request_quiet_at + (2 * limit if p.request_idle_closing else limit)
 		note(&earliest, transport_us(quiet_until))
 	}
@@ -4340,7 +4339,7 @@ live_next_due :: proc(p: ^Live, now: i64) -> i64 {
 		due = min(due, transport_us(p.handshake_deadline))
 	}
 
-	if limit := request_idle_ms(p.config); limit > 0 && p.request_quiet_at != 0 {
+	if limit := request_idle_ms(p.config^); limit > 0 && p.request_quiet_at != 0 {
 		quiet_until := p.request_quiet_at + (2 * limit if p.request_idle_closing else limit)
 		due = min(due, transport_us(quiet_until))
 	}

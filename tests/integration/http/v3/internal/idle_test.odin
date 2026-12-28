@@ -9,11 +9,11 @@ import "core:time"
 h3_idle_unauthenticated_initial_does_not_refresh_and_release_is_once :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
 	defer assert(tls.certificate_destroy(identity) == nil)
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
 	releases := 0
-	s.config = {
+	s.config^ = {
 		endpoint = {net.IP4_Loopback, 0},
 		get_certificate = h3_test_get_certificate,
 		get_certificate_user = identity,
