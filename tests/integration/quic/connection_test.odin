@@ -1909,6 +1909,55 @@ conn_authentication_precedes_reset_suffix_matching :: proc(t: ^testing.T) {
 }
 
 @(test)
+conn_a_lost_server_hello_is_sent_again :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	_, ce := post(p, p.client, {})
+	testing.expect_value(t, ce, quic.Connection_Error.None)
+	testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+	lost := 0
+
+	for {
+		n, se := post(p, p.server, {drop = true})
+		if n == 0 || se != .None do break
+		lost += 1
+	}
+
+	testing.expect(t, lost > 1 && !p.client.accepted, "the ServerHello and what follows it")
+	now := us(p.link.now)
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+	ends := [2]^quic.Connection{p.client, p.server}
+
+	for _ in 0 ..< 64 {
+		if quic.established(p.client) && quic.established(p.server) do break
+		sent := 0
+
+		for c, i in ends {
+			n, _ := quic.pump(c, now, packet[:])
+			sent += n
+			if n > 0 do _ = quic.ingest(ends[1 - i], now, u32(2 - i), packet[:n])
+		}
+
+		if sent > 0 do continue
+		first := 0
+		timers := [2]quic.Connection_Timer{quic.connection_timer(ends[0], now), quic.connection_timer(ends[1], now)}
+
+		if timers[1].armed && (!timers[0].armed || timers[1].at < timers[0].at) {
+			first = 1
+		}
+
+		testing.expect(t, timers[first].armed, "nobody sends again")
+		now = max(now, timers[first].at)
+		n, _ := quic.connection_on_timeout(ends[first], now, packet[:])
+		if n > 0 do _ = quic.ingest(ends[1 - first], now, u32(2 - first), packet[:n])
+	}
+
+	testing.expect(t, p.client.accepted, "the ServerHello never arrived")
+	testing.expect(t, quic.established(p.client) && quic.established(p.server))
+}
+
+@(test)
 conn_stop_and_reset_application_codes_survive_loss :: proc(t: ^testing.T) {
 	p := migration_pair(t)
 	defer close_pair(p)

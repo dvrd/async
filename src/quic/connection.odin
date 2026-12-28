@@ -263,7 +263,6 @@ Connection :: struct {
 	accepted:                                    bool,
 	authed:                                      bool,
 	finished_marked:                             bool,
-	got_handshake:                               bool,
 	got_finished:                                bool,
 	seen_done:                                   bool,
 	done_sent:                                   bool,
@@ -2504,7 +2503,7 @@ rewind :: proc(c: ^Connection, space: Space) {
 			own.ch_off = 0
 		}
 
-		if c.role == .Server && !c.got_handshake {
+		if c.role == .Server {
 			own.sh_off = 0
 		}
 	case .Handshake:
@@ -3171,10 +3170,6 @@ send_crypto :: proc(
 		if handshake_note_finished_sent(&c.hs) == .None {
 			c.finished_marked = true
 		}
-	}
-
-	if level == .Handshake && c.role == .Server {
-		c.got_handshake = true
 	}
 
 	return n, .None
