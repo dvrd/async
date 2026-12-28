@@ -1840,6 +1840,7 @@ Output_View :: struct {
 Output_Entry :: struct {
 	wire:                  []u8,
 	tail:                  []u8,
+	rest:                  Data_Rest,
 	header:                Frame_Header,
 	payload:               []u8,
 	backing:               Owned_Buffer,
@@ -2061,7 +2062,7 @@ connection_output_front :: proc(c: ^Connection) -> (Output_View, bool) {
 	}
 
 	entry := &output._entries[output._head]
-	view := output_entry_rest(entry)
+	view := output_entry_part(entry, entry.offset)
 	output._lent = min(output._lent, len(view)) if output._lent > 0 else len(view)
 
 	return { output._token, view }, true
@@ -2150,65 +2151,54 @@ output_gather_fill :: proc(
 ) -> (count, total: int) {
 	for i in 0 ..< output._count {
 		entry := &output._entries[(output._head + i) % len(output._entries)]
-		pieces := [2][]u8{}
+		size := output_entry_size(entry)
 
-		if entry.offset < len(entry.wire) {
-			pieces = { entry.wire[entry.offset:], entry.tail }
-		} else {
-			pieces[0] = entry.tail[entry.offset - len(entry.wire):]
-		}
-
-		for piece in pieces {
-			if len(piece) == 0 {
-				continue
-			}
-
+		for offset := entry.offset; offset < size; {
 			if count == len(parts) || total == limit {
 				return
 			}
 
-			n := min(len(piece), limit - total)
-			parts[count] = piece[:n]
+			part := output_entry_part(entry, offset)
+			n := min(len(part), limit - total)
+			parts[count] = part[:n]
 			count += 1
 			total += n
+			offset += len(part)
 		}
 	}
 
 	return
 }
 
-output_entry_rest :: proc(entry: ^Output_Entry) -> []u8 {
-	if entry.offset < len(entry.wire) {
-		return entry.wire[entry.offset:]
+output_entry_size :: proc(entry: ^Output_Entry) -> int {
+	return len(entry.wire) + len(entry.tail) + entry.rest.octets
+}
+
+output_entry_part :: proc(entry: ^Output_Entry, offset: int) -> []u8 {
+	if offset < len(entry.wire) {
+		return entry.wire[offset:]
 	}
 
-	return entry.tail[entry.offset - len(entry.wire):]
+	size := output_entry_size(entry)
+	part, _ := data_range(entry.tail, entry.rest, offset - len(entry.wire), size - offset)
+
+	return part
 }
 
 output_hold_body :: proc(
 	output: ^Output_State,
 	stream: Stream_Handle,
 	body: ^Owned_Buffer,
+	framed: int,
 ) -> bool {
-	data := body.chunk.data
-
-	if len(data) == 0 {
+	if framed == 0 {
 		return false
 	}
-
-	start := uintptr(raw_data(data))
-	end := start + uintptr(len(data))
 
 	for i := output._count - 1; i >= 0; i -= 1 {
 		entry := &output._entries[(output._head + i) % len(output._entries)]
 
 		if entry.header.kind != .Data || entry.stream != stream || len(entry.tail) == 0 {
-			continue
-		}
-
-		at := uintptr(raw_data(entry.tail))
-
-		if at < start || at + uintptr(len(entry.tail)) > end {
 			continue
 		}
 
@@ -2253,7 +2243,7 @@ connection_output_advance :: proc(c: ^Connection, token: Output_Token, n: int) -
 
 	for left := n; left > 0; {
 		entry := &output._entries[output._head]
-		rest := len(entry.wire) + len(entry.tail) - entry.offset
+		rest := output_entry_size(entry) - entry.offset
 
 		if left < rest {
 			entry.offset += left

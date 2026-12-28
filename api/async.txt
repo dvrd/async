@@ -1232,6 +1232,14 @@ internal	Budget_Arena_Guard.arena	field	^Arena
 internal	Budget_Arena_Guard.check	field	proc(guard: ^Arena_Guard) -> bool
 internal	Budget_Arena_Guard.user	field	rawptr
 internal	Budget_Arena_Guard.serial	field	u64
+internal	Budget_Arena_Piece	alias	budget.Arena_Piece
+internal	Budget_Arena_Piece	target	struct
+internal	Budget_Arena_Piece.next	field	^Arena_Piece
+internal	Budget_Arena_Piece.data	field	[]u8
+internal	Budget_Arena_Pieces	alias	budget.Arena_Pieces
+internal	Budget_Arena_Pieces	target	struct
+internal	Budget_Arena_Pieces.piece	field	^Arena_Piece
+internal	Budget_Arena_Pieces.offset	field	int
 internal	Budget_Binding	alias	budget.Binding
 internal	Budget_Binding	target	struct
 internal	Budget_Binding_Config	alias	budget.Config

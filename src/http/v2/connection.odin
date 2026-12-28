@@ -575,7 +575,7 @@ connection_stats :: proc(c: ^Connection) -> (Connection_Stats, bool) {
 
 	for i in 0 ..< s._output._count {
 		entry := &s._output._entries[(s._output._head + i) % len(s._output._entries)]
-		output_bytes += len(entry.wire) + len(entry.tail) - entry.offset
+		output_bytes += output_entry_size(entry) - entry.offset
 	}
 
 	binding := s._resources._binding

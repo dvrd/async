@@ -3347,10 +3347,13 @@ send_pool_submit :: proc(
 	source: ^owned.Chunk,
 	lifetime: ^Stream_Lifetime,
 	backing: Chunk_Backing,
+	rest := 0,
 ) -> Error {
 	if pool == nil || queue == nil || source == nil || !owned.valid(source) {
 		return .Invalid_Input
 	}
+
+	bytes := len(source.storage) + rest
 
 	retained, error := stream_lifetime_retain(lifetime)
 
@@ -3360,7 +3363,7 @@ send_pool_submit :: proc(
 
 	sync.mutex_lock(&pool.mu)
 	if pool.free_head < 0 ||
-	   len(source.storage) > pool.byte_limit - pool.bytes ||
+	   bytes > pool.byte_limit - pool.bytes ||
 	   pool.references == max(u64) {
 		sync.mutex_unlock(&pool.mu)
 		stream_lifetime_release(&retained)
@@ -3371,10 +3374,10 @@ send_pool_submit :: proc(
 	record := &pool.records[index]
 	pool.free_head = record.next
 	sync.atomic_add(&pool.used, 1)
-	sync.atomic_add(&pool.bytes, len(source.storage))
+	sync.atomic_add(&pool.bytes, bytes)
 	pool.references += 1
 	record.state = .Reserved
-	record.bytes = len(source.storage)
+	record.bytes = bytes
 	record.lifetime = retained
 	sync.mutex_unlock(&pool.mu)
 	error = owned_queue_submit(queue, source, backing)

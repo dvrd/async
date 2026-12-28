@@ -204,9 +204,95 @@ arena_trim :: proc(arena: ^Arena, memory: []u8, size: int) -> []u8 {
 	return kept
 }
 
+Arena_Piece :: struct {
+	next: ^Arena_Piece,
+	data: []u8,
+}
+
+Arena_Pieces :: struct {
+	piece:  ^Arena_Piece,
+	offset: int,
+}
+
+ARENA_PIECE_LEAST :: 1024
+
+arena_store :: proc(arena: ^Arena, data: []u8) -> (pieces: Arena_Pieces, error: Error) {
+	block_bytes := arena.pool.block_bytes
+	room := block_bytes - ARENA_BLOCK_HEADER - size_of(Arena_Piece)
+	assert(room >= ARENA_PIECE_LEAST)
+	mark, limit := arena_mark(arena), arena.limit_bytes
+	left, link := data, &pieces.piece
+
+	if limit > 0 do arena.limit_bytes += (len(data) / room + 1) * block_bytes
+
+	for len(left) > 0 {
+		least := len(left) if len(left) <= room else ARENA_PIECE_LEAST
+		storage, failed := arena_alloc_rest(
+			arena,
+			size_of(Arena_Piece) + least,
+			align_of(Arena_Piece),
+		)
+
+		if failed != nil {
+			arena_rewind(arena, mark)
+			arena.limit_bytes = limit
+			return {}, failed
+		}
+
+		size := min(len(storage), size_of(Arena_Piece) + len(left))
+		storage = arena_trim(arena, storage, size)
+		piece := cast(^Arena_Piece)raw_data(storage)
+		piece^ = { data = storage[size_of(Arena_Piece):] }
+		left = left[copy(piece.data, left):]
+		link^ = piece
+		link = &piece.next
+	}
+
+	return pieces, nil
+}
+
+arena_pieces_part :: proc(pieces: Arena_Pieces) -> []u8 {
+	if pieces.piece == nil do return nil
+	return pieces.piece.data[pieces.offset:]
+}
+
+arena_pieces_left :: proc(pieces: Arena_Pieces, most: int) -> int {
+	left := -pieces.offset
+
+	for piece := pieces.piece; piece != nil && left < most; piece = piece.next {
+		left += len(piece.data)
+	}
+
+	return min(left, most)
+}
+
+arena_pieces_skip :: proc(pieces: ^Arena_Pieces, octets: int) {
+	assert(octets >= 0)
+	pieces.offset += octets
+
+	for pieces.piece != nil && pieces.offset >= len(pieces.piece.data) {
+		pieces.offset -= len(pieces.piece.data)
+		pieces.piece = pieces.piece.next
+	}
+
+	assert(pieces.piece != nil || pieces.offset == 0, "no more can be skipped than is left")
+}
+
+arena_pieces_read :: proc(pieces: ^Arena_Pieces, to: []u8) -> (n: int) {
+	for n < len(to) && pieces.piece != nil {
+		taken := copy(to[n:], arena_pieces_part(pieces^))
+		arena_pieces_skip(pieces, taken)
+		n += taken
+	}
+
+	return n
+}
+
 arena_grow :: proc(arena: ^Arena, size, alignment: int) -> Error {
-	if size > max(int) - ARENA_BLOCK_HEADER - alignment do return Allocator_Error.Overflow
-	block, error := arena_take_block(arena, ARENA_BLOCK_HEADER + size + alignment - 1)
+	#assert(ARENA_BLOCK_HEADER % BLOCK_ALIGNMENT == 0)
+	assert(alignment <= BLOCK_ALIGNMENT, "a new block starts aligned")
+	if size > max(int) - ARENA_BLOCK_HEADER do return Allocator_Error.Overflow
+	block, error := arena_take_block(arena, ARENA_BLOCK_HEADER + size)
 
 	if error != nil do return error
 	if arena.current == nil do arena.first = block

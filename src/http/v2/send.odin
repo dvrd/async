@@ -1,5 +1,6 @@
 package http2
 
+import "shared:async/budget"
 import "shared:async/owned"
 import "shared:async/http/hpack"
 import "core:bytes"
@@ -31,8 +32,32 @@ Send_State :: struct {
 
 Output_Watch :: #type proc(user: rawptr, stream: Stream_Handle)
 
+Data_Rest :: struct {
+	piece:  ^budget.Arena_Piece,
+	octets: int,
+}
+
+data_range :: proc(data: []u8, rest: Data_Rest, offset, octets: int) -> ([]u8, Data_Rest) {
+	assert(offset >= 0 && octets >= 0 && octets <= len(data) + rest.octets - offset)
+	part, next, at := data, rest.piece, offset
+
+	for at >= len(part) && next != nil {
+		at -= len(part)
+		part, next = next.data, next.next
+	}
+
+	first := part[at:][:min(octets, len(part) - at)]
+
+	if len(first) == octets {
+		return first, {}
+	}
+
+	return first, { next, octets - len(first) }
+}
+
 Send_Stream_State :: struct {
 	offset:       int,
+	rest:         Data_Rest,
 	final_queued: bool,
 	framed:       i64,
 }
@@ -283,6 +308,7 @@ connection_send_data :: proc(
 	source: ^owned.Chunk,
 	end_stream: bool,
 	backing: Chunk_Backing = {},
+	rest: Data_Rest = {},
 ) -> Error {
 	if !connection_valid(c) || c._busy {
 		return .Invalid_State
@@ -308,7 +334,15 @@ connection_send_data :: proc(
 		return .Invalid_Input
 	}
 
+	if rest != {} && (rest.octets < 1 || rest.piece == nil || len(source.data) == 0) {
+		return .Invalid_Input
+	}
+
 	if runtime._send.final_queued {
+		return .Invalid_State
+	}
+
+	if rest != {} && runtime._send_queue._count > 0 {
 		return .Invalid_State
 	}
 
@@ -326,8 +360,9 @@ connection_send_data :: proc(
 	}
 
 	message := runtime._send_message
+	octets := len(source.data) + rest.octets
 
-	if error := message_data(&message, u64(len(source.data)), end_stream); error != nil {
+	if error := message_data(&message, u64(octets), end_stream); error != nil {
 		return send_local_error(error, violation_scope(error, .Stream))
 	}
 
@@ -357,10 +392,15 @@ connection_send_data :: proc(
 		source,
 		runtime._lifetime,
 		backing,
+		rest.octets,
 	);
 	   error != nil {
 		c._busy = false
 		return error
+	}
+
+	if rest != {} {
+		runtime._send.rest = rest
 	}
 
 	runtime._send_message = message
@@ -1326,14 +1366,15 @@ output_sweep_dispose :: proc(
 ) -> Owned_Buffer {
 	dispose, found := owned_queue_take(&runtime._send_queue)
 	assert(found)
-	runtime._send.offset = 0
+	framed := runtime._send.offset
+	runtime._send.offset, runtime._send.rest = 0, {}
 	s._send.cursor_id = handle.stream_id
 	s._send.sweep_left = s._streams._occupied
 	s._send.sweep_pending = false
 	result.work_used += 1
 	result.status = .Yield
 	send_watch_note(s, handle)
-	_ = output_hold_body(&s._output, handle, &dispose)
+	_ = output_hold_body(&s._output, handle, &dispose, framed)
 	return dispose
 }
 
@@ -1438,12 +1479,13 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 			continue
 		}
 
+		size := len(data) + runtime._send.rest.octets
 		assert(
 			runtime._handle == handle &&
 				runtime._send.offset >= 0 &&
-				runtime._send.offset <= len(data),
+				runtime._send.offset <= size,
 		)
-		remaining := len(data) - runtime._send.offset
+		remaining := size - runtime._send.offset
 
 		if remaining > 0 &&
 		   (
@@ -1519,7 +1561,7 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 		}
 
 		output_header_write(wire, u32(payload), .Data, flags, handle.stream_id)
-		tail := data[runtime._send.offset:runtime._send.offset + payload]
+		tail, rest := data_range(data, runtime._send.rest, runtime._send.offset, payload)
 		s._inbound._send_window -= i64(payload)
 		runtime._send_window -= i64(payload)
 		_, map_error, _ := stream_map_step(&s._streams, handle, .Send_Data, end_stream)
@@ -1528,6 +1570,7 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 		output._entries[index] = {
 			wire      = wire[:FRAME_HEADER_SIZE],
 			tail      = tail,
+			rest      = rest,
 			header    = { u32(payload), .Data, flags, handle.stream_id },
 			payload   = tail,
 			_lifetime = lifetime,
@@ -1556,12 +1599,12 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 		send.sweep_pending = false
 		result.work_used += u32(min(max(1, payload), int(work - result.work_used)))
 
-		if present && runtime._send.offset == len(data) {
+		if present && runtime._send.offset == size {
 			dispose, found := owned_queue_take(&runtime._send_queue)
 			assert(found)
-			runtime._send.offset = 0
+			runtime._send.offset, runtime._send.rest = 0, {}
 
-			if output_hold_body(output, handle, &dispose) {
+			if output_hold_body(output, handle, &dispose, size) {
 				continue
 			}
 
