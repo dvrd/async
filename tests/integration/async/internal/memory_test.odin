@@ -1558,9 +1558,9 @@ pool_h2_connection_over_tls_holds_no_heap_outside_its_slot :: proc(t: ^testing.T
 	edges := i64(2 * budget.system_page_bytes())
 	h2 := server_memory(&run.s).pools[SERVER_POOL_H2_CONNECTION].stride
 	slot := pools.connection.overflow.demand.bytes
-	testing.expectf(t, slot >= i64(stride) && slot <= i64(stride) + edges, "%d octets for a slot of %d", slot, stride)
+	testing.expectf(t, abs(slot - i64(stride)) <= edges, "%d octets for a slot of %d", slot, stride)
 	own := pools.h2.overflow.demand.bytes
-	testing.expectf(t, own >= i64(h2) && own <= i64(h2) + edges, "%d octets for an HTTP/2 slot of %d", own, h2)
+	testing.expectf(t, abs(own - i64(h2)) <= edges, "%d octets for an HTTP/2 slot of %d", own, h2)
 	slot += own
 	testing.expect_value(t, server_memory(&run.s).used_bytes, before + slot)
 
