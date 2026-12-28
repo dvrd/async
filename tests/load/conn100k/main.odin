@@ -70,6 +70,8 @@ handle :: proc(
 		_ = async.response_bytes(w, .OK, site.resource[:])
 	case path == "/up":
 		return upload(site, r, w)
+	case path == "/hold":
+		return .Done if async.request_closed(r) else .Waiting
 	case path == "/stream":
 		return stream(site, r, w)
 	case path == "/large":
