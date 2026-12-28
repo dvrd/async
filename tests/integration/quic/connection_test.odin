@@ -3634,7 +3634,7 @@ conn_refused_server_certificate_is_closed_with_crypto_error :: proc(t: ^testing.
 		testing.expect(t, false, "the other roots did not load")
 		return
 	}
-	p.client.material.roots = other.roots[:other.count]
+	p.client.spaces.material.roots = other.roots[:other.count]
 	for _ in 0 ..< 16 {
 		if p.client.phase == .Failed {
 			break

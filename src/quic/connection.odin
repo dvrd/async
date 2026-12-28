@@ -225,8 +225,6 @@ Connection :: struct {
 	reason:                                      string,
 	full_size:                                   bool,
 	max_datagram:                                int,
-	material:                                    Connection_Material,
-	shared:                                      [32]u8,
 	hs:                                          Handshake,
 	keys:                                        ^Key_Cache,
 	key_slot:                                    ^Key_Slot,
@@ -260,9 +258,7 @@ Connection :: struct {
 	local_cid, peer_cid:                         [CID_CAP]u8,
 	local_cid_len:                               int,
 	peer_cid_len:                                int,
-	expected_finished:                           [tls.FINISHED_MESSAGE_SIZE]u8,
-	ch_off, sh_off:                              int,
-	flight_off, fin_off:                         int,
+	fin_off:                                     int,
 	server_keys:                                 bool,
 	accepted:                                    bool,
 	authed:                                      bool,
@@ -484,11 +480,14 @@ stream_pages_wire :: proc(c: ^Connection) {
 }
 
 Handshake_Spaces :: struct {
-	initial_pkts:   [CONNECTION_PACKETS]Recovery_Packet,
-	handshake_pkts: [CONNECTION_PACKETS]Recovery_Packet,
-	crypto_mem:     [3][CONNECTION_CRYPTO_BYTES]u8,
-	levels:         Handshake_Levels,
-	closing_packet: [K_MIN_INITIAL_DATAGRAM]u8,
+	initial_pkts:               [CONNECTION_PACKETS]Recovery_Packet,
+	handshake_pkts:             [CONNECTION_PACKETS]Recovery_Packet,
+	crypto_mem:                 [3][CONNECTION_CRYPTO_BYTES]u8,
+	levels:                     Handshake_Levels,
+	closing_packet:             [K_MIN_INITIAL_DATAGRAM]u8,
+	material:                   Connection_Material,
+	expected_finished:          [tls.FINISHED_MESSAGE_SIZE]u8,
+	ch_off, sh_off, flight_off: int,
 }
 
 spaces_take :: proc(c: ^Connection, allocator: mem.Allocator) -> bool {
@@ -554,8 +553,6 @@ connection_init :: proc(c: ^Connection, cfg: Connection_Config) -> (result: Conn
 	c.phase = .Handshake
 	c.full_size = cfg.full_size
 	c.max_datagram = max_datagram
-	c.material = cfg.material
-	c.shared = cfg.material.shared
 	c.keys = cfg.keys
 	c.local_cid_len = len(cfg.local_cid)
 	c.peer_cid_len = len(cfg.peer_cid)
@@ -565,6 +562,8 @@ connection_init :: proc(c: ^Connection, cfg: Connection_Config) -> (result: Conn
 		c.reason = "handshake spaces"
 		return .Allocation
 	}
+
+	c.spaces.material = cfg.material
 
 	if handshake_init(
 		   &c.hs,
@@ -660,9 +659,6 @@ connection_destroy :: proc(c: ^Connection) {
 
 	handshake_fail(&c.hs)
 	ciphers_give(c)
-	crypto.zero_explicit(&c.shared, size_of(c.shared))
-	crypto.zero_explicit(&c.expected_finished, size_of(c.expected_finished))
-	crypto.zero_explicit(&c.material.shared, size_of(c.material.shared))
 	pool_release(c)
 	spaces_release(c)
 	flight_give(c)
@@ -994,7 +990,11 @@ cancel :: proc(c: ^Connection) {
 	closing_end(c)
 	handshake_fail(&c.hs)
 	ciphers_give(c)
-	crypto.zero_explicit(&c.shared, size_of(c.shared))
+
+	if own := c.spaces; own != nil {
+		crypto.zero_explicit(&own.material.shared, size_of(own.material.shared))
+	}
+
 	streams_clear(c)
 }
 
@@ -1825,19 +1825,22 @@ pump_next :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error
 		return send_close(c, now, dst)
 	}
 
-	if c.role == .Client && !c.accepted {
-		return send_crypto(c, now, dst, .Initial, c.material.client_hello, &c.ch_off)
-	}
+	if own := c.spaces; own != nil {
+		if c.role == .Client && !c.accepted {
+			return send_crypto(c, now, dst, .Initial, own.material.client_hello, &own.ch_off)
+		}
 
-	if c.role == .Server && c.server_keys && c.sh_off < len(c.material.server_hello) {
-		return send_crypto(c, now, dst, .Initial, c.material.server_hello, &c.sh_off)
-	}
+		if c.role == .Server && c.server_keys {
+			hello, flight := own.material.server_hello, own.material.server_flight
 
-	if c.role == .Server &&
-	   c.server_keys &&
-	   c.sh_off >= len(c.material.server_hello) &&
-	   c.flight_off < len(c.material.server_flight) {
-		return send_crypto(c, now, dst, .Handshake, c.material.server_flight, &c.flight_off)
+			if own.sh_off < len(hello) {
+				return send_crypto(c, now, dst, .Initial, hello, &own.sh_off)
+			}
+
+			if own.flight_off < len(flight) {
+				return send_crypto(c, now, dst, .Handshake, flight, &own.flight_off)
+			}
+		}
 	}
 
 	if c.role == .Client && c.authed && c.fin_off < c.hs.client_finished_len {
@@ -2489,18 +2492,24 @@ closing_wipe :: proc(c: ^Connection) {
 }
 
 rewind :: proc(c: ^Connection, space: Space) {
+	own := c.spaces
+
 	switch space {
 	case .Initial:
+		if own == nil {
+			return
+		}
+
 		if c.role == .Client && !c.accepted {
-			c.ch_off = 0
+			own.ch_off = 0
 		}
 
 		if c.role == .Server && !c.got_handshake {
-			c.sh_off = 0
+			own.sh_off = 0
 		}
 	case .Handshake:
-		if c.role == .Server && !c.got_finished {
-			c.flight_off = 0
+		if own != nil && c.role == .Server && !c.got_finished {
+			own.flight_off = 0
 		}
 
 		if c.role == .Client && !c.seen_done {
@@ -2516,10 +2525,16 @@ prefix_ok :: proc(buf, expect: []u8) -> bool {
 }
 
 advance_crypto :: proc(c: ^Connection) -> Connection_Error {
+	own := c.spaces
+
+	if own == nil {
+		return .None
+	}
+
 	if c.role == .Server && !c.server_keys {
 		got, err := handshake_crypto_bytes(&c.hs, .Initial)
 
-		if err == .None && prefix_ok(got, c.material.client_hello) {
+		if err == .None && prefix_ok(got, own.material.client_hello) {
 			if e := install_server_keys(c); e != .None {
 				return e
 			}
@@ -2529,16 +2544,16 @@ advance_crypto :: proc(c: ^Connection) -> Connection_Error {
 	if c.role == .Client && !c.accepted {
 		got, err := handshake_crypto_bytes(&c.hs, .Initial)
 
-		if err == .None && prefix_ok(got, c.material.server_hello) {
+		if err == .None && prefix_ok(got, own.material.server_hello) {
 			keys_before: Handshake_Saved
 			handshake_save(&keys_before, &c.hs)
 			defer crypto.zero_explicit(&keys_before, size_of(keys_before))
 			he := handshake_accept_client_hello(
 				&c.hs,
-				c.shared,
-				c.material.client_hello,
-				c.material.server_hello,
-				c.material.params,
+				own.material.shared,
+				own.material.client_hello,
+				own.material.server_hello,
+				own.material.params,
 			)
 			if he != nil {
 				handshake_copy(&c.hs, &keys_before.handshake)
@@ -2558,19 +2573,19 @@ advance_crypto :: proc(c: ^Connection) -> Connection_Error {
 	if c.role == .Client && c.accepted && !c.authed {
 		got, err := handshake_crypto_bytes(&c.hs, .Handshake)
 
-		if err == .None && prefix_ok(got, c.material.server_flight) {
+		if err == .None && prefix_ok(got, own.material.server_flight) {
 			keys_before: Handshake_Saved
 			handshake_save(&keys_before, &c.hs)
 			defer crypto.zero_explicit(&keys_before, size_of(keys_before))
 			ae := handshake_authenticate_server(
 				&c.hs,
-				c.material.client_hello,
-				c.material.server_hello,
-				c.material.server_flight,
-				c.material.server_name,
-				c.material.roots,
-				c.material.now,
-				c.material.params,
+				own.material.client_hello,
+				own.material.server_hello,
+				own.material.server_flight,
+				own.material.server_name,
+				own.material.roots,
+				own.material.now,
+				own.material.params,
 			)
 			if ae != nil {
 				handshake_copy(&c.hs, &keys_before.handshake)
@@ -2586,7 +2601,7 @@ advance_crypto :: proc(c: ^Connection) -> Connection_Error {
 
 	if c.role == .Server && c.server_keys && !c.got_finished {
 		got, err := handshake_crypto_bytes(&c.hs, .Handshake)
-		expect := c.expected_finished[:tls.FINISHED_MESSAGE_SIZE]
+		expect := own.expected_finished[:tls.FINISHED_MESSAGE_SIZE]
 
 		if err == .None && prefix_ok(got, expect) {
 			if recovery_confirm_handshake(&c.model) != .None {
@@ -2606,13 +2621,14 @@ advance_crypto :: proc(c: ^Connection) -> Connection_Error {
 }
 
 install_server_keys :: proc(c: ^Connection) -> Connection_Error {
-	shared := c.shared
+	own := c.spaces
+	shared := own.material.shared
 	defer crypto.zero_explicit(&shared, size_of(shared))
 	hs, he := tls.quic_handshake_secrets(
 		shared,
-		c.material.client_hello,
-		c.material.server_hello,
-		c.material.params,
+		own.material.client_hello,
+		own.material.server_hello,
+		own.material.params,
 	)
 	defer tls.quic_handshake_keys_clear(&hs)
 	if he != nil {
@@ -2644,17 +2660,17 @@ install_server_keys :: proc(c: ^Connection) -> Connection_Error {
 
 	c.hs.handshake_secret = hs.handshake_secret
 	c.hs.have_handshake = true
-	c.hs.local_parameters = c.material.params
+	c.hs.local_parameters = own.material.params
 	app, finished, ae := tls.quic_application_secrets(
 		hs.handshake_secret,
-		c.material.client_hello,
-		c.material.server_hello,
-		c.material.server_flight,
-		c.material.server_name,
-		c.material.roots,
-		c.material.now,
-		c.material.params,
-		c.material.params,
+		own.material.client_hello,
+		own.material.server_hello,
+		own.material.server_flight,
+		own.material.server_name,
+		own.material.roots,
+		own.material.now,
+		own.material.params,
+		own.material.params,
 	)
 	defer tls.quic_application_keys_clear(&app)
 	defer crypto.zero_explicit(&finished, size_of(finished))
@@ -2687,7 +2703,7 @@ install_server_keys :: proc(c: ^Connection) -> Connection_Error {
 
 	ciphers_renew(c)
 
-	c.expected_finished = finished
+	own.expected_finished = finished
 	c.hs.have_one_rtt = true
 	c.hs.peer_authenticated = true
 	c.hs.handshake_complete = true
@@ -4032,7 +4048,6 @@ reset_terminal :: proc(c: ^Connection) {
 	spaces_release(c)
 	flight_give(c)
 	early_controls_give(c)
-	crypto.zero_explicit(&c.material.shared, size_of(c.material.shared))
 	c.stateless_reset = true
 }
 

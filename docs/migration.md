@@ -120,6 +120,8 @@ A connection had room for 16 answers to a peer's PATH_CHALLENGE on each of its f
 
 The records in use and those waiting to be released were lists of 152 octets, four of them. They are two masks now (`Connection.used_mask` and `reap_mask`). A connection past its handshake holds no packet records for it, and the order of its own 40 journal entries has 40 places, not 80.
 
+What a connection needs only for a handshake of its own (`Connection.material`, `shared`, `expected_finished` and the offsets of its messages) is in `Handshake_Spaces`, which a connection adopted after its handshake does not have.
+
 - **Hosts check:** nothing for HTTP/3. `quic.used_records` walks the records itself: `walk: quic.Used_Walk; for b in quic.used_records(c, &walk)` gives each `^Buf` in use. `recovery_init` takes no records for a space that is over.
 
 ### A memory plan with HTTP/3 leaves the heap its part of `memory_limit`
