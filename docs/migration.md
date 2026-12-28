@@ -109,6 +109,13 @@ Three streams of every HTTP/3 connection carry settings, GOAWAY and the instruct
 
 - **Hosts check:** nothing in code. `Out_Stream` has `small` and `block` in place of `data` (`out_waiting` gives the octets that wait), and `LIVE_OUT` is `OUT_MOST`. `qpack_out_room` takes the `Qpack_Transport` first.
 
+### A QUIC connection keeps one queue of path answers
+
+A connection had room for 16 answers to a peer's PATH_CHALLENGE on each of its four paths, and one more queue for a connection without migration. It now has one queue of 16 for all of them (`Connection.path_responses`, each answer with the number of its path). An answer owed before `migration_enable` is sent after it, where it used to stay behind.
+
+- **Hosts check:** nothing for HTTP/3. `CID_Entry` is `CID_Local` for the connection's own IDs and `CID_Peer` for the peer's. `Path.response_pending`, `Path.responses` and `Connection.path_response_*` are gone: `path_response_owed` finds an answer. `Reset_CID_Lease.slot` is a `u32`.
+- **Hosts check:** a peer numbers its connection IDs one after another. An ID 64 or more past the oldest one that is not retired closes the connection with CONNECTION_ID_LIMIT_ERROR. Such an ID was taken before, up to 16 of them.
+
 ### A memory plan with HTTP/3 leaves the heap its part of `memory_limit`
 
 HTTP/3 took its unfinished handshakes and its request bodies from the heap, beside the pools the server plans at startup, and the plan left no room for them. With all three protocols it could hold 99.8% of `memory_limit`, and a server admits nobody at 98% and closes two idle connections at every accept from 95%. A server whose `max_connections` was left at zero, on a runtime with more tasks than the memory fits, refused every client from its first second (measured at 256 MiB, 512 MiB and 1 GiB; v0.16.2 does the same). So did a server given the limit `server_memory_required` returned.

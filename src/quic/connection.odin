@@ -306,10 +306,7 @@ Connection :: struct {
 	tx_active:                                   [TX_FRAMES / 64]u64,
 	tx_end, tx_used:                             int,
 	tx_order_lo, tx_order_n:                     int,
-	path_response_pending:                       bool,
-	path_response_token:                         [8]u8,
-	path_response_queue:                         [PATH_RESPONSE_SLOTS][8]u8,
-	path_response_n:                             int,
+	path_responses:                              Path_Responses,
 	directional_limits:                          bool,
 	peer_bidi_local, peer_bidi_remote, peer_uni: u64,
 	peer_bidi_streams, peer_uni_streams:         u64,
@@ -326,30 +323,47 @@ Connection :: struct {
 	streams_blocked, streams_blocked_dirty:      [2]bool,
 }
 
-path_response_push :: proc(queue: ^[PATH_RESPONSE_SLOTS][8]u8, n: ^int, token: [8]u8) -> bool {
-	if n^ < 0 || n^ >= PATH_RESPONSE_SLOTS {
+Path_Response :: struct {
+	token: [8]u8,
+	path:  u8,
+}
+
+Path_Responses :: struct {
+	items: [PATH_RESPONSE_SLOTS]Path_Response,
+	n:     int,
+}
+
+path_response_push :: proc(queue: ^Path_Responses, path: int, token: [8]u8) -> bool {
+	if queue.n == len(queue.items) {
 		return false
 	}
 
-	queue[n^] = token
-	n^ += 1
+	queue.items[queue.n] = { token = token, path = u8(path) }
+	queue.n += 1
 	return true
 }
 
-path_response_pop :: proc(queue: ^[PATH_RESPONSE_SLOTS][8]u8, n: ^int) -> (token: [8]u8, ok: bool) {
-	if n^ <= 0 || n^ > PATH_RESPONSE_SLOTS {
-		n^ = 0
-		return
+path_response_owed :: proc(queue: ^Path_Responses, path: int) -> int {
+	for item, i in queue.items[:queue.n] {
+		if int(item.path) == path {
+			return i
+		}
 	}
 
-	token = queue[0]
-	for i in 0 ..< n^ - 1 {
-		queue[i] = queue[i + 1]
-	}
+	return -1
+}
 
-	queue[n^ - 1] = {}
-	n^ -= 1
-	return token, true
+path_response_drop :: proc(queue: ^Path_Responses, at: int) {
+	assert(at >= 0 && at < queue.n)
+	copy(queue.items[at:], queue.items[at + 1:queue.n])
+	queue.n -= 1
+	queue.items[queue.n] = {}
+}
+
+path_responses_forget :: proc(queue: ^Path_Responses, path: int) {
+	for at := path_response_owed(queue, path); at >= 0; at = path_response_owed(queue, path) {
+		path_response_drop(queue, at)
+	}
 }
 
 Stream_Page :: struct {
@@ -1883,7 +1897,7 @@ send_held :: proc(c: ^Connection, n: int, e: Connection_Error) -> bool {
 }
 
 pump_established :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error, bool) {
-	if !c.migration.enabled && c.path_response_pending {
+	if !c.migration.enabled && c.path_responses.n > 0 {
 		n, e := send_path_response(c, now, dst)
 
 		return n, e, true
@@ -2813,10 +2827,7 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: ^Parsed) -
 				continue
 			}
 
-			if path_response_push(&c.path_response_queue, &c.path_response_n, frame.token) {
-				c.path_response_pending = true
-				c.path_response_token = c.path_response_queue[0]
-			}
+			_ = path_response_push(&c.path_responses, 0, frame.token)
 		}
 	}
 
@@ -4006,7 +4017,7 @@ reset_now :: proc() -> i64 {
 	return time.to_unix_nanoseconds(turn_clock_wall()) / i64(time.Millisecond)
 }
 
-migration_release_local :: proc(c: ^Connection, entry: ^CID_Entry) {
+migration_release_local :: proc(c: ^Connection, entry: ^CID_Local) {
 	if c.migration.reset_secrets != nil && entry.reset_lease.held {
 		_ = reset_cid_release(c.migration.reset_secrets, &entry.reset_lease, reset_now())
 	}

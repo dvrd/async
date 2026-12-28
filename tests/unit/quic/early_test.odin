@@ -258,7 +258,7 @@ early_owned_cid_and_challenge_defer_until_confirmation :: proc(t: ^testing.T) {
 	for entry in c.migration.peer {
 		if entry.used && entry.sequence == 1 {
 			found = true
-			testing.expect_value(t, entry.n, 8)
+			testing.expect_value(t, entry.n, u8(8))
 			testing.expect_value(t, entry.id[0], u8(9))
 			testing.expect_value(t, entry.token[15], u8(16))
 		}
@@ -270,22 +270,22 @@ early_owned_cid_and_challenge_defer_until_confirmation :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, found && initial_kept)
 	path := c.migration.paths[0]
-	testing.expect(t, path.response_pending && path.validated && path.endpoint == peer)
-	testing.expect_value(t, path.response_n, 2)
-	testing.expect_value(t, path.responses[0], [8]u8{21, 22, 23, 24, 25, 26, 27, 28})
-	testing.expect_value(t, path.responses[1], [8]u8{31, 32, 33, 34, 35, 36, 37, 38})
+	owed := &c.path_responses
+	testing.expect(t, path.validated && path.endpoint == peer)
+	testing.expect_value(t, owed.n, 2)
+	testing.expect_value(t, owed.items[0].token, [8]u8{21, 22, 23, 24, 25, 26, 27, 28})
+	testing.expect_value(t, owed.items[1].token, [8]u8{31, 32, 33, 34, 35, 36, 37, 38})
 	testing.expect_value(t, c.migration.active, 0)
 	early_protocol_expect_response(t, c, peer, [8]u8{21, 22, 23, 24, 25, 26, 27, 28}, 3)
-	testing.expect(t, c.migration.paths[0].response_pending)
-	testing.expect_value(t, c.migration.paths[0].response_n, 1)
-	testing.expect_value(t, c.migration.paths[0].responses[0], [8]u8{31, 32, 33, 34, 35, 36, 37, 38})
+	testing.expect_value(t, owed.n, 1)
+	testing.expect_value(t, owed.items[0].token, [8]u8{31, 32, 33, 34, 35, 36, 37, 38})
 	early_tick(c, 4)
 	testing.expect_value(t, c.early_state.control_n, 0)
-	testing.expect_value(t, c.migration.paths[0].response_n, 1)
-	testing.expect_value(t, c.migration.paths[0].responses[0], [8]u8{31, 32, 33, 34, 35, 36, 37, 38})
+	testing.expect_value(t, owed.n, 1)
+	testing.expect_value(t, owed.items[0].token, [8]u8{31, 32, 33, 34, 35, 36, 37, 38})
 	testing.expect_value(t, c.migration.paths[0].endpoint, peer)
 	early_protocol_expect_response(t, c, peer, [8]u8{31, 32, 33, 34, 35, 36, 37, 38}, 5)
-	testing.expect_value(t, c.migration.paths[0].response_n, 0)
+	testing.expect_value(t, owed.n, 0)
 }
 
 Early_Reader :: struct {
@@ -403,7 +403,7 @@ early_deferred_controls_keep_destination_and_endpoint_constraints :: proc(t: ^te
 		)
 		endpoint := net.Endpoint{net.IP4_Loopback, 5000}
 		testing.expect_value(t, migration_enable(c, endpoint, 4), .Protocol)
-		testing.expect(t, !c.migration.paths[0].response_pending)
+		testing.expect_value(t, c.path_responses.n, 0)
 		testing.expect_value(t, c.migration.paths[0].endpoint, endpoint)
 		testing.expect_value(t, c.migration.active, 0)
 		connection_destroy(c)
@@ -468,8 +468,6 @@ early_protocol_expect_response :: proc(t: ^testing.T, c: ^Connection, peer: net.
 	testing.expect_value(t, parsed.path_n, 1)
 	testing.expect(t, parsed.paths[0].response)
 	testing.expect_value(t, parsed.paths[0].token, want)
-	testing.expect_value(t, c.migration.paths[0].response_pending, c.migration.paths[0].response_n > 0)
-	testing.expect_value(t, c.path_response_pending, c.path_response_n > 0)
 }
 
 @(test)
@@ -485,7 +483,7 @@ early_zero_cid_challenges_respond_after_confirmation_without_migration :: proc(t
 	packet: [CONNECTION_MAX_DATAGRAM]u8
 	n := early_protocol_packet(c, packet[:], frames, 0)
 	testing.expect_value(t, ingest_early_ecn(c, 1, peer, packet[:n], .Not_ECT, false), .None)
-	testing.expect(t, !c.path_response_pending)
+	testing.expect_value(t, c.path_responses.n, 0)
 	testing.expect_value(t, c.early_state.control_n, 2)
 	owner := Handshake {
 		role                = .Server,
@@ -499,9 +497,11 @@ early_zero_cid_challenges_respond_after_confirmation_without_migration :: proc(t
 	owner.one_rtt_write.one_rtt = true
 	testing.expect_value(t, confirm_early(c, &owner, {role = .Server}, true, 2, peer), .None)
 	early_protocol_expect_response(t, c, peer, [8]u8{1, 2, 3, 4, 5, 6, 7, 8}, 3)
-	early_protocol_expect_response(t, c, peer, [8]u8{11, 12, 13, 14, 15, 16, 17, 18}, 4)
 	testing.expect_value(t, c.early_state.control_n, 0)
 	testing.expect(t, !c.migration.enabled)
+	testing.expect_value(t, migration_enable(c, peer, 4), .None)
+	early_protocol_expect_response(t, c, peer, [8]u8{11, 12, 13, 14, 15, 16, 17, 18}, 4)
+	testing.expect_value(t, c.path_responses.n, 0)
 }
 
 early_protocol_application_packet :: proc(c: ^Connection, dst, plain: []u8, pn: u64) -> int {

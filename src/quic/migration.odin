@@ -8,14 +8,22 @@ CID_SLOTS :: 4
 PATH_SLOTS :: 4
 CID_CONTROL_SLOTS :: 16
 
-CID_Entry :: struct {
-	used, pending, in_flight, has_token, sent_once, bound: bool,
-	destination:                                           net.Endpoint,
-	sequence, pn:                                          u64,
-	id:                                                    [CID_CAP]u8,
-	n:                                                     int,
-	token:                                                 [16]u8,
-	reset_lease:                                           Reset_CID_Lease,
+RETIRED_PEER_WINDOW :: 64
+
+CID_Local :: struct {
+	id:                                  [CID_CAP]u8,
+	n:                                   u8,
+	used, pending, in_flight, sent_once: bool,
+	sequence, pn:                        u64,
+	reset_lease:                         Reset_CID_Lease,
+}
+
+CID_Peer :: struct {
+	id:                     [CID_CAP]u8,
+	n:                      u8,
+	used, bound, has_token: bool,
+	token:                  [16]u8,
+	sequence:               u64,
 }
 
 CID_Retirement :: struct {
@@ -25,17 +33,13 @@ CID_Retirement :: struct {
 
 Path :: struct {
 	used, validated, challenge_pending, activate: bool,
+	small_challenge, has_peer_id, owns_peer_id:   bool,
+	attempts:                                     u8,
 	endpoint:                                     net.Endpoint,
 	challenge:                                    [8]u8,
 	challenge_at, expires_at:                     i64,
-	attempts:                                     int,
-	small_challenge:                              bool,
 	received, sent:                               int,
-	response_pending:                             bool,
-	responses:                                    [PATH_RESPONSE_SLOTS][8]u8,
-	response_n:                                   int,
 	latest_nonprobing:                            u64,
-	has_peer_id, owns_peer_id:                    bool,
 	peer_sequence:                                u64,
 }
 
@@ -45,8 +49,9 @@ Migration :: struct {
 	declined_preferred:                                  Declined_Preferred_Id,
 	reset_secrets:                                       ^Reset_Secrets,
 	paths:                                               [PATH_SLOTS]Path,
-	active, receiving, output:                           int,
-	local, peer:                                         [CID_SLOTS]CID_Entry,
+	active, receiving:                                   int,
+	local:                                               [CID_SLOTS]CID_Local,
+	peer:                                                [CID_SLOTS]CID_Peer,
 	retire:                                              [CID_CONTROL_SLOTS]CID_Retirement,
 	local_next, peer_prior, peer_limit:                  u64,
 	peer_sequence:                                       u64,
@@ -81,24 +86,22 @@ migration_enable :: proc(
 	m.peer_disables = peer_disables_migration || c.peer_cid_len == 0 || c.local_cid_len == 0
 	m.peer_limit = min(peer_cid_limit, u64(CID_SLOTS))
 	m.local_next = 1
-	m.local[0] = CID_Entry {
+	m.local[0] = CID_Local {
 		used      = true,
 		sent_once = true,
-		n         = c.local_cid_len,
+		n         = u8(c.local_cid_len),
 		id        = c.local_cid,
 	}
 
-	m.peer[0] = CID_Entry {
-		used        = true,
-		bound       = true,
-		destination = peer,
-		n           = c.peer_cid_len,
-		id          = c.peer_cid,
+	m.peer[0] = CID_Peer {
+		used  = true,
+		bound = true,
+		n     = u8(c.peer_cid_len),
+		id    = c.peer_cid,
 	}
 
 	if len(initial_reset_token) == 16 {
-		copy(m.local[0].token[:], initial_reset_token)
-		m.local[0].has_token = true
+		copy(m.local[0].reset_lease.token[:], initial_reset_token)
 	}
 
 	if len(peer_reset_token) == 16 {
@@ -114,8 +117,6 @@ migration_enable :: proc(
 		}
 
 		m.local[0].reset_lease = lease
-		m.local[0].token = lease.token
-		m.local[0].has_token = true
 	}
 
 	m.paths[0] = Path {
@@ -206,12 +207,11 @@ replenish_ids :: proc(c: ^Connection) -> Connection_Error {
 			return .Capacity
 		}
 
-		entry = CID_Entry {
-			used      = true,
-			pending   = true,
-			sequence  = m.local_next,
-			n         = c.local_cid_len,
-			has_token = true,
+		entry = CID_Local {
+			used     = true,
+			pending  = true,
+			sequence = m.local_next,
+			n        = u8(c.local_cid_len),
 		}
 
 		if m.reset_secrets != nil {
@@ -228,11 +228,10 @@ replenish_ids :: proc(c: ^Connection) -> Connection_Error {
 			}
 
 			entry.reset_lease = lease
-			entry.token = lease.token
 		} else {
 			crypto.rand_bytes(entry.id[:entry.n])
 			cid_mark(entry.id[:entry.n], c.cid_shard)
-			crypto.rand_bytes(entry.token[:])
+			crypto.rand_bytes(entry.reset_lease.token[:])
 		}
 
 		m.local_next += 1
@@ -267,9 +266,9 @@ select_peer_id :: proc(c: ^Connection, sequence: u64) -> bool {
 	for &entry in c.migration.peer {
 		if entry.used && entry.sequence == sequence {
 			c.peer_cid = entry.id
-			c.peer_cid_len = entry.n
+			c.peer_cid_len = int(entry.n)
 			c.model.peer_cid = entry.id
-			c.model.peer_cid_len = entry.n
+			c.model.peer_cid_len = int(entry.n)
 			c.migration.peer_sequence = sequence
 			c.migration.peer_blocked = false
 			return true
@@ -303,7 +302,7 @@ rotate_peer_id :: proc(c: ^Connection) -> Connection_Error {
 		return e
 	}
 
-	bind_peer_id(c, index, m.paths[m.active].endpoint)
+	m.peer[index].bound = true
 	if !select_peer_id(c, sequence) {
 		return .Invalid
 	}
@@ -384,13 +383,18 @@ apply_ids :: proc(c: ^Connection, p: ^Parsed, destination_id: []u8) -> Connectio
 			}
 		}
 
-		if f.sequence < m.peer_prior || peer_was_retired(c, f.sequence) {
+		if f.sequence < m.peer_prior || peer_was_retired(m.retired_peer, f.sequence) {
 			if e := queue_retirement(c, f.sequence); e != .None {
 				c.reason = "connection id limit"
 				return .Protocol
 			}
 
 			continue
+		}
+
+		if f.sequence - m.retired_peer.base >= RETIRED_PEER_WINDOW {
+			c.reason = "connection id limit"
+			return .Protocol
 		}
 
 		if !found {
@@ -409,10 +413,10 @@ apply_ids :: proc(c: ^Connection, p: ^Parsed, destination_id: []u8) -> Connectio
 			}
 
 			entry := &m.peer[index]
-			entry^ = CID_Entry {
+			entry^ = CID_Peer {
 				used      = true,
 				sequence  = f.sequence,
-				n         = len(f.id),
+				n         = u8(len(f.id)),
 				token     = f.token,
 				has_token = true,
 			}
@@ -534,12 +538,10 @@ migration_control :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			return 0, .Capacity, true
 		}
 
-		frame[at] = u8(entry.n)
+		frame[at] = entry.n
 		at += 1
-		copy(frame[at:], entry.id[:entry.n])
-		at += entry.n
-		copy(frame[at:], entry.token[:])
-		at += 16
+		at += copy(frame[at:], entry.id[:entry.n])
+		at += copy(frame[at:], entry.reset_lease.token[:])
 		pn := c.model.spaces[2].next_send
 		n, e := seal_and_emit(
 			c,
@@ -627,7 +629,7 @@ candidate_slot :: proc(c: ^Connection) -> int {
 		if i == m.active { continue }
 		if !path.validated { continue }
 		if path.challenge_pending { continue }
-		if path.response_pending { continue }
+		if path_response_owed(&c.path_responses, i) >= 0 { continue }
 		if path.owns_peer_id { continue }
 
 		if oldest < 0 || path.latest_nonprobing < m.paths[oldest].latest_nonprobing {
@@ -733,7 +735,7 @@ migrate :: proc(c: ^Connection, now: i64, peer: net.Endpoint) -> Connection_Erro
 		}
 	}
 
-	bind_peer_id(c, fresh_id, peer)
+	m.peer[fresh_id].bound = true
 	if index == m.active {
 		if !select_peer_id(c, sequence) {
 			return .Invalid
@@ -844,10 +846,7 @@ migration_receive :: proc(
 		f := frame
 
 		if !f.response {
-			if path_response_push(&path.responses, &path.response_n, f.token) {
-				path.response_pending = true
-			}
-
+			_ = path_response_push(&c.path_responses, index, f.token)
 			continue
 		}
 
@@ -966,11 +965,12 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 				}
 			}
 
-			path = {}
+			path_forget(c, i)
 			continue
 		}
 
-		response := path.response_pending
+		owed := path_response_owed(&c.path_responses, i)
+		response := owed >= 0
 		challenge := path.challenge_pending && now >= path.challenge_at
 
 		if challenge && path.attempts >= 3 {
@@ -985,7 +985,7 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 
 			path.challenge_pending = false
 			if i != m.active {
-				path = {}
+				path_forget(c, i)
 			}
 
 			continue
@@ -1017,7 +1017,7 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 					return 0, path.endpoint, .Not_Ready
 				}
 
-				bind_peer_id(c, peer_index, path.endpoint)
+				m.peer[peer_index].bound = true
 				path.has_peer_id = true
 				path.peer_sequence = m.peer[peer_index].sequence
 			}
@@ -1037,9 +1037,9 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 		if peer_index >= 0 {
 			entry := m.peer[peer_index]
 			c.peer_cid = entry.id
-			c.peer_cid_len = entry.n
+			c.peer_cid_len = int(entry.n)
 			c.model.peer_cid = entry.id
-			c.model.peer_cid_len = entry.n
+			c.model.peer_cid_len = int(entry.n)
 		}
 
 		old_path := c.model.path
@@ -1067,7 +1067,7 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 
 		if response {
 			frame[0] = 0x1b
-			token = path.responses[0]
+			token = c.path_responses.items[owed].token
 		}
 
 		copy(frame[1:9], token[:])
@@ -1115,9 +1115,7 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 
 		if e == .None && n > 0 {
 			if response {
-				_, popped := path_response_pop(&path.responses, &path.response_n)
-				assert(popped)
-				path.response_pending = path.response_n > 0
+				path_response_drop(&c.path_responses, owed)
 			} else {
 				path.small_challenge = n < 1200
 				path.attempts += 1
@@ -1127,7 +1125,6 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 
 		if send_held(c, n, e) {
 			if an, ae, acked := send_ack_only(c, now, dst); acked && ae == .None {
-				m.output = m.active
 				return an, m.paths[m.active].endpoint, .None
 			}
 		}
@@ -1136,7 +1133,7 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 	}
 
 	n, e := pump(c, now, dst)
-	m.output = m.active
+
 	return n, m.paths[m.active].endpoint, e
 }
 
@@ -1148,10 +1145,13 @@ active_endpoint :: proc(c: ^Connection) -> net.Endpoint {
 	return c.migration.paths[c.migration.active].endpoint
 }
 
+path_forget :: proc(c: ^Connection, index: int) {
+	path_responses_forget(&c.path_responses, index)
+	c.migration.paths[index] = {}
+}
+
 Retired_Peer_Ids :: struct {
-	base:   u64,
-	values: [CID_CONTROL_SLOTS]u64,
-	n:      int,
+	base, above: u64,
 }
 
 Declined_Preferred_Id :: struct {
@@ -1161,66 +1161,38 @@ Declined_Preferred_Id :: struct {
 	token: [16]u8,
 }
 
-peer_was_retired :: proc(c: ^Connection, sequence: u64) -> bool {
-	if sequence < c.migration.retired_peer.base {
+peer_was_retired :: proc(r: Retired_Peer_Ids, sequence: u64) -> bool {
+	if sequence < r.base {
 		return true
 	}
 
-	for i in 0 ..< c.migration.retired_peer.n {
-		if c.migration.retired_peer.values[i] == sequence {
-			return true
-		}
-	}
+	at := sequence - r.base
 
-	return false
+	return at < RETIRED_PEER_WINDOW && r.above >> at & 1 == 1
 }
 
 retired_peer_advance :: proc(r: ^Retired_Peer_Ids, base: u64) {
-	r.base = max(r.base, base)
-	at := 0
+	if base > r.base {
+		past := base - r.base
+		r.above = r.above >> past if past < RETIRED_PEER_WINDOW else 0
+		r.base = base
+	}
 
-	for at < r.n {
-		value := r.values[at]
-
-		if value > r.base {
-			at += 1
-			continue
-		}
-
-		if value == r.base {
-			r.base += 1
-		}
-
-		r.n -= 1
-		r.values[at] = r.values[r.n]
-		r.values[r.n] = 0
-		at = 0
+	for r.above & 1 == 1 {
+		r.above >>= 1
+		r.base += 1
 	}
 }
 
-retired_peer_record :: proc(r: ^Retired_Peer_Ids, sequence: u64) -> Connection_Error {
+retired_peer_record :: proc(r: ^Retired_Peer_Ids, sequence: u64) {
 	if sequence < r.base {
-		return .None
+		return
 	}
 
-	for i in 0 ..< r.n {
-		if r.values[i] == sequence {
-			return .None
-		}
-	}
-
-	if sequence == r.base {
-		retired_peer_advance(r, r.base + 1)
-		return .None
-	}
-
-	if r.n == len(r.values) {
-		return .Capacity
-	}
-
-	r.values[r.n] = sequence
-	r.n += 1
-	return .None
+	at := sequence - r.base
+	assert(at < RETIRED_PEER_WINDOW)
+	r.above |= 1 << at
+	retired_peer_advance(r, r.base)
 }
 
 peer_id_index :: proc(c: ^Connection, sequence: u64) -> int {
@@ -1243,24 +1215,12 @@ unused_peer_id :: proc(c: ^Connection) -> int {
 	return -1
 }
 
-bind_peer_id :: proc(c: ^Connection, index: int, endpoint: net.Endpoint) {
-	entry := &c.migration.peer[index]
-	entry.bound = true
-	entry.destination = endpoint
-}
-
 retire_peer_id :: proc(c: ^Connection, sequence: u64) -> Connection_Error {
-	next := c.migration.retired_peer
-
-	if e := retired_peer_record(&next, sequence); e != .None {
-		return e
-	}
-
 	if e := queue_retirement(c, sequence); e != .None {
 		return e
 	}
 
-	c.migration.retired_peer = next
+	retired_peer_record(&c.migration.retired_peer, sequence)
 	index := peer_id_index(c, sequence)
 
 	if index >= 0 {
@@ -1303,7 +1263,7 @@ ensure_current_peer_id :: proc(c: ^Connection) {
 		return
 	}
 
-	bind_peer_id(c, index, m.paths[m.active].endpoint)
+	m.peer[index].bound = true
 	_ = select_peer_id(c, m.peer[index].sequence)
 	active := &m.paths[m.active]
 	active.has_peer_id = true

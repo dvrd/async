@@ -526,10 +526,10 @@ Reset_Config :: struct {
 
 Reset_CID_Lease :: struct {
 	id, generation: u64,
-	held:           bool,
-	token:          [16]u8,
 	owner:          rawptr,
-	slot:           int,
+	token:          [16]u8,
+	slot:           u32,
+	held:           bool,
 }
 
 Reset_Key :: struct {
@@ -905,7 +905,7 @@ reset_cid_acquire :: proc(
 			generation = record.generation,
 			held = true,
 			token = reset_token(key, cid),
-			slot = slot,
+			slot = u32(slot),
 		},
 		.None
 }
@@ -944,7 +944,7 @@ reset_cid_release :: proc(
 	s._last_now = now
 	records := reset_leases(s)
 
-	if lease.slot < 0 || lease.slot >= len(records) {
+	if int(lease.slot) >= len(records) {
 		return .Invalid
 	}
 
@@ -968,7 +968,7 @@ reset_cid_release :: proc(
 	key.refs -= 1
 	key.retain_until = max(key.retain_until, now + s._config.retention_ms)
 	record^ = { next_free = s._free }
-	s._free = lease.slot + 1
+	s._free = int(lease.slot) + 1
 	crypto.zero_explicit(lease, size_of(lease^))
 	return .None
 }

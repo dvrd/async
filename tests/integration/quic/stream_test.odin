@@ -2816,7 +2816,7 @@ path_response_held :: proc(t: ^testing.T, p: ^Pair, now: i64, wait: quic.Connect
 	testing.expect(t, cn > 0 && ce == .None)
 	testing.expect_value(t, quic.ingest_from(s, now, PATH_CLIENT, packet[:cn]), quic.Connection_Error.None)
 	active := s.migration.active
-	testing.expect(t, s.migration.paths[active].response_pending, "no path response is owed")
+	testing.expect(t, quic.path_response_owed(&s.path_responses, active) >= 0, "no path response is owed")
 	testing.expect(t, m.ack_pending[APP], "no acknowledgment is owed")
 	window, in_flight := m.congestion_window, m.bytes_in_flight
 	records := m.packet_active[APP]
@@ -2834,7 +2834,7 @@ path_response_held :: proc(t: ^testing.T, p: ^Pair, now: i64, wait: quic.Connect
 	testing.expect_value(t, m.packet_active[APP], records)
 	testing.expect_value(t, m.bytes_in_flight, in_flight)
 	testing.expect_value(t, m.congestion_window, window)
-	testing.expect(t, s.migration.paths[active].response_pending, "the path response was dropped")
+	testing.expect(t, quic.path_response_owed(&s.path_responses, active) >= 0, "the path response was dropped")
 	again, _, re := quic.pump_to(s, now, packet[:])
 	testing.expect_value(t, again, 0)
 	testing.expect_value(t, re, wait)
@@ -2885,7 +2885,7 @@ conn_a_path_response_held_by_the_congestion_window_does_not_hold_the_acknowledgm
 	}
 
 	migration_exchange(t, p, PATH_CLIENT.port, 40)
-	testing.expect(t, !s.migration.paths[s.migration.active].response_pending, "the path response never went")
+	testing.expect(t, s.path_responses.n == 0, "the path response never went")
 	testing.expect(t, quic.established(c) && quic.established(s))
 }
 
@@ -2922,7 +2922,7 @@ conn_a_path_response_with_no_flight_to_be_had_does_not_hold_the_acknowledgment :
 	}
 
 	migration_exchange(t, p, PATH_CLIENT.port, 40)
-	testing.expect(t, !s.migration.paths[s.migration.active].response_pending, "the path response never went")
+	testing.expect(t, s.path_responses.n == 0, "the path response never went")
 	testing.expect(t, quic.established(c) && quic.established(s))
 }
 

@@ -737,51 +737,38 @@ early_flush_control :: proc(c: ^Connection) -> Connection_Error {
 	for at < state.control_n {
 		item := &state.controls.items[at]
 
-		if item.kind == .Challenge && !c.migration.enabled {
-			if c.local_cid_len != 0 && c.peer_cid_len != 0 {
-				at += 1
-				continue
-			}
+		if item.kind == .Challenge {
+			index := 0
 
-			if state.endpoint.address == nil { return .Protocol }
-			if item.origin.address != nil && item.origin != state.endpoint { return .Protocol }
+			if c.migration.enabled {
+				origin := item.origin
 
-			token: [8]u8
-			copy(token[:], item.token[:8])
-			if !path_response_push(&c.path_response_queue, &c.path_response_n, token) {
-				at += 1
-				continue
-			}
+				if origin.address == nil {
+					origin = c.migration.paths[c.migration.active].endpoint
+				}
 
-			c.path_response_pending = true
-			c.path_response_token = c.path_response_queue[0]
-		} else if item.kind == .Challenge {
-			origin := item.origin
+				index = path_index(c, origin)
+				if index != c.migration.active { return .Protocol }
+				if !c.migration.paths[index].validated { return .Protocol }
 
-			if origin.address == nil {
-				origin = c.migration.paths[c.migration.active].endpoint
-			}
+			} else {
+				if c.local_cid_len != 0 && c.peer_cid_len != 0 {
+					at += 1
+					continue
+				}
 
-			index := path_index(c, origin)
-
-			if index != c.migration.active || index < 0 {
-				return .Protocol
-			}
-
-			path := &c.migration.paths[index]
-
-			if !path.validated {
-				return .Protocol
+				if state.endpoint.address == nil { return .Protocol }
+				if item.origin.address != nil && item.origin != state.endpoint { return .Protocol }
 			}
 
 			token: [8]u8
 			copy(token[:], item.token[:8])
-			if !path_response_push(&path.responses, &path.response_n, token) {
+
+			if !path_response_push(&c.path_responses, index, token) {
 				at += 1
 				continue
 			}
 
-			path.response_pending = true
 		} else {
 			if !c.migration.enabled {
 				at += 1

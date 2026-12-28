@@ -260,31 +260,32 @@ two_path_challenges_are_both_answered :: proc(t: ^testing.T) {
 	p.paths[1] = Path_Frame{token = second}
 	p.paths[2] = Path_Frame{response = true, token = third}
 	testing.expect_value(t, apply_parsed(c, .One_RTT, &p), Connection_Error.None)
-	testing.expect_value(t, c.path_response_n, 2)
-	testing.expect(t, c.path_response_pending)
-	testing.expect_value(t, c.path_response_queue[0], first)
-	testing.expect_value(t, c.path_response_queue[1], second)
-	for token in c.path_response_queue[:c.path_response_n] {
-		testing.expect(t, token != third)
-	}
-	got_first, ok_first := path_response_pop(&c.path_response_queue, &c.path_response_n)
-	got_second, ok_second := path_response_pop(&c.path_response_queue, &c.path_response_n)
-	testing.expect(t, ok_first && ok_second)
-	testing.expect_value(t, got_first, first)
-	testing.expect_value(t, got_second, second)
-	testing.expect_value(t, c.path_response_n, 0)
-	c.path_response_pending = c.path_response_n > 0
-	testing.expect(t, !c.path_response_pending)
+	queue := &c.path_responses
 
-	full: [PATH_RESPONSE_SLOTS][8]u8
-	n := 0
-	for i in 0 ..< PATH_RESPONSE_SLOTS {
-		token := [8]u8{0 = u8(i)}
-		testing.expect(t, path_response_push(&full, &n, token))
+	for token in ([][8]u8{first, second}) {
+		testing.expect_value(t, path_response_owed(queue, 0), 0)
+		testing.expect_value(t, queue.items[0].token, token)
+		path_response_drop(queue, 0)
 	}
-	extra := [8]u8{0 = 0xff}
-	testing.expect(t, !path_response_push(&full, &n, extra))
-	testing.expect_value(t, n, PATH_RESPONSE_SLOTS)
+
+	testing.expect_value(t, queue^, Path_Responses{})
+
+	for i in 0 ..< PATH_RESPONSE_SLOTS {
+		testing.expect(t, path_response_push(queue, i % 2, {0 = u8(i)}))
+	}
+
+	testing.expect(t, !path_response_push(queue, 2, {0 = 0xff}))
+	testing.expect_value(t, queue.n, PATH_RESPONSE_SLOTS)
+	testing.expect_value(t, path_response_owed(queue, 2), -1)
+	path_responses_forget(queue, 0)
+	testing.expect_value(t, queue.n, PATH_RESPONSE_SLOTS / 2)
+
+	for item, i in queue.items[:queue.n] {
+		testing.expect_value(t, item, Path_Response{token = {0 = u8(2 * i + 1)}, path = 1})
+	}
+
+	path_responses_forget(queue, 1)
+	testing.expect_value(t, queue^, Path_Responses{})
 }
 
 @(test)

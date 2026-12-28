@@ -1871,20 +1871,12 @@ send_path_response :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connect
 
 	frame[at] = 0x1b
 	at += 1
-	copy(frame[at:at + 8], c.path_response_token[:])
+	copy(frame[at:at + 8], c.path_responses.items[0].token[:])
 	at += 8
 	n, e := seal_and_emit(c, now, dst, req, frame[:at], 0)
 
 	if e == .None {
-		_, popped := path_response_pop(&c.path_response_queue, &c.path_response_n)
-		assert(popped)
-		c.path_response_pending = c.path_response_n > 0
-		if c.path_response_pending {
-			c.path_response_token = c.path_response_queue[0]
-		} else {
-			c.path_response_token = {}
-		}
-
+		path_response_drop(&c.path_responses, 0)
 		c.force_probe = false
 	}
 
