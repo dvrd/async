@@ -1709,11 +1709,25 @@ h3_request_allocator :: proc(request: ^H3_Request) -> mem.Allocator {
 	rec := container_of(request, H3_Record, "request")
 
 	assert(rec.listener != nil)
-	return budget.arena_allocator(&rec._arena)
+	rec._guard = {
+		arena = &rec._arena,
+		check = h3_request_allocator_check,
+		user  = rec.listener,
+	}
+
+	return budget.arena_guarded_allocator(&rec._guard)
+}
+
+h3_request_allocator_check :: proc(guard: ^Budget_Arena_Guard) -> bool {
+	l := cast(^H3_Server)guard.user
+
+	ensure(is_current_task(l._task), "async: request_allocator used off the request's task")
+	return true
 }
 
 H3_Record :: struct {
 	_arena:              budget.Arena,
+	_guard:              budget.Arena_Guard,
 	listener:            ^H3_Server,
 	generation:          u64,
 	request:             H3_Request,

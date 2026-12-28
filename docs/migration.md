@@ -118,6 +118,15 @@ The body now lies in the 4 KB blocks of its request over HTTP/1.1, HTTP/2 and HT
 - Root: `h1_respond_bytes` and `h2_respond_bytes` return only an `Error`; they answer or fail. `server_answer_fill`, `server_answer_release`, `Server_Request._answer` and `Server_Request._owned` are gone. New in `shared:async/budget`: `Arena_Piece`, `Arena_Pieces`, `arena_store` and the `arena_pieces_*` procedures.
 - For a host that drives `shared:async/http/v2` itself: `connection_send_data` takes a `rest`, the pieces that follow `data`, as its last parameter. Without it nothing changes.
 
+### Memory from `request_allocator` goes with its request over every protocol (breaking)
+
+`request_allocator(r)` promises that nothing it gave has to be freed: it is gone when the request ends. Only HTTP/1.1 did that. Over HTTP/2 and HTTP/3 the memory came from the heap, and what a handler did not free stayed until the process ended. A handler that trusted the promise lost memory with every request, and a client could send as many as it liked. Every release since v0.14.0 has this. In a test 24 requests over HTTP/2 whose handler took 1 MiB each left 25 MB behind. The memory now comes from the blocks that hold the request itself and goes back with them.
+
+- It has an end, as over HTTP/1.1: one allocation is at most `request_bytes` (64 KiB by default, a header of the block included), and a request holds at most `request_bytes` and 8 KiB over HTTP/2 and 256 KiB over HTTP/3, its own headers included. Past that an allocation is `.Out_Of_Memory`.
+- Only the task of the request may use it; another thread stops the program. `free_all` is refused.
+- A chunk of a streamed answer cannot be made from it, because the exchange may outlive the request. `request_storage_allocator(r)` gives memory that stays until it is freed.
+- **Hosts check:** a handler that keeps such memory past its request over HTTP/2 or HTTP/3, or takes more of it, uses its own allocator. Saba and surf call neither procedure.
+
 ### An HTTP/1.1 client that reads nothing is disconnected
 
 `write_timeout` (5 s) ends a connection whose client takes nothing of its answer. Over TLS it did not. The server saw the timeout pass and closed the connection politely, which waits until the socket takes what is left, and that wait had no limit. A client that asked for more than its socket holds and never read it kept its connection and all it held for as long as it wanted. Every server begun with `server_begin` since v0.14.0 has this hole. In a measurement 20 of 20 such connections were still open after 60 s. Now none is after 10 s.

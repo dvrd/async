@@ -893,9 +893,9 @@ request_allocator :: proc(r: ^Server_Request) -> mem.Allocator {
 	case Server_H1:
 		return h1_request_allocator(via.connection)
 	case Server_H2:
-		return via.request.allocator
+		return h2_request_allocator(via.request)
 	case Server_H3:
-		return via.request.allocator
+		return h3_request_allocator(via.request)
 	}
 
 	return {}

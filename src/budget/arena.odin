@@ -590,7 +590,13 @@ is_arena_allocator :: proc(allocator: mem.Allocator) -> bool {
 
 arena_allocator_scope :: proc(allocator: mem.Allocator) -> (Scope, bool) {
 	if !is_arena_allocator(allocator) do return {}, false
-	return (cast(^Arena)allocator.data).scope, true
+	arena := cast(^Arena)allocator.data
+
+	if allocator.procedure == arena_guarded_allocator_proc {
+		arena = (cast(^Arena_Guard)allocator.data).arena
+	}
+
+	return arena.scope, true
 }
 
 arena_resize :: proc(

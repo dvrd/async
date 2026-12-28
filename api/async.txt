@@ -2094,6 +2094,7 @@ internal	H2_Server_Stream.request	field	H2_Request
 internal	H2_Server_Stream.handle	field	http2.Stream_Handle
 internal	H2_Server_Stream.input	field	H2_Input
 internal	H2_Server_Stream.arena	field	budget.Arena
+internal	H2_Server_Stream.guard	field	budget.Arena_Guard
 internal	H2_Server_Stream.pins	field	int
 internal	H2_Server_Stream.head	field	^http.Response_Head
 internal	H2_Server_Stream.pieces	field	budget.Arena_Pieces
@@ -4212,6 +4213,8 @@ internal	h2_output_writable	proc	proc(output: http2.Stream_Output) -> bool
 internal	h2_rate_covers	proc	proc(rate, octets: i64, waited: time.Duration) -> bool
 internal	h2_rate_step	proc	proc(account: ^HTTP_Rate_Account, now: i64, skip: bool)
 internal	h2_request_accept	proc	proc(ranged: bool, accept: string) -> string
+internal	h2_request_allocator	proc	proc(request: ^H2_Request) -> mem.Allocator
+internal	h2_request_allocator_check	proc	proc(guard: ^Budget_Arena_Guard) -> bool
 internal	h2_request_body_min_rate	proc	proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> Error
 internal	h2_request_defer	proc	proc(s: ^H2_Server, id: H2_Stream_Id) -> (Deferred_Producer, Error)
 internal	h2_request_read	proc	proc(s: ^H2_Server, id: H2_Stream_Id, buffer: []u8) -> (int, Error)
@@ -4475,6 +4478,7 @@ internal	h3_record_run	proc	proc(l: ^H3_Server, rec: ^H3_Record)
 internal	h3_record_trailers	proc	proc(rec: ^H3_Record) -> Error
 internal	h3_release_error	proc	proc(l: ^H3_Server, r: ^http3.Server_Request) -> Error
 internal	h3_request_allocator	proc	proc(request: ^H3_Request) -> mem.Allocator
+internal	h3_request_allocator_check	proc	proc(guard: ^Budget_Arena_Guard) -> bool
 internal	h3_request_body_min_rate	proc	proc(l: ^H3_Server, id: H3_Stream_Id, rate: int) -> Error
 internal	h3_request_defer	proc	proc(l: ^H3_Server, id: H3_Stream_Id) -> (Deferred_Producer, Error)
 internal	h3_request_pool_of	proc	proc(p: ^H3_Request_Pools, shard: int) -> (records: ^budget.Block_Pool, streams: quic.Stream_Store, connections: ^budget.Block_Pool)

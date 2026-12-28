@@ -3152,6 +3152,7 @@ H2_Server_Stream :: struct {
 	handle:                   http2.Stream_Handle,
 	input:                    H2_Input,
 	arena:                    budget.Arena,
+	guard:                    budget.Arena_Guard,
 	pins:                     int,
 	head:                     ^http.Response_Head,
 	pieces:                   budget.Arena_Pieces,
@@ -4309,6 +4310,21 @@ h2_server_stream_unpin :: proc(st: ^H2_Server_Stream) {
 
 h2_server_body_release :: proc(storage: []u8, user: rawptr) {
 	h2_server_stream_unpin(cast(^H2_Server_Stream)user)
+}
+
+h2_request_allocator :: proc(request: ^H2_Request) -> mem.Allocator {
+	st := container_of(request, H2_Server_Stream, "request")
+
+	assert(st.server != nil)
+	st.guard = { arena = &st.arena, check = h2_request_allocator_check, user = st.server }
+	return budget.arena_guarded_allocator(&st.guard)
+}
+
+h2_request_allocator_check :: proc(guard: ^Budget_Arena_Guard) -> bool {
+	s := cast(^H2_Server)guard.user
+
+	ensure(is_current_task(s._driver.task), "async: request_allocator used off the request's task")
+	return true
 }
 
 h2_request_storage :: proc(request: ^H2_Request, size, alignment: int) -> rawptr {

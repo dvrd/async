@@ -3,6 +3,7 @@ package async_e2e
 import "base:runtime"
 import "core:fmt"
 import "core:log"
+import "core:mem"
 import "core:net"
 import "core:strings"
 import "core:sync"
@@ -837,4 +838,99 @@ server_memory_refuses_explicit_connections_past_the_share :: proc(t: ^testing.T)
 	testing.expectf(t, needed > limit, "%d connections need %d bytes", SML_CONNECTIONS, needed)
 	testing.expect_value(t, async.server_memory_plan(limit, shape).shortfall_bytes, needed - limit)
 	sml_refused(t, limit, SML_CONNECTIONS)
+}
+
+SMR_PIECES :: [3]int{100, 5_000, 20_000}
+SMR_REQUESTS :: 24
+
+SMR_App :: struct {
+	site:                          UC_Site,
+	served, past, cleared, damaged: int,
+}
+
+smr_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
+	if async.request_closed(r) {
+		return .Done
+	}
+	a := cast(^SMR_App)user
+	allocator := async.request_allocator(r)
+	whole := true
+	for size in SMR_PIECES {
+		piece, error := make([]u8, size, allocator)
+		whole &&= error == nil && len(piece) == size
+		for &octet in piece do octet = 'x'
+	}
+	_, past := make([]u8, 1 << 20, allocator)
+	a.past += int(past == .Out_Of_Memory)
+	a.cleared += int(mem.free_all(allocator) != .Mode_Not_Implemented)
+	a.damaged += int(async.request_path(r) != "/memory")
+	a.served += int(whole)
+	_ = async.response_text(w, .OK, "ok")
+	return .Done
+}
+
+smr_requests :: proc(t: ^testing.T, a: ^SMR_App, r: ^async.Runtime, protocol: async.Protocol, count: int) {
+	app := &a.site.app
+	configs := [?]async.Client_Config {
+		{dial = uc_dial(app.port, &a.site.roots), protocols = {protocol}, h3_pool = &a.site.pool},
+	}
+	jobs: [SMR_REQUESTS]UC_Job
+	for &job, i in jobs do job = {method = .GET, path = "/memory", after = i}
+	run := UC_Runner{port = app.port, configs = configs[:], jobs = jobs[:count]}
+	uc_run(t, &run, r)
+	for job in jobs[:count] {
+		testing.expectf(t, job.error == nil && job.status == 200, "%v: %v, status %d", protocol, job.error, job.status)
+	}
+	uc_free(&run)
+}
+
+smr_used_settles :: proc(app: ^US_App) -> (used: i64) {
+	used = async.server_memory(&app.server).used_bytes
+	for same := 0; same < 10; {
+		time.sleep(20 * time.Millisecond)
+		now := async.server_memory(&app.server).used_bytes
+		same = same + 1 if now == used else 0
+		used = now
+	}
+
+	return used
+}
+
+smr_used_falls_to :: proc(app: ^US_App, most: i64) -> (used: i64, fell: bool) {
+	start := time.tick_now()
+	for time.tick_since(start) < 10 * time.Second {
+		used = async.server_memory(&app.server).used_bytes
+		if used <= most do return used, true
+		time.sleep(5 * time.Millisecond)
+	}
+
+	return used, false
+}
+
+@(test)
+server_request_memory_goes_with_its_request :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	a := new(SMR_App, runtime.heap_allocator())
+	defer free(a, runtime.heap_allocator())
+	app := &a.site.app
+	app.handler = smr_handler
+	if uc_site_start(t, &a.site, &r, {.HTTP1, .HTTP2, .HTTP3}) {
+		one := i64(0)
+		for size in SMR_PIECES do one += i64(size)
+		for protocol in async.Protocol {
+			smr_requests(t, a, &r, protocol, 2)
+			before := smr_used_settles(app)
+			a.served, a.past = 0, 0
+			smr_requests(t, a, &r, protocol, SMR_REQUESTS)
+			after, fell := smr_used_falls_to(app, before + one / 2)
+			testing.expectf(t, fell, "%v: %d requests left %d octets behind", protocol, SMR_REQUESTS, after - before)
+			testing.expect_value(t, a.served, SMR_REQUESTS)
+			testing.expect_value(t, a.past, SMR_REQUESTS)
+		}
+		testing.expect_value(t, a.cleared, 0)
+		testing.expect_value(t, a.damaged, 0)
+	}
+	uc_site_stop(t, &a.site)
 }

@@ -384,6 +384,13 @@ arena_guarded_allocator_is_an_arena_allocator_behind_its_guard :: proc(t: ^testi
 	}
 	allocator := arena_guarded_allocator(&guard)
 	testing.expect(t, is_arena_allocator(allocator), "an arena allocator")
+	root, rooted := create_root({bytes = 1 << 20})
+	assert(rooted == .None)
+	defer release_scope(&root)
+	arena.scope = root
+	charged, scoped := arena_allocator_scope(allocator)
+	testing.expect(t, scoped && same_scope(charged, root), "the scope of the arena behind the guard")
+	arena.scope = {}
 	bytes, made := mem.alloc_bytes(100, allocator = allocator)
 	testing.expect_value(t, made, nil)
 	testing.expect_value(t, len(bytes), 100)
