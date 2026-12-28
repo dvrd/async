@@ -305,10 +305,6 @@ connection_state_init :: proc(s: ^Connection_State) -> Error {
 	}
 
 	if options.reserve_tables {
-		if error := hpack.encoder_reserve(&s._encoder); error != nil {
-			return connection_hpack_error(error)
-		}
-
 		if error := hpack.decoder_reserve(&s._decoder); error != nil {
 			return connection_hpack_error(error)
 		}

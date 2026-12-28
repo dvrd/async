@@ -2601,11 +2601,10 @@ h2_send_header_block_takes_what_its_fields_need :: proc(t: ^testing.T) {
 		before := track.current_memory_allocated
 		_, opened := connection_open(c, fields[:], true, {use_huffman = huffman, indexing = .Incremental})
 		testing.expect_value(t, opened, nil)
-		table, _ := hpack.table_stats(&c._state._encoder._table)
-		shadow, _ := hpack.table_stats(&c._state._encoder._shadow)
-		tables := i64(table.reserved_bytes + shadow.reserved_bytes)
-		testing.expect(t, tables <= 2 * (4096 + 128 * size_of(hpack.Table_Entry)), "tables within their size")
-		held := track.current_memory_allocated - before - tables
+		stats, _ := hpack.table_stats(&c._state._encoder._table)
+		table := i64(stats.reserved_bytes)
+		testing.expect(t, table <= 4096 + 128 * size_of(hpack.Table_Entry), "the table is within its size")
+		held := track.current_memory_allocated - before - table
 		testing.expectf(t, held < 1024, "huffman %v: %d octets held for one header block", huffman, held)
 		tape: Test_Send_Tape
 		test_send_output(t, c, &tape)

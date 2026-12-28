@@ -1849,15 +1849,20 @@ pool_h2_extensions_go_back_when_the_streams_close :: proc(t: ^testing.T) {
 	}
 	time.sleep(100 * time.Millisecond)
 	heap := &server_h2_slot(run.s._connections[0]).heap
+	pool_h2_open_streams(&c, 0, 1)
+	pool_h2_end_streams(&c, 0, 1)
+	first, _ := pool_h2_count_until(&c, 1)
+	testing.expect_value(t, first, 1)
+	time.sleep(100 * time.Millisecond)
 	idle := budget.slot_heap_live(heap)
 	before := server_memory(&run.s).used_bytes
 
 	asked := 40
-	pool_h2_open_streams(&c, 0, asked)
+	pool_h2_open_streams(&c, 1, asked)
 	time.sleep(300 * time.Millisecond)
 	testing.expect(t, budget.slot_heap_held(heap) > 0, "the open streams hold extensions")
 	testing.expect(t, server_memory(&run.s).pools[SERVER_POOL_H2_EXTENSION].used > 0)
-	pool_h2_end_streams(&c, 0, asked)
+	pool_h2_end_streams(&c, 1, asked)
 	ends, refused := pool_h2_count_until(&c, asked)
 	testing.expect_value(t, ends, asked)
 	testing.expect_value(t, refused, 0)

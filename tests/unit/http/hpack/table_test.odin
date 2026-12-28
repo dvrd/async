@@ -46,6 +46,9 @@ hpack_static_find_matches_linear_scan :: proc(t: ^testing.T) {
 	empty: Table
 	testing.expect_value(t, table_init(&empty, 0, {}), nil)
 	defer table_destroy(&empty)
+	block := Encoder_Block {
+		table = &empty,
+	}
 	values := [?]string{"", "GET", "POST", "/", "/index.html", "http", "https", "200", "204", "206", "304", "400", "404", "500", "gzip, deflate", "gzip", "x"}
 
 	for row in HPACK_STATIC_TABLE {
@@ -58,7 +61,7 @@ hpack_static_find_matches_linear_scan :: proc(t: ^testing.T) {
 					value = value,
 				}
 				want_full, want_name := find_reference(&empty, field)
-				got_full, got_name := encoder_find(&empty, field)
+				got_full, got_name := encoder_find(&block, field)
 				testing.expectf(
 					t,
 					want_full == got_full && want_name == got_name,

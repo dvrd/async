@@ -2702,9 +2702,14 @@ hpack_encoder_find_with_dynamic_entries :: proc(t: ^testing.T) {
 		{"", "", false},
 	}
 
+	block := Encoder_Block {
+		table = &table,
+		kept  = table._count,
+	}
+
 	for field in probes {
 		want_full, want_name := find_reference(&table, field)
-		got_full, got_name := encoder_find(&table, field)
+		got_full, got_name := encoder_find(&block, field)
 		testing.expectf(
 			t,
 			want_full == got_full && want_name == got_name,
@@ -2742,7 +2747,6 @@ hpack_block_ring_roundtrip_random :: proc(t: ^testing.T) {
 		testing.expect_value(t, decoder_init(&d, limits, capacity, rt.heap_allocator()), nil)
 		testing.expect_value(t, section_init(&s, limits, rt.heap_allocator()), nil)
 		wire: [4096]u8
-		scratch: [2][512]u8
 		fields, previous: [8]Field
 		indexed := 0
 
@@ -2807,18 +2811,8 @@ hpack_block_ring_roundtrip_random :: proc(t: ^testing.T) {
 			testing.expect_value(t, section_reset(&s), nil)
 			previous = fields
 			same := e._table._count == d._table._count && e._table._logical == d._table._logical
-			same &&= e._table._maximum == d._table._maximum && e._shadow._count == e._table._count
-			same &&= e._shadow._tail == e._table._tail && e._shadow._oldest == e._table._oldest
-
-			for position in 0 ..< min(e._table._count, d._table._count, e._shadow._count) {
-				index := STATIC_TABLE_SIZE + 1 + u64(position)
-				sent, _ := table_get(&e._table, index, scratch[0][:])
-				received, _ := table_get(&d._table, index, scratch[1][:])
-				same &&= sent == received
-				staged, _ := table_get(&e._shadow, index, scratch[1][:])
-				same &&= sent == staged
-			}
-
+			same &&= e._table._maximum == d._table._maximum
+			same &&= encoder_entries_lead(&e._table, &d._table)
 			testing.expectf(t, same, "capacity %d round %d: tables differ", capacity, round)
 
 			if !same || result.status != .Ready {
@@ -3276,19 +3270,27 @@ full_ring_send :: proc(t: ^testing.T, peer: ^Full_Ring_Peer, fields: []Field, la
 	decoded, _ := section_fields(&peer.s)
 	block_test_fields(t, decoded, fields)
 	testing.expect_value(t, section_reset(&peer.s), nil)
-	scratch: [2][512]u8
-	same := peer.e._shadow._count == peer.e._table._count
+	testing.expectf(t, encoder_entries_lead(&peer.e._table, &peer.d._table), "%s: the tables differ", label)
+}
 
-	for position in 0 ..< min(peer.e._table._count, peer.d._table._count, peer.e._shadow._count) {
-		index := STATIC_TABLE_SIZE + 1 + u64(position)
-		sent, _ := table_get(&peer.e._table, index, scratch[0][:])
-		received, _ := table_get(&peer.d._table, index, scratch[1][:])
-		same &&= sent == received
-		staged, _ := table_get(&peer.e._shadow, index, scratch[1][:])
-		same &&= sent == staged
+encoder_entries_lead :: proc(sender, receiver: ^Table) -> bool {
+	scratch: [2][4096]u8
+
+	if sender._count > receiver._count {
+		return false
 	}
 
-	testing.expectf(t, same, "%s: the tables differ", label)
+	for position in 0 ..< sender._count {
+		index := STATIC_TABLE_SIZE + 1 + u64(position)
+		sent, sent_ok := table_get(sender, index, scratch[0][:])
+		received, received_ok := table_get(receiver, index, scratch[1][:])
+
+		if !sent_ok || !received_ok || sent != received {
+			return false
+		}
+	}
+
+	return true
 }
 
 @(test)
@@ -3334,5 +3336,211 @@ hpack_encoder_restores_and_commits_a_ring_that_is_exactly_full :: proc(t: ^testi
 
 	for i in 0 ..< ENCODER_MAX_ENTRIES {
 		full_ring_send(t, &peer, {{name = "x-id", value = string(values[0][i][:])}}, "the first values again")
+	}
+}
+
+Encoder_Many_Values :: struct {
+	texts:  [64][24]u8,
+	fields: [64]Field,
+}
+
+encoder_many_values :: proc(many: ^Encoder_Many_Values, random: ^Ring_Random, count: int) -> []Field {
+	names := [?]string{"x-a", "x-b", "x-longer-name", "cookie", "date", "etag"}
+
+	for i in 0 ..< count {
+		size := 1 + ring_random(random, len(many.texts[i]) - 1)
+
+		for &octet in many.texts[i][:size] {
+			octet = 'a' + u8(ring_random(random, 3))
+		}
+
+		many.fields[i] = {
+			name          = names[ring_random(random, len(names))],
+			value         = string(many.texts[i][:size]),
+			never_indexed = ring_random(random, 12) == 0,
+		}
+
+		if i > 0 && ring_random(random, 4) == 0 {
+			many.fields[i] = many.fields[ring_random(random, i)]
+		}
+	}
+
+	return many.fields[:count]
+}
+
+encoder_many_peer_init :: proc(t: ^testing.T, peer: ^Full_Ring_Peer, capacity: u32, allocator: mem.Allocator) {
+	limits := DEFAULT_LIMITS
+	limits.table_bytes = capacity
+	limits.fields = 64
+	testing.expect_value(t, encoder_init(&peer.e, limits, capacity, allocator), nil)
+	testing.expect_value(t, decoder_init(&peer.d, limits, capacity, rt.heap_allocator()), nil)
+	testing.expect_value(t, section_init(&peer.s, limits, rt.heap_allocator()), nil)
+}
+
+encoder_many_peer_destroy :: proc(peer: ^Full_Ring_Peer) {
+	encoder_destroy(&peer.e)
+	decoder_destroy(&peer.d)
+	section_destroy(&peer.s)
+}
+
+encoder_many_send :: proc(t: ^testing.T, peer: ^Full_Ring_Peer, fields: []Field, wire: []u8, round: int) -> int {
+	written, error := encoder_encode(&peer.e, wire, fields, round % 2 == 0)
+	testing.expectf(t, error == nil, "round %d: encode %v", round, error)
+	result := block_test_decode(&peer.d, &peer.s, wire[:written], 7)
+	testing.expectf(t, result.status == .Ready, "round %d: decode %v", round, result.status)
+	decoded, _ := section_fields(&peer.s)
+	block_test_fields(t, decoded, fields)
+	testing.expect_value(t, section_reset(&peer.s), nil)
+	testing.expectf(t, encoder_entries_lead(&peer.e._table, &peer.d._table), "round %d: the tables differ", round)
+	return written
+}
+
+@(test)
+encoder_indexes_more_fields_in_a_block_than_its_table_holds :: proc(t: ^testing.T) {
+	random := Ring_Random{0x51ed270b0f3d6a29}
+	many: Encoder_Many_Values
+	wire: [8192]u8
+
+	for capacity in ([4]u32{40, 200, 700, 4096}) {
+		peer: Full_Ring_Peer
+		encoder_many_peer_init(t, &peer, capacity, rt.heap_allocator())
+		full := false
+
+		for round in 0 ..< 600 {
+			fields := encoder_many_values(&many, &random, 1 + ring_random(&random, len(many.fields)))
+
+			if ring_random(&random, 10) == 0 {
+				size := u32(ring_random(&random, int(capacity) + 1))
+				testing.expect_value(t, encoder_set_allowed(&peer.e, size), nil)
+				testing.expect_value(t, encoder_set_allowed(&peer.e, capacity), nil)
+				testing.expect_value(t, decoder_set_allowed(&peer.d, size), nil)
+				testing.expect_value(t, decoder_set_allowed(&peer.d, capacity), nil)
+			}
+
+			encoder_many_send(t, &peer, fields, wire[:], round)
+			full ||= peer.e._table._count == ENCODER_MAX_ENTRIES
+		}
+
+		testing.expect_value(t, full, capacity == 4096)
+		encoder_many_peer_destroy(&peer)
+	}
+}
+
+@(test)
+encoder_that_ran_out_of_room_has_changed_nothing :: proc(t: ^testing.T) {
+	random := Ring_Random{0x3c6ef372fe94f82b}
+	many: Encoder_Many_Values
+	wire: [8192]u8
+	peer: Full_Ring_Peer
+	encoder_many_peer_init(t, &peer, 700, rt.heap_allocator())
+	defer encoder_many_peer_destroy(&peer)
+	short := 0
+
+	for round in 0 ..< 400 {
+		fields := encoder_many_values(&many, &random, 1 + ring_random(&random, 24))
+
+		if ring_random(&random, 5) == 0 {
+			testing.expect_value(t, encoder_set_allowed(&peer.e, u32(ring_random(&random, 700))), nil)
+			testing.expect_value(t, encoder_set_allowed(&peer.e, 700), nil)
+		}
+
+		before := peer.e
+		storage := bytes.clone(peer.e._table._storage)
+		entries := make([]Table_Entry, len(peer.e._table._entries))
+		copy(entries, peer.e._table._entries)
+		_, error := encoder_encode(&peer.e, wire[:ring_random(&random, 40)], fields, round % 2 == 0)
+
+		if error != nil {
+			short += 1
+			testing.expect_value(t, error, HPACK_Error.Destination_Undersized)
+			testing.expect(t, mem.compare(mem.ptr_to_bytes(&before), mem.ptr_to_bytes(&peer.e)) == 0, "the record")
+			testing.expect(t, bytes.equal(storage, peer.e._table._storage), "the strings")
+			testing.expect(
+				t,
+				mem.compare(mem.slice_to_bytes(entries), mem.slice_to_bytes(peer.e._table._entries)) == 0,
+				"the entries",
+			)
+			encoder_many_send(t, &peer, fields, wire[:], round)
+		} else {
+			testing.expect_value(t, encoder_set_allowed(&peer.e, 0), nil)
+			encoder_many_send(t, &peer, nil, wire[:], round)
+			testing.expect_value(t, encoder_set_allowed(&peer.e, 700), nil)
+		}
+
+		delete(entries)
+		delete(storage)
+	}
+
+	testing.expect(t, short > 300, "most of the buffers were too short")
+}
+
+Encoder_Scarce :: struct {
+	backing: mem.Allocator,
+	random:  Ring_Random,
+	refused: int,
+	granted: int,
+	never:   bool,
+}
+
+encoder_scarce_allocator :: proc(scarce: ^Encoder_Scarce) -> mem.Allocator {
+	return {
+		procedure = proc(
+			data: rawptr,
+			mode: mem.Allocator_Mode,
+			size, alignment: int,
+			old: rawptr,
+			old_size: int,
+			location := #caller_location,
+		) -> (
+			[]u8,
+			mem.Allocator_Error,
+		) {
+			scarce := (^Encoder_Scarce)(data)
+
+			if mode == .Alloc || mode == .Alloc_Non_Zeroed {
+				if scarce.never || ring_random(&scarce.random, 2) == 0 {
+					scarce.refused += 1
+					return nil, .Out_Of_Memory
+				}
+
+				scarce.granted += 1
+			}
+
+			return scarce.backing.procedure(scarce.backing.data, mode, size, alignment, old, old_size, location)
+		},
+		data      = scarce,
+	}
+}
+
+@(test)
+encoder_without_memory_for_its_table_loses_only_the_compression :: proc(t: ^testing.T) {
+	many: Encoder_Many_Values
+	wire: [8192]u8
+
+	for never in ([2]bool{true, false}) {
+		random := Ring_Random{0x1f83d9abfb41bd6b}
+		refused, granted := 0, 0
+
+		for _ in 0 ..< 60 {
+			scarce := Encoder_Scarce {
+				backing = context.allocator,
+				random  = {random.state},
+				never   = never,
+			}
+			peer: Full_Ring_Peer
+			encoder_many_peer_init(t, &peer, 4096, encoder_scarce_allocator(&scarce))
+
+			for round in 0 ..< 12 {
+				fields := encoder_many_values(&many, &random, 1 + ring_random(&random, 40))
+				encoder_many_send(t, &peer, fields, wire[:], round)
+				testing.expect(t, !never || peer.e._table._count == 0, "nothing is kept without memory")
+			}
+
+			encoder_many_peer_destroy(&peer)
+			refused += scarce.refused
+			granted += scarce.granted
+		}
+
+		testing.expect(t, refused > 0 && (granted > 0) == !never)
 	}
 }

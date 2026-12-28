@@ -255,11 +255,11 @@ table_ref :: #force_inline proc(table: ^Table, index: u64) -> (Table_Ref, bool) 
 		true
 }
 
-table_find :: proc(table: ^Table, field: Field) -> (full, name: u64) {
+table_find :: proc(table: ^Table, field: Field, newest := max(int)) -> (full, name: u64) {
 	entries := table._entries
 	slot := table_slot(table, 0)
 
-	for position in 0 ..< table._count {
+	for position in 0 ..< min(table._count, newest) {
 		entry := entries[slot]
 
 		if int(entry.name_size) == len(field.name) &&

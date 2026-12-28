@@ -17,9 +17,8 @@ Encoder :: struct {
 	_self:            ^Encoder,
 	_allocator:       mem.Allocator,
 	_limits:          Limits,
-	_table, _shadow:  Table,
+	_table:           Table,
 	_pending:         bool,
-	_shadow_stale:    bool,
 	_minimum, _final: u32,
 }
 
@@ -32,7 +31,6 @@ encoder_init :: proc(
 	if e == nil { return .Invalid_Input }
 	if e._self != nil { return .Invalid_Input }
 	if e._table._self != nil { return .Invalid_Input }
-	if e._shadow._self != nil { return .Invalid_Input }
 
 	if error := limits_validate(limits); error != nil {
 		return error
@@ -44,33 +42,23 @@ encoder_init :: proc(
 		return .Invalid_Config
 	}
 
-	table, shadow: Table
+	table: Table
 
 	if error := table_init(&table, limits.table_bytes, allocator); error != nil {
 		return error
 	}
 
-	if error := table_init(&shadow, limits.table_bytes, allocator); error != nil {
-		table_destroy(&table)
-		return error
-	}
-
 	_ = table_set_allowed(&table, initial_table_bytes)
 	_ = table_set_max(&table, initial_table_bytes)
-	_ = table_set_allowed(&shadow, initial_table_bytes)
-	_ = table_set_max(&shadow, initial_table_bytes)
 	table._self = nil
-	shadow._self = nil
 	e^ = {
 		_self      = e,
 		_allocator = allocator,
 		_limits    = limits,
 		_table     = table,
-		_shadow    = shadow,
 	}
 
 	e._table._self = &e._table
-	e._shadow._self = &e._shadow
 
 	return {}
 }
@@ -141,39 +129,31 @@ encoder_encode :: proc(
 
 		if bytes.alias(dst, transmute([]u8)field.name) { return 0, .Overlapping_Buffers }
 		if bytes.alias(dst, transmute([]u8)field.value) { return 0, .Overlapping_Buffers }
+		if table_overlaps(&e._table, field.name) { return 0, .Overlapping_Buffers }
+		if table_overlaps(&e._table, field.value) { return 0, .Overlapping_Buffers }
 	}
 
-	if e._shadow_stale {
-		if error := block_table_copy(&e._shadow, &e._table, e._table._count); error != nil {
-			return 0, error
-		}
-	}
-
-	e._shadow_stale = true
-	inserted := 0
+	block := encoder_block_begin(e, fields)
 	at := 0
 	out := dst[:min(len(dst), int(e._limits.encoded_block_bytes))]
 
 	if e._pending {
-		_ = table_set_allowed(&e._shadow, e._shadow._capacity)
-
 		if e._minimum < e._final {
 			if error := encoder_integer(e, out, &at, u64(e._minimum), 5, 0x20); error != nil {
 				return 0, error
 			}
 
-			_ = table_set_max(&e._shadow, e._minimum)
+			encoder_block_shrink(&block, e._minimum)
 		}
 
 		if error := encoder_integer(e, out, &at, u64(e._final), 5, 0x20); error != nil {
 			return 0, error
 		}
 
-		_ = table_set_max(&e._shadow, e._final)
-		_ = table_set_allowed(&e._shadow, e._final)
+		encoder_block_shrink(&block, e._final)
 	}
 
-	for field in fields {
+	for field, number in fields {
 		if !field.never_indexed && field.name == "content-length" {
 			if error := encoder_integer(e, out, &at, STATIC_CONTENT_LENGTH, 4, 0); error != nil {
 				return 0, error
@@ -186,7 +166,7 @@ encoder_encode :: proc(
 			continue
 		}
 
-		full, name := encoder_find(&e._shadow, field)
+		full, name := encoder_find(&block, field)
 
 		if !field.never_indexed && indexing == .Incremental && full != 0 {
 			if error := encoder_integer(e, out, &at, full, 7, 0x80); error != nil {
@@ -221,27 +201,100 @@ encoder_encode :: proc(
 		}
 
 		if !field.never_indexed && indexing == .Incremental {
-			for e._shadow._count >= ENCODER_MAX_ENTRIES {
-				table_evict_last(&e._shadow)
-			}
-
-			if error := table_insert(&e._shadow, field); error != nil {
-				return 0, error
-			}
-
-			inserted += 1
+			encoder_block_add(&block, number)
 		}
 	}
 
-	if e._pending || inserted > 0 {
-		if error := block_table_copy(&e._table, &e._shadow, inserted); error != nil {
-			return 0, error
-		}
-	}
-
-	e._shadow_stale = false
-	e._pending = false
+	encoder_block_commit(e, &block)
 	return at, {}
+}
+
+Encoder_Block :: struct {
+	table:         ^Table,
+	fields:        []Field,
+	kept:          int,
+	size, maximum: u32,
+	first, count:  int,
+	added:         [ENCODER_MAX_ENTRIES]u16,
+}
+
+encoder_block_begin :: proc(e: ^Encoder, fields: []Field) -> Encoder_Block {
+	assert(len(fields) <= int(max(u16)), "the number of a field fits its place")
+	return {
+		table   = &e._table,
+		fields  = fields,
+		kept    = e._table._count,
+		size    = e._table._logical,
+		maximum = e._table._maximum,
+	}
+}
+
+encoder_block_field :: proc(b: ^Encoder_Block, position: int) -> Field {
+	assert(position >= 0 && position < b.count)
+	return b.fields[b.added[(b.first + b.count - 1 - position) % len(b.added)]]
+}
+
+encoder_block_evict :: proc(b: ^Encoder_Block) {
+	if b.kept > 0 {
+		b.kept -= 1
+		entry := b.table._entries[table_slot(b.table, b.kept)]
+		b.size -= entry.name_size + entry.value_size + 32
+		return
+	}
+
+	field := encoder_block_field(b, b.count - 1)
+	b.size -= u32(len(field.name) + len(field.value) + 32)
+	b.first = (b.first + 1) % len(b.added)
+	b.count -= 1
+}
+
+encoder_block_shrink :: proc(b: ^Encoder_Block, maximum: u32) {
+	b.maximum = maximum
+
+	for b.size > maximum {
+		encoder_block_evict(b)
+	}
+}
+
+encoder_block_add :: proc(b: ^Encoder_Block, number: int) {
+	field := b.fields[number]
+	cost := len(field.name) + len(field.value) + 32
+
+	if cost > int(b.maximum) {
+		b.kept, b.count, b.size = 0, 0, 0
+		return
+	}
+
+	for b.kept + b.count == ENCODER_MAX_ENTRIES || b.size > b.maximum - u32(cost) {
+		encoder_block_evict(b)
+	}
+
+	b.added[(b.first + b.count) % len(b.added)] = u16(number)
+	b.count += 1
+	b.size += u32(cost)
+}
+
+encoder_block_commit :: proc(e: ^Encoder, b: ^Encoder_Block) {
+	table := &e._table
+
+	for table._count > b.kept {
+		table_evict_last(table)
+	}
+
+	if e._pending {
+		table._allowed, table._maximum = e._final, e._final
+		e._pending = false
+	}
+
+	for position := b.count - 1; position >= 0; position -= 1 {
+		error := table_insert(table, encoder_block_field(b, position))
+
+		if error != nil {
+			_, refused := error.(mem.Allocator_Error)
+			assert(refused, "a field that was written can be kept")
+			table_empty(table)
+		}
+	}
 }
 
 encoder_destroy :: proc(e: ^Encoder) {
@@ -249,30 +302,16 @@ encoder_destroy :: proc(e: ^Encoder) {
 		return
 	}
 
-	allocator := e._allocator
-	a, b := e._table._storage, e._shadow._storage
-	am := mem.byte_slice(raw_data(e._table._entries), len(e._table._entries) * size_of(Table_Entry))
-	bm := mem.byte_slice(
-		raw_data(e._shadow._entries),
-		len(e._shadow._entries) * size_of(Table_Entry),
-	)
+	allocator, table := e._allocator, e._table
 	e^ = {}
-	block_free(allocator, bm)
-	block_free(allocator, b)
-	block_free(allocator, am)
-	block_free(allocator, a)
+	block_free(
+		allocator,
+		mem.byte_slice(raw_data(table._entries), len(table._entries) * size_of(Table_Entry)),
+	)
+	block_free(allocator, table._storage)
 }
 
 encoder_owns :: proc(e: ^Encoder) -> bool { return e != nil && e._self == e }
-
-encoder_reserve :: proc(e: ^Encoder) -> Error {
-	if !encoder_owns(e) {
-		return .Invalid_Input
-	}
-
-	table_reserve(&e._table) or_return
-	return table_reserve(&e._shadow)
-}
 
 decoder_reserve :: proc(d: ^Decoder) -> Error {
 	if !decoder_owns(d) {
@@ -282,102 +321,39 @@ decoder_reserve :: proc(d: ^Decoder) -> Error {
 	return table_reserve(&d._table)
 }
 
-block_table_copy :: proc(dst, src: ^Table, recent: int) -> Error {
-	assert(table_owns(dst) && table_owns(src) && dst._capacity == src._capacity)
-
-	if len(dst._storage) != len(src._storage) || len(dst._entries) != len(src._entries) {
-		return block_table_replace(dst, src)
-	}
-
-	if count := min(recent, src._count); count > 0 {
-		slot := table_slot(src, count - 1)
-		start := int(src._entries[slot].offset)
-		size := 0
-
-		for position in 0 ..< count {
-			entry := src._entries[table_slot(src, position)]
-			size += int(entry.name_size + entry.value_size)
-		}
-
-		first := copy(
-			dst._storage[start:],
-			src._storage[start:start + min(size, len(src._storage) - start)],
-		)
-		copy(dst._storage, src._storage[:size - first])
-		first = copy(
-			dst._entries[slot:],
-			src._entries[slot:slot + min(count, len(src._entries) - slot)],
-		)
-		copy(dst._entries, src._entries[:count - first])
-	}
-
-	dst._allowed = src._allowed
-	dst._maximum = src._maximum
-	dst._logical = src._logical
-	dst._count = src._count
-	dst._oldest = src._oldest
-	dst._used = src._used
-	dst._tail = src._tail
-
-	return {}
-}
-
-block_table_replace :: proc(dst, src: ^Table) -> Error {
-	storage: []u8
-	entries: []Table_Entry
-
-	if len(src._storage) > 0 {
-		storage = table_allocate_exact(dst._allocator, len(src._storage), align_of(u8)) or_return
-	}
-
-	if len(src._entries) > 0 {
-		grant, error := table_allocate_exact(
-			dst._allocator,
-			len(src._entries) * size_of(Table_Entry),
-			align_of(Table_Entry),
-		)
-
-		if error != nil {
-			delete(storage, dst._allocator)
-			return error
-		}
-
-		entries = (cast([^]Table_Entry)raw_data(grant))[:len(src._entries)]
-	}
-
-	if len(dst._entries) > 0 {
-		delete(dst._entries, dst._allocator)
-	}
-
-	if len(dst._storage) > 0 {
-		delete(dst._storage, dst._allocator)
-	}
-
-	copy(storage, src._storage)
-	copy(entries, src._entries)
-	dst._storage, dst._entries = storage, entries
-	dst._allowed = src._allowed
-	dst._maximum = src._maximum
-	dst._logical = src._logical
-	dst._count = src._count
-	dst._oldest = src._oldest
-	dst._used = src._used
-	dst._tail = src._tail
-	return {}
-}
-
-encoder_find :: proc(table: ^Table, field: Field) -> (full, name: u64) {
+encoder_find :: proc(b: ^Encoder_Block, field: Field) -> (full, name: u64) {
 	full, name = static_find(field)
 
 	if full != 0 {
 		return
 	}
 
-	dynamic_name: u64
-	full, dynamic_name = table_find(table, field)
+	for position in 0 ..< b.count {
+		added := encoder_block_field(b, position)
 
-	if name == 0 {
-		name = dynamic_name
+		if added.name != field.name {
+			continue
+		}
+
+		index := STATIC_TABLE_SIZE + 1 + u64(position)
+
+		if name == 0 {
+			name = index
+		}
+
+		if added.value == field.value {
+			return index, name
+		}
+	}
+
+	kept_full, kept_name := table_find(b.table, field, b.kept)
+
+	if kept_full != 0 {
+		full = kept_full + u64(b.count)
+	}
+
+	if name == 0 && kept_name != 0 {
+		name = kept_name + u64(b.count)
 	}
 
 	return
