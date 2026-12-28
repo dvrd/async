@@ -1,7 +1,6 @@
 package async
 
 import "base:intrinsics"
-import "base:sanitizer"
 import "budget"
 import "core:mem"
 import "core:net"
@@ -1361,8 +1360,6 @@ h3_respond :: proc(l: ^H3_Server, id: H3_Stream_Id, x: ^Exchange_Body) -> Error 
 	return {}
 }
 
-H3_BODY_PIECE :: 1024
-
 h3_respond_bytes :: proc(
 	l: ^H3_Server,
 	id: H3_Stream_Id,
@@ -1413,64 +1410,16 @@ h3_respond_bytes :: proc(
 		return built
 	}
 
-	pieces: [][]u8
+	if len(body) > 0 && http.response_body_allowed(status, rec.request.method) {
+		pieces, refused := budget.arena_store(&rec._arena, body)
 
-	inline: []u8
-	allowed := len(body) > 0 && http.response_body_allowed(status, rec.request.method)
-
-	if allowed && len(body) <= H3_BODY_PIECE {
-		copied, failed := mem.alloc_bytes_non_zeroed(
-			len(body),
-			1,
-			budget.arena_allocator(&rec._arena),
-		)
-
-		if failed != nil {
+		if refused != nil {
 			return .Capacity
 		}
 
-		copy(copied, body)
-		inline = copied
-	} else if allowed {
-		pool := h3_block_pool(l)
-		h3_record_body_free(rec)
-
-		count := (len(body) + H3_BODY_PIECE - 1) / H3_BODY_PIECE
-		table := count * size_of([]u8)
-		limit := (count + 2) * pool.block_bytes + table
-
-		if budget.arena_init(&rec._body_arena, pool, {}, limit, rec._arena.tally) != .None {
-			return .Capacity
-		}
-
-		allocator := budget.arena_allocator(&rec._body_arena)
-		made, failed := make([][]u8, count, allocator)
-
-		if failed != nil {
-			return .Capacity
-		}
-
-		for &piece, i in made {
-			at := i * H3_BODY_PIECE
-			piece, failed = mem.alloc_bytes_non_zeroed(
-				min(H3_BODY_PIECE, len(body) - at),
-				1,
-				allocator,
-			)
-
-			if failed != nil {
-				return .Capacity
-			}
-
-			copy(piece, body[at:])
-		}
-
-		pieces = made
+		rec.pieces = pieces
 	}
 
-	rec.pieces = pieces
-	rec.pieces_at = 0
-	rec.inline = inline
 	rec.whole = true
 	rec.status = status
 	rec.answered = true
@@ -1481,17 +1430,10 @@ h3_respond_bytes :: proc(
 
 h3_pieces_next :: proc(data: rawptr, dst: []u8) -> (int, http3.Stream_Status) {
 	rec := cast(^H3_Record)data
+	assert(len(dst) > 0)
+	n := budget.arena_pieces_read(&rec.pieces, dst)
 
-	if rec.pieces_at == len(rec.pieces) {
-		return 0, .Done
-	}
-
-	piece := rec.pieces[rec.pieces_at]
-	assert(len(piece) <= len(dst))
-	n := copy(dst, piece)
-	rec.pieces_at += 1
-
-	return n, .Chunk
+	return n, .Chunk if n > 0 else .Done
 }
 
 h3_tunnel_accept :: proc(
@@ -1772,7 +1714,6 @@ h3_request_allocator :: proc(request: ^H3_Request) -> mem.Allocator {
 
 H3_Record :: struct {
 	_arena:              budget.Arena,
-	_body_arena:         budget.Arena,
 	listener:            ^H3_Server,
 	generation:          u64,
 	request:             H3_Request,
@@ -1783,9 +1724,7 @@ H3_Record :: struct {
 	headers:             []http.Header,
 	body_waiting:        bool,
 	whole:               bool,
-	inline:              []u8,
-	pieces:              [][]u8,
-	pieces_at:           int,
+	pieces:              budget.Arena_Pieces,
 	fields:              []http3.Field,
 	names:               []u8,
 	status:              HTTP_Status,
@@ -2207,7 +2146,7 @@ h3_record_open :: proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record {
 		return nil
 	}
 
-	http3.held_memory_take(&rec.held, r, { &rec._arena, &rec._body_arena })
+	http3.held_memory_take(&rec.held, r, &rec._arena)
 	return rec
 }
 
@@ -2240,31 +2179,9 @@ h3_record_new :: proc(l: ^H3_Server, tally: ^budget.Block_Tally = nil) -> ^H3_Re
 }
 
 h3_record_arena_free :: proc(rec: ^H3_Record) {
-	h3_record_body_free(rec)
 	arena := rec._arena
-	h3_arena_wipe(rec, false)
+	budget.arena_wipe(&arena)
 	budget.arena_destroy(&arena)
-}
-
-h3_record_body_free :: proc(rec: ^H3_Record) {
-	if rec._body_arena.pool != nil {
-		h3_arena_wipe(rec, true)
-		budget.arena_destroy(&rec._body_arena)
-	}
-}
-
-h3_arena_wipe :: proc(rec: ^H3_Record, body: bool) {
-	arena := rec._body_arena if body else rec._arena
-
-	for block := arena.first; block != nil; block = block.next {
-		end := block.bytes if block != arena.current else arena.offset
-		assert(end >= budget.ARENA_BLOCK_HEADER)
-		assert(end <= block.bytes)
-		data := (cast([^]u8)block)[budget.ARENA_BLOCK_HEADER:end]
-		sanitizer.address_unpoison(data)
-		mem.zero_explicit(raw_data(data), len(data))
-		if block == arena.current do break
-	}
 }
 
 h3_record_closed :: proc(rec: ^H3_Record, reset: bool) {
@@ -2758,8 +2675,11 @@ h3_on_request :: proc(
 			drop   = h3_duplex_drop,
 		}
 
-	} else if rec.whole && rec.pieces == nil {
-		response.body = rec.inline
+	} else if rec.whole && rec.pieces.piece == nil {
+		response.body = nil
+
+	} else if rec.whole && rec.pieces.piece.next == nil {
+		response.body = budget.arena_pieces_part(rec.pieces)
 
 	} else if rec.whole {
 		response.stream = {

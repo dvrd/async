@@ -2112,7 +2112,7 @@ h3_memory_a_handler_keeps_counts_until_it_goes_back :: proc(t: ^testing.T) {
 		assert(live_request_arena(s, &records[i]))
 		_, failed := budget.arena_alloc(&records[i], 1000)
 		assert(failed == nil)
-		held_memory_take(&hold, &slot.request, { &records[i], nil })
+		held_memory_take(&hold, &slot.request, &records[i])
 		live_slot_clear(s, slot)
 		testing.expect(t, hold.live == s && s.held == &hold, "the connection does not know what it left behind")
 	}

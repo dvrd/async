@@ -148,14 +148,14 @@ h2u_run :: proc(
 	site.app.handler = h2u_handler
 	started := false
 	if tls {
-		started = uc_site_start(t, site, &r, {.HTTP2}, http2 = http2)
+		started = uc_site_start(t, site, &r, {.HTTP2}, http2 = http2, memory_limit = US_LARGE_ANSWERS_MEMORY)
 	} else {
 		us_runtime(&r)
 		if added, roots_error := async.cert_pool_parse(&site.roots, H3E_CERT); !added || roots_error != nil {
 			panic("the trust roots did not load")
 		}
 		assert(async.h3_pool_init(&site.pool, {}) == nil)
-		started = us_start(t, &site.app, &r, {protocols = {.HTTP2}, http2 = http2})
+		started = us_start(t, &site.app, &r, {protocols = {.HTTP2}, http2 = http2, memory_limit = US_LARGE_ANSWERS_MEMORY})
 	}
 	if !started {
 		uc_site_stop(t, site)

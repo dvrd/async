@@ -349,6 +349,7 @@ uc_site_start :: proc(
 	http1: async.H1_Server_Config = {},
 	http2: async.H2_Server_Config = {},
 	pool: async.H3_Pool_Config = {},
+	memory_limit := 0,
 ) -> bool {
 	us_runtime(r)
 	if added, roots_error := async.cert_pool_parse(&site.roots, H3E_CERT); !added || roots_error != nil {
@@ -356,10 +357,11 @@ uc_site_start :: proc(
 	}
 	assert(async.h3_pool_init(&site.pool, pool) == nil)
 	config := async.Server_Config {
-		tls       = us_tls(&site.app),
-		protocols = protocols,
-		http1     = http1,
-		http2     = http2,
+		tls          = us_tls(&site.app),
+		protocols    = protocols,
+		http1        = http1,
+		http2        = http2,
+		memory_limit = memory_limit,
 	}
 
 	return us_start_shared(t, &site.app, r, config)

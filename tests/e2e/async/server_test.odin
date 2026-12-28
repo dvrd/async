@@ -210,6 +210,8 @@ us_complete_after :: proc(producer: async.Deferred_Producer, started: time.Tick,
 	})
 }
 
+US_LARGE_ANSWERS_MEMORY :: 1 << 30
+
 us_runtime :: proc(r: ^async.Runtime) {
 	assert(async.init(r, {workers = 2, task_capacity = 64, io_capacity = 128}) == nil)
 	assert(async.start(r) == nil)
@@ -3091,7 +3093,12 @@ server_tls_batches_survive_partial_sends :: proc(t: ^testing.T) {
 	app.handler = ub_handler
 	app.big = ub_fill(UB_BIG)
 	defer delete(app.big, runtime.heap_allocator())
-	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .HTTP2}}) {
+	config := async.Server_Config {
+		tls          = us_tls(app),
+		protocols    = {.HTTP1, .HTTP2},
+		memory_limit = US_LARGE_ANSWERS_MEMORY,
+	}
+	if !us_start(t, app, &r, config) {
 		us_stop(t, app)
 		us_end(t, app)
 		return

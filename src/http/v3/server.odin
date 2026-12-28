@@ -594,7 +594,7 @@ request_tally :: proc(r: ^Server_Request) -> ^budget.Block_Tally {
 Held_Memory :: struct {
 	request:    ^Server_Request,
 	arena:      budget.Arena,
-	others:     [2]^budget.Arena,
+	other:      ^budget.Arena,
 	live:       ^Live,
 	prev, next: ^Held_Memory,
 }
@@ -602,13 +602,13 @@ Held_Memory :: struct {
 held_memory_take :: proc(
 	hold: ^Held_Memory,
 	r: ^Server_Request,
-	others: [2]^budget.Arena = {},
+	other: ^budget.Arena = nil,
 ) {
 	assert(r.hold == nil)
 	assert(hold.request == nil && hold.live == nil)
 	assert(hold.arena.pool == nil)
 	assert(r.live == nil || r.live.config.request_pool != nil, "the memory outlives its pool")
-	hold^ = { request = r, others = others }
+	hold^ = { request = r, other = other }
 	r.hold = hold
 }
 
@@ -661,10 +661,8 @@ live_held_leave :: proc(state: ^Live) {
 		hold := state.held
 		budget.arena_leave_tally(&hold.arena)
 
-		for other in hold.others {
-			if other != nil {
-				budget.arena_leave_tally(other)
-			}
+		if hold.other != nil {
+			budget.arena_leave_tally(hold.other)
 		}
 
 		held_memory_forget(hold)

@@ -1886,7 +1886,7 @@ h3_respond_bytes_holds_the_answer_in_the_record :: proc(t: ^testing.T) {
 		t := p.t
 		probe := new(H3_Bytes_Probe)
 		defer free(probe)
-		long := make([]u8, 3 * H3_BODY_PIECE + 7)
+		long := make([]u8, 3 * REQUEST_BLOCK_BYTES + 7)
 		defer delete(long)
 		probe.body = long
 		for &b, i in probe.body {
@@ -1952,6 +1952,67 @@ h3_respond_bytes_holds_the_answer_in_the_record :: proc(t: ^testing.T) {
 		testing.expect(t, response.stream.next == nil, "a stream for one frame")
 		testing.expect(t, string(response.body) == short, "the body as given")
 		testing.expect(t, raw_data(response.body) != raw_data(short), "the body not copied")
+	})
+}
+
+@(test)
+h3_an_answer_counts_on_its_connection_until_its_record_is_freed :: proc(t: ^testing.T) {
+	run_on_task(t, proc(p: ^Wait_Probe) {
+		t := p.t
+		probe := new(H3_Bytes_Probe)
+		defer free(probe)
+		probe.body = make([]u8, 3 * REQUEST_BLOCK_BYTES)
+		defer delete(probe.body)
+		tracking: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&tracking, context.allocator, context.allocator)
+		defer mem.tracking_allocator_destroy(&tracking)
+		l := new(H3_Server)
+		defer free(l)
+		h3_bare_listener(l, p, probe, h3_bytes_handler)
+		l._config.allocator = mem.tracking_allocator(&tracking)
+		defer h3_bare_listener_free(l)
+
+		for connection_ends_first in ([2]bool{false, true}) {
+			live := new(http3.Live)
+			defer free(live)
+			live.config = &l._live.config
+			live.serial = 7
+			slot := new(http3.In_Stream)
+			defer free(slot)
+			slot.request = {
+				method     = "GET",
+				target     = "/x",
+				authority  = "synthetic.invalid",
+				scheme     = "https",
+				connection = 7,
+				live       = live,
+			}
+			response: http3.Server_Response
+			_ = h3_on_request(l, &slot.request, &response)
+			testing.expect_value(t, probe.error, nil)
+			rec := cast(^H3_Record)slot.request.user_data
+
+			if !testing.expect(t, rec != nil, "the request has a record") {
+				return
+			}
+
+			held := live.request_tally
+			testing.expect(t, held.blocks >= 4 && held.large == 0, "the answer is not counted")
+			testing.expect_value(t, held.blocks, rec._arena.stats.blocks)
+			h3_on_release(l, &slot.request)
+			http3.held_memory_keep(&rec.held, live, slot)
+			testing.expect_value(t, live.request_tally, held)
+
+			if connection_ends_first {
+				http3.live_held_leave(live)
+				testing.expect_value(t, live.request_tally, budget.Block_Tally{})
+			}
+
+			h3_record_free(l, rec)
+			testing.expect_value(t, live.request_tally, budget.Block_Tally{})
+			testing.expect(t, live.held == nil, "the connection still knows the record")
+			testing.expect_value(t, budget.block_pool_out(&l._blocks), 0)
+		}
 	})
 }
 

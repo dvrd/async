@@ -1212,16 +1212,13 @@ response_bytes :: proc(
 	}
 
 	if via, h2 := r._via.(Server_H2); h2 {
-		fitted, error := h2_respond_bytes(via.server, via.request.id, status, body, headers)
-
-		if error != nil {
+		if error := h2_respond_bytes(via.server, via.request.id, status, body, headers);
+		   error != nil {
 			return error
 		}
 
-		if fitted {
-			r._answered, r._inline = true, true
-			return {}
-		}
+		r._answered, r._inline = true, true
+		return {}
 	}
 
 	if via, h3 := r._via.(Server_H3); h3 {

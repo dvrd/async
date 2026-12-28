@@ -1,6 +1,7 @@
 package async
 
 import "base:sanitizer"
+import "core:fmt"
 import "core:mem"
 import "core:strings"
 import "core:sync"
@@ -1609,6 +1610,7 @@ H2_Wire_Frame :: struct {
 	kind, flags: u8,
 	stream:      u32,
 	length:      int,
+	payload:     []u8,
 }
 
 h2_wire_frames :: proc(out: []u8, allocator := context.allocator) -> []H2_Wire_Frame {
@@ -1617,7 +1619,7 @@ h2_wire_frames :: proc(out: []u8, allocator := context.allocator) -> []H2_Wire_F
 	for at + 9 <= len(out) {
 		length := int(out[at]) << 16 | int(out[at + 1]) << 8 | int(out[at + 2])
 		stream := (u32(out[at + 5]) & 0x7f) << 24 | u32(out[at + 6]) << 16 | u32(out[at + 7]) << 8 | u32(out[at + 8])
-		append(&frames, H2_Wire_Frame{out[at + 3], out[at + 4], stream, length})
+		append(&frames, H2_Wire_Frame{out[at + 3], out[at + 4], stream, length, out[at + 9:][:length]})
 		at += 9 + length
 	}
 	return frames[:]
@@ -2662,7 +2664,7 @@ h2_server_stream_block_outlives_its_record_while_a_body_is_lent :: proc(t: ^test
 	h2_server_free_stream(s, st)
 	testing.expect_value(t, s._own_blocks.spares, 0)
 	testing.expect_value(t, st.pins, 1)
-	h2_server_inline_release(nil, st)
+	h2_server_body_release(nil, st)
 	testing.expect_value(t, s._own_blocks.spares, 1)
 }
 
@@ -3182,6 +3184,7 @@ h2_sched_init :: proc(
 	body_chunks: int = 0,
 	block: []u8 = nil,
 	first_only := false,
+	control_frames := 0,
 ) {
 	assert(streams <= len(f.answer))
 	heap := runtime.heap_allocator()
@@ -3198,6 +3201,9 @@ h2_sched_init :: proc(
 	limits.streams = streams
 	if body_chunks > 0 {
 		limits.body_chunks = body_chunks
+	}
+	if control_frames > 0 {
+		limits.control_frames = control_frames
 	}
 	d.limits = limits
 	d.hooks = {
@@ -4862,6 +4868,221 @@ h2_server_refuses_a_stream_once_its_request_blocks_run_out :: proc(t: ^testing.T
 	testing.expect_value(t, count, 1)
 	testing.expect_value(t, stream, u32(5))
 	testing.expect_value(t, code, u32(http2.Error_Code.Refused_Stream))
+}
+
+H2_Whole_Trailers :: enum {
+	None,
+	Before,
+	After,
+}
+
+H2_Whole :: struct {
+	f:        H2_Sched,
+	body:     []u8,
+	trailers: H2_Whole_Trailers,
+	error:    [4]Error,
+	sent:     [4]bool,
+	again:    [4][3]Error,
+	ended:    [4]bool,
+}
+
+h2_whole_handler :: proc(s: ^H2_Server, request: ^H2_Request, user: rawptr) -> Resume_Result {
+	w := cast(^H2_Whole)user
+	i := int(request.id._handle.stream_id - 1) / 2
+
+	if request.closed {
+		w.ended[i] = true
+		return .Done
+	}
+
+	if w.sent[i] {
+		return .Waiting
+	}
+
+	name := make([]u8, 3, context.temp_allocator)
+	value := make([]u8, 1, context.temp_allocator)
+	copy(name, "x-n")
+	value[0] = u8('0' + i)
+	trailers := []http.Header{{ "x-sum", "7" }}
+
+	if w.trailers == .Before {
+		assert(h2_respond_trailers(s, request.id, trailers) == nil)
+	}
+
+	headers := []http.Header{{ string(name), string(value) }}
+	w.error[i] = h2_respond_bytes(s, request.id, .OK, w.body, headers)
+	w.sent[i] = w.error[i] == nil
+
+	if !w.sent[i] {
+		return .Waiting
+	}
+
+	if w.trailers == .After {
+		assert(h2_respond_trailers(s, request.id, trailers) == nil)
+	}
+
+	x: Exchange_Body
+	assert(exchange_init(&x, .GET, {}, runtime.heap_allocator()) == nil)
+	defer exchange_destroy(&x)
+	assert(exchange_respond(&x, { status = .OK, content_length = 0 }) == nil)
+	w.again[i][0] = h2_respond_bytes(s, request.id, .OK, nil, nil)
+	w.again[i][1] = h2_respond(s, request.id, &x)
+	tunnel: H2_Tunnel
+	w.again[i][2] = h2_tunnel_accept(s, request.id, .OK, nil, &tunnel)
+	mem.zero_slice(name)
+	mem.zero_slice(value)
+	return .Waiting
+}
+
+h2_whole_init :: proc(w: ^H2_Whole, streams, control_frames: int) {
+	h2_sched_init(&w.f, streams, control_frames = control_frames)
+	w.f.s._handler, w.f.s._user = h2_whole_handler, w
+}
+
+h2_whole_passes :: proc(f: ^H2_Sched) {
+	for _ in 0 ..< 12 {
+		h2_sched_pass(f)
+		h2_pool_drain(&f.s._driver.engine, &f.peer, 1 << 30)
+	}
+}
+
+h2_whole_check :: proc(t: ^testing.T, w: ^H2_Whole, streams: int, what: string) {
+	frames := h2_wire_frames(w.f.peer.out[:], context.temp_allocator)
+
+	for i in 0 ..< streams {
+		heads, data, ends := 0, 0, 0
+		same := true
+
+		for frame in frames {
+			if int(frame.stream) != 2 * i + 1 {
+				continue
+			}
+
+			testing.expectf(t, ends == 0, "%s: a frame after the end of %d", what, i)
+
+			switch frame.kind {
+			case 0:
+				testing.expectf(t, heads == 1, "%s: data outside of its place in %d", what, i)
+				same = same && string(frame.payload) == string(w.body[data:][:len(frame.payload)])
+				data += len(frame.payload)
+			case 1:
+				heads += 1
+				testing.expectf(t, heads == 1 || data == len(w.body), "%s: trailers before the end", what)
+			}
+
+			if frame.kind <= 1 && frame.flags & 1 != 0 {
+				ends += 1
+			}
+		}
+
+		testing.expectf(t, w.error[i] == nil && w.ended[i], "%s: answer %d: %v, ended %v", what, i, w.error[i], w.ended[i])
+		testing.expectf(t, data == len(w.body) && same, "%s: %d octets of %d", what, data, len(w.body))
+		testing.expectf(t, heads == (1 if w.trailers == .None else 2), "%s: %d heads", what, heads)
+		testing.expectf(t, ends == 1, "%s: %d ends", what, ends)
+
+		for error in w.again[i] {
+			testing.expectf(t, error == .Wrong_Phase, "%s: a second answer: %v", what, error)
+		}
+	}
+}
+
+@(test)
+h2_server_sends_a_whole_answer_with_its_trailers :: proc(t: ^testing.T) {
+	for size in ([4]int{0, 10, 5000, 70_000}) {
+		for trailers in H2_Whole_Trailers {
+			w: H2_Whole
+			w.trailers = trailers
+			w.body = make([]u8, size, context.temp_allocator)
+			for &octet, i in w.body do octet = u8(i * 7 + i / 251)
+			h2_whole_init(&w, 2, 0)
+			defer h2_sched_destroy(&w.f)
+
+			if size == 0 && trailers == .After {
+				w.trailers = .Before
+			}
+
+			h2_sched_on_task(&w.f, h2_whole_passes)
+			h2_whole_check(t, &w, 2, fmt.tprintf("%d octets, trailers %v", size, trailers))
+		}
+	}
+}
+
+@(test)
+h2_server_keeps_the_head_of_an_answer_until_there_is_room_for_it :: proc(t: ^testing.T) {
+	for size in ([3]int{0, 10, 9000}) {
+		for trailers in H2_Whole_Trailers {
+			w: H2_Whole
+			w.trailers = trailers if size > 0 || trailers == .None else .Before
+			w.body = make([]u8, size, context.temp_allocator)
+			for &octet, i in w.body do octet = u8(i * 7 + i / 251)
+			h2_whole_init(&w, 4, 2)
+			defer h2_sched_destroy(&w.f)
+			h2_sched_on_task(&w.f, proc(f: ^H2_Sched) {
+				assert(h2_server_run_handlers(f.s))
+			})
+			kept := 0
+
+			for st in h2_server_slots(w.f.s) {
+				if st.head == nil {
+					testing.expect(t, st.head_sent, "neither sent nor kept")
+					continue
+				}
+
+				kept += 1
+				testing.expect(t, !st.head_sent && !h2_server_unanswered(st))
+				header := st.head.headers[0]
+				testing.expect_value(t, header.name, "x-n")
+				testing.expect_value(t, int(header.value[0] - '0'), int(st.handle.stream_id - 1) / 2)
+			}
+
+			testing.expectf(t, kept >= 1 && kept <= 3, "%d heads kept", kept)
+			h2_sched_on_task(&w.f, h2_whole_passes)
+			h2_whole_check(t, &w, 4, fmt.tprintf("%d octets, trailers %v", size, trailers))
+		}
+	}
+}
+
+@(test)
+h2_server_refuses_an_answer_its_blocks_cannot_hold_and_takes_a_shorter_one :: proc(t: ^testing.T) {
+	BLOCKS :: 32
+	region, allocated := mem.alloc_bytes(BLOCKS * REQUEST_BLOCK_BYTES, budget.BLOCK_ALIGNMENT)
+	assert(allocated == nil)
+	defer pool_region_free(region)
+	pool: budget.Block_Pool
+	assert(budget.block_pool_init_fixed(&pool, region, REQUEST_BLOCK_BYTES, BLOCKS, nil) == .None)
+	defer budget.block_pool_destroy(&pool)
+	w: H2_Whole
+	h2_whole_init(&w, 1, 0)
+	defer h2_sched_destroy(&w.f)
+	s := w.f.s
+	st := h2_server_slots(s)[0]
+	own := st.arena
+	st.arena = {}
+	assert(budget.arena_init(&st.arena, &pool, limit_bytes = 2 * REQUEST_BLOCK_BYTES, tally = &s._tally) == .None)
+	defer {
+		budget.arena_destroy(&st.arena)
+		st.arena = own
+	}
+	_, reserved := budget.arena_alloc(&st.arena, 100)
+	assert(reserved == nil)
+
+	for blocks in ([2]int{BLOCKS, 20}) {
+		w.body = make([]u8, blocks * REQUEST_BLOCK_BYTES, context.temp_allocator)
+		h2_sched_on_task(&w.f, proc(f: ^H2_Sched) {
+			_ = h2_whole_handler(f.s, &h2_server_slots(f.s)[0].request, f.s._user)
+		})
+		testing.expect_value(t, w.error[0], Error(.Capacity))
+		testing.expect_value(t, budget.block_pool_out(&pool), 1)
+		testing.expect(t, st.pieces == {} && h2_server_unanswered(st), "a refused answer left something")
+	}
+
+	w.body = w.body[:10]
+	h2_sched_on_task(&w.f, proc(f: ^H2_Sched) {
+		_ = h2_whole_handler(f.s, &h2_server_slots(f.s)[0].request, f.s._user)
+	})
+	testing.expect_value(t, w.error[0], nil)
+	testing.expect(t, st.answered && budget.arena_pieces_left(st.pieces, max(int)) == 10)
+	testing.expect_value(t, s._tally, budget.Block_Tally{ blocks = 2 })
 }
 
 h2_share_handler :: proc(_: ^H2_Server, request: ^H2_Request, _: rawptr) -> Resume_Result {
