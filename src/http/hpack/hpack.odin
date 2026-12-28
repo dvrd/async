@@ -97,6 +97,28 @@ encoder_encode :: proc(
 	int,
 	Error,
 ) {
+	block: Encoder_Block
+	size, error := encoder_draft(e, &block, dst, fields, use_huffman, indexing)
+
+	if error != nil {
+		return 0, error
+	}
+
+	encoder_block_commit(e, &block)
+	return size, {}
+}
+
+encoder_draft :: proc(
+	e: ^Encoder,
+	block: ^Encoder_Block,
+	dst: []u8,
+	fields: []Field,
+	use_huffman: bool,
+	indexing: Indexing,
+) -> (
+	int,
+	Error,
+) {
 	if !encoder_owns(e) { return 0, .Invalid_Input }
 	if len(fields) > 0 && raw_data(fields) == nil { return 0, .Invalid_Input }
 	if len(dst) > 0 && raw_data(dst) == nil { return 0, .Invalid_Input }
@@ -134,7 +156,7 @@ encoder_encode :: proc(
 		if table_overlaps(&e._table, field.value) { return 0, .Overlapping_Buffers }
 	}
 
-	block := encoder_block_begin(e, fields)
+	block^ = encoder_block_begin(e, fields)
 	at := 0
 	out := dst[:min(len(dst), int(e._limits.encoded_block_bytes))]
 
@@ -144,14 +166,14 @@ encoder_encode :: proc(
 				return 0, error
 			}
 
-			encoder_block_shrink(&block, e._minimum)
+			encoder_block_shrink(block, e._minimum)
 		}
 
 		if error := encoder_integer(e, out, &at, u64(e._final), 5, 0x20); error != nil {
 			return 0, error
 		}
 
-		encoder_block_shrink(&block, e._final)
+		encoder_block_shrink(block, e._final)
 	}
 
 	for field, number in fields {
@@ -167,7 +189,7 @@ encoder_encode :: proc(
 			continue
 		}
 
-		full, name := encoder_find(&block, field)
+		full, name := encoder_find(block, field)
 
 		if !field.never_indexed && indexing == .Incremental && full != 0 {
 			if error := encoder_integer(e, out, &at, full, 7, 0x80); error != nil {
@@ -178,7 +200,7 @@ encoder_encode :: proc(
 		}
 
 		kept :=
-			!field.never_indexed && indexing == .Incremental && encoder_block_holds(&block, field)
+			!field.never_indexed && indexing == .Incremental && encoder_block_holds(block, field)
 		prefix, leading := u8(4), u8(0)
 
 		if kept {
@@ -202,11 +224,10 @@ encoder_encode :: proc(
 		}
 
 		if kept {
-			encoder_block_add(&block, number)
+			encoder_block_add(block, number)
 		}
 	}
 
-	encoder_block_commit(e, &block)
 	return at, {}
 }
 

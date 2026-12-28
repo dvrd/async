@@ -2710,7 +2710,7 @@ h2_small_head_is_encoded_in_its_entry_slot :: proc(t: ^testing.T) {
 	big := [2]hpack.Field{{name = ":status", value = "200"}, {name = "x-big", value = string(value[:])}}
 	testing.expect_value(t, connection_send_headers(&c, large, big[:], true), nil)
 	entry = test_output_newest(&c)
-	testing.expect(t, entry.backing.chunk.allocator.procedure != nil, "storage sized to its bound")
+	testing.expect(t, entry.backing.chunk.allocator.procedure != nil, "storage of its own size")
 
 	for _ in 0 ..< 4 {
 		_ = connection_flush(&c, 64)
@@ -2727,6 +2727,145 @@ h2_small_head_is_encoded_in_its_entry_slot :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, frames, 2)
 	testing.expect_value(t, at, capture.output_n)
+}
+
+Head_Peer :: struct {
+	c:        Connection,
+	recorder: Event_Recorder,
+	d:        hpack.Decoder,
+	section:  hpack.Field_Section,
+	block:    [dynamic]u8,
+	tape:     Test_Send_Tape,
+}
+
+head_peer_start :: proc(t: ^testing.T, p: ^Head_Peer, block_bytes: int, options := Engine_Options{}) {
+	heap := rt.heap_allocator()
+	limits := DEFAULT_LIMITS
+	limits.header_block_bytes, limits.header_list_bytes = block_bytes, 65536
+	config := Config{ role = .Client, limits = limits, initial_stream_capacity = 64 }
+	assert(connection_init(&p.c, config, options, heap) == nil)
+	recorder_attach(&p.c, &p.recorder)
+	test_send_start(t, &p.c, .Client)
+	assert(hpack.decoder_init(&p.d, hpack.DEFAULT_LIMITS, 4096, heap) == nil)
+	assert(hpack.section_init(&p.section, hpack.DEFAULT_LIMITS, heap) == nil)
+	p.block.allocator = heap
+}
+
+head_peer_stop :: proc(p: ^Head_Peer) {
+	delete(p.block)
+	hpack.section_destroy(&p.section)
+	hpack.decoder_destroy(&p.d)
+	recorder_destroy(&p.recorder)
+	assert(connection_destroy(&p.c) == nil)
+	p^ = {}
+}
+
+head_peer_reads :: proc(t: ^testing.T, p: ^Head_Peer) -> (last: hpack.Field, wire: int) {
+	p.tape.n = 0
+	test_send_output(t, &p.c, &p.tape)
+	clear(&p.block)
+	at := 0
+	for {
+		frame, more := test_send_frame(&p.tape, &at)
+		if !more do break
+		testing.expect(t, frame.kind == 1 || frame.kind == 9, "only one header block was sent")
+		append(&p.block, ..frame.payload)
+	}
+	assert(hpack.section_reset(&p.section) == nil && hpack.decoder_begin(&p.d, &p.section) == nil)
+	read := hpack.decoder_feed(&p.d, p.block[:], true, 1 << 20)
+	testing.expect_value(t, read.error, nil)
+	fields, _ := hpack.section_fields(&p.section)
+	return fields[len(fields) - 1], p.tape.n
+}
+
+@(test)
+h2_a_header_block_takes_the_memory_it_needs :: proc(t: ^testing.T) {
+	heap := rt.heap_allocator()
+	value := make([]u8, 16000, heap)
+	defer delete(value, heap)
+	p := new(Head_Peer, heap)
+	defer free(p, heap)
+
+	for symbol in ([2]u8{ 'e', '\\' }) {
+		for &octet in value do octet = symbol
+		memory: Ring_Budget
+		mem.tracking_allocator_init(&memory.track, heap, heap)
+		defer mem.tracking_allocator_destroy(&memory.track)
+		head_peer_start(t, p, 65536, { stream_allocator = ring_budget_allocator(&memory) })
+		defer head_peer_stop(p)
+
+		for octets, i in ([]int{ 100, 200, 240, 300, 1500, 3000, 3900, 4100, 16000 }) {
+			for huffman in ([2]bool{ false, true }) {
+				base := test_send_fields()
+				name := "x-odd" if i % 2 == 1 else "x-even"
+				fields := [7]hpack.Field{ base[0], base[1], base[2], base[3], base[4], {name = "x-mark", value = name}, {name = name, value = string(value[:octets]), never_indexed = true} }
+				send := Send_Header_Options{ use_huffman = huffman }
+				memory.refuse = true
+				_, error := connection_open(&p.c, fields[:], true, send)
+				before := memory.track.total_memory_allocated
+				if error != nil {
+					testing.expect_value(t, error, mem.Allocator_Error.Out_Of_Memory)
+					memory.refuse = false
+					_, error = connection_open(&p.c, fields[:], true, send)
+				}
+				testing.expect_value(t, error, nil)
+				taken := int(memory.track.total_memory_allocated - before)
+				last, wire := head_peer_reads(t, p)
+				testing.expect(t, last.name == name && last.value == string(value[:octets]), "the peer read another head")
+
+				switch {
+				case wire <= p.c._state._output._slot_bytes:
+					testing.expect_value(t, taken, 0)
+				case wire <= FRAME_HEADER_SIZE + SEND_HEADER_STAGE:
+					testing.expect_value(t, taken, wire)
+				case:
+					testing.expectf(t, taken >= wire && taken < wire + 200, "%d octets took %d", wire, taken)
+				}
+			}
+		}
+	}
+}
+
+@(test)
+h2_a_head_sent_again_takes_an_octet_for_each_field :: proc(t: ^testing.T) {
+	p := new(Head_Peer, rt.heap_allocator())
+	defer free(p, rt.heap_allocator())
+	head_peer_start(t, p, 65536)
+	defer head_peer_stop(p)
+	fields := [5]hpack.Field{ {name = ":method", value = "GET"}, {name = ":scheme", value = "https"}, {name = ":authority", value = "example.test"}, {name = ":path", value = "/"}, {name = "x-mark", value = "again"} }
+
+	for n in 0 ..< 3 {
+		_, error := connection_open(&p.c, fields[:], true)
+		testing.expect_value(t, error, nil)
+		last, wire := head_peer_reads(t, p)
+		testing.expect_value(t, last.value, "again")
+		testing.expect(t, (wire == FRAME_HEADER_SIZE + len(fields)) == (n > 0), "the table of the encoder")
+	}
+}
+
+@(test)
+h2_the_largest_head_has_room_for_its_frames :: proc(t: ^testing.T) {
+	LARGEST :: 24000
+	heap := rt.heap_allocator()
+	value := make([]u8, LARGEST, heap)
+	defer delete(value, heap)
+	for &octet in value do octet = 'e'
+	p := new(Head_Peer, heap)
+	defer free(p, heap)
+	head_peer_start(t, p, LARGEST)
+	defer head_peer_stop(p)
+	base := test_send_fields()
+	half := hpack.Field{ name = "x-half", value = string(value[:LARGEST / 2]), never_indexed = true }
+	largest := 0
+
+	for octets in LARGEST / 2 - 100 ..< LARGEST / 2 {
+		fields := [7]hpack.Field{ base[0], base[1], base[2], base[3], base[4], half, {name = "x-rest", value = string(value[:octets]), never_indexed = true} }
+		if _, error := connection_open(&p.c, fields[:], true, {}); error != nil do break
+		last, wire := head_peer_reads(t, p)
+		testing.expect_value(t, len(last.value), octets)
+		largest = wire
+	}
+	testing.expect_value(t, largest, LARGEST + 2 * FRAME_HEADER_SIZE)
 }
 
 @(test)
