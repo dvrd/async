@@ -3503,7 +3503,8 @@ internal	TLS_Server_Async_Keys	alias	tls_api.Server_Async_Keys
 internal	TLS_Server_Async_Keys	target	struct
 internal	TLS_Server_Async_Keys.read	field	Record_Protection
 internal	TLS_Server_Async_Keys.write	field	Record_Protection
-internal	TLS_Server_Async_Keys.application	field	Connection_Secrets
+internal	TLS_Server_Async_Keys.client_secret	field	[MAX_TRANSCRIPT_HASH_SIZE]u8
+internal	TLS_Server_Async_Keys.server_secret	field	[MAX_TRANSCRIPT_HASH_SIZE]u8
 internal	TLS_Server_Early_Data_Config.replay	field	^Anti_Replay
 internal	TLS_Server_Early_Data_Config.no_anti_replay	field	bool
 internal	TLS_Server_Early_Data_Config.profile	field	[]u8

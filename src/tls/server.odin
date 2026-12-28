@@ -505,20 +505,25 @@ engine_server_handshake_init :: proc(
 		return .Invalid_State
 	}
 
-	if !server_ticket_config_valid(config.tickets) { return .Invalid_Config }
-	if !client_auth_config_valid(config.client_auth) { return .Invalid_Config }
+	if !server_handshake_config_valid(config) { return .Invalid_Config }
 	if allocator.procedure == nil { return .Invalid_Config }
-	if config.max_client_hello_bytes < 45 { return .Invalid_Config }
-	if config.max_client_hello_bytes > SERVER_CLIENT_HELLO_MAX_WIRE { return .Invalid_Config }
-	if config.max_extensions < 1 { return .Invalid_Config }
-	if config.max_extensions > SERVER_CLIENT_HELLO_MAX_ENTRIES { return .Invalid_Config }
-	if config.max_client_certificate_bytes < 8 { return .Invalid_Config }
-	if config.max_client_certificate_bytes > MAX_CERTIFICATE_MESSAGE_SIZE { return .Invalid_Config }
 
 	owner._self = owner
 	owner._allocator, owner._config, owner._phase = allocator, config, .Client_Hello
 	transcript_init(&owner._transcript)
 	return nil
+}
+
+server_handshake_config_valid :: proc(config: Server_Handshake_Config) -> bool {
+	if !server_ticket_config_valid(config.tickets) { return false }
+	if !client_auth_config_valid(config.client_auth) { return false }
+	if config.max_client_hello_bytes < 45 { return false }
+	if config.max_client_hello_bytes > SERVER_CLIENT_HELLO_MAX_WIRE { return false }
+	if config.max_extensions < 1 { return false }
+	if config.max_extensions > SERVER_CLIENT_HELLO_MAX_ENTRIES { return false }
+	if config.max_client_certificate_bytes < 8 { return false }
+
+	return config.max_client_certificate_bytes <= MAX_CERTIFICATE_MESSAGE_SIZE
 }
 
 server_handshake_valid :: proc(owner: ^Server_Handshake) -> bool {

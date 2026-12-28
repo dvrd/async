@@ -1,6 +1,7 @@
 package tls
 
 import "core:crypto"
+import "core:crypto/hash"
 import "core:mem"
 import "core:net"
 import "core:time"
@@ -134,8 +135,8 @@ Server_Async_Send :: enum {
 }
 
 Server_Async_Keys :: struct {
-	read, write: Record_Protection,
-	application: Connection_Secrets,
+	read, write:                  Record_Protection,
+	client_secret, server_secret: [MAX_TRANSCRIPT_HASH_SIZE]u8,
 }
 
 Server_Async_Conn :: struct {
@@ -145,7 +146,7 @@ Server_Async_Conn :: struct {
 	_allocator:                                                         mem.Allocator,
 	_config:                                                            Server_Async_Config,
 	_phase:                                                             Server_Async_Phase,
-	_engine:                                                            Server_Handshake,
+	_engine:                                                            ^Server_Handshake,
 	_stats:                                                             Server_Async_Stats,
 	_failure, _close_error, _write_failure:                             net.Network_Error,
 	_detail:                                                            Error,
@@ -265,8 +266,7 @@ engine_server_async_server :: proc(
 		}
 	}
 
-	if !server_ticket_config_valid(config.handshake.tickets) { return .Invalid_Config }
-	if !client_auth_config_valid(config.handshake.client_auth) { return .Invalid_Config }
+	if !server_handshake_config_valid(config.handshake) { return .Invalid_Config }
 	if allocator.procedure == nil { return .Invalid_Config }
 	if len(config.certificates) == 0 && config.get_certificate == nil { return .Invalid_Config }
 	if !valid { return .Invalid_Config }
@@ -297,29 +297,11 @@ engine_server_async_server :: proc(
 		}
 	}
 
-	if config.handshake.max_client_hello_bytes < 45 { return .Invalid_Config }
-
-	if config.handshake.max_client_hello_bytes > SERVER_CLIENT_HELLO_MAX_WIRE {
-		return .Invalid_Config
-	}
-
-	if config.handshake.max_extensions < 1 { return .Invalid_Config }
-	if config.handshake.max_extensions > SERVER_CLIENT_HELLO_MAX_ENTRIES { return .Invalid_Config }
-
 	s._self, s._transport, s._executor, s._allocator, s._config, s._phase =
 		s, transport, executor, allocator, config, .Ready
 	if config.handshake.tickets != nil {
 		s._tickets = tickets
 		s._config.handshake.tickets = &s._tickets
-	}
-
-	if engine_server_handshake_init(
-		&s._engine,
-		s._config.handshake,
-		{ server_async_allocator, s },
-	) != nil {
-		s^ = {}
-		return .Invalid_Config
 	}
 
 	s._rx = {
@@ -377,10 +359,38 @@ engine_server_async_handshake :: proc(
 		if deadline != (time.Time{}) && time.diff(deadline, s._handshake_deadline) > 0 {
 			s._handshake_deadline = deadline
 		}
+
+		server_async_engine_start(s)
 	}
 
 	server_async_queue(s)
 	return {}
+}
+
+server_async_engine_start :: proc(s: ^Server_Async_Conn) {
+	assert(s._engine == nil)
+	grant: []u8
+
+	if !server_async_grant(s, &grant, size_of(Server_Handshake), align_of(Server_Handshake)) {
+		return
+	}
+
+	s._engine = cast(^Server_Handshake)raw_data(grant)
+	allocator := mem.Allocator{ server_async_allocator, s }
+	refused := engine_server_handshake_init(s._engine, s._config.handshake, allocator)
+	assert(refused == nil, "the settings of a handshake are checked before it starts")
+}
+
+server_async_engine_end :: proc(s: ^Server_Async_Conn) {
+	if s._engine == nil {
+		return
+	}
+
+	_ = engine_server_handshake_destroy(s._engine)
+	s._stats.engine, _ = engine_server_handshake_stats(s._engine)
+	grant := mem.ptr_to_bytes(s._engine)
+	s._engine = nil
+	server_async_free(s, &grant, align_of(Server_Handshake))
 }
 
 engine_server_async_cancel_handshake :: proc(s: ^Server_Async_Conn) -> net.Network_Error {
@@ -433,7 +443,11 @@ server_async_stats :: proc(s: ^Server_Async_Conn) -> Server_Async_Stats {
 	}
 
 	result := s._stats
-	result.engine, _ = engine_server_handshake_stats(&s._engine)
+
+	if s._engine != nil {
+		result.engine, _ = engine_server_handshake_stats(s._engine)
+	}
+
 	return result
 }
 
@@ -995,7 +1009,7 @@ server_async_cleanup :: proc(s: ^Server_Async_Conn) {
 	}
 
 	s._cleaned = true
-	_ = engine_server_handshake_destroy(&s._engine)
+	server_async_engine_end(s)
 	server_async_keys_free(s)
 	server_async_record_give(s, &s._rx_wire, SERVER_ASYNC_BATCH_BYTES)
 	server_async_record_give(s, &s._rx_plain, SERVER_ASYNC_BATCH_BYTES)
@@ -1188,7 +1202,7 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 	}
 
 	for _ in 0 ..< 32 {
-		event, event_error := engine_server_handshake_peek(&s._engine)
+		event, event_error := engine_server_handshake_peek(s._engine)
 
 		if event_error != nil {
 			server_async_fail(s, net.Connection_Error.Protocol_Failed, event_error)
@@ -1209,7 +1223,7 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 			s._early_skip = s._engine._hello.early_data
 			s._name_size = copy(s._name[:], event.peer.server_name)
 			e := engine_server_handshake_select_parameters(
-				&s._engine,
+				s._engine,
 				event.id,
 				s._config.parameters,
 			)
@@ -1226,18 +1240,18 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 			}
 
 			cert := server_handshake_select_certificate(
-				&s._engine,
+				s._engine,
 				s._config.certificates,
 				s._config.get_certificate,
 				s._config.get_certificate_user,
 			)
-			e = engine_server_handshake_start_flight(&s._engine, cert, now)
+			e = engine_server_handshake_start_flight(s._engine, cert, now)
 			if e != nil {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, e)
 				return
 			}
 
-			if server_handshake_early_accepted(&s._engine) {
+			if server_handshake_early_accepted(s._engine) {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Unsupported_Offer)
 				return
 			}
@@ -1273,7 +1287,9 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 			if event.level == .Handshake {
 				server_async_install(s, event.direction, event.cipher, event.secret)
 			} else if event.level == .Application {
-				server_async_application_secret(s, event.direction, event.cipher, event.secret)
+				secret := server_async_secret(s, event.direction)
+				assert(len(secret) == len(event.secret))
+				copy(secret, event.secret)
 				if event.direction == .Read {
 					s._application_secrets |= 1
 				} else {
@@ -1286,7 +1302,7 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 				return
 			}
 
-			if e := engine_server_handshake_accept(&s._engine, event.id); e != nil {
+			if e := engine_server_handshake_accept(s._engine, event.id); e != nil {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, e)
 				return
 			}
@@ -1296,7 +1312,7 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 				return
 			}
 
-			p, e := engine_server_handshake_parameters(&s._engine)
+			p, e := engine_server_handshake_parameters(s._engine)
 
 			if e != nil || !p.authenticated {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Invalid_State)
@@ -1304,15 +1320,15 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 			}
 
 			s._alpn_size = copy(s._alpn[:], p.alpn)
-			s._peer_identity = server_handshake_peer_identity(&s._engine)
-			s._resumed = server_handshake_resumed(&s._engine)
-			if engine_server_handshake_accept(&s._engine, event.id) != nil {
+			s._peer_identity = server_handshake_peer_identity(s._engine)
+			s._resumed = server_handshake_resumed(s._engine)
+			if engine_server_handshake_accept(s._engine, event.id) != nil {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Invalid_Event)
 				return
 			}
 
 			server_async_application_install(s, .Read)
-			_ = engine_server_handshake_destroy(&s._engine)
+			server_async_engine_end(s)
 			server_async_handshake_buffers_give(s)
 			s._phase = .Established
 			s._ccs_allowed = false
@@ -1351,7 +1367,7 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 
 			level := Server_Handshake_Level.Initial
 
-			if kind == .Application_Data && s._early_skip && server_retry_active(&s._engine) {
+			if kind == .Application_Data && s._early_skip && server_retry_active(s._engine) {
 				if !server_async_skip_early(s, header) {
 					return
 				}
@@ -1415,7 +1431,7 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 				return
 			}
 
-			n, _, e := engine_server_handshake_feed(&s._engine, level, body)
+			n, _, e := engine_server_handshake_feed(s._engine, level, body)
 
 			if e != nil || n != len(body) {
 				if e == nil {
@@ -1539,7 +1555,7 @@ server_async_frame :: proc(s: ^Server_Async_Conn) -> (ready: bool, framed: bool)
 
 		if h.content_type == .Application_Data {
 			if !s._read_keys &&
-			   !(s._phase == .Handshaking && s._early_skip && server_retry_active(&s._engine)) {
+			   !(s._phase == .Handshaking && s._early_skip && server_retry_active(s._engine)) {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, .No_Read_Keys)
 				return false, false
 			}
@@ -1944,7 +1960,7 @@ server_async_send_process :: proc(s: ^Server_Async_Conn) {
 
 	switch kind {
 	case .Handshake:
-		e := engine_server_handshake_accept(&s._engine, s._engine_event)
+		e := engine_server_handshake_accept(s._engine, s._engine_event)
 		s._engine_event = 0
 		if e != nil {
 			server_async_fail(s, net.Connection_Error.Protocol_Failed, e)
@@ -1988,42 +2004,35 @@ server_async_install :: proc(
 	}
 }
 
-server_async_application_secret :: proc(
+server_async_secret :: proc(
 	s: ^Server_Async_Conn,
 	direction: Server_Handshake_Direction,
-	suite: Cipher_Suite,
-	secret: []u8,
-) {
+) -> []u8 {
 	keys := server_async_keys(s)
-	schedule_load_secret(&keys.application, suite, secret, direction == .Read)
-	keys.application.is_client = false
+	secret := &keys.client_secret if direction == .Read else &keys.server_secret
+
+	return secret[:hash.DIGEST_SIZES[CIPHER_SUITE_HASH[s._cipher]]]
 }
 
 server_async_application_install :: proc(
 	s: ^Server_Async_Conn,
 	direction: Server_Handshake_Direction,
 ) {
-	keys := server_async_keys(s)
-
-	if direction == .Read {
-		update_connection_aead(&keys.application, true, false)
-		record_protection_init(&keys.read, &keys.application.client_aead)
-		s._read_keys = true
-	} else {
-		update_connection_aead(&keys.application, false, false)
-		record_protection_init(&keys.write, &keys.application.server_aead)
-		s._write_keys = true
-	}
+	server_async_install(s, direction, s._cipher, server_async_secret(s, direction))
 }
 
 server_async_rotate :: proc(s: ^Server_Async_Conn, direction: Server_Handshake_Direction) {
 	keys := server_async_keys(s)
-	update_connection_secret(&keys.application, direction == .Write)
+	protection := &keys.read if direction == .Read else &keys.write
+	secret := server_async_secret(s, direction)
+	renewed := protection.gen + 1
+
+	schedule_expand(CIPHER_SUITE_HASH[s._cipher], secret, "traffic upd", nil, secret)
+	record_protection_init(protection, s._cipher, secret)
+	protection.gen = renewed
+
 	if direction == .Read {
-		record_protection_init(&keys.read, &keys.application.client_aead)
 		s._peer_rekey_requested = false
-	} else {
-		record_protection_init(&keys.write, &keys.application.server_aead)
 	}
 }
 
@@ -2196,10 +2205,8 @@ server_async_record_kind :: proc(
 		if body[1] == 0 {
 			s._peer_closed = true
 			record_protection_clear(&server_async_keys(s).read)
-			crypto.zero_explicit(
-				&server_async_keys(s).application.client_secret,
-				size_of(server_async_keys(s).application.client_secret),
-			)
+			secret := server_async_secret(s, .Read)
+			crypto.zero_explicit(raw_data(secret), len(secret))
 		} else if body[1] != 90 {
 			server_async_fail(
 				s,

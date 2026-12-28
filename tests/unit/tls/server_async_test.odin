@@ -2,6 +2,7 @@ package tls
 
 import "core:bytes"
 import "core:crypto/aead"
+import "core:crypto/hash"
 import "core:crypto/x25519"
 import "core:crypto/x509"
 import "core:fmt"
@@ -600,6 +601,82 @@ server_async_keys_live_in_the_callers_storage :: proc(t: ^testing.T) {
 }
 
 @(test)
+server_async_holds_its_handshake_only_until_it_is_over :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	keys: Server_Async_Keys
+	config := Server_Async_Config {
+		keys = &keys,
+	}
+	peer, receiver, _ := tcp_test_establish(t, &s, &stream, &a, store, config = config)
+	testing.expect(t, s._engine == nil, "the handshake is still held")
+	testing.expect_value(t, a.live, 0)
+	testing.expect_value(t, server_async_stats(&s).live_bytes, 0)
+	testing.expect(t, server_async_stats(&s).engine.allocation_attempts > 0, "its figures are kept")
+	testing.expect_value(t, size_of(keys), 2 * size_of(Record_Protection) + 2 * MAX_TRANSCRIPT_HASH_SIZE)
+
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	at := len(stream.output)
+	testing.expect_value(t, net.async_write(server_async_connection(&s), &op, []u8{1, 2, 3}), nil)
+	tcp_test_run(&stream)
+	plain: [64]u8
+	_, body, error := engine_record_open(&receiver, plain[:], stream.output[at:])
+	testing.expect_value(t, error, nil)
+	testing.expect_value(t, string(body), "\x01\x02\x03")
+	buffer: [4]u8
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	tcp_test_record(&stream, &peer, .Application_Data, []u8{4, 5})
+	tcp_test_run(&stream)
+	testing.expect_value(t, string(buffer[:r.count]), "\x04\x05")
+	tcp_test_close(t, &s, &stream, &a)
+	testing.expect(t, mem.check_zero_ptr(&keys, size_of(keys)), "the keys are wiped at the end")
+}
+
+@(test)
+server_async_renews_its_keys_with_every_suite :: proc(t: ^testing.T) {
+	for suite in ([]Cipher_Suite{.TLS_AES_128_GCM_SHA256, .TLS_AES_256_GCM_SHA384, .TLS_CHACHA20_POLY1305_SHA256}) {
+		keys: Server_Async_Keys
+		s := Server_Async_Conn {
+			_cipher    = suite,
+			_key_grant = mem.ptr_to_bytes(&keys),
+		}
+		algorithm := CIPHER_SUITE_HASH[suite]
+		size := hash.DIGEST_SIZES[algorithm]
+		expected: [2][64]u8
+		for direction, i in ([]Server_Handshake_Direction{.Read, .Write}) {
+			for &b, at in expected[i][:size] do b = u8(at + 7 * i)
+			testing.expect_value(t, copy(server_async_secret(&s, direction), expected[i][:size]), size)
+			server_async_application_install(&s, direction)
+		}
+		testing.expect(t, s._read_keys && s._write_keys)
+		for round in 1 ..= 3 {
+			for direction, i in ([]Server_Handshake_Direction{.Read, .Write}) {
+				protection := &keys.read if direction == .Read else &keys.write
+				peer: Record_Protection
+				record_protection_init(&peer, suite, expected[i][:size])
+				wire, plain: [64]u8
+				n, sealed := engine_record_seal(&peer, wire[:], .Application_Data, []u8{1, 2, u8(round)})
+				testing.expect_value(t, sealed, nil)
+				_, body, opened := engine_record_open(protection, plain[:], wire[:n])
+				testing.expectf(t, opened == nil, "%v %v, renewed %d times: %v", suite, direction, round - 1, opened)
+				testing.expect_value(t, len(body), 3)
+				testing.expect_value(t, protection.gen, u64(round))
+				schedule_expand(algorithm, expected[i][:size], "traffic upd", nil, expected[i][:size])
+				server_async_rotate(&s, direction)
+				testing.expect_value(t, protection.seq, 0)
+			}
+		}
+	}
+}
+
+@(test)
 server_async_initialization_size_and_deferred_close :: proc(t: ^testing.T) {
 	fmt.printf(
 		"async server owner=%d keys=%d record wire=%d default budget=%d\n",
@@ -1034,7 +1111,7 @@ server_async_protocol_truncation_close_and_post_handshake_failure :: proc(t: ^te
 server_async_allocation_failure_and_handshake_cancel :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
 	defer certificate_destroy(store)
-	for point in 1 ..= 6 {
+	for point in 1 ..= 7 {
 		for fault in 0 ..< 4 {
 			stream: TCP_Test_Stream
 			defer tcp_test_destroy(&stream)
@@ -1061,7 +1138,7 @@ server_async_allocation_failure_and_handshake_cancel :: proc(t: ^testing.T) {
 			}
 			engine_server_async_handshake(&s, &op)
 			tcp_test_run(&stream)
-			if point == 6 && r.calls == 0 {
+			if point == 7 && r.calls == 0 {
 				secret: [32]u8
 				copy(secret[:], s._engine._flight.client_handshake_secret[:32])
 				key, iv := traffic_key_iv(secret)
@@ -1139,7 +1216,7 @@ server_async_handshake_policy_budget_deadline_and_bad_finished :: proc(t: ^testi
 		}
 		if mode == 3 {
 			testing.expect_value(t, server_async_stats(&s).engine.allocation_attempts, 0)
-			testing.expect_value(t, a.calls, 1)
+			testing.expect_value(t, a.calls, 2)
 			testing.expect_value(t, string(stream.output[:]), "\x15\x03\x03\x00\x02\x02\x16")
 		}
 		tcp_test_clean(t, &s, &a)
@@ -1282,6 +1359,7 @@ server_async_key_usage_reservation_and_control_caps :: proc(t: ^testing.T) {
 
 @(test)
 server_async_maximum_retry_budget_is_charged_and_erased :: proc(t: ^testing.T) {
+	PEAK :: 166_410 + size_of(Server_Handshake)
 	store := flight_test_store(t)
 	defer certificate_destroy(store)
 	first, second: [65536]u8
@@ -1298,7 +1376,7 @@ server_async_maximum_retry_budget_is_charged_and_erased :: proc(t: ^testing.T) {
 		s: Server_Async_Conn
 		config: Server_Async_Config
 		if limited {
-			config.max_owned_bytes = 166409
+			config.max_owned_bytes = PEAK - 1
 		}
 		tcp_test_init(t, &s, &stream, &a, store, config)
 		for at := 0;
@@ -1319,9 +1397,9 @@ server_async_maximum_retry_budget_is_charged_and_erased :: proc(t: ^testing.T) {
 		if limited {
 			testing.expect_value(t, r.calls, 1)
 			testing.expect(t, r.error != nil)
-			testing.expect(t, server_async_stats(&s).peak_bytes <= 166409)
+			testing.expect(t, server_async_stats(&s).peak_bytes < PEAK)
 		} else {
-			testing.expect_value(t, server_async_stats(&s).peak_bytes, 166410)
+			testing.expect_value(t, server_async_stats(&s).peak_bytes, PEAK)
 			fmt.printf(
 				"async server max retry+record buffers=%d accepted bytes; owner=%d\n",
 				server_async_stats(&s).peak_bytes,
@@ -1521,7 +1599,7 @@ server_async_takes_tickets_without_their_early_data :: proc(t: ^testing.T) {
 	if s._self == nil {
 		return
 	}
-	taken := s._engine._config.tickets
+	taken := s._config.handshake.tickets
 	testing.expect(t, taken != nil && taken != &tickets)
 	testing.expect(t, taken.keys == &keys)
 	testing.expect_value(t, taken.lifetime, time.Hour)
