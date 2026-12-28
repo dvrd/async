@@ -1,6 +1,7 @@
 package http2
 
 import rt "base:runtime"
+import "core:math/rand"
 import "core:mem"
 import "shared:async/owned"
 import "shared:async/budget"
@@ -2458,7 +2459,7 @@ h2_lifecycle_counts_streams_awaiting_their_reap_without_visiting_them :: proc(t:
 	idle := connection_lifecycle(&c, 64)
 	testing.expect_value(t, idle.work_used, u32(len(handles)))
 	testing.expect_value(t, idle.status, Status.Ready)
-	testing.expect(t, s._send.wake, "the work wakes the output")
+	testing.expect(t, !s._send.wake, "a stream that waits for its reap does not wake the output")
 	testing.expect_value(t, s._lifecycle.cursor_id, u32(0))
 	budgeted := connection_lifecycle(&c, 4)
 	testing.expect_value(t, budgeted.work_used, u32(4))
@@ -3015,4 +3016,490 @@ h2_lifetime_pool_on_its_own_takes_pairs_as_it_needs_them_and_outlives_its_connec
 	}
 	resources_destroy(&resources)
 	testing.expect_value(t, track.current_memory_allocated, 0)
+}
+
+barrier_connection :: proc(t: ^testing.T, c: ^Connection, recorder: ^Event_Recorder, requests, pings: int) -> [4]Stream_Handle {
+	limits := DEFAULT_LIMITS
+	limits.pending_pings, limits.pending_settings = pings, 1
+	assert(connection_init(c, {role = .Server, limits = limits, initial_stream_capacity = 8}, {}, rt.heap_allocator()) == nil)
+	recorder_attach(c, recorder)
+	capture: Test_Receive_Capture
+	wire: Test_Receive_Wire
+	test_receive_preface(&wire, .Server)
+	test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
+	for i in 0 ..< requests {
+		test_receive_frame(&wire, 1, FLAG_END_HEADERS, u32(2 * i + 1), []u8{0x83, 0x87, 0x84, 0x01, 1, 'h'})
+	}
+	assert(test_receive_drive(t, c, &capture, wire.bytes[:wire.n], 64).error == nil)
+	handles: [4]Stream_Handle
+	for i in 0 ..< requests {
+		found: bool
+		handles[i], found = stream_map_find(&c._state._streams, u32(2 * i + 1))
+		assert(found)
+	}
+	_, settings := connection_submit_settings(c, nil)
+	assert(settings == nil)
+	_ = test_receive_output(c, &capture)
+	return handles
+}
+
+barrier_connection_end :: proc(c: ^Connection, recorder: ^Event_Recorder) {
+	_ = connection_abort(c)
+	for _ in 0 ..< 64 do _ = connection_lifecycle(c, 1000)
+	assert(connection_destroy(c) == nil)
+	recorder_destroy(recorder)
+}
+
+@(test)
+h2_a_round_goes_past_a_stream_that_waits :: proc(t: ^testing.T) {
+	c: Connection
+	recorder: Event_Recorder
+	capture: Test_Receive_Capture
+	handles := barrier_connection(t, &c, &recorder, 2, 1)
+	defer barrier_connection_end(&c, &recorder)
+	_, ping := connection_submit_ping(&c)
+	assert(ping == nil)
+	_ = test_receive_output(&c, &capture)
+
+	for handle in handles[:2] {
+		assert(connection_reset(&c, handle, .Cancel) == nil)
+		result := connection_lifecycle(&c, 64)
+		testing.expect_value(t, result.error, nil)
+		testing.expect_value(t, result.status, Status.Backpressure)
+		testing.expect_value(t, result.reason, Backpressure_Reason.Control)
+		_ = test_receive_output(&c, &capture)
+		testing.expect_value(t, test_lifecycle_frames(&capture, 3, handle.stream_id), 1)
+	}
+}
+
+@(test)
+h2_a_round_that_moves_nothing_reports_no_work :: proc(t: ^testing.T) {
+	c: Connection
+	recorder: Event_Recorder
+	capture: Test_Receive_Capture
+	handles := barrier_connection(t, &c, &recorder, 3, 1)
+	defer barrier_connection_end(&c, &recorder)
+
+	#reverse for handle in handles[:3] {
+		assert(connection_reset(&c, handle, .Cancel) == nil)
+		for _ in 0 ..< 16 {
+			if connection_lifecycle(&c, 64).status != .Yield do break
+		}
+		_ = test_receive_output(&c, &capture)
+	}
+
+	testing.expect(t, receive_runtime(c._state, handles[2])._lifecycle.reset.barrier_queued, "the first reset has the slot")
+	testing.expect(t, !receive_runtime(c._state, handles[0])._lifecycle.reset.barrier_queued, "the last one waits")
+
+	for _ in 0 ..< 3 {
+		c._state._send.wake = false
+		life := connection_lifecycle(&c, 64)
+		testing.expect_value(t, life.status, Status.Backpressure)
+		testing.expect_value(t, life.work_used, u32(0))
+		testing.expect(t, !c._state._send.wake, "nothing moved, nothing to send")
+		fed := connection_feed(&c, nil, 64)
+		testing.expect_value(t, fed.status, Status.Backpressure)
+		testing.expect_value(t, fed.reason, Backpressure_Reason.Control)
+		testing.expect_value(t, fed.work_used, u32(0))
+	}
+}
+
+@(test)
+h2_a_round_takes_what_an_event_started :: proc(t: ^testing.T) {
+	Host :: struct {
+		c:    ^Connection,
+		next: Stream_Handle,
+	}
+	c: Connection
+	recorder: Event_Recorder
+	capture: Test_Receive_Capture
+	handles := barrier_connection(t, &c, &recorder, 2, 1)
+	defer barrier_connection_end(&c, &recorder)
+	_, ping := connection_submit_ping(&c)
+	assert(ping == nil)
+	_ = test_receive_output(&c, &capture)
+	host := Host{ &c, handles[1] }
+	assert(connection_sink(&c, proc(user: rawptr, event: ^Event_Payload) {
+		host := cast(^Host)user
+		if reset, ok := event.(Reset_Event); ok && reset.stream != host.next {
+			assert(connection_reset(host.c, host.next, .Cancel) == nil)
+		}
+	}, &host) == nil)
+
+	assert(connection_reset(&c, handles[0], .Cancel) == nil)
+	first := connection_lifecycle(&c, 64)
+	testing.expect_value(t, first.status, Status.Backpressure)
+	_ = test_receive_output(&c, &capture)
+	testing.expect_value(t, test_lifecycle_frames(&capture, 3, handles[1].stream_id), 1)
+	testing.expect_value(t, connection_lifecycle(&c, 64).work_used, u32(0))
+}
+
+@(test)
+h2_a_released_hold_is_work :: proc(t: ^testing.T) {
+	c: Connection
+	recorder: Event_Recorder
+	capture: Test_Receive_Capture
+	handles := barrier_connection(t, &c, &recorder, 1, 1)
+	defer barrier_connection_end(&c, &recorder)
+	_, ping := connection_submit_ping(&c)
+	assert(ping == nil)
+	_ = test_receive_output(&c, &capture)
+	assert(connection_reset(&c, handles[0], .Cancel) == nil)
+	submission := &c._state._output._submission
+	testing.expect_value(t, submission._mandatory_holds, 1)
+	testing.expect(t, connection_frame_refused(&c), "a reset on its way holds other frames back")
+
+	for _ in 0 ..< 32 {
+		held := submission._mandatory_holds
+		result := connection_lifecycle(&c, 1)
+		_ = test_receive_output(&c, &capture)
+		if submission._mandatory_holds < held {
+			testing.expect_value(t, result.work_used, u32(1))
+			break
+		}
+	}
+
+	testing.expect_value(t, submission._mandatory_holds, 0)
+	testing.expect(t, !receive_runtime(c._state, handles[0])._lifecycle.reset.barrier_queued, "without a barrier")
+	testing.expect(t, !connection_frame_refused(&c), "frames are taken again")
+}
+
+@(test)
+h2_a_faulty_frame_waits_for_room_for_its_reset :: proc(t: ^testing.T) {
+	c: Connection
+	recorder: Event_Recorder
+	capture: Test_Receive_Capture
+	_ = barrier_connection(t, &c, &recorder, 1, 1)
+	defer barrier_connection_end(&c, &recorder)
+	payload: [8]u8
+	for control_enqueue_state(c._state, { length = 8, kind = .Ping }, payload[:]) == nil {}
+	wire: Test_Receive_Wire
+	test_receive_frame(&wire, 8, 0, 1, []u8{ 0, 0, 0, 0 })
+	faulty := wire.n
+	test_receive_frame(&wire, 6, 0, 0, payload[:])
+
+	fed := connection_feed(&c, wire.bytes[:wire.n], 1000)
+	testing.expect_value(t, fed.status, Status.Backpressure)
+	testing.expect_value(t, fed.reason, Backpressure_Reason.Control)
+	testing.expect_value(t, fed.consumed, faulty)
+	_ = test_receive_output(&c, &capture)
+	rest := wire.bytes[faulty:wire.n]
+
+	for _ in 0 ..< 4 {
+		fed = connection_feed(&c, rest, 1000)
+		testing.expect_value(t, fed.error, nil)
+		rest = rest[fed.consumed:]
+		_ = test_receive_output(&c, &capture)
+	}
+
+	testing.expect_value(t, len(rest), 0)
+	testing.expect_value(t, test_lifecycle_frames(&capture, 3, 1), 1)
+}
+
+@(test)
+h2_a_faulty_frame_does_not_wait_for_a_barrier_slot :: proc(t: ^testing.T) {
+	for work in ([2]u32{ 1, 64 }) {
+		faulty_frame_before_acknowledgements(t, work)
+	}
+}
+
+faulty_frame_before_acknowledgements :: proc(t: ^testing.T, work: u32) {
+	c: Connection
+	recorder: Event_Recorder
+	capture: Test_Receive_Capture
+	_ = barrier_connection(t, &c, &recorder, 1, 1)
+	defer barrier_connection_end(&c, &recorder)
+	token, ping := connection_submit_ping(&c)
+	assert(ping == nil)
+	_ = test_receive_output(&c, &capture)
+	wire: Test_Receive_Wire
+	test_receive_frame(&wire, 8, 0, 1, []u8{0, 0, 0, 0})
+	test_receive_frame(&wire, 6, FLAG_ACK, 0, token.opaque[:])
+	test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
+	at := 0
+
+	for _ in 0 ..< 200 {
+		fed := connection_feed(&c, wire.bytes[at:wire.n], 1)
+		assert(fed.error == nil)
+		at += fed.consumed
+		_ = connection_lifecycle(&c, work)
+		_ = test_receive_output(&c, &capture)
+	}
+
+	testing.expect_value(t, at, wire.n)
+	testing.expect_value(t, test_lifecycle_frames(&capture, 3, 1), 1)
+}
+
+ROUND_SEED :: 0x5eed_0f_0ff1ce
+ROUND_SCRIPTS :: 1500
+ROUND_STEPS :: 80
+ROUND_TURNS :: 1000
+
+Round_Peer :: struct {
+	c:         Connection,
+	generator: rt.Random_Generator,
+	input:     [dynamic]u8,
+	fed:       int,
+	output:    [dynamic]u8,
+	acks:      [dynamic]u8,
+	last_id:   u32,
+	live:      [dynamic]Stream_Handle,
+	reap:      [dynamic]Stream_Handle,
+	unread:    [dynamic]Stream_Handle,
+	bodies:    [dynamic]Stream_Handle,
+	failed:    bool,
+}
+
+round_sink :: proc(user: rawptr, event: ^Event_Payload) {
+	p := cast(^Round_Peer)user
+
+	#partial switch value in event {
+	case Headers_Event:
+		append(&p.live, value.stream)
+		append(&p.reap, value.stream)
+	case Data_Event:
+		append(&p.unread, value.stream)
+	case Terminal_Event:
+		p.failed = true
+	}
+}
+
+round_pick :: proc(p: ^Round_Peer, n: int) -> int {
+	return int(rand.uint32(p.generator) % u32(n))
+}
+
+round_send :: proc(p: ^Round_Peer, kind, flags: u8, id: u32, payload: []u8) {
+	append(&p.input, 0, 0, u8(len(payload)), kind, flags, 0, 0, u8(id >> 8), u8(id))
+	append(&p.input, ..payload)
+}
+
+round_read :: proc(p: ^Round_Peer, pieces: int) {
+	for _ in 0 ..< pieces {
+		view, ok := connection_output_front(&p.c)
+		if !ok do break
+		append(&p.output, ..view.bytes)
+		assert(connection_output_advance(&p.c, view.token, len(view.bytes)) == nil)
+	}
+
+	for len(p.output) >= 9 {
+		size := int(p.output[1]) << 8 | int(p.output[2])
+		if len(p.output) < 9 + size do break
+		kind, flags, body := p.output[3], p.output[4], p.output[9:][:size]
+
+		switch {
+		case kind == 0 && size > 0:
+			append(&p.acks, 0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0, u8(size))
+			append(&p.acks, 0, 0, 4, 8, 0, 0, 0, p.output[7], p.output[8], 0, 0, 0, u8(size))
+		case (kind == 4 || kind == 6) && flags & FLAG_ACK == 0:
+			append(&p.acks, 0, 0, u8(size if kind == 6 else 0), kind, FLAG_ACK, 0, 0, 0, 0)
+			if kind == 6 do append(&p.acks, ..body)
+		}
+
+		remove_range(&p.output, 0, 9 + size)
+	}
+}
+
+round_acknowledge :: proc(p: ^Round_Peer, all: bool) {
+	n := len(p.acks)
+	if n > 0 && !all {
+		n = 9 + int(p.acks[2])
+	}
+	append(&p.input, ..p.acks[:n])
+	remove_range(&p.acks, 0, n)
+}
+
+round_answer :: proc(p: ^Round_Peer, at: int, reset: bool) {
+	stream := p.live[at]
+	if reset {
+		if connection_reset(&p.c, stream, .Cancel) == nil {
+			unordered_remove(&p.live, at)
+		}
+		return
+	}
+	fields := [1]hpack.Field{{":status", "200", false}}
+	refused := connection_frame_refused(&p.c)
+	body := round_pick(p, 2) == 0
+	error := connection_send_headers(&p.c, stream, fields[:], !body)
+	if refused {
+		assert(error != nil, "the engine takes a frame it said it refuses")
+		return
+	}
+	assert(error != HTTP2_Error.Limit_Exceeded, "the engine refuses a frame it said it takes")
+	unordered_remove(&p.live, at)
+	if body && error == nil {
+		append(&p.bodies, stream)
+	}
+}
+
+round_body :: proc(p: ^Round_Peer, at: int, end: bool) {
+	stream := p.bodies[at]
+	chunk, _ := owned.copy_bounded(make([]u8, 1 + round_pick(p, 60), context.temp_allocator), 60, rt.heap_allocator())
+	error := connection_send_data(&p.c, stream, &chunk, end)
+	if error != nil do owned.destroy(&chunk)
+	if end && error == nil || error != nil && error != HTTP2_Error.Limit_Exceeded {
+		unordered_remove(&p.bodies, at)
+	}
+}
+
+round_step :: proc(p: ^Round_Peer) {
+	switch round_pick(p, 14) {
+	case 0, 1, 2:
+		p.last_id += 2 if p.last_id > 0 else 1
+		flags := FLAG_END_HEADERS | (FLAG_END_STREAM if round_pick(p, 2) == 0 else 0)
+		round_send(p, 1, flags, p.last_id, {0x83, 0x87, 0x84, 0x01, 1, 'h'})
+	case 3:
+		if len(p.live) > 0 {
+			stream := p.live[round_pick(p, len(p.live))]
+			info, open := stream_map_get(&p.c._state._streams, stream)
+			if open && info.state == .Open && p.fed == len(p.input) {
+				round_send(p, 0, FLAG_END_STREAM if round_pick(p, 2) == 0 else 0, stream.stream_id, {1, 2, 3, 4, 5, 6})
+			}
+		}
+	case 4:
+		if len(p.live) > 0 {
+			round_send(p, 8, 0, p.live[round_pick(p, len(p.live))].stream_id, {0, 0, 0, 0})
+		}
+	case 5:
+		if len(p.live) > 0 {
+			round_send(p, 3, 0, p.live[round_pick(p, len(p.live))].stream_id, {0, 0, 0, 8})
+		}
+	case 6:
+		round_send(p, 6, 0, 0, {1, 2, 3, 4, 5, 6, 7, 8})
+	case 7:
+		round_read(p, 1 + round_pick(p, 6))
+	case 8:
+		round_acknowledge(p, round_pick(p, 2) == 0)
+	case 9, 10:
+		if len(p.live) > 0 {
+			round_answer(p, round_pick(p, len(p.live)), round_pick(p, 2) == 0)
+		}
+	case 11:
+		if len(p.unread) > 0 {
+			_ = connection_read_drop(&p.c, pop(&p.unread))
+		}
+	case 12, 13:
+		if len(p.bodies) > 0 {
+			round_body(p, round_pick(p, len(p.bodies)), round_pick(p, 3) == 0)
+		}
+	}
+}
+
+round_turn :: proc(p: ^Round_Peer, arrived: int) -> string {
+	WORK :: [3]u32{1, 7, 64}
+	works := WORK
+	work := works[round_pick(p, len(works))]
+	_ = connection_unproductive_refill(&p.c, 1000)
+
+	for _ in 0 ..< ROUND_TURNS {
+		before, _ := connection_output_status(&p.c)
+		fed := connection_feed(&p.c, p.input[p.fed:arrived], work)
+		p.fed += fed.consumed
+		flushed := connection_flush(&p.c, work)
+		life := connection_lifecycle(&p.c, work)
+		again := fed.consumed > 0 || fed.status == .Yield && fed.work_used > 0
+		again ||= flushed.status == .Yield || life.status == .Yield
+		again ||= fed.status == .Backpressure && fed.reason == .Metadata && connection_refuse_growth(&p.c)
+
+		for i := 0; i < len(p.reap); {
+			if connection_reap(&p.c, p.reap[i]) == nil {
+				unordered_remove(&p.reap, i)
+				again = true
+				continue
+			}
+			i += 1
+		}
+
+		after, _ := connection_output_status(&p.c)
+		if again || after.count != before.count || after.queued != before.queued {
+			continue
+		}
+		if connection_frame_refused(&p.c) && after.count == 0 {
+			return "frames are refused with nothing to write"
+		}
+		if connection_lifecycle(&p.c, 1000).work_used > u32(p.c._state._streams._off_sweep) {
+			return "the engine waits with work left"
+		}
+		return ""
+	}
+
+	return "the engine asks for another turn without end"
+}
+
+round_script :: proc(t: ^testing.T, p: ^Round_Peer, script: int) -> bool {
+	limits := DEFAULT_LIMITS
+	limits.streams, limits.reserved_streams = 8, 0
+	limits.control_frames = 3 + round_pick(p, 6)
+	limits.data_frame_min_bytes = 1
+	limits.pending_settings, limits.pending_pings = 1 + round_pick(p, 2), 1 + round_pick(p, 2)
+	assert(connection_init(&p.c, {role = .Server, limits = limits, initial_stream_capacity = 16}, {}, rt.heap_allocator()) == nil)
+	defer {
+		_ = connection_abort(&p.c)
+		for _ in 0 ..< 64 do _ = connection_lifecycle(&p.c, 1000)
+		assert(connection_destroy(&p.c) == nil)
+	}
+	assert(connection_sink(&p.c, round_sink, p) == nil)
+	append(&p.input, CLIENT_PREFACE)
+	round_send(p, 4, 0, 0, {0, 4, 0, 0, 0, 40})
+
+	for step in 0 ..< ROUND_STEPS {
+		round_step(p)
+		left := len(p.input) - p.fed
+		arrived := p.fed + (left if round_pick(p, 3) > 0 else round_pick(p, left + 1))
+		if wrong := round_turn(p, arrived); !testing.expectf(t, wrong == "", "script %d, step %d: %s", script, step, wrong) {
+			return false
+		}
+		if !testing.expectf(t, !p.failed, "script %d: the connection failed at step %d: %v", script, step, p.c._state._inbound._terminal) {
+			return false
+		}
+	}
+
+	for _ in 0 ..< 64 {
+		for i := len(p.bodies) - 1; i >= 0; i -= 1 do round_body(p, i, true)
+		for stream in p.reap {
+			info, open := stream_map_get(&p.c._state._streams, stream)
+			sent, _ := connection_stream_output(&p.c, stream)
+			if open && info.state != .Closed && sent.chunks == 0 && !sent.end do _ = connection_reset(&p.c, stream, .No_Error)
+		}
+		for len(p.unread) > 0 do _ = connection_read_drop(&p.c, pop(&p.unread))
+		round_read(p, 1000)
+		round_acknowledge(p, true)
+		if wrong := round_turn(p, len(p.input)); !testing.expectf(t, wrong == "", "script %d, at the end: %s", script, wrong) {
+			return false
+		}
+	}
+
+	s := p.c._state
+	return testing.expectf(
+		t,
+		!p.failed && s._streams._occupied == 0 && s._lifecycle.pending_commands == 0 && s._output._submission._mandatory_holds == 0,
+		"script %d: %d streams, %d commands and %d holds are left once the peer has read and acknowledged everything",
+		script,
+		s._streams._occupied,
+		s._lifecycle.pending_commands,
+		s._output._submission._mandatory_holds,
+	)
+}
+
+@(test)
+h2_every_round_ends_and_leaves_nothing_behind :: proc(t: ^testing.T) {
+	state := rand.create(ROUND_SEED)
+	heap := rt.heap_allocator()
+
+	for script in 0 ..< ROUND_SCRIPTS {
+		p := new(Round_Peer, heap)
+		p.generator = rand.default_random_generator(&state)
+		p.input.allocator, p.output.allocator, p.acks.allocator = heap, heap, heap
+		p.live.allocator, p.reap.allocator = heap, heap
+		p.unread.allocator, p.bodies.allocator = heap, heap
+		held := round_script(t, p, script)
+		delete(p.input)
+		delete(p.output)
+		delete(p.acks)
+		delete(p.live)
+		delete(p.reap)
+		delete(p.unread)
+		delete(p.bodies)
+		free(p, heap)
+		if !held do return
+	}
 }

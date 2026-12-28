@@ -731,18 +731,14 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 	}
 
 	if info.grace && !reset.barrier_queued {
-		if error := lifecycle_hold(s, runtime); error != nil {
-			return { status = .Backpressure, reason = .Control }
-		}
+		released := u32(life.mandatory_hold)
+		lifecycle_unhold(s, runtime)
 
-		if error := lifecycle_barrier_after(s, life.close_wire_watermark); error != nil {
-			lifecycle_unhold(s, runtime)
-
-			return { status = .Backpressure, reason = .Control }
+		if lifecycle_barrier_after(s, life.close_wire_watermark) != nil {
+			return { work_used = released, status = .Backpressure, reason = .Control }
 		}
 
 		reset.barrier_queued = true
-		lifecycle_unhold(s, runtime)
 		return { work_used = 1, status = .Yield }
 	}
 
@@ -833,7 +829,13 @@ lifecycle_stream_failure :: proc(
 		return { work_used = 1, status = .Ready }
 	}
 
-	return lifecycle_reset_progress(s, handle)
+	step := lifecycle_reset_progress(s, handle)
+
+	if step.status == .Backpressure && runtime._lifecycle.reset.wire_queued {
+		step.status, step.reason = .Ready, .None
+	}
+
+	return step
 }
 
 lifecycle_stream_close_pending :: proc(s: ^Connection_State, handle: Stream_Handle) {
@@ -1142,6 +1144,20 @@ lifecycle_check_settled :: proc(s: ^Connection_State) {
 		}
 
 		assert(lifecycle_quiescent(s) == every, "quiescence disagrees with every stream's")
+	}
+}
+
+lifecycle_check_commands :: proc(s: ^Connection_State, waits: Backpressure_Reason) {
+	if waits != .None {
+		return
+	}
+
+	for number in s._streams._index[:s._streams._occupied] {
+		runtime := connection_runtime(s, number)
+		assert(
+			!runtime._lifecycle.active_command || lifecycle_parser_uses(s, runtime._handle),
+			"a closing stream waits for nothing",
+		)
 	}
 }
 
@@ -1573,6 +1589,9 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 		return { status = .Yield }
 	}
 
+	moved := s._lifecycle.cursor_id != 0
+	waits := Backpressure_Reason.None
+
 	for result.work_used < work {
 		remaining := work - result.work_used
 
@@ -1669,7 +1688,10 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 					result.status = .Yield
 				}
 
-			} else if s._lifecycle.shutdown.phase == .Draining &&
+				return result
+			}
+
+			if s._lifecycle.shutdown.phase == .Draining &&
 			   s._lifecycle.sweep_quiescent &&
 			   s._streams._active == 0 &&
 			   s._streams._reserved == 0 &&
@@ -1680,43 +1702,17 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				s._lifecycle.shutdown.phase = .Complete
 			}
 
-			waiting := 0
-
-			if block := &s._inbound._block; block._active {
-				candidates := [2]Stream_Handle{ block._input.stream, block._input.related_stream }
-
-				for candidate, i in candidates {
-					if candidate == (Stream_Handle{}) || i == 1 && candidate == candidates[0] {
-						continue
-					}
-
-					runtime := receive_runtime(s, candidate)
-
-					if runtime == nil {
-						continue
-					}
-
-					life := &runtime._lifecycle
-					settled := life.receipts_done
-
-					if life.reset.accepted {
-						settled =
-							life.reset.wire_queued &&
-							(life.reset.remote || life.reset.barrier_queued) &&
-							life.reset.event_queued
-					}
-
-					if life.active_command &&
-					   settled &&
-					   !(life.outcome.pending && !life.outcome.emitted) &&
-					   lifecycle_parser_uses(s, candidate) {
-						waiting += 1
-					}
-				}
+			if moved {
+				moved, waits = false, .None
+				continue
 			}
 
-			if s._lifecycle.pending_commands > waiting || s._lifecycle.goaway_pending {
-				result.status = .Yield
+			when ODIN_TEST {
+				lifecycle_check_commands(s, waits)
+			}
+
+			if waits != .None {
+				result.status, result.reason = .Backpressure, waits
 			}
 
 			return result
@@ -1781,7 +1777,8 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			stream_map_settle(&s._streams, handle)
 		}
 
-		result.work_used += max(u32(1), step.work_used)
+		result.work_used += step.work_used
+		moved ||= step.work_used > 0
 
 		if step.error != nil {
 			result.error, result.scope = step.error, step.scope
@@ -1794,9 +1791,12 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 		}
 
 		if step.status == .Backpressure {
-			result.status = step.status
-			result.reason = step.reason
-			return result
+			if s._sink._pending != nil {
+				result.status, result.reason = step.status, step.reason
+				return result
+			}
+
+			waits = step.reason
 		}
 	}
 
@@ -1832,7 +1832,6 @@ connection_lifecycle :: proc(c: ^Connection, work: u32 = 0) -> Lifecycle_Result 
 
 		if step.error != nil { break }
 		if step.work_used >= budget { break }
-		if step.status == .Backpressure && step.reason != .Events { break }
 
 		more := lifecycle_step(s, budget - step.work_used)
 		more.work_used += step.work_used
@@ -1841,7 +1840,7 @@ connection_lifecycle :: proc(c: ^Connection, work: u32 = 0) -> Lifecycle_Result 
 
 	used := min(step.work_used + retired + u32(s._streams._off_sweep), budget)
 
-	if used > 0 {
+	if step.work_used > 0 || retired > 0 {
 		s._send.wake = true
 	}
 

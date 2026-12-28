@@ -6387,3 +6387,67 @@ h2_output_queue_grows_while_a_part_of_it_is_written :: proc(t: ^testing.T) {
 	testing.expect_value(t, output._places, OUTPUT_SEGMENT_FRAMES)
 	testing.expect_value(t, connection_destroy(&c), Error{})
 }
+
+@(test)
+h2_frame_refused_follows_the_queue_and_the_holds :: proc(t: ^testing.T) {
+	c: Connection
+	testing.expect(t, !connection_frame_refused(&c), "no connection, no answer")
+	config := connection_fixture_config(.Server)
+	limits, _ := config.limits.?
+	limits.control_frames = 2 * OUTPUT_SEGMENT_FRAMES
+	config.limits = limits
+	assert(connection_init(&c, config, {}, context.allocator) == nil)
+	defer assert(connection_destroy(&c) == nil)
+	payload: [8]u8
+
+	for control_enqueue_state(c._state, {length = 8, kind = .Ping}, payload[:]) == nil {
+		testing.expect_value(t, connection_frame_refused(&c), c._state._output._count == limits.control_frames)
+	}
+
+	testing.expect(t, connection_frame_refused(&c), "a full queue takes no frame")
+	view, _ := connection_output_front(&c)
+	assert(connection_output_advance(&c, view.token, len(view.bytes)) == nil)
+	testing.expect(t, !connection_frame_refused(&c), "a frame left the queue")
+	assert(control_mandatory_acquire(c._state) == nil)
+	testing.expect(t, connection_frame_refused(&c), "a hold keeps frames back")
+	control_mandatory_release(c._state)
+	testing.expect(t, !connection_frame_refused(&c))
+	assert(control_mandatory_acquire(c._state) == nil)
+	assert(connection_abort(&c) == nil)
+	testing.expect(t, !connection_frame_refused(&c), "an ended connection refuses for another reason")
+	control_mandatory_release(c._state)
+}
+
+@(test)
+h2_credit_without_room_in_the_queue_is_no_work :: proc(t: ^testing.T) {
+	c: Connection
+	config := connection_fixture_config(.Server)
+	limits, _ := config.limits.?
+	limits.control_frames = 2 * OUTPUT_SEGMENT_FRAMES
+	config.limits = limits
+	assert(connection_init(&c, config, {}, context.allocator) == nil)
+	defer assert(connection_destroy(&c) == nil)
+	s := c._state
+	s._inbound._phase = .Header
+	payload: [8]u8
+	for control_enqueue_state(s, {length = 8, kind = .Ping}, payload[:]) == nil {}
+	s._inbound._window_raise = true
+	noted, _ := control_discard_credit(s, 1)
+	assert(noted == nil)
+
+	first := control_credit_step(s, 64)
+	testing.expect_value(t, first.status, Status.Backpressure)
+	testing.expect_value(t, first.reason, Backpressure_Reason.Control)
+	testing.expect_value(t, first.work_used, u32(1))
+
+	for _ in 0 ..< 3 {
+		again := control_credit_step(s, 64)
+		testing.expect_value(t, again.status, Status.Backpressure)
+		testing.expect_value(t, again.work_used, u32(0))
+	}
+
+	view, _ := connection_output_front(&c)
+	assert(connection_output_advance(&c, view.token, len(view.bytes)) == nil)
+	testing.expect_value(t, control_credit_step(s, 64).status, Status.Ready)
+	testing.expect(t, !control_credit_active(s), "the credit is on its way")
+}

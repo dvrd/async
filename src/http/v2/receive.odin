@@ -2189,6 +2189,19 @@ Output_Status :: struct {
 	control:  int,
 }
 
+connection_frame_refused :: proc(c: ^Connection) -> bool {
+	if !connection_valid(c) || c._busy {
+		return false
+	}
+
+	s := c._state
+
+	return(
+		s._inbound._terminal == nil &&
+		(output_control_pending(s) || !output_make_room(&s._output)) \
+	)
+}
+
 connection_output_status :: proc(c: ^Connection) -> (Output_Status, bool) {
 	if !connection_valid(c) || c._busy {
 		return {}, false
@@ -3096,9 +3109,7 @@ control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				credit := renewed - (r._window - pending)
 
 				if credit > 0 && control_window_update(s, 0, credit) != nil {
-					result.status = .Backpressure
-					result.reason = .Control
-					return result
+					return control_credit_blocked(result)
 				}
 
 				r._receive_window += credit
@@ -3136,9 +3147,7 @@ control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 					control_credit_frame(s),
 				) {
 					if control_window_update(s, tx.wire_stream_id, pending) != nil {
-						result.status = .Backpressure
-						result.reason = .Control
-						return result
+						return control_credit_blocked(result)
 					}
 
 					runtime._receive_window += pending
@@ -3162,6 +3171,11 @@ control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			return result
 		}
 	}
+}
+
+control_credit_blocked :: proc(tried: Receive_Step) -> Receive_Step {
+	assert(tried.work_used > 0)
+	return { work_used = tried.work_used - 1, status = .Backpressure, reason = .Control }
 }
 
 control_window_update :: proc(s: ^Connection_State, id: u32, octets: i64) -> Error {
