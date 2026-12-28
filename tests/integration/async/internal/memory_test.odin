@@ -257,7 +257,6 @@ pool_drain_resume :: proc(data: rawptr) -> Resume_Result {
 			append(&d.held[index], block)
 		}
 	}
-	sync.post(&d.done)
 	return .Done
 }
 
@@ -269,7 +268,11 @@ pool_drain_destroy :: proc(d: ^Pool_Drain) {
 
 pool_drain_run :: proc(t: ^testing.T, r: ^Runtime, d: ^Pool_Drain, give: bool, count := 0) -> bool {
 	d.give, d.count = give, count
-	d.task = {data = d, resume = pool_drain_resume}
+	d.task = {
+		data    = d,
+		resume  = pool_drain_resume,
+		on_done = proc(data: rawptr) { sync.post(&(cast(^Pool_Drain)data).done) },
+	}
 	if !testing.expect(t, spawn(r, &d.task) == nil, "the drain task spawned") {
 		return false
 	}
