@@ -366,7 +366,7 @@ h2_server_reports_the_engines_own_reset_by_its_cause :: proc(t: ^testing.T) {
 		s := new(H2_Server)
 		defer h2_test_server_free(s, context.allocator)
 		s._self = s
-		reap: [2]http2.Stream_Handle
+		reap: [2]u32
 		s._driver.reap = reap[:]
 		st := new(H2_Server_Stream)
 		st.server = s
@@ -3096,9 +3096,9 @@ h2_driver_remember_ends_the_connection_when_the_reap_list_cannot_grow :: proc(t:
 		allocator = mem.Allocator{coding_test_refusing_allocator, nil},
 		reap_max  = 8,
 	}
-	d.reap = make([]http2.Stream_Handle, 2)
+	d.reap = make([]u32, 2)
 	defer delete(d.reap)
-	d.reap[0], d.reap[1] = {stream_id = 1}, {stream_id = 3}
+	d.reap[0], d.reap[1] = 1, 3
 	d.reap_count = 2
 	h2_driver_remember(&d, {stream_id = 5})
 	testing.expect(t, d.failed, "the connection ends")
@@ -3250,7 +3250,7 @@ h2_sched_init :: proc(
 		pool_admit = h2_server_pool_admit,
 		pool_took = h2_server_pool_took,
 	}
-	d.reap = make([]http2.Stream_Handle, 2 * streams, heap)
+	d.reap = make([]u32, 2 * streams, heap)
 	d.reap_max = 2 * streams
 	s._config.allocator = heap
 	s._config.body_timeout = time.Hour
@@ -3476,7 +3476,7 @@ h2_server_release_does_not_remember_a_closed_stream_again :: proc(t: ^testing.T)
 	h2_server_close(s, st, true)
 	testing.expect(t, st.remembered, "remembered at the close")
 	testing.expect_value(t, d.reap_count, 1)
-	testing.expect_value(t, d.reap[0], st.handle)
+	testing.expect_value(t, d.reap[0], st.handle.stream_id)
 
 	d.reap_count = 0
 	h2_server_release(s, st)
@@ -3535,7 +3535,7 @@ h2_server_release_remembers_a_stream_the_full_list_dropped :: proc(t: ^testing.T
 	d := &s._driver
 	st := h2_sched_stream(&f, 1)
 	for i in 0 ..< d.reap_max {
-		d.reap[i] = {owner_id = 9, slot = u32(i), generation = 1, stream_id = u32(101 + 2 * i)}
+		d.reap[i] = u32(101 + 2 * i)
 	}
 	d.reap_count = d.reap_max
 	h2_server_close(s, st, true)
@@ -3545,7 +3545,7 @@ h2_server_release_remembers_a_stream_the_full_list_dropped :: proc(t: ^testing.T
 	handle := st.handle
 	h2_server_release(s, st)
 	testing.expect_value(t, d.reap_count, 1)
-	testing.expect_value(t, d.reap[0], handle)
+	testing.expect_value(t, d.reap[0], handle.stream_id)
 }
 
 @(test)
@@ -4266,7 +4266,7 @@ H2_Credit :: struct {
 	at:        int,
 	fields:    []hpack.Field,
 	names:     []u8,
-	reap:      [8]http2.Stream_Handle,
+	reap:      [8]u32,
 	streams:   [3]^H2_Server_Stream,
 	exchanges: [3]^Exchange_Body,
 }
@@ -5700,7 +5700,7 @@ h2_parked_tunnel_reset_case :: proc(t: ^testing.T, local: bool) {
 	h2_sched_pass(&f)
 	testing.expect(t, st.request.closed && st.request.reset, "the next outputs closed the request")
 	testing.expect(t, !st.pool_wait && s._pool_head != st, "which left the pool waiters")
-	testing.expect(t, d.reap_count == 1 && d.reap[0] == handle, "and only then asked for the reap")
+	testing.expect(t, d.reap_count == 1 && d.reap[0] == handle.stream_id, "and only then asked for the reap")
 
 	for _ in 0 ..< 4 {
 		_ = h2_driver_reap(d)

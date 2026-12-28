@@ -1374,7 +1374,7 @@ H2_Driver :: struct {
 	tunnels_max:                                int,
 	tunnels_stepping:                           int,
 	tunnels_released:                           ^H2_Tunnel_State,
-	reap:                                       []http2.Stream_Handle,
+	reap:                                       []u32,
 	reap_count:                                 int,
 	reap_max:                                   int,
 	idle_timeout, settings_timeout:             time.Duration,
@@ -1523,7 +1523,7 @@ h2_driver_init :: proc(
 	failed = failed || allocation != nil
 	d.tunnels_max = config.tunnels
 	d.reap_max = max(2, 2 * config.limits.streams)
-	d.reap, allocation = make([]http2.Stream_Handle, min(H2_REAP_INITIAL, d.reap_max), allocator)
+	d.reap, allocation = make([]u32, min(H2_REAP_INITIAL, d.reap_max), allocator)
 	failed = failed || allocation != nil
 	if failed {
 		h2_driver_free(d)
@@ -1786,8 +1786,8 @@ h2_driver_remember :: proc(d: ^H2_Driver, handle: http2.Stream_Handle) -> bool {
 		return false
 	}
 
-	for index in 0 ..< d.reap_count {
-		if d.reap[index] == handle {
+	for id in d.reap[:d.reap_count] {
+		if id == handle.stream_id {
 			return true
 		}
 	}
@@ -1809,7 +1809,7 @@ h2_driver_remember :: proc(d: ^H2_Driver, handle: http2.Stream_Handle) -> bool {
 	}
 
 	if d.reap_count < len(d.reap) {
-		d.reap[d.reap_count] = handle
+		d.reap[d.reap_count] = handle.stream_id
 		d.reap_count += 1
 		return true
 	}
@@ -1828,11 +1828,11 @@ h2_driver_reap :: proc(d: ^H2_Driver) -> bool {
 		kept := 0
 		released := false
 
-		for index in 0 ..< d.reap_count {
-			handle := d.reap[index]
+		for id in d.reap[:d.reap_count] {
+			handle, open := http2.connection_stream_find(&d.engine, id)
 
-			if http2.connection_reap(&d.engine, handle) == .Invalid_State {
-				d.reap[kept] = handle
+			if open && http2.connection_reap(&d.engine, handle) == .Invalid_State {
+				d.reap[kept] = id
 				kept += 1
 				continue
 			}
@@ -2044,7 +2044,7 @@ h2_server_heap_bytes :: proc(config: H2_Server_Config, tls: bool) -> int {
 	engine := h2_engine_heap_bytes(limits, slots)
 	driver := h2_heap_block(min(H2_FIELDS_INITIAL, limits.header_fields + 3) * size_of(hpack.Field))
 	driver += h2_heap_block(min(H2_NAMES_INITIAL, max(limits.header_list_bytes, 256)))
-	driver += h2_heap_block(min(H2_REAP_INITIAL, slots) * size_of(http2.Stream_Handle))
+	driver += h2_heap_block(min(H2_REAP_INITIAL, slots) * size_of(u32))
 	server := 3 * h2_heap_block(min(H2_REQUESTS_INITIAL, slots) * size_of(^H2_Server_Stream))
 	ingress := 0
 
@@ -2326,7 +2326,7 @@ h2_driver_trim :: proc(d: ^H2_Driver) {
 
 	if d.reap_count == 0 && len(d.reap) > H2_REAP_INITIAL {
 		delete(d.reap, d.allocator)
-		d.reap, _ = make([]http2.Stream_Handle, min(H2_REAP_INITIAL, d.reap_max), d.allocator)
+		d.reap, _ = make([]u32, min(H2_REAP_INITIAL, d.reap_max), d.allocator)
 	}
 
 	if d.tunnels_high == 0 && len(d.tunnels) > 0 {
@@ -2708,7 +2708,13 @@ h2_driver_finished :: proc(d: ^H2_Driver) -> bool {
 		return true
 	}
 
-	for handle in d.reap[:d.reap_count] {
+	for id in d.reap[:d.reap_count] {
+		handle, open := http2.connection_stream_find(&d.engine, id)
+
+		if !open {
+			continue
+		}
+
 		if pending, ok := http2.connection_stream_output_pending(&d.engine, handle); ok && pending {
 			return false
 		}

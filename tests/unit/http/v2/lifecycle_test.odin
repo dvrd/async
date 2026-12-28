@@ -1250,6 +1250,58 @@ h2_lifecycle :: proc(t: ^testing.T) {
 }
 
 @(test)
+h2_a_stream_is_found_by_its_number_until_it_is_reaped :: proc(t: ^testing.T) {
+	c: Connection
+	config := test_receive_config(.Client)
+	limits, _ := config.limits.?
+	limits.streams, limits.control_frames = 4, 8
+	config.limits = limits
+	assert(connection_init(&c, config, {max_stream_capacity = 4, header_sections = 1}, context.allocator) == nil)
+	defer assert(connection_destroy(&c) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
+	test_send_start(t, &c, .Client)
+	test_local_ack(t, &c)
+	fields := test_send_fields()
+	handles: [3]Stream_Handle
+
+	assert(connection_reserve_streams(&c, len(handles)) == nil)
+
+	for &handle in handles {
+		opened: Error
+		handle, opened = connection_open(&c, fields[:], true)
+		assert(opened == nil)
+	}
+
+	tape: Test_Send_Tape
+	test_send_output(t, &c, &tape)
+
+	for handle in handles {
+		found, open := connection_stream_find(&c, handle.stream_id)
+		testing.expect(t, open && found == handle)
+	}
+
+	assert(connection_reset(&c, handles[1], .Cancel) == nil)
+	capture: Test_Receive_Capture
+	test_lifecycle_pump(t, &c, &capture)
+	_, closed := connection_stream_find(&c, handles[1].stream_id)
+	testing.expect(t, closed, "a closed stream is still known")
+	assert(connection_reap(&c, handles[1]) == nil)
+
+	for id in ([]u32{handles[1].stream_id, 0, 2, 99}) {
+		_, known := connection_stream_find(&c, id)
+		testing.expectf(t, !known, "stream %d", id)
+	}
+
+	_, still := connection_stream_find(&c, handles[2].stream_id)
+	testing.expect(t, still, "the others stay")
+	nobody: Connection
+	_, any_stream := connection_stream_find(&nobody, 1)
+	testing.expect(t, !any_stream)
+}
+
+@(test)
 h2_abort_with_unconsumed_data :: proc(t: ^testing.T) {
 	c: Connection
 	recorder: Event_Recorder

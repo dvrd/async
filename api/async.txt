@@ -1817,7 +1817,7 @@ internal	H2_Driver.tunnels_high	field	int
 internal	H2_Driver.tunnels_max	field	int
 internal	H2_Driver.tunnels_stepping	field	int
 internal	H2_Driver.tunnels_released	field	^H2_Tunnel_State
-internal	H2_Driver.reap	field	[]http2.Stream_Handle
+internal	H2_Driver.reap	field	[]u32
 internal	H2_Driver.reap_count	field	int
 internal	H2_Driver.reap_max	field	int
 internal	H2_Driver.idle_timeout	field	time.Duration

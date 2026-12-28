@@ -460,6 +460,14 @@ connection_trim :: proc(c: ^Connection) -> bool {
 	return trimmed
 }
 
+connection_stream_find :: proc(c: ^Connection, id: u32) -> (Stream_Handle, bool) {
+	if !connection_valid(c) {
+		return {}, false
+	}
+
+	return stream_map_find(&c._state._streams, id)
+}
+
 connection_stats :: proc(c: ^Connection) -> (Connection_Stats, bool) {
 	if !connection_valid(c) || c._busy {
 		return {}, false
