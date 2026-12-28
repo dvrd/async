@@ -412,11 +412,6 @@ response_bytes_refuses_an_answered_or_closed_request :: proc(t: ^testing.T) {
 		_answered = true,
 	}
 	testing.expect_value(t, response_bytes(w, .OK, nil), .Wrong_Phase)
-	record = {
-		_via   = Server_H2{nil, &h2},
-		_owned = true,
-	}
-	testing.expect_value(t, response_text(w, .OK, "again"), .Wrong_Phase)
 	h1 := H1_Request{}
 	x: Exchange_Body
 	record = {
@@ -430,53 +425,57 @@ response_bytes_refuses_an_answered_or_closed_request :: proc(t: ^testing.T) {
 		_via = Server_H2{nil, &h2},
 	}
 	testing.expect_value(t, response_text(w, .OK, "late"), .Handle_Closed)
-	testing.expect(t, !record._owned && record._answer.state == .Uninitialized, "nothing was kept")
+	testing.expect(t, !record._answered && !record._inline, "nothing was kept")
 }
 
-Server_Owned_Calls :: struct {
-	calls: int,
-	owned: bool,
+Server_Counted_Calls :: struct {
+	calls:  int,
+	result: Resume_Result,
 }
 
-server_owned_handler :: proc(r: ^Server_Request, w: ^Server_Response, user: rawptr) -> Resume_Result {
-	seen := cast(^Server_Owned_Calls)user
+server_counting_handler :: proc(r: ^Server_Request, w: ^Server_Response, user: rawptr) -> Resume_Result {
+	seen := cast(^Server_Counted_Calls)user
 	seen.calls += 1
-	r._owned = seen.owned
 
-	return .Done
+	return seen.result
 }
 
 @(test)
-server_holds_a_request_it_answered :: proc(t: ^testing.T) {
-	seen := Server_Owned_Calls {
-		owned = true,
+server_does_not_call_the_handler_of_a_finished_request :: proc(t: ^testing.T) {
+	seen := Server_Counted_Calls {
+		result = .Done,
 	}
 	s := Server {
-		_handler = server_owned_handler,
+		_handler = server_counting_handler,
 		_user    = &seen,
 	}
 	h2 := H2_Request{}
 	record := Server_Request {
-		_via = Server_H2{nil, &h2},
+		_via      = Server_H2{nil, &h2},
+		_finished = true,
 	}
-	testing.expect_value(t, server_call(&s, &record), Resume_Result.Waiting)
-	testing.expect(t, record._finished, "the handler finished")
 	testing.expect_value(t, server_call(&s, &record), Resume_Result.Waiting)
 	h2.closed = true
 	testing.expect_value(t, server_call(&s, &record), Resume_Result.Done)
-	testing.expect_value(t, seen.calls, 1)
-	server_answer_release(&record)
-	testing.expect(t, !record._owned, "released")
+	testing.expect_value(t, seen.calls, 0)
 
-	seen = {}
 	h2 = {}
 	record = {
 		_via = Server_H2{nil, &h2},
 	}
 	testing.expect_value(t, server_call(&s, &record), Resume_Result.Done)
-	testing.expect(t, !record._finished, "an abandon")
+	testing.expect(t, !record._finished && seen.calls == 1, "an abandon")
+}
 
-	seen = {owned = true}
+@(test)
+server_h1_requests_end_with_their_exchange_or_their_connection :: proc(t: ^testing.T) {
+	seen := Server_Counted_Calls {
+		result = .Waiting,
+	}
+	s := Server {
+		_handler = server_counting_handler,
+		_user    = &seen,
+	}
 	x: Exchange_Body
 	conn := Server_Connection {
 		server = &s,
@@ -487,16 +486,18 @@ server_holds_a_request_it_answered :: proc(t: ^testing.T) {
 	x.state = .Producing
 	testing.expect_value(t, server_h1_handler(nil, &request, &conn), Resume_Result.Waiting)
 	conn.request._exchange = &x
-	testing.expect(t, conn.active && conn.request._finished, "held")
+	testing.expect(t, conn.active && !conn.request._closed, "held")
 	x.state = .Complete
+	seen.result = .Done
 	testing.expect_value(t, server_h1_handler(nil, &request, &conn), Resume_Result.Done)
-	testing.expect(t, !conn.active && seen.calls == 1, "released without another call")
+	testing.expect(t, !conn.active && seen.calls == 2, "the handler saw the end of its answer")
 
-	seen.calls = 0
-	x.state = .Producing
+	seen = {
+		result = .Waiting,
+	}
 	testing.expect_value(t, server_h1_handler(nil, &request, &conn), Resume_Result.Waiting)
 	server_h1_abandon(&conn)
-	testing.expect(t, !conn.active && seen.calls == 1, "released when the connection ended")
+	testing.expect(t, !conn.active && seen.calls == 2, "released when the connection ended")
 }
 
 @(test)
@@ -1334,7 +1335,7 @@ server_drain_marks_the_server_stopping :: proc(t: ^testing.T) {
 }
 
 @(test)
-server_ws_refuse_owns_only_what_it_sent :: proc(t: ^testing.T) {
+server_ws_refuse_answers_only_what_it_sent :: proc(t: ^testing.T) {
 	h2 := H2_Request {
 		allocator = context.allocator,
 	}
@@ -1344,7 +1345,7 @@ server_ws_refuse_owns_only_what_it_sent :: proc(t: ^testing.T) {
 	sent := server_ws_refuse(cast(^Server_Response)&record, {status = .Bad_Request})
 	testing.expect(t, sent != nil, "h2_respond on no server refuses the answer")
 	testing.expect_value(t, sent, Error(.Not_Initialized))
-	testing.expect(t, !record._owned, "a refusal that was not sent is not owned")
+	testing.expect(t, !record._answered, "a refusal that was not sent is no answer")
 }
 
 @(test)

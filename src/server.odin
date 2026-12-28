@@ -8,7 +8,6 @@ import "core:sys/posix"
 import "core:time"
 import "budget"
 import http_api "http"
-import owned_api "owned"
 import rt "runtime"
 import tls_api "tls"
 
@@ -107,8 +106,6 @@ Server_Request :: struct {
 	_exchange: ^Exchange_Body,
 	_ws:       ^WS_Session,
 	_ws_end:   WS_Close,
-	_answer:   Exchange_Body,
-	_owned:    bool,
 	_inline:   bool,
 	_answered: bool,
 	_finished: bool,
@@ -1190,7 +1187,7 @@ response_bytes :: proc(
 		return .Not_Initialized
 	}
 
-	if r._owned || r._answered || r._exchange != nil {
+	if r._answered || r._exchange != nil {
 		return .Wrong_Phase
 	}
 
@@ -1198,65 +1195,22 @@ response_bytes :: proc(
 		return request_failure(r) if request_reset(r) else .Handle_Closed
 	}
 
-	if via, h1 := r._via.(Server_H1); h1 {
-		fitted, error := h1_respond_bytes(via.connection, status, headers, body)
+	error := Error(.Not_Initialized)
 
-		if error != nil {
-			return error
-		}
-
-		if fitted {
-			r._answered, r._inline = true, true
-			return {}
-		}
+	switch via in r._via {
+	case Server_H1:
+		error = h1_respond_bytes(via.connection, status, headers, body)
+	case Server_H2:
+		error = h2_respond_bytes(via.server, via.request.id, status, body, headers)
+	case Server_H3:
+		error = h3_respond_bytes(via.listener, via.request.id, status, body, headers)
 	}
 
-	if via, h2 := r._via.(Server_H2); h2 {
-		if error := h2_respond_bytes(via.server, via.request.id, status, body, headers);
-		   error != nil {
-			return error
-		}
-
+	if error == nil {
 		r._answered, r._inline = true, true
-		return {}
 	}
 
-	if via, h3 := r._via.(Server_H3); h3 {
-		if error := h3_respond_bytes(via.listener, via.request.id, status, body, headers);
-		   error != nil {
-			return error
-		}
-
-		r._answered, r._inline = true, true
-		return {}
-	}
-
-	config: Exchange_Config
-	if len(body) > 0 {
-		config.chunk_capacity = 1
-		config.max_retained_bytes = len(body)
-		config.max_response_body_bytes = i64(len(body))
-	}
-
-	x := &r._answer
-
-	if error := response_exchange_init(w, x, config); error != nil {
-		return error
-	}
-
-	if error := server_answer_fill(r, x, status, body, headers); error != nil {
-		exchange_destroy(x)
-		return error
-	}
-
-	if error := response_send(w, x); error != nil {
-		exchange_destroy(x)
-		return error
-	}
-
-	r._owned = true
-
-	return {}
+	return error
 }
 
 response_text :: proc(
@@ -1266,58 +1220,6 @@ response_text :: proc(
 	headers: []HTTP_Header = nil,
 ) -> Error {
 	return response_bytes(w, status, transmute([]u8)text, headers)
-}
-
-server_answer_fill :: proc(
-	r: ^Server_Request,
-	x: ^Exchange_Body,
-	status: HTTP_Status,
-	body: []u8,
-	headers: []HTTP_Header,
-) -> Error {
-	head := HTTP_Response_Head {
-		status         = status,
-		headers        = headers,
-		content_length = i64(len(body)),
-	}
-
-	if error := exchange_respond(x, head); error != nil {
-		return server_exchange_error(error)
-	}
-
-	method := "HEAD" if request_method_text(r) == "HEAD" else "GET"
-
-	if len(body) > 0 && http_api.response_body_allowed(status, method) {
-		allocator := request_storage_allocator(r)
-		storage, allocation := budget.allocate_pinned(allocator, len(body))
-
-		if allocation != nil {
-			return budget_allocator_failure(allocation)
-		}
-
-		copy(storage, body)
-		chunk, taken := owned_api.take_slice(&storage, allocator)
-
-		if taken != nil {
-			mem.free_bytes(storage, allocator)
-			return internal_fault()
-		}
-
-		if submitted := exchange_submit(x, &chunk); submitted != .Accepted {
-			owned_api.destroy(&chunk)
-			if submitted == .Budget_Rejected {
-				return .Capacity
-			}
-
-			return internal_fault()
-		}
-	}
-
-	if error := exchange_finish(x); error != nil {
-		return server_exchange_error(error)
-	}
-
-	return {}
 }
 
 response_trailers :: proc(w: ^Server_Response, trailers: []HTTP_Header) -> Error {
@@ -1403,32 +1305,8 @@ ws_accept :: proc(
 
 server_ws_refuse :: proc(w: ^Server_Response, answer: WS_Refusal) -> Error {
 	refusal := answer
-	r := &w._request
-	x := &r._answer
 
-	if initialised := response_exchange_init(w, x); initialised != nil {
-		return initialised
-	}
-
-	head := HTTP_Response_Head {
-		status         = refusal.status,
-		headers        = refusal.headers[:refusal.header_count],
-		content_length = 0,
-	}
-
-	if exchange_respond(x, head) != nil || exchange_finish(x) != nil {
-		exchange_destroy(x)
-		return internal_fault()
-	}
-
-	if error := response_send(w, x); error != nil {
-		exchange_destroy(x)
-		return error
-	}
-
-	r._owned = true
-
-	return {}
+	return response_bytes(w, refusal.status, nil, refusal.headers[:refusal.header_count])
 }
 
 server_valid :: proc(s: ^Server) -> bool {
@@ -3040,7 +2918,7 @@ server_h1_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> 
 	result := server_call(s, rec)
 
 	if result == .Done {
-		if !request_closed(rec) && rec._exchange != nil && !rec._owned {
+		if !request_closed(rec) && rec._exchange != nil {
 			_ = h1_respond_abandon(c)
 		}
 
@@ -3055,14 +2933,7 @@ server_call :: proc(s: ^Server, rec: ^Server_Request) -> Resume_Result {
 		return .Done if request_closed(rec) else .Waiting
 	}
 
-	result := server_handler_run(s, rec)
-
-	if result == .Done && rec._owned && !request_closed(rec) {
-		rec._finished = true
-		return .Waiting
-	}
-
-	return result
+	return server_handler_run(s, rec)
 }
 
 server_handler_run :: proc(s: ^Server, rec: ^Server_Request) -> Resume_Result {
@@ -3071,14 +2942,6 @@ server_handler_run :: proc(s: ^Server, rec: ^Server_Request) -> Resume_Result {
 	defer coding_server_limit = outer
 
 	return s._handler(rec, cast(^Server_Response)rec, s._user)
-}
-
-server_answer_release :: proc(rec: ^Server_Request) {
-	server_ws_orphan(rec)
-	if rec._owned {
-		exchange_destroy(&rec._answer)
-		rec._owned = false
-	}
 }
 
 server_h1_abandon :: proc(conn: ^Server_Connection) {
@@ -3132,7 +2995,7 @@ server_ws_orphan :: proc(rec: ^Server_Request) {
 server_h1_end :: proc(conn: ^Server_Connection) {
 	conn.active = false
 	conn.exchanged = true
-	server_answer_release(&conn.request)
+	server_ws_orphan(&conn.request)
 	conn.request = {}
 	if conn.deferred_begun {
 		deferred_destroy(&conn.deferred)
@@ -3175,7 +3038,7 @@ server_h2_handler :: proc(h2: ^H2_Server, request: ^H2_Request, user: rawptr) ->
 
 	if result == .Done {
 		request.user = nil
-		server_answer_release(rec)
+		server_ws_orphan(rec)
 		conn.exchanged = true
 	}
 
@@ -3193,7 +3056,7 @@ server_h2_release_records :: proc(conn: ^Server_Connection) {
 		}
 
 		rec := cast(^Server_Request)st.request.user
-		server_answer_release(rec)
+		server_ws_orphan(rec)
 		st.request.user = nil
 	}
 }
@@ -3222,7 +3085,7 @@ server_h3_handler :: proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> 
 
 	if result == .Done || (request.closed && l._stopped) {
 		request.user = nil
-		server_answer_release(rec)
+		server_ws_orphan(rec)
 		free(rec, h3_request_allocator(request))
 	}
 

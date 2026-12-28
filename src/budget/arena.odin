@@ -278,6 +278,18 @@ arena_pieces_skip :: proc(pieces: ^Arena_Pieces, octets: int) {
 	assert(pieces.piece != nil || pieces.offset == 0, "no more can be skipped than is left")
 }
 
+arena_pieces_parts :: proc(pieces: Arena_Pieces, parts: [][]u8) -> (count: int) {
+	at := pieces
+
+	for at.piece != nil && count < len(parts) {
+		parts[count] = arena_pieces_part(at)
+		at = { piece = at.piece.next }
+		count += 1
+	}
+
+	return count
+}
+
 arena_pieces_read :: proc(pieces: ^Arena_Pieces, to: []u8) -> (n: int) {
 	for n < len(to) && pieces.piece != nil {
 		taken := copy(to[n:], arena_pieces_part(pieces^))

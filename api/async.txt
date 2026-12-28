@@ -3989,6 +3989,8 @@ internal	h1_io_failure	proc	proc(error: Error) -> http.Error
 internal	h1_out_bound	proc	proc(fields: []http.Header) -> int
 internal	h1_out_mark	proc	proc(c: ^H1_Server)
 internal	h1_out_room	proc	proc(c: ^H1_Server, fields: []http.Header) -> Error
+internal	h1_output_advance	proc	proc(c: ^H1_Server, octets: int)
+internal	h1_output_parts	proc	proc(c: ^H1_Server, parts: [][]u8) -> (count: int)
 internal	h1_peer_left	proc	proc(c: ^H1_Server) -> (bool, Error)
 internal	h1_peer_watched	proc	proc(c: ^H1_Server) -> bool
 internal	h1_read_pending	proc	proc(c: ^H1_Server) -> Error
@@ -4012,7 +4014,7 @@ internal	h1_request_upgrade	proc	proc(version: string, headers: []http.Header) -
 internal	h1_request_wants_close	proc	proc(request: ^H1_Request) -> bool
 internal	h1_respond	proc	proc(c: ^H1_Server, x: ^Exchange_Body) -> Error
 internal	h1_respond_abandon	proc	proc(c: ^H1_Server) -> Error
-internal	h1_respond_bytes	proc	proc(c: ^H1_Server, status: HTTP_Status, headers: []http.Header, body: []u8) -> (fitted: bool, error: Error)
+internal	h1_respond_bytes	proc	proc(c: ^H1_Server, status: HTTP_Status, headers: []http.Header, body: []u8) -> Error
 internal	h1_respond_upgrade	proc	proc(c: ^H1_Server, headers: []http.Header) -> Error
 internal	h1_response_deadline	proc	proc(c: ^H1_Server, deadline: Deadline) -> Error
 internal	h1_response_expired	proc	proc(c: ^H1_Server) -> (result: Resume_Result, more: bool)
@@ -4695,8 +4697,6 @@ internal	server_accounted_bytes	proc	proc(s: ^Server) -> i64
 internal	server_address_count	proc	proc(s: ^Server, peer: net.Address) -> int
 internal	server_admit	proc	proc(s: ^Server, socket: net.TCP_Socket) -> (held: bool)
 internal	server_alpn	proc	proc(protocols: bit_set[Protocol]) -> (alpn: [2]string, count: int)
-internal	server_answer_fill	proc	proc(r: ^Server_Request, x: ^Exchange_Body, status: HTTP_Status, body: []u8, headers: []HTTP_Header) -> Error
-internal	server_answer_release	proc	proc(rec: ^Server_Request)
 internal	server_block_round	proc	proc(size: int) -> int
 internal	server_call	proc	proc(s: ^Server, rec: ^Server_Request) -> Resume_Result
 internal	server_ceil_div	proc	proc(n, d: int) -> int

@@ -90,8 +90,7 @@ heap_count_h1_over_tls_keep_alive_allocates_nothing :: proc(t: ^testing.T) {
 			served := pool_client_get(&client, 200, body_bytes)
 			allocations := heap_count_end()
 			testing.expect(t, served, "200 requests served")
-			want := 0 if body_bytes <= H1_OUT_START_BYTES else 2 * 200
-			testing.expectf(t, allocations == want, "%d heap allocations on the worker for 200 requests of %d octets", allocations, body_bytes)
+			testing.expectf(t, allocations == 0, "%d heap allocations on the worker for 200 requests of %d octets", allocations, body_bytes)
 			pool_client_close(&client)
 		}
 		pool_server_stop(t, &r, run)

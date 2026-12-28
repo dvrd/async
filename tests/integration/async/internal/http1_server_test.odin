@@ -56,7 +56,9 @@ Fixture :: struct {
 	cut_error:   Error,
 	force_body:  bool,
 	bytes:       bool,
-	fitted:      [4]bool,
+	in_blocks:   [4]bool,
+	refused:     [4]Error,
+	small_buffers: bool,
 	hold_after:  bool,
 	duplex:      bool,
 	duplex_on:   bool,
@@ -303,18 +305,19 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 	body := string(f.received[:f.received_n]) if f.echo else f.body
 	length := i64(len(body)) if f.length == -2 else f.length
 	if f.bytes && length == i64(len(body)) {
-		fitted, error := h1_respond_bytes(c, HTTP_Status(f.status), f.headers, transmute([]u8)body)
-		assert(error == nil)
-		if f.requests <= len(f.fitted) {
-			f.fitted[f.requests - 1] = fitted
+		error := h1_respond_bytes(c, HTTP_Status(f.status), f.headers, transmute([]u8)body)
+		if f.requests <= len(f.in_blocks) {
+			f.in_blocks[f.requests - 1] = c._pieces.piece != nil
+			f.refused[f.requests - 1] = error
 		}
-		if fitted && f.hold_after {
+		if error != nil {
+			assert(h1_respond_bytes(c, .Service_Unavailable, nil, transmute([]u8)string("full")) == nil)
+		}
+		if f.hold_after {
 			sync.atomic_store(&f.holding, true)
 			return .Waiting
 		}
-		if fitted {
-			return .Done
-		}
+		return .Done
 	}
 	assert(exchange_init(&f.x, method) == nil)
 	assert(exchange_respond(&f.x, {status = HTTP_Status(f.status), headers = f.headers, content_length = length}) == nil)
@@ -391,7 +394,7 @@ fixture_start :: proc(f: ^Fixture, r: ^Runtime) -> net.TCP_Socket {
 	accepted, _, accept_error := net.accept_tcp(listener)
 	assert(accept_error == .None)
 	assert(net.set_option(client, .Receive_Timeout, 5 * time.Second) == .None)
-	if f.stream_total > 0 {
+	if f.stream_total > 0 || f.small_buffers {
 		assert(net.set_option(client, .Receive_Buffer_Size, 4096) == .None)
 		assert(net.set_option(accepted, .Send_Buffer_Size, 4096) == .None)
 	}
@@ -689,7 +692,7 @@ h1_server_respond_bytes_writes_what_respond_writes :: proc(t: ^testing.T) {
 		})
 		free_all(context.temp_allocator)
 		testing.expect_value(t, f.requests, 3)
-		testing.expect_value(t, f.fitted, [4]bool{bytes, bytes, bytes, false})
+		testing.expect_value(t, f.in_blocks, [4]bool{})
 		testing.expect(t, !f.closed_seen, "a finished request gets no closed call")
 		testing.expect_value(t, f.failure, nil)
 
@@ -700,7 +703,6 @@ h1_server_respond_bytes_writes_what_respond_writes :: proc(t: ^testing.T) {
 			send_all(client, "DELETE /x HTTP/1.1\r\nHost: a\r\n\r\n")
 			expect_bytes(t, client, "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n")
 		})
-		testing.expect_value(t, g.fitted[0], bytes)
 	}
 
 	k := new(Fixture, runtime.heap_allocator())
@@ -715,7 +717,91 @@ h1_server_respond_bytes_writes_what_respond_writes :: proc(t: ^testing.T) {
 	})
 	free_all(context.temp_allocator)
 	testing.expect_value(t, k.requests, 1)
-	testing.expect(t, !k.fitted[0], "a body past the response buffer fitted")
+	testing.expect(t, k.in_blocks[0], "a body past the response buffer is not in blocks")
+}
+
+h1_kept_answers :: proc(t: ^testing.T, count, body_bytes: int, taken: bool) {
+	region, reserved := mem.alloc_bytes(
+		count * REQUEST_BLOCK_BYTES,
+		budget.BLOCK_ALIGNMENT,
+		runtime.heap_allocator(),
+	)
+	assert(reserved == nil)
+	defer {
+		sanitizer.address_unpoison(region)
+		mem.free_bytes(region, runtime.heap_allocator())
+	}
+	blocks: budget.Block_Pool
+	fixed := budget.block_pool_init_fixed(&blocks, region, REQUEST_BLOCK_BYTES, count, nil)
+	assert(fixed == .None)
+	defer budget.block_pool_destroy(&blocks)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.small_buffers = true
+	body := make([]u8, body_bytes, runtime.heap_allocator())
+	defer delete(body, runtime.heap_allocator())
+	for &octet, i in body do octet = u8('a' + (i * 7 + i / 251) % 26)
+	f.status, f.length, f.body, f.bytes = 200, -2, string(body), true
+	f.config = {blocks = &blocks, request_bytes = 2 * REQUEST_BLOCK_BYTES}
+	f.on_request = proc(c: ^H1_Server) {
+		assert(c._arena.limit_bytes == 2 * REQUEST_BLOCK_BYTES, "the limit of the last answer stayed")
+		assert(c._tally.blocks == 1 && c._tally.large == 0, "the last answer still counts")
+	}
+	head := fmt.tprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: keep-alive\r\n\r\n", body_bytes)
+	answer := strings.concatenate({head, string(body)}, context.temp_allocator)
+	if !taken {
+		answer = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nfull"
+	}
+	context.user_ptr = &answer
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		for _ in 0 ..< 3 {
+			send_all(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+			expect_bytes(t, client, (cast(^string)context.user_ptr)^)
+		}
+	})
+	testing.expect_value(t, f.requests, 3)
+	refused := Error{} if taken else Error(.Capacity)
+	testing.expect_value(t, f.refused, [4]Error{0 = refused, 1 = refused, 2 = refused})
+	in_blocks := taken && body_bytes > H1_OUT_START_BYTES
+	testing.expect_value(t, f.in_blocks, [4]bool{0 = in_blocks, 1 = in_blocks, 2 = in_blocks})
+	testing.expect_value(t, budget.block_pool_out(&blocks), 0)
+	free_all(context.temp_allocator)
+}
+
+@(test)
+h1_server_keeps_a_whole_answer_in_the_blocks_of_its_request :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	for body_bytes in ([4]int{800, 3000, 5000, 70_000}) {
+		h1_kept_answers(t, 64, body_bytes, true)
+	}
+	h1_kept_answers(t, 1024, (WRITE_PARTS_MAX + 40) * REQUEST_BLOCK_BYTES, true)
+}
+
+@(test)
+h1_server_refuses_an_answer_its_blocks_cannot_hold :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	for body_bytes in ([2]int{25 * REQUEST_BLOCK_BYTES, 128 * REQUEST_BLOCK_BYTES}) {
+		h1_kept_answers(t, 64, body_bytes, false)
+	}
+}
+
+@(test)
+h1_server_keeps_no_body_for_a_head_request :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.bytes = 200, -2, true
+	f.body = strings.repeat("a", 5000, runtime.heap_allocator())
+	defer delete(f.body, runtime.heap_allocator())
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "HEAD / HTTP/1.1\r\nHost: a\r\n\r\nHEAD / HTTP/1.1\r\nHost: a\r\n\r\n")
+		for _ in 0 ..< 2 {
+			expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 5000\r\nConnection: keep-alive\r\n\r\n")
+		}
+	})
+	testing.expect_value(t, f.requests, 2)
+	testing.expect_value(t, f.in_blocks, [4]bool{})
+	free_all(context.temp_allocator)
 }
 
 @(test)
@@ -1490,7 +1576,7 @@ h1_server_answered_request_is_not_watched :: proc(t: ^testing.T) {
 	testing.expect(t, !f.closed_seen, "the request ended with its handler, not a closed call")
 	testing.expect_value(t, f.closed_calls, 0)
 	testing.expect_value(t, f.requests, 1)
-	testing.expect(t, f.fitted[0])
+	testing.expect(t, !f.in_blocks[0])
 }
 
 @(test)

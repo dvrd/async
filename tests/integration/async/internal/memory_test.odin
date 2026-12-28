@@ -21,6 +21,8 @@ Pool_Server :: struct {
 	s:      Server,
 	config: Server_Config,
 	body:   []u8,
+	sized:     bool,
+	refused:   int,
 	ws:        bool,
 	ws_config: WS_Session_Config,
 	ws_error:  Error,
@@ -75,7 +77,17 @@ pool_server_resume :: proc(data: rawptr) -> Resume_Result {
 					if error != nil do break
 				}
 			}
-			_ = response_bytes(response, .OK, run.body)
+			size := len(run.body)
+			if run.sized {
+				size, _ = strconv.parse_int(request_path(request)[len("/size/"):])
+				socket := request._via.(Server_H1).connection._stream._socket
+				raw := rt.socket_reactor(socket).slots[u32(socket._token) - 1].socket
+				assert(net.set_option(raw, .Send_Buffer_Size, 16 * 1024) == .None)
+			}
+			if response_bytes(response, .OK, run.body[:size]) != nil {
+				sync.atomic_add(&run.refused, 1)
+				_ = response_bytes(response, .Service_Unavailable, nil)
+			}
 			return .Done
 		}
 		run.begin = server_begin(&run.s, &run.task, run.config, handler, run)
@@ -2227,4 +2239,80 @@ h3_listeners_hand_back_the_stream_blocks_they_leave_unused :: proc(t: ^testing.T
 	assert(net.set_blocking(c.socket, false) == nil)
 	testing.expect(t, idle_blocks_rest(run, c), "a listener with an idle connection keeps what the page used")
 	testing.expect_value(t, idle_blocks_connections(run), 1)
+}
+
+unread_ask :: proc(t: ^testing.T, port, octets: int) -> net.TCP_Socket {
+	socket, ok := pool_plain_dial(t, port)
+	assert(ok)
+	assert(net.set_option(socket, .Receive_Buffer_Size, 4096) == .None)
+	ask := fmt.tprintf("GET /size/%d HTTP/1.1\r\nHost: a\r\n\r\n", octets)
+	_, error := net.send_tcp(socket, transmute([]u8)ask)
+	assert(error == nil)
+	return socket
+}
+
+unread_wait :: proc(run: ^Pool_Server, least, most: int) -> int {
+	for _ in 0 ..< 1000 {
+		used := server_memory(&run.s).pools[SERVER_POOL_REQUEST_BLOCK].used
+		if used >= least && used <= most {
+			return used
+		}
+		time.sleep(5 * time.Millisecond)
+	}
+	return server_memory(&run.s).pools[SERVER_POOL_REQUEST_BLOCK].used
+}
+
+@(test)
+clients_that_read_no_answer_leave_memory_for_the_others :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 64, io_capacity = 128}) == nil)
+	assert(start(&r) == nil)
+	run := new(Pool_Server)
+	defer free(run)
+	run.body = make([]u8, 16 << 20)
+	defer delete(run.body)
+	run.sized = true
+	run.config = {protocols = {.HTTP1}, max_connections = 32, http1 = {idle_timeout = time.Hour, write_timeout = time.Hour}}
+	if !pool_server_start(t, &r, run) {
+		return
+	}
+	defer pool_server_stop(t, &r, run)
+	total := server_memory(&run.s).pools[SERVER_POOL_REQUEST_BLOCK].count
+	first_blocks := total / 4
+	first := unread_ask(t, run.port, first_blocks * 4000)
+	defer net.close(first)
+	held := unread_wait(run, first_blocks, total)
+	testing.expectf(t, held >= first_blocks, "%d of %d blocks held by one client", held, total)
+
+	others: [24]net.TCP_Socket
+	for &other in others do other = unread_ask(t, run.port, total / 16 * 4000)
+	defer for other in others do net.close(other)
+	for _ in 0 ..< 1000 {
+		short := sync.atomic_load(&run.refused) > 0
+		if short && server_memory(&run.s).pools[SERVER_POOL_CONNECTION].used == len(others) do break
+		time.sleep(10 * time.Millisecond)
+	}
+	testing.expect(t, sync.atomic_load(&run.refused) > 0, "nobody was refused, so nothing ran short")
+	testing.expect_value(t, server_memory(&run.s).pools[SERVER_POOL_CONNECTION].used, len(others))
+
+	buffer := make([]u8, 1 << 20)
+	defer delete(buffer)
+	got := 0
+	assert(net.set_option(first, .Receive_Timeout, 30 * time.Second) == .None)
+	for {
+		n, error := net.recv_tcp(first, buffer)
+		if n <= 0 || error != nil do break
+		got += n
+	}
+	testing.expectf(t, got < first_blocks * 4000, "the client that held more than was left was served %d octets", got)
+
+	honest, ok := pool_plain_dial(t, run.port)
+	assert(ok)
+	defer net.close(honest)
+	for size in ([3]int{100, 30_000, 100_000}) {
+		request := fmt.tprintf("GET /size/%d HTTP/1.1\r\nHost: a\r\n\r\n", size)
+		testing.expect_value(t, pool_plain_exchange(honest, request, 5, 0), 200)
+	}
+	free_all(context.temp_allocator)
 }

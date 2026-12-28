@@ -349,7 +349,7 @@ uc_site_start :: proc(
 	http1: async.H1_Server_Config = {},
 	http2: async.H2_Server_Config = {},
 	pool: async.H3_Pool_Config = {},
-	memory_limit := 0,
+	memory_limit: i64 = 0,
 ) -> bool {
 	us_runtime(r)
 	if added, roots_error := async.cert_pool_parse(&site.roots, H3E_CERT); !added || roots_error != nil {

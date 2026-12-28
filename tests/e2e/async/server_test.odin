@@ -83,6 +83,7 @@ US_App :: struct {
 	handler:       async.Handler,
 	big:           []u8,
 	huge:          []u8,
+	shorter:       bool,
 	bytes_failed:  [async.Protocol]int,
 	wrong_phase:   [async.Protocol]int,
 	capacity:      [async.Protocol]int,
@@ -600,6 +601,10 @@ ub_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		error = async.response_bytes(w, .OK, app.big)
 	case .Huge:
 		error = async.response_bytes(w, .OK, app.huge)
+		if error == .Capacity && app.shorter {
+			intrinsics.atomic_add(&app.capacity[protocol], 1)
+			error = async.response_text(w, .Service_Unavailable, "shorter")
+		}
 	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Late_Body, .Trailers, .Ws, .Ws_Strict, .Ws_Destroy, .Ws_Keep, .Stream, .Late_Head, .Poll, .Cookie, .Padded, .Gzip, .Set_Cookies, .Coding_Hold:
 		error = async.response_text(w, .Not_Found, "missing")
 	}
@@ -1844,6 +1849,7 @@ UB_ABANDONED :: 1 << 20
 UB_BIG :: 4 << 20
 UB_HUGE :: 6 << 20
 UB_REQUEST_BYTES :: 5 << 20
+UB_REFUSED :: 16 << 20
 
 ub_fill :: proc(n: int) -> []u8 {
 	body := make([]u8, n, runtime.heap_allocator())
@@ -1874,6 +1880,8 @@ server_response_bytes_answers_in_one_call :: proc(t: ^testing.T) {
 	app.handler = ub_handler
 	app.big = ub_fill(UB_ABANDONED)
 	defer delete(app.big, runtime.heap_allocator())
+	app.huge, app.shorter = ub_fill(UB_REFUSED), true
+	defer delete(app.huge, runtime.heap_allocator())
 	config := async.Server_Config {
 		tls       = us_tls(app),
 		protocols = {.HTTP1, .HTTP2, .HTTP3},
@@ -1915,10 +1923,16 @@ server_response_bytes_answers_in_one_call :: proc(t: ^testing.T) {
 		}
 		code, output, ok = h3e_execute(big[:])
 		testing.expectf(t, ok && code == 63, "%v: curl gave up on /big (exit 63): %d %s", p, code, output)
+
+		huge := [?]string{curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60", "-i", fmt.tprintf("%s/huge", base)}
+		code, output, ok = h3e_execute(huge[:])
+		testing.expectf(t, ok && code == 0, "%v /huge: %d %s", p, code, output)
+		testing.expectf(t, strings.contains(output, " 503") && strings.has_suffix(output, "\r\n\r\nshorter"), "%v: a shorter answer: %q", p, output)
 	}
 	us_stop(t, app)
 	for p in async.Protocol {
-		testing.expectf(t, us_count(&app.requests, p) == 3, "%v: three requests (%d)", p, us_count(&app.requests, p))
+		testing.expectf(t, us_count(&app.requests, p) == 4, "%v: four requests (%d)", p, us_count(&app.requests, p))
+		testing.expectf(t, us_count(&app.capacity, p) == 1, "%v: one answer too large (%d)", p, us_count(&app.capacity, p))
 		testing.expectf(t, us_count(&app.bytes_failed, p) == 0, "%v: every answer taken (%d refused)", p, us_count(&app.bytes_failed, p))
 		testing.expectf(t, us_count(&app.wrong_phase, p) == 2, "%v: both second answers refused (%d)", p, us_count(&app.wrong_phase, p))
 	}
@@ -1951,6 +1965,7 @@ server_response_bytes_ends_with_its_request :: proc(t: ^testing.T) {
 		allocator         = mem.tracking_allocator(&tracking),
 		scope             = scope,
 		connection_limits = {bytes = 128 << 20, streams = 16, jobs = 16},
+		memory_limit      = US_LARGE_ANSWERS_MEMORY,
 		http1             = {request_limits = {bytes = UB_REQUEST_BYTES, streams = 4, jobs = 4}, write_timeout = 10 * time.Minute},
 	}
 	if !us_start(t, app, &r, config) {

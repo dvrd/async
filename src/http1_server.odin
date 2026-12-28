@@ -125,6 +125,7 @@ H1_Server :: struct {
 	_handler_guards:    [2]Budget_Arena_Guard,
 	_request_refusal:   budget.Scope_Error,
 	_arena:         budget.Arena,
+	_tally:         budget.Block_Tally,
 	_arena_per_request: bool,
 	_blocks:        ^budget.Block_Pool,
 	_own_blocks:    budget.Block_Pool,
@@ -155,6 +156,7 @@ H1_Server :: struct {
 	_response_done: bool,
 	_exchange:      ^Exchange_Body,
 	_inline:        bool,
+	_pieces:        budget.Arena_Pieces,
 	_body_allowed:  bool,
 	_chunked:       bool,
 	_terminal:      bool,
@@ -315,6 +317,12 @@ h1_server_resume :: proc(c: ^H1_Server) -> Resume_Result {
 	for _ in 0 ..< H1_STEP_LIMIT {
 		if h1_server_stop_passed(c) {
 			h1_server_record(c, .Deadline_Exceeded, .Deadline_Failed)
+			h1_server_abort(c)
+			return .Done
+		}
+
+		if budget.block_tally_excess(c._tally, c._blocks) != {} {
+			h1_server_record(c, .Capacity, .Out_Of_Memory)
 			h1_server_abort(c)
 			return .Done
 		}
@@ -515,20 +523,17 @@ h1_respond_bytes :: proc(
 	status: HTTP_Status,
 	headers: []http.Header,
 	body: []u8,
-) -> (
-	fitted: bool,
-	error: Error,
-) {
+) -> Error {
 	if !h1_server_valid(c) {
-		return false, .Not_Initialized
+		return .Not_Initialized
 	}
 
-	if error = task_check(c._task); error != nil {
-		return false, error
+	if error := task_check(c._task); error != nil {
+		return error
 	}
 
 	if c._phase != .Request || c._responded {
-		return false, .Handle_Closed if c._phase == .Closed else .Wrong_Phase
+		return .Handle_Closed if c._phase == .Closed else .Wrong_Phase
 	}
 
 	head := http.Response_Head {
@@ -540,36 +545,38 @@ h1_respond_bytes :: proc(
 	upgrade := status == .Upgrade_Required
 
 	if int(status) < 200 || http.response_head_validate(head, upgrade = upgrade) != nil {
-		return false, General_Error.Invalid_Config
+		return General_Error.Invalid_Config
 	}
 
-	send := len(body) if http.response_body_allowed(status, c._request.method) else 0
-
-	if h1_out_bound(headers) + send > len(c._out) {
-		return false, nil
+	if refused := h1_out_room(c, headers); refused != nil {
+		return refused
 	}
 
 	n, close, failure := h1_head_encode(c, head)
 
-	if failure == HTTP_Error.Destination_Undersized {
-		return false, nil
-	}
-
+	assert(failure != HTTP_Error.Destination_Undersized)
 	if failure != nil {
-		return false, failure
+		return failure
 	}
 
+	send := body if http.response_body_allowed(status, c._request.method) else nil
 	at := len(h1_continue_rest(c)) + n
+	pieces: budget.Arena_Pieces
 
-	if at + send > len(c._out) {
-		return false, nil
+	if len(send) <= len(c._out) - at {
+		n += copy(c._out[at:], send)
+	} else {
+		refused: budget.Error
+		pieces, refused = budget.arena_store(&c._arena, send)
+
+		if refused != nil {
+			return .Capacity
+		}
 	}
 
-	copy(c._out[at:], body[:send])
-	h1_head_commit(c, head, n + send, close)
-	c._inline = true
-
-	return true, nil
+	h1_head_commit(c, head, n, close)
+	c._pieces, c._inline = pieces, true
+	return {}
 }
 
 h1_head_encode :: proc(
@@ -1557,10 +1564,10 @@ h1_response_pump :: proc(c: ^H1_Server) -> (progress: bool, error: Error) {
 			}
 		}
 
-		out := c._out[c._out_at:c._out_used]
-		view := c._view[c._view_at:]
+		parts: [WRITE_PARTS_MAX][]u8 = ---
+		count := h1_output_parts(c, parts[:])
 
-		if len(out) == 0 && len(view) == 0 {
+		if count == 0 {
 			if c._inline {
 				c._response_done = true
 				return true, {}
@@ -1590,17 +1597,14 @@ h1_response_pump :: proc(c: ^H1_Server) -> (progress: bool, error: Error) {
 
 		n: int
 		written: Error
-		if len(view) == 0 {
-			n, written = stream_write(c._stream, out, {})
+		if count == 1 {
+			n, written = stream_write(c._stream, parts[0], {})
 		} else {
-			parts := [2][]u8{ out, view }
-			n, written = stream_write_parts(c._stream, parts[:], {})
+			n, written = stream_write_parts(c._stream, parts[:count], {})
 		}
 
 		if n > 0 {
-			from_out := min(n, len(out))
-			c._out_at += from_out
-			c._view_at += n - from_out
+			h1_output_advance(c, n)
 			progress = true
 			h1_written(c, n)
 		}
@@ -1618,6 +1622,31 @@ h1_response_pump :: proc(c: ^H1_Server) -> (progress: bool, error: Error) {
 		if written != nil {
 			return progress, h1_write_refused(c, written)
 		}
+	}
+}
+
+h1_output_parts :: proc(c: ^H1_Server, parts: [][]u8) -> (count: int) {
+	if c._out_at < c._out_used {
+		parts[0] = c._out[c._out_at:c._out_used]
+		count = 1
+	}
+
+	if c._view_at < len(c._view) {
+		parts[count] = c._view[c._view_at:]
+		return count + 1
+	}
+
+	return count + budget.arena_pieces_parts(c._pieces, parts[count:])
+}
+
+h1_output_advance :: proc(c: ^H1_Server, octets: int) {
+	from_out := min(octets, c._out_used - c._out_at)
+	c._out_at += from_out
+
+	if c._view != nil {
+		c._view_at += octets - from_out
+	} else {
+		budget.arena_pieces_skip(&c._pieces, octets - from_out)
 	}
 }
 
@@ -1789,7 +1818,7 @@ h1_request_release :: proc(c: ^H1_Server) {
 	c._responded = false
 	c._response_done = false
 	c._exchange = nil
-	c._inline = false
+	c._inline, c._pieces = false, {}
 	c._body_allowed = false
 	c._chunked = false
 	c._terminal = false
@@ -2034,6 +2063,7 @@ h1_server_free :: proc(c: ^H1_Server) {
 	c._head_charged = 0
 	c._input, c._staging, c._out, c._prefetched = nil, nil, nil, nil
 	budget.arena_destroy(&c._arena)
+	assert(c._tally == {}, "a connection is over and its request holds memory")
 	c._arena_per_request = false
 	if c._blocks == &c._own_blocks {
 		budget.block_pool_destroy(&c._own_blocks)
@@ -2106,6 +2136,7 @@ h1_arena_begin :: proc(c: ^H1_Server) -> budget.Error {
 		c._blocks,
 		c._tree.connection,
 		c._config.request_bytes,
+		&c._tally,
 	); error != .None {
 		return error
 	}
@@ -2129,6 +2160,7 @@ h1_request_arena :: proc(c: ^H1_Server) -> budget.Scope_Error {
 		c._blocks,
 		c._tree.operation,
 		c._config.request_bytes,
+		&c._tally,
 	); error != .None {
 		budget.scope_tree_close_operation(&c._tree)
 		return error
@@ -2230,22 +2262,18 @@ h1_refusing_allocator_proc :: proc(
 }
 
 h1_arena_end :: proc(c: ^H1_Server) {
-	if c._arena_per_request {
-		if h1_seed_kept(c) {
-			c._seed_block = budget.arena_unseed(&c._arena)
-		}
+	if h1_seed_kept(c) {
+		c._seed_block = budget.arena_unseed(&c._arena)
+	}
 
+	if c._arena_per_request {
 		budget.arena_destroy(&c._arena)
 		c._arena_per_request = false
 		return
 	}
 
-	if h1_seed_kept(c) {
-		c._seed_block = budget.arena_unseed(&c._arena)
-		return
-	}
-
 	budget.arena_clear(&c._arena)
+	c._arena.limit_bytes = c._config.request_bytes
 }
 
 h1_seed_kept :: proc(c: ^H1_Server) -> bool {

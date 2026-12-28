@@ -620,6 +620,7 @@ stored_octets_can_be_skipped_and_counted_without_changing_them :: proc(t: ^testi
 			testing.expect_value(t, arena_pieces_left(pieces, 0), 0)
 			part := arena_pieces_part(pieces)
 			testing.expect(t, len(part) > 0 && string(part) == string(data[at:][:len(part)]))
+			testing.expect(t, arena_parts_equal(pieces, data[at:]), "the parts are not the rest")
 			n := min(step, rest)
 			arena_pieces_skip(&pieces, n)
 			at += n
@@ -630,6 +631,23 @@ stored_octets_can_be_skipped_and_counted_without_changing_them :: proc(t: ^testi
 	}
 
 	testing.expect(t, arena_stored_equals(stored, data[:], 4096), "reading changed the pieces")
+	few: [2][]u8
+	testing.expect_value(t, arena_pieces_parts(stored, few[:]), 2)
+	testing.expect_value(t, len(few[0]) + len(few[1]), 2 * (4096 - ARENA_BLOCK_HEADER - size_of(Arena_Piece)))
+	testing.expect_value(t, arena_pieces_parts(stored, nil), 0)
+}
+
+arena_parts_equal :: proc(pieces: Arena_Pieces, data: []u8) -> bool {
+	parts: [16][]u8
+	left := data
+	for part in parts[:arena_pieces_parts(pieces, parts[:])] {
+		if len(part) == 0 || len(part) > len(left) || string(part) != string(left[:len(part)]) {
+			return false
+		}
+		left = left[len(part):]
+	}
+
+	return len(left) == 0
 }
 
 @(test)
