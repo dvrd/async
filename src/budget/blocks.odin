@@ -12,6 +12,7 @@ Block_Pool :: struct {
 	backing:     mem.Allocator,
 	gauge:       ^i64,
 	fixed:       bool,
+	serialized:  bool,
 	overflow:    ^Block_Overflow,
 	batch:       int,
 	large:       ^Block_Pool,
@@ -82,6 +83,7 @@ Block_Pool_Config :: struct {
 	keep:        int,
 	backing:     mem.Allocator,
 	gauge:       ^i64,
+	serialized:  bool,
 }
 
 block_pool_init :: proc(pool: ^Block_Pool, config: Block_Pool_Config) -> Allocator_Error {
@@ -96,6 +98,7 @@ block_pool_init :: proc(pool: ^Block_Pool, config: Block_Pool_Config) -> Allocat
 		keep        = config.keep,
 		backing     = tree_backing(config.backing),
 		gauge       = config.gauge,
+		serialized  = config.serialized,
 	}
 
 	return .None
@@ -795,7 +798,7 @@ block_give :: proc(pool: ^Block_Pool, block: [^]u8) {
 	sanitizer.address_unpoison(block[:size_of(Block_Link)])
 	sanitizer.address_poison(block[size_of(Block_Link):pool.block_bytes])
 
-	if sync.atomic_load(&pool.owner) == block_thread_identity() {
+	if block_pool_home(pool) {
 		pool.stats.given_home += 1
 		block_out_add(pool, -1)
 		block_give_home(pool, link)
@@ -925,10 +928,13 @@ block_pool_out :: proc(pool: ^Block_Pool) -> int {
 	return out - sync.atomic_load(&pool.away)
 }
 
-block_claim :: proc(pool: ^Block_Pool) {
-	thread := block_thread_identity()
+block_pool_home :: proc(pool: ^Block_Pool) -> bool {
+	return sync.atomic_load(&pool.owner) == block_thread_identity() || pool.serialized
+}
 
-	if sync.atomic_load(&pool.owner) == thread do return
+block_claim :: proc(pool: ^Block_Pool) {
+	if block_pool_home(pool) do return
+	thread := block_thread_identity()
 	_, claimed := sync.atomic_compare_exchange_strong(&pool.owner, 0, thread)
 
 	ensure(claimed, "budget: a block pool taken from by a second thread")

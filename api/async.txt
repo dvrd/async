@@ -1246,6 +1246,7 @@ internal	Budget_Block_Pool.own	field	int
 internal	Budget_Block_Pool.backing	field	mem.Allocator
 internal	Budget_Block_Pool.gauge	field	^i64
 internal	Budget_Block_Pool.fixed	field	bool
+internal	Budget_Block_Pool.serialized	field	bool
 internal	Budget_Block_Pool.overflow	field	^Block_Overflow
 internal	Budget_Block_Pool.batch	field	int
 internal	Budget_Block_Pool.large	field	^Block_Pool

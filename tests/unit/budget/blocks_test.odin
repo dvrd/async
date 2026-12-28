@@ -122,6 +122,40 @@ blocks_given_back_on_other_threads_return_to_the_owner :: proc(t: ^testing.T) {
 }
 
 @(test)
+a_serialized_pool_serves_whichever_thread_has_its_turn :: proc(t: ^testing.T) {
+	Turn :: struct {
+		pool: ^Block_Pool,
+		held: [^]u8,
+	}
+	gauge: i64
+	pool: Block_Pool
+	config := Block_Pool_Config {
+		block_bytes = 256,
+		gauge       = &gauge,
+		serialized  = true,
+	}
+	assert(block_pool_init(&pool, config) == .None)
+	first, error := block_take(&pool)
+	testing.expect_value(t, error, nil)
+	turn := Turn{&pool, first}
+	worker := thread.create_and_start_with_poly_data(&turn, proc(turn: ^Turn) {
+		block_give(turn.pool, turn.held)
+		taken, failed := block_take(turn.pool)
+		assert(failed == nil)
+		turn.held = taken
+	})
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expect_value(t, block_pool_out(&pool), 1)
+	testing.expect_value(t, gauge, i64(256))
+	block_give(&pool, turn.held)
+	testing.expect_value(t, pool.stats, Block_Pool_Stats{fresh = 2, given_home = 2, freed = 2})
+	testing.expect_value(t, block_pool_out(&pool), 0)
+	testing.expect_value(t, gauge, i64(0))
+	block_pool_destroy(&pool)
+}
+
+@(test)
 a_pool_counts_where_its_blocks_came_from_and_went :: proc(t: ^testing.T) {
 	pool: Block_Pool
 	assert(block_pool_init(&pool, {block_bytes = 128, keep = 1}) == .None)
