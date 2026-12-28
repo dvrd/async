@@ -8,6 +8,7 @@ Slot_Heap :: struct {
 	mu:         sync.Mutex,
 	region:     Slot_Region,
 	extensions: ^Block_Pool,
+	tally:      ^Block_Tally,
 	extended:   ^Slot_Heap_Extension,
 	held:       int,
 	live:       int,
@@ -26,6 +27,7 @@ Slot_Region :: struct {
 Slot_Heap_Extension :: struct {
 	next:   ^Slot_Heap_Extension,
 	live:   int,
+	large:  bool,
 	region: Slot_Region,
 }
 
@@ -62,18 +64,41 @@ slot_heap_extend :: proc(heap: ^Slot_Heap, extensions: ^Block_Pool) {
 		return
 	}
 
-	room := extensions.block_bytes - SLOT_HEAP_EXTENSION_HEADER
-	assert(room >= SLOT_HEAP_LEAST && room % SLOT_HEAP_ALIGNMENT == 0)
-	assert(room < int(SLOT_REGION_END))
+	for pool in ([2]^Block_Pool{ extensions, extensions.large }) {
+		if pool != nil {
+			assert(slot_heap_most(pool) >= SLOT_HEAP_ALIGNMENT)
+			assert(pool.block_bytes % SLOT_HEAP_ALIGNMENT == 0)
+			assert(pool.block_bytes < int(SLOT_REGION_END))
+		}
+	}
+
 	heap.extensions = extensions
 }
 
-slot_heap_extension_bytes :: proc(heap: ^Slot_Heap) -> int {
-	if heap.extensions == nil {
-		return 0
+slot_heap_most :: proc(extensions: ^Block_Pool) -> int {
+	return extensions.block_bytes - SLOT_HEAP_EXTENSION_HEADER - SLOT_HEAP_HEADER
+}
+
+slot_heap_join_tally :: proc(heap: ^Slot_Heap, tally: ^Block_Tally) {
+	sync.mutex_lock(&heap.mu)
+	defer sync.mutex_unlock(&heap.mu)
+	assert(heap.tally == nil && tally != nil)
+	heap.tally = tally
+
+	for at := heap.extended; at != nil; at = at.next {
+		block_tally_add(tally, at.large, 1)
+	}
+}
+
+slot_heap_leave_tally :: proc(heap: ^Slot_Heap) {
+	sync.mutex_lock(&heap.mu)
+	defer sync.mutex_unlock(&heap.mu)
+
+	for at := heap.extended; at != nil; at = at.next {
+		block_tally_add(heap.tally, at.large, -1)
 	}
 
-	return heap.extensions.block_bytes - SLOT_HEAP_EXTENSION_HEADER
+	heap.tally = nil
 }
 
 slot_region_init :: proc(region: ^Slot_Region, octets: []u8) {
@@ -263,6 +288,10 @@ slot_heap_take :: proc(heap: ^Slot_Heap, size: int, zeroed: bool) -> []u8 {
 	payload, taken := slot_region_take(&heap.region, size, zeroed)
 
 	for at := heap.extended; payload == nil && at != nil; at = at.next {
+		if at.large {
+			continue
+		}
+
 		payload, taken = slot_region_take(&at.region, size, zeroed)
 
 		if payload != nil {
@@ -270,22 +299,16 @@ slot_heap_take :: proc(heap: ^Slot_Heap, size: int, zeroed: bool) -> []u8 {
 		}
 	}
 
-	room := slot_heap_extension_bytes(heap)
-
-	fits := size > 0 && size <= room && SLOT_HEAP_HEADER + slot_heap_round(size) <= room
-
-	if payload == nil && fits {
-		extension := slot_heap_extension_take(heap)
-
-		if extension != nil {
-			payload, taken = slot_region_take(&extension.region, size, zeroed)
-			assert(payload != nil)
-			extension.live += 1
-		}
-	}
-
 	if payload == nil {
-		return nil
+		extension := slot_heap_extension_take(heap, size)
+
+		if extension == nil {
+			return nil
+		}
+
+		payload, taken = slot_region_take(&extension.region, size, zeroed)
+		assert(payload != nil)
+		extension.live += 1
 	}
 
 	heap.live += 1
@@ -294,21 +317,35 @@ slot_heap_take :: proc(heap: ^Slot_Heap, size: int, zeroed: bool) -> []u8 {
 	return payload
 }
 
-slot_heap_extension_take :: proc(heap: ^Slot_Heap) -> ^Slot_Heap_Extension {
-	block, error := block_take(heap.extensions)
+slot_heap_extension_take :: proc(heap: ^Slot_Heap, size: int) -> ^Slot_Heap_Extension {
+	pool := heap.extensions
+
+	if pool == nil || size <= 0 {
+		return nil
+	}
+
+	large := size > slot_heap_most(pool)
+
+	if large {
+		pool = pool.large
+	}
+
+	if pool == nil || size > slot_heap_most(pool) || block_tally_refuses(heap.tally, pool, large) {
+		return nil
+	}
+
+	block, error := block_take(pool)
 
 	if error != nil {
 		return nil
 	}
 
+	block_tally_add(heap.tally, large, 1)
 	extension := cast(^Slot_Heap_Extension)block
-	extension^ = { next = heap.extended }
+	extension^ = { next = heap.extended, large = large }
 	heap.extended = extension
 	heap.held += 1
-	slot_region_init(
-		&extension.region,
-		block[SLOT_HEAP_EXTENSION_HEADER:heap.extensions.block_bytes],
-	)
+	slot_region_init(&extension.region, block[SLOT_HEAP_EXTENSION_HEADER:pool.block_bytes])
 	return extension
 }
 
@@ -335,6 +372,7 @@ slot_heap_give :: proc(
 				before.next = extension.next
 			}
 
+			block_tally_add(heap.tally, extension.large, -1)
 			heap.held -= 1
 			emptied = extension
 		}
@@ -385,7 +423,11 @@ slot_heap_free :: proc(heap: ^Slot_Heap, memory: rawptr) -> mem.Allocator_Error 
 	sync.mutex_lock(&heap.mu)
 	orphan, user, emptied := slot_heap_give(heap, memory)
 	sync.mutex_unlock(&heap.mu)
-	if emptied != nil do block_give(pool, cast([^]u8)emptied)
+
+	if emptied != nil {
+		block_give(pool.large if emptied.large else pool, cast([^]u8)emptied)
+	}
+
 	if orphan != nil do orphan(user)
 	return nil
 }

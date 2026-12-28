@@ -2799,8 +2799,9 @@ server_connection_h2 :: proc(conn: ^Server_Connection) -> bool {
 	} else if config.allocator.procedure == nil {
 		conn._load.gauge = &s._gauge
 		conn._load.backing = backing
+		config.heap = server_connection_h2_heap(conn)
 		config.allocator = server_connection_h2_allocator(conn)
-		config.reserve_tables = s._records_pools.connections != nil
+		config.reserve_tables = config.heap != nil
 		config.request_allocator = load_allocator(&conn._load)
 	} else {
 		conn._load.gauge = &s._gauge

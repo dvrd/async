@@ -1,6 +1,8 @@
 package budget
 
+import "core:sync"
 import "core:testing"
+import "core:thread"
 
 TALLY_BLOCKS :: 128
 TALLY_LARGE :: 32
@@ -238,6 +240,44 @@ a_tally_shares_large_blocks_by_the_same_rule :: proc(t: ^testing.T) {
 	for &arena in arenas {
 		arena_destroy(&arena)
 	}
+}
+
+Tally_Race :: struct {
+	tally:          Block_Tally,
+	giving, enough: bool,
+}
+
+tally_race_round :: proc(tally: ^Block_Tally) {
+	block_tally_add(tally, false, 1)
+	block_tally_add(tally, true, 1)
+	block_tally_add(tally, false, -1)
+	block_tally_add(tally, true, -1)
+}
+
+@(test)
+a_tally_keeps_its_count_when_another_thread_gives_back :: proc(t: ^testing.T) {
+	ROUNDS :: 200_000
+	HELD :: Block_Tally{ blocks = 1 << 32, large = 1 << 32 }
+	race := Tally_Race{ tally = HELD }
+	giver := thread.create_and_start_with_poly_data(&race, proc(race: ^Tally_Race) {
+		for !sync.atomic_load(&race.enough) {
+			tally_race_round(&race.tally)
+			sync.atomic_store(&race.giving, true)
+		}
+	})
+
+	for !sync.atomic_load(&race.giving) {
+		thread.yield()
+	}
+
+	for _ in 0 ..< ROUNDS {
+		tally_race_round(&race.tally)
+	}
+
+	sync.atomic_store(&race.enough, true)
+	thread.join(giver)
+	thread.destroy(giver)
+	testing.expect_value(t, block_tally_read(&race.tally), HELD)
 }
 
 @(test)

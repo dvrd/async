@@ -403,13 +403,8 @@ arena_take_storage :: proc(arena: ^Arena, bytes: int, large: bool) -> ([^]u8, Er
 			from = pool.large
 		}
 
-		if tally := arena.tally; tally != nil {
-			held := tally.large if large else tally.blocks
-			kept := BLOCK_TALLY_KEPT.large if large else BLOCK_TALLY_KEPT.blocks
-
-			if !block_tally_admits(held, kept, from) {
-				return nil, Allocator_Error.Exhausted
-			}
+		if block_tally_refuses(arena.tally, from, large) {
+			return nil, Allocator_Error.Exhausted
 		}
 
 		storage, error := block_take(from)

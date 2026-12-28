@@ -76,6 +76,7 @@ H2_Server_Config :: struct {
 	lifetime_pairs:          ^budget.Block_Pool,
 	buffers:                 ^budget.Block_Pool,
 	reserve_tables:          bool,
+	heap:                    ^budget.Slot_Heap,
 	allocator:               mem.Allocator,
 	request_allocator:       mem.Allocator,
 }
@@ -270,6 +271,11 @@ h2_server_begin :: proc(
 	s._blocks = settings.blocks
 	s._handler = handler
 	s._user = user
+
+	if settings.heap != nil {
+		budget.slot_heap_join_tally(settings.heap, &s._tally)
+	}
+
 	if settings.max_connection_duration > 0 {
 		s._aged_at = deadline_after(task.runtime, settings.max_connection_duration)
 	}
@@ -455,8 +461,13 @@ h2_server_destroy :: proc(s: ^H2_Server) {
 	s._dirty_head, s._dirty_tail = nil, nil
 	s._ready_head, s._ready_tail, s._ready_count = nil, nil, 0
 	s._due_count = 0
-	allocator := s._config.allocator
+	allocator, heap := s._config.allocator, s._config.heap
 	h2_driver_destroy(d)
+
+	if heap != nil {
+		budget.slot_heap_leave_tally(heap)
+	}
+
 	assert(s._tally == {}, "a connection is over and its requests hold memory")
 	h2_server_blocks_destroy(s)
 	h2_server_lists_free(s, allocator)
@@ -6341,7 +6352,7 @@ h2_server_next_deadline :: proc(s: ^H2_Server) -> Deadline {
 		wake = h2_earlier(wake, st.rate_check)
 	}
 
-	if budget.block_tally_above_kept(s._tally) {
+	if budget.block_tally_above_kept(budget.block_tally_read(&s._tally)) {
 		wake = h2_earlier(wake, h2_server_next_tick(s, H2_FIT_PERIOD))
 	}
 
@@ -6361,7 +6372,7 @@ h2_server_next_tick :: proc(s: ^H2_Server, period: time.Duration) -> Deadline {
 }
 
 h2_server_starved_wake :: proc(s: ^H2_Server) {
-	if !s._starved || !budget.block_tally_may_take(s._tally, s._blocks) {
+	if !s._starved || !budget.block_tally_may_take(budget.block_tally_read(&s._tally), s._blocks) {
 		return
 	}
 
@@ -6375,11 +6386,13 @@ h2_server_starved_wake :: proc(s: ^H2_Server) {
 }
 
 h2_server_requests_fit :: proc(s: ^H2_Server) -> bool {
-	if !budget.block_tally_above_kept(s._tally) {
+	held := budget.block_tally_read(&s._tally)
+
+	if !budget.block_tally_above_kept(held) {
 		return false
 	}
 
-	excess := budget.block_tally_excess(s._tally, s._blocks)
+	excess := budget.block_tally_excess(held, s._blocks)
 
 	if excess == {} {
 		return false

@@ -163,6 +163,72 @@ a_slot_heap_borrows_extensions_and_gives_each_back_when_it_empties :: proc(t: ^t
 }
 
 @(test)
+a_slot_heap_gives_a_large_piece_a_large_block_of_its_own :: proc(t: ^testing.T) {
+	f: Tally_Fixture
+	tally_fixture_init(&f)
+	defer tally_fixture_destroy(t, &f)
+	heap: Slot_Heap
+	slot_heap_init(&heap, nil, &f.pool)
+	allocator := slot_heap_allocator(&heap)
+	most := slot_heap_most(&f.pool)
+	testing.expect_value(t, most, 4096 - SLOT_HEAP_EXTENSION_HEADER - SLOT_HEAP_HEADER)
+	whole, _ := mem.alloc_bytes(most, 16, allocator)
+	testing.expect(t, block_pool_out(&f.pool) == 1 && block_pool_out(&f.large) == 0)
+	wide, _ := mem.alloc_bytes(most + 1, 16, allocator)
+	testing.expect(t, block_pool_out(&f.pool) == 1 && block_pool_out(&f.large) == 1)
+	small, _ := mem.alloc_bytes(100, 16, allocator)
+	testing.expect(t, block_pool_out(&f.pool) == 2, "what is left of a large block is lent to nobody")
+	beyond, refused := mem.alloc_bytes(slot_heap_most(&f.large) + 1, 16, allocator)
+	testing.expect(t, beyond == nil && refused == .Out_Of_Memory, "nothing larger than a large block")
+	grown, failed := mem.resize_bytes(small, most + 1, 16, allocator)
+	testing.expect(t, failed == nil && block_pool_out(&f.pool) == 1 && block_pool_out(&f.large) == 2)
+	testing.expect_value(t, heap.held, 3)
+
+	for piece in ([][]u8{ whole, wide, grown }) {
+		mem.free_bytes(piece, allocator)
+	}
+
+	testing.expect(t, heap.held == 0 && heap.live == 0 && heap.used == 0)
+}
+
+@(test)
+a_slot_heap_counts_its_extensions_in_the_tally_it_joined :: proc(t: ^testing.T) {
+	f: Tally_Fixture
+	tally_fixture_init(&f)
+	defer tally_fixture_destroy(t, &f)
+	tally: Block_Tally
+	heap: Slot_Heap
+	slot_heap_init(&heap, nil, &f.pool)
+	allocator := slot_heap_allocator(&heap)
+	before, _ := mem.alloc_bytes(3000, 16, allocator)
+	slot_heap_join_tally(&heap, &tally)
+	testing.expect_value(t, block_tally_read(&tally), Block_Tally{ blocks = 1 })
+	wide, _ := mem.alloc_bytes(5000, 16, allocator)
+	after, _ := mem.alloc_bytes(3000, 16, allocator)
+	testing.expect_value(t, block_tally_read(&tally), Block_Tally{ blocks = 2, large = 1 })
+
+	arena: Arena
+	assert(arena_init(&arena, &f.pool, tally = &tally) == .None)
+	taken := tally_fill(&arena, TALLY_SMALL_OCTETS, TALLY_BLOCKS)
+	testing.expect(t, block_pool_has(&f.pool, 1), "the pool has more")
+	none, refused := mem.alloc_bytes(3000, 16, allocator)
+	testing.expect(t, none == nil && refused == .Out_Of_Memory, "the share is one for requests and heap")
+	arena_destroy(&arena)
+	again, granted := mem.alloc_bytes(3000, 16, allocator)
+	testing.expect(t, taken > 2 && granted == nil)
+
+	mem.free_bytes(before, allocator)
+	mem.free_bytes(again, allocator)
+	testing.expect_value(t, block_tally_read(&tally), Block_Tally{ blocks = 1, large = 1 })
+	slot_heap_leave_tally(&heap)
+	testing.expect_value(t, tally, Block_Tally{})
+	mem.free_bytes(wide, allocator)
+	mem.free_bytes(after, allocator)
+	testing.expect_value(t, tally, Block_Tally{})
+	testing.expect_value(t, heap.held, 0)
+}
+
+@(test)
 a_slot_heap_refuses_a_size_whose_rounding_would_wrap :: proc(t: ^testing.T) {
 	region := slot_heap_test_region(1024)
 	defer slot_heap_test_free(region)

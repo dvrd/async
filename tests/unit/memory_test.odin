@@ -114,6 +114,19 @@ server_memory_plan_gives_every_protocol_request_blocks :: proc(t: ^testing.T) {
 }
 
 @(test)
+server_memory_gives_multiplexed_protocols_a_larger_share_of_request_blocks :: proc(t: ^testing.T) {
+	alone := i64(SERVER_REQUEST_SHARE_PERCENT)
+	http2, http3 := i64(SERVER_H2_REQUEST_SHARE_PERCENT), i64(SERVER_H3_REQUEST_SHARE_PERCENT)
+
+	for sample in ([]struct {
+			protocols: bit_set[Protocol],
+			percent:   i64,
+		}{{{.HTTP1}, alone}, {{.HTTP2}, alone + http2}, {{.HTTP1, .HTTP2}, alone + http2}, {{.HTTP3}, alone + http3}, {{.HTTP1, .HTTP2, .HTTP3}, alone + http2 + http3}}) {
+		testing.expect_value(t, server_request_share_percent(sample.protocols), sample.percent)
+	}
+}
+
+@(test)
 server_memory_plan_gives_http3_more_request_blocks_and_its_records :: proc(t: ^testing.T) {
 	limit := i64(1 << 30)
 	shape := memory_shape(4, {.HTTP1, .HTTP2, .HTTP3})
@@ -122,7 +135,7 @@ server_memory_plan_gives_http3_more_request_blocks_and_its_records :: proc(t: ^t
 	testing.expect_value(t, plan.shortfall_bytes, i64(0))
 	blocks := plan.specs[SERVER_POOL_REQUEST_BLOCK]
 	slots := plan.specs[SERVER_POOL_REQUEST_LARGE]
-	request := rest / 100 * (SERVER_REQUEST_SHARE_PERCENT + SERVER_H3_REQUEST_SHARE_PERCENT)
+	request := rest / 100 * server_request_share_percent(shape.protocols)
 	large := request / 100 * SERVER_LARGE_SHARE_PERCENT
 	testing.expect_value(t, blocks.count, int((request - large) / REQUEST_BLOCK_BYTES))
 	testing.expect_value(t, slots.count, int(large / SERVER_DEFAULT_REQUEST_BYTES))

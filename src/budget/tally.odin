@@ -1,5 +1,7 @@
 package budget
 
+import "core:sync"
+
 Block_Tally :: struct {
 	blocks, large: int,
 }
@@ -13,8 +15,29 @@ block_tally_add :: proc(tally: ^Block_Tally, large: bool, blocks: int) {
 	}
 
 	held := &tally.large if large else &tally.blocks
-	held^ += blocks
-	assert(held^ >= 0, "a tally gave back blocks it never took")
+	before := sync.atomic_add_explicit(held, blocks, .Relaxed)
+	assert(before + blocks >= 0, "a tally gave back blocks it never took")
+}
+
+block_tally_read :: proc(tally: ^Block_Tally) -> Block_Tally {
+	return {
+		blocks = sync.atomic_load_explicit(&tally.blocks, .Relaxed),
+		large  = sync.atomic_load_explicit(&tally.large, .Relaxed),
+	}
+}
+
+block_tally_refuses :: proc(tally: ^Block_Tally, pool: ^Block_Pool, large: bool) -> bool {
+	if tally == nil {
+		return false
+	}
+
+	held, kept := block_tally_read(tally), BLOCK_TALLY_KEPT
+
+	if large {
+		return !block_tally_admits(held.large, kept.large, pool)
+	}
+
+	return !block_tally_admits(held.blocks, kept.blocks, pool)
 }
 
 block_tally_left :: proc(pool: ^Block_Pool) -> int {

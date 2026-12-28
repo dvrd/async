@@ -1756,7 +1756,7 @@ pool_h2_end_streams :: proc(c: ^Pool_Client, first, count: int) {
 
 pool_h2_settle :: proc(s: ^Server, heap: ^budget.Slot_Heap) {
 	for _ in 0 ..< 200 {
-		if budget.slot_heap_held(heap) == 0 && server_memory(s).pools[SERVER_POOL_H2_EXTENSION].used == 0 {
+		if budget.slot_heap_held(heap) == 0 && server_memory(s).pools[SERVER_POOL_REQUEST_BLOCK].used == 0 {
 			return
 		}
 		time.sleep(10 * time.Millisecond)
@@ -1764,7 +1764,7 @@ pool_h2_settle :: proc(s: ^Server, heap: ^budget.Slot_Heap) {
 }
 
 @(test)
-pool_h2_streams_past_an_empty_extension_pool_are_refused_without_allocating :: proc(t: ^testing.T) {
+pool_h2_streams_without_a_request_block_are_refused_without_allocating :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
 	credentials: Pool_Credentials
 	if !pool_credentials_load(t, &credentials) {
@@ -1792,12 +1792,12 @@ pool_h2_streams_past_an_empty_extension_pool_are_refused_without_allocating :: p
 	heap := &server_h2_slot(run.s._connections[0]).heap
 
 	drain: Pool_Drain
-	drain.pools = []^budget.Sharded_Pool{&run.s._blocks.h2_extensions}
+	drain.pools = []^budget.Sharded_Pool{&run.s._blocks.blocks}
 	defer pool_drain_destroy(&drain)
 	if !pool_drain_run(t, &r, &drain, false) {
 		return
 	}
-	testing.expect(t, len(drain.held[0]) > 0, "the extension pool drained")
+	testing.expect(t, len(drain.held[0]) > 0, "the request blocks are all taken")
 	before := server_memory(&run.s).used_bytes
 
 	asked := 20
@@ -1805,9 +1805,8 @@ pool_h2_streams_past_an_empty_extension_pool_are_refused_without_allocating :: p
 	time.sleep(300 * time.Millisecond)
 	pool_h2_end_streams(&c, 0, asked)
 	ends, refused := pool_h2_count_until(&c, asked)
-	testing.expect_value(t, ends + refused, asked)
-	testing.expect(t, refused > 0, "streams past the slot are refused")
-	testing.expect(t, ends >= 2, "the streams the slot holds are served")
+	testing.expect_value(t, refused, asked)
+	testing.expect_value(t, ends, 0)
 	testing.expect(t, heap.refused > 0, "the slot refused what it could not hold")
 	testing.expect_value(t, budget.slot_heap_held(heap), 0)
 	time.sleep(100 * time.Millisecond)
@@ -1823,7 +1822,7 @@ pool_h2_streams_past_an_empty_extension_pool_are_refused_without_allocating :: p
 }
 
 @(test)
-pool_h2_extensions_go_back_when_the_streams_close :: proc(t: ^testing.T) {
+pool_h2_blocks_go_back_when_the_streams_close :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
 	credentials: Pool_Credentials
 	if !pool_credentials_load(t, &credentials) {
@@ -1860,8 +1859,11 @@ pool_h2_extensions_go_back_when_the_streams_close :: proc(t: ^testing.T) {
 	asked := 40
 	pool_h2_open_streams(&c, 1, asked)
 	time.sleep(300 * time.Millisecond)
-	testing.expect(t, budget.slot_heap_held(heap) > 0, "the open streams hold extensions")
-	testing.expect(t, server_memory(&run.s).pools[SERVER_POOL_H2_EXTENSION].used > 0)
+	held := budget.slot_heap_held(heap)
+	testing.expect(t, held > 0, "the open streams hold blocks of the heap")
+	counted := budget.block_tally_read(&run.s._connections[0].h2._tally)
+	testing.expect(t, counted.blocks >= held + asked)
+	testing.expect_value(t, server_memory(&run.s).pools[SERVER_POOL_REQUEST_BLOCK].used, counted.blocks)
 	pool_h2_end_streams(&c, 1, asked)
 	ends, refused := pool_h2_count_until(&c, asked)
 	testing.expect_value(t, ends, asked)
@@ -1869,7 +1871,7 @@ pool_h2_extensions_go_back_when_the_streams_close :: proc(t: ^testing.T) {
 
 	pool_h2_settle(&run.s, heap)
 	testing.expect_value(t, budget.slot_heap_held(heap), 0)
-	testing.expect_value(t, server_memory(&run.s).pools[SERVER_POOL_H2_EXTENSION].used, 0)
+	testing.expect_value(t, server_memory(&run.s).pools[SERVER_POOL_REQUEST_BLOCK].used, 0)
 	testing.expect_value(t, budget.slot_heap_live(heap), idle)
 	testing.expect_value(t, heap.refused, 0)
 	testing.expect_value(t, server_memory(&run.s).used_bytes, before)
