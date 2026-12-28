@@ -431,3 +431,67 @@ arena_wipe_zeroes_every_byte_handed_out :: proc(t: ^testing.T) {
 	arena_wipe(&empty)
 	testing.expect(t, empty.first == nil, "an empty arena stays empty")
 }
+
+@(test)
+an_arena_hands_out_the_rest_of_its_block_or_a_new_one :: proc(t: ^testing.T) {
+	BLOCK :: 1024
+	ROOM :: BLOCK - ARENA_BLOCK_HEADER
+	f: Arena_Fixture
+	arena_fixture_init(&f, BLOCK)
+	defer arena_fixture_destroy(t, &f)
+	arena: Arena
+	assert(arena_init(&arena, &f.pool) == .None)
+	defer arena_destroy(&arena)
+	testing.expect_value(t, arena_room(&arena), 0)
+
+	whole, error := arena_alloc_rest(&arena, 10)
+	testing.expect(t, error == nil && len(whole) == ROOM, "not the whole first block")
+	testing.expect_value(t, arena_room(&arena), 0)
+	kept := arena_trim(&arena, whole, 101)
+	testing.expect(t, raw_data(kept) == raw_data(whole) && len(kept) == 101)
+	testing.expect_value(t, arena_room(&arena), ROOM - 112)
+	testing.expect_value(t, arena_room(&arena, 1), ROOM - 101)
+
+	rest: []u8
+	rest, error = arena_alloc_rest(&arena, ROOM - 112)
+	testing.expect(t, error == nil && len(rest) == ROOM - 112, "the rest of the block was enough")
+	testing.expect_value(t, uintptr(raw_data(rest)), uintptr(raw_data(kept)) + 112)
+	testing.expect_value(t, arena.stats.blocks, 1)
+	rest = arena_trim(&arena, rest, 0)
+	testing.expect(t, rest == nil)
+	testing.expect_value(t, arena_room(&arena), ROOM - 112)
+
+	rest, error = arena_alloc_rest(&arena, ROOM - 111)
+	testing.expect(t, error == nil && len(rest) == ROOM, "a new block, whole")
+	testing.expect_value(t, arena.stats.blocks, 2)
+	large: []u8
+	large, error = arena_alloc_rest(&arena, 3 * BLOCK)
+	testing.expect_value(t, error, nil)
+	testing.expect_value(t, len(large), 4 * BLOCK - ARENA_BLOCK_HEADER)
+	testing.expect_value(t, arena.stats.large_blocks, 1)
+
+	for least in ([]int{-1, 0}) {
+		_, error = arena_alloc_rest(&arena, least)
+		testing.expect_value(t, error, Error(Allocator_Error.Invalid_Argument))
+	}
+
+	_, error = arena_alloc_rest(&arena, 1, 2 * BLOCK_ALIGNMENT)
+	testing.expect_value(t, error, Error(Allocator_Error.Invalid_Argument))
+}
+
+@(test)
+an_arena_shrinks_only_its_last_piece :: proc(t: ^testing.T) {
+	when !testing.INLINE {
+		buffer: [4096]u8
+		backing: mem.Arena
+		mem.arena_init(&backing, buffer[:])
+		pool: Block_Pool
+		assert(block_pool_init(&pool, {block_bytes = 1024, backing = mem.arena_allocator(&backing)}) == .None)
+		arena: Arena
+		assert(arena_init(&arena, &pool) == .None)
+		first, _ := arena_alloc(&arena, 100)
+		_, _ = arena_alloc(&arena, 100)
+		testing.expect_assert(t, "only the last piece can shrink")
+		_ = arena_trim(&arena, first, 10)
+	}
+}

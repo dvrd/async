@@ -165,6 +165,42 @@ arena_bump :: proc(arena: ^Arena, size, alignment: int) -> []u8 {
 	return result
 }
 
+arena_room :: proc(arena: ^Arena, alignment: int = mem.DEFAULT_ALIGNMENT) -> int {
+	if arena.current == nil do return 0
+	start := (arena.offset + alignment - 1) &~ (alignment - 1)
+
+	return max(arena.current.bytes - start, 0)
+}
+
+arena_alloc_rest :: proc(
+	arena: ^Arena,
+	least: int,
+	alignment: int = mem.DEFAULT_ALIGNMENT,
+) -> ([]u8, Error) {
+	if least < 1 || alignment < 1 || alignment > BLOCK_ALIGNMENT {
+		return nil, Allocator_Error.Invalid_Argument
+	}
+
+	if arena_room(arena, alignment) < least {
+		if error := arena_grow(arena, least, alignment); error != nil do return nil, error
+	}
+
+	rest := arena_bump(arena, arena_room(arena, alignment), alignment)
+	assert(len(rest) >= least)
+	arena.last = raw_data(rest)
+
+	return rest, nil
+}
+
+arena_trim :: proc(arena: ^Arena, memory: []u8, size: int) -> []u8 {
+	assert(arena.last != nil && raw_data(memory) == arena.last, "only the last piece can shrink")
+	assert(size >= 0 && size <= len(memory))
+	kept, error := arena_resize(arena, raw_data(memory), len(memory), size, 1, false)
+	assert(error == nil && len(kept) == size)
+
+	return kept
+}
+
 arena_grow :: proc(arena: ^Arena, size, alignment: int) -> Error {
 	if size > max(int) - ARENA_BLOCK_HEADER - alignment do return Allocator_Error.Overflow
 	block, error := arena_take_block(arena, ARENA_BLOCK_HEADER + size + alignment - 1)
