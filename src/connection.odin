@@ -48,6 +48,7 @@ Connection_Transport :: struct {
 	linger_ended:          Linger_End,
 	_read_parked:          bool,
 	_readable:             Connection_Readable_Wait,
+	received, sent:        int,
 }
 
 Connection_Readable_Wait :: struct {
@@ -561,6 +562,12 @@ connection_progress :: proc(s: ^Connection_Transport, channel: ^Connection_Opera
 		}
 
 		channel.count += n
+
+		if write {
+			s.sent += n
+		} else {
+			s.received += n
+		}
 
 		if rt.is_error(error, .Pending) {
 			if write {

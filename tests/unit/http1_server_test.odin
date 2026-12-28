@@ -246,6 +246,8 @@ h1_server_finishes_a_partial_continue_before_the_response :: proc(t: ^testing.T)
 	for commit in Commit {
 		c := new(H1_Server)
 		defer free(c)
+		stream: Stream
+		c._stream = &stream
 		c._self = c
 		c._out = make([]u8, http.MAX_HEADER_SIZE + len(interim))
 		defer delete(c._out)
@@ -279,7 +281,8 @@ h1_server_finishes_a_partial_continue_before_the_response :: proc(t: ^testing.T)
 
 	c := new(H1_Server)
 	defer free(c)
-	c._self = c
+	stream: Stream
+	c._self, c._stream = c, &stream
 	c._out = make([]u8, http.MAX_HEADER_SIZE + len(interim))
 	defer delete(c._out)
 	c._phase = .Request
@@ -325,6 +328,8 @@ h1_respond_upgrade_needs_an_open_upgrade_request :: proc(t: ^testing.T) {
 		}{.After_Response, .No_Upgrade_Asked}) {
 		c := new(H1_Server)
 		defer free(c)
+		stream: Stream
+		c._stream = &stream
 		c._self = c
 		c._out = make([]u8, http.MAX_HEADER_SIZE)
 		defer delete(c._out)
@@ -355,6 +360,8 @@ h1_respond_upgrade_needs_an_open_upgrade_request :: proc(t: ^testing.T) {
 h1_respond_abandon_drops_the_exchange :: proc(t: ^testing.T) {
 	c := new(H1_Server)
 	defer free(c)
+	stream: Stream
+	c._stream = &stream
 	c._self = c
 	c._out = make([]u8, http.MAX_HEADER_SIZE)
 	defer delete(c._out)
@@ -417,6 +424,8 @@ h1_respond_grows_the_head_buffer_for_a_long_head :: proc(t: ^testing.T) {
 		defer budget.block_pool_destroy(&buffers)
 		head := make([]u8, REQUEST_BLOCK_BYTES)
 		defer delete(head)
+		stream: Stream
+		c._stream = &stream
 		c._self = c
 		c._allocator = context.allocator
 		c._head_block = raw_data(head)

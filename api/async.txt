@@ -1524,6 +1524,8 @@ internal	Connection_Transport	struct	struct
 internal	Connection_Transport.close_error	field	net.Network_Error
 internal	Connection_Transport.cause	field	rt.Error
 internal	Connection_Transport.linger_ended	field	Linger_End
+internal	Connection_Transport.received	field	int
+internal	Connection_Transport.sent	field	int
 internal	DEFAULT_TEMP_BYTES	alias	rt.DEFAULT_TEMP_BYTES
 internal	DEFAULT_TEMP_BYTES	target	untyped integer
 internal	DIAL_DEFAULT_DNS_ATTEMPT_TIMEOUT	alias	time.Second
@@ -4850,6 +4852,7 @@ internal	sleep_until_earlier	target	proc(r: ^Runtime, deadline: Deadline) -> Err
 internal	stream_abandon	proc	proc(s: ^Stream)
 internal	stream_begin_check	proc	proc(s: ^Stream, task: ^Task) -> Error
 internal	stream_bind	proc	proc(s: ^Stream) -> Error
+internal	stream_blocked	proc	proc(s: ^Stream) -> bool
 internal	stream_bridge_free	proc	proc(s: ^Stream, b: ^Stream_Bridge)
 internal	stream_client_handshake_done	proc	proc(op: ^tls_api.Async_Handshake_Operation)
 internal	stream_close_bare	proc	proc(s: ^Stream) -> Error
@@ -4869,17 +4872,21 @@ internal	stream_idle	proc	proc(s: ^Stream) -> bool
 internal	stream_io_check	proc	proc(s: ^Stream, deadline: Deadline) -> Error
 internal	stream_linger	proc	proc(s: ^Stream, l: ^Stream_Linger, deadline: Deadline) -> Resume_Result
 internal	stream_linger_end	proc	proc(s: ^Stream) -> Linger_End
+internal	stream_moved	proc	proc(s: ^Stream) -> int
 internal	stream_net_error	proc	proc(s: ^Stream, e: net.Network_Error) -> Error
 internal	stream_note_tls	proc	proc(s: ^Stream)
 internal	stream_peer_identity	proc	proc(s: ^Stream) -> Peer_Identity
 internal	stream_phase_error	proc	proc(s: ^Stream) -> Error
-internal	stream_progress	proc	proc(s: ^Stream) -> [5]bool
+internal	stream_progress	proc	proc(s: ^Stream) -> [6]bool
 internal	stream_pump	proc	proc(s: ^Stream) -> (Resume_Result, Error)
 internal	stream_read_done	proc	proc(op: ^net.Async_Operation)
+internal	stream_sending	proc	proc(s: ^Stream) -> bool
+internal	stream_sent	proc	proc(s: ^Stream) -> int
 internal	stream_server_handshake_done	proc	proc(op: ^tls_api.Server_Async_Handshake_Operation)
 internal	stream_set_protocol	proc	proc(s: ^Stream, protocol: string)
 internal	stream_sleep	proc	proc(s: ^Stream, wake: Deadline) -> Error
 internal	stream_submit_close	proc	proc(s: ^Stream)
+internal	stream_tcp_wrote	proc	proc(s: ^Stream, n, wanted: int)
 internal	stream_teardown	proc	proc(s: ^Stream) -> Resume_Result
 internal	stream_tls_cancel_readable	proc	proc(user: rawptr)
 internal	stream_tls_direct_idle	proc	proc(s: ^Stream) -> bool

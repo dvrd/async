@@ -506,6 +506,13 @@ TD_Filler :: struct {
 		Finished,
 	},
 	batch:     []u8,
+	refills:   int,
+	quiet:     time.Duration,
+	quiet_by:  Deadline,
+	close_after: time.Duration,
+	close_by:  Deadline,
+	timer:     i64,
+	sent:      int,
 	deadlines:      bool,
 	wait_first:     bool,
 	waited:         Error,
@@ -578,7 +585,20 @@ td_filler_resume :: proc(data: rawptr) -> Resume_Result {
 				f.step = .Quiesce
 				continue
 			}
-			n, error := stream_write(&f.stream, f.batch, {})
+			n, error := stream_write(&f.stream, f.batch[f.written % len(f.batch):], {})
+			if f.tail && error_is(error, .Pending) {
+				if sent := stream_sent(&f.stream); f.quiet > 0 && sent != f.sent {
+					f.sent, f.quiet_by = sent, deadline_after(f.task.runtime, f.quiet)
+				}
+				if f.quiet > 0 && deadline_expired(f.task.runtime, f.quiet_by) {
+					f.step = .Close
+					continue
+				}
+				waited := stream_wait(&f.stream, false, true, f.quiet_by)
+				if waited == nil || is_timeout(waited) do return .Yield
+				if error_is(waited, .Pending) do return .Waiting
+				error = waited
+			}
 			if error != nil {
 				f.first = error
 				stream_abort(&f.stream)
@@ -588,26 +608,36 @@ td_filler_resume :: proc(data: rawptr) -> Resume_Result {
 			f.written += n
 			f.direct = tls_api_direct_writes(&f.stream)
 			if stream_tls_sending(&f.stream) || f.written > 64 << 20 {
-				f.tail = stream_tls_sending(&f.stream)
-				if f.tail {
-					_, f.behind = stream_write(&f.stream, f.batch[:10], {})
+				if !f.tail {
+					f.tail = stream_tls_sending(&f.stream)
+					if f.tail {
+						_, f.behind = stream_write(&f.stream, f.batch[:10], {})
+					}
+					sync.post(&f.filled)
 				}
-				sync.post(&f.filled)
+				if f.refills > 0 {
+					f.refills -= 1
+					continue
+				}
 				f.step = .Close
 			}
 		case .Close:
 			_ = stream_drive(&f.stream)
-			error := stream_close(&f.stream, deadline_after(f.task.runtime, 20 * time.Second))
+			if f.close_by == {} {
+				f.close_by = deadline_after(f.task.runtime, f.close_after)
+			}
+			error := stream_close(&f.stream, f.close_by)
 			if f.first == nil {
 				f.first = error
 			}
 			if error == .Pending {
 				if stream_wait(&f.stream, false, false, {}) == .Pending {
+					f.timer = f.task.timer_deadline
 					return .Waiting
 				}
 				return .Yield
 			}
-			f.closed = error
+			f.closed, f.sent = error, stream_sent(&f.stream)
 			f.step = .Quiesce
 		case .Quiesce:
 			_ = stream_drive(&f.stream)
@@ -635,6 +665,74 @@ tls_api_direct_writes :: proc(s: ^Stream) -> int {
 
 @(test)
 tls_direct_close_after_a_partial_write_sends_it_whole_then_close_notify :: proc(t: ^testing.T) {
+	td_filler_expect_whole(t, {})
+}
+
+@(test)
+tls_direct_writer_goes_on_after_each_blocked_write :: proc(t: ^testing.T) {
+	td_filler_expect_whole(t, {refills = 16})
+}
+
+@(test)
+tls_direct_close_ends_at_its_deadline_when_the_peer_reads_nothing :: proc(t: ^testing.T) {
+	WAIT :: 200 * time.Millisecond
+	td_filler_run(t, {refills = max(int), quiet = WAIT, close_after = WAIT}, proc(t: ^testing.T, f: ^TD_Filler, conn: ^tls_api.Conn) {
+		testing.expect(t, sync.sema_wait_with_timeout(&f.finished, 20 * time.Second), "the close ended without its peer")
+		testing.expect_value(t, f.closed, Error(.Deadline_Exceeded))
+		testing.expect_value(t, f.timer, f.close_by.at)
+		received, last := td_filler_drain(t, conn)
+		testing.expectf(t, received < f.written, "%d of %d octets arrived after the cut", received, f.written)
+		testing.expectf(t, last != tls_api.Error(tls_api.Protocol_Error.Close_Notify), "a cut answer ended cleanly")
+		transport := cast(^net.TCP_Connection)conn.transport.data
+		sent, error := net.send_tcp(transport.socket, {0})
+		testing.expectf(t, error != nil, "the connection still takes octets: %d", sent)
+	})
+}
+
+td_filler_expect_whole :: proc(t: ^testing.T, options: TD_Filler_Options) {
+	td_filler_run(t, options, proc(t: ^testing.T, f: ^TD_Filler, conn: ^tls_api.Conn) {
+		time.sleep(100 * time.Millisecond)
+		received, last := td_filler_drain(t, conn)
+		testing.expect(t, sync.sema_wait_with_timeout(&f.finished, 20 * time.Second), "the server finished")
+		testing.expect_value(t, f.first, General_Error.Pending)
+		testing.expect_value(t, f.closed, nil)
+		testing.expect_value(t, received, f.written)
+		testing.expectf(t, f.sent > f.written, "%d octets sent for %d", f.sent, f.written)
+		testing.expectf(t, last == tls_api.Error(tls_api.Protocol_Error.Close_Notify), "the end is close_notify: %v", last)
+	})
+}
+
+td_filler_drain :: proc(t: ^testing.T, conn: ^tls_api.Conn) -> (received: int, last: tls_api.Error) {
+	mismatch := false
+	chunk: [16384]u8
+	for {
+		n, error := tls_api.read(conn, chunk[:])
+		for i in 0 ..< max(n, 0) {
+			if chunk[i] != u8('a' + (received + i) % (4 * TLS_MAX_PLAINTEXT) % 26) {
+				mismatch = true
+			}
+		}
+		received += max(n, 0)
+		if error != nil || n <= 0 {
+			last = error
+			break
+		}
+	}
+	testing.expect(t, !mismatch, "the octets arrived in order")
+	return
+}
+
+TD_Filler_Options :: struct {
+	refills:     int,
+	quiet:       time.Duration,
+	close_after: time.Duration,
+}
+
+td_filler_run :: proc(
+	t: ^testing.T,
+	options: TD_Filler_Options,
+	check: proc(t: ^testing.T, f: ^TD_Filler, conn: ^tls_api.Conn),
+) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	roots: Cert_Pool
 	chain := #load("../tests/testdata/credentials/pss-ec-chain.pem")
@@ -664,6 +762,8 @@ tls_direct_close_after_a_partial_write_sends_it_whole_then_close_notify :: proc(
 	defer free(f)
 	certs := [1]^Certificate{ store }
 	f.config = {certificates = certs[:]}
+	f.refills, f.quiet = options.refills, options.quiet
+	f.close_after = options.close_after if options.close_after > 0 else 20 * time.Second
 	f.batch = make([]u8, 4 * TLS_MAX_PLAINTEXT)
 	defer delete(f.batch)
 	for &b, i in f.batch {
@@ -703,31 +803,7 @@ tls_direct_close_after_a_partial_write_sends_it_whole_then_close_notify :: proc(
 	testing.expect(t, f.tail, "a direct write was taken only in part")
 	testing.expect(t, f.direct > 0, "the writes were direct")
 	testing.expect_value(t, f.behind, General_Error.Pending)
-	time.sleep(100 * time.Millisecond)
-
-	received := 0
-	mismatch := false
-	chunk: [16384]u8
-	last: tls_api.Error
-	for {
-		n, error := tls_api.read(&conn, chunk[:])
-		for i in 0 ..< max(n, 0) {
-			if chunk[i] != u8('a' + (received + i) % (4 * TLS_MAX_PLAINTEXT) % 26) {
-				mismatch = true
-			}
-		}
-		received += max(n, 0)
-		if error != nil || n <= 0 {
-			last = error
-			break
-		}
-	}
-	testing.expect(t, sync.sema_wait_with_timeout(&f.finished, 20 * time.Second), "the server finished")
-	testing.expect_value(t, f.first, General_Error.Pending)
-	testing.expect_value(t, f.closed, nil)
-	testing.expect_value(t, received, f.written)
-	testing.expect(t, !mismatch, "the octets arrived in order")
-	testing.expectf(t, last == tls_api.Error(tls_api.Protocol_Error.Close_Notify), "the end is close_notify: %v", last)
+	check(t, f, &conn)
 	tls_api.conn_close(&conn)
 	shutdown(&r)
 	testing.expect(t, join(&r) == nil)

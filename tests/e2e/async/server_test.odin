@@ -3212,6 +3212,7 @@ server_http1_sends_nothing_of_a_chunk_its_handler_released :: proc(t: ^testing.T
 	for {
 		n, error := net.recv_tcp(client, scratch)
 		if n <= 0 || error != nil {
+			testing.expectf(t, error == nil, "the end of a failed answer: %v", error)
 			break
 		}
 

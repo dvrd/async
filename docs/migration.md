@@ -118,6 +118,25 @@ The body now lies in the 4 KB blocks of its request over HTTP/1.1, HTTP/2 and HT
 - Root: `h1_respond_bytes` and `h2_respond_bytes` return only an `Error`; they answer or fail. `server_answer_fill`, `server_answer_release`, `Server_Request._answer` and `Server_Request._owned` are gone. New in `shared:async/budget`: `Arena_Piece`, `Arena_Pieces`, `arena_store` and the `arena_pieces_*` procedures.
 - For a host that drives `shared:async/http/v2` itself: `connection_send_data` takes a `rest`, the pieces that follow `data`, as its last parameter. Without it nothing changes.
 
+### An HTTP/1.1 client that reads nothing is disconnected
+
+`write_timeout` (5 s) ends a connection whose client takes nothing of its answer. Over TLS it did not. The server saw the timeout pass and closed the connection politely, which waits until the socket takes what is left, and that wait had no limit. A client that asked for more than its socket holds and never read it kept its connection and all it held for as long as it wanted. Every server begun with `server_begin` since v0.14.0 has this hole. In a measurement 20 of 20 such connections were still open after 60 s. Now none is after 10 s.
+
+- `stream_close` keeps the deadline it was given, whatever the task waits for afterwards. New: `stream_sending` and `stream_blocked` say whether octets still wait for the client, `stream_sent` and `stream_moved` count those the socket moved.
+- A connection that is cut while octets of its answer wait is reset. The system kept those octets for a client whose machine still answered: 339 KB for each closed connection, for all of the 120 s that a measurement lasted.
+- **Hosts check:** nothing in code. A client that is cut can see a reset where it saw the end of the connection.
+
+### A stream goes on as soon as its blocked TLS write is done
+
+The last octets of a blocked record could go out while the stream was getting ready to wait. It did not take that for progress. It slept although it could write again, until the client sent something, a timer ran or a deadline passed. A server begun with `server_begin` looks at its connections once a second, so an answer that filled the buffer of its socket (about 213 KB with the usual system settings) could lose most of a second each time. Every release since v0.14.0 has this. Measured through a round trip of 50 ms:
+
+| HTTP/1.1 client | v0.16.2 | Now |
+| --- | --- | --- |
+| 10 whole answers of 1 MiB, one after the other | 13.7 s | 2.2 s |
+| 2,000 answers of 2 KB, asked for at once | 11.4 s | 1.2 s |
+
+`stream_wait` now answers that the stream can go on. **Hosts check:** nothing in code. A host that runs its own loop over `stream_write` and `stream_wait` may have no such timer: its connection could sleep until its deadline. Saba's WebSocket loop waits this way.
+
 ### A QUIC connection takes the records past its first sixteen streams eight at a time
 
 A connection holds the QUIC records of 16 streams. With the 17th it took a block of 46 KB with the records of 136 more. A 1 GiB server for 1,000 connections had 440 of these blocks, so no more than 440 clients could have more streams open at the same time.

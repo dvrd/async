@@ -52,6 +52,9 @@ pool_server_resume :: proc(data: rawptr) -> Resume_Result {
 			if run.ws {
 				return pool_server_ws(run, request, response)
 			}
+			if strings.has_prefix(request_path(request), "/stream/") {
+				return pool_server_stream(run, request, response)
+			}
 			if run.hold && request_path(request) == "/hold" {
 				if request_closed(request) {
 					return .Done
@@ -78,8 +81,10 @@ pool_server_resume :: proc(data: rawptr) -> Resume_Result {
 				}
 			}
 			size := len(run.body)
-			if run.sized {
+			if strings.has_prefix(request_path(request), "/size/") {
 				size, _ = strconv.parse_int(request_path(request)[len("/size/"):])
+			}
+			if run.sized {
 				socket := request._via.(Server_H1).connection._stream._socket
 				raw := rt.socket_reactor(socket).slots[u32(socket._token) - 1].socket
 				assert(net.set_option(raw, .Send_Buffer_Size, 16 * 1024) == .None)
@@ -101,6 +106,43 @@ pool_server_resume :: proc(data: rawptr) -> Resume_Result {
 	}
 
 	return server_resume(&run.s)
+}
+
+pool_server_stream :: proc(
+	run: ^Pool_Server,
+	request: ^Server_Request,
+	response: ^Server_Response,
+) -> Resume_Result {
+	Answer :: struct {
+		body: Exchange_Body,
+		left: int,
+	}
+	answer := cast(^Answer)request.user
+	if request_closed(request) {
+		if answer != nil do exchange_destroy(&answer.body)
+		return .Done
+	}
+	if answer == nil {
+		answer = new(Answer, request_allocator(request))
+		answer.left, _ = strconv.parse_int(request_path(request)[len("/stream/"):])
+		assert(response_exchange_init(response, &answer.body) == nil)
+		head := HTTP_Response_Head{status = .OK, content_length = i64(answer.left)}
+		assert(exchange_respond(&answer.body, head) == nil)
+		assert(response_send(response, &answer.body) == nil)
+		request.user = answer
+	}
+	for answer.left > 0 {
+		size := min(answer.left, len(run.body), 16 << 10)
+		chunk, failed := owned_copy_bounded(run.body[:size], size)
+		assert(failed == nil)
+		if exchange_submit(&answer.body, &chunk) != .Accepted {
+			owned_destroy(&chunk)
+			return .Waiting
+		}
+		answer.left -= size
+	}
+	_ = exchange_finish(&answer.body)
+	return .Waiting
 }
 
 pool_server_start :: proc(t: ^testing.T, r: ^Runtime, run: ^Pool_Server) -> bool {
@@ -2285,6 +2327,7 @@ clients_that_read_no_answer_leave_memory_for_the_others :: proc(t: ^testing.T) {
 	first_blocks := total / 4
 	first := unread_ask(t, run.port, first_blocks * 4000)
 	defer net.close(first)
+	assert(net.set_option(first, .Receive_Timeout, 30 * time.Second) == .None)
 	held := unread_wait(run, first_blocks, total)
 	testing.expectf(t, held >= first_blocks, "%d of %d blocks held by one client", held, total)
 
@@ -2302,7 +2345,6 @@ clients_that_read_no_answer_leave_memory_for_the_others :: proc(t: ^testing.T) {
 	buffer := make([]u8, 1 << 20)
 	defer delete(buffer)
 	got := 0
-	assert(net.set_option(first, .Receive_Timeout, 30 * time.Second) == .None)
 	for {
 		n, error := net.recv_tcp(first, buffer)
 		if n <= 0 || error != nil do break

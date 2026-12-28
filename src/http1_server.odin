@@ -1989,6 +1989,12 @@ h1_server_wait_step :: proc(
 h1_server_fail :: proc(c: ^H1_Server, error: Error) -> Resume_Result {
 	h1_server_record(c, error, .Deadline_Failed if is_timeout(error) else .IO_Failed)
 
+	if stream_blocked(c._stream) &&
+	   h1_transfer_expired(&c._write, h1_transfer_rate(c, c._write_rate)) {
+		h1_server_abort(c)
+		return .Done
+	}
+
 	return h1_server_close(c)
 }
 

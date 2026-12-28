@@ -55,6 +55,8 @@ Stream :: struct {
 	_linger:    Stream_Linger,
 	_dns_error: DNS_Error,
 	_begin_failed: bool,
+	_refused:   bool,
+	_sent:      int,
 	_slot:      ^Stream_Slot,
 }
 
@@ -147,6 +149,7 @@ stream_tls_try_read :: proc(
 	n, error := read(s._socket, dst)
 
 	if error == nil {
+		s._bridge.transport.received += n
 		return n, .Read, nil
 	}
 
@@ -168,6 +171,27 @@ stream_tls_sending :: proc(s: ^Stream) -> bool {
 	t := s._tls
 
 	return t != nil && t.server != nil && tls_api.server_async_sending(t.server)
+}
+
+stream_sending :: proc(s: ^Stream) -> bool {
+	t := s._tls
+
+	return t != nil && (t.write_started && !t.write_done || stream_tls_sending(s))
+}
+
+stream_blocked :: proc(s: ^Stream) -> bool {
+	return s._refused if s.kind == .TCP else stream_sending(s)
+}
+
+stream_sent :: proc(s: ^Stream) -> int {
+	b := s._bridge
+
+	return b.transport.sent if b != nil else s._sent
+}
+
+stream_tcp_wrote :: proc(s: ^Stream, n, wanted: int) {
+	s._sent += n
+	s._refused = n < wanted
 }
 
 stream_waits_for_records :: proc(s: ^Stream) -> bool {
@@ -194,6 +218,7 @@ stream_tls_try_write :: proc(
 	n, error := write(s._socket, src)
 
 	if error == nil {
+		s._bridge.transport.sent += n
 		return n, .Wrote, nil
 	}
 
@@ -440,6 +465,7 @@ stream_write :: proc(s: ^Stream, data: []u8, deadline: Deadline) -> (int, Error)
 
 	if s.kind == .TCP {
 		n, error := write(s._socket, data, deadline)
+		stream_tcp_wrote(s, n, len(data))
 
 		return n, error_from_runtime(error)
 	}
@@ -470,16 +496,17 @@ stream_write_parts :: proc(s: ^Stream, parts: [][]u8, deadline: Deadline) -> (in
 		return 0, stream_phase_error(s)
 	}
 
-	if s.kind == .TCP {
-		n, error := write_parts(s._socket, parts, deadline)
-
-		return n, error_from_runtime(error)
-	}
-
 	total := 0
 
 	for part in parts {
 		total += len(part)
+	}
+
+	if s.kind == .TCP {
+		n, error := write_parts(s._socket, parts, deadline)
+		stream_tcp_wrote(s, n, total)
+
+		return n, error_from_runtime(error)
 	}
 
 	if error := stream_tls_write_ready(s, total, deadline); error != nil || total == 0 {
@@ -726,11 +753,7 @@ stream_wait_progress :: proc(
 	}
 
 	open := s._phase == .Open && !s._handed
-	wake := deadline
-
-	if s._phase != .Open && s._deadline != {} && (wake == {} || s._deadline.at < wake.at) {
-		wake = s._deadline
-	}
+	wake := h2_earlier(deadline, s._deadline)
 
 	if s._linger.active {
 		wake = h2_earlier(wake, s._linger.until)
@@ -787,10 +810,7 @@ stream_wait_progress :: proc(
 			}
 		}
 
-		if write &&
-		   (!t.write_started || t.write_done) &&
-		   !stream_tls_sending(s) &&
-		   !t.outgoing_waits {
+		if write && !stream_sending(s) && !t.outgoing_waits {
 			return {}, true
 		}
 
@@ -814,7 +834,7 @@ stream_wait_progress :: proc(
 		}
 
 		if !write {
-			after[1] = before[1]
+			after[1], after[5] = before[1], before[5]
 		}
 	}
 
@@ -861,14 +881,12 @@ stream_close :: proc(s: ^Stream, deadline: Deadline) -> Error {
 	}
 
 	b := s._bridge
+	s._deadline = deadline
 
 	if !b.close_submitted {
 		if deadline_expired(s._runtime, deadline) {
 			stream_abort(s)
-		} else if t := s._tls;
-		          t != nil &&
-		          t.write_error == nil &&
-		          (t.write_started && !t.write_done || stream_tls_sending(s)) {
+		} else if stream_sending(s) && s._tls.write_error == nil {
 			return .Pending
 		} else {
 			_ = connection_linger(
@@ -902,6 +920,10 @@ stream_abort :: proc(s: ^Stream) {
 		return
 	}
 
+	if stream_blocked(s) {
+		_ = rt.set_option(s._socket, .Linger, time.Duration(0))
+	}
+
 	if s._bridge == nil {
 		s._linger.active = false
 		_ = stream_close_bare(s)
@@ -909,6 +931,7 @@ stream_abort :: proc(s: ^Stream) {
 	}
 
 	b := s._bridge
+	s._deadline = {}
 
 	if b.abandoned {
 		return
@@ -1694,10 +1717,17 @@ stream_pump :: proc(s: ^Stream) -> (Resume_Result, Error) {
 	return result, {}
 }
 
-stream_progress :: proc(s: ^Stream) -> [5]bool {
-	result: [5]bool
+stream_moved :: proc(s: ^Stream) -> int {
+	b := s._bridge
+
+	return b.transport.received + b.transport.sent if b != nil else 0
+}
+
+stream_progress :: proc(s: ^Stream) -> [6]bool {
+	result: [6]bool
 	if t := s._tls; t != nil {
-		result = { t.read_done, t.write_done, t.handshake_done, false, false }
+		result = { t.read_done, t.write_done, t.handshake_done, false, false, false }
+		result[5] = stream_tls_sending(s)
 	}
 
 	if b := s._bridge; b != nil {
