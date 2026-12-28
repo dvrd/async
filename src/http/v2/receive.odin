@@ -194,17 +194,7 @@ connection_feed :: proc(c: ^Connection, src: []u8, work: u32 = 0) -> Feed_Result
 	}
 
 	if bytes.alias(src, r._scratch) { return { error = .Overlapping_Buffers } }
-	if bytes.alias(src, s._output._storage) { return { error = .Overlapping_Buffers } }
-
-	if bytes.alias(
-		src,
-		mem.byte_slice(
-			raw_data(s._output._entries),
-			len(s._output._entries) * size_of(Output_Entry),
-		),
-	) {
-		return { error = .Overlapping_Buffers }
-	}
+	if output_alias(&s._output, src) { return { error = .Overlapping_Buffers } }
 
 	budget := work
 
@@ -1854,11 +1844,19 @@ Output_Entry :: struct {
 	control:               bool,
 }
 
+Output_Segment :: struct {
+	previous, next: ^Output_Segment,
+	entries:        [OUTPUT_SEGMENT_FRAMES]Output_Entry,
+}
+
+OUTPUT_SEGMENT_FRAMES :: 2
+
 Output_State :: struct {
-	_entries:                         []Output_Entry,
-	_storage:                         []u8,
+	_home, _spare:                    ^Output_Segment,
+	_oldest, _newest:                 ^Output_Segment,
 	_allocator:                       mem.Allocator,
-	_head, _count, _slot_bytes:       int,
+	_head, _count, _places:           int,
+	_slot_bytes:                      int,
 	_reserved:                        int,
 	_limit:                           int,
 	_queued:                          u64,
@@ -1880,103 +1878,202 @@ control_init :: proc(
 	if capacity < 1 { return HTTP2_Error.Invalid_Config }
 	if capacity > MAX_LOCAL_ITEMS { return HTTP2_Error.Invalid_Config }
 	if slot_bytes < 69 { return HTTP2_Error.Invalid_Config }
-	if capacity > max(int) / slot_bytes { return HTTP2_Error.Invalid_Config }
+	if slot_bytes > MAX_LOCAL_BYTES { return HTTP2_Error.Invalid_Config }
 
-	initial := min(capacity, OUTPUT_INITIAL_FRAMES)
-	entries, allocation := stream_metadata_allocate(Output_Entry, initial, allocator)
+	output^ = { _slot_bytes = slot_bytes, _limit = capacity, _allocator = allocator }
+	error := output_segment_add(output)
+	output._home = output._newest
 
-	if allocation != nil {
-		return allocation
+	return error
+}
+
+output_segment_words :: proc(output: ^Output_State) -> int {
+	#assert(size_of(Output_Segment) % size_of(uintptr) == 0)
+	#assert(align_of(Output_Segment) <= align_of(uintptr))
+	bytes := size_of(Output_Segment) + OUTPUT_SEGMENT_FRAMES * output._slot_bytes
+
+	return (bytes + size_of(uintptr) - 1) / size_of(uintptr)
+}
+
+output_segment_add :: proc(output: ^Output_State) -> Error {
+	segment := output._spare
+	output._spare = nil
+
+	if segment == nil {
+		grant, allocation := stream_metadata_allocate(
+			uintptr,
+			output_segment_words(output),
+			output._allocator,
+		)
+
+		if allocation != nil {
+			return allocation
+		}
+
+		segment = cast(^Output_Segment)raw_data(grant)
 	}
 
-	storage, storage_error := stream_metadata_allocate(u8, initial * slot_bytes, allocator)
+	segment.previous, segment.next = output._newest, nil
 
-	if storage_error != nil {
-		delete(entries, allocator)
-		return storage_error
+	if output._newest == nil {
+		output._oldest = segment
+	} else {
+		output._newest.next = segment
 	}
 
-	output^ = {
-		_entries    = entries,
-		_storage    = storage,
-		_slot_bytes = slot_bytes,
-		_limit      = capacity,
-		_allocator  = allocator,
-	}
+	output._newest = segment
+	output._places += OUTPUT_SEGMENT_FRAMES
 
 	return {}
 }
 
-OUTPUT_INITIAL_FRAMES :: 4
+output_segment_leave :: proc(output: ^Output_State) {
+	drained := output._oldest
+	output._oldest = drained.next
+	output._places -= OUTPUT_SEGMENT_FRAMES
+	output._head = 0
+
+	if output._oldest == nil {
+		output._newest = nil
+	} else {
+		output._oldest.previous = nil
+	}
+
+	if drained == output._home {
+		output._spare = drained
+	} else {
+		output_segment_free(output, drained)
+	}
+}
+
+output_segment_free :: proc(output: ^Output_State, segment: ^Output_Segment) {
+	delete(([^]uintptr)(segment)[:output_segment_words(output)], output._allocator)
+}
 
 output_make_room :: proc(output: ^Output_State) -> bool {
-	if output._count < len(output._entries) {
+	if output._count == output._limit {
+		return false
+	}
+
+	assert(output._head + output._count <= output._places)
+
+	if output._head + output._count < output._places {
 		return true
 	}
 
-	if output._borrowed || output._reserved != 0 || len(output._entries) >= output._limit {
-		return false
-	}
-
-	grown := max(OUTPUT_INITIAL_FRAMES, 2 * len(output._entries))
-
-	return output_grow(output, min(output._limit, grown)) == nil
+	return output_segment_add(output) == nil
 }
 
-output_trim :: proc(output: ^Output_State) -> bool {
-	if len(output._entries) <= OUTPUT_INITIAL_FRAMES {
-		return false
-	}
+output_place :: proc(output: ^Output_State) -> (entry: ^Output_Entry, slot: []u8) {
+	place := output._head + output._count
+	assert(place >= output._places - OUTPUT_SEGMENT_FRAMES && place < output._places)
+	at := place % OUTPUT_SEGMENT_FRAMES
+	storage := ([^]u8)(output._newest)[size_of(Output_Segment):]
 
-	if output._count > 0 || output._borrowed || output._reserved != 0 || output._lent != 0 {
-		return false
-	}
-
-	delete(output._entries, output._allocator)
-	delete(output._storage, output._allocator)
-	output._entries, output._storage, output._head = nil, nil, 0
-	_ = output_grow(output, min(output._limit, OUTPUT_INITIAL_FRAMES))
-
-	return true
+	return &output._newest.entries[at], storage[at * output._slot_bytes:][:output._slot_bytes]
 }
 
-output_grow :: proc(output: ^Output_State, capacity: int) -> Error {
-	assert(capacity > len(output._entries) && !output._borrowed && output._reserved == 0)
-	entries, allocation := stream_metadata_allocate(Output_Entry, capacity, output._allocator)
+output_front :: proc(output: ^Output_State) -> ^Output_Entry {
+	assert(output._count > 0)
+	return &output._oldest.entries[output._head]
+}
 
-	if allocation != nil {
-		return allocation
+output_drop :: proc(output: ^Output_State) {
+	assert(!output._borrowed)
+	front := output_front(output)
+
+	if front.control {
+		output._control -= 1
 	}
 
-	storage, storage_error := stream_metadata_allocate(
-		u8,
-		capacity * output._slot_bytes,
-		output._allocator,
-	)
+	front^ = {}
+	output._head += 1
+	output._count -= 1
 
-	if storage_error != nil {
-		delete(entries, output._allocator)
-		return storage_error
+	if output._head == OUTPUT_SEGMENT_FRAMES && output._oldest.next != nil {
+		output_segment_leave(output)
 	}
 
-	old_storage := output._storage
+	if output._count == 0 && output._reserved == 0 {
+		output_rewind(output)
+	}
+}
 
-	for i in 0 ..< output._count {
-		from := (output._head + i) % len(output._entries)
-		entry := output._entries[from]
-		source := old_storage[from * output._slot_bytes:(from + 1) * output._slot_bytes]
-		slot := storage[i * output._slot_bytes:(i + 1) * output._slot_bytes]
-		copy(slot, source)
-		entry.wire = output_slot_move(entry.wire, source, slot)
-		entry.payload = output_slot_move(entry.payload, source, slot)
-		entries[i] = entry
+output_rewind :: proc(output: ^Output_State) {
+	assert(output._count == 0 && output._oldest == output._newest)
+	output._head = 0
+
+	if output._oldest == output._home {
+		return
 	}
 
-	delete(output._entries, output._allocator)
-	delete(old_storage, output._allocator)
-	output._entries, output._storage, output._head = entries, storage, 0
+	output_segment_leave(output)
+	error := output_segment_add(output)
+	assert(error == nil && output._oldest == output._home, "the queue's own segment was free")
+}
 
-	return {}
+Output_Walk :: struct {
+	segment:  ^Output_Segment,
+	at, left: int,
+}
+
+output_walk :: proc(output: ^Output_State) -> Output_Walk {
+	return { output._oldest, output._head, output._count }
+}
+
+output_walk_back :: proc(output: ^Output_State) -> Output_Walk {
+	last := output._head + output._count - 1
+	segment := output._newest
+
+	if last < output._places - OUTPUT_SEGMENT_FRAMES {
+		segment = segment.previous
+	}
+
+	return { segment, last %% OUTPUT_SEGMENT_FRAMES, output._count }
+}
+
+output_walk_next :: proc(walk: ^Output_Walk) -> (entry: ^Output_Entry, more: bool) {
+	if walk.left == 0 {
+		return nil, false
+	}
+
+	entry = &walk.segment.entries[walk.at]
+	walk.left -= 1
+	walk.at += 1
+
+	if walk.at == OUTPUT_SEGMENT_FRAMES {
+		walk.segment, walk.at = walk.segment.next, 0
+	}
+
+	return entry, true
+}
+
+output_walk_previous :: proc(walk: ^Output_Walk) -> (entry: ^Output_Entry, more: bool) {
+	if walk.left == 0 {
+		return nil, false
+	}
+
+	entry = &walk.segment.entries[walk.at]
+	walk.left -= 1
+	walk.at -= 1
+
+	if walk.at < 0 {
+		walk.segment, walk.at = walk.segment.previous, OUTPUT_SEGMENT_FRAMES - 1
+	}
+
+	return entry, true
+}
+
+output_alias :: proc(output: ^Output_State, data: []u8) -> bool {
+	size := output_segment_words(output) * size_of(uintptr)
+
+	for segment := output._oldest; segment != nil; segment = segment.next {
+		if bytes.alias(data, mem.byte_slice(segment, size)) {
+			return true
+		}
+	}
+
+	return false
 }
 
 control_initial :: proc(s: ^Connection_State) -> Error {
@@ -2002,7 +2099,7 @@ control_initial :: proc(s: ^Connection_State) -> Error {
 	}
 
 	output := &s._output
-	wire := output._storage[:output._slot_bytes]
+	first, wire := output_place(output)
 	at := 0
 
 	if s._config.role == .Client {
@@ -2022,7 +2119,7 @@ control_initial :: proc(s: ^Connection_State) -> Error {
 	}
 
 	output._group = 1
-	output._entries[0] = {
+	first^ = {
 		wire = wire[:at + n],
 		header = { kind = .Settings, length = u32(count * 6) },
 		payload = wire[at + FRAME_HEADER_SIZE:at + n],
@@ -2061,7 +2158,7 @@ connection_output_front :: proc(c: ^Connection) -> (Output_View, bool) {
 		output._token = { c._state._streams._owner_id, output._generation, u32(output._head) }
 	}
 
-	entry := &output._entries[output._head]
+	entry := output_front(output)
 	view := output_entry_part(entry, entry.offset)
 	output._lent = min(output._lent, len(view)) if output._lent > 0 else len(view)
 
@@ -2084,19 +2181,6 @@ connection_output_status :: proc(c: ^Connection) -> (Output_Status, bool) {
 	output := &c._state._output
 
 	return { output._count, output._queued, output._borrowed, output._limit, output._control }, true
-}
-
-output_slot_move :: proc(bytes, source, target: []u8) -> []u8 {
-	at := uintptr(raw_data(bytes))
-	start := uintptr(raw_data(source))
-
-	if len(bytes) == 0 || at < start || at >= start + uintptr(len(source)) {
-		return bytes
-	}
-
-	offset := int(at - start)
-
-	return target[offset:offset + len(bytes)]
 }
 
 connection_settings_pending :: proc(c: ^Connection) -> (int, bool) {
@@ -2149,8 +2233,9 @@ output_gather_fill :: proc(
 	parts: [][]u8,
 	limit: int,
 ) -> (count, total: int) {
-	for i in 0 ..< output._count {
-		entry := &output._entries[(output._head + i) % len(output._entries)]
+	walk := output_walk(output)
+
+	for entry in output_walk_next(&walk) {
 		size := output_entry_size(entry)
 
 		for offset := entry.offset; offset < size; {
@@ -2195,9 +2280,9 @@ output_hold_body :: proc(
 		return false
 	}
 
-	for i := output._count - 1; i >= 0; i -= 1 {
-		entry := &output._entries[(output._head + i) % len(output._entries)]
+	walk := output_walk_back(output)
 
+	for entry in output_walk_previous(&walk) {
 		if entry.header.kind != .Data || entry.stream != stream || len(entry.tail) == 0 {
 			continue
 		}
@@ -2242,25 +2327,19 @@ connection_output_advance :: proc(c: ^Connection, token: Output_Token, n: int) -
 	completed := 0
 
 	for left := n; left > 0; {
-		entry := &output._entries[output._head]
-		rest := output_entry_size(entry) - entry.offset
+		front := output_front(output)
+		rest := output_entry_size(front) - front.offset
 
 		if left < rest {
-			entry.offset += left
+			front.offset += left
 			break
 		}
 
 		left -= rest
-		output_entry_note(c._state, entry, -1)
-		if entry.control {
-			output._control -= 1
-		}
-
-		done[completed] = { entry.backing, entry._lifetime, entry.related_lifetime }
+		output_entry_note(c._state, front, -1)
+		done[completed] = { front.backing, front._lifetime, front.related_lifetime }
 		completed += 1
-		entry^ = {}
-		output._head = (output._head + 1) % len(output._entries)
-		output._count -= 1
+		output_drop(output)
 	}
 
 	for &disposal in done[:completed] {
@@ -2294,17 +2373,9 @@ control_enqueue_state :: proc(s: ^Connection_State, header: Frame_Header, payloa
 	if len(payload) > output._slot_bytes - FRAME_HEADER_SIZE { return HTTP2_Error.Limit_Exceeded }
 	if output._group == max(u64) { return HTTP2_Error.Limit_Exceeded }
 
-	index := (output._head + output._count) % len(output._entries)
-	wire := output._storage[index * output._slot_bytes:(index + 1) * output._slot_bytes]
+	entry, wire := output_place(output)
 
-	if bytes.alias(
-		mem.byte_slice(raw_data(output._entries), len(output._entries) * size_of(Output_Entry)),
-		payload,
-	) {
-		return .Overlapping_Buffers
-	}
-
-	if bytes.alias(wire[:FRAME_HEADER_SIZE + len(payload)], payload) { return .Overlapping_Buffers }
+	if output_alias(output, payload) { return .Overlapping_Buffers }
 
 	if _, error := frame_header_encode(wire, header); error != nil {
 		return error
@@ -2312,7 +2383,7 @@ control_enqueue_state :: proc(s: ^Connection_State, header: Frame_Header, payloa
 
 	copy(wire[FRAME_HEADER_SIZE:], payload)
 	output._group += 1
-	output._entries[index] = {
+	entry^ = {
 		wire    = wire[:FRAME_HEADER_SIZE + len(payload)],
 		header  = header,
 		payload = wire[FRAME_HEADER_SIZE:FRAME_HEADER_SIZE + len(payload)],
@@ -2328,25 +2399,26 @@ control_enqueue_state :: proc(s: ^Connection_State, header: Frame_Header, payloa
 }
 
 control_destroy :: proc(output: ^Output_State) {
-	entries, storage, allocator := output._entries, output._storage, output._allocator
-	submission := output._submission
+	gone := output^
 	output^ = {}
 
-	for &entry in entries {
-		owned_buffer_destroy(&entry.backing)
-		stream_lifetime_release(&entry._lifetime)
-		stream_lifetime_release(&entry.related_lifetime)
+	for segment := gone._oldest; segment != nil; {
+		for &entry in segment.entries {
+			owned_buffer_destroy(&entry.backing)
+			stream_lifetime_release(&entry._lifetime)
+			stream_lifetime_release(&entry.related_lifetime)
+		}
+
+		next := segment.next
+		output_segment_free(&gone, segment)
+		segment = next
 	}
 
-	submission_destroy(&submission, allocator)
-
-	if len(storage) > 0 {
-		delete(storage, allocator)
+	if gone._spare != nil {
+		output_segment_free(&gone, gone._spare)
 	}
 
-	if len(entries) > 0 {
-		delete(entries, allocator)
-	}
+	submission_destroy(&gone._submission, gone._allocator)
 }
 
 Settings_Phase :: enum {
@@ -2371,7 +2443,8 @@ Settings_Transaction :: struct {
 	original:                                        Peer_Settings,
 	preview:                                         Settings_Preview,
 	sender:                                          Role,
-	entry_at, runtime_at, reserved_index, notify_at: int,
+	entry_at, runtime_at, settings_index, notify_at: int,
+	reserved:                                        ^Output_Entry,
 	startup:                                         bool,
 }
 
@@ -2398,6 +2471,7 @@ control_settings_begin :: proc(
 	}
 
 	sender := Role.Server if s._config.role == .Client else Role.Client
+	reserved, _ := output_place(output)
 	output._reserved = 1
 	s._inbound._settings = {
 		phase = .Entries,
@@ -2405,7 +2479,7 @@ control_settings_begin :: proc(
 		original = s._peer,
 		preview = { next = s._peer, min_header_table_size = s._peer.header_table_size },
 		sender = sender,
-		reserved_index = (output._head + output._count) % len(output._entries),
+		reserved = reserved,
 		startup = !s._inbound._ready,
 	}
 
@@ -2553,7 +2627,7 @@ control_settings_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			if tx.mode == .Local_ACK {
 				pending := &s._local_settings
 
-				if pending._count == 0 || pending._head != tx.reserved_index {
+				if pending._count == 0 || pending._head != tx.settings_index {
 					result.error, result.scope = control_internal_error()
 					return result
 				}
@@ -2579,7 +2653,7 @@ control_settings_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 					return result
 				}
 
-				s._output._submission.settings_marks[tx.reserved_index] = {}
+				s._output._submission.settings_marks[tx.settings_index] = {}
 				control_observe(s, mark)
 				tx^ = {}
 				s._send.wake = true
@@ -2587,9 +2661,9 @@ control_settings_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			}
 
 			output := &s._output
+			reserved, _ := output_place(output)
 
-			if output._reserved != 1 ||
-			   (output._head + output._count) % len(output._entries) != tx.reserved_index {
+			if output._reserved != 1 || reserved != tx.reserved {
 				result.error, result.scope = control_internal_error()
 				return result
 			}
@@ -2676,7 +2750,7 @@ control_local_ack_begin :: proc(s: ^Connection_State) -> (Error, Error_Scope) {
 		phase          = .Window_Preflight,
 		original       = pending._acknowledged,
 		preview        = pending._records[pending._head],
-		reserved_index = pending._head,
+		settings_index = pending._head,
 	}
 
 	return {}, .Local

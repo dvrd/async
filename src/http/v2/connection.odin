@@ -488,7 +488,6 @@ connection_trim :: proc(c: ^Connection) -> bool {
 
 	c._busy = true
 	trimmed := connection_runtime_trim(c._state)
-	trimmed = output_trim(&c._state._output) || trimmed
 	c._busy = false
 
 	return trimmed
@@ -569,8 +568,9 @@ connection_stats :: proc(c: ^Connection) -> (Connection_Stats, bool) {
 	pending, _ := settings_pending_stats(&s._local_settings)
 	output_bytes := 0
 
-	for i in 0 ..< s._output._count {
-		entry := &s._output._entries[(s._output._head + i) % len(s._output._entries)]
+	walk := output_walk(&s._output)
+
+	for entry in output_walk_next(&walk) {
 		output_bytes += output_entry_size(entry) - entry.offset
 	}
 
@@ -586,7 +586,7 @@ connection_stats :: proc(c: ^Connection) -> (Connection_Stats, bool) {
 			hpack_table_target = u32(s._config.limits.hpack_table_bytes),
 			protocol_table_capacity = s._options.protocol_table_capacity,
 			control_frame_bytes = s._options.control_frame_bytes,
-			output_capacity = len(s._output._entries),
+			output_capacity = s._output._places,
 			output_count = s._output._count,
 			output_bytes = output_bytes,
 			output_borrowed = s._output._borrowed,

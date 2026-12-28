@@ -404,10 +404,12 @@ lifecycle_rst_enqueue :: proc(
 		return error
 	}
 
-	at := (s._output._head + s._output._count - 1) % len(s._output._entries)
-	s._output._entries[at].stream = handle
-	s._output._entries[at]._lifetime = reference
-	output_entry_note(s, &s._output._entries[at], 1)
+	walk := output_walk_back(&s._output)
+	entry, queued := output_walk_previous(&walk)
+	assert(queued)
+	entry.stream = handle
+	entry._lifetime = reference
+	output_entry_note(s, entry, 1)
 	return {}
 }
 
@@ -1499,18 +1501,12 @@ lifecycle_abort_output :: proc(s: ^Connection_State) -> Receive_Step {
 		return { status = .Backpressure, reason = .Output }
 	}
 
-	entry := output._entries[output._head]
-	output_entry_note(s, &entry, -1)
-	if entry.control {
-		output._control -= 1
-	}
-
-	output._entries[output._head] = {}
-	output._head = (output._head + 1) % len(output._entries)
-	output._count -= 1
+	entry := output_front(output)
+	output_entry_note(s, entry, -1)
 	lifecycle_defer_body(s, &entry.backing)
 	lifecycle_defer_lifetime(s, &entry._lifetime)
 	lifecycle_defer_lifetime(s, &entry.related_lifetime)
+	output_drop(output)
 
 	return { work_used = 1, status = .Yield }
 }
@@ -1907,9 +1903,9 @@ connection_reap :: proc(c: ^Connection, handle: Stream_Handle) -> Error {
 		return .Invalid_State
 	}
 
-	for i in 0 ..< s._output._count {
-		entry := &s._output._entries[(s._output._head + i) % len(s._output._entries)]
+	walk := output_walk(&s._output)
 
+	for entry in output_walk_next(&walk) {
 		if entry.stream == handle { return .Invalid_State }
 		if entry.related_stream == handle { return .Invalid_State }
 		if entry.header.stream_id == handle.stream_id { return .Invalid_State }

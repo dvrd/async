@@ -5810,3 +5810,185 @@ test_buffer_feed :: proc(c: ^Connection, src: []u8) -> Feed_Result {
 
 	return total
 }
+
+Output_Model_Memory :: struct {
+	backing: mem.Allocator,
+	held:    int,
+	refuse:  bool,
+}
+
+output_model_allocator :: proc(memory: ^Output_Model_Memory) -> mem.Allocator {
+	return {
+		procedure = proc(
+			data: rawptr,
+			mode: mem.Allocator_Mode,
+			size, alignment: int,
+			old: rawptr,
+			old_size: int,
+			location := #caller_location,
+		) -> (
+			[]u8,
+			mem.Allocator_Error,
+		) {
+			memory := cast(^Output_Model_Memory)data
+
+			if mode == .Alloc || mode == .Alloc_Non_Zeroed {
+				if memory.refuse {
+					return nil, .Out_Of_Memory
+				}
+
+				memory.held += 1
+			} else if mode == .Free {
+				memory.held -= 1
+			}
+
+			return memory.backing.procedure(memory.backing.data, mode, size, alignment, old, old_size, location)
+		},
+		data      = memory,
+	}
+}
+
+Output_Model_Entry :: struct {
+	entry: ^Output_Entry,
+	group: u64,
+	slot:  []u8,
+}
+
+output_model_matches :: proc(t: ^testing.T, output: ^Output_State, queue: []Output_Model_Entry, step: int) {
+	testing.expectf(t, output._count == len(queue), "step %d: %d queued, %d expected", step, output._count, len(queue))
+	forward, backward := output_walk(output), output_walk_back(output)
+
+	for i in 0 ..< len(queue) {
+		entry, more := output_walk_next(&forward)
+		testing.expectf(t, more && entry == queue[i].entry, "step %d: entry %d moved", step, i)
+		testing.expectf(t, more && entry.group == queue[i].group, "step %d: entry %d changed", step, i)
+		testing.expectf(t, queue[i].slot[0] == u8(queue[i].group), "step %d: the octets of entry %d changed", step, i)
+		entry, more = output_walk_previous(&backward)
+		testing.expectf(t, more && entry == queue[len(queue) - 1 - i].entry, "step %d: entry %d from the back", step, i)
+	}
+
+	_, more := output_walk_next(&forward)
+	_, before := output_walk_previous(&backward)
+	testing.expectf(t, !more && !before, "step %d: the walks end", step)
+}
+
+@(test)
+h2_output_queue_keeps_its_entries_in_place_and_ends_in_its_own_segment :: proc(t: ^testing.T) {
+	LIMIT :: 11
+	memory := Output_Model_Memory {
+		backing = context.allocator,
+	}
+	output: Output_State
+	testing.expect_value(t, control_init(&output, LIMIT, 256, output_model_allocator(&memory)), Error{})
+	queue := make([dynamic]Output_Model_Entry)
+	defer delete(queue)
+	random := u64(0x9e3779b97f4a7c15)
+	full, refused, reserved, set_aside := 0, 0, 0, 0
+
+	for step in 0 ..< 20_000 {
+		random ~= random << 13
+		random ~= random >> 7
+		random ~= random << 17
+		choice := random % 100
+		filling := (step / 40) % 2 == 0
+
+		if choice < (70 if filling else 35) {
+			memory.refuse = random >> 32 % 8 == 0
+			placed := output._head + output._count < output._places || output._spare != nil
+			room := output_make_room(&output)
+			testing.expect_value(t, room, len(queue) < LIMIT && (placed || !memory.refuse))
+			refused += int(!room && memory.refuse)
+			full += int(!room && len(queue) == LIMIT)
+			memory.refuse = false
+
+			if room {
+				entry, slot := output_place(&output)
+				again, _ := output_place(&output)
+				testing.expect(t, entry == again && len(slot) == 256)
+				testing.expect(t, entry.group == 0 && len(entry.wire) == 0, "a free place is empty")
+
+				if output._reserved == 0 && choice < 8 {
+					output._reserved = 1
+					reserved += 1
+
+					for len(queue) > 0 && random >> 40 % 3 != 0 {
+						testing.expect_value(t, output_front(&output).group, queue[0].group)
+						output_drop(&output)
+						ordered_remove(&queue, 0)
+						random = random * 6364136223846793005 + 1442695040888963407
+					}
+
+					held, _ := output_place(&output)
+					testing.expect(t, held == entry, "a reserved place stays")
+					output._reserved = 0
+				}
+
+				output._group += 1
+				entry.group = output._group
+				slot[0] = u8(output._group)
+				entry.wire = slot[:1]
+				output._count += 1
+				append(&queue, Output_Model_Entry{entry, output._group, slot})
+			}
+		} else if len(queue) > 0 {
+			testing.expect_value(t, output_front(&output), queue[0].entry)
+			testing.expect_value(t, output_front(&output).group, queue[0].group)
+			output_drop(&output)
+			ordered_remove(&queue, 0)
+		}
+
+		output_model_matches(t, &output, queue[:], step)
+		segments := max(1, (output._head + len(queue) + OUTPUT_SEGMENT_FRAMES - 1) / OUTPUT_SEGMENT_FRAMES)
+		aside := int(output._spare != nil)
+		testing.expectf(t, memory.held == segments + aside, "step %d: %d segments for %d entries", step, memory.held, len(queue))
+		testing.expectf(t, len(queue) > 0 || output._oldest == output._home, "step %d: an empty queue holds its own", step)
+		set_aside += aside
+
+		if testing.failed(t) {
+			return
+		}
+	}
+
+	testing.expect(t, full > 0 && refused > 0 && reserved > 0 && set_aside > 0, "every case came up")
+	control_destroy(&output)
+	testing.expect_value(t, memory.held, 0)
+}
+
+@(test)
+h2_output_queue_grows_while_a_part_of_it_is_written :: proc(t: ^testing.T) {
+	c: Connection
+	config := connection_fixture_config(.Server)
+	limits, _ := config.limits.?
+	limits.control_frames = 4 * OUTPUT_SEGMENT_FRAMES
+	config.limits = limits
+	assert(connection_init(&c, config, {}, context.allocator) == nil)
+	parts: [OUTPUT_GATHER_PARTS][]u8
+	token, count := connection_output_gather(&c, parts[:])
+	testing.expect_value(t, count, 1)
+	output := &c._state._output
+	testing.expect(t, output._borrowed)
+	settings := string(parts[0])
+	queued := 0
+
+	for queued < 3 * OUTPUT_SEGMENT_FRAMES {
+		payload := [8]u8{0 = u8(queued)}
+		testing.expect_value(t, control_enqueue_state(c._state, {length = 8, kind = .Ping}, payload[:]), Error{})
+		queued += 1
+	}
+
+	testing.expect(t, output._places >= queued + 1)
+	testing.expect(t, raw_data(parts[0]) == raw_data(output_front(output).wire), "what is written did not move")
+	again, same := connection_output_gather(&c, parts[:])
+	testing.expect(t, again == token && same == 1 && string(parts[0]) == settings, "the same part again")
+	testing.expect_value(t, connection_output_advance(&c, token, len(settings)), Error{})
+	token, count = connection_output_gather(&c, parts[:])
+	testing.expect_value(t, count, queued)
+
+	for part, i in parts[:count] {
+		testing.expect_value(t, part[FRAME_HEADER_SIZE], u8(i))
+	}
+
+	testing.expect_value(t, connection_output_advance(&c, token, queued * (FRAME_HEADER_SIZE + 8)), Error{})
+	testing.expect_value(t, output._places, OUTPUT_SEGMENT_FRAMES)
+	testing.expect_value(t, connection_destroy(&c), Error{})
+}

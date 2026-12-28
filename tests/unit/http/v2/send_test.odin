@@ -669,13 +669,19 @@ h2_stream_output_counts_chunks_and_frames :: proc(t: ^testing.T) {
 	assert(connection_destroy(&c) == nil)
 }
 
+test_output_newest :: proc(c: ^Connection) -> ^Output_Entry {
+	walk := output_walk_back(&c._state._output)
+	entry, queued := output_walk_previous(&walk)
+	assert(queued)
+
+	return entry
+}
+
 test_output_walk :: proc(c: ^Connection, handle: Stream_Handle) -> int {
-	output := &c._state._output
 	frames := 0
+	walk := output_walk(&c._state._output)
 
-	for i in 0 ..< output._count {
-		entry := &output._entries[(output._head + i) % len(output._entries)]
-
+	for entry in output_walk_next(&walk) {
 		if entry.stream == handle || entry.related_stream == handle {
 			frames += 1
 		}
@@ -2691,8 +2697,7 @@ h2_small_head_is_encoded_in_its_entry_slot :: proc(t: ^testing.T) {
 	before := track.total_allocation_count
 	testing.expect_value(t, connection_send_headers(&c, small, head[:], true), nil)
 	testing.expect_value(t, track.total_allocation_count, before)
-	output := &c._state._output
-	entry := output._entries[(output._head + output._count - 1) % len(output._entries)]
+	entry := test_output_newest(&c)
 	testing.expect(t, entry.backing.chunk.allocator.procedure == nil, "no storage of its own")
 	testing.expect_value(t, entry.wire[3], u8(Frame_Type.Headers))
 	testing.expect_value(t, entry.wire[4], FLAG_END_HEADERS | FLAG_END_STREAM)
@@ -2704,7 +2709,7 @@ h2_small_head_is_encoded_in_its_entry_slot :: proc(t: ^testing.T) {
 	}
 	big := [2]hpack.Field{{name = ":status", value = "200"}, {name = "x-big", value = string(value[:])}}
 	testing.expect_value(t, connection_send_headers(&c, large, big[:], true), nil)
-	entry = output._entries[(output._head + output._count - 1) % len(output._entries)]
+	entry = test_output_newest(&c)
 	testing.expect(t, entry.backing.chunk.allocator.procedure != nil, "storage sized to its bound")
 
 	for _ in 0 ..< 4 {

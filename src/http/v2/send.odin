@@ -550,13 +550,14 @@ send_header_group :: proc(
 		}
 	}
 
-	if wire_size, inline := send_header_inline(s, reservation, id, fields, end_stream, options);
+	_, slot := output_place(&s._output)
+
+	if wire_size, inline := send_header_inline(s, slot, id, fields, end_stream, options);
 	   inline != .Destination_Undersized {
 		if inline != nil {
 			return {}, send_encoding_error(inline)
 		}
 
-		slot := s._output._storage[reservation.index * s._output._slot_bytes:]
 		cleanup.backing = { chunk = { data = slot[:wire_size] } }
 		return send_header_commit(s, handle, id, end_stream, reservation, wire_size, cleanup)
 	}
@@ -600,7 +601,7 @@ send_header_group :: proc(
 
 send_header_inline :: proc(
 	s: ^Connection_State,
-	reservation: Output_Reservation,
+	slot: []u8,
 	id: u32,
 	fields: []hpack.Field,
 	end_stream: bool,
@@ -609,8 +610,6 @@ send_header_inline :: proc(
 	int,
 	hpack.Error,
 ) {
-	output := &s._output
-	slot := output._storage[reservation.index * output._slot_bytes:][:output._slot_bytes]
 	room := min(
 		len(slot) - FRAME_HEADER_SIZE,
 		int(s._peer.max_frame_size),
@@ -987,14 +986,7 @@ control_submit_settings_state :: proc(
 		return {}, .Overlapping_Buffers
 	}
 
-	if bytes.alias(source, output._storage) { return {}, .Overlapping_Buffers }
-
-	if bytes.alias(
-		source,
-		mem.byte_slice(raw_data(output._entries), len(output._entries) * size_of(Output_Entry)),
-	) {
-		return {}, .Overlapping_Buffers
-	}
+	if output_alias(output, source) { return {}, .Overlapping_Buffers }
 
 	if bytes.alias(
 		source,
@@ -1038,8 +1030,7 @@ control_submit_settings_state :: proc(
 		return {}, issued
 	}
 
-	index := (output._head + output._count) % len(output._entries)
-	wire := output._storage[index * output._slot_bytes:(index + 1) * output._slot_bytes]
+	place, wire := output_place(output)
 	n, encoded := settings_frame_encode(wire, entries)
 	assert(encoded == nil)
 	at := (pending._head + pending._count) % len(pending._records)
@@ -1047,7 +1038,7 @@ control_submit_settings_state :: proc(
 	pending._count += 1
 	pending._advertised = preview.next
 	output._group += 1
-	output._entries[index] = {
+	place^ = {
 		wire = wire[:n],
 		header = { length = u32(len(entries) * 6), kind = .Settings },
 		payload = wire[FRAME_HEADER_SIZE:n],
@@ -1072,7 +1063,7 @@ Flush_Result :: struct {
 }
 
 Output_Reservation :: struct {
-	index:    int,
+	entry:    ^Output_Entry,
 	group:    u64,
 	stream:   Stream_Handle,
 	max_wire: int,
@@ -1104,9 +1095,9 @@ output_group_preflight :: proc(
 		return {}, HTTP2_Error.Limit_Exceeded
 	}
 
-	index := (output._head + output._count) % len(output._entries)
+	entry, _ := output_place(output)
 
-	return { index, output._group + 1, stream, max_wire }, {}
+	return { entry, output._group + 1, stream, max_wire }, {}
 }
 
 output_headers_frame :: proc(
@@ -1172,10 +1163,11 @@ output_group_publish :: proc(
 		wire_len <= reservation.max_wire &&
 		wire_len <= len(backing.chunk.data),
 	)
+	entry, _ := output_place(output)
 	assert(
 		output._reserved == 0 &&
-		output._count < len(output._entries) &&
-		reservation.index == (output._head + output._count) % len(output._entries) &&
+		output._count < output._limit &&
+		reservation.entry == entry &&
 		reservation.group == output._group + 1,
 	)
 	primary := lifetime^
@@ -1197,7 +1189,7 @@ output_group_publish :: proc(
 		)
 	}
 
-	output._entries[reservation.index] = {
+	entry^ = {
 		wire                  = backing.chunk.data[:wire_len],
 		backing               = backing^,
 		_lifetime             = primary,
@@ -1217,7 +1209,7 @@ output_group_publish :: proc(
 	output._group = reservation.group
 	output._count += 1
 	output._queued += 1
-	output_entry_note(s, &output._entries[reservation.index], 1)
+	output_entry_note(s, entry, 1)
 }
 
 output_header_write :: proc(dst: []u8, length: u32, kind: Frame_Type, flags: u8, stream_id: u32) {
@@ -1552,8 +1544,7 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 		}
 
 		assert(lifetime != nil)
-		index := (output._head + output._count) % len(output._entries)
-		wire := output._storage[index * output._slot_bytes:(index + 1) * output._slot_bytes]
+		entry, wire := output_place(output)
 		flags := u8(0)
 
 		if end_stream {
@@ -1567,7 +1558,7 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 		_, map_error, _ := stream_map_step(&s._streams, handle, .Send_Data, end_stream)
 		assert(map_error == nil && transition.disposition == .Process)
 		output._group += 1
-		output._entries[index] = {
+		entry^ = {
 			wire      = wire[:FRAME_HEADER_SIZE],
 			tail      = tail,
 			rest      = rest,
