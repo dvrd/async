@@ -494,7 +494,19 @@ A listener begun on its own with `h3_server_begin` has no store. It takes blocks
 
 No request failed. With v0.16.2, 25 new connections held 83,688 of its 83,712 blocks: no client finished its 31 requests, and a third of the single requests failed. What stays open: a full store slows answers and large uploads down. A request that ends, for whatever reason, gives its blocks back, and one that gets nowhere ends after `request_timeout` (30 s), so a peer that wants to keep the blocks has to open new streams and send again. Octets past a gap in a unidirectional stream have no time limit, but the four streams together hold 40 blocks at most. `max_connections_per_address` and a smaller `max_window_bytes` raise the number of connections and addresses it takes.
 
-**What an attack on requests gets.** Requests have memory of their own, `request.block` and `h3.stream`. Measured the same way, against a server with 57,693 blocks and 30,769 records. 600 connections opened all the requests they were allowed, 24,028, and left the last octet off every header section. No request of another client failed, and only the page of 31 requests took longer, 612 ms instead of 400: a client that finds no `quic.stream_page` left opens nine requests at a time. With v0.16.2, 20 such connections made a third of the others' requests fail. What stays open: a request can hold more than two blocks. 180 connections with 100 uploads each, 3,900 octets of headers and a body that never comes, hold 54,000 blocks and change nothing for others, but 200 hold them all. Most requests of others are then reset with `H3_REQUEST_REJECTED` until `request_timeout` ends the uploads.
+**What an attack on requests gets.** Requests have memory of their own, `request.block` and `h3.stream`. Measured the same way, against a server with 57,693 blocks and 30,769 records. 600 connections opened all the requests they were allowed, 24,028, and left the last octet off every header section. No request of another client failed, and only the page of 31 requests took longer, 612 ms instead of 400: a client that finds no `quic.stream_page` left opens nine requests at a time. With v0.16.2, 20 such connections made a third of the others' requests fail.
+
+A request can hold more than two blocks: an upload with long headers, or an answer that its client does not read. So a connection that holds 18 blocks or more gets another one only while it holds less than half of what is left, and one that holds more than all that is left loses its newest requests. Measured with this rule:
+
+| Hostile connections | What each does | What others notice |
+| --- | --- | --- |
+| 600, HTTP/3 | opens uploads with 3,900 octets of headers and sends no body | nothing fails; a page of 31 requests takes 400 to 560 ms instead of 310 |
+| 600, HTTP/3 | asks for a page of 30 KB on every stream it may open, reads nothing | nothing fails; the page takes 560 to 580 ms, an upload of 1 MiB 770 instead of 470 |
+| 100, HTTP/2 | the same, 100 streams | nothing |
+| 400, HTTP/2 | the same, 100 streams | an HTTP/2 client that asks for 31 things at once has 11 or 12 of them refused (`REFUSED_STREAM`, safe to send again) for want of an `h2.extension` |
+| 800, HTTP/1.1 | asks for a page of 1 MiB, reads nothing | nothing |
+
+v0.16.2 failed every request of others with the first 100 HTTP/2 connections. What stays open: an answer that a handler streams keeps up to `max_retained_bytes` (64 KB) in ordinary memory, which `memory_limit` does not count. 100 HTTP/2 connections with 100 such answers each took the same server 400 MB past its limit.
 
 **What a host can observe.** A session ticket remembers the limits it was issued under. When an update or a setting lowers one of them (`max_window_bytes` under 64 KiB, `max_request_streams` under 9), an old ticket is refused early data once; the handshake goes on without it and the new ticket carries the new limits.
 
